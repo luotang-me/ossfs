@@ -1778,19 +1778,41 @@ int OneDriveApi::session_upload(const std::string &create_url,
   }
   time_t now_ts = time(nullptr);
   std::string now_iso = format_rfc3339_utc(now_ts);
-  create.body =
-      "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\","
-      "\"fileSize\":" +
-      std::to_string(src->size()) +
-      ",\"fileSystemInfo\":{\"createdDateTime\":\"" + now_iso +
-      "\",\"lastModifiedDateTime\":\"" + now_iso + "\"}}";
-  if (cfg_.od_defer_commit) {
-    create.body += ",\"deferCommit\":true";
+  bool is_personal = false;
+  {
+    std::lock_guard<std::mutex> lk(provider_shared_->od_mu);
+    is_personal = (cfg_.drive_type == "personal" ||
+                   provider_shared_->od_drive_type == "personal");
   }
-  create.body += "}";
+  const std::string minimal_body =
+      "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\","
+      "\"fileSystemInfo\":{\"createdDateTime\":\"" +
+      now_iso + "\",\"lastModifiedDateTime\":\"" + now_iso + "\"}}}";
+  bool sent_extended = !is_personal;
+  if (sent_extended) {
+    create.body =
+        "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\","
+        "\"fileSize\":" +
+        std::to_string(src->size()) +
+        ",\"fileSystemInfo\":{\"createdDateTime\":\"" + now_iso +
+        "\",\"lastModifiedDateTime\":\"" + now_iso + "\"}}";
+    if (cfg_.od_defer_commit) {
+      create.body += ",\"deferCommit\":true";
+    }
+    create.body += "}";
+  } else {
+    create.body = minimal_body;
+  }
   HttpResponse cresp;
   int r = execute(create, cresp);
   if (r < 0) return r;
+  if (!cresp.ok() && cresp.status == 400 && sent_extended) {
+    LOG_WARN("onedrive createUploadSession rejected extended options (HTTP 400); retrying with minimal session body");
+    create.body = minimal_body;
+    cresp.clear();
+    r = execute(create, cresp);
+    if (r < 0) return r;
+  }
   if (!cresp.ok()) return error_from_response(create, cresp);
   auto cdoc = parse_json(cresp.body);
   std::string upload_url = json_str(cdoc ? cdoc["uploadUrl"] : JsonNode());
@@ -3264,15 +3286,36 @@ int OneDriveApi::begin_streaming_upload(
   }
   time_t now_ts = time(nullptr);
   std::string now_iso = format_rfc3339_utc(now_ts);
-  req.body =
+  bool is_personal = false;
+  {
+    std::lock_guard<std::mutex> lk(provider_shared_->od_mu);
+    is_personal = (cfg_.drive_type == "personal" ||
+                   provider_shared_->od_drive_type == "personal");
+  }
+  const std::string minimal_body =
       "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\","
-      "\"fileSize\":" +
-      std::to_string(known_total_size) +
-      ",\"fileSystemInfo\":{\"createdDateTime\":\"" + now_iso +
-      "\",\"lastModifiedDateTime\":\"" + now_iso + "\"}}}";
+      "\"fileSystemInfo\":{\"createdDateTime\":\"" +
+      now_iso + "\",\"lastModifiedDateTime\":\"" + now_iso + "\"}}}";
+  if (!is_personal) {
+    req.body =
+        "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\","
+        "\"fileSize\":" +
+        std::to_string(known_total_size) +
+        ",\"fileSystemInfo\":{\"createdDateTime\":\"" + now_iso +
+        "\",\"lastModifiedDateTime\":\"" + now_iso + "\"}}}";
+  } else {
+    req.body = minimal_body;
+  }
   HttpResponse resp;
   r = execute(req, resp);
   if (r < 0) return r;
+  if (!resp.ok() && resp.status == 400 && !is_personal) {
+    LOG_WARN("onedrive streaming createUploadSession rejected fileSize (HTTP 400); retrying with minimal session body");
+    req.body = minimal_body;
+    resp.clear();
+    r = execute(req, resp);
+    if (r < 0) return r;
+  }
   if (!resp.ok()) return error_from_response(req, resp);
   auto doc = parse_json(resp.body);
   std::string upload_url = json_str(doc ? doc["uploadUrl"] : JsonNode());

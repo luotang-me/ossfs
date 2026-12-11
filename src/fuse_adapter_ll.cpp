@@ -794,6 +794,7 @@ void enable_fuse_ll_xattr_and_lock() {
 }
 
 void enable_fuse_ll_cloud_drive_ops() {
+  fuse_ll_ops.setxattr = ossfs2_setxattr;
   fuse_ll_ops.getxattr = ossfs2_getxattr;
   fuse_ll_ops.listxattr = ossfs2_listxattr;
   fuse_ll_ops.copy_file_range = ossfs2_copy_file_range;
