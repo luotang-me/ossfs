@@ -297,3 +297,58 @@ rename to ecosystem/oss_patched.h
 -}  // namespace objstore
 +}  // namespace objstore_from_photon
  }  // namespace photon
+diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stream.cpp
+--- a/net/security-context/tls-stream.cpp
++++ b/net/security-context/tls-stream.cpp
+@@ -16,16 +16,19 @@
+ 
+ #include "tls-stream.h"
+ 
++#include <arpa/inet.h>
+ #include <openssl/bio.h>
+ #include <openssl/err.h>
+ #include <openssl/pem.h>
+ #include <openssl/ssl.h>
+ #include <openssl/x509.h>
++#include <openssl/x509v3.h>
+ #include <photon/common/alog-stdstring.h>
+ #include <photon/common/iovector.h>
+ #include <photon/common/alog.h>
+ #include <photon/net/basic_socket.h>
+ #include <photon/net/socket.h>
+ #include <photon/thread/thread.h>
+ 
++#include <string>
+ #include <vector>
+@@ -514,8 +517,29 @@
+ void tls_stream_set_hostname(ISocketStream* stream, const char* hostname) {
+ #if OPENSSL_VERSION_NUMBER >= 0x10100000L
++    if (!hostname || hostname[0] == '\0') return;
+     if (auto s1 = dynamic_cast<TLSSocketStream*>(stream)) {
+-        if (SSL_set_tlsext_host_name(s1->ssl, hostname) != 1)
+-            LOG_ERROR("Failed to set hostname on tls stream: `", VALUE(hostname));
++        std::string host(hostname);
++        if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
++            host = host.substr(1, host.size() - 2);
++        }
++        struct in_addr v4;
++        struct in6_addr v6;
++        bool is_ip = (inet_pton(AF_INET, host.c_str(), &v4) == 1) ||
++                     (inet_pton(AF_INET6, host.c_str(), &v6) == 1);
++        if (is_ip) {
++            if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(s1->ssl),
++                                              host.c_str()) != 1) {
++                LOG_ERROR("Failed to set verify IP on tls stream: `",
++                          VALUE(hostname));
++            }
++        } else {
++            if (SSL_set_tlsext_host_name(s1->ssl, host.c_str()) != 1)
++                LOG_ERROR("Failed to set hostname on tls stream: `",
++                          VALUE(hostname));
++            if (SSL_set1_host(s1->ssl, host.c_str()) != 1)
++                LOG_ERROR("Failed to set verify hostname on tls stream: `",
++                          VALUE(hostname));
++        }
+     } else if (auto s2 = dynamic_cast<ForwardSocketStream*>(stream)) {
+         auto underlay = static_cast<ISocketStream*>(s2->get_underlay_object(0));
+         tls_stream_set_hostname(underlay, hostname);

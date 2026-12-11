@@ -92,20 +92,17 @@ set(PATCH_FILE     "${CMAKE_SOURCE_DIR}/dependencies/patches/photon_injections.p
 set(PHOTON_PATCHED_SRC_DIR "${CMAKE_BINARY_DIR}/PhotonLibOS-patched")
 
 add_custom_command(
-  OUTPUT ${PHOTON_PATCHED_SRC_DIR}/.unpacked
+  OUTPUT ${PHOTON_PATCHED_SRC_DIR}/ecosystem/oss_patched.cpp
+         ${PHOTON_PATCHED_SRC_DIR}/net/security-context/tls-stream.cpp
+         ${PHOTON_PATCHED_SRC_DIR}/.patched
+  COMMAND ${CMAKE_COMMAND} -E remove_directory ${PHOTON_PATCHED_SRC_DIR}
   COMMAND ${CMAKE_COMMAND} -E make_directory ${PHOTON_PATCHED_SRC_DIR}
-  COMMAND tar xvf ${PHOTON_TARBALL} --strip-components=1 -C ${PHOTON_PATCHED_SRC_DIR}
-  COMMAND ${CMAKE_COMMAND} -E touch ${PHOTON_PATCHED_SRC_DIR}/.unpacked
-  DEPENDS ${PHOTON_TARBALL}
-  COMMENT "Unpacking PhotonLibOS source..."
-)
-
-add_custom_command(
-  OUTPUT ${PHOTON_PATCHED_SRC_DIR}/ecosystem/oss_patched.cpp ${PHOTON_PATCHED_SRC_DIR}/.patched
+  COMMAND tar xf ${PHOTON_TARBALL} --strip-components=1 -C ${PHOTON_PATCHED_SRC_DIR}
   COMMAND patch -p1 -d ${PHOTON_PATCHED_SRC_DIR} < ${PATCH_FILE}
+  COMMAND ${CMAKE_COMMAND} -E touch ${PHOTON_PATCHED_SRC_DIR}/.unpacked
   COMMAND ${CMAKE_COMMAND} -E touch ${PHOTON_PATCHED_SRC_DIR}/.patched
-  DEPENDS ${PHOTON_PATCHED_SRC_DIR}/.unpacked ${PATCH_FILE}
-  COMMENT "Applying patch.diff to PhotonLibOS..."
+  DEPENDS ${PHOTON_TARBALL} ${PATCH_FILE}
+  COMMENT "Unpacking and applying patch.diff to PhotonLibOS..."
 )
 
 add_custom_target(photon_patched 
@@ -157,9 +154,12 @@ file(GLOB_RECURSE ossfs2_common_srcs RELATIVE "${PROJECT_SOURCE_DIR}"
 file(GLOB_RECURSE ossfs2_test_srcs RELATIVE "${PROJECT_SOURCE_DIR}"
   src/common/test/*.cpp
   src/fs/test/*.cpp
-  src/fs/test/hdfs/*.cpp)
+  src/fs/test/hdfs/*.cpp
+  src/oss/clouddrive/test/*.cpp)
 
 list(REMOVE_ITEM ossfs2_common_srcs ${ossfs2_test_srcs})
+
+find_package(CURL QUIET)
 
 set(static_deps
   ${PHOTONLIBOS_LIBRARIES}
@@ -169,9 +169,18 @@ set(static_deps
   ${CITYHASH_LIBRARIES})
 
 add_library(ossfs2_common STATIC ${ossfs2_common_srcs})
+if (CURL_FOUND)
+  target_include_directories(ossfs2_common PRIVATE ${CURL_INCLUDE_DIRS})
+  target_compile_definitions(ossfs2_common PUBLIC OSSFS_HAVE_LIBCURL=1)
+endif()
 
 target_sources(ossfs2_common PRIVATE
   ${PHOTON_PATCHED_SRC_DIR}/ecosystem/oss_patched.cpp
+  ${PHOTON_PATCHED_SRC_DIR}/net/security-context/tls-stream.cpp
+)
+set_source_files_properties(
+  ${PHOTON_PATCHED_SRC_DIR}/net/security-context/tls-stream.cpp
+  PROPERTIES COMPILE_OPTIONS "-Wno-unused-value"
 )
 include_directories(${PHOTON_PATCHED_SRC_DIR}/ecosystem)
 
@@ -203,8 +212,9 @@ target_compile_definitions(ossfs2 PRIVATE
   OSSFS_BUILD_TIME=${OSSFS_BUILD_TIME}
   OSSFS_VERSION_ID=${OSSFS_VERSION_ID})
 
-target_link_libraries(ossfs2 ossfs2_common ${static_deps} ${LIBFUSE_LIBRARIES} 
-  rt dl pthread -static-libgcc -static-libstdc++)
+target_link_libraries(ossfs2 ossfs2_common ${static_deps} ${LIBFUSE_LIBRARIES}
+  ${CURL_LIBRARIES} z rt dl pthread -static-libgcc -static-libstdc++
+  -Wl,--exclude-libs,libssl.a:libcrypto.a)
 
 if (SEPARATE_DEBUG_SYMBOLS OR CPACK_GENERATOR)
   add_custom_command(TARGET ossfs2 POST_BUILD
@@ -255,6 +265,7 @@ if (ENABLE_TESTING)
   file(GLOB ossfs2_test_srcs RELATIVE "${PROJECT_SOURCE_DIR}" 
     src/fs/test/*.cpp
     src/fs/test/hdfs/*.cpp
+    src/oss/clouddrive/test/*.cpp
     src/common/test/*.cpp
     src/test/*.cpp)
 
@@ -262,8 +273,9 @@ if (ENABLE_TESTING)
 
   set_target_properties(ossfs2-test PROPERTIES
     BUILD_RPATH "$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib")
-  target_link_libraries(ossfs2-test ossfs2_common ${test_static_deps} 
-    ${LIBFUSE_LIBRARIES} rt dl pthread -static-libgcc -static-libstdc++)
+  target_link_libraries(ossfs2-test ossfs2_common ${test_static_deps}
+    ${LIBFUSE_LIBRARIES} ${CURL_LIBRARIES} z rt dl pthread -static-libgcc -static-libstdc++
+    -Wl,--exclude-libs,libssl.a:libcrypto.a)
 endif()
 
 set(CPACK_COMPONENTS_ALL main debuginfo)
