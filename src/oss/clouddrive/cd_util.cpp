@@ -1093,6 +1093,14 @@ bool is_hex_sha256(std::string_view s) {
   return true;
 }
 
+bool is_hex_crc32(std::string_view s) {
+  if (s.size() != 8) return false;
+  for (unsigned char c : s) {
+    if (!std::isxdigit(c)) return false;
+  }
+  return true;
+}
+
 bool is_quick_xor_hash(std::string_view s) {
   if (s.size() != 28 || s[27] != '=') return false;
   for (size_t i = 0; i < 27; i++) {
@@ -1112,6 +1120,200 @@ bool ascii_equals_ignore_case(std::string_view a, std::string_view b) {
     }
   }
   return true;
+}
+
+std::string infer_mime_type(std::string_view filename) {
+  size_t dot = filename.rfind('.');
+  if (dot == std::string_view::npos || dot + 1 >= filename.size()) {
+    return "application/octet-stream";
+  }
+  std::string ext(filename.substr(dot + 1));
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char c) { return std::tolower(c); });
+  static const std::unordered_map<std::string, const char *> kMimes = {
+      {"txt", "text/plain"},
+      {"md", "text/markdown"},
+      {"markdown", "text/markdown"},
+      {"csv", "text/csv"},
+      {"tsv", "text/tab-separated-values"},
+      {"html", "text/html"},
+      {"htm", "text/html"},
+      {"css", "text/css"},
+      {"js", "application/javascript"},
+      {"mjs", "application/javascript"},
+      {"ts", "application/typescript"},
+      {"json", "application/json"},
+      {"xml", "application/xml"},
+      {"yaml", "application/x-yaml"},
+      {"yml", "application/x-yaml"},
+      {"pdf", "application/pdf"},
+      {"rtf", "application/rtf"},
+      {"doc", "application/msword"},
+      {"docx",
+       "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+      {"xls", "application/vnd.ms-excel"},
+      {"xlsx",
+       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+      {"ppt", "application/vnd.ms-powerpoint"},
+      {"pptx",
+       "application/vnd.openxmlformats-officedocument.presentationml.presentation"},
+      {"odt", "application/vnd.oasis.opendocument.text"},
+      {"ods", "application/vnd.oasis.opendocument.spreadsheet"},
+      {"odp", "application/vnd.oasis.opendocument.presentation"},
+      {"epub", "application/epub+zip"},
+      {"png", "image/png"},
+      {"jpg", "image/jpeg"},
+      {"jpeg", "image/jpeg"},
+      {"gif", "image/gif"},
+      {"webp", "image/webp"},
+      {"svg", "image/svg+xml"},
+      {"bmp", "image/bmp"},
+      {"ico", "image/x-icon"},
+      {"tiff", "image/tiff"},
+      {"tif", "image/tiff"},
+      {"mp3", "audio/mpeg"},
+      {"wav", "audio/wav"},
+      {"ogg", "audio/ogg"},
+      {"flac", "audio/flac"},
+      {"m4a", "audio/mp4"},
+      {"mp4", "video/mp4"},
+      {"mkv", "video/x-matroska"},
+      {"webm", "video/webm"},
+      {"mov", "video/quicktime"},
+      {"avi", "video/x-msvideo"},
+      {"zip", "application/zip"},
+      {"gz", "application/gzip"},
+      {"tgz", "application/gzip"},
+      {"tar", "application/x-tar"},
+      {"bz2", "application/x-bzip2"},
+      {"xz", "application/x-xz"},
+      {"zst", "application/zstd"},
+      {"7z", "application/x-7z-compressed"},
+      {"rar", "application/vnd.rar"},
+      {"wasm", "application/wasm"},
+      {"sh", "application/x-sh"},
+      {"py", "text/x-python"},
+      {"c", "text/x-c"},
+      {"cc", "text/x-c++"},
+      {"cpp", "text/x-c++"},
+      {"h", "text/x-c"},
+      {"hpp", "text/x-c++"},
+      {"go", "text/x-go"},
+      {"rs", "text/x-rust"},
+      {"java", "text/x-java-source"},
+      {"sql", "application/sql"},
+  };
+  auto it = kMimes.find(ext);
+  return it != kMimes.end() ? std::string(it->second)
+                            : std::string("application/octet-stream");
+}
+
+std::string encode_onedrive_share_token(std::string_view share_url) {
+  if (share_url.empty()) return {};
+  if (share_url.size() > 2 && share_url[0] == 'u' && share_url[1] == '!') {
+    return std::string(share_url);
+  }
+  return "u!" + base64url_encode(
+                    reinterpret_cast<const uint8_t *>(share_url.data()),
+                    share_url.size());
+}
+
+std::string convert_onedrive_direct_download_url(std::string_view share_url) {
+  if (share_url.empty()) return {};
+  std::string url(share_url);
+  // SharePoint / OneDrive for Business web links accept ?download=1 / &download=1.
+  if (url.find("sharepoint.com") != std::string::npos ||
+      url.find("sharepoint.cn") != std::string::npos ||
+      url.find("sharepoint.us") != std::string::npos) {
+    if (url.find("download=1") != std::string::npos) return url;
+    return url + (url.find('?') == std::string::npos ? "?download=1"
+                                                     : "&download=1");
+  }
+  // Consumer OneDrive sharing URLs convert cleanly via the Graph/OneDrive
+  // shares API direct content redirect.
+  return "https://api.onedrive.com/v1.0/shares/" +
+         encode_onedrive_share_token(share_url) + "/root/content";
+}
+
+bool is_link_export_extension(std::string_view ext) {
+  std::string lower(ext);
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return std::tolower(c); });
+  if (!lower.empty() && lower[0] == '.') lower.erase(0, 1);
+  return lower == "desktop" || lower == "url" || lower == "webloc" ||
+         lower == "link.html";
+}
+
+static std::string xml_html_escape(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (char c : s) {
+    switch (c) {
+      case '&':
+        out += "&amp;";
+        break;
+      case '<':
+        out += "&lt;";
+        break;
+      case '>':
+        out += "&gt;";
+        break;
+      case '"':
+        out += "&quot;";
+        break;
+      case '\'':
+        out += "&#39;";
+        break;
+      default:
+        out.push_back(c);
+        break;
+    }
+  }
+  return out;
+}
+
+std::string generate_cloud_link_file_content(std::string_view ext,
+                                             std::string_view name,
+                                             std::string_view web_url) {
+  std::string lower(ext);
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return std::tolower(c); });
+  if (!lower.empty() && lower[0] == '.') lower.erase(0, 1);
+
+  if (lower == "desktop") {
+    return "[Desktop Entry]\nIcon=text-html\nType=Link\nName=" +
+           std::string(name) + "\nURL[$e]=" + std::string(web_url) + "\n";
+  }
+  if (lower == "url") {
+    return "[InternetShortcut]\r\nURL=" + std::string(web_url) + "\r\n";
+  }
+  if (lower == "webloc") {
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+           "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+           "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+           "<plist version=\"1.0\">\n<dict>\n\t<key>URL</key>\n\t<string>" +
+           xml_html_escape(web_url) + "</string>\n</dict>\n</plist>\n";
+  }
+  // Default: .link.html
+  std::string esc_url = xml_html_escape(web_url);
+  std::string esc_name = xml_html_escape(name);
+  return "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+         "<meta http-equiv=\"refresh\" content=\"0; url=" +
+         esc_url + "\"><title>" + esc_name +
+         "</title></head><body><a href=\"" + esc_url + "\">" + esc_name +
+         "</a></body></html>\n";
+}
+
+int validate_baidu_filename(std::string_view name) {
+  if (name.empty() || name == "." || name == "..") return -EINVAL;
+  if (name.size() > kMaxPosixNameLength) return -ENAMETOOLONG;
+  for (unsigned char c : name) {
+    if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == ':' ||
+        c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+      return -EINVAL;
+    }
+  }
+  return 0;
 }
 
 }  // namespace clouddrive

@@ -496,6 +496,7 @@ std::string UploadJournal::serialize_entry(const UploadJournalEntry &e) {
       num_kv("created_at", static_cast<int64_t>(e.created_at)),
       num_kv("updated_at", static_cast<int64_t>(e.updated_at)),
       num_kv("next_retry_at", static_cast<int64_t>(e.next_retry_at)),
+      num_kv("desired_mtime_sec", static_cast<int64_t>(e.desired_mtime_sec)),
   };
 
   std::string out = "{\n";
@@ -544,6 +545,8 @@ bool UploadJournal::parse_entry(std::string_view text,
   e.created_at = static_cast<time_t>(json_int(doc["created_at"], 0));
   e.updated_at = static_cast<time_t>(json_int(doc["updated_at"], 0));
   e.next_retry_at = static_cast<time_t>(json_int(doc["next_retry_at"], 0));
+  e.desired_mtime_sec =
+      static_cast<time_t>(json_int(doc["desired_mtime_sec"], 0));
 
   *out = std::move(e);
   return true;
@@ -1283,6 +1286,67 @@ void UploadJournal::update_target_id_for_path(const std::string &norm_path,
     eit->second.target_id = target_id;
     persist_entry_locked(eit->second);
   }
+}
+
+bool UploadJournal::set_desired_mtime_for_path(const std::string &norm_path,
+                                               time_t mtime_sec) {
+  std::lock_guard<std::mutex> l(mu_);
+  auto pit = path_to_id_.find(norm_path);
+  if (pit == path_to_id_.end()) return false;
+  auto eit = entries_.find(pit->second);
+  if (eit == entries_.end()) return false;
+  if (eit->second.state != JournalState::kRetryPending &&
+      eit->second.state != JournalState::kUploading) {
+    return false;
+  }
+  eit->second.desired_mtime_sec = mtime_sec;
+  eit->second.updated_at = time(nullptr);
+  persist_entry_locked(eit->second);
+  return true;
+}
+
+int UploadJournal::resolve_conflict(const std::string &entry_id, bool retry) {
+  if (entry_id.empty()) return -EINVAL;
+  bool should_remove_files = false;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    auto it = entries_.find(entry_id);
+    if (it == entries_.end()) return -ENOENT;
+    if (in_flight_.count(entry_id) != 0) return -EBUSY;
+    if (it->second.state != JournalState::kConflict &&
+        it->second.state != JournalState::kFailed) {
+      return -EINVAL;
+    }
+    if (!retry) {
+      auto pit = path_to_id_.find(it->second.path);
+      if (pit != path_to_id_.end() && pit->second == entry_id) {
+        path_to_id_.erase(pit);
+      }
+      entries_.erase(it);
+      should_remove_files = true;
+    } else {
+      if (!verify_data_file(it->second)) return -ENOENT;
+      if (in_flight_paths_.count(it->second.path) != 0) return -EBUSY;
+      // Clear expected_version on conflict retry so the forced overwrite
+      // succeeds against the newer remote version.
+      if (it->second.state == JournalState::kConflict) {
+        it->second.expected_version.clear();
+        it->second.remote_version.clear();
+      }
+      it->second.state = JournalState::kRetryPending;
+      it->second.attempts = 0;
+      it->second.last_error = 0;
+      it->second.next_retry_at = 0;
+      it->second.updated_at = time(nullptr);
+      int pr = persist_entry_locked(it->second);
+      if (pr < 0) return pr;
+      path_to_id_[it->second.path] = entry_id;
+    }
+  }
+  if (should_remove_files) {
+    remove_files(entry_id);
+  }
+  return 0;
 }
 
 bool UploadJournal::has_due_pending(time_t now) {

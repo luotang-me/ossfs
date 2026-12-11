@@ -117,6 +117,18 @@ struct DriveItem {
   std::string labels;
   // Provider web view URL (Google Drive webViewLink, OneDrive webUrl).
   std::string web_url;
+  // P2 extended item fields (kept after existing fields for aggregate init compat):
+  // Creation / birth time (OneDrive fileSystemInfo.createdDateTime, Google Drive createdTime).
+  struct timespec btime = {};
+  std::string crc32_hash;
+  // OneDrive / SharePoint malware facet (infected item detection + AVOverride).
+  bool has_malware = false;
+  std::string malware_desc;
+  bool has_augmented_permissions = false;
+  // Google Drive extra writable/readable metadata (exposed via xattrs).
+  std::string description;
+  bool starred = false;
+  std::string folder_color_rgb;
 
   const std::string &effective_id() const {
     return shortcut_target_id.empty() ? id : shortcut_target_id;
@@ -145,10 +157,34 @@ bool is_hex_md5(std::string_view s);
 bool is_hex_sha1(std::string_view s);
 // True when s is a 64-character hexadecimal SHA-256 string.
 bool is_hex_sha256(std::string_view s);
+// True when s is an 8-character hexadecimal CRC32 string.
+bool is_hex_crc32(std::string_view s);
 // True when s looks like a 28-character standard Base64 QuickXorHash.
 bool is_quick_xor_hash(std::string_view s);
 // Case-insensitive ASCII string comparison.
 bool ascii_equals_ignore_case(std::string_view a, std::string_view b);
+
+// Infers a standard MIME type from a filename extension (defaulting to
+// "application/octet-stream").
+std::string infer_mime_type(std::string_view filename);
+
+// Encodes a OneDrive/SharePoint sharing URL into the Graph /shares/{token}
+// format ("u!<base64url-without-padding>").
+std::string encode_onedrive_share_token(std::string_view share_url);
+
+// Converts a OneDrive/SharePoint web sharing URL into a direct-download URL.
+std::string convert_onedrive_direct_download_url(std::string_view share_url);
+
+// Link-file export helpers for Google Docs (.desktop, .url, .webloc, .link.html).
+bool is_link_export_extension(std::string_view ext);
+std::string generate_cloud_link_file_content(std::string_view ext,
+                                             std::string_view name,
+                                             std::string_view web_url);
+
+// Checks whether a Baidu Netdisk filename segment violates Baidu server rules
+// (illegal chars \ : * ? " < > |, control chars, or >255 UTF-8 bytes) before
+// hitting errno 31062. Returns 0 when valid or -EINVAL / -ENAMETOOLONG.
+int validate_baidu_filename(std::string_view name);
 
 // Reversible rclone-compatible filename encoding for OneDrive / SharePoint:
 // maps illegal Windows/SharePoint characters (\ : * ? " < > |), control chars

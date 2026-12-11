@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "cd_admin.h"
 #include "cd_api.h"
 #include "cd_id_cache.h"
 #include "cd_journal.h"
@@ -44,10 +45,16 @@ struct CloudDriveShared {
   std::shared_ptr<UploadJournal> journal;
   std::shared_ptr<TpsPacer> pacer;
   std::shared_ptr<HttpConcurrencyLimiter> concurrency_limiter;
+  std::shared_ptr<BandwidthLimiter> bw_limiter;
   std::shared_ptr<SharedEndpointResolver> shared_resolver;
   std::shared_ptr<SparseReadCache> read_cache;
   std::shared_ptr<CloudProviderShared> provider_shared;
   std::atomic<bool> fast_list_running{false};
+  std::atomic<bool> offline_mode{false};
+  std::atomic<bool> force_poll_requested{false};
+  std::atomic<uint64_t> last_sighup_epoch{0};
+  std::vector<std::string> parsed_ignore_patterns;
+  std::unique_ptr<CloudDriveAdminServer> admin_server;
   std::mutex swr_mu;
   std::unordered_set<std::string> swr_refreshing;
 
@@ -84,6 +91,10 @@ struct CloudDriveShared {
   std::vector<std::shared_ptr<BatchRevalidateSlot>> batch_reval_queue;
 
   void save_meta_cache_if_dirty(bool force);
+  void forget_all_caches();
+  void check_sighup_forget();
+  bool is_ignored_path(std::string_view norm_path) const;
+  std::string handle_admin_command(std::string_view cmd_line);
 
   // Background async-writeback worker pool (only started when
   // config.async_writeback is true and a Photon store factory is available).
@@ -243,6 +254,12 @@ class CloudDriveStore : public IObjStore {
 
   // Creates (or returns) a public share link URL for path.
   int create_public_link(std::string_view path, std::string *url_out);
+  int create_public_link(std::string_view path, const ShareLinkOptions &opts,
+                         std::string *url_out,
+                         std::string *permission_id_out = nullptr);
+  int revoke_permission(std::string_view path, const std::string &permission_id);
+  int invite_permission(std::string_view path, const ShareLinkOptions &opts,
+                        std::string *permission_id_out = nullptr);
 
   int is_dir_empty(std::string_view path, bool &is_empty) override;
 
@@ -298,11 +315,21 @@ class CloudDriveStore : public IObjStore {
 
   int statfs(struct statvfs *stbuf) override;
 
+  int set_xattr(std::string_view path, const char *name, const char *value,
+                size_t size, int flags) override;
   int get_xattr(std::string_view path, const char *name, char *value,
                 size_t size) override;
   int list_xattr(std::string_view path, char *list, size_t size) override;
 
  private:
+  std::string canonicalize_path(std::string_view path,
+                                bool *had_trailing_slash = nullptr) const;
+  bool is_offline() const {
+    return shared_->config.offline_fallback &&
+           shared_->offline_mode.load(std::memory_order_acquire);
+  }
+  void note_network_result(int r) const;
+  int resolve_lost_and_found_child(std::string_view name, DriveItem *out);
   int revalidate_stale_entry(const std::string &norm_path,
                              const DriveItem &stale, DriveItem *out,
                              bool *needs_rewalk);

@@ -59,6 +59,7 @@ struct CloudDriveConfig {
   std::string upload_base_url;
 
   std::string drive_id;
+  std::string drive_type;  // OneDrive: "personal", "business", "documentLibrary"
   std::string root_folder_id;
 
   // OneDrive / SharePoint enterprise & national cloud options:
@@ -122,6 +123,16 @@ struct CloudDriveConfig {
   std::string link_scope = "anonymous";
   std::string link_type = "view";
   std::string link_password;
+  std::string link_expiration;  // Optional ISO-8601 expirationDateTime
+  // OneDrive: expose OneNote notebook packages (read-only) instead of hiding.
+  bool expose_onenote_files = false;
+  // OneDrive: mount a shared folder/file URL directly via /shares/u!.../driveItem.
+  std::string share_url;
+  // OneDrive: pass deferCommit:true in createUploadSession and commit via final POST.
+  bool od_defer_commit = false;
+  // Azure AD X.509 certificate JWT client_assertion for client_credentials auth.
+  std::string client_cert_file;
+  std::string client_cert_key_file;
 
   // Google Drive: move deleted items to the trash instead of deleting them.
   bool use_trash = true;
@@ -163,14 +174,31 @@ struct CloudDriveConfig {
   std::string resource_key;
   // Google Drive: per-user quota attribution parameter (?quotaUser=...).
   std::string quota_user;
-  // Google Drive: Service Account JSON key file or inline JSON string for
+  // Google Drive: Service Account JSON key file, inline JSON string, or
+  // directory of *.json Service Account files (multi-SA rotation pool) for
   // RS256 JWT authentication (plus optional Workspace user email to impersonate
   // via JWT "sub"), and env_auth for Google Application Default Credentials
-  // ($GOOGLE_APPLICATION_CREDENTIALS or gcloud ADC JSON).
+  // ($GOOGLE_APPLICATION_CREDENTIALS, gcloud ADC, impersonated_service_account,
+  // external_account, or GCP Metadata Server).
   std::string service_account_file;
   std::string service_account_credentials;
+  std::string service_account_dir;
   bool env_auth = false;
+  std::string gcp_metadata_url;
   std::string impersonate;
+  // Google Drive: mount hidden application data space (&spaces=appDataFolder).
+  bool use_app_data_folder = false;
+  // Google Drive: useDomainAdminAccess=true for Shared Drive admin discovery.
+  bool use_domain_admin_access = false;
+  // Google Drive: comma-separated Workspace label IDs for includeLabels=.
+  std::string include_labels;
+  // Google Drive: expose Google Docs without a standard export format as link
+  // files (.link.html) instead of hiding them.
+  bool show_all_gdocs = false;
+  // Google Drive: pre-allocate file IDs via files.generateIds for idempotent uploads.
+  bool use_generate_ids = false;
+  // Google Drive: expose orphaned items (no parents) under virtual /lost+found.
+  bool expose_lost_and_found = false;
   // Extended metadata opt-ins exposed as read-only xattrs
   // (user.clouddrive.owner / permissions / labels / web_url).
   bool metadata_owner = false;
@@ -214,6 +242,14 @@ struct CloudDriveConfig {
   // (default 256, max 2048).
   uint64_t baidu_prefetch_streams = 4;
   uint64_t baidu_stream_precreate_slots = 256;
+  // Baidu Netdisk: download API mode ("official", "crack", "crack_video"),
+  // custom User-Agent for crack modes, opt-in search-assisted cold lookup, and
+  // external OAuth refresh proxy (use_online_api / api_url_address).
+  std::string download_api = "official";
+  std::string custom_crack_ua;
+  bool baidu_search_lookup = false;
+  bool use_online_api = false;
+  std::string api_url_address;
 
   bool tls_verify = true;
   std::string ca_file;
@@ -331,6 +367,23 @@ struct CloudDriveConfig {
   uint64_t max_http_inflight = 0;
   uint64_t max_host_inflight = 0;
 
+  // Cross-cloud VFS operational controls:
+  // Unix domain socket for live `ossfs2 admin ...` control plane.
+  std::string admin_socket_path;
+  // Opt-in degraded read-only offline fallback (mount/serve from meta_cache.bin
+  // + SparseReadCache when network/cloud is unreachable).
+  bool offline_fallback = false;
+  // Process-wide byte-rate bandwidth caps (bytes/sec, 0 = unlimited).
+  uint64_t bwlimit_up = 0;
+  uint64_t bwlimit_down = 0;
+  // Path matching & write guards:
+  bool normalize_unicode_nfc = false;
+  bool case_insensitive = false;
+  uint64_t large_file_read_only = 0;
+  std::string ignore_patterns;
+  uint64_t disk_space_total_size = 0;
+  bool no_modtime = false;
+
   // Fills provider defaults for endpoints and validates required fields.
   // Returns 0 or a negative errno with *error describing the problem.
   int finalize(std::string *error);
@@ -365,6 +418,18 @@ class OAuthTokenManager {
                        uint64_t *generation, bool force_refresh = false,
                        uint64_t rejected_generation = 0);
 
+  // Advances to the next Service Account in service_account_dir pool (e.g. on
+  // Google Drive 403 userRateLimitExceeded). Returns true if rotated to a
+  // different SA.
+  bool rotate_service_account();
+  size_t service_account_pool_size() const {
+    return sa_pool_.size();
+  }
+  size_t current_service_account_index() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return sa_pool_index_;
+  }
+
   // Seconds before expiry at which a token is treated as expired.
   static constexpr time_t kExpiryMarginSec = 120;
   // A failed refresh is not retried by other callers for this long, so a
@@ -376,18 +441,42 @@ class OAuthTokenManager {
               std::string *access_token, time_t *expires_at,
               std::string *new_refresh_token);
   int build_service_account_jwt(std::string *assertion_out);
+  int build_azure_cert_jwt(std::string *assertion_out);
+  int refresh_gcp_metadata(IHttpTransport *transport,
+                           std::string *access_token, time_t *expires_at);
+  int refresh_impersonated_adc(IHttpTransport *transport,
+                               std::string *access_token, time_t *expires_at);
+  int refresh_external_account_adc(IHttpTransport *transport,
+                                   std::string *access_token,
+                                   time_t *expires_at);
+  int refresh_baidu_online_api(IHttpTransport *transport,
+                               const std::string &refresh_token,
+                               std::string *access_token, time_t *expires_at,
+                               std::string *new_refresh_token);
   void persist_tokens(const std::string &refresh_token,
                       const std::string &access_token, time_t expires_at);
 
   CloudDriveConfig cfg_;
   const std::string config_path_;
 
-  // Loaded once from service_account_file, service_account_credentials, or
-  // Google Application Default Credentials (env_auth).
-  std::string sa_client_email_;
-  std::string sa_private_key_pem_;
-  std::string sa_private_key_id_;
+  struct ServiceAccountCred {
+    std::string client_email;
+    std::string private_key_pem;
+    std::string private_key_id;
+    std::string token_uri;
+  };
+  // Loaded once from service_account_file, service_account_credentials,
+  // service_account_dir, or Google Application Default Credentials (env_auth).
+  std::vector<ServiceAccountCred> sa_pool_;
+  size_t sa_pool_index_ = 0;
   bool use_service_account_ = false;
+  bool use_gcp_metadata_ = false;
+  bool use_impersonated_adc_ = false;
+  bool use_external_account_adc_ = false;
+  std::string adc_raw_json_;
+  std::string azure_cert_pem_;
+  std::string azure_key_pem_;
+  bool use_azure_cert_ = false;
 
   std::mutex mu_;
   std::string access_token_;

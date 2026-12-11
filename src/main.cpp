@@ -42,6 +42,7 @@
 #include "fs/fs.h"
 #include "fuse_adapter_ll.h"
 #include "options.h"
+#include "oss/clouddrive/cd_admin.h"
 #include "oss/clouddrive/cd_authorize.h"
 #include "oss/clouddrive/cd_store.h"
 #include "oss/oss_store.h"
@@ -799,6 +800,10 @@ static void test_handler(int sig) {
   LOG_INFO("[TestSignalHandler] thread ` got `", syscall(SYS_gettid), sig);
 }
 
+static void clouddrive_sighup_handler(int /*sig*/) {
+  OssFileSystem::clouddrive::signal_clouddrive_cache_forget();
+}
+
 static int set_one_signal_handler(int sig, void (*handler)(int)) {
   struct sigaction sa;
   struct sigaction old_sa;
@@ -935,6 +940,17 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     if (fuse_set_signal_handlers(session) != 0) {
       LOG_ERROR("set_signal_handlers failed with error: `", strerror(errno));
       goto sighandler_error;
+    }
+
+    if (fs_options.storage_backend ==
+        OssFileSystem::IObjStore::StorageBackend::kCloudDrive) {
+      struct sigaction hup_sa {};
+      hup_sa.sa_handler = clouddrive_sighup_handler;
+      sigemptyset(&hup_sa.sa_mask);
+      hup_sa.sa_flags = SA_RESTART;
+      if (sigaction(SIGHUP, &hup_sa, nullptr) == 0) {
+        LOG_INFO("installed SIGHUP cache-forget handler for CloudDrive mount");
+      }
     }
 
     if (FLAGS_enable_test_signal_handler) {
@@ -1303,15 +1319,27 @@ int main(int argc, char *argv[]) {
   sub_authorize->add_flag("--allow_no_refresh_token,--allow-no-refresh-token",
                           auth_opts.allow_no_refresh_token,
                           "Allow token responses without refresh_token");
+  sub_authorize->add_flag(
+      "--use_domain_admin_access,--use-domain-admin-access",
+      auth_opts.use_domain_admin_access,
+      "Google Drive: pass useDomainAdminAccess=true when listing Shared Drives");
 
   std::string link_config_path;
   std::string link_remote_path;
   std::string link_scope_opt;
   std::string link_type_opt;
+  std::string link_role_opt;
   std::string link_password_opt;
+  std::string link_expire_opt;
+  std::string link_domain_opt;
+  std::string link_revoke_opt;
+  std::string link_invite_opt;
+  bool link_direct_opt = false;
+  bool link_allow_discovery_opt = false;
+  bool link_notify_opt = false;
   CLI::App *sub_link = app.add_subcommand(
       "link",
-      "Create a public share link for a file or folder on Google Drive or "
+      "Create, invite, or revoke share links/permissions on Google Drive or "
       "OneDrive.");
   sub_link
       ->add_option("-c,--config", link_config_path,
@@ -1323,11 +1351,44 @@ int main(int argc, char *argv[]) {
                    "Path inside the cloud drive mount (e.g. /dir/file.txt)")
       ->required();
   sub_link->add_option("--scope", link_scope_opt,
-                       "OneDrive link scope: anonymous, organization, users");
+                       "Link scope: anonymous/anyone, organization/domain, users");
   sub_link->add_option("--type", link_type_opt,
                        "OneDrive link type: view, edit, embed");
+  sub_link->add_option("--role", link_role_opt,
+                       "Permission role: reader/view, writer/edit, commenter");
   sub_link->add_option("--password", link_password_opt,
                        "Optional OneDrive link password");
+  sub_link->add_option("--expire", link_expire_opt,
+                       "Optional RFC 3339 link expiration timestamp");
+  sub_link->add_option("--domain", link_domain_opt,
+                       "Google Workspace domain (with --scope domain)");
+  sub_link->add_flag("--direct", link_direct_opt,
+                     "Convert OneDrive sharing URL to a direct-download URL");
+  sub_link->add_flag("--allow_discovery,--allow-discovery",
+                     link_allow_discovery_opt,
+                     "Google Drive: allow file discovery by search");
+  sub_link->add_flag("--notify", link_notify_opt,
+                     "Send email notification when inviting users");
+  sub_link->add_option("--revoke", link_revoke_opt,
+                       "Revoke an existing permission ID on REMOTE_PATH");
+  sub_link->add_option("--invite", link_invite_opt,
+                       "Invite a user email address to access REMOTE_PATH");
+
+  std::string cd_admin_socket;
+  std::vector<std::string> cd_admin_args;
+  CLI::App *sub_cd_admin = app.add_subcommand(
+      "admin",
+      "Send live control commands to a running CloudDrive mount over its UDS "
+      "admin socket (cd-status, cd-forget, cd-refresh, cd-poll-now, cd-queue, "
+      "cd-resolve-conflict, cd-read-cache-purge).");
+  sub_cd_admin
+      ->add_option("-s,--socket", cd_admin_socket,
+                   "Path to CloudDrive admin_socket_path UDS socket")
+      ->required();
+  sub_cd_admin
+      ->add_option("CMD", cd_admin_args,
+                   "Admin command and arguments (e.g. cd-status)")
+      ->required();
 
   app.add_flag("-v,--version", show_version, "Show version");
 
@@ -1644,6 +1705,7 @@ int main(int argc, char *argv[]) {
     if (!link_scope_opt.empty()) cfg.link_scope = link_scope_opt;
     if (!link_type_opt.empty()) cfg.link_type = link_type_opt;
     if (!link_password_opt.empty()) cfg.link_password = link_password_opt;
+    if (!link_expire_opt.empty()) cfg.link_expiration = link_expire_opt;
     if (cfg.finalize(&err) < 0) {
       fprintf(stderr, "ERROR: %s\n", err.c_str());
       return 1;
@@ -1653,6 +1715,7 @@ int main(int argc, char *argv[]) {
     cfg.async_writeback = false;
     cfg.read_cache = false;
     cfg.persist_meta_cache = false;
+    cfg.admin_socket_path.clear();
     cfg.journal_dir.clear();
     if (cfg.ca_file.empty() && !SSLProbe::setup_ssl_env()) {
       LOG_WARN("Failed to probe system SSL CA bundle");
@@ -1671,14 +1734,74 @@ int main(int argc, char *argv[]) {
     auto *cd_store =
         static_cast<OssFileSystem::clouddrive::CloudDriveStore *>(
             raw_store.get());
+
+    if (!link_revoke_opt.empty()) {
+      int rr = cd_store->revoke_permission(link_remote_path, link_revoke_opt);
+      if (rr < 0) {
+        fprintf(stderr, "ERROR: revoke_permission failed for %s (%s): %s (%d)\n",
+                link_remote_path.c_str(), link_revoke_opt.c_str(),
+                strerror(-rr), rr);
+        return 1;
+      }
+      printf("OK revoked permission %s\n", link_revoke_opt.c_str());
+      return 0;
+    }
+
+    OssFileSystem::clouddrive::ShareLinkOptions lopts;
+    lopts.role = !link_role_opt.empty() ? link_role_opt : link_type_opt;
+    lopts.scope = link_scope_opt;
+    lopts.password = link_password_opt;
+    lopts.expiration_iso = link_expire_opt;
+    lopts.domain = link_domain_opt;
+    lopts.email = link_invite_opt;
+    lopts.allow_discovery = link_allow_discovery_opt;
+    lopts.send_notification = link_notify_opt;
+    lopts.direct_download = link_direct_opt;
+
+    if (!link_invite_opt.empty()) {
+      std::string perm_id;
+      int ir = cd_store->invite_permission(link_remote_path, lopts, &perm_id);
+      if (ir < 0) {
+        fprintf(stderr, "ERROR: invite_permission failed for %s: %s (%d)\n",
+                link_remote_path.c_str(), strerror(-ir), ir);
+        return 1;
+      }
+      if (!perm_id.empty()) {
+        printf("OK invited %s (permission_id=%s)\n", link_invite_opt.c_str(),
+               perm_id.c_str());
+      } else {
+        printf("OK invited %s\n", link_invite_opt.c_str());
+      }
+      return 0;
+    }
+
     std::string url;
-    int lr = cd_store->create_public_link(link_remote_path, &url);
+    std::string perm_id;
+    int lr =
+        cd_store->create_public_link(link_remote_path, lopts, &url, &perm_id);
     if (lr < 0) {
       fprintf(stderr, "ERROR: create_public_link failed for %s: %s (%d)\n",
               link_remote_path.c_str(), strerror(-lr), lr);
       return 1;
     }
     printf("%s\n", url.c_str());
+    return 0;
+  } else if (sub_cd_admin->parsed()) {
+    std::string cmd_line;
+    for (size_t i = 0; i < cd_admin_args.size(); i++) {
+      if (i > 0) cmd_line += ' ';
+      cmd_line += cd_admin_args[i];
+    }
+    std::string resp;
+    int ar = OssFileSystem::clouddrive::send_admin_command(cd_admin_socket,
+                                                           cmd_line, &resp);
+    if (ar < 0) {
+      fprintf(stderr, "ERROR: admin socket %s failed: %s (%d)\n",
+              cd_admin_socket.c_str(), strerror(-ar), ar);
+      return 1;
+    }
+    printf("%s", resp.c_str());
+    if (resp.compare(0, 5, "ERROR") == 0) return 1;
     return 0;
   } else {
     printf("%s", app.help().c_str());

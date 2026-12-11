@@ -358,13 +358,18 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
     if (to_set & FUSE_SET_ATTR_MTIME_NOW) {
       clock_gettime(CLOCK_REALTIME, &new_mtime);
     }
-    if (is_cloud_drive_mode() &&
-        (inode->is_dir() || !static_cast<FileInode *>(inode)->is_dirty_file())) {
+    if (is_cloud_drive_mode()) {
       int64_t mtime_ms =
           new_mtime.tv_sec * 1000 + new_mtime.tv_nsec / 1000000;
-      int r = PERFORM_BACKGROUND_OBJ_REQUEST(this, set_times, ref.inode_path,
-                                             mtime_ms, mtime_ms);
-      if (r < 0 && r != -ENOSYS && r != -ENOTSUP) return r;
+      if (inode->is_dir() || !static_cast<FileInode *>(inode)->is_dirty_file()) {
+        int r = PERFORM_BACKGROUND_OBJ_REQUEST(this, set_times, ref.inode_path,
+                                               mtime_ms, mtime_ms);
+        if (r < 0 && r != -ENOSYS && r != -ENOTSUP) return r;
+      } else {
+        auto *finode = static_cast<FileInode *>(inode);
+        finode->has_pending_mtime = true;
+        finode->pending_mtime_ms = mtime_ms;
+      }
     }
     inode->update_attr(inode->attr.size, new_mtime);
   } else if (to_set & FUSE_SET_ATTR_SIZE) {
@@ -1752,7 +1757,9 @@ int OssFs::flock(uint64_t nodeid, void *fh, int op, uint64_t lock_owner) {
 
 int OssFs::setxattr(uint64_t nodeid, const char *name, const char *value,
                     size_t size, int flags) {
-  if (!is_hdfs_mode() || !options_.enable_xattr) return -ENOTSUP;
+  if (!((is_hdfs_mode() && options_.enable_xattr) || is_cloud_drive_mode())) {
+    return -ENOTSUP;
+  }
 
   GET_INODE_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(nodeid);
   std::unique_lock<std::shared_mutex> l(ref.inode->inode_lock);

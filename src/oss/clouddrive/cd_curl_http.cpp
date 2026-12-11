@@ -821,6 +821,14 @@ class CurlHttpTransport final : public IHttpTransport {
       curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME,
                        static_cast<long>(low_speed_sec));
     }
+    if (opts_.max_send_speed > 0) {
+      curl_easy_setopt(easy, CURLOPT_MAX_SEND_SPEED_LARGE,
+                       static_cast<curl_off_t>(opts_.max_send_speed));
+    }
+    if (opts_.max_recv_speed > 0) {
+      curl_easy_setopt(easy, CURLOPT_MAX_RECV_SPEED_LARGE,
+                       static_cast<curl_off_t>(opts_.max_recv_speed));
+    }
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS,
                      std::min<long>(timeout_ms, 30000L));
     if (req.cancel_token != nullptr || is_bulk) {

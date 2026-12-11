@@ -46,11 +46,14 @@ static bool is_in_subtree(const std::string &key, const std::string &root) {
 constexpr uint64_t kMaxNegativeTtlUs = 2ULL * 1000 * 1000;
 
 IdPathCache::IdPathCache(uint64_t dir_ttl_us, uint64_t file_ttl_us,
-                         size_t max_entries)
+                         size_t max_entries, bool retain_expired,
+                         bool case_insensitive)
     : dir_ttl_us_(dir_ttl_us),
       file_ttl_us_(file_ttl_us),
       negative_ttl_us_(std::min(file_ttl_us, kMaxNegativeTtlUs)),
-      max_entries_(max_entries) {}
+      max_entries_(max_entries),
+      retain_expired_(retain_expired),
+      case_insensitive_(case_insensitive) {}
 
 uint64_t IdPathCache::now_us() {
   return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -101,8 +104,9 @@ IdPathCache::LookupStatus IdPathCache::lookup(const std::string &path,
   if (it != map_.end()) {
     if (it->second.expire_at_us <= now) {
       // Retain expired positive entries carrying an HTTP ETag or Baidu fs_id
-      // so resolve_path can revalidate via conditional GET / batch refresh.
-      if (it->second.is_negative || !is_revalidatable(it->second.item)) {
+      // (or all positive entries when offline_fallback retains expired state).
+      if (it->second.is_negative ||
+          (!retain_expired_ && !is_revalidatable(it->second.item))) {
         erase_entry_locked(it);
       }
     } else if (it->second.is_negative) {
@@ -113,6 +117,24 @@ IdPathCache::LookupStatus IdPathCache::lookup(const std::string &path,
       if (out) *out = it->second.item;
       DECLARE_METRIC_VALUE(cd_id_cache_hit, Metric::kInternalMetrics, 0, 0, 1);
       return LookupStatus::kHit;
+    }
+  }
+  if (case_insensitive_ && path != "/") {
+    std::string_view parent_sv, name_sv;
+    split_path(path, &parent_sv, &name_sv);
+    std::string prefix = (parent_sv == "/") ? "/" : (std::string(parent_sv) + "/");
+    for (auto cit = map_.lower_bound(prefix); cit != map_.end(); ++cit) {
+      if (cit->first.compare(0, prefix.size(), prefix) != 0) break;
+      if (cit->first.size() == prefix.size()) continue;
+      if (cit->first.find('/', prefix.size()) != std::string::npos) continue;
+      if (cit->second.is_negative || cit->second.expire_at_us <= now) continue;
+      std::string_view cname(cit->first.data() + prefix.size(),
+                             cit->first.size() - prefix.size());
+      if (ascii_equals_ignore_case(cname, name_sv)) {
+        if (out) *out = cit->second.item;
+        DECLARE_METRIC_VALUE(cd_id_cache_hit, Metric::kInternalMetrics, 0, 0, 1);
+        return LookupStatus::kHit;
+      }
     }
   }
   if (path != "/" && !complete_dirs_.empty()) {
@@ -146,6 +168,57 @@ bool IdPathCache::get_stale(const std::string &path, DriveItem *out) {
   }
   if (out) *out = it->second.item;
   return true;
+}
+
+bool IdPathCache::get_stale_any(const std::string &path, DriveItem *out) {
+  std::lock_guard<std::mutex> l(mu_);
+  auto it = map_.find(path);
+  if (it == map_.end() || it->second.is_negative) return false;
+  if (out) *out = it->second.item;
+  return true;
+}
+
+bool IdPathCache::list_cached_dir_any(const std::string &dir_path,
+                                      std::vector<DriveItem> *out) {
+  out->clear();
+  std::lock_guard<std::mutex> l(mu_);
+  auto dir_it = map_.find(dir_path);
+  bool known_dir = (dir_it != map_.end() && !dir_it->second.is_negative &&
+                    dir_it->second.item.is_dir) ||
+                   complete_dirs_.count(dir_path) != 0;
+  std::string prefix = (dir_path == "/") ? "/" : (dir_path + "/");
+  for (auto it = map_.lower_bound(prefix); it != map_.end(); ++it) {
+    if (it->first.compare(0, prefix.size(), prefix) != 0) break;
+    if (it->first.size() == prefix.size()) continue;
+    if (it->first.find('/', prefix.size()) != std::string::npos) continue;
+    if (!it->second.is_negative) {
+      out->push_back(it->second.item);
+    }
+  }
+  return known_dir || !out->empty();
+}
+
+bool IdPathCache::lookup_case_insensitive(const std::string &parent_path,
+                                          std::string_view name,
+                                          std::string *matched_path_out,
+                                          DriveItem *out) {
+  uint64_t now = now_us();
+  std::lock_guard<std::mutex> l(mu_);
+  std::string prefix = (parent_path == "/") ? "/" : (parent_path + "/");
+  for (auto it = map_.lower_bound(prefix); it != map_.end(); ++it) {
+    if (it->first.compare(0, prefix.size(), prefix) != 0) break;
+    if (it->first.size() == prefix.size()) continue;
+    if (it->first.find('/', prefix.size()) != std::string::npos) continue;
+    if (it->second.is_negative || it->second.expire_at_us <= now) continue;
+    std::string_view child_name(it->first.data() + prefix.size(),
+                                it->first.size() - prefix.size());
+    if (ascii_equals_ignore_case(child_name, name)) {
+      if (matched_path_out) *matched_path_out = it->first;
+      if (out) *out = it->second.item;
+      return true;
+    }
+  }
+  return false;
 }
 
 void IdPathCache::ensure_capacity_locked(const std::string &path,

@@ -17,7 +17,9 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -193,6 +195,80 @@ class HttpConcurrencyLimiter {
   std::atomic<uint64_t> peak_global_{0};
 };
 
+// Process-wide GCRA byte-rate bandwidth limiter shared across all per-vCPU
+// stores (supports independent upload and download byte/sec limits).
+class BandwidthLimiter {
+ public:
+  BandwidthLimiter(uint64_t up_bps, uint64_t down_bps)
+      : up_bps_(up_bps), down_bps_(down_bps) {}
+
+  bool consume_up(uint64_t bytes, const CancelTokenPtr &cancel = nullptr);
+  bool consume_down(uint64_t bytes, const CancelTokenPtr &cancel = nullptr);
+
+  uint64_t up_bps() const {
+    return up_bps_;
+  }
+  uint64_t down_bps() const {
+    return down_bps_;
+  }
+  uint64_t total_up_bytes() const {
+    return total_up_.load(std::memory_order_relaxed);
+  }
+  uint64_t total_down_bytes() const {
+    return total_down_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  bool consume_bucket(std::mutex &mu, uint64_t &next_allowed_us, uint64_t bps,
+                      uint64_t bytes, std::atomic<uint64_t> &counter,
+                      const CancelTokenPtr &cancel);
+  const uint64_t up_bps_;
+  const uint64_t down_bps_;
+  std::mutex up_mu_;
+  uint64_t up_next_us_ = 0;
+  std::mutex down_mu_;
+  uint64_t down_next_us_ = 0;
+  std::atomic<uint64_t> total_up_{0};
+  std::atomic<uint64_t> total_down_{0};
+};
+
+struct ShareLinkOptions {
+  std::string role;            // "reader"/"view", "writer"/"edit", "commenter", "embed"
+  std::string scope;           // "anonymous"/"anyone", "organization"/"domain", "users"
+  std::string expiration_iso;  // RFC 3339 expirationDateTime (OneDrive)
+  std::string password;        // Optional sharing password (OneDrive)
+  std::string domain;          // Optional Workspace domain (Google Drive)
+  std::string email;           // Optional recipient email (Google Drive / invite)
+  bool allow_discovery = false;
+  bool send_notification = false;
+  bool enforce_expansive_access = false;
+  bool direct_download = false;  // Convert OneDrive link to direct download URL
+};
+
+struct DriveFileVersion {
+  std::string id;
+  uint64_t size = 0;
+  struct timespec mtime = {};
+  bool keep_forever = false;
+  std::string mime_type;
+  std::string content_hash;
+};
+
+struct DriveMetadataPatch {
+  bool has_description = false;
+  std::string description;
+  bool has_starred = false;
+  bool starred = false;
+  bool has_folder_color = false;
+  std::string folder_color_rgb;
+  bool has_copy_requires_writer = false;
+  bool copy_requires_writer = false;
+  bool has_writers_can_share = false;
+  bool writers_can_share = true;
+  std::map<std::string, std::string> properties;
+  std::map<std::string, std::string> app_properties;
+};
+
 // A single remote change event returned by provider delta / changes APIs
 // (OneDrive /root/delta, Google Drive changes.list).
 struct DriveChange {
@@ -302,6 +378,11 @@ class ICloudDriveApi {
   // Optional global/per-host HTTP concurrency limiter attached by CloudDriveStore.
   virtual void set_concurrency_limiter(
       std::shared_ptr<HttpConcurrencyLimiter> limiter) {
+    (void)limiter;
+  }
+
+  // Optional process-wide byte-rate bandwidth limiter attached by CloudDriveStore.
+  virtual void set_bandwidth_limiter(std::shared_ptr<BandwidthLimiter> limiter) {
     (void)limiter;
   }
 
@@ -449,8 +530,72 @@ class ICloudDriveApi {
 
   // Creates (or returns) a public share link URL for an item.
   virtual int create_public_link(const DriveItem &item, std::string *url_out) {
+    ShareLinkOptions opts;
+    return create_public_link(item, opts, url_out, nullptr);
+  }
+  virtual int create_public_link(const DriveItem &item,
+                                 const ShareLinkOptions &opts,
+                                 std::string *url_out,
+                                 std::string *perm_id_out = nullptr) {
     (void)item;
+    (void)opts;
     (void)url_out;
+    (void)perm_id_out;
+    return -EOPNOTSUPP;
+  }
+  virtual int revoke_permission(const DriveItem &item,
+                                const std::string &permission_id) {
+    (void)item;
+    (void)permission_id;
+    return -EOPNOTSUPP;
+  }
+  virtual int invite_permission(const DriveItem &item,
+                                const std::string &recipient_email,
+                                const std::string &role, bool send_email,
+                                std::string *perm_id_out = nullptr) {
+    (void)item;
+    (void)recipient_email;
+    (void)role;
+    (void)send_email;
+    (void)perm_id_out;
+    return -EOPNOTSUPP;
+  }
+  virtual int list_versions(const DriveItem &item,
+                            std::vector<DriveFileVersion> *out) {
+    (void)item;
+    (void)out;
+    return -EOPNOTSUPP;
+  }
+  virtual int restore_version(const DriveItem &item,
+                              const std::string &version_id) {
+    (void)item;
+    (void)version_id;
+    return -EOPNOTSUPP;
+  }
+  virtual int update_metadata(const DriveItem &item,
+                              const DriveMetadataPatch &patch,
+                              DriveItem *out = nullptr) {
+    (void)item;
+    (void)patch;
+    (void)out;
+    return -EOPNOTSUPP;
+  }
+  virtual int empty_trash() {
+    return -EOPNOTSUPP;
+  }
+  virtual int untrash_item(const std::string &item_id,
+                           DriveItem *out = nullptr) {
+    (void)item_id;
+    (void)out;
+    return -EOPNOTSUPP;
+  }
+  virtual int list_orphans(std::vector<DriveItem> *out) {
+    (void)out;
+    return -EOPNOTSUPP;
+  }
+  virtual int list_shared_drives(
+      std::vector<std::pair<std::string, std::string>> *out) {
+    (void)out;
     return -EOPNOTSUPP;
   }
 
@@ -545,6 +690,11 @@ class CloudApiBase : public ICloudDriveApi {
     concurrency_limiter_ = std::move(limiter);
   }
 
+  void set_bandwidth_limiter(
+      std::shared_ptr<BandwidthLimiter> limiter) override {
+    bw_limiter_ = std::move(limiter);
+  }
+
   HttpTransportStats transport_stats() const override {
     return transport_ ? transport_->transport_stats() : HttpTransportStats{};
   }
@@ -579,6 +729,15 @@ class CloudApiBase : public ICloudDriveApi {
     return false;
   }
 
+  // Optional hook: return true if CloudApiBase should rotate to the next
+  // Service Account in OAuthTokenManager's pool and immediately retry.
+  virtual bool should_rotate_service_account(const HttpRequest &req,
+                                             const HttpResponse &resp) const {
+    (void)req;
+    (void)resp;
+    return false;
+  }
+
   // Optional hook invoked on every received HTTP response (e.g. OneDrive
   // proactive RateLimit-* 2xx throttling).
   virtual void on_response(const HttpRequest &req, const HttpResponse &resp) {
@@ -598,6 +757,7 @@ class CloudApiBase : public ICloudDriveApi {
   std::unique_ptr<IHttpTransport> transport_;
   std::shared_ptr<TpsPacer> pacer_;
   std::shared_ptr<HttpConcurrencyLimiter> concurrency_limiter_;
+  std::shared_ptr<BandwidthLimiter> bw_limiter_;
   RetryPolicy retry_;
 };
 
@@ -630,6 +790,10 @@ struct CloudProviderShared {
   std::unordered_map<std::string, std::string> gd_resource_keys;
   std::unordered_map<std::string, ShortcutProbe> gd_shortcut_ok;
   std::unordered_map<std::string, ExportCacheEntry> gd_export_cache;
+  bool gd_formats_loaded = false;
+  std::unordered_map<std::string, std::vector<std::string>> gd_export_formats;
+  std::unordered_map<std::string, std::vector<std::string>> gd_import_formats;
+  std::deque<std::string> gd_generated_ids;
 
   // Baidu Netdisk: process-wide uinfo/VIP tier probe cache with retry TTL +
   // passive full-file MD5 discovery cache from CDN response headers.
@@ -679,6 +843,9 @@ int compute_sha1_hex(UploadSource *src, uint64_t offset, uint64_t len,
                      std::string *out);
 int compute_sha256_hex(UploadSource *src, uint64_t offset, uint64_t len,
                        std::string *out);
+// Computes lowercase 8-char hex IEEE CRC32 over [offset, offset + len) of src.
+int compute_crc32_hex(UploadSource *src, uint64_t offset, uint64_t len,
+                      std::string *out);
 // Computes standard Base64 QuickXorHash over the full src.
 int compute_quick_xor_hash(UploadSource *src, std::string *out);
 

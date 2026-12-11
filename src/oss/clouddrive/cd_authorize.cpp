@@ -881,7 +881,15 @@ int run_device_code_flow(
   std::string user_code = json_str(ddoc["user_code"]);
   std::string verification_uri = json_str(
       ddoc["verification_uri"], json_str(ddoc["verification_url"]));
+  std::string qrcode_url = json_str(ddoc["qrcode_url"]);
   std::string message = json_str(ddoc["message"]);
+  if (message.empty() && !qrcode_url.empty()) {
+    message = "To sign in, open " + verification_uri + " and enter code: " +
+              user_code + "\nOr scan QR code: " + qrcode_url;
+  } else if (!qrcode_url.empty() &&
+             message.find(qrcode_url) == std::string::npos) {
+    message += "\nQR code URL: " + qrcode_url;
+  }
   if (device_code.empty() || user_code.empty()) {
     std::string e = json_str(ddoc["error"]);
     std::string ed = json_str(ddoc["error_description"]);
@@ -1365,17 +1373,71 @@ int discover_all_onedrive_targets(IHttpTransport *transport,
   }
 
   if (include_sharepoint_sites) {
+    auto merge_drive = [&](DiscoveredOneDrive sd) {
+      for (auto &existing : *out) {
+        if (existing.drive_id == sd.drive_id) {
+          if (existing.site_id.empty()) existing.site_id = sd.site_id;
+          if (existing.site_name.empty()) existing.site_name = sd.site_name;
+          return;
+        }
+      }
+      out->push_back(std::move(sd));
+    };
+
     std::vector<DiscoveredSharePointSite> sites;
     std::string serr;
     int sr = discover_sharepoint_sites(transport, api_base_url, access_token,
                                        site_search, &sites, &serr);
-    if (sr < 0) {
+    // Fallback 1: /me/followedSites when /sites?search=* fails (403) or returns empty.
+    if (sr < 0 || sites.empty()) {
+      std::string base = strip_trailing_slashes(std::string(api_base_url));
+      JsonNode fdoc;
+      int fst = 0;
+      std::string ferr;
+      if (graph_get_json(transport,
+                         base + "/me/followedSites?$select=id,name,displayName,webUrl",
+                         access_token, &fdoc, &fst, &ferr) == 0) {
+        auto vals = fdoc["value"];
+        for (size_t i = 0; vals && i < vals.num_children(); i++) {
+          DiscoveredSharePointSite s;
+          s.site_id = json_str(vals[i]["id"]);
+          if (s.site_id.empty()) continue;
+          s.name = json_str(vals[i]["name"]);
+          s.display_name = json_str(vals[i]["displayName"]);
+          s.web_url = json_str(vals[i]["webUrl"]);
+          sites.push_back(std::move(s));
+        }
+      }
+    }
+    // Fallback 2: /sites/root/drives directly for tenants that restrict search.
+    {
+      std::string base = strip_trailing_slashes(std::string(api_base_url));
+      JsonNode rdoc;
+      int rst = 0;
+      std::string rerr;
+      if (graph_get_json(
+              transport,
+              base + "/sites/root/drives?$select=id,name,driveType,webUrl,owner",
+              access_token, &rdoc, &rst, &rerr) == 0) {
+        auto vals = rdoc["value"];
+        for (size_t i = 0; vals && i < vals.num_children(); i++) {
+          DiscoveredOneDrive d;
+          if (parse_discovered_drive(vals[i], &d)) {
+            d.site_id = "root";
+            d.site_name = "SharePoint Root";
+            merge_drive(std::move(d));
+          }
+        }
+      }
+    }
+
+    if (sr < 0 && sites.empty()) {
       // Personal Microsoft accounts (MSA) or tokens without Sites.Read.All
       // routinely reject /sites with HTTP 400/401/403; warn non-fatally.
       if (warning) {
         *warning = "SharePoint site discovery skipped (" + serr + ")";
       }
-    } else {
+    } else if (!sites.empty()) {
       constexpr size_t kMaxSitesToExpand = 20;
       size_t limit = std::min(sites.size(), kMaxSitesToExpand);
       for (size_t i = 0; i < limit; i++) {
@@ -1387,16 +1449,7 @@ int discover_all_onedrive_targets(IHttpTransport *transport,
           continue;
         }
         for (auto &sd : sdrives) {
-          bool merged = false;
-          for (auto &existing : *out) {
-            if (existing.drive_id == sd.drive_id) {
-              if (existing.site_id.empty()) existing.site_id = sd.site_id;
-              if (existing.site_name.empty()) existing.site_name = sd.site_name;
-              merged = true;
-              break;
-            }
-          }
-          if (!merged) out->push_back(std::move(sd));
+          merge_drive(std::move(sd));
         }
       }
       if (sites.size() > kMaxSitesToExpand && warning) {
@@ -1442,6 +1495,120 @@ std::string format_discovered_onedrives(
   return oss.str();
 }
 
+int discover_google_shared_drives(IHttpTransport *transport,
+                                  std::string_view api_base_url,
+                                  std::string_view access_token,
+                                  bool use_domain_admin_access,
+                                  std::vector<DiscoveredGoogleDrive> *out,
+                                  std::string *error) {
+  if (!transport || !out) return -EINVAL;
+  out->clear();
+  std::string base = strip_trailing_slashes(std::string(api_base_url));
+  std::string page_token;
+  for (int page = 0; page < 20; page++) {
+    std::string url = base + "/drives?pageSize=100";
+    if (use_domain_admin_access) url += "&useDomainAdminAccess=true";
+    if (!page_token.empty()) url += "&pageToken=" + url_encode(page_token);
+    JsonNode doc;
+    int st = 0;
+    int r = graph_get_json(transport, url, access_token, &doc, &st, error);
+    if (r < 0) return r;
+    auto drives = doc["drives"];
+    for (size_t i = 0; drives && i < drives.num_children(); i++) {
+      DiscoveredGoogleDrive d;
+      d.drive_id = json_str(drives[i]["id"]);
+      d.name = json_str(drives[i]["name"]);
+      if (!d.drive_id.empty()) out->push_back(std::move(d));
+    }
+    page_token = json_str(doc["nextPageToken"]);
+    if (page_token.empty()) break;
+  }
+  return 0;
+}
+
+std::string format_discovered_google_drives(
+    const std::vector<DiscoveredGoogleDrive> &drives) {
+  std::ostringstream oss;
+  oss << "Discovered Google Shared Drives (" << drives.size() << "):\n";
+  for (size_t i = 0; i < drives.size(); i++) {
+    oss << "  [" << (i + 1) << "] "
+        << (drives[i].name.empty() ? "(unnamed)" : drives[i].name)
+        << " | team_drive_id=" << drives[i].drive_id << "\n";
+  }
+  return oss.str();
+}
+
+int discover_baidu_account_info(IHttpTransport *transport,
+                                std::string_view api_base_url,
+                                std::string_view access_token,
+                                BaiduAccountInfo *out, std::string *error) {
+  if (!transport || !out) return -EINVAL;
+  *out = BaiduAccountInfo{};
+  std::string base = strip_trailing_slashes(std::string(api_base_url));
+  auto get_baidu_json = [&](const std::string &url, JsonNode *doc) -> int {
+    HttpRequest req;
+    req.method = HttpMethod::kGet;
+    req.url = url;
+    req.authenticated = false;
+    req.add_header("User-Agent", "pan.baidu.com");
+    HttpResponse resp;
+    int r = transport->send(req, resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return http_status_to_errno(resp.status);
+    *doc = parse_json(resp.body);
+    if (!*doc) return -EPROTO;
+    int64_t errn = json_int((*doc)["errno"], 0);
+    if (errn != 0) return -EIO;
+    return 0;
+  };
+
+  JsonNode udoc;
+  int r = get_baidu_json(base + "/rest/2.0/xpan/nas?method=uinfo&vip_version=v2"
+                                "&access_token=" +
+                             url_encode(access_token),
+                         &udoc);
+  if (r < 0) {
+    if (error) *error = "Baidu uinfo request failed (" + std::to_string(r) + ")";
+    return r;
+  }
+  out->uk = static_cast<uint64_t>(json_int(udoc["uk"], 0));
+  out->netdisk_name = json_str(udoc["netdisk_name"], json_str(udoc["baidu_name"]));
+  out->vip_type = json_int(udoc["vip_type"], 0);
+
+  JsonNode qdoc;
+  if (get_baidu_json(base + "/api/quota?checkfree=1&checkexpire=1&access_token=" +
+                         url_encode(access_token),
+                     &qdoc) == 0) {
+    out->total_bytes = static_cast<uint64_t>(std::max<int64_t>(0, json_int(qdoc["total"], 0)));
+    out->used_bytes = static_cast<uint64_t>(std::max<int64_t>(0, json_int(qdoc["used"], 0)));
+  }
+
+  JsonNode ldoc;
+  out->can_list_root =
+      (get_baidu_json(base + "/rest/2.0/xpan/file?method=list&dir=%2F&limit=1"
+                             "&access_token=" +
+                          url_encode(access_token),
+                      &ldoc) == 0);
+  return 0;
+}
+
+std::string format_baidu_account_info(const BaiduAccountInfo &info) {
+  std::ostringstream oss;
+  const char *tier = (info.vip_type >= 2) ? "SVIP (32 MiB slices)"
+                     : (info.vip_type == 1) ? "VIP (16 MiB slices)"
+                                            : "Free (4 MiB slices)";
+  oss << "Baidu Netdisk account:\n"
+      << "  uk=" << info.uk
+      << " | user=" << (info.netdisk_name.empty() ? "(unknown)" : info.netdisk_name)
+      << " | vip_type=" << info.vip_type << " (" << tier << ")\n"
+      << "  quota: used=" << info.used_bytes << " / total=" << info.total_bytes
+      << " bytes\n"
+      << "  scope: "
+      << (info.can_list_root ? "full pan (/)" : "app sandbox (/apps/<app_name>)")
+      << "\n";
+  return oss.str();
+}
+
 std::string format_rclone_token_json(const OAuthTokenResult &tok) {
   std::string expiry = format_rfc3339_utc(tok.expires_at);
   std::string json = "{\"access_token\":\"";
@@ -1479,7 +1646,9 @@ CloudDriveConfig build_ossfs_config_from_token(
     cfg.tenant_id = params.tenant;
   }
   cfg.drive_id = tok.drive_id;
+  cfg.drive_type = tok.drive_type;
   cfg.site_id = tok.site_id;
+  cfg.team_drive_id = tok.team_drive_id;
   cfg.tls_verify = opts.tls_verify;
   cfg.ca_file = opts.ca_file;
   std::string err;
@@ -1535,16 +1704,17 @@ int run_authorize_command(const AuthorizeOptions &opts_in) {
   }
 
   if (opts.discover_only) {
-    if (parse_authorize_provider(opts.backend) != Provider::kOneDrive) {
+    Provider dprov = parse_authorize_provider(opts.backend);
+    if (dprov == Provider::kUnknown) {
       fprintf(stderr,
-              "ERROR: --discover_only is only supported for OneDrive / "
-              "SharePoint\n");
-      return -ENOTSUP;
+              "ERROR: --discover_only requires provider onedrive, gdrive, or "
+              "baidu\n");
+      return -EINVAL;
     }
     if (opts.template_config_path.empty()) {
       fprintf(stderr,
               "ERROR: --discover_only requires -c/--config pointing to an "
-              "existing OneDrive config JSON\n");
+              "existing cloud drive config JSON\n");
       return -EINVAL;
     }
     CloudDriveConfig cfg;
@@ -1555,15 +1725,17 @@ int run_authorize_command(const AuthorizeOptions &opts_in) {
               opts.template_config_path.c_str(), cerr.c_str());
       return lr;
     }
-    if (cfg.provider != Provider::kOneDrive) {
-      fprintf(stderr, "ERROR: config %s is not an OneDrive config\n",
+    if (cfg.provider != dprov) {
+      fprintf(stderr, "ERROR: config %s provider mismatch\n",
               opts.template_config_path.c_str());
       return -EINVAL;
     }
     PhotonTransportOptions topts;
     topts.verify_peer = opts.tls_verify && cfg.tls_verify;
     topts.ca_file = !opts.ca_file.empty() ? opts.ca_file : cfg.ca_file;
-    topts.user_agent = "NONISV|AlibabaCloud|ossfs2-auth/2.0";
+    topts.user_agent = (dprov == Provider::kOneDrive)
+                           ? "NONISV|AlibabaCloud|ossfs2-auth/2.0"
+                           : "ossfs2-clouddrive-auth/2.0";
     PhotonHttpTransport transport(topts);
 
     OAuthTokenManager tokens(cfg, opts.template_config_path);
@@ -1571,10 +1743,58 @@ int run_authorize_command(const AuthorizeOptions &opts_in) {
     uint64_t tok_gen = 0;
     int tr = tokens.get_access_token(&transport, &access_token, &tok_gen);
     if (tr < 0) {
-      fprintf(stderr, "ERROR: failed to obtain OneDrive access token: %d\n",
-              tr);
+      fprintf(stderr, "ERROR: failed to obtain access token: %d\n", tr);
       return tr;
     }
+
+    if (dprov == Provider::kGoogleDrive) {
+      std::vector<DiscoveredGoogleDrive> drives;
+      std::string gerr;
+      int dr = discover_google_shared_drives(
+          &transport, cfg.api_base_url, access_token,
+          opts.use_domain_admin_access || cfg.use_domain_admin_access, &drives,
+          &gerr);
+      if (dr < 0) {
+        fprintf(stderr, "ERROR: failed to list Google Shared Drives: %s\n",
+                gerr.c_str());
+        return dr;
+      }
+      printf("%s", format_discovered_google_drives(drives).c_str());
+      if (!opts.output_path.empty() && !drives.empty()) {
+        size_t chosen = 0;
+        if (opts.select_drive_index > 0 &&
+            static_cast<size_t>(opts.select_drive_index) <= drives.size()) {
+          chosen = static_cast<size_t>(opts.select_drive_index - 1);
+        }
+        cfg.team_drive_id = drives[chosen].drive_id;
+        std::string werr;
+        int wr =
+            write_secret_file_atomic(opts.output_path, cfg.to_json(), &werr);
+        if (wr < 0) {
+          fprintf(stderr, "ERROR: %s\n", werr.c_str());
+          return wr;
+        }
+        fprintf(stderr,
+                "Wrote ossfs2 Google Drive config (team_drive_id=%s) to %s\n",
+                cfg.team_drive_id.c_str(), opts.output_path.c_str());
+      }
+      return 0;
+    }
+
+    if (dprov == Provider::kBaidu) {
+      BaiduAccountInfo info;
+      std::string berr;
+      int dr = discover_baidu_account_info(&transport, cfg.api_base_url,
+                                           access_token, &info, &berr);
+      if (dr < 0) {
+        fprintf(stderr, "ERROR: failed to inspect Baidu account: %s\n",
+                berr.c_str());
+        return dr;
+      }
+      printf("%s", format_baidu_account_info(info).c_str());
+      return 0;
+    }
+
     bool include_sites = !opts.disable_site_permission;
     std::vector<DiscoveredOneDrive> drives;
     std::string warn;
@@ -1621,6 +1841,7 @@ int run_authorize_command(const AuthorizeOptions &opts_in) {
         }
       }
       cfg.drive_id = drives[chosen].drive_id;
+      cfg.drive_type = drives[chosen].drive_type;
       cfg.site_id = drives[chosen].site_id;
       std::string werr;
       int wr = write_secret_file_atomic(opts.output_path, cfg.to_json(), &werr);
@@ -1873,6 +2094,27 @@ int run_authorize_command(const AuthorizeOptions &opts_in) {
                                     &tok.drive_type, &derr) < 0) {
         fprintf(stderr, "WARNING: could not fetch OneDrive drive_id: %s\n",
                 derr.c_str());
+      }
+    }
+  }
+
+  if (params.provider == Provider::kGoogleDrive && opts.list_drives) {
+    std::vector<DiscoveredGoogleDrive> drives;
+    std::string gerr;
+    int dr = discover_google_shared_drives(&transport, params.api_base_url,
+                                           tok.access_token,
+                                           opts.use_domain_admin_access,
+                                           &drives, &gerr);
+    if (dr < 0) {
+      fprintf(stderr, "WARNING: could not list Google Shared Drives: %s\n",
+              gerr.c_str());
+    } else if (!drives.empty()) {
+      fprintf(stderr, "%s", format_discovered_google_drives(drives).c_str());
+      size_t chosen = 0;
+      if (opts.select_drive_index > 0 &&
+          static_cast<size_t>(opts.select_drive_index) <= drives.size()) {
+        chosen = static_cast<size_t>(opts.select_drive_index - 1);
+        tok.team_drive_id = drives[chosen].drive_id;
       }
     }
   }

@@ -97,6 +97,8 @@ struct AuthorizeOptions {
   std::string ca_file;
   uint64_t timeout_sec = 300;
   bool allow_no_refresh_token = false;
+  // Google Drive: pass useDomainAdminAccess=true when enumerating Shared Drives.
+  bool use_domain_admin_access = false;
 };
 
 struct ResolvedAuthorizeParams {
@@ -127,6 +129,21 @@ struct OAuthTokenResult {
   std::string drive_id;
   std::string drive_type;
   std::string site_id;
+  std::string team_drive_id;
+};
+
+struct DiscoveredGoogleDrive {
+  std::string drive_id;
+  std::string name;
+};
+
+struct BaiduAccountInfo {
+  uint64_t uk = 0;
+  std::string netdisk_name;
+  int64_t vip_type = -1;
+  uint64_t total_bytes = 0;
+  uint64_t used_bytes = 0;
+  bool can_list_root = false;
 };
 
 struct DiscoveredSharePointSite {
@@ -263,6 +280,25 @@ int discover_all_onedrive_targets(IHttpTransport *transport,
 // drives.
 std::string format_discovered_onedrives(
     const std::vector<DiscoveredOneDrive> &drives);
+
+// Enumerates accessible Google Shared Drives via GET /drive/v3/drives.
+int discover_google_shared_drives(IHttpTransport *transport,
+                                  std::string_view api_base_url,
+                                  std::string_view access_token,
+                                  bool use_domain_admin_access,
+                                  std::vector<DiscoveredGoogleDrive> *out,
+                                  std::string *error);
+
+std::string format_discovered_google_drives(
+    const std::vector<DiscoveredGoogleDrive> &drives);
+
+// Probes Baidu Netdisk account metadata (uk, vip_type, quota, root scope).
+int discover_baidu_account_info(IHttpTransport *transport,
+                                std::string_view api_base_url,
+                                std::string_view access_token,
+                                BaiduAccountInfo *out, std::string *error);
+
+std::string format_baidu_account_info(const BaiduAccountInfo &info);
 
 // Formats token JSON matching rclone's token output format.
 std::string format_rclone_token_json(const OAuthTokenResult &tok);

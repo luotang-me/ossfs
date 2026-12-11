@@ -47,13 +47,25 @@ class IdPathCache {
   enum class LookupStatus { kMiss, kHit, kNegative };
 
   IdPathCache(uint64_t dir_ttl_us, uint64_t file_ttl_us,
-              size_t max_entries = 1 << 20);
+              size_t max_entries = 1 << 20, bool retain_expired = false,
+              bool case_insensitive = false);
 
   LookupStatus lookup(const std::string &path, DriveItem *out);
   bool get(const std::string &path, DriveItem *out);
   // Returns an expired positive entry that carries an HTTP etag for conditional
   // GET revalidation (If-None-Match -> 304 Not Modified).
   bool get_stale(const std::string &path, DriveItem *out);
+  // Returns any positive entry (fresh or expired, even without ETag) for
+  // offline fallback mode.
+  bool get_stale_any(const std::string &path, DriveItem *out);
+  // Returns all cached positive direct children of dir_path (even expired) for
+  // offline fallback directory listings.
+  bool list_cached_dir_any(const std::string &dir_path,
+                           std::vector<DriveItem> *out);
+  // Case-insensitive lookup among live cached direct children of parent_path.
+  bool lookup_case_insensitive(const std::string &parent_path,
+                               std::string_view name,
+                               std::string *matched_path_out, DriveItem *out);
   void put(const std::string &path, const DriveItem &item);
   void put_negative(const std::string &path);
 
@@ -164,6 +176,8 @@ class IdPathCache {
   const uint64_t file_ttl_us_;
   const uint64_t negative_ttl_us_;
   const size_t max_entries_;
+  const bool retain_expired_;
+  const bool case_insensitive_;
 
   std::mutex mu_;
   std::map<std::string, Entry> map_;

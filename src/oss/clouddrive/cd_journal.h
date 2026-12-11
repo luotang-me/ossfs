@@ -80,6 +80,9 @@ struct UploadJournalEntry {
   time_t created_at = 0;
   time_t updated_at = 0;
   time_t next_retry_at = 0;
+  // Optional deferred futimens/utimensat timestamp applied immediately after
+  // the queued upload commits on the cloud provider (0 = unset).
+  time_t desired_mtime_sec = 0;
 };
 
 struct RecoveryReport {
@@ -231,6 +234,17 @@ class UploadJournal {
   // norm_path so it replaces in-place instead of creating duplicates.
   void update_target_id_for_path(const std::string &norm_path,
                                  const std::string &target_id);
+
+  // Records a deferred futimens/utimensat timestamp on the active journal
+  // entry for norm_path so it is applied right after upload commit.
+  bool set_desired_mtime_for_path(const std::string &norm_path,
+                                  time_t mtime_sec);
+
+  // Admin control plane resolution for kConflict / kFailed entries:
+  // retry=false discards the entry and deletes its .data/.json files;
+  // retry=true requeues the entry as kRetryPending (clearing expected_version
+  // for conflicts so forced overwrite proceeds). Returns 0 or negative errno.
+  int resolve_conflict(const std::string &entry_id, bool retry);
 
   // Fast check used by periodic health check to avoid work when idle.
   bool has_due_pending(time_t now = 0);

@@ -51,8 +51,9 @@ namespace clouddrive {
 namespace {
 
 constexpr const char kSelect[] =
-    "id,name,size,folder,file,package,remoteItem,lastModifiedDateTime,eTag,"
-    "cTag,parentReference,deleted,webUrl,content.downloadUrl";
+    "id,name,size,folder,file,package,remoteItem,fileSystemInfo,malware,"
+    "publication,retentionLabel,shared,lastModifiedDateTime,createdDateTime,"
+    "eTag,cTag,parentReference,deleted,webUrl,content.downloadUrl";
 constexpr uint64_t kSimpleUploadLimit = 250ULL * 1024 * 1024;
 constexpr int kMaxChunkRecoveries = 8;
 constexpr int kMaxDownloadRedirects = 4;
@@ -235,7 +236,19 @@ class OneDriveApi : public CloudApiBase {
       std::vector<DriveItem> *out) override;
   int copy(const DriveItem &src, const std::string &dst_parent_id,
            std::string_view dst_name, DriveItem *out) override;
-  int create_public_link(const DriveItem &item, std::string *url_out) override;
+  int create_public_link(const DriveItem &item, const ShareLinkOptions &opts,
+                         std::string *url_out,
+                         std::string *perm_id_out = nullptr) override;
+  int revoke_permission(const DriveItem &item,
+                        const std::string &permission_id) override;
+  int invite_permission(const DriveItem &item,
+                        const std::string &recipient_email,
+                        const std::string &role, bool send_email,
+                        std::string *perm_id_out = nullptr) override;
+  int list_versions(const DriveItem &item,
+                    std::vector<DriveFileVersion> *out) override;
+  int restore_version(const DriveItem &item,
+                      const std::string &version_id) override;
   int get_item_permissions(const DriveItem &item,
                            std::string *permissions_out) override;
   int init_change_token(std::string *token) override;
@@ -367,6 +380,22 @@ class OneDriveApi : public CloudApiBase {
     }
     return drive_id_;
   }
+  std::string select_param() const {
+    std::string s(kSelect);
+    if (cfg_.metadata_owner) {
+      s += ",createdBy,lastModifiedBy";
+    }
+    return s;
+  }
+  std::string beta_api_base() const {
+    const std::string &b = cfg_.api_base_url;
+    static constexpr std::string_view kV1 = "/v1.0";
+    if (b.size() >= kV1.size() &&
+        b.compare(b.size() - kV1.size(), kV1.size(), kV1) == 0) {
+      return b.substr(0, b.size() - kV1.size()) + "/beta";
+    }
+    return b;
+  }
   std::string item_url_in_drive(std::string_view drv,
                                 std::string_view id) const {
     return cfg_.api_base_url + "/drives/" + url_encode(drv) + "/items/" +
@@ -484,20 +513,98 @@ class OneDriveApi : public CloudApiBase {
 };
 
 // Fills *out from a driveItem. Returns false for items ossfs cannot
-// represent (OneNote packages, deleted items, and remoteItem unless enabled).
+// represent (deleted items, OneNote packages unless expose_onenote_files, and
+// remoteItem unless enabled).
 bool OneDriveApi::parse_item(const JsonNode &n, DriveItem *out) {
   out->id = json_str(n["id"]);
   out->name = from_remote_name(json_str(n["name"]));
   out->remote_drive_id.clear();
   out->local_shortcut_id.clear();
   out->read_only = false;
+  out->btime = {};
+  out->crc32_hash.clear();
+  out->has_malware = false;
+  out->malware_desc.clear();
+  out->owner.clear();
   if (out->id.empty()) return false;
-  if (n["package"] || n["deleted"]) return false;
+  if (n["deleted"]) return false;
+
+  const bool is_onenote_pkg = static_cast<bool>(n["package"]);
+  if (is_onenote_pkg && !cfg_.expose_onenote_files) return false;
+
+  auto parse_extra_facets = [&](const JsonNode &node, const JsonNode &outer) {
+    // Prefer fileSystemInfo timestamps (preserves original client mtime/btime).
+    std::string lm = json_str(node["fileSystemInfo"]["lastModifiedDateTime"]);
+    if (lm.empty()) lm = json_str(node["lastModifiedDateTime"]);
+    if (lm.empty() && outer) {
+      lm = json_str(outer["fileSystemInfo"]["lastModifiedDateTime"],
+                    json_str(outer["lastModifiedDateTime"]));
+    }
+    out->mtime = {};
+    parse_rfc3339(lm, &out->mtime);
+
+    std::string ct = json_str(node["fileSystemInfo"]["createdDateTime"]);
+    if (ct.empty()) ct = json_str(node["createdDateTime"]);
+    if (ct.empty() && outer) {
+      ct = json_str(outer["fileSystemInfo"]["createdDateTime"],
+                    json_str(outer["createdDateTime"]));
+    }
+    out->btime = {};
+    parse_rfc3339(ct, &out->btime);
+
+    out->crc32_hash = to_lower_hex(json_str(
+        node["file"]["hashes"]["crc32Hash"],
+        outer ? json_str(outer["file"]["hashes"]["crc32Hash"]) : std::string()));
+
+    auto mal = node["malware"] ? node["malware"]
+                               : (outer ? outer["malware"] : JsonNode());
+    if (mal) {
+      out->has_malware = true;
+      out->malware_desc = json_str(mal["description"]);
+    }
+
+    if (cfg_.metadata_owner) {
+      auto pick_user = [](const JsonNode &u) -> std::string {
+        if (!u) return {};
+        std::string email = json_str(u["email"]);
+        std::string disp = json_str(u["displayName"]);
+        if (!email.empty()) return email;
+        return disp;
+      };
+      std::string own = pick_user(node["createdBy"]["user"]);
+      if (own.empty()) own = pick_user(node["lastModifiedBy"]["user"]);
+      if (own.empty() && outer) {
+        own = pick_user(outer["createdBy"]["user"]);
+        if (own.empty()) own = pick_user(outer["lastModifiedBy"]["user"]);
+      }
+      out->owner = std::move(own);
+    }
+
+    // Mark checked-out, retention-locked, OneNote package, or read-only shared
+    // items as read_only so FUSE reports accurate mode bits.
+    auto pub = node["publication"] ? node["publication"]
+                                   : (outer ? outer["publication"] : JsonNode());
+    if (pub && ascii_equals_ignore_case(json_str(pub["level"]), "checkout")) {
+      out->read_only = true;
+    }
+    auto ret = node["retentionLabel"]
+                   ? node["retentionLabel"]
+                   : (outer ? outer["retentionLabel"] : JsonNode());
+    if (ret && json_bool(ret["retentionSettings"]["isRecordLocked"], false)) {
+      out->read_only = true;
+    }
+    auto sh = node["shared"] ? node["shared"]
+                             : (outer ? outer["shared"] : JsonNode());
+    if (sh && ascii_equals_ignore_case(json_str(sh["scope"]), "read")) {
+      out->read_only = true;
+    }
+  };
 
   if (n["remoteItem"]) {
     if (!cfg_.expose_remote_items && !cfg_.shared_with_me) return false;
     auto ri = n["remoteItem"];
-    if (ri["package"]) return false;  // Skip OneNote remote packages.
+    const bool ri_pkg = static_cast<bool>(ri["package"]);
+    if (ri_pkg && !cfg_.expose_onenote_files) return false;
     std::string r_id = json_str(ri["id"]);
     std::string r_drive = json_str(ri["parentReference"]["driveId"]);
     if (r_id.empty() || r_drive.empty()) return false;
@@ -521,12 +628,10 @@ bool OneDriveApi::parse_item(const JsonNode &n, DriveItem *out) {
     if (out->name.empty()) {
       out->name = from_remote_name(json_str(ri["name"]));
     }
-    out->is_dir = static_cast<bool>(ri["folder"]);
+    out->is_dir = static_cast<bool>(ri["folder"]) && !ri_pkg;
     out->size = out->is_dir ? 0 : json_int(ri["size"], json_int(n["size"], 0));
-    out->mtime = {};
-    std::string lm = json_str(ri["lastModifiedDateTime"],
-                              json_str(n["lastModifiedDateTime"]));
-    parse_rfc3339(lm, &out->mtime);
+    parse_extra_facets(ri, n);
+    if (ri_pkg) out->read_only = true;
     out->etag = json_str(ri["eTag"], json_str(n["eTag"]));
     out->version = json_str(ri["cTag"], json_str(n["cTag"]));
     if (out->version.empty()) out->version = out->etag;
@@ -545,10 +650,10 @@ bool OneDriveApi::parse_item(const JsonNode &n, DriveItem *out) {
     return true;
   }
 
-  out->is_dir = static_cast<bool>(n["folder"]);
+  out->is_dir = static_cast<bool>(n["folder"]) && !is_onenote_pkg;
   out->size = out->is_dir ? 0 : json_int(n["size"], 0);
-  out->mtime = {};
-  parse_rfc3339(json_str(n["lastModifiedDateTime"]), &out->mtime);
+  parse_extra_facets(n, JsonNode());
+  if (is_onenote_pkg) out->read_only = true;
   // cTag only changes with content; eTag also changes with metadata.
   out->etag = json_str(n["eTag"]);
   out->version = json_str(n["cTag"]);
@@ -646,6 +751,12 @@ int OneDriveApi::fetch_item(HttpRequest &req, DriveItem *out) {
 
 int OneDriveApi::ensure_drive() {
   if (!drive_base_.empty()) return 0;
+  if (!cfg_.drive_type.empty()) {
+    std::lock_guard<std::mutex> lk(provider_shared_->od_mu);
+    if (provider_shared_->od_drive_type.empty()) {
+      provider_shared_->od_drive_type = cfg_.drive_type;
+    }
+  }
   if (!cfg_.drive_id.empty()) {
     drive_id_ = cfg_.drive_id;
     drive_base_ = cfg_.api_base_url + "/drives/" + url_encode(drive_id_);
@@ -685,6 +796,29 @@ int OneDriveApi::ensure_drive() {
 }
 
 int OneDriveApi::get_root(DriveItem *out) {
+  if (!cfg_.share_url.empty()) {
+    std::string share_tok = encode_onedrive_share_token(cfg_.share_url);
+    HttpRequest req;
+    req.url = cfg_.api_base_url + "/shares/" + share_tok +
+              "/driveItem?$select=" + select_param();
+    req.accept_gzip = true;
+    req.add_header("Prefer", "redeemSharingLinkIfNecessary");
+    HttpResponse resp;
+    int sr = execute(req, resp);
+    if (sr < 0) return sr;
+    if (!resp.ok()) return error_from_response(req, resp);
+    auto doc = parse_json(resp.body);
+    if (!doc) return -EPROTO;
+    std::string sdrv = json_str(doc["parentReference"]["driveId"]);
+    if (!sdrv.empty()) {
+      drive_id_ = sdrv;
+      drive_base_ = cfg_.api_base_url + "/drives/" + url_encode(drive_id_);
+    }
+    if (!parse_and_cache_item(doc, out)) return -EPROTO;
+    if (!sdrv.empty()) remember_remote_drive(out->id, sdrv);
+    root_id_ = out->id;
+    return 0;
+  }
   int r = ensure_drive();
   if (r < 0) return r;
   if (cfg_.shared_with_me) {
@@ -697,7 +831,7 @@ int OneDriveApi::get_root(DriveItem *out) {
   HttpRequest req;
   req.url = (cfg_.root_folder_id.empty() ? drive_base_ + "/root"
                                          : item_url(cfg_.root_folder_id)) +
-            "?$select=" + kSelect;
+            "?$select=" + select_param();
   req.accept_gzip = true;
   HttpResponse resp;
   r = execute(req, resp);
@@ -743,7 +877,7 @@ int OneDriveApi::get_item(const std::string &id, DriveItem *out) {
     return 0;
   }
   HttpRequest req;
-  req.url = item_url(id) + "?$select=" + kSelect;
+  req.url = item_url(id) + "?$select=" + select_param();
   req.accept_gzip = true;
   return fetch_item(req, out);
 }
@@ -1080,12 +1214,56 @@ int OneDriveApi::resolve_download_url(const DriveItem &item, uint64_t offset,
                                       std::string *url,
                                       ssize_t *direct_bytes) {
   *direct_bytes = -1;
+  auto append_av_override = [](const std::string &u) -> std::string {
+    if (u.find("AVOverride=") != std::string::npos) return u;
+    return u + (u.find('?') == std::string::npos ? "?AVOverride=1"
+                                                 : "&AVOverride=1");
+  };
+  auto try_beta_content_stream = [&]() -> int {
+    std::string drv =
+        item.remote_drive_id.empty() ? drive_for_id(item.id) : item.remote_drive_id;
+    HttpRequest breq;
+    breq.url = beta_api_base() + "/drives/" + url_encode(drv) + "/items/" +
+               url_encode(item.id) + "/contentStream?AVOverride=1";
+    breq.follow_redirects = false;
+    breq.add_header("Range", "bytes=" + std::to_string(offset) + "-" +
+                                 std::to_string(offset + size - 1));
+    breq.add_header("Prefer", "forceInfectedDownload");
+    breq.sink = sink;
+    HttpResponse bresp;
+    int br = execute(breq, bresp);
+    if (br < 0) return br;
+    if (bresp.status == 301 || bresp.status == 302 || bresp.status == 303 ||
+        bresp.status == 307) {
+      std::string loc(bresp.header("Location"));
+      if (loc.empty()) return -EPROTO;
+      *url = append_av_override(loc);
+      download_urls_->put(item.id, item.version, *url);
+      return 0;
+    }
+    if (bresp.status == 416) {
+      *direct_bytes = 0;
+      return 0;
+    }
+    if (!bresp.ok()) return error_from_response(breq, bresp);
+    if (bresp.status == 200 && offset > 0) return -EIO;
+    *direct_bytes = static_cast<ssize_t>(bresp.sink_bytes);
+    return 0;
+  };
+
+  // When malware facet is already known and av_override is enabled, go directly
+  // to the modern Graph /beta/.../contentStream?AVOverride=1 endpoint.
+  if (cfg_.av_override && item.has_malware) {
+    return try_beta_content_stream();
+  }
+
   HttpRequest req;
   req.url = item_url_for(item) + "/content";
   req.follow_redirects = false;
   req.add_header("Range", "bytes=" + std::to_string(offset) + "-" +
                               std::to_string(offset + size - 1));
   if (cfg_.av_override) {
+    req.url = append_av_override(req.url);
     req.add_header("Prefer", "forceInfectedDownload");
   }
   req.sink = sink;
@@ -1096,6 +1274,7 @@ int OneDriveApi::resolve_download_url(const DriveItem &item, uint64_t offset,
       resp.status == 307) {
     *url = std::string(resp.header("Location"));
     if (url->empty()) return -EPROTO;
+    if (cfg_.av_override && item.has_malware) *url = append_av_override(*url);
     download_urls_->put(item.id, item.version, *url);
     return 0;
   }
@@ -1103,7 +1282,15 @@ int OneDriveApi::resolve_download_url(const DriveItem &item, uint64_t offset,
     *direct_bytes = 0;
     return 0;
   }
-  if (!resp.ok()) return error_from_response(req, resp);
+  if (!resp.ok()) {
+    if (cfg_.av_override &&
+        (resp.status == 403 || resp.status == 423 ||
+         resp.body.find("malware") != std::string::npos ||
+         resp.body.find("infected") != std::string::npos)) {
+      return try_beta_content_stream();
+    }
+    return error_from_response(req, resp);
+  }
   if (resp.status == 200 && offset > 0) return -EIO;
   *direct_bytes = static_cast<ssize_t>(resp.sink_bytes);
   return 0;
@@ -1392,6 +1579,15 @@ int OneDriveApi::verify_uploaded_hash(
     }
     return 0;
   }
+  if (cfg_.hash_type == "crc32" ||
+      (cfg_.hash_type == "auto" && is_hex_crc32(out.crc32_hash))) {
+    if (!is_hex_crc32(out.crc32_hash)) return 0;
+    std::string local_crc32;
+    if (compute_crc32_hex(src, 0, src->size(), &local_crc32) == 0) {
+      return check_match("CRC32", local_crc32, out.crc32_hash);
+    }
+    return 0;
+  }
   return 0;
 }
 
@@ -1580,10 +1776,18 @@ int OneDriveApi::session_upload(const std::string &create_url,
   if (expected_version && !expected_version->empty()) {
     create.add_header("If-Match", *expected_version);
   }
+  time_t now_ts = time(nullptr);
+  std::string now_iso = format_rfc3339_utc(now_ts);
   create.body =
       "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\","
-      "\"fileSystemInfo\":{\"lastModifiedDateTime\":\"" +
-      format_rfc3339_utc(time(nullptr)) + "\"}}}";
+      "\"fileSize\":" +
+      std::to_string(src->size()) +
+      ",\"fileSystemInfo\":{\"createdDateTime\":\"" + now_iso +
+      "\",\"lastModifiedDateTime\":\"" + now_iso + "\"}}";
+  if (cfg_.od_defer_commit) {
+    create.body += ",\"deferCommit\":true";
+  }
+  create.body += "}";
   HttpResponse cresp;
   int r = execute(create, cresp);
   if (r < 0) return r;
@@ -1700,6 +1904,24 @@ int OneDriveApi::upload_session_chunks(const std::string &upload_url,
           state->emit_checkpoint();
         }
         recoveries = 0;
+        if (cfg_.od_defer_commit && offset >= total) {
+          // Commit a deferCommit:true upload session via zero-length POST.
+          HttpRequest commit_req;
+          commit_req.method = HttpMethod::kPost;
+          commit_req.url = upload_url;
+          commit_req.authenticated = false;
+          commit_req.cancel_token = cancel_tok;
+          commit_req.send_empty_body = true;
+          HttpResponse commit_resp;
+          int cr = execute(commit_req, commit_resp);
+          if (cr < 0) return cr;
+          if (!commit_resp.ok()) {
+            return error_from_response(commit_req, commit_resp);
+          }
+          auto cdoc = parse_json(commit_resp.body);
+          if (!cdoc || !parse_and_cache_item(cdoc, out)) return -EPROTO;
+          return 0;
+        }
         continue;
       }
       if (resp.ok()) {
@@ -1829,6 +2051,21 @@ int OneDriveApi::move(const DriveItem &item, const std::string &new_parent_id,
   if (!new_parent_id.empty()) {
     req.body += ",\"parentReference\":{\"id\":\"" + json_escape(new_parent_id) +
                 "\"}";
+  }
+  if (item.mtime.tv_sec > 0 || item.btime.tv_sec > 0) {
+    req.body += ",\"fileSystemInfo\":{";
+    bool first_fsi = true;
+    if (item.mtime.tv_sec > 0) {
+      req.body += "\"lastModifiedDateTime\":\"" +
+                  format_rfc3339_utc(item.mtime.tv_sec) + "\"";
+      first_fsi = false;
+    }
+    if (item.btime.tv_sec > 0) {
+      if (!first_fsi) req.body += ',';
+      req.body += "\"createdDateTime\":\"" +
+                  format_rfc3339_utc(item.btime.tv_sec) + "\"";
+    }
+    req.body += "}";
   }
   req.body += "}";
   return fetch_item(req, out);
@@ -1998,7 +2235,12 @@ int OneDriveApi::set_mtime(const DriveItem &item, struct timespec mtime,
   req.add_header("Content-Type", "application/json");
   apply_write_prefer(req);
   req.body = "{\"fileSystemInfo\":{\"lastModifiedDateTime\":\"" +
-             format_rfc3339_utc(mtime.tv_sec) + "\"}}";
+             format_rfc3339_utc(mtime.tv_sec) + "\"";
+  if (item.btime.tv_sec > 0) {
+    req.body += ",\"createdDateTime\":\"" +
+                format_rfc3339_utc(item.btime.tv_sec) + "\"";
+  }
+  req.body += "}}";
   r = fetch_item(req, out);
   if (r == 0 && cfg_.no_versions && !out->is_dir) {
     // SharePoint Online creates a new document version on metadata PATCH.
@@ -2208,18 +2450,32 @@ int OneDriveApi::copy(const DriveItem &src, const std::string &dst_parent_id,
 }
 
 int OneDriveApi::create_public_link(const DriveItem &item,
-                                    std::string *url_out) {
+                                    const ShareLinkOptions &opts,
+                                    std::string *url_out,
+                                    std::string *perm_id_out) {
   int r = ensure_drive();
   if (r < 0) return r;
   register_item_context(item);
+  std::string ltype = opts.role.empty() ? cfg_.link_type : opts.role;
+  if (ltype == "reader") ltype = "view";
+  else if (ltype == "writer") ltype = "edit";
+  std::string lscope = opts.scope.empty() ? cfg_.link_scope : opts.scope;
+  if (lscope == "anyone") lscope = "anonymous";
+  std::string lpass = opts.password.empty() ? cfg_.link_password : opts.password;
+  std::string lexp =
+      opts.expiration_iso.empty() ? cfg_.link_expiration : opts.expiration_iso;
+
   HttpRequest req;
   req.method = HttpMethod::kPost;
   req.url = item_url_for(item) + "/createLink";
   req.add_header("Content-Type", "application/json");
-  req.body = "{\"type\":\"" + json_escape(cfg_.link_type) +
-             "\",\"scope\":\"" + json_escape(cfg_.link_scope) + "\"";
-  if (!cfg_.link_password.empty()) {
-    req.body += ",\"password\":\"" + json_escape(cfg_.link_password) + "\"";
+  req.body = "{\"type\":\"" + json_escape(ltype) + "\",\"scope\":\"" +
+             json_escape(lscope) + "\"";
+  if (!lpass.empty()) {
+    req.body += ",\"password\":\"" + json_escape(lpass) + "\"";
+  }
+  if (!lexp.empty()) {
+    req.body += ",\"expirationDateTime\":\"" + json_escape(lexp) + "\"";
   }
   req.body += "}";
   HttpResponse resp;
@@ -2231,7 +2487,115 @@ int OneDriveApi::create_public_link(const DriveItem &item,
   std::string link = json_str(doc["link"]["webUrl"]);
   if (link.empty()) link = json_str(doc["webUrl"]);
   if (link.empty()) return -EPROTO;
+  if (opts.direct_download) {
+    link = convert_onedrive_direct_download_url(link);
+  }
+  if (perm_id_out) *perm_id_out = json_str(doc["id"]);
   *url_out = std::move(link);
+  return 0;
+}
+
+int OneDriveApi::revoke_permission(const DriveItem &item,
+                                   const std::string &permission_id) {
+  if (permission_id.empty()) return -EINVAL;
+  int r = ensure_drive();
+  if (r < 0) return r;
+  register_item_context(item);
+  HttpRequest req;
+  req.method = HttpMethod::kDelete;
+  req.url = item_url_for(item) + "/permissions/" + url_encode(permission_id);
+  HttpResponse resp;
+  r = execute(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) return error_from_response(req, resp);
+  return 0;
+}
+
+int OneDriveApi::invite_permission(const DriveItem &item,
+                                   const std::string &recipient_email,
+                                   const std::string &role, bool send_email,
+                                   std::string *perm_id_out) {
+  if (recipient_email.empty()) return -EINVAL;
+  int r = ensure_drive();
+  if (r < 0) return r;
+  register_item_context(item);
+  std::string rval = role.empty() ? "read" : role;
+  if (rval == "reader" || rval == "view") rval = "read";
+  else if (rval == "writer" || rval == "edit") rval = "write";
+  HttpRequest req;
+  req.method = HttpMethod::kPost;
+  req.url = item_url_for(item) + "/invite";
+  req.add_header("Content-Type", "application/json");
+  req.body = "{\"requireSignIn\":true,\"sendInvitation\":" +
+             std::string(send_email ? "true" : "false") + ",\"roles\":[\"" +
+             json_escape(rval) + "\"],\"recipients\":[{\"email\":\"" +
+             json_escape(recipient_email) + "\"}]}";
+  HttpResponse resp;
+  r = execute(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) return error_from_response(req, resp);
+  if (perm_id_out) {
+    auto doc = parse_json(resp.body);
+    auto vals = doc ? doc["value"] : JsonNode();
+    if (vals && vals.num_children() > 0) {
+      *perm_id_out = json_str(vals[(size_t)0]["id"]);
+    }
+  }
+  return 0;
+}
+
+int OneDriveApi::list_versions(const DriveItem &item,
+                               std::vector<DriveFileVersion> *out) {
+  if (!out) return -EINVAL;
+  out->clear();
+  int r = ensure_drive();
+  if (r < 0) return r;
+  register_item_context(item);
+  std::string url = item_url_for(item) + "/versions";
+  constexpr int kMaxPages = 10;
+  for (int page = 0; page < kMaxPages && !url.empty(); page++) {
+    if (!is_same_api_origin(url)) break;
+    HttpRequest req;
+    req.url = url;
+    req.accept_gzip = true;
+    HttpResponse resp;
+    r = execute(req, resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return error_from_response(req, resp);
+    auto doc = parse_json(resp.body);
+    if (!doc) return -EPROTO;
+    auto vals = doc["value"];
+    for (size_t i = 0; vals && i < vals.num_children(); i++) {
+      auto v = vals[i];
+      DriveFileVersion ver;
+      ver.id = json_str(v["id"]);
+      if (ver.id.empty()) continue;
+      ver.size = static_cast<uint64_t>(json_int(v["size"], 0));
+      parse_rfc3339(json_str(v["lastModifiedDateTime"]), &ver.mtime);
+      out->push_back(std::move(ver));
+    }
+    url = json_str(doc["@odata.nextLink"]);
+  }
+  return 0;
+}
+
+int OneDriveApi::restore_version(const DriveItem &item,
+                                 const std::string &version_id) {
+  if (version_id.empty()) return -EINVAL;
+  int r = ensure_drive();
+  if (r < 0) return r;
+  register_item_context(item);
+  HttpRequest req;
+  req.method = HttpMethod::kPost;
+  req.url = item_url_for(item) + "/versions/" + url_encode(version_id) +
+            "/restoreVersion";
+  req.send_empty_body = true;
+  apply_write_prefer(req);
+  HttpResponse resp;
+  r = execute(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) return error_from_response(req, resp);
+  download_urls_->erase(item.id);
   return 0;
 }
 
@@ -2241,40 +2605,46 @@ int OneDriveApi::get_item_permissions(const DriveItem &item,
   int r = ensure_drive();
   if (r < 0) return r;
   register_item_context(item);
-  HttpRequest req;
-  req.url = item_url_for(item) + "/permissions";
-  req.accept_gzip = true;
-  HttpResponse resp;
-  r = execute(req, resp);
-  if (r < 0) return r;
-  if (!resp.ok()) return error_from_response(req, resp);
-  auto doc = parse_json(resp.body);
-  if (!doc) return -EPROTO;
-
+  std::string url = item_url_for(item) + "/permissions";
   std::string out;
-  auto values = doc["value"];
-  for (size_t i = 0; values && i < values.num_children(); i++) {
-    auto p = values[i];
-    std::string pid = json_str(p["id"]);
-    std::string roles_str;
-    auto roles = p["roles"];
-    for (size_t j = 0; roles && j < roles.num_children(); j++) {
-      std::string rv = json_str(roles[j]);
-      if (rv.empty()) continue;
-      if (!roles_str.empty()) roles_str += '+';
-      roles_str += rv;
+  constexpr int kMaxPages = 10;
+  for (int page = 0; page < kMaxPages && !url.empty(); page++) {
+    if (!is_same_api_origin(url)) break;
+    HttpRequest req;
+    req.url = url;
+    req.accept_gzip = true;
+    HttpResponse resp;
+    r = execute(req, resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return error_from_response(req, resp);
+    auto doc = parse_json(resp.body);
+    if (!doc) return -EPROTO;
+
+    auto values = doc["value"];
+    for (size_t i = 0; values && i < values.num_children(); i++) {
+      auto p = values[i];
+      std::string pid = json_str(p["id"]);
+      std::string roles_str;
+      auto roles = p["roles"];
+      for (size_t j = 0; roles && j < roles.num_children(); j++) {
+        std::string rv = json_str(roles[j]);
+        if (rv.empty()) continue;
+        if (!roles_str.empty()) roles_str += '+';
+        roles_str += rv;
+      }
+      std::string target = json_str(p["link"]["scope"]);
+      if (target.empty()) {
+        target = json_str(p["grantedToV2"]["user"]["email"]);
+      }
+      if (target.empty()) {
+        target = json_str(p["grantedTo"]["user"]["displayName"]);
+      }
+      if (pid.empty() && roles_str.empty() && target.empty()) continue;
+      if (!out.empty()) out += ',';
+      out += pid + ":" + roles_str;
+      if (!target.empty()) out += ":" + target;
     }
-    std::string target = json_str(p["link"]["scope"]);
-    if (target.empty()) {
-      target = json_str(p["grantedToV2"]["user"]["email"]);
-    }
-    if (target.empty()) {
-      target = json_str(p["grantedTo"]["user"]["displayName"]);
-    }
-    if (pid.empty() && roles_str.empty() && target.empty()) continue;
-    if (!out.empty()) out += ',';
-    out += pid + ":" + roles_str;
-    if (!target.empty()) out += ":" + target;
+    url = json_str(doc["@odata.nextLink"]);
   }
   if (out.empty()) return -ENODATA;
   *permissions_out = std::move(out);
@@ -2299,6 +2669,7 @@ int OneDriveApi::init_change_token(std::string *token) {
     HttpRequest req;
     req.url = url;
     req.accept_gzip = true;
+    req.add_header("Prefer", "deltashowremovedasdeleted");
     HttpResponse resp;
     r = execute(req, resp);
     if (r < 0) return r;
@@ -2371,6 +2742,7 @@ int OneDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
     HttpRequest req;
     req.url = url;
     req.accept_gzip = true;
+    req.add_header("Prefer", "deltashowremovedasdeleted");
     HttpResponse resp;
     r = execute(req, resp);
     if (r < 0) return r;
@@ -2564,6 +2936,7 @@ int OneDriveApi::poll_changes(const std::string &token, ChangeFeedResult *out) {
     HttpRequest req;
     req.url = url;
     req.accept_gzip = true;
+    req.add_header("Prefer", "deltashowremovedasdeleted");
     HttpResponse resp;
     r = execute(req, resp);
     if (r < 0) return r;
@@ -2889,7 +3262,14 @@ int OneDriveApi::begin_streaming_upload(
   if (replace_item != nullptr && !replace_item->etag.empty()) {
     req.add_header("If-Match", replace_item->etag);
   }
-  req.body = "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\"}}";
+  time_t now_ts = time(nullptr);
+  std::string now_iso = format_rfc3339_utc(now_ts);
+  req.body =
+      "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\","
+      "\"fileSize\":" +
+      std::to_string(known_total_size) +
+      ",\"fileSystemInfo\":{\"createdDateTime\":\"" + now_iso +
+      "\",\"lastModifiedDateTime\":\"" + now_iso + "\"}}}";
   HttpResponse resp;
   r = execute(req, resp);
   if (r < 0) return r;

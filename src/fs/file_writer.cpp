@@ -437,7 +437,25 @@ int OssSeqWriter::flush() {
     LOG_ERROR("Failed to fdatasync file: `, nodeid: `, r: `", upload_path_,
               inode_->nodeid, r);
   }
+  bool apply_mtime =
+      (r == 0 && fs_->is_cloud_drive_mode() && inode_->has_pending_mtime);
+  int64_t pending_ms = inode_->pending_mtime_ms;
+  inode_->has_pending_mtime = false;
   mark_clean(/*data_lost=*/r < 0);
+  if (apply_mtime) {
+    int tr = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, set_times, upload_path_,
+                                            pending_ms, pending_ms);
+    if (tr < 0 && tr != -ENOSYS && tr != -ENOTSUP) {
+      LOG_WARN("deferred set_times failed after seq flush: `, err `",
+               upload_path_, tr);
+    } else if (tr == 0) {
+      struct timespec ts {
+        static_cast<time_t>(pending_ms / 1000),
+            static_cast<long>((pending_ms % 1000) * 1000000LL)
+      };
+      inode_->set_mtime(ts);
+    }
+  }
   return r;
 }
 
@@ -1708,6 +1726,7 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
 
   // ── Phase E: mark dirty chunks and extend file size ──
   if (written > 0) {
+    inode_->has_pending_mtime = false;
     fs_->staging_disk_usage_update(old_staging_bytes, refresh_staging_bytes());
     uint64_t end_written = static_cast<uint64_t>(offset) + written;
     for (uint64_t cid = static_cast<uint64_t>(offset) / chunk_size;
@@ -1801,7 +1820,25 @@ int OssRandomWriter::flush() {
     }
     ctx->chunks.clear();
     ctx->remote_size = file_size;
+    bool apply_mtime =
+        (fs_->is_cloud_drive_mode() && inode_->has_pending_mtime);
+    int64_t pending_ms = inode_->pending_mtime_ms;
+    inode_->has_pending_mtime = false;
     mark_clean();
+    if (apply_mtime) {
+      int tr = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, set_times, ctx->upload_path,
+                                              pending_ms, pending_ms);
+      if (tr < 0 && tr != -ENOSYS && tr != -ENOTSUP) {
+        LOG_WARN("deferred set_times failed after streaming flush: `, err `",
+                 ctx->upload_path, tr);
+      } else if (tr == 0) {
+        struct timespec ts {
+          static_cast<time_t>(pending_ms / 1000),
+              static_cast<long>((pending_ms % 1000) * 1000000LL)
+        };
+        inode_->set_mtime(ts);
+      }
+    }
     return 0;
   }
   int r = (file_size <= fs_->random_write_base_part_size() ||
@@ -1842,7 +1879,24 @@ int OssRandomWriter::flush() {
     }
   }
 
+  bool apply_mtime = (fs_->is_cloud_drive_mode() && inode_->has_pending_mtime);
+  int64_t pending_ms = inode_->pending_mtime_ms;
+  inode_->has_pending_mtime = false;
   mark_clean();
+  if (apply_mtime) {
+    int tr = PERFORM_BACKGROUND_OBJ_REQUEST(
+        fs_, set_times, inode_->rw_ctx->upload_path, pending_ms, pending_ms);
+    if (tr < 0 && tr != -ENOSYS && tr != -ENOTSUP) {
+      LOG_WARN("deferred set_times failed after random flush: `, err `",
+               inode_->rw_ctx->upload_path, tr);
+    } else if (tr == 0) {
+      struct timespec ts {
+        static_cast<time_t>(pending_ms / 1000),
+            static_cast<long>((pending_ms % 1000) * 1000000LL)
+      };
+      inode_->set_mtime(ts);
+    }
+  }
   return 0;
 }
 

@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <openssl/evp.h>
 #include <strings.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <chrono>
@@ -372,6 +373,12 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
     if (pacer_ && !pacer_->acquire(req.cancel_token, req.is_background)) {
       return -ECANCELED;
     }
+    if (bw_limiter_) {
+      uint64_t up_bytes = req.body_size + req.body.size();
+      if (up_bytes > 0 && !bw_limiter_->consume_up(up_bytes, req.cancel_token)) {
+        return -ECANCELED;
+      }
+    }
     HttpConcurrencyLimiter::Guard conc_guard;
     if (concurrency_limiter_) {
       std::string host;
@@ -389,6 +396,13 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
     auto req_start = std::chrono::steady_clock::now();
     int r = transport_->send(req, resp);
     conc_guard.release();
+    if (r == 0 && bw_limiter_) {
+      uint64_t down_bytes = resp.body.size() + resp.sink_bytes;
+      if (down_bytes > 0 &&
+          !bw_limiter_->consume_down(down_bytes, req.cancel_token)) {
+        return -ECANCELED;
+      }
+    }
     uint64_t elapsed_us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - req_start)
@@ -461,6 +475,18 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
     }
 
     on_response(req, resp);
+
+    if (req.authenticated && tokens_ &&
+        tokens_->service_account_pool_size() > 1 &&
+        should_rotate_service_account(req, resp) &&
+        tokens_->rotate_service_account()) {
+      std::string token;
+      uint64_t new_gen = 0;
+      if (tokens_->get_access_token(transport_.get(), &token, &new_gen, true,
+                                    generation) == 0) {
+        continue;
+      }
+    }
 
     if (should_abort_retry(req, resp)) {
       if (resp.status >= 400) {
@@ -648,6 +674,73 @@ int compute_sha1_hex(UploadSource *src, uint64_t offset, uint64_t len,
 int compute_sha256_hex(UploadSource *src, uint64_t offset, uint64_t len,
                        std::string *out) {
   return compute_evp_hash_hex(EVP_sha256(), src, offset, len, out);
+}
+
+int compute_crc32_hex(UploadSource *src, uint64_t offset, uint64_t len,
+                      std::string *out) {
+  if (!src || !out) return -EINVAL;
+  uLong crc = ::crc32(0L, Z_NULL, 0);
+  constexpr uint64_t kChunk = 256 * 1024;
+  std::unique_ptr<char[]> buf(
+      len > 0 ? new char[std::min<uint64_t>(len, kChunk)] : nullptr);
+  uint64_t done = 0;
+  while (done < len) {
+    size_t step = std::min<uint64_t>(kChunk, len - done);
+    ssize_t r = src->pread(buf.get(), step, offset + done);
+    if (r != static_cast<ssize_t>(step)) {
+      return r < 0 ? static_cast<int>(r) : -EIO;
+    }
+    crc = ::crc32(crc, reinterpret_cast<const Bytef *>(buf.get()),
+                  static_cast<uInt>(step));
+    done += step;
+  }
+  char hex[9];
+  snprintf(hex, sizeof(hex), "%08x", static_cast<uint32_t>(crc & 0xFFFFFFFFu));
+  *out = hex;
+  return 0;
+}
+
+bool BandwidthLimiter::consume_bucket(std::mutex &mu, uint64_t &next_allowed_us,
+                                      uint64_t bps, uint64_t bytes,
+                                      std::atomic<uint64_t> &counter,
+                                      const CancelTokenPtr &cancel) {
+  if (bps == 0 || bytes == 0) return true;
+  counter.fetch_add(bytes, std::memory_order_relaxed);
+  uint64_t wait_us = 0;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    uint64_t now = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    uint64_t start = std::max(now, next_allowed_us);
+    uint64_t cost_us = static_cast<uint64_t>(
+        (static_cast<double>(bytes) * 1000000.0) / static_cast<double>(bps));
+    next_allowed_us = start + std::max<uint64_t>(1, cost_us);
+    if (start > now) wait_us = start - now;
+  }
+  if (wait_us > 0) {
+    constexpr uint64_t kMaxSingleSleepUs = 5000000ULL;
+    uint64_t remain = std::min(wait_us, kMaxSingleSleepUs);
+    while (remain > 0) {
+      if (cancel && cancel->is_cancelled()) return false;
+      uint64_t step = std::min<uint64_t>(remain, 50000ULL);
+      sleep_us(step);
+      remain -= step;
+    }
+  }
+  return !(cancel && cancel->is_cancelled());
+}
+
+bool BandwidthLimiter::consume_up(uint64_t bytes,
+                                  const CancelTokenPtr &cancel) {
+  return consume_bucket(up_mu_, up_next_us_, up_bps_, bytes, total_up_, cancel);
+}
+
+bool BandwidthLimiter::consume_down(uint64_t bytes,
+                                    const CancelTokenPtr &cancel) {
+  return consume_bucket(down_mu_, down_next_us_, down_bps_, bytes, total_down_,
+                        cancel);
 }
 
 int compute_quick_xor_hash(UploadSource *src, std::string *out) {

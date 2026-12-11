@@ -16,11 +16,13 @@
 
 #include "cd_oauth.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/x509.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -40,6 +42,9 @@ namespace clouddrive {
 namespace {
 
 constexpr const char kGoogleTokenUrl[] = "https://oauth2.googleapis.com/token";
+constexpr const char kGcpMetadataTokenUrl[] =
+    "http://metadata.google.internal/computeMetadata/v1/instance/"
+    "service-accounts/default/token";
 constexpr const char kGoogleApiBase[] = "https://www.googleapis.com/drive/v3";
 constexpr const char kGoogleUploadBase[] =
     "https://www.googleapis.com/upload/drive/v3";
@@ -160,6 +165,101 @@ bool load_service_account_fields(const std::string &path, std::string *email,
   return parse_service_account_json(
       body, "service_account_file (" + path + ")", email, private_key, key_id,
       token_uri, error);
+}
+
+bool list_service_account_dir_files(const std::string &dir,
+                                    std::vector<std::string> *paths,
+                                    std::string *error) {
+  DIR *dp = ::opendir(dir.c_str());
+  if (!dp) {
+    if (error) {
+      *error = "cannot open service_account_dir " + dir + ": " +
+               std::string(strerror(errno));
+    }
+    return false;
+  }
+  paths->clear();
+  while (struct dirent *de = ::readdir(dp)) {
+    std::string name(de->d_name);
+    if (name.size() > 5 && name.compare(name.size() - 5, 5, ".json") == 0) {
+      paths->push_back(dir + "/" + name);
+    }
+  }
+  ::closedir(dp);
+  std::sort(paths->begin(), paths->end());
+  if (paths->empty()) {
+    if (error) {
+      *error = "service_account_dir " + dir + " contains no *.json files";
+    }
+    return false;
+  }
+  return true;
+}
+
+bool sign_rs256_jwt(const std::string &header_json,
+                    const std::string &claims_json,
+                    const std::string &private_key_pem,
+                    std::string *assertion_out) {
+  std::string signing_input =
+      base64url_encode(reinterpret_cast<const uint8_t *>(header_json.data()),
+                       header_json.size()) +
+      "." +
+      base64url_encode(reinterpret_cast<const uint8_t *>(claims_json.data()),
+                       claims_json.size());
+
+  BIO *bio = BIO_new_mem_buf(private_key_pem.data(),
+                             static_cast<int>(private_key_pem.size()));
+  if (!bio) return false;
+  EVP_PKEY *pkey = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+  BIO_free(bio);
+  if (!pkey) return false;
+
+  EVP_MD_CTX *md = EVP_MD_CTX_new();
+  if (!md) {
+    EVP_PKEY_free(pkey);
+    return false;
+  }
+  size_t sig_len = 0;
+  bool ok =
+      EVP_DigestSignInit(md, nullptr, EVP_sha256(), nullptr, pkey) == 1 &&
+      EVP_DigestSignUpdate(md, signing_input.data(), signing_input.size()) ==
+          1 &&
+      EVP_DigestSignFinal(md, nullptr, &sig_len) == 1 && sig_len > 0;
+  std::vector<uint8_t> sig(ok ? sig_len : 0);
+  if (ok) {
+    ok = EVP_DigestSignFinal(md, sig.data(), &sig_len) == 1;
+    if (ok) sig.resize(sig_len);
+  }
+  EVP_MD_CTX_free(md);
+  EVP_PKEY_free(pkey);
+  if (!ok) return false;
+
+  *assertion_out = signing_input + "." + base64url_encode(sig.data(), sig.size());
+  return true;
+}
+
+bool compute_x509_thumbprints(const std::string &cert_pem,
+                              std::string *x5t_b64url,
+                              std::string *x5t_s256_b64url) {
+  BIO *bio = BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size()));
+  if (!bio) return false;
+  X509 *cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+  BIO_free(bio);
+  if (!cert) return false;
+
+  unsigned char sha1_buf[EVP_MAX_MD_SIZE];
+  unsigned int sha1_len = 0;
+  unsigned char sha256_buf[EVP_MAX_MD_SIZE];
+  unsigned int sha256_len = 0;
+  bool ok = (X509_digest(cert, EVP_sha1(), sha1_buf, &sha1_len) == 1 &&
+             X509_digest(cert, EVP_sha256(), sha256_buf, &sha256_len) == 1);
+  X509_free(cert);
+  if (!ok) return false;
+  if (x5t_b64url) *x5t_b64url = base64url_encode(sha1_buf, sha1_len);
+  if (x5t_s256_b64url) {
+    *x5t_s256_b64url = base64url_encode(sha256_buf, sha256_len);
+  }
+  return true;
 }
 
 // Discovers Google Application Default Credentials JSON from
@@ -296,47 +396,71 @@ int CloudDriveConfig::finalize(std::string *error) {
 
   bool use_service_account =
       provider == Provider::kGoogleDrive &&
-      (!service_account_file.empty() || !service_account_credentials.empty());
+      (!service_account_file.empty() || !service_account_credentials.empty() ||
+       !service_account_dir.empty());
   const bool use_client_creds =
       provider == Provider::kOneDrive && auth_mode == "client_credentials";
+  const bool use_azure_cert =
+      use_client_creds && !client_cert_file.empty() &&
+      !client_cert_key_file.empty();
   if (auth_mode == "client_credentials" && provider != Provider::kOneDrive) {
     *error = "\"auth_mode\":\"client_credentials\" is only supported for OneDrive";
     return -EINVAL;
   }
 
   std::string adc_sa_json;
+  bool use_adc_special = false;
   if (provider == Provider::kGoogleDrive && !use_service_account && env_auth &&
       refresh_token.empty()) {
     std::string adc_body, adc_path;
-    if (!read_google_adc_json(&adc_body, &adc_path, error)) {
-      return -EINVAL;
-    }
-    auto adc_doc = parse_json(adc_body);
-    if (!adc_doc) {
-      *error = "Google ADC file is not valid JSON: " + adc_path;
-      return -EINVAL;
-    }
-    std::string adc_type = to_lower_ascii(json_str(adc_doc["type"]));
-    if (adc_type == "service_account" ||
-        (!json_str(adc_doc["client_email"]).empty() &&
-         !json_str(adc_doc["private_key"]).empty())) {
-      use_service_account = true;
-      adc_sa_json = std::move(adc_body);
-    } else if (adc_type == "authorized_user" ||
-               !json_str(adc_doc["refresh_token"]).empty()) {
-      if (client_id.empty()) client_id = json_str(adc_doc["client_id"]);
-      if (client_secret.empty()) {
-        client_secret = json_str(adc_doc["client_secret"]);
+    const char *explicit_adc_env = std::getenv("GOOGLE_APPLICATION_CREDENTIALS");
+    if (!gcp_metadata_url.empty()) {
+      use_adc_special = true;
+    } else if (read_google_adc_json(&adc_body, &adc_path, error)) {
+      auto adc_doc = parse_json(adc_body);
+      if (!adc_doc) {
+        *error = "Google ADC file is not valid JSON: " + adc_path;
+        return -EINVAL;
       }
-      if (refresh_token.empty()) {
-        refresh_token = json_str(adc_doc["refresh_token"]);
+      std::string adc_type = to_lower_ascii(json_str(adc_doc["type"]));
+      if (adc_type == "service_account" ||
+          (!json_str(adc_doc["client_email"]).empty() &&
+           !json_str(adc_doc["private_key"]).empty())) {
+        use_service_account = true;
+        adc_sa_json = std::move(adc_body);
+      } else if (adc_type == "authorized_user" ||
+                 !json_str(adc_doc["refresh_token"]).empty()) {
+        if (client_id.empty()) client_id = json_str(adc_doc["client_id"]);
+        if (client_secret.empty()) {
+          client_secret = json_str(adc_doc["client_secret"]);
+        }
+        if (refresh_token.empty()) {
+          refresh_token = json_str(adc_doc["refresh_token"]);
+        }
+      } else if (adc_type == "impersonated_service_account" ||
+                 adc_type == "external_account") {
+        use_adc_special = true;
+        if (scope.empty()) scope = kGoogleDefaultScope;
+      } else {
+        *error = "unsupported Google ADC credential type \"" + adc_type +
+                 "\" in " + adc_path;
+        return -EINVAL;
       }
+    } else if (explicit_adc_env && explicit_adc_env[0] != '\0') {
+      return -EINVAL;
     } else {
-      *error = "unsupported Google ADC credential type \"" + adc_type +
-               "\" in " + adc_path;
-      return -EINVAL;
+      // No local ADC file and no explicit broken GOOGLE_APPLICATION_CREDENTIALS:
+      // allow GCP Compute Metadata Server fallback at runtime.
+      error->clear();
+      use_adc_special = true;
     }
   }
+
+  const bool baidu_access_token_only =
+      provider == Provider::kBaidu && refresh_token.empty() &&
+      !access_token.empty();
+  const bool baidu_online_api =
+      provider == Provider::kBaidu && use_online_api;
 
   if (use_service_account) {
     std::string sa_email, sa_pk, sa_kid, sa_token_uri;
@@ -350,6 +474,14 @@ int CloudDriveConfig::finalize(std::string *error) {
       loaded = load_service_account_fields(service_account_file, &sa_email,
                                            &sa_pk, &sa_kid, &sa_token_uri,
                                            error);
+    } else if (!service_account_dir.empty()) {
+      std::vector<std::string> sa_files;
+      if (!list_service_account_dir_files(service_account_dir, &sa_files,
+                                          error)) {
+        return -EINVAL;
+      }
+      loaded = load_service_account_fields(sa_files[0], &sa_email, &sa_pk,
+                                           &sa_kid, &sa_token_uri, error);
     } else if (!adc_sa_json.empty()) {
       loaded = parse_service_account_json(adc_sa_json, "env_auth ADC",
                                           &sa_email, &sa_pk, &sa_kid,
@@ -363,14 +495,30 @@ int CloudDriveConfig::finalize(std::string *error) {
       token_url = sa_token_uri.empty() ? kGoogleTokenUrl : sa_token_uri;
     }
     if (scope.empty()) scope = kGoogleDefaultScope;
+  } else if (use_adc_special) {
+    if (token_url.empty()) token_url = kGoogleTokenUrl;
+    if (scope.empty()) scope = kGoogleDefaultScope;
   } else if (use_client_creds) {
     if (client_id.empty()) {
       *error = "\"client_id\" is required";
       return -EINVAL;
     }
-    if (client_secret.empty()) {
-      *error = "\"client_secret\" is required for client_credentials auth";
+    if (!use_azure_cert && client_secret.empty()) {
+      *error = "\"client_secret\" (or \"client_cert_file\" + "
+               "\"client_cert_key_file\") is required for client_credentials auth";
       return -EINVAL;
+    }
+    if (use_azure_cert) {
+      std::string cert_pem, key_pem;
+      if (!read_small_file(client_cert_file, &cert_pem, error) ||
+          !read_small_file(client_cert_key_file, &key_pem, error)) {
+        return -EINVAL;
+      }
+      std::string x5t, x5t256;
+      if (!compute_x509_thumbprints(cert_pem, &x5t, &x5t256)) {
+        *error = "invalid X.509 certificate in client_cert_file";
+        return -EINVAL;
+      }
     }
     if (tenant_id.empty() && token_url.empty()) {
       *error = "\"tenant_id\" (or \"token_url\") is required for "
@@ -380,6 +528,14 @@ int CloudDriveConfig::finalize(std::string *error) {
     if (drive_id.empty() && site_id.empty() && user_id.empty()) {
       *error = "one of \"drive_id\", \"site_id\", or \"user_id\" is required "
                "for client_credentials auth";
+      return -EINVAL;
+    }
+  } else if (baidu_access_token_only) {
+    // Access-token-only mode (no refresh_token / client_secret required).
+  } else if (baidu_online_api) {
+    if (refresh_token.empty() && access_token.empty()) {
+      *error = "\"refresh_token\" or \"access_token\" is required for "
+               "use_online_api";
       return -EINVAL;
     }
   } else {
@@ -394,13 +550,21 @@ int CloudDriveConfig::finalize(std::string *error) {
   }
 
   if (provider == Provider::kGoogleDrive) {
-    if (!use_service_account && client_secret.empty()) {
+    if (!use_service_account && !use_adc_special && client_secret.empty()) {
       *error = "\"client_secret\" is required for Google Drive";
       return -EINVAL;
     }
     if (shared_with_me && trashed_only) {
       *error = "\"shared_with_me\" and \"trashed_only\" are mutually exclusive";
       return -EINVAL;
+    }
+    if (use_app_data_folder) {
+      if (!team_drive_id.empty() || shared_with_me || trashed_only) {
+        *error = "\"use_app_data_folder\" cannot be combined with "
+                 "team_drive_id, shared_with_me, or trashed_only";
+        return -EINVAL;
+      }
+      if (root_folder_id.empty()) root_folder_id = "appDataFolder";
     }
     if (token_url.empty()) token_url = kGoogleTokenUrl;
     if (api_base_url.empty()) api_base_url = kGoogleApiBase;
@@ -409,8 +573,17 @@ int CloudDriveConfig::finalize(std::string *error) {
       scope = expand_google_scope_list(scope);
     }
   } else if (provider == Provider::kBaidu) {
-    if (client_secret.empty()) {
+    if (!baidu_access_token_only && !baidu_online_api &&
+        client_secret.empty()) {
       *error = "\"client_secret\" is required for Baidu Netdisk";
+      return -EINVAL;
+    }
+    download_api = to_lower_ascii(download_api);
+    if (download_api.empty()) download_api = "official";
+    if (download_api != "official" && download_api != "crack" &&
+        download_api != "crack_video") {
+      *error = "\"download_api\" must be \"official\", \"crack\", or "
+               "\"crack_video\"";
       return -EINVAL;
     }
     if (token_url.empty()) token_url = kBaiduTokenUrl;
@@ -434,8 +607,15 @@ int CloudDriveConfig::finalize(std::string *error) {
           strip_leading_slash(strip_trailing_slash(tenant_api_version));
       if (!tenant_url.empty()) {
         std::string base = strip_trailing_slash(tenant_url);
+        const bool is_sharepoint_host =
+            to_lower_ascii(base).find("sharepoint.") != std::string::npos;
         if (!ver.empty()) {
           api_base_url = base + "/" + ver;
+        } else if (is_sharepoint_host &&
+                   base.find("/_api/") == std::string::npos) {
+          // Non-admin SharePoint tenant URLs expose the OneDrive v2.0 REST API
+          // under /_api/v2.0 (works for both root tenant and /sites/<name>).
+          api_base_url = base + "/_api/v2.0";
         } else if (url_has_path(base)) {
           api_base_url = base;
         } else {
@@ -498,10 +678,11 @@ int CloudDriveConfig::finalize(std::string *error) {
   }
   hash_type = to_lower_ascii(hash_type);
   if (hash_type.empty()) hash_type = "auto";
-  if (hash_type != "auto" && hash_type != "quickxor" && hash_type != "sha1" &&
-      hash_type != "sha256" && hash_type != "none") {
-    *error = "\"hash_type\" must be \"auto\", \"quickxor\", \"sha1\", "
-             "\"sha256\", or \"none\"";
+  if (hash_type != "auto" && hash_type != "quickxor" && hash_type != "md5" &&
+      hash_type != "sha1" && hash_type != "sha256" && hash_type != "crc32" &&
+      hash_type != "none") {
+    *error = "\"hash_type\" must be \"auto\", \"quickxor\", \"md5\", \"sha1\", "
+             "\"sha256\", \"crc32\", or \"none\"";
     return -EINVAL;
   }
   custom_host = strip_trailing_slash(custom_host);
@@ -647,6 +828,7 @@ std::string CloudDriveConfig::to_json() const {
   if (!upload_base_url.empty())
     lines.push_back(field("upload_base_url", upload_base_url));
   if (!drive_id.empty()) lines.push_back(field("drive_id", drive_id));
+  if (!drive_type.empty()) lines.push_back(field("drive_type", drive_type));
   if (!root_folder_id.empty())
     lines.push_back(field("root_folder_id", root_folder_id));
   if (!region.empty()) lines.push_back(field("region", region));
@@ -914,6 +1096,73 @@ std::string CloudDriveConfig::to_json() const {
   if (max_host_inflight > 0) {
     lines.push_back(num("max_host_inflight", max_host_inflight));
   }
+  if (!link_expiration.empty()) {
+    lines.push_back(field("link_expiration", link_expiration));
+  }
+  if (expose_onenote_files) {
+    lines.push_back(boolean("expose_onenote_files", true));
+  }
+  if (!share_url.empty()) lines.push_back(field("share_url", share_url));
+  if (od_defer_commit) lines.push_back(boolean("od_defer_commit", true));
+  if (!client_cert_file.empty()) {
+    lines.push_back(field("client_cert_file", client_cert_file));
+  }
+  if (!client_cert_key_file.empty()) {
+    lines.push_back(field("client_cert_key_file", client_cert_key_file));
+  }
+  if (!service_account_dir.empty()) {
+    lines.push_back(field("service_account_dir", service_account_dir));
+  }
+  if (!gcp_metadata_url.empty()) {
+    lines.push_back(field("gcp_metadata_url", gcp_metadata_url));
+  }
+  if (use_app_data_folder) {
+    lines.push_back(boolean("use_app_data_folder", true));
+  }
+  if (use_domain_admin_access) {
+    lines.push_back(boolean("use_domain_admin_access", true));
+  }
+  if (!include_labels.empty()) {
+    lines.push_back(field("include_labels", include_labels));
+  }
+  if (show_all_gdocs) lines.push_back(boolean("show_all_gdocs", true));
+  if (use_generate_ids) lines.push_back(boolean("use_generate_ids", true));
+  if (expose_lost_and_found) {
+    lines.push_back(boolean("expose_lost_and_found", true));
+  }
+  if (!download_api.empty() && download_api != "official") {
+    lines.push_back(field("download_api", download_api));
+  }
+  if (!custom_crack_ua.empty()) {
+    lines.push_back(field("custom_crack_ua", custom_crack_ua));
+  }
+  if (baidu_search_lookup) {
+    lines.push_back(boolean("baidu_search_lookup", true));
+  }
+  if (use_online_api) lines.push_back(boolean("use_online_api", true));
+  if (!api_url_address.empty()) {
+    lines.push_back(field("api_url_address", api_url_address));
+  }
+  if (!admin_socket_path.empty()) {
+    lines.push_back(field("admin_socket_path", admin_socket_path));
+  }
+  if (offline_fallback) lines.push_back(boolean("offline_fallback", true));
+  if (bwlimit_up > 0) lines.push_back(num("bwlimit_up", bwlimit_up));
+  if (bwlimit_down > 0) lines.push_back(num("bwlimit_down", bwlimit_down));
+  if (normalize_unicode_nfc) {
+    lines.push_back(boolean("normalize_unicode_nfc", true));
+  }
+  if (case_insensitive) lines.push_back(boolean("case_insensitive", true));
+  if (large_file_read_only > 0) {
+    lines.push_back(num("large_file_read_only", large_file_read_only));
+  }
+  if (!ignore_patterns.empty()) {
+    lines.push_back(field("ignore_patterns", ignore_patterns));
+  }
+  if (disk_space_total_size > 0) {
+    lines.push_back(num("disk_space_total_size", disk_space_total_size));
+  }
+  if (no_modtime) lines.push_back(boolean("no_modtime", true));
 
   std::string out = "{\n";
   for (size_t i = 0; i < lines.size(); i++) {
@@ -954,6 +1203,7 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.api_base_url = json_str(doc["api_base_url"]);
   c.upload_base_url = json_str(doc["upload_base_url"]);
   c.drive_id = json_str(doc["drive_id"]);
+  c.drive_type = json_str(doc["drive_type"]);
   c.root_folder_id = json_str(doc["root_folder_id"]);
   c.region = json_str(doc["region"]);
   c.tenant_id = json_str(doc["tenant_id"]);
@@ -1090,6 +1340,36 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.write_wait_ms = json_int(doc["write_wait_ms"], 0);
   c.max_http_inflight = json_int(doc["max_http_inflight"], 0);
   c.max_host_inflight = json_int(doc["max_host_inflight"], 0);
+  c.link_expiration = json_str(doc["link_expiration"]);
+  c.expose_onenote_files = json_bool(doc["expose_onenote_files"], false);
+  c.share_url = json_str(doc["share_url"]);
+  c.od_defer_commit = json_bool(doc["od_defer_commit"], false);
+  c.client_cert_file = json_str(doc["client_cert_file"]);
+  c.client_cert_key_file = json_str(doc["client_cert_key_file"]);
+  c.service_account_dir = json_str(doc["service_account_dir"]);
+  c.gcp_metadata_url = json_str(doc["gcp_metadata_url"]);
+  c.use_app_data_folder = json_bool(doc["use_app_data_folder"], false);
+  c.use_domain_admin_access =
+      json_bool(doc["use_domain_admin_access"], false);
+  c.include_labels = json_str(doc["include_labels"]);
+  c.show_all_gdocs = json_bool(doc["show_all_gdocs"], false);
+  c.use_generate_ids = json_bool(doc["use_generate_ids"], false);
+  c.expose_lost_and_found = json_bool(doc["expose_lost_and_found"], false);
+  c.download_api = json_str(doc["download_api"], "official");
+  c.custom_crack_ua = json_str(doc["custom_crack_ua"]);
+  c.baidu_search_lookup = json_bool(doc["baidu_search_lookup"], false);
+  c.use_online_api = json_bool(doc["use_online_api"], false);
+  c.api_url_address = json_str(doc["api_url_address"]);
+  c.admin_socket_path = json_str(doc["admin_socket_path"]);
+  c.offline_fallback = json_bool(doc["offline_fallback"], false);
+  c.bwlimit_up = json_int(doc["bwlimit_up"], 0);
+  c.bwlimit_down = json_int(doc["bwlimit_down"], 0);
+  c.normalize_unicode_nfc = json_bool(doc["normalize_unicode_nfc"], false);
+  c.case_insensitive = json_bool(doc["case_insensitive"], false);
+  c.large_file_read_only = json_int(doc["large_file_read_only"], 0);
+  c.ignore_patterns = json_str(doc["ignore_patterns"]);
+  c.disk_space_total_size = json_int(doc["disk_space_total_size"], 0);
+  c.no_modtime = json_bool(doc["no_modtime"], false);
 
   int r = c.finalize(error);
   if (r < 0) return r;
@@ -1140,45 +1420,127 @@ OAuthTokenManager::OAuthTokenManager(const CloudDriveConfig &cfg,
     : cfg_(cfg),
       config_path_(std::move(config_path)),
       refresh_token_(cfg.refresh_token) {
-  if (!cfg.access_token.empty() &&
-      cfg.access_token_expiry > time(nullptr) + kExpiryMarginSec) {
-    access_token_ = cfg.access_token;
-    expires_at_ = cfg.access_token_expiry;
-    generation_ = 1;
+  if (!cfg.access_token.empty()) {
+    if (cfg.access_token_expiry > time(nullptr) + kExpiryMarginSec) {
+      access_token_ = cfg.access_token;
+      expires_at_ = cfg.access_token_expiry;
+      generation_ = 1;
+    } else if (cfg.provider == Provider::kBaidu && cfg.refresh_token.empty() &&
+               !cfg.use_online_api) {
+      // Access-token-only mode (no refresh_token): treat supplied token as
+      // active until rejected by server.
+      access_token_ = cfg.access_token;
+      expires_at_ = time(nullptr) + 365 * 86400;
+      generation_ = 1;
+    }
+  }
+  if (cfg_.provider == Provider::kOneDrive &&
+      cfg_.auth_mode == "client_credentials" &&
+      !cfg_.client_cert_file.empty() && !cfg_.client_cert_key_file.empty()) {
+    std::string err;
+    if (read_small_file(cfg_.client_cert_file, &azure_cert_pem_, &err) &&
+        read_small_file(cfg_.client_cert_key_file, &azure_key_pem_, &err)) {
+      use_azure_cert_ = true;
+    } else {
+      LOG_ERROR("failed to load Azure AD client cert/key: `", err);
+    }
   }
   if (cfg_.provider == Provider::kGoogleDrive) {
     std::string err;
     if (!cfg_.service_account_credentials.empty()) {
+      ServiceAccountCred cred;
       if (parse_service_account_json(
               cfg_.service_account_credentials, "service_account_credentials",
-              &sa_client_email_, &sa_private_key_pem_, &sa_private_key_id_,
-              nullptr, &err)) {
+              &cred.client_email, &cred.private_key_pem, &cred.private_key_id,
+              &cred.token_uri, &err)) {
+        sa_pool_.push_back(std::move(cred));
         use_service_account_ = true;
       } else {
         LOG_ERROR("failed to parse inline service_account_credentials: `", err);
       }
     } else if (!cfg_.service_account_file.empty()) {
+      ServiceAccountCred cred;
       if (load_service_account_fields(cfg_.service_account_file,
-                                      &sa_client_email_, &sa_private_key_pem_,
-                                      &sa_private_key_id_, nullptr, &err)) {
+                                      &cred.client_email, &cred.private_key_pem,
+                                      &cred.private_key_id, &cred.token_uri,
+                                      &err)) {
+        sa_pool_.push_back(std::move(cred));
         use_service_account_ = true;
       } else {
         LOG_ERROR("failed to load service account key `: `",
                   cfg_.service_account_file, err);
       }
-    } else if (cfg_.env_auth && cfg_.refresh_token.empty()) {
-      std::string adc_body, adc_path;
-      if (read_google_adc_json(&adc_body, &adc_path, &err)) {
-        if (parse_service_account_json(adc_body, "env_auth ADC",
-                                       &sa_client_email_, &sa_private_key_pem_,
-                                       &sa_private_key_id_, nullptr, &err)) {
+    } else if (!cfg_.service_account_dir.empty()) {
+      std::vector<std::string> sa_files;
+      if (list_service_account_dir_files(cfg_.service_account_dir, &sa_files,
+                                         &err)) {
+        for (const auto &p : sa_files) {
+          ServiceAccountCred cred;
+          std::string ferr;
+          if (load_service_account_fields(p, &cred.client_email,
+                                          &cred.private_key_pem,
+                                          &cred.private_key_id, &cred.token_uri,
+                                          &ferr)) {
+            sa_pool_.push_back(std::move(cred));
+          } else {
+            LOG_WARN("skipping invalid SA json ` in service_account_dir: `", p,
+                     ferr);
+          }
+        }
+        if (!sa_pool_.empty()) {
           use_service_account_ = true;
+          LOG_INFO("loaded ` service account keys from `", sa_pool_.size(),
+                   cfg_.service_account_dir);
         }
       } else {
-        LOG_ERROR("failed to load Google ADC credentials: `", err);
+        LOG_ERROR("failed to scan service_account_dir `: `",
+                  cfg_.service_account_dir, err);
+      }
+    } else if (cfg_.env_auth && cfg_.refresh_token.empty()) {
+      if (!cfg_.gcp_metadata_url.empty()) {
+        use_gcp_metadata_ = true;
+      } else {
+        std::string adc_body, adc_path;
+        if (read_google_adc_json(&adc_body, &adc_path, &err)) {
+          auto adc_doc = parse_json(adc_body);
+          std::string adc_type =
+              adc_doc ? to_lower_ascii(json_str(adc_doc["type"])) : "";
+          if (adc_type == "impersonated_service_account") {
+            adc_raw_json_ = std::move(adc_body);
+            use_impersonated_adc_ = true;
+          } else if (adc_type == "external_account") {
+            adc_raw_json_ = std::move(adc_body);
+            use_external_account_adc_ = true;
+          } else {
+            ServiceAccountCred cred;
+            if (parse_service_account_json(
+                    adc_body, "env_auth ADC", &cred.client_email,
+                    &cred.private_key_pem, &cred.private_key_id,
+                    &cred.token_uri, &err)) {
+              sa_pool_.push_back(std::move(cred));
+              use_service_account_ = true;
+            }
+          }
+        } else {
+          // Fall back to GCP Compute Engine Metadata Server.
+          use_gcp_metadata_ = true;
+        }
       }
     }
   }
+}
+
+bool OAuthTokenManager::rotate_service_account() {
+  std::lock_guard<std::mutex> l(mu_);
+  if (!use_service_account_ || sa_pool_.size() <= 1) return false;
+  sa_pool_index_ = (sa_pool_index_ + 1) % sa_pool_.size();
+  access_token_.clear();
+  expires_at_ = 0;
+  last_error_ = 0;
+  LOG_INFO("rotated Google Drive service account pool to index `/` (`)",
+           sa_pool_index_ + 1, sa_pool_.size(),
+           sa_pool_[sa_pool_index_].client_email);
+  return true;
 }
 
 int OAuthTokenManager::get_access_token(IHttpTransport *transport,
@@ -1316,15 +1678,24 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
 }
 
 int OAuthTokenManager::build_service_account_jwt(std::string *assertion_out) {
-  if (sa_client_email_.empty() || sa_private_key_pem_.empty()) {
-    LOG_ERROR("service account credentials not loaded from `",
-              cfg_.service_account_file);
+  ServiceAccountCred cred;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    if (sa_pool_.empty()) {
+      LOG_ERROR("service account credentials not loaded from `",
+                cfg_.service_account_file);
+      return -EACCES;
+    }
+    cred = sa_pool_[sa_pool_index_ % sa_pool_.size()];
+  }
+  if (cred.client_email.empty() || cred.private_key_pem.empty()) {
+    LOG_ERROR("service account credentials incomplete");
     return -EACCES;
   }
 
   std::string header = "{\"alg\":\"RS256\",\"typ\":\"JWT\"";
-  if (!sa_private_key_id_.empty()) {
-    header += ",\"kid\":\"" + json_escape(sa_private_key_id_) + "\"";
+  if (!cred.private_key_id.empty()) {
+    header += ",\"kid\":\"" + json_escape(cred.private_key_id) + "\"";
   }
   header += "}";
 
@@ -1332,9 +1703,10 @@ int OAuthTokenManager::build_service_account_jwt(std::string *assertion_out) {
   std::string scope = cfg_.scope.empty()
                           ? std::string(kGoogleDefaultScope)
                           : expand_google_scope_list(cfg_.scope);
-  std::string claims = "{\"iss\":\"" + json_escape(sa_client_email_) +
+  std::string aud = cred.token_uri.empty() ? cfg_.token_url : cred.token_uri;
+  std::string claims = "{\"iss\":\"" + json_escape(cred.client_email) +
                        "\",\"scope\":\"" + json_escape(scope) +
-                       "\",\"aud\":\"" + json_escape(cfg_.token_url) +
+                       "\",\"aud\":\"" + json_escape(aud) +
                        "\",\"exp\":" + std::to_string(now + 3600) +
                        ",\"iat\":" + std::to_string(now);
   if (!cfg_.impersonate.empty()) {
@@ -1342,49 +1714,308 @@ int OAuthTokenManager::build_service_account_jwt(std::string *assertion_out) {
   }
   claims += "}";
 
-  std::string signing_input =
-      base64url_encode(reinterpret_cast<const uint8_t *>(header.data()),
-                       header.size()) +
-      "." +
-      base64url_encode(reinterpret_cast<const uint8_t *>(claims.data()),
-                       claims.size());
-
-  BIO *bio = BIO_new_mem_buf(sa_private_key_pem_.data(),
-                             static_cast<int>(sa_private_key_pem_.size()));
-  if (!bio) return -ENOMEM;
-  EVP_PKEY *pkey = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
-  BIO_free(bio);
-  if (!pkey) {
-    LOG_ERROR("failed to parse RSA private_key from service_account_file `",
-              cfg_.service_account_file);
-    return -EINVAL;
-  }
-
-  EVP_MD_CTX *md = EVP_MD_CTX_new();
-  if (!md) {
-    EVP_PKEY_free(pkey);
-    return -ENOMEM;
-  }
-  size_t sig_len = 0;
-  bool ok =
-      EVP_DigestSignInit(md, nullptr, EVP_sha256(), nullptr, pkey) == 1 &&
-      EVP_DigestSignUpdate(md, signing_input.data(), signing_input.size()) ==
-          1 &&
-      EVP_DigestSignFinal(md, nullptr, &sig_len) == 1 && sig_len > 0;
-  std::vector<uint8_t> sig(ok ? sig_len : 0);
-  if (ok) {
-    ok = EVP_DigestSignFinal(md, sig.data(), &sig_len) == 1;
-    if (ok) sig.resize(sig_len);
-  }
-  EVP_MD_CTX_free(md);
-  EVP_PKEY_free(pkey);
-  if (!ok) {
-    LOG_ERROR("RS256 JWT signing failed for service_account_file `",
-              cfg_.service_account_file);
+  if (!sign_rs256_jwt(header, claims, cred.private_key_pem, assertion_out)) {
+    LOG_ERROR("RS256 JWT signing failed for service account `",
+              cred.client_email);
     return -EIO;
   }
+  return 0;
+}
 
-  *assertion_out = signing_input + "." + base64url_encode(sig.data(), sig.size());
+int OAuthTokenManager::build_azure_cert_jwt(std::string *assertion_out) {
+  if (azure_cert_pem_.empty() || azure_key_pem_.empty()) {
+    return -EACCES;
+  }
+  std::string x5t, x5t_s256;
+  if (!compute_x509_thumbprints(azure_cert_pem_, &x5t, &x5t_s256)) {
+    LOG_ERROR("failed to compute X.509 thumbprint from `",
+              cfg_.client_cert_file);
+    return -EINVAL;
+  }
+  std::string header = "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"x5t\":\"" +
+                       json_escape(x5t) + "\",\"x5t#S256\":\"" +
+                       json_escape(x5t_s256) + "\"}";
+  time_t now = time(nullptr);
+  static std::atomic<uint64_t> jti_seq{1};
+  std::string jti = std::to_string(now) + "-" + std::to_string(getpid()) + "-" +
+                    std::to_string(jti_seq.fetch_add(1, std::memory_order_relaxed));
+  std::string claims = "{\"aud\":\"" + json_escape(cfg_.token_url) +
+                       "\",\"iss\":\"" + json_escape(cfg_.client_id) +
+                       "\",\"sub\":\"" + json_escape(cfg_.client_id) +
+                       "\",\"jti\":\"" + json_escape(jti) +
+                       "\",\"nbf\":" + std::to_string(now - 30) +
+                       ",\"exp\":" + std::to_string(now + 600) + "}";
+  if (!sign_rs256_jwt(header, claims, azure_key_pem_, assertion_out)) {
+    LOG_ERROR("RS256 Azure AD client_assertion signing failed for `",
+              cfg_.client_cert_key_file);
+    return -EIO;
+  }
+  return 0;
+}
+
+int OAuthTokenManager::refresh_gcp_metadata(IHttpTransport *transport,
+                                            std::string *access_token,
+                                            time_t *expires_at) {
+  HttpRequest req;
+  req.method = HttpMethod::kGet;
+  req.url = cfg_.gcp_metadata_url.empty() ? std::string(kGcpMetadataTokenUrl)
+                                          : cfg_.gcp_metadata_url;
+  req.authenticated = false;
+  req.add_header("Metadata-Flavor", "Google");
+  req.add_header("Accept", "application/json");
+  HttpResponse resp;
+  int r = transport->send(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) {
+    LOG_ERROR("GCP metadata token request failed: HTTP `", resp.status);
+    return resp.status == 401 || resp.status == 403
+               ? -EACCES
+               : http_status_to_errno(resp.status);
+  }
+  auto doc = parse_json(resp.body);
+  std::string at = doc ? json_str(doc["access_token"]) : "";
+  if (at.empty()) return -EPROTO;
+  int64_t exp_in = json_int(doc["expires_in"], 3600);
+  if (exp_in <= 0) exp_in = 3600;
+  *access_token = std::move(at);
+  *expires_at = time(nullptr) + exp_in;
+  return 0;
+}
+
+int OAuthTokenManager::refresh_impersonated_adc(IHttpTransport *transport,
+                                                std::string *access_token,
+                                                time_t *expires_at) {
+  auto doc = parse_json(adc_raw_json_);
+  if (!doc) return -EINVAL;
+  std::string imp_url = json_str(doc["service_account_impersonation_url"]);
+  auto src = doc["source_credentials"];
+  if (imp_url.empty() || !src) return -EINVAL;
+
+  // Step 1: get source access token from embedded authorized_user or SA.
+  std::string src_token;
+  std::string src_type = to_lower_ascii(json_str(src["type"]));
+  HttpRequest sreq;
+  sreq.method = HttpMethod::kPost;
+  sreq.url = json_str(src["token_uri"], cfg_.token_url);
+  sreq.authenticated = false;
+  sreq.add_header("Content-Type", "application/x-www-form-urlencoded");
+  sreq.add_header("Accept", "application/json");
+  if (src_type == "service_account" || !json_str(src["private_key"]).empty()) {
+    std::string email = json_str(src["client_email"]);
+    std::string pk = json_str(src["private_key"]);
+    std::string kid = json_str(src["private_key_id"]);
+    time_t now = time(nullptr);
+    std::string hdr = "{\"alg\":\"RS256\",\"typ\":\"JWT\"";
+    if (!kid.empty()) hdr += ",\"kid\":\"" + json_escape(kid) + "\"";
+    hdr += "}";
+    std::string clm = "{\"iss\":\"" + json_escape(email) +
+                      "\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\","
+                      "\"aud\":\"" + json_escape(sreq.url) +
+                      "\",\"exp\":" + std::to_string(now + 3600) +
+                      ",\"iat\":" + std::to_string(now) + "}";
+    std::string jwt;
+    if (!sign_rs256_jwt(hdr, clm, pk, &jwt)) return -EIO;
+    sreq.body =
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&"
+        "assertion=" +
+        url_encode(jwt);
+  } else {
+    sreq.body = "grant_type=refresh_token&refresh_token=" +
+                url_encode(json_str(src["refresh_token"])) + "&client_id=" +
+                url_encode(json_str(src["client_id"])) + "&client_secret=" +
+                url_encode(json_str(src["client_secret"]));
+  }
+  HttpResponse sresp;
+  int r = transport->send(sreq, sresp);
+  if (r < 0) return r;
+  if (!sresp.ok()) return -EACCES;
+  auto sdoc = parse_json(sresp.body);
+  src_token = sdoc ? json_str(sdoc["access_token"]) : "";
+  if (src_token.empty()) return -EPROTO;
+
+  // Step 2: exchange source token via IAM Credentials generateAccessToken.
+  std::string scope = cfg_.scope.empty()
+                          ? std::string(kGoogleDefaultScope)
+                          : expand_google_scope_list(cfg_.scope);
+  HttpRequest ireq;
+  ireq.method = HttpMethod::kPost;
+  ireq.url = imp_url;
+  ireq.authenticated = false;
+  ireq.add_header("Authorization", "Bearer " + src_token);
+  ireq.add_header("Content-Type", "application/json");
+  ireq.add_header("Accept", "application/json");
+  ireq.body = "{\"scope\":[\"" + json_escape(scope) + "\"]}";
+  HttpResponse iresp;
+  r = transport->send(ireq, iresp);
+  if (r < 0) return r;
+  if (!iresp.ok()) {
+    LOG_ERROR("GCP impersonated_service_account failed: HTTP `", iresp.status);
+    return -EACCES;
+  }
+  auto idoc = parse_json(iresp.body);
+  std::string at = idoc ? json_str(idoc["accessToken"]) : "";
+  if (at.empty()) return -EPROTO;
+  struct timespec ts {};
+  std::string exp_s = json_str(idoc["expireTime"]);
+  *access_token = std::move(at);
+  *expires_at = (!exp_s.empty() && parse_rfc3339(exp_s, &ts))
+                    ? ts.tv_sec
+                    : (time(nullptr) + 3600);
+  return 0;
+}
+
+int OAuthTokenManager::refresh_external_account_adc(IHttpTransport *transport,
+                                                    std::string *access_token,
+                                                    time_t *expires_at) {
+  auto doc = parse_json(adc_raw_json_);
+  if (!doc) return -EINVAL;
+  std::string sts_url = json_str(doc["token_url"]);
+  std::string audience = json_str(doc["audience"]);
+  std::string subject_type = json_str(doc["subject_token_type"]);
+  auto csrc = doc["credential_source"];
+  if (sts_url.empty() || audience.empty() || !csrc) return -EINVAL;
+
+  // Step 1: obtain external subject token from file or local URL.
+  std::string subject_token;
+  std::string file_path = json_str(csrc["file"]);
+  std::string url = json_str(csrc["url"]);
+  if (!file_path.empty()) {
+    std::string raw;
+    if (!read_small_file(file_path, &raw, nullptr)) return -EACCES;
+    auto fmt = csrc["format"];
+    if (fmt && json_str(fmt["type"]) == "json") {
+      auto j = parse_json(raw);
+      std::string fld = json_str(fmt["subject_token_field_name"]);
+      subject_token = (j && !fld.empty()) ? json_str(j[fld]) : "";
+    } else {
+      subject_token = raw;
+      while (!subject_token.empty() &&
+             (subject_token.back() == '\n' || subject_token.back() == '\r' ||
+              subject_token.back() == ' ')) {
+        subject_token.pop_back();
+      }
+    }
+  } else if (!url.empty()) {
+    HttpRequest ureq;
+    ureq.method = HttpMethod::kGet;
+    ureq.url = url;
+    ureq.authenticated = false;
+    auto hdrs = csrc["headers"];
+    if (hdrs) {
+      std::string mf = json_str(hdrs["Metadata-Flavor"]);
+      if (!mf.empty()) ureq.add_header("Metadata-Flavor", mf);
+      std::string auth = json_str(hdrs["Authorization"]);
+      if (!auth.empty()) ureq.add_header("Authorization", auth);
+    }
+    HttpResponse uresp;
+    int r = transport->send(ureq, uresp);
+    if (r < 0 || !uresp.ok()) return -EACCES;
+    auto fmt = csrc["format"];
+    if (fmt && json_str(fmt["type"]) == "json") {
+      auto j = parse_json(uresp.body);
+      std::string fld = json_str(fmt["subject_token_field_name"]);
+      subject_token = (j && !fld.empty()) ? json_str(j[fld]) : "";
+    } else {
+      subject_token = uresp.body;
+    }
+  }
+  if (subject_token.empty()) return -EACCES;
+
+  // Step 2: STS token exchange.
+  std::string scope = cfg_.scope.empty()
+                          ? std::string(kGoogleDefaultScope)
+                          : expand_google_scope_list(cfg_.scope);
+  HttpRequest sreq;
+  sreq.method = HttpMethod::kPost;
+  sreq.url = sts_url;
+  sreq.authenticated = false;
+  sreq.add_header("Content-Type", "application/x-www-form-urlencoded");
+  sreq.add_header("Accept", "application/json");
+  sreq.body =
+      "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange"
+      "&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
+      "&audience=" +
+      url_encode(audience) + "&scope=" + url_encode(scope) +
+      "&subject_token_type=" + url_encode(subject_type) +
+      "&subject_token=" + url_encode(subject_token);
+  HttpResponse sresp;
+  int r = transport->send(sreq, sresp);
+  if (r < 0) return r;
+  if (!sresp.ok()) return -EACCES;
+  auto sdoc = parse_json(sresp.body);
+  std::string sts_tok = sdoc ? json_str(sdoc["access_token"]) : "";
+  if (sts_tok.empty()) return -EPROTO;
+  int64_t exp_in = json_int(sdoc["expires_in"], 3600);
+  if (exp_in <= 0) exp_in = 3600;
+
+  // Step 3 (optional): impersonate service account if configured.
+  std::string imp_url = json_str(doc["service_account_impersonation_url"]);
+  if (imp_url.empty()) {
+    *access_token = std::move(sts_tok);
+    *expires_at = time(nullptr) + exp_in;
+    return 0;
+  }
+  HttpRequest ireq;
+  ireq.method = HttpMethod::kPost;
+  ireq.url = imp_url;
+  ireq.authenticated = false;
+  ireq.add_header("Authorization", "Bearer " + sts_tok);
+  ireq.add_header("Content-Type", "application/json");
+  ireq.body = "{\"scope\":[\"" + json_escape(scope) + "\"]}";
+  HttpResponse iresp;
+  r = transport->send(ireq, iresp);
+  if (r < 0) return r;
+  if (!iresp.ok()) return -EACCES;
+  auto idoc = parse_json(iresp.body);
+  std::string at = idoc ? json_str(idoc["accessToken"]) : "";
+  if (at.empty()) return -EPROTO;
+  struct timespec ts {};
+  std::string exp_s = json_str(idoc["expireTime"]);
+  *access_token = std::move(at);
+  *expires_at = (!exp_s.empty() && parse_rfc3339(exp_s, &ts))
+                    ? ts.tv_sec
+                    : (time(nullptr) + 3600);
+  return 0;
+}
+
+int OAuthTokenManager::refresh_baidu_online_api(
+    IHttpTransport *transport, const std::string &refresh_token,
+    std::string *access_token, time_t *expires_at,
+    std::string *new_refresh_token) {
+  std::string base = cfg_.api_url_address.empty()
+                         ? std::string("https://api.alistgo.com/alist/baidu/refresh")
+                         : cfg_.api_url_address;
+  HttpRequest req;
+  req.method = HttpMethod::kPost;
+  req.url = base;
+  req.authenticated = false;
+  req.add_header("Content-Type", "application/json");
+  req.add_header("Accept", "application/json");
+  req.body = "{\"refresh_token\":\"" + json_escape(refresh_token) + "\"}";
+  HttpResponse resp;
+  int r = transport->send(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) {
+    LOG_ERROR("Baidu online API token refresh failed: HTTP `", resp.status);
+    return resp.status == 400 || resp.status == 401
+               ? -EACCES
+               : http_status_to_errno(resp.status);
+  }
+  auto doc = parse_json(resp.body);
+  if (!doc) return -EPROTO;
+  std::string at = json_str(doc["access_token"]);
+  if (at.empty() && doc["data"]) {
+    at = json_str(doc["data"]["access_token"]);
+  }
+  if (at.empty()) return -EPROTO;
+  int64_t exp_in = json_int(doc["expires_in"], 0);
+  if (exp_in <= 0 && doc["data"]) exp_in = json_int(doc["data"]["expires_in"], 0);
+  if (exp_in <= 0) exp_in = 2592000;
+  std::string rt = json_str(doc["refresh_token"]);
+  if (rt.empty() && doc["data"]) rt = json_str(doc["data"]["refresh_token"]);
+  *access_token = std::move(at);
+  *expires_at = time(nullptr) + exp_in;
+  *new_refresh_token = std::move(rt);
   return 0;
 }
 
@@ -1392,6 +2023,28 @@ int OAuthTokenManager::refresh(IHttpTransport *transport,
                                const std::string &refresh_token,
                                std::string *access_token, time_t *expires_at,
                                std::string *new_refresh_token) {
+  if (cfg_.provider == Provider::kGoogleDrive) {
+    if (use_gcp_metadata_) {
+      return refresh_gcp_metadata(transport, access_token, expires_at);
+    }
+    if (use_impersonated_adc_) {
+      return refresh_impersonated_adc(transport, access_token, expires_at);
+    }
+    if (use_external_account_adc_) {
+      return refresh_external_account_adc(transport, access_token, expires_at);
+    }
+  }
+  if (cfg_.provider == Provider::kBaidu) {
+    if (cfg_.use_online_api && !refresh_token.empty()) {
+      return refresh_baidu_online_api(transport, refresh_token, access_token,
+                                      expires_at, new_refresh_token);
+    }
+    if (refresh_token.empty()) {
+      LOG_ERROR("Baidu access_token-only mode cannot refresh an expired token");
+      return -EACCES;
+    }
+  }
+
   HttpRequest req;
   req.method = HttpMethod::kPost;
   req.url = cfg_.token_url;
@@ -1408,9 +2061,22 @@ int OAuthTokenManager::refresh(IHttpTransport *transport,
         url_encode(assertion);
   } else if (cfg_.provider == Provider::kOneDrive &&
              cfg_.auth_mode == "client_credentials") {
-    req.body = "grant_type=client_credentials&client_id=" +
-               url_encode(cfg_.client_id) + "&client_secret=" +
-               url_encode(cfg_.client_secret);
+    if (use_azure_cert_) {
+      std::string assertion;
+      int jr = build_azure_cert_jwt(&assertion);
+      if (jr < 0) return jr;
+      req.body =
+          "grant_type=client_credentials&client_id=" +
+          url_encode(cfg_.client_id) +
+          "&client_assertion_type="
+          "urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer"
+          "&client_assertion=" +
+          url_encode(assertion);
+    } else {
+      req.body = "grant_type=client_credentials&client_id=" +
+                 url_encode(cfg_.client_id) + "&client_secret=" +
+                 url_encode(cfg_.client_secret);
+    }
     if (!cfg_.scope.empty()) {
       req.body += "&scope=" + url_encode(cfg_.scope);
     }

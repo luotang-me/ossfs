@@ -55,6 +55,11 @@ namespace clouddrive {
 namespace {
 
 constexpr const char kBaiduUserAgent[] = "pan.baidu.com";
+constexpr const char kBaiduDefaultCrackUserAgent[] =
+    "netdisk;P2SP;3.0.10.22;netdisk;4.31.1;PC;PC-Windows;10.0.19045;"
+    "WindowsBaiduYunGuanJia";
+constexpr uint64_t kBaiduSingleRttMaxBytes = 2ULL * 1024 * 1024 * 1024;
+constexpr int kMaxBaiduDiffPages = 50;
 constexpr const char kEmptyMd5[] = "d41d8cd98f00b204e9800998ecf8427e";
 constexpr int kDefaultPageSize = 1000;
 constexpr int kMaxDownloadRedirects = 4;
@@ -601,6 +606,11 @@ class BaiduDriveApi : public CloudApiBase {
            std::string_view dst_name, DriveItem *out) override;
   int fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
                      std::string *change_token_out) override;
+  bool supports_change_polling() const override {
+    return is_apps_sandbox_root();
+  }
+  int init_change_token(std::string *token_out) override;
+  int poll_changes(const std::string &token, ChangeFeedResult *out) override;
   bool supports_streaming_upload(uint64_t known_total_size = 0) const override {
     (void)known_total_size;
     return true;
@@ -638,8 +648,42 @@ class BaiduDriveApi : public CloudApiBase {
     return cfg_.root_folder_id.empty() ? "/"
                                        : normalize_path(cfg_.root_folder_id);
   }
+  bool is_apps_sandbox_root() const {
+    std::string r = root_path();
+    return r == "/apps" || r.compare(0, 6, "/apps/") == 0;
+  }
+  bool use_crack_download() const {
+    return cfg_.download_api == "crack" || cfg_.download_api == "crack_video";
+  }
+  std::string download_user_agent(bool for_crack) const {
+    if (for_crack) {
+      return cfg_.custom_crack_ua.empty() ? std::string(kBaiduDefaultCrackUserAgent)
+                                          : cfg_.custom_crack_ua;
+    }
+    return kBaiduUserAgent;
+  }
+  std::string encode_name(std::string_view name) const {
+    return cfg_.encode_filenames ? encode_baidu_name(name) : std::string(name);
+  }
+  std::string decode_name(std::string_view name) const {
+    return cfg_.encode_filenames ? decode_baidu_name(name) : std::string(name);
+  }
+  int validate_name(std::string_view name) const {
+    if (cfg_.encode_filenames) {
+      std::string enc = encode_baidu_name(name);
+      if (enc.empty()) return -EINVAL;
+      if (enc.size() > 255) return -ENAMETOOLONG;
+      return 0;
+    }
+    return validate_baidu_filename(name);
+  }
   std::string xpan_file_url(std::string_view method) const {
     return cfg_.api_base_url + "/rest/2.0/xpan/file?method=" +
+           std::string(method);
+  }
+  std::string pcs_file_url(std::string_view base,
+                           std::string_view method) const {
+    return std::string(base) + "/rest/2.0/pcs/file?method=" +
            std::string(method);
   }
   std::string xpan_multimedia_url(std::string_view method) const {
@@ -665,6 +709,9 @@ class BaiduDriveApi : public CloudApiBase {
   static std::string raw_dlink_key(const std::string &id) {
     return "raw:" + id;
   }
+  static std::string crack_dlink_key(const std::string &id) {
+    return "crack:" + id;
+  }
   void maybe_record_cdn_md5(const DriveItem &item,
                             const HttpResponse &resp) {
     if (item.id.empty() || item.is_dir) return;
@@ -686,22 +733,32 @@ class BaiduDriveApi : public CloudApiBase {
     }
     if (is_dir && !id.empty()) {
       dlink_cache_->erase_prefix(id);
+      dlink_cache_->erase_prefix(crack_dlink_key(id));
+      dlink_cache_->erase_prefix(raw_dlink_key(id));
       return;
     }
     dlink_cache_->erase(id);
+    dlink_cache_->erase(crack_dlink_key(id));
     dlink_cache_->erase(raw_dlink_key(id));
   }
 
   int call_json(HttpRequest &req, JsonNode *doc,
                 bool *uploadid_expired_out = nullptr);
+  int try_single_rtt_upload(const std::string &full_path, UploadSource *src,
+                            const std::string &content_md5,
+                            time_t submitted_mtime,
+                            const CancelTokenPtr &cancel, DriveItem *out,
+                            bool *supported_out);
   int upload_path(const std::string &full_path, UploadSource *src,
                   DriveItem *out, UploadSessionState *state);
+  int resolve_crack_download_url(const DriveItem &item, std::string *cdn_url);
   int resolve_dlink(const DriveItem &item, std::string *dlink_url);
   int resolve_download_url(const DriveItem &item, const std::string &dlink_url,
                            uint64_t offset, uint64_t size, ResponseSink *sink,
                            std::string *cdn_url, ssize_t *direct_bytes);
   ssize_t ranged_get(const DriveItem &item, std::string url, uint64_t offset,
-                     uint64_t size, ResponseSink *sink, int *status);
+                     uint64_t size, ResponseSink *sink, int *status,
+                     const std::string &ua = kBaiduUserAgent);
 
   std::shared_ptr<DownloadUrlCache> dlink_cache_;
   std::shared_ptr<CloudProviderShared> provider_shared_;
@@ -808,15 +865,21 @@ int BaiduDriveApi::call_json(HttpRequest &req, JsonNode *doc,
 }
 
 bool parse_list_entry(const JsonNode &n, const std::string &parent_path,
-                      DriveItem *out) {
+                      bool encode_filenames, DriveItem *out) {
   out->fs_id = static_cast<uint64_t>(json_int(n["fs_id"], 0));
-  out->name = json_str(n["server_filename"]);
-  if (out->name.empty()) out->name = json_str(n["filename"]);
+  std::string raw_name = json_str(n["server_filename"]);
+  if (raw_name.empty()) raw_name = json_str(n["filename"]);
   out->id = json_str(n["path"]);
-  if (out->id.empty() && !out->name.empty()) {
-    out->id = join_path(parent_path, out->name);
+  if (out->id.empty() && !raw_name.empty()) {
+    out->id = join_path(parent_path, raw_name);
   }
-  if (out->id.empty() || out->name.empty()) return false;
+  if (raw_name.empty() && !out->id.empty()) {
+    std::string_view psv, nsv;
+    split_path(normalize_path(out->id), &psv, &nsv);
+    raw_name = std::string(nsv);
+  }
+  if (out->id.empty() || raw_name.empty()) return false;
+  out->name = encode_filenames ? decode_baidu_name(raw_name) : raw_name;
   out->parent_id = parent_path;
   out->is_dir = json_int(n["isdir"], 0) != 0;
   out->is_empty_dir = (out->is_dir && json_int(n["dir_empty"], 0) == 1);
@@ -824,6 +887,9 @@ bool parse_list_entry(const JsonNode &n, const std::string &parent_path,
   time_t mt = static_cast<time_t>(json_int(n["server_mtime"], 0));
   if (mt == 0) mt = static_cast<time_t>(json_int(n["mtime"], 0));
   out->mtime = timespec{mt, 0};
+  time_t ct = static_cast<time_t>(json_int(n["server_ctime"], 0));
+  if (ct == 0) ct = static_cast<time_t>(json_int(n["ctime"], 0));
+  if (ct > 0) out->btime = timespec{ct, 0};
   out->content_hash = json_str(n["md5"]);
   out->version = out->content_hash;
   if (!out->is_dir && out->version.empty()) {
@@ -966,7 +1032,7 @@ int BaiduDriveApi::revalidate_batch(const std::vector<DriveItem> &items,
         const std::string &pdir =
             parent_path.empty() ? items[idx].parent_id : parent_path;
         DriveItem fresh;
-        if (parse_list_entry(list[i], pdir, &fresh)) {
+        if (parse_list_entry(list[i], pdir, cfg_.encode_filenames, &fresh)) {
           if (fresh.version == items[idx].version &&
               fresh.size == items[idx].size &&
               !items[idx].local_content_md5.empty()) {
@@ -991,6 +1057,33 @@ int BaiduDriveApi::revalidate_batch(const std::vector<DriveItem> &items,
 int BaiduDriveApi::find_children(const std::string &parent_id,
                                  std::string_view name,
                                  std::vector<DriveItem> *out) {
+  if (cfg_.baidu_search_lookup && !name.empty()) {
+    std::string remote_name = encode_name(name);
+    std::string target_path = normalize_path(join_path(parent_id, remote_name));
+    HttpRequest sreq;
+    sreq.url = xpan_file_url("search") + "&key=" + url_encode(remote_name) +
+               "&dir=" + url_encode(parent_id) +
+               "&recursion=0&page=1&num=50";
+    JsonNode sdoc;
+    if (call_json(sreq, &sdoc) == 0) {
+      auto slist = sdoc["list"];
+      for (size_t i = 0; slist && i < slist.num_children(); i++) {
+        DriveItem item;
+        if (!parse_list_entry(slist[i], parent_id, cfg_.encode_filenames,
+                              &item)) {
+          continue;
+        }
+        if (normalize_path(item.id) == target_path || item.name == name) {
+          LOG_DEBUG("baidu search_lookup hit for `", target_path);
+          out->push_back(std::move(item));
+          return 0;
+        }
+      }
+    }
+    // Search index can lag behind recent writes; fall back to authoritative
+    // directory listing on miss or search error.
+  }
+
   std::string tok;
   do {
     std::vector<DriveItem> page;
@@ -1038,7 +1131,7 @@ int BaiduDriveApi::list_children(const std::string &parent_id,
   size_t count = list ? list.num_children() : 0;
   for (size_t i = 0; i < count; i++) {
     DriveItem item;
-    if (parse_list_entry(list[i], parent_id, &item)) {
+    if (parse_list_entry(list[i], parent_id, cfg_.encode_filenames, &item)) {
       out->push_back(std::move(item));
     }
   }
@@ -1051,6 +1144,10 @@ int BaiduDriveApi::list_children(const std::string &parent_id,
 }
 
 bool BaiduDriveApi::has_cached_download_url(const DriveItem &item) const {
+  if (use_crack_download() &&
+      dlink_cache_->get(crack_dlink_key(item.id), item.version, nullptr)) {
+    return true;
+  }
   if (dlink_cache_->get(item.id, item.version, nullptr)) return true;
   if (photon::CURRENT == nullptr &&
       dlink_cache_->get(raw_dlink_key(item.id), item.version, nullptr)) {
@@ -1219,6 +1316,44 @@ int BaiduDriveApi::prefetch_download_urls(const std::vector<DriveItem> &items) {
   return 0;
 }
 
+int BaiduDriveApi::resolve_crack_download_url(const DriveItem &item,
+                                              std::string *cdn_url) {
+  cdn_url->clear();
+  if (item.id.empty()) return -EINVAL;
+  HttpRequest req;
+  req.url = pcs_file_url(cfg_.upload_base_url, "locatedownload") +
+            "&app_id=250528&ver=4.0&dtype=1&path=" + url_encode(item.id);
+  if (cfg_.download_api == "crack_video") {
+    req.url += "&type=M3U8_AUTO_1080";
+  }
+  req.add_header("User-Agent", download_user_agent(true));
+  JsonNode doc;
+  int r = call_json(req, &doc);
+  if (r < 0) return r;
+
+  auto urls = doc["urls"];
+  if (urls && urls.num_children() > 0) {
+    for (size_t i = 0; i < urls.num_children(); i++) {
+      std::string u = json_str(urls[i]["url"]);
+      if (u.empty()) u = json_str(urls[i]);
+      if (!u.empty()) {
+        *cdn_url = std::move(u);
+        break;
+      }
+    }
+  }
+  if (cdn_url->empty()) *cdn_url = json_str(doc["dlink"]);
+  if (cdn_url->empty()) *cdn_url = json_str(doc["url"]);
+  if (cdn_url->empty()) {
+    LOG_WARN("baidu locatedownload (`) returned no urls for `",
+             cfg_.download_api, item.id);
+    return -EPROTO;
+  }
+  dlink_cache_->put(crack_dlink_key(item.id), item.version, *cdn_url,
+                    baidu_cdn_ttl_us(*cdn_url));
+  return 0;
+}
+
 int BaiduDriveApi::resolve_dlink(const DriveItem &item,
                                  std::string *dlink_url) {
   uint64_t fs_id = item.fs_id;
@@ -1250,13 +1385,17 @@ int BaiduDriveApi::resolve_dlink(const DriveItem &item,
 
 ssize_t BaiduDriveApi::ranged_get(const DriveItem &item, std::string url,
                                   uint64_t offset, uint64_t size,
-                                  ResponseSink *sink, int *status) {
+                                  ResponseSink *sink, int *status,
+                                  const std::string &ua) {
+  const std::string &eff_ua = ua.empty() ? std::string(kBaiduUserAgent) : ua;
+  const std::string cache_key =
+      (eff_ua == kBaiduUserAgent) ? item.id : crack_dlink_key(item.id);
   for (int hop = 0; hop <= kMaxDownloadRedirects; hop++) {
     HttpRequest req;
     req.url = url;
     req.authenticated = false;
     req.follow_redirects = false;
-    req.add_header("User-Agent", kBaiduUserAgent);
+    req.add_header("User-Agent", eff_ua);
     req.add_header("Range", "bytes=" + std::to_string(offset) + "-" +
                                 std::to_string(offset + size - 1));
     req.sink = sink;
@@ -1268,7 +1407,7 @@ ssize_t BaiduDriveApi::ranged_get(const DriveItem &item, std::string url,
         resp.status == 307 || resp.status == 308) {
       std::string loc(resp.header("Location"));
       if (loc.empty() || hop == kMaxDownloadRedirects) return -EPROTO;
-      dlink_cache_->put(item.id, item.version, loc, baidu_cdn_ttl_us(loc));
+      dlink_cache_->put(cache_key, item.version, loc, baidu_cdn_ttl_us(loc));
       url = std::move(loc);
       continue;
     }
@@ -1325,6 +1464,20 @@ ssize_t BaiduDriveApi::download(const DriveItem &item, uint64_t offset,
   if (size == 0) return 0;
 
   auto try_cached = [&]() -> std::pair<bool, ssize_t> {
+    if (use_crack_download()) {
+      std::string crack_url;
+      if (dlink_cache_->get(crack_dlink_key(item.id), item.version,
+                            &crack_url)) {
+        int status = 0;
+        ssize_t n = ranged_get(item, crack_url, offset, size, sink, &status,
+                               download_user_agent(true));
+        if (n >= 0 || (status != 401 && status != 403 && status != 404 &&
+                       status != 410 && n != -EACCES)) {
+          return {true, n};
+        }
+        dlink_cache_->erase(crack_dlink_key(item.id));
+      }
+    }
     std::string cached_url;
     if (!dlink_cache_->get(item.id, item.version, &cached_url)) {
       return {false, 0};
@@ -1374,6 +1527,33 @@ ssize_t BaiduDriveApi::download(const DriveItem &item, uint64_t offset,
   // populated the cache right before releasing it.
   hit = try_cached();
   if (hit.first) return hit.second;
+
+  // Opt-in crack / crack_video download API via locatedownload (with automatic
+  // fallback to official filemetas+dlink if unavailable or rejected).
+  if (use_crack_download()) {
+    std::string crack_url;
+    int cr = resolve_crack_download_url(item, &crack_url);
+    if (cr == 0 && !crack_url.empty()) {
+      if (guard.active) {
+        dlink_cache_->end_resolve(item.id);
+        guard.active = false;
+      }
+      int status = 0;
+      ssize_t got = ranged_get(item, crack_url, offset, size, sink, &status,
+                               download_user_agent(true));
+      if (got >= 0) return got;
+      if (status != 401 && status != 403 && status != 404 && status != 410 &&
+          got != -EACCES) {
+        return got;
+      }
+      LOG_WARN("baidu ` CDN download rejected (err=`, status=`); falling back to official filemetas",
+               cfg_.download_api, got, status);
+      dlink_cache_->erase(crack_dlink_key(item.id));
+    } else {
+      LOG_WARN("baidu ` locatedownload failed (err=`); falling back to official filemetas",
+               cfg_.download_api, cr);
+    }
+  }
 
   std::string dlink;
   bool used_cached_raw =
@@ -1434,7 +1614,10 @@ ssize_t BaiduDriveApi::download(const DriveItem &item, uint64_t offset,
 
 int BaiduDriveApi::create_folder(const std::string &parent_id,
                                  std::string_view name, DriveItem *out) {
-  std::string full_path = join_path(parent_id, name);
+  int vr = validate_name(name);
+  if (vr < 0) return vr;
+  std::string remote_name = encode_name(name);
+  std::string full_path = join_path(parent_id, remote_name);
   HttpRequest req;
   req.method = HttpMethod::kPost;
   req.url = xpan_file_url("create");
@@ -1460,7 +1643,10 @@ int BaiduDriveApi::create_folder(const std::string &parent_id,
 int BaiduDriveApi::upload_new(const std::string &parent_id,
                               std::string_view name, UploadSource *src,
                               DriveItem *out, UploadSessionState *state) {
-  return upload_path(join_path(parent_id, name), src, out, state);
+  int vr = validate_name(name);
+  if (vr < 0) return vr;
+  std::string remote_name = encode_name(name);
+  return upload_path(join_path(parent_id, remote_name), src, out, state);
 }
 
 int BaiduDriveApi::upload_replace(const DriveItem &item, UploadSource *src,
@@ -1651,6 +1837,98 @@ uint64_t BaiduDriveApi::effective_slice_size(uint64_t total) {
     slice = std::min<uint64_t>(max_slice, slice + kBaiduSliceStep);
   }
   return slice;
+}
+
+int BaiduDriveApi::try_single_rtt_upload(const std::string &full_path,
+                                         UploadSource *src,
+                                         const std::string &content_md5,
+                                         time_t submitted_mtime,
+                                         const CancelTokenPtr &cancel,
+                                         DriveItem *out, bool *supported_out) {
+  *supported_out = false;
+  const uint64_t total = src->size();
+  std::string boundary =
+      "----ossfs2baidusingle" + std::to_string(steady_now_us());
+  std::string prefix =
+      "--" + boundary +
+      "\r\nContent-Disposition: form-data; name=\"file\"; "
+      "filename=\"data\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+  std::string suffix = "\r\n--" + boundary + "--\r\n";
+  MultipartSliceSource multi(std::move(prefix), src, 0, total,
+                             std::move(suffix));
+
+  HttpRequest up_req;
+  up_req.method = HttpMethod::kPost;
+  up_req.url = pcs_file_url(cfg_.upload_base_url, "upload") +
+               "&path=" + url_encode(full_path) + "&ondup=overwrite";
+  up_req.add_header("Content-Type",
+                    "multipart/form-data; boundary=" + boundary);
+  up_req.body_source = &multi;
+  up_req.body_offset = 0;
+  up_req.body_size = multi.size();
+  up_req.cancel_token = cancel;
+  if (cfg_.upload_slice_timeout_sec > 0) {
+    up_req.timeout_us = cfg_.upload_slice_timeout_sec * 1000000ULL;
+  }
+
+  HttpResponse resp;
+  int r = execute(up_req, resp);
+  if (r < 0) {
+    *supported_out = true;
+    return r;
+  }
+  if (resp.status == 404 || resp.status == 405 || resp.status == 501) {
+    // Endpoint not available on this server/mock; fall back to 3-step upload.
+    return 0;
+  }
+  auto doc = parse_json(resp.body);
+  if (!doc) {
+    if (!resp.ok()) {
+      *supported_out = true;
+      return error_from_response(up_req, resp);
+    }
+    return 0;
+  }
+  int64_t code = 0;
+  std::string msg;
+  if (extract_baidu_error(doc, &code, &msg)) {
+    if (code == 2 || code == 31064 || code == 31024) {
+      return 0;
+    }
+    *supported_out = true;
+    return error_from_response(up_req, resp);
+  }
+  if (!resp.ok()) {
+    *supported_out = true;
+    return error_from_response(up_req, resp);
+  }
+
+  std::string got_md5 = json_str(doc["md5"]);
+  if (!cfg_.skip_hash_check && !got_md5.empty() && is_hex_md5(got_md5) &&
+      !ascii_equals_ignore_case(got_md5, content_md5)) {
+    LOG_ERROR("baidu single-RTT upload md5 mismatch for `: expected `, got `",
+              full_path, content_md5, got_md5);
+    *supported_out = true;
+    return -EIO;
+  }
+
+  std::string_view parent_sv, name_sv;
+  split_path(full_path, &parent_sv, &name_sv);
+  out->fs_id = static_cast<uint64_t>(json_int(doc["fs_id"], 0));
+  out->id = json_str(doc["path"], full_path);
+  out->name = decode_name(name_sv);
+  out->parent_id = std::string(parent_sv);
+  out->is_dir = false;
+  out->size = static_cast<uint64_t>(json_int(doc["size"], total));
+  out->mtime = timespec{submitted_mtime, 0};
+  out->content_hash = got_md5;
+  out->local_content_md5 = content_md5;
+  out->version = !got_md5.empty()
+                     ? got_md5
+                     : (std::to_string(submitted_mtime) + ":" +
+                        std::to_string(out->size));
+  *supported_out = true;
+  return 0;
 }
 
 int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
@@ -1920,7 +2198,7 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
     split_path(full_path, &parent_sv, &name_sv);
     out->fs_id = static_cast<uint64_t>(json_int(cr_doc["fs_id"], 0));
     out->id = json_str(cr_doc["path"], full_path);
-    out->name = std::string(name_sv);
+    out->name = decode_name(name_sv);
     out->parent_id = std::string(parent_sv);
     out->is_dir = false;
     out->size = static_cast<uint64_t>(json_int(cr_doc["size"], total));
@@ -1939,6 +2217,20 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
     }
     return 0;
   };
+
+  // Fast path: under /apps/, small files <= min(upload_cutoff, 2 GiB) can
+  // complete in a single RTT via pcs/file?method=upload (gracefully falling
+  // back to precreate+superfile2+create if unsupported on the server).
+  const uint64_t single_rtt_cap =
+      std::min<uint64_t>(cfg_.upload_cutoff, kBaiduSingleRttMaxBytes);
+  if ((!state || state->session_url.empty()) && total > 0 &&
+      single_rtt_cap > 0 && total <= single_rtt_cap &&
+      full_path.compare(0, 6, "/apps/") == 0) {
+    bool supported = false;
+    int sr = try_single_rtt_upload(full_path, src, content_md5, submitted_mtime,
+                                   cancel, out, &supported);
+    if (supported) return sr;
+  }
 
   // Resume path: if a persisted uploadid is available, upload only the
   // remaining slices to the persisted upload_base and commit. Fall back to
@@ -1997,7 +2289,8 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
     if (return_type == 2 && pre_doc["info"]) {
       std::string_view p_sv, n_sv;
       split_path(full_path, &p_sv, &n_sv);
-      if (parse_list_entry(pre_doc["info"], std::string(p_sv), out)) {
+      if (parse_list_entry(pre_doc["info"], std::string(p_sv),
+                           cfg_.encode_filenames, out)) {
         out->mtime = timespec{submitted_mtime, 0};
         out->local_content_md5 = content_md5;
         if (out->version.empty() && !block_md5s.empty()) {
@@ -2051,8 +2344,9 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
       }
     }
 
-    // Step 3: create / commit the file.
-    r = commit_create(uploadid, &expired);
+    // Step 3: create / commit the file (PutRapid direct-create omits uploadid
+    // when precreate returned return_type == 2 without info).
+    r = commit_create(return_type == 2 ? std::string{} : uploadid, &expired);
     if (r < 0 && expired && upload_attempt == 0) {
       LOG_WARN("baidu uploadid expired or block missed during create for `; restarting from scratch",
                full_path);
@@ -2191,6 +2485,9 @@ int BaiduDriveApi::run_filemanager(std::string_view opera,
 
 int BaiduDriveApi::move(const DriveItem &item, const std::string &new_parent_id,
                         std::string_view new_name, DriveItem *out) {
+  int vr = validate_name(new_name);
+  if (vr < 0) return vr;
+  std::string remote_new_name = encode_name(new_name);
   std::string_view old_parent_sv, old_name_sv;
   split_path(item.id, &old_parent_sv, &old_name_sv);
   std::string target_parent =
@@ -2200,11 +2497,11 @@ int BaiduDriveApi::move(const DriveItem &item, const std::string &new_parent_id,
   std::string filelist;
   if (same_parent) {
     filelist = "[{\"path\":\"" + json_escape(item.id) + "\",\"newname\":\"" +
-               json_escape(new_name) + "\",\"ondup\":\"overwrite\"}]";
+               json_escape(remote_new_name) + "\",\"ondup\":\"overwrite\"}]";
   } else {
     filelist = "[{\"path\":\"" + json_escape(item.id) + "\",\"dest\":\"" +
                json_escape(target_parent) + "\",\"newname\":\"" +
-               json_escape(new_name) + "\",\"ondup\":\"overwrite\"}]";
+               json_escape(remote_new_name) + "\",\"ondup\":\"overwrite\"}]";
   }
 
   int r = run_filemanager(same_parent ? "rename" : "move", filelist,
@@ -2214,7 +2511,7 @@ int BaiduDriveApi::move(const DriveItem &item, const std::string &new_parent_id,
 
   erase_cached_links(item.id, item.is_dir);
   *out = item;
-  out->id = join_path(target_parent, new_name);
+  out->id = join_path(target_parent, remote_new_name);
   out->name = std::string(new_name);
   out->parent_id = target_parent;
   return 0;
@@ -2279,13 +2576,16 @@ int BaiduDriveApi::get_quota(DriveQuota *out) {
 
 int BaiduDriveApi::copy(const DriveItem &src, const std::string &dst_parent_id,
                         std::string_view dst_name, DriveItem *out) {
-  std::string dst_full = join_path(dst_parent_id, dst_name);
+  int vr = validate_name(dst_name);
+  if (vr < 0) return vr;
+  std::string remote_dst_name = encode_name(dst_name);
+  std::string dst_full = join_path(dst_parent_id, remote_dst_name);
   if (normalize_path(src.id) == normalize_path(dst_full)) {
     return -EINVAL;
   }
   std::string filelist = "[{\"path\":\"" + json_escape(src.id) +
                          "\",\"dest\":\"" + json_escape(dst_parent_id) +
-                         "\",\"newname\":\"" + json_escape(dst_name) +
+                         "\",\"newname\":\"" + json_escape(remote_dst_name) +
                          "\",\"ondup\":\"overwrite\"}]";
   int r = run_filemanager("copy", filelist,
                           false /*adaptive async=1 for single copy*/,
@@ -2442,7 +2742,8 @@ int BaiduDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
       std::string_view rp_parent_sv, rp_name_sv;
       split_path(remote_path, &rp_parent_sv, &rp_name_sv);
       DriveItem item;
-      if (!parse_list_entry(list[i], std::string(rp_parent_sv), &item)) {
+      if (!parse_list_entry(list[i], std::string(rp_parent_sv),
+                            cfg_.encode_filenames, &item)) {
         continue;
       }
       children_by_dir[std::string(mp_parent_sv)].push_back(item);
@@ -2503,6 +2804,92 @@ int BaiduDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
   }
   LOG_INFO("baidu fast_list hydrated ` dirs, ` entries via listall",
            sorted_dirs.size(), total_items);
+  return 0;
+}
+
+int BaiduDriveApi::init_change_token(std::string *token_out) {
+  if (!is_apps_sandbox_root()) return -ENOTSUP;
+  std::string cur = "null";
+  for (int page = 0; page < kMaxBaiduDiffPages; page++) {
+    HttpRequest req;
+    req.url = pcs_file_url(cfg_.api_base_url, "diff") +
+              "&cursor=" + url_encode(cur);
+    JsonNode doc;
+    int r = call_json(req, &doc);
+    if (r < 0) return r;
+    std::string next_cur = json_str(doc["cursor"]);
+    if (!next_cur.empty()) cur = std::move(next_cur);
+    bool has_more =
+        json_bool(doc["has_more"], false) || json_int(doc["has_more"], 0) != 0;
+    if (!has_more || cur.empty() || cur == "null") break;
+  }
+  if (cur.empty() || cur == "null") return -EPROTO;
+  *token_out = std::move(cur);
+  return 0;
+}
+
+int BaiduDriveApi::poll_changes(const std::string &token,
+                                ChangeFeedResult *out) {
+  if (!is_apps_sandbox_root()) return -ENOTSUP;
+  out->changes.clear();
+  out->reset = false;
+  out->next_token = token;
+
+  const std::string rpath = root_path();
+  const std::string rprefix = (rpath == "/") ? "/" : (rpath + "/");
+  std::string cur = token.empty() ? "null" : token;
+
+  for (int page = 0; page < kMaxBaiduDiffPages; page++) {
+    HttpRequest req;
+    req.url = pcs_file_url(cfg_.api_base_url, "diff") +
+              "&cursor=" + url_encode(cur);
+    JsonNode doc;
+    int r = call_json(req, &doc);
+    if (r < 0) return r;
+
+    std::string next_cur = json_str(doc["cursor"]);
+    if (!next_cur.empty()) cur = next_cur;
+
+    bool is_reset =
+        json_bool(doc["reset"], false) || json_int(doc["reset"], 0) != 0;
+    if (is_reset) {
+      out->reset = true;
+      out->changes.clear();
+      out->next_token = cur;
+      return 0;
+    }
+
+    auto entries = doc["entries"];
+    size_t n = entries ? entries.num_children() : 0;
+    for (size_t i = 0; i < n; i++) {
+      std::string epath = normalize_path(json_str(entries[i]["path"]));
+      if (epath.empty()) continue;
+      if (rpath != "/" && epath != rpath &&
+          epath.compare(0, rprefix.size(), rprefix) != 0) {
+        continue;
+      }
+      std::string_view psv, nsv;
+      split_path(epath, &psv, &nsv);
+      bool is_del = json_bool(entries[i]["isdelete"], false) ||
+                    json_int(entries[i]["isdelete"], 0) != 0;
+      DriveChange ch;
+      ch.item_id = epath;
+      ch.parent_id = std::string(psv);
+      ch.deleted = is_del;
+      if (!is_del) {
+        ch.has_item = parse_list_entry(entries[i], ch.parent_id,
+                                       cfg_.encode_filenames, &ch.item);
+      } else {
+        erase_cached_links(epath, true);
+      }
+      out->changes.push_back(std::move(ch));
+    }
+
+    bool has_more =
+        json_bool(doc["has_more"], false) || json_int(doc["has_more"], 0) != 0;
+    if (!has_more || next_cur.empty()) break;
+  }
+  out->next_token = cur;
   return 0;
 }
 
@@ -2728,8 +3115,14 @@ int BaiduDriveApi::begin_streaming_upload(
     uint64_t chunk_size_hint,
     std::unique_ptr<StreamingUploadHandle> *handle_out) {
   if (!handle_out) return -EINVAL;
-  std::string full_path =
-      replace_item ? replace_item->id : join_path(parent_id, name);
+  std::string full_path;
+  if (replace_item) {
+    full_path = replace_item->id;
+  } else {
+    int vr = validate_name(name);
+    if (vr < 0) return vr;
+    full_path = join_path(parent_id, encode_name(name));
+  }
   erase_cached_links(full_path);
 
   uint64_t slice_size =

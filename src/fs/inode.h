@@ -257,6 +257,10 @@ struct Inode {
 struct FileInode final : public Inode {
   bool is_dirty = false;
   bool invalidate_data_cache = false;
+  // Deferred futimens/utimensat timestamp recorded while the file is dirty in
+  // CloudDrive mode and applied right after upload commit.
+  bool has_pending_mtime = false;
+  int64_t pending_mtime_ms = 0;
 
   // Per-mode write runtime state sharing one slot (write mode is fixed per
   // mount): dirty_fh (Streaming/Appendable), rw_ctx (Random, owning),
