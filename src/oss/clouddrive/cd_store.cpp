@@ -151,11 +151,13 @@ void report_journal_backlog_metrics(UploadJournal *journal) {
 }
 
 int check_onedrive_path_limit(const CloudDriveConfig &cfg,
-                              std::string_view norm_path) {
+                              std::string_view norm_path,
+                              size_t root_prefix_utf16 = 0) {
   if (cfg.provider != Provider::kOneDrive || cfg.sharepoint_max_path_len == 0) {
     return 0;
   }
-  size_t len = onedrive_effective_path_len(norm_path, cfg.encode_filenames);
+  size_t len = root_prefix_utf16 +
+               onedrive_effective_path_len(norm_path, cfg.encode_filenames);
   if (len <= cfg.sharepoint_max_path_len) return 0;
   const bool enforce = cfg.strict_sharepoint_path_check || !cfg.site_id.empty();
   if (enforce) {
@@ -209,13 +211,16 @@ std::unique_ptr<CloudDriveStore> create_worker_store(
   std::unique_ptr<ICloudDriveApi> api;
   if (raw_shared->config.provider == Provider::kGoogleDrive) {
     api = new_google_drive_api(raw_shared->config, raw_shared->tokens,
-                               std::move(transport));
+                               std::move(transport),
+                               raw_shared->provider_shared);
   } else if (raw_shared->config.provider == Provider::kBaidu) {
     api = new_baidu_drive_api(raw_shared->config, raw_shared->tokens,
-                              std::move(transport), raw_shared->download_urls);
+                              std::move(transport), raw_shared->download_urls,
+                              raw_shared->provider_shared);
   } else {
     api = new_onedrive_api(raw_shared->config, raw_shared->tokens,
-                           std::move(transport), raw_shared->download_urls);
+                           std::move(transport), raw_shared->download_urls,
+                           raw_shared->provider_shared);
   }
   return std::make_unique<CloudDriveStore>(std::move(non_owning),
                                            std::move(api), opts);
@@ -420,6 +425,7 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
       config.file_cache_ttl_sec * 1000000ULL);
   shared->download_urls = std::make_shared<DownloadUrlCache>();
   shared->shared_resolver = std::make_shared<SharedEndpointResolver>();
+  shared->provider_shared = std::make_shared<CloudProviderShared>();
   // Always attach a process-wide TpsPacer so HTTP 429/503/509/Retry-After
   // global throttle cooldown works across all vCPUs even when tps_limit == 0.
   shared->pacer =
@@ -439,7 +445,8 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
     std::string rc_dir = derive_read_cache_dir(config, base_temp_dir);
     if (!rc_dir.empty()) {
       auto rc = std::make_shared<SparseReadCache>(
-          rc_dir, config.read_cache_max_bytes, config.read_cache_block_size);
+          rc_dir, config.read_cache_max_bytes, config.read_cache_block_size,
+          config.journal_min_free_bytes);
       if (rc->init() == 0) {
         if (config.read_cache_max_age_sec > 0) {
           rc->evict_expired(config.read_cache_max_age_sec);
@@ -1805,7 +1812,9 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
 }
 
 static bool is_permanent_upload_error(int r) {
-  return r == -EINVAL || r == -EISDIR || r == -ENOTDIR || r == -EFBIG;
+  return r == -EINVAL || r == -EISDIR || r == -ENOTDIR || r == -EFBIG ||
+         r == -EROFS || r == -ENAMETOOLONG || r == -EACCES || r == -ENOSPC ||
+         r == -EDQUOT;
 }
 
 static bool upload_matches_remote_hash(Provider p, const DriveItem &remote,
@@ -1861,7 +1870,12 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
   std::string_view parent_sv, name;
   split_path(norm, &parent_sv, &name);
   if (!is_valid_posix_name(name)) return -EINVAL;
-  int plr = check_onedrive_path_limit(shared_->config, norm);
+  int plr = check_onedrive_path_limit(
+      shared_->config, norm,
+      shared_->provider_shared
+          ? shared_->provider_shared->od_root_prefix_utf16.load(
+                std::memory_order_relaxed)
+          : 0);
   if (plr < 0) return plr;
   std::string parent_path(parent_sv);
 
@@ -1927,7 +1941,7 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
         DriveItem parent_item;
         if (shared_->id_cache->get(parent_path, &parent_item)) {
           if (!parent_item.is_dir) return -ENOTDIR;
-          parent_id = parent_item.id;
+          parent_id = parent_item.effective_id();
         }
       }
 
@@ -2025,6 +2039,10 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
         state.session_url = jentry.session_url;
         state.committed_offset = jentry.committed_offset;
         state.uploaded_parts = jentry.uploaded_parts;
+        state.upload_base = jentry.upload_base;
+        state.cancel_token = std::make_shared<CancelToken>();
+        shared_->journal->register_cancel_token(jentry.entry_id,
+                                                state.cancel_token);
         state.on_checkpoint = [this, id = jentry.entry_id](
                                   const UploadCheckpoint &cp) {
           shared_->journal->update_checkpoint(id, cp);
@@ -2064,7 +2082,9 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
       // File vanished remotely; fall through to upload_new under parent.
     } else if (r < 0) {
       if (journaled) {
-        if (is_permanent_upload_error(r)) {
+        if (r == -ECANCELED) {
+          shared_->journal->complete(jentry.entry_id);
+        } else if (is_permanent_upload_error(r)) {
           shared_->journal->mark_failed(jentry.entry_id, r);
         } else {
           shared_->journal->mark_retry_pending(jentry.entry_id, r);
@@ -2100,12 +2120,16 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
   bool journaled = false;
   if (shared_->journal) {
     int jr = shared_->journal->begin_upload(
-        norm, "", parent.id, std::string(name), "", src, &jentry);
+        norm, "", parent.effective_id(), std::string(name), "", src, &jentry);
     if (jr == 0) {
       journaled = true;
       state.session_url = jentry.session_url;
       state.committed_offset = jentry.committed_offset;
       state.uploaded_parts = jentry.uploaded_parts;
+      state.upload_base = jentry.upload_base;
+      state.cancel_token = std::make_shared<CancelToken>();
+      shared_->journal->register_cancel_token(jentry.entry_id,
+                                              state.cancel_token);
       state.on_checkpoint = [this, id = jentry.entry_id](
                                 const UploadCheckpoint &cp) {
         shared_->journal->update_checkpoint(id, cp);
@@ -2116,7 +2140,7 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
   // If the local name was disambiguated from a duplicate group, upload under
   // that name only if it didn't match an existing item above.
   DriveItem created;
-  r = api_->upload_new(parent.id, name, src, &created,
+  r = api_->upload_new(parent.effective_id(), name, src, &created,
                        journaled ? &state : nullptr);
   if (r == -ENOENT) {
     shared_->id_cache->erase_subtree(parent_path);
@@ -2129,12 +2153,14 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
       if (journaled) shared_->journal->mark_failed(jentry.entry_id, -ENOTDIR);
       return -ENOTDIR;
     }
-    r = api_->upload_new(parent.id, name, src, &created,
+    r = api_->upload_new(parent.effective_id(), name, src, &created,
                          journaled ? &state : nullptr);
   }
   if (r < 0) {
     if (journaled) {
-      if (is_permanent_upload_error(r)) {
+      if (r == -ECANCELED) {
+        shared_->journal->complete(jentry.entry_id);
+      } else if (is_permanent_upload_error(r)) {
         shared_->journal->mark_failed(jentry.entry_id, r);
       } else {
         shared_->journal->mark_retry_pending(jentry.entry_id, r);
@@ -2191,6 +2217,9 @@ void CloudDriveStore::process_claimed_journal_entry(
   state.session_url = entry.session_url;
   state.committed_offset = entry.committed_offset;
   state.uploaded_parts = entry.uploaded_parts;
+  state.upload_base = entry.upload_base;
+  state.cancel_token = std::make_shared<CancelToken>();
+  shared_->journal->register_cancel_token(entry.entry_id, state.cancel_token);
   state.on_checkpoint = [this, id = entry.entry_id](
                             const UploadCheckpoint &cp) {
     shared_->journal->update_checkpoint(id, cp);
@@ -2282,7 +2311,7 @@ void CloudDriveStore::process_claimed_journal_entry(
         if (rep) rep->failed++;
         return;
       }
-      parent_id = parent.id;
+      parent_id = parent.effective_id();
     }
 
     // If no resumable session is saved, check whether a file already exists
@@ -2306,7 +2335,8 @@ void CloudDriveStore::process_claimed_journal_entry(
         DriveItem parent;
         r = resolve_path(parent_path, &parent, true);
         if (r == 0 && parent.is_dir) {
-          r = api_->upload_new(parent.id, fname, &src, &result, &state);
+          r = api_->upload_new(parent.effective_id(), fname, &src, &result,
+                               &state);
         } else if (r == 0) {
           r = -ENOTDIR;
         }
@@ -2331,6 +2361,10 @@ void CloudDriveStore::process_claimed_journal_entry(
     if (rep) rep->recovered++;
     LOG_INFO("recovery: committed pending upload for ` (id=`, size=`)",
              entry.path, result.id, result.size);
+  } else if (r == -ECANCELED) {
+    // Obsolete in-flight upload was explicitly cancelled (e.g. file deleted or
+    // superseded before commit). Drop it without retrying or marking failed.
+    shared_->journal->complete(entry.entry_id);
   } else if (is_permanent_upload_error(r)) {
     shared_->journal->mark_failed(entry.entry_id, r);
     if (rep) rep->failed++;
@@ -2380,6 +2414,29 @@ void CloudDriveStore::wait_or_drain_path(const std::string &norm_path) {
   }
 }
 
+void CloudDriveStore::drain_prefix(const std::string &dir_prefix) {
+  if (!shared_->journal) return;
+  for (int pass = 0; pass < 4; pass++) {
+    // Wait for any in-flight uploads under dir_prefix to settle.
+    for (int waited_ms = 0;
+         waited_ms < 60000 &&
+         shared_->journal->has_in_flight_under_prefix(dir_prefix);
+         waited_ms += 20) {
+      sleep_us(20 * 1000);
+    }
+    // Claim ALL kRetryPending entries under dir_prefix, including debounced
+    // (async_writeback_delay_sec) or backoff-delayed entries.
+    auto pending = shared_->journal->claim_entries_under_prefix(dir_prefix);
+    if (pending.empty()) {
+      if (!shared_->journal->has_in_flight_under_prefix(dir_prefix)) break;
+      continue;
+    }
+    for (const auto &entry : pending) {
+      process_claimed_journal_entry(entry, nullptr);
+    }
+  }
+}
+
 ssize_t CloudDriveStore::put_object(std::string_view path,
                                     const struct iovec *iov, int iovcnt,
                                     uint64_t * /*expected_crc64*/,
@@ -2392,7 +2449,12 @@ ssize_t CloudDriveStore::put_object(std::string_view path,
     std::string_view parent_sv, name;
     split_path(norm, &parent_sv, &name);
     if (!is_valid_posix_name(name)) return -EINVAL;
-    int plr = check_onedrive_path_limit(shared_->config, norm);
+    int plr = check_onedrive_path_limit(
+      shared_->config, norm,
+      shared_->provider_shared
+          ? shared_->provider_shared->od_root_prefix_utf16.load(
+                std::memory_order_relaxed)
+          : 0);
     if (plr < 0) return plr;
     std::string parent_path(parent_sv);
 
@@ -2410,12 +2472,12 @@ ssize_t CloudDriveStore::put_object(std::string_view path,
     }
 
     DriveItem created;
-    r = api_->create_folder(parent.id, name, &created);
+    r = api_->create_folder(parent.effective_id(), name, &created);
     if (r == -ENOENT) {
       shared_->id_cache->erase_subtree(parent_path);
       r = resolve_path(parent_path, &parent, true);
       if (r < 0) return r;
-      r = api_->create_folder(parent.id, name, &created);
+      r = api_->create_folder(parent.effective_id(), name, &created);
     }
     if (r < 0) return r;
     shared_->id_cache->put(norm, created);
@@ -2489,14 +2551,22 @@ int CloudDriveStore::begin_cloud_streaming_upload(std::string_view path,
   std::string_view parent_sv, name;
   split_path(norm, &parent_sv, &name);
   if (!is_valid_posix_name(name)) return -EINVAL;
-  int plr = check_onedrive_path_limit(shared_->config, norm);
+  int plr = check_onedrive_path_limit(
+      shared_->config, norm,
+      shared_->provider_shared
+          ? shared_->provider_shared->od_root_prefix_utf16.load(
+                std::memory_order_relaxed)
+          : 0);
   if (plr < 0) return plr;
   std::string parent_path(parent_sv);
 
   if (shared_->journal) {
     bool in_flight = false;
     shared_->journal->discard_pending_for_path(norm, nullptr, &in_flight);
-    if (in_flight) wait_or_drain_path(norm);
+    if (in_flight) {
+      shared_->journal->cancel_in_flight_for_path(norm);
+      wait_or_drain_path(norm);
+    }
   }
 
   DriveItem existing;
@@ -2524,15 +2594,15 @@ int CloudDriveStore::begin_cloud_streaming_upload(std::string_view path,
 
   std::unique_ptr<StreamingUploadHandle> handle;
   r = api_->begin_streaming_upload(
-      parent.id, name, has_existing ? &existing : nullptr, known_total_size,
-      shared_->config.streaming_upload_chunk_size, &handle);
+      parent.effective_id(), name, has_existing ? &existing : nullptr,
+      known_total_size, shared_->config.streaming_upload_chunk_size, &handle);
   if (r == -ENOENT && !has_existing) {
     shared_->id_cache->erase_subtree(parent_path);
     r = resolve_path(parent_path, &parent, true);
     if (r < 0) return r;
     if (!parent.is_dir) return -ENOTDIR;
     r = api_->begin_streaming_upload(
-        parent.id, name, nullptr, known_total_size,
+        parent.effective_id(), name, nullptr, known_total_size,
         shared_->config.streaming_upload_chunk_size, &handle);
   }
   if (r < 0) return r;
@@ -2601,7 +2671,12 @@ int CloudDriveStore::rename_object(std::string_view src_path,
   std::string dst_norm = normalize_path(dst_path);
   if (src_norm == dst_norm) return 0;
   if (src_norm == "/" || dst_norm == "/") return -EBUSY;
-  int plr = check_onedrive_path_limit(shared_->config, dst_norm);
+  int plr = check_onedrive_path_limit(
+      shared_->config, dst_norm,
+      shared_->provider_shared
+          ? shared_->provider_shared->od_root_prefix_utf16.load(
+                std::memory_order_relaxed)
+          : 0);
   if (plr < 0) return plr;
 
   if (shared_->journal) {
@@ -2609,7 +2684,10 @@ int CloudDriveStore::rename_object(std::string_view src_path,
     bool dst_in_flight = false;
     shared_->journal->discard_pending_for_path(dst_norm, nullptr,
                                                &dst_in_flight);
-    if (dst_in_flight) wait_or_drain_path(dst_norm);
+    if (dst_in_flight) {
+      shared_->journal->cancel_in_flight_for_path(dst_norm);
+      wait_or_drain_path(dst_norm);
+    }
   }
 
   DriveItem src;
@@ -2631,24 +2709,41 @@ int CloudDriveStore::rename_object(std::string_view src_path,
   }
 
   DriveItem dst_existing;
+  bool has_dst_existing = false;
+  const bool defer_dst_delete = provider_allows_duplicate_names(api_->provider());
   r = resolve_path(dst_norm, &dst_existing);
   if (r == 0) {
     if (dst_existing.is_dir) return -EISDIR;
     if (dst_existing.id != src.id) {
-      int dr = api_->remove(dst_existing);
-      if (dr < 0 && dr != -ENOENT) return dr;
-      if (shared_->read_cache) {
-        shared_->read_cache->invalidate_item(dst_existing.effective_id());
+      has_dst_existing = true;
+      if (!defer_dst_delete) {
+        int dr = api_->remove(dst_existing);
+        if (dr < 0 && dr != -ENOENT) return dr;
+        if (shared_->read_cache) {
+          shared_->read_cache->invalidate_item(dst_existing.effective_id());
+        }
+        shared_->id_cache->erase(dst_norm);
       }
-      shared_->id_cache->erase(dst_norm);
     }
   } else if (r != -ENOENT) {
     return r;
   }
 
   DriveItem moved;
-  r = api_->move(src, dst_parent.id, dst_name, &moved);
+  r = api_->move(src, dst_parent.effective_id(), dst_name, &moved);
   if (r < 0) return r;
+  if (defer_dst_delete && has_dst_existing) {
+    // On duplicate-name drives (Google Drive), delete replaced destination
+    // AFTER move succeeds so a failed move never loses dst_existing.
+    int dr = api_->remove(dst_existing);
+    if (dr < 0 && dr != -ENOENT) {
+      LOG_WARN("failed to remove replaced destination ` after move: `",
+               dst_norm, dr);
+    }
+    if (shared_->read_cache) {
+      shared_->read_cache->invalidate_item(dst_existing.effective_id());
+    }
+  }
   if (shared_->journal) {
     shared_->journal->discard_pending_for_path(src_norm);
     shared_->journal->discard_pending_for_path(dst_norm);
@@ -2667,14 +2762,19 @@ int CloudDriveStore::rename_dir(std::string_view src_path,
   std::string dst_norm = normalize_path(dst_path);
   if (src_norm == dst_norm) return 0;
   if (src_norm == "/" || dst_norm == "/") return -EBUSY;
-  int plr = check_onedrive_path_limit(shared_->config, dst_norm);
+  int plr = check_onedrive_path_limit(
+      shared_->config, dst_norm,
+      shared_->provider_shared
+          ? shared_->provider_shared->od_root_prefix_utf16.load(
+                std::memory_order_relaxed)
+          : 0);
   if (plr < 0) return plr;
 
   if (shared_->journal) {
-    // Drain any queued/in-flight uploads before moving a directory so
-    // descendants (especially on path-keyed providers like Baidu) stay consistent.
-    if (shared_->journal->active_count() > 0) {
-      recover_pending_uploads(nullptr);
+    // Drain ALL queued, delayed (debounce/backoff), and in-flight uploads
+    // under src_norm before moving the directory so descendants stay consistent.
+    if (shared_->journal->has_active_under_prefix(src_norm)) {
+      drain_prefix(src_norm);
     }
   }
 
@@ -2714,7 +2814,7 @@ int CloudDriveStore::rename_dir(std::string_view src_path,
   }
 
   DriveItem moved;
-  r = api_->move(src, dst_parent.id, dst_name, &moved);
+  r = api_->move(src, dst_parent.effective_id(), dst_name, &moved);
   if (r < 0) return r;
   if (api_->provider() == Provider::kBaidu) {
     // Baidu DriveItem::id is the remote path, so descendant IDs change on
@@ -2741,6 +2841,7 @@ int CloudDriveStore::delete_object(std::string_view path) {
     shared_->journal->discard_pending_for_path(norm, &removed_unsynced_new,
                                                &was_in_flight);
     if (was_in_flight) {
+      shared_->journal->cancel_in_flight_for_path(norm);
       for (int waited_ms = 0;
            waited_ms < 60000 && shared_->journal->has_in_flight_for_path(norm);
            waited_ms += 20) {
@@ -3214,6 +3315,10 @@ int CloudDriveStore::truncate_object(std::string_view path, size_t to_size) {
   if (!item.export_mime.empty()) return -EROFS;
   if (item.size == to_size) return 0;
 
+  if (shared_->journal) {
+    int fsr = shared_->journal->check_free_space(to_size);
+    if (fsr < 0) return fsr;
+  }
   std::string tmp_dir =
       shared_->journal ? shared_->journal->dir() : std::string("/tmp");
   std::string tmpl = tmp_dir + "/cd_trunc_XXXXXX";
@@ -3235,7 +3340,11 @@ int CloudDriveStore::truncate_object(std::string_view path, size_t to_size) {
   }
 
   FdUploadSource src(tmp_fd, 0, to_size);
-  ssize_t ur = upload_from_source(path, &src, nullptr);
+  const std::string *exp_etag =
+      (!item.version.empty() && item.version.compare(0, 6, "local:") != 0)
+          ? &item.version
+          : nullptr;
+  ssize_t ur = upload_from_source(path, &src, nullptr, exp_etag);
   return ur < 0 ? static_cast<int>(ur) : 0;
 }
 
@@ -3248,7 +3357,12 @@ int CloudDriveStore::copy_object(std::string_view src_path,
   std::string dst_norm = normalize_path(dst_path);
   if (src_norm == "/" || dst_norm == "/") return -EISDIR;
   if (src_norm == dst_norm) return 0;
-  int plr = check_onedrive_path_limit(shared_->config, dst_norm);
+  int plr = check_onedrive_path_limit(
+      shared_->config, dst_norm,
+      shared_->provider_shared
+          ? shared_->provider_shared->od_root_prefix_utf16.load(
+                std::memory_order_relaxed)
+          : 0);
   if (plr < 0) return plr;
 
   if (shared_->journal) {
@@ -3256,7 +3370,10 @@ int CloudDriveStore::copy_object(std::string_view src_path,
     bool dst_in_flight = false;
     shared_->journal->discard_pending_for_path(dst_norm, nullptr,
                                                &dst_in_flight);
-    if (dst_in_flight) wait_or_drain_path(dst_norm);
+    if (dst_in_flight) {
+      shared_->journal->cancel_in_flight_for_path(dst_norm);
+      wait_or_drain_path(dst_norm);
+    }
   }
 
   DriveItem src;
@@ -3278,24 +3395,39 @@ int CloudDriveStore::copy_object(std::string_view src_path,
   }
 
   DriveItem dst_existing;
+  bool has_dst_existing = false;
+  const bool defer_dst_delete = provider_allows_duplicate_names(api_->provider());
   r = resolve_path(dst_norm, &dst_existing);
   if (r == 0) {
     if (dst_existing.is_dir) return -EISDIR;
     if (dst_existing.id != src.id) {
-      int dr = api_->remove(dst_existing);
-      if (dr < 0 && dr != -ENOENT) return dr;
-      if (shared_->read_cache) {
-        shared_->read_cache->invalidate_item(dst_existing.effective_id());
+      has_dst_existing = true;
+      if (!defer_dst_delete) {
+        int dr = api_->remove(dst_existing);
+        if (dr < 0 && dr != -ENOENT) return dr;
+        if (shared_->read_cache) {
+          shared_->read_cache->invalidate_item(dst_existing.effective_id());
+        }
+        shared_->id_cache->erase(dst_norm);
       }
-      shared_->id_cache->erase(dst_norm);
     }
   } else if (r != -ENOENT) {
     return r;
   }
 
   DriveItem copied;
-  r = api_->copy(src, dst_parent.id, dst_name, &copied);
+  r = api_->copy(src, dst_parent.effective_id(), dst_name, &copied);
   if (r < 0) return r;
+  if (defer_dst_delete && has_dst_existing) {
+    int dr = api_->remove(dst_existing);
+    if (dr < 0 && dr != -ENOENT) {
+      LOG_WARN("failed to remove replaced destination ` after copy: `",
+               dst_norm, dr);
+    }
+    if (shared_->read_cache) {
+      shared_->read_cache->invalidate_item(dst_existing.effective_id());
+    }
+  }
   shared_->id_cache->put(dst_norm, copied);
   return 0;
 }
@@ -3440,11 +3572,34 @@ int CloudDriveStore::sync_remote_changes(
     shared_->id_cache->clear_keeping_root();
     shared_->download_urls->clear();
     if (shared_->read_cache) shared_->read_cache->clear();
+    // Re-overlay active UploadJournal entries so delta reset never wipes out
+    // local read-your-own-writes views of dirty/uploading files.
+    if (shared_->journal) {
+      auto active = shared_->journal->list_all_active();
+      for (const auto &je : active) {
+        DriveItem synth;
+        synth.id = je.target_id;
+        synth.name = je.name;
+        synth.parent_id = je.parent_id;
+        synth.is_dir = false;
+        synth.size = je.file_size;
+        synth.mtime.tv_sec = je.updated_at;
+        synth.version = UploadJournal::synthetic_etag_for_sha(je.content_sha256);
+        shared_->id_cache->put(je.path, synth);
+      }
+    }
     if (invalidated_paths) invalidated_paths->push_back("/");
   } else {
     bool allow_dups = provider_allows_duplicate_names(api_->provider());
+    std::function<bool(const std::string &)> is_protected;
+    if (shared_->journal) {
+      is_protected = [j = shared_->journal.get()](const std::string &p) {
+        return j->has_active_for_path(p);
+      };
+    }
     for (const auto &ch : feed.changes) {
-      shared_->id_cache->apply_remote_change(ch, allow_dups, invalidated_paths);
+      shared_->id_cache->apply_remote_change(ch, allow_dups, invalidated_paths,
+                                             is_protected);
       if (!ch.item_id.empty() && (ch.deleted || ch.has_item)) {
         shared_->download_urls->erase(ch.item_id);
         if (shared_->read_cache) {
@@ -3528,13 +3683,15 @@ IObjStore *new_cloud_drive_store(const ObjStoreOptions &opts) {
   std::unique_ptr<ICloudDriveApi> api;
   if (shared->config.provider == Provider::kGoogleDrive) {
     api = new_google_drive_api(shared->config, shared->tokens,
-                               std::move(transport));
+                               std::move(transport), shared->provider_shared);
   } else if (shared->config.provider == Provider::kBaidu) {
     api = new_baidu_drive_api(shared->config, shared->tokens,
-                              std::move(transport), shared->download_urls);
+                              std::move(transport), shared->download_urls,
+                              shared->provider_shared);
   } else {
     api = new_onedrive_api(shared->config, shared->tokens,
-                           std::move(transport), shared->download_urls);
+                           std::move(transport), shared->download_urls,
+                           shared->provider_shared);
   }
   return new CloudDriveStore(shared, std::move(api), opts);
 }

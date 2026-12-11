@@ -88,6 +88,30 @@ void DownloadUrlCache::erase(const std::string &id) {
   map_.erase(id);
 }
 
+void DownloadUrlCache::erase_prefix(const std::string &prefix) {
+  if (prefix.empty()) return;
+  std::string base = prefix;
+  while (base.size() > 1 && base.back() == '/') base.pop_back();
+  std::string slash_pfx = (base == "/") ? "/" : (base + "/");
+  std::string raw_exact = "raw:" + base;
+  std::string raw_slash = "raw:" + slash_pfx;
+  std::lock_guard<std::mutex> l(mu_);
+  for (auto it = map_.begin(); it != map_.end();) {
+    const std::string &k = it->first;
+    bool match =
+        (k == base) || (k == raw_exact) ||
+        (k.size() >= slash_pfx.size() &&
+         k.compare(0, slash_pfx.size(), slash_pfx) == 0) ||
+        (k.size() >= raw_slash.size() &&
+         k.compare(0, raw_slash.size(), raw_slash) == 0);
+    if (match) {
+      it = map_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 void DownloadUrlCache::erase_if_version(const std::string &id,
                                         const std::string &version) {
   std::lock_guard<std::mutex> l(mu_);
@@ -146,15 +170,16 @@ void TpsPacer::notify_throttle(uint64_t cooldown_us) {
                        1);
 }
 
-void TpsPacer::acquire() {
+bool TpsPacer::acquire(const CancelTokenPtr &cancel) {
   while (true) {
+    if (cancel && cancel->is_cancelled()) return false;
     uint64_t now = pacer_now_us();
     uint64_t cd = cooldown_until_us_.load(std::memory_order_acquire);
     if (now < cd) {
-      sleep_us(cd - now);
+      if (!sleep_us_cancelable(cd - now, cancel)) return false;
       continue;
     }
-    if (rate_per_sec_ == 0) return;
+    if (rate_per_sec_ == 0) return true;
     uint64_t wait_us = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -171,14 +196,14 @@ void TpsPacer::acquire() {
       }
       if (tokens_ >= 1.0) {
         tokens_ -= 1.0;
-        return;
+        return true;
       }
       double need = 1.0 - tokens_;
       wait_us = static_cast<uint64_t>(
           (need / static_cast<double>(rate_per_sec_)) * 1e6);
       if (wait_us < 1000) wait_us = 1000;
     }
-    sleep_us(wait_us);
+    if (!sleep_us_cancelable(wait_us, cancel)) return false;
   }
 }
 
@@ -219,7 +244,7 @@ static void set_header(HttpRequest &req, std::string_view name,
 }
 
 static bool is_retryable_errno(int r) {
-  return r != -ENOMEM && r != -ENOBUFS && r != -EINVAL;
+  return r != -ENOMEM && r != -ENOBUFS && r != -EINVAL && r != -ECANCELED;
 }
 
 // +/-20% jitter so that per-vCPU stores retrying after the same throttling
@@ -254,8 +279,11 @@ bool CloudApiBase::is_rate_limited(const HttpResponse &resp) const {
 
 int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
                           bool allow_retry) {
-  bool refreshed = false;
+  int auth_refreshes = 0;
   for (int attempt = 1;; attempt++) {
+    if (req.cancel_token && req.cancel_token->is_cancelled()) {
+      return -ECANCELED;
+    }
     uint64_t generation = 0;
     if (req.authenticated) {
       std::string token;
@@ -264,7 +292,9 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       apply_auth(req, token);
     }
 
-    if (pacer_) pacer_->acquire();
+    if (pacer_ && !pacer_->acquire(req.cancel_token)) {
+      return -ECANCELED;
+    }
     auto req_start = std::chrono::steady_clock::now();
     int r = transport_->send(req, resp);
     uint64_t elapsed_us = static_cast<uint64_t>(
@@ -307,7 +337,9 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
         LOG_WARN("` ` failed with errno `, retrying (attempt `)",
                  http_method_name(req.method), redact_url(req.url), -r,
                  attempt);
-        sleep_us(with_jitter(delay));
+        if (!sleep_us_cancelable(with_jitter(delay), req.cancel_token)) {
+          return -ECANCELED;
+        }
         continue;
       }
       {
@@ -317,9 +349,9 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       return r;
     }
 
-    if (req.authenticated && !refreshed && is_auth_error(resp)) {
-      // The token may have been revoked or expired early; force one refresh.
-      refreshed = true;
+    if (req.authenticated && auth_refreshes < 2 && is_auth_error(resp)) {
+      // The token may have been revoked or rotated concurrently; force refresh.
+      auth_refreshes++;
       {
         DECLARE_METRIC_VALUE(cd_api_auth_refresh, Metric::kOssMetrics, 0, 0, 1);
       }
@@ -335,6 +367,8 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       attempt--;  // the refresh retry does not count against the budget
       continue;
     }
+
+    on_response(req, resp);
 
     if (should_abort_retry(req, resp)) {
       if (resp.status >= 400) {
@@ -373,7 +407,9 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       LOG_WARN("` ` got HTTP `, retrying in ` ms (attempt `/`)",
                http_method_name(req.method), redact_url(req.url), resp.status,
                delay / 1000, attempt, max_attempts);
-      sleep_us(with_jitter(delay));
+      if (!sleep_us_cancelable(with_jitter(delay), req.cancel_token)) {
+        return -ECANCELED;
+      }
       continue;
     }
     if (resp.status >= 400) {
@@ -395,7 +431,8 @@ uint64_t parse_committed_range(std::string_view h) {
   return end + 1;
 }
 
-bool parse_next_expected_range(std::string_view range, uint64_t *start) {
+bool parse_next_expected_range(std::string_view range, uint64_t *start,
+                               uint64_t *end) {
   size_t dash = range.find('-');
   if (dash == 0 || dash == std::string_view::npos) return false;
   uint64_t v = 0;
@@ -404,6 +441,18 @@ bool parse_next_expected_range(std::string_view range, uint64_t *start) {
     v = v * 10 + (range[i] - '0');
   }
   *start = v;
+  if (end) {
+    if (dash + 1 >= range.size()) {
+      *end = UINT64_MAX;
+    } else {
+      uint64_t e = 0;
+      for (size_t i = dash + 1; i < range.size(); i++) {
+        if (range[i] < '0' || range[i] > '9') return false;
+        e = e * 10 + (range[i] - '0');
+      }
+      *end = e;
+    }
+  }
   return true;
 }
 

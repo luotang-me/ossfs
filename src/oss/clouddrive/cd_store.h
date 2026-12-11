@@ -45,6 +45,7 @@ struct CloudDriveShared {
   std::shared_ptr<TpsPacer> pacer;
   std::shared_ptr<SharedEndpointResolver> shared_resolver;
   std::shared_ptr<SparseReadCache> read_cache;
+  std::shared_ptr<CloudProviderShared> provider_shared;
 
   // Incremental remote change polling state (single-flight across vCPUs;
   // change_mu is never held across network I/O).
@@ -317,6 +318,7 @@ class CloudDriveStore : public IObjStore {
                              std::string *etag,
                              const std::string *expected_etag = nullptr);
   void wait_or_drain_path(const std::string &norm_path);
+  void drain_prefix(const std::string &dir_prefix);
   void maybe_trigger_read_ahead(const DriveItem &item,
                                 const std::string &rc_key, uint64_t req_offset,
                                 uint64_t req_len);

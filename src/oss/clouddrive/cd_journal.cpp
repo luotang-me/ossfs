@@ -82,14 +82,6 @@ int mkdir_p(const std::string &path, mode_t mode) {
   return 0;
 }
 
-void fsync_dir(const std::string &dir) {
-  int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (fd >= 0) {
-    ::fsync(fd);
-    ::close(fd);
-  }
-}
-
 int write_all_fd(int fd, const void *buf, size_t len) {
   const char *p = static_cast<const char *>(buf);
   size_t done = 0;
@@ -364,6 +356,13 @@ UploadJournal::UploadJournal(std::string dir, Provider provider,
       min_free_bytes_(min_free_bytes),
       max_failed_entries_(max_failed_entries) {}
 
+UploadJournal::~UploadJournal() {
+  if (lock_fd_ >= 0) {
+    ::close(lock_fd_);
+    lock_fd_ = -1;
+  }
+}
+
 int UploadJournal::check_free_space(uint64_t needed_bytes) const {
   if (min_free_bytes_ == 0) return 0;
   struct statvfs sv {};
@@ -412,13 +411,21 @@ std::string UploadJournal::meta_path(const std::string &entry_id) const {
 }
 
 uint64_t UploadJournal::retry_backoff_sec(uint32_t attempts) {
-  // Exponential backoff: 2s, 4s, 8s, 16s, 32s, 64s, capped at 300s.
-  if (attempts == 0) return 2;
+  // Exponential backoff: 2s, 4s, 8s, 16s, 32s, 64s, capped at 300s, with
+  // +/-25% jitter to prevent synchronized thundering-herd retries.
   uint64_t delay = 2;
   for (uint32_t i = 1; i < attempts && delay < 300; i++) {
     delay *= 2;
   }
-  return std::min<uint64_t>(delay, 300);
+  delay = std::min<uint64_t>(delay, 300);
+  uint64_t span = std::max<uint64_t>(1, delay / 4);
+  uint64_t mix = static_cast<uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  mix ^= (mix >> 17) ^ (static_cast<uint64_t>(attempts) * 0x9e3779b97f4a7c15ULL);
+  int64_t delta = static_cast<int64_t>(mix % (2 * span + 1)) -
+                  static_cast<int64_t>(span);
+  int64_t jittered = static_cast<int64_t>(delay) + delta;
+  return static_cast<uint64_t>(std::max<int64_t>(1, jittered));
 }
 
 std::string UploadJournal::next_entry_id_locked() {
@@ -480,6 +487,7 @@ std::string UploadJournal::serialize_entry(const UploadJournalEntry &e) {
       u64_kv("file_size", e.file_size),
       str_kv("content_sha256", e.content_sha256),
       str_kv("session_url", e.session_url),
+      str_kv("upload_base", e.upload_base),
       u64_kv("committed_offset", e.committed_offset),
       parts,
       str_kv("state", journal_state_name(e.state)),
@@ -519,6 +527,7 @@ bool UploadJournal::parse_entry(std::string_view text,
   e.file_size = static_cast<uint64_t>(fs);
   e.content_sha256 = json_str(doc["content_sha256"]);
   e.session_url = json_str(doc["session_url"]);
+  e.upload_base = json_str(doc["upload_base"]);
   int64_t off = json_int(doc["committed_offset"], 0);
   e.committed_offset = off > 0 ? static_cast<uint64_t>(off) : 0;
 
@@ -559,6 +568,32 @@ int UploadJournal::init() {
     return r;
   }
   ::chmod(dir_.c_str(), 0700);
+
+  // Acquire a cross-process advisory record lock so two separate mount
+  // processes cannot simultaneously replay/mutate the same journal directory.
+  if (lock_fd_ < 0) {
+    std::string lock_path = dir_ + "/.ossfs2_journal.lock";
+    int lfd =
+        ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lfd >= 0) {
+      struct flock fl {};
+      fl.l_type = F_WRLCK;
+      fl.l_whence = SEEK_SET;
+      fl.l_start = 0;
+      fl.l_len = 0;
+      if (::fcntl(lfd, F_SETLK, &fl) != 0) {
+        int e = errno;
+        ::close(lfd);
+        if (e == EACCES || e == EAGAIN) {
+          LOG_ERROR("cloud drive journal dir ` is already locked by another process",
+                    dir_);
+          return -EBUSY;
+        }
+      } else {
+        lock_fd_ = lfd;
+      }
+    }
+  }
 
   DIR *dp = ::opendir(dir_.c_str());
   if (!dp) return -errno;
@@ -864,6 +899,7 @@ int UploadJournal::update_checkpoint(const std::string &entry_id,
   it->second.session_url = cp.session_url;
   it->second.committed_offset = cp.committed_offset;
   it->second.uploaded_parts = cp.uploaded_parts;
+  it->second.upload_base = cp.upload_base;
   it->second.updated_at = time(nullptr);
   return persist_entry_locked(it->second);
 }
@@ -874,6 +910,7 @@ void UploadJournal::complete(const std::string &entry_id) {
   {
     std::lock_guard<std::mutex> l(mu_);
     in_flight_.erase(entry_id);
+    cancel_tokens_.erase(entry_id);
     auto it = entries_.find(entry_id);
     if (it != entries_.end()) {
       completed_size = it->second.file_size;
@@ -896,10 +933,13 @@ void UploadJournal::complete(const std::string &entry_id) {
 void UploadJournal::mark_retry_pending(const std::string &entry_id, int err,
                                        uint64_t retry_delay_sec) {
   std::string superseded_to_remove;
+  std::vector<std::string> pruned;
   bool marked = false;
+  bool exhausted = false;
   {
     std::lock_guard<std::mutex> l(mu_);
     in_flight_.erase(entry_id);
+    cancel_tokens_.erase(entry_id);
     auto it = entries_.find(entry_id);
     if (it == entries_.end()) return;
     in_flight_paths_.erase(it->second.path);
@@ -908,6 +948,18 @@ void UploadJournal::mark_retry_pending(const std::string &entry_id, int err,
       // A newer write already superseded this older in-flight attempt; drop it.
       superseded_to_remove = entry_id;
       entries_.erase(it);
+    } else if (it->second.attempts >= kDefaultMaxRetryAttempts &&
+               retry_delay_sec == 0) {
+      // Bound infinite retry loops on persistently failing entries.
+      if (pit != path_to_id_.end() && pit->second == entry_id) {
+        path_to_id_.erase(pit);
+      }
+      it->second.state = JournalState::kFailed;
+      it->second.last_error = err;
+      it->second.updated_at = time(nullptr);
+      persist_entry_locked(it->second);
+      collect_excess_terminal_locked(&pruned);
+      exhausted = true;
     } else {
       time_t now = time(nullptr);
       it->second.state = JournalState::kRetryPending;
@@ -923,7 +975,12 @@ void UploadJournal::mark_retry_pending(const std::string &entry_id, int err,
     }
   }
   if (!superseded_to_remove.empty()) remove_files(superseded_to_remove);
-  if (marked) {
+  for (const auto &pid : pruned) remove_files(pid);
+  if (exhausted) {
+    LOG_ERROR("cloud drive journal entry ` exceeded max retry attempts (`); marked failed (last_error=`)",
+              entry_id, kDefaultMaxRetryAttempts, err);
+    DECLARE_METRIC_VALUE(cd_journal_failed, Metric::kInternalMetrics, 0, 0, 1);
+  } else if (marked) {
     DECLARE_METRIC_VALUE(cd_journal_retry, Metric::kInternalMetrics, 0, 0, 1);
   }
 }
@@ -936,6 +993,7 @@ void UploadJournal::mark_conflict(const std::string &entry_id,
   {
     std::lock_guard<std::mutex> l(mu_);
     in_flight_.erase(entry_id);
+    cancel_tokens_.erase(entry_id);
     auto it = entries_.find(entry_id);
     if (it == entries_.end()) return;
     in_flight_paths_.erase(it->second.path);
@@ -991,6 +1049,7 @@ void UploadJournal::mark_failed(const std::string &entry_id, int err) {
   {
     std::lock_guard<std::mutex> l(mu_);
     in_flight_.erase(entry_id);
+    cancel_tokens_.erase(entry_id);
     auto it = entries_.find(entry_id);
     if (it == entries_.end()) return;
     in_flight_paths_.erase(it->second.path);
@@ -1054,6 +1113,131 @@ bool UploadJournal::find_active_for_path(const std::string &norm_path,
   }
   if (out) *out = eit->second;
   return true;
+}
+
+static bool path_matches_dir_prefix(const std::string &path,
+                                    const std::string &dir_prefix) {
+  if (dir_prefix == "/") return path != "/";
+  if (path == dir_prefix) return true;
+  return path.size() > dir_prefix.size() &&
+         path.compare(0, dir_prefix.size(), dir_prefix) == 0 &&
+         path[dir_prefix.size()] == '/';
+}
+
+bool UploadJournal::has_active_for_path(const std::string &norm_path) {
+  std::lock_guard<std::mutex> l(mu_);
+  if (in_flight_paths_.count(norm_path) != 0) return true;
+  auto pit = path_to_id_.find(norm_path);
+  if (pit == path_to_id_.end()) return false;
+  auto eit = entries_.find(pit->second);
+  if (eit == entries_.end()) return false;
+  return eit->second.state == JournalState::kRetryPending ||
+         eit->second.state == JournalState::kUploading;
+}
+
+bool UploadJournal::has_active_under_prefix(const std::string &dir_prefix) {
+  std::lock_guard<std::mutex> l(mu_);
+  for (const auto &p : in_flight_paths_) {
+    if (path_matches_dir_prefix(p, dir_prefix)) return true;
+  }
+  for (const auto &[path, id] : path_to_id_) {
+    if (!path_matches_dir_prefix(path, dir_prefix)) continue;
+    auto eit = entries_.find(id);
+    if (eit != entries_.end() &&
+        (eit->second.state == JournalState::kRetryPending ||
+         eit->second.state == JournalState::kUploading)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool UploadJournal::has_in_flight_under_prefix(const std::string &dir_prefix) {
+  std::lock_guard<std::mutex> l(mu_);
+  for (const auto &p : in_flight_paths_) {
+    if (path_matches_dir_prefix(p, dir_prefix)) return true;
+  }
+  return false;
+}
+
+std::vector<UploadJournalEntry> UploadJournal::list_all_active() {
+  std::vector<UploadJournalEntry> out;
+  std::lock_guard<std::mutex> l(mu_);
+  for (const auto &[path, id] : path_to_id_) {
+    auto eit = entries_.find(id);
+    if (eit != entries_.end() &&
+        (eit->second.state == JournalState::kRetryPending ||
+         eit->second.state == JournalState::kUploading)) {
+      out.push_back(eit->second);
+    }
+  }
+  return out;
+}
+
+void UploadJournal::register_cancel_token(const std::string &entry_id,
+                                          CancelTokenPtr token) {
+  if (entry_id.empty() || !token) return;
+  std::lock_guard<std::mutex> l(mu_);
+  if (in_flight_.count(entry_id) != 0) {
+    cancel_tokens_[entry_id] = std::move(token);
+  }
+}
+
+void UploadJournal::cancel_in_flight_for_path(const std::string &norm_path) {
+  std::vector<CancelTokenPtr> tokens;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    for (const auto &[id, tok] : cancel_tokens_) {
+      auto eit = entries_.find(id);
+      if (eit != entries_.end() && eit->second.path == norm_path && tok) {
+        tokens.push_back(tok);
+      }
+    }
+  }
+  for (auto &t : tokens) t->cancel();
+}
+
+void UploadJournal::cancel_in_flight_under_prefix(
+    const std::string &dir_prefix) {
+  std::vector<CancelTokenPtr> tokens;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    for (const auto &[id, tok] : cancel_tokens_) {
+      auto eit = entries_.find(id);
+      if (eit != entries_.end() &&
+          path_matches_dir_prefix(eit->second.path, dir_prefix) && tok) {
+        tokens.push_back(tok);
+      }
+    }
+  }
+  for (auto &t : tokens) t->cancel();
+}
+
+std::vector<UploadJournalEntry> UploadJournal::claim_entries_under_prefix(
+    const std::string &dir_prefix) {
+  std::vector<UploadJournalEntry> claimed;
+  time_t now = time(nullptr);
+  std::lock_guard<std::mutex> l(mu_);
+  for (auto &[id, entry] : entries_) {
+    if (entry.state != JournalState::kRetryPending) continue;
+    if (!path_matches_dir_prefix(entry.path, dir_prefix)) continue;
+    if (in_flight_.count(id) != 0 || in_flight_paths_.count(entry.path) != 0) {
+      continue;
+    }
+    entry.state = JournalState::kUploading;
+    entry.attempts++;
+    entry.next_retry_at = 0;
+    entry.updated_at = now;
+    persist_entry_locked(entry);
+    in_flight_.insert(id);
+    in_flight_paths_.insert(entry.path);
+    claimed.push_back(entry);
+  }
+  std::sort(claimed.begin(), claimed.end(),
+            [](const UploadJournalEntry &a, const UploadJournalEntry &b) {
+              return a.created_at < b.created_at;
+            });
+  return claimed;
 }
 
 std::vector<UploadJournalEntry> UploadJournal::list_active_under_dir(

@@ -60,10 +60,19 @@ uint64_t IdPathCache::now_us() {
 
 void IdPathCache::erase_id_index_locked(const std::string &path,
                                         const Entry &e) {
-  if (e.is_negative || e.item.id.empty()) return;
-  auto id_it = id_to_path_.find(e.item.id);
-  if (id_it != id_to_path_.end() && id_it->second == path) {
-    id_to_path_.erase(id_it);
+  if (e.is_negative) return;
+  if (!e.item.id.empty()) {
+    auto id_it = id_to_path_.find(e.item.id);
+    if (id_it != id_to_path_.end() && id_it->second == path) {
+      id_to_path_.erase(id_it);
+    }
+  }
+  if (!e.item.shortcut_target_id.empty()) {
+    auto sit = shortcut_target_to_paths_.find(e.item.shortcut_target_id);
+    if (sit != shortcut_target_to_paths_.end()) {
+      sit->second.erase(path);
+      if (sit->second.empty()) shortcut_target_to_paths_.erase(sit);
+    }
   }
 }
 
@@ -213,6 +222,9 @@ void IdPathCache::put_locked(const std::string &path, const DriveItem &item,
   if (!item.id.empty()) {
     id_to_path_[item.id] = path;
   }
+  if (!item.shortcut_target_id.empty()) {
+    shortcut_target_to_paths_[item.shortcut_target_id].insert(path);
+  }
   mutation_version_.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -261,6 +273,7 @@ void IdPathCache::erase_subtree_locked(const std::string &path) {
   if (path == "/") {
     map_.clear();
     id_to_path_.clear();
+    shortcut_target_to_paths_.clear();
     mutation_version_.fetch_add(1, std::memory_order_relaxed);
     return;
   }
@@ -315,6 +328,10 @@ void IdPathCache::move_subtree_locked(const std::string &from,
     if (kv.first == to) kv.second.item.name = new_name;
     if (!kv.second.is_negative && !kv.second.item.id.empty()) {
       id_to_path_[kv.second.item.id] = kv.first;
+    }
+    if (!kv.second.is_negative && !kv.second.item.shortcut_target_id.empty()) {
+      shortcut_target_to_paths_[kv.second.item.shortcut_target_id].insert(
+          kv.first);
     }
     map_[kv.first] = std::move(kv.second);
   }
@@ -490,14 +507,36 @@ void IdPathCache::list_stale_dir_children(
 
 void IdPathCache::apply_remote_change(
     const DriveChange &ch, bool provider_allows_dups,
-    std::vector<std::string> *invalidated_paths) {
+    std::vector<std::string> *invalidated_paths,
+    const std::function<bool(const std::string &)> &is_protected_path) {
   if (ch.item_id.empty()) return;
   uint64_t now = now_us();
   std::lock_guard<std::mutex> l(mu_);
 
-  auto record = [&](const std::string &p) {
-    if (invalidated_paths && !p.empty()) invalidated_paths->push_back(p);
+  auto is_protected = [&](const std::string &p) -> bool {
+    return is_protected_path && !p.empty() && is_protected_path(p);
   };
+  auto record = [&](const std::string &p) {
+    if (invalidated_paths && !p.empty() && !is_protected(p)) {
+      invalidated_paths->push_back(p);
+    }
+  };
+
+  // Invalidate any cached shortcuts whose shortcut_target_id matches ch.item_id
+  // so edits or deletions of a shortcut's target refresh the shortcut's cached
+  // size/version/dangling status immediately.
+  {
+    auto sit = shortcut_target_to_paths_.find(ch.item_id);
+    if (sit != shortcut_target_to_paths_.end()) {
+      std::vector<std::string> sc_paths(sit->second.begin(), sit->second.end());
+      for (const auto &sp : sc_paths) {
+        if (sp == "/" || is_protected(sp)) continue;
+        record(sp);
+        drop_complete_dir_for_parent_locked(sp);
+        erase_subtree_locked(sp);
+      }
+    }
+  }
 
   std::string old_path;
   auto old_it = id_to_path_.find(ch.item_id);
@@ -517,7 +556,7 @@ void IdPathCache::apply_remote_change(
     if (!old_path.empty()) {
       if (old_path == "/") {
         complete_dirs_.clear();
-      } else {
+      } else if (!is_protected(old_path)) {
         record(old_path);
         drop_complete_dir_for_parent_locked(old_path);
         erase_subtree_locked(old_path);
@@ -544,27 +583,41 @@ void IdPathCache::apply_remote_change(
         is_valid_posix_name(ch.item.name)) {
       std::string new_path = join_path(new_parent_path, ch.item.name);
       if (new_path == old_path) {
-        put_locked(old_path, ch.item, now);
-        record(old_path);
+        if (!is_protected(old_path)) {
+          put_locked(old_path, ch.item, now);
+          record(old_path);
+        }
       } else {
-        record(old_path);
-        record(new_path);
         complete_dirs_.erase(old_parent_path);
         complete_dirs_.erase(new_parent_path);
-        if (ch.item.is_dir) {
-          move_subtree_locked(old_path, new_path);
+        if (!is_protected(old_path)) {
+          record(old_path);
+          if (ch.item.is_dir) {
+            move_subtree_locked(old_path, new_path);
+            if (!is_protected(new_path)) {
+              put_locked(new_path, ch.item, now);
+              record(new_path);
+            }
+          } else {
+            erase_subtree_locked(old_path);
+            if (!is_protected(new_path)) {
+              put_locked(new_path, ch.item, now);
+              record(new_path);
+            }
+          }
+        } else if (!is_protected(new_path)) {
           put_locked(new_path, ch.item, now);
-        } else {
-          erase_subtree_locked(old_path);
-          put_locked(new_path, ch.item, now);
+          record(new_path);
         }
       }
     } else {
       // Moved out of cached tree, or Google Drive (disambiguation may change).
-      record(old_path);
       complete_dirs_.erase(old_parent_path);
       if (!new_parent_path.empty()) complete_dirs_.erase(new_parent_path);
-      erase_subtree_locked(old_path);
+      if (!is_protected(old_path)) {
+        record(old_path);
+        erase_subtree_locked(old_path);
+      }
     }
     return;
   }
@@ -575,15 +628,17 @@ void IdPathCache::apply_remote_change(
     complete_dirs_.erase(new_parent_path);
     if (is_valid_posix_name(ch.item.name)) {
       std::string new_path = join_path(new_parent_path, ch.item.name);
-      if (!provider_allows_dups) {
-        put_locked(new_path, ch.item, now);
-      } else {
-        auto nit = map_.find(new_path);
-        if (nit != map_.end() && nit->second.is_negative) {
-          erase_entry_locked(nit);
+      if (!is_protected(new_path)) {
+        if (!provider_allows_dups) {
+          put_locked(new_path, ch.item, now);
+        } else {
+          auto nit = map_.find(new_path);
+          if (nit != map_.end() && nit->second.is_negative) {
+            erase_entry_locked(nit);
+          }
         }
+        record(new_path);
       }
-      record(new_path);
     }
   }
 }
@@ -599,6 +654,7 @@ void IdPathCache::clear_keeping_root() {
   }
   map_.clear();
   id_to_path_.clear();
+  shortcut_target_to_paths_.clear();
   complete_dirs_.clear();
   if (has_root) {
     map_.emplace("/", root_entry);
@@ -629,6 +685,7 @@ void IdPathCache::clear() {
   std::lock_guard<std::mutex> l(mu_);
   map_.clear();
   id_to_path_.clear();
+  shortcut_target_to_paths_.clear();
   complete_dirs_.clear();
   mutation_version_.fetch_add(1, std::memory_order_relaxed);
 }

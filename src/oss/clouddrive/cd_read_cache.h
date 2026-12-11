@@ -54,7 +54,9 @@ std::string derive_read_cache_dir(const CloudDriveConfig &cfg,
 class SparseReadCache {
  public:
   SparseReadCache(std::string dir, uint64_t max_bytes,
-                  uint64_t block_size = 1024ULL * 1024);
+                  uint64_t block_size = 1024ULL * 1024,
+                  uint64_t min_free_bytes = 64ULL * 1024 * 1024);
+  ~SparseReadCache();
 
   int init();
 
@@ -126,6 +128,7 @@ class SparseReadCache {
     uint64_t block_size = 0;
     uint64_t last_access_sec = 0;
     uint64_t present_bytes = 0;
+    uint64_t meta_gen = 0;
     std::vector<uint8_t> bitmap;
   };
 
@@ -148,15 +151,21 @@ class SparseReadCache {
   void remove_entry_files(const std::string &key);
   void collect_lru_victims_locked(const std::string &exclude_key,
                                   std::vector<std::string> *victims);
+  bool evict_one_lru_victim(const std::string &exclude_key);
+  bool has_sufficient_free_space(uint64_t needed_bytes) const;
 
   const std::string dir_;
   const uint64_t max_bytes_;
   const uint64_t block_size_;
+  const uint64_t min_free_bytes_;
+  int lock_fd_ = -1;
 
   std::mutex mu_;
+  std::mutex meta_persist_mu_;
   uint64_t seq_ = 0;
   uint64_t total_present_bytes_ = 0;
   std::unordered_map<std::string, EntryMeta> entries_;
+  std::unordered_map<std::string, uint64_t> persisted_gen_;
   std::unordered_map<std::string, std::unordered_set<std::string>> item_to_keys_;
   std::unordered_map<std::string, uint32_t> pinned_;
   std::unordered_map<std::string, uint64_t> invalidate_gen_;

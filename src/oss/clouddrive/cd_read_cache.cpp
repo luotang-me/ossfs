@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <openssl/evp.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -211,10 +212,18 @@ std::string derive_read_cache_dir(const CloudDriveConfig &cfg,
 }
 
 SparseReadCache::SparseReadCache(std::string dir, uint64_t max_bytes,
-                                 uint64_t block_size)
+                                 uint64_t block_size, uint64_t min_free_bytes)
     : dir_(std::move(dir)),
       max_bytes_(max_bytes),
-      block_size_(block_size > 0 ? block_size : 1024ULL * 1024) {}
+      block_size_(block_size > 0 ? block_size : 1024ULL * 1024),
+      min_free_bytes_(min_free_bytes) {}
+
+SparseReadCache::~SparseReadCache() {
+  if (lock_fd_ >= 0) {
+    ::close(lock_fd_);
+    lock_fd_ = -1;
+  }
+}
 
 std::string SparseReadCache::make_key(Provider provider,
                                       const std::string &effective_id,
@@ -320,6 +329,20 @@ bool SparseReadCache::parse_meta(const std::string &key, std::string_view raw,
 }
 
 int SparseReadCache::persist_meta_file(const EntryMeta &e, uint64_t tmp_seq) {
+  std::lock_guard<std::mutex> persist_lk(meta_persist_mu_);
+  // Guard against out-of-order concurrent meta persistence: if a newer bitmap
+  // generation was already persisted (or entry was invalidated/evicted), skip
+  // overwriting it with an older snapshot.
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(e.key);
+    if (it == entries_.end()) return 0;
+    auto pgit = persisted_gen_.find(e.key);
+    if (pgit != persisted_gen_.end() && pgit->second >= e.meta_gen) {
+      return 0;
+    }
+  }
+
   std::string payload = serialize_meta(e);
   std::string target = meta_path(e.key);
   std::string tmp = target + ".tmp." + std::to_string(::getpid()) + "." +
@@ -327,6 +350,7 @@ int SparseReadCache::persist_meta_file(const EntryMeta &e, uint64_t tmp_seq) {
   int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0) return -errno;
   int r = write_all_fd(fd, payload.data(), payload.size());
+  if (r == 0 && ::fsync(fd) != 0) r = -errno;
   ::close(fd);
   if (r < 0) {
     ::unlink(tmp.c_str());
@@ -337,7 +361,63 @@ int SparseReadCache::persist_meta_file(const EntryMeta &e, uint64_t tmp_seq) {
     ::unlink(tmp.c_str());
     return err;
   }
+  fsync_dir(dir_);
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto &pg = persisted_gen_[e.key];
+    if (e.meta_gen > pg) pg = e.meta_gen;
+  }
   return 0;
+}
+
+bool SparseReadCache::has_sufficient_free_space(uint64_t needed_bytes) const {
+  if (min_free_bytes_ == 0) return true;
+  struct statvfs sv {};
+  if (::statvfs(dir_.c_str(), &sv) != 0) return true;
+  uint64_t block = sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize;
+  if (block == 0) return true;
+  uint64_t avail = static_cast<uint64_t>(sv.f_bavail) * block;
+  if (avail < min_free_bytes_ || avail - min_free_bytes_ < needed_bytes) {
+    return false;
+  }
+  return true;
+}
+
+bool SparseReadCache::evict_one_lru_victim(const std::string &exclude_key) {
+  std::string victim;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t oldest_ts = UINT64_MAX;
+    for (const auto &[k, e] : entries_) {
+      if (k == exclude_key) continue;
+      if (pinned_.count(k) != 0) continue;
+      if (e.last_access_sec < oldest_ts ||
+          (e.last_access_sec == oldest_ts && (victim.empty() || k < victim))) {
+        oldest_ts = e.last_access_sec;
+        victim = k;
+      }
+    }
+    if (victim.empty()) return false;
+    auto it = entries_.find(victim);
+    if (it != entries_.end()) {
+      if (total_present_bytes_ >= it->second.present_bytes) {
+        total_present_bytes_ -= it->second.present_bytes;
+      } else {
+        total_present_bytes_ = 0;
+      }
+      if (!it->second.item_id.empty()) {
+        auto iit = item_to_keys_.find(it->second.item_id);
+        if (iit != item_to_keys_.end()) {
+          iit->second.erase(victim);
+          if (iit->second.empty()) item_to_keys_.erase(iit);
+        }
+      }
+      entries_.erase(it);
+      persisted_gen_.erase(victim);
+    }
+  }
+  remove_entry_files(victim);
+  return true;
 }
 
 void SparseReadCache::remove_entry_files(const std::string &key) {
@@ -377,6 +457,7 @@ void SparseReadCache::collect_lru_victims_locked(
       }
     }
     entries_.erase(it);
+    persisted_gen_.erase(k);
     victims->push_back(k);
   }
 }
@@ -389,6 +470,32 @@ int SparseReadCache::init() {
     return r;
   }
   ::chmod(dir_.c_str(), 0700);
+
+  // Acquire a cross-process advisory record lock so two separate mount
+  // processes cannot simultaneously mutate the same read-cache directory.
+  if (lock_fd_ < 0) {
+    std::string lock_path = dir_ + "/.ossfs2_read_cache.lock";
+    int lfd =
+        ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lfd >= 0) {
+      struct flock fl {};
+      fl.l_type = F_WRLCK;
+      fl.l_whence = SEEK_SET;
+      fl.l_start = 0;
+      fl.l_len = 0;
+      if (::fcntl(lfd, F_SETLK, &fl) != 0) {
+        int e = errno;
+        ::close(lfd);
+        if (e == EACCES || e == EAGAIN) {
+          LOG_ERROR("cloud drive read cache dir ` is already locked by another process",
+                    dir_);
+          return -EBUSY;
+        }
+      } else {
+        lock_fd_ = lfd;
+      }
+    }
+  }
 
   DIR *dp = ::opendir(dir_.c_str());
   if (!dp) return -errno;
@@ -416,6 +523,7 @@ int SparseReadCache::init() {
   {
     std::lock_guard<std::mutex> lk(mu_);
     entries_.clear();
+    persisted_gen_.clear();
     item_to_keys_.clear();
     pinned_.clear();
     invalidate_gen_.clear();
@@ -610,6 +718,17 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
     }
   };
 
+  // Enforce local disk free-space watermark before allocating sparse blocks,
+  // evicting unpinned LRU entries if space is tight.
+  while (!has_sufficient_free_space(len)) {
+    if (!evict_one_lru_victim(key)) {
+      LOG_WARN("cloud drive read cache dir ` below free-space watermark (` B); skipping cache fill",
+               dir_, min_free_bytes_);
+      unpin();
+      return -ENOSPC;
+    }
+  }
+
   std::string spath = sparse_path(key);
   int fd = ::open(spath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (fd < 0) {
@@ -627,7 +746,20 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
       return err;
     }
   }
-  int wr = pwrite_all_fd(fd, data, len, static_cast<off_t>(aligned_offset));
+  int wr = 0;
+  for (int attempt = 0; attempt < 4; attempt++) {
+    wr = pwrite_all_fd(fd, data, len, static_cast<off_t>(aligned_offset));
+    if (wr == 0) break;
+    if ((wr == -ENOSPC || wr == -EDQUOT) && evict_one_lru_victim(key)) {
+      continue;
+    }
+    break;
+  }
+  // Ensure block payload hits storage BEFORE .meta claims the block is valid,
+  // preventing silent zero-filled reads after a power loss.
+  if (wr == 0 && ::fdatasync(fd) != 0) {
+    wr = -errno;
+  }
   ::close(fd);
   if (wr < 0) {
     unpin();
@@ -681,6 +813,7 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
       }
       e.present_bytes = compute_present_bytes(e);
       e.last_access_sec = static_cast<uint64_t>(std::time(nullptr));
+      e.meta_gen++;
       total_present_bytes_ = total_present_bytes_ - old_present + e.present_bytes;
       meta_snapshot = e;
       tmp_seq = ++seq_;
@@ -716,6 +849,7 @@ void SparseReadCache::invalidate_item(const std::string &item_id) {
           total_present_bytes_ = 0;
         }
         entries_.erase(eit);
+        persisted_gen_.erase(k);
       }
       keys_to_remove.push_back(k);
     }

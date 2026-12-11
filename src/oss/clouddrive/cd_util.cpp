@@ -506,15 +506,31 @@ std::string base64url_encode(const uint8_t *data, size_t len) {
 
 namespace {
 
-bool is_onedrive_reserved_name(std::string_view name) {
-  if (ascii_equals_ignore_case(name, "desktop.ini")) return true;
+bool is_onedrive_reserved_name(std::string_view name, bool is_root_child) {
+  if (ascii_equals_ignore_case(name, "desktop.ini") ||
+      ascii_equals_ignore_case(name, ".lock") ||
+      ascii_equals_ignore_case(name, "CLOCK$")) {
+    return true;
+  }
+  if (is_root_child && ascii_equals_ignore_case(name, "forms")) {
+    return true;
+  }
+  // SharePoint rejects any filename containing "_vti_" (case-insensitive).
+  if (name.size() >= 5) {
+    for (size_t i = 0; i + 5 <= name.size(); i++) {
+      if (ascii_equals_ignore_case(name.substr(i, 5), "_vti_")) {
+        return true;
+      }
+    }
+  }
   size_t dot = name.find('.');
   std::string_view base =
       (dot == std::string_view::npos) ? name : name.substr(0, dot);
   if (ascii_equals_ignore_case(base, "CON") ||
       ascii_equals_ignore_case(base, "PRN") ||
       ascii_equals_ignore_case(base, "AUX") ||
-      ascii_equals_ignore_case(base, "NUL")) {
+      ascii_equals_ignore_case(base, "NUL") ||
+      ascii_equals_ignore_case(base, "CLOCK$")) {
     return true;
   }
   if (base.size() == 4) {
@@ -558,14 +574,22 @@ bool decode_utf8_3byte(std::string_view s, size_t pos, uint32_t *cp) {
 
 }  // namespace
 
-std::string encode_onedrive_name(std::string_view name) {
+std::string encode_onedrive_name(std::string_view name, bool is_root_child) {
   if (name.empty()) return {};
   std::string out;
   out.reserve(name.size() + 8);
-  const bool reserved = is_onedrive_reserved_name(name);
+  const bool reserved = is_onedrive_reserved_name(name, is_root_child);
 
   for (size_t i = 0; i < name.size(); i++) {
     unsigned char c = static_cast<unsigned char>(name[i]);
+    if (c < 0x20) {
+      append_utf8_codepoint(&out, 0x2400u + c);
+      continue;
+    }
+    if (c == 0x7F) {
+      append_utf8_codepoint(&out, 0x2421u);
+      continue;
+    }
     if (i == 0 && reserved) {
       if (c >= 'A' && c <= 'Z') {
         append_utf8_codepoint(&out, 0xFF21u + (c - 'A'));
@@ -573,6 +597,14 @@ std::string encode_onedrive_name(std::string_view name) {
       }
       if (c >= 'a' && c <= 'z') {
         append_utf8_codepoint(&out, 0xFF41u + (c - 'a'));
+        continue;
+      }
+      if (c == '.') {
+        append_utf8_codepoint(&out, 0xFF0Eu);
+        continue;
+      }
+      if (c == '_') {
+        append_utf8_codepoint(&out, 0xFF3Fu);
         continue;
       }
     }
@@ -630,13 +662,28 @@ std::string decode_onedrive_name(std::string_view name) {
   while (i < name.size()) {
     uint32_t cp = 0;
     if (decode_utf8_3byte(name, i, &cp)) {
+      if (cp >= 0x2400u && cp <= 0x241Fu) {
+        out.push_back(static_cast<char>(cp - 0x2400u));
+        i += 3;
+        continue;
+      }
+      if (cp == 0x2421u) {
+        out.push_back(0x7F);
+        i += 3;
+        continue;
+      }
       if (cp == 0x2420u && (i == 0 || i + 3 == name.size())) {
         out.push_back(' ');
         i += 3;
         continue;
       }
-      if (cp == 0xFF0Eu && i + 3 == name.size()) {
+      if (cp == 0xFF0Eu && (i == 0 || i + 3 == name.size())) {
         out.push_back('.');
+        i += 3;
+        continue;
+      }
+      if (cp == 0xFF3Fu && i == 0) {
+        out.push_back('_');
         i += 3;
         continue;
       }
@@ -699,12 +746,270 @@ std::string decode_onedrive_name(std::string_view name) {
       probe.reserve(out.size() - 2);
       probe.push_back(ascii);
       probe.append(out, 3, std::string::npos);
-      if (is_onedrive_reserved_name(probe)) {
+      if (is_onedrive_reserved_name(probe, true)) {
         return probe;
       }
     }
   }
   return out;
+}
+
+std::string encode_gdrive_name(std::string_view name) {
+  std::string out;
+  out.reserve(name.size() + 4);
+  for (unsigned char c : name) {
+    if (c == '/') {
+      append_utf8_codepoint(&out, 0xFF0Fu);  // FULLWIDTH SOLIDUS
+    } else if (c == 0) {
+      append_utf8_codepoint(&out, 0x2400u);
+    } else {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+  return out;
+}
+
+std::string decode_gdrive_name(std::string_view name) {
+  std::string out;
+  out.reserve(name.size());
+  size_t i = 0;
+  while (i < name.size()) {
+    uint32_t cp = 0;
+    if (decode_utf8_3byte(name, i, &cp)) {
+      if (cp == 0xFF0Fu) {
+        out.push_back('/');
+        i += 3;
+        continue;
+      }
+      if (cp == 0x2400u) {
+        out.push_back('\0');
+        i += 3;
+        continue;
+      }
+    }
+    out.push_back(name[i++]);
+  }
+  return out;
+}
+
+std::string encode_baidu_name(std::string_view name) {
+  std::string out;
+  out.reserve(name.size() + 8);
+  for (unsigned char c : name) {
+    if (c < 0x20) {
+      append_utf8_codepoint(&out, 0x2400u + c);
+    } else if (c == 0x7F) {
+      append_utf8_codepoint(&out, 0x2421u);
+    } else {
+      switch (c) {
+        case '"':
+          append_utf8_codepoint(&out, 0xFF02u);
+          break;
+        case '*':
+          append_utf8_codepoint(&out, 0xFF0Au);
+          break;
+        case ':':
+          append_utf8_codepoint(&out, 0xFF1Au);
+          break;
+        case '<':
+          append_utf8_codepoint(&out, 0xFF1Cu);
+          break;
+        case '>':
+          append_utf8_codepoint(&out, 0xFF1Eu);
+          break;
+        case '?':
+          append_utf8_codepoint(&out, 0xFF1Fu);
+          break;
+        case '\\':
+          append_utf8_codepoint(&out, 0xFF3Cu);
+          break;
+        case '|':
+          append_utf8_codepoint(&out, 0xFF5Cu);
+          break;
+        case '/':
+          append_utf8_codepoint(&out, 0xFF0Fu);
+          break;
+        default:
+          out.push_back(static_cast<char>(c));
+          break;
+      }
+    }
+  }
+  return out;
+}
+
+std::string decode_baidu_name(std::string_view name) {
+  std::string out;
+  out.reserve(name.size());
+  size_t i = 0;
+  while (i < name.size()) {
+    uint32_t cp = 0;
+    if (decode_utf8_3byte(name, i, &cp)) {
+      if (cp >= 0x2400u && cp <= 0x241Fu) {
+        out.push_back(static_cast<char>(cp - 0x2400u));
+        i += 3;
+        continue;
+      }
+      if (cp == 0x2421u) {
+        out.push_back(0x7F);
+        i += 3;
+        continue;
+      }
+      char mapped = 0;
+      switch (cp) {
+        case 0xFF02u:
+          mapped = '"';
+          break;
+        case 0xFF0Au:
+          mapped = '*';
+          break;
+        case 0xFF0Fu:
+          mapped = '/';
+          break;
+        case 0xFF1Au:
+          mapped = ':';
+          break;
+        case 0xFF1Cu:
+          mapped = '<';
+          break;
+        case 0xFF1Eu:
+          mapped = '>';
+          break;
+        case 0xFF1Fu:
+          mapped = '?';
+          break;
+        case 0xFF3Cu:
+          mapped = '\\';
+          break;
+        case 0xFF5Cu:
+          mapped = '|';
+          break;
+        default:
+          break;
+      }
+      if (mapped != 0) {
+        out.push_back(mapped);
+        i += 3;
+        continue;
+      }
+    }
+    out.push_back(name[i++]);
+  }
+  return out;
+}
+
+std::string normalize_utf8_nfc_basic(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    unsigned char base = static_cast<unsigned char>(s[i]);
+    if (base < 0x80 && i + 2 < s.size() &&
+        static_cast<uint8_t>(s[i + 1]) == 0xCC) {
+      uint8_t comb = static_cast<uint8_t>(s[i + 2]);
+      uint32_t composed = 0;
+      switch (base) {
+        case 'A':
+          if (comb == 0x80) composed = 0xC0;
+          else if (comb == 0x81) composed = 0xC1;
+          else if (comb == 0x82) composed = 0xC2;
+          else if (comb == 0x83) composed = 0xC3;
+          else if (comb == 0x88) composed = 0xC4;
+          else if (comb == 0x8A) composed = 0xC5;
+          break;
+        case 'a':
+          if (comb == 0x80) composed = 0xE0;
+          else if (comb == 0x81) composed = 0xE1;
+          else if (comb == 0x82) composed = 0xE2;
+          else if (comb == 0x83) composed = 0xE3;
+          else if (comb == 0x88) composed = 0xE4;
+          else if (comb == 0x8A) composed = 0xE5;
+          break;
+        case 'C':
+          if (comb == 0xA7) composed = 0xC7;
+          break;
+        case 'c':
+          if (comb == 0xA7) composed = 0xE7;
+          break;
+        case 'E':
+          if (comb == 0x80) composed = 0xC8;
+          else if (comb == 0x81) composed = 0xC9;
+          else if (comb == 0x82) composed = 0xCA;
+          else if (comb == 0x88) composed = 0xCB;
+          break;
+        case 'e':
+          if (comb == 0x80) composed = 0xE8;
+          else if (comb == 0x81) composed = 0xE9;
+          else if (comb == 0x82) composed = 0xEA;
+          else if (comb == 0x88) composed = 0xEB;
+          break;
+        case 'I':
+          if (comb == 0x80) composed = 0xCC;
+          else if (comb == 0x81) composed = 0xCD;
+          else if (comb == 0x82) composed = 0xCE;
+          else if (comb == 0x88) composed = 0xCF;
+          break;
+        case 'i':
+          if (comb == 0x80) composed = 0xEC;
+          else if (comb == 0x81) composed = 0xED;
+          else if (comb == 0x82) composed = 0xEE;
+          else if (comb == 0x88) composed = 0xEF;
+          break;
+        case 'N':
+          if (comb == 0x83) composed = 0xD1;
+          break;
+        case 'n':
+          if (comb == 0x83) composed = 0xF1;
+          break;
+        case 'O':
+          if (comb == 0x80) composed = 0xD2;
+          else if (comb == 0x81) composed = 0xD3;
+          else if (comb == 0x82) composed = 0xD4;
+          else if (comb == 0x83) composed = 0xD5;
+          else if (comb == 0x88) composed = 0xD6;
+          break;
+        case 'o':
+          if (comb == 0x80) composed = 0xF2;
+          else if (comb == 0x81) composed = 0xF3;
+          else if (comb == 0x82) composed = 0xF4;
+          else if (comb == 0x83) composed = 0xF5;
+          else if (comb == 0x88) composed = 0xF6;
+          break;
+        case 'U':
+          if (comb == 0x80) composed = 0xD9;
+          else if (comb == 0x81) composed = 0xDA;
+          else if (comb == 0x82) composed = 0xDB;
+          else if (comb == 0x88) composed = 0xDC;
+          break;
+        case 'u':
+          if (comb == 0x80) composed = 0xF9;
+          else if (comb == 0x81) composed = 0xFA;
+          else if (comb == 0x82) composed = 0xFB;
+          else if (comb == 0x88) composed = 0xFC;
+          break;
+        case 'Y':
+          if (comb == 0x81) composed = 0xDD;
+          break;
+        case 'y':
+          if (comb == 0x81) composed = 0xFD;
+          else if (comb == 0x88) composed = 0xFF;
+          break;
+        default:
+          break;
+      }
+      if (composed != 0) {
+        append_utf8_codepoint(&out, composed);
+        i += 3;
+        continue;
+      }
+    }
+    out.push_back(s[i++]);
+  }
+  return out;
+}
+
+bool utf8_names_equivalent_nfc(std::string_view a, std::string_view b) {
+  if (a == b) return true;
+  return normalize_utf8_nfc_basic(a) == normalize_utf8_nfc_basic(b);
 }
 
 size_t utf16_code_unit_length(std::string_view utf8) {

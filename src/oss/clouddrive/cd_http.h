@@ -50,6 +50,28 @@ const char *http_method_name(HttpMethod m);
 // thread; falls back to a plain OS sleep otherwise.
 void sleep_us(uint64_t us);
 
+// Cooperative cancellation token shared between caller (e.g. UploadJournal /
+// CloudDriveStore) and in-flight HTTP requests / retry backoffs.
+struct CancelToken {
+  std::atomic<bool> cancelled{false};
+  void cancel() {
+    cancelled.store(true, std::memory_order_release);
+  }
+  bool is_cancelled() const {
+    return cancelled.load(std::memory_order_acquire);
+  }
+};
+using CancelTokenPtr = std::shared_ptr<CancelToken>;
+
+// Sleeps for up to us microseconds in short slices while polling cancel.
+// Returns true if the full duration elapsed, or false if cancelled early.
+bool sleep_us_cancelable(uint64_t us, const CancelTokenPtr &cancel);
+
+// Best-effort fsync on a directory (or parent directory of a file path) so
+// atomic renames survive power loss.
+void fsync_dir(const std::string &dir);
+void fsync_parent_dir(const std::string &path);
+
 // Random-access request body. Implementations must be safe to read more
 // than once because a request may be retried.
 class UploadSource {
@@ -181,6 +203,12 @@ struct HttpRequest {
   // Optional per-request timeout override in microseconds (0 inherits the
   // transport default timeout).
   uint64_t timeout_us = 0;
+  // Optional low-speed stall abort thresholds (bytes/sec and seconds).
+  // When 0, large/streaming transfers inherit PhotonTransportOptions defaults.
+  uint64_t low_speed_limit_bps = 0;
+  uint64_t low_speed_time_sec = 0;
+  // Optional cooperative cancellation token checked during connect/I/O/backoff.
+  CancelTokenPtr cancel_token;
 
   // Successful (2xx) bodies are streamed here when set; otherwise they are
   // buffered in HttpResponse::body.
@@ -242,6 +270,11 @@ class SharedEndpointResolver;
 
 struct PhotonTransportOptions {
   uint64_t timeout_us = 60ULL * 1000 * 1000;
+  // Stall detection thresholds applied to large/streaming transfers (>= 1 MiB
+  // upload bodies or ResponseSink downloads) when HttpRequest::timeout_us == 0,
+  // so healthy long transfers are not killed by a fixed 60s wall-clock ceiling.
+  uint64_t low_speed_limit_bps = 1024;
+  uint64_t low_speed_time_sec = 60;
   uint64_t connection_idle_expiration_us = 0;
   std::string user_agent;
   std::string proxy;
@@ -280,11 +313,14 @@ class EndpointSelector {
   void clear();
 
  private:
+  static constexpr size_t kMaxEntries = 1024;
   struct Stats {
     double ewma_rtt_us = 0.0;
     uint64_t samples = 0;
     uint64_t fail_until_us = 0;
+    uint64_t last_used_us = 0;
   };
+  void prune_if_needed();
   uint64_t fail_cooldown_us_;
   uint64_t pick_count_ = 0;
   std::unordered_map<std::string, Stats> stats_;

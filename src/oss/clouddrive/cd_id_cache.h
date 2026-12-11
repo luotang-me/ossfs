@@ -18,10 +18,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "cd_util.h"
@@ -96,8 +98,14 @@ class IdPathCache {
   // Applies a single incremental remote change event using the item-ID reverse
   // index, updating/invalidating affected cached paths and complete-dir
   // snapshots. Appends affected mount paths to *invalidated_paths when non-null.
-  void apply_remote_change(const DriveChange &ch, bool provider_allows_dups,
-                           std::vector<std::string> *invalidated_paths = nullptr);
+  // When is_protected_path returns true for a path (e.g. dirty/uploading in
+  // UploadJournal), that path's local RYOW entry is preserved and not
+  // invalidated by stale remote change events.
+  void apply_remote_change(
+      const DriveChange &ch, bool provider_allows_dups,
+      std::vector<std::string> *invalidated_paths = nullptr,
+      const std::function<bool(const std::string &)> &is_protected_path =
+          nullptr);
 
   // Clears all cached entries except "/" (used on delta resyncRequired reset).
   void clear_keeping_root();
@@ -154,6 +162,9 @@ class IdPathCache {
   std::map<std::string, Entry> map_;
   // Reverse index: immutable remote item ID -> cached normalized path.
   std::unordered_map<std::string, std::string> id_to_path_;
+  // Reverse index: shortcut target ID -> cached normalized shortcut paths.
+  std::unordered_map<std::string, std::unordered_set<std::string>>
+      shortcut_target_to_paths_;
   // Directories whose full direct-child set is cached in map_ until the stored
   // steady_clock deadline (bounded by file_ttl_us_).
   std::unordered_map<std::string, uint64_t> complete_dirs_;

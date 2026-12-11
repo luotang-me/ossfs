@@ -69,8 +69,11 @@ constexpr uint64_t kBaiduSliceStep = 1ULL * 1024 * 1024;
 constexpr uint64_t kBaiduSliceVip = 16ULL * 1024 * 1024;
 constexpr uint64_t kBaiduSliceSvip = 32ULL * 1024 * 1024;
 constexpr uint64_t kBaiduRawDlinkTtlUs = 4ULL * 3600 * 1000000ULL;
-constexpr uint64_t kLocateUploadTtlUs = 5ULL * 60 * 1000 * 1000;
-constexpr uint64_t kLocateUploadFailTtlUs = 60ULL * 1000 * 1000;
+constexpr uint64_t kVipSuccessTtlUs = 30ULL * 60 * 1000000ULL;
+constexpr uint64_t kVipFailTtlUs = 60ULL * 1000000ULL;
+constexpr uint64_t kBaiduMaxFileFree = 4ULL * 1024 * 1024 * 1024;
+constexpr uint64_t kBaiduMaxFileVip = 10ULL * 1024 * 1024 * 1024;
+constexpr uint64_t kBaiduMaxFileSvip = 20ULL * 1024 * 1024 * 1024;
 constexpr int kMaxBaiduFastListPages = 200;
 constexpr size_t kMaxBaiduFastListItems = 40000;
 
@@ -355,29 +358,42 @@ int baidu_errno_to_posix(int64_t err) {
   switch (err) {
     case 0:
       return 0;
+    case -10:
+      return -ENOSPC;
     case -6:
     case -7:
-    case -10:
     case 110:
     case 111:
+    case 20013:
+    case 20016:
     case 20020:
+    case 31024:
     case 31045:
     case 31064:
     case 31326:
+    case 31360:
     case 31362:
+    case 42213:
       return -EACCES;
     case -8:
     case 31061:
       return -EEXIST;
+    case -3:
     case -9:
     case 31066:
+    case 31190:
       return -ENOENT;
+    case 31365:
+      return -EFBIG;
     case 2:
     case 31062:
     case 31299:
+    case 31364:
       return -EINVAL;
     case 12:
       return -EBUSY;
+    case 6:
+    case 20012:
     case 31034:
     case 31296:
       return -EAGAIN;
@@ -402,11 +418,12 @@ bool extract_baidu_error(const JsonNode &doc, int64_t *code, std::string *msg) {
 }
 
 bool is_baidu_uploadid_expired_error(int64_t code, std::string_view msg) {
-  if (code == 31299) return true;
+  if (code == 31299 || code == 31363) return true;
   if (msg.empty()) return false;
   std::string lower(msg);
   std::transform(lower.begin(), lower.end(), lower.begin(),
                  [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (lower.find("block miss") != std::string::npos) return true;
   if (lower.find("uploadid") == std::string::npos) return false;
   return lower.find("invalid") != std::string::npos ||
          lower.find("expired") != std::string::npos ||
@@ -431,10 +448,14 @@ class BaiduDriveApi : public CloudApiBase {
   BaiduDriveApi(const CloudDriveConfig &cfg,
                 std::shared_ptr<OAuthTokenManager> tokens,
                 std::unique_ptr<IHttpTransport> transport,
-                std::shared_ptr<DownloadUrlCache> download_urls)
+                std::shared_ptr<DownloadUrlCache> download_urls,
+                std::shared_ptr<CloudProviderShared> provider_shared = nullptr)
       : CloudApiBase(cfg, std::move(tokens), std::move(transport)),
         dlink_cache_(download_urls ? std::move(download_urls)
-                                   : std::make_shared<DownloadUrlCache>()) {}
+                                   : std::make_shared<DownloadUrlCache>()),
+        provider_shared_(provider_shared
+                             ? std::move(provider_shared)
+                             : std::make_shared<CloudProviderShared>()) {}
 
   Provider provider() const override {
     return Provider::kBaidu;
@@ -513,18 +534,23 @@ class BaiduDriveApi : public CloudApiBase {
   std::string pcs_superfile_url(std::string_view upload_base) const {
     return std::string(upload_base) + "/rest/2.0/pcs/superfile2?method=upload";
   }
+  void probe_vip_tier(int64_t *vip_type_out, uint64_t *tier_max_slice_out);
   uint64_t effective_slice_size(uint64_t total);
   int run_filemanager(std::string_view opera, const std::string &filelist,
                       bool prefer_async, bool ignore_enoent,
                       const std::string &extra_params = {});
   int poll_async_task(const std::string &taskid, bool ignore_enoent);
-  std::string resolve_upload_base(const std::string &full_path,
-                                  const std::string &uploadid);
-  std::string failover_upload_base(const std::string &failed_base);
+  std::vector<std::string> resolve_upload_candidates(
+      const std::string &full_path, const std::string &uploadid,
+      const CancelTokenPtr &cancel = nullptr);
   static std::string raw_dlink_key(const std::string &id) {
     return "raw:" + id;
   }
-  void erase_cached_links(const std::string &id) {
+  void erase_cached_links(const std::string &id, bool is_dir = false) {
+    if (is_dir && !id.empty()) {
+      dlink_cache_->erase_prefix(id);
+      return;
+    }
     dlink_cache_->erase(id);
     dlink_cache_->erase(raw_dlink_key(id));
   }
@@ -541,11 +567,7 @@ class BaiduDriveApi : public CloudApiBase {
                      uint64_t size, ResponseSink *sink, int *status);
 
   std::shared_ptr<DownloadUrlCache> dlink_cache_;
-  std::vector<std::string> cached_upload_bases_;
-  size_t upload_base_idx_ = 0;
-  uint64_t upload_base_expire_at_us_ = 0;
-  uint64_t detected_slice_size_ = 0;
-  bool vip_probed_ = false;
+  std::shared_ptr<CloudProviderShared> provider_shared_;
 };
 
 void BaiduDriveApi::apply_auth(HttpRequest &req,
@@ -559,7 +581,8 @@ bool BaiduDriveApi::is_auth_error(const HttpResponse &resp) const {
   int64_t code = 0;
   std::string msg;
   if (extract_baidu_error(doc, &code, &msg)) {
-    return code == -6 || code == 110 || code == 111 || code == 31045;
+    return code == -6 || code == 110 || code == 111 || code == 20016 ||
+           code == 31045;
   }
   return false;
 }
@@ -570,7 +593,7 @@ bool BaiduDriveApi::is_rate_limited(const HttpResponse &resp) const {
   int64_t code = 0;
   std::string msg;
   if (extract_baidu_error(doc, &code, &msg)) {
-    return code == 31034;
+    return code == 6 || code == 20012 || code == 31034;
   }
   return false;
 }
@@ -1019,7 +1042,8 @@ int BaiduDriveApi::prefetch_download_urls(const std::vector<DriveItem> &items) {
             }
             if (er == 0 &&
                 (resp.status == 301 || resp.status == 302 ||
-                 resp.status == 303 || resp.status == 307)) {
+                 resp.status == 303 || resp.status == 307 ||
+                 resp.status == 308)) {
               std::string loc(resp.header("Location"));
               if (!loc.empty()) {
                 dlink_cache_->put(it.id, it.version, std::move(loc));
@@ -1027,6 +1051,13 @@ int BaiduDriveApi::prefetch_download_urls(const std::vector<DriveItem> &items) {
                 ok_cnt++;
                 continue;
               }
+            }
+            if (er == 0 &&
+                (resp.status == 401 || resp.status == 403 ||
+                 resp.status == 410 ||
+                 resp.body.find("31360") != std::string::npos ||
+                 resp.body.find("31362") != std::string::npos)) {
+              dlink_cache_->erase(raw_dlink_key(it.id));
             }
             SCOPED_LOCK(idx_mu);
             fail_cnt++;
@@ -1125,7 +1156,7 @@ int BaiduDriveApi::resolve_download_url(const DriveItem &item,
   int r = execute(req, resp);
   if (r < 0) return r;
   if (resp.status == 301 || resp.status == 302 || resp.status == 303 ||
-      resp.status == 307) {
+      resp.status == 307 || resp.status == 308) {
     *cdn_url = std::string(resp.header("Location"));
     if (cdn_url->empty()) return -EPROTO;
     dlink_cache_->put(item.id, item.version, *cdn_url);
@@ -1164,14 +1195,20 @@ ssize_t BaiduDriveApi::download(const DriveItem &item, uint64_t offset,
   if (hit.first) return hit.second;
 
   // Single-flight coalescing across concurrent readers on the same cold file
-  // so filemetas + dlink 302 only executes once instead of stampeding.
+  // so filemetas + dlink 302 only executes once instead of stampeding (covers
+  // multi-second 31034 backoffs up to 30s).
   bool owns_resolve = false;
-  for (int wait = 0; wait < 250; wait++) {
+  uint64_t waited_us = 0;
+  constexpr uint64_t kMaxSingleFlightWaitUs = 30ULL * 1000 * 1000;
+  while (waited_us < kMaxSingleFlightWaitUs) {
     if (dlink_cache_->try_begin_resolve(item.id)) {
       owns_resolve = true;
       break;
     }
-    sleep_us(20 * 1000);
+    uint64_t step_us = (waited_us < 2ULL * 1000 * 1000) ? (20ULL * 1000)
+                                                       : (50ULL * 1000);
+    sleep_us(step_us);
+    waited_us += step_us;
     hit = try_cached();
     if (hit.first) return hit.second;
   }
@@ -1284,17 +1321,15 @@ int BaiduDriveApi::upload_replace(const DriveItem &item, UploadSource *src,
   return upload_path(item.id, src, out, state);
 }
 
-std::string BaiduDriveApi::resolve_upload_base(const std::string &full_path,
-                                               const std::string &uploadid) {
+std::vector<std::string> BaiduDriveApi::resolve_upload_candidates(
+    const std::string &full_path, const std::string &uploadid,
+    const CancelTokenPtr &cancel) {
+  std::vector<std::string> candidates;
   if (!cfg_.use_dynamic_upload_api) {
-    return cfg_.upload_base_url;
-  }
-  uint64_t now = steady_now_us();
-  if (!cached_upload_bases_.empty() && upload_base_expire_at_us_ > now) {
-    return cached_upload_bases_[upload_base_idx_ % cached_upload_bases_.size()];
+    candidates.push_back(cfg_.upload_base_url);
+    return candidates;
   }
 
-  std::vector<std::string> candidates;
   auto add_candidate = [&](std::string s) {
     while (!s.empty() && s.back() == '/') s.pop_back();
     if (s.empty()) return;
@@ -1315,6 +1350,7 @@ std::string BaiduDriveApi::resolve_upload_base(const std::string &full_path,
             url_encode(uploadid) + "&path=" + url_encode(full_path) +
             "&upload_version=2.0";
   req.accept_gzip = true;
+  req.cancel_token = cancel;
   HttpResponse resp;
   int r = execute(req, resp, false);
   if (r == 0 && resp.ok()) {
@@ -1347,62 +1383,116 @@ std::string BaiduDriveApi::resolve_upload_base(const std::string &full_path,
   bool had_located = !candidates.empty();
   add_candidate(cfg_.upload_base_url);
   if (candidates.empty()) candidates.push_back(cfg_.upload_base_url);
-
-  cached_upload_bases_ = std::move(candidates);
-  upload_base_idx_ = 0;
-  upload_base_expire_at_us_ =
-      now + (had_located ? kLocateUploadTtlUs : kLocateUploadFailTtlUs);
   if (had_located) {
-    LOG_INFO("baidu locateupload selected upload server ` (` candidates)",
-             cached_upload_bases_[0], cached_upload_bases_.size());
+    LOG_INFO("baidu locateupload selected upload server ` (` candidates) for uploadid",
+             candidates[0], candidates.size());
   }
-  return cached_upload_bases_[0];
+  return candidates;
 }
 
-std::string BaiduDriveApi::failover_upload_base(
-    const std::string &failed_base) {
-  if (cached_upload_bases_.empty()) return cfg_.upload_base_url;
-  if (cached_upload_bases_[upload_base_idx_ % cached_upload_bases_.size()] ==
-      failed_base) {
-    upload_base_idx_++;
+void BaiduDriveApi::probe_vip_tier(int64_t *vip_type_out,
+                                   uint64_t *tier_max_slice_out) {
+  uint64_t now = steady_now_us();
+  bool should_probe = false;
+  for (int wait = 0; wait < 50; wait++) {
+    {
+      std::lock_guard<std::mutex> lk(provider_shared_->bd_mu);
+      if (provider_shared_->bd_vip_expire_at_us > now) {
+        if (vip_type_out) *vip_type_out = provider_shared_->bd_vip_type;
+        if (tier_max_slice_out) {
+          *tier_max_slice_out = provider_shared_->bd_detected_slice_size > 0
+                                    ? provider_shared_->bd_detected_slice_size
+                                    : kBaiduSliceNormal;
+        }
+        return;
+      }
+      if (!provider_shared_->bd_vip_probing) {
+        provider_shared_->bd_vip_probing = true;
+        should_probe = true;
+        break;
+      }
+    }
+    sleep_us(20 * 1000);
+    now = steady_now_us();
   }
-  if (upload_base_idx_ >= cached_upload_bases_.size()) {
-    upload_base_expire_at_us_ = 0;
-    return cfg_.upload_base_url;
+  if (!should_probe) {
+    std::lock_guard<std::mutex> lk(provider_shared_->bd_mu);
+    if (vip_type_out) *vip_type_out = provider_shared_->bd_vip_type;
+    if (tier_max_slice_out) {
+      *tier_max_slice_out = provider_shared_->bd_detected_slice_size > 0
+                                ? provider_shared_->bd_detected_slice_size
+                                : kBaiduSliceNormal;
+    }
+    return;
   }
-  return cached_upload_bases_[upload_base_idx_];
+
+  int64_t probed_vip = -1;
+  uint64_t probed_slice = kBaiduSliceNormal;
+  HttpRequest req;
+  req.url = xpan_nas_url("uinfo") + "&vip_version=v2";
+  JsonNode doc;
+  int r = call_json(req, &doc);
+  if (r == 0 && doc) {
+    probed_vip = json_int(doc["vip_type"], 0);
+    if (probed_vip >= 2) {
+      probed_slice = kBaiduSliceSvip;
+    } else if (probed_vip == 1) {
+      probed_slice = kBaiduSliceVip;
+    } else {
+      probed_slice = kBaiduSliceNormal;
+    }
+    LOG_INFO("baidu uinfo vip_type=`, tier max slice ` MiB", probed_vip,
+             probed_slice / (1024 * 1024));
+  }
+
+  uint64_t done_now = steady_now_us();
+  {
+    std::lock_guard<std::mutex> lk(provider_shared_->bd_mu);
+    provider_shared_->bd_vip_probing = false;
+    provider_shared_->bd_vip_type = probed_vip;
+    provider_shared_->bd_detected_slice_size = probed_slice;
+    provider_shared_->bd_vip_expire_at_us =
+        done_now + (probed_vip >= 0 ? kVipSuccessTtlUs : kVipFailTtlUs);
+  }
+  if (vip_type_out) *vip_type_out = probed_vip;
+  if (tier_max_slice_out) *tier_max_slice_out = probed_slice;
 }
 
 uint64_t BaiduDriveApi::effective_slice_size(uint64_t total) {
+  auto warn_file_limit = [&](int64_t vip_type) {
+    if (vip_type < 0) return;
+    uint64_t cap = (vip_type >= 2)
+                       ? kBaiduMaxFileSvip
+                       : (vip_type == 1 ? kBaiduMaxFileVip : kBaiduMaxFileFree);
+    if (total > cap) {
+      LOG_WARN("baidu upload size ` bytes exceeds typical vip_type=` single-file cap (` GiB)",
+               total, vip_type, cap / (1024ULL * 1024 * 1024));
+    }
+  };
+
   if (cfg_.upload_chunk_size_explicit ||
       cfg_.upload_chunk_size != kBaiduSliceNormal) {
-    return cfg_.upload_chunk_size;
+    uint64_t sz = cfg_.upload_chunk_size;
+    if (sz > kBaiduSliceNormal) {
+      int64_t vip_type = -1;
+      uint64_t tier_max = kBaiduSliceNormal;
+      probe_vip_tier(&vip_type, &tier_max);
+      warn_file_limit(vip_type);
+      if (vip_type >= 0 && sz > tier_max) {
+        LOG_WARN("baidu clamping configured upload_chunk_size (` MiB) to vip_type=` tier max (` MiB)",
+                 sz / (1024 * 1024), vip_type, tier_max / (1024 * 1024));
+        sz = tier_max;
+      }
+    }
+    return sz;
   }
   if (total <= kBaiduSliceNormal) {
     return kBaiduSliceNormal;
   }
-  if (!vip_probed_) {
-    vip_probed_ = true;
-    detected_slice_size_ = kBaiduSliceNormal;
-    HttpRequest req;
-    req.url = xpan_nas_url("uinfo");
-    JsonNode doc;
-    int r = call_json(req, &doc);
-    if (r == 0 && doc) {
-      int64_t vip_type = json_int(doc["vip_type"], 0);
-      if (vip_type >= 2) {
-        detected_slice_size_ = kBaiduSliceSvip;
-      } else if (vip_type == 1) {
-        detected_slice_size_ = kBaiduSliceVip;
-      } else {
-        detected_slice_size_ = kBaiduSliceNormal;
-      }
-      LOG_INFO("baidu uinfo vip_type=`, tier max slice ` MiB", vip_type,
-               detected_slice_size_ / (1024 * 1024));
-    }
-  }
-  uint64_t max_slice =
-      detected_slice_size_ > 0 ? detected_slice_size_ : kBaiduSliceNormal;
+  int64_t vip_type = -1;
+  uint64_t max_slice = kBaiduSliceNormal;
+  probe_vip_tier(&vip_type, &max_slice);
+  warn_file_limit(vip_type);
   if (!cfg_.low_bandwidth_upload_mode) {
     return max_slice;
   }
@@ -1418,6 +1508,8 @@ uint64_t BaiduDriveApi::effective_slice_size(uint64_t total) {
 int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
                                DriveItem *out, UploadSessionState *state) {
   erase_cached_links(full_path);
+  const CancelTokenPtr cancel = state ? state->cancel_token : nullptr;
+  if (cancel && cancel->is_cancelled()) return -ECANCELED;
 
   const uint64_t total = src->size();
   const uint64_t slice_size = effective_slice_size(total);
@@ -1443,76 +1535,130 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
 
   auto upload_slices = [&](const std::string &uploadid,
                            const std::vector<uint64_t> &parts,
+                           const std::string &pinned_base,
+                           bool has_committed_parts,
                            bool *uploadid_expired_out) -> int {
     if (uploadid_expired_out) *uploadid_expired_out = false;
     if (parts.empty()) return 0;
-    std::string initial_base = resolve_upload_base(full_path, uploadid);
+
+    // Enforce strict per-uploadid PCS host affinity (OpenList #1609/#1455):
+    // - Never cache locateupload across distinct uploadids.
+    // - On resume with persisted upload_base, stay on that exact server.
+    // - Failover across locateupload candidates is ONLY allowed before the
+    //   first slice is committed; once any slice lands on a PCS server, all
+    //   remaining slices for this uploadid stay pinned to that server.
+    std::vector<std::string> candidates;
+    if (!pinned_base.empty() &&
+        is_allowed_baidu_upload_url(pinned_base, cfg_.upload_base_url)) {
+      candidates.push_back(pinned_base);
+    } else {
+      candidates = resolve_upload_candidates(full_path, uploadid, cancel);
+    }
+    if (candidates.empty()) candidates.push_back(cfg_.upload_base_url);
+
+    size_t active_idx = 0;
+    bool host_locked = has_committed_parts || candidates.size() <= 1;
+    photon::mutex host_mu;
 
     auto upload_one = [&](uint64_t partseq, bool *part_expired) -> int {
       if (part_expired) *part_expired = false;
+      if (cancel && cancel->is_cancelled()) return -ECANCELED;
       uint64_t off = partseq * slice_size;
       uint64_t len = std::min<uint64_t>(slice_size, total - off);
-      std::string active_base =
-          (!cached_upload_bases_.empty() &&
-           upload_base_idx_ < cached_upload_bases_.size())
-              ? cached_upload_bases_[upload_base_idx_]
-              : initial_base;
 
-      for (int host_try = 0; host_try < 2; host_try++) {
-        std::string boundary = "----ossfs2baidu" + std::to_string(partseq) +
-                               "x" + std::to_string(steady_now_us());
-        std::string prefix =
-            "--" + boundary +
-            "\r\nContent-Disposition: form-data; name=\"file\"; "
-            "filename=\"slice\"\r\nContent-Type: application/octet-stream\r\n\r\n";
-        std::string suffix = "\r\n--" + boundary + "--\r\n";
-
-        MultipartSliceSource multi(std::move(prefix), src, off, len,
-                                   std::move(suffix));
-        HttpRequest up_req;
-        up_req.method = HttpMethod::kPost;
-        up_req.url = pcs_superfile_url(active_base) + "&type=tmpfile&path=" +
-                     url_encode(full_path) + "&uploadid=" +
-                     url_encode(uploadid) + "&partseq=" +
-                     std::to_string(partseq);
-        up_req.add_header("Content-Type",
-                          "multipart/form-data; boundary=" + boundary);
-        up_req.body_source = &multi;
-        up_req.body_offset = 0;
-        up_req.body_size = multi.size();
-        if (cfg_.upload_slice_timeout_sec > 0) {
-          up_req.timeout_us = cfg_.upload_slice_timeout_sec * 1000000ULL;
+      for (int md5_try = 0; md5_try < 3; md5_try++) {
+        size_t my_idx = 0;
+        {
+          SCOPED_LOCK(host_mu);
+          my_idx = active_idx;
         }
+        bool retry_md5 = false;
+        while (true) {
+          if (cancel && cancel->is_cancelled()) return -ECANCELED;
+          const std::string &active_base = candidates[my_idx];
+          std::string boundary = "----ossfs2baidu" + std::to_string(partseq) +
+                                 "x" + std::to_string(steady_now_us());
+          std::string prefix =
+              "--" + boundary +
+              "\r\nContent-Disposition: form-data; name=\"file\"; "
+              "filename=\"slice\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+          std::string suffix = "\r\n--" + boundary + "--\r\n";
 
-        JsonNode up_doc;
-        bool expired = false;
-        int r = call_json(up_req, &up_doc, &expired);
-        if (r < 0) {
-          if (expired) {
-            if (part_expired) *part_expired = true;
-            return r;
+          MultipartSliceSource multi(std::move(prefix), src, off, len,
+                                     std::move(suffix));
+          HttpRequest up_req;
+          up_req.method = HttpMethod::kPost;
+          up_req.url = pcs_superfile_url(active_base) + "&type=tmpfile&path=" +
+                       url_encode(full_path) + "&uploadid=" +
+                       url_encode(uploadid) + "&partseq=" +
+                       std::to_string(partseq);
+          up_req.add_header("Content-Type",
+                            "multipart/form-data; boundary=" + boundary);
+          up_req.body_source = &multi;
+          up_req.body_offset = 0;
+          up_req.body_size = multi.size();
+          up_req.cancel_token = cancel;
+          if (cfg_.upload_slice_timeout_sec > 0) {
+            up_req.timeout_us = cfg_.upload_slice_timeout_sec * 1000000ULL;
           }
-          if (host_try == 0 && active_base != cfg_.upload_base_url &&
-              r != -EACCES && r != -EINVAL && r != -ENOENT) {
-            std::string next_base = failover_upload_base(active_base);
-            if (!next_base.empty() && next_base != active_base) {
-              LOG_WARN("baidu superfile2 failed on ` (err=`), failing over to `",
-                       active_base, r, next_base);
-              active_base = std::move(next_base);
+
+          JsonNode up_doc;
+          bool expired = false;
+          int r = call_json(up_req, &up_doc, &expired);
+          if (r < 0) {
+            if (r == -ECANCELED) return -ECANCELED;
+            if (expired) {
+              if (part_expired) *part_expired = true;
+              return r;
+            }
+            bool can_failover = false;
+            size_t next_idx = my_idx;
+            {
+              SCOPED_LOCK(host_mu);
+              if (!host_locked && r != -EACCES && r != -EINVAL &&
+                  r != -ENOENT) {
+                if (active_idx == my_idx &&
+                    active_idx + 1 < candidates.size()) {
+                  active_idx++;
+                }
+                if (active_idx != my_idx) {
+                  next_idx = active_idx;
+                  can_failover = true;
+                }
+              }
+            }
+            if (can_failover) {
+              LOG_WARN("baidu superfile2 failed before commit on ` (err=`), switching uploadid to `",
+                       active_base, r, candidates[next_idx]);
+              my_idx = next_idx;
               continue;
             }
+            return r;
           }
-          return r;
-        }
 
-        std::string got_md5 = json_str(up_doc["md5"]);
-        if (!got_md5.empty() && got_md5 != block_md5s[partseq]) {
-          LOG_ERROR("baidu slice ` md5 mismatch: expected `, got `", partseq,
-                    block_md5s[partseq], got_md5);
-          return -EIO;
+          std::string got_md5 = json_str(up_doc["md5"]);
+          if (!got_md5.empty() &&
+              !ascii_equals_ignore_case(got_md5, block_md5s[partseq])) {
+            LOG_WARN("baidu slice ` md5 mismatch (try `/3): expected `, got `",
+                     partseq, md5_try + 1, block_md5s[partseq], got_md5);
+            retry_md5 = true;
+            break;
+          }
+
+          {
+            SCOPED_LOCK(host_mu);
+            host_locked = true;
+            active_idx = my_idx;
+            if (state && state->upload_base != candidates[my_idx]) {
+              state->upload_base = candidates[my_idx];
+            }
+          }
+          return 0;
         }
-        return 0;
+        if (!retry_md5) return -EIO;
       }
+      LOG_ERROR("baidu slice ` md5 mismatch persisted after 3 attempts",
+                partseq);
       return -EIO;
     };
 
@@ -1530,22 +1676,40 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
       state->emit_checkpoint();
     };
 
-    if (parts.size() <= 1 || max_workers <= 1 || !photon::CURRENT) {
-      for (uint64_t partseq : parts) {
+    // If multiple workers and multiple locateupload candidates exist before
+    // any slice is committed, upload parts[0] first so host affinity is locked
+    // cleanly before fanning out parallel workers (prevents splitting slices
+    // across two PCS servers).
+    size_t start_pos = 0;
+    if (!host_locked && parts.size() > 1 && max_workers > 1 &&
+        photon::CURRENT != nullptr) {
+      bool expired = false;
+      int r = upload_one(parts[0], &expired);
+      if (r < 0) {
+        if (expired && uploadid_expired_out) *uploadid_expired_out = true;
+        return r;
+      }
+      record_part(parts[0]);
+      start_pos = 1;
+    }
+
+    if (parts.size() - start_pos <= 1 || max_workers <= 1 || !photon::CURRENT) {
+      for (size_t i = start_pos; i < parts.size(); i++) {
         bool expired = false;
-        int r = upload_one(partseq, &expired);
+        int r = upload_one(parts[i], &expired);
         if (r < 0) {
           if (expired && uploadid_expired_out) *uploadid_expired_out = true;
           return r;
         }
-        record_part(partseq);
+        record_part(parts[i]);
       }
       return 0;
     }
 
     // Parallel slice upload across Photon coroutines on the current vCPU.
-    const size_t workers = std::min<size_t>(max_workers, parts.size());
-    size_t next_idx = 0;
+    const size_t workers =
+        std::min<size_t>(max_workers, parts.size() - start_pos);
+    size_t next_idx = start_pos;
     int first_err = 0;
     bool any_expired = false;
     photon::mutex state_mu;
@@ -1557,7 +1721,13 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
           uint64_t partseq = 0;
           {
             SCOPED_LOCK(state_mu);
-            if (first_err < 0 || next_idx >= parts.size()) break;
+            if (first_err < 0 || next_idx >= parts.size() ||
+                (cancel && cancel->is_cancelled())) {
+              if (first_err == 0 && cancel && cancel->is_cancelled()) {
+                first_err = -ECANCELED;
+              }
+              break;
+            }
             partseq = parts[next_idx++];
           }
           bool expired = false;
@@ -1584,6 +1754,7 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
     cr_req.method = HttpMethod::kPost;
     cr_req.url = xpan_file_url("create");
     cr_req.add_header("Content-Type", "application/x-www-form-urlencoded");
+    cr_req.cancel_token = cancel;
     cr_req.body = "path=" + url_encode(full_path) +
                   "&size=" + std::to_string(total) + "&isdir=0&rtype=3" +
                   "&local_ctime=" + std::to_string(submitted_mtime) +
@@ -1622,7 +1793,8 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
   };
 
   // Resume path: if a persisted uploadid is available, upload only the
-  // remaining slices and commit. Fall back to precreate if uploadid expired.
+  // remaining slices to the persisted upload_base and commit. Fall back to
+  // fresh precreate if uploadid expired or blocks went missing (31363).
   if (state && !state->session_url.empty() && total > 0) {
     std::unordered_set<uint64_t> done_parts(state->uploaded_parts.begin(),
                                             state->uploaded_parts.end());
@@ -1631,28 +1803,30 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
       if (done_parts.count(i) == 0) remaining.push_back(i);
     }
     bool expired = false;
-    int r = upload_slices(state->session_url, remaining, &expired);
+    int r = upload_slices(state->session_url, remaining, state->upload_base,
+                          !done_parts.empty(), &expired);
     if (r == 0) {
       r = commit_create(state->session_url, &expired);
     }
-    if (r == 0) return 0;
+    if (r == 0 || r == -ECANCELED) return r;
     if (!expired && r != -ENOENT && r != -EINVAL) return r;
     LOG_WARN("baidu saved uploadid rejected (err=`), restarting precreate", r);
-    cached_upload_bases_.clear();
-    upload_base_expire_at_us_ = 0;
     state->session_url.clear();
+    state->upload_base.clear();
     state->uploaded_parts.clear();
     state->committed_offset = 0;
     state->emit_checkpoint();
   }
 
   for (int upload_attempt = 0; upload_attempt < 2; upload_attempt++) {
+    if (cancel && cancel->is_cancelled()) return -ECANCELED;
     // Step 1: precreate. On retry after mid-upload uploadid expiration, omit
     // content-md5/slice-md5 so Baidu allocates a clean fresh uploadid.
     HttpRequest pre_req;
     pre_req.method = HttpMethod::kPost;
     pre_req.url = xpan_file_url("precreate");
     pre_req.add_header("Content-Type", "application/x-www-form-urlencoded");
+    pre_req.cancel_token = cancel;
     pre_req.body = "path=" + url_encode(full_path) +
                    "&size=" + std::to_string(total) +
                    "&isdir=0&autoinit=1&rtype=3" +
@@ -1694,6 +1868,7 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
       }
       if (state) {
         state->session_url = uploadid;
+        state->upload_base.clear();
         state->uploaded_parts.clear();
         state->committed_offset = 0;
         state->emit_checkpoint();
@@ -1710,15 +1885,14 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
       } else {
         for (size_t i = 0; i < block_md5s.size(); i++) parts.push_back(i);
       }
-      r = upload_slices(uploadid, parts, &expired);
+      r = upload_slices(uploadid, parts, "", false, &expired);
       if (r < 0) {
         if (expired && upload_attempt == 0) {
           LOG_WARN("baidu uploadid expired mid-upload for `; restarting from scratch",
                    full_path);
-          cached_upload_bases_.clear();
-          upload_base_expire_at_us_ = 0;
           if (state) {
             state->session_url.clear();
+            state->upload_base.clear();
             state->uploaded_parts.clear();
             state->committed_offset = 0;
             state->emit_checkpoint();
@@ -1732,12 +1906,11 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
     // Step 3: create / commit the file.
     r = commit_create(uploadid, &expired);
     if (r < 0 && expired && upload_attempt == 0) {
-      LOG_WARN("baidu uploadid expired during create for `; restarting from scratch",
+      LOG_WARN("baidu uploadid expired or block missed during create for `; restarting from scratch",
                full_path);
-      cached_upload_bases_.clear();
-      upload_base_expire_at_us_ = 0;
       if (state) {
         state->session_url.clear();
+        state->upload_base.clear();
         state->uploaded_parts.clear();
         state->committed_offset = 0;
         state->emit_checkpoint();
@@ -1796,9 +1969,9 @@ int BaiduDriveApi::poll_async_task(const std::string &taskid,
         continue;
       }
       if (use_xpan_fallback && (code == 2 || code == -6)) {
-        LOG_WARN("baidu taskquery unavailable (errno=`) for taskid `; assuming accepted task completes asynchronously",
-                 code, taskid);
-        return 0;
+        LOG_ERROR("baidu taskquery failed on both /share and xpan endpoints (errno=`) for taskid `",
+                  code, taskid);
+        return code == -6 ? -EACCES : -EIO;
       }
       return baidu_errno_to_posix(code);
     }
@@ -1887,11 +2060,11 @@ int BaiduDriveApi::move(const DriveItem &item, const std::string &new_parent_id,
   }
 
   int r = run_filemanager(same_parent ? "rename" : "move", filelist,
-                          item.is_dir /*prefer_async for folder ops*/,
+                          false /*adaptive async=1 for single op*/,
                           false /*ignore_enoent*/, "&ondup=overwrite");
   if (r < 0) return r;
 
-  erase_cached_links(item.id);
+  erase_cached_links(item.id, item.is_dir);
   *out = item;
   out->id = join_path(target_parent, new_name);
   out->name = std::string(new_name);
@@ -1902,10 +2075,10 @@ int BaiduDriveApi::move(const DriveItem &item, const std::string &new_parent_id,
 int BaiduDriveApi::remove(const DriveItem &item) {
   std::string filelist = "[\"" + json_escape(item.id) + "\"]";
   int r = run_filemanager("delete", filelist,
-                          item.is_dir /*prefer_async for folder delete*/,
+                          false /*adaptive async=1 for single delete*/,
                           false /*ignore_enoent*/);
   if (r < 0) return r;
-  erase_cached_links(item.id);
+  erase_cached_links(item.id, item.is_dir);
   return 0;
 }
 
@@ -1931,7 +2104,7 @@ int BaiduDriveApi::remove_batch(const std::vector<DriveItem> &items) {
     int r = run_filemanager("delete", filelist, true /*prefer_async for bulk*/,
                             true /*ignore_enoent*/);
     for (size_t i = off; i < end; i++) {
-      erase_cached_links(items[i].id);
+      erase_cached_links(items[i].id, items[i].is_dir);
     }
     if (r < 0) return r;
   }
@@ -1958,16 +2131,20 @@ int BaiduDriveApi::get_quota(DriveQuota *out) {
 
 int BaiduDriveApi::copy(const DriveItem &src, const std::string &dst_parent_id,
                         std::string_view dst_name, DriveItem *out) {
+  std::string dst_full = join_path(dst_parent_id, dst_name);
+  if (normalize_path(src.id) == normalize_path(dst_full)) {
+    return -EINVAL;
+  }
   std::string filelist = "[{\"path\":\"" + json_escape(src.id) +
                          "\",\"dest\":\"" + json_escape(dst_parent_id) +
                          "\",\"newname\":\"" + json_escape(dst_name) +
                          "\",\"ondup\":\"overwrite\"}]";
   int r = run_filemanager("copy", filelist,
-                          src.is_dir /*prefer_async for folder copy*/,
+                          false /*adaptive async=1 for single copy*/,
                           false /*ignore_enoent*/, "&ondup=overwrite");
   if (r < 0) return r;
   *out = src;
-  out->id = join_path(dst_parent_id, dst_name);
+  out->id = dst_full;
   out->name = std::string(dst_name);
   out->parent_id = dst_parent_id;
   out->fs_id = 0;  // Refresh fs_id lazily on next download/stat if needed.
@@ -2062,7 +2239,15 @@ int BaiduDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
           }
 
           for (size_t idx = 0; idx < frontier.size(); idx++) {
-            if (errs[idx] < 0) return errs[idx];
+            if (errs[idx] < 0) {
+              if (dirs_loaded == 0 && idx == 0) return errs[idx];
+              if (errs[idx] == -EACCES || errs[idx] == -ENOENT) {
+                LOG_WARN("baidu fast_list BFS skipping inaccessible dir ` (err=`)",
+                         frontier[idx].first, errs[idx]);
+                continue;
+              }
+              return errs[idx];
+            }
             id_cache->sync_dir_children(frontier[idx].second, results[idx]);
             dirs_loaded++;
             entries_loaded += results[idx].size();
@@ -2108,12 +2293,13 @@ int BaiduDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
       all_dirs.insert(std::string(mp_parent_sv));
       if (item.is_dir) all_dirs.insert(mount_path);
       total_items++;
-      if (total_items > kMaxBaiduFastListItems) {
-        LOG_WARN("baidu fast_list reached cap (` items); aborting bulk warm",
+      if (total_items >= kMaxBaiduFastListItems) {
+        LOG_WARN("baidu fast_list reached cap (` items); committing partial cache entries without marking truncated dirs complete",
                  kMaxBaiduFastListItems);
-        return -E2BIG;
+        break;
       }
     }
+    if (total_items >= kMaxBaiduFastListItems) break;
 
     int64_t has_more = json_int(doc["has_more"], -1);
     int64_t cursor = json_int(doc["cursor"], -1);
@@ -2135,9 +2321,22 @@ int BaiduDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
     }
     start = next_start;
   }
-  if (!completed) return -E2BIG;
 
   id_cache->put("/", root);
+  if (!completed) {
+    // Partial tree: populate individual items without calling
+    // sync_dir_children (so directories are never marked complete falsely).
+    for (const auto &[d, items] : children_by_dir) {
+      for (const auto &ch : items) {
+        if (is_valid_posix_name(ch.name)) {
+          id_cache->put(join_path(d, ch.name), ch);
+        }
+      }
+    }
+    LOG_WARN("baidu fast_list partially hydrated ` entries (truncated before completion)",
+             total_items);
+    return 0;
+  }
   std::vector<std::string> sorted_dirs(all_dirs.begin(), all_dirs.end());
   std::sort(sorted_dirs.begin(), sorted_dirs.end());
   std::vector<DriveItem> empty_vec;
@@ -2155,16 +2354,21 @@ class BaiduStreamingUpload final : public StreamingUploadHandle {
  public:
   BaiduStreamingUpload(BaiduDriveApi *api, std::string full_path,
                        std::string parent_id, std::string name,
-                       std::string uploadid, std::string upload_base,
+                       std::string uploadid,
+                       std::vector<std::string> upload_candidates,
                        uint64_t max_slots, uint64_t chunk_size)
       : api_(api),
         full_path_(std::move(full_path)),
         parent_id_(std::move(parent_id)),
         name_(std::move(name)),
         uploadid_(std::move(uploadid)),
-        upload_base_(std::move(upload_base)),
+        upload_candidates_(std::move(upload_candidates)),
         max_slots_(max_slots),
-        chunk_size_(chunk_size) {}
+        chunk_size_(chunk_size) {
+    if (upload_candidates_.empty()) {
+      upload_candidates_.push_back(api_->cfg_.upload_base_url);
+    }
+  }
 
   uint64_t chunk_size() const override {
     return chunk_size_;
@@ -2178,77 +2382,93 @@ class BaiduStreamingUpload final : public StreamingUploadHandle {
     if (finished_ || aborted_) return -EINVAL;
     if (len > 0 && !data) return -EINVAL;
 
-    if (len > 0 || (is_final && partseq_ == 0)) {
+    if (len > 0) {
       if (partseq_ >= max_slots_) {
         LOG_ERROR("baidu streaming upload of ` exceeded ` slice limit",
                   full_path_, max_slots_);
         return -EFBIG;
       }
+      if (full_md5_.ok()) full_md5_.update(data, len);
       StreamingMd5Hasher md5;
       if (!md5.ok()) return -ENOMEM;
-      if (len > 0 && !md5.update(data, len)) return -EIO;
+      if (!md5.update(data, len)) return -EIO;
       std::string part_md5 = md5.final_hex();
       if (part_md5.empty()) return -EIO;
 
       struct iovec iov {
         const_cast<void *>(data), len
       };
-      IovecUploadSource src(&iov, len > 0 ? 1 : 0);
+      IovecUploadSource src(&iov, 1);
 
       int up_r = -EIO;
-      std::string active_base = upload_base_;
-      for (int host_try = 0; host_try < 2; host_try++) {
-        std::string boundary = "----ossfs2baidustream" +
-                               std::to_string(partseq_) + "x" +
-                               std::to_string(steady_now_us());
-        std::string prefix =
-            "--" + boundary +
-            "\r\nContent-Disposition: form-data; name=\"file\"; "
-            "filename=\"slice\"\r\nContent-Type: application/octet-stream\r\n\r\n";
-        std::string suffix = "\r\n--" + boundary + "--\r\n";
+      bool part_ok = false;
+      for (int md5_try = 0; md5_try < 3 && !part_ok; md5_try++) {
+        bool retry_md5 = false;
+        while (true) {
+          const std::string &active_base = upload_candidates_[active_idx_];
+          std::string boundary = "----ossfs2baidustream" +
+                                 std::to_string(partseq_) + "x" +
+                                 std::to_string(steady_now_us());
+          std::string prefix =
+              "--" + boundary +
+              "\r\nContent-Disposition: form-data; name=\"file\"; "
+              "filename=\"slice\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+          std::string suffix = "\r\n--" + boundary + "--\r\n";
 
-        MultipartSliceSource multi(std::move(prefix), &src, 0, len,
-                                   std::move(suffix));
-        HttpRequest up_req;
-        up_req.method = HttpMethod::kPost;
-        up_req.url = api_->pcs_superfile_url(active_base) +
-                     "&type=tmpfile&path=" + url_encode(full_path_) +
-                     "&uploadid=" + url_encode(uploadid_) +
-                     "&partseq=" + std::to_string(partseq_);
-        up_req.add_header("Content-Type",
-                          "multipart/form-data; boundary=" + boundary);
-        up_req.body_source = &multi;
-        up_req.body_offset = 0;
-        up_req.body_size = multi.size();
-        if (api_->cfg_.upload_slice_timeout_sec > 0) {
-          up_req.timeout_us = api_->cfg_.upload_slice_timeout_sec * 1000000ULL;
-        }
+          MultipartSliceSource multi(std::move(prefix), &src, 0, len,
+                                     std::move(suffix));
+          HttpRequest up_req;
+          up_req.method = HttpMethod::kPost;
+          up_req.url = api_->pcs_superfile_url(active_base) +
+                       "&type=tmpfile&path=" + url_encode(full_path_) +
+                       "&uploadid=" + url_encode(uploadid_) +
+                       "&partseq=" + std::to_string(partseq_);
+          up_req.add_header("Content-Type",
+                            "multipart/form-data; boundary=" + boundary);
+          up_req.body_source = &multi;
+          up_req.body_offset = 0;
+          up_req.body_size = multi.size();
+          if (api_->cfg_.upload_slice_timeout_sec > 0) {
+            up_req.timeout_us = api_->cfg_.upload_slice_timeout_sec * 1000000ULL;
+          }
 
-        JsonNode up_doc;
-        up_r = api_->call_json(up_req, &up_doc);
-        if (up_r < 0) {
-          if (host_try == 0 && active_base != api_->cfg_.upload_base_url &&
-              up_r != -EACCES && up_r != -EINVAL && up_r != -ENOENT) {
-            std::string next_base = api_->failover_upload_base(active_base);
-            if (!next_base.empty() && next_base != active_base) {
-              LOG_WARN("baidu streaming superfile2 failed on ` (err=`), failing over to `",
-                       active_base, up_r, next_base);
-              active_base = std::move(next_base);
-              upload_base_ = active_base;
+          JsonNode up_doc;
+          bool expired = false;
+          up_r = api_->call_json(up_req, &up_doc, &expired);
+          if (up_r < 0) {
+            if (expired) {
+              LOG_WARN("baidu streaming uploadid expired at partseq ` for `",
+                       partseq_, full_path_);
+              return -EIO;
+            }
+            // Only switch upload host before the first slice is committed;
+            // once partseq_ > 0, stay pinned to the same PCS server.
+            if (partseq_ == 0 && active_idx_ + 1 < upload_candidates_.size() &&
+                up_r != -EACCES && up_r != -EINVAL && up_r != -ENOENT) {
+              active_idx_++;
+              LOG_WARN("baidu streaming superfile2 failed before commit on ` (err=`), switching to `",
+                       active_base, up_r, upload_candidates_[active_idx_]);
               continue;
             }
+            return up_r;
           }
-          return up_r;
+          std::string got_md5 = json_str(up_doc["md5"]);
+          if (!got_md5.empty() && !ascii_equals_ignore_case(got_md5, part_md5)) {
+            LOG_WARN("baidu streaming slice ` md5 mismatch (try `/3): expected `, got `",
+                     partseq_, md5_try + 1, part_md5, got_md5);
+            retry_md5 = true;
+            break;
+          }
+          part_ok = true;
+          break;
         }
-        std::string got_md5 = json_str(up_doc["md5"]);
-        if (!got_md5.empty() && got_md5 != part_md5) {
-          LOG_ERROR("baidu streaming slice ` md5 mismatch: expected `, got `",
-                    partseq_, part_md5, got_md5);
-          return -EIO;
-        }
-        break;
+        if (!retry_md5 && !part_ok) return up_r < 0 ? up_r : -EIO;
       }
-      if (up_r < 0) return up_r;
+      if (!part_ok) {
+        LOG_ERROR("baidu streaming slice ` md5 mismatch persisted after 3 attempts",
+                  partseq_);
+        return -EIO;
+      }
 
       block_md5s_.push_back(std::move(part_md5));
       partseq_++;
@@ -2256,6 +2476,12 @@ class BaiduStreamingUpload final : public StreamingUploadHandle {
     }
 
     if (!is_final) return 0;
+
+    // 0-byte file: skip superfile2 (Baidu rejects 0-byte tmpfile uploads) and
+    // commit directly with the empty-file MD5 matching upload_path().
+    if (block_md5s_.empty()) {
+      block_md5s_.emplace_back(kEmptyMd5);
+    }
 
     std::string block_list_json = build_block_list_json(block_md5s_);
     HttpRequest cr_req;
@@ -2265,13 +2491,15 @@ class BaiduStreamingUpload final : public StreamingUploadHandle {
     time_t now_sec = time(nullptr);
     cr_req.body = "path=" + url_encode(full_path_) +
                   "&size=" + std::to_string(uploaded_bytes_) +
-                  "&isdir=0&rtype=3&local_mtime=" + std::to_string(now_sec) +
+                  "&isdir=0&rtype=3&local_ctime=" + std::to_string(now_sec) +
+                  "&local_mtime=" + std::to_string(now_sec) +
                   "&uploadid=" + url_encode(uploadid_) +
                   "&block_list=" + url_encode(block_list_json);
 
     JsonNode cr_doc;
-    int r = api_->call_json(cr_req, &cr_doc);
-    if (r < 0) return r;
+    bool expired = false;
+    int r = api_->call_json(cr_req, &cr_doc, &expired);
+    if (r < 0) return expired ? -EIO : r;
 
     out->fs_id = static_cast<uint64_t>(json_int(cr_doc["fs_id"], 0));
     out->id = json_str(cr_doc["path"], full_path_);
@@ -2282,6 +2510,10 @@ class BaiduStreamingUpload final : public StreamingUploadHandle {
         static_cast<uint64_t>(json_int(cr_doc["size"], uploaded_bytes_));
     out->mtime = timespec{now_sec, 0};
     out->content_hash = json_str(cr_doc["md5"]);
+    if (full_md5_.ok()) {
+      out->local_content_md5 =
+          (uploaded_bytes_ == 0) ? std::string(kEmptyMd5) : full_md5_.final_hex();
+    }
     out->version =
         !out->content_hash.empty()
             ? out->content_hash
@@ -2303,19 +2535,30 @@ class BaiduStreamingUpload final : public StreamingUploadHandle {
   std::string parent_id_;
   std::string name_;
   std::string uploadid_;
-  std::string upload_base_;
+  std::vector<std::string> upload_candidates_;
+  size_t active_idx_ = 0;
   uint64_t max_slots_ = kBaiduMaxSlices;
   uint64_t chunk_size_ = kBaiduSliceNormal;
   uint64_t partseq_ = 0;
   uint64_t uploaded_bytes_ = 0;
   std::vector<std::string> block_md5s_;
+  StreamingMd5Hasher full_md5_;
   bool finished_ = false;
   bool aborted_ = false;
 };
 
 uint64_t BaiduDriveApi::streaming_chunk_size(uint64_t configured) {
   if (configured > 0) {
-    return std::min<uint64_t>(configured, kBaiduSliceSvip);
+    uint64_t sz = std::min<uint64_t>(configured, kBaiduSliceSvip);
+    if (sz > kBaiduSliceNormal) {
+      int64_t vip_type = -1;
+      uint64_t tier_max = kBaiduSliceNormal;
+      probe_vip_tier(&vip_type, &tier_max);
+      if (vip_type >= 0 && sz > tier_max) {
+        sz = tier_max;
+      }
+    }
+    return sz;
   }
   if (cfg_.low_bandwidth_upload_mode) {
     return kBaiduSliceNormal;
@@ -2377,10 +2620,11 @@ int BaiduDriveApi::begin_streaming_upload(
     return -EPROTO;
   }
 
-  std::string upload_base = resolve_upload_base(full_path, uploadid);
+  std::vector<std::string> upload_candidates =
+      resolve_upload_candidates(full_path, uploadid);
   *handle_out = std::make_unique<BaiduStreamingUpload>(
       this, std::move(full_path), parent_id, std::string(name),
-      std::move(uploadid), std::move(upload_base), max_slots, slice_size);
+      std::move(uploadid), std::move(upload_candidates), max_slots, slice_size);
   return 0;
 }
 
@@ -2389,10 +2633,11 @@ int BaiduDriveApi::begin_streaming_upload(
 std::unique_ptr<ICloudDriveApi> new_baidu_drive_api(
     const CloudDriveConfig &cfg, std::shared_ptr<OAuthTokenManager> tokens,
     std::unique_ptr<IHttpTransport> transport,
-    std::shared_ptr<DownloadUrlCache> download_urls) {
-  return std::make_unique<BaiduDriveApi>(cfg, std::move(tokens),
-                                         std::move(transport),
-                                         std::move(download_urls));
+    std::shared_ptr<DownloadUrlCache> download_urls,
+    std::shared_ptr<CloudProviderShared> provider_shared) {
+  return std::make_unique<BaiduDriveApi>(
+      cfg, std::move(tokens), std::move(transport), std::move(download_urls),
+      std::move(provider_shared));
 }
 
 }  // namespace clouddrive

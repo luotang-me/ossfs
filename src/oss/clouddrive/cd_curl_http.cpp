@@ -153,6 +153,8 @@ int curl_code_to_errno(CURLcode code) {
       return -ECONNRESET;
     case CURLE_OUT_OF_MEMORY:
       return -ENOMEM;
+    case CURLE_ABORTED_BY_CALLBACK:
+      return -ECANCELED;
     default:
       return -EIO;
   }
@@ -174,8 +176,25 @@ struct RequestJob {
   long http_version = 0;
   bool in_multi = false;
   char errbuf[CURL_ERROR_SIZE] = {};
+  std::atomic<uint64_t> last_progress_us{0};
+  curl_off_t last_xfer_bytes = 0;
   photon::semaphore done_sem{0};
 };
+
+int curl_xferinfo_cb(void *clientp, curl_off_t /*dltotal*/, curl_off_t dlnow,
+                     curl_off_t /*ultotal*/, curl_off_t ulnow) {
+  auto *job = static_cast<RequestJob *>(clientp);
+  if (job->req->cancel_token && job->req->cancel_token->is_cancelled()) {
+    job->body_err = -ECANCELED;
+    return 1;
+  }
+  curl_off_t total = dlnow + ulnow;
+  if (total > job->last_xfer_bytes) {
+    job->last_xfer_bytes = total;
+    job->last_progress_us.store(steady_now_us(), std::memory_order_relaxed);
+  }
+  return 0;
+}
 
 size_t curl_header_cb(char *buffer, size_t size, size_t nitems, void *userp) {
   size_t total = size * nitems;
@@ -208,6 +227,11 @@ size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userp) {
   size_t total = size * nmemb;
   if (total == 0) return 0;
   auto *job = static_cast<RequestJob *>(userp);
+  if (job->req->cancel_token && job->req->cancel_token->is_cancelled()) {
+    job->body_err = -ECANCELED;
+    return 0;
+  }
+  job->last_progress_us.store(steady_now_us(), std::memory_order_relaxed);
   if (!job->status_checked) {
     curl_easy_getinfo(job->easy, CURLINFO_RESPONSE_CODE, &job->cached_status);
     job->status_checked = true;
@@ -241,9 +265,14 @@ size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userp) {
 
 size_t curl_read_cb(char *buffer, size_t size, size_t nitems, void *userp) {
   auto *job = static_cast<RequestJob *>(userp);
+  if (job->req->cancel_token && job->req->cancel_token->is_cancelled()) {
+    job->body_err = -ECANCELED;
+    return CURL_READFUNC_ABORT;
+  }
   if (!job->req->body_source || job->body_read_pos >= job->req->body_size) {
     return 0;
   }
+  job->last_progress_us.store(steady_now_us(), std::memory_order_relaxed);
   size_t max_bytes = size * nitems;
   uint64_t rem = job->req->body_size - job->body_read_pos;
   size_t take = static_cast<size_t>(std::min<uint64_t>(max_bytes, rem));
@@ -760,14 +789,45 @@ class CurlHttpTransport final : public IHttpTransport {
       curl_easy_setopt(easy, CURLOPT_PIPEWAIT, is_metadata_req ? 1L : 0L);
     }
 
+    const bool is_bulk =
+        (req.sink != nullptr || req.body_size >= 1024ULL * 1024);
     uint64_t eff_timeout_us =
         req.timeout_us > 0 ? req.timeout_us : opts_.timeout_us;
     long min_timeout_ms = req.timeout_us > 0 ? 10L : 1000L;
     long timeout_ms = std::max<long>(
         min_timeout_ms, static_cast<long>(eff_timeout_us / 1000ULL));
-    curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, timeout_ms);
+
+    uint64_t low_speed_bps =
+        req.low_speed_limit_bps > 0
+            ? req.low_speed_limit_bps
+            : (is_bulk ? opts_.low_speed_limit_bps : 0);
+    uint64_t low_speed_sec =
+        req.low_speed_time_sec > 0
+            ? req.low_speed_time_sec
+            : (is_bulk ? opts_.low_speed_time_sec : 0);
+    const bool use_low_speed_only =
+        (req.timeout_us == 0 && is_bulk && low_speed_bps > 0 &&
+         low_speed_sec > 0);
+    if (use_low_speed_only) {
+      // Allow healthy large chunked uploads/downloads to run longer than 60s
+      // while aborting stalled sockets within low_speed_sec.
+      curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, 0L);
+    } else {
+      curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, timeout_ms);
+    }
+    if (low_speed_bps > 0 && low_speed_sec > 0) {
+      curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT,
+                       static_cast<long>(low_speed_bps));
+      curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME,
+                       static_cast<long>(low_speed_sec));
+    }
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS,
                      std::min<long>(timeout_ms, 30000L));
+    if (req.cancel_token != nullptr || is_bulk) {
+      curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 0L);
+      curl_easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, &curl_xferinfo_cb);
+      curl_easy_setopt(easy, CURLOPT_XFERINFODATA, job);
+    }
 
     if (opts_.enable_ipv4 && !opts_.enable_ipv6) {
       curl_easy_setopt(easy, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
@@ -904,10 +964,14 @@ class CurlHttpTransport final : public IHttpTransport {
   }
 
   int send_once(const HttpRequest &req, HttpResponse &resp) {
+    if (req.cancel_token && req.cancel_token->is_cancelled()) {
+      return -ECANCELED;
+    }
     RequestJob job;
     job.req = &req;
     job.resp = &resp;
     job.max_buffered_body = opts_.max_buffered_body;
+    job.last_progress_us.store(steady_now_us(), std::memory_order_relaxed);
 
     if (photon::CURRENT != nullptr) {
       if (!ensure_photon_runner()) return -EIO;
@@ -926,6 +990,23 @@ class CurlHttpTransport final : public IHttpTransport {
       }
     } guard{job.easy, hdrs};
 
+    const bool is_bulk =
+        (req.sink != nullptr || req.body_size >= 1024ULL * 1024);
+    uint64_t eff_timeout_us =
+        req.timeout_us > 0 ? req.timeout_us : opts_.timeout_us;
+    uint64_t low_speed_bps =
+        req.low_speed_limit_bps > 0
+            ? req.low_speed_limit_bps
+            : (is_bulk ? opts_.low_speed_limit_bps : 0);
+    uint64_t low_speed_sec =
+        req.low_speed_time_sec > 0
+            ? req.low_speed_time_sec
+            : (is_bulk ? opts_.low_speed_time_sec : 0);
+    const bool use_low_speed_only =
+        (req.timeout_us == 0 && is_bulk && low_speed_bps > 0 &&
+         low_speed_sec > 0);
+    const uint64_t start_us = steady_now_us();
+
     if (photon::CURRENT != nullptr && runner_ &&
         photon::get_vcpu() == runner_->owner_vcpu) {
       {
@@ -934,17 +1015,53 @@ class CurlHttpTransport final : public IHttpTransport {
       }
       runner_->wake();
 
-      uint64_t safety_timeout_us = opts_.timeout_us + 10ULL * 1000 * 1000;
-      int w = job.done_sem.wait(1, safety_timeout_us);
-      if (w < 0) {
-        {
-          std::lock_guard<std::mutex> lk(runner_->queue_mu);
-          runner_->pending_cancel.push_back(&job);
+      // Safety ceiling respects per-request timeout_us and tracks streaming
+      // progress on low-speed bulk transfers while polling cancellation.
+      const uint64_t poll_slice_us =
+          req.cancel_token ? (50ULL * 1000) : (500ULL * 1000);
+      const uint64_t fixed_safety_us = eff_timeout_us + 10ULL * 1000 * 1000;
+      const uint64_t stall_safety_us =
+          std::max<uint64_t>(low_speed_sec * 1000000ULL, opts_.timeout_us) +
+          30ULL * 1000 * 1000;
+      while (true) {
+        uint64_t now = steady_now_us();
+        if (req.cancel_token && req.cancel_token->is_cancelled()) {
+          {
+            std::lock_guard<std::mutex> lk(runner_->queue_mu);
+            runner_->pending_cancel.push_back(&job);
+          }
+          runner_->wake();
+          job.done_sem.wait(1);
+          return -ECANCELED;
         }
-        runner_->wake();
-        // Wait until pump has removed easy from CURLM before freeing job.
-        job.done_sem.wait(1);
-        return -ETIMEDOUT;
+        uint64_t wait_us = poll_slice_us;
+        if (!use_low_speed_only) {
+          uint64_t elapsed = now - start_us;
+          if (elapsed >= fixed_safety_us) {
+            {
+              std::lock_guard<std::mutex> lk(runner_->queue_mu);
+              runner_->pending_cancel.push_back(&job);
+            }
+            runner_->wake();
+            job.done_sem.wait(1);
+            return -ETIMEDOUT;
+          }
+          wait_us = std::min<uint64_t>(wait_us, fixed_safety_us - elapsed);
+        } else {
+          uint64_t last_prog =
+              job.last_progress_us.load(std::memory_order_relaxed);
+          if (now >= last_prog && (now - last_prog) >= stall_safety_us) {
+            {
+              std::lock_guard<std::mutex> lk(runner_->queue_mu);
+              runner_->pending_cancel.push_back(&job);
+            }
+            runner_->wake();
+            job.done_sem.wait(1);
+            return -ETIMEDOUT;
+          }
+        }
+        int w = job.done_sem.wait(1, wait_us);
+        if (w == 0) break;
       }
       if (job.multi_err != CURLM_OK) return -EIO;
       if (job.body_err < 0) return job.body_err;
@@ -973,7 +1090,12 @@ class CurlHttpTransport final : public IHttpTransport {
     if (mc != CURLM_OK) return -EIO;
 
     bool done = false;
+    bool cancelled = false;
     while (!done) {
+      if (req.cancel_token && req.cancel_token->is_cancelled()) {
+        cancelled = true;
+        break;
+      }
       int running = 0;
       mc = curl_multi_perform(fallback_multi_, &running);
       if (mc != CURLM_OK) {
@@ -1000,6 +1122,7 @@ class CurlHttpTransport final : public IHttpTransport {
       }
     }
     curl_multi_remove_handle(fallback_multi_, job.easy);
+    if (cancelled) return -ECANCELED;
 
     if (job.body_err < 0) return job.body_err;
     if (job.result != CURLE_OK) {

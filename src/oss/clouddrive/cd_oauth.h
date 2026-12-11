@@ -52,6 +52,9 @@ struct CloudDriveConfig {
 
   std::string token_url;
   std::string scope;
+  // True when scope was explicitly configured in JSON (prevents injecting a
+  // default scope on refresh_token grants, which breaks narrow/imported tokens).
+  bool scope_explicit = false;
   std::string api_base_url;
   std::string upload_base_url;
 

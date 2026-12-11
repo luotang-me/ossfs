@@ -73,9 +73,37 @@ bool is_office_filename(std::string_view name) {
   std::string ext(name.substr(dot + 1));
   std::transform(ext.begin(), ext.end(), ext.begin(),
                  [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  // SharePoint property promotion modifies Office, OpenDocument, and web/XML/PDF
+  // files server-side, altering their QuickXorHash/size after upload.
   return ext == "docx" || ext == "xlsx" || ext == "pptx" || ext == "docm" ||
-         ext == "xlsm" || ext == "pptm" || ext == "odt" || ext == "ods" ||
-         ext == "odp";
+         ext == "xlsm" || ext == "pptm" || ext == "dotx" || ext == "xltx" ||
+         ext == "potx" || ext == "ppsx" || ext == "vsdx" || ext == "odt" ||
+         ext == "ods" || ext == "odp" || ext == "pdf" || ext == "html" ||
+         ext == "htm" || ext == "aspx" || ext == "xml";
+}
+
+bool parse_content_range_total(std::string_view hdr, uint64_t *total_out) {
+  size_t slash = hdr.rfind('/');
+  if (slash == std::string_view::npos || slash + 1 >= hdr.size()) return false;
+  std::string_view tail = hdr.substr(slash + 1);
+  if (tail == "*") return false;
+  uint64_t v = 0;
+  for (char c : tail) {
+    if (c < '0' || c > '9') return false;
+    v = v * 10 + static_cast<uint64_t>(c - '0');
+  }
+  *total_out = v;
+  return true;
+}
+
+std::string escape_odata_single_quotes(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 4);
+  for (char c : s) {
+    if (c == '\'') out += "''";
+    else out.push_back(c);
+  }
+  return out;
 }
 
 uint64_t od_steady_now_us() {
@@ -89,10 +117,14 @@ class OneDriveApi : public CloudApiBase {
   OneDriveApi(const CloudDriveConfig &cfg,
               std::shared_ptr<OAuthTokenManager> tokens,
               std::unique_ptr<IHttpTransport> transport,
-              std::shared_ptr<DownloadUrlCache> download_urls)
+              std::shared_ptr<DownloadUrlCache> download_urls,
+              std::shared_ptr<CloudProviderShared> provider_shared)
       : CloudApiBase(cfg, std::move(tokens), std::move(transport)),
         download_urls_(download_urls ? std::move(download_urls)
-                                     : std::make_shared<DownloadUrlCache>()) {}
+                                     : std::make_shared<DownloadUrlCache>()),
+        provider_shared_(
+            provider_shared ? std::move(provider_shared)
+                            : std::make_shared<CloudProviderShared>()) {}
 
   Provider provider() const override {
     return Provider::kOneDrive;
@@ -103,12 +135,13 @@ class OneDriveApi : public CloudApiBase {
   }
 
   bool supports_change_polling() const override {
-    return !cfg_.shared_with_me;
+    // China 21Vianet /delta has known upstream bugs (rclone #6444).
+    return !cfg_.shared_with_me && cfg_.region != "cn";
   }
 
   void register_item_context(const DriveItem &item) override {
     if (!item.id.empty() && !item.remote_drive_id.empty()) {
-      remote_drives_[item.id] = item.remote_drive_id;
+      remember_remote_drive(item.id, item.remote_drive_id);
     }
   }
 
@@ -166,6 +199,10 @@ class OneDriveApi : public CloudApiBase {
  protected:
   friend class OneDriveStreamingUpload;
   bool is_auth_error(const HttpResponse &resp) const override {
+    std::string_view www = resp.header("Www-Authenticate");
+    if (!www.empty() && www.find("expired_token") != std::string_view::npos) {
+      return true;
+    }
     if (resp.status != 401) return false;
     // SharePoint / OneDrive transient backend error: do not burn a token
     // refresh, let is_retryable() retry with backoff.
@@ -226,9 +263,20 @@ class OneDriveApi : public CloudApiBase {
     }
   }
   int ensure_drive();
+  void remember_remote_drive(const std::string &id, const std::string &drv) {
+    if (id.empty() || drv.empty()) return;
+    std::lock_guard<std::mutex> lk(provider_shared_->od_mu);
+    if (provider_shared_->od_remote_drives.size() >= 16384 &&
+        provider_shared_->od_remote_drives.find(id) ==
+            provider_shared_->od_remote_drives.end()) {
+      provider_shared_->od_remote_drives.clear();
+    }
+    provider_shared_->od_remote_drives[id] = drv;
+  }
   std::string drive_for_id(std::string_view id) const {
-    auto it = remote_drives_.find(std::string(id));
-    if (it != remote_drives_.end() && !it->second.empty()) {
+    std::lock_guard<std::mutex> lk(provider_shared_->od_mu);
+    auto it = provider_shared_->od_remote_drives.find(std::string(id));
+    if (it != provider_shared_->od_remote_drives.end() && !it->second.empty()) {
       return it->second;
     }
     return drive_id_;
@@ -239,9 +287,14 @@ class OneDriveApi : public CloudApiBase {
            url_encode(id);
   }
   std::string item_url(std::string_view id) const {
-    auto it = remote_drives_.find(std::string(id));
-    if (it != remote_drives_.end() && !it->second.empty()) {
-      return item_url_in_drive(it->second, id);
+    std::string drv;
+    {
+      std::lock_guard<std::mutex> lk(provider_shared_->od_mu);
+      auto it = provider_shared_->od_remote_drives.find(std::string(id));
+      if (it != provider_shared_->od_remote_drives.end()) drv = it->second;
+    }
+    if (!drv.empty()) {
+      return item_url_in_drive(drv, id);
     }
     return drive_base_ + "/items/" + url_encode(id);
   }
@@ -251,18 +304,37 @@ class OneDriveApi : public CloudApiBase {
     }
     return item_url(item.id);
   }
-  std::string to_remote_name(std::string_view local_name) const {
-    return cfg_.encode_filenames ? encode_onedrive_name(local_name)
-                                 : std::string(local_name);
+  // URL targeting the local shortcut wrapper in the user's primary drive when
+  // deleting or moving a remoteItem mount (protects the sharer's source item).
+  std::string local_or_item_url(const DriveItem &item) const {
+    if (!item.local_shortcut_id.empty()) {
+      return drive_base_ + "/items/" + url_encode(item.local_shortcut_id);
+    }
+    return item_url_for(item);
+  }
+  std::string to_remote_name(std::string_view local_name,
+                             bool is_root_child = false) const {
+    return cfg_.encode_filenames
+               ? encode_onedrive_name(local_name, is_root_child)
+               : std::string(local_name);
   }
   std::string from_remote_name(std::string_view remote_name) const {
     return cfg_.encode_filenames ? decode_onedrive_name(remote_name)
                                  : std::string(remote_name);
   }
-  // Address of a child by name: /items/{parent}:/{name}:
-  std::string child_url(std::string_view parent_id,
-                        std::string_view name) const {
-    return item_url(parent_id) + ":/" + url_encode(to_remote_name(name)) + ":";
+  // Address of a child by name. China 21Vianet requires OData children('...')
+  // syntax instead of colon path addressing (rclone onedrive.go).
+  std::string child_url(std::string_view parent_id, std::string_view name,
+                        std::string_view suffix = {}) const {
+    bool is_root_child = (!root_id_.empty() && parent_id == root_id_);
+    std::string remote = to_remote_name(name, is_root_child);
+    if (cfg_.region == "cn") {
+      std::string esc = escape_odata_single_quotes(remote);
+      return item_url(parent_id) + "/children('" + url_encode(esc) + "')" +
+             std::string(suffix);
+    }
+    return item_url(parent_id) + ":/" + url_encode(remote) + ":" +
+           std::string(suffix);
   }
   bool parse_item(const JsonNode &n, DriveItem *out);
   bool parse_and_cache_item(const JsonNode &n, DriveItem *out);
@@ -270,24 +342,48 @@ class OneDriveApi : public CloudApiBase {
   int create_empty_file_fallback(const std::string &parent_id,
                                  std::string_view name, DriveItem *out);
   void prune_previous_version(const DriveItem &item);
+  void record_recent_mkdir(const std::string &folder_id) {
+    std::lock_guard<std::mutex> lk(provider_shared_->od_mu);
+    provider_shared_->od_last_created_folder_id = folder_id;
+    provider_shared_->od_last_created_folder_us = od_steady_now_us();
+  }
   bool is_recent_mkdir_parent(const std::string &parent_id) const {
-    return !last_created_folder_id_.empty() &&
-           parent_id == last_created_folder_id_ &&
-           od_steady_now_us() - last_created_folder_us_ < kPostMkdirGraceUs;
+    std::lock_guard<std::mutex> lk(provider_shared_->od_mu);
+    return !provider_shared_->od_last_created_folder_id.empty() &&
+           parent_id == provider_shared_->od_last_created_folder_id &&
+           od_steady_now_us() - provider_shared_->od_last_created_folder_us <
+               kPostMkdirGraceUs;
   }
   int simple_upload(const std::string &url, UploadSource *src, DriveItem *out,
                     const std::string *expected_version = nullptr,
-                    bool *payload_too_large = nullptr);
+                    bool *payload_too_large = nullptr,
+                    const CancelTokenPtr &cancel = nullptr);
   int try_resume_session(UploadSessionState *state, UploadSource *src,
-                         DriveItem *out, bool *handled);
+                         DriveItem *out, bool *handled,
+                         const std::string &probe_parent_id,
+                         std::string_view probe_name,
+                         const std::string &probe_item_id);
   int session_upload(const std::string &create_url, UploadSource *src,
                      DriveItem *out, UploadSessionState *state,
-                     const std::string *expected_version = nullptr);
+                     const std::string *expected_version,
+                     const std::string &probe_parent_id,
+                     std::string_view probe_name,
+                     const std::string &probe_item_id);
   int upload_session_chunks(const std::string &upload_url, UploadSource *src,
                             DriveItem *out, uint64_t initial_offset,
-                            UploadSessionState *state);
+                            UploadSessionState *state, time_t expiration_ts,
+                            const std::string &probe_parent_id,
+                            std::string_view probe_name,
+                            const std::string &probe_item_id);
   int query_session(const std::string &upload_url, uint64_t *offset,
-                    DriveItem *out, bool *done);
+                    DriveItem *out, bool *done,
+                    uint64_t *range_end_out = nullptr,
+                    time_t *expiration_out = nullptr,
+                    const CancelTokenPtr &cancel = nullptr);
+  bool probe_final_commit(const std::string &probe_parent_id,
+                          std::string_view probe_name,
+                          const std::string &probe_item_id, uint64_t total,
+                          const std::string &expected_qxh, DriveItem *out);
   int resolve_download_url(const DriveItem &item, uint64_t offset,
                            uint64_t size, ResponseSink *sink,
                            std::string *url, ssize_t *direct_bytes);
@@ -296,10 +392,9 @@ class OneDriveApi : public CloudApiBase {
 
   std::string drive_id_;
   std::string drive_base_;
+  std::string root_id_;
   std::shared_ptr<DownloadUrlCache> download_urls_;
-  std::unordered_map<std::string, std::string> remote_drives_;
-  std::string last_created_folder_id_;
-  uint64_t last_created_folder_us_ = 0;
+  std::shared_ptr<CloudProviderShared> provider_shared_;
 };
 
 // Fills *out from a driveItem. Returns false for items ossfs cannot
@@ -308,6 +403,7 @@ bool OneDriveApi::parse_item(const JsonNode &n, DriveItem *out) {
   out->id = json_str(n["id"]);
   out->name = from_remote_name(json_str(n["name"]));
   out->remote_drive_id.clear();
+  out->local_shortcut_id.clear();
   out->read_only = false;
   if (out->id.empty()) return false;
   if (n["package"] || n["deleted"]) return false;
@@ -315,9 +411,25 @@ bool OneDriveApi::parse_item(const JsonNode &n, DriveItem *out) {
   if (n["remoteItem"]) {
     if (!cfg_.expose_remote_items && !cfg_.shared_with_me) return false;
     auto ri = n["remoteItem"];
+    if (ri["package"]) return false;  // Skip OneNote remote packages.
     std::string r_id = json_str(ri["id"]);
     std::string r_drive = json_str(ri["parentReference"]["driveId"]);
     if (r_id.empty() || r_drive.empty()) return false;
+    // Preserve the local wrapper shortcut ID in primary drive (if not in
+    // sharedWithMe virtual root) so DELETE/move acts on the shortcut itself
+    // rather than deleting the sharer's source folder.
+    std::string wrapper_id = out->id;
+    std::string wrapper_drive = json_str(n["parentReference"]["driveId"]);
+    const bool is_distinct_local_wrapper =
+        !cfg_.shared_with_me && !wrapper_id.empty() &&
+        ((wrapper_id != r_id &&
+          (wrapper_drive.empty() || drive_id_.empty() ||
+           wrapper_drive == drive_id_)) ||
+         (!wrapper_drive.empty() && !drive_id_.empty() &&
+          wrapper_drive == drive_id_));
+    if (is_distinct_local_wrapper) {
+      out->local_shortcut_id = wrapper_id;
+    }
     out->id = r_id;
     out->remote_drive_id = r_drive;
     if (out->name.empty()) {
@@ -341,8 +453,9 @@ bool OneDriveApi::parse_item(const JsonNode &n, DriveItem *out) {
     out->sha256_hash = to_lower_hex(json_str(
         ri["file"]["hashes"]["sha256Hash"],
         json_str(n["file"]["hashes"]["sha256Hash"])));
+    out->web_url = json_str(ri["webUrl"], json_str(n["webUrl"]));
     out->parent_id = json_str(n["parentReference"]["id"]);
-    remote_drives_[out->id] = r_drive;
+    remember_remote_drive(out->id, r_drive);
     return true;
   }
 
@@ -363,7 +476,7 @@ bool OneDriveApi::parse_item(const JsonNode &n, DriveItem *out) {
     std::string p_drive = json_str(n["parentReference"]["driveId"]);
     if (!p_drive.empty() && !drive_id_.empty() && p_drive != drive_id_) {
       out->remote_drive_id = p_drive;
-      remote_drives_[out->id] = p_drive;
+      remember_remote_drive(out->id, p_drive);
     }
   }
   return true;
@@ -407,8 +520,18 @@ int OneDriveApi::error_from_response(const HttpRequest &req,
     LOG_DEBUG("onedrive ` ` not found", http_method_name(req.method),
               redact_url(req.url));
   } else {
-    LOG_ERROR("onedrive ` ` failed: HTTP ` ` `", http_method_name(req.method),
-              redact_url(req.url), resp.status, code, message);
+    std::string_view req_id = resp.header("request-id");
+    std::string_view sp_guid = resp.header("SPRequestGuid");
+    std::string_view client_req_id = resp.header("client-request-id");
+    if (!req_id.empty() || !sp_guid.empty() || !client_req_id.empty()) {
+      LOG_ERROR(
+          "onedrive ` ` failed: HTTP ` ` ` (request-id=` client-request-id=` SPRequestGuid=`)",
+          http_method_name(req.method), redact_url(req.url), resp.status, code,
+          message, req_id, client_req_id, sp_guid);
+    } else {
+      LOG_ERROR("onedrive ` ` failed: HTTP ` ` `", http_method_name(req.method),
+                redact_url(req.url), resp.status, code, message);
+    }
   }
   return r;
 }
@@ -447,16 +570,16 @@ int OneDriveApi::ensure_drive() {
     if (cfg_.site_id.find(":/") != std::string::npos) {
       // Server-relative SharePoint site path: hostname:/sites/team
       req.url = cfg_.api_base_url + "/sites/" + cfg_.site_id +
-                ":/drive?$select=id";
+                ":/drive?$select=id,driveType";
     } else {
       req.url = cfg_.api_base_url + "/sites/" + url_encode(cfg_.site_id) +
-                "/drive?$select=id";
+                "/drive?$select=id,driveType";
     }
   } else if (!cfg_.user_id.empty()) {
     req.url = cfg_.api_base_url + "/users/" + url_encode(cfg_.user_id) +
-              "/drive?$select=id";
+              "/drive?$select=id,driveType";
   } else {
-    req.url = cfg_.api_base_url + "/me/drive?$select=id";
+    req.url = cfg_.api_base_url + "/me/drive?$select=id,driveType";
   }
   HttpResponse resp;
   int r = execute(req, resp);
@@ -465,6 +588,11 @@ int OneDriveApi::ensure_drive() {
   auto doc = parse_json(resp.body);
   drive_id_ = json_str(doc ? doc["id"] : JsonNode());
   if (drive_id_.empty()) return -EPROTO;
+  std::string dtype = json_str(doc ? doc["driveType"] : JsonNode());
+  if (!dtype.empty()) {
+    std::lock_guard<std::mutex> lk(provider_shared_->od_mu);
+    provider_shared_->od_drive_type = std::move(dtype);
+  }
   drive_base_ = cfg_.api_base_url + "/drives/" + url_encode(drive_id_);
   LOG_INFO("onedrive using drive `", drive_id_);
   return 0;
@@ -485,13 +613,37 @@ int OneDriveApi::get_root(DriveItem *out) {
                                          : item_url(cfg_.root_folder_id)) +
             "?$select=" + kSelect;
   req.accept_gzip = true;
-  r = fetch_item(req, out);
-  if (r == 0 && !out->is_dir) {
+  HttpResponse resp;
+  r = execute(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) return error_from_response(req, resp);
+  auto doc = parse_json(resp.body);
+  if (!doc || !parse_and_cache_item(doc, out)) return -EPROTO;
+  if (!out->is_dir) {
     const std::string root_id = out->id;
     LOG_ERROR("onedrive root ` is not a folder", root_id);
     return -ENOTDIR;
   }
-  return r;
+  root_id_ = out->id;
+  // Compute server-relative UTF-16 prefix length when mounted at a subfolder
+  // (root_folder_id) so SharePoint 400-char path checks include it.
+  if (!cfg_.root_folder_id.empty()) {
+    std::string ppath = json_str(doc["parentReference"]["path"]);
+    size_t colon = ppath.find("root:");
+    std::string rel;
+    if (colon != std::string::npos) {
+      rel = ppath.substr(colon + 5);
+    }
+    if (!out->name.empty() && out->name != "root") {
+      if (rel.empty() || rel.back() != '/') rel += '/';
+      rel += out->name;
+    }
+    if (!rel.empty()) {
+      provider_shared_->od_root_prefix_utf16.store(
+          utf16_code_unit_length(rel) + 1, std::memory_order_relaxed);
+    }
+  }
+  return 0;
 }
 
 int OneDriveApi::get_item(const std::string &id, DriveItem *out) {
@@ -596,6 +748,7 @@ int OneDriveApi::revalidate_batch(const std::vector<DriveItem> &items,
     }
 
     std::vector<bool> seen(end - off, false);
+    uint64_t batch_cooldown_us = 0;
     for (size_t i = 0; i < responses.num_children(); i++) {
       auto entry = responses[i];
       std::string rid = json_str(entry["id"]);
@@ -610,6 +763,13 @@ int OneDriveApi::revalidate_batch(const std::vector<DriveItem> &items,
       auto hdrs = entry["headers"];
       std::string hdr_etag =
           hdrs ? json_str(hdrs["ETag"], json_str(hdrs["etag"])) : std::string();
+      if (st == 429 || st == 503 || st == 509) {
+        std::string ra =
+            hdrs ? json_str(hdrs["Retry-After"], json_str(hdrs["retry-after"]))
+                 : std::string();
+        uint64_t cd = retry_.delay_us(1, ra);
+        if (cd > batch_cooldown_us) batch_cooldown_us = cd;
+      }
       if (st == 304) {
         dst.err = 0;
         dst.not_modified = true;
@@ -644,6 +804,9 @@ int OneDriveApi::revalidate_batch(const std::vector<DriveItem> &items,
 
     for (size_t k = 0; k < seen.size(); k++) {
       if (!seen[k]) (*out)[off + k].err = -EAGAIN;
+    }
+    if (batch_cooldown_us > 0 && pacer_) {
+      pacer_->notify_throttle(batch_cooldown_us);
     }
     LOG_INFO("onedrive batch revalidated ` items via /$batch", end - off);
   }
@@ -681,8 +844,10 @@ int OneDriveApi::find_children(const std::string &parent_id,
   auto doc = parse_json(resp.body);
   if (!doc) return -EPROTO;
   DriveItem item;
-  // Names match case-insensitively on the server; keep only exact matches.
-  if (parse_and_cache_item(doc, &item) && item.name == name) {
+  // Names match case-insensitively on the server; keep exact (or NFC-equivalent
+  // for macOS NFD inputs) matches.
+  if (parse_and_cache_item(doc, &item) &&
+      utf8_names_equivalent_nfc(item.name, name)) {
     out->push_back(std::move(item));
   }
   return 0;
@@ -770,6 +935,15 @@ ssize_t OneDriveApi::ranged_get(const DriveItem &item, std::string url,
     if (resp.status == 416) return 0;
     if (!resp.ok()) return error_from_response(req, resp);
     if (resp.status == 200 && offset > 0) return -EIO;
+    if (resp.status == 206 && item.size > 0) {
+      uint64_t cdn_total = 0;
+      if (parse_content_range_total(resp.header("Content-Range"), &cdn_total) &&
+          cdn_total != item.size) {
+        LOG_WARN(
+            "onedrive CDN Content-Range total (`) differs from cached size (`) for ` (possible SharePoint property promotion)",
+            cdn_total, item.size, item.id);
+      }
+    }
     return static_cast<ssize_t>(resp.sink_bytes);
   }
   return -EPROTO;
@@ -854,8 +1028,7 @@ int OneDriveApi::create_folder(const std::string &parent_id,
                "\",\"folder\":{},\"@microsoft.graph.conflictBehavior\":\"fail\"}";
     r = fetch_item(req, out);
     if (r == 0) {
-      last_created_folder_id_ = out->id;
-      last_created_folder_us_ = od_steady_now_us();
+      record_recent_mkdir(out->id);
       return 0;
     }
     if (r != -ENOENT || attempt == max_tries) return r;
@@ -879,35 +1052,50 @@ int OneDriveApi::create_empty_file_fallback(const std::string &parent_id,
 }
 
 void OneDriveApi::prune_previous_version(const DriveItem &item) {
-  HttpRequest list_req;
-  list_req.url = item_url_for(item) + "/versions?$select=id";
-  HttpResponse list_resp;
-  if (execute(list_req, list_resp) != 0 || !list_resp.ok()) return;
-  auto doc = parse_json(list_resp.body);
-  auto val = doc ? doc["value"] : JsonNode();
-  if (!val || val.num_children() < 2) return;
-  // Microsoft Graph returns versions newest-first; value[0] is the live
-  // current version, so delete value[1] (the immediately superseded version).
-  for (size_t i = 1; i < val.num_children(); i++) {
-    std::string vid = json_str(val[i]["id"]);
-    if (vid.empty() || vid == "current") continue;
-    HttpRequest del_req;
-    del_req.method = HttpMethod::kDelete;
-    del_req.url = item_url_for(item) + "/versions/" + url_encode(vid);
-    HttpResponse del_resp;
-    execute(del_req, del_resp);
-    break;
+  std::string url = item_url_for(item) + "/versions?$select=id";
+  bool skipped_current = false;
+  constexpr int kMaxPages = 10;
+  for (int page = 0; page < kMaxPages && !url.empty(); page++) {
+    if (!is_same_api_origin(url)) break;
+    HttpRequest list_req;
+    list_req.url = url;
+    HttpResponse list_resp;
+    if (execute(list_req, list_resp) != 0 || !list_resp.ok()) return;
+    auto doc = parse_json(list_resp.body);
+    auto val = doc ? doc["value"] : JsonNode();
+    if (!val) return;
+    for (size_t i = 0; i < val.num_children(); i++) {
+      std::string vid = json_str(val[i]["id"]);
+      if (vid.empty() || vid == "current") {
+        skipped_current = true;
+        continue;
+      }
+      // Microsoft Graph returns versions newest-first; skip the live current
+      // version (first entry on page 0) and delete all older versions.
+      if (!skipped_current) {
+        skipped_current = true;
+        continue;
+      }
+      HttpRequest del_req;
+      del_req.method = HttpMethod::kDelete;
+      del_req.url = item_url_for(item) + "/versions/" + url_encode(vid);
+      HttpResponse del_resp;
+      execute(del_req, del_resp);
+    }
+    url = json_str(doc["@odata.nextLink"]);
   }
 }
 
 int OneDriveApi::simple_upload(const std::string &url, UploadSource *src,
                                DriveItem *out,
                                const std::string *expected_version,
-                               bool *payload_too_large) {
+                               bool *payload_too_large,
+                               const CancelTokenPtr &cancel) {
   if (payload_too_large) *payload_too_large = false;
   HttpRequest req;
   req.method = HttpMethod::kPut;
   req.url = url;
+  req.cancel_token = cancel;
   req.add_header("Content-Type", "application/octet-stream");
   apply_write_prefer(req);
   if (expected_version && !expected_version->empty()) {
@@ -931,21 +1119,56 @@ int OneDriveApi::simple_upload(const std::string &url, UploadSource *src,
   return 0;
 }
 
+bool OneDriveApi::probe_final_commit(const std::string &probe_parent_id,
+                                     std::string_view probe_name,
+                                     const std::string &probe_item_id,
+                                     uint64_t total,
+                                     const std::string &expected_qxh,
+                                     DriveItem *out) {
+  DriveItem probed;
+  int pr = -ENOENT;
+  if (!probe_item_id.empty()) {
+    pr = get_item(probe_item_id, &probed);
+  } else if (!probe_parent_id.empty() && !probe_name.empty()) {
+    std::vector<DriveItem> matches;
+    pr = find_children(probe_parent_id, probe_name, &matches);
+    if (pr == 0 && matches.size() == 1) {
+      probed = std::move(matches[0]);
+    } else {
+      pr = -ENOENT;
+    }
+  }
+  if (pr != 0 || probed.is_dir || probed.size != total) return false;
+  if (!expected_qxh.empty() && is_quick_xor_hash(probed.content_hash) &&
+      !should_ignore_hash_mismatch(probe_name)) {
+    if (probed.content_hash != expected_qxh) return false;
+  }
+  *out = std::move(probed);
+  return true;
+}
+
 int OneDriveApi::try_resume_session(UploadSessionState *state,
                                     UploadSource *src, DriveItem *out,
-                                    bool *handled) {
+                                    bool *handled,
+                                    const std::string &probe_parent_id,
+                                    std::string_view probe_name,
+                                    const std::string &probe_item_id) {
   *handled = false;
   if (!state || state->session_url.empty()) return 0;
 
   uint64_t offset = 0;
   bool done = false;
-  int qr = query_session(state->session_url, &offset, out, &done);
+  time_t expiration_ts = 0;
+  int qr = query_session(state->session_url, &offset, out, &done, nullptr,
+                         &expiration_ts, state->cancel_token);
   if (qr == 0) {
     *handled = true;
     if (done) return 0;
     state->committed_offset = offset;
     state->emit_checkpoint();
-    return upload_session_chunks(state->session_url, src, out, offset, state);
+    return upload_session_chunks(state->session_url, src, out, offset, state,
+                                 expiration_ts, probe_parent_id, probe_name,
+                                 probe_item_id);
   }
   if (qr == -ENOENT) {
     LOG_WARN("onedrive saved upload session expired, starting a new session");
@@ -1010,8 +1233,9 @@ int OneDriveApi::upload_new(const std::string &parent_id,
                             DriveItem *out, UploadSessionState *state) {
   int r = ensure_drive();
   if (r < 0) return r;
+  CancelTokenPtr cancel = state ? state->cancel_token : nullptr;
   bool handled = false;
-  int rr = try_resume_session(state, src, out, &handled);
+  int rr = try_resume_session(state, src, out, &handled, parent_id, name, "");
   if (!handled) {
     const uint64_t cutoff = std::min<uint64_t>(cfg_.upload_cutoff,
                                                kSimpleUploadLimit);
@@ -1024,11 +1248,12 @@ int OneDriveApi::upload_new(const std::string &parent_id,
       // covers a concurrent creation by another client.
       if (use_simple) {
         bool too_large = false;
-        int sr = simple_upload(child_url(parent_id, name) +
-                                   "/content?@microsoft.graph.conflictBehavior="
-                                   "replace&$select=" +
-                                   kSelect,
-                               src, out, nullptr, &too_large);
+        int sr = simple_upload(
+            child_url(parent_id, name,
+                      "/content?@microsoft.graph.conflictBehavior=replace"
+                      "&$select=" +
+                          std::string(kSelect)),
+            src, out, nullptr, &too_large, cancel);
         if (sr < 0 && src->size() == 0 && (sr == -EINVAL || sr == -EIO)) {
           // SharePoint quirk: 0-byte PUT /content may fail; fall back to
           // POST /children with {"file":{}}.
@@ -1045,13 +1270,16 @@ int OneDriveApi::upload_new(const std::string &parent_id,
         }
       }
       if (!handled) {
-        rr = session_upload(child_url(parent_id, name) + "/createUploadSession",
-                            src, out, state);
+        rr = session_upload(
+            child_url(parent_id, name, "/createUploadSession"), src, out, state,
+            nullptr, parent_id, name, "");
       }
       if (rr != -ENOENT || attempt == max_tries) break;
       LOG_WARN("onedrive post-mkdir 404 uploading under `, retrying (`/`)",
                parent_id, attempt, max_tries - 1);
-      sleep_us(retry_.delay_us(attempt));
+      if (!sleep_us_cancelable(retry_.delay_us(attempt), cancel)) {
+        return -ECANCELED;
+      }
     }
   }
   if (rr == 0) {
@@ -1066,8 +1294,10 @@ int OneDriveApi::upload_replace(const DriveItem &item, UploadSource *src,
                                 const std::string *expected_version) {
   int r = ensure_drive();
   if (r < 0) return r;
+  CancelTokenPtr cancel = state ? state->cancel_token : nullptr;
   bool handled = false;
-  int rr = try_resume_session(state, src, out, &handled);
+  int rr = try_resume_session(state, src, out, &handled, item.parent_id,
+                              item.name, item.id);
   if (!handled) {
     const uint64_t cutoff = std::min<uint64_t>(cfg_.upload_cutoff,
                                                kSimpleUploadLimit);
@@ -1076,7 +1306,16 @@ int OneDriveApi::upload_replace(const DriveItem &item, UploadSource *src,
     if (use_simple) {
       bool too_large = false;
       int sr = simple_upload(item_url_for(item) + "/content?$select=" + kSelect,
-                             src, out, expected_version, &too_large);
+                             src, out, expected_version, &too_large, cancel);
+      if (sr < 0 && src->size() == 0 && (sr == -EINVAL || sr == -EIO) &&
+          !item.parent_id.empty() && !item.name.empty() &&
+          (!expected_version || expected_version->empty())) {
+        // SharePoint quirk: 0-byte PUT /items/{id}/content can fail; fall back
+        // to POST /children with conflictBehavior=replace.
+        LOG_WARN("onedrive 0-byte replace PUT failed (`), falling back to POST /children for `",
+                 sr, item.name);
+        sr = create_empty_file_fallback(item.parent_id, item.name, out);
+      }
       if (!too_large) {
         rr = sr;
         handled = true;
@@ -1087,7 +1326,8 @@ int OneDriveApi::upload_replace(const DriveItem &item, UploadSource *src,
     }
     if (!handled) {
       rr = session_upload(item_url_for(item) + "/createUploadSession", src, out,
-                          state, expected_version);
+                          state, expected_version, item.parent_id, item.name,
+                          item.id);
     }
   }
   if (rr == 0) {
@@ -1102,19 +1342,30 @@ int OneDriveApi::upload_replace(const DriveItem &item, UploadSource *src,
 }
 
 int OneDriveApi::query_session(const std::string &upload_url, uint64_t *offset,
-                               DriveItem *out, bool *done) {
+                               DriveItem *out, bool *done,
+                               uint64_t *range_end_out, time_t *expiration_out,
+                               const CancelTokenPtr &cancel) {
+  if (range_end_out) *range_end_out = UINT64_MAX;
   HttpRequest req;
   req.url = upload_url;
   req.authenticated = false;
+  req.cancel_token = cancel;
   HttpResponse resp;
   int r = execute(req, resp);
   if (r < 0) return r;
   if (!resp.ok()) return error_from_response(req, resp);
   auto doc = parse_json(resp.body);
   if (!doc) return -EPROTO;
+  if (expiration_out) {
+    struct timespec exp_ts {};
+    if (parse_rfc3339(json_str(doc["expirationDateTime"]), &exp_ts)) {
+      *expiration_out = exp_ts.tv_sec;
+    }
+  }
   auto ranges = doc["nextExpectedRanges"];
   if (ranges && ranges.num_children() > 0) {
-    if (!parse_next_expected_range(json_str(ranges[(size_t)0]), offset)) {
+    if (!parse_next_expected_range(json_str(ranges[(size_t)0]), offset,
+                                   range_end_out)) {
       return -EPROTO;
     }
     *done = false;
@@ -1131,10 +1382,14 @@ int OneDriveApi::query_session(const std::string &upload_url, uint64_t *offset,
 int OneDriveApi::session_upload(const std::string &create_url,
                                 UploadSource *src, DriveItem *out,
                                 UploadSessionState *state,
-                                const std::string *expected_version) {
+                                const std::string *expected_version,
+                                const std::string &probe_parent_id,
+                                std::string_view probe_name,
+                                const std::string &probe_item_id) {
   HttpRequest create;
   create.method = HttpMethod::kPost;
   create.url = create_url;
+  create.cancel_token = state ? state->cancel_token : nullptr;
   create.add_header("Content-Type", "application/json");
   apply_write_prefer(create);
   if (expected_version && !expected_version->empty()) {
@@ -1154,18 +1409,29 @@ int OneDriveApi::session_upload(const std::string &create_url,
     LOG_ERROR("onedrive createUploadSession returned no uploadUrl");
     return -EPROTO;
   }
+  time_t expiration_ts = 0;
+  struct timespec exp_ts {};
+  if (cdoc && parse_rfc3339(json_str(cdoc["expirationDateTime"]), &exp_ts)) {
+    expiration_ts = exp_ts.tv_sec;
+  }
   if (state) {
     state->session_url = upload_url;
     state->committed_offset = 0;
     state->emit_checkpoint();
   }
-  return upload_session_chunks(upload_url, src, out, 0, state);
+  return upload_session_chunks(upload_url, src, out, 0, state, expiration_ts,
+                               probe_parent_id, probe_name, probe_item_id);
 }
 
 int OneDriveApi::upload_session_chunks(const std::string &upload_url,
                                        UploadSource *src, DriveItem *out,
                                        uint64_t initial_offset,
-                                       UploadSessionState *state) {
+                                       UploadSessionState *state,
+                                       time_t expiration_ts,
+                                       const std::string &probe_parent_id,
+                                       std::string_view probe_name,
+                                       const std::string &probe_item_id) {
+  CancelTokenPtr cancel_tok = state ? state->cancel_token : nullptr;
   auto cancel = [&]() {
     HttpRequest del;
     del.method = HttpMethod::kDelete;
@@ -1177,20 +1443,42 @@ int OneDriveApi::upload_session_chunks(const std::string &upload_url,
 
   const uint64_t total = src->size();
   uint64_t offset = initial_offset;
+  uint64_t range_end = UINT64_MAX;
   int recoveries = 0;
   while (true) {
+    if (cancel_tok && cancel_tok->is_cancelled()) {
+      cancel();
+      return -ECANCELED;
+    }
+    if (expiration_ts > 0 && time(nullptr) >= expiration_ts) {
+      LOG_WARN("onedrive upload session passed expirationDateTime; aborting session");
+      if (state) {
+        state->session_url.clear();
+        state->committed_offset = 0;
+        state->emit_checkpoint();
+      }
+      return -EIO;
+    }
     if (offset >= total) {
       bool done = false;
-      int qr = query_session(upload_url, &offset, out, &done);
+      int qr = query_session(upload_url, &offset, out, &done, &range_end,
+                             &expiration_ts, cancel_tok);
       if (qr == 0 && done) return 0;
       if (qr < 0) return qr;
       if (offset >= total) return -EPROTO;
     }
     uint64_t len = std::min<uint64_t>(cfg_.upload_chunk_size, total - offset);
+    if (range_end != UINT64_MAX && range_end >= offset) {
+      uint64_t max_allowed = range_end - offset + 1;
+      if (max_allowed < len) len = max_allowed;
+    }
+    const bool sent_final_chunk = (offset + len >= total);
+
     HttpRequest req;
     req.method = HttpMethod::kPut;
     req.url = upload_url;
     req.authenticated = false;  // the uploadUrl is pre-authenticated
+    req.cancel_token = cancel_tok;
     req.body_source = src;
     req.body_offset = offset;
     req.body_size = len;
@@ -1199,15 +1487,27 @@ int OneDriveApi::upload_session_chunks(const std::string &upload_url,
                                         std::to_string(total));
     HttpResponse resp;
     int r = execute(req, resp, false /*resume instead of blind retry*/);
+    if (r == -ECANCELED) {
+      cancel();
+      return -ECANCELED;
+    }
     bool transient = r < 0 || (r == 0 && (is_retryable(resp) ||
                                           resp.status == 416));
     if (!transient) {
       if (resp.status == 202) {
         auto doc = parse_json(resp.body);
+        if (doc) {
+          struct timespec exp_ts {};
+          if (parse_rfc3339(json_str(doc["expirationDateTime"]), &exp_ts)) {
+            expiration_ts = exp_ts.tv_sec;
+          }
+        }
         auto ranges = doc ? doc["nextExpectedRanges"] : JsonNode();
         uint64_t next = offset + len;
+        range_end = UINT64_MAX;
         if (ranges && ranges.num_children() > 0) {
-          parse_next_expected_range(json_str(ranges[(size_t)0]), &next);
+          parse_next_expected_range(json_str(ranges[(size_t)0]), &next,
+                                    &range_end);
         }
         offset = next;
         if (state) {
@@ -1221,6 +1521,15 @@ int OneDriveApi::upload_session_chunks(const std::string &upload_url,
         auto doc = parse_json(resp.body);
         if (!doc || !parse_and_cache_item(doc, out)) return -EPROTO;
         return 0;
+      }
+      if (sent_final_chunk && resp.status == 404) {
+        std::string local_qxh;
+        compute_quick_xor_hash(src, &local_qxh);
+        if (probe_final_commit(probe_parent_id, probe_name, probe_item_id,
+                               total, local_qxh, out)) {
+          LOG_WARN("onedrive final upload chunk returned 404 but target item committed");
+          return 0;
+        }
       }
       int e = error_from_response(req, resp);
       cancel();
@@ -1239,15 +1548,33 @@ int OneDriveApi::upload_session_chunks(const std::string &upload_url,
       if (!state) cancel();
       return r < 0 ? r : error_from_response(req, resp);
     }
-    sleep_us(retry_.delay_us(recoveries, r == 0 ? resp.header("Retry-After")
-                                                : std::string_view()));
+    if (!sleep_us_cancelable(
+            retry_.delay_us(recoveries, r == 0 ? resp.header("Retry-After")
+                                               : std::string_view()),
+            cancel_tok)) {
+      cancel();
+      return -ECANCELED;
+    }
     bool done = false;
-    int qr = query_session(upload_url, &offset, out, &done);
+    int qr = query_session(upload_url, &offset, out, &done, &range_end,
+                           &expiration_ts, cancel_tok);
     if (qr == 0 && !done && state) {
       state->committed_offset = offset;
       state->emit_checkpoint();
     }
     if (qr == -ENOENT) {
+      // If TCP dropped after Graph committed the final fragment, Graph deletes
+      // the session and returns 404. Probe the destination item by size +
+      // QuickXorHash before declaring failure!
+      if (sent_final_chunk) {
+        std::string local_qxh;
+        compute_quick_xor_hash(src, &local_qxh);
+        if (probe_final_commit(probe_parent_id, probe_name, probe_item_id,
+                               total, local_qxh, out)) {
+          LOG_INFO("onedrive confirmed final-chunk commit via destination probe after 404 session close");
+          return 0;
+        }
+      }
       LOG_ERROR("onedrive upload session expired");
       if (state) {
         state->session_url.clear();
@@ -1265,10 +1592,13 @@ int OneDriveApi::move(const DriveItem &item, const std::string &new_parent_id,
                       std::string_view new_name, DriveItem *out) {
   int r = ensure_drive();
   if (r < 0) return r;
+  const bool acting_on_shortcut = !item.local_shortcut_id.empty();
   if (!new_parent_id.empty()) {
-    std::string src_drive = item.remote_drive_id.empty()
-                                ? drive_for_id(item.id)
-                                : item.remote_drive_id;
+    std::string src_drive =
+        acting_on_shortcut
+            ? drive_id_
+            : (item.remote_drive_id.empty() ? drive_for_id(item.id)
+                                            : item.remote_drive_id);
     std::string dst_drive = drive_for_id(new_parent_id);
     if (!src_drive.empty() && !dst_drive.empty() && src_drive != dst_drive) {
       LOG_WARN("onedrive cross-drive move not supported: ` (`) -> ` (`)",
@@ -1276,12 +1606,41 @@ int OneDriveApi::move(const DriveItem &item, const std::string &new_parent_id,
       return -EXDEV;
     }
   }
+  const std::string target_url = local_or_item_url(item) + "?$select=" + kSelect;
+  const bool same_parent =
+      new_parent_id.empty() || new_parent_id == item.parent_id;
+  const bool case_only = same_parent &&
+                         !item.name.empty() &&
+                         item.name != new_name &&
+                         ascii_equals_ignore_case(item.name, new_name);
+  const bool is_root_dst =
+      !root_id_.empty() &&
+      ((!new_parent_id.empty() && new_parent_id == root_id_) ||
+       (new_parent_id.empty() && item.parent_id == root_id_));
+
+  if (case_only) {
+    // OneDrive treats filenames case-insensitively and rejects foo.txt ->
+    // FOO.txt with 409 nameAlreadyExists; perform a 2-step temp-name PATCH.
+    std::string tmp_name =
+        ".ossfs2_case_" + (acting_on_shortcut ? item.local_shortcut_id : item.id);
+    HttpRequest tmp_req;
+    tmp_req.method = HttpMethod::kPatch;
+    tmp_req.url = target_url;
+    tmp_req.add_header("Content-Type", "application/json");
+    apply_write_prefer(tmp_req);
+    tmp_req.body = "{\"name\":\"" + json_escape(tmp_name) + "\"}";
+    DriveItem mid;
+    int tr = fetch_item(tmp_req, &mid);
+    if (tr < 0) return tr;
+  }
+
   HttpRequest req;
   req.method = HttpMethod::kPatch;
-  req.url = item_url_for(item) + "?$select=" + kSelect;
+  req.url = target_url;
   req.add_header("Content-Type", "application/json");
   apply_write_prefer(req);
-  req.body = "{\"name\":\"" + json_escape(to_remote_name(new_name)) + "\"";
+  req.body = "{\"name\":\"" + json_escape(to_remote_name(new_name, is_root_dst)) +
+             "\"";
   if (!new_parent_id.empty()) {
     req.body += ",\"parentReference\":{\"id\":\"" + json_escape(new_parent_id) +
                 "\"}";
@@ -1293,13 +1652,16 @@ int OneDriveApi::move(const DriveItem &item, const std::string &new_parent_id,
 int OneDriveApi::remove(const DriveItem &item) {
   int r = ensure_drive();
   if (r < 0) return r;
+  // For remoteItem shortcuts, always delete the user's local shortcut pointer
+  // instead of deleting the sharer's source item in another drive!
+  const std::string target_url = local_or_item_url(item);
   HttpRequest req;
-  if (cfg_.hard_delete) {
+  if (cfg_.hard_delete && item.local_shortcut_id.empty()) {
     req.method = HttpMethod::kPost;
-    req.url = item_url_for(item) + "/permanentDelete";
+    req.url = target_url + "/permanentDelete";
   } else {
     req.method = HttpMethod::kDelete;
-    req.url = item_url_for(item);
+    req.url = target_url;
   }
   apply_write_prefer(req);
   HttpResponse resp;
@@ -1327,15 +1689,21 @@ int OneDriveApi::remove_batch(const std::vector<DriveItem> &items) {
     std::string body = "{\"requests\":[";
     for (size_t i = off; i < end; i++) {
       if (i > off) body += ',';
-      const std::string drv = items[i].remote_drive_id.empty()
-                                  ? drive_for_id(items[i].id)
-                                  : items[i].remote_drive_id;
+      const bool is_shortcut = !items[i].local_shortcut_id.empty();
+      const std::string drv =
+          is_shortcut ? drive_id_
+                      : (items[i].remote_drive_id.empty()
+                             ? drive_for_id(items[i].id)
+                             : items[i].remote_drive_id);
+      const std::string &target_id =
+          is_shortcut ? items[i].local_shortcut_id : items[i].id;
+      const bool do_hard = cfg_.hard_delete && !is_shortcut;
       std::string rel = "/drives/" + url_encode(drv) + "/items/" +
-                        url_encode(items[i].id);
-      if (cfg_.hard_delete) rel += "/permanentDelete";
+                        url_encode(target_id);
+      if (do_hard) rel += "/permanentDelete";
       body += "{\"id\":\"" + std::to_string(i - off) + "\",\"method\":\"" +
-              std::string(cfg_.hard_delete ? "POST" : "DELETE") +
-              "\",\"url\":\"" + json_escape(rel) + "\"";
+              std::string(do_hard ? "POST" : "DELETE") + "\",\"url\":\"" +
+              json_escape(rel) + "\"";
       if (cfg_.bypass_shared_lock) {
         body += ",\"headers\":{\"Prefer\":\"bypass-shared-lock\"}";
       }
@@ -1363,9 +1731,19 @@ int OneDriveApi::remove_batch(const std::vector<DriveItem> &items) {
     auto doc = parse_json(resp.body);
     auto responses = doc ? doc["responses"] : JsonNode();
     std::vector<int> statuses(end - off, -1);
+    uint64_t batch_cooldown_us = 0;
     for (size_t i = 0; responses && i < responses.num_children(); i++) {
-      std::string rid = json_str(responses[i]["id"]);
-      int st = static_cast<int>(json_int(responses[i]["status"], -1));
+      auto entry = responses[i];
+      std::string rid = json_str(entry["id"]);
+      int st = static_cast<int>(json_int(entry["status"], -1));
+      if (st == 429 || st == 503 || st == 509) {
+        auto hdrs = entry["headers"];
+        std::string ra =
+            hdrs ? json_str(hdrs["Retry-After"], json_str(hdrs["retry-after"]))
+                 : std::string();
+        uint64_t cd = retry_.delay_us(1, ra);
+        if (cd > batch_cooldown_us) batch_cooldown_us = cd;
+      }
       if (!rid.empty()) {
         char *ep = nullptr;
         unsigned long idx = strtoul(rid.c_str(), &ep, 10);
@@ -1374,12 +1752,16 @@ int OneDriveApi::remove_batch(const std::vector<DriveItem> &items) {
         }
       }
     }
+    if (batch_cooldown_us > 0 && pacer_) {
+      pacer_->notify_throttle(batch_cooldown_us);
+    }
 
     for (size_t k = 0; k < statuses.size(); k++) {
       int st = statuses[k];
       if ((st >= 200 && st < 300) || st == 404) {
         download_urls_->erase(items[off + k].id);
-      } else if (st == -1 || RetryPolicy::is_retryable_status(st)) {
+      } else if (st == -1 || RetryPolicy::is_retryable_status(st) ||
+                 st == 423 || st == 509) {
         int sr = remove(items[off + k]);
         if (sr < 0 && sr != -ENOENT && first_err == 0) first_err = sr;
       } else {
@@ -1432,14 +1814,31 @@ int OneDriveApi::set_mtime(const DriveItem &item, struct timespec mtime,
   apply_write_prefer(req);
   req.body = "{\"fileSystemInfo\":{\"lastModifiedDateTime\":\"" +
              format_rfc3339_utc(mtime.tv_sec) + "\"}}";
-  return fetch_item(req, out);
+  r = fetch_item(req, out);
+  if (r == 0 && cfg_.no_versions && !out->is_dir) {
+    // SharePoint Online creates a new document version on metadata PATCH.
+    prune_previous_version(*out);
+  }
+  return r;
 }
 
 int OneDriveApi::copy(const DriveItem &src, const std::string &dst_parent_id,
                       std::string_view dst_name, DriveItem *out) {
   int r = ensure_drive();
   if (r < 0) return r;
+  std::string src_drive =
+      src.remote_drive_id.empty() ? drive_for_id(src.id) : src.remote_drive_id;
   std::string dst_drive = drive_for_id(dst_parent_id);
+  {
+    std::lock_guard<std::mutex> lk(provider_shared_->od_mu);
+    if (!src_drive.empty() && !dst_drive.empty() && src_drive != dst_drive &&
+        provider_shared_->od_drive_type == "personal") {
+      LOG_WARN("onedrive personal cross-drive copy not supported: ` -> `",
+               src_drive, dst_drive);
+      return -EXDEV;
+    }
+  }
+  const bool is_root_dst = !root_id_.empty() && dst_parent_id == root_id_;
   HttpRequest req;
   req.method = HttpMethod::kPost;
   // Pass conflictBehavior=replace and Prefer: respond-async so OneDrive for
@@ -1449,7 +1848,8 @@ int OneDriveApi::copy(const DriveItem &src, const std::string &dst_parent_id,
   req.add_header("Prefer", cfg_.bypass_shared_lock
                                ? "respond-async, bypass-shared-lock"
                                : "respond-async");
-  req.body = "{\"name\":\"" + json_escape(to_remote_name(dst_name)) +
+  req.body = "{\"name\":\"" +
+             json_escape(to_remote_name(dst_name, is_root_dst)) +
              "\",\"parentReference\":{\"driveId\":\"" + json_escape(dst_drive) +
              "\",\"id\":\"" + json_escape(dst_parent_id) + "\"}}";
   HttpResponse resp;
@@ -1489,10 +1889,30 @@ int OneDriveApi::copy(const DriveItem &src, const std::string &dst_parent_id,
     if (status == "completed") {
       std::string res_id = json_str(doc["resourceId"]);
       if (res_id.empty()) return -EPROTO;
+      // Query dst_drive (not primary drive_base_) so copying into a remoteItem
+      // folder resolves the new item instead of 404ing.
+      if (!dst_drive.empty() && dst_drive != drive_id_) {
+        remember_remote_drive(res_id, dst_drive);
+        HttpRequest get_req;
+        get_req.url = item_url_in_drive(dst_drive, res_id) + "?$select=" + kSelect;
+        get_req.accept_gzip = true;
+        int gr = fetch_item(get_req, out);
+        if (gr == 0 && out->remote_drive_id.empty()) {
+          out->remote_drive_id = dst_drive;
+        }
+        return gr;
+      }
       return get_item(res_id, out);
     }
-    if (status == "failed") {
-      LOG_ERROR("onedrive server-side copy failed for `", src.id);
+    if (status == "failed" || status == "deleteFailed") {
+      std::string err_code = json_str(doc["error"]["code"]);
+      std::string err_msg = json_str(doc["error"]["message"]);
+      LOG_ERROR("onedrive server-side copy failed for `: status=` code=` msg=`",
+                src.id, status, err_code, err_msg);
+      if (err_code.rfind("AccessDenied", 0) == 0 ||
+          err_code == "accessDenied") {
+        return -EACCES;
+      }
       return -EIO;
     }
     // If monitor endpoint directly returned a driveItem without status wrapper.
@@ -1580,13 +2000,13 @@ int OneDriveApi::get_item_permissions(const DriveItem &item,
 }
 
 int OneDriveApi::init_change_token(std::string *token) {
-  if (cfg_.shared_with_me) return -ENOTSUP;
+  if (cfg_.shared_with_me || cfg_.region == "cn") return -ENOTSUP;
   int r = ensure_drive();
   if (r < 0) return r;
   bool tried_scoped = !cfg_.root_folder_id.empty();
-  std::string url = tried_scoped
-                        ? (item_url(cfg_.root_folder_id) + "/delta?token=latest")
-                        : (drive_base_ + "/root/delta?token=latest");
+  std::string url =
+      (tried_scoped ? item_url(cfg_.root_folder_id) : (drive_base_ + "/root")) +
+      "/delta?token=latest&$select=" + kSelect;
   constexpr int kMaxPages = 50;
   for (int page = 0; page < kMaxPages; page++) {
     if (!is_same_api_origin(url)) {
@@ -1606,7 +2026,7 @@ int OneDriveApi::init_change_token(std::string *token) {
       LOG_WARN("onedrive scoped delta for ` rejected (HTTP `); falling back to /root/delta",
                cfg_.root_folder_id, resp.status);
       tried_scoped = false;
-      url = drive_base_ + "/root/delta?token=latest";
+      url = drive_base_ + "/root/delta?token=latest&$select=" + kSelect;
       page--;
       continue;
     }
@@ -1638,7 +2058,10 @@ int OneDriveApi::init_change_token(std::string *token) {
 
 int OneDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
                                 std::string *change_token_out) {
-  if (!id_cache || root.id.empty() || cfg_.shared_with_me) return -ENOTSUP;
+  if (!id_cache || root.id.empty() || cfg_.shared_with_me ||
+      cfg_.region == "cn") {
+    return -ENOTSUP;
+  }
   int r = ensure_drive();
   if (r < 0) return r;
 
@@ -1746,8 +2169,37 @@ int OneDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
     dirs_loaded++;
     entries_loaded += children.size();
     for (const auto &ch : children) {
-      if (ch.is_dir && ch.remote_drive_id.empty()) {
+      if (!ch.is_dir) continue;
+      if (ch.remote_drive_id.empty()) {
         q.push({ch.id, join_path(dir_path, ch.name)});
+      } else if (cfg_.expose_remote_items &&
+                 entries_loaded < kMaxFastListItems) {
+        // Hydrate remoteItem shared folders via BFS list_children since
+        // primary drive /delta does not enumerate cross-drive descendants.
+        std::queue<std::pair<DriveItem, std::string>> rq;
+        rq.push({ch, join_path(dir_path, ch.name)});
+        size_t remote_dirs = 0;
+        while (!rq.empty() && remote_dirs < 64 &&
+               entries_loaded < kMaxFastListItems) {
+          auto [rdir, rpath] = std::move(rq.front());
+          rq.pop();
+          register_item_context(rdir);
+          std::vector<DriveItem> rchildren;
+          std::string rtok;
+          int lr = 0;
+          do {
+            lr = list_children(rdir.id, &rchildren, &rtok, default_page_size());
+          } while (lr == 0 && !rtok.empty() &&
+                   rchildren.size() + entries_loaded < kMaxFastListItems);
+          if (lr < 0) continue;
+          id_cache->sync_dir_children(rpath, rchildren);
+          dirs_loaded++;
+          remote_dirs++;
+          entries_loaded += rchildren.size();
+          for (const auto &rc : rchildren) {
+            if (rc.is_dir) rq.push({rc, join_path(rpath, rc.name)});
+          }
+        }
       }
     }
   }
@@ -1760,7 +2212,7 @@ int OneDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
 }
 
 int OneDriveApi::poll_changes(const std::string &token, ChangeFeedResult *out) {
-  if (cfg_.shared_with_me) return -ENOTSUP;
+  if (cfg_.shared_with_me || cfg_.region == "cn") return -ENOTSUP;
   int r = ensure_drive();
   if (r < 0) return r;
   out->next_token.clear();
@@ -1789,9 +2241,14 @@ int OneDriveApi::poll_changes(const std::string &token, ChangeFeedResult *out) {
     HttpResponse resp;
     r = execute(req, resp);
     if (r < 0) return r;
-    if (resp.status == 410) {
-      // Delta token expired (resyncRequired): signal cache reset & re-init.
-      LOG_WARN("onedrive delta token expired (HTTP 410); resetting cache");
+    const bool delta_resync_400 =
+        resp.status == 400 &&
+        (resp.body.find("resyncRequired") != std::string::npos ||
+         resp.body.find("syncStateNotFound") != std::string::npos);
+    if (resp.status == 410 || delta_resync_400) {
+      // Delta token expired (resyncRequired / syncStateNotFound): reset cache.
+      LOG_WARN("onedrive delta token expired (HTTP `); resetting cache",
+               resp.status);
       out->reset = true;
       out->changes.clear();
       return init_change_token(&out->next_token);
@@ -1856,14 +2313,19 @@ int OneDriveApi::poll_changes(const std::string &token, ChangeFeedResult *out) {
 class OneDriveStreamingUpload final : public StreamingUploadHandle {
  public:
   OneDriveStreamingUpload(OneDriveApi *api, std::string upload_url,
-                          std::string name, bool is_replace,
-                          uint64_t total_size, uint64_t chunk_size)
+                          std::string parent_id, std::string name,
+                          std::string replace_item_id, bool is_replace,
+                          uint64_t total_size, uint64_t chunk_size,
+                          time_t expiration_ts)
       : api_(api),
         upload_url_(std::move(upload_url)),
+        parent_id_(std::move(parent_id)),
         name_(std::move(name)),
+        replace_item_id_(std::move(replace_item_id)),
         is_replace_(is_replace),
         total_size_(total_size),
-        chunk_size_(chunk_size) {}
+        chunk_size_(chunk_size),
+        expiration_ts_(expiration_ts) {}
 
   ~OneDriveStreamingUpload() override {
     if (!finished_ && !aborted_) abort();
@@ -1953,10 +2415,20 @@ class OneDriveStreamingUpload final : public StreamingUploadHandle {
     IovecUploadSource src(&iov, 1);
 
     uint64_t cur = frag_start;
+    uint64_t range_end = UINT64_MAX;
     int recoveries = 0;
     while (cur < frag_end) {
+      if (expiration_ts_ > 0 && time(nullptr) >= expiration_ts_) {
+        LOG_WARN("onedrive streaming session expired for `", name_);
+        return -EIO;
+      }
       uint64_t sub_off = cur - frag_start;
       uint64_t sub_len = frag_end - cur;
+      if (range_end != UINT64_MAX && range_end >= cur) {
+        uint64_t max_allowed = range_end - cur + 1;
+        if (max_allowed < sub_len) sub_len = max_allowed;
+      }
+      const bool sent_final_chunk = (cur + sub_len >= total_size_);
       HttpRequest req;
       req.method = HttpMethod::kPut;
       req.url = upload_url_;
@@ -1977,10 +2449,18 @@ class OneDriveStreamingUpload final : public StreamingUploadHandle {
       if (!transient) {
         if (resp.status == 202) {
           auto doc = parse_json(resp.body);
+          if (doc) {
+            struct timespec exp_ts {};
+            if (parse_rfc3339(json_str(doc["expirationDateTime"]), &exp_ts)) {
+              expiration_ts_ = exp_ts.tv_sec;
+            }
+          }
           auto ranges = doc ? doc["nextExpectedRanges"] : JsonNode();
           uint64_t next = cur + sub_len;
+          range_end = UINT64_MAX;
           if (ranges && ranges.num_children() > 0) {
-            parse_next_expected_range(json_str(ranges[(size_t)0]), &next);
+            parse_next_expected_range(json_str(ranges[(size_t)0]), &next,
+                                      &range_end);
           }
           if (next < frag_start) return -EIO;
           cur = std::min(next, frag_end);
@@ -2009,7 +2489,8 @@ class OneDriveStreamingUpload final : public StreamingUploadHandle {
           recoveries, r == 0 ? resp.header("Retry-After") : std::string_view()));
       bool done = false;
       uint64_t qoff = cur;
-      int qr = api_->query_session(upload_url_, &qoff, out, &done);
+      int qr = api_->query_session(upload_url_, &qoff, out, &done, &range_end,
+                                   &expiration_ts_);
       if (qr == 0 && done) {
         offset_ = frag_end;
         finished_ = true;
@@ -2019,6 +2500,14 @@ class OneDriveStreamingUpload final : public StreamingUploadHandle {
         if (qoff < frag_start) return -EIO;
         cur = std::min(qoff, frag_end);
       } else if (qr == -ENOENT) {
+        if (sent_final_chunk &&
+            api_->probe_final_commit(parent_id_, name_, replace_item_id_,
+                                     total_size_, qxh_.final_base64(), out)) {
+          LOG_INFO("onedrive streaming confirmed final-chunk commit via destination probe after 404");
+          offset_ = frag_end;
+          finished_ = true;
+          return 0;
+        }
         return -EIO;
       }
     }
@@ -2028,10 +2517,13 @@ class OneDriveStreamingUpload final : public StreamingUploadHandle {
 
   OneDriveApi *api_;
   std::string upload_url_;
+  std::string parent_id_;
   std::string name_;
+  std::string replace_item_id_;
   bool is_replace_ = false;
   uint64_t total_size_ = 0;
   uint64_t chunk_size_ = 0;
+  time_t expiration_ts_ = 0;
   uint64_t offset_ = 0;
   QuickXorHasher qxh_;
   bool finished_ = false;
@@ -2061,13 +2553,16 @@ int OneDriveApi::begin_streaming_upload(
   std::string create_url =
       replace_item != nullptr
           ? (item_url_for(*replace_item) + "/createUploadSession")
-          : (child_url(parent_id, name) + "/createUploadSession");
+          : child_url(parent_id, name, "/createUploadSession");
 
   HttpRequest req;
   req.method = HttpMethod::kPost;
   req.url = create_url;
   req.add_header("Content-Type", "application/json");
   apply_write_prefer(req);
+  if (replace_item != nullptr && !replace_item->etag.empty()) {
+    req.add_header("If-Match", replace_item->etag);
+  }
   req.body = "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\"}}";
   HttpResponse resp;
   r = execute(req, resp);
@@ -2079,11 +2574,17 @@ int OneDriveApi::begin_streaming_upload(
     LOG_ERROR("onedrive streaming createUploadSession returned no uploadUrl");
     return -EPROTO;
   }
+  time_t expiration_ts = 0;
+  struct timespec exp_ts {};
+  if (doc && parse_rfc3339(json_str(doc["expirationDateTime"]), &exp_ts)) {
+    expiration_ts = exp_ts.tv_sec;
+  }
 
   uint64_t chunk_sz = streaming_chunk_size(chunk_size_hint);
   *handle_out = std::make_unique<OneDriveStreamingUpload>(
-      this, std::move(upload_url), std::string(name), replace_item != nullptr,
-      known_total_size, chunk_sz);
+      this, std::move(upload_url), parent_id, std::string(name),
+      replace_item ? replace_item->id : std::string(), replace_item != nullptr,
+      known_total_size, chunk_sz, expiration_ts);
   return 0;
 }
 
@@ -2092,10 +2593,12 @@ int OneDriveApi::begin_streaming_upload(
 std::unique_ptr<ICloudDriveApi> new_onedrive_api(
     const CloudDriveConfig &cfg, std::shared_ptr<OAuthTokenManager> tokens,
     std::unique_ptr<IHttpTransport> transport,
-    std::shared_ptr<DownloadUrlCache> download_urls) {
+    std::shared_ptr<DownloadUrlCache> download_urls,
+    std::shared_ptr<CloudProviderShared> provider_shared) {
   return std::make_unique<OneDriveApi>(cfg, std::move(tokens),
                                        std::move(transport),
-                                       std::move(download_urls));
+                                       std::move(download_urls),
+                                       std::move(provider_shared));
 }
 
 }  // namespace clouddrive

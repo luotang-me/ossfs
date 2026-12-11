@@ -18,6 +18,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <photon/common/timeout.h>
 #include <photon/net/http/client.h>
 #include <photon/net/security-context/tls-stream.h>
@@ -30,8 +31,10 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -69,6 +72,43 @@ void sleep_us(uint64_t us) {
     photon::thread_usleep(us);
   } else {
     std::this_thread::sleep_for(std::chrono::microseconds(us));
+  }
+}
+
+bool sleep_us_cancelable(uint64_t us, const CancelTokenPtr &cancel) {
+  if (!cancel) {
+    sleep_us(us);
+    return true;
+  }
+  if (cancel->is_cancelled()) return false;
+  constexpr uint64_t kSliceUs = 50ULL * 1000;
+  uint64_t rem = us;
+  while (rem > 0) {
+    if (cancel->is_cancelled()) return false;
+    uint64_t step = std::min<uint64_t>(rem, kSliceUs);
+    sleep_us(step);
+    rem -= step;
+  }
+  return !cancel->is_cancelled();
+}
+
+void fsync_dir(const std::string &dir) {
+  if (dir.empty()) return;
+  int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd >= 0) {
+    (void)::fsync(fd);
+    ::close(fd);
+  }
+}
+
+void fsync_parent_dir(const std::string &path) {
+  size_t slash = path.rfind('/');
+  if (slash == std::string::npos) {
+    fsync_dir(".");
+  } else if (slash == 0) {
+    fsync_dir("/");
+  } else {
+    fsync_dir(path.substr(0, slash));
   }
 }
 
@@ -340,8 +380,26 @@ size_t EndpointSelector::select(const std::vector<std::string> &keys,
   return best;
 }
 
+void EndpointSelector::prune_if_needed() {
+  if (stats_.size() < kMaxEntries) return;
+  std::vector<std::pair<uint64_t, std::string>> order;
+  order.reserve(stats_.size());
+  for (const auto &[k, st] : stats_) {
+    order.emplace_back(st.last_used_us, k);
+  }
+  size_t to_evict = stats_.size() / 2;
+  std::nth_element(
+      order.begin(), order.begin() + static_cast<ptrdiff_t>(to_evict),
+      order.end(),
+      [](const auto &a, const auto &b) { return a.first < b.first; });
+  for (size_t i = 0; i < to_evict; i++) {
+    stats_.erase(order[i].second);
+  }
+}
+
 void EndpointSelector::report_success(const std::string &key, uint64_t rtt_us) {
   if (key.empty()) return;
+  if (stats_.find(key) == stats_.end()) prune_if_needed();
   auto &st = stats_[key];
   double sample = static_cast<double>(std::max<uint64_t>(rtt_us, 1));
   if (st.samples == 0) {
@@ -351,12 +409,15 @@ void EndpointSelector::report_success(const std::string &key, uint64_t rtt_us) {
   }
   st.samples++;
   st.fail_until_us = 0;
+  st.last_used_us = steady_now_us();
 }
 
 void EndpointSelector::report_failure(const std::string &key, uint64_t now_us) {
   if (key.empty()) return;
+  if (stats_.find(key) == stats_.end()) prune_if_needed();
   auto &st = stats_[key];
   st.fail_until_us = now_us + fail_cooldown_us_;
+  st.last_used_us = now_us;
 }
 
 void EndpointSelector::clear() {
@@ -365,6 +426,9 @@ void EndpointSelector::clear() {
 }
 
 struct SharedEndpointResolver::Impl {
+  static constexpr size_t kMaxCacheHosts = 2048;
+  static constexpr size_t kMaxDnsWorkers = 4;
+
   struct CacheEntry {
     std::vector<photon::net::IPAddr> ipv4;
     std::vector<photon::net::IPAddr> ipv6;
@@ -374,19 +438,121 @@ struct SharedEndpointResolver::Impl {
     uint64_t expire_at_us = 0;
   };
 
-  Impl(uint64_t ttl_us, uint64_t cooldown_us)
-      : dns_ttl_us(ttl_us), selector(cooldown_us) {}
+  struct InflightResolve {
+    std::string host;
+    std::mutex mu;
+    bool done = false;
+    bool ok = false;
+    CacheEntry entry;
+  };
+
+  Impl(uint64_t ttl_us, uint64_t cooldown_us,
+       std::atomic<uint64_t> *fetches_counter)
+      : dns_ttl_us(ttl_us),
+        fetches(fetches_counter),
+        selector(cooldown_us) {}
+
+  ~Impl() {
+    {
+      std::lock_guard<std::mutex> lk(pool_mu);
+      stopping = true;
+    }
+    pool_cv.notify_all();
+    for (auto &t : workers) {
+      if (t.joinable()) t.join();
+    }
+  }
+
+  void enqueue_resolve(std::shared_ptr<InflightResolve> req) {
+    std::lock_guard<std::mutex> lk(pool_mu);
+    if (stopping) {
+      std::lock_guard<std::mutex> rlk(req->mu);
+      req->done = true;
+      req->ok = false;
+      return;
+    }
+    queue.push_back(std::move(req));
+    if (workers.size() < kMaxDnsWorkers && workers.size() < queue.size()) {
+      workers.emplace_back([this]() { worker_loop(); });
+    }
+    pool_cv.notify_one();
+  }
+
+  void worker_loop() {
+    while (true) {
+      std::shared_ptr<InflightResolve> req;
+      {
+        std::unique_lock<std::mutex> lk(pool_mu);
+        pool_cv.wait(lk, [&]() { return stopping || !queue.empty(); });
+        if (stopping && queue.empty()) return;
+        req = std::move(queue.front());
+        queue.pop_front();
+      }
+      if (fetches) fetches->fetch_add(1, std::memory_order_relaxed);
+      std::vector<photon::net::IPAddr> all;
+      photon::net::gethostbyname(req->host, all);
+
+      CacheEntry fresh;
+      auto append_unique = [](std::vector<photon::net::IPAddr> &dst,
+                              photon::net::IPAddr addr) {
+        if (std::find(dst.begin(), dst.end(), addr) == dst.end()) {
+          dst.push_back(addr);
+        }
+      };
+      for (const auto &addr : all) {
+        if (addr.is_ipv4()) {
+          append_unique(fresh.ipv4, addr);
+        } else if (addr.is_ipv6()) {
+          append_unique(fresh.ipv6, addr);
+        }
+      }
+      fresh.next_v4 = 0;
+      fresh.next_v6 = 0;
+      fresh.prefer_v6 = fresh.ipv4.empty() && !fresh.ipv6.empty();
+      fresh.expire_at_us = steady_now_us() + dns_ttl_us;
+      bool ok = !fresh.ipv4.empty() || !fresh.ipv6.empty();
+
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        auto iit = inflight.find(req->host);
+        if (iit != inflight.end() && iit->second.get() == req.get()) {
+          inflight.erase(iit);
+        }
+        if (ok) {
+          if (cache.size() >= kMaxCacheHosts &&
+              cache.find(req->host) == cache.end()) {
+            cache.clear();
+          }
+          cache[req->host] = fresh;
+        }
+      }
+      {
+        std::lock_guard<std::mutex> rlk(req->mu);
+        req->entry = std::move(fresh);
+        req->ok = ok;
+        req->done = true;
+      }
+    }
+  }
 
   const uint64_t dns_ttl_us;
+  std::atomic<uint64_t> *fetches = nullptr;
   std::mutex mu;
   std::unordered_map<std::string, CacheEntry> cache;
-  std::unordered_set<std::string> resolving;
+  std::unordered_map<std::string, std::shared_ptr<InflightResolve>> inflight;
   EndpointSelector selector;
+
+  std::mutex pool_mu;
+  std::condition_variable pool_cv;
+  std::deque<std::shared_ptr<InflightResolve>> queue;
+  std::vector<std::thread> workers;
+  bool stopping = false;
 };
 
 SharedEndpointResolver::SharedEndpointResolver(uint64_t dns_ttl_us,
                                                uint64_t fail_cooldown_us)
-    : impl_(std::make_unique<Impl>(dns_ttl_us, fail_cooldown_us)) {}
+    : impl_(std::make_unique<Impl>(dns_ttl_us, fail_cooldown_us,
+                                   &dns_fetches_)) {}
 
 SharedEndpointResolver::~SharedEndpointResolver() = default;
 
@@ -398,7 +564,7 @@ size_t SharedEndpointResolver::cache_size() {
 void SharedEndpointResolver::clear() {
   std::lock_guard<std::mutex> lk(impl_->mu);
   impl_->cache.clear();
-  impl_->resolving.clear();
+  impl_->inflight.clear();
   impl_->selector.clear();
 }
 
@@ -490,63 +656,12 @@ class CloudDriveResolver : public photon::net::Resolver {
  private:
   using CacheEntry = SharedEndpointResolver::Impl::CacheEntry;
 
+  using InflightResolve = SharedEndpointResolver::Impl::InflightResolve;
+
   struct LastPicked {
     photon::net::IPAddr ip;
     uint64_t seq = 0;
   };
-
-  struct ResolveCtx {
-    std::string host;
-    photon::spinlock lock;
-    std::vector<photon::net::IPAddr> addrs;
-    bool ready = false;
-    photon::semaphore sem{0};
-  };
-
-  bool fetch_fresh(std::string_view host, CacheEntry *out) {
-    shared_->dns_fetches_.fetch_add(1, std::memory_order_relaxed);
-    auto ctx = std::make_shared<ResolveCtx>();
-    ctx->host = std::string(host);
-    std::thread([ctx]() {
-      std::vector<photon::net::IPAddr> resolved;
-      photon::net::gethostbyname(ctx->host, resolved);
-      {
-        SCOPED_LOCK(ctx->lock);
-        ctx->addrs = std::move(resolved);
-        ctx->ready = true;
-      }
-      ctx->sem.signal(1);
-    }).detach();
-
-    ctx->sem.wait(1, kDnsResolveTimeoutUs);
-    std::vector<photon::net::IPAddr> all;
-    {
-      SCOPED_LOCK(ctx->lock);
-      if (!ctx->ready) return false;
-      all = std::move(ctx->addrs);
-    }
-
-    auto append_unique = [](std::vector<photon::net::IPAddr> &dst,
-                            photon::net::IPAddr addr) {
-      if (std::find(dst.begin(), dst.end(), addr) == dst.end()) {
-        dst.push_back(addr);
-      }
-    };
-    out->ipv4.clear();
-    out->ipv6.clear();
-    for (const auto &addr : all) {
-      if (addr.is_ipv4()) {
-        append_unique(out->ipv4, addr);
-      } else if (addr.is_ipv6()) {
-        append_unique(out->ipv6, addr);
-      }
-    }
-    out->next_v4 = 0;
-    out->next_v6 = 0;
-    out->prefer_v6 = out->ipv4.empty() && !out->ipv6.empty();
-    out->expire_at_us = steady_now_us() + shared_->impl_->dns_ttl_us;
-    return !out->ipv4.empty() || !out->ipv6.empty();
-  }
 
   photon::net::IPAddr pick_from_locked(
       const std::vector<photon::net::IPAddr> &vec, size_t &idx,
@@ -602,46 +717,68 @@ class CloudDriveResolver : public photon::net::Resolver {
       std::string_view host, Delegate<bool, photon::net::IPAddr> filter) {
     std::string key(host);
     auto &imp = *shared_->impl_;
-    bool owns_fetch = false;
+    std::shared_ptr<InflightResolve> inflight;
+    bool enqueue = false;
 
-    for (int wait = 0; wait < 200; wait++) {
+    {
       uint64_t now = steady_now_us();
+      std::lock_guard<std::mutex> lk(imp.mu);
+      auto it = imp.cache.find(key);
+      if (it != imp.cache.end() && it->second.expire_at_us > now &&
+          entry_has_allowed_family(it->second)) {
+        auto ip = pick_entry_locked(it->second, filter, now);
+        record_last_picked(key, ip);
+        return ip;
+      }
+      auto iit = imp.inflight.find(key);
+      if (iit != imp.inflight.end()) {
+        inflight = iit->second;
+      } else {
+        inflight = std::make_shared<InflightResolve>();
+        inflight->host = key;
+        imp.inflight[key] = inflight;
+        enqueue = true;
+      }
+    }
+
+    if (enqueue) {
+      imp.enqueue_resolve(inflight);
+    }
+
+    // Wait cooperatively (without blocking the Photon vCPU or spawning extra
+    // threads) until the single-flight DNS lookup finishes or times out.
+    uint64_t deadline = steady_now_us() + kDnsResolveTimeoutUs;
+    bool ok = false;
+    while (true) {
       {
-        std::lock_guard<std::mutex> lk(imp.mu);
-        auto it = imp.cache.find(key);
-        if (it != imp.cache.end() && it->second.expire_at_us > now &&
-            entry_has_allowed_family(it->second)) {
-          auto ip = pick_entry_locked(it->second, filter, now);
-          record_last_picked(key, ip);
-          return ip;
-        }
-        if (imp.resolving.insert(key).second) {
-          owns_fetch = true;
+        std::lock_guard<std::mutex> rlk(inflight->mu);
+        if (inflight->done) {
+          ok = inflight->ok;
           break;
         }
       }
+      if (steady_now_us() >= deadline) break;
       sleep_us(5000);
     }
 
-    CacheEntry fresh;
-    bool ok = fetch_fresh(host, &fresh);
+    if (!ok) {
+      LOG_ERROR("cloud drive DNS resolution for '`' failed", host);
+      return photon::net::IPAddr();
+    }
 
     photon::net::IPAddr ip;
     {
       uint64_t now = steady_now_us();
       std::lock_guard<std::mutex> lk(imp.mu);
-      if (owns_fetch) imp.resolving.erase(key);
-      if (ok) {
-        auto &slot = imp.cache[key];
-        slot = std::move(fresh);
-        if (entry_has_allowed_family(slot)) {
-          ip = pick_entry_locked(slot, filter, now);
+      auto it = imp.cache.find(key);
+      if (it != imp.cache.end() && entry_has_allowed_family(it->second)) {
+        ip = pick_entry_locked(it->second, filter, now);
+      } else {
+        std::lock_guard<std::mutex> rlk(inflight->mu);
+        if (entry_has_allowed_family(inflight->entry)) {
+          ip = pick_entry_locked(inflight->entry, filter, now);
         }
       }
-    }
-    if (!ok) {
-      LOG_ERROR("cloud drive DNS resolution for '`' failed", host);
-      return photon::net::IPAddr();
     }
     record_last_picked(key, ip);
     return ip;
@@ -660,6 +797,8 @@ struct BodyWriterCtx {
   UploadSource *src;
   uint64_t offset;
   uint64_t size;
+  const CancelToken *cancel = nullptr;
+  bool cancelled = false;
 };
 
 // Streams the request body. photon re-invokes this on a connection-level
@@ -669,6 +808,11 @@ ssize_t body_writer_cb(void *ctx_ptr, photon::net::http::Request *req) {
   std::unique_ptr<char[]> buf(new char[kIoBufSize]);
   uint64_t done = 0;
   while (done < ctx->size) {
+    if (ctx->cancel && ctx->cancel->is_cancelled()) {
+      ctx->cancelled = true;
+      errno = ECANCELED;
+      return -1;
+    }
     size_t n = std::min<uint64_t>(kIoBufSize, ctx->size - done);
     ssize_t r = ctx->src->pread(buf.get(), n, ctx->offset + done);
     if (r != static_cast<ssize_t>(n)) return -1;
@@ -738,6 +882,9 @@ PhotonHttpTransport::~PhotonHttpTransport() {
 
 int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
   resp.clear();
+  if (req.cancel_token && req.cancel_token->is_cancelled()) {
+    return -ECANCELED;
+  }
 
   auto *op = client_->new_operation(to_verb(req.method), req.url);
   if (!op) return -ENOMEM;
@@ -751,8 +898,14 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
   // Status-level retries are done by the caller. Allow one connection-level
   // retry for stale pooled connections.
   op->retry = 1;
+  const bool is_bulk =
+      (req.sink != nullptr || req.body_size >= 1024ULL * 1024);
   uint64_t eff_timeout_us =
       req.timeout_us > 0 ? req.timeout_us : opts_.timeout_us;
+  if (req.timeout_us == 0 && is_bulk && opts_.low_speed_time_sec > 0) {
+    eff_timeout_us =
+        std::max<uint64_t>(eff_timeout_us, 600ULL * 1000 * 1000);
+  }
   op->timeout = photon::Timeout(eff_timeout_us);
 
   bool has_accept_encoding = false;
@@ -770,7 +923,8 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
     op->req.headers.insert("Accept-Encoding", "gzip");
   }
 
-  BodyWriterCtx body_ctx{req.body_source, req.body_offset, req.body_size};
+  BodyWriterCtx body_ctx{req.body_source, req.body_offset, req.body_size,
+                         req.cancel_token.get(), false};
   bool may_have_body = req.method == HttpMethod::kPost ||
                        req.method == HttpMethod::kPut ||
                        req.method == HttpMethod::kPatch;
@@ -788,6 +942,10 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
   uint64_t start_us = steady_now_us();
   int r = op->call();
   uint64_t rtt_us = steady_now_us() - start_us;
+  if (body_ctx.cancelled ||
+      (req.cancel_token && req.cancel_token->is_cancelled())) {
+    return -ECANCELED;
+  }
   if (resolver_ && !host.empty()) {
     auto ip = resolver_->last_resolved_ip(host);
     if (!ip.undefined()) {
@@ -813,6 +971,9 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
   if (req.method != HttpMethod::kHead) {
     std::unique_ptr<char[]> buf(new char[kIoBufSize]);
     while (true) {
+      if (req.cancel_token && req.cancel_token->is_cancelled()) {
+        return -ECANCELED;
+      }
       ssize_t n = op->resp.read(buf.get(), kIoBufSize);
       if (n < 0) {
         int e = errno ? errno : EIO;

@@ -21,6 +21,7 @@
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -234,6 +235,49 @@ bool resolve_onedrive_region(std::string_view region, std::string *auth_host,
   return false;
 }
 
+std::string expand_google_scope_list(std::string_view raw) {
+  std::string result;
+  size_t i = 0;
+  while (i < raw.size()) {
+    while (i < raw.size() &&
+           (std::isspace(static_cast<unsigned char>(raw[i])) ||
+            raw[i] == ',')) {
+      i++;
+    }
+    if (i >= raw.size()) break;
+    size_t start = i;
+    while (i < raw.size() &&
+           !std::isspace(static_cast<unsigned char>(raw[i])) &&
+           raw[i] != ',') {
+      i++;
+    }
+    std::string_view tok = raw.substr(start, i - start);
+    std::string expanded;
+    if (tok.rfind("http://", 0) == 0 || tok.rfind("https://", 0) == 0) {
+      expanded.assign(tok.data(), tok.size());
+    } else if (tok == "drive") {
+      expanded = "https://www.googleapis.com/auth/drive";
+    } else if (tok == "drive.readonly") {
+      expanded = "https://www.googleapis.com/auth/drive.readonly";
+    } else if (tok == "drive.file") {
+      expanded = "https://www.googleapis.com/auth/drive.file";
+    } else if (tok == "drive.appfolder" || tok == "drive.appdata") {
+      expanded = "https://www.googleapis.com/auth/drive.appdata";
+    } else if (tok == "drive.metadata.readonly") {
+      expanded = "https://www.googleapis.com/auth/drive.metadata.readonly";
+    } else if (tok == "drive.metadata") {
+      expanded = "https://www.googleapis.com/auth/drive.metadata";
+    } else if (tok == "drive.photos.readonly") {
+      expanded = "https://www.googleapis.com/auth/drive.photos.readonly";
+    } else {
+      expanded.assign(tok.data(), tok.size());
+    }
+    if (!result.empty()) result += ' ';
+    result += expanded;
+  }
+  return result;
+}
+
 }  // namespace
 
 int CloudDriveConfig::finalize(std::string *error) {
@@ -360,6 +404,9 @@ int CloudDriveConfig::finalize(std::string *error) {
     if (token_url.empty()) token_url = kGoogleTokenUrl;
     if (api_base_url.empty()) api_base_url = kGoogleApiBase;
     if (upload_base_url.empty()) upload_base_url = kGoogleUploadBase;
+    if (!scope.empty()) {
+      scope = expand_google_scope_list(scope);
+    }
   } else if (provider == Provider::kBaidu) {
     if (client_secret.empty()) {
       *error = "\"client_secret\" is required for Baidu Netdisk";
@@ -856,6 +903,7 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
 
   c.token_url = json_str(doc["token_url"]);
   c.scope = json_str(doc["scope"]);
+  c.scope_explicit = !c.scope.empty();
   c.api_base_url = json_str(doc["api_base_url"]);
   c.upload_base_url = json_str(doc["upload_base_url"]);
   c.drive_id = json_str(doc["drive_id"]);
@@ -1081,6 +1129,8 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
   constexpr uint64_t kMaxWaitUs = 120ULL * 1000 * 1000;
 
   std::string refresh_token;
+  std::string prev_access_token;
+  bool rejected_by_caller = false;
   for (uint64_t waited = 0;; waited += kPollUs) {
     {
       std::lock_guard<std::mutex> l(mu_);
@@ -1099,6 +1149,8 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
         }
         refreshing_ = true;
         refresh_token = refresh_token_;
+        prev_access_token = access_token_;
+        rejected_by_caller = rejected;
         break;
       }
     }
@@ -1106,22 +1158,79 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
     sleep_us(kPollUs);
   }
 
-  // This caller owns the refresh; no lock is held during network I/O.
+  // This caller owns the in-process refresh; no mu_ is held during I/O.
+  const bool stateless_auth =
+      use_service_account_ || cfg_.env_auth ||
+      cfg_.auth_mode == "client_credentials";
+
+  // Cross-process flock on <config_path>.lock serializes refresh-token
+  // rotation (critical for Baidu single-use rotating refresh tokens) without
+  // blocking the Photon vCPU.
+  int flock_fd = -1;
+  if (!stateless_auth && !config_path_.empty()) {
+    std::string lock_path = config_path_ + ".lock";
+    int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+      bool locked = false;
+      for (uint64_t w = 0; w < 30ULL * 1000 * 1000; w += kPollUs) {
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+          locked = true;
+          break;
+        }
+        if (errno != EWOULDBLOCK && errno != EINTR) break;
+        sleep_us(kPollUs);
+      }
+      if (locked) {
+        flock_fd = fd;
+      } else {
+        ::close(fd);
+      }
+    }
+  }
+  struct FlockGuard {
+    int fd;
+    ~FlockGuard() {
+      if (fd >= 0) {
+        ::flock(fd, LOCK_UN);
+        ::close(fd);
+      }
+    }
+  } flock_guard{flock_fd};
+
   std::string new_access, new_refresh;
   time_t new_expiry = 0;
-  int r = refresh(transport, refresh_token, &new_access, &new_expiry,
-                  &new_refresh);
-  if (r == 0) {
-    // Still exclusive: refreshing_ keeps other callers from refreshing.
-    // Persist the refreshed access_token/expiry alongside any rotated
-    // refresh_token so subsequent mounts reuse the cached access token instead
-    // of burning single-use rotating refresh tokens (e.g. Baidu Netdisk).
-    // Skip persisting for stateless flows (service_account / client_credentials)
-    // which mint fresh tokens on demand with no rotating refresh token.
-    const bool stateless_auth =
-        use_service_account_ || cfg_.env_auth ||
-        cfg_.auth_mode == "client_credentials";
-    if (!stateless_auth) {
+  int r = 0;
+  bool adopted_from_disk = false;
+
+  // Under the cross-process lock, re-read config_path_ in case another process
+  // already rotated the refresh_token and persisted a fresh access_token.
+  if (flock_fd >= 0) {
+    CloudDriveConfig disk_cfg;
+    std::string load_err;
+    if (load_cloud_drive_config(config_path_, &disk_cfg, &load_err) == 0) {
+      time_t now = time(nullptr);
+      bool disk_valid =
+          !disk_cfg.access_token.empty() &&
+          now + kExpiryMarginSec < disk_cfg.access_token_expiry &&
+          (!rejected_by_caller || disk_cfg.access_token != prev_access_token);
+      if (disk_valid) {
+        new_access = disk_cfg.access_token;
+        new_expiry = disk_cfg.access_token_expiry;
+        if (!disk_cfg.refresh_token.empty()) {
+          new_refresh = disk_cfg.refresh_token;
+        }
+        adopted_from_disk = true;
+      } else if (!disk_cfg.refresh_token.empty() &&
+                 disk_cfg.refresh_token != refresh_token) {
+        refresh_token = disk_cfg.refresh_token;
+      }
+    }
+  }
+
+  if (!adopted_from_disk) {
+    r = refresh(transport, refresh_token, &new_access, &new_expiry,
+                &new_refresh);
+    if (r == 0 && !stateless_auth) {
       const std::string &effective_refresh =
           new_refresh.empty() ? refresh_token : new_refresh;
       persist_tokens(effective_refresh, new_access, new_expiry);
@@ -1159,8 +1268,9 @@ int OAuthTokenManager::build_service_account_jwt(std::string *assertion_out) {
   header += "}";
 
   time_t now = time(nullptr);
-  std::string scope =
-      cfg_.scope.empty() ? std::string(kGoogleDefaultScope) : cfg_.scope;
+  std::string scope = cfg_.scope.empty()
+                          ? std::string(kGoogleDefaultScope)
+                          : expand_google_scope_list(cfg_.scope);
   std::string claims = "{\"iss\":\"" + json_escape(sa_client_email_) +
                        "\",\"scope\":\"" + json_escape(scope) +
                        "\",\"aud\":\"" + json_escape(cfg_.token_url) +
@@ -1250,7 +1360,11 @@ int OAuthTokenManager::refresh(IHttpTransport *transport,
     if (!cfg_.client_secret.empty()) {
       req.body += "&client_secret=" + url_encode(cfg_.client_secret);
     }
-    if (cfg_.provider != Provider::kBaidu && !cfg_.scope.empty()) {
+    // Only send scope on refresh_token when explicitly requested on OneDrive:
+    // Google OAuth2 refresh rejects shorthand/narrowing scope overrides, and
+    // injecting a default OneDrive scope breaks imported read-only/Sites tokens.
+    if (cfg_.provider == Provider::kOneDrive && cfg_.scope_explicit &&
+        !cfg_.scope.empty()) {
       req.body += "&scope=" + url_encode(cfg_.scope);
     }
   }
@@ -1339,6 +1453,7 @@ void OAuthTokenManager::persist_tokens(const std::string &refresh_token,
     ::unlink(tmp.c_str());
     return;
   }
+  fsync_parent_dir(config_path_);
   LOG_INFO("persisted updated OAuth tokens to `", config_path_);
 }
 

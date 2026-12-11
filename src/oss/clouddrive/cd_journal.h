@@ -49,6 +49,9 @@ struct UploadCheckpoint {
   std::string session_url;
   uint64_t committed_offset = 0;
   std::vector<uint64_t> uploaded_parts;
+  // Provider-specific upload host affinity bound to this session_url (e.g.
+  // Baidu locateupload server bound to a single uploadid).
+  std::string upload_base;
 };
 
 // Persisted record for a single dirty upload. Stored as:
@@ -69,6 +72,7 @@ struct UploadJournalEntry {
   std::string session_url;
   uint64_t committed_offset = 0;
   std::vector<uint64_t> uploaded_parts;
+  std::string upload_base;
 
   JournalState state = JournalState::kUploading;
   uint32_t attempts = 0;
@@ -104,9 +108,14 @@ int compute_fd_sha256(int fd, uint64_t size, std::string *hex_out);
 // it is never held across network I/O.
 class UploadJournal {
  public:
+  static constexpr uint32_t kDefaultMaxRetryAttempts = 20;
+
   UploadJournal(std::string dir, Provider provider,
                 uint64_t min_free_bytes = 64ULL * 1024 * 1024,
                 uint64_t max_failed_entries = 100);
+  ~UploadJournal();
+
+  int check_free_space(uint64_t needed_bytes) const;
 
   const std::string &dir() const {
     return dir_;
@@ -182,6 +191,21 @@ class UploadJournal {
   // kUploading) entry for norm_path.
   bool find_active_for_path(const std::string &norm_path,
                             UploadJournalEntry *out);
+  bool has_active_for_path(const std::string &norm_path);
+  bool has_active_under_prefix(const std::string &dir_prefix);
+  bool has_in_flight_under_prefix(const std::string &dir_prefix);
+  std::vector<UploadJournalEntry> list_all_active();
+
+  // Registers an active HTTP CancelToken for an in-flight entry so delete /
+  // rename / overwrite can abort obsolete uploads promptly instead of waiting.
+  void register_cancel_token(const std::string &entry_id, CancelTokenPtr token);
+  void cancel_in_flight_for_path(const std::string &norm_path);
+  void cancel_in_flight_under_prefix(const std::string &dir_prefix);
+
+  // Claims ALL kRetryPending entries under dir_prefix (regardless of
+  // next_retry_at / debounce timers) whose paths are not in flight.
+  std::vector<UploadJournalEntry> claim_entries_under_prefix(
+      const std::string &dir_prefix);
 
   // Returns all active (kRetryPending / kUploading) entries whose immediate
   // parent path equals dir_path (for overlaying in list_dir).
@@ -249,7 +273,6 @@ class UploadJournal {
   void remove_files(const std::string &entry_id);
   std::string next_entry_id_locked();
   bool verify_data_file(const UploadJournalEntry &entry) const;
-  int check_free_space(uint64_t needed_bytes) const;
   void collect_excess_terminal_locked(std::vector<std::string> *to_remove);
 
   static std::string serialize_entry(const UploadJournalEntry &entry);
@@ -259,6 +282,7 @@ class UploadJournal {
   const Provider provider_;
   const uint64_t min_free_bytes_;
   const uint64_t max_failed_entries_;
+  int lock_fd_ = -1;
 
   std::mutex mu_;
   uint64_t seq_ = 0;
@@ -267,6 +291,7 @@ class UploadJournal {
   std::unordered_map<std::string, std::string> path_to_id_;
   std::unordered_set<std::string> in_flight_;
   std::unordered_set<std::string> in_flight_paths_;
+  std::unordered_map<std::string, CancelTokenPtr> cancel_tokens_;
 };
 
 }  // namespace clouddrive

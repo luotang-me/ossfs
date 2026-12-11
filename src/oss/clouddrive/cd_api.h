@@ -45,12 +45,14 @@ struct UploadSessionState {
   std::string session_url;
   uint64_t committed_offset = 0;
   std::vector<uint64_t> uploaded_parts;
+  std::string upload_base;
+  CancelTokenPtr cancel_token;
   std::function<void(const UploadCheckpoint &)> on_checkpoint;
 
   void emit_checkpoint() const {
     if (on_checkpoint) {
-      on_checkpoint(
-          UploadCheckpoint{session_url, committed_offset, uploaded_parts});
+      on_checkpoint(UploadCheckpoint{session_url, committed_offset,
+                                     uploaded_parts, upload_base});
     }
   }
 };
@@ -67,6 +69,7 @@ class DownloadUrlCache {
   void put(const std::string &id, const std::string &version, std::string url,
            uint64_t custom_ttl_us = 0);
   void erase(const std::string &id);
+  void erase_prefix(const std::string &prefix);
   void erase_if_version(const std::string &id, const std::string &version);
   // Single-flight coordination across per-vCPU API instances so concurrent
   // cold reads on the same item do not stampede metadata/redirect endpoints.
@@ -98,7 +101,8 @@ class TpsPacer {
  public:
   explicit TpsPacer(uint64_t rate_per_sec, uint64_t burst = 0);
 
-  void acquire();
+  // Acquires a pacing token. Returns false if cancelled before acquiring.
+  bool acquire(const CancelTokenPtr &cancel = nullptr);
   // Broadcasts a process-wide throttle cooldown (e.g. HTTP 429/503/509 or
   // Retry-After) across all vCPUs/coroutines even when rate_per_sec == 0.
   void notify_throttle(uint64_t cooldown_us);
@@ -474,6 +478,13 @@ class CloudApiBase : public ICloudDriveApi {
     return false;
   }
 
+  // Optional hook invoked on every received HTTP response (e.g. OneDrive
+  // proactive RateLimit-* 2xx throttling).
+  virtual void on_response(const HttpRequest &req, const HttpResponse &resp) {
+    (void)req;
+    (void)resp;
+  }
+
   // Maps a non-2xx response to a negative errno and logs it.
   virtual int error_from_response(const HttpRequest &req,
                                   const HttpResponse &resp) const = 0;
@@ -488,27 +499,67 @@ class CloudApiBase : public ICloudDriveApi {
   RetryPolicy retry_;
 };
 
+// Process-wide provider auxiliary caches shared across per-vCPU API instances
+// (never holds any mutex across network I/O).
+struct CloudProviderShared {
+  // OneDrive: bounded remoteItem drive_id map + recent mkdir grace state.
+  std::mutex od_mu;
+  std::unordered_map<std::string, std::string> od_remote_drives;
+  std::string od_last_created_folder_id;
+  uint64_t od_last_created_folder_us = 0;
+  std::string od_drive_type;  // "personal", "business", "documentLibrary"
+  std::atomic<size_t> od_root_prefix_utf16{0};
+
+  // Google Drive: shared resource_keys, TTL-bounded shortcut target probe
+  // cache, and process-wide export_cache.
+  struct ShortcutProbe {
+    bool ok = false;
+    uint64_t expire_at_us = 0;
+  };
+  struct ExportCacheEntry {
+    std::string version;
+    std::string bytes;
+    uint64_t expire_at_us = 0;
+  };
+  std::mutex gd_mu;
+  std::unordered_map<std::string, std::string> gd_resource_keys;
+  std::unordered_map<std::string, ShortcutProbe> gd_shortcut_ok;
+  std::unordered_map<std::string, ExportCacheEntry> gd_export_cache;
+
+  // Baidu Netdisk: process-wide uinfo/VIP tier probe cache with retry TTL.
+  std::mutex bd_mu;
+  bool bd_vip_probing = false;
+  int64_t bd_vip_type = -1;
+  uint64_t bd_detected_slice_size = 0;
+  uint64_t bd_vip_expire_at_us = 0;
+};
+
 std::unique_ptr<ICloudDriveApi> new_google_drive_api(
     const CloudDriveConfig &cfg, std::shared_ptr<OAuthTokenManager> tokens,
-    std::unique_ptr<IHttpTransport> transport);
+    std::unique_ptr<IHttpTransport> transport,
+    std::shared_ptr<CloudProviderShared> provider_shared = nullptr);
 
 std::unique_ptr<ICloudDriveApi> new_onedrive_api(
     const CloudDriveConfig &cfg, std::shared_ptr<OAuthTokenManager> tokens,
     std::unique_ptr<IHttpTransport> transport,
-    std::shared_ptr<DownloadUrlCache> download_urls = nullptr);
+    std::shared_ptr<DownloadUrlCache> download_urls = nullptr,
+    std::shared_ptr<CloudProviderShared> provider_shared = nullptr);
 
 std::unique_ptr<ICloudDriveApi> new_baidu_drive_api(
     const CloudDriveConfig &cfg, std::shared_ptr<OAuthTokenManager> tokens,
     std::unique_ptr<IHttpTransport> transport,
-    std::shared_ptr<DownloadUrlCache> download_urls = nullptr);
+    std::shared_ptr<DownloadUrlCache> download_urls = nullptr,
+    std::shared_ptr<CloudProviderShared> provider_shared = nullptr);
 
 // Parses "bytes=0-1234" (Google 308 Range header). Returns the next offset
 // to send (1235), or 0 when the header is absent or malformed.
 uint64_t parse_committed_range(std::string_view range_header);
 
-// Parses the start of the first OneDrive nextExpectedRanges entry
-// ("26214400-" or "0-1234"). Returns false when malformed.
-bool parse_next_expected_range(std::string_view range, uint64_t *start);
+// Parses a OneDrive nextExpectedRanges entry ("26214400-" or "0-1234").
+// Sets *start; when end is non-null, sets *end to the inclusive upper bound or
+// UINT64_MAX if open-ended. Returns false when malformed.
+bool parse_next_expected_range(std::string_view range, uint64_t *start,
+                               uint64_t *end = nullptr);
 
 // Computes lowercase hex MD5 / SHA-1 / SHA-256 over [offset, offset + len) of src.
 int compute_md5_hex(UploadSource *src, uint64_t offset, uint64_t len,

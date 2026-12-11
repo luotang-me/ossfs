@@ -81,6 +81,15 @@ struct DriveItem {
   // holds remoteItem.parentReference.driveId so item requests target
   // /drives/{remote_drive_id}/items/{id}. Empty means the mount's primary drive.
   std::string remote_drive_id;
+  // For OneDrive remoteItem shortcuts mounted in the user's primary drive:
+  // preserves the local wrapper item ID so DELETE/move acts on the user's
+  // shortcut pointer rather than deleting or moving the sharer's source item.
+  std::string local_shortcut_id;
+  // For Google Drive shortcuts: targetResourceKey propagated across vCPUs.
+  std::string target_resource_key;
+  // For Google Drive legacy multi-parent items: full parents[] list so moves
+  // and deletes can guard against teamDrivesParentLimit and cross-folder loss.
+  std::vector<std::string> all_parents;
   // True when remote item cannot be modified (e.g. Google Drive
   // capabilities.canEdit == false, trashed_only, or exported virtual docs).
   bool read_only = false;
@@ -139,11 +148,28 @@ bool is_quick_xor_hash(std::string_view s);
 bool ascii_equals_ignore_case(std::string_view a, std::string_view b);
 
 // Reversible rclone-compatible filename encoding for OneDrive / SharePoint:
-// maps illegal Windows/SharePoint characters (\ : * ? " < > |), leading/trailing
-// spaces, trailing '.', leading '~', and Windows reserved names (CON/PRN/AUX/
-// NUL/COM0-9/LPT0-9/desktop.ini) to fullwidth/symbol Unicode equivalents.
-std::string encode_onedrive_name(std::string_view name);
+// maps illegal Windows/SharePoint characters (\ : * ? " < > |), control chars
+// (0x00-0x1F, 0x7F), leading/trailing spaces, trailing '.', leading '~',
+// SharePoint reserved names (_vti_, .lock, CLOCK$, root forms), and Windows
+// reserved names (CON/PRN/AUX/NUL/COM0-9/LPT0-9/desktop.ini) to Unicode
+// equivalents.
+std::string encode_onedrive_name(std::string_view name,
+                                 bool is_root_child = false);
 std::string decode_onedrive_name(std::string_view name);
+
+// Reversible filename encoding for Google Drive / Baidu Netdisk (escapes '/'
+// and control chars / Baidu illegal chars to fullwidth/symbol equivalents so
+// files containing '/' are not silently dropped from POSIX listings).
+std::string encode_gdrive_name(std::string_view name);
+std::string decode_gdrive_name(std::string_view name);
+std::string encode_baidu_name(std::string_view name);
+std::string decode_baidu_name(std::string_view name);
+
+// Checks whether two UTF-8 strings are equal (with lightweight ASCII/common
+// Latin NFD combining acute/grave/umlaut/tilde/ring/cedilla normalization so
+// macOS NFD filenames match OneDrive NFC names).
+bool utf8_names_equivalent_nfc(std::string_view a, std::string_view b);
+std::string normalize_utf8_nfc_basic(std::string_view s);
 
 // Returns the number of UTF-16 code units required to represent a UTF-8 string
 // (SharePoint Online / OneDrive path limits are measured in UTF-16 code units).
