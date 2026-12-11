@@ -1,0 +1,169 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <sys/types.h>
+#include <sys/uio.h>
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "cd_oauth.h"
+#include "cd_util.h"
+
+namespace OssFileSystem {
+namespace clouddrive {
+
+// Derives a mount-isolated persistent read-cache directory when
+// cfg.read_cache_dir is omitted. Returns empty string if neither is set.
+std::string derive_read_cache_dir(const CloudDriveConfig &cfg,
+                                  const std::string &base_temp_dir);
+
+// Process-wide persistent local sparse-block read cache (comparable to
+// `rclone --vfs-cache-mode=full` for reads).
+//
+// Each cached (provider, effective_id, version) tuple is stored as two mode-0600
+// files in a mode-0700 directory:
+//   <dir>/<key>.sparse : POSIX sparse file sized to file_size; only populated
+//                        block_size ranges allocate real disk blocks.
+//   <dir>/<key>.meta   : Atomic binary bitmap + metadata protected by CRC32.
+//
+// Thread safety: mu_ is never held across network I/O or large data copies.
+// Open file descriptors survive concurrent LRU eviction, and per-key pinning
+// + invalidation generations prevent stale writes from resurrecting evicted
+// or overwritten items.
+class SparseReadCache {
+ public:
+  SparseReadCache(std::string dir, uint64_t max_bytes,
+                  uint64_t block_size = 1024ULL * 1024);
+
+  int init();
+
+  const std::string &dir() const {
+    return dir_;
+  }
+  uint64_t max_bytes() const {
+    return max_bytes_;
+  }
+  uint64_t block_size() const {
+    return block_size_;
+  }
+
+  static std::string make_key(Provider provider,
+                              const std::string &effective_id,
+                              const std::string &version);
+
+  bool has_range(const std::string &key, uint64_t file_size, uint64_t offset,
+                 uint64_t len);
+
+  // Serves [offset, offset + sum(iov)) from local sparse cache if all covering
+  // blocks are populated. Returns bytes read on hit, or -ENOENT on miss.
+  ssize_t read_to_iov(const std::string &key, uint64_t file_size,
+                      uint64_t offset, const struct iovec *iov, int iovcnt);
+
+  // Serves [obj_offset, obj_offset + count) into dst_fd at fd_offset if all
+  // covering blocks are populated. Returns bytes read on hit, or -ENOENT on
+  // miss.
+  ssize_t read_to_fd(const std::string &key, uint64_t file_size, int dst_fd,
+                     off_t fd_offset, uint64_t obj_offset, size_t count);
+
+  // Persists one or more block-aligned blocks into <key>.sparse and updates the
+  // atomic .meta bitmap. Enforces max_bytes_ via LRU eviction.
+  int write_aligned_blocks(const std::string &key, const std::string &item_id,
+                           uint64_t file_size, uint64_t aligned_offset,
+                           const void *data, size_t len);
+
+  // Removes all cached versions associated with item_id.
+  void invalidate_item(const std::string &item_id);
+
+  // Evicts unpinned entries idle for at least max_age_sec seconds.
+  // When now_sec == 0, uses std::time(nullptr). Returns evicted count.
+  size_t evict_expired(uint64_t max_age_sec, uint64_t now_sec = 0);
+
+  // Single-flight guard for async read-ahead on (key, block_idx).
+  // Returns false if the block is already present in cache or currently being
+  // prefetched.
+  bool try_begin_prefetch(const std::string &key, uint64_t file_size,
+                          uint64_t block_idx);
+  void end_prefetch(const std::string &key, uint64_t block_idx);
+
+  // Drops all cached entries on disk and in memory.
+  void clear();
+
+  uint64_t total_present_bytes();
+  size_t entry_count();
+  uint64_t hits() const {
+    return hits_.load(std::memory_order_relaxed);
+  }
+  uint64_t misses() const {
+    return misses_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  struct EntryMeta {
+    std::string key;
+    std::string item_id;
+    uint64_t file_size = 0;
+    uint64_t block_size = 0;
+    uint64_t last_access_sec = 0;
+    uint64_t present_bytes = 0;
+    std::vector<uint8_t> bitmap;
+  };
+
+  std::string sparse_path(const std::string &key) const {
+    return dir_ + "/" + key + ".sparse";
+  }
+  std::string meta_path(const std::string &key) const {
+    return dir_ + "/" + key + ".meta";
+  }
+
+  static bool range_covered(const EntryMeta &e, uint64_t offset, uint64_t len);
+  static uint64_t compute_present_bytes(const EntryMeta &e);
+  static std::string serialize_meta(const EntryMeta &e);
+  static bool parse_meta(const std::string &key, std::string_view raw,
+                         EntryMeta *out);
+
+  int open_for_read_locked(const std::string &key, uint64_t file_size,
+                           uint64_t offset, uint64_t len);
+  int persist_meta_file(const EntryMeta &e, uint64_t tmp_seq);
+  void remove_entry_files(const std::string &key);
+  void collect_lru_victims_locked(const std::string &exclude_key,
+                                  std::vector<std::string> *victims);
+
+  const std::string dir_;
+  const uint64_t max_bytes_;
+  const uint64_t block_size_;
+
+  std::mutex mu_;
+  uint64_t seq_ = 0;
+  uint64_t total_present_bytes_ = 0;
+  std::unordered_map<std::string, EntryMeta> entries_;
+  std::unordered_map<std::string, std::unordered_set<std::string>> item_to_keys_;
+  std::unordered_map<std::string, uint32_t> pinned_;
+  std::unordered_map<std::string, uint64_t> invalidate_gen_;
+  std::unordered_set<std::string> prefetching_;
+  std::atomic<uint64_t> hits_{0};
+  std::atomic<uint64_t> misses_{0};
+};
+
+}  // namespace clouddrive
+}  // namespace OssFileSystem

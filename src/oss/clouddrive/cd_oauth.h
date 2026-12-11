@@ -1,0 +1,374 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <time.h>
+
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+#include "cd_http.h"
+#include "cd_util.h"
+
+namespace OssFileSystem {
+namespace clouddrive {
+
+// Mount configuration, read from the JSON file given by
+// --cloud_drive_config. The file holds secrets and should be mode 0600.
+//
+// {
+//   "provider": "onedrive" | "gdrive",
+//   "client_id": "...", "client_secret": "...",
+//   "refresh_token": "...",            // or rclone style {"token": {...}}
+//   "drive_id": "...",                 // OneDrive Business / SharePoint
+//   "root_folder_id": "...",           // mount a sub folder
+//   ...
+// }
+struct CloudDriveConfig {
+  Provider provider = Provider::kUnknown;
+
+  std::string client_id;
+  std::string client_secret;
+  std::string refresh_token;
+  // Optional cached access token (e.g. from `rclone authorize`).
+  std::string access_token;
+  time_t access_token_expiry = 0;
+
+  std::string token_url;
+  std::string scope;
+  std::string api_base_url;
+  std::string upload_base_url;
+
+  std::string drive_id;
+  std::string root_folder_id;
+
+  // OneDrive / SharePoint enterprise & national cloud options:
+  // region: "" / "global", "cn" (21Vianet), "us" (US Gov L4), "us_dod" (L5),
+  // "de" (Germany). Automatically selects token_url & api_base_url when unset.
+  std::string region;
+  std::string tenant_id;
+  std::string site_id;
+  std::string user_id;
+  // "oauth" (default delegated refresh_token) or "client_credentials" (app-only).
+  std::string auth_mode;
+  // OneDrive: expose remoteItem (shared folders/files from other drives) using
+  // cross-drive routing (/drives/{remote_drive_id}/items/{id}).
+  bool expose_remote_items = false;
+  // OneDrive: bypass recycle bin via POST /items/{id}/permanentDelete.
+  bool hard_delete = false;
+  // OneDrive: prune the immediately preceding file version after an overwrite.
+  bool no_versions = false;
+  // OneDrive: reversible rclone-compatible encoding for illegal Windows /
+  // SharePoint filename characters and reserved names.
+  bool encode_filenames = false;
+  // OneDrive / SharePoint: ignore QuickXorHash mismatch for Microsoft Office
+  // / OpenDocument files modified server-side by SharePoint property promotion.
+  bool ignore_office_hash = false;
+  // Skip post-upload content hash verification globally (OneDrive / Google Drive).
+  bool skip_hash_check = false;
+  // OneDrive / SharePoint: send Prefer: forceInfectedDownload on downloads so
+  // false-positive AV-flagged files remain readable when explicitly allowed.
+  bool av_override = false;
+  // OneDrive / SharePoint: send Prefer: bypass-shared-lock on write/move/
+  // delete/mtime mutations to bypass Office co-authoring shared locks (423).
+  bool bypass_shared_lock = false;
+  // SharePoint / OneDrive decoded relative path limit in UTF-16 code units
+  // (Microsoft SharePoint Online enforces 400 characters; 0 disables check).
+  uint64_t sharepoint_max_path_len = 400;
+  // When true (or automatically when site_id is configured), reject OneDrive
+  // mutations exceeding sharepoint_max_path_len upfront with -ENAMETOOLONG;
+  // when false, log an actionable warning before issuing the remote request.
+  bool strict_sharepoint_path_check = false;
+  // OneDrive / Google Drive: simple single-request upload cutoff in bytes
+  // (default 4 MiB on OneDrive, 5 MiB on Google Drive; set 0 to force
+  // resumable upload sessions for all non-empty files).
+  uint64_t upload_cutoff = 4ULL * 1024 * 1024;
+  bool upload_cutoff_explicit = false;
+  // OneDrive: hash verification algorithm ("auto", "quickxor", "sha1",
+  // "sha256", or "none").
+  std::string hash_type = "auto";
+  // OneDrive: optional custom reverse-proxy host for download URLs (e.g.
+  // "https://proxy.example.com" or "proxy.example.com").
+  std::string custom_host;
+  // OneDrive / SharePoint: optional custom Graph/SharePoint tenant base URL
+  // and API version override (used when api_base_url is not explicitly set).
+  std::string tenant_url;
+  std::string tenant_api_version;
+  // OneDrive: public share link defaults for `ossfs2 link` / createLink API.
+  // link_scope: "anonymous" (default), "organization", "users".
+  // link_type: "view" (default), "edit", "embed".
+  std::string link_scope = "anonymous";
+  std::string link_type = "view";
+  std::string link_password;
+
+  // Google Drive: move deleted items to the trash instead of deleting them.
+  bool use_trash = true;
+  // Google Drive: expose native Google Docs/Sheets/Slides/Drawings as read-only
+  // exported files (.docx/.xlsx/.pptx/.png via GET /files/{id}/export).
+  bool export_google_docs = false;
+  // Google Drive: custom export format overrides, comma-separated
+  // "type:ext" pairs (e.g. "document:pdf,spreadsheet:csv,presentation:pdf,drawing:svg").
+  std::string export_formats;
+  // Google Drive: comma-separated source file extensions (or "ext:type" pairs,
+  // e.g. "docx,xlsx,pptx,csv,md:document") to convert into native Google
+  // Workspace Docs/Sheets/Slides/Drawings on upload.
+  std::string import_formats;
+  // Google Drive: strip the source file extension when importing via
+  // import_formats (matches rclone --drive-allow-import-name-change).
+  bool allow_import_name_change = false;
+  // Google Drive: expose shortcut items (application/vnd.google-apps.shortcut)
+  // transparently resolving to their target files/folders.
+  bool expose_shortcuts = false;
+  // Google Drive: Shared Drive (Team Drive) ID. Routes root, listing, and
+  // changes polling with corpora=drive&driveId=<team_drive_id>.
+  std::string team_drive_id;
+  // Google Drive: pass acknowledgeAbuse=true when downloading flagged files.
+  bool acknowledge_abuse = false;
+  // Google Drive: fast-fail (return -ENOSPC immediately instead of retrying)
+  // when hitting the 750 GiB/day userRateLimitExceeded upload quota.
+  bool stop_on_upload_limit = false;
+  // Google Drive: fast-fail (return -EDQUOT immediately instead of retrying)
+  // when hitting downloadQuotaExceeded on GET downloads.
+  bool stop_on_download_limit = false;
+  // Google Drive: pin uploaded file revisions forever (keepRevisionForever=true).
+  bool keep_revision_forever = false;
+  // Google Drive: restrict listings and lookups to starred items (starred = true).
+  bool starred_only = false;
+  // Google Drive: hide shortcuts whose target cannot be resolved (404/403).
+  bool skip_dangling_shortcuts = false;
+  // Google Drive: X-Goog-Drive-Resource-Keys header value ("<id>/<key>" or bare
+  // key paired with root_folder_id) for link-shared items requiring resource keys.
+  std::string resource_key;
+  // Google Drive: per-user quota attribution parameter (?quotaUser=...).
+  std::string quota_user;
+  // Google Drive: Service Account JSON key file or inline JSON string for
+  // RS256 JWT authentication (plus optional Workspace user email to impersonate
+  // via JWT "sub"), and env_auth for Google Application Default Credentials
+  // ($GOOGLE_APPLICATION_CREDENTIALS or gcloud ADC JSON).
+  std::string service_account_file;
+  std::string service_account_credentials;
+  bool env_auth = false;
+  std::string impersonate;
+  // Extended metadata opt-ins exposed as read-only xattrs
+  // (user.clouddrive.owner / permissions / labels / web_url).
+  bool metadata_owner = false;
+  bool metadata_permissions = false;
+  bool metadata_labels = false;
+  // Mount virtual "Shared with me" root (Google Drive sharedWithMe = true,
+  // OneDrive /me/drive/sharedWithMe).
+  bool shared_with_me = false;
+  // Google Drive: mount read-only view of trashed files (trashed = true).
+  bool trashed_only = false;
+  // Google Drive: copy the target file's content instead of the shortcut entry
+  // itself on server-side copy_object().
+  bool copy_shortcut_content = false;
+  // Google Drive: skip MD5 checksum verification for items in the Google Photos
+  // space (which Google may re-encode server-side).
+  bool skip_checksum_gphotos = false;
+  // Google Drive: restrict listings and lookups to items owned by "me".
+  bool auth_owner_only = false;
+  // Google Drive: expose createdTime or sharedWithMeTime instead of modifiedTime.
+  bool use_created_date = false;
+  bool use_shared_date = false;
+  // Google Drive: report quotaBytesUsed instead of file size when available.
+  bool size_as_quota = false;
+  // Google Drive: guard fast_list multi-parent queries against the known Google
+  // Drive empty-batch bug (#149522397) by retrying empty batches individually.
+  bool fast_list_bug_fix = true;
+
+  // OneDrive / Google Drive listing page size (1..1000, default 1000).
+  uint64_t list_chunk = 1000;
+
+  // Baidu Netdisk: concurrent superfile2 upload coroutines (1..16, default 4),
+  // low-bandwidth adaptive slice sizing, per-slice superfile2 HTTP timeout
+  // (seconds, 0 = inherit global timeout), and dynamic locateupload server
+  // selection (false sends superfile2 directly to upload_base_url).
+  uint64_t upload_concurrency = 4;
+  bool low_bandwidth_upload_mode = false;
+  uint64_t upload_slice_timeout_sec = 0;
+  bool use_dynamic_upload_api = true;
+
+  bool tls_verify = true;
+  std::string ca_file;
+
+  uint64_t dir_cache_ttl_sec = 300;
+  uint64_t file_cache_ttl_sec = 10;
+  uint64_t upload_chunk_size = 10 * 1024 * 1024;
+  // True when upload_chunk_size was explicitly set in config JSON (disables
+  // automatic Baidu VIP/SVIP uinfo slice-size scaling).
+  bool upload_chunk_size_explicit = false;
+  // Opt-in cold-mount bulk tree hydration (OneDrive /delta full enumeration,
+  // Google Drive batched multi-parent listing).
+  bool fast_list = false;
+
+  // Optional background delta change polling interval in seconds (OneDrive
+  // /root/delta, Google Drive changes.list). 0 disables background polling.
+  // When > 0 and file_cache_ttl_sec is omitted in JSON, file_cache_ttl_sec
+  // defaults to 300 s (5 minutes).
+  uint64_t change_poll_interval_sec = 0;
+
+  // Optional persistent journal directory for crash recovery & resumable
+  // uploads. When empty in writable mounts, derived from --temp_dir.
+  std::string journal_dir;
+  // Replay pending journal entries automatically on mount.
+  bool recover_on_mount = true;
+  // Minimum free local disk bytes required on the journal filesystem before
+  // persisting new upload payloads (returns -ENOSPC instead of filling disk).
+  // 0 disables the free-space watermark check.
+  uint64_t journal_min_free_bytes = 64ULL * 1024 * 1024;
+  // Maximum number of retained kConflict / kFailed journal entries before
+  // oldest entries are pruned automatically. 0 = unlimited.
+  uint64_t journal_max_failed_entries = 100;
+
+  // Opt-in async writeback mode (comparable to rclone --vfs-cache-mode=writes):
+  // fsync/close commits durably to UploadJournal (0600 + fsync + SHA-256) and
+  // returns immediately while background workers upload concurrently.
+  bool async_writeback = false;
+  uint64_t async_writeback_concurrency = 4;
+  uint64_t async_writeback_max_pending_bytes = 512ULL * 1024 * 1024;
+  uint64_t async_writeback_flush_on_unmount_sec = 30;
+  // Optional debounce window (seconds) before queued async uploads start so
+  // rapid repeated writes to the same file coalesce into one upload.
+  uint64_t async_writeback_delay_sec = 0;
+
+  // Opt-in persistent local sparse-block disk read cache (comparable to rclone
+  // --vfs-cache-mode=full). Keyed by provider + item ID + remote version so
+  // remote updates auto-invalidate stale blocks and hits survive remounts.
+  bool read_cache = false;
+  std::string read_cache_dir;
+  uint64_t read_cache_max_bytes = 2ULL * 1024 * 1024 * 1024;
+  uint64_t read_cache_block_size = 1024ULL * 1024;
+  // Optional idle TTL (seconds) for SparseReadCache entries (0 = unlimited).
+  uint64_t read_cache_max_age_sec = 0;
+  // Optional async sequential read-ahead bytes for SparseReadCache (0 = off).
+  uint64_t read_cache_read_ahead = 0;
+
+  // Opt-in persistent local metadata index (atomic binary snapshot + CRC32,
+  // mode 0600) so cold restarts reuse cached directory/file trees (and resume
+  // delta tokens when change_poll_interval_sec > 0) without re-listing.
+  bool persist_meta_cache = false;
+  std::string meta_cache_path;
+  uint64_t meta_cache_max_age_sec = 3600;
+
+  // Optional client-side token-bucket TPS pacer (requests/sec; 0 = unlimited).
+  // Smooths bursty concurrent directory scans and uploads to avoid 429/31034.
+  uint64_t tps_limit = 0;
+  uint64_t tps_burst = 0;
+
+  // Adaptive doubling prefetch chunk size (rclone --vfs-read-chunk-size style):
+  // starts small on random/short reads and doubles on sustained sequential
+  // streams up to adaptive_prefetch_max_size (resetting on random seeks).
+  bool adaptive_prefetch = true;
+  uint64_t adaptive_prefetch_initial_size = 2ULL * 1024 * 1024;
+  uint64_t adaptive_prefetch_max_size = 64ULL * 1024 * 1024;
+
+  // Batch metadata refresh / concurrent stat revalidation: piggybacks expired
+  // directory siblings and coalesces concurrent stale stat calls into native
+  // provider batch requests (OneDrive /$batch up to 20, Google Drive
+  // /batch/drive/v3 up to 100, Baidu filemetas up to 100 fs_ids).
+  bool batch_meta_refresh = true;
+  uint64_t batch_meta_refresh_max_size = 20;
+  uint64_t batch_meta_refresh_coalesce_ms = 0;
+
+  // Opt-in zero-disk sequential streaming chunked upload for newly created or
+  // O_TRUNC-cleared large files. Streams chunks directly to the remote upload
+  // session without writing the file to temp_dir. Non-sequential writes or
+  // providers requiring upfront total length without pre-truncation fall back
+  // transparently to local random-write staging.
+  bool streaming_upload = false;
+  // Streaming upload chunk size in bytes. 0 = auto (provider upload_chunk_size
+  // / Baidu VIP slice size, aligned to provider granularity).
+  uint64_t streaming_upload_chunk_size = 0;
+
+  // HTTP transport backend: "photon" (default, HTTP/1.1 keep-alive pool) or
+  // "curl" (libcurl multi bridged onto Photon epoll with HTTP/2 multiplexing).
+  // Setting enable_http2 = true automatically selects "curl" with HTTP/2.
+  std::string http_transport = "photon";
+  bool enable_http2 = false;
+
+  // Fills provider defaults for endpoints and validates required fields.
+  // Returns 0 or a negative errno with *error describing the problem.
+  int finalize(std::string *error);
+
+  // Serializes the config (used to persist a rotated refresh token).
+  std::string to_json() const;
+};
+
+// Parses a config file body. Returns 0 or a negative errno.
+int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
+                             std::string *error);
+
+// Reads and parses a config file, warning when it is readable by others.
+int load_cloud_drive_config(const std::string &path, CloudDriveConfig *cfg,
+                            std::string *error);
+
+// Process-wide OAuth 2.0 access token holder shared by every per-vCPU store
+// instance. Refreshes use the refresh_token grant.
+//
+// Thread safety: callers run on different photon vCPUs (OS threads). The
+// mutex only guards in-memory state and is never held across network I/O,
+// because blocking a vCPU while another photon thread on it needs the lock
+// would deadlock. A single caller performs the refresh while others poll.
+class OAuthTokenManager {
+ public:
+  OAuthTokenManager(const CloudDriveConfig &cfg, std::string config_path);
+
+  // Returns 0 and sets *token / *generation. Pass force_refresh with the
+  // generation of a token the server rejected (HTTP 401); if another caller
+  // already refreshed since, the new token is returned without a refresh.
+  int get_access_token(IHttpTransport *transport, std::string *token,
+                       uint64_t *generation, bool force_refresh = false,
+                       uint64_t rejected_generation = 0);
+
+  // Seconds before expiry at which a token is treated as expired.
+  static constexpr time_t kExpiryMarginSec = 120;
+  // A failed refresh is not retried by other callers for this long, so a
+  // revoked refresh token does not flood the token endpoint.
+  static constexpr time_t kFailureBackoffSec = 5;
+
+ private:
+  int refresh(IHttpTransport *transport, const std::string &refresh_token,
+              std::string *access_token, time_t *expires_at,
+              std::string *new_refresh_token);
+  int build_service_account_jwt(std::string *assertion_out);
+  void persist_tokens(const std::string &refresh_token,
+                      const std::string &access_token, time_t expires_at);
+
+  CloudDriveConfig cfg_;
+  const std::string config_path_;
+
+  // Loaded once from service_account_file, service_account_credentials, or
+  // Google Application Default Credentials (env_auth).
+  std::string sa_client_email_;
+  std::string sa_private_key_pem_;
+  std::string sa_private_key_id_;
+  bool use_service_account_ = false;
+
+  std::mutex mu_;
+  std::string access_token_;
+  time_t expires_at_ = 0;
+  uint64_t generation_ = 0;
+  std::string refresh_token_;
+  bool refreshing_ = false;
+  time_t last_failure_ = 0;
+  int last_error_ = 0;
+};
+
+}  // namespace clouddrive
+}  // namespace OssFileSystem

@@ -1,0 +1,164 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "cd_util.h"
+
+namespace OssFileSystem {
+namespace clouddrive {
+
+struct DriveChange;
+
+// Maps normalized ossfs paths ("/a/b") to cloud drive items.
+//
+// Folder entries live longer than file entries: folder IDs rarely change and
+// resolving a deep path costs one request per uncached component, while file
+// sizes/versions must stay fresh. A stale entry is harmless for correctness:
+// requests on a vanished ID fail with -ENOENT and the store re-resolves.
+//
+// Shared by all per-vCPU store instances. The mutex is never held across
+// network I/O.
+class IdPathCache {
+ public:
+  enum class LookupStatus { kMiss, kHit, kNegative };
+
+  IdPathCache(uint64_t dir_ttl_us, uint64_t file_ttl_us,
+              size_t max_entries = 1 << 20);
+
+  LookupStatus lookup(const std::string &path, DriveItem *out);
+  bool get(const std::string &path, DriveItem *out);
+  // Returns an expired positive entry that carries an HTTP etag for conditional
+  // GET revalidation (If-None-Match -> 304 Not Modified).
+  bool get_stale(const std::string &path, DriveItem *out);
+  void put(const std::string &path, const DriveItem &item);
+  void put_negative(const std::string &path);
+
+  // Removes only path.
+  void erase(const std::string &path);
+  // Removes path and all of its descendants.
+  void erase_subtree(const std::string &path);
+  // Re-keys path and its descendants under a new path, replacing anything
+  // cached under the destination.
+  void move_subtree(const std::string &from, const std::string &to);
+  // Replaces the cached direct children of dir_path with children, pruning
+  // any previously cached child subtrees absent from the fresh listing, and
+  // marks dir_path's listing complete for file_ttl_us.
+  void sync_dir_children(const std::string &dir_path,
+                         const std::vector<DriveItem> &children);
+  // Marks dir_path (e.g. a freshly created empty directory) as having a
+  // complete cached child set for file_ttl_us so absent child probes resolve
+  // negatively without a remote lookup.
+  void mark_dir_complete(const std::string &dir_path);
+
+  // If dir_path has a live complete-directory snapshot, fills *out with all
+  // non-negative direct children and returns true.
+  bool list_complete_dir(const std::string &dir_path,
+                         std::vector<DriveItem> *out);
+
+  // Collects up to max_items live, non-negative cached direct children of
+  // dir_path (even if the directory is not marked complete). Used for lazy
+  // batch prefetching (e.g. Baidu filemetas dlink warm-up).
+  void list_cached_dir_children(const std::string &dir_path,
+                                std::vector<DriveItem> *out,
+                                size_t max_items = 100);
+
+  // Collects up to max_items expired (stale) positive direct children of
+  // dir_path that are eligible for ID-based revalidation (have HTTP ETag or
+  // Baidu fs_id > 0). Used to piggyback sibling stat refreshes into a single
+  // provider batch RPC.
+  void list_stale_dir_children(
+      const std::string &dir_path,
+      std::vector<std::pair<std::string, DriveItem>> *out,
+      size_t max_items = 20);
+
+  // Applies a single incremental remote change event using the item-ID reverse
+  // index, updating/invalidating affected cached paths and complete-dir
+  // snapshots. Appends affected mount paths to *invalidated_paths when non-null.
+  void apply_remote_change(const DriveChange &ch, bool provider_allows_dups,
+                           std::vector<std::string> *invalidated_paths = nullptr);
+
+  // Clears all cached entries except "/" (used on delta resyncRequired reset).
+  void clear_keeping_root();
+
+  // Atomically persists non-negative, non-expired entries, complete-dir marks,
+  // and optional remote change_token to a compact binary snapshot with CRC32
+  // (mode 0600). Never holds mu_ during disk I/O.
+  int save_snapshot(const std::string &file_path, Provider provider,
+                    const std::string &scope_key,
+                    const std::string &change_token);
+
+  // Loads a previously saved snapshot matching provider and scope_key.
+  // When allow_delta_resume is true and the snapshot carries a non-empty
+  // change_token, restores entries regardless of wall-clock age so the caller
+  // can immediately catch up via poll_changes(*change_token_out). Otherwise
+  // rejects snapshots older than max_age_sec. Returns loaded entry count (>= 0)
+  // or negative errno (-ENOENT if missing, -EIO on corruption/mismatch).
+  int load_snapshot(const std::string &file_path, Provider provider,
+                    const std::string &scope_key, uint64_t max_age_sec,
+                    bool allow_delta_resume, std::string *change_token_out);
+
+  // Looks up the cached normalized path for a remote item ID via reverse index.
+  bool find_path_by_id(const std::string &id, std::string *path_out);
+
+  void clear();
+  size_t size();
+  uint64_t mutation_version() const {
+    return mutation_version_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  struct Entry {
+    DriveItem item;
+    uint64_t expire_at_us;
+    bool is_negative = false;
+  };
+
+  static uint64_t now_us();
+  void ensure_capacity_locked(const std::string &path, uint64_t now);
+  void erase_id_index_locked(const std::string &path, const Entry &e);
+  void put_locked(const std::string &path, const DriveItem &item, uint64_t now);
+  void erase_entry_locked(std::map<std::string, Entry>::iterator it);
+  void erase_subtree_locked(const std::string &path);
+  void move_subtree_locked(const std::string &from, const std::string &to);
+  void erase_complete_dirs_subtree_locked(const std::string &path);
+  void drop_complete_dir_for_parent_locked(const std::string &path);
+
+  const uint64_t dir_ttl_us_;
+  const uint64_t file_ttl_us_;
+  const uint64_t negative_ttl_us_;
+  const size_t max_entries_;
+
+  std::mutex mu_;
+  std::map<std::string, Entry> map_;
+  // Reverse index: immutable remote item ID -> cached normalized path.
+  std::unordered_map<std::string, std::string> id_to_path_;
+  // Directories whose full direct-child set is cached in map_ until the stored
+  // steady_clock deadline (bounded by file_ttl_us_).
+  std::unordered_map<std::string, uint64_t> complete_dirs_;
+  std::atomic<uint64_t> mutation_version_{0};
+};
+
+}  // namespace clouddrive
+}  // namespace OssFileSystem

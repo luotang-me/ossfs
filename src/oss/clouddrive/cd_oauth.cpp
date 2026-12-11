@@ -1,0 +1,1346 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "cd_oauth.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "cd_json.h"
+#include "common/logger.h"
+
+namespace OssFileSystem {
+namespace clouddrive {
+
+namespace {
+
+constexpr const char kGoogleTokenUrl[] = "https://oauth2.googleapis.com/token";
+constexpr const char kGoogleApiBase[] = "https://www.googleapis.com/drive/v3";
+constexpr const char kGoogleUploadBase[] =
+    "https://www.googleapis.com/upload/drive/v3";
+constexpr const char kGoogleDefaultScope[] =
+    "https://www.googleapis.com/auth/drive";
+
+constexpr const char kOneDriveDefaultScope[] =
+    "Files.ReadWrite.All offline_access";
+
+constexpr const char kBaiduTokenUrl[] =
+    "https://openapi.baidu.com/oauth/2.0/token";
+constexpr const char kBaiduApiBase[] = "https://pan.baidu.com";
+constexpr const char kBaiduUploadBase[] = "https://d.pcs.baidu.com";
+constexpr uint64_t kBaiduDefaultSlice = 4ULL * 1024 * 1024;
+
+// OneDrive requires multiples of 320 KiB and caps a chunk at 60 MiB (1280 KiB
+// alignment keeps backward compatibility with existing configs).
+constexpr uint64_t kOneDriveChunkAlign = 1280 * 1024;
+constexpr uint64_t kOneDriveMaxChunk = 60ULL * 1024 * 1024;
+// Google Drive requires multiples of 256 KiB and benefits from larger chunks
+// (up to 256 MiB) on high-bandwidth links.
+constexpr uint64_t kGoogleChunkAlign = 256 * 1024;
+constexpr uint64_t kGoogleMaxChunk = 256ULL * 1024 * 1024;
+
+constexpr size_t kMaxConfigSize = 1024 * 1024;
+
+std::string strip_trailing_slash(std::string s) {
+  while (!s.empty() && s.back() == '/') s.pop_back();
+  return s;
+}
+
+std::string strip_leading_slash(std::string s) {
+  while (!s.empty() && s.front() == '/') s.erase(s.begin());
+  return s;
+}
+
+bool url_has_path(std::string_view url) {
+  auto scheme = url.find("://");
+  size_t host_start = (scheme == std::string_view::npos) ? 0 : scheme + 3;
+  auto slash = url.find('/', host_start);
+  return slash != std::string_view::npos && slash + 1 < url.size();
+}
+
+std::string to_lower_ascii(std::string_view s) {
+  std::string out(s);
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return out;
+}
+
+bool read_small_file(const std::string &path, std::string *text,
+                     std::string *error) {
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    int e = errno;
+    if (error) *error = "cannot open " + path + ": " + std::string(strerror(e));
+    return false;
+  }
+  struct stat st {};
+  if (::fstat(fd, &st) != 0) {
+    int e = errno;
+    ::close(fd);
+    if (error) *error = "cannot stat " + path + ": " + std::string(strerror(e));
+    return false;
+  }
+  if (static_cast<size_t>(st.st_size) > kMaxConfigSize) {
+    ::close(fd);
+    if (error) *error = path + " is too large";
+    return false;
+  }
+  text->assign(static_cast<size_t>(st.st_size), '\0');
+  size_t done = 0;
+  while (done < text->size()) {
+    ssize_t n = ::read(fd, &(*text)[done], text->size() - done);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    done += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  text->resize(done);
+  return true;
+}
+
+bool parse_service_account_json(std::string_view body,
+                                std::string_view source_label,
+                                std::string *email, std::string *private_key,
+                                std::string *key_id, std::string *token_uri,
+                                std::string *error) {
+  auto doc = parse_json(body);
+  if (!doc) {
+    if (error) {
+      *error = std::string(source_label) + " is not valid JSON";
+    }
+    return false;
+  }
+  std::string em = json_str(doc["client_email"]);
+  std::string pk = json_str(doc["private_key"]);
+  if (em.empty() || pk.empty()) {
+    if (error) {
+      *error = std::string(source_label) +
+               " must contain \"client_email\" and \"private_key\"";
+    }
+    return false;
+  }
+  if (email) *email = std::move(em);
+  if (private_key) *private_key = std::move(pk);
+  if (key_id) *key_id = json_str(doc["private_key_id"]);
+  if (token_uri) *token_uri = json_str(doc["token_uri"]);
+  return true;
+}
+
+bool load_service_account_fields(const std::string &path, std::string *email,
+                                 std::string *private_key, std::string *key_id,
+                                 std::string *token_uri, std::string *error) {
+  std::string body;
+  if (!read_small_file(path, &body, error)) return false;
+  return parse_service_account_json(
+      body, "service_account_file (" + path + ")", email, private_key, key_id,
+      token_uri, error);
+}
+
+// Discovers Google Application Default Credentials JSON from
+// $GOOGLE_APPLICATION_CREDENTIALS or
+// $HOME/.config/gcloud/application_default_credentials.json.
+bool read_google_adc_json(std::string *body_out, std::string *path_out,
+                          std::string *error) {
+  std::vector<std::string> candidates;
+  const char *env_path = std::getenv("GOOGLE_APPLICATION_CREDENTIALS");
+  if (env_path && env_path[0] != '\0') {
+    candidates.emplace_back(env_path);
+  } else {
+    const char *home = std::getenv("HOME");
+    if (home && home[0] != '\0') {
+      candidates.emplace_back(
+          std::string(home) +
+          "/.config/gcloud/application_default_credentials.json");
+    }
+  }
+  if (candidates.empty()) {
+    if (error) {
+      *error = "env_auth enabled but GOOGLE_APPLICATION_CREDENTIALS and HOME "
+               "are unset";
+    }
+    return false;
+  }
+  std::string last_err;
+  for (const auto &p : candidates) {
+    if (read_small_file(p, body_out, &last_err)) {
+      if (path_out) *path_out = p;
+      return true;
+    }
+  }
+  if (error) {
+    *error = "env_auth failed to load Google ADC credentials: " + last_err;
+  }
+  return false;
+}
+
+bool resolve_onedrive_region(std::string_view region, std::string *auth_host,
+                             std::string *graph_origin,
+                             std::string *canonical_region) {
+  std::string r = to_lower_ascii(region);
+  if (r.empty() || r == "global" || r == "worldwide") {
+    *auth_host = "https://login.microsoftonline.com";
+    *graph_origin = "https://graph.microsoft.com";
+    *canonical_region = r.empty() ? "" : "global";
+    return true;
+  }
+  if (r == "cn" || r == "china" || r == "21vianet") {
+    *auth_host = "https://login.chinacloudapi.cn";
+    *graph_origin = "https://microsoftgraph.chinacloudapi.cn";
+    *canonical_region = "cn";
+    return true;
+  }
+  if (r == "us" || r == "usgov" || r == "us_gov") {
+    *auth_host = "https://login.microsoftonline.us";
+    *graph_origin = "https://graph.microsoft.us";
+    *canonical_region = "us";
+    return true;
+  }
+  if (r == "us_dod" || r == "dod") {
+    *auth_host = "https://login.microsoftonline.us";
+    *graph_origin = "https://dod-graph.microsoft.us";
+    *canonical_region = "us_dod";
+    return true;
+  }
+  if (r == "de" || r == "germany") {
+    *auth_host = "https://login.microsoftonline.de";
+    *graph_origin = "https://graph.microsoft.de";
+    *canonical_region = "de";
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+int CloudDriveConfig::finalize(std::string *error) {
+  if (provider == Provider::kUnknown) {
+    *error = "\"provider\" must be \"onedrive\", \"gdrive\", or \"baidu\"";
+    return -EINVAL;
+  }
+
+  auth_mode = to_lower_ascii(auth_mode);
+  if (auth_mode.empty()) auth_mode = "oauth";
+  if (auth_mode != "oauth" && auth_mode != "client_credentials") {
+    *error = "\"auth_mode\" must be \"oauth\" or \"client_credentials\"";
+    return -EINVAL;
+  }
+
+  bool use_service_account =
+      provider == Provider::kGoogleDrive &&
+      (!service_account_file.empty() || !service_account_credentials.empty());
+  const bool use_client_creds =
+      provider == Provider::kOneDrive && auth_mode == "client_credentials";
+  if (auth_mode == "client_credentials" && provider != Provider::kOneDrive) {
+    *error = "\"auth_mode\":\"client_credentials\" is only supported for OneDrive";
+    return -EINVAL;
+  }
+
+  std::string adc_sa_json;
+  if (provider == Provider::kGoogleDrive && !use_service_account && env_auth &&
+      refresh_token.empty()) {
+    std::string adc_body, adc_path;
+    if (!read_google_adc_json(&adc_body, &adc_path, error)) {
+      return -EINVAL;
+    }
+    auto adc_doc = parse_json(adc_body);
+    if (!adc_doc) {
+      *error = "Google ADC file is not valid JSON: " + adc_path;
+      return -EINVAL;
+    }
+    std::string adc_type = to_lower_ascii(json_str(adc_doc["type"]));
+    if (adc_type == "service_account" ||
+        (!json_str(adc_doc["client_email"]).empty() &&
+         !json_str(adc_doc["private_key"]).empty())) {
+      use_service_account = true;
+      adc_sa_json = std::move(adc_body);
+    } else if (adc_type == "authorized_user" ||
+               !json_str(adc_doc["refresh_token"]).empty()) {
+      if (client_id.empty()) client_id = json_str(adc_doc["client_id"]);
+      if (client_secret.empty()) {
+        client_secret = json_str(adc_doc["client_secret"]);
+      }
+      if (refresh_token.empty()) {
+        refresh_token = json_str(adc_doc["refresh_token"]);
+      }
+    } else {
+      *error = "unsupported Google ADC credential type \"" + adc_type +
+               "\" in " + adc_path;
+      return -EINVAL;
+    }
+  }
+
+  if (use_service_account) {
+    std::string sa_email, sa_pk, sa_kid, sa_token_uri;
+    bool loaded = false;
+    if (!service_account_credentials.empty()) {
+      loaded = parse_service_account_json(service_account_credentials,
+                                          "service_account_credentials",
+                                          &sa_email, &sa_pk, &sa_kid,
+                                          &sa_token_uri, error);
+    } else if (!service_account_file.empty()) {
+      loaded = load_service_account_fields(service_account_file, &sa_email,
+                                           &sa_pk, &sa_kid, &sa_token_uri,
+                                           error);
+    } else if (!adc_sa_json.empty()) {
+      loaded = parse_service_account_json(adc_sa_json, "env_auth ADC",
+                                          &sa_email, &sa_pk, &sa_kid,
+                                          &sa_token_uri, error);
+    }
+    if (!loaded) {
+      return -EINVAL;
+    }
+    if (client_id.empty()) client_id = sa_email;
+    if (token_url.empty()) {
+      token_url = sa_token_uri.empty() ? kGoogleTokenUrl : sa_token_uri;
+    }
+    if (scope.empty()) scope = kGoogleDefaultScope;
+  } else if (use_client_creds) {
+    if (client_id.empty()) {
+      *error = "\"client_id\" is required";
+      return -EINVAL;
+    }
+    if (client_secret.empty()) {
+      *error = "\"client_secret\" is required for client_credentials auth";
+      return -EINVAL;
+    }
+    if (tenant_id.empty() && token_url.empty()) {
+      *error = "\"tenant_id\" (or \"token_url\") is required for "
+               "client_credentials auth";
+      return -EINVAL;
+    }
+    if (drive_id.empty() && site_id.empty() && user_id.empty()) {
+      *error = "one of \"drive_id\", \"site_id\", or \"user_id\" is required "
+               "for client_credentials auth";
+      return -EINVAL;
+    }
+  } else {
+    if (client_id.empty()) {
+      *error = "\"client_id\" is required";
+      return -EINVAL;
+    }
+    if (refresh_token.empty()) {
+      *error = "\"refresh_token\" is required";
+      return -EINVAL;
+    }
+  }
+
+  if (provider == Provider::kGoogleDrive) {
+    if (!use_service_account && client_secret.empty()) {
+      *error = "\"client_secret\" is required for Google Drive";
+      return -EINVAL;
+    }
+    if (shared_with_me && trashed_only) {
+      *error = "\"shared_with_me\" and \"trashed_only\" are mutually exclusive";
+      return -EINVAL;
+    }
+    if (token_url.empty()) token_url = kGoogleTokenUrl;
+    if (api_base_url.empty()) api_base_url = kGoogleApiBase;
+    if (upload_base_url.empty()) upload_base_url = kGoogleUploadBase;
+  } else if (provider == Provider::kBaidu) {
+    if (client_secret.empty()) {
+      *error = "\"client_secret\" is required for Baidu Netdisk";
+      return -EINVAL;
+    }
+    if (token_url.empty()) token_url = kBaiduTokenUrl;
+    if (api_base_url.empty()) api_base_url = kBaiduApiBase;
+    if (upload_base_url.empty()) upload_base_url = kBaiduUploadBase;
+  } else {
+    std::string auth_host, graph_origin, canon_region;
+    if (!resolve_onedrive_region(region, &auth_host, &graph_origin,
+                                 &canon_region)) {
+      *error = "\"region\" must be \"global\", \"cn\", \"us\", \"us_dod\", or "
+               "\"de\"";
+      return -EINVAL;
+    }
+    region = canon_region;
+    std::string tenant = tenant_id.empty() ? "common" : url_encode(tenant_id);
+    if (token_url.empty()) {
+      token_url = auth_host + "/" + tenant + "/oauth2/v2.0/token";
+    }
+    if (api_base_url.empty()) {
+      std::string ver =
+          strip_leading_slash(strip_trailing_slash(tenant_api_version));
+      if (!tenant_url.empty()) {
+        std::string base = strip_trailing_slash(tenant_url);
+        if (!ver.empty()) {
+          api_base_url = base + "/" + ver;
+        } else if (url_has_path(base)) {
+          api_base_url = base;
+        } else {
+          api_base_url = base + "/v1.0";
+        }
+      } else {
+        api_base_url = graph_origin + "/" + (ver.empty() ? "v1.0" : ver);
+      }
+    }
+    if (scope.empty()) {
+      scope = use_client_creds ? (graph_origin + "/.default")
+                               : std::string(kOneDriveDefaultScope);
+    }
+  }
+  api_base_url = strip_trailing_slash(api_base_url);
+  upload_base_url = strip_trailing_slash(upload_base_url);
+
+  if (provider == Provider::kBaidu) {
+    if (upload_chunk_size == 0 ||
+        (!upload_chunk_size_explicit &&
+         upload_chunk_size == 10ULL * 1024 * 1024)) {
+      upload_chunk_size = kBaiduDefaultSlice;
+    }
+  } else if (provider == Provider::kGoogleDrive) {
+    upload_chunk_size = std::min(upload_chunk_size, kGoogleMaxChunk);
+    upload_chunk_size =
+        upload_chunk_size / kGoogleChunkAlign * kGoogleChunkAlign;
+    if (upload_chunk_size == 0) upload_chunk_size = kGoogleChunkAlign;
+    if (!upload_cutoff_explicit && upload_cutoff == 4ULL * 1024 * 1024) {
+      upload_cutoff = 5ULL * 1024 * 1024;
+    }
+    if (upload_cutoff > 5ULL * 1024 * 1024) {
+      upload_cutoff = 5ULL * 1024 * 1024;
+    }
+  } else {
+    upload_chunk_size = std::min(upload_chunk_size, kOneDriveMaxChunk);
+    upload_chunk_size =
+        upload_chunk_size / kOneDriveChunkAlign * kOneDriveChunkAlign;
+    if (upload_chunk_size == 0) upload_chunk_size = kOneDriveChunkAlign;
+    if (upload_cutoff > 4ULL * 1024 * 1024) {
+      upload_cutoff = 4ULL * 1024 * 1024;
+    }
+  }
+  link_scope = to_lower_ascii(link_scope);
+  if (link_scope.empty()) link_scope = "anonymous";
+  if (link_scope != "anonymous" && link_scope != "organization" &&
+      link_scope != "users") {
+    *error = "\"link_scope\" must be \"anonymous\", \"organization\", or "
+             "\"users\"";
+    return -EINVAL;
+  }
+  link_type = to_lower_ascii(link_type);
+  if (link_type.empty()) link_type = "view";
+  if (link_type != "view" && link_type != "edit" && link_type != "embed") {
+    *error = "\"link_type\" must be \"view\", \"edit\", or \"embed\"";
+    return -EINVAL;
+  }
+  if (upload_slice_timeout_sec > 3600) {
+    upload_slice_timeout_sec = 3600;
+  }
+  hash_type = to_lower_ascii(hash_type);
+  if (hash_type.empty()) hash_type = "auto";
+  if (hash_type != "auto" && hash_type != "quickxor" && hash_type != "sha1" &&
+      hash_type != "sha256" && hash_type != "none") {
+    *error = "\"hash_type\" must be \"auto\", \"quickxor\", \"sha1\", "
+             "\"sha256\", or \"none\"";
+    return -EINVAL;
+  }
+  custom_host = strip_trailing_slash(custom_host);
+  if (list_chunk == 0) list_chunk = 1000;
+  if (list_chunk > 1000) list_chunk = 1000;
+  if (upload_concurrency == 0) upload_concurrency = 4;
+  if (upload_concurrency > 16) upload_concurrency = 16;
+  if (read_cache_read_ahead > 64ULL * 1024 * 1024) {
+    read_cache_read_ahead = 64ULL * 1024 * 1024;
+  }
+  if (async_writeback_concurrency == 0) async_writeback_concurrency = 1;
+  if (async_writeback_concurrency > 16) async_writeback_concurrency = 16;
+  if (tps_limit > 0 && tps_burst == 0) tps_burst = tps_limit;
+  if (read_cache_block_size == 0) {
+    read_cache_block_size = 1024ULL * 1024;
+  } else {
+    constexpr uint64_t kMinReadCacheBlock = 64ULL * 1024;
+    constexpr uint64_t kMaxReadCacheBlock = 16ULL * 1024 * 1024;
+    uint64_t clamped = std::clamp<uint64_t>(
+        read_cache_block_size, kMinReadCacheBlock, kMaxReadCacheBlock);
+    uint64_t pow2 = kMinReadCacheBlock;
+    while (pow2 * 2 <= clamped) pow2 *= 2;
+    read_cache_block_size = pow2;
+  }
+  {
+    constexpr uint64_t kMinAdaptiveChunk = 1024ULL * 1024;
+    constexpr uint64_t kMaxAdaptiveChunk = 128ULL * 1024 * 1024;
+    if (adaptive_prefetch_initial_size == 0) {
+      adaptive_prefetch_initial_size = 2ULL * 1024 * 1024;
+    }
+    if (adaptive_prefetch_max_size == 0) {
+      adaptive_prefetch_max_size = 64ULL * 1024 * 1024;
+    }
+    adaptive_prefetch_initial_size =
+        std::clamp<uint64_t>(adaptive_prefetch_initial_size, kMinAdaptiveChunk,
+                             kMaxAdaptiveChunk) /
+        kMinAdaptiveChunk * kMinAdaptiveChunk;
+    adaptive_prefetch_max_size =
+        std::clamp<uint64_t>(adaptive_prefetch_max_size,
+                             adaptive_prefetch_initial_size,
+                             kMaxAdaptiveChunk) /
+        kMinAdaptiveChunk * kMinAdaptiveChunk;
+    if (adaptive_prefetch_max_size < adaptive_prefetch_initial_size) {
+      adaptive_prefetch_max_size = adaptive_prefetch_initial_size;
+    }
+  }
+  {
+    const uint64_t provider_cap =
+        (provider == Provider::kOneDrive) ? 20ULL : 100ULL;
+    if (batch_meta_refresh_max_size == 0) {
+      batch_meta_refresh_max_size = 20;
+    }
+    batch_meta_refresh_max_size =
+        std::clamp<uint64_t>(batch_meta_refresh_max_size, 1ULL, provider_cap);
+    if (batch_meta_refresh_coalesce_ms > 500) {
+      batch_meta_refresh_coalesce_ms = 500;
+    }
+  }
+  {
+    http_transport = to_lower_ascii(http_transport);
+    if (http_transport == "http2" || http_transport == "h2") {
+      http_transport = "curl";
+      enable_http2 = true;
+    } else if (http_transport.empty()) {
+      http_transport = enable_http2 ? "curl" : "photon";
+    } else if (http_transport == "photon" && enable_http2) {
+      http_transport = "curl";
+    } else if (http_transport != "photon" && http_transport != "curl") {
+      *error = "\"http_transport\" must be \"photon\", \"curl\", or \"http2\"";
+      return -EINVAL;
+    }
+  }
+  if (streaming_upload_chunk_size > 0) {
+    if (provider == Provider::kGoogleDrive) {
+      streaming_upload_chunk_size =
+          std::min(streaming_upload_chunk_size, kGoogleMaxChunk);
+      streaming_upload_chunk_size =
+          streaming_upload_chunk_size / kGoogleChunkAlign * kGoogleChunkAlign;
+      if (streaming_upload_chunk_size == 0) {
+        streaming_upload_chunk_size = kGoogleChunkAlign;
+      }
+    } else if (provider == Provider::kOneDrive) {
+      constexpr uint64_t kOneDriveStreamAlign = 320ULL * 1024;
+      streaming_upload_chunk_size =
+          std::min(streaming_upload_chunk_size, kOneDriveMaxChunk);
+      streaming_upload_chunk_size =
+          streaming_upload_chunk_size / kOneDriveStreamAlign *
+          kOneDriveStreamAlign;
+      if (streaming_upload_chunk_size == 0) {
+        streaming_upload_chunk_size = kOneDriveStreamAlign;
+      }
+    }
+  }
+  return 0;
+}
+
+std::string CloudDriveConfig::to_json() const {
+  auto field = [](std::string_view k, std::string_view v) {
+    std::string out = "  \"";
+    out.append(k);
+    out += "\": \"";
+    out += json_escape(v);
+    out += "\"";
+    return out;
+  };
+  auto num = [](std::string_view k, uint64_t v) {
+    std::string out = "  \"";
+    out.append(k);
+    out += "\": ";
+    out += std::to_string(v);
+    return out;
+  };
+  auto boolean = [](std::string_view k, bool v) {
+    std::string out = "  \"";
+    out.append(k);
+    out += "\": ";
+    out += v ? "true" : "false";
+    return out;
+  };
+
+  std::vector<std::string> lines;
+  lines.push_back(field("provider", provider_name(provider)));
+  lines.push_back(field("client_id", client_id));
+  if (!client_secret.empty())
+    lines.push_back(field("client_secret", client_secret));
+  if (!refresh_token.empty())
+    lines.push_back(field("refresh_token", refresh_token));
+  if (!access_token.empty() && access_token_expiry > 0) {
+    lines.push_back(field("access_token", access_token));
+    lines.push_back(field("expiry", format_rfc3339_utc(access_token_expiry)));
+  }
+  lines.push_back(field("token_url", token_url));
+  if (!scope.empty()) lines.push_back(field("scope", scope));
+  lines.push_back(field("api_base_url", api_base_url));
+  if (!upload_base_url.empty())
+    lines.push_back(field("upload_base_url", upload_base_url));
+  if (!drive_id.empty()) lines.push_back(field("drive_id", drive_id));
+  if (!root_folder_id.empty())
+    lines.push_back(field("root_folder_id", root_folder_id));
+  if (!region.empty()) lines.push_back(field("region", region));
+  if (!tenant_id.empty()) lines.push_back(field("tenant_id", tenant_id));
+  if (!site_id.empty()) lines.push_back(field("site_id", site_id));
+  if (!user_id.empty()) lines.push_back(field("user_id", user_id));
+  if (!auth_mode.empty() && auth_mode != "oauth") {
+    lines.push_back(field("auth_mode", auth_mode));
+  }
+  if (expose_remote_items) {
+    lines.push_back(boolean("expose_remote_items", true));
+  }
+  if (hard_delete) lines.push_back(boolean("hard_delete", true));
+  if (no_versions) lines.push_back(boolean("no_versions", true));
+  if (encode_filenames) lines.push_back(boolean("encode_filenames", true));
+  if (ignore_office_hash) lines.push_back(boolean("ignore_office_hash", true));
+  if (skip_hash_check) lines.push_back(boolean("skip_hash_check", true));
+  if (av_override) lines.push_back(boolean("av_override", true));
+  if (bypass_shared_lock) {
+    lines.push_back(boolean("bypass_shared_lock", true));
+  }
+  if (sharepoint_max_path_len != 400) {
+    lines.push_back(num("sharepoint_max_path_len", sharepoint_max_path_len));
+  }
+  if (strict_sharepoint_path_check) {
+    lines.push_back(boolean("strict_sharepoint_path_check", true));
+  }
+  uint64_t default_cutoff = (provider == Provider::kGoogleDrive)
+                                ? (5ULL * 1024 * 1024)
+                                : (4ULL * 1024 * 1024);
+  if (upload_cutoff_explicit || upload_cutoff != default_cutoff) {
+    lines.push_back(num("upload_cutoff", upload_cutoff));
+  }
+  if (!hash_type.empty() && hash_type != "auto") {
+    lines.push_back(field("hash_type", hash_type));
+  }
+  if (!custom_host.empty()) {
+    lines.push_back(field("custom_host", custom_host));
+  }
+  if (!tenant_url.empty()) {
+    lines.push_back(field("tenant_url", tenant_url));
+  }
+  if (!tenant_api_version.empty()) {
+    lines.push_back(field("tenant_api_version", tenant_api_version));
+  }
+  if (!link_scope.empty() && link_scope != "anonymous") {
+    lines.push_back(field("link_scope", link_scope));
+  }
+  if (!link_type.empty() && link_type != "view") {
+    lines.push_back(field("link_type", link_type));
+  }
+  if (!link_password.empty()) {
+    lines.push_back(field("link_password", link_password));
+  }
+  lines.push_back(boolean("use_trash", use_trash));
+  if (export_google_docs) {
+    lines.push_back(boolean("export_google_docs", true));
+  }
+  if (!export_formats.empty()) {
+    lines.push_back(field("export_formats", export_formats));
+  }
+  if (!import_formats.empty()) {
+    lines.push_back(field("import_formats", import_formats));
+  }
+  if (allow_import_name_change) {
+    lines.push_back(boolean("allow_import_name_change", true));
+  }
+  if (expose_shortcuts) {
+    lines.push_back(boolean("expose_shortcuts", true));
+  }
+  if (!team_drive_id.empty()) {
+    lines.push_back(field("team_drive_id", team_drive_id));
+  }
+  if (acknowledge_abuse) lines.push_back(boolean("acknowledge_abuse", true));
+  if (stop_on_upload_limit) {
+    lines.push_back(boolean("stop_on_upload_limit", true));
+  }
+  if (stop_on_download_limit) {
+    lines.push_back(boolean("stop_on_download_limit", true));
+  }
+  if (keep_revision_forever) {
+    lines.push_back(boolean("keep_revision_forever", true));
+  }
+  if (starred_only) lines.push_back(boolean("starred_only", true));
+  if (skip_dangling_shortcuts) {
+    lines.push_back(boolean("skip_dangling_shortcuts", true));
+  }
+  if (!resource_key.empty()) {
+    lines.push_back(field("resource_key", resource_key));
+  }
+  if (!quota_user.empty()) lines.push_back(field("quota_user", quota_user));
+  if (!service_account_file.empty()) {
+    lines.push_back(field("service_account_file", service_account_file));
+  }
+  if (!service_account_credentials.empty()) {
+    lines.push_back(
+        field("service_account_credentials", service_account_credentials));
+  }
+  if (env_auth) lines.push_back(boolean("env_auth", true));
+  if (!impersonate.empty()) lines.push_back(field("impersonate", impersonate));
+  if (metadata_owner) lines.push_back(boolean("metadata_owner", true));
+  if (metadata_permissions) {
+    lines.push_back(boolean("metadata_permissions", true));
+  }
+  if (metadata_labels) lines.push_back(boolean("metadata_labels", true));
+  if (shared_with_me) lines.push_back(boolean("shared_with_me", true));
+  if (trashed_only) lines.push_back(boolean("trashed_only", true));
+  if (copy_shortcut_content) {
+    lines.push_back(boolean("copy_shortcut_content", true));
+  }
+  if (skip_checksum_gphotos) {
+    lines.push_back(boolean("skip_checksum_gphotos", true));
+  }
+  if (auth_owner_only) lines.push_back(boolean("auth_owner_only", true));
+  if (use_created_date) lines.push_back(boolean("use_created_date", true));
+  if (use_shared_date) lines.push_back(boolean("use_shared_date", true));
+  if (size_as_quota) lines.push_back(boolean("size_as_quota", true));
+  if (!fast_list_bug_fix) {
+    lines.push_back(boolean("fast_list_bug_fix", false));
+  }
+  if (list_chunk != 1000) {
+    lines.push_back(num("list_chunk", list_chunk));
+  }
+  if (upload_concurrency != 4) {
+    lines.push_back(num("upload_concurrency", upload_concurrency));
+  }
+  if (low_bandwidth_upload_mode) {
+    lines.push_back(boolean("low_bandwidth_upload_mode", true));
+  }
+  if (upload_slice_timeout_sec > 0) {
+    lines.push_back(num("upload_slice_timeout_sec", upload_slice_timeout_sec));
+  }
+  if (!use_dynamic_upload_api) {
+    lines.push_back(boolean("use_dynamic_upload_api", false));
+  }
+  lines.push_back(boolean("tls_verify", tls_verify));
+  if (!ca_file.empty()) lines.push_back(field("ca_file", ca_file));
+  lines.push_back(num("dir_cache_ttl_sec", dir_cache_ttl_sec));
+  lines.push_back(num("file_cache_ttl_sec", file_cache_ttl_sec));
+  if (provider != Provider::kBaidu || upload_chunk_size_explicit ||
+      upload_chunk_size != kBaiduDefaultSlice) {
+    lines.push_back(num("upload_chunk_size", upload_chunk_size));
+  }
+  if (fast_list) lines.push_back(boolean("fast_list", true));
+  if (change_poll_interval_sec > 0) {
+    lines.push_back(num("change_poll_interval_sec", change_poll_interval_sec));
+  }
+  if (!journal_dir.empty()) lines.push_back(field("journal_dir", journal_dir));
+  if (!recover_on_mount) lines.push_back(boolean("recover_on_mount", false));
+  if (journal_min_free_bytes != 64ULL * 1024 * 1024) {
+    lines.push_back(num("journal_min_free_bytes", journal_min_free_bytes));
+  }
+  if (journal_max_failed_entries != 100) {
+    lines.push_back(
+        num("journal_max_failed_entries", journal_max_failed_entries));
+  }
+  if (async_writeback) {
+    lines.push_back(boolean("async_writeback", true));
+    lines.push_back(
+        num("async_writeback_concurrency", async_writeback_concurrency));
+    lines.push_back(num("async_writeback_max_pending_bytes",
+                        async_writeback_max_pending_bytes));
+    lines.push_back(num("async_writeback_flush_on_unmount_sec",
+                        async_writeback_flush_on_unmount_sec));
+    if (async_writeback_delay_sec > 0) {
+      lines.push_back(
+          num("async_writeback_delay_sec", async_writeback_delay_sec));
+    }
+  }
+  if (read_cache) {
+    lines.push_back(boolean("read_cache", true));
+    if (!read_cache_dir.empty()) {
+      lines.push_back(field("read_cache_dir", read_cache_dir));
+    }
+    lines.push_back(num("read_cache_max_bytes", read_cache_max_bytes));
+    lines.push_back(num("read_cache_block_size", read_cache_block_size));
+    if (read_cache_max_age_sec > 0) {
+      lines.push_back(num("read_cache_max_age_sec", read_cache_max_age_sec));
+    }
+    if (read_cache_read_ahead > 0) {
+      lines.push_back(num("read_cache_read_ahead", read_cache_read_ahead));
+    }
+  }
+  if (persist_meta_cache) {
+    lines.push_back(boolean("persist_meta_cache", true));
+    if (!meta_cache_path.empty()) {
+      lines.push_back(field("meta_cache_path", meta_cache_path));
+    }
+    lines.push_back(num("meta_cache_max_age_sec", meta_cache_max_age_sec));
+  }
+  if (tps_limit > 0) {
+    lines.push_back(num("tps_limit", tps_limit));
+    lines.push_back(num("tps_burst", tps_burst));
+  }
+  if (!adaptive_prefetch) {
+    lines.push_back(boolean("adaptive_prefetch", false));
+  }
+  if (adaptive_prefetch_initial_size != 2ULL * 1024 * 1024) {
+    lines.push_back(
+        num("adaptive_prefetch_initial_size", adaptive_prefetch_initial_size));
+  }
+  if (adaptive_prefetch_max_size != 64ULL * 1024 * 1024) {
+    lines.push_back(
+        num("adaptive_prefetch_max_size", adaptive_prefetch_max_size));
+  }
+  if (!batch_meta_refresh) {
+    lines.push_back(boolean("batch_meta_refresh", false));
+  }
+  if (batch_meta_refresh_max_size != 20) {
+    lines.push_back(
+        num("batch_meta_refresh_max_size", batch_meta_refresh_max_size));
+  }
+  if (batch_meta_refresh_coalesce_ms > 0) {
+    lines.push_back(
+        num("batch_meta_refresh_coalesce_ms", batch_meta_refresh_coalesce_ms));
+  }
+  if (streaming_upload) {
+    lines.push_back(boolean("streaming_upload", true));
+  }
+  if (streaming_upload_chunk_size > 0) {
+    lines.push_back(
+        num("streaming_upload_chunk_size", streaming_upload_chunk_size));
+  }
+  if (!http_transport.empty() && http_transport != "photon") {
+    lines.push_back(field("http_transport", http_transport));
+  }
+  if (enable_http2) {
+    lines.push_back(boolean("enable_http2", true));
+  }
+
+  std::string out = "{\n";
+  for (size_t i = 0; i < lines.size(); i++) {
+    out += lines[i];
+    out += (i + 1 < lines.size()) ? ",\n" : "\n";
+  }
+  out += "}\n";
+  return out;
+}
+
+int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
+                             std::string *error) {
+  auto doc = parse_json(text);
+  if (!doc) {
+    *error = "the config file is not valid JSON";
+    return -EINVAL;
+  }
+
+  CloudDriveConfig c;
+  c.provider = parse_provider(json_str(doc["provider"]));
+  c.client_id = json_str(doc["client_id"]);
+  c.client_secret = json_str(doc["client_secret"]);
+
+  // Accept the rclone token layout: {"token": {"access_token": ...,
+  // "refresh_token": ..., "expiry": "RFC 3339"}}.
+  auto tok = doc["token"];
+  c.refresh_token = json_str(doc["refresh_token"], json_str(tok["refresh_token"]));
+  c.access_token = json_str(doc["access_token"], json_str(tok["access_token"]));
+  std::string expiry = json_str(doc["expiry"], json_str(tok["expiry"]));
+  struct timespec ts;
+  if (!expiry.empty() && parse_rfc3339(expiry, &ts)) {
+    c.access_token_expiry = ts.tv_sec;
+  }
+
+  c.token_url = json_str(doc["token_url"]);
+  c.scope = json_str(doc["scope"]);
+  c.api_base_url = json_str(doc["api_base_url"]);
+  c.upload_base_url = json_str(doc["upload_base_url"]);
+  c.drive_id = json_str(doc["drive_id"]);
+  c.root_folder_id = json_str(doc["root_folder_id"]);
+  c.region = json_str(doc["region"]);
+  c.tenant_id = json_str(doc["tenant_id"]);
+  c.site_id = json_str(doc["site_id"]);
+  c.user_id = json_str(doc["user_id"]);
+  c.auth_mode = json_str(doc["auth_mode"]);
+  c.expose_remote_items = json_bool(doc["expose_remote_items"], false);
+  c.hard_delete = json_bool(doc["hard_delete"], false);
+  c.no_versions = json_bool(doc["no_versions"], false);
+  c.encode_filenames = json_bool(doc["encode_filenames"], false);
+  c.ignore_office_hash = json_bool(doc["ignore_office_hash"], false);
+  c.skip_hash_check = json_bool(doc["skip_hash_check"], false);
+  c.av_override = json_bool(doc["av_override"], false);
+  c.bypass_shared_lock = json_bool(doc["bypass_shared_lock"], false);
+  c.sharepoint_max_path_len = json_int(doc["sharepoint_max_path_len"], 400);
+  c.strict_sharepoint_path_check =
+      json_bool(doc["strict_sharepoint_path_check"], false);
+  c.upload_cutoff_explicit = static_cast<bool>(doc["upload_cutoff"]);
+  int64_t default_cutoff = (c.provider == Provider::kGoogleDrive)
+                               ? (5LL * 1024 * 1024)
+                               : (4LL * 1024 * 1024);
+  c.upload_cutoff = json_int(doc["upload_cutoff"], default_cutoff);
+  c.hash_type = json_str(doc["hash_type"], "auto");
+  c.custom_host = json_str(doc["custom_host"]);
+  c.tenant_url = json_str(doc["tenant_url"]);
+  c.tenant_api_version = json_str(doc["tenant_api_version"]);
+  c.link_scope = json_str(doc["link_scope"], "anonymous");
+  c.link_type = json_str(doc["link_type"], "view");
+  c.link_password = json_str(doc["link_password"]);
+  c.use_trash = json_bool(doc["use_trash"], true);
+  c.export_google_docs = json_bool(doc["export_google_docs"], false);
+  c.export_formats = json_str(doc["export_formats"]);
+  c.import_formats = json_str(doc["import_formats"]);
+  c.allow_import_name_change =
+      json_bool(doc["allow_import_name_change"], false);
+  c.expose_shortcuts = json_bool(doc["expose_shortcuts"], false);
+  c.team_drive_id = json_str(doc["team_drive_id"]);
+  c.acknowledge_abuse = json_bool(doc["acknowledge_abuse"], false);
+  c.stop_on_upload_limit = json_bool(doc["stop_on_upload_limit"], false);
+  c.stop_on_download_limit = json_bool(doc["stop_on_download_limit"], false);
+  c.keep_revision_forever = json_bool(doc["keep_revision_forever"], false);
+  c.starred_only = json_bool(doc["starred_only"], false);
+  c.skip_dangling_shortcuts = json_bool(doc["skip_dangling_shortcuts"], false);
+  c.resource_key = json_str(doc["resource_key"]);
+  c.quota_user = json_str(doc["quota_user"]);
+  c.service_account_file = json_str(doc["service_account_file"]);
+  c.service_account_credentials = json_str(doc["service_account_credentials"]);
+  c.env_auth = json_bool(doc["env_auth"], false);
+  c.impersonate = json_str(doc["impersonate"]);
+  c.metadata_owner = json_bool(doc["metadata_owner"], false);
+  c.metadata_permissions = json_bool(doc["metadata_permissions"], false);
+  c.metadata_labels = json_bool(doc["metadata_labels"], false);
+  c.shared_with_me = json_bool(doc["shared_with_me"], false);
+  c.trashed_only = json_bool(doc["trashed_only"], false);
+  c.copy_shortcut_content = json_bool(doc["copy_shortcut_content"], false);
+  c.skip_checksum_gphotos = json_bool(doc["skip_checksum_gphotos"], false);
+  c.auth_owner_only = json_bool(doc["auth_owner_only"], false);
+  c.use_created_date = json_bool(doc["use_created_date"], false);
+  c.use_shared_date = json_bool(doc["use_shared_date"], false);
+  c.size_as_quota = json_bool(doc["size_as_quota"], false);
+  c.fast_list_bug_fix = json_bool(doc["fast_list_bug_fix"], true);
+  c.list_chunk = json_int(doc["list_chunk"], 1000);
+  c.upload_concurrency = json_int(doc["upload_concurrency"], 4);
+  c.low_bandwidth_upload_mode =
+      json_bool(doc["low_bandwidth_upload_mode"], false);
+  c.upload_slice_timeout_sec = json_int(doc["upload_slice_timeout_sec"], 0);
+  c.use_dynamic_upload_api = json_bool(doc["use_dynamic_upload_api"], true);
+  c.tls_verify = json_bool(doc["tls_verify"], true);
+  c.ca_file = json_str(doc["ca_file"]);
+  c.dir_cache_ttl_sec = json_int(doc["dir_cache_ttl_sec"], 300);
+  c.change_poll_interval_sec = json_int(doc["change_poll_interval_sec"], 0);
+  int64_t default_file_ttl = (c.change_poll_interval_sec > 0) ? 300 : 10;
+  c.file_cache_ttl_sec = json_int(doc["file_cache_ttl_sec"], default_file_ttl);
+  int64_t default_chunk = (c.provider == Provider::kBaidu)
+                              ? static_cast<int64_t>(kBaiduDefaultSlice)
+                              : (10LL * 1024 * 1024);
+  c.upload_chunk_size_explicit = static_cast<bool>(doc["upload_chunk_size"]);
+  c.upload_chunk_size = json_int(doc["upload_chunk_size"], default_chunk);
+  c.fast_list = json_bool(doc["fast_list"], false);
+  c.journal_dir = json_str(doc["journal_dir"]);
+  c.recover_on_mount = json_bool(doc["recover_on_mount"], true);
+  c.journal_min_free_bytes =
+      json_int(doc["journal_min_free_bytes"], 64LL * 1024 * 1024);
+  c.journal_max_failed_entries =
+      json_int(doc["journal_max_failed_entries"], 100);
+  c.async_writeback = json_bool(doc["async_writeback"], false);
+  c.async_writeback_concurrency =
+      json_int(doc["async_writeback_concurrency"], 4);
+  c.async_writeback_max_pending_bytes = json_int(
+      doc["async_writeback_max_pending_bytes"], 512LL * 1024 * 1024);
+  c.async_writeback_flush_on_unmount_sec =
+      json_int(doc["async_writeback_flush_on_unmount_sec"], 30);
+  c.async_writeback_delay_sec =
+      json_int(doc["async_writeback_delay_sec"], 0);
+  c.read_cache = json_bool(doc["read_cache"], false);
+  c.read_cache_dir = json_str(doc["read_cache_dir"]);
+  c.read_cache_max_bytes =
+      json_int(doc["read_cache_max_bytes"], 2LL * 1024 * 1024 * 1024);
+  c.read_cache_block_size =
+      json_int(doc["read_cache_block_size"], 1024LL * 1024);
+  c.read_cache_max_age_sec = json_int(doc["read_cache_max_age_sec"], 0);
+  c.read_cache_read_ahead = json_int(doc["read_cache_read_ahead"], 0);
+  c.persist_meta_cache = json_bool(doc["persist_meta_cache"], false);
+  c.meta_cache_path = json_str(doc["meta_cache_path"]);
+  c.meta_cache_max_age_sec = json_int(doc["meta_cache_max_age_sec"], 3600);
+  c.tps_limit = json_int(doc["tps_limit"], 0);
+  c.tps_burst = json_int(doc["tps_burst"], 0);
+  c.adaptive_prefetch = json_bool(doc["adaptive_prefetch"], true);
+  c.adaptive_prefetch_initial_size =
+      json_int(doc["adaptive_prefetch_initial_size"], 2LL * 1024 * 1024);
+  c.adaptive_prefetch_max_size =
+      json_int(doc["adaptive_prefetch_max_size"], 64LL * 1024 * 1024);
+  c.batch_meta_refresh = json_bool(doc["batch_meta_refresh"], true);
+  c.batch_meta_refresh_max_size =
+      json_int(doc["batch_meta_refresh_max_size"], 20);
+  c.batch_meta_refresh_coalesce_ms =
+      json_int(doc["batch_meta_refresh_coalesce_ms"], 0);
+  c.streaming_upload = json_bool(doc["streaming_upload"], false);
+  c.streaming_upload_chunk_size =
+      json_int(doc["streaming_upload_chunk_size"], 0);
+  c.http_transport = json_str(doc["http_transport"]);
+  c.enable_http2 = json_bool(doc["enable_http2"], false);
+
+  int r = c.finalize(error);
+  if (r < 0) return r;
+  *cfg = std::move(c);
+  return 0;
+}
+
+int load_cloud_drive_config(const std::string &path, CloudDriveConfig *cfg,
+                            std::string *error) {
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    int e = errno;
+    *error = "cannot open " + path + ": " + std::string(strerror(e));
+    return -e;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    int e = errno;
+    ::close(fd);
+    *error = "cannot stat " + path;
+    return -e;
+  }
+  if (st.st_mode & (S_IRWXG | S_IRWXO)) {
+    LOG_WARN("cloud drive config ` is accessible by group/others and holds OAuth secrets, chmod 600 is recommended",
+             path);
+  }
+  if (static_cast<size_t>(st.st_size) > kMaxConfigSize) {
+    ::close(fd);
+    *error = path + " is too large";
+    return -EFBIG;
+  }
+
+  std::string text(st.st_size, '\0');
+  size_t done = 0;
+  while (done < text.size()) {
+    ssize_t n = ::read(fd, &text[done], text.size() - done);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    done += n;
+  }
+  ::close(fd);
+  text.resize(done);
+  return parse_cloud_drive_config(text, cfg, error);
+}
+
+OAuthTokenManager::OAuthTokenManager(const CloudDriveConfig &cfg,
+                                     std::string config_path)
+    : cfg_(cfg),
+      config_path_(std::move(config_path)),
+      refresh_token_(cfg.refresh_token) {
+  if (!cfg.access_token.empty() &&
+      cfg.access_token_expiry > time(nullptr) + kExpiryMarginSec) {
+    access_token_ = cfg.access_token;
+    expires_at_ = cfg.access_token_expiry;
+    generation_ = 1;
+  }
+  if (cfg_.provider == Provider::kGoogleDrive) {
+    std::string err;
+    if (!cfg_.service_account_credentials.empty()) {
+      if (parse_service_account_json(
+              cfg_.service_account_credentials, "service_account_credentials",
+              &sa_client_email_, &sa_private_key_pem_, &sa_private_key_id_,
+              nullptr, &err)) {
+        use_service_account_ = true;
+      } else {
+        LOG_ERROR("failed to parse inline service_account_credentials: `", err);
+      }
+    } else if (!cfg_.service_account_file.empty()) {
+      if (load_service_account_fields(cfg_.service_account_file,
+                                      &sa_client_email_, &sa_private_key_pem_,
+                                      &sa_private_key_id_, nullptr, &err)) {
+        use_service_account_ = true;
+      } else {
+        LOG_ERROR("failed to load service account key `: `",
+                  cfg_.service_account_file, err);
+      }
+    } else if (cfg_.env_auth && cfg_.refresh_token.empty()) {
+      std::string adc_body, adc_path;
+      if (read_google_adc_json(&adc_body, &adc_path, &err)) {
+        if (parse_service_account_json(adc_body, "env_auth ADC",
+                                       &sa_client_email_, &sa_private_key_pem_,
+                                       &sa_private_key_id_, nullptr, &err)) {
+          use_service_account_ = true;
+        }
+      } else {
+        LOG_ERROR("failed to load Google ADC credentials: `", err);
+      }
+    }
+  }
+}
+
+int OAuthTokenManager::get_access_token(IHttpTransport *transport,
+                                        std::string *token,
+                                        uint64_t *generation,
+                                        bool force_refresh,
+                                        uint64_t rejected_generation) {
+  constexpr uint64_t kPollUs = 10 * 1000;
+  constexpr uint64_t kMaxWaitUs = 120ULL * 1000 * 1000;
+
+  std::string refresh_token;
+  for (uint64_t waited = 0;; waited += kPollUs) {
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      time_t now = time(nullptr);
+      bool valid =
+          !access_token_.empty() && now + kExpiryMarginSec < expires_at_;
+      bool rejected = force_refresh && generation_ == rejected_generation;
+      if (valid && !rejected) {
+        *token = access_token_;
+        *generation = generation_;
+        return 0;
+      }
+      if (!refreshing_) {
+        if (last_error_ != 0 && now - last_failure_ < kFailureBackoffSec) {
+          return last_error_;
+        }
+        refreshing_ = true;
+        refresh_token = refresh_token_;
+        break;
+      }
+    }
+    if (waited >= kMaxWaitUs) return -ETIMEDOUT;
+    sleep_us(kPollUs);
+  }
+
+  // This caller owns the refresh; no lock is held during network I/O.
+  std::string new_access, new_refresh;
+  time_t new_expiry = 0;
+  int r = refresh(transport, refresh_token, &new_access, &new_expiry,
+                  &new_refresh);
+  if (r == 0) {
+    // Still exclusive: refreshing_ keeps other callers from refreshing.
+    // Persist the refreshed access_token/expiry alongside any rotated
+    // refresh_token so subsequent mounts reuse the cached access token instead
+    // of burning single-use rotating refresh tokens (e.g. Baidu Netdisk).
+    // Skip persisting for stateless flows (service_account / client_credentials)
+    // which mint fresh tokens on demand with no rotating refresh token.
+    const bool stateless_auth =
+        use_service_account_ || cfg_.env_auth ||
+        cfg_.auth_mode == "client_credentials";
+    if (!stateless_auth) {
+      const std::string &effective_refresh =
+          new_refresh.empty() ? refresh_token : new_refresh;
+      persist_tokens(effective_refresh, new_access, new_expiry);
+    }
+  }
+
+  std::lock_guard<std::mutex> l(mu_);
+  refreshing_ = false;
+  if (r < 0) {
+    last_error_ = r;
+    last_failure_ = time(nullptr);
+    return r;
+  }
+  last_error_ = 0;
+  access_token_ = std::move(new_access);
+  expires_at_ = new_expiry;
+  if (!new_refresh.empty()) refresh_token_ = std::move(new_refresh);
+  generation_++;
+  *token = access_token_;
+  *generation = generation_;
+  return 0;
+}
+
+int OAuthTokenManager::build_service_account_jwt(std::string *assertion_out) {
+  if (sa_client_email_.empty() || sa_private_key_pem_.empty()) {
+    LOG_ERROR("service account credentials not loaded from `",
+              cfg_.service_account_file);
+    return -EACCES;
+  }
+
+  std::string header = "{\"alg\":\"RS256\",\"typ\":\"JWT\"";
+  if (!sa_private_key_id_.empty()) {
+    header += ",\"kid\":\"" + json_escape(sa_private_key_id_) + "\"";
+  }
+  header += "}";
+
+  time_t now = time(nullptr);
+  std::string scope =
+      cfg_.scope.empty() ? std::string(kGoogleDefaultScope) : cfg_.scope;
+  std::string claims = "{\"iss\":\"" + json_escape(sa_client_email_) +
+                       "\",\"scope\":\"" + json_escape(scope) +
+                       "\",\"aud\":\"" + json_escape(cfg_.token_url) +
+                       "\",\"exp\":" + std::to_string(now + 3600) +
+                       ",\"iat\":" + std::to_string(now);
+  if (!cfg_.impersonate.empty()) {
+    claims += ",\"sub\":\"" + json_escape(cfg_.impersonate) + "\"";
+  }
+  claims += "}";
+
+  std::string signing_input =
+      base64url_encode(reinterpret_cast<const uint8_t *>(header.data()),
+                       header.size()) +
+      "." +
+      base64url_encode(reinterpret_cast<const uint8_t *>(claims.data()),
+                       claims.size());
+
+  BIO *bio = BIO_new_mem_buf(sa_private_key_pem_.data(),
+                             static_cast<int>(sa_private_key_pem_.size()));
+  if (!bio) return -ENOMEM;
+  EVP_PKEY *pkey = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+  BIO_free(bio);
+  if (!pkey) {
+    LOG_ERROR("failed to parse RSA private_key from service_account_file `",
+              cfg_.service_account_file);
+    return -EINVAL;
+  }
+
+  EVP_MD_CTX *md = EVP_MD_CTX_new();
+  if (!md) {
+    EVP_PKEY_free(pkey);
+    return -ENOMEM;
+  }
+  size_t sig_len = 0;
+  bool ok =
+      EVP_DigestSignInit(md, nullptr, EVP_sha256(), nullptr, pkey) == 1 &&
+      EVP_DigestSignUpdate(md, signing_input.data(), signing_input.size()) ==
+          1 &&
+      EVP_DigestSignFinal(md, nullptr, &sig_len) == 1 && sig_len > 0;
+  std::vector<uint8_t> sig(ok ? sig_len : 0);
+  if (ok) {
+    ok = EVP_DigestSignFinal(md, sig.data(), &sig_len) == 1;
+    if (ok) sig.resize(sig_len);
+  }
+  EVP_MD_CTX_free(md);
+  EVP_PKEY_free(pkey);
+  if (!ok) {
+    LOG_ERROR("RS256 JWT signing failed for service_account_file `",
+              cfg_.service_account_file);
+    return -EIO;
+  }
+
+  *assertion_out = signing_input + "." + base64url_encode(sig.data(), sig.size());
+  return 0;
+}
+
+int OAuthTokenManager::refresh(IHttpTransport *transport,
+                               const std::string &refresh_token,
+                               std::string *access_token, time_t *expires_at,
+                               std::string *new_refresh_token) {
+  HttpRequest req;
+  req.method = HttpMethod::kPost;
+  req.url = cfg_.token_url;
+  req.authenticated = false;
+  req.add_header("Content-Type", "application/x-www-form-urlencoded");
+  req.add_header("Accept", "application/json");
+  if (cfg_.provider == Provider::kGoogleDrive && use_service_account_) {
+    std::string assertion;
+    int jr = build_service_account_jwt(&assertion);
+    if (jr < 0) return jr;
+    req.body =
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&"
+        "assertion=" +
+        url_encode(assertion);
+  } else if (cfg_.provider == Provider::kOneDrive &&
+             cfg_.auth_mode == "client_credentials") {
+    req.body = "grant_type=client_credentials&client_id=" +
+               url_encode(cfg_.client_id) + "&client_secret=" +
+               url_encode(cfg_.client_secret);
+    if (!cfg_.scope.empty()) {
+      req.body += "&scope=" + url_encode(cfg_.scope);
+    }
+  } else {
+    req.body = "grant_type=refresh_token&refresh_token=" +
+               url_encode(refresh_token) + "&client_id=" +
+               url_encode(cfg_.client_id);
+    if (!cfg_.client_secret.empty()) {
+      req.body += "&client_secret=" + url_encode(cfg_.client_secret);
+    }
+    if (cfg_.provider != Provider::kBaidu && !cfg_.scope.empty()) {
+      req.body += "&scope=" + url_encode(cfg_.scope);
+    }
+  }
+
+  RetryPolicy policy;
+  policy.max_attempts = 4;
+  for (int attempt = 1;; attempt++) {
+    HttpResponse resp;
+    int r = transport->send(req, resp);
+    if (r < 0) {
+      if (attempt >= policy.max_attempts) {
+        LOG_ERROR("OAuth token refresh failed: transport error `", r);
+        return r;
+      }
+      sleep_us(policy.delay_us(attempt));
+      continue;
+    }
+    if (resp.ok()) {
+      auto doc = parse_json(resp.body);
+      std::string at = json_str(doc["access_token"]);
+      if (at.empty()) {
+        LOG_ERROR("OAuth token response carries no access_token");
+        return -EPROTO;
+      }
+      int64_t expires_in = json_int(doc["expires_in"], 3600);
+      if (expires_in <= 0) expires_in = 3600;
+      *access_token = std::move(at);
+      *expires_at = time(nullptr) + expires_in;
+      *new_refresh_token = json_str(doc["refresh_token"]);
+      LOG_INFO("refreshed ` access token, expires in ` s",
+               provider_name(cfg_.provider), expires_in);
+      return 0;
+    }
+    if (RetryPolicy::is_retryable_status(resp.status) &&
+        attempt < policy.max_attempts) {
+      sleep_us(policy.delay_us(attempt, resp.header("Retry-After")));
+      continue;
+    }
+
+    auto doc = parse_json(resp.body);
+    std::string err = json_str(doc["error"]);
+    std::string desc = json_str(doc["error_description"]).substr(0, 300);
+    LOG_ERROR("OAuth token refresh failed: HTTP ` ` `", resp.status, err,
+              desc);
+    if (err == "invalid_grant") {
+      LOG_ERROR("the refresh token was rejected; re-authorize and update the cloud drive config");
+    }
+    if (resp.status == 400 || resp.status == 401) return -EACCES;
+    return http_status_to_errno(resp.status);
+  }
+}
+
+void OAuthTokenManager::persist_tokens(const std::string &refresh_token,
+                                       const std::string &access_token,
+                                       time_t expires_at) {
+  if (config_path_.empty()) return;
+  CloudDriveConfig updated = cfg_;
+  updated.refresh_token = refresh_token;
+  updated.access_token = access_token;
+  updated.access_token_expiry = expires_at;
+  std::string text = updated.to_json();
+
+  std::string tmp = config_path_ + ".tmp." + std::to_string(getpid());
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    LOG_ERROR("failed to persist OAuth tokens to `: errno `; the mount keeps working but may need re-authorization after a restart",
+              config_path_, errno);
+    return;
+  }
+  size_t done = 0;
+  bool ok = true;
+  while (done < text.size()) {
+    ssize_t n = ::write(fd, text.data() + done, text.size() - done);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      ok = false;
+      break;
+    }
+    done += n;
+  }
+  ok = ok && ::fsync(fd) == 0;
+  ::close(fd);
+  if (!ok || ::rename(tmp.c_str(), config_path_.c_str()) != 0) {
+    LOG_ERROR("failed to persist OAuth tokens to `: errno `",
+              config_path_, errno);
+    ::unlink(tmp.c_str());
+    return;
+  }
+  LOG_INFO("persisted updated OAuth tokens to `", config_path_);
+}
+
+}  // namespace clouddrive
+}  // namespace OssFileSystem

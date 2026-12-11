@@ -1,0 +1,344 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <sys/types.h>
+#include <sys/uio.h>
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace photon {
+namespace net {
+class TLSContext;
+namespace http {
+class Client;
+}
+}  // namespace net
+}  // namespace photon
+
+namespace OssFileSystem {
+namespace clouddrive {
+
+enum class HttpMethod { kGet, kHead, kPost, kPut, kPatch, kDelete };
+
+const char *http_method_name(HttpMethod m);
+
+// Sleeps without blocking other photon threads when called on a photon
+// thread; falls back to a plain OS sleep otherwise.
+void sleep_us(uint64_t us);
+
+// Random-access request body. Implementations must be safe to read more
+// than once because a request may be retried.
+class UploadSource {
+ public:
+  virtual ~UploadSource() = default;
+  virtual uint64_t size() const = 0;
+  // Reads exactly n bytes at offset. Returns n or a negative errno.
+  virtual ssize_t pread(void *buf, size_t n, uint64_t offset) = 0;
+  // Optional underlying file descriptor and base offset for zero-copy local
+  // handoff (FICLONE / copy_file_range) in UploadJournal. Returns -1 when not
+  // backed by a local file descriptor.
+  virtual int raw_fd() const {
+    return -1;
+  }
+  virtual off_t raw_offset() const {
+    return 0;
+  }
+};
+
+// Body backed by caller-owned memory.
+class IovecUploadSource : public UploadSource {
+ public:
+  IovecUploadSource(const struct iovec *iov, int iovcnt);
+  uint64_t size() const override {
+    return size_;
+  }
+  ssize_t pread(void *buf, size_t n, uint64_t offset) override;
+
+ private:
+  std::vector<struct iovec> iov_;
+  uint64_t size_ = 0;
+};
+
+// Body backed by a slice of a local file.
+class FdUploadSource : public UploadSource {
+ public:
+  FdUploadSource(int fd, off_t offset, uint64_t size)
+      : fd_(fd), offset_(offset), size_(size) {}
+  uint64_t size() const override {
+    return size_;
+  }
+  ssize_t pread(void *buf, size_t n, uint64_t offset) override;
+  int raw_fd() const override {
+    return fd_;
+  }
+  off_t raw_offset() const override {
+    return offset_;
+  }
+
+ private:
+  int fd_;
+  off_t offset_;
+  uint64_t size_;
+};
+
+// Destination for a successful (2xx) download body.
+class ResponseSink {
+ public:
+  virtual ~ResponseSink() = default;
+  // Discards data written by a previous attempt.
+  virtual void reset() = 0;
+  // Returns the number of bytes accepted or a negative errno.
+  virtual ssize_t write(const void *buf, size_t n) = 0;
+};
+
+class IovecSink : public ResponseSink {
+ public:
+  IovecSink(const struct iovec *iov, int iovcnt) : iov_(iov), iovcnt_(iovcnt) {}
+  void reset() override {
+    written_ = 0;
+  }
+  ssize_t write(const void *buf, size_t n) override;
+  uint64_t written() const {
+    return written_;
+  }
+
+ private:
+  const struct iovec *iov_;
+  int iovcnt_;
+  uint64_t written_ = 0;
+};
+
+class FdSink : public ResponseSink {
+ public:
+  FdSink(int fd, off_t offset, uint64_t capacity)
+      : fd_(fd), offset_(offset), capacity_(capacity) {}
+  void reset() override {
+    written_ = 0;
+  }
+  ssize_t write(const void *buf, size_t n) override;
+  uint64_t written() const {
+    return written_;
+  }
+
+ private:
+  int fd_;
+  off_t offset_;
+  uint64_t capacity_;
+  uint64_t written_ = 0;
+};
+
+struct HttpHeader {
+  std::string name;
+  std::string value;
+};
+
+struct HttpRequest {
+  HttpMethod method = HttpMethod::kGet;
+  std::string url;
+  std::vector<HttpHeader> headers;
+
+  // Request body: an inline string, or a slice of an UploadSource. When
+  // neither is set no body is sent unless send_empty_body is true, which
+  // sends "Content-Length: 0" (required for e.g. empty PUT uploads).
+  std::string body;
+  UploadSource *body_source = nullptr;
+  uint64_t body_offset = 0;
+  uint64_t body_size = 0;
+  bool send_empty_body = false;
+
+  bool follow_redirects = true;
+  // Attach the OAuth bearer token. Pre-authenticated URLs (OneDrive upload
+  // sessions, download redirects) must not receive it.
+  bool authenticated = true;
+  // Opt-in gzip compression for buffered JSON metadata responses (sends
+  // "Accept-Encoding: gzip" and transparently inflates gzip bodies). Ignored
+  // when streaming raw bytes into a ResponseSink.
+  bool accept_gzip = false;
+  // Optional per-request timeout override in microseconds (0 inherits the
+  // transport default timeout).
+  uint64_t timeout_us = 0;
+
+  // Successful (2xx) bodies are streamed here when set; otherwise they are
+  // buffered in HttpResponse::body.
+  ResponseSink *sink = nullptr;
+
+  void add_header(std::string name, std::string value) {
+    headers.push_back({std::move(name), std::move(value)});
+  }
+};
+
+struct HttpResponse {
+  int status = 0;
+  std::vector<HttpHeader> headers;
+  std::string body;
+  // Bytes streamed into HttpRequest::sink.
+  uint64_t sink_bytes = 0;
+
+  // Case-insensitive header lookup. Returns an empty view when absent.
+  std::string_view header(std::string_view name) const;
+  bool ok() const {
+    return status >= 200 && status < 300;
+  }
+  void clear() {
+    status = 0;
+    headers.clear();
+    body.clear();
+    sink_bytes = 0;
+  }
+};
+
+struct HttpTransportStats {
+  uint64_t total_requests = 0;
+  uint64_t http2_requests = 0;
+  uint64_t http1_requests = 0;
+};
+
+// Sends one HTTP request. Implementations do not retry on HTTP status codes;
+// that is the caller's policy. Returns 0 when any HTTP response arrived and a
+// negative errno when the request could not be completed.
+class IHttpTransport {
+ public:
+  virtual ~IHttpTransport() = default;
+  virtual int send(HttpRequest &req, HttpResponse &resp) = 0;
+  virtual HttpTransportStats transport_stats() const {
+    return {};
+  }
+};
+
+// Resolves a usable CA bundle file path: configured -> $SSL_CERT_FILE ->
+// common Linux/macOS system CA bundle locations. Returns "" if none readable.
+std::string detect_ca_bundle(const std::string &configured_ca);
+
+// Inflates a gzip-compressed HTTP payload into *out with a strict output cap
+// to guard against decompression bombs. Returns 0, -EFBIG, or -EPROTO.
+int gzip_decompress(std::string_view compressed, size_t max_output_bytes,
+                    std::string *out);
+
+class SharedEndpointResolver;
+
+struct PhotonTransportOptions {
+  uint64_t timeout_us = 60ULL * 1000 * 1000;
+  uint64_t connection_idle_expiration_us = 0;
+  std::string user_agent;
+  std::string proxy;
+  // Verify the server certificate chain against ca_file (defaults to
+  // $SSL_CERT_FILE). Disable only for local testing.
+  bool verify_peer = true;
+  std::string ca_file;
+  // Allowed IP address families. When both are enabled, IPv4 is tried before
+  // IPv6 (with automatic fallback on connect failure) so dual-stack cloud APIs
+  // do not stall on hosts whose IPv6 route is blackholed.
+  bool enable_ipv4 = true;
+  bool enable_ipv6 = true;
+  // Error bodies larger than this are truncated.
+  size_t max_buffered_body = 16 * 1024 * 1024;
+  // Optional process-wide DNS cache + EWMA RTT EndpointSelector shared across
+  // all per-vCPU PhotonHttpTransport instances.
+  std::shared_ptr<SharedEndpointResolver> shared_resolver;
+};
+
+// Latency- and failure-aware endpoint selector for multi-IP DNS records
+// (e.g. Baidu d.pcs.baidu.com / nd7.baidupcs.com, Graph/Google CDNs).
+// Tracks EWMA request RTT and temporary failure cooldowns per endpoint key so
+// requests route to the fastest healthy IP instead of blind round-robin.
+class EndpointSelector {
+ public:
+  explicit EndpointSelector(uint64_t fail_cooldown_us = 30ULL * 1000 * 1000)
+      : fail_cooldown_us_(fail_cooldown_us) {}
+
+  // Returns an index in [0, keys.size()) passing allow (when set), or
+  // keys.size() if none match. Explores unmeasured healthy endpoints once, then
+  // chooses the lowest-EWMA healthy endpoint (re-probing periodically).
+  size_t select(const std::vector<std::string> &keys, uint64_t now_us,
+                const std::function<bool(size_t)> &allow = nullptr);
+  void report_success(const std::string &key, uint64_t rtt_us);
+  void report_failure(const std::string &key, uint64_t now_us);
+  void clear();
+
+ private:
+  struct Stats {
+    double ewma_rtt_us = 0.0;
+    uint64_t samples = 0;
+    uint64_t fail_until_us = 0;
+  };
+  uint64_t fail_cooldown_us_;
+  uint64_t pick_count_ = 0;
+  std::unordered_map<std::string, Stats> stats_;
+};
+
+// Process-wide thread-safe DNS cache and latency-aware EndpointSelector shared
+// across all per-vCPU PhotonHttpTransport instances. Never holds mu_ across
+// blocking DNS lookups so Photon cooperative coroutines are never stalled.
+class SharedEndpointResolver {
+ public:
+  explicit SharedEndpointResolver(
+      uint64_t dns_ttl_us = 300ULL * 1000 * 1000,
+      uint64_t fail_cooldown_us = 30ULL * 1000 * 1000);
+  ~SharedEndpointResolver();
+
+  uint64_t dns_fetch_count() const {
+    return dns_fetches_.load(std::memory_order_relaxed);
+  }
+  size_t cache_size();
+  void clear();
+
+ private:
+  friend class CloudDriveResolver;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+  std::atomic<uint64_t> dns_fetches_{0};
+};
+
+class CloudDriveResolver;
+
+// IHttpTransport over the photon HTTP client. Must be created, used and
+// destroyed on one photon vCPU (photon shares connection pools per vCPU).
+class PhotonHttpTransport : public IHttpTransport {
+ public:
+  explicit PhotonHttpTransport(const PhotonTransportOptions &opts);
+  ~PhotonHttpTransport() override;
+
+  int send(HttpRequest &req, HttpResponse &resp) override;
+
+ private:
+  PhotonTransportOptions opts_;
+  photon::net::TLSContext *tls_ = nullptr;
+  photon::net::http::Client *client_ = nullptr;
+  CloudDriveResolver *resolver_ = nullptr;  // owned by client_
+};
+
+// Returns true when this binary was built with libcurl HTTP/2 transport support.
+bool curl_http_transport_supported();
+
+// Creates a libcurl multi-handle IHttpTransport bridged non-blockingly onto
+// Photon's CascadingEventEngine (with HTTP/2 ALPN multiplexing when enabled).
+// Returns nullptr if libcurl support was not compiled in.
+std::unique_ptr<IHttpTransport> new_curl_http_transport(
+    const PhotonTransportOptions &opts, bool enable_http2 = true);
+
+}  // namespace clouddrive
+}  // namespace OssFileSystem

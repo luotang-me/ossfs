@@ -1,0 +1,246 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <sys/types.h>
+#include <time.h>
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Shared types and pure helpers for the cloud drive (OneDrive / Google Drive /
+// Baidu Netdisk) backend. Everything in this header is free of I/O so it can be
+// unit tested without network access or a photon environment.
+
+namespace OssFileSystem {
+namespace clouddrive {
+
+enum class Provider {
+  kUnknown = 0,
+  kGoogleDrive,
+  kOneDrive,
+  kBaidu,
+};
+
+const char *provider_name(Provider p);
+
+// Accepts "gdrive", "googledrive", "google_drive", "onedrive", "baidu",
+// "baidupan", "baidunetdisk", "baidu_netdisk", "baidu_pan".
+Provider parse_provider(std::string_view s);
+
+// Whether a provider allows several children with the same name in one
+// folder. Google Drive does; OneDrive does not.
+inline bool provider_allows_duplicate_names(Provider p) {
+  return p == Provider::kGoogleDrive;
+}
+
+// A file or folder on a cloud drive, addressed by its immutable ID.
+struct DriveItem {
+  std::string id;
+  std::string name;
+  std::string parent_id;
+  bool is_dir = false;
+  uint64_t size = 0;
+  struct timespec mtime = {};
+  // Opaque content version used as the ossfs etag. Changes when the file
+  // content changes (OneDrive cTag/eTag, Google md5Checksum/headRevisionId).
+  std::string version;
+  // Numeric item ID when the provider needs both path and numeric ID
+  // (Baidu Netdisk fs_id).
+  uint64_t fs_id = 0;
+  // Provider-reported content hash used for upload integrity verification,
+  // same-content dedup skip, and read-only xattr reporting:
+  // OneDrive: Base64 QuickXorHash; Google Drive / Baidu: lowercase hex MD5.
+  std::string content_hash;
+  // Non-empty for read-only exported Google Workspace docs (Docs/Sheets/Slides/
+  // Drawings); holds the target MIME type for GET /files/{id}/export.
+  std::string export_mime;
+  // Non-empty for Google Drive shortcuts; holds shortcutDetails.targetId while
+  // id remains the shortcut's own ID (so rename/delete affects the shortcut).
+  std::string shortcut_target_id;
+  // HTTP entity tag (OneDrive eTag, Google Drive response ETag) used for
+  // conditional GET (If-None-Match -> 304 Not Modified) metadata revalidation.
+  std::string etag;
+  // For OneDrive remoteItem (shared folders/files mounted across drives):
+  // holds remoteItem.parentReference.driveId so item requests target
+  // /drives/{remote_drive_id}/items/{id}. Empty means the mount's primary drive.
+  std::string remote_drive_id;
+  // True when remote item cannot be modified (e.g. Google Drive
+  // capabilities.canEdit == false, trashed_only, or exported virtual docs).
+  bool read_only = false;
+  // True lowercase hex full-file MD5 computed locally when ossfs2 uploaded this
+  // item. Enables Baidu Netdisk multi-slice (>4 MiB) same-content dedup skip
+  // even when the server returns an obfuscated non-hex md5 string.
+  std::string local_content_md5;
+  // Per-item Google Drive resourceKey returned by Drive v3 listings/gets and
+  // propagated automatically in X-Goog-Drive-Resource-Keys headers.
+  std::string resource_key;
+  // Optional SHA-1 / SHA-256 hex checksums reported by cloud providers
+  // (Google Drive sha1Checksum/sha256Checksum, OneDrive sha1Hash/sha256Hash).
+  std::string sha1_hash;
+  std::string sha256_hash;
+  // True when provider checksum verification should be skipped for this item
+  // (e.g. Google Photos transcoded media when skip_checksum_gphotos is enabled).
+  bool skip_checksum = false;
+  // Optional extended metadata populated when metadata_owner /
+  // metadata_permissions / metadata_labels are enabled (exposed via xattrs).
+  std::string owner;
+  std::string permissions;
+  std::string labels;
+  // Provider web view URL (Google Drive webViewLink, OneDrive webUrl).
+  std::string web_url;
+
+  const std::string &effective_id() const {
+    return shortcut_target_id.empty() ? id : shortcut_target_id;
+  }
+};
+
+// Pure-C++ Microsoft OneDrive QuickXorHash (160-bit XOR-rotate-by-11 + length).
+class QuickXorHasher {
+ public:
+  void update(const void *data, size_t len);
+  std::string final_base64() const;
+
+ private:
+  uint8_t data_[20] = {};
+  uint64_t total_len_ = 0;
+  size_t shift_ = 0;
+};
+
+// Standard Base64 encoding (with '=' padding).
+std::string base64_encode(const uint8_t *data, size_t len);
+// RFC 4648 URL-safe Base64 encoding without '=' padding (for JWTs).
+std::string base64url_encode(const uint8_t *data, size_t len);
+// True when s is a 32-character hexadecimal MD5 string.
+bool is_hex_md5(std::string_view s);
+// True when s is a 40-character hexadecimal SHA-1 string.
+bool is_hex_sha1(std::string_view s);
+// True when s is a 64-character hexadecimal SHA-256 string.
+bool is_hex_sha256(std::string_view s);
+// True when s looks like a 28-character standard Base64 QuickXorHash.
+bool is_quick_xor_hash(std::string_view s);
+// Case-insensitive ASCII string comparison.
+bool ascii_equals_ignore_case(std::string_view a, std::string_view b);
+
+// Reversible rclone-compatible filename encoding for OneDrive / SharePoint:
+// maps illegal Windows/SharePoint characters (\ : * ? " < > |), leading/trailing
+// spaces, trailing '.', leading '~', and Windows reserved names (CON/PRN/AUX/
+// NUL/COM0-9/LPT0-9/desktop.ini) to fullwidth/symbol Unicode equivalents.
+std::string encode_onedrive_name(std::string_view name);
+std::string decode_onedrive_name(std::string_view name);
+
+// Returns the number of UTF-16 code units required to represent a UTF-8 string
+// (SharePoint Online / OneDrive path limits are measured in UTF-16 code units).
+size_t utf16_code_unit_length(std::string_view utf8);
+
+// Computes the decoded SharePoint / OneDrive relative path length in UTF-16
+// code units for a normalized mount path (applying encode_onedrive_name per
+// path segment when encode_filenames is true).
+size_t onedrive_effective_path_len(std::string_view norm_path,
+                                   bool encode_filenames);
+
+// Escapes a string for use inside a JSON string literal (without the
+// surrounding quotes).
+std::string json_escape(std::string_view s);
+
+// Percent-encodes everything except RFC 3986 unreserved characters. When
+// keep_slash is true, '/' is left as is.
+std::string url_encode(std::string_view s, bool keep_slash = false);
+
+// Escapes a value for a Google Drive query string literal ('...').
+std::string gdrive_query_escape(std::string_view s);
+
+// Parses an RFC 3339 timestamp such as "2024-01-02T03:04:05.678Z" or
+// "2024-01-02T03:04:05+08:00". Returns false on malformed input.
+bool parse_rfc3339(std::string_view s, struct timespec *out);
+
+// Formats a UTC Unix timestamp as RFC 3339 ("YYYY-MM-DDTHH:MM:SSZ").
+std::string format_rfc3339_utc(time_t t);
+
+// Normalizes an ossfs path: guarantees a leading '/', collapses repeated
+// slashes and strips the trailing '/'. The root is "/". When
+// had_trailing_slash is not null it reports whether the input ended with '/'
+// (ossfs uses a trailing slash to address directory objects).
+std::string normalize_path(std::string_view path,
+                           bool *had_trailing_slash = nullptr);
+
+// Splits a normalized path into parent and last component. For "/" both are
+// empty; for "/a" the parent is "/".
+void split_path(std::string_view normalized, std::string_view *parent,
+                std::string_view *name);
+
+// Joins a normalized parent path and a child name.
+std::string join_path(std::string_view parent, std::string_view name);
+
+// Whether a remote name can be shown as a POSIX directory entry.
+bool is_valid_posix_name(std::string_view name);
+
+// The local name used for one of several same-named items in a folder.
+// The suffix comes from the immutable item ID, so the mapping survives
+// refreshes and remounts: "report.pdf" + "1AbCdEfGhIjKlMn" ->
+// "report~1AbCdEfGhIjK.pdf". full_id uses the whole ID as the suffix.
+std::string disambiguated_name(std::string_view name, std::string_view id,
+                               bool full_id = false);
+
+// Whether a local name could have been produced by disambiguated_name().
+bool looks_disambiguated(std::string_view name);
+
+// Renames every member of a same-name group in place so all names in the
+// listing are unique. Items whose names are not valid POSIX names are
+// removed. Unique names are left untouched.
+void disambiguate_duplicate_names(std::vector<DriveItem> &items);
+
+// Parses a Retry-After header holding delta-seconds. Returns 0 when the
+// header is absent or not a non-negative integer (HTTP-date is ignored).
+uint64_t parse_retry_after_us(std::string_view value);
+
+// Retry/backoff policy for throttled or transiently failing requests.
+struct RetryPolicy {
+  int max_attempts = 6;
+  uint64_t base_delay_us = 200 * 1000;
+  uint64_t max_delay_us = 32 * 1000 * 1000;
+  // Extended attempt limit for rate-limit / quota throttling (HTTP 429,
+  // Google Drive 403 quota/rateLimitExceeded, Baidu 31034). When 0, defaults
+  // to 9 if max_attempts >= 6 (spanning ~50s of exponential backoff) or
+  // max_attempts otherwise (keeping unit tests with reduced retries fast).
+  int rate_limit_max_attempts = 0;
+
+  int effective_max_attempts(bool rate_limited) const {
+    if (!rate_limited) return max_attempts;
+    if (rate_limit_max_attempts > 0) {
+      return rate_limit_max_attempts > max_attempts ? rate_limit_max_attempts
+                                                    : max_attempts;
+    }
+    return max_attempts >= 6 ? 9 : max_attempts;
+  }
+
+  // 408, 429, 500, 502, 503 and 504 are worth retrying.
+  static bool is_retryable_status(int status);
+
+  // Delay before the next attempt. attempt is the 1-based number of the
+  // attempt that just failed. A valid Retry-After wins over the computed
+  // exponential backoff (capped at max_delay_us).
+  uint64_t delay_us(int attempt, std::string_view retry_after = {}) const;
+};
+
+// Maps an HTTP status code to a negative errno.
+int http_status_to_errno(int status);
+
+}  // namespace clouddrive
+}  // namespace OssFileSystem

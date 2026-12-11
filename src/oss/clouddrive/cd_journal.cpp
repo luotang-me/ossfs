@@ -1,0 +1,1319 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "cd_journal.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <openssl/evp.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <memory>
+
+#include "cd_json.h"
+#include "common/logger.h"
+#include "metric/metrics.h"
+
+namespace OssFileSystem {
+namespace clouddrive {
+
+namespace {
+
+constexpr size_t kCopyBufSize = 256 * 1024;
+constexpr size_t kMaxMetaFileSize = 1024 * 1024;
+
+std::string to_hex(const unsigned char *data, size_t len) {
+  static const char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.resize(len * 2);
+  for (size_t i = 0; i < len; i++) {
+    out[2 * i] = kHex[data[i] >> 4];
+    out[2 * i + 1] = kHex[data[i] & 0xf];
+  }
+  return out;
+}
+
+std::string sha256_bytes_hex(std::string_view input) {
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int dlen = 0;
+  EVP_Digest(input.data(), input.size(), digest, &dlen, EVP_sha256(), nullptr);
+  return to_hex(digest, dlen);
+}
+
+int mkdir_p(const std::string &path, mode_t mode) {
+  if (path.empty()) return -EINVAL;
+  size_t pos = 0;
+  while (pos < path.size()) {
+    size_t slash = path.find('/', pos + 1);
+    std::string sub =
+        (slash == std::string::npos) ? path : path.substr(0, slash);
+    if (!sub.empty() && sub != "/") {
+      if (::mkdir(sub.c_str(), mode) != 0 && errno != EEXIST) {
+        return -errno;
+      }
+    }
+    if (slash == std::string::npos) break;
+    pos = slash;
+  }
+  struct stat st;
+  if (::stat(path.c_str(), &st) != 0) return -errno;
+  if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+  return 0;
+}
+
+void fsync_dir(const std::string &dir) {
+  int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd >= 0) {
+    ::fsync(fd);
+    ::close(fd);
+  }
+}
+
+int write_all_fd(int fd, const void *buf, size_t len) {
+  const char *p = static_cast<const char *>(buf);
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = ::write(fd, p + done, len - done);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -errno;
+    }
+    if (n == 0) return -EIO;
+    done += static_cast<size_t>(n);
+  }
+  return 0;
+}
+
+int write_file_atomic(const std::string &dir, const std::string &target_path,
+                      const std::string &content, uint64_t tmp_seq) {
+  std::string tmp = target_path + ".tmp." + std::to_string(getpid()) + "." +
+                    std::to_string(tmp_seq);
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) return -errno;
+  int r = write_all_fd(fd, content.data(), content.size());
+  if (r == 0 && ::fsync(fd) != 0) r = -errno;
+  ::close(fd);
+  if (r < 0) {
+    ::unlink(tmp.c_str());
+    return r;
+  }
+  if (::rename(tmp.c_str(), target_path.c_str()) != 0) {
+    int e = -errno;
+    ::unlink(tmp.c_str());
+    return e;
+  }
+  fsync_dir(dir);
+  return 0;
+}
+
+// Attempts zero-copy local handoff from a source fd into dst_fd via:
+//   1. FICLONE ioctl (O(1) CoW reflink on XFS / Btrfs / bcachefs when copying
+//      the entire source file from offset 0);
+//   2. Linux copy_file_range() in-kernel copy (zero userspace bounce).
+// Returns 0 on success, or negative errno if unsupported (caller falls back to
+// streaming pread + pwrite).
+int try_zero_copy_fd(int src_fd, off_t src_off, int dst_fd, uint64_t total) {
+  if (src_fd < 0 || dst_fd < 0 || total == 0) return -EOPNOTSUPP;
+#ifdef FICLONE
+  if (src_off == 0) {
+    struct stat src_st {};
+    if (::fstat(src_fd, &src_st) == 0 && S_ISREG(src_st.st_mode) &&
+        static_cast<uint64_t>(src_st.st_size) == total) {
+      if (::ioctl(dst_fd, FICLONE, src_fd) == 0) {
+        return 0;
+      }
+    }
+  }
+#endif
+#if defined(__linux__)
+  off_t in_off = src_off;
+  off_t out_off = 0;
+  uint64_t done = 0;
+  while (done < total) {
+    size_t step = static_cast<size_t>(
+        std::min<uint64_t>(total - done, 128ULL * 1024 * 1024));
+    ssize_t n = ::copy_file_range(src_fd, &in_off, dst_fd, &out_off, step, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -errno;
+    }
+    if (n == 0) return -EIO;
+    done += static_cast<uint64_t>(n);
+  }
+  return 0;
+#else
+  return -EOPNOTSUPP;
+#endif
+}
+
+int copy_source_to_file_and_hash(UploadSource *src, const std::string &dst_path,
+                                 std::string *sha256_hex) {
+  int fd =
+      ::open(dst_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) return -errno;
+
+  const uint64_t total = src->size();
+  // Fast zero-copy path for FdUploadSource (FICLONE reflink or in-kernel
+  // copy_file_range), followed by SHA-256 directly over the page-cache-hot fd.
+  int src_fd = src->raw_fd();
+  if (src_fd >= 0 && total > 0) {
+    int zr = try_zero_copy_fd(src_fd, src->raw_offset(), fd, total);
+    if (zr == 0) {
+      std::string hex;
+      int hr = compute_fd_sha256(fd, total, &hex);
+      if (hr == 0 && ::fsync(fd) != 0) hr = -errno;
+      ::close(fd);
+      if (hr < 0) {
+        ::unlink(dst_path.c_str());
+        return hr;
+      }
+      *sha256_hex = std::move(hex);
+      return 0;
+    }
+    // Reset destination file cleanly before falling back to userspace stream.
+    if (::ftruncate(fd, 0) != 0 || ::lseek(fd, 0, SEEK_SET) < 0) {
+      int e = -errno;
+      ::close(fd);
+      ::unlink(dst_path.c_str());
+      return e;
+    }
+  }
+
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  if (!ctx) {
+    ::close(fd);
+    ::unlink(dst_path.c_str());
+    return -ENOMEM;
+  }
+  if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+    EVP_MD_CTX_free(ctx);
+    ::close(fd);
+    ::unlink(dst_path.c_str());
+    return -EIO;
+  }
+
+  std::unique_ptr<char[]> buf(new char[kCopyBufSize]);
+  uint64_t off = 0;
+  int r = 0;
+  while (off < total) {
+    size_t want = std::min<uint64_t>(kCopyBufSize, total - off);
+    ssize_t n = src->pread(buf.get(), want, off);
+    if (n != static_cast<ssize_t>(want)) {
+      r = n < 0 ? static_cast<int>(n) : -EIO;
+      break;
+    }
+    if (EVP_DigestUpdate(ctx, buf.get(), want) != 1) {
+      r = -EIO;
+      break;
+    }
+    r = write_all_fd(fd, buf.get(), want);
+    if (r < 0) break;
+    off += want;
+  }
+
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int dlen = 0;
+  if (r == 0) {
+    if (EVP_DigestFinal_ex(ctx, digest, &dlen) != 1) {
+      r = -EIO;
+    } else if (::fsync(fd) != 0) {
+      r = -errno;
+    }
+  }
+  EVP_MD_CTX_free(ctx);
+  ::close(fd);
+  if (r < 0) {
+    ::unlink(dst_path.c_str());
+    return r;
+  }
+  *sha256_hex = to_hex(digest, dlen);
+  return 0;
+}
+
+bool ends_with(std::string_view s, std::string_view suffix) {
+  return s.size() >= suffix.size() &&
+         s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool read_file_to_string(const std::string &path, std::string *out) {
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat st;
+  if (::fstat(fd, &st) != 0 ||
+      static_cast<size_t>(st.st_size) > kMaxMetaFileSize) {
+    ::close(fd);
+    return false;
+  }
+  out->assign(static_cast<size_t>(st.st_size), '\0');
+  size_t done = 0;
+  while (done < out->size()) {
+    ssize_t n = ::read(fd, &(*out)[done], out->size() - done);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    done += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  out->resize(done);
+  return true;
+}
+
+}  // namespace
+
+const char *journal_state_name(JournalState state) {
+  switch (state) {
+    case JournalState::kUploading:
+      return "uploading";
+    case JournalState::kRetryPending:
+      return "retry_pending";
+    case JournalState::kConflict:
+      return "conflict";
+    case JournalState::kFailed:
+      return "failed";
+  }
+  return "failed";
+}
+
+JournalState parse_journal_state(std::string_view s) {
+  if (s == "uploading") return JournalState::kUploading;
+  if (s == "retry_pending") return JournalState::kRetryPending;
+  if (s == "conflict") return JournalState::kConflict;
+  return JournalState::kFailed;
+}
+
+std::string derive_journal_dir(const CloudDriveConfig &cfg,
+                               const std::string &base_temp_dir) {
+  if (!cfg.journal_dir.empty()) return cfg.journal_dir;
+  if (base_temp_dir.empty()) return {};
+
+  std::string scope = std::string(provider_name(cfg.provider)) + "|" +
+                      cfg.client_id + "|" + cfg.drive_id + "|" +
+                      cfg.root_folder_id + "|" + cfg.api_base_url;
+  if (!cfg.team_drive_id.empty()) scope += "|td:" + cfg.team_drive_id;
+  if (!cfg.site_id.empty()) scope += "|site:" + cfg.site_id;
+  if (!cfg.user_id.empty()) scope += "|user:" + cfg.user_id;
+  std::string hash = sha256_bytes_hex(scope).substr(0, 16);
+  std::string base = base_temp_dir;
+  while (base.size() > 1 && base.back() == '/') base.pop_back();
+  return base + "/.cd_journal/" + hash;
+}
+
+int compute_source_sha256(UploadSource *src, std::string *hex_out) {
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  if (!ctx) return -ENOMEM;
+  if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+    EVP_MD_CTX_free(ctx);
+    return -EIO;
+  }
+  std::unique_ptr<char[]> buf(new char[kCopyBufSize]);
+  const uint64_t total = src->size();
+  uint64_t off = 0;
+  int r = 0;
+  while (off < total) {
+    size_t want = std::min<uint64_t>(kCopyBufSize, total - off);
+    ssize_t n = src->pread(buf.get(), want, off);
+    if (n != static_cast<ssize_t>(want)) {
+      r = n < 0 ? static_cast<int>(n) : -EIO;
+      break;
+    }
+    if (EVP_DigestUpdate(ctx, buf.get(), want) != 1) {
+      r = -EIO;
+      break;
+    }
+    off += want;
+  }
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int dlen = 0;
+  if (r == 0 && EVP_DigestFinal_ex(ctx, digest, &dlen) != 1) r = -EIO;
+  EVP_MD_CTX_free(ctx);
+  if (r < 0) return r;
+  *hex_out = to_hex(digest, dlen);
+  return 0;
+}
+
+int compute_fd_sha256(int fd, uint64_t size, std::string *hex_out) {
+  FdUploadSource src(fd, 0, size);
+  return compute_source_sha256(&src, hex_out);
+}
+
+UploadJournal::UploadJournal(std::string dir, Provider provider,
+                             uint64_t min_free_bytes,
+                             uint64_t max_failed_entries)
+    : dir_(std::move(dir)),
+      provider_(provider),
+      min_free_bytes_(min_free_bytes),
+      max_failed_entries_(max_failed_entries) {}
+
+int UploadJournal::check_free_space(uint64_t needed_bytes) const {
+  if (min_free_bytes_ == 0) return 0;
+  struct statvfs sv {};
+  if (::statvfs(dir_.c_str(), &sv) != 0) return 0;
+  uint64_t block = sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize;
+  if (block == 0) return 0;
+  uint64_t avail = static_cast<uint64_t>(sv.f_bavail) * block;
+  // Guard against uint64 overflow when needed_bytes + min_free_bytes_ is huge.
+  if (avail < min_free_bytes_ || avail - min_free_bytes_ < needed_bytes) {
+    LOG_ERROR("cloud drive journal dir ` low on disk space: avail=` B, needed=` B, watermark=` B",
+              dir_, avail, needed_bytes, min_free_bytes_);
+    return -ENOSPC;
+  }
+  return 0;
+}
+
+void UploadJournal::collect_excess_terminal_locked(
+    std::vector<std::string> *to_remove) {
+  if (max_failed_entries_ == 0 || !to_remove) return;
+  std::vector<std::pair<time_t, std::string>> terminal;
+  for (const auto &[id, entry] : entries_) {
+    if (entry.state == JournalState::kConflict ||
+        entry.state == JournalState::kFailed) {
+      terminal.emplace_back(entry.updated_at, id);
+    }
+  }
+  if (terminal.size() <= max_failed_entries_) return;
+  std::sort(terminal.begin(), terminal.end(),
+            [](const auto &a, const auto &b) {
+              return a.first < b.first ||
+                     (a.first == b.first && a.second < b.second);
+            });
+  size_t excess = terminal.size() - static_cast<size_t>(max_failed_entries_);
+  for (size_t i = 0; i < excess; i++) {
+    entries_.erase(terminal[i].second);
+    to_remove->push_back(terminal[i].second);
+  }
+}
+
+std::string UploadJournal::data_path(const std::string &entry_id) const {
+  return dir_ + "/" + entry_id + ".data";
+}
+
+std::string UploadJournal::meta_path(const std::string &entry_id) const {
+  return dir_ + "/" + entry_id + ".json";
+}
+
+uint64_t UploadJournal::retry_backoff_sec(uint32_t attempts) {
+  // Exponential backoff: 2s, 4s, 8s, 16s, 32s, 64s, capped at 300s.
+  if (attempts == 0) return 2;
+  uint64_t delay = 2;
+  for (uint32_t i = 1; i < attempts && delay < 300; i++) {
+    delay *= 2;
+  }
+  return std::min<uint64_t>(delay, 300);
+}
+
+std::string UploadJournal::next_entry_id_locked() {
+  uint64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+  return std::to_string(ms) + "_" + std::to_string(getpid()) + "_" +
+         std::to_string(++seq_);
+}
+
+bool UploadJournal::verify_data_file(const UploadJournalEntry &entry) const {
+  struct stat st;
+  if (::stat(data_path(entry.entry_id).c_str(), &st) != 0) return false;
+  if (!S_ISREG(st.st_mode)) return false;
+  return static_cast<uint64_t>(st.st_size) == entry.file_size;
+}
+
+std::string UploadJournal::serialize_entry(const UploadJournalEntry &e) {
+  auto str_kv = [](std::string_view k, std::string_view v) {
+    std::string out = "  \"";
+    out.append(k);
+    out += "\": \"";
+    out += json_escape(v);
+    out += "\"";
+    return out;
+  };
+  auto num_kv = [](std::string_view k, int64_t v) {
+    std::string out = "  \"";
+    out.append(k);
+    out += "\": ";
+    out += std::to_string(v);
+    return out;
+  };
+  auto u64_kv = [](std::string_view k, uint64_t v) {
+    std::string out = "  \"";
+    out.append(k);
+    out += "\": ";
+    out += std::to_string(v);
+    return out;
+  };
+
+  std::string parts = "  \"uploaded_parts\": [";
+  for (size_t i = 0; i < e.uploaded_parts.size(); i++) {
+    if (i > 0) parts += ", ";
+    parts += std::to_string(e.uploaded_parts[i]);
+  }
+  parts += "]";
+
+  std::vector<std::string> lines = {
+      num_kv("version", 1),
+      str_kv("entry_id", e.entry_id),
+      str_kv("provider", provider_name(e.provider)),
+      str_kv("path", e.path),
+      str_kv("target_id", e.target_id),
+      str_kv("parent_id", e.parent_id),
+      str_kv("name", e.name),
+      str_kv("expected_version", e.expected_version),
+      str_kv("remote_version", e.remote_version),
+      u64_kv("file_size", e.file_size),
+      str_kv("content_sha256", e.content_sha256),
+      str_kv("session_url", e.session_url),
+      u64_kv("committed_offset", e.committed_offset),
+      parts,
+      str_kv("state", journal_state_name(e.state)),
+      u64_kv("attempts", e.attempts),
+      num_kv("last_error", e.last_error),
+      num_kv("created_at", static_cast<int64_t>(e.created_at)),
+      num_kv("updated_at", static_cast<int64_t>(e.updated_at)),
+      num_kv("next_retry_at", static_cast<int64_t>(e.next_retry_at)),
+  };
+
+  std::string out = "{\n";
+  for (size_t i = 0; i < lines.size(); i++) {
+    out += lines[i];
+    out += (i + 1 < lines.size()) ? ",\n" : "\n";
+  }
+  out += "}\n";
+  return out;
+}
+
+bool UploadJournal::parse_entry(std::string_view text,
+                                UploadJournalEntry *out) {
+  auto doc = parse_json(text);
+  if (!doc) return false;
+  UploadJournalEntry e;
+  e.entry_id = json_str(doc["entry_id"]);
+  e.provider = parse_provider(json_str(doc["provider"]));
+  e.path = json_str(doc["path"]);
+  if (e.entry_id.empty() || e.path.empty()) return false;
+
+  e.target_id = json_str(doc["target_id"]);
+  e.parent_id = json_str(doc["parent_id"]);
+  e.name = json_str(doc["name"]);
+  e.expected_version = json_str(doc["expected_version"]);
+  e.remote_version = json_str(doc["remote_version"]);
+  int64_t fs = json_int(doc["file_size"], -1);
+  if (fs < 0) return false;
+  e.file_size = static_cast<uint64_t>(fs);
+  e.content_sha256 = json_str(doc["content_sha256"]);
+  e.session_url = json_str(doc["session_url"]);
+  int64_t off = json_int(doc["committed_offset"], 0);
+  e.committed_offset = off > 0 ? static_cast<uint64_t>(off) : 0;
+
+  auto parts = doc["uploaded_parts"];
+  for (size_t i = 0; parts && i < parts.num_children(); i++) {
+    int64_t idx = json_int(parts[i], -1);
+    if (idx >= 0) e.uploaded_parts.push_back(static_cast<uint64_t>(idx));
+  }
+
+  e.state = parse_journal_state(json_str(doc["state"]));
+  int64_t att = json_int(doc["attempts"], 0);
+  e.attempts = att > 0 ? static_cast<uint32_t>(att) : 0;
+  e.last_error = static_cast<int>(json_int(doc["last_error"], 0));
+  e.created_at = static_cast<time_t>(json_int(doc["created_at"], 0));
+  e.updated_at = static_cast<time_t>(json_int(doc["updated_at"], 0));
+  e.next_retry_at = static_cast<time_t>(json_int(doc["next_retry_at"], 0));
+
+  *out = std::move(e);
+  return true;
+}
+
+int UploadJournal::persist_entry_locked(const UploadJournalEntry &entry) {
+  return write_file_atomic(dir_, meta_path(entry.entry_id),
+                           serialize_entry(entry), ++seq_);
+}
+
+void UploadJournal::remove_files(const std::string &entry_id) {
+  // Always unlink .json before .data so a crash mid-cleanup leaves only an
+  // orphaned .data file that init() will garbage-collect cleanly.
+  ::unlink(meta_path(entry_id).c_str());
+  ::unlink(data_path(entry_id).c_str());
+}
+
+int UploadJournal::init() {
+  int r = mkdir_p(dir_, 0700);
+  if (r < 0) {
+    LOG_ERROR("failed to create cloud drive journal dir `: errno `", dir_, -r);
+    return r;
+  }
+  ::chmod(dir_.c_str(), 0700);
+
+  DIR *dp = ::opendir(dir_.c_str());
+  if (!dp) return -errno;
+
+  std::vector<std::string> json_files;
+  std::vector<std::string> data_files;
+  while (struct dirent *de = ::readdir(dp)) {
+    std::string name(de->d_name);
+    if (name == "." || name == "..") continue;
+    if (name.find(".tmp.") != std::string::npos) {
+      ::unlink((dir_ + "/" + name).c_str());
+      continue;
+    }
+    if (ends_with(name, ".json")) {
+      json_files.push_back(std::move(name));
+    } else if (ends_with(name, ".data")) {
+      data_files.push_back(std::move(name));
+    }
+  }
+  ::closedir(dp);
+
+  std::lock_guard<std::mutex> l(mu_);
+  entries_.clear();
+  path_to_id_.clear();
+  in_flight_.clear();
+  in_flight_paths_.clear();
+
+  std::unordered_set<std::string> live_ids;
+  for (const auto &fname : json_files) {
+    std::string full = dir_ + "/" + fname;
+    std::string text;
+    UploadJournalEntry entry;
+    if (!read_file_to_string(full, &text) || !parse_entry(text, &entry)) {
+      LOG_WARN("skipping unreadable cloud drive journal file `", full);
+      continue;
+    }
+    if (entry.provider != Provider::kUnknown && entry.provider != provider_) {
+      LOG_WARN("journal entry ` belongs to provider `, expected `; skipping",
+               entry.entry_id, provider_name(entry.provider),
+               provider_name(provider_));
+      continue;
+    }
+    if (!verify_data_file(entry)) {
+      LOG_WARN("journal entry ` data file missing or truncated; marking failed",
+               entry.entry_id);
+      entry.state = JournalState::kFailed;
+      entry.last_error = -EIO;
+      persist_entry_locked(entry);
+    } else if (entry.state == JournalState::kUploading ||
+               (entry.state == JournalState::kRetryPending &&
+                entry.next_retry_at != 0)) {
+      // Previous process exited mid-upload or while waiting for retry backoff:
+      // make immediately eligible for startup recovery on remount.
+      entry.state = JournalState::kRetryPending;
+      entry.next_retry_at = 0;
+      entry.updated_at = time(nullptr);
+      persist_entry_locked(entry);
+    }
+
+    live_ids.insert(entry.entry_id);
+    if (entry.state == JournalState::kRetryPending) {
+      auto pit = path_to_id_.find(entry.path);
+      if (pit == path_to_id_.end()) {
+        path_to_id_[entry.path] = entry.entry_id;
+      } else {
+        auto &prev = entries_[pit->second];
+        if (entry.updated_at >= prev.updated_at) {
+          // Newer pending entry for the same path supersedes the older one.
+          std::string old_id = prev.entry_id;
+          entries_.erase(old_id);
+          live_ids.erase(old_id);
+          remove_files(old_id);
+          path_to_id_[entry.path] = entry.entry_id;
+        } else {
+          live_ids.erase(entry.entry_id);
+          remove_files(entry.entry_id);
+          continue;
+        }
+      }
+    }
+    entries_[entry.entry_id] = std::move(entry);
+  }
+
+  for (const auto &df : data_files) {
+    std::string id = df.substr(0, df.size() - 5);  // strip ".data"
+    if (live_ids.count(id) == 0) {
+      ::unlink((dir_ + "/" + df).c_str());
+    }
+  }
+
+  std::vector<std::string> pruned;
+  collect_excess_terminal_locked(&pruned);
+  for (const auto &pid : pruned) {
+    remove_files(pid);
+  }
+
+  if (!entries_.empty()) {
+    LOG_INFO("loaded ` cloud drive journal entries from `", entries_.size(),
+             dir_);
+  }
+  return 0;
+}
+
+int UploadJournal::begin_upload(const std::string &norm_path,
+                                const std::string &target_id,
+                                const std::string &parent_id,
+                                const std::string &name,
+                                const std::string &expected_version,
+                                UploadSource *src,
+                                UploadJournalEntry *out_entry, bool *reused) {
+  if (reused) *reused = false;
+  const uint64_t total = src->size();
+
+  // Fast check whether an existing entry for this path can be resumed.
+  std::string candidate_id;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    auto pit = path_to_id_.find(norm_path);
+    if (pit != path_to_id_.end() && in_flight_.count(pit->second) == 0) {
+      auto eit = entries_.find(pit->second);
+      if (eit != entries_.end() &&
+          eit->second.state == JournalState::kRetryPending &&
+          eit->second.file_size == total &&
+          eit->second.target_id == target_id &&
+          eit->second.expected_version == expected_version) {
+        candidate_id = pit->second;
+      }
+    }
+  }
+
+  if (!candidate_id.empty()) {
+    std::string hash;
+    int hr = compute_source_sha256(src, &hash);
+    if (hr < 0) return hr;
+
+    std::lock_guard<std::mutex> l(mu_);
+    auto eit = entries_.find(candidate_id);
+    if (eit != entries_.end() && in_flight_.count(candidate_id) == 0 &&
+        eit->second.state == JournalState::kRetryPending &&
+        eit->second.content_sha256 == hash && verify_data_file(eit->second)) {
+      eit->second.state = JournalState::kUploading;
+      eit->second.attempts++;
+      eit->second.updated_at = time(nullptr);
+      if (!parent_id.empty()) eit->second.parent_id = parent_id;
+      if (!name.empty()) eit->second.name = name;
+      int pr = persist_entry_locked(eit->second);
+      if (pr < 0) return pr;
+      in_flight_.insert(candidate_id);
+      in_flight_paths_.insert(norm_path);
+      *out_entry = eit->second;
+      if (reused) *reused = true;
+      return 0;
+    }
+  }
+
+  // Allocate a fresh entry_id and materialize the payload to disk without
+  // holding mu_.
+  int fsr = check_free_space(total);
+  if (fsr < 0) return fsr;
+
+  std::string new_id;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    new_id = next_entry_id_locked();
+  }
+
+  std::string sha256;
+  int cr = copy_source_to_file_and_hash(src, data_path(new_id), &sha256);
+  if (cr < 0) {
+    LOG_ERROR("failed to persist staging payload to journal `: errno `",
+              data_path(new_id), -cr);
+    return cr;
+  }
+
+  time_t now = time(nullptr);
+  UploadJournalEntry entry;
+  entry.entry_id = new_id;
+  entry.provider = provider_;
+  entry.path = norm_path;
+  entry.target_id = target_id;
+  entry.parent_id = parent_id;
+  entry.name = name;
+  entry.expected_version = expected_version;
+  entry.file_size = total;
+  entry.content_sha256 = std::move(sha256);
+  entry.state = JournalState::kUploading;
+  entry.attempts = 1;
+  entry.created_at = now;
+  entry.updated_at = now;
+
+  std::string superseded_id;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    int pr = persist_entry_locked(entry);
+    if (pr < 0) {
+      ::unlink(data_path(new_id).c_str());
+      return pr;
+    }
+    auto pit = path_to_id_.find(norm_path);
+    if (pit != path_to_id_.end() && in_flight_.count(pit->second) == 0) {
+      superseded_id = pit->second;
+      entries_.erase(superseded_id);
+    }
+    entries_[new_id] = entry;
+    path_to_id_[norm_path] = new_id;
+    in_flight_.insert(new_id);
+    in_flight_paths_.insert(norm_path);
+  }
+  if (!superseded_id.empty()) {
+    remove_files(superseded_id);
+  }
+
+  DECLARE_METRIC_VALUE(cd_journal_enqueue, Metric::kInternalMetrics, 0, total,
+                       1);
+  *out_entry = std::move(entry);
+  return 0;
+}
+
+int UploadJournal::enqueue_async_upload(const std::string &norm_path,
+                                        const std::string &target_id,
+                                        const std::string &parent_id,
+                                        const std::string &name,
+                                        const std::string &expected_version,
+                                        UploadSource *src,
+                                        UploadJournalEntry *out_entry,
+                                        uint64_t delay_sec) {
+  const uint64_t total = src->size();
+  int fsr = check_free_space(total);
+  if (fsr < 0) return fsr;
+
+  std::string new_id;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    new_id = next_entry_id_locked();
+  }
+
+  std::string sha256;
+  int cr = copy_source_to_file_and_hash(src, data_path(new_id), &sha256);
+  if (cr < 0) {
+    LOG_ERROR("failed to persist async writeback payload `: errno `",
+              data_path(new_id), -cr);
+    return cr;
+  }
+
+  time_t now = time(nullptr);
+  UploadJournalEntry entry;
+  entry.entry_id = new_id;
+  entry.provider = provider_;
+  entry.path = norm_path;
+  entry.target_id = target_id;
+  entry.parent_id = parent_id;
+  entry.name = name;
+  entry.expected_version = expected_version;
+  entry.file_size = total;
+  entry.content_sha256 = std::move(sha256);
+  entry.state = JournalState::kRetryPending;
+  entry.attempts = 0;
+  entry.created_at = now;
+  entry.updated_at = now;
+  entry.next_retry_at =
+      delay_sec > 0 ? (now + static_cast<time_t>(delay_sec)) : 0;
+
+  std::string superseded_id;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    int pr = persist_entry_locked(entry);
+    if (pr < 0) {
+      ::unlink(data_path(new_id).c_str());
+      return pr;
+    }
+    auto pit = path_to_id_.find(norm_path);
+    if (pit != path_to_id_.end() && in_flight_.count(pit->second) == 0) {
+      superseded_id = pit->second;
+      entries_.erase(superseded_id);
+    }
+    entries_[new_id] = entry;
+    path_to_id_[norm_path] = new_id;
+  }
+  if (!superseded_id.empty()) {
+    remove_files(superseded_id);
+  }
+  DECLARE_METRIC_VALUE(cd_journal_enqueue, Metric::kInternalMetrics, 0, total,
+                       1);
+  if (out_entry) *out_entry = std::move(entry);
+  return 0;
+}
+
+void UploadJournal::promote_all_delayed_entries() {
+  std::lock_guard<std::mutex> l(mu_);
+  for (auto &[id, entry] : entries_) {
+    if (entry.state == JournalState::kRetryPending &&
+        entry.next_retry_at != 0) {
+      entry.next_retry_at = 0;
+    }
+  }
+}
+
+int UploadJournal::update_checkpoint(const std::string &entry_id,
+                                     const UploadCheckpoint &cp) {
+  std::lock_guard<std::mutex> l(mu_);
+  auto it = entries_.find(entry_id);
+  if (it == entries_.end()) return -ENOENT;
+  it->second.session_url = cp.session_url;
+  it->second.committed_offset = cp.committed_offset;
+  it->second.uploaded_parts = cp.uploaded_parts;
+  it->second.updated_at = time(nullptr);
+  return persist_entry_locked(it->second);
+}
+
+void UploadJournal::complete(const std::string &entry_id) {
+  uint64_t completed_size = 0;
+  bool found = false;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    in_flight_.erase(entry_id);
+    auto it = entries_.find(entry_id);
+    if (it != entries_.end()) {
+      completed_size = it->second.file_size;
+      found = true;
+      in_flight_paths_.erase(it->second.path);
+      auto pit = path_to_id_.find(it->second.path);
+      if (pit != path_to_id_.end() && pit->second == entry_id) {
+        path_to_id_.erase(pit);
+      }
+      entries_.erase(it);
+    }
+  }
+  remove_files(entry_id);
+  if (found) {
+    DECLARE_METRIC_VALUE(cd_journal_complete, Metric::kInternalMetrics, 0,
+                         completed_size, 1);
+  }
+}
+
+void UploadJournal::mark_retry_pending(const std::string &entry_id, int err,
+                                       uint64_t retry_delay_sec) {
+  std::string superseded_to_remove;
+  bool marked = false;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    in_flight_.erase(entry_id);
+    auto it = entries_.find(entry_id);
+    if (it == entries_.end()) return;
+    in_flight_paths_.erase(it->second.path);
+    auto pit = path_to_id_.find(it->second.path);
+    if (pit != path_to_id_.end() && pit->second != entry_id) {
+      // A newer write already superseded this older in-flight attempt; drop it.
+      superseded_to_remove = entry_id;
+      entries_.erase(it);
+    } else {
+      time_t now = time(nullptr);
+      it->second.state = JournalState::kRetryPending;
+      it->second.last_error = err;
+      it->second.updated_at = now;
+      uint64_t delay = retry_delay_sec > 0
+                           ? retry_delay_sec
+                           : retry_backoff_sec(it->second.attempts);
+      it->second.next_retry_at = now + static_cast<time_t>(delay);
+      path_to_id_[it->second.path] = entry_id;
+      persist_entry_locked(it->second);
+      marked = true;
+    }
+  }
+  if (!superseded_to_remove.empty()) remove_files(superseded_to_remove);
+  if (marked) {
+    DECLARE_METRIC_VALUE(cd_journal_retry, Metric::kInternalMetrics, 0, 0, 1);
+  }
+}
+
+void UploadJournal::mark_conflict(const std::string &entry_id,
+                                  const std::string &remote_version, int err) {
+  std::string duplicate_to_remove;
+  std::vector<std::string> pruned;
+  std::string preserved_data;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    in_flight_.erase(entry_id);
+    auto it = entries_.find(entry_id);
+    if (it == entries_.end()) return;
+    in_flight_paths_.erase(it->second.path);
+
+    auto pit = path_to_id_.find(it->second.path);
+    if (pit != path_to_id_.end() && pit->second == entry_id) {
+      path_to_id_.erase(pit);
+    }
+
+    // Deduplicate against an identical existing conflict (e.g. fsync followed
+    // immediately by close/release on the same dirty handle).
+    for (auto &[other_id, other] : entries_) {
+      if (other_id == entry_id) continue;
+      if (other.state == JournalState::kConflict &&
+          other.path == it->second.path &&
+          other.expected_version == it->second.expected_version &&
+          other.remote_version == remote_version &&
+          other.content_sha256 == it->second.content_sha256) {
+        other.updated_at = time(nullptr);
+        persist_entry_locked(other);
+        duplicate_to_remove = entry_id;
+        preserved_data = data_path(other_id);
+        entries_.erase(it);
+        break;
+      }
+    }
+
+    if (duplicate_to_remove.empty()) {
+      it->second.state = JournalState::kConflict;
+      it->second.remote_version = remote_version;
+      it->second.last_error = err;
+      it->second.session_url.clear();
+      it->second.committed_offset = 0;
+      it->second.uploaded_parts.clear();
+      it->second.updated_at = time(nullptr);
+      persist_entry_locked(it->second);
+      preserved_data = data_path(entry_id);
+    }
+    collect_excess_terminal_locked(&pruned);
+  }
+  if (!duplicate_to_remove.empty()) {
+    remove_files(duplicate_to_remove);
+  }
+  for (const auto &pid : pruned) {
+    remove_files(pid);
+  }
+  DECLARE_METRIC_VALUE(cd_journal_conflict, Metric::kInternalMetrics, 0, 0, 1);
+  LOG_WARN("conflict dirty payload preserved locally at `", preserved_data);
+}
+
+void UploadJournal::mark_failed(const std::string &entry_id, int err) {
+  std::vector<std::string> pruned;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    in_flight_.erase(entry_id);
+    auto it = entries_.find(entry_id);
+    if (it == entries_.end()) return;
+    in_flight_paths_.erase(it->second.path);
+    auto pit = path_to_id_.find(it->second.path);
+    if (pit != path_to_id_.end() && pit->second == entry_id) {
+      path_to_id_.erase(pit);
+    }
+    it->second.state = JournalState::kFailed;
+    it->second.last_error = err;
+    it->second.updated_at = time(nullptr);
+    persist_entry_locked(it->second);
+    collect_excess_terminal_locked(&pruned);
+  }
+  for (const auto &pid : pruned) {
+    remove_files(pid);
+  }
+  DECLARE_METRIC_VALUE(cd_journal_failed, Metric::kInternalMetrics, 0, 0, 1);
+}
+
+void UploadJournal::discard_pending_for_path(const std::string &norm_path,
+                                             bool *removed_unsynced_new,
+                                             bool *was_in_flight) {
+  if (removed_unsynced_new) *removed_unsynced_new = false;
+  if (was_in_flight) *was_in_flight = false;
+  std::string to_remove;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    if (was_in_flight && in_flight_paths_.count(norm_path) != 0) {
+      *was_in_flight = true;
+    }
+    auto pit = path_to_id_.find(norm_path);
+    if (pit == path_to_id_.end()) return;
+    if (in_flight_.count(pit->second) != 0) {
+      if (was_in_flight) *was_in_flight = true;
+      return;
+    }
+    auto eit = entries_.find(pit->second);
+    if (eit != entries_.end() &&
+        eit->second.state == JournalState::kRetryPending) {
+      if (removed_unsynced_new && eit->second.target_id.empty()) {
+        *removed_unsynced_new = true;
+      }
+      to_remove = pit->second;
+      entries_.erase(eit);
+      path_to_id_.erase(pit);
+    }
+  }
+  if (!to_remove.empty()) remove_files(to_remove);
+}
+
+bool UploadJournal::find_active_for_path(const std::string &norm_path,
+                                         UploadJournalEntry *out) {
+  std::lock_guard<std::mutex> l(mu_);
+  auto pit = path_to_id_.find(norm_path);
+  if (pit == path_to_id_.end()) return false;
+  auto eit = entries_.find(pit->second);
+  if (eit == entries_.end()) return false;
+  if (eit->second.state != JournalState::kRetryPending &&
+      eit->second.state != JournalState::kUploading) {
+    return false;
+  }
+  if (out) *out = eit->second;
+  return true;
+}
+
+std::vector<UploadJournalEntry> UploadJournal::list_active_under_dir(
+    const std::string &dir_path) {
+  std::vector<UploadJournalEntry> out;
+  std::lock_guard<std::mutex> l(mu_);
+  for (const auto &[path, id] : path_to_id_) {
+    if (path == "/") continue;
+    std::string_view parent_sv, name_sv;
+    split_path(path, &parent_sv, &name_sv);
+    if (parent_sv != dir_path) continue;
+    auto eit = entries_.find(id);
+    if (eit == entries_.end()) continue;
+    if (eit->second.state == JournalState::kRetryPending ||
+        eit->second.state == JournalState::kUploading) {
+      out.push_back(eit->second);
+    }
+  }
+  return out;
+}
+
+bool UploadJournal::is_latest_for_path(const std::string &entry_id) {
+  std::lock_guard<std::mutex> l(mu_);
+  auto it = entries_.find(entry_id);
+  if (it == entries_.end()) return false;
+  auto pit = path_to_id_.find(it->second.path);
+  return pit != path_to_id_.end() && pit->second == entry_id;
+}
+
+void UploadJournal::update_target_id_for_path(const std::string &norm_path,
+                                              const std::string &target_id) {
+  if (target_id.empty()) return;
+  std::lock_guard<std::mutex> l(mu_);
+  auto pit = path_to_id_.find(norm_path);
+  if (pit == path_to_id_.end()) return;
+  auto eit = entries_.find(pit->second);
+  if (eit == entries_.end() ||
+      eit->second.state != JournalState::kRetryPending ||
+      in_flight_.count(eit->first) != 0) {
+    return;
+  }
+  if (eit->second.target_id.empty()) {
+    eit->second.target_id = target_id;
+    persist_entry_locked(eit->second);
+  }
+}
+
+bool UploadJournal::has_due_pending(time_t now) {
+  if (now == 0) now = time(nullptr);
+  std::lock_guard<std::mutex> l(mu_);
+  for (const auto &[id, entry] : entries_) {
+    if (entry.state == JournalState::kRetryPending &&
+        in_flight_.count(id) == 0 &&
+        in_flight_paths_.count(entry.path) == 0 &&
+        entry.next_retry_at <= now) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool UploadJournal::has_in_flight_for_path(const std::string &norm_path) {
+  std::lock_guard<std::mutex> l(mu_);
+  return in_flight_paths_.count(norm_path) != 0;
+}
+
+uint64_t UploadJournal::pending_bytes() {
+  uint64_t total = 0;
+  std::lock_guard<std::mutex> l(mu_);
+  for (const auto &[id, entry] : entries_) {
+    if (entry.state == JournalState::kRetryPending ||
+        entry.state == JournalState::kUploading) {
+      total += entry.file_size;
+    }
+  }
+  return total;
+}
+
+size_t UploadJournal::active_count() {
+  size_t count = 0;
+  std::lock_guard<std::mutex> l(mu_);
+  for (const auto &[id, entry] : entries_) {
+    if (entry.state == JournalState::kRetryPending ||
+        entry.state == JournalState::kUploading) {
+      count++;
+    }
+  }
+  return count;
+}
+
+UploadJournal::JournalStats UploadJournal::stats() {
+  JournalStats st;
+  std::lock_guard<std::mutex> l(mu_);
+  for (const auto &[id, entry] : entries_) {
+    switch (entry.state) {
+      case JournalState::kRetryPending:
+        st.pending_count++;
+        st.pending_bytes += entry.file_size;
+        break;
+      case JournalState::kUploading:
+        st.uploading_count++;
+        st.pending_bytes += entry.file_size;
+        break;
+      case JournalState::kConflict:
+        st.conflict_count++;
+        break;
+      case JournalState::kFailed:
+        st.failed_count++;
+        break;
+    }
+  }
+  return st;
+}
+
+std::vector<UploadJournalEntry> UploadJournal::claim_due_entries(time_t now) {
+  if (now == 0) now = time(nullptr);
+  std::vector<UploadJournalEntry> claimed;
+  std::lock_guard<std::mutex> l(mu_);
+  for (auto &[id, entry] : entries_) {
+    if (entry.state == JournalState::kRetryPending &&
+        in_flight_.count(id) == 0 &&
+        in_flight_paths_.count(entry.path) == 0 &&
+        entry.next_retry_at <= now) {
+      entry.state = JournalState::kUploading;
+      entry.attempts++;
+      entry.updated_at = now;
+      persist_entry_locked(entry);
+      in_flight_.insert(id);
+      in_flight_paths_.insert(entry.path);
+      claimed.push_back(entry);
+    }
+  }
+  std::sort(claimed.begin(), claimed.end(),
+            [](const UploadJournalEntry &a, const UploadJournalEntry &b) {
+              return a.created_at < b.created_at;
+            });
+  return claimed;
+}
+
+bool UploadJournal::claim_one_due_entry(UploadJournalEntry *out, time_t now,
+                                        uint64_t max_file_size) {
+  if (now == 0) now = time(nullptr);
+  std::lock_guard<std::mutex> l(mu_);
+  UploadJournalEntry *best = nullptr;
+  for (auto &[id, entry] : entries_) {
+    if (entry.state == JournalState::kRetryPending &&
+        in_flight_.count(id) == 0 &&
+        in_flight_paths_.count(entry.path) == 0 &&
+        entry.next_retry_at <= now &&
+        (max_file_size == 0 || entry.file_size <= max_file_size)) {
+      if (!best || entry.created_at < best->created_at ||
+          (entry.created_at == best->created_at &&
+           entry.entry_id < best->entry_id)) {
+        best = &entry;
+      }
+    }
+  }
+  if (!best) return false;
+  best->state = JournalState::kUploading;
+  best->attempts++;
+  best->updated_at = now;
+  persist_entry_locked(*best);
+  in_flight_.insert(best->entry_id);
+  in_flight_paths_.insert(best->path);
+  if (out) *out = *best;
+  return true;
+}
+
+bool UploadJournal::claim_one_due_entry_fair(UploadJournalEntry *out,
+                                             size_t total_workers, time_t now) {
+  if (now == 0) now = time(nullptr);
+  std::lock_guard<std::mutex> l(mu_);
+
+  size_t large_in_flight = 0;
+  for (const auto &id : in_flight_) {
+    auto it = entries_.find(id);
+    if (it != entries_.end() &&
+        it->second.file_size > kSmallFileThresholdBytes) {
+      large_in_flight++;
+    }
+  }
+  const bool restrict_to_small =
+      total_workers >= 2 && large_in_flight >= total_workers - 1;
+
+  UploadJournalEntry *best_small = nullptr;
+  UploadJournalEntry *best_any = nullptr;
+  auto is_older = [](const UploadJournalEntry &a, const UploadJournalEntry &b) {
+    return a.created_at < b.created_at ||
+           (a.created_at == b.created_at && a.entry_id < b.entry_id);
+  };
+
+  for (auto &[id, entry] : entries_) {
+    if (entry.state != JournalState::kRetryPending ||
+        in_flight_.count(id) != 0 ||
+        in_flight_paths_.count(entry.path) != 0 ||
+        entry.next_retry_at > now) {
+      continue;
+    }
+    if (entry.file_size <= kSmallFileThresholdBytes) {
+      if (!best_small || is_older(entry, *best_small)) best_small = &entry;
+    }
+    if (!restrict_to_small) {
+      if (!best_any || is_older(entry, *best_any)) best_any = &entry;
+    }
+  }
+
+  // Always prefer due small files when any large upload is already in flight
+  // (or when large slots are saturated) so multi-GB uploads cannot starve
+  // small interactive writes.
+  UploadJournalEntry *best =
+      (best_small && (restrict_to_small || large_in_flight > 0)) ? best_small
+                                                                 : best_any;
+  if (!best) best = best_small;
+  if (!best) return false;
+
+  best->state = JournalState::kUploading;
+  best->attempts++;
+  best->updated_at = now;
+  persist_entry_locked(*best);
+  in_flight_.insert(best->entry_id);
+  in_flight_paths_.insert(best->path);
+  if (out) *out = *best;
+  return true;
+}
+
+bool UploadJournal::claim_entry_for_path(const std::string &norm_path,
+                                         UploadJournalEntry *out) {
+  std::lock_guard<std::mutex> l(mu_);
+  if (in_flight_paths_.count(norm_path) != 0) return false;
+  auto pit = path_to_id_.find(norm_path);
+  if (pit == path_to_id_.end()) return false;
+  auto eit = entries_.find(pit->second);
+  if (eit == entries_.end() ||
+      eit->second.state != JournalState::kRetryPending ||
+      in_flight_.count(eit->first) != 0) {
+    return false;
+  }
+  eit->second.state = JournalState::kUploading;
+  eit->second.attempts++;
+  eit->second.updated_at = time(nullptr);
+  persist_entry_locked(eit->second);
+  in_flight_.insert(eit->first);
+  in_flight_paths_.insert(norm_path);
+  if (out) *out = eit->second;
+  return true;
+}
+
+std::vector<UploadJournalEntry> UploadJournal::list_entries() {
+  std::vector<UploadJournalEntry> out;
+  std::lock_guard<std::mutex> l(mu_);
+  out.reserve(entries_.size());
+  for (const auto &[id, entry] : entries_) {
+    out.push_back(entry);
+  }
+  std::sort(out.begin(), out.end(),
+            [](const UploadJournalEntry &a, const UploadJournalEntry &b) {
+              return a.created_at < b.created_at;
+            });
+  return out;
+}
+
+}  // namespace clouddrive
+}  // namespace OssFileSystem
