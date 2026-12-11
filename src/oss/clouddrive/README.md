@@ -1,0 +1,411 @@
+# Cloud drive backend (OneDrive / Google Drive / Baidu Netdisk)
+
+Experimental. Mounts a personal cloud drive with the regular ossfs2 FUSE
+layer, implemented natively in C++ inside the ossfs2 process (no helper
+process). Protocol details were cross-checked against rclone
+(`backend/drive`, `backend/onedrive`) and AList drivers.
+
+## Usage
+
+```bash
+# 1. Get a refresh token once (loopback browser flow; --device_code for headless;
+#    add --list_drives on OneDrive to discover Business/SharePoint drives & sites,
+#    --site_url <https://tenant.sharepoint.com/sites/team> to resolve a specific
+#    SharePoint site directly, or --discover_only -c <existing.json> to inspect
+#    drives using a saved token)
+ossfs2 authorize onedrive <CLIENT_ID> --list_drives -o /etc/ossfs2/onedrive.json
+ossfs2 authorize onedrive --discover_only -c /etc/ossfs2/onedrive.json --site_url https://contoso.sharepoint.com/sites/eng -o /etc/ossfs2/sp.json
+ossfs2 authorize gdrive <CLIENT_ID> <CLIENT_SECRET> -o /etc/ossfs2/gdrive.json
+ossfs2 authorize baidu <CLIENT_ID> <CLIENT_SECRET> --device_code -o /etc/ossfs2/baidu.json
+
+# 2. Mount. --oss_endpoint / --oss_bucket are not needed in this mode.
+ossfs2 mount /mnt/onedrive --cloud_drive_config=/etc/ossfs2/onedrive.json
+
+# 3. Optional: create a public share link for a file or folder (Google Drive / OneDrive)
+ossfs2 link -c /etc/ossfs2/gdrive.json /reports/q4.pdf
+ossfs2 link -c /etc/ossfs2/onedrive.json /reports/q4.pdf --scope anonymous --type view
+```
+
+The config file holds OAuth secrets and should be mode `0600`. Refreshed
+`access_token` / `expiry` and rotated `refresh_token` values are persisted back
+to it (atomically, normalized JSON) so remounts reuse cached access tokens
+without unnecessarily burning single-use rotating refresh tokens (e.g. Baidu
+Netdisk). An rclone token (`{"token": {...}}`) is accepted as well. `ossfs2
+authorize` automatically probes system CA bundles (`SSLProbe::setup_ssl_env()`).
+
+| Key | Meaning |
+| --- | --- |
+| `provider` | `onedrive`, `gdrive` or `baidu` (required) |
+| `client_id`, `client_secret` | OAuth client used to obtain the token (secret required for Google) |
+| `refresh_token` | Required |
+| `drive_id` | OneDrive Business / SharePoint drive; default `/me/drive` |
+| `region`, `tenant_id`, `site_id`, `user_id` | OneDrive / SharePoint enterprise & national clouds (`region`: `global`, `cn` 21Vianet, `us`, `us_dod`, `de`; auto-resolves `token_url` / `api_base_url` / SharePoint `/sites/{site_id}/drive` / `/users/{user_id}/drive`) |
+| `auth_mode` | OneDrive: `oauth` (default delegated `refresh_token`) or `client_credentials` (app-only OAuth2 with `tenant_id` + `client_id` + `client_secret` + `drive_id`/`site_id`/`user_id`) |
+| `expose_remote_items`, `hard_delete`, `no_versions`, `encode_filenames` | OneDrive opt-in features (all default `false`): cross-drive `remoteItem` shared folder/file routing, `POST /permanentDelete`, post-overwrite previous version pruning, and reversible `rclone`-compatible filename encoding (`\ : * ? " < > \|`, leading/trailing space, trailing `.`, leading `~`, `CON`/`PRN`/`AUX`/`NUL`/`COM0-9`/`LPT0-9`/`desktop.ini`) |
+| `ignore_office_hash`, `skip_hash_check`, `av_override`, `bypass_shared_lock` | OneDrive / SharePoint (and global `skip_hash_check` on OneDrive + Google Drive; all default `false`): ignore SharePoint server-side property-promotion `QuickXorHash` drift on Office/ODF extensions (`.docx`/`.xlsx`/`.pptx`/`.docm`/`.xlsm`/`.pptm`/`.odt`/`.ods`/`.odp`), bypass post-upload hash check globally, send `Prefer: forceInfectedDownload` on downloads, or send `Prefer: bypass-shared-lock` on write/move/delete/mtime/`$batch` mutations to bypass Office co-authoring locks (`423`) |
+| `sharepoint_max_path_len`, `strict_sharepoint_path_check` | OneDrive / SharePoint decoded relative path guard in UTF-16 code units (default `400` / `false`; `0` disables): automatically rejects paths exceeding the limit upfront with `-ENAMETOOLONG` when `strict_sharepoint_path_check=true` or `site_id` is configured, and emits an actionable warning otherwise (server HTTP 400 `pathTooLong` and nested `error.innerError.code == "pathIsTooLong"` also map to `-ENAMETOOLONG`) |
+| `upload_cutoff`, `hash_type`, `custom_host` | OneDrive / Google Drive: simple single-request upload cutoff in bytes (default `4 MiB` on OneDrive, `5 MiB` on Google Drive; `0` forces resumable upload sessions for all non-empty files while keeping 0-byte simple uploads); OneDrive hash verification algorithm (`auto`/`quickxor`/`sha1`/`sha256`/`none`) and optional download CDN reverse-proxy host rewrite (`custom_host`, without leaking `Authorization`) |
+| `tenant_url`, `tenant_api_version`, `link_scope`, `link_type`, `link_password` | OneDrive / SharePoint: custom Graph/SharePoint tenant base URL & API version override (used when `api_base_url` is unset; host-only `tenant_url` defaults to `/v1.0`), plus `ossfs2 link` / `POST /createLink` defaults (`link_scope`: `anonymous`/`organization`/`users`; `link_type`: `view`/`edit`/`embed`; optional `link_password`) |
+| `root_folder_id` | Mount a sub-folder instead of the drive root |
+| `team_drive_id` | Google Drive: Shared Drive (Team Drive) ID (`corpora=drive&driveId=...` on listings & changes) |
+| `service_account_file`, `service_account_credentials`, `env_auth`, `impersonate` | Google Drive: Service Account JSON key file or inline JSON string (`service_account_credentials`) for OpenSSL RS256 JWT auth + optional Workspace Domain-Wide Delegation `sub` email (`impersonate`), and `env_auth=true` for Google Application Default Credentials discovery (`$GOOGLE_APPLICATION_CREDENTIALS` or `$HOME/.config/gcloud/application_default_credentials.json`, supporting both `service_account` and `authorized_user`) |
+| `use_trash` | Google: trash instead of permanent delete (default `true`) |
+| `export_google_docs`, `export_formats`, `import_formats`, `allow_import_name_change` | Google: expose native Google Docs/Sheets/Slides/Drawings as read-only exported files (default `.docx`/`.xlsx`/`.pptx`/`.png`; customizable via e.g. `document:pdf,spreadsheet:csv,presentation:pdf,drawing:svg`, with authenticated `exportLinks` fallback up to `64 MiB` when `/export` hits `10 MiB`), and convert uploaded office/text extensions via `import_formats` (e.g. `docx,xlsx,pptx,csv,md:document`) into native Google Workspace files (stripping the source extension when `allow_import_name_change=true`) |
+| `metadata_owner`, `metadata_permissions`, `metadata_labels` | Extended metadata opt-ins (all default `false`): Google Drive requests `owners`, `permissions`, `labelInfo` alongside `webViewLink`; OneDrive lazily queries `GET /items/{id}/permissions` alongside `webUrl`, exposed as read-only `xattr`s `user.clouddrive.{owner,permissions,labels,web_url}` |
+| `expose_shortcuts`, `skip_dangling_shortcuts` | Google: transparently resolve `application/vnd.google-apps.shortcut` entries (with cycle/hop-limit `-ELOOP` guard; rename/delete targets the shortcut itself; with `--enable_symlink=true`, POSIX `symlink()` creates native Drive shortcuts via `put_symlink`), and optionally hide dangling shortcuts whose targets return 404/403 (both default `false`) |
+| `acknowledge_abuse`, `stop_on_upload_limit`, `stop_on_download_limit` | Google: pass `acknowledgeAbuse=true` on downloads; fast-fail upload 403 `userRateLimitExceeded` (750 GiB/day) with `-ENOSPC` and GET 403 `downloadQuotaExceeded` with `-EDQUOT` immediately instead of retrying (all default `false`) |
+| `keep_revision_forever`, `starred_only`, `resource_key`, `quota_user` | Google: pin uploaded revisions (`keepRevisionForever=true`), filter listings/lookups to `starred = true`, send `X-Goog-Drive-Resource-Keys` (both static config and dynamically tracked per-item `resourceKey` / `targetResourceKey`), and pass per-user `?quotaUser=...` attribution |
+| `copy_shortcut_content`, `skip_checksum_gphotos`, `auth_owner_only`, `use_created_date`, `use_shared_date`, `size_as_quota`, `fast_list_bug_fix` | Google Drive protocol & edge options: copy shortcut target content on `copy_object` (default `false`), skip MD5 verification for Google Photos space items (default `false`), filter listings to `'me' in owners` (default `false`), expose `createdTime` / `sharedWithMeTime` instead of `modifiedTime` (default `false`), report `quotaBytesUsed` as file size (default `false`), and guard `fast_list` multi-parent OR queries against Google Drive `#149522397` empty-batch bug by retrying empty batches individually and shrinking grouping to `1` (default `true`) |
+| `list_chunk` | OneDrive / Google Drive listing page size (`1–1000`, default `1000`) |
+| `upload_concurrency`, `low_bandwidth_upload_mode`, `upload_slice_timeout_sec`, `use_dynamic_upload_api` | Baidu Netdisk: concurrent `superfile2` upload coroutines (`1–16`, default `4`), low-bandwidth slice sizing (starts at `4 MiB` and steps `+1 MiB` only when file size exceeds `2048 × slice` up to the VIP/SVIP cap, default `false`), per-slice `superfile2` HTTP timeout override in seconds (`0` = inherit global timeout, max `3600`), and dynamic `locateupload` routing (`false` sends `superfile2` directly to `upload_base_url`, default `true`) |
+| `shared_with_me`, `trashed_only` | Virtual roots (all default `false`): `shared_with_me` mounts Google Drive `sharedWithMe = true` or OneDrive `/me/drive/sharedWithMe` (or `/users/{user_id}/drive/sharedWithMe`); `trashed_only` mounts a read-only (`-EROFS`) Google Drive trash browser (`trashed = true`, mutually exclusive with `shared_with_me`) |
+| `token_url`, `api_base_url`, `upload_base_url` | Endpoint overrides (sovereign clouds, tests) |
+| `tls_verify`, `ca_file` | TLS certificate chain + strict hostname/IP SAN verification (default on; probes `ca_file` → `$SSL_CERT_FILE` → standard Linux system CA bundles automatically and enforces OpenSSL `SSL_set1_host()` / `X509_VERIFY_PARAM_set1_ip_asc()` via patched Photon TLS) |
+| `dir_cache_ttl_sec`, `file_cache_ttl_sec` | Path→ID cache TTLs (default 300 / 10; `file_cache_ttl_sec` auto-defaults to 300 when `change_poll_interval_sec > 0`) |
+| `upload_chunk_size` | Resumable chunk size: OneDrive 1280 KiB aligned (max 60 MiB); Google Drive 256 KiB aligned (max 256 MiB); Baidu auto-scales via `uinfo` (`vip_type`: 0→4 MiB, 1→16 MiB, 2→32 MiB) when omitted |
+| `fast_list` | Opt-in cold-mount bulk tree hydration (default `false`): OneDrive `/delta` full-tree warm-up + delta token capture; Google Drive 50-parent parallel BFS (up to 4 Photon coroutines, protected by `fast_list_bug_fix` and `incompleteSearch` safety); Baidu Netdisk `xpan/multimedia?method=listall` with automatic 4-coroutine parallel BFS `xpan/file?method=list` fallback when outside `/apps/<app_name>` |
+| `tps_limit`, `tps_burst` | Process-wide client-side token-bucket TPS pacer + global throttle cooldown coordinator (requests/sec, default `0` = unlimited; `tps_burst` defaults to `tps_limit`; HTTP 429/503/509/31034 and RFC 7231 `Retry-After` seconds/HTTP-Date always broadcast cooldown across all vCPUs via `cd_pacer_cooldown`) |
+| `adaptive_prefetch`, `adaptive_prefetch_initial_size`, `adaptive_prefetch_max_size` | Adaptive doubling prefetch chunk sizing for files `> prefetch_chunk_size` (default `true`, initial `2 MiB`, max `64 MiB`, clamped to `1 MiB–128 MiB`; starts small on random/short reads, doubles on sustained sequential streams with dual-wave overlap past Wave 2, and resets to initial on random seeks) |
+| `batch_meta_refresh`, `batch_meta_refresh_max_size`, `batch_meta_refresh_coalesce_ms` | Batch metadata revalidation & concurrent `stat` coalescing (default `true`, max batch `20` on OneDrive / up to `100` on Google Drive & Baidu, optional cross-dir coalesce window default `0 ms`): packs expired directory siblings and concurrent stale `stat` calls into OneDrive `POST /$batch` (with `If-None-Match`), Google Drive `POST /batch/drive/v3`, or Baidu `filemetas` |
+| `change_poll_interval_sec` | Opt-in background delta change polling interval in seconds (`0` disabled; OneDrive `/root/delta`, Google Drive `changes.list`) |
+| `journal_dir`, `journal_min_free_bytes`, `journal_max_failed_entries` | Persistent upload journal directory (default `<temp_dir>/.cd_journal/<scope_hash>`, mode `0700`), local free-space watermark before staging (default `64 MiB`, returns `-ENOSPC`; `0` disables), and max retained `conflict`/`failed` entries before oldest-first pruning (default `100`; `0` unlimited) |
+| `recover_on_mount` | Automatically resume pending journal uploads at mount and periodic health check (default `true`) |
+| `async_writeback` | Opt-in async writeback mode (default `false`): `fsync`/`close` commits durably to `UploadJournal` (`0600` + `fsync` + SHA-256) and returns immediately while background workers upload concurrently |
+| `async_writeback_concurrency`, `async_writeback_max_pending_bytes`, `async_writeback_flush_on_unmount_sec`, `async_writeback_delay_sec` | Background upload worker count (default `4`, range `1–16`), queue backpressure cap (default `512 MiB`), graceful unmount drain timeout (default `30 s`), and optional writeback debounce window in seconds (default `0`; rapid repeated overwrites coalesce into one remote upload, promoted immediately on clean unmount) |
+| `read_cache`, `read_cache_dir`, `read_cache_max_bytes`, `read_cache_block_size`, `read_cache_max_age_sec`, `read_cache_read_ahead` | Opt-in persistent local sparse-block disk read cache (comparable to `rclone --vfs-cache-mode=full`; default `read_cache=false`, dir `<journal_dir>/read_cache` mode `0700`, max `2 GiB`, power-of-2 block size default `1 MiB` clamped to `64 KiB–16 MiB`, optional idle TTL `read_cache_max_age_sec` default `0` = unlimited, optional async sequential read-ahead `read_cache_read_ahead` default `0` = off up to `64 MiB`). Keyed by provider + item ID + remote version so remote updates auto-invalidate stale blocks and hits survive remounts |
+| `persist_meta_cache`, `meta_cache_path`, `meta_cache_max_age_sec` | Opt-in persistent local metadata index (atomic binary snapshot + CRC32, mode `0600`, default `<journal_dir>/meta_cache.bin`, max offline age `3600 s` without delta resume) |
+| `streaming_upload`, `streaming_upload_chunk_size` | Opt-in zero-disk sequential streaming chunked upload for new (`O_CREAT`) / truncated (`O_TRUNC`) large files (default `false`, chunk size `0` = provider auto; Google Drive & Baidu support unknown-length streaming, OneDrive supports `ftruncate` pre-allocated streaming with seamless staging fallback on unknown length) |
+| `http_transport`, `enable_http2` | HTTP transport backend: `"photon"` (default HTTP/1.1) or `"curl"` / `"http2"` (`libcurl` `CURLM` HTTP/2 multiplexing bridged non-blockingly onto Photon's epoll engine; `enable_http2=true` auto-selects `"curl"`) |
+
+## Design
+
+| File | Role |
+| --- | --- |
+| `cd_util` | Pure helpers: escaping, RFC 3339, path normalization, duplicate-name rule, pure-C++ `QuickXorHasher`, RFC 4648 `base64url_encode`, reversible OneDrive/SharePoint filename codec, retry policy |
+| `cd_http` | `IHttpTransport` + photon HTTP implementation (coroutine friendly, automatic system CA bundle probe + strict OpenSSL `SSL_set1_host` / IP SAN hostname verification, process-wide `SharedEndpointResolver` sharing single-flight DNS & RTT/failure-aware multi-IP `EndpointSelector` across vCPUs, zlib `Accept-Encoding: gzip` decompression with bomb cap), upload sources (with `raw_fd()`/`raw_offset()` for zero-copy journal handoff) / download sinks |
+| `cd_oauth` | Config parsing, national-cloud presets, and process-wide `OAuthTokenManager` (delegated `refresh_token`, OneDrive `client_credentials`, Google Service Account RS256 JWT + Domain-Wide Delegation) |
+| `cd_id_cache` | Process-wide path → item ID cache with progressive ~20% capacity eviction (never clearing `/`), subtree erase/move, reverse ID index, short-TTL negative cache, stale-entry retention (`etag` / `fs_id` / `version`) + `list_stale_dir_children()` for batch revalidation, complete-directory snapshots, and `CDMC` v5 binary persistence (backward-compatible v1–v4, persisting `resource_key`, `sha1_hash`, `sha256_hash`, and `skip_checksum`) |
+| `cd_read_cache` | Persistent local sparse-block disk read cache (`SparseReadCache`, mode `0700`/`0600`, `<sha256>.sparse` + CRC32-protected `CDRC` v1 `<sha256>.meta` bitmap, version-keyed auto-invalidation, open-fd POSIX safety, LRU + idle TTL `evict_expired()`, single-flight async sequential read-ahead) |
+| `cd_journal` | Persistent upload journal (`<entry_id>.json` + `<entry_id>.data`, atomic `0600`) with `statvfs` free-space watermark, terminal `conflict`/`failed` cap pruning, zero-copy `FICLONE` / `copy_file_range()` staging handoff, writeback debounce coalescing (`async_writeback_delay_sec`), small-file (`<= 4 MiB`) anti-starvation scheduling, crash recovery, and conflict preservation |
+| `cd_api`, `cd_gdrive`, `cd_onedrive`, `cd_baidu` | Provider adapters in ID space; progressive-eviction shared `DownloadUrlCache` (4h custom TTL for Baidu `raw:` `dlink`s), `TpsPacer`, `Accept-Encoding: gzip` on metadata GETs, 401-refresh / extended rate-limit / `423 Locked` retry, atomic `If-Match`, conditional `If-None-Match` (`304`), `fast_list` tree hydration across all 3 clouds, single-RTT small uploads, hash integrity & multi-slice true-MD5 dedup, server-side copy, real quota, batch delete; Google Shared Drives/Docs export/shortcuts (`create_shortcut`, `skip_dangling_shortcuts`)/`resource_key`/`quota_user`/`stop_on_download_limit`/`keep_revision_forever`/`starred_only`/virtual views/`canEdit`; OneDrive strict same-origin `@odata.nextLink`/`deltaLink` enforcement, `NONISV` Graph UA, SharePoint/national clouds/`remoteItem` (with cross-drive move `-EXDEV`)/`sharedWithMe`/`ignore_office_hash`/`av_override`/`hard_delete`/`no_versions`/filename codec/0-byte & post-`mkdir` fallbacks; Baidu `listall` + parallel BFS `fast_list`, `uinfo` VIP/SVIP 4/16/32 MiB slice + 1024-slice guard + `async=2`/`share/taskquery` + `locateupload` host allowlist & multi-server `superfile2` failover + full error-code mapping (`31045`/`12`/`31296`/`20020`/`31064`/`31326`/`31362`) + batch `filemetas` + 4-coroutine parallel `dlink -> 302` warm-up |
+| `cd_store` | `CloudDriveStore`, the `IObjStore` facade (path resolution with shortcut cycle/hop-limit `-ELOOP`, leader-follower batch metadata revalidation & sibling piggybacking, adaptive prefetch options hook, `SparseReadCache` read/invalidation wiring, writes, non-zero `truncate_object` shrink/zero-extend, renames, `list_dir_descendants` BFS in lexicographical order with cancellation & shortcut cycle protection, `create_public_link`, `statfs`, `set_times`, `copy_object`, `delete_objects_under_dir`, read-only `get_xattr`/`list_xattr` including extended `owner`/`permissions`/`labels`/`web_url`, `get_symlink` & `put_symlink`) |
+| `cd_authorize` | `ossfs2 authorize` (PKCE loopback, manual, device code, plus `--list_drives` / `--discover_only` OneDrive Business & SharePoint site/drive enumeration) |
+| `MetricsCollector` (`ossfs2 stats`) | CloudDrive observability integrated into `ossfs2 stats set -p <pid> -f oss\|internal\|all` / `ossfs2 stats show`: backend `cd_api_request`, `cd_{onedrive,gdrive,baidu}_api`, `cd_api_{retry,rate_limit,locked_retry,auth_refresh,error}`, `oss_{read,read_to_disk,write,write_from_disk}`, `cd_{stat,list_dir,batch_revalidate,rename,delete,copy,stream_write}`, `cd_http{1,2}_request`, `cd_id_cache_{hit,neg_hit,miss}`, `cd_read_cache_{hit,miss}`, and `cd_journal_{enqueue,complete,retry,conflict,failed,pending,conflicts}` |
+
+Points worth knowing before changing this code:
+
+- **One store per background vCPU.** ossfs2 creates an `IObjStore` per vCPU.
+  The token manager, ID cache (including short-TTL negative lookups),
+  pre-authenticated `DownloadUrlCache`, and upload journal are shared across
+  them (`CloudDriveShared`); their mutexes are never held across network I/O,
+  because blocking a vCPU while another photon thread on it waits for the lock
+  would deadlock. Transports and API objects are per vCPU.
+- **Hot-path latency optimizations.**
+  - Missing leaf lookups do not invalidate cached parent directories or trigger
+    root re-walks; short-lived negative entries (capped at 2s) and
+    complete-directory snapshots (`sync_dir_children` and `mkdir`, bounded by
+    `file_cache_ttl_sec`) collapse `LOOKUP` + `CREATE` + `FSYNC` probes in
+    listed/created directories to **0 remote RTTs** (`< 1 ms`).
+  - OneDrive requests `content.downloadUrl` in `$select` to pre-populate the
+    shared `DownloadUrlCache`, and both OneDrive and Baidu `ranged_get` follow
+    and cache the final storage 302 target (e.g. `*.sharepoint.com`,
+    `nd4/nd7.baidupcs.com`, saving 250–2,000 ms per subsequent Range GET) while
+    still never sending `Authorization` to CDN and falling back automatically on
+    401/403/404/410 expiry. Baidu `download()` also performs per-item
+    single-flight `dlink` coalescing on `DownloadUrlCache`, and `resolve_child()`
+    warms all siblings returned by Baidu `list_children()` so subsequent
+    `open()`/`stat()` calls take `< 1 ms`.
+  - Small-to-medium files (`1 MiB < size <= prefetch_chunk_size`) fan out
+    asynchronous parallel background Range GET streams (4 streams on OneDrive,
+    2 on Google Drive, 1 on Baidu SVIP where single-stream 4 MiB is 2.4× faster
+    than 4×1 MiB and avoids concurrent `d.pcs.baidu.com` 302 stampedes) while
+    foreground `do_pread` fetches only the first `1 MiB` block, cutting TTFB
+    and multiplying aggregate throughput.
+  - OneDrive enforces optimistic concurrency server-side via atomic HTTP
+    `If-Match` (`412 Precondition Failed` → `-ESTALE`, skipping the extra
+    pre-upload `get_item()` RTT) and uses single-RTT simple `PUT /content` up
+    to `4 MiB` (`4,194,304 B`) with automatic HTTP `413` fallback to
+    `createUploadSession`.
+  - Google Drive uses single-RTT `uploadType=multipart` (`upload_new`) and
+    `uploadType=media` (`upload_replace`) for payloads `<= min(5 MiB,
+    upload_chunk_size)`, keeping resumable chunked sessions for larger uploads
+    and crash recovery.
+  - Rate-limit/quota responses (HTTP 429, Google Drive 403
+    `rateLimitExceeded`/`quotaExceeded`, Baidu `31034`) receive an extended
+    backoff budget (`rate_limit_max_attempts = 9`, ~50s total with jitter)
+    while generic 5xx failures stay bounded at 6 attempts.
+  - **Extended POSIX & cloud-native interfaces (P0 + P1).**
+    - Real storage quota via `statfs` / `df -h` (OneDrive `drive?$select=quota`,
+      Google Drive `/about?fields=storageQuota`, Baidu `/api/quota`, 60s cache).
+    - Remote timestamp preservation via `set_times` (`utimensat` / `cp -p` on
+      OneDrive `fileSystemInfo.lastModifiedDateTime` and Google Drive
+      `modifiedTime`; Baidu `local_mtime` on `precreate`/`create` with graceful
+      `-ENOTSUP` ignore on standalone `utimensat`).
+    - Zero-traffic server-side copy via `copy_object` + FUSE `copy_file_range`
+      (OneDrive `POST /copy` + unauthenticated `monitorUrl` polling, Google
+      Drive `POST /files/{id}/copy`, Baidu `filemanager?opera=copy`; partial
+      ranges return `-EOPNOTSUPP` for clean kernel fallback).
+    - End-to-end upload hash verification & same-content upload dedup skip:
+      pure-C++ `QuickXorHash` on OneDrive and OpenSSL `MD5` on Google Drive /
+      Baidu verify returned hashes and skip redundant overwrites (`0` bytes
+      transferred when size and hash match).
+    - Baidu upload & download acceleration: single-pass `content-md5` +
+      `slice-md5` (first 256 KiB) rapid-upload fields, `locateupload` dynamic
+      PCS server selection (5-min cache), 4-coroutine parallel `superfile2`
+      slice uploads (`> 4 MiB`), and lazy sibling batch `filemetas` warm-up (up
+      to 100 `fs_id`s per RPC on first cold download in a directory).
+    - Native batch delete (`delete_objects_under_dir`): Baidu `filemanager`
+      (100/call), OneDrive `POST /$batch` (20/call), Google Drive
+      `POST /batch/drive/v3` `multipart/mixed` (100/call) with per-item retry
+      fallback.
+    - Read-only cloud metadata `xattr` (`getxattr` / `listxattr`): exposes
+      `user.clouddrive.{provider,id,version,hash,sha1,sha256,resource_key,fs_id,journal_state,export_mime,shortcut_target_id,remote_drive_id,read_only,owner,permissions,labels,web_url}`.
+    - Opt-in Google Docs/Sheets/Slides/Drawings read-only export
+      (`export_google_docs=true`, configurable `export_formats`,
+      `exportSizeLimitExceeded` → `-EFBIG`, lazy size resolution + 60s
+      `export_cache_`, writes return `-EROFS`) and transparent Google Drive
+      Shortcuts (`expose_shortcuts=true`, plus relative-path `get_symlink`).
+    - Client-side token-bucket TPS pacer (`tps_limit`/`tps_burst`), multi-IP
+      RTT & failure-cooldown `EndpointSelector` in `cd_http.cpp`, and
+      conditional GET (`If-None-Match` → `304 Not Modified`, with
+      `follow_redirects=false` for Photon compatibility) for expired metadata
+      revalidation.
+  - **Enterprise, large-file, deep perf & production edge-case upgrades (P2 + Phase 2–4).**
+    - *Baidu Netdisk*: `uinfo` VIP/SVIP dynamic slice sizing (`vip_type` 0/1/2 →
+      4/16/32 MiB unless `upload_chunk_size` is explicitly set, or adaptive
+      `4 MiB + 1 MiB` steps under `low_bandwidth_upload_mode`), upfront
+      `2048`-slice `-EFBIG` guard (SVIP up to `64 GiB`), `locateupload`
+      `servers[]` + `bak_servers[]` failover, mid-upload `uploadid` expiry
+      (`31299` / message match) automatic full restart, submitted `local_mtime`
+      preservation on `create`/`precreate`, `filemanager` `async=2` +
+      `/share/taskquery` polling, 4-hour TTL for `raw:` `dlink`s, 4-coroutine
+      parallel `HEAD` `dlink -> 302 CDN` warm-up (with `GET Range: bytes=0-0`
+      fallback on 400/405/501), configurable `upload_concurrency` (`1–16`), and
+      multi-slice (`> 4 MiB`) true full-file MD5 tracking (`local_content_md5`,
+      persisted in `CDMC` v5).
+    - *OneDrive / SharePoint*: `HTTP 423 Locked`, `HTTP 509` Bandwidth Limit,
+      and transient `401 "Unable to initialize RPS"` retries (without burning
+      token refresh), nested `error.innerError.code == "pathIsTooLong"` mapping
+      to `-ENAMETOOLONG`, Business `POST /copy?@microsoft.graph.conflictBehavior=replace`
+      + `Prefer: respond-async` (`#4590`), configurable `upload_cutoff` /
+      `list_chunk` / `hash_type` / `custom_host`, `authorize --site_url` direct
+      SharePoint site resolution, national cloud `region` presets,
+      `site_id`/`user_id` drive resolution, `client_credentials` app-only OAuth2,
+      scoped `/items/{root}/delta` with automatic `/root/delta` fallback,
+      `expose_remote_items`, inline `fileSystemInfo.lastModifiedDateTime` in
+      `createUploadSession`, `hard_delete`, `no_versions`, reversible
+      `encode_filenames` codec, SharePoint 0-byte `POST /children` fallback,
+      post-`mkdir` 404 short-backoff retry, and cold-mount `fast_list` `/delta`
+      tree hydration.
+    - *Google Drive*: 50-parent parallel BFS `fast_list` (up to 4 Photon
+      coroutines) guarded by `fast_list_bug_fix` (Google `#149522397` empty-batch
+      individual retry & grouping shrink to `1`), per-item dynamic `resourceKey`
+      / `targetResourceKey` tracking across vCPUs, `teamDriveFileLimitExceeded`
+      fast-fail (`-ENOSPC`), `incompleteSearch: true` cache-freeze protection,
+      `copy_shortcut_content`, `skip_checksum_gphotos`, `auth_owner_only`,
+      `use_created_date`, `use_shared_date`, `size_as_quota`, `list_chunk`,
+      `sha1Checksum`/`sha256Checksum` xattrs, Shared Drives (`team_drive_id`),
+      Service Account RS256 JWT + Domain-Wide Delegation, `acknowledge_abuse`,
+      `stop_on_upload_limit` / `stop_on_download_limit`, `256 MiB` upload chunk
+      ceiling, `capabilities(canEdit)` → `0444`/`0555`, and `shared_with_me` /
+      `trashed_only` virtual roots.
+    - *Core Engine*: zero-copy `FICLONE` / Linux `copy_file_range()` handoff in
+      `UploadJournal`, progressive ~20% eviction in `IdPathCache` and
+      `DownloadUrlCache`, small-file (`<= 4 MiB`) anti-starvation worker lane in
+      `UploadJournal` async writeback, automatic system CA bundle probing +
+      strict OpenSSL `SSL_set1_host()` / IP SAN hostname verification in patched
+      Photon TLS, process-wide `SharedEndpointResolver` (deduplicating DNS and
+      sharing IP RTT/cooldown scores across vCPUs), zlib HTTP `Accept-Encoding:
+      gzip` decompression (with decompression-bomb cap) on metadata GETs,
+      non-zero `truncate_object` (shrink and zero-extend), journal disk
+      free-space watermark (`-ENOSPC`) and terminal entry cap pruning, and
+      strict same-origin pagination / `locateupload` host allowlist guards.
+- **Architecture-level opt-in accelerators.**
+  - *Persistent local sparse-block disk read cache (`read_cache = true`)*:
+    comparable to `rclone --vfs-cache-mode=full`. Caches downloaded blocks
+    sparsely on disk (`<read_cache_dir>/<sha256>.sparse` + CRC32-verified
+    `CDRC` v1 `.meta` bitmap, mode `0700`/`0600`) keyed by
+    `provider|effective_id|version`. Random/partial reads fill only touched
+    aligned blocks (`read_cache_block_size`, default `1 MiB`), remote writes /
+    renames / deletes / delta updates auto-invalidate stale keys, LRU eviction
+    enforces `read_cache_max_bytes` (default `2 GiB`), and cached blocks survive
+    process restarts and remounts (turning 1–14.5 s cloud cold reads into ~4.6 ms
+    local hits).
+  - *Background delta change polling (`change_poll_interval_sec > 0`)*: polls
+    OneDrive `/root/delta` (`@odata.deltaLink`, with `410 resyncRequired` reset)
+    and Google Drive `changes.list` (`startPageToken` → `newStartPageToken`) via
+    `OssFs::run_health_check()`, updating/invalidating `IdPathCache` by item ID
+    reverse index, evicting `DownloadUrlCache` and `SparseReadCache`, and
+    invalidating affected FUSE inodes/dentries. Automatically relaxes default
+    `file_cache_ttl_sec` to 300 s and enables cached `list_dir` serving from
+    complete-directory snapshots.
+  - *Opt-in async writeback (`async_writeback = true`)*: durably persists dirty
+    payloads to `UploadJournal` (`0600` + `fsync` + SHA-256) in `~15–25 ms`,
+    returns immediately to FUSE, serves 100% POSIX read-your-own-writes
+    (`stat`, `head_object`, `list_dir`, `pread`) directly from pending journal
+    files, supports optional debounce coalescing (`async_writeback_delay_sec`)
+    so rapid repeated overwrites collapse into a single remote upload (promoted
+    immediately on clean unmount), uploads concurrently across
+    `async_writeback_concurrency` Photon worker threads (serialized per path,
+    parallel across files), and drains gracefully on clean unmount.
+  - *Persistent local metadata index (`persist_meta_cache = true`)*: atomically
+    persists `IdPathCache` entries, `complete_dirs_`, and the delta change token
+    to a zero-dependency binary snapshot with IEEE CRC32 (`0600`). On cold
+    restart, loads the tree in milliseconds and (when paired with
+    `change_poll_interval_sec > 0`) catches up all offline cloud changes in one
+    incremental delta RTT.
+  - *Sequential new large-file zero-disk streaming upload (`streaming_upload = true`)*:
+    optional streaming chunked upload fast path inside `OssRandomWriter` for
+    newly created (`O_CREAT`) or truncated (`O_TRUNC`) sequential writes.
+    Bypasses local `temp_dir` staging (0 bytes written to disk) by buffering at
+    most one chunk in RAM (`streaming_upload_chunk_size`, `0` = provider auto):
+    small files (`<= 1 chunk`) upload directly from memory in 1 RTT; large
+    files stream chunks directly to remote sessions:
+    - **Google Drive**: true unknown-length streaming (`POST uploadType=resumable`
+      without `X-Upload-Content-Length`, intermediate `Content-Range: bytes
+      start-end/*` → `308`, final `bytes start-end/total` → `200` + incremental
+      MD5 check, `DELETE session_url` on abort).
+    - **Baidu Netdisk**: true unknown-length streaming (`precreate` with
+      `size=0` and up to `1024` placeholder slots → `locateupload` → sequential
+      `superfile2` slices with per-slice MD5 verification → final `create` with
+      exact total size and real `block_list` MD5s).
+    - **OneDrive**: true zero-disk streaming when total size is pre-allocated
+      via `ftruncate(fd, N)` before sequential writes (`Content-Range: bytes
+      start-end/N` + incremental `QuickXorHash` check + `DELETE uploadUrl` on
+      abort; early close zero-fills the remaining tail); unknown-length writes
+      fall back seamlessly to local `OssRandomWriter` staging because Microsoft
+      Graph rejects `Content-Range: bytes start-end/*` with HTTP 400.
+    Random seeks before chunk 1 materialize transparently into `staging_fd`;
+    non-sequential writes or `truncate` after chunk 1 has streamed remotely
+    return `-ESPIPE` and abort the remote session cleanly (preventing partial
+    commit on `close()`).
+  - *Optional `libcurl` HTTP/2 multiplexing transport (`http_transport = "curl"` /
+    `enable_http2 = true`)*: bridges one per-vCPU `CURLM` (`CURLPIPE_MULTIPLEX`,
+    `CURL_HTTP_VERSION_2TLS`) non-blockingly onto Photon's `CascadingEventEngine`
+    via a single `eventfd`-woken pump coroutine (`ONE_SHOT` epoll +
+    `CURLOPT_CLOSESOCKETFUNCTION` + non-Photon OS-thread fallback), linked with
+    `-Wl,--exclude-libs,libssl.a:libcrypto.a` to isolate bundled OpenSSL 1.1.1w
+    from system `libssl.so.3`/`libcrypto.so.3`. Negotiates real TLS ALPN HTTP/2
+    against Google Drive, OneDrive, and Baidu Netdisk while preserving strict
+    TLS verification, automatic CA bundle probing, `Accept-Encoding: gzip`
+    inflation with decompression-bomb protection (`-EFBIG`), and cross-origin
+    redirect `Authorization` stripping. Default remains `"photon"` (HTTP/1.1).
+- **Writes are staged locally and journaled.** Every writable open uses
+  random-write mode (`temp_dir`), with `ignore_fsync=false` so `fsync` success
+  means remote commit confirmation. Before uploading, `UploadJournal` writes a
+  durable `<entry_id>.data` snapshot + SHA-256 and atomic `<entry_id>.json`
+  metadata (`0600`) under `journal_dir` (`0700`), and checkpoints resumable
+  session state (`session_url` / `uploadid`, `committed_offset`,
+  `uploaded_parts`) after session creation and every chunk/slice. Multipart and
+  append APIs return `-ENOTSUP`.
+- **Crash recovery & conflict preservation.** On remount (`OssFs::init()`) and
+  periodic health checks (`OssFs::run_health_check()`), when `recover_on_mount`
+  is true, `CloudDriveStore::recover_pending_uploads()` automatically resumes
+  interrupted uploads from their saved resumable sessions (Google Drive `308`/
+  `200` probe, OneDrive `GET uploadUrl` `nextExpectedRanges`, Baidu Netdisk
+  `uploadid` + remaining `partseq` slices) with expired-session fallback and
+  duplicate-name avoidance. The previously seen version is passed as
+  `expected_etag` (and persisted in the journal); if the remote changed or was
+  deleted meanwhile (live or across a restart), live `fsync` returns `-ESTALE`,
+  remote data is never silently overwritten, and local dirty bytes are
+  preserved on disk as a deduplicated `conflict` journal entry.
+- **Directory rename is native** (`rename_dir` → one move request) instead of
+  ossfs's copy-and-delete of every descendant.
+- **Google Drive duplicate names.** Same-named siblings are all shown as
+  `stem~<first 12 chars of ID>.ext` (full ID on clash). The suffix comes from
+  the immutable ID, so names survive refreshes and remounts. The plain name
+  of a duplicated item is not resolvable.
+- **OneDrive is case-insensitive.** A lookup returning a different case is
+  treated as not found, consistent with listings.
+- **No bearer token leaks.** OneDrive download redirects are followed by hand
+  and upload-session URLs are called without `Authorization`; pre-authenticated
+  URLs are stripped from logs.
+- Google Docs/Sheets/shortcuts are hidden by default unless opted in via
+  `export_google_docs` / `expose_shortcuts`; OneDrive shared `remoteItem`
+  entries are hidden unless `expose_remote_items` is enabled; OneNote packages
+  remain hidden.
+
+## Tests
+
+`test/test_clouddrive.cpp` (`--gtest_filter='CloudDrive*'`): unit tests
+(utilities, ID cache, config/OAuth, `UploadJournal`), fake transport tests per
+provider (chunk recovery, redirect/token safety, resumable checkpoint resume
+and expired-session fallback), and end-to-end tests that run the real `OssFs`
+layer against a local photon mock server (duplicate names, range reads, remote
+moves, 4 KiB overwrite, editor temp-file replace, upload failure and retry,
+live and cross-restart concurrent-modification conflict preservation, and full
+multi-chunk crash/restart resumable upload recovery for Google Drive, OneDrive,
+and Baidu Netdisk). The test binary needs a flagfile with dummy
+`--oss_endpoint` / `--oss_bucket` values.
+
+## Not done yet
+
+- Real-service verification completed for OneDrive Personal (T1–T11 including
+  live `SIGKILL` crash/restart resumable upload and cross-restart `cTag`
+  conflict preservation), Google Drive, and Baidu Netdisk SVIP (`ossfs2
+  authorize baidu --device_code`, full 4K–1M cold/random read & write
+  benchmarks, Baidu optimization re-benchmarks, live 3-cloud verification of
+  delta change polling, async writeback 4K–1M + RYOW + unmount drain,
+  persistent metadata cache cold-restart tree walks, plus live 3-cloud P0+P1
+  verification of `statfs`, `set_times`, zero-traffic `copy_file_range`,
+  `QuickXorHash`/MD5 dedup skip, read-only cloud `xattr`, Baidu `locateupload`
+  + parallel `superfile2` + rapid-upload fields, TPS pacer, and conditional GET
+  `304`, as well as P2/Phase 2–4 live verification of auto-CA detection, Baidu
+  SVIP `uinfo` 32 MiB slice + >4 MiB `local_content_md5` dedup + 4-coroutine
+  parallel `dlink -> 302` warm-up + `/share/taskquery` async delete, OneDrive
+  `encode_filenames` + `fast_list` + `hard_delete`, and Google Drive 64 MiB
+  chunk + `fast_list` + `trashed_only` `-EROFS`, plus Batch 1 + Batch 2 live
+  3-cloud verification with strict `tls_verify=true` (`SSL_set1_host` +
+  `Accept-Encoding: gzip` active and `$SSL_CERT_FILE` unset): Baidu `fast_list`
+  (`1.83 ms` cold 4-dir `listdir`) + non-zero `truncate` + `SparseReadCache`
+  (`14,488.5 ms` → `4.64 ms`, `3,124×`), OneDrive `async_writeback_delay_sec=3`
+  debounce (5 rapid writes → 1 remote commit) + `SparseReadCache` (`3,581.6 ms`
+  → `4.62 ms`, `775×`) + `shared_with_me`, and Google Drive native `put_symlink`
+  shortcut creation/read/xattr/unlink (`--enable_symlink=true`) + non-zero
+  `truncate` + `SparseReadCache` (`1,002.7 ms` → `4.86 ms`, `206.5×`), plus
+  live 3-cloud A/B verification of adaptive doubling prefetch (`2 MiB` Wave-1
+  short-read low amplification + `2→4→5→4 MiB` 16 MiB SHA-256 verified streams:
+  Google Drive `4.87 MiB/s`, Baidu SVIP `7.18 MiB/s`, OneDrive `2.10 MiB/s`)
+  and 16-file expired `stat` batch metadata refresh (Google Drive `/batch/drive/v3`
+  `4,953.9 ms → 172.4 ms` `28.74×`, OneDrive `/$batch` `18,864.8 ms → 1,349.6 ms`
+  `13.98×`, Baidu `filemetas` `9,372.8 ms → 562.7 ms` `16.66×`, each in `1` batch
+  RPC), plus live 3-cloud verification of zero-disk sequential streaming upload
+  (`streaming_upload=true`: Google Drive 16 MiB `0 B` staging / `fsync+close`
+  `2,128.6 → 1,188.2 ms` `−44.2%`, Baidu SVIP 16 MiB `0 B` staging / `fsync+close`
+  `4,897.0 → 1,541.5 ms` `−68.5%`, OneDrive Personal `ftruncate` pre-allocated
+  16 MiB `0 B` staging / `fsync+close` `6,536.5 → 786.8 ms` `−88.0%` and
+  unknown-size 10 MiB graceful staging fallback, all cold-remount SHA-256
+  verified) and optional `libcurl` HTTP/2 multiplexing (`enable_http2=true`:
+  real TLS ALPN HTTP/2 negotiated on all 3 clouds with `$SSL_CERT_FILE` unset,
+  12-file concurrent cold `stat+read` speedup `2.11×` on Baidu SVIP
+  `12,923.5 → 6,133.9 ms` and `1.14×` on Google Drive `2,034.2 → 1,792.0 ms`,
+  plus `+9.6%` / `+10.6%` faster 16 MiB cold reads on Google Drive / OneDrive)),
+  plus live verification of `ossfs2 authorize onedrive --discover_only`
+  (enumerating 5 deduplicated drives with primary `OneDrive` promoted to `[1]`,
+  graceful MSA `/sites` skip, mode `0600` output), upfront SharePoint 400-char
+  `-ENAMETOOLONG` guard (`0.65 ms`, 0 RPCs), and live `ossfs2 stats set -f all`
+  / `stats show` backend metrics (`cd_api_request`, `cd_onedrive_api`,
+  `cd_http2_request`, `cd_id_cache_*`, `cd_journal_*`, `oss_read`/`oss_write_from_disk`),
+  plus live 3-cloud verification of Batch 1 + Batch 2 production edge fixes &
+  protocol options (`$SSL_CERT_FILE` unset, `tls_verify=true`): OneDrive
+  Personal `upload_cutoff=0` session upload + `POST /copy?@microsoft.graph.conflictBehavior=replace`
+  overwrite + `SparseReadCache` async `read_cache_read_ahead` (`0.8 ms` hit on
+  pre-warmed `512 KiB` sequential tail), Google Drive 50-parent parallel BFS
+  `fast_list` (`7 dirs, 11 entries`) + `auth_owner_only` + `list_chunk=100` +
+  verified real `user.clouddrive.sha1`/`sha256` xattrs + `copy_shortcut_content`,
+  and Baidu Netdisk SVIP `low_bandwidth_upload_mode` 6 MiB upload + `local_mtime`
+  preservation (`0.14 s` drift) + 4-coroutine `HEAD` 302 warm-up (`5/5 ok, 0 fail`),
+  plus Category 3 live 3-cloud verification (`$SSL_CERT_FILE` unset,
+  `tls_verify=true`): Google Drive `upload_cutoff=0` resumable upload +
+  `metadata_owner`/`permissions`/`labels` & `web_url` xattrs + `ossfs2 link`
+  public share link CLI, OneDrive Personal `webUrl` + `ossfs2 link` (`POST
+  /createLink`) + lazy `user.clouddrive.permissions` xattr, and Baidu Netdisk
+  SVIP `use_dynamic_upload_api=false` (0 `locateupload` RPCs) +
+  `upload_slice_timeout_sec=60` 5 MiB direct upload (`4.97 s`, SHA-256
+  verified), alongside **202/202** full offline unit & accelerated 4-thread
+  soak/token-rotation/RSS & 1536-slice/48 GiB tests (`98` CloudDrive + `104`
+  non-CloudDrive core OSSFS suites); not yet verified against live OneDrive for
+  Business / SharePoint, Google Workspace Shared Drives / Service Accounts, or
+  a standing 24-hour wall-clock soak (covered by offline unit, mock-server, and
+  accelerated multi-thread soak tests).
+- OneNote packages remain unsupported.

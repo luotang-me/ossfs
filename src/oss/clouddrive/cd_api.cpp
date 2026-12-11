@@ -1,0 +1,534 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "cd_api.h"
+
+#include <errno.h>
+#include <openssl/evp.h>
+#include <strings.h>
+
+#include <algorithm>
+#include <chrono>
+#include <random>
+
+#include "common/logger.h"
+#include "metric/metrics.h"
+
+namespace OssFileSystem {
+namespace clouddrive {
+
+DownloadUrlCache::DownloadUrlCache(uint64_t ttl_us, size_t max_entries)
+    : ttl_us_(ttl_us), max_entries_(max_entries) {}
+
+uint64_t DownloadUrlCache::now_us() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+bool DownloadUrlCache::get(const std::string &id, const std::string &version,
+                           std::string *url) {
+  std::lock_guard<std::mutex> l(mu_);
+  auto it = map_.find(id);
+  if (it == map_.end()) return false;
+  if (it->second.expire_at_us <= now_us() || it->second.version != version) {
+    map_.erase(it);
+    return false;
+  }
+  if (url) *url = it->second.url;
+  return true;
+}
+
+void DownloadUrlCache::put(const std::string &id, const std::string &version,
+                           std::string url, uint64_t custom_ttl_us) {
+  uint64_t ttl = custom_ttl_us > 0 ? custom_ttl_us : ttl_us_;
+  if (ttl == 0 || id.empty() || url.empty()) return;
+  uint64_t now = now_us();
+  std::lock_guard<std::mutex> l(mu_);
+  if (map_.size() >= max_entries_ && map_.find(id) == map_.end()) {
+    for (auto it = map_.begin(); it != map_.end();) {
+      it = it->second.expire_at_us <= now ? map_.erase(it) : std::next(it);
+    }
+    if (map_.size() >= max_entries_) {
+      // Progressive eviction: drop the oldest ~20% entries by expiration time
+      // instead of clearing the whole cache.
+      std::vector<std::pair<uint64_t, std::string>> victims;
+      victims.reserve(map_.size());
+      for (const auto &kv : map_) {
+        victims.emplace_back(kv.second.expire_at_us, kv.first);
+      }
+      size_t drop_n = std::max<size_t>(1, victims.size() / 5);
+      std::nth_element(victims.begin(), victims.begin() + drop_n, victims.end(),
+                       [](const auto &a, const auto &b) {
+                         return a.first < b.first;
+                       });
+      for (size_t i = 0; i < drop_n; i++) {
+        map_.erase(victims[i].second);
+      }
+    }
+  }
+  map_[id] = Entry{std::move(url), version, now + ttl};
+}
+
+void DownloadUrlCache::erase(const std::string &id) {
+  std::lock_guard<std::mutex> l(mu_);
+  map_.erase(id);
+}
+
+void DownloadUrlCache::erase_if_version(const std::string &id,
+                                        const std::string &version) {
+  std::lock_guard<std::mutex> l(mu_);
+  auto it = map_.find(id);
+  if (it != map_.end() && it->second.version == version) {
+    map_.erase(it);
+  }
+}
+
+bool DownloadUrlCache::try_begin_resolve(const std::string &id) {
+  std::lock_guard<std::mutex> l(mu_);
+  return resolving_.insert(id).second;
+}
+
+void DownloadUrlCache::end_resolve(const std::string &id) {
+  std::lock_guard<std::mutex> l(mu_);
+  resolving_.erase(id);
+}
+
+void DownloadUrlCache::clear() {
+  std::lock_guard<std::mutex> l(mu_);
+  map_.clear();
+  resolving_.clear();
+}
+
+size_t DownloadUrlCache::size() {
+  std::lock_guard<std::mutex> l(mu_);
+  return map_.size();
+}
+
+static uint64_t pacer_now_us() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+TpsPacer::TpsPacer(uint64_t rate_per_sec, uint64_t burst)
+    : rate_per_sec_(rate_per_sec),
+      burst_(burst > 0 ? burst : std::max<uint64_t>(1, rate_per_sec)),
+      tokens_(static_cast<double>(burst_)) {}
+
+void TpsPacer::notify_throttle(uint64_t cooldown_us) {
+  if (cooldown_us == 0) return;
+  constexpr uint64_t kMaxCooldownUs = 120ULL * 1000 * 1000;
+  if (cooldown_us > kMaxCooldownUs) cooldown_us = kMaxCooldownUs;
+  uint64_t target = pacer_now_us() + cooldown_us;
+  uint64_t cur = cooldown_until_us_.load(std::memory_order_relaxed);
+  while (target > cur &&
+         !cooldown_until_us_.compare_exchange_weak(
+             cur, target, std::memory_order_release,
+             std::memory_order_relaxed)) {
+  }
+  cooldown_events_.fetch_add(1, std::memory_order_relaxed);
+  DECLARE_METRIC_VALUE(cd_pacer_cooldown, Metric::kOssMetrics, cooldown_us, 0,
+                       1);
+}
+
+void TpsPacer::acquire() {
+  while (true) {
+    uint64_t now = pacer_now_us();
+    uint64_t cd = cooldown_until_us_.load(std::memory_order_acquire);
+    if (now < cd) {
+      sleep_us(cd - now);
+      continue;
+    }
+    if (rate_per_sec_ == 0) return;
+    uint64_t wait_us = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      now = pacer_now_us();
+      if (last_us_ == 0) {
+        last_us_ = now;
+        tokens_ = static_cast<double>(burst_);
+      } else if (now > last_us_) {
+        double elapsed_sec = static_cast<double>(now - last_us_) / 1e6;
+        tokens_ = std::min(
+            static_cast<double>(burst_),
+            tokens_ + elapsed_sec * static_cast<double>(rate_per_sec_));
+        last_us_ = now;
+      }
+      if (tokens_ >= 1.0) {
+        tokens_ -= 1.0;
+        return;
+      }
+      double need = 1.0 - tokens_;
+      wait_us = static_cast<uint64_t>(
+          (need / static_cast<double>(rate_per_sec_)) * 1e6);
+      if (wait_us < 1000) wait_us = 1000;
+    }
+    sleep_us(wait_us);
+  }
+}
+
+CloudApiBase::CloudApiBase(const CloudDriveConfig &cfg,
+                           std::shared_ptr<OAuthTokenManager> tokens,
+                           std::unique_ptr<IHttpTransport> transport)
+    : cfg_(cfg), tokens_(std::move(tokens)), transport_(std::move(transport)) {}
+
+int ICloudDriveApi::revalidate_batch(const std::vector<DriveItem> &items,
+                                     std::vector<RevalidateResult> *out) {
+  out->clear();
+  out->resize(items.size());
+  for (size_t i = 0; i < items.size(); i++) {
+    int r = revalidate_item(items[i], &(*out)[i].item);
+    (*out)[i].err = r;
+  }
+  return 0;
+}
+
+int ICloudDriveApi::remove_batch(const std::vector<DriveItem> &items) {
+  for (const auto &it : items) {
+    int r = remove(it);
+    if (r < 0 && r != -ENOENT) return r;
+  }
+  return 0;
+}
+
+static void set_header(HttpRequest &req, std::string_view name,
+                       std::string value) {
+  for (auto &h : req.headers) {
+    if (h.name.size() == name.size() &&
+        strncasecmp(h.name.data(), name.data(), name.size()) == 0) {
+      h.value = std::move(value);
+      return;
+    }
+  }
+  req.add_header(std::string(name), std::move(value));
+}
+
+static bool is_retryable_errno(int r) {
+  return r != -ENOMEM && r != -ENOBUFS && r != -EINVAL;
+}
+
+// +/-20% jitter so that per-vCPU stores retrying after the same throttling
+// response do not hit the server in lockstep.
+static uint64_t with_jitter(uint64_t us) {
+  thread_local std::minstd_rand rng(std::random_device{}());
+  if (us < 10) return us;
+  uint64_t span = us / 5;
+  return us - span + rng() % (2 * span + 1);
+}
+
+std::string CloudApiBase::redact_url(std::string_view url) {
+  return std::string(url.substr(0, url.find('?')));
+}
+
+void CloudApiBase::apply_auth(HttpRequest &req,
+                              const std::string &token) const {
+  set_header(req, "Authorization", "Bearer " + token);
+}
+
+bool CloudApiBase::is_auth_error(const HttpResponse &resp) const {
+  return resp.status == 401;
+}
+
+bool CloudApiBase::is_retryable(const HttpResponse &resp) const {
+  return RetryPolicy::is_retryable_status(resp.status);
+}
+
+bool CloudApiBase::is_rate_limited(const HttpResponse &resp) const {
+  return resp.status == 429;
+}
+
+int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
+                          bool allow_retry) {
+  bool refreshed = false;
+  for (int attempt = 1;; attempt++) {
+    uint64_t generation = 0;
+    if (req.authenticated) {
+      std::string token;
+      int r = tokens_->get_access_token(transport_.get(), &token, &generation);
+      if (r < 0) return r;
+      apply_auth(req, token);
+    }
+
+    if (pacer_) pacer_->acquire();
+    auto req_start = std::chrono::steady_clock::now();
+    int r = transport_->send(req, resp);
+    uint64_t elapsed_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - req_start)
+            .count());
+    uint64_t xfer_bytes = req.body_size + req.body.size() + resp.body.size() +
+                          resp.sink_bytes;
+    {
+      DECLARE_METRIC_VALUE(cd_api_request, Metric::kOssMetrics, elapsed_us,
+                           xfer_bytes, 1);
+    }
+    switch (provider()) {
+      case Provider::kOneDrive: {
+        DECLARE_METRIC_VALUE(cd_onedrive_api, Metric::kOssMetrics, elapsed_us,
+                             xfer_bytes, 1);
+        break;
+      }
+      case Provider::kGoogleDrive: {
+        DECLARE_METRIC_VALUE(cd_gdrive_api, Metric::kOssMetrics, elapsed_us,
+                             xfer_bytes, 1);
+        break;
+      }
+      case Provider::kBaidu: {
+        DECLARE_METRIC_VALUE(cd_baidu_api, Metric::kOssMetrics, elapsed_us,
+                             xfer_bytes, 1);
+        break;
+      }
+      default:
+        break;
+    }
+
+    if (r < 0) {
+      if (allow_retry && attempt < retry_.max_attempts &&
+          is_retryable_errno(r)) {
+        uint64_t delay = retry_.delay_us(attempt);
+        {
+          DECLARE_METRIC_VALUE(cd_api_retry, Metric::kOssMetrics, delay, 0, 1);
+        }
+        LOG_WARN("` ` failed with errno `, retrying (attempt `)",
+                 http_method_name(req.method), redact_url(req.url), -r,
+                 attempt);
+        sleep_us(with_jitter(delay));
+        continue;
+      }
+      {
+        DECLARE_METRIC_VALUE(cd_api_error, Metric::kOssMetrics, elapsed_us, 0,
+                             1);
+      }
+      return r;
+    }
+
+    if (req.authenticated && !refreshed && is_auth_error(resp)) {
+      // The token may have been revoked or expired early; force one refresh.
+      refreshed = true;
+      {
+        DECLARE_METRIC_VALUE(cd_api_auth_refresh, Metric::kOssMetrics, 0, 0, 1);
+      }
+      std::string token;
+      uint64_t new_gen = 0;
+      int tr = tokens_->get_access_token(transport_.get(), &token, &new_gen,
+                                         true, generation);
+      if (tr < 0) {
+        DECLARE_METRIC_VALUE(cd_api_error, Metric::kOssMetrics, elapsed_us, 0,
+                             1);
+        return tr;
+      }
+      attempt--;  // the refresh retry does not count against the budget
+      continue;
+    }
+
+    if (should_abort_retry(req, resp)) {
+      if (resp.status >= 400) {
+        DECLARE_METRIC_VALUE(cd_api_error, Metric::kOssMetrics, elapsed_us, 0,
+                             1);
+      }
+      return 0;
+    }
+
+    const bool rate_limited = is_rate_limited(resp);
+    if (rate_limited) {
+      DECLARE_METRIC_VALUE(cd_api_rate_limit, Metric::kOssMetrics, 0, 0, 1);
+    }
+    if (resp.status == 423) {
+      DECLARE_METRIC_VALUE(cd_api_locked_retry, Metric::kOssMetrics, 0, 0, 1);
+    }
+    const bool broadcast_throttle = rate_limited || resp.status == 429 ||
+                                    resp.status == 503 || resp.status == 509;
+    uint64_t throttle_delay_us = 0;
+    if (broadcast_throttle) {
+      throttle_delay_us = retry_.delay_us(attempt, resp.header("Retry-After"));
+      if (pacer_) {
+        pacer_->notify_throttle(throttle_delay_us);
+      }
+    }
+    const int max_attempts = retry_.effective_max_attempts(rate_limited);
+    if (allow_retry && attempt < max_attempts &&
+        (rate_limited || is_retryable(resp))) {
+      uint64_t delay =
+          broadcast_throttle
+              ? throttle_delay_us
+              : retry_.delay_us(attempt, resp.header("Retry-After"));
+      {
+        DECLARE_METRIC_VALUE(cd_api_retry, Metric::kOssMetrics, delay, 0, 1);
+      }
+      LOG_WARN("` ` got HTTP `, retrying in ` ms (attempt `/`)",
+               http_method_name(req.method), redact_url(req.url), resp.status,
+               delay / 1000, attempt, max_attempts);
+      sleep_us(with_jitter(delay));
+      continue;
+    }
+    if (resp.status >= 400) {
+      DECLARE_METRIC_VALUE(cd_api_error, Metric::kOssMetrics, elapsed_us, 0, 1);
+    }
+    return 0;
+  }
+}
+
+uint64_t parse_committed_range(std::string_view h) {
+  // "bytes=0-1234"
+  size_t dash = h.rfind('-');
+  if (dash == std::string_view::npos || dash + 1 >= h.size()) return 0;
+  uint64_t end = 0;
+  for (size_t i = dash + 1; i < h.size(); i++) {
+    if (h[i] < '0' || h[i] > '9') return 0;
+    end = end * 10 + (h[i] - '0');
+  }
+  return end + 1;
+}
+
+bool parse_next_expected_range(std::string_view range, uint64_t *start) {
+  size_t dash = range.find('-');
+  if (dash == 0 || dash == std::string_view::npos) return false;
+  uint64_t v = 0;
+  for (size_t i = 0; i < dash; i++) {
+    if (range[i] < '0' || range[i] > '9') return false;
+    v = v * 10 + (range[i] - '0');
+  }
+  *start = v;
+  return true;
+}
+
+StreamingMd5Hasher::StreamingMd5Hasher() {
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  if (ctx && EVP_DigestInit_ex(ctx, EVP_md5(), nullptr) == 1) {
+    ctx_ = ctx;
+  } else if (ctx) {
+    EVP_MD_CTX_free(ctx);
+  }
+}
+
+StreamingMd5Hasher::~StreamingMd5Hasher() {
+  if (ctx_) {
+    EVP_MD_CTX_free(static_cast<EVP_MD_CTX *>(ctx_));
+    ctx_ = nullptr;
+  }
+}
+
+bool StreamingMd5Hasher::update(const void *data, size_t len) {
+  if (!ctx_ || finalized_) return false;
+  if (len == 0) return true;
+  return EVP_DigestUpdate(static_cast<EVP_MD_CTX *>(ctx_), data, len) == 1;
+}
+
+std::string StreamingMd5Hasher::final_hex() {
+  if (!ctx_ || finalized_) return {};
+  finalized_ = true;
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int dlen = 0;
+  if (EVP_DigestFinal_ex(static_cast<EVP_MD_CTX *>(ctx_), digest, &dlen) != 1) {
+    return {};
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(dlen * 2);
+  for (unsigned int i = 0; i < dlen; i++) {
+    out += kHex[(digest[i] >> 4) & 0xf];
+    out += kHex[digest[i] & 0xf];
+  }
+  return out;
+}
+
+static int compute_evp_hash_hex(const EVP_MD *md, UploadSource *src,
+                                uint64_t offset, uint64_t len,
+                                std::string *out) {
+  if (!md || !src || !out) return -EINVAL;
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  if (!ctx) return -ENOMEM;
+  if (EVP_DigestInit_ex(ctx, md, nullptr) != 1) {
+    EVP_MD_CTX_free(ctx);
+    return -EIO;
+  }
+
+  constexpr uint64_t kChunk = 256 * 1024;
+  std::unique_ptr<char[]> buf(len > 0 ? new char[std::min<uint64_t>(len, kChunk)]
+                                      : nullptr);
+  uint64_t done = 0;
+  while (done < len) {
+    size_t step = std::min<uint64_t>(kChunk, len - done);
+    ssize_t r = src->pread(buf.get(), step, offset + done);
+    if (r != static_cast<ssize_t>(step)) {
+      EVP_MD_CTX_free(ctx);
+      return r < 0 ? static_cast<int>(r) : -EIO;
+    }
+    if (EVP_DigestUpdate(ctx, buf.get(), step) != 1) {
+      EVP_MD_CTX_free(ctx);
+      return -EIO;
+    }
+    done += step;
+  }
+
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int dlen = 0;
+  if (EVP_DigestFinal_ex(ctx, digest, &dlen) != 1) {
+    EVP_MD_CTX_free(ctx);
+    return -EIO;
+  }
+  EVP_MD_CTX_free(ctx);
+
+  static constexpr char kHex[] = "0123456789abcdef";
+  out->clear();
+  out->reserve(dlen * 2);
+  for (unsigned int i = 0; i < dlen; i++) {
+    *out += kHex[(digest[i] >> 4) & 0xf];
+    *out += kHex[digest[i] & 0xf];
+  }
+  return 0;
+}
+
+int compute_md5_hex(UploadSource *src, uint64_t offset, uint64_t len,
+                    std::string *out) {
+  return compute_evp_hash_hex(EVP_md5(), src, offset, len, out);
+}
+
+int compute_sha1_hex(UploadSource *src, uint64_t offset, uint64_t len,
+                     std::string *out) {
+  return compute_evp_hash_hex(EVP_sha1(), src, offset, len, out);
+}
+
+int compute_sha256_hex(UploadSource *src, uint64_t offset, uint64_t len,
+                       std::string *out) {
+  return compute_evp_hash_hex(EVP_sha256(), src, offset, len, out);
+}
+
+int compute_quick_xor_hash(UploadSource *src, std::string *out) {
+  if (!src || !out) return -EINVAL;
+  QuickXorHasher h;
+  const uint64_t total = src->size();
+  constexpr uint64_t kChunk = 256 * 1024;
+  std::unique_ptr<char[]> buf(
+      total > 0 ? new char[std::min<uint64_t>(total, kChunk)] : nullptr);
+  uint64_t done = 0;
+  while (done < total) {
+    size_t step = std::min<uint64_t>(kChunk, total - done);
+    ssize_t r = src->pread(buf.get(), step, done);
+    if (r != static_cast<ssize_t>(step)) {
+      return r < 0 ? static_cast<int>(r) : -EIO;
+    }
+    h.update(buf.get(), step);
+    done += step;
+  }
+  *out = h.final_base64();
+  return 0;
+}
+
+}  // namespace clouddrive
+}  // namespace OssFileSystem

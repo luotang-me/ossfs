@@ -1,0 +1,524 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "cd_http.h"
+#include "cd_journal.h"
+#include "cd_oauth.h"
+#include "cd_util.h"
+
+namespace OssFileSystem {
+namespace clouddrive {
+
+class IdPathCache;
+
+// Optional resumable upload state passed into upload_new / upload_replace.
+// If session_url is non-empty on entry, the provider probes and resumes that
+// remote session before creating a new one. on_checkpoint is invoked whenever
+// session_url, committed_offset, or uploaded_parts changes so callers can
+// persist progress across crashes / restarts.
+struct UploadSessionState {
+  std::string session_url;
+  uint64_t committed_offset = 0;
+  std::vector<uint64_t> uploaded_parts;
+  std::function<void(const UploadCheckpoint &)> on_checkpoint;
+
+  void emit_checkpoint() const {
+    if (on_checkpoint) {
+      on_checkpoint(
+          UploadCheckpoint{session_url, committed_offset, uploaded_parts});
+    }
+  }
+};
+
+// Thread-safe cache of pre-authenticated download URLs shared across per-vCPU
+// API instances (e.g. OneDrive @microsoft.graph.downloadUrl / 302 Location,
+// Baidu CDN redirect). The mutex is never held across network I/O.
+class DownloadUrlCache {
+ public:
+  explicit DownloadUrlCache(uint64_t ttl_us = 5ULL * 60 * 1000 * 1000,
+                            size_t max_entries = 65536);
+
+  bool get(const std::string &id, const std::string &version, std::string *url);
+  void put(const std::string &id, const std::string &version, std::string url,
+           uint64_t custom_ttl_us = 0);
+  void erase(const std::string &id);
+  void erase_if_version(const std::string &id, const std::string &version);
+  // Single-flight coordination across per-vCPU API instances so concurrent
+  // cold reads on the same item do not stampede metadata/redirect endpoints.
+  bool try_begin_resolve(const std::string &id);
+  void end_resolve(const std::string &id);
+  void clear();
+  size_t size();
+
+ private:
+  struct Entry {
+    std::string url;
+    std::string version;
+    uint64_t expire_at_us;
+  };
+
+  static uint64_t now_us();
+
+  const uint64_t ttl_us_;
+  const size_t max_entries_;
+  std::mutex mu_;
+  std::unordered_map<std::string, Entry> map_;
+  std::unordered_set<std::string> resolving_;
+};
+
+// Process-wide client-side token-bucket TPS pacer + global throttle cooldown
+// coordinator (never holds mu_ across sleep_us so Photon cooperative
+// coroutines are never blocked).
+class TpsPacer {
+ public:
+  explicit TpsPacer(uint64_t rate_per_sec, uint64_t burst = 0);
+
+  void acquire();
+  // Broadcasts a process-wide throttle cooldown (e.g. HTTP 429/503/509 or
+  // Retry-After) across all vCPUs/coroutines even when rate_per_sec == 0.
+  void notify_throttle(uint64_t cooldown_us);
+
+  uint64_t rate() const {
+    return rate_per_sec_;
+  }
+  uint64_t burst() const {
+    return burst_;
+  }
+  uint64_t cooldown_events() const {
+    return cooldown_events_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  const uint64_t rate_per_sec_;
+  const uint64_t burst_;
+  std::mutex mu_;
+  double tokens_ = 0.0;
+  uint64_t last_us_ = 0;
+  std::atomic<uint64_t> cooldown_until_us_{0};
+  std::atomic<uint64_t> cooldown_events_{0};
+};
+
+// A single remote change event returned by provider delta / changes APIs
+// (OneDrive /root/delta, Google Drive changes.list).
+struct DriveChange {
+  std::string item_id;
+  std::string parent_id;
+  bool deleted = false;
+  bool has_item = false;
+  DriveItem item;
+};
+
+struct ChangeFeedResult {
+  std::string next_token;
+  bool reset = false;  // Token expired (e.g. HTTP 410 resyncRequired).
+  std::vector<DriveChange> changes;
+};
+
+struct DriveQuota {
+  uint64_t total_bytes = 0;
+  uint64_t used_bytes = 0;
+  uint64_t free_bytes = 0;
+  bool has_limit = false;
+};
+
+struct RevalidateResult {
+  int err = 0;  // 0 = valid, -ENOENT = deleted/404, other <0 = error
+  bool not_modified = false;
+  DriveItem item;
+};
+
+// Incremental MD5 hasher for streaming uploads (avoids buffering the whole
+// file locally to verify post-upload content hashes).
+class StreamingMd5Hasher {
+ public:
+  StreamingMd5Hasher();
+  ~StreamingMd5Hasher();
+  StreamingMd5Hasher(const StreamingMd5Hasher &) = delete;
+  StreamingMd5Hasher &operator=(const StreamingMd5Hasher &) = delete;
+
+  bool ok() const {
+    return ctx_ != nullptr;
+  }
+  bool update(const void *data, size_t len);
+  std::string final_hex();
+
+ private:
+  void *ctx_ = nullptr;  // EVP_MD_CTX*
+  bool finalized_ = false;
+};
+
+// Provider-native streaming upload handle bound to a single vCPU API instance.
+// Callers write strictly sequential chunks without local temp-file staging and
+// pass is_final=true on the last chunk to commit the remote object.
+class StreamingUploadHandle {
+ public:
+  virtual ~StreamingUploadHandle() = default;
+  virtual uint64_t chunk_size() const = 0;
+  virtual uint64_t uploaded_bytes() const = 0;
+  // Uploads [uploaded_bytes(), uploaded_bytes() + len). When is_final is true,
+  // commits the object and fills *out (len may be 0 to finalize after prior
+  // chunks). Returns 0 on success or a negative errno.
+  virtual int write_chunk(const void *data, size_t len, bool is_final,
+                          DriveItem *out) = 0;
+  // Best-effort cancellation of an uncommitted remote upload session.
+  virtual void abort() = 0;
+};
+
+// Cloud drive operations addressed by immutable item IDs. Paths are the
+// store's business (see CloudDriveStore). All methods return 0 (or a byte
+// count) on success and a negative errno on failure; a missing item is
+// -ENOENT.
+//
+// An instance is bound to one photon vCPU, like the transport it owns.
+class ICloudDriveApi {
+ public:
+  virtual ~ICloudDriveApi() = default;
+
+  virtual Provider provider() const = 0;
+
+  // The mount root: root_folder_id when configured, else the drive root.
+  virtual int get_root(DriveItem *out) = 0;
+
+  virtual int get_item(const std::string &id, DriveItem *out) = 0;
+
+  // Revalidates an expired cached item by ID using conditional GET
+  // (HTTP If-None-Match -> 304 Not Modified) when supported.
+  virtual int revalidate_item(const DriveItem &cached, DriveItem *out) {
+    return get_item(cached.id, out);
+  }
+
+  // Batch-revalidates multiple expired cached items by ID in minimal RPCs
+  // (OneDrive POST /$batch up to 20, Google Drive POST /batch/drive/v3 up to
+  // 100, Baidu xpan/multimedia?method=filemetas up to 100 fs_ids).
+  // Always populates out->size() == items.size() on success (return 0).
+  virtual int revalidate_batch(const std::vector<DriveItem> &items,
+                               std::vector<RevalidateResult> *out);
+
+  // Maximum number of items supported in a single native revalidate_batch RPC.
+  virtual size_t max_revalidate_batch_size() const {
+    return 1;
+  }
+
+  // Optional client-side TPS pacer attached by CloudDriveStore.
+  virtual void set_pacer(std::shared_ptr<TpsPacer> pacer) {
+    (void)pacer;
+  }
+
+  // Optional per-item routing context hook (used by OneDrive cross-drive
+  // remoteItem access so any vCPU knows which drive_id owns an item ID).
+  virtual void register_item_context(const DriveItem &item) {
+    (void)item;
+  }
+
+  // Children of parent_id named exactly name. Google Drive may return
+  // several; an empty result is not an error.
+  virtual int find_children(const std::string &parent_id, std::string_view name,
+                            std::vector<DriveItem> *out) = 0;
+
+  // Appends one page of children to out. *page_token is "" for the first
+  // page and is set to "" after the last one. page_size 0 means default.
+  virtual int list_children(const std::string &parent_id,
+                            std::vector<DriveItem> *out,
+                            std::string *page_token, int page_size = 0) = 0;
+
+  // Returns true if the most recent list_children() call was flagged as
+  // truncated/incomplete by the provider (e.g. Google Drive incompleteSearch).
+  virtual bool last_list_incomplete() const {
+    return false;
+  }
+
+  // Downloads [offset, offset + size) into sink. Returns bytes written.
+  virtual ssize_t download(const DriveItem &item, uint64_t offset,
+                           uint64_t size, ResponseSink *sink) = 0;
+
+  // Optional batch warm-up for providers whose download links require an extra
+  // metadata RPC (e.g. Baidu filemetas up to 100 fs_ids/call).
+  virtual bool has_cached_download_url(const DriveItem &item) const {
+    (void)item;
+    return true;
+  }
+  virtual int prefetch_download_urls(const std::vector<DriveItem> &items) {
+    (void)items;
+    return 0;
+  }
+
+  virtual int create_folder(const std::string &parent_id,
+                            std::string_view name, DriveItem *out) = 0;
+
+  // Creates a native shortcut/symlink (Google Drive shortcut). Returns
+  // -EOPNOTSUPP on providers without native shortcut objects.
+  virtual int create_shortcut(const std::string &parent_id,
+                              std::string_view name,
+                              const std::string &target_id, DriveItem *out) {
+    (void)parent_id;
+    (void)name;
+    (void)target_id;
+    (void)out;
+    return -EOPNOTSUPP;
+  }
+
+  // Uploads a new file named name under parent_id.
+  virtual int upload_new(const std::string &parent_id, std::string_view name,
+                         UploadSource *src, DriveItem *out,
+                         UploadSessionState *state = nullptr) = 0;
+
+  // Whether upload_replace() enforces expected_version atomically on the
+  // server (e.g. OneDrive HTTP If-Match -> 412 Precondition Failed mapped to
+  // -ESTALE), allowing the store to skip an extra pre-upload get_item() RTT.
+  virtual bool supports_atomic_if_match() const {
+    return false;
+  }
+
+  // Replaces the content of an existing file, keeping its ID. When
+  // expected_version is non-null/non-empty and supports_atomic_if_match() is
+  // true, the provider enforces optimistic concurrency server-side and returns
+  // -ESTALE on version mismatch.
+  virtual int upload_replace(const DriveItem &item, UploadSource *src,
+                             DriveItem *out,
+                             UploadSessionState *state = nullptr,
+                             const std::string *expected_version = nullptr) = 0;
+
+  // Renames and/or moves an item. An empty new_parent_id keeps the parent.
+  virtual int move(const DriveItem &item, const std::string &new_parent_id,
+                   std::string_view new_name, DriveItem *out) = 0;
+
+  // Deletes an item (to the trash / recycle bin where the provider has one).
+  virtual int remove(const DriveItem &item) = 0;
+
+  // Batch-deletes multiple items (used by delete_objects_under_dir).
+  // Providers override with native batch APIs (Baidu filemanager, OneDrive
+  // /$batch, Google Drive /batch/drive/v3); default loops over remove().
+  virtual int remove_batch(const std::vector<DriveItem> &items);
+
+  // Lazily resolves unknown file sizes for virtual/exported/shortcut items
+  // (e.g. Google Docs export or Google Drive shortcut targets).
+  virtual int resolve_item_size(DriveItem *item) {
+    (void)item;
+    return 0;
+  }
+
+  // Queries remote storage quota (used by statfs / df).
+  virtual int get_quota(DriveQuota *out) {
+    (void)out;
+    return -ENOTSUP;
+  }
+
+  // Updates an item's modification timestamp remotely (utimensat / cp -p).
+  virtual int set_mtime(const DriveItem &item, struct timespec mtime,
+                        DriveItem *out) {
+    (void)item;
+    (void)mtime;
+    (void)out;
+    return -ENOTSUP;
+  }
+
+  // Server-side zero-traffic copy within the same drive.
+  virtual int copy(const DriveItem &src, const std::string &dst_parent_id,
+                   std::string_view dst_name, DriveItem *out) {
+    (void)src;
+    (void)dst_parent_id;
+    (void)dst_name;
+    (void)out;
+    return -ENOTSUP;
+  }
+
+  // Creates (or returns) a public share link URL for an item.
+  virtual int create_public_link(const DriveItem &item, std::string *url_out) {
+    (void)item;
+    (void)url_out;
+    return -EOPNOTSUPP;
+  }
+
+  // Lazily fetches formatted permissions metadata when metadata_permissions is
+  // enabled (used by OneDrive GET /items/{id}/permissions; Google Drive
+  // populates item.permissions directly).
+  virtual int get_item_permissions(const DriveItem &item,
+                                   std::string *permissions_out) {
+    if (!item.permissions.empty()) {
+      *permissions_out = item.permissions;
+      return 0;
+    }
+    return -ENODATA;
+  }
+
+  // Incremental change-feed support (OneDrive /delta, Google Drive changes).
+  virtual bool supports_change_polling() const {
+    return false;
+  }
+  virtual int init_change_token(std::string *token) {
+    (void)token;
+    return -ENOTSUP;
+  }
+  virtual int poll_changes(const std::string &token, ChangeFeedResult *out) {
+    (void)token;
+    (void)out;
+    return -ENOTSUP;
+  }
+
+  // Optional cold-mount bulk tree hydration (fast_list = true).
+  // Populates id_cache with the directory tree under root in minimal RPCs and
+  // optionally writes a fresh change token into *change_token_out.
+  virtual int fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
+                             std::string *change_token_out) {
+    (void)root;
+    (void)id_cache;
+    (void)change_token_out;
+    return -ENOTSUP;
+  }
+
+  // Sequential streaming chunked upload support.
+  // known_total_size == 0 queries unknown-length streaming support (true on
+  // Google Drive and Baidu Netdisk); known_total_size > 0 also enables
+  // OneDrive streaming when file size is pre-allocated (e.g. ftruncate).
+  virtual bool supports_streaming_upload(uint64_t known_total_size = 0) const {
+    (void)known_total_size;
+    return false;
+  }
+  // Recommended chunk size aligned to provider rules (may probe VIP tier).
+  virtual uint64_t streaming_chunk_size(uint64_t configured = 0) {
+    (void)configured;
+    return 0;
+  }
+  virtual int begin_streaming_upload(
+      const std::string &parent_id, std::string_view name,
+      const DriveItem *replace_item, uint64_t known_total_size,
+      uint64_t chunk_size_hint,
+      std::unique_ptr<StreamingUploadHandle> *handle_out) {
+    (void)parent_id;
+    (void)name;
+    (void)replace_item;
+    (void)known_total_size;
+    (void)chunk_size_hint;
+    (void)handle_out;
+    return -EOPNOTSUPP;
+  }
+
+  virtual HttpTransportStats transport_stats() const {
+    return {};
+  }
+};
+
+// Shared request policy: bearer token, one forced refresh on 401, and retry
+// with backoff (honouring Retry-After) for throttling and 5xx.
+class CloudApiBase : public ICloudDriveApi {
+ public:
+  CloudApiBase(const CloudDriveConfig &cfg,
+               std::shared_ptr<OAuthTokenManager> tokens,
+               std::unique_ptr<IHttpTransport> transport);
+
+  // Test hook: shrink backoff delays.
+  void set_retry_policy(const RetryPolicy &p) {
+    retry_ = p;
+  }
+
+  void set_pacer(std::shared_ptr<TpsPacer> pacer) override {
+    pacer_ = std::move(pacer);
+  }
+
+  HttpTransportStats transport_stats() const override {
+    return transport_ ? transport_->transport_stats() : HttpTransportStats{};
+  }
+
+ protected:
+  // Sends req and returns 0 once a final response is in resp (inspect
+  // resp.status), or a negative errno. When allow_retry is false only the
+  // 401 refresh is automatic; the caller handles everything else (used for
+  // resumable upload chunks, which must resume from the server's offset).
+  int execute(HttpRequest &req, HttpResponse &resp, bool allow_retry = true);
+
+  // Attaches credentials to req (default: Authorization: Bearer header).
+  virtual void apply_auth(HttpRequest &req, const std::string &token) const;
+
+  // Whether resp indicates an expired/rejected access token that merits a
+  // single forced token refresh (default: HTTP 401).
+  virtual bool is_auth_error(const HttpResponse &resp) const;
+
+  // Provider specific: whether a non-2xx response is transient.
+  virtual bool is_retryable(const HttpResponse &resp) const;
+
+  // Provider specific: whether resp signals rate limiting / quota throttling,
+  // which receives an extended retry budget via RetryPolicy.
+  virtual bool is_rate_limited(const HttpResponse &resp) const;
+
+  // Provider specific: return true to immediately abort retries for a request
+  // (e.g. Google Drive stop_on_upload_limit on 750 GiB/day upload quota).
+  virtual bool should_abort_retry(const HttpRequest &req,
+                                  const HttpResponse &resp) const {
+    (void)req;
+    (void)resp;
+    return false;
+  }
+
+  // Maps a non-2xx response to a negative errno and logs it.
+  virtual int error_from_response(const HttpRequest &req,
+                                  const HttpResponse &resp) const = 0;
+
+  // Strips the query string so pre-authenticated URLs never reach logs.
+  static std::string redact_url(std::string_view url);
+
+  const CloudDriveConfig cfg_;
+  std::shared_ptr<OAuthTokenManager> tokens_;
+  std::unique_ptr<IHttpTransport> transport_;
+  std::shared_ptr<TpsPacer> pacer_;
+  RetryPolicy retry_;
+};
+
+std::unique_ptr<ICloudDriveApi> new_google_drive_api(
+    const CloudDriveConfig &cfg, std::shared_ptr<OAuthTokenManager> tokens,
+    std::unique_ptr<IHttpTransport> transport);
+
+std::unique_ptr<ICloudDriveApi> new_onedrive_api(
+    const CloudDriveConfig &cfg, std::shared_ptr<OAuthTokenManager> tokens,
+    std::unique_ptr<IHttpTransport> transport,
+    std::shared_ptr<DownloadUrlCache> download_urls = nullptr);
+
+std::unique_ptr<ICloudDriveApi> new_baidu_drive_api(
+    const CloudDriveConfig &cfg, std::shared_ptr<OAuthTokenManager> tokens,
+    std::unique_ptr<IHttpTransport> transport,
+    std::shared_ptr<DownloadUrlCache> download_urls = nullptr);
+
+// Parses "bytes=0-1234" (Google 308 Range header). Returns the next offset
+// to send (1235), or 0 when the header is absent or malformed.
+uint64_t parse_committed_range(std::string_view range_header);
+
+// Parses the start of the first OneDrive nextExpectedRanges entry
+// ("26214400-" or "0-1234"). Returns false when malformed.
+bool parse_next_expected_range(std::string_view range, uint64_t *start);
+
+// Computes lowercase hex MD5 / SHA-1 / SHA-256 over [offset, offset + len) of src.
+int compute_md5_hex(UploadSource *src, uint64_t offset, uint64_t len,
+                    std::string *out);
+int compute_sha1_hex(UploadSource *src, uint64_t offset, uint64_t len,
+                     std::string *out);
+int compute_sha256_hex(UploadSource *src, uint64_t offset, uint64_t len,
+                       std::string *out);
+// Computes standard Base64 QuickXorHash over the full src.
+int compute_quick_xor_hash(UploadSource *src, std::string *out);
+
+}  // namespace clouddrive
+}  // namespace OssFileSystem

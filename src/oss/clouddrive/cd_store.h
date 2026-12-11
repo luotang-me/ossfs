@@ -1,0 +1,342 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "cd_api.h"
+#include "cd_id_cache.h"
+#include "cd_journal.h"
+#include "cd_oauth.h"
+#include "cd_read_cache.h"
+#include "oss/obj_store.h"
+
+namespace OssFileSystem {
+namespace clouddrive {
+
+// Process-wide state shared across all per-vCPU CloudDriveStore instances.
+struct CloudDriveShared {
+  ~CloudDriveShared();
+
+  CloudDriveConfig config;
+  std::shared_ptr<OAuthTokenManager> tokens;
+  std::shared_ptr<IdPathCache> id_cache;
+  std::shared_ptr<DownloadUrlCache> download_urls;
+  std::shared_ptr<UploadJournal> journal;
+  std::shared_ptr<TpsPacer> pacer;
+  std::shared_ptr<SharedEndpointResolver> shared_resolver;
+  std::shared_ptr<SparseReadCache> read_cache;
+
+  // Incremental remote change polling state (single-flight across vCPUs;
+  // change_mu is never held across network I/O).
+  std::mutex change_mu;
+  std::string change_token;
+  uint64_t last_change_poll_us = 0;
+  bool change_polling = false;
+
+  // Persistent local metadata index snapshot state.
+  std::string meta_cache_path;
+  std::string meta_cache_scope;
+  std::mutex meta_save_mu;
+  uint64_t last_saved_cache_version = 0;
+  std::string last_saved_change_token;
+
+  // Cached cloud quota for statfs / df (60s TTL; never held across network I/O).
+  std::mutex quota_mu;
+  DriveQuota cached_quota;
+  uint64_t quota_expire_at_us = 0;
+
+  // Leader-follower batch metadata revalidation queue (shared across vCPUs;
+  // batch_reval_mu is never held across network I/O or sleep_us).
+  struct BatchRevalidateSlot {
+    std::string path;
+    DriveItem stale;
+    std::atomic<bool> done{false};
+    bool needs_rewalk = false;
+    RevalidateResult result;
+  };
+  std::mutex batch_reval_mu;
+  bool batch_reval_in_flight = false;
+  std::vector<std::shared_ptr<BatchRevalidateSlot>> batch_reval_queue;
+
+  void save_meta_cache_if_dirty(bool force);
+
+  // Background async-writeback worker pool (only started when
+  // config.async_writeback is true and a Photon store factory is available).
+  std::mutex async_mu;
+  std::condition_variable async_cv;
+  std::condition_variable async_done_cv;
+  bool async_started = false;
+  bool async_stopping = false;
+  bool has_async_worker_opts = false;
+  ObjStoreOptions async_worker_opts;
+  std::vector<std::thread> async_workers;
+
+  void set_async_worker_opts(const ObjStoreOptions &opts);
+  void start_async_workers_if_needed();
+  void notify_async_workers();
+  void notify_async_done();
+  void stop_async_workers(uint64_t flush_timeout_sec);
+};
+
+// Loads config from config_path (merging proxy/timeout/user_agent overrides
+// from opts when unset in config) and creates the shared state. Returns 0 on
+// success or a negative errno with *error populated.
+int init_cloud_drive_shared(const std::string &config_path,
+                            const ObjStoreOptions &opts,
+                            std::shared_ptr<CloudDriveShared> *out,
+                            std::string *error);
+
+// Creates shared state directly from an already-populated config (for tests).
+std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
+    const CloudDriveConfig &config, const std::string &config_path = {},
+    const std::string &base_temp_dir = {});
+
+class CloudDriveStore : public IObjStore {
+ public:
+  CloudDriveStore(std::shared_ptr<CloudDriveShared> shared,
+                  std::unique_ptr<ICloudDriveApi> api,
+                  const ObjStoreOptions &opts);
+  ~CloudDriveStore() override;
+
+  StorageBackend get_backend_type() const override {
+    return StorageBackend::kCloudDrive;
+  }
+
+  size_t preferred_small_file_prefetch_streams() const override {
+    // OneDrive CDN Range GETs are per-stream throttled (~1.5 MB/s) and do not
+    // consume Graph API quota, so 4 parallel streams cut TTFB and multiply
+    // throughput. Google Drive counts alt=media against per-minute API quota,
+    // so keep 2 streams. Baidu SVIP CDN serves ~50+ MB/s on a single stream
+    // while dlink resolution costs ~2s/call, so keep 1 stream to avoid
+    // cold-read stampedes and unnecessary connection overhead.
+    switch (api_->provider()) {
+      case Provider::kOneDrive:
+        return 4;
+      case Provider::kGoogleDrive:
+        return 2;
+      case Provider::kBaidu:
+      default:
+        return 1;
+    }
+  }
+
+  AdaptivePrefetchOptions adaptive_prefetch_options() const override {
+    if (!shared_ || !shared_->config.adaptive_prefetch) return {};
+    return {true,
+            static_cast<size_t>(shared_->config.adaptive_prefetch_initial_size),
+            static_cast<size_t>(shared_->config.adaptive_prefetch_max_size)};
+  }
+
+  void set_credentials(ObjCredentials &&, const CredsMeta &) override {}
+
+  const ObjStoreOptions &get_options() const override {
+    return opts_;
+  }
+
+  int head_object(std::string_view path, ObjHeaderMeta &meta) override;
+
+  ssize_t get_object_range(std::string_view path, const struct iovec *iov,
+                           int iovcnt, off_t offset,
+                           std::string *response_etag = nullptr) override;
+
+  ssize_t get_object_range_to_fd(std::string_view path, int fd, off_t fd_offset,
+                                 off_t obj_offset, size_t count) override;
+
+  ssize_t put_object(std::string_view path, const struct iovec *iov, int iovcnt,
+                     uint64_t *expected_crc64 = nullptr, mode_t mode = 0755,
+                     std::string *etag = nullptr) override;
+
+  ssize_t put_object_from_fd(std::string_view path, int fd, off_t offset,
+                             size_t count, uint64_t *expected_crc64 = nullptr,
+                             std::string *etag = nullptr,
+                             const std::string *expected_etag = nullptr)
+      override;
+
+  int open_object(std::string_view, int, mode_t, RawObjHandle **) override {
+    return -ENOTSUP;
+  }
+
+  int copy_object(std::string_view src_path, std::string_view dst_path,
+                  bool set_mime = false, bool dst_exists = false) override;
+
+  int rename_object(std::string_view src_path, std::string_view dst_path,
+                    bool set_mime = false, bool dst_exists = false) override;
+
+  int rename_dir(std::string_view src_path, std::string_view dst_path,
+                 bool dst_exists = false) override;
+
+  int delete_object(std::string_view path) override;
+
+  int stat(std::string_view path, struct stat *buf, std::string *etag) override;
+
+  int list_dir(std::string_view path, ObjectList &results,
+               std::string *context = nullptr) override;
+
+  int check_bucket(bool allow_auto_create = true) override;
+
+  int recover_pending_uploads() override {
+    if (!shared_->config.recover_on_mount) return 0;
+    return recover_pending_uploads(nullptr);
+  }
+  int recover_pending_uploads(RecoveryReport *report);
+
+  int sync_remote_changes(
+      std::vector<std::string> *invalidated_paths = nullptr,
+      bool force = false) override;
+
+  int flush_background_work(bool for_unmount = false) override;
+
+  // Processes a single already-claimed journal entry (used by startup/periodic
+  // recovery and by concurrent async writeback workers).
+  void process_claimed_journal_entry(const UploadJournalEntry &entry,
+                                     RecoveryReport *rep);
+
+  uint64_t recommended_health_check_interval_us() const override {
+    if (shared_->config.change_poll_interval_sec > 0 &&
+        api_->supports_change_polling()) {
+      uint64_t sec = std::max<uint64_t>(1, shared_->config.change_poll_interval_sec);
+      return std::min<uint64_t>(30ULL * 1000000ULL, sec * 1000000ULL);
+    }
+    return 0;
+  }
+
+  std::shared_ptr<UploadJournal> journal() const {
+    return shared_->journal;
+  }
+
+  std::shared_ptr<SparseReadCache> read_cache() const {
+    return shared_->read_cache;
+  }
+
+  ICloudDriveApi *api() const {
+    return api_.get();
+  }
+
+  // Explicitly batch-revalidates a set of expired cached paths in minimal
+  // provider batch RPCs. Returns the number of refreshed entries or <0 on error.
+  int revalidate_paths_batch(const std::vector<std::string> &paths);
+
+  // Creates (or returns) a public share link URL for path.
+  int create_public_link(std::string_view path, std::string *url_out);
+
+  int is_dir_empty(std::string_view path, bool &is_empty) override;
+
+  int get_symlink(std::string_view path, std::string &target) override;
+  ssize_t put_symlink(std::string_view path, std::string_view target) override;
+
+  ssize_t append_object(std::string_view, const struct iovec *, int, off_t,
+                        uint64_t *, std::string *) override {
+    return -ENOTSUP;
+  }
+
+  int init_multipart_upload(std::string_view, void **) override {
+    return -ENOTSUP;
+  }
+  ssize_t upload_part(void *, const struct iovec *, int, int,
+                      uint64_t *) override {
+    return -ENOTSUP;
+  }
+  int upload_part_copy(void *, off_t, size_t, int, uint64_t *) override {
+    return -ENOTSUP;
+  }
+  int complete_multipart_upload(void *, uint64_t *, std::string *) override {
+    return -ENOTSUP;
+  }
+  int abort_multipart_upload(void *) override {
+    return -ENOTSUP;
+  }
+
+  bool supports_cloud_streaming_upload(
+      uint64_t known_total_size = 0) const override;
+  uint64_t cloud_streaming_chunk_size() override;
+  int begin_cloud_streaming_upload(std::string_view path,
+                                   uint64_t known_total_size,
+                                   void **stream_ctx) override;
+  int write_cloud_streaming_chunk(void *stream_ctx, const void *data,
+                                  size_t len, bool is_final,
+                                  std::string *out_etag = nullptr) override;
+  int abort_cloud_streaming_upload(void *stream_ctx) override;
+
+  int delete_objects_under_dir(
+      std::string_view path,
+      const std::vector<std::string_view> &objects) override;
+
+  int list_dir_descendants(std::string_view path,
+                           std::vector<std::string> &results,
+                           std::function<bool()> checker = nullptr,
+                           bool *is_dirobj = nullptr) override;
+
+  int truncate_object(std::string_view path, size_t to_size) override;
+
+  int set_times(std::string_view path, int64_t mtime_ms,
+                int64_t atime_ms) override;
+
+  int statfs(struct statvfs *stbuf) override;
+
+  int get_xattr(std::string_view path, const char *name, char *value,
+                size_t size) override;
+  int list_xattr(std::string_view path, char *list, size_t size) override;
+
+ private:
+  int revalidate_stale_entry(const std::string &norm_path,
+                             const DriveItem &stale, DriveItem *out,
+                             bool *needs_rewalk);
+  bool apply_revalidated_item(const std::string &norm_path,
+                              const DriveItem &stale,
+                              const RevalidateResult &res, DriveItem *out,
+                              bool *needs_rewalk);
+  int resolve_path(const std::string &norm_path, DriveItem *out,
+                   bool bypass_cache = false);
+  int resolve_child(const std::string &parent_path,
+                    const DriveItem &parent_item, std::string_view name,
+                    DriveItem *out, bool bypass_cache = false);
+  int list_all_children_disambiguated(const std::string &dir_path,
+                                      const std::string &dir_id,
+                                      std::vector<DriveItem> *items);
+  ssize_t upload_from_source(std::string_view path, UploadSource *src,
+                             std::string *etag,
+                             const std::string *expected_etag = nullptr);
+  void wait_or_drain_path(const std::string &norm_path);
+  void maybe_trigger_read_ahead(const DriveItem &item,
+                                const std::string &rc_key, uint64_t req_offset,
+                                uint64_t req_len);
+
+  std::shared_ptr<CloudDriveShared> shared_;
+  std::unique_ptr<ICloudDriveApi> api_;
+  ObjStoreOptions opts_;
+  // Accumulates pages across multi-page list_dir(context != nullptr) calls on
+  // a single vCPU so stale child paths can be pruned once listing finishes.
+  std::string pending_sync_dir_;
+  std::vector<DriveItem> pending_sync_items_;
+  // Sequential read-ahead tracking and coroutine drain state for SparseReadCache.
+  std::string ra_last_key_;
+  uint64_t ra_last_end_ = 0;
+  std::atomic<bool> shutting_down_{false};
+  std::atomic<int> active_readaheads_{0};
+};
+
+// Creates a CloudDriveStore bound to the current photon vCPU.
+IObjStore *new_cloud_drive_store(const ObjStoreOptions &opts);
+
+}  // namespace clouddrive
+}  // namespace OssFileSystem
