@@ -18,9 +18,11 @@
 
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,10 @@
 #include "oss_patched.h"
 
 namespace OssFileSystem {
+
+namespace clouddrive {
+struct CloudDriveShared;
+}
 
 static constexpr int kOssfsMaxFileNameLength = 255;
 static constexpr int kOssMaxObjectKeyLength = 1023;
@@ -191,6 +197,9 @@ struct ObjStoreOptions : public photon::objstore_from_photon::ClientOptions {
   bool auto_create_bucket = false;
   std::string agentic_bucket;
   std::string hdfs_client_options;
+  std::string cloud_drive_config_path;
+  std::string cloud_drive_journal_dir;
+  std::shared_ptr<clouddrive::CloudDriveShared> cloud_drive_shared;
 
   // Append a key=value to hdfs_client_options (comma-separated).
   // If overwrite is false (default) and the key already exists, skip.
@@ -209,7 +218,7 @@ struct ObjStoreOptions : public photon::objstore_from_photon::ClientOptions {
         hdfs_client_options.empty() ? kv : hdfs_client_options + "," + kv;
   }
 
-  virtual ~ObjStoreOptions() = default;
+  virtual ~ObjStoreOptions();
 };
 
 struct CredsMeta {
@@ -220,14 +229,35 @@ struct CredsMeta {
 class IObjStore {
  public:
   enum class StorageBackend {
-    kOSS,   // Standard OSS object store
-    kHDFS,  // OSS-HDFS via Jindo SDK
+    kOSS,         // Standard OSS object store
+    kHDFS,        // OSS-HDFS via Jindo SDK
+    kCloudDrive,  // OneDrive / Google Drive via native C++ REST API
   };
 
   virtual ~IObjStore() = default;
 
   // Get storage backend type
   virtual StorageBackend get_backend_type() const = 0;
+
+  // Preferred number of concurrent Range GET streams when prefetching a small
+  // file (<= prefetch_chunk_size) from offset 0. Backends with per-stream rate
+  // throttling (e.g. OneDrive CDN) override this > 1 to reduce TTFB and raise
+  // aggregate throughput via parallel background sub-ranges.
+  virtual size_t preferred_small_file_prefetch_streams() const {
+    return 1;
+  }
+
+  // Optional adaptive doubling prefetch chunk sizing (rclone
+  // --vfs-read-chunk-size style). Disabled by default so OSS/HDFS prefetch
+  // behavior stays unchanged.
+  struct AdaptivePrefetchOptions {
+    bool enabled = false;
+    size_t initial_chunk_size = 0;
+    size_t max_chunk_size = 0;
+  };
+  virtual AdaptivePrefetchOptions adaptive_prefetch_options() const {
+    return {};
+  }
 
   virtual void set_credentials(ObjCredentials &&creds,
                                const CredsMeta &meta) = 0;
@@ -254,10 +284,10 @@ class IObjStore {
                              mode_t mode = 0755,
                              std::string *etag = nullptr) = 0;
 
-  virtual ssize_t put_object_from_fd(std::string_view path, int fd,
-                                     off_t offset, size_t count,
-                                     uint64_t *expected_crc64 = nullptr,
-                                     std::string *etag = nullptr) {
+  virtual ssize_t put_object_from_fd(
+      std::string_view path, int fd, off_t offset, size_t count,
+      uint64_t *expected_crc64 = nullptr, std::string *etag = nullptr,
+      const std::string *expected_etag = nullptr) {
     return -ENOSYS;
   }
 
@@ -289,6 +319,36 @@ class IObjStore {
   // auto-created if auto_create_bucket is enabled. Periodic credential
   // revalidation passes false so it never (re)creates the bucket.
   virtual int check_bucket(bool allow_auto_create = true) = 0;
+
+  // Replay or resume any locally persisted dirty uploads (used by the cloud
+  // drive backend on mount and periodic health checks).
+  virtual int recover_pending_uploads() {
+    return 0;
+  }
+
+  // Poll incremental remote changes (OneDrive /delta, Google Drive changes)
+  // and update/invalidate cached metadata. Populates *invalidated_paths when
+  // non-null so the FS layer can invalidate kernel/inode caches.
+  virtual int sync_remote_changes(
+      std::vector<std::string> *invalidated_paths = nullptr,
+      bool force = false) {
+    (void)invalidated_paths;
+    (void)force;
+    return 0;
+  }
+
+  // Recommended wake interval for periodic background maintenance (0 = default
+  // 30s health check interval).
+  virtual uint64_t recommended_health_check_interval_us() const {
+    return 0;
+  }
+
+  // Periodic background maintenance / graceful unmount drain (e.g. draining
+  // async writeback uploads and flushing persistent metadata snapshots).
+  virtual int flush_background_work(bool for_unmount = false) {
+    (void)for_unmount;
+    return 0;
+  }
 
   // Delete the configured bucket. Mainly used by tests to clean up buckets
   // created via auto_create_bucket. Default: not implemented.
@@ -327,6 +387,40 @@ class IObjStore {
                                         std::string *etag = nullptr) = 0;
 
   virtual int abort_multipart_upload(void *context) = 0;
+
+  // Optional zero-disk sequential streaming chunked upload hooks (implemented
+  // by CloudDriveStore when streaming_upload is enabled). Default stubs leave
+  // OSS and HDFS backends untouched.
+  virtual bool supports_cloud_streaming_upload(
+      uint64_t known_total_size = 0) const {
+    (void)known_total_size;
+    return false;
+  }
+  virtual uint64_t cloud_streaming_chunk_size() {
+    return 0;
+  }
+  virtual int begin_cloud_streaming_upload(std::string_view path,
+                                           uint64_t known_total_size,
+                                           void **stream_ctx) {
+    (void)path;
+    (void)known_total_size;
+    (void)stream_ctx;
+    return -ENOTSUP;
+  }
+  virtual int write_cloud_streaming_chunk(void *stream_ctx, const void *data,
+                                          size_t len, bool is_final,
+                                          std::string *out_etag = nullptr) {
+    (void)stream_ctx;
+    (void)data;
+    (void)len;
+    (void)is_final;
+    (void)out_etag;
+    return -ENOTSUP;
+  }
+  virtual int abort_cloud_streaming_upload(void *stream_ctx) {
+    (void)stream_ctx;
+    return -ENOTSUP;
+  }
 
   virtual int delete_objects_under_dir(
       std::string_view path, const std::vector<std::string_view> &objects) = 0;
@@ -386,6 +480,13 @@ class IObjStore {
 
   virtual int set_times(std::string_view path, int64_t mtime_ms,
                         int64_t atime_ms) {
+    return -ENOSYS;
+  }
+
+  // Reports remote storage quota into *stbuf (used by cloud drive statfs/df).
+  // Default: -ENOSYS (OssFs falls back to synthetic kMaxFsSize).
+  virtual int statfs(struct statvfs *stbuf) {
+    (void)stbuf;
     return -ENOSYS;
   }
 

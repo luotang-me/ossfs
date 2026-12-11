@@ -363,6 +363,11 @@ class OssRandomWriter : public OssWriter {
   // ── parallel upload support ──
   std::atomic<int> upload_ret_ = {0};
   std::atomic<bool> crc_incomplete_ = {false};
+
+  // ── CloudDrive zero-disk sequential streaming upload helpers ──
+  bool is_cloud_streaming_enabled();
+  int materialize_stream_buf();
+  void abort_active_stream();
   void set_upload_error(int err);
 
   struct MultipartContext {
@@ -1363,6 +1368,12 @@ int OssRandomWriter::open() {
     fs_->resync_randwrite_remote_size(inode_);
 
     if (open_flags_ & O_TRUNC) {
+      abort_active_stream();
+      inode_->rw_ctx->stream_buf.clear();
+      inode_->rw_ctx->stream_written = 0;
+      inode_->rw_ctx->stream_known_total = 0;
+      inode_->rw_ctx->stream_error = 0;
+      inode_->rw_ctx->stream_eligible = false;
       int64_t old_bytes = inode_->rw_ctx->staging_disk_bytes;
       DEFER(fs_->staging_disk_usage_update(old_bytes, refresh_staging_bytes()));
       if (::ftruncate(inode_->rw_ctx->staging_fd, 0) < 0) {
@@ -1372,6 +1383,14 @@ int OssRandomWriter::open() {
         return r;
       }
       inode_->rw_ctx->chunks.clear();
+    } else if (open_flags_ != 0 && inode_->rw_ctx->stream_eligible &&
+               inode_->rw_ctx->stream_ctx == nullptr) {
+      // A second real writer opened this inode (open_flags_ == 0 is reserved
+      // for transient random_write_truncate handles which update
+      // stream_known_total directly): materialize any in-memory stream buffer
+      // into staging so multi-writer writes stay safe.
+      int mr = materialize_stream_buf();
+      if (mr < 0) return mr;
     }
   }
 
@@ -1384,6 +1403,75 @@ int OssRandomWriter::open() {
     mark_dirty();
   }
 
+  if (inode_->rw_ctx->ref_count == 1 && inode_->rw_ctx->remote_size == 0 &&
+      inode_->attr.size == 0 && inode_->rw_ctx->stream_ctx == nullptr &&
+      is_cloud_streaming_enabled()) {
+    inode_->rw_ctx->stream_eligible = true;
+    inode_->rw_ctx->stream_written = 0;
+    inode_->rw_ctx->stream_known_total = 0;
+  }
+
+  return 0;
+}
+
+bool OssRandomWriter::is_cloud_streaming_enabled() {
+  if (!fs_->is_cloud_drive_mode() || !fs_->bg_vcpu_env_.bg_obj_store_env) {
+    return false;
+  }
+  auto bg_ctx = fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
+  return bg_ctx.obj_store &&
+         bg_ctx.obj_store->supports_cloud_streaming_upload(1);
+}
+
+void OssRandomWriter::abort_active_stream() {
+  auto *ctx = inode_->rw_ctx;
+  if (!ctx || !ctx->stream_ctx) return;
+  void *sctx = ctx->stream_ctx;
+  auto *exec = ctx->stream_executor;
+  auto *store = ctx->stream_store;
+  ctx->stream_ctx = nullptr;
+  ctx->stream_executor = nullptr;
+  ctx->stream_store = nullptr;
+  if (exec && store) {
+    exec->perform([&]() { return store->abort_cloud_streaming_upload(sctx); });
+  }
+}
+
+int OssRandomWriter::materialize_stream_buf() {
+  auto *ctx = inode_->rw_ctx;
+  if (!ctx || !ctx->stream_eligible) return 0;
+  if (ctx->stream_ctx != nullptr) return -ESPIPE;
+
+  if (!ctx->stream_buf.empty()) {
+    const size_t n = ctx->stream_buf.size();
+    int r = reserve_randwrite_disk_budget(n);
+    if (r < 0) return r;
+    DEFER(release_randwrite_disk_budget(n));
+
+    int64_t old_bytes = ctx->staging_disk_bytes;
+    ssize_t w = pwrite_fd(ctx->staging_fd, ctx->stream_buf.data(), n, 0);
+    if (w < static_cast<ssize_t>(n)) {
+      return w < 0 ? static_cast<int>(w) : -EIO;
+    }
+    fs_->staging_disk_usage_update(old_bytes, refresh_staging_bytes());
+    const uint64_t chunk_size = ctx->chunks.chunk_size();
+    for (uint64_t cid = 0; cid * chunk_size < n; ++cid) {
+      ctx->chunks.mark_dirty(cid);
+    }
+  }
+  if (ctx->stream_known_total > ctx->stream_buf.size()) {
+    int64_t old_bytes = ctx->staging_disk_bytes;
+    DEFER(fs_->staging_disk_usage_update(old_bytes, refresh_staging_bytes()));
+    if (::ftruncate(ctx->staging_fd,
+                    static_cast<off_t>(ctx->stream_known_total)) < 0) {
+      return -errno;
+    }
+  }
+  ctx->stream_buf.clear();
+  ctx->stream_buf.shrink_to_fit();
+  ctx->stream_written = 0;
+  ctx->stream_known_total = 0;
+  ctx->stream_eligible = false;
   return 0;
 }
 
@@ -1455,6 +1543,118 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
 
   const uint64_t chunk_size = inode_->rw_ctx->chunks.chunk_size();
   const uint64_t end = off_u + count;  // exclusive end
+
+  // ── CloudDrive zero-disk sequential streaming upload fast path ──
+  if (inode_->rw_ctx->stream_eligible) {
+    auto *ctx = inode_->rw_ctx;
+    if (ctx->stream_error < 0) {
+      written = ctx->stream_error;
+      return ctx->stream_error;
+    }
+    bool sequential = (off_u == ctx->stream_written) &&
+                      (ctx->stream_known_total == 0 ||
+                       end <= ctx->stream_known_total) &&
+                      (ctx->ref_count == 1);
+    if (!sequential) {
+      if (ctx->stream_ctx != nullptr) {
+        LOG_ERROR(
+            "non-sequential write not supported after streaming upload started: "
+            "file `, nodeid `, off `, expected `",
+            ctx->upload_path, inode_->nodeid, off_u, ctx->stream_written);
+        abort_active_stream();
+        ctx->stream_buf.clear();
+        ctx->stream_error = -ESPIPE;
+        written = -ESPIPE;
+        return -ESPIPE;
+      }
+      int mr = materialize_stream_buf();
+      if (mr < 0) return mr;
+    } else {
+      size_t prev_buf_size = ctx->stream_buf.size();
+      ctx->stream_buf.resize(prev_buf_size + count);
+      if (buf) {
+        memcpy(&ctx->stream_buf[prev_buf_size], buf, count);
+      } else {
+        ssize_t copied = fuse_bufvec_to_buf_copy(
+            &ctx->stream_buf[prev_buf_size], bufv, count);
+        if (copied < static_cast<ssize_t>(count)) {
+          ctx->stream_buf.resize(prev_buf_size);
+          return copied < 0 ? copied : -EIO;
+        }
+      }
+      ctx->stream_written += count;
+      if (end > inode_->attr.size) inode_->attr.size = end;
+      written = static_cast<ssize_t>(count);
+
+      if (ctx->stream_chunk_size == 0 && ctx->stream_buf.size() >= 256 * 1024) {
+        auto bg_ctx =
+            fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
+        uint64_t csz = bg_ctx.executor->perform([&]() {
+          return bg_ctx.obj_store->cloud_streaming_chunk_size();
+        });
+        ctx->stream_chunk_size = csz;
+      }
+
+      // Flush full chunks whenever strictly more than one chunk is buffered so
+      // flush()/close() always owns a non-empty final chunk.
+      while (ctx->stream_chunk_size > 0 &&
+             ctx->stream_buf.size() > ctx->stream_chunk_size) {
+        if (ctx->stream_ctx == nullptr) {
+          auto bg_ctx =
+              fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
+          if (!bg_ctx.obj_store->supports_cloud_streaming_upload(
+                  ctx->stream_known_total)) {
+            int mr = materialize_stream_buf();
+            if (mr < 0) {
+              written = mr;
+              return mr;
+            }
+            return written;
+          }
+          int br = bg_ctx.executor->perform([&]() {
+            return bg_ctx.obj_store->begin_cloud_streaming_upload(
+                ctx->upload_path, ctx->stream_known_total, &ctx->stream_ctx);
+          });
+          if (br == -EOPNOTSUPP) {
+            int mr = materialize_stream_buf();
+            if (mr < 0) {
+              written = mr;
+              return mr;
+            }
+            return written;
+          }
+          if (br < 0) {
+            ctx->stream_buf.resize(prev_buf_size);
+            ctx->stream_written -= count;
+            if (ctx->stream_known_total == 0) {
+              inode_->attr.size = ctx->stream_written;
+            }
+            written = br;
+            return br;
+          }
+          ctx->stream_executor = bg_ctx.executor;
+          ctx->stream_store = bg_ctx.obj_store;
+        }
+
+        int wr = ctx->stream_executor->perform([&]() {
+          return ctx->stream_store->write_cloud_streaming_chunk(
+              ctx->stream_ctx, ctx->stream_buf.data(), ctx->stream_chunk_size,
+              /*is_final=*/false, nullptr);
+        });
+        if (wr < 0) {
+          LOG_ERROR("streaming chunk upload failed: `, nodeid `, err `",
+                    ctx->upload_path, inode_->nodeid, wr);
+          abort_active_stream();
+          ctx->stream_buf.clear();
+          ctx->stream_error = wr;
+          written = wr;
+          return wr;
+        }
+        ctx->stream_buf.erase(0, ctx->stream_chunk_size);
+      }
+      return written;
+    }
+  }
 
   // ── Phase B: identify CLEAN chunks that need GET-on-write ──
   // 1. CLEAN + (chunk-start ≥ remote_size): hole region, no GET needed.
@@ -1528,12 +1728,84 @@ int OssRandomWriter::flush() {
 
   if (inode_->is_stale) {
     LOG_ERROR("aborting flush for unlinked file: nodeid `", inode_->nodeid);
+    abort_active_stream();
+    if (inode_->rw_ctx) {
+      inode_->rw_ctx->stream_buf.clear();
+      inode_->rw_ctx->stream_eligible = false;
+    }
     mark_clean();
     return 0;
   }
 
   uint64_t file_size = inode_->attr.size;
-  int r = file_size <= fs_->random_write_base_part_size()
+  if (inode_->rw_ctx->stream_eligible) {
+    auto *ctx = inode_->rw_ctx;
+    if (ctx->stream_error < 0) {
+      abort_active_stream();
+      ctx->stream_buf.clear();
+      return ctx->stream_error;
+    }
+    std::string new_etag;
+    int r = 0;
+    if (ctx->stream_ctx != nullptr) {
+      void *sctx = ctx->stream_ctx;
+      auto *exec = ctx->stream_executor;
+      auto *store = ctx->stream_store;
+      ctx->stream_ctx = nullptr;
+      ctx->stream_executor = nullptr;
+      ctx->stream_store = nullptr;
+      r = exec->perform([&]() {
+        return store->write_cloud_streaming_chunk(
+            sctx, ctx->stream_buf.data(), ctx->stream_buf.size(),
+            /*is_final=*/true, &new_etag);
+      });
+      ctx->stream_buf.clear();
+      ctx->stream_buf.shrink_to_fit();
+      if (r < 0) {
+        ctx->stream_error = r;
+        LOG_ERROR("streaming flush failed: `, nodeid `, size `", r,
+                  inode_->nodeid, file_size);
+        return r;
+      }
+      ctx->stream_eligible = false;
+    } else {
+      // Entire sequential file fit in memory (<= 1 streaming chunk, 0 disk).
+      if (file_size > ctx->stream_buf.size()) {
+        ctx->stream_buf.resize(file_size, '\0');
+      }
+      auto bg_ctx =
+          fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
+      r = bg_ctx.executor->perform([&]() {
+        struct iovec iov {
+          ctx->stream_buf.empty() ? nullptr
+                                  : const_cast<char *>(ctx->stream_buf.data()),
+              ctx->stream_buf.size()
+        };
+        ssize_t put_r = bg_ctx.obj_store->put_object(
+            ctx->upload_path, &iov, ctx->stream_buf.empty() ? 0 : 1, nullptr,
+            0755, &new_etag);
+        return put_r < 0 ? static_cast<int>(put_r) : 0;
+      });
+      if (r < 0) {
+        LOG_ERROR("streaming small-file flush failed: `, nodeid `, size `", r,
+                  inode_->nodeid, file_size);
+        return r;
+      }
+      ctx->stream_buf.clear();
+      ctx->stream_buf.shrink_to_fit();
+      ctx->stream_eligible = false;
+    }
+
+    if (!new_etag.empty()) {
+      inode_->etag.assign(new_etag);
+    }
+    ctx->chunks.clear();
+    ctx->remote_size = file_size;
+    mark_clean();
+    return 0;
+  }
+  int r = (file_size <= fs_->random_write_base_part_size() ||
+           fs_->is_cloud_drive_mode())
               ? flush_no_multipart(file_size)
               : flush_multipart(file_size);
 
@@ -1666,9 +1938,12 @@ void OssRandomWriter::close() {
     if (inode_->is_dirty) {
       LOG_ERROR("last writer closing with unflushed data, data lost: nodeid `",
                 inode_->nodeid);
+      abort_active_stream();
       inode_->attr.size = inode_->rw_ctx->remote_size;
       inode_->rw_ctx->chunks.clear();
       mark_clean(/*data_lost=*/true);
+    } else {
+      abort_active_stream();
     }
     delete inode_->rw_ctx;
     inode_->rw_ctx = nullptr;
@@ -1685,6 +1960,28 @@ int OssRandomWriter::truncate(uint64_t new_size) {
     LOG_INFO("truncate: nodeid ` reset upload_path from ` to `", inode_->nodeid,
              ctx->upload_path, upload_path_);
     ctx->upload_path = upload_path_;
+  }
+
+  if (ctx->stream_eligible) {
+    if (ctx->stream_ctx != nullptr) {
+      LOG_ERROR(
+          "truncate not supported after streaming upload started: nodeid `, "
+          "new_size `",
+          inode_->nodeid, new_size);
+      return -ESPIPE;
+    }
+    if (ctx->stream_written == 0 || new_size == 0) {
+      ctx->stream_buf.clear();
+      ctx->stream_written = 0;
+      ctx->stream_known_total = new_size;
+      struct timespec now;
+      clock_gettime(CLOCK_REALTIME, &now);
+      inode_->update_attr(new_size, now);
+      mark_dirty();
+      return 0;
+    }
+    int mr = materialize_stream_buf();
+    if (mr < 0) return mr;
   }
 
   int64_t old_bytes = ctx->staging_disk_bytes;
@@ -1811,10 +2108,17 @@ int OssRandomWriter::flush_no_multipart(uint64_t file_size) {
       if (rr < 0) return rr;
     }
     uint64_t crc64 = 0;
+    std::string prior_etag;
+    const std::string *expected_etag = nullptr;
+    if (fs_->is_cloud_drive_mode() && !inode_->etag.empty()) {
+      prior_etag = inode_->etag.to_string();
+      expected_etag = &prior_etag;
+    }
     ssize_t put_r = bg_ctx.obj_store->put_object_from_fd(
         inode_->rw_ctx->upload_path, inode_->rw_ctx->staging_fd, 0, file_size,
-        fs_->options_.enable_crc64 ? &crc64 : nullptr, &new_etag);
-    return static_cast<int>(put_r);
+        fs_->options_.enable_crc64 ? &crc64 : nullptr, &new_etag,
+        expected_etag);
+    return put_r < 0 ? static_cast<int>(put_r) : 0;
   });
 
   if (r < 0) {

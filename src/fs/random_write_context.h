@@ -24,7 +24,13 @@
 
 #include "common/macros.h"
 
+namespace photon {
+class Executor;
+}  // namespace photon
+
 namespace OssFileSystem {
+
+class IObjStore;
 
 // All callers hold the owning inode's wlock externally.
 class ChunkMap {
@@ -92,6 +98,18 @@ struct RandomWriteContext {
   // staging file (under the inode wlock) refreshes it, so "old" values for
   // disk-usage accounting read the cache instead of issuing an extra fstat.
   int64_t staging_disk_bytes = 0;
+
+  // Optional zero-disk sequential streaming upload state (CloudDrive mode when
+  // streaming_upload = true). All fields are serialized by the inode wlock.
+  bool stream_eligible = false;
+  int stream_error = 0;
+  uint64_t stream_written = 0;
+  uint64_t stream_known_total = 0;
+  uint64_t stream_chunk_size = 0;
+  std::string stream_buf;
+  void *stream_ctx = nullptr;
+  photon::Executor *stream_executor = nullptr;
+  IObjStore *stream_store = nullptr;
 };
 
 }  // namespace OssFileSystem

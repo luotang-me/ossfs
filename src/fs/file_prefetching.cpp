@@ -25,7 +25,29 @@ template <typename Derived>
 EnableFilePrefetching<Derived>::EnableFilePrefetching(OssFs *fs)
     : fs_(fs),
       prefetch_chunk_size_(fs_->options_.prefetch_chunk_size),
-      next_prefetch_size_(fs_->options_.prefetch_chunk_size) {}
+      next_prefetch_size_(fs_->options_.prefetch_chunk_size) {
+  auto *env = fs_ ? fs_->bg_vcpu_env_.bg_obj_store_env : nullptr;
+  if (env && env->vcpu_num > 0 && env->obj_stores[0]) {
+    auto opt = env->obj_stores[0]->adaptive_prefetch_options();
+    if (opt.enabled) {
+      size_t unit = std::max<size_t>(1, fs_->options_.cache_refill_unit);
+      size_t init_sz =
+          opt.initial_chunk_size > 0
+              ? align_down(opt.initial_chunk_size, unit)
+              : std::min<size_t>(prefetch_chunk_size_, 2ULL * 1024 * 1024);
+      if (init_sz < unit) init_sz = unit;
+      size_t max_sz =
+          opt.max_chunk_size > 0
+              ? align_down(opt.max_chunk_size, unit)
+              : std::max<size_t>(prefetch_chunk_size_, 64ULL * 1024 * 1024);
+      if (max_sz < init_sz) max_sz = init_sz;
+      adaptive_enabled_ = true;
+      adaptive_initial_chunk_size_ = init_sz;
+      adaptive_max_chunk_size_ = max_sz;
+      adaptive_cur_chunk_size_ = init_sz;
+    }
+  }
+}
 
 template <typename Derived>
 EnableFilePrefetching<Derived>::~EnableFilePrefetching() {
@@ -47,8 +69,42 @@ void EnableFilePrefetching<Derived>::do_prefetch(size_t remote_size,
     if (offset == 0) {
       derived()->try_expand_prefetch_window(remote_size);
       if (derived()->has_enough_space(remote_size)) {
-        GET_BACKGROUND_OBJ_STORE_AND_PERFORM(fs_, do_prefetch_range, 0,
-                                             remote_size);
+        size_t streams = 1;
+        auto *env = fs_->bg_vcpu_env_.bg_obj_store_env;
+        if (env && env->vcpu_num > 0 && env->obj_stores[0]) {
+          streams =
+              env->obj_stores[0]->preferred_small_file_prefetch_streams();
+        }
+        const size_t refill_unit = fs_->options_.cache_refill_unit;
+        if (streams > 1 && fs_->options_.prefetch_concurrency >= 2 &&
+            refill_unit > 0 && remote_size > refill_unit) {
+          // Leave [0, refill_unit) for foreground do_pread() to cut TTFB, and
+          // fan out the remaining tail across parallel background streams.
+          size_t remain = remote_size - refill_unit;
+          size_t max_bg = streams - 1;
+          size_t units = (remain + refill_unit - 1) / refill_unit;
+          size_t bg_tasks = std::min(max_bg, units);
+          size_t stride_units = (units + bg_tasks - 1) / bg_tasks;
+          size_t stride = stride_units * refill_unit;
+          for (size_t off = refill_unit; off < remote_size; off += stride) {
+            size_t len = std::min(stride, remote_size - off);
+            bool inserted = false;
+            {
+              SCOPED_LOCK(in_flight_lock_);
+              inserted =
+                  in_flight_small_offsets_.insert(static_cast<off_t>(off))
+                      .second;
+            }
+            if (!inserted) continue;
+            auto ctx = new RangePrefetchContext{
+                this, static_cast<off_t>(off), len};
+            auto th = photon::thread_create(do_range_prefetch_tsk, ctx);
+            photon::thread_migrate(th, env->get_vcpu_next());
+          }
+        } else {
+          GET_BACKGROUND_OBJ_STORE_AND_PERFORM(fs_, do_prefetch_range, 0,
+                                               remote_size);
+        }
       }
     }
     return;
@@ -73,7 +129,10 @@ void EnableFilePrefetching<Derived>::do_prefetch(size_t remote_size,
 template <typename Derived>
 void EnableFilePrefetching<Derived>::adjust_next_prefetch_off(off_t remote_size,
                                                               off_t offset) {
-  bool left = estimate_tasks_by_window_size() > 0 &&
+  const size_t min_unit = std::max<size_t>(1, fs_->options_.cache_refill_unit);
+  bool has_window = adaptive_enabled_ ? (prefetch_window_size_ >= 2 * min_unit)
+                                      : (estimate_tasks_by_window_size() > 0);
+  bool left = has_window &&
               static_cast<size_t>(offset) +
                       get_prefetch_buffer_size(prefetch_window_size_) <
                   static_cast<size_t>(next_prefetch_off_);
@@ -88,10 +147,17 @@ void EnableFilePrefetching<Derived>::reset_prefetch(off_t remote_size,
                                                     off_t offset) {
   is_prefetching_scheduled_ = false;
   last_reset_prefetch_chunk_idx_ = offset / prefetch_chunk_size_;
-  auto alignment = prefetch_chunk_size_;
+  last_reset_prefetch_off_ = offset;
+  auto alignment = adaptive_enabled_
+                       ? std::max<size_t>(1, fs_->options_.cache_refill_unit)
+                       : prefetch_chunk_size_;
   next_prefetch_off_ =
       std::min(align_up(offset, alignment), (uint64_t)remote_size);
   next_prefetch_size_ = prefetch_chunk_size_;
+  if (adaptive_enabled_) {
+    adaptive_cur_chunk_size_ = adaptive_initial_chunk_size_;
+    adaptive_last_chunk_size_ = 0;
+  }
   LOG_DEBUG("prefetching reset file: `, next_prefetch_off: `, offset: `",
             static_cast<Derived *>(this)->get_path(), next_prefetch_off_,
             offset);
@@ -133,6 +199,85 @@ bool EnableFilePrefetching<Derived>::is_prefetch_too_far_ahead() const {
 
 template <typename Derived>
 void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
+  if (adaptive_enabled_) {
+    const size_t unit = std::max<size_t>(1, fs_->options_.cache_refill_unit);
+    if (!is_prefetching_scheduled_ && next_prefetch_off_ < next_read_off_) {
+      next_prefetch_off_ =
+          std::min(align_up(next_read_off_, unit), (uint64_t)remote_size);
+    }
+    if (remote_size <= next_prefetch_off_) return;
+    size_t remain_prefetch_size = remote_size - next_prefetch_off_;
+
+    derived()->try_expand_prefetch_window(remain_prefetch_size);
+    size_t half_win = prefetch_window_size_ / 2;
+    if (half_win < unit) return;
+
+    if (is_prefetching_scheduled_) {
+      if (is_prefetch_too_far_ahead()) return;
+      // Gate Wave 2 until the reader consumes past the first refill unit so
+      // short/random reads only amplify by adaptive_initial_chunk_size_. Once
+      // sustained streaming ramps past Wave 2 (adaptive_cur_chunk_size_ >= 4x
+      // initial), allow up to 2 overlapped doubling waves (ahead < cur_chunk)
+      // to hide per-stream RTT/throttling on cloud drives.
+      const size_t gate =
+          (adaptive_cur_chunk_size_ >= adaptive_initial_chunk_size_ * 4)
+              ? adaptive_cur_chunk_size_
+              : adaptive_last_chunk_size_;
+      if (gate > 0 && next_prefetch_off_ > next_read_off_ &&
+          static_cast<size_t>(next_prefetch_off_ - next_read_off_) >= gate) {
+        return;
+      }
+    }
+
+    auto running_tsks = in_flight_count();
+    if (running_tsks >=
+        static_cast<size_t>(fs_->options_.prefetch_concurrency_per_file)) {
+      return;
+    }
+
+    size_t req_cap = std::min<size_t>(
+        adaptive_max_chunk_size_, 128ULL * derived()->get_prefetch_alignment());
+    size_t target = std::min({adaptive_cur_chunk_size_, half_win, req_cap,
+                              remain_prefetch_size});
+    if (target < remain_prefetch_size) {
+      target = align_down(target, unit);
+    }
+    if (target == 0) return;
+
+    off_t start = next_prefetch_off_;
+    bool overlaps = false;
+    {
+      SCOPED_LOCK(in_flight_lock_);
+      for (const auto &rg : in_flight_ranges_) {
+        if (start < rg.first + static_cast<off_t>(rg.second) &&
+            rg.first < start + static_cast<off_t>(target)) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (!overlaps) {
+        in_flight_ranges_.emplace_back(start, target);
+      }
+    }
+
+    is_prefetching_scheduled_ = true;
+    next_prefetch_off_ += target;
+    adaptive_last_chunk_size_ = target;
+    adaptive_cur_chunk_size_ =
+        std::min(adaptive_cur_chunk_size_ * 2, adaptive_max_chunk_size_);
+
+    if (overlaps) return;
+
+    LOG_DEBUG("adaptive prefetch scheduled file: `, off: `, size: `",
+              static_cast<Derived *>(this)->get_path(), start, target);
+
+    auto ctx = new RangePrefetchContext{this, start, target};
+    auto th = photon::thread_create(do_adaptive_prefetch_tsk, ctx);
+    photon::thread_migrate(
+        th, fs_->bg_vcpu_env_.bg_obj_store_env->get_vcpu_next());
+    return;
+  }
+
   if (remote_size <= next_prefetch_off_) return;
   size_t remain_prefetch_size = remote_size - next_prefetch_off_;
 
@@ -236,6 +381,54 @@ void *EnableFilePrefetching<Derived>::do_prefetch_tsk(void *args) {
 }
 
 template <typename Derived>
+void *EnableFilePrefetching<Derived>::do_range_prefetch_tsk(void *args) {
+  auto ctx = static_cast<RangePrefetchContext *>(args);
+  auto prefetcher = ctx->prefetcher;
+  off_t off = ctx->offset;
+  size_t sz = ctx->size;
+  delete ctx;
+
+  prefetcher->fs_->prefetch_sem_->wait(1);
+  auto back_fs =
+      prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
+  prefetcher->do_prefetch_range(back_fs, off, sz);
+  prefetcher->fs_->prefetch_sem_->signal(1);
+
+  {
+    SCOPED_LOCK(prefetcher->in_flight_lock_);
+    prefetcher->in_flight_small_offsets_.erase(off);
+  }
+  return nullptr;
+}
+
+template <typename Derived>
+void *EnableFilePrefetching<Derived>::do_adaptive_prefetch_tsk(void *args) {
+  auto ctx = static_cast<RangePrefetchContext *>(args);
+  auto prefetcher = ctx->prefetcher;
+  off_t off = ctx->offset;
+  size_t sz = ctx->size;
+  delete ctx;
+
+  prefetcher->fs_->prefetch_sem_->wait(1);
+  auto back_fs =
+      prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
+  prefetcher->do_prefetch_range(back_fs, off, sz);
+  prefetcher->fs_->prefetch_sem_->signal(1);
+
+  {
+    SCOPED_LOCK(prefetcher->in_flight_lock_);
+    for (auto it = prefetcher->in_flight_ranges_.begin();
+         it != prefetcher->in_flight_ranges_.end(); ++it) {
+      if (it->first == off && it->second == sz) {
+        prefetcher->in_flight_ranges_.erase(it);
+        break;
+      }
+    }
+  }
+  return nullptr;
+}
+
+template <typename Derived>
 ssize_t EnableFilePrefetching<Derived>::do_prefetch_range(IObjStore *obj_store,
                                                           off_t offset,
                                                           size_t count) {
@@ -250,10 +443,19 @@ ssize_t EnableFilePrefetching<Derived>::do_prefetch_range(IObjStore *obj_store,
     end = photon::sat_add(end, alignment - 1) / alignment * alignment;
   }
 
+  uint64_t max_req = kMaxPrefetchSizePerRequest;
+  if (adaptive_enabled_ && obj_store &&
+      obj_store->get_backend_type() == IObjStore::StorageBackend::kCloudDrive) {
+    uint64_t buf_cap = 128ULL * alignment;
+    max_req = std::min<uint64_t>(
+        std::max<uint64_t>(kMaxPrefetchSizePerRequest, adaptive_max_chunk_size_),
+        buf_cap);
+  }
+
   uint64_t remain = end - offset;
   ssize_t read = 0;
   while (remain > 0) {
-    off_t min = std::min(kMaxPrefetchSizePerRequest, remain);
+    off_t min = std::min(max_req, remain);
     remain -= min;
     auto ret = derived()->bg_try_refill_range(obj_store, offset,
                                               static_cast<size_t>(min));
@@ -282,6 +484,32 @@ void EnableFilePrefetching<Derived>::detect_eviction_on_cache_miss(
     off_t remote_size, off_t offset) {
   photon::scoped_lock lock(prefetch_mutex_);
   if (offset >= next_prefetch_off_) return;
+
+  if (adaptive_enabled_) {
+    const size_t unit = std::max<size_t>(1, fs_->options_.cache_refill_unit);
+    if (last_reset_prefetch_off_ >= 0 &&
+        static_cast<uint64_t>(offset) / unit ==
+            static_cast<uint64_t>(last_reset_prefetch_off_) / unit) {
+      return;
+    }
+    bool in_flight = false;
+    {
+      SCOPED_LOCK(in_flight_lock_);
+      for (const auto &rg : in_flight_ranges_) {
+        if (offset >= rg.first &&
+            offset < rg.first + static_cast<off_t>(rg.second)) {
+          in_flight = true;
+          break;
+        }
+      }
+    }
+    if (!in_flight) {
+      LOG_DEBUG("eviction detected at offset `, next_prefetch_off: `", offset,
+                next_prefetch_off_);
+      reset_prefetch(remote_size, offset);
+    }
+    return;
+  }
 
   uint32_t chunk_idx = offset / prefetch_chunk_size_;
   // Suppress redundant detections.

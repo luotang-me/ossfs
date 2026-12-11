@@ -18,10 +18,13 @@
 
 #include <string>
 
+#include "clouddrive/cd_store.h"
 #include "oss_hdfs_store.h"
 #include "oss_store.h"
 
 namespace OssFileSystem {
+
+ObjStoreOptions::~ObjStoreOptions() = default;
 
 static constexpr std::string_view kHdfsEndpointSuffix = "oss-dls.aliyuncs.com";
 
@@ -33,6 +36,9 @@ bool is_hdfs_endpoint(std::string_view endpoint) {
 
 IObjStore *new_obj_store(const char *key, const char *key_secret,
                          const ObjStoreOptions &options) {
+  if (options.cloud_drive_shared != nullptr) {
+    return clouddrive::new_cloud_drive_store(options);
+  }
   if (is_hdfs_endpoint(options.endpoint)) {
     return new_oss_hdfs_store(key, key_secret, options);
   }

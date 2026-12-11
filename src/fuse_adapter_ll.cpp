@@ -715,6 +715,25 @@ static void ossfs2_removexattr(fuse_req_t req, fuse_ino_t ino,
   }
 }
 
+static void ossfs2_copy_file_range(fuse_req_t req, fuse_ino_t ino_in,
+                                   off_t off_in, struct fuse_file_info *fi_in,
+                                   fuse_ino_t ino_out, off_t off_out,
+                                   struct fuse_file_info *fi_out, size_t len,
+                                   int flags) {
+  LOG_DEBUG("COPY_FILE_RANGE. pid: `, ino_in: `, off_in: `, ino_out: `, off_out: `, len: `",
+            get_pid(req), ino_in, off_in, ino_out, off_out, len);
+
+  ssize_t r = fuse_ll_fs->copy_file_range(
+      ino_in, off_in, fi_in ? reinterpret_cast<void *>(fi_in->fh) : nullptr,
+      ino_out, off_out, fi_out ? reinterpret_cast<void *>(fi_out->fh) : nullptr,
+      len, flags);
+  if (r < 0) {
+    fuse_reply_err(req, static_cast<int>(-r));
+  } else {
+    fuse_reply_write(req, static_cast<size_t>(r));
+  }
+}
+
 struct fuse_lowlevel_ops fuse_ll_ops = {
     .init = ossfs2_init,
     .destroy = ossfs2_destroy,
@@ -772,6 +791,12 @@ void enable_fuse_ll_xattr_and_lock() {
   fuse_ll_ops.listxattr = ossfs2_listxattr;
   fuse_ll_ops.removexattr = ossfs2_removexattr;
   fuse_ll_ops.flock = ossfs2_flock;
+}
+
+void enable_fuse_ll_cloud_drive_ops() {
+  fuse_ll_ops.getxattr = ossfs2_getxattr;
+  fuse_ll_ops.listxattr = ossfs2_listxattr;
+  fuse_ll_ops.copy_file_range = ossfs2_copy_file_range;
 }
 
 static void do_fuse_loop(fuse_session *se) {

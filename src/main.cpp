@@ -42,6 +42,8 @@
 #include "fs/fs.h"
 #include "fuse_adapter_ll.h"
 #include "options.h"
+#include "oss/clouddrive/cd_authorize.h"
+#include "oss/clouddrive/cd_store.h"
 #include "oss/oss_store.h"
 
 #define DEV_STDOUT "/dev/stdout"
@@ -121,8 +123,10 @@ int create_background_obj_stores() {
   // HDFS mode: credentials can be provided via hdfs_client_options
   // (e.g., fs.oss.provider.endpoint=provider://ASSUME_ROLE), so skip
   // the empty credential check.
-  bool is_hdfs = OssFileSystem::is_hdfs_endpoint(endpoint);
-  if (!is_hdfs && (access_key_id.empty() || access_key_secret.empty()) &&
+  bool is_cloud_drive = !FLAGS_cloud_drive_config.empty();
+  bool is_hdfs = !is_cloud_drive && OssFileSystem::is_hdfs_endpoint(endpoint);
+  if (!is_cloud_drive && !is_hdfs &&
+      (access_key_id.empty() || access_key_secret.empty()) &&
       FLAGS_ram_role.empty() && FLAGS_credential_process.empty()) {
     LOG_ERROR(
         "empty credential, please set ak/sk, ram_role or credential_process");
@@ -186,6 +190,25 @@ int create_background_obj_stores() {
   options.proxy = FLAGS_http_proxy;
   if (!options.proxy.empty()) {
     LOG_INFO("HTTP proxy is enabled");
+  }
+
+  if (is_cloud_drive) {
+    options.cloud_drive_config_path = FLAGS_cloud_drive_config;
+    if (!FLAGS_ro && !FLAGS_temp_dir.empty()) {
+      options.cloud_drive_journal_dir = FLAGS_temp_dir;
+    }
+    std::string err;
+    int cr = OssFileSystem::clouddrive::init_cloud_drive_shared(
+        FLAGS_cloud_drive_config, options, &options.cloud_drive_shared, &err);
+    if (cr < 0) {
+      LOG_ERROR("failed to load cloud drive config `: `",
+                FLAGS_cloud_drive_config, err);
+      return cr;
+    }
+    LOG_INFO("Cloud drive mode enabled (provider=`, config=`)",
+             OssFileSystem::clouddrive::provider_name(
+                 options.cloud_drive_shared->config.provider),
+             FLAGS_cloud_drive_config);
   }
 
   // HDFS mode: only need 1 store (SDK manages its own threads,
@@ -547,7 +570,12 @@ static int init_fs_options(OssFileSystem::OssFsOptions *fs_options) {
     fs_options->prefetch_chunks = prefetch_chunks;
   }
 
-  if (OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint)) {
+  if (!FLAGS_cloud_drive_config.empty()) {
+    fs_options->storage_backend =
+        OssFileSystem::IObjStore::StorageBackend::kCloudDrive;
+    fs_options->enable_appendable_object = false;
+    if (adjust_fs_options_with_mem_limit(fs_options) < 0) return -EINVAL;
+  } else if (OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint)) {
     // HDFS-specific fs_options defaults
     fs_options->storage_backend =
         OssFileSystem::IObjStore::StorageBackend::kHDFS;
@@ -595,7 +623,8 @@ static void parse_fuse_options() {
     fuse_opt.readdirplus = ReaddirplusMode::kOff;
   }
 
-  if (OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint)) {
+  if (FLAGS_cloud_drive_config.empty() &&
+      OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint)) {
     fuse_opt.ignore_fsync = false;
     fuse_opt.replace_unresolved_uid_gid = true;
     fuse_opt.enable_flock = true;
@@ -824,7 +853,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   err = create_background_obj_stores();
   if (err != 0) {
     LOG_ERROR(
-        "create_background_obj_stores failed, please check your oss config");
+        "create_background_obj_stores failed, please check your ` config",
+        FLAGS_cloud_drive_config.empty() ? "oss" : "cloud drive");
     goto exit;
   }
 
@@ -833,6 +863,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
 #endif
 
   warn_inapplicable_options(
+      FLAGS_cloud_drive_config.empty() &&
       OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint));
   dump_mount_options();
   // dump_mount_options() logs the raw flag; log the resolved value here.
@@ -883,9 +914,13 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
 
   // OSS mode does not support xattr or locks; the hooks stay null so the
   // kernel receives ENOSYS and stops sending these requests.
-  if (OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint)) {
+  if (FLAGS_cloud_drive_config.empty() &&
+      OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint)) {
     enable_fuse_ll_xattr_and_lock();
     LOG_INFO("HDFS mode: xattr/lock fuse hooks enabled");
+  } else if (!FLAGS_cloud_drive_config.empty()) {
+    enable_fuse_ll_cloud_drive_ops();
+    LOG_INFO("Cloud drive mode: read-only xattr & copy_file_range fuse hooks enabled");
   }
 
   {
@@ -984,9 +1019,14 @@ static void log_exit_error(char r) {
   }
 
   if (!FLAGS_f) {
-    auto oss_path = join_paths(FLAGS_oss_bucket, FLAGS_oss_bucket_prefix);
-    printf("Mount oss://%s to %s successfully\n", oss_path.c_str(),
-           g_mountpoint.c_str());
+    if (!FLAGS_cloud_drive_config.empty()) {
+      printf("Mount clouddrive://%s to %s successfully\n",
+             FLAGS_cloud_drive_config.c_str(), g_mountpoint.c_str());
+    } else {
+      auto oss_path = join_paths(FLAGS_oss_bucket, FLAGS_oss_bucket_prefix);
+      printf("Mount oss://%s to %s successfully\n", oss_path.c_str(),
+             g_mountpoint.c_str());
+    }
   }
 }
 
@@ -1154,6 +1194,141 @@ int main(int argc, char *argv[]) {
       sub_run_task->add_subcommand("dump", "Dump asynchronous task status.")
           ->group("Subcommands");
 
+  OssFileSystem::clouddrive::AuthorizeOptions auth_opts;
+  std::string auth_format_str;
+  bool auth_manual = false;
+  bool auth_device_code = false;
+  bool auth_no_tls_verify = false;
+  bool auth_disable_site = false;
+  std::string auth_pos_cid, auth_pos_csec;
+  {
+    const char *prog = argv[0] ? argv[0] : "";
+    const char *slash = strrchr(prog, '/');
+    std::string base = slash ? std::string(slash + 1) : std::string(prog);
+    if (base == "rclone" || base == "ossfs2-rclone") {
+      auth_opts.format = OssFileSystem::clouddrive::AuthorizeOutputFormat::kRclone;
+    }
+  }
+
+  CLI::App *sub_authorize = app.add_subcommand(
+      "authorize",
+      "Authorize OneDrive, Google Drive, or Baidu Netdisk and generate OAuth "
+      "tokens.");
+  sub_authorize
+      ->add_option("PROVIDER", auth_opts.backend,
+                   "Cloud provider: onedrive, drive, gdrive, or baidu")
+      ->required();
+  sub_authorize->add_option("CLIENT_ID", auth_pos_cid,
+                            "Optional OAuth client_id (positional)");
+  sub_authorize->add_option("CLIENT_SECRET", auth_pos_csec,
+                            "Optional OAuth client_secret (positional)");
+  sub_authorize->add_option("--client_id,--client-id", auth_opts.client_id,
+                            "OAuth client_id (or RCLONE_*_CLIENT_ID)");
+  sub_authorize->add_option("--client_secret,--client-secret",
+                            auth_opts.client_secret,
+                            "OAuth client_secret (or RCLONE_*_CLIENT_SECRET)");
+  sub_authorize->add_option(
+      "--scope", auth_opts.scope,
+      "OAuth scopes (or RCLONE_ONEDRIVE_ACCESS_SCOPES / RCLONE_DRIVE_SCOPE)");
+  sub_authorize->add_flag(
+      "--disable_site_permission,--disable-site-permission",
+      auth_disable_site,
+      "Drop Sites.Read.All scope for OneDrive");
+  sub_authorize->add_option("--region", auth_opts.region,
+                            "OneDrive region: global, cn, us, de");
+  sub_authorize->add_option("--tenant", auth_opts.tenant,
+                            "OneDrive Entra tenant (default: common)");
+  sub_authorize->add_option("--auth_url,--auth-url", auth_opts.auth_url,
+                            "Override OAuth authorization endpoint URL");
+  sub_authorize->add_option("--token_url,--token-url", auth_opts.token_url,
+                            "Override OAuth token endpoint URL");
+  sub_authorize->add_option("--device_code_url,--device-code-url",
+                            auth_opts.device_code_url,
+                            "Override OneDrive device code endpoint URL");
+  sub_authorize->add_option("--api_base_url,--api-base-url",
+                            auth_opts.api_base_url,
+                            "Override API base URL");
+  sub_authorize->add_option("--upload_base_url,--upload-base-url",
+                            auth_opts.upload_base_url,
+                            "Override upload base URL");
+  sub_authorize->add_option("--redirect_uri,--redirect-uri",
+                            auth_opts.redirect_uri,
+                            "Override OAuth redirect URI");
+  sub_authorize->add_option("--listen_host,--listen-host",
+                            auth_opts.listen_host,
+                            "Callback listen host (default: 127.0.0.1)");
+  sub_authorize->add_option("--port", auth_opts.listen_port,
+                            "Callback listen port (default: 53682)");
+  sub_authorize->add_flag(
+      "--no_browser,--no-browser,--auth-no-open-browser",
+      auth_opts.no_browser,
+      "Do not attempt to open a browser automatically");
+  sub_authorize->add_flag("--manual", auth_manual,
+                          "Read redirected URL or code from stdin");
+  sub_authorize->add_flag("--device_code,--device-code", auth_device_code,
+                          "Use OAuth2 Device Code flow (OneDrive / Baidu)");
+  sub_authorize->add_option("--code", auth_opts.manual_code,
+                            "Exchange an already captured callback URL or code");
+  sub_authorize->add_option("-c,--config", auth_opts.template_config_path,
+                            "Template/existing JSON config to read defaults");
+  sub_authorize->add_option("-o,--output", auth_opts.output_path,
+                            "Write ossfs2 cloud_drive_config JSON (mode 0600)");
+  sub_authorize->add_option("--format", auth_format_str,
+                            "Output format: both, rclone, ossfs2");
+  sub_authorize->add_flag("--fetch_drive_id,--fetch-drive-id",
+                          auth_opts.fetch_drive_id,
+                          "Query OneDrive /me/drive to populate drive_id");
+  sub_authorize->add_flag(
+      "--list_drives,--list-drives", auth_opts.list_drives,
+      "Enumerate OneDrive Business and SharePoint sites/drives after login");
+  sub_authorize->add_flag(
+      "--discover_only,--discover-only", auth_opts.discover_only,
+      "List OneDrive/SharePoint drives using an existing -c/--config token");
+  sub_authorize->add_option(
+      "--site_search,--site-search", auth_opts.site_search,
+      "SharePoint site search filter for --list_drives (default: *)");
+  sub_authorize->add_option(
+      "--site_url,--site-url", auth_opts.site_url,
+      "Resolve a SharePoint site URL (https://tenant.sharepoint.com/sites/...) "
+      "directly to site_id and document library drives");
+  sub_authorize->add_option(
+      "--select_drive,--select-drive", auth_opts.select_drive_index,
+      "1-based drive index to select non-interactively with --list_drives");
+  sub_authorize->add_option("--ca_file,--ca-file", auth_opts.ca_file,
+                            "Custom TLS CA bundle file");
+  sub_authorize->add_flag("--no_tls_verify,--no-tls-verify", auth_no_tls_verify,
+                          "Disable TLS certificate verification (testing)");
+  sub_authorize->add_option("--timeout", auth_opts.timeout_sec,
+                            "Timeout in seconds waiting for user login");
+  sub_authorize->add_flag("--allow_no_refresh_token,--allow-no-refresh-token",
+                          auth_opts.allow_no_refresh_token,
+                          "Allow token responses without refresh_token");
+
+  std::string link_config_path;
+  std::string link_remote_path;
+  std::string link_scope_opt;
+  std::string link_type_opt;
+  std::string link_password_opt;
+  CLI::App *sub_link = app.add_subcommand(
+      "link",
+      "Create a public share link for a file or folder on Google Drive or "
+      "OneDrive.");
+  sub_link
+      ->add_option("-c,--config", link_config_path,
+                   "Path to cloud_drive_config JSON file")
+      ->required()
+      ->check(CLI::ExistingFile);
+  sub_link
+      ->add_option("REMOTE_PATH", link_remote_path,
+                   "Path inside the cloud drive mount (e.g. /dir/file.txt)")
+      ->required();
+  sub_link->add_option("--scope", link_scope_opt,
+                       "OneDrive link scope: anonymous, organization, users");
+  sub_link->add_option("--type", link_type_opt,
+                       "OneDrive link type: view, edit, embed");
+  sub_link->add_option("--password", link_password_opt,
+                       "Optional OneDrive link password");
+
   app.add_flag("-v,--version", show_version, "Show version");
 
   if (is_fstab_args(argc, argv)) {
@@ -1209,6 +1384,17 @@ int main(int argc, char *argv[]) {
 
     gflags::ParseCommandLineFlags(&fuse_argc, &fuse_args, true);
     trim_mount_options();
+    if (FLAGS_cloud_drive_config.empty() &&
+        (FLAGS_oss_endpoint.empty() || FLAGS_oss_bucket.empty())) {
+      fprintf(stderr,
+              "ERROR: --oss_endpoint and --oss_bucket must not be empty "
+              "(unless --cloud_drive_config is specified)\n");
+      return -1;
+    }
+    if (!FLAGS_cloud_drive_config.empty() && !FLAGS_ro &&
+        FLAGS_temp_dir.empty()) {
+      FLAGS_temp_dir = "/tmp/ossfs2_staging_" + std::to_string(getuid());
+    }
     // Normalize prefix: strip one leading and one trailing slash.
     {
       std::string_view pfx = FLAGS_oss_bucket_prefix;
@@ -1336,6 +1522,7 @@ int main(int argc, char *argv[]) {
     }
 
     g_use_default_permissions = resolve_default_permissions(
+        FLAGS_cloud_drive_config.empty() &&
         OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint));
     if (g_use_default_permissions) {
       fuse_opt_add_arg(&args, "-odefault_permissions");
@@ -1344,8 +1531,10 @@ int main(int argc, char *argv[]) {
     // fuse_opt_add_arg internally copies the string, so local std::string is
     // safe.
     std::string fsname_opt =
-        "-ofsname=" + build_fsname(FLAGS_oss_bucket, FLAGS_oss_endpoint,
-                                   FLAGS_oss_bucket_prefix);
+        !FLAGS_cloud_drive_config.empty()
+            ? "-ofsname=clouddrive:" + FLAGS_cloud_drive_config
+            : "-ofsname=" + build_fsname(FLAGS_oss_bucket, FLAGS_oss_endpoint,
+                                         FLAGS_oss_bucket_prefix);
     fuse_opt_add_arg(&args, fsname_opt.c_str());
 
     int pipefd[2];
@@ -1395,6 +1584,102 @@ int main(int argc, char *argv[]) {
       fprintf(stderr, "ERROR:  unknown task type.\n");
       return -1;
     }
+  } else if (sub_authorize->parsed()) {
+    if (auth_opts.client_id.empty() && !auth_pos_cid.empty()) {
+      auth_opts.client_id = auth_pos_cid;
+    }
+    if (auth_opts.client_secret.empty() && !auth_pos_csec.empty()) {
+      auth_opts.client_secret = auth_pos_csec;
+    }
+    if (auth_device_code) {
+      auth_opts.flow = OssFileSystem::clouddrive::AuthorizeFlow::kDeviceCode;
+    } else if (auth_manual) {
+      auth_opts.flow = OssFileSystem::clouddrive::AuthorizeFlow::kManual;
+    }
+    if (auth_disable_site) {
+      auth_opts.disable_site_permission = true;
+      auth_opts.disable_site_permission_set = true;
+    }
+    if (auth_no_tls_verify) {
+      auth_opts.tls_verify = false;
+    }
+    if (!auth_format_str.empty()) {
+      if (auth_format_str == "rclone") {
+        auth_opts.format =
+            OssFileSystem::clouddrive::AuthorizeOutputFormat::kRclone;
+      } else if (auth_format_str == "ossfs2") {
+        auth_opts.format =
+            OssFileSystem::clouddrive::AuthorizeOutputFormat::kOssfs2;
+      } else if (auth_format_str == "both") {
+        auth_opts.format =
+            OssFileSystem::clouddrive::AuthorizeOutputFormat::kBoth;
+      } else {
+        fprintf(stderr,
+                "ERROR: invalid --format \"%s\" (expected both, rclone, or "
+                "ossfs2)\n",
+                auth_format_str.c_str());
+        return -1;
+      }
+    }
+    log_output_level = ALOG_ERROR;
+    if (auth_opts.ca_file.empty() && !SSLProbe::setup_ssl_env()) {
+      LOG_WARN("Failed to probe system SSL CA bundle");
+    }
+    photon::block_all_signal();
+    photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+    DEFER(photon::fini());
+    photon::sync_signal(SIGINT, [](int) { _exit(130); });
+    photon::sync_signal(SIGTERM, [](int) { _exit(143); });
+    return OssFileSystem::clouddrive::run_authorize_command(auth_opts) == 0 ? 0
+                                                                            : 1;
+  } else if (sub_link->parsed()) {
+    log_output_level = ALOG_ERROR;
+    OssFileSystem::clouddrive::CloudDriveConfig cfg;
+    std::string err;
+    if (OssFileSystem::clouddrive::load_cloud_drive_config(link_config_path,
+                                                           &cfg, &err) < 0) {
+      fprintf(stderr, "ERROR: %s\n", err.c_str());
+      return 1;
+    }
+    if (!link_scope_opt.empty()) cfg.link_scope = link_scope_opt;
+    if (!link_type_opt.empty()) cfg.link_type = link_type_opt;
+    if (!link_password_opt.empty()) cfg.link_password = link_password_opt;
+    if (cfg.finalize(&err) < 0) {
+      fprintf(stderr, "ERROR: %s\n", err.c_str());
+      return 1;
+    }
+    cfg.fast_list = false;
+    cfg.change_poll_interval_sec = 0;
+    cfg.async_writeback = false;
+    cfg.read_cache = false;
+    cfg.persist_meta_cache = false;
+    cfg.journal_dir.clear();
+    if (cfg.ca_file.empty() && !SSLProbe::setup_ssl_env()) {
+      LOG_WARN("Failed to probe system SSL CA bundle");
+    }
+    photon::block_all_signal();
+    photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+    DEFER(photon::fini());
+    photon::sync_signal(SIGINT, [](int) { _exit(130); });
+    photon::sync_signal(SIGTERM, [](int) { _exit(143); });
+    auto shared = OssFileSystem::clouddrive::make_cloud_drive_shared(
+        cfg, link_config_path);
+    OssFileSystem::ObjStoreOptions opts;
+    opts.cloud_drive_shared = shared;
+    std::unique_ptr<OssFileSystem::IObjStore> raw_store(
+        OssFileSystem::clouddrive::new_cloud_drive_store(opts));
+    auto *cd_store =
+        static_cast<OssFileSystem::clouddrive::CloudDriveStore *>(
+            raw_store.get());
+    std::string url;
+    int lr = cd_store->create_public_link(link_remote_path, &url);
+    if (lr < 0) {
+      fprintf(stderr, "ERROR: create_public_link failed for %s: %s (%d)\n",
+              link_remote_path.c_str(), strerror(-lr), lr);
+      return 1;
+    }
+    printf("%s\n", url.c_str());
+    return 0;
   } else {
     printf("%s", app.help().c_str());
     return -1;

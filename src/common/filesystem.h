@@ -225,5 +225,19 @@ class IFileSystemFuseLL {
     return -ENOSYS;
   }
 
+  virtual ssize_t copy_file_range(uint64_t nodeid_in, off_t off_in, void *fh_in,
+                                  uint64_t nodeid_out, off_t off_out,
+                                  void *fh_out, size_t len, int flags) {
+    (void)nodeid_in;
+    (void)off_in;
+    (void)fh_in;
+    (void)nodeid_out;
+    (void)off_out;
+    (void)fh_out;
+    (void)len;
+    (void)flags;
+    return -EOPNOTSUPP;
+  }
+
   struct fuse_session *fuse_se_ = nullptr;
 };

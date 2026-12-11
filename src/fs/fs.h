@@ -279,6 +279,9 @@ class OssFs : public IFileSystemFuseLL {
                size_t size) override;
   int listxattr(uint64_t nodeid, char *list, size_t size) override;
   int removexattr(uint64_t nodeid, const char *name) override;
+  ssize_t copy_file_range(uint64_t nodeid_in, off_t off_in, void *fh_in,
+                          uint64_t nodeid_out, off_t off_out, void *fh_out,
+                          size_t len, int flags) override;
 
   int get_one_list_results(std::string_view full_path,
                            std::vector<ObjDirent> &results,
@@ -294,6 +297,10 @@ class OssFs : public IFileSystemFuseLL {
 
   bool is_hdfs_mode() const {
     return get_backend_type() == IObjStore::StorageBackend::kHDFS;
+  }
+
+  bool is_cloud_drive_mode() const {
+    return get_backend_type() == IObjStore::StorageBackend::kCloudDrive;
   }
 
   bool bypass_executor() const {
@@ -429,8 +436,12 @@ class OssFs : public IFileSystemFuseLL {
   // readdir related
   void construct_inodes_if_needed(DirInode *parent_inode, OssDirHandle *dh);
   // Mark local file children of a dir stale after a from-start listing
-  // confirmed the remote dir is empty; caller holds the parent's write lock.
-  void mark_ghost_children_stale(DirInode *parent_inode);
+  // reaches EOF. When present_names is null, the listing is assumed empty;
+  // otherwise any child absent from present_names is marked stale. Caller holds
+  // the parent's write lock.
+  void mark_ghost_children_stale(
+      DirInode *parent_inode,
+      const std::unordered_set<std::string> *present_names = nullptr);
 
   int remember_inode_if_needed_with_fill(
       DirInode *parent_inode, const char *name, off_t offset, OssDirHandle *dh,
@@ -450,7 +461,8 @@ class OssFs : public IFileSystemFuseLL {
                         int (*filler)(void *ctx, uint64_t nodeid,
                                       const char *name,
                                       const struct stat *stbuf, off_t off),
-                        void *filler_ctx);
+                        void *filler_ctx,
+                        std::unordered_set<std::string> *filled_names = nullptr);
   int readdir_fill(DirInode *parent_inode, OssDirHandle *odh,
                    int (*filler)(void *ctx, uint64_t nodeid, const char *name,
                                  const struct stat *stbuf, off_t off),
@@ -590,6 +602,7 @@ class OssFs : public IFileSystemFuseLL {
   int for_each_evictable_inodes(uint64_t threshold,
                                 std::function<int(const DentryView &)> cb);
   int reverse_invalidate_kernel_entry(const DentryView &dentry);
+  void invalidate_cloud_drive_paths(const std::vector<std::string> &paths);
 
   int force_refresh_creds(uint64_t observed_gen);
   void register_creds_refresh_handler();

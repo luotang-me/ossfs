@@ -176,15 +176,9 @@ DEFINE_validator(seq_read_detect_count, &validate_seq_read_detect_count);
 // ==================== Oss Bucket Options ====================
 DEFINE_OPTION(oss_endpoint, string, "", "OSS endpoint", kOssBucketOptions,
               false, false, kModeAll);
-static bool validate_nonempty_string(const char *flagname,
-                                     const std::string &value) {
-  return !value.empty();
-}
-DEFINE_validator(oss_endpoint, &validate_nonempty_string);
 
 DEFINE_OPTION(oss_bucket, string, "", "OSS bucket name", kOssBucketOptions,
               false, false, kModeAll);
-DEFINE_validator(oss_bucket, &validate_nonempty_string);
 
 DEFINE_OPTION(oss_bucket_prefix, string, "", "OSS bucket prefix path",
               kOssBucketOptions, false, false, kModeAll);
@@ -254,6 +248,11 @@ DEFINE_OPTION(credential_refresh_backoff, bool, false,
               "refresh fails, and honor the Retry-After header on 429/503 "
               "responses",
               kOssCredentialsOptions, false, false, kModeOss);
+
+DEFINE_OPTION(
+    cloud_drive_config, string, "",
+    "Path to cloud drive JSON config (OneDrive / Google Drive / Baidu Netdisk)",
+    kOssCredentialsOptions, false, false, kModeAll);
 
 // ==================== Caching options ====================
 DEFINE_OPTION(attr_timeout, uint64, 60, "Attribute cache timeout in seconds",

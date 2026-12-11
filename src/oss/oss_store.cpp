@@ -270,7 +270,8 @@ ssize_t OssStore::put_object(std::string_view path, const struct iovec *iov,
 ssize_t OssStore::put_object_from_fd(std::string_view path, int fd,
                                      off_t offset, size_t count,
                                      uint64_t *expected_crc64,
-                                     std::string *etag) {
+                                     std::string *etag,
+                                     const std::string * /*expected_etag*/) {
   auto time_before_req = std::chrono::steady_clock::now();
   FdWriterCtx ctx{fd, offset, count, expected_crc64};
   BodyWriter writer{&ctx, &fd_body_writer_cb};

@@ -223,7 +223,7 @@ class BlockCacheStore : public ICacheStore {
 
   // Try to allocate blocks for range [offset, offset + count) and
   // lock it if successful.
-  int try_lock_blocks(uint64_t offset, uint64_t count, IOVector &blocks);
+  int try_lock_blocks(uint64_t offset, uint64_t count, iovector &blocks);
 
   // Unlock the block. If evict is true, the block will be evicted.
   // Evict flag is used for the case that writing block data failed

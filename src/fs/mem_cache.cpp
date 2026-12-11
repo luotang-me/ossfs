@@ -527,7 +527,7 @@ void BlockCacheStore::rollback_locked_block_range(uint64_t start_block_id,
 }
 
 int BlockCacheStore::try_lock_blocks(uint64_t offset, uint64_t count,
-                                     IOVector &blocks) {
+                                     iovector &blocks) {
   BlockInfo *block_info = nullptr;
   size_t written = 0;
   uint64_t block_id = offset / block_size_;

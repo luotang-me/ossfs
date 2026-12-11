@@ -36,10 +36,16 @@ class Ossfs2DiskCacheTest;
 
 namespace OssFileSystem {
 
+// Supports up to 128 blocks per range refill (e.g. up to 128 MiB at 1 MiB
+// block_size for CloudDrive adaptive prefetch) while staying compatible with
+// photon::iovector APIs. OSS/HDFS requests remain capped at
+// kMaxPrefetchSizePerRequest (16 MiB).
+using PrefetchIOVector = IOVectorEntity<136, 4>;
+
 struct RangeBuffer {
   off_t offset;
   size_t count;
-  IOVector buffer;
+  PrefetchIOVector buffer;
   // Store token captured at acquire time to reject stale write cache.
   std::string token;
 };

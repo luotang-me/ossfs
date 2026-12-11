@@ -59,6 +59,24 @@ static ssize_t read_chunks_randwrite(OssFs *fs, FileInode *inode, char *buf,
 
   auto *ctx = inode->rw_ctx;
   RELEASE_ASSERT(ctx);
+  if (ctx->stream_eligible) {
+    if (ctx->stream_ctx != nullptr) {
+      // Streaming upload already flushed earlier chunks directly to remote;
+      // cannot read back uncommitted stream until flush/close completes.
+      return -EBUSY;
+    }
+    uint64_t pos_u = static_cast<uint64_t>(offset);
+    size_t from_buf = 0;
+    if (pos_u < ctx->stream_buf.size()) {
+      from_buf = std::min<size_t>(
+          count, static_cast<size_t>(ctx->stream_buf.size() - pos_u));
+      memcpy(buf, ctx->stream_buf.data() + pos_u, from_buf);
+    }
+    if (from_buf < count) {
+      memset(buf + from_buf, 0, count - from_buf);
+    }
+    return static_cast<ssize_t>(count);
+  }
   const uint64_t chunk_size = ctx->chunks.chunk_size();
   uint64_t pos = static_cast<uint64_t>(offset);
   const uint64_t end = pos + count;

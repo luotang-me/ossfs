@@ -309,7 +309,9 @@ std::string get_metrics_string(size_t interval_sec) {
     ss << s << std::setw(15) << std::left << (std::to_string(v) + " " + unit);
   };
   for (const auto &[k, v] : metrics) {
-    auto &ss = k.substr(0, 3) == "oss" ? backend_ss : frontend_ss;
+    auto &ss =
+        (k.substr(0, 3) == "oss" || k.substr(0, 3) == "cd_") ? backend_ss
+                                                              : frontend_ss;
     ss << std::setw(35) << std::left << k;
     print_kv(ss, "lat: ", v.avglat);
     print_kv(ss, "qps: ", v.qps);

@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace OssFileSystem {
@@ -46,6 +47,12 @@ class EnableFilePrefetching {
   struct PrefetchContext {
     EnableFilePrefetching *prefetcher;
     std::vector<uint32_t> chunk_indices;
+  };
+
+  struct RangePrefetchContext {
+    EnableFilePrefetching *prefetcher;
+    off_t offset;
+    size_t size;
   };
 
   EnableFilePrefetching(OssFs *fs);
@@ -85,11 +92,14 @@ class EnableFilePrefetching {
   // Returns the number of chunks currently being downloaded.
   size_t in_flight_count() {
     SCOPED_LOCK(in_flight_lock_);
-    return in_flight_chunks_.size();
+    return in_flight_chunks_.size() + in_flight_small_offsets_.size() +
+           in_flight_ranges_.size();
   }
 
   static void *prefetch_tsk(void *args);
   static void *do_prefetch_tsk(void *args);
+  static void *do_range_prefetch_tsk(void *args);
+  static void *do_adaptive_prefetch_tsk(void *args);
 
   OssFs *fs_ = nullptr;
 
@@ -107,9 +117,19 @@ class EnableFilePrefetching {
   off_t next_prefetch_off_ = 0;
   size_t next_prefetch_size_ = 0;
 
-  // Tracks chunk indices currently being downloaded.
+  // Adaptive doubling prefetch chunk sizing (when enabled by backend).
+  bool adaptive_enabled_ = false;
+  size_t adaptive_initial_chunk_size_ = 0;
+  size_t adaptive_max_chunk_size_ = 0;
+  size_t adaptive_cur_chunk_size_ = 0;
+  size_t adaptive_last_chunk_size_ = 0;
+  off_t last_reset_prefetch_off_ = -1;
+
+  // Tracks chunk indices / byte ranges currently being downloaded.
   photon::spinlock in_flight_lock_;
   std::unordered_set<uint32_t> in_flight_chunks_;
+  std::unordered_set<off_t> in_flight_small_offsets_;
+  std::vector<std::pair<off_t, size_t>> in_flight_ranges_;
   uint32_t last_reset_prefetch_chunk_idx_ = 0;
 };
 

@@ -48,6 +48,10 @@ struct fuse_lowlevel_ops *get_fuse_ll_oper();
 // backends that support xattr/locks (HDFS).
 void enable_fuse_ll_xattr_and_lock();
 
+// Enables read-only cloud drive metadata xattrs (getxattr/listxattr) and
+// server-side copy_file_range for the cloud drive backend.
+void enable_fuse_ll_cloud_drive_ops();
+
 int fuse_session_loop_mt_with_photon(struct fuse_session *se, int threads,
                                      void *pre_init(void *) = nullptr,
                                      void *cleanup(void *) = nullptr,

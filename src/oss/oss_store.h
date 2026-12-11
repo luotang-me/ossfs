@@ -80,7 +80,9 @@ class OssStore : public IObjStore {
 
   ssize_t put_object_from_fd(std::string_view path, int fd, off_t offset,
                              size_t count, uint64_t *expected_crc64 = nullptr,
-                             std::string *etag = nullptr) override;
+                             std::string *etag = nullptr,
+                             const std::string *expected_etag = nullptr)
+      override;
 
   ssize_t append_object(std::string_view path, const struct iovec *iov,
                         int iovcnt, off_t position,

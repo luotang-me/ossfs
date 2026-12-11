@@ -144,6 +144,7 @@ DECLARE_string(ram_role);
 DECLARE_string(credential_process);
 DECLARE_uint64(credential_refresh_interval);
 DECLARE_bool(credential_refresh_backoff);
+DECLARE_string(cloud_drive_config);
 
 // ==================== Caching options ====================
 DECLARE_uint64(attr_timeout);
