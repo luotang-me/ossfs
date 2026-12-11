@@ -43,9 +43,13 @@ struct CloudDriveShared {
   std::shared_ptr<DownloadUrlCache> download_urls;
   std::shared_ptr<UploadJournal> journal;
   std::shared_ptr<TpsPacer> pacer;
+  std::shared_ptr<HttpConcurrencyLimiter> concurrency_limiter;
   std::shared_ptr<SharedEndpointResolver> shared_resolver;
   std::shared_ptr<SparseReadCache> read_cache;
   std::shared_ptr<CloudProviderShared> provider_shared;
+  std::atomic<bool> fast_list_running{false};
+  std::mutex swr_mu;
+  std::unordered_set<std::string> swr_refreshing;
 
   // Incremental remote change polling state (single-flight across vCPUs;
   // change_mu is never held across network I/O).
@@ -322,6 +326,12 @@ class CloudDriveStore : public IObjStore {
   void maybe_trigger_read_ahead(const DriveItem &item,
                                 const std::string &rc_key, uint64_t req_offset,
                                 uint64_t req_len);
+  int fill_read_cache_for_range(const DriveItem &item, const std::string &norm,
+                                const std::string &rc_key, uint64_t offset,
+                                uint64_t count, bool *need_retry_enoent,
+                                bool *fallback_direct);
+  void maybe_record_discovered_md5(const std::string &norm,
+                                   const DriveItem &item);
 
   std::shared_ptr<CloudDriveShared> shared_;
   std::unique_ptr<ICloudDriveApi> api_;

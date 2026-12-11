@@ -83,29 +83,6 @@ std::string resolve_relative_mount_path(std::string_view base_dir,
   return out;
 }
 
-void copy_buf_to_iov(const char *src, size_t len, const struct iovec *iov,
-                     int iovcnt) {
-  size_t copied = 0;
-  for (int i = 0; i < iovcnt && copied < len; i++) {
-    size_t take = std::min<size_t>(iov[i].iov_len, len - copied);
-    if (take > 0) {
-      memcpy(iov[i].iov_base, src + copied, take);
-      copied += take;
-    }
-  }
-}
-
-int pwrite_all_slice(int fd, const char *src, size_t len, off_t off) {
-  size_t done = 0;
-  while (done < len) {
-    ssize_t w = ::pwrite(fd, src + done, len - done, off + done);
-    if (w < 0 && errno == EINTR) continue;
-    if (w <= 0) return w < 0 ? -errno : -EIO;
-    done += static_cast<size_t>(w);
-  }
-  return 0;
-}
-
 void fill_stat_from_item(const DriveItem &item, struct stat *buf) {
   if (!buf) return;
   if (item.is_dir) {
@@ -430,6 +407,10 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
   // global throttle cooldown works across all vCPUs even when tps_limit == 0.
   shared->pacer =
       std::make_shared<TpsPacer>(config.tps_limit, config.tps_burst);
+  if (config.max_http_inflight > 0 || config.max_host_inflight > 0) {
+    shared->concurrency_limiter = std::make_shared<HttpConcurrencyLimiter>(
+        config.max_http_inflight, config.max_host_inflight);
+  }
   std::string jdir = derive_journal_dir(config, base_temp_dir);
   if (!jdir.empty()) {
     auto journal = std::make_shared<UploadJournal>(
@@ -526,6 +507,9 @@ CloudDriveStore::CloudDriveStore(std::shared_ptr<CloudDriveShared> shared,
   if (shared_ && shared_->pacer && api_) {
     api_->set_pacer(shared_->pacer);
   }
+  if (shared_ && shared_->concurrency_limiter && api_) {
+    api_->set_concurrency_limiter(shared_->concurrency_limiter);
+  }
 }
 
 CloudDriveStore::~CloudDriveStore() {
@@ -592,19 +576,21 @@ void CloudDriveStore::maybe_trigger_read_ahead(const DriveItem &item,
     });
     if (shutting_down_.load(std::memory_order_acquire)) return;
     const uint64_t span_len = span_end - span_start;
-    std::vector<char> buf(static_cast<size_t>(span_len));
-    struct iovec biov {
-      buf.data(), buf.size()
-    };
-    IovecSink bsink(&biov, 1);
-    ssize_t got = api_->download(item, span_start, span_len, &bsink);
-    if (got == static_cast<ssize_t>(span_len) &&
-        !shutting_down_.load(std::memory_order_acquire)) {
-      shared_->read_cache->write_aligned_blocks(
-          rc_key, item.effective_id(), item.size, span_start, buf.data(),
-          buf.size());
-      DECLARE_METRIC_VALUE(cd_read_cache_readahead, Metric::kInternalMetrics, 0,
-                           span_len, 1);
+    SparseReadCache::DirectWriteHandle dwh;
+    if (shared_->read_cache->begin_direct_write(
+            rc_key, item.effective_id(), item.size, span_start, span_len,
+            &dwh) == 0) {
+      FdSink fsink(dwh.fd, static_cast<off_t>(span_start), span_len);
+      ssize_t got = api_->download(item, span_start, span_len, &fsink);
+      if (got == static_cast<ssize_t>(span_len) &&
+          !shutting_down_.load(std::memory_order_acquire)) {
+        shared_->read_cache->commit_direct_write(&dwh,
+                                                 static_cast<uint64_t>(got));
+        DECLARE_METRIC_VALUE(cd_read_cache_readahead, Metric::kInternalMetrics,
+                             0, span_len, 1);
+      } else {
+        shared_->read_cache->abort_direct_write(&dwh);
+      }
     }
   };
 
@@ -614,6 +600,226 @@ void CloudDriveStore::maybe_trigger_read_ahead(const DriveItem &item,
   } else {
     run_prefetch();
   }
+}
+
+void CloudDriveStore::maybe_record_discovered_md5(const std::string &norm,
+                                                  const DriveItem &item) {
+  if (!item.local_content_md5.empty() || item.is_dir) return;
+  std::string md5;
+  if (api_->lookup_discovered_md5(item, &md5) && !md5.empty()) {
+    DriveItem updated = item;
+    updated.local_content_md5 = std::move(md5);
+    shared_->id_cache->put(norm, updated);
+  }
+}
+
+int CloudDriveStore::fill_read_cache_for_range(const DriveItem &item,
+                                               const std::string &norm,
+                                               const std::string &rc_key,
+                                               uint64_t offset, uint64_t count,
+                                               bool *need_retry_enoent,
+                                               bool *fallback_direct) {
+  *need_retry_enoent = false;
+  *fallback_direct = false;
+  const uint64_t bs = shared_->read_cache->block_size();
+  const uint64_t first_blk = offset / bs;
+  const uint64_t last_blk = (offset + count - 1) / bs;
+
+  // Out-of-order sequential read wait: if the immediately preceding block is
+  // currently in flight, briefly wait up to read_wait_ms for sequentiality.
+  if (shared_->config.read_wait_ms > 0 && first_blk > 0 &&
+      shared_->read_cache->is_block_inflight(rc_key, first_blk - 1)) {
+    shared_->read_cache->wait_for_blocks(rc_key, first_blk - 1, first_blk - 1,
+                                         shared_->config.read_wait_ms);
+  }
+
+  // Unified single-flight wait: if another reader or background read-ahead is
+  // already fetching any block in [first_blk, last_blk], wait for it first.
+  shared_->read_cache->wait_for_blocks(rc_key, first_blk, last_blk, 5000);
+
+  auto missing =
+      shared_->read_cache->find_missing_ranges(rc_key, item.size, offset, count);
+  if (missing.empty()) return 0;
+
+  const uint64_t cap = std::min<uint64_t>(
+      kMaxReadCacheFillBytes,
+      shared_->read_cache->max_bytes() > 0 ? shared_->read_cache->max_bytes()
+                                           : kMaxReadCacheFillBytes);
+  uint64_t total_missing = 0;
+  for (const auto &[goff, glen] : missing) total_missing += glen;
+  if (total_missing == 0 || total_missing > cap) {
+    *fallback_direct = true;
+    return 0;
+  }
+
+  auto fetch_span_direct = [&](uint64_t span_off, uint64_t span_len) -> int {
+    const uint64_t sb = span_off / bs;
+    const uint64_t eb = (span_off + span_len - 1) / bs;
+    std::vector<uint64_t> claimed;
+    for (uint64_t b = sb; b <= eb; b++) {
+      if (shared_->read_cache->try_begin_prefetch(rc_key, item.size, b)) {
+        claimed.push_back(b);
+      }
+    }
+    DEFER({
+      for (uint64_t b : claimed) {
+        shared_->read_cache->end_prefetch(rc_key, b);
+      }
+    });
+    if (claimed.empty()) {
+      // Another worker claimed all blocks in this span right after our check.
+      shared_->read_cache->wait_for_blocks(rc_key, sb, eb, 5000);
+      return 0;
+    }
+
+    SparseReadCache::DirectWriteHandle dwh;
+    int br = shared_->read_cache->begin_direct_write(
+        rc_key, item.effective_id(), item.size, span_off, span_len, &dwh);
+    if (br < 0) {
+      *fallback_direct = true;
+      return 0;
+    }
+    FdSink fsink(dwh.fd, static_cast<off_t>(span_off), span_len);
+    ssize_t got = api_->download(item, span_off, span_len, &fsink);
+    if (got == -ENOENT) {
+      shared_->read_cache->abort_direct_write(&dwh);
+      *need_retry_enoent = true;
+      return -ENOENT;
+    }
+    if (got < 0) {
+      shared_->read_cache->abort_direct_write(&dwh);
+      return static_cast<int>(got);
+    }
+    if (got == static_cast<ssize_t>(span_len)) {
+      int cr = shared_->read_cache->commit_direct_write(
+          &dwh, static_cast<uint64_t>(got));
+      if (cr < 0) {
+        *fallback_direct = true;
+      }
+      return 0;
+    }
+    shared_->read_cache->abort_direct_write(&dwh);
+    if (!item.export_mime.empty() && got >= 0 &&
+        got < static_cast<ssize_t>(span_len)) {
+      // Exported Google Docs size shrank dynamically -> fall back to direct read.
+      *fallback_direct = true;
+      return 0;
+    }
+    if (got == 0) {
+      *fallback_direct = true;
+      return 0;
+    }
+    LOG_ERROR("unexpected cache-fill range size for `, off `, expected `, got `",
+              norm, span_off, span_len, got);
+    return -EINVAL;
+  };
+
+  // Parallel multi-stream chunked download into SparseReadCache when configured
+  // and multiple blocks are missing.
+  const size_t dl_streams =
+      std::clamp<size_t>(shared_->config.read_cache_download_streams, 1, 8);
+  std::vector<std::pair<uint64_t, uint64_t>> tasks;
+  if (dl_streams > 1 && photon::CURRENT != nullptr && item.export_mime.empty()) {
+    for (const auto &[goff, glen] : missing) {
+      uint64_t cur = goff;
+      uint64_t end = goff + glen;
+      while (cur < end) {
+        uint64_t step = std::min<uint64_t>(bs, end - cur);
+        tasks.emplace_back(cur, step);
+        cur += step;
+      }
+    }
+  } else {
+    tasks = std::move(missing);
+  }
+
+  if (tasks.size() <= 1 || dl_streams <= 1 || photon::CURRENT == nullptr) {
+    for (const auto &[toff, tlen] : tasks) {
+      int fr = fetch_span_direct(toff, tlen);
+      if (fr < 0 || *fallback_direct || *need_retry_enoent) return fr;
+    }
+    return 0;
+  }
+
+  const size_t workers = std::min<size_t>(dl_streams, tasks.size());
+  size_t next_idx = 0;
+  int first_err = 0;
+  bool any_enoent = false;
+  bool any_fallback = false;
+  photon::mutex task_mu;
+  photon::semaphore done(0);
+  for (size_t w = 0; w < workers; w++) {
+    photon::thread_create11([&]() {
+      DEFER(done.signal(1));
+      while (true) {
+        size_t idx = 0;
+        {
+          SCOPED_LOCK(task_mu);
+          if (first_err < 0 || any_enoent || any_fallback ||
+              next_idx >= tasks.size()) {
+            break;
+          }
+          idx = next_idx++;
+        }
+        bool local_enoent = false;
+        bool local_fallback = false;
+        // Use local copies of output flags inside worker.
+        const uint64_t toff = tasks[idx].first;
+        const uint64_t tlen = tasks[idx].second;
+        const uint64_t sb = toff / bs;
+        const uint64_t eb = (toff + tlen - 1) / bs;
+        std::vector<uint64_t> claimed;
+        for (uint64_t b = sb; b <= eb; b++) {
+          if (shared_->read_cache->try_begin_prefetch(rc_key, item.size, b)) {
+            claimed.push_back(b);
+          }
+        }
+        DEFER({
+          for (uint64_t b : claimed) {
+            shared_->read_cache->end_prefetch(rc_key, b);
+          }
+        });
+        int fr = 0;
+        if (claimed.empty()) {
+          shared_->read_cache->wait_for_blocks(rc_key, sb, eb, 5000);
+        } else {
+          SparseReadCache::DirectWriteHandle dwh;
+          int br = shared_->read_cache->begin_direct_write(
+              rc_key, item.effective_id(), item.size, toff, tlen, &dwh);
+          if (br < 0) {
+            local_fallback = true;
+          } else {
+            FdSink fsink(dwh.fd, static_cast<off_t>(toff), tlen);
+            ssize_t got = api_->download(item, toff, tlen, &fsink);
+            if (got == -ENOENT) {
+              shared_->read_cache->abort_direct_write(&dwh);
+              local_enoent = true;
+              fr = -ENOENT;
+            } else if (got < 0) {
+              shared_->read_cache->abort_direct_write(&dwh);
+              fr = static_cast<int>(got);
+            } else if (got == static_cast<ssize_t>(tlen)) {
+              if (shared_->read_cache->commit_direct_write(
+                      &dwh, static_cast<uint64_t>(got)) < 0) {
+                local_fallback = true;
+              }
+            } else {
+              shared_->read_cache->abort_direct_write(&dwh);
+              local_fallback = true;
+            }
+          }
+        }
+        SCOPED_LOCK(task_mu);
+        if (local_enoent) any_enoent = true;
+        if (local_fallback) any_fallback = true;
+        if (fr < 0 && first_err == 0) first_err = fr;
+      }
+    });
+  }
+  done.wait(workers);
+  *need_retry_enoent = any_enoent;
+  *fallback_direct = any_fallback;
+  return first_err;
 }
 
 int CloudDriveStore::list_all_children_disambiguated(
@@ -1158,6 +1364,25 @@ int CloudDriveStore::resolve_path(const std::string &norm_path, DriveItem *out,
     start_idx = 0;
   }
 
+  // Single-RTT multi-segment cold path lookup (e.g. OneDrive
+  // GET /items/{base.id}:/{rel_path}:) when >= 2 unresolved segments remain.
+  if (names.size() >= start_idx + 2 && cur.is_dir) {
+    std::string rel;
+    for (size_t k = start_idx; k < names.size(); k++) {
+      rel += '/';
+      rel.append(names[k]);
+    }
+    DriveItem direct_item;
+    int dr = api_->resolve_path_direct(cur, rel, &direct_item);
+    if (dr == 0) {
+      shared_->id_cache->put(norm_path, direct_item);
+      *out = std::move(direct_item);
+      return 0;
+    }
+    // On -ENOENT or -ENOTSUP, fall back to segment-by-segment resolution so
+    // cross-drive remoteItem subtrees and single-segment mocks still resolve.
+  }
+
   // Guard against cyclic Google Drive directory shortcuts and runaway shortcut
   // chains (returning -ELOOP when traversing through a cycle or > 8 hops).
   std::unordered_set<std::string> visited_dir_ids;
@@ -1239,13 +1464,38 @@ int CloudDriveStore::check_bucket(bool /*allow_auto_create*/) {
     if (shared_->config.fast_list) {
       std::vector<DriveItem> existing_root;
       if (!shared_->id_cache->list_complete_dir("/", &existing_root)) {
-        std::string delta_tok;
-        int fr =
-            api_->fast_list_tree(root, shared_->id_cache.get(), &delta_tok);
-        if (fr == 0 && !delta_tok.empty()) {
-          std::lock_guard<std::mutex> lk(shared_->change_mu);
-          if (shared_->change_token.empty()) {
-            shared_->change_token = std::move(delta_tok);
+        auto run_fast_list = [this, root]() {
+          DEFER({
+            shared_->fast_list_running.store(false, std::memory_order_release);
+            active_readaheads_.fetch_sub(1, std::memory_order_release);
+          });
+          if (shutting_down_.load(std::memory_order_acquire)) return;
+          std::string delta_tok;
+          int fr =
+              api_->fast_list_tree(root, shared_->id_cache.get(), &delta_tok);
+          if (fr == 0 && !delta_tok.empty()) {
+            std::lock_guard<std::mutex> lk(shared_->change_mu);
+            if (shared_->change_token.empty()) {
+              shared_->change_token = std::move(delta_tok);
+            }
+          }
+        };
+        if (shared_->config.async_fast_list && photon::CURRENT != nullptr) {
+          bool expected = false;
+          if (shared_->fast_list_running.compare_exchange_strong(
+                  expected, true, std::memory_order_acq_rel)) {
+            active_readaheads_.fetch_add(1, std::memory_order_acq_rel);
+            photon::thread_create11(std::move(run_fast_list));
+          }
+        } else {
+          std::string delta_tok;
+          int fr =
+              api_->fast_list_tree(root, shared_->id_cache.get(), &delta_tok);
+          if (fr == 0 && !delta_tok.empty()) {
+            std::lock_guard<std::mutex> lk(shared_->change_mu);
+            if (shared_->change_token.empty()) {
+              shared_->change_token = std::move(delta_tok);
+            }
           }
         }
       }
@@ -1353,32 +1603,86 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
     }
   };
 
+  auto emit_cached_dir = [&](std::vector<DriveItem> &cached) {
+    results.reserve(results.size() + cached.size());
+    for (auto &it : cached) {
+      if (!it.is_dir && it.size == 0 && !it.shortcut_target_id.empty()) {
+        std::string tpath;
+        DriveItem target;
+        if (shared_->id_cache->find_path_by_id(it.shortcut_target_id, &tpath) &&
+            shared_->id_cache->get(tpath, &target) && target.size > 0) {
+          it.size = target.size;
+          it.version = target.version;
+          shared_->id_cache->put(join_path(norm, it.name), it);
+        } else if (api_->resolve_item_size(&it) == 0 && it.size > 0) {
+          shared_->id_cache->put(join_path(norm, it.name), it);
+        }
+      }
+      results.emplace_back(it.name, it.is_dir ? 0 : it.size, it.mtime,
+                           it.is_dir ? DT_DIR : DT_REG,
+                           CompactEtag(it.version));
+    }
+    overlay_pending();
+    if (context) context->clear();
+  };
+
   if ((!context || context->empty()) &&
       (shared_->config.change_poll_interval_sec > 0 ||
-       shared_->config.persist_meta_cache || shared_->config.fast_list)) {
+       shared_->config.persist_meta_cache || shared_->config.fast_list ||
+       shared_->config.stale_while_revalidate)) {
     std::vector<DriveItem> cached;
-    if (shared_->id_cache->list_complete_dir(norm, &cached)) {
-      results.reserve(results.size() + cached.size());
-      for (auto &it : cached) {
-        if (!it.is_dir && it.size == 0 && !it.shortcut_target_id.empty()) {
-          std::string tpath;
-          DriveItem target;
-          if (shared_->id_cache->find_path_by_id(it.shortcut_target_id,
-                                                 &tpath) &&
-              shared_->id_cache->get(tpath, &target) && target.size > 0) {
-            it.size = target.size;
-            it.version = target.version;
-            shared_->id_cache->put(join_path(norm, it.name), it);
-          } else if (api_->resolve_item_size(&it) == 0 && it.size > 0) {
-            shared_->id_cache->put(join_path(norm, it.name), it);
-          }
+    if (shared_->config.stale_while_revalidate) {
+      bool is_stale = false;
+      if (shared_->id_cache->list_complete_dir_stale(norm, &cached,
+                                                     &is_stale)) {
+        bool should_refresh = false;
+        if (is_stale && !shutting_down_.load(std::memory_order_acquire) &&
+            photon::CURRENT != nullptr) {
+          std::lock_guard<std::mutex> lk(shared_->swr_mu);
+          should_refresh = shared_->swr_refreshing.insert(norm).second;
         }
-        results.emplace_back(it.name, it.is_dir ? 0 : it.size, it.mtime,
-                             it.is_dir ? DT_DIR : DT_REG,
-                             CompactEtag(it.version));
+        if (should_refresh) {
+          active_readaheads_.fetch_add(1, std::memory_order_acq_rel);
+          photon::thread_create11([this, norm, dir]() {
+            DEFER({
+              {
+                std::lock_guard<std::mutex> lk(shared_->swr_mu);
+                shared_->swr_refreshing.erase(norm);
+              }
+              active_readaheads_.fetch_sub(1, std::memory_order_release);
+            });
+            if (shutting_down_.load(std::memory_order_acquire)) return;
+            if (!dir.remote_drive_id.empty() || !dir.resource_key.empty()) {
+              api_->register_item_context(dir);
+            }
+            if (provider_allows_duplicate_names(api_->provider())) {
+              std::vector<DriveItem> fresh;
+              list_all_children_disambiguated(norm, dir.effective_id(), &fresh);
+            } else {
+              std::string pt;
+              std::vector<DriveItem> all_valid;
+              bool incomplete = false;
+              do {
+                std::vector<DriveItem> page;
+                int rr = api_->list_children(dir.id, &page, &pt, 0);
+                if (rr < 0) return;
+                if (api_->last_list_incomplete()) incomplete = true;
+                for (auto &it : page) {
+                  if (!is_valid_posix_name(it.name)) continue;
+                  all_valid.push_back(std::move(it));
+                }
+              } while (!pt.empty());
+              if (!incomplete) {
+                shared_->id_cache->sync_dir_children(norm, all_valid);
+              }
+            }
+          });
+        }
+        emit_cached_dir(cached);
+        return 0;
       }
-      overlay_pending();
-      if (context) context->clear();
+    } else if (shared_->id_cache->list_complete_dir(norm, &cached)) {
+      emit_cached_dir(cached);
       return 0;
     }
   }
@@ -1491,6 +1795,18 @@ int CloudDriveStore::is_dir_empty(std::string_view path, bool &is_empty) {
   if (r < 0) return r;
   if (!dir.is_dir) return -ENOTDIR;
 
+  if (shared_->journal && !shared_->journal->list_active_under_dir(norm).empty()) {
+    is_empty = false;
+    return 0;
+  }
+  {
+    std::vector<DriveItem> cached;
+    if (shared_->id_cache->list_complete_dir(norm, &cached)) {
+      is_empty = cached.empty();
+      return 0;
+    }
+  }
+
   if (!dir.remote_drive_id.empty() || !dir.resource_key.empty()) {
     api_->register_item_context(dir);
   }
@@ -1551,7 +1867,6 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
 
     const bool use_read_cache =
         shared_->read_cache && !item.version.empty() && item.size > 0 &&
-        item.export_mime.empty() &&
         static_cast<uint64_t>(offset) < item.size &&
         count <= item.size - static_cast<uint64_t>(offset);
     std::string rc_key;
@@ -1592,44 +1907,27 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
     }
 
     if (use_read_cache) {
-      uint64_t bs = shared_->read_cache->block_size();
-      uint64_t fetch_start = (static_cast<uint64_t>(offset) / bs) * bs;
-      uint64_t req_end = static_cast<uint64_t>(offset) + count;
-      uint64_t fetch_end =
-          std::min<uint64_t>(item.size, ((req_end + bs - 1) / bs) * bs);
-      uint64_t fetch_len = fetch_end - fetch_start;
-      uint64_t cap = std::min<uint64_t>(
-          kMaxReadCacheFillBytes,
-          shared_->read_cache->max_bytes() > 0
-              ? shared_->read_cache->max_bytes()
-              : kMaxReadCacheFillBytes);
-      if (fetch_len > 0 && fetch_len <= cap) {
-        std::vector<char> block_buf(static_cast<size_t>(fetch_len));
-        struct iovec biov {
-          block_buf.data(), block_buf.size()
-        };
-        IovecSink bsink(&biov, 1);
-        ssize_t got = api_->download(item, fetch_start, fetch_len, &bsink);
-        if (got == -ENOENT && pass == 0) {
-          shared_->id_cache->erase(norm);
-          continue;
-        }
-        if (got < 0) return got;
-        if (got == static_cast<ssize_t>(fetch_len)) {
-          shared_->read_cache->write_aligned_blocks(
-              rc_key, item.effective_id(), item.size, fetch_start,
-              block_buf.data(), block_buf.size());
-          copy_buf_to_iov(block_buf.data() + (offset - fetch_start), count, iov,
-                          iovcnt);
+      bool need_retry_enoent = false;
+      bool fallback_direct = false;
+      int fr = fill_read_cache_for_range(
+          item, norm, rc_key, static_cast<uint64_t>(offset), count,
+          &need_retry_enoent, &fallback_direct);
+      if (need_retry_enoent && pass == 0) {
+        shared_->id_cache->erase(norm);
+        continue;
+      }
+      if (fr < 0) return fr;
+      if (!fallback_direct) {
+        maybe_record_discovered_md5(norm, item);
+        ssize_t hit = shared_->read_cache->read_to_iov(
+            rc_key, item.size, static_cast<uint64_t>(offset), iov, iovcnt,
+            /*count_hit=*/false);
+        if (hit >= 0) {
           maybe_trigger_read_ahead(item, rc_key, static_cast<uint64_t>(offset),
                                    count);
           if (response_etag) *response_etag = item.version;
-          return static_cast<ssize_t>(count);
+          return hit;
         }
-        if (got == 0) return 0;
-        LOG_ERROR("unexpected cache-fill range size for `, off `, expected `, got `",
-                  norm, fetch_start, fetch_len, got);
-        return -EINVAL;
       }
     }
 
@@ -1652,6 +1950,7 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
                 offset, count, got);
       return -EINVAL;
     }
+    maybe_record_discovered_md5(norm, item);
     if (response_etag) *response_etag = item.version;
     return got;
   }
@@ -1694,7 +1993,6 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
 
     const bool use_read_cache =
         shared_->read_cache && !item.version.empty() && item.size > 0 &&
-        item.export_mime.empty() &&
         static_cast<uint64_t>(obj_offset) < item.size &&
         count <= item.size - static_cast<uint64_t>(obj_offset);
     std::string rc_key;
@@ -1735,45 +2033,26 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
     }
 
     if (use_read_cache) {
-      uint64_t bs = shared_->read_cache->block_size();
-      uint64_t fetch_start = (static_cast<uint64_t>(obj_offset) / bs) * bs;
-      uint64_t req_end = static_cast<uint64_t>(obj_offset) + count;
-      uint64_t fetch_end =
-          std::min<uint64_t>(item.size, ((req_end + bs - 1) / bs) * bs);
-      uint64_t fetch_len = fetch_end - fetch_start;
-      uint64_t cap = std::min<uint64_t>(
-          kMaxReadCacheFillBytes,
-          shared_->read_cache->max_bytes() > 0
-              ? shared_->read_cache->max_bytes()
-              : kMaxReadCacheFillBytes);
-      if (fetch_len > 0 && fetch_len <= cap) {
-        std::vector<char> block_buf(static_cast<size_t>(fetch_len));
-        struct iovec biov {
-          block_buf.data(), block_buf.size()
-        };
-        IovecSink bsink(&biov, 1);
-        ssize_t got = api_->download(item, fetch_start, fetch_len, &bsink);
-        if (got == -ENOENT && pass == 0) {
-          shared_->id_cache->erase(norm);
-          continue;
-        }
-        if (got < 0) return got;
-        if (got == static_cast<ssize_t>(fetch_len)) {
-          shared_->read_cache->write_aligned_blocks(
-              rc_key, item.effective_id(), item.size, fetch_start,
-              block_buf.data(), block_buf.size());
-          int wr = pwrite_all_slice(
-              fd, block_buf.data() + (obj_offset - fetch_start), count,
-              fd_offset);
-          if (wr < 0) return wr;
+      bool need_retry_enoent = false;
+      bool fallback_direct = false;
+      int fr = fill_read_cache_for_range(
+          item, norm, rc_key, static_cast<uint64_t>(obj_offset), count,
+          &need_retry_enoent, &fallback_direct);
+      if (need_retry_enoent && pass == 0) {
+        shared_->id_cache->erase(norm);
+        continue;
+      }
+      if (fr < 0) return fr;
+      if (!fallback_direct) {
+        maybe_record_discovered_md5(norm, item);
+        ssize_t hit = shared_->read_cache->read_to_fd(
+            rc_key, item.size, fd, fd_offset, static_cast<uint64_t>(obj_offset),
+            count, /*count_hit=*/false);
+        if (hit >= 0) {
           maybe_trigger_read_ahead(item, rc_key,
                                    static_cast<uint64_t>(obj_offset), count);
-          return static_cast<ssize_t>(count);
+          return hit;
         }
-        if (got == 0) return 0;
-        LOG_ERROR("unexpected cache-fill range size to fd for `, off `, expected `, got `",
-                  norm, fetch_start, fetch_len, got);
-        return -EINVAL;
       }
     }
 
@@ -1796,6 +2075,7 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
                 norm, obj_offset, count, got);
       return -EINVAL;
     }
+    maybe_record_discovered_md5(norm, item);
     return got;
   }
   return -ENOENT;
@@ -1900,8 +2180,11 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
   if (shared_->config.async_writeback && shared_->journal) {
     uint64_t limit = shared_->config.async_writeback_max_pending_bytes;
     if (limit > 0) {
-      for (int waited_ms = 0;
-           waited_ms < 5000 && shared_->journal->pending_bytes() >= limit;
+      uint64_t wait_limit = shared_->config.write_wait_ms > 0
+                                ? shared_->config.write_wait_ms
+                                : 5000;
+      for (uint64_t waited_ms = 0;
+           waited_ms < wait_limit && shared_->journal->pending_bytes() >= limit;
            waited_ms += 20) {
         shared_->start_async_workers_if_needed();
         shared_->notify_async_workers();
@@ -2680,6 +2963,63 @@ int CloudDriveStore::rename_object(std::string_view src_path,
   if (plr < 0) return plr;
 
   if (shared_->journal) {
+    // Zero-RTT local re-key fast path for editor atomic saves
+    // (write `.tmp` -> rename `.tmp` -> `target`) before upload starts.
+    UploadJournalEntry src_pending;
+    if (shared_->journal->find_active_for_path(src_norm, &src_pending) &&
+        src_pending.state == JournalState::kRetryPending &&
+        src_pending.target_id.empty() && src_pending.session_url.empty() &&
+        !shared_->journal->has_in_flight_for_path(src_norm)) {
+      std::string_view dp_sv, dn_sv;
+      split_path(dst_norm, &dp_sv, &dn_sv);
+      if (!is_valid_posix_name(dn_sv)) return -EINVAL;
+      DriveItem dp_item;
+      int dpr = resolve_path(std::string(dp_sv), &dp_item);
+      if (dpr < 0) return dpr;
+      if (!dp_item.is_dir) return -ENOTDIR;
+
+      bool dst_in_flight = false;
+      shared_->journal->discard_pending_for_path(dst_norm, nullptr,
+                                                 &dst_in_flight);
+      if (dst_in_flight) {
+        shared_->journal->cancel_in_flight_for_path(dst_norm);
+        wait_or_drain_path(dst_norm);
+      }
+
+      std::string dst_target_id;
+      DriveItem dst_existing;
+      int der = resolve_path(dst_norm, &dst_existing);
+      if (der == 0) {
+        if (dst_existing.is_dir) return -EISDIR;
+        if (!dst_existing.export_mime.empty()) return -EROFS;
+        dst_target_id = dst_existing.id;
+      } else if (der != -ENOENT) {
+        return der;
+      }
+
+      UploadJournalEntry rekeyed;
+      if (shared_->journal->rekey_queued_new_entry(
+              src_norm, dst_norm, dp_item.effective_id(), std::string(dn_sv),
+              dst_target_id, "", &rekeyed)) {
+        if (shared_->read_cache && !dst_target_id.empty()) {
+          shared_->read_cache->invalidate_item(dst_target_id);
+        }
+        shared_->id_cache->erase(src_norm);
+        shared_->id_cache->put_negative(src_norm);
+        DriveItem synth;
+        synth.id = dst_target_id;
+        synth.name = std::string(dn_sv);
+        synth.parent_id = dp_item.effective_id();
+        synth.is_dir = false;
+        synth.size = rekeyed.file_size;
+        synth.mtime.tv_sec = rekeyed.updated_at;
+        synth.version =
+            UploadJournal::synthetic_etag_for_sha(rekeyed.content_sha256);
+        shared_->id_cache->put(dst_norm, synth);
+        return 0;
+      }
+    }
+
     wait_or_drain_path(src_norm);
     bool dst_in_flight = false;
     shared_->journal->discard_pending_for_path(dst_norm, nullptr,
@@ -3642,6 +3982,9 @@ int CloudDriveStore::flush_background_work(bool for_unmount) {
         recover_pending_uploads(nullptr);
       }
     }
+    if (shared_->read_cache) {
+      shared_->read_cache->flush_dirty_meta();
+    }
     shared_->save_meta_cache_if_dirty(true);
   } else {
     if (shared_->config.async_writeback && shared_->journal &&
@@ -3649,9 +3992,12 @@ int CloudDriveStore::flush_background_work(bool for_unmount) {
       shared_->start_async_workers_if_needed();
       shared_->notify_async_workers();
     }
-    if (shared_->read_cache && shared_->config.read_cache_max_age_sec > 0) {
-      shared_->read_cache->evict_expired(
-          shared_->config.read_cache_max_age_sec);
+    if (shared_->read_cache) {
+      shared_->read_cache->flush_dirty_meta();
+      if (shared_->config.read_cache_max_age_sec > 0) {
+        shared_->read_cache->evict_expired(
+            shared_->config.read_cache_max_age_sec);
+      }
     }
     report_journal_backlog_metrics(shared_->journal.get());
     shared_->save_meta_cache_if_dirty(false);

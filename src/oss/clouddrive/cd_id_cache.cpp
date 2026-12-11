@@ -376,7 +376,11 @@ void IdPathCache::sync_dir_children(const std::string &dir_path,
   }
 
   for (const auto &item : children) {
-    put_locked(join_path(dir_path, item.name), item, now);
+    std::string child_path = join_path(dir_path, item.name);
+    put_locked(child_path, item, now);
+    if (item.is_dir && item.is_empty_dir && file_ttl_us_ > 0) {
+      complete_dirs_[child_path] = now + file_ttl_us_;
+    }
   }
   if (file_ttl_us_ > 0) {
     if (complete_dirs_.size() >= max_entries_ &&
@@ -462,6 +466,45 @@ bool IdPathCache::list_complete_dir(const std::string &dir_path,
     }
     result.push_back(it->second.item);
   }
+  *out = std::move(result);
+  return true;
+}
+
+bool IdPathCache::list_complete_dir_stale(const std::string &dir_path,
+                                          std::vector<DriveItem> *out,
+                                          bool *is_stale_out,
+                                          uint64_t stale_grace_us) {
+  if (is_stale_out) *is_stale_out = false;
+  if (file_ttl_us_ == 0) return false;
+  uint64_t now = now_us();
+  std::lock_guard<std::mutex> l(mu_);
+  auto cit = complete_dirs_.find(dir_path);
+  if (cit == complete_dirs_.end()) return false;
+  bool stale = (cit->second <= now);
+  if (stale && (now - cit->second) > stale_grace_us) {
+    complete_dirs_.erase(cit);
+    return false;
+  }
+
+  std::string prefix = (dir_path == "/") ? "/" : (dir_path + "/");
+  std::vector<DriveItem> result;
+  for (auto it = map_.lower_bound(prefix);
+       it != map_.end() &&
+       it->first.compare(0, prefix.size(), prefix) == 0;
+       ++it) {
+    if (it->first.size() == prefix.size()) continue;
+    if (it->first.find('/', prefix.size()) != std::string::npos) continue;
+    if (it->second.is_negative) continue;
+    if (it->second.expire_at_us <= now) {
+      if ((now - it->second.expire_at_us) > stale_grace_us) {
+        complete_dirs_.erase(cit);
+        return false;
+      }
+      stale = true;
+    }
+    result.push_back(it->second.item);
+  }
+  if (is_stale_out) *is_stale_out = stale;
   *out = std::move(result);
   return true;
 }

@@ -101,8 +101,11 @@ class TpsPacer {
  public:
   explicit TpsPacer(uint64_t rate_per_sec, uint64_t burst = 0);
 
-  // Acquires a pacing token. Returns false if cancelled before acquiring.
-  bool acquire(const CancelTokenPtr &cancel = nullptr);
+  // Acquires a pacing token. When is_background is true, yields to waiting
+  // foreground operations so read-ahead/sync never starves foreground FUSE I/O.
+  // Returns false if cancelled before acquiring.
+  bool acquire(const CancelTokenPtr &cancel = nullptr,
+               bool is_background = false);
   // Broadcasts a process-wide throttle cooldown (e.g. HTTP 429/503/509 or
   // Retry-After) across all vCPUs/coroutines even when rate_per_sec == 0.
   void notify_throttle(uint64_t cooldown_us);
@@ -125,6 +128,69 @@ class TpsPacer {
   uint64_t last_us_ = 0;
   std::atomic<uint64_t> cooldown_until_us_{0};
   std::atomic<uint64_t> cooldown_events_{0};
+  std::atomic<uint32_t> fg_waiters_{0};
+};
+
+// Process-wide global + per-host in-flight HTTP concurrency limiter.
+// Uses Photon-cooperative sleeps so saturated slots never block a vCPU thread.
+class HttpConcurrencyLimiter {
+ public:
+  HttpConcurrencyLimiter(uint64_t max_global, uint64_t max_per_host)
+      : max_global_(max_global), max_per_host_(max_per_host) {}
+
+  class Guard {
+   public:
+    Guard() = default;
+    Guard(HttpConcurrencyLimiter *lim, std::string host)
+        : lim_(lim), host_(std::move(host)) {}
+    ~Guard() {
+      release();
+    }
+    Guard(const Guard &) = delete;
+    Guard &operator=(const Guard &) = delete;
+    Guard(Guard &&o) noexcept : lim_(o.lim_), host_(std::move(o.host_)) {
+      o.lim_ = nullptr;
+    }
+    Guard &operator=(Guard &&o) noexcept {
+      if (this != &o) {
+        release();
+        lim_ = o.lim_;
+        host_ = std::move(o.host_);
+        o.lim_ = nullptr;
+      }
+      return *this;
+    }
+    void release() {
+      if (lim_) {
+        lim_->release(host_);
+        lim_ = nullptr;
+      }
+    }
+
+   private:
+    HttpConcurrencyLimiter *lim_ = nullptr;
+    std::string host_;
+  };
+
+  bool acquire(const std::string &host, const CancelTokenPtr &cancel,
+               Guard *guard_out);
+  void release(const std::string &host);
+
+  uint64_t in_flight_global() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return cur_global_;
+  }
+  uint64_t peak_global() const {
+    return peak_global_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  const uint64_t max_global_;
+  const uint64_t max_per_host_;
+  std::mutex mu_;
+  uint64_t cur_global_ = 0;
+  std::unordered_map<std::string, uint64_t> cur_per_host_;
+  std::atomic<uint64_t> peak_global_{0};
 };
 
 // A single remote change event returned by provider delta / changes APIs
@@ -231,6 +297,36 @@ class ICloudDriveApi {
   // Optional client-side TPS pacer attached by CloudDriveStore.
   virtual void set_pacer(std::shared_ptr<TpsPacer> pacer) {
     (void)pacer;
+  }
+
+  // Optional global/per-host HTTP concurrency limiter attached by CloudDriveStore.
+  virtual void set_concurrency_limiter(
+      std::shared_ptr<HttpConcurrencyLimiter> limiter) {
+    (void)limiter;
+  }
+
+  // Optional single-RTT multi-segment path resolution relative to base folder
+  // (e.g. OneDrive GET /items/{base.id}:/{rel_path}:). Returns -ENOTSUP when
+  // unavailable so caller falls back to segment-by-segment resolution.
+  virtual int resolve_path_direct(const DriveItem &base,
+                                  std::string_view rel_path, DriveItem *out) {
+    (void)base;
+    (void)rel_path;
+    (void)out;
+    return -ENOTSUP;
+  }
+
+  // Optional batch mtime update (OneDrive /$batch up to 20 items).
+  virtual int set_mtime_batch(
+      const std::vector<std::pair<DriveItem, struct timespec>> &updates,
+      std::vector<DriveItem> *out);
+
+  // Returns any passively discovered full-file MD5 (e.g. Baidu CDN Content-MD5).
+  virtual bool lookup_discovered_md5(const DriveItem &item,
+                                     std::string *md5_out) const {
+    (void)item;
+    (void)md5_out;
+    return false;
   }
 
   // Optional per-item routing context hook (used by OneDrive cross-drive
@@ -444,6 +540,11 @@ class CloudApiBase : public ICloudDriveApi {
     pacer_ = std::move(pacer);
   }
 
+  void set_concurrency_limiter(
+      std::shared_ptr<HttpConcurrencyLimiter> limiter) override {
+    concurrency_limiter_ = std::move(limiter);
+  }
+
   HttpTransportStats transport_stats() const override {
     return transport_ ? transport_->transport_stats() : HttpTransportStats{};
   }
@@ -496,19 +597,23 @@ class CloudApiBase : public ICloudDriveApi {
   std::shared_ptr<OAuthTokenManager> tokens_;
   std::unique_ptr<IHttpTransport> transport_;
   std::shared_ptr<TpsPacer> pacer_;
+  std::shared_ptr<HttpConcurrencyLimiter> concurrency_limiter_;
   RetryPolicy retry_;
 };
 
 // Process-wide provider auxiliary caches shared across per-vCPU API instances
 // (never holds any mutex across network I/O).
 struct CloudProviderShared {
-  // OneDrive: bounded remoteItem drive_id map + recent mkdir grace state.
+  // OneDrive: bounded remoteItem drive_id map + recent mkdir grace state +
+  // optional Socket.IO notification subscription cache.
   std::mutex od_mu;
   std::unordered_map<std::string, std::string> od_remote_drives;
   std::string od_last_created_folder_id;
   uint64_t od_last_created_folder_us = 0;
   std::string od_drive_type;  // "personal", "business", "documentLibrary"
   std::atomic<size_t> od_root_prefix_utf16{0};
+  std::string od_socketio_url;
+  uint64_t od_socketio_expire_us = 0;
 
   // Google Drive: shared resource_keys, TTL-bounded shortcut target probe
   // cache, and process-wide export_cache.
@@ -526,12 +631,18 @@ struct CloudProviderShared {
   std::unordered_map<std::string, ShortcutProbe> gd_shortcut_ok;
   std::unordered_map<std::string, ExportCacheEntry> gd_export_cache;
 
-  // Baidu Netdisk: process-wide uinfo/VIP tier probe cache with retry TTL.
+  // Baidu Netdisk: process-wide uinfo/VIP tier probe cache with retry TTL +
+  // passive full-file MD5 discovery cache from CDN response headers.
+  struct DiscoveredMd5 {
+    std::string version;
+    std::string md5;
+  };
   std::mutex bd_mu;
   bool bd_vip_probing = false;
   int64_t bd_vip_type = -1;
   uint64_t bd_detected_slice_size = 0;
   uint64_t bd_vip_expire_at_us = 0;
+  std::unordered_map<std::string, DiscoveredMd5> bd_discovered_md5;
 };
 
 std::unique_ptr<ICloudDriveApi> new_google_drive_api(

@@ -6778,8 +6778,17 @@ TEST(CloudDriveConfigTest, P2EnterpriseRegionsServiceAccountAndChunkCeilings) {
     od.client_id = "cid";
     od.refresh_token = "rt";
     od.upload_chunk_size = 128ULL * 1024 * 1024;
+    od.upload_cutoff = 100ULL * 1024 * 1024;
     ASSERT_EQ(od.finalize(&err), 0) << err;
-    EXPECT_EQ(od.upload_chunk_size, 60ULL * 1024 * 1024);
+    // Aligned down to 320 KiB multiple: floor(128 MiB / 320 KiB) * 320 KiB.
+    EXPECT_EQ(od.upload_chunk_size, 409ULL * 320 * 1024);
+    EXPECT_EQ(od.upload_cutoff, 100ULL * 1024 * 1024);
+
+    od.upload_chunk_size = 300ULL * 1024 * 1024;
+    od.upload_cutoff = 300ULL * 1024 * 1024;
+    ASSERT_EQ(od.finalize(&err), 0) << err;
+    EXPECT_EQ(od.upload_chunk_size, 250ULL * 1024 * 1024);
+    EXPECT_EQ(od.upload_cutoff, 250ULL * 1024 * 1024);
 
     // shared_with_me & trashed_only are mutually exclusive.
     gd.shared_with_me = true;
@@ -10409,7 +10418,7 @@ TEST(CloudDriveApiTest, StreamingUploadProtocolAcrossAllThreeClouds) {
                                           256 * 1024, &h),
               0);
     EXPECT_EQ(precreate_size, "0");
-    EXPECT_EQ(precreate_slots, 2048u);
+    EXPECT_EQ(precreate_slots, 256u);
 
     std::string p0(256 * 1024, 'X');
     std::string p1(256 * 1024, 'Y');
@@ -14538,6 +14547,643 @@ TEST(CloudDriveApiTest,
     EXPECT_EQ(superfile_calls, 0);  // 0-byte skipped superfile2!
     EXPECT_TRUE(saw_empty_md5_create);
     EXPECT_EQ(out.size, 0u);
+  }
+}
+
+TEST(CloudDriveStoreTest,
+     P1BaiduDynamicCdnTtlShowEmptyZeroRttDiscoveredMd5AndLeanSlots) {
+  // 1. Dynamic &expires= CDN TTL, showempty=1 -> 0-RTT is_dir_empty(),
+  //    passive Content-MD5 discovery, and lean baidu_stream_precreate_slots.
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kBaidu;
+  cfg.client_id = "ak";
+  cfg.client_secret = "sk";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = ::time(nullptr) + 3600;
+  cfg.root_folder_id = "/";
+  cfg.list_chunk = 500;
+  cfg.baidu_prefetch_streams = 2;
+  cfg.baidu_stream_precreate_slots = 16;
+  cfg.upload_chunk_size = 4ULL * 1024 * 1024;
+  cfg.upload_chunk_size_explicit = true;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = make_cloud_drive_shared(cfg);
+
+  int list_calls = 0;
+  int empty_dir_list_calls = 0;
+  bool saw_showempty_and_limit = false;
+  size_t precreate_md5_count = 0;
+  const int64_t future_exp = static_cast<int64_t>(::time(nullptr)) + 1800;
+  const std::string cdn_url =
+      "https://cdn.baidu.test/file?expires=" + std::to_string(future_exp);
+
+  auto transport = std::make_unique<FakeHttpTransport>(
+      [&](const FakeHttpTransport::RecordedRequest &req,
+          HttpResponse &resp) -> int {
+        if (req.url.find("method=list") != std::string::npos) {
+          list_calls++;
+          if (req.url.find("dir=%2Fempty_sub") != std::string::npos) {
+            empty_dir_list_calls++;
+          }
+          if (req.url.find("showempty=1") != std::string::npos &&
+              req.url.find("limit=500") != std::string::npos) {
+            saw_showempty_and_limit = true;
+          }
+          resp.status = 200;
+          resp.body =
+              R"({"errno":0,"list":[)"
+              R"({"fs_id":11,"path":"/empty_sub","server_filename":"empty_sub","isdir":1,"dir_empty":1,"size":0,"server_mtime":1700000001},)"
+              R"({"fs_id":12,"path":"/data.bin","server_filename":"data.bin","isdir":0,"size":11,"server_mtime":1700000002,"md5":"obfuscated_multi"})"
+              R"(]})";
+          return 0;
+        }
+        if (req.url.find("method=filemetas") != std::string::npos) {
+          resp.status = 200;
+          resp.body =
+              R"({"errno":0,"list":[{"fs_id":12,"dlink":"https://d.pcs.baidu.com/dl/12"}]})";
+          return 0;
+        }
+        if (req.url.find("https://d.pcs.baidu.com/dl/12") != std::string::npos) {
+          resp.status = 302;
+          resp.headers.push_back({"Location", cdn_url});
+          return 0;
+        }
+        if (req.url.find("https://cdn.baidu.test/file") != std::string::npos) {
+          resp.status = 206;
+          resp.headers.push_back(
+              {"X-Bs-Meta-Md5", "5eb63bbbe01eeed093cb22bb8f5acdc3"});
+          resp.body = "hello world";
+          return 0;
+        }
+        if (req.url.find("method=precreate") != std::string::npos) {
+          // Count placeholder MD5 slots inside block_list.
+          size_t pos = 0;
+          while ((pos = req.body.find("5910a591dd8fc18c32a8f3df4fdc1761",
+                                      pos)) != std::string::npos) {
+            precreate_md5_count++;
+            pos += 32;
+          }
+          resp.status = 200;
+          resp.body = R"({"errno":0,"return_type":1,"uploadid":"lean-uid"})";
+          return 0;
+        }
+        if (req.url.find("method=locateupload") != std::string::npos) {
+          resp.status = 200;
+          resp.body = R"({"servers":[{"server":"https://d.pcs.baidu.com"}]})";
+          return 0;
+        }
+        resp.status = 404;
+        return 0;
+      });
+
+  auto api = new_baidu_drive_api(cfg, shared->tokens, std::move(transport),
+                                 shared->download_urls, shared->provider_shared);
+  auto *raw_api = api.get();
+  CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+  ASSERT_EQ(store.check_bucket(false), 0);
+
+  ObjectList ents;
+  ASSERT_EQ(store.list_dir("/", ents, nullptr), 0);
+  EXPECT_TRUE(saw_showempty_and_limit);
+  // check_bucket() does 1 root probe + list_dir("/") does 1 listing.
+  EXPECT_EQ(list_calls, 2);
+
+  // /empty_sub had dir_empty=1 so is_dir_empty() must take 0 remote RTTs!
+  bool empty = false;
+  ASSERT_EQ(store.is_dir_empty("/empty_sub", empty), 0);
+  EXPECT_TRUE(empty);
+  EXPECT_EQ(empty_dir_list_calls, 0);
+
+  // Download triggers dynamic &expires= CDN caching and passive MD5 discovery.
+  char buf[16] = {};
+  struct iovec iov {
+    buf, 11
+  };
+  ASSERT_EQ(store.get_object_range("/data.bin", &iov, 1, 0), 11);
+  EXPECT_EQ(std::string(buf, 11), "hello world");
+
+  DriveItem cached;
+  ASSERT_TRUE(shared->id_cache->get("/data.bin", &cached));
+  EXPECT_EQ(cached.local_content_md5, "5eb63bbbe01eeed093cb22bb8f5acdc3");
+
+  // Unknown-size streaming upload uses lean baidu_stream_precreate_slots=16.
+  std::unique_ptr<StreamingUploadHandle> sh;
+  ASSERT_EQ(raw_api->begin_streaming_upload("/", "stream.bin", nullptr, 0,
+                                            4ULL * 1024 * 1024, &sh),
+            0);
+  EXPECT_EQ(precreate_md5_count, 16u);
+  sh->abort();
+}
+
+TEST(CloudDriveStoreTest,
+     P1GoogleDriveBatchShortcutsCombinedDocsFindDeltaFieldsFastListAndZeroByte) {
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "sec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = ::time(nullptr) + 3600;
+  cfg.export_google_docs = true;
+  cfg.expose_shortcuts = true;
+  cfg.export_formats = "document:docx";
+  cfg.fast_list = true;
+  cfg.change_poll_interval_sec = 60;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = make_cloud_drive_shared(cfg);
+
+  int batch_calls = 0;
+  int find_doc_calls = 0;
+  int media_download_calls = 0;
+  bool saw_restrict_my_drive = false;
+  bool saw_start_page_before_list = false;
+  bool got_start_page_token = false;
+
+  auto transport = std::make_unique<FakeHttpTransport>(
+      [&](const FakeHttpTransport::RecordedRequest &req,
+          HttpResponse &resp) -> int {
+        if (req.url.find("/changes/startPageToken") != std::string::npos) {
+          got_start_page_token = true;
+          resp.status = 200;
+          resp.body = R"({"startPageToken":"tok-before-bfs"})";
+          return 0;
+        }
+        if (req.url.find("/drive/v3/changes?") != std::string::npos) {
+          saw_restrict_my_drive =
+              req.url.find("restrictToMyDrive=true") != std::string::npos;
+          resp.status = 200;
+          resp.body = R"({"newStartPageToken":"tok-next","changes":[]})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kPost &&
+            req.url.find("/batch/drive/v3") != std::string::npos) {
+          batch_calls++;
+          resp.status = 200;
+          resp.headers.push_back(
+              {"Content-Type", "multipart/mixed; boundary=batch_resp"});
+          resp.body =
+              "--batch_resp\r\n"
+              "Content-Type: application/http\r\n"
+              "Content-ID: <response-sc0>\r\n\r\n"
+              "HTTP/1.1 200 OK\r\n"
+              "Content-Type: application/json\r\n\r\n"
+              R"({"id":"t1","name":"t1.bin","mimeType":"application/octet-stream","size":"123","version":"v1","md5Checksum":"0123456789abcdef0123456789abcdef"})"
+              "\r\n--batch_resp\r\n"
+              "Content-Type: application/http\r\n"
+              "Content-ID: <response-sc1>\r\n\r\n"
+              "HTTP/1.1 200 OK\r\n"
+              "Content-Type: application/json\r\n\r\n"
+              R"({"id":"t2","name":"t2.bin","mimeType":"application/octet-stream","size":"456","version":"v2","md5Checksum":"fedcba9876543210fedcba9876543210"})"
+              "\r\n--batch_resp--\r\n";
+          return 0;
+        }
+        if (req.url.find("alt=media") != std::string::npos) {
+          media_download_calls++;
+          resp.status = 200;
+          return 0;
+        }
+        if (req.url.find("/drive/v3/files/root?") != std::string::npos) {
+          resp.status = 200;
+          resp.body =
+              R"({"id":"root","name":"My Drive","mimeType":"application/vnd.google-apps.folder","version":"1"})";
+          return 0;
+        }
+        if (req.url.find("/drive/v3/files?") != std::string::npos) {
+          if (req.url.find("Report.docx") != std::string::npos &&
+              req.url.find("Report") != std::string::npos) {
+            find_doc_calls++;
+            // Must be combined in a single query with " or "!
+            EXPECT_NE(url_decode(req.url).find(" or "), std::string::npos);
+            resp.status = 200;
+            resp.body =
+                R"({"files":[{"id":"doc1","name":"Report","mimeType":"application/vnd.google-apps.document","version":"7"}]})";
+            return 0;
+          }
+          if (got_start_page_token) saw_start_page_before_list = true;
+          resp.status = 200;
+          resp.body =
+              R"({"files":[)"
+              R"({"id":"sc1","name":"link1","mimeType":"application/vnd.google-apps.shortcut","parents":["root"],"shortcutDetails":{"targetId":"t1","targetMimeType":"application/octet-stream"}},)"
+              R"({"id":"sc2","name":"link2","mimeType":"application/vnd.google-apps.shortcut","parents":["root"],"shortcutDetails":{"targetId":"t2","targetMimeType":"application/octet-stream"}},)"
+              R"({"id":"z1","name":"zero.bin","mimeType":"application/octet-stream","parents":["root"],"size":"0","version":"1"})"
+              R"(]})";
+          return 0;
+        }
+        resp.status = 404;
+        return 0;
+      });
+
+  auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport),
+                                  shared->provider_shared);
+  auto *raw_api = api.get();
+
+  // 1. Streaming chunk size allows up to 256 MiB.
+  EXPECT_EQ(raw_api->streaming_chunk_size(256ULL * 1024 * 1024),
+            256ULL * 1024 * 1024);
+
+  // 2. fast_list_tree captures startPageToken BEFORE BFS and batch-hydrates
+  //    both shortcuts in a single /batch/drive/v3 call.
+  DriveItem root_item;
+  ASSERT_EQ(raw_api->get_root(&root_item), 0);
+  shared->id_cache->put("/", root_item);
+  std::string change_tok;
+  ASSERT_EQ(raw_api->fast_list_tree(root_item, shared->id_cache.get(),
+                                    &change_tok),
+            0);
+  EXPECT_TRUE(saw_start_page_before_list);
+  EXPECT_EQ(change_tok, "tok-before-bfs");
+  EXPECT_EQ(batch_calls, 1);
+
+  DriveItem l1, l2;
+  ASSERT_TRUE(shared->id_cache->get("/link1", &l1));
+  ASSERT_TRUE(shared->id_cache->get("/link2", &l2));
+  EXPECT_EQ(l1.size, 123u);
+  EXPECT_EQ(l2.size, 456u);
+
+  // 3. Single-RTT combined find_children for exported Google Doc.
+  std::vector<DriveItem> matches;
+  ASSERT_EQ(raw_api->find_children("root", "Report.docx", &matches), 0);
+  EXPECT_EQ(find_doc_calls, 1);
+  ASSERT_EQ(matches.size(), 1u);
+  EXPECT_EQ(matches[0].name, "Report.docx");
+
+  // 4. changes.list includes restrictToMyDrive=true for My Drive.
+  ChangeFeedResult feed;
+  ASSERT_EQ(raw_api->poll_changes("tok-before-bfs", &feed), 0);
+  EXPECT_TRUE(saw_restrict_my_drive);
+
+  // 5. 0-byte download short-circuits with 0 HTTP requests.
+  DriveItem zero_item;
+  zero_item.id = "z1";
+  zero_item.size = 0;
+  char zbuf[16] = {};
+  struct iovec ziov {
+    zbuf, sizeof(zbuf)
+  };
+  IovecSink sink(&ziov, 1);
+  EXPECT_EQ(raw_api->download(zero_item, 0, 1024, &sink), 0);
+  EXPECT_EQ(media_download_calls, 0);
+}
+
+TEST(CloudDriveStoreTest,
+     P1OneDriveRateLimitProactiveQuickXorSinglePassDirectPathBatchMtimeAndSocketIo) {
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kOneDrive;
+  cfg.client_id = "cid";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = ::time(nullptr) + 3600;
+  cfg.upload_cutoff = 100ULL * 1024 * 1024;
+  cfg.upload_chunk_size = 128ULL * 1024 * 1024;
+  cfg.use_socketio_changes = true;
+  cfg.tps_limit = 50;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = make_cloud_drive_shared(cfg);
+
+  bool saw_direct_path = false;
+  bool saw_batch_mtime = false;
+  bool saw_socketio_req = false;
+  int simple_put_calls = 0;
+
+  auto transport = std::make_unique<FakeHttpTransport>(
+      [&](const FakeHttpTransport::RecordedRequest &req,
+          HttpResponse &resp) -> int {
+        if (req.url.find("/subscriptions/socketIo") != std::string::npos) {
+          saw_socketio_req = true;
+          resp.status = 200;
+          resp.body =
+              R"({"notificationUrl":"https://notify.onedrive.test/sio","expirationDateTime":"2030-01-01T00:00:00Z"})";
+          return 0;
+        }
+        if (req.url.find("/root/delta") != std::string::npos) {
+          resp.status = 200;
+          resp.body =
+              R"({"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/drive/root/delta?token=d2","value":[]})";
+          return 0;
+        }
+        if (req.url.find("/items/root:/a/b/c.txt:") != std::string::npos) {
+          saw_direct_path = true;
+          resp.status = 200;
+          // Also exercise SharePoint 2xx proactive RateLimit-* headers (<10% left).
+          resp.headers.push_back({"RateLimit-Limit", "100"});
+          resp.headers.push_back({"RateLimit-Remaining", "5"});
+          resp.headers.push_back({"RateLimit-Reset", "1"});
+          resp.body =
+              R"({"id":"deep1","name":"c.txt","size":99,"eTag":"e1","file":{"mimeType":"text/plain"}})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kPost &&
+            req.url.find("/v1.0/$batch") != std::string::npos) {
+          saw_batch_mtime = req.body.find("lastModifiedDateTime") !=
+                            std::string::npos;
+          resp.status = 200;
+          resp.body =
+              R"({"responses":[{"id":"0","status":200},{"id":"1","status":200}]})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kPut &&
+            req.url.find(":/singlepass.bin:/content") != std::string::npos) {
+          simple_put_calls++;
+          std::string expected_qxh;
+          struct iovec qiov {
+            const_cast<char *>(req.body.data()), req.body.size()
+          };
+          IovecUploadSource check_src(&qiov, 1);
+          compute_quick_xor_hash(&check_src, &expected_qxh);
+          resp.status = 201;
+          resp.body =
+              std::string(R"({"id":"sp1","name":"singlepass.bin","size":)") +
+              std::to_string(req.body.size()) +
+              R"(,"eTag":"e2","file":{"hashes":{"quickXorHash":")" +
+              expected_qxh + R"("}}})";
+          return 0;
+        }
+        if (req.url.find("/root?") != std::string::npos) {
+          resp.status = 200;
+          resp.body = R"({"id":"root","name":"root","folder":{"childCount":1}})";
+          return 0;
+        }
+        if (req.url.find("/me/drive") != std::string::npos) {
+          resp.status = 200;
+          resp.body = R"({"id":"drive-1","driveType":"personal"})";
+          return 0;
+        }
+        resp.status = 404;
+        return 0;
+      });
+
+  auto api = new_onedrive_api(cfg, shared->tokens, std::move(transport),
+                              shared->download_urls, shared->provider_shared);
+  api->set_pacer(shared->pacer);
+
+  // 1. Single-RTT direct path resolution + proactive SharePoint 2xx RateLimit.
+  DriveItem root_item;
+  root_item.id = "root";
+  root_item.is_dir = true;
+  DriveItem deep;
+  ASSERT_EQ(api->resolve_path_direct(root_item, "a/b/c.txt", &deep), 0);
+  EXPECT_TRUE(saw_direct_path);
+  EXPECT_EQ(deep.id, "deep1");
+  EXPECT_GE(shared->pacer->cooldown_events(), 1u);
+
+  // 2. Single-pass QuickXorUploadSource hashes incrementally without a 2nd read!
+  class CountingUploadSource : public UploadSource {
+   public:
+    explicit CountingUploadSource(std::string data) : data_(std::move(data)) {}
+    uint64_t size() const override { return data_.size(); }
+    ssize_t pread(void *buf, size_t len, uint64_t off) override {
+      if (off >= data_.size()) return 0;
+      size_t n = std::min(len, data_.size() - static_cast<size_t>(off));
+      memcpy(buf, data_.data() + off, n);
+      bytes_read += n;
+      return static_cast<ssize_t>(n);
+    }
+    size_t bytes_read = 0;
+   private:
+    std::string data_;
+  };
+  std::string payload(8192, 'Q');
+  CountingUploadSource csrc(payload);
+  DriveItem uploaded;
+  ASSERT_EQ(api->upload_new("root", "singlepass.bin", &csrc, &uploaded), 0);
+  EXPECT_EQ(simple_put_calls, 1);
+  EXPECT_EQ(csrc.bytes_read, payload.size());  // Exactly 1 pass over source!
+
+  // 3. Batch mtime via /$batch.
+  DriveItem i1, i2;
+  i1.id = "id1";
+  i2.id = "id2";
+  std::vector<std::pair<DriveItem, struct timespec>> batch = {
+      {i1, timespec{1700000100, 0}}, {i2, timespec{1700000200, 0}}};
+  std::vector<DriveItem> batch_out;
+  ASSERT_EQ(api->set_mtime_batch(batch, &batch_out), 0);
+  EXPECT_TRUE(saw_batch_mtime);
+
+  // 4. Socket.IO subscription discovery integrated into poll_changes.
+  ChangeFeedResult feed;
+  ASSERT_EQ(api->poll_changes("https://graph.microsoft.com/v1.0/me/drive/root/delta?token=d1",
+                              &feed),
+            0);
+  EXPECT_TRUE(saw_socketio_req);
+}
+
+TEST(CloudDriveStoreTest,
+     P1VfsReadCacheDirectFdIntervalClippingParallelStreamsRekeySwrAndLimiter) {
+  TempDirGuard tmp("cd_p1_vfs_test");
+
+  // 1. SparseReadCache: find_missing_ranges partial hit clipping, direct-to-FD,
+  //    open-FD pool, and debounced .meta flush.
+  {
+    SparseReadCache rc(tmp.path() + "/rc", 16 * 1024 * 1024, 4096);
+    ASSERT_EQ(rc.init(), 0);
+    std::string b1(4096, 'B');
+    ASSERT_EQ(rc.write_aligned_blocks("k1", "item1", 12288, 4096, b1.data(),
+                                      b1.size()),
+              0);
+    // Range [0, 12288) already has [4096, 8192) cached -> 2 missing spans only!
+    auto missing = rc.find_missing_ranges("k1", 12288, 0, 12288);
+    ASSERT_EQ(missing.size(), 2u);
+    EXPECT_EQ(missing[0].first, 0u);
+    EXPECT_EQ(missing[0].second, 4096u);
+    EXPECT_EQ(missing[1].first, 8192u);
+    EXPECT_EQ(missing[1].second, 4096u);
+
+    // Direct-to-FD write for block 0 and block 2.
+    for (auto &[off, len] : missing) {
+      SparseReadCache::DirectWriteHandle dwh;
+      ASSERT_EQ(rc.begin_direct_write("k1", "item1", 12288, off, len, &dwh), 0);
+      std::string fill(len, off == 0 ? 'A' : 'C');
+      ASSERT_EQ(::pwrite(dwh.fd, fill.data(), fill.size(),
+                         static_cast<off_t>(off)),
+                static_cast<ssize_t>(fill.size()));
+      ASSERT_EQ(rc.commit_direct_write(&dwh, len), 0);
+    }
+    rc.flush_dirty_meta();
+
+    // Verify all 3 blocks read cleanly via open-FD pool and survive reopen.
+    SparseReadCache rc2(tmp.path() + "/rc", 16 * 1024 * 1024, 4096);
+    ASSERT_EQ(rc2.init(), 0);
+    std::string out(12288, '\0');
+    struct iovec iov {
+      out.data(), out.size()
+    };
+    ASSERT_EQ(rc2.read_to_iov("k1", 12288, 0, &iov, 1), 12288);
+    EXPECT_EQ(out.substr(0, 4096), std::string(4096, 'A'));
+    EXPECT_EQ(out.substr(4096, 4096), std::string(4096, 'B'));
+    EXPECT_EQ(out.substr(8192, 4096), std::string(4096, 'C'));
+  }
+
+  // 2. HttpConcurrencyLimiter + TpsPacer foreground priority.
+  {
+    HttpConcurrencyLimiter lim(2, 1);
+    HttpConcurrencyLimiter::Guard g1, g2;
+    ASSERT_TRUE(lim.acquire("a.example.com", nullptr, &g1));
+    EXPECT_EQ(lim.in_flight_global(), 1u);
+    ASSERT_TRUE(lim.acquire("b.example.com", nullptr, &g2));
+    EXPECT_EQ(lim.in_flight_global(), 2u);
+    EXPECT_EQ(lim.peak_global(), 2u);
+    g1.release();
+    EXPECT_EQ(lim.in_flight_global(), 1u);
+    g2.release();
+    EXPECT_EQ(lim.in_flight_global(), 0u);
+
+    TpsPacer pacer(100, 10);
+    EXPECT_TRUE(pacer.acquire(nullptr, false));
+    EXPECT_TRUE(pacer.acquire(nullptr, true));
+  }
+
+  // 3. Store-level P1: parallel read_cache_download_streams, zero-RTT atomic
+  //    save rename rekey (0 remote uploads/renames!), and stale_while_revalidate.
+  //    Run inside a Photon vCPU thread to exercise real parallel coroutines!
+  {
+    std::thread vcpu([&]() {
+    photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+    DEFER(photon::fini());
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kOneDrive;
+    cfg.client_id = "cid";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "tok";
+    cfg.access_token_expiry = ::time(nullptr) + 3600;
+    cfg.journal_dir = tmp.path() + "/journal";
+    cfg.async_writeback = true;
+    cfg.async_writeback_delay_sec = 60;  // keep queued so rename rekeys in 0 RTT
+    cfg.read_cache = true;
+    cfg.read_cache_dir = tmp.path() + "/store_rc";
+    cfg.read_cache_block_size = 64ULL * 1024;
+    cfg.read_cache_download_streams = 2;
+    cfg.dir_cache_ttl_sec = 1;
+    cfg.file_cache_ttl_sec = 1;
+    cfg.stale_while_revalidate = true;
+    cfg.max_http_inflight = 8;
+    cfg.max_host_inflight = 4;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    auto shared = make_cloud_drive_shared(cfg);
+
+    std::atomic<int> list_calls{0};
+    std::atomic<int> upload_calls{0};
+    std::atomic<int> patch_calls{0};
+    std::atomic<int> dl_calls{0};
+    constexpr size_t kTwoBlocks = 128ULL * 1024;
+    std::string full_file(kTwoBlocks, 'X');
+    for (size_t i = 0; i < 64ULL * 1024; i++) full_file[i] = '1';
+    for (size_t i = 64ULL * 1024; i < kTwoBlocks; i++) full_file[i] = '2';
+
+    auto transport = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.method == HttpMethod::kPut) {
+            upload_calls++;
+            resp.status = 201;
+            resp.body = R"({"id":"up1","name":"final.txt","size":5,"eTag":"e9"})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPatch) {
+            patch_calls++;
+            resp.status = 200;
+            resp.body = R"({"id":"up1","name":"final.txt","size":5,"eTag":"e9"})";
+            return 0;
+          }
+          if (req.url.find("/root?") != std::string::npos) {
+            resp.status = 200;
+            resp.body = R"({"id":"root","name":"root","folder":{"childCount":1}})";
+            return 0;
+          }
+          if (req.url.find("/me/drive") != std::string::npos) {
+            resp.status = 200;
+            resp.body = R"({"id":"drive-1","driveType":"personal"})";
+            return 0;
+          }
+          if (req.url.find("/items/root/children") != std::string::npos) {
+            int n = ++list_calls;
+            resp.status = 200;
+            if (n == 1) {
+              resp.body =
+                  R"({"value":[{"id":"f1","name":"big.bin","size":131072,"eTag":"v1","@microsoft.graph.downloadUrl":"https://cdn.od.test/f1","file":{}}]})";
+            } else {
+              resp.body =
+                  R"({"value":[{"id":"f1","name":"big.bin","size":131072,"eTag":"v1","@microsoft.graph.downloadUrl":"https://cdn.od.test/f1","file":{}},{"id":"f2","name":"new_after_swr.txt","size":10,"eTag":"v2","file":{}}]})";
+            }
+            return 0;
+          }
+          if (req.url.find("https://cdn.od.test/f1") != std::string::npos) {
+            dl_calls++;
+            uint64_t s = 0, e = full_file.size() - 1;
+            for (const auto &h : req.headers) {
+              if (ascii_equals_ignore_case(h.name, "range")) {
+                sscanf(h.value.c_str(), "bytes=%lu-%lu", &s, &e);
+              }
+            }
+            resp.status = 206;
+            resp.body = full_file.substr(s, e - s + 1);
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+
+    auto api = new_onedrive_api(cfg, shared->tokens, std::move(transport),
+                                shared->download_urls, shared->provider_shared);
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+    ASSERT_EQ(store.check_bucket(false), 0);
+
+    // Populate root listing.
+    ObjectList ents;
+    ASSERT_EQ(store.list_dir("/", ents, nullptr), 0);
+    EXPECT_EQ(ents.size(), 1u);
+
+    // Parallel 2-stream read into SparseReadCache for 2 blocks (128 KiB).
+    std::string rbuf(kTwoBlocks, '\0');
+    struct iovec riov {
+      rbuf.data(), rbuf.size()
+    };
+    ASSERT_EQ(store.get_object_range("/big.bin", &riov, 1, 0),
+              static_cast<ssize_t>(kTwoBlocks));
+    EXPECT_EQ(rbuf, full_file);
+    EXPECT_EQ(dl_calls.load(), 2);
+
+    // Editor atomic save: write .doc.tmp then rename to final.txt -> 0 remote calls!
+    const std::string content = "hello";
+    struct iovec wiov {
+      const_cast<char *>(content.data()), content.size()
+    };
+    ASSERT_EQ(store.put_object("/.doc.tmp", &wiov, 1), 5);
+    ASSERT_EQ(store.rename_object("/.doc.tmp", "/final.txt"), 0);
+    EXPECT_EQ(upload_calls.load(), 0);
+    EXPECT_EQ(patch_calls.load(), 0);
+    struct stat st {};
+    ASSERT_EQ(store.stat("/final.txt", &st, nullptr), 0);
+    EXPECT_EQ(st.st_size, 5);
+    EXPECT_EQ(store.stat("/.doc.tmp", &st, nullptr), -ENOENT);
+
+    // Stale-while-revalidate: let dir_cache_ttl_sec (1s) expire, then list_dir
+    // serves stale immediately and refreshes in background!
+    ::sleep(2);
+    ObjectList swr_ents;
+    ASSERT_EQ(store.list_dir("/", swr_ents, nullptr), 0);
+    // Wait briefly for background SWR refresh coroutine to finish.
+    for (int i = 0; i < 100 && list_calls.load() < 2; i++) {
+      photon::thread_usleep(10 * 1000);
+    }
+    EXPECT_GE(list_calls.load(), 2);
+    ObjectList fresh_ents;
+    ASSERT_EQ(store.list_dir("/", fresh_ents, nullptr), 0);
+    bool found_new = false;
+    for (const auto &e : fresh_ents) {
+      if (e.name() == "new_after_swr.txt") found_new = true;
+    }
+    EXPECT_TRUE(found_new);
+    });
+    vcpu.join();
   }
 }
 

@@ -55,10 +55,11 @@ constexpr const char kBaiduApiBase[] = "https://pan.baidu.com";
 constexpr const char kBaiduUploadBase[] = "https://d.pcs.baidu.com";
 constexpr uint64_t kBaiduDefaultSlice = 4ULL * 1024 * 1024;
 
-// OneDrive requires multiples of 320 KiB and caps a chunk at 60 MiB (1280 KiB
-// alignment keeps backward compatibility with existing configs).
-constexpr uint64_t kOneDriveChunkAlign = 1280 * 1024;
-constexpr uint64_t kOneDriveMaxChunk = 60ULL * 1024 * 1024;
+// OneDrive requires multiples of 320 KiB and supports up to 250 MiB simple PUT
+// and session fragments on modern Graph endpoints.
+constexpr uint64_t kOneDriveChunkAlign = 320 * 1024;
+constexpr uint64_t kOneDriveMaxChunk = 250ULL * 1024 * 1024;
+constexpr uint64_t kOneDriveMaxSimpleUpload = 250ULL * 1024 * 1024;
 // Google Drive requires multiples of 256 KiB and benefits from larger chunks
 // (up to 256 MiB) on high-bandwidth links.
 constexpr uint64_t kGoogleChunkAlign = 256 * 1024;
@@ -474,8 +475,8 @@ int CloudDriveConfig::finalize(std::string *error) {
     upload_chunk_size =
         upload_chunk_size / kOneDriveChunkAlign * kOneDriveChunkAlign;
     if (upload_chunk_size == 0) upload_chunk_size = kOneDriveChunkAlign;
-    if (upload_cutoff > 4ULL * 1024 * 1024) {
-      upload_cutoff = 4ULL * 1024 * 1024;
+    if (upload_cutoff > kOneDriveMaxSimpleUpload) {
+      upload_cutoff = kOneDriveMaxSimpleUpload;
     }
   }
   link_scope = to_lower_ascii(link_scope);
@@ -508,6 +509,14 @@ int CloudDriveConfig::finalize(std::string *error) {
   if (list_chunk > 1000) list_chunk = 1000;
   if (upload_concurrency == 0) upload_concurrency = 4;
   if (upload_concurrency > 16) upload_concurrency = 16;
+  if (baidu_prefetch_streams == 0) baidu_prefetch_streams = 4;
+  if (baidu_prefetch_streams > 8) baidu_prefetch_streams = 8;
+  if (baidu_stream_precreate_slots == 0) baidu_stream_precreate_slots = 256;
+  if (baidu_stream_precreate_slots > 2048) baidu_stream_precreate_slots = 2048;
+  if (read_cache_download_streams == 0) read_cache_download_streams = 1;
+  if (read_cache_download_streams > 8) read_cache_download_streams = 8;
+  if (read_wait_ms > 5000) read_wait_ms = 5000;
+  if (write_wait_ms > 5000) write_wait_ms = 5000;
   if (read_cache_read_ahead > 64ULL * 1024 * 1024) {
     read_cache_read_ahead = 64ULL * 1024 * 1024;
   }
@@ -867,6 +876,44 @@ std::string CloudDriveConfig::to_json() const {
   if (enable_http2) {
     lines.push_back(boolean("enable_http2", true));
   }
+  if (use_socketio_changes) {
+    lines.push_back(boolean("use_socketio_changes", true));
+  }
+  if (async_fast_list) {
+    lines.push_back(boolean("async_fast_list", true));
+  }
+  if (fast_list_max_dirs > 0) {
+    lines.push_back(num("fast_list_max_dirs", fast_list_max_dirs));
+  }
+  if (fast_list_max_items > 0) {
+    lines.push_back(num("fast_list_max_items", fast_list_max_items));
+  }
+  if (stale_while_revalidate) {
+    lines.push_back(boolean("stale_while_revalidate", true));
+  }
+  if (baidu_prefetch_streams != 4) {
+    lines.push_back(num("baidu_prefetch_streams", baidu_prefetch_streams));
+  }
+  if (baidu_stream_precreate_slots != 256) {
+    lines.push_back(
+        num("baidu_stream_precreate_slots", baidu_stream_precreate_slots));
+  }
+  if (read_cache_download_streams != 1) {
+    lines.push_back(
+        num("read_cache_download_streams", read_cache_download_streams));
+  }
+  if (read_wait_ms > 0) {
+    lines.push_back(num("read_wait_ms", read_wait_ms));
+  }
+  if (write_wait_ms > 0) {
+    lines.push_back(num("write_wait_ms", write_wait_ms));
+  }
+  if (max_http_inflight > 0) {
+    lines.push_back(num("max_http_inflight", max_http_inflight));
+  }
+  if (max_host_inflight > 0) {
+    lines.push_back(num("max_host_inflight", max_host_inflight));
+  }
 
   std::string out = "{\n";
   for (size_t i = 0; i < lines.size(); i++) {
@@ -1029,6 +1076,20 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
       json_int(doc["streaming_upload_chunk_size"], 0);
   c.http_transport = json_str(doc["http_transport"]);
   c.enable_http2 = json_bool(doc["enable_http2"], false);
+  c.use_socketio_changes = json_bool(doc["use_socketio_changes"], false);
+  c.async_fast_list = json_bool(doc["async_fast_list"], false);
+  c.fast_list_max_dirs = json_int(doc["fast_list_max_dirs"], 0);
+  c.fast_list_max_items = json_int(doc["fast_list_max_items"], 0);
+  c.stale_while_revalidate = json_bool(doc["stale_while_revalidate"], false);
+  c.baidu_prefetch_streams = json_int(doc["baidu_prefetch_streams"], 4);
+  c.baidu_stream_precreate_slots =
+      json_int(doc["baidu_stream_precreate_slots"], 256);
+  c.read_cache_download_streams =
+      json_int(doc["read_cache_download_streams"], 1);
+  c.read_wait_ms = json_int(doc["read_wait_ms"], 0);
+  c.write_wait_ms = json_int(doc["write_wait_ms"], 0);
+  c.max_http_inflight = json_int(doc["max_http_inflight"], 0);
+  c.max_host_inflight = json_int(doc["max_host_inflight"], 0);
 
   int r = c.finalize(error);
   if (r < 0) return r;

@@ -209,6 +209,9 @@ struct HttpRequest {
   uint64_t low_speed_time_sec = 0;
   // Optional cooperative cancellation token checked during connect/I/O/backoff.
   CancelTokenPtr cancel_token;
+  // Priority hint: background prefetch/read-ahead/sync yields to foreground
+  // FUSE operations in TpsPacer when paced.
+  bool is_background = false;
 
   // Successful (2xx) bodies are streamed here when set; otherwise they are
   // buffered in HttpResponse::body.

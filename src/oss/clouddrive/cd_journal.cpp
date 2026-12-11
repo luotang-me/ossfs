@@ -1499,5 +1499,60 @@ std::vector<UploadJournalEntry> UploadJournal::list_entries() {
   return out;
 }
 
+bool UploadJournal::rekey_queued_new_entry(
+    const std::string &old_path, const std::string &new_path,
+    const std::string &new_parent_id, const std::string &new_name,
+    const std::string &dst_target_id, const std::string &dst_expected_version,
+    UploadJournalEntry *out) {
+  std::vector<std::string> superseded_ids;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    if (in_flight_paths_.count(old_path) != 0 ||
+        in_flight_paths_.count(new_path) != 0) {
+      return false;
+    }
+    auto pit = path_to_id_.find(old_path);
+    if (pit == path_to_id_.end()) return false;
+    auto eit = entries_.find(pit->second);
+    if (eit == entries_.end() ||
+        eit->second.state != JournalState::kRetryPending ||
+        in_flight_.count(eit->first) != 0 || !eit->second.target_id.empty() ||
+        !eit->second.session_url.empty()) {
+      return false;
+    }
+
+    // Supersede any older queued entry already sitting at new_path.
+    auto dpit = path_to_id_.find(new_path);
+    if (dpit != path_to_id_.end() && dpit->second != eit->first) {
+      auto deit = entries_.find(dpit->second);
+      if (deit != entries_.end()) {
+        if (in_flight_.count(deit->first) != 0) return false;
+        if (deit->second.state == JournalState::kRetryPending) {
+          superseded_ids.push_back(deit->first);
+          entries_.erase(deit);
+        }
+      }
+      path_to_id_.erase(dpit);
+    }
+
+    std::string eid = eit->first;
+    eit->second.path = new_path;
+    eit->second.parent_id = new_parent_id;
+    eit->second.name = new_name;
+    eit->second.target_id = dst_target_id;
+    eit->second.expected_version = dst_expected_version;
+    eit->second.updated_at = time(nullptr);
+    if (persist_entry_locked(eit->second) < 0) return false;
+    path_to_id_.erase(pit);
+    path_to_id_[new_path] = eid;
+    if (out) *out = eit->second;
+  }
+  for (const auto &sid : superseded_ids) {
+    ::unlink(meta_path(sid).c_str());
+    ::unlink(data_path(sid).c_str());
+  }
+  return true;
+}
+
 }  // namespace clouddrive
 }  // namespace OssFileSystem

@@ -78,6 +78,13 @@ class IdPathCache {
   // non-negative direct children and returns true.
   bool list_complete_dir(const std::string &dir_path,
                          std::vector<DriveItem> *out);
+  // Stale-while-revalidate variant: returns true if dir_path has a fresh OR
+  // recently-expired complete listing (within stale_grace_us), setting
+  // *is_stale_out = true when background refresh should be triggered.
+  bool list_complete_dir_stale(const std::string &dir_path,
+                               std::vector<DriveItem> *out,
+                               bool *is_stale_out,
+                               uint64_t stale_grace_us = 300ULL * 1000 * 1000);
 
   // Collects up to max_items live, non-negative cached direct children of
   // dir_path (even if the directory is not marked complete). Used for lazy

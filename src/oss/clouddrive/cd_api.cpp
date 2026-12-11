@@ -170,7 +170,17 @@ void TpsPacer::notify_throttle(uint64_t cooldown_us) {
                        1);
 }
 
-bool TpsPacer::acquire(const CancelTokenPtr &cancel) {
+bool TpsPacer::acquire(const CancelTokenPtr &cancel, bool is_background) {
+  struct FgGuard {
+    std::atomic<uint32_t> *cnt;
+    bool active;
+    ~FgGuard() {
+      if (active) cnt->fetch_sub(1, std::memory_order_release);
+    }
+  } fg{&fg_waiters_, !is_background};
+  if (!is_background) {
+    fg_waiters_.fetch_add(1, std::memory_order_acquire);
+  }
   while (true) {
     if (cancel && cancel->is_cancelled()) return false;
     uint64_t now = pacer_now_us();
@@ -180,6 +190,10 @@ bool TpsPacer::acquire(const CancelTokenPtr &cancel) {
       continue;
     }
     if (rate_per_sec_ == 0) return true;
+    if (is_background && fg_waiters_.load(std::memory_order_acquire) > 0) {
+      if (!sleep_us_cancelable(5000, cancel)) return false;
+      continue;
+    }
     uint64_t wait_us = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -194,17 +208,80 @@ bool TpsPacer::acquire(const CancelTokenPtr &cancel) {
             tokens_ + elapsed_sec * static_cast<double>(rate_per_sec_));
         last_us_ = now;
       }
-      if (tokens_ >= 1.0) {
+      const double min_needed = (is_background && burst_ >= 2) ? 2.0 : 1.0;
+      if (tokens_ >= min_needed) {
         tokens_ -= 1.0;
         return true;
       }
-      double need = 1.0 - tokens_;
+      double need = min_needed - tokens_;
       wait_us = static_cast<uint64_t>(
           (need / static_cast<double>(rate_per_sec_)) * 1e6);
       if (wait_us < 1000) wait_us = 1000;
     }
     if (!sleep_us_cancelable(wait_us, cancel)) return false;
   }
+}
+
+bool HttpConcurrencyLimiter::acquire(const std::string &host,
+                                     const CancelTokenPtr &cancel,
+                                     Guard *guard_out) {
+  if (max_global_ == 0 && max_per_host_ == 0) {
+    if (guard_out) *guard_out = Guard();
+    return true;
+  }
+  while (true) {
+    if (cancel && cancel->is_cancelled()) return false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      const uint64_t host_cur = cur_per_host_[host];
+      if ((max_global_ == 0 || cur_global_ < max_global_) &&
+          (max_per_host_ == 0 || host_cur < max_per_host_)) {
+        cur_global_++;
+        cur_per_host_[host] = host_cur + 1;
+        uint64_t prev = peak_global_.load(std::memory_order_relaxed);
+        while (cur_global_ > prev &&
+               !peak_global_.compare_exchange_weak(
+                   prev, cur_global_, std::memory_order_relaxed)) {
+        }
+        if (guard_out) *guard_out = Guard(this, host);
+        return true;
+      }
+    }
+    if (!sleep_us_cancelable(2000, cancel)) return false;
+  }
+}
+
+void HttpConcurrencyLimiter::release(const std::string &host) {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (cur_global_ > 0) cur_global_--;
+  auto it = cur_per_host_.find(host);
+  if (it != cur_per_host_.end()) {
+    if (it->second <= 1) {
+      cur_per_host_.erase(it);
+    } else {
+      it->second--;
+    }
+  }
+}
+
+int ICloudDriveApi::set_mtime_batch(
+    const std::vector<std::pair<DriveItem, struct timespec>> &updates,
+    std::vector<DriveItem> *out) {
+  if (out) {
+    out->clear();
+    out->resize(updates.size());
+  }
+  int first_err = 0;
+  for (size_t i = 0; i < updates.size(); i++) {
+    DriveItem updated;
+    int r = set_mtime(updates[i].first, updates[i].second, &updated);
+    if (r == 0) {
+      if (out) (*out)[i] = std::move(updated);
+    } else if (first_err == 0) {
+      first_err = r;
+    }
+  }
+  return first_err;
 }
 
 CloudApiBase::CloudApiBase(const CloudDriveConfig &cfg,
@@ -292,11 +369,26 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       apply_auth(req, token);
     }
 
-    if (pacer_ && !pacer_->acquire(req.cancel_token)) {
+    if (pacer_ && !pacer_->acquire(req.cancel_token, req.is_background)) {
       return -ECANCELED;
+    }
+    HttpConcurrencyLimiter::Guard conc_guard;
+    if (concurrency_limiter_) {
+      std::string host;
+      size_t scheme = req.url.find("://");
+      if (scheme != std::string::npos) {
+        size_t hs = scheme + 3;
+        size_t he = req.url.find_first_of("/?#", hs);
+        host = req.url.substr(hs, he == std::string::npos ? std::string::npos
+                                                          : he - hs);
+      }
+      if (!concurrency_limiter_->acquire(host, req.cancel_token, &conc_guard)) {
+        return -ECANCELED;
+      }
     }
     auto req_start = std::chrono::steady_clock::now();
     int r = transport_->send(req, resp);
+    conc_guard.release();
     uint64_t elapsed_us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - req_start)

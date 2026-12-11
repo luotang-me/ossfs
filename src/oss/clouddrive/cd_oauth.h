@@ -99,10 +99,13 @@ struct CloudDriveConfig {
   // when false, log an actionable warning before issuing the remote request.
   bool strict_sharepoint_path_check = false;
   // OneDrive / Google Drive: simple single-request upload cutoff in bytes
-  // (default 4 MiB on OneDrive, 5 MiB on Google Drive; set 0 to force
-  // resumable upload sessions for all non-empty files).
+  // (default 4 MiB on OneDrive up to 250 MiB cap, 5 MiB on Google Drive; set 0
+  // to force resumable upload sessions for all non-empty files).
   uint64_t upload_cutoff = 4ULL * 1024 * 1024;
   bool upload_cutoff_explicit = false;
+  // OneDrive: opt-in real-time Socket.IO change notifications via
+  // /subscriptions/socketIo (automatically falls back to /delta if unavailable).
+  bool use_socketio_changes = false;
   // OneDrive: hash verification algorithm ("auto", "quickxor", "sha1",
   // "sha256", or "none").
   std::string hash_type = "auto";
@@ -206,6 +209,11 @@ struct CloudDriveConfig {
   bool low_bandwidth_upload_mode = false;
   uint64_t upload_slice_timeout_sec = 0;
   bool use_dynamic_upload_api = true;
+  // Baidu Netdisk: parallel 302 warm-up / prefetch streams (1..8, default 4)
+  // and lean placeholder block_list slots for unknown-size streaming precreate
+  // (default 256, max 2048).
+  uint64_t baidu_prefetch_streams = 4;
+  uint64_t baidu_stream_precreate_slots = 256;
 
   bool tls_verify = true;
   std::string ca_file;
@@ -219,6 +227,15 @@ struct CloudDriveConfig {
   // Opt-in cold-mount bulk tree hydration (OneDrive /delta full enumeration,
   // Google Drive batched multi-parent listing).
   bool fast_list = false;
+  // Run initial cold-mount fast_list asynchronously in background so mount()
+  // returns immediately without blocking on large remote directory trees.
+  bool async_fast_list = false;
+  // Configurable fast_list traversal caps (0 = provider defaults).
+  uint64_t fast_list_max_dirs = 0;
+  uint64_t fast_list_max_items = 0;
+  // Stale-while-revalidate for directory listings: serve slightly stale
+  // complete cached listings immediately while refreshing in background.
+  bool stale_while_revalidate = false;
 
   // Optional background delta change polling interval in seconds (OneDrive
   // /root/delta, Google Drive changes.list). 0 disables background polling.
@@ -261,6 +278,11 @@ struct CloudDriveConfig {
   uint64_t read_cache_max_age_sec = 0;
   // Optional async sequential read-ahead bytes for SparseReadCache (0 = off).
   uint64_t read_cache_read_ahead = 0;
+  // Parallel chunked download streams into SparseReadCache (1..8, default 1).
+  uint64_t read_cache_download_streams = 1;
+  // Out-of-order sequential read/write wait window in milliseconds (0 = off).
+  uint64_t read_wait_ms = 0;
+  uint64_t write_wait_ms = 0;
 
   // Opt-in persistent local metadata index (atomic binary snapshot + CRC32,
   // mode 0600) so cold restarts reuse cached directory/file trees (and resume
@@ -304,6 +326,10 @@ struct CloudDriveConfig {
   // Setting enable_http2 = true automatically selects "curl" with HTTP/2.
   std::string http_transport = "photon";
   bool enable_http2 = false;
+  // Optional global and per-host in-flight HTTP request concurrency caps
+  // (0 = unlimited).
+  uint64_t max_http_inflight = 0;
+  uint64_t max_host_inflight = 0;
 
   // Fills provider defaults for endpoints and validates required fields.
   // Returns 0 or a negative errno with *error describing the problem.

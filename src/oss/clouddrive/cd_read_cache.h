@@ -80,13 +80,15 @@ class SparseReadCache {
   // Serves [offset, offset + sum(iov)) from local sparse cache if all covering
   // blocks are populated. Returns bytes read on hit, or -ENOENT on miss.
   ssize_t read_to_iov(const std::string &key, uint64_t file_size,
-                      uint64_t offset, const struct iovec *iov, int iovcnt);
+                      uint64_t offset, const struct iovec *iov, int iovcnt,
+                      bool count_hit = true);
 
   // Serves [obj_offset, obj_offset + count) into dst_fd at fd_offset if all
   // covering blocks are populated. Returns bytes read on hit, or -ENOENT on
   // miss.
   ssize_t read_to_fd(const std::string &key, uint64_t file_size, int dst_fd,
-                     off_t fd_offset, uint64_t obj_offset, size_t count);
+                     off_t fd_offset, uint64_t obj_offset, size_t count,
+                     bool count_hit = true);
 
   // Persists one or more block-aligned blocks into <key>.sparse and updates the
   // atomic .meta bitmap. Enforces max_bytes_ via LRU eviction.
@@ -101,11 +103,41 @@ class SparseReadCache {
   // When now_sec == 0, uses std::time(nullptr). Returns evicted count.
   size_t evict_expired(uint64_t max_age_sec, uint64_t now_sec = 0);
 
-  // Single-flight guard for async read-ahead on (key, block_idx).
-  // Returns false if the block is already present in cache or currently being
-  // prefetched.
+  // Computes contiguous block-aligned missing [offset, len] intervals needed
+  // to cover [offset, offset + len) of file_size. Empty when fully cached.
+  std::vector<std::pair<uint64_t, uint64_t>> find_missing_ranges(
+      const std::string &key, uint64_t file_size, uint64_t offset,
+      uint64_t len);
+
+  // Direct-to-FD streaming handle: allows HTTP downloads to write directly into
+  // <key>.sparse via FdResponseSink without allocating multi-MB heap buffers.
+  struct DirectWriteHandle {
+    int fd = -1;
+    std::string key;
+    std::string item_id;
+    uint64_t file_size = 0;
+    uint64_t aligned_offset = 0;
+    uint64_t expected_len = 0;
+    uint64_t start_gen = 0;
+  };
+  int begin_direct_write(const std::string &key, const std::string &item_id,
+                         uint64_t file_size, uint64_t aligned_offset,
+                         uint64_t len, DirectWriteHandle *out);
+  int commit_direct_write(DirectWriteHandle *h, uint64_t bytes_written);
+  void abort_direct_write(DirectWriteHandle *h);
+
+  // Flushes any debounced dirty .meta bitmap files to disk atomically.
+  void flush_dirty_meta();
+
+  // Single-flight guard for foreground fills and async read-ahead on
+  // (key, block_idx). Returns false if already present or currently in flight.
   bool try_begin_prefetch(const std::string &key, uint64_t file_size,
                           uint64_t block_idx);
+  bool is_block_inflight(const std::string &key, uint64_t block_idx);
+  // Waits cooperatively (Photon-safe) up to max_wait_ms for any in-flight
+  // block fetch covering [start_blk, end_blk] to finish.
+  void wait_for_blocks(const std::string &key, uint64_t start_blk,
+                       uint64_t end_blk, uint64_t max_wait_ms);
   void end_prefetch(const std::string &key, uint64_t block_idx);
 
   // Drops all cached entries on disk and in memory.
@@ -121,6 +153,18 @@ class SparseReadCache {
   }
 
  private:
+  struct FdHandle {
+    int fd = -1;
+    explicit FdHandle(int f) : fd(f) {}
+    ~FdHandle();
+    FdHandle(const FdHandle &) = delete;
+    FdHandle &operator=(const FdHandle &) = delete;
+  };
+  struct PooledFd {
+    std::shared_ptr<FdHandle> handle;
+    uint64_t lru_tick = 0;
+  };
+
   struct EntryMeta {
     std::string key;
     std::string item_id;
@@ -129,6 +173,7 @@ class SparseReadCache {
     uint64_t last_access_sec = 0;
     uint64_t present_bytes = 0;
     uint64_t meta_gen = 0;
+    uint64_t last_meta_flush_us = 0;
     std::vector<uint8_t> bitmap;
   };
 
@@ -145,8 +190,10 @@ class SparseReadCache {
   static bool parse_meta(const std::string &key, std::string_view raw,
                          EntryMeta *out);
 
-  int open_for_read_locked(const std::string &key, uint64_t file_size,
-                           uint64_t offset, uint64_t len);
+  std::shared_ptr<FdHandle> borrow_read_fd_locked(const std::string &key,
+                                                  uint64_t file_size,
+                                                  uint64_t offset,
+                                                  uint64_t len);
   int persist_meta_file(const EntryMeta &e, uint64_t tmp_seq);
   void remove_entry_files(const std::string &key);
   void collect_lru_victims_locked(const std::string &exclude_key,
@@ -163,9 +210,12 @@ class SparseReadCache {
   std::mutex mu_;
   std::mutex meta_persist_mu_;
   uint64_t seq_ = 0;
+  uint64_t fd_lru_tick_ = 0;
   uint64_t total_present_bytes_ = 0;
   std::unordered_map<std::string, EntryMeta> entries_;
   std::unordered_map<std::string, uint64_t> persisted_gen_;
+  std::unordered_set<std::string> dirty_meta_keys_;
+  std::unordered_map<std::string, PooledFd> open_read_fds_;
   std::unordered_map<std::string, std::unordered_set<std::string>> item_to_keys_;
   std::unordered_map<std::string, uint32_t> pinned_;
   std::unordered_map<std::string, uint64_t> invalidate_gen_;

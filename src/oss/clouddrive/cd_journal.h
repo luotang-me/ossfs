@@ -187,6 +187,18 @@ class UploadJournal {
                                 bool *removed_unsynced_new = nullptr,
                                 bool *was_in_flight = nullptr);
 
+  // Zero-RTT local re-keying of a queued (kRetryPending, not in-flight)
+  // unsynced new-file entry (target_id empty, session_url empty) on rename
+  // (e.g. editor atomic save `.file.tmp` -> `file`). Supersedes any older
+  // queued entry at new_path. Returns true if re-keyed locally.
+  bool rekey_queued_new_entry(const std::string &old_path,
+                              const std::string &new_path,
+                              const std::string &new_parent_id,
+                              const std::string &new_name,
+                              const std::string &dst_target_id = {},
+                              const std::string &dst_expected_version = {},
+                              UploadJournalEntry *out = nullptr);
+
   // Read-your-own-writes lookup: returns the latest active (kRetryPending or
   // kUploading) entry for norm_path.
   bool find_active_for_path(const std::string &norm_path,

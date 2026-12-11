@@ -69,6 +69,9 @@ constexpr uint64_t kBaiduSliceStep = 1ULL * 1024 * 1024;
 constexpr uint64_t kBaiduSliceVip = 16ULL * 1024 * 1024;
 constexpr uint64_t kBaiduSliceSvip = 32ULL * 1024 * 1024;
 constexpr uint64_t kBaiduRawDlinkTtlUs = 4ULL * 3600 * 1000000ULL;
+constexpr uint64_t kBaiduDefaultCdnTtlUs = 3600ULL * 1000000ULL;
+constexpr uint64_t kBaiduMinCdnTtlUs = 60ULL * 1000000ULL;
+constexpr uint64_t kBaiduMaxCdnTtlUs = 4ULL * 3600 * 1000000ULL;
 constexpr uint64_t kVipSuccessTtlUs = 30ULL * 60 * 1000000ULL;
 constexpr uint64_t kVipFailTtlUs = 60ULL * 1000000ULL;
 constexpr uint64_t kBaiduMaxFileFree = 4ULL * 1024 * 1024 * 1024;
@@ -76,6 +79,110 @@ constexpr uint64_t kBaiduMaxFileVip = 10ULL * 1024 * 1024 * 1024;
 constexpr uint64_t kBaiduMaxFileSvip = 20ULL * 1024 * 1024 * 1024;
 constexpr int kMaxBaiduFastListPages = 200;
 constexpr size_t kMaxBaiduFastListItems = 40000;
+
+uint64_t baidu_cdn_ttl_us(std::string_view cdn_url) {
+  size_t q = cdn_url.find('?');
+  if (q == std::string_view::npos) return kBaiduDefaultCdnTtlUs;
+  std::string_view qs = cdn_url.substr(q + 1);
+  while (!qs.empty()) {
+    size_t amp = qs.find('&');
+    std::string_view pair =
+        (amp == std::string_view::npos) ? qs : qs.substr(0, amp);
+    if (pair.size() > 8 && pair.compare(0, 8, "expires=") == 0) {
+      std::string_view val = pair.substr(8);
+      int64_t exp_sec = 0;
+      bool valid = !val.empty();
+      for (char c : val) {
+        if (c < '0' || c > '9') {
+          valid = false;
+          break;
+        }
+        exp_sec = exp_sec * 10 + (c - '0');
+        if (exp_sec > 4102444800LL) break;
+      }
+      int64_t now_sec = static_cast<int64_t>(time(nullptr));
+      if (valid && exp_sec > now_sec + 60) {
+        uint64_t ttl_us =
+            static_cast<uint64_t>(exp_sec - now_sec - 60) * 1000000ULL;
+        return std::clamp<uint64_t>(ttl_us, kBaiduMinCdnTtlUs,
+                                    kBaiduMaxCdnTtlUs);
+      }
+      break;
+    }
+    if (amp == std::string_view::npos) break;
+    qs.remove_prefix(amp + 1);
+  }
+  return kBaiduDefaultCdnTtlUs;
+}
+
+std::string decode_md5_header_value(std::string_view val) {
+  while (!val.empty() && (val.front() == ' ' || val.front() == '"')) {
+    val.remove_prefix(1);
+  }
+  while (!val.empty() && (val.back() == ' ' || val.back() == '"')) {
+    val.remove_suffix(1);
+  }
+  if (val.size() == 32 && is_hex_md5(val)) {
+    std::string out(val);
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+  }
+  if (val.size() == 24 && val[22] == '=' && val[23] == '=') {
+    // Standard Base64-encoded 16-byte Content-MD5 -> 32-char lowercase hex.
+    auto b64_val = [](unsigned char c) -> int {
+      if (c >= 'A' && c <= 'Z') return c - 'A';
+      if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+      if (c >= '0' && c <= '9') return c - '0' + 52;
+      if (c == '+') return 62;
+      if (c == '/') return 63;
+      return -1;
+    };
+    unsigned char raw[18] = {};
+    size_t out_len = 0;
+    for (size_t i = 0; i < 24; i += 4) {
+      int a = b64_val(static_cast<unsigned char>(val[i]));
+      int b = b64_val(static_cast<unsigned char>(val[i + 1]));
+      int c = (val[i + 2] == '=') ? 0 : b64_val(static_cast<unsigned char>(val[i + 2]));
+      int d = (val[i + 3] == '=') ? 0 : b64_val(static_cast<unsigned char>(val[i + 3]));
+      if (a < 0 || b < 0 || c < 0 || d < 0) return {};
+      uint32_t triple = (static_cast<uint32_t>(a) << 18) |
+                        (static_cast<uint32_t>(b) << 12) |
+                        (static_cast<uint32_t>(c) << 6) |
+                        static_cast<uint32_t>(d);
+      raw[out_len++] = static_cast<unsigned char>((triple >> 16) & 0xFF);
+      if (val[i + 2] != '=') {
+        raw[out_len++] = static_cast<unsigned char>((triple >> 8) & 0xFF);
+      }
+      if (val[i + 3] != '=') {
+        raw[out_len++] = static_cast<unsigned char>(triple & 0xFF);
+      }
+    }
+    if (out_len == 16) {
+      static constexpr char kHex[] = "0123456789abcdef";
+      std::string hex;
+      hex.reserve(32);
+      for (size_t i = 0; i < 16; i++) {
+        hex.push_back(kHex[(raw[i] >> 4) & 0xF]);
+        hex.push_back(kHex[raw[i] & 0xF]);
+      }
+      return hex;
+    }
+  }
+  return {};
+}
+
+std::string extract_md5_from_headers(const HttpResponse &resp) {
+  for (std::string_view hdr :
+       {"X-Bs-Meta-Md5", "X-Bce-Content-Md5", "Content-MD5"}) {
+    std::string_view v = resp.header(hdr);
+    if (!v.empty()) {
+      std::string md5 = decode_md5_header_value(v);
+      if (!md5.empty()) return md5;
+    }
+  }
+  return {};
+}
 
 std::string lower_url_host(std::string_view url) {
   size_t scheme = url.find("://");
@@ -504,6 +611,18 @@ class BaiduDriveApi : public CloudApiBase {
       const DriveItem *replace_item, uint64_t known_total_size,
       uint64_t chunk_size_hint,
       std::unique_ptr<StreamingUploadHandle> *handle_out) override;
+  bool lookup_discovered_md5(const DriveItem &item,
+                             std::string *md5_out) const override {
+    std::lock_guard<std::mutex> lk(provider_shared_->bd_mu);
+    auto it = provider_shared_->bd_discovered_md5.find(item.id);
+    if (it == provider_shared_->bd_discovered_md5.end()) return false;
+    if (!item.version.empty() && !it->second.version.empty() &&
+        it->second.version != item.version) {
+      return false;
+    }
+    if (md5_out) *md5_out = it->second.md5;
+    return true;
+  }
 
  protected:
   friend class BaiduStreamingUpload;
@@ -546,7 +665,25 @@ class BaiduDriveApi : public CloudApiBase {
   static std::string raw_dlink_key(const std::string &id) {
     return "raw:" + id;
   }
+  void maybe_record_cdn_md5(const DriveItem &item,
+                            const HttpResponse &resp) {
+    if (item.id.empty() || item.is_dir) return;
+    std::string md5 = extract_md5_from_headers(resp);
+    if (md5.empty()) return;
+    std::lock_guard<std::mutex> lk(provider_shared_->bd_mu);
+    if (provider_shared_->bd_discovered_md5.size() >= 8192 &&
+        provider_shared_->bd_discovered_md5.find(item.id) ==
+            provider_shared_->bd_discovered_md5.end()) {
+      provider_shared_->bd_discovered_md5.clear();
+    }
+    provider_shared_->bd_discovered_md5[item.id] = {item.version,
+                                                    std::move(md5)};
+  }
   void erase_cached_links(const std::string &id, bool is_dir = false) {
+    {
+      std::lock_guard<std::mutex> lk(provider_shared_->bd_mu);
+      provider_shared_->bd_discovered_md5.erase(id);
+    }
     if (is_dir && !id.empty()) {
       dlink_cache_->erase_prefix(id);
       return;
@@ -682,6 +819,7 @@ bool parse_list_entry(const JsonNode &n, const std::string &parent_path,
   if (out->id.empty() || out->name.empty()) return false;
   out->parent_id = parent_path;
   out->is_dir = json_int(n["isdir"], 0) != 0;
+  out->is_empty_dir = (out->is_dir && json_int(n["dir_empty"], 0) == 1);
   out->size = out->is_dir ? 0 : static_cast<uint64_t>(json_int(n["size"], 0));
   time_t mt = static_cast<time_t>(json_int(n["server_mtime"], 0));
   if (mt == 0) mt = static_cast<time_t>(json_int(n["mtime"], 0));
@@ -881,14 +1019,17 @@ int BaiduDriveApi::list_children(const std::string &parent_id,
       start = start * 10 + (c - '0');
     }
   }
-  int limit = (page_size > 0 && page_size <= kDefaultPageSize)
-                  ? page_size
-                  : kDefaultPageSize;
+  int default_lim =
+      (cfg_.list_chunk > 0 && cfg_.list_chunk <= kDefaultPageSize)
+          ? static_cast<int>(cfg_.list_chunk)
+          : kDefaultPageSize;
+  int limit = (page_size > 0 && page_size <= kDefaultPageSize) ? page_size
+                                                               : default_lim;
 
   HttpRequest req;
   req.url = xpan_file_url("list") + "&dir=" + url_encode(parent_id) +
             "&start=" + std::to_string(start) + "&limit=" +
-            std::to_string(limit) + "&order=name";
+            std::to_string(limit) + "&order=name&showempty=1";
   JsonNode doc;
   int r = call_json(req, &doc);
   if (r < 0) return r;
@@ -991,8 +1132,9 @@ int BaiduDriveApi::prefetch_download_urls(const std::vector<DriveItem> &items) {
       }
     }
     if (warmup.size() > 1) {
-      const size_t workers =
-          std::min<size_t>(kBaiduParallelWarmupStreams, warmup.size());
+      const size_t configured_streams =
+          std::clamp<size_t>(cfg_.baidu_prefetch_streams, 1, 8);
+      const size_t workers = std::min<size_t>(configured_streams, warmup.size());
       size_t next_idx = 0;
       size_t ok_cnt = 0;
       size_t fail_cnt = 0;
@@ -1023,6 +1165,7 @@ int BaiduDriveApi::prefetch_download_urls(const std::vector<DriveItem> &items) {
             req.url = warmup[i].dlink;
             req.authenticated = true;
             req.follow_redirects = false;
+            req.is_background = true;
             req.add_header("User-Agent", kBaiduUserAgent);
             HttpResponse resp;
             int er = execute(req, resp);
@@ -1034,19 +1177,22 @@ int BaiduDriveApi::prefetch_download_urls(const std::vector<DriveItem> &items) {
               greq.url = warmup[i].dlink;
               greq.authenticated = true;
               greq.follow_redirects = false;
+              greq.is_background = true;
               greq.add_header("User-Agent", kBaiduUserAgent);
               greq.add_header("Range", "bytes=0-0");
               greq.sink = &discard;
               resp = HttpResponse{};
               er = execute(greq, resp);
             }
+            if (er == 0) maybe_record_cdn_md5(it, resp);
             if (er == 0 &&
                 (resp.status == 301 || resp.status == 302 ||
                  resp.status == 303 || resp.status == 307 ||
                  resp.status == 308)) {
               std::string loc(resp.header("Location"));
               if (!loc.empty()) {
-                dlink_cache_->put(it.id, it.version, std::move(loc));
+                dlink_cache_->put(it.id, it.version, loc,
+                                  baidu_cdn_ttl_us(loc));
                 SCOPED_LOCK(idx_mu);
                 ok_cnt++;
                 continue;
@@ -1122,12 +1268,13 @@ ssize_t BaiduDriveApi::ranged_get(const DriveItem &item, std::string url,
         resp.status == 307 || resp.status == 308) {
       std::string loc(resp.header("Location"));
       if (loc.empty() || hop == kMaxDownloadRedirects) return -EPROTO;
-      dlink_cache_->put(item.id, item.version, loc);
+      dlink_cache_->put(item.id, item.version, loc, baidu_cdn_ttl_us(loc));
       url = std::move(loc);
       continue;
     }
     if (resp.status == 416) return 0;
     if (!resp.ok()) return error_from_response(req, resp);
+    maybe_record_cdn_md5(item, resp);
     if (resp.status == 200 && offset > 0) {
       LOG_ERROR("baidu ignored Range header for `", redact_url(url));
       return -EIO;
@@ -1159,7 +1306,8 @@ int BaiduDriveApi::resolve_download_url(const DriveItem &item,
       resp.status == 307 || resp.status == 308) {
     *cdn_url = std::string(resp.header("Location"));
     if (cdn_url->empty()) return -EPROTO;
-    dlink_cache_->put(item.id, item.version, *cdn_url);
+    dlink_cache_->put(item.id, item.version, *cdn_url,
+                      baidu_cdn_ttl_us(*cdn_url));
     return 0;
   }
   if (resp.status == 416) {
@@ -2161,6 +2309,14 @@ int BaiduDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
   std::unordered_set<std::string> all_dirs;
   all_dirs.insert("/");
 
+  const size_t max_fast_items =
+      cfg_.fast_list_max_items > 0
+          ? static_cast<size_t>(cfg_.fast_list_max_items)
+          : kMaxBaiduFastListItems;
+  const size_t max_bfs_dirs =
+      cfg_.fast_list_max_dirs > 0
+          ? static_cast<size_t>(cfg_.fast_list_max_dirs)
+          : 500;
   uint64_t start = 0;
   size_t total_items = 0;
   bool completed = false;
@@ -2181,13 +2337,13 @@ int BaiduDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
         LOG_INFO("baidu listall unavailable for ` (err=`); falling back to parallel BFS fast_list",
                  rpath, r);
         id_cache->put("/", root);
-        constexpr size_t kMaxBfsDirs = 500;
+        const size_t kMaxBfsDirs = max_bfs_dirs;
         std::vector<std::pair<std::string, std::string>> frontier;
         frontier.push_back({rpath, "/"});
         size_t dirs_loaded = 0;
         size_t entries_loaded = 0;
         while (!frontier.empty() && dirs_loaded < kMaxBfsDirs &&
-               entries_loaded < kMaxBaiduFastListItems) {
+               entries_loaded < max_fast_items) {
           std::vector<std::pair<std::string, std::string>> next_frontier;
           auto list_one_dir = [&](const std::string &rem_dir,
                                   const std::string &mnt_dir,
@@ -2293,13 +2449,13 @@ int BaiduDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
       all_dirs.insert(std::string(mp_parent_sv));
       if (item.is_dir) all_dirs.insert(mount_path);
       total_items++;
-      if (total_items >= kMaxBaiduFastListItems) {
+      if (total_items >= max_fast_items) {
         LOG_WARN("baidu fast_list reached cap (` items); committing partial cache entries without marking truncated dirs complete",
-                 kMaxBaiduFastListItems);
+                 max_fast_items);
         break;
       }
     }
-    if (total_items >= kMaxBaiduFastListItems) break;
+    if (total_items >= max_fast_items) break;
 
     int64_t has_more = json_int(doc["has_more"], -1);
     int64_t cursor = json_int(doc["cursor"], -1);
@@ -2581,7 +2737,8 @@ int BaiduDriveApi::begin_streaming_upload(
           ? streaming_chunk_size(chunk_size_hint)
           : (known_total_size > 0 ? effective_slice_size(known_total_size)
                                   : streaming_chunk_size(0));
-  uint64_t max_slots = kBaiduMaxSlices;
+  uint64_t max_slots =
+      std::clamp<uint64_t>(cfg_.baidu_stream_precreate_slots, 1, kBaiduMaxSlices);
   if (known_total_size > 0) {
     uint64_t needed = (known_total_size + slice_size - 1) / slice_size;
     if (needed > kBaiduMaxSlices) {
