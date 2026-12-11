@@ -13503,7 +13503,15 @@ TEST(CloudDriveMockServerTest,
     EXPECT_EQ(failures.load(), 0);
     EXPECT_EQ(completed_ops.load(), kWorkers * kItersPerWorker * 6);
     EXPECT_GE(server.token_refresh_count(), 5);
-    EXPECT_LT(rss_delta, 64ULL * 1024 * 1024)
+#if defined(__SANITIZE_ADDRESS__)
+    // ASan intentionally holds freed allocations in a quarantine buffer (up to
+    // 256 MiB by default) to catch use-after-free; LeakSanitizer independently
+    // verifies zero leaks at process exit.
+    constexpr uint64_t kMaxSoakRssDelta = 256ULL * 1024 * 1024;
+#else
+    constexpr uint64_t kMaxSoakRssDelta = 64ULL * 1024 * 1024;
+#endif
+    EXPECT_LT(rss_delta, kMaxSoakRssDelta)
         << "RSS grew unexpectedly by " << rss_delta << " bytes";
   }
 }

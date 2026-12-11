@@ -320,7 +320,22 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
  
 +#include <string>
  #include <vector>
-@@ -514,8 +517,29 @@
+@@ -240,10 +243,12 @@
+         auto ret = SSL_CTX_load_verify_locations(ctx, ca_file, ca_path);
+         if (ret != 1) {
+             ERR_error_string_n(ERR_get_error(), errbuf, MAX_ERRSTRING_SIZE);
+-            LOG_ERROR_RETURN(0, -1, "Failed to load CA from file=` path=`: ", ca_file, ca_path, errbuf);
++            LOG_ERROR_RETURN(0, -1, "Failed to load CA from file=` path=`: ",
++                             ca_file ? ca_file : "", ca_path ? ca_path : "", errbuf);
+         }
+         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+-        LOG_DEBUG("Loaded CA certificates from file=` path=`", ca_file, ca_path);
++        LOG_DEBUG("Loaded CA certificates from file=` path=`",
++                  ca_file ? ca_file : "", ca_path ? ca_path : "");
+         return 0;
+     }
+ };
+@@ -514,8 +519,29 @@
  void tls_stream_set_hostname(ISocketStream* stream, const char* hostname) {
  #if OPENSSL_VERSION_NUMBER >= 0x10100000L
 +    if (!hostname || hostname[0] == '\0') return;
