@@ -228,7 +228,7 @@ if (OSSFS_CURL_RPATH)
 endif()
 set_target_properties(ossfs2 PROPERTIES
   BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib:${OSSFS2_RPATH}:${COMMON_RPATH}"
-  INSTALL_RPATH "${OSSFS_CURL_RPATH_PREFIX}$ORIGIN:${OSSFS2_RPATH}:${COMMON_RPATH}")
+  INSTALL_RPATH "$ORIGIN/../lib64/ossfs2:${OSSFS2_RPATH}:${OSSFS_CURL_RPATH_PREFIX}$ORIGIN:${COMMON_RPATH}")
 
 target_compile_definitions(ossfs2 PRIVATE
   OSSFS_COMMIT_ID=${OSSFS_COMMIT_ID}
@@ -263,6 +263,46 @@ install(CODE "
     \"${JINDOSDK_LIBRARIES}\"
     \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2/libjindosdk_c.so.6\")
 " COMPONENT main)
+
+if (OSSFS_CURL_RPATH)
+  # Bundle custom HTTP/3 libcurl and its co-located ngtcp2/nghttp3 shared libs
+  # alongside libfuse3/libjindosdk so packaged installs are self-contained.
+  set(_OSSFS_PATCH_RPATH_SCRIPT "${CMAKE_BINARY_DIR}/ossfs2_patch_rpath.cmake")
+  file(WRITE "${_OSSFS_PATCH_RPATH_SCRIPT}"
+    "file(RPATH_CHANGE FILE \"\${FILE}\" OLD_RPATH \"\${OLD_RPATH}\" NEW_RPATH \"\$ORIGIN\")\n")
+  install(CODE "
+    execute_process(COMMAND \${CMAKE_COMMAND} -E make_directory
+      \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2\")
+    file(GLOB _ossfs_curl_libs
+      \"${OSSFS_CURL_RPATH}/libcurl.so*\"
+      \"${OSSFS_CURL_RPATH}/libngtcp2*.so*\"
+      \"${OSSFS_CURL_RPATH}/libnghttp3*.so*\")
+    foreach(_lib IN LISTS _ossfs_curl_libs)
+      execute_process(COMMAND cp -a \"\${_lib}\"
+        \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2/\")
+    endforeach()
+    find_program(_patchelf patchelf)
+    file(GLOB _installed_curl_so
+      \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2/libcurl.so*\"
+      \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2/libngtcp2*.so*\"
+      \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2/libnghttp3*.so*\")
+    foreach(_so IN LISTS _installed_curl_so)
+      if (NOT IS_SYMLINK \"\${_so}\")
+        if (_patchelf)
+          execute_process(COMMAND \"\${_patchelf}\" --set-rpath \"\\\$ORIGIN\" \"\${_so}\"
+            ERROR_QUIET)
+        else()
+          execute_process(
+            COMMAND \"\${CMAKE_COMMAND}\"
+              \"-DFILE=\${_so}\"
+              \"-DOLD_RPATH=${OSSFS_CURL_RPATH}\"
+              -P \"${_OSSFS_PATCH_RPATH_SCRIPT}\"
+            OUTPUT_QUIET ERROR_QUIET)
+        endif()
+      endif()
+    endforeach()
+  " COMPONENT main)
+endif()
 
 add_custom_command(
   OUTPUT ${CMAKE_BINARY_DIR}/mount.ossfs2

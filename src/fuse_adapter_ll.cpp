@@ -1093,6 +1093,12 @@ int fuse_session_loop_mt_with_photon(struct fuse_session *se, int threads,
           max_th, max_th);
       int mt_res = fuse_session_loop_mt(se, cfg);
       fuse_loop_cfg_destroy(cfg);
+      // libfuse returns positive signal numbers (e.g., SIGTERM/SIGINT) when
+      // terminated cleanly by fuse_set_signal_handlers(), and -errno on error.
+      if (mt_res > 0) {
+        LOG_INFO("fuse_session_loop_mt exited cleanly on signal `", mt_res);
+        return 0;
+      }
       return mt_res;
     }
     LOG_WARN("fuse_loop_cfg_create failed; falling back to shared-fd loop");
