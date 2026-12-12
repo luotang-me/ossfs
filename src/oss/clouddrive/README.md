@@ -488,11 +488,18 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
   read/rename round-trip), OneDrive Personal (`filter_personal_vault=true`,
   HTTP/2, splice read, `/metrics`, `cd-refresh`), and Baidu Netdisk SVIP
   (`streaming_upload=true`, HTTP/2, splice read, `/metrics`, `cd-refresh`),
-  plus live verification of **HTTP/3 (QUIC)** (against isolated `libcurl 7.88.1`
-  + `nghttp3`/`ngtcp2`/`gnutls`: Google Drive 6/6 QUIC 1 MiB R/W SHA-256,
-  OneDrive CDN QUIC + Graph HTTP/2 64 KiB R/W, Baidu `<1s` Happy Eyeballs HTTP/2
-  fallback with 0 CPU spin; `cd_http3_request` metric) and **Baidu Netdisk
-  Cookie mode** (paired OAuth+Cookie `cd-category-list`, `cd-search`,
+  plus live verification of **HTTP/3 (QUIC)** (out-of-the-box default build via
+  `-DOSSFS_CURL_PREFIX=/opt/curl-h3` with production `libcurl 8.24.0` +
+  `ngtcp2 1.26.0` + `nghttp3 1.19.0` + `GnuTLS 3.7.9` embedded in `RUNPATH`,
+  after fixing `PhotonRunner::run_loop()` `timer_cb(0)` QUIC socket-starvation
+  livelock, `ONE_SHOT` `EPOLL_CTL_DEL`, `CURLE_HTTP3` retry mapping, and
+  upgrading past `curl 7.88.1`'s experimental `cf_ngtcp2_send` upload spin bug:
+  OneDrive CDN direct 16 MiB **+26.1%** `6.33 vs 5.02 MB/s` & 4×4 MiB parallel
+  **+20.1%** `6.46 vs 5.38 MB/s`, FUSE 16 MiB avg **+25.2%** `3.97 vs 3.17 MB/s`;
+  Google Drive 100% QUIC cold handshake **−16% to −29%**, FUSE 16 MiB TTFB
+  **−15.9%** `839.8 vs 998.4 ms` & 4 MiB upload **+18.3%** `2.98 vs 2.52 MB/s`
+  with single-stream bulk parity `~23 MB/s`; Baidu `<0.9 s` graceful HTTP/2
+  fallback; `cd_http3_request` metric) and **Baidu Netdisk Cookie mode** (paired OAuth+Cookie `cd-category-list`, `cd-search`,
   `cd-cloud-dl list`, `ossfs2 link` + `--revoke`, `trashed_only` + `cd-untrash`;
   standalone Cookie-only zero-OAuth list, `/api/categorylist`, `mkdir`, upload,
   `rename`, cold `locatedownload` CDN SHA-256 readback, recursive delete),

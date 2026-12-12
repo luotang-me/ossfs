@@ -159,7 +159,26 @@ file(GLOB_RECURSE ossfs2_test_srcs RELATIVE "${PROJECT_SOURCE_DIR}"
 
 list(REMOVE_ITEM ossfs2_common_srcs ${ossfs2_test_srcs})
 
-find_package(CURL QUIET)
+set(OSSFS_CURL_PREFIX "" CACHE PATH
+  "Optional custom libcurl installation prefix (e.g. HTTP/3-enabled /opt/curl-h3)")
+set(OSSFS_CURL_RPATH "")
+if (OSSFS_CURL_PREFIX)
+  find_path(OSSFS_CUSTOM_CURL_INCLUDE_DIR curl/curl.h
+    PATHS "${OSSFS_CURL_PREFIX}/include" NO_DEFAULT_PATH)
+  find_library(OSSFS_CUSTOM_CURL_LIBRARY NAMES curl
+    PATHS "${OSSFS_CURL_PREFIX}/lib" "${OSSFS_CURL_PREFIX}/lib64" NO_DEFAULT_PATH)
+  if (NOT OSSFS_CUSTOM_CURL_INCLUDE_DIR OR NOT OSSFS_CUSTOM_CURL_LIBRARY)
+    message(FATAL_ERROR
+      "OSSFS_CURL_PREFIX=${OSSFS_CURL_PREFIX} does not contain include/curl/curl.h and lib/libcurl")
+  endif()
+  set(CURL_FOUND TRUE)
+  set(CURL_INCLUDE_DIRS "${OSSFS_CUSTOM_CURL_INCLUDE_DIR}")
+  set(CURL_LIBRARIES "${OSSFS_CUSTOM_CURL_LIBRARY}")
+  get_filename_component(OSSFS_CURL_RPATH "${OSSFS_CUSTOM_CURL_LIBRARY}" DIRECTORY)
+  message(STATUS "Using custom libcurl from OSSFS_CURL_PREFIX=${OSSFS_CURL_PREFIX}: ${CURL_LIBRARIES}")
+else()
+  find_package(CURL QUIET)
+endif()
 
 set(static_deps
   ${PHOTONLIBOS_LIBRARIES}
@@ -203,9 +222,13 @@ get_filename_component(LIBFUSE_LIB_DIR ${LIBFUSE_LIBRARIES} DIRECTORY)
 get_filename_component(JINDOSDK_LIB_DIR ${JINDOSDK_LIBRARIES} DIRECTORY)
 get_filename_component(JINDOSDK_PARENT_DIR ${JINDOSDK_LIB_DIR} DIRECTORY)
 get_filename_component(JINDOSDK_DIR_NAME ${JINDOSDK_PARENT_DIR} NAME)
+set(OSSFS_CURL_RPATH_PREFIX "")
+if (OSSFS_CURL_RPATH)
+  set(OSSFS_CURL_RPATH_PREFIX "${OSSFS_CURL_RPATH}:")
+endif()
 set_target_properties(ossfs2 PROPERTIES
-  BUILD_RPATH "$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib:${OSSFS2_RPATH}:${COMMON_RPATH}"
-  INSTALL_RPATH "$ORIGIN:${OSSFS2_RPATH}:${COMMON_RPATH}")
+  BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib:${OSSFS2_RPATH}:${COMMON_RPATH}"
+  INSTALL_RPATH "${OSSFS_CURL_RPATH_PREFIX}$ORIGIN:${OSSFS2_RPATH}:${COMMON_RPATH}")
 
 target_compile_definitions(ossfs2 PRIVATE
   OSSFS_COMMIT_ID=${OSSFS_COMMIT_ID}
@@ -272,7 +295,7 @@ if (ENABLE_TESTING)
   add_executable(ossfs2-test ${ossfs2_test_srcs} src/options.cpp)
 
   set_target_properties(ossfs2-test PROPERTIES
-    BUILD_RPATH "$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib")
+    BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib")
   target_link_libraries(ossfs2-test ossfs2_common ${test_static_deps}
     ${LIBFUSE_LIBRARIES} ${CURL_LIBRARIES} z rt dl pthread -static-libgcc -static-libstdc++
     -Wl,--exclude-libs,libssl.a:libcrypto.a)

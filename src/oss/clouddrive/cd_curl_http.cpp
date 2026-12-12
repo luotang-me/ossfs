@@ -200,6 +200,9 @@ int curl_code_to_errno(CURLcode code) {
     case CURLE_PARTIAL_FILE:
     case CURLE_HTTP2:
     case CURLE_HTTP2_STREAM:
+#if LIBCURL_VERSION_NUM >= 0x074400
+    case CURLE_HTTP3:
+#endif
       return -ECONNRESET;
     case CURLE_OUT_OF_MEMORY:
       return -ENOMEM;
@@ -479,6 +482,20 @@ class CurlHttpTransport final : public IHttpTransport {
       if (ait != armed_fds.end()) armed = ait->second;
 
       const bool open = fd_is_open(fd);
+      if (want == 0) {
+        if (armed != 0) {
+          if (open) {
+            // Include ONE_SHOT so Photon's EventEngineEPoll clears entry.interests
+            // to 0 and executes EPOLL_CTL_DEL instead of leaving ONE_SHOT stale.
+            poller->rm_interest({.fd = fd,
+                                 .interests = photon::EVENT_RWE |
+                                              photon::ONE_SHOT,
+                                 .data = nullptr});
+          }
+          armed_fds.erase(fd);
+        }
+        return;
+      }
       if ((armed & photon::EVENT_READ) && !(want & photon::EVENT_READ)) {
         if (open) {
           poller->rm_interest({.fd = fd,
@@ -669,11 +686,10 @@ class CurlHttpTransport final : public IHttpTransport {
           int running = 0;
           curl_multi_socket_action(multi, CURL_SOCKET_TIMEOUT, 0, &running);
           drain_completed();
-          // Re-check queue & deadline before sleeping.
-          if (next_deadline_us == 0) {
-            photon::thread_yield();
-            continue;
-          }
+          // Do NOT skip poller->wait_for_events() when libcurl/ngtcp2 re-arms
+          // timeout_ms=0 (e.g. QUIC pacing waiting for incoming UDP ACKs/data);
+          // skipping wait_for_events() would starve socket reads in a 100% CPU
+          // livelock while unread QUIC packets pile up in the kernel Recv-Q.
         }
 
         {
@@ -687,13 +703,17 @@ class CurlHttpTransport final : public IHttpTransport {
         uint64_t wait_us = 200ULL * 1000;
         if (next_deadline_us != std::numeric_limits<uint64_t>::max()) {
           now = steady_now_us();
-          wait_us = (next_deadline_us <= now)
-                        ? 0
-                        : std::min<uint64_t>(wait_us, next_deadline_us - now);
-        }
-        if (wait_us == 0) {
-          photon::thread_yield();
-          continue;
+          if (next_deadline_us <= now) {
+            // Photon's CascadingEventEngine::wait_for_events() calls
+            // wait_for_fd_readable(_engine_fd, timeout), where timeout=0
+            // returns ETIMEDOUT immediately without polling master epoll.
+            // A 1 ms floor wakes in microseconds if any socket is ready while
+            // capping idle timer spin to <=1 kHz.
+            wait_us = 1000ULL;
+          } else {
+            wait_us = std::clamp<uint64_t>(next_deadline_us - now, 1000ULL,
+                                           200ULL * 1000);
+          }
         }
 
         ssize_t n = poller->wait_for_events(events, 32, wait_us);
