@@ -37,6 +37,15 @@ struct FuseLLOptions {
   bool enable_flock = false;
   bool direct_io = false;
   bool writeback_cache = false;
+  // P0 FUSE tuning options (inspired by ByteFUSE/DADI/3FS):
+  bool clone_fd = true;
+  bool splice_write = true;
+  bool explicit_inval_data = false;
+  bool parallel_direct_writes = true;
+  uint32_t max_background = 256;
+  uint32_t congestion_threshold = 0;  // 0 = auto 75% of max_background
+  uint32_t max_readahead = 64U * 1024U * 1024U;
+  uint32_t max_write = 1024U * 1024U;
 };
 
 void set_fuse_ll_fs(IFileSystemFuseLL *fs);
@@ -55,6 +64,7 @@ void enable_fuse_ll_xattr_and_lock();
 void enable_fuse_ll_cloud_drive_ops();
 
 int fuse_session_loop_mt_with_photon(struct fuse_session *se, int threads,
+                                     bool clone_fd = true,
                                      void *pre_init(void *) = nullptr,
                                      void *cleanup(void *) = nullptr,
                                      void *user_data = nullptr);

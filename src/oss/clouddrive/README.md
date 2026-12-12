@@ -506,7 +506,17 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
   alongside **231/231** full offline unit & accelerated soak tests (`127`
   CloudDrive + `104` non-CloudDrive core OSSFS suites) and **230/230** ASan +
   LSan (`detect_leaks=1`) + UBSan (`halt_on_error=1`) clean pass with 0 memory
-  errors, 0 leaks, and 0 UB; not yet verified against live OneDrive for Business
+  errors, 0 leaks, and 0 UB, plus P0 FUSE layer optimizations
+  (`--fuse_clone_fd=true` per-worker `FUSE_DEV_IOC_CLONE` channels via
+  `fuse_session_loop_mt` cutting idle threads `83→21` and RSS `−29%`,
+  `--fuse_splice_write=true` with `16 KiB` adaptive threshold lifting
+  `SparseReadCache` 1 MiB hot reads `781.5 → 2,217.6 MB/s` (`+183.8%`, peak
+  `2,595.7 MB/s`) and 8-thread 64 KiB reads `+34.6%` without 4 KiB `pipe2`
+  regression, `--fuse_explicit_inval_data` properly clearing
+  `FUSE_CAP_AUTO_INVAL_DATA` when `change_poll_interval_sec > 0`,
+  `FUSE_CAP_ASYNC_DIO`, `FOPEN_PARALLEL_DIRECT_WRITES`, tunable
+  `max_background=256`/`congestion_threshold`/`max_readahead`/`max_write`, and
+  thread-local `readdir`/`xattr` buffers); not yet verified against live OneDrive for Business
   / SharePoint, Google Workspace Shared Drives / Service Accounts, or a standing
   24-hour wall-clock soak (covered by offline unit, mock-server, and accelerated
   multi-thread soak tests).

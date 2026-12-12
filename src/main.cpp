@@ -116,6 +116,8 @@ static OssFileSystem::IObjStore *create_obj_store(
   });
 }
 
+static bool g_cloud_drive_change_poll_active = false;
+
 int create_background_obj_stores() {
   const std::string &endpoint = FLAGS_oss_endpoint;
   const std::string &bucket = FLAGS_oss_bucket;
@@ -207,6 +209,9 @@ int create_background_obj_stores() {
                 FLAGS_cloud_drive_config, err);
       return cr;
     }
+    g_cloud_drive_change_poll_active =
+        options.cloud_drive_shared &&
+        options.cloud_drive_shared->config.change_poll_interval_sec > 0;
     LOG_INFO("Cloud drive mode enabled (provider=`, config=`)",
              OssFileSystem::clouddrive::provider_name(
                  options.cloud_drive_shared->config.provider),
@@ -641,6 +646,14 @@ static void parse_fuse_options() {
   fuse_opt.negative_timeout = FLAGS_negative_timeout;
   fuse_opt.direct_io = FLAGS_direct_io;
   fuse_opt.writeback_cache = FLAGS_writeback_cache;
+  fuse_opt.clone_fd = FLAGS_fuse_clone_fd;
+  fuse_opt.splice_write = FLAGS_fuse_splice_write;
+  fuse_opt.explicit_inval_data = FLAGS_fuse_explicit_inval_data;
+  fuse_opt.parallel_direct_writes = FLAGS_fuse_parallel_direct_writes;
+  fuse_opt.max_background = FLAGS_fuse_max_background;
+  fuse_opt.congestion_threshold = FLAGS_fuse_congestion_threshold;
+  fuse_opt.max_readahead = FLAGS_fuse_max_readahead;
+  fuse_opt.max_write = FLAGS_fuse_max_write;
   fuse_opt.readdirplus =
       FLAGS_readdirplus ? ReaddirplusMode::kOn : ReaddirplusMode::kOff;
   if (FLAGS_attr_timeout == 0 && fuse_opt.attr_timeout == 0 &&
@@ -654,6 +667,14 @@ static void parse_fuse_options() {
     }
     if (gflags::GetCommandLineFlagInfoOrDie("negative_timeout").is_default) {
       fuse_opt.negative_timeout = 30;
+    }
+    if (g_cloud_drive_change_poll_active &&
+        gflags::GetCommandLineFlagInfoOrDie("fuse_explicit_inval_data")
+            .is_default) {
+      fuse_opt.explicit_inval_data = true;
+      LOG_INFO(
+          "CloudDrive change_poll active: auto-enabled "
+          "fuse_explicit_inval_data (disabling FUSE_CAP_AUTO_INVAL_DATA)");
     }
   }
 
@@ -1021,7 +1042,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
 
   fs->set_fuse_session(session);
 
-  err = fuse_session_loop_mt_with_photon(session, FLAGS_fuse_threads);
+  err = fuse_session_loop_mt_with_photon(session, FLAGS_fuse_threads,
+                                         FLAGS_fuse_clone_fd);
 
   if (FLAGS_fuse_device_fd < 0) {
     fuse_session_unmount(session);

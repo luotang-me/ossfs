@@ -125,6 +125,47 @@ static bool validate_fuse_threads(const char *flagname, int32_t value) {
 }
 DEFINE_validator(fuse_threads, &validate_fuse_threads);
 
+DEFINE_OPTION(fuse_clone_fd, bool, true,
+              "Use per-worker cloned /dev/fuse fds (FUSE_DEV_IOC_CLONE) via "
+              "libfuse multi-threaded loop to reduce single-queue lock contention",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_OPTION(fuse_splice_write, bool, true,
+              "Enable FUSE_CAP_SPLICE_WRITE so FUSE_BUF_IS_FD backing-cache "
+              "reads splice zero-copy into /dev/fuse",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_OPTION(fuse_explicit_inval_data, bool, false,
+              "Enable FUSE_CAP_EXPLICIT_INVAL_DATA and clear "
+              "FUSE_CAP_AUTO_INVAL_DATA (auto-enabled in CloudDrive mode when "
+              "change_poll_interval_sec > 0)",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_OPTION(fuse_parallel_direct_writes, bool, true,
+              "Set FOPEN_PARALLEL_DIRECT_WRITES on direct_io file handles to "
+              "allow concurrent direct writes on the same file",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_OPTION(fuse_max_background, uint32, 256,
+              "Maximum number of pending FUSE background requests (readahead "
+              "and async direct I/O)",
+              kFileSystemOptions, false, true, kModeAll);
+static bool validate_fuse_max_background(const char *flagname, uint32_t value) {
+  return value >= 16 && value <= 4096;
+}
+DEFINE_validator(fuse_max_background, &validate_fuse_max_background);
+
+DEFINE_OPTION(fuse_congestion_threshold, uint32, 0,
+              "FUSE kernel congestion threshold (0 = auto 75% of "
+              "fuse_max_background)",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_OPTION(fuse_max_readahead, uint32, 64U * 1024U * 1024U,
+              "Maximum FUSE kernel readahead size in bytes",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_OPTION(fuse_max_write, uint32, 1024U * 1024U,
+              "Maximum FUSE single write request size in bytes (128KiB..4MiB)",
+              kFileSystemOptions, false, true, kModeAll);
+static bool validate_fuse_max_write(const char *flagname, uint32_t value) {
+  return value >= 128U * 1024U && value <= 4U * 1024U * 1024U;
+}
+DEFINE_validator(fuse_max_write, &validate_fuse_max_write);
+
 DEFINE_OPTION(readdirplus, bool, true, "Enable FUSE readdirplus optimization",
               kFileSystemOptions, false, false, kModeAll);
 DEFINE_OPTION(ignore_fsync, bool, true,
