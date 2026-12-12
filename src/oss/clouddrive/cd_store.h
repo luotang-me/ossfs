@@ -344,6 +344,19 @@ class CloudDriveStore : public IObjStore {
   int cloud_dl_action(const std::string &method,
                       const std::string &source_or_task_id,
                       const std::string &save_path, std::string *result_out);
+  int get_thumbnails(std::string_view path, std::string *json_out);
+  int export_pdf(std::string_view path, std::string *bytes_out);
+  int transfer_share(const std::string &share_id, const std::string &from_uk,
+                     const std::string &randsk,
+                     const std::vector<uint64_t> &fs_ids,
+                     const std::string &dst_dir);
+  int get_streaming_url(std::string_view path,
+                        const std::string &transcode_type,
+                        std::string *m3u8_out);
+  int list_by_category(int category, std::vector<DriveItem> *out,
+                       int limit = 100);
+  int list_shared_drives(
+      std::vector<std::pair<std::string, std::string>> *out);
 
   // Remote trash management (e.g. Google Drive emptyTrash / untrash).
   int empty_trash();

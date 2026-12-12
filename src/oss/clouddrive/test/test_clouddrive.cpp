@@ -19835,6 +19835,320 @@ TEST(CloudDriveStoreTest,
   }
 }
 
+TEST(CloudDriveRound2Test, Round2AdminExtendedSixApiCommands) {
+  // 1) OneDrive: cd-thumbnails + cd-export-pdf (inline base64, file write,
+  //    oversize guard, space-containing paths, and help listing).
+  {
+    TempDirGuard tmp("cd_r2_admin_od");
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kOneDrive;
+    cfg.client_id = "cid";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "tok";
+    cfg.access_token_expiry = static_cast<int64_t>(::time(nullptr)) + 3600;
+    cfg.api_base_url = "https://graph.mock.local/v1.0";
+    cfg.admin_socket_path = tmp.path() + "/od.sock";
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    bool return_huge_pdf = false;
+    auto shared = make_cloud_drive_shared(cfg);
+    {
+      std::lock_guard<std::mutex> lk(shared->admin_rpc_mu);
+      shared->admin_store_factory = [&]() -> std::unique_ptr<CloudDriveStore> {
+        auto tr = std::make_unique<FakeHttpTransport>(
+            [&](const FakeHttpTransport::RecordedRequest &req,
+                HttpResponse &resp) -> int {
+              if (req.url.find("/me/drive") != std::string::npos &&
+                  req.url.find("/root") == std::string::npos) {
+                resp.status = 200;
+                resp.body = R"({"id":"drv-1","driveType":"personal"})";
+                return 0;
+              }
+              if (req.url.find("/drives/drv-1/root?") != std::string::npos ||
+                  req.url == "https://graph.mock.local/v1.0/drives/drv-1/root") {
+                resp.status = 200;
+                resp.body = R"({"id":"root-1","name":"root","folder":{}})";
+                return 0;
+              }
+              if (req.url.find("my%20report.docx") != std::string::npos ||
+                  req.url.find("/items/root-1/children") != std::string::npos) {
+                if (req.url.find("/children") != std::string::npos) {
+                  resp.status = 200;
+                  resp.body =
+                      R"({"value":[{"id":"od-doc-1","name":"my report.docx","size":1024,"file":{}}]})";
+                } else {
+                  resp.status = 200;
+                  resp.body =
+                      R"({"id":"od-doc-1","name":"my report.docx","size":1024,"file":{}})";
+                }
+                return 0;
+              }
+              if (req.url.find("/items/od-doc-1/thumbnails") !=
+                  std::string::npos) {
+                resp.status = 200;
+                resp.body =
+                    R"({"value":[{"id":"0","small":{"url":"https://cdn.mock/s.jpg"}}]})";
+                return 0;
+              }
+              if (req.url.find("/items/od-doc-1/content?format=pdf") !=
+                  std::string::npos) {
+                resp.status = 302;
+                resp.headers.push_back({"Location", "https://cdn.mock/doc.pdf"});
+                return 0;
+              }
+              if (req.url == "https://cdn.mock/doc.pdf") {
+                bool has_auth = false;
+                for (const auto &h : req.headers) {
+                  if (ascii_equals_ignore_case(h.name, "Authorization")) {
+                    has_auth = true;
+                  }
+                }
+                EXPECT_FALSE(has_auth);
+                resp.status = 200;
+                resp.body = return_huge_pdf ? std::string(750 * 1024, 'P')
+                                            : std::string("%PDF-1.7\nMOCKPDF");
+                return 0;
+              }
+              resp.status = 404;
+              return 0;
+            });
+        auto api = new_onedrive_api(cfg, shared->tokens, std::move(tr),
+                                    shared->download_urls,
+                                    shared->provider_shared);
+        return std::make_unique<CloudDriveStore>(shared, std::move(api),
+                                                 ObjStoreOptions{});
+      };
+    }
+
+    std::string resp;
+    ASSERT_EQ(send_admin_command(cfg.admin_socket_path, "help", &resp), 0);
+    EXPECT_NE(resp.find("cd-thumbnails"), std::string::npos);
+    EXPECT_NE(resp.find("cd-export-pdf"), std::string::npos);
+    EXPECT_NE(resp.find("cd-transfer-share"), std::string::npos);
+    EXPECT_NE(resp.find("cd-streaming-url"), std::string::npos);
+    EXPECT_NE(resp.find("cd-category-list"), std::string::npos);
+    EXPECT_NE(resp.find("cd-shared-drives"), std::string::npos);
+
+    ASSERT_EQ(send_admin_command(cfg.admin_socket_path,
+                                 "cd-thumbnails \"/my report.docx\"", &resp),
+              0);
+    EXPECT_NE(resp.find("https://cdn.mock/s.jpg"), std::string::npos);
+
+    // Inline base64 export.
+    ASSERT_EQ(send_admin_command(cfg.admin_socket_path,
+                                 "cd-export-pdf \"/my report.docx\"", &resp),
+              0);
+    EXPECT_NE(resp.find("\"size\":16"), std::string::npos);
+    EXPECT_NE(resp.find("\"base64\":\"" +
+                        base64_encode(reinterpret_cast<const uint8_t *>(
+                                          "%PDF-1.7\nMOCKPDF"),
+                                      16) +
+                        "\""),
+              std::string::npos);
+
+    // File output export (handles spaces in both remote and local paths).
+    std::string pdf_out = tmp.path() + "/exported report.pdf";
+    ASSERT_EQ(send_admin_command(cfg.admin_socket_path,
+                                 "cd-export-pdf \"/my report.docx\" \"" +
+                                     pdf_out + "\"",
+                                 &resp),
+              0);
+    EXPECT_NE(resp.find("OK exported 16 bytes"), std::string::npos);
+    std::ifstream ifs(pdf_out, std::ios::binary);
+    std::string on_disk((std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
+    EXPECT_EQ(on_disk, "%PDF-1.7\nMOCKPDF");
+
+    // Oversize inline guard rejects >700 KiB unless out_file is given.
+    return_huge_pdf = true;
+    ASSERT_EQ(send_admin_command(cfg.admin_socket_path,
+                                 "cd-export-pdf \"/my report.docx\"", &resp),
+              0);
+    EXPECT_NE(resp.find("ERROR pdf too large"), std::string::npos);
+  }
+
+  // 2) Baidu: cd-transfer-share, cd-streaming-url, cd-category-list.
+  {
+    TempDirGuard tmp("cd_r2_admin_bd");
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kBaidu;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "tok";
+    cfg.access_token_expiry = static_cast<int64_t>(::time(nullptr)) + 3600;
+    cfg.cookie_bduss = "bduss_val";
+    cfg.cookie_stoken = "stoken_val";
+    cfg.api_base_url = "https://pan.mock.local";
+    cfg.admin_socket_path = tmp.path() + "/bd.sock";
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    std::string last_transfer_body;
+    std::string last_transfer_cookie;
+    std::string last_stream_url;
+    std::string last_cat_url;
+    auto shared = make_cloud_drive_shared(cfg);
+    // Pre-populate /saved in id_cache to verify cd-transfer-share invalidates it.
+    DriveItem saved_dir;
+    saved_dir.id = "/saved";
+    saved_dir.name = "saved";
+    saved_dir.is_dir = true;
+    shared->id_cache->put("/saved", saved_dir);
+
+    {
+      std::lock_guard<std::mutex> lk(shared->admin_rpc_mu);
+      shared->admin_store_factory = [&]() -> std::unique_ptr<CloudDriveStore> {
+        auto tr = std::make_unique<FakeHttpTransport>(
+            [&](const FakeHttpTransport::RecordedRequest &req,
+                HttpResponse &resp) -> int {
+              if (req.url.find("/share/transfer?") != std::string::npos) {
+                last_transfer_body = req.body;
+                last_transfer_cookie.clear();
+                for (const auto &h : req.headers) {
+                  if (ascii_equals_ignore_case(h.name, "Cookie")) {
+                    last_transfer_cookie = h.value;
+                  }
+                }
+                resp.status = 200;
+                resp.body = R"({"errno":0})";
+                return 0;
+              }
+              if (req.url.find("method=list") != std::string::npos) {
+                resp.status = 200;
+                resp.body =
+                    R"({"errno":0,"list":[{"fs_id":77,"path":"/clip.mp4","server_filename":"clip.mp4","size":4096,"isdir":0}]})";
+                return 0;
+              }
+              if (req.url.find("method=streaming") != std::string::npos) {
+                last_stream_url = req.url;
+                resp.status = 200;
+                resp.body = "#EXTM3U\n#EXTINF:10,\nseg0.ts\n";
+                return 0;
+              }
+              if (req.url.find("method=categorylist") != std::string::npos) {
+                last_cat_url = req.url;
+                resp.status = 200;
+                resp.body =
+                    R"({"errno":0,"info":[{"fs_id":77,"path":"/clip.mp4","server_filename":"clip.mp4","size":4096,"isdir":0}]})";
+                return 0;
+              }
+              resp.status = 404;
+              return 0;
+            });
+        auto api = new_baidu_drive_api(cfg, shared->tokens, std::move(tr),
+                                       shared->download_urls,
+                                       shared->provider_shared);
+        return std::make_unique<CloudDriveStore>(shared, std::move(api),
+                                                 ObjStoreOptions{});
+      };
+    }
+
+    std::string resp;
+    ASSERT_EQ(send_admin_command(
+                  cfg.admin_socket_path,
+                  "cd-transfer-share sh99 uk77 rsk_abc 1001,1002 /saved",
+                  &resp),
+              0);
+    EXPECT_NE(resp.find("OK transferred 2 item(s) to /saved"),
+              std::string::npos);
+    EXPECT_NE(last_transfer_body.find("1001"), std::string::npos);
+    EXPECT_NE(last_transfer_body.find("1002"), std::string::npos);
+    EXPECT_NE(last_transfer_cookie.find("BDCLND=rsk_abc"), std::string::npos);
+    // /saved should have been invalidated from id_cache.
+    DriveItem dummy;
+    EXPECT_FALSE(shared->id_cache->get("/saved", &dummy));
+
+    // Dash '-' means empty randsk (no BDCLND cookie).
+    ASSERT_EQ(send_admin_command(
+                  cfg.admin_socket_path,
+                  "cd-transfer-share sh99 uk77 - 1001 /saved", &resp),
+              0);
+    EXPECT_NE(resp.find("OK transferred 1 item(s)"), std::string::npos);
+    EXPECT_EQ(last_transfer_cookie.find("BDCLND="), std::string::npos);
+
+    // Invalid fs_ids rejected cleanly.
+    ASSERT_EQ(send_admin_command(
+                  cfg.admin_socket_path,
+                  "cd-transfer-share sh99 uk77 - 1001,bad /saved", &resp),
+              0);
+    EXPECT_NE(resp.find("ERROR invalid fs_id"), std::string::npos);
+
+    // cd-streaming-url with explicit transcode type.
+    ASSERT_EQ(send_admin_command(
+                  cfg.admin_socket_path,
+                  "cd-streaming-url /clip.mp4 M3U8_AUTO_720", &resp),
+              0);
+    EXPECT_NE(last_stream_url.find("type=M3U8_AUTO_720"), std::string::npos);
+    EXPECT_NE(resp.find("#EXTM3U"), std::string::npos);
+    EXPECT_NE(resp.find("\"type\":\"M3U8_AUTO_720\""), std::string::npos);
+
+    // cd-category-list with named alias and limit.
+    ASSERT_EQ(send_admin_command(cfg.admin_socket_path,
+                                 "cd-category-list video 50", &resp),
+              0);
+    EXPECT_NE(last_cat_url.find("category=1"), std::string::npos);
+    EXPECT_NE(last_cat_url.find("limit=50"), std::string::npos);
+    EXPECT_NE(resp.find("\"category\":1"), std::string::npos);
+    EXPECT_NE(resp.find("\"name\":\"clip.mp4\""), std::string::npos);
+
+    // Invalid category rejected.
+    ASSERT_EQ(send_admin_command(cfg.admin_socket_path,
+                                 "cd-category-list 99", &resp),
+              0);
+    EXPECT_NE(resp.find("ERROR invalid category"), std::string::npos);
+  }
+
+  // 3) Google Drive: cd-shared-drives.
+  {
+    TempDirGuard tmp("cd_r2_admin_gd");
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "tok";
+    cfg.access_token_expiry = static_cast<int64_t>(::time(nullptr)) + 3600;
+    cfg.api_base_url = "https://gd.mock.local/drive/v3";
+    cfg.admin_socket_path = tmp.path() + "/gd.sock";
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    auto shared = make_cloud_drive_shared(cfg);
+    {
+      std::lock_guard<std::mutex> lk(shared->admin_rpc_mu);
+      shared->admin_store_factory = [&]() -> std::unique_ptr<CloudDriveStore> {
+        auto tr = std::make_unique<FakeHttpTransport>(
+            [&](const FakeHttpTransport::RecordedRequest &req,
+                HttpResponse &resp) -> int {
+              if (req.url.find("/drives?pageSize=100") != std::string::npos) {
+                resp.status = 200;
+                resp.body =
+                    R"({"drives":[{"id":"td-1","name":"Engineering"},{"id":"td-2","name":"Finance"}]})";
+                return 0;
+              }
+              resp.status = 404;
+              return 0;
+            });
+        auto api = new_google_drive_api(cfg, shared->tokens, std::move(tr),
+                                        shared->provider_shared);
+        return std::make_unique<CloudDriveStore>(shared, std::move(api),
+                                                 ObjStoreOptions{});
+      };
+    }
+
+    std::string resp;
+    ASSERT_EQ(send_admin_command(cfg.admin_socket_path, "cd-shared-drives",
+                                 &resp),
+              0);
+    EXPECT_NE(resp.find("\"count\":2"), std::string::npos);
+    EXPECT_NE(resp.find("\"id\":\"td-1\""), std::string::npos);
+    EXPECT_NE(resp.find("\"name\":\"Engineering\""), std::string::npos);
+    EXPECT_NE(resp.find("\"id\":\"td-2\""), std::string::npos);
+  }
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

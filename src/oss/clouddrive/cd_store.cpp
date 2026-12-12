@@ -741,6 +741,34 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     return !arg1->empty() && !arg2->empty();
   };
 
+  auto split_args_quoted = [&](std::string_view s) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < s.size()) {
+      while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
+      if (i >= s.size()) break;
+      if (s[i] == '"' || s[i] == '\'') {
+        char q = s[i++];
+        std::string tok;
+        while (i < s.size() && s[i] != q) {
+          if (q == '"' && s[i] == '\\' && i + 1 < s.size()) {
+            tok.push_back(s[++i]);
+            i++;
+            continue;
+          }
+          tok.push_back(s[i++]);
+        }
+        if (i < s.size() && s[i] == q) i++;
+        out.push_back(std::move(tok));
+      } else {
+        size_t start = i;
+        while (i < s.size() && s[i] != ' ' && s[i] != '\t') i++;
+        out.emplace_back(s.substr(start, i - start));
+      }
+    }
+    return out;
+  };
+
   std::string_view trimmed = trim_ws(cmd_line);
   if (trimmed.empty()) return "ERROR empty command\n";
   size_t first_sp = trimmed.find_first_of(" \t");
@@ -764,7 +792,11 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
            "<perm_id> <role> [expiration_iso], cd-checkout <path>, "
            "cd-checkin <path> [comment], cd-rapid-upload <path> <md5> "
            "<slice_md5> <size>, cd-cloud-dl <add|list|cancel> [arg1] [arg2], "
-           "cd-search <query>, cd-empty-trash, cd-untrash <item_id>\n";
+           "cd-search <query>, cd-thumbnails <path>, cd-export-pdf <path> "
+           "[out_file], cd-transfer-share <share_id> <from_uk> <randsk|-> "
+           "<fs_ids_csv> <dst_dir>, cd-streaming-url <path> [transcode_type], "
+           "cd-category-list <1-7|video|audio|image|doc|app|other|bt> [limit], "
+           "cd-shared-drives, cd-empty-trash, cd-untrash <item_id>\n";
   }
 
   if (cmd == "cd-status") {
@@ -1124,13 +1156,15 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
   }
 
   if (cmd == "cd-checkin") {
-    if (toks.size() < 2) return "ERROR usage: cd-checkin <path> [comment]\n";
-    std::string arg_path = unquote_arg(toks[1]);
+    auto args = split_args_quoted(rest);
+    if (args.empty()) return "ERROR usage: cd-checkin <path> [comment]\n";
+    std::string arg_path = args[0];
     std::string comment;
-    if (toks.size() >= 3) {
-      size_t pos = rest.find(toks[2]);
-      comment = pos != std::string_view::npos ? std::string(rest.substr(pos))
-                                              : toks[2];
+    if (args.size() >= 2) {
+      for (size_t i = 1; i < args.size(); i++) {
+        if (i > 1) comment.push_back(' ');
+        comment += args[i];
+      }
     }
     int rr = run_admin_store_op([&](CloudDriveStore *store) {
       return store->checkin_item(arg_path, comment);
@@ -1198,6 +1232,227 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
       out += "{\"id\":\"" + json_escape(items[i].id) + "\",\"name\":\"" +
              json_escape(items[i].name) + "\",\"size\":" +
              std::to_string(items[i].size) + "}";
+    }
+    out += "]}\n";
+    return out;
+  }
+
+  if (cmd == "cd-thumbnails") {
+    std::string arg_path = unquote_arg(rest);
+    if (arg_path.empty()) return "ERROR usage: cd-thumbnails <path>\n";
+    std::string json_body;
+    int rr = run_admin_store_op([&](CloudDriveStore *store) {
+      return store->get_thumbnails(arg_path, &json_body);
+    });
+    if (rr < 0) {
+      return "ERROR " + std::to_string(rr) + " (" +
+             std::string(strerror(-rr)) + ")\n";
+    }
+    while (!json_body.empty() &&
+           (json_body.back() == '\n' || json_body.back() == '\r')) {
+      json_body.pop_back();
+    }
+    if (json_body.empty()) json_body = "{}";
+    return json_body + "\n";
+  }
+
+  if (cmd == "cd-export-pdf") {
+    auto args = split_args_quoted(rest);
+    if (args.empty() || args.size() > 2) {
+      return "ERROR usage: cd-export-pdf <path> [out_file]\n";
+    }
+    const std::string &arg_path = args[0];
+    const std::string out_file = args.size() == 2 ? args[1] : std::string();
+    std::string pdf_bytes;
+    int rr = run_admin_store_op([&](CloudDriveStore *store) {
+      return store->export_pdf(arg_path, &pdf_bytes);
+    });
+    if (rr < 0) {
+      return "ERROR " + std::to_string(rr) + " (" +
+             std::string(strerror(-rr)) + ")\n";
+    }
+    if (!out_file.empty()) {
+      int fd = ::open(out_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                      0644);
+      if (fd < 0) {
+        int err = -errno;
+        return "ERROR " + std::to_string(err) + " (" +
+               std::string(strerror(-err)) + ")\n";
+      }
+      size_t written = 0;
+      int werr = 0;
+      while (written < pdf_bytes.size()) {
+        ssize_t n = ::write(fd, pdf_bytes.data() + written,
+                            pdf_bytes.size() - written);
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          werr = -errno;
+          break;
+        }
+        written += static_cast<size_t>(n);
+      }
+      if (::close(fd) != 0 && werr == 0) werr = -errno;
+      if (werr < 0) {
+        return "ERROR " + std::to_string(werr) + " (" +
+               std::string(strerror(-werr)) + ")\n";
+      }
+      return "OK exported " + std::to_string(pdf_bytes.size()) +
+             " bytes to " + out_file + "\n";
+    }
+    constexpr size_t kMaxInlinePdfBytes = 700 * 1024;
+    if (pdf_bytes.size() > kMaxInlinePdfBytes) {
+      return "ERROR pdf too large (" + std::to_string(pdf_bytes.size()) +
+             " bytes) for inline base64; specify <out_file>\n";
+    }
+    std::string b64 = base64_encode(
+        reinterpret_cast<const uint8_t *>(pdf_bytes.data()), pdf_bytes.size());
+    return "{\"path\":\"" + json_escape(arg_path) +
+           "\",\"size\":" + std::to_string(pdf_bytes.size()) +
+           ",\"base64\":\"" + b64 + "\"}\n";
+  }
+
+  if (cmd == "cd-transfer-share") {
+    auto args = split_args_quoted(rest);
+    if (args.size() < 5) {
+      return "ERROR usage: cd-transfer-share <share_id> <from_uk> <randsk|-> "
+             "<fs_ids_csv> <dst_dir>\n";
+    }
+    const std::string &share_id = args[0];
+    const std::string &from_uk = args[1];
+    std::string randsk = (args[2] == "-") ? std::string() : args[2];
+    const std::string &fs_csv = args[3];
+    const std::string &dst_dir = args[4];
+    std::vector<uint64_t> fs_ids;
+    size_t pos = 0;
+    while (pos <= fs_csv.size()) {
+      size_t comma = fs_csv.find(',', pos);
+      std::string_view part =
+          (comma == std::string::npos)
+              ? std::string_view(fs_csv).substr(pos)
+              : std::string_view(fs_csv).substr(pos, comma - pos);
+      part = trim_ws(part);
+      if (part.empty()) {
+        return "ERROR invalid fs_ids_csv: empty element\n";
+      }
+      uint64_t val = 0;
+      for (char ch : part) {
+        if (ch < '0' || ch > '9') {
+          return "ERROR invalid fs_id: " + std::string(part) + "\n";
+        }
+        uint64_t digit = static_cast<uint64_t>(ch - '0');
+        if (val > (UINT64_MAX - digit) / 10) {
+          return "ERROR fs_id overflow: " + std::string(part) + "\n";
+        }
+        val = val * 10 + digit;
+      }
+      fs_ids.push_back(val);
+      if (comma == std::string::npos) break;
+      pos = comma + 1;
+    }
+    if (fs_ids.empty()) {
+      return "ERROR usage: cd-transfer-share <share_id> <from_uk> <randsk|-> "
+             "<fs_ids_csv> <dst_dir>\n";
+    }
+    int rr = run_admin_store_op([&](CloudDriveStore *store) {
+      return store->transfer_share(share_id, from_uk, randsk, fs_ids, dst_dir);
+    });
+    if (rr < 0) {
+      return "ERROR " + std::to_string(rr) + " (" +
+             std::string(strerror(-rr)) + ")\n";
+    }
+    return "OK transferred " + std::to_string(fs_ids.size()) + " item(s) to " +
+           dst_dir + "\n";
+  }
+
+  if (cmd == "cd-streaming-url") {
+    auto args = split_args_quoted(rest);
+    if (args.empty() || args.size() > 2) {
+      return "ERROR usage: cd-streaming-url <path> [transcode_type]\n";
+    }
+    const std::string &arg_path = args[0];
+    std::string ttype =
+        (args.size() == 2 && !args[1].empty()) ? args[1] : std::string();
+    std::string m3u8;
+    int rr = run_admin_store_op([&](CloudDriveStore *store) {
+      return store->get_streaming_url(arg_path, ttype, &m3u8);
+    });
+    if (rr < 0) {
+      return "ERROR " + std::to_string(rr) + " (" +
+             std::string(strerror(-rr)) + ")\n";
+    }
+    return "{\"path\":\"" + json_escape(arg_path) + "\",\"type\":\"" +
+           json_escape(ttype.empty() ? std::string("M3U8_AUTO_1080") : ttype) +
+           "\",\"content\":\"" + json_escape(m3u8) + "\"}\n";
+  }
+
+  if (cmd == "cd-category-list") {
+    auto args = split_args_quoted(rest);
+    if (args.empty() || args.size() > 2) {
+      return "ERROR usage: cd-category-list "
+             "<1-7|video|audio|image|doc|app|other|bt> [limit]\n";
+    }
+    std::string cat_s = args[0];
+    for (char &ch : cat_s) {
+      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    int cat = 0;
+    if (cat_s == "1" || cat_s == "video") cat = 1;
+    else if (cat_s == "2" || cat_s == "audio") cat = 2;
+    else if (cat_s == "3" || cat_s == "image") cat = 3;
+    else if (cat_s == "4" || cat_s == "doc" || cat_s == "document") cat = 4;
+    else if (cat_s == "5" || cat_s == "app") cat = 5;
+    else if (cat_s == "6" || cat_s == "other") cat = 6;
+    else if (cat_s == "7" || cat_s == "bt") cat = 7;
+    if (cat < 1 || cat > 7) {
+      return "ERROR invalid category: " + args[0] + " (expected 1-7 or "
+             "video|audio|image|doc|app|other|bt)\n";
+    }
+    int limit = 100;
+    if (args.size() == 2) {
+      char *endp = nullptr;
+      long parsed = std::strtol(args[1].c_str(), &endp, 10);
+      if (!endp || *endp != '\0' || parsed <= 0) {
+        return "ERROR invalid limit: " + args[1] + "\n";
+      }
+      limit = static_cast<int>(std::min<long>(parsed, 1000));
+    }
+    std::vector<DriveItem> items;
+    int rr = run_admin_store_op([&](CloudDriveStore *store) {
+      return store->list_by_category(cat, &items, limit);
+    });
+    if (rr < 0) {
+      return "ERROR " + std::to_string(rr) + " (" +
+             std::string(strerror(-rr)) + ")\n";
+    }
+    std::string out = "{\"category\":" + std::to_string(cat) +
+                      ",\"count\":" + std::to_string(items.size()) +
+                      ",\"items\":[";
+    for (size_t i = 0; i < items.size(); i++) {
+      if (i > 0) out += ',';
+      out += "{\"id\":\"" + json_escape(items[i].id) + "\",\"name\":\"" +
+             json_escape(items[i].name) + "\",\"size\":" +
+             std::to_string(items[i].size) + ",\"is_dir\":" +
+             std::string(items[i].is_dir ? "true" : "false") + "}";
+    }
+    out += "]}\n";
+    return out;
+  }
+
+  if (cmd == "cd-shared-drives") {
+    std::vector<std::pair<std::string, std::string>> drives;
+    int rr = run_admin_store_op([&](CloudDriveStore *store) {
+      return store->list_shared_drives(&drives);
+    });
+    if (rr < 0) {
+      return "ERROR " + std::to_string(rr) + " (" +
+             std::string(strerror(-rr)) + ")\n";
+    }
+    std::string out = "{\"count\":" + std::to_string(drives.size()) +
+                      ",\"drives\":[";
+    for (size_t i = 0; i < drives.size(); i++) {
+      if (i > 0) out += ',';
+      out += "{\"id\":\"" + json_escape(drives[i].first) + "\",\"name\":\"" +
+             json_escape(drives[i].second) + "\"}";
     }
     out += "]}\n";
     return out;
@@ -5449,6 +5704,81 @@ int CloudDriveStore::cloud_dl_action(const std::string &method,
   if (is_offline()) return -EHOSTUNREACH;
   int r = api_->cloud_dl_action(method, source_or_task_id, save_path,
                                 result_out);
+  note_network_result(r);
+  return r;
+}
+
+int CloudDriveStore::get_thumbnails(std::string_view path,
+                                    std::string *json_out) {
+  if (!json_out) return -EINVAL;
+  if (is_offline()) return -EHOSTUNREACH;
+  std::string norm = canonicalize_path(path);
+  DriveItem item;
+  int r = resolve_path(norm, &item);
+  if (r < 0) return r;
+  r = api_->get_thumbnails(item, json_out);
+  note_network_result(r);
+  return r;
+}
+
+int CloudDriveStore::export_pdf(std::string_view path, std::string *bytes_out) {
+  if (!bytes_out) return -EINVAL;
+  if (is_offline()) return -EHOSTUNREACH;
+  std::string norm = canonicalize_path(path);
+  DriveItem item;
+  int r = resolve_path(norm, &item);
+  if (r < 0) return r;
+  r = api_->export_pdf(item, bytes_out);
+  note_network_result(r);
+  return r;
+}
+
+int CloudDriveStore::transfer_share(const std::string &share_id,
+                                    const std::string &from_uk,
+                                    const std::string &randsk,
+                                    const std::vector<uint64_t> &fs_ids,
+                                    const std::string &dst_dir) {
+  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (share_id.empty() || from_uk.empty() || fs_ids.empty()) return -EINVAL;
+  int r = api_->transfer_share(share_id, from_uk, randsk, fs_ids, dst_dir);
+  note_network_result(r);
+  if (r == 0) {
+    std::string norm =
+        dst_dir.empty() ? std::string("/") : canonicalize_path(dst_dir);
+    if (shared_->id_cache) shared_->id_cache->erase_subtree(norm);
+    shared_->record_pending_invalidation(norm);
+  }
+  return r;
+}
+
+int CloudDriveStore::get_streaming_url(std::string_view path,
+                                       const std::string &transcode_type,
+                                       std::string *m3u8_out) {
+  if (!m3u8_out) return -EINVAL;
+  if (is_offline()) return -EHOSTUNREACH;
+  std::string norm = canonicalize_path(path);
+  DriveItem item;
+  int r = resolve_path(norm, &item);
+  if (r < 0) return r;
+  r = api_->get_streaming_url(item, transcode_type, m3u8_out);
+  note_network_result(r);
+  return r;
+}
+
+int CloudDriveStore::list_by_category(int category, std::vector<DriveItem> *out,
+                                      int limit) {
+  if (!out || category < 1 || category > 7) return -EINVAL;
+  if (is_offline()) return -EHOSTUNREACH;
+  int r = api_->list_by_category(category, out, limit);
+  note_network_result(r);
+  return r;
+}
+
+int CloudDriveStore::list_shared_drives(
+    std::vector<std::pair<std::string, std::string>> *out) {
+  if (!out) return -EINVAL;
+  if (is_offline()) return -EHOSTUNREACH;
+  int r = api_->list_shared_drives(out);
   note_network_result(r);
   return r;
 }

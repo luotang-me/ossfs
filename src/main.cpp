@@ -1412,9 +1412,13 @@ int main(int argc, char *argv[]) {
   CLI::App *sub_cd_admin = app.add_subcommand(
       "admin",
       "Send live control commands to a running CloudDrive mount over its UDS "
-      "admin socket (cd-status, cd-forget, cd-refresh, cd-poll-now, cd-queue, "
-      "cd-resolve-conflict, cd-read-cache-purge, cd-versions, "
-      "cd-restore-version, cd-empty-trash, cd-untrash).");
+      "admin socket (run `help` for full list: cd-status, cd-forget, "
+      "cd-refresh, cd-poll-now, cd-queue, cd-resolve-conflict, "
+      "cd-read-cache-purge, cd-versions, cd-restore-version, "
+      "cd-delete-version, cd-keep-version, cd-modify-label, cd-update-perm, "
+      "cd-checkout, cd-checkin, cd-rapid-upload, cd-cloud-dl, cd-search, "
+      "cd-thumbnails, cd-export-pdf, cd-transfer-share, cd-streaming-url, "
+      "cd-category-list, cd-shared-drives, cd-empty-trash, cd-untrash).");
   sub_cd_admin
       ->add_option("-s,--socket", cd_admin_socket,
                    "Path to CloudDrive admin_socket_path UDS socket")
@@ -1861,7 +1865,23 @@ int main(int argc, char *argv[]) {
     std::string cmd_line;
     for (size_t i = 0; i < cd_admin_args.size(); i++) {
       if (i > 0) cmd_line += ' ';
-      cmd_line += cd_admin_args[i];
+      const std::string &arg = cd_admin_args[i];
+      bool needs_quote =
+          (i > 0) &&
+          (arg.find_first_of(" \t\"") != std::string::npos) &&
+          !(arg.size() >= 2 &&
+            ((arg.front() == '"' && arg.back() == '"') ||
+             (arg.front() == '\'' && arg.back() == '\'')));
+      if (needs_quote) {
+        cmd_line += '"';
+        for (char c : arg) {
+          if (c == '"' || c == '\\') cmd_line += '\\';
+          cmd_line += c;
+        }
+        cmd_line += '"';
+      } else {
+        cmd_line += arg;
+      }
     }
     std::string resp;
     int ar = OssFileSystem::clouddrive::send_admin_command(cd_admin_socket,
