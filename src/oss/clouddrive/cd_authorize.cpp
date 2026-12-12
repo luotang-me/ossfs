@@ -32,10 +32,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 #include "cd_json.h"
@@ -77,19 +79,20 @@ OneDriveEndpoints onedrive_endpoints_for_region(std::string_view region) {
   std::string lower(region);
   std::transform(lower.begin(), lower.end(), lower.begin(),
                  [](unsigned char c) { return std::tolower(c); });
-  if (lower == "cn") {
+  if (lower == "cn" || lower == "china" || lower == "21vianet") {
     return {"https://login.chinacloudapi.cn",
             "https://microsoftgraph.chinacloudapi.cn/v1.0"};
   }
-  if (lower == "us") {
+  if (lower == "us" || lower == "usgov" || lower == "gcc" ||
+      lower == "gcchigh") {
     return {"https://login.microsoftonline.us",
             "https://graph.microsoft.us/v1.0"};
   }
-  if (lower == "us_dod") {
+  if (lower == "us_dod" || lower == "dod") {
     return {"https://login.microsoftonline.us",
             "https://dod-graph.microsoft.us/v1.0"};
   }
-  if (lower == "de") {
+  if (lower == "de" || lower == "germany") {
     return {"https://login.microsoftonline.de",
             "https://graph.microsoft.de/v1.0"};
   }
@@ -604,15 +607,18 @@ int resolve_authorize_params(
     p.scope = normalize_onedrive_scopes(raw_scope, disable_site);
 
     OneDriveEndpoints ep = onedrive_endpoints_for_region(p.region);
+    std::string enc_tenant = url_encode(p.tenant);
     p.auth_url = first_non_empty(
         {opts.auth_url, e_auth,
-         std::string(ep.login_base) + "/" + p.tenant + "/oauth2/v2.0/authorize"});
+         std::string(ep.login_base) + "/" + enc_tenant +
+             "/oauth2/v2.0/authorize"});
     p.token_url = first_non_empty(
         {opts.token_url, e_token, cfg_token_url,
-         std::string(ep.login_base) + "/" + p.tenant + "/oauth2/v2.0/token"});
+         std::string(ep.login_base) + "/" + enc_tenant +
+             "/oauth2/v2.0/token"});
     p.device_code_url = first_non_empty(
         {opts.device_code_url,
-         std::string(ep.login_base) + "/" + p.tenant +
+         std::string(ep.login_base) + "/" + enc_tenant +
              "/oauth2/v2.0/devicecode"});
     p.api_base_url = strip_trailing_slashes(
         first_non_empty({opts.api_base_url, cfg_api_base, ep.graph_base}));
@@ -1051,8 +1057,26 @@ int graph_get_json(IHttpTransport *transport, const std::string &url,
   req.accept_gzip = true;
 
   HttpResponse resp;
-  int r = transport->send(req, resp);
-  if (http_status_out) *http_status_out = resp.status;
+  int r = 0;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    resp.clear();
+    r = transport->send(req, resp);
+    if (http_status_out) *http_status_out = resp.status;
+    if (r == 0 && (resp.ok() ||
+                   (resp.status != 429 && resp.status != 503 &&
+                    resp.status != 509 && resp.status < 500))) {
+      break;
+    }
+    if (attempt + 1 < 3) {
+      uint64_t wait_ms = static_cast<uint64_t>(attempt + 1) * 1000ULL;
+      std::string_view ra = resp.header("Retry-After");
+      if (!ra.empty()) {
+        int sec = std::atoi(std::string(ra).c_str());
+        if (sec > 0 && sec <= 30) wait_ms = static_cast<uint64_t>(sec) * 1000ULL;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+    }
+  }
   if (r < 0) {
     if (error) *error = "HTTP request failed: " + std::to_string(r);
     return r;
@@ -1877,7 +1901,9 @@ int run_authorize_command(const AuthorizeOptions &opts_in) {
   PhotonTransportOptions topts;
   topts.verify_peer = opts.tls_verify;
   topts.ca_file = opts.ca_file;
-  topts.user_agent = "ossfs2-clouddrive-auth/1.0";
+  topts.user_agent = (params.provider == Provider::kOneDrive)
+                         ? "NONISV|AlibabaCloud|ossfs2/2.0"
+                         : "ossfs2-clouddrive-auth/1.0";
   PhotonHttpTransport transport(topts);
 
   OAuthTokenResult tok;

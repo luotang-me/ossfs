@@ -737,13 +737,15 @@ int UploadJournal::begin_upload(const std::string &norm_path,
     if (eit != entries_.end() && in_flight_.count(candidate_id) == 0 &&
         eit->second.state == JournalState::kRetryPending &&
         eit->second.content_sha256 == hash && verify_data_file(eit->second)) {
-      eit->second.state = JournalState::kUploading;
-      eit->second.attempts++;
-      eit->second.updated_at = time(nullptr);
-      if (!parent_id.empty()) eit->second.parent_id = parent_id;
-      if (!name.empty()) eit->second.name = name;
-      int pr = persist_entry_locked(eit->second);
+      UploadJournalEntry updated = eit->second;
+      updated.state = JournalState::kUploading;
+      updated.attempts++;
+      updated.updated_at = time(nullptr);
+      if (!parent_id.empty()) updated.parent_id = parent_id;
+      if (!name.empty()) updated.name = name;
+      int pr = persist_entry_locked(updated);
       if (pr < 0) return pr;
+      eit->second = std::move(updated);
       in_flight_.insert(candidate_id);
       in_flight_paths_.insert(norm_path);
       *out_entry = eit->second;
@@ -1585,28 +1587,38 @@ bool UploadJournal::rekey_queued_new_entry(
       return false;
     }
 
-    // Supersede any older queued entry already sitting at new_path.
+    // Validate any older entry at new_path before persisting so memory state
+    // stays untouched if persist_entry_locked fails.
+    std::string supersede_id;
     auto dpit = path_to_id_.find(new_path);
     if (dpit != path_to_id_.end() && dpit->second != eit->first) {
       auto deit = entries_.find(dpit->second);
       if (deit != entries_.end()) {
         if (in_flight_.count(deit->first) != 0) return false;
         if (deit->second.state == JournalState::kRetryPending) {
-          superseded_ids.push_back(deit->first);
-          entries_.erase(deit);
+          supersede_id = deit->first;
         }
       }
-      path_to_id_.erase(dpit);
     }
 
     std::string eid = eit->first;
-    eit->second.path = new_path;
-    eit->second.parent_id = new_parent_id;
-    eit->second.name = new_name;
-    eit->second.target_id = dst_target_id;
-    eit->second.expected_version = dst_expected_version;
-    eit->second.updated_at = time(nullptr);
-    if (persist_entry_locked(eit->second) < 0) return false;
+    UploadJournalEntry updated = eit->second;
+    updated.path = new_path;
+    updated.parent_id = new_parent_id;
+    updated.name = new_name;
+    updated.target_id = dst_target_id;
+    updated.expected_version = dst_expected_version;
+    updated.updated_at = time(nullptr);
+    if (persist_entry_locked(updated) < 0) return false;
+
+    if (dpit != path_to_id_.end() && dpit->second != eid) {
+      if (!supersede_id.empty()) {
+        superseded_ids.push_back(supersede_id);
+        entries_.erase(supersede_id);
+      }
+      path_to_id_.erase(dpit);
+    }
+    eit->second = std::move(updated);
     path_to_id_.erase(pit);
     path_to_id_[new_path] = eid;
     if (out) *out = eit->second;

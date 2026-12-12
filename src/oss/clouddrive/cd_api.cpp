@@ -397,6 +397,13 @@ bool CloudApiBase::is_rate_limited(const HttpResponse &resp) const {
 int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
                           bool allow_retry) {
   int auth_refreshes = 0;
+  size_t sa_rotations = 0;
+  const size_t max_sa_rotations =
+      (tokens_ && tokens_->service_account_pool_size() > 1)
+          ? std::min<size_t>(
+                tokens_->service_account_pool_size() - 1,
+                static_cast<size_t>(retry_.effective_max_attempts(true)))
+          : 0;
   for (int attempt = 1;; attempt++) {
     if (req.cancel_token && req.cancel_token->is_cancelled()) {
       return -ECANCELED;
@@ -494,7 +501,8 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       return r;
     }
 
-    if (req.authenticated && auth_refreshes < 2 && is_auth_error(resp)) {
+    if (req.authenticated && req.allow_auth_refresh && auth_refreshes < 2 &&
+        is_auth_error(resp)) {
       // The token may have been revoked or rotated concurrently; force refresh.
       auth_refreshes++;
       {
@@ -515,10 +523,15 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
 
     on_response(req, resp);
 
-    if (req.authenticated && tokens_ &&
-        tokens_->service_account_pool_size() > 1 &&
+    if (allow_retry && req.authenticated && req.allow_sa_rotation && tokens_ &&
+        sa_rotations < max_sa_rotations &&
         should_rotate_service_account(req, resp) &&
-        tokens_->rotate_service_account()) {
+        tokens_->rotate_service_account(generation)) {
+      sa_rotations++;
+      uint64_t rot_delay = with_jitter(200ULL * 1000);
+      if (!sleep_us_cancelable(rot_delay, req.cancel_token)) {
+        return -ECANCELED;
+      }
       std::string token;
       uint64_t new_gen = 0;
       if (tokens_->get_access_token(transport_.get(), &token, &new_gen, true,

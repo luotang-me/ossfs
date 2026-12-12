@@ -419,9 +419,10 @@ class OAuthTokenManager {
                        uint64_t rejected_generation = 0);
 
   // Advances to the next Service Account in service_account_dir pool (e.g. on
-  // Google Drive 403 userRateLimitExceeded). Returns true if rotated to a
-  // different SA.
-  bool rotate_service_account();
+  // Google Drive 403 userRateLimitExceeded). When expected_generation != 0 and
+  // another coroutine has already rotated since, returns true without skipping
+  // an extra SA.
+  bool rotate_service_account(uint64_t expected_generation = 0);
   size_t service_account_pool_size() const {
     return sa_pool_.size();
   }
@@ -469,6 +470,8 @@ class OAuthTokenManager {
   // service_account_dir, or Google Application Default Credentials (env_auth).
   std::vector<ServiceAccountCred> sa_pool_;
   size_t sa_pool_index_ = 0;
+  size_t refreshing_sa_index_ = 0;
+  uint64_t sa_rotation_epoch_ = 0;
   bool use_service_account_ = false;
   bool use_gcp_metadata_ = false;
   bool use_impersonated_adc_ = false;

@@ -29,14 +29,26 @@ namespace clouddrive {
 struct SocketIoOptions {
   bool tls_verify = true;
   std::string ca_file;
+  std::string proxy;
   uint64_t reconnect_base_ms = 1000;
   uint64_t reconnect_max_ms = 60000;
   uint64_t connect_timeout_ms = 15000;
+  uint64_t stable_dwell_ms = 10000;
+  // Invoked when the server rejects the WebSocket/Socket.IO handshake due to
+  // auth/token expiry (HTTP 401/403 or Socket.IO 44 CONNECT_ERROR) so the
+  // caller can invalidate any cached notification URL before reconnecting.
+  std::function<void()> on_auth_rejected;
 };
 
 // Converts an HTTP(S) Microsoft Graph Socket.IO notificationUrl into a
-// WebSocket URL carrying EIO=4&transport=websocket.
+// WebSocket URL carrying EIO=4&transport=websocket (rewriting Graph namespace
+// paths like /notifications to /socket.io/).
 std::string build_socketio_ws_url(std::string_view notification_url);
+
+// Extracts the Socket.IO namespace from notification_url (e.g. "/notifications"
+// for Graph's https://<region>-pushnp.svc.ms/notifications?..., or "" for the
+// default namespace when path is "/" or "/socket.io/").
+std::string extract_socketio_namespace(std::string_view notification_url);
 
 // Computes RFC 6455 Sec-WebSocket-Accept for a client Sec-WebSocket-Key.
 std::string compute_websocket_accept_key(std::string_view client_key);
@@ -77,7 +89,9 @@ class SocketIoPushClient {
  private:
   void run_loop();
   bool wait_stop_or_ms(uint64_t ms);
-  bool run_single_session(const std::string &ws_url);
+  bool run_single_session(const std::string &ws_url,
+                          const std::string &sio_namespace,
+                          uint64_t *connected_ms_out);
 
   EndpointProvider endpoint_provider_;
   NotificationCallback on_notification_;

@@ -386,10 +386,32 @@ int SparseReadCache::persist_meta_file(const EntryMeta &e, uint64_t tmp_seq) {
   fsync_dir(dir_);
   {
     std::lock_guard<std::mutex> lk(mu_);
-    auto &pg = persisted_gen_[e.key];
-    if (e.meta_gen > pg) pg = e.meta_gen;
+    if (entries_.find(e.key) != entries_.end()) {
+      auto &pg = persisted_gen_[e.key];
+      if (e.meta_gen > pg) pg = e.meta_gen;
+    }
   }
   return 0;
+}
+
+void SparseReadCache::unpin_locked(const std::string &key,
+                                   const std::string &item_id) {
+  auto pit = pinned_.find(key);
+  if (pit != pinned_.end()) {
+    if (pit->second <= 1) pinned_.erase(pit);
+    else pit->second--;
+  }
+  if (!item_id.empty()) {
+    auto iit = pinned_items_.find(item_id);
+    if (iit != pinned_items_.end()) {
+      if (iit->second <= 1) {
+        pinned_items_.erase(iit);
+        invalidate_gen_.erase(item_id);
+      } else {
+        iit->second--;
+      }
+    }
+  }
 }
 
 bool SparseReadCache::has_sufficient_free_space(uint64_t needed_bytes) const {
@@ -795,18 +817,17 @@ int SparseReadCache::begin_direct_write(const std::string &key,
   if (max_bytes_ > 0 && len > max_bytes_) return -E2BIG;
 
   uint64_t start_gen = 0;
+  uint64_t start_clear_gen = 0;
   {
     std::lock_guard<std::mutex> lk(mu_);
     pinned_[key]++;
-    start_gen = invalidate_gen_[item_id];
+    if (!item_id.empty()) pinned_items_[item_id]++;
+    start_gen = get_invalidate_gen_locked(item_id);
+    start_clear_gen = clear_gen_;
   }
   auto unpin = [&]() {
     std::lock_guard<std::mutex> lk(mu_);
-    auto pit = pinned_.find(key);
-    if (pit != pinned_.end()) {
-      if (pit->second <= 1) pinned_.erase(pit);
-      else pit->second--;
-    }
+    unpin_locked(key, item_id);
   };
 
   while (!has_sufficient_free_space(len)) {
@@ -840,6 +861,7 @@ int SparseReadCache::begin_direct_write(const std::string &key,
   out->aligned_offset = aligned_offset;
   out->expected_len = len;
   out->start_gen = start_gen;
+  out->start_clear_gen = start_clear_gen;
   return 0;
 }
 
@@ -851,12 +873,9 @@ void SparseReadCache::abort_direct_write(DirectWriteHandle *h) {
   }
   if (!h->key.empty()) {
     std::lock_guard<std::mutex> lk(mu_);
-    auto pit = pinned_.find(h->key);
-    if (pit != pinned_.end()) {
-      if (pit->second <= 1) pinned_.erase(pit);
-      else pit->second--;
-    }
+    unpin_locked(h->key, h->item_id);
     h->key.clear();
+    h->item_id.clear();
   }
 }
 
@@ -890,16 +909,18 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
   bool should_flush = false;
   std::vector<std::string> victims;
   bool cancelled = false;
+  bool should_unlink_cancelled = false;
   const uint64_t now_us = rc_steady_now_us();
   {
     std::lock_guard<std::mutex> lk(mu_);
-    auto pit = pinned_.find(h->key);
-    if (pit != pinned_.end()) {
-      if (pit->second <= 1) pinned_.erase(pit);
-      else pit->second--;
-    }
-    if (invalidate_gen_[h->item_id] != h->start_gen) {
+    if (clear_gen_ != h->start_clear_gen ||
+        get_invalidate_gen_locked(h->item_id) != h->start_gen) {
       cancelled = true;
+    }
+    unpin_locked(h->key, h->item_id);
+    if (cancelled) {
+      should_unlink_cancelled =
+          (entries_.count(h->key) == 0 && pinned_.count(h->key) == 0);
     } else {
       auto &e = entries_[h->key];
       if (e.key.empty() || e.file_size != h->file_size ||
@@ -950,8 +971,9 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
 
   std::string key = std::move(h->key);
   h->key.clear();
+  h->item_id.clear();
   if (cancelled) {
-    remove_entry_files(key);
+    if (should_unlink_cancelled) remove_entry_files(key);
     return 0;
   }
   int mr = 0;
@@ -1000,21 +1022,17 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
   if (max_bytes_ > 0 && len > max_bytes_) return 0;
 
   uint64_t start_gen = 0;
+  uint64_t start_clear_gen = 0;
   {
     std::lock_guard<std::mutex> lk(mu_);
     pinned_[key]++;
-    start_gen = invalidate_gen_[item_id];
+    if (!item_id.empty()) pinned_items_[item_id]++;
+    start_gen = get_invalidate_gen_locked(item_id);
+    start_clear_gen = clear_gen_;
   }
   auto unpin = [&]() {
     std::lock_guard<std::mutex> lk(mu_);
-    auto pit = pinned_.find(key);
-    if (pit != pinned_.end()) {
-      if (pit->second <= 1) {
-        pinned_.erase(pit);
-      } else {
-        pit->second--;
-      }
-    }
+    unpin_locked(key, item_id);
   };
 
   // Enforce local disk free-space watermark before allocating sparse blocks,
@@ -1069,18 +1087,17 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
   uint64_t tmp_seq = 0;
   std::vector<std::string> victims;
   bool cancelled = false;
+  bool should_unlink_cancelled = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    auto pit = pinned_.find(key);
-    if (pit != pinned_.end()) {
-      if (pit->second <= 1) {
-        pinned_.erase(pit);
-      } else {
-        pit->second--;
-      }
-    }
-    if (invalidate_gen_[item_id] != start_gen) {
+    if (clear_gen_ != start_clear_gen ||
+        get_invalidate_gen_locked(item_id) != start_gen) {
       cancelled = true;
+    }
+    unpin_locked(key, item_id);
+    if (cancelled) {
+      should_unlink_cancelled =
+          (entries_.count(key) == 0 && pinned_.count(key) == 0);
     } else {
       auto &e = entries_[key];
       if (e.key.empty() || e.file_size != file_size ||
@@ -1121,7 +1138,7 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
   }
 
   if (cancelled) {
-    remove_entry_files(key);
+    if (should_unlink_cancelled) remove_entry_files(key);
     return 0;
   }
   int mr = persist_meta_file(meta_snapshot, tmp_seq);
@@ -1136,7 +1153,9 @@ void SparseReadCache::invalidate_item(const std::string &item_id) {
   std::vector<std::string> keys_to_remove;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    invalidate_gen_[item_id]++;
+    if (pinned_items_.count(item_id) != 0) {
+      invalidate_gen_[item_id]++;
+    }
     auto iit = item_to_keys_.find(item_id);
     if (iit == item_to_keys_.end()) return;
     for (const auto &k : iit->second) {
@@ -1187,6 +1206,7 @@ size_t SparseReadCache::evict_expired(uint64_t max_age_sec, uint64_t now_sec) {
           }
         }
         victims.push_back(k);
+        persisted_gen_.erase(k);
         dirty_meta_keys_.erase(k);
         open_read_fds_.erase(k);
         it = entries_.erase(it);
@@ -1260,10 +1280,13 @@ void SparseReadCache::clear() {
   std::vector<std::string> keys;
   {
     std::lock_guard<std::mutex> lk(mu_);
+    clear_gen_++;
     keys.reserve(entries_.size());
     for (const auto &[k, e] : entries_) {
       keys.push_back(k);
-      if (!e.item_id.empty()) invalidate_gen_[e.item_id]++;
+    }
+    for (const auto &[iid, cnt] : pinned_items_) {
+      if (cnt > 0) invalidate_gen_[iid]++;
     }
     entries_.clear();
     persisted_gen_.clear();

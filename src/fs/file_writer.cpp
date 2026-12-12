@@ -1392,6 +1392,7 @@ int OssRandomWriter::open() {
       inode_->rw_ctx->stream_known_total = 0;
       inode_->rw_ctx->stream_error = 0;
       inode_->rw_ctx->stream_eligible = false;
+      inode_->rw_ctx->notify_stream_progress();
       int64_t old_bytes = inode_->rw_ctx->staging_disk_bytes;
       DEFER(fs_->staging_disk_usage_update(old_bytes, refresh_staging_bytes()));
       if (::ftruncate(inode_->rw_ctx->staging_fd, 0) < 0) {
@@ -1562,7 +1563,14 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
            ctx->ref_count == 1 && off_u > ctx->stream_written) {
       if (std::chrono::steady_clock::now() >= deadline) break;
       inode_->inode_lock.unlock();
-      {
+      if (photon::CURRENT != nullptr) {
+        while (std::chrono::steady_clock::now() < deadline &&
+               ctx->stream_eligible_atomic.load(std::memory_order_acquire) &&
+               ctx->stream_written_atomic.load(std::memory_order_acquire) <
+                   off_u) {
+          photon::thread_usleep(2000);
+        }
+      } else {
         std::unique_lock<std::mutex> wlk(ctx->stream_wait_mu);
         ctx->stream_wait_cv.wait_until(wlk, deadline, [&]() {
           return !ctx->stream_eligible_atomic.load(std::memory_order_acquire) ||
@@ -1571,6 +1579,7 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
         });
       }
       inode_->inode_lock.lock();
+      if (!inode_->rw_ctx) return -EIO;
       if (inode_->rw_ctx != ctx) break;
     }
   }
@@ -1688,6 +1697,7 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
             if (ctx->stream_known_total == 0) {
               inode_->attr.size = ctx->stream_written;
             }
+            ctx->notify_stream_progress();
             written = br;
             return br;
           }
@@ -1793,6 +1803,7 @@ int OssRandomWriter::flush() {
     if (inode_->rw_ctx) {
       inode_->rw_ctx->stream_buf.clear();
       inode_->rw_ctx->stream_eligible = false;
+      inode_->rw_ctx->notify_stream_progress();
     }
     mark_clean();
     return 0;
@@ -1824,11 +1835,13 @@ int OssRandomWriter::flush() {
       ctx->stream_buf.shrink_to_fit();
       if (r < 0) {
         ctx->stream_error = r;
+        ctx->notify_stream_progress();
         LOG_ERROR("streaming flush failed: `, nodeid `, size `", r,
                   inode_->nodeid, file_size);
         return r;
       }
       ctx->stream_eligible = false;
+      ctx->notify_stream_progress();
     } else {
       // Entire sequential file fit in memory (<= 1 streaming chunk, 0 disk).
       if (file_size > ctx->stream_buf.size()) {
@@ -1855,6 +1868,7 @@ int OssRandomWriter::flush() {
       ctx->stream_buf.clear();
       ctx->stream_buf.shrink_to_fit();
       ctx->stream_eligible = false;
+      ctx->notify_stream_progress();
     }
 
     if (!new_etag.empty()) {

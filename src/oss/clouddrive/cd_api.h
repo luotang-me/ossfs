@@ -792,6 +792,9 @@ struct CloudProviderShared {
   // optional Socket.IO notification subscription cache.
   std::mutex od_mu;
   std::unordered_map<std::string, std::string> od_remote_drives;
+  // Maps local wrapper item ID -> remoteItem.id so /delta delete events for
+  // OneDrive shortcuts can evict the cached item indexed by remoteItem.id.
+  std::unordered_map<std::string, std::string> od_shortcut_local_to_remote;
   std::string od_last_created_folder_id;
   uint64_t od_last_created_folder_us = 0;
   std::string od_drive_type;  // "personal", "business", "documentLibrary"

@@ -20,9 +20,12 @@
 #include <csignal>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace OssFileSystem {
 namespace clouddrive {
@@ -79,6 +82,9 @@ class CloudDriveAdminServer {
   std::atomic<bool> stopping_{false};
   std::atomic<bool> running_{false};
   std::thread worker_;
+  std::mutex clients_mu_;
+  std::vector<std::pair<std::shared_ptr<std::atomic<bool>>, std::thread>>
+      client_workers_;
 };
 
 // Client helper: sends a single command line over AF_UNIX to socket_path and

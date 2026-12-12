@@ -403,6 +403,8 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
                             ctx->umask, &fe.ino, &fe.attr, &fh);
   if (r == 0) {
     resolve_uid_gid_from_req(req, &fe.attr);
+    fe.attr_timeout = fuse_options.attr_timeout;
+    fe.entry_timeout = fuse_options.entry_timeout;
     fi->fh = reinterpret_cast<uint64_t>(fh);
     if (fuse_reply_create(req, &fe, fi) == -ENOENT) {
       // Interrupted: release fh and forget inode since kernel won't.

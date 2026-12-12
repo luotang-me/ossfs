@@ -166,6 +166,15 @@ void CloudDriveAdminServer::stop() {
   if (worker_.joinable()) {
     worker_.join();
   }
+  std::vector<std::pair<std::shared_ptr<std::atomic<bool>>, std::thread>>
+      to_join;
+  {
+    std::lock_guard<std::mutex> lk(clients_mu_);
+    to_join.swap(client_workers_);
+  }
+  for (auto &w : to_join) {
+    if (w.second.joinable()) w.second.join();
+  }
   if (listen_fd_ >= 0) {
     ::close(listen_fd_);
     listen_fd_ = -1;
@@ -209,8 +218,34 @@ void CloudDriveAdminServer::serve_loop() {
         if (stopping_.load(std::memory_order_acquire)) break;
         continue;
       }
-      handle_client(cfd);
-      ::close(cfd);
+      // Reap completed client worker threads and bound concurrency at 8 so a
+      // slow RPC (e.g. cd-versions) never stalls fast status/forget calls.
+      bool spawn_thread = false;
+      {
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        for (auto it = client_workers_.begin(); it != client_workers_.end();) {
+          if (it->first->load(std::memory_order_acquire)) {
+            if (it->second.joinable()) it->second.join();
+            it = client_workers_.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        spawn_thread = (client_workers_.size() < 8);
+      }
+      if (spawn_thread) {
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        std::thread ct([this, cfd, done]() {
+          handle_client(cfd);
+          ::close(cfd);
+          done->store(true, std::memory_order_release);
+        });
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        client_workers_.emplace_back(std::move(done), std::move(ct));
+      } else {
+        handle_client(cfd);
+        ::close(cfd);
+      }
     }
   }
 }

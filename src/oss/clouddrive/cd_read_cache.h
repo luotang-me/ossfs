@@ -119,6 +119,7 @@ class SparseReadCache {
     uint64_t aligned_offset = 0;
     uint64_t expected_len = 0;
     uint64_t start_gen = 0;
+    uint64_t start_clear_gen = 0;
   };
   int begin_direct_write(const std::string &key, const std::string &item_id,
                          uint64_t file_size, uint64_t aligned_offset,
@@ -201,6 +202,13 @@ class SparseReadCache {
   bool evict_one_lru_victim(const std::string &exclude_key);
   bool has_sufficient_free_space(uint64_t needed_bytes) const;
 
+  uint64_t get_invalidate_gen_locked(const std::string &item_id) const {
+    if (item_id.empty()) return 0;
+    auto it = invalidate_gen_.find(item_id);
+    return it == invalidate_gen_.end() ? 0 : it->second;
+  }
+  void unpin_locked(const std::string &key, const std::string &item_id);
+
   const std::string dir_;
   const uint64_t max_bytes_;
   const uint64_t block_size_;
@@ -211,6 +219,7 @@ class SparseReadCache {
   std::mutex meta_persist_mu_;
   uint64_t seq_ = 0;
   uint64_t fd_lru_tick_ = 0;
+  uint64_t clear_gen_ = 0;
   uint64_t total_present_bytes_ = 0;
   std::unordered_map<std::string, EntryMeta> entries_;
   std::unordered_map<std::string, uint64_t> persisted_gen_;
@@ -218,6 +227,7 @@ class SparseReadCache {
   std::unordered_map<std::string, PooledFd> open_read_fds_;
   std::unordered_map<std::string, std::unordered_set<std::string>> item_to_keys_;
   std::unordered_map<std::string, uint32_t> pinned_;
+  std::unordered_map<std::string, uint32_t> pinned_items_;
   std::unordered_map<std::string, uint64_t> invalidate_gen_;
   std::unordered_set<std::string> prefetching_;
   std::atomic<uint64_t> hits_{0};

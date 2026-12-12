@@ -124,9 +124,22 @@ struct CloudDriveShared {
   // Optional real-time Socket.IO WebSocket push client (OneDrive
   // /root/subscriptions/socketIo). Started once when use_socketio_changes=true.
   std::mutex socketio_mu;
+  bool socketio_stopping = false;
   std::unique_ptr<SocketIoPushClient> socketio_client;
+  std::atomic<bool> shutting_down{false};
   void start_socketio_if_needed();
   void stop_socketio();
+
+  // Cross-vCPU sequential read-ahead tracking (shared across all per-vCPU
+  // CloudDriveStore instances so round-robin dispatch preserves sequentiality).
+  std::mutex ra_mu;
+  std::string ra_last_key;
+  uint64_t ra_last_end = 0;
+
+  // Cross-vCPU multi-page list_dir accumulator so paginated listings spanning
+  // multiple vCPUs still complete sync_dir_children() cleanly.
+  std::mutex pending_sync_mu;
+  std::unordered_map<std::string, std::vector<DriveItem>> pending_sync_pages;
 
   // Per-path in-flight direct read ranges for non-read_cache read_wait_ms
   // out-of-order sequential coordination (never held across network I/O).
@@ -411,13 +424,7 @@ class CloudDriveStore : public IObjStore {
   std::shared_ptr<CloudDriveShared> shared_;
   std::unique_ptr<ICloudDriveApi> api_;
   ObjStoreOptions opts_;
-  // Accumulates pages across multi-page list_dir(context != nullptr) calls on
-  // a single vCPU so stale child paths can be pruned once listing finishes.
-  std::string pending_sync_dir_;
-  std::vector<DriveItem> pending_sync_items_;
-  // Sequential read-ahead tracking and coroutine drain state for SparseReadCache.
-  std::string ra_last_key_;
-  uint64_t ra_last_end_ = 0;
+  // Coroutine drain state for SparseReadCache read-ahead tasks on this store.
   std::atomic<bool> shutting_down_{false};
   std::atomic<int> active_readaheads_{0};
 };

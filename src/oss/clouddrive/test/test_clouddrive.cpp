@@ -17190,6 +17190,1011 @@ TEST(CloudDriveMockServerTest,
   }
 }
 
+TEST(CloudDriveMockServerTest,
+     Round2P0CurlCancellationFallbackAndSparseCacheFixes) {
+  INIT_PHOTON();
+
+  // 1. CurlHttpTransport: concurrent cancellation/timeouts on Photon runner +
+  //    concurrent non-Photon fallback threads (no stack UAF, pooled fallback).
+  {
+    MockCloudHttpServer server(Provider::kGoogleDrive);
+    uint16_t port = server.start();
+    ASSERT_GT(port, 0);
+
+    PhotonTransportOptions topts;
+    topts.timeout_us = 10ULL * 1000 * 1000;
+    topts.verify_peer = false;
+    std::string slow_url =
+        "http://127.0.0.1:" + std::to_string(port) + "/mock_slow?ms=400";
+
+    std::atomic<bool> done{false};
+    std::atomic<int> cancelled_count{0};
+    std::atomic<int> fallback_ok{0};
+    std::thread runner_thread([&]() {
+      DEFER(done.store(true, std::memory_order_release));
+      photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+      DEFER(photon::fini());
+      auto tr = new_curl_http_transport(topts, false);
+      ASSERT_NE(tr, nullptr);
+
+      // Launch 4 concurrent cancelled requests on the Photon runner.
+      std::vector<photon::join_handle *> jhs;
+      for (int i = 0; i < 4; i++) {
+        jhs.push_back(photon::thread_enable_join(photon::thread_create11([&, i]() {
+          auto ct = std::make_shared<CancelToken>();
+          auto cancel_jh = photon::thread_enable_join(
+              photon::thread_create11([ct, i]() {
+                photon::thread_usleep(30000 + i * 10000);
+                ct->cancel();
+              }));
+          HttpRequest req;
+          req.url = slow_url;
+          req.authenticated = false;
+          req.cancel_token = ct;
+          HttpResponse resp;
+          int r = tr->send(req, resp);
+          photon::thread_join(cancel_jh);
+          if (r < 0) cancelled_count.fetch_add(1);
+        })));
+      }
+      for (auto *jh : jhs) photon::thread_join(jh);
+
+      // Concurrent non-Photon fallback threads sharing the same CurlHttpTransport.
+      std::vector<std::thread> workers;
+      for (int i = 0; i < 3; i++) {
+        workers.emplace_back([&]() {
+          HttpRequest req;
+          req.url = "http://127.0.0.1:" + std::to_string(port) + "/mock_slow?ms=20";
+          req.authenticated = false;
+          req.timeout_us = 3ULL * 1000 * 1000;
+          HttpResponse resp;
+          if (tr->send(req, resp) == 0 && resp.ok()) {
+            fallback_ok.fetch_add(1);
+          }
+        });
+      }
+      for (auto &t : workers) t.join();
+    });
+    while (!done.load(std::memory_order_acquire)) {
+      photon::thread_usleep(2000);
+    }
+    runner_thread.join();
+    EXPECT_EQ(cancelled_count.load(), 4);
+    EXPECT_EQ(fallback_ok.load(), 3);
+  }
+
+  // 2. SparseReadCache P0 fixes:
+  //    (a) evict_expired clears persisted_gen_ so re-written same key persists.
+  //    (b) clear() cancels in-flight first-block DirectWriteHandle.
+  //    (c) cancelled stale writer does NOT unlink a newer writer's files.
+  {
+    TempDirGuard tmp("cd_r2_p0_rc");
+    const uint64_t kBs = 4096;
+    const std::string kItem = "item-r2";
+    const std::string kKey =
+        SparseReadCache::make_key(Provider::kOneDrive, kItem, "v1");
+    std::string data_a(kBs, 'A');
+    std::string data_b(kBs, 'B');
+
+    {
+      SparseReadCache rc(tmp.path() + "/cache", 1024 * 1024, kBs, 0);
+      ASSERT_EQ(rc.init(), 0);
+      ASSERT_EQ(rc.write_aligned_blocks(kKey, kItem, kBs, 0, data_a.data(),
+                                        data_a.size()),
+                0);
+      rc.flush_dirty_meta();
+
+      // Expire entry (future timestamp), then re-write same key -> must persist.
+      EXPECT_EQ(rc.evict_expired(1, static_cast<uint64_t>(::time(nullptr)) + 10),
+                1u);
+      ASSERT_EQ(rc.write_aligned_blocks(kKey, kItem, kBs, 0, data_b.data(),
+                                        data_b.size()),
+                0);
+      rc.flush_dirty_meta();
+    }
+    // Reopen: must reload data_b (proving persisted_gen_ was cleared on expire).
+    {
+      SparseReadCache rc2(tmp.path() + "/cache", 1024 * 1024, kBs, 0);
+      ASSERT_EQ(rc2.init(), 0);
+      EXPECT_TRUE(rc2.has_range(kKey, kBs, 0, kBs));
+      std::string out(kBs, '\0');
+      struct iovec iov {
+        out.data(), out.size()
+      };
+      ASSERT_EQ(rc2.read_to_iov(kKey, kBs, 0, &iov, 1),
+                static_cast<ssize_t>(kBs));
+      EXPECT_EQ(out, data_b);
+
+      // (b) clear() during in-flight first-block write cancels commit.
+      const std::string kKey2 =
+          SparseReadCache::make_key(Provider::kOneDrive, "item-clr", "v1");
+      SparseReadCache::DirectWriteHandle dwh;
+      ASSERT_EQ(rc2.begin_direct_write(kKey2, "item-clr", kBs, 0, kBs, &dwh), 0);
+      ASSERT_EQ(::pwrite(dwh.fd, data_a.data(), kBs, 0),
+                static_cast<ssize_t>(kBs));
+      rc2.clear();
+      EXPECT_EQ(rc2.commit_direct_write(&dwh, kBs), 0);
+      EXPECT_FALSE(rc2.has_range(kKey2, kBs, 0, kBs));
+
+      // (c) Stale writer cancelled by invalidate_item must NOT delete newer
+      //     writer's files when newer writer has already committed same key.
+      SparseReadCache::DirectWriteHandle stale_h;
+      ASSERT_EQ(rc2.begin_direct_write(kKey, kItem, kBs, 0, kBs, &stale_h), 0);
+      ASSERT_EQ(::pwrite(stale_h.fd, data_a.data(), kBs, 0),
+                static_cast<ssize_t>(kBs));
+      rc2.invalidate_item(kItem);
+      // Newer writer commits fresh data_b for the same key.
+      ASSERT_EQ(rc2.write_aligned_blocks(kKey, kItem, kBs, 0, data_b.data(),
+                                         data_b.size()),
+                0);
+      // Now stale writer finishes and detects cancellation.
+      EXPECT_EQ(rc2.commit_direct_write(&stale_h, kBs), 0);
+      // Newer writer's files & data must remain completely intact!
+      EXPECT_TRUE(rc2.has_range(kKey, kBs, 0, kBs));
+      std::string out2(kBs, '\0');
+      struct iovec iov2 {
+        out2.data(), out2.size()
+      };
+      ASSERT_EQ(rc2.read_to_iov(kKey, kBs, 0, &iov2, 1),
+                static_cast<ssize_t>(kBs));
+      EXPECT_EQ(out2, data_b);
+    }
+  }
+}
+
+TEST(CloudDriveStoreTest, Round2P0MultiVcpuReadAheadSyncAndAdminSpaces) {
+  TempDirGuard tmp("cd_r2_p0_store");
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kOneDrive;
+  cfg.client_id = "cid";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "od-tok";
+  cfg.access_token_expiry = ::time(nullptr) + 3600;
+  cfg.drive_id = "drv-1";
+  cfg.read_cache = true;
+  cfg.read_cache_dir = tmp.path() + "/rc";
+  cfg.read_cache_max_bytes = 4ULL * 1024 * 1024;
+  cfg.read_cache_block_size = 4096;
+  cfg.read_cache_read_ahead = 8192;
+  cfg.admin_socket_path = tmp.path() + "/admin.sock";
+  cfg.change_poll_interval_sec = 60;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = make_cloud_drive_shared(cfg);
+  shared->id_cache->put("/", DriveItem{"root", "", "", true, 0, {}, "rv"});
+  shared->id_cache->put(
+      "/my dir", DriveItem{"dir-sp", "my dir", "root", true, 0, {}, "dv1"});
+  shared->id_cache->put(
+      "/my dir/file name.txt",
+      DriveItem{"item-sp", "file name.txt", "dir-sp", false, 8, {}, "v1"});
+  shared->id_cache->put(
+      "/paged", DriveItem{"dir-pg", "paged", "root", true, 0, {}, "pv1"});
+  shared->id_cache->put(
+      "/paged/stale.txt",
+      DriveItem{"old-id", "stale.txt", "dir-pg", false, 1, {}, "sv1"});
+
+  std::atomic<int> versions_hits{0};
+  std::atomic<int> restore_hits{0};
+  auto make_store = [&]() {
+    auto tr = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.url.find("/items/dir-pg/children") != std::string::npos) {
+            resp.status = 200;
+            if (req.url.find("page=2") == std::string::npos) {
+              resp.body =
+                  R"({"value":[{"id":"p1","name":"a.txt","size":1,"file":{},"parentReference":{"id":"dir-pg"}}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/drives/drv-1/items/dir-pg/children?page=2"})";
+            } else {
+              resp.body =
+                  R"({"value":[{"id":"p2","name":"b.txt","size":2,"file":{},"parentReference":{"id":"dir-pg"}}]})";
+            }
+            return 0;
+          }
+          if (req.url.find("/items/item-sp/versions/v0/restoreVersion") !=
+              std::string::npos) {
+            restore_hits.fetch_add(1);
+            resp.status = 204;
+            return 0;
+          }
+          if (req.url.find("/items/item-sp/versions") != std::string::npos) {
+            versions_hits.fetch_add(1);
+            resp.status = 200;
+            resp.body =
+                R"({"value":[{"id":"v0","size":8,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}]})";
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+    auto api = new_onedrive_api(cfg, shared->tokens, std::move(tr),
+                                shared->download_urls, shared->provider_shared);
+    return std::make_unique<CloudDriveStore>(shared, std::move(api),
+                                             ObjStoreOptions{});
+  };
+
+  auto store_a = make_store();
+  auto store_b = make_store();
+
+  // 1. Multi-vCPU split list_dir pagination: page 1 on store_a, page 2 on store_b.
+  //    Must call sync_dir_children() and evict "/paged/stale.txt"!
+  ObjectList list1;
+  std::string marker;
+  ASSERT_EQ(store_a->list_dir("/paged/", list1, &marker), 0);
+  ASSERT_FALSE(marker.empty());
+  ObjectList list2;
+  ASSERT_EQ(store_b->list_dir("/paged/", list2, &marker), 0);
+  EXPECT_TRUE(marker.empty());
+  DriveItem check_item;
+  EXPECT_FALSE(shared->id_cache->get("/paged/stale.txt", &check_item));
+  EXPECT_TRUE(shared->id_cache->get("/paged/a.txt", &check_item));
+  EXPECT_TRUE(shared->id_cache->get("/paged/b.txt", &check_item));
+
+  // 2. Admin UDS commands preserve spaces in paths (unquoted & quoted).
+  {
+    std::lock_guard<std::mutex> lk(shared->admin_rpc_mu);
+    shared->admin_store_factory = make_store;
+  }
+  std::string out;
+  ASSERT_EQ(send_admin_command(cfg.admin_socket_path,
+                               "cd-versions /my dir/file name.txt", &out),
+            0);
+  EXPECT_NE(out.find("\"id\":\"v0\""), std::string::npos);
+  EXPECT_EQ(versions_hits.load(), 1);
+
+  ASSERT_EQ(
+      send_admin_command(cfg.admin_socket_path,
+                         "cd-restore-version \"/my dir/file name.txt\" v0",
+                         &out),
+      0);
+  EXPECT_NE(out.find("OK restored version v0"), std::string::npos);
+  EXPECT_EQ(restore_hits.load(), 1);
+
+  shared->id_cache->put(
+      "/my dir/file name.txt",
+      DriveItem{"item-sp", "file name.txt", "dir-sp", false, 8, {}, "v1"});
+  ASSERT_EQ(send_admin_command(cfg.admin_socket_path,
+                               "cd-forget /my dir/file name.txt", &out),
+            0);
+  EXPECT_FALSE(shared->id_cache->get("/my dir/file name.txt", &check_item));
+
+  // 3. flush_background_work(false) must NOT clear force_poll_requested.
+  shared->force_poll_requested.store(true, std::memory_order_release);
+  store_a->flush_background_work(false);
+  EXPECT_TRUE(shared->force_poll_requested.load(std::memory_order_acquire));
+}
+
+TEST(CloudDriveProviderTest, Round2P0GoogleDriveFixes) {
+  // 1. Multi-SA rotation cap + stop_on_upload_limit (no infinite loop) +
+  //    sticky SA on resumable upload chunk PUTs.
+  {
+    TempDirGuard tmp("cd_r2_p0_gd_sa");
+    // Write 2 dummy service account files (valid PKCS8 RSA test key not needed
+    // if access_token is pre-seeded? Let's test via real RSA key generated once).
+    // Instead, generate a tiny 1024-bit RSA key via OpenSSL for two SA files.
+    auto make_sa_json = [](const std::string &email, const std::string &pem) {
+      std::string esc;
+      for (char c : pem) {
+        if (c == '\n') esc += "\\n";
+        else esc += c;
+      }
+      return "{\"type\":\"service_account\",\"client_email\":\"" + email +
+             "\",\"private_key\":\"" + esc +
+             "\",\"token_uri\":\"https://oauth2.googleapis.com/token\"}";
+    };
+    EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
+    ASSERT_NE(kctx, nullptr);
+    ASSERT_EQ(EVP_PKEY_keygen_init(kctx), 1);
+    ASSERT_EQ(EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, 1024), 1);
+    EVP_PKEY *pkey = nullptr;
+    ASSERT_EQ(EVP_PKEY_keygen(kctx, &pkey), 1);
+    EVP_PKEY_CTX_free(kctx);
+    BIO *bio = BIO_new(BIO_s_mem());
+    ASSERT_EQ(PEM_write_bio_PrivateKey(bio, pkey, nullptr, nullptr, 0, nullptr,
+                                       nullptr),
+              1);
+    char *pem_ptr = nullptr;
+    long pem_len = BIO_get_mem_data(bio, &pem_ptr);
+    std::string pem(pem_ptr, static_cast<size_t>(pem_len));
+    BIO_free(bio);
+    EVP_PKEY_free(pkey);
+
+    auto write_file_str = [](const std::string &p, const std::string &s) {
+      int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      ASSERT_GE(fd, 0);
+      ASSERT_EQ(::write(fd, s.data(), s.size()), static_cast<ssize_t>(s.size()));
+      ::close(fd);
+    };
+    write_file_str(tmp.path() + "/sa0.json",
+                   make_sa_json("sa0@proj.iam.gserviceaccount.com", pem));
+    write_file_str(tmp.path() + "/sa1.json",
+                   make_sa_json("sa1@proj.iam.gserviceaccount.com", pem));
+    // Also place a corrupt first file to verify finalize() scans all .json files!
+    write_file_str(tmp.path() + "/00_invalid.json", "{not-a-sa}");
+
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.service_account_dir = tmp.path();
+    cfg.stop_on_upload_limit = true;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    auto shared = make_cloud_drive_shared(cfg);
+    int tok_reqs = 0;
+    int api_reqs = 0;
+    auto api_tr = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.url.find("oauth2.googleapis.com/token") !=
+              std::string::npos) {
+            tok_reqs++;
+            resp.status = 200;
+            resp.body = R"({"access_token":"sa-tok-)" +
+                        std::to_string(tok_reqs) + R"(","expires_in":3600})";
+            return 0;
+          }
+          api_reqs++;
+          resp.status = 403;
+          resp.body =
+              R"({"error":{"code":403,"errors":[{"reason":"userRateLimitExceeded"}]}})";
+          return 0;
+        });
+    auto api = new_google_drive_api(cfg, shared->tokens, std::move(api_tr),
+                                    shared->provider_shared);
+    DriveItem out;
+    // Must rotate SA once and then abort immediately via stop_on_upload_limit
+    // (never infinite-loop!).
+    std::string payload = "hello";
+    struct iovec uiov {
+      payload.data(), payload.size()
+    };
+    IovecUploadSource usrc(&uiov, 1);
+    int r = api->upload_new("root", "test.bin", &usrc, &out);
+    EXPECT_EQ(r, -ENOSPC);
+    EXPECT_LE(api_reqs, 3);
+    EXPECT_LE(tok_reqs, 3);
+  }
+
+  // 2. GDrive in-place import update + multipart source MIME + use_generate_ids
+  //    409 recovery + media_upload inferred MIME + .link.html lookup +
+  //    LRO redirect Bearer stripping + poll_changes root_folder_id + safe batch.
+  {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "sec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "gd-tok";
+    cfg.access_token_expiry = ::time(nullptr) + 3600;
+    cfg.root_folder_id = "shared-folder-id";
+    cfg.export_google_docs = true;
+    cfg.import_formats = "docx";
+    cfg.allow_import_name_change = true;
+    cfg.show_all_gdocs = true;
+    cfg.use_generate_ids = true;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    auto shared = make_cloud_drive_shared(cfg);
+    std::string multipart_body;
+    std::string media_ct;
+    std::string poll_url;
+    bool lro_redirect_leaked_auth = false;
+    bool update_dir_sent_copy_restrict = false;
+    int gen_post_attempts = 0;
+
+    auto tr = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.url.find("/files/generateIds") != std::string::npos) {
+            resp.status = 200;
+            resp.body = R"({"ids":["gen-id-1","gen-id-2"]})";
+            return 0;
+          }
+          // find_children for Report (import in-place check) -> returns native Doc
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("/files?q=") != std::string::npos &&
+              req.url.find("Report") != std::string::npos) {
+            resp.status = 200;
+            resp.body =
+                R"({"files":[{"id":"existing-doc","name":"Report","mimeType":"application/vnd.google-apps.document","parents":["shared-folder-id"],"version":"1"}]})";
+            return 0;
+          }
+          // find_children for Form.link.html -> returns native Google Form
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("/files?q=") != std::string::npos &&
+              req.url.find("Survey") != std::string::npos) {
+            resp.status = 200;
+            resp.body =
+                R"({"files":[{"id":"form-1","name":"Survey","mimeType":"application/vnd.google-apps.form","parents":["shared-folder-id"],"webViewLink":"https://docs.google.com/forms/d/form-1","version":"1"}]})";
+            return 0;
+          }
+          // In-place PATCH multipart import of existing-doc
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/upload/drive/v3/files/existing-doc") !=
+                  std::string::npos) {
+            multipart_body = req.body;
+            resp.status = 200;
+            resp.body =
+                R"({"id":"existing-doc","name":"Report","mimeType":"application/vnd.google-apps.document","parents":["shared-folder-id"],"version":"2"})";
+            return 0;
+          }
+          // use_generate_ids 409 Conflict -> GET /files/gen-id-1 recovers!
+          if (req.method == HttpMethod::kPost &&
+              req.url.find("/upload/drive/v3/files?uploadType=multipart") !=
+                  std::string::npos) {
+            gen_post_attempts++;
+            resp.status = 409;
+            resp.body = R"({"error":{"code":409,"message":"Duplicate ID"}})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("/files/gen-id-1?") != std::string::npos) {
+            resp.status = 200;
+            resp.body =
+                R"({"id":"gen-id-1","name":"newfile.txt","size":"5","mimeType":"text/plain","md5Checksum":"5d41402abc4b2a76b9719d911017c592","parents":["shared-folder-id"],"version":"1"})";
+            return 0;
+          }
+          // media_upload replace checks inferred Content-Type
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/upload/drive/v3/files/plain-1?uploadType=media") !=
+                  std::string::npos) {
+            for (const auto &h : req.headers) {
+              if (ascii_equals_ignore_case(h.name, "content-type")) {
+                media_ct = h.value;
+              }
+            }
+            resp.status = 200;
+            resp.body =
+                R"({"id":"plain-1","name":"note.txt","size":"5","mimeType":"text/plain","md5Checksum":"5d41402abc4b2a76b9719d911017c592","parents":["shared-folder-id"],"version":"2"})";
+            return 0;
+          }
+          // Export -> 403 exportSizeLimitExceeded -> LRO -> 302 redirect to
+          // googleusercontent.com (must NOT leak Authorization!)
+          if (req.url.find("/files/big-doc/export?") != std::string::npos) {
+            resp.status = 403;
+            resp.body =
+                R"({"error":{"code":403,"errors":[{"reason":"exportSizeLimitExceeded"}]}})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPost &&
+              req.url.find("/files/big-doc/download?") != std::string::npos) {
+            resp.status = 200;
+            resp.body =
+                R"({"done":true,"response":{"downloadUri":"https://www.googleapis.com/download/lro-1"}})";
+            return 0;
+          }
+          if (req.url == "https://www.googleapis.com/download/lro-1") {
+            resp.status = 302;
+            resp.headers.push_back(
+                {"Location", "https://doc-00-aa.googleusercontent.com/blob"});
+            return 0;
+          }
+          if (req.url == "https://doc-00-aa.googleusercontent.com/blob") {
+            for (const auto &h : req.headers) {
+              if (ascii_equals_ignore_case(h.name, "authorization")) {
+                lro_redirect_leaked_auth = true;
+              }
+            }
+            resp.status = 200;
+            resp.body = "LRO-BYTES";
+            return 0;
+          }
+          // poll_changes
+          if (req.url.find("/changes?pageToken=tok1") != std::string::npos) {
+            poll_url = req.url;
+            resp.status = 200;
+            resp.body =
+                R"({"newStartPageToken":"tok2","changes":[{"fileId":"mp-1","file":{"id":"mp-1","name":"shared.txt","size":"3","parents":["pA","pB"],"version":"2"}}]})";
+            return 0;
+          }
+          // Batch revalidate with mixed-case Content-Id & huge numeric overflow
+          if (req.url.find("/batch/drive/v3") != std::string::npos) {
+            resp.status = 200;
+            resp.headers.push_back(
+                {"Content-Type", "multipart/mixed; boundary=batch_b"});
+            resp.body =
+                "--batch_b\r\n"
+                "Content-Type: application/http\r\n"
+                "Content-Id: <response-999999999999999999999999999>\r\n\r\n"
+                "HTTP/1.1 404 Not Found\r\n\r\n{}\r\n"
+                "--batch_b\r\n"
+                "Content-Type: application/http\r\n"
+                "Content-Id: <response-0>\r\n\r\n"
+                "HTTP/1.1 200 OK\r\n\r\n"
+                "{\"id\":\"f0\",\"name\":\"a.txt\",\"size\":\"4\",\"version\":\"2\"}\r\n"
+                "--batch_b--\r\n";
+            return 0;
+          }
+          // update_metadata on dir
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/files/dir-meta") != std::string::npos) {
+            if (req.body.find("copyRequiresWriterPermission") !=
+                std::string::npos) {
+              update_dir_sent_copy_restrict = true;
+            }
+            resp.status = 200;
+            resp.body =
+                R"({"id":"dir-meta","name":"d","mimeType":"application/vnd.google-apps.folder","version":"2"})";
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+
+    auto api = new_google_drive_api(cfg, shared->tokens, std::move(tr),
+                                    shared->provider_shared);
+
+    // (a) In-place import update finds existing Doc & sends docx MIME (not octet-stream)
+    std::string docx = "PK\x03\x04hello";
+    struct iovec iov1 {
+      docx.data(), docx.size()
+    };
+    IovecUploadSource src1(&iov1, 1);
+    DriveItem imp_out;
+    ASSERT_EQ(api->upload_new("shared-folder-id", "Report.docx", &src1, &imp_out),
+              0);
+    EXPECT_EQ(imp_out.id, "existing-doc");
+    EXPECT_NE(multipart_body.find(
+                  "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+              std::string::npos);
+
+    // (b) use_generate_ids 409 Conflict idempotent recovery
+    std::string hello = "hello";
+    struct iovec iov2 {
+      hello.data(), hello.size()
+    };
+    IovecUploadSource src2(&iov2, 1);
+    DriveItem gen_out;
+    ASSERT_EQ(api->upload_new("shared-folder-id", "newfile.txt", &src2, &gen_out),
+              0);
+    EXPECT_EQ(gen_out.id, "gen-id-1");
+    EXPECT_EQ(gen_post_attempts, 1);
+
+    // (c) media_upload sends text/plain (not application/octet-stream)
+    DriveItem plain_item{"plain-1", "note.txt", "shared-folder-id", false, 5, {},
+                         "1"};
+    IovecUploadSource src3(&iov2, 1);
+    DriveItem rep_out;
+    ASSERT_EQ(api->upload_replace(plain_item, &src3, &rep_out), 0);
+    EXPECT_EQ(media_ct, "text/plain");
+
+    // (d) .link.html cold lookup via find_children
+    std::vector<DriveItem> found_forms;
+    ASSERT_EQ(api->find_children("shared-folder-id", "Survey.link.html",
+                                 &found_forms),
+              0);
+    ASSERT_EQ(found_forms.size(), 1u);
+    EXPECT_EQ(found_forms[0].name, "Survey.link.html");
+
+    // (e) LRO download strips Authorization on googleusercontent.com redirect
+    DriveItem big_doc{"big-doc", "Big.docx", "shared-folder-id", false, 0, {},
+                      "1"};
+    big_doc.export_mime =
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    char lro_buf[16] = {};
+    struct iovec liov {
+      lro_buf, 9
+    };
+    IovecSink lsink(&liov, 1);
+    ASSERT_EQ(api->download(big_doc, 0, 9, &lsink), 9);
+    EXPECT_EQ(std::string(lro_buf, 9), "LRO-BYTES");
+    EXPECT_FALSE(lro_redirect_leaked_auth);
+
+    // (f) poll_changes with root_folder_id omits restrictToMyDrive & emits
+    //     both parent invalidation events
+    ChangeFeedResult feed;
+    ASSERT_EQ(api->poll_changes("tok1", &feed), 0);
+    EXPECT_EQ(poll_url.find("restrictToMyDrive"), std::string::npos);
+    EXPECT_NE(poll_url.find("includeCorpusRemovals=true"), std::string::npos);
+    EXPECT_GE(feed.changes.size(), 2u);
+
+    // (g) Safe Content-ID parsing (overflow doesn't throw, mixed-case matches)
+    std::vector<DriveItem> batch_in = {
+        DriveItem{"f0", "a.txt", "shared-folder-id", false, 4, {}, "1"},
+        DriveItem{"f1", "b.txt", "shared-folder-id", false, 4, {}, "1"}};
+    std::vector<RevalidateResult> batch_res;
+    ASSERT_EQ(api->revalidate_batch(batch_in, &batch_res), 0);
+    ASSERT_EQ(batch_res.size(), 2u);
+    EXPECT_EQ(batch_res[0].err, 0);
+    EXPECT_FALSE(batch_res[0].not_modified);
+
+    // (h) update_metadata on folder omits copyRequiresWriterPermission
+    DriveItem dir_item{"dir-meta", "d", "shared-folder-id", true, 0, {}, "1"};
+    DriveMetadataPatch upd;
+    upd.has_copy_requires_writer = true;
+    upd.copy_requires_writer = true;
+    upd.has_description = true;
+    upd.description = "folder desc";
+    DriveItem dir_out;
+    ASSERT_EQ(api->update_metadata(dir_item, upd, &dir_out), 0);
+    EXPECT_FALSE(update_dir_sent_copy_restrict);
+  }
+}
+
+TEST(CloudDriveProviderTest, Round2P0OneDriveAndSocketIoFixes) {
+  // 1. Socket.IO /notifications namespace rewrite & OneDrive direct URL helpers
+  EXPECT_EQ(
+      extract_socketio_namespace(
+          "https://eastus1-pushnp.svc.ms/notifications?token=abc&applicationId=1"),
+      "/notifications");
+  EXPECT_EQ(
+      build_socketio_ws_url(
+          "https://eastus1-pushnp.svc.ms/notifications?token=abc&applicationId=1"),
+      "wss://eastus1-pushnp.svc.ms/socket.io/?token=abc&applicationId=1&EIO=4&transport=websocket");
+  EXPECT_EQ(extract_socketio_namespace("https://push.svc.ms/socket.io/?token=a"),
+            "");
+  EXPECT_NE(convert_onedrive_direct_download_url(
+                "https://contoso.sharepoint.de/:b:/g/abc")
+                .find("download=1"),
+            std::string::npos);
+  EXPECT_NE(convert_onedrive_direct_download_url(
+                "https://contoso.sharepoint-mil.us/:b:/g/abc")
+                .find("download=1"),
+            std::string::npos);
+  EXPECT_NE(convert_onedrive_direct_download_url("https://1drv.ms/u/s!AbcDef")
+                .find("https://graph.microsoft.com/v1.0/shares/u!"),
+            std::string::npos);
+
+  // 2. OneDrive If-Match eTag (not cTag), remoteItem shortcut delete in delta,
+  //    select_param metadata_owner on list_children, set_mtime_batch safe ID &
+  //    btime & non-retryable 404, od_defer_commit 400 fallback no trailing POST.
+  {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kOneDrive;
+    cfg.client_id = "cid";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "od-tok";
+    cfg.access_token_expiry = ::time(nullptr) + 3600;
+    cfg.drive_id = "drv-1";
+    cfg.expose_remote_items = true;
+    cfg.metadata_owner = true;
+    cfg.od_defer_commit = true;
+    cfg.upload_cutoff = 1;  // force upload session for od_defer_commit test
+    cfg.upload_chunk_size = 327680;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    auto shared = make_cloud_drive_shared(cfg);
+    std::string observed_if_match;
+    std::string observed_list_url;
+    std::string observed_batch_mtime_body;
+    int single_patch_calls = 0;
+    int session_create_calls = 0;
+    int trailing_empty_posts = 0;
+
+    auto tr = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("/children") != std::string::npos) {
+            observed_list_url = req.url;
+            resp.status = 200;
+            resp.body =
+                R"({"value":[{"id":"local-wrap-1","name":"SharedDir","remoteItem":{"id":"remote-dir-9","folder":{},"parentReference":{"driveId":"drv-remote"}},"parentReference":{"id":"root"}}]})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("delta?token=t1") != std::string::npos) {
+            resp.status = 200;
+            resp.body =
+                R"({"value":[{"id":"local-wrap-1","deleted":{"state":"deleted"}}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/drives/drv-1/root/delta?token=t2"})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPost &&
+              req.url.find("/items/f-etag/createUploadSession") !=
+                  std::string::npos) {
+            session_create_calls++;
+            for (const auto &h : req.headers) {
+              if (ascii_equals_ignore_case(h.name, "if-match")) {
+                observed_if_match = h.value;
+              }
+            }
+            if (session_create_calls == 1) {
+              // Reject deferCommit payload with 400 to trigger minimal fallback.
+              resp.status = 400;
+              resp.body = R"({"error":{"code":"invalidRequest"}})";
+              return 0;
+            }
+            resp.status = 200;
+            resp.body =
+                R"({"uploadUrl":"https://upload.example/session-1"})";
+            return 0;
+          }
+          if (req.url == "https://upload.example/session-1") {
+            if (req.method == HttpMethod::kPost) {
+              trailing_empty_posts++;
+            }
+            resp.status = 200;
+            resp.body =
+                R"({"id":"f-etag","name":"a.bin","size":4,"file":{},"cTag":"c:v2","eTag":"\"e-new\"","parentReference":{"id":"root"}})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPost &&
+              req.url.find("/$batch") != std::string::npos) {
+            observed_batch_mtime_body = req.body;
+            resp.status = 200;
+            // Include non-numeric id:"bad" + permanent 404 on id:"1"
+            resp.body =
+                R"({"responses":[{"id":"bad","status":200,"body":{}},{"id":"0","status":200,"body":{"id":"m0","name":"a","size":1,"file":{}}},{"id":"1","status":404,"body":{"error":{"code":"itemNotFound"}}}]})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/items/m1") != std::string::npos) {
+            single_patch_calls++;
+            resp.status = 404;
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+
+    auto api = new_onedrive_api(cfg, shared->tokens, std::move(tr),
+                                shared->download_urls, shared->provider_shared);
+
+    // (a) list_children uses select_param() with metadata_owner & records
+    //     local-wrap-1 -> remote-dir-9 mapping
+    std::vector<DriveItem> children;
+    std::string page_tok;
+    ASSERT_EQ(api->list_children("root", &children, &page_tok, 100), 0);
+    EXPECT_NE(observed_list_url.find("createdBy,lastModifiedBy"),
+              std::string::npos);
+    ASSERT_EQ(children.size(), 1u);
+    EXPECT_EQ(children[0].id, "remote-dir-9");
+
+    // (b) /delta delete of local-wrap-1 emits delete for mapped remote-dir-9!
+    ChangeFeedResult feed;
+    ASSERT_EQ(api->poll_changes(
+                  "https://graph.microsoft.com/v1.0/drives/drv-1/root/delta?token=t1",
+                  &feed),
+              0);
+    bool saw_remote_del = false;
+    for (const auto &ch : feed.changes) {
+      if (ch.deleted && ch.item_id == "remote-dir-9") saw_remote_del = true;
+    }
+    EXPECT_TRUE(saw_remote_del);
+
+    // (c) upload_replace sends eTag (NOT cTag) in If-Match, and 400 fallback
+    //     without deferCommit does NOT send trailing empty POST!
+    DriveItem existing;
+    existing.id = "f-etag";
+    existing.name = "a.bin";
+    existing.parent_id = "root";
+    existing.version = "c:v1";
+    existing.etag = "\"e-old\"";
+    std::string data = "1234";
+    struct iovec iov {
+      data.data(), data.size()
+    };
+    IovecUploadSource src(&iov, 1);
+    DriveItem uploaded;
+    std::string exp_ver = "c:v1";
+    ASSERT_EQ(api->upload_replace(existing, &src, &uploaded, nullptr, &exp_ver),
+              0);
+    EXPECT_EQ(observed_if_match, "\"e-old\"");
+    EXPECT_EQ(trailing_empty_posts, 0);
+
+    // (d) set_mtime_batch: non-numeric id:"bad" doesn't crash, includes btime,
+    //     permanent 404 is NOT retried via single PATCH!
+    DriveItem m0{"m0", "a", "root", false, 1, {}, "v1"};
+    m0.btime.tv_sec = 1700000000;
+    DriveItem m1{"m1", "b", "root", false, 1, {}, "v1"};
+    struct timespec ts {};
+    ts.tv_sec = 1769904000;
+    std::vector<std::pair<DriveItem, struct timespec>> batch_m = {{m0, ts},
+                                                                  {m1, ts}};
+    std::vector<DriveItem> batch_out;
+    EXPECT_LT(api->set_mtime_batch(batch_m, &batch_out), 0);
+    ASSERT_EQ(batch_out.size(), 2u);
+    EXPECT_EQ(batch_out[0].id, "m0");
+    EXPECT_TRUE(batch_out[1].id.empty());
+    EXPECT_EQ(single_patch_calls, 0);
+    EXPECT_NE(observed_batch_mtime_body.find("createdDateTime"),
+              std::string::npos);
+  }
+
+  // 3. SharePoint REST v2.0 (tenant_url): uses /_api/v2.0/drive & skips /$batch.
+  {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kOneDrive;
+    cfg.auth_mode = "client_credentials";
+    cfg.tenant_id = "contoso.onmicrosoft.com";
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.tenant_url = "https://contoso.sharepoint.com/sites/eng";
+    cfg.access_token = "sp-tok";
+    cfg.access_token_expiry = ::time(nullptr) + 3600;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+    EXPECT_EQ(cfg.scope, "https://contoso.sharepoint.com/.default");
+
+    auto shared = make_cloud_drive_shared(cfg);
+    bool hit_me_drive = false;
+    bool hit_dollar_batch = false;
+    bool hit_sp_drive = false;
+    auto tr = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.url.find("/me/drive") != std::string::npos) hit_me_drive = true;
+          if (req.url.find("/$batch") != std::string::npos) hit_dollar_batch = true;
+          if (req.url.find("/_api/v2.0/drive?") != std::string::npos) {
+            hit_sp_drive = true;
+            resp.status = 200;
+            resp.body = R"({"id":"sp-drv-1","driveType":"documentLibrary"})";
+            return 0;
+          }
+          if (req.url.find("/drives/sp-drv-1/root?") != std::string::npos) {
+            resp.status = 200;
+            resp.body = R"({"id":"sp-root","name":"root","folder":{}})";
+            return 0;
+          }
+          resp.status = 200;
+          resp.body = R"({"id":"d0","name":"sub","folder":{}})";
+          return 0;
+        });
+    auto api = new_onedrive_api(cfg, shared->tokens, std::move(tr),
+                                shared->download_urls, shared->provider_shared);
+    DriveItem root;
+    ASSERT_EQ(api->get_root(&root), 0);
+    EXPECT_TRUE(hit_sp_drive);
+    EXPECT_FALSE(hit_me_drive);
+    std::vector<DriveItem> created;
+    ASSERT_EQ(api->create_folder_batch("sp-root", {"sub"}, &created), 0);
+    EXPECT_FALSE(hit_dollar_batch);
+  }
+}
+
+TEST(CloudDriveProviderTest, Round2P0BaiduFixes) {
+  // 1. decode_baidu_name preserves U+FF0F ('／') so Chinese filenames don't vanish.
+  EXPECT_EQ(decode_baidu_name("\xE7\xAC\xAC\xE4\xB8\x80\xEF\xBC\x8F\xE7\xAC\xAC\xE4\xBA\x8C.txt"),
+            "\xE7\xAC\xAC\xE4\xB8\x80\xEF\xBC\x8F\xE7\xAC\xAC\xE4\xBA\x8C.txt");
+
+  // 2. download_api="crack" not bypassed by prefetch_download_urls; errno=-6 on
+  //    crack endpoint does NOT trigger OAuth refresh; crack_video rejects M3U8;
+  //    fast_list_tree decodes segments when encode_filenames=true;
+  //    baidu_search_lookup wired into resolve_child; run_filemanager retries
+  //    inner info[].errno == 31034.
+  {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kBaidu;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "bd-tok";
+    cfg.access_token_expiry = ::time(nullptr) + 3600;
+    cfg.root_folder_id = "/apps/test";
+    cfg.download_api = "crack_video";
+    cfg.encode_filenames = true;
+    cfg.baidu_search_lookup = true;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    auto shared = make_cloud_drive_shared(cfg);
+    int oauth_refresh_calls = 0;
+    int official_filemetas_calls = 0;
+    int mediainfo_calls = 0;
+    int search_calls = 0;
+    int fm_calls = 0;
+    auto tr = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.url.find("openapi.baidu.com/oauth/2.0/token") !=
+              std::string::npos) {
+            oauth_refresh_calls++;
+            resp.status = 200;
+            resp.body = R"({"access_token":"rotated","expires_in":3600})";
+            return 0;
+          }
+          // crack_video returns an M3U8 URL -> must reject & fall back to official
+          if (req.url.find("/api/mediainfo?") != std::string::npos) {
+            mediainfo_calls++;
+            resp.status = 200;
+            if (mediainfo_calls == 1) {
+              resp.body = R"({"errno":-6})";  // cookie-only errno=-6 -> NO OAuth refresh!
+            } else {
+              resp.body =
+                  R"({"errno":0,"info":{"dlink":"https://media.bd.test/stream.m3u8?ts=1"}})";
+            }
+            return 0;
+          }
+          if (req.url.find("/api/filemetas?dlink=1&web=5&origin=dlna") !=
+              std::string::npos) {
+            resp.status = 200;
+            resp.body = R"({"errno":-6})";  // must NOT trigger OAuth refresh
+            return 0;
+          }
+          if (req.url.find("xpan/multimedia?method=filemetas") !=
+              std::string::npos) {
+            official_filemetas_calls++;
+            resp.status = 200;
+            resp.body =
+                R"({"errno":0,"list":[{"fs_id":101,"dlink":"https://d.pcs.baidu.com/official/101"}]})";
+            return 0;
+          }
+          if (req.url.find("d.pcs.baidu.com/official/101") != std::string::npos) {
+            resp.status = 206;
+            resp.body = "RAWMP4";
+            return 0;
+          }
+          if (req.url.find("method=listall") != std::string::npos) {
+            resp.status = 200;
+            // Remote path has encoded colon U+FF1A ('：') in directory name!
+            resp.body =
+                "{\"errno\":0,\"has_more\":0,\"cursor\":0,\"list\":["
+                "{\"fs_id\":10,\"path\":\"/apps/test/dir\xEF\xBC\x9A" "1\",\"server_filename\":\"dir\xEF\xBC\x9A" "1\",\"isdir\":1,\"size\":0,\"server_mtime\":1700000000},"
+                "{\"fs_id\":11,\"path\":\"/apps/test/dir\xEF\xBC\x9A" "1/a.txt\",\"server_filename\":\"a.txt\",\"isdir\":0,\"size\":4,\"server_mtime\":1700000000,\"md5\":\"aaaa\"}"
+                "]}";
+            return 0;
+          }
+          if (req.url.find("xpan/file?method=search") != std::string::npos) {
+            search_calls++;
+            resp.status = 200;
+            resp.body =
+                R"({"errno":0,"list":[{"fs_id":202,"path":"/apps/test/needle.bin","server_filename":"needle.bin","isdir":0,"size":10,"server_mtime":1700000000}]})";
+            return 0;
+          }
+          if (req.url.find("xpan/file?method=filemanager") != std::string::npos) {
+            fm_calls++;
+            resp.status = 200;
+            if (fm_calls == 1) {
+              // Inner info[].errno == 31034 must retry!
+              resp.body = R"({"errno":0,"info":[{"errno":31034,"path":"/apps/test/x"}]})";
+            } else {
+              resp.body = R"({"errno":0,"info":[{"errno":0,"path":"/apps/test/x"}]})";
+            }
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+
+    auto api = new_baidu_drive_api(cfg, shared->tokens, std::move(tr),
+                                   shared->download_urls, shared->provider_shared);
+
+    // (a) prefetch_download_urls must skip when download_api != "official"
+    DriveItem vid{"/apps/test/v.mp4", "v.mp4", "/apps/test", false, 6, {}, "1"};
+    vid.fs_id = 101;
+    api->prefetch_download_urls({vid});
+    EXPECT_EQ(official_filemetas_calls, 0);
+
+    // (b) crack_video gets errno=-6 -> NO OAuth refresh, falls back to official
+    std::string out(6, '\0');
+    struct iovec iov {
+      out.data(), out.size()
+    };
+    IovecSink sink(&iov, 1);
+    ASSERT_EQ(api->download(vid, 0, 6, &sink), 6);
+    EXPECT_EQ(out, "RAWMP4");
+    EXPECT_EQ(oauth_refresh_calls, 0);
+
+    // Second call (after erasing official cache) hits M3U8 URL -> rejected & falls back!
+    shared->download_urls->clear();
+    ASSERT_EQ(api->download(vid, 0, 6, &sink), 6);
+    EXPECT_EQ(out, "RAWMP4");
+    EXPECT_EQ(oauth_refresh_calls, 0);
+
+    // (c) fast_list_tree decodes encoded directory segments into IdPathCache!
+    DriveItem root{"/apps/test", "", "", true, 0, {}, "r"};
+    ASSERT_EQ(api->fast_list_tree(root, shared->id_cache.get(), nullptr), 0);
+    DriveItem decoded_file;
+    EXPECT_TRUE(shared->id_cache->get("/dir:1/a.txt", &decoded_file));
+
+    // (d) run_filemanager retries inner info[].errno == 31034
+    DriveItem rm_item{"/apps/test/x", "x", "/apps/test", false, 1, {}, "1"};
+    ASSERT_EQ(api->remove(rm_item), 0);
+    EXPECT_EQ(fm_calls, 2);
+
+    // (e) baidu_search_lookup wired into CloudDriveStore::resolve_child!
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+    shared->id_cache->clear();
+    shared->id_cache->put("/", root);
+    struct stat st {};
+    ASSERT_EQ(store.stat("/needle.bin", &st, nullptr), 0);
+    EXPECT_EQ(st.st_size, 10);
+    EXPECT_EQ(search_calls, 1);
+  }
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

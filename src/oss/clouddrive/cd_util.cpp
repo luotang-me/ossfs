@@ -864,9 +864,6 @@ std::string decode_baidu_name(std::string_view name) {
         case 0xFF0Au:
           mapped = '*';
           break;
-        case 0xFF0Fu:
-          mapped = '/';
-          break;
         case 0xFF1Au:
           mapped = ':';
           break;
@@ -1298,6 +1295,14 @@ std::string infer_mime_type(std::string_view filename) {
                             : std::string("application/octet-stream");
 }
 
+std::string to_lower_ascii(std::string_view s) {
+  std::string out(s);
+  for (char &c : out) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return out;
+}
+
 std::string encode_onedrive_share_token(std::string_view share_url) {
   if (share_url.empty()) return {};
   if (share_url.size() > 2 && share_url[0] == 'u' && share_url[1] == '!') {
@@ -1311,17 +1316,21 @@ std::string encode_onedrive_share_token(std::string_view share_url) {
 std::string convert_onedrive_direct_download_url(std::string_view share_url) {
   if (share_url.empty()) return {};
   std::string url(share_url);
-  // SharePoint / OneDrive for Business web links accept ?download=1 / &download=1.
-  if (url.find("sharepoint.com") != std::string::npos ||
-      url.find("sharepoint.cn") != std::string::npos ||
-      url.find("sharepoint.us") != std::string::npos) {
-    if (url.find("download=1") != std::string::npos) return url;
+  std::string lower = to_lower_ascii(url);
+  // SharePoint / OneDrive for Business web links (global, China, US Gov, DoD,
+  // Germany) accept ?download=1 / &download=1.
+  if (lower.find("sharepoint.com") != std::string::npos ||
+      lower.find("sharepoint.cn") != std::string::npos ||
+      lower.find("sharepoint.us") != std::string::npos ||
+      lower.find("sharepoint-mil.us") != std::string::npos ||
+      lower.find("sharepoint.de") != std::string::npos) {
+    if (lower.find("download=1") != std::string::npos) return url;
     return url + (url.find('?') == std::string::npos ? "?download=1"
                                                      : "&download=1");
   }
-  // Consumer OneDrive sharing URLs convert cleanly via the Graph/OneDrive
-  // shares API direct content redirect.
-  return "https://api.onedrive.com/v1.0/shares/" +
+  // Consumer OneDrive sharing URLs convert via Microsoft Graph v1.0 shares
+  // endpoint (replacing retired api.onedrive.com/v1.0/shares).
+  return "https://graph.microsoft.com/v1.0/shares/" +
          encode_onedrive_share_token(share_url) + "/root/content";
 }
 

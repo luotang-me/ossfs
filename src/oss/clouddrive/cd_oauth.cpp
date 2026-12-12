@@ -89,13 +89,6 @@ bool url_has_path(std::string_view url) {
   return slash != std::string_view::npos && slash + 1 < url.size();
 }
 
-std::string to_lower_ascii(std::string_view s) {
-  std::string out(s);
-  std::transform(out.begin(), out.end(), out.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return out;
-}
-
 bool read_small_file(const std::string &path, std::string *text,
                      std::string *error) {
   int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -480,8 +473,21 @@ int CloudDriveConfig::finalize(std::string *error) {
                                           error)) {
         return -EINVAL;
       }
-      loaded = load_service_account_fields(sa_files[0], &sa_email, &sa_pk,
-                                           &sa_kid, &sa_token_uri, error);
+      std::string last_err;
+      for (const auto &f : sa_files) {
+        std::string f_err;
+        if (load_service_account_fields(f, &sa_email, &sa_pk, &sa_kid,
+                                        &sa_token_uri, &f_err)) {
+          loaded = true;
+          break;
+        }
+        last_err = std::move(f_err);
+      }
+      if (!loaded && error) {
+        *error = last_err.empty()
+                     ? "no valid service account JSON found in service_account_dir"
+                     : last_err;
+      }
     } else if (!adc_sa_json.empty()) {
       loaded = parse_service_account_json(adc_sa_json, "env_auth ADC",
                                           &sa_email, &sa_pk, &sa_kid,
@@ -525,9 +531,10 @@ int CloudDriveConfig::finalize(std::string *error) {
                "client_credentials auth";
       return -EINVAL;
     }
-    if (drive_id.empty() && site_id.empty() && user_id.empty()) {
-      *error = "one of \"drive_id\", \"site_id\", or \"user_id\" is required "
-               "for client_credentials auth";
+    if (drive_id.empty() && site_id.empty() && user_id.empty() &&
+        tenant_url.empty()) {
+      *error = "one of \"drive_id\", \"site_id\", \"user_id\", or "
+               "\"tenant_url\" is required for client_credentials auth";
       return -EINVAL;
     }
   } else if (baidu_access_token_only) {
@@ -626,8 +633,24 @@ int CloudDriveConfig::finalize(std::string *error) {
       }
     }
     if (scope.empty()) {
-      scope = use_client_creds ? (graph_origin + "/.default")
-                               : std::string(kOneDriveDefaultScope);
+      if (use_client_creds) {
+        std::string resource_origin = graph_origin;
+        if (!tenant_url.empty()) {
+          std::string base = strip_trailing_slash(tenant_url);
+          if (to_lower_ascii(base).find("sharepoint.") != std::string::npos) {
+            size_t scheme_end = base.find("://");
+            if (scheme_end != std::string::npos) {
+              size_t host_end = base.find('/', scheme_end + 3);
+              resource_origin = (host_end == std::string::npos)
+                                    ? base
+                                    : base.substr(0, host_end);
+            }
+          }
+        }
+        scope = resource_origin + "/.default";
+      } else {
+        scope = std::string(kOneDriveDefaultScope);
+      }
     }
   }
   api_base_url = strip_trailing_slash(api_base_url);
@@ -1530,10 +1553,16 @@ OAuthTokenManager::OAuthTokenManager(const CloudDriveConfig &cfg,
   }
 }
 
-bool OAuthTokenManager::rotate_service_account() {
+bool OAuthTokenManager::rotate_service_account(uint64_t expected_generation) {
   std::lock_guard<std::mutex> l(mu_);
   if (!use_service_account_ || sa_pool_.size() <= 1) return false;
+  if (expected_generation != 0 && expected_generation != generation_) {
+    // Another caller already rotated or refreshed to a newer generation.
+    return true;
+  }
   sa_pool_index_ = (sa_pool_index_ + 1) % sa_pool_.size();
+  sa_rotation_epoch_++;
+  generation_++;
   access_token_.clear();
   expires_at_ = 0;
   last_error_ = 0;
@@ -1551,130 +1580,141 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
   constexpr uint64_t kPollUs = 10 * 1000;
   constexpr uint64_t kMaxWaitUs = 120ULL * 1000 * 1000;
 
-  std::string refresh_token;
-  std::string prev_access_token;
-  bool rejected_by_caller = false;
-  for (uint64_t waited = 0;; waited += kPollUs) {
-    {
-      std::lock_guard<std::mutex> l(mu_);
-      time_t now = time(nullptr);
-      bool valid =
-          !access_token_.empty() && now + kExpiryMarginSec < expires_at_;
-      bool rejected = force_refresh && generation_ == rejected_generation;
-      if (valid && !rejected) {
-        *token = access_token_;
-        *generation = generation_;
-        return 0;
-      }
-      if (!refreshing_) {
-        if (last_error_ != 0 && now - last_failure_ < kFailureBackoffSec) {
-          return last_error_;
+  for (int sa_retry = 0; sa_retry < 4; sa_retry++) {
+    std::string refresh_token;
+    std::string prev_access_token;
+    bool rejected_by_caller = false;
+    uint64_t start_sa_epoch = 0;
+    for (uint64_t waited = 0;; waited += kPollUs) {
+      {
+        std::lock_guard<std::mutex> l(mu_);
+        time_t now = time(nullptr);
+        bool valid =
+            !access_token_.empty() && now + kExpiryMarginSec < expires_at_;
+        bool rejected = force_refresh && generation_ == rejected_generation;
+        if (valid && !rejected) {
+          *token = access_token_;
+          *generation = generation_;
+          return 0;
         }
-        refreshing_ = true;
-        refresh_token = refresh_token_;
-        prev_access_token = access_token_;
-        rejected_by_caller = rejected;
-        break;
-      }
-    }
-    if (waited >= kMaxWaitUs) return -ETIMEDOUT;
-    sleep_us(kPollUs);
-  }
-
-  // This caller owns the in-process refresh; no mu_ is held during I/O.
-  const bool stateless_auth =
-      use_service_account_ || cfg_.env_auth ||
-      cfg_.auth_mode == "client_credentials";
-
-  // Cross-process flock on <config_path>.lock serializes refresh-token
-  // rotation (critical for Baidu single-use rotating refresh tokens) without
-  // blocking the Photon vCPU.
-  int flock_fd = -1;
-  if (!stateless_auth && !config_path_.empty()) {
-    std::string lock_path = config_path_ + ".lock";
-    int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd >= 0) {
-      bool locked = false;
-      for (uint64_t w = 0; w < 30ULL * 1000 * 1000; w += kPollUs) {
-        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
-          locked = true;
+        if (!refreshing_) {
+          if (last_error_ != 0 && now - last_failure_ < kFailureBackoffSec) {
+            return last_error_;
+          }
+          refreshing_ = true;
+          refresh_token = refresh_token_;
+          prev_access_token = access_token_;
+          rejected_by_caller = rejected;
+          start_sa_epoch = sa_rotation_epoch_;
+          refreshing_sa_index_ = sa_pool_index_;
           break;
         }
-        if (errno != EWOULDBLOCK && errno != EINTR) break;
-        sleep_us(kPollUs);
       }
-      if (locked) {
-        flock_fd = fd;
-      } else {
-        ::close(fd);
-      }
+      if (waited >= kMaxWaitUs) return -ETIMEDOUT;
+      sleep_us(kPollUs);
     }
-  }
-  struct FlockGuard {
-    int fd;
-    ~FlockGuard() {
+
+    // This caller owns the in-process refresh; no mu_ is held during I/O.
+    const bool stateless_auth =
+        use_service_account_ || cfg_.env_auth ||
+        cfg_.auth_mode == "client_credentials";
+
+    // Cross-process flock on <config_path>.lock serializes refresh-token
+    // rotation (critical for Baidu single-use rotating refresh tokens) without
+    // blocking the Photon vCPU.
+    int flock_fd = -1;
+    if (!stateless_auth && !config_path_.empty()) {
+      std::string lock_path = config_path_ + ".lock";
+      int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
       if (fd >= 0) {
-        ::flock(fd, LOCK_UN);
-        ::close(fd);
-      }
-    }
-  } flock_guard{flock_fd};
-
-  std::string new_access, new_refresh;
-  time_t new_expiry = 0;
-  int r = 0;
-  bool adopted_from_disk = false;
-
-  // Under the cross-process lock, re-read config_path_ in case another process
-  // already rotated the refresh_token and persisted a fresh access_token.
-  if (flock_fd >= 0) {
-    CloudDriveConfig disk_cfg;
-    std::string load_err;
-    if (load_cloud_drive_config(config_path_, &disk_cfg, &load_err) == 0) {
-      time_t now = time(nullptr);
-      bool disk_valid =
-          !disk_cfg.access_token.empty() &&
-          now + kExpiryMarginSec < disk_cfg.access_token_expiry &&
-          (!rejected_by_caller || disk_cfg.access_token != prev_access_token);
-      if (disk_valid) {
-        new_access = disk_cfg.access_token;
-        new_expiry = disk_cfg.access_token_expiry;
-        if (!disk_cfg.refresh_token.empty()) {
-          new_refresh = disk_cfg.refresh_token;
+        bool locked = false;
+        for (uint64_t w = 0; w < 30ULL * 1000 * 1000; w += kPollUs) {
+          if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            locked = true;
+            break;
+          }
+          if (errno != EWOULDBLOCK && errno != EINTR) break;
+          sleep_us(kPollUs);
         }
-        adopted_from_disk = true;
-      } else if (!disk_cfg.refresh_token.empty() &&
-                 disk_cfg.refresh_token != refresh_token) {
-        refresh_token = disk_cfg.refresh_token;
+        if (locked) {
+          flock_fd = fd;
+        } else {
+          ::close(fd);
+        }
       }
     }
-  }
+    struct FlockGuard {
+      int fd;
+      ~FlockGuard() {
+        if (fd >= 0) {
+          ::flock(fd, LOCK_UN);
+          ::close(fd);
+        }
+      }
+    } flock_guard{flock_fd};
 
-  if (!adopted_from_disk) {
-    r = refresh(transport, refresh_token, &new_access, &new_expiry,
-                &new_refresh);
-    if (r == 0 && !stateless_auth) {
-      const std::string &effective_refresh =
-          new_refresh.empty() ? refresh_token : new_refresh;
-      persist_tokens(effective_refresh, new_access, new_expiry);
+    std::string new_access, new_refresh;
+    time_t new_expiry = 0;
+    int r = 0;
+    bool adopted_from_disk = false;
+
+    // Under the cross-process lock, re-read config_path_ in case another process
+    // already rotated the refresh_token and persisted a fresh access_token.
+    if (flock_fd >= 0) {
+      CloudDriveConfig disk_cfg;
+      std::string load_err;
+      if (load_cloud_drive_config(config_path_, &disk_cfg, &load_err) == 0) {
+        time_t now = time(nullptr);
+        bool disk_valid =
+            !disk_cfg.access_token.empty() &&
+            now + kExpiryMarginSec < disk_cfg.access_token_expiry &&
+            (!rejected_by_caller || disk_cfg.access_token != prev_access_token);
+        if (disk_valid) {
+          new_access = disk_cfg.access_token;
+          new_expiry = disk_cfg.access_token_expiry;
+          if (!disk_cfg.refresh_token.empty()) {
+            new_refresh = disk_cfg.refresh_token;
+          }
+          adopted_from_disk = true;
+        } else if (!disk_cfg.refresh_token.empty() &&
+                   disk_cfg.refresh_token != refresh_token) {
+          refresh_token = disk_cfg.refresh_token;
+        }
+      }
     }
-  }
 
-  std::lock_guard<std::mutex> l(mu_);
-  refreshing_ = false;
-  if (r < 0) {
-    last_error_ = r;
-    last_failure_ = time(nullptr);
-    return r;
+    if (!adopted_from_disk) {
+      r = refresh(transport, refresh_token, &new_access, &new_expiry,
+                  &new_refresh);
+      if (r == 0 && !stateless_auth) {
+        const std::string &effective_refresh =
+            new_refresh.empty() ? refresh_token : new_refresh;
+        persist_tokens(effective_refresh, new_access, new_expiry);
+      }
+    }
+
+    std::lock_guard<std::mutex> l(mu_);
+    refreshing_ = false;
+    if (sa_rotation_epoch_ != start_sa_epoch) {
+      // Service account rotated while our refresh was in flight; discard the
+      // stale SA's token and loop to fetch for the newly selected SA.
+      continue;
+    }
+    if (r < 0) {
+      last_error_ = r;
+      last_failure_ = time(nullptr);
+      return r;
+    }
+    last_error_ = 0;
+    access_token_ = std::move(new_access);
+    expires_at_ = new_expiry;
+    if (!new_refresh.empty()) refresh_token_ = std::move(new_refresh);
+    generation_++;
+    *token = access_token_;
+    *generation = generation_;
+    return 0;
   }
-  last_error_ = 0;
-  access_token_ = std::move(new_access);
-  expires_at_ = new_expiry;
-  if (!new_refresh.empty()) refresh_token_ = std::move(new_refresh);
-  generation_++;
-  *token = access_token_;
-  *generation = generation_;
-  return 0;
+  return -EAGAIN;
 }
 
 int OAuthTokenManager::build_service_account_jwt(std::string *assertion_out) {
@@ -1686,7 +1726,7 @@ int OAuthTokenManager::build_service_account_jwt(std::string *assertion_out) {
                 cfg_.service_account_file);
       return -EACCES;
     }
-    cred = sa_pool_[sa_pool_index_ % sa_pool_.size()];
+    cred = sa_pool_[refreshing_sa_index_ % sa_pool_.size()];
   }
   if (cred.client_email.empty() || cred.private_key_pem.empty()) {
     LOG_ERROR("service account credentials incomplete");
@@ -1753,6 +1793,53 @@ int OAuthTokenManager::build_azure_cert_jwt(std::string *assertion_out) {
   return 0;
 }
 
+namespace {
+
+std::string format_iam_scope_json_array(std::string_view space_delimited) {
+  std::string out = "[";
+  bool first = true;
+  size_t pos = 0;
+  while (pos < space_delimited.size()) {
+    while (pos < space_delimited.size() &&
+           (space_delimited[pos] == ' ' || space_delimited[pos] == '\t' ||
+            space_delimited[pos] == ',')) {
+      pos++;
+    }
+    size_t end = pos;
+    while (end < space_delimited.size() && space_delimited[end] != ' ' &&
+           space_delimited[end] != '\t' && space_delimited[end] != ',') {
+      end++;
+    }
+    if (end > pos) {
+      if (!first) out += ',';
+      first = false;
+      out += '"' + json_escape(space_delimited.substr(pos, end - pos)) + '"';
+    }
+    pos = end;
+  }
+  out += "]";
+  return out;
+}
+
+int send_token_http_with_retry(IHttpTransport *transport, HttpRequest &req,
+                               HttpResponse *resp) {
+  for (int attempt = 0; attempt < 3; attempt++) {
+    resp->clear();
+    int r = transport->send(req, *resp);
+    if (r == 0 && (resp->ok() || (resp->status != 429 && resp->status < 500))) {
+      return 0;
+    }
+    if (attempt + 1 < 3) {
+      sleep_us((attempt + 1) * 500ULL * 1000);
+    } else if (r < 0) {
+      return r;
+    }
+  }
+  return 0;
+}
+
+}  // namespace
+
 int OAuthTokenManager::refresh_gcp_metadata(IHttpTransport *transport,
                                             std::string *access_token,
                                             time_t *expires_at) {
@@ -1764,7 +1851,7 @@ int OAuthTokenManager::refresh_gcp_metadata(IHttpTransport *transport,
   req.add_header("Metadata-Flavor", "Google");
   req.add_header("Accept", "application/json");
   HttpResponse resp;
-  int r = transport->send(req, resp);
+  int r = send_token_http_with_retry(transport, req, &resp);
   if (r < 0) return r;
   if (!resp.ok()) {
     LOG_ERROR("GCP metadata token request failed: HTTP `", resp.status);
@@ -1826,7 +1913,7 @@ int OAuthTokenManager::refresh_impersonated_adc(IHttpTransport *transport,
                 url_encode(json_str(src["client_secret"]));
   }
   HttpResponse sresp;
-  int r = transport->send(sreq, sresp);
+  int r = send_token_http_with_retry(transport, sreq, &sresp);
   if (r < 0) return r;
   if (!sresp.ok()) return -EACCES;
   auto sdoc = parse_json(sresp.body);
@@ -1844,9 +1931,9 @@ int OAuthTokenManager::refresh_impersonated_adc(IHttpTransport *transport,
   ireq.add_header("Authorization", "Bearer " + src_token);
   ireq.add_header("Content-Type", "application/json");
   ireq.add_header("Accept", "application/json");
-  ireq.body = "{\"scope\":[\"" + json_escape(scope) + "\"]}";
+  ireq.body = "{\"scope\":" + format_iam_scope_json_array(scope) + "}";
   HttpResponse iresp;
-  r = transport->send(ireq, iresp);
+  r = send_token_http_with_retry(transport, ireq, &iresp);
   if (r < 0) return r;
   if (!iresp.ok()) {
     LOG_ERROR("GCP impersonated_service_account failed: HTTP `", iresp.status);
@@ -1902,13 +1989,17 @@ int OAuthTokenManager::refresh_external_account_adc(IHttpTransport *transport,
     ureq.authenticated = false;
     auto hdrs = csrc["headers"];
     if (hdrs) {
-      std::string mf = json_str(hdrs["Metadata-Flavor"]);
-      if (!mf.empty()) ureq.add_header("Metadata-Flavor", mf);
-      std::string auth = json_str(hdrs["Authorization"]);
-      if (!auth.empty()) ureq.add_header("Authorization", auth);
+      for (size_t i = 0; i < hdrs.num_children(); i++) {
+        auto h = hdrs.get(i);
+        auto hk = h.key();
+        std::string hv = json_str(h);
+        if (!hk.empty() && !hv.empty()) {
+          ureq.add_header(std::string(hk.data(), hk.size()), std::move(hv));
+        }
+      }
     }
     HttpResponse uresp;
-    int r = transport->send(ureq, uresp);
+    int r = send_token_http_with_retry(transport, ureq, &uresp);
     if (r < 0 || !uresp.ok()) return -EACCES;
     auto fmt = csrc["format"];
     if (fmt && json_str(fmt["type"]) == "json") {
@@ -1939,7 +2030,7 @@ int OAuthTokenManager::refresh_external_account_adc(IHttpTransport *transport,
       "&subject_token_type=" + url_encode(subject_type) +
       "&subject_token=" + url_encode(subject_token);
   HttpResponse sresp;
-  int r = transport->send(sreq, sresp);
+  int r = send_token_http_with_retry(transport, sreq, &sresp);
   if (r < 0) return r;
   if (!sresp.ok()) return -EACCES;
   auto sdoc = parse_json(sresp.body);
@@ -1961,9 +2052,9 @@ int OAuthTokenManager::refresh_external_account_adc(IHttpTransport *transport,
   ireq.authenticated = false;
   ireq.add_header("Authorization", "Bearer " + sts_tok);
   ireq.add_header("Content-Type", "application/json");
-  ireq.body = "{\"scope\":[\"" + json_escape(scope) + "\"]}";
+  ireq.body = "{\"scope\":" + format_iam_scope_json_array(scope) + "}";
   HttpResponse iresp;
-  r = transport->send(ireq, iresp);
+  r = send_token_http_with_retry(transport, ireq, &iresp);
   if (r < 0) return r;
   if (!iresp.ok()) return -EACCES;
   auto idoc = parse_json(iresp.body);
@@ -1993,7 +2084,7 @@ int OAuthTokenManager::refresh_baidu_online_api(
   req.add_header("Accept", "application/json");
   req.body = "{\"refresh_token\":\"" + json_escape(refresh_token) + "\"}";
   HttpResponse resp;
-  int r = transport->send(req, resp);
+  int r = send_token_http_with_retry(transport, req, &resp);
   if (r < 0) return r;
   if (!resp.ok()) {
     LOG_ERROR("Baidu online API token refresh failed: HTTP `", resp.status);

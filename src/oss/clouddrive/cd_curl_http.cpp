@@ -42,6 +42,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cd_util.h"
 #include "common/logger.h"
 #include "metric/metrics.h"
 
@@ -77,14 +78,6 @@ void *fd_write_tag(curl_socket_t fd) {
 bool header_name_eq(std::string_view a, std::string_view b) {
   return a.size() == b.size() &&
          strncasecmp(a.data(), b.data(), a.size()) == 0;
-}
-
-std::string to_lower_ascii(std::string_view s) {
-  std::string out(s);
-  for (char &c : out) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-  return out;
 }
 
 std::string extract_origin(std::string_view url) {
@@ -175,6 +168,8 @@ struct RequestJob {
   CURLMcode multi_err = CURLM_OK;
   long http_version = 0;
   bool in_multi = false;
+  std::atomic<bool> cancel_requested{false};
+  std::atomic<bool> finished{false};
   char errbuf[CURL_ERROR_SIZE] = {};
   std::atomic<uint64_t> last_progress_us{0};
   curl_off_t last_xfer_bytes = 0;
@@ -313,10 +308,11 @@ class CurlHttpTransport final : public IHttpTransport {
 
   ~CurlHttpTransport() override {
     shutdown_photon_runner();
-    if (fallback_multi_) {
-      curl_multi_cleanup(fallback_multi_);
-      fallback_multi_ = nullptr;
+    std::lock_guard<std::mutex> lk(fallback_mu_);
+    for (CURLM *m : fallback_pool_) {
+      if (m) curl_multi_cleanup(m);
     }
+    fallback_pool_.clear();
   }
 
   int send(HttpRequest &req, HttpResponse &resp) override {
@@ -393,8 +389,9 @@ class CurlHttpTransport final : public IHttpTransport {
     size_t active_count = 0;
 
     std::mutex queue_mu;
-    std::vector<RequestJob *> pending_add;
-    std::vector<RequestJob *> pending_cancel;
+    std::vector<std::shared_ptr<RequestJob>> pending_add;
+    std::vector<std::shared_ptr<RequestJob>> pending_cancel;
+    std::unordered_map<CURL *, std::shared_ptr<RequestJob>> active_jobs;
     bool stopping = false;
 
     void wake() {
@@ -505,8 +502,12 @@ class CurlHttpTransport final : public IHttpTransport {
       while ((msg = curl_multi_info_read(multi, &msgs_left)) != nullptr) {
         if (msg->msg != CURLMSG_DONE) continue;
         CURL *easy = msg->easy_handle;
-        RequestJob *job = nullptr;
-        curl_easy_getinfo(easy, CURLINFO_PRIVATE, &job);
+        std::shared_ptr<RequestJob> job;
+        auto jit = active_jobs.find(easy);
+        if (jit != active_jobs.end()) {
+          job = std::move(jit->second);
+          active_jobs.erase(jit);
+        }
         CURLcode res = msg->data.result;
         if (job) {
           long code = 0;
@@ -521,7 +522,9 @@ class CurlHttpTransport final : public IHttpTransport {
         if (active_count > 0) active_count--;
         if (job) {
           job->in_multi = false;
-          job->done_sem.signal(1);
+          if (!job->finished.exchange(true, std::memory_order_acq_rel)) {
+            job->done_sem.signal(1);
+          }
         }
       }
     }
@@ -529,8 +532,8 @@ class CurlHttpTransport final : public IHttpTransport {
     void run_loop() {
       void *events[32];
       while (true) {
-        std::vector<RequestJob *> to_add;
-        std::vector<RequestJob *> to_cancel;
+        std::vector<std::shared_ptr<RequestJob>> to_add;
+        std::vector<std::shared_ptr<RequestJob>> to_cancel;
         bool stop = false;
         {
           std::lock_guard<std::mutex> lk(queue_mu);
@@ -539,26 +542,41 @@ class CurlHttpTransport final : public IHttpTransport {
           stop = stopping;
         }
 
-        for (auto *job : to_cancel) {
-          if (job->in_multi) {
-            curl_multi_remove_handle(multi, job->easy);
-            job->in_multi = false;
-            if (active_count > 0) active_count--;
-            job->result = CURLE_OPERATION_TIMEDOUT;
-            job->done_sem.signal(1);
-          }
-        }
-
         bool added_any = false;
-        for (auto *job : to_add) {
+        for (auto &job : to_add) {
+          if (!job) continue;
+          if (job->cancel_requested.load(std::memory_order_acquire)) {
+            if (!job->finished.exchange(true, std::memory_order_acq_rel)) {
+              job->result = CURLE_ABORTED_BY_CALLBACK;
+              job->done_sem.signal(1);
+            }
+            continue;
+          }
           CURLMcode mc = curl_multi_add_handle(multi, job->easy);
           if (mc != CURLM_OK) {
             job->multi_err = mc;
-            job->done_sem.signal(1);
+            if (!job->finished.exchange(true, std::memory_order_acq_rel)) {
+              job->done_sem.signal(1);
+            }
           } else {
             job->in_multi = true;
+            active_jobs[job->easy] = job;
             active_count++;
             added_any = true;
+          }
+        }
+
+        for (auto &job : to_cancel) {
+          if (!job) continue;
+          if (job->in_multi) {
+            curl_multi_remove_handle(multi, job->easy);
+            active_jobs.erase(job->easy);
+            job->in_multi = false;
+            if (active_count > 0) active_count--;
+            if (!job->finished.exchange(true, std::memory_order_acq_rel)) {
+              job->result = CURLE_OPERATION_TIMEDOUT;
+              job->done_sem.signal(1);
+            }
           }
         }
 
@@ -670,7 +688,10 @@ class CurlHttpTransport final : public IHttpTransport {
     }
 
     static void *pump_entry(void *arg) {
-      static_cast<PhotonRunner *>(arg)->run_loop();
+      auto *holder = static_cast<std::shared_ptr<PhotonRunner> *>(arg);
+      std::shared_ptr<PhotonRunner> self = std::move(*holder);
+      delete holder;
+      self->run_loop();
       return nullptr;
     }
 
@@ -688,7 +709,7 @@ class CurlHttpTransport final : public IHttpTransport {
 
   bool ensure_photon_runner() {
     if (runner_) return true;
-    auto r = std::make_unique<PhotonRunner>();
+    auto r = std::make_shared<PhotonRunner>();
     r->owner = this;
     r->owner_vcpu = photon::get_vcpu();
     r->wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -729,8 +750,9 @@ class CurlHttpTransport final : public IHttpTransport {
     curl_multi_setopt(r->multi, CURLMOPT_TIMERFUNCTION, &PhotonRunner::timer_cb);
     curl_multi_setopt(r->multi, CURLMOPT_TIMERDATA, r.get());
 
+    auto *holder = new std::shared_ptr<PhotonRunner>(r);
     photon::thread *th =
-        photon::thread_create(&PhotonRunner::pump_entry, r.get());
+        photon::thread_create(&PhotonRunner::pump_entry, holder);
     r->pump_jh = photon::thread_enable_join(th);
     runner_ = std::move(r);
     return true;
@@ -748,16 +770,20 @@ class CurlHttpTransport final : public IHttpTransport {
       photon::thread_join(runner_->pump_jh);
       runner_->pump_jh = nullptr;
     } else {
-      for (int i = 0; i < 2000 && !runner_->pump_exited_.load(
+      for (int i = 0; i < 5000 && !runner_->pump_exited_.load(
                                       std::memory_order_acquire);
            i++) {
+        runner_->wake();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
+      // Even if the owner vCPU has not yet exited, the pump coroutine holds
+      // its own shared_ptr<PhotonRunner>, preventing use-after-free.
     }
     runner_.reset();
   }
 
   CURL *build_easy(const HttpRequest &req, RequestJob *job,
+                   bool attach_photon_closesocket,
                    struct curl_slist **headers_out) {
     CURL *easy = curl_easy_init();
     if (!easy) return nullptr;
@@ -767,7 +793,7 @@ class CurlHttpTransport final : public IHttpTransport {
     curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, job->errbuf);
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(easy, CURLOPT_PRIVATE, job);
-    if (runner_) {
+    if (attach_photon_closesocket && runner_) {
       curl_easy_setopt(easy, CURLOPT_CLOSESOCKETFUNCTION,
                        &PhotonRunner::closesocket_cb);
       curl_easy_setopt(easy, CURLOPT_CLOSESOCKETDATA, runner_.get());
@@ -975,19 +1001,23 @@ class CurlHttpTransport final : public IHttpTransport {
     if (req.cancel_token && req.cancel_token->is_cancelled()) {
       return -ECANCELED;
     }
-    RequestJob job;
-    job.req = &req;
-    job.resp = &resp;
-    job.max_buffered_body = opts_.max_buffered_body;
-    job.last_progress_us.store(steady_now_us(), std::memory_order_relaxed);
+    auto job = std::make_shared<RequestJob>();
+    job->req = &req;
+    job->resp = &resp;
+    job->max_buffered_body = opts_.max_buffered_body;
+    job->last_progress_us.store(steady_now_us(), std::memory_order_relaxed);
 
     if (photon::CURRENT != nullptr) {
       if (!ensure_photon_runner()) return -EIO;
     }
 
+    const bool use_photon_runner =
+        (photon::CURRENT != nullptr && runner_ &&
+         photon::get_vcpu() == runner_->owner_vcpu);
+
     struct curl_slist *hdrs = nullptr;
-    job.easy = build_easy(req, &job, &hdrs);
-    if (!job.easy) return -ENOMEM;
+    job->easy = build_easy(req, job.get(), use_photon_runner, &hdrs);
+    if (!job->easy) return -ENOMEM;
 
     struct EasyGuard {
       CURL *easy;
@@ -996,7 +1026,7 @@ class CurlHttpTransport final : public IHttpTransport {
         if (easy) curl_easy_cleanup(easy);
         if (hdrs) curl_slist_free_all(hdrs);
       }
-    } guard{job.easy, hdrs};
+    } guard{job->easy, hdrs};
 
     const bool is_bulk =
         (req.sink != nullptr || req.body_size >= 1024ULL * 1024);
@@ -1015,11 +1045,10 @@ class CurlHttpTransport final : public IHttpTransport {
          low_speed_sec > 0);
     const uint64_t start_us = steady_now_us();
 
-    if (photon::CURRENT != nullptr && runner_ &&
-        photon::get_vcpu() == runner_->owner_vcpu) {
+    if (use_photon_runner) {
       {
         std::lock_guard<std::mutex> lk(runner_->queue_mu);
-        runner_->pending_add.push_back(&job);
+        runner_->pending_add.push_back(job);
       }
       runner_->wake();
 
@@ -1031,70 +1060,87 @@ class CurlHttpTransport final : public IHttpTransport {
       const uint64_t stall_safety_us =
           std::max<uint64_t>(low_speed_sec * 1000000ULL, opts_.timeout_us) +
           30ULL * 1000 * 1000;
+      auto cancel_and_wait = [&]() {
+        job->cancel_requested.store(true, std::memory_order_release);
+        {
+          std::lock_guard<std::mutex> lk(runner_->queue_mu);
+          runner_->pending_cancel.push_back(job);
+        }
+        runner_->wake();
+        job->done_sem.wait(1);
+      };
       while (true) {
         uint64_t now = steady_now_us();
         if (req.cancel_token && req.cancel_token->is_cancelled()) {
-          {
-            std::lock_guard<std::mutex> lk(runner_->queue_mu);
-            runner_->pending_cancel.push_back(&job);
-          }
-          runner_->wake();
-          job.done_sem.wait(1);
+          cancel_and_wait();
           return -ECANCELED;
         }
         uint64_t wait_us = poll_slice_us;
         if (!use_low_speed_only) {
           uint64_t elapsed = now - start_us;
           if (elapsed >= fixed_safety_us) {
-            {
-              std::lock_guard<std::mutex> lk(runner_->queue_mu);
-              runner_->pending_cancel.push_back(&job);
-            }
-            runner_->wake();
-            job.done_sem.wait(1);
+            cancel_and_wait();
             return -ETIMEDOUT;
           }
           wait_us = std::min<uint64_t>(wait_us, fixed_safety_us - elapsed);
         } else {
           uint64_t last_prog =
-              job.last_progress_us.load(std::memory_order_relaxed);
+              job->last_progress_us.load(std::memory_order_relaxed);
           if (now >= last_prog && (now - last_prog) >= stall_safety_us) {
-            {
-              std::lock_guard<std::mutex> lk(runner_->queue_mu);
-              runner_->pending_cancel.push_back(&job);
-            }
-            runner_->wake();
-            job.done_sem.wait(1);
+            cancel_and_wait();
             return -ETIMEDOUT;
           }
         }
-        int w = job.done_sem.wait(1, wait_us);
+        int w = job->done_sem.wait(1, wait_us);
         if (w == 0) break;
       }
-      if (job.multi_err != CURLM_OK) return -EIO;
-      if (job.body_err < 0) return job.body_err;
-      if (job.result != CURLE_OK) {
-        int e = curl_code_to_errno(job.result);
+      if (job->multi_err != CURLM_OK) return -EIO;
+      if (job->body_err < 0) return job->body_err;
+      if (job->result != CURLE_OK) {
+        int e = curl_code_to_errno(job->result);
         std::string_view safe_url(req.url);
         size_t qpos = safe_url.find('?');
         if (qpos != std::string_view::npos) safe_url = safe_url.substr(0, qpos);
         LOG_WARN("curl http ` ` failed: ` (`) (errno `)",
                  http_method_name(req.method), safe_url,
-                 curl_easy_strerror(job.result), job.errbuf, -e);
+                 curl_easy_strerror(job->result), job->errbuf, -e);
         return e;
       }
-      record_stats(job.http_version);
+      record_stats(job->http_version);
       return 0;
     }
 
-    // Fallback path for non-Photon threads (e.g. CLI tools or standalone tests).
-    std::lock_guard<std::mutex> lk(fallback_mu_);
-    if (!fallback_multi_) {
-      fallback_multi_ = curl_multi_init();
-      if (!fallback_multi_) return -ENOMEM;
-      configure_multi(fallback_multi_);
+    // Fallback path for non-Photon threads or non-owner vCPUs: borrow an idle
+    // CURLM handle from the pool so concurrent threads never serialize under
+    // fallback_mu_ during curl_multi_poll.
+    CURLM *local_multi = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(fallback_mu_);
+      if (!fallback_pool_.empty()) {
+        local_multi = fallback_pool_.back();
+        fallback_pool_.pop_back();
+      }
     }
-    CURLMcode mc = curl_multi_add_handle(fallback_multi_, job.easy);
+    if (!local_multi) {
+      local_multi = curl_multi_init();
+      if (!local_multi) return -ENOMEM;
+      configure_multi(local_multi);
+    }
+    struct MultiPoolGuard {
+      CurlHttpTransport *self;
+      CURLM *m;
+      ~MultiPoolGuard() {
+        if (!m) return;
+        std::lock_guard<std::mutex> lk(self->fallback_mu_);
+        if (self->fallback_pool_.size() < 16) {
+          self->fallback_pool_.push_back(m);
+        } else {
+          curl_multi_cleanup(m);
+        }
+      }
+    } mguard{this, local_multi};
+
+    CURLMcode mc = curl_multi_add_handle(local_multi, job->easy);
     if (mc != CURLM_OK) return -EIO;
 
     bool done = false;
@@ -1105,48 +1151,47 @@ class CurlHttpTransport final : public IHttpTransport {
         break;
       }
       int running = 0;
-      mc = curl_multi_perform(fallback_multi_, &running);
+      mc = curl_multi_perform(local_multi, &running);
       if (mc != CURLM_OK) {
-        curl_multi_remove_handle(fallback_multi_, job.easy);
+        curl_multi_remove_handle(local_multi, job->easy);
         return -EIO;
       }
       int msgs_left = 0;
       CURLMsg *msg = nullptr;
-      while ((msg = curl_multi_info_read(fallback_multi_, &msgs_left)) !=
-             nullptr) {
-        if (msg->msg == CURLMSG_DONE && msg->easy_handle == job.easy) {
+      while ((msg = curl_multi_info_read(local_multi, &msgs_left)) != nullptr) {
+        if (msg->msg == CURLMSG_DONE && msg->easy_handle == job->easy) {
           long code = 0;
           long http_ver = 0;
-          curl_easy_getinfo(job.easy, CURLINFO_RESPONSE_CODE, &code);
-          curl_easy_getinfo(job.easy, CURLINFO_HTTP_VERSION, &http_ver);
+          curl_easy_getinfo(job->easy, CURLINFO_RESPONSE_CODE, &code);
+          curl_easy_getinfo(job->easy, CURLINFO_HTTP_VERSION, &http_ver);
           resp.status = static_cast<int>(code);
-          job.http_version = http_ver;
-          job.result = msg->data.result;
+          job->http_version = http_ver;
+          job->result = msg->data.result;
           done = true;
         }
       }
       if (!done) {
-        curl_multi_poll(fallback_multi_, nullptr, 0, 50, nullptr);
+        curl_multi_poll(local_multi, nullptr, 0, 50, nullptr);
       }
     }
-    curl_multi_remove_handle(fallback_multi_, job.easy);
+    curl_multi_remove_handle(local_multi, job->easy);
     if (cancelled) return -ECANCELED;
 
-    if (job.body_err < 0) return job.body_err;
-    if (job.result != CURLE_OK) {
-      return curl_code_to_errno(job.result);
+    if (job->body_err < 0) return job->body_err;
+    if (job->result != CURLE_OK) {
+      return curl_code_to_errno(job->result);
     }
-    record_stats(job.http_version);
+    record_stats(job->http_version);
     return 0;
   }
 
   PhotonTransportOptions opts_;
   bool enable_http2_ = true;
   std::string ca_path_;
-  std::unique_ptr<PhotonRunner> runner_;
+  std::shared_ptr<PhotonRunner> runner_;
 
   std::mutex fallback_mu_;
-  CURLM *fallback_multi_ = nullptr;
+  std::vector<CURLM *> fallback_pool_;
 
   std::atomic<uint64_t> total_requests_{0};
   std::atomic<uint64_t> http2_requests_{0};

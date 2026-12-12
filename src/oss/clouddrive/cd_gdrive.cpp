@@ -391,6 +391,68 @@ std::string derive_gdrive_batch_url(std::string_view api_base_url) {
                                 : api_base_url.substr(0, path_start);
   return std::string(origin) + "/batch/drive/v3";
 }
+
+std::string derive_gdrive_api_path_prefix(std::string_view api_base_url) {
+  size_t scheme = api_base_url.find("://");
+  if (scheme == std::string_view::npos) return "/drive/v3";
+  size_t path_start = api_base_url.find('/', scheme + 3);
+  if (path_start == std::string_view::npos) return "/drive/v3";
+  std::string p(api_base_url.substr(path_start));
+  while (p.size() > 1 && p.back() == '/') p.pop_back();
+  return p.empty() || p == "/" ? std::string("/drive/v3") : p;
+}
+
+size_t parse_batch_part_index(std::string_view part, size_t fallback_idx) {
+  static constexpr std::string_view kCid = "content-id:";
+  size_t cid_pos = std::string_view::npos;
+  if (part.size() >= kCid.size()) {
+    for (size_t i = 0; i + kCid.size() <= part.size(); i++) {
+      if (strncasecmp(part.data() + i, kCid.data(), kCid.size()) == 0) {
+        cid_pos = i;
+        break;
+      }
+    }
+  }
+  if (cid_pos == std::string_view::npos) return fallback_idx;
+  size_t line_end = part.find('\n', cid_pos);
+  std::string_view line =
+      part.substr(cid_pos + kCid.size(),
+                  line_end == std::string_view::npos
+                      ? std::string_view::npos
+                      : line_end - (cid_pos + kCid.size()));
+  size_t dstart = line.find_last_not_of("0123456789>\r \t");
+  size_t num_pos = (dstart == std::string_view::npos) ? 0 : dstart + 1;
+  while (num_pos < line.size() && (line[num_pos] < '0' || line[num_pos] > '9')) {
+    num_pos++;
+  }
+  size_t num_end = num_pos;
+  while (num_end < line.size() && line[num_end] >= '0' && line[num_end] <= '9') {
+    num_end++;
+  }
+  if (num_end <= num_pos) return fallback_idx;
+  std::string digits(line.substr(num_pos, num_end - num_pos));
+  char *endptr = nullptr;
+  errno = 0;
+  unsigned long long v = std::strtoull(digits.c_str(), &endptr, 10);
+  if (errno != 0 || endptr == digits.c_str() || *endptr != '\0') {
+    return fallback_idx;
+  }
+  return static_cast<size_t>(v);
+}
+
+void erase_gd_export_cache_locked(CloudProviderShared *ps,
+                                  const std::string &id) {
+  if (!ps || id.empty()) return;
+  auto &cache = ps->gd_export_cache;
+  std::string pfx = id + "|";
+  for (auto it = cache.begin(); it != cache.end();) {
+    if (it->first == id || it->first.rfind(pfx, 0) == 0) {
+      it = cache.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
 // Google Drive recommends simple/multipart upload for payloads <= 5 MiB to
 // save the resumable-session setup round-trip.
 constexpr uint64_t kSimpleUploadLimit = 5ULL * 1024 * 1024;
@@ -646,6 +708,7 @@ class GoogleDriveApi : public CloudApiBase {
         std::string entry = id + "/" + it->second;
         if (std::find(pairs.begin(), pairs.end(), entry) == pairs.end()) {
           pairs.push_back(std::move(entry));
+          if (pairs.size() >= 50) break;  // Google Drive caps header at 50 pairs
         }
       }
     }
@@ -717,7 +780,6 @@ class GoogleDriveApi : public CloudApiBase {
                ? std::string()
                : ("&includeLabels=" + url_encode(cfg_.include_labels));
   }
-  void ensure_dynamic_formats();
   std::string acquire_generated_id();
   int verify_upload_hash(std::string_view label, UploadSource *src,
                          const DriveItem &out) const;
@@ -739,6 +801,15 @@ class GoogleDriveApi : public CloudApiBase {
       if (name.size() > ext.size() &&
           name.compare(name.size() - ext.size(), ext.size(), ext) == 0) {
         *stem = name.substr(0, name.size() - ext.size());
+        return true;
+      }
+    }
+    if (cfg_.show_all_gdocs) {
+      static constexpr std::string_view kLinkHtmlExt = ".link.html";
+      if (name.size() > kLinkHtmlExt.size() &&
+          name.compare(name.size() - kLinkHtmlExt.size(), kLinkHtmlExt.size(),
+                       kLinkHtmlExt) == 0) {
+        *stem = name.substr(0, name.size() - kLinkHtmlExt.size());
         return true;
       }
     }
@@ -775,9 +846,11 @@ class GoogleDriveApi : public CloudApiBase {
   int multipart_upload(const std::string &parent_id, std::string_view name,
                        UploadSource *src, DriveItem *out,
                        std::string_view import_mime = {},
-                       const CancelTokenPtr &cancel = nullptr);
-  int media_upload(const std::string &file_id, UploadSource *src,
-                   DriveItem *out, const CancelTokenPtr &cancel = nullptr);
+                       const CancelTokenPtr &cancel = nullptr,
+                       std::string_view mime_name = {});
+  int media_upload(const std::string &file_id, std::string_view name,
+                   UploadSource *src, DriveItem *out,
+                   const CancelTokenPtr &cancel = nullptr);
   int try_resume_session(UploadSessionState *state, UploadSource *src,
                          DriveItem *out, bool *handled,
                          bool allow_imported_doc = false);
@@ -1191,7 +1264,7 @@ int GoogleDriveApi::get_root(DriveItem *out) {
                        : (!cfg_.team_drive_id.empty() ? cfg_.team_drive_id
                                                       : std::string("root"));
   int r = get_item(id, out);
-  if (r == -ENOENT && id == "root") {
+  if ((r == -ENOENT || r == -EACCES) && id == "root") {
     // Restricted OAuth scopes (drive.file / drive.appfolder) cannot stat
     // "root" directly even though "root" works as a parent alias.
     *out = DriveItem{};
@@ -1241,8 +1314,8 @@ int GoogleDriveApi::get_item(const std::string &id, DriveItem *out) {
 int GoogleDriveApi::revalidate_item(const DriveItem &cached, DriveItem *out) {
   register_item_context(cached);
   HttpRequest req;
-  req.url =
-      files_url(cached.id) + "?fields=" + url_encode(fields_) + "&" + kAllDrives;
+  req.url = files_url(cached.id) + "?fields=" + url_encode(fields_) + "&" +
+            kAllDrives + label_query_param();
   req.follow_redirects = false;  // 304 Not Modified has no Location header
   req.accept_gzip = true;
   attach_resource_keys(req, {cached.id});
@@ -1279,7 +1352,9 @@ int GoogleDriveApi::revalidate_batch(const std::vector<DriveItem> &items,
     return ICloudDriveApi::revalidate_batch(items, out);
   }
 
+  const std::string api_pfx = derive_gdrive_api_path_prefix(cfg_.api_base_url);
   const std::string fields_enc = url_encode(fields_);
+  const std::string lbl_param = label_query_param();
   const std::string qu_param =
       cfg_.quota_user.empty() ? std::string()
                               : ("&quotaUser=" + url_encode(cfg_.quota_user));
@@ -1295,8 +1370,9 @@ int GoogleDriveApi::revalidate_batch(const std::vector<DriveItem> &items,
       body += "--" + boundary + "\r\n";
       body += "Content-Type: application/http\r\n";
       body += "Content-ID: <" + std::to_string(i - off) + ">\r\n\r\n";
-      body += "GET /drive/v3/files/" + url_encode(items[i].id) + "?fields=" +
-              fields_enc + "&" + kAllDrives + qu_param + " HTTP/1.1\r\n";
+      body += "GET " + api_pfx + "/files/" + url_encode(items[i].id) +
+              "?fields=" + fields_enc + "&" + kAllDrives + lbl_param +
+              qu_param + " HTTP/1.1\r\n";
       if (!items[i].etag.empty()) {
         body += "If-None-Match: " + items[i].etag + "\r\n";
       }
@@ -1349,33 +1425,7 @@ int GoogleDriveApi::revalidate_batch(const std::vector<DriveItem> &items,
               ? std::string_view(resp.body).substr(pos)
               : std::string_view(resp.body).substr(pos, next - pos);
 
-      size_t part_idx = seq_idx++;
-      size_t cid_pos = part.find("Content-ID:");
-      if (cid_pos == std::string_view::npos) {
-        cid_pos = part.find("content-id:");
-      }
-      if (cid_pos != std::string_view::npos) {
-        size_t line_end = part.find('\n', cid_pos);
-        std::string_view line =
-            part.substr(cid_pos + 11, line_end == std::string_view::npos
-                                          ? std::string_view::npos
-                                          : line_end - (cid_pos + 11));
-        size_t dstart = line.find_last_not_of("0123456789>\r \t");
-        size_t num_pos = (dstart == std::string_view::npos) ? 0 : dstart + 1;
-        while (num_pos < line.size() &&
-               (line[num_pos] < '0' || line[num_pos] > '9')) {
-          num_pos++;
-        }
-        size_t num_end = num_pos;
-        while (num_end < line.size() && line[num_end] >= '0' &&
-               line[num_end] <= '9') {
-          num_end++;
-        }
-        if (num_end > num_pos) {
-          part_idx = std::stoull(
-              std::string(line.substr(num_pos, num_end - num_pos)));
-        }
-      }
+      size_t part_idx = parse_batch_part_index(part, seq_idx++);
 
       size_t http_pos = part.find("HTTP/1.");
       if (http_pos != std::string_view::npos && part_idx < end - off) {
@@ -1479,7 +1529,7 @@ int GoogleDriveApi::find_children(const std::string &parent_id,
                                   std::vector<DriveItem> *out) {
   std::vector<std::string> remote_names;
   remote_names.push_back(to_remote_name(name));
-  if (cfg_.export_google_docs) {
+  if (cfg_.export_google_docs || cfg_.show_all_gdocs) {
     std::string_view stem;
     if (strip_configured_export_ext(name, &stem)) {
       std::string rstem = to_remote_name(stem);
@@ -1583,6 +1633,7 @@ void GoogleDriveApi::hydrate_shortcuts_batch(std::vector<DriveItem> *items) {
 
   std::string batch_url = derive_gdrive_batch_url(cfg_.api_base_url);
   if (unique_targets.size() >= 2 && !batch_url.empty()) {
+    const std::string api_pfx = derive_gdrive_api_path_prefix(cfg_.api_base_url);
     const std::string fields_enc = url_encode(fields_);
     const std::string qu_param =
         cfg_.quota_user.empty() ? std::string()
@@ -1598,7 +1649,7 @@ void GoogleDriveApi::hydrate_shortcuts_batch(std::vector<DriveItem> *items) {
         body += "--" + boundary + "\r\n";
         body += "Content-Type: application/http\r\n";
         body += "Content-ID: <" + std::to_string(k - off) + ">\r\n\r\n";
-        body += "GET /drive/v3/files/" + url_encode(tid) + "?fields=" +
+        body += "GET " + api_pfx + "/files/" + url_encode(tid) + "?fields=" +
                 fields_enc + "&" + kAllDrives + qu_param + " HTTP/1.1\r\n";
         if (!rk.empty()) {
           body += "X-Goog-Drive-Resource-Keys: " + rk + "\r\n";
@@ -1637,34 +1688,7 @@ void GoogleDriveApi::hydrate_shortcuts_batch(std::vector<DriveItem> *items) {
                 ? std::string_view(resp.body).substr(pos)
                 : std::string_view(resp.body).substr(pos, next - pos);
 
-        size_t part_idx = seq_idx++;
-        size_t cid_pos = part.find("Content-ID:");
-        if (cid_pos == std::string_view::npos) {
-          cid_pos = part.find("content-id:");
-        }
-        if (cid_pos != std::string_view::npos) {
-          size_t line_end = part.find('\n', cid_pos);
-          std::string_view line =
-              part.substr(cid_pos + 11, line_end == std::string_view::npos
-                                            ? std::string_view::npos
-                                            : line_end - (cid_pos + 11));
-          size_t dstart = line.find_last_not_of("0123456789>\r \t");
-          size_t num_pos =
-              (dstart == std::string_view::npos) ? 0 : dstart + 1;
-          while (num_pos < line.size() &&
-                 (line[num_pos] < '0' || line[num_pos] > '9')) {
-            num_pos++;
-          }
-          size_t num_end = num_pos;
-          while (num_end < line.size() && line[num_end] >= '0' &&
-                 line[num_end] <= '9') {
-            num_end++;
-          }
-          if (num_end > num_pos) {
-            part_idx = std::stoull(
-                std::string(line.substr(num_pos, num_end - num_pos)));
-          }
-        }
+        size_t part_idx = parse_batch_part_index(part, seq_idx++);
         size_t http_pos = part.find("HTTP/1.");
         if (http_pos != std::string_view::npos && part_idx < end - off) {
           int st = -1;
@@ -1987,59 +2011,40 @@ int GoogleDriveApi::fetch_export_lro_bytes(const std::string &target_id,
     return -EPROTO;
   }
 
-  StringResponseSink str_sink(kMaxExportLinkBytes);
-  HttpRequest dreq;
-  dreq.url = dl_uri;
-  dreq.authenticated =
-      should_send_auth_to_export_url(dl_uri, cfg_.api_base_url);
-  dreq.sink = &str_sink;
-  HttpResponse dresp;
-  r = execute(dreq, dresp);
-  if (r < 0) return r;
-  if (!dresp.ok()) return error_from_response(dreq, dresp);
-  *bytes = std::move(str_sink.data());
-  return 0;
-}
-
-void GoogleDriveApi::ensure_dynamic_formats() {
-  {
-    std::lock_guard<std::mutex> lk(provider_shared_->gd_mu);
-    if (provider_shared_->gd_formats_loaded) return;
-  }
-  HttpRequest req;
-  req.url = cfg_.api_base_url + "/about?fields=exportFormats,importFormats";
-  req.accept_gzip = true;
-  HttpResponse resp;
-  int r = execute(req, resp, false);
-  std::lock_guard<std::mutex> lk(provider_shared_->gd_mu);
-  provider_shared_->gd_formats_loaded = true;
-  if (r != 0 || !resp.ok()) return;
-  auto doc = parse_json(resp.body);
-  if (!doc) return;
-  auto parse_map = [](const JsonNode &obj,
-                      std::unordered_map<std::string, std::vector<std::string>>
-                          *out) {
-    if (!obj) return;
-    static constexpr const char *kKeys[] = {
-        "application/vnd.google-apps.document",
-        "application/vnd.google-apps.spreadsheet",
-        "application/vnd.google-apps.presentation",
-        "application/vnd.google-apps.drawing",
-        "application/vnd.google-apps.script",
-    };
-    for (const char *k : kKeys) {
-      auto arr = obj[k];
-      if (!arr) continue;
-      std::vector<std::string> vals;
-      for (size_t i = 0; i < arr.num_children(); i++) {
-        std::string v = json_str(arr[i]);
-        if (!v.empty()) vals.push_back(std::move(v));
+  std::string cur_url = std::move(dl_uri);
+  constexpr int kMaxRedirects = 6;
+  for (int hop = 0; hop <= kMaxRedirects; hop++) {
+    StringResponseSink str_sink(kMaxExportLinkBytes);
+    HttpRequest dreq;
+    dreq.url = cur_url;
+    dreq.authenticated =
+        should_send_auth_to_export_url(cur_url, cfg_.api_base_url);
+    dreq.follow_redirects = false;
+    dreq.sink = &str_sink;
+    HttpResponse dresp;
+    r = execute(dreq, dresp);
+    if (r < 0) return r;
+    if (dresp.status == 301 || dresp.status == 302 || dresp.status == 303 ||
+        dresp.status == 307 || dresp.status == 308) {
+      std::string loc(dresp.header("Location"));
+      if (loc.empty()) return -EPROTO;
+      if (loc[0] == '/') {
+        std::string orig = extract_url_origin(cur_url);
+        if (orig.empty()) return -EPROTO;
+        loc = orig + loc;
       }
-      if (!vals.empty()) (*out)[k] = std::move(vals);
+      if (!is_trusted_google_export_url(loc, cfg_.api_base_url)) {
+        LOG_ERROR("gdrive refusing untrusted LRO redirect `", redact_url(loc));
+        return -EPROTO;
+      }
+      cur_url = std::move(loc);
+      continue;
     }
-  };
-  parse_map(doc["exportFormats"], &provider_shared_->gd_export_formats);
-  parse_map(doc["importFormats"], &provider_shared_->gd_import_formats);
+    if (!dresp.ok()) return error_from_response(dreq, dresp);
+    *bytes = std::move(str_sink.data());
+    return 0;
+  }
+  return -ELOOP;
 }
 
 int GoogleDriveApi::fetch_exported_bytes(const DriveItem &item,
@@ -2057,10 +2062,11 @@ int GoogleDriveApi::fetch_exported_bytes(const DriveItem &item,
   }
 
   const std::string &target_id = item.effective_id();
+  const std::string cache_key = target_id + "|" + item.export_mime;
   uint64_t now = gd_steady_now_us();
-  {
+  if (!item.version.empty()) {
     std::lock_guard<std::mutex> lk(provider_shared_->gd_mu);
-    auto it = provider_shared_->gd_export_cache.find(target_id);
+    auto it = provider_shared_->gd_export_cache.find(cache_key);
     if (it != provider_shared_->gd_export_cache.end() &&
         it->second.expire_at_us > now && it->second.version == item.version) {
       *bytes = it->second.bytes;
@@ -2068,7 +2074,6 @@ int GoogleDriveApi::fetch_exported_bytes(const DriveItem &item,
     }
   }
 
-  ensure_dynamic_formats();
   std::string fetched;
   StringResponseSink str_sink(kMaxExportBytes);
   HttpRequest req;
@@ -2078,26 +2083,33 @@ int GoogleDriveApi::fetch_exported_bytes(const DriveItem &item,
   attach_resource_keys(req, {item.id, target_id});
   HttpResponse resp;
   int r = execute(req, resp);
-  if (r < 0) return r;
-  if (!resp.ok()) {
+  bool try_large_fallback = false;
+  if (r == -EFBIG) {
+    try_large_fallback = true;
+  } else if (r < 0) {
+    return r;
+  } else if (!resp.ok()) {
     if (resp.status == 403 &&
         resp.body.find("exportSizeLimitExceeded") != std::string::npos) {
-      LOG_WARN("gdrive /export hit exportSizeLimitExceeded for `, trying async download LRO then exportLinks (mime=`)",
-               target_id, item.export_mime);
-      int lro_r = fetch_export_lro_bytes(target_id, item.export_mime, &fetched);
-      if (lro_r != 0) {
-        int fr = fetch_export_link_bytes(target_id, item.export_mime, &fetched);
-        if (fr < 0) return fr;
-      }
+      try_large_fallback = true;
     } else {
       return error_from_response(req, resp);
+    }
+  }
+  if (try_large_fallback) {
+    LOG_WARN("gdrive /export exceeded direct export limit for `, trying async download LRO then exportLinks (mime=`)",
+             target_id, item.export_mime);
+    int lro_r = fetch_export_lro_bytes(target_id, item.export_mime, &fetched);
+    if (lro_r != 0) {
+      int fr = fetch_export_link_bytes(target_id, item.export_mime, &fetched);
+      if (fr < 0) return fr;
     }
   } else {
     fetched = std::move(str_sink.data());
   }
 
   // Bound process-wide export cache by both entry count and total buffered RAM.
-  {
+  if (!item.version.empty()) {
     std::lock_guard<std::mutex> lk(provider_shared_->gd_mu);
     auto &cache = provider_shared_->gd_export_cache;
     size_t total_cached = 0;
@@ -2122,7 +2134,7 @@ int GoogleDriveApi::fetch_exported_bytes(const DriveItem &item,
         total_cached -= oldest->second.bytes.size();
         cache.erase(oldest);
       }
-      cache[target_id] = CloudProviderShared::ExportCacheEntry{
+      cache[cache_key] = CloudProviderShared::ExportCacheEntry{
           item.version, fetched, now + kExportCacheTtlUs};
     }
   }
@@ -2259,31 +2271,7 @@ static bool parse_gdrive_multipart_batch_response(
         (next == std::string::npos)
             ? std::string_view(resp.body).substr(pos)
             : std::string_view(resp.body).substr(pos, next - pos);
-    size_t part_idx = seq_idx++;
-    size_t cid_pos = part.find("Content-ID:");
-    if (cid_pos == std::string_view::npos) cid_pos = part.find("content-id:");
-    if (cid_pos != std::string_view::npos) {
-      size_t line_end = part.find('\n', cid_pos);
-      std::string_view line =
-          part.substr(cid_pos + 11, line_end == std::string_view::npos
-                                        ? std::string_view::npos
-                                        : line_end - (cid_pos + 11));
-      size_t dstart = line.find_last_not_of("0123456789>\r \t");
-      size_t num_pos = (dstart == std::string_view::npos) ? 0 : dstart + 1;
-      while (num_pos < line.size() &&
-             (line[num_pos] < '0' || line[num_pos] > '9')) {
-        num_pos++;
-      }
-      size_t num_end = num_pos;
-      while (num_end < line.size() && line[num_end] >= '0' &&
-             line[num_end] <= '9') {
-        num_end++;
-      }
-      if (num_end > num_pos) {
-        part_idx = std::stoull(
-            std::string(line.substr(num_pos, num_end - num_pos)));
-      }
-    }
+    size_t part_idx = parse_batch_part_index(part, seq_idx++);
     size_t http_pos = part.find("HTTP/1.");
     if (http_pos != std::string_view::npos && part_idx < count) {
       size_t sp = part.find(' ', http_pos);
@@ -2337,12 +2325,30 @@ int GoogleDriveApi::create_folder_batch(const std::string &parent_id,
     return ICloudDriveApi::create_folder_batch(parent_id, names, out);
   }
 
+  const std::string api_pfx = derive_gdrive_api_path_prefix(cfg_.api_base_url);
   const std::string qu_param =
       cfg_.quota_user.empty() ? std::string()
                               : ("&quotaUser=" + url_encode(cfg_.quota_user));
   const std::string rk = build_resource_keys_header({parent_id});
   constexpr size_t kGoogleBatchMax = 100;
   int first_err = 0;
+
+  auto find_or_create_folder = [&](const std::string &fname,
+                                   DriveItem *dst) -> int {
+    std::vector<DriveItem> existing;
+    if (find_children(parent_id, fname, &existing) == 0) {
+      for (auto &ex : existing) {
+        if (ex.is_dir) {
+          if (dst) *dst = std::move(ex);
+          return 0;
+        }
+      }
+    }
+    DriveItem created;
+    int sr = create_folder(parent_id, fname, &created);
+    if (sr == 0 && dst) *dst = std::move(created);
+    return sr;
+  };
 
   for (size_t off = 0; off < names.size(); off += kGoogleBatchMax) {
     size_t end = std::min(names.size(), off + kGoogleBatchMax);
@@ -2356,7 +2362,7 @@ int GoogleDriveApi::create_folder_batch(const std::string &parent_id,
       body += "--" + boundary + "\r\n";
       body += "Content-Type: application/http\r\n";
       body += "Content-ID: <" + std::to_string(i - off) + ">\r\n\r\n";
-      body += "POST /drive/v3/files?fields=" + url_encode(fields_) + "&" +
+      body += "POST " + api_pfx + "/files?fields=" + url_encode(fields_) + "&" +
               kAllDrives + qu_param + " HTTP/1.1\r\n";
       body += "Content-Type: application/json; charset=UTF-8\r\n";
       if (!rk.empty()) body += "X-Goog-Drive-Resource-Keys: " + rk + "\r\n";
@@ -2375,10 +2381,8 @@ int GoogleDriveApi::create_folder_batch(const std::string &parent_id,
     int r = execute(req, resp);
     if (r < 0 || !resp.ok()) {
       for (size_t i = off; i < end; i++) {
-        DriveItem created;
-        int sr = create_folder(parent_id, names[i], &created);
-        if (sr == 0 && out) (*out)[i] = std::move(created);
-        else if (sr < 0 && first_err == 0) first_err = sr;
+        int sr = find_or_create_folder(names[i], out ? &(*out)[i] : nullptr);
+        if (sr < 0 && first_err == 0) first_err = sr;
       }
       continue;
     }
@@ -2399,10 +2403,19 @@ int GoogleDriveApi::create_folder_batch(const std::string &parent_id,
           continue;
         }
       }
-      DriveItem created;
-      int sr = create_folder(parent_id, names[off + k], &created);
-      if (sr == 0 && out) (*out)[off + k] = std::move(created);
-      else if (sr < 0 && first_err == 0) first_err = sr;
+      const bool retryable_part =
+          (st == -1 || RetryPolicy::is_retryable_status(st) ||
+           (st == 403 &&
+            (parts[k].body.find("ateLimitExceeded") != std::string::npos ||
+             parts[k].body.find("quotaExceeded") != std::string::npos)));
+      if (!retryable_part) {
+        int se = http_status_to_errno(st);
+        if (first_err == 0) first_err = se;
+        continue;
+      }
+      int sr = find_or_create_folder(names[off + k],
+                                     out ? &(*out)[off + k] : nullptr);
+      if (sr < 0 && first_err == 0) first_err = sr;
     }
   }
   return first_err;
@@ -2543,10 +2556,12 @@ int GoogleDriveApi::multipart_upload(const std::string &parent_id,
                                      std::string_view name, UploadSource *src,
                                      DriveItem *out,
                                      std::string_view import_mime,
-                                     const CancelTokenPtr &cancel) {
+                                     const CancelTokenPtr &cancel,
+                                     std::string_view mime_name) {
   std::string rname = to_remote_name(name);
   std::string boundary = random_boundary();
-  std::string inferred = infer_mime_type(name);
+  std::string inferred =
+      infer_mime_type(mime_name.empty() ? name : mime_name);
   std::string now_iso = format_rfc3339_utc(time(nullptr));
   std::string gen_id = acquire_generated_id();
   std::string meta = "{\"name\":\"" + json_escape(rname) + "\",\"parents\":[\"" +
@@ -2576,10 +2591,21 @@ int GoogleDriveApi::multipart_upload(const std::string &parent_id,
   req.body_offset = 0;
   req.body_size = multi.size();
   req.cancel_token = cancel;
-  return fetch_item(req, out, !import_mime.empty(), !gen_id.empty());
+  int r = fetch_item(req, out, !import_mime.empty(), !gen_id.empty());
+  if (r == -EEXIST && !gen_id.empty()) {
+    // Idempotent recovery: a retried POST with the same pre-generated ID hit
+    // 409 Conflict because the first attempt actually committed on Google Drive.
+    DriveItem existing;
+    if (get_item(gen_id, &existing) == 0 && !existing.is_dir) {
+      *out = std::move(existing);
+      return 0;
+    }
+  }
+  return r;
 }
 
-int GoogleDriveApi::media_upload(const std::string &file_id, UploadSource *src,
+int GoogleDriveApi::media_upload(const std::string &file_id,
+                                 std::string_view name, UploadSource *src,
                                  DriveItem *out,
                                  const CancelTokenPtr &cancel) {
   HttpRequest req;
@@ -2587,7 +2613,8 @@ int GoogleDriveApi::media_upload(const std::string &file_id, UploadSource *src,
   req.url = cfg_.upload_base_url + "/files/" + url_encode(file_id) +
             "?uploadType=media&fields=" + url_encode(fields_) + "&" +
             kAllDrives + upload_extra_params();
-  req.add_header("Content-Type", "application/octet-stream");
+  req.add_header("Content-Type", name.empty() ? "application/octet-stream"
+                                              : infer_mime_type(name));
   attach_resource_keys(req, {file_id});
   req.body_source = src;
   req.body_offset = 0;
@@ -2604,6 +2631,9 @@ int GoogleDriveApi::upload_new(const std::string &parent_id,
   std::string import_mime;
   const bool is_import = resolve_import_upload(name, &remote_name, &import_mime);
   const CancelTokenPtr cancel = state ? state->cancel_token : nullptr;
+  const std::string_view lookup_name =
+      (is_import && cfg_.export_google_docs) ? name
+                                             : std::string_view(remote_name);
 
   const bool had_session = state && !state->session_url.empty();
   bool handled = false;
@@ -2611,11 +2641,11 @@ int GoogleDriveApi::upload_new(const std::string &parent_id,
   if (!handled) {
     if (is_import && cfg_.export_google_docs && remote_name != name &&
         !had_session) {
-      // In-place Google Docs import update: if a native Google Doc with the
-      // stripped base name already exists in parent_id, update it in place
-      // via PATCH so its ID, comments, and sharing links are preserved.
+      // In-place Google Docs import update: find_children queries both the full
+      // exported name and the stripped stem and returns parse_item()'s exported
+      // name (e.g. "Report.docx"), so pass original `name` to match it.
       std::vector<DriveItem> matches;
-      if (find_children(parent_id, remote_name, &matches) == 0 &&
+      if (find_children(parent_id, name, &matches) == 0 &&
           matches.size() == 1 && !matches[0].is_dir &&
           !matches[0].export_mime.empty()) {
         DriveItem target = matches[0];
@@ -2627,7 +2657,7 @@ int GoogleDriveApi::upload_new(const std::string &parent_id,
       // Saved session expired (404/410); check if the file already materialized
       // before issuing POST so we never create a duplicate entry on Google Drive.
       std::vector<DriveItem> matches;
-      if (find_children(parent_id, remote_name, &matches) == 0 &&
+      if (find_children(parent_id, lookup_name, &matches) == 0 &&
           matches.size() == 1 && !matches[0].is_dir) {
         return upload_replace(matches[0], src, out, state);
       }
@@ -2638,7 +2668,7 @@ int GoogleDriveApi::upload_new(const std::string &parent_id,
         cfg_.upload_chunk_size);
     if (src->size() <= simple_limit) {
       rr = multipart_upload(parent_id, remote_name, src, out, import_mime,
-                            cancel);
+                            cancel, name);
     } else {
       for (int session_try = 0; session_try < 2; session_try++) {
         HttpRequest req;
@@ -2664,11 +2694,18 @@ int GoogleDriveApi::upload_new(const std::string &parent_id,
         req.cancel_token = cancel;
         bool session_expired = false;
         rr = start_session(req, src, out, state, is_import, &session_expired);
+        if (rr == -EEXIST && !gen_id.empty()) {
+          DriveItem existing;
+          if (get_item(gen_id, &existing) == 0 && !existing.is_dir) {
+            *out = std::move(existing);
+            rr = 0;
+          }
+        }
         if (!session_expired) break;
         LOG_WARN("gdrive upload session expired mid-upload for `; restarting once",
                  remote_name);
         std::vector<DriveItem> matches;
-        if (find_children(parent_id, remote_name, &matches) == 0 &&
+        if (find_children(parent_id, lookup_name, &matches) == 0 &&
             matches.size() == 1 && !matches[0].is_dir) {
           return upload_replace(matches[0], src, out, state);
         }
@@ -2717,7 +2754,7 @@ int GoogleDriveApi::upload_replace(const DriveItem &item, UploadSource *src,
         std::min<uint64_t>(kSimpleUploadLimit, cfg_.upload_cutoff),
         cfg_.upload_chunk_size);
     if (src->size() <= simple_limit && !is_import) {
-      rr = media_upload(item.id, src, out, cancel);
+      rr = media_upload(item.id, item.name, src, out, cancel);
     } else if (src->size() <= simple_limit && is_import) {
       std::string boundary = random_boundary();
       std::string now_iso = format_rfc3339_utc(time(nullptr));
@@ -2769,8 +2806,8 @@ int GoogleDriveApi::upload_replace(const DriveItem &item, UploadSource *src,
   if (rr == 0) {
     if (is_import && !item.export_mime.empty()) {
       std::lock_guard<std::mutex> lk(provider_shared_->gd_mu);
-      provider_shared_->gd_export_cache.erase(item.id);
-      provider_shared_->gd_export_cache.erase(item.effective_id());
+      erase_gd_export_cache_locked(provider_shared_.get(), item.id);
+      erase_gd_export_cache_locked(provider_shared_.get(), item.effective_id());
     } else if (!is_import) {
       int vr = verify_upload_hash(item.id, src, *out);
       if (vr < 0) return vr;
@@ -2825,6 +2862,7 @@ int GoogleDriveApi::query_session(const std::string &session_url,
   req.method = HttpMethod::kPut;
   req.url = session_url;
   req.follow_redirects = false;  // 308 Resume Incomplete has no Location header
+  req.allow_sa_rotation = false;
   req.send_empty_body = true;
   req.cancel_token = cancel;
   req.add_header("Content-Range", "bytes */" + std::to_string(total));
@@ -2863,6 +2901,7 @@ int GoogleDriveApi::upload_chunks(const std::string &session_url,
     req.method = HttpMethod::kPut;
     req.url = session_url;
     req.follow_redirects = false;  // 308 Resume Incomplete has no Location header
+    req.allow_sa_rotation = false;
     req.cancel_token = cancel;
     if (total == 0) {
       req.send_empty_body = true;
@@ -3027,8 +3066,8 @@ int GoogleDriveApi::remove(const DriveItem &item) {
   if (!resp.ok()) return error_from_response(req, resp);
   {
     std::lock_guard<std::mutex> lk(provider_shared_->gd_mu);
-    provider_shared_->gd_export_cache.erase(item.id);
-    provider_shared_->gd_export_cache.erase(item.effective_id());
+    erase_gd_export_cache_locked(provider_shared_.get(), item.id);
+    erase_gd_export_cache_locked(provider_shared_.get(), item.effective_id());
     provider_shared_->gd_shortcut_ok.erase(item.id);
   }
   return 0;
@@ -3043,6 +3082,7 @@ int GoogleDriveApi::remove_batch(const std::vector<DriveItem> &items) {
   std::string batch_url = derive_gdrive_batch_url(cfg_.api_base_url);
   if (batch_url.empty()) return ICloudDriveApi::remove_batch(items);
 
+  const std::string api_pfx = derive_gdrive_api_path_prefix(cfg_.api_base_url);
   const std::string qu_param =
       cfg_.quota_user.empty() ? std::string()
                               : ("&quotaUser=" + url_encode(cfg_.quota_user));
@@ -3063,7 +3103,7 @@ int GoogleDriveApi::remove_batch(const std::vector<DriveItem> &items) {
       body += "Content-ID: <" + std::to_string(i - off) + ">\r\n\r\n";
       if (items[i].all_parents.size() > 1 && !items[i].parent_id.empty()) {
         static constexpr const char kUnlinkBody[] = "{}";
-        body += "PATCH /drive/v3/files/" + url_encode(items[i].id) +
+        body += "PATCH " + api_pfx + "/files/" + url_encode(items[i].id) +
                 "?fields=id&" + kAllDrives +
                 "&removeParents=" + url_encode(items[i].parent_id) + qu_param +
                 " HTTP/1.1\r\n";
@@ -3077,7 +3117,7 @@ int GoogleDriveApi::remove_batch(const std::vector<DriveItem> &items) {
         body += "\r\n";
       } else if (cfg_.use_trash) {
         static constexpr const char kTrashBody[] = "{\"trashed\":true}";
-        body += "PATCH /drive/v3/files/" + url_encode(items[i].id) +
+        body += "PATCH " + api_pfx + "/files/" + url_encode(items[i].id) +
                 "?fields=id&" + kAllDrives + qu_param + " HTTP/1.1\r\n";
         body += "Content-Type: application/json; charset=UTF-8\r\n";
         if (!item_rk.empty()) {
@@ -3088,8 +3128,8 @@ int GoogleDriveApi::remove_batch(const std::vector<DriveItem> &items) {
         body += kTrashBody;
         body += "\r\n";
       } else {
-        body += "DELETE /drive/v3/files/" + url_encode(items[i].id) + "?" +
-                kAllDrives + qu_param + " HTTP/1.1\r\n";
+        body += "DELETE " + api_pfx + "/files/" + url_encode(items[i].id) +
+                "?" + kAllDrives + qu_param + " HTTP/1.1\r\n";
         if (!item_rk.empty()) {
           body += "X-Goog-Drive-Resource-Keys: " + item_rk + "\r\n";
         }
@@ -3135,36 +3175,7 @@ int GoogleDriveApi::remove_batch(const std::vector<DriveItem> &items) {
             (next == std::string::npos)
                 ? std::string_view(resp.body).substr(pos)
                 : std::string_view(resp.body).substr(pos, next - pos);
-        size_t part_idx = seq_idx++;
-        size_t cid_pos = part.find("Content-ID:");
-        if (cid_pos == std::string_view::npos) {
-          cid_pos = part.find("content-id:");
-        }
-        if (cid_pos != std::string_view::npos) {
-          size_t line_end = part.find('\n', cid_pos);
-          std::string_view line =
-              part.substr(cid_pos + 11,
-                          line_end == std::string_view::npos
-                              ? std::string_view::npos
-                              : line_end - (cid_pos + 11));
-          // Handles "<response-0>" or "response-0" or "<0>".
-          size_t dstart = line.find_last_not_of("0123456789>\r \t");
-          size_t num_pos =
-              (dstart == std::string_view::npos) ? 0 : dstart + 1;
-          while (num_pos < line.size() &&
-                 (line[num_pos] < '0' || line[num_pos] > '9')) {
-            num_pos++;
-          }
-          size_t num_end = num_pos;
-          while (num_end < line.size() && line[num_end] >= '0' &&
-                 line[num_end] <= '9') {
-            num_end++;
-          }
-          if (num_end > num_pos) {
-            part_idx = std::stoull(
-                std::string(line.substr(num_pos, num_end - num_pos)));
-          }
-        }
+        size_t part_idx = parse_batch_part_index(part, seq_idx++);
         size_t http_pos = part.find("HTTP/1.");
         if (http_pos != std::string_view::npos && part_idx < statuses.size()) {
           size_t sp = part.find(' ', http_pos);
@@ -3193,8 +3204,9 @@ int GoogleDriveApi::remove_batch(const std::vector<DriveItem> &items) {
       int st = statuses[k];
       if ((st >= 200 && st < 300) || st == 404) {
         std::lock_guard<std::mutex> lk(provider_shared_->gd_mu);
-        provider_shared_->gd_export_cache.erase(items[off + k].id);
-        provider_shared_->gd_export_cache.erase(items[off + k].effective_id());
+        erase_gd_export_cache_locked(provider_shared_.get(), items[off + k].id);
+        erase_gd_export_cache_locked(provider_shared_.get(),
+                                     items[off + k].effective_id());
         provider_shared_->gd_shortcut_ok.erase(items[off + k].id);
       } else if (st == -1 || RetryPolicy::is_retryable_status(st) || st == 403) {
         int sr = remove(items[off + k]);
@@ -3312,6 +3324,7 @@ int GoogleDriveApi::set_mtime_batch(
     return ICloudDriveApi::set_mtime_batch(updates, out);
   }
 
+  const std::string api_pfx = derive_gdrive_api_path_prefix(cfg_.api_base_url);
   const std::string qu_param =
       cfg_.quota_user.empty() ? std::string()
                               : ("&quotaUser=" + url_encode(cfg_.quota_user));
@@ -3333,8 +3346,9 @@ int GoogleDriveApi::set_mtime_batch(
       body += "--" + boundary + "\r\n";
       body += "Content-Type: application/http\r\n";
       body += "Content-ID: <" + std::to_string(i - off) + ">\r\n\r\n";
-      body += "PATCH /drive/v3/files/" + url_encode(target_id) + "?fields=" +
-              url_encode(fields_) + "&" + kAllDrives + qu_param + " HTTP/1.1\r\n";
+      body += "PATCH " + api_pfx + "/files/" + url_encode(target_id) +
+              "?fields=" + url_encode(fields_) + "&" + kAllDrives + qu_param +
+              " HTTP/1.1\r\n";
       body += "Content-Type: application/json; charset=UTF-8\r\n";
       if (!rk.empty()) body += "X-Goog-Drive-Resource-Keys: " + rk + "\r\n";
       body += "Content-Length: " + std::to_string(json_body.size()) +
@@ -3409,6 +3423,7 @@ int GoogleDriveApi::get_permissions_batch(const std::vector<DriveItem> &items,
   if (batch_url.empty()) {
     return ICloudDriveApi::get_permissions_batch(items, out);
   }
+  const std::string api_pfx = derive_gdrive_api_path_prefix(cfg_.api_base_url);
   const std::string qu_param =
       cfg_.quota_user.empty() ? std::string()
                               : ("&quotaUser=" + url_encode(cfg_.quota_user));
@@ -3427,9 +3442,9 @@ int GoogleDriveApi::get_permissions_batch(const std::vector<DriveItem> &items,
       body += "--" + boundary + "\r\n";
       body += "Content-Type: application/http\r\n";
       body += "Content-ID: <" + std::to_string(i - off) + ">\r\n\r\n";
-      body += "GET /drive/v3/files/" + url_encode(target_id) +
+      body += "GET " + api_pfx + "/files/" + url_encode(target_id) +
               "/permissions?fields=" +
-              url_encode("permissions(id,type,role,emailAddress,domain)") +
+              url_encode("permissions(id,type,role,emailAddress,domain,permissionDetails)") +
               "&" + kAllDrives + qu_param + " HTTP/1.1\r\n";
       if (!rk.empty()) body += "X-Goog-Drive-Resource-Keys: " + rk + "\r\n";
       body += "\r\n";
@@ -3741,7 +3756,7 @@ int GoogleDriveApi::update_metadata(const DriveItem &item,
     add_comma();
     body += "\"folderColorRgb\":\"" + json_escape(patch.folder_color_rgb) + "\"";
   }
-  if (patch.has_copy_requires_writer) {
+  if (patch.has_copy_requires_writer && !item.is_dir) {
     add_comma();
     body += std::string("\"copyRequiresWriterPermission\":") +
             (patch.copy_requires_writer ? "true" : "false");
@@ -3810,6 +3825,7 @@ int GoogleDriveApi::untrash_item(const std::string &item_id, DriveItem *out) {
   req.url = files_url(item_id) + "?fields=" + url_encode(fields_) + "&" +
             kAllDrives;
   req.add_header("Content-Type", "application/json; charset=UTF-8");
+  attach_resource_keys(req, {item_id});
   req.body = "{\"trashed\":false}";
   DriveItem restored;
   int r = fetch_item(req, &restored);
@@ -3821,8 +3837,10 @@ int GoogleDriveApi::list_orphans(std::vector<DriveItem> *out) {
   if (!out) return -EINVAL;
   out->clear();
   std::string page_token;
-  const std::string q = "'me' in owners and trashed = false";
-  for (int page = 0; page < 10; page++) {
+  const std::string q = cfg_.team_drive_id.empty()
+                            ? "'me' in owners and trashed = false"
+                            : "trashed = false";
+  for (int page = 0; page < 100; page++) {
     HttpRequest req;
     req.url = files_url() + "?q=" + url_encode(q) + "&fields=" +
               url_encode(std::string("nextPageToken,files(") + fields_ + ")") +
@@ -3881,24 +3899,23 @@ int GoogleDriveApi::poll_changes(const std::string &token,
   }
 
   const std::string change_fields =
-      "nextPageToken,newStartPageToken,changes(fileId,removed,file("
-      "id,name,parents,mimeType,trashed,size,modifiedTime,md5Checksum,"
-      "version,headRevisionId,resourceKey,"
-      "shortcutDetails(targetId,targetMimeType,targetResourceKey)))";
+      "nextPageToken,newStartPageToken,changes(fileId,removed,file(" +
+      fields_ + "))";
   std::string cur = token;
   constexpr int kMaxPages = 50;
   for (int page = 0; page < kMaxPages; page++) {
     HttpRequest req;
     req.url = cfg_.api_base_url + "/changes?pageToken=" + url_encode(cur) +
               "&" + kAllDrives +
-              "&includeItemsFromAllDrives=true&pageSize=" +
+              "&includeItemsFromAllDrives=true&includeCorpusRemovals=true"
+              "&pageSize=" +
               std::to_string(default_page_size()) +
-              "&fields=" + url_encode(change_fields);
+              "&fields=" + url_encode(change_fields) + label_query_param();
     if (cfg_.use_app_data_folder) {
       req.url += "&spaces=appDataFolder";
     } else if (!cfg_.team_drive_id.empty()) {
       req.url += "&driveId=" + url_encode(cfg_.team_drive_id);
-    } else if (!cfg_.shared_with_me) {
+    } else if (!cfg_.shared_with_me && cfg_.root_folder_id.empty()) {
       req.url += "&restrictToMyDrive=true";
     }
     req.accept_gzip = true;
@@ -3926,7 +3943,7 @@ int GoogleDriveApi::poll_changes(const std::string &token,
         if (!fid.empty()) {
           std::lock_guard<std::mutex> lk(provider_shared_->gd_mu);
           provider_shared_->gd_shortcut_ok.erase(fid);
-          provider_shared_->gd_export_cache.erase(fid);
+          erase_gd_export_cache_locked(provider_shared_.get(), fid);
         }
         const bool is_trashed = f && json_bool(f["trashed"], false);
         const bool is_deleted =
@@ -3934,23 +3951,43 @@ int GoogleDriveApi::poll_changes(const std::string &token,
         if (is_deleted) {
           if (!fid.empty()) {
             DriveChange ch;
-            ch.item_id = std::move(fid);
-            if (f && f["parents"]) {
+            ch.item_id = fid;
+            if (f && f["parents"] && f["parents"].num_children() > 0) {
               ch.parent_id = json_str(f["parents"][(size_t)0]);
             }
             ch.deleted = true;
             out->changes.push_back(std::move(ch));
+            if (f && f["parents"] && f["parents"].num_children() > 1) {
+              for (size_t p = 1; p < f["parents"].num_children(); p++) {
+                DriveChange extra;
+                extra.item_id = fid;
+                extra.parent_id = json_str(f["parents"][p]);
+                extra.deleted = true;
+                out->changes.push_back(std::move(extra));
+              }
+            }
           }
           continue;
         }
         DriveItem item;
         if (parse_item(f, &item)) {
+          std::vector<std::string> extra_parents = item.all_parents;
           DriveChange ch;
           ch.item_id = item.id;
           ch.parent_id = item.parent_id;
           ch.has_item = true;
-          ch.item = std::move(item);
+          ch.item = item;
           out->changes.push_back(std::move(ch));
+          for (size_t p = 1; p < extra_parents.size(); p++) {
+            if (extra_parents[p] == item.parent_id) continue;
+            DriveChange extra;
+            extra.item_id = item.id;
+            extra.parent_id = extra_parents[p];
+            extra.has_item = true;
+            extra.item = item;
+            extra.item.parent_id = extra_parents[p];
+            out->changes.push_back(std::move(extra));
+          }
         }
       }
     }
@@ -4239,12 +4276,13 @@ class GoogleDriveStreamingUpload final : public StreamingUploadHandle {
  public:
   GoogleDriveStreamingUpload(GoogleDriveApi *api, std::string session_url,
                              std::string name, uint64_t known_total_size,
-                             uint64_t chunk_size)
+                             uint64_t chunk_size, bool is_import = false)
       : api_(api),
         session_url_(std::move(session_url)),
         name_(std::move(name)),
         known_total_size_(known_total_size),
-        chunk_size_(chunk_size) {}
+        chunk_size_(chunk_size),
+        is_import_(is_import) {}
 
   ~GoogleDriveStreamingUpload() override {
     if (!finished_ && !aborted_) abort();
@@ -4280,6 +4318,7 @@ class GoogleDriveStreamingUpload final : public StreamingUploadHandle {
       req.method = HttpMethod::kPut;
       req.url = session_url_;
       req.follow_redirects = false;
+      req.allow_sa_rotation = false;
 
       if (cur >= chunk_end) {
         if (!is_final) {
@@ -4343,10 +4382,14 @@ class GoogleDriveStreamingUpload final : public StreamingUploadHandle {
         }
         if (resp.ok()) {
           auto doc = parse_json(resp.body);
-          if (!doc || !api_->parse_item(doc, out)) return -EPROTO;
+          if (!doc || !api_->parse_item(doc, out, is_import_)) return -EPROTO;
           offset_ = chunk_end;
           finished_ = true;
-          if (!api_->cfg_.skip_hash_check && !out->skip_checksum &&
+          const bool check_md5 =
+              !is_import_ && !api_->cfg_.skip_hash_check &&
+              api_->cfg_.hash_type != "none" &&
+              (api_->cfg_.hash_type.empty() || api_->cfg_.hash_type == "md5");
+          if (check_md5 && !out->skip_checksum &&
               is_hex_md5(out->content_hash) && md5_.ok()) {
             std::string local_md5 = md5_.final_hex();
             if (!local_md5.empty() &&
@@ -4380,6 +4423,7 @@ class GoogleDriveStreamingUpload final : public StreamingUploadHandle {
       qreq.method = HttpMethod::kPut;
       qreq.url = session_url_;
       qreq.follow_redirects = false;
+      qreq.allow_sa_rotation = false;
       qreq.send_empty_body = true;
       qreq.add_header("Content-Range",
                       "bytes */" + (total_for_header > 0
@@ -4389,10 +4433,14 @@ class GoogleDriveStreamingUpload final : public StreamingUploadHandle {
       int qr = api_->execute(qreq, qresp, false);
       if (qr == 0 && qresp.ok()) {
         auto doc = parse_json(qresp.body);
-        if (!doc || !api_->parse_item(doc, out)) return -EPROTO;
+        if (!doc || !api_->parse_item(doc, out, is_import_)) return -EPROTO;
         offset_ = chunk_end;
         finished_ = true;
-        if (!api_->cfg_.skip_hash_check && !out->skip_checksum &&
+        const bool check_md5 =
+            !is_import_ && !api_->cfg_.skip_hash_check &&
+            api_->cfg_.hash_type != "none" &&
+            (api_->cfg_.hash_type.empty() || api_->cfg_.hash_type == "md5");
+        if (check_md5 && !out->skip_checksum &&
             is_hex_md5(out->content_hash) && md5_.ok()) {
           std::string local_md5 = md5_.final_hex();
           if (!local_md5.empty() &&
@@ -4431,6 +4479,7 @@ class GoogleDriveStreamingUpload final : public StreamingUploadHandle {
     del.method = HttpMethod::kDelete;
     del.url = session_url_;
     del.follow_redirects = false;
+    del.allow_sa_rotation = false;
     HttpResponse resp;
     api_->execute(del, resp, false);
   }
@@ -4443,6 +4492,7 @@ class GoogleDriveStreamingUpload final : public StreamingUploadHandle {
   uint64_t chunk_size_ = 0;
   uint64_t offset_ = 0;
   StreamingMd5Hasher md5_;
+  bool is_import_ = false;
   bool finished_ = false;
   bool aborted_ = false;
 };
@@ -4469,6 +4519,9 @@ int GoogleDriveApi::begin_streaming_upload(
     if (dr < 0 && dr != -ENOENT) return dr;
     replace_item = nullptr;
   }
+  std::string remote_name;
+  std::string import_mime;
+  const bool is_import = resolve_import_upload(name, &remote_name, &import_mime);
   if (replace_item != nullptr) {
     register_item_context(*replace_item);
     req.method = HttpMethod::kPatch;
@@ -4476,15 +4529,26 @@ int GoogleDriveApi::begin_streaming_upload(
               "?uploadType=resumable&fields=" + url_encode(fields_) + "&" +
               kAllDrives + upload_extra_params();
     attach_resource_keys(req, {replace_item->id});
-    req.body = "{}";
+    req.body = is_import
+                   ? ("{\"mimeType\":\"" + json_escape(import_mime) + "\"}")
+                   : "{}";
   } else {
-    std::string rname = to_remote_name(name);
+    std::string rname = to_remote_name(remote_name);
+    std::string gen_id = acquire_generated_id();
     req.method = HttpMethod::kPost;
     req.url = cfg_.upload_base_url + "/files?uploadType=resumable&fields=" +
               url_encode(fields_) + "&" + kAllDrives + upload_extra_params();
     attach_resource_keys(req, {parent_id});
     req.body = "{\"name\":\"" + json_escape(rname) + "\",\"parents\":[\"" +
-               json_escape(parent_id) + "\"]}";
+               json_escape(parent_id) + "\"";
+    req.body += "]";
+    if (!gen_id.empty()) {
+      req.body += ",\"id\":\"" + json_escape(gen_id) + "\"";
+    }
+    if (is_import) {
+      req.body += ",\"mimeType\":\"" + json_escape(import_mime) + "\"";
+    }
+    req.body += "}";
   }
   req.follow_redirects = false;
   req.add_header("Content-Type", "application/json; charset=UTF-8");
@@ -4506,7 +4570,8 @@ int GoogleDriveApi::begin_streaming_upload(
 
   uint64_t chunk_sz = streaming_chunk_size(chunk_size_hint);
   *handle_out = std::make_unique<GoogleDriveStreamingUpload>(
-      this, std::move(session), std::string(name), known_total_size, chunk_sz);
+      this, std::move(session), std::string(name), known_total_size, chunk_sz,
+      is_import);
   return 0;
 }
 

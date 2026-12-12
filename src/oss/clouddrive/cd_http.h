@@ -196,6 +196,14 @@ struct HttpRequest {
   // Attach the OAuth bearer token. Pre-authenticated URLs (OneDrive upload
   // sessions, download redirects) must not receive it.
   bool authenticated = true;
+  // Whether auth-error responses should trigger forced OAuth token refresh.
+  // Disabled on best-effort Cookie/non-xpan probe endpoints so expected auth
+  // rejections do not burn rotating refresh tokens.
+  bool allow_auth_refresh = true;
+  // Whether multi-SA quota errors may rotate the active Google Service Account.
+  // Disabled on resumable upload session_url PUTs, which are sticky to the SA
+  // that initiated the session.
+  bool allow_sa_rotation = true;
   // Opt-in gzip compression for buffered JSON metadata responses (sends
   // "Accept-Encoding: gzip" and transparently inflates gzip bodies). Ignored
   // when streaming raw bytes into a ResponseSink.

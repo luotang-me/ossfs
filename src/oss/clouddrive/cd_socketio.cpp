@@ -222,7 +222,7 @@ class WsTransport {
         if (errno == EINTR) continue;
         return false;
       }
-      if (pr == 0) return false;
+      if (pr == 0) continue;  // Loop until deadline_ms instead of timing out at 60s
       if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) return false;
       if (pfds[0].revents & (events | POLLERR | POLLHUP)) return true;
     }
@@ -482,7 +482,99 @@ int connect_tcp_nonblock(const std::string &host, const std::string &port,
   return connected_fd;
 }
 
+bool parse_proxy_host_port(std::string_view proxy_url, std::string *host_out,
+                           std::string *port_out) {
+  std::string_view s = proxy_url;
+  size_t scheme = s.find("://");
+  if (scheme != std::string_view::npos) s = s.substr(scheme + 3);
+  size_t slash = s.find('/');
+  if (slash != std::string_view::npos) s = s.substr(0, slash);
+  size_t at = s.rfind('@');
+  if (at != std::string_view::npos) s = s.substr(at + 1);
+  if (s.empty()) return false;
+  if (s.front() == '[') {
+    size_t rb = s.find(']');
+    if (rb == std::string_view::npos) return false;
+    *host_out = std::string(s.substr(1, rb - 1));
+    if (rb + 1 < s.size() && s[rb + 1] == ':') {
+      *port_out = std::string(s.substr(rb + 2));
+    } else {
+      *port_out = "8080";
+    }
+    return !host_out->empty();
+  }
+  size_t colon = s.rfind(':');
+  if (colon != std::string_view::npos) {
+    *host_out = std::string(s.substr(0, colon));
+    *port_out = std::string(s.substr(colon + 1));
+  } else {
+    *host_out = std::string(s);
+    *port_out = "8080";
+  }
+  return !host_out->empty() && !port_out->empty();
+}
+
+int connect_via_http_proxy(const std::string &proxy_url,
+                           const std::string &target_host,
+                           const std::string &target_port, int stop_fd,
+                           uint64_t timeout_ms) {
+  std::string phost, pport;
+  if (!parse_proxy_host_port(proxy_url, &phost, &pport)) return -1;
+  int fd = connect_tcp_nonblock(phost, pport, stop_fd, timeout_ms);
+  if (fd < 0) return -1;
+  WsTransport tunnel(fd, stop_fd, nullptr, nullptr);
+  std::string authority =
+      (target_host.find(':') != std::string::npos ? "[" + target_host + "]"
+                                                  : target_host) +
+      ":" + target_port;
+  std::string req = "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority +
+                    "\r\nProxy-Connection: keep-alive\r\n\r\n";
+  if (!tunnel.write_all(req.data(), req.size(), timeout_ms)) return -1;
+  std::string rbuf;
+  uint64_t deadline = steady_now_ms() + timeout_ms;
+  while (rbuf.find("\r\n\r\n") == std::string::npos) {
+    if (rbuf.size() > 8192) return -1;
+    uint8_t tmp[512];
+    ssize_t n = tunnel.read_some(tmp, sizeof(tmp), deadline);
+    if (n <= 0) return -1;
+    rbuf.append(reinterpret_cast<const char *>(tmp), static_cast<size_t>(n));
+  }
+  size_t eol = rbuf.find("\r\n");
+  std::string_view st_line = (eol == std::string::npos)
+                                 ? std::string_view(rbuf)
+                                 : std::string_view(rbuf).substr(0, eol);
+  if (st_line.find(" 200") == std::string_view::npos) return -1;
+  // Duplicate fd so WsTransport destructor closes its copy without closing ours.
+  int out_fd = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (out_fd >= 0) {
+    int fl = ::fcntl(out_fd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(out_fd, F_SETFL, fl | O_NONBLOCK);
+  }
+  return out_fd;
+}
+
 }  // namespace
+
+std::string extract_socketio_namespace(std::string_view notification_url) {
+  size_t scheme = notification_url.find("://");
+  if (scheme == std::string_view::npos) return {};
+  size_t host_start = scheme + 3;
+  size_t path_start = notification_url.find('/', host_start);
+  if (path_start == std::string_view::npos) return {};
+  size_t qpos = notification_url.find('?', path_start);
+  std::string_view path = (qpos == std::string_view::npos)
+                              ? notification_url.substr(path_start)
+                              : notification_url.substr(path_start,
+                                                        qpos - path_start);
+  if (path.empty() || path == "/" || path == "/socket.io" ||
+      path == "/socket.io/" ||
+      path.find("/socket.io/") != std::string_view::npos) {
+    return {};
+  }
+  std::string ns(path);
+  while (ns.size() > 1 && ns.back() == '/') ns.pop_back();
+  return ns == "/" ? std::string() : ns;
+}
 
 std::string build_socketio_ws_url(std::string_view notification_url) {
   if (notification_url.empty()) return {};
@@ -496,6 +588,18 @@ std::string build_socketio_ws_url(std::string_view notification_url) {
     url.assign(notification_url);
   } else {
     return {};
+  }
+
+  // Microsoft Graph returns https://<region>-pushnp.svc.ms/notifications?...
+  // where /notifications is the Socket.IO namespace while the Engine.IO v4
+  // WebSocket handshake endpoint lives at /socket.io/.
+  std::string ns = extract_socketio_namespace(url);
+  if (!ns.empty()) {
+    size_t scheme = url.find("://");
+    size_t path_start = url.find('/', scheme + 3);
+    size_t qpos = url.find('?', path_start);
+    std::string tail = (qpos == std::string::npos) ? "" : url.substr(qpos);
+    url = url.substr(0, path_start) + "/socket.io/" + tail;
   }
 
   size_t qpos = url.find('?');
@@ -574,20 +678,36 @@ void SocketIoPushClient::stop() {
 bool SocketIoPushClient::wait_stop_or_ms(uint64_t ms) {
   if (stopping_.load(std::memory_order_acquire)) return true;
   if (stop_pipe_[0] < 0) return true;
-  struct pollfd pfd {};
-  pfd.fd = stop_pipe_[0];
-  pfd.events = POLLIN;
-  int pr = ::poll(&pfd, 1, static_cast<int>(std::min<uint64_t>(ms, 60000ULL)));
-  if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) return true;
-  return stopping_.load(std::memory_order_acquire);
+  uint64_t deadline = steady_now_ms() + ms;
+  while (true) {
+    if (stopping_.load(std::memory_order_acquire)) return true;
+    uint64_t now = steady_now_ms();
+    if (now >= deadline) return false;
+    struct pollfd pfd {};
+    pfd.fd = stop_pipe_[0];
+    pfd.events = POLLIN;
+    int rem = static_cast<int>(std::min<uint64_t>(deadline - now, 60000ULL));
+    int pr = ::poll(&pfd, 1, rem);
+    if (pr < 0 && errno == EINTR) continue;
+    if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) return true;
+  }
 }
 
-bool SocketIoPushClient::run_single_session(const std::string &ws_url) {
+bool SocketIoPushClient::run_single_session(const std::string &ws_url,
+                                            const std::string &sio_namespace,
+                                            uint64_t *connected_ms_out) {
+  if (connected_ms_out) *connected_ms_out = 0;
   ParsedWsUrl parsed;
   if (!parse_ws_url(ws_url, &parsed)) return false;
 
-  int sock = connect_tcp_nonblock(parsed.host, parsed.port, stop_pipe_[0],
-                                  opts_.connect_timeout_ms);
+  int sock = -1;
+  if (!opts_.proxy.empty()) {
+    sock = connect_via_http_proxy(opts_.proxy, parsed.host, parsed.port,
+                                  stop_pipe_[0], opts_.connect_timeout_ms);
+  } else {
+    sock = connect_tcp_nonblock(parsed.host, parsed.port, stop_pipe_[0],
+                                opts_.connect_timeout_ms);
+  }
   if (sock < 0) return false;
 
   SSL_CTX *ctx = nullptr;
@@ -669,7 +789,7 @@ bool SocketIoPushClient::run_single_session(const std::string &ws_url) {
                     "Connection: Upgrade\r\n" +
                     "Sec-WebSocket-Key: " + ws_key + "\r\n" +
                     "Sec-WebSocket-Version: 13\r\n" +
-                    "User-Agent: NONISV|Ossfs|Ossfs2/2.0\r\n\r\n";
+                    "User-Agent: NONISV|AlibabaCloud|ossfs2/2.0\r\n\r\n";
   if (!tx.write_all(req.data(), req.size(), opts_.connect_timeout_ms)) {
     return false;
   }
@@ -693,7 +813,14 @@ bool SocketIoPushClient::run_single_session(const std::string &ws_url) {
   std::string_view status_line = (first_crlf == std::string::npos)
                                      ? std::string_view(hdrs)
                                      : std::string_view(hdrs).substr(0, first_crlf);
-  if (status_line.find(" 101") == std::string_view::npos) return false;
+  if (status_line.find(" 101") == std::string_view::npos) {
+    if ((status_line.find(" 401") != std::string_view::npos ||
+         status_line.find(" 403") != std::string_view::npos) &&
+        opts_.on_auth_rejected) {
+      opts_.on_auth_rejected();
+    }
+    return false;
+  }
 
   bool accept_ok = false;
   size_t line_pos = (first_crlf == std::string::npos) ? hdrs.size() : first_crlf + 2;
@@ -721,7 +848,8 @@ bool SocketIoPushClient::run_single_session(const std::string &ws_url) {
 
   uint64_t ping_interval_ms = 25000;
   uint64_t ping_timeout_ms = 20000;
-  bool got_open = false;
+  bool got_sio_ack = false;
+  uint64_t connected_at_ms = 0;
 
   while (!stopping_.load(std::memory_order_acquire)) {
     uint64_t read_timeout = ping_interval_ms + ping_timeout_ms + 5000;
@@ -741,31 +869,48 @@ bool SocketIoPushClient::run_single_session(const std::string &ws_url) {
         if (pi >= 1000 && pi <= 600000) ping_interval_ms = static_cast<uint64_t>(pi);
         if (pt >= 1000 && pt <= 300000) ping_timeout_ms = static_cast<uint64_t>(pt);
       }
-      // Send Socket.IO CONNECT to default namespace.
-      if (!tx.send_ws_frame(0x1, "40")) break;
-      got_open = true;
-      connected_.store(true, std::memory_order_release);
+      // Send Socket.IO CONNECT to target namespace (or default "/").
+      std::string connect_pkt =
+          sio_namespace.empty() ? std::string("40") : ("40" + sio_namespace + ",");
+      if (!tx.send_ws_frame(0x1, connect_pkt)) break;
     } else if (eio_type == '2') {  // Engine.IO PING -> reply PONG
       if (!tx.send_ws_frame(0x1, "3")) break;
     } else if (eio_type == '1') {  // Engine.IO CLOSE
       break;
     } else if (eio_type == '4') {  // Engine.IO MESSAGE (Socket.IO packet)
       if (msg.size() >= 2 && msg[1] == '0') {
+        got_sio_ack = true;
+        connected_at_ms = steady_now_ms();
         connected_.store(true, std::memory_order_release);
+      } else if (msg.size() >= 2 && msg[1] == '4') {
+        // Socket.IO CONNECT_ERROR (e.g. expired subscription token)
+        if (opts_.on_auth_rejected) opts_.on_auth_rejected();
+        break;
       } else if (msg.size() >= 2 && msg[1] == '1') {
         break;  // Socket.IO DISCONNECT
       } else if (msg.size() >= 2 && msg[1] == '2') {
-        // Socket.IO EVENT payload (e.g. ["notification", ...])
+        // Socket.IO EVENT payload (e.g. ["notification", ...] or /ns,["notification",...])
+        std::string_view body(msg.data() + 2, msg.size() - 2);
+        if (!sio_namespace.empty() &&
+            body.size() > sio_namespace.size() &&
+            body.compare(0, sio_namespace.size(), sio_namespace) == 0 &&
+            body[sio_namespace.size()] == ',') {
+          body.remove_prefix(sio_namespace.size() + 1);
+        }
         notifications_received_.fetch_add(1, std::memory_order_acq_rel);
         if (on_notification_) {
-          on_notification_(std::string_view(msg).substr(2));
+          on_notification_(body);
         }
       }
     }
   }
 
   connected_.store(false, std::memory_order_release);
-  return got_open;
+  if (got_sio_ack && connected_ms_out && connected_at_ms > 0) {
+    uint64_t now = steady_now_ms();
+    *connected_ms_out = now >= connected_at_ms ? (now - connected_at_ms) : 0;
+  }
+  return got_sio_ack;
 }
 
 void SocketIoPushClient::run_loop() {
@@ -776,6 +921,7 @@ void SocketIoPushClient::run_loop() {
   while (!stopping_.load(std::memory_order_acquire)) {
     std::string notif_url = endpoint_provider_();
     std::string ws_url = build_socketio_ws_url(notif_url);
+    std::string ns = extract_socketio_namespace(notif_url);
     if (ws_url.empty()) {
       if (wait_stop_or_ms(backoff_ms)) break;
       backoff_ms = std::min<uint64_t>(backoff_ms * 2, max_backoff);
@@ -785,9 +931,10 @@ void SocketIoPushClient::run_loop() {
       reconnects_.fetch_add(1, std::memory_order_acq_rel);
     }
     had_session = true;
-    bool established = run_single_session(ws_url);
+    uint64_t dwell_ms = 0;
+    bool established = run_single_session(ws_url, ns, &dwell_ms);
     if (stopping_.load(std::memory_order_acquire)) break;
-    if (established) {
+    if (established && dwell_ms >= opts_.stable_dwell_ms) {
       backoff_ms = std::max<uint64_t>(100, opts_.reconnect_base_ms);
     }
     if (wait_stop_or_ms(backoff_ms)) break;

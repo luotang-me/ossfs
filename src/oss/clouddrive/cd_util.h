@@ -163,6 +163,8 @@ bool is_hex_crc32(std::string_view s);
 bool is_quick_xor_hash(std::string_view s);
 // Case-insensitive ASCII string comparison.
 bool ascii_equals_ignore_case(std::string_view a, std::string_view b);
+// Returns an ASCII-lowercased copy of s.
+std::string to_lower_ascii(std::string_view s);
 
 // Infers a standard MIME type from a filename extension (defaulting to
 // "application/octet-stream").

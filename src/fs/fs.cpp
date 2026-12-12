@@ -372,7 +372,8 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
       }
     }
     inode->update_attr(inode->attr.size, new_mtime);
-  } else if (to_set & FUSE_SET_ATTR_SIZE) {
+  }
+  if (to_set & FUSE_SET_ATTR_SIZE) {
     if (inode->is_dir()) return -EISDIR;
 
     if (write_mode() == WriteMode::Random) {
@@ -1916,6 +1917,7 @@ ssize_t OssFs::copy_file_range(uint64_t nodeid_in, off_t off_in,
     }
     dst_fi->rw_ctx->stream_buf.clear();
     dst_fi->rw_ctx->stream_eligible = false;
+    dst_fi->rw_ctx->notify_stream_progress();
     dst_fi->rw_ctx->chunks.clear();
     dst_fi->rw_ctx->remote_size = dst_fi->attr.size;
   }
@@ -2968,6 +2970,13 @@ Inode *OssFs::create_new_inode(uint64_t nodeid, std::string_view name,
     inode->set_uid(uid);
     inode->set_gid(gid);
     inode->set_atime(atime);
+  } else if (is_cloud_drive_mode() && (perm & kPermMask) != 0 &&
+             (perm & 0222) == 0) {
+    inode->ensure_posix_ext();
+    inode->set_mode(Attribute::build_mode(type, perm & kPermMask));
+    inode->set_uid(Attribute::DEFAULT_UID);
+    inode->set_gid(Attribute::DEFAULT_GID);
+    inode->set_atime(atime.tv_sec != 0 ? atime : mtime);
   }
 
   return inode;
@@ -4034,6 +4043,9 @@ void OssFs::invalidate_cloud_drive_paths(
   {
     std::lock_guard<std::mutex> lock(inodes_map_lck_);
     if (full_reset) {
+      if (mp_inode_ && seen_nodeids.insert(mp_inode_->nodeid).second) {
+        targets.push_back({0, mp_inode_->nodeid, ""});
+      }
       for (const auto &kv : global_inodes_map_) {
         Inode *inode = kv.second;
         if (!inode || inode->nodeid == kMountPointNodeId) continue;
@@ -4053,9 +4065,9 @@ void OssFs::invalidate_cloud_drive_paths(
           Inode *child = static_cast<DirInode *>(cur)->find_child_node(comp);
           if (!child) {
             // Even when the leaf isn't cached yet, expire the parent dir's
-            // attr/readdir cache so new remote files become visible immediately.
-            if (cur->nodeid != kMountPointNodeId &&
-                seen_nodeids.insert(cur->nodeid).second) {
+            // attr/readdir cache (including root '/') so new remote files
+            // become visible immediately.
+            if (seen_nodeids.insert(cur->nodeid).second) {
               targets.push_back({cur->parent_nodeid, cur->nodeid, cur->name});
             }
             cur = nullptr;
@@ -4064,11 +4076,10 @@ void OssFs::invalidate_cloud_drive_paths(
           cur = child;
           pos = slash + 1;
         }
-        if (cur && cur->nodeid != kMountPointNodeId &&
-            seen_nodeids.insert(cur->nodeid).second) {
+        if (cur && seen_nodeids.insert(cur->nodeid).second) {
           targets.push_back({cur->parent_nodeid, cur->nodeid, cur->name});
         }
-        if (cur && cur->parent && cur->parent->nodeid != kMountPointNodeId &&
+        if (cur && cur->parent &&
             seen_nodeids.insert(cur->parent->nodeid).second) {
           targets.push_back({cur->parent->parent_nodeid, cur->parent->nodeid,
                              cur->parent->name});
@@ -4092,7 +4103,8 @@ void OssFs::invalidate_cloud_drive_paths(
       }
       return_inode_ref(ref);
     }
-    if (fuse_se_ != nullptr && t.parent_nodeid != 0 && !t.name.empty()) {
+    if (fuse_se_ != nullptr && t.nodeid != kMountPointNodeId &&
+        t.parent_nodeid != 0 && !t.name.empty()) {
       reverse_invalidate_kernel_entry(
           DentryView{t.parent_nodeid, t.nodeid, t.name});
     }
