@@ -2652,7 +2652,8 @@ int GoogleDriveApi::upload_chunks(const std::string &session_url,
         if (range_hdr.empty() || committed <= prev_offset) {
           if (++recoveries > kMaxChunkRecoveries) {
             LOG_ERROR("gdrive upload stalled with non-advancing 308 at offset ` (Range='`')",
-                      prev_offset, range_hdr);
+                      prev_offset,
+                      range_hdr.empty() ? std::string_view("") : range_hdr);
             return -EIO;
           }
           if (!sleep_us_cancelable(

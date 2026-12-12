@@ -211,13 +211,14 @@ ssize_t FdSink::write(const void *buf, size_t n) {
 }
 
 std::string_view HttpResponse::header(std::string_view name) const {
+  if (name.empty()) return "";
   for (const auto &h : headers) {
     if (h.name.size() == name.size() &&
         strncasecmp(h.name.data(), name.data(), name.size()) == 0) {
       return h.value;
     }
   }
-  return {};
+  return "";
 }
 
 namespace {
