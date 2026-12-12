@@ -379,6 +379,14 @@ struct CloudDriveConfig {
   // Path matching & write guards:
   bool normalize_unicode_nfc = false;
   bool case_insensitive = false;
+  bool vfs_block_norm_dupes = false;
+  uint64_t negative_cache_ttl_sec = 0;
+  bool read_cache_fsync = false;
+  uint64_t read_stall_timeout_sec = 0;
+  bool random_pick_sa = false;
+  bool rolling_sa = false;
+  bool fast_list_flat = false;
+  bool filter_personal_vault = true;
   uint64_t large_file_read_only = 0;
   std::string ignore_patterns;
   uint64_t disk_space_total_size = 0;
@@ -465,6 +473,9 @@ class OAuthTokenManager {
     std::string private_key_pem;
     std::string private_key_id;
     std::string token_uri;
+    std::string cached_token;
+    time_t cached_expires_at = 0;
+    time_t cooldown_until = 0;
   };
   // Loaded once from service_account_file, service_account_credentials,
   // service_account_dir, or Google Application Default Credentials (env_auth).

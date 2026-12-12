@@ -166,6 +166,14 @@ DEFINE_OPTION(enable_xattr, bool, false, "Enable xattr support",
 DEFINE_OPTION(hdfs_set_owner_on_create, bool, false,
               "Explicitly set file owner after create/mkdir/mknod",
               kFileSystemOptions, false, false, kModeHdfs);
+DEFINE_OPTION(direct_io, bool, false,
+              "Bypass Linux kernel page cache (FOPEN_DIRECT_IO) on open/create "
+              "to avoid double caching with local read/data caches",
+              kFileSystemOptions, false, false, kModeAll);
+DEFINE_OPTION(writeback_cache, bool, false,
+              "Enable FUSE kernel writeback cache (FUSE_CAP_WRITEBACK_CACHE) "
+              "to coalesce small sequential/random writes in kernel page cache",
+              kFileSystemOptions, false, true, kModeAll);
 
 static bool validate_seq_read_detect_count(const char *flagname,
                                            int32_t value) {

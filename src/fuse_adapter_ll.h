@@ -35,6 +35,8 @@ struct FuseLLOptions {
   bool ignore_flush = false;
   bool replace_unresolved_uid_gid = false;
   bool enable_flock = false;
+  bool direct_io = false;
+  bool writeback_cache = false;
 };
 
 void set_fuse_ll_fs(IFileSystemFuseLL *fs);

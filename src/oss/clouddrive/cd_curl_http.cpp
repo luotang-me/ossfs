@@ -67,6 +67,47 @@ void ensure_curl_global_init() {
   std::call_once(once, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
 }
 
+// Process-wide CURLSH sharing DNS cache and TLS session tickets across all
+// per-vCPU CurlHttpTransport instances and fallback threads.
+class SharedCurlCache {
+ public:
+  static CURLSH *handle() {
+    static SharedCurlCache inst;
+    return inst.sh_;
+  }
+
+ private:
+  SharedCurlCache() {
+    ensure_curl_global_init();
+    sh_ = curl_share_init();
+    if (!sh_) return;
+    curl_share_setopt(sh_, CURLSHOPT_USERDATA, this);
+    curl_share_setopt(sh_, CURLSHOPT_LOCKFUNC, &lock_cb);
+    curl_share_setopt(sh_, CURLSHOPT_UNLOCKFUNC, &unlock_cb);
+    curl_share_setopt(sh_, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+    curl_share_setopt(sh_, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+  }
+  ~SharedCurlCache() {
+    if (sh_) curl_share_cleanup(sh_);
+  }
+
+  static void lock_cb(CURL *, curl_lock_data data, curl_lock_access,
+                      void *userptr) {
+    auto *self = static_cast<SharedCurlCache *>(userptr);
+    size_t idx = static_cast<size_t>(data) % kNumLocks;
+    self->locks_[idx].lock();
+  }
+  static void unlock_cb(CURL *, curl_lock_data data, void *userptr) {
+    auto *self = static_cast<SharedCurlCache *>(userptr);
+    size_t idx = static_cast<size_t>(data) % kNumLocks;
+    self->locks_[idx].unlock();
+  }
+
+  static constexpr size_t kNumLocks = 16;
+  std::mutex locks_[kNumLocks];
+  CURLSH *sh_ = nullptr;
+};
+
 void *fd_read_tag(curl_socket_t fd) {
   return reinterpret_cast<void *>((static_cast<uintptr_t>(fd) << 3) | 2ULL);
 }
@@ -172,6 +213,7 @@ struct RequestJob {
   std::atomic<bool> finished{false};
   char errbuf[CURL_ERROR_SIZE] = {};
   std::atomic<uint64_t> last_progress_us{0};
+  uint64_t read_stall_timeout_us = 0;
   curl_off_t last_xfer_bytes = 0;
   photon::semaphore done_sem{0};
 };
@@ -183,10 +225,17 @@ int curl_xferinfo_cb(void *clientp, curl_off_t /*dltotal*/, curl_off_t dlnow,
     job->body_err = -ECANCELED;
     return 1;
   }
+  uint64_t now = steady_now_us();
   curl_off_t total = dlnow + ulnow;
   if (total > job->last_xfer_bytes) {
     job->last_xfer_bytes = total;
-    job->last_progress_us.store(steady_now_us(), std::memory_order_relaxed);
+    job->last_progress_us.store(now, std::memory_order_relaxed);
+  } else if (job->read_stall_timeout_us > 0) {
+    uint64_t last = job->last_progress_us.load(std::memory_order_relaxed);
+    if (last > 0 && now > last && (now - last) >= job->read_stall_timeout_us) {
+      job->body_err = -ETIMEDOUT;
+      return 1;
+    }
   }
   return 0;
 }
@@ -705,6 +754,11 @@ class CurlHttpTransport final : public IHttpTransport {
                       : static_cast<long>(CURLPIPE_NOTHING));
     curl_multi_setopt(m, CURLMOPT_MAX_HOST_CONNECTIONS, kMaxHostConnections);
     curl_multi_setopt(m, CURLMOPT_MAXCONNECTS, kMaxCachedConnections);
+#ifdef CURLMOPT_MAX_CONCURRENT_STREAMS
+    if (enable_http2_) {
+      curl_multi_setopt(m, CURLMOPT_MAX_CONCURRENT_STREAMS, 100L);
+    }
+#endif
   }
 
   bool ensure_photon_runner() {
@@ -793,6 +847,19 @@ class CurlHttpTransport final : public IHttpTransport {
     curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, job->errbuf);
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(easy, CURLOPT_PRIVATE, job);
+    // Larger I/O buffers reduce curl_write_cb / curl_read_cb invocation rate
+    // ~16x on multi-MB downloads/uploads.
+    curl_easy_setopt(easy, CURLOPT_BUFFERSIZE, 256L * 1024L);
+#ifdef CURLOPT_UPLOAD_BUFFERSIZE
+    curl_easy_setopt(easy, CURLOPT_UPLOAD_BUFFERSIZE, 256L * 1024L);
+#endif
+    // TCP keepalive detects half-open idle CDN/API sockets proactively.
+    curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(easy, CURLOPT_TCP_KEEPIDLE, 30L);
+    curl_easy_setopt(easy, CURLOPT_TCP_KEEPINTVL, 15L);
+    if (CURLSH *sh = SharedCurlCache::handle()) {
+      curl_easy_setopt(easy, CURLOPT_SHARE, sh);
+    }
     if (attach_photon_closesocket && runner_) {
       curl_easy_setopt(easy, CURLOPT_CLOSESOCKETFUNCTION,
                        &PhotonRunner::closesocket_cb);
@@ -857,7 +924,12 @@ class CurlHttpTransport final : public IHttpTransport {
     }
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS,
                      std::min<long>(timeout_ms, 30000L));
-    if (req.cancel_token != nullptr || is_bulk) {
+    if (opts_.read_stall_timeout_sec > 0 && req.sink != nullptr &&
+        req.method == HttpMethod::kGet) {
+      job->read_stall_timeout_us = opts_.read_stall_timeout_sec * 1000000ULL;
+    }
+    if (req.cancel_token != nullptr || is_bulk ||
+        job->read_stall_timeout_us > 0) {
       curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 0L);
       curl_easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, &curl_xferinfo_cb);
       curl_easy_setopt(easy, CURLOPT_XFERINFODATA, job);

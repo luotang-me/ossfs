@@ -1176,6 +1176,22 @@ std::string CloudDriveConfig::to_json() const {
     lines.push_back(boolean("normalize_unicode_nfc", true));
   }
   if (case_insensitive) lines.push_back(boolean("case_insensitive", true));
+  if (vfs_block_norm_dupes) {
+    lines.push_back(boolean("vfs_block_norm_dupes", true));
+  }
+  if (negative_cache_ttl_sec > 0) {
+    lines.push_back(num("negative_cache_ttl_sec", negative_cache_ttl_sec));
+  }
+  if (read_cache_fsync) lines.push_back(boolean("read_cache_fsync", true));
+  if (read_stall_timeout_sec > 0) {
+    lines.push_back(num("read_stall_timeout_sec", read_stall_timeout_sec));
+  }
+  if (random_pick_sa) lines.push_back(boolean("random_pick_sa", true));
+  if (rolling_sa) lines.push_back(boolean("rolling_sa", true));
+  if (fast_list_flat) lines.push_back(boolean("fast_list_flat", true));
+  if (!filter_personal_vault) {
+    lines.push_back(boolean("filter_personal_vault", false));
+  }
   if (large_file_read_only > 0) {
     lines.push_back(num("large_file_read_only", large_file_read_only));
   }
@@ -1389,6 +1405,14 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.bwlimit_down = json_int(doc["bwlimit_down"], 0);
   c.normalize_unicode_nfc = json_bool(doc["normalize_unicode_nfc"], false);
   c.case_insensitive = json_bool(doc["case_insensitive"], false);
+  c.vfs_block_norm_dupes = json_bool(doc["vfs_block_norm_dupes"], false);
+  c.negative_cache_ttl_sec = json_int(doc["negative_cache_ttl_sec"], 0);
+  c.read_cache_fsync = json_bool(doc["read_cache_fsync"], false);
+  c.read_stall_timeout_sec = json_int(doc["read_stall_timeout_sec"], 0);
+  c.random_pick_sa = json_bool(doc["random_pick_sa"], false);
+  c.rolling_sa = json_bool(doc["rolling_sa"], false);
+  c.fast_list_flat = json_bool(doc["fast_list_flat"], false);
+  c.filter_personal_vault = json_bool(doc["filter_personal_vault"], true);
   c.large_file_read_only = json_int(doc["large_file_read_only"], 0);
   c.ignore_patterns = json_str(doc["ignore_patterns"]);
   c.disk_space_total_size = json_int(doc["disk_space_total_size"], 0);
@@ -1512,8 +1536,15 @@ OAuthTokenManager::OAuthTokenManager(const CloudDriveConfig &cfg,
         }
         if (!sa_pool_.empty()) {
           use_service_account_ = true;
-          LOG_INFO("loaded ` service account keys from `", sa_pool_.size(),
-                   cfg_.service_account_dir);
+          if (cfg_.random_pick_sa && sa_pool_.size() > 1) {
+            uint64_t seed =
+                static_cast<uint64_t>(
+                    std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                (static_cast<uint64_t>(::getpid()) << 16);
+            sa_pool_index_ = static_cast<size_t>(seed % sa_pool_.size());
+          }
+          LOG_INFO("loaded ` service account keys from ` (initial index=`)",
+                   sa_pool_.size(), cfg_.service_account_dir, sa_pool_index_);
         }
       } else {
         LOG_ERROR("failed to scan service_account_dir `: `",
@@ -1560,15 +1591,39 @@ bool OAuthTokenManager::rotate_service_account(uint64_t expected_generation) {
     // Another caller already rotated or refreshed to a newer generation.
     return true;
   }
-  sa_pool_index_ = (sa_pool_index_ + 1) % sa_pool_.size();
+  const time_t now = time(nullptr);
+  if (sa_pool_index_ < sa_pool_.size()) {
+    auto &cur_sa = sa_pool_[sa_pool_index_];
+    if (!access_token_.empty() && now + kExpiryMarginSec < expires_at_) {
+      cur_sa.cached_token = access_token_;
+      cur_sa.cached_expires_at = expires_at_;
+    }
+    cur_sa.cooldown_until = now + 60;
+  }
+  // Prefer a non-cooldown SA slot; fall back to next slot if all are cooling.
+  size_t next_idx = (sa_pool_index_ + 1) % sa_pool_.size();
+  for (size_t step = 1; step < sa_pool_.size(); step++) {
+    size_t cand = (sa_pool_index_ + step) % sa_pool_.size();
+    if (sa_pool_[cand].cooldown_until <= now) {
+      next_idx = cand;
+      break;
+    }
+  }
+  sa_pool_index_ = next_idx;
   sa_rotation_epoch_++;
   generation_++;
-  access_token_.clear();
-  expires_at_ = 0;
+  const auto &next_sa = sa_pool_[sa_pool_index_];
+  if (!next_sa.cached_token.empty() &&
+      now + kExpiryMarginSec < next_sa.cached_expires_at) {
+    access_token_ = next_sa.cached_token;
+    expires_at_ = next_sa.cached_expires_at;
+  } else {
+    access_token_.clear();
+    expires_at_ = 0;
+  }
   last_error_ = 0;
   LOG_INFO("rotated Google Drive service account pool to index `/` (`)",
-           sa_pool_index_ + 1, sa_pool_.size(),
-           sa_pool_[sa_pool_index_].client_email);
+           sa_pool_index_ + 1, sa_pool_.size(), next_sa.client_email);
   return true;
 }
 
@@ -1589,6 +1644,37 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
       {
         std::lock_guard<std::mutex> l(mu_);
         time_t now = time(nullptr);
+        if (use_service_account_ && cfg_.rolling_sa && sa_pool_.size() > 1 &&
+            !force_refresh && !refreshing_) {
+          // Proactively distribute load across non-cooldown SAs, reusing their
+          // per-SA cached tokens without re-signing when already warm.
+          size_t next_idx = sa_pool_index_;
+          for (size_t step = 1; step < sa_pool_.size(); step++) {
+            size_t cand = (sa_pool_index_ + step) % sa_pool_.size();
+            if (sa_pool_[cand].cooldown_until <= now) {
+              next_idx = cand;
+              break;
+            }
+          }
+          if (next_idx != sa_pool_index_) {
+            if (!access_token_.empty() && now + kExpiryMarginSec < expires_at_ &&
+                sa_pool_index_ < sa_pool_.size()) {
+              sa_pool_[sa_pool_index_].cached_token = access_token_;
+              sa_pool_[sa_pool_index_].cached_expires_at = expires_at_;
+            }
+            sa_pool_index_ = next_idx;
+            const auto &sa = sa_pool_[sa_pool_index_];
+            if (!sa.cached_token.empty() &&
+                now + kExpiryMarginSec < sa.cached_expires_at) {
+              access_token_ = sa.cached_token;
+              expires_at_ = sa.cached_expires_at;
+            } else {
+              access_token_.clear();
+              expires_at_ = 0;
+            }
+            generation_++;
+          }
+        }
         bool valid =
             !access_token_.empty() && now + kExpiryMarginSec < expires_at_;
         bool rejected = force_refresh && generation_ == rejected_generation;
@@ -1708,6 +1794,10 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
     last_error_ = 0;
     access_token_ = std::move(new_access);
     expires_at_ = new_expiry;
+    if (use_service_account_ && refreshing_sa_index_ < sa_pool_.size()) {
+      sa_pool_[refreshing_sa_index_].cached_token = access_token_;
+      sa_pool_[refreshing_sa_index_].cached_expires_at = expires_at_;
+    }
     if (!new_refresh.empty()) refresh_token_ = std::move(new_refresh);
     generation_++;
     *token = access_token_;
@@ -2076,16 +2166,47 @@ int OAuthTokenManager::refresh_baidu_online_api(
   std::string base = cfg_.api_url_address.empty()
                          ? std::string("https://api.alistgo.com/alist/baidu/refresh")
                          : cfg_.api_url_address;
+  const std::string lower_base = to_lower_ascii(base);
+  const bool prefer_get_query =
+      lower_base.find("oplist.org") != std::string::npos ||
+      lower_base.find("renewapi") != std::string::npos ||
+      lower_base.find("refresh_token=") != std::string::npos;
+
+  auto build_get_req = [&]() -> HttpRequest {
+    HttpRequest greq;
+    greq.method = HttpMethod::kGet;
+    if (lower_base.find("refresh_token=") != std::string::npos) {
+      greq.url = base;
+    } else {
+      greq.url = base + (base.find('?') == std::string::npos ? "?" : "&") +
+                 "refresh_token=" + url_encode(refresh_token);
+    }
+    greq.authenticated = false;
+    greq.add_header("Accept", "application/json");
+    return greq;
+  };
+
   HttpRequest req;
-  req.method = HttpMethod::kPost;
-  req.url = base;
-  req.authenticated = false;
-  req.add_header("Content-Type", "application/json");
-  req.add_header("Accept", "application/json");
-  req.body = "{\"refresh_token\":\"" + json_escape(refresh_token) + "\"}";
+  if (prefer_get_query) {
+    req = build_get_req();
+  } else {
+    req.method = HttpMethod::kPost;
+    req.url = base;
+    req.authenticated = false;
+    req.add_header("Content-Type", "application/json");
+    req.add_header("Accept", "application/json");
+    req.body = "{\"refresh_token\":\"" + json_escape(refresh_token) + "\"}";
+  }
   HttpResponse resp;
   int r = send_token_http_with_retry(transport, req, &resp);
   if (r < 0) return r;
+  if (!prefer_get_query && resp.status == 405) {
+    // Fallback to OpenList GET/query proxy contract if POST is rejected.
+    HttpRequest greq = build_get_req();
+    resp = HttpResponse{};
+    r = send_token_http_with_retry(transport, greq, &resp);
+    if (r < 0) return r;
+  }
   if (!resp.ok()) {
     LOG_ERROR("Baidu online API token refresh failed: HTTP `", resp.status);
     return resp.status == 400 || resp.status == 401

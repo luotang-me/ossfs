@@ -127,6 +127,8 @@ DECLARE_bool(sync_upload);
 DECLARE_bool(enable_symlink);
 DECLARE_bool(enable_xattr);
 DECLARE_bool(hdfs_set_owner_on_create);
+DECLARE_bool(direct_io);
+DECLARE_bool(writeback_cache);
 
 // ==================== Oss Bucket Options ====================
 DECLARE_string(oss_endpoint);

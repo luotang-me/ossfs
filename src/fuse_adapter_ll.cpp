@@ -137,6 +137,12 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   conn->max_background = 128;
   conn->congestion_threshold = 96;
   conn->max_readahead = 1024UL * 1024 * 64;
+  conn->max_write = 1024UL * 1024;
+#ifdef FUSE_CAP_MAX_PAGES
+  if (conn->capable & FUSE_CAP_MAX_PAGES) {
+    conn->want |= FUSE_CAP_MAX_PAGES;
+  }
+#endif
 
   if (conn->capable & FUSE_CAP_ASYNC_READ) {
     conn->want |= FUSE_CAP_ASYNC_READ;
@@ -157,6 +163,25 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   if (conn->capable & FUSE_CAP_PARALLEL_DIROPS) {
     conn->want |= FUSE_CAP_PARALLEL_DIROPS;
   }
+
+#ifdef FUSE_CAP_CACHE_SYMLINKS
+  if (conn->capable & FUSE_CAP_CACHE_SYMLINKS) {
+    conn->want |= FUSE_CAP_CACHE_SYMLINKS;
+  }
+#endif
+
+#ifdef FUSE_CAP_EXPLICIT_INVAL_DATA
+  if (conn->capable & FUSE_CAP_EXPLICIT_INVAL_DATA) {
+    conn->want |= FUSE_CAP_EXPLICIT_INVAL_DATA;
+  }
+#endif
+
+#ifdef FUSE_CAP_WRITEBACK_CACHE
+  if (fuse_options.writeback_cache &&
+      (conn->capable & FUSE_CAP_WRITEBACK_CACHE)) {
+    conn->want |= FUSE_CAP_WRITEBACK_CACHE;
+  }
+#endif
 
   if (fuse_options.readdirplus != ReaddirplusMode::kOff &&
       (conn->capable & FUSE_CAP_READDIRPLUS)) {
@@ -217,6 +242,17 @@ static void ossfs2_forget(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup) {
 
   DECLARE_METRIC_LATENCY(forget, MetricsType::kFsMetrics);
   fuse_ll_fs->forget(ino, nlookup);
+  fuse_reply_none(req);
+}
+
+static void ossfs2_forget_multi(fuse_req_t req, size_t count,
+                                struct fuse_forget_data *forgets) {
+  LOG_DEBUG("FORGET_MULTI. pid: `, count: `", get_pid(req), count);
+
+  DECLARE_METRIC_LATENCY(forget, MetricsType::kFsMetrics);
+  for (size_t i = 0; i < count; i++) {
+    fuse_ll_fs->forget(forgets[i].ino, forgets[i].nlookup);
+  }
   fuse_reply_none(req);
 }
 
@@ -405,6 +441,9 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
     resolve_uid_gid_from_req(req, &fe.attr);
     fe.attr_timeout = fuse_options.attr_timeout;
     fe.entry_timeout = fuse_options.entry_timeout;
+    if (fuse_options.direct_io) {
+      fi->direct_io = 1;
+    }
     fi->fh = reinterpret_cast<uint64_t>(fh);
     if (fuse_reply_create(req, &fe, fi) == -ENOENT) {
       // Interrupted: release fh and forget inode since kernel won't.
@@ -426,7 +465,12 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
   bool keep_page_cache = false;
   void *fh = nullptr;
   int r = fuse_ll_fs->open(ino, fi->flags, &fh, &keep_page_cache);
-  fi->keep_cache = (keep_page_cache ? 1 : 0);
+  if (fuse_options.direct_io) {
+    fi->direct_io = 1;
+    fi->keep_cache = 0;
+  } else {
+    fi->keep_cache = (keep_page_cache ? 1 : 0);
+  }
 
   if ((fi->flags & O_ACCMODE) == O_RDONLY) {
     fi->noflush = 1;
@@ -566,9 +610,16 @@ static void ossfs2_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
   DECLARE_METRIC_LATENCY(readdir, MetricsType::kFsMetrics);
   void *d = reinterpret_cast<void *>(fi->fh);
 
+  char stack_buf[16384];
+  char *heap_buf = nullptr;
   struct readdir_ctx rc;
   rc.req = req;
-  rc.buf = new char[size];
+  if (size <= sizeof(stack_buf)) {
+    rc.buf = stack_buf;
+  } else {
+    heap_buf = new char[size];
+    rc.buf = heap_buf;
+  }
   rc.size = size;
   rc.pos = 0;
   rc.plus = plus;
@@ -583,7 +634,7 @@ static void ossfs2_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
   } else {
     fuse_reply_err(req, -r);
   }
-  delete[] rc.buf;
+  delete[] heap_buf;
 }
 
 static void ossfs2_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
@@ -775,7 +826,7 @@ struct fuse_lowlevel_ops fuse_ll_ops = {
     .poll = nullptr,
     .write_buf = ossfs2_write_buf,
     .retrieve_reply = nullptr,
-    .forget_multi = nullptr,
+    .forget_multi = ossfs2_forget_multi,
     .flock = nullptr,
     .fallocate = ossfs2_fallocate,
     .readdirplus = ossfs2_readdirplus,
@@ -799,6 +850,7 @@ void enable_fuse_ll_cloud_drive_ops() {
   fuse_ll_ops.setxattr = ossfs2_setxattr;
   fuse_ll_ops.getxattr = ossfs2_getxattr;
   fuse_ll_ops.listxattr = ossfs2_listxattr;
+  fuse_ll_ops.removexattr = ossfs2_removexattr;
   fuse_ll_ops.copy_file_range = ossfs2_copy_file_range;
 }
 

@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
+#include <photon/thread/thread.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -229,17 +230,20 @@ SparseReadCache::FdHandle::~FdHandle() {
 }
 
 SparseReadCache::SparseReadCache(std::string dir, uint64_t max_bytes,
-                                 uint64_t block_size, uint64_t min_free_bytes)
+                                 uint64_t block_size, uint64_t min_free_bytes,
+                                 bool fsync_writes)
     : dir_(std::move(dir)),
       max_bytes_(max_bytes),
       block_size_(block_size > 0 ? block_size : 1024ULL * 1024),
-      min_free_bytes_(min_free_bytes) {}
+      min_free_bytes_(min_free_bytes),
+      fsync_writes_(fsync_writes) {}
 
 SparseReadCache::~SparseReadCache() {
   flush_dirty_meta();
   {
     std::lock_guard<std::mutex> lk(mu_);
     open_read_fds_.clear();
+    fd_lru_.clear();
   }
   if (lock_fd_ >= 0) {
     ::close(lock_fd_);
@@ -427,19 +431,41 @@ bool SparseReadCache::has_sufficient_free_space(uint64_t needed_bytes) const {
   return true;
 }
 
+void SparseReadCache::touch_entry_lru_locked(EntryMeta &e) {
+  if (e.key.empty()) return;
+  if (e.in_lru) {
+    entry_lru_.splice(entry_lru_.begin(), entry_lru_, e.lru_it);
+  } else {
+    entry_lru_.push_front(e.key);
+    e.lru_it = entry_lru_.begin();
+    e.in_lru = true;
+  }
+}
+
+void SparseReadCache::erase_entry_lru_locked(EntryMeta &e) {
+  if (e.in_lru) {
+    entry_lru_.erase(e.lru_it);
+    e.in_lru = false;
+  }
+}
+
+void SparseReadCache::erase_pooled_fd_locked(const std::string &key) {
+  auto fit = open_read_fds_.find(key);
+  if (fit != open_read_fds_.end()) {
+    fd_lru_.erase(fit->second.lru_it);
+    open_read_fds_.erase(fit);
+  }
+}
+
 bool SparseReadCache::evict_one_lru_victim(const std::string &exclude_key) {
   std::string victim;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    uint64_t oldest_ts = UINT64_MAX;
-    for (const auto &[k, e] : entries_) {
-      if (k == exclude_key) continue;
-      if (pinned_.count(k) != 0) continue;
-      if (e.last_access_sec < oldest_ts ||
-          (e.last_access_sec == oldest_ts && (victim.empty() || k < victim))) {
-        oldest_ts = e.last_access_sec;
-        victim = k;
-      }
+    for (auto rit = entry_lru_.rbegin(); rit != entry_lru_.rend(); ++rit) {
+      if (*rit == exclude_key) continue;
+      if (pinned_.count(*rit) != 0) continue;
+      victim = *rit;
+      break;
     }
     if (victim.empty()) return false;
     auto it = entries_.find(victim);
@@ -456,10 +482,11 @@ bool SparseReadCache::evict_one_lru_victim(const std::string &exclude_key) {
           if (iit->second.empty()) item_to_keys_.erase(iit);
         }
       }
+      erase_entry_lru_locked(it->second);
       entries_.erase(it);
       persisted_gen_.erase(victim);
       dirty_meta_keys_.erase(victim);
-      open_read_fds_.erase(victim);
+      erase_pooled_fd_locked(victim);
     }
   }
   remove_entry_files(victim);
@@ -475,37 +502,35 @@ void SparseReadCache::collect_lru_victims_locked(
     const std::string &exclude_key, std::vector<std::string> *victims) {
   if (max_bytes_ == 0 || total_present_bytes_ <= max_bytes_) return;
 
-  std::vector<std::pair<uint64_t, std::string>> order;
-  order.reserve(entries_.size());
-  for (const auto &[k, e] : entries_) {
-    if (k == exclude_key) continue;
-    if (pinned_.count(k) != 0) continue;
-    order.emplace_back(e.last_access_sec, k);
-  }
-  std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) {
-    return a.first < b.first || (a.first == b.first && a.second < b.second);
-  });
-
-  for (const auto &[ts, k] : order) {
-    if (total_present_bytes_ <= max_bytes_) break;
-    auto it = entries_.find(k);
-    if (it == entries_.end()) continue;
-    if (total_present_bytes_ >= it->second.present_bytes) {
-      total_present_bytes_ -= it->second.present_bytes;
+  // Walk from LRU tail to MRU head in O(k evicted) time.
+  auto it = entry_lru_.end();
+  while (it != entry_lru_.begin() && total_present_bytes_ > max_bytes_) {
+    --it;
+    const std::string k = *it;
+    if (k == exclude_key || pinned_.count(k) != 0) continue;
+    auto eit = entries_.find(k);
+    if (eit == entries_.end()) {
+      it = entry_lru_.erase(it);
+      continue;
+    }
+    if (total_present_bytes_ >= eit->second.present_bytes) {
+      total_present_bytes_ -= eit->second.present_bytes;
     } else {
       total_present_bytes_ = 0;
     }
-    if (!it->second.item_id.empty()) {
-      auto iit = item_to_keys_.find(it->second.item_id);
+    if (!eit->second.item_id.empty()) {
+      auto iit = item_to_keys_.find(eit->second.item_id);
       if (iit != item_to_keys_.end()) {
         iit->second.erase(k);
         if (iit->second.empty()) item_to_keys_.erase(iit);
       }
     }
-    entries_.erase(it);
+    it = entry_lru_.erase(it);
+    eit->second.in_lru = false;
+    entries_.erase(eit);
     persisted_gen_.erase(k);
     dirty_meta_keys_.erase(k);
-    open_read_fds_.erase(k);
+    erase_pooled_fd_locked(k);
     victims->push_back(k);
   }
 }
@@ -570,13 +595,19 @@ int SparseReadCache::init() {
   std::unordered_set<std::string> live_keys;
   {
     std::lock_guard<std::mutex> lk(mu_);
+    entry_lru_.clear();
     entries_.clear();
     persisted_gen_.clear();
+    dirty_meta_keys_.clear();
+    fd_lru_.clear();
+    open_read_fds_.clear();
     item_to_keys_.clear();
     pinned_.clear();
+    pinned_items_.clear();
     invalidate_gen_.clear();
     total_present_bytes_ = 0;
 
+    std::vector<std::pair<uint64_t, std::string>> loaded_order;
     for (const auto &mf : meta_files) {
       std::string key = mf.substr(0, mf.size() - 5);
       std::string raw;
@@ -598,7 +629,21 @@ int SparseReadCache::init() {
         item_to_keys_[meta.item_id].insert(key);
       }
       live_keys.insert(key);
+      loaded_order.emplace_back(meta.last_access_sec, key);
       entries_[key] = std::move(meta);
+    }
+    std::sort(loaded_order.begin(), loaded_order.end(),
+              [](const auto &a, const auto &b) {
+                return a.first > b.first ||
+                       (a.first == b.first && a.second > b.second);
+              });
+    for (const auto &[ts, key] : loaded_order) {
+      auto eit = entries_.find(key);
+      if (eit != entries_.end()) {
+        entry_lru_.push_back(key);
+        eit->second.lru_it = std::prev(entry_lru_.end());
+        eit->second.in_lru = true;
+      }
     }
     collect_lru_victims_locked("", &victims);
   }
@@ -638,24 +683,24 @@ SparseReadCache::borrow_read_fd_locked(const std::string &key,
   if (it == entries_.end() || it->second.file_size != file_size) return nullptr;
   if (!range_covered(it->second, offset, len)) return nullptr;
   it->second.last_access_sec = static_cast<uint64_t>(std::time(nullptr));
+  touch_entry_lru_locked(it->second);
 
   auto fit = open_read_fds_.find(key);
   if (fit != open_read_fds_.end() && fit->second.handle) {
-    fit->second.lru_tick = ++fd_lru_tick_;
+    fd_lru_.splice(fd_lru_.begin(), fd_lru_, fit->second.lru_it);
     return fit->second.handle;
   }
 
   int fd = ::open(sparse_path(key).c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return nullptr;
   auto h = std::make_shared<FdHandle>(fd);
-  if (open_read_fds_.size() >= kMaxPooledReadFds) {
-    auto oldest = open_read_fds_.begin();
-    for (auto oit = open_read_fds_.begin(); oit != open_read_fds_.end(); ++oit) {
-      if (oit->second.lru_tick < oldest->second.lru_tick) oldest = oit;
-    }
-    open_read_fds_.erase(oldest);
+  if (open_read_fds_.size() >= kMaxPooledReadFds && !fd_lru_.empty()) {
+    std::string oldest_key = fd_lru_.back();
+    fd_lru_.pop_back();
+    open_read_fds_.erase(oldest_key);
   }
-  open_read_fds_[key] = PooledFd{h, ++fd_lru_tick_};
+  fd_lru_.push_front(key);
+  open_read_fds_[key] = PooledFd{h, fd_lru_.begin()};
   return h;
 }
 
@@ -731,27 +776,56 @@ ssize_t SparseReadCache::read_to_fd(const std::string &key, uint64_t file_size,
     return -ENOENT;
   }
 
-  std::vector<char> buf(std::min<size_t>(count, 256 * 1024));
   uint64_t done = 0;
-  while (done < count) {
-    size_t step = std::min<uint64_t>(buf.size(), count - done);
-    ssize_t n = ::pread(fh->fd, buf.data(), step,
-                        static_cast<off_t>(obj_offset + done));
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) {
-      if (count_hit) {
-        misses_.fetch_add(1, std::memory_order_relaxed);
-        DECLARE_METRIC_VALUE(cd_read_cache_miss, Metric::kInternalMetrics, 0, 0,
-                             1);
+#ifdef __linux__
+  {
+    off_t in_off = static_cast<off_t>(obj_offset);
+    off_t out_off = fd_offset;
+    while (done < count) {
+      ssize_t n = ::copy_file_range(fh->fd, &in_off, dst_fd, &out_off,
+                                    count - done, 0);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        if (errno == EXDEV || errno == ENOSYS || errno == EINVAL ||
+            errno == EOPNOTSUPP) {
+          break;
+        }
+        return -errno;
       }
-      return -ENOENT;
+      if (n == 0) {
+        if (count_hit) {
+          misses_.fetch_add(1, std::memory_order_relaxed);
+          DECLARE_METRIC_VALUE(cd_read_cache_miss, Metric::kInternalMetrics, 0,
+                               0, 1);
+        }
+        return -ENOENT;
+      }
+      done += static_cast<uint64_t>(n);
     }
-    int wr = pwrite_all_fd(dst_fd, buf.data(), static_cast<size_t>(n),
-                           fd_offset + static_cast<off_t>(done));
-    if (wr < 0) {
-      return wr;
+  }
+#endif
+  if (done < count) {
+    std::vector<char> buf(std::min<size_t>(count - done, 256 * 1024));
+    while (done < count) {
+      size_t step = std::min<uint64_t>(buf.size(), count - done);
+      ssize_t n = ::pread(fh->fd, buf.data(), step,
+                          static_cast<off_t>(obj_offset + done));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) {
+        if (count_hit) {
+          misses_.fetch_add(1, std::memory_order_relaxed);
+          DECLARE_METRIC_VALUE(cd_read_cache_miss, Metric::kInternalMetrics, 0,
+                               0, 1);
+        }
+        return -ENOENT;
+      }
+      int wr = pwrite_all_fd(dst_fd, buf.data(), static_cast<size_t>(n),
+                             fd_offset + static_cast<off_t>(done));
+      if (wr < 0) {
+        return wr;
+      }
+      done += static_cast<uint64_t>(n);
     }
-    done += static_cast<uint64_t>(n);
   }
   if (count_hit) {
     hits_.fetch_add(1, std::memory_order_relaxed);
@@ -895,7 +969,7 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
           ? bytes_written
           : (bytes_written / block_size_) * block_size_;
   int sync_err = 0;
-  if (commit_len > 0 && ::fdatasync(fd) != 0) {
+  if (fsync_writes_ && commit_len > 0 && ::fdatasync(fd) != 0) {
     sync_err = -errno;
   }
   ::close(fd);
@@ -954,6 +1028,7 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
       e.present_bytes = compute_present_bytes(e);
       e.last_access_sec = static_cast<uint64_t>(std::time(nullptr));
       e.meta_gen++;
+      touch_entry_lru_locked(e);
       total_present_bytes_ = total_present_bytes_ - old_present + e.present_bytes;
       if (old_present == 0 ||
           now_us - e.last_meta_flush_us >= kMetaDebounceUs) {
@@ -1072,9 +1147,8 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
     }
     break;
   }
-  // Ensure block payload hits storage BEFORE .meta claims the block is valid,
-  // preventing silent zero-filled reads after a power loss.
-  if (wr == 0 && ::fdatasync(fd) != 0) {
+  // Optional durability barrier (off by default for disposable read cache).
+  if (fsync_writes_ && wr == 0 && ::fdatasync(fd) != 0) {
     wr = -errno;
   }
   ::close(fd);
@@ -1130,6 +1204,7 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
       e.present_bytes = compute_present_bytes(e);
       e.last_access_sec = static_cast<uint64_t>(std::time(nullptr));
       e.meta_gen++;
+      touch_entry_lru_locked(e);
       total_present_bytes_ = total_present_bytes_ - old_present + e.present_bytes;
       meta_snapshot = e;
       tmp_seq = ++seq_;
@@ -1166,10 +1241,11 @@ void SparseReadCache::invalidate_item(const std::string &item_id) {
         } else {
           total_present_bytes_ = 0;
         }
+        erase_entry_lru_locked(eit->second);
         entries_.erase(eit);
         persisted_gen_.erase(k);
         dirty_meta_keys_.erase(k);
-        open_read_fds_.erase(k);
+        erase_pooled_fd_locked(k);
       }
       keys_to_remove.push_back(k);
     }
@@ -1208,7 +1284,8 @@ size_t SparseReadCache::evict_expired(uint64_t max_age_sec, uint64_t now_sec) {
         victims.push_back(k);
         persisted_gen_.erase(k);
         dirty_meta_keys_.erase(k);
-        open_read_fds_.erase(k);
+        erase_pooled_fd_locked(k);
+        erase_entry_lru_locked(it->second);
         it = entries_.erase(it);
       } else {
         ++it;
@@ -1257,23 +1334,35 @@ void SparseReadCache::wait_for_blocks(const std::string &key,
   while (true) {
     bool any_inflight = false;
     {
-      std::lock_guard<std::mutex> lk(mu_);
+      std::unique_lock<std::mutex> lk(mu_);
       for (uint64_t b = start_blk; b <= end_blk; b++) {
         if (prefetching_.count(key + ":" + std::to_string(b)) != 0) {
           any_inflight = true;
           break;
         }
       }
+      if (!any_inflight) return;
+      uint64_t now = rc_steady_now_us();
+      if (now >= deadline_us) return;
+      if (photon::CURRENT == nullptr) {
+        uint64_t rem_us = deadline_us - now;
+        prefetch_cv_.wait_for(
+            lk, std::chrono::microseconds(std::min<uint64_t>(rem_us, 50000)));
+        continue;
+      }
     }
-    if (!any_inflight || rc_steady_now_us() >= deadline_us) return;
-    sleep_us(5000);
+    if (rc_steady_now_us() >= deadline_us) return;
+    sleep_us(1000);
   }
 }
 
 void SparseReadCache::end_prefetch(const std::string &key, uint64_t block_idx) {
   std::string token = key + ":" + std::to_string(block_idx);
-  std::lock_guard<std::mutex> lk(mu_);
-  prefetching_.erase(token);
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    prefetching_.erase(token);
+  }
+  prefetch_cv_.notify_all();
 }
 
 void SparseReadCache::clear() {
@@ -1288,9 +1377,11 @@ void SparseReadCache::clear() {
     for (const auto &[iid, cnt] : pinned_items_) {
       if (cnt > 0) invalidate_gen_[iid]++;
     }
+    entry_lru_.clear();
     entries_.clear();
     persisted_gen_.clear();
     dirty_meta_keys_.clear();
+    fd_lru_.clear();
     open_read_fds_.clear();
     item_to_keys_.clear();
     total_present_bytes_ = 0;

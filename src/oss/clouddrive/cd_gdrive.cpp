@@ -842,7 +842,8 @@ class GoogleDriveApi : public CloudApiBase {
   int fetch_export_link_bytes(const std::string &target_id,
                               std::string_view export_mime,
                               std::string *bytes);
-  int fetch_exported_bytes(const DriveItem &item, std::string *bytes);
+  int fetch_exported_bytes(const DriveItem &item,
+                           std::shared_ptr<const std::string> *bytes);
   int multipart_upload(const std::string &parent_id, std::string_view name,
                        UploadSource *src, DriveItem *out,
                        std::string_view import_mime = {},
@@ -1388,6 +1389,7 @@ int GoogleDriveApi::revalidate_batch(const std::vector<DriveItem> &items,
     req.url = batch_url;
     req.add_header("Content-Type", "multipart/mixed; boundary=" + boundary);
     req.accept_gzip = true;
+    req.batch_cost = static_cast<uint32_t>(end - off);
     req.body = std::move(body);
 
     HttpResponse resp;
@@ -1663,6 +1665,7 @@ void GoogleDriveApi::hydrate_shortcuts_batch(std::vector<DriveItem> *items) {
       req.url = batch_url;
       req.add_header("Content-Type", "multipart/mixed; boundary=" + boundary);
       req.accept_gzip = true;
+      req.batch_cost = static_cast<uint32_t>(end - off);
       req.body = std::move(body);
       HttpResponse resp;
       int r = execute(req, resp);
@@ -2047,8 +2050,8 @@ int GoogleDriveApi::fetch_export_lro_bytes(const std::string &target_id,
   return -ELOOP;
 }
 
-int GoogleDriveApi::fetch_exported_bytes(const DriveItem &item,
-                                         std::string *bytes) {
+int GoogleDriveApi::fetch_exported_bytes(
+    const DriveItem &item, std::shared_ptr<const std::string> *bytes) {
   static constexpr size_t kLinkPfxLen = sizeof(kLinkExportMimePrefix) - 1;
   if (item.export_mime.size() > kLinkPfxLen &&
       item.export_mime.compare(0, kLinkPfxLen, kLinkExportMimePrefix) == 0) {
@@ -2057,7 +2060,8 @@ int GoogleDriveApi::fetch_exported_bytes(const DriveItem &item,
     if (url.empty()) {
       url = "https://drive.google.com/open?id=" + item.effective_id();
     }
-    *bytes = generate_cloud_link_file_content(ext, item.name, url);
+    *bytes = std::make_shared<const std::string>(
+        generate_cloud_link_file_content(ext, item.name, url));
     return 0;
   }
 
@@ -2068,7 +2072,8 @@ int GoogleDriveApi::fetch_exported_bytes(const DriveItem &item,
     std::lock_guard<std::mutex> lk(provider_shared_->gd_mu);
     auto it = provider_shared_->gd_export_cache.find(cache_key);
     if (it != provider_shared_->gd_export_cache.end() &&
-        it->second.expire_at_us > now && it->second.version == item.version) {
+        it->second.expire_at_us > now && it->second.version == item.version &&
+        it->second.bytes) {
       *bytes = it->second.bytes;
       return 0;
     }
@@ -2108,37 +2113,38 @@ int GoogleDriveApi::fetch_exported_bytes(const DriveItem &item,
     fetched = std::move(str_sink.data());
   }
 
+  auto shared_bytes = std::make_shared<const std::string>(std::move(fetched));
   // Bound process-wide export cache by both entry count and total buffered RAM.
   if (!item.version.empty()) {
     std::lock_guard<std::mutex> lk(provider_shared_->gd_mu);
     auto &cache = provider_shared_->gd_export_cache;
     size_t total_cached = 0;
     for (auto cit = cache.begin(); cit != cache.end();) {
-      if (cit->second.expire_at_us <= now) {
+      if (cit->second.expire_at_us <= now || !cit->second.bytes) {
         cit = cache.erase(cit);
       } else {
-        total_cached += cit->second.bytes.size();
+        total_cached += cit->second.bytes->size();
         ++cit;
       }
     }
-    if (fetched.size() <= kMaxExportCacheTotalBytes) {
+    if (shared_bytes->size() <= kMaxExportCacheTotalBytes) {
       while (!cache.empty() &&
              (cache.size() >= kMaxExportCacheEntries ||
-              total_cached + fetched.size() > kMaxExportCacheTotalBytes)) {
+              total_cached + shared_bytes->size() > kMaxExportCacheTotalBytes)) {
         auto oldest = cache.begin();
         for (auto cit = cache.begin(); cit != cache.end(); ++cit) {
           if (cit->second.expire_at_us < oldest->second.expire_at_us) {
             oldest = cit;
           }
         }
-        total_cached -= oldest->second.bytes.size();
+        if (oldest->second.bytes) total_cached -= oldest->second.bytes->size();
         cache.erase(oldest);
       }
       cache[cache_key] = CloudProviderShared::ExportCacheEntry{
-          item.version, fetched, now + kExportCacheTtlUs};
+          item.version, shared_bytes, now + kExportCacheTtlUs};
     }
   }
-  *bytes = std::move(fetched);
+  *bytes = std::move(shared_bytes);
   return 0;
 }
 
@@ -2159,10 +2165,10 @@ int GoogleDriveApi::resolve_item_size(DriveItem *item) {
     item->export_mime = target.export_mime;
   }
   if (!item->export_mime.empty() && item->size == 0) {
-    std::string exported;
+    std::shared_ptr<const std::string> exported;
     int r = fetch_exported_bytes(*item, &exported);
     if (r < 0) return r;
-    item->size = exported.size();
+    item->size = exported ? exported->size() : 0;
   }
   return 0;
 }
@@ -2177,13 +2183,13 @@ ssize_t GoogleDriveApi::download(const DriveItem &item, uint64_t offset,
   }
   register_item_context(item);
   if (!item.export_mime.empty()) {
-    std::string exported;
+    std::shared_ptr<const std::string> exported;
     int r = fetch_exported_bytes(item, &exported);
     if (r < 0) return r;
-    if (offset >= exported.size()) return 0;
-    size_t take = std::min<uint64_t>(size, exported.size() - offset);
+    if (!exported || offset >= exported->size()) return 0;
+    size_t take = std::min<uint64_t>(size, exported->size() - offset);
     sink->reset();
-    return sink->write(exported.data() + offset, take);
+    return sink->write(exported->data() + offset, take);
   }
   HttpRequest req;
   req.url = files_url(item.effective_id()) + "?alt=media&" + kAllDrives;
@@ -2376,6 +2382,8 @@ int GoogleDriveApi::create_folder_batch(const std::string &parent_id,
     req.method = HttpMethod::kPost;
     req.url = batch_url;
     req.add_header("Content-Type", "multipart/mixed; boundary=" + boundary);
+    req.accept_gzip = true;
+    req.batch_cost = static_cast<uint32_t>(end - off);
     req.body = std::move(body);
     HttpResponse resp;
     int r = execute(req, resp);
@@ -2489,7 +2497,7 @@ std::string GoogleDriveApi::acquire_generated_id() {
     }
   }
   HttpRequest req;
-  req.url = files_url() + "/generateIds?count=10&space=" +
+  req.url = files_url() + "/generateIds?count=1000&space=" +
             std::string(cfg_.use_app_data_folder ? "appDataFolder" : "drive");
   req.accept_gzip = true;
   HttpResponse resp;
@@ -3142,6 +3150,8 @@ int GoogleDriveApi::remove_batch(const std::vector<DriveItem> &items) {
     req.method = HttpMethod::kPost;
     req.url = batch_url;
     req.add_header("Content-Type", "multipart/mixed; boundary=" + boundary);
+    req.accept_gzip = true;
+    req.batch_cost = static_cast<uint32_t>(end - off);
     req.body = std::move(body);
 
     HttpResponse resp;
@@ -3361,6 +3371,8 @@ int GoogleDriveApi::set_mtime_batch(
     req.method = HttpMethod::kPost;
     req.url = batch_url;
     req.add_header("Content-Type", "multipart/mixed; boundary=" + boundary);
+    req.accept_gzip = true;
+    req.batch_cost = static_cast<uint32_t>(end - off);
     req.body = std::move(body);
     HttpResponse resp;
     int r = execute(req, resp);
@@ -3455,6 +3467,8 @@ int GoogleDriveApi::get_permissions_batch(const std::vector<DriveItem> &items,
     req.method = HttpMethod::kPost;
     req.url = batch_url;
     req.add_header("Content-Type", "multipart/mixed; boundary=" + boundary);
+    req.accept_gzip = true;
+    req.batch_cost = static_cast<uint32_t>(end - off);
     req.body = std::move(body);
     HttpResponse resp;
     int r = execute(req, resp);
@@ -3836,6 +3850,17 @@ int GoogleDriveApi::untrash_item(const std::string &item_id, DriveItem *out) {
 int GoogleDriveApi::list_orphans(std::vector<DriveItem> *out) {
   if (!out) return -EINVAL;
   out->clear();
+  const uint64_t now = gd_steady_now_us();
+  {
+    std::lock_guard<std::mutex> lk(provider_shared_->gd_mu);
+    if (provider_shared_->gd_orphans_expire_us > now) {
+      *out = provider_shared_->gd_orphans_cache;
+      return 0;
+    }
+  }
+  static constexpr const char kOrphanFields[] =
+      "nextPageToken,files(id,name,mimeType,size,modifiedTime,version,"
+      "md5Checksum,parents,resourceKey,capabilities(canEdit))";
   std::string page_token;
   const std::string q = cfg_.team_drive_id.empty()
                             ? "'me' in owners and trashed = false"
@@ -3843,7 +3868,7 @@ int GoogleDriveApi::list_orphans(std::vector<DriveItem> *out) {
   for (int page = 0; page < 100; page++) {
     HttpRequest req;
     req.url = files_url() + "?q=" + url_encode(q) + "&fields=" +
-              url_encode(std::string("nextPageToken,files(") + fields_ + ")") +
+              url_encode(kOrphanFields) +
               "&pageSize=" + std::to_string(default_page_size()) +
               list_drive_params();
     if (!page_token.empty()) {
@@ -3866,6 +3891,11 @@ int GoogleDriveApi::list_orphans(std::vector<DriveItem> *out) {
     }
     page_token = json_str(doc["nextPageToken"]);
     if (page_token.empty()) break;
+  }
+  {
+    std::lock_guard<std::mutex> lk(provider_shared_->gd_mu);
+    provider_shared_->gd_orphans_cache = *out;
+    provider_shared_->gd_orphans_expire_us = gd_steady_now_us() + 30ULL * 1000 * 1000;
   }
   return 0;
 }
@@ -4032,6 +4062,110 @@ int GoogleDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
           : kFastListMaxItems;
 
   id_cache->put("/", root);
+
+  // Flat single-query fast_list (rclone ListR / plexdrive style) when
+  // fast_list_flat=true on a full Shared Drive or full My Drive mount.
+  const bool use_flat_list =
+      cfg_.fast_list_flat && cfg_.root_folder_id.empty() &&
+      !cfg_.shared_with_me && !cfg_.trashed_only && !cfg_.use_app_data_folder;
+  if (use_flat_list) {
+    std::string q = "trashed = false";
+    if (cfg_.auth_owner_only && cfg_.team_drive_id.empty()) {
+      q += " and (mimeType = 'application/vnd.google-apps.folder' or 'me' in owners)";
+    }
+    std::string page_token;
+    std::vector<DriveItem> all_items;
+    bool incomplete = false;
+    bool exceeded_cap = false;
+    do {
+      HttpRequest req;
+      req.url = files_url() + "?q=" + url_encode(q) + "&fields=" +
+                url_encode(std::string("nextPageToken,incompleteSearch,files(") +
+                           fields_ + ")") +
+                "&pageSize=" + std::to_string(default_page_size()) +
+                list_drive_params();
+      if (cfg_.team_drive_id.empty()) {
+        req.url += "&corpora=user";
+      }
+      if (!page_token.empty()) {
+        req.url += "&pageToken=" + url_encode(page_token);
+      }
+      req.accept_gzip = true;
+      HttpResponse resp;
+      int r = execute(req, resp);
+      if (r < 0) return r;
+      if (!resp.ok()) return error_from_response(req, resp);
+      auto doc = parse_json(resp.body);
+      if (!doc) return -EPROTO;
+      if (json_bool(doc["incompleteSearch"], false)) incomplete = true;
+      auto files = doc["files"];
+      for (size_t i = 0; files && i < files.num_children(); i++) {
+        DriveItem item;
+        if (parse_item(files[i], &item)) {
+          all_items.push_back(std::move(item));
+        }
+      }
+      if (all_items.size() >= max_items) {
+        exceeded_cap = true;
+        break;
+      }
+      page_token = json_str(doc["nextPageToken"]);
+    } while (!page_token.empty());
+
+    hydrate_shortcuts_batch(&all_items);
+    std::unordered_map<std::string, std::vector<DriveItem>> by_parent;
+    for (auto &it : all_items) {
+      if (!it.all_parents.empty()) {
+        for (const auto &pid : it.all_parents) {
+          DriveItem copy = it;
+          copy.parent_id = pid;
+          by_parent[pid].push_back(std::move(copy));
+        }
+      } else if (!it.parent_id.empty()) {
+        by_parent[it.parent_id].push_back(std::move(it));
+      }
+    }
+
+    std::queue<std::pair<std::string, std::string>> fq;
+    std::unordered_set<std::string> fvis;
+    fq.push({root.id, "/"});
+    fvis.insert(root.id);
+    size_t fdirs = 0;
+    size_t fitems = 0;
+    while (!fq.empty() && fdirs < max_dirs) {
+      auto [dir_id, dir_path] = std::move(fq.front());
+      fq.pop();
+      auto pit = by_parent.find(dir_id);
+      std::vector<DriveItem> children;
+      if (pit != by_parent.end()) {
+        children = std::move(pit->second);
+      }
+      disambiguate_duplicate_names(children);
+      if (!incomplete && !exceeded_cap) {
+        id_cache->sync_dir_children(dir_path, children);
+      } else {
+        for (const auto &ch : children) {
+          if (is_valid_posix_name(ch.name)) {
+            id_cache->put(join_path(dir_path, ch.name), ch);
+          }
+        }
+      }
+      fdirs++;
+      fitems += children.size();
+      for (const auto &ch : children) {
+        if (ch.is_dir && ch.shortcut_target_id.empty() &&
+            fvis.insert(ch.id).second) {
+          fq.push({ch.id, join_path(dir_path, ch.name)});
+        }
+      }
+    }
+    if (change_token_out && !captured_token.empty()) {
+      *change_token_out = std::move(captured_token);
+    }
+    LOG_INFO("gdrive flat fast_list hydrated ` dirs, ` entries", fdirs, fitems);
+    return 0;
+  }
+
   std::queue<std::pair<std::string, std::string>> q;
   std::unordered_set<std::string> visited;
   visited.insert(root.id);
@@ -4239,9 +4373,43 @@ int GoogleDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
         }
       }
 
+      // Wave-level shortcut batch hydration: aggregate shortcuts across all
+      // directories in this batch so even 1-shortcut directories coalesce into
+      // a single /batch/drive/v3 call instead of serial per-shortcut GETs.
+      std::vector<DriveItem> wave_shortcuts;
+      for (size_t i = 0; i < bw.dirs.size(); i++) {
+        for (const auto &ch : bw.grouped[i]) {
+          if (!ch.shortcut_target_id.empty()) {
+            wave_shortcuts.push_back(ch);
+          }
+        }
+      }
+      if (!wave_shortcuts.empty()) {
+        std::unordered_map<std::string, DriveItem> hydrated_by_id;
+        hydrate_shortcuts_batch(&wave_shortcuts);
+        for (auto &sc : wave_shortcuts) {
+          hydrated_by_id[sc.id] = std::move(sc);
+        }
+        for (size_t i = 0; i < bw.dirs.size(); i++) {
+          auto &children = bw.grouped[i];
+          std::vector<DriveItem> kept;
+          kept.reserve(children.size());
+          for (auto &ch : children) {
+            if (ch.shortcut_target_id.empty()) {
+              kept.push_back(std::move(ch));
+            } else {
+              auto hit = hydrated_by_id.find(ch.id);
+              if (hit != hydrated_by_id.end()) {
+                kept.push_back(hit->second);
+              }
+            }
+          }
+          children = std::move(kept);
+        }
+      }
+
       for (size_t i = 0; i < bw.dirs.size(); i++) {
         auto &children = bw.grouped[i];
-        hydrate_shortcuts_batch(&children);
         disambiguate_duplicate_names(children);
         if (!bw.incomplete) {
           id_cache->sync_dir_children(bw.dirs[i].second, children);

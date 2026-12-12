@@ -1464,7 +1464,59 @@ int discover_all_onedrive_targets(IHttpTransport *transport,
     } else if (!sites.empty()) {
       constexpr size_t kMaxSitesToExpand = 20;
       size_t limit = std::min(sites.size(), kMaxSitesToExpand);
+      std::vector<bool> site_done(limit, false);
+      // Batch up to 20 /sites/{id}/drives queries into a single POST /$batch
+      // RTT instead of 20 serial requests; fall back per-site on any failure.
+      if (limit >= 2) {
+        std::string base = strip_trailing_slashes(std::string(api_base_url));
+        std::string batch_body = "{\"requests\":[";
+        for (size_t i = 0; i < limit; i++) {
+          if (i > 0) batch_body += ',';
+          batch_body += "{\"id\":\"" + std::to_string(i) +
+                        "\",\"method\":\"GET\",\"url\":\"/sites/" +
+                        url_encode(sites[i].site_id) +
+                        "/drives?$select=id,name,driveType,webUrl,owner\"}";
+        }
+        batch_body += "]}";
+        HttpRequest breq;
+        breq.method = HttpMethod::kPost;
+        breq.url = base + "/$batch";
+        breq.authenticated = false;
+        breq.accept_gzip = true;
+        breq.add_header("Authorization", "Bearer " + std::string(access_token));
+        breq.add_header("Content-Type", "application/json");
+        breq.add_header("Accept", "application/json");
+        breq.body = std::move(batch_body);
+        HttpResponse bresp;
+        if (transport->send(breq, bresp) == 0 && bresp.ok()) {
+          auto bdoc = parse_json(bresp.body);
+          auto resps = bdoc ? bdoc["responses"] : JsonNode();
+          for (size_t k = 0; resps && k < resps.num_children(); k++) {
+            std::string sid = json_str(resps[k]["id"]);
+            if (sid.empty()) continue;
+            char *endp = nullptr;
+            unsigned long idx = std::strtoul(sid.c_str(), &endp, 10);
+            if (!endp || *endp != '\0' || idx >= limit) continue;
+            int st = static_cast<int>(json_int(resps[k]["status"], 0));
+            if (st >= 200 && st < 300) {
+              site_done[idx] = true;
+              auto vals = resps[k]["body"]["value"];
+              for (size_t v = 0; vals && v < vals.num_children(); v++) {
+                DiscoveredOneDrive d;
+                if (parse_discovered_drive(vals[v], &d)) {
+                  d.site_id = sites[idx].site_id;
+                  d.site_name = sites[idx].display_name.empty()
+                                    ? sites[idx].name
+                                    : sites[idx].display_name;
+                  merge_drive(std::move(d));
+                }
+              }
+            }
+          }
+        }
+      }
       for (size_t i = 0; i < limit; i++) {
+        if (site_done[i]) continue;
         std::vector<DiscoveredOneDrive> sdrives;
         std::string sderr;
         if (discover_sharepoint_site_drives(transport, api_base_url,

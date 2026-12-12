@@ -18,11 +18,13 @@
 
 #include <errno.h>
 #include <openssl/evp.h>
+#include <photon/thread/thread.h>
 #include <strings.h>
 #include <zlib.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <random>
 
 #include "common/logger.h"
@@ -159,11 +161,21 @@ void TpsPacer::notify_throttle(uint64_t cooldown_us) {
   if (cooldown_us == 0) return;
   constexpr uint64_t kMaxCooldownUs = 120ULL * 1000 * 1000;
   if (cooldown_us > kMaxCooldownUs) cooldown_us = kMaxCooldownUs;
-  uint64_t target = pacer_now_us() + cooldown_us;
+  uint64_t now = pacer_now_us();
+  uint64_t target = now + cooldown_us;
   uint64_t cur = cooldown_until_us_.load(std::memory_order_relaxed);
   while (target > cur &&
          !cooldown_until_us_.compare_exchange_weak(
              cur, target, std::memory_order_release,
+             std::memory_order_relaxed)) {
+  }
+  // Brief AIMD ramp-up window after cooldown expiry so concurrent callers
+  // stagger smoothly instead of triggering a thundering-herd 31034/429 wave.
+  uint64_t ramp_target = target + std::min<uint64_t>(cooldown_us, 1500ULL * 1000);
+  uint64_t cur_ramp = cooldown_ramp_until_us_.load(std::memory_order_relaxed);
+  while (ramp_target > cur_ramp &&
+         !cooldown_ramp_until_us_.compare_exchange_weak(
+             cur_ramp, ramp_target, std::memory_order_release,
              std::memory_order_relaxed)) {
   }
   cooldown_events_.fetch_add(1, std::memory_order_relaxed);
@@ -171,7 +183,9 @@ void TpsPacer::notify_throttle(uint64_t cooldown_us) {
                        1);
 }
 
-bool TpsPacer::acquire(const CancelTokenPtr &cancel, bool is_background) {
+bool TpsPacer::acquire(const CancelTokenPtr &cancel, bool is_background,
+                       uint32_t cost) {
+  const double req_cost = static_cast<double>(std::max<uint32_t>(1, cost));
   struct FgGuard {
     std::atomic<uint32_t> *cnt;
     bool active;
@@ -182,13 +196,27 @@ bool TpsPacer::acquire(const CancelTokenPtr &cancel, bool is_background) {
   if (!is_background) {
     fg_waiters_.fetch_add(1, std::memory_order_acquire);
   }
+  bool waited_for_cooldown = false;
   while (true) {
     if (cancel && cancel->is_cancelled()) return false;
     uint64_t now = pacer_now_us();
     uint64_t cd = cooldown_until_us_.load(std::memory_order_acquire);
     if (now < cd) {
+      waited_for_cooldown = true;
       if (!sleep_us_cancelable(cd - now, cancel)) return false;
       continue;
+    }
+    if (waited_for_cooldown) {
+      waited_for_cooldown = false;
+      uint64_t ramp = cooldown_ramp_until_us_.load(std::memory_order_acquire);
+      if (now < ramp) {
+        // Stagger waking coroutines across 25..200 ms to avoid burst storms.
+        uint32_t slot = stagger_seq_.fetch_add(1, std::memory_order_relaxed) % 8;
+        if (slot > 0) {
+          uint64_t stagger_us = static_cast<uint64_t>(slot) * 25000ULL;
+          if (!sleep_us_cancelable(stagger_us, cancel)) return false;
+        }
+      }
     }
     if (rate_per_sec_ == 0) return true;
     if (is_background && fg_waiters_.load(std::memory_order_acquire) > 0) {
@@ -209,9 +237,12 @@ bool TpsPacer::acquire(const CancelTokenPtr &cancel, bool is_background) {
             tokens_ + elapsed_sec * static_cast<double>(rate_per_sec_));
         last_us_ = now;
       }
-      const double min_needed = (is_background && burst_ >= 2) ? 2.0 : 1.0;
+      const double eff_cost =
+          std::min(req_cost, static_cast<double>(burst_));
+      const double min_needed =
+          (is_background && burst_ >= 2) ? std::max(eff_cost, 2.0) : eff_cost;
       if (tokens_ >= min_needed) {
-        tokens_ -= 1.0;
+        tokens_ -= eff_cost;
         return true;
       }
       double need = min_needed - tokens_;
@@ -233,7 +264,7 @@ bool HttpConcurrencyLimiter::acquire(const std::string &host,
   while (true) {
     if (cancel && cancel->is_cancelled()) return false;
     {
-      std::lock_guard<std::mutex> lk(mu_);
+      std::unique_lock<std::mutex> lk(mu_);
       const uint64_t host_cur = cur_per_host_[host];
       if ((max_global_ == 0 || cur_global_ < max_global_) &&
           (max_per_host_ == 0 || host_cur < max_per_host_)) {
@@ -247,22 +278,29 @@ bool HttpConcurrencyLimiter::acquire(const std::string &host,
         if (guard_out) *guard_out = Guard(this, host);
         return true;
       }
+      if (photon::CURRENT == nullptr) {
+        cv_.wait_for(lk, std::chrono::milliseconds(5));
+        continue;
+      }
     }
-    if (!sleep_us_cancelable(2000, cancel)) return false;
+    if (!sleep_us_cancelable(1000, cancel)) return false;
   }
 }
 
 void HttpConcurrencyLimiter::release(const std::string &host) {
-  std::lock_guard<std::mutex> lk(mu_);
-  if (cur_global_ > 0) cur_global_--;
-  auto it = cur_per_host_.find(host);
-  if (it != cur_per_host_.end()) {
-    if (it->second <= 1) {
-      cur_per_host_.erase(it);
-    } else {
-      it->second--;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (cur_global_ > 0) cur_global_--;
+    auto it = cur_per_host_.find(host);
+    if (it != cur_per_host_.end()) {
+      if (it->second <= 1) {
+        cur_per_host_.erase(it);
+      } else {
+        it->second--;
+      }
     }
   }
+  cv_.notify_all();
 }
 
 int ICloudDriveApi::set_mtime_batch(
@@ -404,9 +442,53 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
                 tokens_->service_account_pool_size() - 1,
                 static_cast<size_t>(retry_.effective_max_attempts(true)))
           : 0;
+  auto upsert_header = [&](const char *name, std::string val) {
+    for (auto &h : req.headers) {
+      if (ascii_equals_ignore_case(h.name, name)) {
+        h.value = std::move(val);
+        return;
+      }
+    }
+    req.add_header(name, std::move(val));
+  };
+  auto generate_uuid_v4 = []() -> std::string {
+    thread_local std::mt19937_64 rng([]() {
+      std::random_device rd;
+      return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    }());
+    uint64_t a = rng();
+    uint64_t b = rng();
+    // RFC 4122 version 4, variant 1.
+    a = (a & 0xFFFFFFFFFFFF0FFFULL) | 0x0000000000004000ULL;
+    b = (b & 0x3FFFFFFFFFFFFFFFULL) | 0x8000000000000000ULL;
+    char buf[40];
+    std::snprintf(buf, sizeof(buf),
+                  "%08x-%04x-%04x-%04x-%012llx",
+                  static_cast<uint32_t>(a >> 32),
+                  static_cast<uint32_t>((a >> 16) & 0xFFFF),
+                  static_cast<uint32_t>(a & 0xFFFF),
+                  static_cast<uint32_t>((b >> 48) & 0xFFFF),
+                  static_cast<unsigned long long>(b & 0xFFFFFFFFFFFFULL));
+    return std::string(buf);
+  };
+  if (provider() == Provider::kOneDrive && req.authenticated) {
+    bool has_cid = false;
+    for (const auto &h : req.headers) {
+      if (ascii_equals_ignore_case(h.name, "client-request-id")) {
+        has_cid = true;
+        break;
+      }
+    }
+    if (!has_cid) {
+      req.add_header("client-request-id", generate_uuid_v4());
+    }
+  }
   for (int attempt = 1;; attempt++) {
     if (req.cancel_token && req.cancel_token->is_cancelled()) {
       return -ECANCELED;
+    }
+    if (provider() == Provider::kOneDrive && attempt > 1) {
+      upsert_header("Retry-Attempt", std::to_string(attempt - 1));
     }
     uint64_t generation = 0;
     if (req.authenticated) {
@@ -416,7 +498,8 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       apply_auth(req, token);
     }
 
-    if (pacer_ && !pacer_->acquire(req.cancel_token, req.is_background)) {
+    if (pacer_ &&
+        !pacer_->acquire(req.cancel_token, req.is_background, req.batch_cost)) {
       return -ECANCELED;
     }
     if (bw_limiter_) {

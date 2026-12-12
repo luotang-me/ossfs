@@ -141,11 +141,22 @@ struct CloudDriveShared {
   std::mutex pending_sync_mu;
   std::unordered_map<std::string, std::vector<DriveItem>> pending_sync_pages;
 
+  // Pending control-plane invalidation paths (SIGHUP, cd-forget, cd-refresh)
+  // drained by OssFs::run_health_check() to flush inode & FUSE kernel caches.
+  std::mutex pending_inval_mu;
+  std::vector<std::string> pending_inval_paths;
+  bool pending_inval_all = false;
+  uint64_t metrics_provider_id = 0;
+
   // Per-path in-flight direct read ranges for non-read_cache read_wait_ms
   // out-of-order sequential coordination (never held across network I/O).
   std::mutex inflight_read_mu;
+  std::condition_variable inflight_reads_cv;
   std::unordered_map<std::string, std::vector<std::pair<uint64_t, uint64_t>>>
       inflight_reads;
+
+  void record_pending_invalidation(const std::string &path);
+  bool drain_pending_invalidations(std::vector<std::string> *paths);
 };
 
 // Loads config from config_path (merging proxy/timeout/user_agent overrides
@@ -380,6 +391,11 @@ class CloudDriveStore : public IObjStore {
   int get_xattr(std::string_view path, const char *name, char *value,
                 size_t size) override;
   int list_xattr(std::string_view path, char *list, size_t size) override;
+  int remove_xattr(std::string_view path, const char *name) override;
+
+  bool drain_pending_invalidations(std::vector<std::string> *paths) override;
+  int refresh_dir_recursive(std::string_view path,
+                            size_t max_dirs = 256) override;
 
  private:
   std::string canonicalize_path(std::string_view path,

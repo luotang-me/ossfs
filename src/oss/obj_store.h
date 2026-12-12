@@ -508,6 +508,24 @@ class IObjStore {
   virtual int remove_xattr(std::string_view path, const char *name) {
     return -ENOSYS;
   };
+
+  // Drains pending cache-invalidation paths generated asynchronously by
+  // control-plane actions (SIGHUP, cd-forget, cd-refresh) so OssFs can
+  // invalidate its inode & FUSE kernel caches. Returns true if any paths were
+  // drained.
+  virtual bool drain_pending_invalidations(std::vector<std::string> *paths) {
+    (void)paths;
+    return false;
+  }
+
+  // Recursively warms up cached directory listings under path (bounded by
+  // max_dirs). Default: -ENOSYS.
+  virtual int refresh_dir_recursive(std::string_view path,
+                                    size_t max_dirs = 256) {
+    (void)path;
+    (void)max_dirs;
+    return -ENOSYS;
+  }
 };
 
 IObjStore *new_obj_store(const char *key, const char *key_secret,

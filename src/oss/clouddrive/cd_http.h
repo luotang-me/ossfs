@@ -220,6 +220,9 @@ struct HttpRequest {
   // Priority hint: background prefetch/read-ahead/sync yields to foreground
   // FUSE operations in TpsPacer when paced.
   bool is_background = false;
+  // Number of TpsPacer quota tokens consumed by this request (>1 for Google
+  // Drive /batch/drive/v3 requests whose sub-requests count individually).
+  uint32_t batch_cost = 1;
 
   // Successful (2xx) bodies are streamed here when set; otherwise they are
   // buffered in HttpResponse::body.
@@ -286,6 +289,10 @@ struct PhotonTransportOptions {
   // so healthy long transfers are not killed by a fixed 60s wall-clock ceiling.
   uint64_t low_speed_limit_bps = 1024;
   uint64_t low_speed_time_sec = 60;
+  // Optional GCSFuse-style dynamic read-stall timeout in seconds for bulk GET
+  // streams (0 = disabled; when > 0, aborts stalled downloads with -ETIMEDOUT
+  // so CloudApiBase retries on a fresh connection).
+  uint64_t read_stall_timeout_sec = 0;
   uint64_t connection_idle_expiration_us = 0;
   std::string user_agent;
   std::string proxy;

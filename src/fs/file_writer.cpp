@@ -20,10 +20,12 @@
 #include <photon/common/checksum/crc64ecma.h>
 #include <photon/common/iovector.h>
 #include <photon/common/utility.h>
+#include <photon/thread/thread11.h>
 #include <stdlib.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <vector>
 
 #include "common/crc64_combine.h"
@@ -2122,7 +2124,6 @@ int OssRandomWriter::truncate(uint64_t new_size) {
   return 0;
 }
 
-// TODO: spawn N concurrent photon threads (one per chunk).
 int OssRandomWriter::fetch_chunks(const std::vector<uint64_t> &cids) {
   if (cids.empty()) return 0;
 
@@ -2130,14 +2131,12 @@ int OssRandomWriter::fetch_chunks(const std::vector<uint64_t> &cids) {
   int64_t old_bytes = inode_->rw_ctx->staging_disk_bytes;
   DEFER(fs_->staging_disk_usage_update(old_bytes, refresh_staging_bytes()));
 
-  for (uint64_t cid : cids) {
+  auto fetch_one = [&](uint64_t cid) -> int {
     uint64_t chunk_begin = cid * chunk_size;
     RELEASE_ASSERT(chunk_begin < inode_->rw_ctx->remote_size);
     uint64_t want =
         std::min(chunk_size, inode_->rw_ctx->remote_size - chunk_begin);
 
-    // TODO: maybe reserve cids.size() * chunk_size before the loop (maybe
-    // over reserve some space for the last chunk smaller than chunk_size)?
     int space_r = reserve_randwrite_disk_budget(want);
     if (space_r < 0) return space_r;
     DEFER(release_randwrite_disk_budget(want));
@@ -2155,11 +2154,40 @@ int OssRandomWriter::fetch_chunks(const std::vector<uint64_t> &cids) {
       // clang-format on
       return static_cast<int>(r);
     }
+    return 0;
+  };
 
-    // Marked dirty in pwrite's phase E only after the write succeeds.
+  if (cids.size() == 1 || photon::CURRENT == nullptr) {
+    for (uint64_t cid : cids) {
+      int r = fetch_one(cid);
+      if (r < 0) return r;
+    }
+    return 0;
   }
 
-  return 0;
+  constexpr size_t kMaxFetchConcurrency = 4;
+  std::atomic<size_t> next_idx{0};
+  std::atomic<int> first_err{0};
+  const size_t workers = std::min(kMaxFetchConcurrency, cids.size());
+  std::vector<photon::join_handle *> jhs;
+  jhs.reserve(workers);
+  for (size_t w = 0; w < workers; w++) {
+    jhs.push_back(photon::thread_enable_join(photon::thread_create11([&]() {
+      while (first_err.load(std::memory_order_acquire) == 0) {
+        size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= cids.size()) break;
+        int r = fetch_one(cids[idx]);
+        if (r < 0) {
+          int expected = 0;
+          first_err.compare_exchange_strong(expected, r,
+                                            std::memory_order_acq_rel);
+          break;
+        }
+      }
+    })));
+  }
+  for (auto *jh : jhs) photon::thread_join(jh);
+  return first_err.load(std::memory_order_acquire);
 }
 
 // TODO: mark downloaded clean chunks as loaded to avoid re-fetching.

@@ -21,6 +21,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -48,7 +49,8 @@ class IdPathCache {
 
   IdPathCache(uint64_t dir_ttl_us, uint64_t file_ttl_us,
               size_t max_entries = 1 << 20, bool retain_expired = false,
-              bool case_insensitive = false);
+              bool case_insensitive = false, uint64_t negative_ttl_us = 0,
+              bool block_norm_dupes = false);
 
   LookupStatus lookup(const std::string &path, DriveItem *out);
   bool get(const std::string &path, DriveItem *out);
@@ -178,8 +180,9 @@ class IdPathCache {
   const size_t max_entries_;
   const bool retain_expired_;
   const bool case_insensitive_;
+  const bool block_norm_dupes_;
 
-  std::mutex mu_;
+  std::shared_mutex mu_;
   std::map<std::string, Entry> map_;
   // Reverse index: immutable remote item ID -> cached normalized path.
   std::unordered_map<std::string, std::string> id_to_path_;
@@ -187,8 +190,9 @@ class IdPathCache {
   std::unordered_map<std::string, std::unordered_set<std::string>>
       shortcut_target_to_paths_;
   // Directories whose full direct-child set is cached in map_ until the stored
-  // steady_clock deadline (bounded by file_ttl_us_).
-  std::unordered_map<std::string, uint64_t> complete_dirs_;
+  // steady_clock deadline (bounded by file_ttl_us_). Transparent std::less<>
+  // allows zero-allocation std::string_view lookups on hot paths.
+  std::map<std::string, uint64_t, std::less<>> complete_dirs_;
   std::atomic<uint64_t> mutation_version_{0};
 };
 

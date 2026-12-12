@@ -576,6 +576,13 @@ static int init_fs_options(OssFileSystem::OssFsOptions *fs_options) {
     fs_options->storage_backend =
         OssFileSystem::IObjStore::StorageBackend::kCloudDrive;
     fs_options->enable_appendable_object = false;
+    if (gflags::GetCommandLineFlagInfoOrDie("kernel_readdir_cache_timeout")
+            .is_default) {
+      int64_t entry_timeout = FLAGS_fuse_entry_timeout == -1
+                                  ? FLAGS_attr_timeout
+                                  : FLAGS_fuse_entry_timeout;
+      fs_options->kernel_readdir_cache_timeout = entry_timeout;
+    }
     if (adjust_fs_options_with_mem_limit(fs_options) < 0) return -EINVAL;
   } else if (OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint)) {
     // HDFS-specific fs_options defaults
@@ -618,11 +625,22 @@ static void parse_fuse_options() {
                                ? FLAGS_attr_timeout
                                : FLAGS_fuse_entry_timeout;
   fuse_opt.negative_timeout = FLAGS_negative_timeout;
+  fuse_opt.direct_io = FLAGS_direct_io;
+  fuse_opt.writeback_cache = FLAGS_writeback_cache;
   fuse_opt.readdirplus =
       FLAGS_readdirplus ? ReaddirplusMode::kOn : ReaddirplusMode::kOff;
   if (FLAGS_attr_timeout == 0 && fuse_opt.attr_timeout == 0 &&
       fuse_opt.entry_timeout == 0) {
     fuse_opt.readdirplus = ReaddirplusMode::kOff;
+  }
+
+  if (!FLAGS_cloud_drive_config.empty()) {
+    if (fuse_opt.readdirplus == ReaddirplusMode::kOn) {
+      fuse_opt.readdirplus = ReaddirplusMode::kAuto;
+    }
+    if (gflags::GetCommandLineFlagInfoOrDie("negative_timeout").is_default) {
+      fuse_opt.negative_timeout = 30;
+    }
   }
 
   if (FLAGS_cloud_drive_config.empty() &&

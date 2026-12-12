@@ -1810,7 +1810,9 @@ int OssFs::listxattr(uint64_t nodeid, char *list, size_t size) {
 }
 
 int OssFs::removexattr(uint64_t nodeid, const char *name) {
-  if (!is_hdfs_mode() || !options_.enable_xattr) return -ENOTSUP;
+  if (!((is_hdfs_mode() && options_.enable_xattr) || is_cloud_drive_mode())) {
+    return -ENOTSUP;
+  }
 
   GET_INODE_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(nodeid);
   std::unique_lock<std::shared_mutex> l(ref.inode->inode_lock);
@@ -4089,6 +4091,7 @@ void OssFs::invalidate_cloud_drive_paths(
   }
 
   for (const auto &t : targets) {
+    bool inval_file_pages = false;
     auto ref = get_inode_ref(t.nodeid, InodeRefPathType::kPathTypeNone);
     if (ref.inode) {
       {
@@ -4098,15 +4101,26 @@ void OssFs::invalidate_cloud_drive_paths(
           static_cast<DirInode *>(ref.inode)->kernel_readdir_cache_time = {};
         } else if (ref.inode->is_file()) {
           auto *fi = static_cast<FileInode *>(ref.inode);
-          if (!fi->is_dirty) fi->invalidate_data_cache = true;
+          if (!fi->is_dirty) {
+            fi->invalidate_data_cache = true;
+            inval_file_pages = true;
+          }
         }
       }
       return_inode_ref(ref);
     }
-    if (fuse_se_ != nullptr && t.nodeid != kMountPointNodeId &&
-        t.parent_nodeid != 0 && !t.name.empty()) {
-      reverse_invalidate_kernel_entry(
-          DentryView{t.parent_nodeid, t.nodeid, t.name});
+    if (fuse_se_ != nullptr && t.nodeid != kMountPointNodeId) {
+      if (inval_file_pages) {
+        int ir = fuse_lowlevel_notify_inval_inode(fuse_se_, t.nodeid, 0, 0);
+        if (ir != 0 && ir != -ENOENT) {
+          LOG_DEBUG("fuse_lowlevel_notify_inval_inode(`) returned `", t.nodeid,
+                    ir);
+        }
+      }
+      if (t.parent_nodeid != 0 && !t.name.empty()) {
+        reverse_invalidate_kernel_entry(
+            DentryView{t.parent_nodeid, t.nodeid, t.name});
+      }
     }
   }
 }
@@ -4154,6 +4168,12 @@ void OssFs::run_health_check() {
       PERFORM_BACKGROUND_OBJ_REQUEST(this, recover_pending_uploads);
     }
     if (is_cloud_drive_mode()) {
+      std::vector<std::string> pending_inval;
+      if (PERFORM_BACKGROUND_OBJ_REQUEST(this, drain_pending_invalidations,
+                                         &pending_inval) &&
+          !pending_inval.empty()) {
+        invalidate_cloud_drive_paths(pending_inval);
+      }
       std::vector<std::string> changed_paths;
       int sr = PERFORM_BACKGROUND_OBJ_REQUEST(this, sync_remote_changes,
                                               &changed_paths, false);
@@ -4246,6 +4266,12 @@ void OssFs::register_creds_refresh_handler() {
 
 int OssFs::warmup_internal(std::string_view warm_path) {
   LOG_INFO("Warming up `", warm_path);
+  if (is_cloud_drive_mode()) {
+    std::string p = warm_path.empty() ? std::string("/") : std::string(warm_path);
+    int r = PERFORM_BACKGROUND_OBJ_REQUEST(this, refresh_dir_recursive, p, 256);
+    LOG_INFO("CloudDrive warmup of ` finished: r=`", p, r);
+    return r;
+  }
   AUTO_USLEEP(3000000);  // 3s for test.
   LOG_INFO("Warmup finished.");
   return 0;

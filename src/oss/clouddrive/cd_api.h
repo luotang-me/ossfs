@@ -17,6 +17,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <map>
@@ -103,11 +104,12 @@ class TpsPacer {
  public:
   explicit TpsPacer(uint64_t rate_per_sec, uint64_t burst = 0);
 
-  // Acquires a pacing token. When is_background is true, yields to waiting
-  // foreground operations so read-ahead/sync never starves foreground FUSE I/O.
-  // Returns false if cancelled before acquiring.
+  // Acquires `cost` pacing tokens (default 1; >1 for batch RPCs whose inner
+  // sub-requests count against provider QPS). When is_background is true,
+  // yields to waiting foreground operations so read-ahead/sync never starves
+  // foreground FUSE I/O. Returns false if cancelled before acquiring.
   bool acquire(const CancelTokenPtr &cancel = nullptr,
-               bool is_background = false);
+               bool is_background = false, uint32_t cost = 1);
   // Broadcasts a process-wide throttle cooldown (e.g. HTTP 429/503/509 or
   // Retry-After) across all vCPUs/coroutines even when rate_per_sec == 0.
   void notify_throttle(uint64_t cooldown_us);
@@ -129,8 +131,10 @@ class TpsPacer {
   double tokens_ = 0.0;
   uint64_t last_us_ = 0;
   std::atomic<uint64_t> cooldown_until_us_{0};
+  std::atomic<uint64_t> cooldown_ramp_until_us_{0};
   std::atomic<uint64_t> cooldown_events_{0};
   std::atomic<uint32_t> fg_waiters_{0};
+  std::atomic<uint32_t> stagger_seq_{0};
 };
 
 // Process-wide global + per-host in-flight HTTP concurrency limiter.
@@ -190,6 +194,7 @@ class HttpConcurrencyLimiter {
   const uint64_t max_global_;
   const uint64_t max_per_host_;
   std::mutex mu_;
+  std::condition_variable cv_;
   uint64_t cur_global_ = 0;
   std::unordered_map<std::string, uint64_t> cur_per_host_;
   std::atomic<uint64_t> peak_global_{0};
@@ -267,6 +272,8 @@ struct DriveMetadataPatch {
   bool writers_can_share = true;
   std::map<std::string, std::string> properties;
   std::map<std::string, std::string> app_properties;
+  std::vector<std::string> delete_properties;
+  std::vector<std::string> delete_app_properties;
 };
 
 // A single remote change event returned by provider delta / changes APIs
@@ -801,6 +808,7 @@ struct CloudProviderShared {
   std::atomic<size_t> od_root_prefix_utf16{0};
   std::string od_socketio_url;
   uint64_t od_socketio_expire_us = 0;
+  std::atomic<bool> od_socketio_managed_by_client{false};
 
   // Google Drive: shared resource_keys, TTL-bounded shortcut target probe
   // cache, and process-wide export_cache.
@@ -810,23 +818,35 @@ struct CloudProviderShared {
   };
   struct ExportCacheEntry {
     std::string version;
-    std::string bytes;
+    std::shared_ptr<const std::string> bytes;
     uint64_t expire_at_us = 0;
   };
   std::mutex gd_mu;
   std::unordered_map<std::string, std::string> gd_resource_keys;
   std::unordered_map<std::string, ShortcutProbe> gd_shortcut_ok;
   std::unordered_map<std::string, ExportCacheEntry> gd_export_cache;
-  bool gd_formats_loaded = false;
-  std::unordered_map<std::string, std::vector<std::string>> gd_export_formats;
-  std::unordered_map<std::string, std::vector<std::string>> gd_import_formats;
+  std::vector<DriveItem> gd_orphans_cache;
+  uint64_t gd_orphans_expire_us = 0;
   std::deque<std::string> gd_generated_ids;
 
-  // Baidu Netdisk: process-wide uinfo/VIP tier probe cache with retry TTL +
-  // passive full-file MD5 discovery cache from CDN response headers.
+  // Baidu Netdisk: process-wide uinfo/VIP tier probe cache with retry TTL,
+  // passive full-file MD5 discovery cache from CDN response headers, and
+  // multi-CDN node pool with EWMA throughput/error health scoring.
   struct DiscoveredMd5 {
     std::string version;
     std::string md5;
+    uint64_t last_seen_us = 0;
+  };
+  struct BaiduCdnPoolEntry {
+    std::string version;
+    std::vector<std::string> urls;
+    uint64_t expire_at_us = 0;
+  };
+  struct BaiduCdnHostHealth {
+    double ewma_bps = 0.0;
+    uint32_t consecutive_errors = 0;
+    uint64_t demote_until_us = 0;
+    uint64_t last_updated_us = 0;
   };
   std::mutex bd_mu;
   bool bd_vip_probing = false;
@@ -834,6 +854,8 @@ struct CloudProviderShared {
   uint64_t bd_detected_slice_size = 0;
   uint64_t bd_vip_expire_at_us = 0;
   std::unordered_map<std::string, DiscoveredMd5> bd_discovered_md5;
+  std::unordered_map<std::string, BaiduCdnPoolEntry> bd_cdn_pool;
+  std::unordered_map<std::string, BaiduCdnHostHealth> bd_cdn_host_health;
 };
 
 std::unique_ptr<ICloudDriveApi> new_google_drive_api(

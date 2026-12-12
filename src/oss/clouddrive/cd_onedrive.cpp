@@ -31,6 +31,7 @@
 //   accepts sequential chunks in multiples of 320 KiB.
 
 #include <errno.h>
+#include <photon/thread/thread11.h>
 
 #include <algorithm>
 #include <cctype>
@@ -52,8 +53,9 @@ namespace {
 
 constexpr const char kSelect[] =
     "id,name,size,folder,file,package,remoteItem,fileSystemInfo,malware,"
-    "publication,retentionLabel,shared,lastModifiedDateTime,createdDateTime,"
-    "eTag,cTag,parentReference,deleted,webUrl,content.downloadUrl";
+    "publication,retentionLabel,shared,specialFolder,bundle,"
+    "lastModifiedDateTime,createdDateTime,eTag,cTag,parentReference,deleted,"
+    "webUrl,content.downloadUrl";
 constexpr uint64_t kSimpleUploadLimit = 250ULL * 1024 * 1024;
 constexpr int kMaxChunkRecoveries = 8;
 constexpr int kMaxDownloadRedirects = 4;
@@ -304,27 +306,38 @@ class OneDriveApi : public CloudApiBase {
   }
   void on_response(const HttpRequest &req, const HttpResponse &resp) override {
     (void)req;
-    if (!pacer_ || !resp.ok()) return;
-    // SharePoint Online / Graph proactive throttling on 2xx responses via
-    // RateLimit-Limit / RateLimit-Remaining / RateLimit-Reset headers.
+    if (!pacer_) return;
+    // SharePoint Online / Graph proactive throttling on both 2xx AND non-2xx
+    // (429/503/509) responses via RateLimit-Limit / RateLimit-Remaining /
+    // RateLimit-Reset headers.
     uint64_t remaining = 0;
-    if (!parse_uint64_header(resp.header("RateLimit-Remaining"), &remaining)) {
+    uint64_t reset_sec = 0;
+    bool has_rem =
+        parse_uint64_header(resp.header("RateLimit-Remaining"), &remaining);
+    bool has_reset =
+        parse_uint64_header(resp.header("RateLimit-Reset"), &reset_sec);
+    if (!has_rem) {
+      if (!resp.ok() && has_reset && reset_sec > 0 &&
+          (resp.status == 429 || resp.status == 503 || resp.status == 509)) {
+        uint64_t cd_us =
+            std::clamp<uint64_t>(reset_sec * 1000000ULL, 250000ULL, 30000000ULL);
+        pacer_->notify_throttle(cd_us);
+      }
       return;
     }
     uint64_t limit = 0;
     parse_uint64_header(resp.header("RateLimit-Limit"), &limit);
-    uint64_t reset_sec = 0;
-    parse_uint64_header(resp.header("RateLimit-Reset"), &reset_sec);
     const bool near_exhausted =
-        (remaining <= 2) || (limit >= 20 && remaining * 20 <= limit);
+        !resp.ok() || (remaining <= 2) ||
+        (limit >= 20 && remaining * 20 <= limit);
     if (!near_exhausted) return;
     uint64_t cooldown_us = 250000;  // 250 ms gentle floor
     if (reset_sec > 0) {
       uint64_t spread_us = (reset_sec * 1000000ULL) / (remaining + 1);
       cooldown_us = std::clamp<uint64_t>(spread_us, 100000ULL, 5000000ULL);
     }
-    LOG_DEBUG("onedrive proactive throttle: RateLimit-Remaining=`/` reset=`s -> cooldown `ms",
-              remaining, limit, reset_sec, cooldown_us / 1000);
+    LOG_DEBUG("onedrive proactive throttle: status=` RateLimit-Remaining=`/` reset=`s -> cooldown `ms",
+              resp.status, remaining, limit, reset_sec, cooldown_us / 1000);
     pacer_->notify_throttle(cooldown_us);
   }
   int error_from_response(const HttpRequest &req,
@@ -564,6 +577,21 @@ bool OneDriveApi::parse_item(const JsonNode &n, DriveItem *out) {
 
   const bool is_onenote_pkg = static_cast<bool>(n["package"]);
   if (is_onenote_pkg && !cfg_.expose_onenote_files) return false;
+
+  // Filter OneDrive Personal Vault items (specialFolder.name == "vault" or
+  // bundle/vault) to avoid HTTP 400 invalidResourceId: ObjectHandle is Invalid
+  // during root listings and fast_list traversals.
+  if (cfg_.filter_personal_vault) {
+    if (n["specialFolder"] &&
+        ascii_equals_ignore_case(json_str(n["specialFolder"]["name"]), "vault")) {
+      return false;
+    }
+    if (n["bundle"] && n["specialFolder"] &&
+        !json_str(n["specialFolder"]["name"]).empty() &&
+        ascii_equals_ignore_case(json_str(n["specialFolder"]["name"]), "vault")) {
+      return false;
+    }
+  }
 
   auto parse_extra_facets = [&](const JsonNode &node, const JsonNode &outer) {
     // Prefer fileSystemInfo timestamps (preserves original client mtime/btime).
@@ -1179,7 +1207,8 @@ int OneDriveApi::list_children(const std::string &parent_id,
                              : (cfg_.api_base_url + "/users/" +
                                 url_encode(cfg_.user_id) +
                                 "/drive/sharedWithMe");
-      req.url = base + "?$select=" + select_param() + "&$top=" +
+      req.url = base + "?allowExternal=true&$select=" + select_param() +
+                "&$top=" +
                 std::to_string(page_size > 0 ? page_size : default_page_size());
     } else {
       req.url = item_url(parent_id) + "/children?$select=" + select_param() +
@@ -1199,7 +1228,47 @@ int OneDriveApi::list_children(const std::string &parent_id,
   HttpResponse resp;
   r = execute(req, resp);
   if (r < 0) return r;
-  if (!resp.ok()) return error_from_response(req, resp);
+  if (!resp.ok()) {
+    // Microsoft Search API fallback for tenants/accounts where legacy
+    // /me/drive/sharedWithMe is deprecated/disabled (404/410/501).
+    if (parent_id == kOneDriveSharedWithMeRootId && page_token->empty() &&
+        (resp.status == 404 || resp.status == 410 || resp.status == 501)) {
+      HttpRequest sreq;
+      sreq.method = HttpMethod::kPost;
+      sreq.url = cfg_.api_base_url + "/search/query";
+      sreq.add_header("Content-Type", "application/json");
+      sreq.accept_gzip = true;
+      int sz = std::clamp<int>(page_size > 0 ? page_size : default_page_size(),
+                               1, 500);
+      sreq.body =
+          "{\"requests\":[{\"entityTypes\":[\"driveItem\"],\"query\":{"
+          "\"queryString\":\"SharedWithUsersOWSUSER:* OR "
+          "ViewableByExternalUsers:true\"},\"from\":0,\"size\":" +
+          std::to_string(sz) + "}]}";
+      HttpResponse sresp;
+      int sr = execute(sreq, sresp);
+      if (sr == 0 && sresp.ok()) {
+        auto sdoc = parse_json(sresp.body);
+        auto sval = sdoc ? sdoc["value"] : JsonNode();
+        for (size_t i = 0; sval && i < sval.num_children(); i++) {
+          auto hc = sval[i]["hitsContainers"];
+          for (size_t j = 0; hc && j < hc.num_children(); j++) {
+            auto hits = hc[j]["hits"];
+            for (size_t k = 0; hits && k < hits.num_children(); k++) {
+              auto res = hits[k]["resource"];
+              DriveItem item;
+              if (res && parse_and_cache_item(res, &item)) {
+                out->push_back(std::move(item));
+              }
+            }
+          }
+        }
+        page_token->clear();
+        return 0;
+      }
+    }
+    return error_from_response(req, resp);
+  }
   auto doc = parse_json(resp.body);
   if (!doc) return -EPROTO;
   auto value = doc["value"];
@@ -1590,37 +1659,44 @@ int OneDriveApi::create_empty_file_fallback(const std::string &parent_id,
 }
 
 void OneDriveApi::prune_previous_version(const DriveItem &item) {
-  std::string url = item_url_for(item) + "/versions?$select=id";
-  bool skipped_current = false;
-  constexpr int kMaxPages = 10;
-  for (int page = 0; page < kMaxPages && !url.empty(); page++) {
-    if (!is_same_api_origin(url)) break;
-    HttpRequest list_req;
-    list_req.url = url;
-    HttpResponse list_resp;
-    if (execute(list_req, list_resp) != 0 || !list_resp.ok()) return;
-    auto doc = parse_json(list_resp.body);
-    auto val = doc ? doc["value"] : JsonNode();
-    if (!val) return;
-    for (size_t i = 0; i < val.num_children(); i++) {
-      std::string vid = json_str(val[i]["id"]);
-      if (vid.empty() || vid == "current") {
-        skipped_current = true;
-        continue;
-      }
-      // Microsoft Graph returns versions newest-first; skip the live current
-      // version (first entry on page 0) and delete all older versions.
-      if (!skipped_current) {
-        skipped_current = true;
-        continue;
-      }
-      HttpRequest del_req;
-      del_req.method = HttpMethod::kDelete;
-      del_req.url = item_url_for(item) + "/versions/" + url_encode(vid);
-      HttpResponse del_resp;
-      execute(del_req, del_resp);
+  // Consumer OneDrive Personal does not support DELETE /versions/{id}; skip to
+  // avoid wasting 1-2 RTTs on every overwrite.
+  {
+    std::lock_guard<std::mutex> lk(provider_shared_->od_mu);
+    if (ascii_equals_ignore_case(cfg_.drive_type, "personal") ||
+        ascii_equals_ignore_case(provider_shared_->od_drive_type, "personal")) {
+      return;
     }
-    url = json_str(doc["@odata.nextLink"]);
+  }
+  HttpRequest list_req;
+  list_req.url = item_url_for(item) + "/versions?$select=id&$top=5";
+  list_req.accept_gzip = true;
+  HttpResponse list_resp;
+  if (execute(list_req, list_resp) != 0 || !list_resp.ok()) return;
+  auto doc = parse_json(list_resp.body);
+  auto val = doc ? doc["value"] : JsonNode();
+  if (!val) return;
+  bool skipped_current = false;
+  for (size_t i = 0; i < val.num_children(); i++) {
+    std::string vid = json_str(val[i]["id"]);
+    if (vid.empty() || vid == "current") {
+      skipped_current = true;
+      continue;
+    }
+    // Microsoft Graph returns versions newest-first; skip the live current
+    // version and prune ONLY the immediately preceding version (matching rclone
+    // --onedrive-no-versions instead of issuing up to 500 serial DELETEs on
+    // SharePoint document libraries).
+    if (!skipped_current) {
+      skipped_current = true;
+      continue;
+    }
+    HttpRequest del_req;
+    del_req.method = HttpMethod::kDelete;
+    del_req.url = item_url_for(item) + "/versions/" + url_encode(vid);
+    HttpResponse del_resp;
+    execute(del_req, del_resp);
+    return;
   }
 }
 
@@ -3195,6 +3271,7 @@ int OneDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
   q.push({root.id, "/"});
   size_t dirs_loaded = 0;
   size_t entries_loaded = 0;
+  std::vector<std::pair<DriveItem, std::string>> remote_roots;
   while (!q.empty()) {
     auto [dir_id, dir_path] = std::move(q.front());
     q.pop();
@@ -3210,34 +3287,68 @@ int OneDriveApi::fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
         q.push({ch.id, join_path(dir_path, ch.name)});
       } else if (cfg_.expose_remote_items &&
                  entries_loaded < max_fast_items) {
-        // Hydrate remoteItem shared folders via BFS list_children since
-        // primary drive /delta does not enumerate cross-drive descendants.
-        std::queue<std::pair<DriveItem, std::string>> rq;
-        rq.push({ch, join_path(dir_path, ch.name)});
-        size_t remote_dirs = 0;
-        while (!rq.empty() && remote_dirs < 64 &&
-               entries_loaded < max_fast_items) {
-          auto [rdir, rpath] = std::move(rq.front());
-          rq.pop();
-          register_item_context(rdir);
-          std::vector<DriveItem> rchildren;
-          std::string rtok;
-          int lr = 0;
-          do {
-            lr = list_children(rdir.id, &rchildren, &rtok, default_page_size());
-          } while (lr == 0 && !rtok.empty() &&
-                   rchildren.size() + entries_loaded < max_fast_items);
-          if (lr < 0) continue;
-          id_cache->sync_dir_children(rpath, rchildren);
-          dirs_loaded++;
-          remote_dirs++;
-          entries_loaded += rchildren.size();
-          for (const auto &rc : rchildren) {
-            if (rc.is_dir) rq.push({rc, join_path(rpath, rc.name)});
-          }
-        }
+        remote_roots.emplace_back(ch, join_path(dir_path, ch.name));
       }
     }
+  }
+
+  // Hydrate cross-drive remoteItem shared folders via bounded parallel BFS
+  // (up to 4 concurrent Photon coroutines; sequential fallback off-Photon).
+  if (!remote_roots.empty() && entries_loaded < max_fast_items) {
+    std::atomic<size_t> next_root{0};
+    std::atomic<size_t> shared_entries{entries_loaded};
+    std::atomic<size_t> shared_dirs{dirs_loaded};
+    auto walk_remote_root = [&](const DriveItem &root_ch,
+                                const std::string &root_path) {
+      std::queue<std::pair<DriveItem, std::string>> rq;
+      rq.push({root_ch, root_path});
+      size_t remote_dirs = 0;
+      while (!rq.empty() && remote_dirs < 64 &&
+             shared_entries.load(std::memory_order_relaxed) < max_fast_items) {
+        auto [rdir, rpath] = std::move(rq.front());
+        rq.pop();
+        register_item_context(rdir);
+        std::vector<DriveItem> rchildren;
+        std::string rtok;
+        int lr = 0;
+        do {
+          lr = list_children(rdir.id, &rchildren, &rtok, default_page_size());
+        } while (lr == 0 && !rtok.empty() &&
+                 rchildren.size() +
+                         shared_entries.load(std::memory_order_relaxed) <
+                     max_fast_items);
+        if (lr < 0) continue;
+        id_cache->sync_dir_children(rpath, rchildren);
+        shared_dirs.fetch_add(1, std::memory_order_relaxed);
+        remote_dirs++;
+        shared_entries.fetch_add(rchildren.size(), std::memory_order_relaxed);
+        for (const auto &rc : rchildren) {
+          if (rc.is_dir) rq.push({rc, join_path(rpath, rc.name)});
+        }
+      }
+    };
+    if (remote_roots.size() == 1 || photon::CURRENT == nullptr) {
+      for (const auto &rr : remote_roots) {
+        walk_remote_root(rr.first, rr.second);
+      }
+    } else {
+      constexpr size_t kMaxRemoteWorkers = 4;
+      size_t nw = std::min(kMaxRemoteWorkers, remote_roots.size());
+      std::vector<photon::join_handle *> jhs;
+      jhs.reserve(nw);
+      for (size_t w = 0; w < nw; w++) {
+        jhs.push_back(photon::thread_enable_join(photon::thread_create11([&]() {
+          while (true) {
+            size_t idx = next_root.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= remote_roots.size()) break;
+            walk_remote_root(remote_roots[idx].first, remote_roots[idx].second);
+          }
+        })));
+      }
+      for (auto *jh : jhs) photon::thread_join(jh);
+    }
+    dirs_loaded = shared_dirs.load(std::memory_order_relaxed);
+    entries_loaded = shared_entries.load(std::memory_order_relaxed);
   }
   if (change_token_out && !delta_link.empty()) {
     *change_token_out = std::move(delta_link);
@@ -3286,6 +3397,12 @@ std::string OneDriveApi::ensure_socketio_subscription() {
                redact_url(notif_url));
     }
   } else {
+    if (r == 0 && (resp.status == 400 || resp.status == 404 ||
+                   resp.status == 405 || resp.status == 501)) {
+      // Tenant does not support Socket.IO push; cache negative result for 30m
+      // instead of re-probing every 60s.
+      ttl = kSocketIoSubTtlUs;
+    }
     LOG_DEBUG("onedrive /subscriptions/socketIo unavailable (r=`, HTTP `); using /delta polling",
               r, resp.status);
   }
@@ -3299,7 +3416,9 @@ int OneDriveApi::poll_changes(const std::string &token, ChangeFeedResult *out) {
   if (cfg_.shared_with_me || cfg_.region == "cn") return -ENOTSUP;
   int r = ensure_drive();
   if (r < 0) return r;
-  if (cfg_.use_socketio_changes) {
+  if (cfg_.use_socketio_changes &&
+      !provider_shared_->od_socketio_managed_by_client.load(
+          std::memory_order_acquire)) {
     (void)ensure_socketio_subscription();
   }
   out->next_token.clear();

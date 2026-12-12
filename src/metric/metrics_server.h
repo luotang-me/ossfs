@@ -18,10 +18,21 @@
 
 #include <photon/net/http/server.h>
 
+#include <cstdint>
+#include <functional>
 #include <string>
 
 namespace OssFileSystem {
 namespace Metric {
+
+// Registers a dynamic Prometheus metrics provider (e.g. CloudDrive runtime
+// gauges). Returns a token that can be passed to unregister_extra_metrics_provider.
+uint64_t register_extra_metrics_provider(
+    std::function<void(std::string &)> provider);
+void unregister_extra_metrics_provider(uint64_t id);
+
+// Renders the Prometheus exposition text served at /metrics.
+std::string format_prometheus_metrics();
 
 class MetricHandler : public photon::net::http::HTTPHandler {
  public:

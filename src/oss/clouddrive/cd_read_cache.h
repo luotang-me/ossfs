@@ -20,7 +20,9 @@
 #include <sys/uio.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -55,7 +57,8 @@ class SparseReadCache {
  public:
   SparseReadCache(std::string dir, uint64_t max_bytes,
                   uint64_t block_size = 1024ULL * 1024,
-                  uint64_t min_free_bytes = 64ULL * 1024 * 1024);
+                  uint64_t min_free_bytes = 64ULL * 1024 * 1024,
+                  bool fsync_writes = false);
   ~SparseReadCache();
 
   int init();
@@ -163,7 +166,7 @@ class SparseReadCache {
   };
   struct PooledFd {
     std::shared_ptr<FdHandle> handle;
-    uint64_t lru_tick = 0;
+    std::list<std::string>::iterator lru_it;
   };
 
   struct EntryMeta {
@@ -176,6 +179,8 @@ class SparseReadCache {
     uint64_t meta_gen = 0;
     uint64_t last_meta_flush_us = 0;
     std::vector<uint8_t> bitmap;
+    bool in_lru = false;
+    std::list<std::string>::iterator lru_it;
   };
 
   std::string sparse_path(const std::string &key) const {
@@ -208,22 +213,28 @@ class SparseReadCache {
     return it == invalidate_gen_.end() ? 0 : it->second;
   }
   void unpin_locked(const std::string &key, const std::string &item_id);
+  void touch_entry_lru_locked(EntryMeta &e);
+  void erase_entry_lru_locked(EntryMeta &e);
+  void erase_pooled_fd_locked(const std::string &key);
 
   const std::string dir_;
   const uint64_t max_bytes_;
   const uint64_t block_size_;
   const uint64_t min_free_bytes_;
+  const bool fsync_writes_;
   int lock_fd_ = -1;
 
   std::mutex mu_;
+  std::condition_variable prefetch_cv_;
   std::mutex meta_persist_mu_;
   uint64_t seq_ = 0;
-  uint64_t fd_lru_tick_ = 0;
   uint64_t clear_gen_ = 0;
   uint64_t total_present_bytes_ = 0;
+  std::list<std::string> entry_lru_;
   std::unordered_map<std::string, EntryMeta> entries_;
   std::unordered_map<std::string, uint64_t> persisted_gen_;
   std::unordered_set<std::string> dirty_meta_keys_;
+  std::list<std::string> fd_lru_;
   std::unordered_map<std::string, PooledFd> open_read_fds_;
   std::unordered_map<std::string, std::unordered_set<std::string>> item_to_keys_;
   std::unordered_map<std::string, uint32_t> pinned_;

@@ -47,13 +47,17 @@ constexpr uint64_t kMaxNegativeTtlUs = 2ULL * 1000 * 1000;
 
 IdPathCache::IdPathCache(uint64_t dir_ttl_us, uint64_t file_ttl_us,
                          size_t max_entries, bool retain_expired,
-                         bool case_insensitive)
+                         bool case_insensitive, uint64_t negative_ttl_us,
+                         bool block_norm_dupes)
     : dir_ttl_us_(dir_ttl_us),
       file_ttl_us_(file_ttl_us),
-      negative_ttl_us_(std::min(file_ttl_us, kMaxNegativeTtlUs)),
+      negative_ttl_us_(negative_ttl_us > 0
+                           ? negative_ttl_us
+                           : std::min(file_ttl_us, kMaxNegativeTtlUs)),
       max_entries_(max_entries),
       retain_expired_(retain_expired),
-      case_insensitive_(case_insensitive) {}
+      case_insensitive_(case_insensitive),
+      block_norm_dupes_(block_norm_dupes) {}
 
 uint64_t IdPathCache::now_us() {
   return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -88,7 +92,8 @@ void IdPathCache::drop_complete_dir_for_parent_locked(const std::string &path) {
   if (path == "/" || complete_dirs_.empty()) return;
   std::string_view parent_sv, name_sv;
   split_path(path, &parent_sv, &name_sv);
-  complete_dirs_.erase(std::string(parent_sv));
+  auto cit = complete_dirs_.find(parent_sv);
+  if (cit != complete_dirs_.end()) complete_dirs_.erase(cit);
 }
 
 static bool is_revalidatable(const DriveItem &item) {
@@ -99,21 +104,15 @@ static bool is_revalidatable(const DriveItem &item) {
 IdPathCache::LookupStatus IdPathCache::lookup(const std::string &path,
                                               DriveItem *out) {
   uint64_t now = now_us();
-  std::lock_guard<std::mutex> l(mu_);
+  std::shared_lock<std::shared_mutex> l(mu_);
   auto it = map_.find(path);
   if (it != map_.end()) {
-    if (it->second.expire_at_us <= now) {
-      // Retain expired positive entries carrying an HTTP ETag or Baidu fs_id
-      // (or all positive entries when offline_fallback retains expired state).
-      if (it->second.is_negative ||
-          (!retain_expired_ && !is_revalidatable(it->second.item))) {
-        erase_entry_locked(it);
+    if (it->second.expire_at_us > now) {
+      if (it->second.is_negative) {
+        DECLARE_METRIC_VALUE(cd_id_cache_neg_hit, Metric::kInternalMetrics, 0,
+                             0, 1);
+        return LookupStatus::kNegative;
       }
-    } else if (it->second.is_negative) {
-      DECLARE_METRIC_VALUE(cd_id_cache_neg_hit, Metric::kInternalMetrics, 0, 0,
-                           1);
-      return LookupStatus::kNegative;
-    } else {
       if (out) *out = it->second.item;
       DECLARE_METRIC_VALUE(cd_id_cache_hit, Metric::kInternalMetrics, 0, 0, 1);
       return LookupStatus::kHit;
@@ -140,14 +139,11 @@ IdPathCache::LookupStatus IdPathCache::lookup(const std::string &path,
   if (path != "/" && !complete_dirs_.empty()) {
     std::string_view parent_sv, name_sv;
     split_path(path, &parent_sv, &name_sv);
-    auto cit = complete_dirs_.find(std::string(parent_sv));
-    if (cit != complete_dirs_.end()) {
-      if (cit->second > now) {
-        DECLARE_METRIC_VALUE(cd_id_cache_neg_hit, Metric::kInternalMetrics, 0,
-                             0, 1);
-        return LookupStatus::kNegative;
-      }
-      complete_dirs_.erase(cit);
+    auto cit = complete_dirs_.find(parent_sv);
+    if (cit != complete_dirs_.end() && cit->second > now) {
+      DECLARE_METRIC_VALUE(cd_id_cache_neg_hit, Metric::kInternalMetrics, 0, 0,
+                           1);
+      return LookupStatus::kNegative;
     }
   }
   DECLARE_METRIC_VALUE(cd_id_cache_miss, Metric::kInternalMetrics, 0, 0, 1);
@@ -160,7 +156,7 @@ bool IdPathCache::get(const std::string &path, DriveItem *out) {
 
 bool IdPathCache::get_stale(const std::string &path, DriveItem *out) {
   uint64_t now = now_us();
-  std::lock_guard<std::mutex> l(mu_);
+  std::shared_lock<std::shared_mutex> l(mu_);
   auto it = map_.find(path);
   if (it == map_.end() || it->second.is_negative ||
       it->second.expire_at_us > now || !is_revalidatable(it->second.item)) {
@@ -171,7 +167,7 @@ bool IdPathCache::get_stale(const std::string &path, DriveItem *out) {
 }
 
 bool IdPathCache::get_stale_any(const std::string &path, DriveItem *out) {
-  std::lock_guard<std::mutex> l(mu_);
+  std::shared_lock<std::shared_mutex> l(mu_);
   auto it = map_.find(path);
   if (it == map_.end() || it->second.is_negative) return false;
   if (out) *out = it->second.item;
@@ -181,7 +177,7 @@ bool IdPathCache::get_stale_any(const std::string &path, DriveItem *out) {
 bool IdPathCache::list_cached_dir_any(const std::string &dir_path,
                                       std::vector<DriveItem> *out) {
   out->clear();
-  std::lock_guard<std::mutex> l(mu_);
+  std::shared_lock<std::shared_mutex> l(mu_);
   auto dir_it = map_.find(dir_path);
   bool known_dir = (dir_it != map_.end() && !dir_it->second.is_negative &&
                     dir_it->second.item.is_dir) ||
@@ -203,7 +199,7 @@ bool IdPathCache::lookup_case_insensitive(const std::string &parent_path,
                                           std::string *matched_path_out,
                                           DriveItem *out) {
   uint64_t now = now_us();
-  std::lock_guard<std::mutex> l(mu_);
+  std::shared_lock<std::shared_mutex> l(mu_);
   std::string prefix = (parent_path == "/") ? "/" : (parent_path + "/");
   for (auto it = map_.lower_bound(prefix); it != map_.end(); ++it) {
     if (it->first.compare(0, prefix.size(), prefix) != 0) break;
@@ -303,14 +299,14 @@ void IdPathCache::put_locked(const std::string &path, const DriveItem &item,
 
 void IdPathCache::put(const std::string &path, const DriveItem &item) {
   uint64_t now = now_us();
-  std::lock_guard<std::mutex> l(mu_);
+  std::unique_lock<std::shared_mutex> l(mu_);
   put_locked(path, item, now);
 }
 
 void IdPathCache::put_negative(const std::string &path) {
   if (negative_ttl_us_ == 0 || path == "/") return;
   uint64_t now = now_us();
-  std::lock_guard<std::mutex> l(mu_);
+  std::unique_lock<std::shared_mutex> l(mu_);
   ensure_capacity_locked(path, now);
   auto it = map_.find(path);
   if (it != map_.end()) {
@@ -322,7 +318,7 @@ void IdPathCache::put_negative(const std::string &path) {
 }
 
 void IdPathCache::erase(const std::string &path) {
-  std::lock_guard<std::mutex> l(mu_);
+  std::unique_lock<std::shared_mutex> l(mu_);
   auto it = map_.find(path);
   if (it != map_.end()) {
     erase_entry_locked(it);
@@ -370,7 +366,7 @@ void IdPathCache::erase_subtree_locked(const std::string &path) {
 }
 
 void IdPathCache::erase_subtree(const std::string &path) {
-  std::lock_guard<std::mutex> l(mu_);
+  std::unique_lock<std::shared_mutex> l(mu_);
   erase_subtree_locked(path);
 }
 
@@ -412,21 +408,38 @@ void IdPathCache::move_subtree_locked(const std::string &from,
 }
 
 void IdPathCache::move_subtree(const std::string &from, const std::string &to) {
-  std::lock_guard<std::mutex> l(mu_);
+  std::unique_lock<std::shared_mutex> l(mu_);
   move_subtree_locked(from, to);
 }
 
 void IdPathCache::sync_dir_children(const std::string &dir_path,
                                     const std::vector<DriveItem> &children) {
+  // Optional --vfs-block-norm-dupes guard: reject duplicate filenames that
+  // collide under Unicode NFC / ASCII case-folding instead of silently
+  // overwriting the earlier sibling.
+  std::vector<const DriveItem *> accepted;
+  accepted.reserve(children.size());
   std::unordered_set<std::string> live_names;
   live_names.reserve(children.size());
+  std::unordered_set<std::string> seen_norm;
+  if (block_norm_dupes_) seen_norm.reserve(children.size());
   for (const auto &it : children) {
+    if (block_norm_dupes_) {
+      std::string norm = normalize_utf8_nfc(it.name);
+      if (case_insensitive_) norm = to_lower_ascii(norm);
+      if (!seen_norm.insert(norm).second) {
+        LOG_WARN("vfs_block_norm_dupes: hiding normalized duplicate '`' in '`'",
+                 it.name, dir_path);
+        continue;
+      }
+    }
+    accepted.push_back(&it);
     live_names.insert(it.name);
   }
 
   std::string prefix = (dir_path == "/") ? "/" : (dir_path + "/");
   uint64_t now = now_us();
-  std::lock_guard<std::mutex> l(mu_);
+  std::unique_lock<std::shared_mutex> l(mu_);
   for (auto it = map_.lower_bound(prefix);
        it != map_.end() &&
        it->first.compare(0, prefix.size(), prefix) == 0;) {
@@ -448,7 +461,8 @@ void IdPathCache::sync_dir_children(const std::string &dir_path,
     }
   }
 
-  for (const auto &item : children) {
+  for (const DriveItem *item_ptr : accepted) {
+    const DriveItem &item = *item_ptr;
     std::string child_path = join_path(dir_path, item.name);
     put_locked(child_path, item, now);
     if (item.is_dir && item.is_empty_dir && file_ttl_us_ > 0) {
@@ -486,7 +500,7 @@ void IdPathCache::sync_dir_children(const std::string &dir_path,
 void IdPathCache::mark_dir_complete(const std::string &dir_path) {
   if (file_ttl_us_ == 0) return;
   uint64_t now = now_us();
-  std::lock_guard<std::mutex> l(mu_);
+  std::unique_lock<std::shared_mutex> l(mu_);
   if (complete_dirs_.size() >= max_entries_ &&
       complete_dirs_.find(dir_path) == complete_dirs_.end()) {
     for (auto it = complete_dirs_.begin(); it != complete_dirs_.end();) {
@@ -516,13 +530,9 @@ bool IdPathCache::list_complete_dir(const std::string &dir_path,
                                     std::vector<DriveItem> *out) {
   if (file_ttl_us_ == 0) return false;
   uint64_t now = now_us();
-  std::lock_guard<std::mutex> l(mu_);
+  std::shared_lock<std::shared_mutex> l(mu_);
   auto cit = complete_dirs_.find(dir_path);
-  if (cit == complete_dirs_.end()) return false;
-  if (cit->second <= now) {
-    complete_dirs_.erase(cit);
-    return false;
-  }
+  if (cit == complete_dirs_.end() || cit->second <= now) return false;
 
   std::string prefix = (dir_path == "/") ? "/" : (dir_path + "/");
   std::vector<DriveItem> result;
@@ -534,7 +544,6 @@ bool IdPathCache::list_complete_dir(const std::string &dir_path,
     if (it->first.find('/', prefix.size()) != std::string::npos) continue;
     if (it->second.is_negative) continue;
     if (it->second.expire_at_us <= now) {
-      complete_dirs_.erase(cit);
       return false;
     }
     result.push_back(it->second.item);
@@ -550,12 +559,11 @@ bool IdPathCache::list_complete_dir_stale(const std::string &dir_path,
   if (is_stale_out) *is_stale_out = false;
   if (file_ttl_us_ == 0) return false;
   uint64_t now = now_us();
-  std::lock_guard<std::mutex> l(mu_);
+  std::shared_lock<std::shared_mutex> l(mu_);
   auto cit = complete_dirs_.find(dir_path);
   if (cit == complete_dirs_.end()) return false;
   bool stale = (cit->second <= now);
   if (stale && (now - cit->second) > stale_grace_us) {
-    complete_dirs_.erase(cit);
     return false;
   }
 
@@ -570,7 +578,6 @@ bool IdPathCache::list_complete_dir_stale(const std::string &dir_path,
     if (it->second.is_negative) continue;
     if (it->second.expire_at_us <= now) {
       if ((now - it->second.expire_at_us) > stale_grace_us) {
-        complete_dirs_.erase(cit);
         return false;
       }
       stale = true;
@@ -588,7 +595,7 @@ void IdPathCache::list_cached_dir_children(const std::string &dir_path,
   if (!out || max_items == 0) return;
   uint64_t now = now_us();
   std::string prefix = (dir_path == "/") ? "/" : (dir_path + "/");
-  std::lock_guard<std::mutex> l(mu_);
+  std::shared_lock<std::shared_mutex> l(mu_);
   for (auto it = map_.lower_bound(prefix);
        it != map_.end() &&
        it->first.compare(0, prefix.size(), prefix) == 0 &&
@@ -607,7 +614,7 @@ void IdPathCache::list_stale_dir_children(
   if (!out || max_items == 0) return;
   uint64_t now = now_us();
   std::string prefix = (dir_path == "/") ? "/" : (dir_path + "/");
-  std::lock_guard<std::mutex> l(mu_);
+  std::shared_lock<std::shared_mutex> l(mu_);
   for (auto it = map_.lower_bound(prefix);
        it != map_.end() &&
        it->first.compare(0, prefix.size(), prefix) == 0 &&
@@ -627,7 +634,7 @@ void IdPathCache::apply_remote_change(
     const std::function<bool(const std::string &)> &is_protected_path) {
   if (ch.item_id.empty()) return;
   uint64_t now = now_us();
-  std::lock_guard<std::mutex> l(mu_);
+  std::unique_lock<std::shared_mutex> l(mu_);
 
   auto is_protected = [&](const std::string &p) -> bool {
     return is_protected_path && !p.empty() && is_protected_path(p);
@@ -760,7 +767,7 @@ void IdPathCache::apply_remote_change(
 }
 
 void IdPathCache::clear_keeping_root() {
-  std::lock_guard<std::mutex> l(mu_);
+  std::unique_lock<std::shared_mutex> l(mu_);
   Entry root_entry;
   bool has_root = false;
   auto it = map_.find("/");
@@ -785,7 +792,7 @@ bool IdPathCache::find_path_by_id(const std::string &id,
                                   std::string *path_out) {
   if (id.empty()) return false;
   uint64_t now = now_us();
-  std::lock_guard<std::mutex> l(mu_);
+  std::shared_lock<std::shared_mutex> l(mu_);
   auto id_it = id_to_path_.find(id);
   if (id_it == id_to_path_.end()) return false;
   auto it = map_.find(id_it->second);
@@ -798,7 +805,7 @@ bool IdPathCache::find_path_by_id(const std::string &id,
 }
 
 void IdPathCache::clear() {
-  std::lock_guard<std::mutex> l(mu_);
+  std::unique_lock<std::shared_mutex> l(mu_);
   map_.clear();
   id_to_path_.clear();
   shortcut_target_to_paths_.clear();
@@ -807,7 +814,7 @@ void IdPathCache::clear() {
 }
 
 size_t IdPathCache::size() {
-  std::lock_guard<std::mutex> l(mu_);
+  std::shared_lock<std::shared_mutex> l(mu_);
   return map_.size();
 }
 
@@ -906,7 +913,7 @@ int IdPathCache::save_snapshot(const std::string &file_path, Provider provider,
   std::vector<std::string> snap_complete;
   uint64_t now = now_us();
   {
-    std::lock_guard<std::mutex> l(mu_);
+    std::shared_lock<std::shared_mutex> l(mu_);
     snap_entries.reserve(map_.size());
     for (const auto &[path, e] : map_) {
       if (e.is_negative || e.expire_at_us <= now) continue;
@@ -1144,7 +1151,7 @@ int IdPathCache::load_snapshot(const std::string &file_path, Provider provider,
       delta_resumable ? file_ttl_us_ : std::min(file_ttl_us_, rem_cap_us);
 
   {
-    std::lock_guard<std::mutex> l(mu_);
+    std::unique_lock<std::shared_mutex> l(mu_);
     map_.clear();
     id_to_path_.clear();
     complete_dirs_.clear();
