@@ -27,6 +27,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <cinttypes>
 #include <cstdlib>
 #include <filesystem>
 #include <tuple>
@@ -1380,7 +1381,8 @@ int main(int argc, char *argv[]) {
       "admin",
       "Send live control commands to a running CloudDrive mount over its UDS "
       "admin socket (cd-status, cd-forget, cd-refresh, cd-poll-now, cd-queue, "
-      "cd-resolve-conflict, cd-read-cache-purge).");
+      "cd-resolve-conflict, cd-read-cache-purge, cd-versions, "
+      "cd-restore-version, cd-empty-trash, cd-untrash).");
   sub_cd_admin
       ->add_option("-s,--socket", cd_admin_socket,
                    "Path to CloudDrive admin_socket_path UDS socket")
@@ -1389,6 +1391,43 @@ int main(int argc, char *argv[]) {
       ->add_option("CMD", cd_admin_args,
                    "Admin command and arguments (e.g. cd-status)")
       ->required();
+
+  std::string ver_config_path;
+  std::string ver_remote_path;
+  std::string ver_restore_id;
+  bool ver_json_output = false;
+  CLI::App *sub_versions = app.add_subcommand(
+      "versions",
+      "List or restore historical file versions on OneDrive / SharePoint.");
+  sub_versions
+      ->add_option("-c,--config", ver_config_path,
+                   "Path to cloud_drive_config JSON file")
+      ->required()
+      ->check(CLI::ExistingFile);
+  sub_versions
+      ->add_option("REMOTE_PATH", ver_remote_path,
+                   "Path inside the cloud drive mount (e.g. /dir/file.txt)")
+      ->required();
+  sub_versions->add_option("--restore", ver_restore_id,
+                           "Restore the specified version ID");
+  sub_versions->add_flag("--json", ver_json_output,
+                         "Print versions list as JSON");
+
+  std::string trash_config_path;
+  bool trash_empty_flag = false;
+  std::string trash_untrash_id;
+  CLI::App *sub_trash = app.add_subcommand(
+      "trash",
+      "Empty remote trash or untrash an item by ID (Google Drive).");
+  sub_trash
+      ->add_option("-c,--config", trash_config_path,
+                   "Path to cloud_drive_config JSON file")
+      ->required()
+      ->check(CLI::ExistingFile);
+  sub_trash->add_flag("--empty", trash_empty_flag,
+                      "Permanently empty remote trash");
+  sub_trash->add_option("--untrash", trash_untrash_id,
+                        "Restore a trashed item by remote item ID");
 
   app.add_flag("-v,--version", show_version, "Show version");
 
@@ -1802,6 +1841,160 @@ int main(int argc, char *argv[]) {
     }
     printf("%s", resp.c_str());
     if (resp.compare(0, 5, "ERROR") == 0) return 1;
+    return 0;
+  } else if (sub_versions->parsed()) {
+    log_output_level = ALOG_ERROR;
+    OssFileSystem::clouddrive::CloudDriveConfig cfg;
+    std::string err;
+    if (OssFileSystem::clouddrive::load_cloud_drive_config(ver_config_path,
+                                                           &cfg, &err) < 0) {
+      fprintf(stderr, "ERROR: %s\n", err.c_str());
+      return 1;
+    }
+    if (cfg.finalize(&err) < 0) {
+      fprintf(stderr, "ERROR: %s\n", err.c_str());
+      return 1;
+    }
+    cfg.fast_list = false;
+    cfg.change_poll_interval_sec = 0;
+    cfg.async_writeback = false;
+    cfg.read_cache = false;
+    cfg.persist_meta_cache = false;
+    cfg.admin_socket_path.clear();
+    cfg.journal_dir.clear();
+    if (cfg.ca_file.empty() && !SSLProbe::setup_ssl_env()) {
+      LOG_WARN("Failed to probe system SSL CA bundle");
+    }
+    photon::block_all_signal();
+    photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+    DEFER(photon::fini());
+    photon::sync_signal(SIGINT, [](int) { _exit(130); });
+    photon::sync_signal(SIGTERM, [](int) { _exit(143); });
+    auto shared = OssFileSystem::clouddrive::make_cloud_drive_shared(
+        cfg, ver_config_path);
+    OssFileSystem::ObjStoreOptions opts;
+    opts.cloud_drive_shared = shared;
+    std::unique_ptr<OssFileSystem::IObjStore> raw_store(
+        OssFileSystem::clouddrive::new_cloud_drive_store(opts));
+    auto *cd_store =
+        static_cast<OssFileSystem::clouddrive::CloudDriveStore *>(
+            raw_store.get());
+
+    if (!ver_restore_id.empty()) {
+      int rr = cd_store->restore_version(ver_remote_path, ver_restore_id);
+      if (rr < 0) {
+        fprintf(stderr, "ERROR: restore_version failed for %s (%s): %s (%d)\n",
+                ver_remote_path.c_str(), ver_restore_id.c_str(), strerror(-rr),
+                rr);
+        return 1;
+      }
+      printf("OK restored version %s for %s\n", ver_restore_id.c_str(),
+             ver_remote_path.c_str());
+      return 0;
+    }
+    std::vector<OssFileSystem::clouddrive::DriveFileVersion> versions;
+    int vr = cd_store->list_versions(ver_remote_path, &versions);
+    if (vr < 0) {
+      fprintf(stderr, "ERROR: list_versions failed for %s: %s (%d)\n",
+              ver_remote_path.c_str(), strerror(-vr), vr);
+      return 1;
+    }
+    if (ver_json_output) {
+      std::string out = "{\"path\":\"" +
+                        OssFileSystem::clouddrive::json_escape(ver_remote_path) +
+                        "\",\"versions\":[";
+      for (size_t i = 0; i < versions.size(); i++) {
+        if (i > 0) out += ',';
+        const auto &v = versions[i];
+        out += "{\"id\":\"" + OssFileSystem::clouddrive::json_escape(v.id) +
+               "\",\"size\":" + std::to_string(v.size) + ",\"mtime\":\"" +
+               (v.mtime.tv_sec > 0
+                    ? OssFileSystem::clouddrive::format_rfc3339_utc(
+                          v.mtime.tv_sec)
+                    : "") +
+               "\"}";
+      }
+      out += "]}\n";
+      printf("%s", out.c_str());
+    } else {
+      for (const auto &v : versions) {
+        std::string ts =
+            v.mtime.tv_sec > 0
+                ? OssFileSystem::clouddrive::format_rfc3339_utc(v.mtime.tv_sec)
+                : "-";
+        printf("%s\t%" PRIu64 "\t%s\n", v.id.c_str(), v.size, ts.c_str());
+      }
+    }
+    return 0;
+  } else if (sub_trash->parsed()) {
+    if (!trash_empty_flag && trash_untrash_id.empty()) {
+      fprintf(stderr, "ERROR: specify --empty or --untrash <item_id>\n");
+      return 1;
+    }
+    if (trash_empty_flag && !trash_untrash_id.empty()) {
+      fprintf(stderr, "ERROR: --empty and --untrash are mutually exclusive\n");
+      return 1;
+    }
+    log_output_level = ALOG_ERROR;
+    OssFileSystem::clouddrive::CloudDriveConfig cfg;
+    std::string err;
+    if (OssFileSystem::clouddrive::load_cloud_drive_config(trash_config_path,
+                                                           &cfg, &err) < 0) {
+      fprintf(stderr, "ERROR: %s\n", err.c_str());
+      return 1;
+    }
+    if (cfg.finalize(&err) < 0) {
+      fprintf(stderr, "ERROR: %s\n", err.c_str());
+      return 1;
+    }
+    cfg.fast_list = false;
+    cfg.change_poll_interval_sec = 0;
+    cfg.async_writeback = false;
+    cfg.read_cache = false;
+    cfg.persist_meta_cache = false;
+    cfg.admin_socket_path.clear();
+    cfg.journal_dir.clear();
+    if (cfg.ca_file.empty() && !SSLProbe::setup_ssl_env()) {
+      LOG_WARN("Failed to probe system SSL CA bundle");
+    }
+    photon::block_all_signal();
+    photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+    DEFER(photon::fini());
+    photon::sync_signal(SIGINT, [](int) { _exit(130); });
+    photon::sync_signal(SIGTERM, [](int) { _exit(143); });
+    auto shared = OssFileSystem::clouddrive::make_cloud_drive_shared(
+        cfg, trash_config_path);
+    OssFileSystem::ObjStoreOptions opts;
+    opts.cloud_drive_shared = shared;
+    std::unique_ptr<OssFileSystem::IObjStore> raw_store(
+        OssFileSystem::clouddrive::new_cloud_drive_store(opts));
+    auto *cd_store =
+        static_cast<OssFileSystem::clouddrive::CloudDriveStore *>(
+            raw_store.get());
+
+    if (trash_empty_flag) {
+      int er = cd_store->empty_trash();
+      if (er < 0) {
+        fprintf(stderr, "ERROR: empty_trash failed: %s (%d)\n", strerror(-er),
+                er);
+        return 1;
+      }
+      printf("OK trash emptied\n");
+      return 0;
+    }
+    OssFileSystem::clouddrive::DriveItem restored;
+    int ur = cd_store->untrash_item(trash_untrash_id, &restored);
+    if (ur < 0) {
+      fprintf(stderr, "ERROR: untrash_item failed for %s: %s (%d)\n",
+              trash_untrash_id.c_str(), strerror(-ur), ur);
+      return 1;
+    }
+    if (!restored.name.empty()) {
+      printf("OK untrashed %s (name=%s)\n", trash_untrash_id.c_str(),
+             restored.name.c_str());
+    } else {
+      printf("OK untrashed %s\n", trash_untrash_id.c_str());
+    }
     return 0;
   } else {
     printf("%s", app.help().c_str());

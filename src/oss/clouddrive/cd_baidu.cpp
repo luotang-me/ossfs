@@ -1320,6 +1320,65 @@ int BaiduDriveApi::resolve_crack_download_url(const DriveItem &item,
                                               std::string *cdn_url) {
   cdn_url->clear();
   if (item.id.empty()) return -EINVAL;
+
+  auto extract_url = [](const JsonNode &doc) -> std::string {
+    if (!doc) return {};
+    auto info = doc["info"];
+    if (info) {
+      if (info.num_children() > 0) {
+        std::string u = json_str(info[(size_t)0]["dlink"]);
+        if (!u.empty()) return u;
+      }
+      std::string u = json_str(info["dlink"]);
+      if (!u.empty()) return u;
+    }
+    auto list = doc["list"];
+    if (list && list.num_children() > 0) {
+      std::string u = json_str(list[(size_t)0]["dlink"]);
+      if (!u.empty()) return u;
+    }
+    auto urls = doc["urls"];
+    if (urls && urls.num_children() > 0) {
+      for (size_t i = 0; i < urls.num_children(); i++) {
+        std::string u = json_str(urls[i]["url"]);
+        if (u.empty()) u = json_str(urls[i]);
+        if (!u.empty()) return u;
+      }
+    }
+    std::string u = json_str(doc["dlink"]);
+    if (!u.empty()) return u;
+    return json_str(doc["url"]);
+  };
+
+  // 1. OpenList-compatible primary crack endpoints:
+  //    - crack_video: GET /api/mediainfo?path=...&type=M3U8_AUTO_1080
+  //    - crack:       GET /api/filemetas?dlink=1&web=5&origin=dlna&target=[path]
+  {
+    HttpRequest preq;
+    if (cfg_.download_api == "crack_video") {
+      preq.url = cfg_.api_base_url + "/api/mediainfo?path=" +
+                 url_encode(item.id) + "&type=M3U8_AUTO_1080";
+    } else {
+      std::string target_json = "[\"" + json_escape(item.id) + "\"]";
+      preq.url = cfg_.api_base_url +
+                 "/api/filemetas?dlink=1&web=5&origin=dlna&target=" +
+                 url_encode(target_json);
+    }
+    preq.add_header("User-Agent", download_user_agent(true));
+    JsonNode pdoc;
+    if (call_json(preq, &pdoc) == 0) {
+      std::string u = extract_url(pdoc);
+      if (!u.empty()) {
+        *cdn_url = std::move(u);
+        dlink_cache_->put(crack_dlink_key(item.id), item.version, *cdn_url,
+                          baidu_cdn_ttl_us(*cdn_url));
+        return 0;
+      }
+    }
+  }
+
+  // 2. Fallback to PCS locatedownload endpoint (compatible with legacy PCS
+  //    proxies and crack_video streaming).
   HttpRequest req;
   req.url = pcs_file_url(cfg_.upload_base_url, "locatedownload") +
             "&app_id=250528&ver=4.0&dtype=1&path=" + url_encode(item.id);
@@ -1331,19 +1390,7 @@ int BaiduDriveApi::resolve_crack_download_url(const DriveItem &item,
   int r = call_json(req, &doc);
   if (r < 0) return r;
 
-  auto urls = doc["urls"];
-  if (urls && urls.num_children() > 0) {
-    for (size_t i = 0; i < urls.num_children(); i++) {
-      std::string u = json_str(urls[i]["url"]);
-      if (u.empty()) u = json_str(urls[i]);
-      if (!u.empty()) {
-        *cdn_url = std::move(u);
-        break;
-      }
-    }
-  }
-  if (cdn_url->empty()) *cdn_url = json_str(doc["dlink"]);
-  if (cdn_url->empty()) *cdn_url = json_str(doc["url"]);
+  *cdn_url = extract_url(doc);
   if (cdn_url->empty()) {
     LOG_WARN("baidu locatedownload (`) returned no urls for `",
              cfg_.download_api, item.id);

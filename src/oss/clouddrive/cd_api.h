@@ -397,10 +397,29 @@ class ICloudDriveApi {
     return -ENOTSUP;
   }
 
-  // Optional batch mtime update (OneDrive /$batch up to 20 items).
+  // Optional batch mtime update (OneDrive /$batch up to 20 items, Google Drive
+  // /batch/drive/v3 up to 100 items).
   virtual int set_mtime_batch(
       const std::vector<std::pair<DriveItem, struct timespec>> &updates,
       std::vector<DriveItem> *out);
+
+  // Optional batch folder creation under the same parent (OneDrive /$batch up
+  // to 20 items, Google Drive /batch/drive/v3 up to 100 items).
+  virtual int create_folder_batch(const std::string &parent_id,
+                                  const std::vector<std::string> &names,
+                                  std::vector<DriveItem> *out);
+
+  // Optional batch permission fetch (OneDrive /$batch up to 20 items, Google
+  // Drive /batch/drive/v3 up to 100 items).
+  virtual int get_permissions_batch(const std::vector<DriveItem> &items,
+                                    std::vector<std::string> *out);
+
+  // Returns true if an exported cloud-native document (e.g. Google Docs) can
+  // be updated in-place via import_formats instead of being read-only.
+  virtual bool can_import_update(const DriveItem &item) const {
+    (void)item;
+    return false;
+  }
 
   // Returns any passively discovered full-file MD5 (e.g. Baidu CDN Content-MD5).
   virtual bool lookup_discovered_md5(const DriveItem &item,
@@ -623,6 +642,11 @@ class ICloudDriveApi {
     (void)token;
     (void)out;
     return -ENOTSUP;
+  }
+  // Returns a real-time push notification URL (e.g. OneDrive
+  // /root/subscriptions/socketIo) if enabled and supported, else empty.
+  virtual std::string fetch_push_notification_url() {
+    return {};
   }
 
   // Optional cold-mount bulk tree hydration (fast_list = true).

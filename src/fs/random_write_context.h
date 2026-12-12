@@ -18,7 +18,10 @@
 
 #include <unistd.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 
@@ -106,10 +109,29 @@ struct RandomWriteContext {
   uint64_t stream_written = 0;
   uint64_t stream_known_total = 0;
   uint64_t stream_chunk_size = 0;
+  uint64_t stream_write_wait_ms = 0;
   std::string stream_buf;
   void *stream_ctx = nullptr;
   photon::Executor *stream_executor = nullptr;
   IObjStore *stream_store = nullptr;
+
+  // Coordination for out-of-order concurrent pwrite() threads waiting up to
+  // stream_write_wait_ms for preceding sequential chunks to advance
+  // stream_written (avoids spurious -ESPIPE or disk staging fallback).
+  std::mutex stream_wait_mu;
+  std::condition_variable stream_wait_cv;
+  std::atomic<bool> stream_eligible_atomic{false};
+  std::atomic<uint64_t> stream_written_atomic{0};
+
+  void notify_stream_progress() {
+    {
+      std::lock_guard<std::mutex> lk(stream_wait_mu);
+      stream_eligible_atomic.store(stream_eligible && stream_error == 0,
+                                   std::memory_order_release);
+      stream_written_atomic.store(stream_written, std::memory_order_release);
+    }
+    stream_wait_cv.notify_all();
+  }
 };
 
 }  // namespace OssFileSystem

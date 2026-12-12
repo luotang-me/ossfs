@@ -44,6 +44,10 @@ uint64_t clouddrive_cache_forget_epoch() noexcept;
 //   cd-queue
 //   cd-resolve-conflict <entry_id> <discard|retry>
 //   cd-read-cache-purge
+//   cd-versions <path>
+//   cd-restore-version <path> <version_id>
+//   cd-empty-trash
+//   cd-untrash <item_id>
 //   help
 class CloudDriveAdminServer {
  public:

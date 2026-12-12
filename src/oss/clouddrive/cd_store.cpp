@@ -348,11 +348,50 @@ ssize_t read_pending_to_fd(const std::string &dpath, uint64_t expected_size,
 }  // namespace
 
 CloudDriveShared::~CloudDriveShared() {
+  stop_socketio();
   if (admin_server) {
     admin_server->stop();
     admin_server.reset();
   }
   stop_async_workers(0);
+}
+
+void CloudDriveShared::start_socketio_if_needed() {
+  if (!config.use_socketio_changes ||
+      config.provider != Provider::kOneDrive || config.shared_with_me ||
+      config.region == "cn") {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(socketio_mu);
+  if (socketio_client) return;
+  SocketIoOptions sopts;
+  sopts.tls_verify = config.tls_verify;
+  sopts.ca_file = config.ca_file;
+  auto client = std::make_unique<SocketIoPushClient>(
+      [this]() -> std::string {
+        std::string url;
+        run_admin_store_op([&](CloudDriveStore *store) {
+          url = store->api()->fetch_push_notification_url();
+          return 0;
+        });
+        return url;
+      },
+      [this](std::string_view /*payload*/) {
+        force_poll_requested.store(true, std::memory_order_release);
+      },
+      std::move(sopts));
+  if (client->start() == 0) {
+    socketio_client = std::move(client);
+  }
+}
+
+void CloudDriveShared::stop_socketio() {
+  std::unique_ptr<SocketIoPushClient> cli;
+  {
+    std::lock_guard<std::mutex> lk(socketio_mu);
+    cli = std::move(socketio_client);
+  }
+  if (cli) cli->stop();
 }
 
 void CloudDriveShared::set_async_worker_opts(const ObjStoreOptions &opts) {
@@ -509,6 +548,44 @@ bool CloudDriveShared::is_ignored_path(std::string_view norm_path) const {
   return false;
 }
 
+int CloudDriveShared::run_admin_store_op(
+    const std::function<int(CloudDriveStore *)> &fn) {
+  if (!fn) return -EINVAL;
+  std::function<std::unique_ptr<CloudDriveStore>()> factory;
+  {
+    std::lock_guard<std::mutex> lk(admin_rpc_mu);
+    factory = admin_store_factory;
+  }
+  if (factory) {
+    auto store = factory();
+    if (!store) return -EIO;
+    return fn(store.get());
+  }
+  ObjStoreOptions worker_opts;
+  bool have_opts = false;
+  {
+    std::lock_guard<std::mutex> lk(async_mu);
+    if (has_async_worker_opts) {
+      worker_opts = async_worker_opts;
+      have_opts = true;
+    }
+  }
+  if (!have_opts) return -ENOTSUP;
+  if (photon::CURRENT != nullptr) {
+    auto store = create_worker_store(this, worker_opts);
+    if (!store) return -EIO;
+    return fn(store.get());
+  }
+  int rc = -EIO;
+  std::thread t([this, worker_opts, &fn, &rc]() {
+    INIT_PHOTON();
+    auto store = create_worker_store(this, worker_opts);
+    if (store) rc = fn(store.get());
+  });
+  t.join();
+  return rc;
+}
+
 std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
   auto toks = split_ws_tokens(cmd_line);
   if (toks.empty()) return "ERROR empty command\n";
@@ -517,7 +594,9 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
   if (cmd == "help") {
     return "OK commands: cd-status, cd-forget [path], cd-refresh [path], "
            "cd-poll-now, cd-queue, cd-resolve-conflict <entry_id> "
-           "<discard|retry>, cd-read-cache-purge\n";
+           "<discard|retry>, cd-read-cache-purge, cd-versions <path>, "
+           "cd-restore-version <path> <version_id>, cd-empty-trash, "
+           "cd-untrash <item_id>\n";
   }
 
   if (cmd == "cd-status") {
@@ -567,7 +646,20 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     out += "\"poll_requested\":" +
            std::string(force_poll_requested.load(std::memory_order_acquire)
                            ? "true"
-                           : "false");
+                           : "false") +
+           ",";
+    bool sio_conn = false;
+    uint64_t sio_notifs = 0;
+    {
+      std::lock_guard<std::mutex> lk(socketio_mu);
+      if (socketio_client) {
+        sio_conn = socketio_client->connected();
+        sio_notifs = socketio_client->notifications_received();
+      }
+    }
+    out += "\"socketio_connected\":" +
+           std::string(sio_conn ? "true" : "false") + ",";
+    out += "\"socketio_notifications\":" + std::to_string(sio_notifs);
     out += "}\n";
     return out;
   }
@@ -652,6 +744,74 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     if (!read_cache) return "OK read_cache disabled\n";
     read_cache->clear();
     return "OK read cache purged\n";
+  }
+
+  if (cmd == "cd-versions") {
+    if (toks.size() < 2) {
+      return "ERROR usage: cd-versions <path>\n";
+    }
+    std::vector<DriveFileVersion> versions;
+    int vr = run_admin_store_op([&](CloudDriveStore *store) {
+      return store->list_versions(toks[1], &versions);
+    });
+    if (vr < 0) {
+      return "ERROR " + std::to_string(vr) + " (" +
+             std::string(strerror(-vr)) + ")\n";
+    }
+    std::string out = "{\"path\":\"" + json_escape(toks[1]) +
+                      "\",\"versions\":[";
+    for (size_t i = 0; i < versions.size(); i++) {
+      if (i > 0) out += ',';
+      const auto &v = versions[i];
+      out += "{\"id\":\"" + json_escape(v.id) + "\",\"size\":" +
+             std::to_string(v.size) + ",\"mtime\":\"" +
+             (v.mtime.tv_sec > 0 ? format_rfc3339_utc(v.mtime.tv_sec) : "") +
+             "\"}";
+    }
+    out += "]}\n";
+    return out;
+  }
+
+  if (cmd == "cd-restore-version") {
+    if (toks.size() < 3) {
+      return "ERROR usage: cd-restore-version <path> <version_id>\n";
+    }
+    int rr = run_admin_store_op([&](CloudDriveStore *store) {
+      return store->restore_version(toks[1], toks[2]);
+    });
+    if (rr < 0) {
+      return "ERROR " + std::to_string(rr) + " (" +
+             std::string(strerror(-rr)) + ")\n";
+    }
+    return "OK restored version " + toks[2] + " for " + toks[1] + "\n";
+  }
+
+  if (cmd == "cd-empty-trash") {
+    int er = run_admin_store_op(
+        [](CloudDriveStore *store) { return store->empty_trash(); });
+    if (er < 0) {
+      return "ERROR " + std::to_string(er) + " (" +
+             std::string(strerror(-er)) + ")\n";
+    }
+    return "OK trash emptied\n";
+  }
+
+  if (cmd == "cd-untrash") {
+    if (toks.size() < 2) {
+      return "ERROR usage: cd-untrash <item_id>\n";
+    }
+    DriveItem restored;
+    int ur = run_admin_store_op([&](CloudDriveStore *store) {
+      return store->untrash_item(toks[1], &restored);
+    });
+    if (ur < 0) {
+      return "ERROR " + std::to_string(ur) + " (" +
+             std::string(strerror(-ur)) + ")\n";
+    }
+    if (!restored.name.empty()) {
+      return "OK untrashed " + toks[1] + " (name=" + restored.name + ")\n";
+    }
+    return "OK untrashed " + toks[1] + "\n";
   }
 
   return "ERROR unknown command: " + cmd + "\n";
@@ -937,6 +1097,30 @@ void CloudDriveStore::maybe_trigger_read_ahead(const DriveItem &item,
     photon::thread_create11(std::move(run_prefetch));
   } else {
     run_prefetch();
+  }
+}
+
+void CloudDriveStore::wait_for_preceding_direct_read(const std::string &norm,
+                                                     uint64_t offset) {
+  if (offset == 0 || shared_->config.read_wait_ms == 0) return;
+  auto has_preceding = [&]() -> bool {
+    std::lock_guard<std::mutex> lk(shared_->inflight_read_mu);
+    auto it = shared_->inflight_reads.find(norm);
+    if (it == shared_->inflight_reads.end()) return false;
+    for (const auto &[s, e] : it->second) {
+      if (e == offset || (s < offset && e > offset)) return true;
+    }
+    return false;
+  };
+  if (!has_preceding()) return;
+  auto deadline = std::chrono::steady_clock::now() +
+                  std::chrono::milliseconds(shared_->config.read_wait_ms);
+  while (std::chrono::steady_clock::now() < deadline && has_preceding()) {
+    if (photon::CURRENT != nullptr) {
+      photon::thread_usleep(2000);
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
   }
 }
 
@@ -1915,6 +2099,7 @@ int CloudDriveStore::check_bucket(bool /*allow_auto_create*/) {
   }
   if (r == 0) {
     shared_->id_cache->put("/", root);
+    shared_->start_socketio_if_needed();
     if (shared_->config.fast_list) {
       std::vector<DriveItem> existing_root;
       if (!shared_->id_cache->list_complete_dir("/", &existing_root)) {
@@ -2473,6 +2658,33 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
       }
     }
 
+    if (!use_read_cache && shared_->config.read_wait_ms > 0) {
+      wait_for_preceding_direct_read(norm, static_cast<uint64_t>(offset));
+    }
+    const std::pair<uint64_t, uint64_t> direct_span{
+        static_cast<uint64_t>(offset),
+        static_cast<uint64_t>(offset) + count};
+    if (!use_read_cache && shared_->config.read_wait_ms > 0) {
+      std::lock_guard<std::mutex> lk(shared_->inflight_read_mu);
+      shared_->inflight_reads[norm].push_back(direct_span);
+    }
+    DEFER({
+      if (!use_read_cache && shared_->config.read_wait_ms > 0) {
+        std::lock_guard<std::mutex> lk(shared_->inflight_read_mu);
+        auto it = shared_->inflight_reads.find(norm);
+        if (it != shared_->inflight_reads.end()) {
+          auto &vec = it->second;
+          for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
+            if (*vit == direct_span) {
+              vec.erase(vit);
+              break;
+            }
+          }
+          if (vec.empty()) shared_->inflight_reads.erase(it);
+        }
+      }
+    });
+
     IovecSink sink(iov, iovcnt);
     ssize_t got = api_->download(item, static_cast<uint64_t>(offset), count,
                                  &sink);
@@ -2599,6 +2811,33 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
         }
       }
     }
+
+    if (!use_read_cache && shared_->config.read_wait_ms > 0) {
+      wait_for_preceding_direct_read(norm, static_cast<uint64_t>(obj_offset));
+    }
+    const std::pair<uint64_t, uint64_t> direct_span{
+        static_cast<uint64_t>(obj_offset),
+        static_cast<uint64_t>(obj_offset) + count};
+    if (!use_read_cache && shared_->config.read_wait_ms > 0) {
+      std::lock_guard<std::mutex> lk(shared_->inflight_read_mu);
+      shared_->inflight_reads[norm].push_back(direct_span);
+    }
+    DEFER({
+      if (!use_read_cache && shared_->config.read_wait_ms > 0) {
+        std::lock_guard<std::mutex> lk(shared_->inflight_read_mu);
+        auto it = shared_->inflight_reads.find(norm);
+        if (it != shared_->inflight_reads.end()) {
+          auto &vec = it->second;
+          for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
+            if (*vit == direct_span) {
+              vec.erase(vit);
+              break;
+            }
+          }
+          if (vec.empty()) shared_->inflight_reads.erase(it);
+        }
+      }
+    });
 
     FdSink sink(fd, fd_offset, count);
     ssize_t got = api_->download(item, static_cast<uint64_t>(obj_offset), count,
@@ -2761,7 +3000,8 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
         return -EISDIR;
       }
       if (st == IdPathCache::LookupStatus::kHit &&
-          (!cached_item.export_mime.empty() ||
+          ((!cached_item.export_mime.empty() &&
+            !api_->can_import_update(cached_item)) ||
            (shared_->config.large_file_read_only > 0 &&
             cached_item.size > shared_->config.large_file_read_only))) {
         return -EROFS;
@@ -2830,7 +3070,9 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
   }
   if (r == 0) {
     if (existing.is_dir) return -EISDIR;
-    if (!existing.export_mime.empty()) return -EROFS;
+    if (!existing.export_mime.empty() && !api_->can_import_update(existing)) {
+      return -EROFS;
+    }
     if (shared_->config.large_file_read_only > 0 &&
         existing.size > shared_->config.large_file_read_only) {
       return -EROFS;
@@ -3448,7 +3690,9 @@ int CloudDriveStore::begin_cloud_streaming_upload(std::string_view path,
   int r = resolve_path(norm, &existing);
   if (r == 0) {
     if (existing.is_dir) return -EISDIR;
-    if (!existing.export_mime.empty()) return -EROFS;
+    if (!existing.export_mime.empty()) {
+      return api_->can_import_update(existing) ? -EOPNOTSUPP : -EROFS;
+    }
     if (shared_->config.large_file_read_only > 0 &&
         existing.size > shared_->config.large_file_read_only) {
       return -EROFS;
@@ -4258,6 +4502,175 @@ int CloudDriveStore::invite_permission(std::string_view path,
                                  opts.send_notification, permission_id_out);
 }
 
+int CloudDriveStore::create_folders_batch(
+    std::string_view parent_path, const std::vector<std::string> &names) {
+  if (names.empty()) return 0;
+  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  std::string norm_parent = canonicalize_path(parent_path);
+  DriveItem parent;
+  int r = resolve_path(norm_parent, &parent);
+  if (r < 0) return r;
+  if (!parent.is_dir) return -ENOTDIR;
+  if (!parent.remote_drive_id.empty() || !parent.resource_key.empty()) {
+    api_->register_item_context(parent);
+  }
+  std::vector<DriveItem> created;
+  r = api_->create_folder_batch(parent.effective_id(), names, &created);
+  note_network_result(r);
+  for (size_t i = 0; i < created.size() && i < names.size(); i++) {
+    if (!created[i].id.empty()) {
+      shared_->id_cache->put(join_path(norm_parent, names[i]), created[i]);
+    }
+  }
+  shared_->save_meta_cache_if_dirty(false);
+  return r;
+}
+
+int CloudDriveStore::set_times_batch(
+    const std::vector<std::pair<std::string, int64_t>> &path_mtime_ms) {
+  if (path_mtime_ms.empty()) return 0;
+  if (shared_->config.no_modtime) return 0;
+  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  std::vector<std::pair<DriveItem, struct timespec>> updates;
+  std::vector<std::string> resolved_paths;
+  updates.reserve(path_mtime_ms.size());
+  resolved_paths.reserve(path_mtime_ms.size());
+  for (const auto &[raw_p, mtime_ms] : path_mtime_ms) {
+    if (mtime_ms < 0) continue;
+    std::string norm = canonicalize_path(raw_p);
+    DriveItem item;
+    int r = resolve_path(norm, &item);
+    if (r < 0) return r;
+    struct timespec ts {};
+    ts.tv_sec = mtime_ms / 1000;
+    ts.tv_nsec = (mtime_ms % 1000) * 1000000L;
+    updates.emplace_back(std::move(item), ts);
+    resolved_paths.push_back(std::move(norm));
+  }
+  if (updates.empty()) return 0;
+  std::vector<DriveItem> updated;
+  int r = api_->set_mtime_batch(updates, &updated);
+  note_network_result(r);
+  for (size_t i = 0; i < updated.size() && i < resolved_paths.size(); i++) {
+    if (!updated[i].id.empty()) {
+      shared_->id_cache->put(resolved_paths[i], updated[i]);
+    }
+  }
+  shared_->save_meta_cache_if_dirty(false);
+  return r;
+}
+
+int CloudDriveStore::prefetch_permissions_batch(
+    const std::vector<std::string> &paths) {
+  if (paths.empty()) return 0;
+  if (!shared_->config.metadata_permissions) return -ENODATA;
+  std::vector<DriveItem> items;
+  std::vector<std::string> resolved_paths;
+  items.reserve(paths.size());
+  resolved_paths.reserve(paths.size());
+  for (const auto &raw_p : paths) {
+    std::string norm = canonicalize_path(raw_p);
+    DriveItem item;
+    if (resolve_path(norm, &item) == 0 && item.permissions.empty()) {
+      items.push_back(std::move(item));
+      resolved_paths.push_back(std::move(norm));
+    }
+  }
+  if (items.empty()) return 0;
+  std::vector<std::string> perms;
+  int r = api_->get_permissions_batch(items, &perms);
+  note_network_result(r);
+  for (size_t i = 0; i < perms.size() && i < resolved_paths.size(); i++) {
+    if (!perms[i].empty()) {
+      items[i].permissions = std::move(perms[i]);
+      shared_->id_cache->put(resolved_paths[i], items[i]);
+    }
+  }
+  return r;
+}
+
+int CloudDriveStore::list_versions(std::string_view path,
+                                   std::vector<DriveFileVersion> *out) {
+  if (!out) return -EINVAL;
+  out->clear();
+  std::string norm = canonicalize_path(path);
+  DriveItem item;
+  int r = resolve_path(norm, &item);
+  if (r < 0) return r;
+  if (item.is_dir) return -EISDIR;
+  if (!item.remote_drive_id.empty() || !item.resource_key.empty()) {
+    api_->register_item_context(item);
+  }
+  r = api_->list_versions(item, out);
+  note_network_result(r);
+  return r;
+}
+
+int CloudDriveStore::restore_version(std::string_view path,
+                                     const std::string &version_id) {
+  if (version_id.empty()) return -EINVAL;
+  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  std::string norm = canonicalize_path(path);
+  if (shared_->journal) {
+    wait_or_drain_path(norm);
+  }
+  DriveItem item;
+  int r = resolve_path(norm, &item);
+  if (r < 0) return r;
+  if (item.is_dir) return -EISDIR;
+  if (!item.remote_drive_id.empty() || !item.resource_key.empty()) {
+    api_->register_item_context(item);
+  }
+  r = api_->restore_version(item, version_id);
+  note_network_result(r);
+  if (r < 0) return r;
+
+  if (shared_->id_cache) shared_->id_cache->erase(norm);
+  if (shared_->download_urls) shared_->download_urls->erase(item.id);
+  if (shared_->read_cache && !item.effective_id().empty()) {
+    shared_->read_cache->invalidate_item(item.effective_id());
+  }
+  shared_->save_meta_cache_if_dirty(false);
+  return 0;
+}
+
+int CloudDriveStore::empty_trash() {
+  if (is_offline()) return -EROFS;
+  int r = api_->empty_trash();
+  note_network_result(r);
+  if (r < 0) return r;
+  if (shared_->config.trashed_only) {
+    shared_->forget_all_caches();
+  }
+  return 0;
+}
+
+int CloudDriveStore::untrash_item(const std::string &item_id, DriveItem *out) {
+  if (item_id.empty()) return -EINVAL;
+  if (is_offline()) return -EROFS;
+  DriveItem restored;
+  int r = api_->untrash_item(item_id, &restored);
+  note_network_result(r);
+  if (r < 0) return r;
+  if (shared_->id_cache) {
+    std::string old_path;
+    if (shared_->id_cache->find_path_by_id(item_id, &old_path)) {
+      shared_->id_cache->erase(old_path);
+    }
+    if (!restored.parent_id.empty() && !restored.name.empty()) {
+      std::string ppath;
+      if (shared_->id_cache->find_path_by_id(restored.parent_id, &ppath)) {
+        shared_->id_cache->put(join_path(ppath, restored.name), restored);
+      }
+    } else if (shared_->config.trashed_only) {
+      shared_->id_cache->clear_keeping_root();
+    }
+  }
+  if (out) *out = std::move(restored);
+  shared_->save_meta_cache_if_dirty(false);
+  return 0;
+}
+
 int CloudDriveStore::list_dir_descendants(std::string_view path,
                                           std::vector<std::string> &results,
                                           std::function<bool()> checker,
@@ -4584,8 +4997,17 @@ int CloudDriveStore::statfs(struct statvfs *stbuf) {
 
 int CloudDriveStore::sync_remote_changes(
     std::vector<std::string> *invalidated_paths, bool force) {
-  if ((!force && shared_->config.change_poll_interval_sec == 0) ||
-      !api_->supports_change_polling()) {
+  if (shared_->force_poll_requested.exchange(false,
+                                             std::memory_order_acq_rel)) {
+    force = true;
+  }
+  if (!api_->supports_change_polling()) {
+    return 0;
+  }
+  if (shared_->config.use_socketio_changes) {
+    shared_->start_socketio_if_needed();
+  }
+  if (!force && shared_->config.change_poll_interval_sec == 0) {
     return 0;
   }
 

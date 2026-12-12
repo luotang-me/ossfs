@@ -399,6 +399,9 @@ class IObjStore {
   virtual uint64_t cloud_streaming_chunk_size() {
     return 0;
   }
+  virtual uint64_t cloud_write_wait_ms() const {
+    return 0;
+  }
   virtual int begin_cloud_streaming_upload(std::string_view path,
                                            uint64_t known_total_size,
                                            void **stream_ctx) {

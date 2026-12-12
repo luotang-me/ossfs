@@ -218,6 +218,9 @@ class OneDriveApi : public CloudApiBase {
                    ResponseSink *sink) override;
   int create_folder(const std::string &parent_id, std::string_view name,
                     DriveItem *out) override;
+  int create_folder_batch(const std::string &parent_id,
+                          const std::vector<std::string> &names,
+                          std::vector<DriveItem> *out) override;
   int upload_new(const std::string &parent_id, std::string_view name,
                  UploadSource *src, DriveItem *out,
                  UploadSessionState *state = nullptr) override;
@@ -251,8 +254,14 @@ class OneDriveApi : public CloudApiBase {
                       const std::string &version_id) override;
   int get_item_permissions(const DriveItem &item,
                            std::string *permissions_out) override;
+  int get_permissions_batch(const std::vector<DriveItem> &items,
+                            std::vector<std::string> *out) override;
   int init_change_token(std::string *token) override;
   int poll_changes(const std::string &token, ChangeFeedResult *out) override;
+  std::string fetch_push_notification_url() override {
+    if (ensure_drive() < 0) return {};
+    return ensure_socketio_subscription();
+  }
   int fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
                      std::string *change_token_out) override;
   bool supports_streaming_upload(uint64_t known_total_size = 0) const override {
@@ -1387,6 +1396,119 @@ int OneDriveApi::create_folder(const std::string &parent_id,
     sleep_us(retry_.delay_us(attempt));
   }
   return r;
+}
+
+int OneDriveApi::create_folder_batch(const std::string &parent_id,
+                                     const std::vector<std::string> &names,
+                                     std::vector<DriveItem> *out) {
+  if (out) {
+    out->clear();
+    out->resize(names.size());
+  }
+  if (names.empty()) return 0;
+  if (names.size() == 1) {
+    DriveItem created;
+    int r = create_folder(parent_id, names[0], &created);
+    if (r == 0 && out) (*out)[0] = std::move(created);
+    return r;
+  }
+  int r = ensure_drive();
+  if (r < 0) return r;
+
+  constexpr size_t kGraphBatchMax = 20;
+  const std::string d_id = drive_for_id(parent_id);
+  const std::string rel = "/drives/" + url_encode(d_id) + "/items/" +
+                          url_encode(parent_id) + "/children?$select=" +
+                          kSelect;
+  int first_err = 0;
+
+  for (size_t off = 0; off < names.size(); off += kGraphBatchMax) {
+    size_t end = std::min(names.size(), off + kGraphBatchMax);
+    std::string body = "{\"requests\":[";
+    for (size_t i = off; i < end; i++) {
+      if (i > off) body += ',';
+      std::string remote_name = to_remote_name(names[i]);
+      body += "{\"id\":\"" + std::to_string(i - off) +
+              "\",\"method\":\"POST\",\"url\":\"" + json_escape(rel) +
+              "\",\"headers\":{\"Content-Type\":\"application/json\"";
+      if (cfg_.bypass_shared_lock) {
+        body += ",\"Prefer\":\"bypass-shared-lock\"";
+      }
+      body += "},\"body\":{\"name\":\"" + json_escape(remote_name) +
+              "\",\"folder\":{},\"@microsoft.graph.conflictBehavior\":\"fail\"}}";
+    }
+    body += "]}";
+
+    HttpRequest req;
+    req.method = HttpMethod::kPost;
+    req.url = cfg_.api_base_url + "/$batch";
+    req.add_header("Content-Type", "application/json");
+    req.accept_gzip = true;
+    req.body = std::move(body);
+    HttpResponse resp;
+    int br = execute(req, resp);
+    if (br < 0 || !resp.ok()) {
+      for (size_t i = off; i < end; i++) {
+        DriveItem created;
+        int sr = create_folder(parent_id, names[i], &created);
+        if (sr == 0 && out) (*out)[i] = std::move(created);
+        else if (sr < 0 && first_err == 0) first_err = sr;
+      }
+      continue;
+    }
+
+    auto doc = parse_json(resp.body);
+    auto responses = doc ? doc["responses"] : JsonNode();
+    std::vector<bool> done(end - off, false);
+    uint64_t batch_cooldown_us = 0;
+    for (size_t k = 0; responses && k < responses.num_children(); k++) {
+      auto sub = responses[k];
+      std::string sid = json_str(sub["id"]);
+      int st = static_cast<int>(json_int(sub["status"], -1));
+      if (sid.empty()) continue;
+      char *ep = nullptr;
+      unsigned long idx = std::strtoul(sid.c_str(), &ep, 10);
+      if (!ep || *ep != '\0' || idx >= end - off) continue;
+      done[idx] = true;
+      if (st >= 200 && st < 300) {
+        DriveItem parsed;
+        if (parse_and_cache_item(sub["body"], &parsed)) {
+          if (!parsed.id.empty()) record_recent_mkdir(parsed.id);
+          if (out) (*out)[off + idx] = std::move(parsed);
+        }
+      } else {
+        if (st == 429 || st == 503 || st == 509) {
+          auto hdrs = sub["headers"];
+          std::string ra =
+              hdrs ? json_str(hdrs["Retry-After"], json_str(hdrs["retry-after"]))
+                   : std::string();
+          uint64_t cd = retry_.delay_us(1, ra);
+          if (cd > batch_cooldown_us) batch_cooldown_us = cd;
+        }
+        if (RetryPolicy::is_retryable_status(st) || st == 423 || st == 509) {
+          DriveItem created;
+          int sr = create_folder(parent_id, names[off + idx], &created);
+          if (sr == 0 && out) (*out)[off + idx] = std::move(created);
+          else if (sr < 0 && first_err == 0) first_err = sr;
+        } else {
+          int se = http_status_to_errno(st);
+          if (first_err == 0) first_err = se;
+        }
+      }
+    }
+    if (batch_cooldown_us > 0 && pacer_) {
+      pacer_->notify_throttle(batch_cooldown_us);
+    }
+    for (size_t k = 0; k < done.size(); k++) {
+      if (!done[k]) {
+        DriveItem created;
+        int sr = create_folder(parent_id, names[off + k], &created);
+        if (sr == 0 && out) (*out)[off + k] = std::move(created);
+        else if (sr < 0 && first_err == 0) first_err = sr;
+      }
+    }
+  }
+  return first_err;
 }
 
 int OneDriveApi::create_empty_file_fallback(const std::string &parent_id,
@@ -2621,6 +2743,34 @@ int OneDriveApi::restore_version(const DriveItem &item,
   return 0;
 }
 
+static std::string format_onedrive_permissions_values(JsonNode values) {
+  std::string out;
+  for (size_t i = 0; values && i < values.num_children(); i++) {
+    auto p = values[i];
+    std::string pid = json_str(p["id"]);
+    std::string roles_str;
+    auto roles = p["roles"];
+    for (size_t j = 0; roles && j < roles.num_children(); j++) {
+      std::string rv = json_str(roles[j]);
+      if (rv.empty()) continue;
+      if (!roles_str.empty()) roles_str += '+';
+      roles_str += rv;
+    }
+    std::string target = json_str(p["link"]["scope"]);
+    if (target.empty()) {
+      target = json_str(p["grantedToV2"]["user"]["email"]);
+    }
+    if (target.empty()) {
+      target = json_str(p["grantedTo"]["user"]["displayName"]);
+    }
+    if (pid.empty() && roles_str.empty() && target.empty()) continue;
+    if (!out.empty()) out += ',';
+    out += pid + ":" + roles_str;
+    if (!target.empty()) out += ":" + target;
+  }
+  return out;
+}
+
 int OneDriveApi::get_item_permissions(const DriveItem &item,
                                       std::string *permissions_out) {
   if (!cfg_.metadata_permissions) return -ENODATA;
@@ -2642,35 +2792,126 @@ int OneDriveApi::get_item_permissions(const DriveItem &item,
     auto doc = parse_json(resp.body);
     if (!doc) return -EPROTO;
 
-    auto values = doc["value"];
-    for (size_t i = 0; values && i < values.num_children(); i++) {
-      auto p = values[i];
-      std::string pid = json_str(p["id"]);
-      std::string roles_str;
-      auto roles = p["roles"];
-      for (size_t j = 0; roles && j < roles.num_children(); j++) {
-        std::string rv = json_str(roles[j]);
-        if (rv.empty()) continue;
-        if (!roles_str.empty()) roles_str += '+';
-        roles_str += rv;
-      }
-      std::string target = json_str(p["link"]["scope"]);
-      if (target.empty()) {
-        target = json_str(p["grantedToV2"]["user"]["email"]);
-      }
-      if (target.empty()) {
-        target = json_str(p["grantedTo"]["user"]["displayName"]);
-      }
-      if (pid.empty() && roles_str.empty() && target.empty()) continue;
+    std::string chunk = format_onedrive_permissions_values(doc["value"]);
+    if (!chunk.empty()) {
       if (!out.empty()) out += ',';
-      out += pid + ":" + roles_str;
-      if (!target.empty()) out += ":" + target;
+      out += chunk;
     }
     url = json_str(doc["@odata.nextLink"]);
   }
   if (out.empty()) return -ENODATA;
   *permissions_out = std::move(out);
   return 0;
+}
+
+int OneDriveApi::get_permissions_batch(const std::vector<DriveItem> &items,
+                                       std::vector<std::string> *out) {
+  if (out) {
+    out->clear();
+    out->resize(items.size());
+  }
+  if (!cfg_.metadata_permissions) return -ENODATA;
+  if (items.empty()) return 0;
+  if (items.size() == 1) {
+    std::string p;
+    int r = get_item_permissions(items[0], &p);
+    if (r == 0 && out) (*out)[0] = std::move(p);
+    return (r == -ENODATA) ? 0 : r;
+  }
+  int r = ensure_drive();
+  if (r < 0) return r;
+
+  constexpr size_t kGraphBatchMax = 20;
+  int first_err = 0;
+
+  for (size_t off = 0; off < items.size(); off += kGraphBatchMax) {
+    size_t end = std::min(items.size(), off + kGraphBatchMax);
+    std::string body = "{\"requests\":[";
+    for (size_t i = off; i < end; i++) {
+      if (i > off) body += ',';
+      register_item_context(items[i]);
+      const std::string drv = items[i].remote_drive_id.empty()
+                                  ? drive_for_id(items[i].id)
+                                  : items[i].remote_drive_id;
+      std::string rel = "/drives/" + url_encode(drv) + "/items/" +
+                        url_encode(items[i].id) + "/permissions";
+      body += "{\"id\":\"" + std::to_string(i - off) +
+              "\",\"method\":\"GET\",\"url\":\"" + json_escape(rel) + "\"}";
+    }
+    body += "]}";
+
+    HttpRequest req;
+    req.method = HttpMethod::kPost;
+    req.url = cfg_.api_base_url + "/$batch";
+    req.add_header("Content-Type", "application/json");
+    req.accept_gzip = true;
+    req.body = std::move(body);
+    HttpResponse resp;
+    int br = execute(req, resp);
+    if (br < 0 || !resp.ok()) {
+      for (size_t i = off; i < end; i++) {
+        std::string p;
+        int sr = get_item_permissions(items[i], &p);
+        if (sr == 0 && out) (*out)[i] = std::move(p);
+        else if (sr < 0 && sr != -ENODATA && first_err == 0) first_err = sr;
+      }
+      continue;
+    }
+
+    auto doc = parse_json(resp.body);
+    auto responses = doc ? doc["responses"] : JsonNode();
+    std::vector<bool> done(end - off, false);
+    uint64_t batch_cooldown_us = 0;
+    for (size_t k = 0; responses && k < responses.num_children(); k++) {
+      auto sub = responses[k];
+      std::string sid = json_str(sub["id"]);
+      int st = static_cast<int>(json_int(sub["status"], -1));
+      if (sid.empty()) continue;
+      char *ep = nullptr;
+      unsigned long idx = std::strtoul(sid.c_str(), &ep, 10);
+      if (!ep || *ep != '\0' || idx >= end - off) continue;
+      done[idx] = true;
+      if (st >= 200 && st < 300) {
+        auto sub_body = sub["body"];
+        std::string formatted =
+            format_onedrive_permissions_values(sub_body["value"]);
+        if (!json_str(sub_body["@odata.nextLink"]).empty()) {
+          std::string full_p;
+          if (get_item_permissions(items[off + idx], &full_p) == 0) {
+            formatted = std::move(full_p);
+          }
+        }
+        if (out) (*out)[off + idx] = std::move(formatted);
+      } else {
+        if (st == 429 || st == 503 || st == 509) {
+          auto hdrs = sub["headers"];
+          std::string ra =
+              hdrs ? json_str(hdrs["Retry-After"], json_str(hdrs["retry-after"]))
+                   : std::string();
+          uint64_t cd = retry_.delay_us(1, ra);
+          if (cd > batch_cooldown_us) batch_cooldown_us = cd;
+        }
+        if (RetryPolicy::is_retryable_status(st) || st == 509) {
+          std::string p;
+          int sr = get_item_permissions(items[off + idx], &p);
+          if (sr == 0 && out) (*out)[off + idx] = std::move(p);
+          else if (sr < 0 && sr != -ENODATA && first_err == 0) first_err = sr;
+        }
+      }
+    }
+    if (batch_cooldown_us > 0 && pacer_) {
+      pacer_->notify_throttle(batch_cooldown_us);
+    }
+    for (size_t k = 0; k < done.size(); k++) {
+      if (!done[k]) {
+        std::string p;
+        int sr = get_item_permissions(items[off + k], &p);
+        if (sr == 0 && out) (*out)[off + k] = std::move(p);
+        else if (sr < 0 && sr != -ENODATA && first_err == 0) first_err = sr;
+      }
+    }
+  }
+  return first_err;
 }
 
 int OneDriveApi::init_change_token(std::string *token) {

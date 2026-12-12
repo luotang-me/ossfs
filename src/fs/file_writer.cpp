@@ -1427,6 +1427,14 @@ int OssRandomWriter::open() {
     inode_->rw_ctx->stream_eligible = true;
     inode_->rw_ctx->stream_written = 0;
     inode_->rw_ctx->stream_known_total = 0;
+    if (fs_->bg_vcpu_env_.bg_obj_store_env) {
+      auto bg_ctx = fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
+      if (bg_ctx.obj_store) {
+        inode_->rw_ctx->stream_write_wait_ms =
+            bg_ctx.obj_store->cloud_write_wait_ms();
+      }
+    }
+    inode_->rw_ctx->notify_stream_progress();
   }
 
   return 0;
@@ -1490,6 +1498,7 @@ int OssRandomWriter::materialize_stream_buf() {
   ctx->stream_written = 0;
   ctx->stream_known_total = 0;
   ctx->stream_eligible = false;
+  ctx->notify_stream_progress();
   return 0;
 }
 
@@ -1534,6 +1543,36 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
         "pwrite exceeds max file size `: file: ` nodeid `, offset `, count `",
         max_file_size, upload_path_, inode_->nodeid, offset, count);
     return -EFBIG;
+  }
+
+  // Out-of-order concurrent FUSE write wait (rclone --vfs-write-wait style):
+  // when streaming upload is active and a concurrent write arrives ahead of
+  // stream_written, release inode_lock briefly (up to stream_write_wait_ms) so
+  // the preceding sequential writer can commit first.
+  if (inode_->rw_ctx && inode_->rw_ctx->stream_eligible &&
+      inode_->rw_ctx->stream_error == 0 && inode_->rw_ctx->ref_count == 1 &&
+      inode_->rw_ctx->stream_write_wait_ms > 0 &&
+      off_u > inode_->rw_ctx->stream_written &&
+      (inode_->rw_ctx->stream_known_total == 0 ||
+       off_u + count <= inode_->rw_ctx->stream_known_total)) {
+    auto *ctx = inode_->rw_ctx;
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(ctx->stream_write_wait_ms);
+    while (ctx->stream_eligible && ctx->stream_error == 0 &&
+           ctx->ref_count == 1 && off_u > ctx->stream_written) {
+      if (std::chrono::steady_clock::now() >= deadline) break;
+      inode_->inode_lock.unlock();
+      {
+        std::unique_lock<std::mutex> wlk(ctx->stream_wait_mu);
+        ctx->stream_wait_cv.wait_until(wlk, deadline, [&]() {
+          return !ctx->stream_eligible_atomic.load(std::memory_order_acquire) ||
+                 ctx->stream_written_atomic.load(std::memory_order_acquire) >=
+                     off_u;
+        });
+      }
+      inode_->inode_lock.lock();
+      if (inode_->rw_ctx != ctx) break;
+    }
   }
 
   const bool was_clean = !inode_->is_dirty;
@@ -1582,6 +1621,7 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
         abort_active_stream();
         ctx->stream_buf.clear();
         ctx->stream_error = -ESPIPE;
+        ctx->notify_stream_progress();
         written = -ESPIPE;
         return -ESPIPE;
       }
@@ -1601,6 +1641,7 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
         }
       }
       ctx->stream_written += count;
+      ctx->notify_stream_progress();
       if (end > inode_->attr.size) inode_->attr.size = end;
       written = static_cast<ssize_t>(count);
 
@@ -1665,6 +1706,7 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
           abort_active_stream();
           ctx->stream_buf.clear();
           ctx->stream_error = wr;
+          ctx->notify_stream_progress();
           written = wr;
           return wr;
         }

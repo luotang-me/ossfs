@@ -15,6 +15,7 @@
  */
 
 #include "cd_util.h"
+#include "cd_unicode_nfc.h"
 
 #include <errno.h>
 
@@ -898,118 +899,207 @@ std::string decode_baidu_name(std::string_view name) {
   return out;
 }
 
-std::string normalize_utf8_nfc_basic(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (size_t i = 0; i < s.size();) {
-    unsigned char base = static_cast<unsigned char>(s[i]);
-    if (base < 0x80 && i + 2 < s.size() &&
-        static_cast<uint8_t>(s[i + 1]) == 0xCC) {
-      uint8_t comb = static_cast<uint8_t>(s[i + 2]);
-      uint32_t composed = 0;
-      switch (base) {
-        case 'A':
-          if (comb == 0x80) composed = 0xC0;
-          else if (comb == 0x81) composed = 0xC1;
-          else if (comb == 0x82) composed = 0xC2;
-          else if (comb == 0x83) composed = 0xC3;
-          else if (comb == 0x88) composed = 0xC4;
-          else if (comb == 0x8A) composed = 0xC5;
-          break;
-        case 'a':
-          if (comb == 0x80) composed = 0xE0;
-          else if (comb == 0x81) composed = 0xE1;
-          else if (comb == 0x82) composed = 0xE2;
-          else if (comb == 0x83) composed = 0xE3;
-          else if (comb == 0x88) composed = 0xE4;
-          else if (comb == 0x8A) composed = 0xE5;
-          break;
-        case 'C':
-          if (comb == 0xA7) composed = 0xC7;
-          break;
-        case 'c':
-          if (comb == 0xA7) composed = 0xE7;
-          break;
-        case 'E':
-          if (comb == 0x80) composed = 0xC8;
-          else if (comb == 0x81) composed = 0xC9;
-          else if (comb == 0x82) composed = 0xCA;
-          else if (comb == 0x88) composed = 0xCB;
-          break;
-        case 'e':
-          if (comb == 0x80) composed = 0xE8;
-          else if (comb == 0x81) composed = 0xE9;
-          else if (comb == 0x82) composed = 0xEA;
-          else if (comb == 0x88) composed = 0xEB;
-          break;
-        case 'I':
-          if (comb == 0x80) composed = 0xCC;
-          else if (comb == 0x81) composed = 0xCD;
-          else if (comb == 0x82) composed = 0xCE;
-          else if (comb == 0x88) composed = 0xCF;
-          break;
-        case 'i':
-          if (comb == 0x80) composed = 0xEC;
-          else if (comb == 0x81) composed = 0xED;
-          else if (comb == 0x82) composed = 0xEE;
-          else if (comb == 0x88) composed = 0xEF;
-          break;
-        case 'N':
-          if (comb == 0x83) composed = 0xD1;
-          break;
-        case 'n':
-          if (comb == 0x83) composed = 0xF1;
-          break;
-        case 'O':
-          if (comb == 0x80) composed = 0xD2;
-          else if (comb == 0x81) composed = 0xD3;
-          else if (comb == 0x82) composed = 0xD4;
-          else if (comb == 0x83) composed = 0xD5;
-          else if (comb == 0x88) composed = 0xD6;
-          break;
-        case 'o':
-          if (comb == 0x80) composed = 0xF2;
-          else if (comb == 0x81) composed = 0xF3;
-          else if (comb == 0x82) composed = 0xF4;
-          else if (comb == 0x83) composed = 0xF5;
-          else if (comb == 0x88) composed = 0xF6;
-          break;
-        case 'U':
-          if (comb == 0x80) composed = 0xD9;
-          else if (comb == 0x81) composed = 0xDA;
-          else if (comb == 0x82) composed = 0xDB;
-          else if (comb == 0x88) composed = 0xDC;
-          break;
-        case 'u':
-          if (comb == 0x80) composed = 0xF9;
-          else if (comb == 0x81) composed = 0xFA;
-          else if (comb == 0x82) composed = 0xFB;
-          else if (comb == 0x88) composed = 0xFC;
-          break;
-        case 'Y':
-          if (comb == 0x81) composed = 0xDD;
-          break;
-        case 'y':
-          if (comb == 0x81) composed = 0xFD;
-          else if (comb == 0x88) composed = 0xFF;
-          break;
-        default:
-          break;
+namespace {
+
+// Hangul syllable composition/decomposition constants (Unicode Standard §3.12).
+constexpr uint32_t kHangulSBase = 0xAC00;
+constexpr uint32_t kHangulLBase = 0x1100;
+constexpr uint32_t kHangulVBase = 0x1161;
+constexpr uint32_t kHangulTBase = 0x11A7;
+constexpr uint32_t kHangulLCount = 19;
+constexpr uint32_t kHangulVCount = 21;
+constexpr uint32_t kHangulTCount = 28;
+constexpr uint32_t kHangulNCount = kHangulVCount * kHangulTCount;  // 588
+constexpr uint32_t kHangulSCount = kHangulLCount * kHangulNCount;  // 11172
+
+void decompose_canonical_recursive(uint32_t cp, std::vector<uint32_t> *out) {
+  // Hangul precomposed syllable -> L + V (+ T)
+  if (cp >= kHangulSBase && cp < kHangulSBase + kHangulSCount) {
+    uint32_t s_idx = cp - kHangulSBase;
+    out->push_back(kHangulLBase + s_idx / kHangulNCount);
+    out->push_back(kHangulVBase + (s_idx % kHangulNCount) / kHangulTCount);
+    uint32_t t = s_idx % kHangulTCount;
+    if (t > 0) out->push_back(kHangulTBase + t);
+    return;
+  }
+  const auto *de = unicode_nfc::lookup_decomp(cp);
+  if (!de) {
+    out->push_back(cp);
+    return;
+  }
+  decompose_canonical_recursive(de->c1, out);
+  if (de->c2 != 0) {
+    decompose_canonical_recursive(de->c2, out);
+  }
+}
+
+uint32_t compose_pair_uax15(uint32_t c1, uint32_t c2) {
+  // Hangul L + V -> LV syllable
+  if (c1 >= kHangulLBase && c1 < kHangulLBase + kHangulLCount &&
+      c2 >= kHangulVBase && c2 < kHangulVBase + kHangulVCount) {
+    uint32_t l_idx = c1 - kHangulLBase;
+    uint32_t v_idx = c2 - kHangulVBase;
+    return kHangulSBase + (l_idx * kHangulVCount + v_idx) * kHangulTCount;
+  }
+  // Hangul LV + T -> LVT syllable
+  if (c1 >= kHangulSBase && c1 < kHangulSBase + kHangulSCount &&
+      ((c1 - kHangulSBase) % kHangulTCount) == 0 &&
+      c2 > kHangulTBase && c2 < kHangulTBase + kHangulTCount) {
+    return c1 + (c2 - kHangulTBase);
+  }
+  return unicode_nfc::lookup_comp(c1, c2);
+}
+
+// Decodes one UTF-8 sequence starting at s[pos]. Returns false on invalid UTF-8
+// (caller preserves raw byte untouched).
+bool decode_utf8_at(std::string_view s, size_t pos, uint32_t *cp_out,
+                    size_t *len_out) {
+  unsigned char b0 = static_cast<unsigned char>(s[pos]);
+  if (b0 < 0x80) {
+    *cp_out = b0;
+    *len_out = 1;
+    return true;
+  }
+  if ((b0 & 0xE0) == 0xC0 && pos + 1 < s.size()) {
+    unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+    if ((b1 & 0xC0) != 0x80) return false;
+    uint32_t cp = (static_cast<uint32_t>(b0 & 0x1F) << 6) | (b1 & 0x3F);
+    if (cp < 0x80) return false;
+    *cp_out = cp;
+    *len_out = 2;
+    return true;
+  }
+  if ((b0 & 0xF0) == 0xE0 && pos + 2 < s.size()) {
+    unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+    unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
+    if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+    uint32_t cp = (static_cast<uint32_t>(b0 & 0x0F) << 12) |
+                  (static_cast<uint32_t>(b1 & 0x3F) << 6) | (b2 & 0x3F);
+    if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+    *cp_out = cp;
+    *len_out = 3;
+    return true;
+  }
+  if ((b0 & 0xF8) == 0xF0 && pos + 3 < s.size()) {
+    unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+    unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
+    unsigned char b3 = static_cast<unsigned char>(s[pos + 3]);
+    if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
+      return false;
+    }
+    uint32_t cp = (static_cast<uint32_t>(b0 & 0x07) << 18) |
+                  (static_cast<uint32_t>(b1 & 0x3F) << 12) |
+                  (static_cast<uint32_t>(b2 & 0x3F) << 6) | (b3 & 0x3F);
+    if (cp < 0x10000 || cp > 0x10FFFF) return false;
+    *cp_out = cp;
+    *len_out = 4;
+    return true;
+  }
+  return false;
+}
+
+void flush_nfc_chunk(std::vector<uint32_t> &cps, std::string *out) {
+  if (cps.empty()) return;
+
+  // Step 1: Canonical Decomposition (NFD).
+  std::vector<uint32_t> nfd;
+  nfd.reserve(cps.size() + 4);
+  for (uint32_t cp : cps) {
+    decompose_canonical_recursive(cp, &nfd);
+  }
+  cps.clear();
+
+  // Step 2: Canonical Ordering (stable insertion sort by CCC on runs of ccc>0).
+  for (size_t i = 0; i < nfd.size();) {
+    if (unicode_nfc::lookup_ccc(nfd[i]) == 0) {
+      i++;
+      continue;
+    }
+    size_t j = i + 1;
+    while (j < nfd.size() && unicode_nfc::lookup_ccc(nfd[j]) > 0) j++;
+    for (size_t k = i + 1; k < j; k++) {
+      uint32_t key_cp = nfd[k];
+      uint8_t key_ccc = unicode_nfc::lookup_ccc(key_cp);
+      size_t m = k;
+      while (m > i && unicode_nfc::lookup_ccc(nfd[m - 1]) > key_ccc) {
+        nfd[m] = nfd[m - 1];
+        m--;
       }
-      if (composed != 0) {
-        append_utf8_codepoint(&out, composed);
-        i += 3;
+      nfd[m] = key_cp;
+    }
+    i = j;
+  }
+
+  // Step 3: Canonical Composition (UAX #15 D117).
+  size_t starter_idx = 0;
+  uint8_t last_ccc = 0;
+  bool have_starter = false;
+  size_t write_idx = 0;
+  for (size_t i = 0; i < nfd.size(); i++) {
+    uint32_t ch = nfd[i];
+    uint8_t ccc = unicode_nfc::lookup_ccc(ch);
+    if (have_starter && (last_ccc < ccc || last_ccc == 0)) {
+      uint32_t comp = compose_pair_uax15(nfd[starter_idx], ch);
+      if (comp != 0) {
+        nfd[starter_idx] = comp;
         continue;
       }
     }
-    out.push_back(s[i++]);
+    if (ccc == 0) {
+      starter_idx = write_idx;
+      have_starter = true;
+      last_ccc = 0;
+    } else {
+      last_ccc = ccc;
+    }
+    nfd[write_idx++] = ch;
   }
+  nfd.resize(write_idx);
+
+  // Step 4: Encode back to UTF-8.
+  for (uint32_t cp : nfd) {
+    append_utf8_codepoint(out, cp);
+  }
+}
+
+}  // namespace
+
+std::string normalize_utf8_nfc(std::string_view s) {
+  bool all_ascii = true;
+  for (unsigned char c : s) {
+    if (c >= 0x80) {
+      all_ascii = false;
+      break;
+    }
+  }
+  if (all_ascii) return std::string(s);
+
+  std::string out;
+  out.reserve(s.size());
+  std::vector<uint32_t> chunk;
+  chunk.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    uint32_t cp = 0;
+    size_t clen = 0;
+    if (decode_utf8_at(s, i, &cp, &clen)) {
+      chunk.push_back(cp);
+      i += clen;
+    } else {
+      flush_nfc_chunk(chunk, &out);
+      out.push_back(s[i++]);
+    }
+  }
+  flush_nfc_chunk(chunk, &out);
   return out;
+}
+
+std::string normalize_utf8_nfc_basic(std::string_view s) {
+  return normalize_utf8_nfc(s);
 }
 
 bool utf8_names_equivalent_nfc(std::string_view a, std::string_view b) {
   if (a == b) return true;
-  return normalize_utf8_nfc_basic(a) == normalize_utf8_nfc_basic(b);
+  return normalize_utf8_nfc(a) == normalize_utf8_nfc(b);
 }
 
 size_t utf16_code_unit_length(std::string_view utf8) {

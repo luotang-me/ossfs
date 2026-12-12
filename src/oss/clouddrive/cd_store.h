@@ -29,6 +29,7 @@
 #include "cd_journal.h"
 #include "cd_oauth.h"
 #include "cd_read_cache.h"
+#include "cd_socketio.h"
 #include "oss/obj_store.h"
 
 namespace OssFileSystem {
@@ -112,6 +113,26 @@ struct CloudDriveShared {
   void notify_async_workers();
   void notify_async_done();
   void stop_async_workers(uint64_t flush_timeout_sec);
+
+  // Optional store factory override used by live admin RPC commands
+  // (cd-versions, cd-restore-version, cd-empty-trash, cd-untrash). When unset,
+  // falls back to creating a short-lived worker store from async_worker_opts.
+  std::mutex admin_rpc_mu;
+  std::function<std::unique_ptr<class CloudDriveStore>()> admin_store_factory;
+  int run_admin_store_op(const std::function<int(class CloudDriveStore *)> &fn);
+
+  // Optional real-time Socket.IO WebSocket push client (OneDrive
+  // /root/subscriptions/socketIo). Started once when use_socketio_changes=true.
+  std::mutex socketio_mu;
+  std::unique_ptr<SocketIoPushClient> socketio_client;
+  void start_socketio_if_needed();
+  void stop_socketio();
+
+  // Per-path in-flight direct read ranges for non-read_cache read_wait_ms
+  // out-of-order sequential coordination (never held across network I/O).
+  std::mutex inflight_read_mu;
+  std::unordered_map<std::string, std::vector<std::pair<uint64_t, uint64_t>>>
+      inflight_reads;
 };
 
 // Loads config from config_path (merging proxy/timeout/user_agent overrides
@@ -228,8 +249,13 @@ class CloudDriveStore : public IObjStore {
                                      RecoveryReport *rep);
 
   uint64_t recommended_health_check_interval_us() const override {
-    if (shared_->config.change_poll_interval_sec > 0 &&
-        api_->supports_change_polling()) {
+    if (!api_->supports_change_polling()) return 0;
+    if (shared_->config.use_socketio_changes &&
+        shared_->config.provider == Provider::kOneDrive &&
+        !shared_->config.shared_with_me && shared_->config.region != "cn") {
+      return 1000000ULL;
+    }
+    if (shared_->config.change_poll_interval_sec > 0) {
       uint64_t sec = std::max<uint64_t>(1, shared_->config.change_poll_interval_sec);
       return std::min<uint64_t>(30ULL * 1000000ULL, sec * 1000000ULL);
     }
@@ -252,6 +278,14 @@ class CloudDriveStore : public IObjStore {
   // provider batch RPCs. Returns the number of refreshed entries or <0 on error.
   int revalidate_paths_batch(const std::vector<std::string> &paths);
 
+  // Batch folder creation, mtime update, and permission warm-up using provider
+  // native batch endpoints (OneDrive /$batch, Google Drive /batch/drive/v3).
+  int create_folders_batch(std::string_view parent_path,
+                           const std::vector<std::string> &names);
+  int set_times_batch(
+      const std::vector<std::pair<std::string, int64_t>> &path_mtime_ms);
+  int prefetch_permissions_batch(const std::vector<std::string> &paths);
+
   // Creates (or returns) a public share link URL for path.
   int create_public_link(std::string_view path, std::string *url_out);
   int create_public_link(std::string_view path, const ShareLinkOptions &opts,
@@ -260,6 +294,16 @@ class CloudDriveStore : public IObjStore {
   int revoke_permission(std::string_view path, const std::string &permission_id);
   int invite_permission(std::string_view path, const ShareLinkOptions &opts,
                         std::string *permission_id_out = nullptr);
+
+  // Lists remote file versions (e.g. OneDrive /versions) and restores a
+  // previous version by ID (invalidating metadata/URL/read caches).
+  int list_versions(std::string_view path,
+                    std::vector<DriveFileVersion> *out);
+  int restore_version(std::string_view path, const std::string &version_id);
+
+  // Remote trash management (e.g. Google Drive emptyTrash / untrash).
+  int empty_trash();
+  int untrash_item(const std::string &item_id, DriveItem *out = nullptr);
 
   int is_dir_empty(std::string_view path, bool &is_empty) override;
 
@@ -291,6 +335,9 @@ class CloudDriveStore : public IObjStore {
   bool supports_cloud_streaming_upload(
       uint64_t known_total_size = 0) const override;
   uint64_t cloud_streaming_chunk_size() override;
+  uint64_t cloud_write_wait_ms() const override {
+    return shared_ ? shared_->config.write_wait_ms : 0;
+  }
   int begin_cloud_streaming_upload(std::string_view path,
                                    uint64_t known_total_size,
                                    void **stream_ctx) override;
@@ -357,6 +404,7 @@ class CloudDriveStore : public IObjStore {
                                 const std::string &rc_key, uint64_t offset,
                                 uint64_t count, bool *need_retry_enoent,
                                 bool *fallback_direct);
+  void wait_for_preceding_direct_read(const std::string &norm, uint64_t offset);
   void maybe_record_discovered_md5(const std::string &norm,
                                    const DriveItem &item);
 

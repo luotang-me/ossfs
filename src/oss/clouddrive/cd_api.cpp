@@ -285,6 +285,45 @@ int ICloudDriveApi::set_mtime_batch(
   return first_err;
 }
 
+int ICloudDriveApi::create_folder_batch(const std::string &parent_id,
+                                        const std::vector<std::string> &names,
+                                        std::vector<DriveItem> *out) {
+  if (out) {
+    out->clear();
+    out->resize(names.size());
+  }
+  int first_err = 0;
+  for (size_t i = 0; i < names.size(); i++) {
+    DriveItem created;
+    int r = create_folder(parent_id, names[i], &created);
+    if (r == 0) {
+      if (out) (*out)[i] = std::move(created);
+    } else if (first_err == 0) {
+      first_err = r;
+    }
+  }
+  return first_err;
+}
+
+int ICloudDriveApi::get_permissions_batch(const std::vector<DriveItem> &items,
+                                          std::vector<std::string> *out) {
+  if (out) {
+    out->clear();
+    out->resize(items.size());
+  }
+  int first_err = 0;
+  for (size_t i = 0; i < items.size(); i++) {
+    std::string perms;
+    int r = get_item_permissions(items[i], &perms);
+    if (r == 0) {
+      if (out) (*out)[i] = std::move(perms);
+    } else if (r != -ENODATA && first_err == 0) {
+      first_err = r;
+    }
+  }
+  return first_err;
+}
+
 CloudApiBase::CloudApiBase(const CloudDriveConfig &cfg,
                            std::shared_ptr<OAuthTokenManager> tokens,
                            std::unique_ptr<IHttpTransport> transport)

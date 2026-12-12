@@ -204,10 +204,12 @@ std::string decode_gdrive_name(std::string_view name);
 std::string encode_baidu_name(std::string_view name);
 std::string decode_baidu_name(std::string_view name);
 
-// Checks whether two UTF-8 strings are equal (with lightweight ASCII/common
-// Latin NFD combining acute/grave/umlaut/tilde/ring/cedilla normalization so
-// macOS NFD filenames match OneDrive NFC names).
+// Full UAX #15 Unicode NFC normalization (zero external dependencies; covers
+// Latin, Greek, Cyrillic, Japanese Hiragana/Katakana Dakuten/Handakuten,
+// algorithmic Korean Hangul Jamo L+V+T, Vietnamese stacked accents, etc.) so
+// macOS NFD filenames match cloud NFC names.
 bool utf8_names_equivalent_nfc(std::string_view a, std::string_view b);
+std::string normalize_utf8_nfc(std::string_view s);
 std::string normalize_utf8_nfc_basic(std::string_view s);
 
 // Returns the number of UTF-16 code units required to represent a UTF-8 string
