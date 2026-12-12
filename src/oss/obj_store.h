@@ -551,6 +551,25 @@ class IObjStore {
     (void)version_out;
     return -ENOSYS;
   }
+
+  // Optional thread-safe, zero-network fast paths for cached xattr reads so
+  // FUSE worker / io_uring ring threads avoid cross-thread executor hops on
+  // cache hits. Returns -EAGAIN when a background/network lookup is required.
+  virtual int try_get_cached_xattr(std::string_view path, const char *name,
+                                   char *value, size_t size) {
+    (void)path;
+    (void)name;
+    (void)value;
+    (void)size;
+    return -EAGAIN;
+  }
+  virtual int try_list_cached_xattr(std::string_view path, char *list,
+                                    size_t size) {
+    (void)path;
+    (void)list;
+    (void)size;
+    return -EAGAIN;
+  }
 };
 
 IObjStore *new_obj_store(const char *key, const char *key_secret,

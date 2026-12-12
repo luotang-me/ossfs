@@ -5834,6 +5834,86 @@ int CloudDriveStore::try_open_full_read_cache_fd(std::string_view path,
   return r;
 }
 
+int CloudDriveStore::try_get_cached_xattr(std::string_view path,
+                                          const char *name, char *value,
+                                          size_t size) {
+  if (!name || name[0] == '\0') return -EINVAL;
+  if (!shared_ || !shared_->id_cache) return -EAGAIN;
+  std::string norm = canonicalize_path(path);
+  DriveItem item;
+  if (!shared_->id_cache->get(norm, &item)) {
+    if (shared_->journal) {
+      UploadJournalEntry pending;
+      if (shared_->journal->find_active_for_path(norm, &pending)) {
+        item.id = pending.target_id;
+        item.name = pending.name;
+        item.version =
+            UploadJournal::synthetic_etag_for_sha(pending.content_sha256);
+      } else {
+        return -EAGAIN;
+      }
+    } else {
+      return -EAGAIN;
+    }
+  }
+  if (std::string_view(name) == "user.clouddrive.permissions" &&
+      item.permissions.empty() && shared_->config.metadata_permissions) {
+    return -EAGAIN;
+  }
+  auto attrs = build_cloud_xattrs(api_->provider(), item, shared_->journal.get(),
+                                  norm);
+  for (const auto &kv : attrs) {
+    if (kv.first == name) {
+      if (size == 0) return static_cast<int>(kv.second.size());
+      if (size < kv.second.size()) return -ERANGE;
+      if (!kv.second.empty()) {
+        memcpy(value, kv.second.data(), kv.second.size());
+      }
+      return static_cast<int>(kv.second.size());
+    }
+  }
+  return -ENODATA;
+}
+
+int CloudDriveStore::try_list_cached_xattr(std::string_view path, char *list,
+                                           size_t size) {
+  if (!shared_ || !shared_->id_cache) return -EAGAIN;
+  std::string norm = canonicalize_path(path);
+  DriveItem item;
+  if (!shared_->id_cache->get(norm, &item)) {
+    if (shared_->journal) {
+      UploadJournalEntry pending;
+      if (shared_->journal->find_active_for_path(norm, &pending)) {
+        item.id = pending.target_id;
+        item.name = pending.name;
+        item.version =
+            UploadJournal::synthetic_etag_for_sha(pending.content_sha256);
+      } else {
+        return -EAGAIN;
+      }
+    } else {
+      return -EAGAIN;
+    }
+  }
+  if (item.permissions.empty() && shared_->config.metadata_permissions &&
+      api_->provider() == Provider::kOneDrive) {
+    return -EAGAIN;
+  }
+  auto attrs = build_cloud_xattrs(api_->provider(), item, shared_->journal.get(),
+                                  norm);
+  std::string buf;
+  for (const auto &kv : attrs) {
+    buf.append(kv.first);
+    buf.push_back('\0');
+  }
+  if (size == 0) return static_cast<int>(buf.size());
+  if (size < buf.size()) return -ERANGE;
+  if (!buf.empty()) {
+    memcpy(list, buf.data(), buf.size());
+  }
+  return static_cast<int>(buf.size());
+}
+
 int CloudDriveStore::list_dir_descendants(std::string_view path,
                                           std::vector<std::string> &results,
                                           std::function<bool()> checker,

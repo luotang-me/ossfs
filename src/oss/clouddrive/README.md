@@ -503,7 +503,7 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
   `cd-cloud-dl list`, `ossfs2 link` + `--revoke`, `trashed_only` + `cd-untrash`;
   standalone Cookie-only zero-OAuth list, `/api/categorylist`, `mkdir`, upload,
   `rename`, cold `locatedownload` CDN SHA-256 readback, recursive delete),
-  alongside **236/236** full offline unit & accelerated soak tests (`129`
+  alongside **237/237** full offline unit & accelerated soak tests (`130`
   CloudDrive + `107` non-CloudDrive core OSSFS suites, `0` failures / `0` skips)
   and **231/231** ASan + LSan (`detect_leaks=1`) + UBSan (`halt_on_error=1`)
   clean pass with `0` memory errors, `0` leaks, and `0` UB, plus P0/P1/P2 FUSE
@@ -522,23 +522,31 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
   (`--fuse_passthrough=true` + optional `-DOSSFS_LIBFUSE_PREFIX=/opt/libfuse-3.18`
   with `libfuse 3.18.3` + `FusePassthroughTracker` enforcing shared per-inode
   `backing_id`, non-passthrough mutual exclusion, version invalidation, and
-  `FUSE_BACKING_STACKED_OVER`: verified live on `Linux 6.12.118` `proto=7.41`
-  lifting 1 MiB hot reads `2,988.9 → 7,259.0 MB/s` **2.43×** peak
-  **`8,652.9 MB/s`**, 8-thread 64 KiB `5,588 → 76,567 IOPS` **13.70×**, and
-  8-thread 4 KiB `7,957 → 135,507 IOPS` **17.03×** over P0 `SPLICE_WRITE`),
-  and P2 **`FUSE_CAP_DIRECT_IO_ALLOW_MMAP`** (Linux 6.2+, live-verified fixing
-  `MAP_SHARED` `mmap()` `-ENODEV` under `--direct_io=true`),
+  `FUSE_BACKING_STACKED_OVER`: verified live on `Linux 6.12.118` `proto=7.41` &
+  `Linux 7.3.5` `proto=7.46` reaching `10,570 MB/s` avg / `12,594 MB/s` peak
+  1 MiB reads, `117.8k–131.0k IOPS` 8-thread 64 KiB, and `125.7k–135.5k IOPS`
+  8-thread 4 KiB), and P2 **`FUSE_CAP_DIRECT_IO_ALLOW_MMAP`** (Linux 6.2+,
+  live-verified fixing `MAP_SHARED` `mmap()` `-ENODEV` under `--direct_io=true`),
   **`FUSE_IO_URING`** (Linux 6.14+ / `libfuse 3.18.3` `HAVE_URING` + `SQE128`
-  via `--fuse_io_uring={off|auto|on}` & `--fuse_io_uring_q_depth`, auto-probing
-  `/sys/module/fuse/parameters/enable_uring` with verified graceful fallback on
-  Linux 6.12), and **zero-copy `FUSE_CAP_SPLICE_READ` write staging**
-  (`fuse_bufvec_to_fd()` eliminating per-write `1 MiB` heap allocations and
-  splicing pipe buffers straight into `staging_fd`: `429.8 MB/s` 1 MiB writes
-  with `--writeback_cache=false`, plus `2.78×` 512 B / `1.74×` 4 KiB small-write
-  coalescing when `--writeback_cache=true`), alongside self-contained HTTP/3 +
-  custom `libfuse3.so.4` `cmake --install` packaging; not yet verified against
-  live OneDrive for Business / SharePoint, Google Workspace Shared Drives /
-  Service Accounts, Linux 6.14+ live `enable_uring=1` kernel rings, or a
-  standing 24-hour wall-clock soak (covered by offline unit, mock-server, and
-  accelerated multi-thread soak tests).
+  via `--fuse_io_uring={off|auto|on}` & `--fuse_io_uring_q_depth=16`,
+  auto-probing `/sys/module/fuse/parameters/enable_uring`: verified live on
+  `Linux 7.3.5` `proto=7.46` after eliminating cross-thread Photon executor
+  hops on local `try_get_read_cache_fd`/`try_open_passthrough_backing_fd`/cached
+  `xattr` fast paths — unlocking `libfuse 3.18.3` CQE batching and outperforming
+  P0 `clone_fd` by **+57.1%** 8-thread 4 KiB IOPS `35.9k → 56.4k` with **−69.6%**
+  P99 latency `1,075 → 327 µs`, **+45.2%** 8-thread 64 KiB IOPS `27.8k → 40.4k`
+  with **−74.4%** P99 `1,497 → 384 µs`, **+22.6%** 8-thread `getxattr` IOPS
+  `50.1k → 61.4k`, **+39.6%** 8-thread RAM 4 KiB IOPS `46.2k → 64.6k`, and
+  **−38.9%** loaded thread count `36 → 22`, with `q_depth=16` hitting peak
+  `72.3k IOPS` / `243 µs` P99 and passing 16-thread mixed passthrough + write +
+  `SIGHUP` + `SIGTERM` stress with `rc=0`), and **zero-copy
+  `FUSE_CAP_SPLICE_READ` write staging** (`fuse_bufvec_to_fd()` eliminating
+  per-write `1 MiB` heap allocations and splicing pipe buffers straight into
+  `staging_fd`: `508–538 MB/s` 1 MiB writes with `--writeback_cache=false`, plus
+  `2.78×` 512 B / `1.74×` 4 KiB small-write coalescing when
+  `--writeback_cache=true`), alongside self-contained HTTP/3 + custom
+  `libfuse3.so.4` `cmake --install` packaging; not yet verified against live
+  OneDrive for Business / SharePoint, Google Workspace Shared Drives / Service
+  Accounts, or a standing 24-hour wall-clock soak (covered by offline unit,
+  mock-server, and accelerated multi-thread soak tests).
 - OneNote packages remain read-only when `expose_onenote_files=true` (hidden by default).

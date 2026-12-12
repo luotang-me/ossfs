@@ -20268,6 +20268,69 @@ TEST(CloudDriveStoreTest, TryOpenFullReadCacheFdForPassthrough) {
   EXPECT_EQ(got, payload);
 }
 
+TEST(CloudDriveStoreTest, TryGetAndListCachedXattrDirectFastPath) {
+  TempDirGuard tmp("cd_store_xattr_fast");
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = static_cast<int64_t>(::time(nullptr)) + 3600;
+  cfg.api_base_url = "https://gd.mock.local/drive/v3";
+  cfg.metadata_permissions = true;
+  cfg.journal_dir = tmp.path() + "/journal";
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = make_cloud_drive_shared(cfg);
+  int http_calls = 0;
+  auto tr = std::make_unique<FakeHttpTransport>(
+      [&](const FakeHttpTransport::RecordedRequest &,
+          HttpResponse &resp) -> int {
+        http_calls++;
+        resp.status = 404;
+        return 0;
+      });
+  auto api = new_google_drive_api(cfg, shared->tokens, std::move(tr),
+                                  shared->provider_shared);
+  CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+
+  // Uncached path -> -EAGAIN (forces background fallback) with 0 HTTP calls.
+  char buf[256] = {};
+  EXPECT_EQ(store.try_get_cached_xattr("/missing.txt", "user.clouddrive.id",
+                                       buf, sizeof(buf)),
+            -EAGAIN);
+  EXPECT_EQ(store.try_list_cached_xattr("/missing.txt", buf, sizeof(buf)),
+            -EAGAIN);
+  EXPECT_EQ(http_calls, 0);
+
+  // Cached item -> serves getxattr & listxattr directly with 0 HTTP calls.
+  DriveItem item;
+  item.id = "gd-fast-42";
+  item.name = "fast.txt";
+  item.is_dir = false;
+  item.size = 123;
+  item.version = "v7";
+  shared->id_cache->put("/fast.txt", item);
+
+  int n = store.try_get_cached_xattr("/fast.txt", "user.clouddrive.id", buf,
+                                     sizeof(buf));
+  ASSERT_GT(n, 0);
+  EXPECT_EQ(std::string(buf, static_cast<size_t>(n)), "gd-fast-42");
+
+  int ln = store.try_list_cached_xattr("/fast.txt", buf, sizeof(buf));
+  ASSERT_GT(ln, 0);
+  EXPECT_NE(std::string(buf, static_cast<size_t>(ln)).find("user.clouddrive.id"),
+            std::string::npos);
+
+  // Missing lazy permissions attribute -> returns -EAGAIN to allow remote fetch.
+  EXPECT_EQ(store.try_get_cached_xattr(
+                "/fast.txt", "user.clouddrive.permissions", buf, sizeof(buf)),
+            -EAGAIN);
+  EXPECT_EQ(http_calls, 0);
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

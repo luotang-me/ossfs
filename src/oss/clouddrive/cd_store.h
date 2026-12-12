@@ -434,6 +434,10 @@ class CloudDriveStore : public IObjStore {
                                  off_t *fd_off_out) override;
   int try_open_full_read_cache_fd(std::string_view path, int *fd_out,
                                   std::string *version_out) override;
+  int try_get_cached_xattr(std::string_view path, const char *name, char *value,
+                           size_t size) override;
+  int try_list_cached_xattr(std::string_view path, char *list,
+                            size_t size) override;
 
  private:
   std::string canonicalize_path(std::string_view path,

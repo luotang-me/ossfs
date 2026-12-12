@@ -1798,8 +1798,16 @@ int OssFs::getxattr(uint64_t nodeid, const char *name, char *value,
   if (ref.inode->is_stale) return -ESTALE;
   const auto &full_path = ref.inode_path;
 
-  int r = PERFORM_BACKGROUND_OBJ_REQUEST(this, get_xattr, full_path, name,
-                                         value, size);
+  int r = -EAGAIN;
+  if (is_cloud_drive_mode() && bg_vcpu_env_.bg_obj_store_env &&
+      !bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {
+    r = get_obj_store_direct()->try_get_cached_xattr(full_path, name, value,
+                                                     size);
+  }
+  if (r == -EAGAIN) {
+    r = PERFORM_BACKGROUND_OBJ_REQUEST(this, get_xattr, full_path, name, value,
+                                       size);
+  }
   LOG_DEBUG("getxattr, nodeid: `, path: `, name: `, size: `, r: `", nodeid,
             full_path, name, size, r);
   return r;
@@ -1815,8 +1823,14 @@ int OssFs::listxattr(uint64_t nodeid, char *list, size_t size) {
   if (ref.inode->is_stale) return -ESTALE;
   const auto &full_path = ref.inode_path;
 
-  int r =
-      PERFORM_BACKGROUND_OBJ_REQUEST(this, list_xattr, full_path, list, size);
+  int r = -EAGAIN;
+  if (is_cloud_drive_mode() && bg_vcpu_env_.bg_obj_store_env &&
+      !bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {
+    r = get_obj_store_direct()->try_list_cached_xattr(full_path, list, size);
+  }
+  if (r == -EAGAIN) {
+    r = PERFORM_BACKGROUND_OBJ_REQUEST(this, list_xattr, full_path, list, size);
+  }
   LOG_DEBUG("listxattr, nodeid: `, path: `, size: `, r: `", nodeid, full_path,
             size, r);
   return r;
@@ -1994,9 +2008,17 @@ ssize_t OssFs::try_get_read_cache_fd(uint64_t nodeid, void * /*fh*/,
   if (inode->is_stale || inode->is_dirty || inode->rw_ctx != nullptr) {
     return -ENOENT;
   }
-  return PERFORM_BACKGROUND_OBJ_REQUEST(this, try_get_cached_read_fd,
-                                        ref.inode_path, off, size, fd_out,
-                                        fd_off_out);
+  // Run directly on the calling FUSE worker / io_uring ring thread:
+  // CloudDriveStore::try_get_cached_read_fd only touches thread-safe local
+  // cache/journal/id_cache state with zero network I/O, avoiding a costly
+  // cross-thread Photon executor hop and unlocking io_uring CQE batching.
+  if (!bg_vcpu_env_.bg_obj_store_env ||
+      bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {
+    return -ENOSYS;
+  }
+  return get_obj_store_direct()->try_get_cached_read_fd(ref.inode_path, off,
+                                                        size, fd_out,
+                                                        fd_off_out);
 }
 
 int OssFs::try_open_passthrough_backing_fd(uint64_t nodeid, void * /*fh*/,
@@ -2013,8 +2035,12 @@ int OssFs::try_open_passthrough_backing_fd(uint64_t nodeid, void * /*fh*/,
       inode->dirty_fh != nullptr) {
     return -ENOENT;
   }
-  return PERFORM_BACKGROUND_OBJ_REQUEST(this, try_open_full_read_cache_fd,
-                                        ref.inode_path, fd_out, version_out);
+  if (!bg_vcpu_env_.bg_obj_store_env ||
+      bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {
+    return -ENOSYS;
+  }
+  return get_obj_store_direct()->try_open_full_read_cache_fd(
+      ref.inode_path, fd_out, version_out);
 }
 
 ssize_t OssFs::write(uint64_t nodeid, void *fh, const char *buf, size_t size,
