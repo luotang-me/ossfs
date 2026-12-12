@@ -677,6 +677,7 @@ static void parse_fuse_options() {
     fuse_opt.io_uring = FuseIoUringMode::kAuto;
   }
   fuse_opt.io_uring_q_depth = FLAGS_fuse_io_uring_q_depth;
+  fuse_opt.io_uring_async_workers = FLAGS_fuse_io_uring_async_workers;
   fuse_opt.direct_io_allow_mmap = FLAGS_fuse_direct_io_allow_mmap;
   fuse_opt.readdirplus =
       FLAGS_readdirplus ? ReaddirplusMode::kOn : ReaddirplusMode::kOff;

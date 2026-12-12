@@ -18,14 +18,20 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "fuse_passthrough.h"
+#include "fuse_uring_pool.h"
 #include "options.h"
 
 constexpr uint8_t kModeAll = OptionsRegistry::kModeAll;
@@ -169,9 +175,31 @@ TEST(OptionModes, HigherKernelFuseOptionsAndValidators) {
   EXPECT_TRUE(
       gflags::SetCommandLineOption("fuse_io_uring_q_depth", "2048").empty());
 
+  const int32_t orig_async_workers = FLAGS_fuse_io_uring_async_workers;
+  EXPECT_EQ(find_mode("fuse_io_uring_async_workers"), kModeAll);
+  EXPECT_FALSE(
+      gflags::SetCommandLineOption("fuse_io_uring_async_workers", "-1")
+          .empty());
+  EXPECT_FALSE(
+      gflags::SetCommandLineOption("fuse_io_uring_async_workers", "0").empty());
+  EXPECT_FALSE(
+      gflags::SetCommandLineOption("fuse_io_uring_async_workers", "16")
+          .empty());
+  EXPECT_FALSE(
+      gflags::SetCommandLineOption("fuse_io_uring_async_workers", "256")
+          .empty());
+  EXPECT_TRUE(
+      gflags::SetCommandLineOption("fuse_io_uring_async_workers", "-2")
+          .empty());
+  EXPECT_TRUE(
+      gflags::SetCommandLineOption("fuse_io_uring_async_workers", "512")
+          .empty());
+
   gflags::SetCommandLineOption("fuse_io_uring", orig_uring.c_str());
   gflags::SetCommandLineOption("fuse_io_uring_q_depth",
                                std::to_string(orig_qd).c_str());
+  gflags::SetCommandLineOption("fuse_io_uring_async_workers",
+                               std::to_string(orig_async_workers).c_str());
 }
 
 TEST(OptionModes, FuseIoUringSysfsProbe) {
@@ -285,4 +313,69 @@ TEST(OptionModes, FusePassthroughTrackerLifecycleAndInvariants) {
   EXPECT_EQ(open_calls, calls_before + 1);
   tracker.on_release(2001, close_fn);
   tracker.on_release(2002, close_fn);
+}
+
+TEST(OptionModes, FuseUringAsyncPoolConcurrencyAndDrain) {
+  OssFileSystem::FuseUringAsyncPool pool;
+  EXPECT_FALSE(pool.is_active());
+  EXPECT_FALSE(pool.try_submit([]() {}));
+  EXPECT_EQ(pool.stats().inline_fallbacks, 1u);
+
+  std::atomic<int> worker_starts{0};
+  std::atomic<int> worker_exits{0};
+  pool.start(
+      8, [&]() { worker_starts.fetch_add(1, std::memory_order_relaxed); },
+      [&]() { worker_exits.fetch_add(1, std::memory_order_relaxed); });
+  EXPECT_TRUE(pool.is_active());
+  EXPECT_EQ(pool.stats().workers, 8u);
+
+  // Verify all 8 workers execute slow tasks concurrently (no HOL serialization).
+  std::mutex bar_mu;
+  std::condition_variable bar_cv;
+  int arrived = 0;
+  std::atomic<int> completed{0};
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_TRUE(pool.try_submit([&]() {
+      {
+        std::unique_lock<std::mutex> lk(bar_mu);
+        arrived++;
+        if (arrived == 8) {
+          bar_cv.notify_all();
+        } else {
+          bar_cv.wait_for(lk, std::chrono::seconds(5),
+                          [&]() { return arrived == 8; });
+        }
+      }
+      completed.fetch_add(1, std::memory_order_relaxed);
+    }));
+  }
+
+  // Enqueue 4 delayed tasks and verify stop_and_drain() waits until every
+  // queued and running task has completed before returning.
+  std::atomic<int> delayed_done{0};
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_TRUE(pool.try_submit([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      delayed_done.fetch_add(1, std::memory_order_relaxed);
+      completed.fetch_add(1, std::memory_order_relaxed);
+    }));
+  }
+
+  pool.stop_and_drain();
+  EXPECT_FALSE(pool.is_active());
+  EXPECT_EQ(arrived, 8);
+  EXPECT_EQ(delayed_done.load(), 4);
+  EXPECT_EQ(completed.load(), 12);
+  EXPECT_EQ(worker_starts.load(), 8);
+  EXPECT_EQ(worker_exits.load(), 8);
+
+  auto st = pool.stats();
+  EXPECT_EQ(st.offloaded, 12u);
+  EXPECT_EQ(st.in_flight, 0u);
+  EXPECT_EQ(st.workers, 0u);
+
+  // Post-stop submissions must fall back cleanly, and repeated drains are safe.
+  EXPECT_FALSE(pool.try_submit([]() {}));
+  EXPECT_EQ(pool.stats().inline_fallbacks, 1u);
+  pool.stop_and_drain();
 }

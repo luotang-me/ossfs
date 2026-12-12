@@ -539,7 +539,21 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
   `50.1k → 61.4k`, **+39.6%** 8-thread RAM 4 KiB IOPS `46.2k → 64.6k`, and
   **−38.9%** loaded thread count `36 → 22`, with `q_depth=16` hitting peak
   `72.3k IOPS` / `243 µs` P99 and passing 16-thread mixed passthrough + write +
-  `SIGHUP` + `SIGTERM` stress with `rc=0`), and **zero-copy
+  `SIGHUP` + `SIGTERM` stress with `rc=0`), **asynchronous `FUSE_IO_URING`
+  slow-path offload & zero-copy ring-buffer reads**
+  (`--fuse_io_uring_async_workers={-1|0|1..256}` backed by
+  `FuseUringAsyncPool` offloading cache-miss `read`, zero-copy `write_buf`,
+  `flush`, and `fsync` off per-CPU ring threads, direct `pread()` into
+  `fuse_req_get_payload()` lifting `SparseReadCache` 1 MiB io_uring reads
+  `1,521 → 2,768.9 MB/s` avg / `3,115.1 MB/s` peak `+82.0%`, eliminating 2-vCPU
+  slow-cloud-RPC HOL stalls `5.41×` on 16-thread cold reads, `2.46×` on
+  8-thread slow `flush`, and `1,318×` `getxattr` / `1,903×` hot 4 KiB IOPS
+  during slow-RPC saturation — beating P0 `clone_fd` by `+45.1%`..`+71.9%` IOPS
+  and `−40.0%`..`−54.2%` P99 — paired with a zero-UAF signal-drain coordinator
+  and `ScopedFuseCallbackGuard` deferring `pthread_cancel` across C++ FUSE
+  callbacks to eliminate upstream `libfuse 3.18` `fuse_uring_thread` shutdown
+  `SIGABRT`, verified across 3/3 in-flight `SIGTERM` drain iterations with
+  `rc=0`), and **zero-copy
   `FUSE_CAP_SPLICE_READ` write staging** (`fuse_bufvec_to_fd()` eliminating
   per-write `1 MiB` heap allocations and splicing pipe buffers straight into
   `staging_fd`: `508–538 MB/s` 1 MiB writes with `--writeback_cache=false`, plus

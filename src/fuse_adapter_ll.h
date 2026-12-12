@@ -57,6 +57,7 @@ struct FuseLLOptions {
   bool passthrough = true;
   FuseIoUringMode io_uring = FuseIoUringMode::kAuto;
   uint32_t io_uring_q_depth = 16;
+  int32_t io_uring_async_workers = -1;
   bool direct_io_allow_mmap = true;
 };
 
@@ -68,6 +69,7 @@ struct FuseNegotiatedCaps {
   uint32_t max_readahead = 0;
   uint32_t max_write = 0;
   uint32_t max_backing_stack_depth = 0;
+  uint32_t io_uring_async_workers = 0;
   bool splice_read = false;
   bool splice_write = false;
   bool explicit_inval_data = false;

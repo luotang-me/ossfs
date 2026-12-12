@@ -39,6 +39,11 @@
 #include "common/macros.h"
 #include "fs/fs.h"
 #include "fuse_passthrough.h"
+#ifdef FUSE_CAP_OVER_IO_URING
+#include <fcntl.h>
+#include <poll.h>
+#include "fuse_uring_pool.h"
+#endif
 #include "metric/metrics.h"
 
 using OssFileSystem::Metric::MetricsType;
@@ -58,6 +63,30 @@ FuseNegotiatedCaps get_fuse_negotiated_caps() {
 #ifdef FUSE_CAP_PASSTHROUGH
 static std::atomic<bool> g_passthrough_active{false};
 static OssFileSystem::FusePassthroughTracker g_passthrough_tracker;
+#endif
+
+#ifdef FUSE_CAP_OVER_IO_URING
+static std::atomic<int> g_fuse_loop_threads{32};
+static OssFileSystem::FuseUringAsyncPool g_uring_async_pool;
+static std::atomic<int> g_uring_sig_write_fd{-1};
+static std::atomic<int> g_uring_sig_num{0};
+static std::atomic<bool> g_uring_sig_notified{false};
+
+static void uring_drain_sig_handler(int sig) {
+  int saved_errno = errno;
+  int expected = 0;
+  g_uring_sig_num.compare_exchange_strong(expected, sig,
+                                          std::memory_order_acq_rel);
+  if (!g_uring_sig_notified.exchange(true, std::memory_order_acq_rel)) {
+    int fd = g_uring_sig_write_fd.load(std::memory_order_acquire);
+    if (fd >= 0) {
+      char b = 1;
+      ssize_t n = ::write(fd, &b, 1);
+      (void)n;
+    }
+  }
+  errno = saved_errno;
+}
 #endif
 
 // Unified 32-bit (libfuse <= 3.16) and 64-bit (libfuse >= 3.17) capability
@@ -115,6 +144,26 @@ static inline void ensure_photon_worker_thread() {
     photon_inited = true;
   }
 }
+
+// Initializes Photon on libfuse worker threads and defers POSIX thread
+// cancellation across every C++ FUSE callback. libfuse 3.18's
+// fuse_uring_thread() dispatches callbacks with PTHREAD_CANCEL_ENABLE active;
+// without disabling cancellation here, fuse_session_destruct_uring() calling
+// pthread_cancel() mid-callback (e.g. during async FUSE_RELEASE logging)
+// unwinds __forced_unwind through noexcept C++ destructors and aborts with
+// "terminate called without an active exception".
+struct ScopedFuseCallbackGuard {
+  int old_cancel_state = PTHREAD_CANCEL_DISABLE;
+  ScopedFuseCallbackGuard() {
+    ensure_photon_worker_thread();
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
+  }
+  ~ScopedFuseCallbackGuard() {
+    if (__builtin_expect(old_cancel_state != PTHREAD_CANCEL_DISABLE, 0)) {
+      pthread_setcancelstate(old_cancel_state, nullptr);
+    }
+  }
+};
 
 void set_fuse_ll_fs(IFileSystemFuseLL *fs) {
   fuse_ll_fs = fs;
@@ -372,6 +421,29 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
 #endif
 #ifdef FUSE_CAP_OVER_IO_URING
   caps.io_uring = fuse_cap_wanted(conn, FUSE_CAP_OVER_IO_URING);
+  if (caps.io_uring && fuse_options.clone_fd &&
+      fuse_options.io_uring_async_workers != 0) {
+    size_t async_workers = 0;
+    if (fuse_options.io_uring_async_workers > 0) {
+      async_workers =
+          static_cast<size_t>(fuse_options.io_uring_async_workers);
+    } else {
+      const int loop_threads =
+          g_fuse_loop_threads.load(std::memory_order_relaxed);
+      async_workers = static_cast<size_t>(std::clamp(loop_threads, 4, 32));
+    }
+    g_uring_async_pool.start(
+        async_workers,
+        []() {
+          photon::block_all_signal();
+          photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
+        },
+        []() { photon::fini(); });
+    caps.io_uring_async_workers = static_cast<uint32_t>(async_workers);
+  } else {
+    g_uring_async_pool.stop_and_drain();
+    caps.io_uring_async_workers = 0;
+  }
 #endif
   caps.clone_fd = fuse_options.clone_fd;
   {
@@ -380,16 +452,19 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   }
 
   LOG_INFO(
-      "FUSE init negotiated: proto=`.` max_bg=` cong=` max_ra=` max_write=` splice_read=` splice_write=` passthrough=` max_stack=` io_uring=` direct_io_mmap=` explicit_inval=` auto_inval=` async_dio=` writeback=` clone_fd=`",
+      "FUSE init negotiated: proto=`.` max_bg=` cong=` max_ra=` max_write=` splice_read=` splice_write=` passthrough=` max_stack=` io_uring=` uring_async=` direct_io_mmap=` explicit_inval=` auto_inval=` async_dio=` writeback=` clone_fd=`",
       caps.proto_major, caps.proto_minor, caps.max_background,
       caps.congestion_threshold, caps.max_readahead, caps.max_write,
       caps.splice_read, caps.splice_write, caps.passthrough,
-      caps.max_backing_stack_depth, caps.io_uring, caps.direct_io_allow_mmap,
-      caps.explicit_inval_data, caps.auto_inval_data, caps.async_dio,
-      caps.writeback_cache, caps.clone_fd);
+      caps.max_backing_stack_depth, caps.io_uring, caps.io_uring_async_workers,
+      caps.direct_io_allow_mmap, caps.explicit_inval_data, caps.auto_inval_data,
+      caps.async_dio, caps.writeback_cache, caps.clone_fd);
 }
 
 static void ossfs2_destroy(void *userdata) {
+#ifdef FUSE_CAP_OVER_IO_URING
+  g_uring_async_pool.stop_and_drain();
+#endif
 #ifdef FUSE_CAP_PASSTHROUGH
   g_passthrough_active.store(false, std::memory_order_release);
   g_passthrough_tracker.reset();
@@ -405,7 +480,7 @@ static inline void common_reply_entry(fuse_req_t req,
 }
 
 static void ossfs2_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("LOOKUP. pid: `, parent: `, name: `", get_pid(req), parent, name);
 
   DECLARE_METRIC_LATENCY(lookup, MetricsType::kFsMetrics);
@@ -430,7 +505,7 @@ static void ossfs2_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
 }
 
 static void ossfs2_forget(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("FORGET. pid: `, nodeid: `, nlookup: `", get_pid(req), ino,
             nlookup);
 
@@ -441,7 +516,7 @@ static void ossfs2_forget(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup) {
 
 static void ossfs2_forget_multi(fuse_req_t req, size_t count,
                                 struct fuse_forget_data *forgets) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("FORGET_MULTI. pid: `, count: `", get_pid(req), count);
 
   DECLARE_METRIC_LATENCY(forget, MetricsType::kFsMetrics);
@@ -453,7 +528,7 @@ static void ossfs2_forget_multi(fuse_req_t req, size_t count,
 
 static void ossfs2_getattr(fuse_req_t req, fuse_ino_t ino,
                            struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("GETATTR. pid: `, ino: `", get_pid(req), ino);
 
   DECLARE_METRIC_LATENCY(getattr, MetricsType::kFsMetrics);
@@ -470,7 +545,7 @@ static void ossfs2_getattr(fuse_req_t req, fuse_ino_t ino,
 
 static void ossfs2_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
                            int to_set, struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("SETATTR. pid: `, ino: `, to_set: `", get_pid(req), ino, to_set);
 
   DECLARE_METRIC_LATENCY(setattr, MetricsType::kFsMetrics);
@@ -493,7 +568,7 @@ static void ossfs2_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
 static void ossfs2_fallocate(fuse_req_t req, fuse_ino_t ino, int mode,
                              off_t offset, off_t length,
                              struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("FALLOCATE. pid: `, ino: `, mode: `, offset: `, length: `",
             get_pid(req), ino, OCT(mode), offset, length);
 
@@ -518,7 +593,7 @@ static void ossfs2_fallocate(fuse_req_t req, fuse_ino_t ino, int mode,
 }
 
 static void ossfs2_readlink(fuse_req_t req, fuse_ino_t ino) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("READLINK. pid: `, ino: `", get_pid(req), ino);
 
   DECLARE_METRIC_LATENCY(readlink, MetricsType::kFsMetrics);
@@ -535,7 +610,7 @@ static void ossfs2_readlink(fuse_req_t req, fuse_ino_t ino) {
 
 static void ossfs2_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name,
                          mode_t mode) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("MKDIR. pid: `, parent: `, name: `, mode: `", get_pid(req), parent,
             name, OCT(mode));
 
@@ -558,7 +633,7 @@ static void ossfs2_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name,
 
 static void ossfs2_mknod(fuse_req_t req, fuse_ino_t parent, const char *name,
                          mode_t mode, dev_t rdev) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("MKNOD. pid: `, parent: `, name: `, mode: 0o`, rdev: `",
             get_pid(req), parent, name, OCT(mode), rdev);
 
@@ -581,7 +656,7 @@ static void ossfs2_mknod(fuse_req_t req, fuse_ino_t parent, const char *name,
 }
 
 static void ossfs2_unlink(fuse_req_t req, fuse_ino_t parent, const char *name) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("UNLINK. pid: `, parent: `, name: `", get_pid(req), parent, name);
 
   DECLARE_METRIC_LATENCY(unlink, MetricsType::kFsMetrics);
@@ -591,7 +666,7 @@ static void ossfs2_unlink(fuse_req_t req, fuse_ino_t parent, const char *name) {
 }
 
 static void ossfs2_rmdir(fuse_req_t req, fuse_ino_t parent, const char *name) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("RMDIR. pid: `, parent: `, name: `", get_pid(req), parent, name);
 
   DECLARE_METRIC_LATENCY(rmdir, MetricsType::kFsMetrics);
@@ -601,7 +676,7 @@ static void ossfs2_rmdir(fuse_req_t req, fuse_ino_t parent, const char *name) {
 
 static void ossfs2_symlink(fuse_req_t req, const char *link, fuse_ino_t parent,
                            const char *name) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("SYMLINK. pid: `, link: `, parent: `, name: `", get_pid(req), link,
             parent, name);
 
@@ -624,7 +699,7 @@ static void ossfs2_symlink(fuse_req_t req, const char *link, fuse_ino_t parent,
 static void ossfs2_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
                           fuse_ino_t newparent, const char *newname,
                           unsigned int flags) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG(
       "RENAME. pid: `, parent: `, name: `, newparent: `, newname: `, flags: `",
       get_pid(req), parent, name, newparent, newname, flags);
@@ -636,7 +711,7 @@ static void ossfs2_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
 
 static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
                           mode_t mode, struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("CREATE. pid: `, parent: `, name: `, mode: ` flags: `",
             get_pid(req), parent, name, OCT(mode), fi->flags);
 
@@ -685,7 +760,7 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 
 static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
                         struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("OPEN. pid: `, ino: ` flags: `", get_pid(req), ino, fi->flags);
 
   DECLARE_METRIC_LATENCY(open, MetricsType::kFsMetrics);
@@ -785,7 +860,7 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
 
 static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
                         struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   auto time_before_req = std::chrono::steady_clock::now();
   int backing_fd = -1;
   off_t backing_off = 0;
@@ -804,6 +879,39 @@ static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
                                    time_before_req, 0);
       return;
     }
+#ifdef FUSE_CAP_OVER_IO_URING
+    // Zero-copy direct-into-ring-buffer read under FUSE_IO_URING: pread()
+    // straight into libfuse's pinned op_payload so send_reply_uring() skips
+    // memcpy and avoids fallback pipe/buffer copies for every block size.
+    char *uring_payload = nullptr;
+    size_t uring_payload_sz = 0;
+    if (fuse_req_get_payload(req, &uring_payload, &uring_payload_sz, nullptr) ==
+            0 &&
+        uring_payload != nullptr &&
+        uring_payload_sz >= static_cast<size_t>(splice_len)) {
+      size_t total_read = 0;
+      ssize_t got = 0;
+      while (total_read < static_cast<size_t>(splice_len)) {
+        got = ::pread(backing_fd, uring_payload + total_read,
+                      static_cast<size_t>(splice_len) - total_read,
+                      backing_off + static_cast<off_t>(total_read));
+        if (got < 0) {
+          if (errno == EINTR) continue;
+          break;
+        }
+        if (got == 0) break;
+        total_read += static_cast<size_t>(got);
+      }
+      ::close(backing_fd);
+      if (got >= 0) {
+        fuse_reply_buf(req, uring_payload, total_read);
+        REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics,
+                                     time_before_req, total_read);
+        return;
+      }
+      // Fall through to normal read path on unexpected pread error.
+    } else
+#endif
     if (splice_len < kMinSpliceWriteBytes) {
       char small_buf[kMinSpliceWriteBytes];
       ssize_t got = ::pread(backing_fd, small_buf,
@@ -834,40 +942,91 @@ static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
   // FUSE_CAP_SPLICE_WRITE gives zero-copy kernel splice for FUSE_BUF_IS_FD
   // backing-cache hits above without paying per-call pipe2/vmsplice overhead
   // on ordinary RAM reads.
-  auto read_cb = [&req](void *buf, size_t read) {
-    fuse_reply_buf(req, static_cast<const char *>(buf), read);
+  void *fh = reinterpret_cast<void *>(fi->fh);
+  auto run_read = [req, ino, fh, size, off, time_before_req]() {
+    auto read_cb = [req](void *buf, size_t read_sz) {
+      fuse_reply_buf(req, static_cast<const char *>(buf), read_sz);
+    };
+    ssize_t r = fuse_ll_fs->read(ino, fh, size, off, read_cb);
+    if (r >= 0) {
+      REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics,
+                                   time_before_req, r);
+    } else {
+      fuse_reply_err(req, -r);
+      REPORT_ALL_METRIC_FAILED(read, MetricsType::kIoMetrics, time_before_req);
+    }
   };
-
-  ssize_t r = fuse_ll_fs->read(ino, (void *)fi->fh, size, off, read_cb);
-  if (r >= 0) {
-    REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics, time_before_req,
-                                 r);
-  } else {
-    fuse_reply_err(req, -r);
-    REPORT_ALL_METRIC_FAILED(read, MetricsType::kIoMetrics, time_before_req);
+#ifdef FUSE_CAP_OVER_IO_URING
+  if (g_uring_async_pool.is_active() && fuse_req_is_uring(req)) {
+    if (g_uring_async_pool.try_submit(run_read)) {
+      return;
+    }
   }
+#endif
+  run_read();
 }
 
 static void ossfs2_write(fuse_req_t req, fuse_ino_t ino, const char *buf,
                          size_t size, off_t off, struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   auto time_before_req = std::chrono::steady_clock::now();
-  ssize_t r = fuse_ll_fs->write(ino, (void *)fi->fh, buf, size, off);
-  if (r >= 0) {
-    fuse_reply_write(req, r);
-    REPORT_ALL_METRIC_SUCCESSFUL(write, MetricsType::kIoMetrics,
-                                 time_before_req, r);
-  } else {
-    fuse_reply_err(req, -r);
-    REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics, time_before_req);
+  void *fh = reinterpret_cast<void *>(fi->fh);
+  auto run_write = [req, ino, fh, buf, size, off, time_before_req]() {
+    ssize_t r = fuse_ll_fs->write(ino, fh, buf, size, off);
+    if (r >= 0) {
+      fuse_reply_write(req, r);
+      REPORT_ALL_METRIC_SUCCESSFUL(write, MetricsType::kIoMetrics,
+                                   time_before_req, r);
+    } else {
+      fuse_reply_err(req, -r);
+      REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics, time_before_req);
+    }
+  };
+#ifdef FUSE_CAP_OVER_IO_URING
+  if (g_uring_async_pool.is_active() && fuse_req_is_uring(req)) {
+    if (g_uring_async_pool.try_submit(run_write)) {
+      return;
+    }
   }
+#endif
+  run_write();
 }
 
 static void ossfs2_write_buf(fuse_req_t req, fuse_ino_t ino,
                              struct fuse_bufvec *bufv, off_t off,
                              struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   auto time_before_req = std::chrono::steady_clock::now();
+
+#ifdef FUSE_CAP_OVER_IO_URING
+  // Under FUSE_IO_URING, libfuse wraps ring_ent->op_payload (owned by req
+  // until fuse_reply_*) in a single in-memory fuse_bufvec entry. Offloading
+  // via fuse_ll_fs->write() keeps zero-copy ownership and avoids HOL blocking
+  // per-CPU ring threads on disk staging or cloud uploads.
+  if (g_uring_async_pool.is_active() && fuse_req_is_uring(req) &&
+      bufv->count == 1 && bufv->idx == 0 &&
+      !(bufv->buf[0].flags & FUSE_BUF_IS_FD) &&
+      bufv->off <= bufv->buf[0].size) {
+    void *fh = reinterpret_cast<void *>(fi->fh);
+    const char *ptr = static_cast<const char *>(bufv->buf[0].mem) + bufv->off;
+    const size_t len = bufv->buf[0].size - bufv->off;
+    auto run_write = [req, ino, fh, ptr, len, off, time_before_req]() {
+      ssize_t r = fuse_ll_fs->write(ino, fh, ptr, len, off);
+      if (r >= 0) {
+        fuse_reply_write(req, r);
+        REPORT_ALL_METRIC_SUCCESSFUL(write, MetricsType::kIoMetrics,
+                                     time_before_req, r);
+      } else {
+        fuse_reply_err(req, -r);
+        REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics,
+                                 time_before_req);
+      }
+    };
+    if (g_uring_async_pool.try_submit(run_write)) {
+      return;
+    }
+  }
+#endif
 
   auto r = fuse_ll_fs->write_buf(ino, (void *)fi->fh, bufv, off);
   if (r >= 0) {
@@ -882,26 +1041,38 @@ static void ossfs2_write_buf(fuse_req_t req, fuse_ino_t ino,
 
 static void ossfs2_flush(fuse_req_t req, fuse_ino_t ino,
                          struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("FLUSH. pid: `, ino: `", get_pid(req), ino);
 
-  DECLARE_METRIC_LATENCY(flush, MetricsType::kFsMetrics);
   if (fuse_options.ignore_flush) {
+    DECLARE_METRIC_LATENCY(flush, MetricsType::kFsMetrics);
     fuse_reply_err(req, 0);
     return;
   }
 
-  int r = fuse_ll_fs->flush(ino, (void *)fi->fh);
-  if (r < 0) {
-    fuse_reply_err(req, -r);
-  } else {
-    fuse_reply_err(req, 0);
+  void *fh = reinterpret_cast<void *>(fi->fh);
+  auto run_flush = [req, ino, fh]() {
+    DECLARE_METRIC_LATENCY(flush, MetricsType::kFsMetrics);
+    int r = fuse_ll_fs->flush(ino, fh);
+    if (r < 0) {
+      fuse_reply_err(req, -r);
+    } else {
+      fuse_reply_err(req, 0);
+    }
+  };
+#ifdef FUSE_CAP_OVER_IO_URING
+  if (g_uring_async_pool.is_active() && fuse_req_is_uring(req)) {
+    if (g_uring_async_pool.try_submit(run_flush)) {
+      return;
+    }
   }
+#endif
+  run_flush();
 }
 
 static void ossfs2_release(fuse_req_t req, fuse_ino_t ino,
                            struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("RELEASE. pid: `, ino: `", get_pid(req), ino);
 
   DECLARE_METRIC_LATENCY(release, MetricsType::kFsMetrics);
@@ -926,24 +1097,36 @@ static void ossfs2_release(fuse_req_t req, fuse_ino_t ino,
 
 static void ossfs2_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
                          struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
-  DECLARE_METRIC_LATENCY(fsync, MetricsType::kFsMetrics);
+  ScopedFuseCallbackGuard fuse_cb_guard;
   if (fuse_options.ignore_fsync) {
+    DECLARE_METRIC_LATENCY(fsync, MetricsType::kFsMetrics);
     fuse_reply_err(req, 0);
     return;
   }
 
-  int r = fuse_ll_fs->fsync(ino, (void *)fi->fh, datasync);
-  if (r == 0) {
-    fuse_reply_err(req, 0);
-  } else {
-    fuse_reply_err(req, -r);
+  void *fh = reinterpret_cast<void *>(fi->fh);
+  auto run_fsync = [req, ino, fh, datasync]() {
+    DECLARE_METRIC_LATENCY(fsync, MetricsType::kFsMetrics);
+    int r = fuse_ll_fs->fsync(ino, fh, datasync);
+    if (r == 0) {
+      fuse_reply_err(req, 0);
+    } else {
+      fuse_reply_err(req, -r);
+    }
+  };
+#ifdef FUSE_CAP_OVER_IO_URING
+  if (g_uring_async_pool.is_active() && fuse_req_is_uring(req)) {
+    if (g_uring_async_pool.try_submit(run_fsync)) {
+      return;
+    }
   }
+#endif
+  run_fsync();
 }
 
 static void ossfs2_opendir(fuse_req_t req, fuse_ino_t ino,
                            struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("OPENDIR. pid: `, ino: `", get_pid(req), ino);
 
   DECLARE_METRIC_LATENCY(opendir, MetricsType::kFsMetrics);
@@ -962,7 +1145,7 @@ static void ossfs2_opendir(fuse_req_t req, fuse_ino_t ino,
 
 static void ossfs2_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
                               off_t off, bool plus, struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("READDIR. pid: `, ino: `, size: `, off: `, plus: `", get_pid(req),
             ino, size, off, plus);
   DECLARE_METRIC_LATENCY(readdir, MetricsType::kFsMetrics);
@@ -1008,7 +1191,7 @@ static void ossfs2_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size,
 
 static void ossfs2_releasedir(fuse_req_t req, fuse_ino_t ino,
                               struct fuse_file_info *fi) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("RELEASEDIR. pid: `, ino: `", get_pid(req), ino);
   void *d = reinterpret_cast<void *>(fi->fh);
   int r = fuse_ll_fs->releasedir(ino, d);
@@ -1016,7 +1199,7 @@ static void ossfs2_releasedir(fuse_req_t req, fuse_ino_t ino,
 }
 
 static void ossfs2_statfs(fuse_req_t req, fuse_ino_t ino) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   DECLARE_METRIC_LATENCY(statfs, MetricsType::kFsMetrics);
   struct statvfs stbuf;
   memset(&stbuf, 0, sizeof(stbuf));
@@ -1031,7 +1214,7 @@ static void ossfs2_statfs(fuse_req_t req, fuse_ino_t ino) {
 }
 
 static void ossfs2_access(fuse_req_t req, fuse_ino_t ino, int mask) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   DECLARE_METRIC_LATENCY(access, MetricsType::kFsMetrics);
   const struct fuse_ctx *ctx = fuse_req_ctx(req);
   int r = fuse_ll_fs->access(ino, mask, ctx->uid, ctx->gid);
@@ -1044,7 +1227,7 @@ static void ossfs2_access(fuse_req_t req, fuse_ino_t ino, int mask) {
 
 static void ossfs2_flock(fuse_req_t req, fuse_ino_t ino,
                          struct fuse_file_info *fi, int op) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("FLOCK. pid: `, ino: `, op: `", get_pid(req), ino, op);
 
   DECLARE_METRIC_LATENCY(flock, MetricsType::kFsMetrics);
@@ -1058,7 +1241,7 @@ static void ossfs2_flock(fuse_req_t req, fuse_ino_t ino,
 
 static void ossfs2_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
                             const char *value, size_t size, int flags) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("SETXATTR. pid: `, ino: `, name: `, size: `", get_pid(req), ino,
             name, size);
 
@@ -1073,7 +1256,7 @@ static void ossfs2_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 
 static void ossfs2_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
                             size_t size) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("GETXATTR. pid: `, ino: `, name: `, size: `", get_pid(req), ino,
             name, size);
 
@@ -1103,7 +1286,7 @@ static void ossfs2_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 }
 
 static void ossfs2_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("LISTXATTR. pid: `, ino: `, size: `", get_pid(req), ino, size);
 
   DECLARE_METRIC_LATENCY(listxattr, MetricsType::kFsMetrics);
@@ -1133,7 +1316,7 @@ static void ossfs2_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size) {
 
 static void ossfs2_removexattr(fuse_req_t req, fuse_ino_t ino,
                                const char *name) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("REMOVEXATTR. pid: `, ino: `, name: `", get_pid(req), ino, name);
 
   DECLARE_METRIC_LATENCY(removexattr, MetricsType::kFsMetrics);
@@ -1150,7 +1333,7 @@ static void ossfs2_copy_file_range(fuse_req_t req, fuse_ino_t ino_in,
                                    fuse_ino_t ino_out, off_t off_out,
                                    struct fuse_file_info *fi_out, size_t len,
                                    int flags) {
-  ensure_photon_worker_thread();
+  ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("COPY_FILE_RANGE. pid: `, ino_in: `, off_in: `, ino_out: `, off_out: `, len: `",
             get_pid(req), ino_in, off_in, ino_out, off_out, len);
 
@@ -1293,7 +1476,113 @@ int fuse_session_loop_mt_with_photon(struct fuse_session *se, int threads,
       LOG_INFO(
           "fuse_session_loop_mt starting with clone_fd=1, max_threads=`, idle_threads=`",
           max_th, max_th);
+
+#ifdef FUSE_CAP_OVER_IO_URING
+      g_fuse_loop_threads.store(threads, std::memory_order_relaxed);
+      const bool use_uring_drain_guard =
+          (fuse_options.io_uring != FuseIoUringMode::kOff &&
+           fuse_options.io_uring_async_workers != 0);
+      int sig_pipe[2] = {-1, -1};
+      struct sigaction old_sigterm {}, old_sigint {}, old_sighup {};
+      bool installed_sigterm = false;
+      bool installed_sigint = false;
+      bool installed_sighup = false;
+      std::atomic<bool> loop_exited{false};
+      std::thread drain_watcher;
+      const pthread_t main_tid = pthread_self();
+
+      if (use_uring_drain_guard &&
+          ::pipe2(sig_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
+        g_uring_sig_num.store(0, std::memory_order_release);
+        g_uring_sig_notified.store(false, std::memory_order_release);
+        g_uring_sig_write_fd.store(sig_pipe[1], std::memory_order_release);
+
+        // Drain g_uring_async_pool BEFORE calling fuse_session_exit(se), so
+        // in_flight reaches 0 before libfuse's fuse_uring_stop() frees
+        // ring->queues (which embed struct fuse_req).
+        drain_watcher = std::thread([se, read_fd = sig_pipe[0], main_tid,
+                                     &loop_exited]() {
+          sigset_t all_sigs;
+          sigfillset(&all_sigs);
+          pthread_sigmask(SIG_BLOCK, &all_sigs, nullptr);
+
+          struct pollfd pfd {};
+          pfd.fd = read_fd;
+          pfd.events = POLLIN;
+          while (!loop_exited.load(std::memory_order_acquire)) {
+            int pr = ::poll(&pfd, 1, -1);
+            if (pr < 0) {
+              if (errno == EINTR) continue;
+              break;
+            }
+            if (pr > 0 && (pfd.revents & POLLIN)) {
+              char buf[16];
+              ssize_t n = ::read(read_fd, buf, sizeof(buf));
+              bool got_signal = false;
+              bool got_exit = false;
+              for (ssize_t i = 0; i < n; ++i) {
+                if (buf[i] == 1) got_signal = true;
+                if (buf[i] == 2) got_exit = true;
+              }
+              if (got_signal) {
+                const size_t workers = g_uring_async_pool.stats().workers;
+                g_uring_async_pool.stop_and_drain();
+                const auto final_st = g_uring_async_pool.stats();
+                LOG_INFO(
+                    "io_uring async pool drained before session exit: workers=` offloaded=` inline_fallbacks=`",
+                    workers, final_st.offloaded, final_st.inline_fallbacks);
+                fuse_session_exit(se);
+                int wake_sig = g_uring_sig_num.load(std::memory_order_acquire);
+                if (wake_sig <= 0) wake_sig = SIGTERM;
+                // Wake main thread out of sem_wait(&mt.finish); retry briefly
+                // if the signal raced right before sem_wait() entry.
+                while (!loop_exited.load(std::memory_order_acquire)) {
+                  pthread_kill(main_tid, wake_sig);
+                  int wpr = ::poll(&pfd, 1, 50);
+                  if (wpr > 0 && (pfd.revents & POLLIN)) {
+                    ssize_t wn = ::read(read_fd, buf, sizeof(buf));
+                    (void)wn;
+                  }
+                }
+                break;
+              }
+              if (got_exit) break;
+            }
+          }
+        });
+
+        struct sigaction sa {};
+        sa.sa_handler = uring_drain_sig_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;  // Must NOT set SA_RESTART so sem_wait gets EINTR.
+        installed_sigterm = (::sigaction(SIGTERM, &sa, &old_sigterm) == 0);
+        installed_sigint = (::sigaction(SIGINT, &sa, &old_sigint) == 0);
+        installed_sighup = (::sigaction(SIGHUP, &sa, &old_sighup) == 0);
+      }
+#endif
+
       int mt_res = fuse_session_loop_mt(se, cfg);
+
+#ifdef FUSE_CAP_OVER_IO_URING
+      const int drained_sig = g_uring_sig_num.load(std::memory_order_acquire);
+      if (drain_watcher.joinable()) {
+        loop_exited.store(true, std::memory_order_release);
+        if (sig_pipe[1] >= 0) {
+          char b = 2;
+          ssize_t n = ::write(sig_pipe[1], &b, 1);
+          (void)n;
+        }
+        drain_watcher.join();
+      }
+      if (installed_sigterm) ::sigaction(SIGTERM, &old_sigterm, nullptr);
+      if (installed_sigint) ::sigaction(SIGINT, &old_sigint, nullptr);
+      if (installed_sighup) ::sigaction(SIGHUP, &old_sighup, nullptr);
+      g_uring_sig_write_fd.store(-1, std::memory_order_release);
+      if (sig_pipe[0] >= 0) ::close(sig_pipe[0]);
+      if (sig_pipe[1] >= 0) ::close(sig_pipe[1]);
+      g_uring_async_pool.stop_and_drain();
+#endif
+
       fuse_loop_cfg_destroy(cfg);
       // libfuse returns positive signal numbers (e.g., SIGTERM/SIGINT) when
       // terminated cleanly by fuse_set_signal_handlers(), and -errno on error.
@@ -1301,6 +1590,16 @@ int fuse_session_loop_mt_with_photon(struct fuse_session *se, int threads,
         LOG_INFO("fuse_session_loop_mt exited cleanly on signal `", mt_res);
         return 0;
       }
+#ifdef FUSE_CAP_OVER_IO_URING
+      if (drained_sig > 0 &&
+          (mt_res == 0 || mt_res == -ECANCELED || mt_res == -EINTR ||
+           mt_res == -ENODEV)) {
+        LOG_INFO(
+            "fuse_session_loop_mt drained io_uring async pool and exited cleanly on signal ` (mt_res=`)",
+            drained_sig, mt_res);
+        return 0;
+      }
+#endif
       return mt_res;
     }
     LOG_WARN("fuse_loop_cfg_create failed; falling back to shared-fd loop");

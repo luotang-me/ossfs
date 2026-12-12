@@ -193,6 +193,18 @@ static bool validate_fuse_io_uring_q_depth(const char *flagname,
 }
 DEFINE_validator(fuse_io_uring_q_depth, &validate_fuse_io_uring_q_depth);
 
+DEFINE_OPTION(fuse_io_uring_async_workers, int32, -1,
+              "Async slow-path worker threads for FUSE-over-io_uring "
+              "(-1 = auto clamp(fuse_threads, 4, 32), 0 = disable offload and "
+              "run inline on ring threads, 1..256 = explicit count)",
+              kFileSystemOptions, false, true, kModeAll);
+static bool validate_fuse_io_uring_async_workers(const char *flagname,
+                                                 int32_t value) {
+  return value >= -1 && value <= 256;
+}
+DEFINE_validator(fuse_io_uring_async_workers,
+                 &validate_fuse_io_uring_async_workers);
+
 DEFINE_OPTION(fuse_direct_io_allow_mmap, bool, true,
               "Negotiate FUSE_CAP_DIRECT_IO_ALLOW_MMAP (Linux 6.2+) so mmap() "
               "remains supported when --direct_io=true is enabled",
