@@ -1,0 +1,40 @@
+--- lib/fuse_uring.c.orig	2026-12-13 03:44:39.226619333 +0800
++++ lib/fuse_uring.c	2026-12-13 03:44:39.244789695 +0800
+@@ -183,6 +183,8 @@
+ 
+ 		se->error = -EIO;
+ 		fuse_log(FUSE_LOG_ERR, "Failed to get a ring SQEs\n");
++		if (locked)
++			pthread_mutex_unlock(&queue->ring_lock);
+ 
+ 		return -EIO;
+ 	}
+@@ -841,14 +843,27 @@
+ 
+ 	sem_wait(&ring_pool->init_sem);
+ 
++	/* Submit initial registered SQEs and eventfd poll under ring_lock. */
++	pthread_mutex_lock(&queue->ring_lock);
++	io_uring_submit(&queue->ring);
++	pthread_mutex_unlock(&queue->ring_lock);
++
+ 	/* Not using fuse_session_exited(se), as that cannot be inlined */
+ 	while (!atomic_load_explicit(&se->mt_exited, memory_order_relaxed)) {
+-		io_uring_submit_and_wait(&queue->ring, 1);
++		struct io_uring_cqe *wait_cqe = NULL;
++
++		/* Wait for completions without touching ring.sq (submit=0), so
++		 * async worker threads submitting replies under ring_lock cannot
++		 * race with __io_uring_flush_sq() on sqe_head/sqe_tail/ktail.
++		 */
++		io_uring_wait_cqe(&queue->ring, &wait_cqe);
+ 
+ 		pthread_mutex_lock(&queue->ring_lock);
+ 		queue->cqe_processing = true;
+ 		err = fuse_uring_queue_handle_cqes(queue);
+ 		queue->cqe_processing = false;
++		if (io_uring_sq_ready(&queue->ring) > 0)
++			io_uring_submit(&queue->ring);
+ 		pthread_mutex_unlock(&queue->ring_lock);
+ 		if (err < 0)
+ 			goto err;

@@ -553,7 +553,23 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
   and `ScopedFuseCallbackGuard` deferring `pthread_cancel` across C++ FUSE
   callbacks to eliminate upstream `libfuse 3.18` `fuse_uring_thread` shutdown
   `SIGABRT`, verified across 3/3 in-flight `SIGTERM` drain iterations with
-  `rc=0`), and **zero-copy
+  `rc=0`, plus full-path `OssFs::read_into()` zero-copy cold/RAM reads directly
+  into `ring_ent->op_payload` and upstream `libfuse 3.18.3` SQ submission lock
+  patch `patches/libfuse-3.18.3-uring-sq-lock.patch` eliminating concurrent
+  `io_uring_submit_and_wait()` `commit_id not found` races under high-rate
+  async replies with `DMESG_COMMIT_ID_ERRS_DELTA=0`), **workload profiles,
+  3FS-style `periodic_sync`, and `SCM_RIGHTS` Smooth Upgrade**
+  (`--profile={general|ai-training|checkpoint|streaming|low-mem}` respecting
+  explicit CLI overrides — verified on Linux 7.3.5 FUSE Large Folios at
+  `10,330 MB/s` avg / `12,847 MB/s` peak Page Cache reads and `11,362–13,688
+  MB/s` avg / `14,730–16,176 MB/s` peak `FUSE_PASSTHROUGH` reads;
+  `--periodic_sync_interval_sec` non-blocking background flush of dirty open
+  write handles verified flushing 64 KiB in `~901 ms` while keeping the open
+  fd writable for continued SHA-256-verified writes; and `ossfs2 upgrade`
+  passing live `/dev/fuse` fd via `SCM_RIGHTS` + quiescent inode/handle
+  snapshot + legacy `fh` remap + synthetic `FUSE_INIT` replay verified live
+  with zero `ENOTCONN` across pre-upgrade open 16 MiB file fds, open dirfds,
+  and post-upgrade writes in `~1.1 s`), and **zero-copy
   `FUSE_CAP_SPLICE_READ` write staging** (`fuse_bufvec_to_fd()` eliminating
   per-write `1 MiB` heap allocations and splicing pipe buffers straight into
   `staging_fd`: `508–538 MB/s` 1 MiB writes with `--writeback_cache=false`, plus

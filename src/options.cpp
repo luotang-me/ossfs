@@ -19,6 +19,7 @@
 #include <limits>
 
 #include "common/utils.h"
+#include "workload_profile.h"
 
 OptionsRegistry::ContainerType OptionsRegistry::options_;
 const std::set<std::string> OptionsRegistry::kSensitiveOptions = {
@@ -822,3 +823,40 @@ DEFINE_OPTION(fuse_device_fd, int32, -1,
               "Pre-opened FUSE device file descriptor for unprivileged "
               "launch. -1 means ossfs2 opens /dev/fuse itself",
               kAdvancedOptions, false, false, kModeAll);
+
+DEFINE_OPTION(profile, string, "general",
+              "Workload preset profile (general|ai-training|checkpoint|"
+              "streaming|low-mem). Presets only apply to flags not explicitly "
+              "set on the command line or config file",
+              kFileSystemOptions, false, false, kModeAll);
+static bool validate_profile(const char *flagname, const std::string &value) {
+  return OssFileSystem::parse_workload_profile(value, nullptr);
+}
+DEFINE_validator(profile, &validate_profile);
+
+DEFINE_OPTION(periodic_sync_interval_sec, uint64, 0,
+              "Background interval in seconds for 3FS-style periodic flush of "
+              "dirty open file handles (0 = disabled, max 3600)",
+              kFileSystemOptions, false, false, kModeAll);
+static bool validate_periodic_sync_interval_sec(const char *flagname,
+                                                uint64_t value) {
+  return value <= 3600;
+}
+DEFINE_validator(periodic_sync_interval_sec,
+                 &validate_periodic_sync_interval_sec);
+
+DEFINE_OPTION(upgrade_socket, string, "",
+              "Unix domain socket path for smooth upgrade SCM_RIGHTS FD "
+              "handoff (empty = auto /tmp/ossfs2_upgrade_<pid>.sock when "
+              "admin server is enabled)",
+              kAdvancedOptions, false, true, kModeAll);
+
+DEFINE_OPTION(upgrade_state_file, string, "",
+              "Internal state snapshot JSON file loaded by a newly spawned "
+              "ossfs2 process during smooth upgrade handoff",
+              kAdvancedOptions, true, true, kModeAll);
+
+DEFINE_OPTION(upgrade_ready_fd, int32, -1,
+              "Internal pipe fd signaled once a smooth-upgraded ossfs2 mount "
+              "has restored state and entered the FUSE loop",
+              kAdvancedOptions, true, true, kModeAll);

@@ -23,6 +23,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -30,9 +31,12 @@
 #include <thread>
 #include <vector>
 
+#include "fs/id_manager.h"
 #include "fuse_passthrough.h"
+#include "fuse_upgrade.h"
 #include "fuse_uring_pool.h"
 #include "options.h"
+#include "workload_profile.h"
 
 constexpr uint8_t kModeAll = OptionsRegistry::kModeAll;
 constexpr uint8_t kModeHdfs = OptionsRegistry::kModeHdfs;
@@ -378,4 +382,177 @@ TEST(OptionModes, FuseUringAsyncPoolConcurrencyAndDrain) {
   EXPECT_FALSE(pool.try_submit([]() {}));
   EXPECT_EQ(pool.stats().inline_fallbacks, 1u);
   pool.stop_and_drain();
+}
+
+TEST(OptionModes, WorkloadProfilePresetsAndPrecedence) {
+  OssFileSystem::WorkloadProfile parsed = OssFileSystem::WorkloadProfile::kGeneral;
+  EXPECT_TRUE(OssFileSystem::parse_workload_profile("general", &parsed));
+  EXPECT_EQ(parsed, OssFileSystem::WorkloadProfile::kGeneral);
+  EXPECT_TRUE(OssFileSystem::parse_workload_profile("ai-training", &parsed));
+  EXPECT_EQ(parsed, OssFileSystem::WorkloadProfile::kAiTraining);
+  EXPECT_TRUE(OssFileSystem::parse_workload_profile("checkpoint", &parsed));
+  EXPECT_EQ(parsed, OssFileSystem::WorkloadProfile::kCheckpoint);
+  EXPECT_TRUE(OssFileSystem::parse_workload_profile("streaming", &parsed));
+  EXPECT_EQ(parsed, OssFileSystem::WorkloadProfile::kStreaming);
+  EXPECT_TRUE(OssFileSystem::parse_workload_profile("low-mem", &parsed));
+  EXPECT_EQ(parsed, OssFileSystem::WorkloadProfile::kLowMem);
+  EXPECT_FALSE(OssFileSystem::parse_workload_profile("bogus", &parsed));
+
+  // Verify gflags validators for --profile and --periodic_sync_interval_sec.
+  const std::string orig_profile = FLAGS_profile;
+  const uint64_t orig_psync = FLAGS_periodic_sync_interval_sec;
+  EXPECT_EQ(find_mode("profile"), kModeAll);
+  EXPECT_EQ(find_mode("periodic_sync_interval_sec"), kModeAll);
+  EXPECT_FALSE(gflags::SetCommandLineOption("profile", "ai-training").empty());
+  EXPECT_FALSE(gflags::SetCommandLineOption("profile", "checkpoint").empty());
+  EXPECT_TRUE(gflags::SetCommandLineOption("profile", "unknown-prof").empty());
+  EXPECT_FALSE(
+      gflags::SetCommandLineOption("periodic_sync_interval_sec", "5").empty());
+  EXPECT_FALSE(
+      gflags::SetCommandLineOption("periodic_sync_interval_sec", "3600")
+          .empty());
+  EXPECT_TRUE(
+      gflags::SetCommandLineOption("periodic_sync_interval_sec", "3601")
+          .empty());
+  gflags::SetCommandLineOption("profile", orig_profile.c_str());
+  gflags::SetCommandLineOption("periodic_sync_interval_sec",
+                               std::to_string(orig_psync).c_str());
+
+  // Verify explicit user overrides always win over profile presets.
+  std::map<std::string, std::string> applied_map;
+  auto applied = OssFileSystem::apply_workload_profile(
+      "checkpoint",
+      [](std::string_view name) { return name == "writeback_cache"; },
+      [&](const char *name, const char *val) {
+        applied_map[name] = val;
+        return true;
+      });
+  EXPECT_FALSE(applied.empty());
+  EXPECT_EQ(applied_map.count("writeback_cache"), 0u);  // explicit override kept
+  EXPECT_EQ(applied_map["fuse_passthrough"], "false");
+  EXPECT_EQ(applied_map["periodic_sync_interval_sec"], "5");
+
+  // Verify every preset flag across all profiles actually exists in gflags.
+  for (auto p : {OssFileSystem::WorkloadProfile::kAiTraining,
+                 OssFileSystem::WorkloadProfile::kCheckpoint,
+                 OssFileSystem::WorkloadProfile::kStreaming,
+                 OssFileSystem::WorkloadProfile::kLowMem}) {
+    for (const auto &preset : OssFileSystem::get_workload_profile_presets(p)) {
+      gflags::CommandLineFlagInfo info;
+      EXPECT_TRUE(gflags::GetCommandLineFlagInfo(preset.flag_name, &info))
+          << "Unknown profile flag: " << preset.flag_name;
+    }
+  }
+}
+
+TEST(OptionModes, SmoothUpgradeStateJsonAndScmRightsFdPassing) {
+  // 1. State JSON round-trip with special characters, open handles & mode 0600.
+  OssFileSystem::FuseUpgradeState st;
+  st.proto_major = 7;
+  st.proto_minor = 46;
+  st.max_readahead = 67108864;
+  st.max_write = 1048576;
+  st.max_background = 256;
+  st.congestion_threshold = 192;
+  st.splice_read = true;
+  st.splice_write = true;
+  st.explicit_inval_data = true;
+  st.direct_io_allow_mmap = true;
+  st.passthrough = true;
+  st.next_nodeid = 42;
+  st.open_handles.push_back({0x12345678ULL, 11, O_RDONLY});
+  st.open_handles.push_back({0x87654321ULL, 12, O_RDWR});
+
+  OssFileSystem::OssFs::UpgradeInodeSnapshot dir_snap;
+  dir_snap.nodeid = 10;
+  dir_snap.parent_nodeid = 1;
+  dir_snap.name = "dir\"with\\quotes";
+  dir_snap.type = 1;
+  dir_snap.mode = S_IFDIR | 0755;
+  dir_snap.lookup_cnt = 3;
+  st.inodes.push_back(dir_snap);
+
+  OssFileSystem::OssFs::UpgradeInodeSnapshot file_snap;
+  file_snap.nodeid = 11;
+  file_snap.parent_nodeid = 10;
+  file_snap.name = "data_file.bin";
+  file_snap.type = 0;
+  file_snap.size = 1048576;
+  file_snap.mtime_sec = 1700000000;
+  file_snap.mtime_nsec = 123456;
+  file_snap.mode = S_IFREG | 0644;
+  file_snap.uid = 1000;
+  file_snap.gid = 1000;
+  file_snap.lookup_cnt = 2;
+  file_snap.etag = "\"abc123def\"";
+  st.inodes.push_back(file_snap);
+
+  std::string path =
+      "/tmp/ossfs2_test_upgrade_state_" + std::to_string(::getpid()) + ".json";
+  std::string err;
+  ASSERT_TRUE(OssFileSystem::save_upgrade_state_file(path, st, &err)) << err;
+
+  struct stat sb {};
+  ASSERT_EQ(::stat(path.c_str(), &sb), 0);
+  EXPECT_EQ(sb.st_mode & 0777, 0600u);
+
+  OssFileSystem::FuseUpgradeState loaded;
+  ASSERT_TRUE(OssFileSystem::load_upgrade_state_file(path, &loaded, &err))
+      << err;
+  std::remove(path.c_str());
+
+  EXPECT_EQ(loaded.proto_major, 7u);
+  EXPECT_EQ(loaded.proto_minor, 46u);
+  EXPECT_EQ(loaded.next_nodeid, 42u);
+  EXPECT_TRUE(loaded.explicit_inval_data);
+  EXPECT_TRUE(loaded.passthrough);
+  ASSERT_EQ(loaded.open_handles.size(), 2u);
+  EXPECT_EQ(loaded.open_handles[0].old_fh, 0x12345678ULL);
+  EXPECT_EQ(loaded.open_handles[0].nodeid, 11u);
+  ASSERT_EQ(loaded.inodes.size(), 2u);
+  EXPECT_EQ(loaded.inodes[0].name, "dir\"with\\quotes");
+  EXPECT_EQ(loaded.inodes[0].lookup_cnt, 3u);
+  EXPECT_EQ(loaded.inodes[1].size, 1048576u);
+  EXPECT_EQ(loaded.inodes[1].etag, "\"abc123def\"");
+
+  // 2. SCM_RIGHTS live FD passing & SO_PEERCRED UID verification.
+  int sv[2] = {-1, -1};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv), 0);
+  EXPECT_TRUE(OssFileSystem::verify_uds_peer_uid(sv[0]));
+
+  int pfd[2] = {-1, -1};
+  ASSERT_EQ(::pipe2(pfd, O_CLOEXEC), 0);
+  const char magic[] = "SCM_RIGHTS_OK";
+  ASSERT_EQ(::write(pfd[1], magic, sizeof(magic) - 1),
+            static_cast<ssize_t>(sizeof(magic) - 1));
+  ASSERT_TRUE(
+      OssFileSystem::send_fd_over_uds(sv[0], pfd[0], "OK /tmp/s.json\n", &err))
+      << err;
+
+  int recvd_fd = -1;
+  std::string recvd_payload;
+  ASSERT_TRUE(
+      OssFileSystem::recv_fd_over_uds(sv[1], &recvd_fd, &recvd_payload, &err))
+      << err;
+  EXPECT_EQ(recvd_payload, "OK /tmp/s.json\n");
+  ASSERT_GE(recvd_fd, 0);
+  char read_buf[32] = {};
+  ssize_t rn = ::read(recvd_fd, read_buf, sizeof(read_buf) - 1);
+  ASSERT_EQ(rn, static_cast<ssize_t>(sizeof(magic) - 1));
+  EXPECT_STREQ(read_buf, magic);
+
+  ::close(recvd_fd);
+  ::close(pfd[0]);
+  ::close(pfd[1]);
+  ::close(sv[0]);
+  ::close(sv[1]);
+
+  // 3. HeapIdManager advance_to() preserves restored nodeids monotonically.
+  auto idm = OssFileSystem::create_heap_id_manager();
+  EXPECT_EQ(idm->peek_next_id(), 2u);
+  idm->advance_to(100);
+  EXPECT_EQ(idm->peek_next_id(), 100u);
+  idm->advance_to(50);  // never moves backwards
+  EXPECT_EQ(idm->next_id(), 100u);
+  EXPECT_EQ(idm->next_id(), 101u);
 }

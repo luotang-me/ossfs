@@ -236,3 +236,8 @@ DECLARE_string(metrics_ip);
 DECLARE_bool(enable_test_signal_handler);
 DECLARE_bool(enable_admin_server);
 DECLARE_int32(fuse_device_fd);
+DECLARE_string(profile);
+DECLARE_uint64(periodic_sync_interval_sec);
+DECLARE_string(upgrade_socket);
+DECLARE_string(upgrade_state_file);
+DECLARE_int32(upgrade_ready_fd);

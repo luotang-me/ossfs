@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include <unordered_map>
+#include <vector>
+
 #include "common/filesystem.h"
 #include "common/fuse.h"
 
@@ -82,7 +85,26 @@ struct FuseNegotiatedCaps {
   bool clone_fd = false;
 };
 
+struct FuseLiveHandleInfo {
+  uint64_t fh = 0;
+  uint64_t nodeid = 0;
+  int32_t flags = 0;
+};
+
 FuseNegotiatedCaps get_fuse_negotiated_caps();
+
+// Smooth upgrade live-handle tracking & legacy-fh remapping.
+std::vector<FuseLiveHandleInfo> snapshot_fuse_live_handles();
+void install_upgraded_fuse_handles(
+    const std::unordered_map<uint64_t, void *> &remapped,
+    const std::vector<FuseLiveHandleInfo> &live_info);
+void clear_upgraded_fuse_handles();
+
+// Signals the active FUSE loop to stop cleanly for smooth upgrade handoff
+// without unmounting /dev/fuse.
+void request_fuse_loop_handoff(struct fuse_session *se);
+bool is_fuse_loop_handoff_requested();
+void reset_fuse_loop_handoff_state();
 
 void set_fuse_ll_fs(IFileSystemFuseLL *fs);
 

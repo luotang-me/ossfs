@@ -31,6 +31,16 @@ class HeapIdManager : public IIdManager {
   uint64_t get_start_id() const override {
     return start_id_;
   }
+  uint64_t peek_next_id() const override {
+    return next_id_.load(std::memory_order_acquire);
+  }
+  void advance_to(uint64_t min_next_id) override {
+    uint64_t cur = next_id_.load(std::memory_order_acquire);
+    while (cur < min_next_id &&
+           !next_id_.compare_exchange_weak(cur, min_next_id,
+                                           std::memory_order_acq_rel)) {
+    }
+  }
 
  private:
   std::atomic<uint64_t> next_id_{0};

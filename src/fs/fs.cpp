@@ -1994,6 +1994,23 @@ ssize_t OssFs::read(uint64_t nodeid, void *fh, size_t size, off_t off,
   return r;
 }
 
+ssize_t OssFs::read_into(uint64_t nodeid, void *fh, char *dst_buf, size_t size,
+                         off_t off) {
+  (void)nodeid;
+  if (!dst_buf) return -ENOSYS;
+  auto file_handle = static_cast<IFileHandleFuseLL *>(fh);
+  void *mem = nullptr;
+  auto r = file_handle->pin(off, size, &mem);
+  if (r > 0) {
+    memcpy(dst_buf, mem, static_cast<size_t>(r));
+    file_handle->unpin(off);
+    return r;
+  }
+
+  DECLARE_METRIC_LATENCY(pread, Metric::MetricsType::kInternalMetrics);
+  return file_handle->pread(dst_buf, size, off);
+}
+
 ssize_t OssFs::try_get_read_cache_fd(uint64_t nodeid, void * /*fh*/,
                                      size_t size, off_t off, int *fd_out,
                                      off_t *fd_off_out) {
@@ -4210,7 +4227,15 @@ void OssFs::run_health_check() {
         this, recommended_health_check_interval_us);
     if (rec > 0 && rec < interval) interval = rec;
   }
+  const uint64_t periodic_sync_us =
+      options_.periodic_sync_interval_sec > 0
+          ? options_.periodic_sync_interval_sec * 1000000ULL
+          : 0ULL;
+  if (periodic_sync_us > 0 && periodic_sync_us < interval) {
+    interval = periodic_sync_us;
+  }
   uint64_t last_sysinfo_us = 0;
+  uint64_t last_periodic_sync_us = 0;
 
   auto thread_func = [&]() {
     uint64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -4240,6 +4265,12 @@ void OssFs::run_health_check() {
         staged_inodes_cache_->print_staged_cache_status();
       }
     }
+    if (periodic_sync_us > 0 && !options_.readonly &&
+        (last_periodic_sync_us == 0 ||
+         now_us - last_periodic_sync_us >= periodic_sync_us)) {
+      last_periodic_sync_us = now_us;
+      run_periodic_sync_dirty_inodes();
+    }
     if (is_cloud_drive_mode() && !options_.readonly) {
       PERFORM_BACKGROUND_OBJ_REQUEST(this, recover_pending_uploads);
     }
@@ -4266,6 +4297,183 @@ void OssFs::run_health_check() {
 
   photon::Timer timer(interval, thread_func, true);
   while (!is_stopping_) AUTO_USLEEP(100000);
+}
+
+size_t OssFs::run_periodic_sync_dirty_inodes() {
+  if (is_hdfs_mode() || options_.readonly || is_stopping_) return 0;
+  auto dirty_ids = get_dirty_nodeids();
+  if (dirty_ids.empty()) return 0;
+
+  const bool random_mode = (write_mode() == WriteMode::Random);
+  size_t flushed = 0;
+  for (uint64_t nodeid : dirty_ids) {
+    if (is_stopping_) break;
+    InodeRef ref = get_inode_ref(nodeid, InodeRefPathType::kPathTypeRead);
+    DEFER(return_inode_ref(ref));
+    if (!ref.inode || ref.inode->is_stale || !ref.inode->is_file()) continue;
+
+    FileInode *finode = static_cast<FileInode *>(ref.inode);
+    // Non-blocking try_to_lock ensures background periodic_sync never stalls
+    // active foreground writes; busy inodes are retried on the next interval.
+    std::unique_lock<std::shared_mutex> wl(finode->inode_lock,
+                                           std::try_to_lock);
+    if (!wl.owns_lock()) continue;
+
+    if (!random_mode && finode->dirty_fh) {
+      int r = finode->dirty_fh->fdatasync_lock_held();
+      if (r == 0) {
+        flushed++;
+      } else {
+        LOG_WARN("periodic_sync: fdatasync failed for nodeid `, err `", nodeid,
+                 r);
+      }
+    } else if (random_mode && finode->is_dirty && finode->rw_ctx) {
+      // Skip active streaming uploads that are already pushing chunks live.
+      if (finode->rw_ctx->stream_ctx != nullptr) continue;
+      if (finode->rw_ctx->staging_fd >= 0) {
+        (void)::fdatasync(finode->rw_ctx->staging_fd);
+      }
+      auto writer = create_oss_writer(this, finode->rw_ctx->upload_path, finode,
+                                      /*flags=*/0);
+      int r = writer->open();
+      if (r < 0) {
+        LOG_WARN("periodic_sync: writer open failed for nodeid `, err `",
+                 nodeid, r);
+        continue;
+      }
+      DEFER(writer->close());
+      r = writer->flush();
+      if (r == 0) {
+        flushed++;
+      } else {
+        LOG_WARN("periodic_sync: writer flush failed for nodeid `, err `",
+                 nodeid, r);
+      }
+    }
+  }
+  if (flushed > 0) {
+    periodic_sync_flushed_count_.fetch_add(flushed, std::memory_order_relaxed);
+    LOG_INFO("periodic_sync flushed ` dirty inode(s)", flushed);
+  }
+  return flushed;
+}
+
+int OssFs::flush_all_dirty_inodes() {
+  if (is_hdfs_mode() || options_.readonly) return 0;
+  auto dirty_ids = get_dirty_nodeids();
+  if (dirty_ids.empty()) return 0;
+
+  const bool random_mode = (write_mode() == WriteMode::Random);
+  int first_err = 0;
+  for (uint64_t nodeid : dirty_ids) {
+    InodeRef ref = get_inode_ref(nodeid, InodeRefPathType::kPathTypeRead);
+    DEFER(return_inode_ref(ref));
+    if (!ref.inode || ref.inode->is_stale || !ref.inode->is_file()) continue;
+
+    FileInode *finode = static_cast<FileInode *>(ref.inode);
+    std::unique_lock<std::shared_mutex> wl(finode->inode_lock);
+    int r = 0;
+    if (!random_mode && finode->dirty_fh) {
+      r = finode->dirty_fh->fdatasync_lock_held();
+    } else if (random_mode && finode->is_dirty && finode->rw_ctx) {
+      auto writer = create_oss_writer(this, finode->rw_ctx->upload_path, finode,
+                                      /*flags=*/0);
+      r = writer->open();
+      if (r == 0) {
+        DEFER(writer->close());
+        r = writer->flush();
+      }
+    }
+    if (r < 0 && first_err == 0) {
+      first_err = r;
+    }
+  }
+  return first_err;
+}
+
+void OssFs::export_upgrade_inodes(
+    std::vector<UpgradeInodeSnapshot> *out_inodes, uint64_t *out_next_nodeid) {
+  if (out_inodes) out_inodes->clear();
+  std::lock_guard<std::mutex> lk(inodes_map_lck_);
+  if (out_next_nodeid) {
+    *out_next_nodeid = id_manager_ ? id_manager_->peek_next_id() : 2;
+  }
+  if (!out_inodes || !mp_inode_) return;
+
+  std::vector<DirInode *> queue;
+  if (mp_inode_->is_dir()) {
+    queue.push_back(static_cast<DirInode *>(mp_inode_));
+  }
+  for (size_t qi = 0; qi < queue.size(); ++qi) {
+    DirInode *dir = queue[qi];
+    dir->children.for_each([&](Inode *child) {
+      if (!child || child->is_stale || child->is_hidden) return;
+      UpgradeInodeSnapshot snap;
+      snap.nodeid = child->nodeid;
+      snap.parent_nodeid = child->parent_nodeid;
+      snap.name = child->name;
+      snap.type = static_cast<uint8_t>(child->type);
+      snap.size = child->attr.size;
+      snap.mtime_sec = static_cast<int64_t>(child->attr.mtime.tv_sec);
+      snap.mtime_nsec = static_cast<int64_t>(child->attr.mtime.tv_nsec);
+      snap.mode = static_cast<uint32_t>(child->get_mode());
+      snap.uid = static_cast<uint32_t>(child->get_uid());
+      snap.gid = static_cast<uint32_t>(child->get_gid());
+      snap.lookup_cnt = child->lookup_cnt;
+      if (child->is_file()) {
+        snap.etag = static_cast<FileInode *>(child)->etag.to_string();
+      }
+      out_inodes->push_back(std::move(snap));
+      if (child->is_dir()) {
+        queue.push_back(static_cast<DirInode *>(child));
+      }
+    });
+  }
+}
+
+size_t OssFs::import_upgrade_inodes(
+    const std::vector<UpgradeInodeSnapshot> &inodes, uint64_t next_nodeid) {
+  std::lock_guard<std::mutex> lk(inodes_map_lck_);
+  uint64_t max_next = std::max<uint64_t>(2, next_nodeid);
+  size_t restored = 0;
+  for (const auto &s : inodes) {
+    if (s.nodeid <= kMountPointNodeId) continue;
+    if (global_inodes_map_.find(s.nodeid) != global_inodes_map_.end()) {
+      max_next = std::max(max_next, s.nodeid + 1);
+      continue;
+    }
+    auto pit = global_inodes_map_.find(s.parent_nodeid);
+    if (pit == global_inodes_map_.end() || !pit->second ||
+        !pit->second->is_dir()) {
+      LOG_WARN("upgrade restore skipped nodeid ` (missing parent `)", s.nodeid,
+               s.parent_nodeid);
+      continue;
+    }
+    DirInode *parent_dir = static_cast<DirInode *>(pit->second);
+    struct timespec mt {
+      static_cast<time_t>(s.mtime_sec), static_cast<long>(s.mtime_nsec)
+    };
+    CompactEtag ce;
+    if (!s.etag.empty()) ce.assign(s.etag);
+    Inode *inode = create_new_inode(
+        s.nodeid, s.name, s.size, mt, mt, static_cast<InodeType>(s.type),
+        /*is_dirty=*/false, s.parent_nodeid, parent_dir, ce,
+        static_cast<mode_t>(s.mode), static_cast<uid_t>(s.uid),
+        static_cast<gid_t>(s.gid));
+    if (!inode) continue;
+    inode->lookup_cnt = std::max<uint64_t>(1, s.lookup_cnt);
+    inode->attr_time = time(nullptr);
+    parent_dir->add_child_node(inode);
+    global_inodes_map_[s.nodeid] = inode;
+    max_next = std::max(max_next, s.nodeid + 1);
+    restored++;
+  }
+  if (id_manager_) {
+    id_manager_->advance_to(max_next);
+  }
+  LOG_INFO("Smooth upgrade restored ` inodes (next_nodeid=`)", restored,
+           max_next);
+  return restored;
 }
 
 void OssFs::update_creds(const ObjCredentials &creds, const CredsMeta &meta) {

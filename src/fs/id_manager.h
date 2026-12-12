@@ -25,6 +25,12 @@ class IIdManager {
   virtual ~IIdManager() = default;
   virtual uint64_t next_id() = 0;
   virtual uint64_t get_start_id() const = 0;
+  virtual uint64_t peek_next_id() const {
+    return get_start_id();
+  }
+  virtual void advance_to(uint64_t min_next_id) {
+    (void)min_next_id;
+  }
 };
 
 std::unique_ptr<IIdManager> create_heap_id_manager();

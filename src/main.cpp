@@ -21,10 +21,14 @@
 #include <photon/thread/stack-allocator.h>
 #include <pwd.h>
 #include <signal.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cinttypes>
@@ -43,7 +47,9 @@
 #include "fs/fs.h"
 #include "fuse_adapter_ll.h"
 #include "fuse_passthrough.h"
+#include "fuse_upgrade.h"
 #include "options.h"
+#include "workload_profile.h"
 #include "oss/clouddrive/cd_admin.h"
 #include "oss/clouddrive/cd_authorize.h"
 #include "oss/clouddrive/cd_store.h"
@@ -57,6 +63,7 @@ static const std::string kUserAgentPrefix = "ossfs2-";
 
 static OssFileSystem::BackgroundVCpuEnv g_bg_vcpu_env;
 static std::string g_mountpoint;
+static std::string g_upgrade_mountpoint;
 static bool g_log_to_stdout = false;
 static bool g_log_to_syslog = false;
 static bool g_use_default_permissions = false;
@@ -633,6 +640,7 @@ static int init_fs_options(OssFileSystem::OssFsOptions *fs_options) {
   }
 
   fs_options->enable_admin_server = FLAGS_enable_admin_server;
+  fs_options->periodic_sync_interval_sec = FLAGS_periodic_sync_interval_sec;
   return 0;
 }
 
@@ -669,7 +677,9 @@ static void parse_fuse_options() {
         "fail on read-modify-write or non-zero truncate; set --temp_dir for "
         "full writeback cache compatibility");
   }
-  if (FLAGS_fuse_io_uring == "on") {
+  if (!FLAGS_upgrade_state_file.empty()) {
+    fuse_opt.io_uring = FuseIoUringMode::kOff;
+  } else if (FLAGS_fuse_io_uring == "on") {
     fuse_opt.io_uring = FuseIoUringMode::kOn;
   } else if (FLAGS_fuse_io_uring == "off") {
     fuse_opt.io_uring = FuseIoUringMode::kOff;
@@ -698,8 +708,7 @@ static void parse_fuse_options() {
             .is_default) {
       fuse_opt.explicit_inval_data = true;
       LOG_INFO(
-          "CloudDrive change_poll active: auto-enabled "
-          "fuse_explicit_inval_data (disabling FUSE_CAP_AUTO_INVAL_DATA)");
+          "CloudDrive change_poll active: auto-enabled fuse_explicit_inval_data (disabling FUSE_CAP_AUTO_INVAL_DATA)");
     }
   }
 
@@ -918,6 +927,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   struct fuse_lowlevel_ops *fs_ops_ll;
   OssFileSystem::OssFsOptions fs_options;
   std::unique_ptr<IFileSystemFuseLL> fs;
+  OssFileSystem::OssFs *oss_fs_raw = nullptr;
+  bool did_upgrade_handoff = false;
   auto http_server_thread_deleter = [](std::thread *t) {
     if (t) {
       t->join();
@@ -983,6 +994,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       completed = static_cast<char>(err);
       goto exit;
     }
+    oss_fs_raw = oss_fs.get();
     fs = std::move(oss_fs);
   }
 
@@ -1066,11 +1078,291 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   }
 
   fs->set_fuse_session(session);
+  reset_fuse_loop_handoff_state();
+
+  // If this process was launched by `ossfs2 upgrade`, restore the inode table,
+  // re-open legacy file handles, replay synthetic FUSE_INIT into libfuse, and
+  // signal readiness BEFORE entering the FUSE loop.
+  if (!FLAGS_upgrade_state_file.empty()) {
+    OssFileSystem::FuseUpgradeState up_state;
+    std::string load_err;
+    if (!OssFileSystem::load_upgrade_state_file(FLAGS_upgrade_state_file,
+                                                &up_state, &load_err)) {
+      LOG_ERROR("Smooth upgrade failed to load state file `: `",
+                FLAGS_upgrade_state_file, load_err);
+      err = -EINVAL;
+      goto mnt_error;
+    }
+    ::unlink(FLAGS_upgrade_state_file.c_str());
+
+    size_t restored_inodes =
+        oss_fs_raw->import_upgrade_inodes(up_state.inodes, up_state.next_nodeid);
+    std::unordered_map<uint64_t, void *> remapped;
+    std::vector<FuseLiveHandleInfo> live_info;
+    if (!up_state.open_handles.empty()) {
+      std::thread reopen_th([&]() {
+        photon::block_all_signal();
+        photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
+        DEFER(photon::fini());
+        for (const auto &oh : up_state.open_handles) {
+          void *new_fh = nullptr;
+          bool keep_cache = false;
+          // Strip creation/truncation flags when re-opening a live handle.
+          int reopen_flags = oh.flags & ~(O_CREAT | O_EXCL | O_TRUNC);
+          int orr = fs->open(oh.nodeid, reopen_flags, &new_fh, &keep_cache);
+          if (orr == 0 && new_fh != nullptr) {
+            remapped[oh.old_fh] = new_fh;
+            live_info.push_back(
+                FuseLiveHandleInfo{oh.old_fh, oh.nodeid, reopen_flags});
+          } else {
+            LOG_WARN(
+                "Smooth upgrade failed to reopen handle old_fh=` nodeid=` err=`",
+                oh.old_fh, oh.nodeid, orr);
+          }
+        }
+      });
+      reopen_th.join();
+    }
+    install_upgraded_fuse_handles(remapped, live_info);
+    OssFileSystem::replay_fuse_init_for_upgrade(session, up_state);
+    LOG_INFO(
+        "Smooth upgrade takeover ready: restored_inodes=` reopened_handles=`/`",
+        restored_inodes, remapped.size(), up_state.open_handles.size());
+    if (FLAGS_upgrade_ready_fd >= 0) {
+      std::string ok_msg = "OK " + std::to_string(::getpid()) + "\n";
+      ssize_t wn =
+          ::write(FLAGS_upgrade_ready_fd, ok_msg.data(), ok_msg.size());
+      (void)wn;
+      ::close(FLAGS_upgrade_ready_fd);
+      FLAGS_upgrade_ready_fd = -1;
+    }
+  }
+
+  // Start lightweight Smooth Upgrade SCM_RIGHTS UDS listener when enabled.
+  {
+    std::string upgrade_sock_path;
+    int upgrade_stop_pipe[2] = {-1, -1};
+    std::thread upgrade_listener_th;
+    std::mutex handoff_mu;
+    int handoff_client_fd = -1;
+    std::string handoff_state_path;
+
+  if (FLAGS_enable_admin_server || !FLAGS_upgrade_socket.empty()) {
+    upgrade_sock_path = FLAGS_upgrade_socket.empty()
+                            ? OssFileSystem::default_upgrade_socket_path(
+                                  ::getpid())
+                            : FLAGS_upgrade_socket;
+    if (upgrade_sock_path.size() < sizeof(sockaddr_un::sun_path) &&
+        ::pipe2(upgrade_stop_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
+      int listen_fd =
+          ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+      if (listen_fd >= 0) {
+        ::unlink(upgrade_sock_path.c_str());
+        struct sockaddr_un addr {};
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, upgrade_sock_path.c_str(),
+                sizeof(addr.sun_path) - 1);
+        if (::bind(listen_fd, reinterpret_cast<struct sockaddr *>(&addr),
+                   sizeof(addr)) == 0 &&
+            ::chmod(upgrade_sock_path.c_str(), 0600) == 0 &&
+            ::listen(listen_fd, 4) == 0) {
+          LOG_INFO("Smooth upgrade UDS listening on `", upgrade_sock_path);
+          upgrade_listener_th = std::thread([session, listen_fd,
+                                             stop_fd = upgrade_stop_pipe[0],
+                                             &handoff_mu, &handoff_client_fd,
+                                             &handoff_state_path]() {
+            sigset_t all_sigs;
+            sigfillset(&all_sigs);
+            pthread_sigmask(SIG_BLOCK, &all_sigs, nullptr);
+
+            struct pollfd pfds[2] {};
+            pfds[0].fd = stop_fd;
+            pfds[0].events = POLLIN;
+            pfds[1].fd = listen_fd;
+            pfds[1].events = POLLIN;
+            while (true) {
+              int pr = ::poll(pfds, 2, -1);
+              if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+              }
+              if (pfds[0].revents & POLLIN) break;
+              if (pfds[1].revents & POLLIN) {
+                int cfd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (cfd < 0) continue;
+                if (!OssFileSystem::verify_uds_peer_uid(cfd)) {
+                  const char denied[] = "ERROR: permission denied\n";
+                  (void)::write(cfd, denied, sizeof(denied) - 1);
+                  ::close(cfd);
+                  continue;
+                }
+                struct pollfd cpfd {};
+                cpfd.fd = cfd;
+                cpfd.events = POLLIN;
+                if (::poll(&cpfd, 1, 5000) <= 0) {
+                  ::close(cfd);
+                  continue;
+                }
+                char cmd_buf[1024] = {};
+                ssize_t rn = ::read(cfd, cmd_buf, sizeof(cmd_buf) - 1);
+                if (rn <= 0) {
+                  ::close(cfd);
+                  continue;
+                }
+                std::string cmd_str(cmd_buf, static_cast<size_t>(rn));
+                while (!cmd_str.empty() &&
+                       (cmd_str.back() == '\n' || cmd_str.back() == '\r')) {
+                  cmd_str.pop_back();
+                }
+                const std::string kPrefix = "HANDOFF ";
+                if (cmd_str.rfind(kPrefix, 0) != 0 ||
+                    cmd_str.size() <= kPrefix.size()) {
+                  const char bad[] = "ERROR: expected HANDOFF <state_path>\n";
+                  (void)::write(cfd, bad, sizeof(bad) - 1);
+                  ::close(cfd);
+                  continue;
+                }
+                auto caps = get_fuse_negotiated_caps();
+                if (caps.io_uring) {
+                  const char no_uring[] =
+                      "ERROR: smooth upgrade requires /dev/fuse mode (--fuse_io_uring=off)\n";
+                  (void)::write(cfd, no_uring, sizeof(no_uring) - 1);
+                  ::close(cfd);
+                  continue;
+                }
+                {
+                  std::lock_guard<std::mutex> lk(handoff_mu);
+                  handoff_client_fd = cfd;
+                  handoff_state_path = cmd_str.substr(kPrefix.size());
+                }
+                LOG_INFO("Smooth upgrade handoff requested (state=`)",
+                         cmd_str.substr(kPrefix.size()));
+                request_fuse_loop_handoff(session);
+                break;
+              }
+            }
+            ::close(listen_fd);
+          });
+        } else {
+          LOG_WARN("Failed to bind smooth upgrade UDS `: `", upgrade_sock_path,
+                   strerror(errno));
+          ::close(listen_fd);
+          ::close(upgrade_stop_pipe[0]);
+          ::close(upgrade_stop_pipe[1]);
+          upgrade_stop_pipe[0] = upgrade_stop_pipe[1] = -1;
+          upgrade_sock_path.clear();
+        }
+      }
+    }
+  }
 
   err = fuse_session_loop_mt_with_photon(session, FLAGS_fuse_threads,
                                          FLAGS_fuse_clone_fd);
 
-  if (FLAGS_fuse_device_fd < 0) {
+  // Stop smooth upgrade listener before handling handoff or normal unmount.
+  if (upgrade_listener_th.joinable()) {
+    if (upgrade_stop_pipe[1] >= 0) {
+      char b = 1;
+      ssize_t wn = ::write(upgrade_stop_pipe[1], &b, 1);
+      (void)wn;
+    }
+    upgrade_listener_th.join();
+  }
+  if (upgrade_stop_pipe[0] >= 0) ::close(upgrade_stop_pipe[0]);
+  if (upgrade_stop_pipe[1] >= 0) ::close(upgrade_stop_pipe[1]);
+  if (!upgrade_sock_path.empty()) ::unlink(upgrade_sock_path.c_str());
+
+  if (is_fuse_loop_handoff_requested() && handoff_client_fd >= 0) {
+    // All FUSE workers have exited: filesystem state is 100% quiescent while
+    // /dev/fuse remains open and mounted. Flush dirty inodes, snapshot state,
+    // pass /dev/fuse fd via SCM_RIGHTS, and wait for new process COMMIT.
+    std::thread flush_th([&]() {
+      photon::block_all_signal();
+      photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
+      DEFER(photon::fini());
+      int fr = oss_fs_raw->flush_all_dirty_inodes();
+      if (fr < 0) {
+        LOG_WARN("Smooth upgrade flush_all_dirty_inodes returned `", fr);
+      }
+    });
+    flush_th.join();
+
+    auto caps = get_fuse_negotiated_caps();
+    OssFileSystem::FuseUpgradeState st;
+    st.proto_major = caps.proto_major;
+    st.proto_minor = caps.proto_minor;
+    st.max_readahead = caps.max_readahead;
+    st.max_write = caps.max_write;
+    st.max_background = caps.max_background;
+    st.congestion_threshold = caps.congestion_threshold;
+    st.splice_read = caps.splice_read;
+    st.splice_write = caps.splice_write;
+    st.explicit_inval_data = caps.explicit_inval_data;
+    st.auto_inval_data = caps.auto_inval_data;
+    st.async_dio = caps.async_dio;
+    st.writeback_cache = caps.writeback_cache;
+    st.direct_io_allow_mmap = caps.direct_io_allow_mmap;
+    st.passthrough = caps.passthrough;
+    oss_fs_raw->export_upgrade_inodes(&st.inodes, &st.next_nodeid);
+    for (const auto &lh : snapshot_fuse_live_handles()) {
+      st.open_handles.push_back(
+          OssFileSystem::FuseUpgradeOpenHandle{lh.fh, lh.nodeid, lh.flags});
+    }
+
+    std::string save_err;
+    int fuse_fd = fuse_session_fd(session);
+    if (fuse_fd >= 0 &&
+        OssFileSystem::save_upgrade_state_file(handoff_state_path, st,
+                                               &save_err)) {
+      // All FUSE workers are stopped and the snapshot is safely on disk. Tear
+      // down OssFs and background stores NOW (while keeping session /dev/fuse
+      // fd open!) so journal_dir, read_cache_dir, disk_data_cache_dir, and
+      // admin_socket_path locks are cleanly released and metadata snapshots
+      // flushed before the new process boots and adopts them.
+      fs.reset();
+      oss_fs_raw = nullptr;
+      if (g_bg_vcpu_env.bg_obj_store_env) {
+        delete g_bg_vcpu_env.bg_obj_store_env;
+        g_bg_vcpu_env.bg_obj_store_env = nullptr;
+      }
+      if (g_bg_vcpu_env.bg_disk_cache_env) {
+        delete g_bg_vcpu_env.bg_disk_cache_env;
+        g_bg_vcpu_env.bg_disk_cache_env = nullptr;
+      }
+
+      std::string send_err;
+      if (OssFileSystem::send_fd_over_uds(
+              handoff_client_fd, fuse_fd, "OK " + handoff_state_path + "\n",
+              &send_err)) {
+        // Hold /dev/fuse fd open until new process confirms takeover.
+        struct pollfd cpfd {};
+        cpfd.fd = handoff_client_fd;
+        cpfd.events = POLLIN;
+        if (::poll(&cpfd, 1, 30000) > 0) {
+          char cbuf[64] = {};
+          ssize_t cn = ::read(handoff_client_fd, cbuf, sizeof(cbuf) - 1);
+          if (cn > 0 && strncmp(cbuf, "COMMIT", 6) == 0) {
+            did_upgrade_handoff = true;
+            err = 0;
+            LOG_INFO(
+                "Smooth upgrade handoff committed: exported_inodes=` open_handles=`",
+                st.inodes.size(), st.open_handles.size());
+          }
+        }
+      } else {
+        LOG_ERROR("Smooth upgrade send_fd_over_uds failed: `", send_err);
+      }
+    } else {
+      std::string emsg = "ERROR: export state failed: " + save_err + "\n";
+      (void)::write(handoff_client_fd, emsg.data(), emsg.size());
+      LOG_ERROR("Smooth upgrade save state failed: `", save_err);
+    }
+    ::close(handoff_client_fd);
+    handoff_client_fd = -1;
+  }
+  }  // end smooth upgrade listener & handoff scope
+
+  if (!did_upgrade_handoff && FLAGS_fuse_device_fd < 0) {
     fuse_session_unmount(session);
   }
 
@@ -1079,6 +1371,14 @@ mnt_error:
 
 sighandler_error:
   fuse_session_destroy(session);
+  clear_upgraded_fuse_handles();
+
+  if (!did_upgrade_handoff && !g_upgrade_mountpoint.empty()) {
+    if (::umount2(g_upgrade_mountpoint.c_str(), UMOUNT_NOFOLLOW) != 0) {
+      (void)::umount2(g_upgrade_mountpoint.c_str(),
+                      MNT_DETACH | UMOUNT_NOFOLLOW);
+    }
+  }
 
 exit:
   fs.reset();
@@ -1086,8 +1386,14 @@ exit:
 
   http_server_thread.reset();
 
-  if (g_bg_vcpu_env.bg_obj_store_env) delete g_bg_vcpu_env.bg_obj_store_env;
-  if (g_bg_vcpu_env.bg_disk_cache_env) delete g_bg_vcpu_env.bg_disk_cache_env;
+  if (g_bg_vcpu_env.bg_obj_store_env) {
+    delete g_bg_vcpu_env.bg_obj_store_env;
+    g_bg_vcpu_env.bg_obj_store_env = nullptr;
+  }
+  if (g_bg_vcpu_env.bg_disk_cache_env) {
+    delete g_bg_vcpu_env.bg_disk_cache_env;
+    g_bg_vcpu_env.bg_disk_cache_env = nullptr;
+  }
 
   if (!FLAGS_f) {
     write(pipefd, &completed, sizeof(completed));
@@ -1512,7 +1818,231 @@ int main(int argc, char *argv[]) {
   sub_trash->add_option("--untrash", trash_untrash_id,
                         "Restore a trashed item by remote item ID");
 
+  pid_t upgrade_old_pid = 0;
+  std::string upgrade_sock_arg;
+  std::string upgrade_new_bin;
+  CLI::App *sub_upgrade = app.add_subcommand(
+      "upgrade",
+      "Smoothly hand off an active /dev/fuse mount to a new ossfs2 process "
+      "via SCM_RIGHTS without disconnecting active workloads.");
+  sub_upgrade->prefix_command();
+  sub_upgrade->allow_extras();
+  sub_upgrade->add_option("--pid", upgrade_old_pid,
+                          "PID of the running ossfs2 process to upgrade");
+  sub_upgrade->add_option(
+      "--socket", upgrade_sock_arg,
+      "Explicit upgrade UDS path (default: /tmp/ossfs2_upgrade_<pid>.sock)");
+  sub_upgrade->add_option(
+      "--binary", upgrade_new_bin,
+      "Path to the new ossfs2 binary (default: current executable)");
+
   app.add_flag("-v,--version", show_version, "Show version");
+
+  if (argc >= 2 && strcmp(argv[1], "upgrade") == 0) {
+    pid_t up_pid = 0;
+    std::string up_sock;
+    std::string up_bin;
+    std::vector<std::string> mount_extras;
+    for (int i = 2; i < argc; ++i) {
+      std::string a(argv[i]);
+      if (a == "-h" || a == "--help") {
+        printf(
+            "Usage: ossfs2 upgrade [--pid <old_pid> | --socket <path>] "
+            "[--binary <path>] [--] <MOUNTPOINT> [mount options...]\n");
+        return 0;
+      }
+      if (a == "--") {
+        for (int j = i + 1; j < argc; ++j) mount_extras.emplace_back(argv[j]);
+        break;
+      }
+      if (a == "--pid" && i + 1 < argc) {
+        up_pid = static_cast<pid_t>(std::strtol(argv[++i], nullptr, 10));
+      } else if (a.rfind("--pid=", 0) == 0) {
+        up_pid = static_cast<pid_t>(std::strtol(a.c_str() + 6, nullptr, 10));
+      } else if (a == "--socket" && i + 1 < argc) {
+        up_sock = argv[++i];
+      } else if (a.rfind("--socket=", 0) == 0) {
+        up_sock = a.substr(9);
+      } else if (a == "--binary" && i + 1 < argc) {
+        up_bin = argv[++i];
+      } else if (a.rfind("--binary=", 0) == 0) {
+        up_bin = a.substr(9);
+      } else {
+        for (int j = i; j < argc; ++j) mount_extras.emplace_back(argv[j]);
+        break;
+      }
+    }
+
+    if (up_sock.empty()) {
+      if (up_pid <= 0) {
+        fprintf(stderr,
+                "ERROR: specify --pid <old_pid> or --socket <upgrade.sock>\n");
+        return 1;
+      }
+      up_sock = OssFileSystem::default_upgrade_socket_path(up_pid);
+    }
+    if (up_bin.empty()) {
+      char exe_buf[PATH_MAX] = {};
+      ssize_t el = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+      if (el <= 0) {
+        fprintf(stderr, "ERROR: failed to resolve /proc/self/exe: %s\n",
+                strerror(errno));
+        return 1;
+      }
+      up_bin.assign(exe_buf, static_cast<size_t>(el));
+    }
+    if (mount_extras.empty()) {
+      fprintf(stderr,
+              "ERROR: pass target mount arguments, e.g. "
+              "ossfs2 upgrade --pid <pid> -- <MOUNTPOINT> [mount options...]\n");
+      return 1;
+    }
+
+    int sfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sfd < 0) {
+      fprintf(stderr, "ERROR: socket failed: %s\n", strerror(errno));
+      return 1;
+    }
+    DEFER(if (sfd >= 0) ::close(sfd));
+
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    if (up_sock.size() >= sizeof(addr.sun_path)) {
+      fprintf(stderr, "ERROR: upgrade socket path too long: %s\n",
+              up_sock.c_str());
+      return 1;
+    }
+    strncpy(addr.sun_path, up_sock.c_str(), sizeof(addr.sun_path) - 1);
+    if (::connect(sfd, reinterpret_cast<struct sockaddr *>(&addr),
+                  sizeof(addr)) != 0) {
+      fprintf(stderr, "ERROR: connect to %s failed: %s\n", up_sock.c_str(),
+              strerror(errno));
+      return 1;
+    }
+
+    std::string state_path =
+        "/tmp/ossfs2_upgrade_state_" + std::to_string(::getpid()) + ".json";
+    std::string handoff_cmd = "HANDOFF " + state_path + "\n";
+    if (::write(sfd, handoff_cmd.data(), handoff_cmd.size()) !=
+        static_cast<ssize_t>(handoff_cmd.size())) {
+      fprintf(stderr, "ERROR: failed to send HANDOFF command: %s\n",
+              strerror(errno));
+      return 1;
+    }
+
+    int fuse_fd = -1;
+    std::string resp;
+    std::string recv_err;
+    if (!OssFileSystem::recv_fd_over_uds(sfd, &fuse_fd, &resp, &recv_err,
+                                         30000)) {
+      fprintf(stderr, "ERROR: %s\n", recv_err.c_str());
+      return 1;
+    }
+    if (resp.rfind("OK", 0) != 0 || fuse_fd < 0) {
+      fprintf(stderr, "ERROR: handoff rejected by old process: %s\n",
+              resp.c_str());
+      if (fuse_fd >= 0) ::close(fuse_fd);
+      return 1;
+    }
+    if (::fcntl(fuse_fd, F_SETFD, 0) != 0) {
+      fprintf(stderr, "ERROR: failed to clear FD_CLOEXEC on fuse fd: %s\n",
+              strerror(errno));
+      ::close(fuse_fd);
+      return 1;
+    }
+
+    int ready_pipe[2] = {-1, -1};
+    if (::pipe(ready_pipe) != 0) {
+      fprintf(stderr, "ERROR: pipe failed: %s\n", strerror(errno));
+      ::close(fuse_fd);
+      return 1;
+    }
+    (void)::fcntl(ready_pipe[0], F_SETFD, FD_CLOEXEC);
+
+    std::vector<std::string> child_args;
+    child_args.push_back(up_bin);
+    child_args.push_back("mount");
+    for (const auto &a : mount_extras) {
+      child_args.push_back(a);
+    }
+    child_args.push_back("--fuse_device_fd=" + std::to_string(fuse_fd));
+    child_args.push_back("--upgrade_state_file=" + state_path);
+    child_args.push_back("--upgrade_ready_fd=" + std::to_string(ready_pipe[1]));
+    child_args.push_back("--fuse_io_uring=off");
+
+    pid_t child = ::fork();
+    if (child < 0) {
+      fprintf(stderr, "ERROR: fork failed: %s\n", strerror(errno));
+      ::close(fuse_fd);
+      ::close(ready_pipe[0]);
+      ::close(ready_pipe[1]);
+      return 1;
+    }
+    if (child == 0) {
+      ::setsid();
+      ::close(ready_pipe[0]);
+      int devnull = ::open("/dev/null", O_RDWR);
+      if (devnull >= 0) {
+        ::dup2(devnull, STDIN_FILENO);
+        ::dup2(devnull, STDOUT_FILENO);
+        ::dup2(devnull, STDERR_FILENO);
+        if (devnull > STDERR_FILENO) ::close(devnull);
+      }
+      std::vector<char *> argv_exec;
+      argv_exec.reserve(child_args.size() + 1);
+      for (auto &s : child_args) {
+        argv_exec.push_back(const_cast<char *>(s.c_str()));
+      }
+      argv_exec.push_back(nullptr);
+      ::execv(up_bin.c_str(), argv_exec.data());
+      fprintf(stderr, "ERROR: execv %s failed: %s\n", up_bin.c_str(),
+              strerror(errno));
+      _exit(127);
+    }
+
+    ::close(fuse_fd);
+    ::close(ready_pipe[1]);
+
+    struct pollfd rpfd {};
+    rpfd.fd = ready_pipe[0];
+    rpfd.events = POLLIN;
+    bool new_ready = false;
+    pid_t daemon_pid = child;
+    int pr = ::poll(&rpfd, 1, 30000);
+    if (pr > 0) {
+      char rbuf[64] = {};
+      ssize_t rn = ::read(ready_pipe[0], rbuf, sizeof(rbuf) - 1);
+      if (rn > 0 && strncmp(rbuf, "OK", 2) == 0) {
+        new_ready = true;
+        if (rn > 3) {
+          long parsed_pid = std::strtol(rbuf + 3, nullptr, 10);
+          if (parsed_pid > 0) daemon_pid = static_cast<pid_t>(parsed_pid);
+        }
+      }
+    }
+    ::close(ready_pipe[0]);
+
+    if (!new_ready) {
+      fprintf(stderr,
+              "ERROR: new ossfs2 process (pid=%d) did not report ready within "
+              "30s\n",
+              static_cast<int>(child));
+      int st_child = 0;
+      (void)::waitpid(child, &st_child, WNOHANG);
+      return 1;
+    }
+
+    const char commit_msg[] = "COMMIT\n";
+    (void)::write(sfd, commit_msg, sizeof(commit_msg) - 1);
+    struct pollfd wpfd {};
+    wpfd.fd = sfd;
+    wpfd.events = POLLIN;
+    (void)::poll(&wpfd, 1, 5000);
+
+    printf("OK smooth upgrade complete: new_pid=%d fuse_fd=%d\n",
+           static_cast<int>(daemon_pid), fuse_fd);
+    return 0;
+  }
 
   if (is_fstab_args(argc, argv)) {
     printf("Using 'fstab' style options.\n");
@@ -1567,6 +2097,17 @@ int main(int argc, char *argv[]) {
 
     gflags::ParseCommandLineFlags(&fuse_argc, &fuse_args, true);
     trim_mount_options();
+    if (FLAGS_profile != "general" && !FLAGS_profile.empty()) {
+      auto applied_presets = OssFileSystem::apply_workload_profile(
+          FLAGS_profile, is_flag_explicit,
+          [](const char *name, const char *val) {
+            return !gflags::SetCommandLineOption(name, val).empty();
+          });
+      if (!applied_presets.empty()) {
+        LOG_INFO("Applied workload profile ` (` preset flag(s))", FLAGS_profile,
+                 applied_presets.size());
+      }
+    }
     if (FLAGS_cloud_drive_config.empty() &&
         (FLAGS_oss_endpoint.empty() || FLAGS_oss_bucket.empty())) {
       fprintf(stderr,
@@ -1646,6 +2187,10 @@ int main(int argc, char *argv[]) {
       // we can't open /dev/fuse and call sys_fuse_mount.
       mountpoint_param = "/dev/fd/" + std::to_string(FLAGS_fuse_device_fd);
       fuse_args[1] = const_cast<char *>(mountpoint_param.c_str());
+      if (!FLAGS_upgrade_state_file.empty() && !mountpoint.empty() &&
+          mountpoint.rfind("/dev/fd/", 0) != 0) {
+        g_upgrade_mountpoint = mountpoint;
+      }
     }
 
     // Normalize and validate directory parameters, creating them if absent.
@@ -2114,6 +2659,7 @@ int main(int argc, char *argv[]) {
     }
     return 0;
   } else {
+    (void)sub_upgrade;
     printf("%s", app.help().c_str());
     return -1;
   }

@@ -164,6 +164,18 @@ class IFileSystemFuseLL {
                     uint64_t *nodeid, struct stat *stbuf, void **fh) = 0;
   virtual ssize_t read(uint64_t nodeid, void *fh, size_t size, off_t off,
                        std::function<void(void *buf, size_t size)> read_cb) = 0;
+  // Optional zero-copy direct-into-caller-buffer read (used under FUSE_IO_URING
+  // to read directly into libfuse's pinned ring_ent->op_payload, avoiding both
+  // data_buffers_ allocation and memcpy in send_reply_uring()).
+  virtual ssize_t read_into(uint64_t nodeid, void *fh, char *dst_buf,
+                            size_t size, off_t off) {
+    (void)nodeid;
+    (void)fh;
+    (void)dst_buf;
+    (void)size;
+    (void)off;
+    return -ENOSYS;
+  }
   // Optional zero-copy splice read fast path (FUSE_BUF_IS_FD): returns >= 0
   // byte length and caller-owned O_CLOEXEC *fd_out on local cache hit, or < 0.
   virtual ssize_t try_get_read_cache_fd(uint64_t nodeid, void *fh, size_t size,

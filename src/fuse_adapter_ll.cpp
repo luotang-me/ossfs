@@ -31,7 +31,9 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "common/filesystem.h"
@@ -58,6 +60,129 @@ static FuseNegotiatedCaps g_negotiated_caps;
 FuseNegotiatedCaps get_fuse_negotiated_caps() {
   std::lock_guard<std::mutex> lk(g_caps_mu);
   return g_negotiated_caps;
+}
+
+// Smooth upgrade: live file handle tracking & legacy-fh remapping.
+// Hot read/write paths pay only a single predicted-not-taken atomic load when
+// no legacy upgraded handles are open.
+static std::mutex g_live_fhs_mu;
+static std::unordered_map<uint64_t, FuseLiveHandleInfo> g_live_fhs;
+static std::shared_mutex g_upgraded_fhs_mu;
+static std::unordered_map<uint64_t, void *> g_upgraded_fhs;
+static std::atomic<bool> g_has_upgraded_fhs{false};
+
+static inline void register_live_fh(uint64_t raw_fh, uint64_t nodeid,
+                                    int32_t flags) {
+  std::lock_guard<std::mutex> lk(g_live_fhs_mu);
+  g_live_fhs[raw_fh] = FuseLiveHandleInfo{raw_fh, nodeid, flags};
+}
+
+static inline void unregister_live_fh(uint64_t raw_fh) {
+  std::lock_guard<std::mutex> lk(g_live_fhs_mu);
+  g_live_fhs.erase(raw_fh);
+}
+
+static inline void *resolve_fuse_fh(uint64_t raw_fh) {
+  if (__builtin_expect(g_has_upgraded_fhs.load(std::memory_order_acquire), 0)) {
+    std::shared_lock<std::shared_mutex> lk(g_upgraded_fhs_mu);
+    auto it = g_upgraded_fhs.find(raw_fh);
+    if (it != g_upgraded_fhs.end()) {
+      return it->second;
+    }
+  }
+  return reinterpret_cast<void *>(raw_fh);
+}
+
+static inline void *take_and_unregister_fuse_fh(uint64_t raw_fh) {
+  unregister_live_fh(raw_fh);
+  if (__builtin_expect(g_has_upgraded_fhs.load(std::memory_order_acquire), 0)) {
+    std::unique_lock<std::shared_mutex> lk(g_upgraded_fhs_mu);
+    auto it = g_upgraded_fhs.find(raw_fh);
+    if (it != g_upgraded_fhs.end()) {
+      void *real_fh = it->second;
+      g_upgraded_fhs.erase(it);
+      if (g_upgraded_fhs.empty()) {
+        g_has_upgraded_fhs.store(false, std::memory_order_release);
+      }
+      return real_fh;
+    }
+  }
+  return reinterpret_cast<void *>(raw_fh);
+}
+
+std::vector<FuseLiveHandleInfo> snapshot_fuse_live_handles() {
+  std::lock_guard<std::mutex> lk(g_live_fhs_mu);
+  std::vector<FuseLiveHandleInfo> out;
+  out.reserve(g_live_fhs.size());
+  for (const auto &kv : g_live_fhs) {
+    out.push_back(kv.second);
+  }
+  return out;
+}
+
+void install_upgraded_fuse_handles(
+    const std::unordered_map<uint64_t, void *> &remapped,
+    const std::vector<FuseLiveHandleInfo> &live_info) {
+  {
+    std::unique_lock<std::shared_mutex> lk(g_upgraded_fhs_mu);
+    g_upgraded_fhs = remapped;
+    g_has_upgraded_fhs.store(!g_upgraded_fhs.empty(),
+                             std::memory_order_release);
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_live_fhs_mu);
+    for (const auto &info : live_info) {
+      g_live_fhs[info.fh] = info;
+    }
+  }
+}
+
+void clear_upgraded_fuse_handles() {
+  {
+    std::unique_lock<std::shared_mutex> lk(g_upgraded_fhs_mu);
+    g_upgraded_fhs.clear();
+    g_has_upgraded_fhs.store(false, std::memory_order_release);
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_live_fhs_mu);
+    g_live_fhs.clear();
+  }
+}
+
+// Smooth upgrade loop wake coordination (wakes sem_wait in FUSE loop via
+// SIGUSR2 without invoking SIGTERM exit status).
+static std::atomic<bool> g_fuse_handoff_requested{false};
+static std::atomic<bool> g_fuse_loop_active{false};
+static std::mutex g_fuse_loop_tid_mu;
+static pthread_t g_fuse_loop_main_tid{};
+
+static void fuse_handoff_wake_sig_handler(int /*sig*/) {
+  // Intentionally empty: non-SA_RESTART interrupts sem_wait() with EINTR.
+}
+
+void request_fuse_loop_handoff(struct fuse_session *se) {
+  g_fuse_handoff_requested.store(true, std::memory_order_release);
+  if (se != nullptr) {
+    fuse_session_exit(se);
+  }
+  for (int i = 0; i < 25; ++i) {
+    if (!g_fuse_loop_active.load(std::memory_order_acquire)) break;
+    {
+      std::lock_guard<std::mutex> lk(g_fuse_loop_tid_mu);
+      if (g_fuse_loop_active.load(std::memory_order_acquire)) {
+        pthread_kill(g_fuse_loop_main_tid, SIGUSR2);
+      }
+    }
+    usleep(20 * 1000);
+  }
+}
+
+bool is_fuse_loop_handoff_requested() {
+  return g_fuse_handoff_requested.load(std::memory_order_acquire);
+}
+
+void reset_fuse_loop_handoff_state() {
+  g_fuse_handoff_requested.store(false, std::memory_order_release);
 }
 
 #ifdef FUSE_CAP_PASSTHROUGH
@@ -581,7 +706,7 @@ static void ossfs2_fallocate(fuse_req_t req, fuse_ino_t ino, int mode,
     return;
   }
 
-  int r = fuse_ll_fs->fallocate(ino, offset, length, (void *)fi->fh);
+  int r = fuse_ll_fs->fallocate(ino, offset, length, resolve_fuse_fh(fi->fh));
   if (r < 0) {
     LOG_ERROR("fallocate failed, ino: `, offset: `, length: `, r: `", ino,
               offset, length, r);
@@ -735,6 +860,7 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
       }
     }
     fi->fh = reinterpret_cast<uint64_t>(fh);
+    register_live_fh(fi->fh, fe.ino, fi->flags);
 #ifdef FUSE_CAP_PASSTHROUGH
     if (g_passthrough_active.load(std::memory_order_relaxed)) {
       g_passthrough_tracker.invalidate_inode(fe.ino);
@@ -745,6 +871,7 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
       // Interrupted: release fh and forget inode since kernel won't.
       LOG_INFO("create interrupted, releasing fh and forgetting inode `",
                fe.ino);
+      unregister_live_fh(fi->fh);
 #ifdef FUSE_CAP_PASSTHROUGH
       if (g_passthrough_active.load(std::memory_order_relaxed)) {
         g_passthrough_tracker.on_release(fi->fh, nullptr);
@@ -783,6 +910,7 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
 
   if (r == 0) {
     fi->fh = reinterpret_cast<uint64_t>(fh);
+    register_live_fh(fi->fh, ino, fi->flags);
 #ifdef FUSE_CAP_PASSTHROUGH
     auto close_backing = [req](int32_t bid) {
       if (bid > 0) {
@@ -846,6 +974,7 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
     if (fuse_reply_open(req, fi) == -ENOENT) {
       // Interrupted: release fh since kernel won't send a release request.
       LOG_INFO("open interrupted, releasing fh for ino: `", ino);
+      unregister_live_fh(fi->fh);
 #ifdef FUSE_CAP_PASSTHROUGH
       if (g_passthrough_active.load(std::memory_order_relaxed)) {
         g_passthrough_tracker.on_release(fi->fh, close_backing);
@@ -862,10 +991,11 @@ static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
                         struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
   auto time_before_req = std::chrono::steady_clock::now();
+  void *fh = resolve_fuse_fh(fi->fh);
   int backing_fd = -1;
   off_t backing_off = 0;
   ssize_t splice_len = fuse_ll_fs->try_get_read_cache_fd(
-      ino, (void *)fi->fh, size, off, &backing_fd, &backing_off);
+      ino, fh, size, off, &backing_fd, &backing_off);
   if (splice_len >= 0 && backing_fd >= 0) {
     // Below 16 KiB, libfuse's splice_write path allocates+closes a pipe pair
     // per read (pipe2 + 2x splice + 2x close), which costs more than a direct
@@ -941,9 +1071,31 @@ static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
   // Use direct writev (fuse_reply_buf) for in-memory buffers so enabling
   // FUSE_CAP_SPLICE_WRITE gives zero-copy kernel splice for FUSE_BUF_IS_FD
   // backing-cache hits above without paying per-call pipe2/vmsplice overhead
-  // on ordinary RAM reads.
-  void *fh = reinterpret_cast<void *>(fi->fh);
+  // on ordinary RAM reads. Under FUSE_IO_URING, read_into() writes directly
+  // into libfuse's pinned ring_ent->op_payload (eliminating both data_buffers_
+  // allocation and memcpy in send_reply_uring()).
   auto run_read = [req, ino, fh, size, off, time_before_req]() {
+#ifdef FUSE_CAP_OVER_IO_URING
+    char *uring_payload = nullptr;
+    size_t uring_payload_sz = 0;
+    if (fuse_req_get_payload(req, &uring_payload, &uring_payload_sz, nullptr) ==
+            0 &&
+        uring_payload != nullptr && uring_payload_sz >= size) {
+      ssize_t r = fuse_ll_fs->read_into(ino, fh, uring_payload, size, off);
+      if (r >= 0) {
+        fuse_reply_buf(req, uring_payload, static_cast<size_t>(r));
+        REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics,
+                                     time_before_req, r);
+        return;
+      }
+      if (r != -ENOSYS) {
+        fuse_reply_err(req, -r);
+        REPORT_ALL_METRIC_FAILED(read, MetricsType::kIoMetrics,
+                                 time_before_req);
+        return;
+      }
+    }
+#endif
     auto read_cb = [req](void *buf, size_t read_sz) {
       fuse_reply_buf(req, static_cast<const char *>(buf), read_sz);
     };
@@ -970,7 +1122,7 @@ static void ossfs2_write(fuse_req_t req, fuse_ino_t ino, const char *buf,
                          size_t size, off_t off, struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
   auto time_before_req = std::chrono::steady_clock::now();
-  void *fh = reinterpret_cast<void *>(fi->fh);
+  void *fh = resolve_fuse_fh(fi->fh);
   auto run_write = [req, ino, fh, buf, size, off, time_before_req]() {
     ssize_t r = fuse_ll_fs->write(ino, fh, buf, size, off);
     if (r >= 0) {
@@ -1007,7 +1159,7 @@ static void ossfs2_write_buf(fuse_req_t req, fuse_ino_t ino,
       bufv->count == 1 && bufv->idx == 0 &&
       !(bufv->buf[0].flags & FUSE_BUF_IS_FD) &&
       bufv->off <= bufv->buf[0].size) {
-    void *fh = reinterpret_cast<void *>(fi->fh);
+    void *fh = resolve_fuse_fh(fi->fh);
     const char *ptr = static_cast<const char *>(bufv->buf[0].mem) + bufv->off;
     const size_t len = bufv->buf[0].size - bufv->off;
     auto run_write = [req, ino, fh, ptr, len, off, time_before_req]() {
@@ -1028,7 +1180,7 @@ static void ossfs2_write_buf(fuse_req_t req, fuse_ino_t ino,
   }
 #endif
 
-  auto r = fuse_ll_fs->write_buf(ino, (void *)fi->fh, bufv, off);
+  auto r = fuse_ll_fs->write_buf(ino, resolve_fuse_fh(fi->fh), bufv, off);
   if (r >= 0) {
     fuse_reply_write(req, r);
     REPORT_ALL_METRIC_SUCCESSFUL(write, MetricsType::kIoMetrics,
@@ -1050,7 +1202,7 @@ static void ossfs2_flush(fuse_req_t req, fuse_ino_t ino,
     return;
   }
 
-  void *fh = reinterpret_cast<void *>(fi->fh);
+  void *fh = resolve_fuse_fh(fi->fh);
   auto run_flush = [req, ino, fh]() {
     DECLARE_METRIC_LATENCY(flush, MetricsType::kFsMetrics);
     int r = fuse_ll_fs->flush(ino, fh);
@@ -1087,7 +1239,8 @@ static void ossfs2_release(fuse_req_t req, fuse_ino_t ino,
   }
 #endif
 
-  int r = fuse_ll_fs->release(ino, (void *)fi->fh);
+  void *real_fh = take_and_unregister_fuse_fh(fi->fh);
+  int r = fuse_ll_fs->release(ino, real_fh);
   if (r == 0) {
     fuse_reply_err(req, 0);
   } else {
@@ -1104,7 +1257,7 @@ static void ossfs2_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
     return;
   }
 
-  void *fh = reinterpret_cast<void *>(fi->fh);
+  void *fh = resolve_fuse_fh(fi->fh);
   auto run_fsync = [req, ino, fh, datasync]() {
     DECLARE_METRIC_LATENCY(fsync, MetricsType::kFsMetrics);
     int r = fuse_ll_fs->fsync(ino, fh, datasync);
@@ -1231,7 +1384,7 @@ static void ossfs2_flock(fuse_req_t req, fuse_ino_t ino,
   LOG_DEBUG("FLOCK. pid: `, ino: `, op: `", get_pid(req), ino, op);
 
   DECLARE_METRIC_LATENCY(flock, MetricsType::kFsMetrics);
-  int r = fuse_ll_fs->flock(ino, (void *)fi->fh, op, fi->lock_owner);
+  int r = fuse_ll_fs->flock(ino, resolve_fuse_fh(fi->fh), op, fi->lock_owner);
   if (r < 0) {
     fuse_reply_err(req, -r);
   } else {
@@ -1338,8 +1491,8 @@ static void ossfs2_copy_file_range(fuse_req_t req, fuse_ino_t ino_in,
             get_pid(req), ino_in, off_in, ino_out, off_out, len);
 
   ssize_t r = fuse_ll_fs->copy_file_range(
-      ino_in, off_in, fi_in ? reinterpret_cast<void *>(fi_in->fh) : nullptr,
-      ino_out, off_out, fi_out ? reinterpret_cast<void *>(fi_out->fh) : nullptr,
+      ino_in, off_in, fi_in ? resolve_fuse_fh(fi_in->fh) : nullptr,
+      ino_out, off_out, fi_out ? resolve_fuse_fh(fi_out->fh) : nullptr,
       len, flags);
   if (r < 0) {
     fuse_reply_err(req, static_cast<int>(-r));
@@ -1464,6 +1617,30 @@ int fuse_session_loop_mt_with_photon(struct fuse_session *se, int threads,
                                      bool clone_fd,
                                      void *pre_init(void *),
                                      void *cleanup(void *), void *user_data) {
+  struct sigaction old_sigusr2 {};
+  bool installed_sigusr2 = false;
+  {
+    struct sigaction sa_wake {};
+    sa_wake.sa_handler = fuse_handoff_wake_sig_handler;
+    sigemptyset(&sa_wake.sa_mask);
+    sa_wake.sa_flags = 0;  // Must NOT set SA_RESTART so sem_wait gets EINTR.
+    installed_sigusr2 = (::sigaction(SIGUSR2, &sa_wake, &old_sigusr2) == 0);
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_fuse_loop_tid_mu);
+    g_fuse_loop_main_tid = pthread_self();
+    g_fuse_loop_active.store(true, std::memory_order_release);
+  }
+  DEFER({
+    {
+      std::lock_guard<std::mutex> lk(g_fuse_loop_tid_mu);
+      g_fuse_loop_active.store(false, std::memory_order_release);
+    }
+    if (installed_sigusr2) {
+      ::sigaction(SIGUSR2, &old_sigusr2, nullptr);
+    }
+  });
+
   if (clone_fd) {
     struct fuse_loop_config *cfg = fuse_loop_cfg_create();
     if (cfg != nullptr) {
@@ -1557,7 +1734,16 @@ int fuse_session_loop_mt_with_photon(struct fuse_session *se, int threads,
         sa.sa_flags = 0;  // Must NOT set SA_RESTART so sem_wait gets EINTR.
         installed_sigterm = (::sigaction(SIGTERM, &sa, &old_sigterm) == 0);
         installed_sigint = (::sigaction(SIGINT, &sa, &old_sigint) == 0);
-        installed_sighup = (::sigaction(SIGHUP, &sa, &old_sighup) == 0);
+        // Preserve custom SA_RESTART SIGHUP handlers (e.g. CloudDrive cache
+        // forget) and only intercept SIGHUP when libfuse registered an exit
+        // handler.
+        struct sigaction cur_sighup {};
+        if (::sigaction(SIGHUP, nullptr, &cur_sighup) == 0 &&
+            !(cur_sighup.sa_flags & SA_RESTART) &&
+            cur_sighup.sa_handler != SIG_IGN &&
+            cur_sighup.sa_handler != SIG_DFL) {
+          installed_sighup = (::sigaction(SIGHUP, &sa, &old_sighup) == 0);
+        }
       }
 #endif
 

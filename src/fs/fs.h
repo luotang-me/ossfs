@@ -173,6 +173,7 @@ struct OssFsOptions {
   uint32_t async_task_limit = 1000;
 
   uint64_t oss_negative_cache_timeout = 0;
+  uint64_t periodic_sync_interval_sec = 0;
   uint64_t oss_negative_cache_size = 0;
 
   uint64_t disk_data_cache_max_file_size = UINT64_MAX;
@@ -243,6 +244,8 @@ class OssFs : public IFileSystemFuseLL {
             struct stat *stbuf, void **fh) override;
   ssize_t read(uint64_t nodeid, void *fh, size_t size, off_t off,
                std::function<void(void *buf, size_t size)> read_cb) override;
+  ssize_t read_into(uint64_t nodeid, void *fh, char *dst_buf, size_t size,
+                    off_t off) override;
   ssize_t try_get_read_cache_fd(uint64_t nodeid, void *fh, size_t size,
                                 off_t off, int *fd_out,
                                 off_t *fd_off_out) override;
@@ -319,6 +322,37 @@ class OssFs : public IFileSystemFuseLL {
   int warmup_internal(std::string_view warm_path);
   std::string warmup(std::string_view warm_path);
   std::string dump_status();
+
+  // 3FS-style background periodic flush of dirty open file handles.
+  // Uses non-blocking try_to_lock per inode so active foreground writes are
+  // never stalled; skips active streaming uploads already pushing chunks.
+  size_t run_periodic_sync_dirty_inodes();
+  // Blocking flush of all dirty inodes (used before smooth upgrade handoff).
+  int flush_all_dirty_inodes();
+  uint64_t periodic_sync_flushed_count() const {
+    return periodic_sync_flushed_count_.load(std::memory_order_relaxed);
+  }
+
+  // Smooth upgrade inode table serialization/restoration (topologically
+  // ordered from root nodeid=1 so parent pointers reconstruct cleanly).
+  struct UpgradeInodeSnapshot {
+    uint64_t nodeid = 0;
+    uint64_t parent_nodeid = 0;
+    std::string name;
+    uint8_t type = 0;  // InodeType
+    uint64_t size = 0;
+    int64_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+    uint32_t mode = 0;
+    uint32_t uid = 0;
+    uint32_t gid = 0;
+    uint64_t lookup_cnt = 0;
+    std::string etag;
+  };
+  void export_upgrade_inodes(std::vector<UpgradeInodeSnapshot> *out_inodes,
+                             uint64_t *out_next_nodeid);
+  size_t import_upgrade_inodes(
+      const std::vector<UpgradeInodeSnapshot> &inodes, uint64_t next_nodeid);
 
   // Get objstore pointer for direct calls (HDFS bypasses executor).
   IObjStore *get_obj_store_direct() {
@@ -747,6 +781,7 @@ class OssFs : public IFileSystemFuseLL {
 
   std::atomic<uint64_t> total_create_cnt_ = ATOMIC_VAR_INIT(0);
   std::atomic<uint64_t> active_file_handles_ = ATOMIC_VAR_INIT(0);
+  std::atomic<uint64_t> periodic_sync_flushed_count_ = ATOMIC_VAR_INIT(0);
 
   // Random-write staging disk usage, for health-check log and the avail-cache
   // compensation in staging_disk_avail; memory_order_relaxed is OK.
