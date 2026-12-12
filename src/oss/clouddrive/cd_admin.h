@@ -91,7 +91,7 @@ class CloudDriveAdminServer {
 // reads the full response into *response_out. Returns 0 or negative errno.
 int send_admin_command(const std::string &socket_path,
                        std::string_view cmd_line, std::string *response_out,
-                       int timeout_ms = 5000);
+                       int timeout_ms = 30000);
 
 }  // namespace clouddrive
 }  // namespace OssFileSystem

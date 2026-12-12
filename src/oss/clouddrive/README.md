@@ -488,7 +488,15 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
   read/rename round-trip), OneDrive Personal (`filter_personal_vault=true`,
   HTTP/2, splice read, `/metrics`, `cd-refresh`), and Baidu Netdisk SVIP
   (`streaming_upload=true`, HTTP/2, splice read, `/metrics`, `cd-refresh`),
-  alongside **230/230** full offline unit & accelerated soak tests (`126`
+  plus live verification of **HTTP/3 (QUIC)** (against isolated `libcurl 7.88.1`
+  + `nghttp3`/`ngtcp2`/`gnutls`: Google Drive 6/6 QUIC 1 MiB R/W SHA-256,
+  OneDrive CDN QUIC + Graph HTTP/2 64 KiB R/W, Baidu `<1s` Happy Eyeballs HTTP/2
+  fallback with 0 CPU spin; `cd_http3_request` metric) and **Baidu Netdisk
+  Cookie mode** (paired OAuth+Cookie `cd-category-list`, `cd-search`,
+  `cd-cloud-dl list`, `ossfs2 link` + `--revoke`, `trashed_only` + `cd-untrash`;
+  standalone Cookie-only zero-OAuth list, `/api/categorylist`, `mkdir`, upload,
+  `rename`, cold `locatedownload` CDN SHA-256 readback, recursive delete),
+  alongside **231/231** full offline unit & accelerated soak tests (`127`
   CloudDrive + `104` non-CloudDrive core OSSFS suites) and **230/230** ASan +
   LSan (`detect_leaks=1`) + UBSan (`halt_on_error=1`) clean pass with 0 memory
   errors, 0 leaks, and 0 UB; not yet verified against live OneDrive for Business

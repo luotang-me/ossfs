@@ -91,8 +91,9 @@ struct DriveItem {
   // For Google Drive legacy multi-parent items: full parents[] list so moves
   // and deletes can guard against teamDrivesParentLimit and cross-folder loss.
   std::vector<std::string> all_parents;
-  // Baidu Netdisk: populated from xpan/file?method=list&showempty=1 (dir_empty)
-  // so empty subdirectories can be marked complete immediately in IdPathCache.
+  // Baidu Netdisk: populated from xpan/file?method=list&showempty=1 (`empty`,
+  // NOT `dir_empty` which only indicates no subdirectories) so truly empty
+  // subdirectories can be marked complete immediately in IdPathCache.
   bool is_empty_dir = false;
   // True when remote item cannot be modified (e.g. Google Drive
   // capabilities.canEdit == false, trashed_only, or exported virtual docs).

@@ -14590,6 +14590,13 @@ TEST(CloudDriveStoreTest,
   auto transport = std::make_unique<FakeHttpTransport>(
       [&](const FakeHttpTransport::RecordedRequest &req,
           HttpResponse &resp) -> int {
+        if (req.url.find("method=list") != std::string::npos &&
+            req.url.find("dir=%2Ffiles_only_sub") != std::string::npos) {
+          resp.status = 200;
+          resp.body =
+              R"({"errno":0,"list":[{"fs_id":14,"path":"/files_only_sub/leaf.txt","server_filename":"leaf.txt","isdir":0,"size":5,"server_mtime":1700000003}]})";
+          return 0;
+        }
         if (req.url.find("method=list") != std::string::npos) {
           list_calls++;
           if (req.url.find("dir=%2Fempty_sub") != std::string::npos) {
@@ -14602,7 +14609,8 @@ TEST(CloudDriveStoreTest,
           resp.status = 200;
           resp.body =
               R"({"errno":0,"list":[)"
-              R"({"fs_id":11,"path":"/empty_sub","server_filename":"empty_sub","isdir":1,"dir_empty":1,"size":0,"server_mtime":1700000001},)"
+              R"({"fs_id":11,"path":"/empty_sub","server_filename":"empty_sub","isdir":1,"dir_empty":1,"empty":1,"size":0,"server_mtime":1700000001},)"
+              R"({"fs_id":13,"path":"/files_only_sub","server_filename":"files_only_sub","isdir":1,"dir_empty":1,"empty":0,"size":0,"server_mtime":1700000001},)"
               R"({"fs_id":12,"path":"/data.bin","server_filename":"data.bin","isdir":0,"size":11,"server_mtime":1700000002,"md5":"obfuscated_multi"})"
               R"(]})";
           return 0;
@@ -14658,11 +14666,17 @@ TEST(CloudDriveStoreTest,
   // check_bucket() does 1 root probe + list_dir("/") does 1 listing.
   EXPECT_EQ(list_calls, 2);
 
-  // /empty_sub had dir_empty=1 so is_dir_empty() must take 0 remote RTTs!
+  // /empty_sub had empty=1 so is_dir_empty() must take 0 remote RTTs!
   bool empty = false;
   ASSERT_EQ(store.is_dir_empty("/empty_sub", empty), 0);
   EXPECT_TRUE(empty);
   EXPECT_EQ(empty_dir_list_calls, 0);
+
+  // /files_only_sub had dir_empty=1 (no subdirs) but empty=0 (has files), so a
+  // direct stat on /files_only_sub/leaf.txt must NOT short-circuit to -ENOENT!
+  struct stat leaf_st {};
+  ASSERT_EQ(store.stat("/files_only_sub/leaf.txt", &leaf_st, nullptr), 0);
+  EXPECT_EQ(leaf_st.st_size, 5);
 
   // Download triggers dynamic &expires= CDN caching and passive MD5 discovery.
   char buf[16] = {};
@@ -19516,6 +19530,10 @@ TEST(CloudDriveProviderTest, Round2P2OneDriveAndBaiduExtendedProtocols) {
           // Cookie-only mode must NOT append access_token.
           EXPECT_EQ(req.url.find("access_token="), std::string::npos);
 
+          if (req.url.find("/api/gettemplatevariable") != std::string::npos) {
+            resp.body = R"({"errno":0,"result":{"bdstoken":"bds-tok-123"}})";
+            return 0;
+          }
           if (req.url.find("/api/recycle/list") != std::string::npos) {
             saw_recycle_list = true;
             resp.body =
@@ -19555,17 +19573,19 @@ TEST(CloudDriveProviderTest, Round2P2OneDriveAndBaiduExtendedProtocols) {
             resp.body = R"({"errno":0})";
             return 0;
           }
-          if (req.url.find("method=rapidupload") != std::string::npos) {
+          if (req.url.find("/api/rapidupload") != std::string::npos) {
             saw_rapid_upload =
+                req.url.find("bdstoken=bds-tok-123") != std::string::npos &&
                 req.body.find("content-md5=0123456789abcdef0123456789abcdef") !=
-                std::string::npos;
+                    std::string::npos;
             resp.body =
-                R"({"errno":0,"fs_id":2002,"path":"/apps/test/fast.iso","size":999,"md5":"0123456789abcdef0123456789abcdef"})";
+                R"({"errno":0,"info":{"fs_id":2002,"path":"/apps/test/fast.iso","size":999,"md5":"0123456789abcdef0123456789abcdef"}})";
             return 0;
           }
           if (req.url.find("/services/cloud_dl?method=add_task") !=
               std::string::npos) {
-            saw_cloud_dl = true;
+            saw_cloud_dl =
+                req.url.find("bdstoken=bds-tok-123") != std::string::npos;
             resp.body = R"({"errno":0,"task_id":777})";
             return 0;
           }
@@ -19574,13 +19594,14 @@ TEST(CloudDriveProviderTest, Round2P2OneDriveAndBaiduExtendedProtocols) {
             resp.body = "#EXTM3U\n#EXT-X-VERSION:3\n";
             return 0;
           }
-          if (req.url.find("method=categorylist") != std::string::npos) {
+          if (req.url.find("/api/categorylist") != std::string::npos) {
             saw_category = true;
             resp.body =
                 R"({"errno":0,"info":[{"fs_id":3003,"path":"/apps/test/a.mp4","server_filename":"a.mp4","isdir":0,"size":100}]})";
             return 0;
           }
-          if (req.url.find("method=create") != std::string::npos) {
+          if (req.url.find("method=create") != std::string::npos ||
+              req.url.find("/api/create") != std::string::npos) {
             mkdir_count++;
             resp.body = R"({"errno":0,"fs_id":4000,"path":"/apps/test/d"})";
             return 0;

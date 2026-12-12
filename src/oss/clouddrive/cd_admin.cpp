@@ -251,7 +251,7 @@ void CloudDriveAdminServer::serve_loop() {
 }
 
 void CloudDriveAdminServer::handle_client(int client_fd) {
-  set_socket_timeouts(client_fd, 5000);
+  set_socket_timeouts(client_fd, 30000);
   std::string cmd;
   char buf[512];
   while (cmd.size() < kMaxAdminCmdBytes) {

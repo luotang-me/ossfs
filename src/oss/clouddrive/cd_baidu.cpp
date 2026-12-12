@@ -705,7 +705,8 @@ class BaiduDriveApi : public CloudApiBase {
     return r == "/apps" || r.compare(0, 6, "/apps/") == 0;
   }
   bool use_crack_download() const {
-    return cfg_.download_api == "crack" || cfg_.download_api == "crack_video";
+    return cfg_.download_api == "crack" || cfg_.download_api == "crack_video" ||
+           is_cookie_only_auth();
   }
   std::string download_user_agent(bool for_crack) const {
     if (for_crack) {
@@ -781,6 +782,56 @@ class BaiduDriveApi : public CloudApiBase {
       req.allow_auth_refresh = false;
     }
   }
+  // Baidu Web/Cookie endpoints (/api/recycle/*, /share/*, services/cloud_dl,
+  // /api/rapidupload, /api/categorylist) reject requests carrying an OAuth
+  // access_token query param with HTTP 404. Always authenticate via Cookie.
+  void prepare_web_cookie_req(HttpRequest &req,
+                              const std::string &extra_cookie = {}) const {
+    req.authenticated = false;
+    req.allow_auth_refresh = false;
+    bool has_ref = false;
+    for (const auto &h : req.headers) {
+      if (ascii_equals_ignore_case(h.name, "Referer")) {
+        has_ref = true;
+        break;
+      }
+    }
+    if (!has_ref) {
+      req.add_header("Referer", "https://pan.baidu.com/disk/main");
+    }
+    attach_cookie_auth(req, extra_cookie);
+  }
+  static constexpr const char *kBaiduWebParams =
+      "channel=chunlei&web=1&app_id=250528&clienttype=0";
+  std::string ensure_bdstoken() {
+    if (!cached_bdstoken_.empty() || bdstoken_attempted_ ||
+        cfg_.cookie_bduss.empty()) {
+      return cached_bdstoken_;
+    }
+    bdstoken_attempted_ = true;
+    HttpRequest req;
+    req.url = cfg_.api_base_url +
+              "/api/gettemplatevariable?fields=%5B%22bdstoken%22%5D&" +
+              kBaiduWebParams;
+    prepare_web_cookie_req(req);
+    HttpResponse resp;
+    if (execute(req, resp) == 0 && resp.ok()) {
+      auto doc = parse_json(resp.body);
+      if (doc) {
+        std::string tok = json_str(doc["result"]["bdstoken"]);
+        if (!tok.empty()) cached_bdstoken_ = std::move(tok);
+      }
+    }
+    return cached_bdstoken_;
+  }
+  std::string web_query_suffix(bool with_bdstoken) {
+    std::string q = kBaiduWebParams;
+    if (with_bdstoken) {
+      std::string bds = ensure_bdstoken();
+      if (!bds.empty()) q += "&bdstoken=" + url_encode(bds);
+    }
+    return q;
+  }
   std::string xpan_file_url(std::string_view method) const {
     return cfg_.api_base_url + "/rest/2.0/xpan/file?method=" +
            std::string(method);
@@ -799,7 +850,10 @@ class BaiduDriveApi : public CloudApiBase {
            std::string(method);
   }
   std::string pcs_superfile_url(std::string_view upload_base) const {
-    return std::string(upload_base) + "/rest/2.0/pcs/superfile2?method=upload";
+    std::string u =
+        std::string(upload_base) + "/rest/2.0/pcs/superfile2?method=upload";
+    if (is_cookie_only_auth()) u += "&app_id=250528";
+    return u;
   }
   void probe_vip_tier(int64_t *vip_type_out, uint64_t *tier_max_slice_out);
   uint64_t effective_slice_size(uint64_t total);
@@ -971,6 +1025,8 @@ class BaiduDriveApi : public CloudApiBase {
 
   std::shared_ptr<DownloadUrlCache> dlink_cache_;
   std::shared_ptr<CloudProviderShared> provider_shared_;
+  std::string cached_bdstoken_;
+  bool bdstoken_attempted_ = false;
 };
 
 void BaiduDriveApi::apply_auth(HttpRequest &req,
@@ -1092,7 +1148,11 @@ bool parse_list_entry(const JsonNode &n, const std::string &parent_path,
   out->name = encode_filenames ? decode_baidu_name(raw_name) : raw_name;
   out->parent_id = parent_path;
   out->is_dir = json_int(n["isdir"], 0) != 0;
-  out->is_empty_dir = (out->is_dir && json_int(n["dir_empty"], 0) == 1);
+  // Baidu `xpan/file?method=list&showempty=1` returns both:
+  //   - `dir_empty`: 1 when the folder has no *subdirectories* (even when it
+  //     contains regular files!).
+  //   - `empty`: 1 only when the folder is completely empty (0 files & 0 dirs).
+  out->is_empty_dir = (out->is_dir && json_int(n["empty"], 0) == 1);
   out->size = out->is_dir ? 0 : static_cast<uint64_t>(json_int(n["size"], 0));
   time_t mt = static_cast<time_t>(json_int(n["server_mtime"], 0));
   if (mt == 0) mt = static_cast<time_t>(json_int(n["mtime"], 0));
@@ -1337,10 +1397,10 @@ int BaiduDriveApi::list_children(const std::string &parent_id,
   if (cfg_.trashed_only) {
     uint64_t page = (start / static_cast<uint64_t>(limit)) + 1;
     HttpRequest req;
-    req.url = cfg_.api_base_url + "/api/recycle/list?dir=" +
-              url_encode(parent_id) + "&num=" + std::to_string(limit) +
-              "&page=" + std::to_string(page);
-    req.allow_auth_refresh = false;
+    req.url = cfg_.api_base_url + "/api/recycle/list?" +
+              web_query_suffix(false) + "&dir=" + url_encode(parent_id) +
+              "&num=" + std::to_string(limit) + "&page=" + std::to_string(page);
+    prepare_web_cookie_req(req);
     JsonNode doc;
     int r = call_json(req, &doc);
     if (r < 0) return r;
@@ -1609,12 +1669,13 @@ int BaiduDriveApi::resolve_crack_download_url(const DriveItem &item,
                                               steady_now_us() + ttl};
   };
 
-  // 1. OpenList-compatible primary crack endpoints:
+  // 1. OpenList-compatible primary crack endpoints (skipped first in
+  //    Cookie-only mode so PCS locatedownload yields direct no-cookie CDN URLs):
   //    - crack_video: GET /api/mediainfo?path=...&type=M3U8_AUTO_1080
   //    - crack:       GET /api/filemetas?dlink=1&web=5&origin=dlna&target=[path]
   // Disable OAuth refresh on these non-xpan probe endpoints so Cookie-only
   // errno=-6 rejections fall back cleanly without rotating refresh_token.
-  {
+  if (!is_cookie_only_auth()) {
     HttpRequest preq;
     if (cfg_.download_api == "crack_video") {
       preq.url = cfg_.api_base_url + "/api/mediainfo?path=" +
@@ -1625,7 +1686,11 @@ int BaiduDriveApi::resolve_crack_download_url(const DriveItem &item,
                  "/api/filemetas?dlink=1&web=5&origin=dlna&target=" +
                  url_encode(target_json);
     }
-    preq.allow_auth_refresh = false;
+    if (!cfg_.cookie_bduss.empty()) {
+      prepare_web_cookie_req(preq);
+    } else {
+      preq.allow_auth_refresh = false;
+    }
     preq.add_header("User-Agent", download_user_agent(true));
     JsonNode pdoc;
     if (call_json(preq, &pdoc) == 0) {
@@ -1976,7 +2041,12 @@ int BaiduDriveApi::create_folder(const std::string &parent_id,
   std::string full_path = join_path(parent_id, remote_name);
   HttpRequest req;
   req.method = HttpMethod::kPost;
-  req.url = xpan_file_url("create");
+  if (is_cookie_only_auth()) {
+    req.url = cfg_.api_base_url + "/api/create?" + web_query_suffix(true);
+    prepare_web_cookie_req(req);
+  } else {
+    req.url = xpan_file_url("create");
+  }
   req.add_header("Content-Type", "application/x-www-form-urlencoded");
   req.body = "path=" + url_encode(full_path) + "&size=0&isdir=1&rtype=0";
 
@@ -2080,6 +2150,7 @@ std::vector<std::string> BaiduDriveApi::resolve_upload_candidates(
             "&upload_version=2.0";
   req.accept_gzip = true;
   req.cancel_token = cancel;
+  attach_cookie_auth(req);
   HttpResponse resp;
   int r = execute(req, resp, false);
   if (r == 0 && resp.ok()) {
@@ -2574,7 +2645,12 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
     if (uploadid_expired_out) *uploadid_expired_out = false;
     HttpRequest cr_req;
     cr_req.method = HttpMethod::kPost;
-    cr_req.url = xpan_file_url("create");
+    if (is_cookie_only_auth()) {
+      cr_req.url = cfg_.api_base_url + "/api/create?" + web_query_suffix(true);
+      prepare_web_cookie_req(cr_req);
+    } else {
+      cr_req.url = xpan_file_url("create");
+    }
     cr_req.add_header("Content-Type", "application/x-www-form-urlencoded");
     cr_req.cancel_token = cancel;
     cr_req.body = "path=" + url_encode(full_path) +
@@ -2660,7 +2736,13 @@ int BaiduDriveApi::upload_path(const std::string &full_path, UploadSource *src,
     // content-md5/slice-md5 so Baidu allocates a clean fresh uploadid.
     HttpRequest pre_req;
     pre_req.method = HttpMethod::kPost;
-    pre_req.url = xpan_file_url("precreate");
+    if (is_cookie_only_auth()) {
+      pre_req.url =
+          cfg_.api_base_url + "/api/precreate?" + web_query_suffix(true);
+      prepare_web_cookie_req(pre_req);
+    } else {
+      pre_req.url = xpan_file_url("precreate");
+    }
     pre_req.add_header("Content-Type", "application/x-www-form-urlencoded");
     pre_req.cancel_token = cancel;
     pre_req.body = "path=" + url_encode(full_path) +
@@ -2789,6 +2871,11 @@ int BaiduDriveApi::poll_async_task(const std::string &taskid,
              : (cfg_.api_base_url + "/share/taskquery?taskid=")) +
         url_encode(taskid);
     qreq.allow_auth_refresh = use_xpan_fallback;
+    if (!use_xpan_fallback && !cfg_.cookie_bduss.empty()) {
+      prepare_web_cookie_req(qreq);
+    } else {
+      attach_cookie_auth(qreq);
+    }
     HttpResponse resp;
     int r = execute(qreq, resp);
     if (r < 0) return r;
@@ -2843,7 +2930,13 @@ int BaiduDriveApi::run_filemanager(std::string_view opera,
   for (int attempt = 1; attempt <= 4; attempt++) {
     HttpRequest req;
     req.method = HttpMethod::kPost;
-    req.url = xpan_file_url("filemanager") + "&opera=" + std::string(opera);
+    if (is_cookie_only_auth()) {
+      req.url = cfg_.api_base_url + "/api/filemanager?opera=" +
+                std::string(opera) + "&" + web_query_suffix(true);
+      prepare_web_cookie_req(req);
+    } else {
+      req.url = xpan_file_url("filemanager") + "&opera=" + std::string(opera);
+    }
     req.add_header("Content-Type", "application/x-www-form-urlencoded");
     req.body = "async=" + std::string(prefer_async ? "2" : "1") + extra_params +
                "&filelist=" + url_encode(filelist);
@@ -3022,16 +3115,16 @@ int BaiduDriveApi::create_public_link(const DriveItem &item,
   if (!url_out || item.fs_id == 0) return -EINVAL;
   HttpRequest req;
   req.method = HttpMethod::kPost;
-  req.url = cfg_.api_base_url + "/share/set";
+  req.url = cfg_.api_base_url + "/share/set?" + web_query_suffix(true);
   req.add_header("Content-Type", "application/x-www-form-urlencoded");
-  req.allow_auth_refresh = false;
+  prepare_web_cookie_req(req);
   int period = 7;
   if (!opts.expiration_iso.empty()) {
     int p = std::atoi(opts.expiration_iso.c_str());
     if (p == 0 || p == 1 || p == 7 || p == 30) period = p;
   }
-  req.body = "fid_list=%5B" + std::to_string(item.fs_id) + "%5D&period=" +
-             std::to_string(period);
+  req.body = "fid_list=%5B" + std::to_string(item.fs_id) +
+             "%5D&channel_list=%5B%5D&period=" + std::to_string(period);
   if (!opts.password.empty()) {
     req.body += "&schannel=4&pwd=" + url_encode(opts.password);
   } else {
@@ -3056,9 +3149,9 @@ int BaiduDriveApi::revoke_permission(const DriveItem & /*item*/,
   if (permission_id.empty()) return -EINVAL;
   HttpRequest req;
   req.method = HttpMethod::kPost;
-  req.url = cfg_.api_base_url + "/share/cancel";
+  req.url = cfg_.api_base_url + "/share/cancel?" + web_query_suffix(true);
   req.add_header("Content-Type", "application/x-www-form-urlencoded");
-  req.allow_auth_refresh = false;
+  prepare_web_cookie_req(req);
   req.body = "shareid_list=" + url_encode("[" + permission_id + "]");
   JsonNode doc;
   return call_json(req, &doc);
@@ -3067,9 +3160,10 @@ int BaiduDriveApi::revoke_permission(const DriveItem & /*item*/,
 int BaiduDriveApi::empty_trash() {
   HttpRequest req;
   req.method = HttpMethod::kPost;
-  req.url = cfg_.api_base_url + "/api/recycle/clear?async=1";
+  req.url = cfg_.api_base_url + "/api/recycle/clear?async=1&" +
+            web_query_suffix(true);
   req.send_empty_body = true;
-  req.allow_auth_refresh = false;
+  prepare_web_cookie_req(req);
   JsonNode doc;
   int r = call_json(req, &doc);
   if (r < 0) return r;
@@ -3084,9 +3178,10 @@ int BaiduDriveApi::untrash_item(const std::string &item_id, DriveItem *out) {
   if (item_id.empty()) return -EINVAL;
   HttpRequest req;
   req.method = HttpMethod::kPost;
-  req.url = cfg_.api_base_url + "/api/recycle/restore?async=1";
+  req.url = cfg_.api_base_url + "/api/recycle/restore?async=1&" +
+            web_query_suffix(true);
   req.add_header("Content-Type", "application/x-www-form-urlencoded");
-  req.allow_auth_refresh = false;
+  prepare_web_cookie_req(req);
   req.body = "fidlist=" + url_encode("[" + item_id + "]");
   JsonNode doc;
   int r = call_json(req, &doc);
@@ -3135,7 +3230,12 @@ int BaiduDriveApi::rapid_upload(const std::string &parent_id,
   std::string full_path = join_path(parent_id, remote_name);
   HttpRequest req;
   req.method = HttpMethod::kPost;
-  req.url = pcs_file_url(cfg_.upload_base_url, "rapidupload");
+  if (!cfg_.cookie_bduss.empty()) {
+    req.url = cfg_.api_base_url + "/api/rapidupload?" + web_query_suffix(true);
+    prepare_web_cookie_req(req);
+  } else {
+    req.url = pcs_file_url(cfg_.upload_base_url, "rapidupload");
+  }
   req.add_header("Content-Type", "application/x-www-form-urlencoded");
   req.body = "path=" + url_encode(full_path) +
              "&content-length=" + std::to_string(size) +
@@ -3145,14 +3245,17 @@ int BaiduDriveApi::rapid_upload(const std::string &parent_id,
   int r = call_json(req, &doc);
   if (r < 0) return r;
   if (out) {
-    out->fs_id = static_cast<uint64_t>(json_int(doc["fs_id"], 0));
-    out->id = json_str(doc["path"], full_path);
+    auto info = doc["info"];
+    const JsonNode &meta = info ? info : doc;
+    out->fs_id = static_cast<uint64_t>(json_int(meta["fs_id"], 0));
+    out->id = json_str(meta["path"], full_path);
     out->name = std::string(name);
     out->parent_id = parent_id;
     out->is_dir = false;
-    out->size = static_cast<uint64_t>(json_int(doc["size"], size));
-    out->mtime = timespec{static_cast<time_t>(json_int(doc["mtime"], time(nullptr))), 0};
-    out->content_hash = json_str(doc["md5"], to_lower_ascii(content_md5));
+    out->size = static_cast<uint64_t>(json_int(meta["size"], size));
+    out->mtime = timespec{
+        static_cast<time_t>(json_int(meta["mtime"], time(nullptr))), 0};
+    out->content_hash = json_str(meta["md5"], to_lower_ascii(content_md5));
     out->local_content_md5 = to_lower_ascii(content_md5);
     out->version = out->content_hash;
   }
@@ -3175,12 +3278,11 @@ int BaiduDriveApi::transfer_share(const std::string &share_id,
   req.method = HttpMethod::kPost;
   req.url = cfg_.api_base_url + "/share/transfer?shareid=" +
             url_encode(share_id) + "&from=" + url_encode(from_uk) +
-            "&ondup=newcopy&async=1";
+            "&ondup=newcopy&async=1&" + web_query_suffix(true);
   req.add_header("Content-Type", "application/x-www-form-urlencoded");
-  req.allow_auth_refresh = false;
-  if (!randsk.empty()) {
-    attach_cookie_auth(req, "BDCLND=" + sanitize_cookie_val(randsk));
-  }
+  prepare_web_cookie_req(
+      req, randsk.empty() ? std::string()
+                          : ("BDCLND=" + sanitize_cookie_val(randsk)));
   req.body = "fsidlist=" + url_encode(fids) +
              "&path=" + url_encode(dst_dir.empty() ? root_path() : dst_dir);
   JsonNode doc;
@@ -3197,9 +3299,10 @@ int BaiduDriveApi::cloud_dl_action(const std::string &method,
   }
   HttpRequest req;
   req.method = HttpMethod::kPost;
-  req.url = cfg_.api_base_url + "/rest/2.0/services/cloud_dl?method=" + method;
+  req.url = cfg_.api_base_url + "/rest/2.0/services/cloud_dl?method=" + method +
+            "&" + web_query_suffix(true);
   req.add_header("Content-Type", "application/x-www-form-urlencoded");
-  req.allow_auth_refresh = false;
+  prepare_web_cookie_req(req);
   if (method == "add_task") {
     if (source_or_task_id.empty()) return -EINVAL;
     std::string dst = save_path.empty() ? root_path() : save_path;
@@ -3212,9 +3315,8 @@ int BaiduDriveApi::cloud_dl_action(const std::string &method,
     if (source_or_task_id.empty()) return -EINVAL;
     req.body = "task_ids=" + url_encode(source_or_task_id) + "&op_type=1";
   } else {
-    req.body = "need_task_info=1&status=255";
+    req.body = "need_task_info=1&status=255&start=0&limit=50";
   }
-  attach_cookie_auth(req);
   HttpResponse resp;
   int r = execute(req, resp);
   if (r < 0) return r;
@@ -3261,10 +3363,18 @@ int BaiduDriveApi::list_by_category(int category, std::vector<DriveItem> *out,
   out->clear();
   int lim = std::clamp(limit, 1, kDefaultPageSize);
   HttpRequest req;
-  req.url = xpan_file_url("categorylist") +
-            "&category=" + std::to_string(category) +
-            "&parent_path=" + url_encode(root_path()) +
-            "&recursion=1&limit=" + std::to_string(lim);
+  if (is_cookie_only_auth()) {
+    req.url = cfg_.api_base_url + "/api/categorylist?" +
+              web_query_suffix(false) + "&category=" + std::to_string(category) +
+              "&parent_path=" + url_encode(root_path()) +
+              "&recursion=1&page=1&num=" + std::to_string(lim);
+    prepare_web_cookie_req(req);
+  } else {
+    req.url = xpan_multimedia_url("categorylist") +
+              "&category=" + std::to_string(category) +
+              "&parent_path=" + url_encode(root_path()) +
+              "&recursion=1&start=0&limit=" + std::to_string(lim);
+  }
   JsonNode doc;
   int r = call_json(req, &doc);
   if (r < 0) return r;

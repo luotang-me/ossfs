@@ -255,6 +255,7 @@ struct HttpResponse {
 
 struct HttpTransportStats {
   uint64_t total_requests = 0;
+  uint64_t http3_requests = 0;
   uint64_t http2_requests = 0;
   uint64_t http1_requests = 0;
 };

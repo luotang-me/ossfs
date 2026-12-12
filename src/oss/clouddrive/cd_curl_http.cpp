@@ -25,6 +25,7 @@
 #include <photon/thread/thread.h>
 #include <strings.h>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -107,6 +108,21 @@ class SharedCurlCache {
   std::mutex locks_[kNumLocks];
   CURLSH *sh_ = nullptr;
 };
+
+#ifdef CURL_VERSION_HTTP3
+bool libcurl_supports_http3() {
+  static const bool supported = []() {
+    ensure_curl_global_init();
+    const curl_version_info_data *vi = curl_version_info(CURLVERSION_NOW);
+    return vi != nullptr && (vi->features & CURL_VERSION_HTTP3) != 0;
+  }();
+  return supported;
+}
+#else
+bool libcurl_supports_http3() {
+  return false;
+}
+#endif
 
 void *fd_read_tag(curl_socket_t fd) {
   return reinterpret_cast<void *>((static_cast<uintptr_t>(fd) << 3) | 2ULL);
@@ -419,6 +435,7 @@ class CurlHttpTransport final : public IHttpTransport {
   HttpTransportStats transport_stats() const override {
     HttpTransportStats st;
     st.total_requests = total_requests_.load(std::memory_order_relaxed);
+    st.http3_requests = http3_requests_.load(std::memory_order_relaxed);
     st.http2_requests = http2_requests_.load(std::memory_order_relaxed);
     st.http1_requests = http1_requests_.load(std::memory_order_relaxed);
     return st;
@@ -517,6 +534,15 @@ class CurlHttpTransport final : public IHttpTransport {
                        void *) {
       auto *self = static_cast<PhotonRunner *>(userp);
       if (fd == CURL_SOCKET_BAD || !self->poller) return 0;
+      // Guard against libcurl 7.88.x ngtcp2 HTTP/3 -> HTTP/2 Happy Eyeballs
+      // fallback passing bogus fd=0 (stdin / /dev/null) into sock_cb, which
+      // would otherwise trigger an infinite EPOLLIN spin loop.
+      if (what != CURL_POLL_REMOVE && fd <= 2) {
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISSOCK(st.st_mode)) {
+          return 0;
+        }
+      }
 
       uint32_t want = 0;
       if (what != CURL_POLL_REMOVE) {
@@ -870,21 +896,23 @@ class CurlHttpTransport final : public IHttpTransport {
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, &curl_write_cb);
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, job);
 
-    // HTTP/3 (QUIC) when opted-in and supported by libcurl, gracefully falling
-    // back to HTTP/2 over TLS (with automatic HTTP/1.1 fallback).
+    // HTTP/3 (QUIC) when opted-in and supported by the loaded libcurl,
+    // gracefully falling back to HTTP/2 over TLS (and HTTP/1.1).
     bool negotiated_h3 = false;
-#ifdef CURL_HTTP_VERSION_3
-    if (opts_.enable_http3) {
+#if LIBCURL_VERSION_NUM >= 0x074200
+    if (opts_.enable_http3 && libcurl_supports_http3()) {
       if (curl_easy_setopt(easy, CURLOPT_HTTP_VERSION,
-                           CURL_HTTP_VERSION_3) == CURLE_OK) {
+                           static_cast<long>(CURL_HTTP_VERSION_3)) ==
+          CURLE_OK) {
         negotiated_h3 = true;
       }
     }
 #endif
     if (!negotiated_h3) {
-      curl_easy_setopt(easy, CURLOPT_HTTP_VERSION,
-                       enable_http2_ ? CURL_HTTP_VERSION_2TLS
-                                     : CURL_HTTP_VERSION_1_1);
+      curl_easy_setopt(
+          easy, CURLOPT_HTTP_VERSION,
+          static_cast<long>(enable_http2_ ? CURL_HTTP_VERSION_2TLS
+                                          : CURL_HTTP_VERSION_1_1));
     }
     if (enable_http2_ || negotiated_h3) {
       // Coalesce concurrent small metadata requests onto one HTTP/2 TLS
@@ -1060,6 +1088,23 @@ class CurlHttpTransport final : public IHttpTransport {
 
   void record_stats(long http_version) {
     total_requests_.fetch_add(1, std::memory_order_relaxed);
+#if LIBCURL_VERSION_NUM >= 0x074200
+    if (http_version == CURL_HTTP_VERSION_3
+#if LIBCURL_VERSION_NUM >= 0x075800
+        || http_version == CURL_HTTP_VERSION_3ONLY
+#endif
+    ) {
+      uint64_t prev = http3_requests_.fetch_add(1, std::memory_order_relaxed);
+      {
+        DECLARE_METRIC_VALUE(cd_http3_request, Metric::kInternalMetrics, 0, 0,
+                             1);
+      }
+      if (prev == 0) {
+        LOG_INFO("CurlHttpTransport negotiated HTTP/3 (QUIC active)");
+      }
+      return;
+    }
+#endif
     if (http_version == CURL_HTTP_VERSION_2_0 ||
         http_version == CURL_HTTP_VERSION_2TLS ||
         http_version == CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE) {
@@ -1278,6 +1323,7 @@ class CurlHttpTransport final : public IHttpTransport {
   std::vector<CURLM *> fallback_pool_;
 
   std::atomic<uint64_t> total_requests_{0};
+  std::atomic<uint64_t> http3_requests_{0};
   std::atomic<uint64_t> http2_requests_{0};
   std::atomic<uint64_t> http1_requests_{0};
 };
