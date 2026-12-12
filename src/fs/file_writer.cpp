@@ -105,18 +105,69 @@ static std::string random_string(int length) {
 
 static ssize_t fuse_bufvec_to_fd(int dest_fd, off_t dest_off, size_t count,
                                  struct fuse_bufvec *bufv) {
-  // TODO: use upload_buffer.
-  static constexpr size_t kTmpBufSize = 1 * 1024 * 1024;
-  std::unique_ptr<char[]> tmp_buf(new char[kTmpBufSize]);
+  if (count == 0) return 0;
+
+  const bool fi_active =
+      IS_FAULT_INJECTION_ENABLED(FI_Pwrite_Staging_Short_Write) ||
+      IS_FAULT_INJECTION_ENABLED(FI_Pwrite_Staging_Fail);
+
+  static constexpr size_t kFallbackBufSize = 256 * 1024;
+  thread_local std::vector<char> tl_tmp_buf;
 
   ssize_t written = 0;
   while (written < static_cast<ssize_t>(count)) {
-    size_t to_copy =
-        std::min(count - static_cast<size_t>(written), kTmpBufSize);
-    ssize_t copied = fuse_bufvec_to_buf_copy(tmp_buf.get(), bufv, to_copy);
-    if (copied <= 0) break;
+    const struct fuse_buf *cur = fuse_bufvec_current(bufv);
+    if (!cur) break;
+    const size_t cur_rem = cur->size - bufv->off;
+    const size_t step =
+        std::min(count - static_cast<size_t>(written), cur_rem);
+    if (step == 0) {
+      if (!fuse_bufvec_advance(bufv, 0)) break;
+      continue;
+    }
 
-    ssize_t r = pwrite_fd(dest_fd, tmp_buf.get(), copied, dest_off + written);
+    if (!(cur->flags & FUSE_BUF_IS_FD)) {
+      // Fast path: direct pwrite from in-memory fuse_buf (no heap alloc/copy).
+      ssize_t r = pwrite_fd(dest_fd,
+                            static_cast<const char *>(cur->mem) + bufv->off,
+                            step, dest_off + written);
+      if (r < 0) return r;
+      written += r;
+      if (!fuse_bufvec_advance(bufv, static_cast<size_t>(r))) break;
+      if (static_cast<size_t>(r) < step) break;
+      continue;
+    }
+
+    // Zero-copy write path: splice directly from FUSE_CAP_SPLICE_READ pipe fd
+    // into staging dest_fd (1 syscall, 0 userspace copy, 0 heap allocation).
+    if (!fi_active && !(cur->flags & FUSE_BUF_FD_SEEK)) {
+      loff_t out_off = static_cast<loff_t>(dest_off + written);
+      ssize_t sp = ::splice(cur->fd, nullptr, dest_fd, &out_off, step,
+                            SPLICE_F_MOVE);
+      if (sp > 0) {
+        written += sp;
+        if (!fuse_bufvec_advance(bufv, static_cast<size_t>(sp))) break;
+        continue;
+      }
+      if (sp == 0) break;
+      if (errno == EINTR) continue;
+      if (errno != EINVAL && errno != ESPIPE && errno != EOPNOTSUPP &&
+          errno != ENOSYS) {
+        return written > 0 ? written : -errno;
+      }
+      // Fallback to reusable thread_local buffer if filesystem rejects splice.
+    }
+
+    const size_t to_copy = std::min(step, kFallbackBufSize);
+    if (tl_tmp_buf.size() < to_copy) {
+      tl_tmp_buf.resize(to_copy);
+    }
+    ssize_t copied = fuse_bufvec_to_buf_copy(tl_tmp_buf.data(), bufv, to_copy);
+    if (copied < 0) return written > 0 ? written : copied;
+    if (copied == 0) break;
+
+    ssize_t r = pwrite_fd(dest_fd, tl_tmp_buf.data(),
+                          static_cast<size_t>(copied), dest_off + written);
     if (r < 0) return r;
     written += r;
 

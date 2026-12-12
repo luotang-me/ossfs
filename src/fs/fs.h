@@ -246,6 +246,8 @@ class OssFs : public IFileSystemFuseLL {
   ssize_t try_get_read_cache_fd(uint64_t nodeid, void *fh, size_t size,
                                 off_t off, int *fd_out,
                                 off_t *fd_off_out) override;
+  int try_open_passthrough_backing_fd(uint64_t nodeid, void *fh, int *fd_out,
+                                      std::string *version_out) override;
   ssize_t write(uint64_t nodeid, void *fh, const char *buf, size_t size,
                 off_t off) override;
   ssize_t write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,

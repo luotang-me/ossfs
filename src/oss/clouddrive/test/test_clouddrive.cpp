@@ -20170,6 +20170,104 @@ TEST(CloudDriveRound2Test, Round2AdminExtendedSixApiCommands) {
   }
 }
 
+TEST(CloudDriveReadCacheTest, FullFilePassthroughBackingFd) {
+  TempDirGuard tmp("cd_pt_fd");
+  SparseReadCache cache(tmp.path(), 16ULL * 1024 * 1024, 4096, 0, false);
+  ASSERT_EQ(cache.init(), 0);
+
+  const std::string key =
+      SparseReadCache::make_key(Provider::kGoogleDrive, "file-pt-1", "rev-7");
+  const uint64_t total_size = 8192;
+  std::string blk0(4096, 'A');
+  std::string blk1(4096, 'B');
+
+  // Partially cached file (only block 0 present) MUST NOT qualify for full-file
+  // kernel passthrough.
+  ASSERT_EQ(cache.write_aligned_blocks(key, "file-pt-1", total_size, 0,
+                                       blk0.data(), blk0.size()),
+            0);
+  int fd = -1;
+  EXPECT_EQ(cache.open_fully_cached_fd(key, total_size, &fd), -ENOENT);
+  EXPECT_EQ(fd, -1);
+
+  // Once block 1 is also written (100% covered), open_fully_cached_fd succeeds
+  // and returns an independent readable O_CLOEXEC fd that survives cache clear.
+  ASSERT_EQ(cache.write_aligned_blocks(key, "file-pt-1", total_size, 4096,
+                                       blk1.data(), blk1.size()),
+            0);
+  ASSERT_EQ(cache.open_fully_cached_fd(key, total_size, &fd), 0);
+  ASSERT_GE(fd, 0);
+  cache.clear();
+
+  std::string readback(total_size, '\0');
+  ASSERT_EQ(::pread(fd, readback.data(), total_size, 0),
+            static_cast<ssize_t>(total_size));
+  ::close(fd);
+  EXPECT_EQ(readback, blk0 + blk1);
+}
+
+TEST(CloudDriveStoreTest, TryOpenFullReadCacheFdForPassthrough) {
+  TempDirGuard tmp("cd_store_pt");
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = static_cast<int64_t>(::time(nullptr)) + 3600;
+  cfg.api_base_url = "https://gd.mock.local/drive/v3";
+  cfg.read_cache = true;
+  cfg.read_cache_dir = tmp.path() + "/rc";
+  cfg.read_cache_block_size = 4096;
+  cfg.read_cache_max_bytes = 8ULL * 1024 * 1024;
+  cfg.journal_dir = tmp.path() + "/journal";
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = make_cloud_drive_shared(cfg);
+  ASSERT_NE(shared->read_cache, nullptr);
+  const std::string payload = std::string(4096, 'P') + std::string(2048, 'Q');
+
+  auto tr = std::make_unique<FakeHttpTransport>(
+      [&](const FakeHttpTransport::RecordedRequest &,
+          HttpResponse &resp) -> int {
+        resp.status = 404;
+        return 0;
+      });
+  auto api = new_google_drive_api(cfg, shared->tokens, std::move(tr),
+                                  shared->provider_shared);
+  CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+
+  DriveItem item;
+  item.id = "gd-pt-1";
+  item.name = "hot.bin";
+  item.is_dir = false;
+  item.size = payload.size();
+  item.version = "v99";
+  shared->id_cache->put("/hot.bin", item);
+
+  // Cold cache -> -ENOENT
+  int fd = -1;
+  std::string ver;
+  EXPECT_EQ(store.try_open_full_read_cache_fd("/hot.bin", &fd, &ver), -ENOENT);
+
+  // Populate 100% of file in SparseReadCache -> succeeds with exact version.
+  std::string key =
+      SparseReadCache::make_key(Provider::kGoogleDrive, "gd-pt-1", "v99");
+  ASSERT_EQ(shared->read_cache->write_aligned_blocks(
+                key, "gd-pt-1", payload.size(), 0, payload.data(),
+                payload.size()),
+            0);
+  ASSERT_EQ(store.try_open_full_read_cache_fd("/hot.bin", &fd, &ver), 0);
+  ASSERT_GE(fd, 0);
+  EXPECT_EQ(ver, "v99");
+  std::string got(payload.size(), '\0');
+  ASSERT_EQ(::pread(fd, got.data(), payload.size(), 0),
+            static_cast<ssize_t>(payload.size()));
+  ::close(fd);
+  EXPECT_EQ(got, payload);
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

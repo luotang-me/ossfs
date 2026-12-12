@@ -1999,6 +1999,24 @@ ssize_t OssFs::try_get_read_cache_fd(uint64_t nodeid, void * /*fh*/,
                                         fd_off_out);
 }
 
+int OssFs::try_open_passthrough_backing_fd(uint64_t nodeid, void * /*fh*/,
+                                           int *fd_out,
+                                           std::string *version_out) {
+  if (!is_cloud_drive_mode() || !fd_out || !version_out) {
+    return -ENOSYS;
+  }
+  GET_INODE_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(nodeid);
+  if (!ref.inode || ref.inode->is_dir()) return -ENOENT;
+  FileInode *inode = static_cast<FileInode *>(ref.inode);
+  std::shared_lock<std::shared_mutex> l(inode->inode_lock);
+  if (inode->is_stale || inode->is_dirty || inode->rw_ctx != nullptr ||
+      inode->dirty_fh != nullptr) {
+    return -ENOENT;
+  }
+  return PERFORM_BACKGROUND_OBJ_REQUEST(this, try_open_full_read_cache_fd,
+                                        ref.inode_path, fd_out, version_out);
+}
+
 ssize_t OssFs::write(uint64_t nodeid, void *fh, const char *buf, size_t size,
                      off_t off) {
   auto file_handle = static_cast<IFileHandleFuseLL *>(fh);

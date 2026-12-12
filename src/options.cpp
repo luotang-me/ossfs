@@ -166,6 +166,38 @@ static bool validate_fuse_max_write(const char *flagname, uint32_t value) {
 }
 DEFINE_validator(fuse_max_write, &validate_fuse_max_write);
 
+DEFINE_OPTION(fuse_passthrough, bool, true,
+              "Negotiate FUSE_CAP_PASSTHROUGH (Linux 6.9+ & libfuse 3.17+) to "
+              "route reads on fully cached read-only files directly to the "
+              "local backing cache fd without /dev/fuse round-trips "
+              "(auto-disabled when --writeback_cache=true)",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(fuse_io_uring, string, "auto",
+              "FUSE-over-io_uring transport mode (Linux 6.14+ & libfuse 3.18+): "
+              "off, auto (enable when /sys/module/fuse/parameters/enable_uring "
+              "is active), or on",
+              kFileSystemOptions, false, true, kModeAll);
+static bool validate_fuse_io_uring(const char *flagname,
+                                   const std::string &value) {
+  return value == "off" || value == "auto" || value == "on";
+}
+DEFINE_validator(fuse_io_uring, &validate_fuse_io_uring);
+
+DEFINE_OPTION(fuse_io_uring_q_depth, uint32, 16,
+              "Queue depth per CPU ring for FUSE-over-io_uring (1..1024)",
+              kFileSystemOptions, false, true, kModeAll);
+static bool validate_fuse_io_uring_q_depth(const char *flagname,
+                                           uint32_t value) {
+  return value >= 1 && value <= 1024;
+}
+DEFINE_validator(fuse_io_uring_q_depth, &validate_fuse_io_uring_q_depth);
+
+DEFINE_OPTION(fuse_direct_io_allow_mmap, bool, true,
+              "Negotiate FUSE_CAP_DIRECT_IO_ALLOW_MMAP (Linux 6.2+) so mmap() "
+              "remains supported when --direct_io=true is enabled",
+              kFileSystemOptions, false, true, kModeAll);
+
 DEFINE_OPTION(readdirplus, bool, true, "Enable FUSE readdirplus optimization",
               kFileSystemOptions, false, false, kModeAll);
 DEFINE_OPTION(ignore_fsync, bool, true,

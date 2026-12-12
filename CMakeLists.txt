@@ -132,6 +132,24 @@ FOREACH (dep ${deps})
   endif ()
 endforeach ()
 
+set(OSSFS_LIBFUSE_PREFIX "" CACHE PATH
+  "Optional custom libfuse3 installation prefix (e.g. libfuse 3.18+ with passthrough & io_uring)")
+set(OSSFS_CUSTOM_LIBFUSE FALSE)
+if (OSSFS_LIBFUSE_PREFIX)
+  find_path(OSSFS_CUSTOM_LIBFUSE_INCLUDE_DIR fuse3/fuse_lowlevel.h
+    PATHS "${OSSFS_LIBFUSE_PREFIX}/include" NO_DEFAULT_PATH)
+  find_library(OSSFS_CUSTOM_LIBFUSE_LIBRARY NAMES fuse3
+    PATHS "${OSSFS_LIBFUSE_PREFIX}/lib" "${OSSFS_LIBFUSE_PREFIX}/lib64" NO_DEFAULT_PATH)
+  if (NOT OSSFS_CUSTOM_LIBFUSE_INCLUDE_DIR OR NOT OSSFS_CUSTOM_LIBFUSE_LIBRARY)
+    message(FATAL_ERROR
+      "OSSFS_LIBFUSE_PREFIX=${OSSFS_LIBFUSE_PREFIX} does not contain include/fuse3/fuse_lowlevel.h and lib/libfuse3")
+  endif()
+  set(LIBFUSE_INCLUDE_DIRS "${OSSFS_CUSTOM_LIBFUSE_INCLUDE_DIR}")
+  set(LIBFUSE_LIBRARIES "${OSSFS_CUSTOM_LIBFUSE_LIBRARY}")
+  set(OSSFS_CUSTOM_LIBFUSE TRUE)
+  message(STATUS "Using custom libfuse3 from OSSFS_LIBFUSE_PREFIX=${OSSFS_LIBFUSE_PREFIX}: ${LIBFUSE_LIBRARIES}")
+endif()
+
 include_directories(
   src/
   ${LIBFUSE_INCLUDE_DIRS}
@@ -203,7 +221,11 @@ set_source_files_properties(
 )
 include_directories(${PHOTON_PATCHED_SRC_DIR}/ecosystem)
 
-add_dependencies(ossfs2_common libfuse PhotonLibOS photon_patched JindoSDK)
+if (OSSFS_CUSTOM_LIBFUSE)
+  add_dependencies(ossfs2_common PhotonLibOS photon_patched JindoSDK)
+else()
+  add_dependencies(ossfs2_common libfuse PhotonLibOS photon_patched JindoSDK)
+endif()
 if (actually_built)
   add_dependencies(ossfs2_common ${actually_built})
 endif ()
@@ -226,9 +248,13 @@ set(OSSFS_CURL_RPATH_PREFIX "")
 if (OSSFS_CURL_RPATH)
   set(OSSFS_CURL_RPATH_PREFIX "${OSSFS_CURL_RPATH}:")
 endif()
+set(OSSFS_LIBFUSE_RPATH_PREFIX "")
+if (OSSFS_CUSTOM_LIBFUSE)
+  set(OSSFS_LIBFUSE_RPATH_PREFIX "${LIBFUSE_LIB_DIR}:")
+endif()
 set_target_properties(ossfs2 PROPERTIES
-  BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib:${OSSFS2_RPATH}:${COMMON_RPATH}"
-  INSTALL_RPATH "$ORIGIN/../lib64/ossfs2:${OSSFS2_RPATH}:${OSSFS_CURL_RPATH_PREFIX}$ORIGIN:${COMMON_RPATH}")
+  BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBFUSE_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib:${OSSFS2_RPATH}:${COMMON_RPATH}"
+  INSTALL_RPATH "$ORIGIN/../lib64/ossfs2:${OSSFS2_RPATH}:${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBFUSE_RPATH_PREFIX}$ORIGIN:${COMMON_RPATH}")
 
 target_compile_definitions(ossfs2 PRIVATE
   OSSFS_COMMIT_ID=${OSSFS_COMMIT_ID}
@@ -249,8 +275,22 @@ if (SEPARATE_DEBUG_SYMBOLS OR CPACK_GENERATOR)
 endif()
 
 install(TARGETS ossfs2 RUNTIME DESTINATION /usr/local/bin COMPONENT main)
-install(FILES ${LIBFUSE_LIBRARIES} DESTINATION /usr/local/lib64/ossfs2/
-        RENAME libfuse3.so.3 COMPONENT main)
+if (OSSFS_CUSTOM_LIBFUSE)
+  # Preserve SONAME symlinks (e.g. libfuse3.so.4 -> libfuse3.so.3.18.3) for
+  # custom libfuse 3.17+/3.18+ installations so packaged installs are portable.
+  install(CODE "
+    execute_process(COMMAND \${CMAKE_COMMAND} -E make_directory
+      \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2\")
+    file(GLOB _ossfs_fuse_libs \"${LIBFUSE_LIB_DIR}/libfuse3.so*\")
+    foreach(_lib IN LISTS _ossfs_fuse_libs)
+      execute_process(COMMAND cp -a \"\${_lib}\"
+        \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2/\")
+    endforeach()
+  " COMPONENT main)
+else()
+  install(FILES ${LIBFUSE_LIBRARIES} DESTINATION /usr/local/lib64/ossfs2/
+          RENAME libfuse3.so.3 COMPONENT main)
+endif()
 
 # Install JindoSDK shared library.
 # Use execute_process with cp to follow symlinks and install the real file,

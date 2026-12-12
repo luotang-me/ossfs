@@ -101,6 +101,13 @@ class SparseReadCache {
                                uint64_t offset, size_t count, int *fd_out,
                                off_t *fd_off_out, bool count_hit = true);
 
+  // Linux 6.9+ FUSE_PASSTHROUGH helper: if the ENTIRE file [0, file_size) is
+  // populated on disk (file_size > 0), duplicates the read-only backing
+  // .sparse fd (with O_CLOEXEC) into *fd_out and returns 0. Caller owns
+  // *fd_out and must ::close() it. Returns -ENOENT if not 100% cached.
+  int open_fully_cached_fd(const std::string &key, uint64_t file_size,
+                           int *fd_out, bool count_hit = true);
+
   // Persists one or more block-aligned blocks into <key>.sparse and updates the
   // atomic .meta bitmap. Enforces max_bytes_ via LRU eviction.
   int write_aligned_blocks(const std::string &key, const std::string &item_id,

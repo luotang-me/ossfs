@@ -177,6 +177,18 @@ class IFileSystemFuseLL {
     (void)fd_off_out;
     return -ENOSYS;
   }
+  // Optional Linux 6.9+ FUSE_PASSTHROUGH backing-FD handoff on read-only open:
+  // returns 0 with caller-owned O_CLOEXEC *fd_out and immutable *version_out
+  // when the entire file is locally cached, or < 0 on miss / unsupported.
+  virtual int try_open_passthrough_backing_fd(uint64_t nodeid, void *fh,
+                                              int *fd_out,
+                                              std::string *version_out) {
+    (void)nodeid;
+    (void)fh;
+    (void)fd_out;
+    (void)version_out;
+    return -ENOSYS;
+  }
   virtual ssize_t write(uint64_t nodeid, void *fh, const char *buf, size_t size,
                         off_t off) = 0;
   virtual ssize_t write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,

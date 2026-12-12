@@ -787,6 +787,30 @@ ssize_t SparseReadCache::open_cached_range_fd(const std::string &key,
   return static_cast<ssize_t>(clamped);
 }
 
+int SparseReadCache::open_fully_cached_fd(const std::string &key,
+                                          uint64_t file_size, int *fd_out,
+                                          bool count_hit) {
+  if (!fd_out) return -EINVAL;
+  *fd_out = -1;
+  if (file_size == 0) return -ENOENT;
+
+  std::shared_ptr<FdHandle> fh;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    fh = borrow_read_fd_locked(key, file_size, 0, file_size);
+  }
+  if (!fh || fh->fd < 0) return -ENOENT;
+
+  int dup_fd = ::fcntl(fh->fd, F_DUPFD_CLOEXEC, 0);
+  if (dup_fd < 0) return -errno;
+  *fd_out = dup_fd;
+  if (count_hit) {
+    hits_.fetch_add(1, std::memory_order_relaxed);
+    DECLARE_METRIC_VALUE(cd_read_cache_hit, Metric::kInternalMetrics, 0, 0, 1);
+  }
+  return 0;
+}
+
 ssize_t SparseReadCache::read_to_fd(const std::string &key, uint64_t file_size,
                                     int dst_fd, off_t fd_offset,
                                     uint64_t obj_offset, size_t count,

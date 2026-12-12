@@ -14,14 +14,18 @@
  * limitations under the License.
  */
 
+#include <gflags/gflags.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <fstream>
 #include <set>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "fuse_passthrough.h"
 #include "options.h"
 
 constexpr uint8_t kModeAll = OptionsRegistry::kModeAll;
@@ -143,4 +147,142 @@ TEST(OptionModes, AllExplicitlySetMatchesModeMetadata) {
   for (const auto &name : oss_side) {
     EXPECT_EQ(find_mode(name) & kModeOss, 0) << name;
   }
+}
+
+TEST(OptionModes, HigherKernelFuseOptionsAndValidators) {
+  EXPECT_EQ(find_mode("fuse_passthrough"), kModeAll);
+  EXPECT_EQ(find_mode("fuse_io_uring"), kModeAll);
+  EXPECT_EQ(find_mode("fuse_io_uring_q_depth"), kModeAll);
+  EXPECT_EQ(find_mode("fuse_direct_io_allow_mmap"), kModeAll);
+
+  std::string orig_uring = FLAGS_fuse_io_uring;
+  uint32_t orig_qd = FLAGS_fuse_io_uring_q_depth;
+  EXPECT_FALSE(gflags::SetCommandLineOption("fuse_io_uring", "on").empty());
+  EXPECT_FALSE(gflags::SetCommandLineOption("fuse_io_uring", "off").empty());
+  EXPECT_FALSE(gflags::SetCommandLineOption("fuse_io_uring", "auto").empty());
+  EXPECT_TRUE(gflags::SetCommandLineOption("fuse_io_uring", "invalid").empty());
+
+  EXPECT_FALSE(
+      gflags::SetCommandLineOption("fuse_io_uring_q_depth", "32").empty());
+  EXPECT_TRUE(
+      gflags::SetCommandLineOption("fuse_io_uring_q_depth", "0").empty());
+  EXPECT_TRUE(
+      gflags::SetCommandLineOption("fuse_io_uring_q_depth", "2048").empty());
+
+  gflags::SetCommandLineOption("fuse_io_uring", orig_uring.c_str());
+  gflags::SetCommandLineOption("fuse_io_uring_q_depth",
+                               std::to_string(orig_qd).c_str());
+}
+
+TEST(OptionModes, FuseIoUringSysfsProbe) {
+  EXPECT_TRUE(OssFileSystem::parse_fuse_uring_sysfs_value("1\n"));
+  EXPECT_TRUE(OssFileSystem::parse_fuse_uring_sysfs_value("Y\n"));
+  EXPECT_TRUE(OssFileSystem::parse_fuse_uring_sysfs_value("  y \r\n"));
+  EXPECT_TRUE(OssFileSystem::parse_fuse_uring_sysfs_value("true"));
+  EXPECT_FALSE(OssFileSystem::parse_fuse_uring_sysfs_value("0\n"));
+  EXPECT_FALSE(OssFileSystem::parse_fuse_uring_sysfs_value("N\n"));
+  EXPECT_FALSE(OssFileSystem::parse_fuse_uring_sysfs_value(""));
+  EXPECT_FALSE(OssFileSystem::parse_fuse_uring_sysfs_value("   "));
+
+  std::string path = "/tmp/ossfs2_test_enable_uring_probe";
+  {
+    std::ofstream out(path);
+    out << "Y\n";
+  }
+  EXPECT_TRUE(OssFileSystem::is_kernel_fuse_uring_enabled(path.c_str()));
+  {
+    std::ofstream out(path);
+    out << "N\n";
+  }
+  EXPECT_FALSE(OssFileSystem::is_kernel_fuse_uring_enabled(path.c_str()));
+  std::remove(path.c_str());
+  EXPECT_FALSE(OssFileSystem::is_kernel_fuse_uring_enabled(path.c_str()));
+}
+
+TEST(OptionModes, FusePassthroughTrackerLifecycleAndInvariants) {
+  OssFileSystem::FusePassthroughTracker tracker;
+  int open_calls = 0;
+  std::vector<int32_t> closed_ids;
+  auto make_open = [&](int32_t next_id, int err_code = 0) {
+    return [&open_calls, next_id, err_code](int32_t *bid, int *err) -> bool {
+      open_calls++;
+      if (err_code != 0) {
+        *bid = 0;
+        *err = err_code;
+        return false;
+      }
+      *bid = next_id;
+      *err = 0;
+      return true;
+    };
+  };
+  auto close_fn = [&](int32_t bid) { closed_ids.push_back(bid); };
+
+  // 1. First RO open attaches backing_id=101; second concurrent RO open with
+  //    same content version reuses backing_id=101 without a second ioctl.
+  int32_t bid1 = 0, bid2 = 0;
+  ASSERT_TRUE(
+      tracker.try_attach(10, 1001, "v1", make_open(101), close_fn, &bid1));
+  EXPECT_EQ(bid1, 101);
+  EXPECT_EQ(open_calls, 1);
+  ASSERT_TRUE(
+      tracker.try_attach(10, 1002, "v1", make_open(102), close_fn, &bid2));
+  EXPECT_EQ(bid2, 101);
+  EXPECT_EQ(open_calls, 1);
+  EXPECT_EQ(tracker.stats().attach_hits, 2u);
+  EXPECT_EQ(tracker.stats().attach_reuses, 1u);
+  EXPECT_EQ(tracker.stats().active_backing_ids, 1u);
+
+  // 2. Version mismatch on concurrent open refuses stale backing_id reuse.
+  int32_t bid3 = 0;
+  EXPECT_FALSE(
+      tracker.try_attach(10, 1003, "v2", make_open(103), close_fn, &bid3));
+  EXPECT_EQ(bid3, 0);
+  EXPECT_EQ(open_calls, 1);
+
+  // 3. Releasing handle 1001 keeps backing_id=101 alive; releasing 1002
+  //    invokes close_fn(101) exactly once; 1003 was non-passthrough.
+  tracker.on_release(1001, close_fn);
+  EXPECT_TRUE(closed_ids.empty());
+  tracker.on_release(1002, close_fn);
+  ASSERT_EQ(closed_ids.size(), 1u);
+  EXPECT_EQ(closed_ids[0], 101);
+  EXPECT_EQ(tracker.stats().active_backing_ids, 0u);
+
+  // 4. While non-passthrough handle 1003 is still open on ino 10, new opens
+  //    cannot attach passthrough (prevents Linux 6.9+ -EBUSY mode conflict).
+  int32_t bid4 = 0;
+  EXPECT_FALSE(
+      tracker.try_attach(10, 1004, "v2", make_open(104), close_fn, &bid4));
+  tracker.on_release(1004, close_fn);
+  tracker.on_release(1003, close_fn);
+
+  // 5. After all non-passthrough handles close, v2 attaches cleanly.
+  int32_t bid5 = 0;
+  ASSERT_TRUE(
+      tracker.try_attach(10, 1005, "v2", make_open(105), close_fn, &bid5));
+  EXPECT_EQ(bid5, 105);
+
+  // 6. invalidate_inode blocks reuse for new opens while keeping 1005 valid.
+  tracker.invalidate_inode(10);
+  int32_t bid6 = 0;
+  EXPECT_FALSE(
+      tracker.try_attach(10, 1006, "v2", make_open(106), close_fn, &bid6));
+  tracker.on_release(1006, close_fn);
+  tracker.on_release(1005, close_fn);
+  ASSERT_EQ(closed_ids.size(), 2u);
+  EXPECT_EQ(closed_ids[1], 105);
+
+  // 7. EPERM auto-disables passthrough mount-wide so no more ioctls are tried.
+  int32_t bid7 = 0;
+  int calls_before = open_calls;
+  EXPECT_FALSE(tracker.try_attach(20, 2001, "v1", make_open(0, EPERM), close_fn,
+                                  &bid7));
+  EXPECT_TRUE(tracker.is_disabled());
+  EXPECT_EQ(open_calls, calls_before + 1);
+  EXPECT_FALSE(
+      tracker.try_attach(21, 2002, "v1", make_open(202), close_fn, &bid7));
+  EXPECT_EQ(open_calls, calls_before + 1);
+  tracker.on_release(2001, close_fn);
+  tracker.on_release(2002, close_fn);
 }

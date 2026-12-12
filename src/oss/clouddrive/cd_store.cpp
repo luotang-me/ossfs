@@ -5807,6 +5807,33 @@ ssize_t CloudDriveStore::try_get_cached_read_fd(std::string_view path,
       true);
 }
 
+int CloudDriveStore::try_open_full_read_cache_fd(std::string_view path,
+                                                 int *fd_out,
+                                                 std::string *version_out) {
+  if (!shared_ || !shared_->read_cache || !fd_out || !version_out) {
+    return -ENOENT;
+  }
+  *fd_out = -1;
+  version_out->clear();
+  std::string norm = canonicalize_path(path);
+  if (shared_->journal && shared_->journal->has_active_for_path(norm)) {
+    return -ENOENT;
+  }
+  DriveItem item;
+  if (!shared_->id_cache->get(norm, &item) || item.is_dir || item.size == 0 ||
+      item.version.empty() || item.effective_id().empty()) {
+    return -ENOENT;
+  }
+  std::string key = SparseReadCache::make_key(
+      api_->provider(), item.effective_id(), item.version);
+  int r = shared_->read_cache->open_fully_cached_fd(key, item.size, fd_out,
+                                                    true);
+  if (r == 0) {
+    *version_out = item.version;
+  }
+  return r;
+}
+
 int CloudDriveStore::list_dir_descendants(std::string_view path,
                                           std::vector<std::string> &results,
                                           std::function<bool()> checker,

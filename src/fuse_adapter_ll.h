@@ -26,6 +26,13 @@ enum class ReaddirplusMode {
   kAuto,  // Adaptive: kernel chooses READDIR or READDIRPLUS based on usage.
 };
 
+// Mode for FUSE-over-io_uring (Linux 6.14+ & libfuse 3.18+).
+enum class FuseIoUringMode {
+  kOff,
+  kAuto,
+  kOn,
+};
+
 struct FuseLLOptions {
   uint64_t attr_timeout = 60;
   uint64_t entry_timeout = 60;
@@ -46,7 +53,34 @@ struct FuseLLOptions {
   uint32_t congestion_threshold = 0;  // 0 = auto 75% of max_background
   uint32_t max_readahead = 64U * 1024U * 1024U;
   uint32_t max_write = 1024U * 1024U;
+  // P1/P2 higher-kernel FUSE evolution options (Linux 6.2+/6.9+/6.14+):
+  bool passthrough = true;
+  FuseIoUringMode io_uring = FuseIoUringMode::kAuto;
+  uint32_t io_uring_q_depth = 16;
+  bool direct_io_allow_mmap = true;
 };
+
+struct FuseNegotiatedCaps {
+  uint32_t proto_major = 0;
+  uint32_t proto_minor = 0;
+  uint32_t max_background = 0;
+  uint32_t congestion_threshold = 0;
+  uint32_t max_readahead = 0;
+  uint32_t max_write = 0;
+  uint32_t max_backing_stack_depth = 0;
+  bool splice_read = false;
+  bool splice_write = false;
+  bool explicit_inval_data = false;
+  bool auto_inval_data = false;
+  bool async_dio = false;
+  bool writeback_cache = false;
+  bool direct_io_allow_mmap = false;
+  bool passthrough = false;
+  bool io_uring = false;
+  bool clone_fd = false;
+};
+
+FuseNegotiatedCaps get_fuse_negotiated_caps();
 
 void set_fuse_ll_fs(IFileSystemFuseLL *fs);
 

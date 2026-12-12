@@ -42,6 +42,7 @@
 #include "fs/disk_cache_env.h"
 #include "fs/fs.h"
 #include "fuse_adapter_ll.h"
+#include "fuse_passthrough.h"
 #include "options.h"
 #include "oss/clouddrive/cd_admin.h"
 #include "oss/clouddrive/cd_authorize.h"
@@ -654,6 +655,29 @@ static void parse_fuse_options() {
   fuse_opt.congestion_threshold = FLAGS_fuse_congestion_threshold;
   fuse_opt.max_readahead = FLAGS_fuse_max_readahead;
   fuse_opt.max_write = FLAGS_fuse_max_write;
+  fuse_opt.passthrough = FLAGS_fuse_passthrough;
+  if (fuse_opt.writeback_cache && fuse_opt.passthrough) {
+    fuse_opt.passthrough = false;
+    LOG_INFO(
+        "FUSE writeback_cache enabled: auto-disabling fuse_passthrough "
+        "(mutually exclusive in Linux 6.9+ FUSE)");
+  }
+  if (fuse_opt.writeback_cache && FLAGS_temp_dir.empty() &&
+      FLAGS_cloud_drive_config.empty()) {
+    LOG_WARN(
+        "--writeback_cache=true without --temp_dir (random-write staging) may "
+        "fail on read-modify-write or non-zero truncate; set --temp_dir for "
+        "full writeback cache compatibility");
+  }
+  if (FLAGS_fuse_io_uring == "on") {
+    fuse_opt.io_uring = FuseIoUringMode::kOn;
+  } else if (FLAGS_fuse_io_uring == "off") {
+    fuse_opt.io_uring = FuseIoUringMode::kOff;
+  } else {
+    fuse_opt.io_uring = FuseIoUringMode::kAuto;
+  }
+  fuse_opt.io_uring_q_depth = FLAGS_fuse_io_uring_q_depth;
+  fuse_opt.direct_io_allow_mmap = FLAGS_fuse_direct_io_allow_mmap;
   fuse_opt.readdirplus =
       FLAGS_readdirplus ? ReaddirplusMode::kOn : ReaddirplusMode::kOff;
   if (FLAGS_attr_timeout == 0 && fuse_opt.attr_timeout == 0 &&
@@ -1694,6 +1718,24 @@ int main(int argc, char *argv[]) {
             : "-ofsname=" + build_fsname(FLAGS_oss_bucket, FLAGS_oss_endpoint,
                                          FLAGS_oss_bucket_prefix);
     fuse_opt_add_arg(&args, fsname_opt.c_str());
+
+#ifdef FUSE_CAP_OVER_IO_URING
+    if (FLAGS_fuse_io_uring == "on" ||
+        (FLAGS_fuse_io_uring == "auto" &&
+         OssFileSystem::is_kernel_fuse_uring_enabled())) {
+      fuse_opt_add_arg(&args, "-oio_uring");
+      std::string qd_opt =
+          "-oio_uring_q_depth=" + std::to_string(FLAGS_fuse_io_uring_q_depth);
+      fuse_opt_add_arg(&args, qd_opt.c_str());
+    }
+#else
+    if (FLAGS_fuse_io_uring == "on") {
+      fprintf(stderr,
+              "WARNING: --fuse_io_uring=on requires libfuse >= 3.18 with "
+              "liburing (-DOSSFS_LIBFUSE_PREFIX); falling back to /dev/fuse "
+              "clone_fd\n");
+    }
+#endif
 
     int pipefd[2];
     if (pipe(pipefd)) return -1;

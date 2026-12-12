@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <thread>
@@ -37,6 +38,7 @@
 #include "common/logger.h"
 #include "common/macros.h"
 #include "fs/fs.h"
+#include "fuse_passthrough.h"
 #include "metric/metrics.h"
 
 using OssFileSystem::Metric::MetricsType;
@@ -44,6 +46,59 @@ using OssFileSystem::Metric::MetricsType;
 static IFileSystemFuseLL *fuse_ll_fs = nullptr;
 
 static FuseLLOptions fuse_options;
+
+static std::mutex g_caps_mu;
+static FuseNegotiatedCaps g_negotiated_caps;
+
+FuseNegotiatedCaps get_fuse_negotiated_caps() {
+  std::lock_guard<std::mutex> lk(g_caps_mu);
+  return g_negotiated_caps;
+}
+
+#ifdef FUSE_CAP_PASSTHROUGH
+static std::atomic<bool> g_passthrough_active{false};
+static OssFileSystem::FusePassthroughTracker g_passthrough_tracker;
+#endif
+
+// Unified 32-bit (libfuse <= 3.16) and 64-bit (libfuse >= 3.17) capability
+// helpers so init() never mixes deprecated conn->want with conn->want_ext.
+static inline bool fuse_cap_supported(const struct fuse_conn_info *conn,
+                                      uint64_t flag) {
+#ifdef FUSE_CAP_PASSTHROUGH
+  return (conn->capable_ext & flag) != 0;
+#else
+  return (conn->capable & static_cast<uint32_t>(flag)) != 0;
+#endif
+}
+
+static inline void fuse_cap_set(struct fuse_conn_info *conn, uint64_t flag) {
+#ifdef FUSE_CAP_PASSTHROUGH
+  fuse_set_feature_flag(conn, flag);
+#else
+  if (conn->capable & static_cast<uint32_t>(flag)) {
+    conn->want |= static_cast<uint32_t>(flag);
+  }
+#endif
+}
+
+static inline void fuse_cap_unset(struct fuse_conn_info *conn, uint64_t flag) {
+#ifdef FUSE_CAP_PASSTHROUGH
+  fuse_unset_feature_flag(conn, flag);
+#else
+  conn->want &= ~static_cast<uint32_t>(flag);
+#endif
+}
+
+static inline bool fuse_cap_wanted(const struct fuse_conn_info *conn,
+                                   uint64_t flag) {
+#ifdef FUSE_CAP_PASSTHROUGH
+  // Read want_ext directly: upstream libfuse 3.18.x fuse_get_feature_flag()
+  // inspects capable_ext rather than want_ext.
+  return (conn->want_ext & flag) != 0;
+#else
+  return (conn->want & static_cast<uint32_t>(flag)) != 0;
+#endif
+}
 
 // Lazily initializes a Photon vCPU on libfuse-managed worker threads (used when
 // clone_fd=true runs via fuse_session_loop_mt). Fast path is a single predicted
@@ -162,129 +217,184 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   conn->max_readahead = fuse_options.max_readahead;
   conn->max_write = fuse_options.max_write;
 #ifdef FUSE_CAP_MAX_PAGES
-  if (conn->capable & FUSE_CAP_MAX_PAGES) {
-    conn->want |= FUSE_CAP_MAX_PAGES;
+  if (fuse_cap_supported(conn, FUSE_CAP_MAX_PAGES)) {
+    fuse_cap_set(conn, FUSE_CAP_MAX_PAGES);
   }
 #endif
 
-  if (conn->capable & FUSE_CAP_ASYNC_READ) {
-    conn->want |= FUSE_CAP_ASYNC_READ;
+  if (fuse_cap_supported(conn, FUSE_CAP_ASYNC_READ)) {
+    fuse_cap_set(conn, FUSE_CAP_ASYNC_READ);
   }
 
 #ifdef FUSE_CAP_ASYNC_DIO
-  if (conn->capable & FUSE_CAP_ASYNC_DIO) {
-    conn->want |= FUSE_CAP_ASYNC_DIO;
+  if (fuse_cap_supported(conn, FUSE_CAP_ASYNC_DIO)) {
+    fuse_cap_set(conn, FUSE_CAP_ASYNC_DIO);
   }
 #endif
 
-  if (conn->capable & FUSE_CAP_SPLICE_MOVE) {
-    // TODO: reopen after we have more test for kernel versions that
-    // supports SPLICE_F_MOVE later.
-    // https://man7.org/linux/man-pages/man2/splice.2.html
-    //
-    // FUSE_CAP_SPLICE_MOVE will set SPLICE_F_MOVE when using splice(), but
-    // linux kernel does not use this flag after 2.6.21. So this flag was
-    // ignored now.
-
-    // conn->want |= FUSE_CAP_SPLICE_MOVE;
+  if (fuse_cap_supported(conn, FUSE_CAP_SPLICE_MOVE)) {
+    // SPLICE_F_MOVE is ignored by Linux kernels > 2.6.21.
   }
 
-  if (conn->capable & FUSE_CAP_PARALLEL_DIROPS) {
-    conn->want |= FUSE_CAP_PARALLEL_DIROPS;
+  if (fuse_cap_supported(conn, FUSE_CAP_PARALLEL_DIROPS)) {
+    fuse_cap_set(conn, FUSE_CAP_PARALLEL_DIROPS);
   }
 
 #ifdef FUSE_CAP_SPLICE_READ
-  if (conn->capable & FUSE_CAP_SPLICE_READ) {
-    conn->want |= FUSE_CAP_SPLICE_READ;
+  if (fuse_cap_supported(conn, FUSE_CAP_SPLICE_READ)) {
+    fuse_cap_set(conn, FUSE_CAP_SPLICE_READ);
   }
 #endif
 
 #ifdef FUSE_CAP_SPLICE_WRITE
-  if (fuse_options.splice_write && (conn->capable & FUSE_CAP_SPLICE_WRITE)) {
-    conn->want |= FUSE_CAP_SPLICE_WRITE;
+  if (fuse_options.splice_write &&
+      fuse_cap_supported(conn, FUSE_CAP_SPLICE_WRITE)) {
+    fuse_cap_set(conn, FUSE_CAP_SPLICE_WRITE);
   } else {
-    conn->want &= ~FUSE_CAP_SPLICE_WRITE;
+    fuse_cap_unset(conn, FUSE_CAP_SPLICE_WRITE);
   }
 #endif
 
 #ifdef FUSE_CAP_CACHE_SYMLINKS
-  if (conn->capable & FUSE_CAP_CACHE_SYMLINKS) {
-    conn->want |= FUSE_CAP_CACHE_SYMLINKS;
+  if (fuse_cap_supported(conn, FUSE_CAP_CACHE_SYMLINKS)) {
+    fuse_cap_set(conn, FUSE_CAP_CACHE_SYMLINKS);
   }
 #endif
 
 #ifdef FUSE_CAP_EXPLICIT_INVAL_DATA
   if (fuse_options.explicit_inval_data &&
-      (conn->capable & FUSE_CAP_EXPLICIT_INVAL_DATA)) {
-    conn->want |= FUSE_CAP_EXPLICIT_INVAL_DATA;
+      fuse_cap_supported(conn, FUSE_CAP_EXPLICIT_INVAL_DATA)) {
+    fuse_cap_set(conn, FUSE_CAP_EXPLICIT_INVAL_DATA);
 #ifdef FUSE_CAP_AUTO_INVAL_DATA
     // libfuse3 defaults FUSE_CAP_AUTO_INVAL_DATA on and lets it override
     // FUSE_CAP_EXPLICIT_INVAL_DATA unless explicitly cleared.
-    conn->want &= ~FUSE_CAP_AUTO_INVAL_DATA;
+    fuse_cap_unset(conn, FUSE_CAP_AUTO_INVAL_DATA);
 #endif
   } else {
-    conn->want &= ~FUSE_CAP_EXPLICIT_INVAL_DATA;
+    fuse_cap_unset(conn, FUSE_CAP_EXPLICIT_INVAL_DATA);
   }
 #endif
 
 #ifdef FUSE_CAP_WRITEBACK_CACHE
   if (fuse_options.writeback_cache &&
-      (conn->capable & FUSE_CAP_WRITEBACK_CACHE)) {
-    conn->want |= FUSE_CAP_WRITEBACK_CACHE;
+      fuse_cap_supported(conn, FUSE_CAP_WRITEBACK_CACHE)) {
+    fuse_cap_set(conn, FUSE_CAP_WRITEBACK_CACHE);
+  }
+#endif
+
+#ifdef FUSE_CAP_DIRECT_IO_ALLOW_MMAP
+  if (fuse_options.direct_io_allow_mmap &&
+      fuse_cap_supported(conn, FUSE_CAP_DIRECT_IO_ALLOW_MMAP)) {
+    fuse_cap_set(conn, FUSE_CAP_DIRECT_IO_ALLOW_MMAP);
+  } else {
+    fuse_cap_unset(conn, FUSE_CAP_DIRECT_IO_ALLOW_MMAP);
+  }
+#endif
+
+#ifdef FUSE_CAP_PASSTHROUGH
+  // Passthrough and writeback_cache are conflicting modes in Linux 6.9+ FUSE.
+  if (fuse_options.passthrough && !fuse_options.writeback_cache &&
+      fuse_cap_supported(conn, FUSE_CAP_PASSTHROUGH)) {
+    fuse_cap_set(conn, FUSE_CAP_PASSTHROUGH);
+    // Allow backing cache files on either direct ext4/xfs/tmpfs or stacked
+    // overlayfs (containers).
+    conn->max_backing_stack_depth = FUSE_BACKING_STACKED_OVER;
+    g_passthrough_tracker.reset();
+    g_passthrough_active.store(true, std::memory_order_release);
+  } else {
+    fuse_cap_unset(conn, FUSE_CAP_PASSTHROUGH);
+    g_passthrough_active.store(false, std::memory_order_release);
+  }
+#endif
+
+#ifdef FUSE_CAP_OVER_IO_URING
+  if (fuse_options.io_uring == FuseIoUringMode::kOff) {
+    fuse_cap_unset(conn, FUSE_CAP_OVER_IO_URING);
+  } else if (fuse_cap_supported(conn, FUSE_CAP_OVER_IO_URING)) {
+    fuse_cap_set(conn, FUSE_CAP_OVER_IO_URING);
   }
 #endif
 
   if (fuse_options.readdirplus != ReaddirplusMode::kOff &&
-      (conn->capable & FUSE_CAP_READDIRPLUS)) {
-    conn->want |= FUSE_CAP_READDIRPLUS;
+      fuse_cap_supported(conn, FUSE_CAP_READDIRPLUS)) {
+    fuse_cap_set(conn, FUSE_CAP_READDIRPLUS);
     if (fuse_options.readdirplus == ReaddirplusMode::kAuto) {
-      conn->want |= FUSE_CAP_READDIRPLUS_AUTO;
+      fuse_cap_set(conn, FUSE_CAP_READDIRPLUS_AUTO);
     } else {
-      conn->want &= ~FUSE_CAP_READDIRPLUS_AUTO;
+      fuse_cap_unset(conn, FUSE_CAP_READDIRPLUS_AUTO);
     }
   } else {
-    conn->want &= ~(FUSE_CAP_READDIRPLUS | FUSE_CAP_READDIRPLUS_AUTO);
+    fuse_cap_unset(conn, FUSE_CAP_READDIRPLUS);
+    fuse_cap_unset(conn, FUSE_CAP_READDIRPLUS_AUTO);
   }
 
   // Disable and let kernel handle internally.
-  conn->want &= ~FUSE_CAP_POSIX_LOCKS;
-  if (!fuse_options.enable_flock && (conn->capable & FUSE_CAP_FLOCK_LOCKS)) {
-    conn->want &= ~FUSE_CAP_FLOCK_LOCKS;
+  fuse_cap_unset(conn, FUSE_CAP_POSIX_LOCKS);
+  if (!fuse_options.enable_flock &&
+      fuse_cap_supported(conn, FUSE_CAP_FLOCK_LOCKS)) {
+    fuse_cap_unset(conn, FUSE_CAP_FLOCK_LOCKS);
+  }
+
+  FuseNegotiatedCaps caps;
+  caps.proto_major = conn->proto_major;
+  caps.proto_minor = conn->proto_minor;
+  caps.max_background = conn->max_background;
+  caps.congestion_threshold = conn->congestion_threshold;
+  caps.max_readahead = conn->max_readahead;
+  caps.max_write = conn->max_write;
+#ifdef FUSE_CAP_SPLICE_READ
+  caps.splice_read = fuse_cap_wanted(conn, FUSE_CAP_SPLICE_READ);
+#endif
+#ifdef FUSE_CAP_SPLICE_WRITE
+  caps.splice_write = fuse_cap_wanted(conn, FUSE_CAP_SPLICE_WRITE);
+#endif
+#ifdef FUSE_CAP_EXPLICIT_INVAL_DATA
+  caps.explicit_inval_data = fuse_cap_wanted(conn, FUSE_CAP_EXPLICIT_INVAL_DATA);
+#endif
+#ifdef FUSE_CAP_AUTO_INVAL_DATA
+  caps.auto_inval_data = fuse_cap_wanted(conn, FUSE_CAP_AUTO_INVAL_DATA);
+#endif
+#ifdef FUSE_CAP_ASYNC_DIO
+  caps.async_dio = fuse_cap_wanted(conn, FUSE_CAP_ASYNC_DIO);
+#endif
+#ifdef FUSE_CAP_WRITEBACK_CACHE
+  caps.writeback_cache = fuse_cap_wanted(conn, FUSE_CAP_WRITEBACK_CACHE);
+#endif
+#ifdef FUSE_CAP_DIRECT_IO_ALLOW_MMAP
+  caps.direct_io_allow_mmap =
+      fuse_cap_wanted(conn, FUSE_CAP_DIRECT_IO_ALLOW_MMAP);
+#endif
+#ifdef FUSE_CAP_PASSTHROUGH
+  caps.passthrough = fuse_cap_wanted(conn, FUSE_CAP_PASSTHROUGH);
+  if (caps.passthrough) {
+    caps.max_backing_stack_depth = conn->max_backing_stack_depth;
+  }
+#endif
+#ifdef FUSE_CAP_OVER_IO_URING
+  caps.io_uring = fuse_cap_wanted(conn, FUSE_CAP_OVER_IO_URING);
+#endif
+  caps.clone_fd = fuse_options.clone_fd;
+  {
+    std::lock_guard<std::mutex> lk(g_caps_mu);
+    g_negotiated_caps = caps;
   }
 
   LOG_INFO(
-      "FUSE init negotiated: proto=`.` max_bg=` cong=` max_ra=` max_write=` splice_write=` explicit_inval=` auto_inval=` async_dio=` writeback=` clone_fd=`",
-      conn->proto_major, conn->proto_minor, conn->max_background,
-      conn->congestion_threshold, conn->max_readahead, conn->max_write,
-#ifdef FUSE_CAP_SPLICE_WRITE
-      (conn->want & FUSE_CAP_SPLICE_WRITE) != 0,
-#else
-      false,
-#endif
-#ifdef FUSE_CAP_EXPLICIT_INVAL_DATA
-      (conn->want & FUSE_CAP_EXPLICIT_INVAL_DATA) != 0,
-#else
-      false,
-#endif
-#ifdef FUSE_CAP_AUTO_INVAL_DATA
-      (conn->want & FUSE_CAP_AUTO_INVAL_DATA) != 0,
-#else
-      false,
-#endif
-#ifdef FUSE_CAP_ASYNC_DIO
-      (conn->want & FUSE_CAP_ASYNC_DIO) != 0,
-#else
-      false,
-#endif
-#ifdef FUSE_CAP_WRITEBACK_CACHE
-      (conn->want & FUSE_CAP_WRITEBACK_CACHE) != 0,
-#else
-      false,
-#endif
-      fuse_options.clone_fd);
+      "FUSE init negotiated: proto=`.` max_bg=` cong=` max_ra=` max_write=` splice_read=` splice_write=` passthrough=` max_stack=` io_uring=` direct_io_mmap=` explicit_inval=` auto_inval=` async_dio=` writeback=` clone_fd=`",
+      caps.proto_major, caps.proto_minor, caps.max_background,
+      caps.congestion_threshold, caps.max_readahead, caps.max_write,
+      caps.splice_read, caps.splice_write, caps.passthrough,
+      caps.max_backing_stack_depth, caps.io_uring, caps.direct_io_allow_mmap,
+      caps.explicit_inval_data, caps.auto_inval_data, caps.async_dio,
+      caps.writeback_cache, caps.clone_fd);
 }
 
-static void ossfs2_destroy(void *userdata) {}
+static void ossfs2_destroy(void *userdata) {
+#ifdef FUSE_CAP_PASSTHROUGH
+  g_passthrough_active.store(false, std::memory_order_release);
+  g_passthrough_tracker.reset();
+#endif
+}
 
 static inline void common_reply_entry(fuse_req_t req,
                                       struct fuse_entry_param *fe) {
@@ -367,6 +477,12 @@ static void ossfs2_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
   const struct fuse_ctx *ctx = fuse_req_ctx(req);
   int r = fuse_ll_fs->setattr(ino, attr, to_set, fi, ctx->uid, ctx->gid);
   if (r == 0) {
+#ifdef FUSE_CAP_PASSTHROUGH
+    if ((to_set & FUSE_SET_ATTR_SIZE) &&
+        g_passthrough_active.load(std::memory_order_relaxed)) {
+      g_passthrough_tracker.invalidate_inode(ino);
+    }
+#endif
     resolve_uid_gid_from_req(req, attr);
     fuse_reply_attr(req, attr, fuse_options.attr_timeout);
   } else {
@@ -544,10 +660,21 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
       }
     }
     fi->fh = reinterpret_cast<uint64_t>(fh);
+#ifdef FUSE_CAP_PASSTHROUGH
+    if (g_passthrough_active.load(std::memory_order_relaxed)) {
+      g_passthrough_tracker.invalidate_inode(fe.ino);
+      g_passthrough_tracker.on_non_passthrough_open(fe.ino, fi->fh);
+    }
+#endif
     if (fuse_reply_create(req, &fe, fi) == -ENOENT) {
       // Interrupted: release fh and forget inode since kernel won't.
       LOG_INFO("create interrupted, releasing fh and forgetting inode `",
                fe.ino);
+#ifdef FUSE_CAP_PASSTHROUGH
+      if (g_passthrough_active.load(std::memory_order_relaxed)) {
+        g_passthrough_tracker.on_release(fi->fh, nullptr);
+      }
+#endif
       fuse_ll_fs->release(fe.ino, fh);
       fuse_ll_fs->forget(fe.ino, 1);
     }
@@ -581,9 +708,74 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
 
   if (r == 0) {
     fi->fh = reinterpret_cast<uint64_t>(fh);
+#ifdef FUSE_CAP_PASSTHROUGH
+    auto close_backing = [req](int32_t bid) {
+      if (bid > 0) {
+        fuse_passthrough_close(req, bid);
+      }
+    };
+    if (g_passthrough_active.load(std::memory_order_relaxed)) {
+      const bool is_ro_passthrough_eligible =
+          ((fi->flags & O_ACCMODE) == O_RDONLY) &&
+          !(fi->flags & (O_TRUNC | O_CREAT | O_APPEND));
+      if (is_ro_passthrough_eligible && !g_passthrough_tracker.is_disabled()) {
+        int backing_fd = -1;
+        std::string content_version;
+        if (fuse_ll_fs->try_open_passthrough_backing_fd(
+                ino, fh, &backing_fd, &content_version) == 0 &&
+            backing_fd >= 0) {
+          int32_t backing_id = 0;
+          auto open_backing = [req, backing_fd](int32_t *bid_out,
+                                                int *err_out) -> bool {
+            errno = 0;
+            int bid = fuse_passthrough_open(req, backing_fd);
+            if (bid > 0) {
+              *bid_out = static_cast<int32_t>(bid);
+              return true;
+            }
+            *err_out = errno;
+            return false;
+          };
+          bool attached = g_passthrough_tracker.try_attach(
+              ino, fi->fh, content_version, open_backing, close_backing,
+              &backing_id);
+          ::close(backing_fd);
+          if (attached && backing_id > 0) {
+            // FOPEN_PASSTHROUGH is set by libfuse when fi->backing_id > 0;
+            // FOPEN_DIRECT_IO and FOPEN_KEEP_CACHE must be cleared per Linux
+            // 6.9+ kernel passthrough rules.
+            fi->backing_id = backing_id;
+            fi->direct_io = 0;
+            fi->parallel_direct_writes = 0;
+            fi->keep_cache = 0;
+            LOG_INFO(
+                "FUSE_PASSTHROUGH attached: ino=` backing_id=` version=`", ino,
+                backing_id, content_version);
+          } else if (g_passthrough_tracker.is_disabled()) {
+            LOG_WARN(
+                "FUSE_PASSTHROUGH backing open rejected by kernel; falling "
+                "back to SPLICE_WRITE zero-copy read path for this mount");
+          }
+        } else {
+          if (backing_fd >= 0) ::close(backing_fd);
+          g_passthrough_tracker.on_non_passthrough_open(ino, fi->fh);
+        }
+      } else {
+        if (!is_ro_passthrough_eligible) {
+          g_passthrough_tracker.invalidate_inode(ino);
+        }
+        g_passthrough_tracker.on_non_passthrough_open(ino, fi->fh);
+      }
+    }
+#endif
     if (fuse_reply_open(req, fi) == -ENOENT) {
       // Interrupted: release fh since kernel won't send a release request.
       LOG_INFO("open interrupted, releasing fh for ino: `", ino);
+#ifdef FUSE_CAP_PASSTHROUGH
+      if (g_passthrough_active.load(std::memory_order_relaxed)) {
+        g_passthrough_tracker.on_release(fi->fh, close_backing);
+      }
+#endif
       fuse_ll_fs->release(ino, fh);
     }
   } else {
@@ -713,6 +905,16 @@ static void ossfs2_release(fuse_req_t req, fuse_ino_t ino,
   LOG_DEBUG("RELEASE. pid: `, ino: `", get_pid(req), ino);
 
   DECLARE_METRIC_LATENCY(release, MetricsType::kFsMetrics);
+
+#ifdef FUSE_CAP_PASSTHROUGH
+  if (g_passthrough_active.load(std::memory_order_relaxed)) {
+    g_passthrough_tracker.on_release(fi->fh, [req](int32_t bid) {
+      if (bid > 0) {
+        fuse_passthrough_close(req, bid);
+      }
+    });
+  }
+#endif
 
   int r = fuse_ll_fs->release(ino, (void *)fi->fh);
   if (r == 0) {

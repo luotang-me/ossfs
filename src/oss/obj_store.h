@@ -540,6 +540,17 @@ class IObjStore {
     (void)fd_off_out;
     return -ENOSYS;
   }
+
+  // Optional Linux 6.9+ FUSE_PASSTHROUGH backing-FD handoff: returns 0 with a
+  // caller-owned O_CLOEXEC read-only *fd_out and content *version_out only when
+  // the ENTIRE file is locally cached and immutable for that version.
+  virtual int try_open_full_read_cache_fd(std::string_view path, int *fd_out,
+                                          std::string *version_out) {
+    (void)path;
+    (void)fd_out;
+    (void)version_out;
+    return -ENOSYS;
+  }
 };
 
 IObjStore *new_obj_store(const char *key, const char *key_secret,
