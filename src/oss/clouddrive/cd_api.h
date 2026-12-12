@@ -274,6 +274,9 @@ struct DriveMetadataPatch {
   std::map<std::string, std::string> app_properties;
   std::vector<std::string> delete_properties;
   std::vector<std::string> delete_app_properties;
+  bool has_content_restriction = false;
+  bool content_restriction_read_only = false;
+  std::string content_restriction_reason;
 };
 
 // A single remote change event returned by provider delta / changes APIs
@@ -596,6 +599,112 @@ class ICloudDriveApi {
                               const std::string &version_id) {
     (void)item;
     (void)version_id;
+    return -EOPNOTSUPP;
+  }
+  virtual int delete_version(const DriveItem &item,
+                             const std::string &version_id) {
+    (void)item;
+    (void)version_id;
+    return -EOPNOTSUPP;
+  }
+  virtual int update_version_keep_forever(const DriveItem &item,
+                                          const std::string &version_id,
+                                          bool keep_forever) {
+    (void)item;
+    (void)version_id;
+    (void)keep_forever;
+    return -EOPNOTSUPP;
+  }
+  virtual int update_permission(const DriveItem &item,
+                                const std::string &permission_id,
+                                const std::string &role,
+                                const std::string &expiration_iso = {}) {
+    (void)item;
+    (void)permission_id;
+    (void)role;
+    (void)expiration_iso;
+    return -EOPNOTSUPP;
+  }
+  virtual int modify_labels(const DriveItem &item, const std::string &label_id,
+                            bool remove_label = false) {
+    (void)item;
+    (void)label_id;
+    (void)remove_label;
+    return -EOPNOTSUPP;
+  }
+  virtual int checkout_item(const DriveItem &item) {
+    (void)item;
+    return -EOPNOTSUPP;
+  }
+  virtual int checkin_item(const DriveItem &item,
+                           const std::string &comment = {}) {
+    (void)item;
+    (void)comment;
+    return -EOPNOTSUPP;
+  }
+  virtual int search_items(const std::string &query,
+                           std::vector<DriveItem> *out) {
+    (void)query;
+    (void)out;
+    return -EOPNOTSUPP;
+  }
+  virtual int get_thumbnails(const DriveItem &item, std::string *json_out) {
+    (void)item;
+    (void)json_out;
+    return -EOPNOTSUPP;
+  }
+  virtual int export_pdf(const DriveItem &item, std::string *bytes_out) {
+    (void)item;
+    (void)bytes_out;
+    return -EOPNOTSUPP;
+  }
+  virtual int rapid_upload(const std::string &parent_id, std::string_view name,
+                           const std::string &content_md5,
+                           const std::string &slice_md5, uint64_t size,
+                           DriveItem *out) {
+    (void)parent_id;
+    (void)name;
+    (void)content_md5;
+    (void)slice_md5;
+    (void)size;
+    (void)out;
+    return -EOPNOTSUPP;
+  }
+  virtual int transfer_share(const std::string &share_id,
+                             const std::string &from_uk,
+                             const std::string &randsk,
+                             const std::vector<uint64_t> &fs_ids,
+                             const std::string &dst_dir) {
+    (void)share_id;
+    (void)from_uk;
+    (void)randsk;
+    (void)fs_ids;
+    (void)dst_dir;
+    return -EOPNOTSUPP;
+  }
+  virtual int cloud_dl_action(const std::string &method,
+                              const std::string &source_or_task_id,
+                              const std::string &save_path,
+                              std::string *result_out) {
+    (void)method;
+    (void)source_or_task_id;
+    (void)save_path;
+    (void)result_out;
+    return -EOPNOTSUPP;
+  }
+  virtual int get_streaming_url(const DriveItem &item,
+                                const std::string &transcode_type,
+                                std::string *m3u8_out) {
+    (void)item;
+    (void)transcode_type;
+    (void)m3u8_out;
+    return -EOPNOTSUPP;
+  }
+  virtual int list_by_category(int category, std::vector<DriveItem> *out,
+                               int limit = 100) {
+    (void)category;
+    (void)out;
+    (void)limit;
     return -EOPNOTSUPP;
   }
   virtual int update_metadata(const DriveItem &item,

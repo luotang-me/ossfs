@@ -526,6 +526,20 @@ class IObjStore {
     (void)max_dirs;
     return -ENOSYS;
   }
+
+  // Optional zero-copy read cache FD handoff (used by FUSE_BUF_IS_FD splice).
+  // Returns >= 0 byte length with a caller-owned O_CLOEXEC *fd_out on cache
+  // hit, or -ENOENT / -ENOSYS on miss.
+  virtual ssize_t try_get_cached_read_fd(std::string_view path, off_t offset,
+                                         size_t size, int *fd_out,
+                                         off_t *fd_off_out) {
+    (void)path;
+    (void)offset;
+    (void)size;
+    (void)fd_out;
+    (void)fd_off_out;
+    return -ENOSYS;
+  }
 };
 
 IObjStore *new_obj_store(const char *key, const char *key_secret,

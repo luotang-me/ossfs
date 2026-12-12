@@ -310,6 +310,8 @@ struct PhotonTransportOptions {
   // Optional per-request socket speed ceilings in bytes/sec (0 = unlimited).
   uint64_t max_send_speed = 0;
   uint64_t max_recv_speed = 0;
+  // Opt-in HTTP/3 (QUIC) on libcurl transport with graceful HTTP/2 fallback.
+  bool enable_http3 = false;
   // Optional process-wide DNS cache + EWMA RTT EndpointSelector shared across
   // all per-vCPU PhotonHttpTransport instances.
   std::shared_ptr<SharedEndpointResolver> shared_resolver;

@@ -614,6 +614,9 @@ class BaiduDriveApi : public CloudApiBase {
   int prefetch_download_urls(const std::vector<DriveItem> &items) override;
   int create_folder(const std::string &parent_id, std::string_view name,
                     DriveItem *out) override;
+  int create_folder_batch(const std::string &parent_id,
+                          const std::vector<std::string> &names,
+                          std::vector<DriveItem> *out) override;
   int upload_new(const std::string &parent_id, std::string_view name,
                  UploadSource *src, DriveItem *out,
                  UploadSessionState *state = nullptr) override;
@@ -627,6 +630,32 @@ class BaiduDriveApi : public CloudApiBase {
   int get_quota(DriveQuota *out) override;
   int copy(const DriveItem &src, const std::string &dst_parent_id,
            std::string_view dst_name, DriveItem *out) override;
+  int create_public_link(const DriveItem &item, const ShareLinkOptions &opts,
+                         std::string *url_out,
+                         std::string *perm_id_out = nullptr) override;
+  int revoke_permission(const DriveItem &item,
+                        const std::string &permission_id) override;
+  int empty_trash() override;
+  int untrash_item(const std::string &item_id,
+                   DriveItem *out = nullptr) override;
+  int search_items(const std::string &query,
+                   std::vector<DriveItem> *out) override;
+  int rapid_upload(const std::string &parent_id, std::string_view name,
+                   const std::string &content_md5, const std::string &slice_md5,
+                   uint64_t size, DriveItem *out) override;
+  int transfer_share(const std::string &share_id, const std::string &from_uk,
+                     const std::string &randsk,
+                     const std::vector<uint64_t> &fs_ids,
+                     const std::string &dst_dir) override;
+  int cloud_dl_action(const std::string &method,
+                      const std::string &source_or_task_id,
+                      const std::string &save_path,
+                      std::string *result_out) override;
+  int get_streaming_url(const DriveItem &item,
+                        const std::string &transcode_type,
+                        std::string *m3u8_out) override;
+  int list_by_category(int category, std::vector<DriveItem> *out,
+                       int limit = 100) override;
   int fast_list_tree(const DriveItem &root, IdPathCache *id_cache,
                      std::string *change_token_out) override;
   bool supports_change_polling() const override {
@@ -699,6 +728,58 @@ class BaiduDriveApi : public CloudApiBase {
       return 0;
     }
     return validate_baidu_filename(name);
+  }
+  bool is_cookie_only_auth() const {
+    return cfg_.refresh_token.empty() && cfg_.access_token.empty() &&
+           !cfg_.cookie_bduss.empty();
+  }
+  static std::string sanitize_cookie_val(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (char c : raw) {
+      if (c == '\r' || c == '\n' || c == '"' || c == ';') continue;
+      out.push_back(c);
+    }
+    return out;
+  }
+  std::string build_cookie_header(const std::string &extra_cookie = {}) const {
+    std::string ck;
+    if (!cfg_.cookie_bduss.empty()) {
+      ck = "BDUSS=" + sanitize_cookie_val(cfg_.cookie_bduss);
+      if (!cfg_.cookie_stoken.empty()) {
+        ck += "; STOKEN=" + sanitize_cookie_val(cfg_.cookie_stoken);
+      }
+    }
+    if (!extra_cookie.empty()) {
+      if (!ck.empty()) ck += "; ";
+      ck += extra_cookie;
+    }
+    return ck;
+  }
+  void attach_cookie_auth(HttpRequest &req,
+                          const std::string &extra_cookie = {}) const {
+    std::string ck = build_cookie_header(extra_cookie);
+    if (!ck.empty()) {
+      bool updated = false;
+      for (auto &h : req.headers) {
+        if (ascii_equals_ignore_case(h.name, "Cookie")) {
+          if (h.value.find("BDUSS=") == std::string::npos) {
+            if (!h.value.empty()) h.value += "; ";
+            h.value += ck;
+          } else if (!extra_cookie.empty() &&
+                     h.value.find(extra_cookie) == std::string::npos) {
+            h.value += "; " + extra_cookie;
+          }
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) req.add_header("Cookie", std::move(ck));
+    }
+    if (is_cookie_only_auth()) {
+      req.authenticated = false;
+      req.allow_auth_refresh = false;
+    }
   }
   std::string xpan_file_url(std::string_view method) const {
     return cfg_.api_base_url + "/rest/2.0/xpan/file?method=" +
@@ -961,6 +1042,7 @@ int BaiduDriveApi::error_from_response(const HttpRequest &req,
 int BaiduDriveApi::call_json(HttpRequest &req, JsonNode *doc,
                              bool *uploadid_expired_out) {
   if (uploadid_expired_out) *uploadid_expired_out = false;
+  attach_cookie_auth(req);
   if (req.method == HttpMethod::kGet && req.sink == nullptr) {
     req.accept_gzip = true;
   }
@@ -1027,6 +1109,11 @@ bool parse_list_entry(const JsonNode &n, const std::string &parent_path,
 }
 
 int BaiduDriveApi::get_root(DriveItem *out) {
+  if (cfg_.trashed_only) {
+    *out = DriveItem{"/", "/", "", true, 0, {}, "", 0};
+    out->read_only = true;
+    return 0;
+  }
   std::string root = root_path();
   if (root == "/") {
     HttpRequest req;
@@ -1246,6 +1333,33 @@ int BaiduDriveApi::list_children(const std::string &parent_id,
           : kDefaultPageSize;
   int limit = (page_size > 0 && page_size <= kDefaultPageSize) ? page_size
                                                                : default_lim;
+
+  if (cfg_.trashed_only) {
+    uint64_t page = (start / static_cast<uint64_t>(limit)) + 1;
+    HttpRequest req;
+    req.url = cfg_.api_base_url + "/api/recycle/list?dir=" +
+              url_encode(parent_id) + "&num=" + std::to_string(limit) +
+              "&page=" + std::to_string(page);
+    req.allow_auth_refresh = false;
+    JsonNode doc;
+    int r = call_json(req, &doc);
+    if (r < 0) return r;
+    auto list = doc["list"];
+    size_t count = list ? list.num_children() : 0;
+    for (size_t i = 0; i < count; i++) {
+      DriveItem item;
+      if (parse_list_entry(list[i], parent_id, cfg_.encode_filenames, &item)) {
+        item.read_only = true;
+        out->push_back(std::move(item));
+      }
+    }
+    if (count >= static_cast<size_t>(limit)) {
+      *page_token = std::to_string(start + count);
+    } else {
+      page_token->clear();
+    }
+    return 0;
+  }
 
   HttpRequest req;
   req.url = xpan_file_url("list") + "&dir=" + url_encode(parent_id) +
@@ -1880,6 +1994,45 @@ int BaiduDriveApi::create_folder(const std::string &parent_id,
   out->mtime = timespec{mt, 0};
   out->version.clear();
   return 0;
+}
+
+int BaiduDriveApi::create_folder_batch(const std::string &parent_id,
+                                       const std::vector<std::string> &names,
+                                       std::vector<DriveItem> *out) {
+  if (!out) return -EINVAL;
+  out->clear();
+  if (names.empty()) return 0;
+  out->resize(names.size());
+  if (names.size() == 1 || photon::CURRENT == nullptr) {
+    int first_err = 0;
+    for (size_t i = 0; i < names.size(); i++) {
+      int r = create_folder(parent_id, names[i], &(*out)[i]);
+      if (r < 0 && first_err == 0) first_err = r;
+    }
+    return first_err;
+  }
+  constexpr size_t kMaxFolderWorkers = 4;
+  size_t nw = std::min(kMaxFolderWorkers, names.size());
+  std::atomic<size_t> next_idx{0};
+  std::atomic<int> first_err{0};
+  std::vector<photon::join_handle *> jhs;
+  jhs.reserve(nw);
+  for (size_t w = 0; w < nw; w++) {
+    jhs.push_back(photon::thread_enable_join(photon::thread_create11([&]() {
+      while (true) {
+        size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= names.size()) break;
+        int r = create_folder(parent_id, names[idx], &(*out)[idx]);
+        if (r < 0) {
+          int expected = 0;
+          first_err.compare_exchange_strong(expected, r,
+                                            std::memory_order_relaxed);
+        }
+      }
+    })));
+  }
+  for (auto *jh : jhs) photon::thread_join(jh);
+  return first_err.load(std::memory_order_relaxed);
 }
 
 int BaiduDriveApi::upload_new(const std::string &parent_id,
@@ -2859,6 +3012,270 @@ int BaiduDriveApi::copy(const DriveItem &src, const std::string &dst_parent_id,
   out->name = std::string(dst_name);
   out->parent_id = dst_parent_id;
   out->fs_id = 0;  // Refresh fs_id lazily on next download/stat if needed.
+  return 0;
+}
+
+int BaiduDriveApi::create_public_link(const DriveItem &item,
+                                      const ShareLinkOptions &opts,
+                                      std::string *url_out,
+                                      std::string *perm_id_out) {
+  if (!url_out || item.fs_id == 0) return -EINVAL;
+  HttpRequest req;
+  req.method = HttpMethod::kPost;
+  req.url = cfg_.api_base_url + "/share/set";
+  req.add_header("Content-Type", "application/x-www-form-urlencoded");
+  req.allow_auth_refresh = false;
+  int period = 7;
+  if (!opts.expiration_iso.empty()) {
+    int p = std::atoi(opts.expiration_iso.c_str());
+    if (p == 0 || p == 1 || p == 7 || p == 30) period = p;
+  }
+  req.body = "fid_list=%5B" + std::to_string(item.fs_id) + "%5D&period=" +
+             std::to_string(period);
+  if (!opts.password.empty()) {
+    req.body += "&schannel=4&pwd=" + url_encode(opts.password);
+  } else {
+    req.body += "&schannel=0";
+  }
+  JsonNode doc;
+  int r = call_json(req, &doc);
+  if (r < 0) return r;
+  std::string link = json_str(doc["link"]);
+  if (link.empty()) link = json_str(doc["shorturl"]);
+  if (link.empty()) return -EPROTO;
+  *url_out = std::move(link);
+  if (perm_id_out) {
+    int64_t sid = json_int(doc["shareid"], 0);
+    *perm_id_out = sid > 0 ? std::to_string(sid) : json_str(doc["shareid"]);
+  }
+  return 0;
+}
+
+int BaiduDriveApi::revoke_permission(const DriveItem & /*item*/,
+                                     const std::string &permission_id) {
+  if (permission_id.empty()) return -EINVAL;
+  HttpRequest req;
+  req.method = HttpMethod::kPost;
+  req.url = cfg_.api_base_url + "/share/cancel";
+  req.add_header("Content-Type", "application/x-www-form-urlencoded");
+  req.allow_auth_refresh = false;
+  req.body = "shareid_list=" + url_encode("[" + permission_id + "]");
+  JsonNode doc;
+  return call_json(req, &doc);
+}
+
+int BaiduDriveApi::empty_trash() {
+  HttpRequest req;
+  req.method = HttpMethod::kPost;
+  req.url = cfg_.api_base_url + "/api/recycle/clear?async=1";
+  req.send_empty_body = true;
+  req.allow_auth_refresh = false;
+  JsonNode doc;
+  int r = call_json(req, &doc);
+  if (r < 0) return r;
+  int64_t tid = json_int(doc["taskid"], 0);
+  if (tid > 0) {
+    return poll_async_task(std::to_string(tid), true);
+  }
+  return 0;
+}
+
+int BaiduDriveApi::untrash_item(const std::string &item_id, DriveItem *out) {
+  if (item_id.empty()) return -EINVAL;
+  HttpRequest req;
+  req.method = HttpMethod::kPost;
+  req.url = cfg_.api_base_url + "/api/recycle/restore?async=1";
+  req.add_header("Content-Type", "application/x-www-form-urlencoded");
+  req.allow_auth_refresh = false;
+  req.body = "fidlist=" + url_encode("[" + item_id + "]");
+  JsonNode doc;
+  int r = call_json(req, &doc);
+  if (r < 0) return r;
+  int64_t tid = json_int(doc["taskid"], 0);
+  if (tid > 0) {
+    r = poll_async_task(std::to_string(tid), false);
+    if (r < 0) return r;
+  }
+  if (out) {
+    *out = DriveItem{};
+    out->id = item_id;
+  }
+  return 0;
+}
+
+int BaiduDriveApi::search_items(const std::string &query,
+                                std::vector<DriveItem> *out) {
+  if (!out) return -EINVAL;
+  out->clear();
+  HttpRequest req;
+  req.url = xpan_file_url("search") + "&key=" + url_encode(query) +
+            "&dir=" + url_encode(root_path()) + "&recursion=1&page=1&num=100";
+  JsonNode doc;
+  int r = call_json(req, &doc);
+  if (r < 0) return r;
+  auto list = doc["list"];
+  for (size_t i = 0; list && i < list.num_children(); i++) {
+    DriveItem it;
+    if (parse_list_entry(list[i], root_path(), cfg_.encode_filenames, &it)) {
+      out->push_back(std::move(it));
+    }
+  }
+  return 0;
+}
+
+int BaiduDriveApi::rapid_upload(const std::string &parent_id,
+                                std::string_view name,
+                                const std::string &content_md5,
+                                const std::string &slice_md5, uint64_t size,
+                                DriveItem *out) {
+  if (content_md5.empty() || slice_md5.empty() || size == 0) return -EINVAL;
+  int vr = validate_name(name);
+  if (vr < 0) return vr;
+  std::string remote_name = encode_name(name);
+  std::string full_path = join_path(parent_id, remote_name);
+  HttpRequest req;
+  req.method = HttpMethod::kPost;
+  req.url = pcs_file_url(cfg_.upload_base_url, "rapidupload");
+  req.add_header("Content-Type", "application/x-www-form-urlencoded");
+  req.body = "path=" + url_encode(full_path) +
+             "&content-length=" + std::to_string(size) +
+             "&content-md5=" + url_encode(to_lower_ascii(content_md5)) +
+             "&slice-md5=" + url_encode(to_lower_ascii(slice_md5)) + "&rtype=3";
+  JsonNode doc;
+  int r = call_json(req, &doc);
+  if (r < 0) return r;
+  if (out) {
+    out->fs_id = static_cast<uint64_t>(json_int(doc["fs_id"], 0));
+    out->id = json_str(doc["path"], full_path);
+    out->name = std::string(name);
+    out->parent_id = parent_id;
+    out->is_dir = false;
+    out->size = static_cast<uint64_t>(json_int(doc["size"], size));
+    out->mtime = timespec{static_cast<time_t>(json_int(doc["mtime"], time(nullptr))), 0};
+    out->content_hash = json_str(doc["md5"], to_lower_ascii(content_md5));
+    out->local_content_md5 = to_lower_ascii(content_md5);
+    out->version = out->content_hash;
+  }
+  return 0;
+}
+
+int BaiduDriveApi::transfer_share(const std::string &share_id,
+                                  const std::string &from_uk,
+                                  const std::string &randsk,
+                                  const std::vector<uint64_t> &fs_ids,
+                                  const std::string &dst_dir) {
+  if (share_id.empty() || from_uk.empty() || fs_ids.empty()) return -EINVAL;
+  std::string fids = "[";
+  for (size_t i = 0; i < fs_ids.size(); i++) {
+    if (i > 0) fids += ',';
+    fids += std::to_string(fs_ids[i]);
+  }
+  fids += "]";
+  HttpRequest req;
+  req.method = HttpMethod::kPost;
+  req.url = cfg_.api_base_url + "/share/transfer?shareid=" +
+            url_encode(share_id) + "&from=" + url_encode(from_uk) +
+            "&ondup=newcopy&async=1";
+  req.add_header("Content-Type", "application/x-www-form-urlencoded");
+  req.allow_auth_refresh = false;
+  if (!randsk.empty()) {
+    attach_cookie_auth(req, "BDCLND=" + sanitize_cookie_val(randsk));
+  }
+  req.body = "fsidlist=" + url_encode(fids) +
+             "&path=" + url_encode(dst_dir.empty() ? root_path() : dst_dir);
+  JsonNode doc;
+  return call_json(req, &doc);
+}
+
+int BaiduDriveApi::cloud_dl_action(const std::string &method,
+                                   const std::string &source_or_task_id,
+                                   const std::string &save_path,
+                                   std::string *result_out) {
+  if (method != "add_task" && method != "list_task" &&
+      method != "cancel_task" && method != "query_task") {
+    return -EINVAL;
+  }
+  HttpRequest req;
+  req.method = HttpMethod::kPost;
+  req.url = cfg_.api_base_url + "/rest/2.0/services/cloud_dl?method=" + method;
+  req.add_header("Content-Type", "application/x-www-form-urlencoded");
+  req.allow_auth_refresh = false;
+  if (method == "add_task") {
+    if (source_or_task_id.empty()) return -EINVAL;
+    std::string dst = save_path.empty() ? root_path() : save_path;
+    req.body = "source_url=" + url_encode(source_or_task_id) +
+               "&save_path=" + url_encode(dst);
+  } else if (method == "cancel_task") {
+    if (source_or_task_id.empty()) return -EINVAL;
+    req.body = "task_id=" + url_encode(source_or_task_id);
+  } else if (method == "query_task") {
+    if (source_or_task_id.empty()) return -EINVAL;
+    req.body = "task_ids=" + url_encode(source_or_task_id) + "&op_type=1";
+  } else {
+    req.body = "need_task_info=1&status=255";
+  }
+  attach_cookie_auth(req);
+  HttpResponse resp;
+  int r = execute(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) return error_from_response(req, resp);
+  auto doc = parse_json(resp.body);
+  int64_t code = 0;
+  std::string msg;
+  if (doc && extract_baidu_error(doc, &code, &msg)) {
+    return error_from_response(req, resp);
+  }
+  if (result_out) *result_out = std::move(resp.body);
+  return 0;
+}
+
+int BaiduDriveApi::get_streaming_url(const DriveItem &item,
+                                     const std::string &transcode_type,
+                                     std::string *m3u8_out) {
+  if (!m3u8_out || item.id.empty()) return -EINVAL;
+  std::string ttype =
+      transcode_type.empty() ? std::string("M3U8_AUTO_1080") : transcode_type;
+  HttpRequest req;
+  req.url = xpan_file_url("streaming") + "&path=" + url_encode(item.id) +
+            "&type=" + url_encode(ttype);
+  attach_cookie_auth(req);
+  HttpResponse resp;
+  int r = execute(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) return error_from_response(req, resp);
+  auto doc = parse_json(resp.body);
+  if (doc) {
+    int64_t code = 0;
+    std::string msg;
+    if (extract_baidu_error(doc, &code, &msg)) {
+      return error_from_response(req, resp);
+    }
+  }
+  *m3u8_out = std::move(resp.body);
+  return 0;
+}
+
+int BaiduDriveApi::list_by_category(int category, std::vector<DriveItem> *out,
+                                    int limit) {
+  if (!out || category < 1 || category > 7) return -EINVAL;
+  out->clear();
+  int lim = std::clamp(limit, 1, kDefaultPageSize);
+  HttpRequest req;
+  req.url = xpan_file_url("categorylist") +
+            "&category=" + std::to_string(category) +
+            "&parent_path=" + url_encode(root_path()) +
+            "&recursion=1&limit=" + std::to_string(lim);
+  JsonNode doc;
+  int r = call_json(req, &doc);
+  if (r < 0) return r;
+  auto list = doc["info"];
+  if (!list) list = doc["list"];
+  for (size_t i = 0; list && i < list.num_children(); i++) {
+    DriveItem it;
+    if (parse_list_entry(list[i], root_path(), cfg_.encode_filenames, &it)) {
+      out->push_back(std::move(it));
+    }
+  }
   return 0;
 }
 

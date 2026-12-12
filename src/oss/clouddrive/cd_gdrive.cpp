@@ -53,7 +53,8 @@ namespace {
 constexpr const char kBaseFields[] =
     "id,name,mimeType,size,modifiedTime,createdTime,md5Checksum,sha1Checksum,"
     "sha256Checksum,headRevisionId,version,parents,trashed,resourceKey,"
-    "webViewLink,description,starred,folderColorRgb,capabilities(canEdit),"
+    "webViewLink,description,starred,folderColorRgb,properties,appProperties,"
+    "contentRestrictions(readOnly,reason),capabilities(canEdit),"
     "shortcutDetails(targetId,targetMimeType,targetResourceKey)";
 constexpr const char kLinkExportMimePrefix[] = "application/x-ossfs-link+";
 constexpr const char kFolderMime[] = "application/vnd.google-apps.folder";
@@ -634,6 +635,20 @@ class GoogleDriveApi : public CloudApiBase {
                            std::string *permissions_out) override;
   int list_versions(const DriveItem &item,
                     std::vector<DriveFileVersion> *out) override;
+  int restore_version(const DriveItem &item,
+                      const std::string &version_id) override;
+  int delete_version(const DriveItem &item,
+                     const std::string &version_id) override;
+  int update_version_keep_forever(const DriveItem &item,
+                                  const std::string &version_id,
+                                  bool keep_forever) override;
+  int update_permission(const DriveItem &item, const std::string &permission_id,
+                        const std::string &role,
+                        const std::string &expiration_iso = {}) override;
+  int modify_labels(const DriveItem &item, const std::string &label_id,
+                    bool remove_label = false) override;
+  int search_items(const std::string &query,
+                   std::vector<DriveItem> *out) override;
   int update_metadata(const DriveItem &item, const DriveMetadataPatch &patch,
                       DriveItem *out = nullptr) override;
   int empty_trash() override;
@@ -1098,6 +1113,33 @@ bool GoogleDriveApi::parse_item(const JsonNode &n, DriveItem *out,
   if (caps && caps["canEdit"] && !json_bool(caps["canEdit"], true)) {
     out->read_only = true;
   }
+  auto props = n["properties"];
+  for (size_t i = 0; props && i < props.num_children(); i++) {
+    auto ch = props[i];
+    auto kv = ch.key();
+    if (!kv.empty()) {
+      out->properties[std::string(kv.data(), kv.size())] = json_str(ch);
+    }
+  }
+  auto app_props = n["appProperties"];
+  for (size_t i = 0; app_props && i < app_props.num_children(); i++) {
+    auto ch = app_props[i];
+    auto kv = ch.key();
+    if (!kv.empty()) {
+      out->app_properties[std::string(kv.data(), kv.size())] = json_str(ch);
+    }
+  }
+  auto cr = n["contentRestrictions"];
+  for (size_t i = 0; cr && i < cr.num_children(); i++) {
+    if (json_bool(cr[i]["readOnly"], false)) {
+      out->content_restricted = true;
+      out->read_only = true;
+      std::string reason = json_str(cr[i]["reason"]);
+      if (!reason.empty() && out->content_restriction_reason.empty()) {
+        out->content_restriction_reason = std::move(reason);
+      }
+    }
+  }
 
   int64_t parsed_size = json_int(n["size"], 0);
   if (cfg_.size_as_quota && n["quotaBytesUsed"]) {
@@ -1257,6 +1299,55 @@ int GoogleDriveApi::get_root(DriveItem *out) {
     out->id = kSharedWithMeRootId;
     out->name = "/";
     out->is_dir = true;
+    root_id_ = out->id;
+    return 0;
+  }
+  // Support path-style root_folder_id (e.g. "/Team/Data") resolved from My Drive
+  // or Shared Drive root.
+  if (!cfg_.root_folder_id.empty() && cfg_.root_folder_id[0] == '/') {
+    std::string cur_id =
+        !cfg_.team_drive_id.empty() ? cfg_.team_drive_id : std::string("root");
+    DriveItem cur_item;
+    int r = get_item(cur_id, &cur_item);
+    if ((r == -ENOENT || r == -EACCES) && cur_id == "root") {
+      cur_item = DriveItem{};
+      cur_item.id = "root";
+      cur_item.name = "/";
+      cur_item.is_dir = true;
+      r = 0;
+    }
+    if (r < 0) return r;
+    std::string norm = normalize_path(cfg_.root_folder_id);
+    if (norm != "/") {
+      size_t pos = 1;
+      while (pos < norm.size()) {
+        size_t slash = norm.find('/', pos);
+        std::string_view seg = (slash == std::string::npos)
+                                   ? std::string_view(norm).substr(pos)
+                                   : std::string_view(norm).substr(pos, slash - pos);
+        if (!seg.empty()) {
+          std::vector<DriveItem> matches;
+          r = find_children(cur_item.id, seg, &matches);
+          if (r < 0) return r;
+          bool found = false;
+          for (auto &m : matches) {
+            if (m.is_dir) {
+              cur_item = std::move(m);
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            LOG_ERROR("gdrive path root_folder_id ` missing segment `",
+                      cfg_.root_folder_id, seg);
+            return -ENOENT;
+          }
+        }
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+      }
+    }
+    *out = std::move(cur_item);
     root_id_ = out->id;
     return 0;
   }
@@ -2193,6 +2284,12 @@ ssize_t GoogleDriveApi::download(const DriveItem &item, uint64_t offset,
   }
   HttpRequest req;
   req.url = files_url(item.effective_id()) + "?alt=media&" + kAllDrives;
+  if (cfg_.v2_download_min_size > 0 && item.size >= cfg_.v2_download_min_size) {
+    size_t v3pos = req.url.find("/drive/v3/files/");
+    if (v3pos != std::string::npos) {
+      req.url.replace(v3pos, 16, "/drive/v2/files/");
+    }
+  }
   if (cfg_.acknowledge_abuse) {
     req.url += "&acknowledgeAbuse=true";
   }
@@ -3587,6 +3684,10 @@ int GoogleDriveApi::create_public_link(const DriveItem &item,
   if (!opts.email.empty()) {
     perm_req.body += ",\"emailAddress\":\"" + json_escape(opts.email) + "\"";
   }
+  if (!opts.expiration_iso.empty()) {
+    perm_req.body +=
+        ",\"expirationTime\":\"" + json_escape(opts.expiration_iso) + "\"";
+  }
   perm_req.body += "}";
   HttpResponse perm_resp;
   int r = execute(perm_req, perm_resp);
@@ -3657,47 +3758,55 @@ int GoogleDriveApi::get_item_permissions(const DriveItem &item,
   }
   register_item_context(item);
   const std::string &target_id = item.effective_id();
-  HttpRequest req;
-  req.url =
-      files_url(target_id) +
-      "/permissions?fields=permissions(id,type,role,emailAddress,domain,"
-      "permissionDetails)&" +
-      kAllDrives;
-  req.accept_gzip = true;
-  attach_resource_keys(req, {item.id, target_id});
-  HttpResponse resp;
-  int r = execute(req, resp);
-  if (r < 0) return r;
-  if (!resp.ok()) return error_from_response(req, resp);
-  auto doc = parse_json(resp.body);
-  auto perms = doc ? doc["permissions"] : JsonNode();
   std::string direct_out;
   std::string all_out;
-  for (size_t i = 0; perms && i < perms.num_children(); i++) {
-    auto p = perms[i];
-    std::string pid = json_str(p["id"]);
-    std::string ptype = json_str(p["type"]);
-    std::string prole = json_str(p["role"]);
-    if (pid.empty() && ptype.empty() && prole.empty()) continue;
-    bool inherited = false;
-    auto details = p["permissionDetails"];
-    for (size_t d = 0; details && d < details.num_children(); d++) {
-      if (json_bool(details[d]["inherited"], false)) {
-        inherited = true;
-        break;
+  std::string page_token;
+  for (int page = 0; page < 10; page++) {
+    HttpRequest req;
+    req.url =
+        files_url(target_id) +
+        "/permissions?fields=nextPageToken,permissions(id,type,role,"
+        "emailAddress,domain,permissionDetails)&" +
+        kAllDrives;
+    if (!page_token.empty()) {
+      req.url += "&pageToken=" + url_encode(page_token);
+    }
+    req.accept_gzip = true;
+    attach_resource_keys(req, {item.id, target_id});
+    HttpResponse resp;
+    int r = execute(req, resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return error_from_response(req, resp);
+    auto doc = parse_json(resp.body);
+    auto perms = doc ? doc["permissions"] : JsonNode();
+    for (size_t i = 0; perms && i < perms.num_children(); i++) {
+      auto p = perms[i];
+      std::string pid = json_str(p["id"]);
+      std::string ptype = json_str(p["type"]);
+      std::string prole = json_str(p["role"]);
+      if (pid.empty() && ptype.empty() && prole.empty()) continue;
+      bool inherited = false;
+      auto details = p["permissionDetails"];
+      for (size_t d = 0; details && d < details.num_children(); d++) {
+        if (json_bool(details[d]["inherited"], false)) {
+          inherited = true;
+          break;
+        }
+      }
+      std::string entry = pid + ":" + ptype + ":" + prole;
+      std::string email = json_str(p["emailAddress"]);
+      std::string domain = json_str(p["domain"]);
+      if (!email.empty()) entry += ":" + email;
+      else if (!domain.empty()) entry += ":" + domain;
+      if (!all_out.empty()) all_out += ',';
+      all_out += entry;
+      if (!inherited) {
+        if (!direct_out.empty()) direct_out += ',';
+        direct_out += entry;
       }
     }
-    std::string entry = pid + ":" + ptype + ":" + prole;
-    std::string email = json_str(p["emailAddress"]);
-    std::string domain = json_str(p["domain"]);
-    if (!email.empty()) entry += ":" + email;
-    else if (!domain.empty()) entry += ":" + domain;
-    if (!all_out.empty()) all_out += ',';
-    all_out += entry;
-    if (!inherited) {
-      if (!direct_out.empty()) direct_out += ',';
-      direct_out += entry;
-    }
+    page_token = doc ? json_str(doc["nextPageToken"]) : std::string();
+    if (page_token.empty()) break;
   }
   const std::string &chosen = !direct_out.empty() ? direct_out : all_out;
   if (chosen.empty()) return -ENODATA;
@@ -3747,6 +3856,154 @@ int GoogleDriveApi::list_versions(const DriveItem &item,
   return 0;
 }
 
+int GoogleDriveApi::restore_version(const DriveItem &item,
+                                    const std::string &version_id) {
+  if (version_id.empty()) return -EINVAL;
+  register_item_context(item);
+  const std::string &target_id = item.effective_id();
+  StringResponseSink sink(kMaxExportLinkBytes);
+  HttpRequest req;
+  req.url = files_url(target_id) + "/revisions/" + url_encode(version_id) +
+            "?alt=media";
+  if (cfg_.acknowledge_abuse) req.url += "&acknowledgeAbuse=true";
+  attach_resource_keys(req, {item.id, target_id});
+  req.sink = &sink;
+  HttpResponse resp;
+  int r = execute(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) return error_from_response(req, resp);
+
+  std::string &bytes = sink.data();
+
+  struct iovec iov {
+    const_cast<char *>(bytes.data()), bytes.size()
+  };
+  IovecUploadSource src(&iov, bytes.empty() ? 0 : 1);
+  DriveItem updated;
+  return upload_replace(item, &src, &updated);
+}
+
+int GoogleDriveApi::delete_version(const DriveItem &item,
+                                   const std::string &version_id) {
+  if (version_id.empty()) return -EINVAL;
+  register_item_context(item);
+  const std::string &target_id = item.effective_id();
+  HttpRequest req;
+  req.method = HttpMethod::kDelete;
+  req.url = files_url(target_id) + "/revisions/" + url_encode(version_id);
+  attach_resource_keys(req, {item.id, target_id});
+  HttpResponse resp;
+  int r = execute(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) return error_from_response(req, resp);
+  return 0;
+}
+
+int GoogleDriveApi::update_version_keep_forever(const DriveItem &item,
+                                                const std::string &version_id,
+                                                bool keep_forever) {
+  if (version_id.empty()) return -EINVAL;
+  register_item_context(item);
+  const std::string &target_id = item.effective_id();
+  HttpRequest req;
+  req.method = HttpMethod::kPatch;
+  req.url = files_url(target_id) + "/revisions/" + url_encode(version_id);
+  req.add_header("Content-Type", "application/json; charset=UTF-8");
+  attach_resource_keys(req, {item.id, target_id});
+  req.body = std::string("{\"keepForever\":") +
+             (keep_forever ? "true}" : "false}");
+  HttpResponse resp;
+  int r = execute(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) return error_from_response(req, resp);
+  return 0;
+}
+
+int GoogleDriveApi::update_permission(const DriveItem &item,
+                                      const std::string &permission_id,
+                                      const std::string &role,
+                                      const std::string &expiration_iso) {
+  if (permission_id.empty()) return -EINVAL;
+  register_item_context(item);
+  const std::string &target_id = item.effective_id();
+  std::string body = "{";
+  bool first = true;
+  if (!role.empty()) {
+    std::string rval = role;
+    if (rval == "view") rval = "reader";
+    else if (rval == "edit") rval = "writer";
+    body += "\"role\":\"" + json_escape(rval) + "\"";
+    first = false;
+  }
+  if (!expiration_iso.empty()) {
+    if (!first) body += ',';
+    body += "\"expirationTime\":\"" + json_escape(expiration_iso) + "\"";
+    first = false;
+  }
+  body += "}";
+  if (first) return 0;
+
+  HttpRequest req;
+  req.method = HttpMethod::kPatch;
+  req.url = files_url(target_id) + "/permissions/" + url_encode(permission_id) +
+            "?" + kAllDrives;
+  req.add_header("Content-Type", "application/json; charset=UTF-8");
+  attach_resource_keys(req, {item.id, target_id});
+  req.body = std::move(body);
+  HttpResponse resp;
+  int r = execute(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) return error_from_response(req, resp);
+  return 0;
+}
+
+int GoogleDriveApi::modify_labels(const DriveItem &item,
+                                  const std::string &label_id,
+                                  bool remove_label) {
+  if (label_id.empty()) return -EINVAL;
+  register_item_context(item);
+  const std::string &target_id = item.effective_id();
+  HttpRequest req;
+  req.method = HttpMethod::kPost;
+  req.url = files_url(target_id) + "/modifyLabels";
+  req.add_header("Content-Type", "application/json; charset=UTF-8");
+  attach_resource_keys(req, {item.id, target_id});
+  req.body = "{\"labelModifications\":[{\"labelId\":\"" +
+             json_escape(label_id) + "\",\"removeLabel\":" +
+             (remove_label ? "true" : "false") + "}]}";
+  HttpResponse resp;
+  int r = execute(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) return error_from_response(req, resp);
+  return 0;
+}
+
+int GoogleDriveApi::search_items(const std::string &query,
+                                 std::vector<DriveItem> *out) {
+  if (!out) return -EINVAL;
+  out->clear();
+  std::string q =
+      "name contains '" + gdrive_query_escape(query) + "' and trashed = false";
+  HttpRequest req;
+  req.url = files_url() + "?q=" + url_encode(q) + "&fields=" +
+            url_encode(std::string("files(") + fields_ + ")") +
+            "&pageSize=" + std::to_string(default_page_size()) +
+            list_drive_params();
+  req.accept_gzip = true;
+  HttpResponse resp;
+  int r = execute(req, resp);
+  if (r < 0) return r;
+  if (!resp.ok()) return error_from_response(req, resp);
+  auto doc = parse_json(resp.body);
+  if (!doc) return -EPROTO;
+  auto files = doc["files"];
+  for (size_t i = 0; files && i < files.num_children(); i++) {
+    DriveItem it;
+    if (parse_item(files[i], &it)) out->push_back(std::move(it));
+  }
+  return 0;
+}
+
 int GoogleDriveApi::update_metadata(const DriveItem &item,
                                     const DriveMetadataPatch &patch,
                                     DriveItem *out) {
@@ -3780,7 +4037,7 @@ int GoogleDriveApi::update_metadata(const DriveItem &item,
     body += std::string("\"writersCanShare\":") +
             (patch.writers_can_share ? "true" : "false");
   }
-  if (!patch.properties.empty()) {
+  if (!patch.properties.empty() || !patch.delete_properties.empty()) {
     add_comma();
     body += "\"properties\":{";
     bool pf = true;
@@ -3789,9 +4046,14 @@ int GoogleDriveApi::update_metadata(const DriveItem &item,
       pf = false;
       body += "\"" + json_escape(k) + "\":\"" + json_escape(v) + "\"";
     }
+    for (const auto &k : patch.delete_properties) {
+      if (!pf) body += ',';
+      pf = false;
+      body += "\"" + json_escape(k) + "\":null";
+    }
     body += "}";
   }
-  if (!patch.app_properties.empty()) {
+  if (!patch.app_properties.empty() || !patch.delete_app_properties.empty()) {
     add_comma();
     body += "\"appProperties\":{";
     bool pf = true;
@@ -3800,7 +4062,22 @@ int GoogleDriveApi::update_metadata(const DriveItem &item,
       pf = false;
       body += "\"" + json_escape(k) + "\":\"" + json_escape(v) + "\"";
     }
+    for (const auto &k : patch.delete_app_properties) {
+      if (!pf) body += ',';
+      pf = false;
+      body += "\"" + json_escape(k) + "\":null";
+    }
     body += "}";
+  }
+  if (patch.has_content_restriction) {
+    add_comma();
+    body += "\"contentRestrictions\":[{\"readOnly\":";
+    body += patch.content_restriction_read_only ? "true" : "false";
+    if (!patch.content_restriction_reason.empty()) {
+      body += ",\"reason\":\"" + json_escape(patch.content_restriction_reason) +
+              "\"";
+    }
+    body += "}]";
   }
   body += "}";
   if (first) return 0;

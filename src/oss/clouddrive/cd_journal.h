@@ -115,7 +115,8 @@ class UploadJournal {
 
   UploadJournal(std::string dir, Provider provider,
                 uint64_t min_free_bytes = 64ULL * 1024 * 1024,
-                uint64_t max_failed_entries = 100);
+                uint64_t max_failed_entries = 100,
+                bool fast_fingerprint = false);
   ~UploadJournal();
 
   int check_free_space(uint64_t needed_bytes) const;
@@ -308,6 +309,7 @@ class UploadJournal {
   const Provider provider_;
   const uint64_t min_free_bytes_;
   const uint64_t max_failed_entries_;
+  const bool fast_fingerprint_;
   int lock_fd_ = -1;
 
   std::mutex mu_;

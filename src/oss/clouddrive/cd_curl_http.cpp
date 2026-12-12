@@ -870,11 +870,23 @@ class CurlHttpTransport final : public IHttpTransport {
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, &curl_write_cb);
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, job);
 
-    // HTTP/2 over TLS with automatic HTTP/1.1 fallback for cleartext/h1 servers.
-    curl_easy_setopt(easy, CURLOPT_HTTP_VERSION,
-                     enable_http2_ ? CURL_HTTP_VERSION_2TLS
-                                   : CURL_HTTP_VERSION_1_1);
-    if (enable_http2_) {
+    // HTTP/3 (QUIC) when opted-in and supported by libcurl, gracefully falling
+    // back to HTTP/2 over TLS (with automatic HTTP/1.1 fallback).
+    bool negotiated_h3 = false;
+#ifdef CURL_HTTP_VERSION_3
+    if (opts_.enable_http3) {
+      if (curl_easy_setopt(easy, CURLOPT_HTTP_VERSION,
+                           CURL_HTTP_VERSION_3) == CURLE_OK) {
+        negotiated_h3 = true;
+      }
+    }
+#endif
+    if (!negotiated_h3) {
+      curl_easy_setopt(easy, CURLOPT_HTTP_VERSION,
+                       enable_http2_ ? CURL_HTTP_VERSION_2TLS
+                                     : CURL_HTTP_VERSION_1_1);
+    }
+    if (enable_http2_ || negotiated_h3) {
       // Coalesce concurrent small metadata requests onto one HTTP/2 TLS
       // connection while allowing large bulk data streams to open fresh lanes.
       const bool is_metadata_req =

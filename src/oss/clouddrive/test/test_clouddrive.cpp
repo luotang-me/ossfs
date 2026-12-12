@@ -18912,6 +18912,929 @@ TEST(CloudDriveMockServerTest,
   }
 }
 
+TEST(CloudDriveProviderTest,
+     Round2P2GoogleDriveExtendedProtocolAndMvKeepTarget) {
+  // 1. Folder URL parsing + scope shorthands + Google device_code check.
+  {
+    CloudDriveConfig cfg;
+    std::string err;
+    const std::string j = R"({
+      "provider": "gdrive",
+      "client_id": "cid",
+      "client_secret": "csec",
+      "refresh_token": "rt",
+      "root_folder_id": "https://drive.google.com/drive/u/0/folders/fld-url-99?resourcekey=rk-99",
+      "scope": "drive.file drive.labels drive.labels.readonly drive.scripts drive.activity.readonly",
+      "mv_keep_target": true,
+      "v2_download_min_size": 1024
+    })";
+    ASSERT_EQ(parse_cloud_drive_config(j, &cfg, &err), 0) << err;
+    EXPECT_EQ(cfg.root_folder_id, "fld-url-99");
+    EXPECT_EQ(cfg.resource_key, "rk-99");
+    EXPECT_NE(cfg.scope.find("https://www.googleapis.com/auth/drive.labels"),
+              std::string::npos);
+    EXPECT_NE(
+        cfg.scope.find("https://www.googleapis.com/auth/drive.labels.readonly"),
+        std::string::npos);
+    EXPECT_NE(cfg.scope.find("https://www.googleapis.com/auth/drive.scripts"),
+              std::string::npos);
+    EXPECT_NE(cfg.scope.find(
+                  "https://www.googleapis.com/auth/drive.activity.readonly"),
+              std::string::npos);
+    EXPECT_TRUE(cfg.mv_keep_target);
+    EXPECT_EQ(cfg.v2_download_min_size, 1024u);
+
+    // Round-trip serialization preserves new P2 fields.
+    CloudDriveConfig rt;
+    ASSERT_EQ(parse_cloud_drive_config(cfg.to_json(), &rt, &err), 0) << err;
+    EXPECT_TRUE(rt.mv_keep_target);
+    EXPECT_EQ(rt.v2_download_min_size, 1024u);
+
+    AuthorizeOptions aopts;
+    aopts.backend = "gdrive";
+    aopts.client_id = "cid";
+    aopts.client_secret = "csec";
+    aopts.scope = "drive.file";
+    aopts.flow = AuthorizeFlow::kDeviceCode;
+    ResolvedAuthorizeParams rparams;
+    ASSERT_EQ(resolve_authorize_params(aopts, &rparams, &err), 0) << err;
+    EXPECT_EQ(rparams.device_code_url, "https://oauth2.googleapis.com/device/code");
+  }
+
+  // 2. Path-style root_folder_id + properties/appProperties read/delete +
+  //    contentRestrictions + revisions restore/delete/keepForever +
+  //    modifyLabels + permission expiration/pagination/update + v2 download +
+  //    mv_keep_target!
+  {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "gd-tok";
+    cfg.access_token_expiry = time(nullptr) + 3600;
+    cfg.root_folder_id = "/Team/Data";
+    cfg.metadata_permissions = true;
+    cfg.mv_keep_target = true;
+    cfg.v2_download_min_size = 8;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    bool saw_v2_download = false;
+    bool saw_null_prop_delete = false;
+    bool saw_lock_patch = false;
+    bool saw_rev_restore_get = false;
+    bool saw_rev_restore_patch = false;
+    bool saw_rev_delete = false;
+    bool saw_rev_keep = false;
+    bool saw_modify_labels = false;
+    bool saw_perm_exp = false;
+    bool saw_perm_page2 = false;
+    bool saw_perm_patch = false;
+    bool saw_mv_keep_replace = false;
+    bool saw_mv_keep_remove_src = false;
+
+    auto tr = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          resp.status = 200;
+          if (req.url.find("/files/root?") != std::string::npos) {
+            resp.body =
+                R"({"id":"root","name":"My Drive","mimeType":"application/vnd.google-apps.folder"})";
+            return 0;
+          }
+          if (req.url.find("/files?q=") != std::string::npos &&
+              req.url.find("Team") != std::string::npos) {
+            resp.body =
+                R"({"files":[{"id":"d-team","name":"Team","mimeType":"application/vnd.google-apps.folder","parents":["root"]}]})";
+            return 0;
+          }
+          if (req.url.find("/files?q=") != std::string::npos &&
+              req.url.find("Data") != std::string::npos) {
+            resp.body =
+                R"({"files":[{"id":"d-data","name":"Data","mimeType":"application/vnd.google-apps.folder","parents":["d-team"]}]})";
+            return 0;
+          }
+          if (req.url.find("/files?q=") != std::string::npos &&
+              req.url.find("report.txt") != std::string::npos) {
+            resp.body =
+                R"({"files":[{"id":"f-rep","name":"report.txt","mimeType":"text/plain","size":"12","version":"v1","parents":["d-data"],"properties":{"env":"prod"},"appProperties":{"appk":"appv"},"contentRestrictions":[{"readOnly":true,"reason":"legal-hold"}]}]})";
+            return 0;
+          }
+          if (req.url.find("/files?q=") != std::string::npos &&
+              req.url.find("src.tmp") != std::string::npos) {
+            resp.body =
+                R"({"files":[{"id":"f-src","name":"src.tmp","mimeType":"text/plain","size":"5","version":"sv1","parents":["d-data"]}]})";
+            return 0;
+          }
+          if (req.url.find("/files?q=") != std::string::npos &&
+              req.url.find("dst.txt") != std::string::npos) {
+            resp.body =
+                R"({"files":[{"id":"f-dst","name":"dst.txt","mimeType":"text/plain","size":"4","version":"dv1","parents":["d-data"]}]})";
+            return 0;
+          }
+          if (req.url.find("/drive/v2/files/f-rep?alt=media") !=
+              std::string::npos) {
+            saw_v2_download = true;
+            resp.status = 206;
+            resp.body = "0123456789AB";
+            return 0;
+          }
+          if (req.url.find("/files/f-src?alt=media") != std::string::npos) {
+            resp.status = 206;
+            resp.body = "HELLO";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/upload/drive/v3/files/f-dst") !=
+                  std::string::npos) {
+            saw_mv_keep_replace = true;
+            EXPECT_EQ(req.body, "HELLO");
+            resp.body =
+                R"({"id":"f-dst","name":"dst.txt","mimeType":"text/plain","size":"5","version":"dv2","parents":["d-data"]})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/files/f-src?") != std::string::npos &&
+              req.body.find("\"trashed\":true") != std::string::npos) {
+            saw_mv_keep_remove_src = true;
+            resp.body = R"({"id":"f-src","trashed":true})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/files/f-rep?") != std::string::npos) {
+            if (req.body.find("\"env\":null") != std::string::npos) {
+              saw_null_prop_delete = true;
+              resp.body =
+                  R"({"id":"f-rep","name":"report.txt","mimeType":"text/plain","size":"12","version":"v1","parents":["d-data"],"appProperties":{"appk":"appv"}})";
+              return 0;
+            }
+            if (req.body.find("\"contentRestrictions\":[{\"readOnly\":false") !=
+                std::string::npos) {
+              saw_lock_patch = true;
+              resp.body =
+                  R"({"id":"f-rep","name":"report.txt","mimeType":"text/plain","size":"12","version":"v1","parents":["d-data"]})";
+              return 0;
+            }
+          }
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("/files/f-rep/revisions/rev-1?alt=media") !=
+                  std::string::npos) {
+            saw_rev_restore_get = true;
+            resp.body = "OLD_CONTENT";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/upload/drive/v3/files/f-rep") !=
+                  std::string::npos) {
+            saw_rev_restore_patch = true;
+            EXPECT_EQ(req.body, "OLD_CONTENT");
+            resp.body =
+                R"({"id":"f-rep","name":"report.txt","mimeType":"text/plain","size":"11","version":"v2","parents":["d-data"]})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kDelete &&
+              req.url.find("/files/f-rep/revisions/rev-1") !=
+                  std::string::npos) {
+            saw_rev_delete = true;
+            resp.status = 204;
+            return 0;
+          }
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/files/f-rep/revisions/rev-1") !=
+                  std::string::npos) {
+            saw_rev_keep =
+                req.body.find("\"keepForever\":true") != std::string::npos;
+            resp.body = R"({"id":"rev-1","keepForever":true})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPost &&
+              req.url.find("/files/f-rep/modifyLabels") != std::string::npos) {
+            saw_modify_labels =
+                req.body.find("\"labelId\":\"lbl-9\"") != std::string::npos;
+            resp.body = R"({"modifiedLabels":[]})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPost &&
+              req.url.find("/files/f-rep/permissions") != std::string::npos) {
+            saw_perm_exp =
+                req.body.find("\"expirationTime\":\"2030-01-01T00:00:00Z\"") !=
+                std::string::npos;
+            resp.body = R"({"id":"perm-9"})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/files/f-rep/permissions/perm-9") !=
+                  std::string::npos) {
+            saw_perm_patch =
+                req.body.find("\"role\":\"writer\"") != std::string::npos;
+            resp.body = R"({"id":"perm-9","role":"writer"})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("/files/f-rep/permissions") != std::string::npos) {
+            if (req.url.find("pageToken=p2") != std::string::npos) {
+              saw_perm_page2 = true;
+              resp.body =
+                  R"({"permissions":[{"id":"p2","type":"user","role":"writer","emailAddress":"b@x.com"}]})";
+            } else {
+              resp.body =
+                  R"({"nextPageToken":"p2","permissions":[{"id":"p1","type":"user","role":"reader","emailAddress":"a@x.com"}]})";
+            }
+            return 0;
+          }
+          if (req.url.find("/files/f-rep?fields=webViewLink") !=
+              std::string::npos) {
+            resp.body = R"({"webViewLink":"https://drive.google.com/file/d/f-rep/view"})";
+            return 0;
+          }
+          if (req.url.find("/files?q=") != std::string::npos &&
+              req.url.find("contains") != std::string::npos) {
+            resp.body =
+                R"({"files":[{"id":"f-rep","name":"report.txt","mimeType":"text/plain","size":"12"}]})";
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+
+    auto shared = make_cloud_drive_shared(cfg);
+    auto api = new_google_drive_api(cfg, shared->tokens, std::move(tr),
+                                    shared->provider_shared);
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+    ASSERT_EQ(store.check_bucket(), 0);
+    DriveItem root;
+    ASSERT_TRUE(shared->id_cache->get("/", &root));
+    EXPECT_EQ(root.id, "d-data");
+
+    // Properties/appProperties & contentRestrictions read-back via stat/xattr.
+    struct stat st {};
+    ASSERT_EQ(store.stat("/report.txt", &st, nullptr), 0);
+    EXPECT_EQ(st.st_mode & 0777, 0444u);  // contentRestrictions.readOnly -> 0444
+    char xbuf[128] = {};
+    int xn = store.get_xattr("/report.txt", "user.clouddrive.prop.env", xbuf,
+                             sizeof(xbuf));
+    ASSERT_EQ(xn, 4);
+    EXPECT_EQ(std::string(xbuf, 4), "prod");
+    xn = store.get_xattr("/report.txt", "user.clouddrive.app_prop.appk", xbuf,
+                         sizeof(xbuf));
+    ASSERT_EQ(xn, 4);
+    EXPECT_EQ(std::string(xbuf, 4), "appv");
+    xn = store.get_xattr("/report.txt", "user.clouddrive.locked", xbuf,
+                         sizeof(xbuf));
+    ASSERT_EQ(xn, 4);
+    EXPECT_EQ(std::string(xbuf, 4), "true");
+    xn = store.get_xattr("/report.txt",
+                         "user.clouddrive.content_restriction_reason", xbuf,
+                         sizeof(xbuf));
+    ASSERT_GT(xn, 0);
+    EXPECT_EQ(std::string(xbuf, xn), "legal-hold");
+
+    // v2 download for size >= v2_download_min_size (12 >= 8).
+    char dbuf[16] = {};
+    struct iovec diov {
+      dbuf, 12
+    };
+    ASSERT_EQ(store.get_object_range("/report.txt", &diov, 1, 0), 12);
+    EXPECT_TRUE(saw_v2_download);
+
+    // remove_xattr sends JSON null for properties and unlocks contentRestrictions.
+    ASSERT_EQ(store.remove_xattr("/report.txt", "user.clouddrive.prop.env"), 0);
+    EXPECT_TRUE(saw_null_prop_delete);
+    ASSERT_EQ(store.remove_xattr("/report.txt", "user.clouddrive.locked"), 0);
+    EXPECT_TRUE(saw_lock_patch);
+
+    // Revisions restore/delete/keepForever + modifyLabels + permissions.
+    ASSERT_EQ(store.restore_version("/report.txt", "rev-1"), 0);
+    EXPECT_TRUE(saw_rev_restore_get);
+    EXPECT_TRUE(saw_rev_restore_patch);
+    ASSERT_EQ(store.delete_version("/report.txt", "rev-1"), 0);
+    EXPECT_TRUE(saw_rev_delete);
+    ASSERT_EQ(store.update_version_keep_forever("/report.txt", "rev-1", true),
+              0);
+    EXPECT_TRUE(saw_rev_keep);
+    ASSERT_EQ(store.modify_labels("/report.txt", "lbl-9", false), 0);
+    EXPECT_TRUE(saw_modify_labels);
+
+    ShareLinkOptions sopts;
+    sopts.scope = "anyone";
+    sopts.role = "reader";
+    sopts.expiration_iso = "2030-01-01T00:00:00Z";
+    std::string link_url, perm_id;
+    ASSERT_EQ(store.create_public_link("/report.txt", sopts, &link_url, &perm_id),
+              0);
+    EXPECT_TRUE(saw_perm_exp);
+    EXPECT_EQ(perm_id, "perm-9");
+    ASSERT_EQ(store.update_permission("/report.txt", "perm-9", "writer"), 0);
+    EXPECT_TRUE(saw_perm_patch);
+
+    std::string perms;
+    DriveItem rep_item;
+    ASSERT_TRUE(shared->id_cache->get("/report.txt", &rep_item) ||
+                store.stat("/report.txt", &st, nullptr) == 0);
+    ASSERT_TRUE(shared->id_cache->get("/report.txt", &rep_item));
+    ASSERT_EQ(store.api()->get_item_permissions(rep_item, &perms), 0);
+    EXPECT_TRUE(saw_perm_page2);
+    EXPECT_NE(perms.find("a@x.com"), std::string::npos);
+    EXPECT_NE(perms.find("b@x.com"), std::string::npos);
+
+    std::vector<DriveItem> sres;
+    ASSERT_EQ(store.search_items("report", &sres), 0);
+    ASSERT_EQ(sres.size(), 1u);
+
+    // mv_keep_target preserves f-dst ID via upload_replace + removes f-src.
+    ASSERT_EQ(store.rename_object("/src.tmp", "/dst.txt", false, true), 0);
+    EXPECT_TRUE(saw_mv_keep_replace);
+    EXPECT_TRUE(saw_mv_keep_remove_src);
+    DriveItem dst_after;
+    ASSERT_TRUE(shared->id_cache->get("/dst.txt", &dst_after));
+    EXPECT_EQ(dst_after.id, "f-dst");
+    EXPECT_EQ(dst_after.size, 5u);
+  }
+}
+
+TEST(CloudDriveProviderTest, Round2P2OneDriveAndBaiduExtendedProtocols) {
+  // 1. OneDrive: special_folder, update_metadata (description + listItem/fields),
+  //    untrash_item, checkout/checkin + admin commands, metadata_permissions
+  //    delta Prefer headers, upload_conflict_behavior="rename", search/thumbs/pdf.
+  {
+    TempDirGuard tmp("cd_r2_p2_od");
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kOneDrive;
+    cfg.client_id = "cid";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "od-tok";
+    cfg.access_token_expiry = time(nullptr) + 3600;
+    cfg.drive_id = "drv-sp";
+    cfg.drive_type = "business";
+    cfg.special_folder = "approot";
+    cfg.metadata_permissions = true;
+    cfg.upload_conflict_behavior = "rename";
+    cfg.upload_cutoff = 1;  // Force createUploadSession
+    cfg.admin_socket_path = tmp.path() + "/od_admin.sock";
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    bool saw_special_approot = false;
+    bool saw_desc_patch = false;
+    bool saw_sp_fields_patch = false;
+    bool saw_restore = false;
+    bool saw_checkout = false;
+    bool saw_checkin = false;
+    bool saw_perm_delta_prefer = false;
+    bool saw_conflict_rename = false;
+    bool saw_pdf_no_auth_cdn = false;
+
+    auto shared = make_cloud_drive_shared(cfg);
+    auto make_store = [&]() {
+      auto tr = std::make_unique<FakeHttpTransport>(
+          [&](const FakeHttpTransport::RecordedRequest &req,
+              HttpResponse &resp) -> int {
+            resp.status = 200;
+            if (req.url.find("/drives/drv-sp/special/approot") !=
+                std::string::npos) {
+              saw_special_approot = true;
+              resp.body = R"({"id":"app-root","name":"AppRoot","folder":{}})";
+              return 0;
+            }
+            if (req.url.find("/items/app-root:/doc.docx:") !=
+                std::string::npos) {
+              resp.body =
+                  R"({"id":"f-doc","name":"doc.docx","size":10,"file":{},"eTag":"e1","cTag":"c1","description":"init","parentReference":{"id":"app-root"}})";
+              return 0;
+            }
+            if (req.method == HttpMethod::kPatch &&
+                req.url.find("/items/f-doc/listItem/fields") !=
+                    std::string::npos) {
+              saw_sp_fields_patch =
+                  req.body.find("\"Dept\":\"Eng\"") != std::string::npos &&
+                  req.body.find("\"OldCol\":null") != std::string::npos;
+              resp.body = R"({"Dept":"Eng"})";
+              return 0;
+            }
+            if (req.method == HttpMethod::kPatch &&
+                req.url.find("/items/f-doc?") != std::string::npos) {
+              saw_desc_patch =
+                  req.body.find("\"description\":\"updated\"") !=
+                  std::string::npos;
+              resp.body =
+                  R"({"id":"f-doc","name":"doc.docx","size":10,"file":{},"eTag":"e2","cTag":"c1","description":"updated","parentReference":{"id":"app-root"}})";
+              return 0;
+            }
+            if (req.method == HttpMethod::kPost &&
+                req.url.find("/items/del-7/restore") != std::string::npos) {
+              saw_restore = true;
+              resp.body = R"({"id":"del-7","name":"back.txt","size":1,"file":{}})";
+              return 0;
+            }
+            if (req.method == HttpMethod::kPost &&
+                req.url.find("/items/f-doc/checkout") != std::string::npos) {
+              saw_checkout = true;
+              resp.status = 204;
+              return 0;
+            }
+            if (req.method == HttpMethod::kPost &&
+                req.url.find("/items/f-doc/checkin") != std::string::npos) {
+              saw_checkin =
+                  req.body.find("\"comment\":\"done\"") != std::string::npos;
+              resp.status = 204;
+              return 0;
+            }
+            if (req.url.find("/root/delta") != std::string::npos) {
+              for (const auto &h : req.headers) {
+                if (ascii_equals_ignore_case(h.name, "Prefer") &&
+                    h.value.find("hierarchicalsharing") != std::string::npos &&
+                    h.value.find("deltashowsharingchanges") !=
+                        std::string::npos &&
+                    h.value.find("deltatraversepermissiongaps") !=
+                        std::string::npos) {
+                  saw_perm_delta_prefer = true;
+                }
+              }
+              resp.body =
+                  R"({"@odata.deltaLink":"https://graph.microsoft.com/v1.0/drives/drv-sp/root/delta?token=t2","value":[]})";
+              return 0;
+            }
+            if (req.method == HttpMethod::kPost &&
+                req.url.find("createUploadSession") != std::string::npos) {
+              saw_conflict_rename =
+                  req.body.find("\"@microsoft.graph.conflictBehavior\":\"rename\"") !=
+                  std::string::npos;
+              resp.body =
+                  R"({"uploadUrl":"https://upload.example.test/sess1"})";
+              return 0;
+            }
+            if (req.method == HttpMethod::kPut &&
+                req.url.find("upload.example.test/sess1") !=
+                    std::string::npos) {
+              resp.status = 201;
+              resp.body =
+                  R"({"id":"f-new","name":"new.bin","size":4,"file":{},"cTag":"cn1"})";
+              return 0;
+            }
+            if (req.url.find("/root/search(") != std::string::npos) {
+              resp.body =
+                  R"({"value":[{"id":"f-doc","name":"doc.docx","size":10,"file":{}}]})";
+              return 0;
+            }
+            if (req.url.find("/items/f-doc/thumbnails") != std::string::npos) {
+              resp.body = R"({"value":[{"id":"0","small":{"url":"https://t/1"}}]})";
+              return 0;
+            }
+            if (req.url.find("/items/f-doc/content?format=pdf") !=
+                std::string::npos) {
+              resp.status = 302;
+              resp.headers.push_back({"Location", "https://cdn.ext.test/f.pdf"});
+              return 0;
+            }
+            if (req.url == "https://cdn.ext.test/f.pdf") {
+              bool has_auth = false;
+              for (const auto &h : req.headers) {
+                if (ascii_equals_ignore_case(h.name, "Authorization")) {
+                  has_auth = true;
+                }
+              }
+              saw_pdf_no_auth_cdn = !has_auth;
+              resp.body = "%PDF-1.7";
+              return 0;
+            }
+            resp.status = 404;
+            return 0;
+          });
+      auto api = new_onedrive_api(cfg, shared->tokens, std::move(tr),
+                                  shared->download_urls, shared->provider_shared);
+      return std::make_unique<CloudDriveStore>(shared, std::move(api),
+                                               ObjStoreOptions{});
+    };
+    {
+      std::lock_guard<std::mutex> lk(shared->admin_rpc_mu);
+      shared->admin_store_factory = make_store;
+    }
+
+    auto store = make_store();
+    ASSERT_EQ(store->check_bucket(), 0);
+    EXPECT_TRUE(saw_special_approot);
+
+    struct stat st {};
+    ASSERT_EQ(store->stat("/doc.docx", &st, nullptr), 0);
+    ASSERT_EQ(store->set_xattr("/doc.docx", "user.clouddrive.description",
+                               "updated", 7, 0),
+              0);
+    EXPECT_TRUE(saw_desc_patch);
+
+    DriveItem doc_item;
+    ASSERT_TRUE(shared->id_cache->get("/doc.docx", &doc_item));
+    DriveMetadataPatch sp_patch;
+    sp_patch.properties["Dept"] = "Eng";
+    sp_patch.delete_properties.push_back("OldCol");
+    ASSERT_EQ(store->api()->update_metadata(doc_item, sp_patch), 0);
+    EXPECT_TRUE(saw_sp_fields_patch);
+
+    DriveItem untrashed;
+    ASSERT_EQ(store->untrash_item("del-7", &untrashed), 0);
+    EXPECT_TRUE(saw_restore);
+    EXPECT_EQ(untrashed.name, "back.txt");
+
+    // Admin commands cd-checkout & cd-checkin.
+    std::string aresp;
+    ASSERT_EQ(send_admin_command(cfg.admin_socket_path, "cd-checkout /doc.docx",
+                                 &aresp),
+              0);
+    EXPECT_NE(aresp.find("OK checked out"), std::string::npos);
+    EXPECT_TRUE(saw_checkout);
+    ASSERT_EQ(send_admin_command(cfg.admin_socket_path,
+                                 "cd-checkin /doc.docx done", &aresp),
+              0);
+    EXPECT_NE(aresp.find("OK checked in"), std::string::npos);
+    EXPECT_TRUE(saw_checkin);
+
+    // Delta Prefer headers for metadata_permissions.
+    std::string dtok;
+    ASSERT_EQ(store->api()->init_change_token(&dtok), 0);
+    EXPECT_TRUE(saw_perm_delta_prefer);
+
+    // upload_conflict_behavior = "rename"
+    char payload[4] = {'T', 'E', 'S', 'T'};
+    struct iovec uiov {
+      payload, 4
+    };
+    IovecUploadSource usrc(&uiov, 1);
+    DriveItem up_out;
+    ASSERT_EQ(store->api()->upload_new("app-root", "new.bin", &usrc, &up_out),
+              0);
+    EXPECT_TRUE(saw_conflict_rename);
+
+    // search_items, get_thumbnails, export_pdf.
+    std::vector<DriveItem> found;
+    ASSERT_EQ(store->search_items("doc", &found), 0);
+    ASSERT_EQ(found.size(), 1u);
+    std::string thumbs, pdf;
+    ASSERT_EQ(store->api()->get_thumbnails(doc_item, &thumbs), 0);
+    EXPECT_NE(thumbs.find("https://t/1"), std::string::npos);
+    ASSERT_EQ(store->api()->export_pdf(doc_item, &pdf), 0);
+    EXPECT_TRUE(saw_pdf_no_auth_cdn);
+    EXPECT_EQ(pdf, "%PDF-1.7");
+  }
+
+  // 2. Baidu: Cookie-only auth (BDUSS+STOKEN), recycle bin (list/restore/clear),
+  //    share links (set/cancel/transfer), rapid_upload, cloud_dl, streaming,
+  //    categorylist, create_folder_batch!
+  {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kBaidu;
+    cfg.cookie_bduss = "bduss-secret";
+    cfg.cookie_stoken = "stoken-secret";
+    cfg.root_folder_id = "/apps/test";
+    cfg.trashed_only = true;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    bool saw_cookie_hdr = false;
+    bool saw_recycle_list = false;
+    bool saw_recycle_restore = false;
+    bool saw_recycle_clear = false;
+    bool saw_share_set = false;
+    bool saw_share_cancel = false;
+    bool saw_share_transfer = false;
+    bool saw_rapid_upload = false;
+    bool saw_cloud_dl = false;
+    bool saw_streaming = false;
+    bool saw_category = false;
+    int mkdir_count = 0;
+
+    auto tr = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          resp.status = 200;
+          for (const auto &h : req.headers) {
+            if (ascii_equals_ignore_case(h.name, "Cookie") &&
+                h.value.find("BDUSS=bduss-secret") != std::string::npos &&
+                h.value.find("STOKEN=stoken-secret") != std::string::npos) {
+              saw_cookie_hdr = true;
+            }
+          }
+          // Cookie-only mode must NOT append access_token.
+          EXPECT_EQ(req.url.find("access_token="), std::string::npos);
+
+          if (req.url.find("/api/recycle/list") != std::string::npos) {
+            saw_recycle_list = true;
+            resp.body =
+                R"({"errno":0,"list":[{"fs_id":1001,"path":"/apps/test/old.bin","server_filename":"old.bin","isdir":0,"size":42}]})";
+            return 0;
+          }
+          if (req.url.find("/api/recycle/restore") != std::string::npos) {
+            saw_recycle_restore = true;
+            resp.body = R"({"errno":0})";
+            return 0;
+          }
+          if (req.url.find("/api/recycle/clear") != std::string::npos) {
+            saw_recycle_clear = true;
+            resp.body = R"({"errno":0})";
+            return 0;
+          }
+          if (req.url.find("/share/set") != std::string::npos) {
+            saw_share_set =
+                req.body.find("pwd=abcd") != std::string::npos;
+            resp.body =
+                R"({"errno":0,"shareid":8899,"link":"https://pan.baidu.com/s/1xyz"})";
+            return 0;
+          }
+          if (req.url.find("/share/cancel") != std::string::npos) {
+            saw_share_cancel =
+                req.body.find("8899") != std::string::npos;
+            resp.body = R"({"errno":0})";
+            return 0;
+          }
+          if (req.url.find("/share/transfer") != std::string::npos) {
+            for (const auto &h : req.headers) {
+              if (ascii_equals_ignore_case(h.name, "Cookie") &&
+                  h.value.find("BDCLND=rsk1") != std::string::npos) {
+                saw_share_transfer = true;
+              }
+            }
+            resp.body = R"({"errno":0})";
+            return 0;
+          }
+          if (req.url.find("method=rapidupload") != std::string::npos) {
+            saw_rapid_upload =
+                req.body.find("content-md5=0123456789abcdef0123456789abcdef") !=
+                std::string::npos;
+            resp.body =
+                R"({"errno":0,"fs_id":2002,"path":"/apps/test/fast.iso","size":999,"md5":"0123456789abcdef0123456789abcdef"})";
+            return 0;
+          }
+          if (req.url.find("/services/cloud_dl?method=add_task") !=
+              std::string::npos) {
+            saw_cloud_dl = true;
+            resp.body = R"({"errno":0,"task_id":777})";
+            return 0;
+          }
+          if (req.url.find("method=streaming") != std::string::npos) {
+            saw_streaming = true;
+            resp.body = "#EXTM3U\n#EXT-X-VERSION:3\n";
+            return 0;
+          }
+          if (req.url.find("method=categorylist") != std::string::npos) {
+            saw_category = true;
+            resp.body =
+                R"({"errno":0,"info":[{"fs_id":3003,"path":"/apps/test/a.mp4","server_filename":"a.mp4","isdir":0,"size":100}]})";
+            return 0;
+          }
+          if (req.url.find("method=create") != std::string::npos) {
+            mkdir_count++;
+            resp.body = R"({"errno":0,"fs_id":4000,"path":"/apps/test/d"})";
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+
+    auto shared = make_cloud_drive_shared(cfg);
+    auto api = new_baidu_drive_api(cfg, shared->tokens, std::move(tr),
+                                   shared->download_urls,
+                                   shared->provider_shared);
+    DriveItem root;
+    ASSERT_EQ(api->get_root(&root), 0);
+    EXPECT_TRUE(root.read_only);
+
+    std::vector<DriveItem> trashed;
+    std::string ptok;
+    ASSERT_EQ(api->list_children("/", &trashed, &ptok, 50), 0);
+    EXPECT_TRUE(saw_cookie_hdr);
+    EXPECT_TRUE(saw_recycle_list);
+    ASSERT_EQ(trashed.size(), 1u);
+    EXPECT_TRUE(trashed[0].read_only);
+
+    ASSERT_EQ(api->untrash_item("1001"), 0);
+    EXPECT_TRUE(saw_recycle_restore);
+    ASSERT_EQ(api->empty_trash(), 0);
+    EXPECT_TRUE(saw_recycle_clear);
+
+    ShareLinkOptions sopts;
+    sopts.password = "abcd";
+    std::string url, sid;
+    ASSERT_EQ(api->create_public_link(trashed[0], sopts, &url, &sid), 0);
+    EXPECT_TRUE(saw_share_set);
+    EXPECT_EQ(url, "https://pan.baidu.com/s/1xyz");
+    EXPECT_EQ(sid, "8899");
+    ASSERT_EQ(api->revoke_permission(trashed[0], sid), 0);
+    EXPECT_TRUE(saw_share_cancel);
+    ASSERT_EQ(api->transfer_share("8899", "12345", "rsk1", {1001}, "/apps/test"),
+              0);
+    EXPECT_TRUE(saw_share_transfer);
+
+    DriveItem rapid_out;
+    ASSERT_EQ(api->rapid_upload("/apps/test", "fast.iso",
+                                "0123456789abcdef0123456789abcdef",
+                                "fedcba9876543210fedcba9876543210", 999,
+                                &rapid_out),
+              0);
+    EXPECT_TRUE(saw_rapid_upload);
+    EXPECT_EQ(rapid_out.fs_id, 2002u);
+
+    std::string cdl_res;
+    ASSERT_EQ(api->cloud_dl_action("add_task", "magnet:?xt=urn:btih:123",
+                                   "/apps/test", &cdl_res),
+              0);
+    EXPECT_TRUE(saw_cloud_dl);
+    EXPECT_NE(cdl_res.find("777"), std::string::npos);
+
+    std::string m3u8;
+    ASSERT_EQ(api->get_streaming_url(trashed[0], "M3U8_AUTO_720", &m3u8), 0);
+    EXPECT_TRUE(saw_streaming);
+    EXPECT_NE(m3u8.find("#EXTM3U"), std::string::npos);
+
+    std::vector<DriveItem> cat_items;
+    ASSERT_EQ(api->list_by_category(1, &cat_items, 20), 0);
+    EXPECT_TRUE(saw_category);
+    ASSERT_EQ(cat_items.size(), 1u);
+
+    std::vector<DriveItem> mk_out;
+    ASSERT_EQ(api->create_folder_batch("/apps/test", {"d1", "d2", "d3"}, &mk_out),
+              0);
+    EXPECT_EQ(mkdir_count, 3);
+    EXPECT_EQ(mk_out.size(), 3u);
+  }
+}
+
+TEST(CloudDriveStoreTest,
+     Round2P2CryptLayerSpliceReadFdVfsUsedIsSizeFastFingerprintAndHttp3) {
+  // 1. CloudDriveCrypt filename SIV & seekable AES-256-CTR + end-to-end
+  //    CryptCloudDriveApi roundtrip!
+  {
+    auto crypt = std::make_shared<CloudDriveCrypt>(
+        "super-secret-passphrase", "custom-salt", "standard");
+    ASSERT_TRUE(crypt->valid());
+
+    std::string enc1, enc2, dec;
+    ASSERT_TRUE(crypt->encrypt_filename("财务报表 2026.xlsx", &enc1));
+    ASSERT_TRUE(crypt->encrypt_filename("财务报表 2026.xlsx", &enc2));
+    EXPECT_EQ(enc1, enc2);  // Deterministic SIV
+    EXPECT_EQ(enc1.rfind("enc.", 0), 0u);
+    ASSERT_TRUE(crypt->decrypt_filename(enc1, &dec));
+    EXPECT_EQ(dec, "财务报表 2026.xlsx");
+    // Tampered ciphertext rejected cleanly.
+    std::string tampered = enc1;
+    tampered.back() = (tampered.back() == 'A') ? 'B' : 'A';
+    EXPECT_FALSE(crypt->decrypt_filename(tampered, &dec));
+
+    // In-memory mock provider verifying remote never sees plaintext name or bytes.
+    std::string stored_remote_name;
+    std::string stored_remote_bytes;
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "gd-tok";
+    cfg.access_token_expiry = time(nullptr) + 3600;
+    cfg.crypt_password = "super-secret-passphrase";
+    cfg.crypt_salt = "custom-salt";
+    cfg.crypt_filename_encryption = "standard";
+    cfg.enable_http3 = true;
+    cfg.vfs_used_is_size = true;
+    cfg.fast_fingerprint = true;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+    EXPECT_EQ(cfg.http_transport, "curl");
+
+    auto tr = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          resp.status = 200;
+          if (req.url.find("/files/root?") != std::string::npos) {
+            resp.body =
+                R"({"id":"root","name":"root","mimeType":"application/vnd.google-apps.folder"})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPost &&
+              req.url.find("/upload/drive/v3/files") != std::string::npos) {
+            // Extract encrypted name from multipart JSON metadata & payload.
+            size_t npos = req.body.find("\"name\":\"");
+            if (npos != std::string::npos) {
+              size_t end = req.body.find('"', npos + 8);
+              stored_remote_name = req.body.substr(npos + 8, end - (npos + 8));
+            }
+            size_t bpos = req.body.find("OSSCDENC");
+            if (bpos != std::string::npos) {
+              size_t bend = req.body.find("\r\n--", bpos);
+              stored_remote_bytes = req.body.substr(bpos, bend - bpos);
+            }
+            resp.body = "{\"id\":\"f-enc\",\"name\":\"" + stored_remote_name +
+                        "\",\"mimeType\":\"application/octet-stream\",\"size\":\"" +
+                        std::to_string(stored_remote_bytes.size()) +
+                        "\",\"version\":\"ev1\",\"parents\":[\"root\"]}";
+            return 0;
+          }
+          if (req.url.find("/files?q=") != std::string::npos) {
+            if (!stored_remote_name.empty()) {
+              resp.body = "{\"files\":[{\"id\":\"f-enc\",\"name\":\"" +
+                          stored_remote_name +
+                          "\",\"mimeType\":\"application/octet-stream\",\"size\":\"" +
+                          std::to_string(stored_remote_bytes.size()) +
+                          "\",\"version\":\"ev1\",\"parents\":[\"root\"]}]}";
+            } else {
+              resp.body = R"({"files":[]})";
+            }
+            return 0;
+          }
+          if (req.url.find("/files/f-enc?alt=media") != std::string::npos) {
+            uint64_t rstart = 0, rend = stored_remote_bytes.size() - 1;
+            for (const auto &h : req.headers) {
+              if (ascii_equals_ignore_case(h.name, "Range")) {
+                sscanf(h.value.c_str(), "bytes=%lu-%lu", &rstart, &rend);
+              }
+            }
+            rend = std::min<uint64_t>(rend, stored_remote_bytes.size() - 1);
+            resp.status = 206;
+            resp.body = stored_remote_bytes.substr(rstart, rend - rstart + 1);
+            return 0;
+          }
+          if (req.url.find("/about?") != std::string::npos) {
+            resp.status = 500;
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+
+    TempDirGuard tmp("cd_r2_p2_crypt");
+    cfg.read_cache = true;
+    cfg.read_cache_dir = tmp.path() + "/rc";
+    cfg.journal_dir = tmp.path() + "/journal";
+    auto shared = make_cloud_drive_shared(cfg);
+    ASSERT_NE(shared->crypt, nullptr);
+    auto raw_api = new_google_drive_api(cfg, shared->tokens, std::move(tr),
+                                        shared->provider_shared);
+    auto crypt_api =
+        new_crypt_cloud_drive_api(std::move(raw_api), shared->crypt);
+    CloudDriveStore store(shared, std::move(crypt_api), ObjStoreOptions{});
+    ASSERT_EQ(store.check_bucket(), 0);
+
+    // Upload 8192-byte structured plaintext; verify cloud sees encrypted name &
+    // 8192 + 24 bytes ciphertext that does not contain plaintext.
+    std::string plain(8192, '\0');
+    for (size_t i = 0; i < plain.size(); i++) {
+      plain[i] = static_cast<char>('A' + (i % 26));
+    }
+    struct iovec piov {
+      plain.data(), plain.size()
+    };
+    ASSERT_EQ(store.put_object("/secret.dat", &piov, 1), 8192);
+    EXPECT_EQ(stored_remote_name.rfind("enc.", 0), 0u);
+    EXPECT_EQ(stored_remote_bytes.size(), 8192u + CloudDriveCrypt::kHeaderSize);
+    EXPECT_EQ(stored_remote_bytes.find("ABCDEFGHIJKLMNOP"), std::string::npos);
+
+    // Read offset=0 (populates SparseReadCache & caches IV), then arbitrary
+    // unaligned mid-file read (offset=4099, len=100).
+    std::string out_full(8192, '\0');
+    struct iovec riov {
+      out_full.data(), out_full.size()
+    };
+    ASSERT_EQ(store.get_object_range("/secret.dat", &riov, 1, 0), 8192);
+    EXPECT_EQ(out_full, plain);
+
+    // Zero-copy FUSE splice FD handoff via try_get_cached_read_fd!
+    int splice_fd = -1;
+    off_t splice_off = 0;
+    ssize_t slen =
+        store.try_get_cached_read_fd("/secret.dat", 4099, 100, &splice_fd,
+                                     &splice_off);
+    ASSERT_EQ(slen, 100);
+    ASSERT_GE(splice_fd, 0);
+    EXPECT_EQ(splice_off, 4099);
+    // Even if cache is cleared while splice FD is held open, duplicated FD stays
+    // valid and readable!
+    shared->read_cache->clear();
+    std::string slice(100, '\0');
+    ASSERT_EQ(::pread(splice_fd, slice.data(), 100, splice_off), 100);
+    ::close(splice_fd);
+    EXPECT_EQ(slice, plain.substr(4099, 100));
+
+    // Direct random-access encrypted read (cache cleared -> fetches [24+4099..]).
+    std::string mid(100, '\0');
+    struct iovec miov {
+      mid.data(), mid.size()
+    };
+    ASSERT_EQ(store.get_object_range("/secret.dat", &miov, 1, 4099), 100);
+    EXPECT_EQ(mid, plain.substr(4099, 100));
+
+    // vfs_used_is_size statfs reports cached file bytes when quota RPC fails.
+    struct statvfs sv {};
+    ASSERT_EQ(store.statfs(&sv), 0);
+    EXPECT_GE((sv.f_blocks - sv.f_bfree) * sv.f_frsize, 8192u);
+
+    // fast_fingerprint in UploadJournal skips full SHA-256 and records "fast:<size>".
+    UploadJournalEntry je;
+    IovecUploadSource jsrc(&piov, 1);
+    ASSERT_EQ(shared->journal->enqueue_async_upload("/fast.dat", "", "root",
+                                                    "fast.dat", "", &jsrc, &je),
+              0);
+    EXPECT_EQ(je.content_sha256, "fast:8192");
+    shared->journal->complete(je.entry_id);
+  }
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

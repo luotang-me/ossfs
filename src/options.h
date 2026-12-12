@@ -129,6 +129,7 @@ DECLARE_bool(enable_xattr);
 DECLARE_bool(hdfs_set_owner_on_create);
 DECLARE_bool(direct_io);
 DECLARE_bool(writeback_cache);
+DECLARE_string(umask);
 
 // ==================== Oss Bucket Options ====================
 DECLARE_string(oss_endpoint);
@@ -155,6 +156,7 @@ DECLARE_int64(fuse_attr_timeout);
 DECLARE_int64(fuse_entry_timeout);
 DECLARE_int64(kernel_readdir_cache_timeout);
 DECLARE_bool(close_to_open);
+DECLARE_uint64(open_cache_sec);
 DECLARE_uint64(inode_cache_eviction_threshold);
 DECLARE_uint64(inode_cache_eviction_interval_ms);
 DECLARE_uint64(max_inode_cache_count);

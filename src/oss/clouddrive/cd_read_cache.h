@@ -93,6 +93,14 @@ class SparseReadCache {
                      off_t fd_offset, uint64_t obj_offset, size_t count,
                      bool count_hit = true);
 
+  // Zero-copy FUSE splice helper: if [offset, offset + clamped_len) is fully
+  // populated on disk, duplicates the backing .sparse fd (with O_CLOEXEC),
+  // sets *fd_out and *fd_off_out, and returns clamped_len. Caller owns
+  // *fd_out and must ::close() it. Returns -ENOENT on miss.
+  ssize_t open_cached_range_fd(const std::string &key, uint64_t file_size,
+                               uint64_t offset, size_t count, int *fd_out,
+                               off_t *fd_off_out, bool count_hit = true);
+
   // Persists one or more block-aligned blocks into <key>.sparse and updates the
   // atomic .meta bitmap. Enforces max_bytes_ via LRU eviction.
   int write_aligned_blocks(const std::string &key, const std::string &item_id,

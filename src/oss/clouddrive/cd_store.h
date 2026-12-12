@@ -25,6 +25,7 @@
 
 #include "cd_admin.h"
 #include "cd_api.h"
+#include "cd_crypt.h"
 #include "cd_id_cache.h"
 #include "cd_journal.h"
 #include "cd_oauth.h"
@@ -50,6 +51,7 @@ struct CloudDriveShared {
   std::shared_ptr<SharedEndpointResolver> shared_resolver;
   std::shared_ptr<SparseReadCache> read_cache;
   std::shared_ptr<CloudProviderShared> provider_shared;
+  std::shared_ptr<CloudDriveCrypt> crypt;
   std::atomic<bool> fast_list_running{false};
   std::atomic<bool> offline_mode{false};
   std::atomic<bool> force_poll_requested{false};
@@ -324,6 +326,24 @@ class CloudDriveStore : public IObjStore {
   int list_versions(std::string_view path,
                     std::vector<DriveFileVersion> *out);
   int restore_version(std::string_view path, const std::string &version_id);
+  int delete_version(std::string_view path, const std::string &version_id);
+  int update_version_keep_forever(std::string_view path,
+                                  const std::string &version_id,
+                                  bool keep_forever);
+  int update_permission(std::string_view path, const std::string &permission_id,
+                        const std::string &role,
+                        const std::string &expiration_iso = {});
+  int modify_labels(std::string_view path, const std::string &label_id,
+                    bool remove_label = false);
+  int checkout_item(std::string_view path);
+  int checkin_item(std::string_view path, const std::string &comment = {});
+  int search_items(const std::string &query, std::vector<DriveItem> *out);
+  int rapid_upload(std::string_view path, const std::string &content_md5,
+                   const std::string &slice_md5, uint64_t size,
+                   DriveItem *out = nullptr);
+  int cloud_dl_action(const std::string &method,
+                      const std::string &source_or_task_id,
+                      const std::string &save_path, std::string *result_out);
 
   // Remote trash management (e.g. Google Drive emptyTrash / untrash).
   int empty_trash();
@@ -396,6 +416,9 @@ class CloudDriveStore : public IObjStore {
   bool drain_pending_invalidations(std::vector<std::string> *paths) override;
   int refresh_dir_recursive(std::string_view path,
                             size_t max_dirs = 256) override;
+  ssize_t try_get_cached_read_fd(std::string_view path, off_t offset,
+                                 size_t size, int *fd_out,
+                                 off_t *fd_off_out) override;
 
  private:
   std::string canonicalize_path(std::string_view path,

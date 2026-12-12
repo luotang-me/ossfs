@@ -612,6 +612,20 @@ static int init_fs_options(OssFileSystem::OssFsOptions *fs_options) {
     return -EINVAL;
   }
 
+  fs_options->open_cache_sec = FLAGS_open_cache_sec;
+  if (!FLAGS_umask.empty()) {
+    char *endp = nullptr;
+    unsigned long mask = std::strtoul(FLAGS_umask.c_str(), &endp, 8);
+    if (endp && *endp == '\0' && mask <= 0777) {
+      fs_options->has_umask = true;
+      fs_options->umask = static_cast<mode_t>(mask);
+    } else {
+      LOG_ERROR("Invalid --umask value: ` (expected octal 0000..0777)",
+                FLAGS_umask);
+      return -EINVAL;
+    }
+  }
+
   fs_options->enable_admin_server = FLAGS_enable_admin_server;
   return 0;
 }

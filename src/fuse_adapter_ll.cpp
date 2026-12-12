@@ -164,6 +164,12 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
     conn->want |= FUSE_CAP_PARALLEL_DIROPS;
   }
 
+#ifdef FUSE_CAP_SPLICE_READ
+  if (conn->capable & FUSE_CAP_SPLICE_READ) {
+    conn->want |= FUSE_CAP_SPLICE_READ;
+  }
+#endif
+
 #ifdef FUSE_CAP_CACHE_SYMLINKS
   if (conn->capable & FUSE_CAP_CACHE_SYMLINKS) {
     conn->want |= FUSE_CAP_CACHE_SYMLINKS;
@@ -491,6 +497,22 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
 static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
                         struct fuse_file_info *fi) {
   auto time_before_req = std::chrono::steady_clock::now();
+  int backing_fd = -1;
+  off_t backing_off = 0;
+  ssize_t splice_len = fuse_ll_fs->try_get_read_cache_fd(
+      ino, (void *)fi->fh, size, off, &backing_fd, &backing_off);
+  if (splice_len >= 0 && backing_fd >= 0) {
+    struct fuse_bufvec bufv = FUSE_BUFVEC_INIT(static_cast<size_t>(splice_len));
+    bufv.buf[0].flags =
+        static_cast<enum fuse_buf_flags>(FUSE_BUF_IS_FD | FUSE_BUF_FD_SEEK);
+    bufv.buf[0].fd = backing_fd;
+    bufv.buf[0].pos = backing_off;
+    fuse_reply_data(req, &bufv, FUSE_BUF_SPLICE_MOVE);
+    ::close(backing_fd);
+    REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics, time_before_req,
+                                 splice_len);
+    return;
+  }
   auto read_cb = [&req](void *buf, size_t read) {
     struct fuse_bufvec bufv = FUSE_BUFVEC_INIT(read);
     bufv.buf[0].mem = buf;

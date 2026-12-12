@@ -174,6 +174,10 @@ DEFINE_OPTION(writeback_cache, bool, false,
               "Enable FUSE kernel writeback cache (FUSE_CAP_WRITEBACK_CACHE) "
               "to coalesce small sequential/random writes in kernel page cache",
               kFileSystemOptions, false, true, kModeAll);
+DEFINE_OPTION(umask, string, "",
+              "Optional octal file creation mask (e.g. 0022) applied on "
+              "create/mkdir; empty disables explicit masking",
+              kFileSystemOptions, false, false, kModeAll);
 
 static bool validate_seq_read_detect_count(const char *flagname,
                                            int32_t value) {
@@ -288,6 +292,11 @@ DEFINE_OPTION(kernel_readdir_cache_timeout, int64, 0,
               kCachingOptions, false, false, kModeAll);
 
 DEFINE_OPTION(close_to_open, bool, false, "Enable close-to-open consistency",
+              kCachingOptions, false, false, kModeAll);
+DEFINE_OPTION(open_cache_sec, uint64, 0,
+              "Short-TTL open cache in seconds (JuiceFS --open-cache style): "
+              "skips redundant remote stat in open() when attr_time is fresher "
+              "than open_cache_sec under close_to_open",
               kCachingOptions, false, false, kModeAll);
 
 DEFINE_OPTION(inode_cache_eviction_threshold, uint64, 0,

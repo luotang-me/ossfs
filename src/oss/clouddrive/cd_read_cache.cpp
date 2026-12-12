@@ -756,6 +756,37 @@ ssize_t SparseReadCache::read_to_iov(const std::string &key, uint64_t file_size,
   return copied;
 }
 
+ssize_t SparseReadCache::open_cached_range_fd(const std::string &key,
+                                              uint64_t file_size,
+                                              uint64_t offset, size_t count,
+                                              int *fd_out, off_t *fd_off_out,
+                                              bool count_hit) {
+  if (!fd_out || !fd_off_out) return -EINVAL;
+  *fd_out = -1;
+  *fd_off_out = 0;
+  if (count == 0 || offset >= file_size) return -ENOENT;
+  uint64_t clamped = std::min<uint64_t>(count, file_size - offset);
+  if (clamped == 0) return -ENOENT;
+
+  std::shared_ptr<FdHandle> fh;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    fh = borrow_read_fd_locked(key, file_size, offset, clamped);
+  }
+  if (!fh || fh->fd < 0) return -ENOENT;
+
+  int dup_fd = ::fcntl(fh->fd, F_DUPFD_CLOEXEC, 0);
+  if (dup_fd < 0) return -errno;
+  *fd_out = dup_fd;
+  *fd_off_out = static_cast<off_t>(offset);
+  if (count_hit) {
+    hits_.fetch_add(1, std::memory_order_relaxed);
+    DECLARE_METRIC_VALUE(cd_read_cache_hit, Metric::kInternalMetrics, 0,
+                         clamped, 1);
+  }
+  return static_cast<ssize_t>(clamped);
+}
+
 ssize_t SparseReadCache::read_to_fd(const std::string &key, uint64_t file_size,
                                     int dst_fd, off_t fd_offset,
                                     uint64_t obj_offset, size_t count,

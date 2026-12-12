@@ -153,6 +153,7 @@ class IdPathCache {
 
   void clear();
   size_t size();
+  uint64_t total_cached_file_bytes();
   uint64_t mutation_version() const {
     return mutation_version_.load(std::memory_order_relaxed);
   }

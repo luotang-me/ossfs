@@ -164,6 +164,19 @@ class IFileSystemFuseLL {
                     uint64_t *nodeid, struct stat *stbuf, void **fh) = 0;
   virtual ssize_t read(uint64_t nodeid, void *fh, size_t size, off_t off,
                        std::function<void(void *buf, size_t size)> read_cb) = 0;
+  // Optional zero-copy splice read fast path (FUSE_BUF_IS_FD): returns >= 0
+  // byte length and caller-owned O_CLOEXEC *fd_out on local cache hit, or < 0.
+  virtual ssize_t try_get_read_cache_fd(uint64_t nodeid, void *fh, size_t size,
+                                        off_t off, int *fd_out,
+                                        off_t *fd_off_out) {
+    (void)nodeid;
+    (void)fh;
+    (void)size;
+    (void)off;
+    (void)fd_out;
+    (void)fd_off_out;
+    return -ENOSYS;
+  }
   virtual ssize_t write(uint64_t nodeid, void *fh, const char *buf, size_t size,
                         off_t off) = 0;
   virtual ssize_t write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,

@@ -1177,5 +1177,17 @@ int IdPathCache::load_snapshot(const std::string &file_path, Provider provider,
   return static_cast<int>(loaded_entries.size());
 }
 
+uint64_t IdPathCache::total_cached_file_bytes() {
+  std::shared_lock<std::shared_mutex> l(mu_);
+  const uint64_t now = now_us();
+  uint64_t total = 0;
+  for (const auto &[path, ent] : map_) {
+    if (!ent.is_negative && !ent.item.is_dir && ent.expire_at_us > now) {
+      total += ent.item.size;
+    }
+  }
+  return total;
+}
+
 }  // namespace clouddrive
 }  // namespace OssFileSystem

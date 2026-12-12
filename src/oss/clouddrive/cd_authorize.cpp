@@ -162,6 +162,14 @@ std::string normalize_google_scopes(std::string_view raw) {
       expanded = "https://www.googleapis.com/auth/drive.metadata";
     } else if (tok == "drive.photos.readonly") {
       expanded = "https://www.googleapis.com/auth/drive.photos.readonly";
+    } else if (tok == "drive.labels") {
+      expanded = "https://www.googleapis.com/auth/drive.labels";
+    } else if (tok == "drive.labels.readonly") {
+      expanded = "https://www.googleapis.com/auth/drive.labels.readonly";
+    } else if (tok == "drive.scripts") {
+      expanded = "https://www.googleapis.com/auth/drive.scripts";
+    } else if (tok == "drive.activity.readonly") {
+      expanded = "https://www.googleapis.com/auth/drive.activity.readonly";
     } else {
       expanded = tok;
     }
@@ -679,6 +687,8 @@ int resolve_authorize_params(
     p.auth_url = first_non_empty({opts.auth_url, e_auth, kGoogleAuthUrl});
     p.token_url = first_non_empty(
         {opts.token_url, e_token, cfg_token_url, kGoogleTokenUrl});
+    p.device_code_url = first_non_empty(
+        {opts.device_code_url, "https://oauth2.googleapis.com/device/code"});
     p.api_base_url = strip_trailing_slashes(
         first_non_empty({opts.api_base_url, cfg_api_base, kGoogleApiBase}));
     p.upload_base_url = strip_trailing_slashes(first_non_empty(
@@ -935,6 +945,10 @@ int run_device_code_flow(
                   "&client_id=" +
                   url_encode(params.client_id) +
                   "&device_code=" + url_encode(device_code);
+      if (params.provider == Provider::kGoogleDrive &&
+          !params.client_secret.empty()) {
+        treq.body += "&client_secret=" + url_encode(params.client_secret);
+      }
     }
 
     HttpResponse tresp;
@@ -1960,11 +1974,24 @@ int run_authorize_command(const AuthorizeOptions &opts_in) {
 
   OAuthTokenResult tok;
   if (opts.flow == AuthorizeFlow::kDeviceCode) {
+    bool gdrive_device_allowed = false;
+    if (params.provider == Provider::kGoogleDrive) {
+      // Google TV/limited-input device flow supports drive.file & drive.appdata.
+      auto toks = split_scope_tokens(params.scope);
+      gdrive_device_allowed = !toks.empty();
+      for (const auto &t : toks) {
+        if (t != "https://www.googleapis.com/auth/drive.file" &&
+            t != "https://www.googleapis.com/auth/drive.appdata") {
+          gdrive_device_allowed = false;
+          break;
+        }
+      }
+    }
     if (params.provider != Provider::kOneDrive &&
-        params.provider != Provider::kBaidu) {
+        params.provider != Provider::kBaidu && !gdrive_device_allowed) {
       fprintf(stderr,
-              "ERROR: --device_code is only supported for OneDrive and Baidu "
-              "Netdisk\n");
+              "ERROR: --device_code is only supported for OneDrive, Baidu "
+              "Netdisk, or Google Drive with --scope drive.file / drive.appdata\n");
       return -ENOTSUP;
     }
     r = run_device_code_flow(

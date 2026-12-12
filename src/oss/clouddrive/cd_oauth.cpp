@@ -363,6 +363,14 @@ std::string expand_google_scope_list(std::string_view raw) {
       expanded = "https://www.googleapis.com/auth/drive.metadata";
     } else if (tok == "drive.photos.readonly") {
       expanded = "https://www.googleapis.com/auth/drive.photos.readonly";
+    } else if (tok == "drive.labels") {
+      expanded = "https://www.googleapis.com/auth/drive.labels";
+    } else if (tok == "drive.labels.readonly") {
+      expanded = "https://www.googleapis.com/auth/drive.labels.readonly";
+    } else if (tok == "drive.scripts") {
+      expanded = "https://www.googleapis.com/auth/drive.scripts";
+    } else if (tok == "drive.activity.readonly") {
+      expanded = "https://www.googleapis.com/auth/drive.activity.readonly";
     } else {
       expanded.assign(tok.data(), tok.size());
     }
@@ -452,6 +460,9 @@ int CloudDriveConfig::finalize(std::string *error) {
   const bool baidu_access_token_only =
       provider == Provider::kBaidu && refresh_token.empty() &&
       !access_token.empty();
+  const bool baidu_cookie_only =
+      provider == Provider::kBaidu && refresh_token.empty() &&
+      access_token.empty() && !cookie_bduss.empty();
   const bool baidu_online_api =
       provider == Provider::kBaidu && use_online_api;
 
@@ -537,8 +548,8 @@ int CloudDriveConfig::finalize(std::string *error) {
                "\"tenant_url\" is required for client_credentials auth";
       return -EINVAL;
     }
-  } else if (baidu_access_token_only) {
-    // Access-token-only mode (no refresh_token / client_secret required).
+  } else if (baidu_access_token_only || baidu_cookie_only) {
+    // Access-token-only or Cookie (BDUSS/STOKEN) mode.
   } else if (baidu_online_api) {
     if (refresh_token.empty() && access_token.empty()) {
       *error = "\"refresh_token\" or \"access_token\" is required for "
@@ -573,6 +584,39 @@ int CloudDriveConfig::finalize(std::string *error) {
       }
       if (root_folder_id.empty()) root_folder_id = "appDataFolder";
     }
+    // Parse Google Drive folder URLs pasted into root_folder_id:
+    //   https://drive.google.com/drive/folders/<id>?resourcekey=<rk>
+    //   https://drive.google.com/drive/u/0/folders/<id>?resourcekey=<rk>
+    if (root_folder_id.rfind("http://", 0) == 0 ||
+        root_folder_id.rfind("https://", 0) == 0) {
+      size_t fpos = root_folder_id.find("/folders/");
+      if (fpos != std::string::npos) {
+        size_t id_start = fpos + 9;
+        size_t id_end = root_folder_id.find_first_of("?/#", id_start);
+        std::string extracted_id =
+            id_end == std::string::npos
+                ? root_folder_id.substr(id_start)
+                : root_folder_id.substr(id_start, id_end - id_start);
+        if (resource_key.empty()) {
+          size_t qpos = root_folder_id.find('?', id_start);
+          if (qpos != std::string::npos) {
+            std::string query = to_lower_ascii(root_folder_id.substr(qpos + 1));
+            size_t rkpos = query.find("resourcekey=");
+            if (rkpos != std::string::npos) {
+              size_t orig_rk = qpos + 1 + rkpos + 12;
+              size_t rkend = root_folder_id.find_first_of("&#", orig_rk);
+              resource_key =
+                  rkend == std::string::npos
+                      ? root_folder_id.substr(orig_rk)
+                      : root_folder_id.substr(orig_rk, rkend - orig_rk);
+            }
+          }
+        }
+        if (!extracted_id.empty()) {
+          root_folder_id = std::move(extracted_id);
+        }
+      }
+    }
     if (token_url.empty()) token_url = kGoogleTokenUrl;
     if (api_base_url.empty()) api_base_url = kGoogleApiBase;
     if (upload_base_url.empty()) upload_base_url = kGoogleUploadBase;
@@ -580,7 +624,7 @@ int CloudDriveConfig::finalize(std::string *error) {
       scope = expand_google_scope_list(scope);
     }
   } else if (provider == Provider::kBaidu) {
-    if (!baidu_access_token_only && !baidu_online_api &&
+    if (!baidu_access_token_only && !baidu_cookie_only && !baidu_online_api &&
         client_secret.empty()) {
       *error = "\"client_secret\" is required for Baidu Netdisk";
       return -EINVAL;
@@ -774,15 +818,39 @@ int CloudDriveConfig::finalize(std::string *error) {
   }
   {
     http_transport = to_lower_ascii(http_transport);
-    if (http_transport == "http2" || http_transport == "h2") {
+    if (http_transport == "http3" || http_transport == "h3") {
+      http_transport = "curl";
+      enable_http3 = true;
+      enable_http2 = true;
+    } else if (http_transport == "http2" || http_transport == "h2") {
       http_transport = "curl";
       enable_http2 = true;
     } else if (http_transport.empty()) {
-      http_transport = enable_http2 ? "curl" : "photon";
-    } else if (http_transport == "photon" && enable_http2) {
+      http_transport = (enable_http2 || enable_http3) ? "curl" : "photon";
+    } else if (http_transport == "photon" && (enable_http2 || enable_http3)) {
       http_transport = "curl";
     } else if (http_transport != "photon" && http_transport != "curl") {
-      *error = "\"http_transport\" must be \"photon\", \"curl\", or \"http2\"";
+      *error =
+          "\"http_transport\" must be \"photon\", \"curl\", \"http2\", or \"http3\"";
+      return -EINVAL;
+    }
+    upload_conflict_behavior = to_lower_ascii(upload_conflict_behavior);
+    if (upload_conflict_behavior.empty()) upload_conflict_behavior = "replace";
+    if (upload_conflict_behavior != "replace" &&
+        upload_conflict_behavior != "rename" &&
+        upload_conflict_behavior != "fail") {
+      *error = "\"upload_conflict_behavior\" must be \"replace\", \"rename\", "
+               "or \"fail\"";
+      return -EINVAL;
+    }
+    crypt_filename_encryption = to_lower_ascii(crypt_filename_encryption);
+    if (crypt_filename_encryption.empty()) {
+      crypt_filename_encryption = "standard";
+    }
+    if (crypt_filename_encryption != "standard" &&
+        crypt_filename_encryption != "off") {
+      *error =
+          "\"crypt_filename_encryption\" must be \"standard\" or \"off\"";
       return -EINVAL;
     }
   }
@@ -1192,6 +1260,36 @@ std::string CloudDriveConfig::to_json() const {
   if (!filter_personal_vault) {
     lines.push_back(boolean("filter_personal_vault", false));
   }
+  if (mv_keep_target) lines.push_back(boolean("mv_keep_target", true));
+  if (v2_download_min_size > 0) {
+    lines.push_back(num("v2_download_min_size", v2_download_min_size));
+  }
+  if (!special_folder.empty()) {
+    lines.push_back(field("special_folder", special_folder));
+  }
+  if (!upload_conflict_behavior.empty() &&
+      upload_conflict_behavior != "replace") {
+    lines.push_back(
+        field("upload_conflict_behavior", upload_conflict_behavior));
+  }
+  if (!cookie_bduss.empty()) {
+    lines.push_back(field("cookie_bduss", cookie_bduss));
+  }
+  if (!cookie_stoken.empty()) {
+    lines.push_back(field("cookie_stoken", cookie_stoken));
+  }
+  if (enable_http3) lines.push_back(boolean("enable_http3", true));
+  if (vfs_used_is_size) lines.push_back(boolean("vfs_used_is_size", true));
+  if (fast_fingerprint) lines.push_back(boolean("fast_fingerprint", true));
+  if (!crypt_password.empty()) {
+    lines.push_back(field("crypt_password", crypt_password));
+  }
+  if (!crypt_salt.empty()) lines.push_back(field("crypt_salt", crypt_salt));
+  if (!crypt_filename_encryption.empty() &&
+      crypt_filename_encryption != "standard") {
+    lines.push_back(
+        field("crypt_filename_encryption", crypt_filename_encryption));
+  }
   if (large_file_read_only > 0) {
     lines.push_back(num("large_file_read_only", large_file_read_only));
   }
@@ -1413,6 +1511,20 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.rolling_sa = json_bool(doc["rolling_sa"], false);
   c.fast_list_flat = json_bool(doc["fast_list_flat"], false);
   c.filter_personal_vault = json_bool(doc["filter_personal_vault"], true);
+  c.mv_keep_target = json_bool(doc["mv_keep_target"], false);
+  c.v2_download_min_size = json_int(doc["v2_download_min_size"], 0);
+  c.special_folder = json_str(doc["special_folder"]);
+  c.upload_conflict_behavior =
+      json_str(doc["upload_conflict_behavior"], "replace");
+  c.cookie_bduss = json_str(doc["cookie_bduss"]);
+  c.cookie_stoken = json_str(doc["cookie_stoken"]);
+  c.enable_http3 = json_bool(doc["enable_http3"], false);
+  c.vfs_used_is_size = json_bool(doc["vfs_used_is_size"], false);
+  c.fast_fingerprint = json_bool(doc["fast_fingerprint"], false);
+  c.crypt_password = json_str(doc["crypt_password"]);
+  c.crypt_salt = json_str(doc["crypt_salt"]);
+  c.crypt_filename_encryption =
+      json_str(doc["crypt_filename_encryption"], "standard");
   c.large_file_read_only = json_int(doc["large_file_read_only"], 0);
   c.ignore_patterns = json_str(doc["ignore_patterns"]);
   c.disk_space_total_size = json_int(doc["disk_space_total_size"], 0);

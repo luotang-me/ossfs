@@ -1,0 +1,994 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "cd_crypt.h"
+
+#include <errno.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+
+#include "common/logger.h"
+
+namespace OssFileSystem {
+namespace clouddrive {
+namespace {
+
+constexpr uint8_t kMagicBytes[CloudDriveCrypt::kMagicSize] = {
+    'O', 'S', 'S', 'C', 'D', 'E', 'N', 'C'};
+
+std::string base64url_encode_nopad(const uint8_t *data, size_t len) {
+  static constexpr char kTable[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  std::string out;
+  out.reserve(((len + 2) / 3) * 4);
+  size_t i = 0;
+  while (i + 3 <= len) {
+    uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                 (static_cast<uint32_t>(data[i + 1]) << 8) |
+                 static_cast<uint32_t>(data[i + 2]);
+    out.push_back(kTable[(v >> 18) & 0x3F]);
+    out.push_back(kTable[(v >> 12) & 0x3F]);
+    out.push_back(kTable[(v >> 6) & 0x3F]);
+    out.push_back(kTable[v & 0x3F]);
+    i += 3;
+  }
+  if (i < len) {
+    uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+    if (i + 1 < len) v |= static_cast<uint32_t>(data[i + 1]) << 8;
+    out.push_back(kTable[(v >> 18) & 0x3F]);
+    out.push_back(kTable[(v >> 12) & 0x3F]);
+    if (i + 1 < len) {
+      out.push_back(kTable[(v >> 6) & 0x3F]);
+    }
+  }
+  return out;
+}
+
+bool base64url_decode_nopad(std::string_view in, std::vector<uint8_t> *out) {
+  out->clear();
+  auto val = [](unsigned char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '-') return 62;
+    if (c == '_') return 63;
+    return -1;
+  };
+  if (in.size() % 4 == 1) return false;
+  out->reserve((in.size() * 3) / 4);
+  size_t i = 0;
+  while (i < in.size()) {
+    int a = val(static_cast<unsigned char>(in[i]));
+    int b = (i + 1 < in.size()) ? val(static_cast<unsigned char>(in[i + 1])) : -1;
+    if (a < 0 || b < 0) return false;
+    out->push_back(static_cast<uint8_t>((a << 2) | (b >> 4)));
+    if (i + 2 < in.size()) {
+      int c = val(static_cast<unsigned char>(in[i + 2]));
+      if (c < 0) return false;
+      out->push_back(static_cast<uint8_t>(((b & 0x0F) << 4) | (c >> 2)));
+      if (i + 3 < in.size()) {
+        int d = val(static_cast<unsigned char>(in[i + 3]));
+        if (d < 0) return false;
+        out->push_back(static_cast<uint8_t>(((c & 0x03) << 6) | d));
+      }
+    }
+    i += 4;
+  }
+  return true;
+}
+
+void add_counter_be128(const uint8_t base_iv[16], uint64_t block_offset,
+                       uint8_t out_iv[16]) {
+  std::memcpy(out_iv, base_iv, 16);
+  uint64_t carry = block_offset;
+  for (int i = 15; i >= 0 && carry > 0; --i) {
+    uint64_t sum = static_cast<uint64_t>(out_iv[i]) + (carry & 0xFFu);
+    out_iv[i] = static_cast<uint8_t>(sum & 0xFFu);
+    carry = (carry >> 8) + (sum >> 8);
+  }
+}
+
+bool aes256_ctr_apply(const uint8_t key[32], const uint8_t base_iv[16],
+                      uint64_t byte_offset, const uint8_t *in, uint8_t *out,
+                      size_t len) {
+  if (len == 0) return true;
+  uint8_t shifted_iv[16];
+  add_counter_be128(base_iv, byte_offset / 16, shifted_iv);
+  const size_t rem = static_cast<size_t>(byte_offset % 16);
+
+  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+  if (!ctx) return false;
+  bool ok = false;
+  if (EVP_EncryptInit_ex(ctx, EVP_aes_256_ctr(), nullptr, key, shifted_iv) ==
+      1) {
+    ok = true;
+    int out_len = 0;
+    if (rem > 0) {
+      uint8_t zeros[16] = {};
+      uint8_t discard[16] = {};
+      if (EVP_EncryptUpdate(ctx, discard, &out_len, zeros,
+                            static_cast<int>(rem)) != 1) {
+        ok = false;
+      }
+    }
+    size_t pos = 0;
+    while (ok && pos < len) {
+      int chunk = static_cast<int>(
+          std::min<size_t>(len - pos, 64ULL * 1024 * 1024));
+      if (EVP_EncryptUpdate(ctx, out + pos, &out_len, in + pos, chunk) != 1 ||
+          out_len != chunk) {
+        ok = false;
+        break;
+      }
+      pos += static_cast<size_t>(chunk);
+    }
+    int fin_len = 0;
+    if (ok && EVP_EncryptFinal_ex(ctx, out + len, &fin_len) != 1) {
+      ok = false;
+    }
+  }
+  EVP_CIPHER_CTX_free(ctx);
+  return ok;
+}
+
+// Retry-safe zero-copy streaming encrypting UploadSource wrapper.
+class EncryptingUploadSource : public UploadSource {
+ public:
+  EncryptingUploadSource(UploadSource *inner,
+                         std::shared_ptr<CloudDriveCrypt> crypt)
+      : inner_(inner),
+        crypt_(std::move(crypt)),
+        plain_size_(inner ? inner->size() : 0) {
+    if (plain_size_ > 0 && crypt_ && crypt_->generate_header(header_)) {
+      std::memcpy(iv_, header_ + CloudDriveCrypt::kMagicSize,
+                  CloudDriveCrypt::kIvSize);
+      ok_ = true;
+    } else if (plain_size_ == 0) {
+      ok_ = true;
+    }
+  }
+
+  bool ok() const {
+    return ok_;
+  }
+
+  uint64_t size() const override {
+    return CloudDriveCrypt::encrypted_size(plain_size_);
+  }
+
+  ssize_t pread(void *buf, size_t n, uint64_t offset) override {
+    if (!ok_) return -EIO;
+    const uint64_t total = size();
+    if (offset >= total || n == 0) return 0;
+    size_t want = static_cast<size_t>(
+        std::min<uint64_t>(n, total - offset));
+    uint8_t *dst = static_cast<uint8_t *>(buf);
+    size_t written = 0;
+    if (offset < CloudDriveCrypt::kHeaderSize) {
+      size_t hdr_n = std::min<size_t>(
+          want, static_cast<size_t>(CloudDriveCrypt::kHeaderSize - offset));
+      std::memcpy(dst, header_ + offset, hdr_n);
+      dst += hdr_n;
+      offset += hdr_n;
+      want -= hdr_n;
+      written += hdr_n;
+    }
+    if (want > 0) {
+      uint64_t plain_off = offset - CloudDriveCrypt::kHeaderSize;
+      ssize_t r = inner_->pread(dst, want, plain_off);
+      if (r < 0) return r;
+      if (r > 0 &&
+          !crypt_->ctr_xor_at(iv_, plain_off, dst, dst,
+                              static_cast<size_t>(r))) {
+        return -EIO;
+      }
+      written += static_cast<size_t>(r);
+    }
+    return static_cast<ssize_t>(written);
+  }
+
+ private:
+  UploadSource *inner_;
+  std::shared_ptr<CloudDriveCrypt> crypt_;
+  uint64_t plain_size_ = 0;
+  uint8_t header_[CloudDriveCrypt::kHeaderSize] = {};
+  uint8_t iv_[CloudDriveCrypt::kIvSize] = {};
+  bool ok_ = false;
+};
+
+class FixedBufferSink : public ResponseSink {
+ public:
+  explicit FixedBufferSink(size_t max_bytes) : max_bytes_(max_bytes) {}
+  void reset() override {
+    data_.clear();
+  }
+  ssize_t write(const void *buf, size_t n) override {
+    if (data_.size() + n > max_bytes_) {
+      size_t take = max_bytes_ > data_.size() ? max_bytes_ - data_.size() : 0;
+      if (take > 0) {
+        data_.append(static_cast<const char *>(buf), take);
+      }
+      return static_cast<ssize_t>(n);
+    }
+    data_.append(static_cast<const char *>(buf), n);
+    return static_cast<ssize_t>(n);
+  }
+  const std::string &data() const {
+    return data_;
+  }
+
+ private:
+  size_t max_bytes_;
+  std::string data_;
+};
+
+// Streams decrypted bytes into downstream ResponseSink; optionally peels and
+// validates the 24-byte file header on offset-0 single-RTT reads.
+class DecryptingResponseSink : public ResponseSink {
+ public:
+  DecryptingResponseSink(ResponseSink *inner,
+                         std::shared_ptr<CloudDriveCrypt> crypt,
+                         uint64_t start_plain_offset,
+                         const uint8_t *known_iv)
+      : inner_(inner),
+        crypt_(std::move(crypt)),
+        start_plain_offset_(start_plain_offset),
+        cur_plain_offset_(start_plain_offset),
+        have_iv_(known_iv != nullptr) {
+    if (known_iv != nullptr) {
+      std::memcpy(iv_, known_iv, CloudDriveCrypt::kIvSize);
+    }
+  }
+
+  void reset() override {
+    inner_->reset();
+    cur_plain_offset_ = start_plain_offset_;
+    plain_written_ = 0;
+    hdr_len_ = 0;
+    if (!fixed_iv_) {
+      have_iv_ = false;
+    }
+  }
+
+  void set_fixed_iv() {
+    fixed_iv_ = true;
+  }
+
+  bool parsed_iv(uint8_t iv_out[CloudDriveCrypt::kIvSize]) const {
+    if (!have_iv_) return false;
+    std::memcpy(iv_out, iv_, CloudDriveCrypt::kIvSize);
+    return true;
+  }
+
+  uint64_t plain_written() const {
+    return plain_written_;
+  }
+
+  ssize_t write(const void *buf, size_t n) override {
+    const uint8_t *src = static_cast<const uint8_t *>(buf);
+    size_t rem = n;
+    if (!have_iv_) {
+      size_t need = CloudDriveCrypt::kHeaderSize - hdr_len_;
+      size_t take = std::min(rem, need);
+      std::memcpy(hdr_ + hdr_len_, src, take);
+      hdr_len_ += take;
+      src += take;
+      rem -= take;
+      if (hdr_len_ < CloudDriveCrypt::kHeaderSize) {
+        return static_cast<ssize_t>(n);
+      }
+      if (!CloudDriveCrypt::parse_header(hdr_, iv_)) {
+        LOG_ERROR("cd_crypt: invalid encrypted file header magic");
+        return -EIO;
+      }
+      have_iv_ = true;
+    }
+    if (rem == 0) return static_cast<ssize_t>(n);
+    std::vector<uint8_t> tmp(rem);
+    if (!crypt_->ctr_xor_at(iv_, cur_plain_offset_, src, tmp.data(), rem)) {
+      return -EIO;
+    }
+    ssize_t w = inner_->write(tmp.data(), rem);
+    if (w < 0) return w;
+    cur_plain_offset_ += static_cast<uint64_t>(w);
+    plain_written_ += static_cast<uint64_t>(w);
+    return static_cast<ssize_t>(n);
+  }
+
+ private:
+  ResponseSink *inner_;
+  std::shared_ptr<CloudDriveCrypt> crypt_;
+  uint64_t start_plain_offset_ = 0;
+  uint64_t cur_plain_offset_ = 0;
+  uint64_t plain_written_ = 0;
+  uint8_t hdr_[CloudDriveCrypt::kHeaderSize] = {};
+  size_t hdr_len_ = 0;
+  uint8_t iv_[CloudDriveCrypt::kIvSize] = {};
+  bool have_iv_ = false;
+  bool fixed_iv_ = false;
+};
+
+class CryptCloudDriveApi : public ICloudDriveApi {
+ public:
+  CryptCloudDriveApi(std::unique_ptr<ICloudDriveApi> inner,
+                     std::shared_ptr<CloudDriveCrypt> crypt)
+      : inner_(std::move(inner)), crypt_(std::move(crypt)) {}
+
+  Provider provider() const override {
+    return inner_->provider();
+  }
+
+  int get_root(DriveItem *out) override {
+    int r = inner_->get_root(out);
+    if (r == 0 && out != nullptr) {
+      // Mount root retains its canonical "/" semantics; do not fail if its
+      // remote folder name is plaintext.
+      out->is_dir = true;
+    }
+    return r;
+  }
+
+  int get_item(const std::string &id, DriveItem *out) override {
+    int r = inner_->get_item(id, out);
+    if (r == 0 && out != nullptr) {
+      transform_item_from_remote(out);
+    }
+    return r;
+  }
+
+  int revalidate_item(const DriveItem &cached, DriveItem *out) override {
+    DriveItem rem = make_remote_item(cached);
+    int r = inner_->revalidate_item(rem, out);
+    if (r == 0 && out != nullptr) {
+      transform_item_from_remote(out);
+    }
+    return r;
+  }
+
+  int revalidate_batch(const std::vector<DriveItem> &items,
+                       std::vector<RevalidateResult> *out) override {
+    std::vector<DriveItem> rem;
+    rem.reserve(items.size());
+    for (const auto &it : items) rem.push_back(make_remote_item(it));
+    int r = inner_->revalidate_batch(rem, out);
+    if (r == 0 && out != nullptr) {
+      for (auto &rr : *out) {
+        if (rr.err == 0 && !rr.not_modified) {
+          transform_item_from_remote(&rr.item);
+        }
+      }
+    }
+    return r;
+  }
+
+  size_t max_revalidate_batch_size() const override {
+    return inner_->max_revalidate_batch_size();
+  }
+
+  void set_pacer(std::shared_ptr<TpsPacer> pacer) override {
+    inner_->set_pacer(std::move(pacer));
+  }
+  void set_concurrency_limiter(
+      std::shared_ptr<HttpConcurrencyLimiter> limiter) override {
+    inner_->set_concurrency_limiter(std::move(limiter));
+  }
+  void set_bandwidth_limiter(
+      std::shared_ptr<BandwidthLimiter> limiter) override {
+    inner_->set_bandwidth_limiter(std::move(limiter));
+  }
+
+  int resolve_path_direct(const DriveItem &base, std::string_view rel_path,
+                          DriveItem *out) override {
+    std::string enc_rel;
+    if (!encrypt_rel_path(rel_path, &enc_rel)) return -EINVAL;
+    int r = inner_->resolve_path_direct(make_remote_item(base), enc_rel, out);
+    if (r == 0 && out != nullptr) {
+      transform_item_from_remote(out);
+    }
+    return r;
+  }
+
+  int set_mtime_batch(
+      const std::vector<std::pair<DriveItem, struct timespec>> &updates,
+      std::vector<DriveItem> *out) override {
+    std::vector<std::pair<DriveItem, struct timespec>> rem;
+    rem.reserve(updates.size());
+    for (const auto &u : updates) {
+      rem.push_back({make_remote_item(u.first), u.second});
+    }
+    int r = inner_->set_mtime_batch(rem, out);
+    if (r == 0 && out != nullptr) {
+      for (auto &it : *out) transform_item_from_remote(&it);
+    }
+    return r;
+  }
+
+  int create_folder_batch(const std::string &parent_id,
+                          const std::vector<std::string> &names,
+                          std::vector<DriveItem> *out) override {
+    std::vector<std::string> enc_names;
+    enc_names.reserve(names.size());
+    for (const auto &n : names) {
+      std::string en;
+      if (!crypt_->encrypt_filename(n, &en)) return -EINVAL;
+      enc_names.push_back(std::move(en));
+    }
+    int r = inner_->create_folder_batch(parent_id, enc_names, out);
+    if (r == 0 && out != nullptr) {
+      for (auto &it : *out) transform_item_from_remote(&it);
+    }
+    return r;
+  }
+
+  int get_permissions_batch(const std::vector<DriveItem> &items,
+                            std::vector<std::string> *out) override {
+    std::vector<DriveItem> rem;
+    rem.reserve(items.size());
+    for (const auto &it : items) rem.push_back(make_remote_item(it));
+    return inner_->get_permissions_batch(rem, out);
+  }
+
+  void register_item_context(const DriveItem &item) override {
+    inner_->register_item_context(item);
+  }
+
+  int find_children(const std::string &parent_id, std::string_view name,
+                    std::vector<DriveItem> *out) override {
+    std::string enc_name;
+    if (!crypt_->encrypt_filename(name, &enc_name)) return -EINVAL;
+    int r = inner_->find_children(parent_id, enc_name, out);
+    if (r == 0 && out != nullptr) {
+      filter_and_transform_items(out);
+    }
+    return r;
+  }
+
+  int list_children(const std::string &parent_id, std::vector<DriveItem> *out,
+                    std::string *page_token, int page_size = 0) override {
+    size_t start_idx = out ? out->size() : 0;
+    int r = inner_->list_children(parent_id, out, page_token, page_size);
+    if (r == 0 && out != nullptr) {
+      std::vector<DriveItem> tail(out->begin() + start_idx, out->end());
+      out->resize(start_idx);
+      filter_and_transform_items(&tail);
+      for (auto &it : tail) out->push_back(std::move(it));
+    }
+    return r;
+  }
+
+  bool last_list_incomplete() const override {
+    return inner_->last_list_incomplete();
+  }
+
+  ssize_t download(const DriveItem &item, uint64_t offset, uint64_t size,
+                   ResponseSink *sink) override {
+    if (item.size == 0 || size == 0 || offset >= item.size) return 0;
+    const uint64_t want = std::min<uint64_t>(size, item.size - offset);
+    DriveItem rem = make_remote_item(item);
+
+    std::array<uint8_t, CloudDriveCrypt::kIvSize> iv{};
+    const std::string iv_key = item.id + ":" + item.version;
+    bool have_iv = lookup_iv(iv_key, iv.data());
+
+    if (!have_iv && offset == 0) {
+      // Single-RTT header peel + decrypt from offset 0!
+      DecryptingResponseSink dsink(sink, crypt_, 0, nullptr);
+      ssize_t r = inner_->download(
+          rem, 0, CloudDriveCrypt::kHeaderSize + want, &dsink);
+      if (r < 0) return r;
+      if (dsink.parsed_iv(iv.data())) {
+        store_iv(iv_key, iv.data());
+      }
+      return static_cast<ssize_t>(dsink.plain_written());
+    }
+
+    if (!have_iv) {
+      FixedBufferSink hdr_sink(CloudDriveCrypt::kHeaderSize);
+      ssize_t hr =
+          inner_->download(rem, 0, CloudDriveCrypt::kHeaderSize, &hdr_sink);
+      if (hr < 0) return hr;
+      if (hdr_sink.data().size() < CloudDriveCrypt::kHeaderSize) return -EIO;
+      if (!CloudDriveCrypt::parse_header(
+              reinterpret_cast<const uint8_t *>(hdr_sink.data().data()),
+              iv.data())) {
+        LOG_ERROR("cd_crypt: invalid file header for item `", item.id);
+        return -EIO;
+      }
+      store_iv(iv_key, iv.data());
+    }
+
+    DecryptingResponseSink dsink(sink, crypt_, offset, iv.data());
+    dsink.set_fixed_iv();
+    ssize_t r = inner_->download(rem, CloudDriveCrypt::kHeaderSize + offset,
+                                 want, &dsink);
+    if (r < 0) return r;
+    return static_cast<ssize_t>(dsink.plain_written());
+  }
+
+  bool has_cached_download_url(const DriveItem &item) const override {
+    return inner_->has_cached_download_url(item);
+  }
+  int prefetch_download_urls(const std::vector<DriveItem> &items) override {
+    std::vector<DriveItem> rem;
+    rem.reserve(items.size());
+    for (const auto &it : items) rem.push_back(make_remote_item(it));
+    return inner_->prefetch_download_urls(rem);
+  }
+
+  int create_folder(const std::string &parent_id, std::string_view name,
+                    DriveItem *out) override {
+    std::string enc_name;
+    if (!crypt_->encrypt_filename(name, &enc_name)) return -EINVAL;
+    int r = inner_->create_folder(parent_id, enc_name, out);
+    if (r == 0 && out != nullptr) transform_item_from_remote(out);
+    return r;
+  }
+
+  int upload_new(const std::string &parent_id, std::string_view name,
+                 UploadSource *src, DriveItem *out,
+                 UploadSessionState *state = nullptr) override {
+    std::string enc_name;
+    if (!crypt_->encrypt_filename(name, &enc_name)) return -EINVAL;
+    EncryptingUploadSource enc_src(src, crypt_);
+    if (!enc_src.ok()) return -EIO;
+    int r = inner_->upload_new(parent_id, enc_name, &enc_src, out, state);
+    if (r == 0 && out != nullptr) {
+      transform_item_from_remote(out);
+      out->size = src ? src->size() : 0;
+    }
+    return r;
+  }
+
+  bool supports_atomic_if_match() const override {
+    return inner_->supports_atomic_if_match();
+  }
+
+  int upload_replace(const DriveItem &item, UploadSource *src, DriveItem *out,
+                     UploadSessionState *state = nullptr,
+                     const std::string *expected_version = nullptr) override {
+    EncryptingUploadSource enc_src(src, crypt_);
+    if (!enc_src.ok()) return -EIO;
+    DriveItem rem = make_remote_item(item);
+    int r = inner_->upload_replace(rem, &enc_src, out, state, expected_version);
+    if (r == 0 && out != nullptr) {
+      transform_item_from_remote(out);
+      out->size = src ? src->size() : 0;
+    }
+    return r;
+  }
+
+  int move(const DriveItem &item, const std::string &new_parent_id,
+           std::string_view new_name, DriveItem *out) override {
+    std::string enc_name;
+    if (!crypt_->encrypt_filename(new_name, &enc_name)) return -EINVAL;
+    int r = inner_->move(make_remote_item(item), new_parent_id, enc_name, out);
+    if (r == 0 && out != nullptr) transform_item_from_remote(out);
+    return r;
+  }
+
+  int remove(const DriveItem &item) override {
+    return inner_->remove(make_remote_item(item));
+  }
+
+  int remove_batch(const std::vector<DriveItem> &items) override {
+    std::vector<DriveItem> rem;
+    rem.reserve(items.size());
+    for (const auto &it : items) rem.push_back(make_remote_item(it));
+    return inner_->remove_batch(rem);
+  }
+
+  int get_quota(DriveQuota *out) override {
+    return inner_->get_quota(out);
+  }
+
+  int set_mtime(const DriveItem &item, struct timespec mtime,
+                DriveItem *out) override {
+    int r = inner_->set_mtime(make_remote_item(item), mtime, out);
+    if (r == 0 && out != nullptr) transform_item_from_remote(out);
+    return r;
+  }
+
+  int copy(const DriveItem &src, const std::string &dst_parent_id,
+           std::string_view dst_name, DriveItem *out) override {
+    std::string enc_name;
+    if (!crypt_->encrypt_filename(dst_name, &enc_name)) return -EINVAL;
+    int r = inner_->copy(make_remote_item(src), dst_parent_id, enc_name, out);
+    if (r == 0 && out != nullptr) transform_item_from_remote(out);
+    return r;
+  }
+
+  int create_public_link(const DriveItem &item, const ShareLinkOptions &opts,
+                         std::string *url_out,
+                         std::string *perm_id_out = nullptr) override {
+    return inner_->create_public_link(make_remote_item(item), opts, url_out,
+                                      perm_id_out);
+  }
+  int revoke_permission(const DriveItem &item,
+                        const std::string &permission_id) override {
+    return inner_->revoke_permission(make_remote_item(item), permission_id);
+  }
+  int invite_permission(const DriveItem &item,
+                        const std::string &recipient_email,
+                        const std::string &role, bool send_email,
+                        std::string *perm_id_out = nullptr) override {
+    return inner_->invite_permission(make_remote_item(item), recipient_email,
+                                     role, send_email, perm_id_out);
+  }
+  int list_versions(const DriveItem &item,
+                    std::vector<DriveFileVersion> *out) override {
+    int r = inner_->list_versions(make_remote_item(item), out);
+    if (r == 0 && out != nullptr) {
+      for (auto &v : *out) {
+        v.size = CloudDriveCrypt::decrypted_size(v.size);
+      }
+    }
+    return r;
+  }
+  int restore_version(const DriveItem &item,
+                      const std::string &version_id) override {
+    return inner_->restore_version(make_remote_item(item), version_id);
+  }
+  int delete_version(const DriveItem &item,
+                     const std::string &version_id) override {
+    return inner_->delete_version(make_remote_item(item), version_id);
+  }
+  int update_version_keep_forever(const DriveItem &item,
+                                  const std::string &version_id,
+                                  bool keep_forever) override {
+    return inner_->update_version_keep_forever(make_remote_item(item),
+                                               version_id, keep_forever);
+  }
+  int update_permission(const DriveItem &item, const std::string &permission_id,
+                        const std::string &role,
+                        const std::string &expiration_iso = {}) override {
+    return inner_->update_permission(make_remote_item(item), permission_id,
+                                     role, expiration_iso);
+  }
+  int modify_labels(const DriveItem &item, const std::string &label_id,
+                    bool remove_label = false) override {
+    return inner_->modify_labels(make_remote_item(item), label_id,
+                                 remove_label);
+  }
+  int checkout_item(const DriveItem &item) override {
+    return inner_->checkout_item(make_remote_item(item));
+  }
+  int checkin_item(const DriveItem &item,
+                   const std::string &comment = {}) override {
+    return inner_->checkin_item(make_remote_item(item), comment);
+  }
+  int search_items(const std::string &query,
+                   std::vector<DriveItem> *out) override {
+    int r = inner_->search_items(query, out);
+    if (r == 0 && out != nullptr) filter_and_transform_items(out);
+    return r;
+  }
+  int get_thumbnails(const DriveItem &item, std::string *json_out) override {
+    return inner_->get_thumbnails(make_remote_item(item), json_out);
+  }
+  int export_pdf(const DriveItem &item, std::string *bytes_out) override {
+    return inner_->export_pdf(make_remote_item(item), bytes_out);
+  }
+  int rapid_upload(const std::string &parent_id, std::string_view name,
+                   const std::string &content_md5, const std::string &slice_md5,
+                   uint64_t size, DriveItem *out) override {
+    return inner_->rapid_upload(parent_id, name, content_md5, slice_md5, size,
+                                out);
+  }
+  int transfer_share(const std::string &share_id, const std::string &from_uk,
+                     const std::string &randsk,
+                     const std::vector<uint64_t> &fs_ids,
+                     const std::string &dst_dir) override {
+    return inner_->transfer_share(share_id, from_uk, randsk, fs_ids, dst_dir);
+  }
+  int cloud_dl_action(const std::string &method,
+                      const std::string &source_or_task_id,
+                      const std::string &save_path,
+                      std::string *result_out) override {
+    return inner_->cloud_dl_action(method, source_or_task_id, save_path,
+                                   result_out);
+  }
+  int get_streaming_url(const DriveItem &item,
+                        const std::string &transcode_type,
+                        std::string *m3u8_out) override {
+    return inner_->get_streaming_url(make_remote_item(item), transcode_type,
+                                     m3u8_out);
+  }
+  int list_by_category(int category, std::vector<DriveItem> *out,
+                       int limit = 100) override {
+    int r = inner_->list_by_category(category, out, limit);
+    if (r == 0 && out != nullptr) filter_and_transform_items(out);
+    return r;
+  }
+  int update_metadata(const DriveItem &item, const DriveMetadataPatch &patch,
+                      DriveItem *out = nullptr) override {
+    int r = inner_->update_metadata(make_remote_item(item), patch, out);
+    if (r == 0 && out != nullptr) transform_item_from_remote(out);
+    return r;
+  }
+  int empty_trash() override {
+    return inner_->empty_trash();
+  }
+  int untrash_item(const std::string &item_id,
+                   DriveItem *out = nullptr) override {
+    int r = inner_->untrash_item(item_id, out);
+    if (r == 0 && out != nullptr) transform_item_from_remote(out);
+    return r;
+  }
+  int list_orphans(std::vector<DriveItem> *out) override {
+    int r = inner_->list_orphans(out);
+    if (r == 0 && out != nullptr) filter_and_transform_items(out);
+    return r;
+  }
+  int list_shared_drives(
+      std::vector<std::pair<std::string, std::string>> *out) override {
+    return inner_->list_shared_drives(out);
+  }
+  int get_item_permissions(const DriveItem &item,
+                           std::string *permissions_out) override {
+    return inner_->get_item_permissions(make_remote_item(item),
+                                        permissions_out);
+  }
+  bool supports_change_polling() const override {
+    return inner_->supports_change_polling();
+  }
+  int init_change_token(std::string *token) override {
+    return inner_->init_change_token(token);
+  }
+  int poll_changes(const std::string &token, ChangeFeedResult *out) override {
+    int r = inner_->poll_changes(token, out);
+    if (r == 0 && out != nullptr) {
+      for (auto &ch : out->changes) {
+        if (ch.has_item) transform_item_from_remote(&ch.item);
+      }
+    }
+    return r;
+  }
+  std::string fetch_push_notification_url() override {
+    return inner_->fetch_push_notification_url();
+  }
+  int fast_list_tree(const DriveItem & /*root*/, IdPathCache * /*id_cache*/,
+                     std::string * /*change_token_out*/) override {
+    // Disable direct provider fast_list_tree under crypt so unencrypted
+    // names/sizes are never bypassed into IdPathCache.
+    return -ENOTSUP;
+  }
+  bool supports_streaming_upload(uint64_t /*known_total_size*/) const override {
+    return false;
+  }
+
+ private:
+  DriveItem make_remote_item(const DriveItem &plain) const {
+    DriveItem rem = plain;
+    if (!rem.is_dir && rem.size > 0) {
+      rem.size = CloudDriveCrypt::encrypted_size(rem.size);
+    }
+    if (!rem.name.empty() && crypt_->encrypt_names()) {
+      std::string en;
+      if (crypt_->encrypt_filename(rem.name, &en)) {
+        rem.name = std::move(en);
+      }
+    }
+    return rem;
+  }
+
+  bool transform_item_from_remote(DriveItem *item) const {
+    if (!item) return false;
+    if (!item->name.empty() && crypt_->encrypt_names()) {
+      std::string plain;
+      if (!crypt_->decrypt_filename(item->name, &plain)) {
+        return false;
+      }
+      item->name = std::move(plain);
+    }
+    if (!item->is_dir) {
+      item->size = CloudDriveCrypt::decrypted_size(item->size);
+      item->content_hash.clear();
+      item->sha1_hash.clear();
+      item->sha256_hash.clear();
+      item->local_content_md5.clear();
+      item->skip_checksum = true;
+    }
+    return true;
+  }
+
+  void filter_and_transform_items(std::vector<DriveItem> *items) const {
+    std::vector<DriveItem> kept;
+    kept.reserve(items->size());
+    for (auto &it : *items) {
+      if (transform_item_from_remote(&it)) {
+        kept.push_back(std::move(it));
+      }
+    }
+    *items = std::move(kept);
+  }
+
+  bool encrypt_rel_path(std::string_view rel_path, std::string *out) const {
+    out->clear();
+    if (!crypt_->encrypt_names()) {
+      *out = std::string(rel_path);
+      return true;
+    }
+    size_t pos = 0;
+    while (pos < rel_path.size()) {
+      size_t slash = rel_path.find('/', pos);
+      std::string_view seg = (slash == std::string_view::npos)
+                                 ? rel_path.substr(pos)
+                                 : rel_path.substr(pos, slash - pos);
+      if (!seg.empty()) {
+        std::string en;
+        if (!crypt_->encrypt_filename(seg, &en)) return false;
+        if (!out->empty()) out->push_back('/');
+        *out += en;
+      }
+      if (slash == std::string_view::npos) break;
+      pos = slash + 1;
+    }
+    return true;
+  }
+
+  bool lookup_iv(const std::string &key, uint8_t iv_out[16]) {
+    std::lock_guard<std::mutex> lk(iv_mu_);
+    auto it = iv_cache_.find(key);
+    if (it == iv_cache_.end()) return false;
+    std::memcpy(iv_out, it->second.data(), 16);
+    return true;
+  }
+
+  void store_iv(const std::string &key, const uint8_t iv[16]) {
+    std::lock_guard<std::mutex> lk(iv_mu_);
+    if (iv_cache_.size() >= 4096) {
+      iv_cache_.clear();
+    }
+    std::array<uint8_t, 16> arr;
+    std::memcpy(arr.data(), iv, 16);
+    iv_cache_[key] = arr;
+  }
+
+  std::unique_ptr<ICloudDriveApi> inner_;
+  std::shared_ptr<CloudDriveCrypt> crypt_;
+  std::mutex iv_mu_;
+  std::unordered_map<std::string, std::array<uint8_t, 16>> iv_cache_;
+};
+
+}  // namespace
+
+CloudDriveCrypt::CloudDriveCrypt(const std::string &password,
+                                 const std::string &salt,
+                                 const std::string &filename_encryption)
+    : encrypt_names_(filename_encryption != "off") {
+  if (password.empty()) return;
+  const std::string eff_salt = salt.empty() ? "ossfs2-cd-crypt-v1" : salt;
+  uint8_t derived[96] = {};
+  if (PKCS5_PBKDF2_HMAC(
+          password.data(), static_cast<int>(password.size()),
+          reinterpret_cast<const unsigned char *>(eff_salt.data()),
+          static_cast<int>(eff_salt.size()), 10000, EVP_sha256(),
+          sizeof(derived), derived) == 1) {
+    std::memcpy(content_key_, derived, 32);
+    std::memcpy(name_key_, derived + 32, 32);
+    std::memcpy(name_mac_key_, derived + 64, 32);
+    valid_ = true;
+  }
+  OPENSSL_cleanse(derived, sizeof(derived));
+}
+
+bool CloudDriveCrypt::encrypt_filename(std::string_view plain,
+                                       std::string *cipher_out) const {
+  if (!valid_ || !cipher_out) return false;
+  if (!encrypt_names_) {
+    *cipher_out = std::string(plain);
+    return true;
+  }
+  uint8_t mac[EVP_MAX_MD_SIZE] = {};
+  unsigned int mac_len = 0;
+  if (!HMAC(EVP_sha256(), name_mac_key_, sizeof(name_mac_key_),
+            reinterpret_cast<const unsigned char *>(plain.data()), plain.size(),
+            mac, &mac_len) ||
+      mac_len < kIvSize) {
+    return false;
+  }
+  std::vector<uint8_t> raw(kIvSize + plain.size());
+  std::memcpy(raw.data(), mac, kIvSize);
+  if (!plain.empty()) {
+    if (!aes256_ctr_apply(name_key_, raw.data(), 0,
+                          reinterpret_cast<const uint8_t *>(plain.data()),
+                          raw.data() + kIvSize, plain.size())) {
+      return false;
+    }
+  }
+  *cipher_out = std::string(kEncNamePrefix) +
+                base64url_encode_nopad(raw.data(), raw.size());
+  return true;
+}
+
+bool CloudDriveCrypt::decrypt_filename(std::string_view cipher,
+                                       std::string *plain_out) const {
+  if (!valid_ || !plain_out) return false;
+  if (!encrypt_names_) {
+    *plain_out = std::string(cipher);
+    return true;
+  }
+  const size_t pfx_len = std::strlen(kEncNamePrefix);
+  if (cipher.size() <= pfx_len ||
+      cipher.compare(0, pfx_len, kEncNamePrefix) != 0) {
+    return false;
+  }
+  std::vector<uint8_t> raw;
+  if (!base64url_decode_nopad(cipher.substr(pfx_len), &raw) ||
+      raw.size() < kIvSize) {
+    return false;
+  }
+  const size_t plen = raw.size() - kIvSize;
+  std::string plain(plen, '\0');
+  if (plen > 0) {
+    if (!aes256_ctr_apply(name_key_, raw.data(), 0, raw.data() + kIvSize,
+                          reinterpret_cast<uint8_t *>(plain.data()), plen)) {
+      return false;
+    }
+  }
+  uint8_t mac[EVP_MAX_MD_SIZE] = {};
+  unsigned int mac_len = 0;
+  if (!HMAC(EVP_sha256(), name_mac_key_, sizeof(name_mac_key_),
+            reinterpret_cast<const unsigned char *>(plain.data()), plain.size(),
+            mac, &mac_len) ||
+      mac_len < kIvSize) {
+    return false;
+  }
+  if (CRYPTO_memcmp(mac, raw.data(), kIvSize) != 0) {
+    return false;
+  }
+  *plain_out = std::move(plain);
+  return true;
+}
+
+bool CloudDriveCrypt::generate_header(uint8_t header_out[kHeaderSize]) const {
+  if (!valid_) return false;
+  std::memcpy(header_out, kMagicBytes, kMagicSize);
+  return RAND_bytes(header_out + kMagicSize, static_cast<int>(kIvSize)) == 1;
+}
+
+bool CloudDriveCrypt::parse_header(const uint8_t header[kHeaderSize],
+                                   uint8_t iv_out[kIvSize]) {
+  if (std::memcmp(header, kMagicBytes, kMagicSize) != 0) return false;
+  std::memcpy(iv_out, header + kMagicSize, kIvSize);
+  return true;
+}
+
+bool CloudDriveCrypt::ctr_xor_at(const uint8_t base_iv[kIvSize],
+                                 uint64_t plain_offset, const uint8_t *in,
+                                 uint8_t *out, size_t len) const {
+  if (!valid_) return false;
+  return aes256_ctr_apply(content_key_, base_iv, plain_offset, in, out, len);
+}
+
+std::unique_ptr<ICloudDriveApi> new_crypt_cloud_drive_api(
+    std::unique_ptr<ICloudDriveApi> inner,
+    std::shared_ptr<CloudDriveCrypt> crypt) {
+  if (!inner || !crypt || !crypt->valid()) return inner;
+  return std::make_unique<CryptCloudDriveApi>(std::move(inner),
+                                              std::move(crypt));
+}
+
+}  // namespace clouddrive
+}  // namespace OssFileSystem

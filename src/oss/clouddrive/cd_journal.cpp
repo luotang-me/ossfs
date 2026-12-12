@@ -160,20 +160,27 @@ int try_zero_copy_fd(int src_fd, off_t src_off, int dst_fd, uint64_t total) {
 }
 
 int copy_source_to_file_and_hash(UploadSource *src, const std::string &dst_path,
-                                 std::string *sha256_hex) {
+                                 std::string *sha256_hex,
+                                 bool fast_fingerprint = false) {
   int fd =
       ::open(dst_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0) return -errno;
 
   const uint64_t total = src->size();
   // Fast zero-copy path for FdUploadSource (FICLONE reflink or in-kernel
-  // copy_file_range), followed by SHA-256 directly over the page-cache-hot fd.
+  // copy_file_range), optionally skipping full SHA-256 disk re-read under
+  // fast_fingerprint mode.
   int src_fd = src->raw_fd();
   if (src_fd >= 0 && total > 0) {
     int zr = try_zero_copy_fd(src_fd, src->raw_offset(), fd, total);
     if (zr == 0) {
       std::string hex;
-      int hr = compute_fd_sha256(fd, total, &hex);
+      int hr = 0;
+      if (fast_fingerprint) {
+        hex = "fast:" + std::to_string(total);
+      } else {
+        hr = compute_fd_sha256(fd, total, &hex);
+      }
       if (hr == 0 && ::fsync(fd) != 0) hr = -errno;
       ::close(fd);
       if (hr < 0) {
@@ -192,17 +199,20 @@ int copy_source_to_file_and_hash(UploadSource *src, const std::string &dst_path,
     }
   }
 
-  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-  if (!ctx) {
-    ::close(fd);
-    ::unlink(dst_path.c_str());
-    return -ENOMEM;
-  }
-  if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
-    EVP_MD_CTX_free(ctx);
-    ::close(fd);
-    ::unlink(dst_path.c_str());
-    return -EIO;
+  EVP_MD_CTX *ctx = nullptr;
+  if (!fast_fingerprint) {
+    ctx = EVP_MD_CTX_new();
+    if (!ctx) {
+      ::close(fd);
+      ::unlink(dst_path.c_str());
+      return -ENOMEM;
+    }
+    if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+      EVP_MD_CTX_free(ctx);
+      ::close(fd);
+      ::unlink(dst_path.c_str());
+      return -EIO;
+    }
   }
 
   std::unique_ptr<char[]> buf(new char[kCopyBufSize]);
@@ -215,7 +225,7 @@ int copy_source_to_file_and_hash(UploadSource *src, const std::string &dst_path,
       r = n < 0 ? static_cast<int>(n) : -EIO;
       break;
     }
-    if (EVP_DigestUpdate(ctx, buf.get(), want) != 1) {
+    if (ctx && EVP_DigestUpdate(ctx, buf.get(), want) != 1) {
       r = -EIO;
       break;
     }
@@ -227,19 +237,20 @@ int copy_source_to_file_and_hash(UploadSource *src, const std::string &dst_path,
   unsigned char digest[EVP_MAX_MD_SIZE];
   unsigned int dlen = 0;
   if (r == 0) {
-    if (EVP_DigestFinal_ex(ctx, digest, &dlen) != 1) {
+    if (ctx && EVP_DigestFinal_ex(ctx, digest, &dlen) != 1) {
       r = -EIO;
     } else if (::fsync(fd) != 0) {
       r = -errno;
     }
   }
-  EVP_MD_CTX_free(ctx);
+  if (ctx) EVP_MD_CTX_free(ctx);
   ::close(fd);
   if (r < 0) {
     ::unlink(dst_path.c_str());
     return r;
   }
-  *sha256_hex = to_hex(digest, dlen);
+  *sha256_hex =
+      fast_fingerprint ? ("fast:" + std::to_string(total)) : to_hex(digest, dlen);
   return 0;
 }
 
@@ -350,11 +361,13 @@ int compute_fd_sha256(int fd, uint64_t size, std::string *hex_out) {
 
 UploadJournal::UploadJournal(std::string dir, Provider provider,
                              uint64_t min_free_bytes,
-                             uint64_t max_failed_entries)
+                             uint64_t max_failed_entries,
+                             bool fast_fingerprint)
     : dir_(std::move(dir)),
       provider_(provider),
       min_free_bytes_(min_free_bytes),
-      max_failed_entries_(max_failed_entries) {}
+      max_failed_entries_(max_failed_entries),
+      fast_fingerprint_(fast_fingerprint) {}
 
 UploadJournal::~UploadJournal() {
   if (lock_fd_ >= 0) {
@@ -727,7 +740,7 @@ int UploadJournal::begin_upload(const std::string &norm_path,
     }
   }
 
-  if (!candidate_id.empty()) {
+  if (!candidate_id.empty() && !fast_fingerprint_) {
     std::string hash;
     int hr = compute_source_sha256(src, &hash);
     if (hr < 0) return hr;
@@ -766,7 +779,8 @@ int UploadJournal::begin_upload(const std::string &norm_path,
   }
 
   std::string sha256;
-  int cr = copy_source_to_file_and_hash(src, data_path(new_id), &sha256);
+  int cr = copy_source_to_file_and_hash(src, data_path(new_id), &sha256,
+                                        fast_fingerprint_);
   if (cr < 0) {
     LOG_ERROR("failed to persist staging payload to journal `: errno `",
               data_path(new_id), -cr);
@@ -836,7 +850,8 @@ int UploadJournal::enqueue_async_upload(const std::string &norm_path,
   }
 
   std::string sha256;
-  int cr = copy_source_to_file_and_hash(src, data_path(new_id), &sha256);
+  int cr = copy_source_to_file_and_hash(src, data_path(new_id), &sha256,
+                                        fast_fingerprint_);
   if (cr < 0) {
     LOG_ERROR("failed to persist async writeback payload `: errno `",
               data_path(new_id), -cr);

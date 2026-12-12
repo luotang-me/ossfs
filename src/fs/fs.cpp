@@ -1217,8 +1217,10 @@ int OssFs::creat(uint64_t parent, std::string_view name, int flags, mode_t mode,
                  struct stat *stbuf, void **fh) {
   LOG_INFO("create. parent: `, name: `, flags: `, append: `", parent, name,
            flags, (flags & O_APPEND) > 0);
+  (void)umask;
+  mode_t eff_mode = options_.has_umask ? (mode & ~options_.umask) : mode;
   return create_internal(parent, name, flags, nodeid, stbuf, fh,
-                         InodeType::kFile, "", mode & kPermMask, uid, gid);
+                         InodeType::kFile, "", eff_mode & kPermMask, uid, gid);
 }
 
 // inode's wlock
@@ -1235,7 +1237,16 @@ int OssFs::open(uint64_t nodeid, int flags, void **fh, bool *keep_page_cache) {
 
   // TODO: we also head object when try to append to non-zero file, merge
   // them in one head request.
-  if (options_.close_to_open && !inode->is_dirty) {
+  bool open_cache_fresh = false;
+  if (options_.open_cache_sec > 0 && inode->attr_time > 0) {
+    time_t now_s = time(nullptr);
+    if (now_s >= inode->attr_time &&
+        static_cast<uint64_t>(now_s - inode->attr_time) <
+            options_.open_cache_sec) {
+      open_cache_fresh = true;
+    }
+  }
+  if (options_.close_to_open && !inode->is_dirty && !open_cache_fresh) {
     struct stat stbuf = {};
     CompactEtag remote_etag;
     int r = stat_remote(full_path, &stbuf, &remote_etag);
@@ -1551,8 +1562,10 @@ int OssFs::mkdir(uint64_t parent, std::string_view name, mode_t mode, uid_t uid,
                  gid_t gid, mode_t umask, uint64_t *nodeid,
                  struct stat *stbuf) {
   LOG_INFO("mkdir. parent: `, name: `", parent, name);
+  (void)umask;
+  mode_t eff_mode = options_.has_umask ? (mode & ~options_.umask) : mode;
   return create_internal(parent, name, 0, nodeid, stbuf, nullptr,
-                         InodeType::kDir, "", mode & kPermMask, uid, gid);
+                         InodeType::kDir, "", eff_mode & kPermMask, uid, gid);
 }
 
 // parent's rlock + inode's wlock
@@ -1965,6 +1978,25 @@ ssize_t OssFs::read(uint64_t nodeid, void *fh, size_t size, off_t off,
     free(mem);
   }
   return r;
+}
+
+ssize_t OssFs::try_get_read_cache_fd(uint64_t nodeid, void * /*fh*/,
+                                     size_t size, off_t off, int *fd_out,
+                                     off_t *fd_off_out) {
+  if (!is_cloud_drive_mode() || size == 0 || off < 0 || !fd_out ||
+      !fd_off_out) {
+    return -ENOSYS;
+  }
+  GET_INODE_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(nodeid);
+  if (!ref.inode || ref.inode->is_dir()) return -ENOENT;
+  FileInode *inode = static_cast<FileInode *>(ref.inode);
+  std::shared_lock<std::shared_mutex> l(inode->inode_lock);
+  if (inode->is_stale || inode->is_dirty || inode->rw_ctx != nullptr) {
+    return -ENOENT;
+  }
+  return PERFORM_BACKGROUND_OBJ_REQUEST(this, try_get_cached_read_fd,
+                                        ref.inode_path, off, size, fd_out,
+                                        fd_off_out);
 }
 
 ssize_t OssFs::write(uint64_t nodeid, void *fh, const char *buf, size_t size,

@@ -162,6 +162,9 @@ struct OssFsOptions {
   uid_t uid = 0;
   mode_t dir_mode = 0755;
   mode_t file_mode = 0644;
+  bool has_umask = false;
+  mode_t umask = 0;
+  uint64_t open_cache_sec = 0;
   bool readonly = false;
 
   uint64_t inode_cache_eviction_threshold = 0;
@@ -240,6 +243,9 @@ class OssFs : public IFileSystemFuseLL {
             struct stat *stbuf, void **fh) override;
   ssize_t read(uint64_t nodeid, void *fh, size_t size, off_t off,
                std::function<void(void *buf, size_t size)> read_cb) override;
+  ssize_t try_get_read_cache_fd(uint64_t nodeid, void *fh, size_t size,
+                                off_t off, int *fd_out,
+                                off_t *fd_off_out) override;
   ssize_t write(uint64_t nodeid, void *fh, const char *buf, size_t size,
                 off_t off) override;
   ssize_t write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,

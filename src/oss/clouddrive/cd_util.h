@@ -20,6 +20,7 @@
 #include <time.h>
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -129,6 +130,11 @@ struct DriveItem {
   std::string description;
   bool starred = false;
   std::string folder_color_rgb;
+  // Round-2 P2: custom key-value properties & contentRestrictions locking.
+  std::map<std::string, std::string> properties;
+  std::map<std::string, std::string> app_properties;
+  bool content_restricted = false;
+  std::string content_restriction_reason;
 
   const std::string &effective_id() const {
     return shortcut_target_id.empty() ? id : shortcut_target_id;

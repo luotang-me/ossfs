@@ -387,6 +387,19 @@ struct CloudDriveConfig {
   bool rolling_sa = false;
   bool fast_list_flat = false;
   bool filter_personal_vault = true;
+  // Round-2 P2 options:
+  bool mv_keep_target = false;
+  uint64_t v2_download_min_size = 0;
+  std::string special_folder;
+  std::string upload_conflict_behavior = "replace";
+  std::string cookie_bduss;
+  std::string cookie_stoken;
+  bool enable_http3 = false;
+  bool vfs_used_is_size = false;
+  bool fast_fingerprint = false;
+  std::string crypt_password;
+  std::string crypt_salt;
+  std::string crypt_filename_encryption = "standard";
   uint64_t large_file_read_only = 0;
   std::string ignore_patterns;
   uint64_t disk_space_total_size = 0;
