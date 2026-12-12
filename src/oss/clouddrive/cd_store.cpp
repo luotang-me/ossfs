@@ -900,12 +900,16 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     }
     // Attempt immediate recursive warm-up when a store factory/worker is ready;
     // fall back to scheduled poll otherwise.
-    bool has_factory = false;
+    bool has_worker = false;
     {
       std::lock_guard<std::mutex> lk(admin_rpc_mu);
-      has_factory = static_cast<bool>(admin_store_factory);
+      has_worker = static_cast<bool>(admin_store_factory);
     }
-    if (has_factory) {
+    if (!has_worker) {
+      std::lock_guard<std::mutex> lk(async_mu);
+      has_worker = has_async_worker_opts;
+    }
+    if (has_worker && !shutting_down.load(std::memory_order_acquire)) {
       int dirs = run_admin_store_op([&](CloudDriveStore *store) {
         return store->refresh_dir_recursive(norm, 256);
       });
