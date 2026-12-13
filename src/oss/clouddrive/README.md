@@ -590,10 +590,26 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
   8-thread 4 KiB random IOPS `49.7k → 1,635k IOPS` with `824×` lower P99
   `1,153.6 → 1.4 µs`, `2.60×` `open+4K+close` `7.2k → 18.7k ops/s` (`53.6 µs`),
   and `7.80×` `mmap()` `1,141 → 8,900 MB/s`, matching/exceeding Linux 6.9+
-  `FUSE_PASSTHROUGH`), alongside self-contained HTTP/3 + patched custom
-  `libfuse3.so.4` + `libossfs2_bypass.so` `DESTDIR` `cmake --install` packaging
-  (verified `ZERO_OPT_LEAK_OK` under empty `LD_LIBRARY_PATH`); not yet verified
-  against live OneDrive for Business / SharePoint, Google Workspace Shared
-  Drives / Service Accounts, or a standing 24-hour wall-clock soak (covered by
-  offline unit, mock-server, and accelerated multi-thread soak tests).
+  `FUSE_PASSTHROUGH`), **`libfuse 3.19.0-rc0` & Linux 7.3+ `FUSE_IO_URING`
+  Buffer Pools / Conn Flags & Smooth Upgrade dir-handle hardening**
+  (`--fuse_io_uring_bufpool={auto|on|off}` negotiating `FUSE_CAP_IO_URING_BUFPOOL`
+  + `FUSE_IO_URING_CMD_ADD_BUFPOOL` + `IORING_REGISTER_BUFFERS` fixed buffers on
+  Linux 7.3.5, automatic `FUSE_CONN_FLAG_SINGLE_ISSUER` when
+  `--fuse_io_uring_async_workers=0` lifting 8T `getxattr` to `82,114 IOPS` and
+  cutting 1024×4 KiB write latency by `44.0%`, `--fuse_no_interrupt` setting
+  `FUSE_CONN_FLAG_NO_INTERRUPT` — enabled by default in `--profile=ai-training` —
+  lifting `/dev/fuse` 8T 4 KiB / 64 KiB / `getxattr` by `+19.3% / +25.9% / +12.3%`,
+  upstream Issue #1443 SQ-lock fix & `eventfd` drain documented in
+  `patches/README.md`, `open_dir_handles` snapshot/remapping eliminating
+  post-upgrade `FUSE_RELEASEDIR` stale-pointer `SIGSEGV` with
+  `DMESG_SEGFAULT_DELTA=0`, 3-way `libfuse 3.19.0-rc0 / 3.18.3 / 3.16.2`
+  `-Wall -Werror` clean, and 3/3 live OneDrive / Google Drive / Baidu Netdisk
+  regression smoke PASS with `uring_bufpool=1` + `passthrough=1` + live
+  `libossfs2_bypass.so` `hits=1`), alongside self-contained HTTP/3 + custom
+  `libfuse3.so.4` (`3.19.0-rc0`) + `libossfs2_bypass.so` `DESTDIR`
+  `cmake --install` packaging (verified `ZERO_OPT_LEAK_OK` under empty
+  `LD_LIBRARY_PATH`); not yet verified against live OneDrive for Business /
+  SharePoint, Google Workspace Shared Drives / Service Accounts, or a standing
+  24-hour wall-clock soak (covered by offline unit, mock-server, and accelerated
+  multi-thread soak tests).
 - OneNote packages remain read-only when `expose_onenote_files=true` (hidden by default).

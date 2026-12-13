@@ -126,6 +126,8 @@ DECLARE_bool(fuse_passthrough);
 DECLARE_string(fuse_io_uring);
 DECLARE_uint32(fuse_io_uring_q_depth);
 DECLARE_int32(fuse_io_uring_async_workers);
+DECLARE_string(fuse_io_uring_bufpool);
+DECLARE_bool(fuse_no_interrupt);
 DECLARE_bool(fuse_direct_io_allow_mmap);
 DECLARE_bool(readdirplus);
 DECLARE_bool(ignore_fsync);

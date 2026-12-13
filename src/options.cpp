@@ -206,6 +206,23 @@ static bool validate_fuse_io_uring_async_workers(const char *flagname,
 DEFINE_validator(fuse_io_uring_async_workers,
                  &validate_fuse_io_uring_async_workers);
 
+DEFINE_OPTION(fuse_io_uring_bufpool, string, "auto",
+              "FUSE-over-io_uring kernel-managed fixed buffer pool mode "
+              "(Linux 7.3+ & libfuse 3.19+): off, auto (enable when both "
+              "libfuse and kernel advertise FUSE_CAP_IO_URING_BUFPOOL), or on",
+              kFileSystemOptions, false, true, kModeAll);
+static bool validate_fuse_io_uring_bufpool(const char *flagname,
+                                           const std::string &value) {
+  return value == "off" || value == "auto" || value == "on";
+}
+DEFINE_validator(fuse_io_uring_bufpool, &validate_fuse_io_uring_bufpool);
+
+DEFINE_OPTION(fuse_no_interrupt, bool, false,
+              "Set libfuse 3.19+ FUSE_CONN_FLAG_NO_INTERRUPT to skip per-"
+              "request global interrupt-list mutex tracking on /dev/fuse "
+              "mounts (recommended for non-interactive AI training workloads)",
+              kFileSystemOptions, false, true, kModeAll);
+
 DEFINE_OPTION(fuse_direct_io_allow_mmap, bool, true,
               "Negotiate FUSE_CAP_DIRECT_IO_ALLOW_MMAP (Linux 6.2+) so mmap() "
               "remains supported when --direct_io=true is enabled",

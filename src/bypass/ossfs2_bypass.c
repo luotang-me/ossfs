@@ -523,9 +523,14 @@ static void ossfs2_bypass_fini(void) {
   uint64_t m = atomic_load_explicit(&g_misses, memory_order_relaxed);
   uint64_t f = atomic_load_explicit(&g_fallbacks, memory_order_relaxed);
   if (h + m + f > 0) {
-    fprintf(stderr,
-            "[ossfs2_bypass] hits=%llu misses=%llu fallbacks=%llu\n",
-            (unsigned long long)h, (unsigned long long)m,
-            (unsigned long long)f);
+    char buf[128];
+    int len = snprintf(buf, sizeof(buf),
+                       "[ossfs2_bypass] hits=%llu misses=%llu fallbacks=%llu\n",
+                       (unsigned long long)h, (unsigned long long)m,
+                       (unsigned long long)f);
+    if (len > 0) {
+      ssize_t wn = write(STDERR_FILENO, buf, (size_t)len);
+      (void)wn;
+    }
   }
 }

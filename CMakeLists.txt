@@ -136,6 +136,8 @@ set(OSSFS_LIBFUSE_PREFIX "" CACHE PATH
   "Optional custom libfuse3 installation prefix (e.g. libfuse 3.18+ with passthrough & io_uring)")
 set(OSSFS_CUSTOM_LIBFUSE FALSE)
 if (OSSFS_LIBFUSE_PREFIX)
+  unset(OSSFS_CUSTOM_LIBFUSE_INCLUDE_DIR CACHE)
+  unset(OSSFS_CUSTOM_LIBFUSE_LIBRARY CACHE)
   find_path(OSSFS_CUSTOM_LIBFUSE_INCLUDE_DIR fuse3/fuse_lowlevel.h
     PATHS "${OSSFS_LIBFUSE_PREFIX}/include" NO_DEFAULT_PATH)
   find_library(OSSFS_CUSTOM_LIBFUSE_LIBRARY NAMES fuse3

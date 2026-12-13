@@ -199,11 +199,29 @@ TEST(OptionModes, HigherKernelFuseOptionsAndValidators) {
       gflags::SetCommandLineOption("fuse_io_uring_async_workers", "512")
           .empty());
 
+  const std::string orig_bufpool = FLAGS_fuse_io_uring_bufpool;
+  const bool orig_no_intr = FLAGS_fuse_no_interrupt;
+  EXPECT_EQ(find_mode("fuse_io_uring_bufpool"), kModeAll);
+  EXPECT_EQ(find_mode("fuse_no_interrupt"), kModeAll);
+  EXPECT_FALSE(
+      gflags::SetCommandLineOption("fuse_io_uring_bufpool", "auto").empty());
+  EXPECT_FALSE(
+      gflags::SetCommandLineOption("fuse_io_uring_bufpool", "on").empty());
+  EXPECT_FALSE(
+      gflags::SetCommandLineOption("fuse_io_uring_bufpool", "off").empty());
+  EXPECT_TRUE(
+      gflags::SetCommandLineOption("fuse_io_uring_bufpool", "invalid").empty());
+  EXPECT_FALSE(
+      gflags::SetCommandLineOption("fuse_no_interrupt", "true").empty());
+
   gflags::SetCommandLineOption("fuse_io_uring", orig_uring.c_str());
   gflags::SetCommandLineOption("fuse_io_uring_q_depth",
                                std::to_string(orig_qd).c_str());
   gflags::SetCommandLineOption("fuse_io_uring_async_workers",
                                std::to_string(orig_async_workers).c_str());
+  gflags::SetCommandLineOption("fuse_io_uring_bufpool", orig_bufpool.c_str());
+  gflags::SetCommandLineOption("fuse_no_interrupt",
+                               orig_no_intr ? "true" : "false");
 }
 
 TEST(OptionModes, FuseIoUringSysfsProbe) {
@@ -462,6 +480,7 @@ TEST(OptionModes, SmoothUpgradeStateJsonAndScmRightsFdPassing) {
   st.next_nodeid = 42;
   st.open_handles.push_back({0x12345678ULL, 11, O_RDONLY});
   st.open_handles.push_back({0x87654321ULL, 12, O_RDWR});
+  st.open_dir_handles.push_back({0xABCDEF01ULL, 10});
 
   OssFileSystem::OssFs::UpgradeInodeSnapshot dir_snap;
   dir_snap.nodeid = 10;
@@ -509,6 +528,9 @@ TEST(OptionModes, SmoothUpgradeStateJsonAndScmRightsFdPassing) {
   ASSERT_EQ(loaded.open_handles.size(), 2u);
   EXPECT_EQ(loaded.open_handles[0].old_fh, 0x12345678ULL);
   EXPECT_EQ(loaded.open_handles[0].nodeid, 11u);
+  ASSERT_EQ(loaded.open_dir_handles.size(), 1u);
+  EXPECT_EQ(loaded.open_dir_handles[0].old_fh, 0xABCDEF01ULL);
+  EXPECT_EQ(loaded.open_dir_handles[0].nodeid, 10u);
   ASSERT_EQ(loaded.inodes.size(), 2u);
   EXPECT_EQ(loaded.inodes[0].name, "dir\"with\\quotes");
   EXPECT_EQ(loaded.inodes[0].lookup_cnt, 3u);

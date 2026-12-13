@@ -71,6 +71,52 @@ static std::shared_mutex g_upgraded_fhs_mu;
 static std::unordered_map<uint64_t, void *> g_upgraded_fhs;
 static std::atomic<bool> g_has_upgraded_fhs{false};
 
+static std::mutex g_live_dir_fhs_mu;
+static std::unordered_map<uint64_t, FuseLiveDirHandleInfo> g_live_dir_fhs;
+static std::shared_mutex g_upgraded_dir_fhs_mu;
+static std::unordered_map<uint64_t, void *> g_upgraded_dir_fhs;
+static std::atomic<bool> g_has_upgraded_dir_fhs{false};
+
+static inline void register_live_dir_fh(uint64_t raw_fh, uint64_t nodeid) {
+  std::lock_guard<std::mutex> lk(g_live_dir_fhs_mu);
+  g_live_dir_fhs[raw_fh] = FuseLiveDirHandleInfo{raw_fh, nodeid};
+}
+
+static inline void unregister_live_dir_fh(uint64_t raw_fh) {
+  std::lock_guard<std::mutex> lk(g_live_dir_fhs_mu);
+  g_live_dir_fhs.erase(raw_fh);
+}
+
+static inline void *resolve_fuse_dir_fh(uint64_t raw_fh) {
+  if (__builtin_expect(g_has_upgraded_dir_fhs.load(std::memory_order_acquire),
+                       0)) {
+    std::shared_lock<std::shared_mutex> lk(g_upgraded_dir_fhs_mu);
+    auto it = g_upgraded_dir_fhs.find(raw_fh);
+    if (it != g_upgraded_dir_fhs.end()) {
+      return it->second;
+    }
+  }
+  return reinterpret_cast<void *>(raw_fh);
+}
+
+static inline void *take_and_unregister_fuse_dir_fh(uint64_t raw_fh) {
+  unregister_live_dir_fh(raw_fh);
+  if (__builtin_expect(g_has_upgraded_dir_fhs.load(std::memory_order_acquire),
+                       0)) {
+    std::unique_lock<std::shared_mutex> lk(g_upgraded_dir_fhs_mu);
+    auto it = g_upgraded_dir_fhs.find(raw_fh);
+    if (it != g_upgraded_dir_fhs.end()) {
+      void *real_fh = it->second;
+      g_upgraded_dir_fhs.erase(it);
+      if (g_upgraded_dir_fhs.empty()) {
+        g_has_upgraded_dir_fhs.store(false, std::memory_order_release);
+      }
+      return real_fh;
+    }
+  }
+  return reinterpret_cast<void *>(raw_fh);
+}
+
 static inline void register_live_fh(uint64_t raw_fh, uint64_t nodeid,
                                     int32_t flags) {
   std::lock_guard<std::mutex> lk(g_live_fhs_mu);
@@ -146,6 +192,42 @@ void clear_upgraded_fuse_handles() {
   {
     std::lock_guard<std::mutex> lk(g_live_fhs_mu);
     g_live_fhs.clear();
+  }
+  {
+    std::unique_lock<std::shared_mutex> lk(g_upgraded_dir_fhs_mu);
+    g_upgraded_dir_fhs.clear();
+    g_has_upgraded_dir_fhs.store(false, std::memory_order_release);
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_live_dir_fhs_mu);
+    g_live_dir_fhs.clear();
+  }
+}
+
+std::vector<FuseLiveDirHandleInfo> snapshot_fuse_live_dir_handles() {
+  std::lock_guard<std::mutex> lk(g_live_dir_fhs_mu);
+  std::vector<FuseLiveDirHandleInfo> out;
+  out.reserve(g_live_dir_fhs.size());
+  for (const auto &kv : g_live_dir_fhs) {
+    out.push_back(kv.second);
+  }
+  return out;
+}
+
+void install_upgraded_fuse_dir_handles(
+    const std::unordered_map<uint64_t, void *> &remapped,
+    const std::vector<FuseLiveDirHandleInfo> &live_info) {
+  {
+    std::unique_lock<std::shared_mutex> lk(g_upgraded_dir_fhs_mu);
+    g_upgraded_dir_fhs = remapped;
+    g_has_upgraded_dir_fhs.store(!g_upgraded_dir_fhs.empty(),
+                                 std::memory_order_release);
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_live_dir_fhs_mu);
+    for (const auto &info : live_info) {
+      g_live_dir_fhs[info.fh] = info;
+    }
   }
 }
 
@@ -489,6 +571,22 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   }
 #endif
 
+#ifdef FUSE_CAP_IO_URING_BUFPOOL
+  if (fuse_options.io_uring == FuseIoUringMode::kOff ||
+      fuse_options.io_uring_bufpool == FuseIoUringMode::kOff ||
+      !fuse_cap_wanted(conn, FUSE_CAP_OVER_IO_URING)) {
+    fuse_cap_unset(conn, FUSE_CAP_IO_URING_BUFPOOL);
+  } else if (fuse_cap_supported(conn, FUSE_CAP_IO_URING_BUFPOOL)) {
+    fuse_cap_set(conn, FUSE_CAP_IO_URING_BUFPOOL);
+  }
+#endif
+
+#ifdef FUSE_CONN_FLAG_NO_INTERRUPT
+  if (fuse_options.no_interrupt) {
+    fuse_set_conn_flag(conn, FUSE_CONN_FLAG_NO_INTERRUPT);
+  }
+#endif
+
   if (fuse_options.readdirplus != ReaddirplusMode::kOff &&
       fuse_cap_supported(conn, FUSE_CAP_READDIRPLUS)) {
     fuse_cap_set(conn, FUSE_CAP_READDIRPLUS);
@@ -568,7 +666,23 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   } else {
     g_uring_async_pool.stop_and_drain();
     caps.io_uring_async_workers = 0;
+#ifdef FUSE_CONN_FLAG_SINGLE_ISSUER
+    if (caps.io_uring) {
+      // With async slow-path offload disabled, every reply executes inline on
+      // the owning ring thread, unlocking lockless SQ + registered ring fd.
+      if (fuse_set_conn_flag(conn, FUSE_CONN_FLAG_SINGLE_ISSUER)) {
+        caps.io_uring_single_issuer = true;
+      }
+    }
+#endif
   }
+#endif
+#ifdef FUSE_CAP_IO_URING_BUFPOOL
+  caps.io_uring_bufpool =
+      caps.io_uring && fuse_cap_wanted(conn, FUSE_CAP_IO_URING_BUFPOOL);
+#endif
+#ifdef FUSE_CONN_FLAG_NO_INTERRUPT
+  caps.no_interrupt = fuse_options.no_interrupt;
 #endif
   caps.clone_fd = fuse_options.clone_fd;
   {
@@ -577,11 +691,12 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   }
 
   LOG_INFO(
-      "FUSE init negotiated: proto=`.` max_bg=` cong=` max_ra=` max_write=` splice_read=` splice_write=` passthrough=` max_stack=` io_uring=` uring_async=` direct_io_mmap=` explicit_inval=` auto_inval=` async_dio=` writeback=` clone_fd=`",
+      "FUSE init negotiated: proto=`.` max_bg=` cong=` max_ra=` max_write=` splice_read=` splice_write=` passthrough=` max_stack=` io_uring=` uring_async=` uring_bufpool=` uring_single_issuer=` no_interrupt=` direct_io_mmap=` explicit_inval=` auto_inval=` async_dio=` writeback=` clone_fd=`",
       caps.proto_major, caps.proto_minor, caps.max_background,
       caps.congestion_threshold, caps.max_readahead, caps.max_write,
       caps.splice_read, caps.splice_write, caps.passthrough,
       caps.max_backing_stack_depth, caps.io_uring, caps.io_uring_async_workers,
+      caps.io_uring_bufpool, caps.io_uring_single_issuer, caps.no_interrupt,
       caps.direct_io_allow_mmap, caps.explicit_inval_data, caps.auto_inval_data,
       caps.async_dio, caps.writeback_cache, caps.clone_fd);
 }
@@ -1289,9 +1404,11 @@ static void ossfs2_opendir(fuse_req_t req, fuse_ino_t ino,
     return;
   }
 
+  register_live_dir_fh(fi->fh, ino);
   if (fuse_reply_open(req, fi) == -ENOENT) {
     // Interrupted: release dir handle since kernel won't send releasedir.
     LOG_INFO("opendir interrupted, releasing dir handle for ino: `", ino);
+    unregister_live_dir_fh(fi->fh);
     fuse_ll_fs->releasedir(ino, reinterpret_cast<void *>(fi->fh));
   }
 }
@@ -1302,7 +1419,7 @@ static void ossfs2_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
   LOG_DEBUG("READDIR. pid: `, ino: `, size: `, off: `, plus: `", get_pid(req),
             ino, size, off, plus);
   DECLARE_METRIC_LATENCY(readdir, MetricsType::kFsMetrics);
-  void *d = reinterpret_cast<void *>(fi->fh);
+  void *d = resolve_fuse_dir_fh(fi->fh);
 
   // Reuse per-worker scratch buffer across READDIR/READDIRPLUS calls to avoid
   // repeated heap allocations for 32-64 KiB kernel readdir buffers.
@@ -1346,7 +1463,7 @@ static void ossfs2_releasedir(fuse_req_t req, fuse_ino_t ino,
                               struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("RELEASEDIR. pid: `, ino: `", get_pid(req), ino);
-  void *d = reinterpret_cast<void *>(fi->fh);
+  void *d = take_and_unregister_fuse_dir_fh(fi->fh);
   int r = fuse_ll_fs->releasedir(ino, d);
   fuse_reply_err(req, -r);
 }

@@ -688,6 +688,14 @@ static void parse_fuse_options() {
   }
   fuse_opt.io_uring_q_depth = FLAGS_fuse_io_uring_q_depth;
   fuse_opt.io_uring_async_workers = FLAGS_fuse_io_uring_async_workers;
+  if (FLAGS_fuse_io_uring_bufpool == "on") {
+    fuse_opt.io_uring_bufpool = FuseIoUringMode::kOn;
+  } else if (FLAGS_fuse_io_uring_bufpool == "off") {
+    fuse_opt.io_uring_bufpool = FuseIoUringMode::kOff;
+  } else {
+    fuse_opt.io_uring_bufpool = FuseIoUringMode::kAuto;
+  }
+  fuse_opt.no_interrupt = FLAGS_fuse_no_interrupt;
   fuse_opt.direct_io_allow_mmap = FLAGS_fuse_direct_io_allow_mmap;
   fuse_opt.readdirplus =
       FLAGS_readdirplus ? ReaddirplusMode::kOn : ReaddirplusMode::kOff;
@@ -1099,7 +1107,9 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         oss_fs_raw->import_upgrade_inodes(up_state.inodes, up_state.next_nodeid);
     std::unordered_map<uint64_t, void *> remapped;
     std::vector<FuseLiveHandleInfo> live_info;
-    if (!up_state.open_handles.empty()) {
+    std::unordered_map<uint64_t, void *> remapped_dirs;
+    std::vector<FuseLiveDirHandleInfo> live_dir_info;
+    if (!up_state.open_handles.empty() || !up_state.open_dir_handles.empty()) {
       std::thread reopen_th([&]() {
         photon::block_all_signal();
         photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
@@ -1120,14 +1130,29 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                 oh.old_fh, oh.nodeid, orr);
           }
         }
+        for (const auto &dh : up_state.open_dir_handles) {
+          struct fuse_file_info dfi {};
+          int drr = fs->opendir(dh.nodeid, &dfi);
+          if (drr == 0 && dfi.fh != 0) {
+            remapped_dirs[dh.old_fh] = reinterpret_cast<void *>(dfi.fh);
+            live_dir_info.push_back(
+                FuseLiveDirHandleInfo{dh.old_fh, dh.nodeid});
+          } else {
+            LOG_WARN(
+                "Smooth upgrade failed to reopen dir handle old_fh=` nodeid=` err=`",
+                dh.old_fh, dh.nodeid, drr);
+          }
+        }
       });
       reopen_th.join();
     }
     install_upgraded_fuse_handles(remapped, live_info);
+    install_upgraded_fuse_dir_handles(remapped_dirs, live_dir_info);
     OssFileSystem::replay_fuse_init_for_upgrade(session, up_state);
     LOG_INFO(
-        "Smooth upgrade takeover ready: restored_inodes=` reopened_handles=`/`",
-        restored_inodes, remapped.size(), up_state.open_handles.size());
+        "Smooth upgrade takeover ready: restored_inodes=` reopened_handles=`/` reopened_dir_handles=`/`",
+        restored_inodes, remapped.size(), up_state.open_handles.size(),
+        remapped_dirs.size(), up_state.open_dir_handles.size());
     if (FLAGS_upgrade_ready_fd >= 0) {
       std::string ok_msg = "OK " + std::to_string(::getpid()) + "\n";
       ssize_t wn =
@@ -1307,6 +1332,10 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     for (const auto &lh : snapshot_fuse_live_handles()) {
       st.open_handles.push_back(
           OssFileSystem::FuseUpgradeOpenHandle{lh.fh, lh.nodeid, lh.flags});
+    }
+    for (const auto &ldh : snapshot_fuse_live_dir_handles()) {
+      st.open_dir_handles.push_back(
+          OssFileSystem::FuseUpgradeOpenDirHandle{ldh.fh, ldh.nodeid});
     }
 
     std::string save_err;
@@ -2273,6 +2302,11 @@ int main(int argc, char *argv[]) {
       std::string qd_opt =
           "-oio_uring_q_depth=" + std::to_string(FLAGS_fuse_io_uring_q_depth);
       fuse_opt_add_arg(&args, qd_opt.c_str());
+#ifdef FUSE_CAP_IO_URING_BUFPOOL
+      if (FLAGS_fuse_io_uring_bufpool != "off") {
+        fuse_opt_add_arg(&args, "-oio_uring_bufpool");
+      }
+#endif
     }
 #else
     if (FLAGS_fuse_io_uring == "on") {

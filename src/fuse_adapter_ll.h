@@ -56,11 +56,13 @@ struct FuseLLOptions {
   uint32_t congestion_threshold = 0;  // 0 = auto 75% of max_background
   uint32_t max_readahead = 64U * 1024U * 1024U;
   uint32_t max_write = 1024U * 1024U;
-  // P1/P2 higher-kernel FUSE evolution options (Linux 6.2+/6.9+/6.14+):
+  // P1/P2 higher-kernel FUSE evolution options (Linux 6.2+/6.9+/6.14+/7.3+):
   bool passthrough = true;
   FuseIoUringMode io_uring = FuseIoUringMode::kAuto;
   uint32_t io_uring_q_depth = 16;
   int32_t io_uring_async_workers = -1;
+  FuseIoUringMode io_uring_bufpool = FuseIoUringMode::kAuto;
+  bool no_interrupt = false;
   bool direct_io_allow_mmap = true;
 };
 
@@ -82,6 +84,9 @@ struct FuseNegotiatedCaps {
   bool direct_io_allow_mmap = false;
   bool passthrough = false;
   bool io_uring = false;
+  bool io_uring_bufpool = false;
+  bool io_uring_single_issuer = false;
+  bool no_interrupt = false;
   bool clone_fd = false;
 };
 
@@ -91,13 +96,22 @@ struct FuseLiveHandleInfo {
   int32_t flags = 0;
 };
 
+struct FuseLiveDirHandleInfo {
+  uint64_t fh = 0;
+  uint64_t nodeid = 0;
+};
+
 FuseNegotiatedCaps get_fuse_negotiated_caps();
 
-// Smooth upgrade live-handle tracking & legacy-fh remapping.
+// Smooth upgrade live-handle tracking & legacy-fh remapping (files & dirs).
 std::vector<FuseLiveHandleInfo> snapshot_fuse_live_handles();
 void install_upgraded_fuse_handles(
     const std::unordered_map<uint64_t, void *> &remapped,
     const std::vector<FuseLiveHandleInfo> &live_info);
+std::vector<FuseLiveDirHandleInfo> snapshot_fuse_live_dir_handles();
+void install_upgraded_fuse_dir_handles(
+    const std::unordered_map<uint64_t, void *> &remapped,
+    const std::vector<FuseLiveDirHandleInfo> &live_info);
 void clear_upgraded_fuse_handles();
 
 // Signals the active FUSE loop to stop cleanly for smooth upgrade handoff

@@ -48,6 +48,11 @@ struct FuseUpgradeOpenHandle {
   int32_t flags = 0;
 };
 
+struct FuseUpgradeOpenDirHandle {
+  uint64_t old_fh = 0;
+  uint64_t nodeid = 0;
+};
+
 struct FuseUpgradeState {
   uint32_t version = 1;
   uint32_t proto_major = 7;
@@ -66,6 +71,7 @@ struct FuseUpgradeState {
   bool passthrough = false;
   uint64_t next_nodeid = 2;
   std::vector<FuseUpgradeOpenHandle> open_handles;
+  std::vector<FuseUpgradeOpenDirHandle> open_dir_handles;
   std::vector<OssFs::UpgradeInodeSnapshot> inodes;
 };
 
@@ -457,6 +463,12 @@ inline bool save_upgrade_state_file(const std::string &path,
        << ", \"flags\": " << oh.flags << "}"
        << (i + 1 < st.open_handles.size() ? "," : "") << "\n";
   }
+  os << "  ],\n  \"open_dir_handles\": [\n";
+  for (size_t i = 0; i < st.open_dir_handles.size(); ++i) {
+    const auto &dh = st.open_dir_handles[i];
+    os << "    {\"old_fh\": " << dh.old_fh << ", \"nodeid\": " << dh.nodeid
+       << "}" << (i + 1 < st.open_dir_handles.size() ? "," : "") << "\n";
+  }
   os << "  ],\n  \"inodes\": [\n";
   for (size_t i = 0; i < st.inodes.size(); ++i) {
     const auto &in = st.inodes[i];
@@ -615,6 +627,36 @@ inline bool load_upgrade_state_file(const std::string &path,
               jp.consume('}');
             }
             st.open_handles.push_back(oh);
+            if (jp.consume(']')) break;
+            if (!jp.consume(',')) return false;
+          }
+        } else {
+          jp.consume(']');
+        }
+      } else if (key == "open_dir_handles") {
+        if (!jp.consume('[')) return false;
+        if (!jp.peek(']')) {
+          while (true) {
+            if (!jp.consume('{')) return false;
+            FuseUpgradeOpenDirHandle dh;
+            if (!jp.peek('}')) {
+              while (true) {
+                std::string dk;
+                if (!jp.parse_string(&dk) || !jp.consume(':')) return false;
+                if (dk == "old_fh") {
+                  if (!jp.parse_uint64(&dh.old_fh)) return false;
+                } else if (dk == "nodeid") {
+                  if (!jp.parse_uint64(&dh.nodeid)) return false;
+                } else if (!jp.skip_value()) {
+                  return false;
+                }
+                if (jp.consume('}')) break;
+                if (!jp.consume(',')) return false;
+              }
+            } else {
+              jp.consume('}');
+            }
+            st.open_dir_handles.push_back(dh);
             if (jp.consume(']')) break;
             if (!jp.consume(',')) return false;
           }
