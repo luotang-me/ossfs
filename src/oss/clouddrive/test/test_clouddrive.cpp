@@ -22,6 +22,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <photon/common/executor/executor.h>
@@ -20737,6 +20738,556 @@ TEST(CloudDriveStoreTest, SmallFileSiblingPrefetchIntoSparseReadCache) {
     ASSERT_EQ(store.try_open_full_read_cache_fd(pbuf, &fd, &ver), 0) << pbuf;
     ::close(fd);
   }
+}
+
+TEST(CloudDriveConfigTest, HighSpeedIntranetNetworkProfileAndOptions) {
+  CloudDriveConfig cfg;
+  std::string err;
+  // 1. Default profile keeps conservative WAN defaults.
+  ASSERT_EQ(parse_cloud_drive_config(
+                R"({"provider":"gdrive","client_id":"cid","client_secret":"cs","refresh_token":"rt"})",
+                &cfg, &err),
+            0)
+      << err;
+  EXPECT_EQ(cfg.network_profile, "default");
+  EXPECT_EQ(cfg.http_io_buffer_size, 256ULL * 1024);
+  EXPECT_EQ(cfg.http_max_host_connections, 16U);
+  EXPECT_EQ(cfg.http_max_cached_connections, 64U);
+  EXPECT_EQ(cfg.curl_multi_shards, 1U);
+  EXPECT_TRUE(cfg.http_tcp_nodelay);
+  EXPECT_FALSE(cfg.http_bulk_use_http1);
+  EXPECT_FALSE(cfg.enable_ktls);
+  EXPECT_TRUE(cfg.enable_zero_copy);
+  EXPECT_TRUE(cfg.tls_session_cache);
+  EXPECT_EQ(cfg.parallel_download_concurrency, 4U);
+  EXPECT_EQ(cfg.parallel_download_chunk_size, 4ULL * 1024 * 1024);
+
+  // 2. Intranet profile auto-scales buffers, connections, shards, parallel
+  //    download sizing, and bulk HTTP/1.1 striping.
+  ASSERT_EQ(parse_cloud_drive_config(
+                R"({
+                  "provider":"onedrive","client_id":"cid","refresh_token":"rt",
+                  "network_profile":"intranet",
+                  "bind_ips":"127.0.0.1, [::1], bad-ip",
+                  "http_sock_rcvbuf":16777216,
+                  "http_sock_sndbuf":16777216,
+                  "enable_ktls":true
+                })",
+                &cfg, &err),
+            0)
+      << err;
+  EXPECT_EQ(cfg.network_profile, "intranet");
+  EXPECT_EQ(cfg.http_io_buffer_size, 512ULL * 1024);
+  EXPECT_EQ(cfg.http_max_host_connections, 64U);
+  EXPECT_EQ(cfg.http_max_cached_connections, 256U);
+  EXPECT_EQ(cfg.curl_multi_shards, 1U);
+  EXPECT_TRUE(cfg.http_bulk_use_http1);
+  EXPECT_EQ(cfg.parallel_download_concurrency, 16U);
+  EXPECT_EQ(cfg.parallel_download_chunk_size, 16ULL * 1024 * 1024);
+  EXPECT_EQ(cfg.http_sock_rcvbuf, 16U * 1024 * 1024);
+  EXPECT_EQ(cfg.http_sock_sndbuf, 16U * 1024 * 1024);
+  EXPECT_TRUE(cfg.enable_ktls);
+
+  // Round-trip through to_json() preserves all high-speed tuning fields.
+  std::string serialized = cfg.to_json();
+  CloudDriveConfig cfg2;
+  ASSERT_EQ(parse_cloud_drive_config(serialized, &cfg2, &err), 0) << err;
+  EXPECT_EQ(cfg2.network_profile, "intranet");
+  EXPECT_EQ(cfg2.bind_ips, cfg.bind_ips);
+  EXPECT_EQ(cfg2.http_sock_rcvbuf, cfg.http_sock_rcvbuf);
+  EXPECT_EQ(cfg2.enable_ktls, true);
+
+  // 3. Explicit overrides & upper bounds clamping.
+  ASSERT_EQ(parse_cloud_drive_config(
+                R"({
+                  "provider":"gdrive","client_id":"cid","client_secret":"cs","refresh_token":"rt",
+                  "network_profile":"intranet",
+                  "parallel_download_concurrency":99,
+                  "parallel_download_chunk_size":134217728,
+                  "http_max_host_connections":9999,
+                  "curl_multi_shards":99,
+                  "http_bulk_use_http1":false,
+                  "enable_zero_copy":false
+                })",
+                &cfg, &err),
+            0)
+      << err;
+  EXPECT_EQ(cfg.parallel_download_concurrency, 32U);
+  EXPECT_EQ(cfg.parallel_download_chunk_size, 64ULL * 1024 * 1024);
+  EXPECT_EQ(cfg.http_max_host_connections, 512U);
+  EXPECT_EQ(cfg.curl_multi_shards, 16U);
+  EXPECT_FALSE(cfg.http_bulk_use_http1);
+  EXPECT_FALSE(cfg.enable_zero_copy);
+
+  // 4. Invalid profile rejected cleanly.
+  EXPECT_EQ(parse_cloud_drive_config(
+                R"({"provider":"onedrive","client_id":"cid","refresh_token":"rt","network_profile":"mars"})",
+                &cfg, &err),
+            -EINVAL);
+
+  // 5. parse_bind_ips_csv filters invalid entries and strips IPv6 brackets.
+  auto ips = parse_bind_ips_csv("127.0.0.1, [::1]; invalid_host  10.0.0.2");
+  ASSERT_EQ(ips.size(), 3U);
+  EXPECT_EQ(ips[0], "127.0.0.1");
+  EXPECT_EQ(ips[1], "::1");
+  EXPECT_EQ(ips[2], "10.0.0.2");
+
+  // 6. kernel_tls_supported() executes cleanly without error.
+  (void)kernel_tls_supported();
+}
+
+TEST(CloudDriveTransportTest, PhotonDirectIovecSinkAndZeroCopySendfileSplice) {
+  INIT_PHOTON();
+
+  constexpr size_t kPayloadSize = 512 * 1024;  // 512 KiB (>= 256 KiB zero-copy)
+  std::string expected(kPayloadSize, '\0');
+  for (size_t i = 0; i < kPayloadSize; ++i) {
+    expected[i] = static_cast<char>((i * 131 + 17) & 0xFF);
+  }
+  std::mutex rx_mu;
+  std::string uploaded_body;
+  std::atomic<int> accepted_conns{0};
+  std::atomic<bool> stop_srv{false};
+
+  int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  ASSERT_GE(lfd, 0);
+  int one = 1;
+  ASSERT_EQ(::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)), 0);
+  struct sockaddr_in addr {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<struct sockaddr *>(&addr),
+                   sizeof(addr)),
+            0);
+  ASSERT_EQ(::listen(lfd, 16), 0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<struct sockaddr *>(&addr),
+                          &alen),
+            0);
+  uint16_t port = ntohs(addr.sin_port);
+
+  auto send_all_fd = [](int fd, const char *p, size_t n) -> bool {
+    size_t off = 0;
+    while (off < n) {
+      ssize_t w = ::send(fd, p + off, n - off, MSG_NOSIGNAL);
+      if (w <= 0) {
+        if (w < 0 && errno == EINTR) continue;
+        return false;
+      }
+      off += static_cast<size_t>(w);
+    }
+    return true;
+  };
+
+  std::thread srv_th([&]() {
+    while (!stop_srv.load(std::memory_order_acquire)) {
+      fd_set rfds;
+      FD_ZERO(&rfds);
+      FD_SET(lfd, &rfds);
+      struct timeval tv {0, 50000};
+      int s = ::select(lfd + 1, &rfds, nullptr, nullptr, &tv);
+      if (s <= 0) continue;
+      int cfd = ::accept(lfd, nullptr, nullptr);
+      if (cfd < 0) continue;
+      accepted_conns.fetch_add(1, std::memory_order_relaxed);
+      std::string buf;
+      char tmp[16384];
+      while (!stop_srv.load(std::memory_order_acquire)) {
+        auto recv_cancelable = [&](char *dst, size_t cap) -> ssize_t {
+          while (!stop_srv.load(std::memory_order_acquire)) {
+            fd_set crfds;
+            FD_ZERO(&crfds);
+            FD_SET(cfd, &crfds);
+            struct timeval ctv {0, 50000};
+            int sr = ::select(cfd + 1, &crfds, nullptr, nullptr, &ctv);
+            if (sr < 0) {
+              if (errno == EINTR) continue;
+              return -1;
+            }
+            if (sr == 0) continue;
+            return ::recv(cfd, dst, cap, 0);
+          }
+          return 0;
+        };
+        size_t hend = buf.find("\r\n\r\n");
+        while (hend == std::string::npos) {
+          ssize_t r = recv_cancelable(tmp, sizeof(tmp));
+          if (r <= 0) goto conn_done;
+          buf.append(tmp, static_cast<size_t>(r));
+          hend = buf.find("\r\n\r\n");
+        }
+        std::string hdrs = buf.substr(0, hend);
+        size_t cl = 0;
+        size_t cp = hdrs.find("Content-Length:");
+        if (cp == std::string::npos) cp = hdrs.find("content-length:");
+        if (cp != std::string::npos) {
+          cl = std::strtoull(hdrs.c_str() + cp + 15, nullptr, 10);
+        }
+        while (buf.size() < hend + 4 + cl) {
+          ssize_t r = recv_cancelable(tmp, sizeof(tmp));
+          if (r <= 0) goto conn_done;
+          buf.append(tmp, static_cast<size_t>(r));
+        }
+        std::string body = buf.substr(hend + 4, cl);
+        buf.erase(0, hend + 4 + cl);
+
+        if (hdrs.rfind("GET /big", 0) == 0) {
+          char rh[256];
+          int rn = snprintf(rh, sizeof(rh),
+                            "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n"
+                            "Connection: keep-alive\r\n\r\n",
+                            expected.size());
+          if (!send_all_fd(cfd, rh, static_cast<size_t>(rn)) ||
+              !send_all_fd(cfd, expected.data(), expected.size())) {
+            break;
+          }
+        } else if (hdrs.rfind("PUT /up", 0) == 0) {
+          {
+            std::lock_guard<std::mutex> lk(rx_mu);
+            uploaded_body = std::move(body);
+          }
+          const char *resp_s =
+              "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n"
+              "Connection: keep-alive\r\n\r\n{\"ok\":123}";
+          if (!send_all_fd(cfd, resp_s, strlen(resp_s))) break;
+        } else {
+          const char *resp_s =
+              "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n"
+              "Connection: keep-alive\r\n\r\n";
+          if (!send_all_fd(cfd, resp_s, strlen(resp_s))) break;
+        }
+      }
+    conn_done:
+      ::close(cfd);
+    }
+  });
+  DEFER({
+    stop_srv.store(true, std::memory_order_release);
+    ::shutdown(lfd, SHUT_RDWR);
+    if (srv_th.joinable()) srv_th.join();
+    ::close(lfd);
+  });
+
+  PhotonTransportOptions topts;
+  topts.verify_peer = false;
+  topts.io_buffer_size = 256 * 1024;
+  topts.enable_zero_copy = true;
+  topts.bind_ips = {"127.0.0.1"};
+  PhotonHttpTransport transport(topts);
+
+  // 1. P0 Direct zero-extra-copy download into multi-segment IovecSink.
+  {
+    std::string p1(100 * 1024, '\0');
+    std::string p2(200 * 1024, '\0');
+    std::string p3(kPayloadSize - 300 * 1024, '\0');
+    struct iovec iovs[3] = {
+        {p1.data(), p1.size()},
+        {p2.data(), p2.size()},
+        {p3.data(), p3.size()},
+    };
+    IovecSink sink(iovs, 3);
+    HttpRequest req;
+    req.method = HttpMethod::kGet;
+    req.url = "http://127.0.0.1:" + std::to_string(port) + "/big";
+    req.sink = &sink;
+    HttpResponse resp;
+    ASSERT_EQ(transport.send(req, resp), 0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.sink_bytes, kPayloadSize);
+    EXPECT_EQ(p1 + p2 + p3, expected);
+    auto st = transport.transport_stats();
+    EXPECT_GE(st.direct_iov_reads, 1U);
+    EXPECT_EQ(st.direct_iov_bytes, kPayloadSize);
+  }
+
+  // 2. P0 Direct IovecSink overflow still returns -EIO cleanly.
+  {
+    std::string tiny(1024, '\0');
+    struct iovec iov {
+      tiny.data(), tiny.size()
+    };
+    IovecSink sink(&iov, 1);
+    HttpRequest req;
+    req.method = HttpMethod::kGet;
+    req.url = "http://127.0.0.1:" + std::to_string(port) + "/big";
+    req.sink = &sink;
+    HttpResponse resp;
+    EXPECT_EQ(transport.send(req, resp), -EIO);
+  }
+
+  // 3. P0 Zero-extra-copy IovecUploadSource via writev().
+  {
+    struct iovec up_iov[2] = {
+        {const_cast<char *>(expected.data()), 128 * 1024},
+        {const_cast<char *>(expected.data()) + 128 * 1024,
+         kPayloadSize - 128 * 1024},
+    };
+    IovecUploadSource src(up_iov, 2);
+    HttpRequest req;
+    req.method = HttpMethod::kPut;
+    req.url = "http://127.0.0.1:" + std::to_string(port) + "/up";
+    req.body_source = &src;
+    req.body_offset = 0;
+    req.body_size = kPayloadSize;
+    HttpResponse resp;
+    ASSERT_EQ(transport.send(req, resp), 0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.body, "{\"ok\":123}");
+    std::lock_guard<std::mutex> lk(rx_mu);
+    EXPECT_EQ(uploaded_body, expected);
+  }
+
+  // 4. P2 Kernel Zero-Copy sendfile() upload (FdUploadSource) + splice()
+  //    download (FdSink) + keep-alive pool reuse!
+  char up_tpl[] = "/tmp/ossfs2_zc_up_XXXXXX";
+  int up_fd = ::mkstemp(up_tpl);
+  ASSERT_GE(up_fd, 0);
+  ::unlink(up_tpl);
+  DEFER(::close(up_fd));
+  ASSERT_EQ(::pwrite(up_fd, expected.data(), expected.size(), 0),
+            static_cast<ssize_t>(expected.size()));
+
+  {
+    FdUploadSource fd_src(up_fd, 0, kPayloadSize);
+    HttpRequest req;
+    req.method = HttpMethod::kPut;
+    req.url = "http://127.0.0.1:" + std::to_string(port) + "/up";
+    req.body_source = &fd_src;
+    req.body_offset = 0;
+    req.body_size = kPayloadSize;
+    HttpResponse resp;
+    ASSERT_EQ(transport.send(req, resp), 0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.body, "{\"ok\":123}");
+    auto st = transport.transport_stats();
+    EXPECT_GE(st.zero_copy_sendfile_bytes, kPayloadSize);
+    std::lock_guard<std::mutex> lk(rx_mu);
+    EXPECT_EQ(uploaded_body, expected);
+  }
+
+  char dl_tpl[] = "/tmp/ossfs2_zc_dl_XXXXXX";
+  int dl_fd = ::mkstemp(dl_tpl);
+  ASSERT_GE(dl_fd, 0);
+  ::unlink(dl_tpl);
+  DEFER(::close(dl_fd));
+
+  int conns_before = accepted_conns.load();
+  for (int pass = 0; pass < 2; ++pass) {
+    FdSink fd_sink(dl_fd, 0, kPayloadSize);
+    HttpRequest req;
+    req.method = HttpMethod::kGet;
+    req.url = "http://127.0.0.1:" + std::to_string(port) + "/big";
+    req.sink = &fd_sink;
+    HttpResponse resp;
+    ASSERT_EQ(transport.send(req, resp), 0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.sink_bytes, kPayloadSize);
+    std::string got(kPayloadSize, '\0');
+    ASSERT_EQ(::pread(dl_fd, got.data(), got.size(), 0),
+              static_cast<ssize_t>(got.size()));
+    EXPECT_EQ(got, expected);
+  }
+  auto st_final = transport.transport_stats();
+  EXPECT_GE(st_final.zero_copy_splice_bytes, kPayloadSize);
+  // Keep-alive socket returned cleanly to TCPSocketPool across zero-copy ops.
+  EXPECT_LE(accepted_conns.load() - conns_before, 1);
+}
+
+TEST(CloudDriveTransportTest, CurlMultiShardNativeEpollBindIpsAndBulkHttp1) {
+  ASSERT_TRUE(curl_http_transport_supported());
+  INIT_PHOTON();
+
+  MockCloudHttpServer server(Provider::kGoogleDrive);
+  std::string blob(256 * 1024, 'Z');
+  for (size_t i = 0; i < blob.size(); ++i) {
+    blob[i] = static_cast<char>((i * 41 + 9) & 0xFF);
+  }
+  server.add_node({"blob-1", "blob.bin", "root-id", false, false, blob, "v1"});
+  uint16_t port = server.start();
+  ASSERT_NE(port, 0);
+
+  PhotonTransportOptions topts;
+  topts.verify_peer = false;
+  topts.curl_multi_shards = 4;
+  topts.max_host_connections = 64;
+  topts.max_cached_connections = 128;
+  topts.io_buffer_size = 512 * 1024;
+  topts.tcp_nodelay = true;
+  topts.sock_rcvbuf = 512 * 1024;
+  topts.sock_sndbuf = 512 * 1024;
+  topts.bind_ips = {"127.0.0.1"};
+  topts.bulk_use_http1 = true;
+  topts.enable_ktls = true;
+  auto transport = new_curl_http_transport(topts, /*enable_http2=*/true);
+  ASSERT_NE(transport, nullptr);
+
+  // 1. Concurrent Photon coroutines across 4 native-epoll shards.
+  constexpr int kReqs = 16;
+  photon::semaphore done(0);
+  std::atomic<int> ok_cnt{0};
+  for (int i = 0; i < kReqs; ++i) {
+    photon::thread_create11([&, i]() {
+      DEFER(done.signal(1));
+      if (i % 2 == 0) {
+        std::string out(blob.size(), '\0');
+        struct iovec iov {
+          out.data(), out.size()
+        };
+        IovecSink sink(&iov, 1);
+        HttpRequest req;
+        req.method = HttpMethod::kGet;
+        req.url = "http://127.0.0.1:" + std::to_string(port) +
+                  "/drive/v3/files/blob-1?alt=media";
+        req.add_header("Authorization", "Bearer mock-tok");
+        req.sink = &sink;
+        HttpResponse resp;
+        if (transport->send(req, resp) == 0 && resp.ok() && out == blob) {
+          ok_cnt.fetch_add(1, std::memory_order_relaxed);
+        }
+      } else {
+        HttpRequest req;
+        req.method = HttpMethod::kGet;
+        req.url =
+            "http://127.0.0.1:" + std::to_string(port) + "/mock_echo_auth";
+        HttpResponse resp;
+        if (transport->send(req, resp) == 0 && resp.status == 200) {
+          ok_cnt.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  done.wait(kReqs);
+  EXPECT_EQ(ok_cnt.load(), kReqs);
+
+  // 2. Plain OS std::threads (non-Photon waiters) also share the same
+  //    multi-shard native-epoll engine cleanly! Wait via photon::semaphore so
+  //    this Photon vCPU keeps driving MockCloudHttpServer while OS threads run.
+  std::atomic<int> os_ok{0};
+  photon::semaphore os_done(0);
+  std::vector<std::thread> ths;
+  for (int i = 0; i < 8; ++i) {
+    ths.emplace_back([&]() {
+      DEFER(os_done.signal(1));
+      HttpRequest req;
+      req.method = HttpMethod::kGet;
+      req.url = "http://127.0.0.1:" + std::to_string(port) + "/mock_echo_auth";
+      HttpResponse resp;
+      if (transport->send(req, resp) == 0 && resp.status == 200) {
+        os_ok.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  os_done.wait(8);
+  for (auto &t : ths) t.join();
+  EXPECT_EQ(os_ok.load(), 8);
+
+  auto st = transport->transport_stats();
+  EXPECT_EQ(st.curl_shards, 4U);
+  EXPECT_EQ(st.total_requests, static_cast<uint64_t>(kReqs + 8));
+}
+
+TEST(CloudDriveTransportTest, PhotonTls13AndClientSessionResumption) {
+  INIT_PHOTON();
+  TempDirGuard tmp("cd_tls13_sess");
+  std::string ca_pem, leaf_cert, leaf_key;
+  ASSERT_TRUE(
+      generate_test_ca_and_leaf("IP:127.0.0.1", &ca_pem, &leaf_cert, &leaf_key));
+  std::string ca_path = tmp.path() + "/ca.pem";
+  std::string cert_path = tmp.path() + "/cert.pem";
+  std::string key_path = tmp.path() + "/key.pem";
+  {
+    std::ofstream(ca_path) << ca_pem;
+    std::ofstream(cert_path) << leaf_cert;
+    std::ofstream(key_path) << leaf_key;
+  }
+
+  SSL_CTX *sctx = SSL_CTX_new(TLS_server_method());
+  ASSERT_NE(sctx, nullptr);
+  DEFER(SSL_CTX_free(sctx));
+  SSL_CTX_set_min_proto_version(sctx, TLS1_2_VERSION);
+  ASSERT_EQ(SSL_CTX_use_certificate_file(sctx, cert_path.c_str(),
+                                         SSL_FILETYPE_PEM),
+            1);
+  ASSERT_EQ(
+      SSL_CTX_use_PrivateKey_file(sctx, key_path.c_str(), SSL_FILETYPE_PEM), 1);
+
+  int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  ASSERT_GE(lfd, 0);
+  int one = 1;
+  ASSERT_EQ(::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)), 0);
+  struct sockaddr_in addr {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<struct sockaddr *>(&addr),
+                   sizeof(addr)),
+            0);
+  ASSERT_EQ(::listen(lfd, 8), 0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<struct sockaddr *>(&addr),
+                          &alen),
+            0);
+  uint16_t port = ntohs(addr.sin_port);
+
+  std::atomic<int> tls13_handshakes{0};
+  std::atomic<int> resumed_handshakes{0};
+  std::atomic<bool> stop{false};
+  std::thread srv([&]() {
+    while (!stop.load(std::memory_order_acquire)) {
+      fd_set rfds;
+      FD_ZERO(&rfds);
+      FD_SET(lfd, &rfds);
+      struct timeval tv {0, 50000};
+      if (::select(lfd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+      int cfd = ::accept(lfd, nullptr, nullptr);
+      if (cfd < 0) continue;
+      SSL *ssl = SSL_new(sctx);
+      SSL_set_fd(ssl, cfd);
+      if (SSL_accept(ssl) == 1) {
+        if (SSL_version(ssl) == TLS1_3_VERSION) {
+          tls13_handshakes.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (SSL_session_reused(ssl) == 1) {
+          resumed_handshakes.fetch_add(1, std::memory_order_relaxed);
+        }
+        char buf[1024];
+        if (SSL_read(ssl, buf, sizeof(buf)) > 0) {
+          const char *resp =
+              "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+              "Connection: close\r\n\r\nOK";
+          SSL_write(ssl, resp, static_cast<int>(strlen(resp)));
+        }
+        SSL_shutdown(ssl);
+      }
+      SSL_free(ssl);
+      ::close(cfd);
+    }
+  });
+  DEFER({
+    stop.store(true, std::memory_order_release);
+    ::shutdown(lfd, SHUT_RDWR);
+    if (srv.joinable()) srv.join();
+    ::close(lfd);
+  });
+
+  PhotonTransportOptions topts;
+  topts.verify_peer = true;
+  topts.ca_file = ca_path;
+  PhotonHttpTransport transport(topts);
+
+  // Two sequential HTTPS requests; server sends Connection: close so request 2
+  // must open a brand-new TCP+TLS connection and resume the TLS 1.3 ticket!
+  for (int i = 0; i < 2; ++i) {
+    HttpRequest req;
+    req.method = HttpMethod::kGet;
+    req.url = "https://127.0.0.1:" + std::to_string(port) + "/ping";
+    HttpResponse resp;
+    ASSERT_EQ(transport.send(req, resp), 0) << "req " << i;
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.body, "OK");
+  }
+  EXPECT_EQ(tls13_handshakes.load(), 2);
+  EXPECT_GE(resumed_handshakes.load(), 1);
 }
 
 }  // namespace

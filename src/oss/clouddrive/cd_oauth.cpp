@@ -763,14 +763,61 @@ int CloudDriveConfig::finalize(std::string *error) {
   if (baidu_stream_precreate_slots > 2048) baidu_stream_precreate_slots = 2048;
   if (read_cache_download_streams == 0) read_cache_download_streams = 1;
   if (read_cache_download_streams > 8) read_cache_download_streams = 8;
+  network_profile = to_lower_ascii(network_profile);
+  if (network_profile.empty()) network_profile = "default";
+  if (network_profile != "default" && network_profile != "intranet") {
+    *error = "\"network_profile\" must be \"default\" or \"intranet\"";
+    return -EINVAL;
+  }
+  const bool is_intranet = (network_profile == "intranet");
+  if (is_intranet) {
+    if (!parallel_download_concurrency_explicit) {
+      parallel_download_concurrency = 16;
+    }
+    if (!parallel_download_chunk_size_explicit) {
+      parallel_download_chunk_size = 16ULL * 1024 * 1024;
+    }
+    if (!http_bulk_use_http1_explicit) {
+      http_bulk_use_http1 = true;
+    }
+  }
   if (parallel_download_concurrency == 0) parallel_download_concurrency = 1;
-  if (parallel_download_concurrency > 16) parallel_download_concurrency = 16;
+  if (parallel_download_concurrency > 32) parallel_download_concurrency = 32;
   if (parallel_download_chunk_size == 0) {
     parallel_download_chunk_size = 4ULL * 1024 * 1024;
   }
-  if (parallel_download_chunk_size > 32ULL * 1024 * 1024) {
-    parallel_download_chunk_size = 32ULL * 1024 * 1024;
+  if (parallel_download_chunk_size > 64ULL * 1024 * 1024) {
+    parallel_download_chunk_size = 64ULL * 1024 * 1024;
   }
+  if (http_io_buffer_size == 0) {
+    http_io_buffer_size = is_intranet ? (512ULL * 1024) : (256ULL * 1024);
+  } else {
+    http_io_buffer_size = std::clamp<uint64_t>(
+        http_io_buffer_size, 64ULL * 1024, 4ULL * 1024 * 1024);
+  }
+  if (http_max_host_connections == 0) {
+    http_max_host_connections = is_intranet ? 64 : 16;
+  } else if (http_max_host_connections > 512) {
+    http_max_host_connections = 512;
+  }
+  if (http_max_cached_connections == 0) {
+    http_max_cached_connections = is_intranet ? 256 : 64;
+  } else if (http_max_cached_connections > 1024) {
+    http_max_cached_connections = 1024;
+  }
+  if (http_max_cached_connections < http_max_host_connections) {
+    http_max_cached_connections = http_max_host_connections;
+  }
+  if (curl_multi_shards == 0) {
+    // Each ossfs2 background Photon vCPU already owns its own nested-epoll
+    // CurlHttpTransport (0 cross-thread hops); explicit >1 splits into OS threads.
+    curl_multi_shards = 1;
+  } else if (curl_multi_shards > 16) {
+    curl_multi_shards = 16;
+  }
+  constexpr uint32_t kMaxSockBuf = 64U * 1024 * 1024;
+  if (http_sock_rcvbuf > kMaxSockBuf) http_sock_rcvbuf = kMaxSockBuf;
+  if (http_sock_sndbuf > kMaxSockBuf) http_sock_sndbuf = kMaxSockBuf;
   if (parallel_download_max_bytes == 0) {
     parallel_download_max_bytes = 256ULL * 1024 * 1024;
   }
@@ -1357,6 +1404,44 @@ std::string CloudDriveConfig::to_json() const {
     lines.push_back(num("disk_space_total_size", disk_space_total_size));
   }
   if (no_modtime) lines.push_back(boolean("no_modtime", true));
+  if (!network_profile.empty() && network_profile != "default") {
+    lines.push_back(field("network_profile", network_profile));
+  }
+  if (http_io_buffer_size > 0 &&
+      http_io_buffer_size !=
+          ((network_profile == "intranet") ? (512ULL * 1024)
+                                           : (256ULL * 1024))) {
+    lines.push_back(num("http_io_buffer_size", http_io_buffer_size));
+  }
+  if (http_max_host_connections > 0 &&
+      http_max_host_connections !=
+          ((network_profile == "intranet") ? 64U : 16U)) {
+    lines.push_back(
+        num("http_max_host_connections", http_max_host_connections));
+  }
+  if (http_max_cached_connections > 0 &&
+      http_max_cached_connections !=
+          ((network_profile == "intranet") ? 256U : 64U)) {
+    lines.push_back(
+        num("http_max_cached_connections", http_max_cached_connections));
+  }
+  if (curl_multi_shards > 1) {
+    lines.push_back(num("curl_multi_shards", curl_multi_shards));
+  }
+  if (!http_tcp_nodelay) lines.push_back(boolean("http_tcp_nodelay", false));
+  if (http_sock_rcvbuf > 0) {
+    lines.push_back(num("http_sock_rcvbuf", http_sock_rcvbuf));
+  }
+  if (http_sock_sndbuf > 0) {
+    lines.push_back(num("http_sock_sndbuf", http_sock_sndbuf));
+  }
+  if (!bind_ips.empty()) lines.push_back(field("bind_ips", bind_ips));
+  if (http_bulk_use_http1 != (network_profile == "intranet")) {
+    lines.push_back(boolean("http_bulk_use_http1", http_bulk_use_http1));
+  }
+  if (enable_ktls) lines.push_back(boolean("enable_ktls", true));
+  if (!enable_zero_copy) lines.push_back(boolean("enable_zero_copy", false));
+  if (!tls_session_cache) lines.push_back(boolean("tls_session_cache", false));
 
   std::string out = "{\n";
   for (size_t i = 0; i < lines.size(); i++) {
@@ -1503,8 +1588,12 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.parallel_download = json_bool(doc["parallel_download"], true);
   c.parallel_download_threshold =
       json_int(doc["parallel_download_threshold"], 16LL * 1024 * 1024);
+  c.parallel_download_concurrency_explicit =
+      doc["parallel_download_concurrency"].valid();
   c.parallel_download_concurrency = static_cast<uint32_t>(
       json_int(doc["parallel_download_concurrency"], 4));
+  c.parallel_download_chunk_size_explicit =
+      doc["parallel_download_chunk_size"].valid();
   c.parallel_download_chunk_size =
       json_int(doc["parallel_download_chunk_size"], 4LL * 1024 * 1024);
   c.parallel_download_max_bytes =
@@ -1602,6 +1691,25 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.ignore_patterns = json_str(doc["ignore_patterns"]);
   c.disk_space_total_size = json_int(doc["disk_space_total_size"], 0);
   c.no_modtime = json_bool(doc["no_modtime"], false);
+  c.network_profile = json_str(doc["network_profile"], "default");
+  c.http_io_buffer_size = json_int(doc["http_io_buffer_size"], 0);
+  c.http_max_host_connections =
+      static_cast<uint32_t>(json_int(doc["http_max_host_connections"], 0));
+  c.http_max_cached_connections =
+      static_cast<uint32_t>(json_int(doc["http_max_cached_connections"], 0));
+  c.curl_multi_shards =
+      static_cast<uint32_t>(json_int(doc["curl_multi_shards"], 0));
+  c.http_tcp_nodelay = json_bool(doc["http_tcp_nodelay"], true);
+  c.http_sock_rcvbuf =
+      static_cast<uint32_t>(json_int(doc["http_sock_rcvbuf"], 0));
+  c.http_sock_sndbuf =
+      static_cast<uint32_t>(json_int(doc["http_sock_sndbuf"], 0));
+  c.bind_ips = json_str(doc["bind_ips"]);
+  c.http_bulk_use_http1_explicit = doc["http_bulk_use_http1"].valid();
+  c.http_bulk_use_http1 = json_bool(doc["http_bulk_use_http1"], false);
+  c.enable_ktls = json_bool(doc["enable_ktls"], false);
+  c.enable_zero_copy = json_bool(doc["enable_zero_copy"], true);
+  c.tls_session_cache = json_bool(doc["tls_session_cache"], true);
 
   int r = c.finalize(error);
   if (r < 0) return r;

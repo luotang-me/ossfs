@@ -300,7 +300,7 @@ rename to ecosystem/oss_patched.h
 diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stream.cpp
 --- a/net/security-context/tls-stream.cpp
 +++ b/net/security-context/tls-stream.cpp
-@@ -16,16 +16,19 @@
+@@ -16,11 +16,13 @@
  
  #include "tls-stream.h"
  
@@ -314,13 +314,104 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
  #include <photon/common/alog-stdstring.h>
  #include <photon/common/iovector.h>
  #include <photon/common/alog.h>
- #include <photon/net/basic_socket.h>
+@@ -28,6 +30,9 @@
  #include <photon/net/socket.h>
  #include <photon/thread/thread.h>
  
++#include <mutex>
 +#include <string>
++#include <unordered_map>
  #include <vector>
-@@ -240,10 +243,12 @@
+ 
+ #include "../base_socket.h"
+@@ -96,10 +101,55 @@
+     }
+ };
+ 
++class TLSSocketStream;
++
+ class TLSContextImpl : public TLSContext {
+ public:
+     SSL_CTX* ctx;
+     char pempassword[MAX_PASSPHASE_SIZE];
++    std::mutex sess_mu;
++    std::unordered_map<std::string, SSL_SESSION*> sess_cache;
++    static constexpr size_t kMaxCachedSessions = 256;
++
++    static int ssl_stream_ex_idx() {
++        static int idx = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
++        return idx;
++    }
++
++    static int on_new_client_session(SSL* ssl, SSL_SESSION* sess);
++
++    void put_session(const std::string& key, SSL_SESSION* sess) {
++        if (key.empty() || !sess) {
++            if (sess) SSL_SESSION_free(sess);
++            return;
++        }
++        std::lock_guard<std::mutex> lk(sess_mu);
++        auto it = sess_cache.find(key);
++        if (it != sess_cache.end()) {
++            if (it->second) SSL_SESSION_free(it->second);
++            it->second = sess;
++            return;
++        }
++        if (sess_cache.size() >= kMaxCachedSessions) {
++            auto victim = sess_cache.begin();
++            if (victim->second) SSL_SESSION_free(victim->second);
++            sess_cache.erase(victim);
++        }
++        sess_cache.emplace(key, sess);
++    }
++
++    SSL_SESSION* get_session(const std::string& key) {
++        if (key.empty()) return nullptr;
++        std::lock_guard<std::mutex> lk(sess_mu);
++        auto it = sess_cache.find(key);
++        if (it == sess_cache.end() || !it->second) return nullptr;
++#if OPENSSL_VERSION_NUMBER >= 0x10100000L
++        if (SSL_SESSION_up_ref(it->second) != 1) return nullptr;
++        return it->second;
++#else
++        return nullptr;
++#endif
++    }
+ 
+     explicit TLSContextImpl(TLSVersion ver) {
+         char errbuf[4096];
+@@ -126,9 +176,30 @@
+             LOG_ERROR_RETURN(0, , "Failed to initial TLS: ", errbuf);
+         }
+         SSL_CTX_set_ecdh_auto(ctx, 1);
++#if OPENSSL_VERSION_NUMBER >= 0x10100000L
++        if (ver == TLSVersion::SSL23) {
++            SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
++        }
++        SSL_CTX_set_session_cache_mode(
++            ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
++        SSL_CTX_sess_set_new_cb(ctx, &TLSContextImpl::on_new_client_session);
++#endif
++#if defined(SSL_OP_ENABLE_KTLS)
++        const char* ktls_env = std::getenv("OSSFS2_ENABLE_KTLS");
++        if (ktls_env && ktls_env[0] == '1') {
++            SSL_CTX_set_options(ctx, SSL_OP_ENABLE_KTLS);
++        }
++#endif
+     }
+ 
+     ~TLSContextImpl() override {
++        {
++            std::lock_guard<std::mutex> lk(sess_mu);
++            for (auto& kv : sess_cache) {
++                if (kv.second) SSL_SESSION_free(kv.second);
++            }
++            sess_cache.clear();
++        }
+         if (ctx) SSL_CTX_free(ctx);
+     }
+ 
+@@ -240,10 +311,12 @@
          auto ret = SSL_CTX_load_verify_locations(ctx, ca_file, ca_path);
          if (ret != 1) {
              ERR_error_string_n(ERR_get_error(), errbuf, MAX_ERRSTRING_SIZE);
@@ -335,7 +426,46 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
          return 0;
      }
  };
-@@ -514,8 +519,29 @@
+@@ -277,6 +350,8 @@
+ public:
+     SSL* ssl;
+     BIO* ssbio;
++    TLSContextImpl* tls_ctx_impl = nullptr;
++    std::string peer_key;
+ 
+ #if OPENSSL_VERSION_NUMBER < 0x10100000L
+     static void* BIO_get_data(BIO* b) { return b->ptr; }
+@@ -399,8 +474,12 @@
+ 
+     TLSSocketStream(TLSContext* ctx, ISocketStream* stream, SecurityRole r,
+                     bool ownership = false)
+-        : ForwardSocketStream(stream, ownership) {
+-        ssl = SSL_new(((TLSContextImpl*)ctx)->ctx);
++        : ForwardSocketStream(stream, ownership),
++          tls_ctx_impl((TLSContextImpl*)ctx) {
++        ssl = SSL_new(tls_ctx_impl->ctx);
++#if OPENSSL_VERSION_NUMBER >= 0x10100000L
++        SSL_set_ex_data(ssl, TLSContextImpl::ssl_stream_ex_idx(), this);
++#endif
+         ssbio = BIO_new(BIO_s_sockstream());
+         BIO_ctrl(ssbio, BIO_C_SET_FILE_PTR, 0, stream);
+         SSL_set_bio(ssl, ssbio, ssbio);
+@@ -511,11 +590,51 @@
+     return new TLSSocketStream(ctx, base, role, ownership);
+ };
+ 
++int TLSContextImpl::on_new_client_session(SSL* ssl, SSL_SESSION* sess) {
++#if OPENSSL_VERSION_NUMBER >= 0x10100000L
++    auto* s = static_cast<TLSSocketStream*>(
++        SSL_get_ex_data(ssl, TLSContextImpl::ssl_stream_ex_idx()));
++    if (s && s->tls_ctx_impl && !s->peer_key.empty()) {
++        s->tls_ctx_impl->put_session(s->peer_key, sess);
++        return 1;
++    }
++#endif
++    return 0;
++}
++
  void tls_stream_set_hostname(ISocketStream* stream, const char* hostname) {
  #if OPENSSL_VERSION_NUMBER >= 0x10100000L
 +    if (!hostname || hostname[0] == '\0') return;
@@ -345,6 +475,13 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +        std::string host(hostname);
 +        if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
 +            host = host.substr(1, host.size() - 2);
++        }
++        s1->peer_key = host;
++        if (s1->tls_ctx_impl && !SSL_is_init_finished(s1->ssl)) {
++            if (SSL_SESSION* cached = s1->tls_ctx_impl->get_session(host)) {
++                (void)SSL_set_session(s1->ssl, cached);
++                SSL_SESSION_free(cached);
++            }
 +        }
 +        struct in_addr v4;
 +        struct in6_addr v6;

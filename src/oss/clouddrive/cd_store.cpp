@@ -215,13 +215,66 @@ int check_onedrive_path_limit(const CloudDriveConfig &cfg,
   return 0;
 }
 
+PhotonTransportOptions build_transport_options(
+    const CloudDriveConfig &cfg, const ObjStoreOptions &opts,
+    const std::shared_ptr<SharedEndpointResolver> &resolver) {
+  PhotonTransportOptions topts;
+  if (opts.request_timeout_us > 0) topts.timeout_us = opts.request_timeout_us;
+  topts.connection_idle_expiration_us = opts.connection_idle_expiration_us;
+  topts.user_agent = opts.user_agent;
+  if (topts.user_agent.empty() && cfg.provider == Provider::kOneDrive) {
+    topts.user_agent = kOneDriveDefaultUserAgent;
+  }
+  topts.proxy = opts.proxy;
+  topts.verify_peer = cfg.tls_verify;
+  topts.ca_file = cfg.ca_file;
+  topts.enable_ipv4 = opts.ip_version != ObjIPVersion::kIPv6Only;
+  topts.enable_ipv6 = opts.ip_version != ObjIPVersion::kIPv4Only;
+  topts.max_send_speed = cfg.bwlimit_up;
+  topts.max_recv_speed = cfg.bwlimit_down;
+  topts.read_stall_timeout_sec = cfg.read_stall_timeout_sec;
+  topts.enable_http3 = cfg.enable_http3;
+  if (cfg.http_io_buffer_size > 0) {
+    topts.io_buffer_size = static_cast<size_t>(cfg.http_io_buffer_size);
+  }
+  if (cfg.http_max_host_connections > 0) {
+    topts.max_host_connections = cfg.http_max_host_connections;
+  }
+  if (cfg.http_max_cached_connections > 0) {
+    topts.max_cached_connections = cfg.http_max_cached_connections;
+  }
+  if (cfg.curl_multi_shards > 0) {
+    topts.curl_multi_shards = cfg.curl_multi_shards;
+  }
+  topts.tcp_nodelay = cfg.http_tcp_nodelay;
+  topts.sock_rcvbuf = cfg.http_sock_rcvbuf;
+  topts.sock_sndbuf = cfg.http_sock_sndbuf;
+  const std::string &bind_csv =
+      !cfg.bind_ips.empty() ? cfg.bind_ips : opts.bind_ips;
+  if (!bind_csv.empty()) {
+    topts.bind_ips = parse_bind_ips_csv(bind_csv);
+  }
+  topts.bulk_use_http1 = cfg.http_bulk_use_http1;
+  topts.enable_ktls = cfg.enable_ktls;
+  topts.enable_zero_copy = cfg.enable_zero_copy;
+  topts.tls_session_cache = cfg.tls_session_cache;
+  topts.shared_resolver = resolver;
+  return topts;
+}
+
 std::unique_ptr<IHttpTransport> create_http_transport(
     const CloudDriveConfig &cfg, const PhotonTransportOptions &topts) {
   if (cfg.http_transport == "curl" || cfg.enable_http2 || cfg.enable_http3) {
     auto curl_t = new_curl_http_transport(topts, cfg.enable_http2);
     if (curl_t) {
-      LOG_INFO("CloudDrive using CurlHttpTransport (http2=`, http3=`)",
-               cfg.enable_http2 ? 1 : 0, cfg.enable_http3 ? 1 : 0);
+      LOG_INFO(
+          "CloudDrive using CurlHttpTransport (profile=`, http2=`, http3=`, "
+          "shards=`, max_host_conn=`, io_buf=`, bulk_h1=`, ktls=`, bind_ips=`)",
+          cfg.network_profile, cfg.enable_http2 ? 1 : 0,
+          cfg.enable_http3 ? 1 : 0, topts.curl_multi_shards,
+          topts.max_host_connections, topts.io_buffer_size,
+          topts.bulk_use_http1 ? 1 : 0, topts.enable_ktls ? 1 : 0,
+          topts.bind_ips.size());
       return curl_t;
     }
     LOG_WARN("http_transport=curl requested but binary was built without libcurl; falling back to PhotonHttpTransport");
@@ -235,24 +288,8 @@ std::unique_ptr<CloudDriveStore> create_worker_store(
   // all async worker threads before any member is destroyed.
   std::shared_ptr<CloudDriveShared> non_owning(raw_shared,
                                                [](CloudDriveShared *) {});
-  PhotonTransportOptions topts;
-  if (opts.request_timeout_us > 0) topts.timeout_us = opts.request_timeout_us;
-  topts.connection_idle_expiration_us = opts.connection_idle_expiration_us;
-  topts.user_agent = opts.user_agent;
-  if (topts.user_agent.empty() &&
-      raw_shared->config.provider == Provider::kOneDrive) {
-    topts.user_agent = kOneDriveDefaultUserAgent;
-  }
-  topts.proxy = opts.proxy;
-  topts.verify_peer = raw_shared->config.tls_verify;
-  topts.ca_file = raw_shared->config.ca_file;
-  topts.enable_ipv4 = opts.ip_version != ObjIPVersion::kIPv6Only;
-  topts.enable_ipv6 = opts.ip_version != ObjIPVersion::kIPv4Only;
-  topts.max_send_speed = raw_shared->config.bwlimit_up;
-  topts.max_recv_speed = raw_shared->config.bwlimit_down;
-  topts.read_stall_timeout_sec = raw_shared->config.read_stall_timeout_sec;
-  topts.enable_http3 = raw_shared->config.enable_http3;
-  topts.shared_resolver = raw_shared->shared_resolver;
+  PhotonTransportOptions topts = build_transport_options(
+      raw_shared->config, opts, raw_shared->shared_resolver);
 
   auto transport = create_http_transport(raw_shared->config, topts);
   std::unique_ptr<ICloudDriveApi> api;
@@ -7018,24 +7055,8 @@ IObjStore *new_cloud_drive_store(const ObjStoreOptions &opts) {
   RELEASE_ASSERT(shared != nullptr);
   shared->set_async_worker_opts(opts);
 
-  PhotonTransportOptions topts;
-  if (opts.request_timeout_us > 0) topts.timeout_us = opts.request_timeout_us;
-  topts.connection_idle_expiration_us = opts.connection_idle_expiration_us;
-  topts.user_agent = opts.user_agent;
-  if (topts.user_agent.empty() &&
-      shared->config.provider == Provider::kOneDrive) {
-    topts.user_agent = kOneDriveDefaultUserAgent;
-  }
-  topts.proxy = opts.proxy;
-  topts.verify_peer = shared->config.tls_verify;
-  topts.ca_file = shared->config.ca_file;
-  topts.enable_ipv4 = opts.ip_version != ObjIPVersion::kIPv6Only;
-  topts.enable_ipv6 = opts.ip_version != ObjIPVersion::kIPv4Only;
-  topts.max_send_speed = shared->config.bwlimit_up;
-  topts.max_recv_speed = shared->config.bwlimit_down;
-  topts.read_stall_timeout_sec = shared->config.read_stall_timeout_sec;
-  topts.enable_http3 = shared->config.enable_http3;
-  topts.shared_resolver = shared->shared_resolver;
+  PhotonTransportOptions topts =
+      build_transport_options(shared->config, opts, shared->shared_resolver);
 
   auto transport = create_http_transport(shared->config, topts);
   std::unique_ptr<ICloudDriveApi> api;

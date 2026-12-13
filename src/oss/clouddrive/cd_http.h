@@ -89,6 +89,12 @@ class UploadSource {
   virtual off_t raw_offset() const {
     return 0;
   }
+  // Optional underlying contiguous/scatter memory view for zero-extra-copy
+  // streaming uploads (writev). Returns nullptr when not memory-backed.
+  virtual const struct iovec *raw_iov(int *iovcnt) const {
+    if (iovcnt) *iovcnt = 0;
+    return nullptr;
+  }
 };
 
 // Body backed by caller-owned memory.
@@ -99,6 +105,10 @@ class IovecUploadSource : public UploadSource {
     return size_;
   }
   ssize_t pread(void *buf, size_t n, uint64_t offset) override;
+  const struct iovec *raw_iov(int *iovcnt) const override {
+    if (iovcnt) *iovcnt = static_cast<int>(iov_.size());
+    return iov_.empty() ? nullptr : iov_.data();
+  }
 
  private:
   std::vector<struct iovec> iov_;
@@ -135,6 +145,24 @@ class ResponseSink {
   virtual void reset() = 0;
   // Returns the number of bytes accepted or a negative errno.
   virtual ssize_t write(const void *buf, size_t n) = 0;
+  // Optional zero-extra-copy direct write span (e.g. IovecSink). When this
+  // returns true, transports may read directly into (*buf, *len) and commit
+  // the actual bytes written via advance_written(n) without a staging copy.
+  virtual bool next_writable_span(void ** /*buf*/, size_t * /*len*/) {
+    return false;
+  }
+  virtual void advance_written(size_t /*n*/) {}
+  // Optional underlying local file descriptor for kernel splice() zero-copy
+  // downloads into SparseReadCache. Returns -1 when not fd-backed.
+  virtual int raw_fd() const {
+    return -1;
+  }
+  virtual off_t raw_write_offset() const {
+    return 0;
+  }
+  virtual uint64_t remaining_capacity() const {
+    return 0;
+  }
 };
 
 class IovecSink : public ResponseSink {
@@ -142,16 +170,23 @@ class IovecSink : public ResponseSink {
   IovecSink(const struct iovec *iov, int iovcnt) : iov_(iov), iovcnt_(iovcnt) {}
   void reset() override {
     written_ = 0;
+    cur_idx_ = 0;
+    cur_off_ = 0;
   }
   ssize_t write(const void *buf, size_t n) override;
+  bool next_writable_span(void **buf, size_t *len) override;
+  void advance_written(size_t n) override;
   uint64_t written() const {
     return written_;
   }
 
  private:
+  void skip_empty();
   const struct iovec *iov_;
   int iovcnt_;
   uint64_t written_ = 0;
+  int cur_idx_ = 0;
+  size_t cur_off_ = 0;
 };
 
 class FdSink : public ResponseSink {
@@ -162,6 +197,18 @@ class FdSink : public ResponseSink {
     written_ = 0;
   }
   ssize_t write(const void *buf, size_t n) override;
+  int raw_fd() const override {
+    return fd_;
+  }
+  off_t raw_write_offset() const override {
+    return offset_ + static_cast<off_t>(written_);
+  }
+  uint64_t remaining_capacity() const override {
+    return capacity_ > written_ ? (capacity_ - written_) : 0;
+  }
+  void advance_written(size_t n) override {
+    written_ += n;
+  }
   uint64_t written() const {
     return written_;
   }
@@ -258,6 +305,14 @@ struct HttpTransportStats {
   uint64_t http3_requests = 0;
   uint64_t http2_requests = 0;
   uint64_t http1_requests = 0;
+  uint64_t direct_iov_reads = 0;
+  uint64_t direct_iov_bytes = 0;
+  uint64_t pool_buf_hits = 0;
+  uint64_t pool_buf_misses = 0;
+  uint64_t zero_copy_sendfile_bytes = 0;
+  uint64_t zero_copy_splice_bytes = 0;
+  uint64_t ktls_connections = 0;
+  uint64_t curl_shards = 0;
 };
 
 // Sends one HTTP request. Implementations do not retry on HTTP status codes;
@@ -313,10 +368,42 @@ struct PhotonTransportOptions {
   uint64_t max_recv_speed = 0;
   // Opt-in HTTP/3 (QUIC) on libcurl transport with graceful HTTP/2 fallback.
   bool enable_http3 = false;
+  // High-speed network tuning (P0/P1/P2):
+  // Reusable I/O buffer size in bytes (default 256 KiB; range 64 KiB..4 MiB).
+  size_t io_buffer_size = 256 * 1024;
+  // Per-host and total cached connection limits (used by libcurl multi).
+  uint32_t max_host_connections = 16;
+  uint32_t max_cached_connections = 64;
+  // Number of native-epoll CURLM shard threads per CurlHttpTransport (1..16).
+  uint32_t curl_multi_shards = 1;
+  // Set TCP_NODELAY on sockets (true by default).
+  bool tcp_nodelay = true;
+  // Optional SO_RCVBUF / SO_SNDBUF overrides in bytes (0 = OS auto-tune).
+  uint32_t sock_rcvbuf = 0;
+  uint32_t sock_sndbuf = 0;
+  // Optional comma-separated local source IPs for multi-NIC striping.
+  std::vector<std::string> bind_ips;
+  // When true (e.g. intranet high-bandwidth profile), large bulk transfers use
+  // parallel HTTP/1.1 TCP flows instead of multiplexing onto one HTTP/2 socket
+  // so traffic spreads across NIC RSS queues and TCP congestion windows.
+  bool bulk_use_http1 = false;
+  // Opt-in Linux kernel TLS (kTLS) offload when supported by kernel + TLS lib.
+  bool enable_ktls = false;
+  // Enable kernel zero-copy sendfile() (upload) & splice() (FdSink download)
+  // on plaintext HTTP transfers >= 256 KiB without speed caps or proxy.
+  bool enable_zero_copy = true;
+  // Enable client-side TLS session ticket resumption in PhotonHttpTransport.
+  bool tls_session_cache = true;
   // Optional process-wide DNS cache + EWMA RTT EndpointSelector shared across
   // all per-vCPU PhotonHttpTransport instances.
   std::shared_ptr<SharedEndpointResolver> shared_resolver;
 };
+
+// Parses a comma/whitespace-separated list of local IPv4/IPv6 source addresses.
+std::vector<std::string> parse_bind_ips_csv(std::string_view csv);
+
+// Probes whether the running Linux kernel supports TCP_ULP "tls" (kTLS).
+bool kernel_tls_supported();
 
 // Latency- and failure-aware endpoint selector for multi-IP DNS records
 // (e.g. Baidu d.pcs.baidu.com / nd7.baidupcs.com, Graph/Google CDNs).
@@ -383,12 +470,24 @@ class PhotonHttpTransport : public IHttpTransport {
   ~PhotonHttpTransport() override;
 
   int send(HttpRequest &req, HttpResponse &resp) override;
+  HttpTransportStats transport_stats() const override;
 
  private:
+  int send_zero_copy_http(HttpRequest &req, HttpResponse &resp,
+                          bool can_sendfile, bool can_splice,
+                          bool *handled);
   PhotonTransportOptions opts_;
   photon::net::TLSContext *tls_ = nullptr;
   photon::net::http::Client *client_ = nullptr;
   CloudDriveResolver *resolver_ = nullptr;  // owned by client_
+  std::atomic<uint64_t> total_requests_{0};
+  std::atomic<uint64_t> http1_requests_{0};
+  std::atomic<uint64_t> direct_iov_reads_{0};
+  std::atomic<uint64_t> direct_iov_bytes_{0};
+  std::atomic<uint64_t> pool_buf_hits_{0};
+  std::atomic<uint64_t> pool_buf_misses_{0};
+  std::atomic<uint64_t> zero_copy_sendfile_bytes_{0};
+  std::atomic<uint64_t> zero_copy_splice_bytes_{0};
 };
 
 // Returns true when this binary was built with libcurl HTTP/2 transport support.

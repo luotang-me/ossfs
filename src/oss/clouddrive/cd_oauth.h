@@ -325,7 +325,9 @@ struct CloudDriveConfig {
   bool parallel_download = true;
   uint64_t parallel_download_threshold = 16ULL * 1024 * 1024;
   uint32_t parallel_download_concurrency = 4;
+  bool parallel_download_concurrency_explicit = false;
   uint64_t parallel_download_chunk_size = 4ULL * 1024 * 1024;
+  bool parallel_download_chunk_size_explicit = false;
   uint64_t parallel_download_max_bytes = 256ULL * 1024 * 1024;
   // ossfs2/CubeFS-style concurrent sibling small-file prefetch into
   // SparseReadCache: after >= 2 consecutive lexicographical small-file reads
@@ -424,6 +426,42 @@ struct CloudDriveConfig {
   std::string ignore_patterns;
   uint64_t disk_space_total_size = 0;
   bool no_modtime = false;
+
+  // High-speed intranet / transport tuning (P0/P1/P2):
+  // network_profile: "default" (WAN-safe defaults) or "intranet" (10GbE-100GbE
+  // preset raising buffer/connection/shard/parallel_download defaults and
+  // routing bulk streams over parallel HTTP/1.1 TCP flows).
+  std::string network_profile = "default";
+  // Reusable HTTP I/O buffer size in bytes (0 = auto: 256 KiB default, 512 KiB
+  // intranet; clamped to 64 KiB..4 MiB).
+  uint64_t http_io_buffer_size = 0;
+  // libcurl max connections per host & total cache (0 = auto: 16/64 default,
+  // 64/256 intranet; max 512/1024).
+  uint32_t http_max_host_connections = 0;
+  uint32_t http_max_cached_connections = 0;
+  // Number of native-epoll CURLM shard threads per CurlHttpTransport (0 = auto:
+  // 1 default, 2 intranet; max 16).
+  uint32_t curl_multi_shards = 0;
+  // Socket options: TCP_NODELAY (default true), optional SO_RCVBUF/SO_SNDBUF
+  // overrides in bytes (0 = OS auto-tune; max 64 MiB).
+  bool http_tcp_nodelay = true;
+  uint32_t http_sock_rcvbuf = 0;
+  uint32_t http_sock_sndbuf = 0;
+  // Optional comma-separated local source IPs for multi-NIC striping (overrides
+  // CLI --bind_ips when non-empty).
+  std::string bind_ips;
+  // Route bulk data transfers (>= 1 MiB or ResponseSink) over parallel HTTP/1.1
+  // flows instead of single-connection HTTP/2 multiplexing (auto-enabled in
+  // "intranet" profile unless explicitly set).
+  bool http_bulk_use_http1 = false;
+  bool http_bulk_use_http1_explicit = false;
+  // Opt-in Linux kernel TLS (kTLS) offload (OpenSSL 3 / GnuTLS + CONFIG_TLS).
+  bool enable_ktls = false;
+  // Enable kernel zero-copy sendfile() (upload) & splice() (FdSink download) on
+  // plaintext HTTP transfers >= 256 KiB.
+  bool enable_zero_copy = true;
+  // Enable client-side TLS session ticket resumption in PhotonHttpTransport.
+  bool tls_session_cache = true;
 
   // Fills provider defaults for endpoints and validates required fields.
   // Returns 0 or a negative errno with *error describing the problem.

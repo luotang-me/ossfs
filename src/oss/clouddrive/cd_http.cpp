@@ -19,12 +19,17 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <photon/common/timeout.h>
+#include <photon/io/fd-events.h>
 #include <photon/net/http/client.h>
 #include <photon/net/security-context/tls-stream.h>
+#include <photon/net/socket.h>
 #include <photon/net/utils.h>
 #include <photon/thread/thread.h>
 #include <strings.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -173,24 +178,55 @@ ssize_t FdUploadSource::pread(void *buf, size_t n, uint64_t offset) {
   return static_cast<ssize_t>(n);
 }
 
+void IovecSink::skip_empty() {
+  while (cur_idx_ < iovcnt_ && cur_off_ >= iov_[cur_idx_].iov_len) {
+    cur_idx_++;
+    cur_off_ = 0;
+  }
+}
+
+bool IovecSink::next_writable_span(void **buf, size_t *len) {
+  skip_empty();
+  if (cur_idx_ >= iovcnt_) {
+    if (buf) *buf = nullptr;
+    if (len) *len = 0;
+    return false;
+  }
+  *buf = static_cast<char *>(iov_[cur_idx_].iov_base) + cur_off_;
+  *len = iov_[cur_idx_].iov_len - cur_off_;
+  return true;
+}
+
+void IovecSink::advance_written(size_t n) {
+  written_ += n;
+  while (n > 0 && cur_idx_ < iovcnt_) {
+    skip_empty();
+    if (cur_idx_ >= iovcnt_) break;
+    size_t avail = iov_[cur_idx_].iov_len - cur_off_;
+    size_t step = std::min(avail, n);
+    cur_off_ += step;
+    n -= step;
+    if (cur_off_ >= iov_[cur_idx_].iov_len) {
+      cur_idx_++;
+      cur_off_ = 0;
+    }
+  }
+}
+
 ssize_t IovecSink::write(const void *buf, size_t n) {
   const char *src = static_cast<const char *>(buf);
   size_t copied = 0;
-  uint64_t pos = 0;
-  for (int i = 0; i < iovcnt_ && copied < n; i++) {
-    uint64_t seg_end = pos + iov_[i].iov_len;
-    if (written_ + copied < seg_end) {
-      uint64_t in_seg = written_ + copied - pos;
-      size_t len = std::min<uint64_t>(iov_[i].iov_len - in_seg, n - copied);
-      memcpy(static_cast<char *>(iov_[i].iov_base) + in_seg, src + copied,
-             len);
-      copied += len;
-    }
-    pos = seg_end;
+  while (copied < n) {
+    void *dst = nullptr;
+    size_t avail = 0;
+    if (!next_writable_span(&dst, &avail)) break;
+    size_t len = std::min(avail, n - copied);
+    memcpy(dst, src + copied, len);
+    advance_written(len);
+    copied += len;
   }
   // The server sent more than the requested range.
   if (copied != n) return -EIO;
-  written_ += n;
   return static_cast<ssize_t>(n);
 }
 
@@ -223,8 +259,248 @@ std::string_view HttpResponse::header(std::string_view name) const {
 
 namespace {
 
-constexpr size_t kIoBufSize = 128 * 1024;
+constexpr size_t kDefaultIoBufSize = 256 * 1024;
+constexpr size_t kZeroCopyMinBytes = 256 * 1024;
+constexpr size_t kMaxPooledSlabs = 64;
 constexpr uint64_t kDnsResolveTimeoutUs = 15ULL * 1000 * 1000;
+
+// Coroutine- and thread-safe reusable slab pool. Avoids per-request >=128 KiB
+// heap allocations that hit glibc's M_MMAP_THRESHOLD (mmap/munmap + page fault
+// + multi-core TLB shootdowns) without sharing buffers across Photon coroutines
+// running on the same OS thread.
+class IoBufferPool {
+ public:
+  static IoBufferPool &instance() {
+    static IoBufferPool pool;
+    return pool;
+  }
+
+  std::unique_ptr<char[]> acquire(size_t sz, bool *hit) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = free_.begin(); it != free_.end(); ++it) {
+      if (it->size == sz) {
+        auto ptr = std::move(it->buf);
+        free_.erase(it);
+        if (hit) *hit = true;
+        return ptr;
+      }
+    }
+    if (hit) *hit = false;
+    return std::unique_ptr<char[]>(new char[sz]);
+  }
+
+  void release(std::unique_ptr<char[]> buf, size_t sz) {
+    if (!buf) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (free_.size() >= kMaxPooledSlabs) return;
+    free_.push_back({sz, std::move(buf)});
+  }
+
+ private:
+  struct Entry {
+    size_t size;
+    std::unique_ptr<char[]> buf;
+  };
+  std::mutex mu_;
+  std::vector<Entry> free_;
+};
+
+class PooledIoBuf {
+ public:
+  PooledIoBuf(size_t sz, std::atomic<uint64_t> *hits,
+              std::atomic<uint64_t> *misses)
+      : size_(sz) {
+    bool hit = false;
+    buf_ = IoBufferPool::instance().acquire(sz, &hit);
+    if (hit) {
+      if (hits) hits->fetch_add(1, std::memory_order_relaxed);
+    } else {
+      if (misses) misses->fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  ~PooledIoBuf() {
+    IoBufferPool::instance().release(std::move(buf_), size_);
+  }
+  PooledIoBuf(const PooledIoBuf &) = delete;
+  PooledIoBuf &operator=(const PooledIoBuf &) = delete;
+  char *data() const {
+    return buf_.get();
+  }
+  size_t size() const {
+    return size_;
+  }
+
+ private:
+  size_t size_;
+  std::unique_ptr<char[]> buf_;
+};
+
+// Best-effort extraction of the underlying Linux TCP socket fd from a Photon
+// ISocketStream (including PooledTCPSocketStream -> ForwardSocketStream ->
+// KernelSocketStream). Validates the returned integer is an actual socket fd.
+int extract_socket_fd(photon::net::ISocketStream *sock) {
+  if (!sock) return -1;
+  void *raw = sock->get_underlay_object(-1);
+  intptr_t v = reinterpret_cast<intptr_t>(raw);
+  if (v < 0 || v > 10000000) return -1;
+  int fd = static_cast<int>(v);
+  int sock_type = 0;
+  socklen_t len = sizeof(sock_type);
+  if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &sock_type, &len) != 0 ||
+      sock_type != SOCK_STREAM) {
+    return -1;
+  }
+  return fd;
+}
+
+class PipePool {
+ public:
+  static PipePool &instance() {
+    static PipePool pool;
+    return pool;
+  }
+
+  bool acquire(int out[2]) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!free_.empty()) {
+        out[0] = free_.back().first;
+        out[1] = free_.back().second;
+        free_.pop_back();
+        return true;
+      }
+    }
+    if (::pipe2(out, O_NONBLOCK | O_CLOEXEC) != 0) return false;
+    (void)::fcntl(out[1], F_SETPIPE_SZ, 1024 * 1024);
+    return true;
+  }
+
+  void release(int fds[2], bool reusable) {
+    if (fds[0] < 0 || fds[1] < 0) {
+      if (fds[0] >= 0) ::close(fds[0]);
+      if (fds[1] >= 0) ::close(fds[1]);
+      return;
+    }
+    if (reusable) {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (free_.size() < 32) {
+        free_.emplace_back(fds[0], fds[1]);
+        return;
+      }
+    }
+    ::close(fds[0]);
+    ::close(fds[1]);
+  }
+
+  ~PipePool() {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto &p : free_) {
+      ::close(p.first);
+      ::close(p.second);
+    }
+    free_.clear();
+  }
+
+ private:
+  std::mutex mu_;
+  std::vector<std::pair<int, int>> free_;
+};
+
+void apply_socket_tuning(int fd, const PhotonTransportOptions &opts) {
+  if (fd < 0) return;
+  // Photon already enables TCP_NODELAY=1 at socket creation; skip redundant
+  // syscalls on every request unless the user customized options.
+  if (!opts.tcp_nodelay) {
+    int nodelay = 0;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+  }
+  if (opts.sock_rcvbuf > 0) {
+    int v = static_cast<int>(opts.sock_rcvbuf);
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, sizeof(v));
+  }
+  if (opts.sock_sndbuf > 0) {
+    int v = static_cast<int>(opts.sock_sndbuf);
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &v, sizeof(v));
+  }
+}
+
+struct ParsedHttpUrl {
+  std::string host;       // unbracketed host/IP for connect
+  std::string host_hdr;   // formatted Host header (bracketed for IPv6 + :port)
+  uint16_t port = 80;
+  std::string target;     // path + optional ?query
+};
+
+bool parse_plaintext_http_url(std::string_view url, ParsedHttpUrl *out) {
+  if (url.size() < 8 || strncasecmp(url.data(), "http://", 7) != 0) {
+    return false;
+  }
+  std::string_view rest = url.substr(7);
+  size_t slash = rest.find_first_of("/?#");
+  std::string_view authority =
+      (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+  std::string_view tail =
+      (slash == std::string_view::npos) ? std::string_view("/")
+                                        : rest.substr(slash);
+  size_t frag = tail.find('#');
+  if (frag != std::string_view::npos) tail = tail.substr(0, frag);
+  if (tail.empty() || tail.front() != '/') {
+    out->target = "/" + std::string(tail);
+  } else {
+    out->target = std::string(tail);
+  }
+  // Reject userinfo in authority on fast path so normal client handles auth.
+  if (authority.find('@') != std::string_view::npos) return false;
+  if (authority.empty()) return false;
+  if (authority.front() == '[') {
+    size_t close = authority.find(']');
+    if (close == std::string_view::npos || close <= 1) return false;
+    out->host = std::string(authority.substr(1, close - 1));
+    std::string_view after = authority.substr(close + 1);
+    if (!after.empty()) {
+      if (after.front() != ':' || after.size() < 2) return false;
+      unsigned long p = std::strtoul(std::string(after.substr(1)).c_str(),
+                                     nullptr, 10);
+      if (p == 0 || p > 65535) return false;
+      out->port = static_cast<uint16_t>(p);
+    } else {
+      out->port = 80;
+    }
+    out->host_hdr = "[" + out->host + "]";
+    if (out->port != 80) out->host_hdr += ":" + std::to_string(out->port);
+    return true;
+  }
+  size_t colon = authority.rfind(':');
+  if (colon != std::string_view::npos) {
+    out->host = std::string(authority.substr(0, colon));
+    std::string_view pstr = authority.substr(colon + 1);
+    if (pstr.empty()) return false;
+    unsigned long p = std::strtoul(std::string(pstr).c_str(), nullptr, 10);
+    if (p == 0 || p > 65535) return false;
+    out->port = static_cast<uint16_t>(p);
+  } else {
+    out->host = std::string(authority);
+    out->port = 80;
+  }
+  if (out->host.empty()) return false;
+  out->host_hdr = out->host;
+  if (out->port != 80) out->host_hdr += ":" + std::to_string(out->port);
+  return true;
+}
+
+bool wait_socket_readable(int fd, uint64_t timeout_us) {
+  if (photon::CURRENT != nullptr) {
+    return photon::wait_for_fd_readable(fd, photon::Timeout(timeout_us)) == 0;
+  }
+  fd_set rfds;
+  FD_ZERO(&rfds);
+  FD_SET(fd, &rfds);
+  struct timeval tv {};
+  tv.tv_sec = static_cast<time_t>(timeout_us / 1000000ULL);
+  tv.tv_usec = static_cast<suseconds_t>(timeout_us % 1000000ULL);
+  int r = ::select(fd + 1, &rfds, nullptr, nullptr, &tv);
+  return r > 0;
+}
 
 uint64_t steady_now_us() {
   return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -798,7 +1074,10 @@ struct BodyWriterCtx {
   UploadSource *src;
   uint64_t offset;
   uint64_t size;
+  size_t io_buf_size = kDefaultIoBufSize;
   const CancelToken *cancel = nullptr;
+  std::atomic<uint64_t> *pool_hits = nullptr;
+  std::atomic<uint64_t> *pool_misses = nullptr;
   bool cancelled = false;
 };
 
@@ -806,7 +1085,39 @@ struct BodyWriterCtx {
 // retry, so it always restarts from the slice beginning.
 ssize_t body_writer_cb(void *ctx_ptr, photon::net::http::Request *req) {
   auto *ctx = static_cast<BodyWriterCtx *>(ctx_ptr);
-  std::unique_ptr<char[]> buf(new char[kIoBufSize]);
+  // Zero-extra-copy path for memory-backed UploadSource (IovecUploadSource).
+  int iovcnt = 0;
+  const struct iovec *raw = ctx->src->raw_iov(&iovcnt);
+  if (raw && iovcnt > 0) {
+    uint64_t pos = 0;
+    uint64_t want_start = ctx->offset;
+    uint64_t want_end = ctx->offset + ctx->size;
+    std::vector<struct iovec> slice;
+    slice.reserve(static_cast<size_t>(iovcnt));
+    for (int i = 0; i < iovcnt && pos < want_end; i++) {
+      uint64_t seg_end = pos + raw[i].iov_len;
+      if (seg_end > want_start) {
+        uint64_t s = std::max(pos, want_start);
+        uint64_t e = std::min(seg_end, want_end);
+        slice.push_back(
+            {static_cast<char *>(raw[i].iov_base) + (s - pos), e - s});
+      }
+      pos = seg_end;
+    }
+    if (ctx->cancel && ctx->cancel->is_cancelled()) {
+      ctx->cancelled = true;
+      errno = ECANCELED;
+      return -1;
+    }
+    if (!slice.empty()) {
+      ssize_t w = req->writev(slice.data(), static_cast<int>(slice.size()));
+      if (w != static_cast<ssize_t>(ctx->size)) return -1;
+    }
+    return static_cast<ssize_t>(ctx->size);
+  }
+
+  size_t bsz = std::max<size_t>(64 * 1024, ctx->io_buf_size);
+  PooledIoBuf buf(bsz, ctx->pool_hits, ctx->pool_misses);
   uint64_t done = 0;
   while (done < ctx->size) {
     if (ctx->cancel && ctx->cancel->is_cancelled()) {
@@ -814,16 +1125,90 @@ ssize_t body_writer_cb(void *ctx_ptr, photon::net::http::Request *req) {
       errno = ECANCELED;
       return -1;
     }
-    size_t n = std::min<uint64_t>(kIoBufSize, ctx->size - done);
-    ssize_t r = ctx->src->pread(buf.get(), n, ctx->offset + done);
+    size_t n = std::min<uint64_t>(buf.size(), ctx->size - done);
+    ssize_t r = ctx->src->pread(buf.data(), n, ctx->offset + done);
     if (r != static_cast<ssize_t>(n)) return -1;
-    if (req->write(buf.get(), n) != static_cast<ssize_t>(n)) return -1;
+    if (req->write(buf.data(), n) != static_cast<ssize_t>(n)) return -1;
     done += n;
   }
   return static_cast<ssize_t>(done);
 }
 
 }  // namespace
+
+std::vector<std::string> parse_bind_ips_csv(std::string_view csv) {
+  std::vector<std::string> out;
+  size_t i = 0;
+  while (i < csv.size()) {
+    while (i < csv.size() &&
+           (csv[i] == ',' || csv[i] == ';' || csv[i] == ' ' || csv[i] == '\t')) {
+      i++;
+    }
+    size_t start = i;
+    while (i < csv.size() && csv[i] != ',' && csv[i] != ';' &&
+           csv[i] != ' ' && csv[i] != '\t') {
+      i++;
+    }
+    if (i > start) {
+      std::string tok(csv.substr(start, i - start));
+      // Strip optional surrounding brackets on IPv6 literals.
+      if (tok.size() >= 2 && tok.front() == '[' && tok.back() == ']') {
+        tok = tok.substr(1, tok.size() - 2);
+      }
+      struct in_addr v4 {};
+      struct in6_addr v6 {};
+      if (inet_pton(AF_INET, tok.c_str(), &v4) == 1 ||
+          inet_pton(AF_INET6, tok.c_str(), &v6) == 1) {
+        out.push_back(std::move(tok));
+      } else {
+        LOG_WARN("ignoring invalid bind_ips entry '`'", tok);
+      }
+    }
+  }
+  return out;
+}
+
+bool kernel_tls_supported() {
+  static const bool supported = []() {
+    // Check /proc/sys/net/ipv4/tcp_available_ulp first (non-intrusive).
+    int fd = ::open("/proc/sys/net/ipv4/tcp_available_ulp",
+                    O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      char buf[256] = {};
+      ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+      ::close(fd);
+      if (n > 0) {
+        std::string_view sv(buf, static_cast<size_t>(n));
+        size_t pos = 0;
+        while (pos < sv.size()) {
+          while (pos < sv.size() && std::isspace(static_cast<unsigned char>(sv[pos]))) {
+            pos++;
+          }
+          size_t end = pos;
+          while (end < sv.size() && !std::isspace(static_cast<unsigned char>(sv[end]))) {
+            end++;
+          }
+          if (sv.substr(pos, end - pos) == "tls") return true;
+          pos = end;
+        }
+      }
+    }
+#ifdef TCP_ULP
+    // Fallback probe: test setsockopt(TCP_ULP, "tls") on an unconnected socket.
+    // On kernels with CONFIG_TLS=y/m (loaded), setsockopt on unconnected TCP
+    // fails with ENOTCONN (not ENOENT/ENOPROTOOPT).
+    int s = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s >= 0) {
+      int r = ::setsockopt(s, IPPROTO_TCP, TCP_ULP, "tls", sizeof("tls"));
+      int e = errno;
+      ::close(s);
+      return (r == 0 || e == ENOTCONN);
+    }
+#endif
+    return false;
+  }();
+  return supported;
+}
 
 std::string detect_ca_bundle(const std::string &configured_ca) {
   if (!configured_ca.empty()) return configured_ca;
@@ -846,8 +1231,14 @@ std::string detect_ca_bundle(const std::string &configured_ca) {
 
 PhotonHttpTransport::PhotonHttpTransport(const PhotonTransportOptions &opts)
     : opts_(opts) {
+  if (opts_.io_buffer_size < 64 * 1024) {
+    opts_.io_buffer_size = kDefaultIoBufSize;
+  }
   if (opts_.verify_peer) {
-    tls_ = photon::net::new_tls_context();
+    // Use TLSVersion::SSL23 (TLS_method with TLS 1.2 min enforced in patched
+    // tls-stream.cpp) so Photon negotiates TLS 1.3 + client session resumption.
+    tls_ = photon::net::new_tls_context(nullptr, nullptr, nullptr,
+                                        photon::net::TLSVersion::SSL23);
     if (tls_) {
       tls_->set_verify_mode(photon::net::VerifyMode::PEER);
       std::string ca = detect_ca_bundle(opts_.ca_file);
@@ -864,6 +1255,20 @@ PhotonHttpTransport::PhotonHttpTransport(const PhotonTransportOptions &opts)
   }
 
   client_ = photon::net::http::new_http_client(nullptr, tls_);
+  if (!opts_.bind_ips.empty()) {
+    std::vector<photon::net::IPAddr> ips;
+    ips.reserve(opts_.bind_ips.size());
+    for (const auto &ip_s : opts_.bind_ips) {
+      photon::net::IPAddr addr(ip_s.c_str());
+      if (!addr.undefined()) {
+        ips.push_back(addr);
+      }
+    }
+    if (!ips.empty()) {
+      client_->set_bind_ips(ips);
+      LOG_INFO("PhotonHttpTransport bound to ` local source IP(s)", ips.size());
+    }
+  }
   resolver_ = new CloudDriveResolver(opts_.enable_ipv4, opts_.enable_ipv6,
                                      opts_.shared_resolver);
   client_->set_resolver(resolver_, true);
@@ -881,10 +1286,558 @@ PhotonHttpTransport::~PhotonHttpTransport() {
   delete tls_;
 }
 
+HttpTransportStats PhotonHttpTransport::transport_stats() const {
+  HttpTransportStats st;
+  st.total_requests = total_requests_.load(std::memory_order_relaxed);
+  st.http1_requests = http1_requests_.load(std::memory_order_relaxed);
+  st.direct_iov_reads = direct_iov_reads_.load(std::memory_order_relaxed);
+  st.direct_iov_bytes = direct_iov_bytes_.load(std::memory_order_relaxed);
+  st.pool_buf_hits = pool_buf_hits_.load(std::memory_order_relaxed);
+  st.pool_buf_misses = pool_buf_misses_.load(std::memory_order_relaxed);
+  st.zero_copy_sendfile_bytes =
+      zero_copy_sendfile_bytes_.load(std::memory_order_relaxed);
+  st.zero_copy_splice_bytes =
+      zero_copy_splice_bytes_.load(std::memory_order_relaxed);
+  return st;
+}
+
+int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
+                                             HttpResponse &resp,
+                                             bool can_sendfile,
+                                             bool can_splice, bool *handled) {
+  *handled = false;
+  ParsedHttpUrl parsed;
+  if (!parse_plaintext_http_url(req.url, &parsed)) return 0;
+
+  const uint64_t eff_timeout_us =
+      req.timeout_us > 0
+          ? req.timeout_us
+          : std::max<uint64_t>(opts_.timeout_us,
+                               opts_.low_speed_time_sec > 0
+                                   ? (600ULL * 1000 * 1000)
+                                   : 0);
+
+  // Build HTTP/1.1 request headers once so connection retries reuse them.
+  std::string hdr;
+  hdr.reserve(1024);
+  hdr += http_method_name(req.method);
+  hdr += ' ';
+  hdr += parsed.target;
+  hdr += " HTTP/1.1\r\nHost: ";
+  hdr += parsed.host_hdr;
+  hdr += "\r\nConnection: keep-alive\r\n";
+  bool has_ua = false;
+  bool has_cl = false;
+  for (const auto &h : req.headers) {
+    if (h.name.size() == 10 && strncasecmp(h.name.data(), "User-Agent", 10) == 0) {
+      has_ua = true;
+    } else if (h.name.size() == 14 &&
+               strncasecmp(h.name.data(), "Content-Length", 14) == 0) {
+      has_cl = true;
+    } else if (h.name.size() == 4 &&
+               strncasecmp(h.name.data(), "Host", 4) == 0) {
+      continue;
+    } else if (h.name.size() == 10 &&
+               strncasecmp(h.name.data(), "Connection", 10) == 0) {
+      continue;
+    }
+    hdr += h.name;
+    hdr += ": ";
+    hdr += h.value;
+    hdr += "\r\n";
+  }
+  if (!has_ua && !opts_.user_agent.empty()) {
+    hdr += "User-Agent: ";
+    hdr += opts_.user_agent;
+    hdr += "\r\n";
+  }
+  if (!has_cl) {
+    if (!req.body.empty()) {
+      hdr += "Content-Length: " + std::to_string(req.body.size()) + "\r\n";
+    } else if (req.body_source && req.body_size > 0) {
+      hdr += "Content-Length: " + std::to_string(req.body_size) + "\r\n";
+    } else if (req.send_empty_body || req.method == HttpMethod::kPost ||
+               req.method == HttpMethod::kPut ||
+               req.method == HttpMethod::kPatch) {
+      hdr += "Content-Length: 0\r\n";
+    }
+  }
+  hdr += "\r\n";
+
+  // Allow 1 transparent retry on a stale pooled keep-alive connection.
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (req.cancel_token && req.cancel_token->is_cancelled()) {
+      *handled = true;
+      return -ECANCELED;
+    }
+    uint64_t start_us = steady_now_us();
+    photon::net::ISocketStream *sock =
+        client_->native_connect(parsed.host, parsed.port, false, eff_timeout_us);
+    if (!sock) {
+      int e = errno ? errno : EIO;
+      if (resolver_) {
+        auto ip = resolver_->last_resolved_ip(parsed.host);
+        if (!ip.undefined()) {
+          resolver_->report_result(ip, steady_now_us() - start_us, false);
+        }
+      }
+      *handled = true;
+      return -e;
+    }
+    sock->timeout(eff_timeout_us);
+    int sock_fd = extract_socket_fd(sock);
+    apply_socket_tuning(sock_fd, opts_);
+    bool drop_sock = true;
+    struct SockGuard {
+      photon::net::ISocketStream *s;
+      bool *drop;
+      ~SockGuard() {
+        if (!s) return;
+        if (*drop) s->close();
+        delete s;
+      }
+    } sg{sock, &drop_sock};
+
+    // 1. Send request headers.
+    if (sock->write(hdr.data(), hdr.size()) != static_cast<ssize_t>(hdr.size())) {
+      int e = errno ? errno : EIO;
+      if (attempt == 0 && (e == EPIPE || e == ECONNRESET || e == EIO)) {
+        continue;
+      }
+      *handled = true;
+      return -e;
+    }
+
+    // 2. Send request body (kernel zero-copy sendfile for FdUploadSource).
+    if (can_sendfile && req.body_source && req.body_size > 0) {
+      int src_fd = req.body_source->raw_fd();
+      off_t base_off =
+          req.body_source->raw_offset() + static_cast<off_t>(req.body_offset);
+      uint64_t sent = 0;
+      bool io_err = false;
+      int saved_err = EIO;
+      while (sent < req.body_size) {
+        if (req.cancel_token && req.cancel_token->is_cancelled()) {
+          *handled = true;
+          return -ECANCELED;
+        }
+        size_t chunk =
+            std::min<uint64_t>(4ULL * 1024 * 1024, req.body_size - sent);
+        ssize_t w =
+            sock->sendfile(src_fd, base_off + static_cast<off_t>(sent), chunk);
+        if (w <= 0) {
+          saved_err = errno ? errno : EIO;
+          io_err = true;
+          break;
+        }
+        sent += static_cast<uint64_t>(w);
+        zero_copy_sendfile_bytes_.fetch_add(static_cast<uint64_t>(w),
+                                            std::memory_order_relaxed);
+      }
+      if (io_err) {
+        if (attempt == 0 && sent == 0 &&
+            (saved_err == EPIPE || saved_err == ECONNRESET)) {
+          continue;
+        }
+        *handled = true;
+        return -saved_err;
+      }
+    } else if (!req.body.empty()) {
+      if (sock->write(req.body.data(), req.body.size()) !=
+          static_cast<ssize_t>(req.body.size())) {
+        *handled = true;
+        return -(errno ? errno : EIO);
+      }
+    }
+
+    // 3. Receive HTTP response headers.
+    std::string raw_hdr;
+    raw_hdr.reserve(4096);
+    char hbuf[4096];
+    size_t hdr_end = std::string::npos;
+    bool retry_stale = false;
+    while (hdr_end == std::string::npos) {
+      if (req.cancel_token && req.cancel_token->is_cancelled()) {
+        *handled = true;
+        return -ECANCELED;
+      }
+      ssize_t r = sock->recv(hbuf, sizeof(hbuf));
+      if (r <= 0) {
+        int e = (r < 0 && errno) ? errno : ECONNRESET;
+        if (attempt == 0 && raw_hdr.empty() &&
+            (!can_sendfile || req.method == HttpMethod::kGet)) {
+          retry_stale = true;
+          break;
+        }
+        *handled = true;
+        return -e;
+      }
+      raw_hdr.append(hbuf, static_cast<size_t>(r));
+      hdr_end = raw_hdr.find("\r\n\r\n");
+      if (raw_hdr.size() > 64 * 1024 && hdr_end == std::string::npos) {
+        *handled = true;
+        return -EPROTO;
+      }
+    }
+    if (retry_stale) continue;
+
+    if (resolver_) {
+      auto ip = resolver_->last_resolved_ip(parsed.host);
+      if (!ip.undefined()) {
+        resolver_->report_result(ip, steady_now_us() - start_us, true);
+      }
+    }
+
+    // Parse status line and headers.
+    resp.clear();
+    std::string_view hdr_view(raw_hdr.data(), hdr_end);
+    size_t line_end = hdr_view.find("\r\n");
+    std::string_view status_line = (line_end == std::string_view::npos)
+                                       ? hdr_view
+                                       : hdr_view.substr(0, line_end);
+    size_t sp1 = status_line.find(' ');
+    if (sp1 == std::string_view::npos) {
+      *handled = true;
+      return -EPROTO;
+    }
+    bool http10 = (status_line.size() >= 8 &&
+                   strncasecmp(status_line.data(), "HTTP/1.0", 8) == 0);
+    resp.status = std::atoi(std::string(status_line.substr(sp1 + 1)).c_str());
+
+    bool has_cl_resp = false;
+    uint64_t content_length = 0;
+    bool is_chunked = false;
+    bool keep_alive = !http10;
+    std::string_view location;
+
+    size_t pos = (line_end == std::string_view::npos) ? hdr_view.size()
+                                                      : line_end + 2;
+    while (pos < hdr_view.size()) {
+      size_t nl = hdr_view.find("\r\n", pos);
+      std::string_view line = (nl == std::string_view::npos)
+                                  ? hdr_view.substr(pos)
+                                  : hdr_view.substr(pos, nl - pos);
+      pos = (nl == std::string_view::npos) ? hdr_view.size() : nl + 2;
+      size_t col = line.find(':');
+      if (col == std::string_view::npos) continue;
+      std::string_view k = line.substr(0, col);
+      std::string_view v = line.substr(col + 1);
+      while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) {
+        v.remove_prefix(1);
+      }
+      while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) {
+        v.remove_suffix(1);
+      }
+      resp.headers.push_back({std::string(k), std::string(v)});
+      if (k.size() == 14 && strncasecmp(k.data(), "Content-Length", 14) == 0) {
+        has_cl_resp = true;
+        content_length = std::strtoull(std::string(v).c_str(), nullptr, 10);
+      } else if (k.size() == 17 &&
+                 strncasecmp(k.data(), "Transfer-Encoding", 17) == 0) {
+        if (contains_token_ci(v, "chunked")) is_chunked = true;
+      } else if (k.size() == 10 &&
+                 strncasecmp(k.data(), "Connection", 10) == 0) {
+        if (contains_token_ci(v, "close")) keep_alive = false;
+        if (contains_token_ci(v, "keep-alive")) keep_alive = true;
+      } else if (k.size() == 8 && strncasecmp(k.data(), "Location", 8) == 0) {
+        location = v;
+      }
+    }
+
+    // Redirects on idempotent GETs fall back cleanly to Photon's redirect loop
+    // (which also handles http -> https redirects).
+    if (req.follow_redirects && !location.empty() &&
+        (resp.status == 301 || resp.status == 302 || resp.status == 303 ||
+         resp.status == 307 || resp.status == 308) &&
+        req.method == HttpMethod::kGet) {
+      resp.clear();
+      *handled = false;
+      return 0;
+    }
+
+    const char *partial_ptr = raw_hdr.data() + hdr_end + 4;
+    size_t partial_len = raw_hdr.size() - (hdr_end + 4);
+    bool to_sink = req.sink != nullptr && resp.ok();
+    if (to_sink) req.sink->reset();
+
+    auto consume_bytes = [&](const char *data, size_t n) -> int {
+      if (n == 0) return 0;
+      if (to_sink) {
+        ssize_t w = req.sink->write(data, n);
+        if (w != static_cast<ssize_t>(n)) {
+          return w < 0 ? static_cast<int>(w) : -EIO;
+        }
+        resp.sink_bytes += n;
+      } else if (resp.body.size() < opts_.max_buffered_body) {
+        size_t room = opts_.max_buffered_body - resp.body.size();
+        resp.body.append(data, std::min<size_t>(n, room));
+      }
+      return 0;
+    };
+
+    if (req.method == HttpMethod::kHead || resp.status == 204 ||
+        resp.status == 304) {
+      // No response body.
+    } else if (is_chunked) {
+      // Decode chunked response body (common for small JSON upload replies).
+      std::string cbuf(partial_ptr, partial_len);
+      PooledIoBuf tmp(opts_.io_buffer_size, &pool_buf_hits_, &pool_buf_misses_);
+      auto fill_more = [&]() -> int {
+        ssize_t r = sock->recv(tmp.data(), tmp.size());
+        if (r <= 0) return -(r < 0 && errno ? errno : EIO);
+        cbuf.append(tmp.data(), static_cast<size_t>(r));
+        return 0;
+      };
+      while (true) {
+        size_t crlf = cbuf.find("\r\n");
+        while (crlf == std::string::npos) {
+          int fr = fill_more();
+          if (fr < 0) {
+            *handled = true;
+            return fr;
+          }
+          crlf = cbuf.find("\r\n");
+        }
+        size_t csz = std::strtoull(cbuf.substr(0, crlf).c_str(), nullptr, 16);
+        cbuf.erase(0, crlf + 2);
+        if (csz == 0) {
+          while (cbuf.size() < 2) {
+            int fr = fill_more();
+            if (fr < 0) {
+              *handled = true;
+              return fr;
+            }
+          }
+          break;
+        }
+        uint64_t rem = csz;
+        while (rem > 0) {
+          if (!cbuf.empty()) {
+            size_t take = std::min<uint64_t>(cbuf.size(), rem);
+            int cr = consume_bytes(cbuf.data(), take);
+            if (cr < 0) {
+              *handled = true;
+              return cr;
+            }
+            cbuf.erase(0, take);
+            rem -= take;
+          } else {
+            ssize_t r = sock->recv(tmp.data(),
+                                   std::min<uint64_t>(tmp.size(), rem));
+            if (r <= 0) {
+              *handled = true;
+              return -(r < 0 && errno ? errno : EIO);
+            }
+            int cr = consume_bytes(tmp.data(), static_cast<size_t>(r));
+            if (cr < 0) {
+              *handled = true;
+              return cr;
+            }
+            rem -= static_cast<uint64_t>(r);
+          }
+        }
+        while (cbuf.size() < 2) {
+          int fr = fill_more();
+          if (fr < 0) {
+            *handled = true;
+            return fr;
+          }
+        }
+        cbuf.erase(0, 2);
+      }
+    } else if (has_cl_resp) {
+      size_t take_partial = std::min<uint64_t>(partial_len, content_length);
+      int cr = consume_bytes(partial_ptr, take_partial);
+      if (cr < 0) {
+        *handled = true;
+        return cr;
+      }
+      uint64_t rem = content_length - take_partial;
+
+      // Kernel zero-copy splice(sock_fd -> pooled 1 MiB pipe -> FdSink fd)!
+      if (rem >= kZeroCopyMinBytes && to_sink && can_splice && sock_fd >= 0 &&
+          req.sink->raw_fd() >= 0 && req.sink->remaining_capacity() >= rem) {
+        int pfd[2] = {-1, -1};
+        if (PipePool::instance().acquire(pfd)) {
+          bool pipe_clean = true;
+          struct PipeGuard {
+            int fds[2];
+            bool *clean;
+            ~PipeGuard() {
+              PipePool::instance().release(fds, *clean);
+            }
+          } pg{{pfd[0], pfd[1]}, &pipe_clean};
+
+          int out_fd = req.sink->raw_fd();
+          bool splice_to_file_ok = true;
+          while (rem > 0 && splice_to_file_ok) {
+            if (req.cancel_token && req.cancel_token->is_cancelled()) {
+              *handled = true;
+              return -ECANCELED;
+            }
+            size_t step = std::min<uint64_t>(rem, 1024ULL * 1024);
+            ssize_t in_pipe = ::splice(sock_fd, nullptr, pfd[1], nullptr, step,
+                                       SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+            if (in_pipe < 0) {
+              if (errno == EINTR) continue;
+              if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (!wait_socket_readable(sock_fd, eff_timeout_us)) {
+                  *handled = true;
+                  return -ETIMEDOUT;
+                }
+                continue;
+              }
+              // Unsupported socket splice: break out to buffered read.
+              break;
+            }
+            if (in_pipe == 0) {
+              *handled = true;
+              return -EIO;
+            }
+            size_t pipe_rem = static_cast<size_t>(in_pipe);
+            while (pipe_rem > 0) {
+              off_t out_off = req.sink->raw_write_offset();
+              ssize_t out_w = ::splice(pfd[0], nullptr, out_fd, &out_off,
+                                       pipe_rem, SPLICE_F_MOVE);
+              if (out_w < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EINVAL) {
+                  // Target filesystem does not support splice; drain pipe via
+                  // userspace buffer and continue remaining bytes buffered.
+                  splice_to_file_ok = false;
+                  PooledIoBuf drain_buf(std::min<size_t>(pipe_rem, 256 * 1024),
+                                        &pool_buf_hits_, &pool_buf_misses_);
+                  while (pipe_rem > 0) {
+                    ssize_t dr = ::read(pfd[0], drain_buf.data(),
+                                        std::min(pipe_rem, drain_buf.size()));
+                    if (dr <= 0) {
+                      pipe_clean = false;
+                      *handled = true;
+                      return -EIO;
+                    }
+                    int wr = consume_bytes(drain_buf.data(),
+                                           static_cast<size_t>(dr));
+                    if (wr < 0) {
+                      pipe_clean = false;
+                      *handled = true;
+                      return wr;
+                    }
+                    pipe_rem -= static_cast<size_t>(dr);
+                    rem -= static_cast<uint64_t>(dr);
+                  }
+                  break;
+                }
+                pipe_clean = false;
+                *handled = true;
+                return -errno;
+              }
+              req.sink->advance_written(static_cast<size_t>(out_w));
+              resp.sink_bytes += static_cast<uint64_t>(out_w);
+              zero_copy_splice_bytes_.fetch_add(static_cast<uint64_t>(out_w),
+                                                std::memory_order_relaxed);
+              pipe_rem -= static_cast<size_t>(out_w);
+              rem -= static_cast<uint64_t>(out_w);
+            }
+          }
+        }
+      }
+
+      // Buffered drain for any remaining fixed-length bytes (e.g. upload JSON
+      // reply or splice fallback).
+      if (rem > 0) {
+        PooledIoBuf tmp(opts_.io_buffer_size, &pool_buf_hits_,
+                        &pool_buf_misses_);
+        while (rem > 0) {
+          if (req.cancel_token && req.cancel_token->is_cancelled()) {
+            *handled = true;
+            return -ECANCELED;
+          }
+          ssize_t r =
+              sock->recv(tmp.data(), std::min<uint64_t>(tmp.size(), rem));
+          if (r <= 0) {
+            *handled = true;
+            return -(r < 0 && errno ? errno : EIO);
+          }
+          int wr = consume_bytes(tmp.data(), static_cast<size_t>(r));
+          if (wr < 0) {
+            *handled = true;
+            return wr;
+          }
+          rem -= static_cast<uint64_t>(r);
+        }
+      }
+    } else {
+      // Close-delimited response body.
+      keep_alive = false;
+      int cr = consume_bytes(partial_ptr, partial_len);
+      if (cr < 0) {
+        *handled = true;
+        return cr;
+      }
+      PooledIoBuf tmp(opts_.io_buffer_size, &pool_buf_hits_, &pool_buf_misses_);
+      while (true) {
+        ssize_t r = sock->recv(tmp.data(), tmp.size());
+        if (r < 0) {
+          *handled = true;
+          return -(errno ? errno : EIO);
+        }
+        if (r == 0) break;
+        int wr = consume_bytes(tmp.data(), static_cast<size_t>(r));
+        if (wr < 0) {
+          *handled = true;
+          return wr;
+        }
+      }
+    }
+
+    if (!to_sink && !resp.body.empty()) {
+      std::string_view ce = resp.header("Content-Encoding");
+      if (contains_token_ci(ce, "gzip")) {
+        std::string decoded;
+        int zr = gzip_decompress(resp.body, opts_.max_buffered_body, &decoded);
+        if (zr < 0) {
+          *handled = true;
+          return zr;
+        }
+        resp.body = std::move(decoded);
+      }
+    }
+
+    // Return healthy keep-alive socket back to Photon's TCPSocketPool.
+    drop_sock = !keep_alive;
+    total_requests_.fetch_add(1, std::memory_order_relaxed);
+    http1_requests_.fetch_add(1, std::memory_order_relaxed);
+    *handled = true;
+    return 0;
+  }
+  *handled = true;
+  return -ECONNRESET;
+}
+
 int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
   resp.clear();
   if (req.cancel_token && req.cancel_token->is_cancelled()) {
     return -ECANCELED;
+  }
+
+  // P2 Kernel Zero-Copy fast path for plaintext HTTP large uploads (sendfile)
+  // and FdSink downloads into SparseReadCache (splice).
+  if (opts_.enable_zero_copy && opts_.proxy.empty() &&
+      opts_.max_send_speed == 0 && opts_.max_recv_speed == 0 &&
+      req.url.size() >= 8 && strncasecmp(req.url.data(), "http://", 7) == 0) {
+    const bool can_sendfile =
+        (req.body_source != nullptr && req.body_source->raw_fd() >= 0 &&
+         req.body_size >= kZeroCopyMinBytes);
+    const bool can_splice =
+        (req.method == HttpMethod::kGet && req.sink != nullptr &&
+         req.sink->raw_fd() >= 0 &&
+         req.sink->remaining_capacity() >= kZeroCopyMinBytes);
+    if (can_sendfile || can_splice) {
+      bool handled = false;
+      int zr =
+          send_zero_copy_http(req, resp, can_sendfile, can_splice, &handled);
+      if (handled) return zr;
+    }
   }
 
   auto *op = client_->new_operation(to_verb(req.method), req.url);
@@ -924,8 +1877,14 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
     op->req.headers.insert("Accept-Encoding", "gzip");
   }
 
-  BodyWriterCtx body_ctx{req.body_source, req.body_offset, req.body_size,
-                         req.cancel_token.get(), false};
+  BodyWriterCtx body_ctx{req.body_source,
+                         req.body_offset,
+                         req.body_size,
+                         opts_.io_buffer_size,
+                         req.cancel_token.get(),
+                         &pool_buf_hits_,
+                         &pool_buf_misses_,
+                         false};
   bool may_have_body = req.method == HttpMethod::kPost ||
                        req.method == HttpMethod::kPut ||
                        req.method == HttpMethod::kPatch;
@@ -970,27 +1929,69 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
   bool to_sink = req.sink != nullptr && resp.ok();
   if (to_sink) req.sink->reset();
   if (req.method != HttpMethod::kHead) {
-    std::unique_ptr<char[]> buf(new char[kIoBufSize]);
-    while (true) {
-      if (req.cancel_token && req.cancel_token->is_cancelled()) {
-        return -ECANCELED;
+    // P0 Zero-Extra-Copy direct read path: when sink exposes caller memory
+    // spans (IovecSink), read directly from HTTP body stream into caller
+    // buffers with zero intermediate allocation or memcpy.
+    void *direct_buf = nullptr;
+    size_t direct_len = 0;
+    if (to_sink && req.sink->next_writable_span(&direct_buf, &direct_len)) {
+      bool counted = false;
+      while (true) {
+        if (req.cancel_token && req.cancel_token->is_cancelled()) {
+          return -ECANCELED;
+        }
+        if (!req.sink->next_writable_span(&direct_buf, &direct_len)) {
+          // Verify stream is at EOF; extra trailing byte means overflow (-EIO).
+          char extra = 0;
+          ssize_t probe = op->resp.read(&extra, 1);
+          if (probe < 0) {
+            int e = errno ? errno : EIO;
+            return -e;
+          }
+          if (probe > 0) return -EIO;
+          break;
+        }
+        ssize_t n = op->resp.read(direct_buf, direct_len);
+        if (n < 0) {
+          int e = errno ? errno : EIO;
+          return -e;
+        }
+        if (n == 0) break;
+        req.sink->advance_written(static_cast<size_t>(n));
+        resp.sink_bytes += static_cast<uint64_t>(n);
+        direct_iov_bytes_.fetch_add(static_cast<uint64_t>(n),
+                                    std::memory_order_relaxed);
+        if (!counted) {
+          direct_iov_reads_.fetch_add(1, std::memory_order_relaxed);
+          counted = true;
+        }
       }
-      ssize_t n = op->resp.read(buf.get(), kIoBufSize);
-      if (n < 0) {
-        int e = errno ? errno : EIO;
-        return -e;
-      }
-      if (n == 0) break;
-      if (to_sink) {
-        ssize_t w = req.sink->write(buf.get(), n);
-        if (w != n) return w < 0 ? static_cast<int>(w) : -EIO;
-        resp.sink_bytes += n;
-      } else if (resp.body.size() < opts_.max_buffered_body) {
-        size_t room = opts_.max_buffered_body - resp.body.size();
-        resp.body.append(buf.get(), std::min<size_t>(n, room));
+    } else {
+      PooledIoBuf buf(opts_.io_buffer_size, &pool_buf_hits_, &pool_buf_misses_);
+      while (true) {
+        if (req.cancel_token && req.cancel_token->is_cancelled()) {
+          return -ECANCELED;
+        }
+        ssize_t n = op->resp.read(buf.data(), buf.size());
+        if (n < 0) {
+          int e = errno ? errno : EIO;
+          return -e;
+        }
+        if (n == 0) break;
+        if (to_sink) {
+          ssize_t w = req.sink->write(buf.data(), static_cast<size_t>(n));
+          if (w != n) return w < 0 ? static_cast<int>(w) : -EIO;
+          resp.sink_bytes += static_cast<uint64_t>(n);
+        } else if (resp.body.size() < opts_.max_buffered_body) {
+          size_t room = opts_.max_buffered_body - resp.body.size();
+          resp.body.append(buf.data(),
+                           std::min<size_t>(static_cast<size_t>(n), room));
+        }
       }
     }
   }
+  total_requests_.fetch_add(1, std::memory_order_relaxed);
+  http1_requests_.fetch_add(1, std::memory_order_relaxed);
   if (!to_sink && !resp.body.empty()) {
     std::string_view ce = resp.header("Content-Encoding");
     if (contains_token_ci(ce, "gzip")) {

@@ -114,8 +114,11 @@ if (ENABLE_TESTING)
   list(APPEND deps googletest)
 endif ()
 
-if (${ARCH} STREQUAL aarch64)
-  # We only support aarch64 in alibaba linux cloud 3, use shared openssl
+option(OSSFS_USE_SYSTEM_OPENSSL
+  "Use system shared OpenSSL (e.g. OpenSSL 3.x with kTLS) instead of bundled OpenSSL 1.1.1w" OFF)
+
+if (${ARCH} STREQUAL aarch64 OR OSSFS_USE_SYSTEM_OPENSSL)
+  # Use shared system OpenSSL (e.g. aarch64 Alibaba Cloud Linux 3 or OpenSSL 3.x kTLS builds)
   set(OPENSSL_SOURCE "")
 endif ()
 
