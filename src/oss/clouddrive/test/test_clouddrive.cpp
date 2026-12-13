@@ -20331,6 +20331,145 @@ TEST(CloudDriveStoreTest, TryGetAndListCachedXattrDirectFastPath) {
   EXPECT_EQ(http_calls, 0);
 }
 
+TEST(SparseReadCacheTest, GetFullyCachedFilePathForUserspaceBypass) {
+  TempDirGuard tmp("cd_rc_bypass_path");
+  SparseReadCache cache(tmp.path(), 16ULL * 1024 * 1024, 4096, 0, false);
+  ASSERT_EQ(cache.init(), 0);
+
+  const std::string key =
+      SparseReadCache::make_key(Provider::kOneDrive, "file-bp-1", "etag-3");
+  const uint64_t total_size = 6144;
+  std::string blk0(4096, 'X');
+  std::string blk1(2048, 'Y');
+
+  // Partially cached file must NOT expose a bypass path.
+  ASSERT_EQ(cache.write_aligned_blocks(key, "file-bp-1", total_size, 0,
+                                       blk0.data(), blk0.size()),
+            0);
+  std::string path;
+  EXPECT_FALSE(cache.get_fully_cached_file_path(key, total_size, &path));
+  EXPECT_TRUE(path.empty());
+
+  // Fully cached file returns a canonical absolute .sparse path with exact size.
+  ASSERT_EQ(cache.write_aligned_blocks(key, "file-bp-1", total_size, 4096,
+                                       blk1.data(), blk1.size()),
+            0);
+  ASSERT_TRUE(cache.get_fully_cached_file_path(key, total_size, &path, true));
+  ASSERT_FALSE(path.empty());
+  EXPECT_EQ(path[0], '/');
+
+  int fd = ::open(path.c_str(), O_RDONLY);
+  ASSERT_GE(fd, 0);
+  struct stat st {};
+  ASSERT_EQ(::fstat(fd, &st), 0);
+  EXPECT_EQ(static_cast<uint64_t>(st.st_size), total_size);
+  std::string got(total_size, '\0');
+  ASSERT_EQ(::pread(fd, got.data(), total_size, 0),
+            static_cast<ssize_t>(total_size));
+  ::close(fd);
+  EXPECT_EQ(got, blk0 + blk1);
+
+  // Invalidation immediately revokes bypass path eligibility.
+  cache.invalidate_item("file-bp-1");
+  EXPECT_FALSE(cache.get_fully_cached_file_path(key, total_size, &path));
+}
+
+TEST(CloudDriveStoreTest, TryGetLocalCachePathBypassXattr) {
+  TempDirGuard tmp("cd_store_bypass_xattr");
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = static_cast<int64_t>(::time(nullptr)) + 3600;
+  cfg.api_base_url = "https://gd.mock.local/drive/v3";
+  cfg.read_cache = true;
+  cfg.read_cache_dir = tmp.path() + "/rc";
+  cfg.read_cache_block_size = 4096;
+  cfg.read_cache_max_bytes = 8ULL * 1024 * 1024;
+  cfg.journal_dir = tmp.path() + "/journal";
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = make_cloud_drive_shared(cfg);
+  ASSERT_NE(shared->read_cache, nullptr);
+  const std::string payload = std::string(4096, 'M') + std::string(1536, 'N');
+
+  auto tr = std::make_unique<FakeHttpTransport>(
+      [&](const FakeHttpTransport::RecordedRequest &,
+          HttpResponse &resp) -> int {
+        resp.status = 404;
+        return 0;
+      });
+  auto api = new_google_drive_api(cfg, shared->tokens, std::move(tr),
+                                  shared->provider_shared);
+  CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+
+  DriveItem item;
+  item.id = "gd-bp-1";
+  item.name = "bp.bin";
+  item.is_dir = false;
+  item.size = payload.size();
+  item.version = "v42";
+  shared->id_cache->put("/bp.bin", item);
+
+  char buf[PATH_MAX] = {};
+  // Cold cache -> -ENODATA (never -EAGAIN).
+  EXPECT_EQ(store.try_get_cached_xattr(
+                "/bp.bin", "user.clouddrive.local_cache_path", buf, sizeof(buf)),
+            -ENODATA);
+
+  // Fully cached -> returns exact canonical path; hidden from listxattr.
+  std::string key =
+      SparseReadCache::make_key(Provider::kGoogleDrive, "gd-bp-1", "v42");
+  ASSERT_EQ(shared->read_cache->write_aligned_blocks(
+                key, "gd-bp-1", payload.size(), 0, payload.data(),
+                payload.size()),
+            0);
+
+  int needed = store.try_get_cached_xattr(
+      "/bp.bin", "user.clouddrive.local_cache_path", nullptr, 0);
+  ASSERT_GT(needed, 0);
+  EXPECT_EQ(store.try_get_cached_xattr(
+                "/bp.bin", "user.clouddrive.local_cache_path", buf, 4),
+            -ERANGE);
+
+  int got_len = store.try_get_cached_xattr(
+      "/bp.bin", "user.clouddrive.local_cache_path", buf, sizeof(buf));
+  ASSERT_EQ(got_len, needed);
+  std::string cache_path(buf, static_cast<size_t>(got_len));
+  int fd = ::open(cache_path.c_str(), O_RDONLY);
+  ASSERT_GE(fd, 0);
+  std::string readback(payload.size(), '\0');
+  ASSERT_EQ(::pread(fd, readback.data(), payload.size(), 0),
+            static_cast<ssize_t>(payload.size()));
+  ::close(fd);
+  EXPECT_EQ(readback, payload);
+
+  // Hidden xattr must NOT appear in listxattr output.
+  int ln = store.try_list_cached_xattr("/bp.bin", buf, sizeof(buf));
+  ASSERT_GT(ln, 0);
+  EXPECT_EQ(std::string(buf, static_cast<size_t>(ln))
+                .find("user.clouddrive.local_cache_path"),
+            std::string::npos);
+
+  // Active async journal entry for /bp.bin must suppress bypass immediately.
+  ASSERT_NE(shared->journal, nullptr);
+  std::string updated = "updated";
+  struct iovec uiov {
+    updated.data(), updated.size()
+  };
+  IovecUploadSource usrc(&uiov, 1);
+  UploadJournalEntry je;
+  ASSERT_EQ(shared->journal->enqueue_async_upload("/bp.bin", "gd-bp-1", "root",
+                                                  "bp.bin", "v42", &usrc, &je),
+            0);
+  EXPECT_EQ(store.try_get_cached_xattr(
+                "/bp.bin", "user.clouddrive.local_cache_path", buf, sizeof(buf)),
+            -ENODATA);
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

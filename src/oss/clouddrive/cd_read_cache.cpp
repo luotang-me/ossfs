@@ -19,6 +19,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <openssl/evp.h>
 #include <photon/thread/thread.h>
 #include <sys/stat.h>
@@ -543,6 +544,12 @@ int SparseReadCache::init() {
     return r;
   }
   ::chmod(dir_.c_str(), 0700);
+  char resolved_dir[PATH_MAX];
+  if (::realpath(dir_.c_str(), resolved_dir) != nullptr) {
+    canonical_dir_ = resolved_dir;
+  } else {
+    canonical_dir_ = dir_;
+  }
 
   // Acquire a cross-process advisory record lock so two separate mount
   // processes cannot simultaneously mutate the same read-cache directory.
@@ -809,6 +816,35 @@ int SparseReadCache::open_fully_cached_fd(const std::string &key,
     DECLARE_METRIC_VALUE(cd_read_cache_hit, Metric::kInternalMetrics, 0, 0, 1);
   }
   return 0;
+}
+
+bool SparseReadCache::get_fully_cached_file_path(const std::string &key,
+                                                 uint64_t file_size,
+                                                 std::string *path_out,
+                                                 bool count_hit) {
+  if (!path_out) return false;
+  path_out->clear();
+  const std::string &base_dir = canonical_dir_.empty() ? dir_ : canonical_dir_;
+  if (file_size == 0 || base_dir.empty() || base_dir[0] != '/') return false;
+
+  std::shared_ptr<FdHandle> fh;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    fh = borrow_read_fd_locked(key, file_size, 0, file_size);
+  }
+  if (!fh || fh->fd < 0) return false;
+
+  struct stat st {};
+  if (::fstat(fh->fd, &st) != 0 ||
+      static_cast<uint64_t>(st.st_size) != file_size) {
+    return false;
+  }
+  *path_out = base_dir + "/" + key + ".sparse";
+  if (count_hit) {
+    hits_.fetch_add(1, std::memory_order_relaxed);
+    DECLARE_METRIC_VALUE(cd_read_cache_hit, Metric::kInternalMetrics, 0, 0, 1);
+  }
+  return true;
 }
 
 ssize_t SparseReadCache::read_to_fd(const std::string &key, uint64_t file_size,

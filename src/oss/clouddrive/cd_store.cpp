@@ -5840,6 +5840,33 @@ int CloudDriveStore::try_get_cached_xattr(std::string_view path,
   if (!name || name[0] == '\0') return -EINVAL;
   if (!shared_ || !shared_->id_cache) return -EAGAIN;
   std::string norm = canonicalize_path(path);
+
+  // Hidden read-only bypass xattr (intentionally omitted from listxattr):
+  // returns the canonical path of the immutable 100%-cached .sparse backing
+  // file for libossfs2_bypass.so on kernels lacking FUSE_PASSTHROUGH.
+  if (std::string_view(name) == "user.clouddrive.local_cache_path") {
+    if (!shared_->read_cache) return -ENODATA;
+    if (shared_->journal && shared_->journal->has_active_for_path(norm)) {
+      return -ENODATA;
+    }
+    DriveItem item;
+    if (!shared_->id_cache->get(norm, &item) || item.is_dir || item.size == 0 ||
+        item.version.empty() || item.effective_id().empty()) {
+      return -ENODATA;
+    }
+    std::string key = SparseReadCache::make_key(
+        api_->provider(), item.effective_id(), item.version);
+    std::string local_path;
+    if (!shared_->read_cache->get_fully_cached_file_path(
+            key, item.size, &local_path, true)) {
+      return -ENODATA;
+    }
+    if (size == 0) return static_cast<int>(local_path.size());
+    if (size < local_path.size()) return -ERANGE;
+    memcpy(value, local_path.data(), local_path.size());
+    return static_cast<int>(local_path.size());
+  }
+
   DriveItem item;
   if (!shared_->id_cache->get(norm, &item)) {
     if (shared_->journal) {

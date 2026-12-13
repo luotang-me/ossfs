@@ -108,6 +108,14 @@ class SparseReadCache {
   int open_fully_cached_fd(const std::string &key, uint64_t file_size,
                            int *fd_out, bool count_hit = true);
 
+  // Older-kernel userspace bypass helper (libossfs2_bypass.so): if the ENTIRE
+  // file [0, file_size) is populated on disk (file_size > 0) and the backing
+  // .sparse file matches file_size, writes the canonical absolute path of the
+  // immutable content-addressed .sparse file into *path_out and returns true.
+  bool get_fully_cached_file_path(const std::string &key, uint64_t file_size,
+                                  std::string *path_out,
+                                  bool count_hit = false);
+
   // Persists one or more block-aligned blocks into <key>.sparse and updates the
   // atomic .meta bitmap. Enforces max_bytes_ via LRU eviction.
   int write_aligned_blocks(const std::string &key, const std::string &item_id,
@@ -233,6 +241,7 @@ class SparseReadCache {
   void erase_pooled_fd_locked(const std::string &key);
 
   const std::string dir_;
+  std::string canonical_dir_;
   const uint64_t max_bytes_;
   const uint64_t block_size_;
   const uint64_t min_free_bytes_;

@@ -1798,6 +1798,27 @@ int OssFs::getxattr(uint64_t nodeid, const char *name, char *value,
   if (ref.inode->is_stale) return -ESTALE;
   const auto &full_path = ref.inode_path;
 
+  if (is_cloud_drive_mode() && name &&
+      std::string_view(name) == "user.clouddrive.local_cache_path") {
+    if (!ref.inode->is_file() || ref.inode->is_hidden) {
+      return -ENODATA;
+    }
+    const auto *finode = static_cast<const FileInode *>(ref.inode);
+    if (finode->attr.size == 0 || finode->is_dirty ||
+        finode->rw_ctx != nullptr || finode->dirty_fh != nullptr) {
+      return -ENODATA;
+    }
+    if (!bg_vcpu_env_.bg_obj_store_env ||
+        bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {
+      return -ENODATA;
+    }
+    int r = get_obj_store_direct()->try_get_cached_xattr(full_path, name, value,
+                                                         size);
+    LOG_DEBUG("getxattr(local_cache_path), nodeid: `, path: `, size: `, r: `",
+              nodeid, full_path, size, r);
+    return (r == -EAGAIN) ? -ENODATA : r;
+  }
+
   int r = -EAGAIN;
   if (is_cloud_drive_mode() && bg_vcpu_env_.bg_obj_store_env &&
       !bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {

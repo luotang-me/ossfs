@@ -574,9 +574,26 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
   per-write `1 MiB` heap allocations and splicing pipe buffers straight into
   `staging_fd`: `508–538 MB/s` 1 MiB writes with `--writeback_cache=false`, plus
   `2.78×` 512 B / `1.74×` 4 KiB small-write coalescing when
-  `--writeback_cache=true`), alongside self-contained HTTP/3 + custom
-  `libfuse3.so.4` `cmake --install` packaging; not yet verified against live
-  OneDrive for Business / SharePoint, Google Workspace Shared Drives / Service
-  Accounts, or a standing 24-hour wall-clock soak (covered by offline unit,
-  mock-server, and accelerated multi-thread soak tests).
+  `--writeback_cache=true`), **older-kernel DAOS `libioil`-style `LD_PRELOAD`
+  read bypass (`libossfs2_bypass.so`)** (34 KB pure C11 shared library with zero
+  `libstdc++` dependency, installed to `/usr/local/lib64/ossfs2/libossfs2_bypass.so`
+  and activated via `LD_PRELOAD=... OSSFS2_BYPASS_MOUNT=/mnt/drive[:...]`,
+  supporting `OSSFS2_BYPASS_DISABLE=1` and `OSSFS2_BYPASS_LOG=1`; intercepts
+  pure read-only `open`/`open64`/`openat`/`openat64`/`__open*_2`/`fopen`/`fopen64`
+  and queries the hidden coherent xattr `user.clouddrive.local_cache_path` —
+  never exposed in `listxattr` and automatically rejected for dirty, open-write,
+  unlinked-hidden, or journal-pending files — opening the immutable
+  content-addressed `SparseReadCache` `.sparse` file directly so Linux
+  3.10/4.19/5.4/5.15 hosts without `FUSE_PASSTHROUGH`/`FUSE_IO_URING` gain
+  native Page Cache reads: verified on simulated old-kernel `/dev/fuse` at
+  `10.74×` 8-thread 64 KiB parallel read `2,462 → 26,443 MB/s`, `32.88×`
+  8-thread 4 KiB random IOPS `49.7k → 1,635k IOPS` with `824×` lower P99
+  `1,153.6 → 1.4 µs`, `2.60×` `open+4K+close` `7.2k → 18.7k ops/s` (`53.6 µs`),
+  and `7.80×` `mmap()` `1,141 → 8,900 MB/s`, matching/exceeding Linux 6.9+
+  `FUSE_PASSTHROUGH`), alongside self-contained HTTP/3 + patched custom
+  `libfuse3.so.4` + `libossfs2_bypass.so` `DESTDIR` `cmake --install` packaging
+  (verified `ZERO_OPT_LEAK_OK` under empty `LD_LIBRARY_PATH`); not yet verified
+  against live OneDrive for Business / SharePoint, Google Workspace Shared
+  Drives / Service Accounts, or a standing 24-hour wall-clock soak (covered by
+  offline unit, mock-server, and accelerated multi-thread soak tests).
 - OneNote packages remain read-only when `expose_onenote_files=true` (hidden by default).

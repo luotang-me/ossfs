@@ -265,6 +265,18 @@ target_link_libraries(ossfs2 ossfs2_common ${static_deps} ${LIBFUSE_LIBRARIES}
   ${CURL_LIBRARIES} z rt dl pthread -static-libgcc -static-libstdc++
   -Wl,--exclude-libs,libssl.a:libcrypto.a)
 
+# DAOS libioil-style LD_PRELOAD transparent read-bypass library for older Linux
+# kernels (3.10 / 4.19 / 5.4 / 5.15) lacking FUSE_PASSTHROUGH / FUSE_IO_URING.
+add_library(ossfs2_bypass SHARED src/bypass/ossfs2_bypass.c)
+set_target_properties(ossfs2_bypass PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS ON
+  INSTALL_RPATH "")
+target_compile_options(ossfs2_bypass PRIVATE
+  -Wall -Wextra -Werror -U_FORTIFY_SOURCE -U_FILE_OFFSET_BITS)
+target_link_libraries(ossfs2_bypass PRIVATE ${CMAKE_DL_LIBS} pthread)
+
 if (SEPARATE_DEBUG_SYMBOLS OR CPACK_GENERATOR)
   add_custom_command(TARGET ossfs2 POST_BUILD
     COMMAND ${CMAKE_OBJCOPY} --only-keep-debug $<TARGET_FILE:ossfs2> $<TARGET_FILE:ossfs2>.debug
@@ -275,6 +287,7 @@ if (SEPARATE_DEBUG_SYMBOLS OR CPACK_GENERATOR)
 endif()
 
 install(TARGETS ossfs2 RUNTIME DESTINATION /usr/local/bin COMPONENT main)
+install(TARGETS ossfs2_bypass LIBRARY DESTINATION /usr/local/lib64/ossfs2 COMPONENT main)
 if (OSSFS_CUSTOM_LIBFUSE)
   # Preserve SONAME symlinks (e.g. libfuse3.so.4 -> libfuse3.so.3.18.3) for
   # custom libfuse 3.17+/3.18+ installations so packaged installs are portable.
