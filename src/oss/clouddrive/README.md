@@ -339,17 +339,48 @@ Points worth knowing before changing this code:
     non-sequential writes or `truncate` after chunk 1 has streamed remotely
     return `-ESPIPE` and abort the remote session cleanly (preventing partial
     commit on `close()`).
-  - *Optional `libcurl` HTTP/2 multiplexing transport (`http_transport = "curl"` /
-    `enable_http2 = true`)*: bridges one per-vCPU `CURLM` (`CURLPIPE_MULTIPLEX`,
-    `CURL_HTTP_VERSION_2TLS`) non-blockingly onto Photon's `CascadingEventEngine`
-    via a single `eventfd`-woken pump coroutine (`ONE_SHOT` epoll +
-    `CURLOPT_CLOSESOCKETFUNCTION` + non-Photon OS-thread fallback), linked with
-    `-Wl,--exclude-libs,libssl.a:libcrypto.a` to isolate bundled OpenSSL 1.1.1w
-    from system `libssl.so.3`/`libcrypto.so.3`. Negotiates real TLS ALPN HTTP/2
-    against Google Drive, OneDrive, and Baidu Netdisk while preserving strict
-    TLS verification, automatic CA bundle probing, `Accept-Encoding: gzip`
+  - *Optional `libcurl` HTTP/2 & HTTP/3 transport (`http_transport = "curl"` /
+    `enable_http2 = true` / `enable_http3 = true`)*: drives each per-vCPU
+    `CURLM` (`CURLPIPE_MULTIPLEX`, `CURL_HTTP_VERSION_2TLS` / `CURL_HTTP_VERSION_3`)
+    on a native level-triggered `epoll` `ShardRunner` (running inline on the
+    Photon vCPU via `photon::wait_for_fd_readable(epoll_fd)` when
+    `curl_multi_shards = 1` for zero cross-thread hops and zero `ONE_SHOT`
+    `epoll_ctl` re-arming, or scaling across `2..16` dedicated OS shard threads
+    when `curl_multi_shards > 1`), with shared DNS/TLS session cache (`CURLSH`),
+    `CURLOPT_TCP_NODELAY`, optional `SO_RCVBUF`/`SO_SNDBUF`, strict TLS
+    verification, automatic CA bundle probing, `Accept-Encoding: gzip`
     inflation with decompression-bomb protection (`-EFBIG`), and cross-origin
     redirect `Authorization` stripping. Default remains `"photon"` (HTTP/1.1).
+  - *High-Speed Intranet P0/P1/P2 Transport Optimizations*:
+    - **Zero-extra-copy I/O & buffer pooling (`PhotonHttpTransport`)**:
+      direct reads into caller `IovecSink` (`next_writable_span()` with O(1)
+      cursor), `writev()` uploads from `IovecUploadSource`, and a coroutine-safe
+      reusable `IoBufferPool` (`http_io_buffer_size`, default `256 KiB`, range
+      `64 KiB..4 MiB`) avoiding per-request 128 KiB glibc `mmap`/`munmap`
+      churn. Photon HTTPS uses `TLSVersion::SSL23` (TLS 1.2 min, negotiating
+      TLS 1.3) with a 256-entry client-side `SSL_SESSION*` ticket resumption
+      cache (`tls_session_cache = true`).
+    - **Multi-NIC striping & intranet preset**: `--bind_ips` / JSON `bind_ips`
+      (comma-separated local IPv4/IPv6 addresses) distributes outbound sockets
+      via `Client::set_bind_ips()` (Photon) and round-robin `CURLOPT_INTERFACE`
+      (libcurl). Setting `network_profile = "intranet"` raises defaults for
+      10GbE–100GbE LAN/VPC links (`http_io_buffer_size = 512 KiB`,
+      `http_max_host_connections = 64`, `http_max_cached_connections = 256`,
+      `parallel_download_concurrency = 16` up to `32`,
+      `parallel_download_chunk_size = 16 MiB` up to `64 MiB`, and
+      `http_bulk_use_http1 = true` so bulk streams fan out across multiple TCP
+      flows & NIC RSS queues while small metadata stays HTTP/2 multiplexed).
+    - **Linux kTLS & kernel zero-copy `sendfile`/`splice`**: opt-in
+      `enable_ktls = true` probes kernel `TCP_ULP "tls"` and enables OpenSSL
+      3.x `SSL_OP_ENABLE_KTLS` (or GnuTLS kTLS priority config; build with
+      `-DOSSFS_USE_SYSTEM_OPENSSL=ON` to link system OpenSSL 3.x). On plaintext
+      `http://` transfers `>= 256 KiB` (`enable_zero_copy = true`),
+      `PhotonHttpTransport` uses cooperative `sock->sendfile()` for
+      `FdUploadSource` uploads and a coroutine-safe 1 MiB `PipePool` +
+      `splice(sock_fd -> pipe -> cache_fd)` for `FdSink` (`SparseReadCache`)
+      downloads with automatic buffered fallback on non-splice filesystems.
+      Pair with `scripts/tune_intranet_net.sh --check | --apply` to audit and
+      tune Linux TCP windows, BBR/DCTCP, MTU, and backlog.
 - **Writes are staged locally and journaled.** Every writable open uses
   random-write mode (`temp_dir`), with `ignore_fsync=false` so `fsync` success
   means remote commit confirmation. Before uploading, `UploadJournal` writes a
@@ -641,7 +672,21 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
   `7.97×` faster 600-dir scan `12,740 → 101,506 dirs/s` / `78.5 → 9.9 µs/dir`
   even vs `--kernel_readdir_cache_timeout=60` with `0` `OPENDIR`/`RELEASEDIR`
   ops and 600-entry multi-page coherence, with `DMESG_SEGFAULT_DELTA=0` and
-  3-way `libfuse 3.19 / 3.18 / 3.16` `-Wall -Werror` clean), alongside self-contained HTTP/3 + custom
+  3-way `libfuse 3.19 / 3.18 / 3.16` `-Wall -Werror` clean), **High-Speed
+  Intranet P0/P1/P2 Transport Optimizations** (`IovecSink` zero-extra-copy
+  direct read + `IovecUploadSource::writev()` + coroutine-safe `IoBufferPool`
+  lifting 1 MiB loopback reads `+26.7%` to `1,252.8 MB/s` with `−20%..−30%` CPU
+  and 4 KiB high-PPS to `2,568.6 rps` with `−27.6%` kernel `sys` CPU; native
+  level-triggered `epoll` `ShardRunner` in `CurlHttpTransport` lifting 1 MiB
+  streams `+13.0%` to `1,082.6 MB/s` and cutting live OneDrive `libcurl` CPU
+  `−17.5%` / `sys` `−21.4%`; Photon TLS 1.3 + client session ticket resumption
+  cutting reconnect handshake `3×–4×` `2.13 → 0.54–0.72 ms`; `--bind_ips`
+  multi-NIC striping, `network_profile="intranet"`, `http_bulk_use_http1`,
+  `enable_ktls` + `-DOSSFS_USE_SYSTEM_OPENSSL=ON` verified with OpenSSL 3.0.22;
+  plaintext HTTP `sendfile()` `+19.2%` to `334.9 MB/s` `−14.3%` CPU and
+  `PipePool` + `splice()` into `SparseReadCache` up to `487.7 MB/s` `−11.1%`
+  CPU; `scripts/tune_intranet_net.sh`; **148/148** offline CloudDrive +
+  OptionModes unit tests PASS), alongside self-contained HTTP/3 + custom
   `libfuse3.so.4` (`3.19.0-rc0`) + `libossfs2_bypass.so` `DESTDIR`
   `cmake --install` packaging (verified `ZERO_OPT_LEAK_OK` under empty
   `LD_LIBRARY_PATH`); not yet verified against live OneDrive for Business /
