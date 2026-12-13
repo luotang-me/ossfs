@@ -488,6 +488,11 @@ class CurlHttpTransport final : public IHttpTransport {
 
   ~CurlHttpTransport() override {
     shutdown_shards();
+    std::lock_guard<std::mutex> lk(fallback_mu_);
+    for (CURLM *m : fallback_pool_) {
+      if (m) curl_multi_cleanup(m);
+    }
+    fallback_pool_.clear();
   }
 
   int send(HttpRequest &req, HttpResponse &resp) override {
@@ -1269,10 +1274,22 @@ class CurlHttpTransport final : public IHttpTransport {
     if (!ensure_shards()) return -EIO;
     size_t shard_idx = 0;
     auto shard = pick_shard(&shard_idx);
+    // When a single shard runs inline as a Photon coroutine on owner_vcpu,
+    // non-Photon OS threads or other Photon vCPUs must NOT submit to it: if
+    // owner_vcpu is blocked waiting on those callers (e.g. std::thread::join),
+    // the Photon pump coroutine would be starved and deadlock. Fall back to
+    // the thread-safe pooled CURLM path in that case; multi-shard OS threads
+    // (run_on_photon == false) are always safe from any thread.
+    const bool can_use_shard =
+        shard && (!shard->run_on_photon ||
+                  (photon::CURRENT != nullptr &&
+                   photon::get_vcpu() == shard->owner_vcpu));
     job->is_photon_waiter = (photon::CURRENT != nullptr);
 
     struct curl_slist *hdrs = nullptr;
-    job->easy = build_easy(req, job.get(), shard.get(), shard_idx, &hdrs);
+    job->easy = build_easy(req, job.get(),
+                           can_use_shard ? shard.get() : nullptr, shard_idx,
+                           &hdrs);
     if (!job->easy) return -ENOMEM;
 
     struct EasyGuard {
@@ -1283,6 +1300,79 @@ class CurlHttpTransport final : public IHttpTransport {
         if (hdrs) curl_slist_free_all(hdrs);
       }
     } guard{job->easy, hdrs};
+
+    if (!can_use_shard) {
+      CURLM *local_multi = nullptr;
+      {
+        std::lock_guard<std::mutex> lk(fallback_mu_);
+        if (!fallback_pool_.empty()) {
+          local_multi = fallback_pool_.back();
+          fallback_pool_.pop_back();
+        }
+      }
+      if (!local_multi) {
+        local_multi = curl_multi_init();
+        if (!local_multi) return -ENOMEM;
+        configure_multi(local_multi);
+      }
+      struct MultiPoolGuard {
+        CurlHttpTransport *self;
+        CURLM *m;
+        ~MultiPoolGuard() {
+          if (!m) return;
+          std::lock_guard<std::mutex> lk(self->fallback_mu_);
+          if (self->fallback_pool_.size() < 16) {
+            self->fallback_pool_.push_back(m);
+          } else {
+            curl_multi_cleanup(m);
+          }
+        }
+      } mguard{this, local_multi};
+
+      CURLMcode mc = curl_multi_add_handle(local_multi, job->easy);
+      if (mc != CURLM_OK) return -EIO;
+
+      bool done = false;
+      bool cancelled = false;
+      while (!done) {
+        if (req.cancel_token && req.cancel_token->is_cancelled()) {
+          cancelled = true;
+          break;
+        }
+        int running = 0;
+        mc = curl_multi_perform(local_multi, &running);
+        if (mc != CURLM_OK) {
+          curl_multi_remove_handle(local_multi, job->easy);
+          return -EIO;
+        }
+        int msgs_left = 0;
+        CURLMsg *msg = nullptr;
+        while ((msg = curl_multi_info_read(local_multi, &msgs_left)) !=
+               nullptr) {
+          if (msg->msg == CURLMSG_DONE && msg->easy_handle == job->easy) {
+            long code = 0;
+            long http_ver = 0;
+            curl_easy_getinfo(job->easy, CURLINFO_RESPONSE_CODE, &code);
+            curl_easy_getinfo(job->easy, CURLINFO_HTTP_VERSION, &http_ver);
+            resp.status = static_cast<int>(code);
+            job->http_version = http_ver;
+            job->result = msg->data.result;
+            done = true;
+          }
+        }
+        if (!done) {
+          curl_multi_poll(local_multi, nullptr, 0, 50, nullptr);
+        }
+      }
+      curl_multi_remove_handle(local_multi, job->easy);
+      if (cancelled) return -ECANCELED;
+      if (job->body_err < 0) return job->body_err;
+      if (job->result != CURLE_OK) {
+        return curl_code_to_errno(job->result);
+      }
+      record_stats(job->http_version);
+      return 0;
+    }
 
     const bool is_bulk =
         (req.sink != nullptr || req.body_size >= 1024ULL * 1024);
@@ -1393,6 +1483,9 @@ class CurlHttpTransport final : public IHttpTransport {
   std::vector<std::shared_ptr<ShardRunner>> shards_;
   std::atomic<size_t> shard_rr_{0};
   std::atomic<size_t> bind_rr_{0};
+
+  std::mutex fallback_mu_;
+  std::vector<CURLM *> fallback_pool_;
 
   std::atomic<uint64_t> total_requests_{0};
   std::atomic<uint64_t> http3_requests_{0};
