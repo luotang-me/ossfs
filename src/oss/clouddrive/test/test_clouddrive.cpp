@@ -133,7 +133,10 @@ class FakeHttpTransport : public IHttpTransport {
       rec.body = read_upload_source(req.body_source, req.body_offset,
                                     req.body_size);
     }
-    requests.push_back(rec);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      requests.push_back(rec);
+    }
 
     int r = handler_(rec, resp);
     if (r < 0) return r;
@@ -150,6 +153,7 @@ class FakeHttpTransport : public IHttpTransport {
   std::vector<RecordedRequest> requests;
 
  private:
+  std::mutex mu_;
   Handler handler_;
 };
 
