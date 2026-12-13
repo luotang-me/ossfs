@@ -201,6 +201,23 @@ class IFileSystemFuseLL {
     (void)version_out;
     return -ENOSYS;
   }
+  // Optional Linux 6.9+ write-path FUSE_PASSTHROUGH backing-FD handoff on
+  // newly created/truncated staging write handles: returns 0 with a dup'd R/W
+  // O_CLOEXEC staging *fd_out and unique *version_out, or < 0 if ineligible.
+  virtual int try_open_write_passthrough_backing_fd(uint64_t nodeid, void *fh,
+                                                    int flags, int *fd_out,
+                                                    std::string *version_out) {
+    (void)nodeid;
+    (void)fh;
+    (void)flags;
+    (void)fd_out;
+    (void)version_out;
+    return -ENOSYS;
+  }
+  virtual void disable_write_passthrough(uint64_t nodeid, void *fh) {
+    (void)nodeid;
+    (void)fh;
+  }
   virtual ssize_t write(uint64_t nodeid, void *fh, const char *buf, size_t size,
                         off_t off) = 0;
   virtual ssize_t write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,

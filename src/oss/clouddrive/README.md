@@ -605,7 +605,30 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
   `DMESG_SEGFAULT_DELTA=0`, 3-way `libfuse 3.19.0-rc0 / 3.18.3 / 3.16.2`
   `-Wall -Werror` clean, and 3/3 live OneDrive / Google Drive / Baidu Netdisk
   regression smoke PASS with `uring_bufpool=1` + `passthrough=1` + live
-  `libossfs2_bypass.so` `hits=1`), alongside self-contained HTTP/3 + custom
+  `libossfs2_bypass.so` `hits=1`), **gcsfuse-style Parallel Downloads + Write-Path
+  `FUSE_PASSTHROUGH` (`HANDLE_KILLPRIV_V2`) + Read-Only Stateless
+  `FUSE_NO_OPEN_SUPPORT`** (`parallel_download=true` with
+  `parallel_download_threshold=16MiB`, `parallel_download_concurrency=4`,
+  `parallel_download_chunk_size=4MiB`, `parallel_download_max_bytes=256MiB`
+  streaming work-stealing Range chunks directly into `SparseReadCache` via
+  `DirectWriteHandle` + `FdSink` — verified `2.32×` faster 16 MiB cold read
+  `1.910 s → 0.824 s` / `8.38 → 19.41 MB/s`, `−54.5%` HTTP requests `11 → 5`,
+  and immediate 100% cache readiness for `FUSE_PASSTHROUGH`; opt-in
+  `--fuse_passthrough_write=true` attaching Linux 6.9+ `FUSE_PASSTHROUGH` to
+  exclusive newly created/truncated `RandomWriteContext::staging_fd` handles
+  with live `fstat(staging_fd)` `getattr`, `ftruncate`, `fsync` + post-`fsync`
+  continued-write reconciliation, plus `FUSE_CAP_HANDLE_KILLPRIV_V2` (`SB_NOSEC`)
+  for non-HDFS mounts eliminating per-write `FUSE_GETXATTR("security.capability")`
+  round-trips (`8,192 → 1`) — verified `10.50×` 4 KiB staging write
+  `66.8 → 701.5 MB/s` (`5.37 µs/op`, matching native ext4 `707.4 MB/s`) and
+  `2.24×` 1 MiB write `1,513.2 → 3,388.4 MB/s` with 100% SHA-256 cloud
+  coherence; and opt-in `--ro=true --fuse_no_open=true` negotiating
+  `FUSE_CAP_NO_OPEN_SUPPORT` and omitting `open`/`flush`/`release` FUSE hooks
+  with stateless `OssFs::read(fh == nullptr)` support — verified `9.09×`
+  warm 2,500×4 KiB small-file scan `11,470 → 104,226 files/s` (`9.6 µs/file`)
+  and `2.35×` uncached `FADV_DONTNEED` 1,000×4 KiB `FUSE_READ`-only scan
+  `5,694 → 13,400 files/s`, with `DMESG_SEGFAULT_DELTA=0` and 3-way
+  `libfuse 3.19 / 3.18 / 3.16` `-Wall -Werror` clean), alongside self-contained HTTP/3 + custom
   `libfuse3.so.4` (`3.19.0-rc0`) + `libossfs2_bypass.so` `DESTDIR`
   `cmake --install` packaging (verified `ZERO_OPT_LEAK_OK` under empty
   `LD_LIBRARY_PATH`); not yet verified against live OneDrive for Business /

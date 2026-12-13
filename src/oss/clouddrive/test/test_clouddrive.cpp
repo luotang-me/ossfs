@@ -20470,6 +20470,118 @@ TEST(CloudDriveStoreTest, TryGetLocalCachePathBypassXattr) {
             -ENODATA);
 }
 
+TEST(CloudDriveStoreTest, ParallelDownloadIntoSparseReadCache) {
+  TempDirGuard tmp("cd_parallel_dl");
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = static_cast<int64_t>(::time(nullptr)) + 3600;
+  cfg.api_base_url = "https://gd.mock.local/drive/v3";
+  cfg.read_cache = true;
+  cfg.read_cache_dir = tmp.path() + "/rc";
+  cfg.read_cache_block_size = 64ULL * 1024;
+  cfg.read_cache_max_bytes = 8ULL * 1024 * 1024;
+  cfg.read_cache_read_ahead = 0;  // Parallel download works even with ra=0.
+  cfg.parallel_download = true;
+  cfg.parallel_download_threshold = 256ULL * 1024;
+  cfg.parallel_download_concurrency = 4;
+  cfg.parallel_download_chunk_size = 64ULL * 1024;
+  cfg.parallel_download_max_bytes = 2ULL * 1024 * 1024;
+  cfg.journal_dir = tmp.path() + "/journal";
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  // Verify JSON serialization round-trip preserves parallel_download fields.
+  CloudDriveConfig parsed;
+  ASSERT_EQ(parse_cloud_drive_config(cfg.to_json(), &parsed, &err), 0) << err;
+  EXPECT_TRUE(parsed.parallel_download);
+  EXPECT_EQ(parsed.parallel_download_threshold, 256ULL * 1024);
+  EXPECT_EQ(parsed.parallel_download_concurrency, 4u);
+  EXPECT_EQ(parsed.parallel_download_chunk_size, 64ULL * 1024);
+  EXPECT_EQ(parsed.parallel_download_max_bytes, 2ULL * 1024 * 1024);
+
+  auto shared = make_cloud_drive_shared(cfg);
+  ASSERT_NE(shared->read_cache, nullptr);
+  const size_t total_size = 512 * 1024;
+  std::string payload(total_size, '\0');
+  for (size_t i = 0; i < total_size; ++i) {
+    payload[i] = static_cast<char>((i * 131 + 17) & 0xFF);
+  }
+
+  std::atomic<int> cur_inflight{0};
+  std::atomic<int> max_inflight{0};
+  std::atomic<int> range_gets{0};
+  auto tr = std::make_unique<FakeHttpTransport>(
+      [&](const FakeHttpTransport::RecordedRequest &req,
+          HttpResponse &resp) -> int {
+        if (req.url.find("alt=media") != std::string::npos) {
+          int now = cur_inflight.fetch_add(1, std::memory_order_acq_rel) + 1;
+          int prev = max_inflight.load(std::memory_order_relaxed);
+          while (now > prev &&
+                 !max_inflight.compare_exchange_weak(prev, now)) {
+          }
+          range_gets.fetch_add(1, std::memory_order_relaxed);
+          std::this_thread::sleep_for(std::chrono::milliseconds(15));
+          cur_inflight.fetch_sub(1, std::memory_order_acq_rel);
+
+          size_t s = 0, e = payload.size() - 1;
+          std::string rng = header_value(req.headers, "Range");
+          if (rng.rfind("bytes=", 0) == 0) {
+            auto dash = rng.find('-', 6);
+            if (dash != std::string::npos) {
+              s = static_cast<size_t>(std::stoull(rng.substr(6, dash - 6)));
+              e = std::min(payload.size() - 1,
+                           static_cast<size_t>(std::stoull(rng.substr(dash + 1))));
+            }
+          }
+          resp.status = 206;
+          resp.body = payload.substr(s, e - s + 1);
+          return 0;
+        }
+        resp.status = 404;
+        return 0;
+      });
+  auto api = new_google_drive_api(cfg, shared->tokens, std::move(tr),
+                                  shared->provider_shared);
+  CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+
+  DriveItem item;
+  item.id = "gd-pdl-1";
+  item.name = "big_pdl.bin";
+  item.is_dir = false;
+  item.size = payload.size();
+  item.version = "v1";
+  shared->id_cache->put("/big_pdl.bin", item);
+
+  // Reading only block 0 [0, 4096) triggers 4-way parallel download of the
+  // remaining 124 KiB into SparseReadCache.
+  std::string first_blk(4096, '\0');
+  struct iovec iov {
+    first_blk.data(), first_blk.size()
+  };
+  ASSERT_EQ(store.get_object_range("/big_pdl.bin", &iov, 1, 0), 4096);
+  EXPECT_EQ(first_blk, payload.substr(0, 4096));
+  EXPECT_GE(max_inflight.load(), 2);
+
+  // Entire 128 KiB file must now be 100% cached -> immediately eligible for
+  // FUSE_PASSTHROUGH and libossfs2_bypass.so with zero further HTTP calls!
+  const int gets_after_first = range_gets.load();
+  int pt_fd = -1;
+  std::string pt_ver;
+  ASSERT_EQ(store.try_open_full_read_cache_fd("/big_pdl.bin", &pt_fd, &pt_ver),
+            0);
+  ASSERT_GE(pt_fd, 0);
+  std::string full_read(total_size, '\0');
+  ASSERT_EQ(::pread(pt_fd, full_read.data(), total_size, 0),
+            static_cast<ssize_t>(total_size));
+  ::close(pt_fd);
+  EXPECT_EQ(full_read, payload);
+  EXPECT_EQ(range_gets.load(), gets_after_first);
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

@@ -1717,13 +1717,202 @@ CloudDriveStore::~CloudDriveStore() {
   }
 }
 
+bool CloudDriveStore::maybe_trigger_parallel_download(
+    const DriveItem &item, const std::string &rc_key, uint64_t req_offset,
+    uint64_t req_len) {
+  if (!shared_ || !shared_->read_cache || !shared_->config.parallel_download ||
+      shared_->config.parallel_download_concurrency <= 1 ||
+      shared_->offline_mode.load(std::memory_order_acquire) ||
+      !item.export_mime.empty() ||
+      shutting_down_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  const uint64_t max_bytes =
+      shared_->read_cache->max_bytes() > 0
+          ? std::min(shared_->config.parallel_download_max_bytes,
+                     shared_->read_cache->max_bytes())
+          : shared_->config.parallel_download_max_bytes;
+  if (item.size < shared_->config.parallel_download_threshold ||
+      item.size > max_bytes) {
+    return false;
+  }
+
+  const uint64_t bs = shared_->read_cache->block_size();
+  const uint64_t req_end = req_offset + req_len;
+  if (req_offset != 0 || req_end >= item.size) return false;
+
+  const uint64_t start_blk = (req_end + bs - 1) / bs;
+  const uint64_t start_off = start_blk * bs;
+  if (start_off >= item.size) return false;
+
+  auto missing = shared_->read_cache->find_missing_ranges(
+      rc_key, item.size, start_off, item.size - start_off);
+  if (missing.empty()) return false;
+
+  const size_t conc =
+      std::clamp<size_t>(shared_->config.parallel_download_concurrency, 2, 16);
+  const int max_active = std::max<int>(4, static_cast<int>(conc) * 2);
+  if (active_readaheads_.load(std::memory_order_acquire) >= max_active) {
+    return false;
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(shared_->ra_mu);
+    if (!shared_->parallel_dl_inflight.insert(rc_key).second) {
+      return true;  // Already downloading in parallel for this file version.
+    }
+  }
+
+  // Split missing ranges into block-aligned work-stealing chunks so each worker
+  // claims only its active chunk (never locking untouched distant blocks).
+  uint64_t chunk_sz = shared_->config.parallel_download_chunk_size;
+  if (chunk_sz < bs) chunk_sz = bs;
+  chunk_sz = ((chunk_sz + bs - 1) / bs) * bs;
+  if (chunk_sz > kMaxReadCacheFillBytes) {
+    chunk_sz = (kMaxReadCacheFillBytes / bs) * bs;
+    if (chunk_sz == 0) chunk_sz = bs;
+  }
+  // Ensure enough chunks to keep all workers busy on files near the threshold.
+  uint64_t total_missing = 0;
+  for (const auto &[goff, glen] : missing) total_missing += glen;
+  uint64_t target_chunk =
+      (((total_missing + conc - 1) / conc) + bs - 1) / bs * bs;
+  if (target_chunk >= bs && target_chunk < chunk_sz) {
+    chunk_sz = target_chunk;
+  }
+
+  struct ParallelState {
+    std::vector<std::pair<uint64_t, uint64_t>> tasks;
+    std::atomic<size_t> next_idx{0};
+    std::atomic<int> workers_left{0};
+    std::atomic<uint64_t> bytes_committed{0};
+  };
+  auto st = std::make_shared<ParallelState>();
+  for (const auto &[goff, glen] : missing) {
+    uint64_t cur = goff;
+    uint64_t end = goff + glen;
+    while (cur < end) {
+      uint64_t step = std::min<uint64_t>(chunk_sz, end - cur);
+      st->tasks.emplace_back(cur, step);
+      cur += step;
+    }
+  }
+  if (st->tasks.empty()) {
+    std::lock_guard<std::mutex> lk(shared_->ra_mu);
+    shared_->parallel_dl_inflight.erase(rc_key);
+    return false;
+  }
+
+  const size_t nworkers = std::min(conc, st->tasks.size());
+  st->workers_left.store(static_cast<int>(nworkers), std::memory_order_relaxed);
+  LOG_DEBUG("starting parallel download for ` (size=`, tasks=`, workers=`)",
+            item.name, item.size, st->tasks.size(), nworkers);
+
+  auto make_worker = [this, item, rc_key, bs, st]() {
+    DEFER({
+      if (st->workers_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        {
+          std::lock_guard<std::mutex> lk(shared_->ra_mu);
+          shared_->parallel_dl_inflight.erase(rc_key);
+        }
+        uint64_t committed = st->bytes_committed.load(std::memory_order_relaxed);
+        if (committed > 0) {
+          DECLARE_METRIC_VALUE(cd_read_cache_parallel_download,
+                               Metric::kInternalMetrics, 0, committed, 1);
+        }
+      }
+      active_readaheads_.fetch_sub(1, std::memory_order_release);
+    });
+
+    while (!shutting_down_.load(std::memory_order_acquire) &&
+           !shared_->shutting_down.load(std::memory_order_acquire)) {
+      size_t idx = st->next_idx.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= st->tasks.size()) break;
+      const uint64_t toff = st->tasks[idx].first;
+      const uint64_t tlen = st->tasks[idx].second;
+      if (tlen == 0 || toff >= item.size) continue;
+      const uint64_t sb = toff / bs;
+      const uint64_t eb = (toff + tlen - 1) / bs;
+
+      std::vector<uint64_t> claimed;
+      for (uint64_t b = sb; b <= eb; ++b) {
+        if (shared_->read_cache->try_begin_prefetch(rc_key, item.size, b)) {
+          claimed.push_back(b);
+        }
+      }
+      if (claimed.empty()) continue;
+      DEFER({
+        for (uint64_t b : claimed) {
+          shared_->read_cache->end_prefetch(rc_key, b);
+        }
+      });
+
+      size_t ci = 0;
+      while (ci < claimed.size() &&
+             !shutting_down_.load(std::memory_order_acquire)) {
+        uint64_t run_start_blk = claimed[ci];
+        uint64_t run_end_blk = run_start_blk;
+        while (ci + 1 < claimed.size() &&
+               claimed[ci + 1] == run_end_blk + 1) {
+          run_end_blk = claimed[++ci];
+        }
+        ci++;
+
+        uint64_t run_off = run_start_blk * bs;
+        uint64_t run_end =
+            std::min<uint64_t>(item.size, (run_end_blk + 1) * bs);
+        uint64_t run_len = run_end - run_off;
+        SparseReadCache::DirectWriteHandle dwh;
+        if (shared_->read_cache->begin_direct_write(
+                rc_key, item.effective_id(), item.size, run_off, run_len,
+                &dwh) != 0) {
+          return;
+        }
+        FdSink fsink(dwh.fd, static_cast<off_t>(run_off), run_len);
+        ssize_t got = api_->download(item, run_off, run_len, &fsink);
+        if (got == static_cast<ssize_t>(run_len) &&
+            !shutting_down_.load(std::memory_order_acquire)) {
+          if (shared_->read_cache->commit_direct_write(
+                  &dwh, static_cast<uint64_t>(got)) == 0) {
+            st->bytes_committed.fetch_add(run_len, std::memory_order_relaxed);
+          }
+        } else {
+          shared_->read_cache->abort_direct_write(&dwh);
+          if (got < 0) return;  // Stop this worker on network/rate error.
+        }
+      }
+    }
+  };
+
+  if (photon::CURRENT != nullptr) {
+    for (size_t w = 0; w < nworkers; ++w) {
+      active_readaheads_.fetch_add(1, std::memory_order_acq_rel);
+      photon::thread_create11(make_worker);
+    }
+  } else {
+    std::vector<std::thread> ths;
+    ths.reserve(nworkers);
+    for (size_t w = 0; w < nworkers; ++w) {
+      active_readaheads_.fetch_add(1, std::memory_order_acq_rel);
+      ths.emplace_back(make_worker);
+    }
+    for (auto &t : ths) t.join();
+  }
+  return true;
+}
+
 void CloudDriveStore::maybe_trigger_read_ahead(const DriveItem &item,
                                                const std::string &rc_key,
                                                uint64_t req_offset,
                                                uint64_t req_len) {
   if (!shared_ || !shared_->read_cache ||
-      shared_->config.read_cache_read_ahead == 0 ||
       shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (maybe_trigger_parallel_download(item, rc_key, req_offset, req_len)) {
+    return;
+  }
+  if (shared_->config.read_cache_read_ahead == 0) {
     return;
   }
   const uint64_t bs = shared_->read_cache->block_size();
@@ -1865,9 +2054,10 @@ int CloudDriveStore::fill_read_cache_for_range(const DriveItem &item,
                                          shared_->config.read_wait_ms);
   }
 
-  // Unified single-flight wait: if another reader or background read-ahead is
-  // already fetching any block in [first_blk, last_blk], wait for it first.
-  shared_->read_cache->wait_for_blocks(rc_key, first_blk, last_blk, 5000);
+  // Unified single-flight wait: if another reader or background read-ahead /
+  // parallel-download worker is already fetching any block in [first_blk,
+  // last_blk], wait for it first.
+  shared_->read_cache->wait_for_blocks(rc_key, first_blk, last_blk, 30000);
 
   auto missing =
       shared_->read_cache->find_missing_ranges(rc_key, item.size, offset, count);
@@ -1900,7 +2090,7 @@ int CloudDriveStore::fill_read_cache_for_range(const DriveItem &item,
     });
     if (claimed.empty()) {
       // Another worker claimed all blocks in this span right after our check.
-      shared_->read_cache->wait_for_blocks(rc_key, sb, eb, 5000);
+      shared_->read_cache->wait_for_blocks(rc_key, sb, eb, 30000);
       return 0;
     }
 
@@ -1963,15 +2153,23 @@ int CloudDriveStore::fill_read_cache_for_range(const DriveItem &item,
       return -EINVAL;
     }
     if (had_unclaimed) {
-      shared_->read_cache->wait_for_blocks(rc_key, sb, eb, 5000);
+      shared_->read_cache->wait_for_blocks(rc_key, sb, eb, 30000);
     }
     return 0;
   };
 
   // Parallel multi-stream chunked download into SparseReadCache when configured
-  // and multiple blocks are missing.
-  const size_t dl_streams =
+  // (either explicitly via read_cache_download_streams or automatically via
+  // gcsfuse-style parallel_download for large files) and multiple blocks miss.
+  size_t dl_streams =
       std::clamp<size_t>(shared_->config.read_cache_download_streams, 1, 8);
+  if (shared_->config.parallel_download &&
+      shared_->config.parallel_download_concurrency > dl_streams &&
+      item.size >= shared_->config.parallel_download_threshold &&
+      item.size <= shared_->config.parallel_download_max_bytes) {
+    dl_streams = std::clamp<size_t>(
+        shared_->config.parallel_download_concurrency, 1, 16);
+  }
   std::vector<std::pair<uint64_t, uint64_t>> tasks;
   if (dl_streams > 1 && photon::CURRENT != nullptr && item.export_mime.empty()) {
     for (const auto &[goff, glen] : missing) {
@@ -2035,7 +2233,7 @@ int CloudDriveStore::fill_read_cache_for_range(const DriveItem &item,
         });
         int fr = 0;
         if (claimed.empty()) {
-          shared_->read_cache->wait_for_blocks(rc_key, sb, eb, 5000);
+          shared_->read_cache->wait_for_blocks(rc_key, sb, eb, 30000);
         } else {
           SparseReadCache::DirectWriteHandle dwh;
           int br = shared_->read_cache->begin_direct_write(

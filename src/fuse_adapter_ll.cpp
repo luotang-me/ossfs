@@ -547,10 +547,24 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   }
 #endif
 
+#ifdef FUSE_CAP_NO_OPEN_SUPPORT
+  const bool want_no_open = fuse_options.no_open && fuse_options.readonly &&
+                            fuse_cap_supported(conn, FUSE_CAP_NO_OPEN_SUPPORT);
+  if (want_no_open) {
+    fuse_cap_set(conn, FUSE_CAP_NO_OPEN_SUPPORT);
+  } else {
+    fuse_cap_unset(conn, FUSE_CAP_NO_OPEN_SUPPORT);
+  }
+#else
+  const bool want_no_open = false;
+#endif
+  (void)want_no_open;
+
 #ifdef FUSE_CAP_PASSTHROUGH
-  // Passthrough and writeback_cache are conflicting modes in Linux 6.9+ FUSE.
+  // Passthrough and writeback_cache (or stateless no_open) are conflicting
+  // modes in Linux 6.9+ FUSE.
   if (fuse_options.passthrough && !fuse_options.writeback_cache &&
-      fuse_cap_supported(conn, FUSE_CAP_PASSTHROUGH)) {
+      !want_no_open && fuse_cap_supported(conn, FUSE_CAP_PASSTHROUGH)) {
     fuse_cap_set(conn, FUSE_CAP_PASSTHROUGH);
     // Allow backing cache files on either direct ext4/xfs/tmpfs or stacked
     // overlayfs (containers).
@@ -600,6 +614,19 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
     fuse_cap_unset(conn, FUSE_CAP_READDIRPLUS_AUTO);
   }
 
+#ifdef FUSE_CAP_HANDLE_KILLPRIV
+  if (fuse_options.handle_killpriv) {
+#ifdef FUSE_CAP_HANDLE_KILLPRIV_V2
+    if (fuse_cap_supported(conn, FUSE_CAP_HANDLE_KILLPRIV_V2)) {
+      fuse_cap_set(conn, FUSE_CAP_HANDLE_KILLPRIV_V2);
+    } else
+#endif
+    if (fuse_cap_supported(conn, FUSE_CAP_HANDLE_KILLPRIV)) {
+      fuse_cap_set(conn, FUSE_CAP_HANDLE_KILLPRIV);
+    }
+  }
+#endif
+
   // Disable and let kernel handle internally.
   fuse_cap_unset(conn, FUSE_CAP_POSIX_LOCKS);
   if (!fuse_options.enable_flock &&
@@ -640,7 +667,17 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   caps.passthrough = fuse_cap_wanted(conn, FUSE_CAP_PASSTHROUGH);
   if (caps.passthrough) {
     caps.max_backing_stack_depth = conn->max_backing_stack_depth;
+    caps.passthrough_write = fuse_options.passthrough_write;
   }
+#endif
+#ifdef FUSE_CAP_NO_OPEN_SUPPORT
+  caps.no_open = fuse_cap_wanted(conn, FUSE_CAP_NO_OPEN_SUPPORT);
+#endif
+#ifdef FUSE_CAP_HANDLE_KILLPRIV_V2
+  caps.handle_killpriv = fuse_cap_wanted(conn, FUSE_CAP_HANDLE_KILLPRIV_V2) ||
+                         fuse_cap_wanted(conn, FUSE_CAP_HANDLE_KILLPRIV);
+#elif defined(FUSE_CAP_HANDLE_KILLPRIV)
+  caps.handle_killpriv = fuse_cap_wanted(conn, FUSE_CAP_HANDLE_KILLPRIV);
 #endif
 #ifdef FUSE_CAP_OVER_IO_URING
   caps.io_uring = fuse_cap_wanted(conn, FUSE_CAP_OVER_IO_URING);
@@ -691,11 +728,12 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   }
 
   LOG_INFO(
-      "FUSE init negotiated: proto=`.` max_bg=` cong=` max_ra=` max_write=` splice_read=` splice_write=` passthrough=` max_stack=` io_uring=` uring_async=` uring_bufpool=` uring_single_issuer=` no_interrupt=` direct_io_mmap=` explicit_inval=` auto_inval=` async_dio=` writeback=` clone_fd=`",
+      "FUSE init negotiated: proto=`.` max_bg=` cong=` max_ra=` max_write=` splice_read=` splice_write=` passthrough=` passthrough_write=` max_stack=` no_open=` killpriv=` io_uring=` uring_async=` uring_bufpool=` uring_single_issuer=` no_interrupt=` direct_io_mmap=` explicit_inval=` auto_inval=` async_dio=` writeback=` clone_fd=`",
       caps.proto_major, caps.proto_minor, caps.max_background,
       caps.congestion_threshold, caps.max_readahead, caps.max_write,
       caps.splice_read, caps.splice_write, caps.passthrough,
-      caps.max_backing_stack_depth, caps.io_uring, caps.io_uring_async_workers,
+      caps.passthrough_write, caps.max_backing_stack_depth, caps.no_open,
+      caps.handle_killpriv, caps.io_uring, caps.io_uring_async_workers,
       caps.io_uring_bufpool, caps.io_uring_single_issuer, caps.no_interrupt,
       caps.direct_io_allow_mmap, caps.explicit_inval_data, caps.auto_inval_data,
       caps.async_dio, caps.writeback_cache, caps.clone_fd);
@@ -977,9 +1015,54 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
     fi->fh = reinterpret_cast<uint64_t>(fh);
     register_live_fh(fi->fh, fe.ino, fi->flags);
 #ifdef FUSE_CAP_PASSTHROUGH
+    auto close_backing = [req](int32_t bid) {
+      if (bid > 0) {
+        fuse_passthrough_close(req, bid);
+      }
+    };
     if (g_passthrough_active.load(std::memory_order_relaxed)) {
       g_passthrough_tracker.invalidate_inode(fe.ino);
-      g_passthrough_tracker.on_non_passthrough_open(fe.ino, fi->fh);
+      bool attached_write_pt = false;
+      if (fuse_options.passthrough_write &&
+          !g_passthrough_tracker.is_disabled() && !(fi->flags & O_APPEND)) {
+        int backing_fd = -1;
+        std::string pt_ver;
+        if (fuse_ll_fs->try_open_write_passthrough_backing_fd(
+                fe.ino, fh, fi->flags, &backing_fd, &pt_ver) == 0 &&
+            backing_fd >= 0) {
+          int32_t backing_id = 0;
+          auto open_backing = [req, backing_fd](int32_t *bid_out,
+                                                int *err_out) -> bool {
+            errno = 0;
+            int bid = fuse_passthrough_open(req, backing_fd);
+            if (bid > 0) {
+              *bid_out = static_cast<int32_t>(bid);
+              return true;
+            }
+            *err_out = errno;
+            return false;
+          };
+          bool attached = g_passthrough_tracker.try_attach(
+              fe.ino, fi->fh, pt_ver, open_backing, close_backing, &backing_id);
+          ::close(backing_fd);
+          if (attached && backing_id > 0) {
+            fi->backing_id = backing_id;
+            fi->direct_io = 0;
+            fi->parallel_direct_writes = 0;
+            fi->keep_cache = 0;
+            attached_write_pt = true;
+            LOG_INFO("FUSE_PASSTHROUGH write attached: ino=` backing_id=`",
+                     fe.ino, backing_id);
+          } else {
+            fuse_ll_fs->disable_write_passthrough(fe.ino, fh);
+          }
+        } else if (backing_fd >= 0) {
+          ::close(backing_fd);
+        }
+      }
+      if (!attached_write_pt) {
+        g_passthrough_tracker.on_non_passthrough_open(fe.ino, fi->fh);
+      }
     }
 #endif
     if (fuse_reply_create(req, &fe, fi) == -ENOENT) {
@@ -989,7 +1072,8 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
       unregister_live_fh(fi->fh);
 #ifdef FUSE_CAP_PASSTHROUGH
       if (g_passthrough_active.load(std::memory_order_relaxed)) {
-        g_passthrough_tracker.on_release(fi->fh, nullptr);
+        g_passthrough_tracker.on_release(fi->fh, close_backing);
+        fuse_ll_fs->disable_write_passthrough(fe.ino, fh);
       }
 #endif
       fuse_ll_fs->release(fe.ino, fh);
@@ -1082,7 +1166,47 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
         if (!is_ro_passthrough_eligible) {
           g_passthrough_tracker.invalidate_inode(ino);
         }
-        g_passthrough_tracker.on_non_passthrough_open(ino, fi->fh);
+        bool attached_write_pt = false;
+        if (!is_ro_passthrough_eligible && fuse_options.passthrough_write &&
+            !g_passthrough_tracker.is_disabled() && !(fi->flags & O_APPEND)) {
+          int backing_fd = -1;
+          std::string pt_ver;
+          if (fuse_ll_fs->try_open_write_passthrough_backing_fd(
+                  ino, fh, fi->flags, &backing_fd, &pt_ver) == 0 &&
+              backing_fd >= 0) {
+            int32_t backing_id = 0;
+            auto open_backing = [req, backing_fd](int32_t *bid_out,
+                                                  int *err_out) -> bool {
+              errno = 0;
+              int bid = fuse_passthrough_open(req, backing_fd);
+              if (bid > 0) {
+                *bid_out = static_cast<int32_t>(bid);
+                return true;
+              }
+              *err_out = errno;
+              return false;
+            };
+            bool attached = g_passthrough_tracker.try_attach(
+                ino, fi->fh, pt_ver, open_backing, close_backing, &backing_id);
+            ::close(backing_fd);
+            if (attached && backing_id > 0) {
+              fi->backing_id = backing_id;
+              fi->direct_io = 0;
+              fi->parallel_direct_writes = 0;
+              fi->keep_cache = 0;
+              attached_write_pt = true;
+              LOG_INFO("FUSE_PASSTHROUGH write attached: ino=` backing_id=`",
+                       ino, backing_id);
+            } else {
+              fuse_ll_fs->disable_write_passthrough(ino, fh);
+            }
+          } else if (backing_fd >= 0) {
+            ::close(backing_fd);
+          }
+        }
+        if (!attached_write_pt) {
+          g_passthrough_tracker.on_non_passthrough_open(ino, fi->fh);
+        }
       }
     }
 #endif
@@ -1318,6 +1442,10 @@ static void ossfs2_flush(fuse_req_t req, fuse_ino_t ino,
   }
 
   void *fh = resolve_fuse_fh(fi->fh);
+  if (fh == nullptr) {
+    fuse_reply_err(req, 0);
+    return;
+  }
   auto run_flush = [req, ino, fh]() {
     DECLARE_METRIC_LATENCY(flush, MetricsType::kFsMetrics);
     int r = fuse_ll_fs->flush(ino, fh);
@@ -1355,6 +1483,10 @@ static void ossfs2_release(fuse_req_t req, fuse_ino_t ino,
 #endif
 
   void *real_fh = take_and_unregister_fuse_fh(fi->fh);
+  if (real_fh == nullptr) {
+    fuse_reply_err(req, 0);
+    return;
+  }
   int r = fuse_ll_fs->release(ino, real_fh);
   if (r == 0) {
     fuse_reply_err(req, 0);
@@ -1373,6 +1505,10 @@ static void ossfs2_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
   }
 
   void *fh = resolve_fuse_fh(fi->fh);
+  if (fh == nullptr) {
+    fuse_reply_err(req, 0);
+    return;
+  }
   auto run_fsync = [req, ino, fh, datasync]() {
     DECLARE_METRIC_LATENCY(fsync, MetricsType::kFsMetrics);
     int r = fuse_ll_fs->fsync(ino, fh, datasync);
@@ -1683,6 +1819,12 @@ void enable_fuse_ll_cloud_drive_ops() {
   fuse_ll_ops.listxattr = ossfs2_listxattr;
   fuse_ll_ops.removexattr = ossfs2_removexattr;
   fuse_ll_ops.copy_file_range = ossfs2_copy_file_range;
+}
+
+void enable_fuse_ll_no_open() {
+  fuse_ll_ops.open = nullptr;
+  fuse_ll_ops.flush = nullptr;
+  fuse_ll_ops.release = nullptr;
 }
 
 static void do_fuse_loop(fuse_session *se) {

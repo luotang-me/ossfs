@@ -664,6 +664,17 @@ static void parse_fuse_options() {
   fuse_opt.max_readahead = FLAGS_fuse_max_readahead;
   fuse_opt.max_write = FLAGS_fuse_max_write;
   fuse_opt.passthrough = FLAGS_fuse_passthrough;
+  fuse_opt.passthrough_write = FLAGS_fuse_passthrough_write;
+  fuse_opt.readonly = FLAGS_ro;
+  fuse_opt.no_open = FLAGS_fuse_no_open && FLAGS_ro;
+  if (FLAGS_fuse_no_open && !FLAGS_ro) {
+    LOG_WARN("--fuse_no_open=true requires read-only mount (--ro); ignoring");
+  }
+  if (FLAGS_fuse_passthrough_write &&
+      (!FLAGS_fuse_passthrough || FLAGS_writeback_cache)) {
+    LOG_WARN(
+        "--fuse_passthrough_write=true requires --fuse_passthrough=true and --writeback_cache=false; write passthrough will stay inactive");
+  }
   if (fuse_opt.writeback_cache && fuse_opt.passthrough) {
     fuse_opt.passthrough = false;
     LOG_INFO(
@@ -738,6 +749,12 @@ static void parse_fuse_options() {
     LOG_INFO("HDFS mode: ignore_fsync set to false");
     LOG_INFO("HDFS mode: negative_timeout set to `", fuse_opt.negative_timeout);
   } else {
+    // OSS and CloudDrive do not store POSIX setuid/setgid bits or
+    // security.capability xattrs; negotiating HANDLE_KILLPRIV_V2 lets Linux
+    // set SB_NOSEC and skip a synchronous getxattr("security.capability")
+    // round-trip on every write() (essential for both FUSE_WRITE and
+    // write-path FUSE_PASSTHROUGH).
+    fuse_opt.handle_killpriv = true;
     fuse_opt.ignore_fsync = FLAGS_ignore_fsync;
     if (!FLAGS_temp_dir.empty() &&
         gflags::GetCommandLineFlagInfoOrDie("ignore_fsync").is_default) {
@@ -1025,6 +1042,10 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   } else if (!FLAGS_cloud_drive_config.empty()) {
     enable_fuse_ll_cloud_drive_ops();
     LOG_INFO("Cloud drive mode: read-only xattr & copy_file_range fuse hooks enabled");
+  }
+  if (FLAGS_fuse_no_open && FLAGS_ro) {
+    enable_fuse_ll_no_open();
+    LOG_INFO("Read-only stateless FUSE_NO_OPEN_SUPPORT enabled (open/flush/release hooks disabled)");
   }
 
   {

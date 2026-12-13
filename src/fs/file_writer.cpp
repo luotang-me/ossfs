@@ -1848,6 +1848,35 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
 
 // Inode wlock + path rlock held outside.
 int OssRandomWriter::flush() {
+  struct stat pt_stat_snapshot {};
+  bool has_pt_stat = false;
+  if (inode_->rw_ctx && inode_->rw_ctx->write_passthrough_active &&
+      inode_->rw_ctx->staging_fd >= 0 && !inode_->is_stale) {
+    if (::fstat(inode_->rw_ctx->staging_fd, &pt_stat_snapshot) == 0) {
+      has_pt_stat = true;
+      const uint64_t real_size = static_cast<uint64_t>(pt_stat_snapshot.st_size);
+      const bool changed =
+          (real_size != inode_->rw_ctx->passthrough_synced_size) ||
+          (pt_stat_snapshot.st_mtim.tv_sec !=
+           inode_->rw_ctx->passthrough_synced_mtime.tv_sec) ||
+          (pt_stat_snapshot.st_mtim.tv_nsec !=
+           inode_->rw_ctx->passthrough_synced_mtime.tv_nsec);
+      if (changed || inode_->is_dirty) {
+        const int64_t old_staging_bytes = inode_->rw_ctx->staging_disk_bytes;
+        fs_->staging_disk_usage_update(old_staging_bytes,
+                                       refresh_staging_bytes());
+        inode_->update_attr(real_size, pt_stat_snapshot.st_mtim);
+        const uint64_t cs = inode_->rw_ctx->chunks.chunk_size();
+        const uint64_t nchunks = (real_size + cs - 1) / cs;
+        for (uint64_t cid = 0; cid < nchunks; ++cid) {
+          inode_->rw_ctx->chunks.mark_dirty(cid);
+        }
+        inode_->rw_ctx->chunks.erase_above_chunk(real_size);
+        mark_dirty();
+      }
+    }
+  }
+
   if (!inode_->is_dirty) return 0;
 
   if (inode_->is_stale) {
@@ -1977,7 +2006,7 @@ int OssRandomWriter::flush() {
   // GET-on-write regardless of what staging still holds. Drop the blocks to
   // free the constrained temp-dir disk. A truncate failure only leaks space
   // (the pre-existing behavior), so warn and continue.
-  if (staging_bytes > 0) {
+  if (staging_bytes > 0 && !inode_->rw_ctx->write_passthrough_active) {
     if (::ftruncate(inode_->rw_ctx->staging_fd, 0) < 0) {
       int r = -errno;
       LOG_WARN("release staging after flush failed: nodeid `, err `",
@@ -1986,6 +2015,12 @@ int OssRandomWriter::flush() {
       fs_->staging_disk_usage_update(staging_bytes, 0);
       inode_->rw_ctx->staging_disk_bytes = 0;
     }
+  }
+
+  if (has_pt_stat && inode_->rw_ctx) {
+    inode_->rw_ctx->passthrough_synced_size =
+        static_cast<uint64_t>(pt_stat_snapshot.st_size);
+    inode_->rw_ctx->passthrough_synced_mtime = pt_stat_snapshot.st_mtim;
   }
 
   bool apply_mtime = (fs_->is_cloud_drive_mode() && inode_->has_pending_mtime);
@@ -2084,6 +2119,7 @@ void OssRandomWriter::publish_refill_clean_chunk_growth() {
 void OssRandomWriter::close() {
   if (!inode_->rw_ctx) return;
 
+  inode_->rw_ctx->write_passthrough_active = false;
   --inode_->rw_ctx->ref_count;
   if (inode_->rw_ctx->ref_count == 0) {
     // Release staging disk usage before ctx destruction closes the fd. The

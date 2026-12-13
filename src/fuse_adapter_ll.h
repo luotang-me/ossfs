@@ -58,6 +58,10 @@ struct FuseLLOptions {
   uint32_t max_write = 1024U * 1024U;
   // P1/P2 higher-kernel FUSE evolution options (Linux 6.2+/6.9+/6.14+/7.3+):
   bool passthrough = true;
+  bool passthrough_write = false;
+  bool no_open = false;
+  bool readonly = false;
+  bool handle_killpriv = false;
   FuseIoUringMode io_uring = FuseIoUringMode::kAuto;
   uint32_t io_uring_q_depth = 16;
   int32_t io_uring_async_workers = -1;
@@ -83,6 +87,9 @@ struct FuseNegotiatedCaps {
   bool writeback_cache = false;
   bool direct_io_allow_mmap = false;
   bool passthrough = false;
+  bool passthrough_write = false;
+  bool no_open = false;
+  bool handle_killpriv = false;
   bool io_uring = false;
   bool io_uring_bufpool = false;
   bool io_uring_single_issuer = false;
@@ -134,6 +141,9 @@ void enable_fuse_ll_xattr_and_lock();
 // Enables read-only cloud drive metadata xattrs (getxattr/listxattr) and
 // server-side copy_file_range for the cloud drive backend.
 void enable_fuse_ll_cloud_drive_ops();
+
+// Disables open/flush/release hooks for stateless read-only FUSE_NO_OPEN_SUPPORT.
+void enable_fuse_ll_no_open();
 
 int fuse_session_loop_mt_with_photon(struct fuse_session *se, int threads,
                                      bool clone_fd = true,

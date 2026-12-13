@@ -251,6 +251,10 @@ class OssFs : public IFileSystemFuseLL {
                                 off_t *fd_off_out) override;
   int try_open_passthrough_backing_fd(uint64_t nodeid, void *fh, int *fd_out,
                                       std::string *version_out) override;
+  int try_open_write_passthrough_backing_fd(uint64_t nodeid, void *fh,
+                                            int flags, int *fd_out,
+                                            std::string *version_out) override;
+  void disable_write_passthrough(uint64_t nodeid, void *fh) override;
   ssize_t write(uint64_t nodeid, void *fh, const char *buf, size_t size,
                 off_t off) override;
   ssize_t write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,

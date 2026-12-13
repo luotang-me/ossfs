@@ -763,6 +763,17 @@ int CloudDriveConfig::finalize(std::string *error) {
   if (baidu_stream_precreate_slots > 2048) baidu_stream_precreate_slots = 2048;
   if (read_cache_download_streams == 0) read_cache_download_streams = 1;
   if (read_cache_download_streams > 8) read_cache_download_streams = 8;
+  if (parallel_download_concurrency == 0) parallel_download_concurrency = 1;
+  if (parallel_download_concurrency > 16) parallel_download_concurrency = 16;
+  if (parallel_download_chunk_size == 0) {
+    parallel_download_chunk_size = 4ULL * 1024 * 1024;
+  }
+  if (parallel_download_chunk_size > 32ULL * 1024 * 1024) {
+    parallel_download_chunk_size = 32ULL * 1024 * 1024;
+  }
+  if (parallel_download_max_bytes == 0) {
+    parallel_download_max_bytes = 256ULL * 1024 * 1024;
+  }
   if (read_wait_ms > 5000) read_wait_ms = 5000;
   if (write_wait_ms > 5000) write_wait_ms = 5000;
   if (read_cache_read_ahead > 64ULL * 1024 * 1024) {
@@ -1101,6 +1112,25 @@ std::string CloudDriveConfig::to_json() const {
     }
     if (read_cache_read_ahead > 0) {
       lines.push_back(num("read_cache_read_ahead", read_cache_read_ahead));
+    }
+    if (!parallel_download) {
+      lines.push_back(boolean("parallel_download", false));
+    }
+    if (parallel_download_threshold != 16ULL * 1024 * 1024) {
+      lines.push_back(
+          num("parallel_download_threshold", parallel_download_threshold));
+    }
+    if (parallel_download_concurrency != 4) {
+      lines.push_back(
+          num("parallel_download_concurrency", parallel_download_concurrency));
+    }
+    if (parallel_download_chunk_size != 4ULL * 1024 * 1024) {
+      lines.push_back(
+          num("parallel_download_chunk_size", parallel_download_chunk_size));
+    }
+    if (parallel_download_max_bytes != 256ULL * 1024 * 1024) {
+      lines.push_back(
+          num("parallel_download_max_bytes", parallel_download_max_bytes));
     }
   }
   if (persist_meta_cache) {
@@ -1443,6 +1473,15 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
       json_int(doc["read_cache_block_size"], 1024LL * 1024);
   c.read_cache_max_age_sec = json_int(doc["read_cache_max_age_sec"], 0);
   c.read_cache_read_ahead = json_int(doc["read_cache_read_ahead"], 0);
+  c.parallel_download = json_bool(doc["parallel_download"], true);
+  c.parallel_download_threshold =
+      json_int(doc["parallel_download_threshold"], 16LL * 1024 * 1024);
+  c.parallel_download_concurrency = static_cast<uint32_t>(
+      json_int(doc["parallel_download_concurrency"], 4));
+  c.parallel_download_chunk_size =
+      json_int(doc["parallel_download_chunk_size"], 4LL * 1024 * 1024);
+  c.parallel_download_max_bytes =
+      json_int(doc["parallel_download_max_bytes"], 256LL * 1024 * 1024);
   c.persist_meta_cache = json_bool(doc["persist_meta_cache"], false);
   c.meta_cache_path = json_str(doc["meta_cache_path"]);
   c.meta_cache_max_age_sec = json_int(doc["meta_cache_max_age_sec"], 3600);

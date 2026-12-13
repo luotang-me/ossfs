@@ -274,6 +274,27 @@ retry_with_write_path_lock:
       return true;
     }
 
+    // While an exclusive write-passthrough handle owns staging_fd, the backing
+    // file is the authoritative source of live size/blocks/mtime regardless of
+    // whether a prior fsync invalidated attr_time — never fall through to
+    // stat_remote() and clobber live local writes with stale cloud metadata.
+    if (inode->is_file()) {
+      const auto *fi = static_cast<const FileInode *>(inode);
+      if (write_mode() == WriteMode::Random && fi->rw_ctx != nullptr &&
+          fi->rw_ctx->write_passthrough_active &&
+          fi->rw_ctx->staging_fd >= 0) {
+        inode->fill_statbuf(stbuf);
+        struct stat bst {};
+        if (::fstat(fi->rw_ctx->staging_fd, &bst) == 0) {
+          stbuf->st_size = bst.st_size;
+          stbuf->st_blocks = bst.st_blocks;
+          stbuf->st_mtim = bst.st_mtim;
+        }
+        r = 0;
+        return true;
+      }
+    }
+
     if (inode->is_attr_valid(options_.attr_timeout)) {
       inode->fill_statbuf(stbuf);
       r = 0;
@@ -379,9 +400,11 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
     if (write_mode() == WriteMode::Random) {
       RELEASE_ASSERT(stbuf->st_size >= 0);
       uint64_t new_size = static_cast<uint64_t>(stbuf->st_size);
-      if (new_size != inode->attr.size) {
-        int r = random_write_truncate(static_cast<FileInode *>(inode),
-                                      ref.inode_path, new_size);
+      auto *finode = static_cast<FileInode *>(inode);
+      if (new_size != inode->attr.size ||
+          (finode->rw_ctx != nullptr &&
+           finode->rw_ctx->write_passthrough_active)) {
+        int r = random_write_truncate(finode, ref.inode_path, new_size);
         if (r < 0) return r;
       }
     } else {
@@ -1980,6 +2003,18 @@ ssize_t OssFs::copy_file_range(uint64_t nodeid_in, off_t off_in,
 
 ssize_t OssFs::read(uint64_t nodeid, void *fh, size_t size, off_t off,
                     std::function<void(void *buf, size_t size)> read_cb) {
+  void *transient_fh = nullptr;
+  if (fh == nullptr) {
+    bool keep_cache = false;
+    int orr = open(nodeid, O_RDONLY, &transient_fh, &keep_cache);
+    if (orr < 0) return orr;
+    fh = transient_fh;
+  }
+  DEFER({
+    if (transient_fh != nullptr) {
+      release(nodeid, transient_fh);
+    }
+  });
   auto file_handle = static_cast<IFileHandleFuseLL *>(fh);
   void *mem = nullptr;
   auto r = file_handle->pin(off, size, &mem);
@@ -2017,8 +2052,19 @@ ssize_t OssFs::read(uint64_t nodeid, void *fh, size_t size, off_t off,
 
 ssize_t OssFs::read_into(uint64_t nodeid, void *fh, char *dst_buf, size_t size,
                          off_t off) {
-  (void)nodeid;
   if (!dst_buf) return -ENOSYS;
+  void *transient_fh = nullptr;
+  if (fh == nullptr) {
+    bool keep_cache = false;
+    int orr = open(nodeid, O_RDONLY, &transient_fh, &keep_cache);
+    if (orr < 0) return orr;
+    fh = transient_fh;
+  }
+  DEFER({
+    if (transient_fh != nullptr) {
+      release(nodeid, transient_fh);
+    }
+  });
   auto file_handle = static_cast<IFileHandleFuseLL *>(fh);
   void *mem = nullptr;
   auto r = file_handle->pin(off, size, &mem);
@@ -2079,6 +2125,66 @@ int OssFs::try_open_passthrough_backing_fd(uint64_t nodeid, void * /*fh*/,
   }
   return get_obj_store_direct()->try_open_full_read_cache_fd(
       ref.inode_path, fd_out, version_out);
+}
+
+int OssFs::try_open_write_passthrough_backing_fd(uint64_t nodeid, void *fh,
+                                                 int flags, int *fd_out,
+                                                 std::string *version_out) {
+  if (!fd_out || !version_out || fh == nullptr) return -EINVAL;
+  *fd_out = -1;
+  version_out->clear();
+  if (write_mode() != WriteMode::Random) return -ENOSYS;
+  if (flags & O_APPEND) return -EOPNOTSUPP;
+
+  GET_INODE_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(nodeid);
+  if (!ref.inode || !ref.inode->is_file()) return -ENOENT;
+  FileInode *inode = static_cast<FileInode *>(ref.inode);
+  std::unique_lock<std::shared_mutex> l(inode->inode_lock);
+  if (inode->is_stale || inode->rw_ctx == nullptr) return -ENOENT;
+  RandomWriteContext *ctx = inode->rw_ctx;
+  // Only attach write passthrough to exclusive brand-new/truncated empty
+  // staging files so every byte [0, st_size) is locally owned with zero
+  // un-refilled remote holes.
+  if (ctx->staging_fd < 0 || ctx->ref_count != 1 || ctx->remote_size != 0 ||
+      inode->attr.size != 0 || ctx->stream_ctx != nullptr ||
+      ctx->write_passthrough_active) {
+    return -EAGAIN;
+  }
+
+  int dup_fd = ::fcntl(ctx->staging_fd, F_DUPFD_CLOEXEC, 0);
+  if (dup_fd < 0) return -errno;
+
+  // Disable zero-disk streaming mode so flush() uploads directly from
+  // staging_fd after kernel passthrough writes complete.
+  ctx->stream_eligible = false;
+  ctx->stream_buf.clear();
+  ctx->stream_written = 0;
+  ctx->notify_stream_progress();
+  ctx->write_passthrough_active = true;
+  ctx->passthrough_synced_size = 0;
+  ctx->passthrough_synced_mtime = {};
+  if (!inode->is_dirty) {
+    inode->is_dirty = true;
+    add_dirty_nodeid(inode->nodeid);
+  }
+
+  *fd_out = dup_fd;
+  *version_out = "__write_pt_" + std::to_string(nodeid) + "_" +
+                 std::to_string(reinterpret_cast<uintptr_t>(fh));
+  return 0;
+}
+
+void OssFs::disable_write_passthrough(uint64_t nodeid, void * /*fh*/) {
+  if (write_mode() != WriteMode::Random) return;
+  auto ref = get_inode_ref(nodeid, InodeRefPathType::kPathTypeRead);
+  if (!ref.inode) return;
+  DEFER(return_inode_ref(ref));
+  if (!ref.inode->is_file()) return;
+  FileInode *inode = static_cast<FileInode *>(ref.inode);
+  std::unique_lock<std::shared_mutex> l(inode->inode_lock);
+  if (inode->rw_ctx != nullptr) {
+    inode->rw_ctx->write_passthrough_active = false;
+  }
 }
 
 ssize_t OssFs::write(uint64_t nodeid, void *fh, const char *buf, size_t size,

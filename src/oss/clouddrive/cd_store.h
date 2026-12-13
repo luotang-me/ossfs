@@ -132,11 +132,12 @@ struct CloudDriveShared {
   void start_socketio_if_needed();
   void stop_socketio();
 
-  // Cross-vCPU sequential read-ahead tracking (shared across all per-vCPU
-  // CloudDriveStore instances so round-robin dispatch preserves sequentiality).
+  // Cross-vCPU sequential read-ahead & parallel-download tracking (shared
+  // across all per-vCPU CloudDriveStore instances).
   std::mutex ra_mu;
   std::string ra_last_key;
   uint64_t ra_last_end = 0;
+  std::unordered_set<std::string> parallel_dl_inflight;
 
   // Cross-vCPU multi-page list_dir accumulator so paginated listings spanning
   // multiple vCPUs still complete sync_dir_children() cleanly.
@@ -471,6 +472,9 @@ class CloudDriveStore : public IObjStore {
   void maybe_trigger_read_ahead(const DriveItem &item,
                                 const std::string &rc_key, uint64_t req_offset,
                                 uint64_t req_len);
+  bool maybe_trigger_parallel_download(const DriveItem &item,
+                                       const std::string &rc_key,
+                                       uint64_t req_offset, uint64_t req_len);
   int fill_read_cache_for_range(const DriveItem &item, const std::string &norm,
                                 const std::string &rc_key, uint64_t offset,
                                 uint64_t count, bool *need_retry_enoent,

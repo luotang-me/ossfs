@@ -161,6 +161,8 @@ TEST(OptionModes, AllExplicitlySetMatchesModeMetadata) {
 
 TEST(OptionModes, HigherKernelFuseOptionsAndValidators) {
   EXPECT_EQ(find_mode("fuse_passthrough"), kModeAll);
+  EXPECT_EQ(find_mode("fuse_passthrough_write"), kModeAll);
+  EXPECT_EQ(find_mode("fuse_no_open"), kModeAll);
   EXPECT_EQ(find_mode("fuse_io_uring"), kModeAll);
   EXPECT_EQ(find_mode("fuse_io_uring_q_depth"), kModeAll);
   EXPECT_EQ(find_mode("fuse_direct_io_allow_mmap"), kModeAll);

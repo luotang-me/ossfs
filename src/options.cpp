@@ -174,6 +174,20 @@ DEFINE_OPTION(fuse_passthrough, bool, true,
               "(auto-disabled when --writeback_cache=true)",
               kFileSystemOptions, false, true, kModeAll);
 
+DEFINE_OPTION(fuse_passthrough_write, bool, false,
+              "Enable Linux 6.9+ FUSE_PASSTHROUGH on newly created or "
+              "truncated staging write files so writes land directly in the "
+              "local staging fd via kernel page cache and upload on "
+              "flush/close (requires --fuse_passthrough=true and "
+              "--writeback_cache=false)",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(fuse_no_open, bool, false,
+              "Negotiate FUSE_CAP_NO_OPEN_SUPPORT on read-only mounts (--ro) "
+              "to skip FUSE_OPEN/FLUSH/RELEASE round-trips for stateless "
+              "small-file scans (disables FUSE_PASSTHROUGH when active)",
+              kFileSystemOptions, false, true, kModeAll);
+
 DEFINE_OPTION(fuse_io_uring, string, "auto",
               "FUSE-over-io_uring transport mode (Linux 6.14+ & libfuse 3.18+): "
               "off, auto (enable when /sys/module/fuse/parameters/enable_uring "

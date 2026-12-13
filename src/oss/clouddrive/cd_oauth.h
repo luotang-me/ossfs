@@ -316,6 +316,17 @@ struct CloudDriveConfig {
   uint64_t read_cache_read_ahead = 0;
   // Parallel chunked download streams into SparseReadCache (1..8, default 1).
   uint64_t read_cache_download_streams = 1;
+  // gcsfuse-style background Parallel Downloads into SparseReadCache: when a
+  // cold sequential read begins on a file >= parallel_download_threshold (and
+  // <= parallel_download_max_bytes), launch parallel_download_concurrency
+  // background Range workers to stream remaining chunks directly into
+  // SparseReadCache, accelerating cold scans and unlocking FUSE_PASSTHROUGH /
+  // libossfs2_bypass.so on subsequent opens.
+  bool parallel_download = true;
+  uint64_t parallel_download_threshold = 16ULL * 1024 * 1024;
+  uint32_t parallel_download_concurrency = 4;
+  uint64_t parallel_download_chunk_size = 4ULL * 1024 * 1024;
+  uint64_t parallel_download_max_bytes = 256ULL * 1024 * 1024;
   // Out-of-order sequential read/write wait window in milliseconds (0 = off).
   uint64_t read_wait_ms = 0;
   uint64_t write_wait_ms = 0;

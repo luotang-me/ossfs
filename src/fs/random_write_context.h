@@ -102,6 +102,13 @@ struct RandomWriteContext {
   // disk-usage accounting read the cache instead of issuing an extra fstat.
   int64_t staging_disk_bytes = 0;
 
+  // Linux 6.9+ write-path FUSE_PASSTHROUGH state: when active, kernel writes
+  // land directly in staging_fd without FUSE_WRITE callbacks; getattr/setattr/
+  // flush reconcile live size & mtime via fstat(staging_fd).
+  bool write_passthrough_active = false;
+  uint64_t passthrough_synced_size = 0;
+  struct timespec passthrough_synced_mtime = {};
+
   // Optional zero-disk sequential streaming upload state (CloudDrive mode when
   // streaming_upload = true). All fields are serialized by the inode wlock.
   bool stream_eligible = false;
