@@ -60,6 +60,7 @@ struct FuseLLOptions {
   bool passthrough = true;
   bool passthrough_write = false;
   bool no_open = false;
+  bool no_opendir = false;
   bool readonly = false;
   bool handle_killpriv = false;
   FuseIoUringMode io_uring = FuseIoUringMode::kAuto;
@@ -89,6 +90,7 @@ struct FuseNegotiatedCaps {
   bool passthrough = false;
   bool passthrough_write = false;
   bool no_open = false;
+  bool no_opendir = false;
   bool handle_killpriv = false;
   bool io_uring = false;
   bool io_uring_bufpool = false;
@@ -144,6 +146,10 @@ void enable_fuse_ll_cloud_drive_ops();
 
 // Disables open/flush/release hooks for stateless read-only FUSE_NO_OPEN_SUPPORT.
 void enable_fuse_ll_no_open();
+
+// Disables opendir/releasedir hooks for stateless read-only
+// FUSE_NO_OPENDIR_SUPPORT.
+void enable_fuse_ll_no_opendir();
 
 int fuse_session_loop_mt_with_photon(struct fuse_session *se, int threads,
                                      bool clone_fd = true,

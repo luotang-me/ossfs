@@ -1504,9 +1504,47 @@ int OssFs::readdir(uint64_t nodeid, off_t off, void *dh,
                           nodeid);
   DirInode *parent_inode = static_cast<DirInode *>(ref.inode);
 
+  const bool stateless = (dh == nullptr);
+  const uint64_t now_ms =
+      stateless ? static_cast<uint64_t>(
+                      std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count())
+                : 0;
+  if (stateless && off >= 2) {
+    const int64_t eof_off =
+        parent_inode->stateless_eof_off.load(std::memory_order_acquire);
+    const uint64_t eof_ms =
+        parent_inode->stateless_eof_ms.load(std::memory_order_acquire);
+    if (eof_off == static_cast<int64_t>(off) && options_.attr_timeout > 0 &&
+        now_ms >= eof_ms &&
+        (now_ms - eof_ms) <= options_.attr_timeout * 1000ULL) {
+      std::shared_lock<std::shared_mutex> prl(parent_inode->inode_lock);
+      if (!parent_inode->is_stale) {
+        return 0;
+      }
+    }
+  }
+
+  std::unique_ptr<OssDirHandle> transient_dh;
   OssDirHandle *odh = static_cast<OssDirHandle *>(dh);
+  if (stateless) {
+    transient_dh = std::make_unique<OssDirHandle>(
+        this, parent_inode, ref.inode_path, options_.readdir_remember_count);
+    odh = transient_dh.get();
+  }
+  DEFER({
+    if (transient_dh) {
+      std::unordered_set<uint64_t> redundant_set;
+      transient_dh->get_pending_fill_nodeids(redundant_set);
+      for (uint64_t rid : redundant_set) {
+        try_invalidate_inode(rid, 1 /*nlookup*/, false /*recursive*/);
+      }
+    }
+  });
+
   off_t start = (off >= 2) ? (off - 2) : 0;
-  if (odh->get_full_path() != ref.inode_path) {
+  if (!stateless && odh->get_full_path() != ref.inode_path) {
     // renamed_dir() is called between two readdir() calls.
     // odh->full_path is changed and odh->last_marker is invalid now.
     return -ESTALE;
@@ -1516,8 +1554,8 @@ int OssFs::readdir(uint64_t nodeid, off_t off, void *dh,
     std::unique_lock<std::shared_mutex> pwl(parent_inode->inode_lock);
     if (parent_inode->is_stale) return -ESTALE;
 
-    r = seek_dir_plus(parent_inode, odh, start, is_interrupted,
-                      interrupted_ctx);
+    r = seek_dir_plus(parent_inode, odh, start, is_interrupted, interrupted_ctx,
+                      stateless);
     if (r != 0) return r;
 
     std::unordered_set<std::string> filled_names;
@@ -1534,13 +1572,19 @@ int OssFs::readdir(uint64_t nodeid, off_t off, void *dh,
         mark_ghost_children_stale(parent_inode, &filled_names);
       }
     }
+    if (stateless && r == 0 && odh->get() == nullptr) {
+      parent_inode->stateless_eof_ms.store(now_ms, std::memory_order_release);
+      parent_inode->stateless_eof_off.store(
+          static_cast<int64_t>(odh->telldir() + 2), std::memory_order_release);
+    }
   } else {
     std::shared_lock<std::shared_mutex> prl(parent_inode->inode_lock);
     if (parent_inode->is_stale) return -ESTALE;
 
     std::lock_guard<std::mutex> lk(odh->dir_lock_);
 
-    r = seek_dir(parent_inode, odh, start, is_interrupted, interrupted_ctx);
+    r = seek_dir(parent_inode, odh, start, is_interrupted, interrupted_ctx,
+                 stateless);
     if (r != 0) return r;
 
     FAULT_INJECTION(FI_Readdir_Delay_Noplus, []() {
@@ -1548,12 +1592,18 @@ int OssFs::readdir(uint64_t nodeid, off_t off, void *dh,
     });
 
     r = readdir_fill(parent_inode, odh, filler, filler_ctx);
+    if (stateless && r == 0 && odh->get() == nullptr) {
+      parent_inode->stateless_eof_ms.store(now_ms, std::memory_order_release);
+      parent_inode->stateless_eof_off.store(
+          static_cast<int64_t>(odh->telldir() + 2), std::memory_order_release);
+    }
   }
 
   return r;
 }
 
 int OssFs::releasedir(uint64_t nodeid, void *dh) {
+  if (dh == nullptr) return 0;
   // This must be valid and we don't need path lock to protect anything.
   OssDirHandle *odh = static_cast<OssDirHandle *>(dh);
   auto dir_inode = odh->inode();
@@ -1837,6 +1887,15 @@ int OssFs::getxattr(uint64_t nodeid, const char *name, char *value,
     }
     int r = get_obj_store_direct()->try_get_cached_xattr(full_path, name, value,
                                                          size);
+    if (r > 0 && get_obj_store_direct()->should_hint_small_file_prefetch(
+                     full_path)) {
+      auto bg_ctx = bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
+      std::string path_copy(full_path);
+      bg_ctx.executor->async_perform(
+          new auto([store = bg_ctx.obj_store, path = std::move(path_copy)]() {
+            store->hint_small_file_prefetch(path);
+          }));
+    }
     LOG_DEBUG("getxattr(local_cache_path), nodeid: `, path: `, size: `, r: `",
               nodeid, full_path, size, r);
     return (r == -EAGAIN) ? -ENODATA : r;
@@ -2100,9 +2159,18 @@ ssize_t OssFs::try_get_read_cache_fd(uint64_t nodeid, void * /*fh*/,
       bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {
     return -ENOSYS;
   }
-  return get_obj_store_direct()->try_get_cached_read_fd(ref.inode_path, off,
-                                                        size, fd_out,
-                                                        fd_off_out);
+  ssize_t r = get_obj_store_direct()->try_get_cached_read_fd(
+      ref.inode_path, off, size, fd_out, fd_off_out);
+  if (r > 0 && off == 0 &&
+      get_obj_store_direct()->should_hint_small_file_prefetch(ref.inode_path)) {
+    auto bg_ctx = bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
+    std::string path_copy(ref.inode_path);
+    bg_ctx.executor->async_perform(
+        new auto([store = bg_ctx.obj_store, path = std::move(path_copy)]() {
+          store->hint_small_file_prefetch(path);
+        }));
+  }
+  return r;
 }
 
 int OssFs::try_open_passthrough_backing_fd(uint64_t nodeid, void * /*fh*/,
@@ -2123,8 +2191,18 @@ int OssFs::try_open_passthrough_backing_fd(uint64_t nodeid, void * /*fh*/,
       bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {
     return -ENOSYS;
   }
-  return get_obj_store_direct()->try_open_full_read_cache_fd(
+  int r = get_obj_store_direct()->try_open_full_read_cache_fd(
       ref.inode_path, fd_out, version_out);
+  if (r == 0 &&
+      get_obj_store_direct()->should_hint_small_file_prefetch(ref.inode_path)) {
+    auto bg_ctx = bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
+    std::string path_copy(ref.inode_path);
+    bg_ctx.executor->async_perform(
+        new auto([store = bg_ctx.obj_store, path = std::move(path_copy)]() {
+          store->hint_small_file_prefetch(path);
+        }));
+  }
+  return r;
 }
 
 int OssFs::try_open_write_passthrough_backing_fd(uint64_t nodeid, void *fh,
@@ -2856,14 +2934,14 @@ int OssFs::refresh_dir(DirInode *parent_inode, OssDirHandle *odh) {
 // Refresh the dir handle and move to the target offset step by step.
 int OssFs::seek_dir_plus(DirInode *parent_inode, OssDirHandle *odh,
                          off_t target_offset, int (*is_interrupted)(void *ctx),
-                         void *interrupted_ctx) {
+                         void *interrupted_ctx, bool stateless) {
   if (target_offset == 0) {
     return refresh_dir_plus(parent_inode, odh);
   }
 
   int r = 0;
   bool is_offset_tuned = false;
-  if (!odh->out_of_order(target_offset, &is_offset_tuned)) {
+  if (!stateless && !odh->out_of_order(target_offset, &is_offset_tuned)) {
     if (is_offset_tuned) {
       // TODO: constructing from the cached listing snapshot may resurrect
       // locally deleted children as ghost inodes if a deletion landed after
@@ -2876,12 +2954,14 @@ int OssFs::seek_dir_plus(DirInode *parent_inode, OssDirHandle *odh,
     return r;
   }
 
-  // clang-format off
-  LOG_WARN(
-      "readdir out of order! dir nodeid: `, dir path: `, current offset: `, offset in handle: `",
-      parent_inode->nodeid, odh->get_full_path(), target_offset,
-      odh->telldir());
-  // clang-format on
+  if (!stateless) {
+    // clang-format off
+    LOG_WARN(
+        "readdir out of order! dir nodeid: `, dir path: `, current offset: `, offset in handle: `",
+        parent_inode->nodeid, odh->get_full_path(), target_offset,
+        odh->telldir());
+    // clang-format on
+  }
 
   r = refresh_dir_plus(parent_inode, odh);
   if (r < 0) return r;
@@ -2900,7 +2980,7 @@ int OssFs::seek_dir_plus(DirInode *parent_inode, OssDirHandle *odh,
     if (r < 0) {
       return r;
     } else if (r == 0) {  // reaches the end
-      return -EINVAL;
+      return (stateless && odh->telldir() <= target_offset) ? 0 : -EINVAL;
     }
 
     if (need_construct_inodes) {
@@ -2914,27 +2994,29 @@ int OssFs::seek_dir_plus(DirInode *parent_inode, OssDirHandle *odh,
     ent = odh->get();
   }
 
-  return -EINVAL;
+  return (stateless && odh->telldir() <= target_offset) ? 0 : -EINVAL;
 }
 
 // Refresh the dir handle and move to the target offset step by step.
 int OssFs::seek_dir(DirInode *parent_inode, OssDirHandle *odh,
                     off_t target_offset, int (*is_interrupted)(void *ctx),
-                    void *interrupted_ctx) {
+                    void *interrupted_ctx, bool stateless) {
   if (target_offset == 0) {
     return refresh_dir(parent_inode, odh);
   }
 
-  if (!odh->out_of_order(target_offset)) {
+  if (!stateless && !odh->out_of_order(target_offset)) {
     return 0;
   }
 
-  // clang-format off
-  LOG_WARN(
-      "readdir out of order! dir nodeid: `, dir path: `, current offset: `, offset in handle: `",
-      parent_inode->nodeid, odh->get_full_path(), target_offset,
-      odh->telldir());
-  // clang-format on
+  if (!stateless) {
+    // clang-format off
+    LOG_WARN(
+        "readdir out of order! dir nodeid: `, dir path: `, current offset: `, offset in handle: `",
+        parent_inode->nodeid, odh->get_full_path(), target_offset,
+        odh->telldir());
+    // clang-format on
+  }
 
   int r = refresh_dir(parent_inode, odh);
   if (r < 0) return r;
@@ -2952,7 +3034,7 @@ int OssFs::seek_dir(DirInode *parent_inode, OssDirHandle *odh,
     if (r < 0) {
       return r;
     } else if (r == 0) {  // reaches the end
-      return -EINVAL;
+      return (stateless && odh->telldir() <= target_offset) ? 0 : -EINVAL;
     }
 
     if (odh->telldir() == target_offset) {
@@ -2962,7 +3044,7 @@ int OssFs::seek_dir(DirInode *parent_inode, OssDirHandle *odh,
     ent = odh->get();
   }
 
-  return -EINVAL;
+  return (stateless && odh->telldir() <= target_offset) ? 0 : -EINVAL;
 }
 
 // with parent's wlock held outdise

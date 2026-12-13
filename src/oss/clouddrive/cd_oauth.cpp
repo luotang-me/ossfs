@@ -774,6 +774,18 @@ int CloudDriveConfig::finalize(std::string *error) {
   if (parallel_download_max_bytes == 0) {
     parallel_download_max_bytes = 256ULL * 1024 * 1024;
   }
+  if (small_file_prefetch_max_size == 0) {
+    small_file_prefetch_max_size = 4ULL * 1024 * 1024;
+  }
+  small_file_prefetch_max_size = std::clamp<uint64_t>(
+      small_file_prefetch_max_size, 64ULL * 1024, 32ULL * 1024 * 1024);
+  if (small_file_prefetch_count > 64) small_file_prefetch_count = 64;
+  if (small_file_prefetch_concurrency == 0) {
+    small_file_prefetch_concurrency = 1;
+  }
+  if (small_file_prefetch_concurrency > 16) {
+    small_file_prefetch_concurrency = 16;
+  }
   if (read_wait_ms > 5000) read_wait_ms = 5000;
   if (write_wait_ms > 5000) write_wait_ms = 5000;
   if (read_cache_read_ahead > 64ULL * 1024 * 1024) {
@@ -1132,6 +1144,21 @@ std::string CloudDriveConfig::to_json() const {
       lines.push_back(
           num("parallel_download_max_bytes", parallel_download_max_bytes));
     }
+    if (!small_file_prefetch) {
+      lines.push_back(boolean("small_file_prefetch", false));
+    }
+    if (small_file_prefetch_max_size != 4ULL * 1024 * 1024) {
+      lines.push_back(
+          num("small_file_prefetch_max_size", small_file_prefetch_max_size));
+    }
+    if (small_file_prefetch_count != 8) {
+      lines.push_back(
+          num("small_file_prefetch_count", small_file_prefetch_count));
+    }
+    if (small_file_prefetch_concurrency != 4) {
+      lines.push_back(num("small_file_prefetch_concurrency",
+                          small_file_prefetch_concurrency));
+    }
   }
   if (persist_meta_cache) {
     lines.push_back(boolean("persist_meta_cache", true));
@@ -1482,6 +1509,13 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
       json_int(doc["parallel_download_chunk_size"], 4LL * 1024 * 1024);
   c.parallel_download_max_bytes =
       json_int(doc["parallel_download_max_bytes"], 256LL * 1024 * 1024);
+  c.small_file_prefetch = json_bool(doc["small_file_prefetch"], true);
+  c.small_file_prefetch_max_size =
+      json_int(doc["small_file_prefetch_max_size"], 4LL * 1024 * 1024);
+  c.small_file_prefetch_count = static_cast<uint32_t>(
+      json_int(doc["small_file_prefetch_count"], 8));
+  c.small_file_prefetch_concurrency = static_cast<uint32_t>(
+      json_int(doc["small_file_prefetch_concurrency"], 4));
   c.persist_meta_cache = json_bool(doc["persist_meta_cache"], false);
   c.meta_cache_path = json_str(doc["meta_cache_path"]);
   c.meta_cache_max_age_sec = json_int(doc["meta_cache_max_age_sec"], 3600);

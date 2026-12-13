@@ -393,6 +393,9 @@ class DirChildren {
 struct DirInode final : public Inode {
   DirChildren children;
   std::chrono::steady_clock::time_point kernel_readdir_cache_time = {};
+  // Fast-path EOF offset cache for stateless FUSE_NO_OPENDIR_SUPPORT reads.
+  std::atomic<int64_t> stateless_eof_off{-1};
+  std::atomic<uint64_t> stateless_eof_ms{0};
 
   DirInode(uint64_t file_ino, std::string_view file_name,
            struct timespec file_mtime, uint64_t parent_id, Inode *parent_node)

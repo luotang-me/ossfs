@@ -188,6 +188,13 @@ DEFINE_OPTION(fuse_no_open, bool, false,
               "small-file scans (disables FUSE_PASSTHROUGH when active)",
               kFileSystemOptions, false, true, kModeAll);
 
+DEFINE_OPTION(fuse_no_opendir, bool, false,
+              "Negotiate FUSE_CAP_NO_OPENDIR_SUPPORT on read-only mounts "
+              "(--ro) to skip FUSE_OPENDIR/RELEASEDIR round-trips while "
+              "letting the kernel cache directory entries automatically "
+              "(FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE)",
+              kFileSystemOptions, false, true, kModeAll);
+
 DEFINE_OPTION(fuse_io_uring, string, "auto",
               "FUSE-over-io_uring transport mode (Linux 6.14+ & libfuse 3.18+): "
               "off, auto (enable when /sys/module/fuse/parameters/enable_uring "

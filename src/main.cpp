@@ -670,6 +670,10 @@ static void parse_fuse_options() {
   if (FLAGS_fuse_no_open && !FLAGS_ro) {
     LOG_WARN("--fuse_no_open=true requires read-only mount (--ro); ignoring");
   }
+  fuse_opt.no_opendir = FLAGS_fuse_no_opendir && FLAGS_ro;
+  if (FLAGS_fuse_no_opendir && !FLAGS_ro) {
+    LOG_WARN("--fuse_no_opendir=true requires read-only mount (--ro); ignoring");
+  }
   if (FLAGS_fuse_passthrough_write &&
       (!FLAGS_fuse_passthrough || FLAGS_writeback_cache)) {
     LOG_WARN(
@@ -1046,6 +1050,10 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   if (FLAGS_fuse_no_open && FLAGS_ro) {
     enable_fuse_ll_no_open();
     LOG_INFO("Read-only stateless FUSE_NO_OPEN_SUPPORT enabled (open/flush/release hooks disabled)");
+  }
+  if (FLAGS_fuse_no_opendir && FLAGS_ro) {
+    enable_fuse_ll_no_opendir();
+    LOG_INFO("Read-only stateless FUSE_NO_OPENDIR_SUPPORT enabled (opendir/releasedir hooks disabled)");
   }
 
   {

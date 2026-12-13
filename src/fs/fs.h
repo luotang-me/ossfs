@@ -500,9 +500,10 @@ class OssFs : public IFileSystemFuseLL {
   int refresh_dir(DirInode *parent_inode, OssDirHandle *odh);
   int seek_dir_plus(DirInode *parent_inode, OssDirHandle *odh,
                     off_t target_offset, int (*is_interrupted)(void *ctx),
-                    void *interrupted_ctx);
+                    void *interrupted_ctx, bool stateless = false);
   int seek_dir(DirInode *parent_inode, OssDirHandle *odh, off_t target_offset,
-               int (*is_interrupted)(void *ctx), void *interrupted_ctx);
+               int (*is_interrupted)(void *ctx), void *interrupted_ctx,
+               bool stateless = false);
   int readdir_fill_plus(DirInode *parent_inode, OssDirHandle *odh,
                         int (*filler)(void *ctx, uint64_t nodeid,
                                       const char *name,

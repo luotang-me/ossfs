@@ -327,6 +327,15 @@ struct CloudDriveConfig {
   uint32_t parallel_download_concurrency = 4;
   uint64_t parallel_download_chunk_size = 4ULL * 1024 * 1024;
   uint64_t parallel_download_max_bytes = 256ULL * 1024 * 1024;
+  // ossfs2/CubeFS-style concurrent sibling small-file prefetch into
+  // SparseReadCache: after >= 2 consecutive lexicographical small-file reads
+  // in the same directory (each <= small_file_prefetch_max_size), prefetch the
+  // next small_file_prefetch_count uncached siblings in parallel so subsequent
+  // opens hit FUSE_PASSTHROUGH / libossfs2_bypass.so with zero cloud RTT.
+  bool small_file_prefetch = true;
+  uint64_t small_file_prefetch_max_size = 4ULL * 1024 * 1024;
+  uint32_t small_file_prefetch_count = 8;
+  uint32_t small_file_prefetch_concurrency = 4;
   // Out-of-order sequential read/write wait window in milliseconds (0 = off).
   uint64_t read_wait_ms = 0;
   uint64_t write_wait_ms = 0;

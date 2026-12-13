@@ -132,12 +132,17 @@ struct CloudDriveShared {
   void start_socketio_if_needed();
   void stop_socketio();
 
-  // Cross-vCPU sequential read-ahead & parallel-download tracking (shared
-  // across all per-vCPU CloudDriveStore instances).
+  // Cross-vCPU sequential read-ahead, parallel-download & sibling small-file
+  // prefetch tracking (shared across all per-vCPU CloudDriveStore instances).
   std::mutex ra_mu;
   std::string ra_last_key;
   uint64_t ra_last_end = 0;
   std::unordered_set<std::string> parallel_dl_inflight;
+  std::string sf_last_dir;
+  std::string sf_last_name;
+  uint32_t sf_streak = 0;
+  std::string sf_next_trigger_name;
+  std::unordered_set<std::string> sf_inflight;
 
   // Cross-vCPU multi-page list_dir accumulator so paginated listings spanning
   // multiple vCPUs still complete sync_dir_children() cleanly.
@@ -435,6 +440,8 @@ class CloudDriveStore : public IObjStore {
                                  off_t *fd_off_out) override;
   int try_open_full_read_cache_fd(std::string_view path, int *fd_out,
                                   std::string *version_out) override;
+  bool should_hint_small_file_prefetch(std::string_view path) override;
+  void hint_small_file_prefetch(std::string_view path) override;
   int try_get_cached_xattr(std::string_view path, const char *name, char *value,
                            size_t size) override;
   int try_list_cached_xattr(std::string_view path, char *list,
@@ -469,12 +476,17 @@ class CloudDriveStore : public IObjStore {
                              const std::string *expected_etag = nullptr);
   void wait_or_drain_path(const std::string &norm_path);
   void drain_prefix(const std::string &dir_prefix);
-  void maybe_trigger_read_ahead(const DriveItem &item,
+  void maybe_trigger_read_ahead(const std::string &norm_path,
+                                const DriveItem &item,
                                 const std::string &rc_key, uint64_t req_offset,
                                 uint64_t req_len);
   bool maybe_trigger_parallel_download(const DriveItem &item,
                                        const std::string &rc_key,
                                        uint64_t req_offset, uint64_t req_len);
+  bool maybe_trigger_small_file_prefetch(const std::string &norm_path,
+                                         const DriveItem &item,
+                                         uint64_t req_offset,
+                                         bool from_hint = false);
   int fill_read_cache_for_range(const DriveItem &item, const std::string &norm,
                                 const std::string &rc_key, uint64_t offset,
                                 uint64_t count, bool *need_retry_enoent,

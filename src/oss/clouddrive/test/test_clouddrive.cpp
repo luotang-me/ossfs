@@ -20586,6 +20586,159 @@ TEST(CloudDriveStoreTest, ParallelDownloadIntoSparseReadCache) {
   EXPECT_EQ(range_gets.load(), gets_after_first);
 }
 
+TEST(CloudDriveStoreTest, SmallFileSiblingPrefetchIntoSparseReadCache) {
+  TempDirGuard tmp("cd_sf_prefetch");
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "sec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = static_cast<int64_t>(::time(nullptr)) + 3600;
+  cfg.api_base_url = "https://gd.mock.local/drive/v3";
+  cfg.read_cache = true;
+  cfg.read_cache_dir = tmp.path() + "/rc";
+  cfg.read_cache_block_size = 64ULL * 1024;
+  cfg.read_cache_max_bytes = 16ULL * 1024 * 1024;
+  cfg.read_cache_read_ahead = 0;
+  cfg.small_file_prefetch = true;
+  cfg.small_file_prefetch_max_size = 256ULL * 1024;
+  cfg.small_file_prefetch_count = 6;
+  cfg.small_file_prefetch_concurrency = 4;
+  cfg.journal_dir = tmp.path() + "/journal";
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  // Verify JSON serialization round-trip preserves small_file_prefetch knobs.
+  CloudDriveConfig parsed;
+  ASSERT_EQ(parse_cloud_drive_config(cfg.to_json(), &parsed, &err), 0) << err;
+  EXPECT_TRUE(parsed.small_file_prefetch);
+  EXPECT_EQ(parsed.small_file_prefetch_max_size, 256ULL * 1024);
+  EXPECT_EQ(parsed.small_file_prefetch_count, 6u);
+  EXPECT_EQ(parsed.small_file_prefetch_concurrency, 4u);
+
+  auto shared = make_cloud_drive_shared(cfg);
+  ASSERT_NE(shared->read_cache, nullptr);
+
+  constexpr int kNumFiles = 12;
+  constexpr size_t kFileSize = 8192;
+  std::unordered_map<std::string, std::string> id_to_blob;
+  std::vector<DriveItem> children;
+  for (int i = 0; i < kNumFiles; ++i) {
+    char name_buf[32];
+    snprintf(name_buf, sizeof(name_buf), "f_%02d.bin", i);
+    std::string fid = "sf-id-" + std::to_string(i);
+    std::string blob(kFileSize, '\0');
+    for (size_t j = 0; j < kFileSize; ++j) {
+      blob[j] = static_cast<char>((i * 29 + j * 13) & 0xFF);
+    }
+    id_to_blob[fid] = blob;
+    DriveItem di;
+    di.id = fid;
+    di.name = name_buf;
+    di.is_dir = false;
+    di.size = kFileSize;
+    di.version = "v1";
+    children.push_back(di);
+    shared->id_cache->put(std::string("/small/") + std::string(name_buf), di);
+  }
+  DriveItem dir_item;
+  dir_item.id = "sf-dir";
+  dir_item.name = "small";
+  dir_item.is_dir = true;
+  dir_item.version = "1";
+  shared->id_cache->put("/small", dir_item);
+  shared->id_cache->sync_dir_children("/small", children);
+
+  std::atomic<int> cur_inflight{0};
+  std::atomic<int> max_inflight{0};
+  std::atomic<int> dl_calls{0};
+  auto tr = std::make_unique<FakeHttpTransport>(
+      [&](const FakeHttpTransport::RecordedRequest &req,
+          HttpResponse &resp) -> int {
+        auto pos = req.url.find("/files/");
+        if (pos != std::string::npos &&
+            req.url.find("alt=media") != std::string::npos) {
+          std::string rest = req.url.substr(pos + 7);
+          auto q = rest.find('?');
+          std::string fid = (q == std::string::npos) ? rest : rest.substr(0, q);
+          auto it = id_to_blob.find(fid);
+          if (it != id_to_blob.end()) {
+            int now = cur_inflight.fetch_add(1, std::memory_order_acq_rel) + 1;
+            int prev = max_inflight.load(std::memory_order_relaxed);
+            while (now > prev &&
+                   !max_inflight.compare_exchange_weak(prev, now)) {
+            }
+            dl_calls.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            cur_inflight.fetch_sub(1, std::memory_order_acq_rel);
+            resp.status = 206;
+            resp.body = it->second;
+            return 0;
+          }
+        }
+        resp.status = 404;
+        return 0;
+      });
+  auto api = new_google_drive_api(cfg, shared->tokens, std::move(tr),
+                                  shared->provider_shared);
+  CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+
+  auto read_file = [&](int idx) -> std::string {
+    char pbuf[64];
+    snprintf(pbuf, sizeof(pbuf), "/small/f_%02d.bin", idx);
+    std::string out(kFileSize, '\0');
+    struct iovec iov {
+      out.data(), out.size()
+    };
+    EXPECT_EQ(store.get_object_range(pbuf, &iov, 1, 0),
+              static_cast<ssize_t>(kFileSize));
+    return out;
+  };
+
+  // Single isolated read (streak=1) must NOT speculatively prefetch siblings.
+  EXPECT_EQ(read_file(0), id_to_blob["sf-id-0"]);
+  EXPECT_EQ(dl_calls.load(), 1);
+
+  // Second consecutive read in same dir (streak=2) triggers concurrent sibling
+  // prefetch for f_02..f_07 (count=6, concurrency=4) into SparseReadCache.
+  EXPECT_EQ(read_file(1), id_to_blob["sf-id-1"]);
+  EXPECT_GE(max_inflight.load(), 2);
+  const int calls_after_wave1 = dl_calls.load();
+  EXPECT_EQ(calls_after_wave1, 8);  // f_00 + f_01 + 6 siblings (f_02..f_07)
+
+  // f_02..f_07 must now be 100% cached -> immediately ready for FUSE_PASSTHROUGH!
+  for (int i = 2; i <= 7; ++i) {
+    char pbuf[64];
+    snprintf(pbuf, sizeof(pbuf), "/small/f_%02d.bin", i);
+    int fd = -1;
+    std::string ver;
+    ASSERT_EQ(store.try_open_full_read_cache_fd(pbuf, &fd, &ver), 0) << pbuf;
+    ASSERT_GE(fd, 0);
+    std::string got(kFileSize, '\0');
+    ASSERT_EQ(::pread(fd, got.data(), kFileSize, 0),
+              static_cast<ssize_t>(kFileSize));
+    ::close(fd);
+    EXPECT_EQ(got, id_to_blob["sf-id-" + std::to_string(i)]);
+  }
+  EXPECT_EQ(dl_calls.load(), calls_after_wave1);
+
+  // Midpoint hint (f_05.bin) must trigger the next sliding wave (f_08..f_11)!
+  EXPECT_FALSE(store.should_hint_small_file_prefetch("/small/f_02.bin"));
+  EXPECT_TRUE(store.should_hint_small_file_prefetch("/small/f_05.bin"));
+  EXPECT_FALSE(store.should_hint_small_file_prefetch("/small/f_05.bin"));
+  store.hint_small_file_prefetch("/small/f_05.bin");
+  EXPECT_EQ(dl_calls.load(), kNumFiles);
+  for (int i = 8; i < kNumFiles; ++i) {
+    char pbuf[64];
+    snprintf(pbuf, sizeof(pbuf), "/small/f_%02d.bin", i);
+    int fd = -1;
+    std::string ver;
+    ASSERT_EQ(store.try_open_full_read_cache_fd(pbuf, &fd, &ver), 0) << pbuf;
+    ::close(fd);
+  }
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

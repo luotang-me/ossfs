@@ -590,6 +590,13 @@ void CloudDriveShared::save_meta_cache_if_dirty(bool force) {
 void CloudDriveShared::forget_all_caches() {
   if (id_cache) id_cache->clear_keeping_root();
   if (download_urls) download_urls->clear();
+  {
+    std::lock_guard<std::mutex> lk(ra_mu);
+    sf_last_dir.clear();
+    sf_last_name.clear();
+    sf_streak = 0;
+    sf_next_trigger_name.clear();
+  }
   record_pending_invalidation("/");
   LOG_INFO("cloud drive forgot all cached metadata and download URLs");
 }
@@ -1901,7 +1908,299 @@ bool CloudDriveStore::maybe_trigger_parallel_download(
   return true;
 }
 
-void CloudDriveStore::maybe_trigger_read_ahead(const DriveItem &item,
+bool CloudDriveStore::should_hint_small_file_prefetch(std::string_view path) {
+  if (!shared_ || !shared_->read_cache ||
+      !shared_->config.small_file_prefetch ||
+      shared_->config.small_file_prefetch_count == 0 ||
+      shared_->offline_mode.load(std::memory_order_acquire) ||
+      shutting_down_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  const std::string norm = canonicalize_path(path);
+  std::string_view parent_sv, name_sv;
+  split_path(norm, &parent_sv, &name_sv);
+  if (name_sv.empty()) return false;
+
+  std::lock_guard<std::mutex> lk(shared_->ra_mu);
+  if (shared_->sf_streak < 2 || shared_->sf_last_dir != parent_sv ||
+      shared_->sf_next_trigger_name.empty()) {
+    return false;
+  }
+  if (name_sv < shared_->sf_next_trigger_name) {
+    return false;
+  }
+  // Claim this trigger window so only one reader dispatches the background
+  // prefetch wave.
+  shared_->sf_next_trigger_name.clear();
+  return true;
+}
+
+void CloudDriveStore::hint_small_file_prefetch(std::string_view path) {
+  if (!shared_ || !shared_->read_cache ||
+      !shared_->config.small_file_prefetch ||
+      shared_->offline_mode.load(std::memory_order_acquire) ||
+      shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  const std::string norm = canonicalize_path(path);
+  DriveItem item;
+  if (shared_->id_cache->lookup(norm, &item) !=
+      IdPathCache::LookupStatus::kHit) {
+    return;
+  }
+  if (item.is_dir || item.size == 0) return;
+  maybe_trigger_small_file_prefetch(norm, item, 0, /*from_hint=*/true);
+}
+
+bool CloudDriveStore::maybe_trigger_small_file_prefetch(
+    const std::string &norm_path, const DriveItem &item, uint64_t req_offset,
+    bool from_hint) {
+  if (!shared_ || !shared_->read_cache ||
+      !shared_->config.small_file_prefetch ||
+      shared_->config.small_file_prefetch_count == 0 ||
+      shared_->offline_mode.load(std::memory_order_acquire) ||
+      !item.export_mime.empty() || item.is_dir || item.size == 0 ||
+      req_offset != 0 ||
+      item.size > shared_->config.small_file_prefetch_max_size ||
+      shutting_down_.load(std::memory_order_acquire)) {
+    return false;
+  }
+
+  std::string_view parent_sv, name_sv;
+  split_path(norm_path, &parent_sv, &name_sv);
+  if (name_sv.empty()) return false;
+  const std::string parent(parent_sv);
+  const std::string name(name_sv);
+
+  {
+    std::lock_guard<std::mutex> lk(shared_->ra_mu);
+    if (!from_hint) {
+      if (parent == shared_->sf_last_dir) {
+        if (name != shared_->sf_last_name) {
+          if (name > shared_->sf_last_name) {
+            if (shared_->sf_streak < 1000) shared_->sf_streak++;
+          } else {
+            shared_->sf_streak = 1;
+            shared_->sf_next_trigger_name.clear();
+          }
+          shared_->sf_last_name = name;
+        }
+      } else {
+        shared_->sf_last_dir = parent;
+        shared_->sf_last_name = name;
+        shared_->sf_streak = 1;
+        shared_->sf_next_trigger_name.clear();
+      }
+      if (shared_->sf_streak < 2) return false;
+      if (!shared_->sf_next_trigger_name.empty() &&
+          name < shared_->sf_next_trigger_name) {
+        return false;
+      }
+    } else {
+      if (parent != shared_->sf_last_dir || shared_->sf_streak < 2) {
+        return false;
+      }
+      if (name > shared_->sf_last_name) {
+        shared_->sf_last_name = name;
+      }
+    }
+  }
+
+  const size_t conc = std::clamp<size_t>(
+      shared_->config.small_file_prefetch_concurrency, 1, 16);
+  const int max_active = std::max<int>(4, static_cast<int>(conc) * 2);
+  if (active_readaheads_.load(std::memory_order_acquire) >= max_active) {
+    return false;
+  }
+
+  std::vector<DriveItem> siblings;
+  shared_->id_cache->list_cached_dir_children(parent, &siblings, 4096);
+  if (siblings.size() < 2) return false;
+
+  std::sort(siblings.begin(), siblings.end(),
+            [](const DriveItem &a, const DriveItem &b) {
+              return a.name < b.name;
+            });
+
+  auto it = std::upper_bound(
+      siblings.begin(), siblings.end(), name,
+      [](const std::string &target, const DriveItem &di) {
+        return target < di.name;
+      });
+  if (it == siblings.end()) return false;
+
+  const uint64_t max_sz = shared_->config.small_file_prefetch_max_size;
+  const uint64_t rc_max = shared_->read_cache->max_bytes();
+  const size_t want_count =
+      std::clamp<size_t>(shared_->config.small_file_prefetch_count, 1, 64);
+
+  struct SiblingTask {
+    DriveItem item;
+    std::string rc_key;
+  };
+  auto tasks = std::make_shared<std::vector<SiblingTask>>();
+  tasks->reserve(want_count);
+
+  const std::string prefix = (parent == "/") ? "/" : (parent + "/");
+  for (; it != siblings.end() && tasks->size() < want_count; ++it) {
+    const DriveItem &sib = *it;
+    if (sib.is_dir || sib.size == 0 || sib.size > max_sz ||
+        !sib.export_mime.empty()) {
+      continue;
+    }
+    if (rc_max > 0 && sib.size > rc_max / 4) continue;
+    if (shared_->journal &&
+        shared_->journal->has_active_for_path(prefix + sib.name)) {
+      continue;
+    }
+    std::string s_key = SparseReadCache::make_key(
+        api_->provider(), sib.effective_id(), sib.version);
+    if (shared_->read_cache->find_missing_ranges(s_key, sib.size, 0, sib.size)
+            .empty()) {
+      continue;
+    }
+    bool inserted = false;
+    {
+      std::lock_guard<std::mutex> lk(shared_->ra_mu);
+      inserted = shared_->sf_inflight.insert(s_key).second;
+    }
+    if (!inserted) continue;
+    tasks->push_back(SiblingTask{sib, std::move(s_key)});
+  }
+
+  if (tasks->empty()) return false;
+
+  {
+    std::lock_guard<std::mutex> lk(shared_->ra_mu);
+    if (shared_->sf_last_dir == parent) {
+      shared_->sf_next_trigger_name =
+          (*tasks)[tasks->size() / 2].item.name;
+    }
+  }
+
+  // On Baidu official mode, batch-warm download URLs for the prefetch batch
+  // upfront before workers fan out.
+  if (api_->provider() == Provider::kBaidu &&
+      (shared_->config.download_api.empty() ||
+       shared_->config.download_api == "official")) {
+    std::vector<DriveItem> batch;
+    batch.reserve(tasks->size());
+    for (const auto &t : *tasks) {
+      if (t.item.fs_id > 0 && !api_->has_cached_download_url(t.item)) {
+        batch.push_back(t.item);
+      }
+    }
+    if (!batch.empty()) {
+      api_->prefetch_download_urls(batch);
+    }
+  }
+
+  const uint64_t bs = shared_->read_cache->block_size();
+  const size_t nworkers = std::min(conc, tasks->size());
+  auto next_idx = std::make_shared<std::atomic<size_t>>(0);
+  auto workers_left =
+      std::make_shared<std::atomic<int>>(static_cast<int>(nworkers));
+  auto bytes_committed = std::make_shared<std::atomic<uint64_t>>(0);
+  auto files_committed = std::make_shared<std::atomic<uint64_t>>(0);
+
+  LOG_DEBUG("starting small-file sibling prefetch in ` (after `, files=`, workers=`)",
+            parent, name, tasks->size(), nworkers);
+
+  auto make_worker = [this, bs, tasks, next_idx, workers_left, bytes_committed,
+                      files_committed]() {
+    DEFER({
+      if (workers_left->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        // Erase any unconsumed tasks if stopped early during shutdown.
+        size_t start_rem = next_idx->load(std::memory_order_relaxed);
+        if (start_rem < tasks->size()) {
+          std::lock_guard<std::mutex> lk(shared_->ra_mu);
+          for (size_t i = start_rem; i < tasks->size(); ++i) {
+            shared_->sf_inflight.erase((*tasks)[i].rc_key);
+          }
+        }
+        uint64_t committed = bytes_committed->load(std::memory_order_relaxed);
+        uint64_t nfiles = files_committed->load(std::memory_order_relaxed);
+        if (committed > 0) {
+          DECLARE_METRIC_VALUE(cd_read_cache_small_file_prefetch,
+                               Metric::kInternalMetrics, 0, committed, nfiles);
+        }
+      }
+      active_readaheads_.fetch_sub(1, std::memory_order_release);
+    });
+
+    while (!shutting_down_.load(std::memory_order_acquire) &&
+           !shared_->shutting_down.load(std::memory_order_acquire)) {
+      size_t idx = next_idx->fetch_add(1, std::memory_order_relaxed);
+      if (idx >= tasks->size()) break;
+      const auto &task = (*tasks)[idx];
+      DEFER({
+        std::lock_guard<std::mutex> lk(shared_->ra_mu);
+        shared_->sf_inflight.erase(task.rc_key);
+      });
+
+      const uint64_t last_blk = (task.item.size - 1) / bs;
+      std::vector<uint64_t> claimed;
+      claimed.reserve(static_cast<size_t>(last_blk + 1));
+      for (uint64_t b = 0; b <= last_blk; ++b) {
+        if (shared_->read_cache->try_begin_prefetch(task.rc_key, task.item.size,
+                                                    b)) {
+          claimed.push_back(b);
+        }
+      }
+      if (claimed.empty()) continue;
+      DEFER({
+        for (uint64_t b : claimed) {
+          shared_->read_cache->end_prefetch(task.rc_key, b);
+        }
+      });
+
+      if (claimed.size() != last_blk + 1) {
+        // Partially claimed by another concurrent reader; skip to avoid
+        // redundant range splitting for tiny files.
+        continue;
+      }
+
+      SparseReadCache::DirectWriteHandle dwh;
+      if (shared_->read_cache->begin_direct_write(
+              task.rc_key, task.item.effective_id(), task.item.size, 0,
+              task.item.size, &dwh) != 0) {
+        return;
+      }
+      FdSink fsink(dwh.fd, 0, task.item.size);
+      ssize_t got = api_->download(task.item, 0, task.item.size, &fsink);
+      if (got == static_cast<ssize_t>(task.item.size) &&
+          !shutting_down_.load(std::memory_order_acquire)) {
+        if (shared_->read_cache->commit_direct_write(
+                &dwh, static_cast<uint64_t>(got)) == 0) {
+          bytes_committed->fetch_add(task.item.size, std::memory_order_relaxed);
+          files_committed->fetch_add(1, std::memory_order_relaxed);
+        }
+      } else {
+        shared_->read_cache->abort_direct_write(&dwh);
+        if (got < 0) return;
+      }
+    }
+  };
+
+  if (photon::CURRENT != nullptr) {
+    for (size_t w = 0; w < nworkers; ++w) {
+      active_readaheads_.fetch_add(1, std::memory_order_acq_rel);
+      photon::thread_create11(make_worker);
+    }
+  } else {
+    std::vector<std::thread> ths;
+    ths.reserve(nworkers);
+    for (size_t w = 0; w < nworkers; ++w) {
+      active_readaheads_.fetch_add(1, std::memory_order_acq_rel);
+      ths.emplace_back(make_worker);
+    }
+    for (auto &t : ths) t.join();
+  }
+  return true;
+}
+
+void CloudDriveStore::maybe_trigger_read_ahead(const std::string &norm_path,
+                                               const DriveItem &item,
                                                const std::string &rc_key,
                                                uint64_t req_offset,
                                                uint64_t req_len) {
@@ -1912,6 +2211,8 @@ void CloudDriveStore::maybe_trigger_read_ahead(const DriveItem &item,
   if (maybe_trigger_parallel_download(item, rc_key, req_offset, req_len)) {
     return;
   }
+  maybe_trigger_small_file_prefetch(norm_path, item, req_offset,
+                                    /*from_hint=*/false);
   if (shared_->config.read_cache_read_ahead == 0) {
     return;
   }
@@ -3546,8 +3847,8 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
       ssize_t hit = shared_->read_cache->read_to_iov(
           rc_key, item.size, static_cast<uint64_t>(offset), iov, iovcnt);
       if (hit >= 0) {
-        maybe_trigger_read_ahead(item, rc_key, static_cast<uint64_t>(offset),
-                                 count);
+        maybe_trigger_read_ahead(norm, item, rc_key,
+                                 static_cast<uint64_t>(offset), count);
         if (response_etag) *response_etag = item.version;
         return hit;
       }
@@ -3595,8 +3896,8 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
             rc_key, item.size, static_cast<uint64_t>(offset), iov, iovcnt,
             /*count_hit=*/false);
         if (hit >= 0) {
-          maybe_trigger_read_ahead(item, rc_key, static_cast<uint64_t>(offset),
-                                   count);
+          maybe_trigger_read_ahead(norm, item, rc_key,
+                                   static_cast<uint64_t>(offset), count);
           if (response_etag) *response_etag = item.version;
           return hit;
         }
@@ -3705,7 +4006,7 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
           rc_key, item.size, fd, fd_offset, static_cast<uint64_t>(obj_offset),
           count);
       if (hit >= 0) {
-        maybe_trigger_read_ahead(item, rc_key,
+        maybe_trigger_read_ahead(norm, item, rc_key,
                                  static_cast<uint64_t>(obj_offset), count);
         return hit;
       }
@@ -3753,7 +4054,7 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
             rc_key, item.size, fd, fd_offset, static_cast<uint64_t>(obj_offset),
             count, /*count_hit=*/false);
         if (hit >= 0) {
-          maybe_trigger_read_ahead(item, rc_key,
+          maybe_trigger_read_ahead(norm, item, rc_key,
                                    static_cast<uint64_t>(obj_offset), count);
           return hit;
         }

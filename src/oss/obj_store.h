@@ -552,6 +552,21 @@ class IObjStore {
     return -ENOSYS;
   }
 
+  // O(1) thread-safe check (callable from FUSE worker / io_uring ring threads)
+  // returning true when reading `path` reached the midpoint of an active
+  // small-file sibling prefetch window and should dispatch a fire-and-forget
+  // background hint_small_file_prefetch(path) on a Photon vCPU.
+  virtual bool should_hint_small_file_prefetch(std::string_view path) {
+    (void)path;
+    return false;
+  }
+
+  // Executed on a background Photon vCPU owning this store's HTTP client to
+  // advance the concurrent sibling small-file prefetch window into disk cache.
+  virtual void hint_small_file_prefetch(std::string_view path) {
+    (void)path;
+  }
+
   // Optional thread-safe, zero-network fast paths for cached xattr reads so
   // FUSE worker / io_uring ring threads avoid cross-thread executor hops on
   // cache hits. Returns -EAGAIN when a background/network lookup is required.

@@ -560,6 +560,15 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
 #endif
   (void)want_no_open;
 
+#ifdef FUSE_CAP_NO_OPENDIR_SUPPORT
+  if (fuse_options.no_opendir && fuse_options.readonly &&
+      fuse_cap_supported(conn, FUSE_CAP_NO_OPENDIR_SUPPORT)) {
+    fuse_cap_set(conn, FUSE_CAP_NO_OPENDIR_SUPPORT);
+  } else {
+    fuse_cap_unset(conn, FUSE_CAP_NO_OPENDIR_SUPPORT);
+  }
+#endif
+
 #ifdef FUSE_CAP_PASSTHROUGH
   // Passthrough and writeback_cache (or stateless no_open) are conflicting
   // modes in Linux 6.9+ FUSE.
@@ -673,6 +682,9 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
 #ifdef FUSE_CAP_NO_OPEN_SUPPORT
   caps.no_open = fuse_cap_wanted(conn, FUSE_CAP_NO_OPEN_SUPPORT);
 #endif
+#ifdef FUSE_CAP_NO_OPENDIR_SUPPORT
+  caps.no_opendir = fuse_cap_wanted(conn, FUSE_CAP_NO_OPENDIR_SUPPORT);
+#endif
 #ifdef FUSE_CAP_HANDLE_KILLPRIV_V2
   caps.handle_killpriv = fuse_cap_wanted(conn, FUSE_CAP_HANDLE_KILLPRIV_V2) ||
                          fuse_cap_wanted(conn, FUSE_CAP_HANDLE_KILLPRIV);
@@ -728,14 +740,15 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   }
 
   LOG_INFO(
-      "FUSE init negotiated: proto=`.` max_bg=` cong=` max_ra=` max_write=` splice_read=` splice_write=` passthrough=` passthrough_write=` max_stack=` no_open=` killpriv=` io_uring=` uring_async=` uring_bufpool=` uring_single_issuer=` no_interrupt=` direct_io_mmap=` explicit_inval=` auto_inval=` async_dio=` writeback=` clone_fd=`",
+      "FUSE init negotiated: proto=`.` max_bg=` cong=` max_ra=` max_write=` splice_read=` splice_write=` passthrough=` passthrough_write=` max_stack=` no_open=` no_opendir=` killpriv=` io_uring=` uring_async=` uring_bufpool=` uring_single_issuer=` no_interrupt=` direct_io_mmap=` explicit_inval=` auto_inval=` async_dio=` writeback=` clone_fd=`",
       caps.proto_major, caps.proto_minor, caps.max_background,
       caps.congestion_threshold, caps.max_readahead, caps.max_write,
       caps.splice_read, caps.splice_write, caps.passthrough,
       caps.passthrough_write, caps.max_backing_stack_depth, caps.no_open,
-      caps.handle_killpriv, caps.io_uring, caps.io_uring_async_workers,
-      caps.io_uring_bufpool, caps.io_uring_single_issuer, caps.no_interrupt,
-      caps.direct_io_allow_mmap, caps.explicit_inval_data, caps.auto_inval_data,
+      caps.no_opendir, caps.handle_killpriv, caps.io_uring,
+      caps.io_uring_async_workers, caps.io_uring_bufpool,
+      caps.io_uring_single_issuer, caps.no_interrupt, caps.direct_io_allow_mmap,
+      caps.explicit_inval_data, caps.auto_inval_data,
       caps.async_dio, caps.writeback_cache, caps.clone_fd);
 }
 
@@ -1555,7 +1568,7 @@ static void ossfs2_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
   LOG_DEBUG("READDIR. pid: `, ino: `, size: `, off: `, plus: `", get_pid(req),
             ino, size, off, plus);
   DECLARE_METRIC_LATENCY(readdir, MetricsType::kFsMetrics);
-  void *d = resolve_fuse_dir_fh(fi->fh);
+  void *d = (fi && fi->fh) ? resolve_fuse_dir_fh(fi->fh) : nullptr;
 
   // Reuse per-worker scratch buffer across READDIR/READDIRPLUS calls to avoid
   // repeated heap allocations for 32-64 KiB kernel readdir buffers.
@@ -1599,6 +1612,10 @@ static void ossfs2_releasedir(fuse_req_t req, fuse_ino_t ino,
                               struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("RELEASEDIR. pid: `, ino: `", get_pid(req), ino);
+  if (!fi || fi->fh == 0) {
+    fuse_reply_err(req, 0);
+    return;
+  }
   void *d = take_and_unregister_fuse_dir_fh(fi->fh);
   int r = fuse_ll_fs->releasedir(ino, d);
   fuse_reply_err(req, -r);
@@ -1825,6 +1842,11 @@ void enable_fuse_ll_no_open() {
   fuse_ll_ops.open = nullptr;
   fuse_ll_ops.flush = nullptr;
   fuse_ll_ops.release = nullptr;
+}
+
+void enable_fuse_ll_no_opendir() {
+  fuse_ll_ops.opendir = nullptr;
+  fuse_ll_ops.releasedir = nullptr;
 }
 
 static void do_fuse_loop(fuse_session *se) {

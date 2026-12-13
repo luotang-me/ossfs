@@ -627,8 +627,21 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
   with stateless `OssFs::read(fh == nullptr)` support — verified `9.09×`
   warm 2,500×4 KiB small-file scan `11,470 → 104,226 files/s` (`9.6 µs/file`)
   and `2.35×` uncached `FADV_DONTNEED` 1,000×4 KiB `FUSE_READ`-only scan
-  `5,694 → 13,400 files/s`, with `DMESG_SEGFAULT_DELTA=0` and 3-way
-  `libfuse 3.19 / 3.18 / 3.16` `-Wall -Werror` clean), alongside self-contained HTTP/3 + custom
+  `5,694 → 13,400 files/s`; plus **Small-File Sibling Prefetch**
+  (`small_file_prefetch=true`, `small_file_prefetch_max_size=4MiB`,
+  `small_file_prefetch_count=8`, `small_file_prefetch_concurrency=4`, sliding
+  midpoint `async_perform` hints from `FUSE_PASSTHROUGH`/`try_get_cached_read_fd`/
+  `libossfs2_bypass.so` with isolated single-file non-speculation guard —
+  verified `2.31×` faster 80-file cold 32 KiB scan `2.665 s → 1.156 s` /
+  `30.0 → 69.2 files/s` under 30 ms RTT with `46/80` cold files hitting
+  `FUSE_PASSTHROUGH` on first open and zero duplicate downloads) and opt-in
+  **Read-Only Stateless `FUSE_NO_OPENDIR_SUPPORT`** (`--ro=true --fuse_no_opendir=true`
+  with lock-free `DirInode::stateless_eof_off` fast path, multi-page
+  `readdir`/`readdirplus` pagination and zero `lookup_cnt` leak — verified
+  `7.97×` faster 600-dir scan `12,740 → 101,506 dirs/s` / `78.5 → 9.9 µs/dir`
+  even vs `--kernel_readdir_cache_timeout=60` with `0` `OPENDIR`/`RELEASEDIR`
+  ops and 600-entry multi-page coherence, with `DMESG_SEGFAULT_DELTA=0` and
+  3-way `libfuse 3.19 / 3.18 / 3.16` `-Wall -Werror` clean), alongside self-contained HTTP/3 + custom
   `libfuse3.so.4` (`3.19.0-rc0`) + `libossfs2_bypass.so` `DESTDIR`
   `cmake --install` packaging (verified `ZERO_OPT_LEAK_OK` under empty
   `LD_LIBRARY_PATH`); not yet verified against live OneDrive for Business /
