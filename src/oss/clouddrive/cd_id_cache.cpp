@@ -698,19 +698,40 @@ bool IdPathCache::list_complete_dir_stale(const std::string &dir_path,
 void IdPathCache::list_cached_dir_children(const std::string &dir_path,
                                            std::vector<DriveItem> *out,
                                            size_t max_items) {
+  list_cached_dir_children_after(dir_path, "", out, max_items);
+}
+
+void IdPathCache::list_cached_dir_children_after(const std::string &dir_path,
+                                                 const std::string &after_name,
+                                                 std::vector<DriveItem> *out,
+                                                 size_t max_items) {
   if (!out || max_items == 0) return;
   uint64_t now = now_us();
   std::string prefix = (dir_path == "/") ? "/" : (dir_path + "/");
   std::shared_lock<std::shared_mutex> l(mu_);
-  for (auto it = map_.lower_bound(prefix);
-       it != map_.end() &&
-       it->first.compare(0, prefix.size(), prefix) == 0 &&
-       out->size() < max_items;
-       ++it) {
-    if (it->first.size() == prefix.size()) continue;
-    if (it->first.find('/', prefix.size()) != std::string::npos) continue;
-    if (it->second.is_negative || it->second.expire_at_us <= now) continue;
-    out->push_back(it->second.item);
+  auto it = after_name.empty() ? map_.lower_bound(prefix)
+                               : map_.upper_bound(prefix + after_name);
+  while (it != map_.end() &&
+         it->first.compare(0, prefix.size(), prefix) == 0 &&
+         out->size() < max_items) {
+    if (it->first.size() == prefix.size()) {
+      ++it;
+      continue;
+    }
+    size_t slash = it->first.find('/', prefix.size());
+    if (slash != std::string::npos) {
+      // Jump over all descendants of this subdirectory in O(log N):
+      // every key inside "<dir>/<sub>/" has '/' (0x2F) at index `slash`, so
+      // "<dir>/<sub>0" (0x30) is the first possible key after the subtree.
+      std::string next_key = it->first.substr(0, slash);
+      next_key.push_back('0');
+      it = map_.lower_bound(next_key);
+      continue;
+    }
+    if (!it->second.is_negative && it->second.expire_at_us > now) {
+      out->push_back(it->second.item);
+    }
+    ++it;
   }
 }
 

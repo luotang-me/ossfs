@@ -422,6 +422,9 @@ struct CloudDriveConfig {
   std::string crypt_password;
   std::string crypt_salt;
   std::string crypt_filename_encryption = "standard";
+  // "v2" (default: scrypt KDF + per-file key + 64 KiB chunked AES-256-GCM AEAD,
+  // transparently reads legacy v1 files) or "v1" (legacy AES-256-CTR).
+  std::string crypt_format = "v2";
   uint64_t large_file_read_only = 0;
   std::string ignore_patterns;
   uint64_t disk_space_total_size = 0;

@@ -8762,7 +8762,8 @@ TEST(CloudDriveJournalTest, FreeSpaceWatermarkTerminalPruningAndDebounce) {
     EXPECT_TRUE(j.list_entries().empty());
   }
 
-  // 2. Terminal conflict/failed cap prunes oldest entries beyond limit (3).
+  // 2. Terminal failed cap prunes oldest kFailed entries beyond limit (3 -> 2
+  //    on reload) while preserving kConflict user copies (M9).
   {
     std::string jdir = tmp.path() + "/j_prune";
     UploadJournal j(jdir, Provider::kOneDrive, 0, 3);
@@ -8777,11 +8778,7 @@ TEST(CloudDriveJournalTest, FreeSpaceWatermarkTerminalPruningAndDebounce) {
       ASSERT_EQ(j.begin_upload("/f" + std::to_string(i), "id", "r",
                                "f" + std::to_string(i), "v0", &src, &e),
                 0);
-      if (i % 2 == 0) {
-        j.mark_conflict(e.entry_id, "v1", -ESTALE);
-      } else {
-        j.mark_failed(e.entry_id, -EINVAL);
-      }
+      j.mark_failed(e.entry_id, -EINVAL);
     }
     EXPECT_EQ(j.list_entries().size(), 3u);
     UploadJournal reloaded(jdir, Provider::kOneDrive, 0, 2);
@@ -19690,7 +19687,7 @@ TEST(CloudDriveStoreTest,
   //    CryptCloudDriveApi roundtrip!
   {
     auto crypt = std::make_shared<CloudDriveCrypt>(
-        "super-secret-passphrase", "custom-salt", "standard");
+        "super-secret-passphrase", "custom-salt", "standard", "v1");
     ASSERT_TRUE(crypt->valid());
 
     std::string enc1, enc2, dec;
@@ -19718,6 +19715,7 @@ TEST(CloudDriveStoreTest,
     cfg.crypt_password = "super-secret-passphrase";
     cfg.crypt_salt = "custom-salt";
     cfg.crypt_filename_encryption = "standard";
+    cfg.crypt_format = "v1";
     cfg.enable_http3 = true;
     cfg.vfs_used_is_size = true;
     cfg.fast_fingerprint = true;
@@ -23147,6 +23145,919 @@ TEST(CloudDriveApiTest, Batch3_M14_SmallFilePrefetchAsyncAndWarmNoRescan) {
           << "sibling p_0" << i << " not prefetched";
     }
   }
+}
+
+// ============================================================================
+// Batch 4 Regression Tests:
+//   M8 (fast_fingerprint conflict dedup), M9 (preserve kConflict on prune),
+//   M10 (bounded read-cache free-space eviction), M16 (admin SO_PEERCRED &
+//   cd-export-pdf path/symlink/FIFO hardening), H9/M6 (v2 chunked AES-256-GCM
+//   AEAD + scrypt KDF + v1 read compat), and L1/L2/L4/L5/L6/L7/L8/L9.
+// ============================================================================
+
+TEST(CloudDriveJournalTest,
+     Batch4M8M9L8FastFingerprintConflictDedupPreserveAndDirCheck) {
+  TempDirGuard tmp("cd_b4_m8_m9");
+
+  // L8: symlink dir rejected with -ELOOP; pre-existing 0777 dir tightened to 0700.
+  {
+    std::string real_dir = tmp.path() + "/real_j";
+    ASSERT_EQ(::mkdir(real_dir.c_str(), 0777), 0);
+    ASSERT_EQ(::chmod(real_dir.c_str(), 0777), 0);
+    std::string sym_dir = tmp.path() + "/sym_j";
+    ASSERT_EQ(::symlink(real_dir.c_str(), sym_dir.c_str()), 0);
+    UploadJournal sym_j(sym_dir, Provider::kOneDrive);
+    EXPECT_EQ(sym_j.init(), -ELOOP);
+
+    UploadJournal perm_j(real_dir, Provider::kOneDrive);
+    ASSERT_EQ(perm_j.init(), 0);
+    struct stat st {};
+    ASSERT_EQ(::lstat(real_dir.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 0777, 0700u);
+  }
+
+  // M8: Under fast_fingerprint=true, two distinct edits of the EXACT same size
+  // must NOT be deduplicated as duplicates on conflict; identical edits still
+  // deduplicate cleanly after upgrading to real SHA-256.
+  {
+    std::string jdir = tmp.path() + "/j_m8";
+    UploadJournal journal(jdir, Provider::kGoogleDrive, /*min_free_bytes=*/0,
+                          /*max_failed_entries=*/2, /*fast_fingerprint=*/true);
+    ASSERT_EQ(journal.init(), 0);
+
+    std::string data_a(4096, 'A');
+    std::string data_b(4096, 'B');
+    struct iovec iov_a { data_a.data(), data_a.size() };
+    struct iovec iov_b { data_b.data(), data_b.size() };
+    IovecUploadSource src_a(&iov_a, 1);
+    IovecUploadSource src_b(&iov_b, 1);
+
+    UploadJournalEntry e1, e2, e3;
+    ASSERT_EQ(journal.begin_upload("/doc.txt", "id-1", "root", "doc.txt", "v1",
+                                   &src_a, &e1),
+              0);
+    EXPECT_EQ(e1.content_sha256, "fast:4096");
+    journal.mark_conflict(e1.entry_id, "v2", -EEXIST);
+
+    ASSERT_EQ(journal.begin_upload("/doc.txt", "id-1", "root", "doc.txt", "v1",
+                                   &src_b, &e2),
+              0);
+    EXPECT_EQ(e2.content_sha256, "fast:4096");
+    journal.mark_conflict(e2.entry_id, "v2", -EEXIST);
+
+    auto entries = journal.list_entries();
+    ASSERT_EQ(entries.size(), 2u) << "Distinct same-size conflict was lost!";
+    EXPECT_EQ(entries[0].state, JournalState::kConflict);
+    EXPECT_EQ(entries[1].state, JournalState::kConflict);
+    EXPECT_NE(entries[0].content_sha256, entries[1].content_sha256);
+    EXPECT_EQ(entries[0].content_sha256.rfind("fast:", 0), std::string::npos);
+    EXPECT_EQ(entries[1].content_sha256.rfind("fast:", 0), std::string::npos);
+
+    // A 3rd conflict with identical content to data_a deduplicates cleanly.
+    ASSERT_EQ(journal.begin_upload("/doc.txt", "id-1", "root", "doc.txt", "v1",
+                                   &src_a, &e3),
+              0);
+    journal.mark_conflict(e3.entry_id, "v2", -EEXIST);
+    EXPECT_EQ(journal.list_entries().size(), 2u);
+
+    // M9: Even when max_failed_entries=2 and we add 2 more distinct conflicts
+    // (total 4 conflicts) plus 4 kFailed entries, ALL 4 kConflict entries MUST
+    // be preserved while kFailed is pruned down to 2!
+    std::string data_c(4096, 'C');
+    std::string data_d(4096, 'D');
+    struct iovec iov_c { data_c.data(), data_c.size() };
+    struct iovec iov_d { data_d.data(), data_d.size() };
+    IovecUploadSource src_c(&iov_c, 1);
+    IovecUploadSource src_d(&iov_d, 1);
+    UploadJournalEntry e4, e5;
+    ASSERT_EQ(journal.begin_upload("/doc2.txt", "id-2", "root", "doc2.txt", "v1",
+                                   &src_c, &e4),
+              0);
+    journal.mark_conflict(e4.entry_id, "v2", -EEXIST);
+    ASSERT_EQ(journal.begin_upload("/doc3.txt", "id-3", "root", "doc3.txt", "v1",
+                                   &src_d, &e5),
+              0);
+    journal.mark_conflict(e5.entry_id, "v2", -EEXIST);
+
+    for (int i = 0; i < 4; ++i) {
+      UploadJournalEntry fe;
+      std::string p = "/fail_" + std::to_string(i) + ".bin";
+      ASSERT_EQ(journal.begin_upload(p, "", "root", "f" + std::to_string(i), "",
+                                     &src_a, &fe),
+                0);
+      journal.mark_failed(fe.entry_id, -EIO);
+    }
+
+    size_t conflicts = 0, failed = 0;
+    for (const auto &ent : journal.list_entries()) {
+      if (ent.state == JournalState::kConflict) ++conflicts;
+      if (ent.state == JournalState::kFailed) ++failed;
+    }
+    EXPECT_EQ(conflicts, 4u) << "kConflict user copies must never be pruned!";
+    EXPECT_EQ(failed, 2u);
+  }
+}
+
+TEST(CloudDriveReadCacheTest,
+     Batch4M10L8L9BoundedSpaceEvictionDirHardeningAndParseMetaOverflow) {
+  TempDirGuard tmp("cd_b4_m10_l9");
+
+  // L8: symlink read-cache dir rejected with -ELOOP.
+  {
+    std::string real_d = tmp.path() + "/real_rc";
+    ASSERT_EQ(::mkdir(real_d.c_str(), 0700), 0);
+    std::string sym_d = tmp.path() + "/sym_rc";
+    ASSERT_EQ(::symlink(real_d.c_str(), sym_d.c_str()), 0);
+    SparseReadCache sym_rc(sym_d, 1024 * 1024, 4096, 0);
+    EXPECT_EQ(sym_rc.init(), -ELOOP);
+  }
+
+  // M10: Populate 6 entries with min_free_bytes=0, then reopen with an
+  // unattainable min_free_bytes (external disk pressure exceeding cache size).
+  // Both write_aligned_blocks and begin_direct_write must return -ENOSPC
+  // WITHOUT evicting any of the 6 cached entries!
+  std::string rc_dir = tmp.path() + "/rc_m10";
+  {
+    SparseReadCache rc(rc_dir, 4ULL * 1024 * 1024, 4096, /*min_free=*/0);
+    ASSERT_EQ(rc.init(), 0);
+    std::string blk(4096, 'X');
+    for (int i = 0; i < 6; ++i) {
+      std::string k = SparseReadCache::make_key(
+          Provider::kGoogleDrive, "id-" + std::to_string(i), "v1");
+      ASSERT_EQ(rc.write_aligned_blocks(k, "id-" + std::to_string(i), 4096, 0,
+                                        blk.data(), blk.size()),
+                0);
+    }
+    rc.flush_dirty_meta();
+    ASSERT_EQ(rc.entry_count(), 6u);
+  }
+  {
+    // min_free_bytes = 1 PiB (>> any real host free space and >> cache size).
+    const uint64_t kHugeWatermark = 1ULL << 50;
+    SparseReadCache rc(rc_dir, 4ULL * 1024 * 1024, 4096, kHugeWatermark);
+    ASSERT_EQ(rc.init(), 0);
+    ASSERT_EQ(rc.entry_count(), 6u);
+
+    std::string blk(4096, 'Y');
+    std::string k_new = SparseReadCache::make_key(Provider::kGoogleDrive,
+                                                  "id-new", "v1");
+    EXPECT_EQ(rc.write_aligned_blocks(k_new, "id-new", 4096, 0, blk.data(),
+                                      blk.size()),
+              -ENOSPC);
+    SparseReadCache::DirectWriteHandle dwh;
+    EXPECT_EQ(rc.begin_direct_write(k_new, "id-new", 4096, 0, 4096, &dwh),
+              -ENOSPC);
+    EXPECT_EQ(rc.entry_count(), 6u)
+        << "External disk pressure must not wipe existing read cache entries!";
+  }
+
+  // L9: Malformed .meta file with id_len = 0xFFFFFFFD (would wrap id_len + 4
+  // in 32-bit unsigned arithmetic!) with a valid CRC32 must be rejected cleanly.
+  {
+    std::string bad_dir = tmp.path() + "/rc_l9";
+    ASSERT_EQ(::mkdir(bad_dir.c_str(), 0700), 0);
+    std::string body;
+    body.append("CDRC", 4);
+    auto put32 = [&](uint32_t v) {
+      char b[4] = {static_cast<char>(v & 0xff),
+                   static_cast<char>((v >> 8) & 0xff),
+                   static_cast<char>((v >> 16) & 0xff),
+                   static_cast<char>((v >> 24) & 0xff)};
+      body.append(b, 4);
+    };
+    auto put64 = [&](uint64_t v) {
+      for (int i = 0; i < 8; ++i) {
+        body.push_back(static_cast<char>((v >> (i * 8)) & 0xff));
+      }
+    };
+    put32(1);      // kMetaVersion
+    put64(4096);   // file_size
+    put64(4096);   // block_size
+    put64(100);    // last_access_sec
+    put64(4096);   // present_bytes
+    put32(0xFFFFFFFDu);  // malicious id_len (wraps id_len + 4 to 1!)
+    body.append("AB", 2);
+    uint32_t crc = static_cast<uint32_t>(
+        ::crc32(0L, reinterpret_cast<const Bytef *>(body.data()),
+                static_cast<uInt>(body.size())));
+    put32(crc);
+
+    std::string mp = bad_dir + "/evilkey.meta";
+    int fd = ::open(mp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::write(fd, body.data(), body.size()),
+              static_cast<ssize_t>(body.size()));
+    ::close(fd);
+
+    SparseReadCache rc(bad_dir, 4ULL * 1024 * 1024, 4096, 0);
+    ASSERT_EQ(rc.init(), 0);
+    EXPECT_EQ(rc.entry_count(), 0u);
+    EXPECT_NE(::access(mp.c_str(), F_OK), 0);
+  }
+}
+
+TEST(CloudDriveAdminTest, Batch4M16L6ExportPdfHardeningAndBusyServerReject) {
+  TempDirGuard tmp("cd_b4_m16_l6");
+
+  // L6: Admin server with 8 busy clients rejects the 9th immediately with
+  // ERROR busy without stalling accept or stop().
+  {
+    std::string sock_path = tmp.path() + "/admin.sock";
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    std::atomic<int> in_handler{0};
+    bool release_handlers = false;
+
+    CloudDriveAdminServer srv(sock_path, [&](std::string_view cmd) {
+      if (cmd == "hold") {
+        in_handler.fetch_add(1, std::memory_order_acq_rel);
+        std::unique_lock<std::mutex> lk(gate_mu);
+        gate_cv.wait_for(lk, std::chrono::seconds(5),
+                         [&]() { return release_handlers; });
+        return std::string("OK held\n");
+      }
+      return std::string("OK fast\n");
+    });
+    ASSERT_EQ(srv.start(), 0);
+
+    std::vector<std::thread> holders;
+    for (int i = 0; i < 8; ++i) {
+      holders.emplace_back([&]() {
+        std::string resp;
+        int rc = send_admin_command(sock_path, "hold", &resp, 5000);
+        EXPECT_EQ(rc, 0);
+      });
+    }
+    for (int w = 0; w < 200 && in_handler.load(std::memory_order_acquire) < 8;
+         ++w) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(in_handler.load(std::memory_order_acquire), 8);
+
+    // 9th client must get fast busy rejection (< 500ms), NOT stall on accept.
+    auto t0 = std::chrono::steady_clock::now();
+    std::string busy_resp;
+    int r9 = send_admin_command(sock_path, "ping", &busy_resp, 2000);
+    auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count();
+    EXPECT_EQ(r9, 0);
+    EXPECT_NE(busy_resp.find("ERROR busy"), std::string::npos) << busy_resp;
+    EXPECT_LT(dt_ms, 500);
+
+    {
+      std::lock_guard<std::mutex> lk(gate_mu);
+      release_handlers = true;
+    }
+    gate_cv.notify_all();
+    for (auto &t : holders) t.join();
+    srv.stop();
+  }
+
+  // M16: cd-export-pdf rejects relative paths, "..", system dirs, symlinks,
+  // and FIFOs, while exporting valid regular files with mode 0600 over the
+  // SO_PEERCRED-verified admin socket.
+  {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kOneDrive;
+    cfg.client_id = "cid";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "tok";
+    cfg.access_token_expiry = static_cast<int64_t>(::time(nullptr)) + 3600;
+    cfg.api_base_url = "https://graph.mock.local/v1.0";
+    cfg.admin_socket_path = tmp.path() + "/export.sock";
+    cfg.read_cache = false;
+    cfg.journal_dir = tmp.path() + "/j";
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    auto shared = make_cloud_drive_shared(cfg);
+    {
+      std::lock_guard<std::mutex> lk(shared->admin_rpc_mu);
+      shared->admin_store_factory = [&]() -> std::unique_ptr<CloudDriveStore> {
+        auto tr = std::make_unique<FakeHttpTransport>(
+            [](const FakeHttpTransport::RecordedRequest &req,
+               HttpResponse &resp) -> int {
+              resp.status = 200;
+              if (req.url.find("/me/drive") != std::string::npos &&
+                  req.url.find("/root") == std::string::npos) {
+                resp.body = R"({"id":"drv-1","driveType":"personal"})";
+                return 0;
+              }
+              if (req.url.find("/drives/drv-1/root") != std::string::npos &&
+                  req.url.find("report.docx") == std::string::npos) {
+                resp.body = R"({"id":"root","name":"root","folder":{}})";
+                return 0;
+              }
+              if (req.url.find("format=pdf") != std::string::npos) {
+                resp.status = 302;
+                resp.headers.push_back({"Location", "https://cdn.mock/doc.pdf"});
+                return 0;
+              }
+              if (req.url == "https://cdn.mock/doc.pdf") {
+                resp.body = "%PDF-1.7 TESTDOC";
+                return 0;
+              }
+              if (req.url.find("report.docx") != std::string::npos ||
+                  req.url.find("/items/root/children") != std::string::npos) {
+                if (req.url.find("/children") != std::string::npos) {
+                  resp.body =
+                      R"({"value":[{"id":"doc1","name":"report.docx","size":100,"eTag":"e1","file":{}}]})";
+                } else {
+                  resp.body =
+                      R"({"id":"doc1","name":"report.docx","size":100,"eTag":"e1","file":{}})";
+                }
+                return 0;
+              }
+              resp.status = 404;
+              return 0;
+            });
+        auto api = new_onedrive_api(cfg, shared->tokens, std::move(tr),
+                                    shared->download_urls,
+                                    shared->provider_shared);
+        return std::make_unique<CloudDriveStore>(shared, std::move(api),
+                                                 ObjStoreOptions{});
+      };
+    }
+
+    auto run_cmd = [&](const std::string &cmd) -> std::string {
+      std::string resp;
+      EXPECT_EQ(send_admin_command(cfg.admin_socket_path, cmd, &resp), 0);
+      return resp;
+    };
+
+    // Unsafe paths rejected.
+    EXPECT_NE(run_cmd("cd-export-pdf /report.docx relative.pdf").find("ERROR"),
+              std::string::npos);
+    EXPECT_NE(
+        run_cmd("cd-export-pdf /report.docx /tmp/../etc/evil.pdf").find("ERROR"),
+        std::string::npos);
+    EXPECT_NE(run_cmd("cd-export-pdf /report.docx /etc/ossfs2_test_no.pdf")
+                  .find("ERROR"),
+              std::string::npos);
+
+    // Symlink target rejected (ELOOP) without modifying target.
+    std::string real_victim = tmp.path() + "/victim.txt";
+    {
+      std::ofstream ofs(real_victim);
+      ofs << "DO_NOT_OVERWRITE";
+    }
+    std::string sym_out = tmp.path() + "/out_sym.pdf";
+    ASSERT_EQ(::symlink(real_victim.c_str(), sym_out.c_str()), 0);
+    std::string sym_resp =
+        run_cmd("cd-export-pdf /report.docx \"" + sym_out + "\"");
+    EXPECT_NE(sym_resp.find("ERROR"), std::string::npos) << sym_resp;
+    {
+      std::ifstream ifs(real_victim);
+      std::string content;
+      std::getline(ifs, content);
+      EXPECT_EQ(content, "DO_NOT_OVERWRITE");
+    }
+
+    // Pre-existing FIFO target rejected immediately without blocking.
+    std::string fifo_out = tmp.path() + "/out.fifo";
+    ASSERT_EQ(::mkfifo(fifo_out.c_str(), 0600), 0);
+    std::string fifo_resp =
+        run_cmd("cd-export-pdf /report.docx \"" + fifo_out + "\"");
+    EXPECT_NE(fifo_resp.find("ERROR"), std::string::npos) << fifo_resp;
+
+    // Valid regular file path succeeds with 0600 permissions.
+    std::string good_out = tmp.path() + "/good.pdf";
+    std::string ok_resp =
+        run_cmd("cd-export-pdf /report.docx \"" + good_out + "\"");
+    EXPECT_EQ(ok_resp.rfind("OK exported 16 bytes", 0), 0u) << ok_resp;
+    struct stat gst {};
+    ASSERT_EQ(::lstat(good_out.c_str(), &gst), 0);
+    EXPECT_EQ(gst.st_mode & 0777, 0600u);
+  }
+}
+
+TEST(CloudDriveCryptTest,
+     Batch4H9M6L7CryptV2AeadTamperDetectionKdfLegacyCompatAndBypassBlock) {
+  // M6: Config validation & v2 default vs v1 scrypt/PBKDF2 key separation.
+  {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.crypt_password = "pass";
+    cfg.crypt_format = "v3";
+    std::string err;
+    EXPECT_EQ(cfg.finalize(&err), -EINVAL);
+    cfg.crypt_format = "v1";
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+    std::string js = cfg.to_json();
+    EXPECT_NE(js.find("\"crypt_format\": \"v1\""), std::string::npos);
+    CloudDriveConfig cfg2;
+    ASSERT_EQ(parse_cloud_drive_config(js, &cfg2, &err), 0) << err;
+    EXPECT_EQ(cfg2.crypt_format, "v1");
+  }
+
+  auto crypt_v2 = std::make_shared<CloudDriveCrypt>(
+      "v2-strong-passphrase", "unique-mount-salt", "standard", "v2");
+  auto crypt_v1 = std::make_shared<CloudDriveCrypt>(
+      "v2-strong-passphrase", "unique-mount-salt", "standard", "v1");
+  ASSERT_TRUE(crypt_v2->valid());
+  ASSERT_TRUE(crypt_v1->valid());
+  EXPECT_EQ(crypt_v2->format_version(), 2);
+  EXPECT_EQ(crypt_v1->format_version(), 1);
+
+  std::string enc_v2, enc_v1, dec;
+  int dec_ver = 0;
+  ASSERT_TRUE(crypt_v2->encrypt_filename("secret.bin", &enc_v2));
+  ASSERT_TRUE(crypt_v1->encrypt_filename("secret.bin", &enc_v1));
+  EXPECT_EQ(enc_v2.rfind("en2.", 0), 0u);
+  EXPECT_EQ(enc_v1.rfind("enc.", 0), 0u);
+  // Different KDF keys produce different ciphertexts beyond just the prefix.
+  EXPECT_NE(enc_v2.substr(4), enc_v1.substr(4));
+  // v2 instance transparently decrypts BOTH v2 ("en2.") and legacy v1 ("enc.").
+  ASSERT_TRUE(crypt_v2->decrypt_filename(enc_v2, &dec, &dec_ver));
+  EXPECT_EQ(dec, "secret.bin");
+  EXPECT_EQ(dec_ver, 2);
+  ASSERT_TRUE(crypt_v2->decrypt_filename(enc_v1, &dec, &dec_ver));
+  EXPECT_EQ(dec, "secret.bin");
+  EXPECT_EQ(dec_ver, 1);
+
+  // In-memory mock provider tracking stored remote blobs so we can tamper with
+  // ciphertext, tags, chunk ordering, truncation, and inject legacy v1 blobs.
+  struct RemoteBlob {
+    std::string id;
+    std::string name;
+    std::string bytes;
+    std::string version;
+  };
+  std::unordered_map<std::string, RemoteBlob> blobs;
+  int inner_bypass_calls = 0;
+
+  class InMemApi : public ICloudDriveApi {
+   public:
+    InMemApi(std::unordered_map<std::string, RemoteBlob> *b, int *bypass_cnt)
+        : blobs_(b), bypass_cnt_(bypass_cnt) {}
+    Provider provider() const override { return Provider::kBaidu; }
+    int get_root(DriveItem *out) override {
+      out->id = "root";
+      out->name = "root";
+      out->is_dir = true;
+      return 0;
+    }
+    int get_item(const std::string &id, DriveItem *out) override {
+      auto it = blobs_->find(id);
+      if (it == blobs_->end()) return -ENOENT;
+      out->id = it->second.id;
+      out->name = it->second.name;
+      out->size = it->second.bytes.size();
+      out->version = it->second.version;
+      return 0;
+    }
+    int find_children(const std::string &, std::string_view name,
+                      std::vector<DriveItem> *out) override {
+      out->clear();
+      for (const auto &[id, b] : *blobs_) {
+        if (b.name == name) {
+          DriveItem di;
+          di.id = b.id;
+          di.name = b.name;
+          di.size = b.bytes.size();
+          di.version = b.version;
+          out->push_back(std::move(di));
+        }
+      }
+      return 0;
+    }
+    int list_children(const std::string &, std::vector<DriveItem> *out,
+                      std::string *page_token, int = 0) override {
+      if (page_token) page_token->clear();
+      for (const auto &[id, b] : *blobs_) {
+        DriveItem di;
+        di.id = b.id;
+        di.name = b.name;
+        di.size = b.bytes.size();
+        di.version = b.version;
+        out->push_back(std::move(di));
+      }
+      return 0;
+    }
+    ssize_t download(const DriveItem &item, uint64_t offset, uint64_t size,
+                     ResponseSink *sink) override {
+      auto it = blobs_->find(item.id);
+      if (it == blobs_->end()) return -ENOENT;
+      const std::string &data = it->second.bytes;
+      if (offset >= data.size()) return 0;
+      size_t n = static_cast<size_t>(
+          std::min<uint64_t>(size, data.size() - offset));
+      // Deliver in small 4096-byte fragments to stress streaming chunk reassembly.
+      size_t done = 0;
+      while (done < n) {
+        size_t step = std::min<size_t>(4096, n - done);
+        ssize_t w = sink->write(data.data() + offset + done, step);
+        if (w < 0) return w;
+        done += step;
+      }
+      return static_cast<ssize_t>(done);
+    }
+    int create_folder(const std::string &, std::string_view,
+                      DriveItem *) override {
+      return -ENOTSUP;
+    }
+    int upload_new(const std::string &, std::string_view name,
+                   UploadSource *src, DriveItem *out,
+                   UploadSessionState * = nullptr) override {
+      std::string id = "b-" + std::to_string(blobs_->size() + 1);
+      std::string buf(src->size(), '\0');
+      size_t off = 0;
+      while (off < buf.size()) {
+        size_t step = std::min<size_t>(16384, buf.size() - off);
+        ssize_t r = src->pread(buf.data() + off, step, off);
+        if (r <= 0) return r < 0 ? static_cast<int>(r) : -EIO;
+        off += static_cast<size_t>(r);
+      }
+      (*blobs_)[id] = RemoteBlob{id, std::string(name), buf, "v1"};
+      if (out) {
+        out->id = id;
+        out->name = std::string(name);
+        out->size = buf.size();
+        out->version = "v1";
+      }
+      return 0;
+    }
+    int upload_replace(const DriveItem &, UploadSource *, DriveItem *,
+                       UploadSessionState * = nullptr,
+                       const std::string * = nullptr) override {
+      return -ENOTSUP;
+    }
+    int move(const DriveItem &, const std::string &, std::string_view,
+             DriveItem *) override {
+      return -ENOTSUP;
+    }
+    int remove(const DriveItem &) override { return 0; }
+    int get_quota(DriveQuota *) override { return -ENOTSUP; }
+    int rapid_upload(const std::string &, std::string_view, const std::string &,
+                     const std::string &, uint64_t, DriveItem *) override {
+      ++(*bypass_cnt_);
+      return 0;
+    }
+    int transfer_share(const std::string &, const std::string &,
+                       const std::string &, const std::vector<uint64_t> &,
+                       const std::string &) override {
+      ++(*bypass_cnt_);
+      return 0;
+    }
+    int cloud_dl_action(const std::string &, const std::string &,
+                        const std::string &, std::string *) override {
+      ++(*bypass_cnt_);
+      return 0;
+    }
+
+   private:
+    std::unordered_map<std::string, RemoteBlob> *blobs_;
+    int *bypass_cnt_;
+  };
+
+  auto api_v2 = new_crypt_cloud_drive_api(
+      std::make_unique<InMemApi>(&blobs, &inner_bypass_calls), crypt_v2);
+
+  // L7: rapid_upload, transfer_share, cloud_dl_action must return -ENOTSUP and
+  // NEVER reach inner provider API!
+  {
+    DriveItem dummy;
+    std::string res;
+    EXPECT_EQ(api_v2->rapid_upload("root", "a.bin", "md5", "smd5", 10, &dummy),
+              -ENOTSUP);
+    EXPECT_EQ(api_v2->transfer_share("sid", "uk", "r", {1}, "/"), -ENOTSUP);
+    EXPECT_EQ(api_v2->cloud_dl_action("add_task", "http://x", "/", &res),
+              -ENOTSUP);
+    EXPECT_EQ(inner_bypass_calls, 0);
+  }
+
+  // Upload a 150 KiB multi-chunk plaintext (2 full 64 KiB chunks + 22 KiB tail).
+  const size_t kPlainLen = 150 * 1024;
+  std::string plain(kPlainLen, '\0');
+  for (size_t i = 0; i < kPlainLen; ++i) {
+    plain[i] = static_cast<char>((i * 131 + 17) & 0xFF);
+  }
+  struct iovec piov { plain.data(), plain.size() };
+  IovecUploadSource psrc(&piov, 1);
+
+  DriveItem v2_item;
+  ASSERT_EQ(api_v2->upload_new("root", "multi.bin", &psrc, &v2_item), 0);
+  EXPECT_EQ(v2_item.size, kPlainLen);
+  const auto &raw_v2 = blobs.at(v2_item.id);
+  EXPECT_EQ(raw_v2.name.rfind("en2.", 0), 0u);
+  EXPECT_EQ(raw_v2.bytes.compare(0, 8, "OSSCDEN2"), 0);
+  EXPECT_EQ(raw_v2.bytes.size(), CloudDriveCrypt::encrypted_size_v2(kPlainLen));
+  EXPECT_EQ(raw_v2.bytes.size(), 24u + kPlainLen + 3u * 16u);
+
+  class VecSink : public ResponseSink {
+   public:
+    void reset() override { out.clear(); }
+    ssize_t write(const void *buf, size_t n) override {
+      out.append(static_cast<const char *>(buf), n);
+      return static_cast<ssize_t>(n);
+    }
+    std::string out;
+  };
+
+  // Full download + unaligned random-access reads spanning chunk boundaries.
+  {
+    VecSink s;
+    ASSERT_EQ(api_v2->download(v2_item, 0, kPlainLen, &s),
+              static_cast<ssize_t>(kPlainLen));
+    EXPECT_EQ(s.out, plain);
+  }
+  for (auto [off, len] : std::vector<std::pair<uint64_t, uint64_t>>{
+           {4099, 100}, {65000, 2000}, {131000, 1000}, {kPlainLen - 77, 77}}) {
+    VecSink s;
+    ASSERT_EQ(api_v2->download(v2_item, off, len, &s),
+              static_cast<ssize_t>(len));
+    EXPECT_EQ(s.out, plain.substr(off, len));
+  }
+
+  // Tamper checks (bump version each time to bypass cached header).
+  const std::string pristine = blobs[v2_item.id].bytes;
+  auto expect_tamper_eio = [&](const std::string &corrupted,
+                               const std::string &ver,
+                               uint64_t off, uint64_t len) {
+    blobs[v2_item.id].bytes = corrupted;
+    blobs[v2_item.id].version = ver;
+    DriveItem cur;
+    ASSERT_EQ(api_v2->get_item(v2_item.id, &cur), 0);
+    VecSink s;
+    ssize_t r = api_v2->download(cur, off, len, &s);
+    EXPECT_EQ(r, -EIO) << "Tamper (" << ver << ") was NOT rejected with -EIO!";
+  };
+
+  // 1) 1-bit ciphertext flip inside chunk 1.
+  {
+    std::string bad = pristine;
+    bad[24 + CloudDriveCrypt::kV2ChunkCipherSize + 123] ^= 0x01;
+    expect_tamper_eio(bad, "tamper-ct", 0, kPlainLen);
+  }
+  // 2) 1-bit GCM tag flip at end of chunk 0.
+  {
+    std::string bad = pristine;
+    bad[24 + CloudDriveCrypt::kV2ChunkPlainSize + 10] ^= 0x80;
+    expect_tamper_eio(bad, "tamper-tag", 0, 4096);
+  }
+  // 3) Swap chunk 0 and chunk 1 (both valid 64 KiB chunks with valid tags,
+  //    wrong chunk_idx in IV + AAD!).
+  {
+    std::string bad = pristine;
+    std::string c0 = bad.substr(24, CloudDriveCrypt::kV2ChunkCipherSize);
+    std::string c1 = bad.substr(24 + CloudDriveCrypt::kV2ChunkCipherSize,
+                                CloudDriveCrypt::kV2ChunkCipherSize);
+    bad.replace(24, CloudDriveCrypt::kV2ChunkCipherSize, c1);
+    bad.replace(24 + CloudDriveCrypt::kV2ChunkCipherSize,
+                CloudDriveCrypt::kV2ChunkCipherSize, c0);
+    expect_tamper_eio(bad, "tamper-swap", 0, 4096);
+  }
+  // 4) Whole-chunk truncation: drop chunk 2 so remote blob is exact 2 chunks
+  //    (chunk 1 has is_final=0 in AAD, expected is_final=1 -> MUST fail!).
+  {
+    std::string bad =
+        pristine.substr(0, 24 + 2 * CloudDriveCrypt::kV2ChunkCipherSize);
+    expect_tamper_eio(bad, "tamper-trunc-chunk", 0, 128 * 1024);
+  }
+  // 5) Mid-chunk tail truncation (drop 10 bytes from tail).
+  {
+    std::string bad = pristine.substr(0, pristine.size() - 10);
+    expect_tamper_eio(bad, "tamper-trunc-tail", 0, kPlainLen);
+  }
+  // 6) Tiny corrupt truncation (24B header + 6B garbage < 16B tag).
+  {
+    std::string bad = pristine.substr(0, 30);
+    expect_tamper_eio(bad, "tamper-trunc-tiny", 0, 30);
+  }
+
+  // Backward compatibility: upload a legacy v1 file via crypt_v1, then find &
+  // decrypt it seamlessly through crypt_v2!
+  auto api_v1 = new_crypt_cloud_drive_api(
+      std::make_unique<InMemApi>(&blobs, &inner_bypass_calls), crypt_v1);
+  std::string leg_plain = "Legacy v1 payload surviving upgrade to v2 AEAD!";
+  struct iovec liov { leg_plain.data(), leg_plain.size() };
+  IovecUploadSource lsrc(&liov, 1);
+  DriveItem v1_up;
+  ASSERT_EQ(api_v1->upload_new("root", "legacy.txt", &lsrc, &v1_up), 0);
+  EXPECT_EQ(blobs.at(v1_up.id).name.rfind("enc.", 0), 0u);
+  EXPECT_EQ(blobs.at(v1_up.id).bytes.compare(0, 8, "OSSCDENC"), 0);
+
+  std::vector<DriveItem> found;
+  ASSERT_EQ(api_v2->find_children("root", "legacy.txt", &found), 0);
+  ASSERT_EQ(found.size(), 1u);
+  EXPECT_EQ(found[0].name, "legacy.txt");
+  EXPECT_EQ(found[0].size, leg_plain.size());
+  {
+    VecSink s;
+    ASSERT_EQ(api_v2->download(found[0], 0, leg_plain.size(), &s),
+              static_cast<ssize_t>(leg_plain.size()));
+    EXPECT_EQ(s.out, leg_plain);
+  }
+  {
+    VecSink s;
+    ASSERT_EQ(api_v2->download(found[0], 7, 10, &s), 10);
+    EXPECT_EQ(s.out, leg_plain.substr(7, 10));
+  }
+}
+
+TEST(CloudDriveApiTest,
+     Batch4L1L2L4L5L8L9LowItemsHardening) {
+  TempDirGuard tmp("cd_b4_low");
+
+  // L5: parse_oauth_callback_input rejects raw code when expected_state is set,
+  // and prioritizes state mismatch over error=.
+  {
+    std::string code, err;
+    EXPECT_EQ(parse_oauth_callback_input("bare-code-no-state", "st-123", &code,
+                                         &err),
+              -EACCES);
+    EXPECT_NE(err.find("state"), std::string::npos);
+
+    EXPECT_EQ(parse_oauth_callback_input("/?error=access_denied&state=wrong",
+                                         "st-123", &code, &err),
+              -EACCES);
+    EXPECT_NE(err.find("state mismatch"), std::string::npos) << err;
+  }
+
+  // L8: write_secret_file_atomic refuses symlink targets (-ELOOP) and writes
+  // regular secret files with 0600 mode.
+  {
+    std::string victim = tmp.path() + "/secret_victim";
+    {
+      std::ofstream ofs(victim);
+      ofs << "KEEP_ME";
+    }
+    std::string sym = tmp.path() + "/secret_sym";
+    ASSERT_EQ(::symlink(victim.c_str(), sym.c_str()), 0);
+    std::string err;
+    EXPECT_EQ(write_secret_file_atomic(sym, "NEW_SECRET", &err), -ELOOP);
+    {
+      std::ifstream ifs(victim);
+      std::string s;
+      std::getline(ifs, s);
+      EXPECT_EQ(s, "KEEP_ME");
+    }
+
+    std::string good = tmp.path() + "/secret_good";
+    ASSERT_EQ(write_secret_file_atomic(good, "TOP_SECRET", &err), 0) << err;
+    struct stat st {};
+    ASSERT_EQ(::lstat(good.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 0777, 0600u);
+  }
+
+  // L9: IdPathCache::list_cached_dir_children_after seeks past >4096 entries
+  // and jumps over large nested subdirectories in O(log N).
+  {
+    IdPathCache cache(60ULL * 1000 * 1000, 60ULL * 1000 * 1000, 10000);
+    for (int i = 0; i < 4500; ++i) {
+      char nb[32];
+      snprintf(nb, sizeof(nb), "f_%04d.txt", i);
+      DriveItem di;
+      di.id = "id-" + std::to_string(i);
+      di.name = nb;
+      di.size = 128;
+      cache.put(std::string("/big/") + std::string(nb), di);
+    }
+    // Insert a subdirectory right after f_4200 with 200 grandchildren.
+    DriveItem sub;
+    sub.id = "sub-id";
+    sub.name = "f_4200_sub";
+    sub.is_dir = true;
+    cache.put("/big/f_4200_sub", sub);
+    for (int j = 0; j < 200; ++j) {
+      DriveItem gc;
+      gc.id = "gc-" + std::to_string(j);
+      gc.name = "child_" + std::to_string(j);
+      gc.size = 64;
+      cache.put("/big/f_4200_sub/" + gc.name, gc);
+    }
+
+    std::vector<DriveItem> out;
+    cache.list_cached_dir_children_after("/big", "f_4200.txt", &out, 10);
+    ASSERT_EQ(out.size(), 10u);
+    EXPECT_EQ(out[0].name, "f_4200_sub");
+    EXPECT_EQ(out[1].name, "f_4201.txt");
+    EXPECT_EQ(out[9].name, "f_4209.txt");
+  }
+
+  // L1 (size-class IoBufferPool reuse across different sizes in same 128 KiB
+  // bucket) + L2 (OneDrive QuickXorUploadSource disables raw_fd sendfile on
+  // plain HTTP >= 256 KiB FdUploadSource) + L4 (CurlHttpTransport atomic stats
+  // & non-owner-thread shutdown without hang/leak).
+  INIT_PHOTON();
+  MockCloudHttpServer od_srv(Provider::kOneDrive);
+  uint16_t port = od_srv.start();
+  ASSERT_GT(port, 0);
+
+  // L1: Two different odd sizes in the 128 KiB class (100 KiB then 120 KiB)
+  // reuse the same pooled 128 KiB slab via PhotonHttpTransport!
+  {
+    class SinkCounter : public ResponseSink {
+     public:
+      void reset() override { nbytes = 0; }
+      ssize_t write(const void *, size_t n) override {
+        nbytes += n;
+        return static_cast<ssize_t>(n);
+      }
+      size_t nbytes = 0;
+    };
+    PhotonTransportOptions o1;
+    o1.verify_peer = false;
+    o1.io_buffer_size = 100 * 1024;
+    PhotonHttpTransport t1(o1);
+    SinkCounter s1;
+    HttpRequest r1;
+    r1.method = HttpMethod::kGet;
+    r1.url = "http://127.0.0.1:" + std::to_string(port) + "/v1.0/me/drive";
+    r1.sink = &s1;
+    HttpResponse resp1;
+    ASSERT_EQ(t1.send(r1, resp1), 0);
+    EXPECT_GT(s1.nbytes, 0u);
+
+    PhotonTransportOptions o2;
+    o2.verify_peer = false;
+    o2.io_buffer_size = 120 * 1024;  // different exact size, SAME 128 KiB class!
+    PhotonHttpTransport t2(o2);
+    SinkCounter s2;
+    HttpRequest r2 = r1;
+    r2.sink = &s2;
+    HttpResponse resp2;
+    ASSERT_EQ(t2.send(r2, resp2), 0);
+    EXPECT_GE(t2.transport_stats().pool_buf_hits, 1u);
+  }
+
+  // L2: Upload a 300 KiB FdUploadSource (>= 256 KiB zero-copy threshold) to
+  // plain-HTTP OneDrive mock; QuickXorUploadSource::raw_fd()==-1 ensures pread
+  // feeds QuickXorHasher rather than bypassing it via sendfile().
+  {
+    std::string fpath = tmp.path() + "/qxh_300k.bin";
+    const size_t kLen = 300 * 1024;
+    std::string data(kLen, '\0');
+    for (size_t i = 0; i < kLen; ++i) {
+      data[i] = static_cast<char>((i * 29 + 7) & 0xFF);
+    }
+    int fd = ::open(fpath.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::write(fd, data.data(), data.size()),
+              static_cast<ssize_t>(data.size()));
+    FdUploadSource fd_src(fd, 0, data.size());
+
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kOneDrive;
+    cfg.client_id = "cid";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "tok";
+    cfg.access_token_expiry = static_cast<int64_t>(::time(nullptr)) + 3600;
+    cfg.api_base_url = "http://127.0.0.1:" + std::to_string(port) + "/v1.0";
+    cfg.upload_cutoff = 1024 * 1024;  // simple PUT over plain HTTP
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    auto shared = make_cloud_drive_shared(cfg);
+    PhotonTransportOptions topts;
+    topts.verify_peer = false;
+    auto api = new_onedrive_api(cfg, shared->tokens,
+                                std::make_unique<PhotonHttpTransport>(topts),
+                                shared->download_urls, shared->provider_shared);
+    DriveItem out;
+    ASSERT_EQ(api->upload_new("root-id", "qxh_300k.bin", &fd_src, &out), 0);
+    EXPECT_EQ(out.size, kLen);
+    ::close(fd);
+  }
+
+#ifdef OSSFS_HAVE_LIBCURL
+  // L4: Start single-shard Photon CurlHttpTransport on a Photon thread, query
+  // transport_stats() concurrently, then destroy it from a non-owner OS thread!
+  {
+    PhotonTransportOptions copts;
+    copts.verify_peer = false;
+    copts.curl_multi_shards = 1;
+    auto curl_tr = new_curl_http_transport(copts, /*enable_http2=*/true);
+    ASSERT_NE(curl_tr, nullptr);
+
+    HttpRequest req;
+    req.method = HttpMethod::kGet;
+    req.url = "http://127.0.0.1:" + std::to_string(port) + "/v1.0/me/drive";
+    HttpResponse resp;
+    ASSERT_EQ(curl_tr->send(req, resp), 0);
+    EXPECT_EQ(curl_tr->transport_stats().curl_shards, 1u);
+
+    // Move transport ownership to a non-owner OS thread and destroy it while
+    // this Photon vCPU yields cooperatively so the detached Photon pump exits
+    // cleanly with zero leak.
+    std::atomic<bool> destroyed{false};
+    std::thread destroyer([tr = std::move(curl_tr), &destroyed]() mutable {
+      EXPECT_EQ(tr->transport_stats().curl_shards, 1u);
+      tr.reset();
+      destroyed.store(true, std::memory_order_release);
+    });
+    for (int i = 0; i < 200 && !destroyed.load(std::memory_order_acquire);
+         ++i) {
+      photon::thread_usleep(5000);
+    }
+    destroyer.join();
+    EXPECT_TRUE(destroyed.load(std::memory_order_acquire));
+  }
+#endif
 }
 
 }  // namespace

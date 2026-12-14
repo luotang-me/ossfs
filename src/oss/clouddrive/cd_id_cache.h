@@ -129,6 +129,15 @@ class IdPathCache {
                                 std::vector<DriveItem> *out,
                                 size_t max_items = 100);
 
+  // Collects up to max_items live, non-negative cached direct children of
+  // dir_path whose name is strictly greater than after_name, returned in
+  // lexicographical name order without scanning earlier entries or nested
+  // subdirectories.
+  void list_cached_dir_children_after(const std::string &dir_path,
+                                      const std::string &after_name,
+                                      std::vector<DriveItem> *out,
+                                      size_t max_items = 100);
+
   // Collects up to max_items expired (stale) positive direct children of
   // dir_path that are eligible for ID-based revalidation (have HTTP ETag or
   // Baidu fs_id > 0). Used to piggyback sibling stat refreshes into a single

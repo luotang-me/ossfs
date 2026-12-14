@@ -357,6 +357,21 @@ class LoopbackAuthServer {
           "<html><body><h2>Waiting for OAuth callback...</h2></body></html>");
     }
 
+    // Verify CSRF state BEFORE accepting either code= or error= callbacks so
+    // an unsolicited local request (e.g. /?error=access_denied without matching
+    // state) cannot abort the active loopback authorization flow.
+    if (!expected_state_.empty()) {
+      bool has_state = false;
+      std::string got_state = query_param_raw(target, "state", &has_state);
+      if (!has_state || got_state != expected_state_) {
+        return send_html(
+            resp, 400,
+            "<html><body><h1>Invalid OAuth state</h1>"
+            "<p>Ignoring request with missing or mismatched state; still "
+            "waiting for valid OAuth callback.</p></body></html>");
+      }
+    }
+
     std::string code, err;
     int r = parse_oauth_callback_input(target, expected_state_, &code, &err);
     {
@@ -757,11 +772,16 @@ int parse_oauth_callback_input(std::string_view input,
     return -EINVAL;
   }
 
-  // Raw code pasted without URL / query syntax.
+  // Raw code pasted without URL / query syntax. Only allowed when no expected
+  // CSRF state is enforced (e.g. out-of-band manual code flows).
   if (trimmed.find('?') == std::string::npos &&
       trimmed.find("://") == std::string::npos &&
       trimmed.find("code=") == std::string::npos &&
       trimmed.find("error=") == std::string::npos) {
+    if (!expected_state.empty()) {
+      *error = "OAuth state missing (paste full callback URL including state)";
+      return -EACCES;
+    }
     *code = trimmed;
     return 0;
   }
@@ -774,6 +794,14 @@ int parse_oauth_callback_input(std::string_view input,
     normalized = trimmed;
   }
 
+  // Check state mismatch BEFORE processing error= whenever state is present.
+  bool has_state = false;
+  std::string got_state = query_param_raw(normalized, "state", &has_state);
+  if (!expected_state.empty() && has_state && got_state != expected_state) {
+    *error = "OAuth state mismatch (possible CSRF or stale callback)";
+    return -EACCES;
+  }
+
   bool has_err = false;
   std::string err = query_param_raw(normalized, "error", &has_err);
   if (has_err) {
@@ -782,8 +810,6 @@ int parse_oauth_callback_input(std::string_view input,
     return -EACCES;
   }
 
-  bool has_state = false;
-  std::string got_state = query_param_raw(normalized, "state", &has_state);
   if (!expected_state.empty()) {
     if (!has_state || got_state != expected_state) {
       *error = "OAuth state mismatch (possible CSRF or stale callback)";
@@ -1748,13 +1774,42 @@ CloudDriveConfig build_ossfs_config_from_token(
 
 int write_secret_file_atomic(const std::string &path, std::string_view content,
                              std::string *error) {
-  std::string tmp = path + ".tmp." + std::to_string(getpid());
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (fd < 0) {
+  static std::atomic<uint64_t> tmp_seq{0};
+  // Never overwrite an existing symlink or non-regular file with secrets.
+  struct stat dst_st {};
+  if (::lstat(path.c_str(), &dst_st) == 0) {
+    if (S_ISLNK(dst_st.st_mode)) {
+      *error = "refusing to overwrite symlink at " + path;
+      return -ELOOP;
+    }
+    if (!S_ISREG(dst_st.st_mode)) {
+      *error = "refusing to overwrite non-regular file at " + path;
+      return -EINVAL;
+    }
+  } else if (errno != ENOENT) {
     int e = errno;
-    *error = "cannot create " + tmp + ": " + std::string(strerror(e));
+    *error = "cannot stat " + path + ": " + std::string(strerror(e));
     return -e;
   }
+
+  std::string tmp;
+  int fd = -1;
+  int open_errno = 0;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    tmp = path + ".tmp." + std::to_string(::getpid()) + "." +
+          std::to_string(seq);
+    fd = ::open(tmp.c_str(),
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) break;
+    open_errno = errno;
+    if (open_errno != EEXIST) break;
+  }
+  if (fd < 0) {
+    *error = "cannot create " + tmp + ": " + std::string(strerror(open_errno));
+    return -open_errno;
+  }
+
   size_t done = 0;
   bool ok = true;
   while (done < content.size()) {
@@ -1764,11 +1819,11 @@ int write_secret_file_atomic(const std::string &path, std::string_view content,
       ok = false;
       break;
     }
-    done += n;
+    done += static_cast<size_t>(n);
   }
+  ok = ok && (::fchmod(fd, 0600) == 0);
   ok = ok && (::fsync(fd) == 0);
   int save_errno = ok ? 0 : errno;
-  ::fchmod(fd, 0600);
   ::close(fd);
   if (!ok) {
     ::unlink(tmp.c_str());
@@ -1782,7 +1837,15 @@ int write_secret_file_atomic(const std::string &path, std::string_view content,
              std::string(strerror(e));
     return -e;
   }
-  ::chmod(path.c_str(), 0600);
+  // Best-effort fsync parent dir so the rename is durable.
+  size_t slash = path.find_last_of('/');
+  std::string parent_dir =
+      (slash == std::string::npos) ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+  int dfd = ::open(parent_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd >= 0) {
+    ::fsync(dfd);
+    ::close(dfd);
+  }
   return 0;
 }
 
@@ -2045,7 +2108,13 @@ int run_authorize_command(const AuthorizeOptions &opts_in) {
         fprintf(stderr, "ERROR: failed to read code from stdin\n");
         return -EINVAL;
       }
-      r = parse_oauth_callback_input(buf, "", &code, &error);
+      std::string pasted = trim_ws(buf);
+      bool looks_like_url = (pasted.find('?') != std::string::npos ||
+                             pasted.find("://") != std::string::npos ||
+                             pasted.find("code=") != std::string::npos ||
+                             pasted.find("error=") != std::string::npos);
+      r = parse_oauth_callback_input(pasted, looks_like_url ? state : "", &code,
+                                     &error);
       if (r < 0) {
         fprintf(stderr, "ERROR: %s\n", error.c_str());
         return r;
@@ -2109,7 +2178,12 @@ int run_authorize_command(const AuthorizeOptions &opts_in) {
               std::string line = trim_ws(buf);
               if (!line.empty()) {
                 std::string perr;
-                if (parse_oauth_callback_input(line, "", &code, &perr) == 0) {
+                bool looks_like_url = (line.find('?') != std::string::npos ||
+                                       line.find("://") != std::string::npos ||
+                                       line.find("code=") != std::string::npos ||
+                                       line.find("error=") != std::string::npos);
+                if (parse_oauth_callback_input(line, looks_like_url ? state : "",
+                                               &code, &perr) == 0) {
                   got_code = true;
                   break;
                 }

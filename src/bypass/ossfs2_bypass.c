@@ -87,7 +87,7 @@ typedef int (*real_openat_2_fn)(int, const char *, int);
 typedef FILE *(*real_fopen_fn)(const char *, const char *);
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
-static pthread_mutex_t g_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t g_cfg_rwlock = PTHREAD_RWLOCK_INITIALIZER;
 
 static real_open_fn g_real_open = NULL;
 static real_open_fn g_real_open64 = NULL;
@@ -106,7 +106,7 @@ static size_t g_mount_count = 0;
 static char g_cache_dir[PATH_MAX];
 static size_t g_cache_dir_len = 0;
 static bool g_disabled = false;
-static bool g_log_enabled = false;
+static _Atomic bool g_log_enabled = false;
 
 static _Atomic uint64_t g_hits = 0;
 static _Atomic uint64_t g_misses = 0;
@@ -158,7 +158,7 @@ static void parse_config_locked(void) {
   g_cache_dir[0] = '\0';
   g_cache_dir_len = 0;
   g_disabled = false;
-  g_log_enabled = false;
+  atomic_store_explicit(&g_log_enabled, false, memory_order_relaxed);
 
   const char *dis = getenv("OSSFS2_BYPASS_DISABLE");
   if (dis && dis[0] == '1' && dis[1] == '\0') {
@@ -167,7 +167,7 @@ static void parse_config_locked(void) {
   }
   const char *log_env = getenv("OSSFS2_BYPASS_LOG");
   if (log_env && log_env[0] == '1' && log_env[1] == '\0') {
-    g_log_enabled = true;
+    atomic_store_explicit(&g_log_enabled, true, memory_order_relaxed);
   }
 
   const char *cdir = getenv("OSSFS2_BYPASS_CACHE_DIR");
@@ -226,9 +226,9 @@ static void init_symbols_once(void) {
   g_real_fopen64 = (real_fopen_fn)dlsym(RTLD_NEXT, "fopen64");
   if (!g_real_fopen64) g_real_fopen64 = g_real_fopen;
 
-  pthread_mutex_lock(&g_cfg_mu);
+  pthread_rwlock_wrlock(&g_cfg_rwlock);
   parse_config_locked();
-  pthread_mutex_unlock(&g_cfg_mu);
+  pthread_rwlock_unlock(&g_cfg_rwlock);
 }
 
 static inline void ensure_init(void) {
@@ -256,7 +256,7 @@ static bool is_fopen_mode_readonly(const char *mode) {
   return true;
 }
 
-static bool matches_mount_prefix(const char *abs_path) {
+static bool matches_mount_prefix_locked(const char *abs_path) {
   if (!abs_path || abs_path[0] != '/') return false;
   for (size_t i = 0; i < g_mount_count; i++) {
     size_t mlen = g_mount_lens[i];
@@ -265,6 +265,23 @@ static bool matches_mount_prefix(const char *abs_path) {
     }
   }
   return false;
+}
+
+static bool match_mount_and_snapshot_cfg(const char *abs_path,
+                                         char *cache_dir_out,
+                                         size_t *cache_dir_len_out) {
+  pthread_rwlock_rdlock(&g_cfg_rwlock);
+  bool ok = !g_disabled && g_mount_count > 0 &&
+            matches_mount_prefix_locked(abs_path);
+  if (ok) {
+    size_t clen = g_cache_dir_len;
+    if (clen >= PATH_MAX) clen = 0;
+    if (clen > 0) memcpy(cache_dir_out, g_cache_dir, clen + 1);
+    else cache_dir_out[0] = '\0';
+    *cache_dir_len_out = clen;
+  }
+  pthread_rwlock_unlock(&g_cfg_rwlock);
+  return ok;
 }
 
 static bool resolve_path_for_bypass(int dirfd, const char *pathname,
@@ -297,7 +314,8 @@ static bool resolve_path_for_bypass(int dirfd, const char *pathname,
   return normalize_abs_path(combined, out, out_sz);
 }
 
-static bool is_safe_cache_path(const char *path) {
+static bool is_safe_cache_path(const char *path, const char *cache_dir,
+                               size_t cache_dir_len) {
   if (!path || path[0] != '/') return false;
   size_t len = strlen(path);
   /* Require immutable per-instance hard link published by SparseReadCache. */
@@ -309,10 +327,10 @@ static bool is_safe_cache_path(const char *path) {
   /* Reject any unnormalized parent traversal segments. */
   if (strstr(path, "/../") != NULL) return false;
   if (len >= 3 && strcmp(path + len - 3, "/..") == 0) return false;
-  if (g_cache_dir_len > 0) {
-    if (len <= g_cache_dir_len + 1 ||
-        strncmp(path, g_cache_dir, g_cache_dir_len) != 0 ||
-        path[g_cache_dir_len] != '/') {
+  if (cache_dir_len > 0) {
+    if (len <= cache_dir_len + 1 ||
+        strncmp(path, cache_dir, cache_dir_len) != 0 ||
+        path[cache_dir_len] != '/') {
       return false;
     }
   }
@@ -325,13 +343,22 @@ static bool is_safe_cache_path(const char *path) {
 static bool probe_local_cache_path(int dirfd, const char *pathname,
                                    char *cache_path_out, size_t out_sz,
                                    off_t *expected_size_out) {
-  if (g_disabled || g_mount_count == 0) return false;
+  /* Fast check under shared rwlock before touching path resolution. */
+  pthread_rwlock_rdlock(&g_cfg_rwlock);
+  bool active = !g_disabled && g_mount_count > 0;
+  pthread_rwlock_unlock(&g_cfg_rwlock);
+  if (!active) return false;
 
   char resolved[PATH_MAX];
   if (!resolve_path_for_bypass(dirfd, pathname, resolved, sizeof(resolved))) {
     return false;
   }
-  if (!matches_mount_prefix(resolved)) return false;
+  char cache_dir_snap[PATH_MAX];
+  size_t cache_dir_len_snap = 0;
+  if (!match_mount_and_snapshot_cfg(resolved, cache_dir_snap,
+                                    &cache_dir_len_snap)) {
+    return false;
+  }
 
   /* Prevent confused-deputy xattr spoofing if the mountpoint is unmounted or
    * replaced by a non-FUSE directory where an attacker can set user.* xattrs. */
@@ -354,7 +381,7 @@ static bool probe_local_cache_path(int dirfd, const char *pathname,
     return false;
   }
   cache_path_out[xlen] = '\0';
-  if (!is_safe_cache_path(cache_path_out)) {
+  if (!is_safe_cache_path(cache_path_out, cache_dir_snap, cache_dir_len_snap)) {
     atomic_fetch_add_explicit(&g_misses, 1, memory_order_relaxed);
     return false;
   }
@@ -574,14 +601,14 @@ void ossfs2_bypass_get_stats(uint64_t *hits, uint64_t *misses,
 __attribute__((visibility("default")))
 void ossfs2_bypass_reload_config(void) {
   ensure_init();
-  pthread_mutex_lock(&g_cfg_mu);
+  pthread_rwlock_wrlock(&g_cfg_rwlock);
   parse_config_locked();
-  pthread_mutex_unlock(&g_cfg_mu);
+  pthread_rwlock_unlock(&g_cfg_rwlock);
 }
 
 __attribute__((destructor))
 static void ossfs2_bypass_fini(void) {
-  if (!g_log_enabled) return;
+  if (!atomic_load_explicit(&g_log_enabled, memory_order_relaxed)) return;
   uint64_t h = atomic_load_explicit(&g_hits, memory_order_relaxed);
   uint64_t m = atomic_load_explicit(&g_misses, memory_order_relaxed);
   uint64_t f = atomic_load_explicit(&g_fallbacks, memory_order_relaxed);

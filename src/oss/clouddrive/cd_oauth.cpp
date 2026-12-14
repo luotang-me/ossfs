@@ -925,6 +925,14 @@ int CloudDriveConfig::finalize(std::string *error) {
           "\"crypt_filename_encryption\" must be \"standard\" or \"off\"";
       return -EINVAL;
     }
+    crypt_format = to_lower_ascii(crypt_format);
+    if (crypt_format.empty()) {
+      crypt_format = "v2";
+    }
+    if (crypt_format != "v2" && crypt_format != "v1") {
+      *error = "\"crypt_format\" must be \"v2\" or \"v1\"";
+      return -EINVAL;
+    }
   }
   if (streaming_upload_chunk_size > 0) {
     if (provider == Provider::kGoogleDrive) {
@@ -1396,6 +1404,9 @@ std::string CloudDriveConfig::to_json() const {
     lines.push_back(
         field("crypt_filename_encryption", crypt_filename_encryption));
   }
+  if (!crypt_format.empty() && crypt_format != "v2") {
+    lines.push_back(field("crypt_format", crypt_format));
+  }
   if (large_file_read_only > 0) {
     lines.push_back(num("large_file_read_only", large_file_read_only));
   }
@@ -1689,6 +1700,7 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.crypt_salt = json_str(doc["crypt_salt"]);
   c.crypt_filename_encryption =
       json_str(doc["crypt_filename_encryption"], "standard");
+  c.crypt_format = json_str(doc["crypt_format"], "v2");
   c.large_file_read_only = json_int(doc["large_file_read_only"], 0);
   c.ignore_patterns = json_str(doc["ignore_patterns"]);
   c.disk_space_total_size = json_int(doc["disk_space_total_size"], 0);

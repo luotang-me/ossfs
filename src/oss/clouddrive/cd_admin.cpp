@@ -47,6 +47,18 @@ void set_socket_timeouts(int fd, int timeout_ms) {
   ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+void send_quick_error_and_close(int cfd, std::string_view msg) {
+  char drain[512];
+  for (int i = 0; i < 8; ++i) {
+    ssize_t dn = ::recv(cfd, drain, sizeof(drain), MSG_DONTWAIT);
+    if (dn <= 0) break;
+  }
+  ssize_t ignored = ::send(cfd, msg.data(), msg.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+  (void)ignored;
+  ::shutdown(cfd, SHUT_WR);
+  ::close(cfd);
+}
+
 int write_all_sock(int fd, const char *data, size_t len) {
   size_t off = 0;
   while (off < len) {
@@ -218,6 +230,18 @@ void CloudDriveAdminServer::serve_loop() {
         if (stopping_.load(std::memory_order_acquire)) break;
         continue;
       }
+#ifdef SO_PEERCRED
+      {
+        struct ucred cred {};
+        socklen_t cred_len = sizeof(cred);
+        if (::getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+            cred_len != sizeof(cred) ||
+            (cred.uid != ::geteuid() && cred.uid != 0)) {
+          send_quick_error_and_close(cfd, "ERROR permission denied\n");
+          continue;
+        }
+      }
+#endif
       // Reap completed client worker threads and bound concurrency at 8 so a
       // slow RPC (e.g. cd-versions) never stalls fast status/forget calls.
       bool spawn_thread = false;
@@ -243,8 +267,10 @@ void CloudDriveAdminServer::serve_loop() {
         std::lock_guard<std::mutex> lk(clients_mu_);
         client_workers_.emplace_back(std::move(done), std::move(ct));
       } else {
-        handle_client(cfd);
-        ::close(cfd);
+        // Never handle a slow client inline on the accept thread; reject
+        // immediately so accept and stop() remain responsive.
+        send_quick_error_and_close(
+            cfd, "ERROR busy: too many concurrent admin requests\n");
       }
     }
   }
@@ -305,7 +331,7 @@ int send_admin_command(const std::string &socket_path,
   std::string payload(cmd_line);
   if (payload.empty() || payload.back() != '\n') payload.push_back('\n');
   int wr = write_all_sock(fd, payload.data(), payload.size());
-  if (wr < 0) {
+  if (wr < 0 && wr != -EPIPE && wr != -ECONNRESET) {
     ::close(fd);
     return wr;
   }
@@ -316,6 +342,7 @@ int send_admin_command(const std::string &socket_path,
     ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
     if (n < 0) {
       if (errno == EINTR) continue;
+      if (errno == ECONNRESET && !response_out->empty()) break;
       int err = -errno;
       ::close(fd);
       return err;
@@ -324,6 +351,7 @@ int send_admin_command(const std::string &socket_path,
     response_out->append(buf, static_cast<size_t>(n));
   }
   ::close(fd);
+  if (wr < 0 && response_out->empty()) return wr;
   return 0;
 }
 

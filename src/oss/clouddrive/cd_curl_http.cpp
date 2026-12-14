@@ -429,7 +429,8 @@ class CurlHttpTransport final : public IHttpTransport {
     sockopt_cfg_.tcp_nodelay = opts_.tcp_nodelay;
     sockopt_cfg_.rcvbuf = opts_.sock_rcvbuf;
     sockopt_cfg_.sndbuf = opts_.sock_sndbuf;
-    shard_count_ = std::clamp<uint32_t>(opts_.curl_multi_shards, 1U, 16U);
+    shard_count_.store(std::clamp<uint32_t>(opts_.curl_multi_shards, 1U, 16U),
+                       std::memory_order_relaxed);
     if (opts_.enable_ktls) {
       bool kern = kernel_tls_supported();
       const curl_version_info_data *vi = curl_version_info(CURLVERSION_NOW);
@@ -508,7 +509,7 @@ class CurlHttpTransport final : public IHttpTransport {
     st.http2_requests = http2_requests_.load(std::memory_order_relaxed);
     st.http1_requests = http1_requests_.load(std::memory_order_relaxed);
     st.ktls_connections = ktls_connections_.load(std::memory_order_relaxed);
-    st.curl_shards = shard_count_;
+    st.curl_shards = shard_count_.load(std::memory_order_acquire);
     return st;
   }
 
@@ -625,16 +626,27 @@ class CurlHttpTransport final : public IHttpTransport {
   //  - When shard_count_ > 1 (intranet multi-core), spawns N OS threads so
   //    TLS/HTTP framing scales horizontally across CPU cores.
   struct ShardRunner {
-    CurlHttpTransport *owner = nullptr;
     CURLM *multi = nullptr;
     EpollMultiState ep;
     int wake_fd = -1;
     bool run_on_photon = false;
     photon::vcpu_base *owner_vcpu = nullptr;
-    photon::join_handle *pump_jh = nullptr;
     std::atomic<bool> pump_exited{false};
+    std::mutex exit_mu;
+    std::condition_variable exit_cv;
     std::thread pump_thread;
     size_t active_count = 0;
+
+    ~ShardRunner() {
+      if (wake_fd >= 0) {
+        ::close(wake_fd);
+        wake_fd = -1;
+      }
+      if (ep.epoll_fd >= 0) {
+        ::close(ep.epoll_fd);
+        ep.epoll_fd = -1;
+      }
+    }
 
     std::mutex queue_mu;
     std::vector<std::shared_ptr<RequestJob>> pending_add;
@@ -842,11 +854,13 @@ class CurlHttpTransport final : public IHttpTransport {
         ::close(ep.epoll_fd);
         ep.epoll_fd = -1;
       }
-      if (wake_fd >= 0) {
-        ::close(wake_fd);
-        wake_fd = -1;
+      // Keep wake_fd open until ~ShardRunner() so concurrent wake() calls from
+      // shutdown_shards() never write to a closed/reused fd.
+      {
+        std::lock_guard<std::mutex> elk(exit_mu);
+        pump_exited.store(true, std::memory_order_release);
       }
-      pump_exited.store(true, std::memory_order_release);
+      exit_cv.notify_all();
     }
 
     static void *photon_pump_entry(void *arg) {
@@ -880,10 +894,10 @@ class CurlHttpTransport final : public IHttpTransport {
     std::lock_guard<std::mutex> lk(shards_mu_);
     if (shards_ready_.load(std::memory_order_relaxed)) return true;
     std::vector<std::shared_ptr<ShardRunner>> created;
-    created.reserve(shard_count_);
-    for (uint32_t i = 0; i < shard_count_; i++) {
+    const uint32_t target_shards = shard_count_.load(std::memory_order_relaxed);
+    created.reserve(target_shards);
+    for (uint32_t i = 0; i < target_shards; i++) {
       auto r = std::make_shared<ShardRunner>();
-      r->owner = this;
       r->ep.epoll_fd = ::epoll_create1(EPOLL_CLOEXEC);
       if (r->ep.epoll_fd < 0) {
         LOG_ERROR("CurlHttpTransport: epoll_create1() failed: errno `", errno);
@@ -924,13 +938,13 @@ class CurlHttpTransport final : public IHttpTransport {
       curl_multi_setopt(r->multi, CURLMOPT_TIMERFUNCTION,
                         &EpollMultiState::timer_cb);
       curl_multi_setopt(r->multi, CURLMOPT_TIMERDATA, &r->ep);
-      if (shard_count_ == 1 && photon::CURRENT != nullptr) {
+      if (target_shards == 1 && photon::CURRENT != nullptr) {
         r->run_on_photon = true;
         r->owner_vcpu = photon::get_vcpu();
         auto *holder = new std::shared_ptr<ShardRunner>(r);
-        photon::thread *th =
-            photon::thread_create(&ShardRunner::photon_pump_entry, holder);
-        r->pump_jh = photon::thread_enable_join(th);
+        // Detached Photon coroutine: Photon auto-reclaims its stack upon exit
+        // even when shutdown_shards() is invoked from a non-owner OS thread.
+        photon::thread_create(&ShardRunner::photon_pump_entry, holder);
       } else {
         r->pump_thread = std::thread([r]() { r->run_loop(); });
       }
@@ -938,7 +952,8 @@ class CurlHttpTransport final : public IHttpTransport {
     }
     if (created.empty()) return false;
     shards_ = std::move(created);
-    shard_count_ = static_cast<uint32_t>(shards_.size());
+    shard_count_.store(static_cast<uint32_t>(shards_.size()),
+                       std::memory_order_release);
     shards_ready_.store(true, std::memory_order_release);
     return true;
   }
@@ -962,15 +977,22 @@ class CurlHttpTransport final : public IHttpTransport {
       if (!r) continue;
       if (r->run_on_photon) {
         if (photon::CURRENT != nullptr &&
-            photon::get_vcpu() == r->owner_vcpu && r->pump_jh) {
-          photon::thread_join(r->pump_jh);
-          r->pump_jh = nullptr;
-        } else {
-          for (int i = 0; i < 5000 && !r->pump_exited.load(
-                                          std::memory_order_acquire);
+            photon::get_vcpu() == r->owner_vcpu) {
+          for (int i = 0;
+               i < 5000 && !r->pump_exited.load(std::memory_order_acquire);
                i++) {
             r->wake();
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            photon::thread_usleep(1000);
+          }
+        } else {
+          std::unique_lock<std::mutex> elk(r->exit_mu);
+          for (int i = 0;
+               i < 100 && !r->pump_exited.load(std::memory_order_acquire);
+               i++) {
+            r->wake();
+            r->exit_cv.wait_for(elk, std::chrono::milliseconds(50), [&]() {
+              return r->pump_exited.load(std::memory_order_acquire);
+            });
           }
         }
       } else if (r->pump_thread.joinable()) {
@@ -980,7 +1002,10 @@ class CurlHttpTransport final : public IHttpTransport {
   }
 
   std::shared_ptr<ShardRunner> pick_shard() {
-    size_t idx = shard_rr_.fetch_add(1, std::memory_order_relaxed) % shards_.size();
+    std::lock_guard<std::mutex> lk(shards_mu_);
+    if (shards_.empty()) return nullptr;
+    size_t idx =
+        shard_rr_.fetch_add(1, std::memory_order_relaxed) % shards_.size();
     return shards_[idx];
   }
 
@@ -1566,7 +1591,7 @@ class CurlHttpTransport final : public IHttpTransport {
   CurlSockOptCfg sockopt_cfg_;
   bool enable_http2_ = true;
   std::string ca_path_;
-  uint32_t shard_count_ = 1;
+  std::atomic<uint32_t> shard_count_{1};
   std::mutex shards_mu_;
   std::atomic<bool> shards_ready_{false};
   std::vector<std::shared_ptr<ShardRunner>> shards_;

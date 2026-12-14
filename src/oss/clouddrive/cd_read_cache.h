@@ -235,8 +235,12 @@ class SparseReadCache {
   void remove_entry_files(const std::string &key);
   void collect_lru_victims_locked(const std::string &exclude_key,
                                   std::vector<std::string> *tombstones);
-  bool evict_one_lru_victim(const std::string &exclude_key);
+  bool evict_one_lru_victim(const std::string &exclude_key,
+                            uint64_t *evicted_bytes = nullptr);
+  bool query_avail_space(uint64_t *avail_out) const;
   bool has_sufficient_free_space(uint64_t needed_bytes) const;
+  bool ensure_space_for_write(const std::string &exclude_key,
+                              uint64_t needed_bytes);
 
   uint64_t get_invalidate_gen_locked(const std::string &item_id) const {
     if (item_id.empty()) return 0;

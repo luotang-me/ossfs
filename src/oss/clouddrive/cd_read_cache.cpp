@@ -88,8 +88,35 @@ int mkdir_p(const std::string &path, mode_t mode) {
     pos = slash;
   }
   struct stat st {};
-  if (::stat(path.c_str(), &st) != 0) return -errno;
+  if (::lstat(path.c_str(), &st) != 0) return -errno;
+  if (S_ISLNK(st.st_mode)) return -ELOOP;
   if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+  uid_t euid = ::geteuid();
+  if (st.st_uid != euid && st.st_uid != 0) {
+    LOG_ERROR("refusing read cache dir ` owned by uid ` (expected `)", path,
+              st.st_uid, euid);
+    return -EACCES;
+  }
+  if ((st.st_mode & 0022) != 0) {
+    if (st.st_uid != euid) {
+      LOG_ERROR("refusing group/world-writable read cache dir ` owned by uid `",
+                path, st.st_uid);
+      return -EACCES;
+    }
+    int dfd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return -errno;
+    struct stat fst {};
+    int r = 0;
+    if (::fstat(dfd, &fst) != 0) {
+      r = -errno;
+    } else if (fst.st_dev != st.st_dev || fst.st_ino != st.st_ino) {
+      r = -ELOOP;
+    } else if (::fchmod(dfd, mode & 0700) != 0) {
+      r = -errno;
+    }
+    ::close(dfd);
+    if (r < 0) return r;
+  }
   return 0;
 }
 
@@ -338,7 +365,10 @@ bool SparseReadCache::parse_meta(const std::string &key, std::string_view raw,
   if (e.file_size == 0 || e.block_size == 0) return false;
 
   uint32_t id_len = 0;
-  if (!read_u32(body, &id_len) || body.size() < id_len + 4) return false;
+  if (!read_u32(body, &id_len) || body.size() < 4 ||
+      static_cast<size_t>(id_len) > body.size() - 4) {
+    return false;
+  }
   e.item_id.assign(body.data(), id_len);
   body.remove_prefix(id_len);
 
@@ -460,17 +490,81 @@ void SparseReadCache::unpin_locked(const std::string &key,
   }
 }
 
+bool SparseReadCache::query_avail_space(uint64_t *avail_out) const {
+  if (!avail_out) return false;
+  struct statvfs sv {};
+  if (::statvfs(dir_.c_str(), &sv) != 0) return false;
+  uint64_t block = sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize;
+  if (block == 0) return false;
+  *avail_out = static_cast<uint64_t>(sv.f_bavail) * block;
+  return true;
+}
+
 bool SparseReadCache::has_sufficient_free_space(uint64_t needed_bytes) const {
   if (min_free_bytes_ == 0) return true;
-  struct statvfs sv {};
-  if (::statvfs(dir_.c_str(), &sv) != 0) return true;
-  uint64_t block = sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize;
-  if (block == 0) return true;
-  uint64_t avail = static_cast<uint64_t>(sv.f_bavail) * block;
+  uint64_t avail = 0;
+  if (!query_avail_space(&avail)) return true;
   if (avail < min_free_bytes_ || avail - min_free_bytes_ < needed_bytes) {
     return false;
   }
   return true;
+}
+
+bool SparseReadCache::ensure_space_for_write(const std::string &exclude_key,
+                                             uint64_t needed_bytes) {
+  if (min_free_bytes_ == 0) return true;
+  if (has_sufficient_free_space(needed_bytes)) return true;
+
+  const uint64_t need_total =
+      (needed_bytes > UINT64_MAX - min_free_bytes_)
+          ? UINT64_MAX
+          : (min_free_bytes_ + needed_bytes);
+
+  auto max_reclaimable_bytes = [&]() -> uint64_t {
+    std::lock_guard<std::mutex> lk(mu_);
+    // Upper bound on reclaimable space across all cached entries (data + small
+    // metadata/block rounding allowance).
+    uint64_t meta_slack =
+        static_cast<uint64_t>(entries_.size()) * 8192ULL;
+    if (total_present_bytes_ > UINT64_MAX - meta_slack) return UINT64_MAX;
+    return total_present_bytes_ + meta_slack;
+  };
+
+  constexpr size_t kMaxNoProgressEvictions = 4;
+  size_t no_progress = 0;
+  while (true) {
+    uint64_t avail_before = 0;
+    if (!query_avail_space(&avail_before)) return true;
+    if (avail_before >= need_total) return true;
+
+    const uint64_t deficit = need_total - avail_before;
+    const uint64_t reclaimable = max_reclaimable_bytes();
+    if (deficit > reclaimable) {
+      LOG_WARN("cloud drive read cache dir ` free-space deficit (` B) exceeds total cache footprint (` B); skipping eviction to avoid wiping cache under external disk pressure",
+               dir_, deficit, reclaimable);
+      return false;
+    }
+
+    uint64_t victim_bytes = 0;
+    if (!evict_one_lru_victim(exclude_key, &victim_bytes)) {
+      return false;
+    }
+
+    uint64_t avail_after = 0;
+    if (!query_avail_space(&avail_after)) return true;
+    if (avail_after >= need_total) return true;
+
+    if (avail_after <= avail_before) {
+      ++no_progress;
+      if (no_progress >= kMaxNoProgressEvictions) {
+        LOG_WARN("cloud drive read cache dir ` eviction made no free-space progress after ` victims (avail=` B, target=` B); aborting eviction",
+                 dir_, no_progress, avail_after, need_total);
+        return false;
+      }
+    } else {
+      no_progress = 0;
+    }
+  }
 }
 
 void SparseReadCache::touch_entry_lru_locked(EntryMeta &e) {
@@ -499,7 +593,9 @@ void SparseReadCache::erase_pooled_fd_locked(const std::string &key) {
   }
 }
 
-bool SparseReadCache::evict_one_lru_victim(const std::string &exclude_key) {
+bool SparseReadCache::evict_one_lru_victim(const std::string &exclude_key,
+                                           uint64_t *evicted_bytes) {
+  if (evicted_bytes) *evicted_bytes = 0;
   std::vector<std::string> tombstones;
   bool evicted = false;
   {
@@ -516,6 +612,7 @@ bool SparseReadCache::evict_one_lru_victim(const std::string &exclude_key) {
     auto it = entries_.find(victim);
     std::string full_link;
     if (it != entries_.end()) {
+      if (evicted_bytes) *evicted_bytes = it->second.present_bytes;
       full_link = std::move(it->second.full_link_path);
       if (total_present_bytes_ >= it->second.present_bytes) {
         total_present_bytes_ -= it->second.present_bytes;
@@ -1117,11 +1214,9 @@ int SparseReadCache::begin_direct_write(const std::string &key,
     unpin_locked(key, item_id);
   };
 
-  while (!has_sufficient_free_space(len)) {
-    if (!evict_one_lru_victim(key)) {
-      unpin();
-      return -ENOSPC;
-    }
+  if (!ensure_space_for_write(key, len)) {
+    unpin();
+    return -ENOSPC;
   }
 
   std::string spath = sparse_path(key);
@@ -1331,14 +1426,12 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
   };
 
   // Enforce local disk free-space watermark before allocating sparse blocks,
-  // evicting unpinned LRU entries if space is tight.
-  while (!has_sufficient_free_space(len)) {
-    if (!evict_one_lru_victim(key)) {
-      LOG_WARN("cloud drive read cache dir ` below free-space watermark (` B); skipping cache fill",
-               dir_, min_free_bytes_);
-      unpin();
-      return -ENOSPC;
-    }
+  // evicting unpinned LRU entries boundedly if space is tight.
+  if (!ensure_space_for_write(key, len)) {
+    LOG_WARN("cloud drive read cache dir ` below free-space watermark (` B); skipping cache fill",
+             dir_, min_free_bytes_);
+    unpin();
+    return -ENOSPC;
   }
 
   std::string spath = sparse_path(key);

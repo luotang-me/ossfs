@@ -1316,10 +1316,46 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
              std::string(strerror(-rr)) + ")\n";
     }
     if (!out_file.empty()) {
-      int fd = ::open(out_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
-                      0644);
+      // Reject relative paths, parent traversals, and sensitive system paths.
+      auto is_forbidden_export_path = [](const std::string &p) -> bool {
+        if (p.empty() || p[0] != '/') return true;
+        if (p.find("/../") != std::string::npos) return true;
+        if (p.size() >= 3 && p.compare(p.size() - 3, 3, "/..") == 0) return true;
+        if (p.back() == '/') return true;
+        static constexpr const char *kForbiddenPrefixes[] = {
+            "/etc/", "/usr/", "/bin/",  "/sbin/", "/lib/",
+            "/lib64/", "/boot/", "/proc/", "/sys/", "/dev/"};
+        for (const char *pfx : kForbiddenPrefixes) {
+          if (p.compare(0, std::strlen(pfx), pfx) == 0) return true;
+        }
+        return false;
+      };
+      if (is_forbidden_export_path(out_file)) {
+        return "ERROR -13 (Permission denied: unsafe export output path)\n";
+      }
+      // Open with O_NOFOLLOW | O_NONBLOCK (without O_TRUNC yet) so symlinks
+      // fail with ELOOP and pre-existing FIFOs/devices cannot block or be
+      // clobbered before fstat verifies S_ISREG.
+      int fd = ::open(out_file.c_str(),
+                      O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                      0600);
       if (fd < 0) {
         int err = -errno;
+        return "ERROR " + std::to_string(err) + " (" +
+               std::string(strerror(-err)) + ")\n";
+      }
+      struct stat ost {};
+      if (::fstat(fd, &ost) != 0 || !S_ISREG(ost.st_mode)) {
+        ::close(fd);
+        return "ERROR -22 (Invalid argument: export target is not a regular file)\n";
+      }
+      int fl = ::fcntl(fd, F_GETFL, 0);
+      if (fl >= 0 && (fl & O_NONBLOCK)) {
+        ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+      }
+      if (::fchmod(fd, 0600) != 0 || ::ftruncate(fd, 0) != 0) {
+        int err = -errno;
+        ::close(fd);
         return "ERROR " + std::to_string(err) + " (" +
                std::string(strerror(-err)) + ")\n";
       }
@@ -1537,10 +1573,11 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
   if (!config.crypt_password.empty()) {
     auto crypt = std::make_shared<CloudDriveCrypt>(
         config.crypt_password, config.crypt_salt,
-        config.crypt_filename_encryption);
+        config.crypt_filename_encryption, config.crypt_format);
     if (crypt->valid()) {
       shared->crypt = std::move(crypt);
-      LOG_INFO("cloud drive transparent client-side encryption enabled (filenames=`)",
+      LOG_INFO("cloud drive transparent client-side encryption enabled (format=v`, filenames=`)",
+               shared->crypt->format_version(),
                config.crypt_filename_encryption);
     }
   }
@@ -2085,21 +2122,20 @@ bool CloudDriveStore::run_small_file_prefetch_discovery(
     const std::string &parent, const std::string &name, size_t conc) {
   shared_->sf_discovery_runs.fetch_add(1, std::memory_order_relaxed);
 
+  const uint64_t max_sz = shared_->config.small_file_prefetch_max_size;
+  const uint64_t rc_max = shared_->read_cache->max_bytes();
+  const size_t want_count =
+      std::clamp<size_t>(shared_->config.small_file_prefetch_count, 1, 64);
+  const size_t max_probe = want_count * 2;
+  const size_t max_raw_steps = std::max<size_t>(max_probe * 8, 256);
+
+  // Seek directly past `name` in O(log N) so directories with >4096 cached
+  // children never truncate prefetch discovery or sort thousands of siblings.
   std::vector<DriveItem> siblings;
-  shared_->id_cache->list_cached_dir_children(parent, &siblings, 4096);
-  if (siblings.size() < 2) return false;
-
-  std::sort(siblings.begin(), siblings.end(),
-            [](const DriveItem &a, const DriveItem &b) {
-              return a.name < b.name;
-            });
-
-  auto it = std::upper_bound(
-      siblings.begin(), siblings.end(), name,
-      [](const std::string &target, const DriveItem &di) {
-        return target < di.name;
-      });
-  if (it == siblings.end()) {
+  siblings.reserve(std::min<size_t>(max_raw_steps, 256));
+  shared_->id_cache->list_cached_dir_children_after(parent, name, &siblings,
+                                                    max_raw_steps);
+  if (siblings.empty()) {
     std::lock_guard<std::mutex> lk(shared_->ra_mu);
     if (shared_->sf_last_dir == parent) {
       shared_->sf_next_trigger_name = "\xff";
@@ -2107,12 +2143,7 @@ bool CloudDriveStore::run_small_file_prefetch_discovery(
     return false;
   }
 
-  const uint64_t max_sz = shared_->config.small_file_prefetch_max_size;
-  const uint64_t rc_max = shared_->read_cache->max_bytes();
-  const size_t want_count =
-      std::clamp<size_t>(shared_->config.small_file_prefetch_count, 1, 64);
-  const size_t max_probe = want_count * 2;
-  const size_t max_raw_steps = std::max<size_t>(max_probe * 8, 256);
+  auto it = siblings.begin();
 
   struct SiblingTask {
     DriveItem item;

@@ -265,13 +265,17 @@ namespace {
 
 constexpr size_t kDefaultIoBufSize = 256 * 1024;
 constexpr size_t kZeroCopyMinBytes = 256 * 1024;
-constexpr size_t kMaxPooledSlabs = 64;
+constexpr size_t kMinPooledClassBytes = 64 * 1024;
+constexpr size_t kMaxPooledClassBytes = 4 * 1024 * 1024;
+constexpr size_t kNumIoBufBuckets = 7;  // 64K, 128K, 256K, 512K, 1M, 2M, 4M
+constexpr size_t kMaxSlabsPerBucket = 16;
+constexpr size_t kMaxTotalPooledBytes = 32ULL * 1024 * 1024;
 constexpr uint64_t kDnsResolveTimeoutUs = 15ULL * 1000 * 1000;
 
-// Coroutine- and thread-safe reusable slab pool. Avoids per-request >=128 KiB
-// heap allocations that hit glibc's M_MMAP_THRESHOLD (mmap/munmap + page fault
-// + multi-core TLB shootdowns) without sharing buffers across Photon coroutines
-// running on the same OS thread.
+// Coroutine- and thread-safe size-class slab pool (64 KiB .. 4 MiB power-of-2
+// buckets). Avoids per-request >=128 KiB heap allocations that hit glibc's
+// M_MMAP_THRESHOLD while eliminating exact-size fragmentation misses and O(N)
+// linear scans.
 class IoBufferPool {
  public:
   static IoBufferPool &instance() {
@@ -279,34 +283,57 @@ class IoBufferPool {
     return pool;
   }
 
-  std::unique_ptr<char[]> acquire(size_t sz, bool *hit) {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (auto it = free_.begin(); it != free_.end(); ++it) {
-      if (it->size == sz) {
-        auto ptr = std::move(it->buf);
-        free_.erase(it);
+  static size_t bucket_for_size(size_t sz, size_t *class_bytes_out) {
+    size_t c = kMinPooledClassBytes;
+    for (size_t i = 0; i < kNumIoBufBuckets; ++i) {
+      if (sz <= c) {
+        if (class_bytes_out) *class_bytes_out = c;
+        return i;
+      }
+      c <<= 1;
+    }
+    if (class_bytes_out) *class_bytes_out = sz;
+    return kNumIoBufBuckets;
+  }
+
+  std::unique_ptr<char[]> acquire(size_t sz, size_t *cap_out, bool *hit) {
+    size_t alloc_sz = 0;
+    size_t b = bucket_for_size(sz, &alloc_sz);
+    if (cap_out) *cap_out = alloc_sz;
+    if (b < kNumIoBufBuckets) {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto &vec = buckets_[b];
+      if (!vec.empty()) {
+        auto ptr = std::move(vec.back());
+        vec.pop_back();
+        total_bytes_ = (total_bytes_ >= alloc_sz) ? (total_bytes_ - alloc_sz) : 0;
         if (hit) *hit = true;
         return ptr;
       }
     }
     if (hit) *hit = false;
-    return std::unique_ptr<char[]>(new char[sz]);
+    return std::unique_ptr<char[]>(new char[alloc_sz]);
   }
 
-  void release(std::unique_ptr<char[]> buf, size_t sz) {
-    if (!buf) return;
+  void release(std::unique_ptr<char[]> buf, size_t cap) {
+    if (!buf || cap < kMinPooledClassBytes || cap > kMaxPooledClassBytes) {
+      return;
+    }
+    size_t class_sz = 0;
+    size_t b = bucket_for_size(cap, &class_sz);
+    if (b >= kNumIoBufBuckets || class_sz != cap) return;
     std::lock_guard<std::mutex> lk(mu_);
-    if (free_.size() >= kMaxPooledSlabs) return;
-    free_.push_back({sz, std::move(buf)});
+    auto &vec = buckets_[b];
+    if (vec.size() >= kMaxSlabsPerBucket) return;
+    if (total_bytes_ + cap > kMaxTotalPooledBytes) return;
+    vec.push_back(std::move(buf));
+    total_bytes_ += cap;
   }
 
  private:
-  struct Entry {
-    size_t size;
-    std::unique_ptr<char[]> buf;
-  };
   std::mutex mu_;
-  std::vector<Entry> free_;
+  size_t total_bytes_ = 0;
+  std::vector<std::unique_ptr<char[]>> buckets_[kNumIoBufBuckets];
 };
 
 class PooledIoBuf {
@@ -315,7 +342,7 @@ class PooledIoBuf {
               std::atomic<uint64_t> *misses)
       : size_(sz) {
     bool hit = false;
-    buf_ = IoBufferPool::instance().acquire(sz, &hit);
+    buf_ = IoBufferPool::instance().acquire(sz, &cap_, &hit);
     if (hit) {
       if (hits) hits->fetch_add(1, std::memory_order_relaxed);
     } else {
@@ -323,7 +350,7 @@ class PooledIoBuf {
     }
   }
   ~PooledIoBuf() {
-    IoBufferPool::instance().release(std::move(buf_), size_);
+    IoBufferPool::instance().release(std::move(buf_), cap_);
   }
   PooledIoBuf(const PooledIoBuf &) = delete;
   PooledIoBuf &operator=(const PooledIoBuf &) = delete;
@@ -336,6 +363,7 @@ class PooledIoBuf {
 
  private:
   size_t size_;
+  size_t cap_ = 0;
   std::unique_ptr<char[]> buf_;
 };
 

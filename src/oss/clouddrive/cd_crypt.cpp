@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 
@@ -34,8 +35,34 @@ namespace OssFileSystem {
 namespace clouddrive {
 namespace {
 
-constexpr uint8_t kMagicBytes[CloudDriveCrypt::kMagicSize] = {
+constexpr uint8_t kMagicV1Bytes[CloudDriveCrypt::kMagicSize] = {
     'O', 'S', 'S', 'C', 'D', 'E', 'N', 'C'};
+constexpr uint8_t kMagicV2Bytes[CloudDriveCrypt::kMagicSize] = {
+    'O', 'S', 'S', 'C', 'D', 'E', 'N', '2'};
+
+constexpr size_t kGcmIvSize = 12;
+constexpr size_t kV2AadSize = CloudDriveCrypt::kIvSize + 8 + 1;  // 25 bytes
+
+void put_le64(uint8_t out[8], uint64_t v) {
+  for (int i = 0; i < 8; ++i) {
+    out[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+  }
+}
+
+void build_v2_chunk_iv_and_aad(const uint8_t file_nonce[CloudDriveCrypt::kIvSize],
+                               uint64_t chunk_idx, bool is_final,
+                               uint8_t iv_out[kGcmIvSize],
+                               uint8_t aad_out[kV2AadSize]) {
+  std::memcpy(iv_out, file_nonce, kGcmIvSize);
+  uint8_t idx_le[8];
+  put_le64(idx_le, chunk_idx);
+  for (int i = 0; i < 8; ++i) {
+    iv_out[4 + i] ^= idx_le[i];
+  }
+  std::memcpy(aad_out, file_nonce, CloudDriveCrypt::kIvSize);
+  std::memcpy(aad_out + CloudDriveCrypt::kIvSize, idx_le, 8);
+  aad_out[CloudDriveCrypt::kIvSize + 8] = is_final ? 1u : 0u;
+}
 
 std::string base64url_encode_nopad(const uint8_t *data, size_t len) {
   static constexpr char kTable[] =
@@ -152,7 +179,6 @@ bool aes256_ctr_apply(const uint8_t key[32], const uint8_t base_iv[16],
   return ok;
 }
 
-// Retry-safe zero-copy streaming encrypting UploadSource wrapper.
 bool encode_crypt_header_hex(const uint8_t hdr[CloudDriveCrypt::kHeaderSize],
                              std::string *hex_out) {
   static constexpr char kHex[] = "0123456789abcdef";
@@ -166,7 +192,8 @@ bool encode_crypt_header_hex(const uint8_t hdr[CloudDriveCrypt::kHeaderSize],
 
 bool decode_crypt_header_hex(std::string_view hex,
                              uint8_t hdr_out[CloudDriveCrypt::kHeaderSize],
-                             uint8_t iv_out[CloudDriveCrypt::kIvSize]) {
+                             uint8_t iv_out[CloudDriveCrypt::kIvSize],
+                             int *ver_out) {
   if (hex.size() != CloudDriveCrypt::kHeaderSize * 2) return false;
   auto hex_val = [](char c) -> int {
     if (c >= '0' && c <= '9') return c - '0';
@@ -180,30 +207,47 @@ bool decode_crypt_header_hex(std::string_view hex,
     if (hi < 0 || lo < 0) return false;
     hdr_out[i] = static_cast<uint8_t>((hi << 4) | lo);
   }
-  return CloudDriveCrypt::parse_header(hdr_out, iv_out);
+  return CloudDriveCrypt::parse_header(hdr_out, iv_out, ver_out);
 }
 
+// Retry-safe, thread-safe streaming encrypting UploadSource supporting both v1
+// (AES-256-CTR) and v2 (64 KiB chunked AES-256-GCM AEAD) formats, including
+// cross-restart resumable uploads pinned by persisted 24-byte crypt_header.
 class EncryptingUploadSource : public UploadSource {
  public:
   EncryptingUploadSource(UploadSource *inner,
                          std::shared_ptr<CloudDriveCrypt> crypt,
-                         std::string_view resume_header_hex = {})
+                         std::string_view resume_header_hex = {},
+                         int format_ver = 0)
       : inner_(inner),
         crypt_(std::move(crypt)),
         plain_size_(inner ? inner->size() : 0) {
+    header_ver_ = (format_ver != 0)
+                      ? format_ver
+                      : (crypt_ ? crypt_->format_version() : 2);
     if (plain_size_ == 0) {
       ok_ = true;
     } else if (crypt_) {
+      int parsed_ver = 0;
       if (!resume_header_hex.empty() &&
-          decode_crypt_header_hex(resume_header_hex, header_, iv_)) {
+          decode_crypt_header_hex(resume_header_hex, header_, iv_,
+                                  &parsed_ver) &&
+          (format_ver == 0 || parsed_ver == format_ver)) {
+        header_ver_ = parsed_ver;
         reused_header_ = true;
         ok_ = true;
-      } else if (crypt_->generate_header(header_)) {
-        std::memcpy(iv_, header_ + CloudDriveCrypt::kMagicSize,
-                    CloudDriveCrypt::kIvSize);
+      } else if (crypt_->generate_header(header_, header_ver_)) {
+        CloudDriveCrypt::parse_header(header_, iv_, &header_ver_);
         ok_ = true;
       }
+      if (ok_ && header_ver_ == 2) {
+        ok_ = crypt_->derive_v2_file_key(iv_, v2_file_key_);
+      }
     }
+  }
+
+  ~EncryptingUploadSource() override {
+    OPENSSL_cleanse(v2_file_key_, sizeof(v2_file_key_));
   }
 
   bool ok() const {
@@ -214,6 +258,10 @@ class EncryptingUploadSource : public UploadSource {
     return reused_header_;
   }
 
+  int header_version() const {
+    return header_ver_;
+  }
+
   std::string header_hex() const {
     if (!ok_ || plain_size_ == 0) return {};
     std::string out;
@@ -222,15 +270,16 @@ class EncryptingUploadSource : public UploadSource {
   }
 
   uint64_t size() const override {
-    return CloudDriveCrypt::encrypted_size(plain_size_);
+    return header_ver_ == 2 ? CloudDriveCrypt::encrypted_size_v2(plain_size_)
+                            : CloudDriveCrypt::encrypted_size_v1(plain_size_);
   }
 
   ssize_t pread(void *buf, size_t n, uint64_t offset) override {
     if (!ok_) return -EIO;
     const uint64_t total = size();
     if (offset >= total || n == 0) return 0;
-    size_t want = static_cast<size_t>(
-        std::min<uint64_t>(n, total - offset));
+    size_t want =
+        static_cast<size_t>(std::min<uint64_t>(n, total - offset));
     uint8_t *dst = static_cast<uint8_t *>(buf);
     size_t written = 0;
     if (offset < CloudDriveCrypt::kHeaderSize) {
@@ -242,7 +291,9 @@ class EncryptingUploadSource : public UploadSource {
       want -= hdr_n;
       written += hdr_n;
     }
-    if (want > 0) {
+    if (want == 0) return static_cast<ssize_t>(written);
+
+    if (header_ver_ == 1) {
       uint64_t plain_off = offset - CloudDriveCrypt::kHeaderSize;
       ssize_t r = inner_->pread(dst, want, plain_off);
       if (r < 0) return r;
@@ -252,6 +303,66 @@ class EncryptingUploadSource : public UploadSource {
         return -EIO;
       }
       written += static_cast<size_t>(r);
+      return static_cast<ssize_t>(written);
+    }
+
+    // Format v2: encrypt deterministic 64 KiB AES-256-GCM chunks on demand.
+    while (want > 0) {
+      const uint64_t body_off = offset - CloudDriveCrypt::kHeaderSize;
+      const uint64_t chunk_idx = body_off / CloudDriveCrypt::kV2ChunkCipherSize;
+      const size_t in_chunk_off =
+          static_cast<size_t>(body_off % CloudDriveCrypt::kV2ChunkCipherSize);
+
+      // Fast path: serve from thread-safe 1-chunk cache if hit.
+      {
+        std::lock_guard<std::mutex> lk(chunk_mu_);
+        if (has_cached_chunk_ && cached_chunk_idx_ == chunk_idx) {
+          if (in_chunk_off >= cached_chunk_buf_.size()) break;
+          size_t take =
+              std::min<size_t>(want, cached_chunk_buf_.size() - in_chunk_off);
+          std::memcpy(dst, cached_chunk_buf_.data() + in_chunk_off, take);
+          dst += take;
+          offset += take;
+          want -= take;
+          written += take;
+          continue;
+        }
+      }
+
+      const uint64_t p_off = chunk_idx * CloudDriveCrypt::kV2ChunkPlainSize;
+      if (p_off >= plain_size_) break;
+      const size_t p_len = static_cast<size_t>(std::min<uint64_t>(
+          CloudDriveCrypt::kV2ChunkPlainSize, plain_size_ - p_off));
+      const bool is_final = (p_off + p_len == plain_size_);
+
+      std::vector<uint8_t> plain_buf(p_len);
+      size_t got = 0;
+      while (got < p_len) {
+        ssize_t r =
+            inner_->pread(plain_buf.data() + got, p_len - got, p_off + got);
+        if (r < 0) return r;
+        if (r == 0) return -EIO;
+        got += static_cast<size_t>(r);
+      }
+
+      std::vector<uint8_t> enc_chunk(p_len + CloudDriveCrypt::kV2TagSize);
+      if (!crypt_->v2_encrypt_chunk(v2_file_key_, iv_, chunk_idx, is_final,
+                                    plain_buf.data(), p_len,
+                                    enc_chunk.data())) {
+        return -EIO;
+      }
+      if (in_chunk_off >= enc_chunk.size()) break;
+      size_t take = std::min<size_t>(want, enc_chunk.size() - in_chunk_off);
+      std::memcpy(dst, enc_chunk.data() + in_chunk_off, take);
+      dst += take;
+      offset += take;
+      want -= take;
+      written += take;
+
+      std::lock_guard<std::mutex> lk(chunk_mu_);
+      cached_chunk_idx_ = chunk_idx;
+      cached_chunk_buf_ = std::move(enc_chunk);
+      has_cached_chunk_ = true;
     }
     return static_cast<ssize_t>(written);
   }
@@ -260,10 +371,17 @@ class EncryptingUploadSource : public UploadSource {
   UploadSource *inner_;
   std::shared_ptr<CloudDriveCrypt> crypt_;
   uint64_t plain_size_ = 0;
+  int header_ver_ = 2;
   uint8_t header_[CloudDriveCrypt::kHeaderSize] = {};
   uint8_t iv_[CloudDriveCrypt::kIvSize] = {};
+  uint8_t v2_file_key_[32] = {};
   bool reused_header_ = false;
   bool ok_ = false;
+
+  std::mutex chunk_mu_;
+  bool has_cached_chunk_ = false;
+  uint64_t cached_chunk_idx_ = 0;
+  std::vector<uint8_t> cached_chunk_buf_;
 };
 
 class FixedBufferSink : public ResponseSink {
@@ -292,41 +410,60 @@ class FixedBufferSink : public ResponseSink {
   std::string data_;
 };
 
-// Streams decrypted bytes into downstream ResponseSink; optionally peels and
-// validates the 24-byte file header on offset-0 single-RTT reads.
+// Streaming decrypting ResponseSink supporting BOTH v2 (authenticated 64 KiB
+// AES-256-GCM chunks, never emitting unauthenticated bytes) and legacy v1
+// (AES-256-CTR), with optional single-RTT 24-byte header peeling.
 class DecryptingResponseSink : public ResponseSink {
  public:
   DecryptingResponseSink(ResponseSink *inner,
                          std::shared_ptr<CloudDriveCrypt> crypt,
-                         uint64_t start_plain_offset,
-                         const uint8_t *known_iv)
+                         uint64_t plain_file_size, uint64_t first_chunk,
+                         uint64_t want_offset, uint64_t want_len,
+                         const uint8_t *known_iv, int known_ver)
       : inner_(inner),
         crypt_(std::move(crypt)),
-        start_plain_offset_(start_plain_offset),
-        cur_plain_offset_(start_plain_offset),
-        have_iv_(known_iv != nullptr) {
+        plain_file_size_(plain_file_size),
+        first_chunk_(first_chunk),
+        cur_chunk_(first_chunk),
+        want_offset_(want_offset),
+        want_len_(want_len),
+        have_hdr_(known_iv != nullptr),
+        fixed_hdr_(known_iv != nullptr),
+        hdr_ver_(known_ver) {
     if (known_iv != nullptr) {
       std::memcpy(iv_, known_iv, CloudDriveCrypt::kIvSize);
+      if (hdr_ver_ == 2) {
+        v2_key_ok_ = crypt_->derive_v2_file_key(iv_, v2_file_key_);
+      }
     }
+    v1_stream_plain_off_ = (known_iv != nullptr && known_ver == 1)
+                               ? want_offset
+                               : 0;
+  }
+
+  ~DecryptingResponseSink() override {
+    OPENSSL_cleanse(v2_file_key_, sizeof(v2_file_key_));
   }
 
   void reset() override {
     inner_->reset();
-    cur_plain_offset_ = start_plain_offset_;
+    cur_chunk_ = first_chunk_;
+    v1_stream_plain_off_ = (fixed_hdr_ && hdr_ver_ == 1) ? want_offset_ : 0;
     plain_written_ = 0;
     hdr_len_ = 0;
-    if (!fixed_iv_) {
-      have_iv_ = false;
+    chunk_buf_.clear();
+    if (!fixed_hdr_) {
+      have_hdr_ = false;
+      hdr_ver_ = 0;
+      v2_key_ok_ = false;
     }
   }
 
-  void set_fixed_iv() {
-    fixed_iv_ = true;
-  }
-
-  bool parsed_iv(uint8_t iv_out[CloudDriveCrypt::kIvSize]) const {
-    if (!have_iv_) return false;
+  bool parsed_header(uint8_t iv_out[CloudDriveCrypt::kIvSize],
+                     int *ver_out) const {
+    if (!have_hdr_) return false;
     std::memcpy(iv_out, iv_, CloudDriveCrypt::kIvSize);
+    if (ver_out) *ver_out = hdr_ver_;
     return true;
   }
 
@@ -334,10 +471,33 @@ class DecryptingResponseSink : public ResponseSink {
     return plain_written_;
   }
 
+  // Must be called after inner_->download() returns >= 0 to catch truncated
+  // v2 responses (incomplete header, incomplete trailing chunk, or missing
+  // final chunk bytes).
+  int finish() {
+    if (!have_hdr_) {
+      LOG_ERROR("cd_crypt: truncated encrypted response (missing 24-byte header)");
+      return -EIO;
+    }
+    if (hdr_ver_ == 2) {
+      if (!chunk_buf_.empty()) {
+        LOG_ERROR("cd_crypt: truncated v2 ciphertext chunk (` dangling bytes)",
+                  chunk_buf_.size());
+        return -EIO;
+      }
+      if (plain_written_ < want_len_) {
+        LOG_ERROR("cd_crypt: truncated v2 response (got ` B, expected ` B)",
+                  plain_written_, want_len_);
+        return -EIO;
+      }
+    }
+    return 0;
+  }
+
   ssize_t write(const void *buf, size_t n) override {
     const uint8_t *src = static_cast<const uint8_t *>(buf);
     size_t rem = n;
-    if (!have_iv_) {
+    if (!have_hdr_) {
       size_t need = CloudDriveCrypt::kHeaderSize - hdr_len_;
       size_t take = std::min(rem, need);
       std::memcpy(hdr_ + hdr_len_, src, take);
@@ -347,35 +507,123 @@ class DecryptingResponseSink : public ResponseSink {
       if (hdr_len_ < CloudDriveCrypt::kHeaderSize) {
         return static_cast<ssize_t>(n);
       }
-      if (!CloudDriveCrypt::parse_header(hdr_, iv_)) {
+      if (!CloudDriveCrypt::parse_header(hdr_, iv_, &hdr_ver_)) {
         LOG_ERROR("cd_crypt: invalid encrypted file header magic");
         return -EIO;
       }
-      have_iv_ = true;
+      if (hdr_ver_ == 2) {
+        v2_key_ok_ = crypt_->derive_v2_file_key(iv_, v2_file_key_);
+        if (!v2_key_ok_) return -EIO;
+      }
+      have_hdr_ = true;
     }
     if (rem == 0) return static_cast<ssize_t>(n);
-    std::vector<uint8_t> tmp(rem);
-    if (!crypt_->ctr_xor_at(iv_, cur_plain_offset_, src, tmp.data(), rem)) {
-      return -EIO;
+
+    if (hdr_ver_ == 1) {
+      return write_v1(src, rem, n);
     }
-    ssize_t w = inner_->write(tmp.data(), rem);
-    if (w < 0) return w;
-    cur_plain_offset_ += static_cast<uint64_t>(w);
-    plain_written_ += static_cast<uint64_t>(w);
-    return static_cast<ssize_t>(n);
+    if (!v2_key_ok_) return -EIO;
+    return write_v2(src, rem, n);
   }
 
  private:
+  ssize_t write_v1(const uint8_t *src, size_t rem, size_t orig_n) {
+    // Handle optional prefix skip (when header was peeled from offset 0 while
+    // want_offset_ > 0) and cap output at want_len_.
+    const uint64_t want_end = want_offset_ + want_len_;
+    const uint64_t seg_start = v1_stream_plain_off_;
+    const uint64_t seg_end = seg_start + rem;
+    v1_stream_plain_off_ = seg_end;
+
+    const uint64_t emit_start = std::max(seg_start, want_offset_);
+    const uint64_t emit_end = std::min(seg_end, want_end);
+    if (emit_end <= emit_start) return static_cast<ssize_t>(orig_n);
+
+    const size_t skip = static_cast<size_t>(emit_start - seg_start);
+    const size_t emit_len = static_cast<size_t>(emit_end - emit_start);
+    std::vector<uint8_t> tmp(emit_len);
+    if (!crypt_->ctr_xor_at(iv_, emit_start, src + skip, tmp.data(),
+                            emit_len)) {
+      return -EIO;
+    }
+    ssize_t w = inner_->write(tmp.data(), emit_len);
+    if (w < 0) return w;
+    plain_written_ += static_cast<uint64_t>(w);
+    return static_cast<ssize_t>(orig_n);
+  }
+
+  ssize_t write_v2(const uint8_t *src, size_t rem, size_t orig_n) {
+    const uint64_t want_end = want_offset_ + want_len_;
+    while (rem > 0) {
+      const uint64_t chunk_plain_start =
+          cur_chunk_ * CloudDriveCrypt::kV2ChunkPlainSize;
+      if (chunk_plain_start >= plain_file_size_) {
+        // Unexpected trailing bytes past expected EOF: treat as corruption.
+        LOG_ERROR("cd_crypt: unexpected trailing bytes past v2 file EOF");
+        return -EIO;
+      }
+      const size_t chunk_plain_len = static_cast<size_t>(std::min<uint64_t>(
+          CloudDriveCrypt::kV2ChunkPlainSize,
+          plain_file_size_ - chunk_plain_start));
+      const size_t chunk_wire_len =
+          chunk_plain_len + CloudDriveCrypt::kV2TagSize;
+      const bool is_final =
+          (chunk_plain_start + chunk_plain_len == plain_file_size_);
+
+      size_t need = chunk_wire_len - chunk_buf_.size();
+      size_t take = std::min(rem, need);
+      chunk_buf_.insert(chunk_buf_.end(), src, src + take);
+      src += take;
+      rem -= take;
+
+      if (chunk_buf_.size() < chunk_wire_len) {
+        break;
+      }
+
+      std::vector<uint8_t> plain_chunk(chunk_plain_len);
+      if (!crypt_->v2_decrypt_chunk(v2_file_key_, iv_, cur_chunk_, is_final,
+                                    chunk_buf_.data(), chunk_wire_len,
+                                    plain_chunk.data())) {
+        LOG_ERROR("cd_crypt: AES-256-GCM authentication failed at chunk ` (tampered or truncated ciphertext)",
+                  cur_chunk_);
+        return -EIO;
+      }
+      chunk_buf_.clear();
+      ++cur_chunk_;
+
+      const uint64_t slice_start = std::max(chunk_plain_start, want_offset_);
+      const uint64_t slice_end =
+          std::min(chunk_plain_start + chunk_plain_len, want_end);
+      if (slice_end > slice_start) {
+        const size_t off_in_chunk =
+            static_cast<size_t>(slice_start - chunk_plain_start);
+        const size_t emit_len = static_cast<size_t>(slice_end - slice_start);
+        ssize_t w = inner_->write(plain_chunk.data() + off_in_chunk, emit_len);
+        if (w < 0) return w;
+        plain_written_ += static_cast<uint64_t>(w);
+      }
+    }
+    return static_cast<ssize_t>(orig_n);
+  }
+
   ResponseSink *inner_;
   std::shared_ptr<CloudDriveCrypt> crypt_;
-  uint64_t start_plain_offset_ = 0;
-  uint64_t cur_plain_offset_ = 0;
+  uint64_t plain_file_size_ = 0;
+  uint64_t first_chunk_ = 0;
+  uint64_t cur_chunk_ = 0;
+  uint64_t want_offset_ = 0;
+  uint64_t want_len_ = 0;
+  uint64_t v1_stream_plain_off_ = 0;
   uint64_t plain_written_ = 0;
   uint8_t hdr_[CloudDriveCrypt::kHeaderSize] = {};
   size_t hdr_len_ = 0;
   uint8_t iv_[CloudDriveCrypt::kIvSize] = {};
-  bool have_iv_ = false;
-  bool fixed_iv_ = false;
+  uint8_t v2_file_key_[32] = {};
+  bool have_hdr_ = false;
+  bool fixed_hdr_ = false;
+  bool v2_key_ok_ = false;
+  int hdr_ver_ = 0;
+  std::vector<uint8_t> chunk_buf_;
 };
 
 class CryptCloudDriveApi : public ICloudDriveApi {
@@ -450,8 +698,19 @@ class CryptCloudDriveApi : public ICloudDriveApi {
   int resolve_path_direct(const DriveItem &base, std::string_view rel_path,
                           DriveItem *out) override {
     std::string enc_rel;
-    if (!encrypt_rel_path(rel_path, &enc_rel)) return -EINVAL;
+    if (!encrypt_rel_path(rel_path, &enc_rel, crypt_->format_version())) {
+      return -EINVAL;
+    }
     int r = inner_->resolve_path_direct(make_remote_item(base), enc_rel, out);
+    if (r == -ENOENT && crypt_->encrypt_names() &&
+        crypt_->format_version() == 2) {
+      // Transparently fall back to legacy v1 ("enc.") encrypted path.
+      std::string enc_rel_v1;
+      if (encrypt_rel_path(rel_path, &enc_rel_v1, 1)) {
+        r = inner_->resolve_path_direct(make_remote_item(base), enc_rel_v1,
+                                        out);
+      }
+    }
     if (r == 0 && out != nullptr) {
       transform_item_from_remote(out);
     }
@@ -509,6 +768,17 @@ class CryptCloudDriveApi : public ICloudDriveApi {
     int r = inner_->find_children(parent_id, enc_name, out);
     if (r == 0 && out != nullptr) {
       filter_and_transform_items(out);
+      if (out->empty() && crypt_->encrypt_names() &&
+          crypt_->format_version() == 2) {
+        // Transparently locate legacy v1 ("enc.") objects on a v2 mount.
+        std::string enc_v1;
+        if (crypt_->encrypt_filename(name, &enc_v1, 1)) {
+          int r1 = inner_->find_children(parent_id, enc_v1, out);
+          if (r1 == 0) {
+            filter_and_transform_items(out);
+          }
+        }
+      }
     }
     return r;
   }
@@ -536,23 +806,44 @@ class CryptCloudDriveApi : public ICloudDriveApi {
     const uint64_t want = std::min<uint64_t>(size, item.size - offset);
     DriveItem rem = make_remote_item(item);
 
-    std::array<uint8_t, CloudDriveCrypt::kIvSize> iv{};
+    CachedHdr hdr{};
     const std::string iv_key = item.id + ":" + item.version;
-    bool have_iv = lookup_iv(iv_key, iv.data());
+    bool have_hdr = lookup_hdr(iv_key, &hdr);
+    const int ver_hint = have_hdr ? hdr.version : lookup_item_ver(item.id);
 
-    if (!have_iv && offset == 0) {
-      // Single-RTT header peel + decrypt from offset 0!
-      DecryptingResponseSink dsink(sink, crypt_, 0, nullptr);
-      ssize_t r = inner_->download(
-          rem, 0, CloudDriveCrypt::kHeaderSize + want, &dsink);
+    // Single-RTT header peel + decrypt when reading from chunk 0 (offset 0 for
+    // v1, or any offset within the first 64 KiB chunk for v2).
+    if (!have_hdr &&
+        ((ver_hint == 1 && offset == 0) ||
+         (ver_hint == 2 && offset < CloudDriveCrypt::kV2ChunkPlainSize))) {
+      uint64_t fetch_len = 0;
+      if (ver_hint == 1) {
+        fetch_len = CloudDriveCrypt::kHeaderSize + want;
+      } else {
+        const uint64_t last_chunk =
+            (offset + want - 1) / CloudDriveCrypt::kV2ChunkPlainSize;
+        const uint64_t last_start =
+            last_chunk * CloudDriveCrypt::kV2ChunkPlainSize;
+        const uint64_t last_plain = std::min<uint64_t>(
+            CloudDriveCrypt::kV2ChunkPlainSize, item.size - last_start);
+        fetch_len = CloudDriveCrypt::kHeaderSize +
+                    last_chunk * CloudDriveCrypt::kV2ChunkCipherSize +
+                    last_plain + CloudDriveCrypt::kV2TagSize;
+      }
+      DecryptingResponseSink dsink(sink, crypt_, item.size, 0, offset, want,
+                                   nullptr, 0);
+      ssize_t r = inner_->download(rem, 0, fetch_len, &dsink);
       if (r < 0) return r;
-      if (dsink.parsed_iv(iv.data())) {
-        store_iv(iv_key, iv.data());
+      int fr = dsink.finish();
+      if (fr < 0) return fr;
+      if (dsink.parsed_header(hdr.iv.data(), &hdr.version)) {
+        store_hdr(iv_key, hdr);
+        store_item_ver(item.id, hdr.version);
       }
       return static_cast<ssize_t>(dsink.plain_written());
     }
 
-    if (!have_iv) {
+    if (!have_hdr) {
       FixedBufferSink hdr_sink(CloudDriveCrypt::kHeaderSize);
       ssize_t hr =
           inner_->download(rem, 0, CloudDriveCrypt::kHeaderSize, &hdr_sink);
@@ -560,18 +851,46 @@ class CryptCloudDriveApi : public ICloudDriveApi {
       if (hdr_sink.data().size() < CloudDriveCrypt::kHeaderSize) return -EIO;
       if (!CloudDriveCrypt::parse_header(
               reinterpret_cast<const uint8_t *>(hdr_sink.data().data()),
-              iv.data())) {
+              hdr.iv.data(), &hdr.version)) {
         LOG_ERROR("cd_crypt: invalid file header for item `", item.id);
         return -EIO;
       }
-      store_iv(iv_key, iv.data());
+      store_hdr(iv_key, hdr);
+      store_item_ver(item.id, hdr.version);
     }
 
-    DecryptingResponseSink dsink(sink, crypt_, offset, iv.data());
-    dsink.set_fixed_iv();
-    ssize_t r = inner_->download(rem, CloudDriveCrypt::kHeaderSize + offset,
-                                 want, &dsink);
+    if (hdr.version == 1) {
+      DecryptingResponseSink dsink(sink, crypt_, item.size, 0, offset, want,
+                                   hdr.iv.data(), 1);
+      ssize_t r = inner_->download(rem, CloudDriveCrypt::kHeaderSize + offset,
+                                   want, &dsink);
+      if (r < 0) return r;
+      return static_cast<ssize_t>(dsink.plain_written());
+    }
+
+    // Format v2: fetch complete 64 KiB authenticated chunks spanning
+    // [offset, offset + want), verify every GCM tag, and slice plaintext.
+    const uint64_t first_chunk = offset / CloudDriveCrypt::kV2ChunkPlainSize;
+    const uint64_t last_chunk =
+        (offset + want - 1) / CloudDriveCrypt::kV2ChunkPlainSize;
+    const uint64_t rem_start =
+        CloudDriveCrypt::kHeaderSize +
+        first_chunk * CloudDriveCrypt::kV2ChunkCipherSize;
+    const uint64_t last_start = last_chunk * CloudDriveCrypt::kV2ChunkPlainSize;
+    const uint64_t last_plain = std::min<uint64_t>(
+        CloudDriveCrypt::kV2ChunkPlainSize, item.size - last_start);
+    const uint64_t rem_end =
+        CloudDriveCrypt::kHeaderSize +
+        last_chunk * CloudDriveCrypt::kV2ChunkCipherSize + last_plain +
+        CloudDriveCrypt::kV2TagSize;
+    const uint64_t rem_len = rem_end - rem_start;
+
+    DecryptingResponseSink dsink(sink, crypt_, item.size, first_chunk, offset,
+                                 want, hdr.iv.data(), 2);
+    ssize_t r = inner_->download(rem, rem_start, rem_len, &dsink);
     if (r < 0) return r;
+    int fr = dsink.finish();
+    if (fr < 0) return fr;
     return static_cast<ssize_t>(dsink.plain_written());
   }
 
@@ -602,9 +921,9 @@ class CryptCloudDriveApi : public ICloudDriveApi {
                             state->committed_offset > 0 ||
                             !state->uploaded_parts.empty();
     if (has_resume && !enc_src.reused_header()) {
-      // Never splice a fresh CTR IV onto a remote session that already holds
-      // bytes encrypted under a previous unknown IV: reset session progress so
-      // the provider restarts cleanly from offset 0.
+      // Never splice a fresh nonce/IV onto a remote session that already holds
+      // bytes encrypted under a previous unknown header: reset session progress
+      // so the provider restarts cleanly from offset 0.
       state->session_url.clear();
       state->committed_offset = 0;
       state->uploaded_parts.clear();
@@ -616,16 +935,20 @@ class CryptCloudDriveApi : public ICloudDriveApi {
   int upload_new(const std::string &parent_id, std::string_view name,
                  UploadSource *src, DriveItem *out,
                  UploadSessionState *state = nullptr) override {
+    const int ver = crypt_->format_version();
     std::string enc_name;
-    if (!crypt_->encrypt_filename(name, &enc_name)) return -EINVAL;
+    if (!crypt_->encrypt_filename(name, &enc_name, ver)) return -EINVAL;
     EncryptingUploadSource enc_src(
-        src, crypt_, state ? std::string_view(state->crypt_header) : std::string_view{});
+        src, crypt_,
+        state ? std::string_view(state->crypt_header) : std::string_view{},
+        ver);
     if (!enc_src.ok()) return -EIO;
     prepare_crypt_resume_state(state, enc_src, src ? src->size() : 0);
     int r = inner_->upload_new(parent_id, enc_name, &enc_src, out, state);
     if (r == 0 && out != nullptr) {
       transform_item_from_remote(out);
       out->size = src ? src->size() : 0;
+      store_item_ver(out->id, enc_src.header_version());
     }
     return r;
   }
@@ -637,8 +960,13 @@ class CryptCloudDriveApi : public ICloudDriveApi {
   int upload_replace(const DriveItem &item, UploadSource *src, DriveItem *out,
                      UploadSessionState *state = nullptr,
                      const std::string *expected_version = nullptr) override {
+    // Keep format consistent with an existing legacy v1 item's remote name
+    // prefix ("enc." vs "en2.") when replacing in place.
+    const int ver = lookup_item_ver(item.id);
     EncryptingUploadSource enc_src(
-        src, crypt_, state ? std::string_view(state->crypt_header) : std::string_view{});
+        src, crypt_,
+        state ? std::string_view(state->crypt_header) : std::string_view{},
+        ver);
     if (!enc_src.ok()) return -EIO;
     prepare_crypt_resume_state(state, enc_src, src ? src->size() : 0);
     DriveItem rem = make_remote_item(item);
@@ -646,14 +974,16 @@ class CryptCloudDriveApi : public ICloudDriveApi {
     if (r == 0 && out != nullptr) {
       transform_item_from_remote(out);
       out->size = src ? src->size() : 0;
+      store_item_ver(out->id, enc_src.header_version());
     }
     return r;
   }
 
   int move(const DriveItem &item, const std::string &new_parent_id,
            std::string_view new_name, DriveItem *out) override {
+    const int ver = lookup_item_ver(item.id);
     std::string enc_name;
-    if (!crypt_->encrypt_filename(new_name, &enc_name)) return -EINVAL;
+    if (!crypt_->encrypt_filename(new_name, &enc_name, ver)) return -EINVAL;
     int r = inner_->move(make_remote_item(item), new_parent_id, enc_name, out);
     if (r == 0 && out != nullptr) transform_item_from_remote(out);
     return r;
@@ -683,8 +1013,9 @@ class CryptCloudDriveApi : public ICloudDriveApi {
 
   int copy(const DriveItem &src, const std::string &dst_parent_id,
            std::string_view dst_name, DriveItem *out) override {
+    const int ver = lookup_item_ver(src.id);
     std::string enc_name;
-    if (!crypt_->encrypt_filename(dst_name, &enc_name)) return -EINVAL;
+    if (!crypt_->encrypt_filename(dst_name, &enc_name, ver)) return -EINVAL;
     int r = inner_->copy(make_remote_item(src), dst_parent_id, enc_name, out);
     if (r == 0 && out != nullptr) transform_item_from_remote(out);
     return r;
@@ -709,10 +1040,11 @@ class CryptCloudDriveApi : public ICloudDriveApi {
   }
   int list_versions(const DriveItem &item,
                     std::vector<DriveFileVersion> *out) override {
+    const int ver = lookup_item_ver(item.id);
     int r = inner_->list_versions(make_remote_item(item), out);
     if (r == 0 && out != nullptr) {
       for (auto &v : *out) {
-        v.size = CloudDriveCrypt::decrypted_size(v.size);
+        v.size = crypt_->file_decrypted_size(v.size, ver);
       }
     }
     return r;
@@ -761,24 +1093,29 @@ class CryptCloudDriveApi : public ICloudDriveApi {
   int export_pdf(const DriveItem &item, std::string *bytes_out) override {
     return inner_->export_pdf(make_remote_item(item), bytes_out);
   }
-  int rapid_upload(const std::string &parent_id, std::string_view name,
-                   const std::string &content_md5, const std::string &slice_md5,
-                   uint64_t size, DriveItem *out) override {
-    return inner_->rapid_upload(parent_id, name, content_md5, slice_md5, size,
-                                out);
+  // L7: Block server-side plaintext ingestion / rapid-upload shortcuts under
+  // client-side encryption so unencrypted files can never bypass Crypt layer.
+  int rapid_upload(const std::string & /*parent_id*/, std::string_view /*name*/,
+                   const std::string & /*content_md5*/,
+                   const std::string & /*slice_md5*/, uint64_t /*size*/,
+                   DriveItem * /*out*/) override {
+    LOG_WARN("cd_crypt: rapid_upload disabled on encrypted mount (would bypass client-side encryption)");
+    return -ENOTSUP;
   }
-  int transfer_share(const std::string &share_id, const std::string &from_uk,
-                     const std::string &randsk,
-                     const std::vector<uint64_t> &fs_ids,
-                     const std::string &dst_dir) override {
-    return inner_->transfer_share(share_id, from_uk, randsk, fs_ids, dst_dir);
+  int transfer_share(const std::string & /*share_id*/,
+                     const std::string & /*from_uk*/,
+                     const std::string & /*randsk*/,
+                     const std::vector<uint64_t> & /*fs_ids*/,
+                     const std::string & /*dst_dir*/) override {
+    LOG_WARN("cd_crypt: transfer_share disabled on encrypted mount (would import unencrypted files)");
+    return -ENOTSUP;
   }
-  int cloud_dl_action(const std::string &method,
-                      const std::string &source_or_task_id,
-                      const std::string &save_path,
-                      std::string *result_out) override {
-    return inner_->cloud_dl_action(method, source_or_task_id, save_path,
-                                   result_out);
+  int cloud_dl_action(const std::string & /*method*/,
+                      const std::string & /*source_or_task_id*/,
+                      const std::string & /*save_path*/,
+                      std::string * /*result_out*/) override {
+    LOG_WARN("cd_crypt: cloud_dl_action disabled on encrypted mount (would download unencrypted remote files)");
+    return -ENOTSUP;
   }
   int get_streaming_url(const DriveItem &item,
                         const std::string &transcode_type,
@@ -850,14 +1187,38 @@ class CryptCloudDriveApi : public ICloudDriveApi {
   }
 
  private:
+  struct CachedHdr {
+    int version = 0;
+    std::array<uint8_t, CloudDriveCrypt::kIvSize> iv{};
+  };
+
+  int lookup_item_ver(const std::string &id) const {
+    if (!id.empty()) {
+      std::lock_guard<std::mutex> lk(iv_mu_);
+      auto it = item_ver_cache_.find(id);
+      if (it != item_ver_cache_.end()) return it->second;
+    }
+    return crypt_->format_version();
+  }
+
+  void store_item_ver(const std::string &id, int ver) const {
+    if (id.empty() || (ver != 1 && ver != 2)) return;
+    std::lock_guard<std::mutex> lk(iv_mu_);
+    if (item_ver_cache_.size() >= 8192) {
+      item_ver_cache_.clear();
+    }
+    item_ver_cache_[id] = ver;
+  }
+
   DriveItem make_remote_item(const DriveItem &plain) const {
     DriveItem rem = plain;
+    const int ver = lookup_item_ver(plain.id);
     if (!rem.is_dir && rem.size > 0) {
-      rem.size = CloudDriveCrypt::encrypted_size(rem.size);
+      rem.size = crypt_->file_encrypted_size(rem.size, ver);
     }
     if (!rem.name.empty() && crypt_->encrypt_names()) {
       std::string en;
-      if (crypt_->encrypt_filename(rem.name, &en)) {
+      if (crypt_->encrypt_filename(rem.name, &en, ver)) {
         rem.name = std::move(en);
       }
     }
@@ -866,15 +1227,25 @@ class CryptCloudDriveApi : public ICloudDriveApi {
 
   bool transform_item_from_remote(DriveItem *item) const {
     if (!item) return false;
+    int ver = crypt_->format_version();
     if (!item->name.empty() && crypt_->encrypt_names()) {
       std::string plain;
-      if (!crypt_->decrypt_filename(item->name, &plain)) {
+      if (!crypt_->decrypt_filename(item->name, &plain, &ver)) {
         return false;
       }
       item->name = std::move(plain);
+      store_item_ver(item->id, ver);
+    } else if (!item->id.empty()) {
+      ver = lookup_item_ver(item->id);
     }
     if (!item->is_dir) {
-      item->size = CloudDriveCrypt::decrypted_size(item->size);
+      const uint64_t raw_size = item->size;
+      bool valid_sz = true;
+      uint64_t dec_sz = crypt_->file_decrypted_size(raw_size, ver, &valid_sz);
+      // If a non-empty remote blob has an invalid/truncated v2 size (e.g.
+      // <= 24B header or dangling partial tag), keep a non-zero size so
+      // download() runs and surfaces -EIO rather than returning silent EOF.
+      item->size = (!valid_sz && raw_size > 0) ? raw_size : dec_sz;
       item->content_hash.clear();
       item->sha1_hash.clear();
       item->sha256_hash.clear();
@@ -895,7 +1266,8 @@ class CryptCloudDriveApi : public ICloudDriveApi {
     *items = std::move(kept);
   }
 
-  bool encrypt_rel_path(std::string_view rel_path, std::string *out) const {
+  bool encrypt_rel_path(std::string_view rel_path, std::string *out,
+                        int ver) const {
     out->clear();
     if (!crypt_->encrypt_names()) {
       *out = std::string(rel_path);
@@ -909,7 +1281,7 @@ class CryptCloudDriveApi : public ICloudDriveApi {
                                  : rel_path.substr(pos, slash - pos);
       if (!seg.empty()) {
         std::string en;
-        if (!crypt_->encrypt_filename(seg, &en)) return false;
+        if (!crypt_->encrypt_filename(seg, &en, ver)) return false;
         if (!out->empty()) out->push_back('/');
         *out += en;
       }
@@ -919,62 +1291,114 @@ class CryptCloudDriveApi : public ICloudDriveApi {
     return true;
   }
 
-  bool lookup_iv(const std::string &key, uint8_t iv_out[16]) {
+  bool lookup_hdr(const std::string &key, CachedHdr *out) {
     std::lock_guard<std::mutex> lk(iv_mu_);
-    auto it = iv_cache_.find(key);
-    if (it == iv_cache_.end()) return false;
-    std::memcpy(iv_out, it->second.data(), 16);
+    auto it = hdr_cache_.find(key);
+    if (it == hdr_cache_.end()) return false;
+    *out = it->second;
     return true;
   }
 
-  void store_iv(const std::string &key, const uint8_t iv[16]) {
+  void store_hdr(const std::string &key, const CachedHdr &hdr) {
     std::lock_guard<std::mutex> lk(iv_mu_);
-    if (iv_cache_.size() >= 4096) {
-      iv_cache_.clear();
+    if (hdr_cache_.size() >= 4096) {
+      hdr_cache_.clear();
     }
-    std::array<uint8_t, 16> arr;
-    std::memcpy(arr.data(), iv, 16);
-    iv_cache_[key] = arr;
+    hdr_cache_[key] = hdr;
   }
 
   std::unique_ptr<ICloudDriveApi> inner_;
   std::shared_ptr<CloudDriveCrypt> crypt_;
-  std::mutex iv_mu_;
-  std::unordered_map<std::string, std::array<uint8_t, 16>> iv_cache_;
+  mutable std::mutex iv_mu_;
+  std::unordered_map<std::string, CachedHdr> hdr_cache_;
+  mutable std::unordered_map<std::string, int> item_ver_cache_;
 };
 
 }  // namespace
 
 CloudDriveCrypt::CloudDriveCrypt(const std::string &password,
                                  const std::string &salt,
-                                 const std::string &filename_encryption)
-    : encrypt_names_(filename_encryption != "off") {
+                                 const std::string &filename_encryption,
+                                 const std::string &format)
+    : encrypt_names_(filename_encryption != "off"),
+      format_version_(format == "v1" ? 1 : 2) {
   if (password.empty()) return;
-  const std::string eff_salt = salt.empty() ? "ossfs2-cd-crypt-v1" : salt;
-  uint8_t derived[96] = {};
-  if (PKCS5_PBKDF2_HMAC(
-          password.data(), static_cast<int>(password.size()),
-          reinterpret_cast<const unsigned char *>(eff_salt.data()),
-          static_cast<int>(eff_salt.size()), 10000, EVP_sha256(),
-          sizeof(derived), derived) == 1) {
-    std::memcpy(content_key_, derived, 32);
-    std::memcpy(name_key_, derived + 32, 32);
-    std::memcpy(name_mac_key_, derived + 64, 32);
-    valid_ = true;
+  if (salt.empty()) {
+    LOG_WARN("cd_crypt: crypt_salt is empty; using built-in default salt; configure a unique crypt_salt for stronger key derivation");
   }
-  OPENSSL_cleanse(derived, sizeof(derived));
+  const std::string eff_salt = salt.empty() ? "ossfs2-cd-crypt-v1" : salt;
+
+  // Legacy v1 KDF (PBKDF2-HMAC-SHA256 10,000 iterations) retained for reading
+  // existing v1 ("OSSCDENC" / "enc.") objects and explicit crypt_format="v1".
+  uint8_t derived_v1[96] = {};
+  bool ok_v1 =
+      (PKCS5_PBKDF2_HMAC(
+           password.data(), static_cast<int>(password.size()),
+           reinterpret_cast<const unsigned char *>(eff_salt.data()),
+           static_cast<int>(eff_salt.size()), 10000, EVP_sha256(),
+           sizeof(derived_v1), derived_v1) == 1);
+  if (ok_v1) {
+    std::memcpy(v1_content_key_, derived_v1, 32);
+    std::memcpy(v1_name_key_, derived_v1 + 32, 32);
+    std::memcpy(v1_name_mac_key_, derived_v1 + 64, 32);
+  }
+  OPENSSL_cleanse(derived_v1, sizeof(derived_v1));
+
+  // Hardened v2 KDF: memory-hard scrypt (N=16384, r=8, p=1 -> 16 MiB RAM) with
+  // domain-separated salt, falling back to PBKDF2-HMAC-SHA256 210,000 iters
+  // only if OpenSSL was built without scrypt.
+  const std::string v2_salt = "ossfs2-cd-crypt-v2:" + eff_salt;
+  uint8_t derived_v2[96] = {};
+  bool ok_v2 = false;
+#ifndef OPENSSL_NO_SCRYPT
+  ok_v2 =
+      (EVP_PBE_scrypt(password.data(), password.size(),
+                      reinterpret_cast<const unsigned char *>(v2_salt.data()),
+                      v2_salt.size(), 16384ULL, 8ULL, 1ULL,
+                      64ULL * 1024 * 1024, derived_v2,
+                      sizeof(derived_v2)) == 1);
+#else
+  ok_v2 =
+      (PKCS5_PBKDF2_HMAC(
+           password.data(), static_cast<int>(password.size()),
+           reinterpret_cast<const unsigned char *>(v2_salt.data()),
+           static_cast<int>(v2_salt.size()), 210000, EVP_sha256(),
+           sizeof(derived_v2), derived_v2) == 1);
+#endif
+  if (ok_v2) {
+    std::memcpy(v2_master_content_key_, derived_v2, 32);
+    std::memcpy(v2_name_key_, derived_v2 + 32, 32);
+    std::memcpy(v2_name_mac_key_, derived_v2 + 64, 32);
+  }
+  OPENSSL_cleanse(derived_v2, sizeof(derived_v2));
+
+  valid_ = ok_v1 && ok_v2;
+}
+
+CloudDriveCrypt::~CloudDriveCrypt() {
+  OPENSSL_cleanse(v1_content_key_, sizeof(v1_content_key_));
+  OPENSSL_cleanse(v1_name_key_, sizeof(v1_name_key_));
+  OPENSSL_cleanse(v1_name_mac_key_, sizeof(v1_name_mac_key_));
+  OPENSSL_cleanse(v2_master_content_key_, sizeof(v2_master_content_key_));
+  OPENSSL_cleanse(v2_name_key_, sizeof(v2_name_key_));
+  OPENSSL_cleanse(v2_name_mac_key_, sizeof(v2_name_mac_key_));
 }
 
 bool CloudDriveCrypt::encrypt_filename(std::string_view plain,
-                                       std::string *cipher_out) const {
+                                       std::string *cipher_out, int ver) const {
   if (!valid_ || !cipher_out) return false;
   if (!encrypt_names_) {
     *cipher_out = std::string(plain);
     return true;
   }
+  const int v = (ver == 0) ? format_version_ : ver;
+  const uint8_t *nkey = (v == 2) ? v2_name_key_ : v1_name_key_;
+  const uint8_t *mkey = (v == 2) ? v2_name_mac_key_ : v1_name_mac_key_;
+  const char *pfx = (v == 2) ? kEncNamePrefixV2 : kEncNamePrefixV1;
+
   uint8_t mac[EVP_MAX_MD_SIZE] = {};
   unsigned int mac_len = 0;
-  if (!HMAC(EVP_sha256(), name_mac_key_, sizeof(name_mac_key_),
+  if (!HMAC(EVP_sha256(), mkey, 32,
             reinterpret_cast<const unsigned char *>(plain.data()), plain.size(),
             mac, &mac_len) ||
       mac_len < kIvSize) {
@@ -983,29 +1407,45 @@ bool CloudDriveCrypt::encrypt_filename(std::string_view plain,
   std::vector<uint8_t> raw(kIvSize + plain.size());
   std::memcpy(raw.data(), mac, kIvSize);
   if (!plain.empty()) {
-    if (!aes256_ctr_apply(name_key_, raw.data(), 0,
+    if (!aes256_ctr_apply(nkey, raw.data(), 0,
                           reinterpret_cast<const uint8_t *>(plain.data()),
                           raw.data() + kIvSize, plain.size())) {
       return false;
     }
   }
-  *cipher_out = std::string(kEncNamePrefix) +
-                base64url_encode_nopad(raw.data(), raw.size());
+  *cipher_out =
+      std::string(pfx) + base64url_encode_nopad(raw.data(), raw.size());
   return true;
 }
 
 bool CloudDriveCrypt::decrypt_filename(std::string_view cipher,
-                                       std::string *plain_out) const {
+                                       std::string *plain_out,
+                                       int *version_out) const {
   if (!valid_ || !plain_out) return false;
   if (!encrypt_names_) {
     *plain_out = std::string(cipher);
+    if (version_out) *version_out = format_version_;
     return true;
   }
-  const size_t pfx_len = std::strlen(kEncNamePrefix);
-  if (cipher.size() <= pfx_len ||
-      cipher.compare(0, pfx_len, kEncNamePrefix) != 0) {
+  int ver = 0;
+  size_t pfx_len = 0;
+  const size_t v2_len = std::strlen(kEncNamePrefixV2);
+  const size_t v1_len = std::strlen(kEncNamePrefixV1);
+  if (cipher.size() > v2_len &&
+      cipher.compare(0, v2_len, kEncNamePrefixV2) == 0) {
+    ver = 2;
+    pfx_len = v2_len;
+  } else if (cipher.size() > v1_len &&
+             cipher.compare(0, v1_len, kEncNamePrefixV1) == 0) {
+    ver = 1;
+    pfx_len = v1_len;
+  } else {
     return false;
   }
+
+  const uint8_t *nkey = (ver == 2) ? v2_name_key_ : v1_name_key_;
+  const uint8_t *mkey = (ver == 2) ? v2_name_mac_key_ : v1_name_mac_key_;
+
   std::vector<uint8_t> raw;
   if (!base64url_decode_nopad(cipher.substr(pfx_len), &raw) ||
       raw.size() < kIvSize) {
@@ -1014,14 +1454,14 @@ bool CloudDriveCrypt::decrypt_filename(std::string_view cipher,
   const size_t plen = raw.size() - kIvSize;
   std::string plain(plen, '\0');
   if (plen > 0) {
-    if (!aes256_ctr_apply(name_key_, raw.data(), 0, raw.data() + kIvSize,
+    if (!aes256_ctr_apply(nkey, raw.data(), 0, raw.data() + kIvSize,
                           reinterpret_cast<uint8_t *>(plain.data()), plen)) {
       return false;
     }
   }
   uint8_t mac[EVP_MAX_MD_SIZE] = {};
   unsigned int mac_len = 0;
-  if (!HMAC(EVP_sha256(), name_mac_key_, sizeof(name_mac_key_),
+  if (!HMAC(EVP_sha256(), mkey, 32,
             reinterpret_cast<const unsigned char *>(plain.data()), plain.size(),
             mac, &mac_len) ||
       mac_len < kIvSize) {
@@ -1031,19 +1471,30 @@ bool CloudDriveCrypt::decrypt_filename(std::string_view cipher,
     return false;
   }
   *plain_out = std::move(plain);
+  if (version_out) *version_out = ver;
   return true;
 }
 
-bool CloudDriveCrypt::generate_header(uint8_t header_out[kHeaderSize]) const {
+bool CloudDriveCrypt::generate_header(uint8_t header_out[kHeaderSize],
+                                      int ver) const {
   if (!valid_) return false;
-  std::memcpy(header_out, kMagicBytes, kMagicSize);
+  const int v = (ver == 0) ? format_version_ : ver;
+  std::memcpy(header_out, (v == 2) ? kMagicV2Bytes : kMagicV1Bytes, kMagicSize);
   return RAND_bytes(header_out + kMagicSize, static_cast<int>(kIvSize)) == 1;
 }
 
 bool CloudDriveCrypt::parse_header(const uint8_t header[kHeaderSize],
-                                   uint8_t iv_out[kIvSize]) {
-  if (std::memcmp(header, kMagicBytes, kMagicSize) != 0) return false;
+                                   uint8_t iv_out[kIvSize], int *version_out) {
+  int ver = 0;
+  if (std::memcmp(header, kMagicV2Bytes, kMagicSize) == 0) {
+    ver = 2;
+  } else if (std::memcmp(header, kMagicV1Bytes, kMagicSize) == 0) {
+    ver = 1;
+  } else {
+    return false;
+  }
   std::memcpy(iv_out, header + kMagicSize, kIvSize);
+  if (version_out) *version_out = ver;
   return true;
 }
 
@@ -1051,7 +1502,110 @@ bool CloudDriveCrypt::ctr_xor_at(const uint8_t base_iv[kIvSize],
                                  uint64_t plain_offset, const uint8_t *in,
                                  uint8_t *out, size_t len) const {
   if (!valid_) return false;
-  return aes256_ctr_apply(content_key_, base_iv, plain_offset, in, out, len);
+  return aes256_ctr_apply(v1_content_key_, base_iv, plain_offset, in, out, len);
+}
+
+bool CloudDriveCrypt::derive_v2_file_key(const uint8_t file_nonce[kIvSize],
+                                         uint8_t file_key_out[32]) const {
+  if (!valid_ || !file_nonce || !file_key_out) return false;
+  static constexpr char kLabel[] = "ossfs2-file-key-v2:";
+  uint8_t msg[sizeof(kLabel) - 1 + kIvSize];
+  std::memcpy(msg, kLabel, sizeof(kLabel) - 1);
+  std::memcpy(msg + sizeof(kLabel) - 1, file_nonce, kIvSize);
+  uint8_t mac[EVP_MAX_MD_SIZE] = {};
+  unsigned int mac_len = 0;
+  bool ok =
+      (HMAC(EVP_sha256(), v2_master_content_key_, sizeof(v2_master_content_key_),
+            msg, sizeof(msg), mac, &mac_len) != nullptr &&
+       mac_len >= 32);
+  if (ok) {
+    std::memcpy(file_key_out, mac, 32);
+  }
+  OPENSSL_cleanse(mac, sizeof(mac));
+  return ok;
+}
+
+bool CloudDriveCrypt::v2_encrypt_chunk(const uint8_t file_key[32],
+                                       const uint8_t file_nonce[kIvSize],
+                                       uint64_t chunk_idx, bool is_final,
+                                       const uint8_t *plain, size_t plain_len,
+                                       uint8_t *cipher_and_tag_out) const {
+  if (!valid_ || !file_key || !file_nonce || !cipher_and_tag_out ||
+      plain_len == 0 || plain_len > kV2ChunkPlainSize) {
+    return false;
+  }
+  uint8_t chunk_iv[kGcmIvSize];
+  uint8_t aad[kV2AadSize];
+  build_v2_chunk_iv_and_aad(file_nonce, chunk_idx, is_final, chunk_iv, aad);
+
+  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+  if (!ctx) return false;
+  bool ok = false;
+  int outl = 0;
+  int finl = 0;
+  if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) ==
+          1 &&
+      EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN,
+                          static_cast<int>(kGcmIvSize), nullptr) == 1 &&
+      EVP_EncryptInit_ex(ctx, nullptr, nullptr, file_key, chunk_iv) == 1 &&
+      EVP_EncryptUpdate(ctx, nullptr, &outl, aad,
+                        static_cast<int>(sizeof(aad))) == 1 &&
+      EVP_EncryptUpdate(ctx, cipher_and_tag_out, &outl, plain,
+                        static_cast<int>(plain_len)) == 1 &&
+      static_cast<size_t>(outl) == plain_len &&
+      EVP_EncryptFinal_ex(ctx, cipher_and_tag_out + outl, &finl) == 1 &&
+      finl == 0 &&
+      EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG,
+                          static_cast<int>(kV2TagSize),
+                          cipher_and_tag_out + plain_len) == 1) {
+    ok = true;
+  }
+  EVP_CIPHER_CTX_free(ctx);
+  return ok;
+}
+
+bool CloudDriveCrypt::v2_decrypt_chunk(const uint8_t file_key[32],
+                                       const uint8_t file_nonce[kIvSize],
+                                       uint64_t chunk_idx, bool is_final,
+                                       const uint8_t *cipher_and_tag,
+                                       size_t cipher_and_tag_len,
+                                       uint8_t *plain_out) const {
+  if (!valid_ || !file_key || !file_nonce || !cipher_and_tag || !plain_out ||
+      cipher_and_tag_len <= kV2TagSize ||
+      cipher_and_tag_len > kV2ChunkCipherSize) {
+    return false;
+  }
+  const size_t plain_len = cipher_and_tag_len - kV2TagSize;
+  uint8_t chunk_iv[kGcmIvSize];
+  uint8_t aad[kV2AadSize];
+  build_v2_chunk_iv_and_aad(file_nonce, chunk_idx, is_final, chunk_iv, aad);
+
+  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+  if (!ctx) return false;
+  bool ok = false;
+  int outl = 0;
+  int finl = 0;
+  if (EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) ==
+          1 &&
+      EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN,
+                          static_cast<int>(kGcmIvSize), nullptr) == 1 &&
+      EVP_DecryptInit_ex(ctx, nullptr, nullptr, file_key, chunk_iv) == 1 &&
+      EVP_DecryptUpdate(ctx, nullptr, &outl, aad,
+                        static_cast<int>(sizeof(aad))) == 1 &&
+      EVP_DecryptUpdate(ctx, plain_out, &outl, cipher_and_tag,
+                        static_cast<int>(plain_len)) == 1 &&
+      static_cast<size_t>(outl) == plain_len &&
+      EVP_CIPHER_CTX_ctrl(
+          ctx, EVP_CTRL_GCM_SET_TAG, static_cast<int>(kV2TagSize),
+          const_cast<uint8_t *>(cipher_and_tag + plain_len)) == 1 &&
+      EVP_DecryptFinal_ex(ctx, plain_out + outl, &finl) == 1 && finl == 0) {
+    ok = true;
+  }
+  EVP_CIPHER_CTX_free(ctx);
+  if (!ok) {
+    OPENSSL_cleanse(plain_out, plain_len);
+  }
+  return ok;
 }
 
 std::unique_ptr<ICloudDriveApi> new_crypt_cloud_drive_api(

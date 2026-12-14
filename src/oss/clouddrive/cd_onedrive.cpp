@@ -83,10 +83,12 @@ class QuickXorUploadSource : public UploadSource {
     return r;
   }
   int raw_fd() const override {
-    return inner_->raw_fd();
+    // Do not forward inner_->raw_fd(): plaintext HTTP sendfile() would bypass
+    // pread() and prevent QuickXorHash from hashing uploaded bytes.
+    return -1;
   }
   off_t raw_offset() const override {
-    return inner_->raw_offset();
+    return 0;
   }
   bool complete() const {
     return hashed_up_to_ == inner_->size();

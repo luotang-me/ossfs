@@ -61,6 +61,19 @@ std::string sha256_bytes_hex(std::string_view input) {
   return to_hex(digest, dlen);
 }
 
+bool is_fast_fingerprint(std::string_view s) {
+  return s.size() >= 5 && s.compare(0, 5, "fast:") == 0;
+}
+
+int compute_file_sha256(const std::string &path, uint64_t size,
+                        std::string *hex_out) {
+  int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return -errno;
+  int r = compute_fd_sha256(fd, size, hex_out);
+  ::close(fd);
+  return r;
+}
+
 int mkdir_p(const std::string &path, mode_t mode) {
   if (path.empty()) return -EINVAL;
   size_t pos = 0;
@@ -76,9 +89,36 @@ int mkdir_p(const std::string &path, mode_t mode) {
     if (slash == std::string::npos) break;
     pos = slash;
   }
-  struct stat st;
-  if (::stat(path.c_str(), &st) != 0) return -errno;
+  struct stat st {};
+  if (::lstat(path.c_str(), &st) != 0) return -errno;
+  if (S_ISLNK(st.st_mode)) return -ELOOP;
   if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+  uid_t euid = ::geteuid();
+  if (st.st_uid != euid && st.st_uid != 0) {
+    LOG_ERROR("refusing journal dir ` owned by uid ` (expected `)", path,
+              st.st_uid, euid);
+    return -EACCES;
+  }
+  if ((st.st_mode & 0022) != 0) {
+    if (st.st_uid != euid) {
+      LOG_ERROR("refusing group/world-writable journal dir ` owned by uid `",
+                path, st.st_uid);
+      return -EACCES;
+    }
+    int dfd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return -errno;
+    struct stat fst {};
+    int r = 0;
+    if (::fstat(dfd, &fst) != 0) {
+      r = -errno;
+    } else if (fst.st_dev != st.st_dev || fst.st_ino != st.st_ino) {
+      r = -ELOOP;
+    } else if (::fchmod(dfd, mode & 0700) != 0) {
+      r = -errno;
+    }
+    ::close(dfd);
+    if (r < 0) return r;
+  }
   return 0;
 }
 
@@ -439,23 +479,32 @@ int UploadJournal::check_free_space(uint64_t needed_bytes) const {
 void UploadJournal::collect_excess_terminal_locked(
     std::vector<std::string> *to_remove) {
   if (max_failed_entries_ == 0 || !to_remove) return;
-  std::vector<std::pair<time_t, std::string>> terminal;
+  // Never auto-prune JournalState::kConflict entries: they preserve the user's
+  // only local copy of conflicting edits until explicitly resolved via
+  // cd-resolve-conflict. Only cap terminal kFailed entries.
+  std::vector<std::pair<time_t, std::string>> failed;
+  size_t conflict_count = 0;
   for (const auto &[id, entry] : entries_) {
-    if (entry.state == JournalState::kConflict ||
-        entry.state == JournalState::kFailed) {
-      terminal.emplace_back(entry.updated_at, id);
+    if (entry.state == JournalState::kFailed) {
+      failed.emplace_back(entry.updated_at, id);
+    } else if (entry.state == JournalState::kConflict) {
+      ++conflict_count;
     }
   }
-  if (terminal.size() <= max_failed_entries_) return;
-  std::sort(terminal.begin(), terminal.end(),
+  if (conflict_count > max_failed_entries_) {
+    LOG_WARN("cloud drive journal has ` unresolved conflict entries (exceeds max_failed_entries=`); preserving all conflict copies until resolved via cd-resolve-conflict",
+             conflict_count, max_failed_entries_);
+  }
+  if (failed.size() <= max_failed_entries_) return;
+  std::sort(failed.begin(), failed.end(),
             [](const auto &a, const auto &b) {
               return a.first < b.first ||
                      (a.first == b.first && a.second < b.second);
             });
-  size_t excess = terminal.size() - static_cast<size_t>(max_failed_entries_);
+  size_t excess = failed.size() - static_cast<size_t>(max_failed_entries_);
   for (size_t i = 0; i < excess; i++) {
-    entries_.erase(terminal[i].second);
-    to_remove->push_back(terminal[i].second);
+    entries_.erase(failed[i].second);
+    to_remove->push_back(failed[i].second);
   }
 }
 
@@ -1061,11 +1110,53 @@ void UploadJournal::mark_retry_pending(const std::string &entry_id, int err,
 
 void UploadJournal::mark_conflict(const std::string &entry_id,
                                   const std::string &remote_version, int err) {
+  // Under fast_fingerprint mode, content_sha256 is "fast:<size>", which cannot
+  // distinguish two distinct same-size edits. Upgrade any involved conflict
+  // candidate to a real SHA-256 digest outside mu_ before deduplicating.
+  std::vector<std::pair<std::string, uint64_t>> need_real_hash;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    auto it = entries_.find(entry_id);
+    if (it == entries_.end()) return;
+    if (is_fast_fingerprint(it->second.content_sha256)) {
+      need_real_hash.emplace_back(entry_id, it->second.file_size);
+    }
+    for (const auto &[other_id, other] : entries_) {
+      if (other_id == entry_id) continue;
+      if (other.state == JournalState::kConflict &&
+          other.path == it->second.path &&
+          other.expected_version == it->second.expected_version &&
+          other.remote_version == remote_version &&
+          is_fast_fingerprint(other.content_sha256)) {
+        need_real_hash.emplace_back(other_id, other.file_size);
+      }
+    }
+  }
+  std::vector<std::pair<std::string, std::string>> computed_hashes;
+  for (const auto &[id, sz] : need_real_hash) {
+    std::string real_hex;
+    if (compute_file_sha256(data_path(id), sz, &real_hex) == 0 &&
+        !real_hex.empty()) {
+      computed_hashes.emplace_back(id, std::move(real_hex));
+    }
+  }
+
   std::string duplicate_to_remove;
   std::vector<std::string> pruned;
   std::string preserved_data;
   {
     std::lock_guard<std::mutex> l(mu_);
+    for (const auto &[id, real_hex] : computed_hashes) {
+      auto hit = entries_.find(id);
+      if (hit != entries_.end() &&
+          is_fast_fingerprint(hit->second.content_sha256)) {
+        hit->second.content_sha256 = real_hex;
+        if (hit->second.state == JournalState::kConflict) {
+          persist_entry_locked(hit->second);
+        }
+      }
+    }
+
     in_flight_.erase(entry_id);
     cancel_tokens_.erase(entry_id);
     auto it = entries_.find(entry_id);
@@ -1078,20 +1169,28 @@ void UploadJournal::mark_conflict(const std::string &entry_id,
     }
 
     // Deduplicate against an identical existing conflict (e.g. fsync followed
-    // immediately by close/release on the same dirty handle).
-    for (auto &[other_id, other] : entries_) {
-      if (other_id == entry_id) continue;
-      if (other.state == JournalState::kConflict &&
-          other.path == it->second.path &&
-          other.expected_version == it->second.expected_version &&
-          other.remote_version == remote_version &&
-          other.content_sha256 == it->second.content_sha256) {
-        other.updated_at = time(nullptr);
-        persist_entry_locked(other);
-        duplicate_to_remove = entry_id;
-        preserved_data = data_path(other_id);
-        entries_.erase(it);
-        break;
+    // immediately by close/release on the same dirty handle), but NEVER on
+    // synthetic "fast:<size>" fingerprints or empty digests.
+    const bool can_dedup_cur =
+        !it->second.content_sha256.empty() &&
+        !is_fast_fingerprint(it->second.content_sha256);
+    if (can_dedup_cur) {
+      for (auto &[other_id, other] : entries_) {
+        if (other_id == entry_id) continue;
+        if (other.state == JournalState::kConflict &&
+            other.path == it->second.path &&
+            other.expected_version == it->second.expected_version &&
+            other.remote_version == remote_version &&
+            !other.content_sha256.empty() &&
+            !is_fast_fingerprint(other.content_sha256) &&
+            other.content_sha256 == it->second.content_sha256) {
+          other.updated_at = time(nullptr);
+          persist_entry_locked(other);
+          duplicate_to_remove = entry_id;
+          preserved_data = data_path(other_id);
+          entries_.erase(it);
+          break;
+        }
       }
     }
 
