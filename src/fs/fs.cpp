@@ -172,6 +172,12 @@ OssFs::~OssFs() {
   DELETE_VAR(creds_provider_);
 
   {
+    std::lock_guard<std::mutex> lk(stateless_dh_mu_);
+    stateless_dh_lru_.clear();
+    stateless_dh_index_.clear();
+  }
+
+  {
     std::lock_guard<std::mutex> l(inodes_map_lck_);
     LOG_INFO("Remained inodes number: `", global_inodes_map_.size());
     for (auto &it : global_inodes_map_) {
@@ -908,9 +914,30 @@ int OssFs::rename(uint64_t old_parent, std::string_view old_name,
   }
   if (src_node->is_stale) return -ESTALE;
 
-  return do_rename_locked(o_parent, n_parent, src_node, old_name, new_name,
-                          new_parent, ref.ref1.parent_path,
-                          ref.ref2.parent_path, flags);
+  const uint64_t src_dir_nodeid = src_node->is_dir() ? src_node->nodeid : 0;
+  int r = do_rename_locked(o_parent, n_parent, src_node, old_name, new_name,
+                           new_parent, ref.ref1.parent_path,
+                           ref.ref2.parent_path, flags);
+  if (r == 0) {
+    o_parent->stateless_eof_off.store(-1, std::memory_order_release);
+    o_parent->stateless_eof_ms.store(0, std::memory_order_release);
+    n_parent->stateless_eof_off.store(-1, std::memory_order_release);
+    n_parent->stateless_eof_ms.store(0, std::memory_order_release);
+    if (src_dir_nodeid != 0) {
+      auto *sdir = static_cast<DirInode *>(src_node);
+      sdir->stateless_eof_off.store(-1, std::memory_order_release);
+      sdir->stateless_eof_ms.store(0, std::memory_order_release);
+    }
+  }
+  scwl.unlock();
+  if (swl.owns_lock()) swl.unlock();
+  fwl.unlock();
+  if (r == 0) {
+    evict_stateless_dir_handle(old_parent);
+    if (new_parent != old_parent) evict_stateless_dir_handle(new_parent);
+    if (src_dir_nodeid != 0) evict_stateless_dir_handle(src_dir_nodeid);
+  }
+  return r;
 }
 
 // Caller must hold the unique inode_lock of both parents (locked in nodeid
@@ -1526,37 +1553,50 @@ int OssFs::readdir(uint64_t nodeid, off_t off, void *dh,
     }
   }
 
+  const off_t start = (off >= 2) ? (off - 2) : 0;
   std::unique_ptr<OssDirHandle> transient_dh;
+  bool reused_stashed_dh = false;
+  bool reused_was_plus = false;
   OssDirHandle *odh = static_cast<OssDirHandle *>(dh);
   if (stateless) {
-    transient_dh = std::make_unique<OssDirHandle>(
-        this, parent_inode, ref.inode_path, options_.readdir_remember_count);
+    if (start > 0) {
+      transient_dh = pop_stateless_dir_handle(
+          nodeid, parent_inode, ref.inode_path, readdirplus, start, now_ms,
+          &reused_was_plus);
+      if (transient_dh) {
+        reused_stashed_dh = true;
+      }
+    }
+    if (!transient_dh) {
+      transient_dh = std::make_unique<OssDirHandle>(
+          this, parent_inode, ref.inode_path, options_.readdir_remember_count);
+    }
     odh = transient_dh.get();
   }
   DEFER({
     if (transient_dh) {
-      std::unordered_set<uint64_t> redundant_set;
-      transient_dh->get_pending_fill_nodeids(redundant_set);
-      for (uint64_t rid : redundant_set) {
-        try_invalidate_inode(rid, 1 /*nlookup*/, false /*recursive*/);
-      }
+      release_stateless_dir_handle(std::move(transient_dh));
     }
   });
 
-  off_t start = (off >= 2) ? (off - 2) : 0;
   if (!stateless && odh->get_full_path() != ref.inode_path) {
     // renamed_dir() is called between two readdir() calls.
     // odh->full_path is changed and odh->last_marker is invalid now.
     return -ESTALE;
   }
 
+  bool stateless_has_more = false;
+  off_t stateless_end_off = 0;
   if (readdirplus) {
     std::unique_lock<std::shared_mutex> pwl(parent_inode->inode_lock);
     if (parent_inode->is_stale) return -ESTALE;
 
     r = seek_dir_plus(parent_inode, odh, start, is_interrupted, interrupted_ctx,
-                      stateless);
+                      stateless && !reused_stashed_dh);
     if (r != 0) return r;
+    if (reused_stashed_dh && !reused_was_plus) {
+      construct_inodes_if_needed(parent_inode, odh);
+    }
 
     std::unordered_set<std::string> filled_names;
     auto *names_out =
@@ -1572,10 +1612,15 @@ int OssFs::readdir(uint64_t nodeid, off_t off, void *dh,
         mark_ghost_children_stale(parent_inode, &filled_names);
       }
     }
-    if (stateless && r == 0 && odh->get() == nullptr) {
-      parent_inode->stateless_eof_ms.store(now_ms, std::memory_order_release);
-      parent_inode->stateless_eof_off.store(
-          static_cast<int64_t>(odh->telldir() + 2), std::memory_order_release);
+    if (stateless) {
+      stateless_has_more = (odh->get() != nullptr);
+      stateless_end_off = odh->telldir();
+      if (r == 0 && !stateless_has_more) {
+        parent_inode->stateless_eof_ms.store(now_ms, std::memory_order_release);
+        parent_inode->stateless_eof_off.store(
+            static_cast<int64_t>(stateless_end_off + 2),
+            std::memory_order_release);
+      }
     }
   } else {
     std::shared_lock<std::shared_mutex> prl(parent_inode->inode_lock);
@@ -1584,7 +1629,7 @@ int OssFs::readdir(uint64_t nodeid, off_t off, void *dh,
     std::lock_guard<std::mutex> lk(odh->dir_lock_);
 
     r = seek_dir(parent_inode, odh, start, is_interrupted, interrupted_ctx,
-                 stateless);
+                 stateless && !reused_stashed_dh);
     if (r != 0) return r;
 
     FAULT_INJECTION(FI_Readdir_Delay_Noplus, []() {
@@ -1592,14 +1637,142 @@ int OssFs::readdir(uint64_t nodeid, off_t off, void *dh,
     });
 
     r = readdir_fill(parent_inode, odh, filler, filler_ctx);
-    if (stateless && r == 0 && odh->get() == nullptr) {
-      parent_inode->stateless_eof_ms.store(now_ms, std::memory_order_release);
-      parent_inode->stateless_eof_off.store(
-          static_cast<int64_t>(odh->telldir() + 2), std::memory_order_release);
+    if (stateless) {
+      stateless_has_more = (odh->get() != nullptr);
+      stateless_end_off = odh->telldir();
+      if (r == 0 && !stateless_has_more) {
+        parent_inode->stateless_eof_ms.store(now_ms, std::memory_order_release);
+        parent_inode->stateless_eof_off.store(
+            static_cast<int64_t>(stateless_end_off + 2),
+            std::memory_order_release);
+      }
+    }
+  }
+
+  if (stateless) {
+    if ((r == 0 || r == -ENOSPC) && stateless_has_more &&
+        stateless_end_off > start) {
+      stash_stateless_dir_handle(nodeid, parent_inode, ref.inode_path,
+                                 readdirplus, now_ms, std::move(transient_dh));
+    } else if (!reused_stashed_dh && r == 0 && start == 0) {
+      evict_stateless_dir_handle(nodeid);
     }
   }
 
   return r;
+}
+
+void OssFs::release_stateless_dir_handle(std::unique_ptr<OssDirHandle> dh) {
+  if (!dh) return;
+  std::unordered_set<uint64_t> redundant_set;
+  {
+    std::lock_guard<std::mutex> lk(dh->dir_lock_);
+    dh->get_pending_fill_nodeids(redundant_set);
+  }
+  dh.reset();
+  for (uint64_t rid : redundant_set) {
+    try_invalidate_inode(rid, 1 /*nlookup*/, false /*recursive*/);
+  }
+}
+
+std::unique_ptr<OssDirHandle> OssFs::pop_stateless_dir_handle(
+    uint64_t nodeid, DirInode *inode_ptr, std::string_view full_path,
+    bool readdirplus, off_t start, uint64_t now_ms,
+    bool *was_readdirplus_out) {
+  if (was_readdirplus_out) *was_readdirplus_out = false;
+  const uint64_t ttl_ms =
+      std::max<uint64_t>(options_.attr_timeout, 5ULL) * 1000ULL;
+  std::unique_ptr<OssDirHandle> expired_or_mismatch;
+  std::unique_ptr<OssDirHandle> matched;
+  bool matched_was_plus = false;
+  {
+    std::lock_guard<std::mutex> lk(stateless_dh_mu_);
+    auto it = stateless_dh_index_.find(nodeid);
+    if (it == stateless_dh_index_.end()) return nullptr;
+    auto &entry = *(it->second);
+    const bool alive =
+        entry.dh != nullptr && entry.inode_ptr == inode_ptr &&
+        entry.full_path == full_path && now_ms >= entry.stash_ms &&
+        (now_ms - entry.stash_ms) <= ttl_ms;
+    if (!alive) {
+      expired_or_mismatch = std::move(entry.dh);
+      stateless_dh_lru_.erase(it->second);
+      stateless_dh_index_.erase(it);
+    } else if (entry.dh->telldir() == start) {
+      // Allow seamless continuation across READDIRPLUS_AUTO mode switches
+      // (plus=1 on page 1 -> plus=0 on page 2, or vice versa).
+      matched = std::move(entry.dh);
+      matched_was_plus = entry.readdirplus;
+      stateless_dh_lru_.erase(it->second);
+      stateless_dh_index_.erase(it);
+    } else {
+      return nullptr;
+    }
+  }
+  if (expired_or_mismatch) {
+    release_stateless_dir_handle(std::move(expired_or_mismatch));
+    return nullptr;
+  }
+  if (matched) {
+    if (matched_was_plus && !readdirplus) {
+      // Switching from READDIRPLUS to plain READDIR: release unused
+      // pre-constructed pending_fill_nodeids outside all locks.
+      std::unordered_set<uint64_t> redundant_set;
+      {
+        std::lock_guard<std::mutex> lk(matched->dir_lock_);
+        matched->get_pending_fill_nodeids(redundant_set);
+      }
+      for (uint64_t rid : redundant_set) {
+        try_invalidate_inode(rid, 1 /*nlookup*/, false /*recursive*/);
+      }
+    }
+    if (was_readdirplus_out) *was_readdirplus_out = matched_was_plus;
+  }
+  return matched;
+}
+
+void OssFs::stash_stateless_dir_handle(uint64_t nodeid, DirInode *inode_ptr,
+                                       const std::string &full_path,
+                                       bool readdirplus, uint64_t stash_ms,
+                                       std::unique_ptr<OssDirHandle> dh) {
+  if (!dh) return;
+  std::vector<std::unique_ptr<OssDirHandle>> to_release;
+  {
+    std::lock_guard<std::mutex> lk(stateless_dh_mu_);
+    auto it = stateless_dh_index_.find(nodeid);
+    if (it != stateless_dh_index_.end()) {
+      if (it->second->dh) to_release.push_back(std::move(it->second->dh));
+      stateless_dh_lru_.erase(it->second);
+      stateless_dh_index_.erase(it);
+    }
+    while (stateless_dh_lru_.size() >= kMaxStashedStatelessDirHandles) {
+      auto &back = stateless_dh_lru_.back();
+      if (back.dh) to_release.push_back(std::move(back.dh));
+      stateless_dh_index_.erase(back.nodeid);
+      stateless_dh_lru_.pop_back();
+    }
+    stateless_dh_lru_.push_front(StashedStatelessDirHandle{
+        nodeid, inode_ptr, full_path, readdirplus, stash_ms, std::move(dh)});
+    stateless_dh_index_[nodeid] = stateless_dh_lru_.begin();
+  }
+  for (auto &old_dh : to_release) {
+    release_stateless_dir_handle(std::move(old_dh));
+  }
+}
+
+void OssFs::evict_stateless_dir_handle(uint64_t nodeid) {
+  std::unique_ptr<OssDirHandle> evicted;
+  {
+    std::lock_guard<std::mutex> lk(stateless_dh_mu_);
+    auto it = stateless_dh_index_.find(nodeid);
+    if (it == stateless_dh_index_.end()) return;
+    evicted = std::move(it->second->dh);
+    stateless_dh_lru_.erase(it->second);
+    stateless_dh_index_.erase(it);
+  }
+  if (evicted) {
+    release_stateless_dir_handle(std::move(evicted));
+  }
 }
 
 int OssFs::releasedir(uint64_t nodeid, void *dh) {
@@ -1711,10 +1884,21 @@ int OssFs::rmdir(uint64_t parent, std::string_view name) {
     return r;
   }
 
+  const uint64_t child_nodeid = child->nodeid;
   {
-    std::lock_guard<std::mutex> l(inodes_map_lck_);
+    std::lock_guard<std::mutex> ml(inodes_map_lck_);
     child->is_stale = true;
   }
+  static_cast<DirInode *>(child)->stateless_eof_off.store(
+      -1, std::memory_order_release);
+  static_cast<DirInode *>(child)->stateless_eof_ms.store(
+      0, std::memory_order_release);
+  parent_inode->stateless_eof_off.store(-1, std::memory_order_release);
+  parent_inode->stateless_eof_ms.store(0, std::memory_order_release);
+  l.unlock();
+  pl.unlock();
+  evict_stateless_dir_handle(child_nodeid);
+  evict_stateless_dir_handle(parent);
   return 0;
 }
 
@@ -3210,7 +3394,10 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
 
     cl.unlock();
     // [WARNING] DO NOT delete inode inside inode->lock
-    if (need_delete_inode) delete inode;
+    if (need_delete_inode) {
+      if (inode->is_dir()) evict_stateless_dir_handle(inode->nodeid);
+      delete inode;
+    }
     return 0;
   }
 
@@ -3246,6 +3433,7 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
   pl.unlock();
   // [WARNING] DO NOT delete inode inside inode->lock
   if (need_delete_inode) {
+    if (inode->is_dir()) evict_stateless_dir_handle(inode->nodeid);
     delete inode;
 
     if (recursive) {
@@ -4404,13 +4592,18 @@ void OssFs::invalidate_cloud_drive_paths(
 
   for (const auto &t : targets) {
     bool inval_file_pages = false;
+    bool is_dir = false;
     auto ref = get_inode_ref(t.nodeid, InodeRefPathType::kPathTypeNone);
     if (ref.inode) {
       {
         std::unique_lock<std::shared_mutex> wl(ref.inode->inode_lock);
         ref.inode->attr_time = 0;
         if (ref.inode->is_dir()) {
-          static_cast<DirInode *>(ref.inode)->kernel_readdir_cache_time = {};
+          is_dir = true;
+          auto *di = static_cast<DirInode *>(ref.inode);
+          di->kernel_readdir_cache_time = {};
+          di->stateless_eof_off.store(-1, std::memory_order_release);
+          di->stateless_eof_ms.store(0, std::memory_order_release);
         } else if (ref.inode->is_file()) {
           auto *fi = static_cast<FileInode *>(ref.inode);
           if (!fi->is_dirty) {
@@ -4421,15 +4614,22 @@ void OssFs::invalidate_cloud_drive_paths(
       }
       return_inode_ref(ref);
     }
-    if (fuse_se_ != nullptr && t.nodeid != kMountPointNodeId) {
-      if (inval_file_pages) {
+    if (is_dir) {
+      evict_stateless_dir_handle(t.nodeid);
+    }
+    if (fuse_se_ != nullptr) {
+      if (inval_file_pages || is_dir) {
+        // Under FUSE_CAP_NO_OPENDIR_SUPPORT, opendir never runs so notifying
+        // the kernel on directory inodes (including root '/') is required to
+        // flush cached directory entries and attributes.
         int ir = fuse_lowlevel_notify_inval_inode(fuse_se_, t.nodeid, 0, 0);
         if (ir != 0 && ir != -ENOENT) {
           LOG_DEBUG("fuse_lowlevel_notify_inval_inode(`) returned `", t.nodeid,
                     ir);
         }
       }
-      if (t.parent_nodeid != 0 && !t.name.empty()) {
+      if (t.nodeid != kMountPointNodeId && t.parent_nodeid != 0 &&
+          !t.name.empty()) {
         reverse_invalidate_kernel_entry(
             DentryView{t.parent_nodeid, t.nodeid, t.name});
       }

@@ -79,7 +79,7 @@ static std::atomic<bool> g_has_upgraded_dir_fhs{false};
 
 static inline void register_live_dir_fh(uint64_t raw_fh, uint64_t nodeid) {
   std::lock_guard<std::mutex> lk(g_live_dir_fhs_mu);
-  g_live_dir_fhs[raw_fh] = FuseLiveDirHandleInfo{raw_fh, nodeid};
+  g_live_dir_fhs[raw_fh] = FuseLiveDirHandleInfo{raw_fh, nodeid, false};
 }
 
 static inline void unregister_live_dir_fh(uint64_t raw_fh) {
@@ -87,19 +87,27 @@ static inline void unregister_live_dir_fh(uint64_t raw_fh) {
   g_live_dir_fhs.erase(raw_fh);
 }
 
-static inline void *resolve_fuse_dir_fh(uint64_t raw_fh) {
+static inline void *resolve_fuse_dir_fh(uint64_t raw_fh,
+                                        bool *is_dead = nullptr) {
+  if (is_dead) *is_dead = false;
   if (__builtin_expect(g_has_upgraded_dir_fhs.load(std::memory_order_acquire),
                        0)) {
     std::shared_lock<std::shared_mutex> lk(g_upgraded_dir_fhs_mu);
     auto it = g_upgraded_dir_fhs.find(raw_fh);
     if (it != g_upgraded_dir_fhs.end()) {
+      if (it->second == nullptr) {
+        if (is_dead) *is_dead = true;
+        return nullptr;
+      }
       return it->second;
     }
   }
   return reinterpret_cast<void *>(raw_fh);
 }
 
-static inline void *take_and_unregister_fuse_dir_fh(uint64_t raw_fh) {
+static inline void *take_and_unregister_fuse_dir_fh(uint64_t raw_fh,
+                                                    bool *is_dead = nullptr) {
+  if (is_dead) *is_dead = false;
   unregister_live_dir_fh(raw_fh);
   if (__builtin_expect(g_has_upgraded_dir_fhs.load(std::memory_order_acquire),
                        0)) {
@@ -111,6 +119,10 @@ static inline void *take_and_unregister_fuse_dir_fh(uint64_t raw_fh) {
       if (g_upgraded_dir_fhs.empty()) {
         g_has_upgraded_dir_fhs.store(false, std::memory_order_release);
       }
+      if (real_fh == nullptr) {
+        if (is_dead) *is_dead = true;
+        return nullptr;
+      }
       return real_fh;
     }
   }
@@ -120,7 +132,7 @@ static inline void *take_and_unregister_fuse_dir_fh(uint64_t raw_fh) {
 static inline void register_live_fh(uint64_t raw_fh, uint64_t nodeid,
                                     int32_t flags) {
   std::lock_guard<std::mutex> lk(g_live_fhs_mu);
-  g_live_fhs[raw_fh] = FuseLiveHandleInfo{raw_fh, nodeid, flags};
+  g_live_fhs[raw_fh] = FuseLiveHandleInfo{raw_fh, nodeid, flags, false};
 }
 
 static inline void unregister_live_fh(uint64_t raw_fh) {
@@ -128,18 +140,25 @@ static inline void unregister_live_fh(uint64_t raw_fh) {
   g_live_fhs.erase(raw_fh);
 }
 
-static inline void *resolve_fuse_fh(uint64_t raw_fh) {
+static inline void *resolve_fuse_fh(uint64_t raw_fh, bool *is_dead = nullptr) {
+  if (is_dead) *is_dead = false;
   if (__builtin_expect(g_has_upgraded_fhs.load(std::memory_order_acquire), 0)) {
     std::shared_lock<std::shared_mutex> lk(g_upgraded_fhs_mu);
     auto it = g_upgraded_fhs.find(raw_fh);
     if (it != g_upgraded_fhs.end()) {
+      if (it->second == nullptr) {
+        if (is_dead) *is_dead = true;
+        return nullptr;
+      }
       return it->second;
     }
   }
   return reinterpret_cast<void *>(raw_fh);
 }
 
-static inline void *take_and_unregister_fuse_fh(uint64_t raw_fh) {
+static inline void *take_and_unregister_fuse_fh(uint64_t raw_fh,
+                                                bool *is_dead = nullptr) {
+  if (is_dead) *is_dead = false;
   unregister_live_fh(raw_fh);
   if (__builtin_expect(g_has_upgraded_fhs.load(std::memory_order_acquire), 0)) {
     std::unique_lock<std::shared_mutex> lk(g_upgraded_fhs_mu);
@@ -150,10 +169,30 @@ static inline void *take_and_unregister_fuse_fh(uint64_t raw_fh) {
       if (g_upgraded_fhs.empty()) {
         g_has_upgraded_fhs.store(false, std::memory_order_release);
       }
+      if (real_fh == nullptr) {
+        if (is_dead) *is_dead = true;
+        return nullptr;
+      }
       return real_fh;
     }
   }
   return reinterpret_cast<void *>(raw_fh);
+}
+
+void *resolve_upgraded_fuse_fh_checked(uint64_t raw_fh, bool *is_dead) {
+  return resolve_fuse_fh(raw_fh, is_dead);
+}
+
+void *take_upgraded_fuse_fh_checked(uint64_t raw_fh, bool *is_dead) {
+  return take_and_unregister_fuse_fh(raw_fh, is_dead);
+}
+
+void *resolve_upgraded_fuse_dir_fh_checked(uint64_t raw_fh, bool *is_dead) {
+  return resolve_fuse_dir_fh(raw_fh, is_dead);
+}
+
+void *take_upgraded_fuse_dir_fh_checked(uint64_t raw_fh, bool *is_dead) {
+  return take_and_unregister_fuse_dir_fh(raw_fh, is_dead);
 }
 
 std::vector<FuseLiveHandleInfo> snapshot_fuse_live_handles() {
@@ -271,6 +310,55 @@ void reset_fuse_loop_handoff_state() {
 static std::atomic<bool> g_passthrough_active{false};
 static OssFileSystem::FusePassthroughTracker g_passthrough_tracker;
 #endif
+
+bool begin_smooth_upgrade_write_pt_freeze() {
+#ifdef FUSE_CAP_PASSTHROUGH
+  if (!g_passthrough_active.load(std::memory_order_acquire)) {
+    return true;
+  }
+  return g_passthrough_tracker.try_begin_write_pt_freeze();
+#else
+  return true;
+#endif
+}
+
+void cancel_smooth_upgrade_write_pt_freeze() {
+#ifdef FUSE_CAP_PASSTHROUGH
+  g_passthrough_tracker.cancel_write_pt_freeze();
+#endif
+}
+
+void snapshot_fuse_passthrough_for_upgrade(
+    std::vector<OssFileSystem::FusePassthroughTracker::UpgradeBackingSnapshot>
+        *backings,
+    std::vector<OssFileSystem::FusePassthroughTracker::UpgradeHandleSnapshot>
+        *handles) {
+#ifdef FUSE_CAP_PASSTHROUGH
+  if (g_passthrough_active.load(std::memory_order_acquire)) {
+    g_passthrough_tracker.snapshot_for_upgrade(backings, handles);
+    return;
+  }
+#endif
+  if (backings) backings->clear();
+  if (handles) handles->clear();
+}
+
+void restore_fuse_passthrough_from_upgrade(
+    const std::vector<
+        OssFileSystem::FusePassthroughTracker::UpgradeBackingSnapshot>
+        &backings,
+    const std::vector<
+        OssFileSystem::FusePassthroughTracker::UpgradeHandleSnapshot>
+        &handles) {
+#ifdef FUSE_CAP_PASSTHROUGH
+  if (g_passthrough_active.load(std::memory_order_acquire)) {
+    g_passthrough_tracker.restore_from_upgrade(backings, handles);
+  }
+#else
+  (void)backings;
+  (void)handles;
+#endif
+}
 
 #ifdef FUSE_CAP_OVER_IO_URING
 static std::atomic<int> g_fuse_loop_threads{32};
@@ -840,8 +928,21 @@ static void ossfs2_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
   LOG_DEBUG("SETATTR. pid: `, ino: `, to_set: `", get_pid(req), ino, to_set);
 
   DECLARE_METRIC_LATENCY(setattr, MetricsType::kFsMetrics);
+  struct fuse_file_info resolved_fi {};
+  struct fuse_file_info *fi_to_pass = fi;
+  if (fi != nullptr && fi->fh != 0) {
+    bool dead_fh = false;
+    void *real_fh = resolve_fuse_fh(fi->fh, &dead_fh);
+    if (dead_fh) {
+      fuse_reply_err(req, ESTALE);
+      return;
+    }
+    resolved_fi = *fi;
+    resolved_fi.fh = reinterpret_cast<uint64_t>(real_fh);
+    fi_to_pass = &resolved_fi;
+  }
   const struct fuse_ctx *ctx = fuse_req_ctx(req);
-  int r = fuse_ll_fs->setattr(ino, attr, to_set, fi, ctx->uid, ctx->gid);
+  int r = fuse_ll_fs->setattr(ino, attr, to_set, fi_to_pass, ctx->uid, ctx->gid);
   if (r == 0) {
 #ifdef FUSE_CAP_PASSTHROUGH
     if ((to_set & FUSE_SET_ATTR_SIZE) &&
@@ -872,7 +973,13 @@ static void ossfs2_fallocate(fuse_req_t req, fuse_ino_t ino, int mode,
     return;
   }
 
-  int r = fuse_ll_fs->fallocate(ino, offset, length, resolve_fuse_fh(fi->fh));
+  bool dead_fh = false;
+  void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
+  if (dead_fh) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  int r = fuse_ll_fs->fallocate(ino, offset, length, fh);
   if (r < 0) {
     LOG_ERROR("fallocate failed, ino: `, offset: `, length: `, r: `", ino,
               offset, length, r);
@@ -1034,10 +1141,12 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
       }
     };
     if (g_passthrough_active.load(std::memory_order_relaxed)) {
-      g_passthrough_tracker.invalidate_inode(fe.ino);
       bool attached_write_pt = false;
+      bool pt_conflict = false;
       if (fuse_options.passthrough_write &&
-          !g_passthrough_tracker.is_disabled() && !(fi->flags & O_APPEND)) {
+          !g_passthrough_tracker.is_disabled() &&
+          !g_passthrough_tracker.is_write_pt_frozen() &&
+          !(fi->flags & O_APPEND)) {
         int backing_fd = -1;
         std::string pt_ver;
         if (fuse_ll_fs->try_open_write_passthrough_backing_fd(
@@ -1056,7 +1165,14 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
             return false;
           };
           bool attached = g_passthrough_tracker.try_attach(
-              fe.ino, fi->fh, pt_ver, open_backing, close_backing, &backing_id);
+              fe.ino, fi->fh, pt_ver, open_backing, close_backing, &backing_id,
+              /*is_write_pt=*/true, &pt_conflict);
+          if (!attached && pt_conflict &&
+              g_passthrough_tracker.wait_for_passthrough_drain(fe.ino, 50)) {
+            attached = g_passthrough_tracker.try_attach(
+                fe.ino, fi->fh, pt_ver, open_backing, close_backing,
+                &backing_id, /*is_write_pt=*/true, &pt_conflict);
+          }
           ::close(backing_fd);
           if (attached && backing_id > 0) {
             fi->backing_id = backing_id;
@@ -1074,7 +1190,19 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
         }
       }
       if (!attached_write_pt) {
-        g_passthrough_tracker.on_non_passthrough_open(fe.ino, fi->fh);
+        if (!g_passthrough_tracker.try_register_non_passthrough(fe.ino,
+                                                                fi->fh)) {
+          if (!g_passthrough_tracker.wait_for_passthrough_drain(fe.ino, 50) ||
+              !g_passthrough_tracker.try_register_non_passthrough(fe.ino,
+                                                                  fi->fh)) {
+            unregister_live_fh(fi->fh);
+            fuse_ll_fs->release(fe.ino, fh);
+            fuse_ll_fs->forget(fe.ino, 1);
+            fuse_reply_err(req, EBUSY);
+            return;
+          }
+        }
+        g_passthrough_tracker.invalidate_inode(fe.ino);
       }
     }
 #endif
@@ -1103,6 +1231,28 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
   LOG_DEBUG("OPEN. pid: `, ino: ` flags: `", get_pid(req), ino, fi->flags);
 
   DECLARE_METRIC_LATENCY(open, MetricsType::kFsMetrics);
+#ifdef FUSE_CAP_PASSTHROUGH
+  const bool pt_active = g_passthrough_active.load(std::memory_order_relaxed);
+  const bool is_ro_passthrough_eligible =
+      ((fi->flags & O_ACCMODE) == O_RDONLY) &&
+      !(fi->flags & (O_TRUNC | O_CREAT | O_APPEND));
+  // Linux 6.9+/7.x forbids mixing any non-passthrough open (cached or
+  // direct_io) on an inode that currently holds an active FOPEN_PASSTHROUGH
+  // backing, returning -EIO. For writable/mutating opens, check BEFORE calling
+  // fuse_ll_fs->open() so we neither execute premature O_TRUNC nor invalidate
+  // active RO passthrough handles; wait briefly for async FUSE_RELEASE drain.
+  if (pt_active && !is_ro_passthrough_eligible &&
+      g_passthrough_tracker.has_active_passthrough(ino)) {
+    if (!g_passthrough_tracker.wait_for_passthrough_drain(ino, 50)) {
+      LOG_WARN(
+          "FUSE_PASSTHROUGH conflict: rejecting writable open (flags=`) on "
+          "ino=` with EBUSY while passthrough handle(s) remain active",
+          fi->flags, ino);
+      fuse_reply_err(req, EBUSY);
+      return;
+    }
+  }
+#endif
   bool keep_page_cache = false;
   void *fh = nullptr;
   int r = fuse_ll_fs->open(ino, fi->flags, &fh, &keep_page_cache);
@@ -1129,10 +1279,32 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
         fuse_passthrough_close(req, bid);
       }
     };
-    if (g_passthrough_active.load(std::memory_order_relaxed)) {
-      const bool is_ro_passthrough_eligible =
-          ((fi->flags & O_ACCMODE) == O_RDONLY) &&
-          !(fi->flags & (O_TRUNC | O_CREAT | O_APPEND));
+    bool attached_write_pt = false;
+    if (pt_active) {
+      auto reject_pt_conflict = [&]() {
+        LOG_WARN(
+            "FUSE_PASSTHROUGH conflict: rejecting open (flags=`) on ino=` "
+            "with EBUSY while incompatible passthrough handle(s) remain active",
+            fi->flags, ino);
+        unregister_live_fh(fi->fh);
+        if (attached_write_pt) {
+          fuse_ll_fs->disable_write_passthrough(ino, fh);
+        }
+        fuse_ll_fs->release(ino, fh);
+        fuse_reply_err(req, EBUSY);
+      };
+      auto register_non_pt_or_reject = [&]() -> bool {
+        if (g_passthrough_tracker.try_register_non_passthrough(ino, fi->fh)) {
+          return true;
+        }
+        if (g_passthrough_tracker.wait_for_passthrough_drain(ino, 50) &&
+            g_passthrough_tracker.try_register_non_passthrough(ino, fi->fh)) {
+          return true;
+        }
+        reject_pt_conflict();
+        return false;
+      };
+
       if (is_ro_passthrough_eligible && !g_passthrough_tracker.is_disabled()) {
         int backing_fd = -1;
         std::string content_version;
@@ -1140,6 +1312,7 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
                 ino, fh, &backing_fd, &content_version) == 0 &&
             backing_fd >= 0) {
           int32_t backing_id = 0;
+          bool pt_conflict = false;
           auto open_backing = [req, backing_fd](int32_t *bid_out,
                                                 int *err_out) -> bool {
             errno = 0;
@@ -1153,7 +1326,13 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
           };
           bool attached = g_passthrough_tracker.try_attach(
               ino, fi->fh, content_version, open_backing, close_backing,
-              &backing_id);
+              &backing_id, /*is_write_pt=*/false, &pt_conflict);
+          if (!attached && pt_conflict &&
+              g_passthrough_tracker.wait_for_passthrough_drain(ino, 50)) {
+            attached = g_passthrough_tracker.try_attach(
+                ino, fi->fh, content_version, open_backing, close_backing,
+                &backing_id, /*is_write_pt=*/false, &pt_conflict);
+          }
           ::close(backing_fd);
           if (attached && backing_id > 0) {
             // FOPEN_PASSTHROUGH is set by libfuse when fi->backing_id > 0;
@@ -1166,28 +1345,50 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
             LOG_INFO(
                 "FUSE_PASSTHROUGH attached: ino=` backing_id=` version=`", ino,
                 backing_id, content_version);
-          } else if (g_passthrough_tracker.is_disabled()) {
-            LOG_WARN(
-                "FUSE_PASSTHROUGH backing open rejected by kernel; falling "
-                "back to SPLICE_WRITE zero-copy read path for this mount");
+          } else if (pt_conflict) {
+            reject_pt_conflict();
+            return;
+          } else {
+            if (g_passthrough_tracker.is_disabled()) {
+              LOG_WARN(
+                  "FUSE_PASSTHROUGH backing open rejected by kernel; falling "
+                  "back to SPLICE_WRITE zero-copy read path for this mount");
+            }
+            if (!register_non_pt_or_reject()) return;
           }
         } else {
           if (backing_fd >= 0) ::close(backing_fd);
-          g_passthrough_tracker.on_non_passthrough_open(ino, fi->fh);
+          // Even if the local cache file was evicted while an earlier RO
+          // passthrough fd is still open, reuse the live kernel backing_id to
+          // avoid kernel -EIO from mixing non-passthrough with passthrough.
+          int32_t reused_bid = 0;
+          if (g_passthrough_tracker.try_reuse_active_ro(ino, fi->fh, "",
+                                                        &reused_bid) &&
+              reused_bid > 0) {
+            fi->backing_id = reused_bid;
+            fi->direct_io = 0;
+            fi->parallel_direct_writes = 0;
+            fi->keep_cache = 0;
+            LOG_INFO(
+                "FUSE_PASSTHROUGH reused active RO backing after cache miss: "
+                "ino=` backing_id=`",
+                ino, reused_bid);
+          } else if (!register_non_pt_or_reject()) {
+            return;
+          }
         }
       } else {
-        if (!is_ro_passthrough_eligible) {
-          g_passthrough_tracker.invalidate_inode(ino);
-        }
-        bool attached_write_pt = false;
         if (!is_ro_passthrough_eligible && fuse_options.passthrough_write &&
-            !g_passthrough_tracker.is_disabled() && !(fi->flags & O_APPEND)) {
+            !g_passthrough_tracker.is_disabled() &&
+            !g_passthrough_tracker.is_write_pt_frozen() &&
+            !(fi->flags & O_APPEND)) {
           int backing_fd = -1;
           std::string pt_ver;
           if (fuse_ll_fs->try_open_write_passthrough_backing_fd(
                   ino, fh, fi->flags, &backing_fd, &pt_ver) == 0 &&
               backing_fd >= 0) {
             int32_t backing_id = 0;
+            bool pt_conflict = false;
             auto open_backing = [req, backing_fd](int32_t *bid_out,
                                                   int *err_out) -> bool {
               errno = 0;
@@ -1200,7 +1401,14 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
               return false;
             };
             bool attached = g_passthrough_tracker.try_attach(
-                ino, fi->fh, pt_ver, open_backing, close_backing, &backing_id);
+                ino, fi->fh, pt_ver, open_backing, close_backing, &backing_id,
+                /*is_write_pt=*/true, &pt_conflict);
+            if (!attached && pt_conflict &&
+                g_passthrough_tracker.wait_for_passthrough_drain(ino, 50)) {
+              attached = g_passthrough_tracker.try_attach(
+                  ino, fi->fh, pt_ver, open_backing, close_backing, &backing_id,
+                  /*is_write_pt=*/true, &pt_conflict);
+            }
             ::close(backing_fd);
             if (attached && backing_id > 0) {
               fi->backing_id = backing_id;
@@ -1212,13 +1420,20 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
                        ino, backing_id);
             } else {
               fuse_ll_fs->disable_write_passthrough(ino, fh);
+              if (pt_conflict) {
+                reject_pt_conflict();
+                return;
+              }
             }
           } else if (backing_fd >= 0) {
             ::close(backing_fd);
           }
         }
         if (!attached_write_pt) {
-          g_passthrough_tracker.on_non_passthrough_open(ino, fi->fh);
+          if (!register_non_pt_or_reject()) return;
+          if (!is_ro_passthrough_eligible) {
+            g_passthrough_tracker.invalidate_inode(ino);
+          }
         }
       }
     }
@@ -1228,8 +1443,11 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
       LOG_INFO("open interrupted, releasing fh for ino: `", ino);
       unregister_live_fh(fi->fh);
 #ifdef FUSE_CAP_PASSTHROUGH
-      if (g_passthrough_active.load(std::memory_order_relaxed)) {
+      if (pt_active) {
         g_passthrough_tracker.on_release(fi->fh, close_backing);
+        if (attached_write_pt) {
+          fuse_ll_fs->disable_write_passthrough(ino, fh);
+        }
       }
 #endif
       fuse_ll_fs->release(ino, fh);
@@ -1243,7 +1461,13 @@ static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
                         struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
   auto time_before_req = std::chrono::steady_clock::now();
-  void *fh = resolve_fuse_fh(fi->fh);
+  bool dead_fh = false;
+  void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
+  if (dead_fh) {
+    fuse_reply_err(req, ESTALE);
+    REPORT_ALL_METRIC_FAILED(read, MetricsType::kIoMetrics, time_before_req);
+    return;
+  }
   int backing_fd = -1;
   off_t backing_off = 0;
   ssize_t splice_len = fuse_ll_fs->try_get_read_cache_fd(
@@ -1374,7 +1598,13 @@ static void ossfs2_write(fuse_req_t req, fuse_ino_t ino, const char *buf,
                          size_t size, off_t off, struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
   auto time_before_req = std::chrono::steady_clock::now();
-  void *fh = resolve_fuse_fh(fi->fh);
+  bool dead_fh = false;
+  void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
+  if (dead_fh) {
+    fuse_reply_err(req, ESTALE);
+    REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics, time_before_req);
+    return;
+  }
   auto run_write = [req, ino, fh, buf, size, off, time_before_req]() {
     ssize_t r = fuse_ll_fs->write(ino, fh, buf, size, off);
     if (r >= 0) {
@@ -1401,6 +1631,13 @@ static void ossfs2_write_buf(fuse_req_t req, fuse_ino_t ino,
                              struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
   auto time_before_req = std::chrono::steady_clock::now();
+  bool dead_fh = false;
+  void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
+  if (dead_fh) {
+    fuse_reply_err(req, ESTALE);
+    REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics, time_before_req);
+    return;
+  }
 
 #ifdef FUSE_CAP_OVER_IO_URING
   // Under FUSE_IO_URING, libfuse wraps ring_ent->op_payload (owned by req
@@ -1411,7 +1648,6 @@ static void ossfs2_write_buf(fuse_req_t req, fuse_ino_t ino,
       bufv->count == 1 && bufv->idx == 0 &&
       !(bufv->buf[0].flags & FUSE_BUF_IS_FD) &&
       bufv->off <= bufv->buf[0].size) {
-    void *fh = resolve_fuse_fh(fi->fh);
     const char *ptr = static_cast<const char *>(bufv->buf[0].mem) + bufv->off;
     const size_t len = bufv->buf[0].size - bufv->off;
     auto run_write = [req, ino, fh, ptr, len, off, time_before_req]() {
@@ -1432,7 +1668,7 @@ static void ossfs2_write_buf(fuse_req_t req, fuse_ino_t ino,
   }
 #endif
 
-  auto r = fuse_ll_fs->write_buf(ino, resolve_fuse_fh(fi->fh), bufv, off);
+  auto r = fuse_ll_fs->write_buf(ino, fh, bufv, off);
   if (r >= 0) {
     fuse_reply_write(req, r);
     REPORT_ALL_METRIC_SUCCESSFUL(write, MetricsType::kIoMetrics,
@@ -1454,8 +1690,9 @@ static void ossfs2_flush(fuse_req_t req, fuse_ino_t ino,
     return;
   }
 
-  void *fh = resolve_fuse_fh(fi->fh);
-  if (fh == nullptr) {
+  bool dead_fh = false;
+  void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
+  if (dead_fh || fh == nullptr) {
     fuse_reply_err(req, 0);
     return;
   }
@@ -1495,8 +1732,9 @@ static void ossfs2_release(fuse_req_t req, fuse_ino_t ino,
   }
 #endif
 
-  void *real_fh = take_and_unregister_fuse_fh(fi->fh);
-  if (real_fh == nullptr) {
+  bool dead_fh = false;
+  void *real_fh = take_and_unregister_fuse_fh(fi->fh, &dead_fh);
+  if (dead_fh || real_fh == nullptr) {
     fuse_reply_err(req, 0);
     return;
   }
@@ -1517,7 +1755,12 @@ static void ossfs2_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
     return;
   }
 
-  void *fh = resolve_fuse_fh(fi->fh);
+  bool dead_fh = false;
+  void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
+  if (dead_fh) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
   if (fh == nullptr) {
     fuse_reply_err(req, 0);
     return;
@@ -1568,7 +1811,15 @@ static void ossfs2_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
   LOG_DEBUG("READDIR. pid: `, ino: `, size: `, off: `, plus: `", get_pid(req),
             ino, size, off, plus);
   DECLARE_METRIC_LATENCY(readdir, MetricsType::kFsMetrics);
-  void *d = (fi && fi->fh) ? resolve_fuse_dir_fh(fi->fh) : nullptr;
+  void *d = nullptr;
+  if (fi && fi->fh) {
+    bool dead_dir = false;
+    d = resolve_fuse_dir_fh(fi->fh, &dead_dir);
+    if (dead_dir) {
+      fuse_reply_err(req, ESTALE);
+      return;
+    }
+  }
 
   // Reuse per-worker scratch buffer across READDIR/READDIRPLUS calls to avoid
   // repeated heap allocations for 32-64 KiB kernel readdir buffers.
@@ -1616,7 +1867,12 @@ static void ossfs2_releasedir(fuse_req_t req, fuse_ino_t ino,
     fuse_reply_err(req, 0);
     return;
   }
-  void *d = take_and_unregister_fuse_dir_fh(fi->fh);
+  bool dead_dir = false;
+  void *d = take_and_unregister_fuse_dir_fh(fi->fh, &dead_dir);
+  if (dead_dir || d == nullptr) {
+    fuse_reply_err(req, 0);
+    return;
+  }
   int r = fuse_ll_fs->releasedir(ino, d);
   fuse_reply_err(req, -r);
 }
@@ -1654,7 +1910,13 @@ static void ossfs2_flock(fuse_req_t req, fuse_ino_t ino,
   LOG_DEBUG("FLOCK. pid: `, ino: `, op: `", get_pid(req), ino, op);
 
   DECLARE_METRIC_LATENCY(flock, MetricsType::kFsMetrics);
-  int r = fuse_ll_fs->flock(ino, resolve_fuse_fh(fi->fh), op, fi->lock_owner);
+  bool dead_fh = false;
+  void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
+  if (dead_fh) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  int r = fuse_ll_fs->flock(ino, fh, op, fi->lock_owner);
   if (r < 0) {
     fuse_reply_err(req, -r);
   } else {
@@ -1760,10 +2022,15 @@ static void ossfs2_copy_file_range(fuse_req_t req, fuse_ino_t ino_in,
   LOG_DEBUG("COPY_FILE_RANGE. pid: `, ino_in: `, off_in: `, ino_out: `, off_out: `, len: `",
             get_pid(req), ino_in, off_in, ino_out, off_out, len);
 
-  ssize_t r = fuse_ll_fs->copy_file_range(
-      ino_in, off_in, fi_in ? resolve_fuse_fh(fi_in->fh) : nullptr,
-      ino_out, off_out, fi_out ? resolve_fuse_fh(fi_out->fh) : nullptr,
-      len, flags);
+  bool dead_in = false, dead_out = false;
+  void *fh_in = fi_in ? resolve_fuse_fh(fi_in->fh, &dead_in) : nullptr;
+  void *fh_out = fi_out ? resolve_fuse_fh(fi_out->fh, &dead_out) : nullptr;
+  if (dead_in || dead_out) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  ssize_t r = fuse_ll_fs->copy_file_range(ino_in, off_in, fh_in, ino_out,
+                                          off_out, fh_out, len, flags);
   if (r < 0) {
     fuse_reply_err(req, static_cast<int>(-r));
   } else {

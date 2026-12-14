@@ -19,6 +19,8 @@
 #include <errno.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <fstream>
 #include <functional>
@@ -26,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace OssFileSystem {
 
@@ -93,69 +96,218 @@ class FusePassthroughTracker {
     bool disabled = false;
   };
 
+  struct UpgradeBackingSnapshot {
+    uint64_t nodeid = 0;
+    int32_t backing_id = 0;
+    std::string version;
+    bool invalidated = false;
+  };
+
+  struct UpgradeHandleSnapshot {
+    uint64_t fh = 0;
+    uint64_t nodeid = 0;
+    bool is_passthrough = false;
+    bool is_write_passthrough = false;
+  };
+
   void reset() {
-    std::lock_guard<std::mutex> lk(mu_);
-    inodes_.clear();
-    handles_.clear();
-    disabled_.store(false, std::memory_order_relaxed);
-    attach_hits_.store(0, std::memory_order_relaxed);
-    attach_reuses_.store(0, std::memory_order_relaxed);
-    attach_misses_.store(0, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      inodes_.clear();
+      handles_.clear();
+      total_write_passthrough_opens_ = 0;
+      write_pt_frozen_ = false;
+      disabled_.store(false, std::memory_order_relaxed);
+      attach_hits_.store(0, std::memory_order_relaxed);
+      attach_reuses_.store(0, std::memory_order_relaxed);
+      attach_misses_.store(0, std::memory_order_relaxed);
+    }
+    release_cv_.notify_all();
   }
 
   bool is_disabled() const {
     return disabled_.load(std::memory_order_relaxed);
   }
 
-  // Records a non-passthrough open handle (e.g., writable open, cache miss,
-  // or direct_io) so subsequent concurrent opens on the same inode will not
-  // attempt to attach FOPEN_PASSTHROUGH and trigger kernel -EBUSY.
-  void on_non_passthrough_open(uint64_t ino, uint64_t fh) {
+  bool has_active_passthrough(uint64_t ino) const {
     std::lock_guard<std::mutex> lk(mu_);
-    auto &st = inodes_[ino];
-    st.non_passthrough_opens++;
-    handles_[fh] = HandleEntry{ino, false};
+    auto it = inodes_.find(ino);
+    return it != inodes_.end() && it->second.passthrough_opens > 0;
   }
 
-  // Attempts to attach (or reuse) a kernel backing_id for read-only handle fh.
-  // Returns true with *backing_id_out > 0 on passthrough attach; returns false
-  // and records fh as a normal non-passthrough open otherwise.
+  bool has_active_write_passthrough() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return total_write_passthrough_opens_ > 0;
+  }
+
+  // Smooth upgrade write-passthrough freeze: atomically refuses new
+  // write-passthrough attaches if no write-passthrough handles are active.
+  // Returns false (without setting freeze) if any write-pt handle is open.
+  bool try_begin_write_pt_freeze() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (total_write_passthrough_opens_ > 0) {
+      return false;
+    }
+    write_pt_frozen_ = true;
+    return true;
+  }
+
+  void cancel_write_pt_freeze() {
+    std::lock_guard<std::mutex> lk(mu_);
+    write_pt_frozen_ = false;
+  }
+
+  bool is_write_pt_frozen() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return write_pt_frozen_;
+  }
+
+  // Waits up to timeout_ms for active passthrough handles on ino to finish
+  // their asynchronous FUSE_RELEASE and drop to 0. Returns true if drained.
+  bool wait_for_passthrough_drain(uint64_t ino, int timeout_ms) {
+    std::unique_lock<std::mutex> lk(mu_);
+    auto is_drained = [this, ino]() {
+      auto it = inodes_.find(ino);
+      return it == inodes_.end() || it->second.passthrough_opens == 0;
+    };
+    if (is_drained()) return true;
+    if (timeout_ms <= 0) return false;
+    return release_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                is_drained);
+  }
+
+  // Attempts to reuse an already-active read-only passthrough backing_id on
+  // ino (even if the local cache file was evicted after the first open).
+  // If expected_version is non-empty, requires exact version match.
+  // Does not mutate state on false return.
+  bool try_reuse_active_ro(uint64_t ino, uint64_t fh,
+                           const std::string &expected_version,
+                           int32_t *backing_id_out) {
+    if (!backing_id_out) return false;
+    *backing_id_out = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = inodes_.find(ino);
+    if (it == inodes_.end()) return false;
+    auto &st = it->second;
+    if (st.non_passthrough_opens == 0 && st.passthrough_opens > 0 &&
+        !st.is_write_passthrough && !st.invalidated && st.backing_id > 0 &&
+        (expected_version.empty() || st.version == expected_version)) {
+      st.passthrough_opens++;
+      handles_[fh] = HandleEntry{ino, true, false};
+      *backing_id_out = st.backing_id;
+      attach_hits_.fetch_add(1, std::memory_order_relaxed);
+      attach_reuses_.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+    return false;
+  }
+
+  // Atomically records fh as a non-passthrough open ONLY if no passthrough
+  // handles are active on ino (Linux 6.9+/7.x rejects mixing passthrough and
+  // non-passthrough opens with -EIO). Returns false without mutating state
+  // if passthrough handles are active on ino.
+  bool try_register_non_passthrough(uint64_t ino, uint64_t fh) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (handles_.count(fh) > 0) return true;
+    auto it = inodes_.find(ino);
+    if (it != inodes_.end() && it->second.passthrough_opens > 0) {
+      return false;
+    }
+    auto &st = inodes_[ino];
+    st.non_passthrough_opens++;
+    handles_[fh] = HandleEntry{ino, false, false};
+    return true;
+  }
+
+  // Records a non-passthrough open handle (e.g., writable open, cache miss,
+  // or direct_io) so subsequent concurrent opens on the same inode will not
+  // attempt to attach FOPEN_PASSTHROUGH and trigger kernel -EBUSY/-EIO.
+  void on_non_passthrough_open(uint64_t ino, uint64_t fh) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (handles_.count(fh) > 0) return;
+    auto &st = inodes_[ino];
+    st.non_passthrough_opens++;
+    handles_[fh] = HandleEntry{ino, false, false};
+  }
+
+  // Attempts to attach (or reuse) a kernel backing_id for handle fh.
+  // Returns true with *backing_id_out > 0 on passthrough attach.
+  // When conflict_with_active_pt_out != nullptr:
+  //   - On false return, fh is NOT inserted into handles_ (caller handles
+  //     conflict drain/EBUSY or explicit try_register_non_passthrough).
+  //   - *conflict_with_active_pt_out is set true iff an active incompatible
+  //     passthrough handle on ino prevented attaching.
+  // When conflict_with_active_pt_out == nullptr (legacy mode):
+  //   - On false return, fh is recorded as a non-passthrough open.
   bool try_attach(uint64_t ino, uint64_t fh, const std::string &version,
                   const OpenBackingFn &open_backing_fn,
                   const CloseBackingFn &close_backing_fn,
-                  int32_t *backing_id_out) {
+                  int32_t *backing_id_out, bool is_write_pt = false,
+                  bool *conflict_with_active_pt_out = nullptr) {
+    if (conflict_with_active_pt_out) *conflict_with_active_pt_out = false;
     if (!backing_id_out) return false;
     *backing_id_out = 0;
+    const bool strict_conflict = (conflict_with_active_pt_out != nullptr);
 
     if (disabled_.load(std::memory_order_relaxed) || version.empty()) {
-      on_non_passthrough_open(ino, fh);
+      if (strict_conflict) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = inodes_.find(ino);
+        if (it != inodes_.end() && it->second.passthrough_opens > 0) {
+          *conflict_with_active_pt_out = true;
+        }
+      } else {
+        on_non_passthrough_open(ino, fh);
+      }
       return false;
     }
 
     {
       std::lock_guard<std::mutex> lk(mu_);
+      if (is_write_pt && write_pt_frozen_) {
+        auto it = inodes_.find(ino);
+        if (strict_conflict && it != inodes_.end() &&
+            it->second.passthrough_opens > 0) {
+          *conflict_with_active_pt_out = true;
+        }
+        if (!strict_conflict) {
+          auto &st = inodes_[ino];
+          st.non_passthrough_opens++;
+          handles_[fh] = HandleEntry{ino, false, false};
+        }
+        attach_misses_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
       auto it = inodes_.find(ino);
       if (it != inodes_.end()) {
         auto &st = it->second;
         if (st.non_passthrough_opens > 0) {
-          st.non_passthrough_opens++;
-          handles_[fh] = HandleEntry{ino, false};
+          if (!strict_conflict) {
+            st.non_passthrough_opens++;
+            handles_[fh] = HandleEntry{ino, false, false};
+          }
           attach_misses_.fetch_add(1, std::memory_order_relaxed);
           return false;
         }
         if (st.passthrough_opens > 0) {
-          if (!st.invalidated && st.backing_id > 0 && st.version == version) {
+          if (!is_write_pt && !st.is_write_passthrough && !st.invalidated &&
+              st.backing_id > 0 && st.version == version) {
             st.passthrough_opens++;
-            handles_[fh] = HandleEntry{ino, true};
+            handles_[fh] = HandleEntry{ino, true, false};
             *backing_id_out = st.backing_id;
             attach_hits_.fetch_add(1, std::memory_order_relaxed);
             attach_reuses_.fetch_add(1, std::memory_order_relaxed);
             return true;
           }
-          // Existing passthrough opens belong to an older/invalidated version;
-          // cannot attach a second backing_id concurrently on the same inode.
-          st.non_passthrough_opens++;
-          handles_[fh] = HandleEntry{ino, false};
+          // Existing passthrough opens belong to an older/invalidated version
+          // or incompatible write-passthrough; cannot attach a second
+          // backing_id or mix non-passthrough concurrently on the same inode.
+          if (strict_conflict) {
+            *conflict_with_active_pt_out = true;
+          } else {
+            st.non_passthrough_opens++;
+            handles_[fh] = HandleEntry{ino, false, false};
+          }
           attach_misses_.fetch_add(1, std::memory_order_relaxed);
           return false;
         }
@@ -171,7 +323,15 @@ class FusePassthroughTracker {
           err == EOPNOTSUPP) {
         disabled_.store(true, std::memory_order_relaxed);
       }
-      on_non_passthrough_open(ino, fh);
+      if (strict_conflict) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = inodes_.find(ino);
+        if (it != inodes_.end() && it->second.passthrough_opens > 0) {
+          *conflict_with_active_pt_out = true;
+        }
+      } else {
+        on_non_passthrough_open(ino, fh);
+      }
       attach_misses_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
@@ -181,31 +341,51 @@ class FusePassthroughTracker {
     {
       std::lock_guard<std::mutex> lk(mu_);
       auto &st = inodes_[ino];
-      if (st.non_passthrough_opens > 0) {
+      if (is_write_pt && write_pt_frozen_) {
+        redundant_bid_to_close = new_bid;
+        if (strict_conflict && st.passthrough_opens > 0) {
+          *conflict_with_active_pt_out = true;
+        } else if (!strict_conflict) {
+          st.non_passthrough_opens++;
+          handles_[fh] = HandleEntry{ino, false, false};
+        }
+        if (st.passthrough_opens == 0 && st.non_passthrough_opens == 0) {
+          inodes_.erase(ino);
+        }
+      } else if (st.non_passthrough_opens > 0) {
         // Another thread opened non-passthrough while we ran the ioctl.
         redundant_bid_to_close = new_bid;
-        st.non_passthrough_opens++;
-        handles_[fh] = HandleEntry{ino, false};
+        if (!strict_conflict) {
+          st.non_passthrough_opens++;
+          handles_[fh] = HandleEntry{ino, false, false};
+        }
       } else if (st.passthrough_opens > 0) {
-        if (!st.invalidated && st.backing_id > 0 && st.version == version) {
+        if (!is_write_pt && !st.is_write_passthrough && !st.invalidated &&
+            st.backing_id > 0 && st.version == version) {
           // Another thread registered the same version first; share its ID.
           redundant_bid_to_close = new_bid;
           st.passthrough_opens++;
-          handles_[fh] = HandleEntry{ino, true};
+          handles_[fh] = HandleEntry{ino, true, false};
           *backing_id_out = st.backing_id;
           attached = true;
           attach_reuses_.fetch_add(1, std::memory_order_relaxed);
         } else {
           redundant_bid_to_close = new_bid;
-          st.non_passthrough_opens++;
-          handles_[fh] = HandleEntry{ino, false};
+          if (strict_conflict) {
+            *conflict_with_active_pt_out = true;
+          } else {
+            st.non_passthrough_opens++;
+            handles_[fh] = HandleEntry{ino, false, false};
+          }
         }
       } else {
         st.backing_id = new_bid;
         st.version = version;
         st.invalidated = false;
+        st.is_write_passthrough = is_write_pt;
         st.passthrough_opens = 1;
-        handles_[fh] = HandleEntry{ino, true};
+        if (is_write_pt) total_write_passthrough_opens_++;
+        handles_[fh] = HandleEntry{ino, true, is_write_pt};
         *backing_id_out = new_bid;
         attached = true;
       }
@@ -226,6 +406,7 @@ class FusePassthroughTracker {
   // Invokes close_backing_fn outside mu_ if this was the last passthrough open.
   void on_release(uint64_t fh, const CloseBackingFn &close_backing_fn) {
     int32_t bid_to_close = 0;
+    bool drained_passthrough = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
       auto hit = handles_.find(fh);
@@ -238,11 +419,18 @@ class FusePassthroughTracker {
         auto &st = iit->second;
         if (he.is_passthrough) {
           if (st.passthrough_opens > 0) st.passthrough_opens--;
-          if (st.passthrough_opens == 0 && st.backing_id > 0) {
-            bid_to_close = st.backing_id;
-            st.backing_id = 0;
-            st.version.clear();
-            st.invalidated = false;
+          if (he.is_write_passthrough && total_write_passthrough_opens_ > 0) {
+            total_write_passthrough_opens_--;
+          }
+          if (st.passthrough_opens == 0) {
+            drained_passthrough = true;
+            st.is_write_passthrough = false;
+            if (st.backing_id > 0) {
+              bid_to_close = st.backing_id;
+              st.backing_id = 0;
+              st.version.clear();
+              st.invalidated = false;
+            }
           }
         } else {
           if (st.non_passthrough_opens > 0) st.non_passthrough_opens--;
@@ -255,6 +443,9 @@ class FusePassthroughTracker {
     if (bid_to_close > 0 && close_backing_fn) {
       close_backing_fn(bid_to_close);
     }
+    if (drained_passthrough) {
+      release_cv_.notify_all();
+    }
   }
 
   // Prevents any future open from reusing an existing backing_id for ino.
@@ -264,6 +455,76 @@ class FusePassthroughTracker {
     auto it = inodes_.find(ino);
     if (it != inodes_.end()) {
       it->second.invalidated = true;
+    }
+  }
+
+  // Exports active backing_ids and handle bindings for smooth upgrade handoff.
+  void snapshot_for_upgrade(std::vector<UpgradeBackingSnapshot> *backings,
+                            std::vector<UpgradeHandleSnapshot> *handles) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (backings) {
+      backings->clear();
+      for (const auto &kv : inodes_) {
+        if (kv.second.backing_id > 0 && kv.second.passthrough_opens > 0) {
+          backings->push_back(UpgradeBackingSnapshot{
+              kv.first, kv.second.backing_id, kv.second.version,
+              kv.second.invalidated});
+        }
+      }
+    }
+    if (handles) {
+      handles->clear();
+      handles->reserve(handles_.size());
+      for (const auto &kv : handles_) {
+        handles->push_back(UpgradeHandleSnapshot{
+            kv.first, kv.second.ino, kv.second.is_passthrough,
+            kv.second.is_write_passthrough});
+      }
+    }
+  }
+
+  // Restores kernel-owned backing_ids and handle refcounts in the new process
+  // immediately after replay_fuse_init_for_upgrade().
+  void restore_from_upgrade(const std::vector<UpgradeBackingSnapshot> &backings,
+                            const std::vector<UpgradeHandleSnapshot> &handles) {
+    std::lock_guard<std::mutex> lk(mu_);
+    inodes_.clear();
+    handles_.clear();
+    total_write_passthrough_opens_ = 0;
+    write_pt_frozen_ = false;
+    for (const auto &b : backings) {
+      if (b.backing_id <= 0) continue;
+      auto &st = inodes_[b.nodeid];
+      st.backing_id = b.backing_id;
+      st.version = b.version;
+      st.invalidated = b.invalidated;
+      st.passthrough_opens = 0;
+      st.non_passthrough_opens = 0;
+      st.is_write_passthrough = false;
+    }
+    for (const auto &h : handles) {
+      if (handles_.count(h.fh) > 0) continue;
+      auto &st = inodes_[h.nodeid];
+      if (h.is_passthrough && st.backing_id > 0) {
+        st.passthrough_opens++;
+        if (h.is_write_passthrough) {
+          st.is_write_passthrough = true;
+          total_write_passthrough_opens_++;
+        }
+        handles_[h.fh] =
+            HandleEntry{h.nodeid, true, h.is_write_passthrough};
+      } else {
+        st.non_passthrough_opens++;
+        handles_[h.fh] = HandleEntry{h.nodeid, false, false};
+      }
+    }
+    for (auto it = inodes_.begin(); it != inodes_.end();) {
+      if (it->second.passthrough_opens == 0 &&
+          it->second.non_passthrough_opens == 0) {
+        it = inodes_.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
 
@@ -289,15 +550,20 @@ class FusePassthroughTracker {
     uint32_t passthrough_opens = 0;
     uint32_t non_passthrough_opens = 0;
     bool invalidated = false;
+    bool is_write_passthrough = false;
   };
   struct HandleEntry {
     uint64_t ino = 0;
     bool is_passthrough = false;
+    bool is_write_passthrough = false;
   };
 
   mutable std::mutex mu_;
+  std::condition_variable release_cv_;
   std::unordered_map<uint64_t, InodeState> inodes_;
   std::unordered_map<uint64_t, HandleEntry> handles_;
+  uint32_t total_write_passthrough_opens_ = 0;
+  bool write_pt_frozen_ = false;
   std::atomic<bool> disabled_{false};
   std::atomic<uint64_t> attach_hits_{0};
   std::atomic<uint64_t> attach_reuses_{0};

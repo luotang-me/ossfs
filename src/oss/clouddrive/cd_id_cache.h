@@ -68,10 +68,28 @@ class IdPathCache {
   bool lookup_case_insensitive(const std::string &parent_path,
                                std::string_view name,
                                std::string *matched_path_out, DriveItem *out);
-  void put(const std::string &path, const DriveItem &item);
-  void put_negative(const std::string &path);
+  void put(const std::string &path, const DriveItem &item,
+           bool bump_dir_gen = true);
+  // Writes item only if its parent directory's mutation generation still equals
+  // expected_parent_gen (without bumping the generation). Prevents in-flight
+  // paginated listings from overwriting concurrent creates/writes.
+  bool put_if_gen(const std::string &path, const DriveItem &item,
+                  uint64_t expected_parent_gen);
+  // Caches a negative entry for path. When check_gen is true, skips caching
+  // and returns false if the parent directory's mutation generation changed
+  // since expected_parent_gen (preventing stale ENOENT lookups from masking
+  // concurrent creates). When check_gen is false (local delete/rename), bumps
+  // the parent directory's mutation generation.
+  bool put_negative(const std::string &path, uint64_t expected_parent_gen = 0,
+                    bool check_gen = false);
 
-  // Removes only path.
+  // Returns the monotonic mutation generation for dir_path (at least
+  // global_gen_). Capture before issuing remote directory listings/lookups and
+  // pass to sync_dir_children()/put_negative()/put_if_gen() on commit.
+  uint64_t dir_generation(const std::string &dir_path);
+
+  // Removes only path, drops its parent's complete-dir snapshot (and path's
+  // own complete-dir snapshot if path is a directory), and bumps generations.
   void erase(const std::string &path);
   // Removes path and all of its descendants.
   void erase_subtree(const std::string &path);
@@ -80,9 +98,13 @@ class IdPathCache {
   void move_subtree(const std::string &from, const std::string &to);
   // Replaces the cached direct children of dir_path with children, pruning
   // any previously cached child subtrees absent from the fresh listing, and
-  // marks dir_path's listing complete for file_ttl_us.
-  void sync_dir_children(const std::string &dir_path,
-                         const std::vector<DriveItem> &children);
+  // marks dir_path's listing complete for file_ttl_us. When check_gen is true
+  // and dir_path's mutation generation changed since expected_dir_gen, skips
+  // the stale sync and returns false.
+  bool sync_dir_children(const std::string &dir_path,
+                         const std::vector<DriveItem> &children,
+                         uint64_t expected_dir_gen = 0,
+                         bool check_gen = false);
   // Marks dir_path (e.g. a freshly created empty directory) as having a
   // complete cached child set for file_ttl_us so absent child probes resolve
   // negatively without a remote lookup.
@@ -174,6 +196,11 @@ class IdPathCache {
   void move_subtree_locked(const std::string &from, const std::string &to);
   void erase_complete_dirs_subtree_locked(const std::string &path);
   void drop_complete_dir_for_parent_locked(const std::string &path);
+  uint64_t dir_gen_locked(std::string_view dir_path) const;
+  void bump_dir_gen_locked(std::string_view dir_path);
+  void bump_parent_dir_gen_locked(const std::string &path);
+  void bump_subtree_dir_gen_locked(const std::string &path);
+  void bump_global_gen_locked();
 
   const uint64_t dir_ttl_us_;
   const uint64_t file_ttl_us_;
@@ -194,6 +221,12 @@ class IdPathCache {
   // steady_clock deadline (bounded by file_ttl_us_). Transparent std::less<>
   // allows zero-allocation std::string_view lookups on hot paths.
   std::map<std::string, uint64_t, std::less<>> complete_dirs_;
+  // Per-directory monotonic mutation generations for stale listing/negative
+  // rejection (M11). Every dir's effective generation is max(global_gen_,
+  // dir_gen_[dir]).
+  uint64_t gen_seq_ = 0;
+  uint64_t global_gen_ = 0;
+  std::map<std::string, uint64_t, std::less<>> dir_gen_;
   std::atomic<uint64_t> mutation_version_{0};
 };
 

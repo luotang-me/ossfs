@@ -2009,6 +2009,11 @@ bool CloudDriveStore::maybe_trigger_small_file_prefetch(
   const std::string parent(parent_sv);
   const std::string name(name_sv);
 
+  const size_t conc = std::clamp<size_t>(
+      shared_->config.small_file_prefetch_concurrency, 1, 16);
+  const int max_active = std::max<int>(4, static_cast<int>(conc) * 2);
+  const bool run_async = (photon::CURRENT != nullptr);
+
   {
     std::lock_guard<std::mutex> lk(shared_->ra_mu);
     if (!from_hint) {
@@ -2041,14 +2046,44 @@ bool CloudDriveStore::maybe_trigger_small_file_prefetch(
         shared_->sf_last_name = name;
       }
     }
+    if (active_readaheads_.load(std::memory_order_acquire) >= max_active) {
+      return false;
+    }
+    if (run_async) {
+      if (!shared_->sf_discovering_dirs.insert(parent).second) {
+        return false;
+      }
+    }
   }
 
-  const size_t conc = std::clamp<size_t>(
-      shared_->config.small_file_prefetch_concurrency, 1, 16);
-  const int max_active = std::max<int>(4, static_cast<int>(conc) * 2);
-  if (active_readaheads_.load(std::memory_order_acquire) >= max_active) {
-    return false;
+  if (run_async) {
+    // Offload sibling listing/sort/cache-probe and Baidu prefetch_download_urls
+    // RPC to a background Photon coroutine so the foreground read path pays
+    // only the O(1) streak check above.
+    active_readaheads_.fetch_add(1, std::memory_order_acq_rel);
+    photon::thread_create11([this, parent, name, conc]() {
+      DEFER({
+        {
+          std::lock_guard<std::mutex> lk(shared_->ra_mu);
+          shared_->sf_discovering_dirs.erase(parent);
+        }
+        active_readaheads_.fetch_sub(1, std::memory_order_release);
+      });
+      if (shutting_down_.load(std::memory_order_acquire) ||
+          shared_->shutting_down.load(std::memory_order_acquire)) {
+        return;
+      }
+      run_small_file_prefetch_discovery(parent, name, conc);
+    });
+    return true;
   }
+
+  return run_small_file_prefetch_discovery(parent, name, conc);
+}
+
+bool CloudDriveStore::run_small_file_prefetch_discovery(
+    const std::string &parent, const std::string &name, size_t conc) {
+  shared_->sf_discovery_runs.fetch_add(1, std::memory_order_relaxed);
 
   std::vector<DriveItem> siblings;
   shared_->id_cache->list_cached_dir_children(parent, &siblings, 4096);
@@ -2064,12 +2099,20 @@ bool CloudDriveStore::maybe_trigger_small_file_prefetch(
       [](const std::string &target, const DriveItem &di) {
         return target < di.name;
       });
-  if (it == siblings.end()) return false;
+  if (it == siblings.end()) {
+    std::lock_guard<std::mutex> lk(shared_->ra_mu);
+    if (shared_->sf_last_dir == parent) {
+      shared_->sf_next_trigger_name = "\xff";
+    }
+    return false;
+  }
 
   const uint64_t max_sz = shared_->config.small_file_prefetch_max_size;
   const uint64_t rc_max = shared_->read_cache->max_bytes();
   const size_t want_count =
       std::clamp<size_t>(shared_->config.small_file_prefetch_count, 1, 64);
+  const size_t max_probe = want_count * 2;
+  const size_t max_raw_steps = std::max<size_t>(max_probe * 8, 256);
 
   struct SiblingTask {
     DriveItem item;
@@ -2077,15 +2120,24 @@ bool CloudDriveStore::maybe_trigger_small_file_prefetch(
   };
   auto tasks = std::make_shared<std::vector<SiblingTask>>();
   tasks->reserve(want_count);
+  std::vector<std::string> scanned_eligible_names;
+  scanned_eligible_names.reserve(max_probe);
+  std::string last_raw_name;
+  size_t raw_steps = 0;
 
   const std::string prefix = (parent == "/") ? "/" : (parent + "/");
-  for (; it != siblings.end() && tasks->size() < want_count; ++it) {
+  for (; it != siblings.end() && tasks->size() < want_count &&
+         scanned_eligible_names.size() < max_probe &&
+         raw_steps < max_raw_steps;
+       ++it, ++raw_steps) {
     const DriveItem &sib = *it;
+    last_raw_name = sib.name;
     if (sib.is_dir || sib.size == 0 || sib.size > max_sz ||
         !sib.export_mime.empty()) {
       continue;
     }
     if (rc_max > 0 && sib.size > rc_max / 4) continue;
+    scanned_eligible_names.push_back(sib.name);
     if (shared_->journal &&
         shared_->journal->has_active_for_path(prefix + sib.name)) {
       continue;
@@ -2105,7 +2157,22 @@ bool CloudDriveStore::maybe_trigger_small_file_prefetch(
     tasks->push_back(SiblingTask{sib, std::move(s_key)});
   }
 
-  if (tasks->empty()) return false;
+  if (tasks->empty()) {
+    // Advance sf_next_trigger_name even when all probed siblings are already
+    // warm/ineligible so subsequent warm reads skip O(N log N) re-discovery.
+    std::lock_guard<std::mutex> lk(shared_->ra_mu);
+    if (shared_->sf_last_dir == parent) {
+      if (it == siblings.end()) {
+        shared_->sf_next_trigger_name = "\xff";
+      } else if (!scanned_eligible_names.empty()) {
+        shared_->sf_next_trigger_name =
+            scanned_eligible_names[scanned_eligible_names.size() / 2];
+      } else if (!last_raw_name.empty()) {
+        shared_->sf_next_trigger_name = last_raw_name;
+      }
+    }
+    return false;
+  }
 
   {
     std::lock_guard<std::mutex> lk(shared_->ra_mu);
@@ -2616,6 +2683,7 @@ int CloudDriveStore::list_all_children_disambiguated(
     const std::string &dir_path, const std::string &dir_id,
     std::vector<DriveItem> *items) {
   items->clear();
+  const uint64_t start_gen = shared_->id_cache->dir_generation(dir_path);
   std::string page_token;
   bool incomplete = false;
   do {
@@ -2668,11 +2736,13 @@ int CloudDriveStore::list_all_children_disambiguated(
   }
 
   if (!incomplete) {
-    shared_->id_cache->sync_dir_children(dir_path, *items);
+    shared_->id_cache->sync_dir_children(dir_path, *items, start_gen,
+                                         /*check_gen=*/true);
   } else {
     for (const auto &it : *items) {
       if (is_valid_posix_name(it.name)) {
-        shared_->id_cache->put(join_path(dir_path, it.name), it);
+        shared_->id_cache->put_if_gen(join_path(dir_path, it.name), it,
+                                      start_gen);
       }
     }
   }
@@ -2707,6 +2777,7 @@ int CloudDriveStore::resolve_child(const std::string &parent_path,
     // fetches a 1000-entry directory listing. Populate IdPathCache with every
     // returned sibling (and mark the directory complete when the listing fits
     // in full) so subsequent sibling lookups and creates take 0 RTTs.
+    const uint64_t start_gen = shared_->id_cache->dir_generation(parent_path);
     std::string page_token;
     std::vector<DriveItem> all_valid;
     bool complete = true;
@@ -2720,7 +2791,8 @@ int CloudDriveStore::resolve_child(const std::string &parent_path,
       bool found = false;
       for (auto &it : page) {
         if (!is_valid_posix_name(it.name)) continue;
-        shared_->id_cache->put(join_path(parent_path, it.name), it);
+        shared_->id_cache->put_if_gen(join_path(parent_path, it.name), it,
+                                      start_gen);
         if (it.name == name) {
           *out = it;
           found = true;
@@ -2733,33 +2805,37 @@ int CloudDriveStore::resolve_child(const std::string &parent_path,
       }
       if (found) {
         if (page_token.empty()) {
-          shared_->id_cache->sync_dir_children(parent_path, all_valid);
+          shared_->id_cache->sync_dir_children(parent_path, all_valid,
+                                               start_gen, /*check_gen=*/true);
         }
         return 0;
       }
       if (!page_token.empty()) complete = false;
     } while (!page_token.empty());
     if (complete || !all_valid.empty()) {
-      shared_->id_cache->sync_dir_children(parent_path, all_valid);
+      shared_->id_cache->sync_dir_children(parent_path, all_valid, start_gen,
+                                           /*check_gen=*/true);
     }
     if (ci_found) {
       *out = std::move(ci_item);
       return 0;
     }
-    shared_->id_cache->put_negative(child_path);
+    shared_->id_cache->put_negative(child_path, start_gen, /*check_gen=*/true);
     return -ENOENT;
   }
 
   if (!parent_item.remote_drive_id.empty() || !parent_item.resource_key.empty()) {
     api_->register_item_context(parent_item);
   }
+  const uint64_t find_start_gen =
+      shared_->id_cache->dir_generation(parent_path);
   std::vector<DriveItem> matches;
   int r = api_->find_children(parent_item.effective_id(), name, &matches);
   note_network_result(r);
   if (r < 0) return r;
 
   if (matches.size() == 1) {
-    shared_->id_cache->put(child_path, matches[0]);
+    shared_->id_cache->put_if_gen(child_path, matches[0], find_start_gen);
     *out = std::move(matches[0]);
     return 0;
   }
@@ -2767,7 +2843,8 @@ int CloudDriveStore::resolve_child(const std::string &parent_path,
   if (matches.size() > 1) {
     // Raw name is ambiguous on Google Drive; only the disambiguated "~id"
     // names exist locally.
-    shared_->id_cache->put_negative(child_path);
+    shared_->id_cache->put_negative(child_path, find_start_gen,
+                                    /*check_gen=*/true);
     return -ENOENT;
   }
 
@@ -2794,7 +2871,8 @@ int CloudDriveStore::resolve_child(const std::string &parent_path,
       }
     }
   }
-  shared_->id_cache->put_negative(child_path);
+  shared_->id_cache->put_negative(child_path, find_start_gen,
+                                  /*check_gen=*/true);
   return -ENOENT;
 }
 
@@ -3637,6 +3715,7 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
               std::vector<DriveItem> fresh;
               list_all_children_disambiguated(norm, dir.effective_id(), &fresh);
             } else {
+              const uint64_t swr_gen = shared_->id_cache->dir_generation(norm);
               std::string pt;
               std::vector<DriveItem> all_valid;
               bool incomplete = false;
@@ -3651,7 +3730,8 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
                 }
               } while (!pt.empty());
               if (!incomplete) {
-                shared_->id_cache->sync_dir_children(norm, all_valid);
+                shared_->id_cache->sync_dir_children(norm, all_valid, swr_gen,
+                                                     /*check_gen=*/true);
               }
             }
           });
@@ -3699,12 +3779,13 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
 
   // OneDrive: names are unique, so incremental pagination via *context works.
   auto emit_page = [&](std::vector<DriveItem> &page,
-                       std::vector<DriveItem> *sync_buf) {
+                       std::vector<DriveItem> *sync_buf,
+                       uint64_t expected_parent_gen) {
     results.reserve(results.size() + page.size());
     for (auto &it : page) {
       if (!is_valid_posix_name(it.name)) continue;
       std::string child_p = join_path(norm, it.name);
-      shared_->id_cache->put(child_p, it);
+      shared_->id_cache->put_if_gen(child_p, it, expected_parent_gen);
       if (!shared_->is_ignored_path(child_p)) {
         results.emplace_back(it.name, it.is_dir ? 0 : it.size, it.mtime,
                              it.is_dir ? DT_DIR : DT_REG,
@@ -3716,12 +3797,23 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
 
   if (context) {
     bool was_empty = context->empty();
+    uint64_t page_start_gen = 0;
+    if (was_empty) {
+      page_start_gen = shared_->id_cache->dir_generation(norm);
+    } else {
+      std::lock_guard<std::mutex> lk(shared_->pending_sync_mu);
+      auto pit = shared_->pending_sync_pages.find(norm);
+      page_start_gen = (pit != shared_->pending_sync_pages.end())
+                           ? pit->second.start_gen
+                           : shared_->id_cache->dir_generation(norm);
+    }
     std::vector<DriveItem> page;
     r = api_->list_children(dir.id, &page, context, 0);
     if (r == -ENOENT && was_empty) {
       shared_->id_cache->erase_subtree(norm);
       r = resolve_path(norm, &dir, true);
       if (r == 0 && dir.is_dir) {
+        page_start_gen = shared_->id_cache->dir_generation(norm);
         r = api_->list_children(dir.id, &page, context, 0);
       }
     }
@@ -3736,8 +3828,9 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
     note_network_result(0);
 
     std::vector<DriveItem> page_valid;
-    emit_page(page, &page_valid);
+    emit_page(page, &page_valid, page_start_gen);
     std::vector<DriveItem> finished_items;
+    uint64_t finished_start_gen = page_start_gen;
     bool run_sync = false;
     {
       std::lock_guard<std::mutex> lk(shared_->pending_sync_mu);
@@ -3745,15 +3838,18 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
         if (shared_->pending_sync_pages.size() >= 64) {
           shared_->pending_sync_pages.clear();
         }
-        shared_->pending_sync_pages[norm].clear();
+        auto &entry = shared_->pending_sync_pages[norm];
+        entry.start_gen = page_start_gen;
+        entry.items.clear();
       }
       auto it = shared_->pending_sync_pages.find(norm);
       if (it != shared_->pending_sync_pages.end()) {
         for (auto &item : page_valid) {
-          it->second.push_back(std::move(item));
+          it->second.items.push_back(std::move(item));
         }
         if (context->empty()) {
-          finished_items = std::move(it->second);
+          finished_start_gen = it->second.start_gen;
+          finished_items = std::move(it->second.items);
           shared_->pending_sync_pages.erase(it);
           run_sync = true;
         }
@@ -3761,7 +3857,9 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
     }
     if (context->empty()) {
       if (run_sync && !api_->last_list_incomplete()) {
-        shared_->id_cache->sync_dir_children(norm, finished_items);
+        shared_->id_cache->sync_dir_children(norm, finished_items,
+                                             finished_start_gen,
+                                             /*check_gen=*/true);
       }
       overlay_pending();
       maybe_append_lost_and_found();
@@ -3769,6 +3867,7 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
     return 0;
   }
 
+  const uint64_t full_start_gen = shared_->id_cache->dir_generation(norm);
   std::string page_token;
   std::vector<DriveItem> all_valid;
   bool incomplete = false;
@@ -3781,10 +3880,11 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
     }
     note_network_result(0);
     if (api_->last_list_incomplete()) incomplete = true;
-    emit_page(page, &all_valid);
+    emit_page(page, &all_valid, full_start_gen);
   } while (!page_token.empty());
   if (!incomplete) {
-    shared_->id_cache->sync_dir_children(norm, all_valid);
+    shared_->id_cache->sync_dir_children(norm, all_valid, full_start_gen,
+                                         /*check_gen=*/true);
   }
   overlay_pending();
   maybe_append_lost_and_found();
@@ -5809,7 +5909,6 @@ int CloudDriveStore::refresh_dir_recursive(std::string_view path,
       if (visited == 0) return r;
       continue;
     }
-    shared_->id_cache->sync_dir_children(dir, children);
     visited++;
     for (const auto &ch : children) {
       if (ch.is_dir) {

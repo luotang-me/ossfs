@@ -96,6 +96,68 @@ void IdPathCache::drop_complete_dir_for_parent_locked(const std::string &path) {
   if (cit != complete_dirs_.end()) complete_dirs_.erase(cit);
 }
 
+uint64_t IdPathCache::dir_gen_locked(std::string_view dir_path) const {
+  auto it = dir_gen_.find(dir_path);
+  uint64_t g = (it != dir_gen_.end()) ? it->second : 0;
+  return g > global_gen_ ? g : global_gen_;
+}
+
+void IdPathCache::bump_global_gen_locked() {
+  global_gen_ = ++gen_seq_;
+  dir_gen_.clear();
+}
+
+void IdPathCache::bump_dir_gen_locked(std::string_view dir_path) {
+  if (dir_path.empty()) return;
+  auto it = dir_gen_.find(dir_path);
+  if (it != dir_gen_.end()) {
+    it->second = ++gen_seq_;
+    return;
+  }
+  if (dir_gen_.size() >= max_entries_) {
+    bump_global_gen_locked();
+    return;
+  }
+  dir_gen_.emplace(std::string(dir_path), ++gen_seq_);
+}
+
+void IdPathCache::bump_parent_dir_gen_locked(const std::string &path) {
+  if (path == "/") return;
+  std::string_view parent_sv, name_sv;
+  split_path(path, &parent_sv, &name_sv);
+  bump_dir_gen_locked(parent_sv);
+}
+
+void IdPathCache::bump_subtree_dir_gen_locked(const std::string &path) {
+  if (path == "/") {
+    bump_global_gen_locked();
+    return;
+  }
+  bump_parent_dir_gen_locked(path);
+  const uint64_t next_gen = ++gen_seq_;
+  auto existing = dir_gen_.find(path);
+  if (existing != dir_gen_.end()) {
+    existing->second = next_gen;
+  } else if (dir_gen_.size() >= max_entries_) {
+    bump_global_gen_locked();
+    return;
+  } else {
+    dir_gen_.emplace(path, next_gen);
+  }
+  const std::string prefix = path + "/";
+  for (auto it = dir_gen_.lower_bound(prefix);
+       it != dir_gen_.end() &&
+       it->first.compare(0, prefix.size(), prefix) == 0;
+       ++it) {
+    it->second = next_gen;
+  }
+}
+
+uint64_t IdPathCache::dir_generation(const std::string &dir_path) {
+  std::shared_lock<std::shared_mutex> l(mu_);
+  return dir_gen_locked(dir_path);
+}
+
 static bool is_revalidatable(const DriveItem &item) {
   return !item.id.empty() &&
          (!item.etag.empty() || item.fs_id > 0 || !item.version.empty());
@@ -297,16 +359,46 @@ void IdPathCache::put_locked(const std::string &path, const DriveItem &item,
   mutation_version_.fetch_add(1, std::memory_order_relaxed);
 }
 
-void IdPathCache::put(const std::string &path, const DriveItem &item) {
+void IdPathCache::put(const std::string &path, const DriveItem &item,
+                      bool bump_dir_gen) {
   uint64_t now = now_us();
   std::unique_lock<std::shared_mutex> l(mu_);
   put_locked(path, item, now);
+  if (bump_dir_gen) {
+    bump_parent_dir_gen_locked(path);
+  }
 }
 
-void IdPathCache::put_negative(const std::string &path) {
-  if (negative_ttl_us_ == 0 || path == "/") return;
+bool IdPathCache::put_if_gen(const std::string &path, const DriveItem &item,
+                             uint64_t expected_parent_gen) {
   uint64_t now = now_us();
   std::unique_lock<std::shared_mutex> l(mu_);
+  if (path != "/") {
+    std::string_view parent_sv, name_sv;
+    split_path(path, &parent_sv, &name_sv);
+    if (dir_gen_locked(parent_sv) != expected_parent_gen) {
+      return false;
+    }
+  }
+  put_locked(path, item, now);
+  return true;
+}
+
+bool IdPathCache::put_negative(const std::string &path,
+                               uint64_t expected_parent_gen, bool check_gen) {
+  if (path == "/") return false;
+  uint64_t now = now_us();
+  std::unique_lock<std::shared_mutex> l(mu_);
+  if (check_gen) {
+    std::string_view parent_sv, name_sv;
+    split_path(path, &parent_sv, &name_sv);
+    if (dir_gen_locked(parent_sv) != expected_parent_gen) {
+      return false;
+    }
+  } else {
+    bump_parent_dir_gen_locked(path);
+  }
+  if (negative_ttl_us_ == 0) return true;
   ensure_capacity_locked(path, now);
   auto it = map_.find(path);
   if (it != map_.end()) {
@@ -315,10 +407,15 @@ void IdPathCache::put_negative(const std::string &path) {
   } else {
     map_.emplace(path, Entry{DriveItem{}, now + negative_ttl_us_, true});
   }
+  return true;
 }
 
 void IdPathCache::erase(const std::string &path) {
   std::unique_lock<std::shared_mutex> l(mu_);
+  drop_complete_dir_for_parent_locked(path);
+  complete_dirs_.erase(path);
+  bump_parent_dir_gen_locked(path);
+  bump_dir_gen_locked(path);
   auto it = map_.find(path);
   if (it != map_.end()) {
     erase_entry_locked(it);
@@ -339,6 +436,7 @@ void IdPathCache::erase_complete_dirs_subtree_locked(const std::string &path) {
 
 void IdPathCache::erase_subtree_locked(const std::string &path) {
   erase_complete_dirs_subtree_locked(path);
+  bump_subtree_dir_gen_locked(path);
   if (path == "/") {
     map_.clear();
     id_to_path_.clear();
@@ -390,6 +488,7 @@ void IdPathCache::move_subtree_locked(const std::string &from,
   }
 
   erase_complete_dirs_subtree_locked(from);
+  bump_subtree_dir_gen_locked(from);
   erase_subtree_locked(to);
   size_t slash = to.rfind('/');
   std::string new_name = to.substr(slash + 1);
@@ -412,8 +511,9 @@ void IdPathCache::move_subtree(const std::string &from, const std::string &to) {
   move_subtree_locked(from, to);
 }
 
-void IdPathCache::sync_dir_children(const std::string &dir_path,
-                                    const std::vector<DriveItem> &children) {
+bool IdPathCache::sync_dir_children(const std::string &dir_path,
+                                    const std::vector<DriveItem> &children,
+                                    uint64_t expected_dir_gen, bool check_gen) {
   // Optional --vfs-block-norm-dupes guard: reject duplicate filenames that
   // collide under Unicode NFC / ASCII case-folding instead of silently
   // overwriting the earlier sibling.
@@ -440,6 +540,9 @@ void IdPathCache::sync_dir_children(const std::string &dir_path,
   std::string prefix = (dir_path == "/") ? "/" : (dir_path + "/");
   uint64_t now = now_us();
   std::unique_lock<std::shared_mutex> l(mu_);
+  if (check_gen && dir_gen_locked(dir_path) != expected_dir_gen) {
+    return false;
+  }
   for (auto it = map_.lower_bound(prefix);
        it != map_.end() &&
        it->first.compare(0, prefix.size(), prefix) == 0;) {
@@ -494,7 +597,9 @@ void IdPathCache::sync_dir_children(const std::string &dir_path,
     }
     complete_dirs_[dir_path] = now + file_ttl_us_;
   }
+  bump_dir_gen_locked(dir_path);
   mutation_version_.fetch_add(1, std::memory_order_relaxed);
+  return true;
 }
 
 void IdPathCache::mark_dir_complete(const std::string &dir_path) {
@@ -523,6 +628,7 @@ void IdPathCache::mark_dir_complete(const std::string &dir_path) {
     }
   }
   complete_dirs_[dir_path] = now + file_ttl_us_;
+  bump_dir_gen_locked(dir_path);
   mutation_version_.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -679,6 +785,7 @@ void IdPathCache::apply_remote_change(
     if (!old_path.empty()) {
       if (old_path == "/") {
         complete_dirs_.clear();
+        bump_global_gen_locked();
       } else if (!is_protected(old_path)) {
         record(old_path);
         drop_complete_dir_for_parent_locked(old_path);
@@ -687,6 +794,7 @@ void IdPathCache::apply_remote_change(
     }
     if (!new_parent_path.empty()) {
       complete_dirs_.erase(new_parent_path);
+      bump_dir_gen_locked(new_parent_path);
     }
     return;
   }
@@ -708,11 +816,14 @@ void IdPathCache::apply_remote_change(
       if (new_path == old_path) {
         if (!is_protected(old_path)) {
           put_locked(old_path, ch.item, now);
+          bump_dir_gen_locked(old_parent_path);
           record(old_path);
         }
       } else {
         complete_dirs_.erase(old_parent_path);
         complete_dirs_.erase(new_parent_path);
+        bump_dir_gen_locked(old_parent_path);
+        bump_dir_gen_locked(new_parent_path);
         if (!is_protected(old_path)) {
           record(old_path);
           if (ch.item.is_dir) {
@@ -736,7 +847,11 @@ void IdPathCache::apply_remote_change(
     } else {
       // Moved out of cached tree, or Google Drive (disambiguation may change).
       complete_dirs_.erase(old_parent_path);
-      if (!new_parent_path.empty()) complete_dirs_.erase(new_parent_path);
+      bump_dir_gen_locked(old_parent_path);
+      if (!new_parent_path.empty()) {
+        complete_dirs_.erase(new_parent_path);
+        bump_dir_gen_locked(new_parent_path);
+      }
       if (!is_protected(old_path)) {
         record(old_path);
         erase_subtree_locked(old_path);
@@ -749,6 +864,7 @@ void IdPathCache::apply_remote_change(
   // that folder's complete-dir snapshot and pre-warm (for unique-name drives).
   if (!new_parent_path.empty()) {
     complete_dirs_.erase(new_parent_path);
+    bump_dir_gen_locked(new_parent_path);
     if (is_valid_posix_name(ch.item.name)) {
       std::string new_path = join_path(new_parent_path, ch.item.name);
       if (!is_protected(new_path)) {
@@ -779,6 +895,7 @@ void IdPathCache::clear_keeping_root() {
   id_to_path_.clear();
   shortcut_target_to_paths_.clear();
   complete_dirs_.clear();
+  bump_global_gen_locked();
   if (has_root) {
     map_.emplace("/", root_entry);
     if (!root_entry.item.id.empty()) {
@@ -810,6 +927,7 @@ void IdPathCache::clear() {
   id_to_path_.clear();
   shortcut_target_to_paths_.clear();
   complete_dirs_.clear();
+  bump_global_gen_locked();
   mutation_version_.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1155,6 +1273,7 @@ int IdPathCache::load_snapshot(const std::string &file_path, Provider provider,
     map_.clear();
     id_to_path_.clear();
     complete_dirs_.clear();
+    bump_global_gen_locked();
     for (auto &[path, item] : loaded_entries) {
       uint64_t ttl = item.is_dir ? eff_dir_ttl : eff_file_ttl;
       if (ttl == 0) continue;

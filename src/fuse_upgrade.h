@@ -46,11 +46,21 @@ struct FuseUpgradeOpenHandle {
   uint64_t old_fh = 0;
   uint64_t nodeid = 0;
   int32_t flags = 0;
+  bool is_passthrough = false;
+  bool dead = false;
 };
 
 struct FuseUpgradeOpenDirHandle {
   uint64_t old_fh = 0;
   uint64_t nodeid = 0;
+  bool dead = false;
+};
+
+struct FuseUpgradePassthroughBacking {
+  uint64_t nodeid = 0;
+  int32_t backing_id = 0;
+  std::string version;
+  bool invalidated = false;
 };
 
 struct FuseUpgradeState {
@@ -72,6 +82,7 @@ struct FuseUpgradeState {
   uint64_t next_nodeid = 2;
   std::vector<FuseUpgradeOpenHandle> open_handles;
   std::vector<FuseUpgradeOpenDirHandle> open_dir_handles;
+  std::vector<FuseUpgradePassthroughBacking> passthrough_backings;
   std::vector<OssFs::UpgradeInodeSnapshot> inodes;
 };
 
@@ -460,14 +471,26 @@ inline bool save_upgrade_state_file(const std::string &path,
   for (size_t i = 0; i < st.open_handles.size(); ++i) {
     const auto &oh = st.open_handles[i];
     os << "    {\"old_fh\": " << oh.old_fh << ", \"nodeid\": " << oh.nodeid
-       << ", \"flags\": " << oh.flags << "}"
+       << ", \"flags\": " << oh.flags
+       << ", \"is_passthrough\": " << (oh.is_passthrough ? "true" : "false")
+       << ", \"dead\": " << (oh.dead ? "true" : "false") << "}"
        << (i + 1 < st.open_handles.size() ? "," : "") << "\n";
   }
   os << "  ],\n  \"open_dir_handles\": [\n";
   for (size_t i = 0; i < st.open_dir_handles.size(); ++i) {
     const auto &dh = st.open_dir_handles[i];
     os << "    {\"old_fh\": " << dh.old_fh << ", \"nodeid\": " << dh.nodeid
-       << "}" << (i + 1 < st.open_dir_handles.size() ? "," : "") << "\n";
+       << ", \"dead\": " << (dh.dead ? "true" : "false") << "}"
+       << (i + 1 < st.open_dir_handles.size() ? "," : "") << "\n";
+  }
+  os << "  ],\n  \"passthrough_backings\": [\n";
+  for (size_t i = 0; i < st.passthrough_backings.size(); ++i) {
+    const auto &pb = st.passthrough_backings[i];
+    os << "    {\"nodeid\": " << pb.nodeid
+       << ", \"backing_id\": " << pb.backing_id << ", \"version\": \""
+       << upgrade_detail::json_escape_str(pb.version)
+       << "\", \"invalidated\": " << (pb.invalidated ? "true" : "false")
+       << "}" << (i + 1 < st.passthrough_backings.size() ? "," : "") << "\n";
   }
   os << "  ],\n  \"inodes\": [\n";
   for (size_t i = 0; i < st.inodes.size(); ++i) {
@@ -617,6 +640,10 @@ inline bool load_upgrade_state_file(const std::string &path,
                   int64_t fv = 0;
                   if (!jp.parse_int64(&fv)) return false;
                   oh.flags = static_cast<int32_t>(fv);
+                } else if (ok == "is_passthrough") {
+                  if (!jp.parse_bool(&oh.is_passthrough)) return false;
+                } else if (ok == "dead") {
+                  if (!jp.parse_bool(&oh.dead)) return false;
                 } else if (!jp.skip_value()) {
                   return false;
                 }
@@ -647,6 +674,8 @@ inline bool load_upgrade_state_file(const std::string &path,
                   if (!jp.parse_uint64(&dh.old_fh)) return false;
                 } else if (dk == "nodeid") {
                   if (!jp.parse_uint64(&dh.nodeid)) return false;
+                } else if (dk == "dead") {
+                  if (!jp.parse_bool(&dh.dead)) return false;
                 } else if (!jp.skip_value()) {
                   return false;
                 }
@@ -657,6 +686,42 @@ inline bool load_upgrade_state_file(const std::string &path,
               jp.consume('}');
             }
             st.open_dir_handles.push_back(dh);
+            if (jp.consume(']')) break;
+            if (!jp.consume(',')) return false;
+          }
+        } else {
+          jp.consume(']');
+        }
+      } else if (key == "passthrough_backings") {
+        if (!jp.consume('[')) return false;
+        if (!jp.peek(']')) {
+          while (true) {
+            if (!jp.consume('{')) return false;
+            FuseUpgradePassthroughBacking pb;
+            if (!jp.peek('}')) {
+              while (true) {
+                std::string pk;
+                if (!jp.parse_string(&pk) || !jp.consume(':')) return false;
+                if (pk == "nodeid") {
+                  if (!jp.parse_uint64(&pb.nodeid)) return false;
+                } else if (pk == "backing_id") {
+                  int64_t bv = 0;
+                  if (!jp.parse_int64(&bv)) return false;
+                  pb.backing_id = static_cast<int32_t>(bv);
+                } else if (pk == "version") {
+                  if (!jp.parse_string(&pb.version)) return false;
+                } else if (pk == "invalidated") {
+                  if (!jp.parse_bool(&pb.invalidated)) return false;
+                } else if (!jp.skip_value()) {
+                  return false;
+                }
+                if (jp.consume('}')) break;
+                if (!jp.consume(',')) return false;
+              }
+            } else {
+              jp.consume('}');
+            }
+            st.passthrough_backings.push_back(std::move(pb));
             if (jp.consume(']')) break;
             if (!jp.consume(',')) return false;
           }

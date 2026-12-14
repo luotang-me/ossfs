@@ -143,11 +143,17 @@ struct CloudDriveShared {
   uint32_t sf_streak = 0;
   std::string sf_next_trigger_name;
   std::unordered_set<std::string> sf_inflight;
+  std::unordered_set<std::string> sf_discovering_dirs;
+  std::atomic<uint64_t> sf_discovery_runs{0};
 
   // Cross-vCPU multi-page list_dir accumulator so paginated listings spanning
   // multiple vCPUs still complete sync_dir_children() cleanly.
+  struct PendingSyncPage {
+    uint64_t start_gen = 0;
+    std::vector<DriveItem> items;
+  };
   std::mutex pending_sync_mu;
-  std::unordered_map<std::string, std::vector<DriveItem>> pending_sync_pages;
+  std::unordered_map<std::string, PendingSyncPage> pending_sync_pages;
 
   // Pending control-plane invalidation paths (SIGHUP, cd-forget, cd-refresh)
   // drained by OssFs::run_health_check() to flush inode & FUSE kernel caches.
@@ -487,6 +493,8 @@ class CloudDriveStore : public IObjStore {
                                          const DriveItem &item,
                                          uint64_t req_offset,
                                          bool from_hint = false);
+  bool run_small_file_prefetch_discovery(const std::string &parent,
+                                         const std::string &name, size_t conc);
   int fill_read_cache_for_range(const DriveItem &item, const std::string &norm,
                                 const std::string &rc_key, uint64_t offset,
                                 uint64_t count, bool *need_retry_enoent,

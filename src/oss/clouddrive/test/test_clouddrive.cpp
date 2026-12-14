@@ -22723,6 +22723,432 @@ TEST(CloudDriveOAuthTest,
   }
 }
 
+TEST(CloudDriveApiTest, Batch3_M11_IdCacheEraseAndGenerationGuard) {
+  IdPathCache cache(60ULL * 1000 * 1000, 60ULL * 1000 * 1000, 1024, false,
+                    false, 30ULL * 1000 * 1000);
+  cache.put("/", {"root-id", "root", "", true, 0, {}, "v0"});
+  cache.put("/dir", {"dir-id", "dir", "root-id", true, 0, {}, "v0"});
+  DriveItem a{"id-a", "a.txt", "dir-id", false, 10, {}, "v1"};
+  DriveItem b{"id-b", "b.txt", "dir-id", false, 20, {}, "v1"};
+  ASSERT_TRUE(cache.sync_dir_children("/dir", {a, b}));
+
+  DriveItem got;
+  EXPECT_EQ(cache.lookup("/dir/a.txt", &got), IdPathCache::LookupStatus::kHit);
+  EXPECT_EQ(cache.lookup("/dir/absent.txt", &got),
+            IdPathCache::LookupStatus::kNegative);
+
+  // 1. erase("/dir/a.txt") MUST drop "/dir" from complete_dirs_ so a forced
+  //    refresh sees kMiss (NOT spurious kNegative / -ENOENT).
+  cache.erase("/dir/a.txt");
+  EXPECT_EQ(cache.lookup("/dir/a.txt", &got), IdPathCache::LookupStatus::kMiss);
+  EXPECT_EQ(cache.lookup("/dir/absent.txt", &got),
+            IdPathCache::LookupStatus::kMiss);
+
+  // 2. Generation guard prevents stale in-flight list/lookup results from
+  //    pruning or overwriting a concurrently created file!
+  const uint64_t list_start_gen = cache.dir_generation("/dir");
+  DriveItem created{"id-new", "new.txt", "dir-id", false, 128, {}, "v-new"};
+  cache.put("/dir/new.txt", created);  // bumps /dir generation
+  EXPECT_GT(cache.dir_generation("/dir"), list_start_gen);
+
+  // Stale sync_dir_children (missing new.txt) is rejected!
+  EXPECT_FALSE(
+      cache.sync_dir_children("/dir", {a, b}, list_start_gen, /*check_gen=*/true));
+  ASSERT_EQ(cache.lookup("/dir/new.txt", &got),
+            IdPathCache::LookupStatus::kHit);
+  EXPECT_EQ(got.id, "id-new");
+  EXPECT_EQ(got.size, 128u);
+
+  // Stale negative lookup result is also rejected!
+  EXPECT_FALSE(
+      cache.put_negative("/dir/new.txt", list_start_gen, /*check_gen=*/true));
+  ASSERT_EQ(cache.lookup("/dir/new.txt", &got),
+            IdPathCache::LookupStatus::kHit);
+  EXPECT_EQ(got.id, "id-new");
+
+  // Stale paginated put_if_gen does NOT overwrite concurrent write!
+  DriveItem stale_ver{"id-old", "new.txt", "dir-id", false, 1, {}, "v-old"};
+  EXPECT_FALSE(cache.put_if_gen("/dir/new.txt", stale_ver, list_start_gen));
+  ASSERT_EQ(cache.lookup("/dir/new.txt", &got),
+            IdPathCache::LookupStatus::kHit);
+  EXPECT_EQ(got.version, "v-new");
+
+  // Fresh generation sync commits normally.
+  const uint64_t fresh_gen = cache.dir_generation("/dir");
+  EXPECT_TRUE(cache.sync_dir_children("/dir", {a, b, created}, fresh_gen,
+                                      /*check_gen=*/true));
+  EXPECT_EQ(cache.lookup("/dir/new.txt", &got),
+            IdPathCache::LookupStatus::kHit);
+}
+
+TEST(CloudDriveApiTest, Batch3_M12_M13_StatelessReaddirPaginationAndInvalidation) {
+  TempDirGuard staging("cd_b3_m12_m13");
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kOneDrive;
+  cfg.client_id = "cid";
+  cfg.drive_id = "drv-1";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "at";
+  cfg.access_token_expiry = time(nullptr) + 3600;
+  cfg.dir_cache_ttl_sec = 0;  // force every backend list_dir to hit API
+  cfg.file_cache_ttl_sec = 0;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = make_cloud_drive_shared(cfg, "", staging.path());
+  shared->id_cache->put("/", {"root-id", "root", "", true, 0, {}, ""});
+
+  std::mutex list_mu;
+  std::atomic<int> api_list_calls{0};
+  int file_count = 120;
+
+  auto make_items_json = [&](int n) -> std::string {
+    std::string body = R"({"value":[)";
+    for (int i = 0; i < n; ++i) {
+      if (i > 0) body += ",";
+      char buf[256];
+      snprintf(buf, sizeof(buf),
+               R"({"id":"f-%03d","name":"item_%03d.bin","size":64,"file":{},"cTag":"v1","lastModifiedDateTime":"2026-01-01T00:00:00Z"})",
+               i, i);
+      body += buf;
+    }
+    body += "]}";
+    return body;
+  };
+
+  auto bg_env = std::make_unique<BGVCpuObjStoreEnv>();
+  auto *executor = new photon::Executor(OSSFS_EVENT_ENGINE,
+                                        photon::INIT_IO_NONE, {},
+                                        EXECUTOR_QUEUE_OPTION);
+  IObjStore *store = executor->perform([&]() -> IObjStore * {
+    auto tr = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.url.find("/children") != std::string::npos) {
+            api_list_calls.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(list_mu);
+            resp.status = 200;
+            resp.body = make_items_json(file_count);
+            return 0;
+          }
+          if (req.url.find("/root") != std::string::npos) {
+            resp.status = 200;
+            resp.body = R"({"id":"root-id","name":"root","folder":{}})";
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+    auto api = new_onedrive_api(cfg, shared->tokens, std::move(tr),
+                                shared->download_urls, shared->provider_shared);
+    return new CloudDriveStore(shared, std::move(api), ObjStoreOptions{});
+  });
+  bg_env->add_obj_store_env(executor, store);
+
+  OssFsOptions fs_opts;
+  fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+  fs_opts.attr_timeout = 60;
+  fs_opts.enable_admin_server = false;
+  fs_opts.prefetch_concurrency = 0;
+  BackgroundVCpuEnv bg{};
+  bg.bg_obj_store_env = bg_env.get();
+  auto fs = std::make_unique<OssFs>(fs_opts, bg);
+  ASSERT_EQ(fs->init(), 0);
+
+  struct PageCtx {
+    size_t max_entries = 15;
+    size_t page_entries = 0;
+    off_t last_off = 0;
+    std::vector<std::string> names;
+  };
+  auto filler = [](void *ctx, uint64_t /*nodeid*/, const char *name,
+                   const struct stat * /*st*/, off_t off) -> int {
+    auto *pc = static_cast<PageCtx *>(ctx);
+    if (pc->page_entries >= pc->max_entries) return -ENOSPC;
+    pc->page_entries++;
+    pc->last_off = off;
+    if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
+      pc->names.emplace_back(name);
+    }
+    return 0;
+  };
+
+  // M13: Multi-page stateless readdir (dh == nullptr, 120 files across ~9
+  // pages of 15 entries, switching plus=1 -> plus=0 after page 1 just like
+  // Linux FUSE_CAP_READDIRPLUS_AUTO) MUST hit backend list_children ONLY ONCE!
+  PageCtx pctx;
+  pctx.max_entries = 15;
+  off_t cur_off = 0;
+  int pages = 0;
+  while (true) {
+    pctx.page_entries = 0;
+    const bool use_plus = (pages == 0);
+    int r = fs->readdir(kMountPointNodeId, cur_off, /*dh=*/nullptr, filler,
+                        &pctx, nullptr, /*readdirplus=*/use_plus, nullptr);
+    ASSERT_TRUE(r == 0 || r == -ENOSPC) << "r=" << r;
+    pages++;
+    if (r == 0) break;
+    ASSERT_GT(pctx.last_off, cur_off);
+    cur_off = pctx.last_off;
+    ASSERT_LT(pages, 32);
+  }
+  EXPECT_GE(pages, 8);
+  EXPECT_EQ(pctx.names.size(), 120u);
+  EXPECT_EQ(api_list_calls.load(), 1);  // O(1) listing instead of O(pages)!
+  EXPECT_EQ(fs->stashed_stateless_dir_handle_count(), 0u);
+
+  // Subsequent EOF probe at off = 122 hits stateless_eof fast path (0 RPCs).
+  PageCtx eof_ctx;
+  ASSERT_EQ(fs->readdir(kMountPointNodeId, 122, nullptr, filler, &eof_ctx,
+                        nullptr, true, nullptr),
+            0);
+  EXPECT_TRUE(eof_ctx.names.empty());
+  EXPECT_EQ(api_list_calls.load(), 1);
+
+  // M12: Start a partial listing (stashes handle), then simulate a remote file
+  // addition + invalidate_cloud_drive_paths({"/item_120.bin"}).
+  // Invalidation MUST evict the stashed handle AND reset stateless_eof_off on
+  // root '/' so the new entry is immediately visible!
+  PageCtx partial_ctx;
+  partial_ctx.max_entries = 10;
+  ASSERT_EQ(fs->readdir(kMountPointNodeId, 0, nullptr, filler, &partial_ctx,
+                        nullptr, true, nullptr),
+            -ENOSPC);
+  EXPECT_EQ(fs->stashed_stateless_dir_handle_count(), 1u);
+  EXPECT_EQ(api_list_calls.load(), 2);
+
+  {
+    std::lock_guard<std::mutex> lk(list_mu);
+    file_count = 121;
+  }
+  fs->invalidate_cloud_drive_paths({"/item_120.bin"});
+  EXPECT_EQ(fs->stashed_stateless_dir_handle_count(), 0u);
+
+  // EOF offset 122 must NO LONGER short-circuit to empty; full listing sees 121!
+  PageCtx fresh_ctx;
+  fresh_ctx.max_entries = 256;
+  ASSERT_EQ(fs->readdir(kMountPointNodeId, 0, nullptr, filler, &fresh_ctx,
+                        nullptr, true, nullptr),
+            0);
+  EXPECT_EQ(fresh_ctx.names.size(), 121u);
+  EXPECT_EQ(api_list_calls.load(), 3);
+
+  fs.reset();
+  bg_env.reset();
+}
+
+TEST(CloudDriveApiTest, Batch3_M14_SmallFilePrefetchAsyncAndWarmNoRescan) {
+  TempDirGuard rc_dir("cd_b3_m14_rc");
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kBaidu;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "at";
+  cfg.access_token_expiry = time(nullptr) + 3600;
+  cfg.download_api = "official";
+  cfg.read_cache = true;
+  cfg.read_cache_dir = rc_dir.path() + "/rc";
+  cfg.read_cache_max_bytes = 16ULL * 1024 * 1024;
+  cfg.read_cache_block_size = 64ULL * 1024;
+  cfg.read_cache_read_ahead = 0;
+  cfg.journal_dir = rc_dir.path() + "/journal";
+  cfg.small_file_prefetch = true;
+  cfg.small_file_prefetch_max_size = 256ULL * 1024;
+  cfg.small_file_prefetch_count = 6;
+  cfg.small_file_prefetch_concurrency = 2;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  // Part 1: Warm directory sequential scan must advance sf_next_trigger_name
+  // even when tasks->empty(), avoiding O(N) redundant sort/cache-probe waves!
+  {
+    auto shared = make_cloud_drive_shared(cfg);
+    ASSERT_NE(shared->read_cache, nullptr);
+    constexpr int kWarmFiles = 40;
+    constexpr size_t kSz = 1024;
+    std::vector<DriveItem> children;
+    for (int i = 0; i < kWarmFiles; ++i) {
+      char nb[32];
+      snprintf(nb, sizeof(nb), "w_%03d.bin", i);
+      DriveItem di;
+      di.id = std::string("/warm/") + std::string(nb);
+      di.name = nb;
+      di.is_dir = false;
+      di.size = kSz;
+      di.fs_id = 1000 + static_cast<uint64_t>(i);
+      di.version = "v1";
+      children.push_back(di);
+      std::string rc_key = SparseReadCache::make_key(
+          Provider::kBaidu, di.effective_id(), di.version);
+      std::string payload(kSz, static_cast<char>('a' + (i % 26)));
+      ASSERT_EQ(shared->read_cache->write_aligned_blocks(
+                    rc_key, di.effective_id(), kSz, 0, payload.data(),
+                    payload.size()),
+                0);
+    }
+    shared->id_cache->put("/warm", {"/warm", "warm", "", true, 0, {}, "1"});
+    shared->id_cache->sync_dir_children("/warm", children);
+
+    auto tr = std::make_unique<FakeHttpTransport>(
+        [](const FakeHttpTransport::RecordedRequest &, HttpResponse &resp) {
+          resp.status = 500;  // warm cache -> zero network calls expected
+          return 0;
+        });
+    auto api = new_baidu_drive_api(cfg, shared->tokens, std::move(tr),
+                                   shared->download_urls,
+                                   shared->provider_shared);
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+
+    for (int i = 0; i < kWarmFiles; ++i) {
+      char pbuf[64];
+      snprintf(pbuf, sizeof(pbuf), "/warm/w_%03d.bin", i);
+      std::string out(kSz, '\0');
+      struct iovec iov {
+        out.data(), out.size()
+      };
+      ASSERT_EQ(store.get_object_range(pbuf, &iov, 1, 0),
+                static_cast<ssize_t>(kSz));
+    }
+    // Without advancing sf_next_trigger_name on empty waves, all 39 reads
+    // after streak=2 would run discovery; with the fix, <= 10 waves run.
+    EXPECT_GE(shared->sf_discovery_runs.load(), 1u);
+    EXPECT_LE(shared->sf_discovery_runs.load(), 10u);
+  }
+
+  // Part 2: Under Photon (production FUSE worker), discovery & Baidu's
+  // prefetch_download_urls RPC run asynchronously so foreground read does NOT
+  // block on the slow batch RPC!
+  {
+    TempDirGuard rc_dir2("cd_b3_m14_async_rc");
+    cfg.read_cache_dir = rc_dir2.path();
+    auto shared = make_cloud_drive_shared(cfg);
+    ASSERT_NE(shared->read_cache, nullptr);
+
+    constexpr int kFiles = 8;
+    constexpr size_t kSz = 1024;
+    std::vector<DriveItem> children;
+    for (int i = 0; i < kFiles; ++i) {
+      char nb[32];
+      snprintf(nb, sizeof(nb), "p_%02d.bin", i);
+      DriveItem di;
+      di.id = std::string("/async/") + std::string(nb);
+      di.name = nb;
+      di.is_dir = false;
+      di.size = kSz;
+      di.fs_id = 5000 + static_cast<uint64_t>(i);
+      di.version = "v1";
+      children.push_back(di);
+    }
+    shared->id_cache->put("/async", {"/async", "async", "", true, 0, {}, "1"});
+    shared->id_cache->sync_dir_children("/async", children);
+
+    std::atomic<int> filemetas_calls{0};
+    std::atomic<int> batch_filemetas_calls{0};
+    std::atomic<int> dl_calls{0};
+
+    std::thread photon_th([&]() {
+      photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
+      DEFER(photon::fini());
+
+      auto tr = std::make_unique<FakeHttpTransport>(
+          [&](const FakeHttpTransport::RecordedRequest &req,
+              HttpResponse &resp) -> int {
+            if (req.url.find("method=filemetas") != std::string::npos) {
+              filemetas_calls.fetch_add(1, std::memory_order_relaxed);
+              // Batch prefetch_download_urls requests multiple fsids (comma).
+              bool is_batch = (req.url.find("%2C") != std::string::npos ||
+                               req.url.find(',') != std::string::npos);
+              if (is_batch) {
+                batch_filemetas_calls.fetch_add(1, std::memory_order_relaxed);
+                photon::thread_usleep(180000);  // 180ms slow batch RPC
+              }
+              std::string list_json = R"({"errno":0,"list":[)";
+              bool first = true;
+              for (int i = 0; i < kFiles; ++i) {
+                std::string fsid_s = std::to_string(5000 + i);
+                if (req.url.find(fsid_s) == std::string::npos) continue;
+                if (!first) list_json += ",";
+                first = false;
+                char eb[256];
+                snprintf(eb, sizeof(eb),
+                         R"({"fs_id":%llu,"dlink":"https://d.pcs.baidu.com/file/d%d"})",
+                         static_cast<unsigned long long>(5000 + i), i);
+                list_json += eb;
+              }
+              list_json += "]}";
+              resp.status = 200;
+              resp.body = std::move(list_json);
+              return 0;
+            }
+            if (req.url.find("d.pcs.baidu.com/file/d") != std::string::npos) {
+              resp.status = 302;
+              resp.headers.push_back(
+                  {"Location", "https://cdn.pcs.baidu.com/raw/blob"});
+              return 0;
+            }
+            if (req.url.find("cdn.pcs.baidu.com/raw/blob") !=
+                std::string::npos) {
+              dl_calls.fetch_add(1, std::memory_order_relaxed);
+              resp.status = 206;
+              resp.body.assign(kSz, 'Z');
+              return 0;
+            }
+            resp.status = 404;
+            return 0;
+          });
+      auto api = new_baidu_drive_api(cfg, shared->tokens, std::move(tr),
+                                     shared->download_urls,
+                                     shared->provider_shared);
+      CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+
+      std::string out(kSz, '\0');
+      struct iovec iov {
+        out.data(), out.size()
+      };
+      // Read 0 (streak=1): cold read.
+      ASSERT_EQ(store.get_object_range("/async/p_00.bin", &iov, 1, 0),
+                static_cast<ssize_t>(kSz));
+      // Read 1 (streak=2): triggers async discovery + 180ms Baidu batch
+      // filemetas RPC in background; foreground read MUST return fast (<80ms)!
+      auto t0 = std::chrono::steady_clock::now();
+      ASSERT_EQ(store.get_object_range("/async/p_01.bin", &iov, 1, 0),
+                static_cast<ssize_t>(kSz));
+      auto fg_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count();
+      EXPECT_LT(fg_ms, 80)
+          << "Foreground read blocked on async small-file prefetch discovery";
+
+      // Wait while store is alive so the background Photon discovery + worker
+      // coroutines finish prefetching p_02..p_07 (before ~CloudDriveStore sets
+      // shutting_down_ = true).
+      std::string last_key = SparseReadCache::make_key(
+          Provider::kBaidu, "/async/p_07.bin", "v1");
+      for (int wait_i = 0; wait_i < 100; ++wait_i) {
+        if (shared->read_cache->find_missing_ranges(last_key, kSz, 0, kSz)
+                .empty()) {
+          break;
+        }
+        photon::thread_usleep(20000);
+      }
+    });
+    photon_th.join();
+
+    EXPECT_GE(batch_filemetas_calls.load(), 1);
+    EXPECT_GE(dl_calls.load(), kFiles);
+    // Verify background wave actually prefetched p_02..p_07 into read_cache.
+    for (int i = 2; i < kFiles; ++i) {
+      std::string rc_key = SparseReadCache::make_key(
+          Provider::kBaidu,
+          "/async/p_0" + std::to_string(i) + ".bin", "v1");
+      EXPECT_TRUE(
+          shared->read_cache->find_missing_ranges(rc_key, kSz, 0, kSz).empty())
+          << "sibling p_0" << i << " not prefetched";
+    }
+  }
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

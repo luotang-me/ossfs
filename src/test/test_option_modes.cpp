@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "fs/id_manager.h"
+#include "fuse_adapter_ll.h"
 #include "fuse_passthrough.h"
 #include "fuse_upgrade.h"
 #include "fuse_uring_pool.h"
@@ -580,4 +581,268 @@ TEST(OptionModes, SmoothUpgradeStateJsonAndScmRightsFdPassing) {
   idm->advance_to(50);  // never moves backwards
   EXPECT_EQ(idm->next_id(), 100u);
   EXPECT_EQ(idm->next_id(), 101u);
+}
+
+TEST(OptionModes, Batch3_H5_SmoothUpgradeDeadHandleTombstone) {
+  clear_upgraded_fuse_handles();
+
+  int live_obj = 42;
+  int live_dir_obj = 99;
+  const uint64_t kLiveOldFh = 0x1111222233334444ULL;
+  const uint64_t kDeadOldFh = 0xDEADBEEF12345678ULL;
+  const uint64_t kLiveOldDirFh = 0x5555666677778888ULL;
+  const uint64_t kDeadOldDirFh = 0xDEADCAFE87654321ULL;
+
+  std::unordered_map<uint64_t, void *> remapped{
+      {kLiveOldFh, &live_obj},
+      {kDeadOldFh, nullptr},  // reopen failed (e.g. unlinked file) -> tombstone
+  };
+  std::vector<FuseLiveHandleInfo> live_info{
+      FuseLiveHandleInfo{kLiveOldFh, 10, O_RDONLY, false},
+      FuseLiveHandleInfo{kDeadOldFh, 11, O_RDONLY, true},
+  };
+  install_upgraded_fuse_handles(remapped, live_info);
+
+  std::unordered_map<uint64_t, void *> remapped_dirs{
+      {kLiveOldDirFh, &live_dir_obj},
+      {kDeadOldDirFh, nullptr},
+  };
+  std::vector<FuseLiveDirHandleInfo> live_dir_info{
+      FuseLiveDirHandleInfo{kLiveOldDirFh, 20, false},
+      FuseLiveDirHandleInfo{kDeadOldDirFh, 21, true},
+  };
+  install_upgraded_fuse_dir_handles(remapped_dirs, live_dir_info);
+
+  // Dead file handle MUST return nullptr + is_dead=true (NEVER raw legacy ptr).
+  bool is_dead = false;
+  EXPECT_EQ(resolve_upgraded_fuse_fh_checked(kDeadOldFh, &is_dead), nullptr);
+  EXPECT_TRUE(is_dead);
+
+  // Live remapped handle resolves to the new pointer with is_dead=false.
+  is_dead = true;
+  EXPECT_EQ(resolve_upgraded_fuse_fh_checked(kLiveOldFh, &is_dead), &live_obj);
+  EXPECT_FALSE(is_dead);
+
+  // Stateless no_open fh == 0 resolves to nullptr with is_dead=false.
+  is_dead = true;
+  EXPECT_EQ(resolve_upgraded_fuse_fh_checked(0, &is_dead), nullptr);
+  EXPECT_FALSE(is_dead);
+
+  // Dead dir handle MUST return nullptr + is_dead=true.
+  is_dead = false;
+  EXPECT_EQ(resolve_upgraded_fuse_dir_fh_checked(kDeadOldDirFh, &is_dead),
+            nullptr);
+  EXPECT_TRUE(is_dead);
+  EXPECT_EQ(resolve_upgraded_fuse_dir_fh_checked(kLiveOldDirFh, &is_dead),
+            &live_dir_obj);
+  EXPECT_FALSE(is_dead);
+
+  // Snapshots preserve tombstones for chained smooth upgrades.
+  auto snap_fhs = snapshot_fuse_live_handles();
+  ASSERT_EQ(snap_fhs.size(), 2u);
+  bool saw_dead_fh = false;
+  for (const auto &h : snap_fhs) {
+    if (h.fh == kDeadOldFh) saw_dead_fh = h.dead;
+  }
+  EXPECT_TRUE(saw_dead_fh);
+
+  auto snap_dirs = snapshot_fuse_live_dir_handles();
+  ASSERT_EQ(snap_dirs.size(), 2u);
+  bool saw_dead_dir = false;
+  for (const auto &d : snap_dirs) {
+    if (d.fh == kDeadOldDirFh) saw_dead_dir = d.dead;
+  }
+  EXPECT_TRUE(saw_dead_dir);
+
+  // Release (take) cleans up both live and tombstoned handles cleanly.
+  EXPECT_EQ(take_upgraded_fuse_fh_checked(kDeadOldFh, &is_dead), nullptr);
+  EXPECT_TRUE(is_dead);
+  EXPECT_EQ(take_upgraded_fuse_fh_checked(kLiveOldFh, &is_dead), &live_obj);
+  EXPECT_FALSE(is_dead);
+  EXPECT_EQ(take_upgraded_fuse_dir_fh_checked(kDeadOldDirFh, &is_dead),
+            nullptr);
+  EXPECT_TRUE(is_dead);
+  EXPECT_EQ(take_upgraded_fuse_dir_fh_checked(kLiveOldDirFh, &is_dead),
+            &live_dir_obj);
+  EXPECT_FALSE(is_dead);
+
+  EXPECT_TRUE(snapshot_fuse_live_handles().empty());
+  EXPECT_TRUE(snapshot_fuse_live_dir_handles().empty());
+  clear_upgraded_fuse_handles();
+}
+
+TEST(OptionModes, Batch3_H6_SmoothUpgradeWritePtFreezeAndReadPtMigration) {
+  // 1. JSON state round-trip preserves passthrough_backings, is_passthrough,
+  //    and dead tombstones (both files & dirs).
+  OssFileSystem::FuseUpgradeState st;
+  st.passthrough = true;
+  st.open_handles.push_back({0x1001ULL, 11, O_RDONLY, true, false});
+  st.open_handles.push_back({0x1002ULL, 11, O_RDONLY, true, true});
+  st.open_handles.push_back({0x1003ULL, 12, O_RDWR, false, false});
+  st.open_dir_handles.push_back({0x2001ULL, 10, true});
+  st.passthrough_backings.push_back({11, 77, "etag-v1", false});
+
+  std::string path = "/tmp/ossfs2_test_h6_state_" +
+                     std::to_string(::getpid()) + ".json";
+  std::string err;
+  ASSERT_TRUE(OssFileSystem::save_upgrade_state_file(path, st, &err)) << err;
+  OssFileSystem::FuseUpgradeState loaded;
+  ASSERT_TRUE(OssFileSystem::load_upgrade_state_file(path, &loaded, &err))
+      << err;
+  std::remove(path.c_str());
+
+  ASSERT_EQ(loaded.open_handles.size(), 3u);
+  EXPECT_TRUE(loaded.open_handles[0].is_passthrough);
+  EXPECT_FALSE(loaded.open_handles[0].dead);
+  EXPECT_TRUE(loaded.open_handles[1].is_passthrough);
+  EXPECT_TRUE(loaded.open_handles[1].dead);
+  EXPECT_FALSE(loaded.open_handles[2].is_passthrough);
+  ASSERT_EQ(loaded.open_dir_handles.size(), 1u);
+  EXPECT_TRUE(loaded.open_dir_handles[0].dead);
+  ASSERT_EQ(loaded.passthrough_backings.size(), 1u);
+  EXPECT_EQ(loaded.passthrough_backings[0].nodeid, 11u);
+  EXPECT_EQ(loaded.passthrough_backings[0].backing_id, 77);
+  EXPECT_EQ(loaded.passthrough_backings[0].version, "etag-v1");
+  EXPECT_FALSE(loaded.passthrough_backings[0].invalidated);
+
+  // 2. Write-passthrough freeze rejects handoff while any write-pt handle is
+  //    active, and blocks new write-pt attaches once frozen.
+  OssFileSystem::FusePassthroughTracker old_tracker;
+  int open_calls = 0;
+  std::vector<int32_t> closed_ids;
+  auto make_open = [&](int32_t bid) {
+    return [&open_calls, bid](int32_t *out, int *e) -> bool {
+      open_calls++;
+      *out = bid;
+      *e = 0;
+      return true;
+    };
+  };
+  auto close_fn = [&](int32_t bid) { closed_ids.push_back(bid); };
+
+  int32_t wbid = 0;
+  bool conflict = false;
+  ASSERT_TRUE(old_tracker.try_attach(30, 3001, "w1", make_open(90), close_fn,
+                                     &wbid, /*is_write_pt=*/true, &conflict));
+  EXPECT_EQ(wbid, 90);
+  EXPECT_TRUE(old_tracker.has_active_write_passthrough());
+  EXPECT_FALSE(old_tracker.try_begin_write_pt_freeze());
+
+  // Close write-pt handle -> freeze now succeeds and blocks new write-pt.
+  old_tracker.on_release(3001, close_fn);
+  ASSERT_EQ(closed_ids.size(), 1u);
+  EXPECT_EQ(closed_ids[0], 90);
+  EXPECT_FALSE(old_tracker.has_active_write_passthrough());
+  ASSERT_TRUE(old_tracker.try_begin_write_pt_freeze());
+
+  int32_t blocked_bid = 0;
+  EXPECT_FALSE(old_tracker.try_attach(31, 3002, "w2", make_open(91), close_fn,
+                                      &blocked_bid, /*is_write_pt=*/true,
+                                      &conflict));
+  EXPECT_FALSE(conflict);
+  EXPECT_EQ(blocked_bid, 0);
+
+  // RO passthrough still works under write-pt freeze and snapshots cleanly.
+  int32_t rbid1 = 0, rbid2 = 0;
+  ASSERT_TRUE(old_tracker.try_attach(11, 0x1001ULL, "etag-v1", make_open(77),
+                                     close_fn, &rbid1, false, &conflict));
+  ASSERT_TRUE(old_tracker.try_attach(11, 0x1002ULL, "etag-v1", make_open(78),
+                                     close_fn, &rbid2, false, &conflict));
+  EXPECT_EQ(rbid1, 77);
+  EXPECT_EQ(rbid2, 77);
+
+  std::vector<OssFileSystem::FusePassthroughTracker::UpgradeBackingSnapshot>
+      snap_backings;
+  std::vector<OssFileSystem::FusePassthroughTracker::UpgradeHandleSnapshot>
+      snap_handles;
+  old_tracker.snapshot_for_upgrade(&snap_backings, &snap_handles);
+  ASSERT_EQ(snap_backings.size(), 1u);
+  EXPECT_EQ(snap_backings[0].backing_id, 77);
+  EXPECT_EQ(snap_handles.size(), 2u);
+
+  // 3. New process restores tracker after synthetic FUSE_INIT reset:
+  //    - New RO open reuses migrated backing_id=77 with 0 ioctls!
+  //    - Releasing all 3 handles invokes close_backing(77) EXACTLY ONCE!
+  OssFileSystem::FusePassthroughTracker new_tracker;
+  new_tracker.restore_from_upgrade(snap_backings, snap_handles);
+  EXPECT_TRUE(new_tracker.has_active_passthrough(11));
+  EXPECT_EQ(new_tracker.stats().active_backing_ids, 1u);
+
+  int new_open_calls = 0;
+  std::vector<int32_t> new_closed_ids;
+  auto new_open = [&](int32_t *out, int *e) -> bool {
+    new_open_calls++;
+    *out = 555;
+    *e = 0;
+    return true;
+  };
+  auto new_close = [&](int32_t bid) { new_closed_ids.push_back(bid); };
+
+  int32_t rbid3 = 0;
+  ASSERT_TRUE(new_tracker.try_attach(11, 0x1009ULL, "etag-v1", new_open,
+                                     new_close, &rbid3, false, &conflict));
+  EXPECT_EQ(rbid3, 77);
+  EXPECT_EQ(new_open_calls, 0);
+
+  new_tracker.on_release(0x1001ULL, new_close);
+  new_tracker.on_release(0x1002ULL, new_close);
+  EXPECT_TRUE(new_closed_ids.empty());
+  new_tracker.on_release(0x1009ULL, new_close);
+  ASSERT_EQ(new_closed_ids.size(), 1u);
+  EXPECT_EQ(new_closed_ids[0], 77);
+  EXPECT_FALSE(new_tracker.has_active_passthrough(11));
+}
+
+TEST(OptionModes, Batch3_H7_PassthroughConflictDrainAndReuseOnCacheMiss) {
+  OssFileSystem::FusePassthroughTracker tracker;
+  std::vector<int32_t> closed_ids;
+  auto open_fn = [](int32_t bid) {
+    return [bid](int32_t *out, int *e) -> bool {
+      *out = bid;
+      *e = 0;
+      return true;
+    };
+  };
+  auto close_fn = [&](int32_t bid) { closed_ids.push_back(bid); };
+
+  // Attach RO passthrough on ino=50.
+  int32_t bid1 = 0;
+  bool conflict = false;
+  ASSERT_TRUE(tracker.try_attach(50, 5001, "v1", open_fn(201), close_fn, &bid1,
+                                 /*is_write_pt=*/false, &conflict));
+  EXPECT_EQ(bid1, 201);
+  EXPECT_FALSE(conflict);
+
+  // Concurrent writable / non-passthrough open MUST detect conflict WITHOUT
+  // mutating non_passthrough_opens or invalidating active RO readers.
+  EXPECT_FALSE(tracker.try_register_non_passthrough(50, 5002));
+  int32_t wbid = 0;
+  EXPECT_FALSE(tracker.try_attach(50, 5002, "w1", open_fn(202), close_fn, &wbid,
+                                  /*is_write_pt=*/true, &conflict));
+  EXPECT_TRUE(conflict);
+  EXPECT_EQ(wbid, 0);
+
+  // Even if local disk cache evicted the backing file (try_open_passthrough
+  // missed), a concurrent RO open reuses active backing_id=201 cleanly!
+  int32_t reused_bid = 0;
+  ASSERT_TRUE(tracker.try_reuse_active_ro(50, 5003, "", &reused_bid));
+  EXPECT_EQ(reused_bid, 201);
+
+  // Wait with 5ms timeout while RO handles stay open -> returns false (EBUSY).
+  EXPECT_FALSE(tracker.wait_for_passthrough_drain(50, 5));
+
+  // Async FUSE_RELEASE on another thread drains RO handles -> waiter wakes
+  // immediately and writable non-passthrough open succeeds!
+  std::thread releaser([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    tracker.on_release(5001, close_fn);
+    tracker.on_release(5003, close_fn);
+  });
+  EXPECT_TRUE(tracker.wait_for_passthrough_drain(50, 500));
+  releaser.join();
+
+  ASSERT_EQ(closed_ids.size(), 1u);
+  EXPECT_EQ(closed_ids[0], 201);
+  ASSERT_TRUE(tracker.try_register_non_passthrough(50, 5002));
+  tracker.on_release(5002, close_fn);
 }

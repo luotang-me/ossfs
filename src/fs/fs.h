@@ -18,6 +18,7 @@
 
 #include <photon/thread/timer.h>
 
+#include <list>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -358,6 +359,15 @@ class OssFs : public IFileSystemFuseLL {
   size_t import_upgrade_inodes(
       const std::vector<UpgradeInodeSnapshot> &inodes, uint64_t next_nodeid);
 
+  // Invalidates local inode attr/data/readdir caches (including stateless
+  // no_opendir EOF & stashed handles) and notifies FUSE kernel for remote
+  // changes on the given paths.
+  void invalidate_cloud_drive_paths(const std::vector<std::string> &paths);
+  size_t stashed_stateless_dir_handle_count() {
+    std::lock_guard<std::mutex> lk(stateless_dh_mu_);
+    return stateless_dh_lru_.size();
+  }
+
   // Get objstore pointer for direct calls (HDFS bypasses executor).
   IObjStore *get_obj_store_direct() {
     return bg_vcpu_env_.bg_obj_store_env->obj_stores[0];
@@ -514,6 +524,16 @@ class OssFs : public IFileSystemFuseLL {
                    int (*filler)(void *ctx, uint64_t nodeid, const char *name,
                                  const struct stat *stbuf, off_t off),
                    void *filler_ctx);
+  void release_stateless_dir_handle(std::unique_ptr<OssDirHandle> dh);
+  std::unique_ptr<OssDirHandle> pop_stateless_dir_handle(
+      uint64_t nodeid, DirInode *inode_ptr, std::string_view full_path,
+      bool readdirplus, off_t start, uint64_t now_ms,
+      bool *was_readdirplus_out = nullptr);
+  void stash_stateless_dir_handle(uint64_t nodeid, DirInode *inode_ptr,
+                                  const std::string &full_path,
+                                  bool readdirplus, uint64_t stash_ms,
+                                  std::unique_ptr<OssDirHandle> dh);
+  void evict_stateless_dir_handle(uint64_t nodeid);
 
   void try_update_inode_attr_from_list(Inode *inode, struct stat *stbuf,
                                        const CompactEtag &remote_etag);
@@ -649,7 +669,6 @@ class OssFs : public IFileSystemFuseLL {
   int for_each_evictable_inodes(uint64_t threshold,
                                 std::function<int(const DentryView &)> cb);
   int reverse_invalidate_kernel_entry(const DentryView &dentry);
-  void invalidate_cloud_drive_paths(const std::vector<std::string> &paths);
 
   int force_refresh_creds(uint64_t observed_gen);
   void register_creds_refresh_handler();
@@ -805,6 +824,23 @@ class OssFs : public IFileSystemFuseLL {
       std::numeric_limits<uint64_t>::max();  // f_bavail*f_frsize at refresh
   uint64_t staging_avail_usage_snap_ = 0;    // staging_disk_usage_ at refresh
   std::atomic<bool> staging_avail_refreshing_ = ATOMIC_VAR_INIT(false);
+
+  // Bounded LRU of stashed stateless (FUSE_CAP_NO_OPENDIR_SUPPORT) directory
+  // handles so multi-page readdir continues in O(1) instead of re-listing from
+  // offset 0 on every page (M13).
+  struct StashedStatelessDirHandle {
+    uint64_t nodeid = 0;
+    DirInode *inode_ptr = nullptr;
+    std::string full_path;
+    bool readdirplus = false;
+    uint64_t stash_ms = 0;
+    std::unique_ptr<OssDirHandle> dh;
+  };
+  static constexpr size_t kMaxStashedStatelessDirHandles = 64;
+  std::mutex stateless_dh_mu_;
+  std::list<StashedStatelessDirHandle> stateless_dh_lru_;
+  std::unordered_map<uint64_t, std::list<StashedStatelessDirHandle>::iterator>
+      stateless_dh_index_;
 
   AsyncTaskManager *async_task_manager_ = nullptr;
 

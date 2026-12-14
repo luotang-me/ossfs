@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <tuple>
+#include <unordered_set>
 
 #include "admin/cli_handler.h"
 #include "admin/http_server.h"
@@ -1138,37 +1139,68 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     std::vector<FuseLiveHandleInfo> live_info;
     std::unordered_map<uint64_t, void *> remapped_dirs;
     std::vector<FuseLiveDirHandleInfo> live_dir_info;
+    size_t reopened_fhs = 0;
+    size_t tombstoned_fhs = 0;
+    size_t reopened_dir_fhs = 0;
+    size_t tombstoned_dir_fhs = 0;
     if (!up_state.open_handles.empty() || !up_state.open_dir_handles.empty()) {
       std::thread reopen_th([&]() {
         photon::block_all_signal();
         photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
         DEFER(photon::fini());
         for (const auto &oh : up_state.open_handles) {
-          void *new_fh = nullptr;
-          bool keep_cache = false;
           // Strip creation/truncation flags when re-opening a live handle.
           int reopen_flags = oh.flags & ~(O_CREAT | O_EXCL | O_TRUNC);
+          if (oh.dead) {
+            remapped[oh.old_fh] = nullptr;
+            live_info.push_back(
+                FuseLiveHandleInfo{oh.old_fh, oh.nodeid, reopen_flags, true});
+            tombstoned_fhs++;
+            continue;
+          }
+          void *new_fh = nullptr;
+          bool keep_cache = false;
           int orr = fs->open(oh.nodeid, reopen_flags, &new_fh, &keep_cache);
           if (orr == 0 && new_fh != nullptr) {
             remapped[oh.old_fh] = new_fh;
             live_info.push_back(
-                FuseLiveHandleInfo{oh.old_fh, oh.nodeid, reopen_flags});
+                FuseLiveHandleInfo{oh.old_fh, oh.nodeid, reopen_flags, false});
+            reopened_fhs++;
           } else {
+            // Install a nullptr tombstone so subsequent FUSE requests carrying
+            // old_fh return -ESTALE (or 0 on flush/release) instead of casting
+            // the stale old-process pointer and crashing.
+            remapped[oh.old_fh] = nullptr;
+            live_info.push_back(
+                FuseLiveHandleInfo{oh.old_fh, oh.nodeid, reopen_flags, true});
+            tombstoned_fhs++;
             LOG_WARN(
-                "Smooth upgrade failed to reopen handle old_fh=` nodeid=` err=`",
+                "Smooth upgrade failed to reopen handle old_fh=` nodeid=` err=`; installed dead tombstone",
                 oh.old_fh, oh.nodeid, orr);
           }
         }
         for (const auto &dh : up_state.open_dir_handles) {
+          if (dh.dead) {
+            remapped_dirs[dh.old_fh] = nullptr;
+            live_dir_info.push_back(
+                FuseLiveDirHandleInfo{dh.old_fh, dh.nodeid, true});
+            tombstoned_dir_fhs++;
+            continue;
+          }
           struct fuse_file_info dfi {};
           int drr = fs->opendir(dh.nodeid, &dfi);
           if (drr == 0 && dfi.fh != 0) {
             remapped_dirs[dh.old_fh] = reinterpret_cast<void *>(dfi.fh);
             live_dir_info.push_back(
-                FuseLiveDirHandleInfo{dh.old_fh, dh.nodeid});
+                FuseLiveDirHandleInfo{dh.old_fh, dh.nodeid, false});
+            reopened_dir_fhs++;
           } else {
+            remapped_dirs[dh.old_fh] = nullptr;
+            live_dir_info.push_back(
+                FuseLiveDirHandleInfo{dh.old_fh, dh.nodeid, true});
+            tombstoned_dir_fhs++;
             LOG_WARN(
-                "Smooth upgrade failed to reopen dir handle old_fh=` nodeid=` err=`",
+                "Smooth upgrade failed to reopen dir handle old_fh=` nodeid=` err=`; installed dead tombstone",
                 dh.old_fh, dh.nodeid, drr);
           }
         }
@@ -1178,10 +1210,33 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     install_upgraded_fuse_handles(remapped, live_info);
     install_upgraded_fuse_dir_handles(remapped_dirs, live_dir_info);
     OssFileSystem::replay_fuse_init_for_upgrade(session, up_state);
+    // Must restore passthrough backing_ids AFTER replay_fuse_init_for_upgrade()
+    // because ossfs2_init() resets g_passthrough_tracker.
+    if (!up_state.passthrough_backings.empty() ||
+        !up_state.open_handles.empty()) {
+      std::vector<OssFileSystem::FusePassthroughTracker::UpgradeBackingSnapshot>
+          pt_backings;
+      pt_backings.reserve(up_state.passthrough_backings.size());
+      for (const auto &pb : up_state.passthrough_backings) {
+        pt_backings.push_back(
+            OssFileSystem::FusePassthroughTracker::UpgradeBackingSnapshot{
+                pb.nodeid, pb.backing_id, pb.version, pb.invalidated});
+      }
+      std::vector<OssFileSystem::FusePassthroughTracker::UpgradeHandleSnapshot>
+          pt_handles;
+      pt_handles.reserve(up_state.open_handles.size());
+      for (const auto &oh : up_state.open_handles) {
+        pt_handles.push_back(
+            OssFileSystem::FusePassthroughTracker::UpgradeHandleSnapshot{
+                oh.old_fh, oh.nodeid, oh.is_passthrough, false});
+      }
+      restore_fuse_passthrough_from_upgrade(pt_backings, pt_handles);
+    }
     LOG_INFO(
-        "Smooth upgrade takeover ready: restored_inodes=` reopened_handles=`/` reopened_dir_handles=`/`",
-        restored_inodes, remapped.size(), up_state.open_handles.size(),
-        remapped_dirs.size(), up_state.open_dir_handles.size());
+        "Smooth upgrade takeover ready: restored_inodes=` reopened_handles=`/` (tombstoned=`) reopened_dir_handles=`/` (tombstoned=`) passthrough_backings=`",
+        restored_inodes, reopened_fhs, up_state.open_handles.size(),
+        tombstoned_fhs, reopened_dir_fhs, up_state.open_dir_handles.size(),
+        tombstoned_dir_fhs, up_state.passthrough_backings.size());
     if (FLAGS_upgrade_ready_fd >= 0) {
       std::string ok_msg = "OK " + std::to_string(::getpid()) + "\n";
       ssize_t wn =
@@ -1284,6 +1339,13 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                   ::close(cfd);
                   continue;
                 }
+                if (!begin_smooth_upgrade_write_pt_freeze()) {
+                  const char busy_wpt[] =
+                      "ERROR: active write-passthrough handle(s) open; retry upgrade after writers close\n";
+                  (void)::write(cfd, busy_wpt, sizeof(busy_wpt) - 1);
+                  ::close(cfd);
+                  continue;
+                }
                 {
                   std::lock_guard<std::mutex> lk(handoff_mu);
                   handoff_client_fd = cfd;
@@ -1358,13 +1420,27 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     st.direct_io_allow_mmap = caps.direct_io_allow_mmap;
     st.passthrough = caps.passthrough;
     oss_fs_raw->export_upgrade_inodes(&st.inodes, &st.next_nodeid);
+    std::vector<OssFileSystem::FusePassthroughTracker::UpgradeBackingSnapshot>
+        pt_backings;
+    std::vector<OssFileSystem::FusePassthroughTracker::UpgradeHandleSnapshot>
+        pt_handles;
+    snapshot_fuse_passthrough_for_upgrade(&pt_backings, &pt_handles);
+    std::unordered_set<uint64_t> pt_fh_set;
+    for (const auto &ph : pt_handles) {
+      if (ph.is_passthrough) pt_fh_set.insert(ph.fh);
+    }
+    for (const auto &pb : pt_backings) {
+      st.passthrough_backings.push_back(
+          OssFileSystem::FuseUpgradePassthroughBacking{
+              pb.nodeid, pb.backing_id, pb.version, pb.invalidated});
+    }
     for (const auto &lh : snapshot_fuse_live_handles()) {
-      st.open_handles.push_back(
-          OssFileSystem::FuseUpgradeOpenHandle{lh.fh, lh.nodeid, lh.flags});
+      st.open_handles.push_back(OssFileSystem::FuseUpgradeOpenHandle{
+          lh.fh, lh.nodeid, lh.flags, pt_fh_set.count(lh.fh) > 0, lh.dead});
     }
     for (const auto &ldh : snapshot_fuse_live_dir_handles()) {
-      st.open_dir_handles.push_back(
-          OssFileSystem::FuseUpgradeOpenDirHandle{ldh.fh, ldh.nodeid});
+      st.open_dir_handles.push_back(OssFileSystem::FuseUpgradeOpenDirHandle{
+          ldh.fh, ldh.nodeid, ldh.dead});
     }
 
     std::string save_err;

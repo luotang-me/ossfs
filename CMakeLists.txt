@@ -390,7 +390,8 @@ if (ENABLE_TESTING)
     src/common/test/*.cpp
     src/test/*.cpp)
 
-  add_executable(ossfs2-test ${ossfs2_test_srcs} src/options.cpp)
+  add_executable(ossfs2-test ${ossfs2_test_srcs} src/options.cpp
+                 src/fuse_adapter_ll.cpp)
 
   set_target_properties(ossfs2-test PROPERTIES
     BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib")

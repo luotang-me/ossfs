@@ -21,6 +21,7 @@
 
 #include "common/filesystem.h"
 #include "common/fuse.h"
+#include "fuse_passthrough.h"
 
 // Readdirplus mode for FUSE_CAP_READDIRPLUS negotiation.
 enum class ReaddirplusMode {
@@ -103,11 +104,13 @@ struct FuseLiveHandleInfo {
   uint64_t fh = 0;
   uint64_t nodeid = 0;
   int32_t flags = 0;
+  bool dead = false;
 };
 
 struct FuseLiveDirHandleInfo {
   uint64_t fh = 0;
   uint64_t nodeid = 0;
+  bool dead = false;
 };
 
 FuseNegotiatedCaps get_fuse_negotiated_caps();
@@ -122,6 +125,31 @@ void install_upgraded_fuse_dir_handles(
     const std::unordered_map<uint64_t, void *> &remapped,
     const std::vector<FuseLiveDirHandleInfo> &live_info);
 void clear_upgraded_fuse_handles();
+
+// Checked resolution helpers (also used by unit tests to verify dead tombstones
+// never fall through to dereferencing raw legacy pointers).
+void *resolve_upgraded_fuse_fh_checked(uint64_t raw_fh, bool *is_dead);
+void *take_upgraded_fuse_fh_checked(uint64_t raw_fh, bool *is_dead);
+void *resolve_upgraded_fuse_dir_fh_checked(uint64_t raw_fh, bool *is_dead);
+void *take_upgraded_fuse_dir_fh_checked(uint64_t raw_fh, bool *is_dead);
+
+// Smooth upgrade FUSE_PASSTHROUGH safety & state migration:
+// Atomically freezes new write-passthrough attaches; returns false if any
+// write-passthrough handle is currently active (caller rejects HANDOFF).
+bool begin_smooth_upgrade_write_pt_freeze();
+void cancel_smooth_upgrade_write_pt_freeze();
+void snapshot_fuse_passthrough_for_upgrade(
+    std::vector<OssFileSystem::FusePassthroughTracker::UpgradeBackingSnapshot>
+        *backings,
+    std::vector<OssFileSystem::FusePassthroughTracker::UpgradeHandleSnapshot>
+        *handles);
+void restore_fuse_passthrough_from_upgrade(
+    const std::vector<
+        OssFileSystem::FusePassthroughTracker::UpgradeBackingSnapshot>
+        &backings,
+    const std::vector<
+        OssFileSystem::FusePassthroughTracker::UpgradeHandleSnapshot>
+        &handles);
 
 // Signals the active FUSE loop to stop cleanly for smooth upgrade handoff
 // without unmounting /dev/fuse.
