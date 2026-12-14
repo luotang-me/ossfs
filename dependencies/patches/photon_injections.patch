@@ -314,36 +314,35 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
  #include <photon/common/alog-stdstring.h>
  #include <photon/common/iovector.h>
  #include <photon/common/alog.h>
-@@ -28,6 +30,9 @@
+@@ -28,6 +30,10 @@
  #include <photon/net/socket.h>
  #include <photon/thread/thread.h>
  
++#include <memory>
 +#include <mutex>
 +#include <string>
 +#include <unordered_map>
  #include <vector>
  
  #include "../base_socket.h"
-@@ -96,10 +101,55 @@
+@@ -96,12 +102,70 @@
      }
  };
  
 +class TLSSocketStream;
 +
- class TLSContextImpl : public TLSContext {
- public:
-     SSL_CTX* ctx;
-     char pempassword[MAX_PASSPHASE_SIZE];
++struct TLSSessionStore {
 +    std::mutex sess_mu;
 +    std::unordered_map<std::string, SSL_SESSION*> sess_cache;
 +    static constexpr size_t kMaxCachedSessions = 256;
 +
-+    static int ssl_stream_ex_idx() {
-+        static int idx = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
-+        return idx;
++    ~TLSSessionStore() {
++        std::lock_guard<std::mutex> lk(sess_mu);
++        for (auto& kv : sess_cache) {
++            if (kv.second) SSL_SESSION_free(kv.second);
++        }
++        sess_cache.clear();
 +    }
-+
-+    static int on_new_client_session(SSL* ssl, SSL_SESSION* sess);
 +
 +    void put_session(const std::string& key, SSL_SESSION* sess) {
 +        if (key.empty() || !sess) {
@@ -377,10 +376,28 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +        return nullptr;
 +#endif
 +    }
++};
++
+ class TLSContextImpl : public TLSContext {
+ public:
+     SSL_CTX* ctx;
+     char pempassword[MAX_PASSPHASE_SIZE];
++    std::shared_ptr<TLSSessionStore> sess_store;
++
++    static int ssl_stream_ex_idx() {
++        static int idx = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
++        return idx;
++    }
++
++    static int on_new_client_session(SSL* ssl, SSL_SESSION* sess);
  
-     explicit TLSContextImpl(TLSVersion ver) {
+-    explicit TLSContextImpl(TLSVersion ver) {
++    explicit TLSContextImpl(TLSVersion ver)
++        : sess_store(std::make_shared<TLSSessionStore>()) {
          char errbuf[4096];
-@@ -126,9 +176,30 @@
+         const SSL_METHOD *method = nullptr;
+         switch (ver) {
+@@ -126,9 +190,24 @@
              LOG_ERROR_RETURN(0, , "Failed to initial TLS: ", errbuf);
          }
          SSL_CTX_set_ecdh_auto(ctx, 1);
@@ -401,17 +418,11 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
      }
  
      ~TLSContextImpl() override {
-+        {
-+            std::lock_guard<std::mutex> lk(sess_mu);
-+            for (auto& kv : sess_cache) {
-+                if (kv.second) SSL_SESSION_free(kv.second);
-+            }
-+            sess_cache.clear();
-+        }
++        sess_store.reset();
          if (ctx) SSL_CTX_free(ctx);
      }
  
-@@ -240,10 +311,12 @@
+@@ -240,10 +319,12 @@
          auto ret = SSL_CTX_load_verify_locations(ctx, ca_file, ca_path);
          if (ret != 1) {
              ERR_error_string_n(ERR_get_error(), errbuf, MAX_ERRSTRING_SIZE);
@@ -426,31 +437,42 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
          return 0;
      }
  };
-@@ -277,6 +350,8 @@
+@@ -277,6 +358,8 @@
  public:
      SSL* ssl;
      BIO* ssbio;
-+    TLSContextImpl* tls_ctx_impl = nullptr;
++    std::shared_ptr<TLSSessionStore> sess_store;
 +    std::string peer_key;
  
  #if OPENSSL_VERSION_NUMBER < 0x10100000L
      static void* BIO_get_data(BIO* b) { return b->ptr; }
-@@ -399,8 +474,12 @@
+@@ -399,8 +482,12 @@
  
      TLSSocketStream(TLSContext* ctx, ISocketStream* stream, SecurityRole r,
                      bool ownership = false)
 -        : ForwardSocketStream(stream, ownership) {
--        ssl = SSL_new(((TLSContextImpl*)ctx)->ctx);
 +        : ForwardSocketStream(stream, ownership),
-+          tls_ctx_impl((TLSContextImpl*)ctx) {
-+        ssl = SSL_new(tls_ctx_impl->ctx);
++          sess_store(((TLSContextImpl*)ctx)->sess_store) {
+         ssl = SSL_new(((TLSContextImpl*)ctx)->ctx);
 +#if OPENSSL_VERSION_NUMBER >= 0x10100000L
 +        SSL_set_ex_data(ssl, TLSContextImpl::ssl_stream_ex_idx(), this);
 +#endif
          ssbio = BIO_new(BIO_s_sockstream());
          BIO_ctrl(ssbio, BIO_C_SET_FILE_PTR, 0, stream);
          SSL_set_bio(ssl, ssbio, ssbio);
-@@ -511,11 +590,51 @@
+@@ -418,6 +505,11 @@
+     }
+ 
+     ~TLSSocketStream() {
++#if OPENSSL_VERSION_NUMBER >= 0x10100000L
++        if (ssl) {
++            SSL_set_ex_data(ssl, TLSContextImpl::ssl_stream_ex_idx(), nullptr);
++        }
++#endif
+         close();
+         SSL_free(ssl);
+     }
+@@ -511,11 +603,91 @@
      return new TLSSocketStream(ctx, base, role, ownership);
  };
  
@@ -458,8 +480,12 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +#if OPENSSL_VERSION_NUMBER >= 0x10100000L
 +    auto* s = static_cast<TLSSocketStream*>(
 +        SSL_get_ex_data(ssl, TLSContextImpl::ssl_stream_ex_idx()));
-+    if (s && s->tls_ctx_impl && !s->peer_key.empty()) {
-+        s->tls_ctx_impl->put_session(s->peer_key, sess);
++    // Only cache client session tickets for peer-verified connections bound to
++    // an immutable peer_key (set strictly before TLS handshake completion).
++    if (s && s->sess_store && !s->peer_key.empty() &&
++        (SSL_get_verify_mode(ssl) & SSL_VERIFY_PEER) != 0 &&
++        SSL_get_verify_result(ssl) == X509_V_OK) {
++        s->sess_store->put_session(s->peer_key, sess);
 +        return 1;
 +    }
 +#endif
@@ -476,17 +502,53 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +        if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
 +            host = host.substr(1, host.size() - 2);
 +        }
-+        s1->peer_key = host;
-+        if (s1->tls_ctx_impl && !SSL_is_init_finished(s1->ssl)) {
-+            if (SSL_SESSION* cached = s1->tls_ctx_impl->get_session(host)) {
-+                (void)SSL_set_session(s1->ssl, cached);
-+                SSL_SESSION_free(cached);
-+            }
++        for (char& c : host) {
++            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
 +        }
 +        struct in_addr v4;
 +        struct in6_addr v6;
 +        bool is_ip = (inet_pton(AF_INET, host.c_str(), &v4) == 1) ||
 +                     (inet_pton(AF_INET6, host.c_str(), &v6) == 1);
++
++        if (SSL_is_init_finished(s1->ssl)) {
++            // Reused pooled TLS socket: NEVER overwrite s1->peer_key (so
++            // delayed TLS 1.3 NewSessionTickets stay bound to the originally
++            // authenticated host) and NEVER attach another host's session.
++            if (s1->peer_key != host &&
++                (SSL_get_verify_mode(s1->ssl) & SSL_VERIFY_PEER) != 0) {
++                X509* cert =
++#if OPENSSL_VERSION_NUMBER >= 0x30000000L
++                    SSL_get1_peer_certificate(s1->ssl);
++#else
++                    SSL_get_peer_certificate(s1->ssl);
++#endif
++                bool cert_matches = false;
++                if (cert) {
++                    int r = is_ip ? X509_check_ip_asc(cert, host.c_str(), 0)
++                                  : X509_check_host(cert, host.c_str(),
++                                                    host.size(), 0, nullptr);
++                    cert_matches = (r == 1);
++                    X509_free(cert);
++                }
++                if (!cert_matches) {
++                    // Close pooled socket so the caller retries cleanly with a
++                    // fresh SNI & certificate handshake for host.
++                    LOG_WARN("Closing pooled TLS socket for ` reused for mismatched host `",
++                             s1->peer_key, host);
++                    s1->close();
++                }
++            }
++            return;
++        }
++
++        s1->peer_key = host;
++        if (s1->sess_store &&
++            (SSL_get_verify_mode(s1->ssl) & SSL_VERIFY_PEER) != 0) {
++            if (SSL_SESSION* cached = s1->sess_store->get_session(host)) {
++                (void)SSL_set_session(s1->ssl, cached);
++                SSL_SESSION_free(cached);
++            }
++        }
 +        if (is_ip) {
 +            if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(s1->ssl),
 +                                              host.c_str()) != 1) {

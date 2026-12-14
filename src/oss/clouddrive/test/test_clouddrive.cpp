@@ -31,6 +31,7 @@
 #include <photon/net/socket.h>
 #include <photon/photon.h>
 #include <photon/thread/thread11.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -21869,6 +21870,857 @@ TEST(CloudDriveReadCacheTest,
   ASSERT_TRUE(rc.get_fully_cached_file_path(key, kSize, &full_path2));
   EXPECT_NE(full_path2, full_path1);
   EXPECT_NE(full_path2.find(".full"), std::string::npos);
+}
+
+// ============================================================================
+// Batch 2 regression tests (H4, M1, M4, H8, M3, M5, M2, M15, M7)
+// ============================================================================
+
+TEST(CloudDriveTransportTest, Batch2M5RedactUrlStripsQueryFragmentAndUserinfo) {
+  EXPECT_EQ(
+      redact_http_url(
+          "https://pan.baidu.com/rest/2.0/xpan/file?method=list&access_token=SECRET123#frag"),
+      "https://pan.baidu.com/rest/2.0/xpan/file");
+  EXPECT_EQ(
+      redact_http_url(
+          "https://user:s3cr3t@api.example.com:8443/v1/items?sig=xyz&token=abc"),
+      "https://***@api.example.com:8443/v1/items");
+  EXPECT_EQ(redact_http_url("http://127.0.0.1:8080/plain/path#sec"),
+            "http://127.0.0.1:8080/plain/path");
+  EXPECT_EQ(redact_http_url("https://[::1]:443/v3/files?key=val"),
+            "https://[::1]:443/v3/files");
+}
+
+TEST(CloudDriveTransportTest,
+     Batch2H8RedirectsStripAuthCookieAndRejectBadSchemes) {
+  // Pure helper checks: default port normalization, downgrade mismatch, bad schemes.
+  EXPECT_EQ(extract_http_origin("HTTPS://API.Example.com:443/v1?x=1"),
+            "https://api.example.com");
+  EXPECT_EQ(extract_http_origin("http://api.example.com:80/v1"),
+            "http://api.example.com");
+  EXPECT_NE(extract_http_origin("https://api.example.com/v1"),
+            extract_http_origin("http://api.example.com/v1"));
+  EXPECT_EQ(resolve_http_redirect_url("https://a.test/dir/p", "file:///etc/passwd"),
+            "");
+  EXPECT_EQ(resolve_http_redirect_url("https://a.test/dir/p", "javascript:alert(1)"),
+            "");
+  EXPECT_EQ(resolve_http_redirect_url("https://a.test/dir/p?tok=1", "next"),
+            "https://a.test/dir/next");
+
+  std::vector<HttpHeader> hdrs = {
+      {"Authorization", "Bearer top-secret"},
+      {"Proxy-Authorization", "Basic c2VjcmV0"},
+      {"Cookie", "BDUSS=secret; STOKEN=secret2"},
+      {"X-Keep", "still-here"},
+  };
+  strip_cross_origin_auth_headers(&hdrs);
+  ASSERT_EQ(hdrs.size(), 1u);
+  EXPECT_EQ(hdrs[0].name, "X-Keep");
+
+  // Live redirect verification on BOTH PhotonHttpTransport and CurlHttpTransport.
+  struct RedirectServer {
+    int lfd = -1;
+    uint16_t port = 0;
+    std::atomic<bool> stop{false};
+    std::thread th;
+    std::mutex mu;
+    std::map<std::string, std::string> last_headers;
+    std::string last_target;
+    std::function<std::string(const std::string &target)> reply_fn;
+
+    void start(std::function<std::string(const std::string &)> fn) {
+      reply_fn = std::move(fn);
+      lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+      ASSERT_GE(lfd, 0);
+      int one = 1;
+      ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      addr.sin_port = 0;
+      ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+      ASSERT_EQ(::listen(lfd, 16), 0);
+      socklen_t alen = sizeof(addr);
+      ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr *>(&addr), &alen), 0);
+      port = ntohs(addr.sin_port);
+      th = std::thread([this]() {
+        while (!stop.load(std::memory_order_acquire)) {
+          struct timeval tv {0, 50000};
+          fd_set rfds;
+          FD_ZERO(&rfds);
+          FD_SET(lfd, &rfds);
+          if (::select(lfd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+          int cfd = ::accept(lfd, nullptr, nullptr);
+          if (cfd < 0) continue;
+          std::string raw;
+          char buf[4096];
+          while (raw.find("\r\n\r\n") == std::string::npos) {
+            ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
+            if (r <= 0) break;
+            raw.append(buf, static_cast<size_t>(r));
+          }
+          size_t hend = raw.find("\r\n\r\n");
+          if (hend != std::string::npos) {
+            std::string hblk = raw.substr(0, hend);
+            size_t eol = hblk.find("\r\n");
+            std::string line0 = hblk.substr(0, eol);
+            size_t sp1 = line0.find(' ');
+            size_t sp2 = (sp1 == std::string::npos)
+                             ? std::string::npos
+                             : line0.find(' ', sp1 + 1);
+            std::string target = (sp1 != std::string::npos &&
+                                  sp2 != std::string::npos)
+                                     ? line0.substr(sp1 + 1, sp2 - sp1 - 1)
+                                     : "";
+            std::map<std::string, std::string> parsed;
+            size_t p = (eol == std::string::npos) ? hblk.size() : eol + 2;
+            while (p < hblk.size()) {
+              size_t nl = hblk.find("\r\n", p);
+              std::string ln = (nl == std::string::npos)
+                                   ? hblk.substr(p)
+                                   : hblk.substr(p, nl - p);
+              p = (nl == std::string::npos) ? hblk.size() : nl + 2;
+              size_t col = ln.find(':');
+              if (col != std::string::npos) {
+                std::string k = to_lower_ascii(ln.substr(0, col));
+                std::string v = ln.substr(col + 1);
+                while (!v.empty() && v.front() == ' ') v.erase(v.begin());
+                parsed[k] = v;
+              }
+            }
+            {
+              std::lock_guard<std::mutex> lk(mu);
+              last_target = target;
+              last_headers = parsed;
+            }
+            std::string resp = reply_fn(target);
+            (void)::send(cfd, resp.data(), resp.size(), MSG_NOSIGNAL);
+          }
+          ::close(cfd);
+        }
+      });
+    }
+    void shutdown() {
+      stop.store(true, std::memory_order_release);
+      if (th.joinable()) th.join();
+      if (lfd >= 0) {
+        ::close(lfd);
+        lfd = -1;
+      }
+    }
+    ~RedirectServer() { shutdown(); }
+  };
+
+  RedirectServer srv_b;
+  srv_b.start([](const std::string &) {
+    return std::string(
+        "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nfrom-b");
+  });
+  RedirectServer srv_a;
+  srv_a.start([&](const std::string &target) {
+    if (target == "/cross") {
+      return "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:" +
+             std::to_string(srv_b.port) +
+             "/dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    }
+    if (target == "/same") {
+      return std::string(
+          "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+    if (target == "/badscheme") {
+      return std::string(
+          "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+    return std::string(
+        "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nfrom-a");
+  });
+
+  INIT_PHOTON();
+  auto run_for_transport = [&](IHttpTransport &tr, const char *label) {
+    SCOPED_TRACE(label);
+    // 1. Cross-origin (different port): strip Authorization, Proxy-Authorization, Cookie!
+    {
+      HttpRequest req;
+      req.url = "http://127.0.0.1:" + std::to_string(srv_a.port) + "/cross";
+      req.follow_redirects = true;
+      req.add_header("Authorization", "Bearer secret-auth");
+      req.add_header("Proxy-Authorization", "Basic c2Vj");
+      req.add_header("Cookie", "BDUSS=secret-cookie");
+      req.add_header("X-Keep", "yes");
+      HttpResponse resp;
+      ASSERT_EQ(tr.send(req, resp), 0);
+      EXPECT_EQ(resp.status, 200);
+      EXPECT_EQ(resp.body, "from-b");
+      std::lock_guard<std::mutex> lk(srv_b.mu);
+      EXPECT_EQ(srv_b.last_target, "/dest");
+      EXPECT_EQ(srv_b.last_headers.count("authorization"), 0u);
+      EXPECT_EQ(srv_b.last_headers.count("proxy-authorization"), 0u);
+      EXPECT_EQ(srv_b.last_headers.count("cookie"), 0u);
+      EXPECT_EQ(srv_b.last_headers["x-keep"], "yes");
+    }
+    // 2. Same-origin redirect preserves Authorization & Cookie.
+    {
+      HttpRequest req;
+      req.url = "http://127.0.0.1:" + std::to_string(srv_a.port) + "/same";
+      req.follow_redirects = true;
+      req.add_header("Authorization", "Bearer same-ok");
+      req.add_header("Cookie", "BDUSS=same-ck");
+      HttpResponse resp;
+      ASSERT_EQ(tr.send(req, resp), 0);
+      EXPECT_EQ(resp.status, 200);
+      EXPECT_EQ(resp.body, "from-a");
+      std::lock_guard<std::mutex> lk(srv_a.mu);
+      EXPECT_EQ(srv_a.last_target, "/final");
+      EXPECT_EQ(srv_a.last_headers["authorization"], "Bearer same-ok");
+      EXPECT_EQ(srv_a.last_headers["cookie"], "BDUSS=same-ck");
+    }
+    // 3. Disallowed scheme (file://) rejected with -EPROTO.
+    {
+      HttpRequest req;
+      req.url = "http://127.0.0.1:" + std::to_string(srv_a.port) + "/badscheme";
+      req.follow_redirects = true;
+      HttpResponse resp;
+      EXPECT_EQ(tr.send(req, resp), -EPROTO);
+    }
+  };
+
+  PhotonTransportOptions popts;
+  popts.verify_peer = false;
+  popts.enable_zero_copy = false;
+  popts.timeout_us = 5ULL * 1000 * 1000;
+  PhotonHttpTransport photon_tr(popts);
+  run_for_transport(photon_tr, "PhotonHttpTransport");
+
+  if (curl_http_transport_supported()) {
+    auto curl_tr = new_curl_http_transport(popts, false);
+    ASSERT_NE(curl_tr, nullptr);
+    run_for_transport(*curl_tr, "CurlHttpTransport");
+  }
+}
+
+TEST(CloudDriveTransportTest,
+     Batch2M1CurlMultiShardBindIpsNotCorrelated) {
+  if (!curl_http_transport_supported()) GTEST_SKIP();
+
+  int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(lfd, 0);
+  int one = 1;
+  ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(::listen(lfd, 32), 0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr *>(&addr), &alen), 0);
+  uint16_t port = ntohs(addr.sin_port);
+
+  std::atomic<bool> stop{false};
+  std::mutex mu;
+  std::map<std::string, int> peer_counts;
+  std::thread srv([&]() {
+    while (!stop.load(std::memory_order_acquire)) {
+      struct timeval tv {0, 50000};
+      fd_set rfds;
+      FD_ZERO(&rfds);
+      FD_SET(lfd, &rfds);
+      if (::select(lfd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+      sockaddr_in peer{};
+      socklen_t plen = sizeof(peer);
+      int cfd = ::accept(lfd, reinterpret_cast<sockaddr *>(&peer), &plen);
+      if (cfd < 0) continue;
+      char ipbuf[INET_ADDRSTRLEN] = {};
+      ::inet_ntop(AF_INET, &peer.sin_addr, ipbuf, sizeof(ipbuf));
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        peer_counts[ipbuf]++;
+      }
+      char buf[1024];
+      (void)::recv(cfd, buf, sizeof(buf), 0);
+      const char *reply =
+          "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+      (void)::send(cfd, reply, std::strlen(reply), MSG_NOSIGNAL);
+      ::close(cfd);
+    }
+  });
+  DEFER({
+    stop.store(true, std::memory_order_release);
+    if (srv.joinable()) srv.join();
+    ::close(lfd);
+  });
+
+  INIT_PHOTON();
+  PhotonTransportOptions opts;
+  opts.verify_peer = false;
+  opts.curl_multi_shards = 2;
+  opts.bind_ips = {"127.0.0.1", "127.0.0.2"};
+  opts.timeout_us = 5ULL * 1000 * 1000;
+  auto tr = new_curl_http_transport(opts, false);
+  ASSERT_NE(tr, nullptr);
+
+  // Before fix: (shard_idx + bind_rr) % 2 was ALWAYS 0 when shards == 2 and
+  // bind_ips.size() == 2, so 127.0.0.2 was never selected!
+  for (int i = 0; i < 8; i++) {
+    HttpRequest req;
+    req.url = "http://127.0.0.1:" + std::to_string(port) + "/ip-" +
+              std::to_string(i);
+    req.add_header("Connection", "close");
+    HttpResponse resp;
+    ASSERT_EQ(tr->send(req, resp), 0);
+    EXPECT_EQ(resp.status, 200);
+  }
+  std::lock_guard<std::mutex> lk(mu);
+  EXPECT_GE(peer_counts["127.0.0.1"], 2);
+  EXPECT_GE(peer_counts["127.0.0.2"], 2);
+}
+
+TEST(CloudDriveTransportTest,
+     Batch2H4CurlPhotonPumpYieldsAndM4FallbackNoBlock) {
+  if (!curl_http_transport_supported()) GTEST_SKIP();
+
+  int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(lfd, 0);
+  int one = 1;
+  ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(::listen(lfd, 16), 0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr *>(&addr), &alen), 0);
+  uint16_t port = ntohs(addr.sin_port);
+
+  std::atomic<bool> stop{false};
+  std::thread srv([&]() {
+    while (!stop.load(std::memory_order_acquire)) {
+      struct timeval tv {0, 50000};
+      fd_set rfds;
+      FD_ZERO(&rfds);
+      FD_SET(lfd, &rfds);
+      if (::select(lfd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+      int cfd = ::accept(lfd, nullptr, nullptr);
+      if (cfd < 0) continue;
+      std::thread([cfd]() {
+        std::string raw;
+        char buf[16384];
+        while (raw.find("\r\n\r\n") == std::string::npos) {
+          ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
+          if (r <= 0) {
+            ::close(cfd);
+            return;
+          }
+          raw.append(buf, static_cast<size_t>(r));
+        }
+        size_t hend = raw.find("\r\n\r\n");
+        std::string hblk = raw.substr(0, hend);
+        if (hblk.find("/slow-get") != std::string::npos) {
+          // Delay 90ms so M4 sibling Photon coroutine ticks prove non-blocking wait.
+          std::this_thread::sleep_for(std::chrono::milliseconds(90));
+        } else {
+          size_t cl = 0;
+          size_t pos = hblk.find("Content-Length:");
+          if (pos == std::string::npos) pos = hblk.find("content-length:");
+          if (pos != std::string::npos) {
+            cl = std::strtoull(hblk.c_str() + pos + 15, nullptr, 10);
+          }
+          size_t got = raw.size() - (hend + 4);
+          while (got < cl) {
+            ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
+            if (r <= 0) break;
+            got += static_cast<size_t>(r);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+        }
+        const char *reply =
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        (void)::send(cfd, reply, std::strlen(reply), MSG_NOSIGNAL);
+        ::close(cfd);
+      }).detach();
+    }
+  });
+  DEFER({
+    stop.store(true, std::memory_order_release);
+    if (srv.joinable()) srv.join();
+    ::close(lfd);
+  });
+
+  INIT_PHOTON();
+  PhotonTransportOptions opts;
+  opts.verify_peer = false;
+  opts.curl_multi_shards = 1;  // Inline Photon pump on owner vCPU!
+  opts.timeout_us = 10ULL * 1000 * 1000;
+  auto tr = new_curl_http_transport(opts, false);
+  ASSERT_NE(tr, nullptr);
+
+  // H4: During a 512 KiB PUT upload on the inline Photon pump vCPU, a sibling
+  // coroutine on the SAME vCPU must keep making progress (never starved by
+  // level-triggered EPOLLOUT).
+  {
+    std::string payload(512 * 1024, 'U');
+    struct iovec iov {
+      const_cast<char *>(payload.data()), payload.size()
+    };
+    IovecUploadSource src(&iov, 1);
+
+    std::atomic<bool> done{false};
+    std::atomic<int> sibling_ticks{0};
+    auto *jh = photon::thread_enable_join(photon::thread_create11([&]() {
+      while (!done.load(std::memory_order_acquire)) {
+        sibling_ticks.fetch_add(1, std::memory_order_relaxed);
+        photon::thread_usleep(2000);
+      }
+    }));
+
+    HttpRequest req;
+    req.method = HttpMethod::kPut;
+    req.url = "http://127.0.0.1:" + std::to_string(port) + "/upload";
+    req.body_source = &src;
+    req.body_size = payload.size();
+    HttpResponse resp;
+    int r = tr->send(req, resp);
+    done.store(true, std::memory_order_release);
+    photon::thread_join(jh);
+    EXPECT_EQ(r, 0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_GE(sibling_ticks.load(), 3);
+  }
+
+  // M4: From a SECOND Photon vCPU (non-owner -> FallbackMulti path), sending a
+  // slow GET must wait via photon::wait_for_fd_readable() without blocking
+  // sibling coroutines on that second vCPU!
+  {
+    int req_ret = -1;
+    int req_status = 0;
+    int vcpu2_ticks = 0;
+    std::thread other_vcpu([&]() {
+      ASSERT_EQ(photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE),
+                0);
+      DEFER(photon::fini());
+      std::atomic<bool> done{false};
+      std::atomic<int> ticks{0};
+      auto *jh = photon::thread_enable_join(photon::thread_create11([&]() {
+        while (!done.load(std::memory_order_acquire)) {
+          ticks.fetch_add(1, std::memory_order_relaxed);
+          photon::thread_usleep(2000);
+        }
+      }));
+      HttpRequest req;
+      req.url = "http://127.0.0.1:" + std::to_string(port) + "/slow-get";
+      HttpResponse resp;
+      req_ret = tr->send(req, resp);
+      req_status = resp.status;
+      done.store(true, std::memory_order_release);
+      photon::thread_join(jh);
+      vcpu2_ticks = ticks.load();
+    });
+    other_vcpu.join();
+    EXPECT_EQ(req_ret, 0);
+    EXPECT_EQ(req_status, 200);
+    // During a 90ms delayed response, a 2ms ticker runs ~40 times when
+    // non-blocking, vs <= 2 times if blocked inside 50ms curl_multi_poll!
+    EXPECT_GE(vcpu2_ticks, 10);
+  }
+}
+
+TEST(CloudDriveTransportTest, Batch2M3ZeroCopySendfileHonorsTimeoutAndCancel) {
+  TempDirGuard tmp("cd_b2_m3_sf");
+  std::string fpath = tmp.path() + "/big.bin";
+  const size_t kSize = 8 * 1024 * 1024;
+  int ffd = ::open(fpath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+  ASSERT_GE(ffd, 0);
+  DEFER(::close(ffd));
+  ASSERT_EQ(::ftruncate(ffd, static_cast<off_t>(kSize)), 0);
+
+  // TCP peer with tiny receive buffer that NEVER drains the body -> TCP zero window!
+  int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(lfd, 0);
+  int one = 1;
+  ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  int small_rcv = 8192;
+  ::setsockopt(lfd, SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(::listen(lfd, 8), 0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr *>(&addr), &alen), 0);
+  uint16_t port = ntohs(addr.sin_port);
+
+  std::atomic<bool> stop{false};
+  std::vector<int> accepted;
+  std::mutex acc_mu;
+  std::thread srv([&]() {
+    while (!stop.load(std::memory_order_acquire)) {
+      struct timeval tv {0, 30000};
+      fd_set rfds;
+      FD_ZERO(&rfds);
+      FD_SET(lfd, &rfds);
+      if (::select(lfd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+      int cfd = ::accept(lfd, nullptr, nullptr);
+      if (cfd >= 0) {
+        std::lock_guard<std::mutex> lk(acc_mu);
+        accepted.push_back(cfd);
+      }
+    }
+  });
+  DEFER({
+    stop.store(true, std::memory_order_release);
+    if (srv.joinable()) srv.join();
+    {
+      std::lock_guard<std::mutex> lk(acc_mu);
+      for (int fd : accepted) ::close(fd);
+    }
+    ::close(lfd);
+  });
+
+  INIT_PHOTON();
+  PhotonTransportOptions opts;
+  opts.verify_peer = false;
+  opts.enable_zero_copy = true;
+  opts.sock_sndbuf = 16384;
+  opts.timeout_us = 2ULL * 1000 * 1000;
+  PhotonHttpTransport tr(opts);
+
+  FdUploadSource src(ffd, 0, kSize);
+
+  // Subcase A: Timeout enforced even on zero-window peer (before fix: hung forever!).
+  {
+    HttpRequest req;
+    req.method = HttpMethod::kPut;
+    req.url = "http://127.0.0.1:" + std::to_string(port) + "/stall-timeout";
+    req.body_source = &src;
+    req.body_size = kSize;
+    req.timeout_us = 250'000;  // 250 ms
+    HttpResponse resp;
+    auto t0 = std::chrono::steady_clock::now();
+    int r = tr.send(req, resp);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count();
+    EXPECT_EQ(r, -ETIMEDOUT);
+    EXPECT_LT(ms, 2500);
+  }
+
+  // Subcase B: Cooperative CancelToken aborts mid-sendfile within <= 50ms slice!
+  {
+    auto cancel = std::make_shared<CancelToken>();
+    std::thread canceller([cancel]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(120));
+      cancel->cancel();
+    });
+    DEFER(if (canceller.joinable()) canceller.join());
+
+    HttpRequest req;
+    req.method = HttpMethod::kPut;
+    req.url = "http://127.0.0.1:" + std::to_string(port) + "/stall-cancel";
+    req.body_source = &src;
+    req.body_size = kSize;
+    req.timeout_us = 10ULL * 1000 * 1000;
+    req.cancel_token = cancel;
+    HttpResponse resp;
+    auto t0 = std::chrono::steady_clock::now();
+    int r = tr.send(req, resp);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count();
+    EXPECT_EQ(r, -ECANCELED);
+    EXPECT_LT(ms, 2000);
+  }
+}
+
+TEST(CloudDriveTransportTest,
+     Batch2M2AndM15TlsSessionPoolNoCrossHostPoisonOrUaf) {
+  TempDirGuard tmp("cd_b2_m2_tls");
+  std::string ca_pem, leaf_cert, leaf_key;
+  ASSERT_TRUE(
+      generate_test_ca_and_leaf("DNS:host-a.test", &ca_pem, &leaf_cert, &leaf_key));
+  std::string ca_path = tmp.path() + "/ca.pem";
+  {
+    std::ofstream ofs(ca_path);
+    ofs << ca_pem;
+  }
+
+  INIT_PHOTON();
+  auto *srv_tls = photon::net::new_tls_context(leaf_cert.c_str(),
+                                               leaf_key.c_str(), nullptr);
+  ASSERT_NE(srv_tls, nullptr);
+  DEFER(delete srv_tls);
+
+  auto *raw_tcp = photon::net::new_tcp_socket_server();
+  ASSERT_NE(raw_tcp, nullptr);
+  auto *tls_srv = photon::net::new_tls_server(srv_tls, raw_tcp, true);
+  ASSERT_NE(tls_srv, nullptr);
+  DEFER(delete tls_srv);
+  ASSERT_EQ(tls_srv->bind_v4localhost(0), 0);
+  ASSERT_EQ(tls_srv->listen(), 0);
+  uint16_t port = tls_srv->getsockname().port;
+
+  auto *http_srv = photon::net::http::new_http_server();
+  DEFER(delete http_srv);
+  http_srv->add_handler(
+      new LambdaHttpHandler([](photon::net::http::Request &,
+                               photon::net::http::Response &resp) {
+        resp.set_result(200);
+        resp.headers.content_length(2);
+        resp.write("ok", 2);
+        return 0;
+      }),
+      true);
+  tls_srv->set_handler(http_srv->get_connection_handler());
+  tls_srv->start_loop(false);
+  DEFER(tls_srv->terminate());
+
+  auto dial_verified_host_a = [&](photon::net::TLSContext *cli_ctx)
+      -> photon::net::ISocketStream * {
+    auto *tcp_cli = photon::net::new_tcp_socket_client();
+    auto *raw = tcp_cli->connect(
+        photon::net::EndPoint(photon::net::IPAddr("127.0.0.1"), port));
+    delete tcp_cli;
+    if (!raw) return nullptr;
+    auto *ts = photon::net::new_tls_stream(
+        cli_ctx, raw, photon::net::SecurityRole::Client, true);
+    if (!ts) {
+      delete raw;
+      return nullptr;
+    }
+    photon::net::tls_stream_set_hostname(ts, "host-a.test");
+    const char *req =
+        "GET / HTTP/1.1\r\nHost: host-a.test\r\nConnection: keep-alive\r\n\r\n";
+    if (ts->write(req, std::strlen(req)) !=
+        static_cast<ssize_t>(std::strlen(req))) {
+      delete ts;
+      return nullptr;
+    }
+    char rbuf[512] = {};
+    ssize_t rn = ts->recv(rbuf, sizeof(rbuf) - 1);
+    if (rn <= 0 || std::strstr(rbuf, "200") == nullptr) {
+      delete ts;
+      return nullptr;
+    }
+    return ts;
+  };
+
+  // M2: Once a TLSSocketStream has completed handshake for host-a.test,
+  // calling tls_stream_set_hostname for mismatched host-b.test must NOT poison
+  // peer_key and must close the socket so it cannot be reused across tenants.
+  {
+    auto *cli_ctx = photon::net::new_tls_context(nullptr, nullptr, nullptr,
+                                                 photon::net::TLSVersion::SSL23);
+    ASSERT_NE(cli_ctx, nullptr);
+    DEFER(delete cli_ctx);
+    cli_ctx->set_verify_mode(photon::net::VerifyMode::PEER);
+    ASSERT_EQ(cli_ctx->set_ca_file(ca_path.c_str()), 0);
+
+    auto *ts1 = dial_verified_host_a(cli_ctx);
+    ASSERT_NE(ts1, nullptr);
+    DEFER(delete ts1);
+    // Same host (case-insensitive) stays alive and usable.
+    photon::net::tls_stream_set_hostname(ts1, "HOST-A.TEST");
+    const char *req2 =
+        "GET /2 HTTP/1.1\r\nHost: host-a.test\r\nConnection: keep-alive\r\n\r\n";
+    EXPECT_EQ(ts1->write(req2, std::strlen(req2)),
+              static_cast<ssize_t>(std::strlen(req2)));
+    char rbuf2[512] = {};
+    EXPECT_GT(ts1->recv(rbuf2, sizeof(rbuf2) - 1), 0);
+
+    // Mismatched host on pooled socket closes the stream cleanly!
+    photon::net::tls_stream_set_hostname(ts1, "host-b.test");
+    EXPECT_LT(ts1->write(req2, std::strlen(req2)), 0);
+  }
+
+  // M15: Destroying TLSContext while TLSSocketStream is still alive must NOT
+  // cause heap-use-after-free on subsequent I/O or stream destruction!
+  {
+    auto *ephemeral_ctx = photon::net::new_tls_context(
+        nullptr, nullptr, nullptr, photon::net::TLSVersion::SSL23);
+    ASSERT_NE(ephemeral_ctx, nullptr);
+    ephemeral_ctx->set_verify_mode(photon::net::VerifyMode::PEER);
+    ASSERT_EQ(ephemeral_ctx->set_ca_file(ca_path.c_str()), 0);
+
+    auto *ts = dial_verified_host_a(ephemeral_ctx);
+    ASSERT_NE(ts, nullptr);
+    delete ephemeral_ctx;  // Freed BEFORE ts!
+    const char *req3 =
+        "GET /3 HTTP/1.1\r\nHost: host-a.test\r\nConnection: close\r\n\r\n";
+    EXPECT_EQ(ts->write(req3, std::strlen(req3)),
+              static_cast<ssize_t>(std::strlen(req3)));
+    char rbuf3[512] = {};
+    EXPECT_GT(ts->recv(rbuf3, sizeof(rbuf3) - 1), 0);
+    delete ts;
+  }
+
+  // M15 via PhotonHttpTransport: destroying transport #1 and creating #2 on the
+  // same vCPU keeps cached TLSContext valid for Photon's thread_local PooledDialer.
+  {
+    std::string ca_ip_pem, leaf_ip_cert, leaf_ip_key;
+    ASSERT_TRUE(generate_test_ca_and_leaf("IP:127.0.0.1", &ca_ip_pem,
+                                          &leaf_ip_cert, &leaf_ip_key));
+    std::string ca_ip_path = tmp.path() + "/ca_ip.pem";
+    {
+      std::ofstream ofs(ca_ip_path);
+      ofs << ca_ip_pem;
+    }
+    PhotonTransportOptions topts;
+    topts.verify_peer = true;
+    topts.ca_file = ca_ip_path;
+    topts.timeout_us = 3ULL * 1000 * 1000;
+    {
+      PhotonHttpTransport t1(topts);
+    }
+    {
+      PhotonHttpTransport t2(topts);
+    }
+  }
+}
+
+TEST(CloudDriveOAuthTest,
+     Batch2M7LockContentionRefusesLocklessRefreshAndRetriesPersist) {
+  TempDirGuard tmp("cd_b2_m7_lock");
+  std::string cfg_dir = tmp.path() + "/cfgdir";
+  ASSERT_EQ(::mkdir(cfg_dir.c_str(), 0700), 0);
+  std::string cfg_path = cfg_dir + "/baidu.json";
+  std::string lock_path = cfg_path + ".lock";
+
+  const std::string init_json = R"({
+  "provider": "baidu",
+  "client_id": "cid",
+  "client_secret": "csec",
+  "refresh_token": "rt-old",
+  "access_token": "at-expired",
+  "expiry": "2020-01-01T00:00:00Z"
+}
+)";
+  {
+    std::ofstream ofs(cfg_path);
+    ofs << init_json;
+  }
+
+  CloudDriveConfig cfg;
+  std::string err;
+  ASSERT_EQ(load_cloud_drive_config(cfg_path, &cfg, &err), 0) << err;
+
+  // Subcase A: Contended .lock held by another process -> refuse lockless
+  // refresh (protect Baidu single-use refresh_token!) and return -EAGAIN.
+  {
+    int holder_fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    ASSERT_GE(holder_fd, 0);
+    ASSERT_EQ(::flock(holder_fd, LOCK_EX | LOCK_NB), 0);
+    DEFER({
+      ::flock(holder_fd, LOCK_UN);
+      ::close(holder_fd);
+    });
+
+    int http_calls = 0;
+    FakeHttpTransport fake([&](const FakeHttpTransport::RecordedRequest &,
+                               HttpResponse &resp) -> int {
+      http_calls++;
+      resp.status = 200;
+      resp.body = R"({"access_token":"at-bad","refresh_token":"rt-bad","expires_in":3600})";
+      return 0;
+    });
+    OAuthTokenManager mgr(cfg, cfg_path);
+    mgr.set_lock_wait_timeout_us(60'000);
+    std::string tok;
+    uint64_t gen = 0;
+    EXPECT_EQ(mgr.get_access_token(&fake, &tok, &gen), -EAGAIN);
+    EXPECT_EQ(http_calls, 0);
+
+    // Subcase C: While lock is still held, peer writes a fresh valid token to
+    // disk -> last-chance adoption succeeds with 0 HTTP calls!
+    std::string fresh_json = R"({
+  "provider": "baidu",
+  "client_id": "cid",
+  "client_secret": "csec",
+  "refresh_token": "rt-peer",
+  "access_token": "at-from-peer",
+  "expiry": "2099-01-01T00:00:00Z"
+}
+)";
+    {
+      std::ofstream ofs(cfg_path, std::ios::trunc);
+      ofs << fresh_json;
+    }
+    EXPECT_EQ(mgr.get_access_token(&fake, &tok, &gen), 0);
+    EXPECT_EQ(tok, "at-from-peer");
+    EXPECT_EQ(http_calls, 0);
+  }
+
+  // Restore expired config for Subcase B & D.
+  {
+    std::ofstream ofs(cfg_path, std::ios::trunc);
+    ofs << init_json;
+  }
+
+  // Subcase B: Symlink at .lock path -> fail closed with -ELOOP and 0 HTTP calls.
+  {
+    ::unlink(lock_path.c_str());
+    ASSERT_EQ(::symlink("/tmp/nonexistent-target-m7", lock_path.c_str()), 0);
+    DEFER(::unlink(lock_path.c_str()));
+
+    int http_calls = 0;
+    FakeHttpTransport fake([&](const FakeHttpTransport::RecordedRequest &,
+                               HttpResponse &resp) -> int {
+      http_calls++;
+      resp.status = 200;
+      resp.body = R"({"access_token":"at-x","refresh_token":"rt-x","expires_in":3600})";
+      return 0;
+    });
+    OAuthTokenManager mgr(cfg, cfg_path);
+    mgr.set_lock_wait_timeout_us(60'000);
+    std::string tok;
+    uint64_t gen = 0;
+    EXPECT_EQ(mgr.get_access_token(&fake, &tok, &gen), -ELOOP);
+    EXPECT_EQ(http_calls, 0);
+  }
+
+  // Subcase D: Transient persist_tokens failure keeps rotated refresh_token in
+  // memory and opportunistically persists it on the next call once disk recovers.
+  {
+    std::string moved_dir = tmp.path() + "/cfgdir_moved";
+    int http_calls = 0;
+    FakeHttpTransport fake([&](const FakeHttpTransport::RecordedRequest &,
+                               HttpResponse &resp) -> int {
+      http_calls++;
+      // Simulate transient directory unavailability during persist_tokens
+      // (works identically under root and non-root).
+      EXPECT_EQ(::rename(cfg_dir.c_str(), moved_dir.c_str()), 0);
+      resp.status = 200;
+      resp.body =
+          R"({"access_token":"at-rotated","refresh_token":"rt-rotated","expires_in":3600})";
+      return 0;
+    });
+
+    OAuthTokenManager mgr(cfg, cfg_path);
+    std::string tok;
+    uint64_t gen = 0;
+    ASSERT_EQ(mgr.get_access_token(&fake, &tok, &gen), 0);
+    EXPECT_EQ(tok, "at-rotated");
+    EXPECT_EQ(http_calls, 1);
+
+    // Restore directory; on-disk file still holds old tokens until next call.
+    ASSERT_EQ(::rename(moved_dir.c_str(), cfg_dir.c_str()), 0);
+    CloudDriveConfig before_retry;
+    ASSERT_EQ(load_cloud_drive_config(cfg_path, &before_retry, &err), 0);
+    EXPECT_EQ(before_retry.refresh_token, "rt-old");
+
+    // Next get_access_token hits memory cache (0 HTTP calls) AND flushes
+    // pending_persist_ to disk so rotated refresh_token is durably saved!
+    std::string tok2;
+    uint64_t gen2 = 0;
+    ASSERT_EQ(mgr.get_access_token(&fake, &tok2, &gen2), 0);
+    EXPECT_EQ(tok2, "at-rotated");
+    EXPECT_EQ(http_calls, 1);
+
+    CloudDriveConfig after_retry;
+    ASSERT_EQ(load_cloud_drive_config(cfg_path, &after_retry, &err), 0);
+    EXPECT_EQ(after_retry.refresh_token, "rt-rotated");
+    EXPECT_EQ(after_retry.access_token, "at-rotated");
+  }
 }
 
 }  // namespace

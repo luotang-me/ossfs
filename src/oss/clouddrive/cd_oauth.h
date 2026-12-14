@@ -510,6 +510,13 @@ class OAuthTokenManager {
     return sa_pool_index_;
   }
 
+  // Overrides the cross-process .lock contention wait ceiling (primarily for
+  // unit tests; defaults to 30 seconds).
+  void set_lock_wait_timeout_us(uint64_t us) {
+    std::lock_guard<std::mutex> lk(mu_);
+    lock_wait_timeout_us_ = us;
+  }
+
   // Seconds before expiry at which a token is treated as expired.
   static constexpr time_t kExpiryMarginSec = 120;
   // A failed refresh is not retried by other callers for this long, so a
@@ -533,7 +540,7 @@ class OAuthTokenManager {
                                const std::string &refresh_token,
                                std::string *access_token, time_t *expires_at,
                                std::string *new_refresh_token);
-  void persist_tokens(const std::string &refresh_token,
+  bool persist_tokens(const std::string &refresh_token,
                       const std::string &access_token, time_t expires_at);
 
   CloudDriveConfig cfg_;
@@ -569,6 +576,9 @@ class OAuthTokenManager {
   uint64_t generation_ = 0;
   std::string refresh_token_;
   bool refreshing_ = false;
+  bool pending_persist_ = false;
+  bool warned_ro_lock_ = false;
+  uint64_t lock_wait_timeout_us_ = 30ULL * 1000 * 1000;
   time_t last_failure_ = 0;
   int last_error_ = 0;
 };

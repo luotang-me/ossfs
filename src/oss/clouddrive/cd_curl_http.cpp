@@ -224,45 +224,6 @@ bool header_name_eq(std::string_view a, std::string_view b) {
          strncasecmp(a.data(), b.data(), a.size()) == 0;
 }
 
-std::string extract_origin(std::string_view url) {
-  size_t scheme = url.find("://");
-  if (scheme == std::string_view::npos) return {};
-  size_t auth_start = scheme + 3;
-  size_t path = url.find('/', auth_start);
-  std::string_view origin =
-      (path == std::string_view::npos) ? url : url.substr(0, path);
-  return to_lower_ascii(origin);
-}
-
-std::string resolve_redirect_url(std::string_view base_url,
-                                 std::string_view location) {
-  if (location.empty()) return {};
-  if (location.find("://") != std::string_view::npos) {
-    return std::string(location);
-  }
-  size_t scheme = base_url.find("://");
-  if (scheme == std::string_view::npos) return std::string(location);
-  if (location.size() >= 2 && location[0] == '/' && location[1] == '/') {
-    return std::string(base_url.substr(0, scheme + 1)) + std::string(location);
-  }
-  size_t path_pos = base_url.find('/', scheme + 3);
-  std::string_view origin =
-      (path_pos == std::string_view::npos) ? base_url : base_url.substr(0, path_pos);
-  if (location[0] == '/') {
-    return std::string(origin) + std::string(location);
-  }
-  if (path_pos == std::string_view::npos) {
-    return std::string(origin) + "/" + std::string(location);
-  }
-  std::string_view base_path = base_url.substr(path_pos);
-  size_t q = base_path.find('?');
-  if (q != std::string_view::npos) base_path = base_path.substr(0, q);
-  size_t slash = base_path.rfind('/');
-  std::string_view dir =
-      (slash == std::string_view::npos) ? "/" : base_path.substr(0, slash + 1);
-  return std::string(origin) + std::string(dir) + std::string(location);
-}
-
 int curl_code_to_errno(CURLcode code) {
   switch (code) {
     case CURLE_OK:
@@ -489,9 +450,6 @@ class CurlHttpTransport final : public IHttpTransport {
   ~CurlHttpTransport() override {
     shutdown_shards();
     std::lock_guard<std::mutex> lk(fallback_mu_);
-    for (CURLM *m : fallback_pool_) {
-      if (m) curl_multi_cleanup(m);
-    }
     fallback_pool_.clear();
   }
 
@@ -504,7 +462,7 @@ class CurlHttpTransport final : public IHttpTransport {
 
     HttpRequest cur = req;
     cur.follow_redirects = false;
-    std::string cur_origin = extract_origin(cur.url);
+    std::string cur_origin = extract_http_origin(cur.url);
 
     for (int hop = 0; hop <= kMaxRedirects; hop++) {
       resp.clear();
@@ -519,17 +477,13 @@ class CurlHttpTransport final : public IHttpTransport {
       std::string_view loc = resp.header("Location");
       if (loc.empty()) return 0;
 
-      std::string next_url = resolve_redirect_url(cur.url, loc);
-      if (next_url.empty()) return 0;
-      std::string next_origin = extract_origin(next_url);
-      if (next_origin != cur_origin) {
-        // Never leak Authorization headers across hosts or schemes.
-        cur.headers.erase(
-            std::remove_if(cur.headers.begin(), cur.headers.end(),
-                           [](const HttpHeader &h) {
-                             return header_name_eq(h.name, "Authorization");
-                           }),
-            cur.headers.end());
+      std::string next_url = resolve_http_redirect_url(cur.url, loc);
+      if (next_url.empty()) return -EPROTO;
+      std::string next_origin = extract_http_origin(next_url);
+      if (next_origin.empty() || next_origin != cur_origin) {
+        // Never leak Authorization, Proxy-Authorization, or Cookie headers
+        // across hosts, ports, or scheme downgrades (https -> http).
+        strip_cross_origin_auth_headers(&cur.headers);
       }
       if (resp.status == 303 ||
           ((resp.status == 301 || resp.status == 302) &&
@@ -559,41 +513,10 @@ class CurlHttpTransport final : public IHttpTransport {
   }
 
  private:
-  // Native level-triggered epoll CURLM shard runner:
-  //  - Level-triggered epoll (zero ONE_SHOT re-arm epoll_ctl syscalls/packet)
-  //  - Zero per-tick heap allocations (stack epoll_event[64])
-  //  - When shard_count_ == 1 on a Photon vCPU, runs inline as a Photon
-  //    coroutine waiting via photon::wait_for_fd_readable(epoll_fd) so every
-  //    request avoids 2 cross-OS-thread context switches!
-  //  - When shard_count_ > 1 (intranet multi-core), spawns N OS threads so
-  //    TLS/HTTP framing scales horizontally across CPU cores.
-  struct ShardRunner {
-    CurlHttpTransport *owner = nullptr;
-    CURLM *multi = nullptr;
+  struct EpollMultiState {
     int epoll_fd = -1;
-    int wake_fd = -1;
-    bool run_on_photon = false;
-    photon::vcpu_base *owner_vcpu = nullptr;
-    photon::join_handle *pump_jh = nullptr;
-    std::atomic<bool> pump_exited{false};
-    std::thread pump_thread;
     std::unordered_map<curl_socket_t, uint32_t> epoll_mask;
     uint64_t next_deadline_us = std::numeric_limits<uint64_t>::max();
-    size_t active_count = 0;
-
-    std::mutex queue_mu;
-    std::vector<std::shared_ptr<RequestJob>> pending_add;
-    std::vector<std::shared_ptr<RequestJob>> pending_cancel;
-    std::unordered_map<CURL *, std::shared_ptr<RequestJob>> active_jobs;
-    bool stopping = false;
-
-    void wake() {
-      if (wake_fd >= 0) {
-        uint64_t one = 1;
-        ssize_t ignored = ::write(wake_fd, &one, sizeof(one));
-        (void)ignored;
-      }
-    }
 
     void update_epoll(curl_socket_t fd, uint32_t want) {
       if (epoll_fd < 0 || fd == CURL_SOCKET_BAD) return;
@@ -609,18 +532,27 @@ class CurlHttpTransport final : public IHttpTransport {
       ev.events = want | EPOLLERR | EPOLLHUP;
       ev.data.u64 = static_cast<uint64_t>(fd);
       if (it == epoll_mask.end()) {
-        if (::epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev) == 0) {
+        if (::epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev) == 0 ||
+            (errno == EEXIST &&
+             ::epoll_ctl(epoll_fd, EPOLL_CTL_MOD, fd, &ev) == 0)) {
           epoll_mask[fd] = want;
         }
       } else if (it->second != want) {
         if (::epoll_ctl(epoll_fd, EPOLL_CTL_MOD, fd, &ev) == 0) {
           it->second = want;
+        } else if (errno == ENOENT) {
+          // Socket fd was closed & reused by kernel before epoll_mask cleared.
+          if (::epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev) == 0) {
+            it->second = want;
+          } else {
+            epoll_mask.erase(it);
+          }
         }
       }
     }
 
     static int closesocket_cb(void *clientp, curl_socket_t fd) {
-      auto *self = static_cast<ShardRunner *>(clientp);
+      auto *self = static_cast<EpollMultiState *>(clientp);
       if (self && fd != CURL_SOCKET_BAD) {
         self->update_epoll(fd, 0);
       }
@@ -630,7 +562,7 @@ class CurlHttpTransport final : public IHttpTransport {
 
     static int sock_cb(CURL *, curl_socket_t fd, int what, void *userp,
                        void *) {
-      auto *self = static_cast<ShardRunner *>(userp);
+      auto *self = static_cast<EpollMultiState *>(userp);
       if (fd == CURL_SOCKET_BAD || self->epoll_fd < 0) return 0;
       // Guard against libcurl 7.88.x ngtcp2 HTTP/3 -> HTTP/2 Happy Eyeballs
       // fallback passing bogus fd=0 (stdin / /dev/null) into sock_cb.
@@ -650,7 +582,7 @@ class CurlHttpTransport final : public IHttpTransport {
     }
 
     static int timer_cb(CURLM *, long timeout_ms, void *userp) {
-      auto *self = static_cast<ShardRunner *>(userp);
+      auto *self = static_cast<EpollMultiState *>(userp);
       if (timeout_ms < 0) {
         self->next_deadline_us = std::numeric_limits<uint64_t>::max();
       } else if (timeout_ms == 0) {
@@ -661,8 +593,65 @@ class CurlHttpTransport final : public IHttpTransport {
       }
       return 0;
     }
+  };
 
-    void drain_completed() {
+  // Pooled per-caller CURLM + epoll runner used when a single Photon-inline
+  // shard cannot service callers from another Photon vCPU or plain OS thread.
+  // Waits via photon::wait_for_fd_readable() on Photon vCPUs so it never
+  // blocks the vCPU with OS curl_multi_poll().
+  struct FallbackMulti {
+    EpollMultiState ep;
+    CURLM *multi = nullptr;
+
+    ~FallbackMulti() {
+      if (multi) {
+        curl_multi_cleanup(multi);
+        multi = nullptr;
+      }
+      ep.epoll_mask.clear();
+      if (ep.epoll_fd >= 0) {
+        ::close(ep.epoll_fd);
+        ep.epoll_fd = -1;
+      }
+    }
+  };
+
+  // Native level-triggered epoll CURLM shard runner:
+  //  - Level-triggered epoll (zero ONE_SHOT re-arm epoll_ctl syscalls/packet)
+  //  - Zero per-tick heap allocations (stack epoll_event[64])
+  //  - When shard_count_ == 1 on a Photon vCPU, runs inline as a Photon
+  //    coroutine waiting via photon::wait_for_fd_readable(epoll_fd) so every
+  //    request avoids 2 cross-OS-thread context switches!
+  //  - When shard_count_ > 1 (intranet multi-core), spawns N OS threads so
+  //    TLS/HTTP framing scales horizontally across CPU cores.
+  struct ShardRunner {
+    CurlHttpTransport *owner = nullptr;
+    CURLM *multi = nullptr;
+    EpollMultiState ep;
+    int wake_fd = -1;
+    bool run_on_photon = false;
+    photon::vcpu_base *owner_vcpu = nullptr;
+    photon::join_handle *pump_jh = nullptr;
+    std::atomic<bool> pump_exited{false};
+    std::thread pump_thread;
+    size_t active_count = 0;
+
+    std::mutex queue_mu;
+    std::vector<std::shared_ptr<RequestJob>> pending_add;
+    std::vector<std::shared_ptr<RequestJob>> pending_cancel;
+    std::unordered_map<CURL *, std::shared_ptr<RequestJob>> active_jobs;
+    bool stopping = false;
+
+    void wake() {
+      if (wake_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t ignored = ::write(wake_fd, &one, sizeof(one));
+        (void)ignored;
+      }
+    }
+
+    bool drain_completed() {
+      bool any_completed = false;
       int msgs_left = 0;
       CURLMsg *msg = nullptr;
       while ((msg = curl_multi_info_read(multi, &msgs_left)) != nullptr) {
@@ -689,8 +678,10 @@ class CurlHttpTransport final : public IHttpTransport {
         if (job) {
           job->in_multi = false;
           job->notify_done();
+          any_completed = true;
         }
       }
+      return any_completed;
     }
 
     void run_loop() {
@@ -699,7 +690,10 @@ class CurlHttpTransport final : public IHttpTransport {
       std::vector<std::shared_ptr<RequestJob>> to_cancel;
       to_add.reserve(32);
       to_cancel.reserve(8);
+      static constexpr uint32_t kMaxBusyTicksBeforeYield = 4;
+      uint32_t busy_ticks = 0;
       while (true) {
+        bool completed_any = false;
         to_add.clear();
         to_cancel.clear();
         bool stop = false;
@@ -716,12 +710,14 @@ class CurlHttpTransport final : public IHttpTransport {
           if (job->cancel_requested.load(std::memory_order_acquire)) {
             job->result = CURLE_ABORTED_BY_CALLBACK;
             job->notify_done();
+            completed_any = true;
             continue;
           }
           CURLMcode mc = curl_multi_add_handle(multi, job->easy);
           if (mc != CURLM_OK) {
             job->multi_err = mc;
             job->notify_done();
+            completed_any = true;
           } else {
             job->in_multi = true;
             active_jobs[job->easy] = job;
@@ -739,23 +735,24 @@ class CurlHttpTransport final : public IHttpTransport {
             if (active_count > 0) active_count--;
             job->result = CURLE_OPERATION_TIMEDOUT;
             job->notify_done();
+            completed_any = true;
           }
         }
 
         if (added_any) {
           int running = 0;
           curl_multi_socket_action(multi, CURL_SOCKET_TIMEOUT, 0, &running);
-          drain_completed();
+          completed_any |= drain_completed();
         }
 
         if (stop && active_count == 0) break;
 
         uint64_t now = steady_now_us();
-        if (next_deadline_us <= now) {
-          next_deadline_us = std::numeric_limits<uint64_t>::max();
+        if (ep.next_deadline_us <= now) {
+          ep.next_deadline_us = std::numeric_limits<uint64_t>::max();
           int running = 0;
           curl_multi_socket_action(multi, CURL_SOCKET_TIMEOUT, 0, &running);
-          drain_completed();
+          completed_any |= drain_completed();
           // Do not skip epoll_wait when libcurl/ngtcp2 re-arms timeout_ms=0 so
           // ready socket reads are always serviced without livelock.
         }
@@ -764,35 +761,50 @@ class CurlHttpTransport final : public IHttpTransport {
           std::lock_guard<std::mutex> lk(queue_mu);
           if (!pending_add.empty() || !pending_cancel.empty() ||
               (stopping && active_count == 0)) {
+            if (run_on_photon &&
+                (completed_any || ++busy_ticks >= kMaxBusyTicksBeforeYield)) {
+              busy_ticks = 0;
+              photon::thread_yield();
+            }
             continue;
           }
         }
 
+        if (run_on_photon && completed_any) {
+          // Immediately yield to waiters woken via done_sem on this vCPU so
+          // completions are never delayed behind continuous level-triggered I/O.
+          busy_ticks = 0;
+          photon::thread_yield();
+        }
+
         int wait_ms = 200;
-        if (next_deadline_us != std::numeric_limits<uint64_t>::max()) {
+        if (ep.next_deadline_us != std::numeric_limits<uint64_t>::max()) {
           now = steady_now_us();
-          if (next_deadline_us <= now) {
+          if (ep.next_deadline_us <= now) {
             wait_ms = 1;
           } else {
-            uint64_t diff_ms = (next_deadline_us - now + 999ULL) / 1000ULL;
+            uint64_t diff_ms = (ep.next_deadline_us - now + 999ULL) / 1000ULL;
             wait_ms = static_cast<int>(std::clamp<uint64_t>(diff_ms, 1ULL, 200ULL));
           }
         }
 
         int n = 0;
         if (run_on_photon) {
-          // Non-blocking drain first; only yield into Photon master epoll when
-          // no socket/wake_fd is immediately ready. Zero cross-thread switch!
-          n = ::epoll_wait(epoll_fd, evs, 64, 0);
+          // Non-blocking drain first; yield into Photon master epoll when
+          // idle, and cooperatively yield after bounded busy ticks so ready
+          // level-triggered EPOLLOUT sockets never starve sibling coroutines.
+          n = ::epoll_wait(ep.epoll_fd, evs, 64, 0);
           if (n == 0) {
+            busy_ticks = 0;
             (void)photon::wait_for_fd_readable(
-                epoll_fd,
+                ep.epoll_fd,
                 photon::Timeout(static_cast<uint64_t>(wait_ms) * 1000ULL));
-            n = ::epoll_wait(epoll_fd, evs, 64, 0);
+            n = ::epoll_wait(ep.epoll_fd, evs, 64, 0);
           }
         } else {
-          n = ::epoll_wait(epoll_fd, evs, 64, wait_ms);
+          n = ::epoll_wait(ep.epoll_fd, evs, 64, wait_ms);
         }
+        bool ev_completed = false;
         if (n > 0) {
           for (int i = 0; i < n; i++) {
             if (evs[i].data.u64 == kWakeEpollTag) {
@@ -802,7 +814,7 @@ class CurlHttpTransport final : public IHttpTransport {
               continue;
             }
             curl_socket_t fd = static_cast<curl_socket_t>(evs[i].data.u64);
-            if (epoll_mask.find(fd) == epoll_mask.end()) continue;
+            if (ep.epoll_mask.find(fd) == ep.epoll_mask.end()) continue;
             int ev_bits = 0;
             if (evs[i].events & EPOLLIN) ev_bits |= CURL_CSELECT_IN;
             if (evs[i].events & EPOLLOUT) ev_bits |= CURL_CSELECT_OUT;
@@ -811,7 +823,12 @@ class CurlHttpTransport final : public IHttpTransport {
             }
             int running = 0;
             curl_multi_socket_action(multi, fd, ev_bits, &running);
-            drain_completed();
+            ev_completed |= drain_completed();
+          }
+          if (run_on_photon &&
+              (ev_completed || ++busy_ticks >= kMaxBusyTicksBeforeYield)) {
+            busy_ticks = 0;
+            photon::thread_yield();
           }
         }
       }
@@ -820,10 +837,10 @@ class CurlHttpTransport final : public IHttpTransport {
         curl_multi_cleanup(multi);
         multi = nullptr;
       }
-      epoll_mask.clear();
-      if (epoll_fd >= 0) {
-        ::close(epoll_fd);
-        epoll_fd = -1;
+      ep.epoll_mask.clear();
+      if (ep.epoll_fd >= 0) {
+        ::close(ep.epoll_fd);
+        ep.epoll_fd = -1;
       }
       if (wake_fd >= 0) {
         ::close(wake_fd);
@@ -867,44 +884,46 @@ class CurlHttpTransport final : public IHttpTransport {
     for (uint32_t i = 0; i < shard_count_; i++) {
       auto r = std::make_shared<ShardRunner>();
       r->owner = this;
-      r->epoll_fd = ::epoll_create1(EPOLL_CLOEXEC);
-      if (r->epoll_fd < 0) {
+      r->ep.epoll_fd = ::epoll_create1(EPOLL_CLOEXEC);
+      if (r->ep.epoll_fd < 0) {
         LOG_ERROR("CurlHttpTransport: epoll_create1() failed: errno `", errno);
         break;
       }
       r->wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
       if (r->wake_fd < 0) {
         LOG_ERROR("CurlHttpTransport: eventfd() failed: errno `", errno);
-        ::close(r->epoll_fd);
-        r->epoll_fd = -1;
+        ::close(r->ep.epoll_fd);
+        r->ep.epoll_fd = -1;
         break;
       }
       struct epoll_event wev {};
       wev.events = EPOLLIN;
       wev.data.u64 = kWakeEpollTag;
-      if (::epoll_ctl(r->epoll_fd, EPOLL_CTL_ADD, r->wake_fd, &wev) != 0) {
+      if (::epoll_ctl(r->ep.epoll_fd, EPOLL_CTL_ADD, r->wake_fd, &wev) != 0) {
         LOG_ERROR("CurlHttpTransport: epoll_ctl(wake_fd) failed: errno `",
                   errno);
         ::close(r->wake_fd);
-        ::close(r->epoll_fd);
+        ::close(r->ep.epoll_fd);
         r->wake_fd = -1;
-        r->epoll_fd = -1;
+        r->ep.epoll_fd = -1;
         break;
       }
       r->multi = curl_multi_init();
       if (!r->multi) {
         LOG_ERROR("CurlHttpTransport: curl_multi_init() failed");
         ::close(r->wake_fd);
-        ::close(r->epoll_fd);
+        ::close(r->ep.epoll_fd);
         r->wake_fd = -1;
-        r->epoll_fd = -1;
+        r->ep.epoll_fd = -1;
         break;
       }
       configure_multi(r->multi);
-      curl_multi_setopt(r->multi, CURLMOPT_SOCKETFUNCTION, &ShardRunner::sock_cb);
-      curl_multi_setopt(r->multi, CURLMOPT_SOCKETDATA, r.get());
-      curl_multi_setopt(r->multi, CURLMOPT_TIMERFUNCTION, &ShardRunner::timer_cb);
-      curl_multi_setopt(r->multi, CURLMOPT_TIMERDATA, r.get());
+      curl_multi_setopt(r->multi, CURLMOPT_SOCKETFUNCTION,
+                        &EpollMultiState::sock_cb);
+      curl_multi_setopt(r->multi, CURLMOPT_SOCKETDATA, &r->ep);
+      curl_multi_setopt(r->multi, CURLMOPT_TIMERFUNCTION,
+                        &EpollMultiState::timer_cb);
+      curl_multi_setopt(r->multi, CURLMOPT_TIMERDATA, &r->ep);
       if (shard_count_ == 1 && photon::CURRENT != nullptr) {
         r->run_on_photon = true;
         r->owner_vcpu = photon::get_vcpu();
@@ -960,14 +979,13 @@ class CurlHttpTransport final : public IHttpTransport {
     }
   }
 
-  std::shared_ptr<ShardRunner> pick_shard(size_t *shard_idx_out) {
+  std::shared_ptr<ShardRunner> pick_shard() {
     size_t idx = shard_rr_.fetch_add(1, std::memory_order_relaxed) % shards_.size();
-    if (shard_idx_out) *shard_idx_out = idx;
     return shards_[idx];
   }
 
   CURL *build_easy(const HttpRequest &req, RequestJob *job,
-                   ShardRunner *shard, size_t shard_idx,
+                   EpollMultiState *ep_state,
                    struct curl_slist **headers_out) {
     CURL *easy = curl_easy_init();
     if (!easy) return nullptr;
@@ -994,9 +1012,12 @@ class CurlHttpTransport final : public IHttpTransport {
       curl_easy_setopt(easy, CURLOPT_SOCKOPTDATA, &sockopt_cfg_);
     }
     // Multi-NIC / multi-source-IP striping (--bind_ips / config bind_ips).
+    // Use bind_rr_ directly without adding shard_idx; correlating two
+    // synchronized counters caused (shard_idx + bind_rr) % N to stick on IP 0
+    // whenever shards == bind_ips.size() == 2.
     if (!opts_.bind_ips.empty()) {
       size_t bi =
-          (shard_idx + bind_rr_.fetch_add(1, std::memory_order_relaxed)) %
+          bind_rr_.fetch_add(1, std::memory_order_relaxed) %
           opts_.bind_ips.size();
       std::string iface = "host!" + opts_.bind_ips[bi];
       curl_easy_setopt(easy, CURLOPT_INTERFACE, iface.c_str());
@@ -1008,10 +1029,10 @@ class CurlHttpTransport final : public IHttpTransport {
     if (CURLSH *sh = SharedCurlCache::handle()) {
       curl_easy_setopt(easy, CURLOPT_SHARE, sh);
     }
-    if (shard) {
+    if (ep_state) {
       curl_easy_setopt(easy, CURLOPT_CLOSESOCKETFUNCTION,
-                       &ShardRunner::closesocket_cb);
-      curl_easy_setopt(easy, CURLOPT_CLOSESOCKETDATA, shard);
+                       &EpollMultiState::closesocket_cb);
+      curl_easy_setopt(easy, CURLOPT_CLOSESOCKETDATA, ep_state);
     }
     // Opt-in Linux kTLS offload on OpenSSL 3.x libcurl builds.
     if (opts_.enable_ktls && kernel_tls_supported()) {
@@ -1272,24 +1293,62 @@ class CurlHttpTransport final : public IHttpTransport {
     job->last_progress_us.store(steady_now_us(), std::memory_order_relaxed);
 
     if (!ensure_shards()) return -EIO;
-    size_t shard_idx = 0;
-    auto shard = pick_shard(&shard_idx);
+    auto shard = pick_shard();
     // When a single shard runs inline as a Photon coroutine on owner_vcpu,
     // non-Photon OS threads or other Photon vCPUs must NOT submit to it: if
     // owner_vcpu is blocked waiting on those callers (e.g. std::thread::join),
     // the Photon pump coroutine would be starved and deadlock. Fall back to
-    // the thread-safe pooled CURLM path in that case; multi-shard OS threads
-    // (run_on_photon == false) are always safe from any thread.
+    // the thread-safe pooled epoll-backed CURLM path in that case; multi-shard
+    // OS threads (run_on_photon == false) are always safe from any thread.
     const bool can_use_shard =
         shard && (!shard->run_on_photon ||
                   (photon::CURRENT != nullptr &&
                    photon::get_vcpu() == shard->owner_vcpu));
     job->is_photon_waiter = (photon::CURRENT != nullptr);
 
+    std::unique_ptr<FallbackMulti> fallback;
+    if (!can_use_shard) {
+      {
+        std::lock_guard<std::mutex> lk(fallback_mu_);
+        if (!fallback_pool_.empty()) {
+          fallback = std::move(fallback_pool_.back());
+          fallback_pool_.pop_back();
+        }
+      }
+      if (!fallback) {
+        auto fm = std::make_unique<FallbackMulti>();
+        fm->ep.epoll_fd = ::epoll_create1(EPOLL_CLOEXEC);
+        if (fm->ep.epoll_fd < 0) return -errno;
+        fm->multi = curl_multi_init();
+        if (!fm->multi) return -ENOMEM;
+        configure_multi(fm->multi);
+        curl_multi_setopt(fm->multi, CURLMOPT_SOCKETFUNCTION,
+                          &EpollMultiState::sock_cb);
+        curl_multi_setopt(fm->multi, CURLMOPT_SOCKETDATA, &fm->ep);
+        curl_multi_setopt(fm->multi, CURLMOPT_TIMERFUNCTION,
+                          &EpollMultiState::timer_cb);
+        curl_multi_setopt(fm->multi, CURLMOPT_TIMERDATA, &fm->ep);
+        fallback = std::move(fm);
+      }
+    }
+
+    struct FallbackPoolGuard {
+      CurlHttpTransport *self;
+      std::unique_ptr<FallbackMulti> *fm;
+      ~FallbackPoolGuard() {
+        if (!fm || !(*fm)) return;
+        std::lock_guard<std::mutex> lk(self->fallback_mu_);
+        if (self->fallback_pool_.size() < 16) {
+          self->fallback_pool_.push_back(std::move(*fm));
+        } else {
+          fm->reset();
+        }
+      }
+    } fm_guard{this, &fallback};
+
     struct curl_slist *hdrs = nullptr;
     job->easy = build_easy(req, job.get(),
-                           can_use_shard ? shard.get() : nullptr, shard_idx,
-                           &hdrs);
+                           can_use_shard ? &shard->ep : &fallback->ep, &hdrs);
     if (!job->easy) return -ENOMEM;
 
     struct EasyGuard {
@@ -1302,49 +1361,11 @@ class CurlHttpTransport final : public IHttpTransport {
     } guard{job->easy, hdrs};
 
     if (!can_use_shard) {
-      CURLM *local_multi = nullptr;
-      {
-        std::lock_guard<std::mutex> lk(fallback_mu_);
-        if (!fallback_pool_.empty()) {
-          local_multi = fallback_pool_.back();
-          fallback_pool_.pop_back();
-        }
-      }
-      if (!local_multi) {
-        local_multi = curl_multi_init();
-        if (!local_multi) return -ENOMEM;
-        configure_multi(local_multi);
-      }
-      struct MultiPoolGuard {
-        CurlHttpTransport *self;
-        CURLM *m;
-        ~MultiPoolGuard() {
-          if (!m) return;
-          std::lock_guard<std::mutex> lk(self->fallback_mu_);
-          if (self->fallback_pool_.size() < 16) {
-            self->fallback_pool_.push_back(m);
-          } else {
-            curl_multi_cleanup(m);
-          }
-        }
-      } mguard{this, local_multi};
-
+      CURLM *local_multi = fallback->multi;
       CURLMcode mc = curl_multi_add_handle(local_multi, job->easy);
       if (mc != CURLM_OK) return -EIO;
 
-      bool done = false;
-      bool cancelled = false;
-      while (!done) {
-        if (req.cancel_token && req.cancel_token->is_cancelled()) {
-          cancelled = true;
-          break;
-        }
-        int running = 0;
-        mc = curl_multi_perform(local_multi, &running);
-        if (mc != CURLM_OK) {
-          curl_multi_remove_handle(local_multi, job->easy);
-          return -EIO;
-        }
+      auto drain_fallback = [&](bool *done_out) {
         int msgs_left = 0;
         CURLMsg *msg = nullptr;
         while ((msg = curl_multi_info_read(local_multi, &msgs_left)) !=
@@ -1357,18 +1378,89 @@ class CurlHttpTransport final : public IHttpTransport {
             resp.status = static_cast<int>(code);
             job->http_version = http_ver;
             job->result = msg->data.result;
-            done = true;
+            *done_out = true;
           }
         }
-        if (!done) {
-          curl_multi_poll(local_multi, nullptr, 0, 50, nullptr);
+      };
+
+      bool done = false;
+      bool cancelled = false;
+      int running = 0;
+      curl_multi_socket_action(local_multi, CURL_SOCKET_TIMEOUT, 0, &running);
+      drain_fallback(&done);
+
+      struct epoll_event evs[32];
+      uint32_t busy_ticks = 0;
+      while (!done) {
+        if (req.cancel_token && req.cancel_token->is_cancelled()) {
+          cancelled = true;
+          break;
+        }
+        uint64_t now = steady_now_us();
+        if (fallback->ep.next_deadline_us <= now) {
+          fallback->ep.next_deadline_us = std::numeric_limits<uint64_t>::max();
+          curl_multi_socket_action(local_multi, CURL_SOCKET_TIMEOUT, 0,
+                                   &running);
+          drain_fallback(&done);
+          if (done) break;
+        }
+        int wait_ms = 50;
+        if (fallback->ep.next_deadline_us !=
+            std::numeric_limits<uint64_t>::max()) {
+          now = steady_now_us();
+          if (fallback->ep.next_deadline_us <= now) {
+            wait_ms = 1;
+          } else {
+            uint64_t diff_ms =
+                (fallback->ep.next_deadline_us - now + 999ULL) / 1000ULL;
+            wait_ms =
+                static_cast<int>(std::clamp<uint64_t>(diff_ms, 1ULL, 50ULL));
+          }
+        }
+        int n = 0;
+        if (photon::CURRENT != nullptr) {
+          n = ::epoll_wait(fallback->ep.epoll_fd, evs, 32, 0);
+          if (n == 0) {
+            busy_ticks = 0;
+            (void)photon::wait_for_fd_readable(
+                fallback->ep.epoll_fd,
+                photon::Timeout(static_cast<uint64_t>(wait_ms) * 1000ULL));
+            n = ::epoll_wait(fallback->ep.epoll_fd, evs, 32, 0);
+          }
+        } else {
+          n = ::epoll_wait(fallback->ep.epoll_fd, evs, 32, wait_ms);
+        }
+        if (n > 0) {
+          for (int i = 0; i < n && !done; i++) {
+            curl_socket_t fd = static_cast<curl_socket_t>(evs[i].data.u64);
+            if (fallback->ep.epoll_mask.find(fd) ==
+                fallback->ep.epoll_mask.end()) {
+              continue;
+            }
+            int ev_bits = 0;
+            if (evs[i].events & EPOLLIN) ev_bits |= CURL_CSELECT_IN;
+            if (evs[i].events & EPOLLOUT) ev_bits |= CURL_CSELECT_OUT;
+            if (evs[i].events & (EPOLLERR | EPOLLHUP)) {
+              ev_bits |= CURL_CSELECT_ERR;
+            }
+            curl_multi_socket_action(local_multi, fd, ev_bits, &running);
+            drain_fallback(&done);
+          }
+          if (!done && photon::CURRENT != nullptr && ++busy_ticks >= 4) {
+            busy_ticks = 0;
+            photon::thread_yield();
+          }
         }
       }
       curl_multi_remove_handle(local_multi, job->easy);
       if (cancelled) return -ECANCELED;
       if (job->body_err < 0) return job->body_err;
       if (job->result != CURLE_OK) {
-        return curl_code_to_errno(job->result);
+        int e = curl_code_to_errno(job->result);
+        LOG_WARN("curl http ` ` failed: ` (`) (errno `)",
+                 http_method_name(req.method), redact_http_url(req.url),
+                 curl_easy_strerror(job->result), job->errbuf, -e);
+        return e;
       }
       record_stats(job->http_version);
       return 0;
@@ -1461,11 +1553,8 @@ class CurlHttpTransport final : public IHttpTransport {
     if (job->body_err < 0) return job->body_err;
     if (job->result != CURLE_OK) {
       int e = curl_code_to_errno(job->result);
-      std::string_view safe_url(req.url);
-      size_t qpos = safe_url.find('?');
-      if (qpos != std::string_view::npos) safe_url = safe_url.substr(0, qpos);
       LOG_WARN("curl http ` ` failed: ` (`) (errno `)",
-               http_method_name(req.method), safe_url,
+               http_method_name(req.method), redact_http_url(req.url),
                curl_easy_strerror(job->result), job->errbuf, -e);
       return e;
     }
@@ -1485,7 +1574,7 @@ class CurlHttpTransport final : public IHttpTransport {
   std::atomic<size_t> bind_rr_{0};
 
   std::mutex fallback_mu_;
-  std::vector<CURLM *> fallback_pool_;
+  std::vector<std::unique_ptr<FallbackMulti>> fallback_pool_;
 
   std::atomic<uint64_t> total_requests_{0};
   std::atomic<uint64_t> http3_requests_{0};

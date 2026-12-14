@@ -1937,7 +1937,7 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
     uint64_t start_sa_epoch = 0;
     for (uint64_t waited = 0;; waited += kPollUs) {
       {
-        std::lock_guard<std::mutex> l(mu_);
+        std::unique_lock<std::mutex> l(mu_);
         time_t now = time(nullptr);
         if (use_service_account_ && cfg_.rolling_sa && sa_pool_.size() > 1 &&
             !force_refresh && !refreshing_) {
@@ -1976,6 +1976,37 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
         if (valid && !rejected) {
           *token = access_token_;
           *generation = generation_;
+          bool retry_persist =
+              pending_persist_ && !refreshing_ && !config_path_.empty() &&
+              !(use_service_account_ || cfg_.env_auth ||
+                cfg_.auth_mode == "client_credentials");
+          std::string p_refresh, p_access;
+          time_t p_expiry = 0;
+          if (retry_persist) {
+            p_refresh = refresh_token_;
+            p_access = access_token_;
+            p_expiry = expires_at_;
+          }
+          l.unlock();
+          if (retry_persist) {
+            std::string lock_path = config_path_ + ".lock";
+            int lfd = ::open(lock_path.c_str(),
+                             O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (lfd >= 0) {
+              if (::flock(lfd, LOCK_EX | LOCK_NB) == 0) {
+                bool ok = persist_tokens(p_refresh, p_access, p_expiry);
+                ::flock(lfd, LOCK_UN);
+                if (ok) {
+                  std::lock_guard<std::mutex> pl(mu_);
+                  if (access_token_ == p_access &&
+                      refresh_token_ == p_refresh) {
+                    pending_persist_ = false;
+                  }
+                }
+              }
+              ::close(lfd);
+            }
+          }
           return 0;
         }
         if (!refreshing_) {
@@ -1999,28 +2030,89 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
     const bool stateless_auth =
         use_service_account_ || cfg_.env_auth ||
         cfg_.auth_mode == "client_credentials";
+    uint64_t lock_wait_us = 30ULL * 1000 * 1000;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      lock_wait_us = lock_wait_timeout_us_;
+    }
 
     // Cross-process flock on <config_path>.lock serializes refresh-token
     // rotation (critical for Baidu single-use rotating refresh tokens) without
-    // blocking the Photon vCPU.
+    // blocking the Photon vCPU. Never fall through to a lockless refresh on
+    // lock contention timeout or symlink attacks.
     int flock_fd = -1;
+    bool lock_contention_timeout = false;
+    int lock_fatal_err = 0;
     if (!stateless_auth && !config_path_.empty()) {
       std::string lock_path = config_path_ + ".lock";
-      int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+      int fd = ::open(lock_path.c_str(),
+                      O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
       if (fd >= 0) {
+        (void)::fchmod(fd, 0600);
         bool locked = false;
-        for (uint64_t w = 0; w < 30ULL * 1000 * 1000; w += kPollUs) {
+        int last_flock_err = 0;
+        uint64_t w = 0;
+        while (true) {
           if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
             locked = true;
             break;
           }
-          if (errno != EWOULDBLOCK && errno != EINTR) break;
-          sleep_us(kPollUs);
+          last_flock_err = errno;
+          if (last_flock_err != EWOULDBLOCK && last_flock_err != EAGAIN &&
+              last_flock_err != EINTR) {
+            break;
+          }
+          if (w >= lock_wait_us) break;
+          uint64_t step = std::min<uint64_t>(kPollUs, lock_wait_us - w);
+          sleep_us(step);
+          w += step;
         }
         if (locked) {
           flock_fd = fd;
         } else {
           ::close(fd);
+          if (last_flock_err == EWOULDBLOCK || last_flock_err == EAGAIN ||
+              last_flock_err == EINTR) {
+            lock_contention_timeout = true;
+          } else if (last_flock_err == ENOSYS || last_flock_err == ENOLCK ||
+                     last_flock_err == EOPNOTSUPP) {
+            bool warn = false;
+            {
+              std::lock_guard<std::mutex> l(mu_);
+              if (!warned_ro_lock_) {
+                warned_ro_lock_ = true;
+                warn = true;
+              }
+            }
+            if (warn) {
+              LOG_WARN("filesystem for ` does not support flock (errno `); proceeding without cross-process refresh lock",
+                       lock_path, last_flock_err);
+            }
+          } else {
+            lock_fatal_err = -(last_flock_err ? last_flock_err : EIO);
+          }
+        }
+      } else {
+        int e = errno;
+        if (e == ELOOP) {
+          LOG_ERROR("refusing to follow symlink for OAuth refresh lock `",
+                    lock_path);
+          lock_fatal_err = -ELOOP;
+        } else if (e == EROFS || e == EACCES || e == EPERM || e == ENOENT) {
+          bool warn = false;
+          {
+            std::lock_guard<std::mutex> l(mu_);
+            if (!warned_ro_lock_) {
+              warned_ro_lock_ = true;
+              warn = true;
+            }
+          }
+          if (warn) {
+            LOG_WARN("cannot open OAuth refresh lock ` (errno `); continuing assuming read-only config location",
+                     lock_path, e);
+          }
+        } else {
+          lock_fatal_err = -e;
         }
       }
     }
@@ -2038,10 +2130,12 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
     time_t new_expiry = 0;
     int r = 0;
     bool adopted_from_disk = false;
+    bool persist_ok = true;
 
-    // Under the cross-process lock, re-read config_path_ in case another process
-    // already rotated the refresh_token and persisted a fresh access_token.
-    if (flock_fd >= 0) {
+    // Under the cross-process lock (or once after lock-contention timeout),
+    // re-read config_path_ in case another process already rotated the
+    // refresh_token and persisted a fresh access_token.
+    if (lock_fatal_err == 0 && (flock_fd >= 0 || lock_contention_timeout)) {
       CloudDriveConfig disk_cfg;
       std::string load_err;
       if (load_cloud_drive_config(config_path_, &disk_cfg, &load_err) == 0) {
@@ -2057,11 +2151,24 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
             new_refresh = disk_cfg.refresh_token;
           }
           adopted_from_disk = true;
-        } else if (!disk_cfg.refresh_token.empty() &&
+        } else if (flock_fd >= 0 && !disk_cfg.refresh_token.empty() &&
                    disk_cfg.refresh_token != refresh_token) {
           refresh_token = disk_cfg.refresh_token;
         }
       }
+    }
+
+    if (lock_fatal_err != 0) {
+      std::lock_guard<std::mutex> l(mu_);
+      refreshing_ = false;
+      return lock_fatal_err;
+    }
+    if (lock_contention_timeout && !adopted_from_disk) {
+      LOG_WARN("timed out waiting for OAuth refresh lock `.lock; refusing lockless refresh to protect rotating refresh_token",
+               config_path_);
+      std::lock_guard<std::mutex> l(mu_);
+      refreshing_ = false;
+      return -EAGAIN;
     }
 
     if (!adopted_from_disk) {
@@ -2070,7 +2177,12 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
       if (r == 0 && !stateless_auth) {
         const std::string &effective_refresh =
             new_refresh.empty() ? refresh_token : new_refresh;
-        persist_tokens(effective_refresh, new_access, new_expiry);
+        persist_ok = persist_tokens(effective_refresh, new_access, new_expiry);
+        if (!persist_ok && !new_refresh.empty() &&
+            new_refresh != refresh_token) {
+          LOG_ERROR("rotated refresh_token could not be persisted to `; keeping in memory and will retry persistence on subsequent requests",
+                    config_path_);
+        }
       }
     }
 
@@ -2089,6 +2201,9 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
     last_error_ = 0;
     access_token_ = std::move(new_access);
     expires_at_ = new_expiry;
+    if (!stateless_auth && !config_path_.empty()) {
+      pending_persist_ = !persist_ok;
+    }
     if (use_service_account_ && refreshing_sa_index_ < sa_pool_.size()) {
       sa_pool_[refreshing_sa_index_].cached_token = access_token_;
       sa_pool_[refreshing_sa_index_].cached_expires_at = expires_at_;
@@ -2863,10 +2978,10 @@ std::atomic<uint64_t> g_persist_tmp_seq{0};
 
 }  // namespace
 
-void OAuthTokenManager::persist_tokens(const std::string &refresh_token,
+bool OAuthTokenManager::persist_tokens(const std::string &refresh_token,
                                        const std::string &access_token,
                                        time_t expires_at) {
-  if (config_path_.empty()) return;
+  if (config_path_.empty()) return true;
 
   std::string text;
   std::string disk_raw;
@@ -2892,7 +3007,7 @@ void OAuthTokenManager::persist_tokens(const std::string &refresh_token,
   if (fd < 0) {
     LOG_ERROR("failed to persist OAuth tokens to `: errno `; the mount keeps working but may need re-authorization after a restart",
               config_path_, errno);
-    return;
+    return false;
   }
   (void)::fchmod(fd, 0600);
   size_t done = 0;
@@ -2912,10 +3027,11 @@ void OAuthTokenManager::persist_tokens(const std::string &refresh_token,
     LOG_ERROR("failed to persist OAuth tokens to `: errno `",
               config_path_, errno);
     ::unlink(tmp.c_str());
-    return;
+    return false;
   }
   fsync_parent_dir(config_path_);
   LOG_INFO("persisted updated OAuth tokens to `", config_path_);
+  return true;
 }
 
 }  // namespace clouddrive

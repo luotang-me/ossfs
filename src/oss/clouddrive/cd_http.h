@@ -327,6 +327,24 @@ class IHttpTransport {
   }
 };
 
+// Redacts sensitive components from an HTTP(S) URL before logging: strips
+// query string and fragment (e.g. Baidu access_token, signed CDN params) and
+// masks embedded userinfo credentials (user:pass@).
+std::string redact_http_url(std::string_view url);
+
+// Extracts normalized lowercase origin ("scheme://host" or
+// "scheme://host:non-default-port") for cross-origin redirect checks.
+std::string extract_http_origin(std::string_view url);
+
+// Resolves a redirect Location header against base_url. Rejects non-HTTP(S)
+// target schemes (returns empty string).
+std::string resolve_http_redirect_url(std::string_view base_url,
+                                      std::string_view location);
+
+// Strips credential-bearing headers (Authorization, Proxy-Authorization,
+// Cookie) when following a redirect across origins or scheme downgrades.
+void strip_cross_origin_auth_headers(std::vector<HttpHeader> *headers);
+
 // Resolves a usable CA bundle file path: configured -> $SSL_CERT_FILE ->
 // common Linux/macOS system CA bundle locations. Returns "" if none readable.
 std::string detect_ca_bundle(const std::string &configured_ca);
@@ -473,10 +491,14 @@ class PhotonHttpTransport : public IHttpTransport {
   HttpTransportStats transport_stats() const override;
 
  private:
+  int send_once(HttpRequest &req, HttpResponse &resp, bool allow_zero_copy);
   int send_zero_copy_http(HttpRequest &req, HttpResponse &resp,
                           bool can_sendfile, bool can_splice,
                           bool *handled);
   PhotonTransportOptions opts_;
+  // Non-owning cached TLSContext shared with Photon's thread_local PooledDialer
+  // so destroying a PhotonHttpTransport never leaves dangling pointers in the
+  // pooled TLS socket cache.
   photon::net::TLSContext *tls_ = nullptr;
   photon::net::http::Client *client_ = nullptr;
   CloudDriveResolver *resolver_ = nullptr;  // owned by client_

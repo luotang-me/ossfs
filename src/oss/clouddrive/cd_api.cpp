@@ -412,7 +412,7 @@ static uint64_t with_jitter(uint64_t us) {
 }
 
 std::string CloudApiBase::redact_url(std::string_view url) {
-  return std::string(url.substr(0, url.find('?')));
+  return redact_http_url(url);
 }
 
 void CloudApiBase::apply_auth(HttpRequest &req,

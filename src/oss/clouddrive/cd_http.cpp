@@ -28,8 +28,11 @@
 #include <photon/net/socket.h>
 #include <photon/net/utils.h>
 #include <photon/thread/thread.h>
+#include <poll.h>
 #include <strings.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -40,6 +43,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -488,18 +492,36 @@ bool parse_plaintext_http_url(std::string_view url, ParsedHttpUrl *out) {
   return true;
 }
 
-bool wait_socket_readable(int fd, uint64_t timeout_us) {
+// Returns 0 if ready, -ETIMEDOUT on timeout, or negative errno on error.
+int wait_socket_io(int fd, bool for_write, uint64_t timeout_us) {
   if (photon::CURRENT != nullptr) {
-    return photon::wait_for_fd_readable(fd, photon::Timeout(timeout_us)) == 0;
+    int r = for_write
+                ? photon::wait_for_fd_writable(fd, photon::Timeout(timeout_us))
+                : photon::wait_for_fd_readable(fd, photon::Timeout(timeout_us));
+    if (r == 0) return 0;
+    return -(errno ? errno : ETIMEDOUT);
   }
-  fd_set rfds;
-  FD_ZERO(&rfds);
-  FD_SET(fd, &rfds);
-  struct timeval tv {};
-  tv.tv_sec = static_cast<time_t>(timeout_us / 1000000ULL);
-  tv.tv_usec = static_cast<suseconds_t>(timeout_us % 1000000ULL);
-  int r = ::select(fd + 1, &rfds, nullptr, nullptr, &tv);
-  return r > 0;
+  struct pollfd pfd {};
+  pfd.fd = fd;
+  pfd.events = for_write ? POLLOUT : POLLIN;
+  int timeout_ms =
+      timeout_us == 0
+          ? 0
+          : static_cast<int>(std::min<uint64_t>(
+                (timeout_us + 999ULL) / 1000ULL,
+                static_cast<uint64_t>(std::numeric_limits<int>::max())));
+  int r = ::poll(&pfd, 1, timeout_ms);
+  if (r > 0) return 0;
+  if (r == 0) return -ETIMEDOUT;
+  return -(errno ? errno : EIO);
+}
+
+int wait_socket_readable(int fd, uint64_t timeout_us) {
+  return wait_socket_io(fd, false, timeout_us);
+}
+
+int wait_socket_writable(int fd, uint64_t timeout_us) {
+  return wait_socket_io(fd, true, timeout_us);
 }
 
 uint64_t steady_now_us() {
@@ -1210,6 +1232,161 @@ bool kernel_tls_supported() {
   return supported;
 }
 
+std::string redact_http_url(std::string_view url) {
+  size_t cut = url.find_first_of("?#");
+  std::string_view base =
+      (cut == std::string_view::npos) ? url : url.substr(0, cut);
+  size_t scheme = base.find("://");
+  if (scheme == std::string_view::npos) return std::string(base);
+  size_t auth_start = scheme + 3;
+  size_t path_pos = base.find('/', auth_start);
+  std::string_view authority = (path_pos == std::string_view::npos)
+                                   ? base.substr(auth_start)
+                                   : base.substr(auth_start, path_pos - auth_start);
+  size_t at = authority.rfind('@');
+  if (at == std::string_view::npos) return std::string(base);
+  std::string out;
+  out.reserve(base.size());
+  out.append(base.substr(0, auth_start));
+  out.append("***@");
+  out.append(authority.substr(at + 1));
+  if (path_pos != std::string_view::npos) {
+    out.append(base.substr(path_pos));
+  }
+  return out;
+}
+
+std::string extract_http_origin(std::string_view url) {
+  size_t scheme_pos = url.find("://");
+  if (scheme_pos == std::string_view::npos) return {};
+  std::string scheme;
+  scheme.reserve(scheme_pos);
+  for (size_t i = 0; i < scheme_pos; i++) {
+    scheme.push_back(
+        static_cast<char>(std::tolower(static_cast<unsigned char>(url[i]))));
+  }
+  if (scheme != "http" && scheme != "https") return {};
+  size_t auth_start = scheme_pos + 3;
+  size_t auth_end = url.find_first_of("/?#", auth_start);
+  std::string_view authority = (auth_end == std::string_view::npos)
+                                   ? url.substr(auth_start)
+                                   : url.substr(auth_start, auth_end - auth_start);
+  size_t at = authority.rfind('@');
+  if (at != std::string_view::npos) {
+    authority = authority.substr(at + 1);
+  }
+  if (authority.empty()) return {};
+
+  std::string host;
+  std::string port;
+  if (authority.front() == '[') {
+    size_t close = authority.find(']');
+    if (close == std::string_view::npos) return {};
+    host.assign(authority.substr(0, close + 1));
+    if (close + 1 < authority.size()) {
+      if (authority[close + 1] != ':') return {};
+      port.assign(authority.substr(close + 2));
+    }
+  } else {
+    size_t colon = authority.rfind(':');
+    if (colon != std::string_view::npos) {
+      host.assign(authority.substr(0, colon));
+      port.assign(authority.substr(colon + 1));
+    } else {
+      host.assign(authority);
+    }
+  }
+  if (host.empty()) return {};
+  for (char &c : host) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  if ((scheme == "http" && port == "80") ||
+      (scheme == "https" && port == "443")) {
+    port.clear();
+  }
+  std::string out = scheme + "://" + host;
+  if (!port.empty()) {
+    out.push_back(':');
+    out.append(port);
+  }
+  return out;
+}
+
+std::string resolve_http_redirect_url(std::string_view base_url,
+                                      std::string_view location) {
+  while (!location.empty() &&
+         (location.front() == ' ' || location.front() == '\t' ||
+          location.front() == '\r' || location.front() == '\n')) {
+    location.remove_prefix(1);
+  }
+  while (!location.empty() &&
+         (location.back() == ' ' || location.back() == '\t' ||
+          location.back() == '\r' || location.back() == '\n')) {
+    location.remove_suffix(1);
+  }
+  if (location.empty()) return {};
+
+  std::string resolved;
+  size_t loc_scheme = location.find("://");
+  if (loc_scheme != std::string_view::npos) {
+    resolved.assign(location);
+  } else {
+    // Reject non-hierarchical schemes like "javascript:..." or "data:...".
+    size_t colon = location.find(':');
+    size_t slash = location.find('/');
+    size_t qmark = location.find('?');
+    size_t hash = location.find('#');
+    size_t delim = std::min({slash, qmark, hash});
+    if (colon != std::string_view::npos && colon < delim) {
+      return {};
+    }
+    size_t base_scheme = base_url.find("://");
+    if (base_scheme == std::string_view::npos) return {};
+    if (location.size() >= 2 && location[0] == '/' && location[1] == '/') {
+      resolved = std::string(base_url.substr(0, base_scheme + 1)) +
+                 std::string(location);
+    } else {
+      size_t auth_end = base_url.find_first_of("/?#", base_scheme + 3);
+      std::string_view base_origin = (auth_end == std::string_view::npos)
+                                         ? base_url
+                                         : base_url.substr(0, auth_end);
+      if (location[0] == '/') {
+        resolved = std::string(base_origin) + std::string(location);
+      } else if (auth_end == std::string_view::npos ||
+                 base_url[auth_end] != '/') {
+        resolved = std::string(base_origin) + "/" + std::string(location);
+      } else {
+        std::string_view base_path = base_url.substr(auth_end);
+        size_t cut = base_path.find_first_of("?#");
+        if (cut != std::string_view::npos) base_path = base_path.substr(0, cut);
+        size_t last_slash = base_path.rfind('/');
+        std::string_view dir = (last_slash == std::string_view::npos)
+                                   ? "/"
+                                   : base_path.substr(0, last_slash + 1);
+        resolved =
+            std::string(base_origin) + std::string(dir) + std::string(location);
+      }
+    }
+  }
+  if (extract_http_origin(resolved).empty()) return {};
+  return resolved;
+}
+
+void strip_cross_origin_auth_headers(std::vector<HttpHeader> *headers) {
+  if (!headers) return;
+  auto is_sensitive = [](std::string_view name) {
+    return (name.size() == 13 &&
+            strncasecmp(name.data(), "Authorization", 13) == 0) ||
+           (name.size() == 19 &&
+            strncasecmp(name.data(), "Proxy-Authorization", 19) == 0) ||
+           (name.size() == 6 && strncasecmp(name.data(), "Cookie", 6) == 0);
+  };
+  headers->erase(
+      std::remove_if(headers->begin(), headers->end(),
+                     [&](const HttpHeader &h) { return is_sensitive(h.name); }),
+      headers->end());
+}
+
 std::string detect_ca_bundle(const std::string &configured_ca) {
   if (!configured_ca.empty()) return configured_ca;
   const char *env = std::getenv("SSL_CERT_FILE");
@@ -1229,27 +1406,77 @@ std::string detect_ca_bundle(const std::string &configured_ca) {
   return {};
 }
 
+namespace {
+
+// Process-wide TLSContext cache shared with Photon's thread_local PooledDialer.
+// Photon's PooledDialer stores the raw TLSContext* inside its per-vCPU socket
+// pool until photon::fini(), so freeing a TLSContext in ~PhotonHttpTransport()
+// causes heap-use-after-free on subsequent requests or late NewSessionTickets.
+// Entries live until process exit (after photon::fini()), avoiding both UAF
+// and LSan leaks.
+class SharedTlsContextCache {
+ public:
+  static photon::net::TLSContext *get_verified(const std::string &ca_path) {
+    static SharedTlsContextCache instance;
+    std::string key = ca_path;
+    if (!ca_path.empty()) {
+      int fd = ::open(ca_path.c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd >= 0) {
+        uint64_t h = 14695981039346656037ULL;
+        uint64_t total = 0;
+        char buf[4096];
+        ssize_t n = 0;
+        while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
+          total += static_cast<uint64_t>(n);
+          for (ssize_t i = 0; i < n; i++) {
+            h ^= static_cast<unsigned char>(buf[i]);
+            h *= 1099511628211ULL;
+          }
+        }
+        ::close(fd);
+        key += "|" + std::to_string(total) + ":" + std::to_string(h);
+      }
+    }
+    std::lock_guard<std::mutex> lk(instance.mu_);
+    auto it = instance.contexts_.find(key);
+    if (it != instance.contexts_.end()) return it->second.get();
+
+    // Use TLSVersion::SSL23 (TLS_method with TLS 1.2 min enforced in patched
+    // tls-stream.cpp) so Photon negotiates TLS 1.3 + client session resumption.
+    std::unique_ptr<photon::net::TLSContext> ctx(
+        photon::net::new_tls_context(nullptr, nullptr, nullptr,
+                                     photon::net::TLSVersion::SSL23));
+    if (!ctx) {
+      LOG_ERROR("failed to create TLS context");
+      return nullptr;
+    }
+    ctx->set_verify_mode(photon::net::VerifyMode::PEER);
+    if (ca_path.empty()) {
+      LOG_ERROR("no CA bundle found for TLS verification, set SSL_CERT_FILE or ca_file in the cloud drive config");
+    } else if (ctx->set_ca_file(ca_path.c_str()) != 0) {
+      LOG_ERROR("failed to load CA bundle `", ca_path);
+    }
+    auto *raw = ctx.get();
+    instance.contexts_.emplace(std::move(key), std::move(ctx));
+    return raw;
+  }
+
+ private:
+  std::mutex mu_;
+  std::unordered_map<std::string, std::unique_ptr<photon::net::TLSContext>>
+      contexts_;
+};
+
+}  // namespace
+
 PhotonHttpTransport::PhotonHttpTransport(const PhotonTransportOptions &opts)
     : opts_(opts) {
   if (opts_.io_buffer_size < 64 * 1024) {
     opts_.io_buffer_size = kDefaultIoBufSize;
   }
   if (opts_.verify_peer) {
-    // Use TLSVersion::SSL23 (TLS_method with TLS 1.2 min enforced in patched
-    // tls-stream.cpp) so Photon negotiates TLS 1.3 + client session resumption.
-    tls_ = photon::net::new_tls_context(nullptr, nullptr, nullptr,
-                                        photon::net::TLSVersion::SSL23);
-    if (tls_) {
-      tls_->set_verify_mode(photon::net::VerifyMode::PEER);
-      std::string ca = detect_ca_bundle(opts_.ca_file);
-      if (ca.empty()) {
-        LOG_ERROR("no CA bundle found for TLS verification, set SSL_CERT_FILE or ca_file in the cloud drive config");
-      } else if (tls_->set_ca_file(ca.c_str()) != 0) {
-        LOG_ERROR("failed to load CA bundle `", ca);
-      }
-    } else {
-      LOG_ERROR("failed to create TLS context");
-    }
+    std::string ca = detect_ca_bundle(opts_.ca_file);
+    tls_ = SharedTlsContextCache::get_verified(ca);
   } else {
     LOG_WARN("cloud drive TLS certificate verification is disabled");
   }
@@ -1283,7 +1510,6 @@ PhotonHttpTransport::PhotonHttpTransport(const PhotonTransportOptions &opts)
 
 PhotonHttpTransport::~PhotonHttpTransport() {
   delete client_;
-  delete tls_;
 }
 
 HttpTransportStats PhotonHttpTransport::transport_stats() const {
@@ -1409,6 +1635,9 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
     }
 
     // 2. Send request body (kernel zero-copy sendfile for FdUploadSource).
+    // Drive non-blocking ::sendfile() + wait_socket_writable() directly instead
+    // of Photon's sock->sendfile() (which omits m_timeout and hangs forever on
+    // a zero-window peer), while polling cancel_token in <= 50ms slices.
     if (can_sendfile && req.body_source && req.body_size > 0) {
       int src_fd = req.body_source->raw_fd();
       off_t base_off =
@@ -1416,13 +1645,55 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
       uint64_t sent = 0;
       bool io_err = false;
       int saved_err = EIO;
+      int sock_flags = (sock_fd >= 0) ? ::fcntl(sock_fd, F_GETFL, 0) : -1;
+      const bool nonblock_sendfile =
+          (sock_fd >= 0 && sock_flags >= 0 && (sock_flags & O_NONBLOCK) != 0);
+      const uint64_t send_deadline_us = steady_now_us() + eff_timeout_us;
       while (sent < req.body_size) {
         if (req.cancel_token && req.cancel_token->is_cancelled()) {
           *handled = true;
           return -ECANCELED;
         }
+        uint64_t now = steady_now_us();
+        if (now >= send_deadline_us) {
+          saved_err = ETIMEDOUT;
+          io_err = true;
+          break;
+        }
         size_t chunk =
             std::min<uint64_t>(4ULL * 1024 * 1024, req.body_size - sent);
+        if (nonblock_sendfile) {
+          off_t cur_off = base_off + static_cast<off_t>(sent);
+          ssize_t w = ::sendfile(sock_fd, src_fd, &cur_off, chunk);
+          if (w > 0) {
+            sent += static_cast<uint64_t>(w);
+            zero_copy_sendfile_bytes_.fetch_add(static_cast<uint64_t>(w),
+                                                std::memory_order_relaxed);
+            continue;
+          }
+          if (w == 0) {
+            saved_err = EIO;
+            io_err = true;
+            break;
+          }
+          if (errno == EINTR) continue;
+          if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            uint64_t rem_us = send_deadline_us - now;
+            uint64_t slice_us = req.cancel_token
+                                    ? std::min<uint64_t>(rem_us, 50000ULL)
+                                    : rem_us;
+            int wr = wait_socket_writable(sock_fd, slice_us);
+            if (wr < 0 && wr != -ETIMEDOUT) {
+              saved_err = -wr;
+              io_err = true;
+              break;
+            }
+            continue;
+          }
+          saved_err = errno ? errno : EIO;
+          io_err = true;
+          break;
+        }
         ssize_t w =
             sock->sendfile(src_fd, base_off + static_cast<off_t>(sent), chunk);
         if (w <= 0) {
@@ -1670,10 +1941,16 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
 
           int out_fd = req.sink->raw_fd();
           bool splice_to_file_ok = true;
+          const uint64_t recv_deadline_us = steady_now_us() + eff_timeout_us;
           while (rem > 0 && splice_to_file_ok) {
             if (req.cancel_token && req.cancel_token->is_cancelled()) {
               *handled = true;
               return -ECANCELED;
+            }
+            uint64_t now = steady_now_us();
+            if (now >= recv_deadline_us) {
+              *handled = true;
+              return -ETIMEDOUT;
             }
             size_t step = std::min<uint64_t>(rem, 1024ULL * 1024);
             ssize_t in_pipe = ::splice(sock_fd, nullptr, pfd[1], nullptr, step,
@@ -1681,9 +1958,14 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
             if (in_pipe < 0) {
               if (errno == EINTR) continue;
               if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                if (!wait_socket_readable(sock_fd, eff_timeout_us)) {
+                uint64_t rem_us = recv_deadline_us - now;
+                uint64_t slice_us = req.cancel_token
+                                        ? std::min<uint64_t>(rem_us, 50000ULL)
+                                        : rem_us;
+                int rr = wait_socket_readable(sock_fd, slice_us);
+                if (rr < 0 && rr != -ETIMEDOUT) {
                   *handled = true;
-                  return -ETIMEDOUT;
+                  return rr;
                 }
                 continue;
               }
@@ -1815,6 +2097,55 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
 }
 
 int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
+  static constexpr int kMaxRedirects = 8;
+  resp.clear();
+  if (req.cancel_token && req.cancel_token->is_cancelled()) {
+    return -ECANCELED;
+  }
+
+  HttpRequest cur = req;
+  cur.follow_redirects = false;
+  std::string cur_origin = extract_http_origin(cur.url);
+
+  for (int hop = 0; hop <= kMaxRedirects; hop++) {
+    resp.clear();
+    int r = send_once(cur, resp, /*allow_zero_copy=*/true);
+    if (r < 0) return r;
+
+    if (!req.follow_redirects || hop == kMaxRedirects) return 0;
+    if (resp.status != 301 && resp.status != 302 && resp.status != 303 &&
+        resp.status != 307 && resp.status != 308) {
+      return 0;
+    }
+    std::string_view loc = resp.header("Location");
+    if (loc.empty()) return 0;
+
+    std::string next_url = resolve_http_redirect_url(cur.url, loc);
+    if (next_url.empty()) return -EPROTO;
+    std::string next_origin = extract_http_origin(next_url);
+    if (next_origin.empty() || next_origin != cur_origin) {
+      // Never leak Authorization, Proxy-Authorization, or Cookie headers
+      // across hosts, ports, or scheme downgrades (https -> http).
+      strip_cross_origin_auth_headers(&cur.headers);
+    }
+    if (resp.status == 303 ||
+        ((resp.status == 301 || resp.status == 302) &&
+         cur.method == HttpMethod::kPost)) {
+      cur.method = HttpMethod::kGet;
+      cur.body.clear();
+      cur.body_source = nullptr;
+      cur.body_offset = 0;
+      cur.body_size = 0;
+      cur.send_empty_body = false;
+    }
+    cur.url = std::move(next_url);
+    cur_origin = std::move(next_origin);
+  }
+  return 0;
+}
+
+int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
+                                   bool allow_zero_copy) {
   resp.clear();
   if (req.cancel_token && req.cancel_token->is_cancelled()) {
     return -ECANCELED;
@@ -1822,7 +2153,7 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
 
   // P2 Kernel Zero-Copy fast path for plaintext HTTP large uploads (sendfile)
   // and FdSink downloads into SparseReadCache (splice).
-  if (opts_.enable_zero_copy && opts_.proxy.empty() &&
+  if (allow_zero_copy && opts_.enable_zero_copy && opts_.proxy.empty() &&
       opts_.max_send_speed == 0 && opts_.max_recv_speed == 0 &&
       req.url.size() >= 8 && strncasecmp(req.url.data(), "http://", 7) == 0) {
     const bool can_sendfile =
@@ -1848,7 +2179,9 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
         o->destroy();
       });
 
-  op->follow = req.follow_redirects ? 8 : 0;
+  // Redirects are handled explicitly in send() so cross-origin / downgrade
+  // redirects always strip Authorization, Proxy-Authorization, and Cookie.
+  op->follow = 0;
   // Status-level retries are done by the caller. Allow one connection-level
   // retry for stale pooled connections.
   op->retry = 1;
@@ -1869,7 +2202,8 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
       has_accept_encoding = true;
     }
     if (op->req.headers.insert(h.name, h.value) < 0) {
-      LOG_ERROR("request header buffer overflow for `", req.url);
+      LOG_ERROR("request header buffer overflow for `",
+                redact_http_url(req.url));
       return -ENOBUFS;
     }
   }
@@ -1915,7 +2249,7 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
   if (r < 0) {
     int e = errno ? errno : EIO;
     LOG_DEBUG("http ` ` failed: errno `", http_method_name(req.method),
-              req.url, e);
+              redact_http_url(req.url), e);
     return -e;
   }
 
@@ -1998,7 +2332,8 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
       std::string decoded;
       int zr = gzip_decompress(resp.body, opts_.max_buffered_body, &decoded);
       if (zr < 0) {
-        LOG_ERROR("failed to gunzip HTTP response from `: err `", req.url, zr);
+        LOG_ERROR("failed to gunzip HTTP response from `: err `",
+                  redact_http_url(req.url), zr);
         return zr;
       }
       resp.body = std::move(decoded);
