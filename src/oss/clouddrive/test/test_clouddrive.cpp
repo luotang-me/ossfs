@@ -21290,6 +21290,587 @@ TEST(CloudDriveTransportTest, PhotonTls13AndClientSessionResumption) {
   EXPECT_GE(resumed_handshakes.load(), 1);
 }
 
+TEST(CloudDriveMockServerTest,
+     Batch1C1WritePassthroughPreservedAcrossInternalWriterClose) {
+  INIT_PHOTON();
+  MockCloudHttpServer server(Provider::kGoogleDrive);
+  uint16_t port = server.start();
+  ASSERT_GT(port, 0);
+
+  TempDirGuard staging("cd_b1_c1_stg");
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = static_cast<int64_t>(::time(nullptr)) + 3600;
+  cfg.api_base_url = "http://127.0.0.1:" + std::to_string(port) + "/drive/v3";
+  cfg.upload_base_url =
+      "http://127.0.0.1:" + std::to_string(port) + "/upload/drive/v3";
+  cfg.streaming_upload = false;
+  cfg.read_cache = false;
+  cfg.change_poll_interval_sec = 0;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  ObjStoreOptions store_opts;
+  store_opts.request_timeout_us = 10ULL * 1000 * 1000;
+  store_opts.cloud_drive_shared = make_cloud_drive_shared(cfg);
+
+  auto bg_env = std::make_unique<BGVCpuObjStoreEnv>();
+  auto *executor = new photon::Executor(
+      OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE, {}, EXECUTOR_QUEUE_OPTION);
+  IObjStore *store =
+      executor->perform([&]() { return new_obj_store("", "", store_opts); });
+  bg_env->add_obj_store_env(executor, store);
+
+  OssFsOptions fs_opts;
+  fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+  fs_opts.temp_dir = staging.path();
+  fs_opts.temp_dir_free_bytes = 64ULL * 1024 * 1024;
+  fs_opts.attr_timeout = 60;
+  fs_opts.enable_admin_server = false;
+
+  BackgroundVCpuEnv bg{};
+  bg.bg_obj_store_env = bg_env.get();
+  auto fs = std::make_unique<OssFs>(fs_opts, bg);
+  ASSERT_EQ(fs->init(), 0);
+
+  uint64_t nid = 0;
+  void *fh = nullptr;
+  struct stat st {};
+  ASSERT_EQ(fs->creat(kMountPointNodeId, "pt_c1.bin",
+                      O_CREAT | O_RDWR | O_TRUNC, 0644, 0, 0, 0, &nid, &st,
+                      &fh),
+            0);
+
+  int backing_fd = -1;
+  std::string pt_ver;
+  ASSERT_EQ(fs->try_open_write_passthrough_backing_fd(
+                nid, fh, O_CREAT | O_RDWR | O_TRUNC, &backing_fd, &pt_ver),
+            0);
+  ASSERT_GE(backing_fd, 0);
+  DEFER(::close(backing_fd));
+
+  // 1. Write 32 KiB directly to staging backing_fd (simulating kernel
+  //    FUSE_PASSTHROUGH write without FUSE_WRITE).
+  std::string part0(32 * 1024, 'P');
+  ASSERT_EQ(::pwrite(backing_fd, part0.data(), part0.size(), 0),
+            static_cast<ssize_t>(part0.size()));
+
+  // 2. Truncate via setattr -> random_write_truncate creates and closes a
+  //    transient internal OssRandomWriter; this MUST NOT clear
+  //    write_passthrough_active on the live passthrough handle.
+  struct stat tr_st {};
+  tr_st.st_size = 16 * 1024;
+  ASSERT_EQ(fs->setattr(nid, &tr_st, FUSE_SET_ATTR_SIZE), 0);
+
+  // 3. Flush/sync the 16 KiB prefix so inode->is_dirty becomes false.
+  ASSERT_EQ(fs->fsync(nid, fh, 0), 0);
+
+  // 4. Write 24 KiB tail directly to backing_fd (total 40 KiB). Because
+  //    write_passthrough_active is still owned by fh, getattr and final flush
+  //    must reconcile via fstat(backing_fd) and upload the tail.
+  std::string part1(24 * 1024, 'Q');
+  ASSERT_EQ(::pwrite(backing_fd, part1.data(), part1.size(), 16 * 1024),
+            static_cast<ssize_t>(part1.size()));
+
+  struct stat live_st {};
+  ASSERT_EQ(fs->getattr(nid, &live_st), 0);
+  EXPECT_EQ(live_st.st_size, 40 * 1024);
+
+  ASSERT_EQ(fs->flush(nid, fh), 0);
+  ASSERT_EQ(fs->release(nid, fh), 0);
+
+  // Verify the full 40 KiB content (16 KiB 'P' + 24 KiB 'Q') was uploaded.
+  void *rfh = nullptr;
+  bool unused_keep = false;
+  ASSERT_EQ(fs->open(nid, O_RDONLY, &rfh, &unused_keep), 0);
+  std::string got = read_fs_range_open(fs.get(), nid, rfh, 0, 40 * 1024);
+  ASSERT_EQ(fs->release(nid, rfh), 0);
+  EXPECT_EQ(got, part0.substr(0, 16 * 1024) + part1);
+
+  fs.reset();
+  bg_env.reset();
+}
+
+TEST(CloudDriveJournalTest,
+     Batch1C2RecoveryKeepsNewerWriteOverPromotedInflight) {
+  TempDirGuard tmp("cd_b1_c2_journal");
+  auto write_raw = [&](const std::string &id, const std::string &path,
+                       const std::string &payload, JournalState st,
+                       time_t created_at, time_t updated_at,
+                       time_t next_retry_at) {
+    std::string dpath = tmp.path() + "/" + id + ".data";
+    int dfd = ::open(dpath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    ASSERT_GE(dfd, 0);
+    ASSERT_EQ(::write(dfd, payload.data(), payload.size()),
+              static_cast<ssize_t>(payload.size()));
+    ::close(dfd);
+
+    const char *st_str =
+        (st == JournalState::kUploading) ? "uploading" : "retry_pending";
+    std::string body =
+        "{\"entry_id\":\"" + id + "\",\"provider\":\"onedrive\",\"path\":\"" +
+        path + "\",\"name\":\"doc.bin\",\"file_size\":" +
+        std::to_string(payload.size()) + ",\"state\":\"" + st_str +
+        "\",\"created_at\":" + std::to_string(created_at) +
+        ",\"updated_at\":" + std::to_string(updated_at) +
+        ",\"next_retry_at\":" + std::to_string(next_retry_at) + "}\n";
+    std::string jpath = tmp.path() + "/" + id + ".json";
+    int jfd = ::open(jpath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    ASSERT_GE(jfd, 0);
+    ASSERT_EQ(::write(jfd, body.data(), body.size()),
+              static_cast<ssize_t>(body.size()));
+    ::close(jfd);
+  };
+
+  // Older in-flight upload A vs newer queued write B for the same path.
+  // Before fix: promoting A overwrote A.updated_at = now, causing A to beat B
+  // and delete B's newest payload on recovery!
+  write_raw("1000000_1_1", "/doc.bin", "OLD_INFLIGHT",
+            JournalState::kUploading, 1000, 1000, 0);
+  write_raw("1005000_1_2", "/doc.bin", "NEW_QUEUED_WRITE",
+            JournalState::kRetryPending, 1005, 1005, 0);
+
+  // Same-second tie-break: A has newer updated_at from a checkpoint update,
+  // but B has a later entry_id ms/seq within the same created_at second.
+  write_raw("2000100_1_1", "/same_sec.bin", "OLDER_SAME_SEC",
+            JournalState::kUploading, 2000, 2999, 0);
+  write_raw("2000200_1_2", "/same_sec.bin", "NEWER_SAME_SEC",
+            JournalState::kRetryPending, 2000, 2000, 0);
+
+  UploadJournal journal(tmp.path(), Provider::kOneDrive);
+  ASSERT_EQ(journal.init(), 0);
+  auto entries = journal.list_entries();
+  ASSERT_EQ(entries.size(), 2u);
+
+  std::unordered_map<std::string, UploadJournalEntry> by_path;
+  for (const auto &e : entries) by_path[e.path] = e;
+  ASSERT_EQ(by_path.count("/doc.bin"), 1u);
+  EXPECT_EQ(by_path["/doc.bin"].entry_id, "1005000_1_2");
+  EXPECT_EQ(by_path["/doc.bin"].file_size, strlen("NEW_QUEUED_WRITE"));
+  EXPECT_NE(::access((tmp.path() + "/1000000_1_1.data").c_str(), F_OK), 0);
+  EXPECT_EQ(::access((tmp.path() + "/1005000_1_2.data").c_str(), F_OK), 0);
+
+  ASSERT_EQ(by_path.count("/same_sec.bin"), 1u);
+  EXPECT_EQ(by_path["/same_sec.bin"].entry_id, "2000200_1_2");
+  EXPECT_NE(::access((tmp.path() + "/2000100_1_1.data").c_str(), F_OK), 0);
+}
+
+TEST(CloudDriveReadCacheTest,
+     Batch1C3DataSyncedBeforeMetaAndH1TombstoneEvictionNoCorruption) {
+  TempDirGuard tmp("cd_b1_c3_h1_rc");
+  const uint64_t kBs = 4096;
+  const uint64_t kFileSize = 8192;
+
+  // C3: Even with fsync_writes=false, persist_meta_file must fdatasync .sparse
+  // first and never publish a .meta file if .sparse is missing/evicted.
+  {
+    SparseReadCache rc(tmp.path(), 64 * 1024, kBs, 0, /*fsync_writes=*/false);
+    ASSERT_EQ(rc.init(), 0);
+    std::string k = SparseReadCache::make_key(Provider::kOneDrive, "c3", "v1");
+    std::string b0(kBs, 'C'), b1(kBs, '3');
+
+    SparseReadCache::DirectWriteHandle h;
+    ASSERT_EQ(rc.begin_direct_write(k, "c3", kFileSize, 0, kBs, &h), 0);
+    ASSERT_EQ(::pwrite(h.fd, b0.data(), b0.size(), 0),
+              static_cast<ssize_t>(b0.size()));
+    ASSERT_EQ(rc.commit_direct_write(&h, b0.size()), 0);
+
+    ASSERT_EQ(rc.begin_direct_write(k, "c3", kFileSize, kBs, kBs, &h), 0);
+    ASSERT_EQ(::pwrite(h.fd, b1.data(), b1.size(), kBs),
+              static_cast<ssize_t>(b1.size()));
+    ASSERT_EQ(rc.commit_direct_write(&h, b1.size()), 0);
+    rc.flush_dirty_meta();
+  }
+  {
+    SparseReadCache rc2(tmp.path(), 64 * 1024, kBs, 0, /*fsync_writes=*/false);
+    ASSERT_EQ(rc2.init(), 0);
+    std::string k = SparseReadCache::make_key(Provider::kOneDrive, "c3", "v1");
+    ASSERT_TRUE(rc2.has_range(k, kFileSize, 0, kFileSize));
+    std::string out(kFileSize, '\0');
+    struct iovec iov {
+      out.data(), out.size()
+    };
+    ASSERT_EQ(rc2.read_to_iov(k, kFileSize, 0, &iov, 1),
+              static_cast<ssize_t>(kFileSize));
+    EXPECT_EQ(out, std::string(kBs, 'C') + std::string(kBs, '3'));
+  }
+
+  // H1: Concurrent writers + readers + evictors/invalidators on the same key
+  // must NEVER unlink a newly written .sparse file and cause zero-byte reads!
+  {
+    TempDirGuard h1_tmp("cd_b1_h1_race");
+    SparseReadCache rc(h1_tmp.path(), kFileSize * 2, kBs, 0, false);
+    ASSERT_EQ(rc.init(), 0);
+    const std::string key =
+        SparseReadCache::make_key(Provider::kGoogleDrive, "race-id", "v1");
+    const std::string fill_b0(kBs, 'R');
+    const std::string fill_b1(kBs, 'S');
+    std::atomic<bool> stop{false};
+    std::atomic<int> corrupt_reads{0};
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 2; ++t) {
+      threads.emplace_back([&]() {
+        while (!stop.load(std::memory_order_relaxed)) {
+          rc.write_aligned_blocks(key, "race-id", kFileSize, 0, fill_b0.data(),
+                                  fill_b0.size());
+          rc.write_aligned_blocks(key, "race-id", kFileSize, kBs,
+                                  fill_b1.data(), fill_b1.size());
+        }
+      });
+    }
+    threads.emplace_back([&]() {
+      for (int i = 0; i < 150; ++i) {
+        if ((i % 3) == 0) {
+          rc.invalidate_item("race-id");
+        } else if ((i % 3) == 1) {
+          rc.evict_expired(1, static_cast<uint64_t>(::time(nullptr)) + 10);
+        } else {
+          rc.clear();
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+      }
+      stop.store(true, std::memory_order_relaxed);
+    });
+    for (int t = 0; t < 2; ++t) {
+      threads.emplace_back([&]() {
+        std::string buf(kFileSize, '\0');
+        while (!stop.load(std::memory_order_relaxed)) {
+          struct iovec iov {
+            buf.data(), buf.size()
+          };
+          ssize_t n = rc.read_to_iov(key, kFileSize, 0, &iov, 1, false);
+          if (n == static_cast<ssize_t>(kFileSize)) {
+            if (buf.compare(0, kBs, fill_b0) != 0 ||
+                buf.compare(kBs, kBs, fill_b1) != 0) {
+              corrupt_reads.fetch_add(1, std::memory_order_relaxed);
+            }
+          }
+        }
+      });
+    }
+    for (auto &th : threads) th.join();
+    EXPECT_EQ(corrupt_reads.load(), 0);
+
+    // Zero leftover .evict.* tombstones after completion.
+    DIR *dp = ::opendir(h1_tmp.path().c_str());
+    ASSERT_NE(dp, nullptr);
+    int leftover_evict = 0;
+    while (struct dirent *de = ::readdir(dp)) {
+      if (std::string(de->d_name).find(".evict.") != std::string::npos) {
+        leftover_evict++;
+      }
+    }
+    ::closedir(dp);
+    EXPECT_EQ(leftover_evict, 0);
+  }
+}
+
+TEST(CloudDriveCryptTest,
+     Batch1C4ResumedUploadReusesPersistedIvAndResetsLegacySession) {
+  INIT_PHOTON();
+  MockCloudHttpServer server(Provider::kGoogleDrive);
+  uint16_t port = server.start();
+  ASSERT_GT(port, 0);
+
+  TempDirGuard tmp("cd_b1_c4_crypt");
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = static_cast<int64_t>(::time(nullptr)) + 3600;
+  cfg.api_base_url = "http://127.0.0.1:" + std::to_string(port) + "/drive/v3";
+  cfg.upload_base_url =
+      "http://127.0.0.1:" + std::to_string(port) + "/upload/drive/v3";
+  cfg.upload_cutoff = 0;  // always resumable session
+  cfg.upload_chunk_size = 256 * 1024;
+  cfg.crypt_password = "batch1-c4-secret-password";
+  cfg.crypt_salt = "batch1-c4-salt";
+  cfg.crypt_filename_encryption = "standard";
+  cfg.journal_dir = tmp.path() + "/journal";
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto crypt = std::make_shared<CloudDriveCrypt>(
+      cfg.crypt_password, cfg.crypt_salt, cfg.crypt_filename_encryption);
+  ASSERT_TRUE(crypt->valid());
+
+  // Build 600 KiB deterministic plaintext (> 2 chunks of 256 KiB).
+  const size_t kPlainSize = 600 * 1024;
+  std::string plain(kPlainSize, '\0');
+  for (size_t i = 0; i < kPlainSize; ++i) {
+    plain[i] = static_cast<char>((i * 73 + 19) & 0xFF);
+  }
+  struct iovec piov {
+    const_cast<char *>(plain.data()), plain.size()
+  };
+  IovecUploadSource psrc(&piov, 1);
+
+  // Case A: First attempt fails after chunk 0 commits (simulated via cancel on
+  // 1st checkpoint with committed_offset > 0), saving session_url +
+  // committed_offset + crypt_header into UploadJournal. Second attempt reloads
+  // journal, resumes the remote session with the SAME IV, and decrypts cleanly.
+  UploadJournal j1(cfg.journal_dir, Provider::kGoogleDrive);
+  ASSERT_EQ(j1.init(), 0);
+  UploadJournalEntry je;
+  ASSERT_EQ(j1.begin_upload("/enc_resume.bin", "", "root-id", "enc_resume.bin",
+                            "", &psrc, &je),
+            0);
+
+  {
+    auto shared = make_cloud_drive_shared(cfg);
+    PhotonTransportOptions topts;
+    topts.verify_peer = false;
+    auto inner = new_google_drive_api(
+        cfg, shared->tokens, std::make_unique<PhotonHttpTransport>(topts),
+        shared->provider_shared);
+    auto api = new_crypt_cloud_drive_api(std::move(inner), crypt);
+
+    UploadSessionState st1;
+    st1.cancel_token = std::make_shared<CancelToken>();
+    st1.on_checkpoint = [&](const UploadCheckpoint &cp) {
+      j1.update_checkpoint(je.entry_id, cp);
+      if (cp.committed_offset > 0) {
+        st1.cancel_token->cancel();
+      }
+    };
+    DriveItem out1;
+    int r1 = api->upload_new("root-id", "enc_resume.bin", &psrc, &out1, &st1);
+    EXPECT_LT(r1, 0);
+    EXPECT_FALSE(st1.session_url.empty());
+    EXPECT_GT(st1.committed_offset, 0u);
+    EXPECT_EQ(st1.crypt_header.size(), CloudDriveCrypt::kHeaderSize * 2);
+  }
+
+  // Reload journal (simulating restart) and resume!
+  UploadJournal j2(cfg.journal_dir, Provider::kGoogleDrive);
+  ASSERT_EQ(j2.init(), 0);
+  auto reloaded_entries = j2.list_entries();
+  ASSERT_EQ(reloaded_entries.size(), 1u);
+  const auto &re = reloaded_entries[0];
+  ASSERT_FALSE(re.session_url.empty());
+  ASSERT_GT(re.committed_offset, 0u);
+  ASSERT_EQ(re.crypt_header.size(), CloudDriveCrypt::kHeaderSize * 2);
+
+  DriveItem final_item;
+  {
+    auto shared = make_cloud_drive_shared(cfg);
+    PhotonTransportOptions topts;
+    topts.verify_peer = false;
+    auto inner = new_google_drive_api(
+        cfg, shared->tokens, std::make_unique<PhotonHttpTransport>(topts),
+        shared->provider_shared);
+    auto api = new_crypt_cloud_drive_api(std::move(inner), crypt);
+
+    UploadSessionState st2;
+    st2.session_url = re.session_url;
+    st2.committed_offset = re.committed_offset;
+    st2.uploaded_parts = re.uploaded_parts;
+    st2.upload_base = re.upload_base;
+    st2.crypt_header = re.crypt_header;
+    ASSERT_EQ(
+        api->upload_new("root-id", "enc_resume.bin", &psrc, &final_item, &st2),
+        0);
+    EXPECT_EQ(final_item.size, kPlainSize);
+
+    // Download through crypt API and verify 100% plaintext match across the
+    // chunk boundary (proving head and resumed tail used the exact same IV).
+    std::string decrypted(kPlainSize, '\0');
+    struct iovec diov {
+      decrypted.data(), decrypted.size()
+    };
+    IovecSink dsink(&diov, 1);
+    ASSERT_EQ(api->download(final_item, 0, kPlainSize, &dsink),
+              static_cast<ssize_t>(kPlainSize));
+    EXPECT_EQ(decrypted, plain);
+
+    // Case B: Legacy journal entry with session_url + committed_offset > 0
+    // but EMPTY crypt_header must reset session to offset 0 instead of splicing
+    // a new IV onto old ciphertext!
+    UploadSessionState legacy;
+    legacy.session_url = re.session_url;
+    legacy.committed_offset = re.committed_offset;
+    legacy.crypt_header.clear();
+    DriveItem legacy_item;
+    ASSERT_EQ(api->upload_new("root-id", "enc_legacy.bin", &psrc, &legacy_item,
+                              &legacy),
+              0);
+    std::string dec_legacy(kPlainSize, '\0');
+    struct iovec liov {
+      dec_legacy.data(), dec_legacy.size()
+    };
+    IovecSink lsink(&liov, 1);
+    ASSERT_EQ(api->download(legacy_item, 0, kPlainSize, &lsink),
+              static_cast<ssize_t>(kPlainSize));
+    EXPECT_EQ(dec_legacy, plain);
+  }
+}
+
+TEST(CloudDriveOAuthTest,
+     Batch1H3PersistTokensPatchesOnlyTokenFieldsPreservesDiskConfig) {
+  INIT_PHOTON();
+  TempDirGuard tmp("cd_b1_h3_oauth");
+  std::string cfg_path = tmp.path() + "/onedrive.json";
+
+  // Write initial on-disk config WITHOUT "scope", WITH read_cache/journal/
+  // admin_socket_path and a custom user key.
+  const std::string initial_json =
+      "{\n"
+      "  \"provider\": \"onedrive\",\n"
+      "  \"client_id\": \"cid-h3\",\n"
+      "  \"refresh_token\": \"rt-old\",\n"
+      "  \"access_token\": \"at-expired\",\n"
+      "  \"expiry\": \"2020-01-01T00:00:00Z\",\n"
+      "  \"read_cache\": true,\n"
+      "  \"journal_dir\": \"/keep/journal\",\n"
+      "  \"admin_socket_path\": \"/run/keep.sock\",\n"
+      "  \"user_note\": \"initial\"\n"
+      "}\n";
+  {
+    int fd = ::open(cfg_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::write(fd, initial_json.data(), initial_json.size()),
+              static_cast<ssize_t>(initial_json.size()));
+    ::close(fd);
+  }
+
+  CloudDriveConfig cfg;
+  std::string err;
+  ASSERT_EQ(load_cloud_drive_config(cfg_path, &cfg, &err), 0) << err;
+  EXPECT_FALSE(cfg.scope_explicit);
+  EXPECT_FALSE(cfg.scope.empty());  // finalize() filled default OneDrive scope
+
+  // Simulate `ossfs2 link` mutating in-memory config before calling OAuth.
+  cfg.read_cache = false;
+  cfg.journal_dir.clear();
+  cfg.admin_socket_path.clear();
+  cfg.async_writeback = false;
+  cfg.link_password = "ephemeral-cli-password";
+
+  // Also simulate user editing "user_note" on disk while mounted.
+  {
+    std::string edited = initial_json;
+    size_t pos = edited.find("\"initial\"");
+    ASSERT_NE(pos, std::string::npos);
+    edited.replace(pos, 9, "\"edited-while-mounted\"");
+    int fd = ::open(cfg_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::write(fd, edited.data(), edited.size()),
+              static_cast<ssize_t>(edited.size()));
+    ::close(fd);
+  }
+
+  FakeHttpTransport fake([](const FakeHttpTransport::RecordedRequest &,
+                            HttpResponse &resp) -> int {
+    resp.status = 200;
+    resp.body =
+        "{\"access_token\":\"at-fresh\",\"refresh_token\":\"rt-rotated\","
+        "\"expires_in\":3600}";
+    return 0;
+  });
+
+  OAuthTokenManager mgr(cfg, cfg_path);
+  std::string tok;
+  uint64_t gen = 0;
+  ASSERT_EQ(mgr.get_access_token(&fake, &tok, &gen), 0);
+  EXPECT_EQ(tok, "at-fresh");
+
+  // Verify on-disk file: ONLY token fields changed; all disk fields preserved;
+  // default scope & CLI link_password NOT leaked onto disk!
+  std::string persisted;
+  {
+    int fd = ::open(cfg_path.c_str(), O_RDONLY);
+    ASSERT_GE(fd, 0);
+    struct stat st {};
+    ASSERT_EQ(::fstat(fd, &st), 0);
+    EXPECT_EQ(st.st_mode & 0777, 0600u);
+    persisted.resize(static_cast<size_t>(st.st_size));
+    ASSERT_EQ(::read(fd, persisted.data(), persisted.size()),
+              static_cast<ssize_t>(persisted.size()));
+    ::close(fd);
+  }
+  auto doc = parse_json(persisted);
+  ASSERT_TRUE(static_cast<bool>(doc));
+  EXPECT_EQ(json_str(doc["access_token"]), "at-fresh");
+  EXPECT_EQ(json_str(doc["refresh_token"]), "rt-rotated");
+  EXPECT_FALSE(json_str(doc["expiry"]).empty());
+  EXPECT_TRUE(json_bool(doc["read_cache"], false));
+  EXPECT_EQ(json_str(doc["journal_dir"]), "/keep/journal");
+  EXPECT_EQ(json_str(doc["admin_socket_path"]), "/run/keep.sock");
+  EXPECT_EQ(json_str(doc["user_note"]), "edited-while-mounted");
+  EXPECT_FALSE(static_cast<bool>(doc["scope"]));
+  EXPECT_FALSE(static_cast<bool>(doc["link_password"]));
+
+  CloudDriveConfig reloaded;
+  ASSERT_EQ(load_cloud_drive_config(cfg_path, &reloaded, &err), 0) << err;
+  EXPECT_FALSE(reloaded.scope_explicit);
+  EXPECT_TRUE(reloaded.read_cache);
+  EXPECT_EQ(reloaded.journal_dir, "/keep/journal");
+  EXPECT_EQ(reloaded.admin_socket_path, "/run/keep.sock");
+}
+
+TEST(CloudDriveReadCacheTest,
+     Batch1H2BypassImmutableFullLinkSurvivesPartialRefillNoZeroLeak) {
+  TempDirGuard tmp("cd_b1_h2_full");
+  const uint64_t kBs = 4096;
+  const uint64_t kSize = 8192;
+  SparseReadCache rc(tmp.path(), 64 * 1024, kBs, 0, false);
+  ASSERT_EQ(rc.init(), 0);
+
+  const std::string key =
+      SparseReadCache::make_key(Provider::kOneDrive, "h2-item", "v1");
+  std::string b0(kBs, 'A'), b1(kBs, 'B');
+  ASSERT_EQ(rc.write_aligned_blocks(key, "h2-item", kSize, 0, b0.data(), kBs),
+            0);
+  ASSERT_EQ(rc.write_aligned_blocks(key, "h2-item", kSize, kBs, b1.data(), kBs),
+            0);
+
+  std::string full_path1;
+  ASSERT_TRUE(rc.get_fully_cached_file_path(key, kSize, &full_path1));
+  EXPECT_NE(full_path1.find(".full"), std::string::npos);
+
+  // An already-opened bypass reader keeps reading 100% immutable data even
+  // after eviction + new partial refill of the same key.
+  int held_fd = ::open(full_path1.c_str(), O_RDONLY | O_NOFOLLOW);
+  ASSERT_GE(held_fd, 0);
+  DEFER(::close(held_fd));
+
+  // Invalidate and recreate a PARTIAL (block 0 only, block 1 is a hole!) fill
+  // of the exact same key: old .full path must be unlinked (ENOENT), NEVER
+  // pointing at the newly created holey .sparse file!
+  rc.invalidate_item("h2-item");
+  ASSERT_EQ(rc.write_aligned_blocks(key, "h2-item", kSize, 0, b0.data(), kBs),
+            0);
+
+  int stale_open = ::open(full_path1.c_str(), O_RDONLY | O_NOFOLLOW);
+  EXPECT_LT(stale_open, 0);
+  EXPECT_EQ(errno, ENOENT);
+  if (stale_open >= 0) ::close(stale_open);
+
+  std::string check_empty;
+  EXPECT_FALSE(rc.get_fully_cached_file_path(key, kSize, &check_empty));
+
+  // Held fd still reads complete original A+B payload without corruption.
+  std::string held_data(kSize, '\0');
+  ASSERT_EQ(::pread(held_fd, held_data.data(), kSize, 0),
+            static_cast<ssize_t>(kSize));
+  EXPECT_EQ(held_data, b0 + b1);
+
+  // Completing the new fill produces a DISTINCT .full path (new instance_id).
+  ASSERT_EQ(rc.write_aligned_blocks(key, "h2-item", kSize, kBs, b1.data(), kBs),
+            0);
+  std::string full_path2;
+  ASSERT_TRUE(rc.get_fully_cached_file_path(key, kSize, &full_path2));
+  EXPECT_NE(full_path2, full_path1);
+  EXPECT_NE(full_path2.find(".full"), std::string::npos);
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

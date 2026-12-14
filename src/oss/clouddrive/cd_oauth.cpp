@@ -28,9 +28,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_set>
 #include <vector>
 
 #include "cd_json.h"
@@ -2649,23 +2651,250 @@ int OAuthTokenManager::refresh(IHttpTransport *transport,
   }
 }
 
+namespace {
+
+// Losslessly patches only top-level "refresh_token", "access_token", and
+// "expiry" string fields inside an existing JSON object on disk, preserving
+// all other keys, formatting, unknown fields, and user edits (and never
+// writing back in-memory overrides from CLI subcommands or finalize() defaults
+// such as OneDrive scope).
+bool patch_top_level_json_tokens(std::string_view raw,
+                                 const std::string &refresh_token,
+                                 const std::string &access_token,
+                                 time_t expires_at, std::string *out) {
+  if (!out || !parse_json(raw)) return false;
+
+  auto skip_ws = [&](size_t &p) {
+    while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t' ||
+                              raw[p] == '\r' || raw[p] == '\n')) {
+      p++;
+    }
+  };
+  auto parse_str = [&](size_t &p, std::string *unescaped) -> bool {
+    if (p >= raw.size() || raw[p] != '"') return false;
+    p++;
+    std::string val;
+    while (p < raw.size()) {
+      char c = raw[p++];
+      if (c == '"') {
+        if (unescaped) *unescaped = std::move(val);
+        return true;
+      }
+      if (c == '\\') {
+        if (p >= raw.size()) return false;
+        char e = raw[p++];
+        switch (e) {
+          case '"':
+          case '\\':
+          case '/':
+            val.push_back(e);
+            break;
+          case 'b':
+            val.push_back('\b');
+            break;
+          case 'f':
+            val.push_back('\f');
+            break;
+          case 'n':
+            val.push_back('\n');
+            break;
+          case 'r':
+            val.push_back('\r');
+            break;
+          case 't':
+            val.push_back('\t');
+            break;
+          case 'u':
+            if (p + 4 > raw.size()) return false;
+            val.append("\\u");
+            val.append(raw.substr(p, 4));
+            p += 4;
+            break;
+          default:
+            val.push_back(e);
+            break;
+        }
+      } else {
+        val.push_back(c);
+      }
+    }
+    return false;
+  };
+  auto skip_value = [&](size_t &p) -> bool {
+    skip_ws(p);
+    if (p >= raw.size()) return false;
+    if (raw[p] == '"') {
+      return parse_str(p, nullptr);
+    }
+    if (raw[p] == '{' || raw[p] == '[') {
+      int depth = 0;
+      while (p < raw.size()) {
+        char c = raw[p];
+        if (c == '"') {
+          if (!parse_str(p, nullptr)) return false;
+          continue;
+        }
+        if (c == '{' || c == '[') {
+          depth++;
+        } else if (c == '}' || c == ']') {
+          depth--;
+          p++;
+          if (depth == 0) return true;
+          continue;
+        }
+        p++;
+      }
+      return false;
+    }
+    size_t start = p;
+    while (p < raw.size() && raw[p] != ',' && raw[p] != '}' && raw[p] != ']' &&
+           raw[p] != ' ' && raw[p] != '\t' && raw[p] != '\r' &&
+           raw[p] != '\n') {
+      p++;
+    }
+    return p > start;
+  };
+
+  size_t p = 0;
+  skip_ws(p);
+  if (p >= raw.size() || raw[p] != '{') return false;
+  p++;
+
+  std::vector<std::pair<std::string, std::string>> updates;
+  if (!refresh_token.empty()) {
+    updates.emplace_back("refresh_token",
+                         "\"" + json_escape(refresh_token) + "\"");
+  }
+  if (!access_token.empty() && expires_at > 0) {
+    updates.emplace_back("access_token",
+                         "\"" + json_escape(access_token) + "\"");
+    updates.emplace_back("expiry", "\"" + format_rfc3339_utc(expires_at) + "\"");
+  }
+  if (updates.empty()) {
+    *out = std::string(raw);
+    return true;
+  }
+
+  struct Replacement {
+    size_t start;
+    size_t end;
+    std::string val;
+  };
+  std::vector<Replacement> repls;
+  std::unordered_set<std::string> seen;
+  size_t member_count = 0;
+  size_t last_member_end = p;
+  size_t close_brace = std::string_view::npos;
+
+  skip_ws(p);
+  if (p < raw.size() && raw[p] == '}') {
+    close_brace = p;
+  } else {
+    while (p < raw.size()) {
+      skip_ws(p);
+      std::string key;
+      if (!parse_str(p, &key)) return false;
+      skip_ws(p);
+      if (p >= raw.size() || raw[p] != ':') return false;
+      p++;
+      skip_ws(p);
+      size_t vstart = p;
+      if (!skip_value(p)) return false;
+      size_t vend = p;
+      member_count++;
+      last_member_end = vend;
+      for (const auto &u : updates) {
+        if (u.first == key) {
+          repls.push_back({vstart, vend, u.second});
+          seen.insert(key);
+          break;
+        }
+      }
+      skip_ws(p);
+      if (p >= raw.size()) return false;
+      if (raw[p] == ',') {
+        p++;
+        continue;
+      }
+      if (raw[p] == '}') {
+        close_brace = p;
+        break;
+      }
+      return false;
+    }
+  }
+  if (close_brace == std::string_view::npos) return false;
+
+  std::string missing_suffix;
+  for (const auto &u : updates) {
+    if (seen.count(u.first) == 0) {
+      if (member_count > 0 || !missing_suffix.empty()) {
+        missing_suffix += ",\n";
+      } else {
+        missing_suffix += "\n";
+      }
+      missing_suffix += "  \"" + u.first + "\": " + u.second;
+    }
+  }
+
+  std::string result;
+  result.reserve(raw.size() + missing_suffix.size() + 128);
+  size_t cur = 0;
+  for (const auto &r : repls) {
+    result.append(raw.substr(cur, r.start - cur));
+    result.append(r.val);
+    cur = r.end;
+  }
+  if (!missing_suffix.empty()) {
+    size_t ins = (member_count > 0) ? last_member_end : close_brace;
+    result.append(raw.substr(cur, ins - cur));
+    result.append(missing_suffix);
+    if (member_count == 0) result.push_back('\n');
+    result.append(raw.substr(ins));
+  } else {
+    result.append(raw.substr(cur));
+  }
+  if (!parse_json(result)) return false;
+  *out = std::move(result);
+  return true;
+}
+
+std::atomic<uint64_t> g_persist_tmp_seq{0};
+
+}  // namespace
+
 void OAuthTokenManager::persist_tokens(const std::string &refresh_token,
                                        const std::string &access_token,
                                        time_t expires_at) {
   if (config_path_.empty()) return;
-  CloudDriveConfig updated = cfg_;
-  updated.refresh_token = refresh_token;
-  updated.access_token = access_token;
-  updated.access_token_expiry = expires_at;
-  std::string text = updated.to_json();
 
-  std::string tmp = config_path_ + ".tmp." + std::to_string(getpid());
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  std::string text;
+  std::string disk_raw;
+  std::string read_err;
+  bool patched_existing = false;
+  if (read_small_file(config_path_, &disk_raw, &read_err)) {
+    patched_existing = patch_top_level_json_tokens(
+        disk_raw, refresh_token, access_token, expires_at, &text);
+  }
+  if (!patched_existing) {
+    CloudDriveConfig updated = cfg_;
+    updated.refresh_token = refresh_token;
+    updated.access_token = access_token;
+    updated.access_token_expiry = expires_at;
+    text = updated.to_json();
+  }
+
+  uint64_t seq = g_persist_tmp_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  std::string tmp = config_path_ + ".tmp." + std::to_string(getpid()) + "." +
+                    std::to_string(seq);
+  int fd = ::open(tmp.c_str(),
+                  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) {
     LOG_ERROR("failed to persist OAuth tokens to `: errno `; the mount keeps working but may need re-authorization after a restart",
               config_path_, errno);
     return;
   }
+  (void)::fchmod(fd, 0600);
   size_t done = 0;
   bool ok = true;
   while (done < text.size()) {

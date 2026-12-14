@@ -52,6 +52,9 @@ struct UploadCheckpoint {
   // Provider-specific upload host affinity bound to this session_url (e.g.
   // Baidu locateupload server bound to a single uploadid).
   std::string upload_base;
+  // Hex-encoded 24-byte CloudDriveCrypt file header (magic + IV) bound to
+  // this resumable session so restarts reuse the exact same CTR IV.
+  std::string crypt_header;
 };
 
 // Persisted record for a single dirty upload. Stored as:
@@ -73,6 +76,7 @@ struct UploadJournalEntry {
   uint64_t committed_offset = 0;
   std::vector<uint64_t> uploaded_parts;
   std::string upload_base;
+  std::string crypt_header;
 
   JournalState state = JournalState::kUploading;
   uint32_t attempts = 0;

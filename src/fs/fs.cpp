@@ -2214,6 +2214,10 @@ int OssFs::try_open_write_passthrough_backing_fd(uint64_t nodeid, void *fh,
   if (write_mode() != WriteMode::Random) return -ENOSYS;
   if (flags & O_APPEND) return -EOPNOTSUPP;
 
+  auto *handle = static_cast<OssFileHandle *>(fh);
+  IWriter *owner_writer = handle ? handle->raw_writer() : nullptr;
+  if (!owner_writer) return -EINVAL;
+
   GET_INODE_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(nodeid);
   if (!ref.inode || !ref.inode->is_file()) return -ENOENT;
   FileInode *inode = static_cast<FileInode *>(ref.inode);
@@ -2239,6 +2243,7 @@ int OssFs::try_open_write_passthrough_backing_fd(uint64_t nodeid, void *fh,
   ctx->stream_written = 0;
   ctx->notify_stream_progress();
   ctx->write_passthrough_active = true;
+  ctx->write_passthrough_owner = owner_writer;
   ctx->passthrough_synced_size = 0;
   ctx->passthrough_synced_mtime = {};
   if (!inode->is_dirty) {
@@ -2252,16 +2257,21 @@ int OssFs::try_open_write_passthrough_backing_fd(uint64_t nodeid, void *fh,
   return 0;
 }
 
-void OssFs::disable_write_passthrough(uint64_t nodeid, void * /*fh*/) {
+void OssFs::disable_write_passthrough(uint64_t nodeid, void *fh) {
   if (write_mode() != WriteMode::Random) return;
   auto ref = get_inode_ref(nodeid, InodeRefPathType::kPathTypeRead);
   if (!ref.inode) return;
   DEFER(return_inode_ref(ref));
   if (!ref.inode->is_file()) return;
   FileInode *inode = static_cast<FileInode *>(ref.inode);
+  void *owner =
+      fh ? static_cast<OssFileHandle *>(fh)->raw_writer() : nullptr;
   std::unique_lock<std::shared_mutex> l(inode->inode_lock);
-  if (inode->rw_ctx != nullptr) {
+  if (inode->rw_ctx != nullptr &&
+      (owner == nullptr || inode->rw_ctx->write_passthrough_owner == nullptr ||
+       inode->rw_ctx->write_passthrough_owner == owner)) {
     inode->rw_ctx->write_passthrough_active = false;
+    inode->rw_ctx->write_passthrough_owner = nullptr;
   }
 }
 

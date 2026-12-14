@@ -49,13 +49,15 @@ struct UploadSessionState {
   uint64_t committed_offset = 0;
   std::vector<uint64_t> uploaded_parts;
   std::string upload_base;
+  std::string crypt_header;
   CancelTokenPtr cancel_token;
   std::function<void(const UploadCheckpoint &)> on_checkpoint;
 
   void emit_checkpoint() const {
     if (on_checkpoint) {
       on_checkpoint(UploadCheckpoint{session_url, committed_offset,
-                                     uploaded_parts, upload_base});
+                                     uploaded_parts, upload_base,
+                                     crypt_header});
     }
   }
 };

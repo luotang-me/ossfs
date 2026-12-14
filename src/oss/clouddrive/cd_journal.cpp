@@ -259,6 +259,50 @@ bool ends_with(std::string_view s, std::string_view suffix) {
          s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+bool parse_entry_id_tuple(std::string_view id, uint64_t *ms_out,
+                          uint64_t *pid_out, uint64_t *seq_out) {
+  size_t u1 = id.find('_');
+  if (u1 == std::string_view::npos || u1 == 0) return false;
+  size_t u2 = id.find('_', u1 + 1);
+  if (u2 == std::string_view::npos || u2 <= u1 + 1 || u2 + 1 >= id.size()) {
+    return false;
+  }
+  auto parse_u64 = [](std::string_view sv, uint64_t *out) -> bool {
+    uint64_t v = 0;
+    for (char ch : sv) {
+      if (ch < '0' || ch > '9') return false;
+      uint64_t d = static_cast<uint64_t>(ch - '0');
+      if (v > (UINT64_MAX - d) / 10ULL) return false;
+      v = v * 10ULL + d;
+    }
+    *out = v;
+    return true;
+  };
+  return parse_u64(id.substr(0, u1), ms_out) &&
+         parse_u64(id.substr(u1 + 1, u2 - u1 - 1), pid_out) &&
+         parse_u64(id.substr(u2 + 1), seq_out);
+}
+
+// Returns true when cand represents a newer user write than prev.
+// Uses created_at and the monotonic <epoch_ms>_<pid>_<seq> entry_id rather than
+// updated_at, because crash-recovery promotion or checkpoint progress updates
+// mutate updated_at on older in-flight uploads and must never supersede newer
+// queued writes for the same path.
+bool is_newer_journal_entry(const UploadJournalEntry &cand,
+                            const UploadJournalEntry &prev) {
+  if (cand.created_at != prev.created_at) {
+    return cand.created_at > prev.created_at;
+  }
+  uint64_t c_ms = 0, c_pid = 0, c_seq = 0;
+  uint64_t p_ms = 0, p_pid = 0, p_seq = 0;
+  if (parse_entry_id_tuple(cand.entry_id, &c_ms, &c_pid, &c_seq) &&
+      parse_entry_id_tuple(prev.entry_id, &p_ms, &p_pid, &p_seq)) {
+    if (c_ms != p_ms) return c_ms > p_ms;
+    if (c_pid == p_pid && c_seq != p_seq) return c_seq > p_seq;
+  }
+  return cand.entry_id >= prev.entry_id;
+}
+
 bool read_file_to_string(const std::string &path, std::string *out) {
   int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
@@ -501,6 +545,7 @@ std::string UploadJournal::serialize_entry(const UploadJournalEntry &e) {
       str_kv("content_sha256", e.content_sha256),
       str_kv("session_url", e.session_url),
       str_kv("upload_base", e.upload_base),
+      str_kv("crypt_header", e.crypt_header),
       u64_kv("committed_offset", e.committed_offset),
       parts,
       str_kv("state", journal_state_name(e.state)),
@@ -542,6 +587,7 @@ bool UploadJournal::parse_entry(std::string_view text,
   e.content_sha256 = json_str(doc["content_sha256"]);
   e.session_url = json_str(doc["session_url"]);
   e.upload_base = json_str(doc["upload_base"]);
+  e.crypt_header = json_str(doc["crypt_header"]);
   int64_t off = json_int(doc["committed_offset"], 0);
   e.committed_offset = off > 0 ? static_cast<uint64_t>(off) : 0;
 
@@ -652,6 +698,7 @@ int UploadJournal::init() {
                provider_name(provider_));
       continue;
     }
+    bool needs_persist = false;
     if (!verify_data_file(entry)) {
       LOG_WARN("journal entry ` data file missing or truncated; marking failed",
                entry.entry_id);
@@ -662,11 +709,12 @@ int UploadJournal::init() {
                (entry.state == JournalState::kRetryPending &&
                 entry.next_retry_at != 0)) {
       // Previous process exited mid-upload or while waiting for retry backoff:
-      // make immediately eligible for startup recovery on remount.
+      // make immediately eligible for startup recovery on remount. Defer
+      // persisting until after same-path deduplication below.
       entry.state = JournalState::kRetryPending;
       entry.next_retry_at = 0;
       entry.updated_at = time(nullptr);
-      persist_entry_locked(entry);
+      needs_persist = true;
     }
 
     live_ids.insert(entry.entry_id);
@@ -676,7 +724,7 @@ int UploadJournal::init() {
         path_to_id_[entry.path] = entry.entry_id;
       } else {
         auto &prev = entries_[pit->second];
-        if (entry.updated_at >= prev.updated_at) {
+        if (is_newer_journal_entry(entry, prev)) {
           // Newer pending entry for the same path supersedes the older one.
           std::string old_id = prev.entry_id;
           entries_.erase(old_id);
@@ -689,6 +737,9 @@ int UploadJournal::init() {
           continue;
         }
       }
+    }
+    if (needs_persist) {
+      persist_entry_locked(entry);
     }
     entries_[entry.entry_id] = std::move(entry);
   }
@@ -920,6 +971,9 @@ int UploadJournal::update_checkpoint(const std::string &entry_id,
   it->second.committed_offset = cp.committed_offset;
   it->second.uploaded_parts = cp.uploaded_parts;
   it->second.upload_base = cp.upload_base;
+  if (!cp.crypt_header.empty()) {
+    it->second.crypt_header = cp.crypt_header;
+  }
   it->second.updated_at = time(nullptr);
   return persist_entry_locked(it->second);
 }

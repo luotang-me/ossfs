@@ -360,21 +360,46 @@ int SparseReadCache::persist_meta_file(const EntryMeta &e, uint64_t tmp_seq) {
   // Guard against out-of-order concurrent meta persistence: if a newer bitmap
   // generation was already persisted (or entry was invalidated/evicted), skip
   // overwriting it with an older snapshot.
+  bool need_data_sync = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = entries_.find(e.key);
-    if (it == entries_.end()) return 0;
+    if (it == entries_.end() || it->second.instance_id != e.instance_id) {
+      return 0;
+    }
     auto pgit = persisted_gen_.find(e.key);
     if (pgit != persisted_gen_.end() && pgit->second >= e.meta_gen) {
       return 0;
     }
+    if (e.present_bytes > 0) {
+      auto dsit = data_synced_gen_.find(e.key);
+      if (dsit == data_synced_gen_.end() || dsit->second < e.meta_gen) {
+        need_data_sync = true;
+      }
+    }
+  }
+
+  // Crash-consistency barrier: ensure delayed-allocation blocks in <key>.sparse
+  // hit stable storage BEFORE publishing a .meta bitmap that marks them valid,
+  // even when per-write read_cache_fsync is false.
+  if (need_data_sync) {
+    int sfd = ::open(sparse_path(e.key).c_str(),
+                     O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (sfd < 0) {
+      if (errno == ENOENT) return 0;  // concurrently evicted
+      return -errno;
+    }
+    int sr = (::fdatasync(sfd) == 0) ? 0 : -errno;
+    ::close(sfd);
+    if (sr < 0) return sr;
   }
 
   std::string payload = serialize_meta(e);
   std::string target = meta_path(e.key);
   std::string tmp = target + ".tmp." + std::to_string(::getpid()) + "." +
                     std::to_string(tmp_seq);
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  int fd = ::open(tmp.c_str(),
+                  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) return -errno;
   int r = write_all_fd(fd, payload.data(), payload.size());
   if (r == 0 && ::fsync(fd) != 0) r = -errno;
@@ -383,19 +408,35 @@ int SparseReadCache::persist_meta_file(const EntryMeta &e, uint64_t tmp_seq) {
     ::unlink(tmp.c_str());
     return r;
   }
-  if (::rename(tmp.c_str(), target.c_str()) != 0) {
-    int err = -errno;
-    ::unlink(tmp.c_str());
-    return err;
-  }
-  fsync_dir(dir_);
+
+  // Serialize the atomic rename under mu_ against tombstone_entry_files_locked
+  // so a slow persist_meta_file can never resurrect a .meta file for an entry
+  // that was evicted or invalidated mid-flush.
+  bool renamed = false;
+  int rename_err = 0;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    if (entries_.find(e.key) != entries_.end()) {
-      auto &pg = persisted_gen_[e.key];
-      if (e.meta_gen > pg) pg = e.meta_gen;
+    auto it = entries_.find(e.key);
+    auto pgit = persisted_gen_.find(e.key);
+    if (it != entries_.end() && it->second.instance_id == e.instance_id &&
+        (pgit == persisted_gen_.end() || pgit->second < e.meta_gen)) {
+      if (::rename(tmp.c_str(), target.c_str()) == 0) {
+        renamed = true;
+        persisted_gen_[e.key] = e.meta_gen;
+        if (need_data_sync) {
+          auto &ds = data_synced_gen_[e.key];
+          if (e.meta_gen > ds) ds = e.meta_gen;
+        }
+      } else {
+        rename_err = -errno;
+      }
     }
   }
+  if (!renamed) {
+    ::unlink(tmp.c_str());
+    return rename_err;
+  }
+  fsync_dir(dir_);
   return 0;
 }
 
@@ -459,9 +500,11 @@ void SparseReadCache::erase_pooled_fd_locked(const std::string &key) {
 }
 
 bool SparseReadCache::evict_one_lru_victim(const std::string &exclude_key) {
-  std::string victim;
+  std::vector<std::string> tombstones;
+  bool evicted = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
+    std::string victim;
     for (auto rit = entry_lru_.rbegin(); rit != entry_lru_.rend(); ++rit) {
       if (*rit == exclude_key) continue;
       if (pinned_.count(*rit) != 0) continue;
@@ -469,8 +512,11 @@ bool SparseReadCache::evict_one_lru_victim(const std::string &exclude_key) {
       break;
     }
     if (victim.empty()) return false;
+    evicted = true;
     auto it = entries_.find(victim);
+    std::string full_link;
     if (it != entries_.end()) {
+      full_link = std::move(it->second.full_link_path);
       if (total_present_bytes_ >= it->second.present_bytes) {
         total_present_bytes_ -= it->second.present_bytes;
       } else {
@@ -486,12 +532,42 @@ bool SparseReadCache::evict_one_lru_victim(const std::string &exclude_key) {
       erase_entry_lru_locked(it->second);
       entries_.erase(it);
       persisted_gen_.erase(victim);
+      data_synced_gen_.erase(victim);
       dirty_meta_keys_.erase(victim);
       erase_pooled_fd_locked(victim);
     }
+    tombstone_entry_files_locked(victim, full_link, &tombstones);
   }
-  remove_entry_files(victim);
-  return true;
+  unlink_tombstones(tombstones);
+  return evicted;
+}
+
+void SparseReadCache::tombstone_entry_files_locked(
+    const std::string &key, const std::string &full_link_path,
+    std::vector<std::string> *tombstones) {
+  std::string tag = ".evict." + std::to_string(::getpid()) + "." +
+                    std::to_string(++seq_);
+  auto rename_one = [&](const std::string &src) {
+    if (src.empty()) return;
+    std::string dst = src + tag;
+    if (::rename(src.c_str(), dst.c_str()) == 0) {
+      if (tombstones) tombstones->push_back(std::move(dst));
+    } else if (errno != ENOENT) {
+      ::unlink(src.c_str());
+    }
+  };
+  if (!key.empty()) {
+    rename_one(meta_path(key));
+    rename_one(sparse_path(key));
+  }
+  rename_one(full_link_path);
+}
+
+void SparseReadCache::unlink_tombstones(
+    const std::vector<std::string> &tombstones) {
+  for (const auto &p : tombstones) {
+    ::unlink(p.c_str());
+  }
 }
 
 void SparseReadCache::remove_entry_files(const std::string &key) {
@@ -500,7 +576,7 @@ void SparseReadCache::remove_entry_files(const std::string &key) {
 }
 
 void SparseReadCache::collect_lru_victims_locked(
-    const std::string &exclude_key, std::vector<std::string> *victims) {
+    const std::string &exclude_key, std::vector<std::string> *tombstones) {
   if (max_bytes_ == 0 || total_present_bytes_ <= max_bytes_) return;
 
   // Walk from LRU tail to MRU head in O(k evicted) time.
@@ -514,6 +590,7 @@ void SparseReadCache::collect_lru_victims_locked(
       it = entry_lru_.erase(it);
       continue;
     }
+    std::string full_link = std::move(eit->second.full_link_path);
     if (total_present_bytes_ >= eit->second.present_bytes) {
       total_present_bytes_ -= eit->second.present_bytes;
     } else {
@@ -530,9 +607,10 @@ void SparseReadCache::collect_lru_victims_locked(
     eit->second.in_lru = false;
     entries_.erase(eit);
     persisted_gen_.erase(k);
+    data_synced_gen_.erase(k);
     dirty_meta_keys_.erase(k);
     erase_pooled_fd_locked(k);
-    victims->push_back(k);
+    tombstone_entry_files_locked(k, full_link, tombstones);
   }
 }
 
@@ -585,7 +663,9 @@ int SparseReadCache::init() {
   while (struct dirent *de = ::readdir(dp)) {
     std::string name(de->d_name);
     if (name == "." || name == "..") continue;
-    if (name.find(".tmp.") != std::string::npos) {
+    if (name.find(".tmp.") != std::string::npos ||
+        name.find(".evict.") != std::string::npos ||
+        ends_with(name, ".full")) {
       ::unlink((dir_ + "/" + name).c_str());
       continue;
     }
@@ -598,13 +678,14 @@ int SparseReadCache::init() {
   ::closedir(dp);
 
   std::vector<std::string> bad_keys;
-  std::vector<std::string> victims;
+  std::vector<std::string> tombstones;
   std::unordered_set<std::string> live_keys;
   {
     std::lock_guard<std::mutex> lk(mu_);
     entry_lru_.clear();
     entries_.clear();
     persisted_gen_.clear();
+    data_synced_gen_.clear();
     dirty_meta_keys_.clear();
     fd_lru_.clear();
     open_read_fds_.clear();
@@ -631,12 +712,13 @@ int SparseReadCache::init() {
         bad_keys.push_back(key);
         continue;
       }
+      meta.instance_id = ++seq_;
       total_present_bytes_ += meta.present_bytes;
       if (!meta.item_id.empty()) {
         item_to_keys_[meta.item_id].insert(key);
       }
-      live_keys.insert(key);
       loaded_order.emplace_back(meta.last_access_sec, key);
+      data_synced_gen_[key] = meta.meta_gen;
       entries_[key] = std::move(meta);
     }
     std::sort(loaded_order.begin(), loaded_order.end(),
@@ -652,14 +734,14 @@ int SparseReadCache::init() {
         eit->second.in_lru = true;
       }
     }
-    collect_lru_victims_locked("", &victims);
+    collect_lru_victims_locked("", &tombstones);
+    for (const auto &[k, e] : entries_) {
+      live_keys.insert(k);
+    }
   }
 
   for (const auto &k : bad_keys) remove_entry_files(k);
-  for (const auto &k : victims) {
-    live_keys.erase(k);
-    remove_entry_files(k);
-  }
+  unlink_tombstones(tombstones);
   for (const auto &sf : sparse_files) {
     std::string key = sf.substr(0, sf.size() - 7);
     if (live_keys.count(key) == 0) {
@@ -828,18 +910,58 @@ bool SparseReadCache::get_fully_cached_file_path(const std::string &key,
   if (file_size == 0 || base_dir.empty() || base_dir[0] != '/') return false;
 
   std::shared_ptr<FdHandle> fh;
+  uint64_t inst_id = 0;
+  std::string existing_link;
   {
     std::lock_guard<std::mutex> lk(mu_);
     fh = borrow_read_fd_locked(key, file_size, 0, file_size);
+    if (fh) {
+      auto it = entries_.find(key);
+      if (it == entries_.end()) return false;
+      inst_id = it->second.instance_id;
+      existing_link = it->second.full_link_path;
+    }
   }
-  if (!fh || fh->fd < 0) return false;
+  if (!fh || fh->fd < 0 || inst_id == 0) return false;
 
   struct stat st {};
   if (::fstat(fh->fd, &st) != 0 ||
       static_cast<uint64_t>(st.st_size) != file_size) {
     return false;
   }
-  *path_out = base_dir + "/" + key + ".sparse";
+
+  std::string link_path = existing_link;
+  if (link_path.empty()) {
+    link_path = base_dir + "/" + key + "." + std::to_string(inst_id) + ".full";
+    std::string spath = sparse_path(key);
+    if (::link(spath.c_str(), link_path.c_str()) != 0) {
+      if (errno != EEXIST) return false;
+      struct stat lst {};
+      if (::lstat(link_path.c_str(), &lst) != 0 || lst.st_dev != st.st_dev ||
+          lst.st_ino != st.st_ino) {
+        return false;
+      }
+    }
+    bool kept = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = entries_.find(key);
+      if (it != entries_.end() && it->second.instance_id == inst_id) {
+        if (it->second.full_link_path.empty()) {
+          it->second.full_link_path = link_path;
+        } else {
+          link_path = it->second.full_link_path;
+        }
+        kept = true;
+      }
+    }
+    if (!kept) {
+      ::unlink(link_path.c_str());
+      return false;
+    }
+  }
+
+  *path_out = std::move(link_path);
   if (count_hit) {
     hits_.fetch_add(1, std::memory_order_relaxed);
     DECLARE_METRIC_VALUE(cd_read_cache_hit, Metric::kInternalMetrics, 0, 0, 1);
@@ -1003,7 +1125,8 @@ int SparseReadCache::begin_direct_write(const std::string &key,
   }
 
   std::string spath = sparse_path(key);
-  int fd = ::open(spath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  int fd = ::open(spath.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+                  0600);
   if (fd < 0) {
     int err = -errno;
     unpin();
@@ -1072,9 +1195,8 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
   EntryMeta meta_snapshot;
   uint64_t tmp_seq = 0;
   bool should_flush = false;
-  std::vector<std::string> victims;
+  std::vector<std::string> tombstones;
   bool cancelled = false;
-  bool should_unlink_cancelled = false;
   const uint64_t now_us = rc_steady_now_us();
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -1084,12 +1206,17 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
     }
     unpin_locked(h->key, h->item_id);
     if (cancelled) {
-      should_unlink_cancelled =
-          (entries_.count(h->key) == 0 && pinned_.count(h->key) == 0);
+      if (entries_.count(h->key) == 0 && pinned_.count(h->key) == 0) {
+        tombstone_entry_files_locked(h->key, "", &tombstones);
+      }
     } else {
       auto &e = entries_[h->key];
       if (e.key.empty() || e.file_size != h->file_size ||
           e.block_size != block_size_) {
+        if (!e.full_link_path.empty()) {
+          tombstone_entry_files_locked("", e.full_link_path, &tombstones);
+          e.full_link_path.clear();
+        }
         if (total_present_bytes_ >= e.present_bytes) {
           total_present_bytes_ -= e.present_bytes;
         } else {
@@ -1100,7 +1227,9 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
         e.file_size = h->file_size;
         e.block_size = block_size_;
         e.present_bytes = 0;
+        e.instance_id = ++seq_;
         e.last_meta_flush_us = 0;
+        data_synced_gen_.erase(h->key);
         e.bitmap.assign(
             static_cast<size_t>(
                 (num_blocks_for(h->file_size, block_size_) + 7) / 8),
@@ -1119,6 +1248,9 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
       e.present_bytes = compute_present_bytes(e);
       e.last_access_sec = static_cast<uint64_t>(std::time(nullptr));
       e.meta_gen++;
+      if (fsync_writes_) {
+        data_synced_gen_[h->key] = e.meta_gen;
+      }
       touch_entry_lru_locked(e);
       total_present_bytes_ = total_present_bytes_ - old_present + e.present_bytes;
       if (old_present == 0 ||
@@ -1131,24 +1263,21 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
       } else {
         dirty_meta_keys_.insert(h->key);
       }
-      collect_lru_victims_locked(h->key, &victims);
+      collect_lru_victims_locked(h->key, &tombstones);
     }
   }
 
-  std::string key = std::move(h->key);
   h->key.clear();
   h->item_id.clear();
   if (cancelled) {
-    if (should_unlink_cancelled) remove_entry_files(key);
+    unlink_tombstones(tombstones);
     return 0;
   }
   int mr = 0;
   if (should_flush) {
     mr = persist_meta_file(meta_snapshot, tmp_seq);
   }
-  for (const auto &vk : victims) {
-    remove_entry_files(vk);
-  }
+  unlink_tombstones(tombstones);
   return mr;
 }
 
@@ -1213,7 +1342,8 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
   }
 
   std::string spath = sparse_path(key);
-  int fd = ::open(spath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  int fd = ::open(spath.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+                  0600);
   if (fd < 0) {
     int err = -errno;
     unpin();
@@ -1250,9 +1380,8 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
 
   EntryMeta meta_snapshot;
   uint64_t tmp_seq = 0;
-  std::vector<std::string> victims;
+  std::vector<std::string> tombstones;
   bool cancelled = false;
-  bool should_unlink_cancelled = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (clear_gen_ != start_clear_gen ||
@@ -1261,12 +1390,17 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
     }
     unpin_locked(key, item_id);
     if (cancelled) {
-      should_unlink_cancelled =
-          (entries_.count(key) == 0 && pinned_.count(key) == 0);
+      if (entries_.count(key) == 0 && pinned_.count(key) == 0) {
+        tombstone_entry_files_locked(key, "", &tombstones);
+      }
     } else {
       auto &e = entries_[key];
       if (e.key.empty() || e.file_size != file_size ||
           e.block_size != block_size_) {
+        if (!e.full_link_path.empty()) {
+          tombstone_entry_files_locked("", e.full_link_path, &tombstones);
+          e.full_link_path.clear();
+        }
         if (total_present_bytes_ >= e.present_bytes) {
           total_present_bytes_ -= e.present_bytes;
         } else {
@@ -1277,6 +1411,8 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
         e.file_size = file_size;
         e.block_size = block_size_;
         e.present_bytes = 0;
+        e.instance_id = ++seq_;
+        data_synced_gen_.erase(key);
         e.bitmap.assign(
             static_cast<size_t>((num_blocks_for(file_size, block_size_) + 7) /
                                 8),
@@ -1295,28 +1431,29 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
       e.present_bytes = compute_present_bytes(e);
       e.last_access_sec = static_cast<uint64_t>(std::time(nullptr));
       e.meta_gen++;
+      if (fsync_writes_) {
+        data_synced_gen_[key] = e.meta_gen;
+      }
       touch_entry_lru_locked(e);
       total_present_bytes_ = total_present_bytes_ - old_present + e.present_bytes;
       meta_snapshot = e;
       tmp_seq = ++seq_;
-      collect_lru_victims_locked(key, &victims);
+      collect_lru_victims_locked(key, &tombstones);
     }
   }
 
   if (cancelled) {
-    if (should_unlink_cancelled) remove_entry_files(key);
+    unlink_tombstones(tombstones);
     return 0;
   }
   int mr = persist_meta_file(meta_snapshot, tmp_seq);
-  for (const auto &vk : victims) {
-    remove_entry_files(vk);
-  }
+  unlink_tombstones(tombstones);
   return mr;
 }
 
 void SparseReadCache::invalidate_item(const std::string &item_id) {
   if (item_id.empty()) return;
-  std::vector<std::string> keys_to_remove;
+  std::vector<std::string> tombstones;
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (pinned_items_.count(item_id) != 0) {
@@ -1325,8 +1462,10 @@ void SparseReadCache::invalidate_item(const std::string &item_id) {
     auto iit = item_to_keys_.find(item_id);
     if (iit == item_to_keys_.end()) return;
     for (const auto &k : iit->second) {
+      std::string full_link;
       auto eit = entries_.find(k);
       if (eit != entries_.end()) {
+        full_link = std::move(eit->second.full_link_path);
         if (total_present_bytes_ >= eit->second.present_bytes) {
           total_present_bytes_ -= eit->second.present_bytes;
         } else {
@@ -1335,31 +1474,32 @@ void SparseReadCache::invalidate_item(const std::string &item_id) {
         erase_entry_lru_locked(eit->second);
         entries_.erase(eit);
         persisted_gen_.erase(k);
+        data_synced_gen_.erase(k);
         dirty_meta_keys_.erase(k);
         erase_pooled_fd_locked(k);
       }
-      keys_to_remove.push_back(k);
+      tombstone_entry_files_locked(k, full_link, &tombstones);
     }
     item_to_keys_.erase(iit);
   }
-  for (const auto &k : keys_to_remove) {
-    remove_entry_files(k);
-  }
+  unlink_tombstones(tombstones);
 }
 
 size_t SparseReadCache::evict_expired(uint64_t max_age_sec, uint64_t now_sec) {
   if (max_age_sec == 0) return 0;
   uint64_t now =
       now_sec > 0 ? now_sec : static_cast<uint64_t>(std::time(nullptr));
-  std::vector<std::string> victims;
+  std::vector<std::string> tombstones;
+  size_t evicted_count = 0;
   {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto it = entries_.begin(); it != entries_.end();) {
-      const std::string &k = it->first;
+      const std::string k = it->first;
       const EntryMeta &e = it->second;
       if (pinned_.count(k) == 0 && e.last_access_sec > 0 &&
           now >= e.last_access_sec &&
           (now - e.last_access_sec) >= max_age_sec) {
+        std::string full_link = std::move(it->second.full_link_path);
         if (total_present_bytes_ >= e.present_bytes) {
           total_present_bytes_ -= e.present_bytes;
         } else {
@@ -1372,25 +1512,25 @@ size_t SparseReadCache::evict_expired(uint64_t max_age_sec, uint64_t now_sec) {
             if (iit->second.empty()) item_to_keys_.erase(iit);
           }
         }
-        victims.push_back(k);
         persisted_gen_.erase(k);
+        data_synced_gen_.erase(k);
         dirty_meta_keys_.erase(k);
         erase_pooled_fd_locked(k);
         erase_entry_lru_locked(it->second);
         it = entries_.erase(it);
+        tombstone_entry_files_locked(k, full_link, &tombstones);
+        evicted_count++;
       } else {
         ++it;
       }
     }
   }
-  for (const auto &k : victims) {
-    remove_entry_files(k);
-  }
-  if (!victims.empty()) {
+  unlink_tombstones(tombstones);
+  if (evicted_count > 0) {
     DECLARE_METRIC_VALUE(cd_read_cache_ttl_evict, Metric::kInternalMetrics, 0,
-                         0, victims.size());
+                         0, evicted_count);
   }
-  return victims.size();
+  return evicted_count;
 }
 
 bool SparseReadCache::try_begin_prefetch(const std::string &key,
@@ -1457,13 +1597,12 @@ void SparseReadCache::end_prefetch(const std::string &key, uint64_t block_idx) {
 }
 
 void SparseReadCache::clear() {
-  std::vector<std::string> keys;
+  std::vector<std::string> tombstones;
   {
     std::lock_guard<std::mutex> lk(mu_);
     clear_gen_++;
-    keys.reserve(entries_.size());
     for (const auto &[k, e] : entries_) {
-      keys.push_back(k);
+      tombstone_entry_files_locked(k, e.full_link_path, &tombstones);
     }
     for (const auto &[iid, cnt] : pinned_items_) {
       if (cnt > 0) invalidate_gen_[iid]++;
@@ -1471,15 +1610,14 @@ void SparseReadCache::clear() {
     entry_lru_.clear();
     entries_.clear();
     persisted_gen_.clear();
+    data_synced_gen_.clear();
     dirty_meta_keys_.clear();
     fd_lru_.clear();
     open_read_fds_.clear();
     item_to_keys_.clear();
     total_present_bytes_ = 0;
   }
-  for (const auto &k : keys) {
-    remove_entry_files(k);
-  }
+  unlink_tombstones(tombstones);
 }
 
 uint64_t SparseReadCache::total_present_bytes() {

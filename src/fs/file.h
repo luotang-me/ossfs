@@ -80,6 +80,10 @@ class OssFileHandle : public IFileHandleFuseLL {
     return writer_ ? writer_->get_is_immutable() : true;
   }
 
+  IWriter *raw_writer() const {
+    return writer_.get();
+  }
+
   // The following functions need inode's rlock.
   ssize_t pread_from_local(void *buf, size_t count, off_t offset) {
     return writer_ ? writer_->pread_from_local(buf, count, offset) : 0;

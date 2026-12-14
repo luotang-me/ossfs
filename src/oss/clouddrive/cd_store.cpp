@@ -4437,6 +4437,7 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
         state.committed_offset = jentry.committed_offset;
         state.uploaded_parts = jentry.uploaded_parts;
         state.upload_base = jentry.upload_base;
+        state.crypt_header = jentry.crypt_header;
         state.cancel_token = std::make_shared<CancelToken>();
         shared_->journal->register_cancel_token(jentry.entry_id,
                                                 state.cancel_token);
@@ -4524,6 +4525,7 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
       state.committed_offset = jentry.committed_offset;
       state.uploaded_parts = jentry.uploaded_parts;
       state.upload_base = jentry.upload_base;
+      state.crypt_header = jentry.crypt_header;
       state.cancel_token = std::make_shared<CancelToken>();
       shared_->journal->register_cancel_token(jentry.entry_id,
                                               state.cancel_token);
@@ -4616,6 +4618,7 @@ void CloudDriveStore::process_claimed_journal_entry(
   state.committed_offset = entry.committed_offset;
   state.uploaded_parts = entry.uploaded_parts;
   state.upload_base = entry.upload_base;
+  state.crypt_header = entry.crypt_header;
   state.cancel_token = std::make_shared<CancelToken>();
   shared_->journal->register_cancel_token(entry.entry_id, state.cancel_token);
   state.on_checkpoint = [this, id = entry.entry_id](

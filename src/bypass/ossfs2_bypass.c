@@ -31,7 +31,8 @@
  *      for the hidden coherent xattr "user.clouddrive.local_cache_path".
  *   3. When ossfs2 confirms the file is clean (not dirty/uploading/journaled)
  *      and 100% populated in its content-addressed SparseReadCache, it returns
- *      the canonical absolute path of the immutable local .sparse backing file.
+ *      the canonical absolute path of the immutable per-instance local .full
+ *      hard link.
  *   4. libossfs2_bypass.so opens that local backing file directly and returns
  *      the native kernel fd (or FILE* for fopen/fopen64). All subsequent
  *      read()/pread()/preadv()/lseek()/fstat()/mmap()/sendfile()/splice()/dup()
@@ -41,11 +42,13 @@
  *      errno and transparently falls back to the real FUSE open().
  *
  * Environment variables:
- *   OSSFS2_BYPASS_MOUNT    Colon-separated mountpoint prefixes to accelerate.
- *   OSSFS2_BYPASS_DISABLE  Set to "1" to disable bypass without unsetting
- *                          LD_PRELOAD.
- *   OSSFS2_BYPASS_LOG      Set to "1" to print hit/miss/fallback counters to
- *                          stderr on process exit.
+ *   OSSFS2_BYPASS_MOUNT      Colon-separated mountpoint prefixes to accelerate.
+ *   OSSFS2_BYPASS_CACHE_DIR  Optional allowlisted canonical cache directory
+ *                            prefix (rejects xattr paths outside this dir).
+ *   OSSFS2_BYPASS_DISABLE    Set to "1" to disable bypass without unsetting
+ *                            LD_PRELOAD.
+ *   OSSFS2_BYPASS_LOG        Set to "1" to print hit/miss/fallback counters to
+ *                            stderr on process exit.
  */
 
 #undef _FORTIFY_SOURCE
@@ -65,8 +68,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+
+#ifndef FUSE_SUPER_MAGIC
+#define FUSE_SUPER_MAGIC 0x65735546
+#endif
 
 #define OSSFS2_BYPASS_XATTR "user.clouddrive.local_cache_path"
 #define OSSFS2_MAX_MOUNTS 32
@@ -94,6 +103,8 @@ static real_fopen_fn g_real_fopen64 = NULL;
 static char g_mounts[OSSFS2_MAX_MOUNTS][PATH_MAX];
 static size_t g_mount_lens[OSSFS2_MAX_MOUNTS];
 static size_t g_mount_count = 0;
+static char g_cache_dir[PATH_MAX];
+static size_t g_cache_dir_len = 0;
 static bool g_disabled = false;
 static bool g_log_enabled = false;
 
@@ -144,6 +155,8 @@ static bool normalize_abs_path(const char *in, char *out, size_t out_sz) {
 
 static void parse_config_locked(void) {
   g_mount_count = 0;
+  g_cache_dir[0] = '\0';
+  g_cache_dir_len = 0;
   g_disabled = false;
   g_log_enabled = false;
 
@@ -155,6 +168,18 @@ static void parse_config_locked(void) {
   const char *log_env = getenv("OSSFS2_BYPASS_LOG");
   if (log_env && log_env[0] == '1' && log_env[1] == '\0') {
     g_log_enabled = true;
+  }
+
+  const char *cdir = getenv("OSSFS2_BYPASS_CACHE_DIR");
+  if (cdir && cdir[0] == '/') {
+    char norm[PATH_MAX];
+    if (normalize_abs_path(cdir, norm, sizeof(norm))) {
+      size_t nlen = strlen(norm);
+      if (nlen >= 2) {
+        memcpy(g_cache_dir, norm, nlen + 1);
+        g_cache_dir_len = nlen;
+      }
+    }
   }
 
   const char *mounts = getenv("OSSFS2_BYPASS_MOUNT");
@@ -272,10 +297,34 @@ static bool resolve_path_for_bypass(int dirfd, const char *pathname,
   return normalize_abs_path(combined, out, out_sz);
 }
 
-/* Attempts to resolve the local .sparse cache path for (dirfd, pathname).
- * Returns true if cache_path_out holds a valid absolute local cache path. */
+static bool is_safe_cache_path(const char *path) {
+  if (!path || path[0] != '/') return false;
+  size_t len = strlen(path);
+  /* Require immutable per-instance hard link published by SparseReadCache. */
+  const char *suffix = ".full";
+  size_t slen = 5;
+  if (len <= slen + 1 || strcmp(path + len - slen, suffix) != 0) {
+    return false;
+  }
+  /* Reject any unnormalized parent traversal segments. */
+  if (strstr(path, "/../") != NULL) return false;
+  if (len >= 3 && strcmp(path + len - 3, "/..") == 0) return false;
+  if (g_cache_dir_len > 0) {
+    if (len <= g_cache_dir_len + 1 ||
+        strncmp(path, g_cache_dir, g_cache_dir_len) != 0 ||
+        path[g_cache_dir_len] != '/') {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* Attempts to resolve the immutable local .full cache path for
+ * (dirfd, pathname), verifying that resolved lives on a real FUSE mount and
+ * recording its expected file size for post-open validation. */
 static bool probe_local_cache_path(int dirfd, const char *pathname,
-                                   char *cache_path_out, size_t out_sz) {
+                                   char *cache_path_out, size_t out_sz,
+                                   off_t *expected_size_out) {
   if (g_disabled || g_mount_count == 0) return false;
 
   char resolved[PATH_MAX];
@@ -284,6 +333,20 @@ static bool probe_local_cache_path(int dirfd, const char *pathname,
   }
   if (!matches_mount_prefix(resolved)) return false;
 
+  /* Prevent confused-deputy xattr spoofing if the mountpoint is unmounted or
+   * replaced by a non-FUSE directory where an attacker can set user.* xattrs. */
+  struct statfs sfs;
+  if (statfs(resolved, &sfs) != 0 ||
+      (unsigned long)sfs.f_type != (unsigned long)FUSE_SUPER_MAGIC) {
+    atomic_fetch_add_explicit(&g_misses, 1, memory_order_relaxed);
+    return false;
+  }
+  struct stat rst;
+  if (stat(resolved, &rst) != 0 || !S_ISREG(rst.st_mode) || rst.st_size <= 0) {
+    atomic_fetch_add_explicit(&g_misses, 1, memory_order_relaxed);
+    return false;
+  }
+
   ssize_t xlen =
       getxattr(resolved, OSSFS2_BYPASS_XATTR, cache_path_out, out_sz - 1);
   if (xlen <= 0 || (size_t)xlen >= out_sz) {
@@ -291,10 +354,11 @@ static bool probe_local_cache_path(int dirfd, const char *pathname,
     return false;
   }
   cache_path_out[xlen] = '\0';
-  if (cache_path_out[0] != '/') {
+  if (!is_safe_cache_path(cache_path_out)) {
     atomic_fetch_add_explicit(&g_misses, 1, memory_order_relaxed);
     return false;
   }
+  if (expected_size_out) *expected_size_out = rst.st_size;
   return true;
 }
 
@@ -305,14 +369,21 @@ static int try_bypass_open(int dirfd, const char *pathname, int flags,
   int saved_errno = errno;
   tl_in_bypass = 1;
   char cache_path[PATH_MAX];
+  off_t expected_size = 0;
   int fd = -2;
-  if (probe_local_cache_path(dirfd, pathname, cache_path, sizeof(cache_path))) {
-    fd = open_impl(cache_path, flags);
+  if (probe_local_cache_path(dirfd, pathname, cache_path, sizeof(cache_path),
+                             &expected_size)) {
+    fd = open_impl(cache_path, flags | O_NOFOLLOW);
     if (fd >= 0) {
-      atomic_fetch_add_explicit(&g_hits, 1, memory_order_relaxed);
-      tl_in_bypass = 0;
-      errno = saved_errno;
-      return fd;
+      struct stat cst;
+      if (fstat(fd, &cst) == 0 && S_ISREG(cst.st_mode) &&
+          cst.st_uid == geteuid() && cst.st_size == expected_size) {
+        atomic_fetch_add_explicit(&g_hits, 1, memory_order_relaxed);
+        tl_in_bypass = 0;
+        errno = saved_errno;
+        return fd;
+      }
+      close(fd);
     }
     atomic_fetch_add_explicit(&g_fallbacks, 1, memory_order_relaxed);
     fd = -2;
@@ -450,26 +521,32 @@ int __openat64_2(int dirfd, const char *pathname, int flags) {
                            : g_real_openat64(dirfd, pathname, flags);
 }
 
+static FILE *try_bypass_fopen(const char *pathname, const char *mode,
+                              real_open_fn open_impl) {
+  int flags = O_RDONLY;
+  if (mode && strchr(mode, 'e') != NULL) {
+    flags |= O_CLOEXEC;
+  }
+  int fd = try_bypass_open(AT_FDCWD, pathname, flags, open_impl);
+  if (fd < 0) return NULL;
+  int saved_errno = errno;
+  FILE *fp = fdopen(fd, mode);
+  if (!fp) {
+    close(fd);
+    atomic_fetch_add_explicit(&g_fallbacks, 1, memory_order_relaxed);
+    errno = saved_errno;
+    return NULL;
+  }
+  errno = saved_errno;
+  return fp;
+}
+
 __attribute__((visibility("default")))
 FILE *fopen(const char *pathname, const char *mode) {
   ensure_init();
-  if (!tl_in_bypass && is_fopen_mode_readonly(mode) && g_real_fopen) {
-    int saved_errno = errno;
-    tl_in_bypass = 1;
-    char cache_path[PATH_MAX];
-    if (probe_local_cache_path(AT_FDCWD, pathname, cache_path,
-                               sizeof(cache_path))) {
-      FILE *fp = g_real_fopen(cache_path, mode);
-      if (fp) {
-        atomic_fetch_add_explicit(&g_hits, 1, memory_order_relaxed);
-        tl_in_bypass = 0;
-        errno = saved_errno;
-        return fp;
-      }
-      atomic_fetch_add_explicit(&g_fallbacks, 1, memory_order_relaxed);
-    }
-    tl_in_bypass = 0;
-    errno = saved_errno;
+  if (!tl_in_bypass && is_fopen_mode_readonly(mode) && g_real_open) {
+    FILE *fp = try_bypass_fopen(pathname, mode, g_real_open);
+    if (fp) return fp;
   }
   return g_real_fopen(pathname, mode);
 }
@@ -477,23 +554,9 @@ FILE *fopen(const char *pathname, const char *mode) {
 __attribute__((visibility("default")))
 FILE *fopen64(const char *pathname, const char *mode) {
   ensure_init();
-  if (!tl_in_bypass && is_fopen_mode_readonly(mode) && g_real_fopen64) {
-    int saved_errno = errno;
-    tl_in_bypass = 1;
-    char cache_path[PATH_MAX];
-    if (probe_local_cache_path(AT_FDCWD, pathname, cache_path,
-                               sizeof(cache_path))) {
-      FILE *fp = g_real_fopen64(cache_path, mode);
-      if (fp) {
-        atomic_fetch_add_explicit(&g_hits, 1, memory_order_relaxed);
-        tl_in_bypass = 0;
-        errno = saved_errno;
-        return fp;
-      }
-      atomic_fetch_add_explicit(&g_fallbacks, 1, memory_order_relaxed);
-    }
-    tl_in_bypass = 0;
-    errno = saved_errno;
+  if (!tl_in_bypass && is_fopen_mode_readonly(mode) && g_real_open64) {
+    FILE *fp = try_bypass_fopen(pathname, mode, g_real_open64);
+    if (fp) return fp;
   }
   return g_real_fopen64(pathname, mode);
 }

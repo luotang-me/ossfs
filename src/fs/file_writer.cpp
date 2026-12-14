@@ -2119,7 +2119,16 @@ void OssRandomWriter::publish_refill_clean_chunk_growth() {
 void OssRandomWriter::close() {
   if (!inode_->rw_ctx) return;
 
-  inode_->rw_ctx->write_passthrough_active = false;
+  // Only the owning write-passthrough writer (or the final handle closing the
+  // context) may clear write_passthrough_active; transient internal writers
+  // (periodic_sync, random_write_truncate, rename dirty-flush) must leave it
+  // intact so subsequent kernel passthrough writes are still reconciled by
+  // fstat(staging_fd) on final flush.
+  if (inode_->rw_ctx->write_passthrough_owner == this ||
+      inode_->rw_ctx->ref_count <= 1) {
+    inode_->rw_ctx->write_passthrough_active = false;
+    inode_->rw_ctx->write_passthrough_owner = nullptr;
+  }
   --inode_->rw_ctx->ref_count;
   if (inode_->rw_ctx->ref_count == 0) {
     // Release staging disk usage before ctx destruction closes the fd. The

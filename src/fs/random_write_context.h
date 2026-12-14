@@ -105,7 +105,12 @@ struct RandomWriteContext {
   // Linux 6.9+ write-path FUSE_PASSTHROUGH state: when active, kernel writes
   // land directly in staging_fd without FUSE_WRITE callbacks; getattr/setattr/
   // flush reconcile live size & mtime via fstat(staging_fd).
+  // write_passthrough_owner points to the specific IWriter instance that owns
+  // the attached passthrough handle so transient internal writers (periodic
+  // sync, ftruncate, rename dirty-flush) never prematurely clear the flag on
+  // close().
   bool write_passthrough_active = false;
+  void *write_passthrough_owner = nullptr;
   uint64_t passthrough_synced_size = 0;
   struct timespec passthrough_synced_mtime = {};
 

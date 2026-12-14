@@ -153,24 +153,72 @@ bool aes256_ctr_apply(const uint8_t key[32], const uint8_t base_iv[16],
 }
 
 // Retry-safe zero-copy streaming encrypting UploadSource wrapper.
+bool encode_crypt_header_hex(const uint8_t hdr[CloudDriveCrypt::kHeaderSize],
+                             std::string *hex_out) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  hex_out->resize(CloudDriveCrypt::kHeaderSize * 2);
+  for (size_t i = 0; i < CloudDriveCrypt::kHeaderSize; i++) {
+    (*hex_out)[i * 2] = kHex[(hdr[i] >> 4) & 0x0F];
+    (*hex_out)[i * 2 + 1] = kHex[hdr[i] & 0x0F];
+  }
+  return true;
+}
+
+bool decode_crypt_header_hex(std::string_view hex,
+                             uint8_t hdr_out[CloudDriveCrypt::kHeaderSize],
+                             uint8_t iv_out[CloudDriveCrypt::kIvSize]) {
+  if (hex.size() != CloudDriveCrypt::kHeaderSize * 2) return false;
+  auto hex_val = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  for (size_t i = 0; i < CloudDriveCrypt::kHeaderSize; i++) {
+    int hi = hex_val(hex[i * 2]);
+    int lo = hex_val(hex[i * 2 + 1]);
+    if (hi < 0 || lo < 0) return false;
+    hdr_out[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return CloudDriveCrypt::parse_header(hdr_out, iv_out);
+}
+
 class EncryptingUploadSource : public UploadSource {
  public:
   EncryptingUploadSource(UploadSource *inner,
-                         std::shared_ptr<CloudDriveCrypt> crypt)
+                         std::shared_ptr<CloudDriveCrypt> crypt,
+                         std::string_view resume_header_hex = {})
       : inner_(inner),
         crypt_(std::move(crypt)),
         plain_size_(inner ? inner->size() : 0) {
-    if (plain_size_ > 0 && crypt_ && crypt_->generate_header(header_)) {
-      std::memcpy(iv_, header_ + CloudDriveCrypt::kMagicSize,
-                  CloudDriveCrypt::kIvSize);
+    if (plain_size_ == 0) {
       ok_ = true;
-    } else if (plain_size_ == 0) {
-      ok_ = true;
+    } else if (crypt_) {
+      if (!resume_header_hex.empty() &&
+          decode_crypt_header_hex(resume_header_hex, header_, iv_)) {
+        reused_header_ = true;
+        ok_ = true;
+      } else if (crypt_->generate_header(header_)) {
+        std::memcpy(iv_, header_ + CloudDriveCrypt::kMagicSize,
+                    CloudDriveCrypt::kIvSize);
+        ok_ = true;
+      }
     }
   }
 
   bool ok() const {
     return ok_;
+  }
+
+  bool reused_header() const {
+    return reused_header_;
+  }
+
+  std::string header_hex() const {
+    if (!ok_ || plain_size_ == 0) return {};
+    std::string out;
+    encode_crypt_header_hex(header_, &out);
+    return out;
   }
 
   uint64_t size() const override {
@@ -214,6 +262,7 @@ class EncryptingUploadSource : public UploadSource {
   uint64_t plain_size_ = 0;
   uint8_t header_[CloudDriveCrypt::kHeaderSize] = {};
   uint8_t iv_[CloudDriveCrypt::kIvSize] = {};
+  bool reused_header_ = false;
   bool ok_ = false;
 };
 
@@ -545,13 +594,34 @@ class CryptCloudDriveApi : public ICloudDriveApi {
     return r;
   }
 
+  static void prepare_crypt_resume_state(UploadSessionState *state,
+                                         const EncryptingUploadSource &enc_src,
+                                         uint64_t plain_size) {
+    if (!state || plain_size == 0) return;
+    const bool has_resume = !state->session_url.empty() ||
+                            state->committed_offset > 0 ||
+                            !state->uploaded_parts.empty();
+    if (has_resume && !enc_src.reused_header()) {
+      // Never splice a fresh CTR IV onto a remote session that already holds
+      // bytes encrypted under a previous unknown IV: reset session progress so
+      // the provider restarts cleanly from offset 0.
+      state->session_url.clear();
+      state->committed_offset = 0;
+      state->uploaded_parts.clear();
+      state->upload_base.clear();
+    }
+    state->crypt_header = enc_src.header_hex();
+  }
+
   int upload_new(const std::string &parent_id, std::string_view name,
                  UploadSource *src, DriveItem *out,
                  UploadSessionState *state = nullptr) override {
     std::string enc_name;
     if (!crypt_->encrypt_filename(name, &enc_name)) return -EINVAL;
-    EncryptingUploadSource enc_src(src, crypt_);
+    EncryptingUploadSource enc_src(
+        src, crypt_, state ? std::string_view(state->crypt_header) : std::string_view{});
     if (!enc_src.ok()) return -EIO;
+    prepare_crypt_resume_state(state, enc_src, src ? src->size() : 0);
     int r = inner_->upload_new(parent_id, enc_name, &enc_src, out, state);
     if (r == 0 && out != nullptr) {
       transform_item_from_remote(out);
@@ -567,8 +637,10 @@ class CryptCloudDriveApi : public ICloudDriveApi {
   int upload_replace(const DriveItem &item, UploadSource *src, DriveItem *out,
                      UploadSessionState *state = nullptr,
                      const std::string *expected_version = nullptr) override {
-    EncryptingUploadSource enc_src(src, crypt_);
+    EncryptingUploadSource enc_src(
+        src, crypt_, state ? std::string_view(state->crypt_header) : std::string_view{});
     if (!enc_src.ok()) return -EIO;
+    prepare_crypt_resume_state(state, enc_src, src ? src->size() : 0);
     DriveItem rem = make_remote_item(item);
     int r = inner_->upload_replace(rem, &enc_src, out, state, expected_version);
     if (r == 0 && out != nullptr) {

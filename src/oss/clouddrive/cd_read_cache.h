@@ -110,8 +110,10 @@ class SparseReadCache {
 
   // Older-kernel userspace bypass helper (libossfs2_bypass.so): if the ENTIRE
   // file [0, file_size) is populated on disk (file_size > 0) and the backing
-  // .sparse file matches file_size, writes the canonical absolute path of the
-  // immutable content-addressed .sparse file into *path_out and returns true.
+  // .sparse file matches file_size, publishes an immutable per-instance hard
+  // link (<key>.<instance_id>.full) and writes its canonical absolute path into
+  // *path_out. Subsequent evictions unlink the hard link and new partial fills
+  // use a fresh instance_id, eliminating TOCTOU against holey sparse files.
   bool get_fully_cached_file_path(const std::string &key, uint64_t file_size,
                                   std::string *path_out,
                                   bool count_hit = false);
@@ -200,7 +202,9 @@ class SparseReadCache {
     uint64_t last_access_sec = 0;
     uint64_t present_bytes = 0;
     uint64_t meta_gen = 0;
+    uint64_t instance_id = 0;
     uint64_t last_meta_flush_us = 0;
+    std::string full_link_path;
     std::vector<uint8_t> bitmap;
     bool in_lru = false;
     std::list<std::string>::iterator lru_it;
@@ -224,9 +228,13 @@ class SparseReadCache {
                                                   uint64_t offset,
                                                   uint64_t len);
   int persist_meta_file(const EntryMeta &e, uint64_t tmp_seq);
+  void tombstone_entry_files_locked(const std::string &key,
+                                    const std::string &full_link_path,
+                                    std::vector<std::string> *tombstones);
+  static void unlink_tombstones(const std::vector<std::string> &tombstones);
   void remove_entry_files(const std::string &key);
   void collect_lru_victims_locked(const std::string &exclude_key,
-                                  std::vector<std::string> *victims);
+                                  std::vector<std::string> *tombstones);
   bool evict_one_lru_victim(const std::string &exclude_key);
   bool has_sufficient_free_space(uint64_t needed_bytes) const;
 
@@ -257,6 +265,7 @@ class SparseReadCache {
   std::list<std::string> entry_lru_;
   std::unordered_map<std::string, EntryMeta> entries_;
   std::unordered_map<std::string, uint64_t> persisted_gen_;
+  std::unordered_map<std::string, uint64_t> data_synced_gen_;
   std::unordered_set<std::string> dirty_meta_keys_;
   std::list<std::string> fd_lru_;
   std::unordered_map<std::string, PooledFd> open_read_fds_;
