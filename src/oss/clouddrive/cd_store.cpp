@@ -15,6 +15,8 @@
  */
 
 #include "cd_store.h"
+#include "cd_zerocopy_net.h"
+#include "common/numa_affinity.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -257,6 +259,7 @@ PhotonTransportOptions build_transport_options(
   topts.bulk_use_http1 = cfg.http_bulk_use_http1;
   topts.enable_ktls = cfg.enable_ktls;
   topts.enable_zero_copy = cfg.enable_zero_copy;
+  topts.enable_net_zerocopy_tx = cfg.enable_net_zerocopy_tx;
   topts.tls_session_cache = cfg.tls_session_cache;
   topts.happy_eyeballs = cfg.happy_eyeballs;
   topts.http3_early_data = cfg.http3_early_data;
@@ -266,6 +269,16 @@ PhotonTransportOptions build_transport_options(
 
 std::unique_ptr<IHttpTransport> create_http_transport(
     const CloudDriveConfig &cfg, const PhotonTransportOptions &topts) {
+  if (!cfg.http_transport.empty() && cfg.http_transport != "photon" &&
+      cfg.http_transport != "curl") {
+    if (auto custom = create_custom_http_transport(cfg.http_transport, topts)) {
+      LOG_INFO("CloudDrive using registered custom HTTP transport '`'",
+               cfg.http_transport);
+      return custom;
+    }
+    LOG_WARN("custom http_transport='`' requested but factory not registered; falling back to PhotonHttpTransport",
+             cfg.http_transport);
+  }
   if (cfg.http_transport == "curl" || cfg.enable_http2 || cfg.enable_http3) {
     auto curl_t = new_curl_http_transport(topts, cfg.enable_http2);
     if (curl_t) {
@@ -572,7 +585,10 @@ void CloudDriveShared::start_async_workers_if_needed() {
   uint64_t n = std::clamp<uint64_t>(config.async_writeback_concurrency, 1, 16);
   ObjStoreOptions worker_opts = async_worker_opts;
   for (uint64_t i = 0; i < n; i++) {
-    async_workers.emplace_back([this, worker_opts, n]() {
+    uint64_t worker_idx = i;
+    async_workers.emplace_back([this, worker_opts, n, worker_idx]() {
+      NumaAffinityScheduler::instance().pin_current_thread(
+          worker_idx, "async_writeback");
       INIT_PHOTON();
       auto store = create_worker_store(this, worker_opts);
       while (true) {
@@ -1859,6 +1875,22 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
                raw->op_latency_buckets[4].load(std::memory_order_relaxed));
           emit("ossfs2_cd_op_latency_ge5000ms_total",
                raw->op_latency_buckets[5].load(std::memory_order_relaxed));
+          const auto &zc_caps = probe_zerocopy_net_capabilities();
+          emit("ossfs2_cd_net_zerocopy_tx_supported",
+               zc_caps.msg_zerocopy_tx ? 1 : 0);
+          emit("ossfs2_cd_net_zcrx_kernel_capable",
+               zc_caps.io_uring_zcrx_kernel ? 1 : 0);
+          emit("ossfs2_cd_net_nic_hds_detected",
+               zc_caps.nic_hds_detected ? 1 : 0);
+          emit("ossfs2_cd_net_zerocopy_tx_bytes_total",
+               net_zerocopy_tx_bytes_total());
+          emit("ossfs2_cd_net_zerocopy_tx_completions_total",
+               net_zerocopy_tx_completions_total());
+          auto &numa = NumaAffinityScheduler::instance();
+          emit("ossfs2_numa_pinning_enabled", numa.enabled() ? 1 : 0);
+          emit("ossfs2_numa_nodes_total", numa.topology().nodes.size());
+          emit("ossfs2_numa_pinned_threads_total",
+               numa.pinned_threads_total());
           if (raw->journal) {
             auto st = raw->journal->stats();
             emit("ossfs2_cd_journal_pending", st.pending_count);

@@ -43,6 +43,7 @@
 #include "common/fstab.h"
 #include "common/logger.h"
 #include "common/macros.h"
+#include "common/numa_affinity.h"
 #include "common/ssl_probe.h"
 #include "common/utils.h"
 #include "fs/disk_cache_env.h"
@@ -393,6 +394,9 @@ static int adjust_fs_options_with_mem_limit(
     OssFileSystem::OssFsOptions *fs_options) {
   uint64_t total_mem_limit = parse_bytes_string(FLAGS_total_mem_limit).value();
   uint64_t memory_target = parse_bytes_string(FLAGS_memory_target).value();
+  OssFileSystem::NumaAffinityScheduler::instance().configure(
+      OssFileSystem::parse_numa_pinning_mode(FLAGS_numa_pinning));
+  (void)probe_advanced_fuse_features();
   if (total_mem_limit == 0 && memory_target > 0) {
     total_mem_limit = memory_target;
   }

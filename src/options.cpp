@@ -78,6 +78,16 @@ DEFINE_OPTION(memory_target, string, "0",
               kGeneralOptions, false, false, kModeAll);
 DEFINE_validator(memory_target, &validate_bytes_string);
 
+DEFINE_OPTION(numa_pinning, string, "auto",
+              "NUMA 1:1 thread affinity pinning mode for FUSE/network/async "
+              "workers (off, auto = enable on multi-NUMA hosts, on)",
+              kGeneralOptions, false, true, kModeAll);
+static bool validate_numa_pinning(const char *flagname,
+                                  const std::string &value) {
+  return value == "off" || value == "auto" || value == "on";
+}
+DEFINE_validator(numa_pinning, &validate_numa_pinning);
+
 DEFINE_OPTION(total_rw_mem_ratio, double, 0.6,
               "The ratio of total memory allocated for read/write operations",
               kGeneralOptions, true, true, kModeOss);

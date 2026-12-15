@@ -25,11 +25,13 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
@@ -39,6 +41,7 @@
 #include "common/filesystem.h"
 #include "common/logger.h"
 #include "common/macros.h"
+#include "common/numa_affinity.h"
 #include "fs/fs.h"
 #include "fuse_passthrough.h"
 #ifdef FUSE_CAP_OVER_IO_URING
@@ -60,6 +63,46 @@ static FuseNegotiatedCaps g_negotiated_caps;
 FuseNegotiatedCaps get_fuse_negotiated_caps() {
   std::lock_guard<std::mutex> lk(g_caps_mu);
   return g_negotiated_caps;
+}
+
+AdvancedFuseFeatures probe_advanced_fuse_features(
+    const std::string &uring_sysfs_path) {
+  AdvancedFuseFeatures f;
+  struct utsname u {};
+  if (::uname(&u) == 0) {
+    (void)std::sscanf(u.release, "%d.%d", &f.kernel_major, &f.kernel_minor);
+  }
+#ifdef FUSE_CAP_PASSTHROUGH
+  f.libfuse_passthrough_compiled = true;
+#endif
+#ifdef FUSE_CAP_OVER_IO_URING
+  f.libfuse_io_uring_compiled = true;
+#endif
+#ifdef FUSE_CAP_IO_URING_BUFPOOL
+  f.libfuse_kmbuf_compiled = true;
+#endif
+#ifdef FUSE_CAP_IOMAP
+  f.libfuse_iomap_compiled = true;
+#endif
+  int ufd = ::open(uring_sysfs_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (ufd >= 0) {
+    char c = 0;
+    if (::read(ufd, &c, 1) == 1 && (c == 'Y' || c == 'y' || c == '1')) {
+      f.kernel_fuse_uring_enabled = true;
+    }
+    ::close(ufd);
+  }
+  const bool k618_plus =
+      (f.kernel_major > 6) || (f.kernel_major == 6 && f.kernel_minor >= 18);
+  f.kernel_kmbuf_ready = k618_plus && f.kernel_fuse_uring_enabled;
+  f.kernel_iomap_ready = k618_plus;
+  LOG_INFO(
+      "FUSE advanced capability probe: kernel=`.` libfuse_pt=` libfuse_uring=` libfuse_kmbuf=` libfuse_iomap=` sysfs_uring=` kmbuf_ready=` iomap_ready=`",
+      f.kernel_major, f.kernel_minor, f.libfuse_passthrough_compiled ? 1 : 0,
+      f.libfuse_io_uring_compiled ? 1 : 0, f.libfuse_kmbuf_compiled ? 1 : 0,
+      f.libfuse_iomap_compiled ? 1 : 0, f.kernel_fuse_uring_enabled ? 1 : 0,
+      f.kernel_kmbuf_ready ? 1 : 0, f.kernel_iomap_ready ? 1 : 0);
+  return f;
 }
 
 // Smooth upgrade: live file handle tracking & legacy-fh remapping.
@@ -792,9 +835,13 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
           g_fuse_loop_threads.load(std::memory_order_relaxed);
       async_workers = static_cast<size_t>(std::clamp(loop_threads, 4, 32));
     }
+    static std::atomic<size_t> g_uring_worker_seq{0};
     g_uring_async_pool.start(
         async_workers,
         []() {
+          size_t idx = g_uring_worker_seq.fetch_add(1, std::memory_order_relaxed);
+          OssFileSystem::NumaAffinityScheduler::instance().pin_current_thread(
+              idx, "fuse_uring_async");
           photon::block_all_signal();
           photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
         },
@@ -2147,6 +2194,10 @@ struct fuse_loop_context {
 };
 
 static void *fuse_do_work(void *user_data) {
+  static std::atomic<size_t> g_fuse_worker_seq{0};
+  size_t idx = g_fuse_worker_seq.fetch_add(1, std::memory_order_relaxed);
+  OssFileSystem::NumaAffinityScheduler::instance().pin_current_thread(
+      idx, "fuse_worker");
   photon::block_all_signal();
   photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
 

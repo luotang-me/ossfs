@@ -15,6 +15,7 @@
  */
 
 #include "cd_http.h"
+#include "common/numa_affinity.h"
 
 #ifdef OSSFS_HAVE_LIBCURL
 
@@ -957,7 +958,12 @@ class CurlHttpTransport final : public IHttpTransport {
         // even when shutdown_shards() is invoked from a non-owner OS thread.
         photon::thread_create(&ShardRunner::photon_pump_entry, holder);
       } else {
-        r->pump_thread = std::thread([r]() { r->run_loop(); });
+        uint32_t shard_idx = i;
+        r->pump_thread = std::thread([r, shard_idx]() {
+          NumaAffinityScheduler::instance().pin_current_thread(
+              shard_idx, "curl_shard");
+          r->run_loop();
+        });
       }
       created.push_back(std::move(r));
     }

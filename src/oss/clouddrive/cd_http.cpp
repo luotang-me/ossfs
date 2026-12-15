@@ -15,6 +15,7 @@
  */
 
 #include "cd_http.h"
+#include "cd_zerocopy_net.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -1813,6 +1814,8 @@ HttpTransportStats PhotonHttpTransport::transport_stats() const {
       zero_copy_sendfile_bytes_.load(std::memory_order_relaxed);
   st.zero_copy_splice_bytes =
       zero_copy_splice_bytes_.load(std::memory_order_relaxed);
+  st.zero_copy_msg_tx_bytes =
+      zero_copy_msg_tx_bytes_.load(std::memory_order_relaxed);
   st.ktls_connections = ktls_connections_.load(std::memory_order_relaxed);
   return st;
 }
@@ -2108,8 +2111,23 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
         sent += static_cast<uint64_t>(rd);
       }
     } else if (!req.body.empty()) {
-      if (sock->write(req.body.data(), req.body.size()) !=
-          static_cast<ssize_t>(req.body.size())) {
+      if (opts_.enable_net_zerocopy_tx && !parsed.is_https && sock_fd >= 0 &&
+          req.body.size() >= kZeroCopyMinBytes) {
+        uint64_t zc_bytes = 0;
+        uint64_t zc_comps = 0;
+        ssize_t sent_zc = send_buffer_msg_zerocopy(
+            sock_fd, req.body.data(), req.body.size(), eff_timeout_us,
+            &zc_bytes, &zc_comps);
+        if (sent_zc != static_cast<ssize_t>(req.body.size())) {
+          *handled = true;
+          return sent_zc < 0 ? static_cast<int>(sent_zc) : -EIO;
+        }
+        if (zc_bytes > 0) {
+          zero_copy_msg_tx_bytes_.fetch_add(zc_bytes,
+                                            std::memory_order_relaxed);
+        }
+      } else if (sock->write(req.body.data(), req.body.size()) !=
+                 static_cast<ssize_t>(req.body.size())) {
         *handled = true;
         return -(errno ? errno : EIO);
       }
@@ -2582,11 +2600,14 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
     const bool can_sendfile =
         (req.body_source != nullptr && req.body_source->raw_fd() >= 0 &&
          req.body_size >= kZeroCopyMinBytes);
+    const bool can_msg_zc =
+        (is_plain_http && opts_.enable_net_zerocopy_tx && !req.body.empty() &&
+         req.body.size() >= kZeroCopyMinBytes);
     const bool can_splice =
         (req.method == HttpMethod::kGet && req.sink != nullptr &&
          req.sink->raw_fd() >= 0 &&
          req.sink->remaining_capacity() >= kZeroCopyMinBytes);
-    if (can_sendfile || can_splice) {
+    if (can_sendfile || can_msg_zc || can_splice) {
       bool handled = false;
       int zr =
           send_zero_copy_http(req, resp, can_sendfile, can_splice, &handled);
@@ -2763,6 +2784,56 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
     }
   }
   return 0;
+}
+
+namespace {
+
+std::mutex g_custom_transport_mu;
+std::unordered_map<std::string, CustomHttpTransportFactory>
+    g_custom_transport_factories;
+
+std::string lower_transport_name(std::string_view s) {
+  std::string out(s);
+  for (char &c : out) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return out;
+}
+
+}  // namespace
+
+void register_custom_http_transport_factory(
+    const std::string &name, CustomHttpTransportFactory factory) {
+  std::string key = lower_transport_name(name);
+  if (key.empty() || !factory) return;
+  std::lock_guard<std::mutex> lk(g_custom_transport_mu);
+  g_custom_transport_factories[std::move(key)] = std::move(factory);
+}
+
+void unregister_custom_http_transport_factory(const std::string &name) {
+  std::string key = lower_transport_name(name);
+  std::lock_guard<std::mutex> lk(g_custom_transport_mu);
+  g_custom_transport_factories.erase(key);
+}
+
+bool has_custom_http_transport_factory(const std::string &name) {
+  std::string key = lower_transport_name(name);
+  std::lock_guard<std::mutex> lk(g_custom_transport_mu);
+  return g_custom_transport_factories.find(key) !=
+         g_custom_transport_factories.end();
+}
+
+std::unique_ptr<IHttpTransport> create_custom_http_transport(
+    const std::string &name, const PhotonTransportOptions &opts) {
+  std::string key = lower_transport_name(name);
+  CustomHttpTransportFactory fn;
+  {
+    std::lock_guard<std::mutex> lk(g_custom_transport_mu);
+    auto it = g_custom_transport_factories.find(key);
+    if (it == g_custom_transport_factories.end()) return nullptr;
+    fn = it->second;
+  }
+  return fn ? fn(opts) : nullptr;
 }
 
 }  // namespace clouddrive

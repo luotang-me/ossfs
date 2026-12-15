@@ -106,6 +106,7 @@ DECLARE_bool(f);
 DECLARE_bool(nonempty);
 DECLARE_string(total_mem_limit);
 DECLARE_string(memory_target);
+DECLARE_string(numa_pinning);
 DECLARE_double(total_rw_mem_ratio);
 
 // ==================== FileSystem Options ====================

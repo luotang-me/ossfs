@@ -115,6 +115,24 @@ struct FuseLiveDirHandleInfo {
 
 FuseNegotiatedCaps get_fuse_negotiated_caps();
 
+// P2-3: Runtime capability probe for Linux 6.9+/6.14+/6.18+/7.x FUSE features
+// (FUSE_PASSTHROUGH, FUSE_OVER_IO_URING, kernel-managed io_uring bufpool/kmbuf,
+// and forward FUSE_IOMAP readiness).
+struct AdvancedFuseFeatures {
+  int kernel_major = 0;
+  int kernel_minor = 0;
+  bool libfuse_passthrough_compiled = false;
+  bool libfuse_io_uring_compiled = false;
+  bool libfuse_kmbuf_compiled = false;
+  bool libfuse_iomap_compiled = false;
+  bool kernel_fuse_uring_enabled = false;
+  bool kernel_kmbuf_ready = false;
+  bool kernel_iomap_ready = false;
+};
+AdvancedFuseFeatures probe_advanced_fuse_features(
+    const std::string &uring_sysfs_path =
+        "/sys/module/fuse/parameters/enable_uring");
+
 // Smooth upgrade live-handle tracking & legacy-fh remapping (files & dirs).
 std::vector<FuseLiveHandleInfo> snapshot_fuse_live_handles();
 void install_upgraded_fuse_handles(

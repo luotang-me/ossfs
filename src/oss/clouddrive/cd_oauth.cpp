@@ -901,9 +901,10 @@ int CloudDriveConfig::finalize(std::string *error) {
       http_transport = (enable_http2 || enable_http3) ? "curl" : "photon";
     } else if (http_transport == "photon" && (enable_http2 || enable_http3)) {
       http_transport = "curl";
-    } else if (http_transport != "photon" && http_transport != "curl") {
+    } else if (http_transport != "photon" && http_transport != "curl" &&
+               !has_custom_http_transport_factory(http_transport)) {
       *error =
-          "\"http_transport\" must be \"photon\", \"curl\", \"http2\", or \"http3\"";
+          "\"http_transport\" must be \"photon\", \"curl\", \"http2\", \"http3\", or a registered custom transport";
       return -EINVAL;
     }
     upload_conflict_behavior = to_lower_ascii(upload_conflict_behavior);
@@ -1491,6 +1492,9 @@ std::string CloudDriveConfig::to_json() const {
   }
   if (enable_ktls) lines.push_back(boolean("enable_ktls", true));
   if (!enable_zero_copy) lines.push_back(boolean("enable_zero_copy", false));
+  if (enable_net_zerocopy_tx) {
+    lines.push_back(boolean("enable_net_zerocopy_tx", true));
+  }
   if (!tls_session_cache) lines.push_back(boolean("tls_session_cache", false));
   if (hedged_read_enabled) {
     lines.push_back(boolean("hedged_read_enabled", true));
@@ -1820,6 +1824,7 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.http_bulk_use_http1 = json_bool(doc["http_bulk_use_http1"], false);
   c.enable_ktls = json_bool(doc["enable_ktls"], false);
   c.enable_zero_copy = json_bool(doc["enable_zero_copy"], true);
+  c.enable_net_zerocopy_tx = json_bool(doc["enable_net_zerocopy_tx"], false);
   c.tls_session_cache = json_bool(doc["tls_session_cache"], true);
   c.hedged_read_enabled = json_bool(doc["hedged_read_enabled"], false);
   c.hedged_read_delay_ms =

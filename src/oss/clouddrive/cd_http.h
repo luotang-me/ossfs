@@ -311,6 +311,7 @@ struct HttpTransportStats {
   uint64_t pool_buf_misses = 0;
   uint64_t zero_copy_sendfile_bytes = 0;
   uint64_t zero_copy_splice_bytes = 0;
+  uint64_t zero_copy_msg_tx_bytes = 0;
   uint64_t ktls_connections = 0;
   uint64_t curl_shards = 0;
   uint64_t early_data_requests = 0;
@@ -415,6 +416,9 @@ struct PhotonTransportOptions {
   // Enable kernel zero-copy sendfile() (upload) & splice() (FdSink download)
   // on plaintext HTTP transfers >= 256 KiB without speed caps or proxy.
   bool enable_zero_copy = true;
+  // P2-1: Enable SO_ZEROCOPY / MSG_ZEROCOPY on bulk plaintext HTTP memory
+  // uploads (>= 256 KiB) with MSG_ERRQUEUE completion draining.
+  bool enable_net_zerocopy_tx = false;
   // Enable client-side TLS session ticket resumption in PhotonHttpTransport.
   bool tls_session_cache = true;
   // Optional process-wide DNS cache + EWMA RTT EndpointSelector shared across
@@ -535,6 +539,7 @@ class PhotonHttpTransport : public IHttpTransport {
   std::atomic<uint64_t> pool_buf_misses_{0};
   std::atomic<uint64_t> zero_copy_sendfile_bytes_{0};
   std::atomic<uint64_t> zero_copy_splice_bytes_{0};
+  std::atomic<uint64_t> zero_copy_msg_tx_bytes_{0};
   std::atomic<uint64_t> ktls_connections_{0};
 };
 
@@ -546,6 +551,18 @@ bool curl_http_transport_supported();
 // Returns nullptr if libcurl support was not compiled in.
 std::unique_ptr<IHttpTransport> new_curl_http_transport(
     const PhotonTransportOptions &opts, bool enable_http2 = true);
+
+// P2-3: Pluggable custom IHttpTransport factory registry (enables enterprise
+// RDMA / GPUDirect Storage / custom proxy gateways to register a transport
+// selected via CloudDriveConfig::http_transport without modifying core code).
+using CustomHttpTransportFactory = std::function<std::unique_ptr<IHttpTransport>(
+    const PhotonTransportOptions &)>;
+void register_custom_http_transport_factory(const std::string &name,
+                                            CustomHttpTransportFactory factory);
+void unregister_custom_http_transport_factory(const std::string &name);
+bool has_custom_http_transport_factory(const std::string &name);
+std::unique_ptr<IHttpTransport> create_custom_http_transport(
+    const std::string &name, const PhotonTransportOptions &opts);
 
 }  // namespace clouddrive
 }  // namespace OssFileSystem

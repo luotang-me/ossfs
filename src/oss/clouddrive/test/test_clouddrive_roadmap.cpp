@@ -41,6 +41,8 @@
 #include "bypass/ossfs2_shm_ring.h"
 #include "common/cgroup_mem.h"
 #include "common/macros.h"
+#include "common/numa_affinity.h"
+#include "fuse_adapter_ll.h"
 #include "oss/clouddrive/cd_api.h"
 #include "oss/clouddrive/cd_http.h"
 #include "oss/clouddrive/cd_id_cache.h"
@@ -50,6 +52,7 @@
 #include "oss/clouddrive/cd_read_cache.h"
 #include "oss/clouddrive/cd_shm_ring.h"
 #include "oss/clouddrive/cd_store.h"
+#include "oss/clouddrive/cd_zerocopy_net.h"
 
 namespace OssFileSystem {
 namespace clouddrive {
@@ -1220,6 +1223,275 @@ TEST(CloudDriveRoadmapP1Test, P1_5_MetaByteBudgetMetadataPrefetchAndPeerCacheClu
   EXPECT_EQ(got_fb, fallback_data);
   EXPECT_EQ(cloud_downloads.load(), 1);
   EXPECT_GE(shared_b->peer_cache->misses(), 1ULL);
+}
+
+// ==================== P2: MSG_ZEROCOPY/ZCRX, NUMA Pinning, Advanced FUSE & Custom Transport ====================
+
+TEST(CloudDriveRoadmapP2Test, P2_1_MsgZeroCopyLoopbackAndCapabilityProbe) {
+  // 1. Runtime capability probe (idempotent, detects kernel version & SO_ZEROCOPY).
+  const auto &caps = probe_zerocopy_net_capabilities();
+  EXPECT_GT(caps.kernel_major, 0);
+  EXPECT_TRUE(caps.msg_zerocopy_tx);
+
+  // 2. Config parse & serialize roundtrip for enable_net_zerocopy_tx.
+  {
+    const char *json = R"({
+      "provider": "gdrive",
+      "client_id": "cid",
+      "client_secret": "csec",
+      "refresh_token": "rt",
+      "enable_net_zerocopy_tx": true
+    })";
+    CloudDriveConfig cfg;
+    std::string err;
+    ASSERT_EQ(parse_cloud_drive_config(json, &cfg, &err), 0) << err;
+    EXPECT_TRUE(cfg.enable_net_zerocopy_tx);
+    CloudDriveConfig cfg2;
+    ASSERT_EQ(parse_cloud_drive_config(cfg.to_json(), &cfg2, &err), 0) << err;
+    EXPECT_TRUE(cfg2.enable_net_zerocopy_tx);
+  }
+
+  // 3. Real loopback TCP 4 MiB MSG_ZEROCOPY send with MSG_ERRQUEUE drain.
+  const size_t total = 4ULL * 1024 * 1024;
+  std::string payload(total, '\0');
+  for (size_t i = 0; i < total; ++i) {
+    payload[i] = static_cast<char>((i * 29 + 11) & 0xFF);
+  }
+
+  int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  ASSERT_GE(lfd, 0);
+  DEFER(::close(lfd));
+  sockaddr_in sin{};
+  sin.sin_family = AF_INET;
+  sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sin.sin_port = 0;
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr *>(&sin), sizeof(sin)), 0);
+  ASSERT_EQ(::listen(lfd, 4), 0);
+  socklen_t slen = sizeof(sin);
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr *>(&sin), &slen), 0);
+
+  std::string received;
+  received.reserve(total);
+  std::thread srv([&]() {
+    int afd = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+    if (afd < 0) return;
+    DEFER(::close(afd));
+    char buf[65536];
+    while (received.size() < total) {
+      ssize_t n = ::recv(afd, buf, sizeof(buf), 0);
+      if (n <= 0) break;
+      received.append(buf, static_cast<size_t>(n));
+    }
+  });
+
+  int cfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  ASSERT_GE(cfd, 0);
+  DEFER(::close(cfd));
+  ASSERT_EQ(::connect(cfd, reinterpret_cast<sockaddr *>(&sin), sizeof(sin)), 0);
+  uint64_t zc_bytes = 0;
+  uint64_t zc_comps = 0;
+  ssize_t sent = send_buffer_msg_zerocopy(cfd, payload.data(), payload.size(),
+                                          10ULL * 1000 * 1000, &zc_bytes,
+                                          &zc_comps);
+  srv.join();
+  ASSERT_EQ(sent, static_cast<ssize_t>(total));
+  EXPECT_EQ(zc_bytes, total);
+  EXPECT_GE(zc_comps, 4ULL);
+  EXPECT_EQ(received, payload);
+
+  // 4. End-to-end PhotonHttpTransport PUT 512 KiB using enable_net_zerocopy_tx.
+  int pr = photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+  DEFER(if (pr == 0) photon::fini());
+
+  const size_t body_sz = 512 * 1024;
+  std::string http_body(body_sz, 'M');
+  for (size_t i = 0; i < body_sz; ++i) {
+    http_body[i] = static_cast<char>('A' + (i % 26));
+  }
+  int hlfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  ASSERT_GE(hlfd, 0);
+  DEFER(::close(hlfd));
+  sockaddr_in hsin{};
+  hsin.sin_family = AF_INET;
+  hsin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  hsin.sin_port = 0;
+  ASSERT_EQ(::bind(hlfd, reinterpret_cast<sockaddr *>(&hsin), sizeof(hsin)), 0);
+  ASSERT_EQ(::listen(hlfd, 4), 0);
+  socklen_t hslen = sizeof(hsin);
+  ASSERT_EQ(::getsockname(hlfd, reinterpret_cast<sockaddr *>(&hsin), &hslen), 0);
+  uint16_t hport = ntohs(hsin.sin_port);
+
+  std::string rx_body;
+  std::thread hsrv([&]() {
+    int afd = ::accept4(hlfd, nullptr, nullptr, SOCK_CLOEXEC);
+    if (afd < 0) return;
+    DEFER(::close(afd));
+    std::string raw;
+    raw.reserve(body_sz + 1024);
+    char buf[32768];
+    size_t hdr_end = std::string::npos;
+    while (true) {
+      ssize_t n = ::recv(afd, buf, sizeof(buf), 0);
+      if (n <= 0) break;
+      raw.append(buf, static_cast<size_t>(n));
+      if (hdr_end == std::string::npos) {
+        hdr_end = raw.find("\r\n\r\n");
+      }
+      if (hdr_end != std::string::npos && raw.size() >= hdr_end + 4 + body_sz) {
+        break;
+      }
+    }
+    if (hdr_end != std::string::npos) {
+      rx_body = raw.substr(hdr_end + 4, body_sz);
+    }
+    const char *rep = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+    ssize_t w = ::send(afd, rep, std::strlen(rep), MSG_NOSIGNAL);
+    (void)w;
+  });
+
+  PhotonTransportOptions topts;
+  topts.enable_zero_copy = true;
+  topts.enable_net_zerocopy_tx = true;
+  PhotonHttpTransport transport(topts);
+  HttpRequest req;
+  req.method = HttpMethod::kPut;
+  req.url = "http://127.0.0.1:" + std::to_string(hport) + "/upload";
+  req.body = http_body;
+  HttpResponse resp;
+  ASSERT_EQ(transport.send(req, resp), 0);
+  hsrv.join();
+  EXPECT_EQ(resp.status, 200);
+  EXPECT_EQ(resp.body, "OK");
+  EXPECT_EQ(rx_body, http_body);
+  EXPECT_EQ(transport.transport_stats().zero_copy_msg_tx_bytes, body_sz);
+}
+
+TEST(CloudDriveRoadmapP2Test, P2_2_NumaSysfsParserAndPinningScheduler) {
+  auto cpus = parse_sysfs_cpulist("0-3, 8-9, 16, 2-3");
+  std::vector<int> exp_cpus = {0, 1, 2, 3, 8, 9, 16};
+  EXPECT_EQ(cpus, exp_cpus);
+
+  TempDirGuard tmp("ossfs2-p2-numa");
+  fs::path node_root = fs::path(tmp.path) / "node";
+  fs::path net_root = fs::path(tmp.path) / "net";
+  write_text_file(node_root / "node0/cpulist", "0-3\n");
+  write_text_file(node_root / "node1/cpulist", "4-7\n");
+  write_text_file(net_root / "eth0/device/numa_node", "0\n");
+  write_text_file(net_root / "eth1/device/numa_node", "1\n");
+
+  auto topo = detect_numa_topology(node_root.string(), net_root.string());
+  ASSERT_EQ(topo.nodes.size(), 2u);
+  EXPECT_TRUE(topo.is_multi_numa());
+  EXPECT_EQ(topo.nodes[0].node_id, 0);
+  EXPECT_EQ(topo.nodes[0].cpus, (std::vector<int>{0, 1, 2, 3}));
+  EXPECT_EQ(topo.nodes[1].node_id, 1);
+  EXPECT_EQ(topo.nodes[1].cpus, (std::vector<int>{4, 5, 6, 7}));
+  EXPECT_EQ(topo.nic_numa_nodes["eth0"], 0);
+  EXPECT_EQ(topo.nic_numa_nodes["eth1"], 1);
+
+  auto &sched = NumaAffinityScheduler::instance();
+  DEFER(sched.reset_for_test());
+
+  // Off mode: inactive even on 2-node topology.
+  sched.configure(NumaPinningMode::kOff, node_root.string(), net_root.string());
+  EXPECT_FALSE(sched.enabled());
+  EXPECT_EQ(sched.select_node_for_worker(0), -1);
+
+  // Auto mode on 2-node topology: active + balanced 1:1 assignment.
+  sched.configure(NumaPinningMode::kAuto, node_root.string(),
+                  net_root.string());
+  EXPECT_TRUE(sched.enabled());
+  EXPECT_EQ(sched.select_node_for_worker(0), 0);
+  EXPECT_EQ(sched.select_node_for_worker(1), 1);
+  EXPECT_EQ(sched.select_node_for_worker(2), 0);
+  EXPECT_EQ(sched.select_node_for_worker(0, /*preferred_node=*/1), 1);
+
+  // Auto mode on 1-node topology: clean no-op!
+  fs::path single_root = fs::path(tmp.path) / "node_single";
+  write_text_file(single_root / "node0/cpulist", "0-1\n");
+  sched.configure(NumaPinningMode::kAuto, single_root.string(),
+                  net_root.string());
+  EXPECT_FALSE(sched.enabled());
+
+  // On mode with real host sysfs: actually pins a worker thread cleanly!
+  sched.configure(NumaPinningMode::kOn);
+  if (!sched.topology().nodes.empty()) {
+    int pinned_node = -1;
+    std::thread wt([&]() {
+      pinned_node = sched.pin_current_thread(0, "p2_test_worker");
+    });
+    wt.join();
+    EXPECT_GE(pinned_node, 0);
+    EXPECT_GE(sched.pinned_threads_total(), 1ULL);
+  }
+}
+
+TEST(CloudDriveRoadmapP2Test, P2_3_AdvancedFuseProbeAndCustomTransportRegistry) {
+  // 1. Advanced FUSE capability probe (synthetic sysfs enable_uring Y vs N).
+  TempDirGuard tmp("ossfs2-p2-fuse");
+  fs::path uring_y = fs::path(tmp.path) / "enable_uring_y";
+  fs::path uring_n = fs::path(tmp.path) / "enable_uring_n";
+  write_text_file(uring_y, "Y\n");
+  write_text_file(uring_n, "N\n");
+
+  auto fy = probe_advanced_fuse_features(uring_y.string());
+  auto fn = probe_advanced_fuse_features(uring_n.string());
+  EXPECT_GT(fy.kernel_major, 0);
+  EXPECT_TRUE(fy.kernel_fuse_uring_enabled);
+  EXPECT_FALSE(fn.kernel_fuse_uring_enabled);
+  EXPECT_FALSE(fn.kernel_kmbuf_ready);
+  if (fy.kernel_major > 6 || (fy.kernel_major == 6 && fy.kernel_minor >= 18)) {
+    EXPECT_TRUE(fy.kernel_kmbuf_ready);
+    EXPECT_TRUE(fy.kernel_iomap_ready);
+  }
+
+  // 2. Pluggable custom HTTP transport factory registry (e.g. RDMA / GDS gateway).
+  std::atomic<int> factory_calls{0};
+  std::atomic<int> transport_sends{0};
+  const std::string custom_name = "rdma-mock-test";
+  EXPECT_FALSE(has_custom_http_transport_factory(custom_name));
+
+  // Unregistered custom transport name must be rejected by finalize().
+  {
+    CloudDriveConfig bad = make_test_gdrive_cfg();
+    bad.http_transport = custom_name;
+    std::string err;
+    EXPECT_EQ(bad.finalize(&err), -EINVAL);
+  }
+
+  register_custom_http_transport_factory(
+      custom_name, [&](const PhotonTransportOptions &) {
+        factory_calls.fetch_add(1);
+        return std::make_unique<CallbackHttpTransport>(
+            [&](HttpRequest &, HttpResponse &resp) -> int {
+              transport_sends.fetch_add(1);
+              resp.status = 200;
+              resp.body =
+                  R"({"files":[{"id":"f99","name":"rdma.bin","mimeType":"application/octet-stream","size":"4096","md5Checksum":"abc"}]})";
+              return 0;
+            });
+      });
+  DEFER(unregister_custom_http_transport_factory(custom_name));
+  EXPECT_TRUE(has_custom_http_transport_factory(custom_name));
+
+  CloudDriveConfig cfg = make_test_gdrive_cfg();
+  cfg.http_transport = custom_name;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+  auto shared = make_cloud_drive_shared(cfg);
+  shared->id_cache->put("/", {"root", "/", "", true, 0, {}, ""});
+
+  ObjStoreOptions opts;
+  opts.cloud_drive_shared = shared;
+  std::unique_ptr<IObjStore> store(new_cloud_drive_store(opts));
+  ASSERT_NE(store, nullptr);
+  EXPECT_EQ(factory_calls.load(), 1);
+
+  struct stat st {};
+  std::string etag;
+  ASSERT_EQ(store->stat("/rdma.bin", &st, &etag), 0);
+  EXPECT_EQ(st.st_size, 4096);
+  EXPECT_GE(transport_sends.load(), 1);
 }
 
 }  // namespace

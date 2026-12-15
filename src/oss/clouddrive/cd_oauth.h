@@ -463,6 +463,9 @@ struct CloudDriveConfig {
   // Enable kernel zero-copy sendfile() (upload) & splice() (FdSink download) on
   // plaintext HTTP transfers >= 256 KiB.
   bool enable_zero_copy = true;
+  // P2-1: Enable SO_ZEROCOPY / MSG_ZEROCOPY on bulk plaintext HTTP memory
+  // uploads (>= 256 KiB) with MSG_ERRQUEUE completion draining.
+  bool enable_net_zerocopy_tx = false;
   // Enable client-side TLS session ticket resumption in PhotonHttpTransport.
   bool tls_session_cache = true;
 
