@@ -482,6 +482,36 @@ struct CloudDriveConfig {
   uint32_t adaptive_concurrency_min = 2;
   uint32_t adaptive_concurrency_max = 0;
 
+  // P1-1: Parquet/SafeTensors/HDF5 footer prefetch & LRU pinning + nearby
+  // small-range coalescing on the same file.
+  uint64_t footer_prefetch_size = 0;
+  uint64_t range_coalesce_gap_bytes = 0;
+  uint64_t range_coalesce_window_ms = 5;
+
+  // P1-2: SparseReadCache block compression ("off", "auto", "lz4").
+  // "auto" probes 4 KiB entropy and skips media/encrypted data to keep
+  // FUSE_PASSTHROUGH / libossfs2_bypass.so intact for uncompressible blobs.
+  std::string read_cache_compress = "off";
+
+  // P1-3: Happy Eyeballs v2 dual-stack connect racing, opt-in HTTP/3 0-RTT
+  // Early Data on idempotent GET/HEAD, and Slow-Op Breakdown logging (ms).
+  bool happy_eyeballs = true;
+  bool http3_early_data = false;
+  uint64_t slow_op_threshold_ms = 0;
+
+  // P1-4: 3FS USRBIO-style shared-memory SQ/CQ ring Unix socket & arena bytes.
+  std::string shm_ring_socket_path;
+  uint64_t shm_ring_arena_bytes = 8ULL * 1024 * 1024;
+
+  // P1-5: Active-dir async 1-level metadata prefetch, IdPathCache byte budget,
+  // and multi-node LAN Peer Cache cluster (CityHash64 Rendezvous + sendfile).
+  bool metadata_prefetch = false;
+  uint64_t meta_cache_max_bytes = 0;
+  std::string peer_cache_listen_addr;
+  std::string peer_cache_peers;
+  uint64_t peer_cache_timeout_ms = 150;
+  std::string peer_cache_secret;
+
   // Fills provider defaults for endpoints and validates required fields.
   // Returns 0 or a negative errno with *error describing the problem.
   int finalize(std::string *error);

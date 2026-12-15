@@ -275,6 +275,7 @@ struct RequestJob {
   CURLcode result = CURLE_OK;
   CURLMcode multi_err = CURLM_OK;
   long http_version = 0;
+  bool early_data_sent = false;
   bool in_multi = false;
   std::atomic<bool> cancel_requested{false};
   std::atomic<bool> finished{false};
@@ -510,6 +511,8 @@ class CurlHttpTransport final : public IHttpTransport {
     st.http1_requests = http1_requests_.load(std::memory_order_relaxed);
     st.ktls_connections = ktls_connections_.load(std::memory_order_relaxed);
     st.curl_shards = shard_count_.load(std::memory_order_acquire);
+    st.early_data_requests =
+        early_data_requests_.load(std::memory_order_relaxed);
     return st;
   }
 
@@ -681,6 +684,14 @@ class CurlHttpTransport final : public IHttpTransport {
           long http_ver = 0;
           curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code);
           curl_easy_getinfo(easy, CURLINFO_HTTP_VERSION, &http_ver);
+#ifdef CURLINFO_EARLYDATA_SENT_T
+          curl_off_t ed_sent = 0;
+          if (curl_easy_getinfo(easy, CURLINFO_EARLYDATA_SENT_T, &ed_sent) ==
+                  CURLE_OK &&
+              ed_sent > 0) {
+            job->early_data_sent = true;
+          }
+#endif
           job->resp->status = static_cast<int>(code);
           job->http_version = http_ver;
           job->result = res;
@@ -1163,9 +1174,20 @@ class CurlHttpTransport final : public IHttpTransport {
     } else {
       curl_easy_setopt(easy, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_WHATEVER);
 #ifdef CURLOPT_HAPPY_EYEBALLS_TIMEOUT_MS
-      curl_easy_setopt(easy, CURLOPT_HAPPY_EYEBALLS_TIMEOUT_MS, 100L);
+      curl_easy_setopt(easy, CURLOPT_HAPPY_EYEBALLS_TIMEOUT_MS,
+                       opts_.happy_eyeballs ? 250L : 100L);
 #endif
     }
+
+#ifdef CURLSSLOPT_EARLYDATA
+    // P1-3: Opt-in HTTP/3 0-RTT Early Data ONLY on idempotent GET/HEAD
+    // requests so mutating POST/PUT/PATCH/DELETE are never replay-vulnerable.
+    if (opts_.http3_early_data && opts_.enable_http3 &&
+        (req.method == HttpMethod::kGet || req.method == HttpMethod::kHead)) {
+      curl_easy_setopt(easy, CURLOPT_SSL_OPTIONS,
+                       static_cast<long>(CURLSSLOPT_EARLYDATA));
+    }
+#endif
 
     if (opts_.verify_peer) {
       curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
@@ -1267,8 +1289,13 @@ class CurlHttpTransport final : public IHttpTransport {
     return easy;
   }
 
-  void record_stats(long http_version) {
+  void record_stats(long http_version, bool early_data_sent = false) {
     total_requests_.fetch_add(1, std::memory_order_relaxed);
+    if (early_data_sent) {
+      early_data_requests_.fetch_add(1, std::memory_order_relaxed);
+      DECLARE_METRIC_VALUE(cd_http3_early_data, Metric::kInternalMetrics, 0, 0,
+                           1);
+    }
 #if LIBCURL_VERSION_NUM >= 0x074200
     if (http_version == CURL_HTTP_VERSION_3
 #if LIBCURL_VERSION_NUM >= 0x075800
@@ -1400,6 +1427,14 @@ class CurlHttpTransport final : public IHttpTransport {
             long http_ver = 0;
             curl_easy_getinfo(job->easy, CURLINFO_RESPONSE_CODE, &code);
             curl_easy_getinfo(job->easy, CURLINFO_HTTP_VERSION, &http_ver);
+#ifdef CURLINFO_EARLYDATA_SENT_T
+            curl_off_t ed_sent = 0;
+            if (curl_easy_getinfo(job->easy, CURLINFO_EARLYDATA_SENT_T,
+                                  &ed_sent) == CURLE_OK &&
+                ed_sent > 0) {
+              job->early_data_sent = true;
+            }
+#endif
             resp.status = static_cast<int>(code);
             job->http_version = http_ver;
             job->result = msg->data.result;
@@ -1487,7 +1522,7 @@ class CurlHttpTransport final : public IHttpTransport {
                  curl_easy_strerror(job->result), job->errbuf, -e);
         return e;
       }
-      record_stats(job->http_version);
+      record_stats(job->http_version, job->early_data_sent);
       return 0;
     }
 
@@ -1583,7 +1618,7 @@ class CurlHttpTransport final : public IHttpTransport {
                curl_easy_strerror(job->result), job->errbuf, -e);
       return e;
     }
-    record_stats(job->http_version);
+    record_stats(job->http_version, job->early_data_sent);
     return 0;
   }
 
@@ -1606,6 +1641,7 @@ class CurlHttpTransport final : public IHttpTransport {
   std::atomic<uint64_t> http2_requests_{0};
   std::atomic<uint64_t> http1_requests_{0};
   std::atomic<uint64_t> ktls_connections_{0};
+  std::atomic<uint64_t> early_data_requests_{0};
 };
 
 }  // namespace

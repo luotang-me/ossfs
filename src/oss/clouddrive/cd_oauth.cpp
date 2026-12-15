@@ -966,6 +966,32 @@ int CloudDriveConfig::finalize(std::string *error) {
       adaptive_concurrency_max = adaptive_concurrency_min;
     }
   }
+  if (footer_prefetch_size > 0) {
+    if (footer_prefetch_size < 16ULL * 1024) footer_prefetch_size = 16ULL * 1024;
+    if (footer_prefetch_size > 16ULL * 1024 * 1024) {
+      footer_prefetch_size = 16ULL * 1024 * 1024;
+    }
+  }
+  if (range_coalesce_gap_bytes > 16ULL * 1024 * 1024) {
+    range_coalesce_gap_bytes = 16ULL * 1024 * 1024;
+  }
+  if (range_coalesce_window_ms < 1) range_coalesce_window_ms = 1;
+  if (range_coalesce_window_ms > 50) range_coalesce_window_ms = 50;
+  read_cache_compress = to_lower_ascii(read_cache_compress);
+  if (read_cache_compress.empty()) read_cache_compress = "off";
+  if (read_cache_compress != "off" && read_cache_compress != "auto" &&
+      read_cache_compress != "lz4") {
+    *error = "\"read_cache_compress\" must be \"off\", \"auto\", or \"lz4\"";
+    return -EINVAL;
+  }
+  if (shm_ring_arena_bytes < 1024ULL * 1024) {
+    shm_ring_arena_bytes = 1024ULL * 1024;
+  }
+  if (shm_ring_arena_bytes > 128ULL * 1024 * 1024) {
+    shm_ring_arena_bytes = 128ULL * 1024 * 1024;
+  }
+  if (peer_cache_timeout_ms < 10) peer_cache_timeout_ms = 10;
+  if (peer_cache_timeout_ms > 5000) peer_cache_timeout_ms = 5000;
   return 0;
 }
 
@@ -1487,6 +1513,45 @@ std::string CloudDriveConfig::to_json() const {
   if (adaptive_concurrency_max > 0) {
     lines.push_back(num("adaptive_concurrency_max", adaptive_concurrency_max));
   }
+  if (footer_prefetch_size > 0) {
+    lines.push_back(num("footer_prefetch_size", footer_prefetch_size));
+  }
+  if (range_coalesce_gap_bytes > 0) {
+    lines.push_back(num("range_coalesce_gap_bytes", range_coalesce_gap_bytes));
+  }
+  if (range_coalesce_window_ms != 5) {
+    lines.push_back(num("range_coalesce_window_ms", range_coalesce_window_ms));
+  }
+  if (!read_cache_compress.empty() && read_cache_compress != "off") {
+    lines.push_back(field("read_cache_compress", read_cache_compress));
+  }
+  if (!happy_eyeballs) lines.push_back(boolean("happy_eyeballs", false));
+  if (http3_early_data) lines.push_back(boolean("http3_early_data", true));
+  if (slow_op_threshold_ms > 0) {
+    lines.push_back(num("slow_op_threshold_ms", slow_op_threshold_ms));
+  }
+  if (!shm_ring_socket_path.empty()) {
+    lines.push_back(field("shm_ring_socket_path", shm_ring_socket_path));
+  }
+  if (shm_ring_arena_bytes != 8ULL * 1024 * 1024) {
+    lines.push_back(num("shm_ring_arena_bytes", shm_ring_arena_bytes));
+  }
+  if (metadata_prefetch) lines.push_back(boolean("metadata_prefetch", true));
+  if (meta_cache_max_bytes > 0) {
+    lines.push_back(num("meta_cache_max_bytes", meta_cache_max_bytes));
+  }
+  if (!peer_cache_listen_addr.empty()) {
+    lines.push_back(field("peer_cache_listen_addr", peer_cache_listen_addr));
+  }
+  if (!peer_cache_peers.empty()) {
+    lines.push_back(field("peer_cache_peers", peer_cache_peers));
+  }
+  if (peer_cache_timeout_ms != 150) {
+    lines.push_back(num("peer_cache_timeout_ms", peer_cache_timeout_ms));
+  }
+  if (!peer_cache_secret.empty()) {
+    lines.push_back(field("peer_cache_secret", peer_cache_secret));
+  }
 
   std::string out = "{\n";
   for (size_t i = 0; i < lines.size(); i++) {
@@ -1765,6 +1830,28 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
       std::max<int64_t>(1, json_int(doc["adaptive_concurrency_min"], 2)));
   c.adaptive_concurrency_max = static_cast<uint32_t>(
       std::max<int64_t>(0, json_int(doc["adaptive_concurrency_max"], 0)));
+  c.footer_prefetch_size = static_cast<uint64_t>(
+      std::max<int64_t>(0, json_int(doc["footer_prefetch_size"], 0)));
+  c.range_coalesce_gap_bytes = static_cast<uint64_t>(
+      std::max<int64_t>(0, json_int(doc["range_coalesce_gap_bytes"], 0)));
+  c.range_coalesce_window_ms = static_cast<uint64_t>(
+      std::max<int64_t>(1, json_int(doc["range_coalesce_window_ms"], 5)));
+  c.read_cache_compress = json_str(doc["read_cache_compress"], "off");
+  c.happy_eyeballs = json_bool(doc["happy_eyeballs"], true);
+  c.http3_early_data = json_bool(doc["http3_early_data"], false);
+  c.slow_op_threshold_ms = static_cast<uint64_t>(
+      std::max<int64_t>(0, json_int(doc["slow_op_threshold_ms"], 0)));
+  c.shm_ring_socket_path = json_str(doc["shm_ring_socket_path"]);
+  c.shm_ring_arena_bytes = static_cast<uint64_t>(std::max<int64_t>(
+      1024LL * 1024, json_int(doc["shm_ring_arena_bytes"], 8LL * 1024 * 1024)));
+  c.metadata_prefetch = json_bool(doc["metadata_prefetch"], false);
+  c.meta_cache_max_bytes = static_cast<uint64_t>(
+      std::max<int64_t>(0, json_int(doc["meta_cache_max_bytes"], 0)));
+  c.peer_cache_listen_addr = json_str(doc["peer_cache_listen_addr"]);
+  c.peer_cache_peers = json_str(doc["peer_cache_peers"]);
+  c.peer_cache_timeout_ms = static_cast<uint64_t>(
+      std::max<int64_t>(10, json_int(doc["peer_cache_timeout_ms"], 150)));
+  c.peer_cache_secret = json_str(doc["peer_cache_secret"]);
 
   int r = c.finalize(error);
   if (r < 0) return r;

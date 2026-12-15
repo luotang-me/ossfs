@@ -29,7 +29,9 @@
 #include "cd_id_cache.h"
 #include "cd_journal.h"
 #include "cd_oauth.h"
+#include "cd_peer_cache.h"
 #include "cd_read_cache.h"
+#include "cd_shm_ring.h"
 #include "cd_socketio.h"
 #include "common/cgroup_mem.h"
 #include "oss/obj_store.h"
@@ -62,8 +64,45 @@ struct CloudDriveShared {
   std::atomic<uint64_t> last_sighup_epoch{0};
   std::vector<std::string> parsed_ignore_patterns;
   std::unique_ptr<CloudDriveAdminServer> admin_server;
+  std::unique_ptr<ShmRingServer> shm_ring_server;
+  std::unique_ptr<PeerCacheCluster> peer_cache;
   std::mutex swr_mu;
   std::unordered_set<std::string> swr_refreshing;
+  std::unordered_set<std::string> meta_prefetch_inflight;
+  std::atomic<uint64_t> meta_prefetch_runs{0};
+
+  // P1-1: Nearby small-range coalescer (collects concurrent small direct Range
+  // GETs on the same file within range_coalesce_window_ms, sorts by offset at
+  // deadline, and merges clusters separated by <= range_coalesce_gap_bytes into
+  // single upstream HTTP Range GETs regardless of thread arrival order).
+  struct RangeCoalesceReq {
+    uint64_t offset = 0;
+    uint64_t length = 0;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    ssize_t result = 0;
+    std::string data;
+  };
+  struct RangeCoalesceWindow {
+    std::string key;
+    std::chrono::steady_clock::time_point deadline;
+    std::vector<std::shared_ptr<RangeCoalesceReq>> reqs;
+  };
+  std::mutex coalesce_mu;
+  std::unordered_map<std::string, std::shared_ptr<RangeCoalesceWindow>>
+      coalesce_pending;
+  std::atomic<uint64_t> coalesced_reads_merged{0};
+  std::atomic<uint64_t> coalesced_rpcs_saved{0};
+  std::atomic<uint64_t> footer_prefetches{0};
+
+  // P1-3: Slow-Op Breakdown logging & latency histogram buckets
+  // (<10ms, <50ms, <200ms, <1000ms, <5000ms, >=5000ms).
+  std::atomic<uint64_t> slow_ops_total{0};
+  std::atomic<uint64_t> op_latency_buckets[6]{{0}, {0}, {0}, {0}, {0}, {0}};
+  void record_op_timing(const char *op, std::string_view path,
+                        uint64_t total_us, uint64_t meta_us,
+                        uint64_t cache_us, uint64_t net_us, ssize_t res);
 
   // Incremental remote change polling state (single-flight across vCPUs;
   // change_mu is never held across network I/O).
@@ -148,6 +187,7 @@ struct CloudDriveShared {
   std::string sf_next_trigger_name;
   std::unordered_set<std::string> sf_inflight;
   std::unordered_set<std::string> sf_discovering_dirs;
+  std::unordered_set<std::string> footer_prefetched;
   std::atomic<uint64_t> sf_discovery_runs{0};
 
   // Cross-vCPU multi-page list_dir accumulator so paginated listings spanning
@@ -498,6 +538,14 @@ class CloudDriveStore : public IObjStore {
                                 const DriveItem &item,
                                 const std::string &rc_key, uint64_t req_offset,
                                 uint64_t req_len);
+  void maybe_trigger_footer_prefetch(const DriveItem &item,
+                                     const std::string &rc_key);
+  void maybe_trigger_metadata_prefetch(const std::string &parent_norm,
+                                       const std::vector<DriveItem> &children);
+  ssize_t download_range_coalesced(const DriveItem &item,
+                                   const std::string &norm, uint64_t offset,
+                                   size_t count, const struct iovec *iov,
+                                   int iovcnt, bool *coalesced_out);
   bool maybe_trigger_parallel_download(const DriveItem &item,
                                        const std::string &rc_key,
                                        uint64_t req_offset, uint64_t req_len);

@@ -55,10 +55,23 @@ std::string derive_read_cache_dir(const CloudDriveConfig &cfg,
 // or overwritten items.
 class SparseReadCache {
  public:
+  enum class CompressMode : uint8_t {
+    kOff = 0,
+    kAuto = 1,  // Probe first 4 KiB; skip high-entropy/media/encrypted blobs
+    kLz4 = 2,   // Always try LZ4 block compression (store compressed if >=10% saved)
+  };
+
+  static CompressMode parse_compress_mode(std::string_view s) {
+    if (s == "auto") return CompressMode::kAuto;
+    if (s == "lz4") return CompressMode::kLz4;
+    return CompressMode::kOff;
+  }
+
   SparseReadCache(std::string dir, uint64_t max_bytes,
                   uint64_t block_size = 1024ULL * 1024,
                   uint64_t min_free_bytes = 64ULL * 1024 * 1024,
-                  bool fsync_writes = false);
+                  bool fsync_writes = false,
+                  CompressMode compress_mode = CompressMode::kOff);
   ~SparseReadCache();
 
   int init();
@@ -172,6 +185,24 @@ class SparseReadCache {
   // Drops all cached entries on disk and in memory.
   void clear();
 
+  // P1-1 Footer Pinning: marks an entry as holding a pinned footer block so
+  // LRU eviction prefers evicting non-footer entries first.
+  bool pin_footer(const std::string &key);
+  bool is_footer_pinned(const std::string &key);
+
+  CompressMode compress_mode() const {
+    return compress_mode_;
+  }
+  uint64_t compressed_raw_bytes() const {
+    return compressed_raw_bytes_.load(std::memory_order_relaxed);
+  }
+  uint64_t compressed_disk_bytes() const {
+    return compressed_disk_bytes_.load(std::memory_order_relaxed);
+  }
+  uint64_t compression_skipped_blocks() const {
+    return compression_skipped_blocks_.load(std::memory_order_relaxed);
+  }
+
   uint64_t total_present_bytes();
   size_t entry_count();
   uint64_t hits() const {
@@ -206,6 +237,10 @@ class SparseReadCache {
     uint64_t last_meta_flush_us = 0;
     std::string full_link_path;
     std::vector<uint8_t> bitmap;
+    // Maps compressed block_idx -> on-disk compressed file size (header + payload).
+    // Empty when entry is uncompressed (eligible for FUSE_PASSTHROUGH / bypass).
+    std::unordered_map<uint64_t, uint32_t> comp_blocks;
+    bool footer_pinned = false;
     bool in_lru = false;
     std::list<std::string>::iterator lru_it;
   };
@@ -216,6 +251,18 @@ class SparseReadCache {
   std::string meta_path(const std::string &key) const {
     return dir_ + "/" + key + ".meta";
   }
+  std::string lz4_block_path(const std::string &key, uint64_t blk) const {
+    return dir_ + "/" + key + ".b" + std::to_string(blk) + ".lz4";
+  }
+
+  int write_lz4_block_file(const std::string &key, uint64_t blk,
+                           const void *raw_data, size_t raw_len,
+                           uint64_t tmp_seq, uint32_t *disk_bytes_out);
+  int read_lz4_block_file(const std::string &key, uint64_t blk,
+                          size_t expected_raw_len, std::vector<uint8_t> *out);
+  bool try_compress_block_on_disk(const std::string &key, uint64_t blk,
+                                  const uint8_t *raw_data, size_t raw_len,
+                                  uint64_t tmp_seq, uint32_t *disk_bytes_out);
 
   static bool range_covered(const EntryMeta &e, uint64_t offset, uint64_t len);
   static uint64_t compute_present_bytes(const EntryMeta &e);
@@ -228,9 +275,10 @@ class SparseReadCache {
                                                   uint64_t offset,
                                                   uint64_t len);
   int persist_meta_file(const EntryMeta &e, uint64_t tmp_seq);
-  void tombstone_entry_files_locked(const std::string &key,
-                                    const std::string &full_link_path,
-                                    std::vector<std::string> *tombstones);
+  void tombstone_entry_files_locked(
+      const std::string &key, const std::string &full_link_path,
+      std::vector<std::string> *tombstones,
+      const std::unordered_map<uint64_t, uint32_t> *comp_blocks = nullptr);
   static void unlink_tombstones(const std::vector<std::string> &tombstones);
   void remove_entry_files(const std::string &key);
   void collect_lru_victims_locked(const std::string &exclude_key,
@@ -258,6 +306,10 @@ class SparseReadCache {
   const uint64_t block_size_;
   const uint64_t min_free_bytes_;
   const bool fsync_writes_;
+  const CompressMode compress_mode_;
+  std::atomic<uint64_t> compressed_raw_bytes_{0};
+  std::atomic<uint64_t> compressed_disk_bytes_{0};
+  std::atomic<uint64_t> compression_skipped_blocks_{0};
   int lock_fd_ = -1;
 
   std::mutex mu_;

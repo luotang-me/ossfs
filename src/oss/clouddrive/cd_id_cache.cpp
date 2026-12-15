@@ -48,16 +48,33 @@ constexpr uint64_t kMaxNegativeTtlUs = 2ULL * 1000 * 1000;
 IdPathCache::IdPathCache(uint64_t dir_ttl_us, uint64_t file_ttl_us,
                          size_t max_entries, bool retain_expired,
                          bool case_insensitive, uint64_t negative_ttl_us,
-                         bool block_norm_dupes)
+                         bool block_norm_dupes, uint64_t max_bytes)
     : dir_ttl_us_(dir_ttl_us),
       file_ttl_us_(file_ttl_us),
       negative_ttl_us_(negative_ttl_us > 0
                            ? negative_ttl_us
                            : std::min(file_ttl_us, kMaxNegativeTtlUs)),
       max_entries_(max_entries),
+      max_bytes_(max_bytes),
       retain_expired_(retain_expired),
       case_insensitive_(case_insensitive),
       block_norm_dupes_(block_norm_dupes) {}
+
+uint64_t IdPathCache::estimate_entry_bytes(const std::string &path,
+                                           const Entry &e) {
+  uint64_t sz = sizeof(Entry) + 64 + path.size();
+  if (!e.is_negative) {
+    sz += e.item.id.size() + e.item.name.size() + e.item.parent_id.size() +
+          e.item.etag.size() + e.item.version.size() +
+          e.item.content_hash.size() + e.item.local_content_md5.size() +
+          e.item.remote_drive_id.size() + e.item.sha1_hash.size() +
+          e.item.sha256_hash.size() + e.item.export_mime.size() +
+          e.item.shortcut_target_id.size() + e.item.resource_key.size() +
+          e.item.owner.size() + e.item.permissions.size() +
+          e.item.labels.size() + e.item.web_url.size();
+  }
+  return sz;
+}
 
 uint64_t IdPathCache::now_us() {
   return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -84,6 +101,8 @@ void IdPathCache::erase_id_index_locked(const std::string &path,
 }
 
 void IdPathCache::erase_entry_locked(std::map<std::string, Entry>::iterator it) {
+  uint64_t eb = estimate_entry_bytes(it->first, it->second);
+  estimated_bytes_ = (estimated_bytes_ >= eb) ? (estimated_bytes_ - eb) : 0;
   erase_id_index_locked(it->first, it->second);
   map_.erase(it);
 }
@@ -281,7 +300,10 @@ bool IdPathCache::lookup_case_insensitive(const std::string &parent_path,
 
 void IdPathCache::ensure_capacity_locked(const std::string &path,
                                          uint64_t now) {
-  if (map_.size() >= max_entries_ && map_.find(path) == map_.end()) {
+  const bool over_entries =
+      (map_.size() >= max_entries_ && map_.find(path) == map_.end());
+  const bool over_bytes = (max_bytes_ > 0 && estimated_bytes_ >= max_bytes_);
+  if (over_entries || over_bytes) {
     for (auto it = map_.begin(); it != map_.end();) {
       if (it->first != "/" && it->second.expire_at_us <= now) {
         auto next = std::next(it);
@@ -292,10 +314,11 @@ void IdPathCache::ensure_capacity_locked(const std::string &path,
         ++it;
       }
     }
-    // Still full of live entries: progressively evict the oldest ~20%
-    // (negative entries first, then soonest-to-expire; never evicting "/")
-    // instead of wiping the entire cache.
-    if (map_.size() >= max_entries_) {
+    const bool still_over_entries = (map_.size() >= max_entries_);
+    const uint64_t target_bytes = (max_bytes_ * 8ULL) / 10ULL;
+    const bool still_over_bytes =
+        (max_bytes_ > 0 && estimated_bytes_ >= max_bytes_);
+    if (still_over_entries || still_over_bytes) {
       struct Candidate {
         bool is_positive;
         uint64_t expire_at_us;
@@ -309,16 +332,20 @@ void IdPathCache::ensure_capacity_locked(const std::string &path,
                            kv.first});
       }
       if (!victims.empty()) {
-        size_t drop_n = std::max<size_t>(1, victims.size() / 5);
-        std::nth_element(victims.begin(), victims.begin() + drop_n,
-                         victims.end(),
-                         [](const Candidate &a, const Candidate &b) {
-                           if (a.is_positive != b.is_positive) {
-                             return !a.is_positive;
-                           }
-                           return a.expire_at_us < b.expire_at_us;
-                         });
-        for (size_t i = 0; i < drop_n; i++) {
+        std::sort(victims.begin(), victims.end(),
+                  [](const Candidate &a, const Candidate &b) {
+                    if (a.is_positive != b.is_positive) {
+                      return !a.is_positive;
+                    }
+                    return a.expire_at_us < b.expire_at_us;
+                  });
+        size_t min_drop =
+            still_over_entries ? std::max<size_t>(1, victims.size() / 5) : 0;
+        for (size_t i = 0; i < victims.size(); i++) {
+          if (i >= min_drop &&
+              (max_bytes_ == 0 || estimated_bytes_ <= target_bytes)) {
+            break;
+          }
           auto it = map_.find(victims[i].key);
           if (it != map_.end()) {
             drop_complete_dir_for_parent_locked(it->first);
@@ -343,13 +370,19 @@ void IdPathCache::put_locked(const std::string &path, const DriveItem &item,
     return;
   }
   ensure_capacity_locked(path, now);
+  Entry next_ent{item, now + ttl, false};
+  uint64_t new_eb = estimate_entry_bytes(path, next_ent);
   auto it = map_.find(path);
   if (it != map_.end()) {
+    uint64_t old_eb = estimate_entry_bytes(it->first, it->second);
+    estimated_bytes_ =
+        (estimated_bytes_ >= old_eb) ? (estimated_bytes_ - old_eb) : 0;
     erase_id_index_locked(it->first, it->second);
-    it->second = Entry{item, now + ttl, false};
+    it->second = std::move(next_ent);
   } else {
-    map_.emplace(path, Entry{item, now + ttl, false});
+    map_.emplace(path, std::move(next_ent));
   }
+  estimated_bytes_ += new_eb;
   if (!item.id.empty()) {
     id_to_path_[item.id] = path;
   }
@@ -400,13 +433,19 @@ bool IdPathCache::put_negative(const std::string &path,
   }
   if (negative_ttl_us_ == 0) return true;
   ensure_capacity_locked(path, now);
+  Entry neg_ent{DriveItem{}, now + negative_ttl_us_, true};
+  uint64_t new_eb = estimate_entry_bytes(path, neg_ent);
   auto it = map_.find(path);
   if (it != map_.end()) {
+    uint64_t old_eb = estimate_entry_bytes(it->first, it->second);
+    estimated_bytes_ =
+        (estimated_bytes_ >= old_eb) ? (estimated_bytes_ - old_eb) : 0;
     erase_id_index_locked(it->first, it->second);
-    it->second = Entry{DriveItem{}, now + negative_ttl_us_, true};
+    it->second = std::move(neg_ent);
   } else {
-    map_.emplace(path, Entry{DriveItem{}, now + negative_ttl_us_, true});
+    map_.emplace(path, std::move(neg_ent));
   }
+  estimated_bytes_ += new_eb;
   return true;
 }
 
@@ -439,6 +478,7 @@ void IdPathCache::erase_subtree_locked(const std::string &path) {
   bump_subtree_dir_gen_locked(path);
   if (path == "/") {
     map_.clear();
+    estimated_bytes_ = 0;
     id_to_path_.clear();
     shortcut_target_to_paths_.clear();
     mutation_version_.fetch_add(1, std::memory_order_relaxed);
@@ -477,6 +517,9 @@ void IdPathCache::move_subtree_locked(const std::string &from,
     for (auto it = map_.lower_bound(start);
          it != map_.end() && is_in_subtree(it->first, from);) {
       auto next = std::next(it);
+      uint64_t old_eb = estimate_entry_bytes(it->first, it->second);
+      estimated_bytes_ =
+          (estimated_bytes_ >= old_eb) ? (estimated_bytes_ - old_eb) : 0;
       erase_id_index_locked(it->first, it->second);
       if (!it->second.is_negative) {
         moved.emplace_back(to + it->first.substr(from.size()),
@@ -501,7 +544,17 @@ void IdPathCache::move_subtree_locked(const std::string &from,
       shortcut_target_to_paths_[kv.second.item.shortcut_target_id].insert(
           kv.first);
     }
-    map_[kv.first] = std::move(kv.second);
+    uint64_t new_eb = estimate_entry_bytes(kv.first, kv.second);
+    auto existing = map_.find(kv.first);
+    if (existing != map_.end()) {
+      uint64_t prev_eb = estimate_entry_bytes(existing->first, existing->second);
+      estimated_bytes_ =
+          (estimated_bytes_ >= prev_eb) ? (estimated_bytes_ - prev_eb) : 0;
+      existing->second = std::move(kv.second);
+    } else {
+      map_.emplace(kv.first, std::move(kv.second));
+    }
+    estimated_bytes_ += new_eb;
   }
   mutation_version_.fetch_add(1, std::memory_order_relaxed);
 }
@@ -913,11 +966,13 @@ void IdPathCache::clear_keeping_root() {
     has_root = true;
   }
   map_.clear();
+  estimated_bytes_ = 0;
   id_to_path_.clear();
   shortcut_target_to_paths_.clear();
   complete_dirs_.clear();
   bump_global_gen_locked();
   if (has_root) {
+    estimated_bytes_ += estimate_entry_bytes("/", root_entry);
     map_.emplace("/", root_entry);
     if (!root_entry.item.id.empty()) {
       id_to_path_[root_entry.item.id] = "/";
@@ -945,6 +1000,7 @@ bool IdPathCache::find_path_by_id(const std::string &id,
 void IdPathCache::clear() {
   std::unique_lock<std::shared_mutex> l(mu_);
   map_.clear();
+  estimated_bytes_ = 0;
   id_to_path_.clear();
   shortcut_target_to_paths_.clear();
   complete_dirs_.clear();
@@ -1292,14 +1348,21 @@ int IdPathCache::load_snapshot(const std::string &file_path, Provider provider,
   {
     std::unique_lock<std::shared_mutex> l(mu_);
     map_.clear();
+    estimated_bytes_ = 0;
     id_to_path_.clear();
+    shortcut_target_to_paths_.clear();
     complete_dirs_.clear();
     bump_global_gen_locked();
     for (auto &[path, item] : loaded_entries) {
       uint64_t ttl = item.is_dir ? eff_dir_ttl : eff_file_ttl;
       if (ttl == 0) continue;
       if (!item.id.empty()) id_to_path_[item.id] = path;
-      map_.emplace(std::move(path), Entry{std::move(item), now + ttl, false});
+      if (!item.shortcut_target_id.empty()) {
+        shortcut_target_to_paths_[item.shortcut_target_id].insert(path);
+      }
+      Entry ent{std::move(item), now + ttl, false};
+      estimated_bytes_ += estimate_entry_bytes(path, ent);
+      map_.emplace(std::move(path), std::move(ent));
     }
     if (eff_file_ttl > 0) {
       for (auto &d : loaded_complete) {
@@ -1372,6 +1435,11 @@ size_t IdPathCache::trim_for_memory_pressure(double evict_fraction) {
     mutation_version_.fetch_add(1, std::memory_order_relaxed);
   }
   return evicted;
+}
+
+uint64_t IdPathCache::estimated_bytes() {
+  std::shared_lock<std::shared_mutex> l(mu_);
+  return estimated_bytes_;
 }
 
 uint64_t IdPathCache::total_cached_file_bytes() {

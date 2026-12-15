@@ -14,10 +14,14 @@
  * limitations under the License.
  */
 
+#include <arpa/inet.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <netinet/in.h>
 #include <photon/common/alog.h>
 #include <photon/photon.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -29,15 +33,22 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "bypass/ossfs2_shm_ring.h"
 #include "common/cgroup_mem.h"
 #include "common/macros.h"
 #include "oss/clouddrive/cd_api.h"
 #include "oss/clouddrive/cd_http.h"
 #include "oss/clouddrive/cd_id_cache.h"
+#include "oss/clouddrive/cd_lz4.h"
 #include "oss/clouddrive/cd_oauth.h"
+#include "oss/clouddrive/cd_peer_cache.h"
+#include "oss/clouddrive/cd_read_cache.h"
+#include "oss/clouddrive/cd_shm_ring.h"
 #include "oss/clouddrive/cd_store.h"
 
 namespace OssFileSystem {
@@ -454,6 +465,761 @@ TEST(CloudDriveRoadmapP0Test, PhotonKtlsProbeAndFallback) {
   auto st = transport.transport_stats();
   EXPECT_EQ(st.ktls_connections, 0ULL);
   EXPECT_EQ(st.total_requests, 0ULL);
+}
+
+// ==================== P1: Footer/Coalesce, LZ4, HappyEyeballs, SHM Ring, Peer Cache ====================
+
+TEST(CloudDriveRoadmapP1Test, ConfigParseAndSerializeP1Fields) {
+  const char *json = R"({
+    "provider": "gdrive",
+    "client_id": "cid",
+    "client_secret": "csec",
+    "refresh_token": "rt",
+    "footer_prefetch_size": 131072,
+    "range_coalesce_gap_bytes": 262144,
+    "range_coalesce_window_ms": 8,
+    "read_cache_compress": "auto",
+    "happy_eyeballs": false,
+    "http3_early_data": true,
+    "slow_op_threshold_ms": 1500,
+    "shm_ring_socket_path": "/tmp/test-ring.sock",
+    "shm_ring_arena_bytes": 16777216,
+    "metadata_prefetch": true,
+    "meta_cache_max_bytes": 67108864,
+    "peer_cache_listen_addr": "127.0.0.1:19876",
+    "peer_cache_peers": "10.0.0.1:19876,10.0.0.2:19876",
+    "peer_cache_timeout_ms": 200,
+    "peer_cache_secret": "s3cr3t"
+  })";
+  CloudDriveConfig cfg;
+  std::string err;
+  ASSERT_EQ(parse_cloud_drive_config(json, &cfg, &err), 0) << err;
+  EXPECT_EQ(cfg.footer_prefetch_size, 131072ULL);
+  EXPECT_EQ(cfg.range_coalesce_gap_bytes, 262144ULL);
+  EXPECT_EQ(cfg.range_coalesce_window_ms, 8ULL);
+  EXPECT_EQ(cfg.read_cache_compress, "auto");
+  EXPECT_FALSE(cfg.happy_eyeballs);
+  EXPECT_TRUE(cfg.http3_early_data);
+  EXPECT_EQ(cfg.slow_op_threshold_ms, 1500ULL);
+  EXPECT_EQ(cfg.shm_ring_socket_path, "/tmp/test-ring.sock");
+  EXPECT_EQ(cfg.shm_ring_arena_bytes, 16777216ULL);
+  EXPECT_TRUE(cfg.metadata_prefetch);
+  EXPECT_EQ(cfg.meta_cache_max_bytes, 67108864ULL);
+  EXPECT_EQ(cfg.peer_cache_listen_addr, "127.0.0.1:19876");
+  EXPECT_EQ(cfg.peer_cache_peers, "10.0.0.1:19876,10.0.0.2:19876");
+  EXPECT_EQ(cfg.peer_cache_timeout_ms, 200ULL);
+  EXPECT_EQ(cfg.peer_cache_secret, "s3cr3t");
+
+  std::string serialized = cfg.to_json();
+  CloudDriveConfig cfg2;
+  ASSERT_EQ(parse_cloud_drive_config(serialized, &cfg2, &err), 0) << err;
+  EXPECT_EQ(cfg2.footer_prefetch_size, 131072ULL);
+  EXPECT_EQ(cfg2.range_coalesce_gap_bytes, 262144ULL);
+  EXPECT_EQ(cfg2.range_coalesce_window_ms, 8ULL);
+  EXPECT_EQ(cfg2.read_cache_compress, "auto");
+  EXPECT_FALSE(cfg2.happy_eyeballs);
+  EXPECT_TRUE(cfg2.http3_early_data);
+  EXPECT_EQ(cfg2.slow_op_threshold_ms, 1500ULL);
+  EXPECT_EQ(cfg2.shm_ring_socket_path, "/tmp/test-ring.sock");
+  EXPECT_EQ(cfg2.shm_ring_arena_bytes, 16777216ULL);
+  EXPECT_TRUE(cfg2.metadata_prefetch);
+  EXPECT_EQ(cfg2.meta_cache_max_bytes, 67108864ULL);
+  EXPECT_EQ(cfg2.peer_cache_listen_addr, "127.0.0.1:19876");
+  EXPECT_EQ(cfg2.peer_cache_peers, "10.0.0.1:19876,10.0.0.2:19876");
+  EXPECT_EQ(cfg2.peer_cache_timeout_ms, 200ULL);
+  EXPECT_EQ(cfg2.peer_cache_secret, "s3cr3t");
+
+  // Invalid read_cache_compress rejected cleanly.
+  CloudDriveConfig bad = cfg;
+  bad.read_cache_compress = "zstd";
+  EXPECT_EQ(bad.finalize(&err), -EINVAL);
+}
+
+TEST(CloudDriveRoadmapP1Test, P1_1_FooterPinningAndRangeCoalescing) {
+  TempDirGuard tmp("ossfs2-p1-footer");
+  // 1. SparseReadCache footer pinning prefers evicting unpinned entries first.
+  {
+    SparseReadCache rc(tmp.path + "/pin_rc", /*max_bytes=*/256 * 1024,
+                       /*block_size=*/64 * 1024, /*min_free_bytes=*/0);
+    ASSERT_EQ(rc.init(), 0);
+    std::string b1(128 * 1024, 'A');
+    std::string b2(128 * 1024, 'B');
+    std::string b3(128 * 1024, 'C');
+    ASSERT_EQ(rc.write_aligned_blocks("k_footer", "id1", b1.size(), 0,
+                                      b1.data(), b1.size()),
+              0);
+    EXPECT_TRUE(rc.pin_footer("k_footer"));
+    EXPECT_TRUE(rc.is_footer_pinned("k_footer"));
+    ASSERT_EQ(rc.write_aligned_blocks("k_normal", "id2", b2.size(), 0,
+                                      b2.data(), b2.size()),
+              0);
+    // Writing k_new exceeds 256 KiB cap -> must evict k_normal before k_footer!
+    ASSERT_EQ(rc.write_aligned_blocks("k_new", "id3", b3.size(), 0, b3.data(),
+                                      b3.size()),
+              0);
+    EXPECT_TRUE(rc.has_range("k_footer", b1.size(), 0, b1.size()));
+    EXPECT_FALSE(rc.has_range("k_normal", b2.size(), 0, b2.size()));
+    EXPECT_TRUE(rc.has_range("k_new", b3.size(), 0, b3.size()));
+  }
+
+  // 2. Store-level automatic footer prefetch on first read of Parquet-like file.
+  const size_t file_sz = 512 * 1024;
+  std::string file_data(file_sz, '\0');
+  for (size_t i = 0; i < file_sz; ++i) {
+    file_data[i] = static_cast<char>((i * 31 + 7) & 0xFF);
+  }
+  auto parse_range_hdr = [](const HttpRequest &req, uint64_t total,
+                            uint64_t *s_out, uint64_t *e_out) {
+    *s_out = 0;
+    *e_out = total - 1;
+    for (const auto &h : req.headers) {
+      if (strcasecmp(h.name.c_str(), "Range") == 0) {
+        unsigned long long s = 0, e = 0;
+        if (std::sscanf(h.value.c_str(), "bytes=%llu-%llu", &s, &e) == 2) {
+          *s_out = s;
+          *e_out = std::min<uint64_t>(e, total - 1);
+        }
+      }
+    }
+  };
+  {
+    auto cfg = make_test_gdrive_cfg();
+    cfg.read_cache = true;
+    cfg.read_cache_dir = tmp.path + "/store_rc";
+    cfg.read_cache_block_size = 64 * 1024;
+    cfg.footer_prefetch_size = 64 * 1024;
+    cfg.parallel_download = false;
+    cfg.small_file_prefetch = false;
+    auto shared = make_cloud_drive_shared(cfg);
+    DriveItem it;
+    it.id = "pq1";
+    it.name = "data.parquet";
+    it.size = file_sz;
+    it.version = "v1";
+    shared->id_cache->put("/", {"root", "/", "", true, 0, {}, ""});
+    shared->id_cache->put("/data.parquet", it);
+
+    std::atomic<int> dl_calls{0};
+    auto transport = std::make_unique<CallbackHttpTransport>(
+        [&](HttpRequest &req, HttpResponse &resp) -> int {
+          dl_calls.fetch_add(1);
+          uint64_t s = 0, e = 0;
+          parse_range_hdr(req, file_sz, &s, &e);
+          uint64_t len = e - s + 1;
+          resp.status = 206;
+          if (req.sink) {
+            req.sink->reset();
+            req.sink->write(file_data.data() + s, len);
+            resp.sink_bytes = len;
+          } else {
+            resp.body.assign(file_data.data() + s, len);
+          }
+          return 0;
+        });
+    auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport));
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+
+    // First read at offset 0 triggers footer prefetch of last 64 KiB + pins it.
+    std::string head(4096, '\0');
+    struct iovec hiov {
+      head.data(), head.size()
+    };
+    ASSERT_EQ(store.get_object_range("/data.parquet", &hiov, 1, 0),
+              static_cast<ssize_t>(head.size()));
+    EXPECT_EQ(head, file_data.substr(0, head.size()));
+    EXPECT_EQ(shared->footer_prefetches.load(), 1ULL);
+
+    // Subsequent footer read hits cache with ZERO extra network calls!
+    int calls_before_footer = dl_calls.load();
+    std::string foot(4096, '\0');
+    struct iovec fiov {
+      foot.data(), foot.size()
+    };
+    ASSERT_EQ(store.get_object_range("/data.parquet", &fiov, 1,
+                                     static_cast<off_t>(file_sz - 4096)),
+              static_cast<ssize_t>(foot.size()));
+    EXPECT_EQ(foot, file_data.substr(file_sz - 4096, 4096));
+    EXPECT_EQ(dl_calls.load(), calls_before_footer);
+  }
+
+  // 3. Nearby small-range coalescing: 4 concurrent 32 KiB reads separated by
+  //    64 KiB gaps merge into ONE single upstream Range GET!
+  {
+    auto cfg = make_test_gdrive_cfg();
+    cfg.read_cache = false;
+    cfg.range_coalesce_gap_bytes = 128 * 1024;
+    cfg.range_coalesce_window_ms = 25;
+    auto shared = make_cloud_drive_shared(cfg);
+    DriveItem it;
+    it.id = "col1";
+    it.name = "columns.parquet";
+    it.size = file_sz;
+    it.version = "v1";
+    shared->id_cache->put("/", {"root", "/", "", true, 0, {}, ""});
+    shared->id_cache->put("/columns.parquet", it);
+
+    std::atomic<int> dl_calls{0};
+    auto transport = std::make_unique<CallbackHttpTransport>(
+        [&](HttpRequest &req, HttpResponse &resp) -> int {
+          dl_calls.fetch_add(1);
+          uint64_t s = 0, e = 0;
+          parse_range_hdr(req, file_sz, &s, &e);
+          uint64_t len = e - s + 1;
+          resp.status = 206;
+          if (req.sink) {
+            req.sink->reset();
+            req.sink->write(file_data.data() + s, len);
+            resp.sink_bytes = len;
+          } else {
+            resp.body.assign(file_data.data() + s, len);
+          }
+          return 0;
+        });
+    auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport));
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+
+    const uint64_t offsets[4] = {0, 96 * 1024, 192 * 1024, 288 * 1024};
+    const size_t req_len = 32 * 1024;
+    std::vector<std::string> results(4, std::string(req_len, '\0'));
+    std::vector<ssize_t> rcs(4, -1);
+    std::vector<std::thread> ths;
+    for (int i = 0; i < 4; ++i) {
+      ths.emplace_back([&, i]() {
+        struct iovec iv {
+          results[i].data(), results[i].size()
+        };
+        rcs[i] = store.get_object_range("/columns.parquet", &iv, 1,
+                                        static_cast<off_t>(offsets[i]));
+      });
+    }
+    for (auto &t : ths) t.join();
+    for (int i = 0; i < 4; ++i) {
+      ASSERT_EQ(rcs[i], static_cast<ssize_t>(req_len));
+      EXPECT_EQ(results[i], file_data.substr(offsets[i], req_len));
+    }
+    EXPECT_EQ(dl_calls.load(), 1);
+    EXPECT_EQ(shared->coalesced_reads_merged.load(), 4ULL);
+    EXPECT_EQ(shared->coalesced_rpcs_saved.load(), 3ULL);
+  }
+}
+
+TEST(CloudDriveRoadmapP1Test, P1_2_Lz4CodecAndCompressedReadCache) {
+  // 1. Pure-C++ LZ4 codec unit tests (repetitive, structured, random, corrupt).
+  {
+    std::string text;
+    text.reserve(256 * 1024);
+    for (int i = 0; i < 4096; ++i) {
+      text += "{\"id\":" + std::to_string(i) +
+              ",\"role\":\"assistant\",\"status\":\"ok\",\"region\":\"us-east\"}\n";
+    }
+    EXPECT_TRUE(lz4_is_compressible_sample(
+        reinterpret_cast<const uint8_t *>(text.data()), text.size()));
+    std::vector<uint8_t> comp(lz4_compress_bound(text.size()));
+    size_t clen = 0;
+    ASSERT_EQ(lz4_compress_block(
+                  reinterpret_cast<const uint8_t *>(text.data()), text.size(),
+                  comp.data(), comp.size(), &clen),
+              0);
+    ASSERT_GT(clen, 0u);
+    EXPECT_LT(clen, text.size() / 4);  // >4x compression on JSON logs!
+    std::vector<uint8_t> decomp(text.size());
+    size_t dlen = 0;
+    ASSERT_EQ(lz4_decompress_block(comp.data(), clen, decomp.data(),
+                                   decomp.size(), &dlen),
+              0);
+    ASSERT_EQ(dlen, text.size());
+    EXPECT_EQ(std::memcmp(decomp.data(), text.data(), text.size()), 0);
+
+    // Corrupt / truncated input must fail safely without UB or OOB.
+    size_t bad_len = 0;
+    int bad = lz4_decompress_block(comp.data(), clen / 2, decomp.data(),
+                                   decomp.size(), &bad_len);
+    EXPECT_LT(bad, 0);
+  }
+  {
+    std::mt19937_64 rng(42);
+    std::vector<uint8_t> rnd(64 * 1024);
+    for (auto &b : rnd) b = static_cast<uint8_t>(rng() & 0xFF);
+    EXPECT_FALSE(lz4_is_compressible_sample(rnd.data(), rnd.size()));
+    std::vector<uint8_t> comp(lz4_compress_bound(rnd.size()));
+    size_t clen = 0;
+    ASSERT_EQ(lz4_compress_block(rnd.data(), rnd.size(), comp.data(),
+                                 comp.size(), &clen),
+              0);
+    ASSERT_GT(clen, 0u);
+    std::vector<uint8_t> decomp(rnd.size());
+    size_t dlen = 0;
+    ASSERT_EQ(lz4_decompress_block(comp.data(), clen, decomp.data(),
+                                   decomp.size(), &dlen),
+              0);
+    ASSERT_EQ(dlen, rnd.size());
+    EXPECT_EQ(decomp, rnd);
+  }
+
+  // 2. SparseReadCache auto mode: compresses text (saves >75% disk, disables
+  //    passthrough), skips random binary (keeps passthrough/bypass intact!),
+  //    and survives restart from .meta v2!
+  TempDirGuard tmp("ossfs2-p1-lz4");
+  const size_t blk_sz = 256 * 1024;
+  std::string text_blob;
+  while (text_blob.size() < 2 * blk_sz) {
+    text_blob += "SELECT user_id, event_type, latency_ms FROM cloud_events WHERE ok=1;\n";
+  }
+  text_blob.resize(2 * blk_sz);
+
+  std::mt19937_64 rng(1337);
+  std::string rand_blob(blk_sz, '\0');
+  for (auto &c : rand_blob) c = static_cast<char>(rng() & 0xFF);
+
+  {
+    SparseReadCache rc(tmp.path + "/rc", /*max_bytes=*/16 * 1024 * 1024, blk_sz,
+                       /*min_free_bytes=*/0, /*fsync=*/false,
+                       SparseReadCache::CompressMode::kAuto);
+    ASSERT_EQ(rc.init(), 0);
+
+    ASSERT_EQ(rc.write_aligned_blocks("k_text", "id_text", text_blob.size(), 0,
+                                      text_blob.data(), text_blob.size()),
+              0);
+    EXPECT_GT(rc.compressed_raw_bytes(), 0ULL);
+    EXPECT_LT(rc.compressed_disk_bytes(), text_blob.size() / 4);
+    // Compressed entries auto-exclude FUSE_PASSTHROUGH / libossfs2_bypass.so.
+    int pfd = -1;
+    off_t poff = 0;
+    EXPECT_EQ(rc.open_cached_range_fd("k_text", text_blob.size(), 0, 4096, &pfd,
+                                      &poff),
+              -ENOENT);
+    EXPECT_EQ(rc.open_fully_cached_fd("k_text", text_blob.size(), &pfd), -ENOENT);
+    std::string fpath;
+    EXPECT_FALSE(
+        rc.get_fully_cached_file_path("k_text", text_blob.size(), &fpath));
+
+    // Transparent read_to_iov across block boundary returns exact data!
+    std::string got_mid(100000, '\0');
+    struct iovec iv {
+      got_mid.data(), got_mid.size()
+    };
+    ASSERT_EQ(rc.read_to_iov("k_text", text_blob.size(), blk_sz - 30000, &iv, 1),
+              static_cast<ssize_t>(got_mid.size()));
+    EXPECT_EQ(got_mid, text_blob.substr(blk_sz - 30000, got_mid.size()));
+
+    // Incompressible binary skips LZ4 and keeps passthrough + bypass intact!
+    ASSERT_EQ(rc.write_aligned_blocks("k_rand", "id_rand", rand_blob.size(), 0,
+                                      rand_blob.data(), rand_blob.size()),
+              0);
+    EXPECT_GE(rc.compression_skipped_blocks(), 1ULL);
+    ASSERT_EQ(rc.open_fully_cached_fd("k_rand", rand_blob.size(), &pfd), 0);
+    ASSERT_GE(pfd, 0);
+    ::close(pfd);
+    EXPECT_TRUE(
+        rc.get_fully_cached_file_path("k_rand", rand_blob.size(), &fpath));
+    EXPECT_FALSE(fpath.empty());
+    rc.flush_dirty_meta();
+  }
+
+  // Reopen from disk (.meta v2): compressed text block still reads byte-exact!
+  {
+    SparseReadCache rc2(tmp.path + "/rc", /*max_bytes=*/16 * 1024 * 1024, blk_sz,
+                        /*min_free_bytes=*/0, /*fsync=*/false,
+                        SparseReadCache::CompressMode::kAuto);
+    ASSERT_EQ(rc2.init(), 0);
+    std::string got(text_blob.size(), '\0');
+    struct iovec iv {
+      got.data(), got.size()
+    };
+    ASSERT_EQ(rc2.read_to_iov("k_text", text_blob.size(), 0, &iv, 1),
+              static_cast<ssize_t>(text_blob.size()));
+    EXPECT_EQ(got, text_blob);
+
+    // read_to_fd also transparently decompresses into a destination file.
+    int dst = ::open((tmp.path + "/out.txt").c_str(),
+                     O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    ASSERT_GE(dst, 0);
+    DEFER(::close(dst));
+    ASSERT_EQ(rc2.read_to_fd("k_text", text_blob.size(), dst, 0, 12345, 65536),
+              65536);
+    std::string check_fd(65536, '\0');
+    ASSERT_EQ(::pread(dst, check_fd.data(), check_fd.size(), 0), 65536);
+    EXPECT_EQ(check_fd, text_blob.substr(12345, 65536));
+  }
+}
+
+TEST(CloudDriveRoadmapP1Test, P1_3_HappyEyeballsAndSlowOpBreakdown) {
+  // 1. RFC 8305 IPv6 / IPv4 interleaving.
+  std::vector<std::string> raw = {"1.1.1.1", "2.2.2.2", "2001:db8::1",
+                                  "2001:db8::2", "3.3.3.3"};
+  auto interleaved = interleave_happy_eyeballs_ips(raw, true);
+  std::vector<std::string> expected = {"2001:db8::1", "1.1.1.1", "2001:db8::2",
+                                       "2.2.2.2", "3.3.3.3"};
+  EXPECT_EQ(interleaved, expected);
+
+  // 2. Real loopback Happy Eyeballs connect racing around dead address to live listener.
+  int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  ASSERT_GE(lfd, 0);
+  DEFER(::close(lfd));
+  sockaddr_in sin{};
+  sin.sin_family = AF_INET;
+  sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sin.sin_port = 0;
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<sockaddr *>(&sin), sizeof(sin)), 0);
+  ASSERT_EQ(::listen(lfd, 8), 0);
+  socklen_t slen = sizeof(sin);
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr *>(&sin), &slen), 0);
+  uint16_t port = ntohs(sin.sin_port);
+
+  // Put an immediately-refused / unreachable address first (::1 if unused or
+  // invalid literal), followed by 127.0.0.1 -> must connect to 127.0.0.1!
+  std::vector<std::string> cands = {"::1", "127.0.0.1"};
+  std::string connected_ip;
+  int cfd = happy_eyeballs_connect_tcp(cands, port, 2000000ULL, 50ULL,
+                                       &connected_ip);
+  ASSERT_GE(cfd, 0);
+  EXPECT_EQ(connected_ip, "127.0.0.1");
+  ::close(cfd);
+
+  // 3. Slow-Op Breakdown logging & latency histogram buckets.
+  auto cfg = make_test_gdrive_cfg();
+  cfg.slow_op_threshold_ms = 20;
+  auto shared = make_cloud_drive_shared(cfg);
+  DriveItem it;
+  it.id = "slow1";
+  it.name = "slow.bin";
+  it.size = 16;
+  it.version = "v1";
+  shared->id_cache->put("/", {"root", "/", "", true, 0, {}, ""});
+  shared->id_cache->put("/slow.bin", it);
+
+  auto transport = std::make_unique<CallbackHttpTransport>(
+      [](HttpRequest &req, HttpResponse &resp) -> int {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        resp.status = 206;
+        const char *d = "0123456789abcdef";
+        if (req.sink) {
+          req.sink->reset();
+          req.sink->write(d, 16);
+          resp.sink_bytes = 16;
+        }
+        return 0;
+      });
+  auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport));
+  CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+  char buf[16];
+  struct iovec iv {
+    buf, sizeof(buf)
+  };
+  ASSERT_EQ(store.get_object_range("/slow.bin", &iv, 1, 0), 16);
+  EXPECT_EQ(shared->slow_ops_total.load(), 1ULL);
+  uint64_t total_buckets = 0;
+  for (int i = 0; i < 6; ++i) {
+    total_buckets += shared->op_latency_buckets[i].load();
+  }
+  EXPECT_GE(total_buckets, 1ULL);
+}
+
+TEST(CloudDriveRoadmapP1Test, P1_4_ShmRingServerAndUsrbioClientE2E) {
+  TempDirGuard tmp("ossfs2-p1-shmring");
+  const std::string sock_path = tmp.path + "/usrbio.sock";
+
+  // Locate libossfs2_bypass.so next to the running ossfs2-test binary.
+  char exe_buf[PATH_MAX] = {};
+  ssize_t exe_n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+  ASSERT_GT(exe_n, 0);
+  fs::path bypass_so = fs::path(exe_buf).parent_path() / "libossfs2_bypass.so";
+  if (!fs::exists(bypass_so)) {
+    GTEST_SKIP() << "libossfs2_bypass.so not built at " << bypass_so;
+  }
+  void *dl = ::dlopen(bypass_so.c_str(), RTLD_NOW | RTLD_LOCAL);
+  ASSERT_NE(dl, nullptr) << ::dlerror();
+  DEFER(::dlclose(dl));
+
+  using FnConnect = struct Ossfs2UsrbioCtx *(*)(const char *);
+  using FnClose = void (*)(struct Ossfs2UsrbioCtx *);
+  using FnArena = void *(*)(struct Ossfs2UsrbioCtx *, size_t *);
+  using FnSubStat = int (*)(struct Ossfs2UsrbioCtx *, const char *, uint64_t);
+  using FnFlush = int (*)(struct Ossfs2UsrbioCtx *);
+  using FnWaitCqe = int (*)(struct Ossfs2UsrbioCtx *, struct Ossfs2ShmCqe *,
+                            int);
+  using FnReadBatch = int (*)(struct Ossfs2UsrbioCtx *,
+                              struct Ossfs2UsrbioReadReq *, int, int);
+
+  auto fn_connect =
+      reinterpret_cast<FnConnect>(::dlsym(dl, "ossfs2_usrbio_connect"));
+  auto fn_close = reinterpret_cast<FnClose>(::dlsym(dl, "ossfs2_usrbio_close"));
+  auto fn_arena = reinterpret_cast<FnArena>(::dlsym(dl, "ossfs2_usrbio_arena"));
+  auto fn_sub_stat =
+      reinterpret_cast<FnSubStat>(::dlsym(dl, "ossfs2_usrbio_submit_stat"));
+  auto fn_flush = reinterpret_cast<FnFlush>(::dlsym(dl, "ossfs2_usrbio_flush"));
+  auto fn_wait_cqe =
+      reinterpret_cast<FnWaitCqe>(::dlsym(dl, "ossfs2_usrbio_wait_cqe"));
+  auto fn_read_batch =
+      reinterpret_cast<FnReadBatch>(::dlsym(dl, "ossfs2_usrbio_read_batch"));
+  ASSERT_NE(fn_connect, nullptr);
+  ASSERT_NE(fn_read_batch, nullptr);
+
+  auto cfg = make_test_gdrive_cfg();
+  cfg.read_cache = true;
+  cfg.read_cache_dir = tmp.path + "/rc";
+  cfg.read_cache_block_size = 256 * 1024;
+  cfg.shm_ring_socket_path = sock_path;
+  cfg.shm_ring_arena_bytes = 4 * 1024 * 1024;
+  auto shared = make_cloud_drive_shared(cfg);
+  ASSERT_NE(shared->shm_ring_server, nullptr);
+  ASSERT_TRUE(shared->shm_ring_server->running());
+
+  // Pre-populate a 2 MiB cached file for the zero-copy fast path.
+  const size_t fsz = 2 * 1024 * 1024;
+  std::string payload(fsz, '\0');
+  for (size_t i = 0; i < fsz; ++i) {
+    payload[i] = static_cast<char>((i * 131 + 17) & 0xFF);
+  }
+  DriveItem cached_item;
+  cached_item.id = "shm_f1";
+  cached_item.name = "weights.bin";
+  cached_item.size = fsz;
+  cached_item.version = "v1";
+  shared->id_cache->put("/", {"root", "/", "", true, 0, {}, ""});
+  shared->id_cache->put("/weights.bin", cached_item);
+  std::string rc_key = SparseReadCache::make_key(cfg.provider, cached_item.id,
+                                                 cached_item.version);
+  ASSERT_EQ(shared->read_cache->write_aligned_blocks(
+                rc_key, cached_item.id, fsz, 0, payload.data(), payload.size()),
+            0);
+
+  // Also wire an uncached fallback file via admin_store_factory.
+  std::string uncached_data = "hello-from-uncached-store-fallback!";
+  DriveItem uncached_item;
+  uncached_item.id = "shm_f2";
+  uncached_item.name = "cold.txt";
+  uncached_item.size = uncached_data.size();
+  uncached_item.version = "v2";
+  shared->id_cache->put("/cold.txt", uncached_item);
+  {
+    std::lock_guard<std::mutex> lk(shared->admin_rpc_mu);
+    shared->admin_store_factory = [shared, cfg, uncached_data]() {
+      auto t = std::make_unique<CallbackHttpTransport>(
+          [uncached_data](HttpRequest &req, HttpResponse &resp) -> int {
+            resp.status = 206;
+            if (req.sink) {
+              req.sink->reset();
+              req.sink->write(uncached_data.data(), uncached_data.size());
+              resp.sink_bytes = uncached_data.size();
+            }
+            return 0;
+          });
+      auto api = new_google_drive_api(cfg, shared->tokens, std::move(t));
+      return std::make_unique<CloudDriveStore>(shared, std::move(api),
+                                               ObjStoreOptions{});
+    };
+  }
+
+  struct Ossfs2UsrbioCtx *cli = fn_connect(sock_path.c_str());
+  ASSERT_NE(cli, nullptr);
+  DEFER(fn_close(cli));
+
+  size_t arena_sz = 0;
+  uint8_t *arena = static_cast<uint8_t *>(fn_arena(cli, &arena_sz));
+  ASSERT_NE(arena, nullptr);
+  EXPECT_GE(arena_sz, 4ULL * 1024 * 1024);
+
+  // 1. STAT via SHM ring.
+  ASSERT_EQ(fn_sub_stat(cli, "/weights.bin", 100), 0);
+  ASSERT_EQ(fn_flush(cli), 0);
+  struct Ossfs2ShmCqe cqe {};
+  ASSERT_EQ(fn_wait_cqe(cli, &cqe, 3000), 0);
+  EXPECT_EQ(cqe.user_data, 100ULL);
+  EXPECT_EQ(cqe.result, static_cast<int64_t>(fsz));
+
+  // 2. 32-op batched zero-copy read directly into memfd arena!
+  constexpr int kBatch = 32;
+  struct Ossfs2UsrbioReadReq reqs[kBatch] = {};
+  for (int i = 0; i < kBatch; ++i) {
+    reqs[i].path = "/weights.bin";
+    reqs[i].offset = static_cast<uint64_t>(i) * 65536ULL;
+    reqs[i].length = 65536U;
+    reqs[i].arena_offset = static_cast<uint32_t>(i) * 65536U;
+    reqs[i].user_data = static_cast<uint64_t>(i + 1);
+    reqs[i].result = -1;
+  }
+  ASSERT_EQ(fn_read_batch(cli, reqs, kBatch, 5000), kBatch);
+  for (int i = 0; i < kBatch; ++i) {
+    ASSERT_EQ(reqs[i].result, 65536);
+    EXPECT_EQ(std::memcmp(arena + reqs[i].arena_offset,
+                          payload.data() + reqs[i].offset, reqs[i].length),
+              0);
+  }
+
+  // 3. Uncached fallback read via admin_store_factory.
+  struct Ossfs2UsrbioReadReq ureq = {};
+  ureq.path = "/cold.txt";
+  ureq.offset = 0;
+  ureq.length = static_cast<uint32_t>(uncached_data.size());
+  ureq.arena_offset = 0;
+  ureq.user_data = 999;
+  ureq.result = -1;
+  ASSERT_EQ(fn_read_batch(cli, &ureq, 1, 5000), 1);
+  ASSERT_EQ(ureq.result, static_cast<ssize_t>(uncached_data.size()));
+  EXPECT_EQ(std::memcmp(arena, uncached_data.data(), uncached_data.size()), 0);
+  EXPECT_GE(shared->shm_ring_server->total_ops(), 34ULL);
+  EXPECT_GE(shared->shm_ring_server->total_bytes(), fsz + uncached_data.size());
+}
+
+TEST(CloudDriveRoadmapP1Test, P1_5_MetaByteBudgetMetadataPrefetchAndPeerCacheCluster) {
+  // 1. IdPathCache byte-budget enforcement.
+  {
+    IdPathCache cache(/*dir_ttl=*/60000000ULL, /*file_ttl=*/60000000ULL,
+                      /*max_entries=*/10000, /*retain=*/false, /*ci=*/false,
+                      /*neg=*/0, /*block_norm=*/false,
+                      /*max_bytes=*/16 * 1024);
+    cache.put("/", {"root", "/", "", true, 0, {}, ""});
+    for (int i = 0; i < 200; ++i) {
+      DriveItem f;
+      f.id = "id_" + std::to_string(i) + "_padding_string_for_bytes";
+      f.name = "long_filename_" + std::to_string(i) + ".parquet";
+      f.version = "etag_version_hash_" + std::to_string(i);
+      f.is_dir = false;
+      cache.put("/" + f.name, f);
+    }
+    EXPECT_LE(cache.estimated_bytes(), 18ULL * 1024);
+    EXPECT_LT(cache.size(), 120u);
+    DriveItem root_check;
+    EXPECT_TRUE(cache.get("/", &root_check));
+  }
+
+  // 2. Active-dir async 1-level metadata prefetch after list_dir("/").
+  {
+    auto cfg = make_test_gdrive_cfg();
+    cfg.metadata_prefetch = true;
+    auto shared = make_cloud_drive_shared(cfg);
+    shared->id_cache->put("/", {"root", "/", "", true, 0, {}, ""});
+
+    auto transport = std::make_unique<CallbackHttpTransport>(
+        [](HttpRequest &req, HttpResponse &resp) -> int {
+          resp.status = 200;
+          if (req.url.find("%27root%27") != std::string::npos ||
+              req.url.find("'root'") != std::string::npos) {
+            resp.body = R"({"files":[
+              {"id":"sub1","name":"dirA","mimeType":"application/vnd.google-apps.folder"},
+              {"id":"sub2","name":"dirB","mimeType":"application/vnd.google-apps.folder"}
+            ]})";
+          } else if (req.url.find("sub1") != std::string::npos) {
+            resp.body = R"({"files":[
+              {"id":"deep1","name":"a.txt","mimeType":"text/plain","size":"10"}
+            ]})";
+          } else if (req.url.find("sub2") != std::string::npos) {
+            resp.body = R"({"files":[
+              {"id":"deep2","name":"b.txt","mimeType":"text/plain","size":"20"}
+            ]})";
+          } else {
+            resp.body = R"({"files":[]})";
+          }
+          return 0;
+        });
+    auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport));
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+    ObjectList entries;
+    ASSERT_EQ(store.list_dir("/", entries, nullptr), 0);
+    EXPECT_EQ(entries.size(), 2u);
+    EXPECT_GE(shared->meta_prefetch_runs.load(), 2ULL);
+    DriveItem deep_a, deep_b;
+    EXPECT_TRUE(shared->id_cache->get("/dirA/a.txt", &deep_a));
+    EXPECT_TRUE(shared->id_cache->get("/dirB/b.txt", &deep_b));
+    EXPECT_EQ(deep_a.size, 10ULL);
+    EXPECT_EQ(deep_b.size, 20ULL);
+  }
+
+  // 3. Real 2-node LAN PeerCacheCluster over loopback sendfile() + cloud fallback.
+  TempDirGuard tmp("ossfs2-p1-peer");
+  const size_t blk_sz = 256 * 1024;
+  const size_t fsz = 2 * blk_sz;
+  std::string data_a(fsz, '\0');
+  for (size_t i = 0; i < fsz; ++i) {
+    data_a[i] = static_cast<char>((i * 73 + 5) & 0xFF);
+  }
+
+  auto cfg_a = make_test_gdrive_cfg();
+  cfg_a.read_cache = true;
+  cfg_a.read_cache_dir = tmp.path + "/rc_a";
+  cfg_a.read_cache_block_size = blk_sz;
+  cfg_a.peer_cache_listen_addr = "127.0.0.1:0";
+  cfg_a.peer_cache_secret = "cluster-key-42";
+  auto shared_a = make_cloud_drive_shared(cfg_a);
+  ASSERT_NE(shared_a->peer_cache, nullptr);
+  ASSERT_TRUE(shared_a->peer_cache->running());
+  std::string addr_a = shared_a->peer_cache->bound_addr();
+  ASSERT_FALSE(addr_a.empty());
+
+  DriveItem item_a;
+  item_a.id = "peer_f1";
+  item_a.name = "shared_dataset.bin";
+  item_a.size = fsz;
+  item_a.version = "v1";
+  std::string rc_key = SparseReadCache::make_key(cfg_a.provider, item_a.id,
+                                                 item_a.version);
+  ASSERT_EQ(shared_a->read_cache->write_aligned_blocks(
+                rc_key, item_a.id, fsz, 0, data_a.data(), data_a.size()),
+            0);
+
+  // Node B lists Node A as peer; reading /shared_dataset.bin must hit Node A
+  // with ZERO cloud origin GETs!
+  auto cfg_b = make_test_gdrive_cfg();
+  cfg_b.read_cache = true;
+  cfg_b.read_cache_dir = tmp.path + "/rc_b";
+  cfg_b.read_cache_block_size = blk_sz;
+  cfg_b.peer_cache_peers = addr_a;
+  cfg_b.peer_cache_timeout_ms = 500;
+  cfg_b.peer_cache_secret = "cluster-key-42";
+  cfg_b.parallel_download = false;
+  cfg_b.small_file_prefetch = false;
+  auto shared_b = make_cloud_drive_shared(cfg_b);
+  ASSERT_NE(shared_b->peer_cache, nullptr);
+  shared_b->id_cache->put("/", {"root", "/", "", true, 0, {}, ""});
+  shared_b->id_cache->put("/shared_dataset.bin", item_a);
+
+  std::string fallback_data(blk_sz, 'Z');
+  DriveItem item_fb;
+  item_fb.id = "peer_f2";
+  item_fb.name = "origin_only.bin";
+  item_fb.size = fallback_data.size();
+  item_fb.version = "v1";
+  shared_b->id_cache->put("/origin_only.bin", item_fb);
+
+  std::atomic<int> cloud_downloads{0};
+  auto transport_b = std::make_unique<CallbackHttpTransport>(
+      [&](HttpRequest &req, HttpResponse &resp) -> int {
+        cloud_downloads.fetch_add(1);
+        resp.status = 206;
+        if (req.sink) {
+          req.sink->reset();
+          req.sink->write(fallback_data.data(), fallback_data.size());
+          resp.sink_bytes = fallback_data.size();
+        }
+        return 0;
+      });
+  auto api_b = new_google_drive_api(cfg_b, shared_b->tokens, std::move(transport_b));
+  CloudDriveStore store_b(shared_b, std::move(api_b), ObjStoreOptions{});
+
+  std::string got_b(fsz, '\0');
+  struct iovec iv_b {
+    got_b.data(), got_b.size()
+  };
+  ASSERT_EQ(store_b.get_object_range("/shared_dataset.bin", &iv_b, 1, 0),
+            static_cast<ssize_t>(fsz));
+  EXPECT_EQ(got_b, data_a);
+  EXPECT_EQ(cloud_downloads.load(), 0);
+  EXPECT_EQ(shared_b->peer_cache->hits(), 2ULL);
+  EXPECT_EQ(shared_a->peer_cache->served_requests(), 2ULL);
+  EXPECT_EQ(shared_a->peer_cache->served_bytes(), fsz);
+
+  // Stop Node A -> Node B gracefully falls back to cloud origin for origin_only.bin!
+  shared_a->peer_cache->stop();
+  std::string got_fb(blk_sz, '\0');
+  struct iovec iv_fb {
+    got_fb.data(), got_fb.size()
+  };
+  ASSERT_EQ(store_b.get_object_range("/origin_only.bin", &iv_fb, 1, 0),
+            static_cast<ssize_t>(blk_sz));
+  EXPECT_EQ(got_fb, fallback_data);
+  EXPECT_EQ(cloud_downloads.load(), 1);
+  EXPECT_GE(shared_b->peer_cache->misses(), 1ULL);
 }
 
 }  // namespace

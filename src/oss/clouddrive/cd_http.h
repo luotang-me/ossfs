@@ -313,6 +313,7 @@ struct HttpTransportStats {
   uint64_t zero_copy_splice_bytes = 0;
   uint64_t ktls_connections = 0;
   uint64_t curl_shards = 0;
+  uint64_t early_data_requests = 0;
 };
 
 // Sends one HTTP request. Implementations do not retry on HTTP status codes;
@@ -386,6 +387,10 @@ struct PhotonTransportOptions {
   uint64_t max_recv_speed = 0;
   // Opt-in HTTP/3 (QUIC) on libcurl transport with graceful HTTP/2 fallback.
   bool enable_http3 = false;
+  // P1-3: Happy Eyeballs v2 (RFC 8305) 250ms staggered dual-stack racing and
+  // HTTP/3 0-RTT Early Data (CURLSSLOPT_EARLYDATA) on idempotent GET/HEAD.
+  bool happy_eyeballs = false;
+  bool http3_early_data = false;
   // High-speed network tuning (P0/P1/P2):
   // Reusable I/O buffer size in bytes (default 256 KiB; range 64 KiB..4 MiB).
   size_t io_buffer_size = 256 * 1024;
@@ -431,6 +436,17 @@ bool photon_ktls_compiled_in();
 // (default 0 = release all idle slabs) under memory pressure. Returns bytes freed.
 size_t trim_io_buffer_pool(size_t target_bytes = 0);
 size_t io_buffer_pool_bytes();
+
+// P1-3 Happy Eyeballs v2 (RFC 8305) helpers:
+// Interleaves IPv6 and IPv4 address strings (preferring IPv6 first by default)
+// and races non-blocking TCP connects staggered by stagger_ms (default 250ms),
+// returning the first connected socket fd (with O_CLOEXEC) or negative errno.
+std::vector<std::string> interleave_happy_eyeballs_ips(
+    const std::vector<std::string> &ips, bool prefer_ipv6 = true);
+int happy_eyeballs_connect_tcp(const std::vector<std::string> &ordered_ips,
+                               uint16_t port, uint64_t timeout_us,
+                               uint64_t stagger_ms = 250,
+                               std::string *connected_ip_out = nullptr);
 
 // Latency- and failure-aware endpoint selector for multi-IP DNS records
 // (e.g. Baidu d.pcs.baidu.com / nd7.baidupcs.com, Graph/Google CDNs).

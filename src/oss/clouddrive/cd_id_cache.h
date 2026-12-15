@@ -50,7 +50,7 @@ class IdPathCache {
   IdPathCache(uint64_t dir_ttl_us, uint64_t file_ttl_us,
               size_t max_entries = 1 << 20, bool retain_expired = false,
               bool case_insensitive = false, uint64_t negative_ttl_us = 0,
-              bool block_norm_dupes = false);
+              bool block_norm_dupes = false, uint64_t max_bytes = 0);
 
   LookupStatus lookup(const std::string &path, DriveItem *out);
   bool get(const std::string &path, DriveItem *out);
@@ -188,6 +188,10 @@ class IdPathCache {
   // non-root file entries (preserving "/" and directories) under memory
   // pressure. Returns the number of evicted entries.
   size_t trim_for_memory_pressure(double evict_fraction = 0.25);
+  uint64_t estimated_bytes();
+  uint64_t max_bytes() const {
+    return max_bytes_;
+  }
   uint64_t total_cached_file_bytes();
   uint64_t mutation_version() const {
     return mutation_version_.load(std::memory_order_relaxed);
@@ -201,6 +205,7 @@ class IdPathCache {
   };
 
   static uint64_t now_us();
+  static uint64_t estimate_entry_bytes(const std::string &path, const Entry &e);
   void ensure_capacity_locked(const std::string &path, uint64_t now);
   void erase_id_index_locked(const std::string &path, const Entry &e);
   void put_locked(const std::string &path, const DriveItem &item, uint64_t now);
@@ -219,11 +224,13 @@ class IdPathCache {
   const uint64_t file_ttl_us_;
   const uint64_t negative_ttl_us_;
   const size_t max_entries_;
+  const uint64_t max_bytes_;
   const bool retain_expired_;
   const bool case_insensitive_;
   const bool block_norm_dupes_;
 
   std::shared_mutex mu_;
+  uint64_t estimated_bytes_ = 0;
   std::map<std::string, Entry> map_;
   // Reverse index: immutable remote item ID -> cached normalized path.
   std::unordered_map<std::string, std::string> id_to_path_;

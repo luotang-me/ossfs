@@ -68,10 +68,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/un.h>
 #include <sys/xattr.h>
+#include <poll.h>
 #include <unistd.h>
+
+#include "ossfs2_shm_ring.h"
 
 #ifndef FUSE_SUPER_MAGIC
 #define FUSE_SUPER_MAGIC 0x65735546
@@ -623,4 +629,269 @@ static void ossfs2_bypass_fini(void) {
       (void)wn;
     }
   }
+}
+
+/* ==================== P1-4: 3FS USRBIO-style SHM Ring Client API ==================== */
+
+struct Ossfs2UsrbioCtx {
+  int sock_fd;
+  int shm_fd;
+  int sq_efd;
+  int cq_efd;
+  void *map_ptr;
+  size_t map_size;
+  struct Ossfs2ShmRingHeader *hdr;
+  uint8_t *arena;
+  size_t arena_size;
+};
+
+__attribute__((visibility("default")))
+struct Ossfs2UsrbioCtx *ossfs2_usrbio_connect(const char *sock_path) {
+  if (!sock_path || sock_path[0] == '\0') {
+    errno = EINVAL;
+    return NULL;
+  }
+  size_t slen = strlen(sock_path);
+  struct sockaddr_un addr;
+  if (slen >= sizeof(addr.sun_path)) {
+    errno = ENAMETOOLONG;
+    return NULL;
+  }
+
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return NULL;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  memcpy(addr.sun_path, sock_path, slen);
+  if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    int e = errno;
+    close(fd);
+    errno = e;
+    return NULL;
+  }
+
+  struct Ossfs2ShmHandshake hs;
+  memset(&hs, 0, sizeof(hs));
+  struct iovec iov;
+  iov.iov_base = &hs;
+  iov.iov_len = sizeof(hs);
+  union {
+    char buf[CMSG_SPACE(sizeof(int) * 3)];
+    struct cmsghdr align;
+  } u;
+  memset(&u, 0, sizeof(u));
+  struct msghdr msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = u.buf;
+  msg.msg_controllen = sizeof(u.buf);
+
+  ssize_t n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+  if (n != (ssize_t)sizeof(hs) || hs.magic != OSSFS2_SHM_RING_MAGIC ||
+      hs.version != OSSFS2_SHM_RING_VERSION ||
+      hs.total_map_size < sizeof(struct Ossfs2ShmRingHeader)) {
+    close(fd);
+    errno = EPROTO;
+    return NULL;
+  }
+
+  int fds[3] = {-1, -1, -1};
+  struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+  if (cmsg && cmsg->cmsg_level == SOL_SOCKET &&
+      cmsg->cmsg_type == SCM_RIGHTS &&
+      cmsg->cmsg_len >= CMSG_LEN(sizeof(fds))) {
+    memcpy(fds, CMSG_DATA(cmsg), sizeof(fds));
+  }
+  if (fds[0] < 0 || fds[1] < 0 || fds[2] < 0) {
+    if (fds[0] >= 0) close(fds[0]);
+    if (fds[1] >= 0) close(fds[1]);
+    if (fds[2] >= 0) close(fds[2]);
+    close(fd);
+    errno = EPROTO;
+    return NULL;
+  }
+
+  void *map_ptr = mmap(NULL, (size_t)hs.total_map_size, PROT_READ | PROT_WRITE,
+                       MAP_SHARED, fds[0], 0);
+  if (map_ptr == MAP_FAILED) {
+    int e = errno;
+    close(fds[0]);
+    close(fds[1]);
+    close(fds[2]);
+    close(fd);
+    errno = e;
+    return NULL;
+  }
+
+  struct Ossfs2ShmRingHeader *hdr = (struct Ossfs2ShmRingHeader *)map_ptr;
+  if (hdr->magic != OSSFS2_SHM_RING_MAGIC ||
+      hdr->ring_cap != OSSFS2_SHM_RING_CAP ||
+      (uint64_t)hdr->arena_offset + hdr->arena_size > hs.total_map_size) {
+    munmap(map_ptr, (size_t)hs.total_map_size);
+    close(fds[0]);
+    close(fds[1]);
+    close(fds[2]);
+    close(fd);
+    errno = EPROTO;
+    return NULL;
+  }
+
+  struct Ossfs2UsrbioCtx *ctx =
+      (struct Ossfs2UsrbioCtx *)calloc(1, sizeof(struct Ossfs2UsrbioCtx));
+  if (!ctx) {
+    munmap(map_ptr, (size_t)hs.total_map_size);
+    close(fds[0]);
+    close(fds[1]);
+    close(fds[2]);
+    close(fd);
+    errno = ENOMEM;
+    return NULL;
+  }
+  ctx->sock_fd = fd;
+  ctx->shm_fd = fds[0];
+  ctx->sq_efd = fds[1];
+  ctx->cq_efd = fds[2];
+  ctx->map_ptr = map_ptr;
+  ctx->map_size = (size_t)hs.total_map_size;
+  ctx->hdr = hdr;
+  ctx->arena = (uint8_t *)map_ptr + hdr->arena_offset;
+  ctx->arena_size = (size_t)hdr->arena_size;
+  return ctx;
+}
+
+__attribute__((visibility("default")))
+void ossfs2_usrbio_close(struct Ossfs2UsrbioCtx *ctx) {
+  if (!ctx) return;
+  if (ctx->map_ptr && ctx->map_ptr != MAP_FAILED) {
+    munmap(ctx->map_ptr, ctx->map_size);
+  }
+  if (ctx->sock_fd >= 0) close(ctx->sock_fd);
+  if (ctx->shm_fd >= 0) close(ctx->shm_fd);
+  if (ctx->sq_efd >= 0) close(ctx->sq_efd);
+  if (ctx->cq_efd >= 0) close(ctx->cq_efd);
+  free(ctx);
+}
+
+__attribute__((visibility("default")))
+void *ossfs2_usrbio_arena(struct Ossfs2UsrbioCtx *ctx, size_t *size_out) {
+  if (!ctx) return NULL;
+  if (size_out) *size_out = ctx->arena_size;
+  return ctx->arena;
+}
+
+static int usrbio_submit_common(struct Ossfs2UsrbioCtx *ctx, uint16_t op,
+                                const char *path, uint64_t offset,
+                                uint32_t length, uint32_t arena_offset,
+                                uint64_t user_data) {
+  if (!ctx || !ctx->hdr || !path) return -EINVAL;
+  if (!__atomic_load_n(&ctx->hdr->server_alive, __ATOMIC_ACQUIRE)) {
+    return -EPIPE;
+  }
+  size_t plen = strlen(path);
+  if (plen == 0 || plen >= OSSFS2_SHM_MAX_PATH) return -ENAMETOOLONG;
+  if (op == OSSFS2_SHM_OP_READ &&
+      (uint64_t)arena_offset + (uint64_t)length > ctx->arena_size) {
+    return -EINVAL;
+  }
+  uint32_t tail = __atomic_load_n(&ctx->hdr->sq_tail, __ATOMIC_RELAXED);
+  uint32_t head = __atomic_load_n(&ctx->hdr->sq_head, __ATOMIC_ACQUIRE);
+  if ((tail - head) >= OSSFS2_SHM_RING_CAP) return -EAGAIN;
+
+  struct Ossfs2ShmSqe *sqe = &ctx->hdr->sq[tail & OSSFS2_SHM_RING_MASK];
+  sqe->user_data = user_data;
+  sqe->offset = offset;
+  sqe->length = length;
+  sqe->arena_offset = arena_offset;
+  sqe->op = op;
+  sqe->flags = 0;
+  sqe->path_len = (uint32_t)plen;
+  memcpy(sqe->path, path, plen + 1);
+
+  __atomic_store_n(&ctx->hdr->sq_tail, tail + 1, __ATOMIC_RELEASE);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int ossfs2_usrbio_submit_read(struct Ossfs2UsrbioCtx *ctx, const char *path,
+                              uint64_t offset, uint32_t length,
+                              uint32_t arena_offset, uint64_t user_data) {
+  return usrbio_submit_common(ctx, OSSFS2_SHM_OP_READ, path, offset, length,
+                              arena_offset, user_data);
+}
+
+__attribute__((visibility("default")))
+int ossfs2_usrbio_submit_stat(struct Ossfs2UsrbioCtx *ctx, const char *path,
+                              uint64_t user_data) {
+  return usrbio_submit_common(ctx, OSSFS2_SHM_OP_STAT, path, 0, 0, 0,
+                              user_data);
+}
+
+__attribute__((visibility("default")))
+int ossfs2_usrbio_flush(struct Ossfs2UsrbioCtx *ctx) {
+  if (!ctx || ctx->sq_efd < 0) return -EINVAL;
+  uint64_t one = 1;
+  ssize_t w = write(ctx->sq_efd, &one, sizeof(one));
+  if (w < 0 && errno != EAGAIN) return -errno;
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int ossfs2_usrbio_wait_cqe(struct Ossfs2UsrbioCtx *ctx,
+                           struct Ossfs2ShmCqe *out, int timeout_ms) {
+  if (!ctx || !ctx->hdr || !out) return -EINVAL;
+  while (1) {
+    uint32_t head = __atomic_load_n(&ctx->hdr->cq_head, __ATOMIC_RELAXED);
+    uint32_t tail = __atomic_load_n(&ctx->hdr->cq_tail, __ATOMIC_ACQUIRE);
+    if (head != tail) {
+      *out = ctx->hdr->cq[head & OSSFS2_SHM_RING_MASK];
+      __atomic_store_n(&ctx->hdr->cq_head, head + 1, __ATOMIC_RELEASE);
+      return 0;
+    }
+    if (!__atomic_load_n(&ctx->hdr->server_alive, __ATOMIC_ACQUIRE)) {
+      return -EPIPE;
+    }
+    struct pollfd pfd;
+    pfd.fd = ctx->cq_efd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, timeout_ms);
+    if (pr == 0) return -ETIMEDOUT;
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return -errno;
+    }
+    uint64_t val = 0;
+    ssize_t rn = read(ctx->cq_efd, &val, sizeof(val));
+    (void)rn;
+  }
+}
+
+__attribute__((visibility("default")))
+int ossfs2_usrbio_read_batch(struct Ossfs2UsrbioCtx *ctx,
+                             struct Ossfs2UsrbioReadReq *reqs, int count,
+                             int timeout_ms) {
+  if (!ctx || !reqs || count <= 0 || count > (int)OSSFS2_SHM_RING_CAP) {
+    return -EINVAL;
+  }
+  for (int i = 0; i < count; ++i) {
+    reqs[i].result = -EIO;
+    int sr = ossfs2_usrbio_submit_read(ctx, reqs[i].path, reqs[i].offset,
+                                       reqs[i].length, reqs[i].arena_offset,
+                                       (uint64_t)i);
+    if (sr < 0) return sr;
+  }
+  int fr = ossfs2_usrbio_flush(ctx);
+  if (fr < 0) return fr;
+  int got = 0;
+  while (got < count) {
+    struct Ossfs2ShmCqe cqe;
+    int wr = ossfs2_usrbio_wait_cqe(ctx, &cqe, timeout_ms);
+    if (wr < 0) return wr;
+    if (cqe.user_data < (uint64_t)count) {
+      reqs[cqe.user_data].result = (ssize_t)cqe.result;
+    }
+    got++;
+  }
+  return got;
 }

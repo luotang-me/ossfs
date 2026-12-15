@@ -1585,6 +1585,176 @@ size_t io_buffer_pool_bytes() {
   return IoBufferPool::instance().cached_bytes();
 }
 
+std::vector<std::string> interleave_happy_eyeballs_ips(
+    const std::vector<std::string> &ips, bool prefer_ipv6) {
+  std::vector<std::string> v4;
+  std::vector<std::string> v6;
+  std::unordered_set<std::string> seen;
+  for (const auto &ip : ips) {
+    if (ip.empty() || !seen.insert(ip).second) continue;
+    struct in_addr a4 {};
+    struct in6_addr a6 {};
+    if (::inet_pton(AF_INET6, ip.c_str(), &a6) == 1) {
+      v6.push_back(ip);
+    } else if (::inet_pton(AF_INET, ip.c_str(), &a4) == 1) {
+      v4.push_back(ip);
+    }
+  }
+  const auto &primary = prefer_ipv6 ? v6 : v4;
+  const auto &secondary = prefer_ipv6 ? v4 : v6;
+  std::vector<std::string> out;
+  out.reserve(primary.size() + secondary.size());
+  size_t i = 0;
+  size_t j = 0;
+  while (i < primary.size() || j < secondary.size()) {
+    if (i < primary.size()) out.push_back(primary[i++]);
+    if (j < secondary.size()) out.push_back(secondary[j++]);
+  }
+  return out;
+}
+
+int happy_eyeballs_connect_tcp(const std::vector<std::string> &ordered_ips,
+                               uint16_t port, uint64_t timeout_us,
+                               uint64_t stagger_ms,
+                               std::string *connected_ip_out) {
+  if (ordered_ips.empty() || port == 0) return -EINVAL;
+  const uint64_t start_us = steady_now_us();
+  const uint64_t deadline_us =
+      start_us + (timeout_us > 0 ? timeout_us : 10ULL * 1000 * 1000);
+  const uint64_t stagger_us = stagger_ms * 1000ULL;
+
+  struct Pending {
+    int fd = -1;
+    std::string ip;
+  };
+  std::vector<Pending> pending;
+  size_t next_idx = 0;
+  uint64_t next_launch_us = start_us;
+  int last_err = ECONNREFUSED;
+
+  auto close_all = [&]() {
+    for (auto &p : pending) {
+      if (p.fd >= 0) ::close(p.fd);
+    }
+    pending.clear();
+  };
+
+  auto launch_one = [&]() -> int {
+    while (next_idx < ordered_ips.size()) {
+      const std::string &ip = ordered_ips[next_idx++];
+      struct sockaddr_storage ss {};
+      socklen_t slen = 0;
+      int family = AF_UNSPEC;
+      struct in6_addr a6 {};
+      struct in_addr a4 {};
+      if (::inet_pton(AF_INET6, ip.c_str(), &a6) == 1) {
+        auto *sin6 = reinterpret_cast<struct sockaddr_in6 *>(&ss);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_addr = a6;
+        sin6->sin6_port = htons(port);
+        slen = sizeof(struct sockaddr_in6);
+        family = AF_INET6;
+      } else if (::inet_pton(AF_INET, ip.c_str(), &a4) == 1) {
+        auto *sin4 = reinterpret_cast<struct sockaddr_in *>(&ss);
+        sin4->sin_family = AF_INET;
+        sin4->sin_addr = a4;
+        sin4->sin_port = htons(port);
+        slen = sizeof(struct sockaddr_in);
+        family = AF_INET;
+      } else {
+        continue;
+      }
+      int fd = ::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+      if (fd < 0) {
+        last_err = errno ? errno : EIO;
+        continue;
+      }
+      int r = ::connect(fd, reinterpret_cast<struct sockaddr *>(&ss), slen);
+      if (r == 0) {
+        if (connected_ip_out) *connected_ip_out = ip;
+        return fd;
+      }
+      if (errno == EINPROGRESS) {
+        pending.push_back({fd, ip});
+        next_launch_us = steady_now_us() + stagger_us;
+        return -EAGAIN;
+      }
+      last_err = errno ? errno : ECONNREFUSED;
+      ::close(fd);
+    }
+    return -ENOENT;
+  };
+
+  while (true) {
+    uint64_t now = steady_now_us();
+    if (now >= deadline_us) {
+      close_all();
+      return -ETIMEDOUT;
+    }
+    if (next_idx < ordered_ips.size() &&
+        (pending.empty() || now >= next_launch_us)) {
+      int lr = launch_one();
+      if (lr >= 0) {
+        close_all();
+        return lr;
+      }
+    }
+    if (pending.empty()) {
+      if (next_idx >= ordered_ips.size()) {
+        return -(last_err ? last_err : ECONNREFUSED);
+      }
+      continue;
+    }
+
+    uint64_t wait_until = deadline_us;
+    if (next_idx < ordered_ips.size() && next_launch_us < wait_until) {
+      wait_until = next_launch_us;
+    }
+    now = steady_now_us();
+    uint64_t wait_us = (wait_until > now) ? (wait_until - now) : 0;
+    int poll_ms = static_cast<int>(
+        std::min<uint64_t>((wait_us + 999ULL) / 1000ULL, 50ULL));
+    if (photon::CURRENT != nullptr && poll_ms > 5) poll_ms = 5;
+
+    std::vector<struct pollfd> pfds(pending.size());
+    for (size_t i = 0; i < pending.size(); ++i) {
+      pfds[i].fd = pending[i].fd;
+      pfds[i].events = POLLOUT;
+      pfds[i].revents = 0;
+    }
+    int pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()),
+                    photon::CURRENT != nullptr ? 0 : poll_ms);
+    if (pr == 0 && photon::CURRENT != nullptr && wait_us > 0) {
+      sleep_us(std::min<uint64_t>(wait_us, 2000ULL));
+      continue;
+    }
+    if (pr > 0) {
+      for (size_t i = 0; i < pending.size();) {
+        if (pfds[i].revents == 0) {
+          ++i;
+          continue;
+        }
+        int so_err = 0;
+        socklen_t elen = sizeof(so_err);
+        if (::getsockopt(pending[i].fd, SOL_SOCKET, SO_ERROR, &so_err, &elen) ==
+                0 &&
+            so_err == 0) {
+          int win_fd = pending[i].fd;
+          std::string win_ip = pending[i].ip;
+          pending[i].fd = -1;
+          close_all();
+          if (connected_ip_out) *connected_ip_out = std::move(win_ip);
+          return win_fd;
+        }
+        last_err = so_err ? so_err : ECONNREFUSED;
+        ::close(pending[i].fd);
+        pending.erase(pending.begin() + static_cast<ptrdiff_t>(i));
+        pfds.erase(pfds.begin() + static_cast<ptrdiff_t>(i));
+      }
+    }
+  }
+}
+
 PhotonHttpTransport::PhotonHttpTransport(const PhotonTransportOptions &opts)
     : opts_(opts) {
   if (opts_.io_buffer_size < 64 * 1024) {
