@@ -694,6 +694,14 @@ class CryptCloudDriveApi : public ICloudDriveApi {
       std::shared_ptr<BandwidthLimiter> limiter) override {
     inner_->set_bandwidth_limiter(std::move(limiter));
   }
+  void set_hedged_read_coordinator(
+      std::shared_ptr<HedgedReadCoordinator> hedged) override {
+    inner_->set_hedged_read_coordinator(std::move(hedged));
+  }
+  void set_adaptive_concurrency(
+      std::shared_ptr<AdaptiveConcurrencyController> ctrl) override {
+    inner_->set_adaptive_concurrency(std::move(ctrl));
+  }
 
   int resolve_path_direct(const DriveItem &base, std::string_view rel_path,
                           DriveItem *out) override {

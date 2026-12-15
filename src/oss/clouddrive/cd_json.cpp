@@ -51,6 +51,17 @@ int64_t json_int(const JsonNode &n, int64_t def) {
   return neg ? -out : out;
 }
 
+double json_double(const JsonNode &n, double def) {
+  if (!n) return def;
+  auto v = n.value();
+  if (v.empty()) return def;
+  std::string tmp(v.data(), v.size());
+  char *end = nullptr;
+  double val = std::strtod(tmp.c_str(), &end);
+  if (!end || end == tmp.c_str() || *end != '\0') return def;
+  return val;
+}
+
 bool json_bool(const JsonNode &n, bool def) {
   if (!n) return def;
   auto v = n.value();

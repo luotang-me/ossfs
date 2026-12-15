@@ -1,0 +1,124 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+
+namespace OssFileSystem {
+
+struct CgroupMemoryInfo {
+  uint64_t limit_bytes = 0;    // 0 = unlimited / not detected
+  uint64_t current_bytes = 0;  // 0 = unavailable
+  int cgroup_version = 0;      // 0 = none, 1 = cgroup v1, 2 = cgroup v2
+  std::string cgroup_dir;      // Resolved directory containing memory.current / usage
+};
+
+// Detects the tightest finite cgroup v1/v2 memory limit governing the current
+// process. Accepts custom roots/paths for deterministic unit testing.
+CgroupMemoryInfo detect_cgroup_memory(
+    const std::string &cgroup_root = "/sys/fs/cgroup",
+    const std::string &proc_cgroup = "/proc/self/cgroup");
+
+// Reads the current process resident set size (RSS) in bytes from statm.
+uint64_t read_process_rss_bytes(const std::string &statm_path = "/proc/self/statm");
+
+// Returns min(host_mem_bytes, cgroup_limit) when a tighter cgroup limit exists.
+uint64_t get_effective_total_memory(
+    uint64_t host_mem_bytes,
+    const std::string &cgroup_root = "/sys/fs/cgroup",
+    const std::string &proc_cgroup = "/proc/self/cgroup",
+    CgroupMemoryInfo *cg_out = nullptr);
+
+// Process-wide adaptive memory pressure monitor shared across FUSE and
+// CloudDrive subsystems. Samples usage at most once every 250ms unless forced.
+class MemoryPressureMonitor {
+ public:
+  enum class Level : uint8_t {
+    kNormal = 0,    // < 75% of budget (or budget == 0)
+    kElevated = 1,  // [75%, 85%) -> halve prefetch / read-ahead
+    kHigh = 2,      // >= 85% -> pause background prefetch & trim pools/caches
+  };
+
+  static MemoryPressureMonitor &instance();
+
+  void configure(uint64_t budget_bytes,
+                 const std::string &cgroup_root = "/sys/fs/cgroup",
+                 const std::string &proc_cgroup = "/proc/self/cgroup");
+
+  // Samples memory usage (rate-limited to 250ms unless force == true) and
+  // returns the current pressure level.
+  Level sample(bool force = false);
+
+  Level level() {
+    return sample(false);
+  }
+
+  // Fast lock-free read of last sampled level (for hot paths).
+  Level cached_level() const {
+    return static_cast<Level>(cached_level_.load(std::memory_order_acquire));
+  }
+
+  // Returns prefetch multiplier: 1.0 (normal), 0.5 (elevated), 0.0 (high).
+  double prefetch_scale() {
+    switch (sample(false)) {
+      case Level::kNormal:
+        return 1.0;
+      case Level::kElevated:
+        return 0.5;
+      case Level::kHigh:
+      default:
+        return 0.0;
+    }
+  }
+
+  uint64_t budget_bytes() const {
+    return budget_bytes_.load(std::memory_order_acquire);
+  }
+  uint64_t last_usage_bytes() const {
+    return last_usage_bytes_.load(std::memory_order_acquire);
+  }
+  uint64_t high_pressure_events() const {
+    return high_pressure_events_.load(std::memory_order_relaxed);
+  }
+  int cgroup_version() const {
+    return cgroup_version_.load(std::memory_order_acquire);
+  }
+
+  // Test hooks for deterministic unit tests.
+  void set_usage_reader_for_test(std::function<uint64_t()> reader);
+  void reset_for_test();
+
+ private:
+  MemoryPressureMonitor() = default;
+  uint64_t read_usage_locked() const;
+
+  std::mutex mu_;
+  std::string usage_file_;
+  std::function<uint64_t()> test_usage_reader_;
+  std::atomic<uint64_t> budget_bytes_{0};
+  std::atomic<uint64_t> last_usage_bytes_{0};
+  std::atomic<uint64_t> last_sample_us_{0};
+  std::atomic<uint64_t> high_pressure_events_{0};
+  std::atomic<int> cgroup_version_{0};
+  std::atomic<uint8_t> cached_level_{static_cast<uint8_t>(Level::kNormal)};
+};
+
+}  // namespace OssFileSystem

@@ -184,6 +184,10 @@ class IdPathCache {
 
   void clear();
   size_t size();
+  // Trims expired/negative entries first, then up to evict_fraction of cached
+  // non-root file entries (preserving "/" and directories) under memory
+  // pressure. Returns the number of evicted entries.
+  size_t trim_for_memory_pressure(double evict_fraction = 0.25);
   uint64_t total_cached_file_bytes();
   uint64_t mutation_version() const {
     return mutation_version_.load(std::memory_order_relaxed);

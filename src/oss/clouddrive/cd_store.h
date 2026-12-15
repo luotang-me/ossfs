@@ -31,6 +31,7 @@
 #include "cd_oauth.h"
 #include "cd_read_cache.h"
 #include "cd_socketio.h"
+#include "common/cgroup_mem.h"
 #include "oss/obj_store.h"
 
 namespace OssFileSystem {
@@ -48,6 +49,9 @@ struct CloudDriveShared {
   std::shared_ptr<TpsPacer> pacer;
   std::shared_ptr<HttpConcurrencyLimiter> concurrency_limiter;
   std::shared_ptr<BandwidthLimiter> bw_limiter;
+  std::shared_ptr<HedgedReadCoordinator> hedged_reads;
+  std::shared_ptr<AdaptiveConcurrencyController> adaptive_conc;
+  std::atomic<uint64_t> last_mem_trim_us{0};
   std::shared_ptr<SharedEndpointResolver> shared_resolver;
   std::shared_ptr<SparseReadCache> read_cache;
   std::shared_ptr<CloudProviderShared> provider_shared;
@@ -217,9 +221,17 @@ class CloudDriveStore : public IObjStore {
 
   AdaptivePrefetchOptions adaptive_prefetch_options() const override {
     if (!shared_ || !shared_->config.adaptive_prefetch) return {};
-    return {true,
-            static_cast<size_t>(shared_->config.adaptive_prefetch_initial_size),
-            static_cast<size_t>(shared_->config.adaptive_prefetch_max_size)};
+    double scale = MemoryPressureMonitor::instance().prefetch_scale();
+    if (scale <= 0.0) return {};
+    size_t init_sz = static_cast<size_t>(
+        static_cast<double>(shared_->config.adaptive_prefetch_initial_size) *
+        scale);
+    size_t max_sz = static_cast<size_t>(
+        static_cast<double>(shared_->config.adaptive_prefetch_max_size) *
+        scale);
+    if (init_sz < 256 * 1024) init_sz = 256 * 1024;
+    if (max_sz < init_sz) max_sz = init_sz;
+    return {true, init_sz, max_sz};
   }
 
   void set_credentials(ObjCredentials &&, const CredsMeta &) override {}
@@ -502,6 +514,7 @@ class CloudDriveStore : public IObjStore {
   void wait_for_preceding_direct_read(const std::string &norm, uint64_t offset);
   void maybe_record_discovered_md5(const std::string &norm,
                                    const DriveItem &item);
+  MemoryPressureMonitor::Level check_memory_pressure();
 
   std::shared_ptr<CloudDriveShared> shared_;
   std::unique_ptr<ICloudDriveApi> api_;

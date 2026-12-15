@@ -1570,6 +1570,19 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
     shared->bw_limiter = std::make_shared<BandwidthLimiter>(
         config.bwlimit_up, config.bwlimit_down);
   }
+  if (config.hedged_read_enabled) {
+    shared->hedged_reads = std::make_shared<HedgedReadCoordinator>(
+        config.hedged_read_delay_ms, config.hedged_read_max_ratio);
+  }
+  if (config.adaptive_concurrency) {
+    uint32_t ac_max = config.adaptive_concurrency_max;
+    if (ac_max == 0) {
+      ac_max = std::max<uint32_t>(
+          16, static_cast<uint32_t>(config.parallel_download_concurrency) * 2);
+    }
+    shared->adaptive_conc = std::make_shared<AdaptiveConcurrencyController>(
+        config.adaptive_concurrency_min, ac_max);
+  }
   if (!config.crypt_password.empty()) {
     auto crypt = std::make_shared<CloudDriveCrypt>(
         config.crypt_password, config.crypt_salt,
@@ -1705,6 +1718,25 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
           }
           emit("ossfs2_cd_socketio_connected", sio_conn ? 1 : 0);
           emit("ossfs2_cd_socketio_notifications_total", sio_notifs);
+          auto &mpm = MemoryPressureMonitor::instance();
+          emit("ossfs2_cd_mem_pressure_level",
+               static_cast<uint64_t>(mpm.cached_level()));
+          emit("ossfs2_cd_mem_budget_bytes", mpm.budget_bytes());
+          emit("ossfs2_cd_mem_usage_bytes", mpm.last_usage_bytes());
+          if (raw->hedged_reads) {
+            emit("ossfs2_cd_hedged_reads_fired_total",
+                 raw->hedged_reads->hedges_fired());
+            emit("ossfs2_cd_hedged_reads_won_total",
+                 raw->hedged_reads->hedges_won());
+          }
+          if (raw->adaptive_conc) {
+            emit("ossfs2_cd_adaptive_concurrency_limit",
+                 raw->adaptive_conc->current_limit());
+            emit("ossfs2_cd_adaptive_concurrency_throttles_total",
+                 raw->adaptive_conc->throttles());
+            emit("ossfs2_cd_adaptive_concurrency_vegas_decreases_total",
+                 raw->adaptive_conc->vegas_decreases());
+          }
         });
   }
   return shared;
@@ -1744,6 +1776,38 @@ CloudDriveStore::CloudDriveStore(std::shared_ptr<CloudDriveShared> shared,
   if (shared_ && shared_->bw_limiter && api_) {
     api_->set_bandwidth_limiter(shared_->bw_limiter);
   }
+  if (shared_ && shared_->hedged_reads && api_) {
+    api_->set_hedged_read_coordinator(shared_->hedged_reads);
+  }
+  if (shared_ && shared_->adaptive_conc && api_) {
+    api_->set_adaptive_concurrency(shared_->adaptive_conc);
+  }
+}
+
+MemoryPressureMonitor::Level CloudDriveStore::check_memory_pressure() {
+  auto lvl = MemoryPressureMonitor::instance().level();
+  if (lvl == MemoryPressureMonitor::Level::kHigh && shared_) {
+    uint64_t now = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    uint64_t prev = shared_->last_mem_trim_us.load(std::memory_order_acquire);
+    if (prev == 0 || (now >= prev && (now - prev) >= 1000000ULL)) {
+      if (shared_->last_mem_trim_us.compare_exchange_strong(
+              prev, now, std::memory_order_acq_rel)) {
+        size_t freed_buf = trim_io_buffer_pool(0);
+        size_t evicted_meta =
+            shared_->id_cache ? shared_->id_cache->trim_for_memory_pressure(0.25)
+                              : 0;
+        DECLARE_METRIC_VALUE(cd_mem_pressure_trim, Metric::kInternalMetrics, 0,
+                             freed_buf, evicted_meta);
+        LOG_WARN(
+            "memory pressure high: trimmed IoBufferPool (` B) and IdPathCache (` entries)",
+            freed_buf, evicted_meta);
+      }
+    }
+  }
+  return lvl;
 }
 
 std::string CloudDriveStore::canonicalize_path(
@@ -1817,6 +1881,10 @@ bool CloudDriveStore::maybe_trigger_parallel_download(
       item.size > max_bytes) {
     return false;
   }
+  auto mem_lvl = check_memory_pressure();
+  if (mem_lvl == MemoryPressureMonitor::Level::kHigh) {
+    return false;
+  }
 
   const uint64_t bs = shared_->read_cache->block_size();
   const uint64_t req_end = req_offset + req_len;
@@ -1830,8 +1898,15 @@ bool CloudDriveStore::maybe_trigger_parallel_download(
       rc_key, item.size, start_off, item.size - start_off);
   if (missing.empty()) return false;
 
-  const size_t conc =
+  size_t conc =
       std::clamp<size_t>(shared_->config.parallel_download_concurrency, 2, 16);
+  if (shared_->adaptive_conc) {
+    conc = std::clamp<size_t>(
+        std::min(conc, shared_->adaptive_conc->current_limit()), 1, 16);
+  }
+  if (mem_lvl == MemoryPressureMonitor::Level::kElevated && conc > 2) {
+    conc = std::max<size_t>(2, conc / 2);
+  }
   const int max_active = std::max<int>(4, static_cast<int>(conc) * 2);
   if (active_readaheads_.load(std::memory_order_acquire) >= max_active) {
     return false;
@@ -2043,11 +2118,20 @@ bool CloudDriveStore::maybe_trigger_small_file_prefetch(
   std::string_view parent_sv, name_sv;
   split_path(norm_path, &parent_sv, &name_sv);
   if (name_sv.empty()) return false;
+  auto mem_lvl = check_memory_pressure();
+  if (mem_lvl == MemoryPressureMonitor::Level::kHigh) return false;
   const std::string parent(parent_sv);
   const std::string name(name_sv);
 
-  const size_t conc = std::clamp<size_t>(
+  size_t conc = std::clamp<size_t>(
       shared_->config.small_file_prefetch_concurrency, 1, 16);
+  if (shared_->adaptive_conc) {
+    conc = std::clamp<size_t>(
+        std::min(conc, shared_->adaptive_conc->current_limit()), 1, 16);
+  }
+  if (mem_lvl == MemoryPressureMonitor::Level::kElevated && conc > 1) {
+    conc = std::max<size_t>(1, conc / 2);
+  }
   const int max_active = std::max<int>(4, static_cast<int>(conc) * 2);
   const bool run_async = (photon::CURRENT != nullptr);
 
@@ -2349,6 +2433,10 @@ void CloudDriveStore::maybe_trigger_read_ahead(const std::string &norm_path,
   maybe_trigger_small_file_prefetch(norm_path, item, req_offset,
                                     /*from_hint=*/false);
   if (shared_->config.read_cache_read_ahead == 0) {
+    return;
+  }
+  auto mem_lvl = check_memory_pressure();
+  if (mem_lvl == MemoryPressureMonitor::Level::kHigh) {
     return;
   }
   const uint64_t bs = shared_->read_cache->block_size();
@@ -3976,6 +4064,7 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
   auto time_before_req = std::chrono::steady_clock::now();
   ssize_t final_ret = [&]() -> ssize_t {
   if (offset < 0) return -EINVAL;
+  (void)check_memory_pressure();
   iovector_view view(const_cast<struct iovec *>(iov), iovcnt);
   size_t count = view.sum();
   if (count == 0) return 0;

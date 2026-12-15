@@ -1,0 +1,368 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "common/cgroup_mem.h"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string_view>
+#include <vector>
+
+namespace OssFileSystem {
+
+namespace {
+
+// Values >= 1 EiB are treated as kernel "unlimited" sentinels (e.g.
+// PAGE_COUNTER_MAX ~ 9223372036854771712 in cgroup v1).
+constexpr uint64_t kUnlimitedSentinel = (1ULL << 60);
+constexpr uint64_t kSampleIntervalUs = 250ULL * 1000;
+
+uint64_t steady_now_us() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+std::string trim_ws(std::string s) {
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r' ||
+                        s.back() == ' ' || s.back() == '\t')) {
+    s.pop_back();
+  }
+  size_t pos = 0;
+  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) pos++;
+  if (pos > 0) s.erase(0, pos);
+  return s;
+}
+
+bool read_uint64_file(const std::string &path, uint64_t *out,
+                      bool *is_max = nullptr) {
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) return false;
+  std::string line;
+  if (!std::getline(ifs, line)) return false;
+  line = trim_ws(std::move(line));
+  if (line.empty()) return false;
+  if (line == "max") {
+    if (is_max) *is_max = true;
+    return false;
+  }
+  char *end = nullptr;
+  unsigned long long v = std::strtoull(line.c_str(), &end, 10);
+  if (!end || *end != '\0') return false;
+  *out = static_cast<uint64_t>(v);
+  return true;
+}
+
+std::string join_cgroup_path(const std::string &root,
+                             const std::string &rel) {
+  if (rel.empty() || rel == "/") return root;
+  if (rel.front() == '/') return root + rel;
+  return root + "/" + rel;
+}
+
+// Walks from start_dir up to stop_dir (inclusive), collecting the tightest
+// finite limit from `limit_file` and the deepest readable `usage_file`.
+bool walk_cgroup_hierarchy(const std::string &start_dir,
+                           const std::string &stop_dir,
+                           const std::string &limit_file,
+                           const std::string &usage_file,
+                           uint64_t *min_limit_out, uint64_t *usage_out,
+                           std::string *usage_dir_out) {
+  bool saw_any_file = false;
+  uint64_t min_limit = 0;
+  uint64_t usage = 0;
+  std::string usage_dir;
+
+  std::string cur = start_dir;
+  while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
+  std::string stop = stop_dir;
+  while (stop.size() > 1 && stop.back() == '/') stop.pop_back();
+
+  for (int depth = 0; depth < 64; ++depth) {
+    uint64_t lim = 0;
+    bool is_max = false;
+    if (read_uint64_file(cur + "/" + limit_file, &lim, &is_max)) {
+      saw_any_file = true;
+      if (lim > 0 && lim < kUnlimitedSentinel) {
+        if (min_limit == 0 || lim < min_limit) min_limit = lim;
+      }
+    } else if (is_max) {
+      saw_any_file = true;
+    }
+
+    if (usage_dir.empty()) {
+      uint64_t u = 0;
+      if (read_uint64_file(cur + "/" + usage_file, &u)) {
+        saw_any_file = true;
+        usage = u;
+        usage_dir = cur;
+      }
+    }
+
+    if (cur == stop || cur.size() <= stop.size()) break;
+    size_t slash = cur.rfind('/');
+    if (slash == std::string::npos || slash < stop.size()) break;
+    cur.erase(slash);
+    if (cur.empty()) cur = "/";
+  }
+
+  if (min_limit_out) *min_limit_out = min_limit;
+  if (usage_out) *usage_out = usage;
+  if (usage_dir_out) *usage_dir_out = std::move(usage_dir);
+  return saw_any_file;
+}
+
+}  // namespace
+
+CgroupMemoryInfo detect_cgroup_memory(const std::string &cgroup_root,
+                                      const std::string &proc_cgroup) {
+  CgroupMemoryInfo info;
+  std::string v2_rel;
+  std::string v1_mem_rel;
+  bool has_v2 = false;
+  bool has_v1_mem = false;
+
+  std::ifstream ifs(proc_cgroup);
+  if (ifs.is_open()) {
+    std::string line;
+    while (std::getline(ifs, line)) {
+      line = trim_ws(std::move(line));
+      if (line.empty()) continue;
+      size_t c1 = line.find(':');
+      if (c1 == std::string::npos) continue;
+      size_t c2 = line.find(':', c1 + 1);
+      if (c2 == std::string::npos) continue;
+      std::string hier = line.substr(0, c1);
+      std::string controllers = line.substr(c1 + 1, c2 - c1 - 1);
+      std::string rel = line.substr(c2 + 1);
+      if (hier == "0" && controllers.empty()) {
+        has_v2 = true;
+        v2_rel = rel;
+      } else {
+        // Check if "memory" is one of the comma-separated controllers.
+        size_t pos = 0;
+        while (pos <= controllers.size()) {
+          size_t comma = controllers.find(',', pos);
+          std::string tok = (comma == std::string::npos)
+                                ? controllers.substr(pos)
+                                : controllers.substr(pos, comma - pos);
+          if (tok == "memory") {
+            has_v1_mem = true;
+            v1_mem_rel = rel;
+            break;
+          }
+          if (comma == std::string::npos) break;
+          pos = comma + 1;
+        }
+      }
+    }
+  }
+
+  // Prefer cgroup v2 when unified hierarchy files exist.
+  if (has_v2) {
+    uint64_t lim = 0;
+    uint64_t cur = 0;
+    std::string udir;
+    std::string start_dir = join_cgroup_path(cgroup_root, v2_rel);
+    bool found = walk_cgroup_hierarchy(start_dir, cgroup_root, "memory.max",
+                                       "memory.current", &lim, &cur, &udir);
+    if (!found && start_dir != cgroup_root) {
+      // Container cgroup namespace may mount the container's cgroup at root.
+      found = walk_cgroup_hierarchy(cgroup_root, cgroup_root, "memory.max",
+                                    "memory.current", &lim, &cur, &udir);
+    }
+    if (found) {
+      info.cgroup_version = 2;
+      info.limit_bytes = lim;
+      info.current_bytes = cur;
+      info.cgroup_dir = std::move(udir);
+      return info;
+    }
+  }
+
+  // Fallback to cgroup v1 memory controller.
+  if (has_v1_mem) {
+    std::string v1_root = cgroup_root + "/memory";
+    uint64_t lim = 0;
+    uint64_t cur = 0;
+    std::string udir;
+    std::string start_dir = join_cgroup_path(v1_root, v1_mem_rel);
+    bool found = walk_cgroup_hierarchy(start_dir, v1_root,
+                                       "memory.limit_in_bytes",
+                                       "memory.usage_in_bytes", &lim, &cur,
+                                       &udir);
+    if (!found && start_dir != v1_root) {
+      found = walk_cgroup_hierarchy(v1_root, v1_root, "memory.limit_in_bytes",
+                                    "memory.usage_in_bytes", &lim, &cur, &udir);
+    }
+    if (found) {
+      info.cgroup_version = 1;
+      info.limit_bytes = lim;
+      info.current_bytes = cur;
+      info.cgroup_dir = std::move(udir);
+      return info;
+    }
+  }
+
+  // Last-resort probe directly at cgroup_root (e.g. minimal container roots).
+  uint64_t lim = 0;
+  uint64_t cur = 0;
+  std::string udir;
+  if (walk_cgroup_hierarchy(cgroup_root, cgroup_root, "memory.max",
+                            "memory.current", &lim, &cur, &udir)) {
+    info.cgroup_version = 2;
+    info.limit_bytes = lim;
+    info.current_bytes = cur;
+    info.cgroup_dir = std::move(udir);
+  } else if (walk_cgroup_hierarchy(cgroup_root + "/memory",
+                                   cgroup_root + "/memory",
+                                   "memory.limit_in_bytes",
+                                   "memory.usage_in_bytes", &lim, &cur,
+                                   &udir)) {
+    info.cgroup_version = 1;
+    info.limit_bytes = lim;
+    info.current_bytes = cur;
+    info.cgroup_dir = std::move(udir);
+  }
+  return info;
+}
+
+uint64_t read_process_rss_bytes(const std::string &statm_path) {
+  std::ifstream ifs(statm_path);
+  if (!ifs.is_open()) return 0;
+  uint64_t total_pages = 0;
+  uint64_t rss_pages = 0;
+  if (!(ifs >> total_pages >> rss_pages)) return 0;
+  long page_sz = ::sysconf(_SC_PAGESIZE);
+  if (page_sz <= 0) page_sz = 4096;
+  return rss_pages * static_cast<uint64_t>(page_sz);
+}
+
+uint64_t get_effective_total_memory(uint64_t host_mem_bytes,
+                                    const std::string &cgroup_root,
+                                    const std::string &proc_cgroup,
+                                    CgroupMemoryInfo *cg_out) {
+  CgroupMemoryInfo cg = detect_cgroup_memory(cgroup_root, proc_cgroup);
+  if (cg_out) *cg_out = cg;
+  if (cg.limit_bytes > 0) {
+    if (host_mem_bytes == 0 || cg.limit_bytes < host_mem_bytes) {
+      return cg.limit_bytes;
+    }
+  }
+  return host_mem_bytes;
+}
+
+MemoryPressureMonitor &MemoryPressureMonitor::instance() {
+  static MemoryPressureMonitor mon;
+  return mon;
+}
+
+void MemoryPressureMonitor::configure(uint64_t budget_bytes,
+                                      const std::string &cgroup_root,
+                                      const std::string &proc_cgroup) {
+  CgroupMemoryInfo cg = detect_cgroup_memory(cgroup_root, proc_cgroup);
+  std::lock_guard<std::mutex> lk(mu_);
+  budget_bytes_.store(budget_bytes, std::memory_order_release);
+  cgroup_version_.store(cg.cgroup_version, std::memory_order_release);
+  usage_file_.clear();
+  if (!cg.cgroup_dir.empty()) {
+    if (cg.cgroup_version == 2) {
+      usage_file_ = cg.cgroup_dir + "/memory.current";
+    } else if (cg.cgroup_version == 1) {
+      usage_file_ = cg.cgroup_dir + "/memory.usage_in_bytes";
+    }
+  }
+  last_sample_us_.store(0, std::memory_order_release);
+  if (budget_bytes == 0) {
+    cached_level_.store(static_cast<uint8_t>(Level::kNormal),
+                        std::memory_order_release);
+  }
+}
+
+uint64_t MemoryPressureMonitor::read_usage_locked() const {
+  if (test_usage_reader_) return test_usage_reader_();
+  uint64_t u = 0;
+  if (!usage_file_.empty() && read_uint64_file(usage_file_, &u)) {
+    return u;
+  }
+  return read_process_rss_bytes();
+}
+
+MemoryPressureMonitor::Level MemoryPressureMonitor::sample(bool force) {
+  const uint64_t budget = budget_bytes_.load(std::memory_order_acquire);
+  if (budget == 0) {
+    cached_level_.store(static_cast<uint8_t>(Level::kNormal),
+                        std::memory_order_release);
+    return Level::kNormal;
+  }
+  const uint64_t now = steady_now_us();
+  if (!force) {
+    uint64_t last = last_sample_us_.load(std::memory_order_acquire);
+    if (last != 0 && now >= last && (now - last) < kSampleIntervalUs) {
+      return cached_level();
+    }
+  }
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!force) {
+    uint64_t last = last_sample_us_.load(std::memory_order_acquire);
+    if (last != 0 && now >= last && (now - last) < kSampleIntervalUs) {
+      return cached_level();
+    }
+  }
+  uint64_t usage = read_usage_locked();
+  last_usage_bytes_.store(usage, std::memory_order_release);
+  last_sample_us_.store(now, std::memory_order_release);
+
+  Level lvl = Level::kNormal;
+  // Compare using integer-safe double ratio (75% elevated, 85% high).
+  double ratio = static_cast<double>(usage) / static_cast<double>(budget);
+  if (ratio >= 0.85) {
+    lvl = Level::kHigh;
+    high_pressure_events_.fetch_add(1, std::memory_order_relaxed);
+  } else if (ratio >= 0.75) {
+    lvl = Level::kElevated;
+  }
+  cached_level_.store(static_cast<uint8_t>(lvl), std::memory_order_release);
+  return lvl;
+}
+
+void MemoryPressureMonitor::set_usage_reader_for_test(
+    std::function<uint64_t()> reader) {
+  std::lock_guard<std::mutex> lk(mu_);
+  test_usage_reader_ = std::move(reader);
+  last_sample_us_.store(0, std::memory_order_release);
+}
+
+void MemoryPressureMonitor::reset_for_test() {
+  std::lock_guard<std::mutex> lk(mu_);
+  test_usage_reader_ = nullptr;
+  usage_file_.clear();
+  budget_bytes_.store(0, std::memory_order_release);
+  last_usage_bytes_.store(0, std::memory_order_release);
+  last_sample_us_.store(0, std::memory_order_release);
+  high_pressure_events_.store(0, std::memory_order_relaxed);
+  cgroup_version_.store(0, std::memory_order_release);
+  cached_level_.store(static_cast<uint8_t>(Level::kNormal),
+                      std::memory_order_release);
+}
+
+}  // namespace OssFileSystem

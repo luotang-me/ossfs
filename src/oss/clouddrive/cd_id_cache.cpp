@@ -1317,6 +1317,63 @@ int IdPathCache::load_snapshot(const std::string &file_path, Provider provider,
   return static_cast<int>(loaded_entries.size());
 }
 
+size_t IdPathCache::trim_for_memory_pressure(double evict_fraction) {
+  if (evict_fraction <= 0.0) return 0;
+  if (evict_fraction > 1.0) evict_fraction = 1.0;
+  const uint64_t now = now_us();
+  std::unique_lock<std::shared_mutex> l(mu_);
+  size_t evicted = 0;
+
+  // Phase 1: Drop expired complete_dirs_ and expired/negative entries.
+  for (auto it = complete_dirs_.begin(); it != complete_dirs_.end();) {
+    it = (it->second <= now) ? complete_dirs_.erase(it) : std::next(it);
+  }
+  for (auto it = map_.begin(); it != map_.end();) {
+    if (it->first != "/" &&
+        (it->second.is_negative || it->second.expire_at_us <= now)) {
+      auto next = std::next(it);
+      erase_entry_locked(it);
+      it = next;
+      ++evicted;
+    } else {
+      ++it;
+    }
+  }
+
+  // Phase 2: Evict oldest-expiring non-root file entries up to target fraction.
+  size_t target = static_cast<size_t>(
+      static_cast<double>(map_.size()) * evict_fraction);
+  if (evicted < target && map_.size() > 1) {
+    size_t want = target - evicted;
+    std::vector<std::pair<uint64_t, std::string>> candidates;
+    candidates.reserve(map_.size());
+    for (const auto &[p, ent] : map_) {
+      if (p == "/" || ent.item.is_dir) continue;
+      candidates.emplace_back(ent.expire_at_us, p);
+    }
+    if (!candidates.empty()) {
+      size_t drop_n = std::min(want, candidates.size());
+      std::nth_element(candidates.begin(), candidates.begin() + drop_n,
+                       candidates.end(),
+                       [](const auto &a, const auto &b) {
+                         return a.first < b.first;
+                       });
+      for (size_t i = 0; i < drop_n; ++i) {
+        auto it = map_.find(candidates[i].second);
+        if (it != map_.end()) {
+          drop_complete_dir_for_parent_locked(it->first);
+          erase_entry_locked(it);
+          ++evicted;
+        }
+      }
+    }
+  }
+  if (evicted > 0) {
+    mutation_version_.fetch_add(1, std::memory_order_relaxed);
+  }
+  return evicted;
+}
+
 uint64_t IdPathCache::total_cached_file_bytes() {
   std::shared_lock<std::shared_mutex> l(mu_);
   const uint64_t now = now_us();

@@ -39,6 +39,7 @@
 
 #include "admin/cli_handler.h"
 #include "admin/http_server.h"
+#include "common/cgroup_mem.h"
 #include "common/fstab.h"
 #include "common/logger.h"
 #include "common/macros.h"
@@ -391,22 +392,50 @@ static uint64_t get_sys_total_memory() {
 static int adjust_fs_options_with_mem_limit(
     OssFileSystem::OssFsOptions *fs_options) {
   uint64_t total_mem_limit = parse_bytes_string(FLAGS_total_mem_limit).value();
+  uint64_t memory_target = parse_bytes_string(FLAGS_memory_target).value();
+  if (total_mem_limit == 0 && memory_target > 0) {
+    total_mem_limit = memory_target;
+  }
+
+  OssFileSystem::CgroupMemoryInfo cg_info;
+  uint64_t host_mem = get_sys_total_memory();
+  uint64_t avail_mem = OssFileSystem::get_effective_total_memory(
+      host_mem, "/sys/fs/cgroup", "/proc/self/cgroup", &cg_info);
+  const bool has_tighter_cgroup =
+      (cg_info.limit_bytes > 0 &&
+       (host_mem == 0 || cg_info.limit_bytes < host_mem));
+  if (has_tighter_cgroup) {
+    LOG_INFO(
+        "Detected cgroup v` memory limit: ` MiB (host ` MiB)",
+        cg_info.cgroup_version, cg_info.limit_bytes / (1024ULL * 1024),
+        host_mem / (1024ULL * 1024));
+  }
+
+  uint64_t pressure_budget = memory_target > 0 ? memory_target : total_mem_limit;
+  if (pressure_budget == 0 && cg_info.limit_bytes > 0) {
+    pressure_budget = cg_info.limit_bytes;
+  }
+
   if (total_mem_limit == 0) {
-    auto total_mem = get_sys_total_memory();
-    if (total_mem == 0) {
+    if (avail_mem == 0) {
       LOG_WARN("Failed to get total memory");
+      OssFileSystem::MemoryPressureMonitor::instance().configure(pressure_budget);
       return 0;
     }
 
-    // Only set for system total memory less than 16GB.
-    if (total_mem >= 16ULL * 1024 * 1024 * 1024) {
+    // Only auto-cap for effective memory (min of host and cgroup) < 16 GiB.
+    if (avail_mem >= 16ULL * 1024 * 1024 * 1024) {
+      OssFileSystem::MemoryPressureMonitor::instance().configure(pressure_budget);
       return 0;
     }
 
-    total_mem_limit = align_down(total_mem / 2, 1048576);
+    total_mem_limit = align_down(avail_mem / 2, 1048576);
     LOG_WARN(
-        "total_mem_limit is not set, use half of system total memory ` Bytes",
-        total_mem_limit);
+        "total_mem_limit is not set, use half of available memory ` Bytes (cgroup_v`)",
+        total_mem_limit, cg_info.cgroup_version);
+    if (pressure_budget == 0) {
+      pressure_budget = align_down((avail_mem * 8) / 10, 1048576);
+    }
   }
 
   const uint64_t kMinTotalMemLimit = 128ULL * 1024 * 1024;
@@ -414,6 +443,10 @@ static int adjust_fs_options_with_mem_limit(
     LOG_WARN("total_mem_limit is too small, force set to 128MB");
     total_mem_limit = kMinTotalMemLimit;
   }
+  if (pressure_budget > 0 && pressure_budget < kMinTotalMemLimit) {
+    pressure_budget = kMinTotalMemLimit;
+  }
+  OssFileSystem::MemoryPressureMonitor::instance().configure(pressure_budget);
 
   // use 64MB for threads
   if (fs_options->memory_data_cache_size == 0) {

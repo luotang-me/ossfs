@@ -52,6 +52,21 @@
 
 #include "common/logger.h"
 
+namespace photon {
+namespace net {
+// Extended kTLS helpers provided by patched net/security-context/tls-stream.cpp.
+bool tls_ktls_compiled_in();
+bool tls_context_enable_ktls(TLSContext *ctx);
+bool tls_stream_try_enable_ktls(ISocketStream *stream);
+bool tls_stream_is_ktls_send(ISocketStream *stream);
+bool tls_stream_is_ktls_recv(ISocketStream *stream);
+bool tls_stream_has_ssl_pending(ISocketStream *stream);
+ssize_t tls_stream_ktls_sendfile_once(ISocketStream *stream, int in_fd,
+                                      off_t offset, size_t count,
+                                      uint64_t wait_us);
+}  // namespace net
+}  // namespace photon
+
 namespace OssFileSystem {
 namespace clouddrive {
 
@@ -330,6 +345,28 @@ class IoBufferPool {
     total_bytes_ += cap;
   }
 
+  size_t trim(size_t target_bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t freed = 0;
+    // Evict largest buckets first to reclaim memory fastest under pressure.
+    for (int b = static_cast<int>(kNumIoBufBuckets) - 1;
+         b >= 0 && total_bytes_ > target_bytes; --b) {
+      size_t class_sz = kMinPooledClassBytes << b;
+      auto &vec = buckets_[b];
+      while (!vec.empty() && total_bytes_ > target_bytes) {
+        vec.pop_back();
+        total_bytes_ = (total_bytes_ >= class_sz) ? (total_bytes_ - class_sz) : 0;
+        freed += class_sz;
+      }
+    }
+    return freed;
+  }
+
+  size_t cached_bytes() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return total_bytes_;
+  }
+
  private:
   std::mutex mu_;
   size_t total_bytes_ = 0;
@@ -440,12 +477,12 @@ class PipePool {
 
 void apply_socket_tuning(int fd, const PhotonTransportOptions &opts) {
   if (fd < 0) return;
-  // Photon already enables TCP_NODELAY=1 at socket creation; skip redundant
-  // syscalls on every request unless the user customized options.
-  if (!opts.tcp_nodelay) {
-    int nodelay = 0;
-    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-  }
+  int nodelay = opts.tcp_nodelay ? 1 : 0;
+  (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+#ifdef TCP_QUICKACK
+  int quickack = 1;
+  (void)::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &quickack, sizeof(quickack));
+#endif
   if (opts.sock_rcvbuf > 0) {
     int v = static_cast<int>(opts.sock_rcvbuf);
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, sizeof(v));
@@ -457,17 +494,28 @@ void apply_socket_tuning(int fd, const PhotonTransportOptions &opts) {
 }
 
 struct ParsedHttpUrl {
+  bool is_https = false;
   std::string host;       // unbracketed host/IP for connect
   std::string host_hdr;   // formatted Host header (bracketed for IPv6 + :port)
   uint16_t port = 80;
   std::string target;     // path + optional ?query
 };
 
-bool parse_plaintext_http_url(std::string_view url, ParsedHttpUrl *out) {
-  if (url.size() < 8 || strncasecmp(url.data(), "http://", 7) != 0) {
+bool parse_http_or_https_url(std::string_view url, ParsedHttpUrl *out) {
+  size_t prefix_len = 0;
+  uint16_t default_port = 80;
+  if (url.size() >= 8 && strncasecmp(url.data(), "http://", 7) == 0) {
+    out->is_https = false;
+    prefix_len = 7;
+    default_port = 80;
+  } else if (url.size() >= 9 && strncasecmp(url.data(), "https://", 8) == 0) {
+    out->is_https = true;
+    prefix_len = 8;
+    default_port = 443;
+  } else {
     return false;
   }
-  std::string_view rest = url.substr(7);
+  std::string_view rest = url.substr(prefix_len);
   size_t slash = rest.find_first_of("/?#");
   std::string_view authority =
       (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
@@ -496,10 +544,12 @@ bool parse_plaintext_http_url(std::string_view url, ParsedHttpUrl *out) {
       if (p == 0 || p > 65535) return false;
       out->port = static_cast<uint16_t>(p);
     } else {
-      out->port = 80;
+      out->port = default_port;
     }
     out->host_hdr = "[" + out->host + "]";
-    if (out->port != 80) out->host_hdr += ":" + std::to_string(out->port);
+    if (out->port != default_port) {
+      out->host_hdr += ":" + std::to_string(out->port);
+    }
     return true;
   }
   size_t colon = authority.rfind(':');
@@ -512,11 +562,13 @@ bool parse_plaintext_http_url(std::string_view url, ParsedHttpUrl *out) {
     out->port = static_cast<uint16_t>(p);
   } else {
     out->host = std::string(authority);
-    out->port = 80;
+    out->port = default_port;
   }
   if (out->host.empty()) return false;
   out->host_hdr = out->host;
-  if (out->port != 80) out->host_hdr += ":" + std::to_string(out->port);
+  if (out->port != default_port) {
+    out->host_hdr += ":" + std::to_string(out->port);
+  }
   return true;
 }
 
@@ -1444,7 +1496,8 @@ namespace {
 // and LSan leaks.
 class SharedTlsContextCache {
  public:
-  static photon::net::TLSContext *get_verified(const std::string &ca_path) {
+  static photon::net::TLSContext *get_verified(const std::string &ca_path,
+                                               bool enable_ktls = false) {
     static SharedTlsContextCache instance;
     std::string key = ca_path;
     if (!ca_path.empty()) {
@@ -1465,6 +1518,7 @@ class SharedTlsContextCache {
         key += "|" + std::to_string(total) + ":" + std::to_string(h);
       }
     }
+    key += enable_ktls ? "|ktls=1" : "|ktls=0";
     std::lock_guard<std::mutex> lk(instance.mu_);
     auto it = instance.contexts_.find(key);
     if (it != instance.contexts_.end()) return it->second.get();
@@ -1478,12 +1532,34 @@ class SharedTlsContextCache {
       LOG_ERROR("failed to create TLS context");
       return nullptr;
     }
+    if (enable_ktls) {
+      (void)photon::net::tls_context_enable_ktls(ctx.get());
+    }
     ctx->set_verify_mode(photon::net::VerifyMode::PEER);
     if (ca_path.empty()) {
       LOG_ERROR("no CA bundle found for TLS verification, set SSL_CERT_FILE or ca_file in the cloud drive config");
     } else if (ctx->set_ca_file(ca_path.c_str()) != 0) {
       LOG_ERROR("failed to load CA bundle `", ca_path);
     }
+    auto *raw = ctx.get();
+    instance.contexts_.emplace(std::move(key), std::move(ctx));
+    return raw;
+  }
+
+  static photon::net::TLSContext *get_unverified(bool enable_ktls = false) {
+    static SharedTlsContextCache instance;
+    std::string key = enable_ktls ? "__unverified__|ktls=1" : "__unverified__|ktls=0";
+    std::lock_guard<std::mutex> lk(instance.mu_);
+    auto it = instance.contexts_.find(key);
+    if (it != instance.contexts_.end()) return it->second.get();
+    std::unique_ptr<photon::net::TLSContext> ctx(
+        photon::net::new_tls_context(nullptr, nullptr, nullptr,
+                                     photon::net::TLSVersion::SSL23));
+    if (!ctx) return nullptr;
+    if (enable_ktls) {
+      (void)photon::net::tls_context_enable_ktls(ctx.get());
+    }
+    ctx->set_verify_mode(photon::net::VerifyMode::NONE);
     auto *raw = ctx.get();
     instance.contexts_.emplace(std::move(key), std::move(ctx));
     return raw;
@@ -1497,16 +1573,31 @@ class SharedTlsContextCache {
 
 }  // namespace
 
+bool photon_ktls_compiled_in() {
+  return photon::net::tls_ktls_compiled_in();
+}
+
+size_t trim_io_buffer_pool(size_t target_bytes) {
+  return IoBufferPool::instance().trim(target_bytes);
+}
+
+size_t io_buffer_pool_bytes() {
+  return IoBufferPool::instance().cached_bytes();
+}
+
 PhotonHttpTransport::PhotonHttpTransport(const PhotonTransportOptions &opts)
     : opts_(opts) {
   if (opts_.io_buffer_size < 64 * 1024) {
     opts_.io_buffer_size = kDefaultIoBufSize;
   }
+  const bool want_ktls =
+      opts_.enable_ktls && kernel_tls_supported() && photon_ktls_compiled_in();
   if (opts_.verify_peer) {
     std::string ca = detect_ca_bundle(opts_.ca_file);
-    tls_ = SharedTlsContextCache::get_verified(ca);
+    tls_ = SharedTlsContextCache::get_verified(ca, want_ktls);
   } else {
     LOG_WARN("cloud drive TLS certificate verification is disabled");
+    tls_ = SharedTlsContextCache::get_unverified(want_ktls);
   }
 
   client_ = photon::net::http::new_http_client(nullptr, tls_);
@@ -1552,6 +1643,7 @@ HttpTransportStats PhotonHttpTransport::transport_stats() const {
       zero_copy_sendfile_bytes_.load(std::memory_order_relaxed);
   st.zero_copy_splice_bytes =
       zero_copy_splice_bytes_.load(std::memory_order_relaxed);
+  st.ktls_connections = ktls_connections_.load(std::memory_order_relaxed);
   return st;
 }
 
@@ -1561,7 +1653,12 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
                                              bool can_splice, bool *handled) {
   *handled = false;
   ParsedHttpUrl parsed;
-  if (!parse_plaintext_http_url(req.url, &parsed)) return 0;
+  if (!parse_http_or_https_url(req.url, &parsed)) return 0;
+  if (parsed.is_https &&
+      !(opts_.enable_ktls && kernel_tls_supported() &&
+        photon_ktls_compiled_in())) {
+    return 0;
+  }
 
   const uint64_t eff_timeout_us =
       req.timeout_us > 0
@@ -1625,8 +1722,33 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
       return -ECANCELED;
     }
     uint64_t start_us = steady_now_us();
-    photon::net::ISocketStream *sock =
-        client_->native_connect(parsed.host, parsed.port, false, eff_timeout_us);
+    photon::net::ISocketStream *sock = nullptr;
+    bool allow_pool_reuse = true;
+    if (parsed.is_https && !opts_.verify_peer && tls_) {
+      // Unverified HTTPS (e.g. local loopback self-signed server): dial raw TCP
+      // and wrap with our unverified kTLS TLSContext so we never depend on
+      // another transport's thread_local PooledDialer verification mode.
+      photon::net::ISocketStream *raw_tcp =
+          client_->native_connect(parsed.host, parsed.port, false, eff_timeout_us);
+      if (raw_tcp) {
+        sock = photon::net::new_tls_stream(
+            tls_, raw_tcp, photon::net::SecurityRole::Client, true);
+        if (!sock) {
+          raw_tcp->close();
+          delete raw_tcp;
+        } else {
+          photon::net::tls_stream_set_hostname(sock, parsed.host.c_str());
+          (void)photon::net::tls_stream_try_enable_ktls(sock);
+          allow_pool_reuse = false;
+        }
+      }
+    } else {
+      sock = client_->native_connect(parsed.host, parsed.port, parsed.is_https,
+                                     eff_timeout_us);
+      if (sock && parsed.is_https) {
+        (void)photon::net::tls_stream_try_enable_ktls(sock);
+      }
+    }
     if (!sock) {
       int e = errno ? errno : EIO;
       if (resolver_) {
@@ -1652,7 +1774,7 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
       }
     } sg{sock, &drop_sock};
 
-    // 1. Send request headers.
+    // 1. Send request headers (also drives TLS 1.2/1.3 handshake for HTTPS).
     if (sock->write(hdr.data(), hdr.size()) != static_cast<ssize_t>(hdr.size())) {
       int e = errno ? errno : EIO;
       if (attempt == 0 && (e == EPIPE || e == ECONNRESET || e == EIO)) {
@@ -1661,11 +1783,16 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
       *handled = true;
       return -e;
     }
+    const bool ktls_tx =
+        parsed.is_https && photon::net::tls_stream_is_ktls_send(sock);
+    const bool ktls_rx =
+        parsed.is_https && photon::net::tls_stream_is_ktls_recv(sock);
+    if (ktls_tx || ktls_rx) {
+      ktls_connections_.fetch_add(1, std::memory_order_relaxed);
+    }
 
-    // 2. Send request body (kernel zero-copy sendfile for FdUploadSource).
-    // Drive non-blocking ::sendfile() + wait_socket_writable() directly instead
-    // of Photon's sock->sendfile() (which omits m_timeout and hangs forever on
-    // a zero-window peer), while polling cancel_token in <= 50ms slices.
+    // 2. Send request body (kernel zero-copy sendfile / kTLS SSL_sendfile for
+    // FdUploadSource).
     if (can_sendfile && req.body_source && req.body_size > 0) {
       int src_fd = req.body_source->raw_fd();
       off_t base_off =
@@ -1675,63 +1802,115 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
       int saved_err = EIO;
       int sock_flags = (sock_fd >= 0) ? ::fcntl(sock_fd, F_GETFL, 0) : -1;
       const bool nonblock_sendfile =
-          (sock_fd >= 0 && sock_flags >= 0 && (sock_flags & O_NONBLOCK) != 0);
+          (!parsed.is_https && sock_fd >= 0 && sock_flags >= 0 &&
+           (sock_flags & O_NONBLOCK) != 0);
       const uint64_t send_deadline_us = steady_now_us() + eff_timeout_us;
-      while (sent < req.body_size) {
-        if (req.cancel_token && req.cancel_token->is_cancelled()) {
-          *handled = true;
-          return -ECANCELED;
-        }
-        uint64_t now = steady_now_us();
-        if (now >= send_deadline_us) {
-          saved_err = ETIMEDOUT;
-          io_err = true;
-          break;
-        }
-        size_t chunk =
-            std::min<uint64_t>(4ULL * 1024 * 1024, req.body_size - sent);
-        if (nonblock_sendfile) {
-          off_t cur_off = base_off + static_cast<off_t>(sent);
-          ssize_t w = ::sendfile(sock_fd, src_fd, &cur_off, chunk);
-          if (w > 0) {
-            sent += static_cast<uint64_t>(w);
-            zero_copy_sendfile_bytes_.fetch_add(static_cast<uint64_t>(w),
-                                                std::memory_order_relaxed);
-            continue;
+      if (parsed.is_https && !ktls_tx) {
+        // HTTPS kTLS TX not negotiated on this cipher/peer: stream cleanly via
+        // pooled userspace buffer over Photon TLS.
+        PooledIoBuf tmp(opts_.io_buffer_size, &pool_buf_hits_,
+                        &pool_buf_misses_);
+        while (sent < req.body_size) {
+          if (req.cancel_token && req.cancel_token->is_cancelled()) {
+            *handled = true;
+            return -ECANCELED;
           }
-          if (w == 0) {
-            saved_err = EIO;
+          size_t chunk = std::min<uint64_t>(tmp.size(), req.body_size - sent);
+          ssize_t rd = req.body_source->pread(tmp.data(), chunk,
+                                              req.body_offset + sent);
+          if (rd <= 0) {
+            saved_err = rd < 0 ? static_cast<int>(-rd) : EIO;
             io_err = true;
             break;
           }
-          if (errno == EINTR) continue;
-          if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          if (sock->write(tmp.data(), static_cast<size_t>(rd)) != rd) {
+            saved_err = errno ? errno : EIO;
+            io_err = true;
+            break;
+          }
+          sent += static_cast<uint64_t>(rd);
+        }
+      } else {
+        while (sent < req.body_size) {
+          if (req.cancel_token && req.cancel_token->is_cancelled()) {
+            *handled = true;
+            return -ECANCELED;
+          }
+          uint64_t now = steady_now_us();
+          if (now >= send_deadline_us) {
+            saved_err = ETIMEDOUT;
+            io_err = true;
+            break;
+          }
+          size_t chunk =
+              std::min<uint64_t>(4ULL * 1024 * 1024, req.body_size - sent);
+          if (parsed.is_https && ktls_tx) {
+            // Cap each SSL_sendfile() call to 64 KiB (4 x 16 KiB TLS records)
+            // so Linux kTLS tls_sw never stalls on mid-record MSG_MORE /
+            // Delayed-ACK interaction with large non-blocking chunks.
+            const size_t ktls_chunk =
+                std::min<uint64_t>(64ULL * 1024, req.body_size - sent);
             uint64_t rem_us = send_deadline_us - now;
             uint64_t slice_us = req.cancel_token
                                     ? std::min<uint64_t>(rem_us, 50000ULL)
-                                    : rem_us;
-            int wr = wait_socket_writable(sock_fd, slice_us);
-            if (wr < 0 && wr != -ETIMEDOUT) {
-              saved_err = -wr;
+                                    : std::min<uint64_t>(rem_us, 500000ULL);
+            ssize_t w = photon::net::tls_stream_ktls_sendfile_once(
+                sock, src_fd, base_off + static_cast<off_t>(sent), ktls_chunk,
+                slice_us);
+            if (w > 0) {
+              sent += static_cast<uint64_t>(w);
+              zero_copy_sendfile_bytes_.fetch_add(static_cast<uint64_t>(w),
+                                                  std::memory_order_relaxed);
+              continue;
+            }
+            if (w == 0) continue;
+            saved_err = errno ? errno : EIO;
+            io_err = true;
+            break;
+          }
+          if (nonblock_sendfile) {
+            off_t cur_off = base_off + static_cast<off_t>(sent);
+            ssize_t w = ::sendfile(sock_fd, src_fd, &cur_off, chunk);
+            if (w > 0) {
+              sent += static_cast<uint64_t>(w);
+              zero_copy_sendfile_bytes_.fetch_add(static_cast<uint64_t>(w),
+                                                  std::memory_order_relaxed);
+              continue;
+            }
+            if (w == 0) {
+              saved_err = EIO;
               io_err = true;
               break;
             }
-            continue;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+              uint64_t rem_us = send_deadline_us - now;
+              uint64_t slice_us = req.cancel_token
+                                      ? std::min<uint64_t>(rem_us, 50000ULL)
+                                      : rem_us;
+              int wr = wait_socket_writable(sock_fd, slice_us);
+              if (wr < 0 && wr != -ETIMEDOUT) {
+                saved_err = -wr;
+                io_err = true;
+                break;
+              }
+              continue;
+            }
+            saved_err = errno ? errno : EIO;
+            io_err = true;
+            break;
           }
-          saved_err = errno ? errno : EIO;
-          io_err = true;
-          break;
+          ssize_t w =
+              sock->sendfile(src_fd, base_off + static_cast<off_t>(sent), chunk);
+          if (w <= 0) {
+            saved_err = errno ? errno : EIO;
+            io_err = true;
+            break;
+          }
+          sent += static_cast<uint64_t>(w);
+          zero_copy_sendfile_bytes_.fetch_add(static_cast<uint64_t>(w),
+                                              std::memory_order_relaxed);
         }
-        ssize_t w =
-            sock->sendfile(src_fd, base_off + static_cast<off_t>(sent), chunk);
-        if (w <= 0) {
-          saved_err = errno ? errno : EIO;
-          io_err = true;
-          break;
-        }
-        sent += static_cast<uint64_t>(w);
-        zero_copy_sendfile_bytes_.fetch_add(static_cast<uint64_t>(w),
-                                            std::memory_order_relaxed);
       }
       if (io_err) {
         if (attempt == 0 && sent == 0 &&
@@ -1740,6 +1919,23 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
         }
         *handled = true;
         return -saved_err;
+      }
+    } else if (req.body_source && req.body_size > 0) {
+      PooledIoBuf tmp(opts_.io_buffer_size, &pool_buf_hits_, &pool_buf_misses_);
+      uint64_t sent = 0;
+      while (sent < req.body_size) {
+        size_t chunk = std::min<uint64_t>(tmp.size(), req.body_size - sent);
+        ssize_t rd =
+            req.body_source->pread(tmp.data(), chunk, req.body_offset + sent);
+        if (rd <= 0) {
+          *handled = true;
+          return rd < 0 ? static_cast<int>(rd) : -EIO;
+        }
+        if (sock->write(tmp.data(), static_cast<size_t>(rd)) != rd) {
+          *handled = true;
+          return -(errno ? errno : EIO);
+        }
+        sent += static_cast<uint64_t>(rd);
       }
     } else if (!req.body.empty()) {
       if (sock->write(req.body.data(), req.body.size()) !=
@@ -1954,8 +2150,31 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
       uint64_t rem = content_length - take_partial;
 
       // Kernel zero-copy splice(sock_fd -> pooled 1 MiB pipe -> FdSink fd)!
-      if (rem >= kZeroCopyMinBytes && to_sink && can_splice && sock_fd >= 0 &&
-          req.sink->raw_fd() >= 0 && req.sink->remaining_capacity() >= rem) {
+      // On HTTPS, splice is safe only when OpenSSL negotiated kTLS RX AND no
+      // buffered plaintext remains inside SSL_pending(ssl).
+      if (parsed.is_https && ktls_rx && to_sink && can_splice && rem > 0) {
+        PooledIoBuf pend_buf(64 * 1024, &pool_buf_hits_, &pool_buf_misses_);
+        while (rem > 0 && photon::net::tls_stream_has_ssl_pending(sock)) {
+          ssize_t r = sock->recv(pend_buf.data(),
+                                 std::min<uint64_t>(pend_buf.size(), rem));
+          if (r <= 0) {
+            *handled = true;
+            return -(r < 0 && errno ? errno : EIO);
+          }
+          int wr = consume_bytes(pend_buf.data(), static_cast<size_t>(r));
+          if (wr < 0) {
+            *handled = true;
+            return wr;
+          }
+          rem -= static_cast<uint64_t>(r);
+        }
+      }
+      const bool can_splice_sock =
+          (!parsed.is_https ||
+           (ktls_rx && !photon::net::tls_stream_has_ssl_pending(sock)));
+      if (rem >= kZeroCopyMinBytes && to_sink && can_splice && can_splice_sock &&
+          sock_fd >= 0 && req.sink->raw_fd() >= 0 &&
+          req.sink->remaining_capacity() >= rem) {
         int pfd[2] = {-1, -1};
         if (PipePool::instance().acquire(pfd)) {
           bool pipe_clean = true;
@@ -2114,7 +2333,7 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
     }
 
     // Return healthy keep-alive socket back to Photon's TCPSocketPool.
-    drop_sock = !keep_alive;
+    drop_sock = !keep_alive || !allow_pool_reuse;
     total_requests_.fetch_add(1, std::memory_order_relaxed);
     http1_requests_.fetch_add(1, std::memory_order_relaxed);
     *handled = true;
@@ -2179,11 +2398,17 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
     return -ECANCELED;
   }
 
-  // P2 Kernel Zero-Copy fast path for plaintext HTTP large uploads (sendfile)
-  // and FdSink downloads into SparseReadCache (splice).
+  // Kernel Zero-Copy fast path for plaintext HTTP and HTTPS kTLS large uploads
+  // (sendfile / SSL_sendfile) and FdSink downloads into SparseReadCache (splice).
+  const bool is_plain_http =
+      (req.url.size() >= 8 && strncasecmp(req.url.data(), "http://", 7) == 0);
+  const bool is_https_ktls =
+      (opts_.enable_ktls && kernel_tls_supported() &&
+       photon_ktls_compiled_in() && req.url.size() >= 9 &&
+       strncasecmp(req.url.data(), "https://", 8) == 0);
   if (allow_zero_copy && opts_.enable_zero_copy && opts_.proxy.empty() &&
       opts_.max_send_speed == 0 && opts_.max_recv_speed == 0 &&
-      req.url.size() >= 8 && strncasecmp(req.url.data(), "http://", 7) == 0) {
+      (is_plain_http || is_https_ktls)) {
     const bool can_sendfile =
         (req.body_source != nullptr && req.body_source->raw_fd() >= 0 &&
          req.body_size >= kZeroCopyMinBytes);

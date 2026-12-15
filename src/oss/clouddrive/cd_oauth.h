@@ -466,6 +466,22 @@ struct CloudDriveConfig {
   // Enable client-side TLS session ticket resumption in PhotonHttpTransport.
   bool tls_session_cache = true;
 
+  // Tail-latency Hedged/Speculative GET Reads (P0-2): when an idempotent GET
+  // exceeds hedged_read_delay_ms (0 = auto max(2*EWMA_P90, 800ms)), issue a
+  // second speculative GET capped at hedged_read_max_ratio of eligible traffic
+  // and immediately cancel the slower attempt (disabled during 429 cooldown).
+  bool hedged_read_enabled = false;
+  uint64_t hedged_read_delay_ms = 0;
+  double hedged_read_max_ratio = 0.05;
+
+  // AIMD / Vegas Adaptive Concurrency Controller (P0-2): dynamically scales
+  // in-flight HTTP / prefetch concurrency between [min, max], ramping up on
+  // healthy RTT, gently backing off (0.85x) on Vegas queueing delay, and
+  // halving (0.5x) on 429/503 throttle signals.
+  bool adaptive_concurrency = false;
+  uint32_t adaptive_concurrency_min = 2;
+  uint32_t adaptive_concurrency_max = 0;
+
   // Fills provider defaults for endpoints and validates required fields.
   // Returns 0 or a negative errno with *error describing the problem.
   int finalize(std::string *error);

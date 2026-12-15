@@ -19,13 +19,16 @@
 #include <errno.h>
 #include <openssl/evp.h>
 #include <photon/thread/thread.h>
+#include <photon/thread/thread11.h>
 #include <strings.h>
 #include <zlib.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <random>
+#include <thread>
 
 #include "common/logger.h"
 #include "metric/metrics.h"
@@ -183,6 +186,12 @@ void TpsPacer::notify_throttle(uint64_t cooldown_us) {
                        1);
 }
 
+bool TpsPacer::in_cooldown() const {
+  uint64_t cd = cooldown_until_us_.load(std::memory_order_acquire);
+  if (cd == 0) return false;
+  return pacer_now_us() < cd;
+}
+
 bool TpsPacer::acquire(const CancelTokenPtr &cancel, bool is_background,
                        uint32_t cost) {
   const double req_cost = static_cast<double>(std::max<uint32_t>(1, cost));
@@ -298,6 +307,191 @@ void HttpConcurrencyLimiter::release(const std::string &host) {
       } else {
         it->second--;
       }
+    }
+  }
+  cv_.notify_all();
+}
+
+HedgedReadCoordinator::HedgedReadCoordinator(uint64_t delay_ms,
+                                             double max_ratio)
+    : delay_ms_(delay_ms),
+      max_ratio_(std::clamp(max_ratio, 0.0, 0.5)),
+      max_burst_(std::max(1.0, std::clamp(max_ratio, 0.0, 0.5) * 20.0)),
+      tokens_(max_ratio > 0.0 ? 1.0 : 0.0) {}
+
+uint64_t HedgedReadCoordinator::hedge_delay_us(const std::string &host) {
+  if (delay_ms_ > 0) return delay_ms_ * 1000ULL;
+  constexpr uint64_t kDefaultDelayUs = 800ULL * 1000;
+  constexpr uint64_t kMinAutoDelayUs = 200ULL * 1000;
+  constexpr uint64_t kMaxAutoDelayUs = 5000ULL * 1000;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = hosts_.find(host);
+  if (it == hosts_.end() || it->second.samples.size() < 4) {
+    return kDefaultDelayUs;
+  }
+  std::vector<uint64_t> copy = it->second.samples;
+  size_t p90_idx = (copy.size() * 9) / 10;
+  if (p90_idx >= copy.size()) p90_idx = copy.size() - 1;
+  std::nth_element(copy.begin(), copy.begin() + p90_idx, copy.end());
+  uint64_t target = copy[p90_idx] * 2ULL;
+  return std::clamp(target, kMinAutoDelayUs, kMaxAutoDelayUs);
+}
+
+void HedgedReadCoordinator::record_latency(const std::string &host,
+                                           uint64_t rtt_us) {
+  if (host.empty() || rtt_us == 0) return;
+  uint64_t now = pacer_now_us();
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = hosts_.find(host);
+  if (it == hosts_.end()) {
+    if (hosts_.size() >= kMaxHosts) {
+      auto oldest = hosts_.begin();
+      for (auto j = hosts_.begin(); j != hosts_.end(); ++j) {
+        if (j->second.last_seen_us < oldest->second.last_seen_us) oldest = j;
+      }
+      hosts_.erase(oldest);
+    }
+    it = hosts_.emplace(host, HostWindow{}).first;
+  }
+  HostWindow &w = it->second;
+  w.last_seen_us = now;
+  if (w.samples.size() < kWindowSize) {
+    w.samples.push_back(rtt_us);
+  } else {
+    w.samples[w.cursor] = rtt_us;
+    w.cursor = (w.cursor + 1) % kWindowSize;
+  }
+}
+
+void HedgedReadCoordinator::record_eligible() {
+  total_eligible_.fetch_add(1, std::memory_order_relaxed);
+  if (max_ratio_ <= 0.0) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  tokens_ = std::min(max_burst_, tokens_ + max_ratio_);
+}
+
+bool HedgedReadCoordinator::try_acquire_hedge_slot(const TpsPacer *pacer) {
+  if (max_ratio_ <= 0.0) return false;
+  if (pacer && pacer->in_cooldown()) return false;
+  std::lock_guard<std::mutex> lk(mu_);
+  if (tokens_ < 1.0) return false;
+  tokens_ -= 1.0;
+  hedges_fired_.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+AdaptiveConcurrencyController::AdaptiveConcurrencyController(
+    size_t min_limit, size_t max_limit, size_t initial_limit)
+    : min_limit_(std::max<size_t>(1, min_limit)),
+      max_limit_(std::max<size_t>(std::max<size_t>(1, min_limit), max_limit)) {
+  size_t init = initial_limit > 0
+                    ? std::clamp(initial_limit, min_limit_, max_limit_)
+                    : std::clamp<size_t>(4, min_limit_, max_limit_);
+  cwnd_ = static_cast<double>(init);
+  cached_limit_.store(init, std::memory_order_release);
+}
+
+size_t AdaptiveConcurrencyController::current_limit() const {
+  return cached_limit_.load(std::memory_order_acquire);
+}
+
+bool AdaptiveConcurrencyController::acquire(const CancelTokenPtr &cancel,
+                                            Guard *guard_out) {
+  while (true) {
+    if (cancel && cancel->is_cancelled()) return false;
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      size_t lim = cached_limit_.load(std::memory_order_acquire);
+      if (in_flight_ < lim) {
+        in_flight_++;
+        if (guard_out) *guard_out = Guard(this);
+        return true;
+      }
+      if (photon::CURRENT == nullptr) {
+        cv_.wait_for(lk, std::chrono::milliseconds(5));
+        continue;
+      }
+    }
+    if (!sleep_us_cancelable(1000, cancel)) return false;
+  }
+}
+
+void AdaptiveConcurrencyController::release() {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (in_flight_ > 0) in_flight_--;
+  }
+  cv_.notify_all();
+}
+
+void AdaptiveConcurrencyController::on_success(uint64_t rtt_us) {
+  uint64_t now = pacer_now_us();
+  double rtt = static_cast<double>(std::max<uint64_t>(rtt_us, 1));
+  std::lock_guard<std::mutex> lk(mu_);
+  rtt_samples_++;
+  if (min_rtt_us_ <= 0.0 || rtt < min_rtt_us_) {
+    min_rtt_us_ = rtt;
+  } else if (rtt_samples_ % 100 == 0) {
+    // Gently relax stale historical min_rtt so route changes adapt cleanly.
+    min_rtt_us_ = min_rtt_us_ * 1.02;
+  }
+  if (ewma_rtt_us_ <= 0.0) {
+    ewma_rtt_us_ = rtt;
+  } else {
+    ewma_rtt_us_ = 0.8 * ewma_rtt_us_ + 0.2 * rtt;
+  }
+
+  // Vegas queueing delay check: require a measurable baseline (>= 500 us) so
+  // sub-millisecond loopback jitter does not trigger spurious backoffs.
+  if (rtt_samples_ >= 4 && min_rtt_us_ >= 500.0 &&
+      rtt > min_rtt_us_ * 2.5 && ewma_rtt_us_ > min_rtt_us_ * 2.0 &&
+      (last_decrease_us_ == 0 ||
+       (now >= last_decrease_us_ &&
+        now - last_decrease_us_ >= decrease_debounce_us_))) {
+    cwnd_ = std::max<double>(static_cast<double>(min_limit_), cwnd_ * 0.85);
+    last_decrease_us_ = now;
+    vegas_decreases_.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    // AIMD additive increase: fast ramp below 4, +1 per full window above 4.
+    double inc = (cwnd_ < 4.0) ? 0.5 : (1.0 / cwnd_);
+    cwnd_ = std::min<double>(static_cast<double>(max_limit_), cwnd_ + inc);
+  }
+  size_t lim = std::clamp<size_t>(static_cast<size_t>(std::floor(cwnd_)),
+                                  min_limit_, max_limit_);
+  cached_limit_.store(lim, std::memory_order_release);
+  successes_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void AdaptiveConcurrencyController::on_throttle() {
+  uint64_t now = pacer_now_us();
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (last_decrease_us_ == 0 ||
+        (now >= last_decrease_us_ &&
+         now - last_decrease_us_ >= decrease_debounce_us_)) {
+      cwnd_ = std::max<double>(static_cast<double>(min_limit_), cwnd_ * 0.5);
+      last_decrease_us_ = now;
+      size_t lim = std::clamp<size_t>(static_cast<size_t>(std::floor(cwnd_)),
+                                      min_limit_, max_limit_);
+      cached_limit_.store(lim, std::memory_order_release);
+    }
+  }
+  throttles_.fetch_add(1, std::memory_order_relaxed);
+  cv_.notify_all();
+}
+
+void AdaptiveConcurrencyController::on_error() {
+  uint64_t now = pacer_now_us();
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (last_decrease_us_ == 0 ||
+        (now >= last_decrease_us_ &&
+         now - last_decrease_us_ >= decrease_debounce_us_)) {
+      cwnd_ = std::max<double>(static_cast<double>(min_limit_), cwnd_ * 0.75);
+      last_decrease_us_ = now;
+      size_t lim = std::clamp<size_t>(static_cast<size_t>(std::floor(cwnd_)),
+                                      min_limit_, max_limit_);
+      cached_limit_.store(lim, std::memory_order_release);
     }
   }
   cv_.notify_all();
@@ -432,6 +626,65 @@ bool CloudApiBase::is_rate_limited(const HttpResponse &resp) const {
   return resp.status == 429;
 }
 
+static std::string extract_host_from_url(std::string_view url) {
+  size_t scheme = url.find("://");
+  if (scheme == std::string_view::npos) return {};
+  size_t hs = scheme + 3;
+  size_t he = url.find_first_of("/?#", hs);
+  std::string_view auth =
+      (he == std::string_view::npos) ? url.substr(hs) : url.substr(hs, he - hs);
+  size_t at = auth.rfind('@');
+  if (at != std::string_view::npos) auth.remove_prefix(at + 1);
+  return std::string(auth);
+}
+
+static uint64_t parse_range_header_bytes(const HttpRequest &req) {
+  for (const auto &h : req.headers) {
+    if (h.name.size() == 5 && strncasecmp(h.name.data(), "Range", 5) == 0) {
+      std::string_view v = h.value;
+      if (v.size() > 6 && strncasecmp(v.data(), "bytes=", 6) == 0) {
+        v.remove_prefix(6);
+        size_t dash = v.find('-');
+        if (dash == 0 || dash == std::string_view::npos ||
+            dash + 1 >= v.size()) {
+          return 0;
+        }
+        uint64_t s = 0, e = 0;
+        for (size_t i = 0; i < dash; ++i) {
+          if (v[i] < '0' || v[i] > '9') return 0;
+          s = s * 10 + (v[i] - '0');
+        }
+        for (size_t i = dash + 1; i < v.size(); ++i) {
+          if (v[i] < '0' || v[i] > '9') return 0;
+          e = e * 10 + (v[i] - '0');
+        }
+        if (e >= s) return (e - s) + 1;
+      }
+    }
+  }
+  return 0;
+}
+
+class HedgeMemorySink : public ResponseSink {
+ public:
+  explicit HedgeMemorySink(size_t max_bytes) : max_bytes_(max_bytes) {}
+  void reset() override {
+    buf_.clear();
+  }
+  ssize_t write(const void *data, size_t n) override {
+    if (buf_.size() + n > max_bytes_) return -EFBIG;
+    buf_.append(static_cast<const char *>(data), n);
+    return static_cast<ssize_t>(n);
+  }
+  const std::string &data() const {
+    return buf_;
+  }
+
+ private:
+  size_t max_bytes_;
+  std::string buf_;
+};
+
 int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
                           bool allow_retry) {
   int auth_refreshes = 0;
@@ -508,23 +761,258 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
         return -ECANCELED;
       }
     }
+    const std::string req_host = extract_host_from_url(req.url);
     HttpConcurrencyLimiter::Guard conc_guard;
     if (concurrency_limiter_) {
-      std::string host;
-      size_t scheme = req.url.find("://");
-      if (scheme != std::string::npos) {
-        size_t hs = scheme + 3;
-        size_t he = req.url.find_first_of("/?#", hs);
-        host = req.url.substr(hs, he == std::string::npos ? std::string::npos
-                                                          : he - hs);
+      if (!concurrency_limiter_->acquire(req_host, req.cancel_token,
+                                         &conc_guard)) {
+        return -ECANCELED;
       }
-      if (!concurrency_limiter_->acquire(host, req.cancel_token, &conc_guard)) {
+    }
+    AdaptiveConcurrencyController::Guard adaptive_guard;
+    if (adaptive_conc_) {
+      if (!adaptive_conc_->acquire(req.cancel_token, &adaptive_guard)) {
         return -ECANCELED;
       }
     }
     auto req_start = std::chrono::steady_clock::now();
-    int r = transport_->send(req, resp);
+    int r = 0;
+
+    // P0-2 Tail-Latency Hedged GET Read: on attempt 1 of an idempotent
+    // foreground GET (buffered or bounded <= 8 MiB sink), race a speculative
+    // second GET if the primary exceeds hedge_delay_us() and budget allows.
+    constexpr uint64_t kMaxHedgedSinkBytes = 8ULL * 1024 * 1024;
+    uint64_t bounded_sink_bytes = 0;
+    if (req.sink != nullptr) {
+      bounded_sink_bytes = parse_range_header_bytes(req);
+      if (bounded_sink_bytes == 0 && req.sink->remaining_capacity() > 0 &&
+          req.sink->remaining_capacity() <= kMaxHedgedSinkBytes) {
+        bounded_sink_bytes = req.sink->remaining_capacity();
+      }
+    }
+    const bool hedge_eligible =
+        (hedged_reads_ != nullptr && allow_retry && attempt == 1 &&
+         req.method == HttpMethod::kGet && !req.is_background &&
+         (req.sink == nullptr ||
+          (bounded_sink_bytes > 0 &&
+           bounded_sink_bytes <= kMaxHedgedSinkBytes)));
+
+    if (!hedge_eligible) {
+      r = transport_->send(req, resp);
+    } else {
+      hedged_reads_->record_eligible();
+      const uint64_t delay_us = hedged_reads_->hedge_delay_us(req_host);
+      const bool use_buf_sink = (req.sink != nullptr);
+      const size_t max_sink_cap = static_cast<size_t>(
+          std::min<uint64_t>(kMaxHedgedSinkBytes,
+                             std::max<uint64_t>(bounded_sink_bytes, 64 * 1024)));
+
+      struct AttemptCtx {
+        HttpRequest req;
+        HttpResponse resp;
+        HedgeMemorySink mem_sink;
+        CancelTokenPtr cancel;
+        int rc = -EIO;
+        uint64_t elapsed_us = 0;
+        bool done = false;
+        photon::thread *pth = nullptr;
+        explicit AttemptCtx(size_t cap)
+            : mem_sink(cap), cancel(std::make_shared<CancelToken>()) {}
+      };
+      struct RaceCtx {
+        std::mutex mu;
+        std::condition_variable cv;
+        photon::semaphore sem{0};
+      };
+      auto race = std::make_shared<RaceCtx>();
+      auto primary = std::make_shared<AttemptCtx>(max_sink_cap);
+      primary->req = req;
+      primary->req.cancel_token = primary->cancel;
+      if (use_buf_sink) primary->req.sink = &primary->mem_sink;
+
+      auto run_attempt = [&](const std::shared_ptr<AttemptCtx> &ctx) {
+        if (photon::CURRENT != nullptr) {
+          std::lock_guard<std::mutex> lk(race->mu);
+          ctx->pth = photon::CURRENT;
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        int rc = transport_->send(ctx->req, ctx->resp);
+        uint64_t el = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count());
+        {
+          std::lock_guard<std::mutex> lk(race->mu);
+          ctx->rc = rc;
+          ctx->elapsed_us = el;
+          ctx->done = true;
+          ctx->pth = nullptr;
+        }
+        if (photon::CURRENT != nullptr) {
+          race->sem.signal(1);
+        } else {
+          race->cv.notify_all();
+        }
+      };
+
+      const bool on_photon = (photon::CURRENT != nullptr);
+      photon::join_handle *p_jh = nullptr;
+      std::thread p_th;
+      if (on_photon) {
+        p_jh = photon::thread_enable_join(
+            photon::thread_create11([&run_attempt, primary]() {
+              run_attempt(primary);
+            }));
+      } else {
+        p_th = std::thread([&run_attempt, primary]() { run_attempt(primary); });
+      }
+
+      auto cancel_attempt = [&](const std::shared_ptr<AttemptCtx> &ctx) {
+        if (!ctx) return;
+        ctx->cancel->cancel();
+        if (on_photon) {
+          std::lock_guard<std::mutex> lk(race->mu);
+          if (!ctx->done && ctx->pth) {
+            photon::thread_interrupt(ctx->pth, ECANCELED);
+          }
+        }
+      };
+
+      auto wait_slice = [&](uint64_t us) {
+        if (on_photon) {
+          (void)race->sem.wait(1, us);
+        } else {
+          std::unique_lock<std::mutex> lk(race->mu);
+          race->cv.wait_for(lk, std::chrono::microseconds(us));
+        }
+      };
+
+      // Phase 1: Wait up to delay_us for primary to complete before hedging.
+      uint64_t wait_start_us = pacer_now_us();
+      bool primary_done = false;
+      while (true) {
+        if (req.cancel_token && req.cancel_token->is_cancelled()) {
+          cancel_attempt(primary);
+          break;
+        }
+        {
+          std::lock_guard<std::mutex> lk(race->mu);
+          if (primary->done) {
+            primary_done = true;
+            break;
+          }
+        }
+        uint64_t elapsed = pacer_now_us() - wait_start_us;
+        if (elapsed >= delay_us) break;
+        uint64_t rem = delay_us - elapsed;
+        uint64_t slice = std::min<uint64_t>(rem, 10000ULL);
+        wait_slice(slice);
+      }
+
+      std::shared_ptr<AttemptCtx> hedge;
+      photon::join_handle *h_jh = nullptr;
+      std::thread h_th;
+      bool hedge_launched = false;
+
+      if (!primary_done &&
+          !(req.cancel_token && req.cancel_token->is_cancelled()) &&
+          hedged_reads_->try_acquire_hedge_slot(pacer_.get())) {
+        hedge_launched = true;
+        {
+          DECLARE_METRIC_VALUE(cd_hedged_read_fired, Metric::kOssMetrics,
+                               delay_us, 0, 1);
+        }
+        hedge = std::make_shared<AttemptCtx>(max_sink_cap);
+        hedge->req = req;
+        hedge->req.cancel_token = hedge->cancel;
+        if (use_buf_sink) hedge->req.sink = &hedge->mem_sink;
+        if (on_photon) {
+          h_jh = photon::thread_enable_join(
+              photon::thread_create11([&run_attempt, hedge]() {
+                run_attempt(hedge);
+              }));
+        } else {
+          h_th = std::thread([&run_attempt, hedge]() { run_attempt(hedge); });
+        }
+      }
+
+      // Phase 2: Wait for first healthy winner (or both to finish).
+      int winner = 0;  // 1 = primary, 2 = hedge
+      while (true) {
+        if (req.cancel_token && req.cancel_token->is_cancelled()) {
+          cancel_attempt(primary);
+          if (hedge_launched) cancel_attempt(hedge);
+          break;
+        }
+        {
+          std::lock_guard<std::mutex> lk(race->mu);
+          bool p_ok = primary->done && primary->rc == 0 && primary->resp.ok();
+          bool h_ok =
+              hedge_launched && hedge->done && hedge->rc == 0 && hedge->resp.ok();
+          if (p_ok) {
+            winner = 1;
+            break;
+          }
+          if (h_ok) {
+            winner = 2;
+            break;
+          }
+          if (primary->done && (!hedge_launched || hedge->done)) {
+            winner = 1;
+            break;
+          }
+        }
+        wait_slice(10000ULL);
+      }
+
+      if (winner == 1 && hedge_launched) {
+        cancel_attempt(hedge);
+      } else if (winner == 2) {
+        cancel_attempt(primary);
+      }
+
+      // Join both attempts before returning so transport_ is never accessed
+      // after execute() returns.
+      if (on_photon) {
+        if (p_jh) photon::thread_join(p_jh);
+        if (h_jh) photon::thread_join(h_jh);
+      } else {
+        if (p_th.joinable()) p_th.join();
+        if (h_th.joinable()) h_th.join();
+      }
+
+      if (req.cancel_token && req.cancel_token->is_cancelled()) {
+        conc_guard.release();
+        adaptive_guard.release();
+        return -ECANCELED;
+      }
+
+      std::shared_ptr<AttemptCtx> chosen = (winner == 2) ? hedge : primary;
+      if (winner == 2) {
+        hedged_reads_->record_hedge_won();
+        DECLARE_METRIC_VALUE(cd_hedged_read_won, Metric::kOssMetrics,
+                             chosen->elapsed_us, 0, 1);
+      }
+      r = chosen->rc;
+      resp = std::move(chosen->resp);
+      if (r == 0 && resp.ok()) {
+        hedged_reads_->record_latency(req_host, chosen->elapsed_us);
+        if (use_buf_sink) {
+          req.sink->reset();
+          const std::string &payload = chosen->mem_sink.data();
+          if (!payload.empty()) {
+            ssize_t w = req.sink->write(payload.data(), payload.size());
+            if (w != static_cast<ssize_t>(payload.size())) {
+              r = w < 0 ? static_cast<int>(w) : -EIO;
+            }
+          }
+          resp.sink_bytes = payload.size();
+        }
+      }
+    }
+
     conc_guard.release();
+    adaptive_guard.release();
     if (r == 0 && bw_limiter_) {
       uint64_t down_bytes = resp.body.size() + resp.sink_bytes;
       if (down_bytes > 0 &&
@@ -563,6 +1051,9 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
     }
 
     if (r < 0) {
+      if (adaptive_conc_ && r != -ECANCELED) {
+        adaptive_conc_->on_error();
+      }
       if (allow_retry && attempt < retry_.max_attempts &&
           is_retryable_errno(r)) {
         uint64_t delay = retry_.delay_us(attempt);
@@ -640,6 +1131,13 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
     }
     const bool broadcast_throttle = rate_limited || resp.status == 429 ||
                                     resp.status == 503 || resp.status == 509;
+    if (adaptive_conc_) {
+      if (broadcast_throttle) {
+        adaptive_conc_->on_throttle();
+      } else if (resp.ok()) {
+        adaptive_conc_->on_success(elapsed_us);
+      }
+    }
     uint64_t throttle_delay_us = 0;
     if (broadcast_throttle) {
       throttle_delay_us = retry_.delay_us(attempt, resp.header("Retry-After"));

@@ -38,6 +38,8 @@ std::string json_str(const JsonNode &n, std::string_view def = {});
 
 int64_t json_int(const JsonNode &n, int64_t def = 0);
 
+double json_double(const JsonNode &n, double def = 0.0);
+
 bool json_bool(const JsonNode &n, bool def = false);
 
 }  // namespace clouddrive

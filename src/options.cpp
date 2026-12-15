@@ -72,6 +72,12 @@ static bool validate_bytes_string(const char *flagname,
 }
 DEFINE_validator(total_mem_limit, &validate_bytes_string);
 
+DEFINE_OPTION(memory_target, string, "0",
+              "Target process memory budget for cgroup/adaptive backpressure "
+              "(e.g. 512M, 2G; 0 = auto-detect cgroup v1/v2 or host memory)",
+              kGeneralOptions, false, false, kModeAll);
+DEFINE_validator(memory_target, &validate_bytes_string);
+
 DEFINE_OPTION(total_rw_mem_ratio, double, 0.6,
               "The ratio of total memory allocated for read/write operations",
               kGeneralOptions, true, true, kModeOss);

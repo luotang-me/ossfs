@@ -62,10 +62,10 @@ class LruMap {
  public:
   LruMap() = default;
   LruMap(size_t size, Filter validator)
-      : max_size_(size), validator_(validator) {}
+      : max_size_(size), validator_(std::move(validator)) {}
   LruMap(size_t size) : LruMap(size, nullptr) {}
   LruMap(Filter validator)
-      : LruMap(std::numeric_limits<size_t>::max(), validator) {}
+      : LruMap(std::numeric_limits<size_t>::max(), std::move(validator)) {}
 
   ~LruMap() {
     lock_guard<mutex> lock(mut_);

@@ -300,11 +300,12 @@ rename to ecosystem/oss_patched.h
 diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stream.cpp
 --- a/net/security-context/tls-stream.cpp
 +++ b/net/security-context/tls-stream.cpp
-@@ -16,11 +16,13 @@
+@@ -16,18 +16,29 @@
  
  #include "tls-stream.h"
  
 +#include <arpa/inet.h>
++#include <fcntl.h>
  #include <openssl/bio.h>
  #include <openssl/err.h>
  #include <openssl/pem.h>
@@ -314,10 +315,14 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
  #include <photon/common/alog-stdstring.h>
  #include <photon/common/iovector.h>
  #include <photon/common/alog.h>
-@@ -28,6 +30,10 @@
++#include <photon/common/timeout.h>
++#include <photon/io/fd-events.h>
+ #include <photon/net/basic_socket.h>
  #include <photon/net/socket.h>
  #include <photon/thread/thread.h>
  
++#include <algorithm>
++#include <climits>
 +#include <memory>
 +#include <mutex>
 +#include <string>
@@ -325,7 +330,7 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
  #include <vector>
  
  #include "../base_socket.h"
-@@ -96,12 +102,70 @@
+@@ -96,12 +107,71 @@
      }
  };
  
@@ -383,21 +388,22 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
      SSL_CTX* ctx;
      char pempassword[MAX_PASSPHASE_SIZE];
 +    std::shared_ptr<TLSSessionStore> sess_store;
++    bool ktls_enabled = false;
 +
 +    static int ssl_stream_ex_idx() {
 +        static int idx = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
 +        return idx;
 +    }
-+
-+    static int on_new_client_session(SSL* ssl, SSL_SESSION* sess);
  
 -    explicit TLSContextImpl(TLSVersion ver) {
++    static int on_new_client_session(SSL* ssl, SSL_SESSION* sess);
++
 +    explicit TLSContextImpl(TLSVersion ver)
 +        : sess_store(std::make_shared<TLSSessionStore>()) {
          char errbuf[4096];
          const SSL_METHOD *method = nullptr;
          switch (ver) {
-@@ -126,9 +190,24 @@
+@@ -126,9 +196,25 @@
              LOG_ERROR_RETURN(0, , "Failed to initial TLS: ", errbuf);
          }
          SSL_CTX_set_ecdh_auto(ctx, 1);
@@ -409,9 +415,10 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +            ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
 +        SSL_CTX_sess_set_new_cb(ctx, &TLSContextImpl::on_new_client_session);
 +#endif
-+#if defined(SSL_OP_ENABLE_KTLS)
++#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
 +        const char* ktls_env = std::getenv("OSSFS2_ENABLE_KTLS");
 +        if (ktls_env && ktls_env[0] == '1') {
++            ktls_enabled = true;
 +            SSL_CTX_set_options(ctx, SSL_OP_ENABLE_KTLS);
 +        }
 +#endif
@@ -422,7 +429,7 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
          if (ctx) SSL_CTX_free(ctx);
      }
  
-@@ -240,10 +319,12 @@
+@@ -240,10 +326,12 @@
          auto ret = SSL_CTX_load_verify_locations(ctx, ca_file, ca_path);
          if (ret != 1) {
              ERR_error_string_n(ERR_get_error(), errbuf, MAX_ERRSTRING_SIZE);
@@ -437,30 +444,64 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
          return 0;
      }
  };
-@@ -277,6 +358,8 @@
+@@ -277,6 +365,9 @@
  public:
      SSL* ssl;
      BIO* ssbio;
 +    std::shared_ptr<TLSSessionStore> sess_store;
 +    std::string peer_key;
++    int ktls_bio_fd = -1;
  
  #if OPENSSL_VERSION_NUMBER < 0x10100000L
      static void* BIO_get_data(BIO* b) { return b->ptr; }
-@@ -399,8 +482,12 @@
+@@ -397,13 +488,42 @@
  
+     static int ssbio_destroy(BIO*) { return 1; }
+ 
++    bool enable_ktls_bio() {
++#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
++        if (ktls_bio_fd >= 0) return true;
++        if (!ssl || SSL_is_init_finished(ssl) || !m_underlay) return false;
++        int raw_fd = static_cast<int>(
++            reinterpret_cast<intptr_t>(m_underlay->get_underlay_object(-1)));
++        if (raw_fd < 0) return false;
++        int fl = ::fcntl(raw_fd, F_GETFL, 0);
++        if (fl < 0 || (fl & O_NONBLOCK) == 0) return false;
++        BIO* sock_bio = BIO_new_socket(raw_fd, BIO_NOCLOSE);
++        if (!sock_bio) return false;
++        SSL_set_options(ssl, SSL_OP_ENABLE_KTLS);
++        SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE |
++                              SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
++        SSL_set_bio(ssl, sock_bio, sock_bio);
++        ssbio = sock_bio;
++        ktls_bio_fd = raw_fd;
++        return true;
++#else
++        return false;
++#endif
++    }
++
      TLSSocketStream(TLSContext* ctx, ISocketStream* stream, SecurityRole r,
                      bool ownership = false)
 -        : ForwardSocketStream(stream, ownership) {
 +        : ForwardSocketStream(stream, ownership),
 +          sess_store(((TLSContextImpl*)ctx)->sess_store) {
          ssl = SSL_new(((TLSContextImpl*)ctx)->ctx);
+-        ssbio = BIO_new(BIO_s_sockstream());
+-        BIO_ctrl(ssbio, BIO_C_SET_FILE_PTR, 0, stream);
+-        SSL_set_bio(ssl, ssbio, ssbio);
 +#if OPENSSL_VERSION_NUMBER >= 0x10100000L
 +        SSL_set_ex_data(ssl, TLSContextImpl::ssl_stream_ex_idx(), this);
 +#endif
-         ssbio = BIO_new(BIO_s_sockstream());
-         BIO_ctrl(ssbio, BIO_C_SET_FILE_PTR, 0, stream);
-         SSL_set_bio(ssl, ssbio, ssbio);
-@@ -418,6 +505,11 @@
++        if (!(((TLSContextImpl*)ctx)->ktls_enabled && enable_ktls_bio())) {
++            ssbio = BIO_new(BIO_s_sockstream());
++            BIO_ctrl(ssbio, BIO_C_SET_FILE_PTR, 0, stream);
++            SSL_set_bio(ssl, ssbio, ssbio);
++        }
+ 
+         switch (r) {
+             case SecurityRole::Client:
+@@ -418,6 +538,11 @@
      }
  
      ~TLSSocketStream() {
@@ -472,7 +513,131 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
          close();
          SSL_free(ssl);
      }
-@@ -511,11 +603,91 @@
+@@ -446,9 +571,38 @@
+     }
+ 
+     ssize_t recv(void* buf, size_t cnt, int flags = 0) override {
+-        auto ret = SSL_read(ssl, buf, cnt);
+-        if (ret < 0) deal_error();
+-        return ret;
++        if (ktls_bio_fd < 0) {
++            auto ret = SSL_read(ssl, buf, cnt);
++            if (ret < 0) deal_error();
++            return ret;
++        }
++        photon::Timeout tmo(m_underlay ? m_underlay->timeout() : -1UL);
++        while (true) {
++            ERR_clear_error();
++            int ret = SSL_read(ssl, buf, static_cast<int>(
++                std::min<size_t>(cnt, static_cast<size_t>(INT_MAX))));
++            if (ret > 0) return ret;
++            int e = SSL_get_error(ssl, ret);
++            if (e == SSL_ERROR_WANT_READ) {
++                if (photon::wait_for_fd_readable(ktls_bio_fd, tmo) < 0) {
++                    return -1;
++                }
++                continue;
++            }
++            if (e == SSL_ERROR_WANT_WRITE) {
++                if (photon::wait_for_fd_writable(ktls_bio_fd, tmo) < 0) {
++                    return -1;
++                }
++                continue;
++            }
++            if (e == SSL_ERROR_ZERO_RETURN) return 0;
++            if (e == SSL_ERROR_SYSCALL) {
++                if (ret == 0) return 0;
++                return -1;
++            }
++            deal_error();
++            return -1;
++        }
+     }
+ 
+     ssize_t recv(const struct iovec* iov, int iovcnt, int flags = 0) override {
+@@ -456,9 +610,38 @@
+         return recv(iov[0].iov_base, iov[0].iov_len);
+     }
+     ssize_t send(const void* buf, size_t cnt, int flags = 0) override {
+-        auto ret = SSL_write(ssl, buf, cnt);
+-        if (ret < 0) deal_error();
+-        return ret;
++        if (ktls_bio_fd < 0) {
++            auto ret = SSL_write(ssl, buf, cnt);
++            if (ret < 0) deal_error();
++            return ret;
++        }
++        photon::Timeout tmo(m_underlay ? m_underlay->timeout() : -1UL);
++        while (true) {
++            ERR_clear_error();
++            int ret = SSL_write(ssl, buf, static_cast<int>(
++                std::min<size_t>(cnt, static_cast<size_t>(INT_MAX))));
++            if (ret > 0) return ret;
++            int e = SSL_get_error(ssl, ret);
++            if (e == SSL_ERROR_WANT_WRITE) {
++                if (photon::wait_for_fd_writable(ktls_bio_fd, tmo) < 0) {
++                    return -1;
++                }
++                continue;
++            }
++            if (e == SSL_ERROR_WANT_READ) {
++                if (photon::wait_for_fd_readable(ktls_bio_fd, tmo) < 0) {
++                    return -1;
++                }
++                continue;
++            }
++            if (e == SSL_ERROR_ZERO_RETURN) return 0;
++            if (e == SSL_ERROR_SYSCALL) {
++                if (ret == 0) return 0;
++                return -1;
++            }
++            deal_error();
++            return -1;
++        }
+     }
+     ssize_t send(const struct iovec* iov, int iovcnt, int flags = 0) override {
+         // since send allows partial write
+@@ -488,6 +671,39 @@
+     }
+ 
+     ssize_t sendfile(int fd, off_t offset, size_t count) override {
++#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
++        if (ktls_bio_fd >= 0 && ssl && SSL_is_init_finished(ssl) &&
++            BIO_get_ktls_send(SSL_get_wbio(ssl))) {
++            photon::Timeout tmo(m_underlay ? m_underlay->timeout() : -1UL);
++            size_t sent = 0;
++            while (sent < count) {
++                ERR_clear_error();
++                size_t step = std::min<size_t>(64ULL * 1024, count - sent);
++                ossl_ssize_t w = SSL_sendfile(
++                    ssl, fd, offset + static_cast<off_t>(sent), step, 0);
++                if (w > 0) {
++                    sent += static_cast<size_t>(w);
++                    continue;
++                }
++                int e = SSL_get_error(ssl, static_cast<int>(w));
++                if (e == SSL_ERROR_WANT_WRITE) {
++                    if (photon::wait_for_fd_writable(ktls_bio_fd, tmo) < 0) {
++                        return sent > 0 ? static_cast<ssize_t>(sent) : -1;
++                    }
++                    continue;
++                }
++                if (e == SSL_ERROR_WANT_READ) {
++                    if (photon::wait_for_fd_readable(ktls_bio_fd, tmo) < 0) {
++                        return sent > 0 ? static_cast<ssize_t>(sent) : -1;
++                    }
++                    continue;
++                }
++                deal_error();
++                return sent > 0 ? static_cast<ssize_t>(sent) : -1;
++            }
++            return static_cast<ssize_t>(sent);
++        }
++#endif
+         return sendfile_n(this, fd, offset, count);
+     }
+ 
+@@ -511,11 +727,91 @@
      return new TLSSocketStream(ctx, base, role, ownership);
  };
  
@@ -566,3 +731,126 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
      } else if (auto s2 = dynamic_cast<ForwardSocketStream*>(stream)) {
          auto underlay = static_cast<ISocketStream*>(s2->get_underlay_object(0));
          tls_stream_set_hostname(underlay, hostname);
+@@ -523,6 +819,122 @@
+ #endif
+ }
+ 
++static TLSSocketStream* unwrap_tls_stream(ISocketStream* stream) {
++    while (stream) {
++        if (auto s1 = dynamic_cast<TLSSocketStream*>(stream)) return s1;
++        auto s2 = dynamic_cast<ForwardSocketStream*>(stream);
++        if (!s2) return nullptr;
++        stream = static_cast<ISocketStream*>(s2->get_underlay_object(0));
++    }
++    return nullptr;
++}
++
++bool tls_ktls_compiled_in() {
++#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
++    return true;
++#else
++    return false;
++#endif
++}
++
++bool tls_context_enable_ktls(TLSContext* ctx) {
++#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
++    if (auto impl = dynamic_cast<TLSContextImpl*>(ctx)) {
++        if (!impl->ctx) return false;
++        impl->ktls_enabled = true;
++        SSL_CTX_set_options(impl->ctx, SSL_OP_ENABLE_KTLS);
++        return true;
++    }
++#else
++    (void)ctx;
++#endif
++    return false;
++}
++
++bool tls_stream_try_enable_ktls(ISocketStream* stream) {
++    if (auto s1 = unwrap_tls_stream(stream)) {
++        return s1->enable_ktls_bio();
++    }
++    return false;
++}
++
++bool tls_stream_is_ktls_send(ISocketStream* stream) {
++#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
++    if (auto s1 = unwrap_tls_stream(stream)) {
++        return s1->ktls_bio_fd >= 0 && s1->ssl &&
++               SSL_is_init_finished(s1->ssl) &&
++               BIO_get_ktls_send(SSL_get_wbio(s1->ssl));
++    }
++#else
++    (void)stream;
++#endif
++    return false;
++}
++
++bool tls_stream_is_ktls_recv(ISocketStream* stream) {
++#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
++    if (auto s1 = unwrap_tls_stream(stream)) {
++        return s1->ktls_bio_fd >= 0 && s1->ssl &&
++               SSL_is_init_finished(s1->ssl) &&
++               BIO_get_ktls_recv(SSL_get_rbio(s1->ssl));
++    }
++#else
++    (void)stream;
++#endif
++    return false;
++}
++
++bool tls_stream_has_ssl_pending(ISocketStream* stream) {
++    if (auto s1 = unwrap_tls_stream(stream)) {
++        return s1->ssl && SSL_pending(s1->ssl) > 0;
++    }
++    return false;
++}
++
++ssize_t tls_stream_ktls_sendfile_once(ISocketStream* stream, int in_fd,
++                                      off_t offset, size_t count,
++                                      uint64_t wait_us) {
++#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
++    auto s1 = unwrap_tls_stream(stream);
++    if (!s1 || s1->ktls_bio_fd < 0 || !s1->ssl ||
++        !SSL_is_init_finished(s1->ssl) ||
++        !BIO_get_ktls_send(SSL_get_wbio(s1->ssl))) {
++        errno = ENOTSUP;
++        return -1;
++    }
++    ERR_clear_error();
++    ossl_ssize_t w = SSL_sendfile(s1->ssl, in_fd, offset, count, 0);
++    if (w > 0) return static_cast<ssize_t>(w);
++    int e = SSL_get_error(s1->ssl, static_cast<int>(w));
++    if (e == SSL_ERROR_WANT_WRITE) {
++        int wr = photon::wait_for_fd_writable(s1->ktls_bio_fd,
++                                              photon::Timeout(wait_us));
++        if (wr == 0 || errno == ETIMEDOUT) return 0;
++        return -1;
++    }
++    if (e == SSL_ERROR_WANT_READ) {
++        int rr = photon::wait_for_fd_readable(s1->ktls_bio_fd,
++                                              photon::Timeout(wait_us));
++        if (rr == 0 || errno == ETIMEDOUT) return 0;
++        return -1;
++    }
++    if (e == SSL_ERROR_SYSCALL) {
++        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
++        return -1;
++    }
++    s1->deal_error();
++    return -1;
++#else
++    (void)stream;
++    (void)in_fd;
++    (void)offset;
++    (void)count;
++    (void)wait_us;
++    errno = ENOTSUP;
++    return -1;
++#endif
++}
++
+ class TLSSocketClient : public ForwardSocketClient {
+ public:
+     TLSContext* ctx;

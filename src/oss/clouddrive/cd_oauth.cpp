@@ -955,6 +955,17 @@ int CloudDriveConfig::finalize(std::string *error) {
       }
     }
   }
+  if (hedged_read_delay_ms > 60000) hedged_read_delay_ms = 60000;
+  if (hedged_read_max_ratio < 0.0) hedged_read_max_ratio = 0.0;
+  if (hedged_read_max_ratio > 0.5) hedged_read_max_ratio = 0.5;
+  if (adaptive_concurrency_min < 1) adaptive_concurrency_min = 1;
+  if (adaptive_concurrency_min > 64) adaptive_concurrency_min = 64;
+  if (adaptive_concurrency_max > 0) {
+    if (adaptive_concurrency_max > 128) adaptive_concurrency_max = 128;
+    if (adaptive_concurrency_max < adaptive_concurrency_min) {
+      adaptive_concurrency_max = adaptive_concurrency_min;
+    }
+  }
   return 0;
 }
 
@@ -1455,6 +1466,27 @@ std::string CloudDriveConfig::to_json() const {
   if (enable_ktls) lines.push_back(boolean("enable_ktls", true));
   if (!enable_zero_copy) lines.push_back(boolean("enable_zero_copy", false));
   if (!tls_session_cache) lines.push_back(boolean("tls_session_cache", false));
+  if (hedged_read_enabled) {
+    lines.push_back(boolean("hedged_read_enabled", true));
+  }
+  if (hedged_read_delay_ms > 0) {
+    lines.push_back(num("hedged_read_delay_ms", hedged_read_delay_ms));
+  }
+  if (hedged_read_max_ratio != 0.05) {
+    char rbuf[32];
+    std::snprintf(rbuf, sizeof(rbuf), "%.4g", hedged_read_max_ratio);
+    lines.push_back(std::string("  \"hedged_read_max_ratio\": ") +
+                    std::string(rbuf));
+  }
+  if (adaptive_concurrency) {
+    lines.push_back(boolean("adaptive_concurrency", true));
+  }
+  if (adaptive_concurrency_min != 2) {
+    lines.push_back(num("adaptive_concurrency_min", adaptive_concurrency_min));
+  }
+  if (adaptive_concurrency_max > 0) {
+    lines.push_back(num("adaptive_concurrency_max", adaptive_concurrency_max));
+  }
 
   std::string out = "{\n";
   for (size_t i = 0; i < lines.size(); i++) {
@@ -1724,6 +1756,15 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.enable_ktls = json_bool(doc["enable_ktls"], false);
   c.enable_zero_copy = json_bool(doc["enable_zero_copy"], true);
   c.tls_session_cache = json_bool(doc["tls_session_cache"], true);
+  c.hedged_read_enabled = json_bool(doc["hedged_read_enabled"], false);
+  c.hedged_read_delay_ms =
+      static_cast<uint64_t>(std::max<int64_t>(0, json_int(doc["hedged_read_delay_ms"], 0)));
+  c.hedged_read_max_ratio = json_double(doc["hedged_read_max_ratio"], 0.05);
+  c.adaptive_concurrency = json_bool(doc["adaptive_concurrency"], false);
+  c.adaptive_concurrency_min = static_cast<uint32_t>(
+      std::max<int64_t>(1, json_int(doc["adaptive_concurrency_min"], 2)));
+  c.adaptive_concurrency_max = static_cast<uint32_t>(
+      std::max<int64_t>(0, json_int(doc["adaptive_concurrency_max"], 0)));
 
   int r = c.finalize(error);
   if (r < 0) return r;

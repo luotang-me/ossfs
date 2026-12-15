@@ -423,6 +423,15 @@ std::vector<std::string> parse_bind_ips_csv(std::string_view csv);
 // Probes whether the running Linux kernel supports TCP_ULP "tls" (kTLS).
 bool kernel_tls_supported();
 
+// Returns true when this binary was compiled against an OpenSSL build with
+// SSL_OP_ENABLE_KTLS (e.g. OpenSSL 3.x with -DOSSFS_USE_SYSTEM_OPENSSL=ON).
+bool photon_ktls_compiled_in();
+
+// Releases idle slabs from the shared HTTP IoBufferPool down to target_bytes
+// (default 0 = release all idle slabs) under memory pressure. Returns bytes freed.
+size_t trim_io_buffer_pool(size_t target_bytes = 0);
+size_t io_buffer_pool_bytes();
+
 // Latency- and failure-aware endpoint selector for multi-IP DNS records
 // (e.g. Baidu d.pcs.baidu.com / nd7.baidupcs.com, Graph/Google CDNs).
 // Tracks EWMA request RTT and temporary failure cooldowns per endpoint key so
@@ -510,6 +519,7 @@ class PhotonHttpTransport : public IHttpTransport {
   std::atomic<uint64_t> pool_buf_misses_{0};
   std::atomic<uint64_t> zero_copy_sendfile_bytes_{0};
   std::atomic<uint64_t> zero_copy_splice_bytes_{0};
+  std::atomic<uint64_t> ktls_connections_{0};
 };
 
 // Returns true when this binary was built with libcurl HTTP/2 transport support.

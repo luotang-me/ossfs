@@ -115,6 +115,7 @@ class TpsPacer {
   // Broadcasts a process-wide throttle cooldown (e.g. HTTP 429/503/509 or
   // Retry-After) across all vCPUs/coroutines even when rate_per_sec == 0.
   void notify_throttle(uint64_t cooldown_us);
+  bool in_cooldown() const;
 
   uint64_t rate() const {
     return rate_per_sec_;
@@ -237,6 +238,150 @@ class BandwidthLimiter {
   uint64_t down_next_us_ = 0;
   std::atomic<uint64_t> total_up_{0};
   std::atomic<uint64_t> total_down_{0};
+};
+
+// Tail-latency Hedged/Speculative GET coordinator (P0-2).
+// Tracks per-host latency P90 to choose dynamic hedge trigger delays and
+// enforces a token-bucket overhead cap (max_ratio) while suspending hedges
+// during active TpsPacer 429/503 throttle cooldowns.
+class HedgedReadCoordinator {
+ public:
+  HedgedReadCoordinator(uint64_t delay_ms, double max_ratio);
+
+  uint64_t hedge_delay_us(const std::string &host);
+  void record_latency(const std::string &host, uint64_t rtt_us);
+  void record_eligible();
+  bool try_acquire_hedge_slot(const TpsPacer *pacer);
+  void record_hedge_won() {
+    hedges_won_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  uint64_t delay_ms() const {
+    return delay_ms_;
+  }
+  double max_ratio() const {
+    return max_ratio_;
+  }
+  uint64_t total_eligible() const {
+    return total_eligible_.load(std::memory_order_relaxed);
+  }
+  uint64_t hedges_fired() const {
+    return hedges_fired_.load(std::memory_order_relaxed);
+  }
+  uint64_t hedges_won() const {
+    return hedges_won_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  static constexpr size_t kWindowSize = 64;
+  static constexpr size_t kMaxHosts = 256;
+  struct HostWindow {
+    std::vector<uint64_t> samples;
+    size_t cursor = 0;
+    uint64_t last_seen_us = 0;
+  };
+  const uint64_t delay_ms_;
+  const double max_ratio_;
+  const double max_burst_;
+  std::mutex mu_;
+  double tokens_ = 0.0;
+  std::unordered_map<std::string, HostWindow> hosts_;
+  std::atomic<uint64_t> total_eligible_{0};
+  std::atomic<uint64_t> hedges_fired_{0};
+  std::atomic<uint64_t> hedges_won_{0};
+};
+
+// AIMD / Vegas Adaptive Concurrency Controller (P0-2).
+// Dynamically adjusts in-flight concurrency between [min_limit, max_limit]:
+//   - Healthy RTT: additive increase (+1 per window)
+//   - Vegas queueing delay (rtt > 2.5*min_rtt & ewma > 2.0*min_rtt): 0.85x
+//   - 429/503/509 throttle: multiplicative decrease 0.5x (500ms debounced)
+//   - Transport error/timeout: 0.75x (500ms debounced)
+class AdaptiveConcurrencyController {
+ public:
+  AdaptiveConcurrencyController(size_t min_limit, size_t max_limit,
+                                size_t initial_limit = 0);
+
+  class Guard {
+   public:
+    Guard() = default;
+    explicit Guard(AdaptiveConcurrencyController *ctrl) : ctrl_(ctrl) {}
+    ~Guard() {
+      release();
+    }
+    Guard(const Guard &) = delete;
+    Guard &operator=(const Guard &) = delete;
+    Guard(Guard &&o) noexcept : ctrl_(o.ctrl_) {
+      o.ctrl_ = nullptr;
+    }
+    Guard &operator=(Guard &&o) noexcept {
+      if (this != &o) {
+        release();
+        ctrl_ = o.ctrl_;
+        o.ctrl_ = nullptr;
+      }
+      return *this;
+    }
+    void release() {
+      if (ctrl_) {
+        ctrl_->release();
+        ctrl_ = nullptr;
+      }
+    }
+
+   private:
+    AdaptiveConcurrencyController *ctrl_ = nullptr;
+  };
+
+  bool acquire(const CancelTokenPtr &cancel, Guard *guard_out);
+  void release();
+
+  void on_success(uint64_t rtt_us);
+  void on_throttle();
+  void on_error();
+
+  size_t current_limit() const;
+  size_t min_limit() const {
+    return min_limit_;
+  }
+  size_t max_limit() const {
+    return max_limit_;
+  }
+  uint64_t successes() const {
+    return successes_.load(std::memory_order_relaxed);
+  }
+  uint64_t throttles() const {
+    return throttles_.load(std::memory_order_relaxed);
+  }
+  uint64_t vegas_decreases() const {
+    return vegas_decreases_.load(std::memory_order_relaxed);
+  }
+  uint64_t in_flight() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return in_flight_;
+  }
+  // Test helper: override debounce interval (default 500ms).
+  void set_decrease_debounce_us_for_test(uint64_t us) {
+    std::lock_guard<std::mutex> lk(mu_);
+    decrease_debounce_us_ = us;
+  }
+
+ private:
+  const size_t min_limit_;
+  const size_t max_limit_;
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  size_t in_flight_ = 0;
+  double cwnd_ = 4.0;
+  double min_rtt_us_ = 0.0;
+  double ewma_rtt_us_ = 0.0;
+  uint64_t rtt_samples_ = 0;
+  uint64_t last_decrease_us_ = 0;
+  uint64_t decrease_debounce_us_ = 500ULL * 1000;
+  std::atomic<size_t> cached_limit_{4};
+  std::atomic<uint64_t> successes_{0};
+  std::atomic<uint64_t> throttles_{0};
+  std::atomic<uint64_t> vegas_decreases_{0};
 };
 
 struct ShareLinkOptions {
@@ -396,6 +541,18 @@ class ICloudDriveApi {
   // Optional process-wide byte-rate bandwidth limiter attached by CloudDriveStore.
   virtual void set_bandwidth_limiter(std::shared_ptr<BandwidthLimiter> limiter) {
     (void)limiter;
+  }
+
+  // Optional tail-latency hedged read coordinator attached by CloudDriveStore.
+  virtual void set_hedged_read_coordinator(
+      std::shared_ptr<HedgedReadCoordinator> hedged) {
+    (void)hedged;
+  }
+
+  // Optional AIMD/Vegas adaptive concurrency controller attached by CloudDriveStore.
+  virtual void set_adaptive_concurrency(
+      std::shared_ptr<AdaptiveConcurrencyController> ctrl) {
+    (void)ctrl;
   }
 
   // Optional single-RTT multi-segment path resolution relative to base folder
@@ -837,6 +994,16 @@ class CloudApiBase : public ICloudDriveApi {
     bw_limiter_ = std::move(limiter);
   }
 
+  void set_hedged_read_coordinator(
+      std::shared_ptr<HedgedReadCoordinator> hedged) override {
+    hedged_reads_ = std::move(hedged);
+  }
+
+  void set_adaptive_concurrency(
+      std::shared_ptr<AdaptiveConcurrencyController> ctrl) override {
+    adaptive_conc_ = std::move(ctrl);
+  }
+
   HttpTransportStats transport_stats() const override {
     return transport_ ? transport_->transport_stats() : HttpTransportStats{};
   }
@@ -900,6 +1067,8 @@ class CloudApiBase : public ICloudDriveApi {
   std::shared_ptr<TpsPacer> pacer_;
   std::shared_ptr<HttpConcurrencyLimiter> concurrency_limiter_;
   std::shared_ptr<BandwidthLimiter> bw_limiter_;
+  std::shared_ptr<HedgedReadCoordinator> hedged_reads_;
+  std::shared_ptr<AdaptiveConcurrencyController> adaptive_conc_;
   RetryPolicy retry_;
 };
 
