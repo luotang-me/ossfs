@@ -170,6 +170,67 @@ TEST(CloudDriveRoadmapP0Test, CgroupV2AndV1MemoryDetection) {
 
   // Process RSS reader returns non-zero on real Linux /proc/self/statm.
   EXPECT_GT(read_process_rss_bytes(), 0ULL);
+
+  // 3. MemoryPressureMonitor working-set & bare-metal host safety regression:
+  auto &mon = MemoryPressureMonitor::instance();
+  DEFER(mon.reset_for_test());
+
+  // 3a. Unlimited bare-metal/VM host cgroup v2 (memory.max=max) with huge
+  // shared slice memory.current (10 GiB) and per-process budget (1 GiB):
+  // must monitor process RSS, NOT trigger false kHigh from host slice cache.
+  fs::path cg_host = fs::path(tmp.path) / "cg_host";
+  fs::path proc_host = fs::path(tmp.path) / "proc_host";
+  write_text_file(proc_host, "0::/user.slice/user-0.slice\n");
+  write_text_file(cg_host / "memory.max", "max\n");
+  write_text_file(cg_host / "user.slice/user-0.slice/memory.max", "max\n");
+  write_text_file(cg_host / "user.slice/user-0.slice/memory.current",
+                  std::to_string(10ULL * 1024 * 1024 * 1024) + "\n");
+  mon.configure(1024ULL * 1024 * 1024, cg_host.string(), proc_host.string());
+  EXPECT_EQ(mon.sample(true), MemoryPressureMonitor::Level::kNormal);
+  EXPECT_LT(mon.last_usage_bytes(), 1024ULL * 1024 * 1024);
+
+  // 3b. Container cgroup v2 (2 GiB cap) with 1.9 GiB current but 1.4 GiB
+  // reclaimable inactive_file page cache -> working set = 512 MiB -> kNormal.
+  fs::path cg_ctr = fs::path(tmp.path) / "cg_ctr";
+  fs::path proc_ctr = fs::path(tmp.path) / "proc_ctr";
+  write_text_file(proc_ctr, "0::/kubepods/pod1\n");
+  write_text_file(cg_ctr / "kubepods/pod1/memory.max",
+                  std::to_string(2048ULL * 1024 * 1024) + "\n");
+  write_text_file(cg_ctr / "kubepods/pod1/memory.current",
+                  std::to_string(1945ULL * 1024 * 1024) + "\n");
+  write_text_file(cg_ctr / "kubepods/pod1/memory.stat",
+                  "anon 500000000\nfile 1500000000\ninactive_file " +
+                      std::to_string(1433ULL * 1024 * 1024) + "\n");
+  mon.configure(2048ULL * 1024 * 1024, cg_ctr.string(), proc_ctr.string());
+  EXPECT_EQ(mon.sample(true), MemoryPressureMonitor::Level::kNormal);
+  EXPECT_EQ(mon.last_usage_bytes(), 512ULL * 1024 * 1024);
+
+  // 3c. Explicit tighter per-process target (1 GiB) inside 2 GiB scope:
+  // working set 512 MiB (25% of 2 GiB) + small process RSS -> kNormal.
+  mon.configure(1024ULL * 1024 * 1024, cg_ctr.string(), proc_ctr.string());
+  EXPECT_EQ(mon.sample(true), MemoryPressureMonitor::Level::kNormal);
+
+  // 3d. Container working set rises to 1845 MiB (90% of 2 GiB cap) -> kHigh
+  // triggers even under tighter per-process target to prevent cgroup OOM.
+  write_text_file(cg_ctr / "kubepods/pod1/memory.stat",
+                  "anon 1800000000\ninactive_file " +
+                      std::to_string(100ULL * 1024 * 1024) + "\n");
+  EXPECT_EQ(mon.sample(true), MemoryPressureMonitor::Level::kHigh);
+
+  // 3e. Cgroup v1 working set excludes total_inactive_file.
+  fs::path cg1_ws = fs::path(tmp.path) / "cg1_ws";
+  fs::path proc1_ws = fs::path(tmp.path) / "proc1_ws";
+  write_text_file(proc1_ws, "4:memory:/docker/ws1\n");
+  write_text_file(cg1_ws / "memory/docker/ws1/memory.limit_in_bytes",
+                  std::to_string(1024ULL * 1024 * 1024) + "\n");
+  write_text_file(cg1_ws / "memory/docker/ws1/memory.usage_in_bytes",
+                  std::to_string(950ULL * 1024 * 1024) + "\n");
+  write_text_file(cg1_ws / "memory/docker/ws1/memory.stat",
+                  "cache 800000000\ntotal_inactive_file " +
+                      std::to_string(700ULL * 1024 * 1024) + "\n");
+  mon.configure(1024ULL * 1024 * 1024, cg1_ws.string(), proc1_ws.string());
+  EXPECT_EQ(mon.sample(true), MemoryPressureMonitor::Level::kNormal);
+  EXPECT_EQ(mon.last_usage_bytes(), 250ULL * 1024 * 1024);
 }
 
 TEST(CloudDriveRoadmapP0Test, MemoryPressureBackpressureAndCacheTrim) {

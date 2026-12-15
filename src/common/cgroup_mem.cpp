@@ -72,6 +72,26 @@ bool read_uint64_file(const std::string &path, uint64_t *out,
   return true;
 }
 
+bool read_cgroup_stat_field(const std::string &path, std::string_view key,
+                            uint64_t *out) {
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) return false;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    size_t sp = line.find(' ');
+    if (sp == std::string::npos) continue;
+    if (std::string_view(line.data(), sp) != key) continue;
+    std::string val = trim_ws(line.substr(sp + 1));
+    if (val.empty()) return false;
+    char *end = nullptr;
+    unsigned long long v = std::strtoull(val.c_str(), &end, 10);
+    if (!end || *end != '\0') return false;
+    *out = static_cast<uint64_t>(v);
+    return true;
+  }
+  return false;
+}
+
 std::string join_cgroup_path(const std::string &root,
                              const std::string &rel) {
   if (rel.empty() || rel == "/") return root;
@@ -284,11 +304,23 @@ void MemoryPressureMonitor::configure(uint64_t budget_bytes,
   budget_bytes_.store(budget_bytes, std::memory_order_release);
   cgroup_version_.store(cg.cgroup_version, std::memory_order_release);
   usage_file_.clear();
-  if (!cg.cgroup_dir.empty()) {
+  stat_file_.clear();
+  stat_reclaimable_key_.clear();
+  cg_limit_bytes_ = cg.limit_bytes;
+  // Only bind to cgroup memory counters when a finite cgroup memory limit
+  // actually governs this process. On bare-metal/VM hosts without a container
+  // cap (limit_bytes == 0), reading a shared systemd slice's memory.current
+  // includes unrelated processes and kernel page cache and would cause false
+  // high-pressure throttling.
+  if (cg.limit_bytes > 0 && !cg.cgroup_dir.empty()) {
     if (cg.cgroup_version == 2) {
       usage_file_ = cg.cgroup_dir + "/memory.current";
+      stat_file_ = cg.cgroup_dir + "/memory.stat";
+      stat_reclaimable_key_ = "inactive_file";
     } else if (cg.cgroup_version == 1) {
       usage_file_ = cg.cgroup_dir + "/memory.usage_in_bytes";
+      stat_file_ = cg.cgroup_dir + "/memory.stat";
+      stat_reclaimable_key_ = "total_inactive_file";
     }
   }
   last_sample_us_.store(0, std::memory_order_release);
@@ -298,13 +330,21 @@ void MemoryPressureMonitor::configure(uint64_t budget_bytes,
   }
 }
 
-uint64_t MemoryPressureMonitor::read_usage_locked() const {
-  if (test_usage_reader_) return test_usage_reader_();
-  uint64_t u = 0;
-  if (!usage_file_.empty() && read_uint64_file(usage_file_, &u)) {
-    return u;
+bool MemoryPressureMonitor::read_cgroup_working_set_locked(
+    uint64_t *out) const {
+  if (usage_file_.empty()) return false;
+  uint64_t current = 0;
+  if (!read_uint64_file(usage_file_, &current)) return false;
+  // Exclude reclaimable inactive file page cache (Kubernetes/cAdvisor working
+  // set formula) so FUSE/local read-cache page cache does not falsely trigger
+  // high-pressure backpressure.
+  uint64_t reclaimable = 0;
+  if (!stat_file_.empty() && !stat_reclaimable_key_.empty() &&
+      read_cgroup_stat_field(stat_file_, stat_reclaimable_key_, &reclaimable)) {
+    current = (current > reclaimable) ? (current - reclaimable) : 0;
   }
-  return read_process_rss_bytes();
+  *out = current;
+  return true;
 }
 
 MemoryPressureMonitor::Level MemoryPressureMonitor::sample(bool force) {
@@ -328,13 +368,44 @@ MemoryPressureMonitor::Level MemoryPressureMonitor::sample(bool force) {
       return cached_level();
     }
   }
-  uint64_t usage = read_usage_locked();
+
+  uint64_t usage = 0;
+  double ratio = 0.0;
+  if (test_usage_reader_) {
+    usage = test_usage_reader_();
+    ratio = static_cast<double>(usage) / static_cast<double>(budget);
+  } else {
+    uint64_t cg_ws = 0;
+    const bool have_cg =
+        (cg_limit_bytes_ > 0 && read_cgroup_working_set_locked(&cg_ws));
+    if (have_cg && budget >= cg_limit_bytes_) {
+      // Container-wide budget mode.
+      usage = cg_ws;
+      ratio = static_cast<double>(cg_ws) / static_cast<double>(budget);
+    } else {
+      // Per-process budget mode (bare-metal host or explicit --memory_target
+      // tighter than an enclosing cgroup/scope). Still guard against container
+      // OOM if the enclosing finite cgroup working set approaches its own cap.
+      const uint64_t rss = read_process_rss_bytes();
+      const double rss_ratio =
+          static_cast<double>(rss) / static_cast<double>(budget);
+      ratio = rss_ratio;
+      usage = rss;
+      if (have_cg) {
+        const double cg_ratio =
+            static_cast<double>(cg_ws) / static_cast<double>(cg_limit_bytes_);
+        if (cg_ratio > ratio) {
+          ratio = cg_ratio;
+          if (cg_ratio >= 0.75) usage = cg_ws;
+        }
+      }
+    }
+  }
   last_usage_bytes_.store(usage, std::memory_order_release);
   last_sample_us_.store(now, std::memory_order_release);
 
   Level lvl = Level::kNormal;
-  // Compare using integer-safe double ratio (75% elevated, 85% high).
-  double ratio = static_cast<double>(usage) / static_cast<double>(budget);
+  // Compare using double ratio (75% elevated, 85% high).
   if (ratio >= 0.85) {
     lvl = Level::kHigh;
     high_pressure_events_.fetch_add(1, std::memory_order_relaxed);
@@ -356,6 +427,9 @@ void MemoryPressureMonitor::reset_for_test() {
   std::lock_guard<std::mutex> lk(mu_);
   test_usage_reader_ = nullptr;
   usage_file_.clear();
+  stat_file_.clear();
+  stat_reclaimable_key_.clear();
+  cg_limit_bytes_ = 0;
   budget_bytes_.store(0, std::memory_order_release);
   last_usage_bytes_.store(0, std::memory_order_release);
   last_sample_us_.store(0, std::memory_order_release);

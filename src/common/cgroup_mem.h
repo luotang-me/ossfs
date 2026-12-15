@@ -108,10 +108,13 @@ class MemoryPressureMonitor {
 
  private:
   MemoryPressureMonitor() = default;
-  uint64_t read_usage_locked() const;
+  bool read_cgroup_working_set_locked(uint64_t *out) const;
 
   std::mutex mu_;
   std::string usage_file_;
+  std::string stat_file_;
+  std::string stat_reclaimable_key_;
+  uint64_t cg_limit_bytes_ = 0;
   std::function<uint64_t()> test_usage_reader_;
   std::atomic<uint64_t> budget_bytes_{0};
   std::atomic<uint64_t> last_usage_bytes_{0};
