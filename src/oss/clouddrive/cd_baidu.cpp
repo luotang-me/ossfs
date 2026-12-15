@@ -2927,10 +2927,11 @@ int BaiduDriveApi::run_filemanager(std::string_view opera,
                                    const std::string &filelist,
                                    bool prefer_async, bool ignore_enoent,
                                    const std::string &extra_params) {
+  bool use_web_cookie = is_cookie_only_auth();
   for (int attempt = 1; attempt <= 4; attempt++) {
     HttpRequest req;
     req.method = HttpMethod::kPost;
-    if (is_cookie_only_auth()) {
+    if (use_web_cookie) {
       req.url = cfg_.api_base_url + "/api/filemanager?opera=" +
                 std::string(opera) + "&" + web_query_suffix(true);
       prepare_web_cookie_req(req);
@@ -2944,6 +2945,16 @@ int BaiduDriveApi::run_filemanager(std::string_view opera,
     JsonNode doc;
     int r = call_json(req, &doc);
     if (r == -ENOENT && ignore_enoent) return 0;
+    if (r == -EACCES && !use_web_cookie && !cfg_.cookie_bduss.empty() &&
+        attempt < 4) {
+      // Paired OAuth+Cookie fallback: Baidu Open Platform returns errno=20020 /
+      // 31064 on xpan filemanager outside /apps/<app_name>; retry via web
+      // /api/filemanager authenticated with BDUSS/STOKEN + bdstoken.
+      LOG_WARN("baidu xpan filemanager ` returned -EACCES; falling back to Cookie /api/filemanager",
+               opera);
+      use_web_cookie = true;
+      continue;
+    }
     if (r < 0) return r;
 
     // Check if Baidu scheduled an asynchronous background task and returned a

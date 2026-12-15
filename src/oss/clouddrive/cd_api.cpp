@@ -648,8 +648,12 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       }
     }
     const int max_attempts = retry_.effective_max_attempts(rate_limited);
-    if (allow_retry && attempt < max_attempts &&
-        (rate_limited || is_retryable(resp))) {
+    // Explicit rate-limit rejections (HTTP 429 or provider quota-gate 403)
+    // guarantee zero server-side side effects, so retrying is safe even for
+    // non-idempotent POST requests where allow_retry is false.
+    const bool can_retry_resp =
+        rate_limited || (allow_retry && is_retryable(resp));
+    if (attempt < max_attempts && can_retry_resp) {
       uint64_t delay =
           broadcast_throttle
               ? throttle_delay_us
