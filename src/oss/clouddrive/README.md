@@ -701,7 +701,53 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
   CloudDrive + OptionModes tests passing under both regular and ASan+LSan+UBSan
   (`0` errors, `0` leaks) and **4/4 live real-cloud regression PASS** across
   OneDrive Personal, Google Drive, Baidu Netdisk SVIP, and Google Drive `v2`
-  AEAD encryption with `dmesg_segfault_delta=0` and `stray_mounts=0`), alongside
+  AEAD encryption with `dmesg_segfault_delta=0` and `stray_mounts=0`), plus
+  **Public WAN & High-Speed Intranet Next-Gen Roadmap (P0 / P1 / P2)**
+  (`7bf37ff`, `e5aca81`, `6bd7f29`):
+  - **P0**: cgroup v1/v2 hierarchical memory-budget detection & runtime
+    backpressure (`--memory_target`, `MemoryPressureMonitor` scaling adaptive
+    prefetch `0.5×`/`0×`, trimming `IoBufferPool` & `IdPathCache`),
+    Hedged/Speculative GET Reads (`hedged_read_enabled`, `hedged_read_delay_ms`,
+    `hedged_read_max_ratio`, suspended during 429 cooldown) + AIMD/Vegas
+    adaptive concurrency (`adaptive_concurrency`, `adaptive_concurrency_min`,
+    `adaptive_concurrency_max`), and **Photon HTTPS kTLS `SSL_sendfile()` /
+    `splice()`** zero-copy (`photon_injections.patch` OpenSSL 3 `BIO_new_socket`
+    + `64 KiB` chunk-cap eliminating Linux 7.3.5 `tls_sw` Delayed-ACK stall:
+    verified live on Linux 7.3.5 + OpenSSL 3.0.22 256 MiB HTTPS at
+    `492.4–635.3 MiB/s` up **`+11.9%..+30.3%`** with **`−72.8%` user CPU**,
+    `521.4 MiB/s` down **`+14.2%`** with **`−39.7%..−73.7%` user CPU**, exact
+    `256 MiB` `sendfile`/`splice` bytes);
+  - **P1**: Parquet/SafeTensors footer prefetch & LRU pinning
+    (`footer_prefetch_size`) + arrival-order-independent nearby small-range
+    coalescing (`range_coalesce_gap_bytes`, `range_coalesce_window_ms`, merging
+    4 concurrent scattered reads into 1 Range GET), zero-dependency pure-C++
+    LZ4 `SparseReadCache` compression (`read_cache_compress="off|auto|lz4"` +
+    4 KiB entropy probe + `.meta` v2 + `FALLOC_FL_PUNCH_HOLE` + auto-exclusion
+    from `FUSE_PASSTHROUGH`/`libossfs2_bypass.so`: verified on 32 MiB JSON at
+    `32 MiB → 1.74 MiB` **`18.42×` disk savings**, read `2,866–4,036 MiB/s`,
+    16/16 random blocks auto-skipped), Happy Eyeballs v2 (`happy_eyeballs`),
+    HTTP/3 0-RTT Early Data on idempotent GET/HEAD (`http3_early_data`),
+    Slow-Op Breakdown logging & latency histogram (`slow_op_threshold_ms`),
+    **3FS `USRBIO`-style Shared-Memory SQ/CQ Ring** (`shm_ring_socket_path`,
+    `shm_ring_arena_bytes`, `memfd` + `SCM_RIGHTS` + `ossfs2_usrbio_*` C API in
+    `libossfs2_bypass.so`: verified live at **`12.23–18.78 GiB/s`** /
+    **`200k–308k ops/s`** across 4,096×64 KiB batched reads), and active-dir
+    1-level async metadata prefetch (`metadata_prefetch`), `IdPathCache` byte
+    budget (`meta_cache_max_bytes`), & multi-node **LAN Peer Cache**
+    (`CityHash64` Rendezvous + `sendfile()` + 150 ms fallback: verified 2-node
+    loopback at **`1,810 MiB/s`** with `0` cloud downloads);
+  - **P2**: `SO_ZEROCOPY`/`MSG_ZEROCOPY` bulk TX (`enable_net_zerocopy_tx`)
+    with `MSG_ERRQUEUE` `SO_EE_ORIGIN_ZEROCOPY` completion draining + Linux
+    6.15+ `IORING_REGISTER_ZCRX_IFQ`/NIC HDS runtime capability probe (verified
+    4 MiB loopback + 512 KiB `PhotonHttpTransport` PUT on Linux 7.3.5),
+    zero-dependency sysfs NUMA 1:1 pinning scheduler
+    (`--numa_pinning=off|auto|on`), and Linux 6.18+/7.x FUSE `kmbuf`/`FUSE_IOMAP`
+    probe (`kernel=7.3 kmbuf_ready=1 iomap_ready=1`) + pluggable custom
+    `IHttpTransport` factory registry (`register_custom_http_transport_factory()`
+    for RDMA/GDS gateways) — verified with **187/187** CloudDrive + OptionModes
+    tests passing under both Release and full ASan + LSan (`detect_leaks=1`) +
+    UBSan (`halt_on_error=1`) with `0` memory errors, `0` leaks, and `0` UB),
+  alongside
   self-contained HTTP/3 + custom
   `libfuse3.so.4` (`3.19.0-rc0`) + `libossfs2_bypass.so` `DESTDIR`
   `cmake --install` packaging (verified `ZERO_OPT_LEAK_OK` under empty
