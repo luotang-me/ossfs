@@ -451,6 +451,7 @@ OssFileSystem::FusePassthroughTracker::Stats get_fuse_passthrough_stats() {
 #ifdef FUSE_CAP_OVER_IO_URING
 static std::atomic<int> g_fuse_loop_threads{32};
 static OssFileSystem::FuseUringAsyncPool g_uring_async_pool;
+static OssFileSystem::FuseUringAsyncPool g_uring_meta_pool;
 static std::atomic<int> g_uring_sig_write_fd{-1};
 static std::atomic<int> g_uring_sig_num{0};
 static std::atomic<bool> g_uring_sig_notified{false};
@@ -482,10 +483,11 @@ FuseRuntimeTelemetry get_fuse_runtime_telemetry() {
   t.uring_kmbuf_negotiated = caps.io_uring_kmbuf;
 #ifdef FUSE_CAP_OVER_IO_URING
   const auto pst = g_uring_async_pool.stats();
-  t.uring_async_offloaded = pst.offloaded;
-  t.uring_async_inline_fallbacks = pst.inline_fallbacks;
-  t.uring_async_workers = static_cast<uint32_t>(pst.workers);
-  t.uring_async_in_flight = static_cast<uint32_t>(pst.in_flight);
+  const auto mst = g_uring_meta_pool.stats();
+  t.uring_async_offloaded = pst.offloaded + mst.offloaded;
+  t.uring_async_inline_fallbacks = pst.inline_fallbacks + mst.inline_fallbacks;
+  t.uring_async_workers = static_cast<uint32_t>(pst.workers + mst.workers);
+  t.uring_async_in_flight = static_cast<uint32_t>(pst.in_flight + mst.in_flight);
 #endif
   t.passthrough = get_fuse_passthrough_stats();
   return t;
@@ -968,8 +970,23 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
           photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
         },
         []() { photon::fini(); });
+    // Dedicated metadata lane prevents slow cloud LOOKUP/GETATTR/OPEN RPCs from
+    // head-of-line blocking FUSE_IO_URING ring threads (especially on 2-vCPU
+    // hosts) and keeps fast cached metadata isolated from bulk READ/WRITE.
+    const size_t meta_workers = std::clamp<size_t>(async_workers * 2, 4, 16);
+    g_uring_meta_pool.start(
+        meta_workers,
+        []() {
+          size_t idx = g_uring_worker_seq.fetch_add(1, std::memory_order_relaxed);
+          OssFileSystem::NumaAffinityScheduler::instance().pin_current_thread(
+              idx, "fuse_uring_meta");
+          photon::block_all_signal();
+          photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
+        },
+        []() { photon::fini(); });
     caps.io_uring_async_workers = static_cast<uint32_t>(async_workers);
   } else {
+    g_uring_meta_pool.stop_and_drain();
     g_uring_async_pool.stop_and_drain();
     caps.io_uring_async_workers = 0;
 #ifdef FUSE_CONN_FLAG_SINGLE_ISSUER
@@ -1076,6 +1093,7 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
 static void ossfs2_destroy(void *userdata) {
   OssFileSystem::cancel_post_init_fuse_bdi_tuning();
 #ifdef FUSE_CAP_OVER_IO_URING
+  g_uring_meta_pool.stop_and_drain();
   g_uring_async_pool.stop_and_drain();
 #endif
 #ifdef FUSE_CAP_PASSTHROUGH
@@ -1115,24 +1133,36 @@ static void ossfs2_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
       return;
     }
   }
-  struct fuse_entry_param fe;
-  memset(&fe, 0, sizeof(fe));
-  int r = fuse_ll_fs->lookup(parent, name, &fe.ino, &fe.attr);
-  if (r == 0) {
-    resolve_uid_gid_from_req(req, &fe.attr);
-    fe.attr_timeout = fuse_options.attr_timeout;
-    fe.entry_timeout = fuse_options.entry_timeout;
-    common_reply_entry(req, &fe);
-  } else {
-    // TODO: optimize for cases we want to return ENOENT immediately.
-    if (r == -ENOENT && fuse_options.negative_timeout > 0) {
-      fe.ino = 0;
-      fe.entry_timeout = fuse_options.negative_timeout;
-      fuse_reply_entry(req, &fe);
+  auto run_lookup = [req, parent, name_copy = std::string(name ? name : "")]() {
+    ScopedFuseCallbackGuard cb_guard;
+    DECLARE_METRIC_LATENCY(lookup, MetricsType::kFsMetrics);
+    struct fuse_entry_param fe;
+    memset(&fe, 0, sizeof(fe));
+    int r = fuse_ll_fs->lookup(parent, name_copy.c_str(), &fe.ino, &fe.attr);
+    if (r == 0) {
+      resolve_uid_gid_from_req(req, &fe.attr);
+      fe.attr_timeout = fuse_options.attr_timeout;
+      fe.entry_timeout = fuse_options.entry_timeout;
+      common_reply_entry(req, &fe);
     } else {
-      fuse_reply_err(req, -r);
+      // TODO: optimize for cases we want to return ENOENT immediately.
+      if (r == -ENOENT && fuse_options.negative_timeout > 0) {
+        fe.ino = 0;
+        fe.entry_timeout = fuse_options.negative_timeout;
+        fuse_reply_entry(req, &fe);
+      } else {
+        fuse_reply_err(req, -r);
+      }
+    }
+  };
+#ifdef FUSE_CAP_OVER_IO_URING
+  if (g_uring_meta_pool.is_active() && fuse_req_is_uring(req)) {
+    if (g_uring_meta_pool.try_submit(std::move(run_lookup))) {
+      return;
     }
   }
+#endif
+  run_lookup();
 }
 
 static void ossfs2_forget(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup) {
@@ -1190,15 +1220,27 @@ static void ossfs2_getattr(fuse_req_t req, fuse_ino_t ino,
       return;
     }
   }
-  struct stat stbuf;
-  memset(&stbuf, 0, sizeof(stbuf));
-  int r = fuse_ll_fs->getattr(ino, &stbuf);
-  if (r == 0) {
-    resolve_uid_gid_from_req(req, &stbuf);
-    fuse_reply_attr(req, &stbuf, fuse_options.attr_timeout);
-  } else {
-    fuse_reply_err(req, -r);
+  auto run_getattr = [req, ino]() {
+    ScopedFuseCallbackGuard cb_guard;
+    DECLARE_METRIC_LATENCY(getattr, MetricsType::kFsMetrics);
+    struct stat stbuf;
+    memset(&stbuf, 0, sizeof(stbuf));
+    int r = fuse_ll_fs->getattr(ino, &stbuf);
+    if (r == 0) {
+      resolve_uid_gid_from_req(req, &stbuf);
+      fuse_reply_attr(req, &stbuf, fuse_options.attr_timeout);
+    } else {
+      fuse_reply_err(req, -r);
+    }
+  };
+#ifdef FUSE_CAP_OVER_IO_URING
+  if (g_uring_meta_pool.is_active() && fuse_req_is_uring(req)) {
+    if (g_uring_meta_pool.try_submit(std::move(run_getattr))) {
+      return;
+    }
   }
+#endif
+  run_getattr();
 }
 
 #if FUSE_VERSION >= FUSE_MAKE_VERSION(3, 18)
@@ -1221,42 +1263,55 @@ static void ossfs2_statx(fuse_req_t req, fuse_ino_t ino, int flags, int mask,
       return;
     }
   }
-  struct stat stbuf {};
-  struct timespec btime {};
-  bool has_btime = false;
-  const bool dont_sync = (flags & AT_STATX_DONT_SYNC) != 0;
-  int r = fuse_ll_fs->getattr_statx(ino, &stbuf, dont_sync, &btime, &has_btime);
-  if (r != 0) {
-    fuse_reply_err(req, -r);
-    return;
-  }
+  auto run_statx = [req, ino, flags]() {
+    ScopedFuseCallbackGuard cb_guard;
+    DECLARE_METRIC_LATENCY(getattr, MetricsType::kFsMetrics);
+    struct stat stbuf {};
+    struct timespec btime {};
+    bool has_btime = false;
+    const bool dont_sync = (flags & AT_STATX_DONT_SYNC) != 0;
+    int r =
+        fuse_ll_fs->getattr_statx(ino, &stbuf, dont_sync, &btime, &has_btime);
+    if (r != 0) {
+      fuse_reply_err(req, -r);
+      return;
+    }
 
-  resolve_uid_gid_from_req(req, &stbuf);
-  struct statx stx {};
-  stx.stx_mask = STATX_BASIC_STATS | (has_btime ? STATX_BTIME : 0U);
-  stx.stx_blksize = static_cast<uint32_t>(stbuf.st_blksize);
-  stx.stx_nlink = static_cast<uint32_t>(stbuf.st_nlink);
-  stx.stx_uid = stbuf.st_uid;
-  stx.stx_gid = stbuf.st_gid;
-  stx.stx_mode = static_cast<uint16_t>(stbuf.st_mode);
-  stx.stx_ino = stbuf.st_ino;
-  stx.stx_size = static_cast<uint64_t>(stbuf.st_size);
-  stx.stx_blocks = static_cast<uint64_t>(stbuf.st_blocks);
-  stx.stx_atime.tv_sec = stbuf.st_atim.tv_sec;
-  stx.stx_atime.tv_nsec = static_cast<uint32_t>(stbuf.st_atim.tv_nsec);
-  stx.stx_ctime.tv_sec = stbuf.st_ctim.tv_sec;
-  stx.stx_ctime.tv_nsec = static_cast<uint32_t>(stbuf.st_ctim.tv_nsec);
-  stx.stx_mtime.tv_sec = stbuf.st_mtim.tv_sec;
-  stx.stx_mtime.tv_nsec = static_cast<uint32_t>(stbuf.st_mtim.tv_nsec);
-  if (has_btime) {
-    stx.stx_btime.tv_sec = btime.tv_sec;
-    stx.stx_btime.tv_nsec = static_cast<uint32_t>(btime.tv_nsec);
+    resolve_uid_gid_from_req(req, &stbuf);
+    struct statx stx {};
+    stx.stx_mask = STATX_BASIC_STATS | (has_btime ? STATX_BTIME : 0U);
+    stx.stx_blksize = static_cast<uint32_t>(stbuf.st_blksize);
+    stx.stx_nlink = static_cast<uint32_t>(stbuf.st_nlink);
+    stx.stx_uid = stbuf.st_uid;
+    stx.stx_gid = stbuf.st_gid;
+    stx.stx_mode = static_cast<uint16_t>(stbuf.st_mode);
+    stx.stx_ino = stbuf.st_ino;
+    stx.stx_size = static_cast<uint64_t>(stbuf.st_size);
+    stx.stx_blocks = static_cast<uint64_t>(stbuf.st_blocks);
+    stx.stx_atime.tv_sec = stbuf.st_atim.tv_sec;
+    stx.stx_atime.tv_nsec = static_cast<uint32_t>(stbuf.st_atim.tv_nsec);
+    stx.stx_ctime.tv_sec = stbuf.st_ctim.tv_sec;
+    stx.stx_ctime.tv_nsec = static_cast<uint32_t>(stbuf.st_ctim.tv_nsec);
+    stx.stx_mtime.tv_sec = stbuf.st_mtim.tv_sec;
+    stx.stx_mtime.tv_nsec = static_cast<uint32_t>(stbuf.st_mtim.tv_nsec);
+    if (has_btime) {
+      stx.stx_btime.tv_sec = btime.tv_sec;
+      stx.stx_btime.tv_nsec = static_cast<uint32_t>(btime.tv_nsec);
+    }
+    stx.stx_rdev_major = major(stbuf.st_rdev);
+    stx.stx_rdev_minor = minor(stbuf.st_rdev);
+    stx.stx_dev_major = major(stbuf.st_dev);
+    stx.stx_dev_minor = minor(stbuf.st_dev);
+    fuse_reply_statx(req, 0, &stx, fuse_options.attr_timeout);
+  };
+#ifdef FUSE_CAP_OVER_IO_URING
+  if (g_uring_meta_pool.is_active() && fuse_req_is_uring(req)) {
+    if (g_uring_meta_pool.try_submit(std::move(run_statx))) {
+      return;
+    }
   }
-  stx.stx_rdev_major = major(stbuf.st_rdev);
-  stx.stx_rdev_minor = minor(stbuf.st_rdev);
-  stx.stx_dev_major = major(stbuf.st_dev);
-  stx.stx_dev_minor = minor(stbuf.st_dev);
-  fuse_reply_statx(req, 0, &stx, fuse_options.attr_timeout);
+#endif
+  run_statx();
 }
 #endif
 
@@ -1676,172 +1731,102 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
       return;
     }
   }
-  int open_flags = fi->flags;
-  if (fuse_options.ignore_open_flags) {
-    if (fuse_options.writeback_cache) {
-      open_flags &= ~O_DIRECT;
-    }
-    if ((open_flags & O_APPEND) && fuse_options.passthrough_write) {
-      open_flags &= ~O_APPEND;
-    }
-  }
-#ifdef FUSE_CAP_PASSTHROUGH
-  const bool pt_active = g_passthrough_active.load(std::memory_order_relaxed);
-  const bool is_ro_passthrough_eligible =
-      ((open_flags & O_ACCMODE) == O_RDONLY) &&
-      !(open_flags & (O_TRUNC | O_CREAT | O_APPEND));
-  // Linux 6.9+/7.x forbids mixing any non-passthrough open (cached or
-  // direct_io) on an inode that currently holds an active FOPEN_PASSTHROUGH
-  // backing, returning -EIO. For writable/mutating opens, check BEFORE calling
-  // fuse_ll_fs->open() so we neither execute premature O_TRUNC nor invalidate
-  // active RO passthrough handles; wait briefly for async FUSE_RELEASE drain.
-  if (pt_active && !is_ro_passthrough_eligible &&
-      g_passthrough_tracker.has_active_passthrough(ino)) {
-    if (!g_passthrough_tracker.wait_for_passthrough_drain(ino, 50)) {
-      LOG_WARN(
-          "FUSE_PASSTHROUGH conflict: rejecting writable open (flags=`) on "
-          "ino=` with EBUSY while passthrough handle(s) remain active",
-          open_flags, ino);
-      fuse_reply_err(req, EBUSY);
-      return;
-    }
-  }
-#endif
-  bool keep_page_cache = false;
-  void *fh = nullptr;
-  int r = fuse_ll_fs->open(ino, open_flags, &fh, &keep_page_cache);
-  if (fuse_options.direct_io) {
-    fi->direct_io = 1;
-    fi->keep_cache = 0;
-    if (fuse_options.parallel_direct_writes) {
-      fi->parallel_direct_writes = 1;
-    }
-  } else {
-    fi->keep_cache = ((open_flags & O_TRUNC) == 0 && keep_page_cache) ? 1 : 0;
-  }
-
-  if ((open_flags & O_ACCMODE) == O_RDONLY) {
-    fi->noflush = 1;
-  }
-
-  if (r == 0) {
-    fi->fh = reinterpret_cast<uint64_t>(fh);
-    register_live_fh(fi->fh, ino, open_flags);
-#ifdef FUSE_CAP_PASSTHROUGH
-    auto close_backing = [req](int32_t bid) {
-      if (bid > 0) {
-        fuse_passthrough_close(req, bid);
+  auto run_open = [req, ino, fi_val = *fi]() mutable {
+    ScopedFuseCallbackGuard cb_guard;
+    DECLARE_METRIC_LATENCY(open, MetricsType::kFsMetrics);
+    struct fuse_file_info *fi = &fi_val;
+    int open_flags = fi->flags;
+    if (fuse_options.ignore_open_flags) {
+      if (fuse_options.writeback_cache) {
+        open_flags &= ~O_DIRECT;
       }
-    };
-    bool attached_write_pt = false;
-    if (pt_active) {
-      auto reject_pt_conflict = [&]() {
+      if ((open_flags & O_APPEND) && fuse_options.passthrough_write) {
+        open_flags &= ~O_APPEND;
+      }
+    }
+#ifdef FUSE_CAP_PASSTHROUGH
+    const bool pt_active =
+        g_passthrough_active.load(std::memory_order_relaxed);
+    const bool is_ro_passthrough_eligible =
+        ((open_flags & O_ACCMODE) == O_RDONLY) &&
+        !(open_flags & (O_TRUNC | O_CREAT | O_APPEND));
+    // Linux 6.9+/7.x forbids mixing any non-passthrough open (cached or
+    // direct_io) on an inode that currently holds an active FOPEN_PASSTHROUGH
+    // backing, returning -EIO. For writable/mutating opens, check BEFORE calling
+    // fuse_ll_fs->open() so we neither execute premature O_TRUNC nor invalidate
+    // active RO passthrough handles; wait briefly for async FUSE_RELEASE drain.
+    if (pt_active && !is_ro_passthrough_eligible &&
+        g_passthrough_tracker.has_active_passthrough(ino)) {
+      if (!g_passthrough_tracker.wait_for_passthrough_drain(ino, 50)) {
         LOG_WARN(
-            "FUSE_PASSTHROUGH conflict: rejecting open (flags=`) on ino=` "
-            "with EBUSY while incompatible passthrough handle(s) remain active",
+            "FUSE_PASSTHROUGH conflict: rejecting writable open (flags=`) on "
+            "ino=` with EBUSY while passthrough handle(s) remain active",
             open_flags, ino);
-        unregister_live_fh(fi->fh);
-        if (attached_write_pt) {
-          fuse_ll_fs->disable_write_passthrough(ino, fh);
-        }
-        fuse_ll_fs->release(ino, fh);
         fuse_reply_err(req, EBUSY);
-      };
-      auto register_non_pt_or_reject = [&]() -> bool {
-        if (g_passthrough_tracker.try_register_non_passthrough(ino, fi->fh,
-                                                               close_backing)) {
-          return true;
-        }
-        if (g_passthrough_tracker.wait_for_passthrough_drain(ino, 50) &&
-            g_passthrough_tracker.try_register_non_passthrough(ino, fi->fh,
-                                                               close_backing)) {
-          return true;
-        }
-        reject_pt_conflict();
-        return false;
-      };
+        return;
+      }
+    }
+#endif
+    bool keep_page_cache = false;
+    void *fh = nullptr;
+    int r = fuse_ll_fs->open(ino, open_flags, &fh, &keep_page_cache);
+    if (fuse_options.direct_io) {
+      fi->direct_io = 1;
+      fi->keep_cache = 0;
+      if (fuse_options.parallel_direct_writes) {
+        fi->parallel_direct_writes = 1;
+      }
+    } else {
+      fi->keep_cache = ((open_flags & O_TRUNC) == 0 && keep_page_cache) ? 1 : 0;
+    }
 
-      if (is_ro_passthrough_eligible && !g_passthrough_tracker.is_disabled()) {
-        int backing_fd = -1;
-        std::string content_version;
-        if (fuse_ll_fs->try_open_passthrough_backing_fd(
-                ino, fh, &backing_fd, &content_version) == 0 &&
-            backing_fd >= 0) {
-          int32_t backing_id = 0;
-          bool pt_conflict = false;
-          auto open_backing = [req, backing_fd](int32_t *bid_out,
-                                                int *err_out) -> bool {
-            errno = 0;
-            int bid = fuse_passthrough_open(req, backing_fd);
-            if (bid > 0) {
-              *bid_out = static_cast<int32_t>(bid);
-              return true;
-            }
-            *err_out = errno;
-            return false;
-          };
-          bool attached = g_passthrough_tracker.try_attach(
-              ino, fi->fh, content_version, open_backing, close_backing,
-              &backing_id, /*is_write_pt=*/false, &pt_conflict);
-          if (!attached && pt_conflict &&
-              g_passthrough_tracker.wait_for_passthrough_drain(ino, 50)) {
-            attached = g_passthrough_tracker.try_attach(
-                ino, fi->fh, content_version, open_backing, close_backing,
-                &backing_id, /*is_write_pt=*/false, &pt_conflict);
-          }
-          ::close(backing_fd);
-          if (attached && backing_id > 0) {
-            // FOPEN_PASSTHROUGH is set by libfuse when fi->backing_id > 0;
-            // FOPEN_DIRECT_IO and FOPEN_KEEP_CACHE must be cleared per Linux
-            // 6.9+ kernel passthrough rules.
-            fi->backing_id = backing_id;
-            fi->direct_io = 0;
-            fi->parallel_direct_writes = 0;
-            fi->keep_cache = 0;
-            LOG_INFO(
-                "FUSE_PASSTHROUGH attached: ino=` backing_id=` version=`", ino,
-                backing_id, content_version);
-          } else if (pt_conflict) {
-            reject_pt_conflict();
-            return;
-          } else {
-            if (g_passthrough_tracker.is_disabled()) {
-              LOG_WARN(
-                  "FUSE_PASSTHROUGH backing open rejected by kernel; falling "
-                  "back to SPLICE_WRITE zero-copy read path for this mount");
-            }
-            if (!register_non_pt_or_reject()) return;
-          }
-        } else {
-          if (backing_fd >= 0) ::close(backing_fd);
-          // Even if the local cache file was evicted while an earlier RO
-          // passthrough fd is still open, reuse the live kernel backing_id to
-          // avoid kernel -EIO from mixing non-passthrough with passthrough.
-          int32_t reused_bid = 0;
-          if (g_passthrough_tracker.try_reuse_active_ro(ino, fi->fh, "",
-                                                        &reused_bid) &&
-              reused_bid > 0) {
-            fi->backing_id = reused_bid;
-            fi->direct_io = 0;
-            fi->parallel_direct_writes = 0;
-            fi->keep_cache = 0;
-            LOG_INFO(
-                "FUSE_PASSTHROUGH reused active RO backing after cache miss: "
-                "ino=` backing_id=`",
-                ino, reused_bid);
-          } else if (!register_non_pt_or_reject()) {
-            return;
-          }
+    if ((open_flags & O_ACCMODE) == O_RDONLY) {
+      fi->noflush = 1;
+    }
+
+    if (r == 0) {
+      fi->fh = reinterpret_cast<uint64_t>(fh);
+      register_live_fh(fi->fh, ino, open_flags);
+#ifdef FUSE_CAP_PASSTHROUGH
+      auto close_backing = [req](int32_t bid) {
+        if (bid > 0) {
+          fuse_passthrough_close(req, bid);
         }
-      } else {
-        if (!is_ro_passthrough_eligible && fuse_options.passthrough_write &&
-            !g_passthrough_tracker.is_disabled() &&
-            !g_passthrough_tracker.is_write_pt_frozen() &&
-            !(open_flags & O_APPEND)) {
+      };
+      bool attached_write_pt = false;
+      if (pt_active) {
+        auto reject_pt_conflict = [&]() {
+          LOG_WARN(
+              "FUSE_PASSTHROUGH conflict: rejecting open (flags=`) on ino=` "
+              "with EBUSY while incompatible passthrough handle(s) remain active",
+              open_flags, ino);
+          unregister_live_fh(fi->fh);
+          if (attached_write_pt) {
+            fuse_ll_fs->disable_write_passthrough(ino, fh);
+          }
+          fuse_ll_fs->release(ino, fh);
+          fuse_reply_err(req, EBUSY);
+        };
+        auto register_non_pt_or_reject = [&]() -> bool {
+          if (g_passthrough_tracker.try_register_non_passthrough(
+                  ino, fi->fh, close_backing)) {
+            return true;
+          }
+          if (g_passthrough_tracker.wait_for_passthrough_drain(ino, 50) &&
+              g_passthrough_tracker.try_register_non_passthrough(
+                  ino, fi->fh, close_backing)) {
+            return true;
+          }
+          reject_pt_conflict();
+          return false;
+        };
+
+        if (is_ro_passthrough_eligible &&
+            !g_passthrough_tracker.is_disabled()) {
           int backing_fd = -1;
-          std::string pt_ver;
-          if (fuse_ll_fs->try_open_write_passthrough_backing_fd(
-                  ino, fh, open_flags, &backing_fd, &pt_ver) == 0 &&
+          std::string content_version;
+          if (fuse_ll_fs->try_open_passthrough_backing_fd(
+                  ino, fh, &backing_fd, &content_version) == 0 &&
               backing_fd >= 0) {
             int32_t backing_id = 0;
             bool pt_conflict = false;
@@ -1857,61 +1842,146 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
               return false;
             };
             bool attached = g_passthrough_tracker.try_attach(
-                ino, fi->fh, pt_ver, open_backing, close_backing, &backing_id,
-                /*is_write_pt=*/true, &pt_conflict);
+                ino, fi->fh, content_version, open_backing, close_backing,
+                &backing_id, /*is_write_pt=*/false, &pt_conflict);
             if (!attached && pt_conflict &&
                 g_passthrough_tracker.wait_for_passthrough_drain(ino, 50)) {
               attached = g_passthrough_tracker.try_attach(
-                  ino, fi->fh, pt_ver, open_backing, close_backing, &backing_id,
-                  /*is_write_pt=*/true, &pt_conflict);
+                  ino, fi->fh, content_version, open_backing, close_backing,
+                  &backing_id, /*is_write_pt=*/false, &pt_conflict);
             }
             ::close(backing_fd);
             if (attached && backing_id > 0) {
+              // FOPEN_PASSTHROUGH is set by libfuse when fi->backing_id > 0;
+              // FOPEN_DIRECT_IO and FOPEN_KEEP_CACHE must be cleared per Linux
+              // 6.9+ kernel passthrough rules.
               fi->backing_id = backing_id;
               fi->direct_io = 0;
               fi->parallel_direct_writes = 0;
               fi->keep_cache = 0;
-              attached_write_pt = true;
-              LOG_INFO("FUSE_PASSTHROUGH write attached: ino=` backing_id=`",
-                       ino, backing_id);
+              LOG_INFO(
+                  "FUSE_PASSTHROUGH attached: ino=` backing_id=` version=`",
+                  ino, backing_id, content_version);
+            } else if (pt_conflict) {
+              reject_pt_conflict();
+              return;
             } else {
-              fuse_ll_fs->disable_write_passthrough(ino, fh);
-              if (pt_conflict) {
-                reject_pt_conflict();
-                return;
+              if (g_passthrough_tracker.is_disabled()) {
+                LOG_WARN(
+                    "FUSE_PASSTHROUGH backing open rejected by kernel; falling "
+                    "back to SPLICE_WRITE zero-copy read path for this mount");
               }
+              if (!register_non_pt_or_reject()) return;
             }
-          } else if (backing_fd >= 0) {
-            ::close(backing_fd);
+          } else {
+            if (backing_fd >= 0) ::close(backing_fd);
+            // Even if the local cache file was evicted while an earlier RO
+            // passthrough fd is still open, reuse the live kernel backing_id to
+            // avoid kernel -EIO from mixing non-passthrough with passthrough.
+            int32_t reused_bid = 0;
+            if (g_passthrough_tracker.try_reuse_active_ro(ino, fi->fh, "",
+                                                          &reused_bid) &&
+                reused_bid > 0) {
+              fi->backing_id = reused_bid;
+              fi->direct_io = 0;
+              fi->parallel_direct_writes = 0;
+              fi->keep_cache = 0;
+              LOG_INFO(
+                  "FUSE_PASSTHROUGH reused active RO backing after cache miss: "
+                  "ino=` backing_id=`",
+                  ino, reused_bid);
+            } else if (!register_non_pt_or_reject()) {
+              return;
+            }
           }
-        }
-        if (!attached_write_pt) {
-          if (!register_non_pt_or_reject()) return;
-          if (!is_ro_passthrough_eligible) {
-            g_passthrough_tracker.invalidate_inode(ino, close_backing);
+        } else {
+          if (!is_ro_passthrough_eligible && fuse_options.passthrough_write &&
+              !g_passthrough_tracker.is_disabled() &&
+              !g_passthrough_tracker.is_write_pt_frozen() &&
+              !(open_flags & O_APPEND)) {
+            int backing_fd = -1;
+            std::string pt_ver;
+            if (fuse_ll_fs->try_open_write_passthrough_backing_fd(
+                    ino, fh, open_flags, &backing_fd, &pt_ver) == 0 &&
+                backing_fd >= 0) {
+              int32_t backing_id = 0;
+              bool pt_conflict = false;
+              auto open_backing = [req, backing_fd](int32_t *bid_out,
+                                                    int *err_out) -> bool {
+                errno = 0;
+                int bid = fuse_passthrough_open(req, backing_fd);
+                if (bid > 0) {
+                  *bid_out = static_cast<int32_t>(bid);
+                  return true;
+                }
+                *err_out = errno;
+                return false;
+              };
+              bool attached = g_passthrough_tracker.try_attach(
+                  ino, fi->fh, pt_ver, open_backing, close_backing, &backing_id,
+                  /*is_write_pt=*/true, &pt_conflict);
+              if (!attached && pt_conflict &&
+                  g_passthrough_tracker.wait_for_passthrough_drain(ino, 50)) {
+                attached = g_passthrough_tracker.try_attach(
+                    ino, fi->fh, pt_ver, open_backing, close_backing,
+                    &backing_id, /*is_write_pt=*/true, &pt_conflict);
+              }
+              ::close(backing_fd);
+              if (attached && backing_id > 0) {
+                fi->backing_id = backing_id;
+                fi->direct_io = 0;
+                fi->parallel_direct_writes = 0;
+                fi->keep_cache = 0;
+                attached_write_pt = true;
+                LOG_INFO("FUSE_PASSTHROUGH write attached: ino=` backing_id=`",
+                         ino, backing_id);
+              } else {
+                fuse_ll_fs->disable_write_passthrough(ino, fh);
+                if (pt_conflict) {
+                  reject_pt_conflict();
+                  return;
+                }
+              }
+            } else if (backing_fd >= 0) {
+              ::close(backing_fd);
+            }
+          }
+          if (!attached_write_pt) {
+            if (!register_non_pt_or_reject()) return;
+            if (!is_ro_passthrough_eligible) {
+              g_passthrough_tracker.invalidate_inode(ino, close_backing);
+            }
           }
         }
       }
-    }
 #endif
-    if (fuse_reply_open(req, fi) == -ENOENT) {
-      // Interrupted: release fh since kernel won't send a release request.
-      LOG_INFO("open interrupted, releasing fh for ino: `", ino);
-      unregister_live_fh(fi->fh);
+      if (fuse_reply_open(req, fi) == -ENOENT) {
+        // Interrupted: release fh since kernel won't send a release request.
+        LOG_INFO("open interrupted, releasing fh for ino: `", ino);
+        unregister_live_fh(fi->fh);
 #ifdef FUSE_CAP_PASSTHROUGH
-      if (pt_active) {
-        g_passthrough_tracker.on_release(fi->fh, close_backing,
-                                         /*allow_pool=*/false);
-        if (attached_write_pt) {
-          fuse_ll_fs->disable_write_passthrough(ino, fh);
+        if (pt_active) {
+          g_passthrough_tracker.on_release(fi->fh, close_backing,
+                                           /*allow_pool=*/false);
+          if (attached_write_pt) {
+            fuse_ll_fs->disable_write_passthrough(ino, fh);
+          }
         }
-      }
 #endif
-      fuse_ll_fs->release(ino, fh);
+        fuse_ll_fs->release(ino, fh);
+      }
+    } else {
+      fuse_reply_err(req, -r);
     }
-  } else {
-    fuse_reply_err(req, -r);
+  };
+#ifdef FUSE_CAP_OVER_IO_URING
+  if (g_uring_meta_pool.is_active() && fuse_req_is_uring(req)) {
+    if (g_uring_meta_pool.try_submit(std::move(run_open))) {
+      return;
+    }
   }
+#endif
+  run_open();
 }
 
 static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
@@ -2746,12 +2816,16 @@ int fuse_session_loop_mt_with_photon(struct fuse_session *se, int threads,
                 if (buf[i] == 2) got_exit = true;
               }
               if (got_signal) {
-                const size_t workers = g_uring_async_pool.stats().workers;
+                const size_t workers = g_uring_async_pool.stats().workers +
+                                       g_uring_meta_pool.stats().workers;
+                g_uring_meta_pool.stop_and_drain();
                 g_uring_async_pool.stop_and_drain();
                 const auto final_st = g_uring_async_pool.stats();
+                const auto meta_st = g_uring_meta_pool.stats();
                 LOG_INFO(
-                    "io_uring async pool drained before session exit: workers=` offloaded=` inline_fallbacks=`",
-                    workers, final_st.offloaded, final_st.inline_fallbacks);
+                    "io_uring async pools drained before session exit: workers=` offloaded=` inline_fallbacks=`",
+                    workers, final_st.offloaded + meta_st.offloaded,
+                    final_st.inline_fallbacks + meta_st.inline_fallbacks);
                 fuse_session_exit(se);
                 int wake_sig = g_uring_sig_num.load(std::memory_order_acquire);
                 if (wake_sig <= 0) wake_sig = SIGTERM;
@@ -2810,6 +2884,7 @@ int fuse_session_loop_mt_with_photon(struct fuse_session *se, int threads,
       g_uring_sig_write_fd.store(-1, std::memory_order_release);
       if (sig_pipe[0] >= 0) ::close(sig_pipe[0]);
       if (sig_pipe[1] >= 0) ::close(sig_pipe[1]);
+      g_uring_meta_pool.stop_and_drain();
       g_uring_async_pool.stop_and_drain();
 #endif
 
