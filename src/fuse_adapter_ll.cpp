@@ -719,8 +719,13 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
 #endif
 
 #ifdef FUSE_CAP_ALLOW_IDMAP
-  if (fuse_cap_supported(conn, FUSE_CAP_ALLOW_IDMAP)) {
+  // Linux kernel requires -o default_permissions for FUSE_ALLOW_IDMAP;
+  // requesting it without default_permissions aborts FUSE_INIT with EOPNOTSUPP.
+  if (fuse_options.allow_idmap &&
+      fuse_cap_supported(conn, FUSE_CAP_ALLOW_IDMAP)) {
     fuse_cap_set(conn, FUSE_CAP_ALLOW_IDMAP);
+  } else {
+    fuse_cap_unset(conn, FUSE_CAP_ALLOW_IDMAP);
   }
 #endif
 

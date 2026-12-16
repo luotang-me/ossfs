@@ -211,6 +211,7 @@ TEST(FuseEvolutionTest, P0_2_3_5_FuseInitCapabilityNegotiation) {
   opts.mountpoint.clear();
   opts.atomic_o_trunc = true;
   opts.writeback_cache = false;
+  opts.allow_idmap = true;
   opts.dont_mask = true;
   opts.skip_access = true;
   opts.io_uring = FuseIoUringMode::kOff;
@@ -249,8 +250,11 @@ TEST(FuseEvolutionTest, P0_2_3_5_FuseInitCapabilityNegotiation) {
   EXPECT_TRUE(caps.skip_access);
   ops->destroy(nullptr);
 
-  // Under writeback_cache=true, FUSE_CAP_ATOMIC_O_TRUNC must be cleared.
+  // Under writeback_cache=true, FUSE_CAP_ATOMIC_O_TRUNC must be cleared;
+  // without default_permissions (allow_idmap=false), FUSE_CAP_ALLOW_IDMAP must
+  // also be cleared (Linux kernel rejects FUSE_ALLOW_IDMAP without it).
   opts.writeback_cache = true;
+  opts.allow_idmap = false;
   opts.dont_mask = false;
   set_fuse_ll_options(opts);
   padded = PaddedConnInfo{};
@@ -265,6 +269,7 @@ TEST(FuseEvolutionTest, P0_2_3_5_FuseInitCapabilityNegotiation) {
   caps = get_fuse_negotiated_caps();
   EXPECT_TRUE(caps.writeback_cache);
   EXPECT_FALSE(caps.atomic_o_trunc);
+  EXPECT_FALSE(caps.allow_idmap);
   EXPECT_FALSE(caps.dont_mask);
   ops->destroy(nullptr);
 }

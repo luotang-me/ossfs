@@ -77,6 +77,7 @@ struct FuseLLOptions {
   int32_t bdi_max_ratio = -1;
   int32_t bdi_strict_limit = -1;
   bool atomic_o_trunc = true;
+  bool allow_idmap = false;
   bool dont_mask = false;
   bool skip_access = false;
   // P1 Linux FUSE data-plane evolution options:

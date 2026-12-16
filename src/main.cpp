@@ -760,6 +760,7 @@ static void parse_fuse_options() {
   fuse_opt.bdi_max_ratio = FLAGS_fuse_bdi_max_ratio;
   fuse_opt.bdi_strict_limit = FLAGS_fuse_bdi_strict_limit;
   fuse_opt.atomic_o_trunc = FLAGS_fuse_atomic_o_trunc;
+  fuse_opt.allow_idmap = g_use_default_permissions;
   fuse_opt.dont_mask = !FLAGS_umask.empty();
   const bool is_hdfs_mode = FLAGS_cloud_drive_config.empty() &&
                             OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint);
