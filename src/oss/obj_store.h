@@ -585,6 +585,24 @@ class IObjStore {
     (void)size;
     return -EAGAIN;
   }
+
+  // Optional thread-safe, zero-network fast path returning cached file birth
+  // time (creation timestamp) for FUSE_STATX. Returns true if a valid btime
+  // (tv_sec > 0) was populated.
+  virtual bool try_get_cached_btime(std::string_view path,
+                                    struct timespec *btime_out) {
+    (void)path;
+    (void)btime_out;
+    return false;
+  }
+
+  // Optional zero-network check used after remote change polling to distinguish
+  // remote deletions from in-place updates: returns 1 if path is present in
+  // metadata cache/journal, 0 if absent, or -1 if unknown/unsupported.
+  virtual int try_is_cached_present(std::string_view path) {
+    (void)path;
+    return -1;
+  }
 };
 
 IObjStore *new_obj_store(const char *key, const char *key_secret,

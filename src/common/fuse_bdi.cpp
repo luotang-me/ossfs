@@ -1,0 +1,307 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "common/fuse_bdi.h"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <thread>
+
+#include "common/logger.h"
+
+namespace OssFileSystem {
+
+namespace {
+
+std::string normalize_mountpoint_for_match(std::string mp) {
+  while (mp.size() > 1 && mp.back() == '/') {
+    mp.pop_back();
+  }
+  return mp;
+}
+
+std::string unescape_mountinfo_field(const std::string &in) {
+  std::string out;
+  out.reserve(in.size());
+  for (size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '\\' && i + 3 < in.size() && in[i + 1] >= '0' &&
+        in[i + 1] <= '7' && in[i + 2] >= '0' && in[i + 2] <= '7' &&
+        in[i + 3] >= '0' && in[i + 3] <= '7') {
+      int val = ((in[i + 1] - '0') << 6) | ((in[i + 2] - '0') << 3) |
+                (in[i + 3] - '0');
+      out.push_back(static_cast<char>(val));
+      i += 3;
+    } else {
+      out.push_back(in[i]);
+    }
+  }
+  return out;
+}
+
+bool write_sysfs_int_file(const std::string &path, int64_t val,
+                          std::string *err_out) {
+  int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+  if (fd < 0) {
+    if (err_out && err_out->empty()) {
+      *err_out = "open(" + path + "): " + strerror(errno);
+    }
+    return false;
+  }
+  std::string payload = std::to_string(val) + "\n";
+  ssize_t wn = ::write(fd, payload.data(), payload.size());
+  int saved_errno = errno;
+  ::close(fd);
+  if (wn != static_cast<ssize_t>(payload.size())) {
+    if (err_out && err_out->empty()) {
+      *err_out = "write(" + path + "): " + strerror(saved_errno);
+    }
+    return false;
+  }
+  return true;
+}
+
+bool read_sysfs_int_file(const std::string &path, int64_t *val_out) {
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) return false;
+  int64_t v = 0;
+  if (!(ifs >> v)) return false;
+  if (val_out) *val_out = v;
+  return true;
+}
+
+std::mutex g_bdi_thread_mu;
+std::condition_variable g_bdi_thread_cv;
+bool g_bdi_cancel = false;
+std::thread g_bdi_thread;
+
+}  // namespace
+
+void resolve_fuse_bdi_defaults(FuseBdiTuningConfig *cfg,
+                               uint32_t negotiated_max_readahead,
+                               bool writeback_cache) {
+  if (!cfg) return;
+  if (cfg->read_ahead_kb < 0) {
+    if (negotiated_max_readahead >= 1024U) {
+      int64_t auto_kb = static_cast<int64_t>(negotiated_max_readahead / 1024U);
+      // Cap default auto read_ahead_kb at 4096 KiB (4 MiB) so random reads do
+      // not over-read excessively while sequential streams saturate modern NVMe
+      // & high-bandwidth cloud links.
+      cfg->read_ahead_kb = std::clamp<int64_t>(auto_kb, 128, 4096);
+    } else {
+      cfg->read_ahead_kb = 0;
+    }
+  }
+  if (cfg->max_ratio < 0 && writeback_cache) {
+    cfg->max_ratio = 25;
+  }
+}
+
+bool resolve_mount_dev_major_minor(const std::string &mountpoint,
+                                   unsigned int *major_out,
+                                   unsigned int *minor_out,
+                                   const std::string &mountinfo_path,
+                                   bool allow_stat_fallback) {
+  if (mountpoint.empty() || !major_out || !minor_out) return false;
+  const std::string target = normalize_mountpoint_for_match(mountpoint);
+
+  // Match the LAST matching mountinfo entry (in case of overmounts) so we
+  // inspect the active FUSE superblock without triggering any VFS upcall.
+  bool found = false;
+  unsigned int best_maj = 0;
+  unsigned int best_min = 0;
+  std::ifstream ifs(mountinfo_path);
+  if (ifs.is_open()) {
+    std::string line;
+    while (std::getline(ifs, line)) {
+      std::istringstream iss(line);
+      std::string id, parent_id, dev_str, root, mnt;
+      if (!(iss >> id >> parent_id >> dev_str >> root >> mnt)) continue;
+      if (normalize_mountpoint_for_match(unescape_mountinfo_field(mnt)) !=
+          target) {
+        continue;
+      }
+      unsigned int maj = 0, min = 0;
+      if (std::sscanf(dev_str.c_str(), "%u:%u", &maj, &min) == 2) {
+        best_maj = maj;
+        best_min = min;
+        found = true;
+      }
+    }
+  }
+  if (found) {
+    *major_out = best_maj;
+    *minor_out = best_min;
+    return true;
+  }
+
+  if (allow_stat_fallback) {
+    struct stat st {};
+    if (::stat(target.c_str(), &st) == 0) {
+      *major_out = major(st.st_dev);
+      *minor_out = minor(st.st_dev);
+      return true;
+    }
+  }
+  return false;
+}
+
+FuseBdiTuningResult apply_fuse_bdi_tuning(const std::string &mountpoint,
+                                          const FuseBdiTuningConfig &cfg,
+                                          const std::string &sysfs_bdi_root,
+                                          bool has_override_dev,
+                                          unsigned int override_major,
+                                          unsigned int override_minor,
+                                          const std::string &mountinfo_path) {
+  FuseBdiTuningResult res;
+  if (cfg.read_ahead_kb <= 0 && cfg.max_ratio < 0 && cfg.strict_limit < 0) {
+    return res;
+  }
+
+  if (has_override_dev) {
+    res.resolved_dev = true;
+    res.dev_major = override_major;
+    res.dev_minor = override_minor;
+  } else {
+    res.resolved_dev = resolve_mount_dev_major_minor(
+        mountpoint, &res.dev_major, &res.dev_minor, mountinfo_path,
+        /*allow_stat_fallback=*/true);
+  }
+  if (!res.resolved_dev) {
+    res.error = "failed to resolve device major:minor for mountpoint " +
+                mountpoint;
+    return res;
+  }
+
+  res.bdi_dir = sysfs_bdi_root + "/" + std::to_string(res.dev_major) + ":" +
+                std::to_string(res.dev_minor);
+
+  if (cfg.read_ahead_kb > 0) {
+    const std::string ra_path = res.bdi_dir + "/read_ahead_kb";
+    if (write_sysfs_int_file(ra_path, cfg.read_ahead_kb, &res.error)) {
+      res.read_ahead_written = true;
+      int64_t actual = cfg.read_ahead_kb;
+      (void)read_sysfs_int_file(ra_path, &actual);
+      res.read_ahead_kb_applied = actual;
+    }
+  }
+
+  if (cfg.strict_limit == 0 || cfg.strict_limit == 1) {
+    const std::string sl_path = res.bdi_dir + "/strict_limit";
+    if (write_sysfs_int_file(sl_path, cfg.strict_limit, &res.error)) {
+      res.strict_limit_written = true;
+      int64_t actual = cfg.strict_limit;
+      (void)read_sysfs_int_file(sl_path, &actual);
+      res.strict_limit_applied = static_cast<int32_t>(actual);
+    }
+  }
+
+  if (cfg.max_ratio >= 0 && cfg.max_ratio <= 100) {
+    const std::string mr_path = res.bdi_dir + "/max_ratio";
+    if (write_sysfs_int_file(mr_path, cfg.max_ratio, &res.error)) {
+      res.max_ratio_written = true;
+      int64_t actual = cfg.max_ratio;
+      (void)read_sysfs_int_file(mr_path, &actual);
+      res.max_ratio_applied = static_cast<int32_t>(actual);
+    }
+  }
+
+  return res;
+}
+
+void cancel_post_init_fuse_bdi_tuning() {
+  std::thread to_join;
+  {
+    std::lock_guard<std::mutex> lk(g_bdi_thread_mu);
+    g_bdi_cancel = true;
+    to_join = std::move(g_bdi_thread);
+  }
+  g_bdi_thread_cv.notify_all();
+  if (to_join.joinable()) {
+    to_join.join();
+  }
+}
+
+void schedule_post_init_fuse_bdi_tuning(std::string mountpoint,
+                                        FuseBdiTuningConfig cfg,
+                                        uint32_t negotiated_max_readahead,
+                                        bool writeback_cache,
+                                        uint32_t initial_delay_ms) {
+  resolve_fuse_bdi_defaults(&cfg, negotiated_max_readahead, writeback_cache);
+  if (mountpoint.empty() ||
+      (cfg.read_ahead_kb <= 0 && cfg.max_ratio < 0 && cfg.strict_limit < 0)) {
+    return;
+  }
+
+  cancel_post_init_fuse_bdi_tuning();
+
+  std::lock_guard<std::mutex> lk(g_bdi_thread_mu);
+  g_bdi_cancel = false;
+  g_bdi_thread = std::thread([mountpoint = std::move(mountpoint), cfg,
+                              initial_delay_ms]() {
+    auto wait_cancelable = [](uint32_t ms) -> bool {
+      std::unique_lock<std::mutex> ul(g_bdi_thread_mu);
+      return g_bdi_thread_cv.wait_for(ul, std::chrono::milliseconds(ms),
+                                      [] { return g_bdi_cancel; });
+    };
+
+    if (wait_cancelable(initial_delay_ms)) return;
+
+    FuseBdiTuningResult r = apply_fuse_bdi_tuning(mountpoint, cfg);
+    // If mountinfo had not registered yet or kernel fuse_init_reply raced and
+    // clamped ra_pages right after our first write, re-verify once after 200ms.
+    if (!wait_cancelable(200)) {
+      bool need_retry = !r.resolved_dev;
+      if (!need_retry && cfg.read_ahead_kb > 0 && r.read_ahead_written) {
+        int64_t cur_ra = -1;
+        if (read_sysfs_int_file(r.bdi_dir + "/read_ahead_kb", &cur_ra) &&
+            cur_ra != cfg.read_ahead_kb) {
+          need_retry = true;
+        }
+      }
+      if (need_retry) {
+        r = apply_fuse_bdi_tuning(mountpoint, cfg);
+      }
+    }
+
+    if (r.resolved_dev &&
+        (r.read_ahead_written || r.max_ratio_written ||
+         r.strict_limit_written)) {
+      LOG_INFO(
+          "FUSE BDI auto-tuned: mount=` bdi=`:` read_ahead_kb=` max_ratio=` "
+          "strict_limit=`",
+          mountpoint, r.dev_major, r.dev_minor, r.read_ahead_kb_applied,
+          r.max_ratio_applied, r.strict_limit_applied);
+    } else if (!r.error.empty()) {
+      LOG_WARN(
+          "FUSE BDI auto-tuning skipped (best-effort, non-root or read-only "
+          "sysfs): mount=` err=`",
+          mountpoint, r.error);
+    }
+  });
+}
+
+}  // namespace OssFileSystem

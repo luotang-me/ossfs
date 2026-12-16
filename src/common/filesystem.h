@@ -143,10 +143,25 @@ class IFileSystemFuseLL {
     fuse_se_ = fuse_se;
   }
 
+  void set_fuse_expire_only(bool enabled) {
+    fuse_expire_only_enabled_ = enabled;
+  }
+
   virtual int lookup(uint64_t parent, std::string_view name, uint64_t *nodeid,
                      struct stat *stbuf) = 0;
   virtual int forget(uint64_t nodeid, uint64_t nlookup) = 0;
   virtual int getattr(uint64_t nodeid, struct stat *stbuf) = 0;
+  // Extended attribute lookup for FUSE_STATX (libfuse 3.18+ / Linux 6.14+).
+  // When dont_sync is true (AT_STATX_DONT_SYNC), returns cached inode attrs
+  // without issuing remote RPCs. Sets *has_btime_out = true and populates
+  // *btime_out when backend birth time is cached.
+  virtual int getattr_statx(uint64_t nodeid, struct stat *stbuf, bool dont_sync,
+                            struct timespec *btime_out, bool *has_btime_out) {
+    (void)dont_sync;
+    if (has_btime_out) *has_btime_out = false;
+    if (btime_out) *btime_out = {};
+    return getattr(nodeid, stbuf);
+  }
   virtual int setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
                       struct fuse_file_info *fi = nullptr, uid_t caller_uid = 0,
                       gid_t caller_gid = 0) = 0;
@@ -294,4 +309,5 @@ class IFileSystemFuseLL {
   }
 
   struct fuse_session *fuse_se_ = nullptr;
+  bool fuse_expire_only_enabled_ = false;
 };

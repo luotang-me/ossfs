@@ -750,6 +750,16 @@ static void parse_fuse_options() {
   }
   fuse_opt.no_interrupt = FLAGS_fuse_no_interrupt;
   fuse_opt.direct_io_allow_mmap = FLAGS_fuse_direct_io_allow_mmap;
+  fuse_opt.mountpoint =
+      !g_mountpoint.empty() ? g_mountpoint : g_upgrade_mountpoint;
+  fuse_opt.bdi_read_ahead_kb = FLAGS_fuse_bdi_read_ahead_kb;
+  fuse_opt.bdi_max_ratio = FLAGS_fuse_bdi_max_ratio;
+  fuse_opt.bdi_strict_limit = FLAGS_fuse_bdi_strict_limit;
+  fuse_opt.atomic_o_trunc = FLAGS_fuse_atomic_o_trunc;
+  fuse_opt.dont_mask = !FLAGS_umask.empty();
+  const bool is_hdfs_mode = FLAGS_cloud_drive_config.empty() &&
+                            OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint);
+  fuse_opt.skip_access = !is_hdfs_mode && FLAGS_fuse_skip_access;
   fuse_opt.readdirplus =
       FLAGS_readdirplus ? ReaddirplusMode::kOn : ReaddirplusMode::kOff;
   if (FLAGS_attr_timeout == 0 && fuse_opt.attr_timeout == 0 &&
@@ -1092,6 +1102,12 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   if (FLAGS_fuse_no_opendir && FLAGS_ro) {
     enable_fuse_ll_no_opendir();
     LOG_INFO("Read-only stateless FUSE_NO_OPENDIR_SUPPORT enabled (opendir/releasedir hooks disabled)");
+  }
+  if (FLAGS_fuse_skip_access &&
+      !(FLAGS_cloud_drive_config.empty() &&
+        OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint))) {
+    disable_fuse_ll_access();
+    LOG_INFO("Non-HDFS FUSE_ACCESS hook disabled (--fuse_skip_access=true; kernel handles access(2) without upcalls)");
   }
 
   {

@@ -181,7 +181,7 @@ ssize_t OssFileHandle::pin(off_t offset, size_t count, void **buf) {
 IFileHandleFuseLL *create_oss_file_handle(OssFs *fs, const std::string &path,
                                           FileInode *inode, int flags) {
   std::unique_ptr<IWriter> writer;
-  if ((flags & O_ACCMODE) != O_RDONLY ||
+  if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC) ||
       ((flags & O_CREAT) && fs->is_cloud_drive_mode())) {
     writer = create_oss_writer(fs, path, inode, flags);
   }

@@ -504,6 +504,9 @@ class CloudDriveStore : public IObjStore {
                            size_t size) override;
   int try_list_cached_xattr(std::string_view path, char *list,
                             size_t size) override;
+  bool try_get_cached_btime(std::string_view path,
+                            struct timespec *btime_out) override;
+  int try_is_cached_present(std::string_view path) override;
 
  private:
   std::string canonicalize_path(std::string_view path,

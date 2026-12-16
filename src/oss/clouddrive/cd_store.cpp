@@ -7323,6 +7323,30 @@ int CloudDriveStore::try_list_cached_xattr(std::string_view path, char *list,
   return static_cast<int>(buf.size());
 }
 
+bool CloudDriveStore::try_get_cached_btime(std::string_view path,
+                                           struct timespec *btime_out) {
+  if (!btime_out || !shared_ || !shared_->id_cache) return false;
+  std::string norm = canonicalize_path(path);
+  DriveItem item;
+  if (shared_->id_cache->get(norm, &item) && item.btime.tv_sec > 0) {
+    *btime_out = item.btime;
+    return true;
+  }
+  return false;
+}
+
+int CloudDriveStore::try_is_cached_present(std::string_view path) {
+  if (!shared_ || !shared_->id_cache) return -1;
+  std::string norm = canonicalize_path(path);
+  if (norm == "/") return 1;
+  DriveItem item;
+  if (shared_->id_cache->get(norm, &item)) return 1;
+  if (shared_->journal && shared_->journal->has_active_for_path(norm)) {
+    return 1;
+  }
+  return 0;
+}
+
 int CloudDriveStore::list_dir_descendants(std::string_view path,
                                           std::vector<std::string> &results,
                                           std::function<bool()> checker,

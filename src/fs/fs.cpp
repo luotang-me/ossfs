@@ -32,6 +32,7 @@
 #include <queue>
 #include <thread>
 
+#include "common/cgroup_mem.h"
 #include "common/fuse.h"
 #include "common/macros.h"
 #include "common/utils.h"
@@ -362,6 +363,61 @@ retry_with_write_path_lock:
   apply_remote_stat(inode, stbuf, remote_etag);
   inode->fill_statbuf(stbuf);
   return 0;
+}
+
+int OssFs::getattr_statx(uint64_t nodeid, struct stat *stbuf, bool dont_sync,
+                         struct timespec *btime_out, bool *has_btime_out) {
+  if (has_btime_out) *has_btime_out = false;
+  if (btime_out) *btime_out = {};
+
+  if (nodeid == mp_inode_->nodeid) {
+    std::shared_lock<std::shared_mutex> mprl(mp_inode_->inode_lock);
+    mp_inode_->fill_statbuf(stbuf);
+    return 0;
+  }
+
+  std::string path_for_btime;
+  if (dont_sync) {
+    auto ref = get_inode_ref(nodeid, InodeRefPathType::kPathTypeRead);
+    if (!ref.inode) return -ESTALE;
+    DEFER(return_inode_ref(ref));
+    Inode *inode = ref.inode;
+    {
+      std::shared_lock<std::shared_mutex> l(inode->inode_lock);
+      if (inode->is_stale) return -ESTALE;
+      inode->fill_statbuf(stbuf);
+      if (inode->is_file()) {
+        const auto *fi = static_cast<const FileInode *>(inode);
+        if (write_mode() == WriteMode::Random && fi->rw_ctx != nullptr &&
+            fi->rw_ctx->write_passthrough_active &&
+            fi->rw_ctx->staging_fd >= 0) {
+          struct stat bst {};
+          if (::fstat(fi->rw_ctx->staging_fd, &bst) == 0) {
+            stbuf->st_size = bst.st_size;
+            stbuf->st_blocks = bst.st_blocks;
+            stbuf->st_mtim = bst.st_mtim;
+          }
+        }
+      }
+    }
+    if (is_cloud_drive_mode() && btime_out && has_btime_out) {
+      *has_btime_out = get_obj_store_direct()->try_get_cached_btime(
+          ref.inode_path, btime_out);
+    }
+    return 0;
+  }
+
+  int r = getattr(nodeid, stbuf);
+  if (r == 0 && is_cloud_drive_mode() && btime_out && has_btime_out) {
+    auto ref = get_inode_ref(nodeid, InodeRefPathType::kPathTypeRead);
+    if (ref.inode) {
+      path_for_btime = ref.inode_path;
+      return_inode_ref(ref);
+      *has_btime_out = get_obj_store_direct()->try_get_cached_btime(
+          path_for_btime, btime_out);
+    }
+  }
+  return r;
 }
 
 // inode's wlock.
@@ -1345,7 +1401,7 @@ int OssFs::open(uint64_t nodeid, int flags, void **fh, bool *keep_page_cache) {
   *fh = file_handle;
   inode->open_ref_cnt++;
 
-  *keep_page_cache = !inode->invalidate_data_cache;
+  *keep_page_cache = ((flags & O_TRUNC) == 0) && !inode->invalidate_data_cache;
   inode->invalidate_data_cache = false;
 
   // clang-format off
@@ -4442,22 +4498,41 @@ int OssFs::for_each_evictable_inodes(
   return 0;
 }
 
-int OssFs::reverse_invalidate_kernel_entry(const DentryView &dentry) {
+int OssFs::reverse_invalidate_kernel_entry(const DentryView &dentry,
+                                           bool expire_only) {
   if (fuse_se_ == nullptr) return -ENOTCONN;
 
   auto start = std::chrono::steady_clock::now();
-  int r = fuse_lowlevel_notify_inval_entry(
-      fuse_se_, dentry.parent, dentry.name.data(), dentry.name.length());
-  int error_number = errno;
+  int r = 0;
+  bool used_expire = false;
+#if FUSE_VERSION >= FUSE_MAKE_VERSION(3, 18)
+  if (expire_only && fuse_expire_only_enabled_) {
+    r = fuse_lowlevel_notify_expire_entry(
+        fuse_se_, dentry.parent, dentry.name.data(), dentry.name.length());
+    used_expire = true;
+    if (r == -ENOSYS || (r != 0 && errno == ENOSYS)) {
+      used_expire = false;
+      r = fuse_lowlevel_notify_inval_entry(
+          fuse_se_, dentry.parent, dentry.name.data(), dentry.name.length());
+    }
+  } else
+#else
+  (void)expire_only;
+#endif
+  {
+    r = fuse_lowlevel_notify_inval_entry(
+        fuse_se_, dentry.parent, dentry.name.data(), dentry.name.length());
+  }
+  int error_number = (r < 0) ? -r : errno;
   auto time_cost_us = std::chrono::duration_cast<std::chrono::microseconds>(
                           std::chrono::steady_clock::now() - start)
                           .count();
 
   // logging slow requests
   if (time_cost_us > 1000000) {
-    LOG_WARN("fuse_lowlevel_notify_inval_entry (`, `, `), r `, errno `, cost `",
-             dentry.parent, dentry.name, dentry.nodeid, r, error_number,
-             time_cost_us);
+    LOG_WARN("fuse_lowlevel_notify_` (`, `, `), r `, errno `, cost `",
+             used_expire ? "expire_entry" : "inval_entry", dentry.parent,
+             dentry.name, dentry.nodeid, r, error_number, time_cost_us);
   }
 
   if (r != 0) {
@@ -4473,14 +4548,84 @@ int OssFs::reverse_invalidate_kernel_entry(const DentryView &dentry) {
       case ENOENT:
         return 0;
       default:
-        LOG_INFO("fuse_lowlevel_notify_inval_entry (`, `, `), r `, errno `",
-                 dentry.parent, dentry.name, dentry.nodeid, r, error_number);
+        LOG_INFO("fuse_lowlevel_notify_` (`, `, `), r `, errno `",
+                 used_expire ? "expire_entry" : "inval_entry", dentry.parent,
+                 dentry.name, dentry.nodeid, r, error_number);
         break;
     }
     return -error_number;
   }
 
   return 0;
+}
+
+int OssFs::notify_kernel_increment_epoch() {
+  if (fuse_se_ == nullptr) return -ENOTCONN;
+#if FUSE_VERSION >= FUSE_MAKE_VERSION(3, 18)
+  int r = fuse_lowlevel_notify_increment_epoch(fuse_se_);
+  if (r < 0) return r;
+  if (r != 0) return -errno;
+  return 0;
+#else
+  return -ENOSYS;
+#endif
+}
+
+int OssFs::notify_kernel_delete(uint64_t parent, uint64_t child,
+                                std::string_view name) {
+  if (fuse_se_ == nullptr) return -ENOTCONN;
+  if (parent == 0 || name.empty()) return -EINVAL;
+  int r = fuse_lowlevel_notify_delete(fuse_se_, parent, child, name.data(),
+                                      name.length());
+  if (r == 0) return 0;
+  int err = (r < 0) ? -r : errno;
+  if (err == ENOENT) return 0;
+  if (err == ENOSYS) {
+    return reverse_invalidate_kernel_entry(DentryView{parent, child, name},
+                                           /*expire_only=*/false);
+  }
+  return -err;
+}
+
+int OssFs::prune_kernel_inodes(size_t max_count) {
+  if (fuse_se_ == nullptr) return -ENOTCONN;
+  if (max_count == 0) return 0;
+#if FUSE_VERSION >= FUSE_MAKE_VERSION(3, 19)
+  std::vector<fuse_ino_t> candidates;
+  candidates.reserve(std::min<size_t>(max_count, 512));
+  {
+    std::lock_guard<std::mutex> lock(inodes_map_lck_);
+    for (const auto &kv : global_inodes_map_) {
+      Inode *inode = kv.second;
+      if (!inode || inode->nodeid == kMountPointNodeId) continue;
+      if (inode->is_file()) {
+        const auto *fi = static_cast<const FileInode *>(inode);
+        if (fi->is_dirty || fi->open_ref_cnt > 0) continue;
+      } else if (inode->is_dir()) {
+        const auto *di = static_cast<const DirInode *>(inode);
+        if (!di->children.empty()) continue;
+      }
+      candidates.push_back(inode->nodeid);
+      if (candidates.size() >= max_count) break;
+    }
+  }
+  if (candidates.empty()) return 0;
+  int r = fuse_lowlevel_notify_prune(fuse_se_, candidates.data(),
+                                     static_cast<uint32_t>(candidates.size()));
+  if (r == 0) {
+    LOG_INFO("FUSE notify_prune submitted ` idle inode(s) for kernel eviction",
+             candidates.size());
+    return static_cast<int>(candidates.size());
+  }
+  int err = (r < 0) ? -r : errno;
+  if (err != ENOSYS && err != EBADF) {
+    LOG_DEBUG("fuse_lowlevel_notify_prune(` inodes) returned err=`",
+              candidates.size(), err);
+  }
+  return -err;
+#else
+  return -ENOSYS;
+#endif
 }
 
 void OssFs::run_reverse_invalidate() {
@@ -4499,6 +4644,11 @@ void OssFs::run_reverse_invalidate() {
 
     thread_local bool support_fuse_invalidate = true;
     if (!support_fuse_invalidate) return interval;
+
+    if (MemoryPressureMonitor::instance().cached_level() ==
+        MemoryPressureMonitor::Level::kHigh) {
+      (void)prune_kernel_inodes(256);
+    }
 
     int r = for_each_evictable_inodes(
         get_inode_eviction_threshold(), [this](const DentryView &dentry) {
@@ -4530,6 +4680,7 @@ void OssFs::invalidate_cloud_drive_paths(
     uint64_t parent_nodeid = 0;
     uint64_t nodeid = 0;
     std::string name;
+    std::string full_path;
   };
   std::vector<InvalTarget> targets;
   std::unordered_set<uint64_t> seen_nodeids;
@@ -4546,13 +4697,14 @@ void OssFs::invalidate_cloud_drive_paths(
     std::lock_guard<std::mutex> lock(inodes_map_lck_);
     if (full_reset) {
       if (mp_inode_ && seen_nodeids.insert(mp_inode_->nodeid).second) {
-        targets.push_back({0, mp_inode_->nodeid, ""});
+        targets.push_back({0, mp_inode_->nodeid, "", "/"});
       }
       for (const auto &kv : global_inodes_map_) {
         Inode *inode = kv.second;
         if (!inode || inode->nodeid == kMountPointNodeId) continue;
         if (seen_nodeids.insert(inode->nodeid).second) {
-          targets.push_back({inode->parent_nodeid, inode->nodeid, inode->name});
+          targets.push_back(
+              {inode->parent_nodeid, inode->nodeid, inode->name, ""});
         }
       }
     } else {
@@ -4570,7 +4722,8 @@ void OssFs::invalidate_cloud_drive_paths(
             // attr/readdir cache (including root '/') so new remote files
             // become visible immediately.
             if (seen_nodeids.insert(cur->nodeid).second) {
-              targets.push_back({cur->parent_nodeid, cur->nodeid, cur->name});
+              targets.push_back(
+                  {cur->parent_nodeid, cur->nodeid, cur->name, ""});
             }
             cur = nullptr;
             break;
@@ -4579,14 +4732,27 @@ void OssFs::invalidate_cloud_drive_paths(
           pos = slash + 1;
         }
         if (cur && seen_nodeids.insert(cur->nodeid).second) {
-          targets.push_back({cur->parent_nodeid, cur->nodeid, cur->name});
+          targets.push_back(
+              {cur->parent_nodeid, cur->nodeid, cur->name, raw_path});
         }
         if (cur && cur->parent &&
             seen_nodeids.insert(cur->parent->nodeid).second) {
           targets.push_back({cur->parent->parent_nodeid, cur->parent->nodeid,
-                             cur->parent->name});
+                             cur->parent->name, ""});
         }
       }
+    }
+  }
+
+  // On full_reset (SIGHUP / cd-forget / remote delta reset), bump the kernel
+  // FUSE epoch once in O(1) to expire every cached dentry/attr across the
+  // mountpoint without issuing N per-entry notifications.
+  bool epoch_bumped = false;
+  if (full_reset && fuse_se_ != nullptr) {
+    int er = notify_kernel_increment_epoch();
+    if (er == 0) {
+      epoch_bumped = true;
+      LOG_INFO("FUSE notify_increment_epoch succeeded for full cache reset");
     }
   }
 
@@ -4628,10 +4794,21 @@ void OssFs::invalidate_cloud_drive_paths(
                     ir);
         }
       }
-      if (t.nodeid != kMountPointNodeId && t.parent_nodeid != 0 &&
-          !t.name.empty()) {
-        reverse_invalidate_kernel_entry(
-            DentryView{t.parent_nodeid, t.nodeid, t.name});
+      if (!epoch_bumped && t.nodeid != kMountPointNodeId &&
+          t.parent_nodeid != 0 && !t.name.empty()) {
+        bool remotely_deleted = false;
+        if (!full_reset && is_cloud_drive_mode() && !t.full_path.empty()) {
+          if (get_obj_store_direct()->try_is_cached_present(t.full_path) == 0) {
+            remotely_deleted = true;
+          }
+        }
+        if (remotely_deleted) {
+          (void)notify_kernel_delete(t.parent_nodeid, t.nodeid, t.name);
+        } else {
+          reverse_invalidate_kernel_entry(
+              DentryView{t.parent_nodeid, t.nodeid, t.name},
+              /*expire_only=*/!full_reset);
+        }
       }
     }
   }
@@ -4682,6 +4859,11 @@ void OssFs::run_health_check() {
       }
       if (enable_staged_cache()) {
         staged_inodes_cache_->print_staged_cache_status();
+      }
+      if (fuse_se_ != nullptr &&
+          MemoryPressureMonitor::instance().level() ==
+              MemoryPressureMonitor::Level::kHigh) {
+        (void)prune_kernel_inodes(256);
       }
     }
     if (periodic_sync_us > 0 && !options_.readonly &&

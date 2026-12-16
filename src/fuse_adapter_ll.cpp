@@ -16,6 +16,7 @@
 
 #include "fuse_adapter_ll.h"
 
+#include <fcntl.h>
 #include <fuse3/fuse_opt.h>
 #include <limits.h>
 #include <photon/fs/filesystem.h>
@@ -25,6 +26,8 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -39,6 +42,7 @@
 #include <vector>
 
 #include "common/filesystem.h"
+#include "common/fuse_bdi.h"
 #include "common/logger.h"
 #include "common/macros.h"
 #include "common/numa_affinity.h"
@@ -669,6 +673,39 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   }
 #endif
 
+#ifdef FUSE_CAP_ATOMIC_O_TRUNC
+  // Pass O_TRUNC directly in FUSE_OPEN to avoid a separate FUSE_SETATTR(size=0)
+  // round-trip; disabled under writeback_cache where kernel manages truncate
+  // sequencing via SETATTR.
+  if (fuse_options.atomic_o_trunc && !fuse_options.writeback_cache &&
+      fuse_cap_supported(conn, FUSE_CAP_ATOMIC_O_TRUNC)) {
+    fuse_cap_set(conn, FUSE_CAP_ATOMIC_O_TRUNC);
+  } else {
+    fuse_cap_unset(conn, FUSE_CAP_ATOMIC_O_TRUNC);
+  }
+#endif
+
+#ifdef FUSE_CAP_EXPIRE_ONLY
+  if (fuse_cap_supported(conn, FUSE_CAP_EXPIRE_ONLY)) {
+    fuse_cap_set(conn, FUSE_CAP_EXPIRE_ONLY);
+  }
+#endif
+
+#ifdef FUSE_CAP_ALLOW_IDMAP
+  if (fuse_cap_supported(conn, FUSE_CAP_ALLOW_IDMAP)) {
+    fuse_cap_set(conn, FUSE_CAP_ALLOW_IDMAP);
+  }
+#endif
+
+#ifdef FUSE_CAP_DONT_MASK
+  if (fuse_options.dont_mask &&
+      fuse_cap_supported(conn, FUSE_CAP_DONT_MASK)) {
+    fuse_cap_set(conn, FUSE_CAP_DONT_MASK);
+  } else {
+    fuse_cap_unset(conn, FUSE_CAP_DONT_MASK);
+  }
+#endif
+
 #ifdef FUSE_CAP_DIRECT_IO_ALLOW_MMAP
   if (fuse_options.direct_io_allow_mmap &&
       fuse_cap_supported(conn, FUSE_CAP_DIRECT_IO_ALLOW_MMAP)) {
@@ -869,13 +906,42 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   caps.no_interrupt = fuse_options.no_interrupt;
 #endif
   caps.clone_fd = fuse_options.clone_fd;
+#ifdef FUSE_CAP_ATOMIC_O_TRUNC
+  caps.atomic_o_trunc = fuse_cap_wanted(conn, FUSE_CAP_ATOMIC_O_TRUNC);
+#endif
+#ifdef FUSE_CAP_EXPIRE_ONLY
+  caps.expire_only = fuse_cap_wanted(conn, FUSE_CAP_EXPIRE_ONLY);
+#endif
+#ifdef FUSE_CAP_ALLOW_IDMAP
+  caps.allow_idmap = fuse_cap_wanted(conn, FUSE_CAP_ALLOW_IDMAP);
+#endif
+#ifdef FUSE_CAP_DONT_MASK
+  caps.dont_mask = fuse_cap_wanted(conn, FUSE_CAP_DONT_MASK);
+#endif
+  caps.skip_access = fuse_options.skip_access;
+  if (fuse_ll_fs != nullptr) {
+    fuse_ll_fs->set_fuse_expire_only(caps.expire_only);
+  }
   {
     std::lock_guard<std::mutex> lk(g_caps_mu);
     g_negotiated_caps = caps;
   }
 
+  // Schedule post-init Linux BDI auto-tuning (/sys/class/bdi/<maj>:<min>/)
+  // asynchronously so we neither block FUSE_INIT nor get overwritten by kernel
+  // fuse_init_reply() ra_pages clamping.
+  if (!fuse_options.mountpoint.empty()) {
+    OssFileSystem::FuseBdiTuningConfig bdi_cfg;
+    bdi_cfg.read_ahead_kb = fuse_options.bdi_read_ahead_kb;
+    bdi_cfg.max_ratio = fuse_options.bdi_max_ratio;
+    bdi_cfg.strict_limit = fuse_options.bdi_strict_limit;
+    OssFileSystem::schedule_post_init_fuse_bdi_tuning(
+        fuse_options.mountpoint, bdi_cfg, caps.max_readahead,
+        caps.writeback_cache);
+  }
+
   LOG_INFO(
-      "FUSE init negotiated: proto=`.` max_bg=` cong=` max_ra=` max_write=` splice_read=` splice_write=` passthrough=` passthrough_write=` max_stack=` no_open=` no_opendir=` killpriv=` io_uring=` uring_async=` uring_bufpool=` uring_single_issuer=` no_interrupt=` direct_io_mmap=` explicit_inval=` auto_inval=` async_dio=` writeback=` clone_fd=`",
+      "FUSE init negotiated: proto=`.` max_bg=` cong=` max_ra=` max_write=` splice_read=` splice_write=` passthrough=` passthrough_write=` max_stack=` no_open=` no_opendir=` killpriv=` io_uring=` uring_async=` uring_bufpool=` uring_single_issuer=` no_interrupt=` direct_io_mmap=` explicit_inval=` auto_inval=` async_dio=` writeback=` atomic_o_trunc=` expire_only=` allow_idmap=` dont_mask=` skip_access=` clone_fd=`",
       caps.proto_major, caps.proto_minor, caps.max_background,
       caps.congestion_threshold, caps.max_readahead, caps.max_write,
       caps.splice_read, caps.splice_write, caps.passthrough,
@@ -884,10 +950,13 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
       caps.io_uring_async_workers, caps.io_uring_bufpool,
       caps.io_uring_single_issuer, caps.no_interrupt, caps.direct_io_allow_mmap,
       caps.explicit_inval_data, caps.auto_inval_data,
-      caps.async_dio, caps.writeback_cache, caps.clone_fd);
+      caps.async_dio, caps.writeback_cache, caps.atomic_o_trunc,
+      caps.expire_only, caps.allow_idmap, caps.dont_mask, caps.skip_access,
+      caps.clone_fd);
 }
 
 static void ossfs2_destroy(void *userdata) {
+  OssFileSystem::cancel_post_init_fuse_bdi_tuning();
 #ifdef FUSE_CAP_OVER_IO_URING
   g_uring_async_pool.stop_and_drain();
 #endif
@@ -968,6 +1037,55 @@ static void ossfs2_getattr(fuse_req_t req, fuse_ino_t ino,
     fuse_reply_err(req, -r);
   }
 }
+
+#if FUSE_VERSION >= FUSE_MAKE_VERSION(3, 18)
+static void ossfs2_statx(fuse_req_t req, fuse_ino_t ino, int flags, int mask,
+                         struct fuse_file_info *fi) {
+  ScopedFuseCallbackGuard fuse_cb_guard;
+  (void)mask;
+  (void)fi;
+  LOG_DEBUG("STATX. pid: `, ino: `, flags: `, mask: `", get_pid(req), ino,
+            flags, mask);
+
+  DECLARE_METRIC_LATENCY(getattr, MetricsType::kFsMetrics);
+  struct stat stbuf {};
+  struct timespec btime {};
+  bool has_btime = false;
+  const bool dont_sync = (flags & AT_STATX_DONT_SYNC) != 0;
+  int r = fuse_ll_fs->getattr_statx(ino, &stbuf, dont_sync, &btime, &has_btime);
+  if (r != 0) {
+    fuse_reply_err(req, -r);
+    return;
+  }
+
+  resolve_uid_gid_from_req(req, &stbuf);
+  struct statx stx {};
+  stx.stx_mask = STATX_BASIC_STATS | (has_btime ? STATX_BTIME : 0U);
+  stx.stx_blksize = static_cast<uint32_t>(stbuf.st_blksize);
+  stx.stx_nlink = static_cast<uint32_t>(stbuf.st_nlink);
+  stx.stx_uid = stbuf.st_uid;
+  stx.stx_gid = stbuf.st_gid;
+  stx.stx_mode = static_cast<uint16_t>(stbuf.st_mode);
+  stx.stx_ino = stbuf.st_ino;
+  stx.stx_size = static_cast<uint64_t>(stbuf.st_size);
+  stx.stx_blocks = static_cast<uint64_t>(stbuf.st_blocks);
+  stx.stx_atime.tv_sec = stbuf.st_atim.tv_sec;
+  stx.stx_atime.tv_nsec = static_cast<uint32_t>(stbuf.st_atim.tv_nsec);
+  stx.stx_ctime.tv_sec = stbuf.st_ctim.tv_sec;
+  stx.stx_ctime.tv_nsec = static_cast<uint32_t>(stbuf.st_ctim.tv_nsec);
+  stx.stx_mtime.tv_sec = stbuf.st_mtim.tv_sec;
+  stx.stx_mtime.tv_nsec = static_cast<uint32_t>(stbuf.st_mtim.tv_nsec);
+  if (has_btime) {
+    stx.stx_btime.tv_sec = btime.tv_sec;
+    stx.stx_btime.tv_nsec = static_cast<uint32_t>(btime.tv_nsec);
+  }
+  stx.stx_rdev_major = major(stbuf.st_rdev);
+  stx.stx_rdev_minor = minor(stbuf.st_rdev);
+  stx.stx_dev_major = major(stbuf.st_dev);
+  stx.stx_dev_minor = minor(stbuf.st_dev);
+  fuse_reply_statx(req, 0, &stx, fuse_options.attr_timeout);
+}
+#endif
 
 static void ossfs2_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
                            int to_set, struct fuse_file_info *fi) {
@@ -1310,7 +1428,7 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
       fi->parallel_direct_writes = 1;
     }
   } else {
-    fi->keep_cache = (keep_page_cache ? 1 : 0);
+    fi->keep_cache = ((fi->flags & O_TRUNC) == 0 && keep_page_cache) ? 1 : 0;
   }
 
   if ((fi->flags & O_ACCMODE) == O_RDONLY) {
@@ -2130,6 +2248,10 @@ struct fuse_lowlevel_ops fuse_ll_ops = {
     .readdirplus = ossfs2_readdirplus,
     .copy_file_range = nullptr,
     .lseek = nullptr,
+#if FUSE_VERSION >= FUSE_MAKE_VERSION(3, 18)
+    .tmpfile = nullptr,
+    .statx = ossfs2_statx,
+#endif
 };
 
 struct fuse_lowlevel_ops *get_fuse_ll_oper() {
@@ -2161,6 +2283,10 @@ void enable_fuse_ll_no_open() {
 void enable_fuse_ll_no_opendir() {
   fuse_ll_ops.opendir = nullptr;
   fuse_ll_ops.releasedir = nullptr;
+}
+
+void disable_fuse_ll_access() {
+  fuse_ll_ops.access = nullptr;
 }
 
 static void do_fuse_loop(fuse_session *se) {

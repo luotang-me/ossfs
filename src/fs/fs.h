@@ -228,6 +228,8 @@ class OssFs : public IFileSystemFuseLL {
              struct stat *stbuf) override;
   int forget(uint64_t nodeid, uint64_t nlookup) override;
   int getattr(uint64_t nodeid, struct stat *stbuf) override;
+  int getattr_statx(uint64_t nodeid, struct stat *stbuf, bool dont_sync,
+                    struct timespec *btime_out, bool *has_btime_out) override;
   int setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
               struct fuse_file_info *fi = nullptr, uid_t caller_uid = 0,
               gid_t caller_gid = 0) override;
@@ -363,6 +365,12 @@ class OssFs : public IFileSystemFuseLL {
   // no_opendir EOF & stashed handles) and notifies FUSE kernel for remote
   // changes on the given paths.
   void invalidate_cloud_drive_paths(const std::vector<std::string> &paths);
+  // Modern FUSE kernel notification helpers (libfuse 3.18+/3.19+, Linux 6.12+):
+  // O(1) full-mount epoch bump, inotify-aware delete, and batch inode prune.
+  int notify_kernel_increment_epoch();
+  int notify_kernel_delete(uint64_t parent, uint64_t child,
+                           std::string_view name);
+  int prune_kernel_inodes(size_t max_count = 256);
   size_t stashed_stateless_dir_handle_count() {
     std::lock_guard<std::mutex> lk(stateless_dh_mu_);
     return stateless_dh_lru_.size();
@@ -668,7 +676,8 @@ class OssFs : public IFileSystemFuseLL {
 
   int for_each_evictable_inodes(uint64_t threshold,
                                 std::function<int(const DentryView &)> cb);
-  int reverse_invalidate_kernel_entry(const DentryView &dentry);
+  int reverse_invalidate_kernel_entry(const DentryView &dentry,
+                                      bool expire_only = false);
 
   int force_refresh_creds(uint64_t observed_gen);
   void register_creds_refresh_handler();

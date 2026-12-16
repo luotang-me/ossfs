@@ -70,6 +70,15 @@ struct FuseLLOptions {
   FuseIoUringMode io_uring_bufpool = FuseIoUringMode::kAuto;
   bool no_interrupt = false;
   bool direct_io_allow_mmap = true;
+  // P0 Linux FUSE evolution options (BDI, ATOMIC_O_TRUNC, EXPIRE_ONLY,
+  // ALLOW_IDMAP/DONT_MASK, skip redundant FUSE_ACCESS):
+  std::string mountpoint;
+  int64_t bdi_read_ahead_kb = -1;
+  int32_t bdi_max_ratio = -1;
+  int32_t bdi_strict_limit = -1;
+  bool atomic_o_trunc = true;
+  bool dont_mask = false;
+  bool skip_access = false;
 };
 
 struct FuseNegotiatedCaps {
@@ -98,6 +107,11 @@ struct FuseNegotiatedCaps {
   bool io_uring_single_issuer = false;
   bool no_interrupt = false;
   bool clone_fd = false;
+  bool atomic_o_trunc = false;
+  bool expire_only = false;
+  bool allow_idmap = false;
+  bool dont_mask = false;
+  bool skip_access = false;
 };
 
 struct FuseLiveHandleInfo {
@@ -196,6 +210,10 @@ void enable_fuse_ll_no_open();
 // Disables opendir/releasedir hooks for stateless read-only
 // FUSE_NO_OPENDIR_SUPPORT.
 void enable_fuse_ll_no_opendir();
+
+// Disables FUSE_ACCESS callback in non-HDFS modes so kernel VFS handles
+// access(2) without userspace upcalls.
+void disable_fuse_ll_access();
 
 int fuse_session_loop_mt_with_photon(struct fuse_session *se, int threads,
                                      bool clone_fd = true,

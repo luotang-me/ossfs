@@ -265,6 +265,48 @@ DEFINE_OPTION(fuse_direct_io_allow_mmap, bool, true,
               "remains supported when --direct_io=true is enabled",
               kFileSystemOptions, false, true, kModeAll);
 
+DEFINE_OPTION(fuse_bdi_read_ahead_kb, int64, -1,
+              "Linux kernel BDI /sys/class/bdi/<maj>:<min>/read_ahead_kb "
+              "auto-tuning (-1 = auto min(max_readahead/1024, 4096) KiB, "
+              "0 = leave kernel default 128 KiB, 1..65536 = explicit KiB)",
+              kFileSystemOptions, false, true, kModeAll);
+static bool validate_fuse_bdi_read_ahead_kb(const char *flagname,
+                                            int64_t value) {
+  return value >= -1 && value <= 65536;
+}
+DEFINE_validator(fuse_bdi_read_ahead_kb, &validate_fuse_bdi_read_ahead_kb);
+
+DEFINE_OPTION(fuse_bdi_max_ratio, int32, -1,
+              "Linux kernel BDI /sys/class/bdi/<maj>:<min>/max_ratio dirty "
+              "page budget percentage (-1 = auto 25 when --writeback_cache=true, "
+              "0..100 = explicit percentage)",
+              kFileSystemOptions, false, true, kModeAll);
+static bool validate_fuse_bdi_max_ratio(const char *flagname, int32_t value) {
+  return value >= -1 && value <= 100;
+}
+DEFINE_validator(fuse_bdi_max_ratio, &validate_fuse_bdi_max_ratio);
+
+DEFINE_OPTION(fuse_bdi_strict_limit, int32, -1,
+              "Linux kernel BDI /sys/class/bdi/<maj>:<min>/strict_limit "
+              "(-1 = keep kernel default, 0 = disable, 1 = enable)",
+              kFileSystemOptions, false, true, kModeAll);
+static bool validate_fuse_bdi_strict_limit(const char *flagname,
+                                           int32_t value) {
+  return value >= -1 && value <= 1;
+}
+DEFINE_validator(fuse_bdi_strict_limit, &validate_fuse_bdi_strict_limit);
+
+DEFINE_OPTION(fuse_atomic_o_trunc, bool, true,
+              "Negotiate FUSE_CAP_ATOMIC_O_TRUNC to pass O_TRUNC directly in "
+              "FUSE_OPEN instead of a separate FUSE_SETATTR(size=0) round-trip "
+              "(auto-disabled when --writeback_cache=true)",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(fuse_skip_access, bool, true,
+              "Disable redundant FUSE_ACCESS callback in non-HDFS modes so "
+              "access(2) is handled entirely in kernel VFS with zero upcalls",
+              kFileSystemOptions, false, true, kModeAll);
+
 DEFINE_OPTION(readdirplus, bool, true, "Enable FUSE readdirplus optimization",
               kFileSystemOptions, false, false, kModeAll);
 DEFINE_OPTION(ignore_fsync, bool, true,
