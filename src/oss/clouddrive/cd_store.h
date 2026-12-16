@@ -196,6 +196,9 @@ struct CloudDriveShared {
   std::unordered_set<std::string> sf_inflight;
   std::unordered_set<std::string> sf_discovering_dirs;
   std::unordered_set<std::string> footer_prefetched;
+  std::string baidu_dlink_last_dir;
+  std::string baidu_dlink_last_name;
+  std::unordered_set<std::string> baidu_dlink_prefetch_dirs;
   std::atomic<uint64_t> sf_discovery_runs{0};
 
   // Cross-vCPU multi-page list_dir accumulator so paginated listings spanning
@@ -553,6 +556,8 @@ class CloudDriveStore : public IObjStore {
                                      const std::string &rc_key);
   void maybe_trigger_metadata_prefetch(const std::string &parent_norm,
                                        const std::vector<DriveItem> &children);
+  void maybe_trigger_baidu_sibling_dlink_prefetch(const std::string &norm,
+                                                  const DriveItem &item);
   ssize_t download_range_coalesced(const DriveItem &item,
                                    const std::string &norm, uint64_t offset,
                                    size_t count, const struct iovec *iov,

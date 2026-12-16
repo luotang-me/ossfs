@@ -905,11 +905,12 @@ class CryptCloudDriveApi : public ICloudDriveApi {
   bool has_cached_download_url(const DriveItem &item) const override {
     return inner_->has_cached_download_url(item);
   }
-  int prefetch_download_urls(const std::vector<DriveItem> &items) override {
+  int prefetch_download_urls(const std::vector<DriveItem> &items,
+                             bool warmup_cdn_redirects = true) override {
     std::vector<DriveItem> rem;
     rem.reserve(items.size());
     for (const auto &it : items) rem.push_back(make_remote_item(it));
-    return inner_->prefetch_download_urls(rem);
+    return inner_->prefetch_download_urls(rem, warmup_cdn_redirects);
   }
 
   int create_folder(const std::string &parent_id, std::string_view name,

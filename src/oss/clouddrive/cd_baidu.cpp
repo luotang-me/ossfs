@@ -611,7 +611,8 @@ class BaiduDriveApi : public CloudApiBase {
   ssize_t download(const DriveItem &item, uint64_t offset, uint64_t size,
                    ResponseSink *sink) override;
   bool has_cached_download_url(const DriveItem &item) const override;
-  int prefetch_download_urls(const std::vector<DriveItem> &items) override;
+  int prefetch_download_urls(const std::vector<DriveItem> &items,
+                             bool warmup_cdn_redirects = true) override;
   int create_folder(const std::string &parent_id, std::string_view name,
                     DriveItem *out) override;
   int create_folder_batch(const std::string &parent_id,
@@ -1458,7 +1459,8 @@ bool BaiduDriveApi::has_cached_download_url(const DriveItem &item) const {
   return false;
 }
 
-int BaiduDriveApi::prefetch_download_urls(const std::vector<DriveItem> &items) {
+int BaiduDriveApi::prefetch_download_urls(const std::vector<DriveItem> &items,
+                                          bool warmup_cdn_redirects) {
   if (items.empty() || use_crack_download()) return 0;
   // Only issue a batch filemetas RPC if the primary requested item (items[0])
   // itself lacks a cached raw dlink, avoiding repeated filemetas retries for
@@ -1514,7 +1516,10 @@ int BaiduDriveApi::prefetch_download_urls(const std::vector<DriveItem> &items) {
   // Deep perf optimization: resolve dlink -> 302 CDN Location concurrently
   // across up to 4 Photon coroutines (bounded sliding window of 12 siblings) so
   // multi-file cold reads avoid serialized ~1.5-2s/file redirect RTTs.
-  if (photon::CURRENT != nullptr) {
+  // Gated by warmup_cdn_redirects so single-file cold reads only execute the
+  // cheap 1-RPC batch filemetas above while 302 CDN warm-up runs asynchronously
+  // in the background once multi-file directory traversal is detected.
+  if (warmup_cdn_redirects && photon::CURRENT != nullptr) {
     struct WarmupTask {
       const DriveItem *item;
       std::string dlink;
@@ -1530,7 +1535,7 @@ int BaiduDriveApi::prefetch_download_urls(const std::vector<DriveItem> &items) {
         warmup.push_back({&it, std::move(dl)});
       }
     }
-    if (warmup.size() > 1) {
+    if (!warmup.empty()) {
       const size_t configured_streams =
           std::clamp<size_t>(cfg_.baidu_prefetch_streams, 1, 8);
       const size_t workers = std::min<size_t>(configured_streams, warmup.size());

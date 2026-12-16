@@ -686,6 +686,9 @@ void CloudDriveShared::forget_all_caches() {
     sf_last_name.clear();
     sf_streak = 0;
     sf_next_trigger_name.clear();
+    baidu_dlink_last_dir.clear();
+    baidu_dlink_last_name.clear();
+    baidu_dlink_prefetch_dirs.clear();
   }
   record_pending_invalidation("/");
   LOG_INFO("cloud drive forgot all cached metadata and download URLs");
@@ -3181,6 +3184,91 @@ void CloudDriveStore::wait_for_preceding_direct_read(const std::string &norm,
   }
 }
 
+void CloudDriveStore::maybe_trigger_baidu_sibling_dlink_prefetch(
+    const std::string &norm, const DriveItem &item) {
+  if (!shared_ || !api_ || api_->provider() != Provider::kBaidu) return;
+  if (!shared_->config.download_api.empty() &&
+      shared_->config.download_api != "official") {
+    return;
+  }
+  if (item.is_dir || item.fs_id == 0 ||
+      shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (api_->has_cached_download_url(item)) return;
+
+  std::string_view parent_sv, name_sv;
+  split_path(norm, &parent_sv, &name_sv);
+  std::string parent(parent_sv);
+  std::string name(name_sv);
+
+  std::vector<DriveItem> siblings;
+  shared_->id_cache->list_cached_dir_children(parent, &siblings, 100);
+  std::vector<DriveItem> meta_batch;
+  std::vector<DriveItem> siblings_only;
+  meta_batch.reserve(siblings.size() + 1);
+  siblings_only.reserve(siblings.size());
+  // Put the requested item first so Phase 1 batch filemetas immediately skips
+  // the RPC if items[0] already has a cached raw dlink.
+  meta_batch.push_back(item);
+  for (const auto &sib : siblings) {
+    if (!sib.is_dir && sib.fs_id > 0 && sib.id != item.id &&
+        !api_->has_cached_download_url(sib)) {
+      meta_batch.push_back(sib);
+      siblings_only.push_back(sib);
+    }
+  }
+
+  // Phase 1 (foreground, 1 single cheap filemetas RPC, 0 sibling 302 redirects):
+  // Fetch raw dlinks for [item + up to 99 siblings] at the exact same 1-RTT
+  // cost as fetching item alone, preserving filemetas_calls == 1 for directory
+  // traversals without stalling single-file cold reads on 12x HEAD->302 hops.
+  if (meta_batch.size() > 1) {
+    (void)api_->prefetch_download_urls(meta_batch,
+                                       /*warmup_cdn_redirects=*/false);
+  }
+
+  // Phase 2 (background async, 2-file-streak gated):
+  // Do NOT speculatively issue 12x sibling HEAD->302 CDN redirects on the
+  // first isolated file opened in a directory. Once a second distinct file in
+  // the same directory is read, warm sibling dlink->302 CDN URLs asynchronously
+  // in a detached Photon coroutine with zero foreground blocking.
+  if (photon::CURRENT == nullptr || siblings_only.empty()) return;
+
+  bool should_warmup = false;
+  {
+    std::lock_guard<std::mutex> lk(shared_->ra_mu);
+    if (shared_->baidu_dlink_last_dir != parent) {
+      shared_->baidu_dlink_last_dir = parent;
+      shared_->baidu_dlink_last_name = name;
+    } else if (shared_->baidu_dlink_last_name != name) {
+      shared_->baidu_dlink_last_name = name;
+      if (shared_->baidu_dlink_prefetch_dirs.count(parent) == 0 &&
+          active_readaheads_.load(std::memory_order_acquire) < 4) {
+        shared_->baidu_dlink_prefetch_dirs.insert(parent);
+        should_warmup = true;
+      }
+    }
+  }
+  if (!should_warmup) return;
+
+  active_readaheads_.fetch_add(1, std::memory_order_acq_rel);
+  photon::thread_create11(
+      [this, parent = std::move(parent),
+       siblings_only = std::move(siblings_only)]() {
+        DEFER({
+          {
+            std::lock_guard<std::mutex> lk(shared_->ra_mu);
+            shared_->baidu_dlink_prefetch_dirs.erase(parent);
+          }
+          active_readaheads_.fetch_sub(1, std::memory_order_release);
+        });
+        if (shutting_down_.load(std::memory_order_acquire)) return;
+        (void)api_->prefetch_download_urls(siblings_only,
+                                           /*warmup_cdn_redirects=*/true);
+      });
+}
+
 void CloudDriveStore::maybe_record_discovered_md5(const std::string &norm,
                                                   const DriveItem &item) {
   if (!item.local_content_md5.empty() || item.is_dir) return;
@@ -4831,30 +4919,7 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
       }
     }
 
-    if (api_->provider() == Provider::kBaidu &&
-        (shared_->config.download_api.empty() ||
-         shared_->config.download_api == "official") &&
-        item.fs_id > 0 && !api_->has_cached_download_url(item)) {
-      std::string_view parent_sv, name_sv;
-      split_path(norm, &parent_sv, &name_sv);
-      std::vector<DriveItem> siblings;
-      shared_->id_cache->list_cached_dir_children(std::string(parent_sv),
-                                                  &siblings, 100);
-      std::vector<DriveItem> batch;
-      batch.reserve(siblings.size() + 1);
-      // Put the requested item first so bounded parallel 302 warm-up always
-      // warms it immediately along with its nearest siblings.
-      batch.push_back(item);
-      for (const auto &sib : siblings) {
-        if (!sib.is_dir && sib.fs_id > 0 && sib.id != item.id &&
-            !api_->has_cached_download_url(sib)) {
-          batch.push_back(sib);
-        }
-      }
-      if (batch.size() > 1) {
-        api_->prefetch_download_urls(batch);
-      }
-    }
+    maybe_trigger_baidu_sibling_dlink_prefetch(norm, item);
 
     if (use_read_cache) {
       bool need_retry_enoent = false;
@@ -5027,30 +5092,7 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
       }
     }
 
-    if (api_->provider() == Provider::kBaidu &&
-        (shared_->config.download_api.empty() ||
-         shared_->config.download_api == "official") &&
-        item.fs_id > 0 && !api_->has_cached_download_url(item)) {
-      std::string_view parent_sv, name_sv;
-      split_path(norm, &parent_sv, &name_sv);
-      std::vector<DriveItem> siblings;
-      shared_->id_cache->list_cached_dir_children(std::string(parent_sv),
-                                                  &siblings, 100);
-      std::vector<DriveItem> batch;
-      batch.reserve(siblings.size() + 1);
-      // Put the requested item first so bounded parallel 302 warm-up always
-      // warms it immediately along with its nearest siblings.
-      batch.push_back(item);
-      for (const auto &sib : siblings) {
-        if (!sib.is_dir && sib.fs_id > 0 && sib.id != item.id &&
-            !api_->has_cached_download_url(sib)) {
-          batch.push_back(sib);
-        }
-      }
-      if (batch.size() > 1) {
-        api_->prefetch_download_urls(batch);
-      }
-    }
+    maybe_trigger_baidu_sibling_dlink_prefetch(norm, item);
 
     if (use_read_cache) {
       bool need_retry_enoent = false;

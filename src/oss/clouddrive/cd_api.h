@@ -690,12 +690,17 @@ class ICloudDriveApi {
 
   // Optional batch warm-up for providers whose download links require an extra
   // metadata RPC (e.g. Baidu filemetas up to 100 fs_ids/call).
+  // When warmup_cdn_redirects is false, only the batch metadata RPC (e.g.
+  // Baidu filemetas -> raw dlink) is performed without issuing per-sibling
+  // HEAD/GET 302 CDN redirect warm-ups on the foreground path.
   virtual bool has_cached_download_url(const DriveItem &item) const {
     (void)item;
     return true;
   }
-  virtual int prefetch_download_urls(const std::vector<DriveItem> &items) {
+  virtual int prefetch_download_urls(const std::vector<DriveItem> &items,
+                                     bool warmup_cdn_redirects = true) {
     (void)items;
+    (void)warmup_cdn_redirects;
     return 0;
   }
 

@@ -1084,5 +1084,151 @@ TEST(FuseEvolutionTest, Ch20_DownloadIntegrityVerifyBeforePublish) {
   fs::remove_all(tmp, ec);
 }
 
+// Ch 20.6.2 optimization: Baidu single-file cold read must NOT speculate or
+// block on sibling dlink->302 warm-up; opening a 2nd distinct file in the same
+// directory warms remaining siblings asynchronously without blocking foreground.
+TEST(FuseEvolutionTest, Ch20_BaiduColdReadNonSpeculativeAndAsyncSiblingDlink) {
+  std::string tmp = make_temp_dir("ossfs2_ch20_bd_async_");
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kBaidu;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = time(nullptr) + 3600;
+  cfg.read_cache = true;
+  cfg.read_cache_dir = tmp + "/rc";
+  cfg.read_cache_block_size = 65536;
+  cfg.small_file_prefetch = false;
+  cfg.fast_list = false;
+  cfg.change_poll_interval_sec = 0;
+  cfg.persist_meta_cache = false;
+  cfg.async_writeback = false;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp);
+
+  class BaiduSiblingMockApi : public FuseEvoMockApi {
+   public:
+    explicit BaiduSiblingMockApi(
+        std::shared_ptr<clouddrive::DownloadUrlCache> dl)
+        : dl_(std::move(dl)) {}
+    clouddrive::Provider provider() const override {
+      return clouddrive::Provider::kBaidu;
+    }
+    bool has_cached_download_url(
+        const clouddrive::DriveItem &item) const override {
+      return dl_ && dl_->get(item.id, item.version, nullptr);
+    }
+    int prefetch_download_urls(
+        const std::vector<clouddrive::DriveItem> &items,
+        bool warmup_cdn_redirects = true) override {
+      if (!warmup_cdn_redirects) {
+        meta_calls.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+      }
+      cdn_warmup_calls.fetch_add(1, std::memory_order_relaxed);
+      // Simulate slow 200 ms Baidu parallel 302 CDN redirect warmup.
+      if (photon::CURRENT != nullptr) {
+        photon::thread_usleep(200000);
+      }
+      for (const auto &it : items) {
+        if (dl_) dl_->put(it.id, it.version, "https://cdn.pcs.baidu/" + it.name);
+        warmed_count.fetch_add(1, std::memory_order_relaxed);
+      }
+      return 0;
+    }
+    ssize_t download(const clouddrive::DriveItem &item, uint64_t offset,
+                     uint64_t len, clouddrive::ResponseSink *sink) override {
+      if (dl_) {
+        dl_->put(item.id, item.version, "https://cdn.pcs.baidu/" + item.name);
+      }
+      std::string data(static_cast<size_t>(len), 'B');
+      (void)offset;
+      return sink->write(data.data(), data.size());
+    }
+    std::shared_ptr<clouddrive::DownloadUrlCache> dl_;
+    std::atomic<int> meta_calls{0};
+    std::atomic<int> cdn_warmup_calls{0};
+    std::atomic<int> warmed_count{0};
+  };
+
+  std::vector<clouddrive::DriveItem> children;
+  for (int i = 0; i < 8; ++i) {
+    clouddrive::DriveItem di;
+    di.id = "/dir/f" + std::to_string(i) + ".bin";
+    di.parent_id = "/dir";
+    di.name = "f" + std::to_string(i) + ".bin";
+    di.is_dir = false;
+    di.size = 65536;
+    di.fs_id = 9000 + static_cast<uint64_t>(i);
+    di.version = "v1";
+    children.push_back(di);
+  }
+  shared->id_cache->put("/dir", {"/dir", "dir", "", true, 0, {}, "1"});
+  shared->id_cache->sync_dir_children("/dir", children);
+
+  int meta_after_f0 = -1;
+  int cdn_warmup_after_f0 = -1;
+  int64_t f0_ms = -1;
+  int64_t f1_ms = -1;
+  int final_cdn_warmups = 0;
+  int final_warmed = 0;
+
+  std::thread th([&]() {
+    photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+    DEFER(photon::fini());
+
+    auto api_uptr = std::make_unique<BaiduSiblingMockApi>(shared->download_urls);
+    auto *api = api_uptr.get();
+    ObjStoreOptions sopts;
+    sopts.cloud_drive_shared = shared;
+    clouddrive::CloudDriveStore store(shared, std::move(api_uptr), sopts);
+
+    std::string buf(65536, '\0');
+    struct iovec iov {buf.data(), buf.size()};
+
+    // 1) Isolated single file read (f0): executes fast 1-RPC batch filemetas
+    //    (warmup_cdn_redirects=false) with ZERO sibling 302 CDN warmups (< 80 ms).
+    auto t0 = std::chrono::steady_clock::now();
+    ASSERT_EQ(store.get_object_range("/dir/f0.bin", &iov, 1, 0), 65536);
+    f0_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count();
+    photon::thread_usleep(20000);
+    meta_after_f0 = api->meta_calls.load();
+    cdn_warmup_after_f0 = api->cdn_warmup_calls.load();
+
+    // 2) Second distinct file in same dir (f1): spawns async 200 ms sibling
+    //    302 CDN warm-up in background WITHOUT blocking foreground read (< 80 ms).
+    auto t1 = std::chrono::steady_clock::now();
+    ASSERT_EQ(store.get_object_range("/dir/f1.bin", &iov, 1, 0), 65536);
+    f1_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t1)
+                .count();
+
+    // Wait for background async coroutine to complete warming f2..f7.
+    for (int i = 0; i < 40 && api->warmed_count.load() < 6; ++i) {
+      photon::thread_usleep(20000);
+    }
+    final_cdn_warmups = api->cdn_warmup_calls.load();
+    final_warmed = api->warmed_count.load();
+  });
+  th.join();
+
+  EXPECT_EQ(meta_after_f0, 1);
+  EXPECT_EQ(cdn_warmup_after_f0, 0);
+  EXPECT_LT(f0_ms, 80);
+  EXPECT_LT(f1_ms, 80);
+  EXPECT_EQ(final_cdn_warmups, 1);
+  EXPECT_EQ(final_warmed, 6);  // f2..f7 warmed asynchronously
+  std::string warmed_url;
+  EXPECT_TRUE(shared->download_urls->get("/dir/f7.bin", "v1", &warmed_url));
+
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 }  // namespace OssFileSystem

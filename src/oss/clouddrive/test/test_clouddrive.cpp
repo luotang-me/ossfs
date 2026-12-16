@@ -7938,8 +7938,8 @@ TEST(CloudDriveMockServerTest, BaiduParallelDlink302Warmup) {
   ASSERT_EQ(listing.size(), 6u);
 
   int before_fm = server.filemetas_calls();
-  // First cold read triggers 1 batch filemetas + parallel 4-coroutine dlink->302
-  // warm-up for all 6 siblings!
+  // First isolated cold read (w0.txt) executes 1 cheap batch filemetas RPC for
+  // all 6 siblings WITHOUT speculatively blocking on sibling 302 CDN redirects.
   char buf[16] = {};
   struct iovec iov {
     buf, 6
@@ -7947,9 +7947,35 @@ TEST(CloudDriveMockServerTest, BaiduParallelDlink302Warmup) {
   ASSERT_EQ(store.get_object_range("/w0.txt", &iov, 1, 0), 6);
   EXPECT_EQ(std::string(buf, 6), "warm-0");
   EXPECT_EQ(server.filemetas_calls() - before_fm, 1);
+  // Siblings must NOT have speculative 302 CDN URLs warmed on a single-file read.
+  {
+    std::string cached_cdn;
+    EXPECT_FALSE(shared->download_urls->get("/w1.txt", "v1", &cached_cdn));
+    EXPECT_FALSE(shared->download_urls->get("/w5.txt", "v5", &cached_cdn));
+  }
 
-  // Every sibling's final CDN URL is ALREADY hot in DownloadUrlCache!
-  for (int i = 1; i < 6; i++) {
+  // Second distinct file read in the same directory (w1.txt) reuses the batch
+  // raw dlink (0 extra filemetas) and triggers background async parallel 302
+  // CDN warm-up for the remaining siblings (w2..w5).
+  ASSERT_EQ(store.get_object_range("/w1.txt", &iov, 1, 0), 6);
+  EXPECT_EQ(std::string(buf, 6), "warm-1");
+  EXPECT_EQ(server.filemetas_calls() - before_fm, 1);
+
+  for (int wait_i = 0; wait_i < 50; ++wait_i) {
+    bool all_hot = true;
+    for (int i = 2; i < 6; ++i) {
+      std::string id = "/w" + std::to_string(i) + ".txt";
+      if (!shared->download_urls->get(id, "v" + std::to_string(i), nullptr)) {
+        all_hot = false;
+        break;
+      }
+    }
+    if (all_hot) break;
+    photon::thread_usleep(10000);
+  }
+
+  // Every remaining sibling's final CDN URL is now hot in DownloadUrlCache!
+  for (int i = 2; i < 6; i++) {
     std::string id = "/w" + std::to_string(i) + ".txt";
     std::string cached_cdn;
     EXPECT_TRUE(shared->download_urls->get(
