@@ -845,6 +845,39 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
     cold/warm/bypass/remote-overwrite (`0` HTTP 403, `100%` V2 SHA-256 match)
     and OneDrive `5 MiB` vs `10 MiB` chunk A/B (`10.74 s -> 8.15 s`, `+31.4%`)
     + cross-directory rename/delete Delta rebuild acceptance,
+  - **Ch 20 Final Hardening, `FUSE_IO_URING` Metadata Lane, Production Cutover
+    & 1,500-Sample 3-Cloud Cold-Read P50/P95/P99 Baseline** (`7664d42`,
+    `bb4a40a`):
+    - Multi-account `SparseReadCache` isolation via non-secret 16-hex
+      `derive_read_cache_account_scope()` key prefix + per-scope lock file +
+      strict foreign-scope preservation in shared `read_cache_dir`;
+    - OneDrive dynamic small-file prefetch & parallel-download stream
+      convergence (`4 -> 2 -> 1` under multi-file load) + `ScopedBackgroundIo`
+      on `EnableFilePrefetching::do_prefetch_range()` + dedicated
+      `g_uring_meta_pool` in `src/fuse_adapter_ll.cpp` offloading
+      `lookup`/`getattr`/`statx`/`open` off `FUSE_IO_URING` ring threads
+      (eliminating 2-vCPU ring head-of-line blocking and dropping OneDrive
+      `conc=4` foreground `open` P95 from `1,292 ms -> 0.46 ms`, **`-99.96%`**
+      / `2,809×`, while keeping single-file `conc=1` at `2.60 MiB/s` and
+      `conc=4` at `2.83 MiB/s`);
+    - Explicit userspace observability scope in `cd-status` & Prometheus
+      (`read_amplification_scope="userspace_fuse_only"`, `read_cache_misses`,
+      `userspace_cache_hit_ratio`, `read_cache_account_scope`,
+      `fuse_pt_bypass_active`), plus `OssFs` defense-in-depth `-EROFS`
+      read-only guards on mutating entry points and `--umask` propagation to
+      non-HDFS default file/dir modes (**198/198** CloudDrive &
+      `FuseEvolutionTest` unit tests passing);
+    - Live host production cutover on all 3 systemd mounts (`read_cache_block_size=262144`,
+      `offline_fallback=true`, OneDrive `upload_chunk_size=10485760`,
+      `fuse_uring_ratio=1.0`) and **1,500-sample** (`3 clouds × 5 block tiers ×
+      100` shuffled disjoint cold Range GETs, `0` retries, `0` drifts, `100%`
+      byte verification, peak host RAM `42.7%`) P50/P95/P99 baseline across
+      `4 KiB / 64 KiB / 128 KiB / 512 KiB / 1 MiB` (`read_amplification`
+      `64.0× / 4.0× / 2.0× / 1.01× / 1.00×`; Baidu SVIP `64K–1M` P50
+      `21.4–27.5 ms` / P95 `75.9–92.4 ms`, `1 MiB` single-stream `21.12 MiB/s`;
+      OneDrive P50 `308.7–442.5 ms` / P95 `855.8–1,291.5 ms`; Google Drive flat
+      `alt=media` TTFB floor P50 `1,447.8–1,560.6 ms` / P95
+      `1,838.6–2,281.9 ms`),
   alongside
   self-contained HTTP/3 + custom
   `libfuse3.so.4` (`3.19.0-rc0`) + `libossfs2_bypass.so` `DESTDIR`
