@@ -334,6 +334,24 @@ DEFINE_OPTION(fuse_ignore_open_flags, bool, false,
               "(under writeback_cache) or O_APPEND combinations on open()",
               kFileSystemOptions, false, true, kModeAll);
 
+DEFINE_OPTION(fuse_io_uring_kmbuf, string, "auto",
+              "FUSE-over-io_uring kmbuf zero-copy buffer mode (Linux 6.18+/7.x "
+              "& libfuse 3.19+): off, auto, or on",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_validator(fuse_io_uring_kmbuf, &validate_fuse_io_uring_bufpool);
+
+DEFINE_OPTION(fuse_iomap, string, "auto",
+              "Forward FUSE_IOMAP extent-mapping data-plane mode (Linux 7.x+): "
+              "off, auto, or on",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_validator(fuse_iomap, &validate_fuse_io_uring_bufpool);
+
+DEFINE_OPTION(fuse_deny_names, string, "",
+              "Optional comma-separated noisy filenames or prefix* patterns "
+              "(e.g. \".DS_Store,Thumbs.db,._*\") short-circuited in lookup "
+              "with -ENOENT via the FUSE-BPF/ExtFUSE-style metadata filter",
+              kFileSystemOptions, false, true, kModeAll);
+
 DEFINE_OPTION(readdirplus, bool, true, "Enable FUSE readdirplus optimization",
               kFileSystemOptions, false, false, kModeAll);
 DEFINE_OPTION(ignore_fsync, bool, true,

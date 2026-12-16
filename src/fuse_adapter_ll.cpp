@@ -44,6 +44,8 @@
 
 #include "common/filesystem.h"
 #include "common/fuse_bdi.h"
+#include "common/fuse_bpf_filter.h"
+#include "common/fuse_iomap.h"
 #include "common/logger.h"
 #include "common/macros.h"
 #include "common/numa_affinity.h"
@@ -799,6 +801,24 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   }
 #endif
 
+#ifdef FUSE_CAP_IO_URING_KMBUF
+  if (fuse_options.io_uring == FuseIoUringMode::kOff ||
+      fuse_options.io_uring_kmbuf == FuseIoUringMode::kOff ||
+      !fuse_cap_wanted(conn, FUSE_CAP_OVER_IO_URING)) {
+    fuse_cap_unset(conn, FUSE_CAP_IO_URING_KMBUF);
+  } else if (fuse_cap_supported(conn, FUSE_CAP_IO_URING_KMBUF)) {
+    fuse_cap_set(conn, FUSE_CAP_IO_URING_KMBUF);
+  }
+#endif
+
+#ifdef FUSE_CAP_IOMAP
+  if (fuse_options.iomap == FuseIoUringMode::kOff) {
+    fuse_cap_unset(conn, FUSE_CAP_IOMAP);
+  } else if (fuse_cap_supported(conn, FUSE_CAP_IOMAP)) {
+    fuse_cap_set(conn, FUSE_CAP_IOMAP);
+  }
+#endif
+
 #ifdef FUSE_CONN_FLAG_NO_INTERRUPT
   if (fuse_options.no_interrupt) {
     fuse_set_conn_flag(conn, FUSE_CONN_FLAG_NO_INTERRUPT);
@@ -929,6 +949,15 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   caps.io_uring_bufpool =
       caps.io_uring && fuse_cap_wanted(conn, FUSE_CAP_IO_URING_BUFPOOL);
 #endif
+#ifdef FUSE_CAP_IO_URING_KMBUF
+  caps.io_uring_kmbuf =
+      caps.io_uring && fuse_cap_wanted(conn, FUSE_CAP_IO_URING_KMBUF);
+#else
+  caps.io_uring_kmbuf = caps.io_uring_bufpool;
+#endif
+#ifdef FUSE_CAP_IOMAP
+  caps.iomap = fuse_cap_wanted(conn, FUSE_CAP_IOMAP);
+#endif
 #ifdef FUSE_CONN_FLAG_NO_INTERRUPT
   caps.no_interrupt = fuse_options.no_interrupt;
 #endif
@@ -1011,6 +1040,23 @@ static void ossfs2_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
   LOG_DEBUG("LOOKUP. pid: `, parent: `, name: `", get_pid(req), parent, name);
 
   DECLARE_METRIC_LATENCY(lookup, MetricsType::kFsMetrics);
+  if (__builtin_expect(OssFileSystem::has_fuse_metadata_filters(), 0)) {
+    const struct fuse_ctx *fctx = fuse_req_ctx(req);
+    auto dec = OssFileSystem::run_fuse_lookup_filters(
+        parent, name ? std::string_view(name) : std::string_view(),
+        fctx ? fctx->uid : 0, fctx ? fctx->gid : 0);
+    if (dec.action == OssFileSystem::FuseFilterAction::kDeny) {
+      if (dec.err == ENOENT && fuse_options.negative_timeout > 0) {
+        struct fuse_entry_param neg {};
+        neg.ino = 0;
+        neg.entry_timeout = fuse_options.negative_timeout;
+        fuse_reply_entry(req, &neg);
+      } else {
+        fuse_reply_err(req, dec.err > 0 ? dec.err : ENOENT);
+      }
+      return;
+    }
+  }
   struct fuse_entry_param fe;
   memset(&fe, 0, sizeof(fe));
   int r = fuse_ll_fs->lookup(parent, name, &fe.ino, &fe.attr);
@@ -1076,6 +1122,15 @@ static void ossfs2_getattr(fuse_req_t req, fuse_ino_t ino,
   LOG_DEBUG("GETATTR. pid: `, ino: `", get_pid(req), ino);
 
   DECLARE_METRIC_LATENCY(getattr, MetricsType::kFsMetrics);
+  if (__builtin_expect(OssFileSystem::has_fuse_metadata_filters(), 0)) {
+    const struct fuse_ctx *fctx = fuse_req_ctx(req);
+    auto dec = OssFileSystem::run_fuse_getattr_filters(
+        ino, fctx ? fctx->uid : 0, fctx ? fctx->gid : 0);
+    if (dec.action == OssFileSystem::FuseFilterAction::kDeny) {
+      fuse_reply_err(req, dec.err > 0 ? dec.err : EACCES);
+      return;
+    }
+  }
   struct stat stbuf;
   memset(&stbuf, 0, sizeof(stbuf));
   int r = fuse_ll_fs->getattr(ino, &stbuf);
@@ -1097,6 +1152,15 @@ static void ossfs2_statx(fuse_req_t req, fuse_ino_t ino, int flags, int mask,
             flags, mask);
 
   DECLARE_METRIC_LATENCY(getattr, MetricsType::kFsMetrics);
+  if (__builtin_expect(OssFileSystem::has_fuse_metadata_filters(), 0)) {
+    const struct fuse_ctx *fctx = fuse_req_ctx(req);
+    auto dec = OssFileSystem::run_fuse_getattr_filters(
+        ino, fctx ? fctx->uid : 0, fctx ? fctx->gid : 0);
+    if (dec.action == OssFileSystem::FuseFilterAction::kDeny) {
+      fuse_reply_err(req, dec.err > 0 ? dec.err : EACCES);
+      return;
+    }
+  }
   struct stat stbuf {};
   struct timespec btime {};
   bool has_btime = false;
@@ -1542,6 +1606,15 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
   LOG_DEBUG("OPEN. pid: `, ino: ` flags: `", get_pid(req), ino, fi->flags);
 
   DECLARE_METRIC_LATENCY(open, MetricsType::kFsMetrics);
+  if (__builtin_expect(OssFileSystem::has_fuse_metadata_filters(), 0)) {
+    const struct fuse_ctx *fctx = fuse_req_ctx(req);
+    auto dec = OssFileSystem::run_fuse_open_filters(
+        ino, fi->flags, fctx ? fctx->uid : 0, fctx ? fctx->gid : 0);
+    if (dec.action == OssFileSystem::FuseFilterAction::kDeny) {
+      fuse_reply_err(req, dec.err > 0 ? dec.err : EACCES);
+      return;
+    }
+  }
   int open_flags = fi->flags;
   if (fuse_options.ignore_open_flags) {
     if (fuse_options.writeback_cache) {

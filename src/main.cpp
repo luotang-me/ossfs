@@ -40,7 +40,10 @@
 #include "admin/cli_handler.h"
 #include "admin/http_server.h"
 #include "common/cgroup_mem.h"
+#include "common/erofs_export.h"
 #include "common/fstab.h"
+#include "common/fuse_bpf_filter.h"
+#include "common/fuse_sys_probe.h"
 #include "common/logger.h"
 #include "common/macros.h"
 #include "common/numa_affinity.h"
@@ -766,6 +769,41 @@ static void parse_fuse_options() {
   fuse_opt.notify_store = FLAGS_fuse_notify_store;
   fuse_opt.io_uring_sqpoll = FLAGS_fuse_io_uring_sqpoll;
   fuse_opt.ignore_open_flags = FLAGS_fuse_ignore_open_flags;
+  auto parse_tri = [](const std::string &v) {
+    if (v == "on") return FuseIoUringMode::kOn;
+    if (v == "off") return FuseIoUringMode::kOff;
+    return FuseIoUringMode::kAuto;
+  };
+  fuse_opt.io_uring_kmbuf = parse_tri(FLAGS_fuse_io_uring_kmbuf);
+  fuse_opt.iomap = parse_tri(FLAGS_fuse_iomap);
+  if (!FLAGS_fuse_deny_names.empty()) {
+    std::vector<std::string> exacts;
+    std::vector<std::string> prefixes;
+    size_t pos = 0;
+    while (pos <= FLAGS_fuse_deny_names.size()) {
+      size_t comma = FLAGS_fuse_deny_names.find(',', pos);
+      std::string tok =
+          comma == std::string::npos
+              ? FLAGS_fuse_deny_names.substr(pos)
+              : FLAGS_fuse_deny_names.substr(pos, comma - pos);
+      if (!tok.empty()) {
+        if (tok.back() == '*' && tok.size() > 1) {
+          prefixes.push_back(tok.substr(0, tok.size() - 1));
+        } else {
+          exacts.push_back(tok);
+        }
+      }
+      if (comma == std::string::npos) break;
+      pos = comma + 1;
+    }
+    if (!exacts.empty() || !prefixes.empty()) {
+      OssFileSystem::register_fuse_metadata_filter(
+          std::make_shared<OssFileSystem::NameDenyMetadataFilter>(
+              std::move(exacts), std::move(prefixes), ENOENT));
+      LOG_INFO("Registered FUSE metadata negative-deny filter (`)",
+               FLAGS_fuse_deny_names);
+    }
+  }
   fuse_opt.readdirplus =
       FLAGS_readdirplus ? ReaddirplusMode::kOn : ReaddirplusMode::kOff;
   if (FLAGS_attr_timeout == 0 && fuse_opt.attr_timeout == 0 &&
@@ -2032,6 +2070,37 @@ int main(int argc, char *argv[]) {
       "--binary", upgrade_new_bin,
       "Path to the new ossfs2 binary (default: current executable)");
 
+  bool sys_probe_json = false;
+  CLI::App *sub_sys_probe = app.add_subcommand(
+      "sys-probe",
+      "Probe Linux kernel FUSE / io_uring / passthrough / IOMAP / BPF / "
+      "EROFS / VDUSE / virtio-fs acceleration stack and print recommended "
+      "mount flags.");
+  sub_sys_probe->add_flag("--json", sys_probe_json,
+                          "Emit capability report in JSON format");
+
+  OssFileSystem::ErofsExportOptions erofs_opts;
+  bool erofs_manifest_only = false;
+  CLI::App *sub_erofs = app.add_subcommand(
+      "erofs-export",
+      "Export a mounted or cached directory tree into an EROFS read-only "
+      "dataset image & deterministic manifest (for zero-FUSE kernel reads).");
+  sub_erofs->add_option("SOURCE_DIR", erofs_opts.source_dir,
+                        "Source directory to export")
+      ->required();
+  sub_erofs->add_option("-o,--output", erofs_opts.output_image,
+                        "Output .erofs image path");
+  sub_erofs->add_option("--manifest", erofs_opts.manifest_path,
+                        "Explicit JSON manifest output path");
+  sub_erofs->add_option("--compression", erofs_opts.compression,
+                        "EROFS compression: lz4hc (default), lz4, zstd, none");
+  sub_erofs->add_option("--fsid", erofs_opts.fsid,
+                        "EROFS fscache fsid (used with --fscache)");
+  sub_erofs->add_flag("--manifest-only,--manifest_only", erofs_manifest_only,
+                      "Write JSON manifest only without invoking mkfs.erofs");
+  sub_erofs->add_flag("--fscache", erofs_opts.fscache_mode,
+                      "Emit EROFS-over-fscache on-demand mount recipe");
+
   app.add_flag("-v,--version", show_version, "Show version");
 
   if (argc >= 2 && strcmp(argv[1], "upgrade") == 0) {
@@ -2857,6 +2926,33 @@ int main(int argc, char *argv[]) {
              restored.name.c_str());
     } else {
       printf("OK untrashed %s\n", trash_untrash_id.c_str());
+    }
+    return 0;
+  } else if (sub_sys_probe->parsed()) {
+    auto rep = OssFileSystem::run_fuse_system_probe();
+    std::string out = sys_probe_json
+                          ? OssFileSystem::format_fuse_system_probe_json(rep)
+                          : OssFileSystem::format_fuse_system_probe_text(rep);
+    printf("%s", out.c_str());
+    return 0;
+  } else if (sub_erofs->parsed()) {
+    erofs_opts.build_image = !erofs_manifest_only && !erofs_opts.output_image.empty();
+    auto res = OssFileSystem::export_erofs_dataset(erofs_opts);
+    if (!res.ok) {
+      fprintf(stderr, "ERROR: erofs-export failed: %s\n", res.error.c_str());
+      return 1;
+    }
+    printf("manifest=%s\ndirs=%" PRIu64 " files=%" PRIu64 " symlinks=%" PRIu64
+           " total_bytes=%" PRIu64 "\nmkfs_erofs_available=%s image_built=%s\n",
+           res.manifest_path.c_str(), res.dir_count, res.file_count,
+           res.symlink_count, res.total_bytes,
+           res.mkfs_erofs_available ? "true" : "false",
+           res.image_built ? "true" : "false");
+    if (!res.mount_command.empty()) {
+      printf("mount_command=%s\n", res.mount_command.c_str());
+    }
+    if (!res.error.empty()) {
+      printf("note=%s\n", res.error.c_str());
     }
     return 0;
   } else {

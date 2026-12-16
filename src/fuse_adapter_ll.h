@@ -84,6 +84,9 @@ struct FuseLLOptions {
   bool notify_store = false;
   bool io_uring_sqpoll = false;
   bool ignore_open_flags = false;
+  // P2 forward kernel data-plane options:
+  FuseIoUringMode io_uring_kmbuf = FuseIoUringMode::kAuto;
+  FuseIoUringMode iomap = FuseIoUringMode::kAuto;
 };
 
 struct FuseNegotiatedCaps {
@@ -121,6 +124,8 @@ struct FuseNegotiatedCaps {
   bool notify_store = false;
   bool io_uring_sqpoll = false;
   bool ignore_open_flags = false;
+  bool io_uring_kmbuf = false;
+  bool iomap = false;
 };
 
 struct FuseLiveHandleInfo {

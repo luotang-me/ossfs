@@ -29,8 +29,12 @@
 #include <string>
 #include <vector>
 
+#include "common/erofs_export.h"
 #include "common/fuse.h"
 #include "common/fuse_bdi.h"
+#include "common/fuse_bpf_filter.h"
+#include "common/fuse_iomap.h"
+#include "common/fuse_sys_probe.h"
 #include "fs/fs.h"
 #include "fuse_adapter_ll.h"
 #include "options.h"
@@ -697,6 +701,182 @@ TEST(FuseEvolutionTest, P1_5_MaxWrite4MiBAndStreamingUploadMinSize) {
 
   std::error_code ec;
   fs::remove_all(tmp, ec);
+}
+
+// P2-1: FIEMAP extent mapper & FUSE_IOMAP capability probe.
+TEST(FuseEvolutionTest, P2_1_FuseIomapFiemapExtentsAndProbe) {
+  auto rep = probe_fuse_iomap_capability("/nonexistent_iomap_sysfs");
+  EXPECT_GT(rep.kernel_major, 0);
+  EXPECT_FALSE(rep.kernel_iomap_sysfs_enabled);
+
+  std::string tmp = make_temp_dir("p2_fiemap");
+  ASSERT_FALSE(tmp.empty());
+  std::string fpath = tmp + "/ext.bin";
+  int fd = ::open(fpath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+  ASSERT_GE(fd, 0);
+  std::string blk(64 * 1024, 'Z');
+  ASSERT_EQ(::pwrite(fd, blk.data(), blk.size(), 0),
+            static_cast<ssize_t>(blk.size()));
+  ASSERT_EQ(::pwrite(fd, blk.data(), blk.size(), 256 * 1024),
+            static_cast<ssize_t>(blk.size()));
+  ASSERT_EQ(::fsync(fd), 0);
+
+  std::vector<FuseIomapExtent> extents;
+  ASSERT_EQ(query_file_fiemap_extents(fd, 0, 0, &extents), 0);
+  ASSERT_FALSE(extents.empty());
+  uint64_t total_mapped = 0;
+  for (const auto &e : extents) {
+    EXPECT_GT(e.length, 0u);
+    total_mapped += e.length;
+  }
+  EXPECT_GE(total_mapped, 128ULL * 1024);
+
+  // Empty range past EOF returns 0 extents cleanly.
+  EXPECT_EQ(query_file_fiemap_extents(fd, 1024 * 1024, 4096, &extents), 0);
+  EXPECT_TRUE(extents.empty());
+
+  ::close(fd);
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
+// P2-2: FUSE_IO_URING kmbuf & bufpool capability negotiation.
+TEST(FuseEvolutionTest, P2_2_IoUringKmbufNegotiation) {
+  auto *ops = get_fuse_ll_oper();
+  struct PaddedConnInfo {
+    struct fuse_conn_info conn {};
+    uint8_t session_tail[4096] = {};
+  };
+
+  FuseLLOptions opts;
+  opts.mountpoint.clear();
+  opts.io_uring = FuseIoUringMode::kOn;
+  opts.io_uring_async_workers = 0;
+  opts.io_uring_bufpool = FuseIoUringMode::kOn;
+  opts.io_uring_kmbuf = FuseIoUringMode::kOn;
+  opts.passthrough = false;
+  set_fuse_ll_options(opts);
+
+  PaddedConnInfo padded;
+  padded.conn.proto_major = 7;
+  padded.conn.proto_minor = 44;
+#ifdef FUSE_CAP_PASSTHROUGH
+  padded.conn.capable_ext = 0xFFFFFFFFFFFFFFFFULL;
+#else
+  padded.conn.capable = 0xFFFFFFFFU;
+#endif
+  ops->init(nullptr, &padded.conn);
+  FuseNegotiatedCaps caps = get_fuse_negotiated_caps();
+#ifdef FUSE_CAP_IO_URING_BUFPOOL
+  EXPECT_TRUE(caps.io_uring_bufpool);
+  EXPECT_TRUE(caps.io_uring_kmbuf);
+#endif
+  ops->destroy(nullptr);
+
+  opts.io_uring_bufpool = FuseIoUringMode::kOff;
+  opts.io_uring_kmbuf = FuseIoUringMode::kOff;
+  set_fuse_ll_options(opts);
+  padded = PaddedConnInfo{};
+  padded.conn.proto_major = 7;
+  padded.conn.proto_minor = 44;
+#ifdef FUSE_CAP_PASSTHROUGH
+  padded.conn.capable_ext = 0xFFFFFFFFFFFFFFFFULL;
+#else
+  padded.conn.capable = 0xFFFFFFFFU;
+#endif
+  ops->init(nullptr, &padded.conn);
+  caps = get_fuse_negotiated_caps();
+  EXPECT_FALSE(caps.io_uring_bufpool);
+  EXPECT_FALSE(caps.io_uring_kmbuf);
+  ops->destroy(nullptr);
+}
+
+// P2-3: FUSE-BPF runtime probe & pluggable metadata short-circuit filter.
+TEST(FuseEvolutionTest, P2_3_FuseBpfProbeAndMetadataFilter) {
+  auto bpf = probe_fuse_bpf_support();
+  EXPECT_GT(bpf.kernel_major, 0);
+
+  clear_fuse_metadata_filters();
+  EXPECT_FALSE(has_fuse_metadata_filters());
+  EXPECT_EQ(run_fuse_lookup_filters(1, ".DS_Store", 0, 0).action,
+            FuseFilterAction::kPassThrough);
+
+  register_fuse_metadata_filter(std::make_shared<NameDenyMetadataFilter>(
+      std::vector<std::string>{".DS_Store", "Thumbs.db"},
+      std::vector<std::string>{"._"}, ENOENT));
+  EXPECT_TRUE(has_fuse_metadata_filters());
+
+  auto d1 = run_fuse_lookup_filters(1, ".DS_Store", 1000, 1000);
+  EXPECT_EQ(d1.action, FuseFilterAction::kDeny);
+  EXPECT_EQ(d1.err, ENOENT);
+
+  auto d2 = run_fuse_lookup_filters(1, "._metadata_fork", 1000, 1000);
+  EXPECT_EQ(d2.action, FuseFilterAction::kDeny);
+  EXPECT_EQ(d2.err, ENOENT);
+
+  auto d3 = run_fuse_lookup_filters(1, "dataset.parquet", 1000, 1000);
+  EXPECT_EQ(d3.action, FuseFilterAction::kPassThrough);
+
+  clear_fuse_metadata_filters();
+  EXPECT_FALSE(has_fuse_metadata_filters());
+}
+
+// P3-1: EROFS read-only dataset exporter (manifest + optional mkfs.erofs).
+TEST(FuseEvolutionTest, P3_1_ErofsDatasetExporter) {
+  std::string tmp = make_temp_dir("p3_erofs");
+  ASSERT_FALSE(tmp.empty());
+  std::string src = tmp + "/dataset";
+  fs::create_directories(src + "/sub");
+  {
+    std::ofstream(src + "/a.txt") << "hello-erofs";
+    std::ofstream(src + "/sub/b.bin") << std::string(4096, 'X');
+  }
+  ASSERT_EQ(::symlink("a.txt", (src + "/link_a").c_str()), 0);
+
+  ErofsExportOptions eopts;
+  eopts.source_dir = src;
+  eopts.output_image = tmp + "/out.erofs";
+  eopts.build_image = false;  // Deterministic manifest test regardless of PATH.
+  eopts.fscache_mode = true;
+  eopts.fsid = "test-ds-1";
+
+  auto res = export_erofs_dataset(eopts);
+  ASSERT_TRUE(res.ok) << res.error;
+  EXPECT_EQ(res.dir_count, 1u);
+  EXPECT_EQ(res.file_count, 2u);
+  EXPECT_EQ(res.symlink_count, 1u);
+  EXPECT_EQ(res.total_bytes, 11u + 4096u);
+  EXPECT_NE(res.mount_command.find("fsid=test-ds-1"), std::string::npos);
+
+  std::ifstream ifs(res.manifest_path);
+  ASSERT_TRUE(ifs.is_open());
+  std::string content((std::istreambuf_iterator<char>(ifs)),
+                      std::istreambuf_iterator<char>());
+  EXPECT_NE(content.find("\"/a.txt\""), std::string::npos);
+  EXPECT_NE(content.find("\"/sub/b.bin\""), std::string::npos);
+  EXPECT_NE(content.find("\"type\": \"symlink\""), std::string::npos);
+
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
+// P3-2: System capability probe & text/JSON formatting.
+TEST(FuseEvolutionTest, P3_2_FuseSystemProbeTextAndJson) {
+  auto rep = run_fuse_system_probe();
+  EXPECT_GT(rep.kernel_major, 0);
+  EXPECT_GE(rep.cpu_count, 1u);
+  EXPECT_GE(rep.numa_nodes, 1u);
+  EXPECT_FALSE(rep.recommended_mount_flags.empty());
+
+  std::string txt = format_fuse_system_probe_text(rep);
+  EXPECT_NE(txt.find("ossfs2 FUSE & Kernel Acceleration Stack Probe"),
+            std::string::npos);
+  EXPECT_NE(txt.find("FUSE_IO_URING"), std::string::npos);
+  EXPECT_NE(txt.find("VDUSE / virtio-fs"), std::string::npos);
+
+  std::string js = format_fuse_system_probe_json(rep);
+  EXPECT_NE(js.find("\"kernel_release\":"), std::string::npos);
+  EXPECT_NE(js.find("\"recommended_mount_flags\":"), std::string::npos);
 }
 
 }  // namespace
