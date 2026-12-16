@@ -1495,7 +1495,8 @@ int OssRandomWriter::open() {
 }
 
 bool OssRandomWriter::is_cloud_streaming_enabled() {
-  if (!fs_->is_cloud_drive_mode() || !fs_->bg_vcpu_env_.bg_obj_store_env) {
+  if (inode_->is_unlinked_tmpfile || !fs_->is_cloud_drive_mode() ||
+      !fs_->bg_vcpu_env_.bg_obj_store_env) {
     return false;
   }
   auto bg_ctx = fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
@@ -1880,7 +1881,12 @@ int OssRandomWriter::flush() {
   if (!inode_->is_dirty) return 0;
 
   if (inode_->is_stale) {
-    LOG_ERROR("aborting flush for unlinked file: nodeid `", inode_->nodeid);
+    if (inode_->is_unlinked_tmpfile) {
+      LOG_DEBUG("discarding unlinked O_TMPFILE on release: nodeid `",
+                inode_->nodeid);
+    } else {
+      LOG_ERROR("aborting flush for unlinked file: nodeid `", inode_->nodeid);
+    }
     abort_active_stream();
     if (inode_->rw_ctx) {
       inode_->rw_ctx->stream_buf.clear();

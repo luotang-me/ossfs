@@ -611,6 +611,10 @@ TEST(FuseEvolutionTest, P1_2_3_4_CachedRwPassthroughTmpfileAndLseek) {
     EXPECT_GE(next_data, hole_off);
     EXPECT_LE(next_data, 256 * 1024);
 
+    // Linux FUSE invokes flush() on close(2) before release(); verify fsync()
+    // and flush() on an unlinked O_TMPFILE stay local-only and never upload.
+    ASSERT_EQ(ossfs.fsync(tmp_ino, tmp_fh, /*datasync=*/true), 0);
+    ASSERT_EQ(ossfs.flush(tmp_ino, tmp_fh), 0);
     ASSERT_EQ(ossfs.release(tmp_ino, tmp_fh), 0);
     ASSERT_EQ(ossfs.forget(tmp_ino, 1), 0);
 

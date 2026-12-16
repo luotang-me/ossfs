@@ -2769,12 +2769,35 @@ ssize_t OssFs::write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,
 
 int OssFs::fsync(uint64_t nodeid, void *fh, bool datasync) {
   auto file_handle = static_cast<IFileHandleFuseLL *>(fh);
+  if (file_handle) {
+    Inode *inode = static_cast<Inode *>(file_handle->get_inode());
+    if (inode && inode->is_file()) {
+      auto *finode = static_cast<FileInode *>(inode);
+      if (finode->is_unlinked_tmpfile) {
+        std::shared_lock<std::shared_mutex> rl(finode->inode_lock);
+        if (finode->rw_ctx && finode->rw_ctx->staging_fd >= 0) {
+          int r = datasync ? ::fdatasync(finode->rw_ctx->staging_fd)
+                           : ::fsync(finode->rw_ctx->staging_fd);
+          return r < 0 ? -errno : 0;
+        }
+        return 0;
+      }
+    }
+  }
   int result = datasync ? file_handle->fdatasync() : file_handle->fsync();
   return result;
 }
 
 int OssFs::flush(uint64_t nodeid, void *fh) {
   auto file_handle = static_cast<IFileHandleFuseLL *>(fh);
+  if (file_handle) {
+    Inode *inode = static_cast<Inode *>(file_handle->get_inode());
+    if (inode && inode->is_file() &&
+        static_cast<FileInode *>(inode)->is_unlinked_tmpfile) {
+      // Unlinked O_TMPFILE has no remote path; keep local-only until release().
+      return 0;
+    }
+  }
   return file_handle->fsync();
 }
 
@@ -5159,7 +5182,20 @@ void OssFs::run_health_check() {
   LOG_INFO("Start health check");
 
   photon::Timer timer(interval, thread_func, true);
-  while (!is_stopping_) AUTO_USLEEP(100000);
+  uint32_t fast_inval_ticks = 0;
+  while (!is_stopping_) {
+    AUTO_USLEEP(100000);
+    // Drain SIGHUP / UDS admin invalidations promptly (~200 ms) even when
+    // change_poll_interval_sec == 0 and health_check timer runs every 30 s.
+    if (!is_stopping_ && is_cloud_drive_mode() && (++fast_inval_ticks & 1U) == 0) {
+      std::vector<std::string> pending_inval;
+      if (PERFORM_BACKGROUND_OBJ_REQUEST(this, drain_pending_invalidations,
+                                         &pending_inval) &&
+          !pending_inval.empty()) {
+        invalidate_cloud_drive_paths(pending_inval);
+      }
+    }
+  }
 }
 
 size_t OssFs::run_periodic_sync_dirty_inodes() {
@@ -5181,6 +5217,7 @@ size_t OssFs::run_periodic_sync_dirty_inodes() {
     std::unique_lock<std::shared_mutex> wl(finode->inode_lock,
                                            std::try_to_lock);
     if (!wl.owns_lock()) continue;
+    if (finode->is_unlinked_tmpfile) continue;
 
     if (!random_mode && finode->dirty_fh) {
       int r = finode->dirty_fh->fdatasync_lock_held();
@@ -5235,6 +5272,7 @@ int OssFs::flush_all_dirty_inodes() {
 
     FileInode *finode = static_cast<FileInode *>(ref.inode);
     std::unique_lock<std::shared_mutex> wl(finode->inode_lock);
+    if (finode->is_unlinked_tmpfile) continue;
     int r = 0;
     if (!random_mode && finode->dirty_fh) {
       r = finode->dirty_fh->fdatasync_lock_held();

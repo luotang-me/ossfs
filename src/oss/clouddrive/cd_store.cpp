@@ -492,6 +492,7 @@ void CloudDriveShared::record_pending_invalidation(const std::string &path) {
 
 bool CloudDriveShared::drain_pending_invalidations(
     std::vector<std::string> *paths) {
+  check_sighup_forget();
   std::lock_guard<std::mutex> lk(pending_inval_mu);
   if (!pending_inval_all && pending_inval_paths.empty()) return false;
   if (paths) {
