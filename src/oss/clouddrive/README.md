@@ -809,6 +809,21 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
     Baidu Netdisk SVIP (`fuse_uring_ratio=1.0`, `98–99%` `backing_id` LRU pool
     reuse, `100%` independent second-client SHA-256 write readback, and `0`
     extra traffic amplification from `read_ahead_kb=4096` vs `128 KiB`),
+  - **Baidu Netdisk two-stage non-speculative/async sibling `dlink -> 302` warm-up**
+    (`cd_api.h`, `cd_baidu.cpp`, `cd_crypt.cpp`, `cd_store.cpp`): split
+    `prefetch_download_urls(items, bool warmup_cdn_redirects = true)` so cold
+    single-file reads execute only the cheap 1-RPC batch `filemetas`
+    (`warmup_cdn_redirects=false`, preserving `filemetas_calls == 1` across
+    directory scans without stalling on 12× sibling `HEAD -> 302` redirects),
+    while multi-file directory traversals (2nd distinct file in the same
+    directory under Photon) asynchronously warm up to 12 sibling `dlink -> 302`
+    CDN locations in a detached background coroutine with zero foreground block —
+    verified with **36/36** Baidu/FuseEvolution/SmallFilePrefetch unit tests and
+    live Baidu SVIP Exp A/B/C verification (`http_redirects`: `12 -> 1` `-91.7%`,
+    `dlink_refreshes`: `31 -> 20` `-35.5%`, cold 64 KiB first-read TTFB
+    `4,403–14,648 ms -> 1,631–2,424 ms` `-54.6% ~ -83.4%` / `2.2×–6.0×` faster,
+    `conc_1` batch throughput `+40.5%`, `fg_open_p95` `0.60 ms -> 0.34 ms`,
+    `SHA-256` independent readback `100%`),
   alongside
   self-contained HTTP/3 + custom
   `libfuse3.so.4` (`3.19.0-rc0`) + `libossfs2_bypass.so` `DESTDIR`
