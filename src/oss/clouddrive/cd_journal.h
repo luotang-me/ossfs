@@ -262,6 +262,11 @@ class UploadJournal {
     size_t pending_count = 0;
     size_t uploading_count = 0;
     uint64_t pending_bytes = 0;
+    uint64_t staged_bytes = 0;
+    uint64_t uploading_bytes = 0;
+    uint64_t confirmed_count = 0;
+    uint64_t confirmed_bytes = 0;
+    uint64_t retry_count = 0;
     size_t conflict_count = 0;
     size_t failed_count = 0;
   };
@@ -323,6 +328,9 @@ class UploadJournal {
   std::unordered_map<std::string, std::string> path_to_id_;
   std::unordered_set<std::string> in_flight_;
   std::unordered_set<std::string> in_flight_paths_;
+  std::atomic<uint64_t> confirmed_count_{0};
+  std::atomic<uint64_t> confirmed_bytes_{0};
+  std::atomic<uint64_t> retry_count_{0};
   std::unordered_map<std::string, CancelTokenPtr> cancel_tokens_;
 };
 

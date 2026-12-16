@@ -1577,5 +1577,191 @@ TEST(FuseEvolutionTest, Ch20_Batch1_ForegroundPriorityAndScopedBackgroundIo) {
   ASSERT_TRUE(lim.acquire("api.example", nullptr, &hmeta5, false, true));
 }
 
+TEST(FuseEvolutionTest, Ch20_Batch2_WarmupCancelAndStageObservability) {
+  std::string tmp = make_temp_dir("b2_warmup");
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = time(nullptr) + 3600;
+  cfg.root_folder_id = "root";
+  cfg.read_cache = true;
+  cfg.read_cache_dir = tmp + "/rc";
+  cfg.read_cache_max_bytes = 32ULL * 1024 * 1024;
+  cfg.read_cache_block_size = 64ULL * 1024;
+  cfg.fast_list = false;
+  cfg.change_poll_interval_sec = 0;
+  cfg.persist_meta_cache = false;
+  cfg.async_writeback = false;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp);
+  shared->id_cache->put("/", {"root", "", "", true, 0, {}, "1"});
+  shared->id_cache->put("/docs", {"dir-docs", "docs", "root", true, 0, {}, "1"});
+  std::vector<clouddrive::DriveItem> docs_children;
+  for (int i = 0; i < 3; ++i) {
+    clouddrive::DriveItem it;
+    it.id = "doc-" + std::to_string(i);
+    it.parent_id = "dir-docs";
+    it.name = "f" + std::to_string(i) + ".bin";
+    it.is_dir = false;
+    it.size = 65536;
+    it.version = "v1";
+    docs_children.push_back(it);
+  }
+  shared->id_cache->sync_dir_children("/docs", docs_children);
+
+  std::atomic<int> bg_seen{0};
+  class WarmupMockApi : public FuseEvoMockApi {
+   public:
+    WarmupMockApi(std::atomic<int> *bg,
+                  std::vector<clouddrive::DriveItem> children)
+        : bg_(bg), children_(std::move(children)) {}
+    int list_children(const std::string &parent_id,
+                      std::vector<clouddrive::DriveItem> *out,
+                      std::string *page_token, int /*page_size*/) override {
+      if (page_token) page_token->clear();
+      if (parent_id == "dir-docs") *out = children_;
+      return 0;
+    }
+    ssize_t download(const clouddrive::DriveItem & /*item*/, uint64_t /*off*/,
+                     uint64_t len, clouddrive::ResponseSink *sink) override {
+      if (is_current_background_io()) {
+        bg_->fetch_add(1, std::memory_order_relaxed);
+      }
+      std::string data(static_cast<size_t>(len), 'W');
+      return sink->write(data.data(), data.size());
+    }
+    std::atomic<int> *bg_;
+    std::vector<clouddrive::DriveItem> children_;
+  };
+
+  ObjStoreOptions sopts;
+  sopts.cloud_drive_shared = shared;
+  clouddrive::CloudDriveStore store(
+      shared, std::make_unique<WarmupMockApi>(&bg_seen, docs_children), sopts);
+
+  // 1) Warm up /docs -> all 3 files cached under ScopedBackgroundIo.
+  uint64_t total = 0, done = 0, skipped = 0, failed = 0, bytes = 0;
+  auto tok = std::make_shared<clouddrive::CancelToken>();
+  ASSERT_EQ(store.warmup_path("/docs", 1024 * 1024, tok, &total, &done,
+                              &skipped, &failed, &bytes),
+            0);
+  EXPECT_EQ(total, 3u);
+  EXPECT_EQ(done, 3u);
+  EXPECT_EQ(skipped, 0u);
+  EXPECT_EQ(failed, 0u);
+  EXPECT_EQ(bytes, 3ULL * 65536);
+  EXPECT_EQ(bg_seen.load(), 3);
+
+  // 2) Second warmup skips all 3 already-cached files.
+  ASSERT_EQ(store.warmup_path("/docs", 1024 * 1024, tok, &total, &done,
+                              &skipped, &failed, &bytes),
+            0);
+  EXPECT_EQ(done, 0u);
+  EXPECT_EQ(skipped, 3u);
+  EXPECT_EQ(bytes, 0u);
+
+  // 3) Pre-cancelled token immediately returns -ECANCELED.
+  tok->cancel();
+  EXPECT_EQ(store.warmup_path("/docs", 1024 * 1024, tok, &total, &done,
+                              &skipped, &failed, &bytes),
+            -ECANCELED);
+
+  // 4) Per-stage timing, error reason buckets & warmup status in cd-status.
+  shared->pacer->record_dlink_meta_us(250000);
+  shared->pacer->record_dlink_redirect_us(120000);
+  shared->pacer->record_http_transfer_us(480000);
+  shared->pacer->record_range_size_drift();
+  shared->pacer->record_err_rate_limit_403();
+  shared->pacer->record_err_download_quota_403();
+  shared->pacer->record_err_auth_perm_403();
+  shared->pacer->record_err_native_export();
+  shared->pacer->record_err_http_429();
+  shared->pacer->record_err_http_5xx();
+
+  std::string status = shared->handle_admin_command("cd-status");
+  EXPECT_NE(status.find("\"dlink_meta_ms\":250"), std::string::npos);
+  EXPECT_NE(status.find("\"dlink_redirect_ms\":120"), std::string::npos);
+  EXPECT_NE(status.find("\"http_transfer_ms\":480"), std::string::npos);
+  EXPECT_NE(status.find("\"range_size_drifts\":1"), std::string::npos);
+  EXPECT_NE(status.find("\"err_rate_limit_403\":1"), std::string::npos);
+  EXPECT_NE(status.find("\"err_download_quota_403\":1"), std::string::npos);
+  EXPECT_NE(status.find("\"err_auth_perm_403\":1"), std::string::npos);
+  EXPECT_NE(status.find("\"err_native_export\":1"), std::string::npos);
+  EXPECT_NE(status.find("\"err_http_429\":1"), std::string::npos);
+  EXPECT_NE(status.find("\"err_http_5xx\":1"), std::string::npos);
+
+  std::string wstat = shared->handle_admin_command("cd-warmup status");
+  EXPECT_NE(wstat.find("\"running\":false"), std::string::npos);
+
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
+TEST(FuseEvolutionTest, Ch20_Batch2_NotifyStoreReuseAndBackoff) {
+  std::string tmp = make_temp_dir("b2_nstore");
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = time(nullptr) + 3600;
+  cfg.root_folder_id = "root";
+  cfg.fast_list = false;
+  cfg.change_poll_interval_sec = 0;
+  cfg.persist_meta_cache = false;
+  cfg.async_writeback = false;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp);
+  ObjStoreOptions sopts;
+  sopts.cloud_drive_shared = shared;
+  auto *cd_store = new clouddrive::CloudDriveStore(
+      shared, std::make_unique<FuseEvoMockApi>(), sopts);
+  auto *executor =
+      new photon::Executor(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+  BackgroundVCpuEnv bg_env;
+  bg_env.bg_obj_store_env = new BGVCpuObjStoreEnv();
+  bg_env.bg_obj_store_env->add_obj_store_env(executor, cd_store);
+
+  OssFsOptions fs_opts;
+  fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+  fs_opts.fuse_notify_store = true;
+  fs_opts.temp_dir = tmp + "/stg";
+  fs::create_directories(fs_opts.temp_dir);
+  fs_opts.temp_dir_free_bytes = 0;
+  fs_opts.enable_admin_server = false;
+
+  {
+    OssFs ossfs(fs_opts, bg_env);
+    ASSERT_EQ(ossfs.init(), 0);
+    EXPECT_FALSE(ossfs.should_skip_notify_store_for_backoff());
+
+    // Normal read resets unused streak and increments reused_ops.
+    ossfs.record_notify_store_release(/*had_read=*/true, /*dur_us=*/500);
+    EXPECT_EQ(ossfs.get_notify_store_stats().reused_ops, 1u);
+    EXPECT_FALSE(ossfs.should_skip_notify_store_for_backoff());
+
+    // 4 consecutive fast (<10 ms) open-without-read closes trigger 30s backoff!
+    for (int i = 0; i < 4; ++i) {
+      ossfs.record_notify_store_release(/*had_read=*/false, /*dur_us=*/2000);
+    }
+    EXPECT_TRUE(ossfs.should_skip_notify_store_for_backoff());
+    auto st = ossfs.get_notify_store_stats();
+    EXPECT_EQ(st.unused_fast_closes, 4u);
+    EXPECT_EQ(st.skipped_backoff, 1u);
+  }
+
+  delete bg_env.bg_obj_store_env;
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 }  // namespace OssFileSystem

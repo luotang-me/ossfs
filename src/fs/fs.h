@@ -380,6 +380,18 @@ class OssFs : public IFileSystemFuseLL {
   // Must be invoked from a background thread (never synchronously inside read).
   int notify_kernel_store(uint64_t nodeid, off_t offset, const void *data,
                           size_t len);
+
+  struct NotifyStoreStats {
+    uint64_t injected_ops = 0;
+    uint64_t injected_bytes = 0;
+    uint64_t reused_ops = 0;
+    uint64_t unused_fast_closes = 0;
+    uint64_t skipped_backoff = 0;
+    uint64_t failed_ops = 0;
+  };
+  NotifyStoreStats get_notify_store_stats() const;
+  bool should_skip_notify_store_for_backoff();
+  void record_notify_store_release(bool had_read, uint64_t open_duration_us);
   size_t stashed_stateless_dir_handle_count() {
     std::lock_guard<std::mutex> lk(stateless_dh_mu_);
     return stateless_dh_lru_.size();
@@ -831,6 +843,16 @@ class OssFs : public IFileSystemFuseLL {
 
   // Used for the random-write mode disk space check.
   std::atomic<uint64_t> staging_reserved_bytes_ = ATOMIC_VAR_INIT(0);
+
+  // P1-3 FUSE_NOTIFY_STORE reuse telemetry & auto-backoff against open-only scans.
+  std::atomic<uint64_t> notify_store_injected_ops_{0};
+  std::atomic<uint64_t> notify_store_injected_bytes_{0};
+  std::atomic<uint64_t> notify_store_reused_ops_{0};
+  std::atomic<uint64_t> notify_store_unused_fast_closes_{0};
+  std::atomic<uint64_t> notify_store_skipped_backoff_{0};
+  std::atomic<uint64_t> notify_store_failed_ops_{0};
+  std::atomic<uint32_t> notify_store_unused_streak_{0};
+  std::atomic<uint64_t> notify_store_backoff_until_us_{0};
 
   // fstatvfs throttle interval; non-const so unit tests can override it.
   uint64_t staging_avail_refresh_ns_ = 100 * 1000 * 1000;  // 100ms

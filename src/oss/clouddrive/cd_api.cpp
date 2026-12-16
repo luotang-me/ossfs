@@ -1321,6 +1321,13 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
     }
 
     const bool rate_limited = is_rate_limited(resp);
+    if (pacer_) {
+      if (resp.status == 429 || (rate_limited && resp.status != 403)) {
+        pacer_->record_err_http_429();
+      } else if (resp.status >= 500) {
+        pacer_->record_err_http_5xx();
+      }
+    }
     if (rate_limited) {
       DECLARE_METRIC_VALUE(cd_api_rate_limit, Metric::kOssMetrics, 0, 0, 1);
     }

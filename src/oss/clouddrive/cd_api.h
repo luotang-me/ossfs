@@ -167,6 +167,33 @@ class TpsPacer {
   void record_range_size_drift() {
     range_size_drifts_.fetch_add(1, std::memory_order_relaxed);
   }
+  void record_dlink_meta_us(uint64_t us) {
+    if (us > 0) dlink_meta_us_.fetch_add(us, std::memory_order_relaxed);
+  }
+  void record_dlink_redirect_us(uint64_t us) {
+    if (us > 0) dlink_redirect_us_.fetch_add(us, std::memory_order_relaxed);
+  }
+  void record_http_transfer_us(uint64_t us) {
+    if (us > 0) http_transfer_us_.fetch_add(us, std::memory_order_relaxed);
+  }
+  void record_err_rate_limit_403() {
+    err_rate_limit_403_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void record_err_download_quota_403() {
+    err_download_quota_403_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void record_err_auth_perm_403() {
+    err_auth_perm_403_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void record_err_native_export() {
+    err_native_export_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void record_err_http_429() {
+    err_http_429_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void record_err_http_5xx() {
+    err_http_5xx_.fetch_add(1, std::memory_order_relaxed);
+  }
 
   uint64_t http_download_requests() const {
     return http_download_requests_.load(std::memory_order_relaxed);
@@ -189,6 +216,33 @@ class TpsPacer {
   uint64_t range_size_drifts() const {
     return range_size_drifts_.load(std::memory_order_relaxed);
   }
+  uint64_t dlink_meta_us() const {
+    return dlink_meta_us_.load(std::memory_order_relaxed);
+  }
+  uint64_t dlink_redirect_us() const {
+    return dlink_redirect_us_.load(std::memory_order_relaxed);
+  }
+  uint64_t http_transfer_us() const {
+    return http_transfer_us_.load(std::memory_order_relaxed);
+  }
+  uint64_t err_rate_limit_403() const {
+    return err_rate_limit_403_.load(std::memory_order_relaxed);
+  }
+  uint64_t err_download_quota_403() const {
+    return err_download_quota_403_.load(std::memory_order_relaxed);
+  }
+  uint64_t err_auth_perm_403() const {
+    return err_auth_perm_403_.load(std::memory_order_relaxed);
+  }
+  uint64_t err_native_export() const {
+    return err_native_export_.load(std::memory_order_relaxed);
+  }
+  uint64_t err_http_429() const {
+    return err_http_429_.load(std::memory_order_relaxed);
+  }
+  uint64_t err_http_5xx() const {
+    return err_http_5xx_.load(std::memory_order_relaxed);
+  }
 
  private:
   const uint64_t rate_per_sec_;
@@ -208,6 +262,15 @@ class TpsPacer {
   std::atomic<uint64_t> rate_limit_wait_us_{0};
   std::atomic<uint64_t> rate_limit_retries_{0};
   std::atomic<uint64_t> range_size_drifts_{0};
+  std::atomic<uint64_t> dlink_meta_us_{0};
+  std::atomic<uint64_t> dlink_redirect_us_{0};
+  std::atomic<uint64_t> http_transfer_us_{0};
+  std::atomic<uint64_t> err_rate_limit_403_{0};
+  std::atomic<uint64_t> err_download_quota_403_{0};
+  std::atomic<uint64_t> err_auth_perm_403_{0};
+  std::atomic<uint64_t> err_native_export_{0};
+  std::atomic<uint64_t> err_http_429_{0};
+  std::atomic<uint64_t> err_http_5xx_{0};
 };
 
 // Process-wide global + per-host in-flight HTTP concurrency limiter.

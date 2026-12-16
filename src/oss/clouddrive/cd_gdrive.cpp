@@ -1238,26 +1238,41 @@ int GoogleDriveApi::error_from_response(const HttpRequest &req,
   std::string message = json_str(err["message"]).substr(0, 300);
   int r = http_status_to_errno(resp.status);
   if (resp.status == 403) {
-    if (resp.body.find("exportSizeLimitExceeded") != std::string::npos) {
-      r = -EFBIG;
+    if (resp.body.find("exportSizeLimitExceeded") != std::string::npos ||
+        resp.body.find("fileNotDownloadable") != std::string::npos) {
+      if (pacer_) pacer_->record_err_native_export();
+      if (resp.body.find("exportSizeLimitExceeded") != std::string::npos) {
+        r = -EFBIG;
+      }
     } else if (resp.body.find("teamDriveFileLimitExceeded") !=
                std::string::npos) {
+      if (pacer_) pacer_->record_err_rate_limit_403();
       r = -ENOSPC;
     } else if (resp.body.find("sharingRateLimitExceeded") !=
                std::string::npos) {
+      if (pacer_) pacer_->record_err_rate_limit_403();
       r = -EDQUOT;
-    } else if (cfg_.stop_on_download_limit && req.method == HttpMethod::kGet &&
-               resp.body.find("downloadQuotaExceeded") != std::string::npos) {
-      r = -EDQUOT;
+    } else if (resp.body.find("downloadQuotaExceeded") != std::string::npos) {
+      if (pacer_) pacer_->record_err_download_quota_403();
+      if (cfg_.stop_on_download_limit && req.method == HttpMethod::kGet) {
+        r = -EDQUOT;
+      }
     } else if (resp.body.find("storageQuotaExceeded") != std::string::npos ||
                should_abort_retry(req, resp)) {
+      if (pacer_) pacer_->record_err_rate_limit_403();
       r = -ENOSPC;
+    } else if (is_rate_limited(resp)) {
+      if (pacer_) pacer_->record_err_rate_limit_403();
     } else if (resp.body.find("cannotDownloadAbusiveFile") !=
                std::string::npos) {
+      if (pacer_) pacer_->record_err_auth_perm_403();
       LOG_WARN("gdrive file flagged as abusive; set acknowledge_abuse=true to allow download");
     } else if (resp.body.find("cannotDownloadFile") != std::string::npos ||
                resp.body.find("domainPolicy") != std::string::npos) {
+      if (pacer_) pacer_->record_err_auth_perm_403();
       LOG_WARN("gdrive download blocked by owner or domain policy: `", message);
+    } else {
+      if (pacer_) pacer_->record_err_auth_perm_403();
     }
   }
   if (r == -ENOENT) {
@@ -2298,10 +2313,16 @@ ssize_t GoogleDriveApi::download(const DriveItem &item, uint64_t offset,
   attach_resource_keys(req, {item.id, item.effective_id()});
   req.sink = sink;
   HttpResponse resp;
+  auto t0 = std::chrono::steady_clock::now();
   int r = execute(req, resp);
+  auto dt_us = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - t0)
+          .count());
   if (r < 0) return r;
   if (resp.status == 416) return 0;  // offset at or beyond EOF
   if (!resp.ok()) return error_from_response(req, resp);
+  if (pacer_) pacer_->record_http_transfer_us(dt_us);
   uint64_t drift_total = 0;
   std::string bad_reason;
   int vr = validate_range_response(resp, offset, size, item.size, &drift_total,

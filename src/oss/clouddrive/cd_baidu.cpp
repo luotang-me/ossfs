@@ -1498,7 +1498,9 @@ int BaiduDriveApi::prefetch_download_urls(const std::vector<DriveItem> &items,
               url_encode(fsids) + "&dlink=1";
     req.add_header("User-Agent", kBaiduUserAgent);
     JsonNode doc;
+    uint64_t fm_t0 = steady_now_us();
     int r = call_json(req, &doc);
+    if (pacer_) pacer_->record_dlink_meta_us(steady_now_us() - fm_t0);
     if (r < 0) return r;
 
     auto list = doc["list"];
@@ -1572,7 +1574,9 @@ int BaiduDriveApi::prefetch_download_urls(const std::vector<DriveItem> &items,
             req.is_background = true;
             req.add_header("User-Agent", kBaiduUserAgent);
             HttpResponse resp;
+            uint64_t wt0 = steady_now_us();
             int er = execute(req, resp);
+            if (pacer_) pacer_->record_dlink_redirect_us(steady_now_us() - wt0);
             if (er == 0 &&
                 (resp.status == 400 || resp.status == 405 ||
                  resp.status == 501)) {
@@ -1757,7 +1761,9 @@ int BaiduDriveApi::resolve_dlink(const DriveItem &item,
             std::to_string(fs_id) + "%5D&dlink=1";
   req.add_header("User-Agent", kBaiduUserAgent);
   JsonNode doc;
+  uint64_t fm_t0 = steady_now_us();
   int r = call_json(req, &doc);
+  if (pacer_) pacer_->record_dlink_meta_us(steady_now_us() - fm_t0);
   if (r < 0) return r;
 
   auto list = doc["list"];
@@ -1798,6 +1804,7 @@ ssize_t BaiduDriveApi::ranged_get(const DriveItem &item, std::string url,
     *status = resp.status;
     if (resp.status == 301 || resp.status == 302 || resp.status == 303 ||
         resp.status == 307 || resp.status == 308) {
+      if (pacer_) pacer_->record_dlink_redirect_us(dt);
       std::string loc(resp.header("Location"));
       if (loc.empty() || hop == kMaxDownloadRedirects) return -EPROTO;
       dlink_cache_->put(cache_key, item.version, loc, baidu_cdn_ttl_us(loc));
@@ -1809,6 +1816,7 @@ ssize_t BaiduDriveApi::ranged_get(const DriveItem &item, std::string url,
       record_cdn_health(url, 0, dt, false);
       return error_from_response(req, resp);
     }
+    if (pacer_) pacer_->record_http_transfer_us(dt);
     if (eff_ua != kBaiduUserAgent) {
       std::string ct_lower = to_lower_ascii(resp.header("Content-Type"));
       if (ct_lower.find("mpegurl") != std::string::npos ||
@@ -1857,10 +1865,13 @@ int BaiduDriveApi::resolve_download_url(const DriveItem &item,
                               std::to_string(offset + size - 1));
   req.sink = sink;
   HttpResponse resp;
+  uint64_t rt0 = steady_now_us();
   int r = execute(req, resp);
+  uint64_t rdt = steady_now_us() - rt0;
   if (r < 0) return r;
   if (resp.status == 301 || resp.status == 302 || resp.status == 303 ||
       resp.status == 307 || resp.status == 308) {
+    if (pacer_) pacer_->record_dlink_redirect_us(rdt);
     *cdn_url = std::string(resp.header("Location"));
     if (cdn_url->empty()) return -EPROTO;
     dlink_cache_->put(item.id, item.version, *cdn_url,

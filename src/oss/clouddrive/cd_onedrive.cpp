@@ -1308,11 +1308,14 @@ ssize_t OneDriveApi::ranged_get(const DriveItem &item, std::string url,
     }
     req.sink = sink;
     HttpResponse resp;
+    uint64_t t0 = od_steady_now_us();
     int r = execute(req, resp);
+    uint64_t dt = od_steady_now_us() - t0;
     if (r < 0) return r;
     *status = resp.status;
     if (resp.status == 301 || resp.status == 302 || resp.status == 303 ||
         resp.status == 307 || resp.status == 308) {
+      if (pacer_) pacer_->record_dlink_redirect_us(dt);
       std::string loc(resp.header("Location"));
       if (loc.empty() || hop == kMaxDownloadRedirects) return -EPROTO;
       // Cache the final storage redirect target (e.g. *.sharepoint.com) so
@@ -1323,6 +1326,7 @@ ssize_t OneDriveApi::ranged_get(const DriveItem &item, std::string url,
     }
     if (resp.status == 416) return 0;
     if (!resp.ok()) return error_from_response(req, resp);
+    if (pacer_) pacer_->record_http_transfer_us(dt);
     uint64_t drift_total = 0;
     std::string bad_reason;
     int vr = validate_range_response(resp, offset, size, item.size,
@@ -1414,10 +1418,13 @@ int OneDriveApi::resolve_download_url(const DriveItem &item, uint64_t offset,
   }
   req.sink = sink;
   HttpResponse resp;
+  uint64_t t0 = od_steady_now_us();
   int r = execute(req, resp);
+  uint64_t dt = od_steady_now_us() - t0;
   if (r < 0) return r;
   if (resp.status == 301 || resp.status == 302 || resp.status == 303 ||
       resp.status == 307) {
+    if (pacer_) pacer_->record_dlink_redirect_us(dt);
     *url = std::string(resp.header("Location"));
     if (url->empty()) return -EPROTO;
     download_urls_->put(item.id, item.version, *url);

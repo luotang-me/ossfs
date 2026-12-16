@@ -447,7 +447,25 @@ CloudDriveShared::~CloudDriveShared() {
     admin_server->stop();
     admin_server.reset();
   }
+  stop_warmup_worker();
   stop_async_workers(0);
+}
+
+void CloudDriveShared::stop_warmup_worker() {
+  std::thread to_join;
+  {
+    std::lock_guard<std::mutex> lk(warmup.mu);
+    if (warmup.cancel) {
+      warmup.cancel->cancel();
+      warmup.cancelled = true;
+    }
+    if (warmup.worker.joinable()) {
+      to_join = std::move(warmup.worker);
+    }
+  }
+  if (to_join.joinable()) {
+    to_join.join();
+  }
 }
 
 void CloudDriveShared::record_op_timing(const char *op, std::string_view path,
@@ -898,7 +916,8 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
            "[out_file], cd-transfer-share <share_id> <from_uk> <randsk|-> "
            "<fs_ids_csv> <dst_dir>, cd-streaming-url <path> [transcode_type], "
            "cd-category-list <1-7|video|audio|image|doc|app|other|bt> [limit], "
-           "cd-shared-drives, cd-empty-trash, cd-untrash <item_id>\n";
+           "cd-shared-drives, cd-empty-trash, cd-untrash <item_id>, "
+           "cd-warmup <path|status|cancel> [max_mb]\n";
   }
 
   if (cmd == "cd-status") {
@@ -927,6 +946,15 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
           "\"journal_uploading\":" + std::to_string(st.uploading_count) + ",";
       out += "\"journal_pending_bytes\":" + std::to_string(st.pending_bytes) +
              ",";
+      out += "\"journal_staged_bytes\":" + std::to_string(st.staged_bytes) +
+             ",";
+      out += "\"journal_uploading_bytes\":" +
+             std::to_string(st.uploading_bytes) + ",";
+      out += "\"journal_confirmed_uploads\":" +
+             std::to_string(st.confirmed_count) + ",";
+      out += "\"journal_confirmed_bytes\":" +
+             std::to_string(st.confirmed_bytes) + ",";
+      out += "\"journal_retries\":" + std::to_string(st.retry_count) + ",";
       out += "\"journal_conflicts\":" + std::to_string(st.conflict_count) + ",";
       out += "\"journal_failed\":" + std::to_string(st.failed_count) + ",";
     }
@@ -985,6 +1013,35 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     out += "\"read_amplification\":" + std::string(amp_buf) + ",";
     out += "\"rate_limit_wait_ms\":" + std::to_string(rl_wait_ms) + ",";
     out += "\"rate_limit_retries\":" + std::to_string(rl_retries) + ",";
+    out += "\"range_size_drifts\":" +
+           std::to_string(pacer ? pacer->range_size_drifts() : 0) + ",";
+    out += "\"dlink_meta_ms\":" +
+           std::to_string(pacer ? (pacer->dlink_meta_us() / 1000ULL) : 0) + ",";
+    out += "\"dlink_redirect_ms\":" +
+           std::to_string(pacer ? (pacer->dlink_redirect_us() / 1000ULL) : 0) +
+           ",";
+    out += "\"http_transfer_ms\":" +
+           std::to_string(pacer ? (pacer->http_transfer_us() / 1000ULL) : 0) +
+           ",";
+    out += "\"err_rate_limit_403\":" +
+           std::to_string(pacer ? pacer->err_rate_limit_403() : 0) + ",";
+    out += "\"err_download_quota_403\":" +
+           std::to_string(pacer ? pacer->err_download_quota_403() : 0) + ",";
+    out += "\"err_auth_perm_403\":" +
+           std::to_string(pacer ? pacer->err_auth_perm_403() : 0) + ",";
+    out += "\"err_native_export\":" +
+           std::to_string(pacer ? pacer->err_native_export() : 0) + ",";
+    out += "\"err_http_429\":" +
+           std::to_string(pacer ? pacer->err_http_429() : 0) + ",";
+    out += "\"err_http_5xx\":" +
+           std::to_string(pacer ? pacer->err_http_5xx() : 0) + ",";
+    {
+      std::lock_guard<std::mutex> wlk(warmup.mu);
+      out += "\"warmup_running\":" +
+             std::string(warmup.running ? "true" : "false") + ",";
+      out += "\"warmup_bytes_warmed\":" +
+             std::to_string(warmup.bytes_warmed) + ",";
+    }
     out += "\"dlink_hits\":" +
            std::to_string(download_urls ? download_urls->hits() : 0) + ",";
     out += "\"dlink_misses\":" +
@@ -1045,6 +1102,18 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
              std::to_string(ft.pt_peak_active_backing_ids);
       out += ",\"fuse_pt_peak_handles\":" +
              std::to_string(ft.pt_peak_active_handles);
+      out += ",\"fuse_notify_store_injected_ops\":" +
+             std::to_string(ft.notify_store_injected_ops);
+      out += ",\"fuse_notify_store_injected_bytes\":" +
+             std::to_string(ft.notify_store_injected_bytes);
+      out += ",\"fuse_notify_store_reused_ops\":" +
+             std::to_string(ft.notify_store_reused_ops);
+      out += ",\"fuse_notify_store_unused_fast_closes\":" +
+             std::to_string(ft.notify_store_unused_fast_closes);
+      out += ",\"fuse_notify_store_skipped_backoff\":" +
+             std::to_string(ft.notify_store_skipped_backoff);
+      out += ",\"fuse_notify_store_failed_ops\":" +
+             std::to_string(ft.notify_store_failed_ops);
     }
     out += "}\n";
     return out;
@@ -1149,7 +1218,15 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     auto st = journal->stats();
     std::string out = "{\"enabled\":true,\"pending\":" +
                       std::to_string(st.pending_count) + ",\"uploading\":" +
-                      std::to_string(st.uploading_count) + ",\"conflicts\":" +
+                      std::to_string(st.uploading_count) +
+                      ",\"staged_bytes\":" + std::to_string(st.staged_bytes) +
+                      ",\"uploading_bytes\":" +
+                      std::to_string(st.uploading_bytes) +
+                      ",\"confirmed_uploads\":" +
+                      std::to_string(st.confirmed_count) +
+                      ",\"confirmed_bytes\":" +
+                      std::to_string(st.confirmed_bytes) + ",\"retries\":" +
+                      std::to_string(st.retry_count) + ",\"conflicts\":" +
                       std::to_string(st.conflict_count) + ",\"failed\":" +
                       std::to_string(st.failed_count) + ",\"entries\":[";
     for (size_t i = 0; i < entries.size(); i++) {
@@ -1192,6 +1269,121 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     if (!read_cache) return "OK read_cache disabled\n";
     read_cache->clear();
     return "OK read cache purged\n";
+  }
+
+  if (cmd == "cd-warmup") {
+    if (toks.size() < 2) {
+      return "ERROR usage: cd-warmup <path|status|cancel> [max_mb]\n";
+    }
+    const std::string sub = unquote_arg(toks[1]);
+    if (sub == "status") {
+      std::lock_guard<std::mutex> wlk(warmup.mu);
+      std::string out = "{";
+      out += "\"running\":" + std::string(warmup.running ? "true" : "false") +
+             ",";
+      out += "\"cancelled\":" +
+             std::string(warmup.cancelled ? "true" : "false") + ",";
+      out += "\"target_path\":\"" + json_escape(warmup.target_path) + "\",";
+      out += "\"max_bytes\":" + std::to_string(warmup.max_bytes) + ",";
+      out += "\"files_total\":" + std::to_string(warmup.files_total) + ",";
+      out += "\"files_done\":" + std::to_string(warmup.files_done) + ",";
+      out += "\"files_skipped\":" + std::to_string(warmup.files_skipped) + ",";
+      out += "\"files_failed\":" + std::to_string(warmup.files_failed) + ",";
+      out += "\"bytes_warmed\":" + std::to_string(warmup.bytes_warmed) + ",";
+      out += "\"started_at_sec\":" + std::to_string(warmup.started_at_sec) +
+             ",";
+      out += "\"finished_at_sec\":" + std::to_string(warmup.finished_at_sec) +
+             ",";
+      out += "\"last_error\":\"" + json_escape(warmup.last_error) + "\"";
+      out += "}\n";
+      return out;
+    }
+    if (sub == "cancel") {
+      std::lock_guard<std::mutex> wlk(warmup.mu);
+      if (!warmup.running || !warmup.cancel) {
+        return "OK no active warmup job\n";
+      }
+      warmup.cancelled = true;
+      warmup.cancel->cancel();
+      return "OK warmup cancel requested\n";
+    }
+    if (!read_cache) {
+      return "ERROR read_cache is disabled\n";
+    }
+    ObjStoreOptions worker_opts;
+    bool have_opts = false;
+    {
+      std::lock_guard<std::mutex> alk(async_mu);
+      if (has_async_worker_opts) {
+        worker_opts = async_worker_opts;
+        have_opts = true;
+      }
+    }
+    if (!have_opts) {
+      return "ERROR background store factory unavailable\n";
+    }
+    uint64_t default_cap =
+        std::min<uint64_t>(512ULL * 1024 * 1024,
+                           read_cache->max_bytes() > 0
+                               ? std::max<uint64_t>(4ULL * 1024 * 1024,
+                                                    read_cache->max_bytes() / 2)
+                               : 512ULL * 1024 * 1024);
+    uint64_t max_bytes = default_cap;
+    if (toks.size() >= 3) {
+      errno = 0;
+      char *ep = nullptr;
+      unsigned long long mb = std::strtoull(toks[2].c_str(), &ep, 10);
+      if (errno == 0 && ep && *ep == '\0' && mb > 0) {
+        max_bytes = mb * 1024ULL * 1024ULL;
+      }
+    }
+    std::thread prev_worker;
+    CancelTokenPtr token = std::make_shared<CancelToken>();
+    {
+      std::lock_guard<std::mutex> wlk(warmup.mu);
+      if (warmup.running) {
+        return "ERROR warmup already running for " + warmup.target_path + "\n";
+      }
+      if (warmup.worker.joinable()) {
+        prev_worker = std::move(warmup.worker);
+      }
+      warmup.running = true;
+      warmup.cancelled = false;
+      warmup.target_path = normalize_path(sub);
+      warmup.max_bytes = max_bytes;
+      warmup.files_total = 0;
+      warmup.files_done = 0;
+      warmup.files_skipped = 0;
+      warmup.files_failed = 0;
+      warmup.bytes_warmed = 0;
+      warmup.started_at_sec = static_cast<uint64_t>(time(nullptr));
+      warmup.finished_at_sec = 0;
+      warmup.last_error.clear();
+      warmup.cancel = token;
+    }
+    if (prev_worker.joinable()) prev_worker.join();
+    std::string target = normalize_path(sub);
+    std::thread th([this, worker_opts, target, max_bytes, token]() {
+      INIT_PHOTON();
+      auto store = create_worker_store(this, worker_opts);
+      int wr = -EIO;
+      if (store) {
+        wr = store->warmup_path(target, max_bytes, token, nullptr, nullptr,
+                                nullptr, nullptr, nullptr);
+      }
+      std::lock_guard<std::mutex> wlk(warmup.mu);
+      warmup.running = false;
+      warmup.finished_at_sec = static_cast<uint64_t>(time(nullptr));
+      if (wr < 0 && wr != -ECANCELED) {
+        warmup.last_error = std::string(strerror(-wr));
+      }
+    });
+    {
+      std::lock_guard<std::mutex> wlk(warmup.mu);
+      warmup.worker = std::move(th);
+    }
+    return "OK warmup started for " + target +
+           " (max_bytes=" + std::to_string(max_bytes) + ")\n";
   }
 
   if (cmd == "cd-versions") {
@@ -1984,6 +2176,13 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
           if (raw->journal) {
             auto st = raw->journal->stats();
             emit("ossfs2_cd_journal_pending", st.pending_count);
+            emit("ossfs2_cd_journal_uploading", st.uploading_count);
+            emit("ossfs2_cd_journal_staged_bytes", st.staged_bytes);
+            emit("ossfs2_cd_journal_uploading_bytes", st.uploading_bytes);
+            emit("ossfs2_cd_journal_confirmed_uploads_total",
+                 st.confirmed_count);
+            emit("ossfs2_cd_journal_confirmed_bytes_total", st.confirmed_bytes);
+            emit("ossfs2_cd_journal_retries_total", st.retry_count);
             emit("ossfs2_cd_journal_conflicts", st.conflict_count);
           }
           bool sio_conn = false;
@@ -2018,6 +2217,26 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
                raw->pacer ? (raw->pacer->rate_limit_wait_us() / 1000ULL) : 0);
           emit("ossfs2_cd_rate_limit_retries_total",
                raw->pacer ? raw->pacer->rate_limit_retries() : 0);
+          emit("ossfs2_cd_range_size_drifts_total",
+               raw->pacer ? raw->pacer->range_size_drifts() : 0);
+          emit("ossfs2_cd_dlink_meta_ms_total",
+               raw->pacer ? (raw->pacer->dlink_meta_us() / 1000ULL) : 0);
+          emit("ossfs2_cd_dlink_redirect_ms_total",
+               raw->pacer ? (raw->pacer->dlink_redirect_us() / 1000ULL) : 0);
+          emit("ossfs2_cd_http_transfer_ms_total",
+               raw->pacer ? (raw->pacer->http_transfer_us() / 1000ULL) : 0);
+          emit("ossfs2_cd_err_rate_limit_403_total",
+               raw->pacer ? raw->pacer->err_rate_limit_403() : 0);
+          emit("ossfs2_cd_err_download_quota_403_total",
+               raw->pacer ? raw->pacer->err_download_quota_403() : 0);
+          emit("ossfs2_cd_err_auth_perm_403_total",
+               raw->pacer ? raw->pacer->err_auth_perm_403() : 0);
+          emit("ossfs2_cd_err_native_export_total",
+               raw->pacer ? raw->pacer->err_native_export() : 0);
+          emit("ossfs2_cd_err_http_429_total",
+               raw->pacer ? raw->pacer->err_http_429() : 0);
+          emit("ossfs2_cd_err_http_5xx_total",
+               raw->pacer ? raw->pacer->err_http_5xx() : 0);
           emit("ossfs2_cd_dlink_hits_total",
                raw->download_urls ? raw->download_urls->hits() : 0);
           emit("ossfs2_cd_dlink_misses_total",
@@ -2046,6 +2265,16 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
             emit("ossfs2_fuse_pt_peak_backing_ids",
                  ft.pt_peak_active_backing_ids);
             emit("ossfs2_fuse_pt_peak_handles", ft.pt_peak_active_handles);
+            emit("ossfs2_fuse_notify_store_injected_ops_total",
+                 ft.notify_store_injected_ops);
+            emit("ossfs2_fuse_notify_store_injected_bytes_total",
+                 ft.notify_store_injected_bytes);
+            emit("ossfs2_fuse_notify_store_reused_ops_total",
+                 ft.notify_store_reused_ops);
+            emit("ossfs2_fuse_notify_store_unused_fast_closes_total",
+                 ft.notify_store_unused_fast_closes);
+            emit("ossfs2_fuse_notify_store_skipped_backoff_total",
+                 ft.notify_store_skipped_backoff);
           }
           if (raw->hedged_reads) {
             emit("ossfs2_cd_hedged_reads_fired_total",
@@ -8313,6 +8542,152 @@ int CloudDriveStore::verify_full_cache_if_needed(const DriveItem &item,
   }
   shared_->read_cache->mark_entry_verified(rc_key);
   shared_->download_verify_pass.fetch_add(1, std::memory_order_relaxed);
+  return 0;
+}
+
+int CloudDriveStore::warmup_path(std::string_view path, uint64_t max_bytes,
+                                 const CancelTokenPtr &cancel,
+                                 uint64_t *files_total_out,
+                                 uint64_t *files_done_out,
+                                 uint64_t *files_skipped_out,
+                                 uint64_t *files_failed_out,
+                                 uint64_t *bytes_warmed_out) {
+  if (!shared_ || !shared_->read_cache) return -EOPNOTSUPP;
+  OssFileSystem::ScopedBackgroundIo bg_scope;
+
+  uint64_t files_total = 0;
+  uint64_t files_done = 0;
+  uint64_t files_skipped = 0;
+  uint64_t files_failed = 0;
+  uint64_t bytes_warmed = 0;
+  auto sync_progress = [&]() {
+    {
+      std::lock_guard<std::mutex> wlk(shared_->warmup.mu);
+      shared_->warmup.files_total = files_total;
+      shared_->warmup.files_done = files_done;
+      shared_->warmup.files_skipped = files_skipped;
+      shared_->warmup.files_failed = files_failed;
+      shared_->warmup.bytes_warmed = bytes_warmed;
+    }
+    if (files_total_out) *files_total_out = files_total;
+    if (files_done_out) *files_done_out = files_done;
+    if (files_skipped_out) *files_skipped_out = files_skipped;
+    if (files_failed_out) *files_failed_out = files_failed;
+    if (bytes_warmed_out) *bytes_warmed_out = bytes_warmed;
+  };
+  DEFER(sync_progress());
+
+  std::string norm = normalize_path(path);
+  DriveItem root_item;
+  int r = resolve_path(norm, &root_item, /*force_remote=*/false);
+  if (r < 0) return r;
+
+  constexpr size_t kMaxWarmupFiles = 1000;
+  std::vector<std::pair<std::string, DriveItem>> files;
+  if (!root_item.is_dir) {
+    files.emplace_back(norm, root_item);
+  } else {
+    std::queue<std::string> dirs;
+    dirs.push(norm);
+    while (!dirs.empty() && files.size() < kMaxWarmupFiles) {
+      if ((cancel && cancel->is_cancelled()) ||
+          shutting_down_.load(std::memory_order_acquire) ||
+          shared_->shutting_down.load(std::memory_order_acquire)) {
+        return -ECANCELED;
+      }
+      std::string d = std::move(dirs.front());
+      dirs.pop();
+      std::vector<ObjDirent> entries;
+      int lr = list_dir(d, entries);
+      if (lr < 0) {
+        files_failed++;
+        continue;
+      }
+      for (const auto &ent : entries) {
+        if (files.size() >= kMaxWarmupFiles) break;
+        if (cancel && cancel->is_cancelled()) return -ECANCELED;
+        std::string cp = join_path(d, ent.name());
+        DriveItem ci;
+        if (resolve_path(cp, &ci, /*force_remote=*/false) != 0) {
+          files_failed++;
+          continue;
+        }
+        if (ci.is_dir) {
+          dirs.push(std::move(cp));
+        } else {
+          files.emplace_back(std::move(cp), std::move(ci));
+        }
+      }
+    }
+  }
+
+  files_total = files.size();
+  sync_progress();
+
+  constexpr uint64_t kWarmupSliceBytes = 4ULL * 1024 * 1024;
+  for (const auto &[fpath, item] : files) {
+    if ((cancel && cancel->is_cancelled()) ||
+        shutting_down_.load(std::memory_order_acquire) ||
+        shared_->shutting_down.load(std::memory_order_acquire)) {
+      return -ECANCELED;
+    }
+    if (item.size == 0 || !item.export_mime.empty()) {
+      files_skipped++;
+      sync_progress();
+      continue;
+    }
+    if (max_bytes > 0 && bytes_warmed >= max_bytes) {
+      files_skipped++;
+      sync_progress();
+      continue;
+    }
+    std::string rc_key = SparseReadCache::make_key(
+        api_->provider(), item.effective_id(), item.version);
+    if (shared_->read_cache->is_fully_cached(rc_key, item.size)) {
+      files_skipped++;
+      sync_progress();
+      continue;
+    }
+    uint64_t limit_len = item.size;
+    if (max_bytes > 0 && bytes_warmed + limit_len > max_bytes) {
+      limit_len = max_bytes - bytes_warmed;
+    }
+    bool ok = true;
+    uint64_t pos = 0;
+    while (pos < limit_len) {
+      if ((cancel && cancel->is_cancelled()) ||
+          shutting_down_.load(std::memory_order_acquire) ||
+          shared_->shutting_down.load(std::memory_order_acquire)) {
+        return -ECANCELED;
+      }
+      uint64_t slice = std::min<uint64_t>(kWarmupSliceBytes, limit_len - pos);
+      bool need_retry = false;
+      bool fallback_direct = false;
+      int fr = fill_read_cache_for_range(item, fpath, rc_key, pos, slice,
+                                         &need_retry, &fallback_direct);
+      if (fr < 0 || fallback_direct) {
+        ok = false;
+        break;
+      }
+      pos += slice;
+      bytes_warmed += slice;
+      sync_progress();
+    }
+    if (ok) {
+      maybe_record_discovered_md5(fpath, item);
+      if (shared_->read_cache->is_fully_cached(rc_key, item.size)) {
+        if (verify_full_cache_if_needed(item, rc_key) < 0) {
+          ok = false;
+        }
+      }
+    }
+    if (ok) {
+      files_done++;
+    } else {
+      files_failed++;
+    }
+    sync_progress();
+  }
   return 0;
 }
 

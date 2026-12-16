@@ -265,6 +265,11 @@ struct FileInode final : public Inode {
   bool has_pending_mtime = false;
   int64_t pending_mtime_ms = 0;
 
+  // P1-3 FUSE_NOTIFY_STORE reuse & auto-backoff tracking (lock-free).
+  std::atomic<bool> notify_store_injected{false};
+  std::atomic<bool> notify_store_read_seen{false};
+  std::atomic<uint64_t> notify_store_injected_at_us{0};
+
   // Per-mode write runtime state sharing one slot (write mode is fixed per
   // mount): dirty_fh (Streaming/Appendable), rw_ctx (Random, owning),
   // hdfs_dirty_count (HDFS).

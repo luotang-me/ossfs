@@ -1171,7 +1171,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
 
     if (fs_options.storage_backend ==
         OssFileSystem::IObjStore::StorageBackend::kCloudDrive) {
-      OssFileSystem::clouddrive::set_fuse_telemetry_provider([]() {
+      OssFileSystem::clouddrive::set_fuse_telemetry_provider([oss_fs_raw]() {
         const auto rt = get_fuse_runtime_telemetry();
         OssFileSystem::clouddrive::FuseTelemetrySnapshot snap;
         snap.valid = true;
@@ -1196,6 +1196,15 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
             rt.passthrough.peak_active_backing_ids;
         snap.pt_peak_active_handles = rt.passthrough.peak_active_handles;
         snap.pt_disabled = rt.passthrough.disabled;
+        if (oss_fs_raw) {
+          const auto ns = oss_fs_raw->get_notify_store_stats();
+          snap.notify_store_injected_ops = ns.injected_ops;
+          snap.notify_store_injected_bytes = ns.injected_bytes;
+          snap.notify_store_reused_ops = ns.reused_ops;
+          snap.notify_store_unused_fast_closes = ns.unused_fast_closes;
+          snap.notify_store_skipped_backoff = ns.skipped_backoff;
+          snap.notify_store_failed_ops = ns.failed_ops;
+        }
         return snap;
       });
       struct sigaction hup_sa {};
@@ -1588,6 +1597,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       // admin_socket_path locks are cleanly released and metadata snapshots
       // flushed before the new process boots and adopts them.
       fs.reset();
+      OssFileSystem::clouddrive::set_fuse_telemetry_provider(nullptr);
       oss_fs_raw = nullptr;
       if (g_bg_vcpu_env.bg_obj_store_env) {
         delete g_bg_vcpu_env.bg_obj_store_env;
@@ -2039,7 +2049,8 @@ int main(int argc, char *argv[]) {
       "cd-delete-version, cd-keep-version, cd-modify-label, cd-update-perm, "
       "cd-checkout, cd-checkin, cd-rapid-upload, cd-cloud-dl, cd-search, "
       "cd-thumbnails, cd-export-pdf, cd-transfer-share, cd-streaming-url, "
-      "cd-category-list, cd-shared-drives, cd-empty-trash, cd-untrash).");
+      "cd-category-list, cd-shared-drives, cd-empty-trash, cd-untrash, "
+      "cd-warmup).");
   sub_cd_admin
       ->add_option("-s,--socket", cd_admin_socket,
                    "Path to CloudDrive admin_socket_path UDS socket")

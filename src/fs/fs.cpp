@@ -1421,26 +1421,45 @@ int OssFs::open(uint64_t nodeid, int flags, void **fh, bool *keep_page_cache) {
       !(flags & O_TRUNC) && inode->attr.size > 0 && !inode->is_dirty &&
       bg_vcpu_env_.bg_obj_store_env &&
       !bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {
-    const size_t inject_len =
-        static_cast<size_t>(std::min<uint64_t>(inode->attr.size, 256U * 1024U));
-    int cfd = -1;
-    off_t coff = 0;
-    ssize_t avail = get_obj_store_direct()->try_get_cached_read_fd(
-        full_path, 0, inject_len, &cfd, &coff);
-    if (avail > 0 && cfd >= 0) {
-      auto bg_ctx = bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
-      bg_ctx.executor->async_perform(
-          new auto([this, nodeid, cfd, coff, len = static_cast<size_t>(avail)]() {
-            std::vector<char> buf(len);
-            ssize_t got = ::pread(cfd, buf.data(), len, coff);
-            ::close(cfd);
-            if (got > 0 && !is_stopping_.load(std::memory_order_relaxed)) {
-              (void)notify_kernel_store(nodeid, 0, buf.data(),
-                                        static_cast<size_t>(got));
-            }
-          }));
-    } else if (cfd >= 0) {
-      ::close(cfd);
+    if (!should_skip_notify_store_for_backoff()) {
+      const size_t inject_len = static_cast<size_t>(
+          std::min<uint64_t>(inode->attr.size, 256U * 1024U));
+      int cfd = -1;
+      off_t coff = 0;
+      ssize_t avail = get_obj_store_direct()->try_get_cached_read_fd(
+          full_path, 0, inject_len, &cfd, &coff);
+      if (avail > 0 && cfd >= 0) {
+        auto now_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        inode->notify_store_read_seen.store(false, std::memory_order_relaxed);
+        inode->notify_store_injected_at_us.store(now_us,
+                                                 std::memory_order_relaxed);
+        inode->notify_store_injected.store(true, std::memory_order_release);
+        auto bg_ctx = bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
+        bg_ctx.executor->async_perform(new auto(
+            [this, nodeid, cfd, coff, len = static_cast<size_t>(avail)]() {
+              std::vector<char> buf(len);
+              ssize_t got = ::pread(cfd, buf.data(), len, coff);
+              ::close(cfd);
+              if (got > 0 && !is_stopping_.load(std::memory_order_relaxed)) {
+                int nr = notify_kernel_store(nodeid, 0, buf.data(),
+                                             static_cast<size_t>(got));
+                if (nr == 0) {
+                  notify_store_injected_ops_.fetch_add(
+                      1, std::memory_order_relaxed);
+                  notify_store_injected_bytes_.fetch_add(
+                      static_cast<uint64_t>(got), std::memory_order_relaxed);
+                } else {
+                  notify_store_failed_ops_.fetch_add(1,
+                                                     std::memory_order_relaxed);
+                }
+              }
+            }));
+      } else if (cfd >= 0) {
+        ::close(cfd);
+      }
     }
   }
 
@@ -1583,6 +1602,19 @@ int OssFs::release(uint64_t nodeid, void *fh) {
     }
 
     if (inode->open_ref_cnt == 0) {
+      if (inode->notify_store_injected.exchange(false,
+                                                std::memory_order_acq_rel)) {
+        const bool had_read = inode->notify_store_read_seen.exchange(
+            false, std::memory_order_relaxed);
+        const uint64_t inj_us = inode->notify_store_injected_at_us.load(
+            std::memory_order_relaxed);
+        const uint64_t now_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        const uint64_t dur_us = (now_us >= inj_us) ? (now_us - inj_us) : 0;
+        record_notify_store_release(had_read, dur_us);
+      }
       if (inode->cache) inode->cache.reset();
     }
   }
@@ -2448,6 +2480,11 @@ ssize_t OssFs::read(uint64_t nodeid, void *fh, size_t size, off_t off,
     }
   });
   auto file_handle = static_cast<IFileHandleFuseLL *>(fh);
+  if (auto *fi = static_cast<FileInode *>(file_handle->get_inode())) {
+    if (fi->notify_store_injected.load(std::memory_order_relaxed)) {
+      fi->notify_store_read_seen.store(true, std::memory_order_relaxed);
+    }
+  }
   void *mem = nullptr;
   auto r = file_handle->pin(off, size, &mem);
   if (r > 0) {
@@ -2498,6 +2535,11 @@ ssize_t OssFs::read_into(uint64_t nodeid, void *fh, char *dst_buf, size_t size,
     }
   });
   auto file_handle = static_cast<IFileHandleFuseLL *>(fh);
+  if (auto *fi = static_cast<FileInode *>(file_handle->get_inode())) {
+    if (fi->notify_store_injected.load(std::memory_order_relaxed)) {
+      fi->notify_store_read_seen.store(true, std::memory_order_relaxed);
+    }
+  }
   void *mem = nullptr;
   auto r = file_handle->pin(off, size, &mem);
   if (r > 0) {
@@ -4911,6 +4953,67 @@ int OssFs::notify_kernel_store(uint64_t nodeid, off_t offset, const void *data,
               offset, clamped, err);
   }
   return -err;
+}
+
+OssFs::NotifyStoreStats OssFs::get_notify_store_stats() const {
+  NotifyStoreStats st;
+  st.injected_ops =
+      notify_store_injected_ops_.load(std::memory_order_relaxed);
+  st.injected_bytes =
+      notify_store_injected_bytes_.load(std::memory_order_relaxed);
+  st.reused_ops = notify_store_reused_ops_.load(std::memory_order_relaxed);
+  st.unused_fast_closes =
+      notify_store_unused_fast_closes_.load(std::memory_order_relaxed);
+  st.skipped_backoff =
+      notify_store_skipped_backoff_.load(std::memory_order_relaxed);
+  st.failed_ops = notify_store_failed_ops_.load(std::memory_order_relaxed);
+  return st;
+}
+
+bool OssFs::should_skip_notify_store_for_backoff() {
+  uint64_t until =
+      notify_store_backoff_until_us_.load(std::memory_order_relaxed);
+  if (until == 0) return false;
+  uint64_t now_us = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+  if (now_us < until) {
+    notify_store_skipped_backoff_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+  notify_store_backoff_until_us_.store(0, std::memory_order_relaxed);
+  return false;
+}
+
+void OssFs::record_notify_store_release(bool had_read,
+                                        uint64_t open_duration_us) {
+  if (had_read) {
+    notify_store_reused_ops_.fetch_add(1, std::memory_order_relaxed);
+    notify_store_unused_streak_.store(0, std::memory_order_relaxed);
+    return;
+  }
+  // Open-and-close within 10 ms with zero userspace reads indicates a metadata
+  // or scanner sweep where speculative 256 KiB page-cache injection is wasted.
+  constexpr uint64_t kFastUnusedCloseUs = 10000ULL;
+  constexpr uint32_t kBackoffTriggerStreak = 4;
+  constexpr uint64_t kBackoffCooldownUs = 30ULL * 1000 * 1000;
+  if (open_duration_us <= kFastUnusedCloseUs) {
+    notify_store_unused_fast_closes_.fetch_add(1, std::memory_order_relaxed);
+    uint32_t streak =
+        notify_store_unused_streak_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (streak >= kBackoffTriggerStreak) {
+      uint64_t now_us = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count());
+      notify_store_backoff_until_us_.store(now_us + kBackoffCooldownUs,
+                                           std::memory_order_relaxed);
+      notify_store_unused_streak_.store(0, std::memory_order_relaxed);
+    }
+  } else {
+    notify_store_unused_streak_.store(0, std::memory_order_relaxed);
+  }
 }
 
 void OssFs::run_reverse_invalidate() {

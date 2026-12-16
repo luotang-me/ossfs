@@ -112,6 +112,27 @@ struct CloudDriveShared {
   std::atomic<uint64_t> download_verify_fail{0};
   std::atomic<uint64_t> download_verify_skipped{0};
 
+  // Explicit on-demand background data warmup job (cd-warmup, Fluid/GooseFS
+  // DataLoad style) with cooperative cancellation and foreground yield.
+  struct WarmupState {
+    std::mutex mu;
+    bool running = false;
+    bool cancelled = false;
+    std::string target_path;
+    uint64_t max_bytes = 0;
+    uint64_t files_total = 0;
+    uint64_t files_done = 0;
+    uint64_t files_skipped = 0;
+    uint64_t files_failed = 0;
+    uint64_t bytes_warmed = 0;
+    uint64_t started_at_sec = 0;
+    uint64_t finished_at_sec = 0;
+    std::string last_error;
+    CancelTokenPtr cancel;
+    std::thread worker;
+  } warmup;
+  void stop_warmup_worker();
+
   // Incremental remote change polling state (single-flight across vCPUs;
   // change_mu is never held across network I/O).
   std::mutex change_mu;
@@ -497,6 +518,13 @@ class CloudDriveStore : public IObjStore {
                            std::function<bool()> checker = nullptr,
                            bool *is_dirobj = nullptr) override;
 
+  // Explicit on-demand background warmup for a single file or directory subtree
+  // into SparseReadCache (yields to foreground I/O via ScopedBackgroundIo).
+  int warmup_path(std::string_view path, uint64_t max_bytes,
+                  const CancelTokenPtr &cancel, uint64_t *files_total_out,
+                  uint64_t *files_done_out, uint64_t *files_skipped_out,
+                  uint64_t *files_failed_out, uint64_t *bytes_warmed_out);
+
   int truncate_object(std::string_view path, size_t to_size) override;
 
   int set_times(std::string_view path, int64_t mtime_ms,
@@ -629,6 +657,12 @@ struct FuseTelemetrySnapshot {
   uint64_t pt_peak_active_backing_ids = 0;
   uint64_t pt_peak_active_handles = 0;
   bool pt_disabled = false;
+  uint64_t notify_store_injected_ops = 0;
+  uint64_t notify_store_injected_bytes = 0;
+  uint64_t notify_store_reused_ops = 0;
+  uint64_t notify_store_unused_fast_closes = 0;
+  uint64_t notify_store_skipped_backoff = 0;
+  uint64_t notify_store_failed_ops = 0;
 };
 
 using FuseTelemetryProvider = std::function<FuseTelemetrySnapshot()>;

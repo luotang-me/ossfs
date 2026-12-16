@@ -1048,6 +1048,8 @@ void UploadJournal::complete(const std::string &entry_id) {
   }
   remove_files(entry_id);
   if (found) {
+    confirmed_count_.fetch_add(1, std::memory_order_relaxed);
+    confirmed_bytes_.fetch_add(completed_size, std::memory_order_relaxed);
     DECLARE_METRIC_VALUE(cd_journal_complete, Metric::kInternalMetrics, 0,
                          completed_size, 1);
   }
@@ -1095,6 +1097,7 @@ void UploadJournal::mark_retry_pending(const std::string &entry_id, int err,
       path_to_id_[it->second.path] = entry_id;
       persist_entry_locked(it->second);
       marked = true;
+      retry_count_.fetch_add(1, std::memory_order_relaxed);
     }
   }
   if (!superseded_to_remove.empty()) remove_files(superseded_to_remove);
@@ -1564,25 +1567,32 @@ size_t UploadJournal::active_count() {
 
 UploadJournal::JournalStats UploadJournal::stats() {
   JournalStats st;
-  std::lock_guard<std::mutex> l(mu_);
-  for (const auto &[id, entry] : entries_) {
-    switch (entry.state) {
-      case JournalState::kRetryPending:
-        st.pending_count++;
-        st.pending_bytes += entry.file_size;
-        break;
-      case JournalState::kUploading:
-        st.uploading_count++;
-        st.pending_bytes += entry.file_size;
-        break;
-      case JournalState::kConflict:
-        st.conflict_count++;
-        break;
-      case JournalState::kFailed:
-        st.failed_count++;
-        break;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    for (const auto &[id, entry] : entries_) {
+      switch (entry.state) {
+        case JournalState::kRetryPending:
+          st.pending_count++;
+          st.staged_bytes += entry.file_size;
+          st.pending_bytes += entry.file_size;
+          break;
+        case JournalState::kUploading:
+          st.uploading_count++;
+          st.uploading_bytes += entry.file_size;
+          st.pending_bytes += entry.file_size;
+          break;
+        case JournalState::kConflict:
+          st.conflict_count++;
+          break;
+        case JournalState::kFailed:
+          st.failed_count++;
+          break;
+      }
     }
   }
+  st.confirmed_count = confirmed_count_.load(std::memory_order_relaxed);
+  st.confirmed_bytes = confirmed_bytes_.load(std::memory_order_relaxed);
+  st.retry_count = retry_count_.load(std::memory_order_relaxed);
   return st;
 }
 
