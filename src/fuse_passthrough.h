@@ -722,7 +722,9 @@ class FusePassthroughTracker {
   std::condition_variable release_cv_;
   std::unordered_map<uint64_t, InodeState> inodes_;
   std::unordered_map<uint64_t, HandleEntry> handles_;
-  size_t idle_pool_capacity_ = 128;
+  // Idle RO backing_id pool defaults to 0 for standalone tracker instances;
+  // ossfs2_init() sets it from --fuse_passthrough_backing_pool_size (default 128).
+  size_t idle_pool_capacity_ = 0;
   std::list<IdleBacking> idle_lru_;
   std::unordered_map<uint64_t, std::list<IdleBacking>::iterator> idle_index_;
   uint32_t total_write_passthrough_opens_ = 0;

@@ -1001,19 +1001,38 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
         caps.writeback_cache);
   }
 
-  LOG_INFO(
-      "FUSE init negotiated: proto=`.` max_bg=` cong=` max_ra=` max_write=` splice_read=` splice_write=` passthrough=` passthrough_write=` max_stack=` no_open=` no_opendir=` killpriv=` io_uring=` uring_async=` uring_bufpool=` uring_single_issuer=` no_interrupt=` direct_io_mmap=` explicit_inval=` auto_inval=` async_dio=` writeback=` atomic_o_trunc=` expire_only=` allow_idmap=` dont_mask=` skip_access=` clone_fd=`",
-      caps.proto_major, caps.proto_minor, caps.max_background,
-      caps.congestion_threshold, caps.max_readahead, caps.max_write,
-      caps.splice_read, caps.splice_write, caps.passthrough,
-      caps.passthrough_write, caps.max_backing_stack_depth, caps.no_open,
-      caps.no_opendir, caps.handle_killpriv, caps.io_uring,
-      caps.io_uring_async_workers, caps.io_uring_bufpool,
-      caps.io_uring_single_issuer, caps.no_interrupt, caps.direct_io_allow_mmap,
-      caps.explicit_inval_data, caps.auto_inval_data,
-      caps.async_dio, caps.writeback_cache, caps.atomic_o_trunc,
-      caps.expire_only, caps.allow_idmap, caps.dont_mask, caps.skip_access,
-      caps.clone_fd);
+  {
+    char init_buf[1024];
+    std::snprintf(
+        init_buf, sizeof(init_buf),
+        "proto=%u.%u max_bg=%u cong=%u max_ra=%u max_write=%u "
+        "splice_read=%d splice_write=%d passthrough=%d passthrough_write=%d "
+        "max_stack=%u pt_pool=%u no_open=%d no_opendir=%d killpriv=%d "
+        "io_uring=%d uring_async=%u uring_bufpool=%d uring_kmbuf=%d "
+        "uring_single_issuer=%d uring_sqpoll=%d iomap=%d no_interrupt=%d "
+        "direct_io_mmap=%d explicit_inval=%d auto_inval=%d async_dio=%d "
+        "writeback=%d atomic_o_trunc=%d expire_only=%d allow_idmap=%d "
+        "dont_mask=%d skip_access=%d notify_store=%d ignore_open_flags=%d "
+        "clone_fd=%d",
+        caps.proto_major, caps.proto_minor, caps.max_background,
+        caps.congestion_threshold, caps.max_readahead, caps.max_write,
+        caps.splice_read ? 1 : 0, caps.splice_write ? 1 : 0,
+        caps.passthrough ? 1 : 0, caps.passthrough_write ? 1 : 0,
+        caps.max_backing_stack_depth, caps.passthrough_backing_pool_size,
+        caps.no_open ? 1 : 0, caps.no_opendir ? 1 : 0,
+        caps.handle_killpriv ? 1 : 0, caps.io_uring ? 1 : 0,
+        caps.io_uring_async_workers, caps.io_uring_bufpool ? 1 : 0,
+        caps.io_uring_kmbuf ? 1 : 0, caps.io_uring_single_issuer ? 1 : 0,
+        caps.io_uring_sqpoll ? 1 : 0, caps.iomap ? 1 : 0,
+        caps.no_interrupt ? 1 : 0, caps.direct_io_allow_mmap ? 1 : 0,
+        caps.explicit_inval_data ? 1 : 0, caps.auto_inval_data ? 1 : 0,
+        caps.async_dio ? 1 : 0, caps.writeback_cache ? 1 : 0,
+        caps.atomic_o_trunc ? 1 : 0, caps.expire_only ? 1 : 0,
+        caps.allow_idmap ? 1 : 0, caps.dont_mask ? 1 : 0,
+        caps.skip_access ? 1 : 0, caps.notify_store ? 1 : 0,
+        caps.ignore_open_flags ? 1 : 0, caps.clone_fd ? 1 : 0);
+    LOG_INFO("FUSE init negotiated: `", init_buf);
+  }
 }
 
 static void ossfs2_destroy(void *userdata) {
