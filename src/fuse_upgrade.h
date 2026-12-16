@@ -16,10 +16,12 @@
 
 #pragma once
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fuse.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -33,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -88,6 +91,66 @@ struct FuseUpgradeState {
 
 inline std::string default_upgrade_socket_path(pid_t pid) {
   return "/tmp/ossfs2_upgrade_" + std::to_string(pid) + ".sock";
+}
+
+// Removes stale /tmp/ossfs2_upgrade_<pid>.sock files left behind after abrupt
+// SIGKILL/crash terminations. Only unlinks Unix domain sockets owned by the
+// current effective UID whose numeric PID no longer exists (kill(pid, 0) ==
+// -1 && errno == ESRCH), never following symlinks or touching live processes.
+inline size_t sweep_stale_upgrade_sockets(const std::string &dir = "/tmp") {
+  DIR *dp = ::opendir(dir.c_str());
+  if (!dp) return 0;
+
+  constexpr std::string_view kPrefix = "ossfs2_upgrade_";
+  constexpr std::string_view kSuffix = ".sock";
+  const uid_t self_uid = ::geteuid();
+  const pid_t self_pid = ::getpid();
+  size_t removed = 0;
+
+  while (struct dirent *ent = ::readdir(dp)) {
+    std::string_view name(ent->d_name);
+    if (name.size() <= kPrefix.size() + kSuffix.size()) continue;
+    if (name.rfind(kPrefix, 0) != 0) continue;
+    if (name.substr(name.size() - kSuffix.size()) != kSuffix) continue;
+
+    std::string_view pid_sv =
+        name.substr(kPrefix.size(), name.size() - kPrefix.size() - kSuffix.size());
+    bool all_digits = !pid_sv.empty();
+    for (char c : pid_sv) {
+      if (!std::isdigit(static_cast<unsigned char>(c))) {
+        all_digits = false;
+        break;
+      }
+    }
+    if (!all_digits) continue;
+
+    std::string pid_str(pid_sv);
+    errno = 0;
+    char *endp = nullptr;
+    long long parsed = std::strtoll(pid_str.c_str(), &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0' || parsed <= 1 ||
+        parsed > static_cast<long long>(std::numeric_limits<pid_t>::max())) {
+      continue;
+    }
+    pid_t pid = static_cast<pid_t>(parsed);
+    if (pid == self_pid) continue;
+
+    std::string full_path = dir;
+    if (!full_path.empty() && full_path.back() != '/') full_path.push_back('/');
+    full_path.append(name.data(), name.size());
+
+    struct stat st {};
+    if (::lstat(full_path.c_str(), &st) != 0) continue;
+    if (!S_ISSOCK(st.st_mode) || st.st_uid != self_uid) continue;
+
+    if (::kill(pid, 0) < 0 && errno == ESRCH) {
+      if (::unlink(full_path.c_str()) == 0) {
+        ++removed;
+      }
+    }
+  }
+  ::closedir(dp);
+  return removed;
 }
 
 // Sends a short text message and one open file descriptor over a connected

@@ -1382,6 +1382,12 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     std::string handoff_state_path;
 
   if (FLAGS_enable_admin_server || !FLAGS_upgrade_socket.empty()) {
+    if (FLAGS_upgrade_socket.empty()) {
+      size_t swept = OssFileSystem::sweep_stale_upgrade_sockets();
+      if (swept > 0) {
+        LOG_INFO("Swept ` stale smooth upgrade UDS socket(s) from /tmp", swept);
+      }
+    }
     upgrade_sock_path = FLAGS_upgrade_socket.empty()
                             ? OssFileSystem::default_upgrade_socket_path(
                                   ::getpid())

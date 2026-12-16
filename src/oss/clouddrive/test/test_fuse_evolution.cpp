@@ -37,6 +37,7 @@
 #include "common/fuse_sys_probe.h"
 #include "fs/fs.h"
 #include "fuse_adapter_ll.h"
+#include "fuse_upgrade.h"
 #include "options.h"
 #include "oss/clouddrive/cd_store.h"
 
@@ -1225,6 +1226,59 @@ TEST(FuseEvolutionTest, Ch20_BaiduColdReadNonSpeculativeAndAsyncSiblingDlink) {
   EXPECT_EQ(final_warmed, 6);  // f2..f7 warmed asynchronously
   std::string warmed_url;
   EXPECT_TRUE(shared->download_urls->get("/dir/f7.bin", "v1", &warmed_url));
+
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
+TEST(FuseEvolutionTest, Ch20_SweepStaleUpgradeSockets) {
+  std::string tmp = make_temp_dir("sweep_uds");
+  auto make_uds = [&](const std::string &path) {
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    ASSERT_GE(fd, 0);
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    ASSERT_LT(path.size(), sizeof(addr.sun_path));
+    std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+    ASSERT_EQ(::bind(fd, reinterpret_cast<struct sockaddr *>(&addr),
+                     sizeof(addr)),
+              0)
+        << strerror(errno);
+    ::close(fd);
+  };
+
+  // Pick a dead PID (verify ESRCH before testing).
+  pid_t dead_pid = 4194300;
+  while (dead_pid > 100000 && !(::kill(dead_pid, 0) < 0 && errno == ESRCH)) {
+    --dead_pid;
+  }
+  ASSERT_TRUE(::kill(dead_pid, 0) < 0 && errno == ESRCH);
+
+  const std::string stale_sock =
+      tmp + "/ossfs2_upgrade_" + std::to_string(dead_pid) + ".sock";
+  const std::string live_sock =
+      tmp + "/ossfs2_upgrade_" + std::to_string(::getpid()) + ".sock";
+  const std::string regular_file =
+      tmp + "/ossfs2_upgrade_" + std::to_string(dead_pid - 1) + ".sock";
+  const std::string symlink_file =
+      tmp + "/ossfs2_upgrade_" + std::to_string(dead_pid - 2) + ".sock";
+  const std::string unrelated_sock = tmp + "/other_app_12345.sock";
+
+  make_uds(stale_sock);
+  make_uds(live_sock);
+  make_uds(unrelated_sock);
+  {
+    std::ofstream ofs(regular_file);
+    ofs << "keep";
+  }
+  ASSERT_EQ(::symlink(regular_file.c_str(), symlink_file.c_str()), 0);
+
+  EXPECT_EQ(OssFileSystem::sweep_stale_upgrade_sockets(tmp), 1u);
+  EXPECT_FALSE(fs::exists(stale_sock));
+  EXPECT_TRUE(fs::exists(live_sock));
+  EXPECT_TRUE(fs::exists(regular_file));
+  EXPECT_TRUE(fs::is_symlink(symlink_file));
+  EXPECT_TRUE(fs::exists(unrelated_sock));
 
   std::error_code ec;
   fs::remove_all(tmp, ec);
