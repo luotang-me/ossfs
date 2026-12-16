@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <fstream>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -93,6 +94,9 @@ class FusePassthroughTracker {
     uint64_t attach_reuses = 0;
     uint64_t attach_misses = 0;
     uint64_t active_backing_ids = 0;
+    uint64_t pooled_backing_ids = 0;
+    uint64_t pool_reuses = 0;
+    uint64_t pool_evictions = 0;
     bool disabled = false;
   };
 
@@ -110,17 +114,80 @@ class FusePassthroughTracker {
     bool is_write_passthrough = false;
   };
 
+  void set_idle_pool_capacity(size_t cap,
+                              const CloseBackingFn &close_backing_fn = {}) {
+    std::vector<int32_t> to_close;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      idle_pool_capacity_ = cap;
+      while (idle_lru_.size() > idle_pool_capacity_) {
+        auto &back = idle_lru_.back();
+        if (back.backing_id > 0) to_close.push_back(back.backing_id);
+        idle_index_.erase(back.ino);
+        idle_lru_.pop_back();
+        pool_evictions_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (close_backing_fn) {
+      for (int32_t bid : to_close) close_backing_fn(bid);
+    }
+  }
+
+  size_t idle_pool_capacity() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return idle_pool_capacity_;
+  }
+
+  // Evicts any idle pooled RO backing_id for ino and closes it outside mu_.
+  void evict_idle_inode(uint64_t ino, const CloseBackingFn &close_backing_fn) {
+    int32_t bid_to_close = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto iit = idle_index_.find(ino);
+      if (iit != idle_index_.end()) {
+        bid_to_close = iit->second->backing_id;
+        idle_lru_.erase(iit->second);
+        idle_index_.erase(iit);
+        pool_evictions_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (bid_to_close > 0 && close_backing_fn) {
+      close_backing_fn(bid_to_close);
+    }
+  }
+
+  // Drains all idle pooled RO backing_ids (e.g. before smooth upgrade handoff).
+  void drain_idle_pool(const CloseBackingFn &close_backing_fn) {
+    std::vector<int32_t> to_close;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      to_close.reserve(idle_lru_.size());
+      for (const auto &e : idle_lru_) {
+        if (e.backing_id > 0) to_close.push_back(e.backing_id);
+      }
+      idle_lru_.clear();
+      idle_index_.clear();
+    }
+    if (close_backing_fn) {
+      for (int32_t bid : to_close) close_backing_fn(bid);
+    }
+  }
+
   void reset() {
     {
       std::lock_guard<std::mutex> lk(mu_);
       inodes_.clear();
       handles_.clear();
+      idle_lru_.clear();
+      idle_index_.clear();
       total_write_passthrough_opens_ = 0;
       write_pt_frozen_ = false;
       disabled_.store(false, std::memory_order_relaxed);
       attach_hits_.store(0, std::memory_order_relaxed);
       attach_reuses_.store(0, std::memory_order_relaxed);
       attach_misses_.store(0, std::memory_order_relaxed);
+      pool_reuses_.store(0, std::memory_order_relaxed);
+      pool_evictions_.store(0, std::memory_order_relaxed);
     }
     release_cv_.notify_all();
   }
@@ -206,16 +273,31 @@ class FusePassthroughTracker {
   // handles are active on ino (Linux 6.9+/7.x rejects mixing passthrough and
   // non-passthrough opens with -EIO). Returns false without mutating state
   // if passthrough handles are active on ino.
-  bool try_register_non_passthrough(uint64_t ino, uint64_t fh) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (handles_.count(fh) > 0) return true;
-    auto it = inodes_.find(ino);
-    if (it != inodes_.end() && it->second.passthrough_opens > 0) {
-      return false;
+  bool try_register_non_passthrough(
+      uint64_t ino, uint64_t fh,
+      const CloseBackingFn &close_backing_fn = {}) {
+    int32_t idle_bid_to_close = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (handles_.count(fh) > 0) return true;
+      auto it = inodes_.find(ino);
+      if (it != inodes_.end() && it->second.passthrough_opens > 0) {
+        return false;
+      }
+      auto iit = idle_index_.find(ino);
+      if (iit != idle_index_.end()) {
+        idle_bid_to_close = iit->second->backing_id;
+        idle_lru_.erase(iit->second);
+        idle_index_.erase(iit);
+        pool_evictions_.fetch_add(1, std::memory_order_relaxed);
+      }
+      auto &st = inodes_[ino];
+      st.non_passthrough_opens++;
+      handles_[fh] = HandleEntry{ino, false, false};
     }
-    auto &st = inodes_[ino];
-    st.non_passthrough_opens++;
-    handles_[fh] = HandleEntry{ino, false, false};
+    if (idle_bid_to_close > 0 && close_backing_fn) {
+      close_backing_fn(idle_bid_to_close);
+    }
     return true;
   }
 
@@ -262,6 +344,7 @@ class FusePassthroughTracker {
       return false;
     }
 
+    int32_t stale_pooled_bid = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (is_write_pt && write_pt_frozen_) {
@@ -312,6 +395,34 @@ class FusePassthroughTracker {
           return false;
         }
       }
+      // P1-1: Fast-path reuse from bounded idle RO backing_id LRU pool (skips
+      // FUSE_DEV_IOC_BACKING_OPEN kernel ioctl on repeated sequential opens).
+      auto pit = idle_index_.find(ino);
+      if (pit != idle_index_.end()) {
+        IdleBacking pooled = *pit->second;
+        idle_lru_.erase(pit->second);
+        idle_index_.erase(pit);
+        if (!is_write_pt && pooled.backing_id > 0 && pooled.version == version) {
+          auto &st = inodes_[ino];
+          st.backing_id = pooled.backing_id;
+          st.version = std::move(pooled.version);
+          st.invalidated = false;
+          st.is_write_passthrough = false;
+          st.passthrough_opens = 1;
+          handles_[fh] = HandleEntry{ino, true, false};
+          *backing_id_out = st.backing_id;
+          attach_hits_.fetch_add(1, std::memory_order_relaxed);
+          attach_reuses_.fetch_add(1, std::memory_order_relaxed);
+          pool_reuses_.fetch_add(1, std::memory_order_relaxed);
+          return true;
+        }
+        // Version changed or writable open requested: evict stale pooled id.
+        stale_pooled_bid = pooled.backing_id;
+        pool_evictions_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (stale_pooled_bid > 0 && close_backing_fn) {
+      close_backing_fn(stale_pooled_bid);
     }
 
     // No active opens on this inode; perform backing registration outside mu_.
@@ -403,8 +514,11 @@ class FusePassthroughTracker {
   }
 
   // Releases handle fh (from ossfs2_release or interrupted fuse_reply_open).
-  // Invokes close_backing_fn outside mu_ if this was the last passthrough open.
-  void on_release(uint64_t fh, const CloseBackingFn &close_backing_fn) {
+  // Retains clean RO backing_ids in the bounded idle LRU pool when enabled;
+  // invokes close_backing_fn outside mu_ on write-pt release, invalidation,
+  // disabled pool, or LRU eviction.
+  void on_release(uint64_t fh, const CloseBackingFn &close_backing_fn,
+                  bool allow_pool = true) {
     int32_t bid_to_close = 0;
     bool drained_passthrough = false;
     {
@@ -424,9 +538,33 @@ class FusePassthroughTracker {
           }
           if (st.passthrough_opens == 0) {
             drained_passthrough = true;
+            const bool was_write_pt = st.is_write_passthrough;
             st.is_write_passthrough = false;
             if (st.backing_id > 0) {
-              bid_to_close = st.backing_id;
+              if (allow_pool && !was_write_pt && !st.invalidated &&
+                  !write_pt_frozen_ && idle_pool_capacity_ > 0 &&
+                  !st.version.empty() && st.non_passthrough_opens == 0) {
+                auto old_pit = idle_index_.find(he.ino);
+                if (old_pit != idle_index_.end()) {
+                  bid_to_close = old_pit->second->backing_id;
+                  idle_lru_.erase(old_pit->second);
+                  idle_index_.erase(old_pit);
+                }
+                idle_lru_.push_front(
+                    IdleBacking{he.ino, st.backing_id, std::move(st.version)});
+                idle_index_[he.ino] = idle_lru_.begin();
+                if (idle_lru_.size() > idle_pool_capacity_) {
+                  auto &evicted = idle_lru_.back();
+                  if (bid_to_close == 0) {
+                    bid_to_close = evicted.backing_id;
+                  }
+                  idle_index_.erase(evicted.ino);
+                  idle_lru_.pop_back();
+                  pool_evictions_.fetch_add(1, std::memory_order_relaxed);
+                }
+              } else {
+                bid_to_close = st.backing_id;
+              }
               st.backing_id = 0;
               st.version.clear();
               st.invalidated = false;
@@ -448,13 +586,27 @@ class FusePassthroughTracker {
     }
   }
 
-  // Prevents any future open from reusing an existing backing_id for ino.
-  // Existing open passthrough handles remain valid until their release().
-  void invalidate_inode(uint64_t ino) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = inodes_.find(ino);
-    if (it != inodes_.end()) {
-      it->second.invalidated = true;
+  // Prevents any future open from reusing an existing backing_id for ino,
+  // and evicts any idle pooled RO backing_id for ino immediately.
+  void invalidate_inode(uint64_t ino,
+                        const CloseBackingFn &close_backing_fn = {}) {
+    int32_t idle_bid_to_close = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = inodes_.find(ino);
+      if (it != inodes_.end()) {
+        it->second.invalidated = true;
+      }
+      auto pit = idle_index_.find(ino);
+      if (pit != idle_index_.end()) {
+        idle_bid_to_close = pit->second->backing_id;
+        idle_lru_.erase(pit->second);
+        idle_index_.erase(pit);
+        pool_evictions_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (idle_bid_to_close > 0 && close_backing_fn) {
+      close_backing_fn(idle_bid_to_close);
     }
   }
 
@@ -539,11 +691,19 @@ class FusePassthroughTracker {
         attach_reuses_.load(std::memory_order_relaxed),
         attach_misses_.load(std::memory_order_relaxed),
         active,
+        idle_lru_.size(),
+        pool_reuses_.load(std::memory_order_relaxed),
+        pool_evictions_.load(std::memory_order_relaxed),
         disabled_.load(std::memory_order_relaxed),
     };
   }
 
  private:
+  struct IdleBacking {
+    uint64_t ino = 0;
+    int32_t backing_id = 0;
+    std::string version;
+  };
   struct InodeState {
     int32_t backing_id = 0;
     std::string version;
@@ -562,12 +722,17 @@ class FusePassthroughTracker {
   std::condition_variable release_cv_;
   std::unordered_map<uint64_t, InodeState> inodes_;
   std::unordered_map<uint64_t, HandleEntry> handles_;
+  size_t idle_pool_capacity_ = 128;
+  std::list<IdleBacking> idle_lru_;
+  std::unordered_map<uint64_t, std::list<IdleBacking>::iterator> idle_index_;
   uint32_t total_write_passthrough_opens_ = 0;
   bool write_pt_frozen_ = false;
   std::atomic<bool> disabled_{false};
   std::atomic<uint64_t> attach_hits_{0};
   std::atomic<uint64_t> attach_reuses_{0};
   std::atomic<uint64_t> attach_misses_{0};
+  std::atomic<uint64_t> pool_reuses_{0};
+  std::atomic<uint64_t> pool_evictions_{0};
 };
 
 }  // namespace OssFileSystem

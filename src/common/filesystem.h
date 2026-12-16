@@ -177,6 +177,29 @@ class IFileSystemFuseLL {
   virtual int creat(uint64_t parent, std::string_view name, int flags,
                     mode_t mode, uid_t uid, gid_t gid, mode_t umask,
                     uint64_t *nodeid, struct stat *stbuf, void **fh) = 0;
+  // Anonymous unlinked temporary file (O_TMPFILE, libfuse 3.18+).
+  virtual int tmpfile(uint64_t parent, int flags, mode_t mode, uid_t uid,
+                      gid_t gid, mode_t umask, uint64_t *nodeid,
+                      struct stat *stbuf, void **fh) {
+    (void)parent;
+    (void)flags;
+    (void)mode;
+    (void)uid;
+    (void)gid;
+    (void)umask;
+    (void)nodeid;
+    (void)stbuf;
+    (void)fh;
+    return -ENOSYS;
+  }
+  // Sparse file seek (SEEK_DATA / SEEK_HOLE).
+  virtual off_t lseek(uint64_t nodeid, void *fh, off_t off, int whence) {
+    (void)nodeid;
+    (void)fh;
+    (void)off;
+    (void)whence;
+    return -ENOSYS;
+  }
   virtual ssize_t read(uint64_t nodeid, void *fh, size_t size, off_t off,
                        std::function<void(void *buf, size_t size)> read_cb) = 0;
   // Optional zero-copy direct-into-caller-buffer read (used under FUSE_IO_URING

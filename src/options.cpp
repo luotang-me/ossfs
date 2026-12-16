@@ -307,6 +307,33 @@ DEFINE_OPTION(fuse_skip_access, bool, true,
               "access(2) is handled entirely in kernel VFS with zero upcalls",
               kFileSystemOptions, false, true, kModeAll);
 
+DEFINE_OPTION(fuse_passthrough_backing_pool_size, uint32, 128,
+              "Bounded LRU cache size for retaining idle read-only "
+              "FUSE_PASSTHROUGH kernel backing_ids across close/re-open "
+              "(0 = disable pooling, max 4096)",
+              kFileSystemOptions, false, true, kModeAll);
+static bool validate_fuse_pt_pool_size(const char *flagname, uint32_t value) {
+  return value <= 4096;
+}
+DEFINE_validator(fuse_passthrough_backing_pool_size,
+                 &validate_fuse_pt_pool_size);
+
+DEFINE_OPTION(fuse_notify_store, bool, false,
+              "Proactively inject prefetched data into the Linux kernel page "
+              "cache via FUSE_NOTIFY_STORE (opt-in; helpful for non-passthrough "
+              "or compressed/encrypted reads)",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(fuse_io_uring_sqpoll, bool, false,
+              "Enable RFUSE-style SQPOLL polling hint for FUSE-over-io_uring "
+              "when supported by libfuse/kernel (requires CAP_SYS_NICE/root)",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(fuse_ignore_open_flags, bool, false,
+              "BlobFuse2-style compatibility mode: strip unsupported O_DIRECT "
+              "(under writeback_cache) or O_APPEND combinations on open()",
+              kFileSystemOptions, false, true, kModeAll);
+
 DEFINE_OPTION(readdirplus, bool, true, "Enable FUSE readdirplus optimization",
               kFileSystemOptions, false, false, kModeAll);
 DEFINE_OPTION(ignore_fsync, bool, true,

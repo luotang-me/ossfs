@@ -257,6 +257,9 @@ struct Inode {
 struct FileInode final : public Inode {
   bool is_dirty = false;
   bool invalidate_data_cache = false;
+  // True for anonymous O_TMPFILE inodes that are never linked into a directory
+  // and must discard local staging without uploading to remote on final close.
+  bool is_unlinked_tmpfile = false;
   // Deferred futimens/utimensat timestamp recorded while the file is dirty in
   // CloudDrive mode and applied right after upload commit.
   bool has_pending_mtime = false;

@@ -79,6 +79,11 @@ struct FuseLLOptions {
   bool atomic_o_trunc = true;
   bool dont_mask = false;
   bool skip_access = false;
+  // P1 Linux FUSE data-plane evolution options:
+  uint32_t passthrough_backing_pool_size = 128;
+  bool notify_store = false;
+  bool io_uring_sqpoll = false;
+  bool ignore_open_flags = false;
 };
 
 struct FuseNegotiatedCaps {
@@ -112,6 +117,10 @@ struct FuseNegotiatedCaps {
   bool allow_idmap = false;
   bool dont_mask = false;
   bool skip_access = false;
+  uint32_t passthrough_backing_pool_size = 0;
+  bool notify_store = false;
+  bool io_uring_sqpoll = false;
+  bool ignore_open_flags = false;
 };
 
 struct FuseLiveHandleInfo {
@@ -182,6 +191,8 @@ void restore_fuse_passthrough_from_upgrade(
     const std::vector<
         OssFileSystem::FusePassthroughTracker::UpgradeHandleSnapshot>
         &handles);
+void drain_idle_fuse_passthrough_pool(int fuse_fd);
+OssFileSystem::FusePassthroughTracker::Stats get_fuse_passthrough_stats();
 
 // Signals the active FUSE loop to stop cleanly for smooth upgrade handoff
 // without unmounting /dev/fuse.

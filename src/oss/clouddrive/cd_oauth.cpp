@@ -1295,6 +1295,10 @@ std::string CloudDriveConfig::to_json() const {
     lines.push_back(
         num("streaming_upload_chunk_size", streaming_upload_chunk_size));
   }
+  if (streaming_upload_min_size > 0) {
+    lines.push_back(
+        num("streaming_upload_min_size", streaming_upload_min_size));
+  }
   if (!http_transport.empty() && http_transport != "photon") {
     lines.push_back(field("http_transport", http_transport));
   }
@@ -1737,6 +1741,8 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.streaming_upload = json_bool(doc["streaming_upload"], false);
   c.streaming_upload_chunk_size =
       json_int(doc["streaming_upload_chunk_size"], 0);
+  c.streaming_upload_min_size =
+      json_int(doc["streaming_upload_min_size"], 0);
   c.http_transport = json_str(doc["http_transport"]);
   c.enable_http2 = json_bool(doc["enable_http2"], false);
   c.use_socketio_changes = json_bool(doc["use_socketio_changes"], false);

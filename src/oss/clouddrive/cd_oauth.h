@@ -378,6 +378,10 @@ struct CloudDriveConfig {
   // Streaming upload chunk size in bytes. 0 = auto (provider upload_chunk_size
   // / Baidu VIP slice size, aligned to provider granularity).
   uint64_t streaming_upload_chunk_size = 0;
+  // Optional minimum file size threshold (bytes) to use zero-disk streaming
+  // upload when known upfront (0 = no minimum; files smaller than this stay on
+  // fast local staging / single-shot put_object).
+  uint64_t streaming_upload_min_size = 0;
 
   // HTTP transport backend: "photon" (default, HTTP/1.1 keep-alive pool) or
   // "curl" (libcurl multi bridged onto Photon epoll with HTTP/2 multiplexing).

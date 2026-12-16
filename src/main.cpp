@@ -679,6 +679,7 @@ static int init_fs_options(OssFileSystem::OssFsOptions *fs_options) {
 
   fs_options->enable_admin_server = FLAGS_enable_admin_server;
   fs_options->periodic_sync_interval_sec = FLAGS_periodic_sync_interval_sec;
+  fs_options->fuse_notify_store = FLAGS_fuse_notify_store;
   return 0;
 }
 
@@ -760,6 +761,11 @@ static void parse_fuse_options() {
   const bool is_hdfs_mode = FLAGS_cloud_drive_config.empty() &&
                             OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint);
   fuse_opt.skip_access = !is_hdfs_mode && FLAGS_fuse_skip_access;
+  fuse_opt.passthrough_backing_pool_size =
+      FLAGS_fuse_passthrough_backing_pool_size;
+  fuse_opt.notify_store = FLAGS_fuse_notify_store;
+  fuse_opt.io_uring_sqpoll = FLAGS_fuse_io_uring_sqpoll;
+  fuse_opt.ignore_open_flags = FLAGS_fuse_ignore_open_flags;
   fuse_opt.readdirplus =
       FLAGS_readdirplus ? ReaddirplusMode::kOn : ReaddirplusMode::kOff;
   if (FLAGS_attr_timeout == 0 && fuse_opt.attr_timeout == 0 &&
@@ -1473,6 +1479,9 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     st.direct_io_allow_mmap = caps.direct_io_allow_mmap;
     st.passthrough = caps.passthrough;
     oss_fs_raw->export_upgrade_inodes(&st.inodes, &st.next_nodeid);
+    // Drain any idle pooled RO backing_ids before snapshotting active handles
+    // so no unreferenced kernel backing_id leaks across smooth upgrade.
+    drain_idle_fuse_passthrough_pool(fuse_session_fd(session));
     std::vector<OssFileSystem::FusePassthroughTracker::UpgradeBackingSnapshot>
         pt_backings;
     std::vector<OssFileSystem::FusePassthroughTracker::UpgradeHandleSnapshot>

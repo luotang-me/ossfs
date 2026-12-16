@@ -5795,6 +5795,10 @@ bool CloudDriveStore::supports_cloud_streaming_upload(
   if (!shared_->config.streaming_upload || shared_->config.trashed_only) {
     return false;
   }
+  if (known_total_size > 1 && shared_->config.streaming_upload_min_size > 0 &&
+      known_total_size < shared_->config.streaming_upload_min_size) {
+    return false;
+  }
   return api_->supports_streaming_upload(known_total_size);
 }
 
@@ -5810,6 +5814,10 @@ int CloudDriveStore::begin_cloud_streaming_upload(std::string_view path,
   *stream_ctx = nullptr;
   if (!shared_->config.streaming_upload) return -EOPNOTSUPP;
   if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (known_total_size > 0 && shared_->config.streaming_upload_min_size > 0 &&
+      known_total_size < shared_->config.streaming_upload_min_size) {
+    return -EOPNOTSUPP;
+  }
   if (!api_->supports_streaming_upload(known_total_size)) return -EOPNOTSUPP;
 
   std::string norm = canonicalize_path(path);

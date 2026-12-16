@@ -202,6 +202,7 @@ struct OssFsOptions {
   std::string mountpoint;
 
   uint64_t mempool_purge_interval_ms = 5000;
+  bool fuse_notify_store = false;
 };
 
 // Block budget of the shared data buffer pool, derived purely from the options.
@@ -245,6 +246,10 @@ class OssFs : public IFileSystemFuseLL {
   int creat(uint64_t parent, std::string_view name, int flags, mode_t mode,
             uid_t uid, gid_t gid, mode_t umask, uint64_t *nodeid,
             struct stat *stbuf, void **fh) override;
+  int tmpfile(uint64_t parent, int flags, mode_t mode, uid_t uid, gid_t gid,
+              mode_t umask, uint64_t *nodeid, struct stat *stbuf,
+              void **fh) override;
+  off_t lseek(uint64_t nodeid, void *fh, off_t off, int whence) override;
   ssize_t read(uint64_t nodeid, void *fh, size_t size, off_t off,
                std::function<void(void *buf, size_t size)> read_cb) override;
   ssize_t read_into(uint64_t nodeid, void *fh, char *dst_buf, size_t size,
@@ -371,6 +376,10 @@ class OssFs : public IFileSystemFuseLL {
   int notify_kernel_delete(uint64_t parent, uint64_t child,
                            std::string_view name);
   int prune_kernel_inodes(size_t max_count = 256);
+  // Proactive Linux kernel page cache injection via FUSE_NOTIFY_STORE.
+  // Must be invoked from a background thread (never synchronously inside read).
+  int notify_kernel_store(uint64_t nodeid, off_t offset, const void *data,
+                          size_t len);
   size_t stashed_stateless_dir_handle_count() {
     std::lock_guard<std::mutex> lk(stateless_dh_mu_);
     return stateless_dh_lru_.size();

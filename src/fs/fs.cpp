@@ -21,6 +21,7 @@
 #include <linux/fs.h>
 #include <photon/common/iovector.h>
 #include <photon/common/utility.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -1411,7 +1412,135 @@ int OssFs::open(uint64_t nodeid, int flags, void **fh, bool *keep_page_cache) {
       (flags & O_TRUNC) > 0, (flags & O_APPEND) > 0, *keep_page_cache);
   // clang-format on
 
+  // P1-3: When --fuse_notify_store is enabled on a clean cached file,
+  // asynchronously inject up to the first 256 KiB from local read cache into
+  // the Linux kernel page cache from a background worker (never synchronously
+  // inside read/open to avoid VFS page_lock inversion).
+  if (options_.fuse_notify_store && fuse_se_ != nullptr &&
+      is_cloud_drive_mode() && (flags & O_ACCMODE) == O_RDONLY &&
+      !(flags & O_TRUNC) && inode->attr.size > 0 && !inode->is_dirty &&
+      bg_vcpu_env_.bg_obj_store_env &&
+      !bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {
+    const size_t inject_len =
+        static_cast<size_t>(std::min<uint64_t>(inode->attr.size, 256U * 1024U));
+    int cfd = -1;
+    off_t coff = 0;
+    ssize_t avail = get_obj_store_direct()->try_get_cached_read_fd(
+        full_path, 0, inject_len, &cfd, &coff);
+    if (avail > 0 && cfd >= 0) {
+      auto bg_ctx = bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
+      bg_ctx.executor->async_perform(
+          new auto([this, nodeid, cfd, coff, len = static_cast<size_t>(avail)]() {
+            std::vector<char> buf(len);
+            ssize_t got = ::pread(cfd, buf.data(), len, coff);
+            ::close(cfd);
+            if (got > 0 && !is_stopping_.load(std::memory_order_relaxed)) {
+              (void)notify_kernel_store(nodeid, 0, buf.data(),
+                                        static_cast<size_t>(got));
+            }
+          }));
+    } else if (cfd >= 0) {
+      ::close(cfd);
+    }
+  }
+
   return 0;
+}
+
+int OssFs::tmpfile(uint64_t parent, int flags, mode_t mode, uid_t uid,
+                   gid_t gid, mode_t umask, uint64_t *nodeid,
+                   struct stat *stbuf, void **fh) {
+  if (options_.readonly) return -EROFS;
+  if (write_mode() != WriteMode::Random) return -EOPNOTSUPP;
+  if (!nodeid || !stbuf || !fh) return -EINVAL;
+
+  GET_INODE_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(parent);
+  if (!ref.inode || !ref.inode->is_dir()) return -ENOTDIR;
+  DirInode *parent_inode = static_cast<DirInode *>(ref.inode);
+  {
+    std::shared_lock<std::shared_mutex> prl(parent_inode->inode_lock);
+    if (parent_inode->is_stale) return -ESTALE;
+  }
+
+  uint64_t new_nodeid = id_manager_->next_id();
+  uint32_t seq = hidden_inode_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+  std::string tmp_name = ".fuse_tmpfile_" + std::to_string(seq) + "_" +
+                         std::to_string(new_nodeid);
+  std::string full_path = ref.inode_path;
+  if (full_path.empty() || full_path.back() != '/') full_path.push_back('/');
+  full_path.append(tmp_name);
+
+  struct timespec now {};
+  clock_gettime(CLOCK_REALTIME, &now);
+  mode_t eff_umask = options_.has_umask ? options_.umask : umask;
+  mode_t perm = (mode & ~eff_umask) & kPermMask;
+  if (perm == 0) perm = options_.file_mode & kPermMask;
+
+  auto *child = static_cast<FileInode *>(create_new_inode(
+      new_nodeid, tmp_name, 0, now, now, InodeType::kFile, /*is_dirty=*/true,
+      parent, parent_inode, CompactEtag(), perm, uid, gid));
+  child->is_hidden = true;
+  child->is_unlinked_tmpfile = true;
+
+  auto *file_handle =
+      create_file_handle(full_path, child, flags | O_CREAT | O_RDWR, perm);
+  int r = 0;
+  {
+    std::unique_lock<std::shared_mutex> cwl(child->inode_lock);
+    r = file_handle->open();
+  }
+  if (r < 0) {
+    file_handle->release();
+    delete child;
+    return r;
+  }
+
+  child->open_ref_cnt = 1;
+  child->increment_lookupcnt();
+  {
+    std::lock_guard<std::mutex> l(inodes_map_lck_);
+    add_new_inode_to_global_map(child);
+  }
+  child->fill_statbuf(stbuf);
+  stbuf->st_nlink = 0;  // POSIX O_TMPFILE starts unlinked.
+  *nodeid = new_nodeid;
+  *fh = file_handle;
+  active_file_handles_.fetch_add(1, std::memory_order_relaxed);
+  return 0;
+}
+
+off_t OssFs::lseek(uint64_t nodeid, void * /*fh*/, off_t off, int whence) {
+  if (whence != SEEK_DATA && whence != SEEK_HOLE) return -EINVAL;
+  if (off < 0) return -ENXIO;
+
+  GET_INODE_REF_ONLY_WITH_RET(nodeid);
+  if (!ref.inode->is_file()) return -EISDIR;
+  FileInode *inode = static_cast<FileInode *>(ref.inode);
+  std::shared_lock<std::shared_mutex> rl(inode->inode_lock);
+  if (inode->is_stale) return -ESTALE;
+
+  uint64_t file_size = inode->attr.size;
+  if (write_mode() == WriteMode::Random && inode->rw_ctx != nullptr &&
+      inode->rw_ctx->staging_fd >= 0) {
+    if (inode->rw_ctx->write_passthrough_active) {
+      struct stat bst {};
+      if (::fstat(inode->rw_ctx->staging_fd, &bst) == 0) {
+        file_size = static_cast<uint64_t>(bst.st_size);
+      }
+    }
+    // For locally owned staging files (new/truncated/O_TMPFILE), delegate
+    // SEEK_DATA / SEEK_HOLE directly to the backing local filesystem.
+    if (inode->rw_ctx->remote_size == 0) {
+      off_t res = ::lseek(inode->rw_ctx->staging_fd, off, whence);
+      if (res < 0) return -errno;
+      return res;
+    }
+  }
+
+  if (static_cast<uint64_t>(off) >= file_size) {
+    return -ENXIO;
+  }
+  return (whence == SEEK_DATA) ? off : static_cast<off_t>(file_size);
 }
 
 // inode's wlock
@@ -1432,7 +1561,11 @@ int OssFs::release(uint64_t nodeid, void *fh) {
     std::unique_lock<std::shared_mutex> l(inode->inode_lock);
     inode->open_ref_cnt--;
 
-    if (inode->open_ref_cnt == 0 && inode->is_hidden) {
+    if (inode->open_ref_cnt == 0 && inode->is_unlinked_tmpfile) {
+      // Unlinked O_TMPFILE: mark stale before close() so flush() skips remote
+      // upload and immediately discards local staging blocks.
+      inode->is_stale = true;
+    } else if (inode->open_ref_cnt == 0 && inode->is_hidden) {
       delete_hidden = true;
     }
 
@@ -2464,13 +2597,107 @@ int OssFs::try_open_write_passthrough_backing_fd(uint64_t nodeid, void *fh,
   std::unique_lock<std::shared_mutex> l(inode->inode_lock);
   if (inode->is_stale || inode->rw_ctx == nullptr) return -ENOENT;
   RandomWriteContext *ctx = inode->rw_ctx;
-  // Only attach write passthrough to exclusive brand-new/truncated empty
-  // staging files so every byte [0, st_size) is locally owned with zero
-  // un-refilled remote holes.
-  if (ctx->staging_fd < 0 || ctx->ref_count != 1 || ctx->remote_size != 0 ||
-      inode->attr.size != 0 || ctx->stream_ctx != nullptr ||
+  if (ctx->staging_fd < 0 || ctx->ref_count != 1 || ctx->stream_ctx != nullptr ||
       ctx->write_passthrough_active) {
     return -EAGAIN;
+  }
+
+  bool seeded_existing = false;
+  struct stat seeded_st {};
+  if (ctx->remote_size != 0 || inode->attr.size != 0) {
+    // P1-2: Extend write-path FUSE_PASSTHROUGH to existing 100%-cached cloud
+    // files opened O_RDWR / O_WRONLY (non-O_TRUNC): fast-clone the local
+    // SparseReadCache file into staging_fd via FICLONE (or copy_file_range),
+    // turning random read-modify-write workloads (e.g. fio mixed_70_30_4k)
+    // into native kernel-passthrough I/O with a single upload on close/fsync.
+    if (!is_cloud_drive_mode() || inode->is_dirty ||
+        inode->attr.size > options_.random_write_max_file_size ||
+        !bg_vcpu_env_.bg_obj_store_env ||
+        bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {
+      return -EAGAIN;
+    }
+    int cache_fd = -1;
+    std::string cache_ver;
+    if (get_obj_store_direct()->try_open_full_read_cache_fd(
+            ref.inode_path, &cache_fd, &cache_ver) != 0 ||
+        cache_fd < 0) {
+      return -EAGAIN;
+    }
+    DEFER(::close(cache_fd));
+
+    struct stat cst {};
+    if (::fstat(cache_fd, &cst) != 0 ||
+        cst.st_size != static_cast<off_t>(inode->attr.size)) {
+      return -EAGAIN;
+    }
+    if (::ftruncate(ctx->staging_fd, 0) != 0) {
+      return -errno;
+    }
+    bool cloned = false;
+#ifdef FICLONE
+    if (::ioctl(ctx->staging_fd, FICLONE, cache_fd) == 0) {
+      cloned = true;
+    }
+#endif
+    if (!cloned) {
+      off_t in_off = 0;
+      off_t out_off = 0;
+      size_t remaining = static_cast<size_t>(cst.st_size);
+      bool copy_ok = true;
+      while (remaining > 0) {
+        ssize_t n = ::copy_file_range(cache_fd, &in_off, ctx->staging_fd,
+                                      &out_off, remaining, 0);
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          copy_ok = false;
+          break;
+        }
+        if (n == 0) {
+          copy_ok = false;
+          break;
+        }
+        remaining -= static_cast<size_t>(n);
+      }
+      if (!copy_ok && remaining > 0) {
+        std::vector<char> buf(std::min<size_t>(remaining, 256U * 1024U));
+        while (remaining > 0) {
+          size_t chunk = std::min(remaining, buf.size());
+          ssize_t rn = ::pread(cache_fd, buf.data(), chunk, in_off);
+          if (rn <= 0) {
+            if (rn < 0 && errno == EINTR) continue;
+            ::ftruncate(ctx->staging_fd, 0);
+            return -EIO;
+          }
+          size_t off_in_buf = 0;
+          while (off_in_buf < static_cast<size_t>(rn)) {
+            ssize_t wn = ::pwrite(ctx->staging_fd, buf.data() + off_in_buf,
+                                  static_cast<size_t>(rn) - off_in_buf,
+                                  out_off);
+            if (wn < 0) {
+              if (errno == EINTR) continue;
+              ::ftruncate(ctx->staging_fd, 0);
+              return -errno;
+            }
+            off_in_buf += static_cast<size_t>(wn);
+            out_off += wn;
+          }
+          in_off += rn;
+          remaining -= static_cast<size_t>(rn);
+        }
+      }
+    }
+    // Preserve original cloud mtime on the seeded staging_fd so a no-write
+    // O_RDWR open skips upload while any in-place write bumps mtime to now.
+    struct timespec ts[2] = {{0, UTIME_OMIT}, inode->attr.mtime};
+    (void)::futimens(ctx->staging_fd, ts);
+    if (::fstat(ctx->staging_fd, &seeded_st) != 0) {
+      ::ftruncate(ctx->staging_fd, 0);
+      return -errno;
+    }
+    int64_t new_disk_bytes = static_cast<int64_t>(seeded_st.st_blocks) * 512;
+    staging_disk_usage_update(ctx->staging_disk_bytes, new_disk_bytes);
+    ctx->staging_disk_bytes = new_disk_bytes;
+    seeded_existing = true;
   }
 
   int dup_fd = ::fcntl(ctx->staging_fd, F_DUPFD_CLOEXEC, 0);
@@ -2484,11 +2711,24 @@ int OssFs::try_open_write_passthrough_backing_fd(uint64_t nodeid, void *fh,
   ctx->notify_stream_progress();
   ctx->write_passthrough_active = true;
   ctx->write_passthrough_owner = owner_writer;
-  ctx->passthrough_synced_size = 0;
-  ctx->passthrough_synced_mtime = {};
-  if (!inode->is_dirty) {
-    inode->is_dirty = true;
-    add_dirty_nodeid(inode->nodeid);
+  if (seeded_existing) {
+    ctx->passthrough_synced_size = static_cast<uint64_t>(seeded_st.st_size);
+    ctx->passthrough_synced_mtime = seeded_st.st_mtim;
+    struct timespec now {};
+    clock_gettime(CLOCK_REALTIME, &now);
+    // If file mtime is within the same second as now, conservatively mark
+    // dirty so a sub-jiffy same-size write cannot collide with seeded_st.st_mtim.
+    if (now.tv_sec <= seeded_st.st_mtim.tv_sec + 1 && !inode->is_dirty) {
+      inode->is_dirty = true;
+      add_dirty_nodeid(inode->nodeid);
+    }
+  } else {
+    ctx->passthrough_synced_size = 0;
+    ctx->passthrough_synced_mtime = {};
+    if (!inode->is_dirty) {
+      inode->is_dirty = true;
+      add_dirty_nodeid(inode->nodeid);
+    }
   }
 
   *fd_out = dup_fd;
@@ -4626,6 +4866,28 @@ int OssFs::prune_kernel_inodes(size_t max_count) {
 #else
   return -ENOSYS;
 #endif
+}
+
+int OssFs::notify_kernel_store(uint64_t nodeid, off_t offset, const void *data,
+                               size_t len) {
+  if (fuse_se_ == nullptr) return -ENOTCONN;
+  if (nodeid <= kMountPointNodeId || offset < 0 || data == nullptr ||
+      len == 0) {
+    return -EINVAL;
+  }
+  constexpr size_t kMaxNotifyStoreBytes = 4U * 1024U * 1024U;
+  size_t clamped = std::min(len, kMaxNotifyStoreBytes);
+  struct fuse_bufvec bufv = FUSE_BUFVEC_INIT(clamped);
+  bufv.buf[0].mem = const_cast<void *>(data);
+  int r = fuse_lowlevel_notify_store(fuse_se_, nodeid, offset, &bufv,
+                                     FUSE_BUF_NO_SPLICE);
+  if (r == 0) return 0;
+  int err = (r < 0) ? -r : errno;
+  if (err != ENOENT && err != ENOSYS && err != EBADF) {
+    LOG_DEBUG("fuse_lowlevel_notify_store(ino=`, off=`, len=`) err=`", nodeid,
+              offset, clamped, err);
+  }
+  return -err;
 }
 
 void OssFs::run_reverse_invalidate() {

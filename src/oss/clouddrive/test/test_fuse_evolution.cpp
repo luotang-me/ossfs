@@ -385,5 +385,319 @@ TEST(FuseEvolutionTest, P0_5_DisableFuseAccessHook) {
   ops->access = saved_access;
 }
 
+// P1-1: Bounded RO FUSE_PASSTHROUGH backing_id LRU reuse pool.
+TEST(FuseEvolutionTest, P1_1_PassthroughBackingIdLruReusePool) {
+  FusePassthroughTracker tracker;
+  tracker.set_idle_pool_capacity(2);
+
+  int next_bid = 100;
+  int open_calls = 0;
+  std::vector<int32_t> closed_bids;
+  auto open_fn = [&](int32_t *bid_out, int *err_out) {
+    open_calls++;
+    *bid_out = ++next_bid;
+    *err_out = 0;
+    return true;
+  };
+  auto close_fn = [&](int32_t bid) { closed_bids.push_back(bid); };
+
+  // Open + release ino=10 -> retained in idle LRU pool (0 closes).
+  int32_t bid1 = 0;
+  bool conflict = false;
+  ASSERT_TRUE(tracker.try_attach(10, 1001, "v1", open_fn, close_fn, &bid1,
+                                 false, &conflict));
+  EXPECT_EQ(open_calls, 1);
+  tracker.on_release(1001, close_fn);
+  EXPECT_TRUE(closed_bids.empty());
+  EXPECT_EQ(tracker.stats().pooled_backing_ids, 1u);
+
+  // Re-open ino=10 with same version -> served directly from LRU pool (0 open
+  // ioctls!).
+  int32_t bid1_reused = 0;
+  ASSERT_TRUE(tracker.try_attach(10, 1002, "v1", open_fn, close_fn,
+                                 &bid1_reused, false, &conflict));
+  EXPECT_EQ(bid1_reused, bid1);
+  EXPECT_EQ(open_calls, 1);
+  EXPECT_EQ(tracker.stats().pool_reuses, 1u);
+  tracker.on_release(1002, close_fn);
+
+  // Fill pool beyond capacity=2 -> LRU (ino=10) gets evicted and closed.
+  int32_t bid2 = 0, bid3 = 0;
+  ASSERT_TRUE(tracker.try_attach(20, 2001, "v1", open_fn, close_fn, &bid2,
+                                 false, &conflict));
+  tracker.on_release(2001, close_fn);
+  ASSERT_TRUE(tracker.try_attach(30, 3001, "v1", open_fn, close_fn, &bid3,
+                                 false, &conflict));
+  tracker.on_release(3001, close_fn);
+  EXPECT_EQ(tracker.stats().pooled_backing_ids, 2u);
+  ASSERT_EQ(closed_bids.size(), 1u);
+  EXPECT_EQ(closed_bids[0], bid1);
+
+  // Version mismatch on ino=20 evicts stale pooled bid2 and opens fresh bid.
+  int32_t bid2_new = 0;
+  ASSERT_TRUE(tracker.try_attach(20, 2002, "v2", open_fn, close_fn, &bid2_new,
+                                 false, &conflict));
+  EXPECT_NE(bid2_new, bid2);
+  ASSERT_EQ(closed_bids.size(), 2u);
+  EXPECT_EQ(closed_bids[1], bid2);
+  tracker.on_release(2002, close_fn);
+
+  // Writable attach on ino=30 evicts idle RO bid3, and releasing write-pt
+  // closes immediately (never pooled).
+  int32_t bid3_w = 0;
+  ASSERT_TRUE(tracker.try_attach(30, 3002, "w1", open_fn, close_fn, &bid3_w,
+                                 /*is_write_pt=*/true, &conflict));
+  ASSERT_EQ(closed_bids.size(), 3u);
+  EXPECT_EQ(closed_bids[2], bid3);
+  tracker.on_release(3002, close_fn);
+  ASSERT_EQ(closed_bids.size(), 4u);
+  EXPECT_EQ(closed_bids[3], bid3_w);
+
+  // Drain remaining pooled entry (ino=20 -> bid2_new).
+  tracker.drain_idle_pool(close_fn);
+  EXPECT_EQ(tracker.stats().pooled_backing_ids, 0u);
+  ASSERT_EQ(closed_bids.size(), 5u);
+  EXPECT_EQ(closed_bids[4], bid2_new);
+}
+
+// P1-2, P1-3, P1-4: Write-passthrough seeding for 100%-cached cloud files
+// opened O_RDWR, notify_kernel_store guards, O_TMPFILE lifecycle, and lseek.
+TEST(FuseEvolutionTest, P1_2_3_4_CachedRwPassthroughTmpfileAndLseek) {
+  auto *ops = get_fuse_ll_oper();
+  ASSERT_NE(ops->lseek, nullptr);
+#if FUSE_VERSION >= FUSE_MAKE_VERSION(3, 18)
+  ASSERT_NE(ops->tmpfile, nullptr);
+#endif
+
+  std::string tmp = make_temp_dir("p1_rwpt");
+  ASSERT_FALSE(tmp.empty());
+
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = time(nullptr) + 3600;
+  cfg.root_folder_id = "root";
+  cfg.read_cache = true;
+  cfg.read_cache_dir = tmp + "/rcache";
+  cfg.read_cache_max_bytes = 32ULL * 1024 * 1024;
+  cfg.fast_list = false;
+  cfg.change_poll_interval_sec = 0;
+  cfg.persist_meta_cache = false;
+  cfg.async_writeback = false;
+  cfg.dir_cache_ttl_sec = 30;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp);
+  auto api_uptr = std::make_unique<FuseEvoMockApi>();
+  auto *api = api_uptr.get();
+  api->file_data_.assign(128 * 1024, 'A');
+  for (size_t i = 0; i < api->file_data_.size(); ++i) {
+    api->file_data_[i] = static_cast<char>('A' + (i % 26));
+  }
+  api->file_item_.id = "file-rwpt";
+  api->file_item_.parent_id = "root";
+  api->file_item_.name = "cached.dat";
+  api->file_item_.is_dir = false;
+  api->file_item_.size = api->file_data_.size();
+  api->file_item_.mtime = {1700000000, 0};  // old mtime (>1s ago)
+  api->file_item_.btime = {1699990000, 0};
+  api->file_item_.version = "v_cached";
+
+  // Pre-seed SparseReadCache with 100% of cached.dat.
+  ASSERT_NE(shared->read_cache, nullptr);
+  std::string rkey = clouddrive::SparseReadCache::make_key(
+      clouddrive::Provider::kGoogleDrive, api->file_item_.id,
+      api->file_item_.version);
+  ASSERT_EQ(shared->read_cache->write_aligned_blocks(
+                rkey, api->file_item_.id, api->file_data_.size(), 0,
+                api->file_data_.data(), api->file_data_.size()),
+            0);
+
+  ObjStoreOptions store_opts;
+  store_opts.cloud_drive_shared = shared;
+  auto *cd_store =
+      new clouddrive::CloudDriveStore(shared, std::move(api_uptr), store_opts);
+  auto *executor = new photon::Executor(photon::INIT_EVENT_DEFAULT,
+                                        photon::INIT_IO_NONE);
+  BackgroundVCpuEnv bg_env;
+  bg_env.bg_obj_store_env = new BGVCpuObjStoreEnv();
+  bg_env.bg_obj_store_env->add_obj_store_env(executor, cd_store);
+
+  OssFsOptions fs_opts;
+  fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+  fs_opts.attr_timeout = 30;
+  fs_opts.temp_dir = tmp + "/staging";
+  fs::create_directories(fs_opts.temp_dir);
+  fs_opts.temp_dir_free_bytes = 0;
+  fs_opts.enable_admin_server = false;
+
+  {
+    OssFs ossfs(fs_opts, bg_env);
+    ASSERT_EQ(ossfs.init(), 0);
+
+    // 1) P1-2: Open existing 100%-cached cloud file O_RDWR (no O_TRUNC),
+    // verify try_open_write_passthrough_backing_fd() clones full content into
+    // staging_fd and returns a live R/W backing fd!
+    uint64_t nodeid = 0;
+    struct stat st {};
+    ASSERT_EQ(ossfs.lookup(1, "cached.dat", &nodeid, &st), 0);
+
+    void *fh = nullptr;
+    bool keep_cache = false;
+    ASSERT_EQ(ossfs.open(nodeid, O_RDWR, &fh, &keep_cache), 0);
+    int bfd = -1;
+    std::string pt_ver;
+    ASSERT_EQ(ossfs.try_open_write_passthrough_backing_fd(nodeid, fh, O_RDWR,
+                                                          &bfd, &pt_ver),
+              0);
+    ASSERT_GE(bfd, 0);
+    EXPECT_FALSE(pt_ver.empty());
+
+    std::string readback(api->file_data_.size(), '\0');
+    ASSERT_EQ(::pread(bfd, readback.data(), readback.size(), 0),
+              static_cast<ssize_t>(api->file_data_.size()));
+    EXPECT_EQ(readback, api->file_data_);
+
+    // Untouched O_RDWR handle has clean mtime & skips upload on release (mock
+    // upload_replace returns -ENOSYS, so release() == 0 proves 0 upload!).
+    ::close(bfd);
+    ASSERT_EQ(ossfs.release(nodeid, fh), 0);
+
+    // 2) P1-4: lseek SEEK_DATA / SEEK_HOLE on regular cloud file.
+    EXPECT_EQ(ossfs.lseek(nodeid, nullptr, 0, SEEK_DATA), 0);
+    EXPECT_EQ(ossfs.lseek(nodeid, nullptr, 4096, SEEK_DATA), 4096);
+    EXPECT_EQ(ossfs.lseek(nodeid, nullptr, 0, SEEK_HOLE),
+              static_cast<off_t>(api->file_data_.size()));
+    EXPECT_EQ(ossfs.lseek(nodeid, nullptr,
+                          static_cast<off_t>(api->file_data_.size()), SEEK_DATA),
+              -ENXIO);
+    EXPECT_EQ(ossfs.lseek(nodeid, nullptr, 0, SEEK_SET), -EINVAL);
+
+    // 3) P1-4: O_TMPFILE creates unlinked (st_nlink == 0) staging file,
+    // supports sparse write + SEEK_HOLE/SEEK_DATA, and discards cleanly on
+    // release without attempting any remote upload.
+    uint64_t tmp_ino = 0;
+    struct stat tmp_st {};
+    void *tmp_fh = nullptr;
+    ASSERT_EQ(ossfs.tmpfile(1, O_RDWR | O_TMPFILE, 0600, 0, 0, 0022, &tmp_ino,
+                            &tmp_st, &tmp_fh),
+              0);
+    EXPECT_GT(tmp_ino, 1u);
+    EXPECT_EQ(tmp_st.st_nlink, 0u);
+    ASSERT_NE(tmp_fh, nullptr);
+
+    const char head[] = "HEAD";
+    const char tail[] = "TAIL";
+    ASSERT_EQ(ossfs.write(tmp_ino, tmp_fh, head, 4, 0), 4);
+    ASSERT_EQ(ossfs.write(tmp_ino, tmp_fh, tail, 4, 256 * 1024), 4);
+
+    off_t hole_off = ossfs.lseek(tmp_ino, tmp_fh, 0, SEEK_HOLE);
+    EXPECT_GT(hole_off, 0);
+    EXPECT_LT(hole_off, 256 * 1024);
+    off_t next_data = ossfs.lseek(tmp_ino, tmp_fh, hole_off, SEEK_DATA);
+    EXPECT_GE(next_data, hole_off);
+    EXPECT_LE(next_data, 256 * 1024);
+
+    ASSERT_EQ(ossfs.release(tmp_ino, tmp_fh), 0);
+    ASSERT_EQ(ossfs.forget(tmp_ino, 1), 0);
+
+    // 4) P1-3: notify_kernel_store validation without live FUSE session.
+    const char sample[] = "page";
+    EXPECT_EQ(ossfs.notify_kernel_store(nodeid, 0, sample, sizeof(sample)),
+              -ENOTCONN);
+  }
+
+  delete bg_env.bg_obj_store_env;
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
+// P1-5: 4 MiB max_write negotiation + CloudDrive streaming_upload_min_size.
+TEST(FuseEvolutionTest, P1_5_MaxWrite4MiBAndStreamingUploadMinSize) {
+  // Verify 4 MiB max_write (1024 pages) negotiates cleanly.
+  auto *ops = get_fuse_ll_oper();
+  FuseLLOptions opts;
+  opts.mountpoint.clear();
+  opts.max_write = 4U * 1024U * 1024U;
+  opts.io_uring = FuseIoUringMode::kOff;
+  opts.passthrough = false;
+  opts.ignore_open_flags = true;
+  opts.notify_store = true;
+  set_fuse_ll_options(opts);
+
+  struct PaddedConnInfo {
+    struct fuse_conn_info conn {};
+    uint8_t session_tail[4096] = {};
+  };
+  PaddedConnInfo padded;
+  padded.conn.proto_major = 7;
+  padded.conn.proto_minor = 42;
+#ifdef FUSE_CAP_PASSTHROUGH
+  padded.conn.capable_ext = 0xFFFFFFFFFFFFFFFFULL;
+#else
+  padded.conn.capable = 0xFFFFFFFFU;
+#endif
+  ops->init(nullptr, &padded.conn);
+  FuseNegotiatedCaps caps = get_fuse_negotiated_caps();
+  EXPECT_EQ(caps.max_write, 4U * 1024U * 1024U);
+  EXPECT_TRUE(caps.ignore_open_flags);
+  EXPECT_TRUE(caps.notify_store);
+  ops->destroy(nullptr);
+
+  // Verify CloudDriveConfig JSON parse/serialize & threshold check for
+  // streaming_upload_min_size.
+  std::string tmp = make_temp_dir("p1_stream_min");
+  ASSERT_FALSE(tmp.empty());
+  std::string cfg_path = tmp + "/cfg.json";
+  {
+    std::ofstream ofs(cfg_path);
+    ofs << R"({
+      "provider": "gdrive",
+      "client_id": "cid",
+      "client_secret": "csec",
+      "refresh_token": "rt",
+      "access_token": "tok",
+      "streaming_upload": true,
+      "streaming_upload_min_size": 8388608
+    })";
+  }
+  clouddrive::CloudDriveConfig parsed;
+  std::string err;
+  ASSERT_EQ(clouddrive::load_cloud_drive_config(cfg_path, &parsed, &err), 0)
+      << err;
+  EXPECT_TRUE(parsed.streaming_upload);
+  EXPECT_EQ(parsed.streaming_upload_min_size, 8388608ULL);
+  std::string serialized = parsed.to_json();
+  EXPECT_NE(serialized.find("\"streaming_upload_min_size\": 8388608"),
+            std::string::npos);
+
+  class StreamingApi : public FuseEvoMockApi {
+   public:
+    bool supports_streaming_upload(uint64_t /*known_total*/) const override {
+      return true;
+    }
+  };
+  ASSERT_EQ(parsed.finalize(&err), 0) << err;
+  auto shared = clouddrive::make_cloud_drive_shared(parsed, {}, tmp);
+  ObjStoreOptions sopts;
+  sopts.cloud_drive_shared = shared;
+  clouddrive::CloudDriveStore store(shared, std::make_unique<StreamingApi>(),
+                                    sopts);
+  EXPECT_TRUE(store.supports_cloud_streaming_upload(1));   // capability probe
+  EXPECT_TRUE(store.supports_cloud_streaming_upload(0));   // unknown length
+  EXPECT_FALSE(store.supports_cloud_streaming_upload(4ULL * 1024 * 1024));
+  EXPECT_TRUE(store.supports_cloud_streaming_upload(8ULL * 1024 * 1024));
+  void *sctx = nullptr;
+  EXPECT_EQ(store.begin_cloud_streaming_upload("/small.bin", 1024 * 1024, &sctx),
+            -EOPNOTSUPP);
+
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 }  // namespace OssFileSystem
