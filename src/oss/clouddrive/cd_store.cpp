@@ -956,7 +956,91 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     }
     out += "\"socketio_connected\":" +
            std::string(sio_conn ? "true" : "false") + ",";
-    out += "\"socketio_notifications\":" + std::to_string(sio_notifs);
+    out += "\"socketio_notifications\":" + std::to_string(sio_notifs) + ",";
+    const uint64_t app_rd_b = app_read_bytes.load(std::memory_order_relaxed);
+    const uint64_t app_rd_n = app_read_requests.load(std::memory_order_relaxed);
+    const uint64_t http_dl_b = pacer ? pacer->http_download_bytes() : 0;
+    const uint64_t http_dl_n = pacer ? pacer->http_download_requests() : 0;
+    const uint64_t http_meta_n = pacer ? pacer->http_meta_requests() : 0;
+    const uint64_t http_redirs = pacer ? pacer->http_redirects() : 0;
+    const uint64_t rl_wait_ms = pacer ? (pacer->rate_limit_wait_us() / 1000ULL) : 0;
+    const uint64_t rl_retries = pacer ? pacer->rate_limit_retries() : 0;
+    char amp_buf[32];
+    const double read_amp =
+        (app_rd_b > 0)
+            ? (static_cast<double>(http_dl_b) / static_cast<double>(app_rd_b))
+            : 0.0;
+    std::snprintf(amp_buf, sizeof(amp_buf), "%.3f", read_amp);
+    out += "\"app_read_bytes\":" + std::to_string(app_rd_b) + ",";
+    out += "\"app_read_requests\":" + std::to_string(app_rd_n) + ",";
+    out += "\"http_download_bytes\":" + std::to_string(http_dl_b) + ",";
+    out += "\"http_download_requests\":" + std::to_string(http_dl_n) + ",";
+    out += "\"http_meta_requests\":" + std::to_string(http_meta_n) + ",";
+    out += "\"http_redirects\":" + std::to_string(http_redirs) + ",";
+    out += "\"read_amplification\":" + std::string(amp_buf) + ",";
+    out += "\"rate_limit_wait_ms\":" + std::to_string(rl_wait_ms) + ",";
+    out += "\"rate_limit_retries\":" + std::to_string(rl_retries) + ",";
+    out += "\"dlink_hits\":" +
+           std::to_string(download_urls ? download_urls->hits() : 0) + ",";
+    out += "\"dlink_misses\":" +
+           std::to_string(download_urls ? download_urls->misses() : 0) + ",";
+    out += "\"dlink_refreshes\":" +
+           std::to_string(download_urls ? download_urls->refreshes() : 0) + ",";
+    out += "\"dlink_invalidations\":" +
+           std::to_string(download_urls ? download_urls->invalidations() : 0) +
+           ",";
+    out += "\"download_verify_pass\":" +
+           std::to_string(download_verify_pass.load(std::memory_order_relaxed)) +
+           ",";
+    out += "\"download_verify_fail\":" +
+           std::to_string(download_verify_fail.load(std::memory_order_relaxed)) +
+           ",";
+    out += "\"download_verify_skipped\":" +
+           std::to_string(
+               download_verify_skipped.load(std::memory_order_relaxed));
+    const auto ft = get_fuse_telemetry_snapshot();
+    if (ft.valid) {
+      const uint64_t total_fops = ft.uring_ops + ft.dev_fuse_ops;
+      char ur_buf[32];
+      const double uring_ratio =
+          (total_fops > 0) ? (static_cast<double>(ft.uring_ops) /
+                              static_cast<double>(total_fops))
+                           : 0.0;
+      std::snprintf(ur_buf, sizeof(ur_buf), "%.4f", uring_ratio);
+      out += ",\"fuse_uring_negotiated\":" +
+             std::string(ft.uring_negotiated ? "true" : "false");
+      out += ",\"fuse_uring_bufpool_negotiated\":" +
+             std::string(ft.uring_bufpool_negotiated ? "true" : "false");
+      out += ",\"fuse_uring_kmbuf_negotiated\":" +
+             std::string(ft.uring_kmbuf_negotiated ? "true" : "false");
+      out += ",\"fuse_uring_ops\":" + std::to_string(ft.uring_ops);
+      out += ",\"fuse_dev_fuse_ops\":" + std::to_string(ft.dev_fuse_ops);
+      out += ",\"fuse_uring_ratio\":" + std::string(ur_buf);
+      out += ",\"fuse_uring_async_offloaded\":" +
+             std::to_string(ft.uring_async_offloaded);
+      out += ",\"fuse_uring_async_inline_fallbacks\":" +
+             std::to_string(ft.uring_async_inline_fallbacks);
+      out += ",\"fuse_uring_async_workers\":" +
+             std::to_string(ft.uring_async_workers);
+      out += ",\"fuse_pt_attach_hits\":" + std::to_string(ft.pt_attach_hits);
+      out += ",\"fuse_pt_attach_reuses\":" +
+             std::to_string(ft.pt_attach_reuses);
+      out += ",\"fuse_pt_attach_misses\":" +
+             std::to_string(ft.pt_attach_misses);
+      out += ",\"fuse_pt_active_backing_ids\":" +
+             std::to_string(ft.pt_active_backing_ids);
+      out += ",\"fuse_pt_pooled_backing_ids\":" +
+             std::to_string(ft.pt_pooled_backing_ids);
+      out += ",\"fuse_pt_pool_reuses\":" + std::to_string(ft.pt_pool_reuses);
+      out += ",\"fuse_pt_pool_evictions\":" +
+             std::to_string(ft.pt_pool_evictions);
+      out += ",\"fuse_pt_active_handles\":" +
+             std::to_string(ft.pt_active_handles);
+      out += ",\"fuse_pt_peak_backing_ids\":" +
+             std::to_string(ft.pt_peak_active_backing_ids);
+      out += ",\"fuse_pt_peak_handles\":" +
+             std::to_string(ft.pt_peak_active_handles);
+    }
     out += "}\n";
     return out;
   }
@@ -1913,6 +1997,51 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
                static_cast<uint64_t>(mpm.cached_level()));
           emit("ossfs2_cd_mem_budget_bytes", mpm.budget_bytes());
           emit("ossfs2_cd_mem_usage_bytes", mpm.last_usage_bytes());
+          emit("ossfs2_cd_app_read_bytes_total",
+               raw->app_read_bytes.load(std::memory_order_relaxed));
+          emit("ossfs2_cd_app_read_requests_total",
+               raw->app_read_requests.load(std::memory_order_relaxed));
+          emit("ossfs2_cd_http_download_bytes_total",
+               raw->pacer ? raw->pacer->http_download_bytes() : 0);
+          emit("ossfs2_cd_http_download_requests_total",
+               raw->pacer ? raw->pacer->http_download_requests() : 0);
+          emit("ossfs2_cd_http_meta_requests_total",
+               raw->pacer ? raw->pacer->http_meta_requests() : 0);
+          emit("ossfs2_cd_http_redirects_total",
+               raw->pacer ? raw->pacer->http_redirects() : 0);
+          emit("ossfs2_cd_rate_limit_wait_ms_total",
+               raw->pacer ? (raw->pacer->rate_limit_wait_us() / 1000ULL) : 0);
+          emit("ossfs2_cd_rate_limit_retries_total",
+               raw->pacer ? raw->pacer->rate_limit_retries() : 0);
+          emit("ossfs2_cd_dlink_hits_total",
+               raw->download_urls ? raw->download_urls->hits() : 0);
+          emit("ossfs2_cd_dlink_misses_total",
+               raw->download_urls ? raw->download_urls->misses() : 0);
+          emit("ossfs2_cd_dlink_refreshes_total",
+               raw->download_urls ? raw->download_urls->refreshes() : 0);
+          emit("ossfs2_cd_dlink_invalidations_total",
+               raw->download_urls ? raw->download_urls->invalidations() : 0);
+          emit("ossfs2_cd_download_verify_pass_total",
+               raw->download_verify_pass.load(std::memory_order_relaxed));
+          emit("ossfs2_cd_download_verify_fail_total",
+               raw->download_verify_fail.load(std::memory_order_relaxed));
+          const auto ft = get_fuse_telemetry_snapshot();
+          if (ft.valid) {
+            emit("ossfs2_fuse_uring_ops_total", ft.uring_ops);
+            emit("ossfs2_fuse_dev_fuse_ops_total", ft.dev_fuse_ops);
+            emit("ossfs2_fuse_uring_async_offloaded_total",
+                 ft.uring_async_offloaded);
+            emit("ossfs2_fuse_uring_async_inline_fallbacks_total",
+                 ft.uring_async_inline_fallbacks);
+            emit("ossfs2_fuse_pt_attach_hits_total", ft.pt_attach_hits);
+            emit("ossfs2_fuse_pt_pool_reuses_total", ft.pt_pool_reuses);
+            emit("ossfs2_fuse_pt_pool_evictions_total", ft.pt_pool_evictions);
+            emit("ossfs2_fuse_pt_active_backing_ids", ft.pt_active_backing_ids);
+            emit("ossfs2_fuse_pt_pooled_backing_ids", ft.pt_pooled_backing_ids);
+            emit("ossfs2_fuse_pt_peak_backing_ids",
+                 ft.pt_peak_active_backing_ids);
+            emit("ossfs2_fuse_pt_peak_handles", ft.pt_peak_active_handles);
+          }
           if (raw->hedged_reads) {
             emit("ossfs2_cd_hedged_reads_fired_total",
                  raw->hedged_reads->hedges_fired());
@@ -4745,6 +4874,10 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
       if (fr < 0) return fr;
       if (!fallback_direct) {
         maybe_record_discovered_md5(norm, item);
+        if (shared_->read_cache->is_fully_cached(rc_key, item.size)) {
+          int vr = verify_full_cache_if_needed(item, rc_key);
+          if (vr < 0) return vr;
+        }
         auto cache_t1 = std::chrono::steady_clock::now();
         ssize_t hit = shared_->read_cache->read_to_iov(
             rc_key, item.size, static_cast<uint64_t>(offset), iov, iovcnt,
@@ -4836,6 +4969,11 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
   shared_->record_op_timing("read", path, total_us, meta_us, cache_us, net_us,
                             final_ret);
   if (final_ret >= 0) {
+    if (final_ret > 0) {
+      shared_->app_read_bytes.fetch_add(static_cast<uint64_t>(final_ret),
+                                        std::memory_order_relaxed);
+    }
+    shared_->app_read_requests.fetch_add(1, std::memory_order_relaxed);
     REPORT_ALL_METRIC_SUCCESSFUL(oss_read, Metric::kOssMetrics, time_before_req,
                                  static_cast<uint64_t>(final_ret));
   } else {
@@ -4927,6 +5065,10 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
       if (fr < 0) return fr;
       if (!fallback_direct) {
         maybe_record_discovered_md5(norm, item);
+        if (shared_->read_cache->is_fully_cached(rc_key, item.size)) {
+          int vr = verify_full_cache_if_needed(item, rc_key);
+          if (vr < 0) return vr;
+        }
         ssize_t hit = shared_->read_cache->read_to_fd(
             rc_key, item.size, fd, fd_offset, static_cast<uint64_t>(obj_offset),
             count, /*count_hit=*/false);
@@ -4992,6 +5134,11 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
   return -ENOENT;
   }();
   if (final_ret >= 0) {
+    if (final_ret > 0) {
+      shared_->app_read_bytes.fetch_add(static_cast<uint64_t>(final_ret),
+                                        std::memory_order_relaxed);
+    }
+    shared_->app_read_requests.fetch_add(1, std::memory_order_relaxed);
     REPORT_ALL_METRIC_SUCCESSFUL(oss_read_to_disk, Metric::kOssMetrics,
                                  time_before_req,
                                  static_cast<uint64_t>(final_ret));
@@ -7193,9 +7340,15 @@ ssize_t CloudDriveStore::try_get_cached_read_fd(std::string_view path,
   }
   std::string key = SparseReadCache::make_key(
       api_->provider(), item.effective_id(), item.version);
-  return shared_->read_cache->open_cached_range_fd(
+  ssize_t got = shared_->read_cache->open_cached_range_fd(
       key, item.size, static_cast<uint64_t>(offset), size, fd_out, fd_off_out,
       true);
+  if (got > 0) {
+    shared_->app_read_bytes.fetch_add(static_cast<uint64_t>(got),
+                                      std::memory_order_relaxed);
+    shared_->app_read_requests.fetch_add(1, std::memory_order_relaxed);
+  }
+  return got;
 }
 
 int CloudDriveStore::try_open_full_read_cache_fd(std::string_view path,
@@ -7217,6 +7370,10 @@ int CloudDriveStore::try_open_full_read_cache_fd(std::string_view path,
   }
   std::string key = SparseReadCache::make_key(
       api_->provider(), item.effective_id(), item.version);
+  if (shared_->read_cache->is_fully_cached(key, item.size) &&
+      verify_full_cache_if_needed(item, key) < 0) {
+    return -ENOENT;
+  }
   int r = shared_->read_cache->open_fully_cached_fd(key, item.size, fd_out,
                                                     true);
   if (r == 0) {
@@ -7247,6 +7404,10 @@ int CloudDriveStore::try_get_cached_xattr(std::string_view path,
     }
     std::string key = SparseReadCache::make_key(
         api_->provider(), item.effective_id(), item.version);
+    if (shared_->read_cache->is_fully_cached(key, item.size) &&
+        verify_full_cache_if_needed(item, key) < 0) {
+      return -ENODATA;
+    }
     std::string local_path;
     if (!shared_->read_cache->get_fully_cached_file_path(
             key, item.size, &local_path, true)) {
@@ -7926,6 +8087,178 @@ int CloudDriveStore::flush_background_work(bool for_unmount) {
     report_journal_backlog_metrics(shared_->journal.get());
     shared_->save_meta_cache_if_dirty(false);
   }
+  return 0;
+}
+
+namespace {
+
+std::mutex g_fuse_telemetry_mu;
+FuseTelemetryProvider g_fuse_telemetry_provider;
+
+class ReadCacheUploadSource : public UploadSource {
+ public:
+  ReadCacheUploadSource(SparseReadCache *cache, const std::string &key,
+                        uint64_t size)
+      : cache_(cache), key_(key), size_(size) {}
+  uint64_t size() const override {
+    return size_;
+  }
+  ssize_t pread(void *buf, size_t n, uint64_t offset) override {
+    if (!cache_ || offset >= size_) return 0;
+    size_t want = std::min<size_t>(n, static_cast<size_t>(size_ - offset));
+    struct iovec iov {};
+    iov.iov_base = buf;
+    iov.iov_len = want;
+    return cache_->read_to_iov(key_, size_, offset, &iov, 1,
+                               /*count_hit=*/false);
+  }
+
+ private:
+  SparseReadCache *cache_;
+  std::string key_;
+  uint64_t size_;
+};
+
+bool is_office_filename_for_verify(std::string_view name) {
+  auto dot = name.rfind('.');
+  if (dot == std::string_view::npos) return false;
+  std::string ext = to_lower_ascii(name.substr(dot));
+  return ext == ".docx" || ext == ".xlsx" || ext == ".pptx" || ext == ".docm" ||
+         ext == ".xlsm" || ext == ".pptm" || ext == ".odt" || ext == ".ods" ||
+         ext == ".odp";
+}
+
+}  // namespace
+
+void set_fuse_telemetry_provider(FuseTelemetryProvider provider) {
+  std::lock_guard<std::mutex> lk(g_fuse_telemetry_mu);
+  g_fuse_telemetry_provider = std::move(provider);
+}
+
+FuseTelemetrySnapshot get_fuse_telemetry_snapshot() {
+  FuseTelemetryProvider fn;
+  {
+    std::lock_guard<std::mutex> lk(g_fuse_telemetry_mu);
+    fn = g_fuse_telemetry_provider;
+  }
+  return fn ? fn() : FuseTelemetrySnapshot{};
+}
+
+int CloudDriveStore::verify_full_cache_if_needed(const DriveItem &item,
+                                                 const std::string &rc_key) {
+  if (!shared_ || !shared_->read_cache || rc_key.empty() || item.size == 0) {
+    return 0;
+  }
+  if (shared_->read_cache->is_entry_verified(rc_key)) {
+    return 0;
+  }
+  if (shared_->config.skip_hash_check || item.skip_checksum ||
+      !item.export_mime.empty() ||
+      (shared_->crypt && shared_->crypt->valid()) ||
+      (api_->provider() == Provider::kOneDrive &&
+       shared_->config.ignore_office_hash &&
+       is_office_filename_for_verify(item.name))) {
+    shared_->read_cache->mark_entry_verified(rc_key);
+    shared_->download_verify_skipped.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+
+  const Provider p = api_->provider();
+  enum class Algo { kNone, kSha256, kMd5, kQuickXor, kSha1, kCrc32 };
+  Algo algo = Algo::kNone;
+  std::string expected;
+  if (p == Provider::kOneDrive) {
+    if (is_quick_xor_hash(item.content_hash)) {
+      algo = Algo::kQuickXor;
+      expected = item.content_hash;
+    } else if (is_hex_sha256(item.sha256_hash)) {
+      algo = Algo::kSha256;
+      expected = item.sha256_hash;
+    } else if (is_hex_sha1(item.sha1_hash)) {
+      algo = Algo::kSha1;
+      expected = item.sha1_hash;
+    } else if (is_hex_crc32(item.crc32_hash)) {
+      algo = Algo::kCrc32;
+      expected = item.crc32_hash;
+    }
+  } else if (p == Provider::kGoogleDrive) {
+    if (is_hex_sha256(item.sha256_hash)) {
+      algo = Algo::kSha256;
+      expected = item.sha256_hash;
+    } else if (is_hex_md5(item.content_hash)) {
+      algo = Algo::kMd5;
+      expected = item.content_hash;
+    } else if (is_hex_sha1(item.sha1_hash)) {
+      algo = Algo::kSha1;
+      expected = item.sha1_hash;
+    }
+  } else if (p == Provider::kBaidu) {
+    constexpr uint64_t kBaiduSingleSliceMax = 4ULL * 1024 * 1024;
+    if (is_hex_md5(item.local_content_md5)) {
+      algo = Algo::kMd5;
+      expected = item.local_content_md5;
+    } else if (item.size <= kBaiduSingleSliceMax &&
+               is_hex_md5(item.content_hash)) {
+      algo = Algo::kMd5;
+      expected = item.content_hash;
+    }
+  }
+
+  if (algo == Algo::kNone) {
+    shared_->read_cache->mark_entry_verified(rc_key);
+    shared_->download_verify_skipped.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+
+  ReadCacheUploadSource src(shared_->read_cache.get(), rc_key, item.size);
+  std::string actual;
+  int hr = 0;
+  const char *algo_name = "";
+  bool matched = false;
+  switch (algo) {
+    case Algo::kSha256:
+      algo_name = "sha256";
+      hr = compute_sha256_hex(&src, 0, item.size, &actual);
+      matched = (hr == 0) && ascii_equals_ignore_case(actual, expected);
+      break;
+    case Algo::kMd5:
+      algo_name = "md5";
+      hr = compute_md5_hex(&src, 0, item.size, &actual);
+      matched = (hr == 0) && ascii_equals_ignore_case(actual, expected);
+      break;
+    case Algo::kQuickXor:
+      algo_name = "quickxor";
+      hr = compute_quick_xor_hash(&src, &actual);
+      matched = (hr == 0) && (actual == expected);
+      break;
+    case Algo::kSha1:
+      algo_name = "sha1";
+      hr = compute_sha1_hex(&src, 0, item.size, &actual);
+      matched = (hr == 0) && ascii_equals_ignore_case(actual, expected);
+      break;
+    case Algo::kCrc32:
+      algo_name = "crc32";
+      hr = compute_crc32_hex(&src, 0, item.size, &actual);
+      matched = (hr == 0) && ascii_equals_ignore_case(actual, expected);
+      break;
+    case Algo::kNone:
+      return 0;
+  }
+  if (hr < 0) {
+    // Entry was concurrently evicted from SparseReadCache while hashing; not a
+    // checksum mismatch.
+    return 0;
+  }
+  if (!matched) {
+    LOG_WARN(
+        "cloud drive download checksum mismatch for ` (id=`, algo=`, expected=`, actual=`); evicting corrupted cache entry",
+        item.name, item.effective_id(), algo_name, expected, actual);
+    shared_->read_cache->invalidate_key(rc_key);
+    shared_->download_verify_fail.fetch_add(1, std::memory_order_relaxed);
+    return -EIO;
+  }
+  shared_->read_cache->mark_entry_verified(rc_key);
+  shared_->download_verify_pass.fetch_add(1, std::memory_order_relaxed);
   return 0;
 }
 

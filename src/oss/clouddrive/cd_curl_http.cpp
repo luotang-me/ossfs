@@ -683,8 +683,10 @@ class CurlHttpTransport final : public IHttpTransport {
         if (job) {
           long code = 0;
           long http_ver = 0;
+          long redir_cnt = 0;
           curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code);
           curl_easy_getinfo(easy, CURLINFO_HTTP_VERSION, &http_ver);
+          curl_easy_getinfo(easy, CURLINFO_REDIRECT_COUNT, &redir_cnt);
 #ifdef CURLINFO_EARLYDATA_SENT_T
           curl_off_t ed_sent = 0;
           if (curl_easy_getinfo(easy, CURLINFO_EARLYDATA_SENT_T, &ed_sent) ==
@@ -694,6 +696,9 @@ class CurlHttpTransport final : public IHttpTransport {
           }
 #endif
           job->resp->status = static_cast<int>(code);
+          if (redir_cnt > 0) {
+            job->resp->redirects_followed = static_cast<uint32_t>(redir_cnt);
+          }
           job->http_version = http_ver;
           job->result = res;
         }
@@ -1431,8 +1436,10 @@ class CurlHttpTransport final : public IHttpTransport {
           if (msg->msg == CURLMSG_DONE && msg->easy_handle == job->easy) {
             long code = 0;
             long http_ver = 0;
+            long redir_cnt = 0;
             curl_easy_getinfo(job->easy, CURLINFO_RESPONSE_CODE, &code);
             curl_easy_getinfo(job->easy, CURLINFO_HTTP_VERSION, &http_ver);
+            curl_easy_getinfo(job->easy, CURLINFO_REDIRECT_COUNT, &redir_cnt);
 #ifdef CURLINFO_EARLYDATA_SENT_T
             curl_off_t ed_sent = 0;
             if (curl_easy_getinfo(job->easy, CURLINFO_EARLYDATA_SENT_T,
@@ -1442,6 +1449,9 @@ class CurlHttpTransport final : public IHttpTransport {
             }
 #endif
             resp.status = static_cast<int>(code);
+            if (redir_cnt > 0) {
+              resp.redirects_followed = static_cast<uint32_t>(redir_cnt);
+            }
             job->http_version = http_ver;
             job->result = msg->data.result;
             *done_out = true;

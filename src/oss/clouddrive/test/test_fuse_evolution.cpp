@@ -888,5 +888,201 @@ TEST(FuseEvolutionTest, P3_2_FuseSystemProbeTextAndJson) {
   EXPECT_NE(js.find("\"recommended_mount_flags\":"), std::string::npos);
 }
 
+// Ch 20.1/20.3/20.5: Read amplification, redirect/dlink/429, and FUSE
+// io_uring / backing_id peak FD observability in cd-status JSON.
+TEST(FuseEvolutionTest, Ch20_ObservabilityReadAmpAndFuseTelemetry) {
+  std::string tmp = make_temp_dir("ossfs2_ch20_obs_");
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = time(nullptr) + 3600;
+  cfg.root_folder_id = "root";
+  cfg.read_cache = true;
+  cfg.read_cache_dir = tmp + "/rc";
+  cfg.fast_list = false;
+  cfg.change_poll_interval_sec = 0;
+  cfg.persist_meta_cache = false;
+  cfg.async_writeback = false;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp);
+  ASSERT_NE(shared->pacer, nullptr);
+  ASSERT_NE(shared->download_urls, nullptr);
+
+  // Simulate 64 KiB app read served by 1 MiB HTTP download (16.0x amp),
+  // 2 redirects, 1 dlink miss + 1 refresh + 1 hit, and 250 ms rate-limit wait.
+  shared->app_read_bytes.store(65536, std::memory_order_relaxed);
+  shared->app_read_requests.store(1, std::memory_order_relaxed);
+  shared->pacer->record_http_download(1048576);
+  shared->pacer->record_http_meta_request();
+  shared->pacer->record_redirects(2);
+  shared->pacer->record_rate_limit_retry();
+  shared->pacer->record_rate_limit_wait_us(250000);
+
+  std::string u;
+  EXPECT_FALSE(shared->download_urls->get("f1", "v1", &u));
+  shared->download_urls->put("f1", "v1", "https://cdn.example/f1");
+  EXPECT_TRUE(shared->download_urls->get("f1", "v1", &u));
+  shared->download_urls->erase("f1");
+  EXPECT_EQ(shared->download_urls->hits(), 1u);
+  EXPECT_EQ(shared->download_urls->misses(), 1u);
+  EXPECT_EQ(shared->download_urls->refreshes(), 1u);
+  EXPECT_EQ(shared->download_urls->invalidations(), 1u);
+
+  // Verify FusePassthroughTracker peak active backing_id & handle tracking.
+  FusePassthroughTracker tracker;
+  tracker.set_idle_pool_capacity(4);
+  int next_bid = 500;
+  auto open_fn = [&](int32_t *bid_out, int *err_out) {
+    *bid_out = ++next_bid;
+    *err_out = 0;
+    return true;
+  };
+  auto close_fn = [](int32_t) {};
+  int32_t b1 = 0, b2 = 0;
+  bool conflict = false;
+  ASSERT_TRUE(tracker.try_attach(1, 10, "v1", open_fn, close_fn, &b1, false,
+                                 &conflict));
+  ASSERT_TRUE(tracker.try_attach(2, 20, "v1", open_fn, close_fn, &b2, false,
+                                 &conflict));
+  ASSERT_TRUE(tracker.try_attach(2, 21, "v1", open_fn, close_fn, &b2, false,
+                                 &conflict));
+  tracker.on_release(10, close_fn);
+  tracker.on_release(20, close_fn);
+  tracker.on_release(21, close_fn);
+  auto pst = tracker.stats();
+  EXPECT_EQ(pst.peak_active_backing_ids, 2u);
+  EXPECT_EQ(pst.peak_active_handles, 3u);
+  EXPECT_EQ(pst.active_handles, 0u);
+  EXPECT_EQ(pst.pooled_backing_ids, 2u);
+  tracker.drain_idle_pool(close_fn);
+
+  // Register mock FUSE runtime telemetry provider and inspect cd-status JSON.
+  clouddrive::set_fuse_telemetry_provider([]() {
+    clouddrive::FuseTelemetrySnapshot s;
+    s.valid = true;
+    s.uring_negotiated = true;
+    s.uring_bufpool_negotiated = true;
+    s.uring_kmbuf_negotiated = true;
+    s.uring_ops = 900;
+    s.dev_fuse_ops = 100;
+    s.uring_async_offloaded = 450;
+    s.uring_async_workers = 4;
+    s.pt_attach_hits = 12;
+    s.pt_pool_reuses = 9;
+    s.pt_peak_active_backing_ids = 7;
+    s.pt_peak_active_handles = 15;
+    return s;
+  });
+
+  std::string status = shared->handle_admin_command("cd-status");
+  clouddrive::set_fuse_telemetry_provider(nullptr);
+
+  EXPECT_NE(status.find("\"app_read_bytes\":65536"), std::string::npos);
+  EXPECT_NE(status.find("\"http_download_bytes\":1048576"), std::string::npos);
+  EXPECT_NE(status.find("\"read_amplification\":16.000"), std::string::npos);
+  EXPECT_NE(status.find("\"http_redirects\":2"), std::string::npos);
+  EXPECT_NE(status.find("\"rate_limit_wait_ms\":250"), std::string::npos);
+  EXPECT_NE(status.find("\"rate_limit_retries\":1"), std::string::npos);
+  EXPECT_NE(status.find("\"dlink_refreshes\":1"), std::string::npos);
+  EXPECT_NE(status.find("\"fuse_uring_ratio\":0.9000"), std::string::npos);
+  EXPECT_NE(status.find("\"fuse_pt_peak_backing_ids\":7"), std::string::npos);
+  EXPECT_NE(status.find("\"fuse_pt_peak_handles\":15"), std::string::npos);
+
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
+// Ch 20.4.4 (ModelScope Hub pattern): verify full downloaded cache entries
+// against remote checksum before publishing to FUSE_PASSTHROUGH / bypass.
+TEST(FuseEvolutionTest, Ch20_DownloadIntegrityVerifyBeforePublish) {
+  std::string tmp = make_temp_dir("ossfs2_ch20_verify_");
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = time(nullptr) + 3600;
+  cfg.root_folder_id = "root";
+  cfg.read_cache = true;
+  cfg.read_cache_dir = tmp + "/rc";
+  cfg.read_cache_block_size = 65536;
+  cfg.fast_list = false;
+  cfg.change_poll_interval_sec = 0;
+  cfg.persist_meta_cache = false;
+  cfg.async_writeback = false;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp);
+  auto api_uptr = std::make_unique<FuseEvoMockApi>();
+  auto *api = api_uptr.get();
+
+  // Seed payload and compute its real MD5 via IovecUploadSource.
+  api->file_data_.assign(65536, 'Z');
+  for (size_t i = 0; i < api->file_data_.size(); ++i) {
+    api->file_data_[i] = static_cast<char>('a' + (i % 26));
+  }
+  struct iovec siov {};
+  siov.iov_base = api->file_data_.data();
+  siov.iov_len = api->file_data_.size();
+  clouddrive::IovecUploadSource src(&siov, 1);
+  std::string good_md5;
+  ASSERT_EQ(clouddrive::compute_md5_hex(&src, 0, src.size(), &good_md5), 0);
+
+  api->file_item_.id = "verify-id-1";
+  api->file_item_.parent_id = "root";
+  api->file_item_.name = "good.bin";
+  api->file_item_.is_dir = false;
+  api->file_item_.size = api->file_data_.size();
+  api->file_item_.version = "v_good";
+  api->file_item_.content_hash = good_md5;
+
+  ObjStoreOptions sopts;
+  sopts.cloud_drive_shared = shared;
+  clouddrive::CloudDriveStore store(shared, std::move(api_uptr), sopts);
+
+  // 1) Matching MD5: read succeeds, verification passes once, passthrough fd
+  //    publishes cleanly.
+  std::string buf(65536, '\0');
+  struct iovec riov {buf.data(), buf.size()};
+  ASSERT_EQ(store.get_object_range("/good.bin", &riov, 1, 0), 65536);
+  EXPECT_EQ(buf, api->file_data_);
+  EXPECT_EQ(shared->download_verify_pass.load(), 1u);
+  EXPECT_EQ(shared->download_verify_fail.load(), 0u);
+
+  int pfd = -1;
+  std::string pver;
+  ASSERT_EQ(store.try_open_full_read_cache_fd("/good.bin", &pfd, &pver), 0);
+  ASSERT_GE(pfd, 0);
+  ::close(pfd);
+  // Second open uses already-verified flag (no duplicate re-hash).
+  EXPECT_EQ(shared->download_verify_pass.load(), 1u);
+
+  // 2) Corrupted download (remote hash does not match bytes delivered):
+  //    rejected with -EIO, cache entry evicted, passthrough refuses to publish!
+  api->file_item_.id = "verify-id-2";
+  api->file_item_.name = "corrupt.bin";
+  api->file_item_.version = "v_bad";
+  api->file_item_.content_hash = "00000000000000000000000000000000";
+  shared->id_cache->put("/corrupt.bin", api->file_item_);
+
+  EXPECT_EQ(store.get_object_range("/corrupt.bin", &riov, 1, 0), -EIO);
+  EXPECT_EQ(shared->download_verify_fail.load(), 1u);
+  std::string bad_key = clouddrive::SparseReadCache::make_key(
+      clouddrive::Provider::kGoogleDrive, "verify-id-2", "v_bad");
+  EXPECT_FALSE(shared->read_cache->is_fully_cached(bad_key, 65536));
+  EXPECT_EQ(store.try_open_full_read_cache_fd("/corrupt.bin", &pfd, &pver),
+            -ENOENT);
+
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 }  // namespace OssFileSystem

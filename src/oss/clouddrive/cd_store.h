@@ -104,6 +104,14 @@ struct CloudDriveShared {
                         uint64_t total_us, uint64_t meta_us,
                         uint64_t cache_us, uint64_t net_us, ssize_t res);
 
+  // Ch 20 observability: app-served read bytes vs remote HTTP downloaded bytes
+  // (read amplification) and post-download cache integrity verification stats.
+  std::atomic<uint64_t> app_read_bytes{0};
+  std::atomic<uint64_t> app_read_requests{0};
+  std::atomic<uint64_t> download_verify_pass{0};
+  std::atomic<uint64_t> download_verify_fail{0};
+  std::atomic<uint64_t> download_verify_skipped{0};
+
   // Incremental remote change polling state (single-flight across vCPUs;
   // change_mu is never held across network I/O).
   std::mutex change_mu;
@@ -565,6 +573,13 @@ class CloudDriveStore : public IObjStore {
   void wait_for_preceding_direct_read(const std::string &norm, uint64_t offset);
   void maybe_record_discovered_md5(const std::string &norm,
                                    const DriveItem &item);
+  // Verifies a 100%-cached SparseReadCache entry against the remote file hash
+  // (ModelScope Hub verify-before-publish pattern) before exposing it via
+  // FUSE_PASSTHROUGH / bypass or continuing to serve it. Returns 0 if valid or
+  // no verifiable hash exists; evicts the corrupted cache entry and returns
+  // -EIO on checksum mismatch.
+  int verify_full_cache_if_needed(const DriveItem &item,
+                                  const std::string &rc_key);
   MemoryPressureMonitor::Level check_memory_pressure();
 
   std::shared_ptr<CloudDriveShared> shared_;
@@ -574,6 +589,36 @@ class CloudDriveStore : public IObjStore {
   std::atomic<bool> shutting_down_{false};
   std::atomic<int> active_readaheads_{0};
 };
+
+// Decoupled FUSE runtime telemetry snapshot (registered by main.cpp /
+// fuse_adapter_ll.cpp so libossfs2_common stays link-independent of fuse_ll).
+struct FuseTelemetrySnapshot {
+  bool valid = false;
+  uint64_t uring_ops = 0;
+  uint64_t dev_fuse_ops = 0;
+  uint64_t uring_async_offloaded = 0;
+  uint64_t uring_async_inline_fallbacks = 0;
+  uint32_t uring_async_workers = 0;
+  uint32_t uring_async_in_flight = 0;
+  bool uring_negotiated = false;
+  bool uring_bufpool_negotiated = false;
+  bool uring_kmbuf_negotiated = false;
+  uint64_t pt_attach_hits = 0;
+  uint64_t pt_attach_reuses = 0;
+  uint64_t pt_attach_misses = 0;
+  uint64_t pt_active_backing_ids = 0;
+  uint64_t pt_pooled_backing_ids = 0;
+  uint64_t pt_pool_reuses = 0;
+  uint64_t pt_pool_evictions = 0;
+  uint64_t pt_active_handles = 0;
+  uint64_t pt_peak_active_backing_ids = 0;
+  uint64_t pt_peak_active_handles = 0;
+  bool pt_disabled = false;
+};
+
+using FuseTelemetryProvider = std::function<FuseTelemetrySnapshot()>;
+void set_fuse_telemetry_provider(FuseTelemetryProvider provider);
+FuseTelemetrySnapshot get_fuse_telemetry_snapshot();
 
 // Creates a CloudDriveStore bound to the current photon vCPU.
 IObjStore *new_cloud_drive_store(const ObjStoreOptions &opts);

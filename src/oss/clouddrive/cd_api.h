@@ -83,6 +83,19 @@ class DownloadUrlCache {
   void clear();
   size_t size();
 
+  uint64_t hits() const {
+    return hits_.load(std::memory_order_relaxed);
+  }
+  uint64_t misses() const {
+    return misses_.load(std::memory_order_relaxed);
+  }
+  uint64_t refreshes() const {
+    return refreshes_.load(std::memory_order_relaxed);
+  }
+  uint64_t invalidations() const {
+    return invalidations_.load(std::memory_order_relaxed);
+  }
+
  private:
   struct Entry {
     std::string url;
@@ -97,6 +110,10 @@ class DownloadUrlCache {
   std::mutex mu_;
   std::unordered_map<std::string, Entry> map_;
   std::unordered_set<std::string> resolving_;
+  std::atomic<uint64_t> hits_{0};
+  std::atomic<uint64_t> misses_{0};
+  std::atomic<uint64_t> refreshes_{0};
+  std::atomic<uint64_t> invalidations_{0};
 };
 
 // Process-wide client-side token-bucket TPS pacer + global throttle cooldown
@@ -127,6 +144,46 @@ class TpsPacer {
     return cooldown_events_.load(std::memory_order_relaxed);
   }
 
+  // Per-mount HTTP read-amplification, redirect, and throttle wait telemetry
+  // shared across all per-vCPU CloudApiBase instances.
+  void record_http_download(uint64_t bytes) {
+    http_download_requests_.fetch_add(1, std::memory_order_relaxed);
+    http_download_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+  }
+  void record_http_meta_request() {
+    http_meta_requests_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void record_redirects(uint64_t count) {
+    if (count > 0) http_redirects_.fetch_add(count, std::memory_order_relaxed);
+  }
+  void record_rate_limit_wait_us(uint64_t wait_us) {
+    if (wait_us > 0) {
+      rate_limit_wait_us_.fetch_add(wait_us, std::memory_order_relaxed);
+    }
+  }
+  void record_rate_limit_retry() {
+    rate_limit_retries_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  uint64_t http_download_requests() const {
+    return http_download_requests_.load(std::memory_order_relaxed);
+  }
+  uint64_t http_download_bytes() const {
+    return http_download_bytes_.load(std::memory_order_relaxed);
+  }
+  uint64_t http_meta_requests() const {
+    return http_meta_requests_.load(std::memory_order_relaxed);
+  }
+  uint64_t http_redirects() const {
+    return http_redirects_.load(std::memory_order_relaxed);
+  }
+  uint64_t rate_limit_wait_us() const {
+    return rate_limit_wait_us_.load(std::memory_order_relaxed);
+  }
+  uint64_t rate_limit_retries() const {
+    return rate_limit_retries_.load(std::memory_order_relaxed);
+  }
+
  private:
   const uint64_t rate_per_sec_;
   const uint64_t burst_;
@@ -138,6 +195,12 @@ class TpsPacer {
   std::atomic<uint64_t> cooldown_events_{0};
   std::atomic<uint32_t> fg_waiters_{0};
   std::atomic<uint32_t> stagger_seq_{0};
+  std::atomic<uint64_t> http_download_requests_{0};
+  std::atomic<uint64_t> http_download_bytes_{0};
+  std::atomic<uint64_t> http_meta_requests_{0};
+  std::atomic<uint64_t> http_redirects_{0};
+  std::atomic<uint64_t> rate_limit_wait_us_{0};
+  std::atomic<uint64_t> rate_limit_retries_{0};
 };
 
 // Process-wide global + per-host in-flight HTTP concurrency limiter.

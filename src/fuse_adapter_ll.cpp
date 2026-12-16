@@ -426,6 +426,20 @@ void drain_idle_fuse_passthrough_pool(int fuse_fd) {
 #endif
 }
 
+static std::atomic<uint64_t> g_fuse_uring_ops{0};
+static std::atomic<uint64_t> g_fuse_dev_fuse_ops{0};
+
+static inline void record_fuse_req_transport(fuse_req_t req) {
+  if (!req) return;
+#ifdef FUSE_CAP_OVER_IO_URING
+  if (fuse_req_is_uring(req)) {
+    g_fuse_uring_ops.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+#endif
+  g_fuse_dev_fuse_ops.fetch_add(1, std::memory_order_relaxed);
+}
+
 OssFileSystem::FusePassthroughTracker::Stats get_fuse_passthrough_stats() {
 #ifdef FUSE_CAP_PASSTHROUGH
   return g_passthrough_tracker.stats();
@@ -457,6 +471,25 @@ static void uring_drain_sig_handler(int sig) {
   errno = saved_errno;
 }
 #endif
+
+FuseRuntimeTelemetry get_fuse_runtime_telemetry() {
+  FuseRuntimeTelemetry t;
+  t.uring_ops = g_fuse_uring_ops.load(std::memory_order_relaxed);
+  t.dev_fuse_ops = g_fuse_dev_fuse_ops.load(std::memory_order_relaxed);
+  const auto caps = get_fuse_negotiated_caps();
+  t.uring_negotiated = caps.io_uring;
+  t.uring_bufpool_negotiated = caps.io_uring_bufpool;
+  t.uring_kmbuf_negotiated = caps.io_uring_kmbuf;
+#ifdef FUSE_CAP_OVER_IO_URING
+  const auto pst = g_uring_async_pool.stats();
+  t.uring_async_offloaded = pst.offloaded;
+  t.uring_async_inline_fallbacks = pst.inline_fallbacks;
+  t.uring_async_workers = static_cast<uint32_t>(pst.workers);
+  t.uring_async_in_flight = static_cast<uint32_t>(pst.in_flight);
+#endif
+  t.passthrough = get_fuse_passthrough_stats();
+  return t;
+}
 
 // Unified 32-bit (libfuse <= 3.16) and 64-bit (libfuse >= 3.17) capability
 // helpers so init() never mixes deprecated conn->want with conn->want_ext.
@@ -1061,6 +1094,7 @@ static inline void common_reply_entry(fuse_req_t req,
 
 static void ossfs2_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
   ScopedFuseCallbackGuard fuse_cb_guard;
+  record_fuse_req_transport(req);
   LOG_DEBUG("LOOKUP. pid: `, parent: `, name: `", get_pid(req), parent, name);
 
   DECLARE_METRIC_LATENCY(lookup, MetricsType::kFsMetrics);
@@ -1143,6 +1177,7 @@ static void ossfs2_forget_multi(fuse_req_t req, size_t count,
 static void ossfs2_getattr(fuse_req_t req, fuse_ino_t ino,
                            struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
+  record_fuse_req_transport(req);
   LOG_DEBUG("GETATTR. pid: `, ino: `", get_pid(req), ino);
 
   DECLARE_METRIC_LATENCY(getattr, MetricsType::kFsMetrics);
@@ -1170,6 +1205,7 @@ static void ossfs2_getattr(fuse_req_t req, fuse_ino_t ino,
 static void ossfs2_statx(fuse_req_t req, fuse_ino_t ino, int flags, int mask,
                          struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
+  record_fuse_req_transport(req);
   (void)mask;
   (void)fi;
   LOG_DEBUG("STATX. pid: `, ino: `, flags: `, mask: `", get_pid(req), ino,
@@ -1627,6 +1663,7 @@ static void ossfs2_tmpfile(fuse_req_t req, fuse_ino_t parent, mode_t mode,
 static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
                         struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
+  record_fuse_req_transport(req);
   LOG_DEBUG("OPEN. pid: `, ino: ` flags: `", get_pid(req), ino, fi->flags);
 
   DECLARE_METRIC_LATENCY(open, MetricsType::kFsMetrics);
@@ -1880,6 +1917,7 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
 static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
                         struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
+  record_fuse_req_transport(req);
   auto time_before_req = std::chrono::steady_clock::now();
   bool dead_fh = false;
   void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
@@ -2017,6 +2055,7 @@ static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
 static void ossfs2_write(fuse_req_t req, fuse_ino_t ino, const char *buf,
                          size_t size, off_t off, struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
+  record_fuse_req_transport(req);
   auto time_before_req = std::chrono::steady_clock::now();
   bool dead_fh = false;
   void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
@@ -2050,6 +2089,7 @@ static void ossfs2_write_buf(fuse_req_t req, fuse_ino_t ino,
                              struct fuse_bufvec *bufv, off_t off,
                              struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
+  record_fuse_req_transport(req);
   auto time_before_req = std::chrono::steady_clock::now();
   bool dead_fh = false;
   void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
@@ -2102,6 +2142,7 @@ static void ossfs2_write_buf(fuse_req_t req, fuse_ino_t ino,
 static void ossfs2_flush(fuse_req_t req, fuse_ino_t ino,
                          struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
+  record_fuse_req_transport(req);
   LOG_DEBUG("FLUSH. pid: `, ino: `", get_pid(req), ino);
 
   if (fuse_options.ignore_flush) {
@@ -2169,6 +2210,7 @@ static void ossfs2_release(fuse_req_t req, fuse_ino_t ino,
 static void ossfs2_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
                          struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
+  record_fuse_req_transport(req);
   if (fuse_options.ignore_fsync) {
     DECLARE_METRIC_LATENCY(fsync, MetricsType::kFsMetrics);
     fuse_reply_err(req, 0);
@@ -2271,11 +2313,13 @@ static void ossfs2_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
 
 static void ossfs2_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
                            off_t off, struct fuse_file_info *fi) {
+  record_fuse_req_transport(req);
   ossfs2_do_readdir(req, ino, size, off, false, fi);
 }
 
 static void ossfs2_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size,
                                off_t off, struct fuse_file_info *fi) {
+  record_fuse_req_transport(req);
   ossfs2_do_readdir(req, ino, size, off, true, fi);
 }
 

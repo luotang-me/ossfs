@@ -140,6 +140,16 @@ class SparseReadCache {
   // Removes all cached versions associated with item_id.
   void invalidate_item(const std::string &item_id);
 
+  // Removes a single cached key (e.g., on post-download checksum mismatch).
+  void invalidate_key(const std::string &key);
+
+  // Download-before-publish integrity state (Ch 20.4.4 ModelScope Hub pattern):
+  // tracks whether a 100%-populated cache entry has passed end-to-end remote
+  // checksum verification before being published to FUSE_PASSTHROUGH / bypass.
+  bool is_fully_cached(const std::string &key, uint64_t file_size);
+  bool is_entry_verified(const std::string &key);
+  void mark_entry_verified(const std::string &key);
+
   // Evicts unpinned entries idle for at least max_age_sec seconds.
   // When now_sec == 0, uses std::time(nullptr). Returns evicted count.
   size_t evict_expired(uint64_t max_age_sec, uint64_t now_sec = 0);
@@ -241,6 +251,7 @@ class SparseReadCache {
     // Empty when entry is uncompressed (eligible for FUSE_PASSTHROUGH / bypass).
     std::unordered_map<uint64_t, uint32_t> comp_blocks;
     bool footer_pinned = false;
+    bool verified = false;
     bool in_lru = false;
     std::list<std::string>::iterator lru_it;
   };

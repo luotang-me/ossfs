@@ -200,6 +200,23 @@ void restore_fuse_passthrough_from_upgrade(
 void drain_idle_fuse_passthrough_pool(int fuse_fd);
 OssFileSystem::FusePassthroughTracker::Stats get_fuse_passthrough_stats();
 
+// Live FUSE transport & passthrough runtime telemetry exposed to cd-status /
+// Prometheus metrics (Ch 20.3 observability: actual io_uring request ratio,
+// async offload stats, bufpool/kmbuf negotiation, and backing_id pool/FD peak).
+struct FuseRuntimeTelemetry {
+  uint64_t uring_ops = 0;
+  uint64_t dev_fuse_ops = 0;
+  uint64_t uring_async_offloaded = 0;
+  uint64_t uring_async_inline_fallbacks = 0;
+  uint32_t uring_async_workers = 0;
+  uint32_t uring_async_in_flight = 0;
+  bool uring_negotiated = false;
+  bool uring_bufpool_negotiated = false;
+  bool uring_kmbuf_negotiated = false;
+  OssFileSystem::FusePassthroughTracker::Stats passthrough;
+};
+FuseRuntimeTelemetry get_fuse_runtime_telemetry();
+
 // Signals the active FUSE loop to stop cleanly for smooth upgrade handoff
 // without unmounting /dev/fuse.
 void request_fuse_loop_handoff(struct fuse_session *se);

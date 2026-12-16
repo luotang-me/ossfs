@@ -49,12 +49,18 @@ bool DownloadUrlCache::get(const std::string &id, const std::string &version,
                            std::string *url) {
   std::lock_guard<std::mutex> l(mu_);
   auto it = map_.find(id);
-  if (it == map_.end()) return false;
+  if (it == map_.end()) {
+    misses_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
   if (it->second.expire_at_us <= now_us() || it->second.version != version) {
     map_.erase(it);
+    misses_.fetch_add(1, std::memory_order_relaxed);
+    invalidations_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
   if (url) *url = it->second.url;
+  hits_.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -87,11 +93,14 @@ void DownloadUrlCache::put(const std::string &id, const std::string &version,
     }
   }
   map_[id] = Entry{std::move(url), version, now + ttl};
+  refreshes_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void DownloadUrlCache::erase(const std::string &id) {
   std::lock_guard<std::mutex> l(mu_);
-  map_.erase(id);
+  if (map_.erase(id) > 0) {
+    invalidations_.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 void DownloadUrlCache::erase_prefix(const std::string &prefix) {
@@ -124,6 +133,7 @@ void DownloadUrlCache::erase_if_version(const std::string &id,
   auto it = map_.find(id);
   if (it != map_.end() && it->second.version == version) {
     map_.erase(it);
+    invalidations_.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
@@ -212,7 +222,9 @@ bool TpsPacer::acquire(const CancelTokenPtr &cancel, bool is_background,
     uint64_t cd = cooldown_until_us_.load(std::memory_order_acquire);
     if (now < cd) {
       waited_for_cooldown = true;
-      if (!sleep_us_cancelable(cd - now, cancel)) return false;
+      uint64_t wait_dur = cd - now;
+      record_rate_limit_wait_us(wait_dur);
+      if (!sleep_us_cancelable(wait_dur, cancel)) return false;
       continue;
     }
     if (waited_for_cooldown) {
@@ -1013,6 +1025,23 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
 
     conc_guard.release();
     adaptive_guard.release();
+    if (r == 0 && pacer_) {
+      if (resp.redirects_followed > 0) {
+        pacer_->record_redirects(resp.redirects_followed);
+      }
+      if (!req.follow_redirects &&
+          (resp.status == 301 || resp.status == 302 || resp.status == 303 ||
+           resp.status == 307 || resp.status == 308)) {
+        pacer_->record_redirects(1);
+      }
+      if (req.method == HttpMethod::kGet && resp.ok()) {
+        if (req.sink != nullptr) {
+          pacer_->record_http_download(resp.sink_bytes);
+        } else {
+          pacer_->record_http_meta_request();
+        }
+      }
+    }
     if (r == 0 && bw_limiter_) {
       uint64_t down_bytes = resp.body.size() + resp.sink_bytes;
       if (down_bytes > 0 &&
@@ -1162,7 +1191,12 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       LOG_WARN("` ` got HTTP `, retrying in ` ms (attempt `/`)",
                http_method_name(req.method), redact_url(req.url), resp.status,
                delay / 1000, attempt, max_attempts);
-      if (!sleep_us_cancelable(with_jitter(delay), req.cancel_token)) {
+      uint64_t sleep_dur = with_jitter(delay);
+      if (broadcast_throttle && pacer_) {
+        pacer_->record_rate_limit_retry();
+        pacer_->record_rate_limit_wait_us(sleep_dur);
+      }
+      if (!sleep_us_cancelable(sleep_dur, req.cancel_token)) {
         return -ECANCELED;
       }
       continue;

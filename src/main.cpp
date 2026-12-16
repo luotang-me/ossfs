@@ -1171,6 +1171,33 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
 
     if (fs_options.storage_backend ==
         OssFileSystem::IObjStore::StorageBackend::kCloudDrive) {
+      OssFileSystem::clouddrive::set_fuse_telemetry_provider([]() {
+        const auto rt = get_fuse_runtime_telemetry();
+        OssFileSystem::clouddrive::FuseTelemetrySnapshot snap;
+        snap.valid = true;
+        snap.uring_ops = rt.uring_ops;
+        snap.dev_fuse_ops = rt.dev_fuse_ops;
+        snap.uring_async_offloaded = rt.uring_async_offloaded;
+        snap.uring_async_inline_fallbacks = rt.uring_async_inline_fallbacks;
+        snap.uring_async_workers = rt.uring_async_workers;
+        snap.uring_async_in_flight = rt.uring_async_in_flight;
+        snap.uring_negotiated = rt.uring_negotiated;
+        snap.uring_bufpool_negotiated = rt.uring_bufpool_negotiated;
+        snap.uring_kmbuf_negotiated = rt.uring_kmbuf_negotiated;
+        snap.pt_attach_hits = rt.passthrough.attach_hits;
+        snap.pt_attach_reuses = rt.passthrough.attach_reuses;
+        snap.pt_attach_misses = rt.passthrough.attach_misses;
+        snap.pt_active_backing_ids = rt.passthrough.active_backing_ids;
+        snap.pt_pooled_backing_ids = rt.passthrough.pooled_backing_ids;
+        snap.pt_pool_reuses = rt.passthrough.pool_reuses;
+        snap.pt_pool_evictions = rt.passthrough.pool_evictions;
+        snap.pt_active_handles = rt.passthrough.active_handles;
+        snap.pt_peak_active_backing_ids =
+            rt.passthrough.peak_active_backing_ids;
+        snap.pt_peak_active_handles = rt.passthrough.peak_active_handles;
+        snap.pt_disabled = rt.passthrough.disabled;
+        return snap;
+      });
       struct sigaction hup_sa {};
       hup_sa.sa_handler = clouddrive_sighup_handler;
       sigemptyset(&hup_sa.sa_mask);

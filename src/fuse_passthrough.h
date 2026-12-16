@@ -98,6 +98,9 @@ class FusePassthroughTracker {
     uint64_t pool_reuses = 0;
     uint64_t pool_evictions = 0;
     bool disabled = false;
+    uint64_t active_handles = 0;
+    uint64_t peak_active_backing_ids = 0;
+    uint64_t peak_active_handles = 0;
   };
 
   struct UpgradeBackingSnapshot {
@@ -188,6 +191,8 @@ class FusePassthroughTracker {
       attach_misses_.store(0, std::memory_order_relaxed);
       pool_reuses_.store(0, std::memory_order_relaxed);
       pool_evictions_.store(0, std::memory_order_relaxed);
+      peak_active_backing_ids_ = 0;
+      peak_active_handles_ = 0;
     }
     release_cv_.notify_all();
   }
@@ -261,6 +266,7 @@ class FusePassthroughTracker {
         (expected_version.empty() || st.version == expected_version)) {
       st.passthrough_opens++;
       handles_[fh] = HandleEntry{ino, true, false};
+      record_peaks_locked();
       *backing_id_out = st.backing_id;
       attach_hits_.fetch_add(1, std::memory_order_relaxed);
       attach_reuses_.fetch_add(1, std::memory_order_relaxed);
@@ -377,6 +383,7 @@ class FusePassthroughTracker {
               st.backing_id > 0 && st.version == version) {
             st.passthrough_opens++;
             handles_[fh] = HandleEntry{ino, true, false};
+            record_peaks_locked();
             *backing_id_out = st.backing_id;
             attach_hits_.fetch_add(1, std::memory_order_relaxed);
             attach_reuses_.fetch_add(1, std::memory_order_relaxed);
@@ -410,6 +417,7 @@ class FusePassthroughTracker {
           st.is_write_passthrough = false;
           st.passthrough_opens = 1;
           handles_[fh] = HandleEntry{ino, true, false};
+          record_peaks_locked();
           *backing_id_out = st.backing_id;
           attach_hits_.fetch_add(1, std::memory_order_relaxed);
           attach_reuses_.fetch_add(1, std::memory_order_relaxed);
@@ -477,6 +485,7 @@ class FusePassthroughTracker {
           redundant_bid_to_close = new_bid;
           st.passthrough_opens++;
           handles_[fh] = HandleEntry{ino, true, false};
+          record_peaks_locked();
           *backing_id_out = st.backing_id;
           attached = true;
           attach_reuses_.fetch_add(1, std::memory_order_relaxed);
@@ -497,6 +506,7 @@ class FusePassthroughTracker {
         st.passthrough_opens = 1;
         if (is_write_pt) total_write_passthrough_opens_++;
         handles_[fh] = HandleEntry{ino, true, is_write_pt};
+        record_peaks_locked();
         *backing_id_out = new_bid;
         attached = true;
       }
@@ -695,10 +705,26 @@ class FusePassthroughTracker {
         pool_reuses_.load(std::memory_order_relaxed),
         pool_evictions_.load(std::memory_order_relaxed),
         disabled_.load(std::memory_order_relaxed),
+        handles_.size(),
+        peak_active_backing_ids_,
+        peak_active_handles_,
     };
   }
 
  private:
+  void record_peaks_locked() {
+    uint64_t active_bids = 0;
+    for (const auto &kv : inodes_) {
+      if (kv.second.backing_id > 0) active_bids++;
+    }
+    const uint64_t total_bids = active_bids + idle_lru_.size();
+    if (total_bids > peak_active_backing_ids_) {
+      peak_active_backing_ids_ = total_bids;
+    }
+    if (handles_.size() > peak_active_handles_) {
+      peak_active_handles_ = handles_.size();
+    }
+  }
   struct IdleBacking {
     uint64_t ino = 0;
     int32_t backing_id = 0;
@@ -735,6 +761,8 @@ class FusePassthroughTracker {
   std::atomic<uint64_t> attach_misses_{0};
   std::atomic<uint64_t> pool_reuses_{0};
   std::atomic<uint64_t> pool_evictions_{0};
+  uint64_t peak_active_backing_ids_ = 0;
+  uint64_t peak_active_handles_ = 0;
 };
 
 }  // namespace OssFileSystem

@@ -286,6 +286,8 @@ struct HttpResponse {
   std::string body;
   // Bytes streamed into HttpRequest::sink.
   uint64_t sink_bytes = 0;
+  // Number of HTTP 3xx redirect hops automatically followed by the transport.
+  uint32_t redirects_followed = 0;
 
   // Case-insensitive header lookup. Returns an empty view when absent.
   std::string_view header(std::string_view name) const;
@@ -297,6 +299,7 @@ struct HttpResponse {
     headers.clear();
     body.clear();
     sink_bytes = 0;
+    redirects_followed = 0;
   }
 };
 

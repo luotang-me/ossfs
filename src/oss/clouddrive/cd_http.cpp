@@ -2542,10 +2542,12 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
   cur.follow_redirects = false;
   std::string cur_origin = extract_http_origin(cur.url);
 
+  uint32_t redirects = 0;
   for (int hop = 0; hop <= kMaxRedirects; hop++) {
     resp.clear();
     int r = send_once(cur, resp, /*allow_zero_copy=*/true);
     if (r < 0) return r;
+    resp.redirects_followed = redirects;
 
     if (!req.follow_redirects || hop == kMaxRedirects) return 0;
     if (resp.status != 301 && resp.status != 302 && resp.status != 303 &&
@@ -2554,6 +2556,7 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
     }
     std::string_view loc = resp.header("Location");
     if (loc.empty()) return 0;
+    redirects++;
 
     std::string next_url = resolve_http_redirect_url(cur.url, loc);
     if (next_url.empty()) return -EPROTO;

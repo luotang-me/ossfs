@@ -1673,6 +1673,7 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
         e.present_bytes = 0;
         e.comp_blocks.clear();
         e.footer_pinned = false;
+        e.verified = false;
         e.instance_id = ++seq_;
         e.last_meta_flush_us = 0;
         data_synced_gen_.erase(h->key);
@@ -1895,6 +1896,7 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
         e.present_bytes = 0;
         e.comp_blocks.clear();
         e.footer_pinned = false;
+        e.verified = false;
         e.instance_id = ++seq_;
         data_synced_gen_.erase(key);
         e.bitmap.assign(
@@ -1939,6 +1941,69 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
   int mr = persist_meta_file(meta_snapshot, tmp_seq);
   unlink_tombstones(tombstones);
   return mr;
+}
+
+void SparseReadCache::invalidate_key(const std::string &key) {
+  if (key.empty()) return;
+  std::vector<std::string> tombstones;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto eit = entries_.find(key);
+    if (eit == entries_.end()) return;
+    std::string item_id = eit->second.item_id;
+    std::string full_link = std::move(eit->second.full_link_path);
+    std::unordered_map<uint64_t, uint32_t> comp_copy =
+        std::move(eit->second.comp_blocks);
+    if (total_present_bytes_ >= eit->second.present_bytes) {
+      total_present_bytes_ -= eit->second.present_bytes;
+    } else {
+      total_present_bytes_ = 0;
+    }
+    erase_entry_lru_locked(eit->second);
+    entries_.erase(eit);
+    persisted_gen_.erase(key);
+    data_synced_gen_.erase(key);
+    dirty_meta_keys_.erase(key);
+    erase_pooled_fd_locked(key);
+    if (!item_id.empty()) {
+      auto iit = item_to_keys_.find(item_id);
+      if (iit != item_to_keys_.end()) {
+        iit->second.erase(key);
+        if (iit->second.empty()) item_to_keys_.erase(iit);
+      }
+    }
+    tombstone_entry_files_locked(key, full_link, &tombstones, &comp_copy);
+  }
+  unlink_tombstones(tombstones);
+}
+
+bool SparseReadCache::is_fully_cached(const std::string &key,
+                                      uint64_t file_size) {
+  if (key.empty() || file_size == 0) return false;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = entries_.find(key);
+  if (it == entries_.end()) return false;
+  if (it->second.file_size != file_size ||
+      it->second.block_size != block_size_) {
+    return false;
+  }
+  return range_covered(it->second, 0, file_size);
+}
+
+bool SparseReadCache::is_entry_verified(const std::string &key) {
+  if (key.empty()) return false;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = entries_.find(key);
+  return it != entries_.end() && it->second.verified;
+}
+
+void SparseReadCache::mark_entry_verified(const std::string &key) {
+  if (key.empty()) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = entries_.find(key);
+  if (it != entries_.end()) {
+    it->second.verified = true;
+  }
 }
 
 void SparseReadCache::invalidate_item(const std::string &item_id) {
