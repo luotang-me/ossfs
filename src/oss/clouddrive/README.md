@@ -824,6 +824,27 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
     `4,403–14,648 ms -> 1,631–2,424 ms` `-54.6% ~ -83.4%` / `2.2×–6.0×` faster,
     `conc_1` batch throughput `+40.5%`, `fg_open_p95` `0.60 ms -> 0.34 ms`,
     `SHA-256` independent readback `100%`),
+  - **Ch 20 Batch 1 & Batch 2 cloud-drive & FUSE hardening**
+    (`e17590c`, `2a29616`): unified strict HTTP `206 Content-Range` start/end/span
+    validation + `200` partial-range full-body guard across all three providers
+    (`validate_range_response()`), adaptive first-touch/random-preview refill
+    sizing in `OssCachedReader` (`preferred_random_refill_unit()`, cutting Exp A
+    random-preview HTTP read amplification **4.0×** across all 3 clouds from
+    `9.60×` (`3,145,728 B`) down to **`2.40×`** (`786,432 B`)), Photon-coroutine-safe
+    `ScopedBackgroundIo` + foreground slot reservation & `+2` express metadata
+    headroom in `HttpConcurrencyLimiter`/`AdaptiveConcurrencyController` (cutting
+    `conc=4` foreground `open` P95 on Google Drive from `428.3 ms -> 61.6 ms`
+    `-85.6%` and Baidu from `6,391 ms -> 0.30 ms`), on-demand background
+    `cd-warmup <path|status|cancel> [max_mb]` (verified live on Google Drive:
+    `2.13 ms` post-warmup read, `0` extra HTTP downloads, `download_verify_pass=2`),
+    per-stage download timing (`dlink_meta_ms`/`dlink_redirect_ms`/`http_transfer_ms`)
+    & desensitized error-reason counters, `UploadJournal` stage breakdown
+    (`staged_bytes`/`uploading_bytes`/`confirmed_uploads`/`retries`), and
+    `FUSE_NOTIFY_STORE` reuse + 4-fast-close 30s auto-backoff telemetry —
+    verified with **78/78** unit tests plus live Google Drive 4-step
+    cold/warm/bypass/remote-overwrite (`0` HTTP 403, `100%` V2 SHA-256 match)
+    and OneDrive `5 MiB` vs `10 MiB` chunk A/B (`10.74 s -> 8.15 s`, `+31.4%`)
+    + cross-directory rename/delete Delta rebuild acceptance,
   alongside
   self-contained HTTP/3 + custom
   `libfuse3.so.4` (`3.19.0-rc0`) + `libossfs2_bypass.so` `DESTDIR`
