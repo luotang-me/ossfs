@@ -61,7 +61,11 @@ ossfs2 admin --socket /run/ossfs2/cd.sock cd-category-list <1-7|video|audio|imag
 ossfs2 admin --socket /run/ossfs2/cd.sock cd-shared-drives
 ossfs2 admin --socket /run/ossfs2/cd.sock cd-untrash <item_id>
 ossfs2 admin --socket /run/ossfs2/cd.sock cd-empty-trash
-kill -HUP <ossfs2_pid>   # forgets metadata/download URL caches and invalidates FUSE inodes without unmounting
+kill -HUP <ossfs2_pid>   # forgets metadata/download URL caches and bumps kernel FUSE epoch (O(1)) without unmounting
+
+# 6. Optional: inspect Linux FUSE/kernel capabilities & export EROFS-over-fscache dataset manifest
+ossfs2 sys-probe [--json]
+ossfs2 erofs-export /mnt/onedrive/dataset --manifest dataset.manifest.json [--output dataset.erofs] [--fscache]
 ```
 
 The config file holds OAuth secrets and should be mode `0600`. Refreshed
@@ -117,11 +121,11 @@ authorize` automatically probes system CA bundles (`SSLProbe::setup_ssl_env()`).
 | `async_writeback_concurrency`, `async_writeback_max_pending_bytes`, `async_writeback_flush_on_unmount_sec`, `async_writeback_delay_sec` | Background upload worker count (default `4`, range `1–16`), queue backpressure cap (default `512 MiB`), graceful unmount drain timeout (default `30 s`), and optional writeback debounce window in seconds (default `0`; rapid repeated overwrites coalesce into one remote upload, promoted immediately on clean unmount) |
 | `read_cache`, `read_cache_dir`, `read_cache_max_bytes`, `read_cache_block_size`, `read_cache_max_age_sec`, `read_cache_read_ahead`, `read_cache_download_streams`, `read_wait_ms`, `write_wait_ms` | Opt-in persistent local sparse-block disk read cache (comparable to `rclone --vfs-cache-mode=full`; default `read_cache=false`, dir `<journal_dir>/read_cache` mode `0700`, max `2 GiB`, power-of-2 block size default `1 MiB` clamped to `64 KiB–16 MiB`, optional idle TTL `read_cache_max_age_sec`, async sequential read-ahead `read_cache_read_ahead` up to `64 MiB`, parallel multi-stream chunk downloads `read_cache_download_streams` `1–8`, and out-of-order sequential wait windows `read_wait_ms` on both `SparseReadCache` and direct reads + `write_wait_ms` on both async writeback backpressure and out-of-order concurrent `pwrite` in `streaming_upload` mode). Uses direct-fd interval clipping and version rekeying across writes/moves so cached blocks survive remounts and stay consistent |
 | `persist_meta_cache`, `meta_cache_path`, `meta_cache_max_age_sec` | Opt-in persistent local metadata index (atomic binary snapshot + CRC32, mode `0600`, default `<journal_dir>/meta_cache.bin`, max offline age `3600 s` without delta resume) |
-| `streaming_upload`, `streaming_upload_chunk_size` | Opt-in zero-disk sequential streaming chunked upload for new (`O_CREAT`) / truncated (`O_TRUNC`) large files (default `false`, chunk size `0` = provider auto; Google Drive & Baidu support unknown-length streaming, OneDrive supports `ftruncate` pre-allocated streaming with seamless staging fallback on unknown length) |
+| `streaming_upload`, `streaming_upload_chunk_size`, `streaming_upload_min_size` | Opt-in zero-disk sequential streaming chunked upload for new (`O_CREAT`) / truncated (`O_TRUNC`) large files (default `false`, chunk size `0` = provider auto, optional `streaming_upload_min_size` threshold in bytes buffering smaller writes in memory before opening a resumable session; Google Drive & Baidu support unknown-length streaming, OneDrive supports `ftruncate` pre-allocated streaming with seamless staging fallback on unknown length) |
 | `http_transport`, `enable_http2`, `enable_http3`, `read_stall_timeout_sec`, `max_http_inflight`, `max_host_inflight` | HTTP transport backend: `"photon"` (default HTTP/1.1) or `"curl"` / `"http2"` / `"http3"` (`libcurl` `CURLM` HTTP/2 & opt-in HTTP/3 QUIC with automatic HTTP/2 fallback, 256 KiB I/O buffers, TCP keepalive, process-wide `CURLSH` DNS/TLS-session cache, and dynamic mid-stream `read_stall_timeout_sec` abort → `-ETIMEDOUT`), plus optional global and per-host in-flight HTTP concurrency caps (`0` = unlimited) |
 | `crypt_password`, `crypt_salt`, `crypt_filename_encryption`, `crypt_format` | Zero-dependency OpenSSL transparent client-side encryption layer (`cd_crypt`): default `crypt_format="v2"` uses memory-hard `scrypt` KDF (`N=16384, r=8, p=1`), per-file random-nonce subkeys, 24-byte `OSSCDEN2` header + authenticated 64 KiB chunked AES-256-GCM AEAD (detecting bit-flips, chunk swaps, and truncation via `is_final` AAD while preserving O(1) random-access range reads and resumable upload headers), and scrypt-derived HMAC-SHA256 SIV Base64URL filenames (`standard` default, `en2.<b64url>`) or content-only (`off`); transparently reads legacy `"v1"` (`OSSCDENC` AES-256-CTR + `enc.<b64url>` PBKDF2-10k) objects and blocks unencrypted `rapid_upload`/`transfer_share`/`cloud_dl` bypasses across all 3 clouds |
 | `vfs_block_norm_dupes`, `negative_cache_ttl_sec`, `read_cache_fsync`, `vfs_used_is_size`, `fast_fingerprint` | Cross-cloud VFS & cache tuning: hide NFC/case-folded duplicate siblings in `sync_dir_children` (`vfs_block_norm_dupes`), configurable `IdPathCache` negative TTL (`negative_cache_ttl_sec`, default 2 s), opt-in `SparseReadCache` `fdatasync` (`read_cache_fsync`, default `false`), report cached subtree bytes in `statfs` (`vfs_used_is_size`), and skip full SHA-256 disk re-hash in `UploadJournal` (`fast_fingerprint`) |
-| Mount CLI flags (`--direct_io`, `--writeback_cache`, `--umask`, `--open_cache_sec`) | FUSE3 & VFS mount flags: bypass kernel page cache (`--direct_io`), enable `FUSE_CAP_WRITEBACK_CACHE` (`--writeback_cache`), octal file/dir creation mask (`--umask=0022`), and JuiceFS-style short-TTL open cache skipping redundant `close_to_open` remote stats (`--open_cache_sec`) |
+| Mount CLI flags (`--direct_io`, `--writeback_cache`, `--umask`, `--open_cache_sec`, `--fuse_bdi_*`, `--fuse_atomic_o_trunc`, `--fuse_skip_access`, `--fuse_passthrough_backing_pool_size`, `--fuse_notify_store`, `--fuse_io_uring_sqpoll`, `--fuse_ignore_open_flags`, `--fuse_io_uring_kmbuf`, `--fuse_iomap`, `--fuse_deny_names`) | FUSE3 & VFS mount flags: bypass kernel page cache (`--direct_io`), enable `FUSE_CAP_WRITEBACK_CACHE` (`--writeback_cache`), octal file/dir creation mask (`--umask=0022`, also negotiates `FUSE_CAP_DONT_MASK`), JuiceFS-style short-TTL open cache (`--open_cache_sec`), post-init BDI sysfs auto-tuning (`--fuse_bdi_read_ahead_kb=-1` auto up to `4096` KiB, `--fuse_bdi_max_ratio=-1` auto `25` under writeback, `--fuse_bdi_strict_limit`), `FUSE_CAP_ATOMIC_O_TRUNC` (`--fuse_atomic_o_trunc=true`), skipping redundant `FUSE_ACCESS` in non-HDFS modes (`--fuse_skip_access=true`), bounded RO `FUSE_PASSTHROUGH` `backing_id` LRU reuse pool (`--fuse_passthrough_backing_pool_size=128`), opt-in async `FUSE_NOTIFY_STORE` first-256 KiB cache injection (`--fuse_notify_store=false`), `FUSE_IO_URING` SQPOLL/kmbuf (`--fuse_io_uring_sqpoll`, `--fuse_io_uring_kmbuf=auto`), ignoring conflicting open flags (`--fuse_ignore_open_flags`, strips `O_DIRECT` under writeback & `O_APPEND` under write-passthrough), `FUSE_IOMAP` negotiation (`--fuse_iomap=auto`), and lock-free local deny-name metadata filter (`--fuse_deny_names=".DS_Store,._*"` returning instant `-ENOENT` with 0 remote RPCs) |
 | `admin_socket_path`, `offline_fallback`, `bwlimit_up`, `bwlimit_down` | Cross-cloud operational controls: Unix Domain Socket (`0600`) for `ossfs2 admin`, opt-in degraded read-only offline fallback (`offline_fallback=true`: serves cached metadata + `SparseReadCache` reads, returns `-EROFS` on mutations, auto-recovers when network returns), and process-wide GCRA + libcurl byte-rate caps (`bwlimit_up` / `bwlimit_down` in bytes/sec, `0` = unlimited) |
 | `normalize_unicode_nfc`, `case_insensitive`, `large_file_read_only`, `ignore_patterns`, `disk_space_total_size`, `no_modtime` | Cross-cloud VFS guards: full zero-dependency Unicode 14.0 UAX #15 NFC normalization (`cd_unicode_nfc.h`: Latin, Greek, Cyrillic, Japanese Dakuten/Handakuten, algorithmic Korean Hangul Jamo L+V+T, CCC canonical reordering), case-insensitive path matching (including inside `IdPathCache`), size-threshold read-only guard (`large_file_read_only` bytes → `-EROFS`), comma-separated `fnmatch` write/create exclusion globs (`ignore_patterns`, returns `-EACCES`), fixed `statfs` total size override (`disk_space_total_size`), and skipping remote `set_times` (`no_modtime`) |
 
@@ -747,6 +751,46 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
     for RDMA/GDS gateways) — verified with **187/187** CloudDrive + OptionModes
     tests passing under both Release and full ASan + LSan (`detect_leaks=1`) +
     UBSan (`halt_on_error=1`) with `0` memory errors, `0` leaks, and `0` UB),
+  and **FUSE Kernel & Ecosystem Evolution (P0 / P1 / P2 / P3)**
+  (`5b3cf04`, `4d93e01`, `2429612`, `9fec409`, `80a9d10`, `d88b185`):
+  - **P0**: Post-init BDI sysfs auto-tuner (`src/common/fuse_bdi.*`,
+    `/proc/self/mountinfo` lookup avoiding FUSE init deadlock; raises
+    `read_ahead_kb` `128 → 4096 KiB` and writeback `max_ratio` `1 → 25`,
+    verified live on Linux `7.3.5` lifting 64 MiB `128K` writeback `fio`
+    **`2.06×`** `633.66 → 1,306.12 MiB/s` and cutting p99 **`4.19×`**
+    `2,867 → 684 µs`), `FUSE_CAP_ATOMIC_O_TRUNC` (auto-disabled under
+    `writeback_cache`), `FUSE_CAP_EXPIRE_ONLY` + O(1)
+    `FUSE_NOTIFY_INCREMENT_EPOCH` on `SIGHUP`/`cd-forget` (≤200 ms drain) +
+    inotify-aware `FUSE_NOTIFY_DELETE` + memory-pressure
+    `FUSE_NOTIFY_PRUNE` (`libfuse 3.19+`), native `FUSE_STATX` (`AT_STATX_DONT_SYNC`
+    0-RPC + zero-RPC CloudDrive `stx_btime`), and `--fuse_skip_access=true`
+    (`1000× access(2)` **`6.68×` faster** `21.03 → 3.15 ms`) + `FUSE_CAP_DONT_MASK`
+    + `FUSE_CAP_ALLOW_IDMAP` (gated on `-o default_permissions` to satisfy
+    Linux 7.3 `process_init_reply()`).
+  - **P1**: Bounded RO `FUSE_PASSTHROUGH` `backing_id` LRU pool
+    (`--fuse_passthrough_backing_pool_size=128`, verified `500× open+4K+close`
+    **`1.61×` faster** `42.19 → 26.14 ms`), cached existing-file `O_RDWR`
+    write-passthrough via `FICLONE`/`copy_file_range` + mtime preservation
+    (verified live `fio` `randrw 70/30 4K` on 32 MiB cached file jumping
+    **`33.5×`** read `31.98 → 1,071.21 MiB/s` / p99 `292.9 → 2.99 µs` and
+    **`33.6×`** write `13.67 → 459.14 MiB/s` / p99 `333.8 → 5.79 µs`), opt-in
+    async `FUSE_NOTIFY_STORE` (`--fuse_notify_store=true`), native `FUSE_TMPFILE`
+    (`O_TMPFILE`, `st_nlink=0`, strictly local-only across `flush`/`fsync`/`release`
+    with `0` cloud uploads) + `FUSE_LSEEK` (`SEEK_HOLE`/`SEEK_DATA`), and
+    `4 MiB` `max_write` (`1024` pages) + `--fuse_io_uring_sqpoll` +
+    `--fuse_ignore_open_flags` + `streaming_upload_min_size`.
+  - **P2 & P3**: `FUSE_IOMAP` + `FS_IOC_FIEMAP` (`src/common/fuse_iomap.*`),
+    `FUSE_IO_URING` `kmbuf` (`--fuse_io_uring_kmbuf`, `uring_kmbuf=1` live on
+    Linux `7.3.5` proto `7.46`), `FUSE-BPF` probe + lock-free
+    `IFuseMetadataFilter` (`--fuse_deny_names=".DS_Store,._*"`, verified
+    `200× stat(".DS_Store")` **`3.33×` faster** `18.59 → 5.58 ms` with `0` HTTP
+    hits), `ossfs2 erofs-export` (`src/common/erofs_export.*`), and
+    `ossfs2 sys-probe [--json]` (`src/common/fuse_sys_probe.*`) +
+    `scripts/setup_vduse_virtiofs.sh` — verified with **41/41** unit tests
+    (Release), **26/26** (`FuseEvolutionTest.*` + `OptionModes.*`) under full
+    ASan + LSan (`detect_leaks=1`) + UBSan (`halt_on_error=1`) with `0` errors
+    and `0` leaks, dual `libfuse 3.19 / 3.18` `-Wall -Werror` clean, and full
+    live Linux `7.3.5` real-mount + `fio 3.33` A/B verification,
   alongside
   self-contained HTTP/3 + custom
   `libfuse3.so.4` (`3.19.0-rc0`) + `libossfs2_bypass.so` `DESTDIR`
