@@ -120,6 +120,8 @@ class OssCachedReader : public OssReader,
                           uint64_t refill_size, size_t count, char *input,
                           off_t offset, bool from_bg_prefetch);
 
+  size_t select_refill_unit(off_t offset, size_t count);
+
   // TODO: extend ETag verification to streaming/appendable modes.
   // Currently only OssRandWriterCachedReader overrides this with full
   // ETag comparison.
@@ -168,6 +170,14 @@ class OssCachedReader : public OssReader,
   // These blocks are returned to the cache when the file is closed.
   // And the prefetch window size is determined by this value.
   uint64_t total_blocks_ = 0;
+
+  // Adaptive random-preview refill sizing for cloud-drive backends (protected
+  // by attr_lock_): narrows initial/random misses to cloud_random_refill_unit_
+  // and ramps back to full cache_refill_unit on sequential streaks.
+  size_t cloud_random_refill_unit_ = 0;
+  bool has_prev_pread_ = false;
+  off_t last_pread_end_ = 0;
+  uint32_t seq_pread_streak_ = 0;
 
   friend class EnableFilePrefetching<OssCachedReader>;
 

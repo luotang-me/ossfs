@@ -30,6 +30,7 @@
 #include <random>
 #include <thread>
 
+#include "common/io_priority.h"
 #include "common/logger.h"
 #include "metric/metrics.h"
 
@@ -277,18 +278,47 @@ bool TpsPacer::acquire(const CancelTokenPtr &cancel, bool is_background,
 
 bool HttpConcurrencyLimiter::acquire(const std::string &host,
                                      const CancelTokenPtr &cancel,
-                                     Guard *guard_out) {
+                                     Guard *guard_out, bool is_background,
+                                     bool is_meta) {
   if (max_global_ == 0 && max_per_host_ == 0) {
     if (guard_out) *guard_out = Guard();
     return true;
   }
+  struct FgGuard {
+    std::atomic<uint32_t> *cnt;
+    bool active;
+    ~FgGuard() {
+      if (active) cnt->fetch_sub(1, std::memory_order_release);
+    }
+  } fg{&fg_waiters_, !is_background};
+  if (!is_background) {
+    fg_waiters_.fetch_add(1, std::memory_order_acquire);
+  }
   while (true) {
     if (cancel && cancel->is_cancelled()) return false;
+    if (is_background && fg_waiters_.load(std::memory_order_acquire) > 0) {
+      if (!sleep_us_cancelable(1000, cancel)) return false;
+      continue;
+    }
     {
       std::unique_lock<std::mutex> lk(mu_);
       const uint64_t host_cur = cur_per_host_[host];
-      if ((max_global_ == 0 || cur_global_ < max_global_) &&
-          (max_per_host_ == 0 || host_cur < max_per_host_)) {
+      uint64_t eff_global = max_global_;
+      uint64_t eff_host = max_per_host_;
+      if (is_background) {
+        if (eff_global >= 2) {
+          uint64_t reserve = std::min<uint64_t>(2, eff_global / 2);
+          eff_global = std::max<uint64_t>(1, eff_global - reserve);
+        }
+        if (eff_host >= 2) {
+          eff_host = std::max<uint64_t>(1, eff_host - 1);
+        }
+      } else if (is_meta) {
+        if (eff_global > 0) eff_global += 2;
+        if (eff_host > 0) eff_host += 2;
+      }
+      if ((eff_global == 0 || cur_global_ < eff_global) &&
+          (eff_host == 0 || host_cur < eff_host)) {
         cur_global_++;
         cur_per_host_[host] = host_cur + 1;
         uint64_t prev = peak_global_.load(std::memory_order_relaxed);
@@ -408,13 +438,35 @@ size_t AdaptiveConcurrencyController::current_limit() const {
 }
 
 bool AdaptiveConcurrencyController::acquire(const CancelTokenPtr &cancel,
-                                            Guard *guard_out) {
+                                            Guard *guard_out,
+                                            bool is_background, bool is_meta) {
+  struct FgGuard {
+    std::atomic<uint32_t> *cnt;
+    bool active;
+    ~FgGuard() {
+      if (active) cnt->fetch_sub(1, std::memory_order_release);
+    }
+  } fg{&fg_waiters_, !is_background};
+  if (!is_background) {
+    fg_waiters_.fetch_add(1, std::memory_order_acquire);
+  }
   while (true) {
     if (cancel && cancel->is_cancelled()) return false;
+    if (is_background && fg_waiters_.load(std::memory_order_acquire) > 0) {
+      if (!sleep_us_cancelable(1000, cancel)) return false;
+      continue;
+    }
     {
       std::unique_lock<std::mutex> lk(mu_);
       size_t lim = cached_limit_.load(std::memory_order_acquire);
-      if (in_flight_ < lim) {
+      size_t eff_lim = lim;
+      if (is_background && lim >= 2) {
+        size_t reserve = std::min<size_t>(2, lim / 2);
+        eff_lim = std::max<size_t>(1, lim - reserve);
+      } else if (!is_background && is_meta) {
+        eff_lim = lim + 2;
+      }
+      if (in_flight_ < eff_lim) {
         in_flight_++;
         if (guard_out) *guard_out = Guard(this);
         return true;
@@ -507,6 +559,117 @@ void AdaptiveConcurrencyController::on_error() {
     }
   }
   cv_.notify_all();
+}
+
+static bool parse_u64_strict(std::string_view sv, uint64_t *out) {
+  if (sv.empty() || !out) return false;
+  uint64_t v = 0;
+  for (char c : sv) {
+    if (c < '0' || c > '9') return false;
+    uint64_t d = static_cast<uint64_t>(c - '0');
+    if (v > (std::numeric_limits<uint64_t>::max() - d) / 10) return false;
+    v = v * 10 + d;
+  }
+  *out = v;
+  return true;
+}
+
+bool parse_content_range(std::string_view hdr, ContentRangeSpec *out) {
+  if (!out) return false;
+  while (!hdr.empty() && (hdr.front() == ' ' || hdr.front() == '\t')) {
+    hdr.remove_prefix(1);
+  }
+  while (!hdr.empty() && (hdr.back() == ' ' || hdr.back() == '\t')) {
+    hdr.remove_suffix(1);
+  }
+  if (hdr.size() < 7) return false;
+  if (::strncasecmp(hdr.data(), "bytes", 5) != 0 ||
+      (hdr[5] != ' ' && hdr[5] != '\t')) {
+    return false;
+  }
+  hdr.remove_prefix(6);
+  while (!hdr.empty() && (hdr.front() == ' ' || hdr.front() == '\t')) {
+    hdr.remove_prefix(1);
+  }
+  size_t dash = hdr.find('-');
+  size_t slash = hdr.find('/');
+  if (dash == std::string_view::npos || slash == std::string_view::npos ||
+      dash == 0 || slash <= dash + 1 || slash + 1 >= hdr.size()) {
+    return false;
+  }
+  ContentRangeSpec spec;
+  if (!parse_u64_strict(hdr.substr(0, dash), &spec.start) ||
+      !parse_u64_strict(hdr.substr(dash + 1, slash - dash - 1), &spec.end)) {
+    return false;
+  }
+  std::string_view tot = hdr.substr(slash + 1);
+  if (tot == "*") {
+    spec.has_total = false;
+    spec.total = 0;
+  } else {
+    if (!parse_u64_strict(tot, &spec.total)) return false;
+    spec.has_total = true;
+  }
+  *out = spec;
+  return true;
+}
+
+int validate_range_response(const HttpResponse &resp, uint64_t offset,
+                            uint64_t size, uint64_t expected_item_size,
+                            uint64_t *size_drift_total_out,
+                            std::string *reason_out) {
+  if (size_drift_total_out) *size_drift_total_out = 0;
+  auto fail = [&](const char *msg) -> int {
+    if (reason_out) *reason_out = msg;
+    return -EIO;
+  };
+  if (resp.status == 200) {
+    if (offset > 0) {
+      return fail("HTTP 200 returned for non-zero Range offset");
+    }
+    if (expected_item_size > 0 && size < expected_item_size) {
+      std::string_view cl_hdr = resp.header("Content-Length");
+      uint64_t cl = 0;
+      if (!cl_hdr.empty() && parse_u64_strict(cl_hdr, &cl) && cl > size) {
+        return fail("HTTP 200 Content-Length exceeds partial Range request");
+      }
+      if (resp.sink_bytes > size) {
+        return fail("HTTP 200 payload exceeds partial Range request");
+      }
+    }
+    return 0;
+  }
+  if (resp.status == 206) {
+    std::string_view cr = resp.header("Content-Range");
+    if (!cr.empty()) {
+      ContentRangeSpec spec;
+      if (!parse_content_range(cr, &spec)) {
+        return fail("malformed HTTP 206 Content-Range header");
+      }
+      if (spec.start != offset) {
+        return fail("HTTP 206 Content-Range start != requested offset");
+      }
+      if (spec.end < spec.start) {
+        return fail("HTTP 206 Content-Range end < start");
+      }
+      const uint64_t span = spec.end - spec.start + 1;
+      if (span > size) {
+        return fail("HTTP 206 Content-Range span exceeds requested size");
+      }
+      if (spec.has_total && spec.end >= spec.total) {
+        return fail("HTTP 206 Content-Range end >= total");
+      }
+      if (spec.has_total && expected_item_size > 0 &&
+          spec.total != expected_item_size) {
+        if (size_drift_total_out) *size_drift_total_out = spec.total;
+      }
+    }
+    if (resp.sink_bytes > size) {
+      return fail("HTTP 206 payload exceeds requested size");
+    }
+    return 0;
+  }
+  return 0;
 }
 
 int ICloudDriveApi::set_mtime_batch(
@@ -763,8 +926,13 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       apply_auth(req, token);
     }
 
-    if (pacer_ &&
-        !pacer_->acquire(req.cancel_token, req.is_background, req.batch_cost)) {
+    const bool is_bg =
+        req.is_background || OssFileSystem::is_current_background_io();
+    const bool is_meta =
+        (!is_bg && req.sink == nullptr && req.body_size == 0 &&
+         req.body.size() <= 16384);
+
+    if (pacer_ && !pacer_->acquire(req.cancel_token, is_bg, req.batch_cost)) {
       return -ECANCELED;
     }
     if (bw_limiter_) {
@@ -777,13 +945,14 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
     HttpConcurrencyLimiter::Guard conc_guard;
     if (concurrency_limiter_) {
       if (!concurrency_limiter_->acquire(req_host, req.cancel_token,
-                                         &conc_guard)) {
+                                         &conc_guard, is_bg, is_meta)) {
         return -ECANCELED;
       }
     }
     AdaptiveConcurrencyController::Guard adaptive_guard;
     if (adaptive_conc_) {
-      if (!adaptive_conc_->acquire(req.cancel_token, &adaptive_guard)) {
+      if (!adaptive_conc_->acquire(req.cancel_token, &adaptive_guard, is_bg,
+                                   is_meta)) {
         return -ECANCELED;
       }
     }
@@ -804,7 +973,7 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
     }
     const bool hedge_eligible =
         (hedged_reads_ != nullptr && allow_retry && attempt == 1 &&
-         req.method == HttpMethod::kGet && !req.is_background &&
+         req.method == HttpMethod::kGet && !is_bg &&
          (req.sink == nullptr ||
           (bounded_sink_bytes > 0 &&
            bounded_sink_bytes <= kMaxHedgedSinkBytes)));

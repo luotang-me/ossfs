@@ -2302,9 +2302,19 @@ ssize_t GoogleDriveApi::download(const DriveItem &item, uint64_t offset,
   if (r < 0) return r;
   if (resp.status == 416) return 0;  // offset at or beyond EOF
   if (!resp.ok()) return error_from_response(req, resp);
-  if (resp.status == 200 && offset > 0) {
-    LOG_ERROR("gdrive ignored the Range header for `", item.effective_id());
-    return -EIO;
+  uint64_t drift_total = 0;
+  std::string bad_reason;
+  int vr = validate_range_response(resp, offset, size, item.size, &drift_total,
+                                   &bad_reason);
+  if (vr < 0) {
+    LOG_ERROR("gdrive invalid Range response for `: ` (status=`, off=`, len=`)",
+              item.effective_id(), bad_reason, resp.status, offset, size);
+    return vr;
+  }
+  if (drift_total > 0) {
+    if (pacer_) pacer_->record_range_size_drift();
+    LOG_WARN("gdrive Content-Range total (`) differs from cached size (`) for `",
+             drift_total, item.size, item.effective_id());
   }
   return static_cast<ssize_t>(resp.sink_bytes);
 }

@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <photon/photon.h>
+#include <photon/thread/thread11.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -35,6 +36,7 @@
 #include "common/fuse_bpf_filter.h"
 #include "common/fuse_iomap.h"
 #include "common/fuse_sys_probe.h"
+#include "common/io_priority.h"
 #include "fs/fs.h"
 #include "fuse_adapter_ll.h"
 #include "fuse_upgrade.h"
@@ -1282,6 +1284,297 @@ TEST(FuseEvolutionTest, Ch20_SweepStaleUpgradeSockets) {
 
   std::error_code ec;
   fs::remove_all(tmp, ec);
+}
+
+TEST(FuseEvolutionTest, Ch20_Batch1_StrictContentRangeAnd200Guard) {
+  clouddrive::ContentRangeSpec spec;
+  ASSERT_TRUE(clouddrive::parse_content_range("bytes 0-65535/1048576", &spec));
+  EXPECT_EQ(spec.start, 0u);
+  EXPECT_EQ(spec.end, 65535u);
+  EXPECT_TRUE(spec.has_total);
+  EXPECT_EQ(spec.total, 1048576u);
+
+  ASSERT_TRUE(clouddrive::parse_content_range("BYTES 4096-8191/*", &spec));
+  EXPECT_EQ(spec.start, 4096u);
+  EXPECT_EQ(spec.end, 8191u);
+  EXPECT_FALSE(spec.has_total);
+
+  EXPECT_FALSE(clouddrive::parse_content_range("items 0-10/20", &spec));
+  EXPECT_FALSE(clouddrive::parse_content_range("bytes abc-10/20", &spec));
+  EXPECT_FALSE(clouddrive::parse_content_range("bytes 0-10/", &spec));
+
+  // 1) Valid 206 matching offset/size/total.
+  {
+    clouddrive::HttpResponse resp;
+    resp.status = 206;
+    resp.headers.push_back({"Content-Range", "bytes 65536-131071/1048576"});
+    resp.sink_bytes = 65536;
+    uint64_t drift = 0;
+    EXPECT_EQ(clouddrive::validate_range_response(resp, 65536, 65536, 1048576,
+                                                  &drift),
+              0);
+    EXPECT_EQ(drift, 0u);
+  }
+  // 2) 206 wrong start offset -> -EIO.
+  {
+    clouddrive::HttpResponse resp;
+    resp.status = 206;
+    resp.headers.push_back({"Content-Range", "bytes 0-65535/1048576"});
+    resp.sink_bytes = 65536;
+    EXPECT_EQ(clouddrive::validate_range_response(resp, 65536, 65536, 1048576),
+              -EIO);
+  }
+  // 3) 206 span exceeds requested size -> -EIO.
+  {
+    clouddrive::HttpResponse resp;
+    resp.status = 206;
+    resp.headers.push_back({"Content-Range", "bytes 0-131071/1048576"});
+    resp.sink_bytes = 65536;
+    EXPECT_EQ(clouddrive::validate_range_response(resp, 0, 65536, 1048576),
+              -EIO);
+  }
+  // 4) 206 end >= total -> -EIO.
+  {
+    clouddrive::HttpResponse resp;
+    resp.status = 206;
+    resp.headers.push_back({"Content-Range", "bytes 0-100/100"});
+    resp.sink_bytes = 100;
+    EXPECT_EQ(clouddrive::validate_range_response(resp, 0, 128, 100), -EIO);
+  }
+  // 5) 206 remote total drifted -> 0 + drift reported.
+  {
+    clouddrive::HttpResponse resp;
+    resp.status = 206;
+    resp.headers.push_back({"Content-Range", "bytes 0-65535/2097152"});
+    resp.sink_bytes = 65536;
+    uint64_t drift = 0;
+    EXPECT_EQ(clouddrive::validate_range_response(resp, 0, 65536, 1048576,
+                                                  &drift),
+              0);
+    EXPECT_EQ(drift, 2097152u);
+  }
+  // 6) HTTP 200 on offset > 0 -> -EIO.
+  {
+    clouddrive::HttpResponse resp;
+    resp.status = 200;
+    resp.sink_bytes = 65536;
+    EXPECT_EQ(clouddrive::validate_range_response(resp, 4096, 65536, 1048576),
+              -EIO);
+  }
+  // 7) HTTP 200 on offset == 0 partial slice with Content-Length > size -> -EIO.
+  {
+    clouddrive::HttpResponse resp;
+    resp.status = 200;
+    resp.headers.push_back({"Content-Length", "1048576"});
+    resp.sink_bytes = 65536;
+    EXPECT_EQ(clouddrive::validate_range_response(resp, 0, 65536, 1048576),
+              -EIO);
+  }
+  // 8) HTTP 200 for full small file (size >= expected_item_size) -> 0.
+  {
+    clouddrive::HttpResponse resp;
+    resp.status = 200;
+    resp.headers.push_back({"Content-Length", "4096"});
+    resp.sink_bytes = 4096;
+    EXPECT_EQ(clouddrive::validate_range_response(resp, 0, 4096, 4096), 0);
+  }
+}
+
+TEST(FuseEvolutionTest, Ch20_Batch1_AdaptiveRandomPreviewRefillUnit) {
+  std::string tmp = make_temp_dir("adapt_refill");
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = time(nullptr) + 3600;
+  cfg.root_folder_id = "root";
+  cfg.read_cache = true;
+  cfg.read_cache_dir = tmp + "/rc";
+  cfg.read_cache_max_bytes = 32ULL * 1024 * 1024;
+  cfg.read_cache_block_size = 256ULL * 1024;  // 256 KiB sparse blocks
+  cfg.read_cache_read_ahead = 0;
+  cfg.parallel_download = false;
+  cfg.footer_prefetch_size = 0;
+  cfg.small_file_prefetch = false;
+  cfg.fast_list = false;
+  cfg.change_poll_interval_sec = 0;
+  cfg.persist_meta_cache = false;
+  cfg.async_writeback = false;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp);
+  constexpr uint64_t kFileSize = 16ULL * 1024 * 1024;
+
+  std::atomic<uint64_t> dl_bytes{0};
+  std::atomic<uint64_t> dl_calls{0};
+  std::vector<uint64_t> req_sizes;
+  std::mutex req_mu;
+
+  class CountingMockApi : public FuseEvoMockApi {
+   public:
+    CountingMockApi(std::atomic<uint64_t> *b, std::atomic<uint64_t> *c,
+                    std::vector<uint64_t> *sz, std::mutex *mu)
+        : bytes_(b), calls_(c), sizes_(sz), mu_(mu) {}
+    ssize_t download(const clouddrive::DriveItem & /*item*/, uint64_t offset,
+                     uint64_t len, clouddrive::ResponseSink *sink) override {
+      bytes_->fetch_add(len, std::memory_order_relaxed);
+      calls_->fetch_add(1, std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> lk(*mu_);
+        sizes_->push_back(len);
+      }
+      std::string data(static_cast<size_t>(len),
+                       static_cast<char>('A' + ((offset >> 18) % 26)));
+      return sink->write(data.data(), data.size());
+    }
+    std::atomic<uint64_t> *bytes_;
+    std::atomic<uint64_t> *calls_;
+    std::vector<uint64_t> *sizes_;
+    std::mutex *mu_;
+  };
+
+  auto api_uptr = std::make_unique<CountingMockApi>(&dl_bytes, &dl_calls,
+                                                    &req_sizes, &req_mu);
+  api_uptr->file_item_.id = "prev-id";
+  api_uptr->file_item_.parent_id = "root";
+  api_uptr->file_item_.name = "preview.bin";
+  api_uptr->file_item_.is_dir = false;
+  api_uptr->file_item_.size = kFileSize;
+  api_uptr->file_item_.mtime = {1700000000, 0};
+  api_uptr->file_item_.version = "v1";
+
+  ObjStoreOptions store_opts;
+  store_opts.cloud_drive_shared = shared;
+  auto *cd_store =
+      new clouddrive::CloudDriveStore(shared, std::move(api_uptr), store_opts);
+  auto *executor =
+      new photon::Executor(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+  BackgroundVCpuEnv bg_env;
+  bg_env.bg_obj_store_env = new BGVCpuObjStoreEnv();
+  bg_env.bg_obj_store_env->add_obj_store_env(executor, cd_store);
+
+  OssFsOptions fs_opts;
+  fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+  fs_opts.attr_timeout = 30;
+  fs_opts.cache_block_size = 1024 * 1024;
+  fs_opts.cache_refill_unit = 1024 * 1024;  // 1 MiB RAM block, 256 KiB random
+  fs_opts.prefetch_chunk_size = 8 * 1024 * 1024;
+  fs_opts.prefetch_concurrency = 2;
+  fs_opts.prefetch_chunks = 8;
+  fs_opts.enable_appendable_object = false;
+  fs_opts.temp_dir = tmp + "/stg";
+  fs::create_directories(fs_opts.temp_dir);
+  fs_opts.temp_dir_free_bytes = 0;
+  fs_opts.enable_admin_server = false;
+
+  {
+    OssFs ossfs(fs_opts, bg_env);
+    ASSERT_EQ(ossfs.init(), 0);
+
+    uint64_t nid = 0;
+    struct stat st {};
+    ASSERT_EQ(ossfs.lookup(1, "preview.bin", &nid, &st), 0);
+    void *fh = nullptr;
+    bool keep_cache = false;
+    ASSERT_EQ(ossfs.open(nid, O_RDONLY, &fh, &keep_cache), 0);
+
+    std::string buf(65536, '\0');
+    auto do_read = [&](off_t off) {
+      ssize_t got = ossfs.read_into(nid, fh, buf.data(), buf.size(), off);
+      ASSERT_EQ(got, static_cast<ssize_t>(buf.size()));
+    };
+
+    // Exp A preview pattern: head -> tail -> adjacent -> mid (4 x 64 KiB).
+    do_read(0);
+    do_read(static_cast<off_t>(kFileSize - 65536));
+    do_read(65536);  // hits cached [0, 256 KiB)
+    do_read(static_cast<off_t>(8ULL * 1024 * 1024));
+
+    EXPECT_EQ(dl_calls.load(), 3u);
+    // 3 x 256 KiB = 786,432 B (NOT 3 x 1 MiB = 3,145,728 B)!
+    EXPECT_EQ(dl_bytes.load(), 3ULL * 256 * 1024);
+
+    ASSERT_EQ(ossfs.release(nid, fh), 0);
+  }
+
+  delete bg_env.bg_obj_store_env;
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
+TEST(FuseEvolutionTest, Ch20_Batch1_ForegroundPriorityAndScopedBackgroundIo) {
+  // 1) Coroutine isolation of ScopedBackgroundIo under Photon.
+  bool coro_a_bg = false;
+  bool coro_b_bg = true;
+  std::thread th([&]() {
+    photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+    DEFER(photon::fini());
+    photon::semaphore done(0);
+    photon::thread_create11([&]() {
+      DEFER(done.signal(1));
+      ScopedBackgroundIo bg;
+      photon::thread_usleep(10000);
+      coro_a_bg = is_current_background_io();
+    });
+    photon::thread_create11([&]() {
+      DEFER(done.signal(1));
+      photon::thread_usleep(5000);
+      coro_b_bg = is_current_background_io();
+    });
+    done.wait(2);
+  });
+  th.join();
+  EXPECT_TRUE(coro_a_bg);
+  EXPECT_FALSE(coro_b_bg);
+  EXPECT_FALSE(is_current_background_io());
+
+  // 2) AdaptiveConcurrencyController reserves foreground slots + express meta.
+  clouddrive::AdaptiveConcurrencyController ctrl(2, 4, 4);
+  clouddrive::AdaptiveConcurrencyController::Guard bg1, bg2;
+  ASSERT_TRUE(ctrl.acquire(nullptr, &bg1, /*is_background=*/true));
+  ASSERT_TRUE(ctrl.acquire(nullptr, &bg2, /*is_background=*/true));
+
+  // Background cap is 4 - 2 = 2, so a 3rd background acquire MUST block while
+  // foreground acquires succeed immediately!
+  auto cancel_bg3 = std::make_shared<clouddrive::CancelToken>();
+  std::atomic<bool> bg3_got{false};
+  std::thread bg3_th([&]() {
+    clouddrive::AdaptiveConcurrencyController::Guard g;
+    if (ctrl.acquire(cancel_bg3, &g, /*is_background=*/true)) {
+      bg3_got.store(true);
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  EXPECT_FALSE(bg3_got.load());
+
+  // Foreground bulk slots 3 & 4 succeed immediately!
+  clouddrive::AdaptiveConcurrencyController::Guard fg3, fg4;
+  ASSERT_TRUE(ctrl.acquire(nullptr, &fg3, /*is_background=*/false,
+                           /*is_meta=*/false));
+  ASSERT_TRUE(ctrl.acquire(nullptr, &fg4, /*is_background=*/false,
+                           /*is_meta=*/false));
+
+  // Even at in_flight == 4 (full data window), foreground metadata express
+  // slot (lim + 2 = 6) acquires immediately without waiting!
+  clouddrive::AdaptiveConcurrencyController::Guard meta5;
+  ASSERT_TRUE(ctrl.acquire(nullptr, &meta5, /*is_background=*/false,
+                           /*is_meta=*/true));
+
+  cancel_bg3->cancel();
+  bg3_th.join();
+  EXPECT_FALSE(bg3_got.load());
+
+  // 3) HttpConcurrencyLimiter matches foreground reserve + meta headroom.
+  clouddrive::HttpConcurrencyLimiter lim(4, 4);
+  clouddrive::HttpConcurrencyLimiter::Guard hbg1, hbg2, hfg3, hfg4, hmeta5;
+  ASSERT_TRUE(lim.acquire("api.example", nullptr, &hbg1, true, false));
+  ASSERT_TRUE(lim.acquire("api.example", nullptr, &hbg2, true, false));
+  ASSERT_TRUE(lim.acquire("api.example", nullptr, &hfg3, false, false));
+  ASSERT_TRUE(lim.acquire("api.example", nullptr, &hfg4, false, false));
+  ASSERT_TRUE(lim.acquire("api.example", nullptr, &hmeta5, false, true));
 }
 
 }  // namespace

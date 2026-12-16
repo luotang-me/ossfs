@@ -1820,9 +1820,20 @@ ssize_t BaiduDriveApi::ranged_get(const DriveItem &item, std::string url,
       }
     }
     maybe_record_cdn_md5(item, resp);
-    if (resp.status == 200 && offset > 0) {
-      LOG_ERROR("baidu ignored Range header for `", redact_url(url));
-      return -EIO;
+    uint64_t drift_total = 0;
+    std::string bad_reason;
+    int vr = validate_range_response(resp, offset, size, item.size,
+                                     &drift_total, &bad_reason);
+    if (vr < 0) {
+      LOG_ERROR("baidu invalid Range response for `: ` (status=`, off=`, len=`)",
+                redact_url(url), bad_reason, resp.status, offset, size);
+      record_cdn_health(url, 0, dt, false);
+      return vr;
+    }
+    if (drift_total > 0) {
+      if (pacer_) pacer_->record_range_size_drift();
+      LOG_WARN("baidu Content-Range total (`) differs from cached size (`) for `",
+               drift_total, item.size, item.id);
     }
     record_cdn_health(url, resp.sink_bytes, dt, true);
     return static_cast<ssize_t>(resp.sink_bytes);
@@ -1861,7 +1872,16 @@ int BaiduDriveApi::resolve_download_url(const DriveItem &item,
     return 0;
   }
   if (!resp.ok()) return error_from_response(req, resp);
-  if (resp.status == 200 && offset > 0) return -EIO;
+  uint64_t ddrift = 0;
+  std::string dreason;
+  int dvr = validate_range_response(resp, offset, size, item.size, &ddrift,
+                                    &dreason);
+  if (dvr < 0) {
+    LOG_ERROR("baidu direct dlink invalid Range response for `: `",
+              redact_url(dlink_url), dreason);
+    return dvr;
+  }
+  if (ddrift > 0 && pacer_) pacer_->record_range_size_drift();
   *direct_bytes = static_cast<ssize_t>(resp.sink_bytes);
   return 0;
 }

@@ -285,6 +285,16 @@ class CloudDriveStore : public IObjStore {
     return {true, init_sz, max_sz};
   }
 
+  size_t preferred_random_refill_unit() const override {
+    if (!shared_) return 0;
+    uint64_t bs = shared_->read_cache ? shared_->read_cache->block_size()
+                                      : shared_->config.read_cache_block_size;
+    if (bs == 0) bs = 256ULL * 1024;
+    if (bs < 64ULL * 1024) bs = 64ULL * 1024;
+    if (bs > 1024ULL * 1024) bs = 1024ULL * 1024;
+    return static_cast<size_t>(bs);
+  }
+
   void set_credentials(ObjCredentials &&, const CredsMeta &) override {}
 
   const ObjStoreOptions &get_options() const override {

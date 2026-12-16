@@ -259,6 +259,14 @@ class IObjStore {
     return {};
   }
 
+  // Optional smaller refill unit for first-touch / non-sequential random reads
+  // (e.g., 64-256 KiB PDF/media header/trailer previews on cloud drives) so
+  // sparse previews avoid 1 MiB read amplification while sequential streams
+  // ramp smoothly back to full cache_refill_unit. Return 0 to keep default.
+  virtual size_t preferred_random_refill_unit() const {
+    return 0;
+  }
+
   virtual void set_credentials(ObjCredentials &&creds,
                                const CredsMeta &meta) = 0;
 

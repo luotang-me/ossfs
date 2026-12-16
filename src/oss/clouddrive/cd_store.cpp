@@ -16,6 +16,7 @@
 
 #include "cd_store.h"
 #include "cd_zerocopy_net.h"
+#include "common/io_priority.h"
 #include "common/numa_affinity.h"
 
 #include <errno.h>
@@ -603,6 +604,7 @@ void CloudDriveShared::start_async_workers_if_needed() {
           if (entry.entry_id.empty() && async_stopping) break;
         }
         if (!entry.entry_id.empty()) {
+          OssFileSystem::ScopedBackgroundIo bg_scope;
           store->process_claimed_journal_entry(entry, nullptr);
           async_cv.notify_all();
           async_done_cv.notify_all();
@@ -2301,6 +2303,7 @@ bool CloudDriveStore::maybe_trigger_parallel_download(
       }
       active_readaheads_.fetch_sub(1, std::memory_order_release);
     });
+    OssFileSystem::ScopedBackgroundIo bg_scope;
 
     while (!shutting_down_.load(std::memory_order_acquire) &&
            !shared_->shutting_down.load(std::memory_order_acquire)) {
@@ -2516,6 +2519,7 @@ bool CloudDriveStore::maybe_trigger_small_file_prefetch(
           shared_->shutting_down.load(std::memory_order_acquire)) {
         return;
       }
+      OssFileSystem::ScopedBackgroundIo bg_scope;
       run_small_file_prefetch_discovery(parent, name, conc);
     });
     return true;
@@ -2668,6 +2672,7 @@ bool CloudDriveStore::run_small_file_prefetch_discovery(
       }
       active_readaheads_.fetch_sub(1, std::memory_order_release);
     });
+    OssFileSystem::ScopedBackgroundIo bg_scope;
 
     while (!shutting_down_.load(std::memory_order_acquire) &&
            !shared_->shutting_down.load(std::memory_order_acquire)) {
@@ -2813,6 +2818,7 @@ void CloudDriveStore::maybe_trigger_read_ahead(const std::string &norm_path,
       active_readaheads_.fetch_sub(1, std::memory_order_release);
     });
     if (shutting_down_.load(std::memory_order_acquire)) return;
+    OssFileSystem::ScopedBackgroundIo bg_scope;
     const uint64_t span_len = span_end - span_start;
     SparseReadCache::DirectWriteHandle dwh;
     if (shared_->read_cache->begin_direct_write(
@@ -2895,6 +2901,7 @@ void CloudDriveStore::maybe_trigger_footer_prefetch(const DriveItem &item,
       active_readaheads_.fetch_sub(1, std::memory_order_release);
     });
     if (shutting_down_.load(std::memory_order_acquire)) return;
+    OssFileSystem::ScopedBackgroundIo bg_scope;
     SparseReadCache::DirectWriteHandle dwh;
     if (shared_->read_cache->begin_direct_write(
             rc_key, item.effective_id(), item.size, span_off, span_len,
@@ -2962,6 +2969,7 @@ void CloudDriveStore::maybe_trigger_metadata_prefetch(
       }
       active_readaheads_.fetch_sub(1, std::memory_order_release);
     });
+    OssFileSystem::ScopedBackgroundIo bg_scope;
     for (const auto &[sub_path, sub_dir] : targets) {
       if (shutting_down_.load(std::memory_order_acquire)) break;
       if (!sub_dir.remote_drive_id.empty() || !sub_dir.resource_key.empty()) {
@@ -3264,6 +3272,7 @@ void CloudDriveStore::maybe_trigger_baidu_sibling_dlink_prefetch(
           active_readaheads_.fetch_sub(1, std::memory_order_release);
         });
         if (shutting_down_.load(std::memory_order_acquire)) return;
+        OssFileSystem::ScopedBackgroundIo bg_scope;
         (void)api_->prefetch_download_urls(siblings_only,
                                            /*warmup_cdn_redirects=*/true);
       });
@@ -4360,6 +4369,7 @@ int CloudDriveStore::check_bucket(bool /*allow_auto_create*/) {
             active_readaheads_.fetch_sub(1, std::memory_order_release);
           });
           if (shutting_down_.load(std::memory_order_acquire)) return;
+          OssFileSystem::ScopedBackgroundIo bg_scope;
           std::string delta_tok;
           int fr =
               api_->fast_list_tree(root, shared_->id_cache.get(), &delta_tok);
@@ -4618,6 +4628,7 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
               active_readaheads_.fetch_sub(1, std::memory_order_release);
             });
             if (shutting_down_.load(std::memory_order_acquire)) return;
+            OssFileSystem::ScopedBackgroundIo bg_scope;
             if (!dir.remote_drive_id.empty() || !dir.resource_key.empty()) {
               api_->register_item_context(dir);
             }
@@ -8003,6 +8014,7 @@ int CloudDriveStore::sync_remote_changes(
   }
 
   ChangeFeedResult feed;
+  OssFileSystem::ScopedBackgroundIo bg_scope;
   int r = api_->poll_changes(token, &feed);
   note_network_result(r);
   if (r < 0) {

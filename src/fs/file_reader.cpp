@@ -21,6 +21,7 @@
 
 #include <cstring>
 
+#include "common/io_priority.h"
 #include "error_codes.h"
 #include "file.h"
 #include "fs.h"
@@ -166,6 +167,16 @@ OssCachedReader::OssCachedReader(OssFs *fs, std::string_view path,
       try_realloc_cache_blocks(init_num_blocks);
     }
   }
+
+  if (fs_->is_cloud_drive_mode() && fs_->bg_vcpu_env_.bg_obj_store_env &&
+      fs_->bg_vcpu_env_.bg_obj_store_env->vcpu_num > 0 &&
+      fs_->bg_vcpu_env_.bg_obj_store_env->obj_stores[0]) {
+    size_t pref = fs_->bg_vcpu_env_.bg_obj_store_env->obj_stores[0]
+                      ->preferred_random_refill_unit();
+    if (pref > 0 && pref < fs_->options_.cache_refill_unit) {
+      cloud_random_refill_unit_ = pref;
+    }
+  }
 }
 
 OssCachedReader::~OssCachedReader() {
@@ -282,6 +293,33 @@ ssize_t OssRandWriterCachedReader::pread_rlocked(void *buf, size_t count,
   return OssCachedReader::pread(buf, count, offset);
 }
 
+size_t OssCachedReader::select_refill_unit(off_t offset, size_t count) {
+  const size_t base_unit = fs_->options_.cache_refill_unit;
+  if (cloud_random_refill_unit_ == 0 ||
+      cloud_random_refill_unit_ >= base_unit) {
+    return base_unit;
+  }
+  SCOPED_LOCK(attr_lock_);
+  const bool is_seq =
+      has_prev_pread_ && offset >= last_pread_end_ &&
+      static_cast<uint64_t>(offset - last_pread_end_) <=
+          cloud_random_refill_unit_;
+  if (is_seq) {
+    if (seq_pread_streak_ < 4) seq_pread_streak_++;
+  } else {
+    seq_pread_streak_ = 0;
+  }
+  has_prev_pread_ = true;
+  last_pread_end_ = offset + static_cast<off_t>(count);
+  if (seq_pread_streak_ == 0) {
+    return cloud_random_refill_unit_;
+  }
+  if (seq_pread_streak_ == 1) {
+    return std::min(base_unit, cloud_random_refill_unit_ * 2);
+  }
+  return base_unit;
+}
+
 ssize_t OssCachedReader::pread(void *buf, size_t count, off_t offset) {
   off_t remote_size = get_remote_size();
   if (unlikely(offset >= (int64_t)remote_size)) {
@@ -291,7 +329,8 @@ ssize_t OssCachedReader::pread(void *buf, size_t count, off_t offset) {
   count = std::min(count, (size_t)remote_size - offset);
   do_prefetch(remote_size, offset, count);
 
-  auto ret = do_pread(buf, count, offset, fs_->options_.cache_refill_unit);
+  const size_t refill_unit = select_refill_unit(offset, count);
+  auto ret = do_pread(buf, count, offset, refill_unit);
   if (ret > 0) {
     cache_handle_->on_read_success(
         offset, get_prefetch_buffer_size(prefetch_window_size_));
@@ -332,6 +371,7 @@ void OssCachedReader::unpin(off_t offset) {
 
 ssize_t OssCachedReader::bg_try_refill_range(IObjStore *obj_store, off_t offset,
                                              size_t count) {
+  ScopedBackgroundIo bg_scope(fs_->is_cloud_drive_mode());
   auto remote_size = get_remote_size();
   if (offset >= remote_size) return 0;
   if (offset + static_cast<off_t>(count) > remote_size) {

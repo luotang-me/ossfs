@@ -141,20 +141,6 @@ bool is_office_filename(std::string_view name) {
          ext == "htm" || ext == "aspx" || ext == "xml";
 }
 
-bool parse_content_range_total(std::string_view hdr, uint64_t *total_out) {
-  size_t slash = hdr.rfind('/');
-  if (slash == std::string_view::npos || slash + 1 >= hdr.size()) return false;
-  std::string_view tail = hdr.substr(slash + 1);
-  if (tail == "*") return false;
-  uint64_t v = 0;
-  for (char c : tail) {
-    if (c < '0' || c > '9') return false;
-    v = v * 10 + static_cast<uint64_t>(c - '0');
-  }
-  *total_out = v;
-  return true;
-}
-
 std::string escape_odata_single_quotes(std::string_view s) {
   std::string out;
   out.reserve(s.size() + 4);
@@ -1337,15 +1323,20 @@ ssize_t OneDriveApi::ranged_get(const DriveItem &item, std::string url,
     }
     if (resp.status == 416) return 0;
     if (!resp.ok()) return error_from_response(req, resp);
-    if (resp.status == 200 && offset > 0) return -EIO;
-    if (resp.status == 206 && item.size > 0) {
-      uint64_t cdn_total = 0;
-      if (parse_content_range_total(resp.header("Content-Range"), &cdn_total) &&
-          cdn_total != item.size) {
-        LOG_WARN(
-            "onedrive CDN Content-Range total (`) differs from cached size (`) for ` (possible SharePoint property promotion)",
-            cdn_total, item.size, item.id);
-      }
+    uint64_t drift_total = 0;
+    std::string bad_reason;
+    int vr = validate_range_response(resp, offset, size, item.size,
+                                     &drift_total, &bad_reason);
+    if (vr < 0) {
+      LOG_ERROR("onedrive invalid Range response for `: ` (status=`, off=`, len=`)",
+                item.id, bad_reason, resp.status, offset, size);
+      return vr;
+    }
+    if (drift_total > 0) {
+      if (pacer_) pacer_->record_range_size_drift();
+      LOG_WARN(
+          "onedrive CDN Content-Range total (`) differs from cached size (`) for ` (possible SharePoint property promotion)",
+          drift_total, item.size, item.id);
     }
     return static_cast<ssize_t>(resp.sink_bytes);
   }
@@ -1392,7 +1383,16 @@ int OneDriveApi::resolve_download_url(const DriveItem &item, uint64_t offset,
       return 0;
     }
     if (!bresp.ok()) return error_from_response(breq, bresp);
-    if (bresp.status == 200 && offset > 0) return -EIO;
+    uint64_t bdrift = 0;
+    std::string breason;
+    int bvr = validate_range_response(bresp, offset, size, item.size, &bdrift,
+                                      &breason);
+    if (bvr < 0) {
+      LOG_ERROR("onedrive contentStream invalid Range response for `: `",
+                item.id, breason);
+      return bvr;
+    }
+    if (bdrift > 0 && pacer_) pacer_->record_range_size_drift();
     *direct_bytes = static_cast<ssize_t>(bresp.sink_bytes);
     return 0;
   };
@@ -1436,7 +1436,16 @@ int OneDriveApi::resolve_download_url(const DriveItem &item, uint64_t offset,
     }
     return error_from_response(req, resp);
   }
-  if (resp.status == 200 && offset > 0) return -EIO;
+  uint64_t ddrift = 0;
+  std::string dreason;
+  int dvr = validate_range_response(resp, offset, size, item.size, &ddrift,
+                                    &dreason);
+  if (dvr < 0) {
+    LOG_ERROR("onedrive direct content invalid Range response for `: `",
+              item.id, dreason);
+    return dvr;
+  }
+  if (ddrift > 0 && pacer_) pacer_->record_range_size_drift();
   *direct_bytes = static_cast<ssize_t>(resp.sink_bytes);
   return 0;
 }

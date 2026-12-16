@@ -164,6 +164,9 @@ class TpsPacer {
   void record_rate_limit_retry() {
     rate_limit_retries_.fetch_add(1, std::memory_order_relaxed);
   }
+  void record_range_size_drift() {
+    range_size_drifts_.fetch_add(1, std::memory_order_relaxed);
+  }
 
   uint64_t http_download_requests() const {
     return http_download_requests_.load(std::memory_order_relaxed);
@@ -183,6 +186,9 @@ class TpsPacer {
   uint64_t rate_limit_retries() const {
     return rate_limit_retries_.load(std::memory_order_relaxed);
   }
+  uint64_t range_size_drifts() const {
+    return range_size_drifts_.load(std::memory_order_relaxed);
+  }
 
  private:
   const uint64_t rate_per_sec_;
@@ -201,6 +207,7 @@ class TpsPacer {
   std::atomic<uint64_t> http_redirects_{0};
   std::atomic<uint64_t> rate_limit_wait_us_{0};
   std::atomic<uint64_t> rate_limit_retries_{0};
+  std::atomic<uint64_t> range_size_drifts_{0};
 };
 
 // Process-wide global + per-host in-flight HTTP concurrency limiter.
@@ -245,7 +252,8 @@ class HttpConcurrencyLimiter {
   };
 
   bool acquire(const std::string &host, const CancelTokenPtr &cancel,
-               Guard *guard_out);
+               Guard *guard_out, bool is_background = false,
+               bool is_meta = false);
   void release(const std::string &host);
 
   uint64_t in_flight_global() {
@@ -263,6 +271,7 @@ class HttpConcurrencyLimiter {
   std::condition_variable cv_;
   uint64_t cur_global_ = 0;
   std::unordered_map<std::string, uint64_t> cur_per_host_;
+  std::atomic<uint32_t> fg_waiters_{0};
   std::atomic<uint64_t> peak_global_{0};
 };
 
@@ -396,7 +405,8 @@ class AdaptiveConcurrencyController {
     AdaptiveConcurrencyController *ctrl_ = nullptr;
   };
 
-  bool acquire(const CancelTokenPtr &cancel, Guard *guard_out);
+  bool acquire(const CancelTokenPtr &cancel, Guard *guard_out,
+               bool is_background = false, bool is_meta = false);
   void release();
 
   void on_success(uint64_t rtt_us);
@@ -442,6 +452,7 @@ class AdaptiveConcurrencyController {
   uint64_t last_decrease_us_ = 0;
   uint64_t decrease_debounce_us_ = 500ULL * 1000;
   std::atomic<size_t> cached_limit_{4};
+  std::atomic<uint32_t> fg_waiters_{0};
   std::atomic<uint64_t> successes_{0};
   std::atomic<uint64_t> throttles_{0};
   std::atomic<uint64_t> vegas_decreases_{0};
@@ -1034,6 +1045,30 @@ class ICloudDriveApi {
     return {};
   }
 };
+
+// Parsed RFC 9110 Content-Range header: "bytes <start>-<end>/<total|*>".
+struct ContentRangeSpec {
+  uint64_t start = 0;
+  uint64_t end = 0;
+  uint64_t total = 0;
+  bool has_total = false;
+};
+
+bool parse_content_range(std::string_view hdr, ContentRangeSpec *out);
+
+// Strict HTTP Range download response validator shared across OneDrive,
+// Google Drive, and Baidu Netdisk:
+// - Rejects HTTP 200 on offset > 0 (server ignored Range).
+// - Rejects HTTP 200 on offset == 0 when requesting a partial slice
+//   (size < expected_item_size) if Content-Length or sink_bytes exceeds size.
+// - On HTTP 206 with Content-Range present, enforces start == offset,
+//   end >= start, span <= size, and end < total (when total is known).
+// - Sets *size_drift_total_out (non-zero) when 206 Content-Range total differs
+//   from expected_item_size so callers can log & record version/size drift.
+int validate_range_response(const HttpResponse &resp, uint64_t offset,
+                            uint64_t size, uint64_t expected_item_size,
+                            uint64_t *size_drift_total_out = nullptr,
+                            std::string *reason_out = nullptr);
 
 // Shared request policy: bearer token, one forced refresh on 401, and retry
 // with backoff (honouring Retry-After) for throttling and 5xx.
