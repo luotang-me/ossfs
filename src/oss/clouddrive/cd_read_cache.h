@@ -40,6 +40,11 @@ namespace clouddrive {
 std::string derive_read_cache_dir(const CloudDriveConfig &cfg,
                                   const std::string &base_temp_dir);
 
+// Derives a non-secret 16-hex account isolation scope hash from cfg so
+// multiple accounts sharing a read_cache_dir (or switching accounts on the
+// same directory) never collide on path-based IDs or leak cached blocks.
+std::string derive_read_cache_account_scope(const CloudDriveConfig &cfg);
+
 // Process-wide persistent local sparse-block read cache (comparable to
 // `rclone --vfs-cache-mode=full` for reads).
 //
@@ -71,13 +76,17 @@ class SparseReadCache {
                   uint64_t block_size = 1024ULL * 1024,
                   uint64_t min_free_bytes = 64ULL * 1024 * 1024,
                   bool fsync_writes = false,
-                  CompressMode compress_mode = CompressMode::kOff);
+                  CompressMode compress_mode = CompressMode::kOff,
+                  std::string account_scope = {});
   ~SparseReadCache();
 
   int init();
 
   const std::string &dir() const {
     return dir_;
+  }
+  const std::string &account_scope() const {
+    return account_scope_;
   }
   uint64_t max_bytes() const {
     return max_bytes_;
@@ -256,6 +265,8 @@ class SparseReadCache {
     std::list<std::string>::iterator lru_it;
   };
 
+  std::string scope_key(const std::string &key) const;
+
   std::string sparse_path(const std::string &key) const {
     return dir_ + "/" + key + ".sparse";
   }
@@ -318,6 +329,8 @@ class SparseReadCache {
   const uint64_t min_free_bytes_;
   const bool fsync_writes_;
   const CompressMode compress_mode_;
+  std::string account_scope_;
+  std::string scope_prefix_;
   std::atomic<uint64_t> compressed_raw_bytes_{0};
   std::atomic<uint64_t> compressed_disk_bytes_{0};
   std::atomic<uint64_t> compression_skipped_blocks_{0};

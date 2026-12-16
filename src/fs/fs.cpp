@@ -103,7 +103,11 @@ OssFs::OssFs(const OssFsOptions &options, BackgroundVCpuEnv bg_vcpu_env,
   add_new_inode_to_global_map(mp_inode_);
 
   Attribute::set_default_gid_uid(options_.gid, options_.uid);
-  Attribute::set_default_mode(options_.dir_mode, options_.file_mode);
+  mode_t eff_dir_mode =
+      options_.has_umask ? (0777 & ~options_.umask) : options_.dir_mode;
+  mode_t eff_file_mode =
+      options_.has_umask ? (0666 & ~options_.umask) : options_.file_mode;
+  Attribute::set_default_mode(eff_dir_mode, eff_file_mode);
 
   init_prefetch_options();
   // Derive base part size: aligned to chunk_size so parts never split chunks.
@@ -932,6 +936,7 @@ int OssFs::rename(uint64_t old_parent, std::string_view old_name,
                   unsigned int flags) {
   LOG_INFO("rename. from `, ` to `, ` flags `", old_parent, old_name,
            new_parent, new_name, flags);
+  if (options_.readonly) return -EROFS;
   if (flags & RENAME_EXCHANGE) return -ENOTSUP;
   if (new_name.size() > kOssfsMaxFileNameLength) return -ENAMETOOLONG;
 
@@ -1268,6 +1273,7 @@ void OssFs::mark_ghost_children_stale(
 int OssFs::unlink(uint64_t parent, std::string_view name, uid_t caller_uid,
                   gid_t caller_gid) {
   LOG_INFO("unlink. parent: `, name `", parent, name);
+  if (options_.readonly) return -EROFS;
 
   GET_PARENT_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(parent, name);
   DirInode *parent_inode = ref.parent;
@@ -1324,6 +1330,7 @@ int OssFs::creat(uint64_t parent, std::string_view name, int flags, mode_t mode,
                  struct stat *stbuf, void **fh) {
   LOG_INFO("create. parent: `, name: `, flags: `, append: `", parent, name,
            flags, (flags & O_APPEND) > 0);
+  if (options_.readonly) return -EROFS;
   (void)umask;
   mode_t eff_mode = options_.has_umask ? (mode & ~options_.umask) : mode;
   return create_internal(parent, name, flags, nodeid, stbuf, fh,
@@ -1332,6 +1339,10 @@ int OssFs::creat(uint64_t parent, std::string_view name, int flags, mode_t mode,
 
 // inode's wlock
 int OssFs::open(uint64_t nodeid, int flags, void **fh, bool *keep_page_cache) {
+  if (options_.readonly &&
+      ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC) != 0)) {
+    return -EROFS;
+  }
   GET_INODE_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(nodeid);
 
   RELEASE_ASSERT_WITH_MSG(!ref.inode->is_dir(), "open: nodeid ` is a directory",
@@ -2029,6 +2040,7 @@ int OssFs::mkdir(uint64_t parent, std::string_view name, mode_t mode, uid_t uid,
                  gid_t gid, mode_t umask, uint64_t *nodeid,
                  struct stat *stbuf) {
   LOG_INFO("mkdir. parent: `, name: `", parent, name);
+  if (options_.readonly) return -EROFS;
   (void)umask;
   mode_t eff_mode = options_.has_umask ? (mode & ~options_.umask) : mode;
   return create_internal(parent, name, 0, nodeid, stbuf, nullptr,
@@ -2040,6 +2052,7 @@ int OssFs::mkdir(uint64_t parent, std::string_view name, mode_t mode, uid_t uid,
 // (forget).
 int OssFs::rmdir(uint64_t parent, std::string_view name) {
   LOG_INFO("rmdir. parent: `, name `", parent, name);
+  if (options_.readonly) return -EROFS;
 
   GET_PARENT_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(parent, name);
   DirInode *parent_inode = ref.parent;
@@ -2127,6 +2140,7 @@ int OssFs::symlink(uint64_t parent, std::string_view name,
                    std::string_view link, uid_t uid, gid_t gid,
                    uint64_t *nodeid, struct stat *stbuf) {
   LOG_INFO("symlink. parent: `, name: `, link: `", parent, name, link);
+  if (options_.readonly) return -EROFS;
 
   if (!options_.enable_symlink) return -ENOTSUP;
   if (link.empty()) return -EINVAL;

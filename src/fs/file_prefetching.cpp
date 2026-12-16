@@ -16,6 +16,8 @@
 
 #include "file_prefetching.h"
 
+#include "common/io_priority.h"
+
 #include "file.h"
 #include "fs.h"
 
@@ -432,6 +434,7 @@ template <typename Derived>
 ssize_t EnableFilePrefetching<Derived>::do_prefetch_range(IObjStore *obj_store,
                                                           off_t offset,
                                                           size_t count) {
+  ScopedBackgroundIo bg_io;
   uint64_t end = photon::sat_add(offset, count);
   auto alignment = derived()->get_prefetch_alignment();
 

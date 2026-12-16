@@ -108,6 +108,7 @@ struct CloudDriveShared {
   // (read amplification) and post-download cache integrity verification stats.
   std::atomic<uint64_t> app_read_bytes{0};
   std::atomic<uint64_t> app_read_requests{0};
+  std::atomic<uint64_t> active_fg_downloads{0};
   std::atomic<uint64_t> download_verify_pass{0};
   std::atomic<uint64_t> download_verify_fail{0};
   std::atomic<uint64_t> download_verify_skipped{0};
@@ -276,13 +277,34 @@ class CloudDriveStore : public IObjStore {
   size_t preferred_small_file_prefetch_streams() const override {
     // OneDrive CDN Range GETs are per-stream throttled (~1.5 MB/s) and do not
     // consume Graph API quota, so 4 parallel streams cut TTFB and multiply
-    // throughput. Google Drive counts alt=media against per-minute API quota,
-    // so keep 2 streams. Baidu SVIP CDN serves ~50+ MB/s on a single stream
-    // while dlink resolution costs ~2s/call, so keep 1 stream to avoid
-    // cold-read stampedes and unnecessary connection overhead.
+    // single-file throughput. Under multi-file foreground load, dynamically
+    // converge 4 -> 2 -> 1 streams/file so concurrent files don't spawn 4x4=16
+    // streams and starve foreground open/stat latency. Google Drive counts
+    // alt=media against per-minute API quota, so keep 2 streams. Baidu SVIP
+    // CDN serves ~50+ MB/s on a single stream while dlink resolution costs
+    // ~2s/call, so keep 1 stream to avoid cold-read stampedes.
     switch (api_->provider()) {
-      case Provider::kOneDrive:
+      case Provider::kOneDrive: {
+        uint64_t active = 0;
+        if (shared_) {
+          active = shared_->active_fg_downloads.load(std::memory_order_relaxed);
+          uint64_t inf = 0;
+          if (shared_->adaptive_conc) {
+            inf = std::max(inf, shared_->adaptive_conc->in_flight());
+          }
+          if (shared_->concurrency_limiter) {
+            inf = std::max(inf, shared_->concurrency_limiter->in_flight_global());
+          }
+          if (inf >= 6) {
+            active = std::max<uint64_t>(active, 3);
+          } else if (inf >= 3) {
+            active = std::max<uint64_t>(active, 2);
+          }
+        }
+        if (active >= 3) return 1;
+        if (active >= 2) return 2;
         return 4;
+      }
       case Provider::kGoogleDrive:
         return 2;
       case Provider::kBaidu:

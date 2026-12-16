@@ -933,11 +933,26 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     out += "\"download_url_entries\":" +
            std::to_string(download_urls ? download_urls->size() : 0) + ",";
     if (read_cache) {
+      const uint64_t rc_hits = read_cache->hits();
+      const uint64_t rc_misses = read_cache->misses();
+      const uint64_t rc_total = rc_hits + rc_misses;
+      char hr_buf[32];
+      const double hit_ratio =
+          (rc_total > 0)
+              ? (static_cast<double>(rc_hits) / static_cast<double>(rc_total))
+              : 0.0;
+      std::snprintf(hr_buf, sizeof(hr_buf), "%.4f", hit_ratio);
       out += "\"read_cache_bytes\":" +
              std::to_string(read_cache->total_present_bytes()) + ",";
       out += "\"read_cache_entries\":" +
              std::to_string(read_cache->entry_count()) + ",";
-      out += "\"read_cache_hits\":" + std::to_string(read_cache->hits()) + ",";
+      out += "\"read_cache_hits\":" + std::to_string(rc_hits) + ",";
+      out += "\"read_cache_misses\":" + std::to_string(rc_misses) + ",";
+      out += "\"userspace_cache_hit_ratio\":" + std::string(hr_buf) + ",";
+      if (!read_cache->account_scope().empty()) {
+        out += "\"read_cache_account_scope\":\"" +
+               read_cache->account_scope() + "\",";
+      }
     }
     if (journal) {
       auto st = journal->stats();
@@ -1011,6 +1026,7 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     out += "\"http_meta_requests\":" + std::to_string(http_meta_n) + ",";
     out += "\"http_redirects\":" + std::to_string(http_redirs) + ",";
     out += "\"read_amplification\":" + std::string(amp_buf) + ",";
+    out += "\"read_amplification_scope\":\"userspace_fuse_only\",";
     out += "\"rate_limit_wait_ms\":" + std::to_string(rl_wait_ms) + ",";
     out += "\"rate_limit_retries\":" + std::to_string(rl_retries) + ",";
     out += "\"range_size_drifts\":" +
@@ -1061,6 +1077,11 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
            std::to_string(
                download_verify_skipped.load(std::memory_order_relaxed));
     const auto ft = get_fuse_telemetry_snapshot();
+    const bool pt_bypass_active =
+        ft.valid && (ft.pt_active_handles > 0 || ft.pt_attach_hits > 0 ||
+                     ft.pt_attach_reuses > 0);
+    out += ",\"fuse_pt_bypass_active\":" +
+           std::string(pt_bypass_active ? "true" : "false");
     if (ft.valid) {
       const uint64_t total_fops = ft.uring_ops + ft.dev_fuse_ops;
       char ur_buf[32];
@@ -1945,7 +1966,8 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
       auto rc = std::make_shared<SparseReadCache>(
           rc_dir, config.read_cache_max_bytes, config.read_cache_block_size,
           config.journal_min_free_bytes, config.read_cache_fsync,
-          SparseReadCache::parse_compress_mode(config.read_cache_compress));
+          SparseReadCache::parse_compress_mode(config.read_cache_compress),
+          derive_read_cache_account_scope(config));
       if (rc->init() == 0) {
         if (config.read_cache_max_age_sec > 0) {
           rc->evict_expired(config.read_cache_max_age_sec);
@@ -2111,6 +2133,14 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
                  raw->read_cache->total_present_bytes());
             emit("ossfs2_cd_read_cache_entries",
                  raw->read_cache->entry_count());
+            const uint64_t rc_h = raw->read_cache->hits();
+            const uint64_t rc_m = raw->read_cache->misses();
+            const uint64_t rc_t = rc_h + rc_m;
+            const uint64_t hr_pm =
+                (rc_t > 0) ? ((rc_h * 1000ULL + rc_t / 2) / rc_t) : 0;
+            emit("ossfs2_cd_read_cache_hits_total", rc_h);
+            emit("ossfs2_cd_read_cache_misses_total", rc_m);
+            emit("ossfs2_cd_userspace_cache_hit_ratio_permille", hr_pm);
             emit("ossfs2_cd_read_cache_compressed_raw_bytes",
                  raw->read_cache->compressed_raw_bytes());
             emit("ossfs2_cd_read_cache_compressed_disk_bytes",
@@ -2201,12 +2231,22 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
                static_cast<uint64_t>(mpm.cached_level()));
           emit("ossfs2_cd_mem_budget_bytes", mpm.budget_bytes());
           emit("ossfs2_cd_mem_usage_bytes", mpm.last_usage_bytes());
-          emit("ossfs2_cd_app_read_bytes_total",
-               raw->app_read_bytes.load(std::memory_order_relaxed));
+          const uint64_t prom_app_rd =
+              raw->app_read_bytes.load(std::memory_order_relaxed);
+          const uint64_t prom_http_dl =
+              raw->pacer ? raw->pacer->http_download_bytes() : 0;
+          const uint64_t prom_amp_milli =
+              (prom_app_rd > 0)
+                  ? static_cast<uint64_t>(
+                        (static_cast<double>(prom_http_dl) * 1000.0 /
+                         static_cast<double>(prom_app_rd)) +
+                        0.5)
+                  : 0;
+          emit("ossfs2_cd_app_read_bytes_total", prom_app_rd);
           emit("ossfs2_cd_app_read_requests_total",
                raw->app_read_requests.load(std::memory_order_relaxed));
-          emit("ossfs2_cd_http_download_bytes_total",
-               raw->pacer ? raw->pacer->http_download_bytes() : 0);
+          emit("ossfs2_cd_read_amplification_milli", prom_amp_milli);
+          emit("ossfs2_cd_http_download_bytes_total", prom_http_dl);
           emit("ossfs2_cd_http_download_requests_total",
                raw->pacer ? raw->pacer->http_download_requests() : 0);
           emit("ossfs2_cd_http_meta_requests_total",
@@ -2250,6 +2290,12 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
           emit("ossfs2_cd_download_verify_fail_total",
                raw->download_verify_fail.load(std::memory_order_relaxed));
           const auto ft = get_fuse_telemetry_snapshot();
+          emit("ossfs2_cd_fuse_pt_bypass_active",
+               (ft.valid &&
+                (ft.pt_active_handles > 0 || ft.pt_attach_hits > 0 ||
+                 ft.pt_attach_reuses > 0))
+                   ? 1
+                   : 0);
           if (ft.valid) {
             emit("ossfs2_fuse_uring_ops_total", ft.uring_ops);
             emit("ossfs2_fuse_dev_fuse_ops_total", ft.dev_fuse_ops);
@@ -2456,6 +2502,23 @@ bool CloudDriveStore::maybe_trigger_parallel_download(
   if (shared_->adaptive_conc) {
     conc = std::clamp<size_t>(
         std::min(conc, shared_->adaptive_conc->current_limit()), 1, 16);
+  }
+  if (api_->provider() == Provider::kOneDrive) {
+    uint64_t active =
+        shared_->active_fg_downloads.load(std::memory_order_relaxed);
+    uint64_t inf = 0;
+    if (shared_->adaptive_conc) {
+      inf = std::max(inf, shared_->adaptive_conc->in_flight());
+    }
+    if (shared_->concurrency_limiter) {
+      inf = std::max(inf, shared_->concurrency_limiter->in_flight_global());
+    }
+    if (active >= 3 || inf >= 6) {
+      return false;
+    }
+    if ((active >= 2 || inf >= 3) && conc > 2) {
+      conc = 2;
+    }
   }
   if (mem_lvl == MemoryPressureMonitor::Level::kElevated && conc > 2) {
     conc = std::max<size_t>(2, conc / 2);
@@ -5161,6 +5224,16 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
 
     maybe_trigger_baidu_sibling_dlink_prefetch(norm, item);
 
+    const bool track_fg_dl = !is_current_background_io();
+    if (track_fg_dl) {
+      shared_->active_fg_downloads.fetch_add(1, std::memory_order_relaxed);
+    }
+    DEFER({
+      if (track_fg_dl) {
+        shared_->active_fg_downloads.fetch_sub(1, std::memory_order_relaxed);
+      }
+    });
+
     if (use_read_cache) {
       bool need_retry_enoent = false;
       bool fallback_direct = false;
@@ -5333,6 +5406,16 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
     }
 
     maybe_trigger_baidu_sibling_dlink_prefetch(norm, item);
+
+    const bool track_fg_dl = !is_current_background_io();
+    if (track_fg_dl) {
+      shared_->active_fg_downloads.fetch_add(1, std::memory_order_relaxed);
+    }
+    DEFER({
+      if (track_fg_dl) {
+        shared_->active_fg_downloads.fetch_sub(1, std::memory_order_relaxed);
+      }
+    });
 
     if (use_read_cache) {
       bool need_retry_enoent = false;

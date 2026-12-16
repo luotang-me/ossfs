@@ -237,18 +237,36 @@ void set_bit(std::vector<uint8_t> &bm, uint64_t idx) {
 
 }  // namespace
 
+std::string derive_read_cache_account_scope(const CloudDriveConfig &cfg) {
+  std::string scope = std::string(provider_name(cfg.provider)) + "|" +
+                      cfg.client_id + "|" + cfg.drive_id + "|" +
+                      cfg.root_folder_id + "|" + cfg.api_base_url + "|" +
+                      cfg.region;
+  if (!cfg.team_drive_id.empty()) scope += "|td:" + cfg.team_drive_id;
+  if (!cfg.site_id.empty()) scope += "|site:" + cfg.site_id;
+  if (!cfg.user_id.empty()) scope += "|user:" + cfg.user_id;
+  if (cfg.shared_with_me) scope += "|swm:1";
+  if (cfg.trashed_only) scope += "|trash:1";
+  if (!cfg.crypt_password.empty()) {
+    scope += "|crypt:" +
+             sha256_hex("ossfs2-rc-crypt|" + cfg.crypt_password + "|" +
+                        cfg.crypt_salt + "|" + cfg.crypt_format)
+                 .substr(0, 12);
+  }
+  if (cfg.provider == Provider::kBaidu && cfg.user_id.empty() &&
+      !cfg.cookie_bduss.empty()) {
+    scope += "|bduss:" +
+             sha256_hex("ossfs2-rc-bduss|" + cfg.cookie_bduss).substr(0, 12);
+  }
+  return sha256_hex("ossfs2-rc-acct|" + scope).substr(0, 16);
+}
+
 std::string derive_read_cache_dir(const CloudDriveConfig &cfg,
                                   const std::string &base_temp_dir) {
   if (!cfg.read_cache_dir.empty()) return cfg.read_cache_dir;
   if (base_temp_dir.empty()) return {};
 
-  std::string scope = std::string(provider_name(cfg.provider)) + "|" +
-                      cfg.client_id + "|" + cfg.drive_id + "|" +
-                      cfg.root_folder_id + "|" + cfg.api_base_url;
-  if (!cfg.team_drive_id.empty()) scope += "|td:" + cfg.team_drive_id;
-  if (!cfg.site_id.empty()) scope += "|site:" + cfg.site_id;
-  if (!cfg.user_id.empty()) scope += "|user:" + cfg.user_id;
-  std::string hash = sha256_hex(scope).substr(0, 16);
+  std::string hash = derive_read_cache_account_scope(cfg);
   std::string base = base_temp_dir;
   while (base.size() > 1 && base.back() == '/') base.pop_back();
   return base + "/.cd_read_cache/" + hash;
@@ -263,13 +281,29 @@ SparseReadCache::FdHandle::~FdHandle() {
 
 SparseReadCache::SparseReadCache(std::string dir, uint64_t max_bytes,
                                  uint64_t block_size, uint64_t min_free_bytes,
-                                 bool fsync_writes, CompressMode compress_mode)
+                                 bool fsync_writes, CompressMode compress_mode,
+                                 std::string account_scope)
     : dir_(std::move(dir)),
       max_bytes_(max_bytes),
       block_size_(block_size > 0 ? block_size : 1024ULL * 1024),
       min_free_bytes_(min_free_bytes),
       fsync_writes_(fsync_writes),
-      compress_mode_(compress_mode) {}
+      compress_mode_(compress_mode) {
+  if (!account_scope.empty()) {
+    account_scope_ =
+        sha256_hex("ossfs2-rc-scope|" + account_scope).substr(0, 16);
+    scope_prefix_ = account_scope_ + "_";
+  }
+}
+
+std::string SparseReadCache::scope_key(const std::string &key) const {
+  if (scope_prefix_.empty() || key.empty()) return key;
+  if (key.size() > scope_prefix_.size() &&
+      key.compare(0, scope_prefix_.size(), scope_prefix_) == 0) {
+    return key;
+  }
+  return scope_prefix_ + key;
+}
 
 SparseReadCache::~SparseReadCache() {
   flush_dirty_meta();
@@ -910,9 +944,14 @@ int SparseReadCache::init() {
   }
 
   // Acquire a cross-process advisory record lock so two separate mount
-  // processes cannot simultaneously mutate the same read-cache directory.
+  // processes for the same account scope cannot simultaneously mutate the same
+  // read-cache entries. Different account scopes sharing a directory use
+  // isolated key prefixes and per-scope lock files.
   if (lock_fd_ < 0) {
-    std::string lock_path = dir_ + "/.ossfs2_read_cache.lock";
+    std::string lock_path =
+        scope_prefix_.empty()
+            ? (dir_ + "/.ossfs2_read_cache.lock")
+            : (dir_ + "/.ossfs2_read_cache_" + account_scope_ + ".lock");
     int lfd =
         ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (lfd >= 0) {
@@ -944,6 +983,13 @@ int SparseReadCache::init() {
   while (struct dirent *de = ::readdir(dp)) {
     std::string name(de->d_name);
     if (name == "." || name == "..") continue;
+    // When account isolation is active, strictly ignore entries belonging to
+    // other accounts (or unscoped legacy entries) so shared cache directories
+    // never leak data across accounts or unlink sibling accounts' files.
+    if (!scope_prefix_.empty() &&
+        name.compare(0, scope_prefix_.size(), scope_prefix_) != 0) {
+      continue;
+    }
     if (name.find(".tmp.") != std::string::npos ||
         name.find(".evict.") != std::string::npos ||
         ends_with(name, ".full")) {
@@ -1046,8 +1092,9 @@ int SparseReadCache::init() {
   return 0;
 }
 
-bool SparseReadCache::has_range(const std::string &key, uint64_t file_size,
+bool SparseReadCache::has_range(const std::string &raw_key, uint64_t file_size,
                                 uint64_t offset, uint64_t len) {
+  const std::string key = scope_key(raw_key);
   std::lock_guard<std::mutex> lk(mu_);
   auto it = entries_.find(key);
   if (it == entries_.end() || it->second.file_size != file_size) return false;
@@ -1083,9 +1130,11 @@ SparseReadCache::borrow_read_fd_locked(const std::string &key,
   return h;
 }
 
-ssize_t SparseReadCache::read_to_iov(const std::string &key, uint64_t file_size,
-                                     uint64_t offset, const struct iovec *iov,
-                                     int iovcnt, bool count_hit) {
+ssize_t SparseReadCache::read_to_iov(const std::string &raw_key,
+                                     uint64_t file_size, uint64_t offset,
+                                     const struct iovec *iov, int iovcnt,
+                                     bool count_hit) {
+  const std::string key = scope_key(raw_key);
   uint64_t total_len = 0;
   for (int i = 0; i < iovcnt; i++) total_len += iov[i].iov_len;
   if (total_len == 0) return 0;
@@ -1218,11 +1267,12 @@ ssize_t SparseReadCache::read_to_iov(const std::string &key, uint64_t file_size,
   return copied;
 }
 
-ssize_t SparseReadCache::open_cached_range_fd(const std::string &key,
+ssize_t SparseReadCache::open_cached_range_fd(const std::string &raw_key,
                                               uint64_t file_size,
                                               uint64_t offset, size_t count,
                                               int *fd_out, off_t *fd_off_out,
                                               bool count_hit) {
+  const std::string key = scope_key(raw_key);
   if (!fd_out || !fd_off_out) return -EINVAL;
   *fd_out = -1;
   *fd_off_out = 0;
@@ -1253,9 +1303,10 @@ ssize_t SparseReadCache::open_cached_range_fd(const std::string &key,
   return static_cast<ssize_t>(clamped);
 }
 
-int SparseReadCache::open_fully_cached_fd(const std::string &key,
+int SparseReadCache::open_fully_cached_fd(const std::string &raw_key,
                                           uint64_t file_size, int *fd_out,
                                           bool count_hit) {
+  const std::string key = scope_key(raw_key);
   if (!fd_out) return -EINVAL;
   *fd_out = -1;
   if (file_size == 0) return -ENOENT;
@@ -1281,10 +1332,11 @@ int SparseReadCache::open_fully_cached_fd(const std::string &key,
   return 0;
 }
 
-bool SparseReadCache::get_fully_cached_file_path(const std::string &key,
+bool SparseReadCache::get_fully_cached_file_path(const std::string &raw_key,
                                                  uint64_t file_size,
                                                  std::string *path_out,
                                                  bool count_hit) {
+  const std::string key = scope_key(raw_key);
   if (!path_out) return false;
   path_out->clear();
   const std::string &base_dir = canonical_dir_.empty() ? dir_ : canonical_dir_;
@@ -1354,10 +1406,11 @@ bool SparseReadCache::get_fully_cached_file_path(const std::string &key,
   return true;
 }
 
-ssize_t SparseReadCache::read_to_fd(const std::string &key, uint64_t file_size,
-                                    int dst_fd, off_t fd_offset,
-                                    uint64_t obj_offset, size_t count,
-                                    bool count_hit) {
+ssize_t SparseReadCache::read_to_fd(const std::string &raw_key,
+                                    uint64_t file_size, int dst_fd,
+                                    off_t fd_offset, uint64_t obj_offset,
+                                    size_t count, bool count_hit) {
+  const std::string key = scope_key(raw_key);
   if (count == 0) return 0;
 
   std::shared_ptr<FdHandle> fh;
@@ -1457,7 +1510,9 @@ ssize_t SparseReadCache::read_to_fd(const std::string &key, uint64_t file_size,
 }
 
 std::vector<std::pair<uint64_t, uint64_t>> SparseReadCache::find_missing_ranges(
-    const std::string &key, uint64_t file_size, uint64_t offset, uint64_t len) {
+    const std::string &raw_key, uint64_t file_size, uint64_t offset,
+    uint64_t len) {
+  const std::string key = scope_key(raw_key);
   std::vector<std::pair<uint64_t, uint64_t>> out;
   if (file_size == 0 || len == 0 || offset >= file_size) return out;
   uint64_t clamped_len = std::min<uint64_t>(len, file_size - offset);
@@ -1496,12 +1551,13 @@ std::vector<std::pair<uint64_t, uint64_t>> SparseReadCache::find_missing_ranges(
   return out;
 }
 
-int SparseReadCache::begin_direct_write(const std::string &key,
+int SparseReadCache::begin_direct_write(const std::string &raw_key,
                                         const std::string &item_id,
                                         uint64_t file_size,
                                         uint64_t aligned_offset, uint64_t len,
                                         DirectWriteHandle *out) {
-  if (!out || key.empty() || file_size == 0 || len == 0) return -EINVAL;
+  if (!out || raw_key.empty() || file_size == 0 || len == 0) return -EINVAL;
+  const std::string key = scope_key(raw_key);
   if (aligned_offset >= file_size || len > file_size - aligned_offset) {
     return -EINVAL;
   }
@@ -1754,12 +1810,13 @@ void SparseReadCache::flush_dirty_meta() {
   }
 }
 
-int SparseReadCache::write_aligned_blocks(const std::string &key,
+int SparseReadCache::write_aligned_blocks(const std::string &raw_key,
                                           const std::string &item_id,
                                           uint64_t file_size,
                                           uint64_t aligned_offset,
                                           const void *data, size_t len) {
-  if (key.empty() || file_size == 0 || len == 0) return 0;
+  if (raw_key.empty() || file_size == 0 || len == 0) return 0;
+  const std::string key = scope_key(raw_key);
   if (aligned_offset >= file_size || len > file_size - aligned_offset) {
     return -EINVAL;
   }
@@ -1943,8 +2000,9 @@ int SparseReadCache::write_aligned_blocks(const std::string &key,
   return mr;
 }
 
-void SparseReadCache::invalidate_key(const std::string &key) {
-  if (key.empty()) return;
+void SparseReadCache::invalidate_key(const std::string &raw_key) {
+  if (raw_key.empty()) return;
+  const std::string key = scope_key(raw_key);
   std::vector<std::string> tombstones;
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -1977,9 +2035,10 @@ void SparseReadCache::invalidate_key(const std::string &key) {
   unlink_tombstones(tombstones);
 }
 
-bool SparseReadCache::is_fully_cached(const std::string &key,
+bool SparseReadCache::is_fully_cached(const std::string &raw_key,
                                       uint64_t file_size) {
-  if (key.empty() || file_size == 0) return false;
+  if (raw_key.empty() || file_size == 0) return false;
+  const std::string key = scope_key(raw_key);
   std::lock_guard<std::mutex> lk(mu_);
   auto it = entries_.find(key);
   if (it == entries_.end()) return false;
@@ -1990,15 +2049,17 @@ bool SparseReadCache::is_fully_cached(const std::string &key,
   return range_covered(it->second, 0, file_size);
 }
 
-bool SparseReadCache::is_entry_verified(const std::string &key) {
-  if (key.empty()) return false;
+bool SparseReadCache::is_entry_verified(const std::string &raw_key) {
+  if (raw_key.empty()) return false;
+  const std::string key = scope_key(raw_key);
   std::lock_guard<std::mutex> lk(mu_);
   auto it = entries_.find(key);
   return it != entries_.end() && it->second.verified;
 }
 
-void SparseReadCache::mark_entry_verified(const std::string &key) {
-  if (key.empty()) return;
+void SparseReadCache::mark_entry_verified(const std::string &raw_key) {
+  if (raw_key.empty()) return;
+  const std::string key = scope_key(raw_key);
   std::lock_guard<std::mutex> lk(mu_);
   auto it = entries_.find(key);
   if (it != entries_.end()) {
@@ -2091,10 +2152,11 @@ size_t SparseReadCache::evict_expired(uint64_t max_age_sec, uint64_t now_sec) {
   return evicted_count;
 }
 
-bool SparseReadCache::try_begin_prefetch(const std::string &key,
+bool SparseReadCache::try_begin_prefetch(const std::string &raw_key,
                                          uint64_t file_size,
                                          uint64_t block_idx) {
-  if (key.empty() || file_size == 0) return false;
+  if (raw_key.empty() || file_size == 0) return false;
+  const std::string key = scope_key(raw_key);
   uint64_t blk_offset = block_idx * block_size_;
   if (blk_offset >= file_size) return false;
   uint64_t blk_len = std::min<uint64_t>(block_size_, file_size - blk_offset);
@@ -2108,17 +2170,19 @@ bool SparseReadCache::try_begin_prefetch(const std::string &key,
   return prefetching_.insert(std::move(token)).second;
 }
 
-bool SparseReadCache::is_block_inflight(const std::string &key,
+bool SparseReadCache::is_block_inflight(const std::string &raw_key,
                                         uint64_t block_idx) {
+  const std::string key = scope_key(raw_key);
   std::string token = key + ":" + std::to_string(block_idx);
   std::lock_guard<std::mutex> lk(mu_);
   return prefetching_.count(token) != 0;
 }
 
-void SparseReadCache::wait_for_blocks(const std::string &key,
+void SparseReadCache::wait_for_blocks(const std::string &raw_key,
                                       uint64_t start_blk, uint64_t end_blk,
                                       uint64_t max_wait_ms) {
-  if (key.empty() || max_wait_ms == 0) return;
+  if (raw_key.empty() || max_wait_ms == 0) return;
+  const std::string key = scope_key(raw_key);
   uint64_t deadline_us = rc_steady_now_us() + max_wait_ms * 1000ULL;
   while (true) {
     bool any_inflight = false;
@@ -2145,7 +2209,9 @@ void SparseReadCache::wait_for_blocks(const std::string &key,
   }
 }
 
-void SparseReadCache::end_prefetch(const std::string &key, uint64_t block_idx) {
+void SparseReadCache::end_prefetch(const std::string &raw_key,
+                                   uint64_t block_idx) {
+  const std::string key = scope_key(raw_key);
   std::string token = key + ":" + std::to_string(block_idx);
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -2179,7 +2245,8 @@ void SparseReadCache::clear() {
   unlink_tombstones(tombstones);
 }
 
-bool SparseReadCache::pin_footer(const std::string &key) {
+bool SparseReadCache::pin_footer(const std::string &raw_key) {
+  const std::string key = scope_key(raw_key);
   std::lock_guard<std::mutex> lk(mu_);
   auto it = entries_.find(key);
   if (it == entries_.end()) return false;
@@ -2188,7 +2255,8 @@ bool SparseReadCache::pin_footer(const std::string &key) {
   return true;
 }
 
-bool SparseReadCache::is_footer_pinned(const std::string &key) {
+bool SparseReadCache::is_footer_pinned(const std::string &raw_key) {
+  const std::string key = scope_key(raw_key);
   std::lock_guard<std::mutex> lk(mu_);
   auto it = entries_.find(key);
   return it != entries_.end() && it->second.footer_pinned;
