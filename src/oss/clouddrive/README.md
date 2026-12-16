@@ -790,7 +790,25 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
     (Release), **26/26** (`FuseEvolutionTest.*` + `OptionModes.*`) under full
     ASan + LSan (`detect_leaks=1`) + UBSan (`halt_on_error=1`) with `0` errors
     and `0` leaks, dual `libfuse 3.19 / 3.18` `-Wall -Werror` clean, and full
-    live Linux `7.3.5` real-mount + `fio 3.33` A/B verification,
+    live Linux `7.3.5` real-mount + `fio 3.33` A/B verification; plus **Ch 20
+    Observability, Verify-Before-Publish Download Checksum & 3-Cloud Phased
+    Real-WAN Verification** (`85e5af5`): `cd-status` & Prometheus metrics for
+    `app_read_bytes` vs `http_download_bytes` (`read_amplification`),
+    `http_redirects`, `dlink_{hits,misses,refreshes,invalidations}`,
+    `rate_limit_{wait_ms,retries}`, `download_verify_{pass,fail,skipped}`, and
+    per-request `fuse_uring_ops` / `fuse_dev_fuse_ops` (`fuse_uring_ratio`),
+    `fuse_uring_async_offloaded`, & `fuse_pt_peak_{backing_ids,handles}`;
+    ModelScope-style end-to-end checksum verification (`SHA-256`/`MD5`/`QuickXorHash`/`SHA-1`/`CRC32`,
+    skipping Baidu >4 MiB composite MD5) on 100%-populated `SparseReadCache`
+    entries before publishing to `FUSE_PASSTHROUGH` / `libossfs2_bypass.so`
+    (auto-evicting corrupted entries with `-EIO`) — verified with **202/202**
+    CloudDrive/FuseEvolution/OptionModes unit tests, 5/5 isolated fault-recovery
+    scenarios (disconnect 503 recovery, `SIGKILL` crash remount recovery,
+    concurrent version conflict preservation, `ENOSPC` disk-full guard), and
+    live 3-cloud A/B/C verification across Google Drive, OneDrive Personal, and
+    Baidu Netdisk SVIP (`fuse_uring_ratio=1.0`, `98–99%` `backing_id` LRU pool
+    reuse, `100%` independent second-client SHA-256 write readback, and `0`
+    extra traffic amplification from `read_ahead_kb=4096` vs `128 KiB`),
   alongside
   self-contained HTTP/3 + custom
   `libfuse3.so.4` (`3.19.0-rc0`) + `libossfs2_bypass.so` `DESTDIR`
