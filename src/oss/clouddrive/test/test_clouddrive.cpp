@@ -24090,6 +24090,116 @@ TEST(CloudDriveApiTest,
 #endif
 }
 
+TEST(CloudDriveCryptTest, MetaCacheScopeIsolatesCryptFromPlainAndDifferentKeys) {
+  TempDirGuard tmp("cd_meta_crypt_scope");
+  const std::string snap_path = tmp.path() + "/meta_cache.bin";
+
+  auto make_base_cfg = [&]() {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid-meta-scope";
+    cfg.client_secret = "csec-meta-scope";
+    cfg.refresh_token = "rt-meta-scope";
+    cfg.root_folder_id = "root";
+    cfg.persist_meta_cache = true;
+    cfg.meta_cache_path = snap_path;
+    cfg.read_cache = false;
+    cfg.journal_dir.clear();
+    return cfg;
+  };
+
+  // 1. Plain (unencrypted) mount saves a snapshot containing a raw ciphertext
+  //    filename like "en2.rawcipher".
+  CloudDriveConfig plain_cfg = make_base_cfg();
+  std::string err;
+  ASSERT_EQ(plain_cfg.finalize(&err), 0) << err;
+  auto plain_shared = make_cloud_drive_shared(plain_cfg);
+  ASSERT_NE(plain_shared, nullptr);
+  EXPECT_EQ(plain_shared->meta_cache_scope.find("|crypt"), std::string::npos);
+
+  DriveItem root_item;
+  root_item.id = "root";
+  root_item.name = "/";
+  root_item.is_dir = true;
+  DriveItem raw_child;
+  raw_child.id = "fid-raw-1";
+  raw_child.name = "en2.rawcipher";
+  raw_child.is_dir = false;
+  raw_child.size = 1048856;
+  plain_shared->id_cache->put("/", root_item);
+  plain_shared->id_cache->sync_dir_children("/", {raw_child});
+  ASSERT_EQ(plain_shared->id_cache->save_snapshot(
+                snap_path, plain_cfg.provider, plain_shared->meta_cache_scope,
+                ""),
+            0);
+
+  // 2. Crypt v2 mount pointing at the exact same meta_cache_path MUST NOT load
+  //    the unencrypted snapshot, and MUST NOT leak password/salt into scope.
+  CloudDriveConfig crypt_cfg = make_base_cfg();
+  crypt_cfg.crypt_password = "super-secret-password-A";
+  crypt_cfg.crypt_salt = "super-secret-salt-A";
+  crypt_cfg.crypt_format = "v2";
+  crypt_cfg.crypt_filename_encryption = "standard";
+  ASSERT_EQ(crypt_cfg.finalize(&err), 0) << err;
+  auto crypt_shared = make_cloud_drive_shared(crypt_cfg);
+  ASSERT_NE(crypt_shared, nullptr);
+  EXPECT_NE(crypt_shared->meta_cache_scope.find("|crypt:v2:standard:"),
+            std::string::npos);
+  EXPECT_EQ(crypt_shared->meta_cache_scope.find(crypt_cfg.crypt_password),
+            std::string::npos);
+  EXPECT_EQ(crypt_shared->meta_cache_scope.find(crypt_cfg.crypt_salt),
+            std::string::npos);
+  EXPECT_NE(crypt_shared->meta_cache_scope, plain_shared->meta_cache_scope);
+
+  DriveItem probe;
+  EXPECT_FALSE(crypt_shared->id_cache->get("/en2.rawcipher", &probe));
+
+  // Save crypt v2 snapshot with decrypted filename.
+  DriveItem dec_child;
+  dec_child.id = "fid-raw-1";
+  dec_child.name = "secret.bin";
+  dec_child.is_dir = false;
+  dec_child.size = 1048576;
+  crypt_shared->id_cache->put("/", root_item);
+  crypt_shared->id_cache->sync_dir_children("/", {dec_child});
+  ASSERT_EQ(crypt_shared->id_cache->save_snapshot(
+                snap_path, crypt_cfg.provider, crypt_shared->meta_cache_scope,
+                ""),
+            0);
+
+  // 3. Same crypt config reloads cleanly.
+  auto crypt_reload = make_cloud_drive_shared(crypt_cfg);
+  ASSERT_NE(crypt_reload, nullptr);
+  EXPECT_TRUE(crypt_reload->id_cache->get("/secret.bin", &probe));
+  EXPECT_EQ(probe.size, 1048576u);
+
+  // 4. Different password, format, or filename encryption mode rejects snapshot.
+  CloudDriveConfig diff_pw_cfg = crypt_cfg;
+  diff_pw_cfg.crypt_password = "super-secret-password-B";
+  ASSERT_EQ(diff_pw_cfg.finalize(&err), 0) << err;
+  auto diff_pw_shared = make_cloud_drive_shared(diff_pw_cfg);
+  EXPECT_NE(diff_pw_shared->meta_cache_scope, crypt_shared->meta_cache_scope);
+  EXPECT_FALSE(diff_pw_shared->id_cache->get("/secret.bin", &probe));
+
+  CloudDriveConfig diff_fmt_cfg = crypt_cfg;
+  diff_fmt_cfg.crypt_format = "v1";
+  ASSERT_EQ(diff_fmt_cfg.finalize(&err), 0) << err;
+  auto diff_fmt_shared = make_cloud_drive_shared(diff_fmt_cfg);
+  EXPECT_NE(diff_fmt_shared->meta_cache_scope, crypt_shared->meta_cache_scope);
+  EXPECT_FALSE(diff_fmt_shared->id_cache->get("/secret.bin", &probe));
+
+  CloudDriveConfig diff_fn_cfg = crypt_cfg;
+  diff_fn_cfg.crypt_filename_encryption = "off";
+  ASSERT_EQ(diff_fn_cfg.finalize(&err), 0) << err;
+  auto diff_fn_shared = make_cloud_drive_shared(diff_fn_cfg);
+  EXPECT_NE(diff_fn_shared->meta_cache_scope, crypt_shared->meta_cache_scope);
+  EXPECT_FALSE(diff_fn_shared->id_cache->get("/secret.bin", &probe));
+
+  // 5. Unencrypted mount also rejects the crypt snapshot.
+  auto plain_reload = make_cloud_drive_shared(plain_cfg);
+  EXPECT_FALSE(plain_reload->id_cache->get("/secret.bin", &probe));
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

@@ -944,6 +944,39 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
         circuit breaker (`unused_fast_closes=4`, `skipped_backoff=16/16`); plus
         wired `notify_store_read_seen` on the `try_get_read_cache_fd()` splice
         fast path in `src/fs/fs.cpp`,
+    - **Ch 20.12.5 Full Local Test Closure, `meta_cache_scope` Crypt-Isolation Fix,
+      & Full ASan+LSan+UBSan Regression**:
+      - **All pure-local offline unit suites** (`16/16` remaining non-OSS/HDFS
+        suites = `114/114`, plus `CloudDrive*` `174/174` + `FuseEvolutionTest.*`
+        `25/25` = **`313/313`** unique local offline tests PASS; only
+        `FixedMemoryPoolTest.*` requires an external Alibaba OSS bucket via
+        `ossutil` / `/etc/ossfs2-gtest.conf`);
+      - **Multi-cloud `FUSE_IO_URING` smooth hot upgrade**: verified zero-downtime
+        `PID1 -> PID2` live upgrades on isolated **OneDrive** (`4.74 s`,
+        `held_fd_sha_match=true`, `fuse_uring_ratio=1.0`, `dev_fuse_ops=0`) and
+        **Baidu Netdisk** (`1.89 s`, `held_fd_sha_match=true`,
+        `fuse_uring_ratio=1.0`, `dev_fuse_ops=0`) alongside Google Drive;
+      - **`meta_cache_scope` crypt-isolation fix (`src/oss/clouddrive/cd_store.cpp`)**:
+        appended a non-secret 16-hex SHA-256 scope fingerprint of
+        `format_version / crypt_filename_encryption / crypt_password / crypt_salt`
+        (zeroed with `OPENSSL_cleanse`) to `meta_cache_scope` when client-side
+        encryption is enabled so encrypted and unencrypted mounts (or mounts
+        with different keys/formats/filename-encryption modes) never cross-load
+        each other's `meta_cache.bin` snapshot (`CloudDriveCryptTest.MetaCacheScopeIsolatesCryptFromPlainAndDifferentKeys`);
+      - **Google Drive `crypt` v2 AEAD + `--fuse_notify_store` & `FUSE_PASSTHROUGH`
+        live A/B**: verified `1 MiB` plaintext write/readback (`en2.*` ciphertext
+        name, `OSSCDEN2` magic, `1,048,856 B` ciphertext), live rejection of a
+        plain `meta_cache.bin` snapshot (`live_meta_cache_scope_isolated=true`),
+        warm `SparseReadCache` non-passthrough first-256 KiB latency drop
+        **`1,069.18 -> 200.89 µs` (`-81.2%`, `5.32×` faster, `reused_ops=1`,
+        backoff `4/16`, `failed_ops=0`)**, and warm decrypted `FUSE_PASSTHROUGH`
+        (`pt_bypass_active=true`, `199.24 µs`, `head_sha_ok=true`);
+      - **Full `CloudDrive*` ASan + LSan (`detect_leaks=1`) + UBSan
+        (`halt_on_error=1`) regression**: **`174/174` PASSED** across all `19`
+        test suites (including `P1_4_ShmRingServerAndUsrbioClientE2E` with
+        `libossfs2_bypass.so` and `MetaCacheScopeIsolatesCryptFromPlainAndDifferentKeys`)
+        with **0 ASan errors, 0 memory leaks, and 0 UBSan errors** (combined with
+        `39/39` `FuseEvolutionTest.*:OptionModes.*` = **`213/213`** sanitizer-clean),
   alongside
   self-contained HTTP/3 + custom
   `libfuse3.so.4` (`3.19.0-rc0`) + `libossfs2_bypass.so` `DESTDIR`

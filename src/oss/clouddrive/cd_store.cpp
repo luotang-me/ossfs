@@ -22,6 +22,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <photon/common/iovector.h>
 #include <photon/photon.h>
 #include <photon/thread/thread11.h>
@@ -1994,6 +1996,42 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
     }
     if (config.shared_with_me) shared->meta_cache_scope += "|shared";
     if (config.trashed_only) shared->meta_cache_scope += "|trashed";
+    if (shared->crypt && shared->crypt->valid()) {
+      // Include a non-secret fingerprint of crypt settings in meta_cache_scope
+      // so encrypted and unencrypted mounts (or mounts with different keys,
+      // formats, or filename-encryption modes) never cross-load meta_cache.bin.
+      std::string crypt_material;
+      crypt_material.reserve(64 + config.crypt_password.size() +
+                             config.crypt_salt.size() +
+                             config.crypt_filename_encryption.size());
+      crypt_material.append("ossfs2-meta-crypt-scope");
+      crypt_material.push_back('\0');
+      crypt_material.append(std::to_string(shared->crypt->format_version()));
+      crypt_material.push_back('\0');
+      crypt_material.append(config.crypt_filename_encryption);
+      crypt_material.push_back('\0');
+      crypt_material.append(config.crypt_password);
+      crypt_material.push_back('\0');
+      crypt_material.append(config.crypt_salt);
+      unsigned char digest[EVP_MAX_MD_SIZE];
+      unsigned int dlen = 0;
+      if (EVP_Digest(crypt_material.data(), crypt_material.size(), digest,
+                     &dlen, EVP_sha256(), nullptr) == 1 &&
+          dlen >= 8) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        char fp[16];
+        for (size_t i = 0; i < 8; ++i) {
+          fp[2 * i] = kHex[digest[i] >> 4];
+          fp[2 * i + 1] = kHex[digest[i] & 0x0f];
+        }
+        shared->meta_cache_scope +=
+            "|crypt:v" + std::to_string(shared->crypt->format_version()) + ":" +
+            config.crypt_filename_encryption + ":" + std::string(fp, 16);
+      } else {
+        shared->meta_cache_scope += "|crypt";
+      }
+      OPENSSL_cleanse(&crypt_material[0], crypt_material.size());
+    }
     if (!config.meta_cache_path.empty()) {
       shared->meta_cache_path = config.meta_cache_path;
     } else if (!jdir.empty()) {
