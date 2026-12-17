@@ -2590,6 +2590,9 @@ ssize_t OssFs::try_get_read_cache_fd(uint64_t nodeid, void * /*fh*/,
   }
   ssize_t r = get_obj_store_direct()->try_get_cached_read_fd(
       ref.inode_path, off, size, fd_out, fd_off_out);
+  if (r > 0 && inode->notify_store_injected.load(std::memory_order_relaxed)) {
+    inode->notify_store_read_seen.store(true, std::memory_order_relaxed);
+  }
   if (r > 0 && off == 0 &&
       get_obj_store_direct()->should_hint_small_file_prefetch(ref.inode_path)) {
     auto bg_ctx = bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();

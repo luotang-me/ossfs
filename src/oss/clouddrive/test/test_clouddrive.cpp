@@ -9143,6 +9143,9 @@ static bool generate_test_ca_and_leaf(const std::string &san_value,
                                       std::string *leaf_cert_pem,
                                       std::string *leaf_key_pem) {
   auto make_rsa = []() -> EVP_PKEY * {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    return EVP_RSA_gen(2048);
+#else
     EVP_PKEY *pk = EVP_PKEY_new();
     RSA *rsa = RSA_new();
     BIGNUM *e = BN_new();
@@ -9156,6 +9159,7 @@ static bool generate_test_ca_and_leaf(const std::string &san_value,
     }
     BN_free(e);
     return pk;
+#endif
   };
   auto cert_to_pem = [](X509 *x) -> std::string {
     BIO *bio = BIO_new(BIO_s_mem());

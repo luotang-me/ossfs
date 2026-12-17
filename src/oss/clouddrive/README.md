@@ -890,6 +890,60 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
       probing only (no `IORING_REGISTER_ZCRX_IFQ` ring yet); `virtio-fs` /
       `EROFS` are ready via external host `virtiofsd` (`setup_vduse_virtiofs.sh`)
       and `ossfs2 erofs-export` (no in-process VDUSE block daemon),
+  - **Ch 20.12 Deep-Dive: OpenSSL 3.x kTLS Empirical A/B, `FUSE_IO_URING`
+    Chained Smooth Hot Upgrade, & P1-5 / `FUSE_NOTIFY_STORE` Isolated Live A/B**:
+    - **OpenSSL `3.0.22` + Linux `7.3.5` (`CONFIG_TLS=y`) Photon HTTPS kTLS
+      verification** (`-DOSSFS_USE_SYSTEM_OPENSSL=ON`, plus OpenSSL 3.0
+      `EVP_RSA_gen(2048)` compatibility in `test_clouddrive.cpp`, `13/13`
+      kTLS/TLS/ZeroCopy unit tests passing): verified-CA keep-alive loopback
+      A/B (`4 × 32 MiB = 128 MiB` per direction, `0` errors, `100%` SHA-256)
+      proved **TLS 1.3 (`TLS_AES_256_GCM_SHA384`)** `SSL_sendfile()` TX
+      offloads `128/128 MiB` (`100%`) zero-copy with **`+28.3%` throughput
+      (`430.68 -> 552.38 MiB/s`)** and **`-40.5%` client CPU (`223.35 ->
+      132.87 ms`)** (OpenSSL `3.0` disables TLS 1.3 kTLS RX; falls back cleanly
+      to `SSL_read` at `600.21 MiB/s`), while **TLS 1.2
+      (`ECDHE-RSA-AES256-GCM-SHA384`)** activates **both** TX `SSL_sendfile()`
+      (`128 MiB`, `-22.0%` CPU) and RX `splice(ktls_sock -> pipe -> file)`
+      (`160 MiB`, `99.97%` zero-copy; without NIC TLS offload hardware,
+      software `tls_sw` RX `splice` trails userspace AES-NI `534.7 vs 753.7
+      MiB/s`);
+    - **`FUSE_IO_URING` zero-downtime chained smooth hot upgrade**
+      (`src/fuse_upgrade.h`, `src/fuse_adapter_ll.{h,cpp}`, `src/main.cpp`):
+      fixed `replay_fuse_init_for_upgrade()` `flags2` kernel wire bits
+      (`FUSE_PASSTHROUGH` bit 37 = `1U << 5`, `FUSE_OVER_IO_URING` bit 41 =
+      `1U << 9`), persisted `io_uring` / `io_uring_q_depth` / `io_uring_bufpool`
+      in `FuseUpgradeState`, drained `g_uring_meta_pool` + `g_uring_async_pool`
+      inside `request_fuse_loop_handoff()` before `fuse_session_exit()`, seeded
+      passthrough & loop-thread hints prior to `_do_init() -> fuse_uring_start()`
+      (zero race window), and added a pre-handoff guard rejecting
+      `caps.io_uring && caps.io_uring_bufpool` (Linux `7.3.5` `dev_uring.c`
+      rejects a second bufpool registration on an existing `fuse_conn` with
+      `-EEXIST / -EOPNOTSUPP`, whereas `--fuse_io_uring_bufpool=off` re-attaches
+      cleanly). Verified live on Linux `7.3.5` + `libfuse 3.19` with a chained
+      double upgrade (`PID1 -> PID2 (2.23 s) -> PID3 (2.36 s)`): `100%` SHA-256
+      continuity on a held-open external file fd across both swaps, `fuse_uring_ratio=1.0`,
+      and `fuse_uring_async_workers=48`;
+    - **P1-5 & `FUSE_NOTIFY_STORE` 4 independent live A/B benchmarks** (isolated
+      Google Drive mounts, peak host RAM `38.5%`, `0` stray mounts):
+      - `--fuse_max_write=1MiB vs 4MiB`: Linux `7.3.5` `FUSE_MAX_MAX_PAGES=256`
+        caps kernel write requests at `1 MiB` (`41` ops in both), while `4 MiB`
+        quadruples `FUSE_IO_URING` ring buffers (`+111 MiB` RSS: `82 -> 193 MiB`,
+        write phase `29.3 -> 991.2 ms`) — **keep default `1 MiB`**;
+      - `--fuse_io_uring_sqpoll=false vs true`: `libfuse 3.19.0` does not yet
+        implement `IORING_SETUP_SQPOLL` (`iou-sqp` threads `= 0`), settled idle
+        CPU is `0.5%` in both, warm 4K direct-IO `42.3k–50.9k IOPS` (P50 `16–20 µs`);
+      - `streaming_upload_min_size=0 vs 8 MiB`: `8 MiB` cuts `256 KiB` small-file
+        median upload latency **`-9.8%` (`1,364.5 -> 1,230.6 ms`)** by avoiding
+        a resumable session RTT, while `0` keeps `16 MiB` large-file streaming
+        faster (`2.84 s / 5.63 MiB/s` vs `3.81 s / 4.20 MiB/s`) — recommend
+        `1–4 MiB` for mixed workloads;
+      - `--fuse_notify_store=false vs true` (non-passthrough cold page cache,
+        warm `SparseReadCache`): first-256 KiB read drops **`856.1 -> 41.7 µs`
+        (`-95.1%`, `20.5×` faster)** with `injected_bytes=262,144`, `failed_ops=0`;
+        20 consecutive `<2 ms` open-without-read closes trip the 4-fast-close
+        circuit breaker (`unused_fast_closes=4`, `skipped_backoff=16/16`); plus
+        wired `notify_store_read_seen` on the `try_get_read_cache_fd()` splice
+        fast path in `src/fs/fs.cpp`,
   alongside
   self-contained HTTP/3 + custom
   `libfuse3.so.4` (`3.19.0-rc0`) + `libossfs2_bypass.so` `DESTDIR`

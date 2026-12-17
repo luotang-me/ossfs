@@ -481,6 +481,9 @@ TEST(OptionModes, SmoothUpgradeStateJsonAndScmRightsFdPassing) {
   st.explicit_inval_data = true;
   st.direct_io_allow_mmap = true;
   st.passthrough = true;
+  st.io_uring = true;
+  st.io_uring_bufpool = true;
+  st.io_uring_q_depth = 64;
   st.next_nodeid = 42;
   st.open_handles.push_back({0x12345678ULL, 11, O_RDONLY});
   st.open_handles.push_back({0x87654321ULL, 12, O_RDWR});
@@ -529,6 +532,9 @@ TEST(OptionModes, SmoothUpgradeStateJsonAndScmRightsFdPassing) {
   EXPECT_EQ(loaded.next_nodeid, 42u);
   EXPECT_TRUE(loaded.explicit_inval_data);
   EXPECT_TRUE(loaded.passthrough);
+  EXPECT_TRUE(loaded.io_uring);
+  EXPECT_TRUE(loaded.io_uring_bufpool);
+  EXPECT_EQ(loaded.io_uring_q_depth, 64u);
   ASSERT_EQ(loaded.open_handles.size(), 2u);
   EXPECT_EQ(loaded.open_handles[0].old_fh, 0x12345678ULL);
   EXPECT_EQ(loaded.open_handles[0].nodeid, 11u);

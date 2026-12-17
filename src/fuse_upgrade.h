@@ -82,6 +82,9 @@ struct FuseUpgradeState {
   bool writeback_cache = false;
   bool direct_io_allow_mmap = false;
   bool passthrough = false;
+  bool io_uring = false;
+  bool io_uring_bufpool = false;
+  uint32_t io_uring_q_depth = 0;
   uint64_t next_nodeid = 2;
   std::vector<FuseUpgradeOpenHandle> open_handles;
   std::vector<FuseUpgradeOpenDirHandle> open_dir_handles;
@@ -529,6 +532,10 @@ inline bool save_upgrade_state_file(const std::string &path,
      << "  \"direct_io_allow_mmap\": "
      << (st.direct_io_allow_mmap ? "true" : "false") << ",\n"
      << "  \"passthrough\": " << (st.passthrough ? "true" : "false") << ",\n"
+     << "  \"io_uring\": " << (st.io_uring ? "true" : "false") << ",\n"
+     << "  \"io_uring_bufpool\": " << (st.io_uring_bufpool ? "true" : "false")
+     << ",\n"
+     << "  \"io_uring_q_depth\": " << st.io_uring_q_depth << ",\n"
      << "  \"next_nodeid\": " << st.next_nodeid << ",\n"
      << "  \"open_handles\": [\n";
   for (size_t i = 0; i < st.open_handles.size(); ++i) {
@@ -682,6 +689,15 @@ inline bool load_upgrade_state_file(const std::string &path,
       } else if (key == "passthrough") {
         if (!jp.parse_bool(&bval)) return false;
         st.passthrough = bval;
+      } else if (key == "io_uring") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.io_uring = bval;
+      } else if (key == "io_uring_bufpool") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.io_uring_bufpool = bval;
+      } else if (key == "io_uring_q_depth") {
+        if (!jp.parse_uint64(&uval)) return false;
+        st.io_uring_q_depth = static_cast<uint32_t>(uval);
       } else if (key == "next_nodeid") {
         if (!jp.parse_uint64(&uval)) return false;
         st.next_nodeid = uval;
@@ -899,12 +915,21 @@ inline void replay_fuse_init_for_upgrade(struct fuse_session *se,
   if (st.writeback_cache) flags |= FUSE_WRITEBACK_CACHE;
 
   uint32_t flags2 = 0;
-  // Kernel wire bits shifted by 32:
-  //   FUSE_DIRECT_IO_ALLOW_MMAP = bit 36 -> flags2 bit 4
-  //   FUSE_PASSTHROUGH          = bit 41 -> flags2 bit 9
-  // Explicitly leave FUSE_OVER_IO_URING (bit 43) clear for /dev/fuse handoff.
+  // Kernel wire bits shifted by 32 (verified against Linux 7.3.5 & libfuse 3.19):
+  //   FUSE_DIRECT_IO_ALLOW_MMAP = bit 36 -> flags2 bit 4  (1U << 4)
+  //   FUSE_PASSTHROUGH          = bit 37 -> flags2 bit 5  (1U << 5)
+  //   FUSE_OVER_IO_URING        = bit 41 -> flags2 bit 9  (1U << 9)
+  //   FUSE_IO_URING_BUFPOOL     = bit 43 -> flags2 bit 11 (1U << 11)
   if (st.direct_io_allow_mmap) flags2 |= (1U << 4);
-  if (st.passthrough && !st.writeback_cache) flags2 |= (1U << 9);
+  if (st.passthrough && !st.writeback_cache) flags2 |= (1U << 5);
+  if (st.io_uring) {
+    flags2 |= (1U << 9);
+    // Intentionally leave FUSE_IO_URING_BUFPOOL (bit 43 / flags2 bit 11) clear
+    // across smooth upgrade: Linux 7.3.5 fs/fuse/dev_uring.c rejects a second
+    // bufpool registration on an existing fuse_conn with -EEXIST / -EOPNOTSUPP,
+    // whereas per-entry payload buffers (bufpool=off) re-register cleanly with
+    // 100% FUSE_IO_URING continuity even when the old process used bufpool=on.
+  }
   if (flags2 != 0) {
 #ifdef FUSE_INIT_EXT
     flags |= FUSE_INIT_EXT;

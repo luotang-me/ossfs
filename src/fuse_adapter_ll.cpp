@@ -331,8 +331,14 @@ static void fuse_handoff_wake_sig_handler(int /*sig*/) {
   // Intentionally empty: non-SA_RESTART interrupts sem_wait() with EINTR.
 }
 
+static void drain_fuse_uring_async_pools_for_handoff();
+
 void request_fuse_loop_handoff(struct fuse_session *se) {
   g_fuse_handoff_requested.store(true, std::memory_order_release);
+  // Drain offloaded FUSE_IO_URING worker pools BEFORE fuse_session_exit(se)
+  // triggers libfuse's fuse_uring_stop(), ensuring zero in-flight fuse_req_t
+  // pointers remain when ring->queues are destroyed.
+  drain_fuse_uring_async_pools_for_handoff();
   if (se != nullptr) {
     fuse_session_exit(se);
   }
@@ -393,6 +399,10 @@ void snapshot_fuse_passthrough_for_upgrade(
   if (handles) handles->clear();
 }
 
+#ifdef FUSE_CAP_PASSTHROUGH
+static std::atomic<bool> g_passthrough_upgrade_seeded{false};
+#endif
+
 void restore_fuse_passthrough_from_upgrade(
     const std::vector<
         OssFileSystem::FusePassthroughTracker::UpgradeBackingSnapshot>
@@ -401,9 +411,11 @@ void restore_fuse_passthrough_from_upgrade(
         OssFileSystem::FusePassthroughTracker::UpgradeHandleSnapshot>
         &handles) {
 #ifdef FUSE_CAP_PASSTHROUGH
-  if (g_passthrough_active.load(std::memory_order_acquire)) {
-    g_passthrough_tracker.restore_from_upgrade(backings, handles);
-  }
+  // Allow seeding the tracker BEFORE replay_fuse_init_for_upgrade() so there is
+  // zero race window once FUSE_IO_URING ring threads begin accepting requests
+  // inside _do_init() -> fuse_uring_start().
+  g_passthrough_tracker.restore_from_upgrade(backings, handles);
+  g_passthrough_upgrade_seeded.store(true, std::memory_order_release);
 #else
   (void)backings;
   (void)handles;
@@ -452,6 +464,20 @@ OssFileSystem::FusePassthroughTracker::Stats get_fuse_passthrough_stats() {
 static std::atomic<int> g_fuse_loop_threads{32};
 static OssFileSystem::FuseUringAsyncPool g_uring_async_pool;
 static OssFileSystem::FuseUringAsyncPool g_uring_meta_pool;
+
+static void drain_fuse_uring_async_pools_for_handoff() {
+  g_uring_meta_pool.stop_and_drain();
+  g_uring_async_pool.stop_and_drain();
+}
+
+void set_fuse_loop_threads_hint(int threads) {
+  g_fuse_loop_threads.store(threads, std::memory_order_relaxed);
+}
+#else
+static void drain_fuse_uring_async_pools_for_handoff() {}
+void set_fuse_loop_threads_hint(int /*threads*/) {}
+#endif
+#ifdef FUSE_CAP_OVER_IO_URING
 static std::atomic<int> g_uring_sig_write_fd{-1};
 static std::atomic<int> g_uring_sig_num{0};
 static std::atomic<bool> g_uring_sig_notified{false};
@@ -813,12 +839,17 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
     // Allow backing cache files on either direct ext4/xfs/tmpfs or stacked
     // overlayfs (containers).
     conn->max_backing_stack_depth = FUSE_BACKING_STACKED_OVER;
-    g_passthrough_tracker.reset();
+    if (!g_passthrough_upgrade_seeded.exchange(false,
+                                               std::memory_order_acq_rel)) {
+      g_passthrough_tracker.reset();
+    }
     g_passthrough_tracker.set_idle_pool_capacity(
         fuse_options.passthrough_backing_pool_size);
     g_passthrough_active.store(true, std::memory_order_release);
   } else {
     fuse_cap_unset(conn, FUSE_CAP_PASSTHROUGH);
+    g_passthrough_upgrade_seeded.store(false, std::memory_order_release);
+    g_passthrough_tracker.reset();
     g_passthrough_active.store(false, std::memory_order_release);
   }
 #endif
@@ -2896,15 +2927,21 @@ int fuse_session_loop_mt_with_photon(struct fuse_session *se, int threads,
         return 0;
       }
 #ifdef FUSE_CAP_OVER_IO_URING
-      if (drained_sig > 0 &&
+      if ((drained_sig > 0 ||
+           g_fuse_handoff_requested.load(std::memory_order_acquire)) &&
           (mt_res == 0 || mt_res == -ECANCELED || mt_res == -EINTR ||
            mt_res == -ENODEV)) {
         LOG_INFO(
-            "fuse_session_loop_mt drained io_uring async pool and exited cleanly on signal ` (mt_res=`)",
-            drained_sig, mt_res);
+            "fuse_session_loop_mt drained io_uring async pool and exited cleanly (sig=` handoff=` mt_res=`)",
+            drained_sig,
+            g_fuse_handoff_requested.load(std::memory_order_acquire) ? 1 : 0,
+            mt_res);
         return 0;
       }
 #endif
+      if (mt_res < 0) {
+        LOG_WARN("fuse_session_loop_mt exited with error mt_res=`", mt_res);
+      }
       return mt_res;
     }
     LOG_WARN("fuse_loop_cfg_create failed; falling back to shared-fd loop");

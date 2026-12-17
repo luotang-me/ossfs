@@ -222,6 +222,7 @@ FuseRuntimeTelemetry get_fuse_runtime_telemetry();
 void request_fuse_loop_handoff(struct fuse_session *se);
 bool is_fuse_loop_handoff_requested();
 void reset_fuse_loop_handoff_state();
+void set_fuse_loop_threads_hint(int threads);
 
 void set_fuse_ll_fs(IFileSystemFuseLL *fs);
 

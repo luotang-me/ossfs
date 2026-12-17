@@ -734,11 +734,10 @@ static void parse_fuse_options() {
         "fail on read-modify-write or non-zero truncate; set --temp_dir for "
         "full writeback cache compatibility");
   }
-  if (!FLAGS_upgrade_state_file.empty()) {
-    fuse_opt.io_uring = FuseIoUringMode::kOff;
-  } else if (FLAGS_fuse_io_uring == "on") {
+  if (FLAGS_fuse_io_uring == "on") {
     fuse_opt.io_uring = FuseIoUringMode::kOn;
-  } else if (FLAGS_fuse_io_uring == "off") {
+  } else if (FLAGS_fuse_io_uring == "off" ||
+             !FLAGS_upgrade_state_file.empty()) {
     fuse_opt.io_uring = FuseIoUringMode::kOff;
   } else {
     fuse_opt.io_uring = FuseIoUringMode::kAuto;
@@ -1343,9 +1342,11 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     }
     install_upgraded_fuse_handles(remapped, live_info);
     install_upgraded_fuse_dir_handles(remapped_dirs, live_dir_info);
-    OssFileSystem::replay_fuse_init_for_upgrade(session, up_state);
-    // Must restore passthrough backing_ids AFTER replay_fuse_init_for_upgrade()
-    // because ossfs2_init() resets g_passthrough_tracker.
+    // Seed passthrough backing_ids & loop thread hint BEFORE
+    // replay_fuse_init_for_upgrade() so when FUSE_IO_URING starts ring threads
+    // inside _do_init() -> fuse_uring_start(), async pool sizing and
+    // passthrough tracking are already active with zero race window.
+    set_fuse_loop_threads_hint(FLAGS_fuse_threads);
     if (!up_state.passthrough_backings.empty() ||
         !up_state.open_handles.empty()) {
       std::vector<OssFileSystem::FusePassthroughTracker::UpgradeBackingSnapshot>
@@ -1366,11 +1367,13 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       }
       restore_fuse_passthrough_from_upgrade(pt_backings, pt_handles);
     }
+    OssFileSystem::replay_fuse_init_for_upgrade(session, up_state);
     LOG_INFO(
-        "Smooth upgrade takeover ready: restored_inodes=` reopened_handles=`/` (tombstoned=`) reopened_dir_handles=`/` (tombstoned=`) passthrough_backings=`",
-        restored_inodes, reopened_fhs, up_state.open_handles.size(),
-        tombstoned_fhs, reopened_dir_fhs, up_state.open_dir_handles.size(),
-        tombstoned_dir_fhs, up_state.passthrough_backings.size());
+        "Smooth upgrade takeover ready: io_uring=` restored_inodes=` reopened_handles=`/` (tombstoned=`) reopened_dir_handles=`/` (tombstoned=`) passthrough_backings=`",
+        up_state.io_uring ? 1 : 0, restored_inodes, reopened_fhs,
+        up_state.open_handles.size(), tombstoned_fhs, reopened_dir_fhs,
+        up_state.open_dir_handles.size(), tombstoned_dir_fhs,
+        up_state.passthrough_backings.size());
     if (FLAGS_upgrade_ready_fd >= 0) {
       std::string ok_msg = "OK " + std::to_string(::getpid()) + "\n";
       ssize_t wn =
@@ -1472,13 +1475,24 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                   continue;
                 }
                 auto caps = get_fuse_negotiated_caps();
+#ifndef FUSE_CAP_OVER_IO_URING
                 if (caps.io_uring) {
                   const char no_uring[] =
-                      "ERROR: smooth upgrade requires /dev/fuse mode (--fuse_io_uring=off)\n";
+                      "ERROR: smooth upgrade with FUSE_IO_URING requires libfuse >= 3.18\n";
                   (void)::write(cfd, no_uring, sizeof(no_uring) - 1);
                   ::close(cfd);
                   continue;
                 }
+#else
+                if (caps.io_uring && caps.io_uring_bufpool) {
+                  const char no_bp[] =
+                      "ERROR: smooth upgrade with FUSE_IO_URING requires --fuse_io_uring_bufpool=off "
+                      "(Linux dev_uring rejects second bufpool registration with -EEXIST/-EOPNOTSUPP)\n";
+                  (void)::write(cfd, no_bp, sizeof(no_bp) - 1);
+                  ::close(cfd);
+                  continue;
+                }
+#endif
                 if (!begin_smooth_upgrade_write_pt_freeze()) {
                   const char busy_wpt[] =
                       "ERROR: active write-passthrough handle(s) open; retry upgrade after writers close\n";
@@ -1559,6 +1573,10 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     st.writeback_cache = caps.writeback_cache;
     st.direct_io_allow_mmap = caps.direct_io_allow_mmap;
     st.passthrough = caps.passthrough;
+    st.io_uring = caps.io_uring;
+    st.io_uring_bufpool = caps.io_uring_bufpool;
+    st.io_uring_q_depth =
+        caps.io_uring ? static_cast<uint32_t>(FLAGS_fuse_io_uring_q_depth) : 0u;
     oss_fs_raw->export_upgrade_inodes(&st.inodes, &st.next_nodeid);
     // Drain any idle pooled RO backing_ids before snapshotting active handles
     // so no unreferenced kernel backing_id leaks across smooth upgrade.
@@ -2269,6 +2287,13 @@ int main(int argc, char *argv[]) {
     }
     (void)::fcntl(ready_pipe[0], F_SETFD, FD_CLOEXEC);
 
+    OssFileSystem::FuseUpgradeState peek_st;
+    std::string peek_err;
+    const bool old_used_uring =
+        OssFileSystem::load_upgrade_state_file(state_path, &peek_st,
+                                               &peek_err) &&
+        peek_st.io_uring;
+
     std::vector<std::string> child_args;
     child_args.push_back(up_bin);
     child_args.push_back("mount");
@@ -2278,7 +2303,20 @@ int main(int argc, char *argv[]) {
     child_args.push_back("--fuse_device_fd=" + std::to_string(fuse_fd));
     child_args.push_back("--upgrade_state_file=" + state_path);
     child_args.push_back("--upgrade_ready_fd=" + std::to_string(ready_pipe[1]));
-    child_args.push_back("--fuse_io_uring=off");
+    if (old_used_uring) {
+      child_args.push_back("--fuse_io_uring=on");
+      if (peek_st.io_uring_q_depth > 0) {
+        child_args.push_back("--fuse_io_uring_q_depth=" +
+                             std::to_string(peek_st.io_uring_q_depth));
+      }
+      // Linux 7.3.5 dev_uring.c rejects re-registering bufpool on an existing
+      // fuse_conn (-EEXIST / -EOPNOTSUPP), so always re-attach with per-entry
+      // payload buffers (bufpool=off) which succeeds seamlessly even when the
+      // old process ran with bufpool=on.
+      child_args.push_back("--fuse_io_uring_bufpool=off");
+    } else {
+      child_args.push_back("--fuse_io_uring=off");
+    }
 
     pid_t child = ::fork();
     if (child < 0) {
