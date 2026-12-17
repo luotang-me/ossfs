@@ -865,8 +865,10 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
       `userspace_cache_hit_ratio`, `read_cache_account_scope`,
       `fuse_pt_bypass_active`), plus `OssFs` defense-in-depth `-EROFS`
       read-only guards on mutating entry points and `--umask` propagation to
-      non-HDFS default file/dir modes (**198/198** CloudDrive &
-      `FuseEvolutionTest` unit tests passing);
+      non-HDFS default file/dir modes (**198/198** Release CloudDrive &
+      `FuseEvolutionTest` unit tests plus **39/39** `FuseEvolutionTest.*` &
+      `OptionModes.*` passing under full ASan + LSan `detect_leaks=1` + UBSan
+      `halt_on_error=1` with `0` errors and `0` leaks);
     - Live host production cutover on all 3 systemd mounts (`read_cache_block_size=262144`,
       `offline_fallback=true`, OneDrive `upload_chunk_size=10485760`,
       `fuse_uring_ratio=1.0`) and **1,500-sample** (`3 clouds × 5 block tiers ×
@@ -878,6 +880,16 @@ and Baidu Netdisk). The test binary needs a flagfile with dummy
       OneDrive P50 `308.7–442.5 ms` / P95 `855.8–1,291.5 ms`; Google Drive flat
       `alt=media` TTFB floor P50 `1,447.8–1,560.6 ms` / P95
       `1,838.6–2,281.9 ms`),
+    - Frontier kernel feature readiness status (audited via `ossfs2 sys-probe`):
+      `FUSE_IOMAP` has CLI/capability negotiation + `FS_IOC_FIEMAP` extent
+      probing ready (awaiting frozen upstream kernel/libfuse `iomap_begin/end`
+      callbacks); `FUSE-BPF` is replaced in production by lock-free userspace
+      `IFuseMetadataFilter` (`--fuse_deny_names`, no kernel `.bpf.o` loader
+      since mainline Linux lacks FUSE-BPF); `io_uring_zcrx` has TX
+      `MSG_ZEROCOPY` fully implemented while RX currently implements capability
+      probing only (no `IORING_REGISTER_ZCRX_IFQ` ring yet); `virtio-fs` /
+      `EROFS` are ready via external host `virtiofsd` (`setup_vduse_virtiofs.sh`)
+      and `ossfs2 erofs-export` (no in-process VDUSE block daemon),
   alongside
   self-contained HTTP/3 + custom
   `libfuse3.so.4` (`3.19.0-rc0`) + `libossfs2_bypass.so` `DESTDIR`
