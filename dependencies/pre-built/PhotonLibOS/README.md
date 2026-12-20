@@ -1,12 +1,7 @@
-# Pre-built PhotonLibOS
+# PhotonLibOS (Built from Source)
 
-This directory contains pre-built PhotonLibOS binaries for convenient and consistent deployment across different operating systems.
-
-## Contents
-
-- `photonlibos-*-linux-x86_64.tar.gz`: Pre-built binaries for x86_64 Linux systems
-- `photonlibos-*-linux-aarch64.tar.gz`: Pre-built binaries for ARM64 (aarch64) Linux systems
-
-## Future Plan
-
-We intend to add support for building this dependency from source in a future release.
+`PhotonLibOS` (`v0.10.0`) is now built directly from
+`dependencies/src/PhotonLibOS-v0.10.0-src.tar.gz` during CMake builds against
+the resolved OpenSSL (`3.5.10 LTS` with kTLS) and `libaio`, ensuring ABI
+consistency across both `x86_64` and `aarch64` without large pre-built static
+archives in the repository.

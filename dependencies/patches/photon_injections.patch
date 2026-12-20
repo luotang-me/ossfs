@@ -1,9 +1,11 @@
 diff --git a/ecosystem/oss.cpp b/ecosystem/oss_patched.cpp
+similarity index 94%
 rename from ecosystem/oss.cpp
 rename to ecosystem/oss_patched.cpp
+index df366dc..549c0b7 100644
 --- a/ecosystem/oss.cpp
 +++ b/ecosystem/oss_patched.cpp
-@@ -14,7 +14,7 @@
+@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
  limitations under the License.
  */
  
@@ -12,7 +14,7 @@ rename to ecosystem/oss_patched.cpp
  
  #include <netinet/in.h>
  #include <strings.h>
-@@ -35,8 +35,11 @@
+@@ -36,8 +36,11 @@ limitations under the License.
  #include <string>
  #include <unordered_map>
  
@@ -25,7 +27,7 @@ rename to ecosystem/oss_patched.cpp
  
  // unused constants will trigger compile error in photon,
  // unless they are defined in a header file
-@@ -225,16 +228,69 @@
+@@ -226,16 +229,69 @@ static void fill_request_trace(HTTP_STACK_OP& op, RequestTrace& trace,
      trace.retry_after_ms = estring_view(it.second()).to_uint64() * 1000;
  }
  
@@ -97,7 +99,7 @@ rename to ecosystem/oss_patched.cpp
  
    bool throttled = false;
    DEFER(if (trace) fill_request_trace(op, *trace, throttled));
-@@ -244,6 +300,11 @@
+@@ -245,6 +301,11 @@ __retry:
    int __saved_errno = errno;
    {
      int r = 0;
@@ -109,7 +111,7 @@ rename to ecosystem/oss_patched.cpp
      auto start_time = std::chrono::steady_clock::now();
      LOG_DEBUG("Sending oss request ` ` Range[`]", verbstr[op.req.verb()],
                op.req.target(), op.req.headers["Range"]);
-@@ -258,6 +319,11 @@
+@@ -259,6 +320,11 @@ __retry:
          "Got oss response ` ` Range[`], code=` content_length=` latency_us=`",
          verbstr[op.req.verb()], op.req.target(), op.req.headers["Range"],
          op.resp.status_code(), op.resp.headers.content_length(), latency);
@@ -121,7 +123,7 @@ rename to ecosystem/oss_patched.cpp
      if (r < 0) {
        if (retry_times-- > 0) {
          photon::thread_usleep(retry_interval);
-@@ -267,6 +333,11 @@
+@@ -268,6 +334,11 @@ __retry:
          goto __retry;
        }
      }
@@ -133,7 +135,7 @@ rename to ecosystem/oss_patched.cpp
    }
  
    if (op.status_code != 200 && op.status_code != 206 && op.status_code != 204) {
-@@ -282,13 +353,22 @@
+@@ -283,13 +354,22 @@ __retry:
            error_res["EC"].to_string_view());
        // clang-format on
  
@@ -158,7 +160,7 @@ rename to ecosystem/oss_patched.cpp
            LOG_ERROR("Retrying oss request ` `, ` us more to retry",
                      verbstr[op.req.verb()], op.req.target(),
                      qps_limit_total_retry_time);
-@@ -451,7 +531,8 @@
+@@ -452,7 +532,8 @@ class OssClientImpl : public Client {
                            photon::net::http::Headers& headers,
                            const StringKV& query_params = {},
                            bool invalidate_cache = false);
@@ -168,7 +170,7 @@ rename to ecosystem/oss_patched.cpp
    int sign_and_call(HTTP_STACK_OP& op, photon::net::http::Verb verb,
                      const OssUrl& oss_url, const StringKV& query_params = {},
                      bool invalidate_cache = false,
-@@ -610,14 +691,22 @@
+@@ -623,14 +704,22 @@ int OssClient::append_auth_headers(photon::net::http::Verb v, const OssUrl& oss_
    params.invalidate_cache = invalidate_cache;
  
    // inject custom headers before sign so x-oss-* headers participate in signing
@@ -194,7 +196,7 @@ rename to ecosystem/oss_patched.cpp
  }
  
  int OssClient::sign_and_call(HTTP_STACK_OP& op, photon::net::http::Verb verb,
-@@ -627,7 +716,13 @@
+@@ -640,7 +729,13 @@ int OssClient::sign_and_call(HTTP_STACK_OP& op, photon::net::http::Verb verb,
    int r = append_auth_headers(verb, oss_url, op.req.headers, query_params,
                                invalidate_cache);
    if (r < 0) return r;
@@ -209,7 +211,7 @@ rename to ecosystem/oss_patched.cpp
  }
  
  int OssClient::walk_list_results(const SimpleDOM::Node& list_bucket_result,
-@@ -638,6 +733,9 @@
+@@ -651,6 +746,9 @@ int OssClient::walk_list_results(const SimpleDOM::Node& list_bucket_result,
      auto mtime = NodeStrValue(child["LastModified"]);
      auto etag = NodeStrValue(child["ETag"]);
      auto type = NodeStrValue(child["Type"]);
@@ -219,7 +221,7 @@ rename to ecosystem/oss_patched.cpp
  
      if (!key.has_value() || !size.has_value() || !mtime.has_value() ||
          !etag.has_value())
-@@ -840,13 +938,10 @@
+@@ -853,13 +951,10 @@ int OssClient::do_delete_objects(estring_view bucket, estring_view prefix,
    op.req.headers.insert(OSS_HEADER_KEY_CONTENT_MD5, md5);
    op.req.headers.content_length(body_view.sum());
    op.body_writer = {&body_view, &body_writer_cb};
@@ -234,7 +236,7 @@ rename to ecosystem/oss_patched.cpp
    if (r < 0) return r;
  
    auto reader = get_xml_node(op);
-@@ -856,6 +951,8 @@
+@@ -869,6 +964,8 @@ retry:
      if (key) deleted_size++;
    }
  
@@ -243,7 +245,7 @@ rename to ecosystem/oss_patched.cpp
    if (deleted_size != to_delete_size) {
      // Partial deletion happens when OSS server side is with pressure.
      // If this is the case , we just have another try. It's OK if some keys
-@@ -866,6 +963,8 @@
+@@ -879,6 +976,8 @@ retry:
        LOG_WARN("Partial deletion. To delete ` deleted `. Retrying...",
                 to_delete_size, deleted_size);
        photon::thread_usleep(retry_interval);
@@ -252,7 +254,7 @@ rename to ecosystem/oss_patched.cpp
        goto retry;
      }
      LOG_ERROR_RETURN(EIO, -1, "Partial deletion");
-@@ -1051,6 +1150,7 @@
+@@ -1064,6 +1163,7 @@ retry:
  
    uint64_t content_length = op.resp.headers.content_length();
    auto ret = reader(&op.resp);
@@ -260,7 +262,7 @@ rename to ecosystem/oss_patched.cpp
    // we have encountered partial read issue because of the socket was
    // unexpectedly closed
    if (ret != static_cast<ssize_t>(content_length)) {
-@@ -2180,5 +2280,5 @@
+@@ -2193,5 +2293,5 @@ Authenticator* new_cached_oss_authenticator(Authenticator* auth,
    return auth;
  }
  
@@ -268,11 +270,13 @@ rename to ecosystem/oss_patched.cpp
 +}  // namespace objstore_from_photon
  }  // namespace photon
 diff --git a/ecosystem/oss.h b/ecosystem/oss_patched.h
+similarity index 99%
 rename from ecosystem/oss.h
 rename to ecosystem/oss_patched.h
+index feeacd4..9fffcbe 100644
 --- a/ecosystem/oss.h
 +++ b/ecosystem/oss_patched.h
-@@ -31,7 +31,7 @@
+@@ -31,7 +31,7 @@ limitations under the License.
  #include <vector>
  
  namespace photon {
@@ -281,7 +285,7 @@ rename to ecosystem/oss_patched.h
  
  using StringKV = ordered_string_kv;
  
-@@ -69,6 +69,8 @@
+@@ -69,6 +69,8 @@ struct ClientOptions {
    // For QPSLimit case, the policy is different. We will retry more
    // times until we have waited the "request time out" period.
    uint64_t retry_base_interval_us = 100'000;
@@ -290,7 +294,7 @@ rename to ecosystem/oss_patched.h
    std::vector<std::pair<std::string, std::string>> custom_headers;
  
    IPVersion ip_version = IPVersion::kBoth;
-@@ -519,5 +521,5 @@
+@@ -519,5 +521,5 @@ Authenticator* new_cached_oss_authenticator(Authenticator* auth,
      auth_->set_credentials(std::move(credentials));
    }
  };*/
@@ -298,9 +302,10 @@ rename to ecosystem/oss_patched.h
 +}  // namespace objstore_from_photon
  }  // namespace photon
 diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stream.cpp
+index 97d7b81..78f298d 100644
 --- a/net/security-context/tls-stream.cpp
 +++ b/net/security-context/tls-stream.cpp
-@@ -16,18 +16,29 @@
+@@ -16,22 +16,31 @@ limitations under the License.
  
  #include "tls-stream.h"
  
@@ -311,7 +316,8 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
  #include <openssl/pem.h>
  #include <openssl/ssl.h>
  #include <openssl/x509.h>
-+#include <openssl/x509v3.h>
+ #include <openssl/x509v3.h>
+-#include <arpa/inet.h>
  #include <photon/common/alog-stdstring.h>
  #include <photon/common/iovector.h>
  #include <photon/common/alog.h>
@@ -323,16 +329,18 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
  
 +#include <algorithm>
 +#include <climits>
++#include <cstdlib>
+ #include <iterator>
 +#include <memory>
 +#include <mutex>
-+#include <string>
+ #include <string>
 +#include <unordered_map>
  #include <vector>
  
  #include "../base_socket.h"
-@@ -96,12 +107,71 @@
-     }
+@@ -186,14 +195,73 @@ struct ALPNProtosBuf : public ALPNProtos {
  };
+ 
  
 +class TLSSocketStream;
 +
@@ -387,6 +395,8 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
  public:
      SSL_CTX* ctx;
      char pempassword[MAX_PASSPHASE_SIZE];
+     Delegate<estring_view, const std::vector<estring_view>&> alpn_select_cb;
+     bool verify_hostname = true;
 +    std::shared_ptr<TLSSessionStore> sess_store;
 +    bool ktls_enabled = false;
 +
@@ -403,10 +413,10 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
          char errbuf[4096];
          const SSL_METHOD *method = nullptr;
          switch (ver) {
-@@ -126,9 +196,25 @@
-             LOG_ERROR_RETURN(0, , "Failed to initial TLS: ", errbuf);
+@@ -219,9 +287,25 @@ public:
          }
          SSL_CTX_set_ecdh_auto(ctx, 1);
+         SSL_CTX_set_alpn_select_cb(ctx, ctx_alpn_select_cb, this);
 +#if OPENSSL_VERSION_NUMBER >= 0x10100000L
 +        if (ver == TLSVersion::SSL23) {
 +            SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
@@ -429,7 +439,7 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
          if (ctx) SSL_CTX_free(ctx);
      }
  
-@@ -240,10 +326,12 @@
+@@ -361,10 +445,12 @@ public:
          auto ret = SSL_CTX_load_verify_locations(ctx, ca_file, ca_path);
          if (ret != 1) {
              ERR_error_string_n(ERR_get_error(), errbuf, MAX_ERRSTRING_SIZE);
@@ -443,18 +453,18 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +                  ca_file ? ca_file : "", ca_path ? ca_path : "");
          return 0;
      }
- };
-@@ -277,6 +365,9 @@
- public:
-     SSL* ssl;
+ 
+@@ -409,6 +495,9 @@ public:
      BIO* ssbio;
+     TLSContextImpl* ctx_impl;
+     SecurityRole role;
 +    std::shared_ptr<TLSSessionStore> sess_store;
 +    std::string peer_key;
 +    int ktls_bio_fd = -1;
  
- #if OPENSSL_VERSION_NUMBER < 0x10100000L
+ #if OPENSSL_VERSION_NUMBER < 0x10100000LL
      static void* BIO_get_data(BIO* b) { return b->ptr; }
-@@ -397,13 +488,42 @@
+@@ -529,14 +618,43 @@ public:
  
      static int ssbio_destroy(BIO*) { return 1; }
  
@@ -483,8 +493,9 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +
      TLSSocketStream(TLSContext* ctx, ISocketStream* stream, SecurityRole r,
                      bool ownership = false)
--        : ForwardSocketStream(stream, ownership) {
-+        : ForwardSocketStream(stream, ownership),
+         : ForwardSocketStream(stream, ownership),
+-          ctx_impl((TLSContextImpl*)ctx), role(r) {
++          ctx_impl((TLSContextImpl*)ctx), role(r),
 +          sess_store(((TLSContextImpl*)ctx)->sess_store) {
          ssl = SSL_new(((TLSContextImpl*)ctx)->ctx);
 -        ssbio = BIO_new(BIO_s_sockstream());
@@ -501,7 +512,7 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
  
          switch (r) {
              case SecurityRole::Client:
-@@ -418,6 +538,11 @@
+@@ -566,6 +684,11 @@ public:
      }
  
      ~TLSSocketStream() {
@@ -513,7 +524,7 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
          close();
          SSL_free(ssl);
      }
-@@ -446,9 +571,38 @@
+@@ -594,9 +717,38 @@ public:
      }
  
      ssize_t recv(void* buf, size_t cnt, int flags = 0) override {
@@ -555,7 +566,7 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
      }
  
      ssize_t recv(const struct iovec* iov, int iovcnt, int flags = 0) override {
-@@ -456,9 +610,38 @@
+@@ -604,9 +756,38 @@ public:
          return recv(iov[0].iov_base, iov[0].iov_len);
      }
      ssize_t send(const void* buf, size_t cnt, int flags = 0) override {
@@ -597,7 +608,7 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
      }
      ssize_t send(const struct iovec* iov, int iovcnt, int flags = 0) override {
          // since send allows partial write
-@@ -488,6 +671,39 @@
+@@ -636,6 +817,39 @@ public:
      }
  
      ssize_t sendfile(int fd, off_t offset, size_t count) override {
@@ -637,9 +648,9 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
          return sendfile_n(this, fd, offset, count);
      }
  
-@@ -511,11 +727,91 @@
-     return new TLSSocketStream(ctx, base, role, ownership);
- };
+@@ -728,6 +942,22 @@ static int tls_set_verify_host(SSL* ssl, const char* hostname) {
+ }
+ #endif
  
 +int TLSContextImpl::on_new_client_session(SSL* ssl, SSL_SESSION* sess) {
 +#if OPENSSL_VERSION_NUMBER >= 0x10100000L
@@ -657,94 +668,88 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +    return 0;
 +}
 +
- void tls_stream_set_hostname(ISocketStream* stream, const char* hostname) {
- #if OPENSSL_VERSION_NUMBER >= 0x10100000L
-+    if (!hostname || hostname[0] == '\0') return;
-     if (auto s1 = dynamic_cast<TLSSocketStream*>(stream)) {
--        if (SSL_set_tlsext_host_name(s1->ssl, hostname) != 1)
--            LOG_ERROR("Failed to set hostname on tls stream: `", VALUE(hostname));
-+        std::string host(hostname);
-+        if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
-+            host = host.substr(1, host.size() - 2);
-+        }
-+        for (char& c : host) {
-+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-+        }
-+        struct in_addr v4;
-+        struct in6_addr v6;
-+        bool is_ip = (inet_pton(AF_INET, host.c_str(), &v4) == 1) ||
-+                     (inet_pton(AF_INET6, host.c_str(), &v6) == 1);
+ int tls_stream_set_hostname(ISocketStream* stream, const char* hostname) {
+ #if OPENSSL_VERSION_NUMBER >= 0x10002000L
+     if (!hostname || !*hostname)
+@@ -738,26 +968,179 @@ int tls_stream_set_hostname(ISocketStream* stream, const char* hostname) {
+     if (s->role != SecurityRole::Client)
+         LOG_ERROR_RETURN(EINVAL, -1, "only a client verifies a peer's hostname, ", VALUE(hostname));
+ 
+-    std::string normalized_hostname_storage;
+-    hostname = strip_root_dot(hostname, normalized_hostname_storage);
++    std::string host(hostname);
++    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
++        host = host.substr(1, host.size() - 2);
++    }
++    if (host.size() >= 2 && host.back() == '.') {
++        host.pop_back();
++    }
++    for (char& c : host) {
++        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
++    }
++    if (host.empty())
++        LOG_ERROR_RETURN(EINVAL, -1, "hostname is empty after normalization");
 +
-+        if (SSL_is_init_finished(s1->ssl)) {
-+            // Reused pooled TLS socket: NEVER overwrite s1->peer_key (so
-+            // delayed TLS 1.3 NewSessionTickets stay bound to the originally
-+            // authenticated host) and NEVER attach another host's session.
-+            if (s1->peer_key != host &&
-+                (SSL_get_verify_mode(s1->ssl) & SSL_VERIFY_PEER) != 0) {
-+                X509* cert =
++    if (SSL_is_init_finished(s->ssl)) {
++        // Reused pooled TLS socket: NEVER overwrite s->peer_key (so delayed
++        // TLS 1.3 NewSessionTickets stay bound to the originally authenticated
++        // host) and NEVER attach another host's session.
++        if (s->peer_key != host &&
++            (SSL_get_verify_mode(s->ssl) & SSL_VERIFY_PEER) != 0) {
++            X509* cert =
 +#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-+                    SSL_get1_peer_certificate(s1->ssl);
++                SSL_get1_peer_certificate(s->ssl);
 +#else
-+                    SSL_get_peer_certificate(s1->ssl);
++                SSL_get_peer_certificate(s->ssl);
 +#endif
-+                bool cert_matches = false;
-+                if (cert) {
-+                    int r = is_ip ? X509_check_ip_asc(cert, host.c_str(), 0)
-+                                  : X509_check_host(cert, host.c_str(),
-+                                                    host.size(), 0, nullptr);
-+                    cert_matches = (r == 1);
-+                    X509_free(cert);
-+                }
-+                if (!cert_matches) {
-+                    // Close pooled socket so the caller retries cleanly with a
-+                    // fresh SNI & certificate handshake for host.
-+                    LOG_WARN("Closing pooled TLS socket for ` reused for mismatched host `",
-+                             s1->peer_key, host);
-+                    s1->close();
-+                }
++            bool cert_matches = false;
++            if (cert) {
++                int r = is_ip_literal(host.c_str())
++                            ? X509_check_ip_asc(cert, host.c_str(), 0)
++                            : X509_check_host(cert, host.c_str(),
++                                              host.size(), 0, nullptr);
++                cert_matches = (r == 1);
++                X509_free(cert);
 +            }
-+            return;
++            if (!cert_matches) {
++                LOG_WARN("Closing pooled TLS socket for ` reused for mismatched host `",
++                         s->peer_key, host);
++                s->close();
++                return -1;
++            }
 +        }
++        return 0;
++    }
 +
-+        s1->peer_key = host;
-+        if (s1->sess_store &&
-+            (SSL_get_verify_mode(s1->ssl) & SSL_VERIFY_PEER) != 0) {
-+            if (SSL_SESSION* cached = s1->sess_store->get_session(host)) {
-+                (void)SSL_set_session(s1->ssl, cached);
-+                SSL_SESSION_free(cached);
-+            }
++    s->peer_key = host;
++    if (s->sess_store &&
++        (SSL_get_verify_mode(s->ssl) & SSL_VERIFY_PEER) != 0) {
++        if (SSL_SESSION* cached = s->sess_store->get_session(host)) {
++            (void)SSL_set_session(s->ssl, cached);
++            SSL_SESSION_free(cached);
 +        }
-+        if (is_ip) {
-+            if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(s1->ssl),
-+                                              host.c_str()) != 1) {
-+                LOG_ERROR("Failed to set verify IP on tls stream: `",
-+                          VALUE(hostname));
-+            }
-+        } else {
-+            if (SSL_set_tlsext_host_name(s1->ssl, host.c_str()) != 1)
-+                LOG_ERROR("Failed to set hostname on tls stream: `",
-+                          VALUE(hostname));
-+            if (SSL_set1_host(s1->ssl, host.c_str()) != 1)
-+                LOG_ERROR("Failed to set verify hostname on tls stream: `",
-+                          VALUE(hostname));
-+        }
-     } else if (auto s2 = dynamic_cast<ForwardSocketStream*>(stream)) {
-         auto underlay = static_cast<ISocketStream*>(s2->get_underlay_object(0));
-         tls_stream_set_hostname(underlay, hostname);
-@@ -523,6 +819,122 @@
++    }
+ 
+     if (!s->ctx_impl->verify_hostname)  // verification opted out of, SNI only
+-        return tls_set_sni(s->ssl, hostname);
++        return tls_set_sni(s->ssl, host.c_str());
+ 
+-    // SSL_set1_host() is only consulted while the chain is being verified, so
+-    // under SSL_VERIFY_NONE it would be silently inert, accepting any name.
+-    // Refuse instead of pretending to verify.
+     if (SSL_get_verify_mode(s->ssl) == SSL_VERIFY_NONE)
+         LOG_ERROR_RETURN(EINVAL, -1, "hostname verification requires VerifyMode::PEER; call set_verify_mode(VerifyMode::PEER), or set_verify_hostname(false) to send SNI only, ", VALUE(hostname));
+ 
+-    if (tls_set_sni(s->ssl, hostname) < 0)
++    if (tls_set_sni(s->ssl, host.c_str()) < 0)
+         return -1;
+-    return tls_set_verify_host(s->ssl, hostname);
++    return tls_set_verify_host(s->ssl, host.c_str());
+ #else
+     LOG_ERROR_RETURN(ENOSYS, -1, "hostname verification requires OpenSSL 1.0.2 or later, ", VALUE(hostname));
  #endif
  }
  
-+static TLSSocketStream* unwrap_tls_stream(ISocketStream* stream) {
-+    while (stream) {
-+        if (auto s1 = dynamic_cast<TLSSocketStream*>(stream)) return s1;
-+        auto s2 = dynamic_cast<ForwardSocketStream*>(stream);
-+        if (!s2) return nullptr;
-+        stream = static_cast<ISocketStream*>(s2->get_underlay_object(0));
-+    }
-+    return nullptr;
-+}
-+
 +bool tls_ktls_compiled_in() {
 +#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
 +    return true;
@@ -768,7 +773,7 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +}
 +
 +bool tls_stream_try_enable_ktls(ISocketStream* stream) {
-+    if (auto s1 = unwrap_tls_stream(stream)) {
++    if (auto s1 = find_tls_stream(stream)) {
 +        return s1->enable_ktls_bio();
 +    }
 +    return false;
@@ -776,7 +781,7 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +
 +bool tls_stream_is_ktls_send(ISocketStream* stream) {
 +#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
-+    if (auto s1 = unwrap_tls_stream(stream)) {
++    if (auto s1 = find_tls_stream(stream)) {
 +        return s1->ktls_bio_fd >= 0 && s1->ssl &&
 +               SSL_is_init_finished(s1->ssl) &&
 +               BIO_get_ktls_send(SSL_get_wbio(s1->ssl));
@@ -789,7 +794,7 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +
 +bool tls_stream_is_ktls_recv(ISocketStream* stream) {
 +#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
-+    if (auto s1 = unwrap_tls_stream(stream)) {
++    if (auto s1 = find_tls_stream(stream)) {
 +        return s1->ktls_bio_fd >= 0 && s1->ssl &&
 +               SSL_is_init_finished(s1->ssl) &&
 +               BIO_get_ktls_recv(SSL_get_rbio(s1->ssl));
@@ -801,7 +806,7 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +}
 +
 +bool tls_stream_has_ssl_pending(ISocketStream* stream) {
-+    if (auto s1 = unwrap_tls_stream(stream)) {
++    if (auto s1 = find_tls_stream(stream)) {
 +        return s1->ssl && SSL_pending(s1->ssl) > 0;
 +    }
 +    return false;
@@ -811,7 +816,7 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +                                      off_t offset, size_t count,
 +                                      uint64_t wait_us) {
 +#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
-+    auto s1 = unwrap_tls_stream(stream);
++    auto s1 = find_tls_stream(stream);
 +    if (!s1 || s1->ktls_bio_fd < 0 || !s1->ssl ||
 +        !SSL_is_init_finished(s1->ssl) ||
 +        !BIO_get_ktls_send(SSL_get_wbio(s1->ssl))) {
@@ -851,6 +856,6 @@ diff --git a/net/security-context/tls-stream.cpp b/net/security-context/tls-stre
 +#endif
 +}
 +
- class TLSSocketClient : public ForwardSocketClient {
- public:
-     TLSContext* ctx;
+ int tls_stream_set_sni(ISocketStream* stream, const char* hostname) {
+ #if OPENSSL_VERSION_NUMBER >= 0x10002000L
+     if (!hostname || !*hostname)

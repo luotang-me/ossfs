@@ -1,65 +1,69 @@
 set(PRE_BUILT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/pre-built)
 
-# process PhotonLibOS
-set(PHOTONLIBOS_REF 20c46f98 CACHE STRING "PhotonLibOS git ref" FORCE)
-if (${ARCH} STREQUAL x86_64)
-  set(PHOTONLIBOS_URL file://${PRE_BUILT_DIR}/PhotonLibOS/PhotonLibOS-${PHOTONLIBOS_REF}-linux-x86_64.tar.gz)
-  set(PHOTONLIBOS_HASH MD5=d058cb82c6269b3daabf8878a969096c)
-elseif (${ARCH} STREQUAL aarch64)
-  set(PHOTONLIBOS_URL file://${PRE_BUILT_DIR}/PhotonLibOS/PhotonLibOS-${PHOTONLIBOS_REF}-linux-aarch64.tar.gz)
-  set(PHOTONLIBOS_HASH MD5=dc3a2445042f1db2041e9289b4ac7d8b)
-endif ()
+# PhotonLibOS version (built from source in top-level CMakeLists.txt after
+# openssl and aio are resolved, avoiding ABI/arch drift with OpenSSL 3.5+ LTS).
+set(PHOTONLIBOS_REF v0.10.0 CACHE STRING "PhotonLibOS git ref" FORCE)
 
-ExternalProject_Add(PhotonLibOS
-  SOURCE_DIR ${CMAKE_BINARY_DIR}/PhotonLibOS-${PHOTONLIBOS_REF}
-  URL ${PHOTONLIBOS_URL}
-  URL_HASH ${PHOTONLIBOS_HASH}
-  CONFIGURE_COMMAND ""
-  BUILD_COMMAND ""
-  UPDATE_COMMAND ""
-  INSTALL_COMMAND ""
-)
+# libfuse: track upstream libfuse/libfuse master directly by default (can be
+# overridden via OSSFS_LIBFUSE_PREFIX or pinned via OSSFS_LIBFUSE_GIT_TAG).
+set(OSSFS_LIBFUSE_GIT_REPO "https://github.com/libfuse/libfuse.git" CACHE STRING
+  "Git repository for building libfuse from source")
+set(OSSFS_LIBFUSE_GIT_TAG "master" CACHE STRING
+  "Git branch, tag, or commit for libfuse (defaults to master)")
+option(OSSFS_LIBFUSE_UPDATE
+  "Pull latest OSSFS_LIBFUSE_GIT_TAG on incremental rebuilds" OFF)
 
-set(PHOTONLIBOS_INCLUDE_DIRS ${CMAKE_BINARY_DIR}/PhotonLibOS-${PHOTONLIBOS_REF}/include PARENT_SCOPE)
-set(PHOTONLIBOS_LIBRARIES ${CMAKE_BINARY_DIR}/PhotonLibOS-${PHOTONLIBOS_REF}/lib/libphoton.a PARENT_SCOPE)
+if (NOT OSSFS_LIBFUSE_PREFIX)
+  find_program(MESON_EXECUTABLE meson REQUIRED)
+  find_program(NINJA_EXECUTABLE ninja REQUIRED)
 
-# process libfuse
-if (${ARCH} STREQUAL x86_64)
-  set(LIBFUSE_URL file://${PRE_BUILT_DIR}/libfuse/libfuse-3.16.2-linux-x86_64.tar.gz)
-  set(LIBFUSE_HASH MD5=d84e371e77c82a2a18bec1b353633554)
-elseif (${ARCH} STREQUAL aarch64)
-  set(LIBFUSE_URL file://${PRE_BUILT_DIR}/libfuse/libfuse-3.16.2-linux-aarch64.tar.gz)
-  set(LIBFUSE_HASH MD5=e3cf7d710562cb82c0e88fbd49cb4711)
-endif ()
+  set(LIBFUSE_INSTALL_DIR "${CMAKE_BINARY_DIR}/libfuse-master")
+  set(LIBFUSE_BUILD_DIR "${CMAKE_BINARY_DIR}/libfuse-build")
+  if (OSSFS_LIBFUSE_UPDATE)
+    set(_LIBFUSE_UPDATE_CMD
+      git fetch --depth 1 origin "${OSSFS_LIBFUSE_GIT_TAG}" && git checkout -f FETCH_HEAD)
+  else()
+    set(_LIBFUSE_UPDATE_CMD "")
+  endif()
 
-ExternalProject_Add(libfuse
-  SOURCE_DIR ${CMAKE_BINARY_DIR}/libfuse-3.16.2
-  URL ${LIBFUSE_URL}
-  URL_HASH ${LIBFUSE_HASH}
-  CONFIGURE_COMMAND ""
-  BUILD_COMMAND ""
-  UPDATE_COMMAND ""
-  INSTALL_COMMAND ""
-)
+  ExternalProject_Add(libfuse
+    PREFIX "${CMAKE_BINARY_DIR}/libfuse-prefix"
+    GIT_REPOSITORY "${OSSFS_LIBFUSE_GIT_REPO}"
+    GIT_TAG "${OSSFS_LIBFUSE_GIT_TAG}"
+    GIT_SHALLOW TRUE
+    CONFIGURE_COMMAND sh -c
+      "rm -rf '${LIBFUSE_BUILD_DIR}' && '${MESON_EXECUTABLE}' setup '${LIBFUSE_BUILD_DIR}' '<SOURCE_DIR>' --prefix='${LIBFUSE_INSTALL_DIR}' --libdir=lib --buildtype=release -Dexamples=false -Dtests=false -Dutils=false -Duseroot=false -Dinitscriptdir= -Denable-io-uring=true"
+    BUILD_COMMAND "${NINJA_EXECUTABLE}" -C "${LIBFUSE_BUILD_DIR}"
+    INSTALL_COMMAND "${NINJA_EXECUTABLE}" -C "${LIBFUSE_BUILD_DIR}" install
+    UPDATE_COMMAND "${_LIBFUSE_UPDATE_CMD}"
+  )
 
-set(LIBFUSE_INCLUDE_DIRS ${CMAKE_BINARY_DIR}/libfuse-3.16.2/include PARENT_SCOPE)
-set(LIBFUSE_LIBRARIES ${CMAKE_BINARY_DIR}/libfuse-3.16.2/lib/libfuse3.so.3.16.2 PARENT_SCOPE)
+  set(LIBFUSE_INCLUDE_DIRS "${LIBFUSE_INSTALL_DIR}/include" PARENT_SCOPE)
+  set(LIBFUSE_LIBRARIES "${LIBFUSE_INSTALL_DIR}/lib/libfuse3.so" PARENT_SCOPE)
+endif()
 
-# process CLI11
-set(CLI11_URL file://${PRE_BUILT_DIR}/CLI11/CLI11-2.4.1.tar.gz)
-set(CLI11_HASH MD5=a3918e887e2d2ccf5f05d4c3471b2518)
+# process CLI11 (single-header v2.7.2; uses local file if present, else official release URL)
+set(_CLI11_LOCAL "${PRE_BUILT_DIR}/CLI11/CLI11.hpp")
+if (EXISTS "${_CLI11_LOCAL}")
+  set(_CLI11_DEFAULT_URL "file://${_CLI11_LOCAL}")
+else()
+  set(_CLI11_DEFAULT_URL "https://github.com/CLIUtils/CLI11/releases/download/v2.7.2/CLI11.hpp")
+endif()
+set(CLI11_SOURCE "${_CLI11_DEFAULT_URL}" CACHE STRING "CLI11 v2.7.2 single-header URL or local path")
 
 ExternalProject_Add(CLI11
-  SOURCE_DIR ${CMAKE_BINARY_DIR}/CLI11-2.4.1
-  URL ${CLI11_URL}
-  URL_HASH ${CLI11_HASH}
+  PREFIX "${CMAKE_BINARY_DIR}/CLI11-prefix"
+  URL "${CLI11_SOURCE}"
+  URL_HASH MD5=6db2875f367b04bcef6ba0a98c8a135c
+  DOWNLOAD_NO_EXTRACT TRUE
+  UPDATE_DISCONNECTED ON
   CONFIGURE_COMMAND ""
   BUILD_COMMAND ""
-  UPDATE_COMMAND ""
-  INSTALL_COMMAND ""
+  INSTALL_COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/CLI11-2.7.2/include"
+  COMMAND ${CMAKE_COMMAND} -E copy "<DOWNLOADED_FILE>" "${CMAKE_BINARY_DIR}/CLI11-2.7.2/include/CLI11.h"
 )
 
-set(CLI11_INCLUDE_DIRS ${CMAKE_BINARY_DIR}/CLI11-2.4.1/include PARENT_SCOPE)
+set(CLI11_INCLUDE_DIRS ${CMAKE_BINARY_DIR}/CLI11-2.7.2/include PARENT_SCOPE)
 
 # process JindoSDK
 set(JINDOSDK_VERSION 6.10.4)

@@ -6,8 +6,8 @@ function(build_from_src [dep])
     ExternalProject_Add(
             gflags
             URL ${GFLAGS_SOURCE}
-            URL_MD5 1a865b93bacfa963201af3f75b7bd64c
-            CMAKE_ARGS -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+            URL_MD5 400fc3ef65a56f73d390778da0c15cb0
+            CMAKE_ARGS -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_TESTING=OFF
             INSTALL_COMMAND ""
     )
     if (CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -21,8 +21,8 @@ function(build_from_src [dep])
     ExternalProject_Add(
             googletest
             URL ${GOOGLETEST_SOURCE}
-            URL_MD5 e82199374acdfda3f425331028eb4e2a
-            CMAKE_ARGS -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} -DINSTALL_GTEST=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+            URL_MD5 ae87634285dbe148a7abc6d19c4c05bd
+            CMAKE_ARGS -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} -DCMAKE_CXX_STANDARD=17 -DINSTALL_GTEST=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON
             INSTALL_COMMAND ""
     )
     ExternalProject_Get_Property(googletest SOURCE_DIR)
@@ -44,10 +44,10 @@ function(build_from_src [dep])
     ExternalProject_Add(
             openssl
             URL ${OPENSSL_SOURCE}
-            URL_MD5 3f76825f195e52d4b10c70040681a275
+            URL_MD5 ebbfe2ff0ac92e8e87f6f493009c1e95
             UPDATE_DISCONNECTED ON
             BUILD_IN_SOURCE ON
-            CONFIGURE_COMMAND ./config -fPIC --prefix=${BINARY_DIR} --openssldir=${BINARY_DIR} no-shared no-tests
+            CONFIGURE_COMMAND ./config -fPIC --prefix=${BINARY_DIR} --openssldir=${BINARY_DIR} --libdir=lib enable-ktls no-shared no-tests
             BUILD_COMMAND $(MAKE) build_libs
             INSTALL_COMMAND sh -c "${install_cmd}"
             LOG_CONFIGURE ON
@@ -56,6 +56,8 @@ function(build_from_src [dep])
     )
     set(OPENSSL_ROOT_DIR ${BINARY_DIR} PARENT_SCOPE)
     set(OPENSSL_INCLUDE_DIRS ${BINARY_DIR}/include PARENT_SCOPE)
+    set(OPENSSL_SSL_LIBRARY ${BINARY_DIR}/lib/libssl.a PARENT_SCOPE)
+    set(OPENSSL_CRYPTO_LIBRARY ${BINARY_DIR}/lib/libcrypto.a PARENT_SCOPE)
     set(OPENSSL_LIBRARIES ${BINARY_DIR}/lib/libssl.a ${BINARY_DIR}/lib/libcrypto.a PARENT_SCOPE)
   
   elseif (dep STREQUAL "aio")

@@ -76,38 +76,41 @@ if (NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif ()
 
+set(OSSFS_LIBFUSE_PREFIX "" CACHE PATH
+  "Optional custom libfuse3 installation prefix (overrides default libfuse master build)")
+
 add_subdirectory(dependencies)
 
 set(DEPS_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/src")
-set(GFLAGS_SOURCE "file://${DEPS_SOURCE_DIR}/gflags-2.2.2.tar.gz" CACHE STRING "")
-set(GOOGLETEST_SOURCE "file://${DEPS_SOURCE_DIR}/googletest-1.12.1.tar.gz" CACHE STRING "")
-set(OPENSSL_SOURCE "file://${DEPS_SOURCE_DIR}/openssl-1.1.1w.tar.gz" CACHE STRING "")
+
+# Prefer a pre-populated local tarball in dependencies/src/ (air-gapped builds),
+# otherwise fetch from the pinned official upstream release URL (MD5-verified).
+function(ossfs_default_dep_url out_var local_name remote_url)
+  if (EXISTS "${DEPS_SOURCE_DIR}/${local_name}")
+    set(${out_var} "file://${DEPS_SOURCE_DIR}/${local_name}" PARENT_SCOPE)
+  else()
+    set(${out_var} "${remote_url}" PARENT_SCOPE)
+  endif()
+endfunction()
+
+ossfs_default_dep_url(_GFLAGS_DEFAULT_URL "gflags-2.3.1.tar.gz"
+  "https://github.com/gflags/gflags/archive/refs/tags/v2.3.1.tar.gz")
+ossfs_default_dep_url(_GOOGLETEST_DEFAULT_URL "googletest-1.18.0.tar.gz"
+  "https://github.com/google/googletest/releases/download/v1.18.0/googletest-1.18.0.tar.gz")
+ossfs_default_dep_url(_OPENSSL_DEFAULT_URL "openssl-3.5.10.tar.gz"
+  "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz")
+ossfs_default_dep_url(_PHOTON_DEFAULT_URL "PhotonLibOS-${PHOTONLIBOS_REF}-src.tar.gz"
+  "https://github.com/alibaba/PhotonLibOS/archive/refs/tags/${PHOTONLIBOS_REF}.tar.gz")
+
+set(GFLAGS_SOURCE "${_GFLAGS_DEFAULT_URL}" CACHE STRING "")
+set(GOOGLETEST_SOURCE "${_GOOGLETEST_DEFAULT_URL}" CACHE STRING "")
+set(OPENSSL_SOURCE "${_OPENSSL_DEFAULT_URL}" CACHE STRING "")
+set(PHOTON_SOURCE "${_PHOTON_DEFAULT_URL}" CACHE STRING "")
 set(AIO_SOURCE "file://${DEPS_SOURCE_DIR}/libaio-0.3.113.tar.gz" CACHE STRING "")
 set(CITYHASH_SOURCE "file://${DEPS_SOURCE_DIR}/cityhash-1.1.1.tar.gz" CACHE STRING "")
 
-message("patching PhotonLibOS with fault injections")
-find_program(TAR_EXECUTABLE tar REQUIRED)
-set(PHOTON_TARBALL "${CMAKE_SOURCE_DIR}/dependencies/src/PhotonLibOS-${PHOTONLIBOS_REF}-src.tar.gz")
-set(PATCH_FILE     "${CMAKE_SOURCE_DIR}/dependencies/patches/photon_injections.patch")
+set(PATCH_FILE "${CMAKE_SOURCE_DIR}/dependencies/patches/photon_injections.patch")
 set(PHOTON_PATCHED_SRC_DIR "${CMAKE_BINARY_DIR}/PhotonLibOS-patched")
-
-add_custom_command(
-  OUTPUT ${PHOTON_PATCHED_SRC_DIR}/ecosystem/oss_patched.cpp
-         ${PHOTON_PATCHED_SRC_DIR}/net/security-context/tls-stream.cpp
-         ${PHOTON_PATCHED_SRC_DIR}/.patched
-  COMMAND ${CMAKE_COMMAND} -E remove_directory ${PHOTON_PATCHED_SRC_DIR}
-  COMMAND ${CMAKE_COMMAND} -E make_directory ${PHOTON_PATCHED_SRC_DIR}
-  COMMAND tar xf ${PHOTON_TARBALL} --strip-components=1 -C ${PHOTON_PATCHED_SRC_DIR}
-  COMMAND patch -p1 -d ${PHOTON_PATCHED_SRC_DIR} < ${PATCH_FILE}
-  COMMAND ${CMAKE_COMMAND} -E touch ${PHOTON_PATCHED_SRC_DIR}/.unpacked
-  COMMAND ${CMAKE_COMMAND} -E touch ${PHOTON_PATCHED_SRC_DIR}/.patched
-  DEPENDS ${PHOTON_TARBALL} ${PATCH_FILE}
-  COMMENT "Unpacking and applying patch.diff to PhotonLibOS..."
-)
-
-add_custom_target(photon_patched 
-  DEPENDS ${PHOTON_PATCHED_SRC_DIR}/.patched
-)
 
 set(deps openssl gflags aio cityhash)
 if (ENABLE_TESTING)
@@ -115,10 +118,9 @@ if (ENABLE_TESTING)
 endif ()
 
 option(OSSFS_USE_SYSTEM_OPENSSL
-  "Use system shared OpenSSL (e.g. OpenSSL 3.x with kTLS) instead of bundled OpenSSL 1.1.1w" OFF)
+  "Use system shared OpenSSL instead of bundled OpenSSL 3.5.10 LTS (with kTLS)" OFF)
 
-if (${ARCH} STREQUAL aarch64 OR OSSFS_USE_SYSTEM_OPENSSL)
-  # Use shared system OpenSSL (e.g. aarch64 Alibaba Cloud Linux 3 or OpenSSL 3.x kTLS builds)
+if (OSSFS_USE_SYSTEM_OPENSSL)
   set(OPENSSL_SOURCE "")
 endif ()
 
@@ -135,8 +137,72 @@ FOREACH (dep ${deps})
   endif ()
 endforeach ()
 
-set(OSSFS_LIBFUSE_PREFIX "" CACHE PATH
-  "Optional custom libfuse3 installation prefix (e.g. libfuse 3.18+ with passthrough & io_uring)")
+# Build PhotonLibOS v0.10.0 from source against the exact resolved OpenSSL and
+# libaio so both x86_64 and aarch64 share a consistent OpenSSL 3.5+ ABI.
+if (DEFINED OPENSSL_SSL_LIBRARY AND DEFINED OPENSSL_CRYPTO_LIBRARY)
+  set(_PHOTON_OPENSSL_SSL_LIB "${OPENSSL_SSL_LIBRARY}")
+  set(_PHOTON_OPENSSL_CRYPTO_LIB "${OPENSSL_CRYPTO_LIBRARY}")
+else()
+  list(GET OPENSSL_LIBRARIES 0 _PHOTON_OPENSSL_SSL_LIB)
+  list(GET OPENSSL_LIBRARIES 1 _PHOTON_OPENSSL_CRYPTO_LIB)
+endif()
+
+set(PHOTON_SRC_BUILD_DIR "${CMAKE_BINARY_DIR}/PhotonLibOS-${PHOTONLIBOS_REF}-build")
+set(_PHOTON_DEPS)
+if (TARGET openssl)
+  list(APPEND _PHOTON_DEPS openssl)
+endif()
+if (TARGET aio)
+  list(APPEND _PHOTON_DEPS aio)
+endif()
+
+ExternalProject_Add(PhotonLibOS
+  PREFIX "${CMAKE_BINARY_DIR}/PhotonLibOS-prefix"
+  URL "${PHOTON_SOURCE}"
+  URL_MD5 ec85b0125da00564a39e8d5a5e18c137
+  BINARY_DIR "${PHOTON_SRC_BUILD_DIR}"
+  UPDATE_DISCONNECTED ON
+  DEPENDS ${_PHOTON_DEPS}
+  CMAKE_ARGS
+    -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
+    -DCMAKE_CXX_FLAGS=-Wno-unused-value
+    -DPHOTON_CXX_STANDARD=17
+    -DPHOTON_BUILD_TESTING=OFF
+    -DPHOTON_BUILD_WITH_ASAN=${ENABLE_ASAN}
+    -DPHOTON_ENABLE_ECOSYSTEM=ON
+    -DPHOTON_ENABLE_LIBCURL=OFF
+    -DPHOTON_ENABLE_BLK=OFF
+    -DPHOTON_ENABLE_FUSE=OFF
+    -DOPENSSL_INCLUDE_DIRS=${OPENSSL_INCLUDE_DIRS}
+    -DOPENSSL_SSL_LIBRARIES=${_PHOTON_OPENSSL_SSL_LIB}
+    -DOPENSSL_CRYPTO_LIBRARIES=${_PHOTON_OPENSSL_CRYPTO_LIB}
+    -DAIO_INCLUDE_DIRS=${AIO_INCLUDE_DIRS}
+    -DAIO_LIBRARIES=${AIO_LIBRARIES}
+  BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target _photon_static_archive copy_includes
+  INSTALL_COMMAND ""
+)
+
+ExternalProject_Get_Property(PhotonLibOS SOURCE_DIR)
+message("patching PhotonLibOS with fault injections")
+add_custom_command(
+  OUTPUT ${PHOTON_PATCHED_SRC_DIR}/ecosystem/oss_patched.cpp
+         ${PHOTON_PATCHED_SRC_DIR}/net/security-context/tls-stream.cpp
+         ${PHOTON_PATCHED_SRC_DIR}/.patched
+  COMMAND ${CMAKE_COMMAND} -E remove_directory ${PHOTON_PATCHED_SRC_DIR}
+  COMMAND cp -a ${SOURCE_DIR} ${PHOTON_PATCHED_SRC_DIR}
+  COMMAND patch -p1 -d ${PHOTON_PATCHED_SRC_DIR} < ${PATCH_FILE}
+  COMMAND ${CMAKE_COMMAND} -E touch ${PHOTON_PATCHED_SRC_DIR}/.patched
+  DEPENDS PhotonLibOS ${PATCH_FILE}
+  COMMENT "Copying PhotonLibOS source and applying photon_injections.patch..."
+)
+
+add_custom_target(photon_patched
+  DEPENDS ${PHOTON_PATCHED_SRC_DIR}/.patched
+)
+
+set(PHOTONLIBOS_INCLUDE_DIRS "${PHOTON_SRC_BUILD_DIR}/include")
+set(PHOTONLIBOS_LIBRARIES "${PHOTON_SRC_BUILD_DIR}/output/libphoton.a")
+
 set(OSSFS_CUSTOM_LIBFUSE FALSE)
 if (OSSFS_LIBFUSE_PREFIX)
   unset(OSSFS_CUSTOM_LIBFUSE_INCLUDE_DIR CACHE)
@@ -280,6 +346,7 @@ set_target_properties(ossfs2_bypass PROPERTIES
   C_STANDARD 11
   C_STANDARD_REQUIRED ON
   C_EXTENSIONS ON
+  INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/src"
   INSTALL_RPATH "")
 target_compile_options(ossfs2_bypass PRIVATE
   -Wall -Wextra -Werror -U_FORTIFY_SOURCE -U_FILE_OFFSET_BITS)
@@ -296,22 +363,17 @@ endif()
 
 install(TARGETS ossfs2 RUNTIME DESTINATION /usr/local/bin COMPONENT main)
 install(TARGETS ossfs2_bypass LIBRARY DESTINATION /usr/local/lib64/ossfs2 COMPONENT main)
-if (OSSFS_CUSTOM_LIBFUSE)
-  # Preserve SONAME symlinks (e.g. libfuse3.so.4 -> libfuse3.so.3.18.3) for
-  # custom libfuse 3.17+/3.18+ installations so packaged installs are portable.
-  install(CODE "
-    execute_process(COMMAND \${CMAKE_COMMAND} -E make_directory
-      \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2\")
-    file(GLOB _ossfs_fuse_libs \"${LIBFUSE_LIB_DIR}/libfuse3.so*\")
-    foreach(_lib IN LISTS _ossfs_fuse_libs)
-      execute_process(COMMAND cp -a \"\${_lib}\"
-        \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2/\")
-    endforeach()
-  " COMPONENT main)
-else()
-  install(FILES ${LIBFUSE_LIBRARIES} DESTINATION /usr/local/lib64/ossfs2/
-          RENAME libfuse3.so.3 COMPONENT main)
-endif()
+# Preserve SONAME symlinks (e.g. libfuse3.so.4 -> libfuse3.so.3.19.0) for both
+# libfuse master source builds and custom OSSFS_LIBFUSE_PREFIX installations.
+install(CODE "
+  execute_process(COMMAND \${CMAKE_COMMAND} -E make_directory
+    \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2\")
+  file(GLOB _ossfs_fuse_libs \"${LIBFUSE_LIB_DIR}/libfuse3.so*\")
+  foreach(_lib IN LISTS _ossfs_fuse_libs)
+    execute_process(COMMAND cp -a \"\${_lib}\"
+      \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2/\")
+  endforeach()
+" COMPONENT main)
 
 # Install JindoSDK shared library.
 # Use execute_process with cp to follow symlinks and install the real file,

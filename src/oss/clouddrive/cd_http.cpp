@@ -1757,6 +1757,7 @@ class SharedTlsContextCache {
       (void)photon::net::tls_context_enable_ktls(ctx.get());
     }
     ctx->set_verify_mode(photon::net::VerifyMode::NONE);
+    ctx->set_verify_hostname(false);
     auto *raw = ctx.get();
     instance.contexts_.emplace(std::move(key), std::move(ctx));
     return raw;

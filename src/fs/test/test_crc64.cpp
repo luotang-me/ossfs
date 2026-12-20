@@ -212,7 +212,7 @@ class Ossfs2CRC64Test : public OssOnlyTestSuite {
     ASSERT_EQ(crc_of(x + y), crc64ecma_combine(crc_of(x), crc_of(y), y.size()));
 
     // edge: len2 = 0 returns crc1
-    ASSERT_EQ(crc_of(a), crc64ecma_combine(crc_of(a), 0, 0));
+    ASSERT_EQ(crc_of(a), OssFileSystem::crc64ecma_combine(crc_of(a), 0, 0ULL));
 
     // unequal sizes (last part smaller, like real multipart)
     auto big = random_string(3 * 1024 * 1024);
