@@ -35,6 +35,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -49,12 +50,88 @@ namespace OssFileSystem {
 
 namespace virtiofs {
 
-// OASIS Virtio 1.2 Section 5.11.4 Virtio-FS Device Configuration (40 bytes).
+// OASIS Virtio 1.2 Section 5.11.4 Virtio-FS Device Configuration (40 bytes,
+// extended to 44 bytes with `notify_buf_size` when VIRTIO_FS_F_NOTIFICATION is
+// negotiated).
+constexpr uint64_t kVirtioFsFNotification = 1ULL << 0;
+
 struct __attribute__((packed)) VirtioFsConfig {
   char tag[36] = {};
   uint32_t num_request_queues = 1;
 };
 static_assert(sizeof(VirtioFsConfig) == 40, "VirtioFsConfig must be 40 bytes");
+
+struct __attribute__((packed)) VirtioFsNotifyConfig {
+  char tag[36] = {};
+  uint32_t num_request_queues = 1;
+  uint32_t notify_buf_size = 4096;
+};
+static_assert(sizeof(VirtioFsNotifyConfig) == 44,
+              "VirtioFsNotifyConfig must be 44 bytes");
+
+// Linux <linux/fuse.h> notification codes and wire payloads (unique == 0).
+constexpr int32_t kFuseNotifyInvalInode = 2;
+constexpr int32_t kFuseNotifyInvalEntry = 3;
+constexpr int32_t kFuseNotifyDelete = 6;
+
+struct FuseNotifyInvalInodeOut {
+  uint64_t ino = 0;
+  int64_t off = 0;
+  int64_t len = 0;
+};
+static_assert(sizeof(FuseNotifyInvalInodeOut) == 24,
+              "FuseNotifyInvalInodeOut must be 24 bytes");
+
+struct FuseNotifyInvalEntryOut {
+  uint64_t parent = 0;
+  uint32_t namelen = 0;
+  uint32_t flags = 0;
+};
+static_assert(sizeof(FuseNotifyInvalEntryOut) == 16,
+              "FuseNotifyInvalEntryOut must be 16 bytes");
+
+inline size_t write_notify_message_to_iovs(const struct iovec *iov, int iovcnt,
+                                           int32_t notify_code,
+                                           const void *payload,
+                                           size_t payload_len) {
+  size_t cap = 0;
+  for (int i = 0; i < iovcnt; ++i) cap += iov[i].iov_len;
+  const size_t total = sizeof(uint32_t) * 2 + sizeof(uint64_t) + payload_len;
+  if (cap < total) return 0;
+  struct {
+    uint32_t len;
+    int32_t error;
+    uint64_t unique;
+  } hdr{static_cast<uint32_t>(total), notify_code, 0ULL};
+  static_assert(sizeof(hdr) == 16, "notify header must be 16 bytes");
+
+  int idx = 0;
+  size_t iov_off = 0;
+  size_t written = 0;
+  auto push = [&](const uint8_t *src, size_t n) {
+    size_t pos = 0;
+    while (pos < n && idx < iovcnt) {
+      size_t avail = iov[idx].iov_len - iov_off;
+      size_t take = std::min(avail, n - pos);
+      if (take > 0) {
+        std::memcpy(static_cast<uint8_t *>(iov[idx].iov_base) + iov_off,
+                    src + pos, take);
+        iov_off += take;
+        pos += take;
+        written += take;
+      }
+      if (iov_off == iov[idx].iov_len) {
+        idx++;
+        iov_off = 0;
+      }
+    }
+  };
+  push(reinterpret_cast<const uint8_t *>(&hdr), sizeof(hdr));
+  if (payload && payload_len > 0) {
+    push(static_cast<const uint8_t *>(payload), payload_len);
+  }
+  return written;
+}
 
 // Linux FUSE ABI wire headers (matching <linux/fuse.h> verbatim).
 constexpr uint32_t kFuseOpLookup = 1;
@@ -218,7 +295,7 @@ struct __attribute__((packed)) VhostUserConfigPayload {
   uint32_t offset = 0;
   uint32_t size = 0;
   uint32_t flags = 0;
-  uint8_t region[40] = {};
+  uint8_t region[44] = {};
 };
 
 // OASIS Virtio Split Virtqueue descriptors (guest shared memory layout).
@@ -755,11 +832,15 @@ class VhostUserFsTransport {
   };
 
   VhostUserFsTransport(std::string fs_tag, uint32_t num_queues = 2,
-                       FuseOpcodeHandler handler = nullptr)
+                       FuseOpcodeHandler handler = nullptr,
+                       bool enable_notification_queue = false)
       : num_queues_(std::max<uint32_t>(1, num_queues)),
+        advertise_notify_q_(enable_notification_queue),
         dispatcher_(std::move(fs_tag), num_queues_, std::move(handler)) {
-    vrings_.reserve(num_queues_ + 1);
-    for (uint32_t i = 0; i < num_queues_ + 1; ++i) {
+    const uint32_t total_vqs =
+        num_queues_ + (enable_notification_queue ? 2u : 1u);
+    vrings_.reserve(total_vqs);
+    for (uint32_t i = 0; i < total_vqs; ++i) {
       vrings_.push_back(std::make_unique<VringState>());
     }
   }
@@ -878,6 +959,7 @@ class VhostUserFsTransport {
           close_unused_fds();
           uint64_t feats = kVirtioFVersion1 | kVhostUserFProtocolFeatures |
                            kVirtioRingFIndirectDesc | kVirtioRingFEventIdx;
+          if (advertise_notify_q_) feats |= kVirtioFsFNotification;
           ok = send_reply(sock_fd, hdr.request, &feats, sizeof(feats));
           break;
         }
@@ -1121,17 +1203,34 @@ class VhostUserFsTransport {
           VhostUserConfigPayload cp{};
           std::memcpy(&cp, payload.data(),
                       std::min(payload.size(), sizeof(cp)));
-          const auto &cfg = dispatcher_.config();
-          const size_t cfg_off =
-              std::min<size_t>(cp.offset, sizeof(VirtioFsConfig));
-          const size_t copy_len =
-              std::min<size_t>(cp.size, sizeof(VirtioFsConfig) - cfg_off);
-          if (copy_len > 0) {
-            std::memcpy(cp.region,
-                        reinterpret_cast<const uint8_t *>(&cfg) + cfg_off,
-                        copy_len);
+          if (advertise_notify_q_) {
+            VirtioFsNotifyConfig ncfg{};
+            std::memcpy(ncfg.tag, dispatcher_.config().tag, sizeof(ncfg.tag));
+            ncfg.num_request_queues = dispatcher_.config().num_request_queues;
+            ncfg.notify_buf_size = 4096;
+            const size_t cfg_off =
+                std::min<size_t>(cp.offset, sizeof(VirtioFsNotifyConfig));
+            const size_t copy_len = std::min<size_t>(
+                cp.size, sizeof(VirtioFsNotifyConfig) - cfg_off);
+            if (copy_len > 0) {
+              std::memcpy(cp.region,
+                          reinterpret_cast<const uint8_t *>(&ncfg) + cfg_off,
+                          copy_len);
+            }
+            ok = send_reply(sock_fd, hdr.request, &cp, 12 + copy_len);
+          } else {
+            const auto &cfg = dispatcher_.config();
+            const size_t cfg_off =
+                std::min<size_t>(cp.offset, sizeof(VirtioFsConfig));
+            const size_t copy_len =
+                std::min<size_t>(cp.size, sizeof(VirtioFsConfig) - cfg_off);
+            if (copy_len > 0) {
+              std::memcpy(cp.region,
+                          reinterpret_cast<const uint8_t *>(&cfg) + cfg_off,
+                          copy_len);
+            }
+            ok = send_reply(sock_fd, hdr.request, &cp, 12 + copy_len);
           }
-          ok = send_reply(sock_fd, hdr.request, &cp, 12 + copy_len);
           break;
         }
         case kVhostUserSetStatus: {
@@ -1241,6 +1340,37 @@ class VhostUserFsTransport {
   bool event_idx_enabled() const {
     std::shared_lock<std::shared_mutex> lk(mu_);
     return (negotiated_features_ & kVirtioRingFEventIdx) != 0;
+  }
+  bool notification_queue_enabled() const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return advertise_notify_q_ &&
+           ((negotiated_features_ & kVirtioFsFNotification) != 0);
+  }
+
+  // Actively invalidates guest kernel page cache / attrs for `nodeid` via
+  // Virtio-FS Notification Queue (VQ 1) when VIRTIO_FS_F_NOTIFICATION is active.
+  bool notify_inval_inode(uint64_t nodeid, int64_t off, int64_t len) {
+    FuseNotifyInvalInodeOut out{nodeid, off, len};
+    return send_notification_payload(kFuseNotifyInvalInode, &out, sizeof(out));
+  }
+
+  // Actively invalidates guest kernel dentry `(parent, name)` via Notification
+  // Queue (VQ 1).
+  bool notify_inval_entry(uint64_t parent, std::string_view name) {
+    if (name.empty() || name.size() > 4000) return false;
+    std::vector<uint8_t> buf(sizeof(FuseNotifyInvalEntryOut) + name.size() + 1,
+                             0);
+    FuseNotifyInvalEntryOut out{};
+    out.parent = parent;
+    out.namelen = static_cast<uint32_t>(name.size());
+    std::memcpy(buf.data(), &out, sizeof(out));
+    std::memcpy(buf.data() + sizeof(out), name.data(), name.size());
+    return send_notification_payload(kFuseNotifyInvalEntry, buf.data(),
+                                     buf.size());
+  }
+
+  uint64_t notifications_sent() const {
+    return notifications_sent_.load(std::memory_order_relaxed);
   }
   uint64_t control_msgs() const {
     return control_msgs_.load(std::memory_order_relaxed);
@@ -1428,9 +1558,85 @@ class VhostUserFsTransport {
     }
   }
 
+  bool send_notification_payload(int32_t notify_code, const void *payload,
+                                 size_t payload_len) {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    if (!advertise_notify_q_ ||
+        (negotiated_features_ & kVirtioFsFNotification) == 0) {
+      return false;
+    }
+    constexpr uint32_t kNotifyQ = 1;
+    if (vrings_.size() <= kNotifyQ) return false;
+    auto &vr = *vrings_[kNotifyQ];
+    if (!vr.enabled || vr.num == 0) return false;
+
+    const bool ev_idx = (negotiated_features_ & kVirtioRingFEventIdx) != 0;
+    const size_t extra = ev_idx ? sizeof(uint16_t) : 0;
+    const uint32_t num = vr.num;
+
+    auto *descs = reinterpret_cast<VirtqDesc *>(
+        translate_uva_locked(vr.desc_user_addr, num * sizeof(VirtqDesc)));
+    auto *avail_hdr = reinterpret_cast<VirtqAvailHeader *>(translate_uva_locked(
+        vr.avail_user_addr,
+        sizeof(VirtqAvailHeader) + num * sizeof(uint16_t) + extra));
+    auto *used_hdr = reinterpret_cast<VirtqUsedHeader *>(translate_uva_locked(
+        vr.used_user_addr,
+        sizeof(VirtqUsedHeader) + num * sizeof(VirtqUsedElem) + extra));
+    if (!descs || !avail_hdr || !used_hdr) return false;
+
+    auto *avail_ring = reinterpret_cast<uint16_t *>(
+        reinterpret_cast<uint8_t *>(avail_hdr) + sizeof(VirtqAvailHeader));
+    auto *used_ring = reinterpret_cast<VirtqUsedElem *>(
+        reinterpret_cast<uint8_t *>(used_hdr) + sizeof(VirtqUsedHeader));
+    const uint16_t *used_event_ptr = ev_idx ? (avail_ring + num) : nullptr;
+    uint16_t *avail_event_ptr =
+        ev_idx ? reinterpret_cast<uint16_t *>(used_ring + num) : nullptr;
+
+    std::lock_guard<std::mutex> alk(vr.avail_mu);
+    uint16_t cur_avail = __atomic_load_n(&avail_hdr->idx, __ATOMIC_ACQUIRE);
+    if (vr.last_avail_idx == cur_avail) return false;
+
+    uint16_t head = avail_ring[vr.last_avail_idx % num];
+    vr.last_avail_idx++;
+    if (avail_event_ptr) {
+      __atomic_store_n(avail_event_ptr, vr.last_avail_idx, __ATOMIC_RELEASE);
+    }
+
+    std::vector<struct iovec> in_iovs;
+    std::vector<struct iovec> out_iovs;
+    if (!resolve_chain_locked(descs, num, head, &in_iovs, &out_iovs) ||
+        out_iovs.empty()) {
+      return false;
+    }
+    size_t written = write_notify_message_to_iovs(
+        out_iovs.data(), static_cast<int>(out_iovs.size()), notify_code,
+        payload, payload_len);
+    if (written == 0) return false;
+
+    {
+      std::lock_guard<std::mutex> ulk(vr.used_mu);
+      uint16_t old_u = __atomic_load_n(&used_hdr->idx, __ATOMIC_RELAXED);
+      VirtqUsedElem &ue = used_ring[old_u % num];
+      ue.id = head;
+      ue.len = static_cast<uint32_t>(written);
+      uint16_t new_u = static_cast<uint16_t>(old_u + 1);
+      __atomic_store_n(&used_hdr->idx, new_u, __ATOMIC_RELEASE);
+      maybe_signal_call_locked(vr, avail_hdr, used_event_ptr, old_u, new_u,
+                               ev_idx);
+    }
+    notifications_sent_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+
   size_t process_vring_impl(uint32_t qidx, const AsyncSubmitFn *async_submit) {
     std::shared_lock<std::shared_mutex> lk(mu_);
     if (qidx >= vrings_.size()) return 0;
+    // Notification queue (VQ 1) holds guest-posted empty buffers consumed only
+    // by send_notification_payload(); never dispatch them as FUSE requests.
+    if (qidx == 1 && advertise_notify_q_ &&
+        (negotiated_features_ & kVirtioFsFNotification) != 0) {
+      return 0;
+    }
     auto &vr = *vrings_[qidx];
     if (!vr.enabled || vr.num == 0) return 0;
 
@@ -1616,6 +1822,7 @@ class VhostUserFsTransport {
 
   mutable std::shared_mutex mu_;
   uint32_t num_queues_ = 2;
+  bool advertise_notify_q_ = false;
   VirtioFsDispatcher dispatcher_;
   std::vector<MappedMemoryRegion> mem_regions_;
   std::vector<std::unique_ptr<VringState>> vrings_;
@@ -1629,6 +1836,7 @@ class VhostUserFsTransport {
   std::atomic<uint64_t> indirect_descs_{0};
   std::atomic<uint64_t> call_signals_{0};
   std::atomic<uint64_t> call_suppressed_{0};
+  std::atomic<uint64_t> notifications_sent_{0};
 };
 
 }  // namespace virtiofs

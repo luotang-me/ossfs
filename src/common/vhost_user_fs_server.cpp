@@ -40,7 +40,8 @@ int VhostUserFsServer::start(const std::string &socket_path,
                              uint32_t num_request_queues,
                              FuseOpcodeHandler handler, std::string *err_out,
                              AsyncSubmitFn async_submit,
-                             FuseIovHandler iov_handler) {
+                             FuseIovHandler iov_handler,
+                             bool enable_notification_queue) {
   stop();
   if (socket_path.empty() || fs_tag.empty()) {
     if (err_out) *err_out = "invalid vhost-user socket path or fs tag";
@@ -56,7 +57,7 @@ int VhostUserFsServer::start(const std::string &socket_path,
   fs_tag_ = fs_tag;
   async_submit_ = std::move(async_submit);
   uint32_t req_qs = std::clamp<uint32_t>(num_request_queues, 1, 16);
-  vq_num_ = 1 + req_qs;  // VQ 0 = hiprio, VQ 1..N = request queues
+  vq_num_ = (enable_notification_queue ? 2u : 1u) + req_qs;
 
   listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (listen_fd_ < 0) {
@@ -94,8 +95,8 @@ int VhostUserFsServer::start(const std::string &socket_path,
     return err;
   }
 
-  transport_ =
-      std::make_unique<VhostUserFsTransport>(fs_tag_, req_qs, std::move(handler));
+  transport_ = std::make_unique<VhostUserFsTransport>(
+      fs_tag_, req_qs, std::move(handler), enable_notification_queue);
   if (iov_handler) {
     transport_->dispatcher().set_iov_handler(std::move(iov_handler));
   }
@@ -335,6 +336,20 @@ void VhostUserFsServer::vq_event_loop(uint32_t qidx) {
   ::close(epfd);
 }
 
+bool VhostUserFsServer::notify_inval_inode(uint64_t nodeid, int64_t off,
+                                           int64_t len) {
+  return transport_ ? transport_->notify_inval_inode(nodeid, off, len) : false;
+}
+
+bool VhostUserFsServer::notify_inval_entry(uint64_t parent,
+                                           std::string_view name) {
+  return transport_ ? transport_->notify_inval_entry(parent, name) : false;
+}
+
+bool VhostUserFsServer::notification_queue_enabled() const {
+  return transport_ ? transport_->notification_queue_enabled() : false;
+}
+
 VhostUserFsServer::Stats VhostUserFsServer::stats() const {
   Stats s;
   if (transport_) {
@@ -348,6 +363,7 @@ VhostUserFsServer::Stats VhostUserFsServer::stats() const {
     s.call_signals = transport_->call_signals();
     s.call_suppressed = transport_->call_suppressed();
     s.indirect_descs = transport_->indirect_descs();
+    s.notifications_sent = transport_->notifications_sent();
     s.active_queues = transport_->active_vring_count();
   }
   s.client_sessions = client_sessions_.load(std::memory_order_relaxed);

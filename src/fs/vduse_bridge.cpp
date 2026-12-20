@@ -17,6 +17,7 @@
 #include "fs/vduse_bridge.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/fuse.h>
 #include <photon/io/fd-events.h>
 #include <photon/photon.h>
@@ -29,7 +30,10 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -229,6 +233,322 @@ OssFsVirtioBridge::OssFsVirtioBridge(IFileSystemFuseLL *fs) : fs_(fs) {}
 
 OssFsVirtioBridge::~OssFsVirtioBridge() { stop(); }
 
+uint64_t OssFsVirtioBridge::track_file_open(uint64_t nodeid, int flags,
+                                            void *live_ptr) {
+  uint64_t ext_fh = reinterpret_cast<uint64_t>(live_ptr);
+  std::unique_lock<std::shared_mutex> lk(handles_mu_);
+  if (remapping_active_.load(std::memory_order_acquire) &&
+      (ext_fh == 0 || live_files_.count(ext_fh) > 0)) {
+    do {
+      ext_fh = next_synth_fh_.fetch_add(1, std::memory_order_relaxed);
+    } while (ext_fh == 0 || live_files_.count(ext_fh) > 0);
+  }
+  live_files_[ext_fh] = TrackedFileHandle{nodeid, flags, live_ptr, false};
+  return ext_fh;
+}
+
+bool OssFsVirtioBridge::resolve_file_fh(uint64_t ext_fh, void **out_ptr,
+                                        bool *is_dead) const {
+  if (!remapping_active_.load(std::memory_order_acquire)) {
+    *out_ptr = reinterpret_cast<void *>(ext_fh);
+    *is_dead = false;
+    return true;
+  }
+  if (ext_fh == 0) {
+    *out_ptr = nullptr;
+    *is_dead = false;
+    return true;
+  }
+  std::shared_lock<std::shared_mutex> lk(handles_mu_);
+  auto it = live_files_.find(ext_fh);
+  if (it == live_files_.end() || it->second.dead) {
+    *out_ptr = nullptr;
+    *is_dead = true;
+    return false;
+  }
+  *out_ptr = it->second.live_ptr;
+  *is_dead = false;
+  return true;
+}
+
+bool OssFsVirtioBridge::take_file_release(uint64_t ext_fh, void **out_ptr,
+                                          bool *is_dead) {
+  std::unique_lock<std::shared_mutex> lk(handles_mu_);
+  auto it = live_files_.find(ext_fh);
+  if (it != live_files_.end()) {
+    const bool dead = it->second.dead;
+    void *ptr = it->second.live_ptr;
+    live_files_.erase(it);
+    *out_ptr = dead ? nullptr : ptr;
+    *is_dead = dead;
+    return !dead;
+  }
+  if (remapping_active_.load(std::memory_order_acquire) && ext_fh != 0) {
+    *out_ptr = nullptr;
+    *is_dead = true;
+    return false;
+  }
+  *out_ptr = reinterpret_cast<void *>(ext_fh);
+  *is_dead = false;
+  return true;
+}
+
+uint64_t OssFsVirtioBridge::track_dir_open(uint64_t nodeid, void *live_ptr) {
+  uint64_t ext_fh = reinterpret_cast<uint64_t>(live_ptr);
+  std::unique_lock<std::shared_mutex> lk(handles_mu_);
+  if (remapping_active_.load(std::memory_order_acquire) &&
+      (ext_fh == 0 || live_dirs_.count(ext_fh) > 0)) {
+    do {
+      ext_fh = next_synth_fh_.fetch_add(1, std::memory_order_relaxed);
+    } while (ext_fh == 0 || live_dirs_.count(ext_fh) > 0);
+  }
+  live_dirs_[ext_fh] = TrackedDirHandle{nodeid, live_ptr, false};
+  return ext_fh;
+}
+
+bool OssFsVirtioBridge::resolve_dir_fh(uint64_t ext_fh, void **out_ptr,
+                                       bool *is_dead) const {
+  if (!remapping_active_.load(std::memory_order_acquire)) {
+    *out_ptr = reinterpret_cast<void *>(ext_fh);
+    *is_dead = false;
+    return true;
+  }
+  if (ext_fh == 0) {
+    *out_ptr = nullptr;
+    *is_dead = false;
+    return true;
+  }
+  std::shared_lock<std::shared_mutex> lk(handles_mu_);
+  auto it = live_dirs_.find(ext_fh);
+  if (it == live_dirs_.end() || it->second.dead) {
+    *out_ptr = nullptr;
+    *is_dead = true;
+    return false;
+  }
+  *out_ptr = it->second.live_ptr;
+  *is_dead = false;
+  return true;
+}
+
+bool OssFsVirtioBridge::take_dir_release(uint64_t ext_fh, void **out_ptr,
+                                         bool *is_dead) {
+  std::unique_lock<std::shared_mutex> lk(handles_mu_);
+  auto it = live_dirs_.find(ext_fh);
+  if (it != live_dirs_.end()) {
+    const bool dead = it->second.dead;
+    void *ptr = it->second.live_ptr;
+    live_dirs_.erase(it);
+    *out_ptr = dead ? nullptr : ptr;
+    *is_dead = dead;
+    return !dead;
+  }
+  if (remapping_active_.load(std::memory_order_acquire) && ext_fh != 0) {
+    *out_ptr = nullptr;
+    *is_dead = true;
+    return false;
+  }
+  *out_ptr = reinterpret_cast<void *>(ext_fh);
+  *is_dead = false;
+  return true;
+}
+
+size_t OssFsVirtioBridge::tracked_file_handle_count() const {
+  std::shared_lock<std::shared_mutex> lk(handles_mu_);
+  return live_files_.size();
+}
+
+size_t OssFsVirtioBridge::tracked_dir_handle_count() const {
+  std::shared_lock<std::shared_mutex> lk(handles_mu_);
+  return live_dirs_.size();
+}
+
+bool OssFsVirtioBridge::save_handles_state(const std::string &path) const {
+  if (path.empty()) return false;
+  std::ostringstream oss;
+  oss << "VDFH1\n";
+  {
+    std::shared_lock<std::shared_mutex> lk(handles_mu_);
+    for (const auto &kv : live_files_) {
+      oss << "F " << kv.first << ' ' << kv.second.nodeid << ' '
+          << kv.second.flags << ' ' << (kv.second.dead ? 1 : 0) << '\n';
+    }
+    for (const auto &kv : live_dirs_) {
+      oss << "D " << kv.first << ' ' << kv.second.nodeid << ' '
+          << (kv.second.dead ? 1 : 0) << '\n';
+    }
+  }
+  const std::string data = oss.str();
+  const std::string tmp = path + ".tmp." + std::to_string(::getpid());
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+  (void)::fchmod(fd, 0600);
+  size_t off = 0;
+  while (off < data.size()) {
+    ssize_t wn = ::write(fd, data.data() + off, data.size() - off);
+    if (wn < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      ::unlink(tmp.c_str());
+      return false;
+    }
+    off += static_cast<size_t>(wn);
+  }
+  if (::fsync(fd) != 0) {
+    ::close(fd);
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  ::close(fd);
+  if (::rename(tmp.c_str(), path.c_str()) != 0) {
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  return true;
+}
+
+size_t OssFsVirtioBridge::restore_handles_state(const std::string &path,
+                                                size_t *tombstoned_out,
+                                                bool enable_strict_guard) {
+  if (tombstoned_out) *tombstoned_out = 0;
+  if (enable_strict_guard) {
+    remapping_active_.store(true, std::memory_order_release);
+  }
+  if (!fs_ || path.empty()) return 0;
+
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) return 0;
+  std::string hdr;
+  if (!std::getline(ifs, hdr) || hdr != "VDFH1") return 0;
+
+  struct RawFileRec {
+    uint64_t ext_fh = 0;
+    uint64_t nodeid = 0;
+    int flags = 0;
+    bool dead = false;
+  };
+  struct RawDirRec {
+    uint64_t ext_fh = 0;
+    uint64_t nodeid = 0;
+    bool dead = false;
+  };
+  std::vector<RawFileRec> file_recs;
+  std::vector<RawDirRec> dir_recs;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (line.empty()) continue;
+    std::istringstream iss(line);
+    char kind = 0;
+    iss >> kind;
+    if (kind == 'F') {
+      RawFileRec r;
+      int dead_i = 0;
+      if (iss >> r.ext_fh >> r.nodeid >> r.flags >> dead_i) {
+        r.dead = (dead_i != 0);
+        file_recs.push_back(r);
+      }
+    } else if (kind == 'D') {
+      RawDirRec r;
+      int dead_i = 0;
+      if (iss >> r.ext_fh >> r.nodeid >> dead_i) {
+        r.dead = (dead_i != 0);
+        dir_recs.push_back(r);
+      }
+    }
+  }
+  if (file_recs.empty() && dir_recs.empty()) return 0;
+
+  std::unordered_map<uint64_t, TrackedFileHandle> restored_files;
+  std::unordered_map<uint64_t, TrackedDirHandle> restored_dirs;
+  size_t reopened = 0;
+  size_t tombstoned = 0;
+
+  auto do_reopen = [&]() {
+    for (const auto &rec : file_recs) {
+      int clean_flags = rec.flags & ~(O_CREAT | O_EXCL | O_TRUNC);
+      if (rec.dead) {
+        restored_files[rec.ext_fh] =
+            TrackedFileHandle{rec.nodeid, clean_flags, nullptr, true};
+        ++tombstoned;
+        continue;
+      }
+      void *new_fh = nullptr;
+      bool keep_cache = false;
+      int orr = fs_->open(rec.nodeid, clean_flags, &new_fh, &keep_cache);
+      if (orr == 0 && new_fh != nullptr) {
+        restored_files[rec.ext_fh] =
+            TrackedFileHandle{rec.nodeid, clean_flags, new_fh, false};
+        ++reopened;
+      } else {
+        restored_files[rec.ext_fh] =
+            TrackedFileHandle{rec.nodeid, clean_flags, nullptr, true};
+        ++tombstoned;
+        LOG_WARN(
+            "VirtioBridge reconnect failed to reopen file handle old_fh=` nodeid=` err=`; installed dead tombstone",
+            rec.ext_fh, rec.nodeid, orr);
+      }
+    }
+    for (const auto &rec : dir_recs) {
+      if (rec.dead) {
+        restored_dirs[rec.ext_fh] = TrackedDirHandle{rec.nodeid, nullptr, true};
+        ++tombstoned;
+        continue;
+      }
+      struct fuse_file_info dfi {};
+      int drr = fs_->opendir(rec.nodeid, &dfi);
+      if (drr == 0 && dfi.fh != 0) {
+        restored_dirs[rec.ext_fh] = TrackedDirHandle{
+            rec.nodeid, reinterpret_cast<void *>(dfi.fh), false};
+        ++reopened;
+      } else {
+        restored_dirs[rec.ext_fh] = TrackedDirHandle{rec.nodeid, nullptr, true};
+        ++tombstoned;
+        LOG_WARN(
+            "VirtioBridge reconnect failed to reopen dir handle old_fh=` nodeid=` err=`; installed dead tombstone",
+            rec.ext_fh, rec.nodeid, drr);
+      }
+    }
+  };
+
+  if (photon::CURRENT != nullptr) {
+    do_reopen();
+  } else if (running_.load(std::memory_order_acquire) && !workers_.empty()) {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    submit_async([&]() {
+      do_reopen();
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        done = true;
+      }
+      cv.notify_one();
+    });
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&]() { return done; });
+  } else {
+    std::thread reopen_th([&]() {
+      photon::block_all_signal();
+      photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE);
+      DEFER(photon::fini());
+      do_reopen();
+    });
+    reopen_th.join();
+  }
+
+  {
+    std::unique_lock<std::shared_mutex> lk(handles_mu_);
+    for (auto &kv : restored_files) {
+      live_files_[kv.first] = kv.second;
+    }
+    for (auto &kv : restored_dirs) {
+      live_dirs_[kv.first] = kv.second;
+    }
+    remapping_active_.store(true, std::memory_order_release);
+  }
+  if (tombstoned_out) *tombstoned_out = tombstoned;
+  return reopened;
+}
+
 void OssFsVirtioBridge::start(uint32_t num_workers) {
   if (running_.exchange(true, std::memory_order_acq_rel)) return;
   uint32_t n = std::clamp<uint32_t>(num_workers, 1, 16);
@@ -353,6 +673,9 @@ int OssFsVirtioBridge::execute_iov_on_photon(
     if (in_payload_len < sizeof(struct fuse_read_in)) return -EINVAL;
     struct fuse_read_in ri {};
     read_bytes_from_iovs(in_payload_iov, in_payload_cnt, 0, &ri, sizeof(ri));
+    void *live_fh = nullptr;
+    bool is_dead = false;
+    if (!resolve_file_fh(ri.fh, &live_fh, &is_dead) || is_dead) return -ESTALE;
     size_t want = std::min<size_t>(ri.size, out_payload_cap);
     if (want == 0 || out_payload_cnt <= 0) {
       *out_len = 0;
@@ -360,7 +683,7 @@ int OssFsVirtioBridge::execute_iov_on_photon(
     }
     if (out_payload_cnt == 1) {
       ssize_t n = fs_->read_into(
-          in_hdr.nodeid, reinterpret_cast<void *>(ri.fh),
+          in_hdr.nodeid, live_fh,
           static_cast<char *>(out_payload_iov[0].iov_base), want,
           static_cast<off_t>(ri.offset));
       if (n != -ENOSYS) {
@@ -374,8 +697,8 @@ int OssFsVirtioBridge::execute_iov_on_photon(
     size_t dst_off = 0;
     size_t total_copied = 0;
     ssize_t n = fs_->read(
-        in_hdr.nodeid, reinterpret_cast<void *>(ri.fh), want,
-        static_cast<off_t>(ri.offset), [&](void *src_buf, size_t chunk_len) {
+        in_hdr.nodeid, live_fh, want, static_cast<off_t>(ri.offset),
+        [&](void *src_buf, size_t chunk_len) {
           if (!src_buf || chunk_len == 0 || total_copied >= want) return;
           size_t take = std::min(chunk_len, want - total_copied);
           total_copied += write_bytes_to_iovs(out_payload_iov, out_payload_cnt,
@@ -393,6 +716,9 @@ int OssFsVirtioBridge::execute_iov_on_photon(
     if (out_payload_cap < sizeof(struct fuse_write_out)) return -ERANGE;
     struct fuse_write_in wi {};
     read_bytes_from_iovs(in_payload_iov, in_payload_cnt, 0, &wi, sizeof(wi));
+    void *live_fh = nullptr;
+    bool is_dead = false;
+    if (!resolve_file_fh(wi.fh, &live_fh, &is_dead) || is_dead) return -ESTALE;
     size_t avail = in_payload_len - sizeof(wi);
     size_t to_write = std::min<size_t>(wi.size, avail);
 
@@ -417,7 +743,7 @@ int OssFsVirtioBridge::execute_iov_on_photon(
     if (data_segs.empty()) {
       n = 0;
     } else if (data_segs.size() == 1) {
-      n = fs_->write(in_hdr.nodeid, reinterpret_cast<void *>(wi.fh),
+      n = fs_->write(in_hdr.nodeid, live_fh,
                      static_cast<const char *>(data_segs[0].iov_base),
                      data_segs[0].iov_len, static_cast<off_t>(wi.offset));
     } else {
@@ -436,7 +762,7 @@ int OssFsVirtioBridge::execute_iov_on_photon(
         bufv->buf[i].fd = -1;
         bufv->buf[i].pos = 0;
       }
-      n = fs_->write_buf(in_hdr.nodeid, reinterpret_cast<void *>(wi.fh), bufv,
+      n = fs_->write_buf(in_hdr.nodeid, live_fh, bufv,
                          static_cast<off_t>(wi.offset));
       if (n == -ENOSYS) {
         // Fallback to flat contiguous write handler for minimal test mocks.
@@ -572,7 +898,12 @@ int OssFsVirtioBridge::execute_on_photon(
       struct fuse_file_info ffi {};
       struct fuse_file_info *fip = nullptr;
       if (si.valid & FATTR_FH) {
-        ffi.fh = si.fh;
+        void *live_fh = nullptr;
+        bool is_dead = false;
+        if (!resolve_file_fh(si.fh, &live_fh, &is_dead) || is_dead) {
+          return -ESTALE;
+        }
+        ffi.fh = reinterpret_cast<uint64_t>(live_fh);
         fip = &ffi;
       }
       int r = fs_->setattr(in_hdr.nodeid, &st, to_set, fip, in_hdr.uid,
@@ -659,6 +990,7 @@ int OssFsVirtioBridge::execute_on_photon(
     }
     case FUSE_OPEN: {
       if (in_len < sizeof(struct fuse_open_in)) return -EINVAL;
+      if (out_cap < sizeof(struct fuse_open_out)) return -ERANGE;
       struct fuse_open_in oi {};
       std::memcpy(&oi, in_payload, sizeof(oi));
       void *fh = nullptr;
@@ -666,9 +998,8 @@ int OssFsVirtioBridge::execute_on_photon(
       int r = fs_->open(in_hdr.nodeid, static_cast<int>(oi.flags), &fh,
                         &keep_cache);
       if (r < 0) return r;
-      if (out_cap < sizeof(struct fuse_open_out)) return -ERANGE;
       struct fuse_open_out oo {};
-      oo.fh = reinterpret_cast<uint64_t>(fh);
+      oo.fh = track_file_open(in_hdr.nodeid, static_cast<int>(oi.flags), fh);
       oo.open_flags = keep_cache ? FOPEN_KEEP_CACHE : 0;
       std::memcpy(out_payload, &oo, sizeof(oo));
       *out_len = sizeof(oo);
@@ -676,6 +1007,10 @@ int OssFsVirtioBridge::execute_on_photon(
     }
     case FUSE_CREATE: {
       if (in_len <= sizeof(struct fuse_create_in)) return -EINVAL;
+      if (out_cap <
+          sizeof(struct fuse_entry_out) + sizeof(struct fuse_open_out)) {
+        return -ERANGE;
+      }
       struct fuse_create_in ci {};
       std::memcpy(&ci, in_payload, sizeof(ci));
       std::string_view name = extract_cstr(
@@ -688,14 +1023,10 @@ int OssFsVirtioBridge::execute_on_photon(
                          ci.mode, in_hdr.uid, in_hdr.gid, ci.umask, &nodeid,
                          &st, &fh);
       if (r < 0) return r;
-      if (out_cap <
-          sizeof(struct fuse_entry_out) + sizeof(struct fuse_open_out)) {
-        return -ERANGE;
-      }
       struct fuse_entry_out eo {};
       fill_fuse_entry_out(nodeid, st, &eo);
       struct fuse_open_out oo {};
-      oo.fh = reinterpret_cast<uint64_t>(fh);
+      oo.fh = track_file_open(nodeid, static_cast<int>(ci.flags), fh);
       std::memcpy(out_payload, &eo, sizeof(eo));
       std::memcpy(static_cast<uint8_t *>(out_payload) + sizeof(eo), &oo,
                   sizeof(oo));
@@ -706,9 +1037,13 @@ int OssFsVirtioBridge::execute_on_photon(
       if (in_len < sizeof(struct fuse_read_in)) return -EINVAL;
       struct fuse_read_in ri {};
       std::memcpy(&ri, in_payload, sizeof(ri));
+      void *live_fh = nullptr;
+      bool is_dead = false;
+      if (!resolve_file_fh(ri.fh, &live_fh, &is_dead) || is_dead) {
+        return -ESTALE;
+      }
       size_t want = std::min<size_t>(ri.size, out_cap);
-      ssize_t n = fs_->read_into(in_hdr.nodeid,
-                                 reinterpret_cast<void *>(ri.fh),
+      ssize_t n = fs_->read_into(in_hdr.nodeid, live_fh,
                                  static_cast<char *>(out_payload), want,
                                  static_cast<off_t>(ri.offset));
       if (n < 0) return static_cast<int>(n);
@@ -719,12 +1054,17 @@ int OssFsVirtioBridge::execute_on_photon(
       if (in_len < sizeof(struct fuse_write_in)) return -EINVAL;
       struct fuse_write_in wi {};
       std::memcpy(&wi, in_payload, sizeof(wi));
+      void *live_fh = nullptr;
+      bool is_dead = false;
+      if (!resolve_file_fh(wi.fh, &live_fh, &is_dead) || is_dead) {
+        return -ESTALE;
+      }
       const char *data =
           reinterpret_cast<const char *>(in_payload) + sizeof(wi);
       size_t avail = in_len - sizeof(wi);
       size_t to_write = std::min<size_t>(wi.size, avail);
-      ssize_t n = fs_->write(in_hdr.nodeid, reinterpret_cast<void *>(wi.fh),
-                             data, to_write, static_cast<off_t>(wi.offset));
+      ssize_t n = fs_->write(in_hdr.nodeid, live_fh, data, to_write,
+                             static_cast<off_t>(wi.offset));
       if (n < 0) return static_cast<int>(n);
       if (out_cap < sizeof(struct fuse_write_out)) return -ERANGE;
       struct fuse_write_out wo {};
@@ -737,28 +1077,42 @@ int OssFsVirtioBridge::execute_on_photon(
       if (in_len < sizeof(struct fuse_flush_in)) return -EINVAL;
       struct fuse_flush_in fi {};
       std::memcpy(&fi, in_payload, sizeof(fi));
-      return fs_->flush(in_hdr.nodeid, reinterpret_cast<void *>(fi.fh));
+      void *live_fh = nullptr;
+      bool is_dead = false;
+      if (!resolve_file_fh(fi.fh, &live_fh, &is_dead) || is_dead) {
+        return 0;
+      }
+      return fs_->flush(in_hdr.nodeid, live_fh);
     }
     case FUSE_FSYNC: {
       if (in_len < sizeof(struct fuse_fsync_in)) return -EINVAL;
       struct fuse_fsync_in fi {};
       std::memcpy(&fi, in_payload, sizeof(fi));
-      return fs_->fsync(in_hdr.nodeid, reinterpret_cast<void *>(fi.fh),
-                        (fi.fsync_flags & 1) != 0);
+      void *live_fh = nullptr;
+      bool is_dead = false;
+      if (!resolve_file_fh(fi.fh, &live_fh, &is_dead) || is_dead) {
+        return -ESTALE;
+      }
+      return fs_->fsync(in_hdr.nodeid, live_fh, (fi.fsync_flags & 1) != 0);
     }
     case FUSE_RELEASE: {
       if (in_len < sizeof(struct fuse_release_in)) return -EINVAL;
       struct fuse_release_in ri {};
       std::memcpy(&ri, in_payload, sizeof(ri));
-      return fs_->release(in_hdr.nodeid, reinterpret_cast<void *>(ri.fh));
+      void *live_fh = nullptr;
+      bool is_dead = false;
+      if (!take_file_release(ri.fh, &live_fh, &is_dead) || is_dead) {
+        return 0;
+      }
+      return fs_->release(in_hdr.nodeid, live_fh);
     }
     case FUSE_OPENDIR: {
+      if (out_cap < sizeof(struct fuse_open_out)) return -ERANGE;
       struct fuse_file_info ffi {};
       int r = fs_->opendir(in_hdr.nodeid, &ffi);
       if (r < 0) return r;
-      if (out_cap < sizeof(struct fuse_open_out)) return -ERANGE;
       struct fuse_open_out oo {};
-      oo.fh = ffi.fh;
+      oo.fh = track_dir_open(in_hdr.nodeid, reinterpret_cast<void *>(ffi.fh));
       std::memcpy(out_payload, &oo, sizeof(oo));
       *out_len = sizeof(oo);
       return 0;
@@ -768,14 +1122,18 @@ int OssFsVirtioBridge::execute_on_photon(
       if (in_len < sizeof(struct fuse_read_in)) return -EINVAL;
       struct fuse_read_in ri {};
       std::memcpy(&ri, in_payload, sizeof(ri));
+      void *live_dh = nullptr;
+      bool is_dead = false;
+      if (!resolve_dir_fh(ri.fh, &live_dh, &is_dead) || is_dead) {
+        return -ESTALE;
+      }
       ReaddirPackCtx pctx;
       pctx.buf = static_cast<uint8_t *>(out_payload);
       pctx.cap = std::min<size_t>(ri.size, out_cap);
       pctx.plus = (in_hdr.opcode == FUSE_READDIRPLUS);
       int r = fs_->readdir(in_hdr.nodeid, static_cast<off_t>(ri.offset),
-                           reinterpret_cast<void *>(ri.fh),
-                           &virtio_readdir_filler, &pctx, &never_interrupted,
-                           pctx.plus, nullptr);
+                           live_dh, &virtio_readdir_filler, &pctx,
+                           &never_interrupted, pctx.plus, nullptr);
       if (r < 0) return r;
       *out_len = pctx.pos;
       return 0;
@@ -784,7 +1142,12 @@ int OssFsVirtioBridge::execute_on_photon(
       if (in_len < sizeof(struct fuse_release_in)) return -EINVAL;
       struct fuse_release_in ri {};
       std::memcpy(&ri, in_payload, sizeof(ri));
-      return fs_->releasedir(in_hdr.nodeid, reinterpret_cast<void *>(ri.fh));
+      void *live_dh = nullptr;
+      bool is_dead = false;
+      if (!take_dir_release(ri.fh, &live_dh, &is_dead) || is_dead) {
+        return 0;
+      }
+      return fs_->releasedir(in_hdr.nodeid, live_dh);
     }
     case FUSE_STATFS: {
       struct statvfs st {};
@@ -922,20 +1285,31 @@ int OssFsVirtioBridge::execute_on_photon(
       struct fuse_fallocate_in fi {};
       std::memcpy(&fi, in_payload, sizeof(fi));
       if (fi.mode != 0) return -EOPNOTSUPP;
+      void *live_fh = nullptr;
+      bool is_dead = false;
+      if (!resolve_file_fh(fi.fh, &live_fh, &is_dead) || is_dead) {
+        return -ESTALE;
+      }
       return fs_->fallocate(in_hdr.nodeid, static_cast<off_t>(fi.offset),
-                            static_cast<off_t>(fi.length),
-                            reinterpret_cast<void *>(fi.fh));
+                            static_cast<off_t>(fi.length), live_fh);
     }
 #ifdef FUSE_COPY_FILE_RANGE
     case FUSE_COPY_FILE_RANGE: {
       if (in_len < sizeof(struct fuse_copy_file_range_in)) return -EINVAL;
       struct fuse_copy_file_range_in ci {};
       std::memcpy(&ci, in_payload, sizeof(ci));
+      void *live_in = nullptr;
+      void *live_out = nullptr;
+      bool dead_in = false;
+      bool dead_out = false;
+      if (!resolve_file_fh(ci.fh_in, &live_in, &dead_in) || dead_in ||
+          !resolve_file_fh(ci.fh_out, &live_out, &dead_out) || dead_out) {
+        return -ESTALE;
+      }
       ssize_t r = fs_->copy_file_range(
-          in_hdr.nodeid, static_cast<off_t>(ci.off_in),
-          reinterpret_cast<void *>(ci.fh_in), ci.nodeid_out,
-          static_cast<off_t>(ci.off_out), reinterpret_cast<void *>(ci.fh_out),
-          static_cast<size_t>(ci.len), static_cast<int>(ci.flags));
+          in_hdr.nodeid, static_cast<off_t>(ci.off_in), live_in, ci.nodeid_out,
+          static_cast<off_t>(ci.off_out), live_out, static_cast<size_t>(ci.len),
+          static_cast<int>(ci.flags));
       if (r < 0) return static_cast<int>(r);
       if (out_cap < sizeof(struct fuse_write_out)) return -ERANGE;
       struct fuse_write_out wo {};
@@ -950,8 +1324,12 @@ int OssFsVirtioBridge::execute_on_photon(
       if (in_len < sizeof(struct fuse_lseek_in)) return -EINVAL;
       struct fuse_lseek_in li {};
       std::memcpy(&li, in_payload, sizeof(li));
-      off_t r = fs_->lseek(in_hdr.nodeid, reinterpret_cast<void *>(li.fh),
-                           static_cast<off_t>(li.offset),
+      void *live_fh = nullptr;
+      bool is_dead = false;
+      if (!resolve_file_fh(li.fh, &live_fh, &is_dead) || is_dead) {
+        return -ESTALE;
+      }
+      off_t r = fs_->lseek(in_hdr.nodeid, live_fh, static_cast<off_t>(li.offset),
                            static_cast<int>(li.whence));
       if (r < 0) return static_cast<int>(r);
       if (out_cap < sizeof(struct fuse_lseek_out)) return -ERANGE;
@@ -969,6 +1347,10 @@ int OssFsVirtioBridge::execute_on_photon(
       return 0;
     case kFuseOpTmpfile: {
       if (in_len < sizeof(struct fuse_create_in)) return -EINVAL;
+      if (out_cap <
+          sizeof(struct fuse_entry_out) + sizeof(struct fuse_open_out)) {
+        return -ERANGE;
+      }
       struct fuse_create_in ci {};
       std::memcpy(&ci, in_payload, sizeof(ci));
       uint64_t nodeid = 0;
@@ -977,14 +1359,10 @@ int OssFsVirtioBridge::execute_on_photon(
       int r = fs_->tmpfile(in_hdr.nodeid, static_cast<int>(ci.flags), ci.mode,
                            in_hdr.uid, in_hdr.gid, ci.umask, &nodeid, &st, &fh);
       if (r < 0) return r;
-      if (out_cap <
-          sizeof(struct fuse_entry_out) + sizeof(struct fuse_open_out)) {
-        return -ERANGE;
-      }
       struct fuse_entry_out eo {};
       fill_fuse_entry_out(nodeid, st, &eo);
       struct fuse_open_out oo {};
-      oo.fh = reinterpret_cast<uint64_t>(fh);
+      oo.fh = track_file_open(nodeid, static_cast<int>(ci.flags), fh);
       std::memcpy(out_payload, &eo, sizeof(eo));
       std::memcpy(static_cast<uint8_t *>(out_payload) + sizeof(eo), &oo,
                   sizeof(oo));

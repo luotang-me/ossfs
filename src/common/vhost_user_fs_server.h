@@ -49,6 +49,7 @@ class VhostUserFsServer : public IFuseTransport {
     uint64_t call_suppressed = 0;
     uint64_t indirect_descs = 0;
     uint64_t scatter_zero_copy_ops = 0;
+    uint64_t notifications_sent = 0;
     uint64_t bytes_in = 0;
     uint64_t bytes_out = 0;
     uint64_t errors = 0;
@@ -66,9 +67,14 @@ class VhostUserFsServer : public IFuseTransport {
             uint32_t num_request_queues, FuseOpcodeHandler handler,
             std::string *err_out = nullptr,
             AsyncSubmitFn async_submit = nullptr,
-            FuseIovHandler iov_handler = nullptr);
+            FuseIovHandler iov_handler = nullptr,
+            bool enable_notification_queue = false);
 
   void stop() override;
+
+  bool notify_inval_inode(uint64_t nodeid, int64_t off, int64_t len);
+  bool notify_inval_entry(uint64_t parent, std::string_view name);
+  bool notification_queue_enabled() const;
 
   FuseTransportKind transport_kind() const override {
     return FuseTransportKind::kVhostUser;

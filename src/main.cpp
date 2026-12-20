@@ -1298,8 +1298,11 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     const bool vduse_preexisting = (::access(vduse_dev_path.c_str(), F_OK) == 0);
     const std::string vduse_slot_path =
         "/tmp/ossfs2_vduse_" + FLAGS_vduse_dev + ".slot";
+    const std::string vduse_handles_path =
+        "/tmp/ossfs2_vduse_" + FLAGS_vduse_dev + ".handles";
     if (!vduse_preexisting) {
       ::unlink(vduse_slot_path.c_str());
+      ::unlink(vduse_handles_path.c_str());
     }
     OssFileSystem::MmapPersistSlotTable vduse_slot_table;
     size_t vduse_recovered_inodes = 0;
@@ -1321,6 +1324,17 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         std::clamp<uint32_t>(FLAGS_vduse_queues * 2, 4, 8);
     bridge.start(bridge_workers);
 
+    size_t vduse_reopened_fhs = 0;
+    size_t vduse_tombstoned_fhs = 0;
+    if (vduse_preexisting) {
+      vduse_reopened_fhs = bridge.restore_handles_state(
+          vduse_handles_path, &vduse_tombstoned_fhs,
+          /*enable_strict_guard=*/true);
+      LOG_INFO(
+          "VDUSE reconnect handle recovery from `: reopened=` tombstoned=` strict_fh_guard=1",
+          vduse_handles_path, vduse_reopened_fhs, vduse_tombstoned_fhs);
+    }
+
     OssFileSystem::virtiofs::VduseVirtioFsServer vduse_srv;
     std::string verr;
     int vr = vduse_srv.start(
@@ -1330,7 +1344,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           bridge.submit_async(std::move(fn));
         },
         /*allow_reconnect=*/true, /*reconnect_state_path=*/"",
-        bridge.make_direct_iov_handler());
+        bridge.make_direct_iov_handler(), FLAGS_vduse_notify_queue);
     if (vr != 0) {
       LOG_ERROR("VduseVirtioFsServer::start failed: ` (`)", verr, vr);
       bridge.stop();
@@ -1341,9 +1355,9 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
 
     if (vduse_srv.reconnected()) {
       LOG_INFO(
-          "VDUSE reconnected to live virtiofs mount (skipping ::mount): "
-          "dev=/dev/vduse/` tag=` mnt=` recovered_inodes=`",
-          FLAGS_vduse_dev, tag, mnt_path, vduse_recovered_inodes);
+          "VDUSE reconnected to live virtiofs mount (skipping ::mount): dev=/dev/vduse/` tag=` mnt=` recovered_inodes=` reopened_fhs=` tombstoned_fhs=`",
+          FLAGS_vduse_dev, tag, mnt_path, vduse_recovered_inodes,
+          vduse_reopened_fhs, vduse_tombstoned_fhs);
     } else {
       int mr = -1;
       int last_errno = 0;
@@ -1408,8 +1422,12 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     uint64_t vduse_ticks = 0;
     while (!g_vduse_stop_requested) {
       ::usleep(50000);
-      if (++vduse_ticks % 10 == 0 && vduse_slot_table.is_open() && oss_fs_raw) {
-        (void)oss_fs_raw->checkpoint_inodes_to_persist_table(&vduse_slot_table);
+      if (++vduse_ticks % 10 == 0) {
+        if (vduse_slot_table.is_open() && oss_fs_raw) {
+          (void)oss_fs_raw->checkpoint_inodes_to_persist_table(
+              &vduse_slot_table);
+        }
+        (void)bridge.save_handles_state(vduse_handles_path);
       }
     }
 
@@ -1421,11 +1439,12 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     }
     auto vstats = vduse_srv.stats();
     LOG_INFO(
-        "VDUSE Virtio-FS session stats: reqs=` ctrl=` iotlb_miss=` irqs=` "
-        "irq_sup=` indirect=` scatter_zc=` in_bytes=` out_bytes=` errs=`",
+        "VDUSE Virtio-FS session stats: reqs=` ctrl=` iotlb_miss=` iotlb_evict=` umem=` irqs=` irq_sup=` indirect=` scatter_zc=` replays=` notifies=` in_bytes=` out_bytes=` errs=`",
         vstats.requests_total, vstats.control_msgs, vstats.iotlb_misses,
-        vstats.irq_injects, vstats.irq_suppressed, vstats.indirect_descs,
-        vstats.scatter_zero_copy_ops, vstats.bytes_in, vstats.bytes_out,
+        vstats.iotlb_evictions, vstats.umem_regions, vstats.irq_injects,
+        vstats.irq_suppressed, vstats.indirect_descs,
+        vstats.scatter_zero_copy_ops, vstats.inflight_replays,
+        vstats.notifications_sent, vstats.bytes_in, vstats.bytes_out,
         vstats.errors);
     OssFileSystem::MountInstanceManager::global().unregister_mount(
         vduse_mount_id);
@@ -1433,6 +1452,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     bridge.stop();
     vduse_slot_table.close();
     ::unlink(vduse_slot_path.c_str());
+    ::unlink(vduse_handles_path.c_str());
     err = 0;
     goto exit;
   }
@@ -1455,7 +1475,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         [&bridge](std::function<void()> fn) {
           bridge.submit_async(std::move(fn));
         },
-        bridge.make_direct_iov_handler());
+        bridge.make_direct_iov_handler(), FLAGS_vhost_user_notify_queue);
     if (vr != 0) {
       LOG_ERROR("VhostUserFsServer::start failed: ` (`)", verr, vr);
       bridge.stop();
@@ -1509,12 +1529,11 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         vhost_mount_id);
     auto vstats = vhost_srv.stats();
     LOG_INFO(
-        "vhost-user-fs session stats: reqs=` ctrl=` sessions=` calls=` "
-        "call_sup=` indirect=` scatter_zc=` in_bytes=` out_bytes=` errs=`",
+        "vhost-user-fs session stats: reqs=` ctrl=` sessions=` calls=` call_sup=` indirect=` scatter_zc=` notifies=` in_bytes=` out_bytes=` errs=`",
         vstats.requests_total, vstats.control_msgs, vstats.client_sessions,
         vstats.call_signals, vstats.call_suppressed, vstats.indirect_descs,
-        vstats.scatter_zero_copy_ops, vstats.bytes_in, vstats.bytes_out,
-        vstats.errors);
+        vstats.scatter_zero_copy_ops, vstats.notifications_sent,
+        vstats.bytes_in, vstats.bytes_out, vstats.errors);
     vhost_srv.stop();
     if (oss_fs_raw != nullptr) {
       std::thread flush_th([&]() {

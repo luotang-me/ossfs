@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-// Consolidated ByteFuse / TosFuse evolution unit test suite (P0 - P14).
+// Consolidated ByteFuse / TosFuse evolution unit test suite (P0 - P15).
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -5197,6 +5197,755 @@ TEST(ByteFuseTosFuseP14Test, UnifiedIFuseTransportAndMountManagerIntegration) {
   mgr.unregister_mount("m-fuse");
   mgr.unregister_mount("m-vduse");
   mgr.unregister_mount("m-vhost");
+}
+
+// ============================================================================
+// Phase P15 (3 tests): GlobalIotlb + VDUSE UMEM, Inflight Replay & Open-Handle
+// Recovery/Tombstone, and Virtio-FS Notification Queue (VIRTIO_FS_F_NOTIFICATION)
+// ============================================================================
+
+TEST(ByteFuseTosFuseP15Test, GlobalIotlbRefCountedZeroDrainEvictionAndUmemPin) {
+  virtiofs::GlobalIotlb iotlb;
+  uint64_t dev1 = iotlb.allocate_device_id();
+  uint64_t dev2 = iotlb.allocate_device_id();
+  EXPECT_NE(dev1, dev2);
+
+  // 1. Register a pinned UMEM region on dev1 [0x0, 0x10000).
+  constexpr size_t kUmemLen = 64 * 1024;
+  void *umem_va = ::mmap(nullptr, kUmemLen, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(umem_va, MAP_FAILED);
+  std::memset(umem_va, 0xA5, kUmemLen);
+  iotlb.insert_region(
+      dev1, std::make_shared<virtiofs::IotlbRegion>(
+                0x0ULL, kUmemLen - 1, static_cast<uint8_t *>(umem_va), kUmemLen,
+                virtiofs::kVdusePermRw, /*is_umem=*/true, /*owns_mmap=*/true));
+
+  // Register a dynamic region on dev2 to confirm multi-device isolation.
+  constexpr size_t kPageLen = 16 * 1024;
+  void *dev2_va = ::mmap(nullptr, kPageLen, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(dev2_va, MAP_FAILED);
+  std::memset(dev2_va, 0x5A, kPageLen);
+  iotlb.insert_region(
+      dev2, std::make_shared<virtiofs::IotlbRegion>(
+                0x100000ULL, 0x100000ULL + kPageLen - 1,
+                static_cast<uint8_t *>(dev2_va), kPageLen,
+                virtiofs::kVdusePermRw, /*is_umem=*/false, /*owns_mmap=*/true));
+
+  // 2. Dynamic MissFetcher backing two adjacent 16 KiB intervals on dev1:
+  //    [0x200000, 0x204000) filled with 0x33, [0x204000, 0x208000) filled with 0x77.
+  std::atomic<int> fetch_calls{0};
+  virtiofs::GlobalIotlb::MissFetcher fetcher =
+      [&](uint64_t start, uint64_t /*last*/,
+          uint8_t /*perm*/) -> virtiofs::IotlbRegionPtr {
+    fetch_calls.fetch_add(1, std::memory_order_relaxed);
+    uint64_t base = (start < 0x204000ULL) ? 0x200000ULL : 0x204000ULL;
+    uint8_t fill = (base == 0x200000ULL) ? 0x33u : 0x77u;
+    void *va = ::mmap(nullptr, kPageLen, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (va == MAP_FAILED) return nullptr;
+    std::memset(va, fill, kPageLen);
+    return std::make_shared<virtiofs::IotlbRegion>(
+        base, base + kPageLen - 1, static_cast<uint8_t *>(va), kPageLen,
+        virtiofs::kVdusePermRw, /*is_umem=*/false, /*owns_mmap=*/true);
+  };
+
+  // Resolve a slice spanning BOTH dynamic intervals while holding pins.
+  std::vector<struct iovec> iovs;
+  std::vector<virtiofs::IotlbRegionPtr> pins;
+  ASSERT_TRUE(iotlb.resolve_slices(dev1, -1, 0x203000ULL, 8192,
+                                   virtiofs::kVdusePermRo, &iovs, &pins,
+                                   fetcher));
+  EXPECT_EQ(fetch_calls.load(), 2);
+  ASSERT_EQ(iovs.size(), 2u);
+  ASSERT_EQ(pins.size(), 2u);
+  EXPECT_EQ(iovs[0].iov_len, 4096u);
+  EXPECT_EQ(iovs[1].iov_len, 4096u);
+  EXPECT_EQ(static_cast<uint8_t *>(iovs[0].iov_base)[0], 0x33u);
+  EXPECT_EQ(static_cast<uint8_t *>(iovs[1].iov_base)[4095], 0x77u);
+  EXPECT_EQ(iotlb.device_region_count(dev1), 3u);  // 1 UMEM + 2 dynamic
+
+  // Resolve inside UMEM region -> immediate cache hit (zero misses).
+  virtiofs::IotlbRegionPtr umem_pin;
+  uint8_t *uptr = iotlb.resolve_contiguous(
+      dev1, -1, 0x1000ULL, 4096, virtiofs::kVdusePermRw, &umem_pin, fetcher);
+  ASSERT_NE(uptr, nullptr);
+  EXPECT_EQ(uptr[0], 0xA5u);
+  EXPECT_TRUE(umem_pin->is_umem);
+  EXPECT_EQ(fetch_calls.load(), 2);
+
+  // 3. Evict entire IOVA space on dev1 WITHOUT draining in-flight pins!
+  //    Dynamic non-UMEM intervals are removed from lookup table, UMEM stays
+  //    pinned, dev2 stays untouched, and already-pinned iovs remain valid!
+  size_t evicted = iotlb.evict_range(dev1, 0, ~0ULL);
+  EXPECT_EQ(evicted, 2u);
+  EXPECT_EQ(iotlb.device_region_count(dev1), 1u);  // UMEM preserved
+  EXPECT_EQ(iotlb.device_region_count(dev2), 1u);  // dev2 isolated
+
+  // Verify pinned dynamic buffers remain safely accessible after eviction!
+  EXPECT_EQ(static_cast<uint8_t *>(iovs[0].iov_base)[1024], 0x33u);
+  EXPECT_EQ(static_cast<uint8_t *>(iovs[1].iov_base)[2048], 0x77u);
+  static_cast<uint8_t *>(iovs[0].iov_base)[1024] = 0x99u;
+  EXPECT_EQ(static_cast<uint8_t *>(iovs[0].iov_base)[1024], 0x99u);
+
+  // Drop pins -> underlying munmap runs cleanly once last shared_ptr drops.
+  pins.clear();
+  iovs.clear();
+  umem_pin.reset();
+
+  auto st = iotlb.stats();
+  EXPECT_GE(st.hits, 1u);
+  EXPECT_EQ(st.misses, 2u);
+  EXPECT_EQ(st.evictions, 2u);
+  EXPECT_EQ(st.active_regions, 2u);  // dev1 UMEM + dev2 region
+
+  iotlb.clear_device(dev1);
+  iotlb.clear_device(dev2);
+  EXPECT_EQ(iotlb.stats().active_regions, 0u);
+}
+
+namespace {
+
+class MockRecoverableHandleFs : public IFileSystemFuseLL {
+ public:
+  bool post_crash = false;
+  void *fh_101_v1 = reinterpret_cast<void *>(0x10001000ULL);
+  void *fh_102_v1 = reinterpret_cast<void *>(0x10002000ULL);
+  void *fh_101_v2 = reinterpret_cast<void *>(0x20001000ULL);
+  void *dh_200_v1 = reinterpret_cast<void *>(0x30001000ULL);
+  void *dh_201_v1 = reinterpret_cast<void *>(0x30002000ULL);
+  void *dh_200_v2 = reinterpret_cast<void *>(0x40001000ULL);
+
+  std::atomic<int> bad_ptr_derefs{0};
+  std::atomic<int> v2_reads{0};
+  std::atomic<int> v2_writes{0};
+  std::atomic<int> v2_releases{0};
+  std::atomic<int> v2_readdirs{0};
+  std::string data_101 = "RecoveredLiveFilePayload!";
+
+  int lookup(uint64_t, std::string_view, uint64_t *, struct stat *) override {
+    return -ENOENT;
+  }
+  int forget(uint64_t, uint64_t) override { return 0; }
+  int getattr(uint64_t, struct stat *) override { return -ENOENT; }
+  int setattr(uint64_t, struct stat *, int, struct fuse_file_info *, uid_t,
+              gid_t) override {
+    return 0;
+  }
+  int statfs(struct statvfs *st) override {
+    std::memset(st, 0, sizeof(*st));
+    return 0;
+  }
+  int rename(uint64_t, std::string_view, uint64_t, std::string_view,
+             unsigned int) override {
+    return 0;
+  }
+  int unlink(uint64_t, std::string_view, uid_t, gid_t) override { return 0; }
+  int open(uint64_t nodeid, int /*flags*/, void **fh,
+           bool *keep_cache) override {
+    *keep_cache = true;
+    if (!post_crash) {
+      if (nodeid == 101) {
+        *fh = fh_101_v1;
+        return 0;
+      }
+      if (nodeid == 102) {
+        *fh = fh_102_v1;
+        return 0;
+      }
+      return -ENOENT;
+    }
+    // Post-crash: nodeid 101 reopens with brand-new pointer; 102 is gone!
+    if (nodeid == 101) {
+      *fh = fh_101_v2;
+      return 0;
+    }
+    return -ENOENT;
+  }
+  int creat(uint64_t, std::string_view, int, mode_t, uid_t, gid_t, mode_t,
+            uint64_t *, struct stat *, void **) override {
+    return -ENOSYS;
+  }
+  ssize_t read_into(uint64_t nodeid, void *fh, char *buf, size_t size,
+                    off_t off) override {
+    if (post_crash && (nodeid != 101 || fh != fh_101_v2)) {
+      bad_ptr_derefs.fetch_add(1, std::memory_order_relaxed);
+      return -EFAULT;
+    }
+    if (post_crash) v2_reads.fetch_add(1, std::memory_order_relaxed);
+    if (off >= static_cast<off_t>(data_101.size())) return 0;
+    size_t n = std::min(size, data_101.size() - static_cast<size_t>(off));
+    std::memcpy(buf, data_101.data() + off, n);
+    return static_cast<ssize_t>(n);
+  }
+  ssize_t read(uint64_t nodeid, void *fh, size_t size, off_t off,
+               std::function<void(void *, size_t)> cb) override {
+    if (post_crash && (nodeid != 101 || fh != fh_101_v2)) {
+      bad_ptr_derefs.fetch_add(1, std::memory_order_relaxed);
+      return -EFAULT;
+    }
+    if (post_crash) v2_reads.fetch_add(1, std::memory_order_relaxed);
+    if (off >= static_cast<off_t>(data_101.size())) return 0;
+    size_t n = std::min(size, data_101.size() - static_cast<size_t>(off));
+    std::string slice = data_101.substr(static_cast<size_t>(off), n);
+    cb(slice.data(), slice.size());
+    return static_cast<ssize_t>(n);
+  }
+  ssize_t write(uint64_t nodeid, void *fh, const char *buf, size_t n,
+                off_t /*off*/) override {
+    if (post_crash && (nodeid != 101 || fh != fh_101_v2)) {
+      bad_ptr_derefs.fetch_add(1, std::memory_order_relaxed);
+      return -EFAULT;
+    }
+    if (post_crash) v2_writes.fetch_add(1, std::memory_order_relaxed);
+    data_101.assign(buf, n);
+    return static_cast<ssize_t>(n);
+  }
+  ssize_t write_buf(uint64_t, void *, struct fuse_bufvec *, off_t) override {
+    return -ENOSYS;
+  }
+  int fsync(uint64_t nodeid, void *fh, bool) override {
+    if (post_crash && (nodeid != 101 || fh != fh_101_v2)) {
+      bad_ptr_derefs.fetch_add(1, std::memory_order_relaxed);
+      return -EFAULT;
+    }
+    return 0;
+  }
+  int flush(uint64_t nodeid, void *fh) override {
+    if (post_crash && (nodeid != 101 || fh != fh_101_v2)) {
+      bad_ptr_derefs.fetch_add(1, std::memory_order_relaxed);
+      return -EFAULT;
+    }
+    return 0;
+  }
+  int release(uint64_t nodeid, void *fh) override {
+    if (post_crash && (nodeid != 101 || fh != fh_101_v2)) {
+      bad_ptr_derefs.fetch_add(1, std::memory_order_relaxed);
+      return -EFAULT;
+    }
+    if (post_crash) v2_releases.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  int opendir(uint64_t nodeid, struct fuse_file_info *fi) override {
+    if (!post_crash) {
+      if (nodeid == 200) {
+        fi->fh = reinterpret_cast<uint64_t>(dh_200_v1);
+        return 0;
+      }
+      if (nodeid == 201) {
+        fi->fh = reinterpret_cast<uint64_t>(dh_201_v1);
+        return 0;
+      }
+      return -ENOENT;
+    }
+    if (nodeid == 200) {
+      fi->fh = reinterpret_cast<uint64_t>(dh_200_v2);
+      return 0;
+    }
+    return -ENOENT;
+  }
+  int readdir(uint64_t nodeid, off_t /*off*/, void *dh,
+              int (*filler)(void *, uint64_t, const char *, const struct stat *,
+                            off_t),
+              void *ctx, int (*)(void *), bool, void *) override {
+    if (post_crash && (nodeid != 200 || dh != dh_200_v2)) {
+      bad_ptr_derefs.fetch_add(1, std::memory_order_relaxed);
+      return -EFAULT;
+    }
+    if (post_crash) v2_readdirs.fetch_add(1, std::memory_order_relaxed);
+    struct stat st {};
+    st.st_ino = 101;
+    st.st_mode = S_IFREG | 0644;
+    (void)filler(ctx, 101, "live.bin", &st, 1);
+    return 0;
+  }
+  int releasedir(uint64_t nodeid, void *dh) override {
+    if (post_crash && (nodeid != 200 || dh != dh_200_v2)) {
+      bad_ptr_derefs.fetch_add(1, std::memory_order_relaxed);
+      return -EFAULT;
+    }
+    return 0;
+  }
+  int mkdir(uint64_t, std::string_view, mode_t, uid_t, gid_t, mode_t,
+            uint64_t *, struct stat *) override {
+    return 0;
+  }
+  int rmdir(uint64_t, std::string_view) override { return 0; }
+  int symlink(uint64_t, std::string_view, std::string_view, uid_t, gid_t,
+              uint64_t *, struct stat *) override {
+    return -ENOSYS;
+  }
+  ssize_t readlink(uint64_t, char *, size_t) override { return -ENOSYS; }
+};
+
+}  // namespace
+
+TEST(ByteFuseTosFuseP15Test,
+     VduseReconnectInflightReplayAndBridgeHandleTombstoneRecovery) {
+  // Part A: VduseReconnectState v2 inflight descriptor head persistence across
+  // simulated abrupt SIGKILL.
+  std::string tmp_log =
+      "/tmp/test_vduse_inflight_v2_" + std::to_string(::getpid()) + ".state";
+  ::unlink(tmp_log.c_str());
+  {
+    virtiofs::VduseReconnectState rs;
+    bool restored = true;
+    ASSERT_EQ(rs.open(tmp_log, 4, false, &restored), 0);
+    EXPECT_FALSE(restored);
+    rs.store_avail_idx(1, 42);
+    rs.mark_inflight(1, 3);
+    rs.mark_inflight(1, 17);
+    rs.mark_inflight(1, 511);
+    rs.clear_inflight(1, 17);  // completed before crash
+    // Close without reset_all() -> simulates abrupt SIGKILL.
+  }
+  {
+    virtiofs::VduseReconnectState rs2;
+    bool restored = false;
+    ASSERT_EQ(rs2.open(tmp_log, 4, true, &restored), 0);
+    EXPECT_TRUE(restored);
+    EXPECT_EQ(rs2.generation(), 2u);
+    EXPECT_EQ(rs2.load_avail_idx(1), 42u);
+    auto pending = rs2.collect_inflight(1);
+    ASSERT_EQ(pending.size(), 2u);
+    EXPECT_EQ(pending[0], 3u);
+    EXPECT_EQ(pending[1], 511u);
+    rs2.reset_all();
+    EXPECT_TRUE(rs2.collect_inflight(1).empty());
+  }
+  ::unlink(tmp_log.c_str());
+
+  // Part B: OssFsVirtioBridge open-handle checkpointing, crash-reconnect
+  // remapping, and dead tombstone / strict-guard protection.
+  std::string tmp_fh =
+      "/tmp/test_vduse_handles_" + std::to_string(::getpid()) + ".handles";
+  ::unlink(tmp_fh.c_str());
+
+  MockRecoverableHandleFs mfs;
+  uint64_t old_fh_101 = 0, old_fh_102 = 0, old_dh_200 = 0, old_dh_201 = 0;
+
+  {
+    OssFsVirtioBridge bridge1(&mfs);
+    auto h1 = bridge1.make_direct_handler();
+    std::vector<uint8_t> out(256, 0);
+    size_t out_len = 0;
+
+    auto do_open = [&](uint64_t nodeid) -> uint64_t {
+      virtiofs::FuseInHeader ih{};
+      ih.opcode = FUSE_OPEN;
+      ih.nodeid = nodeid;
+      struct fuse_open_in oi {};
+      oi.flags = O_RDWR | O_CREAT;
+      EXPECT_EQ(h1(ih, &oi, sizeof(oi), out.data(), out.size(), &out_len), 0);
+      struct fuse_open_out oo {};
+      std::memcpy(&oo, out.data(), sizeof(oo));
+      return oo.fh;
+    };
+    auto do_opendir = [&](uint64_t nodeid) -> uint64_t {
+      virtiofs::FuseInHeader ih{};
+      ih.opcode = FUSE_OPENDIR;
+      ih.nodeid = nodeid;
+      EXPECT_EQ(h1(ih, nullptr, 0, out.data(), out.size(), &out_len), 0);
+      struct fuse_open_out oo {};
+      std::memcpy(&oo, out.data(), sizeof(oo));
+      return oo.fh;
+    };
+
+    old_fh_101 = do_open(101);
+    old_fh_102 = do_open(102);
+    old_dh_200 = do_opendir(200);
+    old_dh_201 = do_opendir(201);
+    EXPECT_EQ(bridge1.tracked_file_handle_count(), 2u);
+    EXPECT_EQ(bridge1.tracked_dir_handle_count(), 2u);
+    ASSERT_TRUE(bridge1.save_handles_state(tmp_fh));
+  }
+
+  // Simulate daemon crash + restart into a brand-new bridge instance.
+  mfs.post_crash = true;
+  {
+    OssFsVirtioBridge bridge2(&mfs);
+    size_t tombstoned = 0;
+    size_t reopened = bridge2.restore_handles_state(tmp_fh, &tombstoned, true);
+    EXPECT_EQ(reopened, 2u);    // node 101 + dir 200
+    EXPECT_EQ(tombstoned, 2u);  // node 102 + dir 201
+    EXPECT_TRUE(bridge2.handle_remapping_active());
+
+    auto h2 = bridge2.make_direct_handler();
+    auto iov2 = bridge2.make_direct_iov_handler();
+    std::vector<uint8_t> out(1024, 0);
+    size_t out_len = 0;
+
+    // 1. Live remapped file handle (old_fh_101 -> fh_101_v2) succeeds on
+    //    both flat FUSE_READ and scatter-gather iov FUSE_READ/FUSE_WRITE.
+    {
+      virtiofs::FuseInHeader ih{};
+      ih.opcode = FUSE_READ;
+      ih.nodeid = 101;
+      struct fuse_read_in ri {};
+      ri.fh = old_fh_101;
+      ri.offset = 0;
+      ri.size = 64;
+      ASSERT_EQ(h2(ih, &ri, sizeof(ri), out.data(), out.size(), &out_len), 0);
+      EXPECT_EQ(std::string(reinterpret_cast<char *>(out.data()), out_len),
+                "RecoveredLiveFilePayload!");
+
+      // Scatter-gather iov FUSE_READ via old_fh_101
+      char seg1[10] = {}, seg2[32] = {};
+      struct iovec in_v{&ri, sizeof(ri)};
+      struct iovec out_v[2] = {{seg1, sizeof(seg1)}, {seg2, sizeof(seg2)}};
+      ASSERT_EQ(iov2(ih, &in_v, 1, sizeof(ri), out_v, 2,
+                     sizeof(seg1) + sizeof(seg2), &out_len),
+                0);
+      EXPECT_EQ(std::string(seg1, 10) + std::string(seg2, out_len - 10),
+                "RecoveredLiveFilePayload!");
+    }
+
+    // 2. Tombstoned file handle (old_fh_102) returns -ESTALE on READ/FSYNC/
+    //    scatter-READ and 0 on FLUSH/RELEASE without touching fs_.
+    {
+      virtiofs::FuseInHeader ih{};
+      ih.opcode = FUSE_READ;
+      ih.nodeid = 102;
+      struct fuse_read_in ri {};
+      ri.fh = old_fh_102;
+      ri.size = 32;
+      EXPECT_EQ(h2(ih, &ri, sizeof(ri), out.data(), out.size(), &out_len),
+                -ESTALE);
+      struct iovec in_v{&ri, sizeof(ri)};
+      struct iovec out_v{out.data(), out.size()};
+      EXPECT_EQ(iov2(ih, &in_v, 1, sizeof(ri), &out_v, 1, out.size(), &out_len),
+                -ESTALE);
+
+      ih.opcode = FUSE_FSYNC;
+      struct fuse_fsync_in fsi {};
+      fsi.fh = old_fh_102;
+      EXPECT_EQ(h2(ih, &fsi, sizeof(fsi), out.data(), out.size(), &out_len),
+                -ESTALE);
+
+      ih.opcode = FUSE_FLUSH;
+      struct fuse_flush_in fli {};
+      fli.fh = old_fh_102;
+      EXPECT_EQ(h2(ih, &fli, sizeof(fli), out.data(), out.size(), &out_len), 0);
+
+      ih.opcode = FUSE_RELEASE;
+      struct fuse_release_in reli {};
+      reli.fh = old_fh_102;
+      EXPECT_EQ(h2(ih, &reli, sizeof(reli), out.data(), out.size(), &out_len),
+                0);
+    }
+
+    // 3. Un-checkpointed stale raw pre-crash pointer blocked by strict guard.
+    {
+      virtiofs::FuseInHeader ih{};
+      ih.opcode = FUSE_READ;
+      ih.nodeid = 999;
+      struct fuse_read_in ri {};
+      ri.fh = 0xDEADBEEF1234ULL;
+      ri.size = 16;
+      EXPECT_EQ(h2(ih, &ri, sizeof(ri), out.data(), out.size(), &out_len),
+                -ESTALE);
+
+      ih.opcode = FUSE_RELEASE;
+      struct fuse_release_in reli {};
+      reli.fh = 0xDEADBEEF1234ULL;
+      EXPECT_EQ(h2(ih, &reli, sizeof(reli), out.data(), out.size(), &out_len),
+                0);
+    }
+
+    // 4. Directory handle remapping (200 alive -> dh_200_v2, 201 tombstoned).
+    {
+      virtiofs::FuseInHeader ih{};
+      ih.opcode = FUSE_READDIR;
+      ih.nodeid = 200;
+      struct fuse_read_in ri {};
+      ri.fh = old_dh_200;
+      ri.size = 512;
+      ASSERT_EQ(h2(ih, &ri, sizeof(ri), out.data(), out.size(), &out_len), 0);
+      EXPECT_GT(out_len, 0u);
+      EXPECT_EQ(mfs.v2_readdirs.load(), 1);
+
+      ih.nodeid = 201;
+      ri.fh = old_dh_201;
+      EXPECT_EQ(h2(ih, &ri, sizeof(ri), out.data(), out.size(), &out_len),
+                -ESTALE);
+
+      ih.opcode = FUSE_RELEASEDIR;
+      struct fuse_release_in reli {};
+      reli.fh = old_dh_201;
+      EXPECT_EQ(h2(ih, &reli, sizeof(reli), out.data(), out.size(), &out_len),
+                0);
+    }
+
+    // 5. Clean release of remapped live handle 101 calls fs_->release(fh_101_v2).
+    {
+      virtiofs::FuseInHeader ih{};
+      ih.opcode = FUSE_RELEASE;
+      ih.nodeid = 101;
+      struct fuse_release_in reli {};
+      reli.fh = old_fh_101;
+      ASSERT_EQ(h2(ih, &reli, sizeof(reli), out.data(), out.size(), &out_len),
+                0);
+      EXPECT_EQ(mfs.v2_releases.load(), 1);
+      EXPECT_EQ(bridge2.tracked_file_handle_count(), 0u);
+    }
+
+    EXPECT_EQ(mfs.bad_ptr_derefs.load(), 0);
+    EXPECT_GE(mfs.v2_reads.load(), 2);
+  }
+  ::unlink(tmp_fh.c_str());
+}
+
+TEST(ByteFuseTosFuseP15Test, VirtioFsNotificationQueueInvalInodeAndEntryE2E) {
+  MockVirtioScatterFs mfs;
+  OssFsVirtioBridge bridge(&mfs);
+  bridge.start(2);
+
+  std::string sock_path =
+      "/tmp/ossfs2_vh_notify_" + std::to_string(::getpid()) + ".sock";
+  ::unlink(sock_path.c_str());
+
+  virtiofs::VhostUserFsServer srv;
+  std::string err;
+  ASSERT_EQ(srv.start(
+                sock_path, "notifytag", 2, bridge.make_direct_handler(), &err,
+                [&bridge](std::function<void()> fn) {
+                  bridge.submit_async(std::move(fn));
+                },
+                bridge.make_direct_iov_handler(),
+                /*enable_notification_queue=*/true),
+            0)
+      << err;
+
+  int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  ASSERT_GE(cfd, 0);
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+  ASSERT_EQ(
+      ::connect(cfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)),
+      0);
+
+  virtiofs::VhostUserMsgHeader rh{};
+  std::vector<uint8_t> rpay;
+
+  // 1. Verify VIRTIO_FS_F_NOTIFICATION advertised and negotiated.
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserGetFeatures, nullptr, 0));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  uint64_t feats = 0;
+  std::memcpy(&feats, rpay.data(), sizeof(feats));
+  EXPECT_NE(feats & virtiofs::kVirtioFsFNotification, 0u);
+  EXPECT_NE(feats & virtiofs::kVirtioRingFEventIdx, 0u);
+
+  ASSERT_TRUE(
+      send_vu_msg(cfd, virtiofs::kVhostUserGetProtocolFeatures, nullptr, 0));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  uint64_t pfeats = 0;
+  std::memcpy(&pfeats, rpay.data(), sizeof(pfeats));
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetProtocolFeatures, &pfeats,
+                          sizeof(pfeats), {}, true));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetFeatures, &feats,
+                          sizeof(feats), {}, true));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  EXPECT_TRUE(srv.notification_queue_enabled());
+
+  // 2. GET_QUEUE_NUM == 4 (VQ 0 hiprio + VQ 1 notify + VQ 2..3 request).
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserGetQueueNum, nullptr, 0));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  uint64_t qn = 0;
+  std::memcpy(&qn, rpay.data(), sizeof(qn));
+  EXPECT_EQ(qn, 4u);
+
+  // 3. GET_CONFIG returns 44-byte VirtioFsNotifyConfig with notify_buf_size.
+  virtiofs::VhostUserConfigPayload cpreq{};
+  cpreq.offset = 0;
+  cpreq.size = sizeof(virtiofs::VirtioFsNotifyConfig);
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserGetConfig, &cpreq, 12));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  ASSERT_GE(rpay.size(), 12 + sizeof(virtiofs::VirtioFsNotifyConfig));
+  virtiofs::VirtioFsNotifyConfig ncfg{};
+  std::memcpy(&ncfg, rpay.data() + 12, sizeof(ncfg));
+  EXPECT_STREQ(ncfg.tag, "notifytag");
+  EXPECT_EQ(ncfg.num_request_queues, 2u);
+  EXPECT_EQ(ncfg.notify_buf_size, 4096u);
+
+  // 4. Map guest RAM and set up VQ 1 (Notification Queue) + VQ 2 (Request Q0).
+  constexpr size_t kMemSize = 256 * 1024;
+  constexpr uint64_t kGpa0 = 0x10000000ULL;
+  constexpr uint64_t kUva0 = 0x70000000ULL;
+  int mfd0 =
+      static_cast<int>(::syscall(SYS_memfd_create, "vu_notify_ram", MFD_CLOEXEC));
+  ASSERT_GE(mfd0, 0);
+  ASSERT_EQ(::ftruncate(mfd0, kMemSize), 0);
+  uint8_t *ram0 = static_cast<uint8_t *>(
+      ::mmap(nullptr, kMemSize, PROT_READ | PROT_WRITE, MAP_SHARED, mfd0, 0));
+  ASSERT_NE(ram0, MAP_FAILED);
+
+  virtiofs::VhostUserMemRegMsg mreg0{};
+  mreg0.region.guest_phys_addr = kGpa0;
+  mreg0.region.memory_size = kMemSize;
+  mreg0.region.userspace_addr = kUva0;
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserAddMemReg, &mreg0,
+                          sizeof(mreg0), {mfd0}, true));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+  constexpr uint32_t kVqNum = 16;
+  auto setup_vq = [&](uint32_t qidx, size_t base_off, int *kick_out,
+                      int *call_out) {
+    virtiofs::VhostUserVringState vs{qidx, kVqNum};
+    ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetVringNum, &vs,
+                            sizeof(vs), {}, true));
+    ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+    vs.num = 0;
+    ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetVringBase, &vs,
+                            sizeof(vs), {}, true));
+    ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+    virtiofs::VhostUserVringAddr va{};
+    va.index = qidx;
+    va.desc_user_addr = kUva0 + base_off;
+    va.avail_user_addr = kUva0 + base_off + 0x1000;
+    va.used_user_addr = kUva0 + base_off + 0x2000;
+    ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetVringAddr, &va,
+                            sizeof(va), {}, true));
+    ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+    *call_out = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    *kick_out = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    uint64_t q64 = qidx;
+    ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetVringCall, &q64,
+                            sizeof(q64), {*call_out}, true));
+    ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+    ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetVringKick, &q64,
+                            sizeof(q64), {*kick_out}, true));
+    ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+    virtiofs::VhostUserVringState en{qidx, 1};
+    ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetVringEnable, &en,
+                            sizeof(en), {}, true));
+    ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  };
+
+  int kick1 = -1, call1 = -1, kick2 = -1, call2 = -1;
+  setup_vq(1, 0x0000, &kick1, &call1);  // VQ 1: Notification Queue
+  setup_vq(2, 0x4000, &kick2, &call2);  // VQ 2: Request Queue 0
+
+  auto *descs1 = reinterpret_cast<virtiofs::VirtqDesc *>(ram0 + 0x0000);
+  auto *avail1 = reinterpret_cast<virtiofs::VirtqAvailHeader *>(ram0 + 0x1000);
+  auto *avail1_ring = reinterpret_cast<uint16_t *>(
+      ram0 + 0x1000 + sizeof(virtiofs::VirtqAvailHeader));
+  auto *used1_event = avail1_ring + kVqNum;
+  auto *used1 = reinterpret_cast<virtiofs::VirtqUsedHeader *>(ram0 + 0x2000);
+  auto *used1_ring = reinterpret_cast<virtiofs::VirtqUsedElem *>(
+      ram0 + 0x2000 + sizeof(virtiofs::VirtqUsedHeader));
+
+  // 5. Guest posts 2 writable notification buffers onto VQ 1 and kicks kick1.
+  //    Verify server does NOT consume them as FUSE requests!
+  *used1_event = 0;
+  constexpr size_t kBuf0Off = 0x10000;
+  constexpr size_t kBuf1Off = 0x12000;
+  descs1[0] = {kGpa0 + kBuf0Off, 4096, virtiofs::kVirtqDescFWrite, 0};
+  descs1[1] = {kGpa0 + kBuf1Off, 4096, virtiofs::kVirtqDescFWrite, 0};
+  avail1_ring[0] = 0;
+  avail1_ring[1] = 1;
+  __atomic_store_n(&avail1->idx, static_cast<uint16_t>(2), __ATOMIC_RELEASE);
+  uint64_t one = 1;
+  ASSERT_EQ(::write(kick1, &one, sizeof(one)), 8);
+  ::usleep(30000);
+  EXPECT_EQ(__atomic_load_n(&used1->idx, __ATOMIC_ACQUIRE), 0u);
+
+  // 6. Push FUSE_NOTIFY_INVAL_INODE and FUSE_NOTIFY_INVAL_ENTRY from host!
+  ASSERT_TRUE(srv.notify_inval_inode(77, 4096, 8192));
+  *used1_event = 1;
+  ASSERT_TRUE(srv.notify_inval_entry(1, "stale.txt"));
+  // Queue now exhausted -> 3rd push cleanly returns false.
+  EXPECT_FALSE(srv.notify_inval_inode(77, 0, -1));
+
+  EXPECT_EQ(__atomic_load_n(&used1->idx, __ATOMIC_ACQUIRE), 2u);
+  uint64_t cv = 0;
+  EXPECT_EQ(::read(call1, &cv, sizeof(cv)), 8);
+  EXPECT_EQ(srv.stats().notifications_sent, 2u);
+
+  // Validate Notification 0: FUSE_NOTIFY_INVAL_INODE
+  virtiofs::FuseOutHeader oh0{};
+  virtiofs::FuseNotifyInvalInodeOut ni{};
+  std::memcpy(&oh0, ram0 + kBuf0Off, sizeof(oh0));
+  std::memcpy(&ni, ram0 + kBuf0Off + sizeof(oh0), sizeof(ni));
+  EXPECT_EQ(used1_ring[0].id, 0u);
+  EXPECT_EQ(used1_ring[0].len, sizeof(oh0) + sizeof(ni));
+  EXPECT_EQ(oh0.unique, 0u);
+  EXPECT_EQ(oh0.error, virtiofs::kFuseNotifyInvalInode);
+  EXPECT_EQ(oh0.len, sizeof(oh0) + sizeof(ni));
+  EXPECT_EQ(ni.ino, 77u);
+  EXPECT_EQ(ni.off, 4096);
+  EXPECT_EQ(ni.len, 8192);
+
+  // Validate Notification 1: FUSE_NOTIFY_INVAL_ENTRY
+  virtiofs::FuseOutHeader oh1{};
+  virtiofs::FuseNotifyInvalEntryOut ne{};
+  std::memcpy(&oh1, ram0 + kBuf1Off, sizeof(oh1));
+  std::memcpy(&ne, ram0 + kBuf1Off + sizeof(oh1), sizeof(ne));
+  const char *entry_name =
+      reinterpret_cast<const char *>(ram0 + kBuf1Off + sizeof(oh1) + sizeof(ne));
+  EXPECT_EQ(used1_ring[1].id, 1u);
+  EXPECT_EQ(used1_ring[1].len, sizeof(oh1) + sizeof(ne) + 10u);
+  EXPECT_EQ(oh1.unique, 0u);
+  EXPECT_EQ(oh1.error, virtiofs::kFuseNotifyInvalEntry);
+  EXPECT_EQ(ne.parent, 1u);
+  EXPECT_EQ(ne.namelen, 9u);
+  EXPECT_STREQ(entry_name, "stale.txt");
+
+  // 7. Verify VQ 2 (first request queue shifted by +1 when notify Q active)
+  //    still processes FUSE_INIT normally!
+  auto *descs2 = reinterpret_cast<virtiofs::VirtqDesc *>(ram0 + 0x4000);
+  auto *avail2 = reinterpret_cast<virtiofs::VirtqAvailHeader *>(ram0 + 0x5000);
+  auto *avail2_ring = reinterpret_cast<uint16_t *>(
+      ram0 + 0x5000 + sizeof(virtiofs::VirtqAvailHeader));
+  auto *used2 = reinterpret_cast<virtiofs::VirtqUsedHeader *>(ram0 + 0x6000);
+
+  size_t req_in_off = 0x16000;
+  size_t req_out_off = 0x17000;
+  virtiofs::FuseInHeader ih{};
+  ih.len = sizeof(ih) + sizeof(virtiofs::FuseInitIn);
+  ih.opcode = virtiofs::kFuseOpInit;
+  ih.unique = 99;
+  virtiofs::FuseInitIn ii{};
+  std::memcpy(ram0 + req_in_off, &ih, sizeof(ih));
+  std::memcpy(ram0 + req_in_off + sizeof(ih), &ii, sizeof(ii));
+  descs2[0] = {kGpa0 + req_in_off, ih.len, virtiofs::kVirtqDescFNext, 1};
+  descs2[1] = {kGpa0 + req_out_off,
+               static_cast<uint32_t>(sizeof(virtiofs::FuseOutHeader) +
+                                     sizeof(virtiofs::FuseInitOut)),
+               virtiofs::kVirtqDescFWrite, 0};
+  avail2_ring[0] = 0;
+  __atomic_store_n(&avail2->idx, static_cast<uint16_t>(1), __ATOMIC_RELEASE);
+  ASSERT_EQ(::write(kick2, &one, sizeof(one)), 8);
+  bool got_init = false;
+  for (int i = 0; i < 400; ++i) {
+    if (__atomic_load_n(&used2->idx, __ATOMIC_ACQUIRE) >= 1) {
+      got_init = true;
+      break;
+    }
+    ::usleep(5000);
+  }
+  ASSERT_TRUE(got_init);
+  virtiofs::FuseOutHeader init_oh{};
+  std::memcpy(&init_oh, ram0 + req_out_off, sizeof(init_oh));
+  EXPECT_EQ(init_oh.error, 0);
+  EXPECT_EQ(init_oh.unique, 99u);
+
+  ::close(cfd);
+  ::close(kick1);
+  ::close(call1);
+  ::close(kick2);
+  ::close(call2);
+  ::munmap(ram0, kMemSize);
+  ::close(mfd0);
+  srv.stop();
+  bridge.stop();
+  ::unlink(sock_path.c_str());
 }
 
 

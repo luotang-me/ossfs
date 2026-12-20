@@ -22,7 +22,10 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "common/virtiofs_transport.h"
@@ -30,9 +33,10 @@
 
 namespace OssFileSystem {
 
-// P11-1 / P12-1: Multi-worker Photon coroutine bridge dispatching Virtio-FS /
-// VDUSE kernel FUSE opcodes directly into live OssFs with high concurrency
-// (zero /dev/fuse).
+// P11-1 / P12-1 / P15: Multi-worker Photon coroutine bridge dispatching
+// Virtio-FS / VDUSE kernel FUSE opcodes directly into live OssFs with high
+// concurrency (zero /dev/fuse), plus crash-reconnect open-handle checkpointing,
+// remapping, and dead-handle tombstone protection.
 class OssFsVirtioBridge {
  public:
   explicit OssFsVirtioBridge(IFileSystemFuseLL *fs);
@@ -61,6 +65,26 @@ class OssFsVirtioBridge {
   // unit tests or single-threaded vhost-user-fs).
   virtiofs::FuseOpcodeHandler make_handler();
 
+  // Atomically checkpoints all live open file and directory handles (fh ->
+  // nodeid, flags) so a restarted VDUSE daemon can reopen and remap them across
+  // daemon crash reconnect without ever dereferencing stale raw pointers.
+  bool save_handles_state(const std::string &path) const;
+
+  // Restores persisted open file/dir handles by reopening them against `fs_`.
+  // Successfully reopened handles are remapped (old_fh -> new_ptr); handles
+  // that fail to reopen (or any unknown pre-crash fh once strict guard is
+  // enabled) become dead tombstones returning -ESTALE on I/O and 0 on
+  // flush/release. Returns total reopened file + dir handle count.
+  size_t restore_handles_state(const std::string &path,
+                               size_t *tombstoned_out = nullptr,
+                               bool enable_strict_guard = true);
+
+  size_t tracked_file_handle_count() const;
+  size_t tracked_dir_handle_count() const;
+  bool handle_remapping_active() const {
+    return remapping_active_.load(std::memory_order_acquire);
+  }
+
  private:
   struct Worker {
     int wake_fd = -1;
@@ -69,6 +93,26 @@ class OssFsVirtioBridge {
     std::atomic<uint64_t> active_coros{0};
     std::thread th;
   };
+
+  struct TrackedFileHandle {
+    uint64_t nodeid = 0;
+    int flags = 0;
+    void *live_ptr = nullptr;
+    bool dead = false;
+  };
+
+  struct TrackedDirHandle {
+    uint64_t nodeid = 0;
+    void *live_ptr = nullptr;
+    bool dead = false;
+  };
+
+  uint64_t track_file_open(uint64_t nodeid, int flags, void *live_ptr);
+  bool resolve_file_fh(uint64_t ext_fh, void **out_ptr, bool *is_dead) const;
+  bool take_file_release(uint64_t ext_fh, void **out_ptr, bool *is_dead);
+  uint64_t track_dir_open(uint64_t nodeid, void *live_ptr);
+  bool resolve_dir_fh(uint64_t ext_fh, void **out_ptr, bool *is_dead) const;
+  bool take_dir_release(uint64_t ext_fh, void **out_ptr, bool *is_dead);
 
   void worker_loop(Worker *w);
   int execute_on_photon(const virtiofs::FuseInHeader &in_hdr,
@@ -85,6 +129,12 @@ class OssFsVirtioBridge {
   std::vector<std::unique_ptr<Worker>> workers_;
   std::atomic<uint64_t> rr_idx_{0};
   std::atomic<bool> running_{false};
+
+  mutable std::shared_mutex handles_mu_;
+  std::unordered_map<uint64_t, TrackedFileHandle> live_files_;
+  std::unordered_map<uint64_t, TrackedDirHandle> live_dirs_;
+  std::atomic<bool> remapping_active_{false};
+  std::atomic<uint64_t> next_synth_fh_{(1ULL << 62) | 1ULL};
 };
 
 }  // namespace OssFileSystem

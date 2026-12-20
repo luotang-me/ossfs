@@ -1067,6 +1067,11 @@ DEFINE_OPTION(vduse_queues, uint32, 1,
               "Number of Virtio-FS request queues for --vduse_dev (1..8)",
               kFileSystemOptions, false, true, kModeAll);
 
+DEFINE_OPTION(vduse_notify_queue, bool, false,
+              "Advertise Virtio-FS Notification Queue (VIRTIO_FS_F_NOTIFICATION) "
+              "on --vduse_dev for active host-to-guest cache invalidation",
+              kFileSystemOptions, false, true, kModeAll);
+
 DEFINE_OPTION(vhost_user_socket, string, "",
               "AF_UNIX socket path for QEMU / Cloud-Hypervisor / Kata "
               "vhost-user-fs backend (e.g. /run/ossfs2/vhost.sock). When "
@@ -1081,5 +1086,11 @@ DEFINE_OPTION(vhost_user_tag, string, "ossfs2",
 
 DEFINE_OPTION(vhost_user_queues, uint32, 2,
               "Number of Virtio-FS request queues for --vhost_user_socket "
-              "(1..16; total vrings = 1 hiprio + N request queues)",
+              "(1..16; total vrings = 1 hiprio + [1 notify] + N request queues)",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(vhost_user_notify_queue, bool, false,
+              "Advertise Virtio-FS Notification Queue (VIRTIO_FS_F_NOTIFICATION) "
+              "on --vhost_user_socket for active host-to-guest cache invalidation "
+              "(requires VMM with VIRTIO_FS_F_NOTIFICATION support)",
               kFileSystemOptions, false, true, kModeAll);

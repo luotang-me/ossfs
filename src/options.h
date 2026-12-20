@@ -274,6 +274,8 @@ DECLARE_uint64(upgrade_handoff_timeout_sec);
 DECLARE_string(vduse_dev);
 DECLARE_string(vduse_tag);
 DECLARE_uint32(vduse_queues);
+DECLARE_bool(vduse_notify_queue);
 DECLARE_string(vhost_user_socket);
 DECLARE_string(vhost_user_tag);
 DECLARE_uint32(vhost_user_queues);
+DECLARE_bool(vhost_user_notify_queue);
