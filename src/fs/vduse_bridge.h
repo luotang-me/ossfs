@@ -49,8 +49,13 @@ class OssFsVirtioBridge {
   void submit_async(std::function<void()> task);
 
   // Direct handler that executes inline on the calling Photon coroutine (zero
-  // extra hop; use together with `submit_async` from VduseVirtioFsServer).
+  // extra hop; use together with `submit_async` from VduseVirtioFsServer or
+  // VhostUserFsServer).
   virtiofs::FuseOpcodeHandler make_direct_handler();
+
+  // Zero-staging-copy scatter-gather iovec handler for multi-page FUSE_READ
+  // and FUSE_WRITE directly over guest DMA buffers.
+  virtiofs::FuseIovHandler make_direct_iov_handler();
 
   // Blocking synchronous handler safe to call from non-Photon OS threads (e.g.
   // unit tests or single-threaded vhost-user-fs).
@@ -69,6 +74,12 @@ class OssFsVirtioBridge {
   int execute_on_photon(const virtiofs::FuseInHeader &in_hdr,
                         const void *in_payload, size_t in_len,
                         void *out_payload, size_t out_cap, size_t *out_len);
+  int execute_iov_on_photon(const virtiofs::FuseInHeader &in_hdr,
+                            const struct iovec *in_payload_iov,
+                            int in_payload_cnt, size_t in_payload_len,
+                            const struct iovec *out_payload_iov,
+                            int out_payload_cnt, size_t out_payload_cap,
+                            size_t *out_len);
 
   IFileSystemFuseLL *fs_ = nullptr;
   std::vector<std::unique_ptr<Worker>> workers_;

@@ -1,0 +1,118 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "common/virtiofs_transport.h"
+
+namespace OssFileSystem {
+namespace virtiofs {
+
+// Production-grade QEMU / Cloud-Hypervisor / Kata `vhost-user-fs` server:
+//   - Listens on an AF_UNIX SOCK_STREAM socket (auto-accepting reconnects)
+//   - Drives full vhost-user control protocol (SET_MEM_TABLE, ADD/REM_MEM_REG,
+//     SET_VRING_ENABLE/ERR, GET_VRING_BASE, RESET_DEVICE, SET/GET_STATUS,
+//     GET_CONFIG) via epoll
+//   - Runs dedicated per-vring epoll kick worker threads with dynamic kick_fd
+//     re-arming, Indirect Descriptor resolution, EVENT_IDX coalescing, and
+//     concurrent Photon coroutine fan-out via OssFsVirtioBridge.
+class VhostUserFsServer : public IFuseTransport {
+ public:
+  using AsyncSubmitFn = VhostUserFsTransport::AsyncSubmitFn;
+
+  struct Stats {
+    uint64_t requests_total = 0;
+    uint64_t control_msgs = 0;
+    uint64_t client_sessions = 0;
+    uint64_t call_signals = 0;
+    uint64_t call_suppressed = 0;
+    uint64_t indirect_descs = 0;
+    uint64_t scatter_zero_copy_ops = 0;
+    uint64_t bytes_in = 0;
+    uint64_t bytes_out = 0;
+    uint64_t errors = 0;
+    uint32_t active_queues = 0;
+    bool client_connected = false;
+  };
+
+  VhostUserFsServer() = default;
+  ~VhostUserFsServer() override;
+
+  VhostUserFsServer(const VhostUserFsServer &) = delete;
+  VhostUserFsServer &operator=(const VhostUserFsServer &) = delete;
+
+  int start(const std::string &socket_path, const std::string &fs_tag,
+            uint32_t num_request_queues, FuseOpcodeHandler handler,
+            std::string *err_out = nullptr,
+            AsyncSubmitFn async_submit = nullptr,
+            FuseIovHandler iov_handler = nullptr);
+
+  void stop() override;
+
+  FuseTransportKind transport_kind() const override {
+    return FuseTransportKind::kVhostUser;
+  }
+  std::string transport_endpoint() const override { return socket_path_; }
+  bool running() const override {
+    return running_.load(std::memory_order_acquire);
+  }
+  FuseTransportStats transport_stats() const override;
+
+  const std::string &socket_path() const { return socket_path_; }
+  const std::string &fs_tag() const { return fs_tag_; }
+  bool client_connected() const {
+    return client_connected_.load(std::memory_order_acquire);
+  }
+  Stats stats() const;
+
+ private:
+  struct VqWorker {
+    uint32_t index = 0;
+    int rearm_fd = -1;
+    std::thread th;
+  };
+
+  void ctrl_event_loop();
+  void vq_event_loop(uint32_t qidx);
+  void notify_vring_rearm(uint32_t qidx);
+
+  std::string socket_path_;
+  std::string fs_tag_;
+  uint32_t vq_num_ = 3;
+
+  int listen_fd_ = -1;
+  int stop_fd_ = -1;
+
+  std::unique_ptr<VhostUserFsTransport> transport_;
+  AsyncSubmitFn async_submit_;
+  std::vector<std::unique_ptr<VqWorker>> workers_;
+
+  std::atomic<bool> running_{false};
+  std::atomic<bool> client_connected_{false};
+  std::atomic<uint64_t> client_sessions_{0};
+  std::thread ctrl_thread_;
+};
+
+}  // namespace virtiofs
+}  // namespace OssFileSystem

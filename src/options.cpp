@@ -1066,3 +1066,20 @@ DEFINE_OPTION(vduse_tag, string, "",
 DEFINE_OPTION(vduse_queues, uint32, 1,
               "Number of Virtio-FS request queues for --vduse_dev (1..8)",
               kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(vhost_user_socket, string, "",
+              "AF_UNIX socket path for QEMU / Cloud-Hypervisor / Kata "
+              "vhost-user-fs backend (e.g. /run/ossfs2/vhost.sock). When "
+              "non-empty, serves virtio-fs directly to guest VMs without "
+              "/dev/fuse or host mountpoint",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(vhost_user_tag, string, "ossfs2",
+              "Virtio-FS mount tag exposed over --vhost_user_socket "
+              "(guest runs: mount -t virtiofs <tag> /mnt)",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(vhost_user_queues, uint32, 2,
+              "Number of Virtio-FS request queues for --vhost_user_socket "
+              "(1..16; total vrings = 1 hiprio + N request queues)",
+              kFileSystemOptions, false, true, kModeAll);

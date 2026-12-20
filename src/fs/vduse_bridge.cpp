@@ -24,6 +24,7 @@
 #include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -116,6 +117,111 @@ int virtio_readdir_filler(void *ctx_ptr, uint64_t nodeid, const char *name,
 }
 
 int never_interrupted(void *) { return 0; }
+
+// Linux 6.14+ FUSE 7.39 FUSE_STATX wire ABI (defined locally so older
+// userspace <linux/fuse.h> headers compile identically without conflicts).
+constexpr uint32_t kFuseOpSyncfs = 50;
+constexpr uint32_t kFuseOpTmpfile = 51;
+constexpr uint32_t kFuseOpStatx = 52;
+constexpr uint32_t kStatxDontSync = 0x4000u;
+constexpr uint32_t kStatxBasicStats = 0x000007ffu;
+constexpr uint32_t kStatxBtime = 0x00000800u;
+
+struct VirtioFuseSxTime {
+  int64_t tv_sec = 0;
+  uint32_t tv_nsec = 0;
+  int32_t reserved = 0;
+};
+static_assert(sizeof(VirtioFuseSxTime) == 16, "VirtioFuseSxTime must be 16B");
+
+struct VirtioFuseStatx {
+  uint32_t mask = 0;
+  uint32_t blksize = 0;
+  uint64_t attributes = 0;
+  uint32_t nlink = 0;
+  uint32_t uid = 0;
+  uint32_t gid = 0;
+  uint16_t mode = 0;
+  uint16_t spare0[1] = {};
+  uint64_t ino = 0;
+  uint64_t size = 0;
+  uint64_t blocks = 0;
+  uint64_t attributes_mask = 0;
+  VirtioFuseSxTime atime;
+  VirtioFuseSxTime btime;
+  VirtioFuseSxTime ctime;
+  VirtioFuseSxTime mtime;
+  uint32_t rdev_major = 0;
+  uint32_t rdev_minor = 0;
+  uint32_t dev_major = 0;
+  uint32_t dev_minor = 0;
+  uint64_t spare2[14] = {};
+};
+static_assert(sizeof(VirtioFuseStatx) == 256, "VirtioFuseStatx must be 256B");
+
+struct VirtioFuseStatxIn {
+  uint32_t getattr_flags = 0;
+  uint32_t reserved = 0;
+  uint64_t fh = 0;
+  uint32_t sx_flags = 0;
+  uint32_t sx_mask = 0;
+};
+static_assert(sizeof(VirtioFuseStatxIn) == 24, "VirtioFuseStatxIn must be 24B");
+
+struct VirtioFuseStatxOut {
+  uint64_t attr_valid = 0;
+  uint32_t attr_valid_nsec = 0;
+  uint32_t flags = 0;
+  uint64_t spare[2] = {};
+  VirtioFuseStatx stat;
+};
+static_assert(sizeof(VirtioFuseStatxOut) == 288,
+              "VirtioFuseStatxOut must be 288B");
+
+size_t read_bytes_from_iovs(const struct iovec *iov, int iovcnt, size_t skip,
+                            void *dst, size_t len) {
+  uint8_t *out = static_cast<uint8_t *>(dst);
+  size_t got = 0;
+  size_t rem_skip = skip;
+  for (int i = 0; i < iovcnt && got < len; ++i) {
+    if (rem_skip >= iov[i].iov_len) {
+      rem_skip -= iov[i].iov_len;
+      continue;
+    }
+    size_t avail = iov[i].iov_len - rem_skip;
+    size_t take = std::min(avail, len - got);
+    std::memcpy(out + got,
+                static_cast<const uint8_t *>(iov[i].iov_base) + rem_skip, take);
+    got += take;
+    rem_skip = 0;
+  }
+  return got;
+}
+
+size_t write_bytes_to_iovs(const struct iovec *iov, int iovcnt, const void *src,
+                           size_t len, int *idx_io, size_t *off_io) {
+  const uint8_t *in = static_cast<const uint8_t *>(src);
+  size_t pos = 0;
+  int idx = idx_io ? *idx_io : 0;
+  size_t off = off_io ? *off_io : 0;
+  while (pos < len && idx < iovcnt) {
+    size_t avail = iov[idx].iov_len - off;
+    size_t take = std::min(avail, len - pos);
+    if (take > 0) {
+      std::memcpy(static_cast<uint8_t *>(iov[idx].iov_base) + off, in + pos,
+                  take);
+      off += take;
+      pos += take;
+    }
+    if (off == iov[idx].iov_len) {
+      idx++;
+      off = 0;
+    }
+  }
+  if (idx_io) *idx_io = idx;
+  if (off_io) *off_io = off;
+  return pos;
+}
 
 }  // namespace
 
@@ -221,6 +327,132 @@ virtiofs::FuseOpcodeHandler OssFsVirtioBridge::make_direct_handler() {
     return execute_on_photon(in_hdr, in_payload, in_len, out_payload, out_cap,
                              out_len);
   };
+}
+
+virtiofs::FuseIovHandler OssFsVirtioBridge::make_direct_iov_handler() {
+  return [this](const virtiofs::FuseInHeader &in_hdr,
+                const struct iovec *in_payload_iov, int in_payload_cnt,
+                size_t in_payload_len, const struct iovec *out_payload_iov,
+                int out_payload_cnt, size_t out_payload_cap,
+                size_t *out_len) -> int {
+    return execute_iov_on_photon(in_hdr, in_payload_iov, in_payload_cnt,
+                                 in_payload_len, out_payload_iov,
+                                 out_payload_cnt, out_payload_cap, out_len);
+  };
+}
+
+int OssFsVirtioBridge::execute_iov_on_photon(
+    const virtiofs::FuseInHeader &in_hdr, const struct iovec *in_payload_iov,
+    int in_payload_cnt, size_t in_payload_len,
+    const struct iovec *out_payload_iov, int out_payload_cnt,
+    size_t out_payload_cap, size_t *out_len) {
+  *out_len = 0;
+  if (!fs_) return -ENODEV;
+
+  if (in_hdr.opcode == FUSE_READ) {
+    if (in_payload_len < sizeof(struct fuse_read_in)) return -EINVAL;
+    struct fuse_read_in ri {};
+    read_bytes_from_iovs(in_payload_iov, in_payload_cnt, 0, &ri, sizeof(ri));
+    size_t want = std::min<size_t>(ri.size, out_payload_cap);
+    if (want == 0 || out_payload_cnt <= 0) {
+      *out_len = 0;
+      return 0;
+    }
+    if (out_payload_cnt == 1) {
+      ssize_t n = fs_->read_into(
+          in_hdr.nodeid, reinterpret_cast<void *>(ri.fh),
+          static_cast<char *>(out_payload_iov[0].iov_base), want,
+          static_cast<off_t>(ri.offset));
+      if (n != -ENOSYS) {
+        if (n < 0) return static_cast<int>(n);
+        *out_len = static_cast<size_t>(n);
+        return 0;
+      }
+    }
+    // Scatter-gather zero-staging-copy read directly into guest DMA iovecs.
+    int dst_idx = 0;
+    size_t dst_off = 0;
+    size_t total_copied = 0;
+    ssize_t n = fs_->read(
+        in_hdr.nodeid, reinterpret_cast<void *>(ri.fh), want,
+        static_cast<off_t>(ri.offset), [&](void *src_buf, size_t chunk_len) {
+          if (!src_buf || chunk_len == 0 || total_copied >= want) return;
+          size_t take = std::min(chunk_len, want - total_copied);
+          total_copied += write_bytes_to_iovs(out_payload_iov, out_payload_cnt,
+                                              src_buf, take, &dst_idx,
+                                              &dst_off);
+        });
+    if (n == -ENOSYS) return -EAGAIN;
+    if (n < 0) return static_cast<int>(n);
+    *out_len = total_copied;
+    return 0;
+  }
+
+  if (in_hdr.opcode == FUSE_WRITE) {
+    if (in_payload_len < sizeof(struct fuse_write_in)) return -EINVAL;
+    if (out_payload_cap < sizeof(struct fuse_write_out)) return -ERANGE;
+    struct fuse_write_in wi {};
+    read_bytes_from_iovs(in_payload_iov, in_payload_cnt, 0, &wi, sizeof(wi));
+    size_t avail = in_payload_len - sizeof(wi);
+    size_t to_write = std::min<size_t>(wi.size, avail);
+
+    std::vector<struct iovec> data_segs;
+    data_segs.reserve(static_cast<size_t>(std::max(1, in_payload_cnt)));
+    size_t rem_skip = sizeof(wi);
+    size_t rem_data = to_write;
+    for (int i = 0; i < in_payload_cnt && rem_data > 0; ++i) {
+      if (rem_skip >= in_payload_iov[i].iov_len) {
+        rem_skip -= in_payload_iov[i].iov_len;
+        continue;
+      }
+      size_t seg_avail = in_payload_iov[i].iov_len - rem_skip;
+      size_t take = std::min(seg_avail, rem_data);
+      data_segs.push_back(iovec{
+          static_cast<uint8_t *>(in_payload_iov[i].iov_base) + rem_skip, take});
+      rem_skip = 0;
+      rem_data -= take;
+    }
+
+    ssize_t n = 0;
+    if (data_segs.empty()) {
+      n = 0;
+    } else if (data_segs.size() == 1) {
+      n = fs_->write(in_hdr.nodeid, reinterpret_cast<void *>(wi.fh),
+                     static_cast<const char *>(data_segs[0].iov_base),
+                     data_segs[0].iov_len, static_cast<off_t>(wi.offset));
+    } else {
+      // Multi-page guest write -> fuse_bufvec with zero staging copy.
+      const size_t cnt = data_segs.size();
+      std::vector<uint8_t> storage(
+          sizeof(struct fuse_bufvec) + (cnt - 1) * sizeof(struct fuse_buf), 0);
+      auto *bufv = reinterpret_cast<struct fuse_bufvec *>(storage.data());
+      bufv->count = cnt;
+      bufv->idx = 0;
+      bufv->off = 0;
+      for (size_t i = 0; i < cnt; ++i) {
+        bufv->buf[i].size = data_segs[i].iov_len;
+        bufv->buf[i].flags = static_cast<enum fuse_buf_flags>(0);
+        bufv->buf[i].mem = data_segs[i].iov_base;
+        bufv->buf[i].fd = -1;
+        bufv->buf[i].pos = 0;
+      }
+      n = fs_->write_buf(in_hdr.nodeid, reinterpret_cast<void *>(wi.fh), bufv,
+                         static_cast<off_t>(wi.offset));
+      if (n == -ENOSYS) {
+        // Fallback to flat contiguous write handler for minimal test mocks.
+        return -EAGAIN;
+      }
+    }
+    if (n < 0) return static_cast<int>(n);
+    struct fuse_write_out wo {};
+    wo.size = static_cast<uint32_t>(n);
+    write_bytes_to_iovs(out_payload_iov, out_payload_cnt, &wo, sizeof(wo),
+                        nullptr, nullptr);
+    *out_len = sizeof(wo);
+    return 0;
+  }
+
+  return -EAGAIN;
 }
 
 virtiofs::FuseOpcodeHandler OssFsVirtioBridge::make_handler() {
@@ -732,6 +964,75 @@ int OssFsVirtioBridge::execute_on_photon(
 #endif
     case FUSE_ACCESS:
       return 0;
+    case FUSE_INTERRUPT:
+    case kFuseOpSyncfs:
+      return 0;
+    case kFuseOpTmpfile: {
+      if (in_len < sizeof(struct fuse_create_in)) return -EINVAL;
+      struct fuse_create_in ci {};
+      std::memcpy(&ci, in_payload, sizeof(ci));
+      uint64_t nodeid = 0;
+      struct stat st {};
+      void *fh = nullptr;
+      int r = fs_->tmpfile(in_hdr.nodeid, static_cast<int>(ci.flags), ci.mode,
+                           in_hdr.uid, in_hdr.gid, ci.umask, &nodeid, &st, &fh);
+      if (r < 0) return r;
+      if (out_cap <
+          sizeof(struct fuse_entry_out) + sizeof(struct fuse_open_out)) {
+        return -ERANGE;
+      }
+      struct fuse_entry_out eo {};
+      fill_fuse_entry_out(nodeid, st, &eo);
+      struct fuse_open_out oo {};
+      oo.fh = reinterpret_cast<uint64_t>(fh);
+      std::memcpy(out_payload, &eo, sizeof(eo));
+      std::memcpy(static_cast<uint8_t *>(out_payload) + sizeof(eo), &oo,
+                  sizeof(oo));
+      *out_len = sizeof(eo) + sizeof(oo);
+      return 0;
+    }
+    case kFuseOpStatx: {
+      if (in_len < sizeof(VirtioFuseStatxIn)) return -EINVAL;
+      if (out_cap < sizeof(VirtioFuseStatxOut)) return -ERANGE;
+      VirtioFuseStatxIn si {};
+      std::memcpy(&si, in_payload, sizeof(si));
+      const bool dont_sync = (si.sx_flags & kStatxDontSync) != 0;
+      struct stat st {};
+      struct timespec btime {};
+      bool has_btime = false;
+      int r = fs_->getattr_statx(in_hdr.nodeid, &st, dont_sync, &btime,
+                                 &has_btime);
+      if (r < 0) return r;
+      VirtioFuseStatxOut so {};
+      so.attr_valid = 1;
+      so.stat.mask = kStatxBasicStats | (has_btime ? kStatxBtime : 0u);
+      so.stat.blksize =
+          static_cast<uint32_t>(st.st_blksize > 0 ? st.st_blksize : 4096);
+      so.stat.nlink = static_cast<uint32_t>(st.st_nlink);
+      so.stat.uid = st.st_uid;
+      so.stat.gid = st.st_gid;
+      so.stat.mode = static_cast<uint16_t>(st.st_mode);
+      so.stat.ino = st.st_ino;
+      so.stat.size = static_cast<uint64_t>(st.st_size);
+      so.stat.blocks = static_cast<uint64_t>(st.st_blocks);
+      so.stat.atime.tv_sec = st.st_atim.tv_sec;
+      so.stat.atime.tv_nsec = static_cast<uint32_t>(st.st_atim.tv_nsec);
+      so.stat.mtime.tv_sec = st.st_mtim.tv_sec;
+      so.stat.mtime.tv_nsec = static_cast<uint32_t>(st.st_mtim.tv_nsec);
+      so.stat.ctime.tv_sec = st.st_ctim.tv_sec;
+      so.stat.ctime.tv_nsec = static_cast<uint32_t>(st.st_ctim.tv_nsec);
+      if (has_btime) {
+        so.stat.btime.tv_sec = btime.tv_sec;
+        so.stat.btime.tv_nsec = static_cast<uint32_t>(btime.tv_nsec);
+      }
+      so.stat.rdev_major = major(st.st_rdev);
+      so.stat.rdev_minor = minor(st.st_rdev);
+      so.stat.dev_major = major(st.st_dev);
+      so.stat.dev_minor = minor(st.st_dev);
+      std::memcpy(out_payload, &so, sizeof(so));
+      *out_len = sizeof(so);
+      return 0;
+    }
     default:
       return -ENOSYS;
   }

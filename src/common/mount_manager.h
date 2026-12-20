@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <ctime>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -54,11 +55,82 @@ inline const char *fuse_transport_name(FuseTransportKind k) {
   return "unknown";
 }
 
+struct FuseTransportStats {
+  FuseTransportKind kind = FuseTransportKind::kNativeFuse;
+  bool running = false;
+  bool reconnected = false;
+  uint32_t active_queues = 0;
+  uint64_t requests_total = 0;
+  uint64_t bytes_in = 0;
+  uint64_t bytes_out = 0;
+  uint64_t errors = 0;
+  uint64_t control_msgs = 0;
+  uint64_t irq_or_call_signals = 0;
+  uint64_t irq_suppressed = 0;
+  uint64_t indirect_descs = 0;
+  uint64_t scatter_zero_copy_ops = 0;
+};
+
+// Unified transport interface across Native /dev/fuse, FUSE_IO_URING, VDUSE
+// virtio-fs, and QEMU/Cloud-Hypervisor vhost-user-fs backends.
+class IFuseTransport {
+ public:
+  virtual ~IFuseTransport() = default;
+  virtual FuseTransportKind transport_kind() const = 0;
+  virtual std::string transport_endpoint() const = 0;
+  virtual bool running() const = 0;
+  virtual void stop() = 0;
+  virtual FuseTransportStats transport_stats() const = 0;
+};
+
+// Lightweight IFuseTransport adapter wrapping the native /dev/fuse or
+// FUSE_IO_URING libfuse3 session so all 3 transport families share one
+// observability & lifecycle contract in MountInstanceManager.
+class NativeFuseTransportView : public IFuseTransport {
+ public:
+  using StatsProvider = std::function<FuseTransportStats()>;
+  using StopFn = std::function<void()>;
+
+  NativeFuseTransportView(FuseTransportKind kind, std::string endpoint,
+                          StatsProvider stats_fn = nullptr,
+                          StopFn stop_fn = nullptr)
+      : kind_(kind),
+        endpoint_(std::move(endpoint)),
+        stats_fn_(std::move(stats_fn)),
+        stop_fn_(std::move(stop_fn)) {}
+
+  FuseTransportKind transport_kind() const override { return kind_; }
+  std::string transport_endpoint() const override { return endpoint_; }
+  bool running() const override {
+    if (stats_fn_) return stats_fn_().running;
+    return running_;
+  }
+  void stop() override {
+    running_ = false;
+    if (stop_fn_) stop_fn_();
+  }
+  FuseTransportStats transport_stats() const override {
+    if (stats_fn_) return stats_fn_();
+    FuseTransportStats st;
+    st.kind = kind_;
+    st.running = running_;
+    return st;
+  }
+
+ private:
+  FuseTransportKind kind_ = FuseTransportKind::kNativeFuse;
+  std::string endpoint_;
+  StatsProvider stats_fn_;
+  StopFn stop_fn_;
+  bool running_ = true;
+};
+
 struct MountInstanceDescriptor {
   std::string mount_id;
   std::string mountpoint;
   std::string backend;      // e.g. "s3", "oss", "onedrive"
   std::string bucket;
+  std::string transport_endpoint;
   FuseTransportKind transport = FuseTransportKind::kNativeFuse;
   int64_t mounted_at_sec = 0;
   uint64_t fuse_ops_total = 0;
@@ -101,8 +173,43 @@ class MountInstanceManager {
     {
       std::lock_guard<std::mutex> lk(mu_);
       instances_.erase(mount_id);
+      transports_.erase(mount_id);
     }
     shared_quota_.leave(mount_id);
+  }
+
+  void attach_transport(const std::string &mount_id,
+                        IFuseTransport *transport) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!transport) {
+      transports_.erase(mount_id);
+      return;
+    }
+    transports_[mount_id] = transport;
+    auto it = instances_.find(mount_id);
+    if (it != instances_.end()) {
+      it->second.transport = transport->transport_kind();
+      it->second.transport_endpoint = transport->transport_endpoint();
+    }
+  }
+
+  void detach_transport(const std::string &mount_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    transports_.erase(mount_id);
+  }
+
+  bool get_transport_stats(const std::string &mount_id,
+                           FuseTransportStats *stats_out) const {
+    if (!stats_out) return false;
+    IFuseTransport *tr = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = transports_.find(mount_id);
+      if (it == transports_.end() || !it->second) return false;
+      tr = it->second;
+    }
+    *stats_out = tr->transport_stats();
+    return true;
   }
 
   void update_transport(const std::string &mount_id, FuseTransportKind kind) {
@@ -122,12 +229,30 @@ class MountInstanceManager {
   }
 
   std::vector<MountInstanceDescriptor> list_mounts() const {
+    std::vector<std::pair<MountInstanceDescriptor, IFuseTransport *>> snap;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      snap.reserve(instances_.size());
+      for (const auto &[id, d] : instances_) {
+        auto tit = transports_.find(id);
+        IFuseTransport *tr = (tit != transports_.end()) ? tit->second : nullptr;
+        snap.emplace_back(d, tr);
+      }
+    }
     std::vector<MountInstanceDescriptor> out;
-    std::lock_guard<std::mutex> lk(mu_);
-    out.reserve(instances_.size());
-    for (const auto &[id, d] : instances_) {
-      MountInstanceDescriptor copy = d;
-      copy.staging_used_bytes = shared_quota_.mount_used_bytes(id);
+    out.reserve(snap.size());
+    for (auto &[copy, tr] : snap) {
+      copy.staging_used_bytes = shared_quota_.mount_used_bytes(copy.mount_id);
+      if (tr) {
+        auto ts = tr->transport_stats();
+        copy.transport = ts.kind;
+        if (copy.transport_endpoint.empty()) {
+          copy.transport_endpoint = tr->transport_endpoint();
+        }
+        if (ts.requests_total > copy.fuse_ops_total) {
+          copy.fuse_ops_total = ts.requests_total;
+        }
+      }
       out.push_back(std::move(copy));
     }
     return out;
@@ -160,10 +285,25 @@ class MountInstanceManager {
       out += ",\"backend\":\"" + escape_json(m.backend) + "\"";
       out += ",\"bucket\":\"" + escape_json(m.bucket) + "\"";
       out += ",\"transport\":\"" + std::string(fuse_transport_name(m.transport)) + "\"";
+      if (!m.transport_endpoint.empty()) {
+        out += ",\"transport_endpoint\":\"" + escape_json(m.transport_endpoint) + "\"";
+      }
       out += ",\"readonly\":" + std::string(m.readonly ? "true" : "false");
       out += ",\"mounted_at_sec\":" + std::to_string(m.mounted_at_sec);
       out += ",\"fuse_ops_total\":" + std::to_string(m.fuse_ops_total);
       out += ",\"staging_used_bytes\":" + std::to_string(m.staging_used_bytes);
+      FuseTransportStats ts;
+      if (get_transport_stats(m.mount_id, &ts)) {
+        out += ",\"transport_queues\":" + std::to_string(ts.active_queues);
+        out += ",\"transport_bytes_in\":" + std::to_string(ts.bytes_in);
+        out += ",\"transport_bytes_out\":" + std::to_string(ts.bytes_out);
+        out += ",\"transport_errors\":" + std::to_string(ts.errors);
+        out += ",\"transport_indirect_descs\":" + std::to_string(ts.indirect_descs);
+        out += ",\"transport_irq_signals\":" + std::to_string(ts.irq_or_call_signals);
+        out += ",\"transport_irq_suppressed\":" + std::to_string(ts.irq_suppressed);
+        out += ",\"transport_scatter_zc_ops\":" +
+               std::to_string(ts.scatter_zero_copy_ops);
+      }
       out += "}";
     }
     out += "]}\n";
@@ -184,6 +324,7 @@ class MountInstanceManager {
   mutable std::mutex mu_;
   SharedStagingQuota shared_quota_;
   std::unordered_map<std::string, MountInstanceDescriptor> instances_;
+  std::unordered_map<std::string, IFuseTransport *> transports_;
 };
 
 }  // namespace OssFileSystem

@@ -82,7 +82,7 @@ class VduseReconnectState {
 // and serves live `mount -t virtiofs <tag> <mountpoint>` requests across
 // multi-VQ worker threads + concurrent Photon coroutine fan-out without
 // /dev/fuse.
-class VduseVirtioFsServer {
+class VduseVirtioFsServer : public IFuseTransport {
  public:
   using AsyncSubmitFn = std::function<void(std::function<void()>)>;
 
@@ -92,6 +92,9 @@ class VduseVirtioFsServer {
     uint64_t iotlb_misses = 0;
     uint64_t iotlb_evictions = 0;
     uint64_t irq_injects = 0;
+    uint64_t irq_suppressed = 0;
+    uint64_t indirect_descs = 0;
+    uint64_t scatter_zero_copy_ops = 0;
     uint64_t bytes_in = 0;
     uint64_t bytes_out = 0;
     uint64_t errors = 0;
@@ -99,26 +102,37 @@ class VduseVirtioFsServer {
   };
 
   VduseVirtioFsServer() = default;
-  ~VduseVirtioFsServer();
+  ~VduseVirtioFsServer() override;
 
   VduseVirtioFsServer(const VduseVirtioFsServer &) = delete;
   VduseVirtioFsServer &operator=(const VduseVirtioFsServer &) = delete;
 
-  // Starts the VDUSE kernel device, control loop, and per-VQ worker threads.
-  // When `allow_reconnect` is true and `/dev/vduse/<dev_name>` is already
-  // attached to a live virtiofs mount, transparently reconnects and resumes
-  // from persisted per-VQ `last_avail_idx`.
+  // Starts the VDUSE kernel device, control loop, and per-VQ epoll worker
+  // threads. When `allow_reconnect` is true and `/dev/vduse/<dev_name>` is
+  // already attached to a live virtiofs mount, transparently reconnects and
+  // resumes from persisted per-VQ `last_avail_idx`.
   int start(const std::string &dev_name, const std::string &fs_tag,
             uint32_t num_request_queues, FuseOpcodeHandler handler,
             bool auto_attach_vdpa = true, std::string *err_out = nullptr,
             AsyncSubmitFn async_submit = nullptr, bool allow_reconnect = true,
-            const std::string &reconnect_state_path = "");
+            const std::string &reconnect_state_path = "",
+            FuseIovHandler iov_handler = nullptr);
 
   // Cleanly stops all VQ threads and control loop, detaches vDPA, unmaps IOTLB
   // regions, and destroys `/dev/vduse/<dev_name>`.
-  void stop();
+  void stop() override;
 
-  bool running() const { return running_.load(std::memory_order_acquire); }
+  FuseTransportKind transport_kind() const override {
+    return FuseTransportKind::kVduse;
+  }
+  std::string transport_endpoint() const override {
+    return dev_name_.empty() ? std::string() : ("/dev/vduse/" + dev_name_);
+  }
+  bool running() const override {
+    return running_.load(std::memory_order_acquire);
+  }
+  FuseTransportStats transport_stats() const override;
+
   bool reconnected() const { return reconnected_; }
   const std::string &device_name() const { return dev_name_; }
   const std::string &fs_tag() const { return fs_tag_; }
@@ -151,11 +165,20 @@ class VduseVirtioFsServer {
   void vq_event_loop(uint32_t qidx);
   void handle_control_request();
   void handle_vq_kick(uint32_t qidx);
+  void arm_vq_avail_event(uint32_t qidx);
   void refresh_all_vq_info(bool preserve_avail_idx = false);
+  void refresh_negotiated_features();
   void drain_in_flight();
   bool resolve_iova_slices(uint64_t iova, size_t len, uint8_t req_perm,
                            std::vector<struct iovec> *out_iovs);
   uint8_t *resolve_iova_contiguous(uint64_t iova, size_t len, uint8_t req_perm);
+  bool resolve_vduse_desc_chain(const VirtqDesc *descs, uint32_t num,
+                                uint16_t head,
+                                std::vector<struct iovec> *in_iovs,
+                                std::vector<struct iovec> *out_iovs);
+  bool lookup_iotlb_locked(uint64_t addr, uint8_t req_perm,
+                           const IotlbMapping **out) const;
+  void insert_iotlb_locked(const IotlbMapping &nm);
   void evict_iotlb_range(uint64_t start, uint64_t last);
   void clear_iotlb();
   static int run_vdpa_cmd(const std::vector<std::string> &args);
@@ -177,9 +200,10 @@ class VduseVirtioFsServer {
   std::vector<std::unique_ptr<VqRuntime>> vqs_;
 
   mutable std::shared_mutex iotlb_mu_;
-  std::vector<IotlbMapping> iotlb_;
+  std::vector<IotlbMapping> iotlb_;  // Sorted by `start` for O(log N) lookup.
 
   std::atomic<bool> running_{false};
+  std::atomic<bool> event_idx_enabled_{false};
   std::atomic<uint64_t> in_flight_{0};
   std::thread ctrl_thread_;
 
@@ -187,6 +211,8 @@ class VduseVirtioFsServer {
   std::atomic<uint64_t> iotlb_misses_{0};
   std::atomic<uint64_t> iotlb_evictions_{0};
   std::atomic<uint64_t> irq_injects_{0};
+  std::atomic<uint64_t> irq_suppressed_{0};
+  std::atomic<uint64_t> indirect_descs_{0};
 };
 
 }  // namespace virtiofs

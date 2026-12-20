@@ -18,7 +18,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -163,6 +163,8 @@ constexpr unsigned long kIoctlVduseDestroyDev =
     _IOW(kVduseBase, 0x03, char[kVduseNameMax]);
 constexpr unsigned long kIoctlVduseIotlbGetFd =
     _IOWR(kVduseBase, 0x10, VduseIotlbEntryUapi);
+constexpr unsigned long kIoctlVduseDevGetFeatures =
+    _IOR(kVduseBase, 0x11, uint64_t);
 constexpr unsigned long kIoctlVduseVqSetup =
     _IOW(kVduseBase, 0x14, VduseVqConfigUapi);
 constexpr unsigned long kIoctlVduseVqGetInfo =
@@ -296,7 +298,8 @@ int VduseVirtioFsServer::start(const std::string &dev_name,
                                bool auto_attach_vdpa, std::string *err_out,
                                AsyncSubmitFn async_submit,
                                bool allow_reconnect,
-                               const std::string &reconnect_state_path) {
+                               const std::string &reconnect_state_path,
+                               FuseIovHandler iov_handler) {
   stop();
   if (dev_name.empty() || dev_name.size() >= kVduseNameMax || fs_tag.empty()) {
     if (err_out) *err_out = "invalid VDUSE device name or fs tag";
@@ -306,6 +309,7 @@ int VduseVirtioFsServer::start(const std::string &dev_name,
   fs_tag_ = fs_tag;
   async_submit_ = std::move(async_submit);
   reconnected_ = false;
+  event_idx_enabled_.store(false, std::memory_order_release);
   uint32_t req_qs = std::clamp<uint32_t>(num_request_queues, 1, 8);
   vq_num_ = 1 + req_qs;  // VQ 0 = hiprio, VQ 1..N = request queues
 
@@ -326,6 +330,9 @@ int VduseVirtioFsServer::start(const std::string &dev_name,
 
   dispatcher_ = std::make_unique<VirtioFsDispatcher>(fs_tag_, req_qs,
                                                      std::move(handler));
+  if (iov_handler) {
+    dispatcher_->set_iov_handler(std::move(iov_handler));
+  }
 
   if (!allow_reconnect) {
     char stale_name[kVduseNameMax] = {};
@@ -339,7 +346,8 @@ int VduseVirtioFsServer::start(const std::string &dev_name,
   std::strncpy(cfg->name, dev_name_.c_str(), kVduseNameMax - 1);
   cfg->vendor_id = 0;
   cfg->device_id = kVirtioIdFs;
-  cfg->features = kVirtioFVersion1 | kVirtioFAccessPlatform;
+  cfg->features = kVirtioFVersion1 | kVirtioFAccessPlatform |
+                  kVirtioRingFIndirectDesc | kVirtioRingFEventIdx;
   cfg->vq_num = vq_num_;
   cfg->vq_align = 4096;
   cfg->ngroups = 0;
@@ -427,6 +435,7 @@ int VduseVirtioFsServer::start(const std::string &dev_name,
   }
 
   if (reconnected_) {
+    refresh_negotiated_features();
     refresh_all_vq_info(/*preserve_avail_idx=*/state_restored);
     // If reconnect log was absent, recover each ready VQ's avail_idx from
     // kernel/guest used_hdr->idx so we never re-execute completed chains.
@@ -557,18 +566,45 @@ void VduseVirtioFsServer::clear_iotlb() {
   iotlb_.clear();
 }
 
+bool VduseVirtioFsServer::lookup_iotlb_locked(
+    uint64_t addr, uint8_t req_perm, const IotlbMapping **out) const {
+  if (iotlb_.empty()) return false;
+  // iotlb_ is sorted ascending by `start` with disjoint intervals.
+  auto it = std::upper_bound(
+      iotlb_.begin(), iotlb_.end(), addr,
+      [](uint64_t a, const IotlbMapping &m) { return a < m.start; });
+  if (it == iotlb_.begin()) return false;
+  --it;
+  if (addr >= it->start && addr <= it->last &&
+      (it->perm & req_perm) == req_perm) {
+    *out = &(*it);
+    return true;
+  }
+  return false;
+}
+
+void VduseVirtioFsServer::insert_iotlb_locked(const IotlbMapping &nm) {
+  // Remove any stale overlapping interval before inserting in sorted order.
+  auto it = std::lower_bound(
+      iotlb_.begin(), iotlb_.end(), nm.start,
+      [](const IotlbMapping &m, uint64_t s) { return m.last < s; });
+  while (it != iotlb_.end() && it->start <= nm.last) {
+    if (it->host_va && it->len > 0) ::munmap(it->host_va, it->len);
+    it = iotlb_.erase(it);
+  }
+  iotlb_.insert(it, nm);
+}
+
 void VduseVirtioFsServer::evict_iotlb_range(uint64_t start, uint64_t last) {
   drain_in_flight();
   std::unique_lock<std::shared_mutex> lk(iotlb_mu_);
-  auto it = iotlb_.begin();
-  while (it != iotlb_.end()) {
-    if (it->start <= last && it->last >= start) {
-      if (it->host_va && it->len > 0) ::munmap(it->host_va, it->len);
-      it = iotlb_.erase(it);
-      iotlb_evictions_.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      ++it;
-    }
+  auto it = std::lower_bound(
+      iotlb_.begin(), iotlb_.end(), start,
+      [](const IotlbMapping &m, uint64_t s) { return m.last < s; });
+  while (it != iotlb_.end() && it->start <= last) {
+    if (it->host_va && it->len > 0) ::munmap(it->host_va, it->len);
+    it = iotlb_.erase(it);
+    iotlb_evictions_.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
@@ -583,26 +619,20 @@ bool VduseVirtioFsServer::resolve_iova_slices(
     uint64_t map_last = 0;
     {
       std::shared_lock<std::shared_mutex> slk(iotlb_mu_);
-      for (const auto &m : iotlb_) {
-        if (cur >= m.start && cur <= m.last &&
-            (m.perm & req_perm) == req_perm) {
-          base_va = m.host_va;
-          map_start = m.start;
-          map_last = m.last;
-          break;
-        }
+      const IotlbMapping *m = nullptr;
+      if (lookup_iotlb_locked(cur, req_perm, &m)) {
+        base_va = m->host_va;
+        map_start = m->start;
+        map_last = m->last;
       }
     }
     if (!base_va) {
       std::unique_lock<std::shared_mutex> ulk(iotlb_mu_);
-      for (const auto &m : iotlb_) {
-        if (cur >= m.start && cur <= m.last &&
-            (m.perm & req_perm) == req_perm) {
-          base_va = m.host_va;
-          map_start = m.start;
-          map_last = m.last;
-          break;
-        }
+      const IotlbMapping *m = nullptr;
+      if (lookup_iotlb_locked(cur, req_perm, &m)) {
+        base_va = m->host_va;
+        map_start = m->start;
+        map_last = m->last;
       }
       if (!base_va) {
         VduseIotlbEntryUapi ent{};
@@ -630,7 +660,7 @@ bool VduseVirtioFsServer::resolve_iova_slices(
         }
         IotlbMapping nm{ent.start, ent.last, static_cast<uint8_t *>(va), mlen,
                         ent.perm};
-        iotlb_.push_back(nm);
+        insert_iotlb_locked(nm);
         base_va = nm.host_va;
         map_start = nm.start;
         map_last = nm.last;
@@ -641,6 +671,83 @@ bool VduseVirtioFsServer::resolve_iova_slices(
     out_iovs->push_back(iovec{base_va + (cur - map_start), take});
     cur += take;
     rem -= take;
+  }
+  return true;
+}
+
+void VduseVirtioFsServer::refresh_negotiated_features() {
+  if (dev_fd_ < 0) return;
+  uint64_t feats = 0;
+  if (::ioctl(dev_fd_, kIoctlVduseDevGetFeatures, &feats) == 0) {
+    bool ev = (feats & kVirtioRingFEventIdx) != 0;
+    event_idx_enabled_.store(ev, std::memory_order_release);
+    LOG_INFO("VDUSE negotiated features=` indirect=` event_idx=`", feats,
+             (feats & kVirtioRingFIndirectDesc) ? 1 : 0, ev ? 1 : 0);
+  }
+}
+
+bool VduseVirtioFsServer::resolve_vduse_desc_chain(
+    const VirtqDesc *descs, uint32_t num, uint16_t head,
+    std::vector<struct iovec> *in_iovs, std::vector<struct iovec> *out_iovs) {
+  uint16_t idx = head;
+  uint32_t hops = 0;
+  while (hops++ < num) {
+    if (idx >= num) return false;
+    const VirtqDesc &d = descs[idx];
+    if (d.flags & kVirtqDescFIndirect) {
+      if (d.len < sizeof(VirtqDesc) || (d.len % sizeof(VirtqDesc)) != 0) {
+        return false;
+      }
+      uint32_t sub_num = d.len / static_cast<uint32_t>(sizeof(VirtqDesc));
+      if (sub_num == 0 || sub_num > 4096) return false;
+      std::vector<struct iovec> tbl_slices;
+      if (!resolve_iova_slices(d.addr, d.len, kVduseAccessRo, &tbl_slices)) {
+        return false;
+      }
+      const VirtqDesc *sub = nullptr;
+      std::vector<VirtqDesc> sub_copy;
+      if (tbl_slices.size() == 1) {
+        sub = reinterpret_cast<const VirtqDesc *>(tbl_slices[0].iov_base);
+      } else {
+        sub_copy.resize(sub_num);
+        uint8_t *dst = reinterpret_cast<uint8_t *>(sub_copy.data());
+        size_t off = 0;
+        for (const auto &s : tbl_slices) {
+          std::memcpy(dst + off, s.iov_base, s.iov_len);
+          off += s.iov_len;
+        }
+        sub = sub_copy.data();
+      }
+      indirect_descs_.fetch_add(1, std::memory_order_relaxed);
+      uint16_t sidx = 0;
+      uint32_t shops = 0;
+      while (shops++ < sub_num) {
+        if (sidx >= sub_num) return false;
+        const VirtqDesc &sd = sub[sidx];
+        if (sd.flags & kVirtqDescFIndirect) return false;
+        if (sd.len > 0) {
+          bool is_write = (sd.flags & kVirtqDescFWrite) != 0;
+          if (!resolve_iova_slices(sd.addr, sd.len,
+                                   is_write ? kVduseAccessWo : kVduseAccessRo,
+                                   is_write ? out_iovs : in_iovs)) {
+            return false;
+          }
+        }
+        if ((sd.flags & kVirtqDescFNext) == 0) break;
+        sidx = sd.next;
+      }
+    } else {
+      if (d.len > 0) {
+        bool is_write = (d.flags & kVirtqDescFWrite) != 0;
+        if (!resolve_iova_slices(d.addr, d.len,
+                                 is_write ? kVduseAccessWo : kVduseAccessRo,
+                                 is_write ? out_iovs : in_iovs)) {
+          return false;
+        }
+      }
+    }
+    if ((d.flags & kVirtqDescFNext) == 0) break;
+    idx = d.next;
   }
   return true;
 }
@@ -724,6 +831,7 @@ void VduseVirtioFsServer::handle_control_request() {
           drain_in_flight();
           clear_iotlb();
         } else if (req.s.status & kVirtioConfigSDriverOk) {
+          refresh_negotiated_features();
           refresh_all_vq_info();
         }
         break;
@@ -771,13 +879,16 @@ void VduseVirtioFsServer::handle_vq_kick(uint32_t qidx) {
     device_addr = vq.device_addr;
   }
 
+  const bool ev_idx = event_idx_enabled_.load(std::memory_order_acquire);
+  const size_t extra = ev_idx ? sizeof(uint16_t) : 0;
+
   auto *descs = reinterpret_cast<VirtqDesc *>(resolve_iova_contiguous(
       desc_addr, num * sizeof(VirtqDesc), kVduseAccessRo));
   auto *avail_hdr = reinterpret_cast<VirtqAvailHeader *>(resolve_iova_contiguous(
-      driver_addr, sizeof(VirtqAvailHeader) + num * sizeof(uint16_t),
+      driver_addr, sizeof(VirtqAvailHeader) + num * sizeof(uint16_t) + extra,
       kVduseAccessRo));
   auto *used_hdr = reinterpret_cast<VirtqUsedHeader *>(resolve_iova_contiguous(
-      device_addr, sizeof(VirtqUsedHeader) + num * sizeof(VirtqUsedElem),
+      device_addr, sizeof(VirtqUsedHeader) + num * sizeof(VirtqUsedElem) + extra,
       kVduseAccessRw));
   if (!descs || !avail_hdr || !used_hdr) {
     LOG_WARN("VDUSE vq ` ring IOVA resolve failed: desc=` avail=` used=`", qidx,
@@ -789,54 +900,67 @@ void VduseVirtioFsServer::handle_vq_kick(uint32_t qidx) {
       reinterpret_cast<uint8_t *>(avail_hdr) + sizeof(VirtqAvailHeader));
   auto *used_ring = reinterpret_cast<VirtqUsedElem *>(
       reinterpret_cast<uint8_t *>(used_hdr) + sizeof(VirtqUsedHeader));
+  const uint16_t *used_event_ptr = ev_idx ? (avail_ring + num) : nullptr;
+  uint16_t *avail_event_ptr =
+      ev_idx ? reinterpret_cast<uint16_t *>(used_ring + num) : nullptr;
 
-  auto complete_one = [this, &vq, qidx, num, used_hdr, used_ring](
-                          uint16_t head, size_t written) {
-    {
-      std::lock_guard<std::mutex> ulk(vq.used_mu);
-      uint16_t cur_used = __atomic_load_n(&used_hdr->idx, __ATOMIC_RELAXED);
-      VirtqUsedElem &ue = used_ring[cur_used % num];
-      ue.id = head;
-      ue.len = static_cast<uint32_t>(written);
-      __atomic_store_n(&used_hdr->idx, static_cast<uint16_t>(cur_used + 1),
-                       __ATOMIC_RELEASE);
+  auto maybe_inject_irq = [this, qidx, avail_hdr, used_event_ptr, ev_idx](
+                              uint16_t old_used, uint16_t new_used) {
+    bool need_irq = true;
+    if (ev_idx && used_event_ptr) {
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      uint16_t used_event = __atomic_load_n(used_event_ptr, __ATOMIC_ACQUIRE);
+      need_irq = vring_need_event(used_event, new_used, old_used);
+    } else {
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      uint16_t aflags = __atomic_load_n(&avail_hdr->flags, __ATOMIC_ACQUIRE);
+      need_irq = (aflags & kVirtqAvailFNoInterrupt) == 0;
+    }
+    if (!need_irq) {
+      irq_suppressed_.fetch_add(1, std::memory_order_relaxed);
+      return;
     }
     uint32_t q = qidx;
     if (::ioctl(dev_fd_, kIoctlVduseVqInjectIrq, &q) == 0) {
       irq_injects_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      LOG_WARN("VDUSE_VQ_INJECT_IRQ failed for vq `: errno=`", qidx, errno);
     }
   };
 
+  auto complete_one = [&vq, num, used_hdr, used_ring, maybe_inject_irq](
+                          uint16_t head, size_t written) {
+    uint16_t old_used = 0;
+    uint16_t new_used = 0;
+    {
+      std::lock_guard<std::mutex> ulk(vq.used_mu);
+      old_used = __atomic_load_n(&used_hdr->idx, __ATOMIC_RELAXED);
+      VirtqUsedElem &ue = used_ring[old_used % num];
+      ue.id = head;
+      ue.len = static_cast<uint32_t>(written);
+      new_used = static_cast<uint16_t>(old_used + 1);
+      __atomic_store_n(&used_hdr->idx, new_used, __ATOMIC_RELEASE);
+    }
+    maybe_inject_irq(old_used, new_used);
+  };
+
   size_t inline_processed = 0;
+  uint16_t inline_old_used = 0;
+  uint16_t inline_new_used = 0;
   uint16_t cur_avail = __atomic_load_n(&avail_hdr->idx, __ATOMIC_ACQUIRE);
   while (vq.last_avail_idx != cur_avail) {
     uint16_t head = avail_ring[vq.last_avail_idx % num];
     vq.last_avail_idx++;
     reconnect_state_.store_avail_idx(qidx, vq.last_avail_idx);
+    if (avail_event_ptr) {
+      __atomic_store_n(avail_event_ptr, vq.last_avail_idx, __ATOMIC_RELEASE);
+    }
 
     std::vector<struct iovec> in_iovs;
     std::vector<struct iovec> out_iovs;
     in_iovs.reserve(4);
     out_iovs.reserve(18);
-    uint16_t idx = head;
-    uint32_t hops = 0;
-    bool ok = true;
-    while (hops++ < num) {
-      if (idx >= num) {
-        ok = false;
-        break;
-      }
-      const VirtqDesc &d = descs[idx];
-      bool is_write = (d.flags & kVirtqDescFWrite) != 0;
-      if (!resolve_iova_slices(d.addr, d.len,
-                               is_write ? kVduseAccessWo : kVduseAccessRo,
-                               is_write ? &out_iovs : &in_iovs)) {
-        ok = false;
-        break;
-      }
-      if ((d.flags & kVirtqDescFNext) == 0) break;
-      idx = d.next;
-    }
+    bool ok = resolve_vduse_desc_chain(descs, num, head, &in_iovs, &out_iovs);
 
     // Peek opcode: FUSE_INIT (26) and FUSE_DESTROY (38) never touch OssFs and
     // execute inline with sub-microsecond latency.
@@ -860,11 +984,12 @@ void VduseVirtioFsServer::handle_vq_kick(uint32_t qidx) {
       {
         std::lock_guard<std::mutex> ulk(vq.used_mu);
         uint16_t cur_used = __atomic_load_n(&used_hdr->idx, __ATOMIC_RELAXED);
+        if (inline_processed == 0) inline_old_used = cur_used;
         VirtqUsedElem &ue = used_ring[cur_used % num];
         ue.id = head;
         ue.len = static_cast<uint32_t>(written);
-        __atomic_store_n(&used_hdr->idx, static_cast<uint16_t>(cur_used + 1),
-                         __ATOMIC_RELEASE);
+        inline_new_used = static_cast<uint16_t>(cur_used + 1);
+        __atomic_store_n(&used_hdr->idx, inline_new_used, __ATOMIC_RELEASE);
       }
       inline_processed++;
     } else {
@@ -889,45 +1014,98 @@ void VduseVirtioFsServer::handle_vq_kick(uint32_t qidx) {
   }
 
   if (inline_processed > 0) {
-    uint32_t q = qidx;
-    if (::ioctl(dev_fd_, kIoctlVduseVqInjectIrq, &q) == 0) {
-      irq_injects_.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      LOG_WARN("VDUSE_VQ_INJECT_IRQ failed for vq `: errno=`", qidx, errno);
-    }
+    maybe_inject_irq(inline_old_used, inline_new_used);
+  }
+}
+
+void VduseVirtioFsServer::arm_vq_avail_event(uint32_t qidx) {
+  if (!event_idx_enabled_.load(std::memory_order_acquire)) return;
+  if (qidx >= vqs_.size()) return;
+  auto &vq = *vqs_[qidx];
+  uint32_t num = 0;
+  uint64_t driver_addr = 0;
+  uint64_t device_addr = 0;
+  {
+    std::lock_guard<std::mutex> lk(vq.info_mu);
+    if (!vq.ready.load(std::memory_order_acquire) || vq.num == 0) return;
+    num = vq.num;
+    driver_addr = vq.driver_addr;
+    device_addr = vq.device_addr;
+  }
+  auto *avail_hdr = reinterpret_cast<VirtqAvailHeader *>(resolve_iova_contiguous(
+      driver_addr, sizeof(VirtqAvailHeader) + (num + 1) * sizeof(uint16_t),
+      kVduseAccessRo));
+  auto *used_hdr = reinterpret_cast<VirtqUsedHeader *>(resolve_iova_contiguous(
+      device_addr,
+      sizeof(VirtqUsedHeader) + num * sizeof(VirtqUsedElem) + sizeof(uint16_t),
+      kVduseAccessRw));
+  if (!avail_hdr || !used_hdr) return;
+  auto *avail_event = reinterpret_cast<uint16_t *>(
+      reinterpret_cast<uint8_t *>(used_hdr) + sizeof(VirtqUsedHeader) +
+      num * sizeof(VirtqUsedElem));
+  __atomic_store_n(avail_event, vq.last_avail_idx, __ATOMIC_SEQ_CST);
+  uint16_t cur_avail = __atomic_load_n(&avail_hdr->idx, __ATOMIC_ACQUIRE);
+  if (cur_avail != vq.last_avail_idx) {
+    handle_vq_kick(qidx);
   }
 }
 
 void VduseVirtioFsServer::ctrl_event_loop() {
-  struct pollfd pfds[2] {};
-  pfds[0].fd = stop_fd_;
-  pfds[0].events = POLLIN;
-  pfds[1].fd = dev_fd_;
-  pfds[1].events = POLLIN;
+  int epfd = ::epoll_create1(EPOLL_CLOEXEC);
+  if (epfd < 0) return;
+  struct epoll_event ev {};
+  ev.events = EPOLLIN;
+  ev.data.fd = stop_fd_;
+  (void)::epoll_ctl(epfd, EPOLL_CTL_ADD, stop_fd_, &ev);
+  ev.events = EPOLLIN;
+  ev.data.fd = dev_fd_;
+  (void)::epoll_ctl(epfd, EPOLL_CTL_ADD, dev_fd_, &ev);
+
+  struct epoll_event events[4];
   while (running_.load(std::memory_order_acquire)) {
-    int n = ::poll(pfds, 2, 200);
+    int n = ::epoll_wait(epfd, events, 4, 200);
     if (n <= 0) continue;
-    if (pfds[0].revents & POLLIN) return;
-    if (pfds[1].revents & POLLIN) {
-      handle_control_request();
+    for (int i = 0; i < n; ++i) {
+      if (events[i].data.fd == stop_fd_) {
+        ::close(epfd);
+        return;
+      }
+      if (events[i].data.fd == dev_fd_) {
+        handle_control_request();
+      }
     }
   }
+  ::close(epfd);
 }
 
 void VduseVirtioFsServer::vq_event_loop(uint32_t qidx) {
-  struct pollfd pfds[2] {};
-  pfds[0].fd = stop_fd_;
-  pfds[0].events = POLLIN;
-  pfds[1].fd = vqs_[qidx]->kick_fd;
-  pfds[1].events = POLLIN;
+  int epfd = ::epoll_create1(EPOLL_CLOEXEC);
+  if (epfd < 0) return;
+  struct epoll_event ev {};
+  ev.events = EPOLLIN;
+  ev.data.fd = stop_fd_;
+  (void)::epoll_ctl(epfd, EPOLL_CTL_ADD, stop_fd_, &ev);
+  int kfd = vqs_[qidx]->kick_fd;
+  ev.events = EPOLLIN;
+  ev.data.fd = kfd;
+  (void)::epoll_ctl(epfd, EPOLL_CTL_ADD, kfd, &ev);
+
+  struct epoll_event events[4];
   while (running_.load(std::memory_order_acquire)) {
-    int n = ::poll(pfds, 2, 200);
+    arm_vq_avail_event(qidx);
+    int n = ::epoll_wait(epfd, events, 4, 200);
     if (n <= 0) continue;
-    if (pfds[0].revents & POLLIN) return;
-    if (pfds[1].revents & POLLIN) {
-      handle_vq_kick(qidx);
+    for (int i = 0; i < n; ++i) {
+      if (events[i].data.fd == stop_fd_) {
+        ::close(epfd);
+        return;
+      }
+      if (events[i].data.fd == kfd) {
+        handle_vq_kick(qidx);
+      }
     }
   }
+  ::close(epfd);
 }
 
 VduseVirtioFsServer::Stats VduseVirtioFsServer::stats() const {
@@ -937,13 +1115,35 @@ VduseVirtioFsServer::Stats VduseVirtioFsServer::stats() const {
     s.bytes_in = dispatcher_->bytes_in();
     s.bytes_out = dispatcher_->bytes_out();
     s.errors = dispatcher_->errors();
+    s.scatter_zero_copy_ops = dispatcher_->scatter_zero_copy_ops();
   }
   s.control_msgs = control_msgs_.load(std::memory_order_relaxed);
   s.iotlb_misses = iotlb_misses_.load(std::memory_order_relaxed);
   s.iotlb_evictions = iotlb_evictions_.load(std::memory_order_relaxed);
   s.irq_injects = irq_injects_.load(std::memory_order_relaxed);
+  s.irq_suppressed = irq_suppressed_.load(std::memory_order_relaxed);
+  s.indirect_descs = indirect_descs_.load(std::memory_order_relaxed);
   s.reconnected = reconnected_;
   return s;
+}
+
+FuseTransportStats VduseVirtioFsServer::transport_stats() const {
+  auto st = stats();
+  FuseTransportStats out;
+  out.kind = FuseTransportKind::kVduse;
+  out.running = running();
+  out.reconnected = st.reconnected;
+  out.active_queues = vq_num_;
+  out.requests_total = st.requests_total;
+  out.bytes_in = st.bytes_in;
+  out.bytes_out = st.bytes_out;
+  out.errors = st.errors;
+  out.control_msgs = st.control_msgs;
+  out.irq_or_call_signals = st.irq_injects;
+  out.irq_suppressed = st.irq_suppressed;
+  out.indirect_descs = st.indirect_descs;
+  out.scatter_zero_copy_ops = st.scatter_zero_copy_ops;
+  return out;
 }
 
 }  // namespace virtiofs

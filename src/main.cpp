@@ -57,6 +57,7 @@
 #include "common/ssl_probe.h"
 #include "common/utils.h"
 #include "common/vduse_virtiofs_server.h"
+#include "common/vhost_user_fs_server.h"
 #include "fs/disk_cache_env.h"
 #include "fs/fs.h"
 #include "fs/vduse_bridge.h"
@@ -1190,6 +1191,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   OssFileSystem::OssFsOptions fs_options;
   std::unique_ptr<IFileSystemFuseLL> fs;
   OssFileSystem::OssFs *oss_fs_raw = nullptr;
+  std::unique_ptr<OssFileSystem::NativeFuseTransportView> native_transport_view;
   bool did_upgrade_handoff = false;
   auto http_server_thread_deleter = [](std::thread *t) {
     if (t) {
@@ -1326,7 +1328,9 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         bridge.make_direct_handler(), /*auto_attach_vdpa=*/true, &verr,
         [&bridge](std::function<void()> fn) {
           bridge.submit_async(std::move(fn));
-        });
+        },
+        /*allow_reconnect=*/true, /*reconnect_state_path=*/"",
+        bridge.make_direct_iov_handler());
     if (vr != 0) {
       LOG_ERROR("VduseVirtioFsServer::start failed: ` (`)", verr, vr);
       bridge.stop();
@@ -1365,17 +1369,21 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       }
     }
 
+    const std::string vduse_mount_id = "pid-" + std::to_string(::getpid());
     {
       OssFileSystem::MountInstanceDescriptor mdesc;
-      mdesc.mount_id = "pid-" + std::to_string(::getpid());
+      mdesc.mount_id = vduse_mount_id;
       mdesc.mountpoint = mnt_path;
       mdesc.backend =
           !FLAGS_cloud_drive_config.empty() ? "clouddrive" : "oss";
       mdesc.bucket = FLAGS_oss_bucket;
+      mdesc.transport_endpoint = vduse_srv.transport_endpoint();
       mdesc.transport = OssFileSystem::FuseTransportKind::kVduse;
       mdesc.readonly = FLAGS_ro;
       (void)OssFileSystem::MountInstanceManager::global().register_mount(
           std::move(mdesc));
+      OssFileSystem::MountInstanceManager::global().attach_transport(
+          vduse_mount_id, &vduse_srv);
     }
 
     g_vduse_stop_requested = 0;
@@ -1414,13 +1422,114 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     auto vstats = vduse_srv.stats();
     LOG_INFO(
         "VDUSE Virtio-FS session stats: reqs=` ctrl=` iotlb_miss=` irqs=` "
-        "in_bytes=` out_bytes=` errs=`",
+        "irq_sup=` indirect=` scatter_zc=` in_bytes=` out_bytes=` errs=`",
         vstats.requests_total, vstats.control_msgs, vstats.iotlb_misses,
-        vstats.irq_injects, vstats.bytes_in, vstats.bytes_out, vstats.errors);
+        vstats.irq_injects, vstats.irq_suppressed, vstats.indirect_descs,
+        vstats.scatter_zero_copy_ops, vstats.bytes_in, vstats.bytes_out,
+        vstats.errors);
+    OssFileSystem::MountInstanceManager::global().unregister_mount(
+        vduse_mount_id);
     vduse_srv.stop();
     bridge.stop();
     vduse_slot_table.close();
     ::unlink(vduse_slot_path.c_str());
+    err = 0;
+    goto exit;
+  }
+
+  // Production QEMU / Cloud-Hypervisor / Kata `vhost-user-fs` transport
+  // (zero /dev/fuse, guest VMs mount via `mount -t virtiofs <tag> /mnt`).
+  if (!FLAGS_vhost_user_socket.empty()) {
+    std::string tag =
+        FLAGS_vhost_user_tag.empty() ? "ossfs2" : FLAGS_vhost_user_tag;
+    OssFileSystem::OssFsVirtioBridge bridge(oss_fs_raw);
+    uint32_t bridge_workers =
+        std::clamp<uint32_t>(FLAGS_vhost_user_queues * 2, 4, 16);
+    bridge.start(bridge_workers);
+
+    OssFileSystem::virtiofs::VhostUserFsServer vhost_srv;
+    std::string verr;
+    int vr = vhost_srv.start(
+        FLAGS_vhost_user_socket, tag, FLAGS_vhost_user_queues,
+        bridge.make_direct_handler(), &verr,
+        [&bridge](std::function<void()> fn) {
+          bridge.submit_async(std::move(fn));
+        },
+        bridge.make_direct_iov_handler());
+    if (vr != 0) {
+      LOG_ERROR("VhostUserFsServer::start failed: ` (`)", verr, vr);
+      bridge.stop();
+      err = vr;
+      goto exit;
+    }
+
+    const std::string vhost_mount_id = "pid-" + std::to_string(::getpid());
+    {
+      OssFileSystem::MountInstanceDescriptor mdesc;
+      mdesc.mount_id = vhost_mount_id;
+      mdesc.mountpoint =
+          !g_mountpoint.empty() ? g_mountpoint : ("virtiofs:" + tag);
+      mdesc.backend =
+          !FLAGS_cloud_drive_config.empty() ? "clouddrive" : "oss";
+      mdesc.bucket = FLAGS_oss_bucket;
+      mdesc.transport_endpoint = vhost_srv.transport_endpoint();
+      mdesc.transport = OssFileSystem::FuseTransportKind::kVhostUser;
+      mdesc.readonly = FLAGS_ro;
+      (void)OssFileSystem::MountInstanceManager::global().register_mount(
+          std::move(mdesc));
+      OssFileSystem::MountInstanceManager::global().attach_transport(
+          vhost_mount_id, &vhost_srv);
+    }
+
+    g_vduse_stop_requested = 0;
+    struct sigaction vsa {};
+    vsa.sa_handler = vduse_stop_signal_handler;
+    sigemptyset(&vsa.sa_mask);
+    vsa.sa_flags = 0;
+    ::sigaction(SIGINT, &vsa, nullptr);
+    ::sigaction(SIGTERM, &vsa, nullptr);
+
+    LOG_INFO(
+        "Listening vhost-user-fs backend (zero /dev/fuse): socket=` tag=` "
+        "queues=`",
+        FLAGS_vhost_user_socket, tag, FLAGS_vhost_user_queues);
+
+    completed = 0;
+    if (!FLAGS_f) {
+      ssize_t wn = ::write(pipefd, &completed, sizeof(completed));
+      (void)wn;
+    }
+
+    while (!g_vduse_stop_requested) {
+      ::usleep(50000);
+    }
+
+    LOG_INFO("Stopping vhost-user-fs backend on `...", FLAGS_vhost_user_socket);
+    OssFileSystem::MountInstanceManager::global().unregister_mount(
+        vhost_mount_id);
+    auto vstats = vhost_srv.stats();
+    LOG_INFO(
+        "vhost-user-fs session stats: reqs=` ctrl=` sessions=` calls=` "
+        "call_sup=` indirect=` scatter_zc=` in_bytes=` out_bytes=` errs=`",
+        vstats.requests_total, vstats.control_msgs, vstats.client_sessions,
+        vstats.call_signals, vstats.call_suppressed, vstats.indirect_descs,
+        vstats.scatter_zero_copy_ops, vstats.bytes_in, vstats.bytes_out,
+        vstats.errors);
+    vhost_srv.stop();
+    if (oss_fs_raw != nullptr) {
+      std::thread flush_th([&]() {
+        photon::block_all_signal();
+        photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
+        DEFER(photon::fini());
+        int fr = oss_fs_raw->flush_all_dirty_inodes();
+        if (fr < 0) {
+          LOG_WARN("vhost-user-fs shutdown flush_all_dirty_inodes returned `",
+                   fr);
+        }
+      });
+      flush_th.join();
+    }
+    bridge.stop();
     err = 0;
     goto exit;
   }
@@ -1555,21 +1664,39 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     LOG_INFO("[MountTiming] fuse session setup and mount completed in ` us",
              elapsed);
     {
+      const std::string native_mount_id = "pid-" + std::to_string(::getpid());
+      const auto native_kind =
+          get_fuse_runtime_telemetry().uring_negotiated
+              ? OssFileSystem::FuseTransportKind::kFuseIoUring
+              : OssFileSystem::FuseTransportKind::kNativeFuse;
+      native_transport_view =
+          std::make_unique<OssFileSystem::NativeFuseTransportView>(
+              native_kind, "/dev/fuse", []() {
+                auto tel = get_fuse_runtime_telemetry();
+                OssFileSystem::FuseTransportStats ts;
+                ts.kind = tel.uring_negotiated
+                              ? OssFileSystem::FuseTransportKind::kFuseIoUring
+                              : OssFileSystem::FuseTransportKind::kNativeFuse;
+                ts.running = true;
+                ts.active_queues = tel.uring_negotiated ? 1u : 1u;
+                ts.requests_total = tel.uring_ops + tel.dev_fuse_ops;
+                return ts;
+              });
       OssFileSystem::MountInstanceDescriptor mdesc;
-      mdesc.mount_id = "pid-" + std::to_string(::getpid());
+      mdesc.mount_id = native_mount_id;
       mdesc.mountpoint =
           g_mountpoint.empty() ? std::string(fuse_opts.mountpoint ? fuse_opts.mountpoint : "")
                                : g_mountpoint;
       mdesc.backend =
           !FLAGS_cloud_drive_config.empty() ? "clouddrive" : "oss";
       mdesc.bucket = FLAGS_oss_bucket;
-      mdesc.transport =
-          get_fuse_runtime_telemetry().uring_negotiated
-              ? OssFileSystem::FuseTransportKind::kFuseIoUring
-              : OssFileSystem::FuseTransportKind::kNativeFuse;
+      mdesc.transport_endpoint = "/dev/fuse";
+      mdesc.transport = native_kind;
       mdesc.readonly = FLAGS_ro;
       (void)OssFileSystem::MountInstanceManager::global().register_mount(
           std::move(mdesc));
+      OssFileSystem::MountInstanceManager::global().attach_transport(
+          native_mount_id, native_transport_view.get());
     }
   }
 
@@ -2298,6 +2425,7 @@ sighandler_error:
 exit:
   OssFileSystem::MountInstanceManager::global().unregister_mount(
       "pid-" + std::to_string(::getpid()));
+  native_transport_view.reset();
   OssFileSystem::clouddrive::set_fuse_telemetry_provider(nullptr);
   oss_fs_raw = nullptr;
   is_stopping.store(true, std::memory_order_release);
@@ -3315,10 +3443,28 @@ int main(int argc, char *argv[]) {
       }
     }
 
+    if (!FLAGS_vduse_dev.empty() && !FLAGS_vhost_user_socket.empty()) {
+      fprintf(stderr,
+              "ERROR: --vduse_dev and --vhost_user_socket are mutually "
+              "exclusive\n");
+      return -1;
+    }
+
     const bool vduse_reconnecting =
         !FLAGS_vduse_dev.empty() &&
         (::access(("/dev/vduse/" + FLAGS_vduse_dev).c_str(), F_OK) == 0);
-    if (FLAGS_fuse_device_fd < 0 && vduse_reconnecting) {
+    if (!FLAGS_vhost_user_socket.empty()) {
+      // vhost-user-fs exposes a Unix socket to a guest VMM (QEMU / Kata /
+      // Cloud-Hypervisor) rather than mounting on a local host directory.
+      g_mountpoint.clear();
+      if (mountpoint.empty() && fuse_argc >= 2) {
+        // Drop the empty placeholder mountpoint arg before fuse_parse_cmdline.
+        for (int i = 1; i + 1 < fuse_argc; ++i) {
+          fuse_args[i] = fuse_args[i + 1];
+        }
+        --fuse_argc;
+      }
+    } else if (FLAGS_fuse_device_fd < 0 && vduse_reconnecting) {
       // VDUSE reconnect after SIGKILL: the virtiofs mountpoint is ALREADY live
       // and any stat()/realpath()/opendir() on it would block waiting for this
       // daemon to reconnect to /dev/vduse/<dev>. Preserve the raw path directly.

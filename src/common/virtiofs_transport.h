@@ -33,6 +33,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -129,7 +130,7 @@ constexpr unsigned long kVduseGetApiVersionIoctl =
 constexpr unsigned long kVduseSetApiVersionIoctl =
     _IOW(kVduseBase, 0x01, uint64_t);
 
-// QEMU / Cloud-Hypervisor vhost-user protocol wire constants.
+// QEMU / Cloud-Hypervisor / Kata vhost-user protocol wire constants.
 constexpr uint32_t kVhostUserVersion = 0x1;
 constexpr uint32_t kVhostUserReplyMask = 0x4;
 constexpr uint32_t kVhostUserNeedReply = 0x8;
@@ -137,22 +138,40 @@ constexpr uint32_t kVhostUserNeedReply = 0x8;
 constexpr uint32_t kVhostUserGetFeatures = 1;
 constexpr uint32_t kVhostUserSetFeatures = 2;
 constexpr uint32_t kVhostUserSetOwner = 3;
+constexpr uint32_t kVhostUserResetOwner = 4;
 constexpr uint32_t kVhostUserSetMemTable = 5;
 constexpr uint32_t kVhostUserSetVringNum = 8;
 constexpr uint32_t kVhostUserSetVringAddr = 9;
 constexpr uint32_t kVhostUserSetVringBase = 10;
+constexpr uint32_t kVhostUserGetVringBase = 11;
 constexpr uint32_t kVhostUserSetVringKick = 12;
 constexpr uint32_t kVhostUserSetVringCall = 13;
+constexpr uint32_t kVhostUserSetVringErr = 14;
 constexpr uint32_t kVhostUserGetProtocolFeatures = 15;
 constexpr uint32_t kVhostUserSetProtocolFeatures = 16;
 constexpr uint32_t kVhostUserGetQueueNum = 17;
+constexpr uint32_t kVhostUserSetVringEnable = 18;
 constexpr uint32_t kVhostUserGetConfig = 24;
+constexpr uint32_t kVhostUserResetDevice = 34;
+constexpr uint32_t kVhostUserGetMaxMemslots = 36;
+constexpr uint32_t kVhostUserAddMemReg = 37;
+constexpr uint32_t kVhostUserRemMemReg = 38;
+constexpr uint32_t kVhostUserSetStatus = 39;
+constexpr uint32_t kVhostUserGetStatus = 40;
 
 constexpr uint64_t kVhostUserProtocolFMq = 1ULL << 0;
 constexpr uint64_t kVhostUserProtocolFReplyAck = 1ULL << 3;
 constexpr uint64_t kVhostUserProtocolFConfig = 1ULL << 9;
-constexpr uint64_t kVirtioFVersion1 = 1ULL << 32;
+constexpr uint64_t kVhostUserProtocolFResetDevice = 1ULL << 13;
+constexpr uint64_t kVhostUserProtocolFConfigureMemSlots = 1ULL << 15;
+constexpr uint64_t kVhostUserProtocolFStatus = 1ULL << 16;
+
+constexpr uint64_t kVirtioRingFIndirectDesc = 1ULL << 28;
+constexpr uint64_t kVirtioRingFEventIdx = 1ULL << 29;
 constexpr uint64_t kVhostUserFProtocolFeatures = 1ULL << 30;
+constexpr uint64_t kVirtioFVersion1 = 1ULL << 32;
+
+constexpr uint64_t kVhostUserMaxMemSlots = 64;
 
 struct __attribute__((packed)) VhostUserMsgHeader {
   uint32_t request = 0;
@@ -168,6 +187,13 @@ struct VhostUserMemoryRegion {
   uint64_t userspace_addr = 0;
   uint64_t mmap_offset = 0;
 };
+
+struct VhostUserMemRegMsg {
+  uint64_t padding = 0;
+  VhostUserMemoryRegion region;
+};
+static_assert(sizeof(VhostUserMemRegMsg) == 40,
+              "VhostUserMemRegMsg must be 40 bytes");
 
 struct VhostUserMemoryHeader {
   uint32_t nregions = 0;
@@ -198,6 +224,16 @@ struct __attribute__((packed)) VhostUserConfigPayload {
 // OASIS Virtio Split Virtqueue descriptors (guest shared memory layout).
 constexpr uint16_t kVirtqDescFNext = 1;
 constexpr uint16_t kVirtqDescFWrite = 2;
+constexpr uint16_t kVirtqDescFIndirect = 4;
+constexpr uint16_t kVirtqAvailFNoInterrupt = 1;
+constexpr uint16_t kVirtqUsedFNoNotify = 1;
+
+// OASIS Virtio 1.2 Section 2.7.7 / 2.7.10 EVENT_IDX notification predicate.
+inline bool vring_need_event(uint16_t event_idx, uint16_t new_idx,
+                             uint16_t old_idx) {
+  return static_cast<uint16_t>(new_idx - event_idx - 1) <
+         static_cast<uint16_t>(new_idx - old_idx);
+}
 
 struct VirtqDesc {
   uint64_t addr = 0;  // Guest physical address (GPA)
@@ -227,6 +263,15 @@ struct VirtqUsedHeader {
 using FuseOpcodeHandler = std::function<int(
     const FuseInHeader &in_hdr, const void *in_payload, size_t in_len,
     void *out_payload, size_t out_cap, size_t *out_len)>;
+
+// Optional scatter-gather iovec opcode callback enabling zero-staging-copy
+// FUSE_READ / FUSE_WRITE directly over multi-segment guest DMA pages.
+// Returning -EAGAIN falls back to the contiguous FuseOpcodeHandler.
+using FuseIovHandler = std::function<int(
+    const FuseInHeader &in_hdr, const struct iovec *in_payload_iov,
+    int in_payload_cnt, size_t in_payload_len,
+    const struct iovec *out_payload_iov, int out_payload_cnt,
+    size_t out_payload_cap, size_t *out_len)>;
 
 struct VduseProbeInfo {
   bool control_dev_present = false;
@@ -287,6 +332,7 @@ class VirtioFsDispatcher {
   const VirtioFsConfig &config() const { return config_; }
 
   void set_handler(FuseOpcodeHandler h) { handler_ = std::move(h); }
+  void set_iov_handler(FuseIovHandler h) { iov_handler_ = std::move(h); }
 
   // Processes a single FUSE request delivered via scatter-gather guest iovecs
   // (device-readable `in_iov` -> device-writable `out_iov`).
@@ -304,6 +350,64 @@ class VirtioFsDispatcher {
       return 0;
     }
 
+    // Parse the 40-byte FuseInHeader directly from in_iov without flattening
+    // multi-page write payloads upfront.
+    FuseInHeader in_hdr{};
+    if (in_cnt >= 1 && in_iov[0].iov_len >= sizeof(FuseInHeader)) {
+      std::memcpy(&in_hdr, in_iov[0].iov_base, sizeof(FuseInHeader));
+    } else {
+      copy_from_iovs(in_iov, in_cnt, 0, &in_hdr, sizeof(FuseInHeader));
+    }
+    const size_t in_payload_len = in_total - sizeof(FuseInHeader);
+
+    // Zero-staging-copy scatter-gather fast path for FUSE_READ / FUSE_WRITE
+    // (or any opcode accepted by `iov_handler_`) directly over guest DMA pages.
+    if (iov_handler_ &&
+        (in_hdr.opcode == kFuseOpRead || in_hdr.opcode == kFuseOpWrite) &&
+        out_total >= sizeof(FuseOutHeader)) {
+      struct iovec in_stack[64];
+      std::vector<struct iovec> in_heap;
+      const struct iovec *in_pl = nullptr;
+      int in_pl_cnt = slice_iovs_skip(in_iov, in_cnt, sizeof(FuseInHeader),
+                                      in_stack, 64, &in_heap, &in_pl);
+
+      struct iovec out_stack[64];
+      std::vector<struct iovec> out_heap;
+      const struct iovec *out_pl = nullptr;
+      int out_pl_cnt = slice_iovs_skip(out_iov, out_cnt, sizeof(FuseOutHeader),
+                                       out_stack, 64, &out_heap, &out_pl);
+
+      size_t out_payload_cap = out_total - sizeof(FuseOutHeader);
+      size_t out_payload_len = 0;
+      int rc = iov_handler_(in_hdr, in_pl, in_pl_cnt, in_payload_len, out_pl,
+                            out_pl_cnt, out_payload_cap, &out_payload_len);
+      if (rc != -EAGAIN) {
+        if (rc == 0 && out_payload_len > out_payload_cap) {
+          out_payload_len = out_payload_cap;
+        }
+        if (rc < 0) out_payload_len = 0;
+
+        FuseOutHeader out_hdr{};
+        out_hdr.unique = in_hdr.unique;
+        out_hdr.error = rc;
+        out_hdr.len =
+            static_cast<uint32_t>(sizeof(FuseOutHeader) + out_payload_len);
+        write_to_iovs(out_iov, out_cnt, &out_hdr, sizeof(FuseOutHeader),
+                      nullptr, 0);
+        size_t written = sizeof(FuseOutHeader) + out_payload_len;
+        requests_total_.fetch_add(1, std::memory_order_relaxed);
+        global_virtiofs_requests_total().fetch_add(1,
+                                                   std::memory_order_relaxed);
+        bytes_in_.fetch_add(in_total, std::memory_order_relaxed);
+        bytes_out_.fetch_add(written, std::memory_order_relaxed);
+        if (in_pl_cnt > 1 || out_pl_cnt > 1) {
+          scatter_zero_copy_ops_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (rc < 0) errors_.fetch_add(1, std::memory_order_relaxed);
+        return written;
+      }
+    }
+
     PooledRawBuf in_scratch;
     const uint8_t *in_ptr = nullptr;
     if (in_cnt == 1) {
@@ -319,10 +423,7 @@ class VirtioFsDispatcher {
       in_ptr = in_scratch.data;
     }
 
-    FuseInHeader in_hdr{};
-    std::memcpy(&in_hdr, in_ptr, sizeof(FuseInHeader));
     const void *in_payload = in_ptr + sizeof(FuseInHeader);
-    size_t in_payload_len = in_total - sizeof(FuseInHeader);
 
     // FUSE_FORGET (2) and FUSE_BATCH_FORGET (42) carry zero writable out_iovs.
     if (out_total == 0 && (in_hdr.opcode == 2 || in_hdr.opcode == 42)) {
@@ -369,14 +470,18 @@ class VirtioFsDispatcher {
 
     if (in_hdr.opcode == kFuseOpInit) {
       constexpr uint32_t kFuseAsyncRead = (1u << 0);
+      constexpr uint32_t kFuseAtomicOTrunc = (1u << 3);
       constexpr uint32_t kFuseBigWrites = (1u << 5);
       constexpr uint32_t kFuseDoReaddirplus = (1u << 13);
       constexpr uint32_t kFuseReaddirplusAuto = (1u << 14);
       constexpr uint32_t kFuseAsyncDio = (1u << 15);
+      constexpr uint32_t kFuseParallelDirops = (1u << 18);
       constexpr uint32_t kFuseMaxPages = (1u << 22);
-      const uint32_t want_flags = kFuseAsyncRead | kFuseBigWrites |
-                                  kFuseDoReaddirplus | kFuseReaddirplusAuto |
-                                  kFuseAsyncDio | kFuseMaxPages;
+      constexpr uint32_t kFuseExplicitInvalData = (1u << 25);
+      const uint32_t want_flags =
+          kFuseAsyncRead | kFuseAtomicOTrunc | kFuseBigWrites |
+          kFuseDoReaddirplus | kFuseReaddirplusAuto | kFuseAsyncDio |
+          kFuseParallelDirops | kFuseMaxPages | kFuseExplicitInvalData;
       long page_sz = ::sysconf(_SC_PAGESIZE);
       if (page_sz <= 0) page_sz = 4096;
       uint16_t max_pages = static_cast<uint16_t>(
@@ -454,12 +559,67 @@ class VirtioFsDispatcher {
     return bytes_out_.load(std::memory_order_relaxed);
   }
   uint64_t errors() const { return errors_.load(std::memory_order_relaxed); }
+  uint64_t scatter_zero_copy_ops() const {
+    return scatter_zero_copy_ops_.load(std::memory_order_relaxed);
+  }
 
  private:
   struct PooledRawBuf {
     uint8_t *data = nullptr;
     size_t cap = 0;
   };
+
+  static size_t copy_from_iovs(const struct iovec *iov, int iovcnt,
+                               size_t skip, void *dst, size_t len) {
+    uint8_t *out = static_cast<uint8_t *>(dst);
+    size_t copied = 0;
+    size_t rem_skip = skip;
+    for (int i = 0; i < iovcnt && copied < len; ++i) {
+      if (rem_skip >= iov[i].iov_len) {
+        rem_skip -= iov[i].iov_len;
+        continue;
+      }
+      size_t avail = iov[i].iov_len - rem_skip;
+      size_t take = std::min(avail, len - copied);
+      std::memcpy(out + copied,
+                  static_cast<const uint8_t *>(iov[i].iov_base) + rem_skip,
+                  take);
+      copied += take;
+      rem_skip = 0;
+    }
+    return copied;
+  }
+
+  static int slice_iovs_skip(const struct iovec *src, int src_cnt, size_t skip,
+                             struct iovec *stack_buf, int stack_cap,
+                             std::vector<struct iovec> *heap_buf,
+                             const struct iovec **out_ptr) {
+    int count = 0;
+    size_t rem_skip = skip;
+    for (int i = 0; i < src_cnt; ++i) {
+      if (rem_skip >= src[i].iov_len) {
+        rem_skip -= src[i].iov_len;
+        continue;
+      }
+      struct iovec seg {
+        static_cast<uint8_t *>(src[i].iov_base) + rem_skip,
+            src[i].iov_len - rem_skip
+      };
+      rem_skip = 0;
+      if (seg.iov_len == 0) continue;
+      if (heap_buf->empty() && count < stack_cap) {
+        stack_buf[count++] = seg;
+      } else {
+        if (heap_buf->empty()) {
+          heap_buf->assign(stack_buf, stack_buf + count);
+        }
+        heap_buf->push_back(seg);
+        count = static_cast<int>(heap_buf->size());
+      }
+    }
+    *out_ptr = heap_buf->empty() ? stack_buf : heap_buf->data();
+    return count;
+  }
 
   PooledRawBuf borrow_buf(size_t need) {
     if (need == 0) return {};
@@ -525,11 +685,13 @@ class VirtioFsDispatcher {
   VirtioFsConfig config_;
   uint32_t num_queues_ = 1;
   FuseOpcodeHandler handler_;
+  FuseIovHandler iov_handler_;
   std::atomic<bool> initialized_{false};
   std::atomic<uint64_t> requests_total_{0};
   std::atomic<uint64_t> bytes_in_{0};
   std::atomic<uint64_t> bytes_out_{0};
   std::atomic<uint64_t> errors_{0};
+  std::atomic<uint64_t> scatter_zero_copy_ops_{0};
   std::mutex buf_pool_mu_;
   std::vector<PooledRawBuf> buf_pool_;
 };
@@ -555,13 +717,18 @@ class VduseVirtioFsTransport {
   VirtioFsDispatcher dispatcher_;
 };
 
-// Concrete QEMU / Cloud-Hypervisor `vhost-user-fs` transport engine supporting:
-//   - Real AF_UNIX SOCK_STREAM + SCM_RIGHTS control protocol
-//   - Guest shared memory (`memfd`) GPA -> host HVA translation table
-//   - Split Virtqueue (VirtqDesc / VirtqAvail / VirtqUsed) zero-copy FUSE
-//     execution directly over guest memory + eventfd call completion signaling.
+// Concrete QEMU / Cloud-Hypervisor / Kata `vhost-user-fs` transport engine:
+//   - Full AF_UNIX SOCK_STREAM + SCM_RIGHTS control protocol (SET_MEM_TABLE,
+//     ADD_MEM_REG/REM_MEM_REG, GET_MAX_MEMSLOTS, SET_VRING_ENABLE/ERR,
+//     GET_VRING_BASE, RESET_OWNER/RESET_DEVICE, SET/GET_STATUS, GET_CONFIG)
+//   - Guest shared memory (`memfd`) GPA/UVA -> host HVA translation table
+//   - Split Virtqueue + Indirect Descriptors (`VRING_DESC_F_INDIRECT`) +
+//     `VIRTIO_RING_F_EVENT_IDX` interrupt coalescing + async Photon dispatch.
 class VhostUserFsTransport {
  public:
+  using AsyncSubmitFn = std::function<void(std::function<void()>)>;
+  using VringUpdateCallback = std::function<void(uint32_t qidx)>;
+
   struct MappedMemoryRegion {
     uint64_t guest_phys_addr = 0;
     uint64_t memory_size = 0;
@@ -580,13 +747,22 @@ class VhostUserFsTransport {
     uint16_t last_avail_idx = 0;
     int kick_fd = -1;
     int call_fd = -1;
+    int err_fd = -1;
+    bool enabled = true;
+    bool enable_explicitly_set = false;
+    std::mutex avail_mu;
+    std::mutex used_mu;
   };
 
   VhostUserFsTransport(std::string fs_tag, uint32_t num_queues = 2,
                        FuseOpcodeHandler handler = nullptr)
       : num_queues_(std::max<uint32_t>(1, num_queues)),
-        dispatcher_(std::move(fs_tag), num_queues_, std::move(handler)),
-        vrings_(num_queues_ + 1) {}  // queue 0 = hiprio, 1..N = request queues
+        dispatcher_(std::move(fs_tag), num_queues_, std::move(handler)) {
+    vrings_.reserve(num_queues_ + 1);
+    for (uint32_t i = 0; i < num_queues_ + 1; ++i) {
+      vrings_.push_back(std::make_unique<VringState>());
+    }
+  }
 
   ~VhostUserFsTransport() { cleanup(); }
 
@@ -598,48 +774,74 @@ class VhostUserFsTransport {
   }
   VirtioFsDispatcher &dispatcher() { return dispatcher_; }
   const VirtioFsDispatcher &dispatcher() const { return dispatcher_; }
+  uint32_t vring_count() const { return static_cast<uint32_t>(vrings_.size()); }
+
+  void set_vring_update_callback(VringUpdateCallback cb) {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    on_vring_update_ = std::move(cb);
+  }
+
+  void drain_in_flight() const {
+    for (int i = 0; i < 5000 && in_flight_.load(std::memory_order_acquire) > 0;
+         ++i) {
+      ::usleep(1000);
+    }
+  }
 
   void cleanup() {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::shared_mutex> lk(mu_);
     for (auto &vr : vrings_) {
-      if (vr.kick_fd >= 0) {
-        ::close(vr.kick_fd);
-        vr.kick_fd = -1;
-      }
-      if (vr.call_fd >= 0) {
-        ::close(vr.call_fd);
-        vr.call_fd = -1;
-      }
+      vr->enabled = false;
     }
-    for (auto &r : mem_regions_) {
-      if (r.host_va && r.mmap_len > 0) {
-        ::munmap(r.host_va, r.mmap_len);
-      }
-      if (r.fd >= 0) ::close(r.fd);
-    }
-    mem_regions_.clear();
+    drain_in_flight();
+    reset_vrings_locked(/*reset_enable_default=*/true);
+    unmap_all_regions_locked();
+    owner_set_ = false;
+    device_status_ = 0;
   }
 
   // Translates a guest physical address (GPA) to host virtual address (HVA).
   uint8_t *translate_gpa(uint64_t gpa, size_t len) const {
-    for (const auto &r : mem_regions_) {
-      if (gpa >= r.guest_phys_addr &&
-          gpa + len <= r.guest_phys_addr + r.memory_size) {
-        return r.host_va + r.mmap_offset + (gpa - r.guest_phys_addr);
-      }
-    }
-    return nullptr;
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return translate_gpa_locked(gpa, len);
   }
 
   // Translates a QEMU userspace address (from SET_VRING_ADDR) to our host VA.
   uint8_t *translate_uva(uint64_t uva, size_t len) const {
-    for (const auto &r : mem_regions_) {
-      if (uva >= r.userspace_addr &&
-          uva + len <= r.userspace_addr + r.memory_size) {
-        return r.host_va + r.mmap_offset + (uva - r.userspace_addr);
-      }
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return translate_uva_locked(uva, len);
+  }
+
+  // Returns a dup'd O_NONBLOCK|O_CLOEXEC fd for vring `qidx`'s kick eventfd
+  // (or -1 if not yet configured / disabled). Caller owns the returned fd.
+  int dup_vring_kick_fd(uint32_t qidx) const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    if (qidx >= vrings_.size()) return -1;
+    const auto &vr = *vrings_[qidx];
+    if (!vr.enabled || vr.kick_fd < 0) return -1;
+    int dfd = ::fcntl(vr.kick_fd, F_DUPFD_CLOEXEC, 0);
+    if (dfd >= 0) {
+      int fl = ::fcntl(dfd, F_GETFL, 0);
+      if (fl >= 0) ::fcntl(dfd, F_SETFL, fl | O_NONBLOCK);
     }
-    return nullptr;
+    return dfd;
+  }
+
+  bool is_vring_ready(uint32_t qidx) const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    if (qidx >= vrings_.size()) return false;
+    const auto &vr = *vrings_[qidx];
+    return vr.enabled && vr.num > 0 && vr.desc_user_addr != 0 &&
+           vr.avail_user_addr != 0 && vr.used_user_addr != 0;
+  }
+
+  uint32_t active_vring_count() const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    uint32_t cnt = 0;
+    for (const auto &vr : vrings_) {
+      if (vr->enabled && vr->num > 0 && vr->desc_user_addr != 0) ++cnt;
+    }
+    return cnt;
   }
 
   // Receives and handles ONE vhost-user control message from `sock_fd`
@@ -662,262 +864,692 @@ class VhostUserFsTransport {
       fds.clear();
     };
 
-    std::lock_guard<std::mutex> lk(mu_);
-    switch (hdr.request) {
-      case kVhostUserGetFeatures: {
-        close_unused_fds();
-        uint64_t feats = kVirtioFVersion1 | kVhostUserFProtocolFeatures;
-        return send_reply(sock_fd, hdr.request, &feats, sizeof(feats));
-      }
-      case kVhostUserSetFeatures: {
-        close_unused_fds();
-        if (payload.size() >= sizeof(uint64_t)) {
-          std::memcpy(&negotiated_features_, payload.data(), sizeof(uint64_t));
-        }
-        return maybe_reply_ack(sock_fd, hdr, 0);
-      }
-      case kVhostUserGetProtocolFeatures: {
-        close_unused_fds();
-        uint64_t pf = kVhostUserProtocolFMq | kVhostUserProtocolFConfig |
-                      kVhostUserProtocolFReplyAck;
-        return send_reply(sock_fd, hdr.request, &pf, sizeof(pf));
-      }
-      case kVhostUserSetProtocolFeatures: {
-        close_unused_fds();
-        if (payload.size() >= sizeof(uint64_t)) {
-          std::memcpy(&protocol_features_, payload.data(), sizeof(uint64_t));
-        }
-        return maybe_reply_ack(sock_fd, hdr, 0);
-      }
-      case kVhostUserGetQueueNum: {
-        close_unused_fds();
-        uint64_t qn = vrings_.size();
-        return send_reply(sock_fd, hdr.request, &qn, sizeof(qn));
-      }
-      case kVhostUserSetOwner: {
-        close_unused_fds();
-        owner_set_ = true;
-        return maybe_reply_ack(sock_fd, hdr, 0);
-      }
-      case kVhostUserSetMemTable: {
-        if (payload.size() < sizeof(VhostUserMemoryHeader)) {
+    control_msgs_.fetch_add(1, std::memory_order_relaxed);
+    uint32_t notify_qidx = UINT32_MAX;
+    bool notify_all = false;
+    VringUpdateCallback cb_copy;
+    bool ok = false;
+
+    {
+      std::unique_lock<std::shared_mutex> lk(mu_);
+      cb_copy = on_vring_update_;
+      switch (hdr.request) {
+        case kVhostUserGetFeatures: {
           close_unused_fds();
-          return false;
+          uint64_t feats = kVirtioFVersion1 | kVhostUserFProtocolFeatures |
+                           kVirtioRingFIndirectDesc | kVirtioRingFEventIdx;
+          ok = send_reply(sock_fd, hdr.request, &feats, sizeof(feats));
+          break;
         }
-        VhostUserMemoryHeader mh{};
-        std::memcpy(&mh, payload.data(), sizeof(mh));
-        size_t need = sizeof(VhostUserMemoryHeader) +
-                      mh.nregions * sizeof(VhostUserMemoryRegion);
-        if (payload.size() < need || fds.size() < mh.nregions) {
+        case kVhostUserSetFeatures: {
           close_unused_fds();
-          return false;
+          if (payload.size() >= sizeof(uint64_t)) {
+            std::memcpy(&negotiated_features_, payload.data(),
+                        sizeof(uint64_t));
+          }
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
         }
-        // Unmap previous memory table cleanly.
-        for (auto &r : mem_regions_) {
-          if (r.host_va && r.mmap_len > 0) ::munmap(r.host_va, r.mmap_len);
-          if (r.fd >= 0) ::close(r.fd);
+        case kVhostUserGetProtocolFeatures: {
+          close_unused_fds();
+          uint64_t pf = kVhostUserProtocolFMq | kVhostUserProtocolFConfig |
+                        kVhostUserProtocolFReplyAck |
+                        kVhostUserProtocolFResetDevice |
+                        kVhostUserProtocolFConfigureMemSlots |
+                        kVhostUserProtocolFStatus;
+          ok = send_reply(sock_fd, hdr.request, &pf, sizeof(pf));
+          break;
         }
-        mem_regions_.clear();
-        for (uint32_t i = 0; i < mh.nregions; ++i) {
-          VhostUserMemoryRegion mr{};
-          std::memcpy(&mr,
-                      payload.data() + sizeof(VhostUserMemoryHeader) +
-                          i * sizeof(VhostUserMemoryRegion),
-                      sizeof(mr));
-          int mfd = fds[i];
-          fds[i] = -1;
-          size_t mlen = static_cast<size_t>(mr.memory_size + mr.mmap_offset);
-          void *va =
-              ::mmap(nullptr, mlen, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
-          if (va == MAP_FAILED) {
-            ::close(mfd);
+        case kVhostUserSetProtocolFeatures: {
+          close_unused_fds();
+          if (payload.size() >= sizeof(uint64_t)) {
+            std::memcpy(&protocol_features_, payload.data(), sizeof(uint64_t));
+          }
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
+        }
+        case kVhostUserGetQueueNum: {
+          close_unused_fds();
+          uint64_t qn = vrings_.size();
+          ok = send_reply(sock_fd, hdr.request, &qn, sizeof(qn));
+          break;
+        }
+        case kVhostUserGetMaxMemslots: {
+          close_unused_fds();
+          uint64_t slots = kVhostUserMaxMemSlots;
+          ok = send_reply(sock_fd, hdr.request, &slots, sizeof(slots));
+          break;
+        }
+        case kVhostUserSetOwner: {
+          close_unused_fds();
+          owner_set_ = true;
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
+        }
+        case kVhostUserResetOwner:
+        case kVhostUserResetDevice: {
+          close_unused_fds();
+          for (auto &vr : vrings_) vr->enabled = false;
+          drain_in_flight();
+          reset_vrings_locked(/*reset_enable_default=*/true);
+          if (hdr.request == kVhostUserResetOwner) {
+            unmap_all_regions_locked();
+            owner_set_ = false;
+          }
+          device_status_ = 0;
+          notify_all = true;
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
+        }
+        case kVhostUserSetMemTable: {
+          if (payload.size() < sizeof(VhostUserMemoryHeader)) {
             close_unused_fds();
             return false;
           }
-          MappedMemoryRegion mapped;
-          mapped.guest_phys_addr = mr.guest_phys_addr;
-          mapped.memory_size = mr.memory_size;
-          mapped.userspace_addr = mr.userspace_addr;
-          mapped.mmap_offset = mr.mmap_offset;
-          mapped.host_va = static_cast<uint8_t *>(va);
-          mapped.mmap_len = mlen;
-          mapped.fd = mfd;
-          mem_regions_.push_back(mapped);
-        }
-        close_unused_fds();
-        return maybe_reply_ack(sock_fd, hdr, 0);
-      }
-      case kVhostUserSetVringNum: {
-        close_unused_fds();
-        if (payload.size() < sizeof(VhostUserVringState)) return false;
-        VhostUserVringState st{};
-        std::memcpy(&st, payload.data(), sizeof(st));
-        if (st.index < vrings_.size()) vrings_[st.index].num = st.num;
-        return maybe_reply_ack(sock_fd, hdr, 0);
-      }
-      case kVhostUserSetVringBase: {
-        close_unused_fds();
-        if (payload.size() < sizeof(VhostUserVringState)) return false;
-        VhostUserVringState st{};
-        std::memcpy(&st, payload.data(), sizeof(st));
-        if (st.index < vrings_.size()) {
-          vrings_[st.index].last_avail_idx = static_cast<uint16_t>(st.num);
-        }
-        return maybe_reply_ack(sock_fd, hdr, 0);
-      }
-      case kVhostUserSetVringAddr: {
-        close_unused_fds();
-        if (payload.size() < sizeof(VhostUserVringAddr)) return false;
-        VhostUserVringAddr a{};
-        std::memcpy(&a, payload.data(), sizeof(a));
-        if (a.index < vrings_.size()) {
-          vrings_[a.index].desc_user_addr = a.desc_user_addr;
-          vrings_[a.index].avail_user_addr = a.avail_user_addr;
-          vrings_[a.index].used_user_addr = a.used_user_addr;
-        }
-        return maybe_reply_ack(sock_fd, hdr, 0);
-      }
-      case kVhostUserSetVringKick:
-      case kVhostUserSetVringCall: {
-        if (payload.size() < sizeof(uint64_t)) {
+          VhostUserMemoryHeader mh{};
+          std::memcpy(&mh, payload.data(), sizeof(mh));
+          size_t need = sizeof(VhostUserMemoryHeader) +
+                        mh.nregions * sizeof(VhostUserMemoryRegion);
+          if (payload.size() < need || fds.size() < mh.nregions) {
+            close_unused_fds();
+            return false;
+          }
+          drain_in_flight();
+          unmap_all_regions_locked();
+          for (uint32_t i = 0; i < mh.nregions; ++i) {
+            VhostUserMemoryRegion mr{};
+            std::memcpy(&mr,
+                        payload.data() + sizeof(VhostUserMemoryHeader) +
+                            i * sizeof(VhostUserMemoryRegion),
+                        sizeof(mr));
+            int mfd = fds[i];
+            fds[i] = -1;
+            if (!map_and_add_region_locked(mr, mfd)) {
+              close_unused_fds();
+              return false;
+            }
+          }
           close_unused_fds();
-          return false;
+          notify_all = true;
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
         }
-        uint64_t v = 0;
-        std::memcpy(&v, payload.data(), sizeof(v));
-        uint32_t qidx = static_cast<uint32_t>(v & 0xFFu);
-        bool no_fd = ((v & (1ULL << 8)) != 0);
-        int passed_fd = (!no_fd && !fds.empty()) ? fds[0] : -1;
-        if (passed_fd >= 0) fds[0] = -1;
-        close_unused_fds();
-        if (qidx < vrings_.size()) {
-          int &slot = (hdr.request == kVhostUserSetVringKick)
-                          ? vrings_[qidx].kick_fd
-                          : vrings_[qidx].call_fd;
-          if (slot >= 0) ::close(slot);
-          slot = passed_fd;
-        } else if (passed_fd >= 0) {
-          ::close(passed_fd);
+        case kVhostUserAddMemReg: {
+          if (payload.size() < sizeof(VhostUserMemRegMsg) || fds.empty()) {
+            close_unused_fds();
+            return false;
+          }
+          VhostUserMemRegMsg msg{};
+          std::memcpy(&msg, payload.data(), sizeof(msg));
+          int mfd = fds[0];
+          fds[0] = -1;
+          close_unused_fds();
+          if (!map_and_add_region_locked(msg.region, mfd)) {
+            return false;
+          }
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
         }
-        return maybe_reply_ack(sock_fd, hdr, 0);
+        case kVhostUserRemMemReg: {
+          close_unused_fds();
+          if (payload.size() < sizeof(VhostUserMemRegMsg)) return false;
+          VhostUserMemRegMsg msg{};
+          std::memcpy(&msg, payload.data(), sizeof(msg));
+          drain_in_flight();
+          for (auto it = mem_regions_.begin(); it != mem_regions_.end(); ++it) {
+            if (it->guest_phys_addr == msg.region.guest_phys_addr &&
+                it->memory_size == msg.region.memory_size) {
+              if (it->host_va && it->mmap_len > 0) {
+                ::munmap(it->host_va, it->mmap_len);
+              }
+              if (it->fd >= 0) ::close(it->fd);
+              mem_regions_.erase(it);
+              break;
+            }
+          }
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
+        }
+        case kVhostUserSetVringNum: {
+          close_unused_fds();
+          if (payload.size() < sizeof(VhostUserVringState)) return false;
+          VhostUserVringState st{};
+          std::memcpy(&st, payload.data(), sizeof(st));
+          if (st.index < vrings_.size()) vrings_[st.index]->num = st.num;
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
+        }
+        case kVhostUserSetVringBase: {
+          close_unused_fds();
+          if (payload.size() < sizeof(VhostUserVringState)) return false;
+          VhostUserVringState st{};
+          std::memcpy(&st, payload.data(), sizeof(st));
+          if (st.index < vrings_.size()) {
+            std::lock_guard<std::mutex> alk(vrings_[st.index]->avail_mu);
+            vrings_[st.index]->last_avail_idx = static_cast<uint16_t>(st.num);
+          }
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
+        }
+        case kVhostUserGetVringBase: {
+          close_unused_fds();
+          if (payload.size() < sizeof(VhostUserVringState)) return false;
+          VhostUserVringState st{};
+          std::memcpy(&st, payload.data(), sizeof(st));
+          if (st.index >= vrings_.size()) return false;
+          vrings_[st.index]->enabled = false;
+          drain_in_flight();
+          auto &vr = *vrings_[st.index];
+          if (vr.kick_fd >= 0) {
+            ::close(vr.kick_fd);
+            vr.kick_fd = -1;
+          }
+          VhostUserVringState reply{};
+          reply.index = st.index;
+          {
+            std::lock_guard<std::mutex> alk(vr.avail_mu);
+            reply.num = vr.last_avail_idx;
+          }
+          notify_qidx = st.index;
+          ok = send_reply(sock_fd, hdr.request, &reply, sizeof(reply));
+          break;
+        }
+        case kVhostUserSetVringAddr: {
+          close_unused_fds();
+          if (payload.size() < sizeof(VhostUserVringAddr)) return false;
+          VhostUserVringAddr a{};
+          std::memcpy(&a, payload.data(), sizeof(a));
+          if (a.index < vrings_.size()) {
+            vrings_[a.index]->desc_user_addr = a.desc_user_addr;
+            vrings_[a.index]->avail_user_addr = a.avail_user_addr;
+            vrings_[a.index]->used_user_addr = a.used_user_addr;
+            notify_qidx = a.index;
+          }
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
+        }
+        case kVhostUserSetVringKick:
+        case kVhostUserSetVringCall:
+        case kVhostUserSetVringErr: {
+          if (payload.size() < sizeof(uint64_t)) {
+            close_unused_fds();
+            return false;
+          }
+          uint64_t v = 0;
+          std::memcpy(&v, payload.data(), sizeof(v));
+          uint32_t qidx = static_cast<uint32_t>(v & 0xFFu);
+          bool no_fd = ((v & (1ULL << 8)) != 0);
+          int passed_fd = (!no_fd && !fds.empty()) ? fds[0] : -1;
+          if (passed_fd >= 0) fds[0] = -1;
+          close_unused_fds();
+          if (qidx < vrings_.size()) {
+            auto &vr = *vrings_[qidx];
+            if (hdr.request == kVhostUserSetVringKick) {
+              if (vr.kick_fd >= 0) ::close(vr.kick_fd);
+              vr.kick_fd = passed_fd;
+              notify_qidx = qidx;
+            } else if (hdr.request == kVhostUserSetVringCall) {
+              std::lock_guard<std::mutex> ulk(vr.used_mu);
+              if (vr.call_fd >= 0) ::close(vr.call_fd);
+              vr.call_fd = passed_fd;
+            } else {
+              if (vr.err_fd >= 0) ::close(vr.err_fd);
+              vr.err_fd = passed_fd;
+            }
+          } else if (passed_fd >= 0) {
+            ::close(passed_fd);
+          }
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
+        }
+        case kVhostUserSetVringEnable: {
+          close_unused_fds();
+          if (payload.size() < sizeof(VhostUserVringState)) return false;
+          VhostUserVringState st{};
+          std::memcpy(&st, payload.data(), sizeof(st));
+          if (st.index < vrings_.size()) {
+            vrings_[st.index]->enable_explicitly_set = true;
+            vrings_[st.index]->enabled = (st.num != 0);
+            notify_qidx = st.index;
+          }
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
+        }
+        case kVhostUserGetConfig: {
+          close_unused_fds();
+          if (payload.size() < 12) return false;
+          VhostUserConfigPayload cp{};
+          std::memcpy(&cp, payload.data(),
+                      std::min(payload.size(), sizeof(cp)));
+          const auto &cfg = dispatcher_.config();
+          const size_t cfg_off =
+              std::min<size_t>(cp.offset, sizeof(VirtioFsConfig));
+          const size_t copy_len =
+              std::min<size_t>(cp.size, sizeof(VirtioFsConfig) - cfg_off);
+          if (copy_len > 0) {
+            std::memcpy(cp.region,
+                        reinterpret_cast<const uint8_t *>(&cfg) + cfg_off,
+                        copy_len);
+          }
+          ok = send_reply(sock_fd, hdr.request, &cp, 12 + copy_len);
+          break;
+        }
+        case kVhostUserSetStatus: {
+          close_unused_fds();
+          if (payload.size() >= sizeof(uint64_t)) {
+            uint64_t st = 0;
+            std::memcpy(&st, payload.data(), sizeof(st));
+            device_status_ = static_cast<uint8_t>(st & 0xFFu);
+            if (device_status_ == 0) {
+              for (auto &vr : vrings_) vr->enabled = false;
+              drain_in_flight();
+              notify_all = true;
+            } else if ((device_status_ & 0x04u) != 0) {
+              for (auto &vr : vrings_) {
+                if (!vr->enable_explicitly_set) vr->enabled = true;
+              }
+              notify_all = true;
+            }
+          }
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
+        }
+        case kVhostUserGetStatus: {
+          close_unused_fds();
+          uint64_t st = device_status_;
+          ok = send_reply(sock_fd, hdr.request, &st, sizeof(st));
+          break;
+        }
+        default:
+          close_unused_fds();
+          ok = maybe_reply_ack(sock_fd, hdr, static_cast<uint64_t>(-ENOTSUP));
+          break;
       }
-      case kVhostUserGetConfig: {
-        close_unused_fds();
-        if (payload.size() < 12) return false;
-        VhostUserConfigPayload cp{};
-        std::memcpy(&cp, payload.data(), std::min(payload.size(), sizeof(cp)));
-        const auto &cfg = dispatcher_.config();
-        const size_t cfg_off = std::min<size_t>(cp.offset, sizeof(VirtioFsConfig));
-        const size_t copy_len =
-            std::min<size_t>(cp.size, sizeof(VirtioFsConfig) - cfg_off);
-        if (copy_len > 0) {
-          std::memcpy(cp.region,
-                      reinterpret_cast<const uint8_t *>(&cfg) + cfg_off,
-                      copy_len);
-        }
-        return send_reply(sock_fd, hdr.request, &cp, 12 + copy_len);
-      }
-      default:
-        close_unused_fds();
-        return maybe_reply_ack(sock_fd, hdr, static_cast<uint64_t>(-ENOTSUP));
     }
+
+    if (cb_copy) {
+      if (notify_all) {
+        for (uint32_t i = 0; i < vrings_.size(); ++i) cb_copy(i);
+      } else if (notify_qidx != UINT32_MAX) {
+        cb_copy(notify_qidx);
+      }
+    }
+    return ok;
+  }
+
+  // Publishes `avail_event = last_avail_idx` (when VIRTIO_RING_F_EVENT_IDX is
+  // negotiated) and returns true if new descriptors arrived concurrently.
+  bool arm_avail_event(uint32_t qidx) {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    if (qidx >= vrings_.size()) return false;
+    auto &vr = *vrings_[qidx];
+    if (!vr.enabled || vr.num == 0) return false;
+    const bool ev_idx = (negotiated_features_ & kVirtioRingFEventIdx) != 0;
+    const size_t extra = ev_idx ? sizeof(uint16_t) : 0;
+    auto *avail_hdr = reinterpret_cast<VirtqAvailHeader *>(translate_uva_locked(
+        vr.avail_user_addr,
+        sizeof(VirtqAvailHeader) + vr.num * sizeof(uint16_t) + extra));
+    auto *used_hdr = reinterpret_cast<VirtqUsedHeader *>(translate_uva_locked(
+        vr.used_user_addr,
+        sizeof(VirtqUsedHeader) + vr.num * sizeof(VirtqUsedElem) + extra));
+    if (!avail_hdr || !used_hdr) return false;
+    std::lock_guard<std::mutex> alk(vr.avail_mu);
+    if (ev_idx) {
+      auto *avail_event = reinterpret_cast<uint16_t *>(
+          reinterpret_cast<uint8_t *>(used_hdr) + sizeof(VirtqUsedHeader) +
+          vr.num * sizeof(VirtqUsedElem));
+      __atomic_store_n(avail_event, vr.last_avail_idx, __ATOMIC_SEQ_CST);
+    }
+    uint16_t cur_avail = __atomic_load_n(&avail_hdr->idx, __ATOMIC_ACQUIRE);
+    return cur_avail != vr.last_avail_idx;
   }
 
   // Processes all available split-virtqueue descriptor chains on `qidx`
-  // directly over guest shared memory (`memfd`), writes completions into
-  // `VirtqUsed`, and rings the guest's `call_fd` eventfd.
+  // synchronously (supports Indirect Descriptors, EVENT_IDX, and zero-out
+  // FUSE_FORGET).
   size_t process_vring_once(uint32_t qidx) {
-    std::lock_guard<std::mutex> lk(mu_);
+    return process_vring_impl(qidx, nullptr);
+  }
+
+  // Processes all available split-virtqueue descriptor chains on `qidx`
+  // asynchronously via `async_submit` (e.g. OssFsVirtioBridge Photon worker
+  // coroutines). Inline-executes FUSE_INIT/FUSE_DESTROY for sub-us handshake.
+  size_t process_vring_async(uint32_t qidx, const AsyncSubmitFn &async_submit) {
+    return process_vring_impl(qidx, &async_submit);
+  }
+
+  size_t mapped_region_count() const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return mem_regions_.size();
+  }
+  uint64_t negotiated_features() const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return negotiated_features_;
+  }
+  uint64_t protocol_features() const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return protocol_features_;
+  }
+  uint8_t device_status() const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return device_status_;
+  }
+  bool owner_set() const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return owner_set_;
+  }
+  bool event_idx_enabled() const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return (negotiated_features_ & kVirtioRingFEventIdx) != 0;
+  }
+  uint64_t control_msgs() const {
+    return control_msgs_.load(std::memory_order_relaxed);
+  }
+  uint64_t indirect_descs() const {
+    return indirect_descs_.load(std::memory_order_relaxed);
+  }
+  uint64_t call_signals() const {
+    return call_signals_.load(std::memory_order_relaxed);
+  }
+  uint64_t call_suppressed() const {
+    return call_suppressed_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  void reset_vrings_locked(bool reset_enable_default) {
+    for (auto &vr : vrings_) {
+      if (vr->kick_fd >= 0) {
+        ::close(vr->kick_fd);
+        vr->kick_fd = -1;
+      }
+      {
+        std::lock_guard<std::mutex> ulk(vr->used_mu);
+        if (vr->call_fd >= 0) {
+          ::close(vr->call_fd);
+          vr->call_fd = -1;
+        }
+      }
+      if (vr->err_fd >= 0) {
+        ::close(vr->err_fd);
+        vr->err_fd = -1;
+      }
+      vr->num = 0;
+      vr->desc_user_addr = 0;
+      vr->avail_user_addr = 0;
+      vr->used_user_addr = 0;
+      {
+        std::lock_guard<std::mutex> alk(vr->avail_mu);
+        vr->last_avail_idx = 0;
+      }
+      if (reset_enable_default) {
+        vr->enabled = true;
+        vr->enable_explicitly_set = false;
+      }
+    }
+  }
+
+  void unmap_all_regions_locked() {
+    for (auto &r : mem_regions_) {
+      if (r.host_va && r.mmap_len > 0) ::munmap(r.host_va, r.mmap_len);
+      if (r.fd >= 0) ::close(r.fd);
+    }
+    mem_regions_.clear();
+  }
+
+  bool map_and_add_region_locked(const VhostUserMemoryRegion &mr, int mfd) {
+    if (mfd < 0 || mr.memory_size == 0) {
+      if (mfd >= 0) ::close(mfd);
+      return false;
+    }
+    size_t mlen = static_cast<size_t>(mr.memory_size + mr.mmap_offset);
+    void *va = ::mmap(nullptr, mlen, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+    if (va == MAP_FAILED) {
+      ::close(mfd);
+      return false;
+    }
+    MappedMemoryRegion mapped;
+    mapped.guest_phys_addr = mr.guest_phys_addr;
+    mapped.memory_size = mr.memory_size;
+    mapped.userspace_addr = mr.userspace_addr;
+    mapped.mmap_offset = mr.mmap_offset;
+    mapped.host_va = static_cast<uint8_t *>(va);
+    mapped.mmap_len = mlen;
+    mapped.fd = mfd;
+    mem_regions_.push_back(mapped);
+    return true;
+  }
+
+  uint8_t *translate_gpa_locked(uint64_t gpa, size_t len) const {
+    for (const auto &r : mem_regions_) {
+      if (gpa >= r.guest_phys_addr &&
+          gpa - r.guest_phys_addr <= r.memory_size &&
+          len <= r.memory_size - (gpa - r.guest_phys_addr)) {
+        return r.host_va + r.mmap_offset + (gpa - r.guest_phys_addr);
+      }
+    }
+    return nullptr;
+  }
+
+  uint8_t *translate_uva_locked(uint64_t uva, size_t len) const {
+    for (const auto &r : mem_regions_) {
+      if (uva >= r.userspace_addr &&
+          uva - r.userspace_addr <= r.memory_size &&
+          len <= r.memory_size - (uva - r.userspace_addr)) {
+        return r.host_va + r.mmap_offset + (uva - r.userspace_addr);
+      }
+    }
+    return nullptr;
+  }
+
+  bool resolve_chain_locked(const VirtqDesc *descs, uint32_t num, uint16_t head,
+                            std::vector<struct iovec> *in_iovs,
+                            std::vector<struct iovec> *out_iovs) {
+    uint16_t idx = head;
+    uint32_t hops = 0;
+    while (hops++ < num) {
+      if (idx >= num) return false;
+      const VirtqDesc &d = descs[idx];
+      if (d.flags & kVirtqDescFIndirect) {
+        // OASIS Virtio 1.2 Section 2.7.5.3: Indirect descriptor table.
+        if (d.len < sizeof(VirtqDesc) || (d.len % sizeof(VirtqDesc)) != 0) {
+          return false;
+        }
+        uint32_t sub_num = d.len / static_cast<uint32_t>(sizeof(VirtqDesc));
+        if (sub_num == 0 || sub_num > 4096) return false;
+        const auto *sub = reinterpret_cast<const VirtqDesc *>(
+            translate_gpa_locked(d.addr, d.len));
+        if (!sub) return false;
+        indirect_descs_.fetch_add(1, std::memory_order_relaxed);
+        uint16_t sidx = 0;
+        uint32_t shops = 0;
+        while (shops++ < sub_num) {
+          if (sidx >= sub_num) return false;
+          const VirtqDesc &sd = sub[sidx];
+          if (sd.flags & kVirtqDescFIndirect) return false;
+          if (sd.len > 0) {
+            uint8_t *hva = translate_gpa_locked(sd.addr, sd.len);
+            if (!hva) return false;
+            struct iovec iv {
+              hva, sd.len
+            };
+            if (sd.flags & kVirtqDescFWrite) {
+              out_iovs->push_back(iv);
+            } else {
+              in_iovs->push_back(iv);
+            }
+          }
+          if ((sd.flags & kVirtqDescFNext) == 0) break;
+          sidx = sd.next;
+        }
+      } else {
+        if (d.len > 0) {
+          uint8_t *hva = translate_gpa_locked(d.addr, d.len);
+          if (!hva) return false;
+          struct iovec iv {
+            hva, d.len
+          };
+          if (d.flags & kVirtqDescFWrite) {
+            out_iovs->push_back(iv);
+          } else {
+            in_iovs->push_back(iv);
+          }
+        }
+      }
+      if ((d.flags & kVirtqDescFNext) == 0) break;
+      idx = d.next;
+    }
+    return true;
+  }
+
+  void maybe_signal_call_locked(VringState &vr,
+                                const VirtqAvailHeader *avail_hdr,
+                                const uint16_t *used_event_ptr,
+                                uint16_t old_used, uint16_t new_used,
+                                bool ev_idx) {
+    if (vr.call_fd < 0) return;
+    bool need_irq = true;
+    if (ev_idx && used_event_ptr) {
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      uint16_t used_event = __atomic_load_n(used_event_ptr, __ATOMIC_ACQUIRE);
+      need_irq = vring_need_event(used_event, new_used, old_used);
+    } else {
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      uint16_t aflags = __atomic_load_n(&avail_hdr->flags, __ATOMIC_ACQUIRE);
+      need_irq = (aflags & kVirtqAvailFNoInterrupt) == 0;
+    }
+    if (!need_irq) {
+      call_suppressed_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    uint64_t one = 1;
+    ssize_t wn = ::write(vr.call_fd, &one, sizeof(one));
+    if (wn == static_cast<ssize_t>(sizeof(one))) {
+      call_signals_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  size_t process_vring_impl(uint32_t qidx, const AsyncSubmitFn *async_submit) {
+    std::shared_lock<std::shared_mutex> lk(mu_);
     if (qidx >= vrings_.size()) return 0;
-    auto &vr = vrings_[qidx];
-    if (vr.num == 0) return 0;
+    auto &vr = *vrings_[qidx];
+    if (!vr.enabled || vr.num == 0) return 0;
+
+    const bool ev_idx = (negotiated_features_ & kVirtioRingFEventIdx) != 0;
+    const size_t extra = ev_idx ? sizeof(uint16_t) : 0;
+    const uint32_t num = vr.num;
 
     auto *descs = reinterpret_cast<VirtqDesc *>(
-        translate_uva(vr.desc_user_addr, vr.num * sizeof(VirtqDesc)));
-    auto *avail_hdr = reinterpret_cast<VirtqAvailHeader *>(
-        translate_uva(vr.avail_user_addr,
-                      sizeof(VirtqAvailHeader) + vr.num * sizeof(uint16_t)));
-    auto *used_hdr = reinterpret_cast<VirtqUsedHeader *>(
-        translate_uva(vr.used_user_addr,
-                      sizeof(VirtqUsedHeader) + vr.num * sizeof(VirtqUsedElem)));
+        translate_uva_locked(vr.desc_user_addr, num * sizeof(VirtqDesc)));
+    auto *avail_hdr = reinterpret_cast<VirtqAvailHeader *>(translate_uva_locked(
+        vr.avail_user_addr,
+        sizeof(VirtqAvailHeader) + num * sizeof(uint16_t) + extra));
+    auto *used_hdr = reinterpret_cast<VirtqUsedHeader *>(translate_uva_locked(
+        vr.used_user_addr,
+        sizeof(VirtqUsedHeader) + num * sizeof(VirtqUsedElem) + extra));
     if (!descs || !avail_hdr || !used_hdr) return 0;
 
     auto *avail_ring = reinterpret_cast<uint16_t *>(
         reinterpret_cast<uint8_t *>(avail_hdr) + sizeof(VirtqAvailHeader));
     auto *used_ring = reinterpret_cast<VirtqUsedElem *>(
         reinterpret_cast<uint8_t *>(used_hdr) + sizeof(VirtqUsedHeader));
+    const uint16_t *used_event_ptr = ev_idx ? (avail_ring + num) : nullptr;
+    uint16_t *avail_event_ptr =
+        ev_idx ? reinterpret_cast<uint16_t *>(used_ring + num) : nullptr;
 
-    std::atomic_thread_fence(std::memory_order_acquire);
+    std::lock_guard<std::mutex> alk(vr.avail_mu);
     size_t processed = 0;
-    while (vr.last_avail_idx != avail_hdr->idx) {
-      uint16_t head = avail_ring[vr.last_avail_idx % vr.num];
+    size_t inline_processed = 0;
+    uint16_t inline_old_used = 0;
+    uint16_t inline_new_used = 0;
+
+    uint16_t cur_avail = __atomic_load_n(&avail_hdr->idx, __ATOMIC_ACQUIRE);
+    while (vr.last_avail_idx != cur_avail) {
+      uint16_t head = avail_ring[vr.last_avail_idx % num];
       vr.last_avail_idx++;
+      if (avail_event_ptr) {
+        __atomic_store_n(avail_event_ptr, vr.last_avail_idx, __ATOMIC_RELEASE);
+      }
 
       std::vector<struct iovec> in_iovs;
       std::vector<struct iovec> out_iovs;
-      uint16_t idx = head;
-      uint32_t hops = 0;
-      bool valid = true;
-      while (hops++ < vr.num) {
-        if (idx >= vr.num) {
-          valid = false;
-          break;
-        }
-        const VirtqDesc &d = descs[idx];
-        uint8_t *hva = translate_gpa(d.addr, d.len);
-        if (!hva) {
-          valid = false;
-          break;
-        }
-        struct iovec iv {
-          hva, d.len
-        };
-        if (d.flags & kVirtqDescFWrite) {
-          out_iovs.push_back(iv);
-        } else {
-          in_iovs.push_back(iv);
-        }
-        if ((d.flags & kVirtqDescFNext) == 0) break;
-        idx = d.next;
-      }
+      in_iovs.reserve(4);
+      out_iovs.reserve(18);
+      bool valid = resolve_chain_locked(descs, num, head, &in_iovs, &out_iovs);
 
-      size_t written = 0;
-      if (valid && !in_iovs.empty() && !out_iovs.empty()) {
-        written = dispatcher_.process_virtqueue_request(
-            in_iovs.data(), static_cast<int>(in_iovs.size()), out_iovs.data(),
-            static_cast<int>(out_iovs.size()));
+      uint32_t peek_opcode = 0;
+      if (valid && !in_iovs.empty() && in_iovs[0].iov_len >= 8) {
+        std::memcpy(&peek_opcode,
+                    static_cast<const uint8_t *>(in_iovs[0].iov_base) + 4, 4);
       }
+      bool run_inline = (async_submit == nullptr) || !(*async_submit) ||
+                        !valid || in_iovs.empty() ||
+                        peek_opcode == kFuseOpInit ||
+                        peek_opcode == kFuseOpDestroy;
 
-      VirtqUsedElem &ue = used_ring[used_hdr->idx % vr.num];
-      ue.id = head;
-      ue.len = static_cast<uint32_t>(written);
-      std::atomic_thread_fence(std::memory_order_release);
-      used_hdr->idx++;
+      if (run_inline) {
+        size_t written = 0;
+        if (valid && !in_iovs.empty()) {
+          written = dispatcher_.process_virtqueue_request(
+              in_iovs.data(), static_cast<int>(in_iovs.size()),
+              out_iovs.empty() ? nullptr : out_iovs.data(),
+              static_cast<int>(out_iovs.size()));
+        }
+        {
+          std::lock_guard<std::mutex> ulk(vr.used_mu);
+          uint16_t cur_used = __atomic_load_n(&used_hdr->idx, __ATOMIC_RELAXED);
+          if (inline_processed == 0) inline_old_used = cur_used;
+          VirtqUsedElem &ue = used_ring[cur_used % num];
+          ue.id = head;
+          ue.len = static_cast<uint32_t>(written);
+          inline_new_used = static_cast<uint16_t>(cur_used + 1);
+          __atomic_store_n(&used_hdr->idx, inline_new_used, __ATOMIC_RELEASE);
+        }
+        inline_processed++;
+      } else {
+        // Increment in_flight_ while holding shared_lock on mu_ so no
+        // concurrent SET_MEM_TABLE / REM_MEM_REG / RESET_DEVICE can unmap guest
+        // memory until this async completion finishes.
+        in_flight_.fetch_add(1, std::memory_order_acq_rel);
+        auto in_copy = std::make_shared<std::vector<struct iovec>>(
+            std::move(in_iovs));
+        auto out_copy = std::make_shared<std::vector<struct iovec>>(
+            std::move(out_iovs));
+        VringState *vr_ptr = &vr;
+        (*async_submit)([this, vr_ptr, num, head, used_hdr, used_ring,
+                         avail_hdr, used_event_ptr, ev_idx, in_copy,
+                         out_copy]() {
+          size_t written = dispatcher_.process_virtqueue_request(
+              in_copy->data(), static_cast<int>(in_copy->size()),
+              out_copy->empty() ? nullptr : out_copy->data(),
+              static_cast<int>(out_copy->size()));
+          {
+            std::lock_guard<std::mutex> ulk(vr_ptr->used_mu);
+            uint16_t old_u = __atomic_load_n(&used_hdr->idx, __ATOMIC_RELAXED);
+            VirtqUsedElem &ue = used_ring[old_u % num];
+            ue.id = head;
+            ue.len = static_cast<uint32_t>(written);
+            uint16_t new_u = static_cast<uint16_t>(old_u + 1);
+            __atomic_store_n(&used_hdr->idx, new_u, __ATOMIC_RELEASE);
+            maybe_signal_call_locked(*vr_ptr, avail_hdr, used_event_ptr, old_u,
+                                     new_u, ev_idx);
+          }
+          in_flight_.fetch_sub(1, std::memory_order_release);
+        });
+      }
       processed++;
+      if (vr.last_avail_idx == cur_avail) {
+        cur_avail = __atomic_load_n(&avail_hdr->idx, __ATOMIC_ACQUIRE);
+      }
     }
 
-    if (processed > 0 && vr.call_fd >= 0) {
-      uint64_t one = 1;
-      ssize_t wn = ::write(vr.call_fd, &one, sizeof(one));
-      (void)wn;
+    if (inline_processed > 0) {
+      std::lock_guard<std::mutex> ulk(vr.used_mu);
+      maybe_signal_call_locked(vr, avail_hdr, used_event_ptr, inline_old_used,
+                               inline_new_used, ev_idx);
     }
     return processed;
   }
 
-  size_t mapped_region_count() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return mem_regions_.size();
-  }
-  uint64_t negotiated_features() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return negotiated_features_;
-  }
-  bool owner_set() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return owner_set_;
-  }
-
- private:
   static bool recv_exact(int fd, void *buf, size_t len) {
     size_t got = 0;
     while (got < len) {
@@ -934,7 +1566,7 @@ class VhostUserFsTransport {
     struct iovec iov {};
     iov.iov_base = hdr_out;
     iov.iov_len = sizeof(VhostUserMsgHeader);
-    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 8)] = {};
+    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 32)] = {};
     struct msghdr msg {};
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
@@ -982,14 +1614,21 @@ class VhostUserFsTransport {
     return send_reply(fd, req_hdr.request, &status, sizeof(status));
   }
 
-  mutable std::mutex mu_;
+  mutable std::shared_mutex mu_;
   uint32_t num_queues_ = 2;
   VirtioFsDispatcher dispatcher_;
   std::vector<MappedMemoryRegion> mem_regions_;
-  std::vector<VringState> vrings_;
+  std::vector<std::unique_ptr<VringState>> vrings_;
+  VringUpdateCallback on_vring_update_;
   uint64_t negotiated_features_ = 0;
   uint64_t protocol_features_ = 0;
+  uint8_t device_status_ = 0;
   bool owner_set_ = false;
+  mutable std::atomic<uint64_t> in_flight_{0};
+  std::atomic<uint64_t> control_msgs_{0};
+  std::atomic<uint64_t> indirect_descs_{0};
+  std::atomic<uint64_t> call_signals_{0};
+  std::atomic<uint64_t> call_suppressed_{0};
 };
 
 }  // namespace virtiofs

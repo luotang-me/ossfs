@@ -69,6 +69,7 @@
 #include "common/sharded_histogram.h"
 #include "common/shared_staging_quota.h"
 #include "common/vduse_virtiofs_server.h"
+#include "common/vhost_user_fs_server.h"
 #include "common/virtiofs_transport.h"
 #include "fs/dir.h"
 #include "fs/inode.h"
@@ -4468,6 +4469,734 @@ TEST(ByteFuseTosFuseP13Test, EbpfPrometheusTextfileExpositionFormat) {
                       std::istreambuf_iterator<char>());
   EXPECT_NE(content.find("ossfs2_ebpf_fuse_active 0\n"), std::string::npos);
   ::unlink(tf.c_str());
+}
+
+namespace {
+
+class MockVirtioScatterFs : public IFileSystemFuseLL {
+ public:
+  std::string backing_data =
+      "0123456789ABCDEF_ScatterGatherZeroCopyPayload_ABCDEFGHIJKLMNOP_9876543210";
+  std::string last_written;
+  std::atomic<uint64_t> forget_calls{0};
+  std::atomic<uint64_t> write_buf_calls{0};
+  std::atomic<uint64_t> scatter_read_calls{0};
+  std::atomic<uint64_t> statx_dont_sync_calls{0};
+  std::atomic<uint64_t> tmpfile_calls{0};
+
+  int lookup(uint64_t, std::string_view, uint64_t *nodeid,
+             struct stat *st) override {
+    *nodeid = 77;
+    std::memset(st, 0, sizeof(*st));
+    st->st_ino = 77;
+    st->st_mode = S_IFREG | 0644;
+    st->st_size = static_cast<off_t>(backing_data.size());
+    return 0;
+  }
+  int forget(uint64_t, uint64_t nlookup) override {
+    forget_calls.fetch_add(nlookup, std::memory_order_relaxed);
+    return 0;
+  }
+  int getattr(uint64_t nodeid, struct stat *st) override {
+    std::memset(st, 0, sizeof(*st));
+    st->st_ino = nodeid;
+    st->st_mode = S_IFREG | 0644;
+    st->st_nlink = 1;
+    st->st_size = static_cast<off_t>(backing_data.size());
+    st->st_blksize = 4096;
+    return 0;
+  }
+  int getattr_statx(uint64_t nodeid, struct stat *st, bool dont_sync,
+                    struct timespec *btime_out, bool *has_btime_out) override {
+    if (dont_sync) statx_dont_sync_calls.fetch_add(1, std::memory_order_relaxed);
+    getattr(nodeid, st);
+    if (btime_out) {
+      btime_out->tv_sec = 1700000123;
+      btime_out->tv_nsec = 456000;
+    }
+    if (has_btime_out) *has_btime_out = true;
+    return 0;
+  }
+  int setattr(uint64_t, struct stat *, int, struct fuse_file_info *, uid_t,
+              gid_t) override {
+    return 0;
+  }
+  int statfs(struct statvfs *st) override {
+    std::memset(st, 0, sizeof(*st));
+    return 0;
+  }
+  int rename(uint64_t, std::string_view, uint64_t, std::string_view,
+             unsigned int) override {
+    return 0;
+  }
+  int unlink(uint64_t, std::string_view, uid_t, gid_t) override { return 0; }
+  int open(uint64_t, int, void **fh, bool *keep_cache) override {
+    *fh = reinterpret_cast<void *>(0x1234ULL);
+    *keep_cache = true;
+    return 0;
+  }
+  int creat(uint64_t, std::string_view, int, mode_t, uid_t, gid_t, mode_t,
+            uint64_t *, struct stat *, void **) override {
+    return 0;
+  }
+  int tmpfile(uint64_t, int, mode_t mode, uid_t, gid_t, mode_t,
+              uint64_t *nodeid, struct stat *st, void **fh) override {
+    tmpfile_calls.fetch_add(1, std::memory_order_relaxed);
+    *nodeid = 999;
+    std::memset(st, 0, sizeof(*st));
+    st->st_ino = 999;
+    st->st_mode = S_IFREG | (mode & 0777);
+    *fh = reinterpret_cast<void *>(0x9999ULL);
+    return 0;
+  }
+  ssize_t read(uint64_t, void *, size_t size, off_t off,
+               std::function<void(void *, size_t)> read_cb) override {
+    scatter_read_calls.fetch_add(1, std::memory_order_relaxed);
+    if (off < 0 || static_cast<size_t>(off) >= backing_data.size()) return 0;
+    size_t avail = backing_data.size() - static_cast<size_t>(off);
+    size_t n = std::min(size, avail);
+    // Deliver in two chunks to exercise multi-chunk scatter packing.
+    size_t first = n / 2;
+    if (first > 0) {
+      read_cb(const_cast<char *>(backing_data.data() + off), first);
+    }
+    if (n > first) {
+      read_cb(const_cast<char *>(backing_data.data() + off + first), n - first);
+    }
+    return static_cast<ssize_t>(n);
+  }
+  ssize_t write(uint64_t, void *, const char *buf, size_t size,
+                off_t) override {
+    last_written.assign(buf, size);
+    return static_cast<ssize_t>(size);
+  }
+  ssize_t write_buf(uint64_t, void *, struct fuse_bufvec *bufv,
+                    off_t) override {
+    write_buf_calls.fetch_add(1, std::memory_order_relaxed);
+    last_written.clear();
+    for (size_t i = 0; i < bufv->count; ++i) {
+      last_written.append(static_cast<const char *>(bufv->buf[i].mem),
+                          bufv->buf[i].size);
+    }
+    return static_cast<ssize_t>(last_written.size());
+  }
+  int fsync(uint64_t, void *, bool) override { return 0; }
+  int flush(uint64_t, void *) override { return 0; }
+  int release(uint64_t, void *) override { return 0; }
+  int opendir(uint64_t, struct fuse_file_info *) override { return 0; }
+  int readdir(uint64_t, off_t, void *,
+              int (*)(void *, uint64_t, const char *, const struct stat *,
+                      off_t),
+              void *, int (*)(void *), bool, void *) override {
+    return 0;
+  }
+  int releasedir(uint64_t, void *) override { return 0; }
+  int mkdir(uint64_t, std::string_view, mode_t, uid_t, gid_t, mode_t,
+            uint64_t *, struct stat *) override {
+    return 0;
+  }
+  int rmdir(uint64_t, std::string_view) override { return 0; }
+  int symlink(uint64_t, std::string_view, std::string_view, uid_t, gid_t,
+              uint64_t *, struct stat *) override {
+    return -ENOSYS;
+  }
+  ssize_t readlink(uint64_t, char *, size_t) override { return -ENOSYS; }
+};
+
+bool send_vu_msg(int fd, uint32_t req, const void *payload, size_t len,
+                 const std::vector<int> &fds = {}, bool need_reply = false) {
+  virtiofs::VhostUserMsgHeader hdr{};
+  hdr.request = req;
+  hdr.flags = virtiofs::kVhostUserVersion |
+              (need_reply ? virtiofs::kVhostUserNeedReply : 0u);
+  hdr.size = static_cast<uint32_t>(len);
+
+  struct iovec iovs[2] {};
+  iovs[0].iov_base = &hdr;
+  iovs[0].iov_len = sizeof(hdr);
+  size_t iov_cnt = 1;
+  if (len > 0 && payload) {
+    iovs[1].iov_base = const_cast<void *>(payload);
+    iovs[1].iov_len = len;
+    iov_cnt = 2;
+  }
+  struct msghdr msg {};
+  msg.msg_iov = iovs;
+  msg.msg_iovlen = iov_cnt;
+  alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 8)] = {};
+  if (!fds.empty()) {
+    msg.msg_control = cbuf;
+    msg.msg_controllen = CMSG_SPACE(sizeof(int) * fds.size());
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int) * fds.size());
+    std::memcpy(CMSG_DATA(cmsg), fds.data(), sizeof(int) * fds.size());
+  }
+  ssize_t n = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+  return n == static_cast<ssize_t>(sizeof(hdr) + len);
+}
+
+bool recv_vu_reply(int fd, virtiofs::VhostUserMsgHeader *hdr_out,
+                   std::vector<uint8_t> *payload_out) {
+  size_t got = 0;
+  uint8_t *hp = reinterpret_cast<uint8_t *>(hdr_out);
+  while (got < sizeof(*hdr_out)) {
+    ssize_t n = ::recv(fd, hp + got, sizeof(*hdr_out) - got, 0);
+    if (n <= 0) return false;
+    got += static_cast<size_t>(n);
+  }
+  payload_out->resize(hdr_out->size);
+  got = 0;
+  while (got < hdr_out->size) {
+    ssize_t n = ::recv(fd, payload_out->data() + got, hdr_out->size - got, 0);
+    if (n <= 0) return false;
+    got += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+}  // namespace
+
+TEST(ByteFuseTosFuseP14Test,
+     VhostUserFsServerFullQemuProtocolIndirectAndEventIdxE2E) {
+  MockVirtioScatterFs mfs;
+  OssFsVirtioBridge bridge(&mfs);
+  bridge.start(2);
+
+  std::string sock_path =
+      "/tmp/ossfs2_vh_e2e_" + std::to_string(::getpid()) + ".sock";
+  ::unlink(sock_path.c_str());
+
+  virtiofs::VhostUserFsServer srv;
+  std::string err;
+  ASSERT_EQ(srv.start(
+                sock_path, "mytag", 2, bridge.make_direct_handler(), &err,
+                [&bridge](std::function<void()> fn) {
+                  bridge.submit_async(std::move(fn));
+                },
+                bridge.make_direct_iov_handler()),
+            0)
+      << err;
+  ASSERT_TRUE(srv.running());
+  EXPECT_EQ(srv.transport_kind(), FuseTransportKind::kVhostUser);
+  EXPECT_EQ(srv.transport_endpoint(), sock_path);
+
+  auto connect_unix = [&]() -> int {
+    int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (cfd < 0) return -1;
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+    if (::connect(cfd, reinterpret_cast<struct sockaddr *>(&addr),
+                  sizeof(addr)) != 0) {
+      ::close(cfd);
+      return -1;
+    }
+    return cfd;
+  };
+
+  int cfd = connect_unix();
+  ASSERT_GE(cfd, 0);
+
+  virtiofs::VhostUserMsgHeader rh{};
+  std::vector<uint8_t> rpay;
+
+  // 1. GET_FEATURES -> verify Indirect Desc + EVENT_IDX advertised.
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserGetFeatures, nullptr, 0));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  ASSERT_EQ(rpay.size(), sizeof(uint64_t));
+  uint64_t feats = 0;
+  std::memcpy(&feats, rpay.data(), sizeof(feats));
+  EXPECT_NE(feats & virtiofs::kVirtioFVersion1, 0u);
+  EXPECT_NE(feats & virtiofs::kVhostUserFProtocolFeatures, 0u);
+  EXPECT_NE(feats & virtiofs::kVirtioRingFIndirectDesc, 0u);
+  EXPECT_NE(feats & virtiofs::kVirtioRingFEventIdx, 0u);
+
+  // 2. GET_PROTOCOL_FEATURES + SET_PROTOCOL_FEATURES + SET_FEATURES.
+  ASSERT_TRUE(
+      send_vu_msg(cfd, virtiofs::kVhostUserGetProtocolFeatures, nullptr, 0));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  uint64_t pfeats = 0;
+  std::memcpy(&pfeats, rpay.data(), sizeof(pfeats));
+  EXPECT_NE(pfeats & virtiofs::kVhostUserProtocolFMq, 0u);
+  EXPECT_NE(pfeats & virtiofs::kVhostUserProtocolFConfigureMemSlots, 0u);
+  EXPECT_NE(pfeats & virtiofs::kVhostUserProtocolFResetDevice, 0u);
+  EXPECT_NE(pfeats & virtiofs::kVhostUserProtocolFStatus, 0u);
+
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetProtocolFeatures, &pfeats,
+                          sizeof(pfeats), {}, /*need_reply=*/true));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetFeatures, &feats,
+                          sizeof(feats), {}, /*need_reply=*/true));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+  // 3. GET_QUEUE_NUM (1 hiprio + 2 req = 3), GET_MAX_MEMSLOTS (64), GET_CONFIG.
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserGetQueueNum, nullptr, 0));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  uint64_t qn = 0;
+  std::memcpy(&qn, rpay.data(), sizeof(qn));
+  EXPECT_EQ(qn, 3u);
+
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserGetMaxMemslots, nullptr, 0));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  uint64_t mslots = 0;
+  std::memcpy(&mslots, rpay.data(), sizeof(mslots));
+  EXPECT_EQ(mslots, virtiofs::kVhostUserMaxMemSlots);
+
+  virtiofs::VhostUserConfigPayload cpreq{};
+  cpreq.offset = 0;
+  cpreq.size = sizeof(virtiofs::VirtioFsConfig);
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserGetConfig, &cpreq, 12));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  ASSERT_GE(rpay.size(), 12 + sizeof(virtiofs::VirtioFsConfig));
+  virtiofs::VirtioFsConfig fscfg{};
+  std::memcpy(&fscfg, rpay.data() + 12, sizeof(fscfg));
+  EXPECT_STREQ(fscfg.tag, "mytag");
+  EXPECT_EQ(fscfg.num_request_queues, 2u);
+
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetOwner, nullptr, 0, {},
+                          /*need_reply=*/true));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+  // 4. ADD_MEM_REG (2 guest RAM regions via memfd).
+  constexpr size_t kMemSize = 256 * 1024;
+  constexpr uint64_t kGpa0 = 0x10000000ULL;
+  constexpr uint64_t kUva0 = 0x70000000ULL;
+  constexpr uint64_t kGpa1 = 0x20000000ULL;
+  constexpr uint64_t kUva1 = 0x80000000ULL;
+
+  int mfd0 = static_cast<int>(::syscall(SYS_memfd_create, "vu_ram0", MFD_CLOEXEC));
+  ASSERT_GE(mfd0, 0);
+  ASSERT_EQ(::ftruncate(mfd0, kMemSize), 0);
+  uint8_t *ram0 = static_cast<uint8_t *>(
+      ::mmap(nullptr, kMemSize, PROT_READ | PROT_WRITE, MAP_SHARED, mfd0, 0));
+  ASSERT_NE(ram0, MAP_FAILED);
+
+  int mfd1 = static_cast<int>(::syscall(SYS_memfd_create, "vu_ram1", MFD_CLOEXEC));
+  ASSERT_GE(mfd1, 0);
+  ASSERT_EQ(::ftruncate(mfd1, kMemSize), 0);
+  uint8_t *ram1 = static_cast<uint8_t *>(
+      ::mmap(nullptr, kMemSize, PROT_READ | PROT_WRITE, MAP_SHARED, mfd1, 0));
+  ASSERT_NE(ram1, MAP_FAILED);
+
+  virtiofs::VhostUserMemRegMsg mreg0{};
+  mreg0.region.guest_phys_addr = kGpa0;
+  mreg0.region.memory_size = kMemSize;
+  mreg0.region.userspace_addr = kUva0;
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserAddMemReg, &mreg0,
+                          sizeof(mreg0), {mfd0}, /*need_reply=*/true));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+  virtiofs::VhostUserMemRegMsg mreg1{};
+  mreg1.region.guest_phys_addr = kGpa1;
+  mreg1.region.memory_size = kMemSize;
+  mreg1.region.userspace_addr = kUva1;
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserAddMemReg, &mreg1,
+                          sizeof(mreg1), {mfd1}, /*need_reply=*/true));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+  // 5. Setup VQ 0 (hiprio) and VQ 1 (request queue) in ram0.
+  constexpr uint32_t kVqNum = 16;
+  auto setup_vq = [&](uint32_t qidx, size_t base_off, int *kick_out,
+                      int *call_out) {
+    virtiofs::VhostUserVringState vs{qidx, kVqNum};
+    ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetVringNum, &vs,
+                            sizeof(vs), {}, true));
+    ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+    vs.num = 0;
+    ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetVringBase, &vs,
+                            sizeof(vs), {}, true));
+    ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+    virtiofs::VhostUserVringAddr va{};
+    va.index = qidx;
+    va.desc_user_addr = kUva0 + base_off;
+    va.avail_user_addr = kUva0 + base_off + 0x1000;
+    va.used_user_addr = kUva0 + base_off + 0x2000;
+    ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetVringAddr, &va,
+                            sizeof(va), {}, true));
+    ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+    *call_out = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    *kick_out = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    uint64_t q64 = qidx;
+    ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetVringCall, &q64,
+                            sizeof(q64), {*call_out}, true));
+    ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+    ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetVringKick, &q64,
+                            sizeof(q64), {*kick_out}, true));
+    ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+    virtiofs::VhostUserVringState en{qidx, 1};
+    ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetVringEnable, &en,
+                            sizeof(en), {}, true));
+    ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  };
+
+  int kick0 = -1, call0 = -1, kick1 = -1, call1 = -1;
+  setup_vq(0, 0x0000, &kick0, &call0);
+  setup_vq(1, 0x4000, &kick1, &call1);
+
+  uint64_t dev_st = 0x0f;
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserSetStatus, &dev_st,
+                          sizeof(dev_st), {}, true));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserGetStatus, nullptr, 0));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  uint64_t got_st = 0;
+  std::memcpy(&got_st, rpay.data(), sizeof(got_st));
+  EXPECT_EQ(got_st, 0x0fu);
+
+  auto *descs1 = reinterpret_cast<virtiofs::VirtqDesc *>(ram0 + 0x4000);
+  auto *avail1 = reinterpret_cast<virtiofs::VirtqAvailHeader *>(ram0 + 0x5000);
+  auto *avail1_ring = reinterpret_cast<uint16_t *>(ram0 + 0x5000 +
+                                                   sizeof(virtiofs::VirtqAvailHeader));
+  auto *used1_event = avail1_ring + kVqNum;
+  auto *used1 = reinterpret_cast<virtiofs::VirtqUsedHeader *>(ram0 + 0x6000);
+  auto *used1_ring = reinterpret_cast<virtiofs::VirtqUsedElem *>(
+      ram0 + 0x6000 + sizeof(virtiofs::VirtqUsedHeader));
+
+  auto wait_used = [&](virtiofs::VirtqUsedHeader *uh, uint16_t target_idx) {
+    for (int i = 0; i < 400; ++i) {
+      if (__atomic_load_n(&uh->idx, __ATOMIC_ACQUIRE) >= target_idx) return true;
+      ::usleep(5000);
+    }
+    return false;
+  };
+
+  // 6. Send FUSE_INIT via VQ 1 with EVENT_IDX requesting IRQ at idx=0.
+  {
+    *used1_event = 0;
+    size_t in_off = 0x10000;
+    size_t out_off = 0x11000;
+    virtiofs::FuseInHeader ih{};
+    ih.len = sizeof(ih) + sizeof(virtiofs::FuseInitIn);
+    ih.opcode = virtiofs::kFuseOpInit;
+    ih.unique = 1;
+    virtiofs::FuseInitIn ii{};
+    ii.flags = 0xFFFFFFFFu;
+    std::memcpy(ram0 + in_off, &ih, sizeof(ih));
+    std::memcpy(ram0 + in_off + sizeof(ih), &ii, sizeof(ii));
+
+    descs1[0] = {kGpa0 + in_off, ih.len, virtiofs::kVirtqDescFNext, 1};
+    descs1[1] = {kGpa0 + out_off,
+                 static_cast<uint32_t>(sizeof(virtiofs::FuseOutHeader) +
+                                       sizeof(virtiofs::FuseInitOut)),
+                 virtiofs::kVirtqDescFWrite, 0};
+    avail1_ring[0] = 0;
+    __atomic_store_n(&avail1->idx, static_cast<uint16_t>(1), __ATOMIC_RELEASE);
+    uint64_t one = 1;
+    ASSERT_EQ(::write(kick1, &one, sizeof(one)), 8);
+    ASSERT_TRUE(wait_used(used1, 1));
+    uint64_t cv = 0;
+    EXPECT_EQ(::read(call1, &cv, sizeof(cv)), 8);
+    virtiofs::FuseOutHeader oh{};
+    std::memcpy(&oh, ram0 + out_off, sizeof(oh));
+    EXPECT_EQ(oh.error, 0);
+    EXPECT_EQ(oh.unique, 1u);
+  }
+
+  // 7. Send FUSE_READ using an INDIRECT DESCRIPTOR TABLE spanning 4 scattered
+  //    guest buffers in ram1 (zero-staging-copy scatter-gather read) AND
+  //    set used_event far ahead (10) to verify EVENT_IDX IRQ suppression!
+  {
+    *used1_event = 10;  // suppress call_fd IRQ for used_idx 1 -> 2
+    size_t ind_off = 0x12000;
+    size_t req_off = 0x13000;
+    auto *ind = reinterpret_cast<virtiofs::VirtqDesc *>(ram0 + ind_off);
+
+    virtiofs::FuseInHeader ih{};
+    ih.len = sizeof(ih) + sizeof(struct fuse_read_in);
+    ih.opcode = FUSE_READ;
+    ih.unique = 2;
+    ih.nodeid = 77;
+    struct fuse_read_in ri {};
+    ri.fh = 0x1234ULL;
+    ri.offset = 0;
+    ri.size = static_cast<uint32_t>(mfs.backing_data.size());
+    std::memcpy(ram0 + req_off, &ih, sizeof(ih));
+    std::memcpy(ram0 + req_off + sizeof(ih), &ri, sizeof(ri));
+
+    // Sub-descriptors: [0]=in_req, [1]=FuseOutHeader, [2..5]=4 scattered ram1
+    // slices totaling >= backing_data.size().
+    ind[0] = {kGpa0 + req_off, ih.len, virtiofs::kVirtqDescFNext, 1};
+    ind[1] = {kGpa1 + 0x0000, sizeof(virtiofs::FuseOutHeader),
+              virtiofs::kVirtqDescFWrite | virtiofs::kVirtqDescFNext, 2};
+    ind[2] = {kGpa1 + 0x1000, 16,
+              virtiofs::kVirtqDescFWrite | virtiofs::kVirtqDescFNext, 3};
+    ind[3] = {kGpa1 + 0x2000, 20,
+              virtiofs::kVirtqDescFWrite | virtiofs::kVirtqDescFNext, 4};
+    ind[4] = {kGpa1 + 0x3000, 18,
+              virtiofs::kVirtqDescFWrite | virtiofs::kVirtqDescFNext, 5};
+    ind[5] = {kGpa1 + 0x4000, 64, virtiofs::kVirtqDescFWrite, 0};
+
+    descs1[2] = {kGpa0 + ind_off,
+                 static_cast<uint32_t>(6 * sizeof(virtiofs::VirtqDesc)),
+                 virtiofs::kVirtqDescFIndirect, 0};
+    avail1_ring[1] = 2;
+    __atomic_store_n(&avail1->idx, static_cast<uint16_t>(2), __ATOMIC_RELEASE);
+    uint64_t one = 1;
+    ASSERT_EQ(::write(kick1, &one, sizeof(one)), 8);
+    ASSERT_TRUE(wait_used(used1, 2));
+
+    // Verify call_fd was NOT signaled because used_event=10 suppressed it!
+    uint64_t cv = 0;
+    EXPECT_EQ(::read(call1, &cv, sizeof(cv)), -1);
+    EXPECT_EQ(errno, EAGAIN);
+
+    virtiofs::FuseOutHeader oh{};
+    std::memcpy(&oh, ram1 + 0x0000, sizeof(oh));
+    EXPECT_EQ(oh.error, 0);
+    EXPECT_EQ(oh.unique, 2u);
+    EXPECT_EQ(used1_ring[1].len,
+              sizeof(virtiofs::FuseOutHeader) + mfs.backing_data.size());
+
+    std::string reconstructed;
+    reconstructed.append(reinterpret_cast<char *>(ram1 + 0x1000), 16);
+    reconstructed.append(reinterpret_cast<char *>(ram1 + 0x2000), 20);
+    reconstructed.append(reinterpret_cast<char *>(ram1 + 0x3000), 18);
+    reconstructed.append(reinterpret_cast<char *>(ram1 + 0x4000),
+                         mfs.backing_data.size() - 54);
+    EXPECT_EQ(reconstructed, mfs.backing_data);
+    EXPECT_GE(mfs.scatter_read_calls.load(), 1u);
+  }
+
+  // 8. Multi-segment scatter-gather FUSE_WRITE via Indirect Descriptor
+  //    (exercises zero-staging-copy fuse_bufvec write_buf path) + EVENT_IDX IRQ.
+  {
+    *used1_event = 2;  // re-enable IRQ for used_idx 2 -> 3
+    size_t ind_off = 0x14000;
+    size_t hdr_off = 0x15000;
+    auto *ind = reinterpret_cast<virtiofs::VirtqDesc *>(ram0 + ind_off);
+
+    const std::string p1 = "ChunkOne-";
+    const std::string p2 = "ChunkTwo-";
+    const std::string p3 = "ChunkThree!";
+    std::memcpy(ram1 + 0x6000, p1.data(), p1.size());
+    std::memcpy(ram1 + 0x7000, p2.data(), p2.size());
+    std::memcpy(ram1 + 0x8000, p3.data(), p3.size());
+
+    virtiofs::FuseInHeader ih{};
+    struct fuse_write_in wi {};
+    wi.fh = 0x1234ULL;
+    wi.offset = 0;
+    wi.size = static_cast<uint32_t>(p1.size() + p2.size() + p3.size());
+    ih.len = sizeof(ih) + sizeof(wi) + wi.size;
+    ih.opcode = FUSE_WRITE;
+    ih.unique = 3;
+    ih.nodeid = 77;
+    std::memcpy(ram0 + hdr_off, &ih, sizeof(ih));
+    std::memcpy(ram0 + hdr_off + sizeof(ih), &wi, sizeof(wi));
+
+    ind[0] = {kGpa0 + hdr_off,
+              static_cast<uint32_t>(sizeof(ih) + sizeof(wi)),
+              virtiofs::kVirtqDescFNext, 1};
+    ind[1] = {kGpa1 + 0x6000, static_cast<uint32_t>(p1.size()),
+              virtiofs::kVirtqDescFNext, 2};
+    ind[2] = {kGpa1 + 0x7000, static_cast<uint32_t>(p2.size()),
+              virtiofs::kVirtqDescFNext, 3};
+    ind[3] = {kGpa1 + 0x8000, static_cast<uint32_t>(p3.size()),
+              virtiofs::kVirtqDescFNext, 4};
+    ind[4] = {kGpa1 + 0x9000,
+              static_cast<uint32_t>(sizeof(virtiofs::FuseOutHeader) +
+                                    sizeof(struct fuse_write_out)),
+              virtiofs::kVirtqDescFWrite, 0};
+
+    descs1[3] = {kGpa0 + ind_off,
+                 static_cast<uint32_t>(5 * sizeof(virtiofs::VirtqDesc)),
+                 virtiofs::kVirtqDescFIndirect, 0};
+    avail1_ring[2] = 3;
+    __atomic_store_n(&avail1->idx, static_cast<uint16_t>(3), __ATOMIC_RELEASE);
+    uint64_t one = 1;
+    ASSERT_EQ(::write(kick1, &one, sizeof(one)), 8);
+    ASSERT_TRUE(wait_used(used1, 3));
+    uint64_t cv = 0;
+    EXPECT_EQ(::read(call1, &cv, sizeof(cv)), 8);
+    EXPECT_EQ(mfs.write_buf_calls.load(), 1u);
+    EXPECT_EQ(mfs.last_written, p1 + p2 + p3);
+  }
+
+  // 9. FUSE_FORGET on hiprio VQ 0 with ZERO writable out_iovs.
+  {
+    auto *descs0 = reinterpret_cast<virtiofs::VirtqDesc *>(ram0 + 0x0000);
+    auto *avail0 = reinterpret_cast<virtiofs::VirtqAvailHeader *>(ram0 + 0x1000);
+    auto *avail0_ring = reinterpret_cast<uint16_t *>(
+        ram0 + 0x1000 + sizeof(virtiofs::VirtqAvailHeader));
+    auto *used0 = reinterpret_cast<virtiofs::VirtqUsedHeader *>(ram0 + 0x2000);
+
+    size_t fg_off = 0x16000;
+    virtiofs::FuseInHeader ih{};
+    struct fuse_forget_in fi {};
+    fi.nlookup = 5;
+    ih.len = sizeof(ih) + sizeof(fi);
+    ih.opcode = FUSE_FORGET;
+    ih.unique = 4;
+    ih.nodeid = 77;
+    std::memcpy(ram0 + fg_off, &ih, sizeof(ih));
+    std::memcpy(ram0 + fg_off + sizeof(ih), &fi, sizeof(fi));
+
+    descs0[0] = {kGpa0 + fg_off, ih.len, 0, 0};
+    avail0_ring[0] = 0;
+    __atomic_store_n(&avail0->idx, static_cast<uint16_t>(1), __ATOMIC_RELEASE);
+    uint64_t one = 1;
+    ASSERT_EQ(::write(kick0, &one, sizeof(one)), 8);
+    ASSERT_TRUE(wait_used(used0, 1));
+    EXPECT_EQ(mfs.forget_calls.load(), 5u);
+  }
+
+  // 10. FUSE_STATX (with AT_STATX_DONT_SYNC + btime) & FUSE_TMPFILE via bridge.
+  {
+    auto direct = bridge.make_direct_handler();
+    std::vector<uint8_t> out(512, 0);
+    size_t out_len = 0;
+
+    virtiofs::FuseInHeader shdr{};
+    shdr.opcode = 52;  // FUSE_STATX
+    shdr.nodeid = 77;
+    struct {
+      uint32_t getattr_flags = 0;
+      uint32_t reserved = 0;
+      uint64_t fh = 0;
+      uint32_t sx_flags = 0x4000u;  // AT_STATX_DONT_SYNC
+      uint32_t sx_mask = 0x0fffu;
+    } sx_in;
+    ASSERT_EQ(direct(shdr, &sx_in, sizeof(sx_in), out.data(), out.size(),
+                     &out_len),
+              0);
+    EXPECT_EQ(out_len, 288u);
+    EXPECT_EQ(mfs.statx_dont_sync_calls.load(), 1u);
+
+    virtiofs::FuseInHeader thdr{};
+    thdr.opcode = 51;  // FUSE_TMPFILE
+    thdr.nodeid = 1;
+    struct fuse_create_in ci {};
+    ci.flags = O_RDWR;
+    ci.mode = 0600;
+    ASSERT_EQ(direct(thdr, &ci, sizeof(ci), out.data(), out.size(), &out_len),
+              0);
+    EXPECT_EQ(out_len,
+              sizeof(struct fuse_entry_out) + sizeof(struct fuse_open_out));
+    EXPECT_EQ(mfs.tmpfile_calls.load(), 1u);
+  }
+
+  // 11. Verify telemetry counters before GET_VRING_BASE & REM_MEM_REG.
+  auto st = srv.stats();
+  EXPECT_TRUE(st.client_connected);
+  EXPECT_EQ(st.client_sessions, 1u);
+  EXPECT_GE(st.requests_total, 4u);
+  EXPECT_GE(st.indirect_descs, 2u);
+  EXPECT_GE(st.scatter_zero_copy_ops, 2u);
+  EXPECT_GE(st.call_suppressed, 1u);
+  EXPECT_GE(st.call_signals, 2u);
+  EXPECT_EQ(st.errors, 0u);
+
+  // 12. GET_VRING_BASE returns last_avail_idx=3 for VQ 1, then REM_MEM_REG +
+  //     RESET_DEVICE + client disconnect + clean 2nd VM session reconnect.
+  virtiofs::VhostUserVringState gvb{1, 0};
+  ASSERT_TRUE(
+      send_vu_msg(cfd, virtiofs::kVhostUserGetVringBase, &gvb, sizeof(gvb)));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+  ASSERT_EQ(rpay.size(), sizeof(virtiofs::VhostUserVringState));
+  virtiofs::VhostUserVringState gvb_rep{};
+  std::memcpy(&gvb_rep, rpay.data(), sizeof(gvb_rep));
+  EXPECT_EQ(gvb_rep.index, 1u);
+  EXPECT_EQ(gvb_rep.num, 3u);
+
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserRemMemReg, &mreg1,
+                          sizeof(mreg1), {}, true));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+  ASSERT_TRUE(send_vu_msg(cfd, virtiofs::kVhostUserResetDevice, nullptr, 0, {},
+                          true));
+  ASSERT_TRUE(recv_vu_reply(cfd, &rh, &rpay));
+
+  ::close(cfd);
+  ::close(kick0);
+  ::close(call0);
+  ::close(kick1);
+  ::close(call1);
+  ::munmap(ram0, kMemSize);
+  ::munmap(ram1, kMemSize);
+  ::close(mfd0);
+  ::close(mfd1);
+
+  // Second client session connects cleanly to the SAME VhostUserFsServer.
+  int cfd2 = connect_unix();
+  ASSERT_GE(cfd2, 0);
+  ASSERT_TRUE(send_vu_msg(cfd2, virtiofs::kVhostUserGetConfig, &cpreq, 12));
+  ASSERT_TRUE(recv_vu_reply(cfd2, &rh, &rpay));
+  EXPECT_GE(srv.stats().client_sessions, 2u);
+  ::close(cfd2);
+
+  srv.stop();
+  bridge.stop();
+  EXPECT_FALSE(srv.running());
+  ::unlink(sock_path.c_str());
+}
+
+TEST(ByteFuseTosFuseP14Test, UnifiedIFuseTransportAndMountManagerIntegration) {
+  // Verify OASIS Virtio 1.2 vring_need_event() including uint16 wraparound.
+  EXPECT_TRUE(virtiofs::vring_need_event(0, 1, 0));
+  EXPECT_FALSE(virtiofs::vring_need_event(5, 2, 1));
+  EXPECT_TRUE(virtiofs::vring_need_event(65535, 1, 65534));
+  EXPECT_FALSE(virtiofs::vring_need_event(10, 0, 65535));
+
+  // Register native, VDUSE, and vhost-user transports under one MountInstanceManager.
+  MountInstanceManager mgr(1024ULL * 1024 * 1024);
+
+  NativeFuseTransportView native_tr(
+      FuseTransportKind::kFuseIoUring, "/dev/fuse", []() {
+        FuseTransportStats s;
+        s.kind = FuseTransportKind::kFuseIoUring;
+        s.running = true;
+        s.active_queues = 4;
+        s.requests_total = 12345;
+        return s;
+      });
+  virtiofs::VduseVirtioFsServer vduse_tr;
+  virtiofs::VhostUserFsServer vhost_tr;
+
+  MountInstanceDescriptor d1;
+  d1.mount_id = "m-fuse";
+  d1.mountpoint = "/mnt/fuse";
+  d1.backend = "clouddrive";
+  ASSERT_TRUE(mgr.register_mount(d1));
+  mgr.attach_transport("m-fuse", &native_tr);
+
+  MountInstanceDescriptor d2;
+  d2.mount_id = "m-vduse";
+  d2.mountpoint = "/mnt/vduse";
+  d2.backend = "oss";
+  ASSERT_TRUE(mgr.register_mount(d2));
+  mgr.attach_transport("m-vduse", &vduse_tr);
+
+  MountInstanceDescriptor d3;
+  d3.mount_id = "m-vhost";
+  d3.mountpoint = "virtiofs:ossfs2";
+  d3.backend = "s3";
+  ASSERT_TRUE(mgr.register_mount(d3));
+  mgr.attach_transport("m-vhost", &vhost_tr);
+
+  std::string js = mgr.format_json();
+  EXPECT_NE(js.find("\"transport\":\"fuse_io_uring\""), std::string::npos);
+  EXPECT_NE(js.find("\"transport\":\"vduse_virtiofs\""), std::string::npos);
+  EXPECT_NE(js.find("\"transport\":\"vhost_user_fs\""), std::string::npos);
+  EXPECT_NE(js.find("\"fuse_ops_total\":12345"), std::string::npos);
+  EXPECT_NE(js.find("\"transport_scatter_zc_ops\":"), std::string::npos);
+
+  FuseTransportStats ts;
+  ASSERT_TRUE(mgr.get_transport_stats("m-fuse", &ts));
+  EXPECT_EQ(ts.requests_total, 12345u);
+  ASSERT_TRUE(mgr.get_transport_stats("m-vduse", &ts));
+  EXPECT_EQ(ts.kind, FuseTransportKind::kVduse);
+  ASSERT_TRUE(mgr.get_transport_stats("m-vhost", &ts));
+  EXPECT_EQ(ts.kind, FuseTransportKind::kVhostUser);
+
+  mgr.unregister_mount("m-fuse");
+  mgr.unregister_mount("m-vduse");
+  mgr.unregister_mount("m-vhost");
 }
 
 
