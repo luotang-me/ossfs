@@ -1,0 +1,65 @@
+#!/usr/bin/env bpftrace
+/*
+ * P8-3: ByteFuse-style 5-Stage Linux 7.3+ FUSE Kernel Latency & Hang Tracer
+ *
+ * Traces kernel FUSE request lifecycle stages:
+ *   1. start  -> init   : VFS enters FUSE & initializes fuse_req
+ *   2. init   -> issue  : Request queued waiting for daemon (/dev/fuse or io_uring)
+ *   3. issue  -> finish : Daemon userspace + S3/RustFS RPC execution
+ *   4. finish -> end    : Kernel wake-up & reply completion back to caller
+ *
+ * Usage (Linux 6.x / 7.3+ with BTF / kprobes):
+ *   sudo bpftrace tools/fuse_latency_5stage.bt
+ */
+
+BEGIN {
+    printf("Tracing 5-stage FUSE kernel latency (Ctrl-C to dump histograms)...\n");
+}
+
+kprobe:fuse_get_req {
+    @t_start[tid] = nsecs;
+}
+
+kprobe:fuse_dev_do_read,
+kprobe:fuse_uring_queue_fuse_req,
+kprobe:fuse_uring_queue_bq_req {
+    @t_issue[tid] = nsecs;
+    if (@t_start[tid]) {
+        @queue_wait_us = hist((nsecs - @t_start[tid]) / 1000);
+    }
+}
+
+kprobe:fuse_dev_do_write {
+    @t_finish[tid] = nsecs;
+}
+
+kprobe:fuse_request_end {
+    $req = arg0;
+    @req_end_cnt = count();
+    if (@t_issue[tid]) {
+        @daemon_exec_us = hist((nsecs - @t_issue[tid]) / 1000);
+        delete(@t_issue[tid]);
+    }
+    if (@t_finish[tid]) {
+        @kernel_reply_us = hist((nsecs - @t_finish[tid]) / 1000);
+        delete(@t_finish[tid]);
+    }
+    if (@t_start[tid]) {
+        @total_fuse_us = hist((nsecs - @t_start[tid]) / 1000);
+        delete(@t_start[tid]);
+    }
+}
+
+interval:s:5 {
+    printf("--- 5-Stage FUSE Kernel Latency (us) ---\n");
+    print(@req_end_cnt);
+    print(@queue_wait_us);
+    print(@daemon_exec_us);
+    print(@total_fuse_us);
+}
+
+END {
+    clear(@t_start);
+    clear(@t_issue);
+}
+
