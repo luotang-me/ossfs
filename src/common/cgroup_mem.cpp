@@ -277,6 +277,30 @@ uint64_t read_process_rss_bytes(const std::string &statm_path) {
   return rss_pages * static_cast<uint64_t>(page_sz);
 }
 
+bool read_host_meminfo_bytes(uint64_t *mem_total_out, uint64_t *mem_avail_out,
+                             const std::string &meminfo_path) {
+  if (!mem_total_out || !mem_avail_out) return false;
+  std::ifstream in(meminfo_path);
+  if (!in.is_open()) return false;
+  uint64_t total_kb = 0, avail_kb = 0;
+  bool got_total = false, got_avail = false;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.compare(0, 9, "MemTotal:") == 0) {
+      std::istringstream iss(line.substr(9));
+      if (iss >> total_kb) got_total = true;
+    } else if (line.compare(0, 13, "MemAvailable:") == 0) {
+      std::istringstream iss(line.substr(13));
+      if (iss >> avail_kb) got_avail = true;
+    }
+    if (got_total && got_avail) break;
+  }
+  if (!got_total || !got_avail || total_kb == 0) return false;
+  *mem_total_out = total_kb * 1024ULL;
+  *mem_avail_out = avail_kb * 1024ULL;
+  return true;
+}
+
 uint64_t get_effective_total_memory(uint64_t host_mem_bytes,
                                     const std::string &cgroup_root,
                                     const std::string &proc_cgroup,
@@ -398,6 +422,26 @@ MemoryPressureMonitor::Level MemoryPressureMonitor::sample(bool force) {
           ratio = cg_ratio;
           if (cg_ratio >= 0.75) usage = cg_ws;
         }
+      } else {
+        // Bare-metal / VM without a finite cgroup cap: also guard against
+        // multi-process host OOM by sampling /proc/meminfo MemAvailable/MemTotal
+        // (<20% available -> kElevated, <10% available -> kHigh) (H10).
+        uint64_t host_total = 0, host_avail = 0;
+        if (read_host_meminfo_bytes(&host_total, &host_avail, meminfo_path_) &&
+            host_total > 0) {
+          const double avail_frac = static_cast<double>(host_avail) /
+                                    static_cast<double>(host_total);
+          double host_ratio = 0.0;
+          if (avail_frac <= 0.10) {
+            host_ratio = 0.90;  // -> kHigh (>= 0.85)
+          } else if (avail_frac <= 0.20) {
+            host_ratio = 0.78;  // -> kElevated (>= 0.75)
+          }
+          if (host_ratio > ratio) {
+            ratio = host_ratio;
+            usage = (host_total > host_avail) ? (host_total - host_avail) : 0;
+          }
+        }
       }
     }
   }
@@ -423,12 +467,20 @@ void MemoryPressureMonitor::set_usage_reader_for_test(
   last_sample_us_.store(0, std::memory_order_release);
 }
 
+void MemoryPressureMonitor::set_meminfo_path_for_test(
+    const std::string &meminfo_path) {
+  std::lock_guard<std::mutex> lk(mu_);
+  meminfo_path_ = meminfo_path.empty() ? "/proc/meminfo" : meminfo_path;
+  last_sample_us_.store(0, std::memory_order_release);
+}
+
 void MemoryPressureMonitor::reset_for_test() {
   std::lock_guard<std::mutex> lk(mu_);
   test_usage_reader_ = nullptr;
   usage_file_.clear();
   stat_file_.clear();
   stat_reclaimable_key_.clear();
+  meminfo_path_ = "/proc/meminfo";
   cg_limit_bytes_ = 0;
   budget_bytes_.store(0, std::memory_order_release);
   last_usage_bytes_.store(0, std::memory_order_release);

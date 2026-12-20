@@ -370,6 +370,16 @@ class IObjStore {
   virtual ssize_t put_symlink(std::string_view path,
                               std::string_view target) = 0;
 
+  // Optional POSIX object hardlink (P5-4: Anchor/Alias server-side link on S3).
+  virtual int create_hardlink(std::string_view src_path,
+                              std::string_view dst_path,
+                              uint32_t *nlink_out = nullptr) {
+    (void)src_path;
+    (void)dst_path;
+    (void)nlink_out;
+    return -ENOSYS;
+  }
+
   virtual ssize_t append_object(std::string_view path, const struct iovec *iov,
                                 int iovcnt, off_t position,
                                 uint64_t *expected_crc64 = nullptr,
@@ -395,6 +405,12 @@ class IObjStore {
                                         std::string *etag = nullptr) = 0;
 
   virtual int abort_multipart_upload(void *context) = 0;
+
+  // Returns true when this backend supports init/upload_part/upload_part_copy/
+  // complete_multipart_upload (e.g. native OSS and S3/RustFS).
+  virtual bool supports_multipart_upload_copy() const {
+    return true;
+  }
 
   // Optional zero-disk sequential streaming chunked upload hooks (implemented
   // by CloudDriveStore when streaming_upload is enabled). Default stubs leave

@@ -201,6 +201,9 @@ if (OSSFS_CURL_PREFIX)
   message(STATUS "Using custom libcurl from OSSFS_CURL_PREFIX=${OSSFS_CURL_PREFIX}: ${CURL_LIBRARIES}")
 else()
   find_package(CURL QUIET)
+  if (NOT CURL_FOUND)
+    set(CURL_LIBRARIES "")
+  endif()
 endif()
 
 set(static_deps

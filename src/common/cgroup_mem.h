@@ -40,6 +40,10 @@ CgroupMemoryInfo detect_cgroup_memory(
 // Reads the current process resident set size (RSS) in bytes from statm.
 uint64_t read_process_rss_bytes(const std::string &statm_path = "/proc/self/statm");
 
+// Reads host MemTotal and MemAvailable in bytes from /proc/meminfo.
+bool read_host_meminfo_bytes(uint64_t *mem_total_out, uint64_t *mem_avail_out,
+                             const std::string &meminfo_path = "/proc/meminfo");
+
 // Returns min(host_mem_bytes, cgroup_limit) when a tighter cgroup limit exists.
 uint64_t get_effective_total_memory(
     uint64_t host_mem_bytes,
@@ -104,6 +108,7 @@ class MemoryPressureMonitor {
 
   // Test hooks for deterministic unit tests.
   void set_usage_reader_for_test(std::function<uint64_t()> reader);
+  void set_meminfo_path_for_test(const std::string &meminfo_path);
   void reset_for_test();
 
  private:
@@ -114,6 +119,7 @@ class MemoryPressureMonitor {
   std::string usage_file_;
   std::string stat_file_;
   std::string stat_reclaimable_key_;
+  std::string meminfo_path_ = "/proc/meminfo";
   uint64_t cg_limit_bytes_ = 0;
   std::function<uint64_t()> test_usage_reader_;
   std::atomic<uint64_t> budget_bytes_{0};

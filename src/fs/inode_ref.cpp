@@ -72,9 +72,20 @@ static int try_get_path(Inode *parent, std::string_view name, std::string *path,
 
   int err = 0;
   Inode *last = nullptr;
-  std::string temp_path;
-  std::vector<Inode *> nodes;
-  if (path) nodes.reserve(10);
+  // Use a stack buffer for typical path depths (<= 32) to avoid heap
+  // allocating a std::vector + 1 KiB string on every FUSE call under
+  // inodes_map_lck_ (H6).
+  static constexpr size_t kStackDepth = 32;
+  Inode *stack_nodes[kStackDepth];
+  size_t stack_cnt = 0;
+  std::vector<Inode *> overflow_nodes;
+  auto push_node = [&](Inode *n) {
+    if (stack_cnt < kStackDepth) {
+      stack_nodes[stack_cnt++] = n;
+    } else {
+      overflow_nodes.push_back(n);
+    }
+  };
   if (!name.empty()) {
     RELEASE_ASSERT(inode->is_dir());
     // Find the child inode. It's safe here as the child index is also
@@ -102,7 +113,7 @@ static int try_get_path(Inode *parent, std::string_view name, std::string *path,
       }
       inode->pathlock = PATHLOCK_WRITE;
       inode->ref_ctr++;
-      if (path) nodes.push_back(inode);
+      if (path) push_node(inode);
       last = inode;
       parent = inode->parent;
       inode = parent;
@@ -118,16 +129,33 @@ static int try_get_path(Inode *parent, std::string_view name, std::string *path,
     if (inode->pathlock < 0) goto out_unlock;
     inode->pathlock++;
     inode->ref_ctr++;
-    if (path) nodes.push_back(inode);
+    if (path) push_node(inode);
   }
 
   if (path) {
-    temp_path.reserve(OSS_MAX_PATH_LEN + 1);
-    for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
-      temp_path.append("/").append((*it)->name);
+    size_t total_len = 0;
+    for (size_t i = 0; i < stack_cnt; ++i) {
+      total_len += 1 + stack_nodes[i]->name.size();
     }
-    if (temp_path.empty()) temp_path.append("/");
-    path->swap(temp_path);
+    for (Inode *n : overflow_nodes) {
+      total_len += 1 + n->name.size();
+    }
+    if (total_len == 0) {
+      path->assign("/");
+    } else {
+      std::string temp_path;
+      temp_path.reserve(total_len);
+      for (auto it = overflow_nodes.rbegin(); it != overflow_nodes.rend();
+           ++it) {
+        temp_path.push_back('/');
+        temp_path.append((*it)->name);
+      }
+      for (size_t i = stack_cnt; i > 0; --i) {
+        temp_path.push_back('/');
+        temp_path.append(stack_nodes[i - 1]->name);
+      }
+      path->swap(temp_path);
+    }
   }
   if (wnode) *wnode = last;
   return 0;
@@ -251,6 +279,54 @@ const InodeRef OssFs::get_inode_ref(uint64_t nodeid,
   }
   if (should_try_invalidate) try_invalidate_inode(nodeid, 0, true);
   return ref;
+}
+
+std::pair<InodeRef, InodeRef> OssFs::get_inode_ref_pair(uint64_t nodeid1,
+                                                        uint64_t nodeid2) {
+  std::pair<InodeRef, InodeRef> res;
+  std::unique_lock<std::mutex> l(inodes_map_lck_);
+  auto it1 = global_inodes_map_.find(nodeid1);
+  auto it2 = global_inodes_map_.find(nodeid2);
+  if (it1 == global_inodes_map_.end() || it2 == global_inodes_map_.end()) {
+    return res;
+  }
+  Inode *inode1 = it1->second;
+  Inode *inode2 = it2->second;
+  inode1->ref_ctr++;
+  inode2->ref_ctr++;
+  bool should_try_invalidate1 = false;
+  bool should_try_invalidate2 = false;
+  int err = try_get_path2(inode1, {}, inode2, {}, &res.first.inode_path,
+                          &res.second.inode_path, nullptr, nullptr);
+  if (err == -EAGAIN) {
+    LockQueueElement qe;
+    qe.parent1 = inode1;
+    qe.path1 = &res.first.inode_path;
+    qe.wnode1 = nullptr;
+    qe.parent2 = inode2;
+    qe.path2 = &res.second.inode_path;
+    qe.wnode2 = nullptr;
+    err = wait_path(&path_lockq_, &qe, l);
+  }
+  inode1->ref_ctr--;
+  inode2->ref_ctr--;
+  if (err) {
+    should_try_invalidate1 = inode1->ref_ctr == 0;
+    should_try_invalidate2 = inode2->ref_ctr == 0;
+  }
+  l.unlock();
+
+  if (!err) {
+    res.first.inode = inode1;
+    res.second.inode = inode2;
+  } else {
+    LOG_ERROR("get inode pair `, ` failed with `", nodeid1, nodeid2, err);
+  }
+  if (should_try_invalidate1) try_invalidate_inode(nodeid1, 0, true);
+  if (should_try_invalidate2 && nodeid2 != nodeid1) {
+    try_invalidate_inode(nodeid2, 0, true);
+  }
+  return res;
 }
 
 void OssFs::return_inode_ref(const InodeRef &ref) {

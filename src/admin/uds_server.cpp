@@ -17,9 +17,15 @@
 #include "uds_server.h"
 
 #include <photon/net/http/client.h>
+#include <photon/thread/thread.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstdlib>
 #include <iostream>
 
 #include "common/logger.h"
@@ -30,6 +36,9 @@ namespace Admin {
 
 static const uint32_t kUdsRecvSize = 1024;
 static const uint32_t kUdsMessageLengthSize = 10;
+static const size_t kMaxUdsRequestBytes = 64U * 1024U;
+static const size_t kMaxUdsResponseBytes = 4U * 1024U * 1024U;
+static const uint64_t kUdsIoTimeoutUs = 5ULL * 1000 * 1000;  // 5s
 static const std::string kUdsDir = "/run/ossfs2";
 
 // Context structure to hold the process function on the heap.
@@ -38,6 +47,8 @@ static const std::string kUdsDir = "/run/ossfs2";
 // create_uds_server returns.
 struct UdsHandlerContext {
   std::function<std::string(std::string_view, std::string_view)> process;
+  std::atomic<int> active_conns{0};
+  std::atomic<bool> stopping{false};
 };
 
 // Static pointer to the context. Since each process has only one UDS server
@@ -49,34 +60,106 @@ std::string generate_uds_path_from_pid(pid_t pid) {
   return join_paths(kUdsDir, "ossfs2_uds_" + std::to_string(pid) + ".sock");
 }
 
-static void send_message(photon::net::ISocketStream *sock,
-                         const std::string &data) {
-  std::string length = std::to_string(data.size());
-  length += std::string(kUdsMessageLengthSize - length.size(), '\0');
-  sock->send(length.c_str(), length.size());
-
-  sock->send(data.c_str(), data.size());
+static bool send_exact(photon::net::ISocketStream *sock, const char *data,
+                       size_t len) {
+  size_t sent = 0;
+  while (sent < len) {
+    ssize_t n = sock->send(data + sent, len - sent);
+    if (n <= 0) return false;
+    sent += static_cast<size_t>(n);
+  }
+  return true;
 }
 
-static void recv_message(photon::net::ISocketStream *sock,
-                         std::string &output) {
-  char length_buf[kUdsMessageLengthSize + 1] = {0};
-  sock->recv(length_buf, kUdsMessageLengthSize);
-  int length = std::atoi(length_buf);
-
-  char buf[kUdsRecvSize] = {0};
-  output.clear();
-  while (length > 0) {
-    auto recv_size = sock->recv(buf, kUdsRecvSize);
-    output.append(buf, recv_size);
-    length -= recv_size;
+static bool recv_exact(photon::net::ISocketStream *sock, char *buf,
+                       size_t len) {
+  size_t got = 0;
+  while (got < len) {
+    ssize_t n = sock->recv(buf + got, len - got);
+    if (n <= 0) return false;
+    got += static_cast<size_t>(n);
   }
+  return true;
+}
+
+static bool send_message(photon::net::ISocketStream *sock,
+                         const std::string &data) {
+  std::string length = std::to_string(data.size());
+  if (length.size() > kUdsMessageLengthSize) return false;
+  length += std::string(kUdsMessageLengthSize - length.size(), '\0');
+  if (!send_exact(sock, length.c_str(), length.size())) return false;
+  return send_exact(sock, data.c_str(), data.size());
+}
+
+static bool recv_message(photon::net::ISocketStream *sock, std::string &output,
+                         size_t max_len, bool allow_empty = false) {
+  output.clear();
+  char length_buf[kUdsMessageLengthSize + 1] = {0};
+  if (!recv_exact(sock, length_buf, kUdsMessageLengthSize)) {
+    return false;
+  }
+
+  size_t digits = 0;
+  while (digits < kUdsMessageLengthSize && length_buf[digits] != '\0') {
+    if (length_buf[digits] < '0' || length_buf[digits] > '9') {
+      return false;
+    }
+    ++digits;
+  }
+  if (digits == 0) return false;
+
+  char *endp = nullptr;
+  errno = 0;
+  unsigned long long parsed = std::strtoull(length_buf, &endp, 10);
+  if (errno != 0 || endp != length_buf + digits || parsed > max_len) {
+    return false;
+  }
+  if (parsed == 0) {
+    return allow_empty;
+  }
+
+  size_t remaining = static_cast<size_t>(parsed);
+  output.reserve(remaining);
+  char buf[kUdsRecvSize];
+  while (remaining > 0) {
+    size_t want = std::min<size_t>(kUdsRecvSize, remaining);
+    ssize_t recv_size = sock->recv(buf, want);
+    if (recv_size <= 0) {
+      output.clear();
+      return false;
+    }
+    output.append(buf, static_cast<size_t>(recv_size));
+    remaining -= static_cast<size_t>(recv_size);
+  }
+  return true;
 }
 
 static int uds_connection_handler(UdsHandlerContext *ctx,
                                   photon::net::ISocketStream *sock) {
+  if (!ctx || !sock) return -1;
+  ctx->active_conns.fetch_add(1, std::memory_order_acq_rel);
+  DEFER(ctx->active_conns.fetch_sub(1, std::memory_order_acq_rel));
+  if (ctx->stopping.load(std::memory_order_acquire)) return -1;
+
+  sock->timeout(kUdsIoTimeoutUs);
+#ifdef SO_PEERCRED
+  struct ucred cred {};
+  socklen_t cred_len = sizeof(cred);
+  if (sock->getsockopt(SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) == 0 &&
+      cred_len == sizeof(cred)) {
+    const uid_t self_uid = ::geteuid();
+    if (cred.uid != 0 && cred.uid != self_uid) {
+      LOG_WARN("Reject unauthorized UDS peer uid=` (expected 0 or `)", cred.uid,
+               self_uid);
+      return -1;
+    }
+  }
+#endif
+
   std::string input;
-  recv_message(sock, input);
+  if (!recv_message(sock, input, kMaxUdsRequestBytes, /*allow_empty=*/false)) {
+    return -1;
+  }
 
   std::string_view input_view = input;
   std::string_view action, param;
@@ -89,7 +172,7 @@ static int uds_connection_handler(UdsHandlerContext *ctx,
   }
 
   std::string output = ctx->process(action, param);
-  send_message(sock, output);
+  (void)send_message(sock, output);
   return 0;
 }
 
@@ -102,25 +185,29 @@ void send_uds_request(const std::string &uds_path, const std::string &action,
     return;
   }
   DEFER(delete client);
-  client->timeout(5 * 1000 * 1000);  // 5s
+  client->timeout(kUdsIoTimeoutUs);  // 5s
   auto stream = client->connect(uds_path.c_str(), uds_path.size());
   if (stream == nullptr) {
     std::cerr << "Failed to connect to " << uds_path << std::endl;
     return;
   }
   DEFER(delete stream);
+  stream->timeout(kUdsIoTimeoutUs);
 
   std::string sent_content = action + "," + additional_param;
-  send_message(stream, sent_content);
+  if (!send_message(stream, sent_content)) {
+    return;
+  }
 
-  recv_message(stream, output);
+  (void)recv_message(stream, output, kMaxUdsResponseBytes,
+                     /*allow_empty=*/true);
 }
 
 photon::net::ISocketServer *create_uds_server(
     const std::string &uds_path,
     std::function<std::string(std::string_view, std::string_view)> process) {
   photon::net::ISocketServer *uds_server = nullptr;
-  int r = 0;
+  bool ok = false;
 
   // Allocate context on heap to ensure it outlives this function.
   // Photon's Delegate stores the object address, not a copy, so the
@@ -128,7 +215,7 @@ photon::net::ISocketServer *create_uds_server(
   auto *ctx = new UdsHandlerContext{std::move(process)};
 
   DEFER({
-    if (r != 0) {
+    if (!ok) {
       if (uds_server) delete uds_server;
       delete ctx;
     }
@@ -141,7 +228,7 @@ photon::net::ISocketServer *create_uds_server(
   }
 
   ::mkdir(kUdsDir.c_str(), 0755);
-  r = uds_server->bind(uds_path.c_str(), uds_path.size());
+  int r = uds_server->bind(uds_path.c_str(), uds_path.size());
   if (r != 0) {
     if (errno == EADDRINUSE) {
       LOG_WARN("Remove UDS file: `", uds_path);
@@ -154,6 +241,7 @@ photon::net::ISocketServer *create_uds_server(
       return nullptr;
     }
   }
+  (void)::chmod(uds_path.c_str(), 0600);
 
   // Use static handler with heap-allocated context.
   // Explicitly construct Handler (Delegate) with context pointer and function.
@@ -165,15 +253,35 @@ photon::net::ISocketServer *create_uds_server(
   }
 
   // Success: transfer context ownership to global pointer.
+  ok = true;
   g_uds_context = ctx;
   return uds_server;
 }
 
 void destroy_uds_server(photon::net::ISocketServer *server) {
   if (server) {
+    if (g_uds_context) {
+      g_uds_context->stopping.store(true, std::memory_order_release);
+    }
     server->terminate();
-    delete g_uds_context;
-    g_uds_context = nullptr;
+    if (g_uds_context) {
+      // Wait for any in-flight UDS handler coroutines to finish before
+      // freeing UdsHandlerContext (bounded slightly beyond the 5s socket IO
+      // timeout so shutdown can never hang indefinitely).
+      for (int i = 0;
+           i < 600 &&
+           g_uds_context->active_conns.load(std::memory_order_acquire) > 0;
+           ++i) {
+        photon::thread_usleep(10 * 1000);
+      }
+      if (g_uds_context->active_conns.load(std::memory_order_acquire) == 0) {
+        delete g_uds_context;
+      } else {
+        LOG_WARN("UDS server still has ` active conn(s) on teardown; skipping ctx delete",
+                 g_uds_context->active_conns.load(std::memory_order_acquire));
+      }
+      g_uds_context = nullptr;
+    }
     delete server;
   }
 }

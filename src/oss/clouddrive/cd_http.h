@@ -67,6 +67,22 @@ using CancelTokenPtr = std::shared_ptr<CancelToken>;
 // Returns true if the full duration elapsed, or false if cancelled early.
 bool sleep_us_cancelable(uint64_t us, const CancelTokenPtr &cancel);
 
+// Coroutine- and thread-aware RAII scope binding a default CancelTokenPtr to
+// CloudApiBase::execute() for background prefetch/warmup RPCs (M7).
+class ScopedCancelToken {
+ public:
+  explicit ScopedCancelToken(CancelTokenPtr token);
+  ~ScopedCancelToken();
+  ScopedCancelToken(const ScopedCancelToken &) = delete;
+  ScopedCancelToken &operator=(const ScopedCancelToken &) = delete;
+
+ private:
+  const void *coro_ = nullptr;
+  CancelTokenPtr prev_;
+  bool active_ = false;
+};
+CancelTokenPtr current_scoped_cancel_token();
+
 // Best-effort fsync on a directory (or parent directory of a file path) so
 // atomic renames survive power loss.
 void fsync_dir(const std::string &dir);
@@ -267,6 +283,10 @@ struct HttpRequest {
   // Priority hint: background prefetch/read-ahead/sync yields to foreground
   // FUSE operations in TpsPacer when paced.
   bool is_background = false;
+  // Marks an explicitly idempotent POST (e.g., pre-generated Google Drive ID,
+  // read-only search/batch queries) where transport-level / network-error
+  // retry is safe even after the body may have been transmitted (H20).
+  bool idempotent_post = false;
   // Number of TpsPacer quota tokens consumed by this request (>1 for Google
   // Drive /batch/drive/v3 requests whose sub-requests count individually).
   uint32_t batch_cost = 1;
@@ -329,6 +349,12 @@ class IHttpTransport {
   virtual int send(HttpRequest &req, HttpResponse &resp) = 0;
   virtual HttpTransportStats transport_stats() const {
     return {};
+  }
+  // True if send() may safely be invoked concurrently from multiple OS threads
+  // (e.g., CurlHttpTransport / mocks). PhotonHttpTransport is bound to one
+  // Photon vCPU and only supports cooperative Photon-coroutine hedging (H21).
+  virtual bool is_thread_safe_for_hedging() const {
+    return true;
   }
 };
 
@@ -500,6 +526,21 @@ class SharedEndpointResolver {
   uint64_t dns_fetch_count() const {
     return dns_fetches_.load(std::memory_order_relaxed);
   }
+  uint64_t event_wakeups() const {
+    return event_wakeups_.load(std::memory_order_relaxed);
+  }
+  // P6-3: Non-blocking lookup of a cached healthy IP string (IPv4 or IPv6)
+  // suitable for feeding libcurl CURLOPT_RESOLVE without blocking getaddrinfo.
+  bool lookup_cached_ip(std::string_view host, bool allow_ipv4,
+                        bool allow_ipv6, std::string *ip_out);
+  // Seeds cached IPs directly for pre-warming or deterministic unit tests.
+  void seed_host_ips(const std::string &host,
+                     const std::vector<std::string> &ips,
+                     uint64_t custom_ttl_us = 0);
+  // Event-driven single-flight async resolve (zero 5ms polling sleep).
+  bool resolve_host_async(const std::string &host, bool allow_ipv4,
+                          bool allow_ipv6, std::string *ip_out,
+                          uint64_t timeout_us = 10ULL * 1000 * 1000);
   size_t cache_size();
   void clear();
 
@@ -508,6 +549,7 @@ class SharedEndpointResolver {
   struct Impl;
   std::unique_ptr<Impl> impl_;
   std::atomic<uint64_t> dns_fetches_{0};
+  std::atomic<uint64_t> event_wakeups_{0};
 };
 
 class CloudDriveResolver;
@@ -521,6 +563,9 @@ class PhotonHttpTransport : public IHttpTransport {
 
   int send(HttpRequest &req, HttpResponse &resp) override;
   HttpTransportStats transport_stats() const override;
+  bool is_thread_safe_for_hedging() const override {
+    return false;
+  }
 
  private:
   int send_once(HttpRequest &req, HttpResponse &resp, bool allow_zero_copy);
@@ -548,6 +593,10 @@ class PhotonHttpTransport : public IHttpTransport {
 
 // Returns true when this binary was built with libcurl HTTP/2 transport support.
 bool curl_http_transport_supported();
+
+// P6-3: Returns true when libcurl was compiled with async DNS (CURL_VERSION_ASYNCHDNS,
+// e.g. c-ares or threaded resolver) and optionally fills *ares_version_out.
+bool curl_async_dns_supported(std::string *ares_version_out = nullptr);
 
 // Creates a libcurl multi-handle IHttpTransport bridged non-blockingly onto
 // Photon's CascadingEventEngine (with HTTP/2 ALPN multiplexing when enabled).

@@ -34,6 +34,7 @@ class OssFileHandle : public IFileHandleFuseLL {
   int fdatasync() override;
   int close() override;
   int open() override;
+  void close_reader();
 
   ssize_t pread(void *buf, size_t count, off_t offset) override;
   ssize_t pin(off_t offset, size_t count, void **buf) override;
@@ -110,6 +111,7 @@ class OssFileHandle : public IFileHandleFuseLL {
   FileInode *inode_ = nullptr;
 
   bool closed_ = false;
+  bool reader_closed_ = false;
 
   std::atomic<uint64_t> ref_cnt_ = {0};
 

@@ -17,15 +17,19 @@
 #pragma once
 
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <functional>
 #include <list>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -101,6 +105,8 @@ class FusePassthroughTracker {
     uint64_t active_handles = 0;
     uint64_t peak_active_backing_ids = 0;
     uint64_t peak_active_handles = 0;
+    uint64_t fdstore_reuses = 0;
+    uint64_t conflict_ebusy = 0;
   };
 
   struct UpgradeBackingSnapshot {
@@ -154,8 +160,9 @@ class FusePassthroughTracker {
         pool_evictions_.fetch_add(1, std::memory_order_relaxed);
       }
     }
-    if (bid_to_close > 0 && close_backing_fn) {
-      close_backing_fn(bid_to_close);
+    if (bid_to_close > 0) {
+      if (close_backing_fn) close_backing_fn(bid_to_close);
+      maybe_persist_fdstore();
     }
   }
 
@@ -183,6 +190,7 @@ class FusePassthroughTracker {
       handles_.clear();
       idle_lru_.clear();
       idle_index_.clear();
+      active_backing_ids_ = 0;
       total_write_passthrough_opens_ = 0;
       write_pt_frozen_ = false;
       disabled_.store(false, std::memory_order_relaxed);
@@ -191,10 +199,27 @@ class FusePassthroughTracker {
       attach_misses_.store(0, std::memory_order_relaxed);
       pool_reuses_.store(0, std::memory_order_relaxed);
       pool_evictions_.store(0, std::memory_order_relaxed);
+      fdstore_reuses_.store(0, std::memory_order_relaxed);
+      conflict_ebusy_.store(0, std::memory_order_relaxed);
       peak_active_backing_ids_ = 0;
       peak_active_handles_ = 0;
     }
     release_cv_.notify_all();
+  }
+
+  void record_conflict_ebusy() {
+    conflict_ebusy_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  void set_fdstore_persist_path(const std::string &path) {
+    {
+      std::lock_guard<std::mutex> lk(persist_mu_);
+      persist_path_ = path;
+      persist_enabled_.store(!path.empty(), std::memory_order_release);
+    }
+    if (!path.empty()) {
+      maybe_persist_fdstore();
+    }
   }
 
   bool is_disabled() const {
@@ -248,6 +273,50 @@ class FusePassthroughTracker {
                                 is_drained);
   }
 
+  // Atomically reserves an upcoming mutating/non-RO open on ino BEFORE the
+  // filesystem executes O_TRUNC/open(), preventing any concurrent RO open from
+  // attaching FOPEN_PASSTHROUGH in the window before fh is registered.
+  // Fails (returning false without mutating state) if active passthrough
+  // handles currently exist on ino; evicts any idle pooled RO backing_id.
+  bool try_reserve_mutating_open(uint64_t ino,
+                                 const CloseBackingFn &close_backing_fn = {}) {
+    int32_t idle_bid_to_close = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = inodes_.find(ino);
+      if (it != inodes_.end() && it->second.passthrough_opens > 0) {
+        return false;
+      }
+      auto pit = idle_index_.find(ino);
+      if (pit != idle_index_.end()) {
+        idle_bid_to_close = pit->second->backing_id;
+        idle_lru_.erase(pit->second);
+        idle_index_.erase(pit);
+        pool_evictions_.fetch_add(1, std::memory_order_relaxed);
+      }
+      auto &st = inodes_[ino];
+      st.pending_non_pt_opens++;
+      st.invalidated = true;
+    }
+    if (idle_bid_to_close > 0) {
+      if (close_backing_fn) close_backing_fn(idle_bid_to_close);
+      maybe_persist_fdstore();
+    }
+    return true;
+  }
+
+  void release_mutating_open_reservation(uint64_t ino) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = inodes_.find(ino);
+    if (it == inodes_.end()) return;
+    auto &st = it->second;
+    if (st.pending_non_pt_opens > 0) st.pending_non_pt_opens--;
+    if (st.passthrough_opens == 0 && st.non_passthrough_opens == 0 &&
+        st.pending_non_pt_opens == 0) {
+      inodes_.erase(it);
+    }
+  }
+
   // Attempts to reuse an already-active read-only passthrough backing_id on
   // ino (even if the local cache file was evicted after the first open).
   // If expected_version is non-empty, requires exact version match.
@@ -257,22 +326,32 @@ class FusePassthroughTracker {
                            int32_t *backing_id_out) {
     if (!backing_id_out) return false;
     *backing_id_out = 0;
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = inodes_.find(ino);
-    if (it == inodes_.end()) return false;
-    auto &st = it->second;
-    if (st.non_passthrough_opens == 0 && st.passthrough_opens > 0 &&
-        !st.is_write_passthrough && !st.invalidated && st.backing_id > 0 &&
-        (expected_version.empty() || st.version == expected_version)) {
-      st.passthrough_opens++;
-      handles_[fh] = HandleEntry{ino, true, false};
-      record_peaks_locked();
-      *backing_id_out = st.backing_id;
-      attach_hits_.fetch_add(1, std::memory_order_relaxed);
-      attach_reuses_.fetch_add(1, std::memory_order_relaxed);
-      return true;
+    bool reused = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = inodes_.find(ino);
+      if (it == inodes_.end()) return false;
+      auto &st = it->second;
+      if (st.non_passthrough_opens == 0 && st.pending_non_pt_opens == 0 &&
+          st.passthrough_opens > 0 && !st.is_write_passthrough &&
+          !st.invalidated && st.backing_id > 0 &&
+          (expected_version.empty() || st.version == expected_version)) {
+        st.passthrough_opens++;
+        handles_[fh] = HandleEntry{ino, true, false};
+        record_peaks_locked();
+        *backing_id_out = st.backing_id;
+        attach_hits_.fetch_add(1, std::memory_order_relaxed);
+        attach_reuses_.fetch_add(1, std::memory_order_relaxed);
+        if (st.from_fdstore) {
+          fdstore_reuses_.fetch_add(1, std::memory_order_relaxed);
+        }
+        reused = true;
+      }
     }
-    return false;
+    if (reused) {
+      maybe_persist_fdstore();
+    }
+    return reused;
   }
 
   // Atomically records fh as a non-passthrough open ONLY if no passthrough
@@ -301,8 +380,9 @@ class FusePassthroughTracker {
       st.non_passthrough_opens++;
       handles_[fh] = HandleEntry{ino, false, false};
     }
-    if (idle_bid_to_close > 0 && close_backing_fn) {
-      close_backing_fn(idle_bid_to_close);
+    if (idle_bid_to_close > 0) {
+      if (close_backing_fn) close_backing_fn(idle_bid_to_close);
+      maybe_persist_fdstore();
     }
     return true;
   }
@@ -351,6 +431,7 @@ class FusePassthroughTracker {
     }
 
     int32_t stale_pooled_bid = 0;
+    bool reused_fastpath = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (is_write_pt && write_pt_frozen_) {
@@ -370,7 +451,10 @@ class FusePassthroughTracker {
       auto it = inodes_.find(ino);
       if (it != inodes_.end()) {
         auto &st = it->second;
-        if (st.non_passthrough_opens > 0) {
+        const bool blocked_by_pending =
+            (!is_write_pt && st.pending_non_pt_opens > 0) ||
+            (is_write_pt && st.pending_non_pt_opens > 1);
+        if (st.non_passthrough_opens > 0 || blocked_by_pending) {
           if (!strict_conflict) {
             st.non_passthrough_opens++;
             handles_[fh] = HandleEntry{ino, false, false};
@@ -387,21 +471,26 @@ class FusePassthroughTracker {
             *backing_id_out = st.backing_id;
             attach_hits_.fetch_add(1, std::memory_order_relaxed);
             attach_reuses_.fetch_add(1, std::memory_order_relaxed);
-            return true;
-          }
-          // Existing passthrough opens belong to an older/invalidated version
-          // or incompatible write-passthrough; cannot attach a second
-          // backing_id or mix non-passthrough concurrently on the same inode.
-          if (strict_conflict) {
-            *conflict_with_active_pt_out = true;
+            if (st.from_fdstore) {
+              fdstore_reuses_.fetch_add(1, std::memory_order_relaxed);
+            }
+            reused_fastpath = true;
           } else {
-            st.non_passthrough_opens++;
-            handles_[fh] = HandleEntry{ino, false, false};
+            // Existing passthrough opens belong to an older/invalidated version
+            // or incompatible write-passthrough; cannot attach a second
+            // backing_id or mix non-passthrough concurrently on the same inode.
+            if (strict_conflict) {
+              *conflict_with_active_pt_out = true;
+            } else {
+              st.non_passthrough_opens++;
+              handles_[fh] = HandleEntry{ino, false, false};
+            }
+            attach_misses_.fetch_add(1, std::memory_order_relaxed);
+            return false;
           }
-          attach_misses_.fetch_add(1, std::memory_order_relaxed);
-          return false;
         }
       }
+      if (!reused_fastpath) {
       // P1-1: Fast-path reuse from bounded idle RO backing_id LRU pool (skips
       // FUSE_DEV_IOC_BACKING_OPEN kernel ioctl on repeated sequential opens).
       auto pit = idle_index_.find(ino);
@@ -411,10 +500,11 @@ class FusePassthroughTracker {
         idle_index_.erase(pit);
         if (!is_write_pt && pooled.backing_id > 0 && pooled.version == version) {
           auto &st = inodes_[ino];
-          st.backing_id = pooled.backing_id;
+          set_inode_backing_id_locked(st, pooled.backing_id);
           st.version = std::move(pooled.version);
           st.invalidated = false;
           st.is_write_passthrough = false;
+          st.from_fdstore = pooled.from_fdstore;
           st.passthrough_opens = 1;
           handles_[fh] = HandleEntry{ino, true, false};
           record_peaks_locked();
@@ -422,12 +512,21 @@ class FusePassthroughTracker {
           attach_hits_.fetch_add(1, std::memory_order_relaxed);
           attach_reuses_.fetch_add(1, std::memory_order_relaxed);
           pool_reuses_.fetch_add(1, std::memory_order_relaxed);
-          return true;
+          if (st.from_fdstore) {
+            fdstore_reuses_.fetch_add(1, std::memory_order_relaxed);
+          }
+          reused_fastpath = true;
+        } else {
+          // Version changed or writable open requested: evict stale pooled id.
+          stale_pooled_bid = pooled.backing_id;
+          pool_evictions_.fetch_add(1, std::memory_order_relaxed);
         }
-        // Version changed or writable open requested: evict stale pooled id.
-        stale_pooled_bid = pooled.backing_id;
-        pool_evictions_.fetch_add(1, std::memory_order_relaxed);
       }
+      }
+    }
+    if (reused_fastpath) {
+      maybe_persist_fdstore();
+      return true;
     }
     if (stale_pooled_bid > 0 && close_backing_fn) {
       close_backing_fn(stale_pooled_bid);
@@ -456,6 +555,7 @@ class FusePassthroughTracker {
     }
 
     int32_t redundant_bid_to_close = 0;
+    int32_t raced_idle_bid_to_close = 0;
     bool attached = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -468,11 +568,15 @@ class FusePassthroughTracker {
           st.non_passthrough_opens++;
           handles_[fh] = HandleEntry{ino, false, false};
         }
-        if (st.passthrough_opens == 0 && st.non_passthrough_opens == 0) {
+        if (st.passthrough_opens == 0 && st.non_passthrough_opens == 0 &&
+            st.pending_non_pt_opens == 0) {
           inodes_.erase(ino);
         }
-      } else if (st.non_passthrough_opens > 0) {
-        // Another thread opened non-passthrough while we ran the ioctl.
+      } else if (st.non_passthrough_opens > 0 ||
+                 (!is_write_pt && st.pending_non_pt_opens > 0) ||
+                 (is_write_pt && st.pending_non_pt_opens > 1)) {
+        // Another thread opened non-passthrough or reserved a mutating open
+        // while we ran the ioctl.
         redundant_bid_to_close = new_bid;
         if (!strict_conflict) {
           st.non_passthrough_opens++;
@@ -499,7 +603,16 @@ class FusePassthroughTracker {
           }
         }
       } else {
-        st.backing_id = new_bid;
+        // Evict any idle pooled backing_id that raced into idle_index_[ino]
+        // while open_backing_fn ran outside mu_ (H12).
+        auto pit = idle_index_.find(ino);
+        if (pit != idle_index_.end()) {
+          raced_idle_bid_to_close = pit->second->backing_id;
+          idle_lru_.erase(pit->second);
+          idle_index_.erase(pit);
+          pool_evictions_.fetch_add(1, std::memory_order_relaxed);
+        }
+        set_inode_backing_id_locked(st, new_bid);
         st.version = version;
         st.invalidated = false;
         st.is_write_passthrough = is_write_pt;
@@ -512,11 +625,15 @@ class FusePassthroughTracker {
       }
     }
 
+    if (raced_idle_bid_to_close > 0 && close_backing_fn) {
+      close_backing_fn(raced_idle_bid_to_close);
+    }
     if (redundant_bid_to_close > 0 && close_backing_fn) {
       close_backing_fn(redundant_bid_to_close);
     }
     if (attached) {
       attach_hits_.fetch_add(1, std::memory_order_relaxed);
+      maybe_persist_fdstore();
     } else {
       attach_misses_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -553,15 +670,17 @@ class FusePassthroughTracker {
             if (st.backing_id > 0) {
               if (allow_pool && !was_write_pt && !st.invalidated &&
                   !write_pt_frozen_ && idle_pool_capacity_ > 0 &&
-                  !st.version.empty() && st.non_passthrough_opens == 0) {
+                  !st.version.empty() && st.non_passthrough_opens == 0 &&
+                  st.pending_non_pt_opens == 0) {
                 auto old_pit = idle_index_.find(he.ino);
                 if (old_pit != idle_index_.end()) {
                   bid_to_close = old_pit->second->backing_id;
                   idle_lru_.erase(old_pit->second);
                   idle_index_.erase(old_pit);
                 }
-                idle_lru_.push_front(
-                    IdleBacking{he.ino, st.backing_id, std::move(st.version)});
+                idle_lru_.push_front(IdleBacking{he.ino, st.backing_id,
+                                                 std::move(st.version),
+                                                 st.from_fdstore});
                 idle_index_[he.ino] = idle_lru_.begin();
                 if (idle_lru_.size() > idle_pool_capacity_) {
                   auto &evicted = idle_lru_.back();
@@ -575,7 +694,7 @@ class FusePassthroughTracker {
               } else {
                 bid_to_close = st.backing_id;
               }
-              st.backing_id = 0;
+              set_inode_backing_id_locked(st, 0);
               st.version.clear();
               st.invalidated = false;
             }
@@ -583,7 +702,8 @@ class FusePassthroughTracker {
         } else {
           if (st.non_passthrough_opens > 0) st.non_passthrough_opens--;
         }
-        if (st.passthrough_opens == 0 && st.non_passthrough_opens == 0) {
+        if (st.passthrough_opens == 0 && st.non_passthrough_opens == 0 &&
+            st.pending_non_pt_opens == 0) {
           inodes_.erase(iit);
         }
       }
@@ -594,6 +714,7 @@ class FusePassthroughTracker {
     if (drained_passthrough) {
       release_cv_.notify_all();
     }
+    maybe_persist_fdstore();
   }
 
   // Prevents any future open from reusing an existing backing_id for ino,
@@ -618,6 +739,7 @@ class FusePassthroughTracker {
     if (idle_bid_to_close > 0 && close_backing_fn) {
       close_backing_fn(idle_bid_to_close);
     }
+    maybe_persist_fdstore();
   }
 
   // Exports active backing_ids and handle bindings for smooth upgrade handoff.
@@ -688,19 +810,184 @@ class FusePassthroughTracker {
         ++it;
       }
     }
+    recount_active_backing_ids_locked();
+  }
+
+  // Persists active + idle pooled backing_ids and handle bindings atomically
+  // so systemd FDSTORE=1 SIGKILL recovery reuses live kernel backing_ids
+  // (preventing Linux 7.x fuse_inode_backing_set -EBUSY / -EIO conflicts when
+  // pre-crash held_fd remains open across restart).
+  bool save_fdstore_state_file(const std::string &path) const {
+    if (path.empty()) return false;
+    std::ostringstream oss;
+    oss << "OSSFS2_PT_FDSTORE_V1\n";
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (const auto &kv : inodes_) {
+        if (kv.second.backing_id > 0 && kv.second.passthrough_opens > 0) {
+          oss << "A " << kv.first << ' ' << kv.second.backing_id << ' '
+              << (kv.second.invalidated ? 1 : 0) << ' ' << kv.second.version
+              << '\n';
+        }
+      }
+      for (const auto &ib : idle_lru_) {
+        if (ib.backing_id > 0) {
+          oss << "I " << ib.ino << ' ' << ib.backing_id << ' ' << ib.version
+              << '\n';
+        }
+      }
+      for (const auto &kv : handles_) {
+        oss << "H " << kv.first << ' ' << kv.second.ino << ' '
+            << (kv.second.is_passthrough ? 1 : 0) << ' '
+            << (kv.second.is_write_passthrough ? 1 : 0) << '\n';
+      }
+    }
+    const std::string data = oss.str();
+    const std::string tmp =
+        path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    std::lock_guard<std::mutex> plk(persist_io_mu_);
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                    0600);
+    if (fd < 0) return false;
+    size_t off = 0;
+    while (off < data.size()) {
+      ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        ::close(fd);
+        ::unlink(tmp.c_str());
+        return false;
+      }
+      off += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+      ::unlink(tmp.c_str());
+      return false;
+    }
+    return true;
+  }
+
+  bool load_fdstore_state_file(const std::string &path,
+                               size_t *backings_restored = nullptr,
+                               size_t *handles_restored = nullptr) {
+    if (backings_restored) *backings_restored = 0;
+    if (handles_restored) *handles_restored = 0;
+    if (path.empty()) return false;
+    std::ifstream in(path);
+    if (!in.is_open()) return false;
+    std::string header;
+    if (!std::getline(in, header) || header != "OSSFS2_PT_FDSTORE_V1") {
+      return false;
+    }
+    std::vector<UpgradeBackingSnapshot> active_backings;
+    std::vector<IdleBacking> idle_backings;
+    std::vector<UpgradeHandleSnapshot> handles;
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.empty()) continue;
+      std::istringstream iss(line);
+      char kind = 0;
+      iss >> kind;
+      if (kind == 'A') {
+        UpgradeBackingSnapshot b;
+        int inv = 0;
+        if (iss >> b.nodeid >> b.backing_id >> inv) {
+          b.invalidated = (inv != 0);
+          std::string rest;
+          std::getline(iss, rest);
+          if (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+          b.version = std::move(rest);
+          if (b.backing_id > 0) active_backings.push_back(std::move(b));
+        }
+      } else if (kind == 'I') {
+        IdleBacking ib;
+        if (iss >> ib.ino >> ib.backing_id) {
+          std::string rest;
+          std::getline(iss, rest);
+          if (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+          ib.version = std::move(rest);
+          ib.from_fdstore = true;
+          if (ib.backing_id > 0) idle_backings.push_back(std::move(ib));
+        }
+      } else if (kind == 'H') {
+        UpgradeHandleSnapshot h;
+        int is_pt = 0, is_wpt = 0;
+        if (iss >> h.fh >> h.nodeid >> is_pt >> is_wpt) {
+          h.is_passthrough = (is_pt != 0);
+          h.is_write_passthrough = (is_wpt != 0);
+          handles.push_back(h);
+        }
+      }
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    inodes_.clear();
+    handles_.clear();
+    idle_lru_.clear();
+    idle_index_.clear();
+    total_write_passthrough_opens_ = 0;
+    write_pt_frozen_ = false;
+    size_t b_cnt = 0;
+    size_t h_cnt = 0;
+    for (const auto &b : active_backings) {
+      auto &st = inodes_[b.nodeid];
+      st.backing_id = b.backing_id;
+      st.version = b.version;
+      st.invalidated = b.invalidated;
+      st.from_fdstore = true;
+      st.passthrough_opens = 0;
+      st.non_passthrough_opens = 0;
+      st.is_write_passthrough = false;
+      ++b_cnt;
+    }
+    for (const auto &h : handles) {
+      if (handles_.count(h.fh) > 0) continue;
+      auto &st = inodes_[h.nodeid];
+      if (h.is_passthrough && st.backing_id > 0) {
+        st.passthrough_opens++;
+        if (h.is_write_passthrough) {
+          st.is_write_passthrough = true;
+          total_write_passthrough_opens_++;
+        }
+        handles_[h.fh] =
+            HandleEntry{h.nodeid, true, h.is_write_passthrough};
+        ++h_cnt;
+      } else {
+        st.non_passthrough_opens++;
+        handles_[h.fh] = HandleEntry{h.nodeid, false, false};
+        ++h_cnt;
+      }
+    }
+    for (auto it = inodes_.begin(); it != inodes_.end();) {
+      if (it->second.passthrough_opens == 0 &&
+          it->second.non_passthrough_opens == 0) {
+        it = inodes_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (const auto &ib : idle_backings) {
+      if (inodes_.count(ib.ino) > 0 || idle_index_.count(ib.ino) > 0) continue;
+      idle_lru_.push_back(ib);
+      auto last = std::prev(idle_lru_.end());
+      idle_index_[ib.ino] = last;
+      ++b_cnt;
+    }
+    recount_active_backing_ids_locked();
+    record_peaks_locked();
+    if (backings_restored) *backings_restored = b_cnt;
+    if (handles_restored) *handles_restored = h_cnt;
+    return true;
   }
 
   Stats stats() const {
     std::lock_guard<std::mutex> lk(mu_);
-    uint64_t active = 0;
-    for (const auto &kv : inodes_) {
-      if (kv.second.backing_id > 0) active++;
-    }
     return Stats{
         attach_hits_.load(std::memory_order_relaxed),
         attach_reuses_.load(std::memory_order_relaxed),
         attach_misses_.load(std::memory_order_relaxed),
-        active,
+        active_backing_ids_,
         idle_lru_.size(),
         pool_reuses_.load(std::memory_order_relaxed),
         pool_evictions_.load(std::memory_order_relaxed),
@@ -708,16 +995,25 @@ class FusePassthroughTracker {
         handles_.size(),
         peak_active_backing_ids_,
         peak_active_handles_,
+        fdstore_reuses_.load(std::memory_order_relaxed),
+        conflict_ebusy_.load(std::memory_order_relaxed),
     };
   }
 
  private:
-  void record_peaks_locked() {
-    uint64_t active_bids = 0;
-    for (const auto &kv : inodes_) {
-      if (kv.second.backing_id > 0) active_bids++;
+  void maybe_persist_fdstore() {
+    if (!persist_enabled_.load(std::memory_order_acquire)) return;
+    std::string p;
+    {
+      std::lock_guard<std::mutex> lk(persist_mu_);
+      p = persist_path_;
     }
-    const uint64_t total_bids = active_bids + idle_lru_.size();
+    if (!p.empty()) {
+      (void)save_fdstore_state_file(p);
+    }
+  }
+  void record_peaks_locked() {
+    const uint64_t total_bids = active_backing_ids_ + idle_lru_.size();
     if (total_bids > peak_active_backing_ids_) {
       peak_active_backing_ids_ = total_bids;
     }
@@ -729,15 +1025,35 @@ class FusePassthroughTracker {
     uint64_t ino = 0;
     int32_t backing_id = 0;
     std::string version;
+    bool from_fdstore = false;
   };
   struct InodeState {
     int32_t backing_id = 0;
     std::string version;
     uint32_t passthrough_opens = 0;
     uint32_t non_passthrough_opens = 0;
+    uint32_t pending_non_pt_opens = 0;
     bool invalidated = false;
     bool is_write_passthrough = false;
+    bool from_fdstore = false;
   };
+  void set_inode_backing_id_locked(InodeState &st, int32_t new_bid) {
+    const bool had = (st.backing_id > 0);
+    const bool has = (new_bid > 0);
+    st.backing_id = new_bid;
+    if (!had && has) {
+      active_backing_ids_++;
+    } else if (had && !has && active_backing_ids_ > 0) {
+      active_backing_ids_--;
+    }
+  }
+  void recount_active_backing_ids_locked() {
+    uint64_t active = 0;
+    for (const auto &kv : inodes_) {
+      if (kv.second.backing_id > 0) active++;
+    }
+    active_backing_ids_ = active;
+  }
   struct HandleEntry {
     uint64_t ino = 0;
     bool is_passthrough = false;
@@ -745,6 +1061,10 @@ class FusePassthroughTracker {
   };
 
   mutable std::mutex mu_;
+  mutable std::mutex persist_mu_;
+  mutable std::mutex persist_io_mu_;
+  std::string persist_path_;
+  std::atomic<bool> persist_enabled_{false};
   std::condition_variable release_cv_;
   std::unordered_map<uint64_t, InodeState> inodes_;
   std::unordered_map<uint64_t, HandleEntry> handles_;
@@ -754,6 +1074,7 @@ class FusePassthroughTracker {
   std::list<IdleBacking> idle_lru_;
   std::unordered_map<uint64_t, std::list<IdleBacking>::iterator> idle_index_;
   uint32_t total_write_passthrough_opens_ = 0;
+  uint64_t active_backing_ids_ = 0;
   bool write_pt_frozen_ = false;
   std::atomic<bool> disabled_{false};
   std::atomic<uint64_t> attach_hits_{0};
@@ -761,6 +1082,8 @@ class FusePassthroughTracker {
   std::atomic<uint64_t> attach_misses_{0};
   std::atomic<uint64_t> pool_reuses_{0};
   std::atomic<uint64_t> pool_evictions_{0};
+  std::atomic<uint64_t> fdstore_reuses_{0};
+  std::atomic<uint64_t> conflict_ebusy_{0};
   uint64_t peak_active_backing_ids_ = 0;
   uint64_t peak_active_handles_ = 0;
 };

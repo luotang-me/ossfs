@@ -352,6 +352,38 @@ DEFINE_OPTION(fuse_deny_names, string, "",
               "with -ENOENT via the FUSE-BPF/ExtFUSE-style metadata filter",
               kFileSystemOptions, false, true, kModeAll);
 
+DEFINE_OPTION(fuse_slow_req_threshold_ms, uint64, 30000,
+              "In-flight FUSE request hang watchdog alert threshold in ms "
+              "(0 disables background hang alerts; default 30000)",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(fuse_auto_resource_budget, bool, false,
+              "Auto-size FUSE max_background and congestion_threshold from "
+              "effective CPU quota (sched_getaffinity + cgroup v1/v2 cpu.max)",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(qos_read_iops, uint64, 0,
+              "Mountpoint QoS read IOPS limit (0 = unlimited)",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_OPTION(qos_read_bw_bps, uint64, 0,
+              "Mountpoint QoS read bandwidth limit in bytes/sec (0 = unlimited)",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_OPTION(qos_write_iops, uint64, 0,
+              "Mountpoint QoS write IOPS limit (0 = unlimited)",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_OPTION(qos_write_bw_bps, uint64, 0,
+              "Mountpoint QoS write bandwidth limit in bytes/sec (0 = unlimited)",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_OPTION(qos_meta_read_iops, uint64, 0,
+              "Mountpoint QoS metadata-read IOPS limit (0 = unlimited)",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_OPTION(qos_meta_write_iops, uint64, 0,
+              "Mountpoint QoS metadata-write IOPS limit (0 = unlimited)",
+              kFileSystemOptions, false, true, kModeAll);
+DEFINE_OPTION(qos_readdir_iops, uint64, 0,
+              "Mountpoint QoS readdir IOPS limit (0 = unlimited)",
+              kFileSystemOptions, false, true, kModeAll);
+
 DEFINE_OPTION(readdirplus, bool, true, "Enable FUSE readdirplus optimization",
               kFileSystemOptions, false, false, kModeAll);
 DEFINE_OPTION(ignore_fsync, bool, true,
@@ -925,8 +957,17 @@ DEFINE_OPTION(http_proxy, string, "", "The HTTP proxy to use",
 DEFINE_OPTION(log_dir, string, "/tmp/ossfs2/", "The directory for log files",
               kLoggingOptions, false, false, kModeAll);
 DEFINE_OPTION(log_level, string, "info",
-              "The log level. Valid values: info and debug", kLoggingOptions,
-              false, false, kModeAll);
+              "The log level. Valid values: debug, info, warn, error",
+              kLoggingOptions, false, false, kModeAll);
+static bool validate_log_level(const char *flagname,
+                               const std::string &value) {
+  std::string v = value;
+  std::transform(v.begin(), v.end(), v.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return v == "debug" || v == "info" || v == "warn" || v == "warning" ||
+         v == "error";
+}
+DEFINE_validator(log_level, &validate_log_level);
 DEFINE_OPTION(log_file_max_size, uint64, 64 * 1024 * 1024,
               "Maximum size of a single log file", kLoggingOptions, false,
               false, kModeAll);
@@ -952,6 +993,10 @@ DEFINE_validator(metrics_port, &validate_http_server_port);
 DEFINE_OPTION(metrics_ip, string, "127.0.0.1",
               "The IP address to expose the metrics server on",
               kAdvancedOptions, true, true, kModeAll);
+DEFINE_OPTION(
+    metrics_filter, string, "oss,internal",
+    "Comma-separated metric categories to enable at startup (io,fs,oss,internal,all)",
+    kAdvancedOptions, true, true, kModeAll);
 
 DEFINE_OPTION(enable_test_signal_handler, bool, false,
               "Enable test signal handler for SIGUSR1", kAdvancedOptions, true,
@@ -1001,3 +1046,23 @@ DEFINE_OPTION(upgrade_ready_fd, int32, -1,
               "Internal pipe fd signaled once a smooth-upgraded ossfs2 mount "
               "has restored state and entered the FUSE loop",
               kAdvancedOptions, true, true, kModeAll);
+
+DEFINE_OPTION(upgrade_handoff_timeout_sec, uint64, 60,
+              "Timeout in seconds for smooth upgrade SCM_RIGHTS handoff and "
+              "new-process readiness handshake",
+              kAdvancedOptions, false, true, kModeAll);
+
+DEFINE_OPTION(vduse_dev, string, "",
+              "P11-1 Linux 7.3+ kernel VDUSE Virtio-FS device name (e.g. "
+              "ossfs_vduse0). When non-empty, mounts via kernel virtiofs + "
+              "virtio_vdpa + /dev/vduse/<name> completely bypassing /dev/fuse",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(vduse_tag, string, "",
+              "Virtio-FS mount tag exposed by --vduse_dev (defaults to "
+              "--vduse_dev)",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(vduse_queues, uint32, 1,
+              "Number of Virtio-FS request queues for --vduse_dev (1..8)",
+              kFileSystemOptions, false, true, kModeAll);

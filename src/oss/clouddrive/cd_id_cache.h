@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
@@ -75,6 +76,12 @@ class IdPathCache {
   // paginated listings from overwriting concurrent creates/writes.
   bool put_if_gen(const std::string &path, const DriveItem &item,
                   uint64_t expected_parent_gen);
+  // P4-2: Batched put_if_gen acquiring unique_lock ONCE per ListObjectsV2 page
+  // and enabling the 10% Readdir reserve budget.
+  size_t put_batch_if_gen(
+      const std::string &parent_dir,
+      const std::vector<std::pair<std::string, DriveItem>> &entries,
+      uint64_t expected_parent_gen, bool is_readdir = true);
   // Caches a negative entry for path. When check_gen is true, skips caching
   // and returns false if the parent directory's mutation generation changed
   // since expected_parent_gen (preventing stale ENOENT lookups from masking
@@ -109,6 +116,32 @@ class IdPathCache {
   // complete cached child set for file_ttl_us so absent child probes resolve
   // negatively without a remote lookup.
   void mark_dir_complete(const std::string &dir_path);
+
+  // P0-2 (ByteFuse CompleteNameSet): Marks a freshly created directory as
+  // owning a complete local filename set for new_dir_complete_ttl_us_ (default
+  // 60s), independent of short file_ttl_us_. Subsequent create/mkdir inside
+  // dir_path extends the set monotonically; any unlink/rename/remote listing
+  // invalidates the whole directory so stale negative hits can never occur.
+  void set_new_dir_complete_ttl_sec(uint64_t ttl_sec);
+  void mark_new_dir_complete(const std::string &dir_path);
+  uint64_t new_dir_negative_hits() const {
+    return new_dir_neg_hits_.load(std::memory_order_relaxed);
+  }
+  size_t new_dir_complete_count();
+
+  // P1-3 (ByteFuse nodetable-exact): Non-blocking read-only peek that never
+  // mutates cache state or blocks on writers.
+  enum class PeekStatus { kPresent, kNegative, kExpired, kAbsent, kLockBusy };
+  PeekStatus try_peek_readonly(const std::string &path, DriveItem *out,
+                               bool *in_new_dir_set_out = nullptr);
+
+  // P1-2 (ByteFuse NodeTableBudget): Percentage of max_entries / max_bytes
+  // reserved exclusively for Readdir (sync_dir_children) so ls / rm -rf can
+  // still run when normal creates hit the soft cap (default 10%).
+  void set_readdir_reserve_percent(uint32_t pct);
+  uint64_t readdir_reserve_admissions() const {
+    return readdir_reserve_admissions_.load(std::memory_order_relaxed);
+  }
 
   // If dir_path has a live complete-directory snapshot, fills *out with all
   // non-negative direct children and returns true.
@@ -206,14 +239,20 @@ class IdPathCache {
 
   static uint64_t now_us();
   static uint64_t estimate_entry_bytes(const std::string &path, const Entry &e);
-  void ensure_capacity_locked(const std::string &path, uint64_t now);
+  void ensure_capacity_locked(const std::string &path, uint64_t now,
+                              bool is_readdir = false);
   void erase_id_index_locked(const std::string &path, const Entry &e);
-  void put_locked(const std::string &path, const DriveItem &item, uint64_t now);
+  void put_locked(const std::string &path, const DriveItem &item, uint64_t now,
+                  bool is_readdir = false);
   void erase_entry_locked(std::map<std::string, Entry>::iterator it);
   void erase_subtree_locked(const std::string &path);
   void move_subtree_locked(const std::string &from, const std::string &to);
   void erase_complete_dirs_subtree_locked(const std::string &path);
   void drop_complete_dir_for_parent_locked(const std::string &path);
+  void erase_new_dir_set_locked(std::string_view dir_path);
+  void erase_new_dir_sets_subtree_locked(const std::string &path);
+  void record_new_dir_child_locked(const std::string &child_path, uint64_t now);
+  void trim_new_dir_sets_locked(uint64_t now);
   uint64_t dir_gen_locked(std::string_view dir_path) const;
   void bump_dir_gen_locked(std::string_view dir_path);
   void bump_parent_dir_gen_locked(const std::string &path);
@@ -248,6 +287,26 @@ class IdPathCache {
   uint64_t global_gen_ = 0;
   std::map<std::string, uint64_t, std::less<>> dir_gen_;
   std::atomic<uint64_t> mutation_version_{0};
+
+  // P0-2: Bounded FIFO CompleteNameSet for newly created directories.
+  static constexpr size_t kMaxNewCompleteDirs = 10000;
+  static constexpr size_t kMaxNewCompleteNamesTotal = 1000000;
+  static constexpr size_t kMaxNewCompleteNamesPerDir = 10000;
+  struct NewDirSet {
+    uint64_t expire_at_us = 0;
+    uint64_t generation = 0;
+    std::unordered_set<std::string> names;
+    std::list<std::string>::iterator fifo_it;
+  };
+  uint64_t new_dir_complete_ttl_us_ = 60ULL * 1000000ULL;
+  std::list<std::string> new_dir_fifo_;
+  std::unordered_map<std::string, NewDirSet> new_dir_sets_;
+  size_t new_dir_total_names_ = 0;
+  mutable std::atomic<uint64_t> new_dir_neg_hits_{0};
+
+  // P1-2: Readdir escape reserve percentage (default 10%).
+  uint32_t readdir_reserve_percent_ = 10;
+  std::atomic<uint64_t> readdir_reserve_admissions_{0};
 };
 
 }  // namespace clouddrive

@@ -23,6 +23,8 @@
 #include <linux/sockios.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <photon/io/fd-events.h>
+#include <photon/thread/thread.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -147,6 +149,25 @@ int drain_zerocopy_errqueue(int fd, uint32_t *highest_seen, bool *has_seen) {
   return drained;
 }
 
+// Photon-aware socket readiness wait so MSG_ZEROCOPY / plain TX never blocks
+// an entire Photon vCPU inside ::poll() (H20).
+int zc_wait_fd(int fd, short events, int wait_ms) {
+  if (wait_ms < 0) wait_ms = 0;
+  if (photon::CURRENT != nullptr) {
+    const uint64_t timeout_us = static_cast<uint64_t>(wait_ms) * 1000ULL;
+    // Linux epoll always delivers EPOLLERR regardless of watched mask, so
+    // wait_for_fd_readable wakes immediately when MSG_ERRQUEUE has completions.
+    int r = (events & POLLOUT)
+                ? photon::wait_for_fd_writable(fd, photon::Timeout(timeout_us))
+                : photon::wait_for_fd_readable(fd, photon::Timeout(timeout_us));
+    if (r == 0) return 1;
+    if (errno == ETIMEDOUT) return 0;
+    return -1;
+  }
+  struct pollfd pfd {fd, events, 0};
+  return ::poll(&pfd, 1, wait_ms);
+}
+
 ssize_t send_buffer_plain(int fd, const uint8_t *p, size_t len,
                           uint64_t deadline_us) {
   size_t sent = 0;
@@ -159,8 +180,7 @@ ssize_t send_buffer_plain(int fd, const uint8_t *p, size_t len,
                   std::min<uint64_t>((deadline_us - now + 999ULL) / 1000ULL,
                                      1000ULL))
             : 1000;
-    struct pollfd pfd {fd, POLLOUT, 0};
-    int pr = ::poll(&pfd, 1, wait_ms);
+    int pr = zc_wait_fd(fd, POLLOUT, wait_ms);
     if (pr == 0) continue;
     if (pr < 0) {
       if (errno == EINTR) continue;
@@ -228,7 +248,15 @@ ssize_t send_buffer_msg_zerocopy(int fd, const void *buf, size_t len,
   uint32_t highest_seen = 0;
   bool has_seen = false;
 
-  auto wait_and_drain = [&](bool require_all) -> int {
+  auto wait_and_drain = [&](bool require_all, bool abort_drain = false) -> int {
+    // On timeout/error abort, ignore the already-expired transfer deadline and
+    // force-drain MSG_ERRQUEUE (shutting down the socket if needed) so the
+    // kernel releases all pinned user DMA pages before caller frees buf (H20).
+    const uint64_t drain_deadline_us =
+        abort_drain ? (zc_now_us() + 5ULL * 1000 * 1000) : deadline_us;
+    if (abort_drain && completed < issued) {
+      (void)::shutdown(fd, SHUT_WR);
+    }
     while (completed < issued) {
       int d = drain_zerocopy_errqueue(fd, &highest_seen, &has_seen);
       if (d < 0) return -EIO;
@@ -239,15 +267,20 @@ ssize_t send_buffer_msg_zerocopy(int fd, const void *buf, size_t len,
       }
       if (!require_all && (issued - completed) < kMaxInflightNotifs) return 0;
       uint64_t now = zc_now_us();
-      if (deadline_us > 0 && now >= deadline_us) return -ETIMEDOUT;
+      if (drain_deadline_us > 0 && now >= drain_deadline_us) {
+        if (abort_drain) {
+          (void)::shutdown(fd, SHUT_RDWR);
+          int d2 = drain_zerocopy_errqueue(fd, &highest_seen, &has_seen);
+          if (d2 > 0) completed += static_cast<uint64_t>(d2);
+        }
+        return -ETIMEDOUT;
+      }
       int wait_ms =
-          deadline_us > 0
-              ? static_cast<int>(
-                    std::min<uint64_t>((deadline_us - now + 999ULL) / 1000ULL,
-                                       200ULL))
-              : 200;
-      struct pollfd pfd {fd, POLLERR, 0};
-      int pr = ::poll(&pfd, 1, wait_ms);
+          drain_deadline_us > 0
+              ? static_cast<int>(std::min<uint64_t>(
+                    (drain_deadline_us - now + 999ULL) / 1000ULL, 50ULL))
+              : 50;
+      int pr = zc_wait_fd(fd, POLLERR, wait_ms);
       if (pr < 0 && errno != EINTR) return -errno;
     }
     return 0;
@@ -256,11 +289,14 @@ ssize_t send_buffer_msg_zerocopy(int fd, const void *buf, size_t len,
   while (sent < len) {
     if (issued - completed >= kMaxInflightNotifs) {
       int dr = wait_and_drain(false);
-      if (dr < 0) return dr;
+      if (dr < 0) {
+        (void)wait_and_drain(true, /*abort_drain=*/true);
+        return dr;
+      }
     }
     uint64_t now = zc_now_us();
     if (deadline_us > 0 && now >= deadline_us) {
-      (void)wait_and_drain(true);
+      (void)wait_and_drain(true, /*abort_drain=*/true);
       return -ETIMEDOUT;
     }
     int wait_ms =
@@ -269,12 +305,11 @@ ssize_t send_buffer_msg_zerocopy(int fd, const void *buf, size_t len,
                   std::min<uint64_t>((deadline_us - now + 999ULL) / 1000ULL,
                                      1000ULL))
             : 1000;
-    struct pollfd pfd {fd, POLLOUT, 0};
-    int pr = ::poll(&pfd, 1, wait_ms);
+    int pr = zc_wait_fd(fd, POLLOUT, wait_ms);
     if (pr == 0) continue;
     if (pr < 0) {
       if (errno == EINTR) continue;
-      (void)wait_and_drain(true);
+      (void)wait_and_drain(true, /*abort_drain=*/true);
       return -errno;
     }
     size_t step = std::min<size_t>(kMaxStep, len - sent);
@@ -283,23 +318,34 @@ ssize_t send_buffer_msg_zerocopy(int fd, const void *buf, size_t len,
       int e = errno;
       if (e == EINTR || e == EAGAIN || e == EWOULDBLOCK) continue;
       if (e == ENOBUFS) {
-        // Socket optmem full: drain completions before retrying.
-        int dr = wait_and_drain(true);
-        if (dr < 0) return dr;
-        continue;
-      }
-      if (e == EOPNOTSUPP || e == EINVAL) {
+        if (completed < issued) {
+          // Socket optmem full: drain in-flight completions before retrying.
+          int dr = wait_and_drain(true);
+          if (dr < 0) {
+            (void)wait_and_drain(true, /*abort_drain=*/true);
+            return dr;
+          }
+          continue;
+        }
+        // Zero in-flight yet ENOBUFS (e.g. RLIMIT_MEMLOCK < chunk in container):
+        // fall back cleanly to plain send instead of spinning until timeout.
         g_zc_tx_fallbacks.fetch_add(1, std::memory_order_relaxed);
-        (void)wait_and_drain(true);
         ssize_t rem = send_buffer_plain(fd, p + sent, len - sent, deadline_us);
         if (rem < 0) return rem;
         return static_cast<ssize_t>(sent + static_cast<size_t>(rem));
       }
-      (void)wait_and_drain(true);
+      if (e == EOPNOTSUPP || e == EINVAL) {
+        g_zc_tx_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        (void)wait_and_drain(true, /*abort_drain=*/true);
+        ssize_t rem = send_buffer_plain(fd, p + sent, len - sent, deadline_us);
+        if (rem < 0) return rem;
+        return static_cast<ssize_t>(sent + static_cast<size_t>(rem));
+      }
+      (void)wait_and_drain(true, /*abort_drain=*/true);
       return -e;
     }
     if (w == 0) {
-      (void)wait_and_drain(true);
+      (void)wait_and_drain(true, /*abort_drain=*/true);
       return -EPIPE;
     }
     sent += static_cast<size_t>(w);
@@ -311,7 +357,10 @@ ssize_t send_buffer_msg_zerocopy(int fd, const void *buf, size_t len,
   // Drain all remaining MSG_ZEROCOPY completions BEFORE returning so the kernel
   // no longer references caller's buffer pages!
   int dr = wait_and_drain(true);
-  if (dr < 0) return dr;
+  if (dr < 0) {
+    (void)wait_and_drain(true, /*abort_drain=*/true);
+    return dr;
+  }
 
   g_zc_tx_bytes.fetch_add(sent, std::memory_order_relaxed);
   g_zc_tx_completions.fetch_add(completed, std::memory_order_relaxed);

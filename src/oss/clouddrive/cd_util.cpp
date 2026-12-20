@@ -41,6 +41,8 @@ const char *provider_name(Provider p) {
       return "onedrive";
     case Provider::kBaidu:
       return "baidu";
+    case Provider::kS3:
+      return "s3";
     case Provider::kUnknown:
       break;
   }
@@ -58,6 +60,11 @@ Provider parse_provider(std::string_view s) {
   if (lower == "baidu" || lower == "baidupan" || lower == "baidunetdisk" ||
       lower == "baidu_netdisk" || lower == "baidu_pan") {
     return Provider::kBaidu;
+  }
+  if (lower == "s3" || lower == "rustfs" || lower == "minio" ||
+      lower == "s3_compatible" || lower == "s3-compatible" ||
+      lower == "aws_s3" || lower == "aws-s3") {
+    return Provider::kS3;
   }
   return Provider::kUnknown;
 }
@@ -552,10 +559,20 @@ void append_utf8_codepoint(std::string *out, uint32_t cp) {
   } else if (cp <= 0x7FF) {
     out->push_back(static_cast<char>(0xC0 | (cp >> 6)));
     out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-  } else {
+  } else if (cp <= 0xFFFF) {
     out->push_back(static_cast<char>(0xE0 | (cp >> 12)));
     out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
     out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp <= 0x10FFFF) {
+    out->push_back(static_cast<char>(0xF0 | (cp >> 18)));
+    out->push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+    out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else {
+    // Out-of-range scalar value: emit U+FFFD replacement character.
+    out->push_back(static_cast<char>(0xEF));
+    out->push_back(static_cast<char>(0xBF));
+    out->push_back(static_cast<char>(0xBD));
   }
 }
 

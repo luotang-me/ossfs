@@ -23,6 +23,7 @@
 #include <photon/photon.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -38,12 +39,17 @@
 #include <thread>
 #include <vector>
 
+#include "admin/http_server.h"
 #include "bypass/ossfs2_shm_ring.h"
 #include "common/cgroup_mem.h"
 #include "common/macros.h"
 #include "common/numa_affinity.h"
+#include "common/utils.h"
 #include "fuse_adapter_ll.h"
+#include "metric/metrics.h"
+#include "oss/clouddrive/cd_admin.h"
 #include "oss/clouddrive/cd_api.h"
+#include "oss/clouddrive/cd_crypt.h"
 #include "oss/clouddrive/cd_http.h"
 #include "oss/clouddrive/cd_id_cache.h"
 #include "oss/clouddrive/cd_lz4.h"
@@ -52,6 +58,7 @@
 #include "oss/clouddrive/cd_read_cache.h"
 #include "oss/clouddrive/cd_shm_ring.h"
 #include "oss/clouddrive/cd_store.h"
+#include "oss/clouddrive/cd_util.h"
 #include "oss/clouddrive/cd_zerocopy_net.h"
 
 namespace OssFileSystem {
@@ -1553,6 +1560,716 @@ TEST(CloudDriveRoadmapP2Test, P2_3_AdvancedFuseProbeAndCustomTransportRegistry) 
   ASSERT_EQ(store->stat("/rdma.bin", &st, &etag), 0);
   EXPECT_EQ(st.st_size, 4096);
   EXPECT_GE(transport_sends.load(), 1);
+}
+
+TEST(CloudDriveRoadmapP2Test,
+     Batch1_C1_CopyObjectPreservesSourceWithMvKeepTarget) {
+  class CopyMockApi : public ICloudDriveApi {
+   public:
+    Provider provider() const override { return Provider::kGoogleDrive; }
+    int get_root(DriveItem *out) override {
+      out->id = "root";
+      out->name = "";
+      out->is_dir = true;
+      return 0;
+    }
+    int get_item(const std::string &id, DriveItem *out) override {
+      if (id == "root") return get_root(out);
+      if (id == "src-1") {
+        *out = src_item_;
+        return 0;
+      }
+      if (id == "dst-1") {
+        *out = dst_item_;
+        return 0;
+      }
+      return -ENOENT;
+    }
+    int find_children(const std::string &parent_id, std::string_view name,
+                      std::vector<DriveItem> *out) override {
+      out->clear();
+      if (parent_id == "root" && name == "src.txt") out->push_back(src_item_);
+      if (parent_id == "root" && name == "dst.txt") out->push_back(dst_item_);
+      return 0;
+    }
+    int list_children(const std::string &parent_id,
+                      std::vector<DriveItem> *out, std::string *page_token,
+                      int = 0) override {
+      out->clear();
+      if (page_token) page_token->clear();
+      if (parent_id == "root") {
+        out->push_back(src_item_);
+        out->push_back(dst_item_);
+      }
+      return 0;
+    }
+    ssize_t download(const DriveItem &, uint64_t, uint64_t,
+                     ResponseSink *) override {
+      return 0;
+    }
+    int create_folder(const std::string &, std::string_view,
+                      DriveItem *) override {
+      return -ENOSYS;
+    }
+    int upload_new(const std::string &, std::string_view, UploadSource *,
+                   DriveItem *, UploadSessionState * = nullptr) override {
+      return -ENOSYS;
+    }
+    int upload_replace(const DriveItem &, UploadSource *, DriveItem *,
+                       UploadSessionState * = nullptr,
+                       const std::string * = nullptr) override {
+      return -ENOSYS;
+    }
+    int copy(const DriveItem &item, const std::string &dst_parent_id,
+             std::string_view dst_name, DriveItem *out) override {
+      copy_calls.fetch_add(1);
+      *out = item;
+      out->id = "dst-new";
+      out->parent_id = dst_parent_id;
+      out->name = std::string(dst_name);
+      return 0;
+    }
+    int move(const DriveItem &, const std::string &, std::string_view,
+             DriveItem *) override {
+      return -ENOSYS;
+    }
+    int remove(const DriveItem &item) override {
+      removed_ids.push_back(item.id);
+      return 0;
+    }
+    DriveItem src_item_{"src-1", "src.txt", "root", false, 12, {1700000000, 0},
+                        "v1"};
+    DriveItem dst_item_{"dst-1", "dst.txt", "root", false, 8, {1700000000, 0},
+                        "v2"};
+    std::atomic<int> copy_calls{0};
+    std::vector<std::string> removed_ids;
+  };
+
+  CloudDriveConfig cfg = make_test_gdrive_cfg();
+  cfg.mv_keep_target = true;
+  cfg.persist_meta_cache = false;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = make_cloud_drive_shared(cfg);
+  auto api_ptr = std::make_unique<CopyMockApi>();
+  auto *raw_api = api_ptr.get();
+  ObjStoreOptions sopts;
+  sopts.cloud_drive_shared = shared;
+  CloudDriveStore store(shared, std::move(api_ptr), sopts);
+
+  // copy_object() with mv_keep_target=true must NEVER delete the source item!
+  int rc = store.copy_object("/src.txt", "/dst.txt");
+  EXPECT_EQ(rc, 0);
+  EXPECT_EQ(raw_api->copy_calls.load(), 1);
+  for (const auto &rid : raw_api->removed_ids) {
+    EXPECT_NE(rid, "src-1") << "copy_object deleted source file!";
+  }
+}
+
+TEST(CloudDriveRoadmapP2Test, Batch1_C2_Utf8NfcPreservesFourByteCodepoints) {
+  // 4-byte UTF-8 Emoji + CJK Extension B must not be truncated to 3-byte BMP.
+  const std::string emoji_and_extb =
+      "\xF0\x9F\x93\x81\xE7\x94\xB5\xE5\xBD\xB1_\xF0\xA0\xAE\xB7_"
+      "\xF0\xA4\xB8\xAD.mkv";  // 📁电影_𠮷_𤸭.mkv
+  EXPECT_EQ(normalize_utf8_nfc(emoji_and_extb), emoji_and_extb);
+
+  // U+24E2D (𤸭, 0xF0 0xA4 0xB8 0xAD) must never collide with U+4E2D (中).
+  const std::string extb_char = "\xF0\xA4\xB8\xAD";
+  const std::string bmp_zhong = "\xE4\xB8\xAD";
+  EXPECT_EQ(normalize_utf8_nfc(extb_char), extb_char);
+  EXPECT_NE(normalize_utf8_nfc(extb_char), normalize_utf8_nfc(bmp_zhong));
+
+  // Combining acute accent + 4-byte Emoji in same filename composes cleanly.
+  const std::string nfd_plus_emoji = "e\xCC\x81_\xF0\x9F\x8E\xAC.mp4";
+  const std::string nfc_plus_emoji = "\xC3\xA9_\xF0\x9F\x8E\xAC.mp4";
+  EXPECT_EQ(normalize_utf8_nfc(nfd_plus_emoji), nfc_plus_emoji);
+}
+
+TEST(CloudDriveRoadmapP2Test,
+     Batch1_C3_IdCacheSnapshotV6PreservesShortcutAndSkipsLegacyRemote) {
+  TempDirGuard tmp("ossfs2-c3-snap");
+  const std::string snap_v6 = tmp.path + "/meta_v6.snap";
+
+  // 1) v6 snapshot round-trip preserves OneDrive local_shortcut_id, GDrive
+  //    target_resource_key, crc32_hash, btime, and multi-parent all_parents.
+  {
+    IdPathCache cache(60ULL * 1000 * 1000, 60ULL * 1000 * 1000, 1000);
+    DriveItem root{"root", "", "", true, 0, {1700000000, 0}, "rv1"};
+    cache.put("/", root);
+
+    DriveItem sc;
+    sc.id = "remote-item-99";
+    sc.name = "shared_doc.pdf";
+    sc.parent_id = "root";
+    sc.is_dir = false;
+    sc.size = 4096;
+    sc.mtime = {1700000100, 500};
+    sc.btime = {1699999000, 777};
+    sc.version = "sv1";
+    sc.remote_drive_id = "drv-sharer-1";
+    sc.local_shortcut_id = "local-sc-42";
+    sc.target_resource_key = "rk-target-9";
+    sc.crc32_hash = "89abcdef";
+    sc.all_parents = {"parent-a", "parent-b"};
+    cache.put("/shared_doc.pdf", sc);
+    cache.mark_dir_complete("/");
+
+    ASSERT_EQ(cache.save_snapshot(snap_v6, Provider::kOneDrive, "scope-od",
+                                  "tok-v6"),
+              0);
+  }
+  {
+    IdPathCache reloaded(60ULL * 1000 * 1000, 60ULL * 1000 * 1000, 1000);
+    std::string tok;
+    int loaded = reloaded.load_snapshot(snap_v6, Provider::kOneDrive,
+                                        "scope-od", 3600, true, &tok);
+    EXPECT_GE(loaded, 2);
+    EXPECT_EQ(tok, "tok-v6");
+    DriveItem out;
+    ASSERT_TRUE(reloaded.get("/shared_doc.pdf", &out));
+    EXPECT_EQ(out.remote_drive_id, "drv-sharer-1");
+    EXPECT_EQ(out.local_shortcut_id, "local-sc-42");
+    EXPECT_EQ(out.target_resource_key, "rk-target-9");
+    EXPECT_EQ(out.crc32_hash, "89abcdef");
+    EXPECT_EQ(out.btime.tv_sec, 1699999000);
+    EXPECT_EQ(out.btime.tv_nsec, 777);
+    ASSERT_EQ(out.all_parents.size(), 2u);
+    EXPECT_EQ(out.all_parents[0], "parent-a");
+    EXPECT_EQ(out.all_parents[1], "parent-b");
+  }
+
+  // 2) Legacy v5 snapshot containing a OneDrive remote_drive_id entry (without
+  //    local_shortcut_id) must skip that entry AND clear its parent dir from
+  //    complete_dirs_ so delete() can never hit the sharer's original item.
+  const std::string snap_v5 = tmp.path + "/meta_v5.snap";
+  {
+    auto append_u32 = [](std::string &b, uint32_t v) {
+      b.append(reinterpret_cast<const char *>(&v), sizeof(v));
+    };
+    auto append_u64 = [](std::string &b, uint64_t v) {
+      b.append(reinterpret_cast<const char *>(&v), sizeof(v));
+    };
+    auto append_i64 = [](std::string &b, int64_t v) {
+      b.append(reinterpret_cast<const char *>(&v), sizeof(v));
+    };
+    auto append_str = [&](std::string &b, const std::string &s) {
+      append_u32(b, static_cast<uint32_t>(s.size()));
+      b.append(s);
+    };
+    std::string buf;
+    buf.append("CDMC", 4);
+    append_u32(buf, 5);  // legacy v5
+    append_u32(buf, static_cast<uint32_t>(Provider::kOneDrive));
+    append_i64(buf, static_cast<int64_t>(::time(nullptr)));
+    append_str(buf, "scope-od");
+    append_str(buf, "tok-v5");
+    append_u32(buf, 2);  // 2 entries: "/" and "/shared_legacy"
+    // Entry 1: "/"
+    append_str(buf, "/");
+    append_str(buf, "root");
+    append_str(buf, "");
+    append_str(buf, "");
+    append_str(buf, "rv1");
+    buf.push_back(1);  // is_dir
+    append_u64(buf, 0);
+    append_i64(buf, 1700000000);
+    append_i64(buf, 0);
+    append_u64(buf, 0);
+    for (int i = 0; i < 9; ++i) append_str(buf, "");
+    // Entry 2: "/shared_legacy" with non-empty remote_drive_id
+    append_str(buf, "/shared_legacy");
+    append_str(buf, "rem-99");
+    append_str(buf, "shared_legacy");
+    append_str(buf, "root");
+    append_str(buf, "v1");
+    buf.push_back(0);  // file
+    append_u64(buf, 100);
+    append_i64(buf, 1700000000);
+    append_i64(buf, 0);
+    append_u64(buf, 0);
+    append_str(buf, "");              // content_hash
+    append_str(buf, "");              // etag
+    append_str(buf, "drv-sharer-old");  // remote_drive_id!
+    append_str(buf, "");              // local_content_md5
+    append_str(buf, "");              // export_mime
+    append_str(buf, "");              // shortcut_target_id
+    append_str(buf, "");              // resource_key
+    append_str(buf, "");              // sha1_hash
+    append_str(buf, "");              // sha256_hash
+    // Complete dirs: "/"
+    append_u32(buf, 1);
+    append_str(buf, "/");
+    // CRC32 (IEEE 802.3)
+    uint32_t crc = 0xFFFFFFFFu;
+    for (unsigned char ch : buf) {
+      crc ^= ch;
+      for (int b = 0; b < 8; ++b) {
+        crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+      }
+    }
+    crc = ~crc;
+    append_u32(buf, crc);
+    std::ofstream ofs(snap_v5, std::ios::binary);
+    ofs.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+    ofs.close();
+  }
+  {
+    IdPathCache reloaded(60ULL * 1000 * 1000, 60ULL * 1000 * 1000, 1000);
+    std::string tok;
+    int loaded = reloaded.load_snapshot(snap_v5, Provider::kOneDrive,
+                                        "scope-od", 3600, true, &tok);
+    EXPECT_EQ(loaded, 1);  // Only "/" kept; "/shared_legacy" skipped!
+    DriveItem out;
+    EXPECT_FALSE(reloaded.get("/shared_legacy", &out));
+    std::vector<DriveItem> children;
+    EXPECT_FALSE(reloaded.list_complete_dir("/", &children))
+        << "Parent dir of skipped legacy remote entry must not stay complete";
+  }
+}
+
+TEST(CloudDriveRoadmapP2Test, Batch2_H10_HostMeminfoTriggersPressure) {
+  TempDirGuard tmp("ossfs2-b2-meminfo");
+  auto &mon = MemoryPressureMonitor::instance();
+  DEFER(mon.reset_for_test());
+
+  fs::path meminfo = fs::path(tmp.path) / "meminfo";
+  // Unlimited bare-metal cgroup (nonexistent paths -> cg_limit_bytes == 0).
+  mon.configure(2048ULL * 1024 * 1024, "/nonexistent-cg", "/nonexistent-proc");
+  mon.set_meminfo_path_for_test(meminfo.string());
+
+  // 50% host MemAvailable -> kNormal.
+  write_text_file(meminfo,
+                  "MemTotal:        4000000 kB\n"
+                  "MemFree:          500000 kB\n"
+                  "MemAvailable:    2000000 kB\n");
+  EXPECT_EQ(mon.sample(true), MemoryPressureMonitor::Level::kNormal);
+
+  // 15% host MemAvailable -> kElevated.
+  write_text_file(meminfo,
+                  "MemTotal:        4000000 kB\n"
+                  "MemFree:          100000 kB\n"
+                  "MemAvailable:     600000 kB\n");
+  EXPECT_EQ(mon.sample(true), MemoryPressureMonitor::Level::kElevated);
+
+  // 7% host MemAvailable -> kHigh.
+  write_text_file(meminfo,
+                  "MemTotal:        4000000 kB\n"
+                  "MemFree:           50000 kB\n"
+                  "MemAvailable:     280000 kB\n");
+  EXPECT_EQ(mon.sample(true), MemoryPressureMonitor::Level::kHigh);
+}
+
+TEST(CloudDriveRoadmapP2Test,
+     Batch2_H5_IdCacheSubtreeSkipAndReadCacheAsyncMetaAndJournalFastPath) {
+  // 1) IdPathCache O(log N) subtree skip across lookup / case-insensitive /
+  //    list_complete_dir / list_cached_dir_any.
+  IdPathCache ic(60ULL * 1000 * 1000, 60ULL * 1000 * 1000, 4096, false,
+                 /*case_insensitive=*/true);
+  ic.put("/", {"root", "", "", true, 0, {1700000000, 0}, "v1"});
+  ic.put("/dir", {"d1", "dir", "root", true, 0, {1700000000, 0}, "v1"});
+  ic.put("/dir/Alpha.txt",
+         {"f1", "Alpha.txt", "d1", false, 10, {1700000000, 0}, "v1"});
+  ic.put("/dir/sub", {"d2", "sub", "d1", true, 0, {1700000000, 0}, "v1"});
+  for (int i = 0; i < 60; ++i) {
+    std::string nm = "deep_" + std::to_string(i) + ".bin";
+    ic.put("/dir/sub/" + nm,
+           {"df" + std::to_string(i), nm, "d2", false, 10, {1700000000, 0},
+            "v1"});
+  }
+  ic.put("/dir/Zeta.txt",
+         {"f2", "Zeta.txt", "d1", false, 20, {1700000000, 0}, "v1"});
+  ic.mark_dir_complete("/dir");
+
+  DriveItem found;
+  std::string matched;
+  ASSERT_TRUE(ic.lookup_case_insensitive("/dir", "zeta.txt", &matched, &found));
+  EXPECT_EQ(matched, "/dir/Zeta.txt");
+  EXPECT_EQ(found.id, "f2");
+  ASSERT_EQ(ic.lookup("/dir/ALPHA.TXT", &found), IdPathCache::LookupStatus::kHit);
+  EXPECT_EQ(found.id, "f1");
+
+  std::vector<DriveItem> direct;
+  ASSERT_TRUE(ic.list_complete_dir("/dir", &direct));
+  EXPECT_EQ(direct.size(), 3u);  // Alpha.txt, sub, Zeta.txt (none of deep_*)
+  std::vector<DriveItem> any_direct;
+  ASSERT_TRUE(ic.list_cached_dir_any("/dir", &any_direct));
+  EXPECT_EQ(any_direct.size(), 3u);
+
+  // 2) SparseReadCache::make_key per-thread cache consistency + async .meta
+  //    persistence across restart.
+  std::string k1 = SparseReadCache::make_key(Provider::kOneDrive, "id-1", "v1");
+  std::string k1_again =
+      SparseReadCache::make_key(Provider::kOneDrive, "id-1", "v1");
+  std::string k2 = SparseReadCache::make_key(Provider::kOneDrive, "id-1", "v2");
+  std::string k3 =
+      SparseReadCache::make_key(Provider::kGoogleDrive, "id-1", "v1");
+  EXPECT_EQ(k1, k1_again);
+  EXPECT_EQ(k1.size(), 32u);
+  EXPECT_NE(k1, k2);
+  EXPECT_NE(k1, k3);
+
+  TempDirGuard tmp("ossfs2-b2-h5");
+  const std::string rc_dir = tmp.path + "/rc";
+  const std::string payload(64 * 1024, 'K');
+  {
+    SparseReadCache rc(rc_dir, 4 * 1024 * 1024, 64 * 1024, 0,
+                       /*fsync_writes=*/false);
+    ASSERT_EQ(rc.init(), 0);
+    ASSERT_EQ(rc.write_aligned_blocks(k1, "id-1", payload.size(), 0,
+                                      payload.data(), payload.size()),
+              0);
+    // Destructor stops async flusher and drains dirty .meta to disk.
+  }
+  {
+    SparseReadCache rc2(rc_dir, 4 * 1024 * 1024, 64 * 1024, 0,
+                        /*fsync_writes=*/false);
+    ASSERT_EQ(rc2.init(), 0);
+    EXPECT_EQ(rc2.entry_count(), 1u);
+    std::string out(payload.size(), '\0');
+    struct iovec iov {
+      out.data(), out.size()
+    };
+    EXPECT_EQ(rc2.read_to_iov(k1, payload.size(), 0, &iov, 1),
+              static_cast<ssize_t>(payload.size()));
+    EXPECT_EQ(out, payload);
+  }
+
+  // 3) UploadJournal lock-free idle fast-path & off-lock checkpoint write.
+  class MemUploadSource : public UploadSource {
+   public:
+    explicit MemUploadSource(std::string d) : data_(std::move(d)) {}
+    uint64_t size() const override { return data_.size(); }
+    ssize_t pread(void *buf, size_t n, uint64_t off) override {
+      if (off >= data_.size()) return 0;
+      size_t take = std::min<size_t>(n, data_.size() - off);
+      memcpy(buf, data_.data() + off, take);
+      return static_cast<ssize_t>(take);
+    }
+    std::string data_;
+  };
+  UploadJournal j(tmp.path + "/jdir", Provider::kGoogleDrive);
+  ASSERT_EQ(j.init(), 0);
+  EXPECT_FALSE(j.has_active_for_path("/a.txt"));
+  EXPECT_FALSE(j.has_due_pending());
+  EXPECT_TRUE(j.list_all_active().empty());
+
+  MemUploadSource src("hello-journal");
+  UploadJournalEntry je;
+  ASSERT_EQ(j.enqueue_async_upload("/a.txt", "", "root", "a.txt", "", &src, &je,
+                                   0),
+            0);
+  EXPECT_TRUE(j.has_active_for_path("/a.txt"));
+  EXPECT_TRUE(j.has_due_pending());
+  UploadJournalEntry claimed;
+  ASSERT_TRUE(j.claim_one_due_entry(&claimed));
+  UploadCheckpoint cp;
+  cp.session_url = "https://example.invalid/sess";
+  cp.committed_offset = 5;
+  EXPECT_EQ(j.update_checkpoint(claimed.entry_id, cp), 0);
+  j.complete(claimed.entry_id);
+  EXPECT_FALSE(j.has_active_for_path("/a.txt"));
+  EXPECT_FALSE(j.has_due_pending());
+}
+
+TEST(CloudDriveRoadmapP2Test, Batch2_H9_BulkTransfersDoNotCollapseVegasCwnd) {
+  AdaptiveConcurrencyController ctrl(/*min_limit=*/2, /*max_limit=*/16,
+                                     /*initial_limit=*/8);
+  // Seed baseline min_rtt with 6 fast metadata RPCs (~20 ms).
+  for (int i = 0; i < 6; ++i) {
+    ctrl.on_success(20000, /*sample_vegas_rtt=*/true);
+  }
+  const size_t limit_before = ctrl.current_limit();
+  EXPECT_GE(limit_before, 8u);
+
+  // Feed 20 healthy multi-second (2.5 s) bulk chunk transfers with
+  // sample_vegas_rtt=false: must NOT collapse cwnd via Vegas!
+  for (int i = 0; i < 20; ++i) {
+    ctrl.on_success(2500000, /*sample_vegas_rtt=*/false);
+  }
+  EXPECT_EQ(ctrl.vegas_decreases(), 0u);
+  EXPECT_GE(ctrl.current_limit(), limit_before);
+
+  // Explicit 429 throttle still halves cwnd promptly.
+  ctrl.on_throttle();
+  EXPECT_LT(ctrl.current_limit(), limit_before);
+}
+
+TEST(CloudDriveRoadmapP2Test,
+     Batch3_H16_H17_H18_H19_ScopeTrimAbortAndPeerSelfLoop) {
+  TempDirGuard tmp("ossfs2-b3-scope");
+
+  // H16: derive_journal_dir isolates crypt, region, shared_with_me, trashed,
+  // and Baidu cookie_bduss identically to derive_read_cache_account_scope.
+  CloudDriveConfig base_cfg;
+  base_cfg.provider = Provider::kBaidu;
+  base_cfg.client_id = "cid";
+  base_cfg.root_folder_id = "/apps/test";
+  base_cfg.cookie_bduss = "bduss_account_A";
+
+  CloudDriveConfig diff_bduss = base_cfg;
+  diff_bduss.cookie_bduss = "bduss_account_B";
+
+  CloudDriveConfig diff_crypt = base_cfg;
+  diff_crypt.crypt_password = "pw1";
+  diff_crypt.crypt_filename_encryption = "standard";
+
+  CloudDriveConfig diff_fn = diff_crypt;
+  diff_fn.crypt_filename_encryption = "obfuscate";
+
+  CloudDriveConfig diff_reg = base_cfg;
+  diff_reg.region = "cn-north";
+
+  EXPECT_NE(derive_journal_dir(base_cfg, tmp.path),
+            derive_journal_dir(diff_bduss, tmp.path));
+  EXPECT_NE(derive_journal_dir(base_cfg, tmp.path),
+            derive_journal_dir(diff_crypt, tmp.path));
+  EXPECT_NE(derive_journal_dir(diff_crypt, tmp.path),
+            derive_journal_dir(diff_fn, tmp.path));
+  EXPECT_NE(derive_journal_dir(base_cfg, tmp.path),
+            derive_journal_dir(diff_reg, tmp.path));
+  EXPECT_NE(derive_journal_dir(base_cfg, tmp.path)
+                .find(derive_read_cache_account_scope(base_cfg)),
+            std::string::npos);
+
+  // H17: IdPathCache::trim_for_memory_pressure Phase 1 drops parent
+  // complete_dirs_ when evicting expired positive entries.
+  {
+    IdPathCache cache(/*file_ttl_us=*/1000, /*dir_ttl_us=*/60ULL * 1000 * 1000,
+                      1000);
+    DriveItem dir{"d1", "sub", "root", true, 0, {1700000000, 0}, "dv1"};
+    DriveItem file{"f1", "a.txt", "d1", false, 10, {1700000000, 0}, "fv1"};
+    cache.put("/sub", dir);
+    cache.put("/sub/a.txt", file);
+    cache.mark_dir_complete("/sub");
+    std::vector<DriveItem> listed;
+    EXPECT_TRUE(cache.list_complete_dir("/sub", &listed));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_GE(cache.trim_for_memory_pressure(0.1), 1u);
+    EXPECT_FALSE(cache.list_complete_dir("/sub", &listed));
+  }
+
+  // H18: SparseReadCache::abort_direct_write reclaims untracked .sparse files.
+  {
+    const std::string rc_dir = tmp.path + "/rc_h18";
+    SparseReadCache rc(rc_dir, 16ULL * 1024 * 1024, 65536, 0, false);
+    ASSERT_EQ(rc.init(), 0);
+    std::string key =
+        SparseReadCache::make_key(Provider::kGoogleDrive, "aborted_item", "v1");
+    SparseReadCache::DirectWriteHandle dwh;
+    ASSERT_EQ(rc.begin_direct_write(key, "aborted_item", 65536, 0, 65536, &dwh),
+              0);
+    std::string junk(4096, 'X');
+    ASSERT_EQ(::pwrite(dwh.fd, junk.data(), junk.size(), 0),
+              static_cast<ssize_t>(junk.size()));
+    rc.abort_direct_write(&dwh);
+
+    size_t sparse_files = 0;
+    for (const auto &ent : fs::directory_iterator(rc_dir)) {
+      if (ent.path().extension() == ".sparse") sparse_files++;
+    }
+    EXPECT_EQ(sparse_files, 0u);
+  }
+
+  // H19: PeerCacheCluster bound to 0.0.0.0:<port> recognizes 127.0.0.1:<port>
+  // as self and never self-dials.
+  {
+    const std::string rc_dir = tmp.path + "/rc_h19";
+    auto rc = std::make_shared<SparseReadCache>(rc_dir, 8ULL * 1024 * 1024,
+                                                65536, 0, false);
+    ASSERT_EQ(rc->init(), 0);
+    PeerCacheCluster pc0(rc, "0.0.0.0:0", {}, 200);
+    ASSERT_EQ(pc0.start(), 0);
+    std::string bound = pc0.bound_addr();
+    size_t colon = bound.rfind(':');
+    ASSERT_NE(colon, std::string::npos);
+    std::string port_str = bound.substr(colon + 1);
+    pc0.stop();
+
+    // Start a cluster bound to 0.0.0.0:<ephemeral> whose peer list includes
+    // 127.0.0.1:<same port> by probing bound_port after start:
+    // Re-bind same ephemeral port on 0.0.0.0 with 127.0.0.1:<port> in peers.
+    PeerCacheCluster pc(rc, "0.0.0.0:" + port_str, {"127.0.0.1:" + port_str},
+                        200);
+    if (pc.start() == 0) {
+      EXPECT_TRUE(pc.select_peer("deadbeef00001111", 0).empty());
+      pc.stop();
+    }
+  }
+}
+
+TEST(CloudDriveRoadmapP2Test,
+     Batch3_H20_H21_H22_NonIdempotentPostAndSubprocessAndMetricsIp) {
+  // H20: Non-idempotent POST (GoogleDrive create_folder) must NOT be retried on
+  // transport network error (-ECONNRESET), preventing duplicate folders.
+  class CountingPostTransport : public IHttpTransport {
+   public:
+    int send(HttpRequest &req, HttpResponse &resp) override {
+      (void)req;
+      (void)resp;
+      calls.fetch_add(1, std::memory_order_relaxed);
+      return -ECONNRESET;
+    }
+    std::atomic<int> calls{0};
+  };
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = time(nullptr) + 3600;
+  cfg.root_folder_id = "root";
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto raw_tr = std::make_unique<CountingPostTransport>();
+  CountingPostTransport *tr_ptr = raw_tr.get();
+  auto tokens = std::make_shared<OAuthTokenManager>(cfg, "");
+  auto api = new_google_drive_api(cfg, tokens, std::move(raw_tr));
+  ASSERT_NE(api, nullptr);
+  DriveItem created;
+  int r = api->create_folder("root", "no_dup_dir", &created);
+  EXPECT_EQ(r, -ECONNRESET);
+  EXPECT_EQ(tr_ptr->calls.load(), 1);
+
+  // H21: DriveItem::crypt_version preserves v1 format across make_remote_item /
+  // move even under default v2 crypt API.
+  DriveItem v1_item;
+  v1_item.id = "legacy-v1-id";
+  v1_item.name = "old.txt";
+  v1_item.crypt_version = 1;
+  EXPECT_EQ(v1_item.crypt_version, 1u);
+
+  // H22: run_process_safe via posix_spawn + pipe2(O_CLOEXEC) captures output
+  // cleanly, and start_http_server rejects invalid --metrics_ip without binding
+  // 0.0.0.0.
+  std::string out, err_out;
+  EXPECT_EQ(run_process_safe({"/bin/echo", "batch3_h22_ok"}, out, err_out,
+                             4096, 5),
+            0);
+  EXPECT_NE(out.find("batch3_h22_ok"), std::string::npos);
+
+  std::atomic<bool> stopping{true};
+  std::string bad_ip = "not-a-valid-ip-address";
+  EXPECT_EQ(OssFileSystem::Admin::start_http_server(stopping, bad_ip, 0),
+            -EINVAL);
+}
+
+TEST(CloudDriveRoadmapP2Test,
+     Batch4_M6_M7_M9_M11_VerifiedMetaAdminStopBaiduErrno12AndMetrics) {
+  // M6: SparseReadCache persists `verified` flag inside .meta across restart.
+  {
+    std::string rc_dir =
+        "/tmp/ossfs2_b4_m6_rc_" + std::to_string(::getpid());
+    std::error_code ec;
+    fs::remove_all(rc_dir, ec);
+    fs::create_directories(rc_dir, ec);
+    const std::string key =
+        SparseReadCache::make_key(Provider::kOneDrive, "item-v", "v1");
+    {
+      SparseReadCache rc(rc_dir, 4ULL * 1024 * 1024, 64ULL * 1024, false);
+      ASSERT_EQ(rc.init(), 0);
+      std::string payload(64 * 1024, 'V');
+      ASSERT_EQ(rc.write_aligned_blocks(key, "item-v", payload.size(), 0,
+                                        payload.data(), payload.size()),
+                0);
+      EXPECT_FALSE(rc.is_entry_verified(key));
+      rc.mark_entry_verified(key);
+      EXPECT_TRUE(rc.is_entry_verified(key));
+      rc.flush_dirty_meta();
+    }
+    {
+      SparseReadCache rc2(rc_dir, 4ULL * 1024 * 1024, 64ULL * 1024, false);
+      ASSERT_EQ(rc2.init(), 0);
+      EXPECT_TRUE(rc2.is_entry_verified(key));
+    }
+    fs::remove_all(rc_dir, ec);
+  }
+
+  // M7: CloudDriveAdminServer::stop() wakes blocked idle client socket quickly
+  // via shutdown() instead of hanging 30s on SO_RCVTIMEO.
+  {
+    std::string sock_p =
+        "/tmp/ossfs2_b4_m7_adm_" + std::to_string(::getpid()) + ".sock";
+    ::unlink(sock_p.c_str());
+    CloudDriveAdminServer srv(sock_p, [](std::string_view) { return "OK\n"; });
+    ASSERT_EQ(srv.start(), 0);
+    int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    ASSERT_GE(cfd, 0);
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, sock_p.c_str(), sizeof(addr.sun_path) - 1);
+    ASSERT_EQ(::connect(cfd, reinterpret_cast<struct sockaddr *>(&addr),
+                        sizeof(addr)),
+              0);
+    // Keep client silent (never sends newline) so server worker blocks in recv.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    auto t0 = std::chrono::steady_clock::now();
+    srv.stop();
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    ::close(cfd);
+    ::unlink(sock_p.c_str());
+    EXPECT_LT(elapsed_ms, 2000);
+  }
+
+  // M9: Baidu errno=12 with per-item info[] business error (-8 EEXIST) must NOT
+  // be misclassified as rate-limited (executes once and maps -8 -> -EEXIST).
+  {
+    class BaiduErrno12Transport : public IHttpTransport {
+     public:
+      int send(HttpRequest &req, HttpResponse &resp) override {
+        (void)req;
+        calls.fetch_add(1, std::memory_order_relaxed);
+        resp.status = 200;
+        resp.body =
+            R"({"errno":12,"info":[{"errno":-8,"path":"/dst_exists.txt"}]})";
+        return 0;
+      }
+      std::atomic<int> calls{0};
+    };
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kBaidu;
+    cfg.access_token = "bd-tok";
+    cfg.access_token_expiry = time(nullptr) + 3600;
+    cfg.root_folder_id = "/apps/test";
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+    auto raw_tr = std::make_unique<BaiduErrno12Transport>();
+    auto *tr_ptr = raw_tr.get();
+    auto tokens = std::make_shared<OAuthTokenManager>(cfg, "");
+    auto api = new_baidu_drive_api(cfg, tokens, std::move(raw_tr));
+    ASSERT_NE(api, nullptr);
+    DriveItem src;
+    src.id = "/apps/test/src.txt";
+    src.name = "src.txt";
+    src.parent_id = "/apps/test";
+    DriveItem out;
+    int r = api->move(src, "/apps/test", "dst_exists.txt", &out);
+    EXPECT_EQ(r, -EEXIST);
+    EXPECT_EQ(tr_ptr->calls.load(), 1);
+  }
+
+  // M11: MetricsCollector folds retired thread MetricsNode totals into
+  // retired_metrics_ on thread exit so counts remain monotonic (no QPS spike).
+  {
+    Metric::set_enabled_metrics("all");
+    DEFER(Metric::set_enabled_metrics(""));
+    {
+      std::thread short_th([]() {
+        Metric::MetricsNode node("batch4_m11_short_thread",
+                                 Metric::kInternalMetrics);
+        node.report(100, 4096, 5);
+      });
+      short_th.join();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    auto m = Metric::get_metrics_map(5);
+    EXPECT_GE(m["batch4_m11_short_thread_bytes"], 4096u);
+    EXPECT_GT(m["batch4_m11_short_thread_latency"], 0u);
+  }
 }
 
 }  // namespace

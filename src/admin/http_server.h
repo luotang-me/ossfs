@@ -18,13 +18,14 @@
 
 #include <stdint.h>
 
+#include <atomic>
 #include <string>
 
 namespace OssFileSystem {
 namespace Admin {
 
-int start_http_server(const bool &is_stopping, std::string &exposed_ip,
-                      uint16_t port = 9090);
+int start_http_server(const std::atomic<bool> &is_stopping,
+                      std::string &exposed_ip, uint16_t port = 9090);
 
 }  // namespace Admin
 }  // namespace OssFileSystem

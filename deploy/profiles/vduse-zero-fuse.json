@@ -1,0 +1,19 @@
+{
+  "provider": "s3",
+  "s3_endpoint": "http://rustfs-1:9000,http://rustfs-2:9000,http://rustfs-3:9000,http://rustfs-4:9000",
+  "s3_bucket": "vduse-data",
+  "s3_access_key": "REPLACE_AK",
+  "s3_secret_key": "REPLACE_SK",
+  "s3_path_style": true,
+  "s3_unsigned_payload": true,
+  "http_transport": "photon",
+  "read_cache": true,
+  "read_cache_dir": "/var/cache/ossfs2/vduse",
+  "read_cache_max_bytes": 34359738368,
+  "read_cache_block_size": 4194304,
+  "persist_node_state_path": "/var/lib/ossfs2/vduse/node_state",
+  "admin_socket_path": "/run/ossfs2/vduse_admin.sock",
+  "streaming_upload": true,
+  "upload_concurrency": 16,
+  "s3_preserve_http_meta_on_replace": true
+}

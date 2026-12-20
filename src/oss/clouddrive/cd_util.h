@@ -37,12 +37,14 @@ enum class Provider {
   kGoogleDrive,
   kOneDrive,
   kBaidu,
+  kS3,
 };
 
 const char *provider_name(Provider p);
 
 // Accepts "gdrive", "googledrive", "google_drive", "onedrive", "baidu",
-// "baidupan", "baidunetdisk", "baidu_netdisk", "baidu_pan".
+// "baidupan", "baidunetdisk", "baidu_netdisk", "baidu_pan", "s3", "rustfs",
+// "minio", "s3_compatible", "s3-compatible", "aws_s3", "aws-s3".
 Provider parse_provider(std::string_view s);
 
 // Whether a provider allows several children with the same name in one
@@ -112,6 +114,10 @@ struct DriveItem {
   // True when provider checksum verification should be skipped for this item
   // (e.g. Google Photos transcoded media when skip_checksum_gphotos is enabled).
   bool skip_checksum = false;
+  // Client-side encryption format version (0 = unknown/plaintext, 1 = enc. v1,
+  // 2 = en2. v2), carried on DriveItem through IdPathCache so mixed v1/v2
+  // mounts never lose legacy v1 format metadata when LRU caches evict (H21).
+  uint8_t crypt_version = 0;
   // Optional extended metadata populated when metadata_owner /
   // metadata_permissions / metadata_labels are enabled (exposed via xattrs).
   std::string owner;
@@ -136,6 +142,10 @@ struct DriveItem {
   std::map<std::string, std::string> app_properties;
   bool content_restricted = false;
   std::string content_restriction_reason;
+  // P6-2: POSIX object hardlink metadata parsed from S3 HEAD headers so cold
+  // restarts lazily rebuild hardlink groups and multi-alias writes sync peers.
+  std::string hardlink_group;
+  std::vector<std::string> hardlink_refs;
 
   const std::string &effective_id() const {
     return shortcut_target_id.empty() ? id : shortcut_target_id;

@@ -1242,6 +1242,7 @@ int OneDriveApi::list_children(const std::string &parent_id,
         (resp.status == 404 || resp.status == 410 || resp.status == 501)) {
       HttpRequest sreq;
       sreq.method = HttpMethod::kPost;
+      sreq.idempotent_post = true;
       sreq.url = cfg_.api_base_url + "/search/query";
       sreq.add_header("Content-Type", "application/json");
       sreq.accept_gzip = true;
@@ -1616,7 +1617,7 @@ int OneDriveApi::create_folder_batch(const std::string &parent_id,
     req.accept_gzip = true;
     req.body = std::move(body);
     HttpResponse resp;
-    int br = execute(req, resp);
+    int br = execute(req, resp, /*allow_retry=*/false);
     if (br < 0 || !resp.ok()) {
       for (size_t i = off; i < end; i++) {
         DriveItem created;
@@ -2640,6 +2641,7 @@ int OneDriveApi::set_mtime_batch(
 
     HttpRequest req;
     req.method = HttpMethod::kPost;
+    req.idempotent_post = true;
     req.url = cfg_.api_base_url + "/$batch";
     req.add_header("Content-Type", "application/json");
     req.accept_gzip = true;
@@ -3252,6 +3254,7 @@ int OneDriveApi::get_permissions_batch(const std::vector<DriveItem> &items,
 
     HttpRequest req;
     req.method = HttpMethod::kPost;
+    req.idempotent_post = true;
     req.url = cfg_.api_base_url + "/$batch";
     req.add_header("Content-Type", "application/json");
     req.accept_gzip = true;

@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/falloc.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <photon/thread/thread.h>
 #include <sys/stat.h>
@@ -30,12 +31,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <csignal>
 #include <cstring>
 #include <ctime>
 #include <vector>
 
 #include "cd_lz4.h"
+#include "common/disk_probe.h"
 #include "common/logger.h"
+#include "common/op_hang_monitor.h"
 #include "metric/metrics.h"
 
 namespace OssFileSystem {
@@ -245,18 +249,24 @@ std::string derive_read_cache_account_scope(const CloudDriveConfig &cfg) {
   if (!cfg.team_drive_id.empty()) scope += "|td:" + cfg.team_drive_id;
   if (!cfg.site_id.empty()) scope += "|site:" + cfg.site_id;
   if (!cfg.user_id.empty()) scope += "|user:" + cfg.user_id;
+  if (cfg.provider == Provider::kS3) {
+    scope += "|s3ep:" + cfg.s3_endpoint + "|bkt:" + cfg.s3_bucket +
+             "|pfx:" + cfg.s3_prefix + "|ak:" + cfg.s3_access_key;
+  }
   if (cfg.shared_with_me) scope += "|swm:1";
   if (cfg.trashed_only) scope += "|trash:1";
   if (!cfg.crypt_password.empty()) {
-    scope += "|crypt:" +
-             sha256_hex("ossfs2-rc-crypt|" + cfg.crypt_password + "|" +
-                        cfg.crypt_salt + "|" + cfg.crypt_format)
-                 .substr(0, 12);
+    std::string crypt_mat = "ossfs2-rc-crypt|" + cfg.crypt_password + "|" +
+                            cfg.crypt_salt + "|" + cfg.crypt_format + "|" +
+                            cfg.crypt_filename_encryption;
+    scope += "|crypt:" + sha256_hex(crypt_mat).substr(0, 12);
+    OPENSSL_cleanse(&crypt_mat[0], crypt_mat.size());
   }
   if (cfg.provider == Provider::kBaidu && cfg.user_id.empty() &&
       !cfg.cookie_bduss.empty()) {
-    scope += "|bduss:" +
-             sha256_hex("ossfs2-rc-bduss|" + cfg.cookie_bduss).substr(0, 12);
+    std::string bduss_mat = "ossfs2-rc-bduss|" + cfg.cookie_bduss;
+    scope += "|bduss:" + sha256_hex(bduss_mat).substr(0, 12);
+    OPENSSL_cleanse(&bduss_mat[0], bduss_mat.size());
   }
   return sha256_hex("ossfs2-rc-acct|" + scope).substr(0, 16);
 }
@@ -306,6 +316,7 @@ std::string SparseReadCache::scope_key(const std::string &key) const {
 }
 
 SparseReadCache::~SparseReadCache() {
+  stop_async_meta_flusher();
   flush_dirty_meta();
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -316,14 +327,62 @@ SparseReadCache::~SparseReadCache() {
     ::close(lock_fd_);
     lock_fd_ = -1;
   }
+  if (spill_fd_ >= 0) {
+    ::close(spill_fd_);
+    spill_fd_ = -1;
+  }
 }
 
 std::string SparseReadCache::make_key(Provider provider,
                                       const std::string &effective_id,
                                       const std::string &version) {
+  // Per-thread 64-entry ring cache eliminates repeated OpenSSL SHA-256
+  // hashing on every hot read/stat/passthrough lookup with zero lock overhead
+  // and zero per-DriveItem memory bloat (H5).
+  struct KeySlot {
+    Provider provider = Provider::kOneDrive;
+    std::string effective_id;
+    std::string version;
+    std::string key;
+    bool valid = false;
+  };
+  static constexpr size_t kSlots = 64;
+  thread_local std::vector<KeySlot> cache(kSlots);
+  thread_local size_t next_evict = 0;
+
+  uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(provider);
+  for (unsigned char c : effective_id) {
+    h = (h ^ c) * 1099511628211ULL;
+  }
+  h ^= 0xFF;
+  for (unsigned char c : version) {
+    h = (h ^ c) * 1099511628211ULL;
+  }
+  const size_t base = static_cast<size_t>(h & (kSlots - 1));
+  for (size_t probe = 0; probe < 4; ++probe) {
+    const auto &s = cache[(base + probe) & (kSlots - 1)];
+    if (s.valid && s.provider == provider && s.effective_id == effective_id &&
+        s.version == version) {
+      return s.key;
+    }
+  }
+
   std::string raw = std::string(provider_name(provider)) + "|" + effective_id +
                     "|" + version;
-  return sha256_hex(raw).substr(0, 32);
+  std::string out = sha256_hex(raw).substr(0, 32);
+  size_t dst = base;
+  for (size_t probe = 0; probe < 4; ++probe) {
+    size_t idx = (base + probe) & (kSlots - 1);
+    if (!cache[idx].valid) {
+      dst = idx;
+      break;
+    }
+  }
+  if (cache[dst].valid) {
+    dst = (base + (next_evict++ & 3U)) & (kSlots - 1);
+  }
+  cache[dst] = KeySlot{provider, effective_id, version, out, true};
+  return out;
 }
 
 bool SparseReadCache::range_covered(const EntryMeta &e, uint64_t offset,
@@ -360,7 +419,10 @@ uint64_t SparseReadCache::compute_present_bytes(const EntryMeta &e) {
 }
 
 std::string SparseReadCache::serialize_meta(const EntryMeta &e) {
-  const bool use_v2 = !e.comp_blocks.empty() || e.footer_pinned;
+  constexpr uint32_t kMetaFlagFooterPinned = 1U;
+  constexpr uint32_t kMetaFlagVerified = 2U;
+  const bool use_v2 =
+      !e.comp_blocks.empty() || e.footer_pinned || e.verified;
   std::string out;
   out.reserve(64 + e.item_id.size() + e.bitmap.size() +
               (use_v2 ? (8 + e.comp_blocks.size() * 12) : 0));
@@ -378,7 +440,8 @@ std::string SparseReadCache::serialize_meta(const EntryMeta &e) {
                e.bitmap.size());
   }
   if (use_v2) {
-    uint32_t flags = e.footer_pinned ? 1U : 0U;
+    uint32_t flags = (e.footer_pinned ? kMetaFlagFooterPinned : 0U) |
+                     (e.verified ? kMetaFlagVerified : 0U);
     put_u32(&out, flags);
     put_u32(&out, static_cast<uint32_t>(e.comp_blocks.size()));
     for (const auto &[blk_idx, dsz] : e.comp_blocks) {
@@ -447,6 +510,7 @@ bool SparseReadCache::parse_meta(const std::string &key, std::string_view raw,
     uint32_t comp_cnt = 0;
     if (!read_u32(body, &flags) || !read_u32(body, &comp_cnt)) return false;
     e.footer_pinned = (flags & 1U) != 0;
+    e.verified = (flags & 2U) != 0;
     if (body.size() != static_cast<size_t>(comp_cnt) * 12) return false;
     for (uint32_t i = 0; i < comp_cnt; ++i) {
       uint64_t blk_idx = 0;
@@ -688,11 +752,9 @@ void SparseReadCache::unpin_locked(const std::string &key,
 
 bool SparseReadCache::query_avail_space(uint64_t *avail_out) const {
   if (!avail_out) return false;
-  struct statvfs sv {};
-  if (::statvfs(dir_.c_str(), &sv) != 0) return false;
-  uint64_t block = sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize;
-  if (block == 0) return false;
-  *avail_out = static_cast<uint64_t>(sv.f_bavail) * block;
+  auto res = DiskQuotaProbeService::global().probe(dir_);
+  if (res.avail_bytes == 0 && res.total_bytes == 0) return false;
+  *avail_out = res.avail_bytes;
   return true;
 }
 
@@ -747,7 +809,11 @@ bool SparseReadCache::ensure_space_for_write(const std::string &exclude_key,
     }
 
     uint64_t avail_after = 0;
-    if (!query_avail_space(&avail_after)) return true;
+    auto probe_after =
+        DiskQuotaProbeService::global().probe(dir_, /*force_refresh=*/true);
+    if (probe_after.avail_bytes == 0 && probe_after.total_bytes == 0)
+      return true;
+    avail_after = probe_after.avail_bytes;
     if (avail_after >= need_total) return true;
 
     if (avail_after <= avail_before) {
@@ -843,6 +909,17 @@ bool SparseReadCache::evict_one_lru_victim(const std::string &exclude_key,
   }
   unlink_tombstones(tombstones);
   return evicted;
+}
+
+uint64_t SparseReadCache::evict_bytes_for_quota(uint64_t target_bytes) {
+  uint64_t freed_total = 0;
+  while (freed_total < target_bytes) {
+    uint64_t freed_one = 0;
+    if (!evict_one_lru_victim("", &freed_one)) break;
+    freed_total += freed_one;
+    if (freed_one == 0) break;
+  }
+  return freed_total;
 }
 
 void SparseReadCache::tombstone_entry_files_locked(
@@ -1101,33 +1178,100 @@ bool SparseReadCache::has_range(const std::string &raw_key, uint64_t file_size,
   return range_covered(it->second, offset, len);
 }
 
-std::shared_ptr<SparseReadCache::FdHandle>
-SparseReadCache::borrow_read_fd_locked(const std::string &key,
-                                       uint64_t file_size, uint64_t offset,
-                                       uint64_t len) {
-  auto it = entries_.find(key);
-  if (it == entries_.end() || it->second.file_size != file_size) return nullptr;
-  if (!range_covered(it->second, offset, len)) return nullptr;
-  it->second.last_access_sec = static_cast<uint64_t>(std::time(nullptr));
-  touch_entry_lru_locked(it->second);
+SparseReadCache::BorrowedFdResult SparseReadCache::borrow_read_fd(
+    const std::string &key, uint64_t file_size, uint64_t offset, uint64_t len,
+    bool reject_if_compressed, bool collect_comp_blocks) {
+  BorrowedFdResult res;
+  std::string path_to_open;
+  uint64_t snap_inst = 0;
 
-  auto fit = open_read_fds_.find(key);
-  if (fit != open_read_fds_.end() && fit->second.handle) {
-    fd_lru_.splice(fd_lru_.begin(), fd_lru_, fit->second.lru_it);
-    return fit->second.handle;
+  auto fill_meta_locked = [&](const EntryMeta &e) {
+    res.instance_id = e.instance_id;
+    res.full_link_path = e.full_link_path;
+    if (collect_comp_blocks && !e.comp_blocks.empty() && len > 0) {
+      uint64_t fb = offset / block_size_;
+      uint64_t lb = (offset + len - 1) / block_size_;
+      for (uint64_t b = fb; b <= lb; ++b) {
+        if (e.comp_blocks.count(b) != 0) res.comp_blocks.insert(b);
+      }
+    }
+  };
+
+  // Phase 1: Fast-path pooled FD lookup under mu_.
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(key);
+    if (it == entries_.end() || it->second.file_size != file_size) return res;
+    if (reject_if_compressed && !it->second.comp_blocks.empty()) {
+      res.compressed_rejected = true;
+      return res;
+    }
+    if (!range_covered(it->second, offset, len)) return res;
+    it->second.last_access_sec = static_cast<uint64_t>(std::time(nullptr));
+    touch_entry_lru_locked(it->second);
+
+    auto fit = open_read_fds_.find(key);
+    if (fit != open_read_fds_.end() && fit->second.handle) {
+      fd_lru_.splice(fd_lru_.begin(), fd_lru_, fit->second.lru_it);
+      res.handle = fit->second.handle;
+      fill_meta_locked(it->second);
+      return res;
+    }
+    snap_inst = it->second.instance_id;
+    path_to_open = sparse_path(key);
   }
 
-  int fd = ::open(sparse_path(key).c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return nullptr;
-  auto h = std::make_shared<FdHandle>(fd);
-  if (open_read_fds_.size() >= kMaxPooledReadFds && !fd_lru_.empty()) {
-    std::string oldest_key = fd_lru_.back();
-    fd_lru_.pop_back();
-    open_read_fds_.erase(oldest_key);
+  // Phase 2: Perform blocking ::open() completely outside mu_ so slow
+  // filesystem/VFS opens never contend with concurrent cache lookups.
+  int fd = ::open(path_to_open.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return res;
+  lockfree_fd_opens_.fetch_add(1, std::memory_order_relaxed);
+  auto opened = std::make_shared<FdHandle>(fd);
+
+  // Declared before lock scope so any discarded or evicted FdHandle closes its
+  // kernel file descriptor outside mu_ as well.
+  std::shared_ptr<FdHandle> close_outside_lock;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(key);
+    if (it == entries_.end() || it->second.file_size != file_size ||
+        it->second.instance_id != snap_inst ||
+        !range_covered(it->second, offset, len)) {
+      close_outside_lock = std::move(opened);
+      return res;
+    }
+    if (reject_if_compressed && !it->second.comp_blocks.empty()) {
+      res.compressed_rejected = true;
+      close_outside_lock = std::move(opened);
+      return res;
+    }
+    it->second.last_access_sec = static_cast<uint64_t>(std::time(nullptr));
+    touch_entry_lru_locked(it->second);
+
+    auto fit = open_read_fds_.find(key);
+    if (fit != open_read_fds_.end() && fit->second.handle) {
+      // Another thread won the race while we were calling ::open().
+      fd_lru_.splice(fd_lru_.begin(), fd_lru_, fit->second.lru_it);
+      res.handle = fit->second.handle;
+      close_outside_lock = std::move(opened);
+      fill_meta_locked(it->second);
+      return res;
+    }
+    if (open_read_fds_.size() >= kMaxPooledReadFds && !fd_lru_.empty()) {
+      std::string oldest_key = fd_lru_.back();
+      fd_lru_.pop_back();
+      auto oit = open_read_fds_.find(oldest_key);
+      if (oit != open_read_fds_.end()) {
+        close_outside_lock = std::move(oit->second.handle);
+        open_read_fds_.erase(oit);
+      }
+    }
+    fd_lru_.push_front(key);
+    open_read_fds_[key] = PooledFd{opened, fd_lru_.begin()};
+    res.handle = std::move(opened);
+    fill_meta_locked(it->second);
   }
-  fd_lru_.push_front(key);
-  open_read_fds_[key] = PooledFd{h, fd_lru_.begin()};
-  return h;
+  return res;
 }
 
 ssize_t SparseReadCache::read_to_iov(const std::string &raw_key,
@@ -1139,23 +1283,23 @@ ssize_t SparseReadCache::read_to_iov(const std::string &raw_key,
   for (int i = 0; i < iovcnt; i++) total_len += iov[i].iov_len;
   if (total_len == 0) return 0;
 
-  std::shared_ptr<FdHandle> fh;
-  std::unordered_set<uint64_t> comp_blks;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    fh = borrow_read_fd_locked(key, file_size, offset, total_len);
-    if (fh) {
-      auto it = entries_.find(key);
-      if (it != entries_.end() && !it->second.comp_blocks.empty()) {
-        uint64_t fb = offset / block_size_;
-        uint64_t lb = (offset + total_len - 1) / block_size_;
-        for (uint64_t b = fb; b <= lb; ++b) {
-          if (it->second.comp_blocks.count(b) != 0) comp_blks.insert(b);
+  auto borrowed = borrow_read_fd(key, file_size, offset, total_len,
+                                 /*reject_if_compressed=*/false,
+                                 /*collect_comp_blocks=*/true);
+  std::shared_ptr<FdHandle> fh = std::move(borrowed.handle);
+  std::unordered_set<uint64_t> comp_blks = std::move(borrowed.comp_blocks);
+  if (!fh || fh->fd < 0) {
+    if (spill_fd_ >= 0) {
+      ssize_t sr = read_from_spill_to_iov(key, file_size, offset, iov, iovcnt);
+      if (sr >= 0) {
+        if (count_hit) {
+          hits_.fetch_add(1, std::memory_order_relaxed);
+          DECLARE_METRIC_VALUE(cd_read_cache_hit, Metric::kInternalMetrics, 0,
+                               0, 1);
         }
+        return sr;
       }
     }
-  }
-  if (!fh || fh->fd < 0) {
     if (count_hit) {
       misses_.fetch_add(1, std::memory_order_relaxed);
       DECLARE_METRIC_VALUE(cd_read_cache_miss, Metric::kInternalMetrics, 0, 0,
@@ -1259,6 +1403,12 @@ ssize_t SparseReadCache::read_to_iov(const std::string &raw_key,
     pos += done;
     copied += static_cast<ssize_t>(done);
   }
+  if (copied >= 1024 * 1024) {
+    // Evict large sequential cache reads from host page cache to avoid
+    // cgroup OOM pressure while keeping sparse cache file durable on disk.
+    (void)::posix_fadvise(fh->fd, static_cast<off_t>(offset),
+                          static_cast<off_t>(copied), POSIX_FADV_DONTNEED);
+  }
   if (count_hit) {
     hits_.fetch_add(1, std::memory_order_relaxed);
     DECLARE_METRIC_VALUE(cd_read_cache_hit, Metric::kInternalMetrics, 0,
@@ -1280,15 +1430,11 @@ ssize_t SparseReadCache::open_cached_range_fd(const std::string &raw_key,
   uint64_t clamped = std::min<uint64_t>(count, file_size - offset);
   if (clamped == 0) return -ENOENT;
 
-  std::shared_ptr<FdHandle> fh;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = entries_.find(key);
-    if (it != entries_.end() && !it->second.comp_blocks.empty()) {
-      return -ENOENT;  // Compressed cache entries cannot be directly spliced/fd-backed
-    }
-    fh = borrow_read_fd_locked(key, file_size, offset, clamped);
-  }
+  auto borrowed = borrow_read_fd(key, file_size, offset, clamped,
+                                 /*reject_if_compressed=*/true,
+                                 /*collect_comp_blocks=*/false);
+  if (borrowed.compressed_rejected) return -ENOENT;
+  std::shared_ptr<FdHandle> fh = std::move(borrowed.handle);
   if (!fh || fh->fd < 0) return -ENOENT;
 
   int dup_fd = ::fcntl(fh->fd, F_DUPFD_CLOEXEC, 0);
@@ -1311,15 +1457,11 @@ int SparseReadCache::open_fully_cached_fd(const std::string &raw_key,
   *fd_out = -1;
   if (file_size == 0) return -ENOENT;
 
-  std::shared_ptr<FdHandle> fh;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = entries_.find(key);
-    if (it != entries_.end() && !it->second.comp_blocks.empty()) {
-      return -ENOENT;  // Mutual exclusion: LZ4-compressed entries disable FUSE_PASSTHROUGH
-    }
-    fh = borrow_read_fd_locked(key, file_size, 0, file_size);
-  }
+  auto borrowed = borrow_read_fd(key, file_size, 0, file_size,
+                                 /*reject_if_compressed=*/true,
+                                 /*collect_comp_blocks=*/false);
+  if (borrowed.compressed_rejected) return -ENOENT;
+  std::shared_ptr<FdHandle> fh = std::move(borrowed.handle);
   if (!fh || fh->fd < 0) return -ENOENT;
 
   int dup_fd = ::fcntl(fh->fd, F_DUPFD_CLOEXEC, 0);
@@ -1342,23 +1484,13 @@ bool SparseReadCache::get_fully_cached_file_path(const std::string &raw_key,
   const std::string &base_dir = canonical_dir_.empty() ? dir_ : canonical_dir_;
   if (file_size == 0 || base_dir.empty() || base_dir[0] != '/') return false;
 
-  std::shared_ptr<FdHandle> fh;
-  uint64_t inst_id = 0;
-  std::string existing_link;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = entries_.find(key);
-    if (it != entries_.end() && !it->second.comp_blocks.empty()) {
-      return false;  // Mutual exclusion: LZ4-compressed entries disable direct bypass fd
-    }
-    fh = borrow_read_fd_locked(key, file_size, 0, file_size);
-    if (fh) {
-      it = entries_.find(key);
-      if (it == entries_.end()) return false;
-      inst_id = it->second.instance_id;
-      existing_link = it->second.full_link_path;
-    }
-  }
+  auto borrowed = borrow_read_fd(key, file_size, 0, file_size,
+                                 /*reject_if_compressed=*/true,
+                                 /*collect_comp_blocks=*/false);
+  if (borrowed.compressed_rejected) return false;
+  std::shared_ptr<FdHandle> fh = std::move(borrowed.handle);
+  uint64_t inst_id = borrowed.instance_id;
+  std::string existing_link = std::move(borrowed.full_link_path);
   if (!fh || fh->fd < 0 || inst_id == 0) return false;
 
   struct stat st {};
@@ -1413,23 +1545,31 @@ ssize_t SparseReadCache::read_to_fd(const std::string &raw_key,
   const std::string key = scope_key(raw_key);
   if (count == 0) return 0;
 
-  std::shared_ptr<FdHandle> fh;
-  std::unordered_set<uint64_t> comp_blks;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    fh = borrow_read_fd_locked(key, file_size, obj_offset, count);
-    if (fh) {
-      auto it = entries_.find(key);
-      if (it != entries_.end() && !it->second.comp_blocks.empty()) {
-        uint64_t fb = obj_offset / block_size_;
-        uint64_t lb = (obj_offset + count - 1) / block_size_;
-        for (uint64_t b = fb; b <= lb; ++b) {
-          if (it->second.comp_blocks.count(b) != 0) comp_blks.insert(b);
+  auto borrowed = borrow_read_fd(key, file_size, obj_offset, count,
+                                 /*reject_if_compressed=*/false,
+                                 /*collect_comp_blocks=*/true);
+  std::shared_ptr<FdHandle> fh = std::move(borrowed.handle);
+  std::unordered_set<uint64_t> comp_blks = std::move(borrowed.comp_blocks);
+  if (!fh || fh->fd < 0) {
+    if (spill_fd_ >= 0 && count > 0) {
+      std::vector<uint8_t> tmp(count);
+      struct iovec iv {
+        tmp.data(), tmp.size()
+      };
+      ssize_t sr = read_from_spill_to_iov(key, file_size, obj_offset, &iv, 1);
+      if (sr >= 0) {
+        int wr = pwrite_all_fd(dst_fd, tmp.data(), static_cast<size_t>(sr),
+                               fd_offset);
+        if (wr == 0) {
+          if (count_hit) {
+            hits_.fetch_add(1, std::memory_order_relaxed);
+            DECLARE_METRIC_VALUE(cd_read_cache_hit, Metric::kInternalMetrics, 0,
+                                 0, 1);
+          }
+          return sr;
         }
       }
     }
-  }
-  if (!fh || fh->fd < 0) {
     if (count_hit) {
       misses_.fetch_add(1, std::memory_order_relaxed);
       DECLARE_METRIC_VALUE(cd_read_cache_miss, Metric::kInternalMetrics, 0, 0,
@@ -1617,16 +1757,56 @@ int SparseReadCache::begin_direct_write(const std::string &raw_key,
 
 void SparseReadCache::abort_direct_write(DirectWriteHandle *h) {
   if (!h) return;
-  if (h->fd >= 0) {
-    ::close(h->fd);
-    h->fd = -1;
-  }
+  int fd = h->fd;
+  h->fd = -1;
+  std::vector<std::string> tombstones;
+  std::vector<std::pair<uint64_t, uint64_t>> punch_ranges;
   if (!h->key.empty()) {
     std::lock_guard<std::mutex> lk(mu_);
     unpin_locked(h->key, h->item_id);
+    const bool still_pinned = (pinned_.count(h->key) != 0);
+    auto it = entries_.find(h->key);
+    if (it == entries_.end()) {
+      // Untracked .sparse created by begin_direct_write: reclaim immediately
+      // so aborted downloads never leak uncounted disk blocks (H18).
+      if (!still_pinned) {
+        tombstone_entry_files_locked(h->key, "", &tombstones);
+      }
+    } else if (!still_pinned && fd >= 0 && h->expected_len > 0 &&
+               h->file_size > 0 && block_size_ > 0) {
+      // Existing entry: punch holes for uncommitted blocks in our written
+      // range so partial blocks do not leak uncounted disk usage (H18).
+      const uint64_t range_end =
+          std::min<uint64_t>(h->file_size, h->aligned_offset + h->expected_len);
+      if (h->aligned_offset < range_end) {
+        const uint64_t first_blk = h->aligned_offset / block_size_;
+        const uint64_t last_blk = (range_end - 1) / block_size_;
+        for (uint64_t b = first_blk; b <= last_blk; ++b) {
+          if (!test_bit(it->second.bitmap, b)) {
+            uint64_t b_off = b * block_size_;
+            uint64_t b_len =
+                std::min<uint64_t>(block_size_, h->file_size - b_off);
+            punch_ranges.emplace_back(b_off, b_len);
+          }
+        }
+      }
+    }
     h->key.clear();
     h->item_id.clear();
   }
+#ifdef FALLOC_FL_PUNCH_HOLE
+  if (fd >= 0) {
+    for (const auto &rg : punch_ranges) {
+      (void)::fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                        static_cast<off_t>(rg.first),
+                        static_cast<off_t>(rg.second));
+    }
+  }
+#endif
+  if (fd >= 0) {
+    ::close(fd);
+  }
+  unlink_tombstones(tombstones);
 }
 
 int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
@@ -1688,6 +1868,9 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
   }
   ::close(fd);
   if (sync_err < 0 || commit_len == 0) {
+    for (const auto &[blk, _] : newly_compressed) {
+      (void)::unlink(lz4_block_path(h->key, blk).c_str());
+    }
     abort_direct_write(h);
     return sync_err < 0 ? sync_err : 0;
   }
@@ -1707,7 +1890,17 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
     unpin_locked(h->key, h->item_id);
     if (cancelled) {
       if (entries_.count(h->key) == 0 && pinned_.count(h->key) == 0) {
-        tombstone_entry_files_locked(h->key, "", &tombstones);
+        tombstone_entry_files_locked(h->key, "", &tombstones,
+                                     &newly_compressed);
+      } else {
+        auto it = entries_.find(h->key);
+        for (const auto &[blk, _] : newly_compressed) {
+          if (it == entries_.end() ||
+              it->second.comp_blocks.find(blk) ==
+                  it->second.comp_blocks.end()) {
+            tombstones.push_back(lz4_block_path(h->key, blk));
+          }
+        }
       }
     } else {
       auto &e = entries_[h->key];
@@ -1762,8 +1955,9 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
       }
       touch_entry_lru_locked(e);
       total_present_bytes_ = total_present_bytes_ - old_present + e.present_bytes;
-      if (old_present == 0 ||
-          now_us - e.last_meta_flush_us >= kMetaDebounceUs) {
+      if (fsync_writes_ &&
+          (old_present == 0 ||
+           now_us - e.last_meta_flush_us >= kMetaDebounceUs)) {
         should_flush = true;
         e.last_meta_flush_us = now_us;
         dirty_meta_keys_.erase(h->key);
@@ -1771,6 +1965,7 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
         tmp_seq = ++seq_;
       } else {
         dirty_meta_keys_.insert(h->key);
+        schedule_async_meta_flush_locked();
       }
       collect_lru_victims_locked(h->key, &tombstones);
     }
@@ -1788,6 +1983,60 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
   }
   unlink_tombstones(tombstones);
   return mr;
+}
+
+void SparseReadCache::schedule_async_meta_flush_locked() {
+  std::lock_guard<std::mutex> flk(meta_flush_mu_);
+  if (meta_flush_stop_) return;
+  if (meta_flush_th_ == nullptr) {
+    meta_flush_th_ =
+        new std::thread(&SparseReadCache::run_async_meta_flusher, this);
+  }
+  meta_flush_pending_ = true;
+  meta_flush_cv_.notify_one();
+}
+
+void SparseReadCache::run_async_meta_flusher() {
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGINT);
+  sigaddset(&mask, SIGTERM);
+  sigaddset(&mask, SIGHUP);
+  sigaddset(&mask, SIGUSR1);
+  sigaddset(&mask, SIGUSR2);
+  (void)pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+
+  while (true) {
+    {
+      std::unique_lock<std::mutex> flk(meta_flush_mu_);
+      meta_flush_cv_.wait(flk, [&]() {
+        return meta_flush_stop_ || meta_flush_pending_;
+      });
+      if (meta_flush_stop_) break;
+      // Brief 150ms coalesce window to batch consecutive block commits into a
+      // single .meta flush per file without stalling Photon HTTP vCPUs (H5).
+      meta_flush_cv_.wait_for(flk, std::chrono::milliseconds(150),
+                              [&]() { return meta_flush_stop_; });
+      meta_flush_pending_ = false;
+      if (meta_flush_stop_) break;
+    }
+    flush_dirty_meta();
+  }
+}
+
+void SparseReadCache::stop_async_meta_flusher() {
+  std::thread *th = nullptr;
+  {
+    std::lock_guard<std::mutex> flk(meta_flush_mu_);
+    meta_flush_stop_ = true;
+    th = meta_flush_th_;
+    meta_flush_th_ = nullptr;
+  }
+  meta_flush_cv_.notify_all();
+  if (th) {
+    th->join();
+    delete th;
+  }
 }
 
 void SparseReadCache::flush_dirty_meta() {
@@ -1914,7 +2163,25 @@ int SparseReadCache::write_aligned_blocks(const std::string &raw_key,
   }
   ::close(fd);
   if (wr < 0) {
-    unpin();
+    std::vector<std::string> fail_tombstones;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      unpin_locked(key, item_id);
+      if (entries_.count(key) == 0 && pinned_.count(key) == 0) {
+        tombstone_entry_files_locked(key, "", &fail_tombstones,
+                                     &newly_compressed);
+      } else {
+        auto it = entries_.find(key);
+        for (const auto &[blk, _] : newly_compressed) {
+          if (it == entries_.end() ||
+              it->second.comp_blocks.find(blk) ==
+                  it->second.comp_blocks.end()) {
+            fail_tombstones.push_back(lz4_block_path(key, blk));
+          }
+        }
+      }
+    }
+    unlink_tombstones(fail_tombstones);
     return wr;
   }
 
@@ -1931,7 +2198,16 @@ int SparseReadCache::write_aligned_blocks(const std::string &raw_key,
     unpin_locked(key, item_id);
     if (cancelled) {
       if (entries_.count(key) == 0 && pinned_.count(key) == 0) {
-        tombstone_entry_files_locked(key, "", &tombstones);
+        tombstone_entry_files_locked(key, "", &tombstones, &newly_compressed);
+      } else {
+        auto it = entries_.find(key);
+        for (const auto &[blk, _] : newly_compressed) {
+          if (it == entries_.end() ||
+              it->second.comp_blocks.find(blk) ==
+                  it->second.comp_blocks.end()) {
+            tombstones.push_back(lz4_block_path(key, blk));
+          }
+        }
       }
     } else {
       auto &e = entries_[key];
@@ -1985,8 +2261,13 @@ int SparseReadCache::write_aligned_blocks(const std::string &raw_key,
       }
       touch_entry_lru_locked(e);
       total_present_bytes_ = total_present_bytes_ - old_present + e.present_bytes;
-      meta_snapshot = e;
-      tmp_seq = ++seq_;
+      if (fsync_writes_) {
+        meta_snapshot = e;
+        tmp_seq = ++seq_;
+      } else {
+        dirty_meta_keys_.insert(key);
+        schedule_async_meta_flush_locked();
+      }
       collect_lru_victims_locked(key, &tombstones);
     }
   }
@@ -1995,7 +2276,10 @@ int SparseReadCache::write_aligned_blocks(const std::string &raw_key,
     unlink_tombstones(tombstones);
     return 0;
   }
-  int mr = persist_meta_file(meta_snapshot, tmp_seq);
+  int mr = 0;
+  if (fsync_writes_) {
+    mr = persist_meta_file(meta_snapshot, tmp_seq);
+  }
   unlink_tombstones(tombstones);
   return mr;
 }
@@ -2003,12 +2287,18 @@ int SparseReadCache::write_aligned_blocks(const std::string &raw_key,
 void SparseReadCache::invalidate_key(const std::string &raw_key) {
   if (raw_key.empty()) return;
   const std::string key = scope_key(raw_key);
+  invalidate_spill_key(key);
   std::vector<std::string> tombstones;
   {
     std::lock_guard<std::mutex> lk(mu_);
     auto eit = entries_.find(key);
     if (eit == entries_.end()) return;
     std::string item_id = eit->second.item_id;
+    // M6: Bump invalidate_gen_ for pinned writers so an in-flight download
+    // cannot commit stale/corrupted blocks right after invalidate_key().
+    if (!item_id.empty() && pinned_items_.count(item_id) != 0) {
+      invalidate_gen_[item_id]++;
+    }
     std::string full_link = std::move(eit->second.full_link_path);
     std::unordered_map<uint64_t, uint32_t> comp_copy =
         std::move(eit->second.comp_blocks);
@@ -2062,8 +2352,10 @@ void SparseReadCache::mark_entry_verified(const std::string &raw_key) {
   const std::string key = scope_key(raw_key);
   std::lock_guard<std::mutex> lk(mu_);
   auto it = entries_.find(key);
-  if (it != entries_.end()) {
+  if (it != entries_.end() && !it->second.verified) {
     it->second.verified = true;
+    dirty_meta_keys_.insert(key);
+    schedule_async_meta_flush_locked();
   }
 }
 
@@ -2221,6 +2513,7 @@ void SparseReadCache::end_prefetch(const std::string &raw_key,
 }
 
 void SparseReadCache::clear() {
+  clear_spill();
   std::vector<std::string> tombstones;
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -2260,6 +2553,230 @@ bool SparseReadCache::is_footer_pinned(const std::string &raw_key) {
   std::lock_guard<std::mutex> lk(mu_);
   auto it = entries_.find(key);
   return it != entries_.end() && it->second.footer_pinned;
+}
+
+bool SparseReadCache::enable_otmpfile_spill(uint64_t max_spill_bytes) {
+  std::lock_guard<std::mutex> lk(spill_mu_);
+  if (spill_fd_ >= 0) return true;
+  if (dir_.empty() || block_size_ == 0) return false;
+
+  int fd = -1;
+#ifdef O_TMPFILE
+  fd = ::open(dir_.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+#endif
+  if (fd < 0) {
+    std::string fallback =
+        dir_ + "/.otmp_spill_" + std::to_string(::getpid()) + "_" +
+        std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+    fd = ::open(fallback.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+      ::unlink(fallback.c_str());
+    }
+  }
+  if (fd < 0) return false;
+
+  uint64_t budget = max_spill_bytes;
+  if (budget == 0) {
+    uint64_t base = (max_bytes_ > 0) ? (max_bytes_ / 4) : (64ULL * 1024 * 1024);
+    budget = std::min<uint64_t>(base, 256ULL * 1024 * 1024);
+  }
+  uint32_t slots = static_cast<uint32_t>(
+      std::clamp<uint64_t>(budget / block_size_, 16, 4096));
+  spill_fd_ = fd;
+  spill_slots_ = slots;
+  spill_cursor_ = 0;
+  spill_ring_.assign(slots, SpillSlot{});
+  spill_map_.clear();
+  LOG_INFO("read cache O_TMPFILE anonymous prefetch spill enabled (dir=`, slots=`, block_size=`)",
+           dir_, spill_slots_, block_size_);
+  return true;
+}
+
+bool SparseReadCache::write_prefetch_spill_block(const std::string &raw_key,
+                                                 uint64_t file_size,
+                                                 uint64_t block_idx,
+                                                 const void *data, size_t len) {
+  if (spill_fd_ < 0 || !data || len == 0 || len > block_size_) return false;
+  const std::string key = scope_key(raw_key);
+  const std::string tag = key + "#" + std::to_string(block_idx);
+
+  uint32_t slot_idx = 0;
+  uint64_t my_gen = 0;
+  int fd = -1;
+  {
+    std::lock_guard<std::mutex> lk(spill_mu_);
+    if (spill_fd_ < 0 || spill_slots_ == 0) return false;
+    fd = spill_fd_;
+    auto existing = spill_map_.find(tag);
+    if (existing != spill_map_.end()) {
+      slot_idx = existing->second.slot;
+    } else {
+      slot_idx = static_cast<uint32_t>(spill_cursor_++ % spill_slots_);
+      auto &old_slot = spill_ring_[slot_idx];
+      if (!old_slot.tag.empty()) {
+        auto mit = spill_map_.find(old_slot.tag);
+        if (mit != spill_map_.end() && mit->second.slot == slot_idx) {
+          spill_map_.erase(mit);
+        }
+      }
+    }
+    auto &slot = spill_ring_[slot_idx];
+    slot.gen++;
+    my_gen = slot.gen;
+    slot.tag.clear();
+    slot.key.clear();
+    slot.file_size = 0;
+    slot.valid_len = 0;
+  }
+
+  const off_t file_off =
+      static_cast<off_t>(static_cast<uint64_t>(slot_idx) * block_size_);
+  size_t done = 0;
+  const uint8_t *src = static_cast<const uint8_t *>(data);
+  while (done < len) {
+    ssize_t n =
+        ::pwrite(fd, src + done, len - done, file_off + static_cast<off_t>(done));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    done += static_cast<size_t>(n);
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(spill_mu_);
+    if (spill_fd_ != fd || slot_idx >= spill_ring_.size()) return false;
+    auto &slot = spill_ring_[slot_idx];
+    if (slot.gen != my_gen) return false;
+    slot.tag = tag;
+    slot.key = key;
+    slot.file_size = file_size;
+    slot.valid_len = static_cast<uint32_t>(len);
+    spill_map_[tag] =
+        SpillLoc{slot_idx, my_gen, file_size, static_cast<uint32_t>(len)};
+  }
+  otmpfile_spill_writes_.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+ssize_t SparseReadCache::read_from_spill_to_iov(const std::string &scoped_key,
+                                                uint64_t file_size,
+                                                uint64_t offset,
+                                                const struct iovec *iov,
+                                                int iovcnt) {
+  if (spill_fd_ < 0 || block_size_ == 0) return -ENOENT;
+  uint64_t total_len = 0;
+  for (int i = 0; i < iovcnt; ++i) total_len += iov[i].iov_len;
+  if (total_len == 0) return 0;
+  if (offset >= file_size || total_len > file_size - offset) return -ENOENT;
+
+  const uint64_t fb = offset / block_size_;
+  const uint64_t lb = (offset + total_len - 1) / block_size_;
+  struct PlannedRead {
+    uint32_t slot;
+    uint64_t gen;
+    uint64_t in_blk_off;
+    uint64_t take;
+  };
+  std::vector<PlannedRead> plan;
+  plan.reserve(static_cast<size_t>(lb - fb + 1));
+  int fd = -1;
+  {
+    std::lock_guard<std::mutex> lk(spill_mu_);
+    if (spill_fd_ < 0 || spill_map_.empty()) return -ENOENT;
+    fd = spill_fd_;
+    uint64_t pos = offset;
+    uint64_t rem = total_len;
+    for (uint64_t b = fb; b <= lb; ++b) {
+      std::string tag = scoped_key + "#" + std::to_string(b);
+      auto it = spill_map_.find(tag);
+      if (it == spill_map_.end() || it->second.file_size != file_size) {
+        return -ENOENT;
+      }
+      uint64_t b_start = b * block_size_;
+      uint64_t in_off = pos - b_start;
+      uint64_t b_end = std::min<uint64_t>(file_size, b_start + block_size_);
+      uint64_t need = std::min<uint64_t>(rem, b_end - pos);
+      if (in_off + need > it->second.valid_len) return -ENOENT;
+      plan.push_back({it->second.slot, it->second.gen, in_off, need});
+      pos += need;
+      rem -= need;
+    }
+  }
+
+  std::vector<uint8_t> tmp_buf;
+  int iov_idx = 0;
+  size_t iov_off = 0;
+  for (const auto &pr : plan) {
+    tmp_buf.resize(static_cast<size_t>(pr.take));
+    const off_t foff = static_cast<off_t>(
+        static_cast<uint64_t>(pr.slot) * block_size_ + pr.in_blk_off);
+    size_t got = 0;
+    while (got < pr.take) {
+      ssize_t n =
+          ::pread(fd, tmp_buf.data() + got, pr.take - got,
+                  foff + static_cast<off_t>(got));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) return -ENOENT;
+      got += static_cast<size_t>(n);
+    }
+    size_t off = 0;
+    while (off < pr.take && iov_idx < iovcnt) {
+      size_t avail = iov[iov_idx].iov_len - iov_off;
+      size_t cp = std::min<size_t>(avail, pr.take - off);
+      if (cp > 0) {
+        std::memcpy(static_cast<char *>(iov[iov_idx].iov_base) + iov_off,
+                    tmp_buf.data() + off, cp);
+        iov_off += cp;
+        off += cp;
+      }
+      if (iov_off == iov[iov_idx].iov_len) {
+        iov_idx++;
+        iov_off = 0;
+      }
+    }
+  }
+
+  // Re-verify slot generations to rule out concurrent ring wraparound.
+  {
+    std::lock_guard<std::mutex> lk(spill_mu_);
+    for (const auto &pr : plan) {
+      if (pr.slot >= spill_ring_.size() || spill_ring_[pr.slot].gen != pr.gen) {
+        return -ENOENT;
+      }
+    }
+  }
+  otmpfile_spill_hits_.fetch_add(1, std::memory_order_relaxed);
+  return static_cast<ssize_t>(total_len);
+}
+
+void SparseReadCache::invalidate_spill_key(const std::string &scoped_key) {
+  std::lock_guard<std::mutex> lk(spill_mu_);
+  if (spill_map_.empty()) return;
+  for (auto &slot : spill_ring_) {
+    if (slot.key == scoped_key) {
+      spill_map_.erase(slot.tag);
+      slot.gen++;
+      slot.tag.clear();
+      slot.key.clear();
+      slot.valid_len = 0;
+    }
+  }
+}
+
+void SparseReadCache::clear_spill() {
+  std::lock_guard<std::mutex> lk(spill_mu_);
+  for (auto &slot : spill_ring_) {
+    slot.gen++;
+    slot.tag.clear();
+    slot.key.clear();
+    slot.valid_len = 0;
+  }
+  spill_map_.clear();
+}
+
+size_t SparseReadCache::otmpfile_spill_cached_blocks() {
+  std::lock_guard<std::mutex> lk(spill_mu_);
+  return spill_map_.size();
 }
 
 uint64_t SparseReadCache::total_present_bytes() {

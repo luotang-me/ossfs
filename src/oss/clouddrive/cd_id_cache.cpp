@@ -108,11 +108,97 @@ void IdPathCache::erase_entry_locked(std::map<std::string, Entry>::iterator it) 
 }
 
 void IdPathCache::drop_complete_dir_for_parent_locked(const std::string &path) {
-  if (path == "/" || complete_dirs_.empty()) return;
+  if (path == "/") return;
   std::string_view parent_sv, name_sv;
   split_path(path, &parent_sv, &name_sv);
-  auto cit = complete_dirs_.find(parent_sv);
-  if (cit != complete_dirs_.end()) complete_dirs_.erase(cit);
+  if (!complete_dirs_.empty()) {
+    auto cit = complete_dirs_.find(parent_sv);
+    if (cit != complete_dirs_.end()) complete_dirs_.erase(cit);
+  }
+  erase_new_dir_set_locked(parent_sv);
+}
+
+void IdPathCache::erase_new_dir_set_locked(std::string_view dir_path) {
+  if (new_dir_sets_.empty()) return;
+  auto it = new_dir_sets_.find(std::string(dir_path));
+  if (it == new_dir_sets_.end()) return;
+  if (new_dir_total_names_ >= it->second.names.size()) {
+    new_dir_total_names_ -= it->second.names.size();
+  } else {
+    new_dir_total_names_ = 0;
+  }
+  new_dir_fifo_.erase(it->second.fifo_it);
+  new_dir_sets_.erase(it);
+}
+
+void IdPathCache::erase_new_dir_sets_subtree_locked(const std::string &path) {
+  if (new_dir_sets_.empty()) return;
+  if (path == "/") {
+    new_dir_sets_.clear();
+    new_dir_fifo_.clear();
+    new_dir_total_names_ = 0;
+    return;
+  }
+  for (auto it = new_dir_sets_.begin(); it != new_dir_sets_.end();) {
+    if (is_in_subtree(it->first, path)) {
+      if (new_dir_total_names_ >= it->second.names.size()) {
+        new_dir_total_names_ -= it->second.names.size();
+      } else {
+        new_dir_total_names_ = 0;
+      }
+      new_dir_fifo_.erase(it->second.fifo_it);
+      it = new_dir_sets_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void IdPathCache::trim_new_dir_sets_locked(uint64_t now) {
+  while (!new_dir_fifo_.empty()) {
+    auto it = new_dir_sets_.find(new_dir_fifo_.front());
+    if (it == new_dir_sets_.end()) {
+      new_dir_fifo_.pop_front();
+      continue;
+    }
+    if (it->second.expire_at_us <= now ||
+        new_dir_sets_.size() > kMaxNewCompleteDirs ||
+        new_dir_total_names_ > kMaxNewCompleteNamesTotal) {
+      if (new_dir_total_names_ >= it->second.names.size()) {
+        new_dir_total_names_ -= it->second.names.size();
+      } else {
+        new_dir_total_names_ = 0;
+      }
+      new_dir_sets_.erase(it);
+      new_dir_fifo_.pop_front();
+    } else {
+      break;
+    }
+  }
+}
+
+void IdPathCache::record_new_dir_child_locked(const std::string &child_path,
+                                              uint64_t now) {
+  if (child_path == "/" || new_dir_sets_.empty()) return;
+  std::string_view parent_sv, name_sv;
+  split_path(child_path, &parent_sv, &name_sv);
+  auto it = new_dir_sets_.find(std::string(parent_sv));
+  if (it == new_dir_sets_.end()) return;
+  if (it->second.expire_at_us <= now) {
+    erase_new_dir_set_locked(parent_sv);
+    return;
+  }
+  std::string name(name_sv);
+  if (it->second.names.count(name) != 0) return;
+  if (it->second.names.size() >= kMaxNewCompleteNamesPerDir ||
+      new_dir_total_names_ >= kMaxNewCompleteNamesTotal) {
+    // Drop the whole directory set on cap overflow so we never risk a false
+    // negative lookup for an unrecorded child.
+    erase_new_dir_set_locked(parent_sv);
+    return;
+  }
+  it->second.names.insert(std::move(name));
+  new_dir_total_names_++;
 }
 
 uint64_t IdPathCache::dir_gen_locked(std::string_view dir_path) const {
@@ -203,18 +289,30 @@ IdPathCache::LookupStatus IdPathCache::lookup(const std::string &path,
     std::string_view parent_sv, name_sv;
     split_path(path, &parent_sv, &name_sv);
     std::string prefix = (parent_sv == "/") ? "/" : (std::string(parent_sv) + "/");
-    for (auto cit = map_.lower_bound(prefix); cit != map_.end(); ++cit) {
+    for (auto cit = map_.lower_bound(prefix); cit != map_.end();) {
       if (cit->first.compare(0, prefix.size(), prefix) != 0) break;
-      if (cit->first.size() == prefix.size()) continue;
-      if (cit->first.find('/', prefix.size()) != std::string::npos) continue;
-      if (cit->second.is_negative || cit->second.expire_at_us <= now) continue;
-      std::string_view cname(cit->first.data() + prefix.size(),
-                             cit->first.size() - prefix.size());
-      if (ascii_equals_ignore_case(cname, name_sv)) {
-        if (out) *out = cit->second.item;
-        DECLARE_METRIC_VALUE(cd_id_cache_hit, Metric::kInternalMetrics, 0, 0, 1);
-        return LookupStatus::kHit;
+      if (cit->first.size() == prefix.size()) {
+        ++cit;
+        continue;
       }
+      size_t slash = cit->first.find('/', prefix.size());
+      if (slash != std::string::npos) {
+        std::string next_key = cit->first.substr(0, slash);
+        next_key.push_back('0');
+        cit = map_.lower_bound(next_key);
+        continue;
+      }
+      if (!cit->second.is_negative && cit->second.expire_at_us > now) {
+        std::string_view cname(cit->first.data() + prefix.size(),
+                               cit->first.size() - prefix.size());
+        if (ascii_equals_ignore_case(cname, name_sv)) {
+          if (out) *out = cit->second.item;
+          DECLARE_METRIC_VALUE(cd_id_cache_hit, Metric::kInternalMetrics, 0, 0,
+                               1);
+          return LookupStatus::kHit;
+        }
+      }
+      ++cit;
     }
   }
   if (path != "/" && !complete_dirs_.empty()) {
@@ -225,6 +323,30 @@ IdPathCache::LookupStatus IdPathCache::lookup(const std::string &path,
       DECLARE_METRIC_VALUE(cd_id_cache_neg_hit, Metric::kInternalMetrics, 0, 0,
                            1);
       return LookupStatus::kNegative;
+    }
+  }
+  if (path != "/" && !new_dir_sets_.empty()) {
+    std::string_view parent_sv, name_sv;
+    split_path(path, &parent_sv, &name_sv);
+    auto nit = new_dir_sets_.find(std::string(parent_sv));
+    if (nit != new_dir_sets_.end() && nit->second.expire_at_us > now) {
+      bool present = false;
+      if (case_insensitive_) {
+        for (const auto &n : nit->second.names) {
+          if (ascii_equals_ignore_case(n, name_sv)) {
+            present = true;
+            break;
+          }
+        }
+      } else {
+        present = (nit->second.names.count(std::string(name_sv)) != 0);
+      }
+      if (!present) {
+        new_dir_neg_hits_.fetch_add(1, std::memory_order_relaxed);
+        DECLARE_METRIC_VALUE(cd_id_cache_neg_hit, Metric::kInternalMetrics, 0,
+                             0, 1);
+        return LookupStatus::kNegative;
+      }
     }
   }
   DECLARE_METRIC_VALUE(cd_id_cache_miss, Metric::kInternalMetrics, 0, 0, 1);
@@ -264,13 +386,23 @@ bool IdPathCache::list_cached_dir_any(const std::string &dir_path,
                     dir_it->second.item.is_dir) ||
                    complete_dirs_.count(dir_path) != 0;
   std::string prefix = (dir_path == "/") ? "/" : (dir_path + "/");
-  for (auto it = map_.lower_bound(prefix); it != map_.end(); ++it) {
+  for (auto it = map_.lower_bound(prefix); it != map_.end();) {
     if (it->first.compare(0, prefix.size(), prefix) != 0) break;
-    if (it->first.size() == prefix.size()) continue;
-    if (it->first.find('/', prefix.size()) != std::string::npos) continue;
+    if (it->first.size() == prefix.size()) {
+      ++it;
+      continue;
+    }
+    size_t slash = it->first.find('/', prefix.size());
+    if (slash != std::string::npos) {
+      std::string next_key = it->first.substr(0, slash);
+      next_key.push_back('0');
+      it = map_.lower_bound(next_key);
+      continue;
+    }
     if (!it->second.is_negative) {
       out->push_back(it->second.item);
     }
+    ++it;
   }
   return known_dir || !out->empty();
 }
@@ -282,27 +414,60 @@ bool IdPathCache::lookup_case_insensitive(const std::string &parent_path,
   uint64_t now = now_us();
   std::shared_lock<std::shared_mutex> l(mu_);
   std::string prefix = (parent_path == "/") ? "/" : (parent_path + "/");
-  for (auto it = map_.lower_bound(prefix); it != map_.end(); ++it) {
+  for (auto it = map_.lower_bound(prefix); it != map_.end();) {
     if (it->first.compare(0, prefix.size(), prefix) != 0) break;
-    if (it->first.size() == prefix.size()) continue;
-    if (it->first.find('/', prefix.size()) != std::string::npos) continue;
-    if (it->second.is_negative || it->second.expire_at_us <= now) continue;
-    std::string_view child_name(it->first.data() + prefix.size(),
-                                it->first.size() - prefix.size());
-    if (ascii_equals_ignore_case(child_name, name)) {
-      if (matched_path_out) *matched_path_out = it->first;
-      if (out) *out = it->second.item;
-      return true;
+    if (it->first.size() == prefix.size()) {
+      ++it;
+      continue;
     }
+    size_t slash = it->first.find('/', prefix.size());
+    if (slash != std::string::npos) {
+      std::string next_key = it->first.substr(0, slash);
+      next_key.push_back('0');
+      it = map_.lower_bound(next_key);
+      continue;
+    }
+    if (!it->second.is_negative && it->second.expire_at_us > now) {
+      std::string_view child_name(it->first.data() + prefix.size(),
+                                  it->first.size() - prefix.size());
+      if (ascii_equals_ignore_case(child_name, name)) {
+        if (matched_path_out) *matched_path_out = it->first;
+        if (out) *out = it->second.item;
+        return true;
+      }
+    }
+    ++it;
   }
   return false;
 }
 
 void IdPathCache::ensure_capacity_locked(const std::string &path,
-                                         uint64_t now) {
+                                         uint64_t now, bool is_readdir) {
+  const uint32_t reserve_pct = std::min<uint32_t>(readdir_reserve_percent_, 50);
+  size_t soft_max_entries = max_entries_;
+  uint64_t soft_max_bytes = max_bytes_;
+  if (reserve_pct > 0 && max_entries_ >= 64) {
+    size_t reserve_e = (max_entries_ * reserve_pct) / 100;
+    if (reserve_e == 0) reserve_e = 1;
+    if (reserve_e < max_entries_) soft_max_entries = max_entries_ - reserve_e;
+  }
+  if (reserve_pct > 0 && max_bytes_ > 0) {
+    uint64_t reserve_b = (max_bytes_ * reserve_pct) / 100;
+    if (reserve_b < max_bytes_) soft_max_bytes = max_bytes_ - reserve_b;
+  }
+  const size_t eff_max_entries = is_readdir ? max_entries_ : soft_max_entries;
+  const uint64_t eff_max_bytes = is_readdir ? max_bytes_ : soft_max_bytes;
+
+  if (is_readdir &&
+      ((map_.size() >= soft_max_entries && map_.find(path) == map_.end()) ||
+       (soft_max_bytes > 0 && estimated_bytes_ >= soft_max_bytes))) {
+    readdir_reserve_admissions_.fetch_add(1, std::memory_order_relaxed);
+  }
+
   const bool over_entries =
-      (map_.size() >= max_entries_ && map_.find(path) == map_.end());
-  const bool over_bytes = (max_bytes_ > 0 && estimated_bytes_ >= max_bytes_);
+      (map_.size() >= eff_max_entries && map_.find(path) == map_.end());
+  const bool over_bytes =
+      (eff_max_bytes > 0 && estimated_bytes_ >= eff_max_bytes);
   if (over_entries || over_bytes) {
     for (auto it = map_.begin(); it != map_.end();) {
       if (it->first != "/" && it->second.expire_at_us <= now) {
@@ -314,44 +479,49 @@ void IdPathCache::ensure_capacity_locked(const std::string &path,
         ++it;
       }
     }
-    const bool still_over_entries = (map_.size() >= max_entries_);
-    const uint64_t target_bytes = (max_bytes_ * 8ULL) / 10ULL;
+    const bool still_over_entries = (map_.size() >= eff_max_entries);
+    const uint64_t target_bytes = (eff_max_bytes * 8ULL) / 10ULL;
     const bool still_over_bytes =
-        (max_bytes_ > 0 && estimated_bytes_ >= max_bytes_);
+        (eff_max_bytes > 0 && estimated_bytes_ >= eff_max_bytes);
     if (still_over_entries || still_over_bytes) {
       struct Candidate {
         bool is_positive;
         uint64_t expire_at_us;
-        std::string key;
+        std::map<std::string, Entry>::iterator it;
       };
       std::vector<Candidate> victims;
       victims.reserve(map_.size());
-      for (const auto &kv : map_) {
-        if (kv.first == "/") continue;
-        victims.push_back({!kv.second.is_negative, kv.second.expire_at_us,
-                           kv.first});
+      for (auto it = map_.begin(); it != map_.end(); ++it) {
+        if (it->first == "/") continue;
+        victims.push_back({!it->second.is_negative, it->second.expire_at_us,
+                           it});
       }
       if (!victims.empty()) {
-        std::sort(victims.begin(), victims.end(),
-                  [](const Candidate &a, const Candidate &b) {
-                    if (a.is_positive != b.is_positive) {
-                      return !a.is_positive;
-                    }
-                    return a.expire_at_us < b.expire_at_us;
-                  });
+        auto cmp = [](const Candidate &a, const Candidate &b) {
+          if (a.is_positive != b.is_positive) {
+            return !a.is_positive;
+          }
+          return a.expire_at_us < b.expire_at_us;
+        };
         size_t min_drop =
             still_over_entries ? std::max<size_t>(1, victims.size() / 5) : 0;
+        if (!still_over_bytes && min_drop < victims.size()) {
+          // O(N) partial selection avoids O(N log N) full sort & string copies!
+          std::nth_element(victims.begin(), victims.begin() + min_drop,
+                           victims.end(), cmp);
+        } else {
+          std::sort(victims.begin(), victims.end(), cmp);
+        }
         for (size_t i = 0; i < victims.size(); i++) {
           if (i >= min_drop &&
-              (max_bytes_ == 0 || estimated_bytes_ <= target_bytes)) {
+              (eff_max_bytes == 0 || estimated_bytes_ <= target_bytes)) {
             break;
           }
-          auto it = map_.find(victims[i].key);
-          if (it != map_.end()) {
-            drop_complete_dir_for_parent_locked(it->first);
-            complete_dirs_.erase(it->first);
-            erase_entry_locked(it);
-          }
+          auto it = victims[i].it;
+          drop_complete_dir_for_parent_locked(it->first);
+          complete_dirs_.erase(it->first);
+          erase_new_dir_set_locked(it->first);
+          erase_entry_locked(it);
         }
       }
     }
@@ -359,7 +529,7 @@ void IdPathCache::ensure_capacity_locked(const std::string &path,
 }
 
 void IdPathCache::put_locked(const std::string &path, const DriveItem &item,
-                             uint64_t now) {
+                             uint64_t now, bool is_readdir) {
   uint64_t ttl = item.is_dir ? dir_ttl_us_ : file_ttl_us_;
   if (ttl == 0) {
     auto it = map_.find(path);
@@ -369,7 +539,7 @@ void IdPathCache::put_locked(const std::string &path, const DriveItem &item,
     }
     return;
   }
-  ensure_capacity_locked(path, now);
+  ensure_capacity_locked(path, now, is_readdir);
   Entry next_ent{item, now + ttl, false};
   uint64_t new_eb = estimate_entry_bytes(path, next_ent);
   auto it = map_.find(path);
@@ -388,6 +558,9 @@ void IdPathCache::put_locked(const std::string &path, const DriveItem &item,
   }
   if (!item.shortcut_target_id.empty()) {
     shortcut_target_to_paths_[item.shortcut_target_id].insert(path);
+  }
+  if (!is_readdir) {
+    record_new_dir_child_locked(path, now);
   }
   mutation_version_.fetch_add(1, std::memory_order_relaxed);
 }
@@ -415,6 +588,24 @@ bool IdPathCache::put_if_gen(const std::string &path, const DriveItem &item,
   }
   put_locked(path, item, now);
   return true;
+}
+
+size_t IdPathCache::put_batch_if_gen(
+    const std::string &parent_dir,
+    const std::vector<std::pair<std::string, DriveItem>> &entries,
+    uint64_t expected_parent_gen, bool is_readdir) {
+  if (entries.empty()) return 0;
+  uint64_t now = now_us();
+  std::unique_lock<std::shared_mutex> l(mu_);
+  if (dir_gen_locked(parent_dir) != expected_parent_gen) {
+    return 0;
+  }
+  size_t inserted = 0;
+  for (const auto &kv : entries) {
+    put_locked(kv.first, kv.second, now, is_readdir);
+    inserted++;
+  }
+  return inserted;
 }
 
 bool IdPathCache::put_negative(const std::string &path,
@@ -453,6 +644,7 @@ void IdPathCache::erase(const std::string &path) {
   std::unique_lock<std::shared_mutex> l(mu_);
   drop_complete_dir_for_parent_locked(path);
   complete_dirs_.erase(path);
+  erase_new_dir_set_locked(path);
   bump_parent_dir_gen_locked(path);
   bump_dir_gen_locked(path);
   auto it = map_.find(path);
@@ -465,15 +657,18 @@ void IdPathCache::erase(const std::string &path) {
 void IdPathCache::erase_complete_dirs_subtree_locked(const std::string &path) {
   if (path == "/") {
     complete_dirs_.clear();
+    erase_new_dir_sets_subtree_locked("/");
     return;
   }
   for (auto it = complete_dirs_.begin(); it != complete_dirs_.end();) {
     it = is_in_subtree(it->first, path) ? complete_dirs_.erase(it)
                                         : std::next(it);
   }
+  erase_new_dir_sets_subtree_locked(path);
 }
 
 void IdPathCache::erase_subtree_locked(const std::string &path) {
+  drop_complete_dir_for_parent_locked(path);
   erase_complete_dirs_subtree_locked(path);
   bump_subtree_dir_gen_locked(path);
   if (path == "/") {
@@ -530,6 +725,7 @@ void IdPathCache::move_subtree_locked(const std::string &from,
     }
   }
 
+  drop_complete_dir_for_parent_locked(from);
   erase_complete_dirs_subtree_locked(from);
   bump_subtree_dir_gen_locked(from);
   erase_subtree_locked(to);
@@ -617,10 +813,11 @@ bool IdPathCache::sync_dir_children(const std::string &dir_path,
     }
   }
 
+  erase_new_dir_set_locked(dir_path);
   for (const DriveItem *item_ptr : accepted) {
     const DriveItem &item = *item_ptr;
     std::string child_path = join_path(dir_path, item.name);
-    put_locked(child_path, item, now);
+    put_locked(child_path, item, now, /*is_readdir=*/true);
     if (item.is_dir && item.is_empty_dir && file_ttl_us_ > 0) {
       complete_dirs_[child_path] = now + file_ttl_us_;
     }
@@ -685,6 +882,71 @@ void IdPathCache::mark_dir_complete(const std::string &dir_path) {
   mutation_version_.fetch_add(1, std::memory_order_relaxed);
 }
 
+void IdPathCache::set_new_dir_complete_ttl_sec(uint64_t ttl_sec) {
+  std::unique_lock<std::shared_mutex> l(mu_);
+  new_dir_complete_ttl_us_ = ttl_sec * 1000000ULL;
+  if (new_dir_complete_ttl_us_ == 0) {
+    new_dir_sets_.clear();
+    new_dir_fifo_.clear();
+    new_dir_total_names_ = 0;
+  }
+}
+
+void IdPathCache::mark_new_dir_complete(const std::string &dir_path) {
+  if (dir_path.empty() || dir_path == "/") return;
+  const uint64_t now = now_us();
+  std::unique_lock<std::shared_mutex> l(mu_);
+  if (new_dir_complete_ttl_us_ == 0) return;
+  erase_new_dir_set_locked(dir_path);
+  trim_new_dir_sets_locked(now);
+  while (new_dir_sets_.size() >= kMaxNewCompleteDirs &&
+         !new_dir_fifo_.empty()) {
+    erase_new_dir_set_locked(new_dir_fifo_.front());
+  }
+  new_dir_fifo_.push_back(dir_path);
+  auto fifo_it = std::prev(new_dir_fifo_.end());
+  NewDirSet ns;
+  ns.expire_at_us = now + new_dir_complete_ttl_us_;
+  ns.generation = dir_gen_locked(dir_path);
+  ns.fifo_it = fifo_it;
+  new_dir_sets_.emplace(dir_path, std::move(ns));
+}
+
+size_t IdPathCache::new_dir_complete_count() {
+  std::shared_lock<std::shared_mutex> l(mu_);
+  return new_dir_sets_.size();
+}
+
+IdPathCache::PeekStatus IdPathCache::try_peek_readonly(
+    const std::string &path, DriveItem *out, bool *in_new_dir_set_out) {
+  if (in_new_dir_set_out) *in_new_dir_set_out = false;
+  std::shared_lock<std::shared_mutex> l(mu_, std::try_to_lock);
+  if (!l.owns_lock()) return PeekStatus::kLockBusy;
+  const uint64_t now = now_us();
+  if (path != "/" && !new_dir_sets_.empty() && in_new_dir_set_out) {
+    std::string_view parent_sv, name_sv;
+    split_path(path, &parent_sv, &name_sv);
+    auto nit = new_dir_sets_.find(std::string(parent_sv));
+    if (nit != new_dir_sets_.end() && nit->second.expire_at_us > now) {
+      *in_new_dir_set_out = true;
+    }
+  }
+  auto it = map_.find(path);
+  if (it == map_.end()) return PeekStatus::kAbsent;
+  if (it->second.expire_at_us <= now) {
+    if (out && !it->second.is_negative) *out = it->second.item;
+    return PeekStatus::kExpired;
+  }
+  if (it->second.is_negative) return PeekStatus::kNegative;
+  if (out) *out = it->second.item;
+  return PeekStatus::kPresent;
+}
+
+void IdPathCache::set_readdir_reserve_percent(uint32_t pct) {
+  std::unique_lock<std::shared_mutex> l(mu_);
+  readdir_reserve_percent_ = std::min<uint32_t>(pct, 50);
+}
+
 bool IdPathCache::list_complete_dir(const std::string &dir_path,
                                     std::vector<DriveItem> *out) {
   if (file_ttl_us_ == 0) return false;
@@ -697,15 +959,25 @@ bool IdPathCache::list_complete_dir(const std::string &dir_path,
   std::vector<DriveItem> result;
   for (auto it = map_.lower_bound(prefix);
        it != map_.end() &&
-       it->first.compare(0, prefix.size(), prefix) == 0;
-       ++it) {
-    if (it->first.size() == prefix.size()) continue;
-    if (it->first.find('/', prefix.size()) != std::string::npos) continue;
-    if (it->second.is_negative) continue;
-    if (it->second.expire_at_us <= now) {
-      return false;
+       it->first.compare(0, prefix.size(), prefix) == 0;) {
+    if (it->first.size() == prefix.size()) {
+      ++it;
+      continue;
     }
-    result.push_back(it->second.item);
+    size_t slash = it->first.find('/', prefix.size());
+    if (slash != std::string::npos) {
+      std::string next_key = it->first.substr(0, slash);
+      next_key.push_back('0');
+      it = map_.lower_bound(next_key);
+      continue;
+    }
+    if (!it->second.is_negative) {
+      if (it->second.expire_at_us <= now) {
+        return false;
+      }
+      result.push_back(it->second.item);
+    }
+    ++it;
   }
   *out = std::move(result);
   return true;
@@ -730,18 +1002,28 @@ bool IdPathCache::list_complete_dir_stale(const std::string &dir_path,
   std::vector<DriveItem> result;
   for (auto it = map_.lower_bound(prefix);
        it != map_.end() &&
-       it->first.compare(0, prefix.size(), prefix) == 0;
-       ++it) {
-    if (it->first.size() == prefix.size()) continue;
-    if (it->first.find('/', prefix.size()) != std::string::npos) continue;
-    if (it->second.is_negative) continue;
-    if (it->second.expire_at_us <= now) {
-      if ((now - it->second.expire_at_us) > stale_grace_us) {
-        return false;
-      }
-      stale = true;
+       it->first.compare(0, prefix.size(), prefix) == 0;) {
+    if (it->first.size() == prefix.size()) {
+      ++it;
+      continue;
     }
-    result.push_back(it->second.item);
+    size_t slash = it->first.find('/', prefix.size());
+    if (slash != std::string::npos) {
+      std::string next_key = it->first.substr(0, slash);
+      next_key.push_back('0');
+      it = map_.lower_bound(next_key);
+      continue;
+    }
+    if (!it->second.is_negative) {
+      if (it->second.expire_at_us <= now) {
+        if ((now - it->second.expire_at_us) > stale_grace_us) {
+          return false;
+        }
+        stale = true;
+      }
+      result.push_back(it->second.item);
+    }
+    ++it;
   }
   if (is_stale_out) *is_stale_out = stale;
   *out = std::move(result);
@@ -798,13 +1080,23 @@ void IdPathCache::list_stale_dir_children(
   for (auto it = map_.lower_bound(prefix);
        it != map_.end() &&
        it->first.compare(0, prefix.size(), prefix) == 0 &&
-       out->size() < max_items;
-       ++it) {
-    if (it->first.size() == prefix.size()) continue;
-    if (it->first.find('/', prefix.size()) != std::string::npos) continue;
-    if (it->second.is_negative || it->second.expire_at_us > now) continue;
-    if (!is_revalidatable(it->second.item)) continue;
-    out->emplace_back(it->first, it->second.item);
+       out->size() < max_items;) {
+    if (it->first.size() == prefix.size()) {
+      ++it;
+      continue;
+    }
+    size_t slash = it->first.find('/', prefix.size());
+    if (slash != std::string::npos) {
+      std::string next_key = it->first.substr(0, slash);
+      next_key.push_back('0');
+      it = map_.lower_bound(next_key);
+      continue;
+    }
+    if (!it->second.is_negative && it->second.expire_at_us <= now &&
+        is_revalidatable(it->second.item)) {
+      out->emplace_back(it->first, it->second.item);
+    }
+    ++it;
   }
 }
 
@@ -868,6 +1160,7 @@ void IdPathCache::apply_remote_change(
     }
     if (!new_parent_path.empty()) {
       complete_dirs_.erase(new_parent_path);
+      erase_new_dir_set_locked(new_parent_path);
       bump_dir_gen_locked(new_parent_path);
     }
     return;
@@ -896,6 +1189,8 @@ void IdPathCache::apply_remote_change(
       } else {
         complete_dirs_.erase(old_parent_path);
         complete_dirs_.erase(new_parent_path);
+        erase_new_dir_set_locked(old_parent_path);
+        erase_new_dir_set_locked(new_parent_path);
         bump_dir_gen_locked(old_parent_path);
         bump_dir_gen_locked(new_parent_path);
         if (!is_protected(old_path)) {
@@ -921,9 +1216,11 @@ void IdPathCache::apply_remote_change(
     } else {
       // Moved out of cached tree, or Google Drive (disambiguation may change).
       complete_dirs_.erase(old_parent_path);
+      erase_new_dir_set_locked(old_parent_path);
       bump_dir_gen_locked(old_parent_path);
       if (!new_parent_path.empty()) {
         complete_dirs_.erase(new_parent_path);
+        erase_new_dir_set_locked(new_parent_path);
         bump_dir_gen_locked(new_parent_path);
       }
       if (!is_protected(old_path)) {
@@ -938,6 +1235,7 @@ void IdPathCache::apply_remote_change(
   // that folder's complete-dir snapshot and pre-warm (for unique-name drives).
   if (!new_parent_path.empty()) {
     complete_dirs_.erase(new_parent_path);
+    erase_new_dir_set_locked(new_parent_path);
     bump_dir_gen_locked(new_parent_path);
     if (is_valid_posix_name(ch.item.name)) {
       std::string new_path = join_path(new_parent_path, ch.item.name);
@@ -970,6 +1268,9 @@ void IdPathCache::clear_keeping_root() {
   id_to_path_.clear();
   shortcut_target_to_paths_.clear();
   complete_dirs_.clear();
+  new_dir_sets_.clear();
+  new_dir_fifo_.clear();
+  new_dir_total_names_ = 0;
   bump_global_gen_locked();
   if (has_root) {
     estimated_bytes_ += estimate_entry_bytes("/", root_entry);
@@ -1004,6 +1305,9 @@ void IdPathCache::clear() {
   id_to_path_.clear();
   shortcut_target_to_paths_.clear();
   complete_dirs_.clear();
+  new_dir_sets_.clear();
+  new_dir_fifo_.clear();
+  new_dir_total_names_ = 0;
   bump_global_gen_locked();
   mutation_version_.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1016,7 +1320,7 @@ size_t IdPathCache::size() {
 namespace {
 
 constexpr uint8_t kSnapMagic[4] = {'C', 'D', 'M', 'C'};
-constexpr uint32_t kSnapVersion = 5;
+constexpr uint32_t kSnapVersion = 6;
 constexpr size_t kMaxSnapBytes = 256ULL * 1024 * 1024;
 
 uint32_t compute_crc32(const uint8_t *data, size_t len) {
@@ -1153,6 +1457,19 @@ int IdPathCache::save_snapshot(const std::string &file_path, Provider provider,
     append_str(buf, item.resource_key);
     append_str(buf, item.sha1_hash);
     append_str(buf, item.sha256_hash);
+    // v6: OneDrive remoteItem local_shortcut_id guard, Google Drive shortcut
+    // target_resource_key, multi-parent list, CRC32 hash, and btime.
+    append_str(buf, item.local_shortcut_id);
+    append_str(buf, item.target_resource_key);
+    append_str(buf, item.crc32_hash);
+    append_le<int64_t>(buf, static_cast<int64_t>(item.btime.tv_sec));
+    append_le<int64_t>(buf, static_cast<int64_t>(item.btime.tv_nsec));
+    const uint32_t parent_cnt = static_cast<uint32_t>(
+        std::min<size_t>(item.all_parents.size(), 256u));
+    append_le<uint32_t>(buf, parent_cnt);
+    for (uint32_t pi = 0; pi < parent_cnt; ++pi) {
+      append_str(buf, item.all_parents[pi]);
+    }
   }
   append_le<uint32_t>(buf, static_cast<uint32_t>(snap_complete.size()));
   for (const auto &d : snap_complete) {
@@ -1283,6 +1600,7 @@ int IdPathCache::load_snapshot(const std::string &file_path, Provider provider,
   }
   std::vector<std::pair<std::string, DriveItem>> loaded_entries;
   loaded_entries.reserve(entry_count);
+  std::unordered_set<std::string> skipped_remote_parents;
   for (uint32_t i = 0; i < entry_count; i++) {
     std::string path;
     DriveItem item;
@@ -1315,11 +1633,38 @@ int IdPathCache::load_snapshot(const std::string &file_path, Provider provider,
         return -EIO;
       }
     }
+    if (version >= 6) {
+      int64_t bt_sec = 0, bt_nsec = 0;
+      uint32_t parent_cnt = 0;
+      if (!r.read_str(&item.local_shortcut_id) ||
+          !r.read_str(&item.target_resource_key) ||
+          !r.read_str(&item.crc32_hash) || !r.read_le<int64_t>(&bt_sec) ||
+          !r.read_le<int64_t>(&bt_nsec) || !r.read_le<uint32_t>(&parent_cnt) ||
+          parent_cnt > 256u) {
+        return -EIO;
+      }
+      item.btime.tv_sec = static_cast<time_t>(bt_sec);
+      item.btime.tv_nsec = static_cast<long>(bt_nsec);
+      item.all_parents.reserve(parent_cnt);
+      for (uint32_t pi = 0; pi < parent_cnt; ++pi) {
+        std::string pid;
+        if (!r.read_str(&pid)) return -EIO;
+        item.all_parents.push_back(std::move(pid));
+      }
+    }
     item.is_dir = (flags & 1u) != 0;
     item.read_only = (flags & 2u) != 0;
     item.skip_checksum = (flags & 4u) != 0;
     item.mtime.tv_sec = static_cast<time_t>(mt_sec);
     item.mtime.tv_nsec = static_cast<long>(mt_nsec);
+    // Pre-v6 snapshots omitted local_shortcut_id: never restore OneDrive
+    // remoteItem entries without it or rm/mv could target the sharer's source.
+    if (version < 6 && !item.remote_drive_id.empty()) {
+      std::string_view pdir, pname;
+      split_path(path, &pdir, &pname);
+      skipped_remote_parents.emplace(pdir);
+      continue;
+    }
     loaded_entries.emplace_back(std::move(path), std::move(item));
   }
 
@@ -1332,7 +1677,9 @@ int IdPathCache::load_snapshot(const std::string &file_path, Provider provider,
   for (uint32_t i = 0; i < complete_count; i++) {
     std::string dpath;
     if (!r.read_str(&dpath)) return -EIO;
-    loaded_complete.push_back(std::move(dpath));
+    if (skipped_remote_parents.count(dpath) == 0) {
+      loaded_complete.push_back(std::move(dpath));
+    }
   }
 
   uint64_t now = now_us();
@@ -1352,6 +1699,9 @@ int IdPathCache::load_snapshot(const std::string &file_path, Provider provider,
     id_to_path_.clear();
     shortcut_target_to_paths_.clear();
     complete_dirs_.clear();
+    new_dir_sets_.clear();
+    new_dir_fifo_.clear();
+    new_dir_total_names_ = 0;
     bump_global_gen_locked();
     for (auto &[path, item] : loaded_entries) {
       uint64_t ttl = item.is_dir ? eff_dir_ttl : eff_file_ttl;
@@ -1387,14 +1737,19 @@ size_t IdPathCache::trim_for_memory_pressure(double evict_fraction) {
   std::unique_lock<std::shared_mutex> l(mu_);
   size_t evicted = 0;
 
-  // Phase 1: Drop expired complete_dirs_ and expired/negative entries.
+  // Phase 1: Drop expired complete_dirs_, new_dir_sets_, and expired/negative entries.
   for (auto it = complete_dirs_.begin(); it != complete_dirs_.end();) {
     it = (it->second <= now) ? complete_dirs_.erase(it) : std::next(it);
   }
+  trim_new_dir_sets_locked(now);
   for (auto it = map_.begin(); it != map_.end();) {
     if (it->first != "/" &&
         (it->second.is_negative || it->second.expire_at_us <= now)) {
       auto next = std::next(it);
+      if (!it->second.is_negative) {
+        drop_complete_dir_for_parent_locked(it->first);
+        complete_dirs_.erase(it->first);
+      }
       erase_entry_locked(it);
       it = next;
       ++evicted;

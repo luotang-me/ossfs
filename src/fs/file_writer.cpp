@@ -440,6 +440,7 @@ void OssWriter::mark_dirty() {
              inode_->nodeid);
 
     inode_->is_dirty = true;
+    inode_->renew_object_epoch();
     is_dirty_ = true;
 
     fs_->add_dirty_nodeid(inode_->nodeid);
@@ -455,6 +456,9 @@ void OssWriter::mark_clean(bool data_lost) {
 
     is_dirty_ = false;
     inode_->is_dirty = false;
+    if (!data_lost) {
+      inode_->renew_object_epoch();
+    }
 
     RELEASE_ASSERT(inode_->dirty_fh != nullptr);
     inode_->dirty_fh = nullptr;
@@ -710,6 +714,13 @@ ssize_t OssSeqWriter::pwrite(size_t count, off_t offset, const void *buf,
 
 int OssSeqWriter::complete_upload() {
   int r = 0;
+
+  if (inode_->is_unlinked_tmpfile && !inode_->is_stale) {
+    // Open-unlinked pending_create / O_TMPFILE: keep local staging intact
+    // while open so pread/pwrite work with zero remote RPCs; release() sets
+    // is_stale=true before final close to discard staging.
+    return 0;
+  }
 
   if (inode_->is_stale) {
     LOG_ERROR("aborting upload for deleted file: `", upload_path_);
@@ -1880,6 +1891,13 @@ int OssRandomWriter::flush() {
 
   if (!inode_->is_dirty) return 0;
 
+  if (inode_->is_unlinked_tmpfile && !inode_->is_stale) {
+    // Open-unlinked pending_create / O_TMPFILE: keep local staging intact
+    // while open so pread/pwrite work with zero remote RPCs; release() sets
+    // is_stale=true before final close to discard staging.
+    return 0;
+  }
+
   if (inode_->is_stale) {
     if (inode_->is_unlinked_tmpfile) {
       LOG_DEBUG("discarding unlinked O_TMPFILE on release: nodeid `",
@@ -1905,6 +1923,19 @@ int OssRandomWriter::flush() {
       ctx->stream_buf.clear();
       return ctx->stream_error;
     }
+    const uint64_t kMaxInMemStreamFlushBytes =
+        std::max<uint64_t>(ctx->stream_chunk_size, 8ULL * 1024 * 1024);
+    if (ctx->stream_ctx == nullptr && file_size > kMaxInMemStreamFlushBytes) {
+      // Large sparse ftruncate (e.g. truncate -s 2G): materialize into sparse
+      // staging_fd and fall through to disk-backed flush instead of allocating
+      // a multi-GiB zero buffer in RAM.
+      ctx->stream_known_total = std::max(ctx->stream_known_total, file_size);
+      int mr = materialize_stream_buf();
+      if (mr < 0) return mr;
+    }
+  }
+  if (inode_->rw_ctx->stream_eligible) {
+    auto *ctx = inode_->rw_ctx;
     std::string new_etag;
     int r = 0;
     if (ctx->stream_ctx != nullptr) {
@@ -1914,11 +1945,48 @@ int OssRandomWriter::flush() {
       ctx->stream_ctx = nullptr;
       ctx->stream_executor = nullptr;
       ctx->stream_store = nullptr;
-      r = exec->perform([&]() {
-        return store->write_cloud_streaming_chunk(
-            sctx, ctx->stream_buf.data(), ctx->stream_buf.size(),
-            /*is_final=*/true, &new_etag);
-      });
+      // If ftruncate pre-declared a larger file_size than actually written,
+      // stream bounded zero-filled chunks before closing with is_final=true.
+      uint64_t pad_remaining =
+          (file_size > ctx->stream_written) ? (file_size - ctx->stream_written)
+                                            : 0;
+      if (pad_remaining > 0) {
+        const size_t pad_chunk =
+            ctx->stream_chunk_size > 0
+                ? std::min<size_t>(ctx->stream_chunk_size, 4ULL * 1024 * 1024)
+                : (1ULL * 1024 * 1024);
+        if (!ctx->stream_buf.empty()) {
+          r = exec->perform([&]() {
+            return store->write_cloud_streaming_chunk(
+                sctx, ctx->stream_buf.data(), ctx->stream_buf.size(),
+                /*is_final=*/false, nullptr);
+          });
+          ctx->stream_buf.clear();
+        }
+        if (r == 0) {
+          std::string zeros(std::min<uint64_t>(pad_remaining, pad_chunk), '\0');
+          while (pad_remaining > 0 && r == 0) {
+            size_t send_len =
+                static_cast<size_t>(std::min<uint64_t>(pad_remaining, zeros.size()));
+            bool is_last = (send_len == pad_remaining);
+            r = exec->perform([&]() {
+              return store->write_cloud_streaming_chunk(
+                  sctx, zeros.data(), send_len, is_last,
+                  is_last ? &new_etag : nullptr);
+            });
+            pad_remaining -= send_len;
+          }
+        }
+        if (r < 0) {
+          exec->perform([&]() { return store->abort_cloud_streaming_upload(sctx); });
+        }
+      } else {
+        r = exec->perform([&]() {
+          return store->write_cloud_streaming_chunk(
+              sctx, ctx->stream_buf.data(), ctx->stream_buf.size(),
+              /*is_final=*/true, &new_etag);
+        });
+      }
       ctx->stream_buf.clear();
       ctx->stream_buf.shrink_to_fit();
       if (r < 0) {
@@ -1985,8 +2053,11 @@ int OssRandomWriter::flush() {
     }
     return 0;
   }
-  int r = (file_size <= fs_->random_write_base_part_size() ||
-           fs_->is_cloud_drive_mode())
+  const bool can_multipart =
+      !fs_->is_cloud_drive_mode() ||
+      (fs_->get_obj_store_direct() &&
+       fs_->get_obj_store_direct()->supports_multipart_upload_copy());
+  int r = (file_size <= fs_->random_write_base_part_size() || !can_multipart)
               ? flush_no_multipart(file_size)
               : flush_multipart(file_size);
 
@@ -2055,6 +2126,7 @@ bool OssRandomWriter::get_is_dirty() {
 }
 
 void OssRandomWriter::mark_dirty() {
+  inode_->renew_object_epoch();
   if (inode_->is_dirty) return;
   inode_->is_dirty = true;
   fs_->add_dirty_nodeid(inode_->nodeid);
@@ -2066,6 +2138,10 @@ void OssRandomWriter::mark_dirty() {
 }
 
 void OssRandomWriter::mark_clean(bool data_lost) {
+  if (!data_lost) {
+    inode_->pending_create = false;
+    inode_->renew_object_epoch();
+  }
   if (!inode_->is_dirty) return;
   inode_->is_dirty = false;
   drop_post_write_caches(data_lost, inode_->rw_ctx->upload_path);
@@ -2134,6 +2210,7 @@ void OssRandomWriter::close() {
       inode_->rw_ctx->ref_count <= 1) {
     inode_->rw_ctx->write_passthrough_active = false;
     inode_->rw_ctx->write_passthrough_owner = nullptr;
+    fs_->erase_write_passthrough_nodeid(inode_->nodeid);
   }
   --inode_->rw_ctx->ref_count;
   if (inode_->rw_ctx->ref_count == 0) {
@@ -2358,6 +2435,14 @@ int OssRandomWriter::flush_no_multipart(uint64_t file_size) {
         inode_->rw_ctx->upload_path, inode_->rw_ctx->staging_fd, 0, file_size,
         fs_->options_.enable_crc64 ? &crc64 : nullptr, &new_etag,
         expected_etag);
+    if (put_r >= 0 && file_size >= 1024ULL * 1024 &&
+        inode_->rw_ctx->staging_fd >= 0) {
+      // Drop host page cache for uploaded staging blocks to prevent container
+      // cgroup memory bloat on 100GbE sequential writes (TosFuse pattern).
+      (void)::posix_fadvise(inode_->rw_ctx->staging_fd, 0,
+                            static_cast<off_t>(file_size),
+                            POSIX_FADV_DONTNEED);
+    }
     return put_r < 0 ? static_cast<int>(put_r) : 0;
   });
 
@@ -2527,6 +2612,12 @@ void *OssRandomWriter::do_upload_or_copy_part(void *args) {
           static_cast<off_t>(multipart_ctx->part_begin), part_len,
           multipart_ctx->part_number,
           multipart_ctx->part_crcs ? &part_crc : nullptr);
+      if (up >= 0 && part_len >= 1024ULL * 1024 && rw_ctx->staging_fd >= 0) {
+        (void)::posix_fadvise(rw_ctx->staging_fd,
+                              static_cast<off_t>(multipart_ctx->part_begin),
+                              static_cast<off_t>(part_len),
+                              POSIX_FADV_DONTNEED);
+      }
       if (up < 0) {
         LOG_ERROR("parallel upload_part(fd) failed, nodeid `, part `, r `",
                   writer->inode_->nodeid, multipart_ctx->part_number, up);

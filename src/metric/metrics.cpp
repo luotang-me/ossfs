@@ -21,10 +21,9 @@
 #include <photon/thread/timer.h>
 
 #include <algorithm>
-#include <bitset>
+#include <atomic>
 #include <iomanip>
 #include <mutex>
-#include <numeric>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -41,27 +40,36 @@ const size_t kIntervalCountPerSec = 1'000'000 / kIntervalUsec;
 const size_t kMaxHistorySec = 600;
 const size_t kMaxHistorySize = kMaxHistorySec * kIntervalCountPerSec;
 
-std::bitset<MetricsType::kMetricsTypeCount> g_enabled_metrics_mask(1);
+// M11: Lock-free atomic category mask (bit 0 = io always enabled by default).
+std::atomic<uint32_t> g_enabled_metrics_mask{1U};
 
 std::string set_enabled_metrics(std::string_view filter) {
   if (filter.find("all") != std::string::npos) {
-    g_enabled_metrics_mask.set();
+    uint32_t all_bits = (1U << MetricsType::kMetricsTypeCount) - 1U;
+    g_enabled_metrics_mask.store(all_bits, std::memory_order_release);
     return "Enabled all metrics.";
   }
-  g_enabled_metrics_mask = 1;
+  uint32_t mask = 1U;
   std::string ret = "Enabled metrics: io metrics";
   auto parts = estring_view(filter).split(',');
   for (const auto &part : parts) {
     for (int i = 0; i < MetricsType::kMetricsTypeCount; i++) {
       if (kMetricsTypeName[i] == part) {
-        g_enabled_metrics_mask.set(i);
+        mask |= (1U << i);
         ret += ", " + std::string(kMetricsTypeName[i]) + " metrics";
         break;
       }
     }
   }
+  g_enabled_metrics_mask.store(mask, std::memory_order_release);
   return ret;
 }
+
+struct AtomicMetricsVal {
+  std::atomic<uint64_t> latency{0};
+  std::atomic<uint64_t> size{0};
+  std::atomic<uint64_t> cnt{0};
+};
 
 struct MetricsVal {
   uint64_t latency = 0;
@@ -75,32 +83,38 @@ struct MetricsVal {
     return *this;
   }
 
+  MetricsVal &operator+=(const AtomicMetricsVal &rhs) {
+    latency += rhs.latency.load(std::memory_order_relaxed);
+    size += rhs.size.load(std::memory_order_relaxed);
+    cnt += rhs.cnt.load(std::memory_order_relaxed);
+    return *this;
+  }
+
   MetricsVal &operator-=(const MetricsVal &rhs) {
-    latency -= rhs.latency;
-    size -= rhs.size;
-    cnt -= rhs.cnt;
+    latency = (latency >= rhs.latency) ? (latency - rhs.latency) : 0;
+    size = (size >= rhs.size) ? (size - rhs.size) : 0;
+    cnt = (cnt >= rhs.cnt) ? (cnt - rhs.cnt) : 0;
     return *this;
   }
 };
 
 using MetricsValMap = std::unordered_map<std::string_view, MetricsVal>;
-MetricsValMap operator+(const MetricsValMap &lhs, const MetricsValMap &rhs) {
-  MetricsValMap ret = lhs;
-  for (const auto &[k, v] : rhs) {
-    auto iter = ret.find(k);
-    if (iter != ret.end()) {
-      iter->second += v;
-    } else {
-      ret.insert({k, v});
-    }
+
+static void add_metrics_map_in_place(MetricsValMap &dst,
+                                     const MetricsValMap &src) {
+  for (const auto &[k, v] : src) {
+    dst[k] += v;
   }
-  return ret;
-};
+}
 
 // MetricsCollector collects and aggregates metrics from nodes,
 // records metrics history and exposes history if needed.
 class MetricsCollector {
-  std::unordered_map<std::string_view, std::vector<MetricsVal *>> metrics_map_;
+  std::unordered_map<std::string_view, std::vector<AtomicMetricsVal *>>
+      metrics_map_;
+  // Monotonic accumulator of totals from exited threads' MetricsNodes (M11),
+  // preventing counter drops and spurious multi-million QPS spikes.
+  MetricsValMap retired_metrics_;
   std::mutex mtx_;
 
   std::vector<MetricsValMap> metrics_history_;
@@ -108,7 +122,7 @@ class MetricsCollector {
 
   // For metrics aggregation.
   MetricsValMap old_metrics_;
-  bool is_stopping_ = false;
+  std::atomic<bool> is_stopping_{false};
   std::thread *aggregate_th_ = nullptr;
 
   MetricsCollector();
@@ -136,7 +150,7 @@ MetricsCollector::MetricsCollector() {
 }
 
 MetricsCollector::~MetricsCollector() {
-  is_stopping_ = true;
+  is_stopping_.store(true, std::memory_order_release);
   if (aggregate_th_) {
     aggregate_th_->join();
     delete aggregate_th_;
@@ -150,19 +164,19 @@ void MetricsCollector::aggregate() {
 
   auto agg_func = [&]() -> uint64_t {
     std::lock_guard<std::mutex> lock(mtx_);
-    MetricsValMap sum_metrics;
-    // 1. Add metrics from all threads.
+    // 1. Seed with retired thread totals, then add live threads atomically.
+    MetricsValMap sum_metrics = retired_metrics_;
     for (auto &[k, v] : metrics_map_) {
-      MetricsVal val;
+      MetricsVal &val = sum_metrics[k];
       for (auto &p : v) val += *p;
-      sum_metrics[k] = val;
     }
-    // 2. Calculate diff metrics.
+    // 2. Calculate diff metrics (strictly monotonic with retired_metrics_).
     MetricsValMap diff_metrics;
     for (const auto &[k, v] : sum_metrics) {
       MetricsVal val = v;
       auto iter = old_metrics_.find(k);
-      if (iter != old_metrics_.end() && val.cnt >= iter->second.cnt) {
+      if (iter != old_metrics_.end()) {
+        if (val.cnt < iter->second.cnt) continue;
         val -= iter->second;
       }
       if (val.cnt > 0) diff_metrics[k] = val;
@@ -182,7 +196,9 @@ void MetricsCollector::aggregate() {
   };
 
   photon::Timer timer(kIntervalUsec, agg_func, true);
-  while (!is_stopping_) photon::thread_usleep(100000);
+  while (!is_stopping_.load(std::memory_order_acquire)) {
+    photon::thread_usleep(100000);
+  }
 }
 
 std::shared_ptr<MetricsCollector> MetricsCollector::instance() {
@@ -198,13 +214,16 @@ void MetricsCollector::add(MetricsNode *p) {
 
 void MetricsCollector::remove(MetricsNode *p) {
   std::lock_guard<std::mutex> lock(mtx_);
+  if (p->val_ptr_) {
+    retired_metrics_[p->name_] += *p->val_ptr_;
+  }
   auto &vec = metrics_map_[p->name_];
   vec.erase(std::remove(vec.begin(), vec.end(), p->val_ptr_), vec.end());
 }
 
 double MetricsCollector::get_history_and_elapsed_sec(size_t interval_sec,
                                                      MetricsValMap &history) {
-  history = MetricsValMap();
+  history.clear();
   std::lock_guard<std::mutex> lock(mtx_);
 
   size_t interval_cnt = interval_sec * kIntervalCountPerSec;
@@ -212,31 +231,38 @@ double MetricsCollector::get_history_and_elapsed_sec(size_t interval_sec,
   if (interval_cnt > cur_size) interval_cnt = cur_size;
 
   size_t idx = metrics_cur_index_;
-  auto begin = metrics_history_.begin();
-  auto end = metrics_history_.end();
+  // M11: Accumulate in-place instead of std::accumulate + operator+ deep copy.
   if (idx >= interval_cnt) {
-    history = std::accumulate(begin + idx - interval_cnt, begin + idx, history);
+    for (size_t i = idx - interval_cnt; i < idx; ++i) {
+      add_metrics_map_in_place(history, metrics_history_[i]);
+    }
   } else {
     RELEASE_ASSERT(cur_size == kMaxHistorySize);
-    // The metrics history is wrapped around, and we need to concat the history
-    // `[history_size - interval_cnt + idx, history_size)` and `[0, idx)`.
-    history = std::accumulate(end - interval_cnt + idx, end, history);
-    history = std::accumulate(begin, begin + idx, history);
+    for (size_t i = cur_size - interval_cnt + idx; i < cur_size; ++i) {
+      add_metrics_map_in_place(history, metrics_history_[i]);
+    }
+    for (size_t i = 0; i < idx; ++i) {
+      add_metrics_map_in_place(history, metrics_history_[i]);
+    }
   }
   return 1.0 * interval_cnt / kIntervalCountPerSec;
 }
 
 MetricsNode::MetricsNode(std::string_view name, MetricsType type)
     : name_(name), type_(type) {
-  val_ptr_ = new MetricsVal();
+  val_ptr_ = new AtomicMetricsVal();
 
   collector_ = MetricsCollector::instance();
   collector_->add(this);
 }
 
 void MetricsNode::report(uint64_t latency, uint64_t size, uint64_t cnt) {
-  if (g_enabled_metrics_mask.test(type_))
-    (*val_ptr_) += MetricsVal{latency, size, cnt};
+  const uint32_t mask = g_enabled_metrics_mask.load(std::memory_order_relaxed);
+  if ((mask & (1U << static_cast<uint32_t>(type_))) != 0) {
+    val_ptr_->latency.fetch_add(latency, std::memory_order_relaxed);
+    val_ptr_->size.fetch_add(size, std::memory_order_relaxed);
+    val_ptr_->cnt.fetch_add(cnt, std::memory_order_relaxed);
+  }
 }
 
 MetricsNode::~MetricsNode() {

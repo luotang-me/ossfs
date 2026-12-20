@@ -16,11 +16,18 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <limits>
+#include <thread>
+#include <vector>
+
 #include "fs/mem_pool.h"
 #include "fs/shared_data_pool.h"
-#include "test_suite.h"
 
-class FixedMemoryPoolTest : public Ossfs2TestSuite {
+using OssFileSystem::FixedBlockMemoryPool;
+using OssFileSystem::SharedDataBufferPool;
+
+class FixedMemoryPoolTest : public ::testing::Test {
  protected:
   void verify_allocate() {
     const size_t block_size = 1024;

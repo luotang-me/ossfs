@@ -535,6 +535,157 @@ bool extract_baidu_error(const JsonNode &doc, int64_t *code, std::string *msg) {
   return false;
 }
 
+// Zero-copy depth-aware scan for top-level JSON integer fields "errno" and
+// "error_code" so is_auth_error/is_rate_limited/is_retryable avoid parsing
+// 0.5-2 MiB directory listing responses into full DOM trees 4-5 times (H8).
+// Returns true iff a non-zero Baidu error code is found (written to *code_out).
+bool fast_scan_baidu_error_code(std::string_view body, int64_t *code_out) {
+  if (!code_out) return false;
+  *code_out = 0;
+  size_t i = 0;
+  const size_t n = body.size();
+  auto skip_ws = [&]() {
+    while (i < n && (body[i] == ' ' || body[i] == '\t' || body[i] == '\r' ||
+                     body[i] == '\n')) {
+      ++i;
+    }
+  };
+  auto skip_string = [&]() -> bool {
+    if (i >= n || body[i] != '"') return false;
+    ++i;
+    while (i < n) {
+      char c = body[i++];
+      if (c == '\\') {
+        if (i >= n) return false;
+        ++i;
+      } else if (c == '"') {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto parse_int_val = [&](int64_t *val_out) -> bool {
+    skip_ws();
+    if (i >= n) return false;
+    bool quoted = false;
+    if (body[i] == '"') {
+      quoted = true;
+      ++i;
+    }
+    if (i >= n) return false;
+    bool neg = false;
+    if (body[i] == '-') {
+      neg = true;
+      ++i;
+    }
+    if (i >= n || body[i] < '0' || body[i] > '9') return false;
+    uint64_t acc = 0;
+    while (i < n && body[i] >= '0' && body[i] <= '9') {
+      if (acc > (static_cast<uint64_t>(INT64_MAX) / 10ULL)) return false;
+      acc = acc * 10ULL + static_cast<uint64_t>(body[i++] - '0');
+    }
+    if (quoted) {
+      if (i >= n || body[i] != '"') return false;
+      ++i;
+    }
+    *val_out = neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
+    return true;
+  };
+  auto skip_value = [&]() -> bool {
+    skip_ws();
+    if (i >= n) return false;
+    char c = body[i];
+    if (c == '"') return skip_string();
+    if (c == '{' || c == '[') {
+      int depth = 0;
+      while (i < n) {
+        char ch = body[i];
+        if (ch == '"') {
+          if (!skip_string()) return false;
+          continue;
+        }
+        if (ch == '{' || ch == '[') {
+          ++depth;
+        } else if (ch == '}' || ch == ']') {
+          if (--depth == 0) {
+            ++i;
+            return true;
+          }
+        }
+        ++i;
+      }
+      return false;
+    }
+    while (i < n && body[i] != ',' && body[i] != '}' && body[i] != ']' &&
+           body[i] != ' ' && body[i] != '\t' && body[i] != '\r' &&
+           body[i] != '\n') {
+      ++i;
+    }
+    return true;
+  };
+
+  skip_ws();
+  if (i >= n || body[i] != '{') return false;
+  ++i;
+
+  bool saw_zero_errno = false;
+  bool has_error_code_substr =
+      (body.find("\"error_code\"") != std::string_view::npos);
+  int64_t found_error_code = 0;
+
+  while (i < n) {
+    skip_ws();
+    if (i >= n || body[i] == '}') break;
+    if (body[i] == ',') {
+      ++i;
+      continue;
+    }
+    if (body[i] != '"') return false;
+    size_t key_start = i + 1;
+    if (!skip_string()) return false;
+    size_t key_end = i - 1;
+    std::string_view key = body.substr(key_start, key_end - key_start);
+
+    skip_ws();
+    if (i >= n || body[i] != ':') return false;
+    ++i;
+
+    if (key == "errno") {
+      int64_t ec = 0;
+      size_t save = i;
+      if (parse_int_val(&ec)) {
+        if (ec != 0) {
+          *code_out = ec;
+          return true;
+        }
+        saw_zero_errno = true;
+        // Fast exit for normal 200 responses like {"errno":0,"list":[...2MB...]}
+        if (!has_error_code_substr) return false;
+      } else {
+        i = save;
+        if (!skip_value()) return false;
+      }
+    } else if (key == "error_code") {
+      int64_t ec = 0;
+      size_t save = i;
+      if (parse_int_val(&ec)) {
+        if (ec != 0) found_error_code = ec;
+      } else {
+        i = save;
+        if (!skip_value()) return false;
+      }
+    } else {
+      if (!skip_value()) return false;
+    }
+  }
+  (void)saw_zero_errno;
+  if (found_error_code != 0) {
+    *code_out = found_error_code;
+    return true;
+  }
+  return false;
+}
+
 bool is_hls_playlist_url(std::string_view url) {
   std::string lower = to_lower_ascii(url);
   size_t q = lower.find('?');
@@ -1007,7 +1158,8 @@ class BaiduDriveApi : public CloudApiBase {
   }
 
   int call_json(HttpRequest &req, JsonNode *doc,
-                bool *uploadid_expired_out = nullptr);
+                bool *uploadid_expired_out = nullptr,
+                bool allow_filemanager_errno12 = false);
   int try_single_rtt_upload(const std::string &full_path, UploadSource *src,
                             const std::string &content_md5,
                             time_t submitted_mtime,
@@ -1037,34 +1189,53 @@ void BaiduDriveApi::apply_auth(HttpRequest &req,
 
 bool BaiduDriveApi::is_auth_error(const HttpResponse &resp) const {
   if (resp.status == 401) return true;
-  auto doc = parse_json(resp.body);
   int64_t code = 0;
-  std::string msg;
-  if (extract_baidu_error(doc, &code, &msg)) {
+  if (fast_scan_baidu_error_code(resp.body, &code)) {
     return code == -6 || code == 110 || code == 111 || code == 20016 ||
            code == 31045;
   }
   return false;
 }
 
+// M9: Baidu filemanager returns top-level errno=12 with a non-empty info[]
+// array for per-item business failures (e.g. -9 ENOENT, -8 EEXIST). Treat
+// errno=12 as rate-limited ONLY when info[] is absent/empty or contains an
+// actual inner throttle code (31034 / 6 / 20012).
+static bool is_baidu_errno12_rate_limited(std::string_view body) {
+  if (body.find("\"info\"") == std::string_view::npos) {
+    return true;
+  }
+  auto doc = parse_json(body);
+  if (!doc) return true;
+  auto info = doc["info"];
+  if (!info || info.num_children() == 0) {
+    return true;
+  }
+  for (size_t i = 0; i < info.num_children(); ++i) {
+    int64_t item_err = json_int(info[i]["errno"], 0);
+    if (item_err == 31034 || item_err == 6 || item_err == 20012) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool BaiduDriveApi::is_rate_limited(const HttpResponse &resp) const {
   if (resp.status == 429) return true;
-  auto doc = parse_json(resp.body);
   int64_t code = 0;
-  std::string msg;
-  if (extract_baidu_error(doc, &code, &msg)) {
-    return code == 6 || code == 12 || code == 20012 || code == 31034;
+  if (fast_scan_baidu_error_code(resp.body, &code)) {
+    if (code == 12) return is_baidu_errno12_rate_limited(resp.body);
+    return code == 6 || code == 20012 || code == 31034;
   }
   return false;
 }
 
 bool BaiduDriveApi::is_retryable(const HttpResponse &resp) const {
-  if (CloudApiBase::is_retryable(resp) || is_rate_limited(resp)) return true;
-  auto doc = parse_json(resp.body);
+  if (CloudApiBase::is_retryable(resp) || resp.status == 429) return true;
   int64_t code = 0;
-  std::string msg;
-  if (extract_baidu_error(doc, &code, &msg)) {
-    return code == 12 || code == 31296;
+  if (fast_scan_baidu_error_code(resp.body, &code)) {
+    if (code == 12) return is_baidu_errno12_rate_limited(resp.body);
+    return code == 6 || code == 20012 || code == 31034 || code == 31296;
   }
   return false;
 }
@@ -1097,7 +1268,8 @@ int BaiduDriveApi::error_from_response(const HttpRequest &req,
 }
 
 int BaiduDriveApi::call_json(HttpRequest &req, JsonNode *doc,
-                             bool *uploadid_expired_out) {
+                             bool *uploadid_expired_out,
+                             bool allow_filemanager_errno12) {
   if (uploadid_expired_out) *uploadid_expired_out = false;
   attach_cookie_auth(req);
   if (req.method == HttpMethod::kGet && req.sink == nullptr) {
@@ -1123,6 +1295,10 @@ int BaiduDriveApi::call_json(HttpRequest &req, JsonNode *doc,
   int64_t code = 0;
   std::string msg;
   if (extract_baidu_error(*doc, &code, &msg)) {
+    if (allow_filemanager_errno12 && code == 12 && (*doc)["info"] &&
+        (*doc)["info"].num_children() > 0) {
+      return 0;
+    }
     if (uploadid_expired_out && is_baidu_uploadid_expired_error(code, msg)) {
       *uploadid_expired_out = true;
     }
@@ -2979,7 +3155,7 @@ int BaiduDriveApi::run_filemanager(std::string_view opera,
                "&filelist=" + url_encode(filelist);
 
     JsonNode doc;
-    int r = call_json(req, &doc);
+    int r = call_json(req, &doc, nullptr, /*allow_filemanager_errno12=*/true);
     if (r == -ENOENT && ignore_enoent) return 0;
     if (r == -EACCES && !use_web_cookie && !cfg_.cookie_bduss.empty() &&
         attempt < 4) {

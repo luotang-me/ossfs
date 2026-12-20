@@ -251,6 +251,41 @@ struct CloudDriveConfig {
   bool use_online_api = false;
   std::string api_url_address;
 
+  // Native S3 / RustFS / MinIO (AWS Signature V4) backend options:
+  // s3_endpoint accepts a single URL or comma-separated active-active endpoint
+  // URLs for round-robin load distribution & automatic failover
+  // (e.g. "http://rustfs-1:9000,http://rustfs-2:9000,http://rustfs-3:9000,http://rustfs-4:9000").
+  std::string s3_endpoint;
+  std::string s3_bucket;
+  std::string s3_prefix;
+  std::string s3_region;
+  std::string s3_access_key;
+  std::string s3_secret_key;
+  std::string s3_session_token;
+  bool s3_path_style = true;
+  bool s3_unsigned_payload = true;
+  bool s3_auto_create_bucket = false;
+  // P0-1 (TosFuse): Send If-Match on S3 range reads and self-refresh clean
+  // local cache on 412/416 external overwrite (404 -> ENOENT).
+  bool s3_conditional_read = true;
+  // P0-1 (TosFuse): Verify ambiguous CompleteMultipartUpload failures (500/408/
+  // transport error) via a single authoritative HEAD checking size + upload token/ETag.
+  bool s3_verify_ambiguous_complete = true;
+  // P0-2 (TosFuse): Opt-in native atomic rename probe guarded by
+  // RenameCapabilityCache (auto-caches unsupported 405/501 and 403 backoff).
+  bool s3_try_native_rename = false;
+  // P1-1 (TosFuse): Preserve HTTP object metadata (Content-Type, Cache-Control,
+  // StorageClass, user x-amz-meta-*) across truncate/overwrite replacements.
+  bool s3_preserve_http_meta_on_replace = true;
+  // P4-3: Optional JSON credentials file for lock-free Hazard-Pointer hot
+  // reload (`cd-reload-creds` or startup load).
+  std::string s3_credentials_file;
+  // P4-4: Coalescing async metadata writeback for setattr/utimens (opt-in).
+  bool async_meta_writeback = false;
+  // P4-2: Allow serving complete directory listings from IdPathCache within
+  // dir_cache_ttl_sec on S3/RustFS (eliminates repeated ListObjectsV2 RPCs).
+  bool s3_complete_dir_cache = false;
+
   bool tls_verify = true;
   std::string ca_file;
 
@@ -382,6 +417,16 @@ struct CloudDriveConfig {
   // upload when known upfront (0 = no minimum; files smaller than this stay on
   // fast local staging / single-shot put_object).
   uint64_t streaming_upload_min_size = 0;
+  // P0-3 (TosFuse): Defer CreateMultipartUpload until N consecutive full parts
+  // are buffered (0 = legacy immediate, 3 = 3-part deferred mode so <3-part
+  // files commit in 1 single PUT with zero Create/CompleteMultipartUpload RTTs).
+  uint32_t streaming_upload_min_parts = 0;
+  // P0-2 (ByteFuse): Dedicated TTL (seconds) for CompleteNameSet on newly
+  // created directories to eliminate 404 HEAD storms during mkdir+batch create.
+  uint64_t new_dir_complete_cache_ttl_sec = 60;
+  // P0-3 (ByteFuse): Automatically size connection pool & concurrency from
+  // effective cgroup/affinity CPU count.
+  bool auto_resource_budget = false;
 
   // HTTP transport backend: "photon" (default, HTTP/1.1 keep-alive pool) or
   // "curl" (libcurl multi bridged onto Photon epoll with HTTP/2 multiplexing).
@@ -518,6 +563,22 @@ struct CloudDriveConfig {
   std::string peer_cache_peers;
   uint64_t peer_cache_timeout_ms = 150;
   std::string peer_cache_secret;
+  // P0-4 (ByteFuse): Sliding-window progressive bypass slow threshold (ms) for
+  // LAN Peer Cache circuit breaking.
+  uint64_t peer_cache_bypass_slow_ms = 80;
+  // P12-2: Optional RoCEv2/IB HCA device (e.g. "mlx5_0" or "auto") for zero-CPU
+  // one-sided hardware IBV_WR_RDMA_READ Peer Cache block fetches (automatically
+  // falls back to HTTP/TCP sendfile on non-RDMA peers or congestion errors).
+  std::string peer_cache_rdma_dev;
+  uint64_t peer_cache_rdma_mr_mb = 64;
+  uint32_t peer_cache_rdma_qps = 4;
+  uint32_t peer_cache_rdma_tos = 0;
+  // P1-2 (TosFuse): Allow SparseReadCache to spill transient prefetch blocks
+  // into anonymous O_TMPFILE descriptors (zero persistent ledger overhead).
+  bool prefetch_otmpfile_spill = false;
+  // P2-1 (ByteFuse): Optional tmpfs mmap A/B persistent node state file path
+  // for SIGKILL crash recovery and monotonic next_nodeid preservation.
+  std::string persist_node_state_path;
 
   // Fills provider defaults for endpoints and validates required fields.
   // Returns 0 or a negative errno with *error describing the problem.

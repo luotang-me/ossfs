@@ -18,7 +18,9 @@
 #include <gtest/gtest.h>
 #include <photon/photon.h>
 #include <photon/thread/thread11.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -30,6 +32,7 @@
 #include <string>
 #include <vector>
 
+#include "admin/uds_server.h"
 #include "common/erofs_export.h"
 #include "common/fuse.h"
 #include "common/fuse_bdi.h"
@@ -2353,6 +2356,561 @@ TEST(FuseEvolutionTest, Ch20_P0_5_AccessUmaskAndIdmapPermissions) {
 
   std::error_code ec;
   fs::remove_all(tmp, ec);
+}
+
+TEST(FuseEvolutionTest, Batch1_C6_MutatingOpenReservationBlocksRoPassthrough) {
+  FusePassthroughTracker tracker;
+  std::vector<int32_t> closed_bids;
+  auto close_cb = [&](int32_t bid) { closed_bids.push_back(bid); };
+  tracker.set_idle_pool_capacity(8, close_cb);
+
+  // 1) Attach RO passthrough, then release into idle pool.
+  int32_t bid1 = 0;
+  ASSERT_TRUE(tracker.try_attach(
+      42, 1001, "v1",
+      [](int32_t *out, int *) {
+        *out = 77;
+        return true;
+      },
+      close_cb, &bid1, /*is_write_pt=*/false));
+  EXPECT_EQ(bid1, 77);
+  tracker.on_release(1001, close_cb, /*allow_pool=*/true);
+  EXPECT_EQ(tracker.stats().pooled_backing_ids, 1u);
+
+  // 2) Mutating open reservation evicts idle pooled RO backing_id and blocks
+  //    concurrent RO passthrough attach & reuse.
+  ASSERT_TRUE(tracker.try_reserve_mutating_open(42, close_cb));
+  ASSERT_EQ(closed_bids.size(), 1u);
+  EXPECT_EQ(closed_bids[0], 77);
+
+  int32_t ro_bid = 0;
+  bool conflict = false;
+  EXPECT_FALSE(tracker.try_attach(
+      42, 1002, "v1",
+      [](int32_t *out, int *) {
+        *out = 88;
+        return true;
+      },
+      close_cb, &ro_bid, /*is_write_pt=*/false, &conflict));
+  EXPECT_FALSE(conflict);
+  EXPECT_EQ(ro_bid, 0);
+  EXPECT_FALSE(tracker.try_reuse_active_ro(42, 1002, "v1", &ro_bid));
+
+  // 3) Single mutating reservation allows write-passthrough; a second
+  //    concurrent mutating reservation suppresses write-passthrough so both
+  //    mutating opens can share non-passthrough safely without EBUSY.
+  ASSERT_TRUE(tracker.try_reserve_mutating_open(42, close_cb));
+  int32_t w_bid = 0;
+  EXPECT_FALSE(tracker.try_attach(
+      42, 1003, "wv1",
+      [](int32_t *out, int *) {
+        *out = 99;
+        return true;
+      },
+      close_cb, &w_bid, /*is_write_pt=*/true, &conflict));
+  EXPECT_FALSE(conflict);
+  ASSERT_TRUE(tracker.try_register_non_passthrough(42, 1003, close_cb));
+  tracker.release_mutating_open_reservation(42);
+  tracker.release_mutating_open_reservation(42);
+  tracker.on_release(1003, close_cb, /*allow_pool=*/false);
+
+  // 4) Active RO passthrough rejects try_reserve_mutating_open until released.
+  int32_t bid2 = 0;
+  ASSERT_TRUE(tracker.try_attach(
+      42, 1004, "v2",
+      [](int32_t *out, int *) {
+        *out = 105;
+        return true;
+      },
+      close_cb, &bid2, /*is_write_pt=*/false));
+  EXPECT_FALSE(tracker.try_reserve_mutating_open(42, close_cb));
+  tracker.on_release(1004, close_cb, /*allow_pool=*/false);
+  ASSERT_TRUE(tracker.try_reserve_mutating_open(42, close_cb));
+  tracker.release_mutating_open_reservation(42);
+}
+
+TEST(FuseEvolutionTest, Batch1_C5_C8_C9_C11_C12_VfsCriticalRegressions) {
+  std::string tmp = make_temp_dir("batch1_vfs");
+  ASSERT_FALSE(tmp.empty());
+  DEFER({
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+  });
+
+  class VfsBatch1MockApi : public FuseEvoMockApi {
+   public:
+    int get_item(const std::string &id, clouddrive::DriveItem *out) override {
+      std::lock_guard<std::mutex> lk(mu);
+      if (id == "root") return get_root(out);
+      auto it = items_by_id.find(id);
+      if (it != items_by_id.end()) {
+        *out = it->second;
+        return 0;
+      }
+      return -ENOENT;
+    }
+    int find_children(const std::string &parent_id, std::string_view name,
+                      std::vector<clouddrive::DriveItem> *out) override {
+      std::lock_guard<std::mutex> lk(mu);
+      out->clear();
+      for (const auto &kv : items_by_id) {
+        if (kv.second.parent_id == parent_id && kv.second.name == name) {
+          out->push_back(kv.second);
+        }
+      }
+      return 0;
+    }
+    int list_children(const std::string &parent_id,
+                      std::vector<clouddrive::DriveItem> *out,
+                      std::string *page_token, int = 0) override {
+      std::lock_guard<std::mutex> lk(mu);
+      out->clear();
+      if (page_token) page_token->clear();
+      for (const auto &kv : items_by_id) {
+        if (kv.second.parent_id == parent_id) out->push_back(kv.second);
+      }
+      return 0;
+    }
+    int create_folder(const std::string &parent_id, std::string_view name,
+                      clouddrive::DriveItem *out) override {
+      std::lock_guard<std::mutex> lk(mu);
+      std::string id = "dir-" + std::to_string(++seq);
+      clouddrive::DriveItem it{id, std::string(name), parent_id, true, 0,
+                               {1700000000, 0}, "dv" + std::to_string(seq)};
+      items_by_id[id] = it;
+      *out = it;
+      return 0;
+    }
+    int upload_new(const std::string &parent_id, std::string_view name,
+                   clouddrive::UploadSource *src, clouddrive::DriveItem *out,
+                   clouddrive::UploadSessionState * = nullptr) override {
+      std::string body;
+      if (src && src->size() > 0 && src->size() <= 1024 * 1024) {
+        body.resize(static_cast<size_t>(src->size()));
+        ssize_t n = src->pread(body.data(), body.size(), 0);
+        if (n >= 0) body.resize(static_cast<size_t>(n));
+      }
+      std::lock_guard<std::mutex> lk(mu);
+      std::string id = "file-" + std::to_string(++seq);
+      clouddrive::DriveItem it{id,
+                               std::string(name),
+                               parent_id,
+                               false,
+                               src ? src->size() : 0,
+                               {1700000000, 0},
+                               "fv" + std::to_string(seq)};
+      items_by_id[id] = it;
+      uploaded_names.push_back(std::string(name));
+      uploaded_bodies[std::string(name)] = body;
+      *out = it;
+      return 0;
+    }
+    int upload_replace(const clouddrive::DriveItem &item,
+                       clouddrive::UploadSource *src,
+                       clouddrive::DriveItem *out,
+                       clouddrive::UploadSessionState * = nullptr,
+                       const std::string * = nullptr) override {
+      std::string body;
+      if (src && src->size() > 0 && src->size() <= 1024 * 1024) {
+        body.resize(static_cast<size_t>(src->size()));
+        ssize_t n = src->pread(body.data(), body.size(), 0);
+        if (n >= 0) body.resize(static_cast<size_t>(n));
+      }
+      std::lock_guard<std::mutex> lk(mu);
+      clouddrive::DriveItem upd = item;
+      upd.size = src ? src->size() : 0;
+      upd.version = "fv" + std::to_string(++seq);
+      items_by_id[upd.id] = upd;
+      uploaded_names.push_back(upd.name);
+      uploaded_bodies[upd.name] = body;
+      *out = upd;
+      return 0;
+    }
+    int move(const clouddrive::DriveItem &item,
+             const std::string &new_parent_id, std::string_view new_name,
+             clouddrive::DriveItem *out) override {
+      std::lock_guard<std::mutex> lk(mu);
+      clouddrive::DriveItem upd = item;
+      upd.parent_id = new_parent_id;
+      upd.name = std::string(new_name);
+      items_by_id[upd.id] = upd;
+      *out = upd;
+      return 0;
+    }
+    int remove(const clouddrive::DriveItem &item) override {
+      std::lock_guard<std::mutex> lk(mu);
+      items_by_id.erase(item.id);
+      return 0;
+    }
+    std::mutex mu;
+    int seq = 0;
+    std::unordered_map<std::string, clouddrive::DriveItem> items_by_id;
+    std::vector<std::string> uploaded_names;
+    std::unordered_map<std::string, std::string> uploaded_bodies;
+  };
+
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = time(nullptr) + 3600;
+  cfg.root_folder_id = "root";
+  cfg.fast_list = false;
+  cfg.change_poll_interval_sec = 0;
+  cfg.persist_meta_cache = false;
+  cfg.async_writeback = false;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp);
+  auto api_ptr = std::make_unique<VfsBatch1MockApi>();
+  auto *raw_api = api_ptr.get();
+  ObjStoreOptions sopts;
+  sopts.cloud_drive_shared = shared;
+  auto *cd_store =
+      new clouddrive::CloudDriveStore(shared, std::move(api_ptr), sopts);
+  auto *executor =
+      new photon::Executor(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+  BackgroundVCpuEnv bg_env;
+  bg_env.bg_obj_store_env = new BGVCpuObjStoreEnv();
+  bg_env.bg_obj_store_env->add_obj_store_env(executor, cd_store);
+
+  OssFsOptions fs_opts;
+  fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+  fs_opts.temp_dir = tmp + "/stg";
+  fs::create_directories(fs_opts.temp_dir);
+  fs_opts.temp_dir_free_bytes = 0;
+  fs_opts.enable_admin_server = false;
+
+  {
+    OssFs ossfs(fs_opts, bg_env);
+    ASSERT_EQ(ossfs.init(), 0);
+
+    // C11: O_TMPFILE anchored to immortal mp_inode_ survives rmdir(parent) +
+    // forget(parent) cleanly without dangling parent pointer or handle drift.
+    uint64_t sub_nid = 0;
+    struct stat sub_st {};
+    ASSERT_EQ(ossfs.mkdir(1, "tmp_parent", 0755, 0, 0, 0, &sub_nid, &sub_st),
+              0);
+    uint64_t tmp_nid = 0;
+    struct stat tmp_st {};
+    void *tmp_fh = nullptr;
+    ASSERT_EQ(ossfs.tmpfile(sub_nid, O_RDWR, 0600, 0, 0, 0, &tmp_nid, &tmp_st,
+                            &tmp_fh),
+              0);
+    ASSERT_EQ(ossfs.rmdir(1, "tmp_parent"), 0);
+    ASSERT_EQ(ossfs.forget(sub_nid, 1), 0);
+    const char *msg = "hello-tmpfile";
+    ASSERT_EQ(ossfs.write(tmp_nid, tmp_fh, msg, strlen(msg), 0),
+              static_cast<ssize_t>(strlen(msg)));
+    ASSERT_EQ(ossfs.release(tmp_nid, tmp_fh), 0);
+    ASSERT_EQ(ossfs.forget(tmp_nid, 1), 0);
+
+    // C8 + C9: Write-passthrough copy_file_range returns -EOPNOTSUPP, and
+    // renaming a write-passthrough file before flush uploads to the NEW path.
+    uint64_t src_nid = 0, pt_nid = 0;
+    struct stat st1 {}, st2 {};
+    void *src_fh = nullptr, *pt_fh = nullptr;
+    ASSERT_EQ(ossfs.creat(1, "src_cfr.bin", O_RDWR | O_CREAT, 0644, 0, 0, 0,
+                          &src_nid, &st1, &src_fh),
+              0);
+    ASSERT_EQ(ossfs.write(src_nid, src_fh, "abcd", 4, 0), 4);
+    ASSERT_EQ(ossfs.flush(src_nid, src_fh), 0);
+
+    ASSERT_EQ(ossfs.creat(1, "old_pt.bin", O_RDWR | O_CREAT, 0644, 0, 0, 0,
+                          &pt_nid, &st2, &pt_fh),
+              0);
+    int bfd = -1;
+    std::string bver;
+    ASSERT_EQ(ossfs.try_open_write_passthrough_backing_fd(
+                  pt_nid, pt_fh, O_RDWR | O_CREAT, &bfd, &bver),
+              0);
+    ASSERT_GE(bfd, 0);
+
+    // C8: Server-side copy_file_range must decline when dst has write-pt.
+    EXPECT_EQ(ossfs.copy_file_range(src_nid, 0, src_fh, pt_nid, 0, pt_fh, 4, 0),
+              -EOPNOTSUPP);
+
+    // C9: Rename while write-passthrough is active, write directly to backing
+    // fd (bypassing FUSE pwrite), then flush_all_dirty_inodes() -> must upload
+    // to "new_pt.bin", NOT "old_pt.bin".
+    ASSERT_EQ(ossfs.rename(1, "old_pt.bin", 1, "new_pt.bin", 0), 0);
+    const char *pt_data = "passthrough-after-rename!";
+    ASSERT_EQ(::pwrite(bfd, pt_data, strlen(pt_data), 0),
+              static_cast<ssize_t>(strlen(pt_data)));
+    ::close(bfd);
+    ASSERT_EQ(ossfs.flush_all_dirty_inodes(), 0);
+    {
+      std::lock_guard<std::mutex> lk(raw_api->mu);
+      EXPECT_EQ(raw_api->uploaded_bodies["new_pt.bin"], pt_data);
+    }
+
+    ASSERT_EQ(ossfs.release(pt_nid, pt_fh), 0);
+    ASSERT_EQ(ossfs.release(src_nid, src_fh), 0);
+
+    // C12: Sparse ftruncate > 8 MiB on a newly created file flushes cleanly via
+    // sparse staging without allocating stream_buf to full size.
+    uint64_t sp_nid = 0;
+    struct stat sp_st {};
+    void *sp_fh = nullptr;
+    ASSERT_EQ(ossfs.creat(1, "sparse_big.bin", O_RDWR | O_CREAT, 0644, 0, 0, 0,
+                          &sp_nid, &sp_st, &sp_fh),
+              0);
+    struct stat trunc_st {};
+    trunc_st.st_size = 16LL * 1024 * 1024;
+    ASSERT_EQ(ossfs.setattr(sp_nid, &trunc_st, FUSE_SET_ATTR_SIZE, nullptr), 0);
+    ASSERT_EQ(ossfs.flush(sp_nid, sp_fh), 0);
+    ASSERT_EQ(ossfs.release(sp_nid, sp_fh), 0);
+
+    // C5: Idempotent detach_fuse_session() before destruction.
+    ossfs.detach_fuse_session();
+    ossfs.detach_fuse_session();
+  }
+  delete bg_env.bg_obj_store_env;
+}
+
+TEST(FuseEvolutionTest,
+     Batch1_C13_UdsServerRejectsMalformedAndOversizedFrames) {
+  std::string tmp = make_temp_dir("batch1_uds");
+  ASSERT_FALSE(tmp.empty());
+  DEFER({
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+  });
+  const std::string sock_path = tmp + "/admin.sock";
+
+  std::atomic<bool> ready{false};
+  std::atomic<bool> stop{false};
+  std::atomic<int> valid_calls{0};
+
+  std::thread srv_th([&]() {
+    photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
+    DEFER(photon::fini());
+    auto *srv = Admin::create_uds_server(
+        sock_path, [&](std::string_view action, std::string_view param) {
+          valid_calls.fetch_add(1);
+          return std::string(action) + ":" + std::string(param);
+        });
+    ASSERT_NE(srv, nullptr);
+    ASSERT_EQ(srv->start_loop(), 0);
+    ready.store(true, std::memory_order_release);
+    while (!stop.load(std::memory_order_acquire)) {
+      photon::thread_usleep(10 * 1000);
+    }
+    Admin::destroy_uds_server(srv);
+    ::unlink(sock_path.c_str());
+  });
+
+  for (int i = 0; i < 200 && !ready.load(std::memory_order_acquire); ++i) {
+    ::usleep(10 * 1000);
+  }
+  ASSERT_TRUE(ready.load(std::memory_order_acquire));
+
+  // Verify socket permissions are restricted to owner (0600).
+  struct stat st {};
+  ASSERT_EQ(::stat(sock_path.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0600u);
+
+  auto send_raw = [&](const char *bytes, size_t len) {
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    ASSERT_GE(fd, 0);
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+    ASSERT_EQ(::connect(fd, reinterpret_cast<struct sockaddr *>(&addr),
+                        sizeof(addr)),
+              0);
+    if (len > 0) {
+      (void)::write(fd, bytes, len);
+    }
+    ::close(fd);
+  };
+
+  // Send immediate EOF, malformed header, negative length, and >64 KiB header.
+  send_raw(nullptr, 0);
+  const char bad_alpha[10] = {'a', 'b', 'c', 0, 0, 0, 0, 0, 0, 0};
+  send_raw(bad_alpha, sizeof(bad_alpha));
+  const char bad_neg[10] = {'-', '5', 0, 0, 0, 0, 0, 0, 0, 0};
+  send_raw(bad_neg, sizeof(bad_neg));
+  const char bad_huge[10] = {'9', '9', '9', '9', '9', '9', '9', '9', '9', 0};
+  send_raw(bad_huge, sizeof(bad_huge));
+
+  // Valid client request must still succeed cleanly after hostile probes.
+  std::string reply;
+  std::thread cli_th([&]() {
+    photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
+    DEFER(photon::fini());
+    Admin::send_uds_request(sock_path, "ping", "ok", reply);
+  });
+  cli_th.join();
+  EXPECT_EQ(reply, "ping:ok");
+  EXPECT_EQ(valid_calls.load(), 1);
+
+  stop.store(true, std::memory_order_release);
+  srv_th.join();
+}
+
+TEST(FuseEvolutionTest,
+     Batch2_H2_ApplyMemLimitPreservesUploadConcurrencyForRandomWrite) {
+  // 1) Bounded prefetch_chunks (8 * 8 MiB = 64 MiB) on a 2 GiB random-write
+  //    mount must NOT crush upload_concurrency from 8 down to 1.
+  OssFsOptions opts;
+  opts.temp_dir = "/tmp/ossfs2_b2_stg";
+  opts.prefetch_chunks = 8;
+  opts.prefetch_concurrency = 256;
+  opts.upload_concurrency = 8;
+  opts.upload_buffer_size = 8ULL << 20;
+  ASSERT_EQ(OssFsOptions::apply_mem_limit(&opts, 2ULL << 30, 0.6), 0);
+  EXPECT_EQ(opts.upload_concurrency, 8U);
+
+  // 2) Even with auto prefetch_chunks=0 on a tight 1 GiB random-write mount,
+  //    disk-staged random write keeps the floor of 8 concurrent uploads.
+  OssFsOptions tight;
+  tight.temp_dir = "/tmp/ossfs2_b2_stg";
+  tight.prefetch_chunks = 0;
+  tight.prefetch_concurrency = 256;
+  tight.upload_concurrency = 8;
+  tight.upload_buffer_size = 8ULL << 20;
+  ASSERT_EQ(OssFsOptions::apply_mem_limit(&tight, 1ULL << 30, 0.6), 0);
+  EXPECT_EQ(tight.upload_concurrency, 8U);
+}
+
+TEST(FuseEvolutionTest, Batch2_H4_H6_H7_LockFreeReadAndDeepPathStackOverflow) {
+  std::string tmp = make_temp_dir("batch2_vfs");
+  ASSERT_FALSE(tmp.empty());
+  DEFER({
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+  });
+
+  class DeepReadMockApi : public FuseEvoMockApi {
+   public:
+    int get_item(const std::string &id, clouddrive::DriveItem *out) override {
+      if (id == "root") return get_root(out);
+      auto it = items.find(id);
+      if (it == items.end()) return -ENOENT;
+      *out = it->second;
+      return 0;
+    }
+    int find_children(const std::string &parent_id, std::string_view name,
+                      std::vector<clouddrive::DriveItem> *out) override {
+      out->clear();
+      for (const auto &kv : items) {
+        if (kv.second.parent_id == parent_id && kv.second.name == name) {
+          out->push_back(kv.second);
+        }
+      }
+      return 0;
+    }
+    int create_folder(const std::string &parent_id, std::string_view name,
+                      clouddrive::DriveItem *out) override {
+      std::string id = "d" + std::to_string(++seq);
+      clouddrive::DriveItem d{id, std::string(name), parent_id, true, 0,
+                              {1700000000, 0}, "dv" + std::to_string(seq)};
+      items[id] = d;
+      *out = d;
+      return 0;
+    }
+    int upload_new(const std::string &parent_id, std::string_view name,
+                   clouddrive::UploadSource *src, clouddrive::DriveItem *out,
+                   clouddrive::UploadSessionState * = nullptr) override {
+      std::string body(src ? src->size() : 0, '\0');
+      if (src && !body.empty()) src->pread(body.data(), body.size(), 0);
+      std::string id = "f" + std::to_string(++seq);
+      clouddrive::DriveItem f{id, std::string(name), parent_id, false,
+                              body.size(), {1700000000, 0},
+                              "fv" + std::to_string(seq)};
+      items[id] = f;
+      bodies[id] = body;
+      *out = f;
+      return 0;
+    }
+    ssize_t download(const clouddrive::DriveItem &item, uint64_t offset,
+                     uint64_t size, clouddrive::ResponseSink *sink) override {
+      auto it = bodies.find(item.id);
+      if (it == bodies.end() || offset >= it->second.size()) return 0;
+      size_t n = std::min<size_t>(size, it->second.size() - offset);
+      return sink->write(it->second.data() + offset, n);
+    }
+    int seq = 0;
+    std::unordered_map<std::string, clouddrive::DriveItem> items;
+    std::unordered_map<std::string, std::string> bodies;
+  };
+
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = time(nullptr) + 3600;
+  cfg.root_folder_id = "root";
+  cfg.fast_list = false;
+  cfg.change_poll_interval_sec = 0;
+  cfg.persist_meta_cache = false;
+  cfg.async_writeback = false;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp);
+  ObjStoreOptions sopts;
+  sopts.cloud_drive_shared = shared;
+  auto *cd_store = new clouddrive::CloudDriveStore(
+      shared, std::make_unique<DeepReadMockApi>(), sopts);
+  auto *executor =
+      new photon::Executor(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+  BackgroundVCpuEnv bg_env;
+  bg_env.bg_obj_store_env = new BGVCpuObjStoreEnv();
+  bg_env.bg_obj_store_env->add_obj_store_env(executor, cd_store);
+
+  OssFsOptions fs_opts;
+  fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+  fs_opts.temp_dir = tmp + "/stg";
+  fs::create_directories(fs_opts.temp_dir);
+  fs_opts.temp_dir_free_bytes = 0;
+  fs_opts.enable_admin_server = false;
+
+  {
+    OssFs ossfs(fs_opts, bg_env);
+    ASSERT_EQ(ossfs.init(), 0);
+
+    // Build a 36-level deep directory chain (> kStackDepth=32) to exercise
+    // both the stack path fast-path and overflow_nodes path in inode_ref.cpp.
+    uint64_t cur = 1;
+    for (int d = 0; d < 36; ++d) {
+      uint64_t next_id = 0;
+      struct stat dst {};
+      std::string dname = "l" + std::to_string(d);
+      ASSERT_EQ(ossfs.mkdir(cur, dname, 0755, 0, 0, 0, &next_id, &dst), 0);
+      cur = next_id;
+    }
+
+    // Create, flush, reopen RO, and read via unlocked OssRandWriterCachedReader
+    // path (H4) + deferred initial cache block allocation (H7).
+    uint64_t fnid = 0;
+    struct stat fst {};
+    void *wfh = nullptr;
+    ASSERT_EQ(ossfs.creat(cur, "deep_leaf.bin", O_RDWR | O_CREAT, 0644, 0, 0, 0,
+                          &fnid, &fst, &wfh),
+              0);
+    const std::string data = "Batch2_H4_H6_H7_deep_leaf_payload_ok!";
+    ASSERT_EQ(ossfs.write(fnid, wfh, data.data(), data.size(), 0),
+              static_cast<ssize_t>(data.size()));
+    ASSERT_EQ(ossfs.flush(fnid, wfh), 0);
+    ASSERT_EQ(ossfs.release(fnid, wfh), 0);
+
+    void *rfh = nullptr;
+    bool keep_cache = false;
+    ASSERT_EQ(ossfs.open(fnid, O_RDONLY, &rfh, &keep_cache), 0);
+    std::string out(data.size(), '\0');
+    ASSERT_EQ(ossfs.read_into(fnid, rfh, out.data(), out.size(), 0),
+              static_cast<ssize_t>(data.size()));
+    EXPECT_EQ(out, data);
+    ASSERT_EQ(ossfs.release(fnid, rfh), 0);
+  }
+  delete bg_env.bg_obj_store_env;
 }
 
 }  // namespace

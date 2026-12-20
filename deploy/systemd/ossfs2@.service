@@ -1,0 +1,56 @@
+# Production systemd template unit for ossfs2 (Linux 6.14+ / 7.3+ FUSE io_uring,
+# VDUSE Virtio-FS, RoCEv2 Peer Cache, and zero-downtime FDSTORE=1 handoff).
+#
+# Usage:
+#   cp deploy/systemd/ossfs2@.service /etc/systemd/system/
+#   mkdir -p /etc/ossfs2 /mnt/rustfs
+#   cp deploy/profiles/ai-training-roce-peercache.json /etc/ossfs2/rustfs.json
+#   chmod 600 /etc/ossfs2/rustfs.json
+#   systemctl daemon-reload
+#   systemctl enable --now ossfs2@rustfs.service
+
+[Unit]
+Description=OSSFS2 High-Performance CloudDrive/RustFS Mount (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+# P7: Preserve /dev/fuse fd across daemon restarts (zero-downtime FDSTORE=1).
+FileDescriptorStoreMax=1
+
+EnvironmentFile=-/etc/ossfs2/%i.env
+# Guard /mnt/%i creation via /proc/self/mountinfo (never stat a surviving FUSE
+# mountpoint during FDSTORE=1 crash restart, which would deadlock before daemon
+# reads /dev/fuse).
+ExecStartPre=/bin/sh -c '/usr/bin/mkdir -p /var/log/ossfs2/%i /var/cache/ossfs2/%i /var/lib/ossfs2/%i && (grep -q " /mnt/%i " /proc/self/mountinfo || /usr/bin/mkdir -p /mnt/%i)'
+ExecStart=/usr/local/bin/ossfs2 mount /mnt/%i \
+  --cloud_drive_config=/etc/ossfs2/%i.json \
+  --log_dir=/var/log/ossfs2/%i \
+  --log_level=info \
+  --fuse_io_uring=off \
+  --fuse_io_uring_bufpool=off \
+  --fuse_passthrough=true \
+  --fuse_threads=16 \
+  --metrics_port=9108 \
+  -f
+# Note: Classic /dev/fuse + passthrough gives zero-downtime FDSTORE=1 crash
+# survival and live `ossfs2 upgrade`. For static max-throughput mounts or
+# io_uring hot upgrades (with per-CPU drain kick), set --fuse_io_uring=on
+# --fuse_io_uring_bufpool=off in an instance drop-in override.
+# Live cache-forget / metadata refresh via SIGHUP (zero unmount).
+ExecReload=/bin/kill -HUP $MAINPID
+
+Restart=on-failure
+RestartSec=1s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+
+# Required for RDMA hardware MR pinning (ibv_reg_mr) and FUSE io_uring rings.
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target

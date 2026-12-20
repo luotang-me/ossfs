@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include <functional>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -143,8 +144,29 @@ class IFileSystemFuseLL {
     fuse_se_ = fuse_se;
   }
 
+  // Idempotently stops all background workers that invoke libfuse notify_*
+  // callbacks on fuse_se_ and detaches fuse_se_ before fuse_session_destroy().
+  virtual void detach_fuse_session() {
+    fuse_se_ = nullptr;
+  }
+
   void set_fuse_expire_only(bool enabled) {
     fuse_expire_only_enabled_ = enabled;
+  }
+
+  void set_passthrough_invalidation_callback(
+      std::function<void(uint64_t)> cb) {
+    std::lock_guard<std::mutex> lk(passthrough_inval_mu_);
+    passthrough_inval_cb_ = std::move(cb);
+  }
+
+  void notify_passthrough_invalidate(uint64_t nodeid) {
+    std::function<void(uint64_t)> cb;
+    {
+      std::lock_guard<std::mutex> lk(passthrough_inval_mu_);
+      cb = passthrough_inval_cb_;
+    }
+    if (cb) cb(nodeid);
   }
 
   virtual int lookup(uint64_t parent, std::string_view name, uint64_t *nodeid,
@@ -256,6 +278,13 @@ class IFileSystemFuseLL {
     (void)nodeid;
     (void)fh;
   }
+  // P1-3 / M2: Trigger asynchronous FUSE_NOTIFY_STORE injection AFTER open
+  // finishes passthrough / direct_io negotiation so we never waste 256 KiB
+  // page-cache writes on passthrough or direct_io handles.
+  virtual void maybe_notify_store_on_open(uint64_t nodeid, int flags) {
+    (void)nodeid;
+    (void)flags;
+  }
   virtual ssize_t write(uint64_t nodeid, void *fh, const char *buf, size_t size,
                         off_t off) = 0;
   virtual ssize_t write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,
@@ -286,6 +315,16 @@ class IFileSystemFuseLL {
   virtual int mknod(uint64_t parent, std::string_view name, mode_t mode,
                     uid_t uid, gid_t gid, uint64_t *nodeid,
                     struct stat *stbuf) {
+    return -ENOSYS;
+  }
+
+  virtual int link(uint64_t ino, uint64_t newparent, std::string_view newname,
+                   uint64_t *nodeid, struct stat *stbuf) {
+    (void)ino;
+    (void)newparent;
+    (void)newname;
+    (void)nodeid;
+    (void)stbuf;
     return -ENOSYS;
   }
 
@@ -333,4 +372,6 @@ class IFileSystemFuseLL {
 
   struct fuse_session *fuse_se_ = nullptr;
   bool fuse_expire_only_enabled_ = false;
+  std::mutex passthrough_inval_mu_;
+  std::function<void(uint64_t)> passthrough_inval_cb_;
 };

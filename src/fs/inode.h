@@ -134,7 +134,39 @@ struct Inode {
   std::atomic<bool> is_stale = ATOMIC_VAR_INIT(false);
 
   // Renamed to ".fuse_hiddenXXX" by hide_inode; removed on last release.
-  bool is_hidden = false;
+  // Atomic so OssFileHandle::pread() can check lock-free without double-locking
+  // inode_lock on every read (P4-1).
+  std::atomic<bool> is_hidden{false};
+
+  // Monotonic ByteFuse-style epochs (P4-1): object_epoch bumps on remote
+  // content/overwrite/truncate mutations; binding_epoch bumps on rename/unlink
+  // so stale async GETATTR/READDIRPLUS responses cannot overwrite newer state.
+  std::atomic<uint64_t> object_epoch{1};
+  std::atomic<uint64_t> binding_epoch{1};
+  // P7-2 (ByteFuse xattrs_known_empty fast-path): short-circuits repetitive
+  // security.*/system.* (ls -la / cp -a / SELinux / POSIX ACL) and empty xattr
+  // lookups directly with -ENODATA/0 without a background Photon executor hop.
+  std::atomic<bool> xattrs_known_empty{false};
+  std::atomic<bool> sys_xattrs_known_empty{false};
+
+  void clear_xattr_empty_hints() {
+    xattrs_known_empty.store(false, std::memory_order_release);
+    sys_xattrs_known_empty.store(false, std::memory_order_release);
+  }
+
+  uint64_t renew_object_epoch() {
+    clear_xattr_empty_hints();
+    return object_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+  }
+  uint64_t renew_binding_epoch() {
+    return binding_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+  }
+  uint64_t current_object_epoch() const {
+    return object_epoch.load(std::memory_order_acquire);
+  }
+  bool is_object_epoch_current(uint64_t expected) const {
+    return object_epoch.load(std::memory_order_acquire) == expected;
+  }
 
   // pathlock == 0: no lock
   // pathlock == PATHLOCK_WRITE(-1): held write lock
@@ -260,6 +292,10 @@ struct FileInode final : public Inode {
   // True for anonymous O_TMPFILE inodes that are never linked into a directory
   // and must discard local staging without uploading to remote on final close.
   bool is_unlinked_tmpfile = false;
+  // P4-5 (TosFuse pending_create): True when created via creat() and not yet
+  // flushed to remote storage; unlinking before first flush aborts with zero
+  // remote PUT/RENAME/DELETE RPCs.
+  bool pending_create = false;
   // Deferred futimens/utimensat timestamp recorded while the file is dirty in
   // CloudDrive mode and applied right after upload commit.
   bool has_pending_mtime = false;
@@ -268,6 +304,7 @@ struct FileInode final : public Inode {
   // P1-3 FUSE_NOTIFY_STORE reuse & auto-backoff tracking (lock-free).
   std::atomic<bool> notify_store_injected{false};
   std::atomic<bool> notify_store_read_seen{false};
+  std::atomic<bool> notify_store_full_file{false};
   std::atomic<uint64_t> notify_store_injected_at_us{0};
 
   // Per-mode write runtime state sharing one slot (write mode is fixed per

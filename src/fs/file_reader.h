@@ -115,6 +115,9 @@ class OssCachedReader : public OssReader,
   // Returns the number of allocated blocks.
   size_t try_realloc_cache_blocks(uint64_t new_total_blocks,
                                   bool from_bg_prefetch = false);
+  // Lazily reserves initial read blocks on first actual cache miss so O_WRONLY
+  // and FUSE_PASSTHROUGH handles never pin 1 MiB of buffer pool memory (H7).
+  void ensure_initial_cache_blocks();
 
   ssize_t do_refill_range(IObjStore *obj_store, uint64_t refill_off,
                           uint64_t refill_size, size_t count, char *input,
@@ -175,6 +178,9 @@ class OssCachedReader : public OssReader,
   // by attr_lock_): narrows initial/random misses to cloud_random_refill_unit_
   // and ramps back to full cache_refill_unit on sequential streaks.
   size_t cloud_random_refill_unit_ = 0;
+  size_t init_num_blocks_ = 0;
+  bool eligible_for_reserved_blocks_ = false;
+  std::atomic<bool> init_blocks_checked_{false};
   bool has_prev_pread_ = false;
   off_t last_pread_end_ = 0;
   uint32_t seq_pread_streak_ = 0;

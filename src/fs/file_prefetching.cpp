@@ -59,7 +59,11 @@ EnableFilePrefetching<Derived>::~EnableFilePrefetching() {
 template <typename Derived>
 void EnableFilePrefetching<Derived>::do_prefetch(size_t remote_size,
                                                  off_t offset, size_t count) {
-  photon::scoped_lock lock(prefetch_mutex_);
+  bool locked = true;
+  prefetch_mutex_.lock();
+  DEFER({
+    if (locked) prefetch_mutex_.unlock();
+  });
 
   // Avoid prefetching when reading data in the same range.
   if (static_cast<size_t>(next_read_off_) == offset + count) {
@@ -68,6 +72,9 @@ void EnableFilePrefetching<Derived>::do_prefetch(size_t remote_size,
 
   // For a file with a small size, always prefetch all data.
   if (static_cast<size_t>(remote_size) <= prefetch_chunk_size_) {
+    // Track next_read_off_ even on the small-file path so repeated reads or
+    // pin() fallbacks do not redundantly re-trigger full-file downloads (H7).
+    next_read_off_ = offset + count;
     if (offset == 0) {
       derived()->try_expand_prefetch_window(remote_size);
       if (derived()->has_enough_space(remote_size)) {
@@ -104,7 +111,14 @@ void EnableFilePrefetching<Derived>::do_prefetch(size_t remote_size,
             photon::thread_migrate(th, env->get_vcpu_next());
           }
         } else {
-          GET_BACKGROUND_OBJ_STORE_AND_PERFORM(fs_, do_prefetch_range, 0,
+          // Release prefetch_mutex_ before executing the small-file WAN
+          // download so concurrent readers aren't serialized; prefetch_sem_ is
+          // acquired inside the Photon executor thread (do_small_file_prefetch)
+          // so concurrency limits are enforced without touching photon::CURRENT
+          // on a potentially non-Photon caller thread (H7).
+          locked = false;
+          prefetch_mutex_.unlock();
+          GET_BACKGROUND_OBJ_STORE_AND_PERFORM(fs_, do_small_file_prefetch, 0,
                                                remote_size);
         }
       }
@@ -428,6 +442,20 @@ void *EnableFilePrefetching<Derived>::do_adaptive_prefetch_tsk(void *args) {
     }
   }
   return nullptr;
+}
+
+template <typename Derived>
+ssize_t EnableFilePrefetching<Derived>::do_small_file_prefetch(
+    IObjStore *obj_store, off_t offset, size_t count) {
+  bool acquired_sem = false;
+  if (photon::CURRENT != nullptr) {
+    fs_->prefetch_sem_->wait(1);
+    acquired_sem = true;
+  }
+  DEFER({
+    if (acquired_sem) fs_->prefetch_sem_->signal(1);
+  });
+  return do_prefetch_range(obj_store, offset, count);
 }
 
 template <typename Derived>

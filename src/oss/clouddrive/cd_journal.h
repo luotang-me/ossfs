@@ -306,6 +306,27 @@ class UploadJournal {
 
  private:
   int persist_entry_locked(const UploadJournalEntry &entry);
+  int persist_entry_serialized(const std::string &entry_id,
+                               const std::string &serialized_json,
+                               uint64_t seq_num);
+  void add_in_flight_path_locked(const std::string &path) {
+    in_flight_paths_[path]++;
+  }
+  void remove_in_flight_path_locked(const std::string &path) {
+    auto it = in_flight_paths_.find(path);
+    if (it == in_flight_paths_.end()) return;
+    if (it->second <= 1) {
+      in_flight_paths_.erase(it);
+    } else {
+      it->second--;
+    }
+  }
+  void sync_fast_counts_locked() {
+    active_path_count_.store(path_to_id_.size() + in_flight_paths_.size(),
+                             std::memory_order_release);
+    in_flight_path_count_.store(in_flight_paths_.size(),
+                                std::memory_order_release);
+  }
   void remove_files(const std::string &entry_id);
   std::string next_entry_id_locked();
   bool verify_data_file(const UploadJournalEntry &entry) const;
@@ -322,12 +343,19 @@ class UploadJournal {
   int lock_fd_ = -1;
 
   std::mutex mu_;
-  uint64_t seq_ = 0;
+  // Serializes off-lock atomic meta writes (fsync + fsync_dir) so foreground
+  // hot-read/stat queries on mu_ never stall on disk sync latency (H5).
+  std::mutex disk_io_mu_;
+  std::atomic<uint64_t> seq_{0};
+  std::atomic<size_t> active_path_count_{0};
+  std::atomic<size_t> in_flight_path_count_{0};
   std::unordered_map<std::string, UploadJournalEntry> entries_;
   // Active non-conflict entry per normalized path.
   std::unordered_map<std::string, std::string> path_to_id_;
   std::unordered_set<std::string> in_flight_;
-  std::unordered_set<std::string> in_flight_paths_;
+  // Reference-counted in-flight paths so concurrent attempts on the same path
+  // cannot prematurely clear tracking when one finishes (H19).
+  std::unordered_map<std::string, uint32_t> in_flight_paths_;
   std::atomic<uint64_t> confirmed_count_{0};
   std::atomic<uint64_t> confirmed_bytes_{0};
   std::atomic<uint64_t> retry_count_{0};

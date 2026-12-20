@@ -26,6 +26,7 @@
 
 #include "common/macros.h"
 #include "inode.h"
+#include "oss/clouddrive/cd_readdir_cache.h"
 #include "oss/oss_store.h"
 #include "test/class_declarations.h"
 
@@ -48,7 +49,20 @@ class OssDirHandle {
         has_tried_listing_(false),
         pos_(0),
         fill_cnt_(0),
-        last_response_cap_(last_resp_cap) {}
+        last_response_cap_(last_resp_cap),
+        session_cache_(std::make_unique<clouddrive::ReadDirSessionCache>(
+            &clouddrive::ReadDirSessionLimiter::global())) {
+    if (session_cache_->mode() ==
+        clouddrive::ReadDirCacheMode::kLatestEntryOnly) {
+      effective_last_response_cap_ = 1;
+    } else {
+      effective_last_response_cap_ = last_resp_cap;
+    }
+  }
+
+  const clouddrive::ReadDirSessionCache *session_cache() const {
+    return session_cache_.get();
+  }
 
   DirInode *inode() const {
     return inode_;
@@ -129,8 +143,13 @@ class OssDirHandle {
   size_t pos_ = 0;
   off_t fill_cnt_ = 0;
 
+  void ingest_page_to_session_cache(const std::string &page_start_marker);
+
   std::vector<ObjDirent> last_response_;
   const size_t last_response_cap_ = 100;
+  size_t effective_last_response_cap_ = 100;
+  std::unique_ptr<clouddrive::ReadDirSessionCache> session_cache_;
+  uint64_t next_cache_offset_ = 0;
 
   std::map<estring, ObjDirent> dirty_children_;
   std::map<estring, ObjDirent>::iterator dirty_child_iter_;

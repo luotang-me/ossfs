@@ -32,6 +32,8 @@
 #include "cd_http.h"
 #include "cd_journal.h"
 #include "cd_oauth.h"
+#include "cd_rename_cap.h"
+#include "common/hazard_cred.h"
 #include "cd_util.h"
 
 namespace OssFileSystem {
@@ -472,7 +474,11 @@ class AdaptiveConcurrencyController {
                bool is_background = false, bool is_meta = false);
   void release();
 
-  void on_success(uint64_t rtt_us);
+  // Records a successful request. When sample_vegas_rtt is true (small
+  // metadata RPCs), updates Vegas min/EWMA RTT queueing telemetry; bulk data
+  // transfers pass sample_vegas_rtt=false so multi-second chunk downloads do
+  // not falsely collapse cwnd against 30ms metadata min_rtt (H9).
+  void on_success(uint64_t rtt_us, bool sample_vegas_rtt = true);
   void on_throttle();
   void on_error();
 
@@ -1104,6 +1110,56 @@ class ICloudDriveApi {
     return -EOPNOTSUPP;
   }
 
+  // Optional low-level S3 Multipart Upload + server-side ranged UploadPartCopy
+  // hooks (P3-3). Unlocks OssRandomWriter server-side partial rewrites & >5 GiB
+  // server-side copies on S3 / RustFS without downloading untouched parts.
+  virtual bool supports_multipart_copy() const {
+    return false;
+  }
+  virtual int s3_init_multipart(const std::string & /*path*/,
+                                std::string * /*upload_id_out*/,
+                                std::string * /*key_out*/,
+                                std::string * /*upload_token_out*/) {
+    return -ENOTSUP;
+  }
+  virtual int s3_upload_part_source(const std::string & /*key*/,
+                                    const std::string & /*upload_id*/,
+                                    uint32_t /*part_num*/,
+                                    UploadSource * /*src*/, uint64_t /*offset*/,
+                                    uint64_t /*len*/,
+                                    std::string * /*etag_out*/) {
+    return -ENOTSUP;
+  }
+  virtual int s3_upload_part_copy(const std::string & /*src_key*/,
+                                  const std::string & /*dst_key*/,
+                                  const std::string & /*upload_id*/,
+                                  uint32_t /*part_num*/,
+                                  uint64_t /*range_start*/,
+                                  uint64_t /*range_end_inclusive*/,
+                                  std::string * /*etag_out*/) {
+    return -ENOTSUP;
+  }
+  virtual int s3_complete_multipart(const std::string & /*key*/,
+                                    const std::string & /*upload_id*/,
+                                    const std::string & /*upload_token*/,
+                                    uint64_t /*total_size*/,
+                                    const std::vector<std::string> & /*etags*/,
+                                    std::string * /*final_etag_out*/) {
+    return -ENOTSUP;
+  }
+  virtual int s3_abort_multipart(const std::string & /*key*/,
+                                 const std::string & /*upload_id*/) {
+    return -ENOTSUP;
+  }
+  virtual int create_hardlink(const DriveItem & /*src*/,
+                              const std::string & /*dst_parent_id*/,
+                              std::string_view /*dst_name*/,
+                              const std::string & /*group_id*/,
+                              const std::vector<std::string> & /*refs*/,
+                              DriveItem * /*out*/) {
+    return -ENOSYS;
+  }
+
   virtual HttpTransportStats transport_stats() const {
     return {};
   }
@@ -1229,7 +1285,7 @@ class CloudApiBase : public ICloudDriveApi {
 
   const CloudDriveConfig cfg_;
   std::shared_ptr<OAuthTokenManager> tokens_;
-  std::unique_ptr<IHttpTransport> transport_;
+  std::shared_ptr<IHttpTransport> transport_;
   std::shared_ptr<TpsPacer> pacer_;
   std::shared_ptr<HttpConcurrencyLimiter> concurrency_limiter_;
   std::shared_ptr<BandwidthLimiter> bw_limiter_;
@@ -1302,6 +1358,20 @@ struct CloudProviderShared {
   std::unordered_map<std::string, DiscoveredMd5> bd_discovered_md5;
   std::unordered_map<std::string, BaiduCdnPoolEntry> bd_cdn_pool;
   std::unordered_map<std::string, BaiduCdnHostHealth> bd_cdn_host_health;
+
+  // S3 / RustFS: process-wide round-robin cursor across comma-separated
+  // active-active endpoints so all per-vCPU API instances balance traffic evenly.
+  std::atomic<uint64_t> s3_endpoint_cursor{0};
+  // P0-1 / P0-2 / P0-3 S3 shared counters & capability cache.
+  std::atomic<uint64_t> s3_upload_token_seq{1};
+  std::atomic<uint64_t> s3_ambiguous_complete_verified{0};
+  std::atomic<uint64_t> s3_conditional_read_stale{0};
+  std::atomic<uint64_t> s3_deferred_single_puts{0};
+  std::atomic<uint64_t> s3_multipart_part_copies{0};
+  RenameCapabilityCache s3_rename_cap;
+  // P4-3: Shared lock-free 128-slot Hazard-Pointer S3/STS credential store.
+  std::mutex s3_creds_init_mu;
+  std::shared_ptr<HazardCredentialStore> s3_creds;
 };
 
 std::unique_ptr<ICloudDriveApi> new_google_drive_api(
@@ -1319,6 +1389,11 @@ std::unique_ptr<ICloudDriveApi> new_baidu_drive_api(
     const CloudDriveConfig &cfg, std::shared_ptr<OAuthTokenManager> tokens,
     std::unique_ptr<IHttpTransport> transport,
     std::shared_ptr<DownloadUrlCache> download_urls = nullptr,
+    std::shared_ptr<CloudProviderShared> provider_shared = nullptr);
+
+std::unique_ptr<ICloudDriveApi> new_s3_api(
+    const CloudDriveConfig &cfg, std::shared_ptr<OAuthTokenManager> tokens,
+    std::unique_ptr<IHttpTransport> transport,
     std::shared_ptr<CloudProviderShared> provider_shared = nullptr);
 
 // Parses "bytes=0-1234" (Google 308 Range header). Returns the next offset

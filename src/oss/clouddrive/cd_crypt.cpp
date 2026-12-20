@@ -957,6 +957,7 @@ class CryptCloudDriveApi : public ICloudDriveApi {
     if (r == 0 && out != nullptr) {
       transform_item_from_remote(out);
       out->size = src ? src->size() : 0;
+      out->crypt_version = static_cast<uint8_t>(enc_src.header_version());
       store_item_ver(out->id, enc_src.header_version());
     }
     return r;
@@ -971,7 +972,7 @@ class CryptCloudDriveApi : public ICloudDriveApi {
                      const std::string *expected_version = nullptr) override {
     // Keep format consistent with an existing legacy v1 item's remote name
     // prefix ("enc." vs "en2.") when replacing in place.
-    const int ver = lookup_item_ver(item.id);
+    const int ver = lookup_item_ver(item);
     EncryptingUploadSource enc_src(
         src, crypt_,
         state ? std::string_view(state->crypt_header) : std::string_view{},
@@ -983,6 +984,7 @@ class CryptCloudDriveApi : public ICloudDriveApi {
     if (r == 0 && out != nullptr) {
       transform_item_from_remote(out);
       out->size = src ? src->size() : 0;
+      out->crypt_version = static_cast<uint8_t>(enc_src.header_version());
       store_item_ver(out->id, enc_src.header_version());
     }
     return r;
@@ -990,11 +992,16 @@ class CryptCloudDriveApi : public ICloudDriveApi {
 
   int move(const DriveItem &item, const std::string &new_parent_id,
            std::string_view new_name, DriveItem *out) override {
-    const int ver = lookup_item_ver(item.id);
+    const int ver = lookup_item_ver(item);
     std::string enc_name;
     if (!crypt_->encrypt_filename(new_name, &enc_name, ver)) return -EINVAL;
     int r = inner_->move(make_remote_item(item), new_parent_id, enc_name, out);
-    if (r == 0 && out != nullptr) transform_item_from_remote(out);
+    if (r == 0 && out != nullptr) {
+      transform_item_from_remote(out);
+      if (out->crypt_version == 0) {
+        out->crypt_version = static_cast<uint8_t>(ver);
+      }
+    }
     return r;
   }
 
@@ -1022,11 +1029,16 @@ class CryptCloudDriveApi : public ICloudDriveApi {
 
   int copy(const DriveItem &src, const std::string &dst_parent_id,
            std::string_view dst_name, DriveItem *out) override {
-    const int ver = lookup_item_ver(src.id);
+    const int ver = lookup_item_ver(src);
     std::string enc_name;
     if (!crypt_->encrypt_filename(dst_name, &enc_name, ver)) return -EINVAL;
     int r = inner_->copy(make_remote_item(src), dst_parent_id, enc_name, out);
-    if (r == 0 && out != nullptr) transform_item_from_remote(out);
+    if (r == 0 && out != nullptr) {
+      transform_item_from_remote(out);
+      if (out->crypt_version == 0) {
+        out->crypt_version = static_cast<uint8_t>(ver);
+      }
+    }
     return r;
   }
 
@@ -1049,7 +1061,7 @@ class CryptCloudDriveApi : public ICloudDriveApi {
   }
   int list_versions(const DriveItem &item,
                     std::vector<DriveFileVersion> *out) override {
-    const int ver = lookup_item_ver(item.id);
+    const int ver = lookup_item_ver(item);
     int r = inner_->list_versions(make_remote_item(item), out);
     if (r == 0 && out != nullptr) {
       for (auto &v : *out) {
@@ -1201,6 +1213,13 @@ class CryptCloudDriveApi : public ICloudDriveApi {
     std::array<uint8_t, CloudDriveCrypt::kIvSize> iv{};
   };
 
+  int lookup_item_ver(const DriveItem &item) const {
+    if (item.crypt_version == 1 || item.crypt_version == 2) {
+      return static_cast<int>(item.crypt_version);
+    }
+    return lookup_item_ver(item.id);
+  }
+
   int lookup_item_ver(const std::string &id) const {
     if (!id.empty()) {
       std::lock_guard<std::mutex> lk(iv_mu_);
@@ -1213,15 +1232,34 @@ class CryptCloudDriveApi : public ICloudDriveApi {
   void store_item_ver(const std::string &id, int ver) const {
     if (id.empty() || (ver != 1 && ver != 2)) return;
     std::lock_guard<std::mutex> lk(iv_mu_);
-    if (item_ver_cache_.size() >= 8192) {
-      item_ver_cache_.clear();
+    // Evict only non-legacy default-version entries first (and cap at 65536)
+    // so legacy v1 version hints are never wiped wholesale (H21).
+    if (item_ver_cache_.size() >= 65536) {
+      const int def_ver = crypt_->format_version();
+      size_t drop_target = item_ver_cache_.size() / 2;
+      for (auto it = item_ver_cache_.begin();
+           it != item_ver_cache_.end() && drop_target > 0;) {
+        if (it->second == def_ver) {
+          it = item_ver_cache_.erase(it);
+          --drop_target;
+        } else {
+          ++it;
+        }
+      }
+      if (item_ver_cache_.size() >= 65536) {
+        size_t hard_drop = item_ver_cache_.size() / 4;
+        for (auto it = item_ver_cache_.begin();
+             it != item_ver_cache_.end() && hard_drop > 0; --hard_drop) {
+          it = item_ver_cache_.erase(it);
+        }
+      }
     }
     item_ver_cache_[id] = ver;
   }
 
   DriveItem make_remote_item(const DriveItem &plain) const {
     DriveItem rem = plain;
-    const int ver = lookup_item_ver(plain.id);
+    const int ver = lookup_item_ver(plain);
     if (!rem.is_dir && rem.size > 0) {
       rem.size = crypt_->file_encrypted_size(rem.size, ver);
     }
@@ -1244,9 +1282,12 @@ class CryptCloudDriveApi : public ICloudDriveApi {
       }
       item->name = std::move(plain);
       store_item_ver(item->id, ver);
+    } else if (item->crypt_version == 1 || item->crypt_version == 2) {
+      ver = static_cast<int>(item->crypt_version);
     } else if (!item->id.empty()) {
       ver = lookup_item_ver(item->id);
     }
+    item->crypt_version = static_cast<uint8_t>(ver);
     if (!item->is_dir) {
       const uint64_t raw_size = item->size;
       bool valid_sz = true;

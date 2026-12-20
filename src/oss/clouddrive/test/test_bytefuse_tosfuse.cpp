@@ -1,0 +1,4476 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Consolidated ByteFuse / TosFuse evolution unit test suite (P0 - P14).
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <gtest/gtest.h>
+#include <linux/fuse.h>
+#include <netinet/in.h>
+#include <openssl/evp.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <queue>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "common/access_log.h"
+#include "common/cpu_budget.h"
+#include "common/diagnostic_log.h"
+#include "common/disk_probe.h"
+#include "common/ebpf_fuse_tracer.h"
+#include "common/failpoint.h"
+#include "common/fdstore_handoff.h"
+#include "common/hazard_cred.h"
+#include "common/idle_preupload.h"
+#include "common/intrusive_mpsc.h"
+#include "common/live_config.h"
+#include "common/mmap_flat_table.h"
+#include "common/mount_manager.h"
+#include "common/mountpoint_qos.h"
+#include "common/op_hang_monitor.h"
+#include "common/persist_slot_table.h"
+#include "common/pool_monitor.h"
+#include "common/rdma_rc_transport.h"
+#include "common/rdma_verbs_abi.h"
+#include "common/sharded_histogram.h"
+#include "common/shared_staging_quota.h"
+#include "common/vduse_virtiofs_server.h"
+#include "common/virtiofs_transport.h"
+#include "fs/dir.h"
+#include "fs/inode.h"
+#include "fs/vduse_bridge.h"
+#include "fuse_adapter_ll.h"
+#include "fuse_passthrough.h"
+#include "fuse_upgrade.h"
+#include "fuse_uring_pool.h"
+#include "metric/metric_tag_schema.h"
+#include "oss/clouddrive/cd_cache_bypass.h"
+#include "oss/clouddrive/cd_hardlink.h"
+#include "oss/clouddrive/cd_http.h"
+#include "oss/clouddrive/cd_id_cache.h"
+#include "oss/clouddrive/cd_meta_writeback.h"
+#include "oss/clouddrive/cd_oauth.h"
+#include "oss/clouddrive/cd_peer_cache.h"
+#include "oss/clouddrive/cd_rdma_http.h"
+#include "oss/clouddrive/cd_read_cache.h"
+#include "oss/clouddrive/cd_readdir_cache.h"
+#include "oss/clouddrive/cd_rename_cap.h"
+#include "oss/clouddrive/cd_s3.h"
+#include "oss/clouddrive/cd_store.h"
+
+namespace OssFileSystem {
+
+// ============================================================================
+// Phase P0 (9 tests)
+// ============================================================================
+namespace clouddrive {
+namespace p0_tests {
+
+class MemUploadSource final : public UploadSource {
+ public:
+  explicit MemUploadSource(std::string data) : data_(std::move(data)) {}
+  uint64_t size() const override {
+    return data_.size();
+  }
+  ssize_t pread(void *buf, size_t n, uint64_t offset) override {
+    if (offset >= data_.size()) return 0;
+    size_t avail = std::min<size_t>(n, data_.size() - offset);
+    std::memcpy(buf, data_.data() + offset, avail);
+    return static_cast<ssize_t>(avail);
+  }
+
+ private:
+  std::string data_;
+};
+
+std::string md5_hex(std::string_view data) {
+  unsigned char dig[EVP_MAX_MD_SIZE];
+  unsigned int dlen = 0;
+  EVP_Digest(data.data(), data.size(), dig, &dlen, EVP_md5(), nullptr);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(32);
+  for (unsigned int i = 0; i < 16; ++i) {
+    out.push_back(kHex[(dig[i] >> 4) & 0xF]);
+    out.push_back(kHex[dig[i] & 0xF]);
+  }
+  return out;
+}
+
+// Lightweight programmable S3 transport mock supporting If-Match (412),
+// ambiguous CompleteMultipartUpload fault injection, x-amz-rename-source
+// responses, and HTTP metadata preservation verification.
+class ProgrammableS3Mock final : public IHttpTransport {
+ public:
+  struct Obj {
+    std::string body;
+    std::string etag;
+    std::map<std::string, std::string> headers;
+  };
+  struct MpSess {
+    std::string key;
+    std::map<std::string, std::string> headers;
+    std::map<int, std::string> parts;
+  };
+
+  explicit ProgrammableS3Mock(std::string bucket) : bucket_(std::move(bucket)) {}
+
+  void put_external(const std::string &key, std::string body,
+                    std::map<std::string, std::string> hdrs = {}) {
+    std::lock_guard<std::mutex> lk(mu_);
+    Obj o;
+    o.etag = md5_hex(body);
+    o.body = std::move(body);
+    o.headers = std::move(hdrs);
+    objects_[key] = std::move(o);
+  }
+
+  void delete_external(const std::string &key) {
+    std::lock_guard<std::mutex> lk(mu_);
+    objects_.erase(key);
+  }
+
+  bool get_object(const std::string &key, Obj *out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = objects_.find(key);
+    if (it == objects_.end()) return false;
+    if (out) *out = it->second;
+    return true;
+  }
+
+  // Fault injection controls.
+  std::atomic<bool> fail_complete_after_commit{false};
+  std::atomic<bool> fail_complete_without_commit{false};
+  std::atomic<int> native_rename_status{501};
+  std::atomic<uint64_t> native_rename_attempts{0};
+  std::atomic<uint64_t> put_object_calls{0};
+  std::atomic<uint64_t> initiate_mp_calls{0};
+  std::atomic<uint64_t> complete_mp_calls{0};
+  std::atomic<uint64_t> abort_mp_calls{0};
+  std::atomic<uint64_t> if_match_412_count{0};
+
+  int send(HttpRequest &req, HttpResponse &resp) override {
+    resp.clear();
+    std::string_view url = req.url;
+    size_t scheme_end = url.find("://");
+    size_t path_start = url.find('/', scheme_end + 3);
+    std::string_view pq =
+        path_start == std::string_view::npos ? "/" : url.substr(path_start);
+    size_t qpos = pq.find('?');
+    std::string path_str =
+        s3_url_decode(qpos == std::string_view::npos ? pq : pq.substr(0, qpos),
+                      false);
+    std::map<std::string, std::string> qmap;
+    if (qpos != std::string_view::npos) {
+      std::string_view qs = pq.substr(qpos + 1);
+      while (!qs.empty()) {
+        size_t amp = qs.find('&');
+        std::string_view pair =
+            amp == std::string_view::npos ? qs : qs.substr(0, amp);
+        size_t eq = pair.find('=');
+        if (eq == std::string_view::npos) {
+          qmap[s3_url_decode(pair, false)] = "";
+        } else {
+          qmap[s3_url_decode(pair.substr(0, eq), false)] =
+              s3_url_decode(pair.substr(eq + 1), false);
+        }
+        if (amp == std::string_view::npos) break;
+        qs.remove_prefix(amp + 1);
+      }
+    }
+
+    auto find_hdr = [&](std::string_view name) -> std::string {
+      for (const auto &h : req.headers) {
+        if (ascii_equals_ignore_case(h.name, name)) return h.value;
+      }
+      return {};
+    };
+
+    std::string bkt_pfx = "/" + bucket_;
+    if (path_str == bkt_pfx || path_str == bkt_pfx + "/") {
+      if (req.method == HttpMethod::kHead) {
+        resp.status = 200;
+        return 0;
+      }
+      if (req.method == HttpMethod::kGet && qmap.count("list-type")) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string pfx = qmap["prefix"];
+        std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
+        for (const auto &[k, o] : objects_) {
+          if (k.compare(0, pfx.size(), pfx) == 0) {
+            xml += "<Contents><Key>" + s3_xml_escape(k) + "</Key><Size>" +
+                   std::to_string(o.body.size()) + "</Size><ETag>\"" + o.etag +
+                   "\"</ETag></Contents>";
+          }
+        }
+        xml += "</ListBucketResult>";
+        resp.status = 200;
+        resp.body = std::move(xml);
+        return 0;
+      }
+      resp.status = 200;
+      return 0;
+    }
+
+    if (path_str.compare(0, bkt_pfx.size() + 1, bkt_pfx + "/") != 0) {
+      resp.status = 404;
+      return 0;
+    }
+    std::string key = path_str.substr(bkt_pfx.size() + 1);
+
+    auto read_body = [&]() -> std::string {
+      if (req.body_source && req.body_size > 0) {
+        std::string buf(static_cast<size_t>(req.body_size), '\0');
+        req.body_source->pread(&buf[0], buf.size(), req.body_offset);
+        return buf;
+      }
+      return req.body;
+    };
+
+    auto capture_meta_hdrs = [&]() -> std::map<std::string, std::string> {
+      std::map<std::string, std::string> m;
+      for (const auto &h : req.headers) {
+        std::string low = to_lower_ascii(h.name);
+        if (low == "content-type" || low == "cache-control" ||
+            low == "content-disposition" || low == "content-encoding" ||
+            low == "content-language" || low == "expires" ||
+            low == "x-amz-storage-class" ||
+            low.compare(0, 11, "x-amz-meta-") == 0) {
+          m[low] = h.value;
+        }
+      }
+      return m;
+    };
+
+    std::lock_guard<std::mutex> lk(mu_);
+
+    // Initiate multipart
+    if (req.method == HttpMethod::kPost && qmap.count("uploads")) {
+      initiate_mp_calls.fetch_add(1, std::memory_order_relaxed);
+      std::string uid = "mp-" + std::to_string(++next_uid_);
+      MpSess s;
+      s.key = key;
+      s.headers = capture_meta_hdrs();
+      uploads_[uid] = std::move(s);
+      resp.status = 200;
+      resp.body = "<InitiateMultipartUploadResult><UploadId>" + uid +
+                  "</UploadId></InitiateMultipartUploadResult>";
+      return 0;
+    }
+
+    // Upload part
+    if (req.method == HttpMethod::kPut && qmap.count("partNumber") &&
+        qmap.count("uploadId")) {
+      auto it = uploads_.find(qmap["uploadId"]);
+      if (it == uploads_.end()) {
+        resp.status = 404;
+        resp.body = "<Error><Code>NoSuchUpload</Code></Error>";
+        return 0;
+      }
+      int pn = std::atoi(qmap["partNumber"].c_str());
+      std::string data = read_body();
+      std::string et = md5_hex(data);
+      it->second.parts[pn] = std::move(data);
+      resp.status = 200;
+      resp.headers.push_back({"ETag", "\"" + et + "\""});
+      return 0;
+    }
+
+    // Complete multipart
+    if (req.method == HttpMethod::kPost && qmap.count("uploadId")) {
+      complete_mp_calls.fetch_add(1, std::memory_order_relaxed);
+      auto it = uploads_.find(qmap["uploadId"]);
+      if (it == uploads_.end()) {
+        resp.status = 404;
+        resp.body = "<Error><Code>NoSuchUpload</Code></Error>";
+        return 0;
+      }
+      if (fail_complete_without_commit.load()) {
+        resp.status = 500;
+        resp.body = "<Error><Code>InternalError</Code></Error>";
+        return 0;
+      }
+      std::string combined;
+      std::vector<std::string> petags;
+      for (const auto &[pn, data] : it->second.parts) {
+        (void)pn;
+        petags.push_back(md5_hex(data));
+        combined += data;
+      }
+      Obj o;
+      o.body = std::move(combined);
+      o.etag = s3_compute_multipart_etag(petags);
+      o.headers = std::move(it->second.headers);
+      objects_[key] = std::move(o);
+      uploads_.erase(it);
+
+      if (fail_complete_after_commit.load()) {
+        // Object is committed on server, but client receives an ambiguous error!
+        return -EIO;
+      }
+      resp.status = 200;
+      resp.body = "<CompleteMultipartUploadResult><ETag>\"" +
+                  objects_[key].etag +
+                  "\"</ETag></CompleteMultipartUploadResult>";
+      return 0;
+    }
+
+    // Abort multipart
+    if (req.method == HttpMethod::kDelete && qmap.count("uploadId")) {
+      abort_mp_calls.fetch_add(1, std::memory_order_relaxed);
+      uploads_.erase(qmap["uploadId"]);
+      resp.status = 204;
+      return 0;
+    }
+
+    // Native rename probe (POST /<dst>?rename)
+    if (req.method == HttpMethod::kPost && qmap.count("rename") &&
+        !find_hdr("x-amz-rename-source").empty()) {
+      native_rename_attempts.fetch_add(1, std::memory_order_relaxed);
+      int st = native_rename_status.load();
+      if (st == 200) {
+        std::string rsrc = s3_url_decode(find_hdr("x-amz-rename-source"), false);
+        std::string src_key = rsrc.substr(bkt_pfx.size() + 1);
+        auto sit = objects_.find(src_key);
+        if (sit == objects_.end()) {
+          resp.status = 404;
+          return 0;
+        }
+        objects_[key] = std::move(sit->second);
+        objects_.erase(sit);
+        resp.status = 200;
+        resp.headers.push_back({"ETag", "\"" + objects_[key].etag + "\""});
+        return 0;
+      }
+      resp.status = st;
+      return 0;
+    }
+
+    // CopyObject
+    if (req.method == HttpMethod::kPut &&
+        !find_hdr("x-amz-copy-source").empty()) {
+      std::string csrc = s3_url_decode(find_hdr("x-amz-copy-source"), false);
+      std::string src_key = csrc.substr(bkt_pfx.size() + 1);
+      auto sit = objects_.find(src_key);
+      if (sit == objects_.end()) {
+        resp.status = 404;
+        return 0;
+      }
+      Obj copied = sit->second;
+      if (ascii_equals_ignore_case(find_hdr("x-amz-metadata-directive"),
+                                   "REPLACE")) {
+        copied.headers = capture_meta_hdrs();
+      }
+      objects_[key] = std::move(copied);
+      resp.status = 200;
+      resp.body = "<CopyObjectResult><ETag>\"" + objects_[key].etag +
+                  "\"</ETag></CopyObjectResult>";
+      return 0;
+    }
+
+    // Single PUT
+    if (req.method == HttpMethod::kPut) {
+      put_object_calls.fetch_add(1, std::memory_order_relaxed);
+      Obj o;
+      o.body = read_body();
+      o.etag = md5_hex(o.body);
+      o.headers = capture_meta_hdrs();
+      objects_[key] = std::move(o);
+      resp.status = 200;
+      resp.headers.push_back({"ETag", "\"" + objects_[key].etag + "\""});
+      return 0;
+    }
+
+    // HEAD
+    if (req.method == HttpMethod::kHead) {
+      auto it = objects_.find(key);
+      if (it == objects_.end()) {
+        resp.status = 404;
+        return 0;
+      }
+      resp.status = 200;
+      resp.headers.push_back(
+          {"Content-Length", std::to_string(it->second.body.size())});
+      resp.headers.push_back({"ETag", "\"" + it->second.etag + "\""});
+      for (const auto &[hk, hv] : it->second.headers) {
+        resp.headers.push_back({hk, hv});
+      }
+      return 0;
+    }
+
+    // GET (Range + If-Match)
+    if (req.method == HttpMethod::kGet) {
+      auto it = objects_.find(key);
+      if (it == objects_.end()) {
+        resp.status = 404;
+        resp.body = "<Error><Code>NoSuchKey</Code></Error>";
+        return 0;
+      }
+      std::string ifm = find_hdr("If-Match");
+      if (!ifm.empty()) {
+        std::string quoted = "\"" + it->second.etag + "\"";
+        if (ifm != quoted && ifm != it->second.etag) {
+          if_match_412_count.fetch_add(1, std::memory_order_relaxed);
+          resp.status = 412;
+          resp.body = "<Error><Code>PreconditionFailed</Code></Error>";
+          return 0;
+        }
+      }
+      uint64_t total = it->second.body.size();
+      uint64_t off = 0;
+      uint64_t end = total > 0 ? total - 1 : 0;
+      std::string rng = find_hdr("Range");
+      if (rng.compare(0, 6, "bytes=") == 0) {
+        size_t dash = rng.find('-', 6);
+        off = std::strtoull(rng.substr(6, dash - 6).c_str(), nullptr, 10);
+        end = std::strtoull(rng.substr(dash + 1).c_str(), nullptr, 10);
+        if (off >= total) {
+          resp.status = 416;
+          return 0;
+        }
+        if (end >= total) end = total - 1;
+        resp.status = 206;
+        resp.headers.push_back(
+            {"Content-Range", "bytes " + std::to_string(off) + "-" +
+                                  std::to_string(end) + "/" +
+                                  std::to_string(total)});
+      } else {
+        resp.status = 200;
+      }
+      uint64_t len = (total == 0) ? 0 : (end - off + 1);
+      resp.headers.push_back({"Content-Length", std::to_string(len)});
+      resp.headers.push_back({"ETag", "\"" + it->second.etag + "\""});
+      if (req.sink) {
+        if (len > 0) {
+          req.sink->write(it->second.body.data() + off,
+                          static_cast<size_t>(len));
+          resp.sink_bytes = len;
+        }
+      } else {
+        resp.body = it->second.body.substr(off, len);
+      }
+      return 0;
+    }
+
+    // DELETE
+    if (req.method == HttpMethod::kDelete) {
+      objects_.erase(key);
+      resp.status = 204;
+      return 0;
+    }
+
+    resp.status = 400;
+    return 0;
+  }
+
+ private:
+  std::string bucket_;
+  std::mutex mu_;
+  std::unordered_map<std::string, Obj> objects_;
+  std::unordered_map<std::string, MpSess> uploads_;
+  uint64_t next_uid_ = 0;
+};
+
+CloudDriveConfig make_s3_test_cfg() {
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kS3;
+  cfg.s3_endpoint = "http://127.0.0.1:9000";
+  cfg.s3_bucket = "test-bkt";
+  cfg.s3_access_key = "ak";
+  cfg.s3_secret_key = "sk";
+  cfg.s3_region = "us-east-1";
+  cfg.s3_path_style = true;
+  cfg.s3_conditional_read = true;
+  cfg.s3_verify_ambiguous_complete = true;
+  cfg.read_cache = false;
+  cfg.file_cache_ttl_sec = 60;
+  cfg.dir_cache_ttl_sec = 60;
+  return cfg;
+}
+
+TEST(ByteFuseTosFuseP0, S3ConditionalReadSelfRefreshAndDelete) {
+  auto cfg = make_s3_test_cfg();
+  auto shared = make_cloud_drive_shared(cfg);
+  auto mock = std::make_unique<ProgrammableS3Mock>("test-bkt");
+  auto *mock_raw = mock.get();
+  mock_raw->put_external("data.bin", std::string(1000, 'A'));
+
+  auto api = new_s3_api(cfg, shared->tokens, std::move(mock),
+                        shared->provider_shared);
+  ObjStoreOptions opts;
+  CloudDriveStore store(shared, std::move(api), opts);
+
+  // 1. Prime cache with initial read.
+  std::string buf(1000, '\0');
+  struct iovec iov {
+    buf.data(), buf.size()
+  };
+  ASSERT_EQ(store.get_object_range("/data.bin", &iov, 1, 0), 1000);
+  EXPECT_EQ(buf, std::string(1000, 'A'));
+  EXPECT_EQ(shared->remote_overwrite_refreshes.load(), 0u);
+
+  // 2. External writer overwrites object with DIFFERENT (smaller) content.
+  mock_raw->put_external("data.bin", std::string(400, 'B'));
+  buf.assign(1000, '\0');
+  iov.iov_base = buf.data();
+  iov.iov_len = 1000;
+  ssize_t got = store.get_object_range("/data.bin", &iov, 1, 0);
+  EXPECT_EQ(got, 400);
+  EXPECT_EQ(buf.substr(0, 400), std::string(400, 'B'));
+  EXPECT_EQ(mock_raw->if_match_412_count.load(), 1u);
+  EXPECT_EQ(shared->provider_shared->s3_conditional_read_stale.load(), 1u);
+  EXPECT_EQ(shared->remote_overwrite_refreshes.load(), 1u);
+
+  // 3. External writer deletes object while still cached -> returns -ENOENT.
+  mock_raw->delete_external("data.bin");
+  EXPECT_EQ(store.get_object_range("/data.bin", &iov, 1, 0), -ENOENT);
+}
+
+TEST(ByteFuseTosFuseP0, S3AmbiguousCompleteMultipartHeadVerification) {
+  // Verify multipart ETag helper formula.
+  std::string p1 = md5_hex("hello");
+  std::string p2 = md5_hex("world");
+  std::string mp_etag = s3_compute_multipart_etag({p1, p2});
+  ASSERT_FALSE(mp_etag.empty());
+  EXPECT_NE(mp_etag.find("-2"), std::string::npos);
+
+  auto cfg = make_s3_test_cfg();
+  cfg.upload_cutoff = 64 * 1024;
+  cfg.upload_chunk_size = 64 * 1024;
+  cfg.upload_concurrency = 2;
+  auto shared = make_cloud_drive_shared(cfg);
+  auto mock = std::make_unique<ProgrammableS3Mock>("test-bkt");
+  auto *mock_raw = mock.get();
+  mock_raw->fail_complete_after_commit.store(true);
+
+  auto api = new_s3_api(cfg, shared->tokens, std::move(mock),
+                        shared->provider_shared);
+  set_s3_min_part_size_for_test(api.get(), 64 * 1024);
+
+  // 1. Multipart upload_new: CompleteMultipart commits then returns -EIO ->
+  // HEAD verification recovers cleanly without AbortMultipart!
+  std::string payload(160 * 1024, 'X');
+  MemUploadSource src(payload);
+  DriveItem out;
+  ASSERT_EQ(api->upload_new("/", "ambig.bin", &src, &out), 0);
+  EXPECT_EQ(out.size, payload.size());
+  EXPECT_EQ(shared->provider_shared->s3_ambiguous_complete_verified.load(), 1u);
+  EXPECT_EQ(mock_raw->abort_mp_calls.load(), 0u);
+
+  // 2. Streaming upload: same ambiguous complete recovery.
+  std::unique_ptr<StreamingUploadHandle> h;
+  ASSERT_EQ(api->begin_streaming_upload("/", "ambig_stream.bin", nullptr, 0,
+                                        64 * 1024, &h),
+            0);
+  ASSERT_EQ(h->write_chunk(payload.data(), 64 * 1024, false, nullptr), 0);
+  ASSERT_EQ(h->write_chunk(payload.data() + 64 * 1024, 64 * 1024, false,
+                           nullptr),
+            0);
+  DriveItem sout;
+  ASSERT_EQ(h->write_chunk(payload.data() + 128 * 1024, 32 * 1024, true, &sout),
+            0);
+  EXPECT_EQ(sout.size, payload.size());
+  EXPECT_EQ(shared->provider_shared->s3_ambiguous_complete_verified.load(), 2u);
+
+  // 3. Genuine server failure (not committed on server) MUST fail and abort!
+  mock_raw->fail_complete_after_commit.store(false);
+  mock_raw->fail_complete_without_commit.store(true);
+  DriveItem fail_out;
+  EXPECT_LT(api->upload_new("/", "genuine_fail.bin", &src, &fail_out), 0);
+  EXPECT_EQ(mock_raw->abort_mp_calls.load(), 1u);
+}
+
+TEST(ByteFuseTosFuseP0, NewDirCompleteNameSetEliminates404AndInvalidatesSafely) {
+  // Short 1-second file_ttl, 60-second new_dir_complete_ttl.
+  IdPathCache cache(60ULL * 1000000ULL, 1ULL * 1000000ULL);
+  cache.set_new_dir_complete_ttl_sec(60);
+
+  DriveItem dir;
+  dir.id = "/fresh";
+  dir.name = "fresh";
+  dir.is_dir = true;
+  cache.put("/fresh", dir);
+  cache.mark_new_dir_complete("/fresh");
+  EXPECT_EQ(cache.new_dir_complete_count(), 1u);
+
+  // Simulate creating 200 files inside /fresh: each pre-create lookup hits
+  // kNegative without hitting remote!
+  for (int i = 0; i < 200; ++i) {
+    std::string p = "/fresh/f" + std::to_string(i);
+    DriveItem tmp;
+    EXPECT_EQ(cache.lookup(p, &tmp), IdPathCache::LookupStatus::kNegative);
+    DriveItem f;
+    f.id = p;
+    f.name = "f" + std::to_string(i);
+    f.size = 123;
+    cache.put(p, f);
+    EXPECT_EQ(cache.lookup(p, &tmp), IdPathCache::LookupStatus::kHit);
+  }
+  EXPECT_EQ(cache.new_dir_negative_hits(), 200u);
+
+  // Erase any child immediately drops parent's new-dir complete set so absent
+  // siblings return kMiss (no risk of stale negative hits).
+  cache.erase("/fresh/f0");
+  EXPECT_EQ(cache.new_dir_complete_count(), 0u);
+  DriveItem tmp;
+  EXPECT_EQ(cache.lookup("/fresh/never_existed", &tmp),
+            IdPathCache::LookupStatus::kMiss);
+}
+
+TEST(ByteFuseTosFuseP0, RenameCapabilityCacheSkipsUnsupportedProbes) {
+  auto cfg = make_s3_test_cfg();
+  cfg.s3_try_native_rename = true;
+  auto shared = make_cloud_drive_shared(cfg);
+  auto mock = std::make_unique<ProgrammableS3Mock>("test-bkt");
+  auto *mock_raw = mock.get();
+  mock_raw->native_rename_status.store(501);
+
+  auto api = new_s3_api(cfg, shared->tokens, std::move(mock),
+                        shared->provider_shared);
+
+  for (int i = 0; i < 6; ++i) {
+    std::string src_k = "a_" + std::to_string(i);
+    mock_raw->put_external(src_k, "payload");
+    DriveItem it;
+    it.id = "/" + src_k;
+    it.parent_id = "/";
+    it.name = src_k;
+    it.size = 7;
+    DriveItem moved;
+    ASSERT_EQ(api->move(it, "/", "b_" + std::to_string(i), &moved), 0);
+  }
+  // Only the very first rename probed x-amz-rename-source; the next 5 skipped!
+  EXPECT_EQ(mock_raw->native_rename_attempts.load(), 1u);
+  EXPECT_EQ(shared->provider_shared->s3_rename_cap.skipped_probes(), 5u);
+
+  // Unit test exponential backoff on 403 Denied.
+  RenameCapabilityCache cap;
+  bool probe = false;
+  EXPECT_EQ(cap.decide("b1", &probe, 1000),
+            RenameCapabilityCache::Decision::kTryNative);
+  EXPECT_TRUE(probe);
+  cap.record_denied("b1", 1000);  // retry_after = 2000 (1s)
+  EXPECT_EQ(cap.decide("b1", &probe, 1500),
+            RenameCapabilityCache::Decision::kFallbackCopyDelete);
+  EXPECT_EQ(cap.decide("b1", &probe, 2000),
+            RenameCapabilityCache::Decision::kTryNative);
+  EXPECT_TRUE(probe);
+  // Concurrent second caller while single-flight probe is active falls back.
+  EXPECT_EQ(cap.decide("b1", &probe, 2001),
+            RenameCapabilityCache::Decision::kFallbackCopyDelete);
+  cap.record_denied("b1", 2000);  // retry_after = 4000 (2s exponential)
+  EXPECT_EQ(cap.decide("b1", &probe, 3999),
+            RenameCapabilityCache::Decision::kFallbackCopyDelete);
+  EXPECT_EQ(cap.decide("b1", &probe, 4000),
+            RenameCapabilityCache::Decision::kTryNative);
+}
+
+TEST(ByteFuseTosFuseP0, DeferredMultipartSinglePutOptimization) {
+  auto cfg = make_s3_test_cfg();
+  cfg.streaming_upload_min_parts = 3;
+  cfg.upload_chunk_size = 64 * 1024;
+  auto shared = make_cloud_drive_shared(cfg);
+  auto mock = std::make_unique<ProgrammableS3Mock>("test-bkt");
+  auto *mock_raw = mock.get();
+
+  auto api = new_s3_api(cfg, shared->tokens, std::move(mock),
+                        shared->provider_shared);
+  set_s3_min_part_size_for_test(api.get(), 64 * 1024);
+
+  // 1. 2.5 chunks (160 KiB <= 3 * 64 KiB) -> ONE single-shot PUT, 0 MPU calls!
+  std::string chunk(64 * 1024, 'M');
+  {
+    std::unique_ptr<StreamingUploadHandle> h;
+    ASSERT_EQ(api->begin_streaming_upload("/", "defer_small.bin", nullptr, 0,
+                                          64 * 1024, &h),
+              0);
+    ASSERT_EQ(h->write_chunk(chunk.data(), chunk.size(), false, nullptr), 0);
+    ASSERT_EQ(h->write_chunk(chunk.data(), chunk.size(), false, nullptr), 0);
+    DriveItem out;
+    ASSERT_EQ(h->write_chunk(chunk.data(), 32 * 1024, true, &out), 0);
+    EXPECT_EQ(out.size, 160ULL * 1024);
+  }
+  EXPECT_EQ(mock_raw->put_object_calls.load(), 1u);
+  EXPECT_EQ(mock_raw->initiate_mp_calls.load(), 0u);
+  EXPECT_EQ(shared->provider_shared->s3_deferred_single_puts.load(), 1u);
+
+  // 2. Exact 3 chunks (192 KiB) followed by final 0-byte close -> still 1 PUT!
+  {
+    std::unique_ptr<StreamingUploadHandle> h;
+    ASSERT_EQ(api->begin_streaming_upload("/", "defer_exact3.bin", nullptr, 0,
+                                          64 * 1024, &h),
+              0);
+    ASSERT_EQ(h->write_chunk(chunk.data(), chunk.size(), false, nullptr), 0);
+    ASSERT_EQ(h->write_chunk(chunk.data(), chunk.size(), false, nullptr), 0);
+    ASSERT_EQ(h->write_chunk(chunk.data(), chunk.size(), false, nullptr), 0);
+    DriveItem out;
+    ASSERT_EQ(h->write_chunk(nullptr, 0, true, &out), 0);
+    EXPECT_EQ(out.size, 192ULL * 1024);
+  }
+  EXPECT_EQ(mock_raw->put_object_calls.load(), 2u);
+  EXPECT_EQ(mock_raw->initiate_mp_calls.load(), 0u);
+  EXPECT_EQ(shared->provider_shared->s3_deferred_single_puts.load(), 2u);
+
+  // 3. 4 chunks (256 KiB > 3 * 64 KiB) -> promotes to multipart cleanly!
+  {
+    std::unique_ptr<StreamingUploadHandle> h;
+    ASSERT_EQ(api->begin_streaming_upload("/", "defer_large.bin", nullptr, 0,
+                                          64 * 1024, &h),
+              0);
+    for (int i = 0; i < 4; ++i) {
+      std::string c(64 * 1024, static_cast<char>('A' + i));
+      ASSERT_EQ(h->write_chunk(c.data(), c.size(), i == 3, nullptr), 0);
+    }
+  }
+  EXPECT_EQ(mock_raw->initiate_mp_calls.load(), 1u);
+  EXPECT_EQ(mock_raw->complete_mp_calls.load(), 1u);
+  ProgrammableS3Mock::Obj obj;
+  ASSERT_TRUE(mock_raw->get_object("defer_large.bin", &obj));
+  EXPECT_EQ(obj.body.size(), 256ULL * 1024);
+  EXPECT_EQ(obj.body[0], 'A');
+  EXPECT_EQ(obj.body[64 * 1024], 'B');
+  EXPECT_EQ(obj.body[128 * 1024], 'C');
+  EXPECT_EQ(obj.body[192 * 1024], 'D');
+}
+
+TEST(ByteFuseTosFuseP0, PreserveHttpMetaOnReplace) {
+  auto cfg = make_s3_test_cfg();
+  cfg.s3_preserve_http_meta_on_replace = true;
+  auto shared = make_cloud_drive_shared(cfg);
+  auto mock = std::make_unique<ProgrammableS3Mock>("test-bkt");
+  auto *mock_raw = mock.get();
+  mock_raw->put_external(
+      "report.bin", "old-content",
+      {{"content-type", "application/x-custom-report"},
+       {"cache-control", "public, max-age=3600"},
+       {"x-amz-storage-class", "STANDARD_IA"},
+       {"x-amz-meta-owner", "team-ai"}});
+
+  auto api = new_s3_api(cfg, shared->tokens, std::move(mock),
+                        shared->provider_shared);
+  DriveItem existing;
+  ASSERT_EQ(api->get_item("/report.bin", &existing), 0);
+
+  MemUploadSource new_src("truncated");
+  DriveItem updated;
+  ASSERT_EQ(api->upload_replace(existing, &new_src, &updated), 0);
+
+  ProgrammableS3Mock::Obj obj;
+  ASSERT_TRUE(mock_raw->get_object("report.bin", &obj));
+  EXPECT_EQ(obj.body, "truncated");
+  EXPECT_EQ(obj.headers["content-type"], "application/x-custom-report");
+  EXPECT_EQ(obj.headers["cache-control"], "public, max-age=3600");
+  EXPECT_EQ(obj.headers["x-amz-storage-class"], "STANDARD_IA");
+  EXPECT_EQ(obj.headers["x-amz-meta-owner"], "team-ai");
+}
+
+TEST(ByteFuseTosFuseP0, CpuBudgetAndCgroupParsing) {
+  EXPECT_DOUBLE_EQ(parse_cgroup_v2_cpu_max("400000 100000\n"), 4.0);
+  EXPECT_DOUBLE_EQ(parse_cgroup_v2_cpu_max("max 100000\n"), 0.0);
+  EXPECT_DOUBLE_EQ(compute_cgroup_v1_quota_cpus(250000, 100000), 2.5);
+  EXPECT_DOUBLE_EQ(compute_cgroup_v1_quota_cpus(-1, 100000), 0.0);
+
+  auto b_small = AutoResourceBudget::from_effective_cpus(2.0, false);
+  auto b_large = AutoResourceBudget::from_effective_cpus(128.0, false);
+  auto b_pool = AutoResourceBudget::from_effective_cpus(4.0, true);
+  EXPECT_GE(b_small.fuse_max_background, 64u);
+  EXPECT_GE(b_large.fuse_max_background, b_small.fuse_max_background);
+  EXPECT_GT(b_large.http_max_host_connections, b_small.http_max_host_connections);
+  EXPECT_LT(b_pool.http_max_host_connections, b_small.http_max_host_connections);
+
+  auto live = probe_effective_cpus();
+  EXPECT_GE(live.effective_cpus, 0.25);
+  EXPECT_GE(live.online_cpus, 1u);
+
+  auto cfg = make_s3_test_cfg();
+  cfg.auto_resource_budget = true;
+  auto shared = make_cloud_drive_shared(cfg);
+  std::string out = shared->handle_admin_command("cd-cpu-budget");
+  EXPECT_NE(out.find("\"auto_enabled\":true"), std::string::npos);
+  EXPECT_NE(out.find("\"effective_cpus\":"), std::string::npos);
+}
+
+TEST(ByteFuseTosFuseP0, InflightOpTrackerAndHangWatchdog) {
+  InflightOpTracker tracker;
+  tracker.start_watchdog(/*threshold_ms=*/25, /*scan_interval_ms=*/10);
+
+  {
+    InflightOpGuard guard(TrackedFuseOp::kRead, 4242, &tracker);
+    guard.set_stage(FuseOpStage::kSubmitBackend);
+    SdkStageGuard sdk(SdkRequestStage::kHttpSend, &tracker);
+    EXPECT_EQ(tracker.active_count(), 1u);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(70));
+    std::vector<HungOpSnapshot> hung;
+    size_t n = tracker.scan_hung_ops(25000, &hung);
+    ASSERT_EQ(n, 1u);
+    EXPECT_EQ(hung[0].req_id, 4242u);
+    EXPECT_EQ(hung[0].op, TrackedFuseOp::kRead);
+    EXPECT_EQ(hung[0].sdk_stage, SdkRequestStage::kHttpSend);
+
+    std::string json = tracker.format_inflight_json(25000);
+    EXPECT_NE(json.find("\"op\":\"READ\""), std::string::npos);
+    EXPECT_NE(json.find("\"sdk_stage\":\"HTTP_SEND\""), std::string::npos);
+  }
+  EXPECT_EQ(tracker.active_count(), 0u);
+  EXPECT_GE(tracker.total_hang_alerts(), 1u);
+  tracker.stop_watchdog();
+}
+
+TEST(ByteFuseTosFuseP0, SlidingCacheBypassAndDiskProbeIsolation) {
+  SlidingCacheBypass::Config bcfg;
+  bcfg.window_ms = 10000;
+  bcfg.cooldown_ms = 5000;
+  bcfg.min_samples = 4;
+  bcfg.slow_threshold_us = 50000;
+  bcfg.slow_ratio_to_partial = 0.5;
+  bcfg.fail_ratio_to_all = 0.6;
+  bcfg.partial_probe_percent = 25;
+  SlidingCacheBypass bypass(bcfg);
+
+  EXPECT_EQ(bypass.state(), SlidingCacheBypass::State::kNone);
+  // 3 slow + 2 fast = 60% slow -> kPartial.
+  bypass.record(true, 100000, 1000);
+  bypass.record(true, 100000, 1001);
+  bypass.record(true, 100000, 1002);
+  bypass.record(true, 5000, 1003);
+  bypass.record(true, 5000, 1004);
+  EXPECT_EQ(bypass.state(), SlidingCacheBypass::State::kPartial);
+  EXPECT_TRUE(bypass.suppress_prefetch());
+
+  // Deterministic bucket probing in kPartial (~25% probed, ~75% bypassed).
+  int bypassed = 0;
+  for (int i = 0; i < 200; ++i) {
+    if (bypass.should_bypass("key_" + std::to_string(i), 1500)) bypassed++;
+  }
+  EXPECT_GT(bypassed, 110);
+  EXPECT_LT(bypassed, 190);
+
+  // All failures -> kAll (100% bypass + prefetch suppressed).
+  for (int i = 0; i < 10; ++i) {
+    bypass.record(false, 200000, 2000 + i);
+  }
+  EXPECT_EQ(bypass.state(), SlidingCacheBypass::State::kAll);
+  EXPECT_TRUE(bypass.suppress_prefetch());
+  EXPECT_TRUE(bypass.should_bypass("any_key", 2100));
+
+  // Cooldown elapses -> drops back to kPartial for recovery probing.
+  (void)bypass.should_bypass("probe_key", 8000);
+  EXPECT_EQ(bypass.state(), SlidingCacheBypass::State::kPartial);
+
+  // DiskQuotaProbeService timeout isolation on hung local filesystem.
+  DiskQuotaProbeService slow_probe(
+      /*cache_ttl_ms=*/3000, /*timeout_ms=*/40,
+      [](const std::string &, uint64_t *tot, uint64_t *avail) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(180));
+        *tot = 1000;
+        *avail = 500;
+        return true;
+      });
+  auto t0 = std::chrono::steady_clock::now();
+  DiskProbeResult res = slow_probe.probe("/hung-disk");
+  auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+  EXPECT_TRUE(res.abnormal);
+  EXPECT_EQ(res.avail_bytes,
+            DiskQuotaProbeService::kConservativeFallbackAvailBytes);
+  EXPECT_LT(elapsed_ms, 150);
+  EXPECT_EQ(slow_probe.abnormal_count(), 1u);
+
+  // Healthy probe caches results.
+  DiskQuotaProbeService healthy_probe(
+      /*cache_ttl_ms=*/5000, /*timeout_ms=*/1000,
+      [](const std::string &, uint64_t *tot, uint64_t *avail) {
+        *tot = 100ULL * 1024 * 1024 * 1024;
+        *avail = 50ULL * 1024 * 1024 * 1024;
+        return true;
+      });
+  auto r1 = healthy_probe.probe("/ok-disk");
+  EXPECT_FALSE(r1.abnormal);
+  EXPECT_FALSE(r1.from_cache);
+  EXPECT_EQ(r1.avail_bytes, 50ULL * 1024 * 1024 * 1024);
+  auto r2 = healthy_probe.probe("/ok-disk");
+  EXPECT_FALSE(r2.abnormal);
+  EXPECT_TRUE(r2.from_cache);
+  EXPECT_EQ(healthy_probe.cache_hits(), 1u);
+}
+
+
+}  // namespace p0_tests
+}  // namespace clouddrive
+
+// ============================================================================
+// Phase P1 (5 tests)
+// ============================================================================
+namespace clouddrive {
+namespace p1_tests {
+
+TEST(ByteFuseTosFuseP1, OTmpfilePrefetchSpillZeroResidueAndServe) {
+  std::string dir =
+      "/tmp/ossfs2_p1_otmp_" + std::to_string(::getpid()) + "_" +
+      std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count());
+  std::filesystem::create_directories(dir);
+
+  {
+    const uint64_t bs = 64 * 1024;
+    SparseReadCache rc(dir, /*max_bytes=*/4 * 1024 * 1024, bs,
+                       /*min_free_bytes=*/0, /*fsync_writes=*/false);
+    ASSERT_EQ(rc.init(), 0);
+    ASSERT_TRUE(rc.enable_otmpfile_spill(/*max_spill_bytes=*/1024 * 1024));
+    ASSERT_TRUE(rc.otmpfile_spill_active());
+
+    const std::string key = "k_otmp_test_key";
+    const uint64_t fsize = bs * 4;
+    for (uint64_t b = 0; b < 4; ++b) {
+      std::string blk(bs, static_cast<char>('A' + b));
+      ASSERT_TRUE(
+          rc.write_prefetch_spill_block(key, fsize, b, blk.data(), blk.size()));
+    }
+    EXPECT_EQ(rc.otmpfile_spill_writes(), 4u);
+    EXPECT_EQ(rc.otmpfile_spill_cached_blocks(), 4u);
+
+    // Zero .sparse or .meta files should exist in dir!
+    size_t visible_data_files = 0;
+    for (const auto &ent : std::filesystem::directory_iterator(dir)) {
+      std::string fn = ent.path().filename().string();
+      if (fn.find(".sparse") != std::string::npos ||
+          fn.find(".meta") != std::string::npos ||
+          fn.find(".otmp") != std::string::npos) {
+        visible_data_files++;
+      }
+    }
+    EXPECT_EQ(visible_data_files, 0u);
+
+    // Cross-block read via read_to_iov served directly from anonymous O_TMPFILE.
+    std::string out(bs * 2, '\0');
+    struct iovec iv {
+      out.data(), out.size()
+    };
+    ssize_t got = rc.read_to_iov(key, fsize, bs / 2, &iv, 1);
+    ASSERT_EQ(got, static_cast<ssize_t>(out.size()));
+    EXPECT_EQ(out.substr(0, bs / 2), std::string(bs / 2, 'A'));
+    EXPECT_EQ(out.substr(bs / 2, bs), std::string(bs, 'B'));
+    EXPECT_EQ(out.substr(bs + bs / 2, bs / 2), std::string(bs / 2, 'C'));
+    EXPECT_EQ(rc.otmpfile_spill_hits(), 1u);
+
+    // Also verify read_to_fd serves from anonymous O_TMPFILE.
+    std::string dst_path = dir + "/out_fd.bin";
+    int dst_fd = ::open(dst_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    ASSERT_GE(dst_fd, 0);
+    ssize_t fd_got = rc.read_to_fd(key, fsize, dst_fd, 0, bs * 3, bs);
+    EXPECT_EQ(fd_got, static_cast<ssize_t>(bs));
+    std::string fd_buf(bs, '\0');
+    ASSERT_EQ(::pread(dst_fd, fd_buf.data(), bs, 0), static_cast<ssize_t>(bs));
+    EXPECT_EQ(fd_buf, std::string(bs, 'D'));
+    ::close(dst_fd);
+    EXPECT_EQ(rc.otmpfile_spill_hits(), 2u);
+
+    // Invalidation removes spilled blocks immediately.
+    rc.invalidate_key(key);
+    EXPECT_EQ(rc.otmpfile_spill_cached_blocks(), 0u);
+    EXPECT_EQ(rc.read_to_iov(key, fsize, 0, &iv, 1), -ENOENT);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST(ByteFuseTosFuseP1, ReaddirTenPercentEscapeReserve) {
+  IdPathCache cache(60ULL * 1000000ULL, 60ULL * 1000000ULL, /*max_entries=*/100);
+  cache.set_readdir_reserve_percent(10);  // Soft cap = 90, hard cap = 100.
+
+  DriveItem root;
+  root.id = "/";
+  root.is_dir = true;
+  cache.put("/", root);
+
+  // Fill 95 normal puts -> must stay at or below soft cap (90).
+  for (int i = 0; i < 95; ++i) {
+    DriveItem it;
+    it.id = "/n_" + std::to_string(i);
+    it.name = "n_" + std::to_string(i);
+    it.size = 10;
+    cache.put(it.id, it);
+  }
+  EXPECT_LE(cache.size(), 90u);
+  EXPECT_EQ(cache.readdir_reserve_admissions(), 0u);
+
+  // Bring map right up to 90 entries, then run sync_dir_children (Readdir)
+  // adding 8 entries -> escapes cleanly into the reserved 10% (91..98)!
+  while (cache.size() < 90) {
+    static int extra = 1000;
+    DriveItem it;
+    it.id = "/pad_" + std::to_string(extra++);
+    it.name = it.id.substr(1);
+    cache.put(it.id, it);
+  }
+  ASSERT_EQ(cache.size(), 90u);
+
+  std::vector<DriveItem> children;
+  for (int i = 0; i < 8; ++i) {
+    DriveItem c;
+    c.id = "/rd/c_" + std::to_string(i);
+    c.name = "c_" + std::to_string(i);
+    c.size = 42;
+    children.push_back(std::move(c));
+  }
+  ASSERT_TRUE(cache.sync_dir_children("/rd", children));
+  EXPECT_GT(cache.size(), 90u);
+  EXPECT_LE(cache.size(), 100u);
+  EXPECT_GE(cache.readdir_reserve_admissions(), 1u);
+}
+
+TEST(ByteFuseTosFuseP1, ShardedHistogramConcurrencyAndThroughputVsMutex) {
+  constexpr int kThreads = 16;
+  constexpr int kSamplesPerThread = 200000;
+  constexpr uint64_t kTotal =
+      static_cast<uint64_t>(kThreads) * kSamplesPerThread;
+
+  // 1. ShardedLatencyHistogram (8 shards + 32-sample TLS batching)
+  ShardedLatencyHistogram sharded;
+  auto t0 = std::chrono::steady_clock::now();
+  {
+    std::vector<std::thread> ths;
+    for (int t = 0; t < kThreads; ++t) {
+      ths.emplace_back([&, t]() {
+        for (int i = 0; i < kSamplesPerThread; ++i) {
+          uint64_t lat = ((i + t) % 50 == 0) ? 15000ULL : 400ULL;
+          sharded.record(lat);
+        }
+        sharded.flush_thread();
+      });
+    }
+    for (auto &th : ths) th.join();
+  }
+  auto sharded_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+
+  auto snap = sharded.snapshot();
+  EXPECT_EQ(snap.total_count, kTotal);
+  EXPECT_LE(snap.p50_us(), 500u);
+  EXPECT_GE(snap.p99_us(), 10000u);
+
+  // 2. Baseline single-mutex histogram
+  std::mutex mu;
+  std::array<uint64_t, ShardedLatencyHistogram::kNumBuckets> mbuckets{};
+  uint64_t mtotal = 0;
+  auto t1 = std::chrono::steady_clock::now();
+  {
+    std::vector<std::thread> ths;
+    for (int t = 0; t < kThreads; ++t) {
+      ths.emplace_back([&, t]() {
+        for (int i = 0; i < kSamplesPerThread; ++i) {
+          uint64_t lat = ((i + t) % 100 == 0) ? 15000ULL : 400ULL;
+          size_t b = ShardedLatencyHistogram::bucket_index(lat);
+          std::lock_guard<std::mutex> lk(mu);
+          mbuckets[b]++;
+          mtotal++;
+        }
+      });
+    }
+    for (auto &th : ths) th.join();
+  }
+  auto mutex_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - t1)
+                      .count();
+  EXPECT_EQ(mtotal, kTotal);
+  double speedup =
+      sharded_us > 0 ? static_cast<double>(mutex_us) / sharded_us : 1.0;
+  std::printf(
+      "[P1-BENCH] ShardedHistogram (16T x 200k = 3.2M): sharded=%lld us "
+      "(%.1f Mops/s) vs mutex=%lld us (%.1f Mops/s) -> %.2fx speedup\n",
+      static_cast<long long>(sharded_us),
+      static_cast<double>(kTotal) / std::max<long long>(1, sharded_us),
+      static_cast<long long>(mutex_us),
+      static_cast<double>(kTotal) / std::max<long long>(1, mutex_us), speedup);
+  EXPECT_GT(speedup, 2.0);
+}
+
+struct MpscTestNode {
+  MpscTestNode *mpsc_next = nullptr;
+  uint32_t producer = 0;
+  uint32_t seq = 0;
+};
+
+TEST(ByteFuseTosFuseP1, IntrusiveMpscFifoOrderAndThroughputVsMutex) {
+  constexpr uint32_t kProducers = 8;
+  constexpr uint32_t kItemsPerProducer = 100000;
+  constexpr uint64_t kTotal =
+      static_cast<uint64_t>(kProducers) * kItemsPerProducer;
+
+  std::vector<std::vector<MpscTestNode>> pools(kProducers);
+  for (uint32_t p = 0; p < kProducers; ++p) {
+    pools[p].resize(kItemsPerProducer);
+    for (uint32_t i = 0; i < kItemsPerProducer; ++i) {
+      pools[p][i].producer = p;
+      pools[p][i].seq = i;
+    }
+  }
+
+  IntrusiveMpscQueue<MpscTestNode> q;
+  std::vector<uint32_t> expected_seq(kProducers, 0);
+  uint64_t consumed = 0;
+
+  auto t0 = std::chrono::steady_clock::now();
+  std::vector<std::thread> prods;
+  for (uint32_t p = 0; p < kProducers; ++p) {
+    prods.emplace_back([&, p]() {
+      for (uint32_t i = 0; i < kItemsPerProducer; ++i) {
+        q.push(&pools[p][i]);
+      }
+    });
+  }
+  while (consumed < kTotal) {
+    MpscTestNode *head = q.steal_all_fifo();
+    if (!head) {
+      std::this_thread::yield();
+      continue;
+    }
+    while (head) {
+      ASSERT_LT(head->producer, kProducers);
+      ASSERT_EQ(head->seq, expected_seq[head->producer]);
+      expected_seq[head->producer]++;
+      consumed++;
+      head = head->mpsc_next;
+    }
+  }
+  for (auto &th : prods) th.join();
+  auto mpsc_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count();
+  EXPECT_EQ(consumed, kTotal);
+
+  // Baseline mutex std::queue
+  std::mutex mu;
+  std::queue<MpscTestNode *> mq;
+  uint64_t mconsumed = 0;
+  auto t1 = std::chrono::steady_clock::now();
+  std::vector<std::thread> mprods;
+  for (uint32_t p = 0; p < kProducers; ++p) {
+    mprods.emplace_back([&, p]() {
+      for (uint32_t i = 0; i < kItemsPerProducer; ++i) {
+        std::lock_guard<std::mutex> lk(mu);
+        mq.push(&pools[p][i]);
+      }
+    });
+  }
+  while (mconsumed < kTotal) {
+    std::vector<MpscTestNode *> batch;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      while (!mq.empty()) {
+        batch.push_back(mq.front());
+        mq.pop();
+      }
+    }
+    if (batch.empty()) {
+      std::this_thread::yield();
+    } else {
+      mconsumed += batch.size();
+    }
+  }
+  for (auto &th : mprods) th.join();
+  auto mutex_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - t1)
+                      .count();
+  double speedup =
+      mpsc_us > 0 ? static_cast<double>(mutex_us) / mpsc_us : 1.0;
+  std::printf(
+      "[P1-BENCH] IntrusiveMPSC (8P->1C, 800k items): mpsc=%lld us "
+      "(%.1f Mops/s) vs mutex=%lld us (%.1f Mops/s) -> %.2fx speedup\n",
+      static_cast<long long>(mpsc_us),
+      static_cast<double>(kTotal) / std::max<long long>(1, mpsc_us),
+      static_cast<long long>(mutex_us),
+      static_cast<double>(kTotal) / std::max<long long>(1, mutex_us), speedup);
+}
+
+TEST(ByteFuseTosFuseP1, OnlineDiagnosticsAccessLogPeekAndMemPurge) {
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kS3;
+  cfg.s3_endpoint = "http://127.0.0.1:9000";
+  cfg.s3_bucket = "diag-bkt";
+  cfg.s3_access_key = "ak";
+  cfg.s3_secret_key = "sk";
+  auto shared = make_cloud_drive_shared(cfg);
+
+  // 1. AccessLog off -> on -> record -> dump -> off
+  FuseAccessLog::global().disable();
+  FuseAccessLog::global().clear();
+  FuseAccessLog::global().record(TrackedFuseOp::kRead, 2, 4096, 150, 0);
+  EXPECT_EQ(FuseAccessLog::global().dump_recent().size(), 0u);
+
+  std::string en = shared->handle_admin_command("cd-accesslog 30");
+  EXPECT_NE(en.find("\"active\":true"), std::string::npos);
+  FuseAccessLog::global().record(TrackedFuseOp::kRead, 2, 4096, 150, 0);
+  FuseAccessLog::global().record(TrackedFuseOp::kWrite, 3, 8192, 320, 0);
+  std::string dump = shared->handle_admin_command("cd-accesslog dump 10");
+  EXPECT_NE(dump.find("\"op\":\"READ\""), std::string::npos);
+  EXPECT_NE(dump.find("\"op\":\"WRITE\""), std::string::npos);
+  std::string off = shared->handle_admin_command("cd-accesslog off");
+  EXPECT_NE(off.find("\"active\":false"), std::string::npos);
+
+  // 2. Non-blocking cd-inode-peek (present / negative / absent / new_dir_set)
+  DriveItem d;
+  d.id = "/d1";
+  d.name = "d1";
+  d.is_dir = true;
+  shared->id_cache->put("/d1", d);
+  shared->id_cache->mark_new_dir_complete("/d1");
+
+  DriveItem f;
+  f.id = "/d1/a.bin";
+  f.name = "a.bin";
+  f.size = 9876;
+  f.version = "etag-abc";
+  shared->id_cache->put("/d1/a.bin", f);
+
+  std::string p_hit = shared->handle_admin_command("cd-inode-peek /d1/a.bin");
+  EXPECT_NE(p_hit.find("\"status\":\"present\""), std::string::npos);
+  EXPECT_NE(p_hit.find("\"size\":9876"), std::string::npos);
+  EXPECT_NE(p_hit.find("\"in_new_dir_set\":true"), std::string::npos);
+
+  std::string p_abs = shared->handle_admin_command("cd-inode-peek /d1/missing");
+  EXPECT_NE(p_abs.find("\"status\":\"absent\""), std::string::npos);
+  EXPECT_NE(p_abs.find("\"in_new_dir_set\":true"), std::string::npos);
+
+  // 3. cd-mem-purge trims cache + malloc_trim(0)
+  for (int i = 0; i < 100; ++i) {
+    DriveItem x;
+    x.id = "/bulk/f_" + std::to_string(i);
+    x.name = "f_" + std::to_string(i);
+    x.size = 100;
+    shared->id_cache->put(x.id, x);
+  }
+  std::string purge = shared->handle_admin_command("cd-mem-purge 0.5");
+  EXPECT_NE(purge.find("\"rss_before_kb\":"), std::string::npos);
+  EXPECT_NE(purge.find("\"rss_after_kb\":"), std::string::npos);
+  EXPECT_NE(purge.find("\"evicted_entries\":"), std::string::npos);
+}
+
+
+}  // namespace p1_tests
+}  // namespace clouddrive
+
+// ============================================================================
+// Phase P2 (3 tests)
+// ============================================================================
+namespace p2_tests {
+
+TEST(ByteFuseTosFuseP2, MmapPersistSlotTableDualCopyTornRecoveryAndMonotonicId) {
+  std::string path =
+      "/tmp/ossfs2_p2_persist_" + std::to_string(::getpid()) + "_" +
+      std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()) +
+      ".mmap";
+  ::unlink(path.c_str());
+
+  uint64_t wm_before_crash = 0;
+  {
+    MmapPersistSlotTable tbl;
+    ASSERT_EQ(tbl.open_or_create(path, 256), 0);
+    ASSERT_TRUE(tbl.is_open());
+
+    // Write 30 entries and update /f_0 twice so copy[1] holds seq=1 (size=111)
+    // and copy[0] holds seq=2 (size=222).
+    for (int i = 0; i < 30; ++i) {
+      PersistedNodeRecord rec;
+      rec.nodeid = tbl.allocate_nodeid();
+      rec.size = static_cast<uint64_t>(100 + i);
+      rec.path = "/f_" + std::to_string(i);
+      rec.etag = "etag_" + std::to_string(i);
+      ASSERT_TRUE(tbl.upsert(rec));
+    }
+    PersistedNodeRecord updated;
+    updated.nodeid = 2;
+    updated.size = 222;
+    updated.path = "/f_0";
+    updated.etag = "etag_0_v2";
+    ASSERT_TRUE(tbl.upsert(updated));  // writes copy[0] with seq=2
+
+    // Remove /f_29 cleanly.
+    ASSERT_TRUE(tbl.remove_by_path("/f_29"));
+    EXPECT_EQ(tbl.active_slot_count(), 29u);
+
+    // Simulate mid-write SIGKILL tearing copy[0] (the newer seq=2 copy) of /f_0!
+    ASSERT_TRUE(tbl.corrupt_copy_for_test("/f_0", 0));
+    wm_before_crash = tbl.nodeid_watermark();
+    tbl.close();
+  }
+
+  // Re-open simulating post-SIGKILL restart:
+  //   - Torn copy[0] of /f_0 must be skipped; intact sibling copy[1] (size=100,
+  //     etag_0) MUST be recovered!
+  //   - /f_29 must stay removed.
+  //   - Next allocated nodeid MUST be >= wm_before_crash (zero ID collision!).
+  {
+    MmapPersistSlotTable tbl2;
+    ASSERT_EQ(tbl2.open_or_create(path, 256), 0);
+    EXPECT_EQ(tbl2.recovered_slot_count(), 29u);
+    EXPECT_GE(tbl2.torn_copies_skipped(), 1u);
+
+    bool found_f0 = false;
+    bool found_f29 = false;
+    for (const auto &r : tbl2.recovered_records()) {
+      if (r.path == "/f_0") {
+        found_f0 = true;
+        EXPECT_EQ(r.size, 100u);
+        EXPECT_EQ(r.etag, "etag_0");
+      }
+      if (r.path == "/f_29") {
+        found_f29 = true;
+      }
+    }
+    EXPECT_TRUE(found_f0);
+    EXPECT_FALSE(found_f29);
+
+    uint64_t next_id = tbl2.allocate_nodeid();
+    EXPECT_GE(next_id, wm_before_crash);
+    tbl2.close();
+  }
+  ::unlink(path.c_str());
+}
+
+TEST(ByteFuseTosFuseP2, UpgradeCapabilityVectorNegotiationAndRoundTrip) {
+  std::string path =
+      "/tmp/ossfs2_p2_upcaps_" + std::to_string(::getpid()) + ".json";
+  ::unlink(path.c_str());
+
+  FuseUpgradeState st;
+  st.capabilities = UpgradeCapabilityVector::current();
+  st.capabilities.required_caps = UpgradeCapabilityVector::kCapPersistSlotTable;
+  st.next_nodeid = 777;
+  std::string err;
+  ASSERT_TRUE(save_upgrade_state_file(path, st, &err)) << err;
+
+  FuseUpgradeState loaded;
+  ASSERT_TRUE(load_upgrade_state_file(path, &loaded, &err)) << err;
+  EXPECT_EQ(loaded.capabilities.state_format_ver, 2u);
+  EXPECT_EQ(loaded.capabilities.required_caps,
+            UpgradeCapabilityVector::kCapPersistSlotTable);
+
+  // 1. Compatible current binary accepts.
+  std::string reason;
+  EXPECT_TRUE(check_upgrade_capability_compatibility(
+      loaded.capabilities, UpgradeCapabilityVector::current(), &reason));
+
+  // 2. Incompatible format downgrade rejected cleanly.
+  UpgradeCapabilityVector older_target = UpgradeCapabilityVector::current();
+  older_target.state_format_ver = 1;
+  EXPECT_FALSE(check_upgrade_capability_compatibility(loaded.capabilities,
+                                                      older_target, &reason));
+  EXPECT_NE(reason.find("state_format_ver"), std::string::npos);
+
+  // 3. Target missing required capability bit rejected cleanly.
+  UpgradeCapabilityVector missing_cap_target = UpgradeCapabilityVector::current();
+  missing_cap_target.supported_caps &=
+      ~UpgradeCapabilityVector::kCapPersistSlotTable;
+  EXPECT_FALSE(check_upgrade_capability_compatibility(
+      loaded.capabilities, missing_cap_target, &reason));
+  EXPECT_NE(reason.find("required upgrade capability"), std::string::npos);
+
+  // 4. Legacy v1 state file without "capabilities" still loads cleanly!
+  {
+    std::ofstream ofs(path);
+    ofs << "{\"version\": 1, \"proto_major\": 7, \"proto_minor\": 38, "
+           "\"next_nodeid\": 10}\n";
+  }
+  FuseUpgradeState v1_loaded;
+  ASSERT_TRUE(load_upgrade_state_file(path, &v1_loaded, &err)) << err;
+  EXPECT_EQ(v1_loaded.next_nodeid, 10u);
+  EXPECT_TRUE(check_upgrade_capability_compatibility(
+      v1_loaded.capabilities, UpgradeCapabilityVector::current(), &reason));
+
+  ::unlink(path.c_str());
+}
+
+TEST(ByteFuseTosFuseP2, MountpointQosAccuracyDualDimAndOversizedBypass) {
+  MountpointQosController qos;
+  using Dim = MountpointQosController::Dim;
+
+  // 1. Oversized-request safe bypass (never deadlocks when request > burst).
+  qos.configure(Dim::kReadBw, /*rate=*/2 * 1024 * 1024,
+                /*burst=*/256 * 1024);
+  auto t0 = std::chrono::steady_clock::now();
+  qos.acquire_single(Dim::kReadBw, 1024 * 1024);  // 1 MiB > 256 KiB burst!
+  auto over_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count();
+  EXPECT_LT(over_ms, 50);
+  EXPECT_EQ(qos.oversized_bypasses(), 1u);
+
+  // 2. Bandwidth throttling accuracy: 20 MiB/s rate, 512 KiB burst ->
+  //    transfer 6 MiB in 64 KiB chunks -> expect ~275-350ms (rate ~18-22 MiB/s).
+  qos.reset_all();
+  qos.configure(Dim::kReadBw, 20ULL * 1024 * 1024, 512ULL * 1024);
+  auto t1 = std::chrono::steady_clock::now();
+  constexpr size_t kChunks = 96;  // 96 * 64 KiB = 6 MiB
+  for (size_t i = 0; i < kChunks; ++i) {
+    qos.acquire_dual(Dim::kReadIops, 1, Dim::kReadBw, 64 * 1024);
+  }
+  auto bw_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - t1)
+                   .count();
+  double eff_mib_s = (6.0 * 1000.0) / std::max<long long>(1, bw_ms);
+  std::printf(
+      "[P2-BENCH] QoS ReadBw target=20.0 MiB/s -> measured=%.2f MiB/s "
+      "(elapsed=%lld ms, throttled_ops=%llu)\n",
+      eff_mib_s, static_cast<long long>(bw_ms),
+      static_cast<unsigned long long>(qos.throttled_ops()));
+  EXPECT_GE(eff_mib_s, 15.0);
+  EXPECT_LE(eff_mib_s, 25.0);
+  EXPECT_GT(qos.throttled_ops(), 0u);
+
+  // 3. Dual-dimension (IOPS + BW) where IOPS is the tighter bottleneck:
+  //    200 IOPS (burst=10) + 100 MiB/s BW -> 50 ops should take ~200ms.
+  qos.reset_all();
+  qos.configure(Dim::kWriteIops, 200, 10);
+  qos.configure(Dim::kWriteBw, 100ULL * 1024 * 1024, 10ULL * 1024 * 1024);
+  auto t2 = std::chrono::steady_clock::now();
+  for (int i = 0; i < 50; ++i) {
+    qos.acquire_dual(Dim::kWriteIops, 1, Dim::kWriteBw, 4096);
+  }
+  auto iops_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - t2)
+                     .count();
+  EXPECT_GE(iops_ms, 140);
+  EXPECT_LE(iops_ms, 400);
+
+  // 4. Runtime admin spec parsing via CloudDriveShared::handle_admin_command.
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kS3;
+  cfg.s3_endpoint = "http://127.0.0.1:9000";
+  cfg.s3_bucket = "qos-bkt";
+  cfg.s3_access_key = "ak";
+  cfg.s3_secret_key = "sk";
+  auto shared = clouddrive::make_cloud_drive_shared(cfg);
+  std::string set_res = shared->handle_admin_command(
+      "cd-qos set read_bw=31457280:1048576 meta_read_iops=500");
+  EXPECT_NE(set_res.find("\"enabled\":true"), std::string::npos);
+  EXPECT_NE(set_res.find("\"rate\":31457280"), std::string::npos);
+  std::string rst_res = shared->handle_admin_command("cd-qos reset");
+  EXPECT_NE(rst_res.find("\"enabled\":false"), std::string::npos);
+}
+
+
+}  // namespace p2_tests
+
+// ============================================================================
+// Phase P3 (6 tests)
+// ============================================================================
+namespace clouddrive {
+namespace p3_tests {
+
+std::string p3_md5_hex(std::string_view data) {
+  unsigned char dig[EVP_MAX_MD_SIZE];
+  unsigned int dlen = 0;
+  EVP_Digest(data.data(), data.size(), dig, &dlen, EVP_md5(), nullptr);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(32);
+  for (unsigned int i = 0; i < 16; ++i) {
+    out.push_back(kHex[(dig[i] >> 4) & 0xF]);
+    out.push_back(kHex[dig[i] & 0xF]);
+  }
+  return out;
+}
+
+class P3S3Mock final : public IHttpTransport {
+ public:
+  struct MpSess {
+    std::string key;
+    std::map<int, std::string> parts;
+  };
+
+  explicit P3S3Mock(std::string bucket) : bucket_(std::move(bucket)) {}
+
+  void seed(const std::string &key, std::string data) {
+    std::lock_guard<std::mutex> lk(mu_);
+    objects_[key] = std::move(data);
+  }
+
+  std::string get_obj(const std::string &key) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = objects_.find(key);
+    return it == objects_.end() ? std::string() : it->second;
+  }
+
+  int send(HttpRequest &req, HttpResponse &resp) override {
+    resp.clear();
+    if (req.body_source != nullptr && req.body.empty() && req.body_size >= 4096) {
+      zero_copy_source_uploads.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Parse path & query.
+    size_t scheme = req.url.find("://");
+    size_t pstart = (scheme == std::string::npos) ? 0 : req.url.find('/', scheme + 3);
+    std::string path_q = (pstart == std::string::npos) ? "/" : req.url.substr(pstart);
+    std::string path = path_q;
+    std::string query;
+    size_t qpos = path_q.find('?');
+    if (qpos != std::string::npos) {
+      path = path_q.substr(0, qpos);
+      query = path_q.substr(qpos + 1);
+    }
+    std::string prefix = "/" + bucket_;
+    std::string key;
+    if (path.size() > prefix.size() + 1 && path.compare(0, prefix.size(), prefix) == 0) {
+      key = path.substr(prefix.size() + 1);
+    }
+
+    auto find_hdr = [&](std::string_view name) -> std::string {
+      for (const auto &h : req.headers) {
+        if (strcasecmp(h.name.c_str(), std::string(name).c_str()) == 0) {
+          return h.value;
+        }
+      }
+      return {};
+    };
+    auto read_body = [&]() -> std::string {
+      if (req.body_source && req.body_size > 0) {
+        std::string buf(static_cast<size_t>(req.body_size), '\0');
+        ssize_t n = req.body_source->pread(buf.data(), buf.size(), req.body_offset);
+        if (n >= 0) buf.resize(static_cast<size_t>(n));
+        return buf;
+      }
+      return req.body;
+    };
+
+    std::lock_guard<std::mutex> lk(mu_);
+    if (req.method == HttpMethod::kHead && key.empty()) {
+      head_bucket_calls.fetch_add(1, std::memory_order_relaxed);
+      resp.status = 200;
+      return 0;
+    }
+    if (req.method == HttpMethod::kHead) {
+      auto it = objects_.find(key);
+      if (it == objects_.end()) {
+        resp.status = 404;
+        return 0;
+      }
+      resp.status = 200;
+      resp.headers.push_back({"Content-Length", std::to_string(it->second.size())});
+      resp.headers.push_back({"ETag", "\"" + p3_md5_hex(it->second) + "\""});
+      return 0;
+    }
+    if (req.method == HttpMethod::kPost && query.find("uploads") != std::string::npos) {
+      std::string uid = "mp-" + std::to_string(++next_uid_);
+      sessions_[uid] = MpSess{key, {}};
+      resp.status = 200;
+      resp.body = "<InitiateMultipartUploadResult><UploadId>" + uid +
+                  "</UploadId></InitiateMultipartUploadResult>";
+      return 0;
+    }
+    if (req.method == HttpMethod::kPut && query.find("uploadId=") != std::string::npos) {
+      size_t u = query.find("uploadId=");
+      size_t uend = query.find('&', u);
+      std::string uid = query.substr(u + 9, uend == std::string::npos ? std::string::npos : uend - (u + 9));
+      size_t p = query.find("partNumber=");
+      size_t pend = query.find('&', p);
+      int pnum = std::stoi(query.substr(p + 11, pend == std::string::npos ? std::string::npos : pend - (p + 11)));
+
+      std::string copy_src = find_hdr("x-amz-copy-source");
+      std::string part_data;
+      if (!copy_src.empty()) {
+        part_copy_calls.fetch_add(1, std::memory_order_relaxed);
+        std::string skey = copy_src;
+        std::string pfx = "/" + bucket_ + "/";
+        if (skey.compare(0, pfx.size(), pfx) == 0) skey = skey.substr(pfx.size());
+        auto oit = objects_.find(skey);
+        if (oit == objects_.end()) {
+          resp.status = 404;
+          return 0;
+        }
+        std::string range = find_hdr("x-amz-copy-source-range");
+        if (range.compare(0, 6, "bytes=") == 0) {
+          size_t dash = range.find('-', 6);
+          uint64_t r0 = std::stoull(range.substr(6, dash - 6));
+          uint64_t r1 = std::stoull(range.substr(dash + 1));
+          if (r1 < oit->second.size() && r0 <= r1) {
+            part_data = oit->second.substr(static_cast<size_t>(r0),
+                                           static_cast<size_t>(r1 - r0 + 1));
+          }
+        } else {
+          part_data = oit->second;
+        }
+        std::string et = p3_md5_hex(part_data);
+        sessions_[uid].parts[pnum] = std::move(part_data);
+        resp.status = 200;
+        resp.body = "<CopyPartResult><ETag>\"" + et + "\"</ETag></CopyPartResult>";
+        return 0;
+      }
+
+      part_upload_calls.fetch_add(1, std::memory_order_relaxed);
+      part_data = read_body();
+      std::string et = p3_md5_hex(part_data);
+      sessions_[uid].parts[pnum] = std::move(part_data);
+      resp.status = 200;
+      resp.headers.push_back({"ETag", "\"" + et + "\""});
+      return 0;
+    }
+    if (req.method == HttpMethod::kPost && query.find("uploadId=") != std::string::npos) {
+      size_t u = query.find("uploadId=");
+      size_t uend = query.find('&', u);
+      std::string uid = query.substr(u + 9, uend == std::string::npos ? std::string::npos : uend - (u + 9));
+      auto sit = sessions_.find(uid);
+      if (sit == sessions_.end()) {
+        resp.status = 404;
+        return 0;
+      }
+      std::string combined;
+      std::vector<std::string> petags;
+      for (const auto &kv : sit->second.parts) {
+        petags.push_back(p3_md5_hex(kv.second));
+        combined += kv.second;
+      }
+      std::string metag = s3_compute_multipart_etag(petags);
+      objects_[sit->second.key] = std::move(combined);
+      sessions_.erase(sit);
+      resp.status = 200;
+      resp.body = "<CompleteMultipartUploadResult><ETag>\"" + metag +
+                  "\"</ETag></CompleteMultipartUploadResult>";
+      return 0;
+    }
+    if (req.method == HttpMethod::kDelete && query.find("uploadId=") != std::string::npos) {
+      size_t u = query.find("uploadId=");
+      std::string uid = query.substr(u + 9);
+      sessions_.erase(uid);
+      resp.status = 204;
+      return 0;
+    }
+    if (req.method == HttpMethod::kPut) {
+      std::string body = read_body();
+      std::string et = p3_md5_hex(body);
+      objects_[key] = std::move(body);
+      resp.status = 200;
+      resp.headers.push_back({"ETag", "\"" + et + "\""});
+      return 0;
+    }
+    resp.status = 400;
+    return 0;
+  }
+
+  std::atomic<uint64_t> zero_copy_source_uploads{0};
+  std::atomic<uint64_t> part_copy_calls{0};
+  std::atomic<uint64_t> part_upload_calls{0};
+  std::atomic<uint64_t> head_bucket_calls{0};
+
+ private:
+  std::string bucket_;
+  std::mutex mu_;
+  uint64_t next_uid_ = 0;
+  std::map<std::string, std::string> objects_;
+  std::map<std::string, MpSess> sessions_;
+};
+
+TEST(ByteFuseTosFuseP3, InflightOpSlotTransferAcrossThreads) {
+  InflightOpTracker tracker;
+  int detached = -1;
+  {
+    InflightOpGuard guard(TrackedFuseOp::kRead, 777, &tracker);
+    ASSERT_GE(guard.slot(), 0);
+    detached = guard.detach_slot();
+    EXPECT_EQ(guard.slot(), -1);
+    EXPECT_EQ(InflightOpTracker::current_thread_slot(), -1);
+  }
+  // Slot must still be active after caller guard destructed!
+  EXPECT_EQ(tracker.active_count(), 1u);
+
+  std::thread worker([&]() {
+    ScopedSlotAttach attach(detached, /*take_ownership=*/true, &tracker);
+    SdkStageGuard stage(SdkRequestStage::kHttpRecv, &tracker);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    std::vector<HungOpSnapshot> hung;
+    ASSERT_EQ(tracker.scan_hung_ops(5000, &hung), 1u);
+    EXPECT_EQ(hung[0].req_id, 777u);
+    EXPECT_EQ(hung[0].sdk_stage, SdkRequestStage::kHttpRecv);
+  });
+  worker.join();
+  EXPECT_EQ(tracker.active_count(), 0u);
+}
+
+TEST(ByteFuseTosFuseP3, ShardedHistogramMultiInstanceAndColdStartVisibility) {
+  ShardedLatencyHistogram h1, h2, h3, h4;
+  // Cold start (< 32 samples) should be immediately visible in snapshot().
+  h1.record(200);
+  h2.record(800);
+  h3.record(4000);
+  h4.record(15000);
+  EXPECT_EQ(h1.snapshot().total_count, 1u);
+  EXPECT_EQ(h2.snapshot().total_count, 1u);
+  EXPECT_EQ(h3.snapshot().total_count, 1u);
+  EXPECT_EQ(h4.snapshot().total_count, 1u);
+
+  // Interleaved multi-histogram recording across 4 instances on one thread.
+  for (int i = 0; i < 200; ++i) {
+    h1.record(150);
+    h2.record(750);
+    h3.record(3500);
+    h4.record(20000);
+  }
+  h1.flush_thread();
+  h2.flush_thread();
+  h3.flush_thread();
+  h4.flush_thread();
+  EXPECT_EQ(h1.snapshot().total_count, 201u);
+  EXPECT_EQ(h2.snapshot().total_count, 201u);
+  EXPECT_EQ(h3.snapshot().total_count, 201u);
+  EXPECT_EQ(h4.snapshot().total_count, 201u);
+}
+
+TEST(ByteFuseTosFuseP3, DiskQuotaProbeMultiPathConcurrentAndForceRefresh) {
+  std::atomic<uint64_t> counter{1};
+  DiskQuotaProbeService svc(
+      5000, 1000, [&](const std::string &path, uint64_t *t, uint64_t *a) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
+        *t = 1000000ULL;
+        *a = (path == "/a" ? 100000ULL : (path == "/b" ? 200000ULL : 300000ULL)) + seq;
+        return true;
+      });
+
+  DiskProbeResult ra, rb, rc;
+  std::thread t1([&]() { ra = svc.probe("/a"); });
+  std::thread t2([&]() { rb = svc.probe("/b"); });
+  std::thread t3([&]() { rc = svc.probe("/c"); });
+  t1.join();
+  t2.join();
+  t3.join();
+
+  EXPECT_FALSE(ra.abnormal);
+  EXPECT_FALSE(rb.abnormal);
+  EXPECT_FALSE(rc.abnormal);
+  EXPECT_EQ(svc.abnormal_count(), 0u);
+  EXPECT_GE(ra.avail_bytes, 100000u);
+  EXPECT_GE(rb.avail_bytes, 200000u);
+  EXPECT_GE(rc.avail_bytes, 300000u);
+
+  // Cached hit vs force_refresh bypass.
+  auto ra_cached = svc.probe("/a", false);
+  EXPECT_TRUE(ra_cached.from_cache);
+  EXPECT_EQ(ra_cached.avail_bytes, ra.avail_bytes);
+
+  auto ra_fresh = svc.probe("/a", true);
+  EXPECT_FALSE(ra_fresh.from_cache);
+  EXPECT_GT(ra_fresh.avail_bytes, ra.avail_bytes);
+}
+
+TEST(ByteFuseTosFuseP3, FuseUringAsyncPoolLockFreeMpscStress) {
+  FuseUringAsyncPool pool;
+  pool.start(4);
+  constexpr int kProducers = 8;
+  constexpr int kPerProducer = 1000;
+  std::atomic<int> completed{0};
+  std::vector<std::thread> prods;
+  for (int p = 0; p < kProducers; ++p) {
+    prods.emplace_back([&]() {
+      for (int i = 0; i < kPerProducer; ++i) {
+        ASSERT_TRUE(pool.try_submit([&]() {
+          completed.fetch_add(1, std::memory_order_relaxed);
+        }));
+      }
+    });
+  }
+  for (auto &th : prods) th.join();
+  pool.stop_and_drain();
+  EXPECT_EQ(completed.load(), kProducers * kPerProducer);
+  EXPECT_EQ(pool.stats().in_flight, 0u);
+}
+
+TEST(ByteFuseTosFuseP3, MountpointQosStopInterruptsBlockedWaiter) {
+  MountpointQosController qos;
+  qos.configure(MountpointQosController::Dim::kReadBw, 1024, 1024);
+  // Drain initial burst.
+  qos.acquire_single(MountpointQosController::Dim::kReadBw, 1024);
+
+  auto t0 = std::chrono::steady_clock::now();
+  std::thread waiter([&]() {
+    // Needs 1 full second at 1024 B/s unless interrupted by stop().
+    qos.acquire_single(MountpointQosController::Dim::kReadBw, 1024);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  qos.stop();
+  waiter.join();
+  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count();
+  EXPECT_LT(ms, 250);
+  qos.resume();
+  qos.reset_all();
+}
+
+TEST(ByteFuseTosFuseP3, S3UploadPartCopyMultipartCopyAndZeroCopyUpload) {
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kS3;
+  cfg.s3_endpoint = "http://127.0.0.1:9000";
+  cfg.s3_bucket = "p3-bucket";
+  cfg.s3_access_key = "ak";
+  cfg.s3_secret_key = "sk";
+  cfg.s3_path_style = true;
+  cfg.s3_unsigned_payload = true;
+  cfg.upload_concurrency = 4;
+
+  auto mock = std::make_unique<P3S3Mock>("p3-bucket");
+  auto *raw_mock = mock.get();
+  std::string orig(64 * 1024, 'A');
+  for (size_t i = 0; i < orig.size(); ++i) {
+    orig[i] = static_cast<char>('A' + (i % 26));
+  }
+  raw_mock->seed("big.bin", orig);
+
+  auto shared = std::make_shared<CloudProviderShared>();
+  auto api = new_s3_api(cfg, nullptr, std::move(mock), shared);
+  set_s3_min_part_size_for_test(api.get(), 16 * 1024);
+  set_s3_multipart_copy_threshold_for_test(api.get(), 32 * 1024);
+
+  // 1. Multipart UploadPartCopy triggered automatically on S3Api::copy() > threshold.
+  DriveItem src;
+  src.id = "/big.bin";
+  src.parent_id = "/";
+  src.name = "big.bin";
+  src.size = orig.size();
+  DriveItem dst;
+  ASSERT_EQ(api->copy(src, "/", "big_copied.bin", &dst), 0);
+  EXPECT_EQ(raw_mock->get_obj("big_copied.bin"), orig);
+  EXPECT_GE(raw_mock->part_copy_calls.load(), 4u);
+  EXPECT_GE(shared->s3_multipart_part_copies.load(), 4u);
+
+  // 2. Low-level S3 MPU partial rewrite: copy first 16 KiB + overwrite second 16 KiB!
+  std::string uid, key, tok;
+  ASSERT_EQ(api->s3_init_multipart("/big.bin", &uid, &key, &tok), 0);
+  std::string et1, et2;
+  ASSERT_EQ(api->s3_upload_part_copy(key, key, uid, 1, 0, 16 * 1024 - 1, &et1), 0);
+  std::string patch(16 * 1024, 'Z');
+  struct iovec iv {
+    patch.data(), patch.size()
+  };
+  IovecUploadSource src_patch(&iv, 1);
+  ASSERT_EQ(api->s3_upload_part_source(key, uid, 2, &src_patch, 0, patch.size(), &et2), 0);
+  std::string final_et;
+  ASSERT_EQ(api->s3_complete_multipart(key, uid, tok, 32 * 1024, {et1, et2}, &final_et), 0);
+  EXPECT_EQ(raw_mock->get_obj("big.bin"), orig.substr(0, 16 * 1024) + patch);
+
+  // 3. Streaming upload large inline body uses zero-copy IovecUploadSource!
+  std::unique_ptr<StreamingUploadHandle> sh;
+  ASSERT_EQ(api->begin_streaming_upload("/", "stream.bin", nullptr, 0, 16 * 1024, &sh), 0);
+  std::string chunk1(16 * 1024, 'X');
+  std::string chunk2(8 * 1024, 'Y');
+  DriveItem sout;
+  ASSERT_EQ(sh->write_chunk(chunk1.data(), chunk1.size(), false, nullptr), 0);
+  ASSERT_EQ(sh->write_chunk(chunk2.data(), chunk2.size(), true, &sout), 0);
+  EXPECT_EQ(raw_mock->get_obj("stream.bin"), chunk1 + chunk2);
+  EXPECT_GE(raw_mock->zero_copy_source_uploads.load(), 2u);
+}
+
+
+}  // namespace p3_tests
+}  // namespace clouddrive
+
+// ============================================================================
+// Phase P4 (4 tests)
+// ============================================================================
+namespace clouddrive {
+namespace p4_tests {
+
+TEST(ByteFuseTosFuseP4, HazardCredentialStoreConcurrentReadersAndHotReload) {
+  HazardCredentialStore store(
+      S3CredentialsSnapshot{"ak-init", "sk-init", "tok-0", 1});
+
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> total_reads{0};
+  std::vector<std::thread> readers;
+  for (int t = 0; t < 8; ++t) {
+    readers.emplace_back([&]() {
+      uint64_t last_ver = 0;
+      while (!stop.load(std::memory_order_acquire)) {
+        auto g = store.acquire();
+        ASSERT_TRUE(static_cast<bool>(g));
+        EXPECT_GE(g->version, last_ver);
+        EXPECT_FALSE(g->access_key.empty());
+        EXPECT_FALSE(g->secret_key.empty());
+        last_ver = g->version;
+        total_reads.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+
+  for (int i = 1; i <= 50; ++i) {
+    store.publish("ak-" + std::to_string(i), "sk-" + std::to_string(i),
+                  "tok-" + std::to_string(i));
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+  stop.store(true, std::memory_order_release);
+  for (auto &th : readers) th.join();
+  EXPECT_GT(total_reads.load(), 1000u);
+  EXPECT_EQ(store.current_version(), 51u);
+  EXPECT_EQ(store.reloads_ok(), 50u);
+
+  // JSON file reload (AWS STS keys + malformed fallback retains last-good).
+  std::string path =
+      "/tmp/ossfs2_p4_creds_" + std::to_string(::getpid()) + ".json";
+  {
+    std::ofstream ofs(path);
+    ofs << R"({"AccessKeyId":"AKIA_NEW","SecretAccessKey":"SECRET_NEW","SessionToken":"STS_TOKEN_99"})";
+  }
+  std::string err;
+  ASSERT_TRUE(store.reload_from_json_file(path, &err)) << err;
+  {
+    auto g = store.acquire();
+    EXPECT_EQ(g->access_key, "AKIA_NEW");
+    EXPECT_EQ(g->secret_key, "SECRET_NEW");
+    EXPECT_EQ(g->session_token, "STS_TOKEN_99");
+  }
+
+  // Malformed file must fail cleanly and retain last-good credentials!
+  {
+    std::ofstream ofs(path);
+    ofs << R"({"broken_json": true})";
+  }
+  EXPECT_FALSE(store.reload_from_json_file(path, &err));
+  EXPECT_EQ(store.reloads_failed(), 1u);
+  {
+    auto g = store.acquire();
+    EXPECT_EQ(g->access_key, "AKIA_NEW");
+    EXPECT_EQ(g->secret_key, "SECRET_NEW");
+  }
+  ::unlink(path.c_str());
+}
+
+TEST(ByteFuseTosFuseP4, MetadataWritebackCacheCoalescingBarriersAndBudget) {
+  std::mutex mu;
+  std::map<std::string, int64_t> flushed_mtimes;
+  std::atomic<int> flush_calls{0};
+
+  {
+    MetadataWritebackCache wb(
+        [&](const std::string &path, int64_t mtime_ms, int64_t) -> int {
+          flush_calls.fetch_add(1, std::memory_order_relaxed);
+          std::lock_guard<std::mutex> lk(mu);
+          flushed_mtimes[path] = mtime_ms;
+          return 0;
+        },
+        /*flush_delay_ms=*/80, /*max_memory_bytes=*/4096);
+
+    // 1. Coalesce 50 rapid set_times updates on /hot.bin into ONE backend RPC.
+    for (int i = 1; i <= 50; ++i) {
+      ASSERT_TRUE(wb.enqueue_times("/hot.bin", 1700000000000LL + i * 1000LL, 0));
+    }
+    // 2. Enqueue + retire deleted path -> must NEVER flush to backend!
+    ASSERT_TRUE(wb.enqueue_times("/deleted.bin", 1700000999000LL, 0));
+    wb.retire_path("/deleted.bin");
+
+    // 3. Explicit drain_path barrier flushes /hot.bin synchronously.
+    ASSERT_EQ(wb.drain_path("/hot.bin"), 0);
+    auto st = wb.stats();
+    EXPECT_EQ(st.enqueued, 2u);
+    EXPECT_EQ(st.coalesced, 49u);
+    EXPECT_EQ(st.retired, 1u);
+    EXPECT_EQ(st.flushed, 1u);
+    EXPECT_EQ(flush_calls.load(), 1);
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      EXPECT_EQ(flushed_mtimes["/hot.bin"], 1700000050000LL);
+      EXPECT_EQ(flushed_mtimes.count("/deleted.bin"), 0u);
+    }
+
+    // 4. Memory budget cap (80% of 4096 = 3276 B): filling beyond cap returns false.
+    bool rejected = false;
+    for (int i = 0; i < 64; ++i) {
+      std::string p = "/budget_test_file_with_long_name_" + std::to_string(i);
+      if (!wb.enqueue_times(p, 1700000000000LL, 0)) {
+        rejected = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(rejected);
+  }
+}
+
+TEST(ByteFuseTosFuseP4, IdPathCacheBatchInsertReaddirReserveAndFastEviction) {
+  IdPathCache cache(60ULL * 1000000, 60ULL * 1000000, /*max_entries=*/100);
+  cache.set_readdir_reserve_percent(10);
+
+  uint64_t gen = cache.dir_generation("/dir");
+  std::vector<std::pair<std::string, DriveItem>> batch;
+  for (int i = 0; i < 95; ++i) {
+    DriveItem it;
+    it.id = "/dir/f" + std::to_string(i);
+    it.name = "f" + std::to_string(i);
+    it.size = 4096;
+    batch.emplace_back(it.id, it);
+  }
+  size_t n = cache.put_batch_if_gen("/dir", batch, gen, /*is_readdir=*/true);
+  EXPECT_EQ(n, 95u);
+  EXPECT_GT(cache.readdir_reserve_admissions(), 0u);
+
+  // Stale generation must be rejected cleanly.
+  cache.erase("/dir/f0");
+  EXPECT_EQ(cache.put_batch_if_gen("/dir", batch, gen, true), 0u);
+
+  // Trigger O(N) nth_element eviction past max_entries=100.
+  for (int i = 100; i < 160; ++i) {
+    DriveItem it;
+    it.id = "/dir/f" + std::to_string(i);
+    it.name = "f" + std::to_string(i);
+    cache.put(it.id, it, false);
+  }
+  EXPECT_LE(cache.size(), 100u);
+}
+
+TEST(ByteFuseTosFuseP4, InodeEpochsAtomicHiddenAndConfigRoundTrip) {
+  struct timespec now {
+    1700000000, 0
+  };
+  FileInode fin(42, "test.bin", 1024, now, InodeType::kFile, false, 1, nullptr,
+                CompactEtag("etag1"));
+  EXPECT_FALSE(fin.is_hidden.load());
+  fin.is_hidden.store(true, std::memory_order_release);
+  EXPECT_TRUE(fin.is_hidden.load());
+
+  uint64_t e0 = fin.current_object_epoch();
+  EXPECT_TRUE(fin.is_object_epoch_current(e0));
+  uint64_t e1 = fin.renew_object_epoch();
+  EXPECT_EQ(e1, e0 + 1);
+  EXPECT_FALSE(fin.is_object_epoch_current(e0));
+  EXPECT_TRUE(fin.is_object_epoch_current(e1));
+
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kS3;
+  cfg.s3_endpoint = "http://127.0.0.1:9000";
+  cfg.s3_bucket = "b";
+  cfg.s3_access_key = "ak";
+  cfg.s3_secret_key = "sk";
+  cfg.s3_credentials_file = "/etc/ossfs/sts.json";
+  cfg.async_meta_writeback = true;
+  cfg.s3_complete_dir_cache = true;
+  std::string js = cfg.to_json();
+  CloudDriveConfig parsed;
+  std::string err;
+  ASSERT_EQ(parse_cloud_drive_config(js, &parsed, &err), 0) << err;
+  EXPECT_EQ(parsed.s3_credentials_file, "/etc/ossfs/sts.json");
+  EXPECT_TRUE(parsed.async_meta_writeback);
+  EXPECT_TRUE(parsed.s3_complete_dir_cache);
+}
+
+
+}  // namespace p4_tests
+}  // namespace clouddrive
+
+// ============================================================================
+// Phase P5 (5 tests)
+// ============================================================================
+namespace clouddrive {
+namespace p5_tests {
+
+TEST(ByteFuseTosFuseP5, PoolHealthJainFairnessStallAndOpAmplification) {
+  EXPECT_NEAR(PoolHealthMonitor::compute_jain_fairness({100, 100, 100, 100}),
+              1.0, 1e-6);
+  EXPECT_NEAR(PoolHealthMonitor::compute_jain_fairness({100, 0, 0, 0}), 0.25,
+              1e-6);
+
+  PoolHealthMonitor mon;
+  mon.configure_lanes(4);
+  for (int i = 0; i < 4; ++i) {
+    mon.mark_busy(i);
+    mon.mark_done(i);
+  }
+  mon.mark_busy(2);
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  auto snap = mon.snapshot(/*stall_threshold_ms=*/15);
+  EXPECT_EQ(snap.lanes, 4u);
+  EXPECT_EQ(snap.total_completed, 4u);
+  EXPECT_EQ(snap.active_lanes, 1u);
+  EXPECT_EQ(snap.stalled_lanes, 1u);
+  EXPECT_GE(snap.max_no_progress_ms, 15u);
+  EXPECT_NEAR(snap.jain_fairness, 1.0, 1e-6);
+  mon.mark_done(2);
+
+  OpAmplificationRecorder::global().record_list(2, 200);
+  OpAmplificationRecorder::global().record_rename_dir(40);
+  auto j = OpAmplificationRecorder::global().format_json(60000);
+  EXPECT_NE(j.find("\"jain_fairness\":"), std::string::npos);
+  EXPECT_NE(j.find("\"list_calls\":"), std::string::npos);
+}
+
+TEST(ByteFuseTosFuseP5, DiagnosticLogSanitizeAndThrottledErrorGate) {
+  // Suppresses raw JSON/XML backend payloads.
+  std::string raw_json = R"({"error":{"code":"Internal","detail":"secret"}})";
+  EXPECT_EQ(diagnostic_log::sanitize(raw_json),
+            "<backend payload omitted; bytes=" +
+                std::to_string(raw_json.size()) + ">");
+
+  // Redacts sensitive credential/token diagnostics.
+  EXPECT_EQ(diagnostic_log::sanitize("failed auth: Authorization: Bearer xyz"),
+            "<sensitive diagnostic omitted>");
+  EXPECT_EQ(diagnostic_log::sanitize("bad x-amz-security-token=abc"),
+            "<sensitive diagnostic omitted>");
+
+  // Escapes control characters (\r, \n) to prevent log forging.
+  std::string injected = "line1\r\nFAKE_LOG_LINE";
+  std::string cleaned = diagnostic_log::sanitize(injected);
+  EXPECT_EQ(cleaned.find('\n'), std::string::npos);
+  EXPECT_NE(cleaned.find("\\x0d\\x0a"), std::string::npos);
+
+  // UTF-8 safe truncation does not split a 3-byte Chinese character.
+  std::string utf8 = "你好世界测试字符串";  // 27 bytes (9 chars x 3 bytes)
+  std::string trunc = diagnostic_log::sanitize(utf8, 10);
+  EXPECT_EQ(trunc, "你好世...(truncated)");
+
+  // First-hit immediate + periodic time-gated CAS throttle.
+  diagnostic_log::ThrottledErrorGate gate(/*interval_ms=*/50,
+                                          /*sample_every=*/10);
+  uint64_t occ = 0;
+  EXPECT_TRUE(gate.should_log(&occ));
+  EXPECT_EQ(occ, 1u);
+  for (int i = 2; i <= 10; ++i) {
+    EXPECT_FALSE(gate.should_log(&occ));  // Within 50ms interval
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  for (int i = 11; i <= 19; ++i) {
+    EXPECT_FALSE(gate.should_log(&occ));
+  }
+  EXPECT_TRUE(gate.should_log(&occ));  // 20th hit after interval elapsed
+  EXPECT_EQ(occ, 20u);
+}
+
+TEST(ByteFuseTosFuseP5, MetricTagSchemaCompileTimeCardinalityGuard) {
+  constexpr auto s = Metric::MetricTagSchemaFor("ossfs2_fuse_op_latency_us");
+  static_assert(s.tag_count == 3, "expected 3 whitelisted tags");
+  static_assert(s.allows_tag("op"), "op must be allowed");
+  static_assert(!s.allows_tag("path"), "unbounded path must be rejected");
+  static_assert(!s.allows_tag("nodeid"), "unbounded nodeid must be rejected");
+
+  auto normalized = s.sanitize_tags(
+      {{"op", "read"}, {"path", "/secret/12345"}, {"nodeid", "9999"}});
+  ASSERT_EQ(normalized.size(), 3u);
+  EXPECT_EQ(normalized[0].first, "op");
+  EXPECT_EQ(normalized[0].second, "read");
+  EXPECT_EQ(normalized[1].first, "transport");
+  EXPECT_EQ(normalized[1].second, "fuse");
+  EXPECT_EQ(normalized[2].first, "result");
+  EXPECT_EQ(normalized[2].second, "ok");
+}
+
+TEST(ByteFuseTosFuseP5, LiveConfigRangeValidationAndFailpoints) {
+  LiveConfigRegistry reg;
+  int64_t cur = 8;
+  reg.register_int(
+      "test_conc", 1, 32, [&]() { return cur; }, [&](int64_t v) { cur = v; });
+
+  std::string err;
+  EXPECT_TRUE(reg.set("test_conc", 16, &err));
+  EXPECT_EQ(cur, 16);
+  EXPECT_FALSE(reg.set("test_conc", 0, &err));
+  EXPECT_NE(err.find("out of range"), std::string::npos);
+  EXPECT_FALSE(reg.set("test_conc", 64, &err));
+  EXPECT_EQ(cur, 16);
+  EXPECT_NE(reg.format_list_json().find("\"test_conc\""), std::string::npos);
+
+  FailpointRegistry fp;
+  EXPECT_EQ(fp.evaluate("s3.put"), 0);
+  fp.set("s3.put", FailpointRegistry::Action::kReturnErrno, -EIO, /*times=*/2);
+  EXPECT_EQ(fp.evaluate("s3.put"), -EIO);
+  EXPECT_EQ(fp.evaluate("s3.put"), -EIO);
+  EXPECT_EQ(fp.evaluate("s3.put"), 0);  // Exhausted after 2 hits
+  EXPECT_EQ(fp.hit_count("s3.put"), 2u);
+  fp.clear_all();
+  EXPECT_EQ(fp.evaluate("s3.put"), 0);
+}
+
+TEST(ByteFuseTosFuseP5, HardlinkRegistryProtocolAndMaxLinkGuard) {
+  std::vector<std::string> raw = {"/dir/a,b.txt", "/dir/100%.bin"};
+  std::string enc = HardlinkRegistry::encode_refs(raw);
+  auto dec = HardlinkRegistry::decode_refs(enc);
+  EXPECT_EQ(dec, raw);
+
+  HardlinkRegistry reg;
+  std::string gid;
+  std::vector<std::string> refs;
+  ASSERT_EQ(reg.register_link("/a.bin", "/b.bin", &gid, &refs), 0);
+  EXPECT_EQ(refs.size(), 2u);
+  EXPECT_EQ(reg.link_count("/a.bin"), 2u);
+  EXPECT_EQ(reg.link_count("/b.bin"), 2u);
+
+  // Fill up to kMaxLinkCount (32), then 33rd link must fail with -EMLINK.
+  for (size_t i = 2; i < HardlinkRegistry::kMaxLinkCount; ++i) {
+    ASSERT_EQ(reg.register_link("/a.bin", "/l_" + std::to_string(i), &gid, &refs),
+              0);
+  }
+  EXPECT_EQ(reg.link_count("/a.bin"), HardlinkRegistry::kMaxLinkCount);
+  EXPECT_EQ(reg.register_link("/a.bin", "/overflow", &gid, &refs), -EMLINK);
+
+  auto rem = reg.unregister_path("/a.bin");
+  EXPECT_EQ(rem.size(), HardlinkRegistry::kMaxLinkCount - 1);
+  EXPECT_EQ(reg.link_count("/b.bin"), HardlinkRegistry::kMaxLinkCount - 1);
+}
+
+
+}  // namespace p5_tests
+}  // namespace clouddrive
+
+// ============================================================================
+// Phase P6 (4 tests)
+// ============================================================================
+namespace clouddrive {
+namespace p6_tests {
+
+class TempDirGuard {
+ public:
+  explicit TempDirGuard(const std::string &prefix) {
+    path_ = "/tmp/" + prefix + "_" + std::to_string(::getpid()) + "_" +
+            std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+    std::filesystem::create_directories(path_);
+  }
+  ~TempDirGuard() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+  const std::string &path() const { return path_; }
+
+ private:
+  std::string path_;
+};
+
+// P6-1: Verify lock-free ::open() + evicted ::close() outside SparseReadCache::mu_
+// under heavy multi-threaded concurrent reads across >kMaxPooledReadFds entries.
+TEST(ByteFuseTosFuseP6Test, ReadCacheLockFreeOpenConcurrency) {
+  TempDirGuard tmp("p6_rc_lockfree");
+  constexpr uint64_t kBlock = 64 * 1024;
+  SparseReadCache cache(tmp.path(), 64ULL * 1024 * 1024, kBlock, 0, false);
+  ASSERT_EQ(cache.init(), 0);
+
+  // Populate 96 distinct entries (> kMaxPooledReadFds = 64) to exercise both
+  // lock-free ::open() and lock-free pooled FD eviction ::close().
+  constexpr int kEntries = 96;
+  std::vector<uint8_t> payload(kBlock);
+  for (int i = 0; i < kEntries; ++i) {
+    std::fill(payload.begin(), payload.end(), static_cast<uint8_t>(i + 1));
+    std::string key = "obj_" + std::to_string(i);
+    ASSERT_EQ(cache.write_aligned_blocks(key, key, kBlock, 0, payload.data(),
+                                         kBlock),
+              0);
+  }
+
+  std::atomic<int> errors{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&, t]() {
+      std::vector<uint8_t> buf(kBlock);
+      for (int iter = 0; iter < 40; ++iter) {
+        int idx = (t * 13 + iter * 7) % kEntries;
+        std::string key = "obj_" + std::to_string(idx);
+        struct iovec iv {
+          buf.data(), buf.size()
+        };
+        ssize_t n = cache.read_to_iov(key, kBlock, 0, &iv, 1);
+        if (n != static_cast<ssize_t>(kBlock) ||
+            buf[0] != static_cast<uint8_t>(idx + 1) ||
+            buf[kBlock - 1] != static_cast<uint8_t>(idx + 1)) {
+          errors.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto &th : threads) th.join();
+
+  EXPECT_EQ(errors.load(), 0);
+  EXPECT_GE(cache.lockfree_fd_opens(), static_cast<uint64_t>(kEntries));
+  EXPECT_EQ(cache.hits(), 8ULL * 40ULL);
+}
+
+// P6-2: HardlinkRegistry cold-restart lazy rebuild + monotonic group ID advance
+// + deterministic sorted peer ordering.
+TEST(ByteFuseTosFuseP6Test, HardlinkRestartLazyRebuildAndOrder) {
+  HardlinkRegistry reg;
+  // Simulate cold restart discovering remote S3 HEAD metadata for hl-42.
+  std::vector<std::string> remote_refs = {"/dir/z_alias", "/dir/a_orig",
+                                          "/dir/m_alias"};
+  EXPECT_TRUE(reg.restore_from_remote_meta("/dir/m_alias", "hl-42", remote_refs));
+  // Idempotent second restore returns false (no redundant mutation).
+  EXPECT_FALSE(
+      reg.restore_from_remote_meta("/dir/a_orig", "hl-42", remote_refs));
+
+  EXPECT_EQ(reg.restored_groups(), 1u);
+  EXPECT_EQ(reg.group_id_for("/dir/a_orig"), "hl-42");
+  EXPECT_EQ(reg.group_id_for("/dir/z_alias"), "hl-42");
+  EXPECT_EQ(reg.link_count("/dir/a_orig"), 3u);
+
+  // Peers must be sorted deterministically to guarantee deadlock-free multi-key
+  // propagation across concurrent writers.
+  auto peers = reg.peer_paths("/dir/m_alias");
+  ASSERT_EQ(peers.size(), 3u);
+  EXPECT_EQ(peers[0], "/dir/a_orig");
+  EXPECT_EQ(peers[1], "/dir/m_alias");
+  EXPECT_EQ(peers[2], "/dir/z_alias");
+
+  // New hardlink groups created after restart must NOT collide with hl-42.
+  std::string new_gid;
+  std::vector<std::string> new_refs;
+  ASSERT_EQ(reg.register_link("/other/f1", "/other/f2", &new_gid, &new_refs), 0);
+  EXPECT_EQ(new_gid, "hl-43");
+
+  reg.record_peer_sync();
+  EXPECT_EQ(reg.peer_syncs(), 1u);
+}
+
+// P6-3: Async DNS event-driven wakeup (zero 5ms polling), cached IP seed/lookup
+// for libcurl CURLOPT_RESOLVE, and libcurl async DNS capability probe.
+TEST(ByteFuseTosFuseP6Test, AsyncDnsEventWakeupAndCurlResolveFeed) {
+  SharedEndpointResolver resolver(60ULL * 1000 * 1000);
+  resolver.seed_host_ips("rustfs-node.internal", {"10.131.124.91", "10.131.124.92"});
+
+  std::string ip;
+  ASSERT_TRUE(resolver.lookup_cached_ip("rustfs-node.internal", true, false, &ip));
+  EXPECT_TRUE(ip == "10.131.124.91" || ip == "10.131.124.92");
+
+  // Resolve localhost asynchronously via event-driven condvar wakeup (must
+  // complete well under 500ms and never burn 5ms polling loops).
+  std::string lo_ip;
+  auto t0 = std::chrono::steady_clock::now();
+  bool resolved = resolver.resolve_host_async("localhost", true, true, &lo_ip,
+                                              5ULL * 1000 * 1000);
+  auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+  EXPECT_TRUE(resolved);
+  EXPECT_FALSE(lo_ip.empty());
+  EXPECT_LT(dt_ms, 500);
+  EXPECT_GE(resolver.event_wakeups(), 1u);
+
+  // Verify libcurl async DNS probe runs cleanly and reports ares/threaded status.
+  std::string ares_ver;
+  bool async_dns = curl_async_dns_supported(&ares_ver);
+  if (curl_http_transport_supported()) {
+    // Most Linux distros build libcurl with threaded-resolver or c-ares.
+    if (async_dns) {
+      EXPECT_FALSE(ares_ver.empty());
+    }
+  }
+}
+
+// P6-4: End-to-end systemd FDSTORE=1 AF_UNIX SOCK_DGRAM SCM_RIGHTS handoff +
+// LISTEN_FDS / LISTEN_FDNAMES startup FD recovery.
+TEST(ByteFuseTosFuseP6Test, SystemdFdstoreScmRightsAndRecovery) {
+  TempDirGuard tmp("p6_fdstore");
+  std::string sock_path = tmp.path() + "/notify.sock";
+
+  int srv = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  ASSERT_GE(srv, 0);
+  struct sockaddr_un addr {};
+  socklen_t addr_len = 0;
+  ASSERT_TRUE(build_notify_sockaddr(sock_path, &addr, &addr_len));
+  ASSERT_EQ(::bind(srv, reinterpret_cast<struct sockaddr *>(&addr), addr_len), 0);
+
+  // Create a pipe whose read-end simulates an open /dev/fuse descriptor.
+  int pfd[2] = {-1, -1};
+  ASSERT_EQ(::pipe2(pfd, O_CLOEXEC), 0);
+  const char kMarker[] = "FUSE_FDSTORE_LIVE_TOKEN";
+  ASSERT_EQ(::write(pfd[1], kMarker, sizeof(kMarker) - 1),
+            static_cast<ssize_t>(sizeof(kMarker) - 1));
+
+  std::string err;
+  ASSERT_TRUE(fdstore_send_fuse_fd(pfd[0], kDefaultFuseFdStoreName, sock_path,
+                                   &err))
+      << err;
+
+  std::string payload;
+  int recv_fd = -1;
+  ASSERT_TRUE(fdstore_recv_message(srv, &payload, &recv_fd, 2000));
+  EXPECT_NE(payload.find("FDSTORE=1\n"), std::string::npos);
+  EXPECT_NE(payload.find("FDNAME=ossfs2-fuse-dev\n"), std::string::npos);
+  ASSERT_GE(recv_fd, 0);
+
+  // Verify the received FD points to the exact same kernel open file object!
+  char rbuf[64] = {};
+  ASSERT_EQ(::read(recv_fd, rbuf, sizeof(kMarker) - 1),
+            static_cast<ssize_t>(sizeof(kMarker) - 1));
+  EXPECT_EQ(std::string(rbuf, sizeof(kMarker) - 1), kMarker);
+
+  // Test READY=1 notification without FD.
+  ASSERT_TRUE(fdstore_notify_ready("mounted", sock_path, &err)) << err;
+  std::string ready_payload;
+  int no_fd = -2;
+  ASSERT_TRUE(fdstore_recv_message(srv, &ready_payload, &no_fd, 2000));
+  EXPECT_NE(ready_payload.find("READY=1\n"), std::string::npos);
+  EXPECT_EQ(no_fd, -1);
+
+  // Test LISTEN_FDS / LISTEN_FDNAMES recovery logic using recv_fd as fd_base+1.
+  std::string pid_str = std::to_string(::getpid());
+  int recovered = fdstore_recover_fuse_fd(
+      kDefaultFuseFdStoreName, pid_str.c_str(), "2",
+      "other-sock:ossfs2-fuse-dev", recv_fd - 1);
+  EXPECT_EQ(recovered, recv_fd);
+
+  // Wrong PID must be rejected.
+  int wrong_pid = fdstore_recover_fuse_fd(
+      kDefaultFuseFdStoreName, "99999999", "2",
+      "other-sock:ossfs2-fuse-dev", recv_fd - 1);
+  EXPECT_EQ(wrong_pid, -1);
+
+  ::close(recv_fd);
+  ::close(pfd[0]);
+  ::close(pfd[1]);
+  ::close(srv);
+}
+
+
+}  // namespace p6_tests
+}  // namespace clouddrive
+
+// ============================================================================
+// Phase P7 (3 tests)
+// ============================================================================
+namespace clouddrive {
+namespace p7_tests {
+
+class TempDirGuard {
+ public:
+  explicit TempDirGuard(const std::string &prefix) {
+    path_ = "/tmp/" + prefix + "_" + std::to_string(::getpid()) + "_" +
+            std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+    std::filesystem::create_directories(path_);
+  }
+  ~TempDirGuard() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+  const std::string &path() const { return path_; }
+
+ private:
+  std::string path_;
+};
+
+// P7-1: Foreground ScopedOrdinaryOp strictly pauses idle pre-upload; releasing
+// foreground wakes workers via SYS_futex; rewritten parts fail generation guard.
+TEST(ByteFuseTosFuseP7Test, IdlePreuploadForegroundPriorityAndGenGuard) {
+  IdlePreuploadScheduler sched(12);  // N=12 -> idle cap = max(1, 12/4) = 3
+  EXPECT_EQ(sched.snapshot().max_idle_workers, 3u);
+  sched.start(3);
+
+  auto tracker = std::make_shared<PartVersionTracker>();
+  std::atomic<int> executed{0};
+
+  // Hold a foreground ordinary op -> submitted idle tasks MUST NOT execute yet.
+  {
+    IdlePreuploadScheduler::ScopedOrdinaryOp fg(&sched);
+    for (uint32_t p = 1; p <= 4; ++p) {
+      auto [ug, pg] = tracker->snapshot_part(p);
+      IdlePreuploadScheduler::Task t;
+      t.part_num = p;
+      t.snap_upload_gen = ug;
+      t.snap_part_gen = pg;
+      t.tracker = tracker;
+      t.execute = [p, &executed](std::string *etag_out) {
+        executed.fetch_add(1, std::memory_order_relaxed);
+        *etag_out = "etag-p" + std::to_string(p);
+        return 0;
+      };
+      ASSERT_TRUE(sched.submit(std::move(t)));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(executed.load(), 0);  // Strict foreground priority!
+
+    // Rewrite part 2 BEFORE foreground ends -> must be skipped BEFORE I/O!
+    tracker->bump_part_generation(2);
+  }
+  // Leaving ScopedOrdinaryOp triggers SYS_futex wakeup automatically.
+  ASSERT_TRUE(sched.drain_for_test(3000));
+  EXPECT_EQ(executed.load(), 3);  // Parts 1, 3, 4 executed; part 2 skipped!
+  EXPECT_EQ(tracker->committed_count(), 3u);
+  std::string et;
+  EXPECT_TRUE(tracker->get_committed_etag(1, &et));
+  EXPECT_EQ(et, "etag-p1");
+  EXPECT_FALSE(tracker->get_committed_etag(2, &et));
+
+  // Simulate mid-flight rewrite on part 5 (generation bumps WHILE executing).
+  auto [ug5, pg5] = tracker->snapshot_part(5);
+  IdlePreuploadScheduler::Task t5;
+  t5.part_num = 5;
+  t5.snap_upload_gen = ug5;
+  t5.snap_part_gen = pg5;
+  t5.tracker = tracker;
+  t5.execute = [tracker](std::string *etag_out) {
+    // User rewrites part 5 mid-upload -> try_commit_part MUST discard!
+    tracker->bump_part_generation(5);
+    *etag_out = "stale-etag-p5";
+    return 0;
+  };
+  ASSERT_TRUE(sched.submit(std::move(t5)));
+  ASSERT_TRUE(sched.drain_for_test(3000));
+  EXPECT_FALSE(tracker->get_committed_etag(5, &et));
+
+  auto st = sched.snapshot();
+  EXPECT_GE(st.completed, 3u);
+  EXPECT_GE(st.stale_discards, 2u);
+  EXPECT_GE(st.skipped_before_io, 1u);
+  EXPECT_GE(st.futex_wakeups, 1u);
+  sched.stop();
+}
+
+// P7-2: Tiered ReadDirSessionCache handles 100k entries with bounded RAM,
+// O(16) sparse seek, page token lookup, and ReadDirSessionLimiter degradation.
+TEST(ByteFuseTosFuseP7Test, TieredReadDirSessionCache100kAndLimiter) {
+  ReadDirSessionLimiter limiter(/*max_full_sessions=*/2);
+
+  {
+    ReadDirSessionCache s1(&limiter, /*thicky_cap=*/256, /*sparse_stride=*/16);
+    ReadDirSessionCache s2(&limiter, /*thicky_cap=*/256, /*sparse_stride=*/16);
+    ReadDirSessionCache s3(&limiter, /*thicky_cap=*/256, /*sparse_stride=*/16);
+
+    EXPECT_EQ(s1.mode(), ReadDirCacheMode::kFull);
+    EXPECT_EQ(s2.mode(), ReadDirCacheMode::kFull);
+    EXPECT_EQ(s3.mode(), ReadDirCacheMode::kLatestEntryOnly);
+    EXPECT_EQ(limiter.active_sessions(), 3u);
+    EXPECT_EQ(limiter.degraded_total(), 1u);
+
+    // Stream 100,000 directory entries into s1 (with page tokens every 1,000).
+    constexpr uint64_t kTotal = 100000;
+    for (uint64_t i = 0; i < kTotal; ++i) {
+      std::string tok;
+      if (i % 1000 == 0) {
+        tok = "tok_" + std::to_string(i / 1000);
+        s1.record_page_token(i, tok);
+      }
+      ReadDirCachedEntry e;
+      e.offset = i;
+      e.name = "f_" + std::to_string(i);
+      e.size = i * 4;
+      s1.append_entry(e, tok);
+    }
+
+    // Tier 1 bounded at thicky_cap = 256; Tier 2 has 100000/16 = 6250 anchors!
+    EXPECT_EQ(s1.thicky_size(), 256u);
+    EXPECT_EQ(s1.sparse_size(), kTotal / 16u);
+    EXPECT_EQ(s1.token_size(), kTotal / 1000u);
+
+    // Recent entry hits Tier 1 directly.
+    ReadDirCachedEntry hit;
+    ASSERT_TRUE(s1.get_thicky(99950, &hit));
+    EXPECT_EQ(hit.name, "f_99950");
+    // Evicted early entry misses Tier 1, resolves via Tier 2 within <16 steps!
+    EXPECT_FALSE(s1.get_thicky(42107, &hit));
+    ReadDirSparseAnchor anc;
+    ASSERT_TRUE(s1.find_sparse_anchor(42107, &anc));
+    EXPECT_LE(anc.offset, 42107u);
+    EXPECT_LT(42107u - anc.offset, 16u);
+    EXPECT_EQ(anc.offset, 42096u);  // 42096 = 2631 * 16
+
+    // Tier 3 finds exact page continuation token at or before 42107 -> 42000.
+    uint64_t poff = 0;
+    std::string ptok;
+    ASSERT_TRUE(s1.find_page_token(42107, &poff, &ptok));
+    EXPECT_EQ(poff, 42000u);
+    EXPECT_EQ(ptok, "tok_42");
+
+    // Degraded session s3 keeps ONLY latest 1 entry regardless of count.
+    for (uint64_t i = 0; i < 500; ++i) {
+      ReadDirCachedEntry e;
+      e.offset = i;
+      e.name = "d_" + std::to_string(i);
+      s3.append_entry(e, "pt");
+    }
+    EXPECT_EQ(s3.thicky_size(), 1u);
+    EXPECT_EQ(s3.sparse_size(), 0u);
+    EXPECT_TRUE(s3.get_thicky(499, &hit));
+    EXPECT_FALSE(s3.get_thicky(498, &hit));
+  }
+  EXPECT_EQ(limiter.active_sessions(), 0u);
+
+  // Verify Inode xattrs_known_empty atomic hints & renew_object_epoch reset.
+  FileInode inode(100, "file.bin", 4096, {1, 0}, InodeType::kFile, false, 1,
+                  nullptr, CompactEtag());
+  EXPECT_FALSE(inode.xattrs_known_empty.load());
+  EXPECT_FALSE(inode.sys_xattrs_known_empty.load());
+  inode.xattrs_known_empty.store(true);
+  inode.sys_xattrs_known_empty.store(true);
+  inode.renew_object_epoch();
+  EXPECT_FALSE(inode.xattrs_known_empty.load());
+  EXPECT_FALSE(inode.sys_xattrs_known_empty.load());
+}
+
+// P7-3: MmapFlatTable pointer-stable fixed-VA grow, MADV_DONTNEED reclamation,
+// dual-header torn recovery, and CrashSafeOpLog multi-op WAL replay.
+TEST(ByteFuseTosFuseP7Test, MmapFlatTableGrowReclaimAndOpLogReplay) {
+  TempDirGuard tmp("p7_flat_tbl");
+  std::string tbl_path = tmp.path() + "/nodes.flat";
+
+  const void *initial_base = nullptr;
+  const FlatTableSlot *slot0_ptr = nullptr;
+  {
+    MmapFlatTable tbl;
+    ASSERT_EQ(tbl.open_or_create(tbl_path, /*initial_slots=*/64,
+                                 /*max_reserve_bytes=*/16ULL * 1024 * 1024),
+              0);
+    initial_base = tbl.base_address();
+    ASSERT_NE(initial_base, nullptr);
+
+    size_t initial_cap = tbl.slot_capacity();
+    // Insert initial_cap + 200 items to force online fixed-VA grow().
+    ssize_t first_idx =
+        tbl.upsert(2, 1, 1024, 1700000000, false, "first.bin");
+    ASSERT_GE(first_idx, 0);
+    slot0_ptr = tbl.slot_ptr(static_cast<size_t>(first_idx));
+    ASSERT_NE(slot0_ptr, nullptr);
+
+    size_t total_items = initial_cap + 200;
+    for (size_t i = 1; i < total_items; ++i) {
+      ASSERT_GE(tbl.upsert(2 + i, 1, 100 + i, 1700000000 + static_cast<int64_t>(i),
+                           false, "n_" + std::to_string(i)),
+                0);
+    }
+
+    // Pointer stability invariant: base_address and slot0_ptr MUST NOT MOVE!
+    EXPECT_GE(tbl.grow_count(), 1u);
+    EXPECT_EQ(tbl.base_address(), initial_base);
+    EXPECT_EQ(tbl.slot_ptr(static_cast<size_t>(first_idx)), slot0_ptr);
+    EXPECT_EQ(slot0_ptr->nodeid, 2u);
+    EXPECT_STREQ(slot0_ptr->name, "first.bin");
+
+    // Delete all nodes except nodeid 2, then reclaim free OS pages!
+    for (size_t i = 1; i < total_items; ++i) {
+      ASSERT_TRUE(tbl.remove(2 + i));
+    }
+    size_t reclaimed = tbl.reclaim_free_pages();
+    EXPECT_GT(reclaimed, 0u);
+
+    // Corrupt header A (page 0) to simulate a torn write mid-update; header B
+    // must recover cleanly on reopen!
+    tbl.corrupt_header_for_test(0);
+  }
+
+  // Reopen and verify dual-header torn recovery preserved nodeid 2 intact.
+  {
+    MmapFlatTable tbl2;
+    ASSERT_EQ(tbl2.open_or_create(tbl_path, 64, 16ULL * 1024 * 1024), 0);
+    EXPECT_EQ(tbl2.torn_header_recoveries(), 1u);
+    EXPECT_EQ(tbl2.active_slots(), 1u);
+    FlatTableSlot rec{};
+    ASSERT_TRUE(tbl2.lookup(2, &rec));
+    EXPECT_EQ(rec.size, 1024u);
+    EXPECT_STREQ(rec.name, "first.bin");
+  }
+
+  // Verify CrashSafeOpLog multi-op WAL recovery across crash + torn tail.
+  std::string wal_path = tmp.path() + "/ops.wal";
+  {
+    CrashSafeOpLog log;
+    ASSERT_EQ(log.open(wal_path), 0);
+    uint64_t tx1 = log.begin_op(CrashSafeOpLog::OpKind::kRename, "/a", "/b");
+    ASSERT_GT(tx1, 0u);
+    ASSERT_TRUE(log.commit_op(tx1));
+
+    uint64_t tx2 =
+        log.begin_op(CrashSafeOpLog::OpKind::kHardlinkSync, "/h1", "/h2");
+    ASSERT_GT(tx2, tx1);
+    // Simulate SIGKILL before commit_op(tx2), plus trailing torn garbage bytes!
+  }
+  {
+    int fd = ::open(wal_path.c_str(), O_WRONLY | O_APPEND);
+    ASSERT_GE(fd, 0);
+    const char junk[] = "OPLG_TORN_TAIL";
+    ASSERT_EQ(::write(fd, junk, sizeof(junk)), static_cast<ssize_t>(sizeof(junk)));
+    ::close(fd);
+  }
+  {
+    CrashSafeOpLog log2;
+    ASSERT_EQ(log2.open(wal_path), 0);
+    auto pending = log2.recover_uncommitted();
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_EQ(pending[0].kind, CrashSafeOpLog::OpKind::kHardlinkSync);
+    EXPECT_EQ(pending[0].src_path, "/h1");
+    EXPECT_EQ(pending[0].dst_path, "/h2");
+    ASSERT_EQ(log2.compact(), 0);
+    EXPECT_TRUE(log2.recover_uncommitted().empty());
+  }
+}
+
+
+}  // namespace p7_tests
+}  // namespace clouddrive
+
+// ============================================================================
+// Phase P8 (3 tests)
+// ============================================================================
+namespace p8_tests {
+
+// P8-1: SharedStagingQuota 3-tier fairness + 2-phase CLEAN -> DIRTY eviction.
+TEST(ByteFuseTosFuseP8Test, SharedStagingQuotaFairnessAndTwoPhaseEvict) {
+  constexpr uint64_t kLimit = 1000;
+  SharedStagingQuota quota(kLimit);
+
+  uint64_t m1_clean = 300;
+  uint64_t m1_dirty = 400;
+  std::vector<SharedStagingQuota::EvictPhase> phases_seen;
+
+  ASSERT_TRUE(quota.join("m1", [&](SharedStagingQuota::EvictPhase phase,
+                                   uint64_t want) -> uint64_t {
+    phases_seen.push_back(phase);
+    if (phase == SharedStagingQuota::EvictPhase::kClean) {
+      uint64_t f = std::min(want, m1_clean);
+      m1_clean -= f;
+      return f;
+    }
+    uint64_t f = std::min(want, m1_dirty);
+    m1_dirty -= f;
+    return f;
+  }));
+  ASSERT_TRUE(quota.join("m2", nullptr));
+
+  // m1 consumes 800 / 1000 (fair share = 500 -> 800 > 1.5*500 = 750 -> Tier 2!)
+  ASSERT_TRUE(quota.try_acquire("m1", 800, /*enforce_fairness=*/false));
+  EXPECT_EQ(quota.fair_tier("m1"), 2u);
+  EXPECT_EQ(quota.fair_tier("m2"), 0u);
+
+  // Under global pressure (80% >= 75%), m1 (Tier 2) must be deferred on rounds
+  // 1 and 2, and admitted only on round 3! Meanwhile m2 (Tier 0) passes immediately.
+  EXPECT_FALSE(quota.try_acquire("m1", 10, /*enforce_fairness=*/true));
+  EXPECT_FALSE(quota.try_acquire("m1", 10, /*enforce_fairness=*/true));
+  EXPECT_TRUE(quota.try_acquire("m1", 10, /*enforce_fairness=*/true));
+  EXPECT_TRUE(quota.try_acquire("m2", 50, /*enforce_fairness=*/true));
+  EXPECT_GE(quota.snapshot().fair_tier_defers, 2u);
+
+  // Now total_used = 860. Request 500 for m2 -> deficit = 360.
+  // Phase 1 CLEAN evicts 300 from m1; Phase 2 DIRTY evicts remaining 60!
+  ASSERT_TRUE(quota.try_acquire("m2", 500, /*enforce_fairness=*/false));
+  ASSERT_GE(phases_seen.size(), 2u);
+  EXPECT_EQ(phases_seen[0], SharedStagingQuota::EvictPhase::kClean);
+  EXPECT_EQ(phases_seen[1], SharedStagingQuota::EvictPhase::kDirty);
+  auto snap = quota.snapshot();
+  EXPECT_EQ(snap.clean_evicted_bytes, 300u);
+  EXPECT_EQ(snap.dirty_evicted_bytes, 60u);
+  EXPECT_LE(snap.total_used_bytes, kLimit);
+
+  // Exceeding total capacity beyond reclaimable bytes fails cleanly within
+  // kMaxQuotaRetries instead of looping forever.
+  EXPECT_FALSE(quota.try_acquire("m2", kLimit + 1, /*enforce_fairness=*/false));
+  EXPECT_GE(quota.snapshot().exhausted_failures, 1u);
+
+  quota.leave("m1");
+  quota.leave("m2");
+  EXPECT_EQ(quota.snapshot().active_mounts, 0u);
+  EXPECT_EQ(quota.snapshot().total_used_bytes, 0u);
+}
+
+// P8-2: MountInstanceManager multi-mount lifecycle + transport flavors + JSON.
+TEST(ByteFuseTosFuseP8Test, MountInstanceManagerMultiMountAndTransport) {
+  MountInstanceManager mgr(2ULL * 1024 * 1024 * 1024);
+
+  MountInstanceDescriptor d1;
+  d1.mount_id = "mnt-rustfs-a";
+  d1.mountpoint = "/mnt/a";
+  d1.backend = "s3";
+  d1.bucket = "bucket-a";
+  d1.transport = FuseTransportKind::kFuseIoUring;
+  ASSERT_TRUE(mgr.register_mount(d1));
+
+  MountInstanceDescriptor d2;
+  d2.mount_id = "mnt-rustfs-b";
+  d2.mountpoint = "/mnt/b";
+  d2.backend = "s3";
+  d2.bucket = "bucket-b";
+  d2.transport = FuseTransportKind::kVduse;
+  d2.readonly = true;
+  ASSERT_TRUE(mgr.register_mount(d2));
+
+  // Duplicate mount_id rejected.
+  EXPECT_FALSE(mgr.register_mount(d1));
+  EXPECT_EQ(mgr.active_mount_count(), 2u);
+
+  ASSERT_TRUE(mgr.shared_quota().try_acquire("mnt-rustfs-a", 4096));
+  mgr.update_ops_count("mnt-rustfs-a", 12345);
+
+  std::string js = mgr.format_json();
+  EXPECT_NE(js.find("\"active_mounts\":2"), std::string::npos);
+  EXPECT_NE(js.find("\"fuse_io_uring\""), std::string::npos);
+  EXPECT_NE(js.find("\"vduse_virtiofs\""), std::string::npos);
+  EXPECT_NE(js.find("\"fuse_ops_total\":12345"), std::string::npos);
+  EXPECT_NE(js.find("\"staging_used_bytes\":4096"), std::string::npos);
+
+  mgr.unregister_mount("mnt-rustfs-a");
+  mgr.unregister_mount("mnt-rustfs-b");
+  EXPECT_EQ(mgr.active_mount_count(), 0u);
+  EXPECT_EQ(mgr.shared_quota().snapshot().total_used_bytes, 0u);
+}
+
+// P8-3: KernelFuseTracer probes live Linux kernel + computes 5-stage percentiles.
+TEST(ByteFuseTosFuseP8Test, KernelFuseTracerProbeAndFiveStageReport) {
+  auto kinfo = KernelFuseTracer::probe_kernel();
+  EXPECT_FALSE(kinfo.kernel_release.empty());
+
+  KernelFuseTracer tracer;
+  for (uint64_t i = 0; i < 100; ++i) {
+    FuseFiveStageSample s;
+    s.unique_id = i + 1;
+    s.opcode = 15;  // FUSE_READ
+    s.t_start_us = 1000 * i;
+    s.t_init_us = s.t_start_us + 5;
+    // Inject 1 slow queue event (>10ms) and 1 slow daemon event (>100ms).
+    uint64_t q_us = (i == 99) ? 15000 : (20 + i);
+    uint64_t d_us = (i == 98) ? 120000 : (200 + i * 2);
+    s.t_issue_us = s.t_init_us + q_us;
+    s.t_finish_us = s.t_issue_us + d_us;
+    s.t_end_us = s.t_finish_us + 10;
+    tracer.record_sample(s);
+  }
+
+  auto rep = tracer.report();
+  EXPECT_EQ(rep.total_recorded, 100u);
+  EXPECT_EQ(rep.start_to_init.p50_us, 5u);
+  EXPECT_EQ(rep.finish_to_end.p50_us, 10u);
+  EXPECT_EQ(rep.slow_queue_events, 1u);
+  EXPECT_EQ(rep.slow_daemon_events, 1u);
+  EXPECT_EQ(rep.init_to_issue.max_us, 15000u);
+  EXPECT_EQ(rep.issue_to_finish.max_us, 120000u);
+
+  std::string js = tracer.format_json();
+  EXPECT_NE(js.find("\"kernel_release\""), std::string::npos);
+  EXPECT_NE(js.find("\"start_to_init\""), std::string::npos);
+  EXPECT_NE(js.find("\"slow_queue_events\":1"), std::string::npos);
+  EXPECT_NE(js.find("\"slow_daemon_events\":1"), std::string::npos);
+}
+
+
+}  // namespace p8_tests
+
+// ============================================================================
+// Phase P9 (3 tests)
+// ============================================================================
+namespace clouddrive {
+namespace p9_tests {
+
+class TempDirGuard {
+ public:
+  explicit TempDirGuard(const std::string &prefix) {
+    path_ = "/tmp/" + prefix + "_" + std::to_string(::getpid()) + "_" +
+            std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+    std::filesystem::create_directories(path_);
+  }
+  ~TempDirGuard() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+  const std::string &path() const { return path_; }
+
+ private:
+  std::string path_;
+};
+
+// P9-1: OssDirHandle automatically acquires ReadDirSessionCache from the global
+// ReadDirSessionLimiter and degrades excess concurrent directory handles cleanly.
+TEST(ByteFuseTosFuseP9Test, OssDirHandleReadDirSessionCacheIntegration) {
+  auto &lim = ReadDirSessionLimiter::global();
+  const size_t base_active = lim.active_sessions();
+  const uint64_t base_degraded = lim.degraded_total();
+
+  std::vector<std::unique_ptr<OssDirHandle>> handles;
+  const size_t cap = lim.max_full_sessions();
+  handles.reserve(cap + 4);
+  for (size_t i = 0; i < cap + 4; ++i) {
+    handles.push_back(std::make_unique<OssDirHandle>(
+        nullptr, nullptr, "/dir_" + std::to_string(i), 100));
+    ASSERT_NE(handles.back()->session_cache(), nullptr);
+  }
+  EXPECT_EQ(lim.active_sessions(), base_active + cap + 4);
+  EXPECT_GE(lim.degraded_total(), base_degraded + 4);
+  EXPECT_EQ(handles.back()->session_cache()->mode(),
+            ReadDirCacheMode::kLatestEntryOnly);
+
+  handles.clear();
+  EXPECT_EQ(lim.active_sessions(), base_active);
+}
+
+// P9-3 & P9-4: CloudDriveShared opens MmapFlatTable + CrashSafeOpLog alongside
+// persist_node_state_path, recovers uncommitted WAL ops, registers real
+// SparseReadCache CLEAN eviction callback with SharedStagingQuota, and exposes
+// `cd-persist-state` + dynamic `cd-mounts register/unregister/quota`.
+TEST(ByteFuseTosFuseP9Test, CloudDriveSharedFlatTableOpLogAndQuotaEvict) {
+  TempDirGuard tmp("p9_shared_wire");
+  std::string persist_base = tmp.path() + "/node_state";
+  std::string rc_dir = tmp.path() + "/rc";
+  std::filesystem::create_directories(rc_dir);
+
+  // Seed an uncommitted CrashSafeOpLog record before startup to verify recovery.
+  {
+    CrashSafeOpLog seed_wal;
+    ASSERT_EQ(seed_wal.open(persist_base + ".oplog"), 0);
+    uint64_t tx = seed_wal.begin_op(CrashSafeOpLog::OpKind::kRename,
+                                    "/stale_src", "/stale_dst");
+    ASSERT_GT(tx, 0u);
+    // Intentionally omit commit_op(tx) to simulate SIGKILL mid-rename!
+  }
+
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kS3;
+  cfg.s3_endpoint = "http://127.0.0.1:19999";
+  cfg.s3_bucket = "test-bkt";
+  cfg.read_cache = true;
+  cfg.read_cache_dir = rc_dir;
+  cfg.read_cache_max_bytes = 32ULL * 1024 * 1024;
+  cfg.read_cache_block_size = 64 * 1024;
+  cfg.persist_node_state_path = persist_base;
+
+  auto shared = make_cloud_drive_shared(cfg, "", tmp.path());
+  ASSERT_NE(shared, nullptr);
+  ASSERT_NE(shared->flat_table, nullptr);
+  EXPECT_TRUE(shared->flat_table->is_open());
+  ASSERT_NE(shared->op_log, nullptr);
+  ASSERT_EQ(shared->recovered_uncommitted_ops.size(), 1u);
+  EXPECT_EQ(shared->recovered_uncommitted_ops[0].src_path, "/stale_src");
+  EXPECT_EQ(shared->recovered_uncommitted_ops[0].dst_path, "/stale_dst");
+
+  // Verify `cd-persist-state` reports flat_table + op_log recovery JSON.
+  std::string ps = shared->handle_admin_command("cd-persist-state");
+  EXPECT_NE(ps.find("\"flat_table\""), std::string::npos);
+  EXPECT_NE(ps.find("\"uncommitted_recovered\":1"), std::string::npos);
+
+  // Populate SparseReadCache and verify real CLEAN quota eviction callback!
+  ASSERT_NE(shared->read_cache, nullptr);
+  std::vector<uint8_t> blk(64 * 1024, 0x5A);
+  for (int i = 0; i < 4; ++i) {
+    std::string k = "qobj_" + std::to_string(i);
+    ASSERT_EQ(shared->read_cache->write_aligned_blocks(k, k, blk.size(), 0,
+                                                       blk.data(), blk.size()),
+              0);
+  }
+  EXPECT_EQ(shared->read_cache->total_present_bytes(), 4ULL * 64 * 1024);
+  uint64_t freed = shared->read_cache->evict_bytes_for_quota(128 * 1024);
+  EXPECT_GE(freed, 128ULL * 1024);
+  EXPECT_LE(shared->read_cache->total_present_bytes(), 2ULL * 64 * 1024);
+
+  // Verify dynamic `cd-mounts register / unregister / quota`.
+  std::string r1 = shared->handle_admin_command(
+      "cd-mounts register dyn-m1 /mnt/dyn1 s3 vduse");
+  EXPECT_NE(r1.find("\"mount_id\":\"dyn-m1\""), std::string::npos);
+  EXPECT_NE(r1.find("\"vduse_virtiofs\""), std::string::npos);
+  std::string r2 = shared->handle_admin_command("cd-mounts quota 2048");
+  EXPECT_NE(r2.find("\"shared_quota_limit_bytes\":2147483648"), std::string::npos);
+  std::string r3 = shared->handle_admin_command("cd-mounts unregister dyn-m1");
+  EXPECT_EQ(r3.find("\"mount_id\":\"dyn-m1\""), std::string::npos);
+}
+
+// P9-5: HardlinkRegistry::rename_path() preserves group membership & sorted
+// order across alias renames, and unregister_path_with_group() reports group ID.
+TEST(ByteFuseTosFuseP9Test, HardlinkRenameAndUnlinkGroupCleanup) {
+  HardlinkRegistry reg;
+  std::string gid;
+  std::vector<std::string> refs;
+  ASSERT_EQ(reg.register_link("/a", "/b", &gid, &refs), 0);
+  ASSERT_EQ(reg.register_link("/a", "/c", &gid, &refs), 0);
+  EXPECT_EQ(reg.link_count("/a"), 3u);
+
+  // Rename alias /b -> /z_renamed: group stays intact with sorted refs.
+  std::string ren_gid;
+  std::vector<std::string> ren_refs;
+  ASSERT_TRUE(reg.rename_path("/b", "/z_renamed", &ren_gid, &ren_refs));
+  EXPECT_EQ(ren_gid, gid);
+  ASSERT_EQ(ren_refs.size(), 3u);
+  EXPECT_EQ(ren_refs[0], "/a");
+  EXPECT_EQ(ren_refs[1], "/c");
+  EXPECT_EQ(ren_refs[2], "/z_renamed");
+  EXPECT_EQ(reg.group_id_for("/b"), "");
+  EXPECT_EQ(reg.group_id_for("/z_renamed"), gid);
+
+  // Unlink /a -> 2 surviving peers (/c, /z_renamed).
+  std::string unl_gid;
+  auto rem1 = reg.unregister_path_with_group("/a", &unl_gid);
+  EXPECT_EQ(unl_gid, gid);
+  ASSERT_EQ(rem1.size(), 2u);
+  EXPECT_EQ(rem1[0], "/c");
+  EXPECT_EQ(rem1[1], "/z_renamed");
+
+  // Unlink /c -> 1 lone survivor (/z_renamed), group dissolved cleanly.
+  auto rem2 = reg.unregister_path_with_group("/c", &unl_gid);
+  EXPECT_EQ(unl_gid, gid);
+  ASSERT_EQ(rem2.size(), 1u);
+  EXPECT_EQ(rem2[0], "/z_renamed");
+  EXPECT_EQ(reg.group_id_for("/z_renamed"), "");
+}
+
+
+}  // namespace p9_tests
+}  // namespace clouddrive
+
+// ============================================================================
+// Phase P10 (3 tests)
+// ============================================================================
+namespace clouddrive {
+namespace p10_tests {
+
+using namespace OssFileSystem::virtiofs;
+
+bool send_vhost_msg(int sock, uint32_t req, uint32_t flags, const void *payload,
+                    size_t len, const std::vector<int> &fds = {}) {
+  VhostUserMsgHeader hdr{};
+  hdr.request = req;
+  hdr.flags = kVhostUserVersion | flags;
+  hdr.size = static_cast<uint32_t>(len);
+
+  struct iovec iovs[2]{};
+  iovs[0].iov_base = &hdr;
+  iovs[0].iov_len = sizeof(hdr);
+  int iovcnt = 1;
+  if (payload && len > 0) {
+    iovs[1].iov_base = const_cast<void *>(payload);
+    iovs[1].iov_len = len;
+    iovcnt = 2;
+  }
+
+  struct msghdr msg {};
+  msg.msg_iov = iovs;
+  msg.msg_iovlen = static_cast<size_t>(iovcnt);
+  std::vector<char> cbuf;
+  if (!fds.empty()) {
+    cbuf.resize(CMSG_SPACE(sizeof(int) * fds.size()), 0);
+    msg.msg_control = cbuf.data();
+    msg.msg_controllen = cbuf.size();
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int) * fds.size());
+    std::memcpy(CMSG_DATA(cmsg), fds.data(), sizeof(int) * fds.size());
+  }
+  ssize_t wn = ::sendmsg(sock, &msg, MSG_NOSIGNAL);
+  return wn == static_cast<ssize_t>(sizeof(hdr) + len);
+}
+
+bool recv_vhost_reply(int sock, VhostUserMsgHeader *hdr_out,
+                      std::vector<uint8_t> *payload_out) {
+  ssize_t n = ::recv(sock, hdr_out, sizeof(*hdr_out), MSG_WAITALL);
+  if (n != static_cast<ssize_t>(sizeof(*hdr_out))) return false;
+  payload_out->resize(hdr_out->size);
+  if (hdr_out->size > 0) {
+    ssize_t pn = ::recv(sock, payload_out->data(), hdr_out->size, MSG_WAITALL);
+    if (pn != static_cast<ssize_t>(hdr_out->size)) return false;
+  }
+  return true;
+}
+
+// P10-1A: Full QEMU-compatible vhost-user-fs handshake over real AF_UNIX
+// socketpair + memfd shared guest RAM + split virtqueue FUSE_INIT & FUSE_READ
+// + eventfd completion interrupt.
+TEST(ByteFuseTosFuseP10Test, VhostUserFsEndToEndMemfdVirtqueueAndEventfd) {
+  const std::string kMockFileData(4096, 'R');
+
+  VhostUserFsTransport server(
+      "ossfs-virtio", /*num_queues=*/2,
+      [&](const FuseInHeader &in_hdr, const void *in_payload, size_t in_len,
+          void *out_payload, size_t out_cap, size_t *out_len) -> int {
+        if (in_hdr.opcode == kFuseOpRead && in_len >= sizeof(FuseReadIn)) {
+          FuseReadIn ri{};
+          std::memcpy(&ri, in_payload, sizeof(ri));
+          if (ri.offset >= kMockFileData.size()) {
+            *out_len = 0;
+            return 0;
+          }
+          size_t avail = kMockFileData.size() - static_cast<size_t>(ri.offset);
+          size_t take = std::min<size_t>({avail, ri.size, out_cap});
+          std::memcpy(out_payload, kMockFileData.data() + ri.offset, take);
+          *out_len = take;
+          return 0;
+        }
+        return -ENOENT;
+      });
+
+  int sv[2] = {-1, -1};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv), 0);
+  int qemu_fd = sv[0];
+  int backend_fd = sv[1];
+
+  // 1. Handshake: GET_FEATURES -> SET_FEATURES -> GET_PROTOCOL_FEATURES ->
+  //    SET_PROTOCOL_FEATURES -> SET_OWNER -> GET_CONFIG.
+  ASSERT_TRUE(send_vhost_msg(qemu_fd, kVhostUserGetFeatures, 0, nullptr, 0));
+  ASSERT_TRUE(server.handle_control_message(backend_fd));
+  VhostUserMsgHeader rh{};
+  std::vector<uint8_t> rpay;
+  ASSERT_TRUE(recv_vhost_reply(qemu_fd, &rh, &rpay));
+  ASSERT_EQ(rpay.size(), sizeof(uint64_t));
+  uint64_t feats = 0;
+  std::memcpy(&feats, rpay.data(), sizeof(feats));
+  EXPECT_NE(feats & kVirtioFVersion1, 0u);
+  EXPECT_NE(feats & kVhostUserFProtocolFeatures, 0u);
+
+  ASSERT_TRUE(send_vhost_msg(qemu_fd, kVhostUserSetFeatures,
+                             kVhostUserNeedReply, &feats, sizeof(feats)));
+  ASSERT_TRUE(server.handle_control_message(backend_fd));
+  ASSERT_TRUE(recv_vhost_reply(qemu_fd, &rh, &rpay));
+
+  ASSERT_TRUE(send_vhost_msg(qemu_fd, kVhostUserSetOwner, kVhostUserNeedReply,
+                             nullptr, 0));
+  ASSERT_TRUE(server.handle_control_message(backend_fd));
+  ASSERT_TRUE(recv_vhost_reply(qemu_fd, &rh, &rpay));
+  EXPECT_TRUE(server.owner_set());
+
+  VhostUserConfigPayload req_cfg{};
+  req_cfg.offset = 0;
+  req_cfg.size = sizeof(VirtioFsConfig);
+  ASSERT_TRUE(
+      send_vhost_msg(qemu_fd, kVhostUserGetConfig, 0, &req_cfg, 12 + 40));
+  ASSERT_TRUE(server.handle_control_message(backend_fd));
+  ASSERT_TRUE(recv_vhost_reply(qemu_fd, &rh, &rpay));
+  ASSERT_GE(rpay.size(), 12u + sizeof(VirtioFsConfig));
+  VirtioFsConfig got_cfg{};
+  std::memcpy(&got_cfg, rpay.data() + 12, sizeof(got_cfg));
+  EXPECT_EQ(std::string(got_cfg.tag), "ossfs-virtio");
+  EXPECT_EQ(got_cfg.num_request_queues, 2u);
+
+  // 2. Allocate 1 MiB guest RAM via memfd_create and pass over SCM_RIGHTS!
+  constexpr size_t kGuestRamSize = 1024 * 1024;
+  constexpr uint64_t kGuestPhysBase = 0x10000000ULL;
+  constexpr uint64_t kQemuUserBase = 0x7F0000000000ULL;
+  int memfd = static_cast<int>(::syscall(SYS_memfd_create, "guest-ram", 0));
+  ASSERT_GE(memfd, 0);
+  ASSERT_EQ(::ftruncate(memfd, kGuestRamSize), 0);
+  uint8_t *guest_ram = static_cast<uint8_t *>(
+      ::mmap(nullptr, kGuestRamSize, PROT_READ | PROT_WRITE, MAP_SHARED, memfd,
+             0));
+  ASSERT_NE(guest_ram, MAP_FAILED);
+
+  struct {
+    VhostUserMemoryHeader hdr;
+    VhostUserMemoryRegion reg;
+  } mem_msg{};
+  mem_msg.hdr.nregions = 1;
+  mem_msg.reg.guest_phys_addr = kGuestPhysBase;
+  mem_msg.reg.memory_size = kGuestRamSize;
+  mem_msg.reg.userspace_addr = kQemuUserBase;
+  mem_msg.reg.mmap_offset = 0;
+  ASSERT_TRUE(send_vhost_msg(qemu_fd, kVhostUserSetMemTable,
+                             kVhostUserNeedReply, &mem_msg, sizeof(mem_msg),
+                             {memfd}));
+  ASSERT_TRUE(server.handle_control_message(backend_fd));
+  ASSERT_TRUE(recv_vhost_reply(qemu_fd, &rh, &rpay));
+  EXPECT_EQ(server.mapped_region_count(), 1u);
+
+  // 3. Configure Request Queue 1 (num=16, desc/avail/used rings inside guest RAM,
+  //    plus real eventfd call_fd via SCM_RIGHTS!).
+  constexpr uint32_t kQidx = 1;
+  constexpr uint32_t kQNum = 16;
+  constexpr size_t kDescOff = 0x1000;
+  constexpr size_t kAvailOff = 0x2000;
+  constexpr size_t kUsedOff = 0x3000;
+
+  VhostUserVringState vs_num{kQidx, kQNum};
+  ASSERT_TRUE(send_vhost_msg(qemu_fd, kVhostUserSetVringNum,
+                             kVhostUserNeedReply, &vs_num, sizeof(vs_num)));
+  ASSERT_TRUE(server.handle_control_message(backend_fd));
+  ASSERT_TRUE(recv_vhost_reply(qemu_fd, &rh, &rpay));
+
+  VhostUserVringAddr vaddr{};
+  vaddr.index = kQidx;
+  vaddr.desc_user_addr = kQemuUserBase + kDescOff;
+  vaddr.avail_user_addr = kQemuUserBase + kAvailOff;
+  vaddr.used_user_addr = kQemuUserBase + kUsedOff;
+  ASSERT_TRUE(send_vhost_msg(qemu_fd, kVhostUserSetVringAddr,
+                             kVhostUserNeedReply, &vaddr, sizeof(vaddr)));
+  ASSERT_TRUE(server.handle_control_message(backend_fd));
+  ASSERT_TRUE(recv_vhost_reply(qemu_fd, &rh, &rpay));
+
+  int call_efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  ASSERT_GE(call_efd, 0);
+  uint64_t call_arg = kQidx;
+  ASSERT_TRUE(send_vhost_msg(qemu_fd, kVhostUserSetVringCall,
+                             kVhostUserNeedReply, &call_arg, sizeof(call_arg),
+                             {call_efd}));
+  ASSERT_TRUE(server.handle_control_message(backend_fd));
+  ASSERT_TRUE(recv_vhost_reply(qemu_fd, &rh, &rpay));
+
+  // 4. Populate Split Virtqueue chains in guest RAM for FUSE_INIT + FUSE_READ!
+  auto *descs = reinterpret_cast<VirtqDesc *>(guest_ram + kDescOff);
+  auto *avail_hdr = reinterpret_cast<VirtqAvailHeader *>(guest_ram + kAvailOff);
+  auto *avail_ring = reinterpret_cast<uint16_t *>(guest_ram + kAvailOff +
+                                                  sizeof(VirtqAvailHeader));
+  auto *used_hdr = reinterpret_cast<VirtqUsedHeader *>(guest_ram + kUsedOff);
+  auto *used_ring = reinterpret_cast<VirtqUsedElem *>(guest_ram + kUsedOff +
+                                                      sizeof(VirtqUsedHeader));
+
+  // Chain 0 (descs 0 -> 1): FUSE_INIT
+  constexpr size_t kInitInOff = 0x10000;
+  constexpr size_t kInitOutOff = 0x11000;
+  FuseInHeader init_hdr{};
+  init_hdr.len = sizeof(FuseInHeader) + sizeof(FuseInitIn);
+  init_hdr.opcode = kFuseOpInit;
+  init_hdr.unique = 101;
+  FuseInitIn init_in{};
+  std::memcpy(guest_ram + kInitInOff, &init_hdr, sizeof(init_hdr));
+  std::memcpy(guest_ram + kInitInOff + sizeof(init_hdr), &init_in,
+              sizeof(init_in));
+  descs[0] = {kGuestPhysBase + kInitInOff, init_hdr.len, kVirtqDescFNext, 1};
+  descs[1] = {kGuestPhysBase + kInitOutOff,
+              sizeof(FuseOutHeader) + sizeof(FuseInitOut), kVirtqDescFWrite, 0};
+
+  // Chain 1 (descs 2 -> 3): FUSE_READ 4096 bytes at offset 0
+  constexpr size_t kReadInOff = 0x20000;
+  constexpr size_t kReadOutOff = 0x21000;
+  FuseInHeader read_hdr{};
+  read_hdr.len = sizeof(FuseInHeader) + sizeof(FuseReadIn);
+  read_hdr.opcode = kFuseOpRead;
+  read_hdr.unique = 102;
+  read_hdr.nodeid = 42;
+  FuseReadIn read_in{};
+  read_in.offset = 0;
+  read_in.size = 4096;
+  std::memcpy(guest_ram + kReadInOff, &read_hdr, sizeof(read_hdr));
+  std::memcpy(guest_ram + kReadInOff + sizeof(read_hdr), &read_in,
+              sizeof(read_in));
+  descs[2] = {kGuestPhysBase + kReadInOff, read_hdr.len, kVirtqDescFNext, 3};
+  descs[3] = {kGuestPhysBase + kReadOutOff,
+              static_cast<uint32_t>(sizeof(FuseOutHeader) + 4096),
+              kVirtqDescFWrite, 0};
+
+  avail_ring[0] = 0;
+  avail_ring[1] = 2;
+  avail_hdr->idx = 2;
+
+  // Execute virtqueue ring on backend!
+  EXPECT_EQ(server.process_vring_once(kQidx), 2u);
+  EXPECT_TRUE(server.dispatcher().is_initialized());
+  EXPECT_EQ(used_hdr->idx, 2u);
+  EXPECT_EQ(used_ring[0].id, 0u);
+  EXPECT_EQ(used_ring[1].id, 2u);
+  EXPECT_EQ(used_ring[1].len, sizeof(FuseOutHeader) + 4096u);
+
+  // Verify guest call_efd was signaled!
+  uint64_t irq_cnt = 0;
+  ASSERT_EQ(::read(call_efd, &irq_cnt, sizeof(irq_cnt)),
+            static_cast<ssize_t>(sizeof(irq_cnt)));
+  EXPECT_EQ(irq_cnt, 1u);
+
+  // Verify exact zero-copy reply written into guest RAM!
+  FuseOutHeader got_read_out{};
+  std::memcpy(&got_read_out, guest_ram + kReadOutOff, sizeof(got_read_out));
+  EXPECT_EQ(got_read_out.unique, 102u);
+  EXPECT_EQ(got_read_out.error, 0);
+  EXPECT_EQ(got_read_out.len, sizeof(FuseOutHeader) + 4096u);
+  std::string got_bytes(
+      reinterpret_cast<const char *>(guest_ram + kReadOutOff +
+                                     sizeof(FuseOutHeader)),
+      4096);
+  EXPECT_EQ(got_bytes, kMockFileData);
+
+  ::munmap(guest_ram, kGuestRamSize);
+  ::close(memfd);
+  ::close(call_efd);
+  ::close(qemu_fd);
+  ::close(backend_fd);
+}
+
+// P10-1B: VDUSE kernel probe & multi-segment scatter-gather FUSE dispatch.
+TEST(ByteFuseTosFuseP10Test, VduseProbeAndScatterGatherDispatch) {
+  VduseVirtioFsTransport vduse(
+      "ossfs-vduse0", "ossfs-tag", 4,
+      [](const FuseInHeader &in_hdr, const void *, size_t, void *, size_t,
+         size_t *) { return in_hdr.opcode == kFuseOpGetattr ? -ENOENT : 0; });
+  EXPECT_EQ(vduse.transport_kind(), FuseTransportKind::kVduse);
+  EXPECT_EQ(vduse.dispatcher().config().num_request_queues, 4u);
+
+  // Kernel probe executes cleanly regardless of whether vduse module is loaded.
+  auto info = vduse.probe();
+  (void)info;
+
+  FuseInHeader h{};
+  h.len = sizeof(h);
+  h.opcode = kFuseOpGetattr;
+  h.unique = 777;
+  FuseOutHeader out{};
+  struct iovec in_iv {
+    &h, sizeof(h)
+  };
+  struct iovec out_iv {
+    &out, sizeof(out)
+  };
+  size_t w = vduse.dispatcher().process_virtqueue_request(&in_iv, 1, &out_iv, 1);
+  EXPECT_EQ(w, sizeof(FuseOutHeader));
+  EXPECT_EQ(out.unique, 777u);
+  EXPECT_EQ(out.error, -ENOENT);
+  EXPECT_EQ(vduse.dispatcher().errors(), 1u);
+}
+
+// P10-2: RDMA/RoCE HCA probe, page-aligned RdmaMrPool, CRC32 RdmaHttpFrameCodec,
+// and pluggable `"rdma"` / `"roce"` CloudDriveConfig transport validation.
+TEST(ByteFuseTosFuseP10Test, RdmaMrPoolFrameCodecAndFactoryRegistration) {
+  register_rdma_http_transport_factories();
+  EXPECT_TRUE(has_custom_http_transport_factory("rdma"));
+  EXPECT_TRUE(has_custom_http_transport_factory("roce"));
+
+  // Config JSON parser accepts "http_transport": "rdma" cleanly!
+  CloudDriveConfig cfg;
+  std::string err;
+  const char *raw_json = R"({
+    "provider": "s3",
+    "s3_endpoint": "http://127.0.0.1:9000",
+    "s3_bucket": "bkt",
+    "s3_access_key": "ak",
+    "s3_secret_key": "sk",
+    "http_transport": "rdma"
+  })";
+  ASSERT_EQ(parse_cloud_drive_config(raw_json, &cfg, &err), 0) << err;
+  EXPECT_EQ(cfg.http_transport, "rdma");
+
+  // Page-aligned MR slab pool (respects 64 KiB ARM64 or 4 KiB x86_64 pages).
+  RdmaMrPool pool(128 * 1024, 4);
+  const size_t align = pool.page_alignment();
+  auto s1 = pool.acquire();
+  ASSERT_NE(s1.ptr, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(s1.ptr) % align, 0u);
+  EXPECT_NE(s1.lkey, 0u);
+  EXPECT_NE(s1.rkey, 0u);
+  pool.release(s1);
+  EXPECT_EQ(pool.pooled_bytes(), pool.slab_size());
+
+  auto s2 = pool.acquire();
+  EXPECT_EQ(s2.ptr, s1.ptr);
+  EXPECT_EQ(pool.hits(), 1u);
+  pool.release(s2);
+
+  // RDMA RC Queue-Pair HTTP/S3 frame encode + decode + corruption guard.
+  const std::string head = "GET /bucket/obj HTTP/1.1\r\nHost: rustfs\r\n\r\n";
+  const std::string body = "rdma-zero-copy-payload";
+  auto frame = RdmaHttpFrameCodec::encode_request(
+      9001, head, body.data(), body.size(), 0xDEADBEEF0000ULL, 0xCAFEBABEu,
+      RdmaFrameHeader::kFlagInlineBody | RdmaFrameHeader::kFlagRdmaWriteReply);
+  RdmaFrameHeader dec_hdr{};
+  std::string dec_head;
+  std::vector<uint8_t> dec_body;
+  ASSERT_TRUE(RdmaHttpFrameCodec::decode_frame(frame.data(), frame.size(),
+                                               &dec_hdr, &dec_head, &dec_body));
+  EXPECT_EQ(dec_hdr.req_id, 9001u);
+  EXPECT_EQ(dec_hdr.remote_addr, 0xDEADBEEF0000ULL);
+  EXPECT_EQ(dec_hdr.rkey, 0xCAFEBABEu);
+  EXPECT_EQ(dec_head, head);
+  EXPECT_EQ(std::string(dec_body.begin(), dec_body.end()), body);
+
+  // Single-bit flip must fail CRC32 check.
+  frame.back() ^= 0x01;
+  EXPECT_FALSE(RdmaHttpFrameCodec::decode_frame(
+      frame.data(), frame.size(), &dec_hdr, &dec_head, &dec_body));
+
+  // Probe sysfs/libibverbs runs safely on any host.
+  auto pinfo = probe_rdma_devices();
+  (void)pinfo;
+}
+
+
+}  // namespace p10_tests
+}  // namespace clouddrive
+
+// ============================================================================
+// Phase P11 (4 tests)
+// ============================================================================
+namespace p11_tests {
+
+TEST(ByteFuseTosFuseP11Test, VduseVirtioFsInitNegotiationAndForget) {
+  std::atomic<uint32_t> forget_calls{0};
+  virtiofs::VirtioFsDispatcher disp(
+      "ossfs_p11", 2,
+      [&](const virtiofs::FuseInHeader &hdr, const void * /*in*/,
+          size_t /*in_len*/, void * /*out*/, size_t /*out_cap*/,
+          size_t *out_len) -> int {
+        if (hdr.opcode == 2 || hdr.opcode == 42) {
+          forget_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (out_len) *out_len = 0;
+        return 0;
+      });
+
+  // 1. Negotiate FUSE_INIT with FUSE_MAX_PAGES | FUSE_BIG_WRITES.
+  struct {
+    virtiofs::FuseInHeader hdr;
+    virtiofs::FuseInitIn body;
+  } init_req{};
+  init_req.hdr.len = sizeof(init_req);
+  init_req.hdr.opcode = virtiofs::kFuseOpInit;
+  init_req.hdr.unique = 1;
+  init_req.body.major = 7;
+  init_req.body.minor = 44;
+  init_req.body.flags = (1u << 0) | (1u << 5) | (1u << 13) | (1u << 22);
+
+  std::vector<uint8_t> init_resp(sizeof(virtiofs::FuseOutHeader) +
+                                 sizeof(virtiofs::FuseInitOut));
+  struct iovec in_iov{&init_req, sizeof(init_req)};
+  struct iovec out_iov{init_resp.data(), init_resp.size()};
+  size_t wn = disp.process_virtqueue_request(&in_iov, 1, &out_iov, 1);
+  ASSERT_EQ(wn, init_resp.size());
+  EXPECT_TRUE(disp.is_initialized());
+
+  virtiofs::FuseOutHeader oh{};
+  virtiofs::FuseInitOut io{};
+  std::memcpy(&oh, init_resp.data(), sizeof(oh));
+  std::memcpy(&io, init_resp.data() + sizeof(oh), sizeof(io));
+  EXPECT_EQ(oh.error, 0);
+  EXPECT_EQ(io.major, 7u);
+  EXPECT_NE(io.flags & (1u << 22), 0u);  // FUSE_MAX_PAGES negotiated
+  EXPECT_GE(io.max_pages, 16u);
+
+  // 2. FUSE_FORGET (opcode 2) with ZERO writable out_iovs must succeed cleanly.
+  virtiofs::FuseInHeader fhdr{};
+  fhdr.len = sizeof(fhdr);
+  fhdr.opcode = 2;
+  fhdr.unique = 2;
+  fhdr.nodeid = 99;
+  struct iovec f_in{&fhdr, sizeof(fhdr)};
+  size_t fw = disp.process_virtqueue_request(&f_in, 1, nullptr, 0);
+  EXPECT_EQ(fw, 0u);
+  EXPECT_EQ(forget_calls.load(), 1u);
+  EXPECT_EQ(disp.errors(), 0u);
+}
+
+TEST(ByteFuseTosFuseP11Test, VduseBridgeLifecycleWithoutFsReturnsEnodev) {
+  OssFsVirtioBridge bridge(nullptr);
+  bridge.start();
+  auto handler = bridge.make_handler();
+  virtiofs::FuseInHeader hdr{};
+  hdr.opcode = virtiofs::kFuseOpGetattr;
+  hdr.nodeid = 1;
+  uint8_t out[128] = {};
+  size_t out_len = 0;
+  EXPECT_EQ(handler(hdr, nullptr, 0, out, sizeof(out), &out_len), -ENODEV);
+  bridge.stop();
+}
+
+TEST(ByteFuseTosFuseP11Test, RdmaIbvLoaderAndSysfsDiscovery) {
+  auto &ibv = rdma::IbvLoader::global();
+  if (!ibv.available()) {
+    GTEST_SKIP() << "libibverbs.so.1 not installed on host: " << ibv.error();
+  }
+  int num_devs = 0;
+  rdma::IbvDevice **list = ibv.get_device_list(&num_devs);
+  ASSERT_NE(list, nullptr);
+  if (num_devs > 0) {
+    const char *name = ibv.get_device_name(list[0]);
+    ASSERT_NE(name, nullptr);
+    int gid_idx = rdma::find_rocev2_ipv4_gid_index(name, 1);
+    EXPECT_GE(gid_idx, 0);
+    int mtu_enum = rdma::detect_ibv_mtu_enum(name);
+    EXPECT_GE(rdma::ibv_mtu_enum_to_bytes(mtu_enum), 512u);
+  }
+  ibv.free_device_list(list);
+}
+
+TEST(ByteFuseTosFuseP11Test, RdmaLiveMlx5LoopbackOneSidedReadWrite) {
+  auto &ibv = rdma::IbvLoader::global();
+  if (!ibv.available()) {
+    GTEST_SKIP() << "libibverbs.so.1 unavailable";
+  }
+
+  constexpr size_t kMrBytes = 4u * 1024u * 1024u;
+  rdma::RdmaRcEndpoint srv;
+  rdma::RdmaRcEndpoint cli;
+  std::string err;
+  int r1 = srv.init("mlx5_0", kMrBytes, 1, -1, &err);
+  if (r1 < 0) {
+    GTEST_SKIP() << "mlx5_0 unavailable for live RDMA loopback: " << err;
+  }
+  ASSERT_EQ(cli.init("mlx5_0", kMrBytes, 1, -1, &err), 0) << err;
+
+  // Populate server MR with deterministic pattern.
+  for (size_t i = 0; i < kMrBytes; ++i) {
+    srv.buffer()[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+  }
+  std::string srv_sha = rdma::compute_sha256_hex(srv.buffer(), kMrBytes);
+
+  auto srv_wire = srv.local_wire_info(srv_sha);
+  auto cli_wire = cli.local_wire_info();
+  ASSERT_EQ(srv.connect(cli_wire, &err), 0) << err;
+  ASSERT_EQ(cli.connect(srv_wire, &err), 0) << err;
+
+  // Hardware one-sided RDMA_READ (server -> client, zero server CPU).
+  std::memset(cli.buffer(), 0, kMrBytes);
+  ASSERT_EQ(cli.rdma_read(0, 0, kMrBytes, 5000, &err), 0) << err;
+  EXPECT_EQ(rdma::compute_sha256_hex(cli.buffer(), kMrBytes), srv_sha);
+
+  // Hardware one-sided RDMA_WRITE (client -> server, zero server CPU).
+  for (size_t i = 0; i < kMrBytes; ++i) {
+    cli.buffer()[i] = static_cast<uint8_t>((i * 73u + 29u) & 0xFFu);
+  }
+  std::string cli_sha = rdma::compute_sha256_hex(cli.buffer(), kMrBytes);
+  ASSERT_EQ(cli.rdma_write(0, 0, kMrBytes, 5000, &err), 0) << err;
+  EXPECT_EQ(rdma::compute_sha256_hex(srv.buffer(), kMrBytes), cli_sha);
+
+  // Measure real hardware 4 KiB one-sided RDMA_READ RTT.
+  double min_us = 0, p50_us = 0, p99_us = 0, avg_us = 0;
+  ASSERT_EQ(cli.benchmark_rtt_4k(100, &min_us, &p50_us, &p99_us, &avg_us, &err),
+            0)
+      << err;
+  EXPECT_GT(p50_us, 0.0);
+  EXPECT_LT(p50_us, 5000.0);
+}
+
+
+}  // namespace p11_tests
+
+// ============================================================================
+// Phase P12 (3 tests)
+// ============================================================================
+namespace p12_tests {
+
+TEST(ByteFuseTosFuseP12Test, VduseDispatcherZeroCopyAndConcurrentPool) {
+  virtiofs::VirtioFsDispatcher disp(
+      "p12_vduse", 4,
+      [](const virtiofs::FuseInHeader &hdr, const void * /*in*/,
+         size_t /*in_len*/, void *out, size_t out_cap,
+         size_t *out_len) -> int {
+        size_t n = std::min<size_t>(out_cap, 4096);
+        std::memset(out, static_cast<int>(hdr.unique & 0xFF), n);
+        *out_len = n;
+        return 0;
+      });
+
+  // 1. Direct 2-iov zero-copy fast path: [FuseOutHeader(16B)] + [payload(4096B)]
+  virtiofs::FuseInHeader in_hdr{};
+  in_hdr.len = sizeof(in_hdr);
+  in_hdr.opcode = virtiofs::kFuseOpRead;
+  in_hdr.unique = 0x5A;
+  virtiofs::FuseOutHeader out_hdr{};
+  std::vector<uint8_t> out_body(4096, 0);
+  struct iovec in_iov{&in_hdr, sizeof(in_hdr)};
+  struct iovec out_iov[2] = {{&out_hdr, sizeof(out_hdr)},
+                             {out_body.data(), out_body.size()}};
+  size_t wn = disp.process_virtqueue_request(&in_iov, 1, out_iov, 2);
+  EXPECT_EQ(wn, sizeof(out_hdr) + 4096u);
+  EXPECT_EQ(out_hdr.unique, 0x5Au);
+  EXPECT_EQ(out_hdr.error, 0);
+  EXPECT_EQ(out_body[0], 0x5Au);
+  EXPECT_EQ(out_body[4095], 0x5Au);
+
+  // 2. Concurrent multi-iov scatter-gather using PooledRawBuf across 8 threads
+  std::vector<std::thread> ths;
+  std::atomic<int> failures{0};
+  for (int t = 0; t < 8; ++t) {
+    ths.emplace_back([&, t]() {
+      for (int iter = 0; iter < 16; ++iter) {
+        virtiofs::FuseInHeader h{};
+        h.len = sizeof(h);
+        h.opcode = virtiofs::kFuseOpRead;
+        h.unique = static_cast<uint64_t>((t + 1) * 17 + iter);
+        virtiofs::FuseOutHeader oh{};
+        std::vector<uint8_t> p1(2048, 0);
+        std::vector<uint8_t> p2(2048, 0);
+        struct iovec ii{&h, sizeof(h)};
+        struct iovec oo[3] = {{&oh, sizeof(oh)},
+                              {p1.data(), p1.size()},
+                              {p2.data(), p2.size()}};
+        size_t w = disp.process_virtqueue_request(&ii, 1, oo, 3);
+        uint8_t want = static_cast<uint8_t>(h.unique & 0xFF);
+        if (w != sizeof(oh) + 4096u || oh.unique != h.unique ||
+            p1[0] != want || p2[2047] != want) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto &th : ths) th.join();
+  EXPECT_EQ(failures.load(), 0);
+}
+
+TEST(ByteFuseTosFuseP12Test, VduseBridgeMultiWorkerAsyncPool) {
+  OssFsVirtioBridge bridge(nullptr);
+  bridge.start(4);
+  std::atomic<int> done_cnt{0};
+  auto direct = bridge.make_direct_handler();
+  for (int i = 0; i < 32; ++i) {
+    bridge.submit_async([&]() {
+      virtiofs::FuseInHeader hdr{};
+      hdr.opcode = virtiofs::kFuseOpGetattr;
+      hdr.nodeid = 1;
+      uint8_t out[64] = {};
+      size_t out_len = 0;
+      EXPECT_EQ(direct(hdr, nullptr, 0, out, sizeof(out), &out_len), -ENODEV);
+      done_cnt.fetch_add(1, std::memory_order_relaxed);
+    });
+  }
+  bridge.stop();
+  EXPECT_EQ(done_cnt.load(), 32);
+}
+
+TEST(ByteFuseTosFuseP12Test, PeerCacheNativeRdmaAndHttpFallback) {
+  std::string tmp_dir =
+      "/tmp/ossfs_p12_peer_rdma_test_" + std::to_string(::getpid());
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir + "/srv_cache", ec);
+  std::filesystem::create_directories(tmp_dir + "/cli_cache", ec);
+
+  auto srv_cache = std::make_shared<clouddrive::SparseReadCache>(
+      tmp_dir + "/srv_cache", 64ULL * 1024 * 1024, 4ULL * 1024 * 1024);
+  auto cli_cache = std::make_shared<clouddrive::SparseReadCache>(
+      tmp_dir + "/cli_cache", 64ULL * 1024 * 1024, 4ULL * 1024 * 1024);
+  ASSERT_EQ(srv_cache->init(), 0);
+  ASSERT_EQ(cli_cache->init(), 0);
+
+  const std::string key = "0123456789abcdef0123456789abcdef";
+  constexpr size_t kBlockBytes = 4ULL * 1024 * 1024;
+  std::string block(kBlockBytes, '\0');
+  for (size_t i = 0; i < kBlockBytes; ++i) {
+    block[i] = static_cast<char>((i * 41u + 7u) & 0xFFu);
+  }
+  std::string want_sha = rdma::compute_sha256_hex(block.data(), block.size());
+  ASSERT_EQ(srv_cache->write_aligned_blocks(key, "item1", kBlockBytes, 0,
+                                            block.data(), block.size()),
+            0);
+
+  // 1. Test transparent HTTP fallback when server has RDMA disabled but client
+  //    requests RDMA ("auto").
+  {
+    clouddrive::PeerCacheCluster srv_http(srv_cache, "127.0.0.1:0", {}, 500,
+                                          "p12sec", 80, /*rdma_dev=*/"");
+    ASSERT_EQ(srv_http.start(), 0);
+    std::string addr = srv_http.bound_addr();
+
+    clouddrive::PeerCacheCluster cli(cli_cache, "", {addr}, 500, "p12sec", 80,
+                                     /*rdma_dev=*/"auto", 16);
+    std::string got;
+    ASSERT_TRUE(cli.try_fetch_block(key, kBlockBytes, 0, kBlockBytes, &got));
+    EXPECT_EQ(rdma::compute_sha256_hex(got.data(), got.size()), want_sha);
+    EXPECT_EQ(cli.hits(), 1u);
+    if (cli.rdma_enabled()) {
+      EXPECT_GE(cli.rdma_fallbacks(), 1u);
+    }
+    cli.stop();
+    srv_http.stop();
+  }
+
+  // 2. Test live hardware RoCEv2 one-sided RDMA_READ inside PeerCacheCluster
+  //    when mlx5_0 is available on host!
+  if (rdma::IbvLoader::global().available()) {
+    clouddrive::PeerCacheCluster srv_rdma(srv_cache, "127.0.0.1:0", {}, 1000,
+                                          "p12sec", 80, "mlx5_0", 16);
+    if (srv_rdma.rdma_enabled()) {
+      ASSERT_EQ(srv_rdma.start(), 0);
+      std::string addr = srv_rdma.bound_addr();
+
+      clouddrive::PeerCacheCluster cli_rdma(cli_cache, "", {addr}, 1000,
+                                            "p12sec", 80, "mlx5_0", 16);
+      ASSERT_TRUE(cli_rdma.rdma_enabled());
+
+      // Fetch twice: 1st populates server MR slot from SparseReadCache,
+      // 2nd hits hot MR slot directly via one-sided hardware IBV_WR_RDMA_READ!
+      for (int iter = 0; iter < 2; ++iter) {
+        std::string got;
+        ASSERT_TRUE(
+            cli_rdma.try_fetch_block(key, kBlockBytes, 0, kBlockBytes, &got));
+        EXPECT_EQ(rdma::compute_sha256_hex(got.data(), got.size()), want_sha);
+      }
+      EXPECT_EQ(cli_rdma.rdma_hits(), 2u);
+      EXPECT_EQ(cli_rdma.rdma_bytes(), 2u * kBlockBytes);
+      EXPECT_EQ(cli_rdma.rdma_fallbacks(), 0u);
+      EXPECT_EQ(srv_rdma.rdma_served_requests(), 2u);
+      EXPECT_EQ(srv_rdma.rdma_served_bytes(), 2u * kBlockBytes);
+
+      // Confirm 404 cache miss propagates cleanly without HTTP fallback.
+      std::string miss_out;
+      EXPECT_FALSE(cli_rdma.try_fetch_block("fedcba9876543210fedcba9876543210",
+                                            kBlockBytes, 0, 4096, &miss_out));
+      EXPECT_EQ(cli_rdma.rdma_fallbacks(), 0u);
+
+      cli_rdma.stop();
+      srv_rdma.stop();
+    }
+  }
+
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
+
+}  // namespace p12_tests
+
+// ============================================================================
+// Phase P13 (6 tests)
+// ============================================================================
+namespace p13_tests {
+
+class MockFullPosixFs : public IFileSystemFuseLL {
+ public:
+  int lookup(uint64_t, std::string_view, uint64_t *, struct stat *) override {
+    return -ENOENT;
+  }
+  int forget(uint64_t, uint64_t) override { return 0; }
+  int getattr(uint64_t, struct stat *) override { return -ENOENT; }
+  int setattr(uint64_t, struct stat *, int, struct fuse_file_info *, uid_t,
+              gid_t) override {
+    return 0;
+  }
+  int statfs(struct statvfs *st) override {
+    std::memset(st, 0, sizeof(*st));
+    return 0;
+  }
+  int rename(uint64_t, std::string_view, uint64_t, std::string_view,
+             unsigned int) override {
+    return 0;
+  }
+  int unlink(uint64_t, std::string_view, uid_t, gid_t) override { return 0; }
+  int open(uint64_t, int, void **, bool *) override { return 0; }
+  int creat(uint64_t, std::string_view, int, mode_t, uid_t, gid_t, mode_t,
+            uint64_t *, struct stat *, void **) override {
+    return 0;
+  }
+  ssize_t read(uint64_t, void *, size_t, off_t,
+               std::function<void(void *, size_t)>) override {
+    return 0;
+  }
+  ssize_t write(uint64_t, void *, const char *, size_t n, off_t) override {
+    return static_cast<ssize_t>(n);
+  }
+  ssize_t write_buf(uint64_t, void *, struct fuse_bufvec *, off_t) override {
+    return 0;
+  }
+  int fsync(uint64_t, void *, bool) override { return 0; }
+  int flush(uint64_t, void *) override { return 0; }
+  int release(uint64_t, void *) override { return 0; }
+  int opendir(uint64_t, struct fuse_file_info *) override { return 0; }
+  int readdir(uint64_t, off_t, void *,
+              int (*)(void *, uint64_t, const char *, const struct stat *,
+                      off_t),
+              void *, int (*)(void *), bool, void *) override {
+    return 0;
+  }
+  int releasedir(uint64_t, void *) override { return 0; }
+  int mkdir(uint64_t, std::string_view, mode_t, uid_t, gid_t, mode_t,
+            uint64_t *, struct stat *) override {
+    return 0;
+  }
+  int rmdir(uint64_t, std::string_view) override { return 0; }
+
+  int symlink(uint64_t parent, std::string_view name, std::string_view link,
+              uid_t, gid_t, uint64_t *nodeid, struct stat *st) override {
+    last_sym_parent = parent;
+    last_sym_name = std::string(name);
+    last_sym_target = std::string(link);
+    *nodeid = 42;
+    std::memset(st, 0, sizeof(*st));
+    st->st_ino = 42;
+    st->st_mode = S_IFLNK | 0777;
+    st->st_size = static_cast<off_t>(link.size());
+    return 0;
+  }
+
+  ssize_t readlink(uint64_t nodeid, char *buf, size_t size) override {
+    if (nodeid != 42) return -ENOENT;
+    size_t n = std::min(size, last_sym_target.size());
+    std::memcpy(buf, last_sym_target.data(), n);
+    return static_cast<ssize_t>(n);
+  }
+
+  int setxattr(uint64_t, const char *name, const char *value, size_t size,
+               int) override {
+    xattrs[name] = std::string(value, size);
+    return 0;
+  }
+
+  int getxattr(uint64_t, const char *name, char *value, size_t size) override {
+    auto it = xattrs.find(name);
+    if (it == xattrs.end()) return -ENODATA;
+    if (size == 0) return static_cast<int>(it->second.size());
+    if (size < it->second.size()) return -ERANGE;
+    std::memcpy(value, it->second.data(), it->second.size());
+    return static_cast<int>(it->second.size());
+  }
+
+  int removexattr(uint64_t, const char *name) override {
+    return xattrs.erase(name) > 0 ? 0 : -ENODATA;
+  }
+
+  int fallocate(uint64_t, off_t offset, off_t length, void *) override {
+    last_falloc_off = offset;
+    last_falloc_len = length;
+    return 0;
+  }
+
+  int mknod(uint64_t, std::string_view name, mode_t mode, uid_t, gid_t,
+            uint64_t *nodeid, struct stat *st) override {
+    last_mknod_name = std::string(name);
+    *nodeid = 43;
+    std::memset(st, 0, sizeof(*st));
+    st->st_ino = 43;
+    st->st_mode = mode;
+    return 0;
+  }
+
+  ssize_t copy_file_range(uint64_t, off_t off_in, void *, uint64_t,
+                          off_t off_out, void *, size_t len, int) override {
+    last_cfr_in = off_in;
+    last_cfr_out = off_out;
+    return static_cast<ssize_t>(len);
+  }
+
+  off_t lseek(uint64_t, void *, off_t off, int) override { return off + 4096; }
+
+  uint64_t last_sym_parent = 0;
+  std::string last_sym_name;
+  std::string last_sym_target;
+  std::unordered_map<std::string, std::string> xattrs;
+  off_t last_falloc_off = -1;
+  off_t last_falloc_len = -1;
+  std::string last_mknod_name;
+  off_t last_cfr_in = -1;
+  off_t last_cfr_out = -1;
+};
+
+// Lightweight single-host mock HTTP/1.1 S3 server to verify end-to-end
+// RdmaHttpTransport -> RdmaS3Gateway -> HTTP/S3 upstream forwarding (including
+// verbatim SigV4 headers, Content-Length, and Transfer-Encoding: chunked).
+class MiniMockHttpServer {
+ public:
+  MiniMockHttpServer() = default;
+  ~MiniMockHttpServer() { stop(); }
+
+  int start() {
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd_ < 0) return -errno;
+    int one = 1;
+    (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listen_fd_, reinterpret_cast<struct sockaddr *>(&addr),
+               sizeof(addr)) != 0 ||
+        ::listen(listen_fd_, 32) != 0) {
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+      return -errno;
+    }
+    socklen_t alen = sizeof(addr);
+    ::getsockname(listen_fd_, reinterpret_cast<struct sockaddr *>(&addr), &alen);
+    port_ = ntohs(addr.sin_port);
+    stop_.store(false, std::memory_order_release);
+    th_ = std::thread([this]() { serve(); });
+    return 0;
+  }
+
+  void stop() {
+    stop_.store(true, std::memory_order_release);
+    if (listen_fd_ >= 0) {
+      ::shutdown(listen_fd_, SHUT_RDWR);
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+    }
+    if (th_.joinable()) th_.join();
+  }
+
+  uint16_t port() const { return port_; }
+  std::string last_auth_header() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return last_auth_;
+  }
+
+ private:
+  void serve() {
+    while (!stop_.load(std::memory_order_acquire)) {
+      int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+      if (cfd < 0) break;
+      std::string raw;
+      char buf[8192];
+      size_t hend = std::string::npos;
+      while (hend == std::string::npos) {
+        ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw.append(buf, static_cast<size_t>(n));
+        hend = raw.find("\r\n\r\n");
+      }
+      if (hend == std::string::npos) {
+        ::close(cfd);
+        continue;
+      }
+      size_t eol = raw.find("\r\n");
+      std::string rline = raw.substr(0, eol);
+      size_t s1 = rline.find(' ');
+      size_t s2 = rline.find(' ', s1 + 1);
+      std::string method = rline.substr(0, s1);
+      std::string path = rline.substr(s1 + 1, s2 - s1 - 1);
+
+      size_t cl = 0;
+      std::string auth;
+      size_t p = eol + 2;
+      while (p < hend) {
+        size_t ne = raw.find("\r\n", p);
+        std::string line = raw.substr(p, ne - p);
+        p = ne + 2;
+        if (strncasecmp(line.c_str(), "Content-Length:", 15) == 0) {
+          cl = std::strtoull(line.c_str() + 15, nullptr, 10);
+        } else if (strncasecmp(line.c_str(), "Authorization:", 14) == 0) {
+          auth = line.substr(14);
+          while (!auth.empty() && auth.front() == ' ') auth.erase(0, 1);
+        }
+      }
+      std::string body = raw.substr(hend + 4);
+      while (body.size() < cl) {
+        ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        body.append(buf, static_cast<size_t>(n));
+      }
+      body.resize(cl);
+
+      std::string resp;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!auth.empty()) last_auth_ = auth;
+        if (method == "PUT") {
+          objects_[path] = body;
+          resp =
+              "HTTP/1.1 200 OK\r\nETag: \"rdma-etag-1\"\r\nContent-Length: "
+              "0\r\nConnection: close\r\n\r\n";
+        } else if (method == "HEAD") {
+          auto it = objects_.find(path);
+          if (it == objects_.end()) {
+            resp =
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: "
+                "close\r\n\r\n";
+          } else {
+            resp = "HTTP/1.1 200 OK\r\nContent-Length: ";
+            resp += std::to_string(it->second.size());
+            resp += "\r\nETag: \"rdma-etag-1\"\r\nConnection: close\r\n\r\n";
+          }
+        } else if (method == "GET" && path == "/chunked-list") {
+          std::string xml = "<ListBucketResult>ok</ListBucketResult>";
+          char hexbuf[32];
+          std::snprintf(hexbuf, sizeof(hexbuf), "%zx", xml.size());
+          resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: "
+                 "chunked\r\nConnection: close\r\n\r\n";
+          resp += hexbuf;
+          resp += "\r\n";
+          resp += xml;
+          resp += "\r\n0\r\n\r\n";
+        } else if (method == "GET") {
+          auto it = objects_.find(path);
+          if (it == objects_.end()) {
+            resp =
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: "
+                "close\r\n\r\n";
+          } else {
+          resp = "HTTP/1.1 200 OK\r\nContent-Length: ";
+          resp += std::to_string(it->second.size());
+          resp += "\r\nETag: \"rdma-etag-1\"\r\nConnection: close\r\n\r\n";
+          resp += it->second;
+          }
+        }
+      }
+      size_t off = 0;
+      while (off < resp.size()) {
+        ssize_t w = ::send(cfd, resp.data() + off, resp.size() - off,
+                           MSG_NOSIGNAL);
+        if (w <= 0) break;
+        off += static_cast<size_t>(w);
+      }
+      ::close(cfd);
+    }
+  }
+
+  int listen_fd_ = -1;
+  uint16_t port_ = 0;
+  std::atomic<bool> stop_{false};
+  std::thread th_;
+  mutable std::mutex mu_;
+  std::unordered_map<std::string, std::string> objects_;
+  std::string last_auth_;
+};
+
+TEST(ByteFuseTosFuseP13Test, FdstoreCrashSurvivalStrictHandleGuard) {
+  std::string h1 = fdstore_mount_hash("/mnt/rustfs");
+  std::string h2 = fdstore_mount_hash("/mnt/rustfs");
+  std::string h3 = fdstore_mount_hash("/mnt/other");
+  EXPECT_EQ(h1.size(), 16u);
+  EXPECT_EQ(h1, h2);
+  EXPECT_NE(h1, h3);
+  EXPECT_NE(fdstore_init_state_path("/var/log/ossfs2", "/mnt/rustfs")
+                .find("_init.json"),
+            std::string::npos);
+  EXPECT_NE(fdstore_slot_table_path("/var/log/ossfs2", "/mnt/rustfs")
+                .find("_inodes.slot"),
+            std::string::npos);
+
+  clear_upgraded_fuse_handles();
+  set_fuse_strict_live_handle_guard(true);
+  ASSERT_TRUE(is_fuse_strict_live_handle_guard_enabled());
+
+  // Any pre-crash raw heap pointer fh must be flagged dead (nullptr) instead of
+  // falling through to reinterpret_cast<void*>(raw_fh).
+  bool dead_file = false;
+  void *p1 = resolve_upgraded_fuse_fh_checked(0xDEADBEEF1234ULL, &dead_file);
+  EXPECT_EQ(p1, nullptr);
+  EXPECT_TRUE(dead_file);
+
+  bool dead_take = false;
+  void *p2 = take_upgraded_fuse_fh_checked(0xDEADBEEF1234ULL, &dead_take);
+  EXPECT_EQ(p2, nullptr);
+  EXPECT_TRUE(dead_take);
+
+  bool dead_dir = false;
+  void *p3 = resolve_upgraded_fuse_dir_fh_checked(0xCAFEBABE5678ULL, &dead_dir);
+  EXPECT_EQ(p3, nullptr);
+  EXPECT_TRUE(dead_dir);
+
+  set_fuse_strict_live_handle_guard(false);
+  ASSERT_FALSE(is_fuse_strict_live_handle_guard_enabled());
+}
+
+TEST(ByteFuseTosFuseP13Test, VduseReconnectStateAndExtendedPosixOpcodes) {
+  std::string tmp_state =
+      "/tmp/test_vduse_reconnect_" + std::to_string(::getpid()) + ".state";
+  ::unlink(tmp_state.c_str());
+
+  {
+    virtiofs::VduseReconnectState rs;
+    bool restored = true;
+    ASSERT_EQ(rs.open(tmp_state, 5, false, &restored), 0);
+    EXPECT_FALSE(restored);
+    EXPECT_EQ(rs.generation(), 1u);
+    rs.store_avail_idx(0, 17);
+    rs.store_avail_idx(1, 314);
+    rs.store_avail_idx(4, 2048);
+    rs.mark_fuse_initialized(true);
+  }
+  {
+    virtiofs::VduseReconnectState rs2;
+    bool restored = false;
+    ASSERT_EQ(rs2.open(tmp_state, 5, true, &restored), 0);
+    EXPECT_TRUE(restored);
+    EXPECT_EQ(rs2.generation(), 2u);
+    EXPECT_EQ(rs2.load_avail_idx(0), 17u);
+    EXPECT_EQ(rs2.load_avail_idx(1), 314u);
+    EXPECT_EQ(rs2.load_avail_idx(4), 2048u);
+    EXPECT_TRUE(rs2.fuse_initialized());
+    rs2.reset_all();
+    EXPECT_EQ(rs2.load_avail_idx(1), 0u);
+    EXPECT_FALSE(rs2.fuse_initialized());
+  }
+  ::unlink(tmp_state.c_str());
+
+  // Verify new VDUSE POSIX opcodes through OssFsVirtioBridge direct handler.
+  MockFullPosixFs mfs;
+  OssFsVirtioBridge bridge(&mfs);
+  auto handler = bridge.make_direct_handler();
+  std::vector<uint8_t> out(4096, 0);
+  size_t out_len = 0;
+
+  // FUSE_SYMLINK
+  {
+    virtiofs::FuseInHeader hdr{};
+    hdr.opcode = FUSE_SYMLINK;
+    hdr.nodeid = 1;
+    std::string pay = std::string("mylink", 7) + std::string("/target/path", 13);
+    ASSERT_EQ(handler(hdr, pay.data(), pay.size(), out.data(), out.size(),
+                      &out_len),
+              0);
+    EXPECT_EQ(out_len, sizeof(struct fuse_entry_out));
+    EXPECT_EQ(mfs.last_sym_name, "mylink");
+    EXPECT_EQ(mfs.last_sym_target, "/target/path");
+  }
+  // FUSE_READLINK
+  {
+    virtiofs::FuseInHeader hdr{};
+    hdr.opcode = FUSE_READLINK;
+    hdr.nodeid = 42;
+    ASSERT_EQ(handler(hdr, nullptr, 0, out.data(), out.size(), &out_len), 0);
+    EXPECT_EQ(std::string(reinterpret_cast<char *>(out.data()), out_len),
+              "/target/path");
+  }
+  // FUSE_SETXATTR / FUSE_GETXATTR / FUSE_REMOVEXATTR
+  {
+    virtiofs::FuseInHeader hdr{};
+    hdr.opcode = FUSE_SETXATTR;
+    hdr.nodeid = 42;
+    struct fuse_setxattr_in si {};
+    si.size = 5;
+    std::string pay(sizeof(si), '\0');
+    std::memcpy(pay.data(), &si, sizeof(si));
+    pay.append("user.k", 7);
+    pay.append("hello", 5);
+    ASSERT_EQ(handler(hdr, pay.data(), pay.size(), out.data(), out.size(),
+                      &out_len),
+              0);
+    EXPECT_EQ(mfs.xattrs["user.k"], "hello");
+
+    hdr.opcode = FUSE_REMOVEXATTR;
+    std::string rpay("user.k", 7);
+    ASSERT_EQ(handler(hdr, rpay.data(), rpay.size(), out.data(), out.size(),
+                      &out_len),
+              0);
+    EXPECT_TRUE(mfs.xattrs.empty());
+  }
+  // FUSE_FALLOCATE
+  {
+    virtiofs::FuseInHeader hdr{};
+    hdr.opcode = FUSE_FALLOCATE;
+    hdr.nodeid = 42;
+    struct fuse_fallocate_in fi {};
+    fi.offset = 4096;
+    fi.length = 65536;
+    fi.mode = 0;
+    ASSERT_EQ(handler(hdr, &fi, sizeof(fi), out.data(), out.size(), &out_len),
+              0);
+    EXPECT_EQ(mfs.last_falloc_off, 4096);
+    EXPECT_EQ(mfs.last_falloc_len, 65536);
+  }
+  // FUSE_MKNOD
+  {
+    virtiofs::FuseInHeader hdr{};
+    hdr.opcode = FUSE_MKNOD;
+    hdr.nodeid = 1;
+    struct fuse_mknod_in mi {};
+    mi.mode = S_IFREG | 0644;
+    std::string pay(sizeof(mi), '\0');
+    std::memcpy(pay.data(), &mi, sizeof(mi));
+    pay.append("nod1", 5);
+    ASSERT_EQ(handler(hdr, pay.data(), pay.size(), out.data(), out.size(),
+                      &out_len),
+              0);
+    EXPECT_EQ(mfs.last_mknod_name, "nod1");
+  }
+#ifdef FUSE_COPY_FILE_RANGE
+  {
+    virtiofs::FuseInHeader hdr{};
+    hdr.opcode = FUSE_COPY_FILE_RANGE;
+    hdr.nodeid = 10;
+    struct fuse_copy_file_range_in ci {};
+    ci.off_in = 1024;
+    ci.nodeid_out = 11;
+    ci.off_out = 2048;
+    ci.len = 8192;
+    ASSERT_EQ(handler(hdr, &ci, sizeof(ci), out.data(), out.size(), &out_len),
+              0);
+    struct fuse_write_out wo {};
+    std::memcpy(&wo, out.data(), sizeof(wo));
+    EXPECT_EQ(wo.size, 8192u);
+    EXPECT_EQ(mfs.last_cfr_in, 1024);
+    EXPECT_EQ(mfs.last_cfr_out, 2048);
+  }
+#endif
+}
+
+TEST(ByteFuseTosFuseP13Test, PeerCacheMultiQpDscpAndRdmaS3GatewayRoundTrip) {
+  // 1. Config JSON round-trip for peer_cache_rdma_qps & peer_cache_rdma_tos
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kS3;
+  cfg.s3_endpoint = "rdma://127.0.0.1:19600,roce://127.0.0.1:19601";
+  cfg.s3_bucket = "rustfs";
+  cfg.s3_access_key = "test_ak";
+  cfg.s3_secret_key = "test_sk";
+  cfg.peer_cache_rdma_dev = "auto";
+  cfg.peer_cache_rdma_mr_mb = 64;
+  cfg.peer_cache_rdma_qps = 6;
+  cfg.peer_cache_rdma_tos = 106;
+  std::string js = cfg.to_json();
+  clouddrive::CloudDriveConfig parsed;
+  std::string perr;
+  ASSERT_EQ(clouddrive::parse_cloud_drive_config(js, &parsed, &perr), 0)
+      << perr;
+  EXPECT_EQ(parsed.peer_cache_rdma_qps, 6u);
+  EXPECT_EQ(parsed.peer_cache_rdma_tos, 106u);
+
+  // Verify S3 parser accepts rdma:// and roce:// schemes cleanly.
+  auto eps = clouddrive::parse_s3_endpoints(cfg.s3_endpoint);
+  ASSERT_EQ(eps.size(), 2u);
+  EXPECT_EQ(eps[0].scheme, "rdma");
+  EXPECT_EQ(eps[0].port, 19600u);
+  EXPECT_EQ(eps[1].scheme, "roce");
+  EXPECT_EQ(eps[1].port, 19601u);
+
+  // 2. End-to-end RdmaHttpTransport -> RdmaS3Gateway -> Mock S3 HTTP upstream.
+  MiniMockHttpServer s3_srv;
+  ASSERT_EQ(s3_srv.start(), 0);
+
+  clouddrive::RdmaS3Gateway gw;
+  std::string gerr;
+  ASSERT_EQ(gw.start("127.0.0.1:0",
+                     "http://127.0.0.1:" + std::to_string(s3_srv.port()),
+                     "auto", 16, 0, &gerr),
+            0)
+      << gerr;
+  ASSERT_TRUE(gw.running());
+  const std::string base = "rdma://" + gw.bound_addr();
+
+  clouddrive::PhotonTransportOptions topts;
+  auto transport = clouddrive::new_rdma_http_transport(topts);
+  ASSERT_NE(transport, nullptr);
+
+  // PUT 256 KiB payload with SigV4-like Authorization header.
+  std::string payload(256 * 1024, '\0');
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<char>((i * 37 + 11) & 0xFF);
+  }
+  {
+    clouddrive::HttpRequest req;
+    req.method = clouddrive::HttpMethod::kPut;
+    req.url = base + "/rustfs/obj1";
+    req.add_header("Authorization", "AWS4-HMAC-SHA256 Credential=test/s3");
+    req.body = payload;
+    clouddrive::HttpResponse resp;
+    ASSERT_EQ(transport->send(req, resp), 0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(s3_srv.last_auth_header(), "AWS4-HMAC-SHA256 Credential=test/s3");
+  }
+  // HEAD object
+  {
+    clouddrive::HttpRequest req;
+    req.method = clouddrive::HttpMethod::kHead;
+    req.url = base + "/rustfs/obj1";
+    clouddrive::HttpResponse resp;
+    ASSERT_EQ(transport->send(req, resp), 0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.header("Content-Length"), std::to_string(payload.size()));
+  }
+  // GET object into IovecSink
+  {
+    std::string got(payload.size(), '\0');
+    struct iovec iv {got.data(), got.size()};
+    clouddrive::IovecSink sink(&iv, 1);
+    clouddrive::HttpRequest req;
+    req.method = clouddrive::HttpMethod::kGet;
+    req.url = base + "/rustfs/obj1";
+    req.sink = &sink;
+    clouddrive::HttpResponse resp;
+    ASSERT_EQ(transport->send(req, resp), 0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.sink_bytes, payload.size());
+    EXPECT_EQ(got, payload);
+  }
+  // Chunked GET response decoding
+  {
+    clouddrive::HttpRequest req;
+    req.method = clouddrive::HttpMethod::kGet;
+    req.url = base + "/chunked-list";
+    clouddrive::HttpResponse resp;
+    ASSERT_EQ(transport->send(req, resp), 0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.body, "<ListBucketResult>ok</ListBucketResult>");
+  }
+
+  auto gs = gw.stats();
+  EXPECT_GE(gs.requests_served, 4u);
+  EXPECT_EQ(gs.upstream_errors, 0u);
+  auto gstats = clouddrive::get_rdma_transport_global_stats();
+  EXPECT_GE(gstats.rdma_native_ops, 4u);
+  EXPECT_GE(gstats.rdma_native_bytes, payload.size() * 2u);
+
+  gw.stop();
+  s3_srv.stop();
+}
+
+TEST(ByteFuseTosFuseP13Test, NativeEbpfCollectorProbeAndGracefulLifecycle) {
+  std::string soname;
+  (void)NativeEbpfFuseCollector::probe_libbpf_available(&soname);
+
+  NativeEbpfFuseCollector collector;
+  std::string err;
+  int rc = collector.start("", &err);
+  if (::geteuid() == 0 && rc == 0) {
+    EXPECT_TRUE(collector.active());
+    auto snap = collector.snapshot();
+    EXPECT_EQ(snap.mode, "builtin-bpf2");
+    EXPECT_GE(snap.attached_probes, 1u);
+    std::string js = collector.format_json();
+    EXPECT_NE(js.find("\"active\":true"), std::string::npos);
+    collector.stop();
+    EXPECT_FALSE(collector.active());
+  } else {
+    // Non-root or kernel without fuse symbols loaded fails gracefully without
+    // crashing and produces valid JSON.
+    EXPECT_FALSE(collector.active());
+    std::string js = collector.format_json();
+    EXPECT_NE(js.find("\"active\":false"), std::string::npos);
+  }
+}
+
+TEST(ByteFuseTosFuseP13Test, FdstorePassthroughStatePersistenceAndConflictGuard) {
+  std::string state_path = fdstore_passthrough_state_path(
+      "/tmp", "/mnt/p14_pt_ut_" + std::to_string(::getpid()));
+  ::unlink(state_path.c_str());
+
+  // 1. BOOT1: register an active RO passthrough backing_id=11 (ino=101, fh=0xA1)
+  //    plus an idle pooled backing_id=22 (ino=202), persisted synchronously.
+  FusePassthroughTracker boot1;
+  boot1.set_idle_pool_capacity(16);
+  boot1.set_fdstore_persist_path(state_path);
+
+  int32_t bid1 = 0;
+  bool conflict = false;
+  int open_calls = 0;
+  ASSERT_TRUE(boot1.try_attach(
+      101, 0xA1ULL, "\"etag-v1\"",
+      [&](int32_t *out, int *) {
+        ++open_calls;
+        *out = 11;
+        return true;
+      },
+      [](int32_t) {}, &bid1, /*is_write_pt=*/false, &conflict));
+  EXPECT_EQ(bid1, 11);
+  EXPECT_FALSE(conflict);
+  EXPECT_EQ(open_calls, 1);
+
+  int32_t bid2 = 0;
+  ASSERT_TRUE(boot1.try_attach(
+      202, 0xB1ULL, "\"etag-v2\"",
+      [&](int32_t *out, int *) {
+        ++open_calls;
+        *out = 22;
+        return true;
+      },
+      [](int32_t) {}, &bid2, /*is_write_pt=*/false, &conflict));
+  EXPECT_EQ(bid2, 22);
+  // Release 0xB1 -> backing_id=22 moves to idle pool and persists automatically.
+  boot1.on_release(0xB1ULL, [](int32_t) {}, /*allow_pool=*/true);
+
+  // 2. Simulate SIGKILL -> BOOT2 starts fresh and restores FDSTORE state.
+  FusePassthroughTracker boot2;
+  boot2.set_idle_pool_capacity(16);
+  size_t restored_b = 0, restored_h = 0;
+  ASSERT_TRUE(
+      boot2.load_fdstore_state_file(state_path, &restored_b, &restored_h));
+  EXPECT_EQ(restored_b, 2u);
+  EXPECT_EQ(restored_h, 1u);
+  EXPECT_TRUE(boot2.has_active_passthrough(101));
+
+  // 2a. Fresh RO open on ino=101 (matching version) MUST reuse backing_id=11
+  //     without calling FUSE_DEV_IOC_BACKING_OPEN (zero kernel -EBUSY/-EIO!).
+  int32_t bid_new = 0;
+  int boot2_open_calls = 0;
+  ASSERT_TRUE(boot2.try_attach(
+      101, 0xA2ULL, "\"etag-v1\"",
+      [&](int32_t *out, int *) {
+        ++boot2_open_calls;
+        *out = 99;
+        return true;
+      },
+      [](int32_t) {}, &bid_new, /*is_write_pt=*/false, &conflict));
+  EXPECT_EQ(bid_new, 11);
+  EXPECT_EQ(boot2_open_calls, 0);
+  EXPECT_FALSE(conflict);
+
+  // 2b. Fresh RO open on ino=101 under cold id_cache (cache miss path) also
+  //     reuses backing_id=11 via try_reuse_active_ro.
+  int32_t bid_cold = 0;
+  ASSERT_TRUE(boot2.try_reuse_active_ro(101, 0xA3ULL, "", &bid_cold));
+  EXPECT_EQ(bid_cold, 11);
+
+  // 2c. Fresh RO open on idle-pooled ino=202 reuses backing_id=22 from pool!
+  int32_t bid_idle = 0;
+  ASSERT_TRUE(boot2.try_attach(
+      202, 0xB2ULL, "\"etag-v2\"",
+      [&](int32_t *out, int *) {
+        ++boot2_open_calls;
+        *out = 100;
+        return true;
+      },
+      [](int32_t) {}, &bid_idle, /*is_write_pt=*/false, &conflict));
+  EXPECT_EQ(bid_idle, 22);
+  EXPECT_EQ(boot2_open_calls, 0);
+
+  // 2d. Incompatible open (different version) while pre-crash held_fd 0xA1 is
+  //     still open cleanly flags conflict (caller replies EBUSY, never -EIO).
+  int32_t bid_bad = 0;
+  EXPECT_FALSE(boot2.try_attach(
+      101, 0xA4ULL, "\"etag-mutated\"",
+      [&](int32_t *out, int *) {
+        *out = 101;
+        return true;
+      },
+      [](int32_t) {}, &bid_bad, /*is_write_pt=*/false, &conflict));
+  EXPECT_TRUE(conflict);
+  boot2.record_conflict_ebusy();
+
+  // 2e. Closing all handles (including pre-crash dead handle 0xA1!) drains
+  //     ino=101 cleanly and closes backing_id=11 when pool disabled.
+  std::vector<int32_t> closed_bids;
+  boot2.on_release(0xA1ULL, [&](int32_t b) { closed_bids.push_back(b); }, false);
+  EXPECT_TRUE(boot2.has_active_passthrough(101));
+  boot2.on_release(0xA2ULL, [&](int32_t b) { closed_bids.push_back(b); }, false);
+  EXPECT_TRUE(boot2.has_active_passthrough(101));
+  boot2.on_release(0xA3ULL, [&](int32_t b) { closed_bids.push_back(b); }, false);
+  EXPECT_FALSE(boot2.has_active_passthrough(101));
+  ASSERT_EQ(closed_bids.size(), 1u);
+  EXPECT_EQ(closed_bids[0], 11);
+
+  auto st = boot2.stats();
+  EXPECT_EQ(st.fdstore_reuses, 3u);
+  EXPECT_EQ(st.conflict_ebusy, 1u);
+
+  ::unlink(state_path.c_str());
+}
+
+TEST(ByteFuseTosFuseP13Test, EbpfPrometheusTextfileExpositionFormat) {
+  NativeEbpfSnapshot snap;
+  snap.active = true;
+  snap.mode = "builtin-bpf2";
+  snap.attached_probes = 7;
+  snap.requests_started = 4068;
+  snap.requests_completed = 4068;
+  snap.dispatch_count = 4068;
+  snap.request_end_count = 5264;
+  snap.reply_count = 5264;
+  snap.total_latency_ns = 9043164000ULL;
+  snap.max_latency_ns = 26714000ULL;
+  snap.avg_us = 2223;
+  snap.p50_us = 128;
+  snap.p99_us = 16384;
+  snap.buckets[7] = 3000;
+  snap.buckets[14] = 1068;
+
+  std::string prom =
+      NativeEbpfFuseCollector::format_prometheus_from_snapshot(snap);
+  EXPECT_NE(prom.find("ossfs2_ebpf_fuse_active 1\n"), std::string::npos);
+  EXPECT_NE(prom.find("ossfs2_ebpf_fuse_attached_probes 7\n"),
+            std::string::npos);
+  EXPECT_NE(prom.find("ossfs2_ebpf_fuse_requests_completed_total 4068\n"),
+            std::string::npos);
+  EXPECT_NE(prom.find("ossfs2_ebpf_fuse_latency_p99_us 16384\n"),
+            std::string::npos);
+  EXPECT_NE(prom.find("ossfs2_ebpf_fuse_latency_us_bucket{le=\"128\"} 3000\n"),
+            std::string::npos);
+  EXPECT_NE(prom.find("ossfs2_ebpf_fuse_latency_us_bucket{le=\"+Inf\"} 4068\n"),
+            std::string::npos);
+  EXPECT_NE(prom.find("ossfs2_ebpf_fuse_latency_us_count 4068\n"),
+            std::string::npos);
+
+  NativeEbpfFuseCollector inactive;
+  std::string tf =
+      "/tmp/ossfs2_ebpf_ut_" + std::to_string(::getpid()) + ".prom";
+  ASSERT_TRUE(inactive.write_prometheus_textfile(tf));
+  std::ifstream in(tf);
+  ASSERT_TRUE(in.is_open());
+  std::string content((std::istreambuf_iterator<char>(in)),
+                      std::istreambuf_iterator<char>());
+  EXPECT_NE(content.find("ossfs2_ebpf_fuse_active 0\n"), std::string::npos);
+  ::unlink(tf.c_str());
+}
+
+
+}  // namespace p13_tests
+
+}  // namespace OssFileSystem

@@ -39,6 +39,43 @@ std::string_view kECSMetadataTokenDefaultTTL = "180";
 std::string_view kRamUrlBase =
     "http://100.100.100.200/latest/meta-data/ram/security-credentials/";
 
+namespace {
+
+constexpr size_t kMaxEcsTokenBytes = 64ULL * 1024;
+constexpr size_t kMaxEcsMetaBytes = 1024ULL * 1024;
+
+// M12: Bounded streaming read handles both Content-Length and chunked transfer
+// encoding while preventing an oversized/malicious metadata response from OOMing
+// the daemon.
+int read_http_resp_bounded(photon::net::http::Response &http_resp,
+                           std::string &out, size_t max_bytes) {
+  out.clear();
+  const auto cl = http_resp.headers.content_length();
+  if (cl > 0 && static_cast<size_t>(cl) > max_bytes) {
+    return -EFBIG;
+  }
+  if (cl > 0) {
+    out.reserve(static_cast<size_t>(cl));
+  }
+  char buf[4096];
+  while (true) {
+    ssize_t n = http_resp.read(buf, sizeof(buf));
+    if (n < 0) return -EIO;
+    if (n == 0) break;
+    if (out.size() + static_cast<size_t>(n) > max_bytes) {
+      out.clear();
+      return -EFBIG;
+    }
+    out.append(buf, static_cast<size_t>(n));
+  }
+  if (cl > 0 && out.size() != static_cast<size_t>(cl)) {
+    return -EIO;
+  }
+  return 0;
+}
+
+}  // namespace
+
 int RamRoleCredentialsProvider::get_ecs_meta(std::string_view url,
                                              std::string &resp) {
   RELEASE_ASSERT(photon::CURRENT);
@@ -66,12 +103,11 @@ int RamRoleCredentialsProvider::get_ecs_meta(std::string_view url,
     }
 
     if (op->status_code == 200) {
-      token.resize(op->resp.headers.content_length());
-      auto ret = op->resp.read(&token[0], token.size());
-      if (ret != static_cast<ssize_t>(token.size())) {
-        LOG_ERROR("failed to get ecs metadata token: `, error: `",
-                  kECSMetadataTokenUrl, errno);
-        return -EIO;
+      int rr = read_http_resp_bounded(op->resp, token, kMaxEcsTokenBytes);
+      if (rr != 0) {
+        LOG_ERROR("failed to read ecs metadata token: `, err: `",
+                  kECSMetadataTokenUrl, rr);
+        return rr;
       }
     } else {
       LOG_WARN("failed to get ecs metadata token: `, error: `",
@@ -108,12 +144,10 @@ int RamRoleCredentialsProvider::get_ecs_meta(std::string_view url,
       return -EIO;
     }
 
-    resp.clear();
-    resp.resize(op->resp.headers.content_length());
-    auto ret = op->resp.read(&resp[0], resp.size());
-    if (ret != static_cast<ssize_t>(resp.size())) {
-      LOG_ERROR("failed to read ecs metadata: `, error: `", url, errno);
-      return -EIO;
+    int rr = read_http_resp_bounded(op->resp, resp, kMaxEcsMetaBytes);
+    if (rr != 0) {
+      LOG_ERROR("failed to read ecs metadata: `, err: `", url, rr);
+      return rr;
     }
   }
 

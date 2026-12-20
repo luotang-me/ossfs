@@ -92,6 +92,10 @@ class StagedInodeCache {
     return lru_map_->prune(left_cnt);
   }
 
+  void clear() {
+    (void)lru_map_->prune(0);
+  }
+
   size_t size() {
     return lru_map_->size();
   }

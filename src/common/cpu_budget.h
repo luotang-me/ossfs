@@ -1,0 +1,60 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace OssFileSystem {
+
+// Effective CPU count discovered from host online CPUs, sched_getaffinity(),
+// and cgroup v2 (cpu.max) / cgroup v1 (cpu.cfs_quota_us / cpu.cfs_period_us).
+struct EffectiveCpuInfo {
+  uint32_t online_cpus = 1;
+  uint32_t affinity_cpus = 1;
+  double cgroup_quota_cpus = 0.0;  // 0.0 = unlimited / not configured
+  double effective_cpus = 1.0;
+  std::string source = "online";
+};
+
+// Dynamic resource budget sized from effective CPU count (inspired by
+// ByteFuse TosVhostResourceDefaults::FromCpu).
+struct AutoResourceBudget {
+  double effective_cpus = 1.0;
+  bool managed_pool = false;
+  uint32_t fuse_max_background = 256;
+  uint32_t fuse_congestion_threshold = 192;
+  uint32_t http_max_host_connections = 256;
+  uint32_t upload_concurrency = 4;
+  uint32_t parallel_download_concurrency = 4;
+
+  static AutoResourceBudget from_effective_cpus(double cpus,
+                                                bool managed_pool = false);
+};
+
+// Probes the current process's effective CPU count (respecting cpuset affinity
+// and cgroup v1/v2 CPU quotas).
+EffectiveCpuInfo probe_effective_cpus();
+
+// Testable helper parsing a cgroup v2 cpu.max line (e.g. "400000 100000" or
+// "max 100000"). Returns 0.0 when unlimited or unparseable.
+double parse_cgroup_v2_cpu_max(const std::string &content);
+
+// Testable helper computing quota CPUs from cgroup v1 quota/period values.
+double compute_cgroup_v1_quota_cpus(int64_t quota_us, int64_t period_us);
+
+}  // namespace OssFileSystem

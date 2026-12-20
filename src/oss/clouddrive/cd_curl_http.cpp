@@ -51,6 +51,7 @@
 #include <vector>
 
 #include "cd_util.h"
+#include "common/intrusive_mpsc.h"
 #include "common/logger.h"
 #include "metric/metrics.h"
 
@@ -215,7 +216,7 @@ bool libcurl_supports_http3() {
   return supported;
 }
 #else
-bool libcurl_supports_http3() {
+[[maybe_unused]] bool libcurl_supports_http3() {
   return false;
 }
 #endif
@@ -452,8 +453,17 @@ class CurlHttpTransport final : public IHttpTransport {
 
   ~CurlHttpTransport() override {
     shutdown_shards();
-    std::lock_guard<std::mutex> lk(fallback_mu_);
-    fallback_pool_.clear();
+    {
+      std::lock_guard<std::mutex> lk(fallback_mu_);
+      fallback_pool_.clear();
+    }
+    {
+      std::lock_guard<std::mutex> lk(easy_pool_mu_);
+      for (CURL *e : easy_pool_) {
+        if (e) curl_easy_cleanup(e);
+      }
+      easy_pool_.clear();
+    }
   }
 
   int send(HttpRequest &req, HttpResponse &resp) override {
@@ -461,6 +471,11 @@ class CurlHttpTransport final : public IHttpTransport {
     if (opts_.verify_peer && ca_path_.empty()) {
       // Fail closed when strict TLS verification is requested with no CA file.
       return -EPROTO;
+    }
+
+    // Zero-copy fast path for non-redirect requests (all S3 / RustFS RPCs).
+    if (!req.follow_redirects) {
+      return send_once(req, resp);
     }
 
     HttpRequest cur = req;
@@ -642,6 +657,12 @@ class CurlHttpTransport final : public IHttpTransport {
     size_t active_count = 0;
 
     ~ShardRunner() {
+      JobNode *leftover = pending_add_mpsc.steal_all_fifo();
+      while (leftover) {
+        JobNode *nxt = leftover->mpsc_next;
+        delete leftover;
+        leftover = nxt;
+      }
       if (wake_fd >= 0) {
         ::close(wake_fd);
         wake_fd = -1;
@@ -652,8 +673,13 @@ class CurlHttpTransport final : public IHttpTransport {
       }
     }
 
+    struct JobNode {
+      JobNode *mpsc_next = nullptr;
+      std::shared_ptr<RequestJob> job;
+    };
+
+    IntrusiveMpscQueue<JobNode> pending_add_mpsc;
     std::mutex queue_mu;
-    std::vector<std::shared_ptr<RequestJob>> pending_add;
     std::vector<std::shared_ptr<RequestJob>> pending_cancel;
     std::unordered_map<CURL *, std::shared_ptr<RequestJob>> active_jobs;
     bool stopping = false;
@@ -725,10 +751,17 @@ class CurlHttpTransport final : public IHttpTransport {
         bool completed_any = false;
         to_add.clear();
         to_cancel.clear();
+        if (JobNode *batch = pending_add_mpsc.steal_all_fifo()) {
+          while (batch) {
+            JobNode *nxt = batch->mpsc_next;
+            to_add.push_back(std::move(batch->job));
+            delete batch;
+            batch = nxt;
+          }
+        }
         bool stop = false;
         {
           std::lock_guard<std::mutex> lk(queue_mu);
-          to_add.swap(pending_add);
           to_cancel.swap(pending_cancel);
           stop = stopping;
         }
@@ -786,10 +819,17 @@ class CurlHttpTransport final : public IHttpTransport {
           // ready socket reads are always serviced without livelock.
         }
 
+        if (!pending_add_mpsc.empty()) {
+          if (run_on_photon &&
+              (completed_any || ++busy_ticks >= kMaxBusyTicksBeforeYield)) {
+            busy_ticks = 0;
+            photon::thread_yield();
+          }
+          continue;
+        }
         {
           std::lock_guard<std::mutex> lk(queue_mu);
-          if (!pending_add.empty() || !pending_cancel.empty() ||
-              (stopping && active_count == 0)) {
+          if (!pending_cancel.empty() || (stopping && active_count == 0)) {
             if (run_on_photon &&
                 (completed_any || ++busy_ticks >= kMaxBusyTicksBeforeYield)) {
               busy_ticks = 0;
@@ -1024,6 +1064,12 @@ class CurlHttpTransport final : public IHttpTransport {
   }
 
   std::shared_ptr<ShardRunner> pick_shard() {
+    if (__builtin_expect(shards_ready_.load(std::memory_order_acquire), 1)) {
+      if (shards_.empty()) return nullptr;
+      size_t idx =
+          shard_rr_.fetch_add(1, std::memory_order_relaxed) % shards_.size();
+      return shards_[idx];
+    }
     std::lock_guard<std::mutex> lk(shards_mu_);
     if (shards_.empty()) return nullptr;
     size_t idx =
@@ -1031,17 +1077,123 @@ class CurlHttpTransport final : public IHttpTransport {
     return shards_[idx];
   }
 
+  CURL *acquire_easy() {
+    {
+      std::lock_guard<std::mutex> lk(easy_pool_mu_);
+      if (!easy_pool_.empty()) {
+        CURL *e = easy_pool_.back();
+        easy_pool_.pop_back();
+        curl_easy_reset(e);
+        return e;
+      }
+    }
+    return curl_easy_init();
+  }
+
+  void release_easy(CURL *easy) {
+    if (!easy) return;
+    {
+      std::lock_guard<std::mutex> lk(easy_pool_mu_);
+      if (easy_pool_.size() < 64) {
+        easy_pool_.push_back(easy);
+        return;
+      }
+    }
+    curl_easy_cleanup(easy);
+  }
+
+  // P6-3: Fast zero-alloc host & port extractor for feeding CURLOPT_RESOLVE
+  // from SharedEndpointResolver without triggering blocking getaddrinfo().
+  static bool extract_host_port(std::string_view url, std::string *host_out,
+                                uint16_t *port_out) {
+    size_t scheme_end = url.find("://");
+    if (scheme_end == std::string_view::npos) return false;
+    std::string_view scheme = url.substr(0, scheme_end);
+    uint16_t def_port = (scheme == "https" || scheme == "HTTPS") ? 443 : 80;
+    size_t start = scheme_end + 3;
+    size_t end = url.find_first_of("/?#", start);
+    std::string_view auth = (end == std::string_view::npos)
+                                ? url.substr(start)
+                                : url.substr(start, end - start);
+    size_t at = auth.rfind('@');
+    if (at != std::string_view::npos) auth.remove_prefix(at + 1);
+    if (auth.empty()) return false;
+    std::string_view host;
+    uint16_t port = def_port;
+    if (auth.front() == '[') {
+      size_t close = auth.find(']');
+      if (close == std::string_view::npos) return false;
+      // IPv6 literal — already an IP address, no DNS resolve needed.
+      return false;
+    } else {
+      size_t colon = auth.rfind(':');
+      if (colon != std::string_view::npos) {
+        host = auth.substr(0, colon);
+        std::string_view psv = auth.substr(colon + 1);
+        uint32_t pv = 0;
+        for (char c : psv) {
+          if (c < '0' || c > '9') return false;
+          pv = pv * 10 + static_cast<uint32_t>(c - '0');
+          if (pv > 65535) return false;
+        }
+        if (pv > 0) port = static_cast<uint16_t>(pv);
+      } else {
+        host = auth;
+      }
+    }
+    if (host.empty()) return false;
+    // Skip IPv4 literals (digits & dots only).
+    bool all_v4_chars = true;
+    for (char c : host) {
+      if ((c < '0' || c > '9') && c != '.') {
+        all_v4_chars = false;
+        break;
+      }
+    }
+    if (all_v4_chars) return false;
+    *host_out = std::string(host);
+    *port_out = port;
+    return true;
+  }
+
   CURL *build_easy(const HttpRequest &req, RequestJob *job,
-                   EpollMultiState *ep_state,
-                   struct curl_slist **headers_out) {
-    CURL *easy = curl_easy_init();
+                   EpollMultiState *ep_state, struct curl_slist **headers_out,
+                   struct curl_slist **resolve_out) {
+    CURL *easy = acquire_easy();
     if (!easy) return nullptr;
+    if (resolve_out) *resolve_out = nullptr;
 
     curl_easy_setopt(easy, CURLOPT_URL, req.url.c_str());
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(easy, CURLOPT_DNS_CACHE_TIMEOUT, 120L);
     curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, job->errbuf);
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(easy, CURLOPT_PRIVATE, job);
+    // P6-3: Feed pre-resolved healthy IP from SharedEndpointResolver via
+    // CURLOPT_RESOLVE so libcurl bypasses synchronous getaddrinfo() on misses.
+    if (opts_.shared_resolver && opts_.proxy.empty() && resolve_out) {
+      std::string host;
+      uint16_t port = 0;
+      std::string cached_ip;
+      if (extract_host_port(req.url, &host, &port) &&
+          opts_.shared_resolver->lookup_cached_ip(host, opts_.enable_ipv4,
+                                                  opts_.enable_ipv6,
+                                                  &cached_ip) &&
+          !cached_ip.empty()) {
+        std::string entry = host + ":" + std::to_string(port) + ":";
+        if (cached_ip.find(':') != std::string::npos) {
+          entry += "[" + cached_ip + "]";
+        } else {
+          entry += cached_ip;
+        }
+        struct curl_slist *rlist = curl_slist_append(nullptr, entry.c_str());
+        if (rlist) {
+          curl_easy_setopt(easy, CURLOPT_RESOLVE, rlist);
+          *resolve_out = rlist;
+          dns_resolve_feed_hits_.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
     // Tunable I/O buffers (up to libcurl 512 KiB read / 2 MiB upload caps).
     long read_buf = std::clamp<long>(
         static_cast<long>(opts_.io_buffer_size), 64L * 1024L, 512L * 1024L);
@@ -1410,18 +1562,27 @@ class CurlHttpTransport final : public IHttpTransport {
     } fm_guard{this, &fallback};
 
     struct curl_slist *hdrs = nullptr;
-    job->easy = build_easy(req, job.get(),
-                           can_use_shard ? &shard->ep : &fallback->ep, &hdrs);
+    struct curl_slist *resolve_list = nullptr;
+    job->easy =
+        build_easy(req, job.get(), can_use_shard ? &shard->ep : &fallback->ep,
+                   &hdrs, &resolve_list);
     if (!job->easy) return -ENOMEM;
 
     struct EasyGuard {
+      CurlHttpTransport *self;
       CURL *easy;
       struct curl_slist *hdrs;
+      struct curl_slist *resolve_list;
       ~EasyGuard() {
-        if (easy) curl_easy_cleanup(easy);
+        if (easy) {
+          if (resolve_list) curl_easy_setopt(easy, CURLOPT_RESOLVE, nullptr);
+          if (hdrs) curl_easy_setopt(easy, CURLOPT_HTTPHEADER, nullptr);
+          self->release_easy(easy);
+        }
         if (hdrs) curl_slist_free_all(hdrs);
+        if (resolve_list) curl_slist_free_all(resolve_list);
       }
-    } guard{job->easy, hdrs};
+    } guard{this, job->easy, hdrs, resolve_list};
 
     if (!can_use_shard) {
       CURLM *local_multi = fallback->multi;
@@ -1559,10 +1720,7 @@ class CurlHttpTransport final : public IHttpTransport {
          low_speed_sec > 0);
     const uint64_t start_us = steady_now_us();
 
-    {
-      std::lock_guard<std::mutex> lk(shard->queue_mu);
-      shard->pending_add.push_back(job);
-    }
+    shard->pending_add_mpsc.push(new ShardRunner::JobNode{nullptr, job});
     shard->wake();
 
     auto wait_done = [&](uint64_t wait_us) -> bool {
@@ -1652,18 +1810,37 @@ class CurlHttpTransport final : public IHttpTransport {
   std::mutex fallback_mu_;
   std::vector<std::unique_ptr<FallbackMulti>> fallback_pool_;
 
+  std::mutex easy_pool_mu_;
+  std::vector<CURL *> easy_pool_;
+
   std::atomic<uint64_t> total_requests_{0};
   std::atomic<uint64_t> http3_requests_{0};
   std::atomic<uint64_t> http2_requests_{0};
   std::atomic<uint64_t> http1_requests_{0};
   std::atomic<uint64_t> ktls_connections_{0};
   std::atomic<uint64_t> early_data_requests_{0};
+  std::atomic<uint64_t> dns_resolve_feed_hits_{0};
 };
 
 }  // namespace
 
 bool curl_http_transport_supported() {
   return true;
+}
+
+bool curl_async_dns_supported(std::string *ares_version_out) {
+  const curl_version_info_data *vi = curl_version_info(CURLVERSION_NOW);
+  if (!vi) return false;
+  if (ares_version_out) {
+    if (vi->ares && vi->ares[0] != '\0') {
+      *ares_version_out = vi->ares;
+    } else if (vi->features & CURL_VERSION_ASYNCHDNS) {
+      *ares_version_out = "threaded-resolver";
+    } else {
+      ares_version_out->clear();
+    }
+  }
+  return (vi->features & CURL_VERSION_ASYNCHDNS) != 0;
 }
 
 std::unique_ptr<IHttpTransport> new_curl_http_transport(
@@ -1680,6 +1857,11 @@ namespace OssFileSystem {
 namespace clouddrive {
 
 bool curl_http_transport_supported() {
+  return false;
+}
+
+bool curl_async_dns_supported(std::string *ares_version_out) {
+  if (ares_version_out) ares_version_out->clear();
   return false;
 }
 

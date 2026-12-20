@@ -1,0 +1,996 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "common/mount_manager.h"
+
+namespace OssFileSystem {
+
+// P10-1 (Ultra-Long-Term Transport Architecture: VDUSE + vhost-user-fs):
+// Real OASIS Virtio-FS 1.2 + Linux VDUSE (/dev/vduse/control) + QEMU/Firecracker
+// `vhost-user-fs` (AF_UNIX SOCK_STREAM + SCM_RIGHTS memfd/eventfd) transport
+// engine enabling zero-host-FUSE-copy container/VM filesystem attachment.
+
+namespace virtiofs {
+
+// OASIS Virtio 1.2 Section 5.11.4 Virtio-FS Device Configuration (40 bytes).
+struct __attribute__((packed)) VirtioFsConfig {
+  char tag[36] = {};
+  uint32_t num_request_queues = 1;
+};
+static_assert(sizeof(VirtioFsConfig) == 40, "VirtioFsConfig must be 40 bytes");
+
+// Linux FUSE ABI wire headers (matching <linux/fuse.h> verbatim).
+constexpr uint32_t kFuseOpLookup = 1;
+constexpr uint32_t kFuseOpGetattr = 3;
+constexpr uint32_t kFuseOpOpen = 14;
+constexpr uint32_t kFuseOpRead = 15;
+constexpr uint32_t kFuseOpWrite = 16;
+constexpr uint32_t kFuseOpRelease = 18;
+constexpr uint32_t kFuseOpFlush = 25;
+constexpr uint32_t kFuseOpInit = 26;
+constexpr uint32_t kFuseOpDestroy = 38;
+
+struct FuseInHeader {
+  uint32_t len = 0;
+  uint32_t opcode = 0;
+  uint64_t unique = 0;
+  uint64_t nodeid = 0;
+  uint32_t uid = 0;
+  uint32_t gid = 0;
+  uint32_t pid = 0;
+  uint16_t total_extlen = 0;
+  uint16_t padding = 0;
+};
+static_assert(sizeof(FuseInHeader) == 40, "FuseInHeader must be 40 bytes");
+
+struct FuseOutHeader {
+  uint32_t len = 0;
+  int32_t error = 0;
+  uint64_t unique = 0;
+};
+static_assert(sizeof(FuseOutHeader) == 16, "FuseOutHeader must be 16 bytes");
+
+struct FuseInitIn {
+  uint32_t major = 7;
+  uint32_t minor = 39;
+  uint32_t max_readahead = 1024 * 1024;
+  uint32_t flags = 0;
+};
+
+struct FuseInitOut {
+  uint32_t major = 7;
+  uint32_t minor = 39;
+  uint32_t max_readahead = 1024 * 1024;
+  uint32_t flags = 0;
+  uint16_t max_background = 64;
+  uint16_t congestion_threshold = 48;
+  uint32_t max_write = 1024 * 1024;
+  uint32_t time_gran = 1;
+  uint16_t max_pages = 256;
+  uint16_t map_alignment = 0;
+  uint32_t flags2 = 0;
+  uint32_t max_stack_depth = 0;
+  uint16_t request_timeout = 0;
+  uint16_t unused[11] = {};
+};
+
+struct FuseReadIn {
+  uint64_t fh = 0;
+  uint64_t offset = 0;
+  uint32_t size = 0;
+  uint32_t read_flags = 0;
+  uint64_t lock_owner = 0;
+  uint32_t flags = 0;
+  uint32_t padding = 0;
+};
+
+// Linux VDUSE ioctl ABI constants (<linux/vduse.h>).
+constexpr uint32_t kVirtioIdFs = 26;
+constexpr uint64_t kVduseApiVersion = 0;
+constexpr unsigned int kVduseBase = 0x81;
+constexpr unsigned long kVduseGetApiVersionIoctl =
+    _IOR(kVduseBase, 0x00, uint64_t);
+constexpr unsigned long kVduseSetApiVersionIoctl =
+    _IOW(kVduseBase, 0x01, uint64_t);
+
+// QEMU / Cloud-Hypervisor vhost-user protocol wire constants.
+constexpr uint32_t kVhostUserVersion = 0x1;
+constexpr uint32_t kVhostUserReplyMask = 0x4;
+constexpr uint32_t kVhostUserNeedReply = 0x8;
+
+constexpr uint32_t kVhostUserGetFeatures = 1;
+constexpr uint32_t kVhostUserSetFeatures = 2;
+constexpr uint32_t kVhostUserSetOwner = 3;
+constexpr uint32_t kVhostUserSetMemTable = 5;
+constexpr uint32_t kVhostUserSetVringNum = 8;
+constexpr uint32_t kVhostUserSetVringAddr = 9;
+constexpr uint32_t kVhostUserSetVringBase = 10;
+constexpr uint32_t kVhostUserSetVringKick = 12;
+constexpr uint32_t kVhostUserSetVringCall = 13;
+constexpr uint32_t kVhostUserGetProtocolFeatures = 15;
+constexpr uint32_t kVhostUserSetProtocolFeatures = 16;
+constexpr uint32_t kVhostUserGetQueueNum = 17;
+constexpr uint32_t kVhostUserGetConfig = 24;
+
+constexpr uint64_t kVhostUserProtocolFMq = 1ULL << 0;
+constexpr uint64_t kVhostUserProtocolFReplyAck = 1ULL << 3;
+constexpr uint64_t kVhostUserProtocolFConfig = 1ULL << 9;
+constexpr uint64_t kVirtioFVersion1 = 1ULL << 32;
+constexpr uint64_t kVhostUserFProtocolFeatures = 1ULL << 30;
+
+struct __attribute__((packed)) VhostUserMsgHeader {
+  uint32_t request = 0;
+  uint32_t flags = kVhostUserVersion;
+  uint32_t size = 0;
+};
+static_assert(sizeof(VhostUserMsgHeader) == 12,
+              "VhostUserMsgHeader must be 12 bytes");
+
+struct VhostUserMemoryRegion {
+  uint64_t guest_phys_addr = 0;
+  uint64_t memory_size = 0;
+  uint64_t userspace_addr = 0;
+  uint64_t mmap_offset = 0;
+};
+
+struct VhostUserMemoryHeader {
+  uint32_t nregions = 0;
+  uint32_t padding = 0;
+};
+
+struct VhostUserVringState {
+  uint32_t index = 0;
+  uint32_t num = 0;
+};
+
+struct VhostUserVringAddr {
+  uint32_t index = 0;
+  uint32_t flags = 0;
+  uint64_t desc_user_addr = 0;
+  uint64_t used_user_addr = 0;
+  uint64_t avail_user_addr = 0;
+  uint64_t log_guest_addr = 0;
+};
+
+struct __attribute__((packed)) VhostUserConfigPayload {
+  uint32_t offset = 0;
+  uint32_t size = 0;
+  uint32_t flags = 0;
+  uint8_t region[40] = {};
+};
+
+// OASIS Virtio Split Virtqueue descriptors (guest shared memory layout).
+constexpr uint16_t kVirtqDescFNext = 1;
+constexpr uint16_t kVirtqDescFWrite = 2;
+
+struct VirtqDesc {
+  uint64_t addr = 0;  // Guest physical address (GPA)
+  uint32_t len = 0;
+  uint16_t flags = 0;
+  uint16_t next = 0;
+};
+static_assert(sizeof(VirtqDesc) == 16, "VirtqDesc must be 16 bytes");
+
+struct VirtqAvailHeader {
+  uint16_t flags = 0;
+  uint16_t idx = 0;
+};
+
+struct VirtqUsedElem {
+  uint32_t id = 0;
+  uint32_t len = 0;
+};
+
+struct VirtqUsedHeader {
+  uint16_t flags = 0;
+  uint16_t idx = 0;
+};
+
+// Filesystem opcode callback invoked by VDUSE or vhost-user-fs transport.
+// Returns 0 on success (with *out_len populated) or negative errno (e.g. -ENOENT).
+using FuseOpcodeHandler = std::function<int(
+    const FuseInHeader &in_hdr, const void *in_payload, size_t in_len,
+    void *out_payload, size_t out_cap, size_t *out_len)>;
+
+struct VduseProbeInfo {
+  bool control_dev_present = false;
+  bool control_dev_accessible = false;
+  uint64_t api_version = 0;
+  int probe_errno = 0;
+};
+
+inline VduseProbeInfo probe_vduse_kernel() {
+  VduseProbeInfo info;
+  struct stat st {};
+  info.control_dev_present = (::stat("/dev/vduse/control", &st) == 0);
+  if (!info.control_dev_present) return info;
+  int fd = ::open("/dev/vduse/control", O_RDWR | O_CLOEXEC);
+  if (fd < 0) {
+    info.probe_errno = errno;
+    return info;
+  }
+  uint64_t ver = 0;
+  if (::ioctl(fd, kVduseGetApiVersionIoctl, &ver) == 0) {
+    info.control_dev_accessible = true;
+    info.api_version = ver;
+  } else {
+    info.probe_errno = errno;
+  }
+  ::close(fd);
+  return info;
+}
+
+// Global telemetry counter for virtio-fs / VDUSE / vhost-user-fs requests.
+inline std::atomic<uint64_t> &global_virtiofs_requests_total() {
+  static std::atomic<uint64_t> cnt{0};
+  return cnt;
+}
+
+// Shared zero-copy FUSE virtqueue request dispatcher used by BOTH VDUSE and
+// vhost-user-fs transports.
+class VirtioFsDispatcher {
+ public:
+  VirtioFsDispatcher(std::string fs_tag, uint32_t num_queues,
+                     FuseOpcodeHandler handler = nullptr)
+      : num_queues_(std::max<uint32_t>(1, num_queues)),
+        handler_(std::move(handler)) {
+    config_ = VirtioFsConfig{};
+    size_t n = std::min(fs_tag.size(), sizeof(config_.tag));
+    std::memcpy(config_.tag, fs_tag.data(), n);
+    config_.num_request_queues = num_queues_;
+  }
+
+  ~VirtioFsDispatcher() {
+    std::lock_guard<std::mutex> lk(buf_pool_mu_);
+    for (auto &b : buf_pool_) {
+      if (b.data) std::free(b.data);
+    }
+    buf_pool_.clear();
+  }
+
+  const VirtioFsConfig &config() const { return config_; }
+
+  void set_handler(FuseOpcodeHandler h) { handler_ = std::move(h); }
+
+  // Processes a single FUSE request delivered via scatter-gather guest iovecs
+  // (device-readable `in_iov` -> device-writable `out_iov`).
+  // Returns total bytes written into `out_iov` (including FuseOutHeader).
+  // Thread-safe & Photon-coroutine-safe (zero per-request malloc/memset).
+  size_t process_virtqueue_request(const struct iovec *in_iov, int in_cnt,
+                                   const struct iovec *out_iov, int out_cnt) {
+    size_t in_total = 0;
+    for (int i = 0; i < in_cnt; ++i) in_total += in_iov[i].iov_len;
+    size_t out_total = 0;
+    for (int i = 0; i < out_cnt; ++i) out_total += out_iov[i].iov_len;
+
+    if (in_total < sizeof(FuseInHeader)) {
+      errors_.fetch_add(1, std::memory_order_relaxed);
+      return 0;
+    }
+
+    PooledRawBuf in_scratch;
+    const uint8_t *in_ptr = nullptr;
+    if (in_cnt == 1) {
+      in_ptr = static_cast<const uint8_t *>(in_iov[0].iov_base);
+    } else {
+      in_scratch = borrow_buf(in_total);
+      size_t off = 0;
+      for (int i = 0; i < in_cnt; ++i) {
+        std::memcpy(in_scratch.data + off, in_iov[i].iov_base,
+                    in_iov[i].iov_len);
+        off += in_iov[i].iov_len;
+      }
+      in_ptr = in_scratch.data;
+    }
+
+    FuseInHeader in_hdr{};
+    std::memcpy(&in_hdr, in_ptr, sizeof(FuseInHeader));
+    const void *in_payload = in_ptr + sizeof(FuseInHeader);
+    size_t in_payload_len = in_total - sizeof(FuseInHeader);
+
+    // FUSE_FORGET (2) and FUSE_BATCH_FORGET (42) carry zero writable out_iovs.
+    if (out_total == 0 && (in_hdr.opcode == 2 || in_hdr.opcode == 42)) {
+      if (handler_) {
+        size_t ignored = 0;
+        (void)handler_(in_hdr, in_payload, in_payload_len, nullptr, 0, &ignored);
+      }
+      if (in_scratch.data) return_buf(std::move(in_scratch));
+      requests_total_.fetch_add(1, std::memory_order_relaxed);
+      global_virtiofs_requests_total().fetch_add(1, std::memory_order_relaxed);
+      bytes_in_.fetch_add(in_total, std::memory_order_relaxed);
+      return 0;
+    }
+
+    if (out_total < sizeof(FuseOutHeader)) {
+      if (in_scratch.data) return_buf(std::move(in_scratch));
+      errors_.fetch_add(1, std::memory_order_relaxed);
+      return 0;
+    }
+
+    size_t out_payload_cap = out_total - sizeof(FuseOutHeader);
+    // Direct zero-copy fast path: when kernel provides [FuseOutHeader (16B)] +
+    // [contiguous payload iov] (or single contiguous iov >= 16B), write reply
+    // payload directly into guest DMA memory with zero intermediate copy!
+    bool direct_two_iov =
+        (out_cnt == 2 && out_iov[0].iov_len == sizeof(FuseOutHeader));
+    bool direct_one_iov =
+        (out_cnt == 1 && out_iov[0].iov_len >= sizeof(FuseOutHeader));
+
+    PooledRawBuf out_scratch;
+    uint8_t *out_payload_ptr = nullptr;
+    if (direct_two_iov) {
+      out_payload_ptr = static_cast<uint8_t *>(out_iov[1].iov_base);
+    } else if (direct_one_iov) {
+      out_payload_ptr =
+          static_cast<uint8_t *>(out_iov[0].iov_base) + sizeof(FuseOutHeader);
+    } else if (out_payload_cap > 0) {
+      out_scratch = borrow_buf(out_payload_cap);
+      out_payload_ptr = out_scratch.data;
+    }
+
+    size_t out_payload_len = 0;
+    int rc = 0;
+
+    if (in_hdr.opcode == kFuseOpInit) {
+      constexpr uint32_t kFuseAsyncRead = (1u << 0);
+      constexpr uint32_t kFuseBigWrites = (1u << 5);
+      constexpr uint32_t kFuseDoReaddirplus = (1u << 13);
+      constexpr uint32_t kFuseReaddirplusAuto = (1u << 14);
+      constexpr uint32_t kFuseAsyncDio = (1u << 15);
+      constexpr uint32_t kFuseMaxPages = (1u << 22);
+      const uint32_t want_flags = kFuseAsyncRead | kFuseBigWrites |
+                                  kFuseDoReaddirplus | kFuseReaddirplusAuto |
+                                  kFuseAsyncDio | kFuseMaxPages;
+      long page_sz = ::sysconf(_SC_PAGESIZE);
+      if (page_sz <= 0) page_sz = 4096;
+      uint16_t max_pages = static_cast<uint16_t>(
+          std::clamp<size_t>((1024u * 1024u) / static_cast<size_t>(page_sz), 16,
+                             256));
+      FuseInitOut init_out{};
+      init_out.major = 7;
+      init_out.minor = 39;
+      init_out.max_readahead = 4 * 1024 * 1024;
+      if (in_payload_len >= sizeof(FuseInitIn)) {
+        FuseInitIn init_in{};
+        std::memcpy(&init_in, in_payload, sizeof(FuseInitIn));
+        init_out.flags = init_in.flags & want_flags;
+      } else {
+        init_out.flags = want_flags;
+      }
+      init_out.max_write = 1024 * 1024;
+      init_out.max_background = 128;
+      init_out.congestion_threshold = 96;
+      init_out.max_pages = max_pages;
+      size_t copy_n = std::min(sizeof(FuseInitOut), out_payload_cap);
+      if (out_payload_ptr && copy_n > 0) {
+        std::memcpy(out_payload_ptr, &init_out, copy_n);
+      }
+      out_payload_len = copy_n;
+      initialized_.store(true, std::memory_order_release);
+    } else if (in_hdr.opcode == kFuseOpDestroy) {
+      initialized_.store(false, std::memory_order_release);
+      out_payload_len = 0;
+    } else if (handler_) {
+      rc = handler_(in_hdr, in_payload, in_payload_len, out_payload_ptr,
+                    out_payload_cap, &out_payload_len);
+      if (rc == 0 && out_payload_len > out_payload_cap) {
+        out_payload_len = out_payload_cap;
+      }
+      if (rc < 0) out_payload_len = 0;
+    } else {
+      rc = -ENOSYS;
+    }
+
+    FuseOutHeader out_hdr{};
+    out_hdr.unique = in_hdr.unique;
+    out_hdr.error = rc;
+    out_hdr.len = static_cast<uint32_t>(sizeof(FuseOutHeader) + out_payload_len);
+
+    size_t written = 0;
+    if (direct_two_iov || direct_one_iov) {
+      std::memcpy(out_iov[0].iov_base, &out_hdr, sizeof(FuseOutHeader));
+      written = sizeof(FuseOutHeader) + out_payload_len;
+    } else {
+      written = write_to_iovs(out_iov, out_cnt, &out_hdr,
+                              sizeof(FuseOutHeader), out_payload_ptr,
+                              out_payload_len);
+    }
+
+    if (in_scratch.data) return_buf(std::move(in_scratch));
+    if (out_scratch.data) return_buf(std::move(out_scratch));
+
+    requests_total_.fetch_add(1, std::memory_order_relaxed);
+    global_virtiofs_requests_total().fetch_add(1, std::memory_order_relaxed);
+    bytes_in_.fetch_add(in_total, std::memory_order_relaxed);
+    bytes_out_.fetch_add(written, std::memory_order_relaxed);
+    if (rc < 0) errors_.fetch_add(1, std::memory_order_relaxed);
+    return written;
+  }
+
+  bool is_initialized() const {
+    return initialized_.load(std::memory_order_acquire);
+  }
+  uint64_t requests_total() const {
+    return requests_total_.load(std::memory_order_relaxed);
+  }
+  uint64_t bytes_in() const { return bytes_in_.load(std::memory_order_relaxed); }
+  uint64_t bytes_out() const {
+    return bytes_out_.load(std::memory_order_relaxed);
+  }
+  uint64_t errors() const { return errors_.load(std::memory_order_relaxed); }
+
+ private:
+  struct PooledRawBuf {
+    uint8_t *data = nullptr;
+    size_t cap = 0;
+  };
+
+  PooledRawBuf borrow_buf(size_t need) {
+    if (need == 0) return {};
+    {
+      std::lock_guard<std::mutex> lk(buf_pool_mu_);
+      for (size_t i = 0; i < buf_pool_.size(); ++i) {
+        if (buf_pool_[i].cap >= need) {
+          PooledRawBuf b = buf_pool_[i];
+          buf_pool_[i] = buf_pool_.back();
+          buf_pool_.pop_back();
+          return b;
+        }
+      }
+    }
+    size_t alloc_sz = std::max<size_t>(need, 65536u);
+    auto *p = static_cast<uint8_t *>(std::malloc(alloc_sz));
+    return PooledRawBuf{p, p ? alloc_sz : 0};
+  }
+
+  void return_buf(PooledRawBuf b) {
+    if (!b.data) return;
+    if (b.cap <= 2u * 1024u * 1024u) {
+      std::lock_guard<std::mutex> lk(buf_pool_mu_);
+      if (buf_pool_.size() < 64) {
+        buf_pool_.push_back(b);
+        return;
+      }
+    }
+    std::free(b.data);
+  }
+
+  static size_t write_to_iovs(const struct iovec *iov, int iovcnt,
+                              const void *hdr, size_t hdr_len,
+                              const void *body, size_t body_len) {
+    size_t total_written = 0;
+    int idx = 0;
+    size_t iov_off = 0;
+    auto push_bytes = [&](const uint8_t *src, size_t n) {
+      size_t pos = 0;
+      while (pos < n && idx < iovcnt) {
+        size_t avail = iov[idx].iov_len - iov_off;
+        size_t take = std::min(avail, n - pos);
+        if (take > 0) {
+          std::memcpy(static_cast<uint8_t *>(iov[idx].iov_base) + iov_off,
+                      src + pos, take);
+          iov_off += take;
+          pos += take;
+          total_written += take;
+        }
+        if (iov_off == iov[idx].iov_len) {
+          idx++;
+          iov_off = 0;
+        }
+      }
+    };
+    push_bytes(static_cast<const uint8_t *>(hdr), hdr_len);
+    if (body_len > 0) {
+      push_bytes(static_cast<const uint8_t *>(body), body_len);
+    }
+    return total_written;
+  }
+
+  VirtioFsConfig config_;
+  uint32_t num_queues_ = 1;
+  FuseOpcodeHandler handler_;
+  std::atomic<bool> initialized_{false};
+  std::atomic<uint64_t> requests_total_{0};
+  std::atomic<uint64_t> bytes_in_{0};
+  std::atomic<uint64_t> bytes_out_{0};
+  std::atomic<uint64_t> errors_{0};
+  std::mutex buf_pool_mu_;
+  std::vector<PooledRawBuf> buf_pool_;
+};
+
+// Concrete VDUSE (/dev/vduse/control) Virtio-FS transport adapter.
+class VduseVirtioFsTransport {
+ public:
+  VduseVirtioFsTransport(std::string dev_name, std::string fs_tag,
+                         uint32_t num_queues = 2,
+                         FuseOpcodeHandler handler = nullptr)
+      : dev_name_(std::move(dev_name)),
+        dispatcher_(std::move(fs_tag), num_queues, std::move(handler)) {}
+
+  FuseTransportKind transport_kind() const { return FuseTransportKind::kVduse; }
+  const std::string &device_name() const { return dev_name_; }
+  VirtioFsDispatcher &dispatcher() { return dispatcher_; }
+  const VirtioFsDispatcher &dispatcher() const { return dispatcher_; }
+
+  VduseProbeInfo probe() const { return probe_vduse_kernel(); }
+
+ private:
+  std::string dev_name_;
+  VirtioFsDispatcher dispatcher_;
+};
+
+// Concrete QEMU / Cloud-Hypervisor `vhost-user-fs` transport engine supporting:
+//   - Real AF_UNIX SOCK_STREAM + SCM_RIGHTS control protocol
+//   - Guest shared memory (`memfd`) GPA -> host HVA translation table
+//   - Split Virtqueue (VirtqDesc / VirtqAvail / VirtqUsed) zero-copy FUSE
+//     execution directly over guest memory + eventfd call completion signaling.
+class VhostUserFsTransport {
+ public:
+  struct MappedMemoryRegion {
+    uint64_t guest_phys_addr = 0;
+    uint64_t memory_size = 0;
+    uint64_t userspace_addr = 0;
+    uint64_t mmap_offset = 0;
+    uint8_t *host_va = nullptr;
+    size_t mmap_len = 0;
+    int fd = -1;
+  };
+
+  struct VringState {
+    uint32_t num = 0;
+    uint64_t desc_user_addr = 0;
+    uint64_t avail_user_addr = 0;
+    uint64_t used_user_addr = 0;
+    uint16_t last_avail_idx = 0;
+    int kick_fd = -1;
+    int call_fd = -1;
+  };
+
+  VhostUserFsTransport(std::string fs_tag, uint32_t num_queues = 2,
+                       FuseOpcodeHandler handler = nullptr)
+      : num_queues_(std::max<uint32_t>(1, num_queues)),
+        dispatcher_(std::move(fs_tag), num_queues_, std::move(handler)),
+        vrings_(num_queues_ + 1) {}  // queue 0 = hiprio, 1..N = request queues
+
+  ~VhostUserFsTransport() { cleanup(); }
+
+  VhostUserFsTransport(const VhostUserFsTransport &) = delete;
+  VhostUserFsTransport &operator=(const VhostUserFsTransport &) = delete;
+
+  FuseTransportKind transport_kind() const {
+    return FuseTransportKind::kVhostUser;
+  }
+  VirtioFsDispatcher &dispatcher() { return dispatcher_; }
+  const VirtioFsDispatcher &dispatcher() const { return dispatcher_; }
+
+  void cleanup() {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto &vr : vrings_) {
+      if (vr.kick_fd >= 0) {
+        ::close(vr.kick_fd);
+        vr.kick_fd = -1;
+      }
+      if (vr.call_fd >= 0) {
+        ::close(vr.call_fd);
+        vr.call_fd = -1;
+      }
+    }
+    for (auto &r : mem_regions_) {
+      if (r.host_va && r.mmap_len > 0) {
+        ::munmap(r.host_va, r.mmap_len);
+      }
+      if (r.fd >= 0) ::close(r.fd);
+    }
+    mem_regions_.clear();
+  }
+
+  // Translates a guest physical address (GPA) to host virtual address (HVA).
+  uint8_t *translate_gpa(uint64_t gpa, size_t len) const {
+    for (const auto &r : mem_regions_) {
+      if (gpa >= r.guest_phys_addr &&
+          gpa + len <= r.guest_phys_addr + r.memory_size) {
+        return r.host_va + r.mmap_offset + (gpa - r.guest_phys_addr);
+      }
+    }
+    return nullptr;
+  }
+
+  // Translates a QEMU userspace address (from SET_VRING_ADDR) to our host VA.
+  uint8_t *translate_uva(uint64_t uva, size_t len) const {
+    for (const auto &r : mem_regions_) {
+      if (uva >= r.userspace_addr &&
+          uva + len <= r.userspace_addr + r.memory_size) {
+        return r.host_va + r.mmap_offset + (uva - r.userspace_addr);
+      }
+    }
+    return nullptr;
+  }
+
+  // Receives and handles ONE vhost-user control message from `sock_fd`
+  // (including SCM_RIGHTS memfds / eventfds). Returns false on EOF or error.
+  bool handle_control_message(int sock_fd) {
+    VhostUserMsgHeader hdr{};
+    std::vector<int> fds;
+    if (!recv_header_and_fds(sock_fd, &hdr, &fds)) return false;
+
+    std::vector<uint8_t> payload(hdr.size);
+    if (hdr.size > 0 && !recv_exact(sock_fd, payload.data(), hdr.size)) {
+      for (int fd : fds) ::close(fd);
+      return false;
+    }
+
+    auto close_unused_fds = [&]() {
+      for (int fd : fds) {
+        if (fd >= 0) ::close(fd);
+      }
+      fds.clear();
+    };
+
+    std::lock_guard<std::mutex> lk(mu_);
+    switch (hdr.request) {
+      case kVhostUserGetFeatures: {
+        close_unused_fds();
+        uint64_t feats = kVirtioFVersion1 | kVhostUserFProtocolFeatures;
+        return send_reply(sock_fd, hdr.request, &feats, sizeof(feats));
+      }
+      case kVhostUserSetFeatures: {
+        close_unused_fds();
+        if (payload.size() >= sizeof(uint64_t)) {
+          std::memcpy(&negotiated_features_, payload.data(), sizeof(uint64_t));
+        }
+        return maybe_reply_ack(sock_fd, hdr, 0);
+      }
+      case kVhostUserGetProtocolFeatures: {
+        close_unused_fds();
+        uint64_t pf = kVhostUserProtocolFMq | kVhostUserProtocolFConfig |
+                      kVhostUserProtocolFReplyAck;
+        return send_reply(sock_fd, hdr.request, &pf, sizeof(pf));
+      }
+      case kVhostUserSetProtocolFeatures: {
+        close_unused_fds();
+        if (payload.size() >= sizeof(uint64_t)) {
+          std::memcpy(&protocol_features_, payload.data(), sizeof(uint64_t));
+        }
+        return maybe_reply_ack(sock_fd, hdr, 0);
+      }
+      case kVhostUserGetQueueNum: {
+        close_unused_fds();
+        uint64_t qn = vrings_.size();
+        return send_reply(sock_fd, hdr.request, &qn, sizeof(qn));
+      }
+      case kVhostUserSetOwner: {
+        close_unused_fds();
+        owner_set_ = true;
+        return maybe_reply_ack(sock_fd, hdr, 0);
+      }
+      case kVhostUserSetMemTable: {
+        if (payload.size() < sizeof(VhostUserMemoryHeader)) {
+          close_unused_fds();
+          return false;
+        }
+        VhostUserMemoryHeader mh{};
+        std::memcpy(&mh, payload.data(), sizeof(mh));
+        size_t need = sizeof(VhostUserMemoryHeader) +
+                      mh.nregions * sizeof(VhostUserMemoryRegion);
+        if (payload.size() < need || fds.size() < mh.nregions) {
+          close_unused_fds();
+          return false;
+        }
+        // Unmap previous memory table cleanly.
+        for (auto &r : mem_regions_) {
+          if (r.host_va && r.mmap_len > 0) ::munmap(r.host_va, r.mmap_len);
+          if (r.fd >= 0) ::close(r.fd);
+        }
+        mem_regions_.clear();
+        for (uint32_t i = 0; i < mh.nregions; ++i) {
+          VhostUserMemoryRegion mr{};
+          std::memcpy(&mr,
+                      payload.data() + sizeof(VhostUserMemoryHeader) +
+                          i * sizeof(VhostUserMemoryRegion),
+                      sizeof(mr));
+          int mfd = fds[i];
+          fds[i] = -1;
+          size_t mlen = static_cast<size_t>(mr.memory_size + mr.mmap_offset);
+          void *va =
+              ::mmap(nullptr, mlen, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+          if (va == MAP_FAILED) {
+            ::close(mfd);
+            close_unused_fds();
+            return false;
+          }
+          MappedMemoryRegion mapped;
+          mapped.guest_phys_addr = mr.guest_phys_addr;
+          mapped.memory_size = mr.memory_size;
+          mapped.userspace_addr = mr.userspace_addr;
+          mapped.mmap_offset = mr.mmap_offset;
+          mapped.host_va = static_cast<uint8_t *>(va);
+          mapped.mmap_len = mlen;
+          mapped.fd = mfd;
+          mem_regions_.push_back(mapped);
+        }
+        close_unused_fds();
+        return maybe_reply_ack(sock_fd, hdr, 0);
+      }
+      case kVhostUserSetVringNum: {
+        close_unused_fds();
+        if (payload.size() < sizeof(VhostUserVringState)) return false;
+        VhostUserVringState st{};
+        std::memcpy(&st, payload.data(), sizeof(st));
+        if (st.index < vrings_.size()) vrings_[st.index].num = st.num;
+        return maybe_reply_ack(sock_fd, hdr, 0);
+      }
+      case kVhostUserSetVringBase: {
+        close_unused_fds();
+        if (payload.size() < sizeof(VhostUserVringState)) return false;
+        VhostUserVringState st{};
+        std::memcpy(&st, payload.data(), sizeof(st));
+        if (st.index < vrings_.size()) {
+          vrings_[st.index].last_avail_idx = static_cast<uint16_t>(st.num);
+        }
+        return maybe_reply_ack(sock_fd, hdr, 0);
+      }
+      case kVhostUserSetVringAddr: {
+        close_unused_fds();
+        if (payload.size() < sizeof(VhostUserVringAddr)) return false;
+        VhostUserVringAddr a{};
+        std::memcpy(&a, payload.data(), sizeof(a));
+        if (a.index < vrings_.size()) {
+          vrings_[a.index].desc_user_addr = a.desc_user_addr;
+          vrings_[a.index].avail_user_addr = a.avail_user_addr;
+          vrings_[a.index].used_user_addr = a.used_user_addr;
+        }
+        return maybe_reply_ack(sock_fd, hdr, 0);
+      }
+      case kVhostUserSetVringKick:
+      case kVhostUserSetVringCall: {
+        if (payload.size() < sizeof(uint64_t)) {
+          close_unused_fds();
+          return false;
+        }
+        uint64_t v = 0;
+        std::memcpy(&v, payload.data(), sizeof(v));
+        uint32_t qidx = static_cast<uint32_t>(v & 0xFFu);
+        bool no_fd = ((v & (1ULL << 8)) != 0);
+        int passed_fd = (!no_fd && !fds.empty()) ? fds[0] : -1;
+        if (passed_fd >= 0) fds[0] = -1;
+        close_unused_fds();
+        if (qidx < vrings_.size()) {
+          int &slot = (hdr.request == kVhostUserSetVringKick)
+                          ? vrings_[qidx].kick_fd
+                          : vrings_[qidx].call_fd;
+          if (slot >= 0) ::close(slot);
+          slot = passed_fd;
+        } else if (passed_fd >= 0) {
+          ::close(passed_fd);
+        }
+        return maybe_reply_ack(sock_fd, hdr, 0);
+      }
+      case kVhostUserGetConfig: {
+        close_unused_fds();
+        if (payload.size() < 12) return false;
+        VhostUserConfigPayload cp{};
+        std::memcpy(&cp, payload.data(), std::min(payload.size(), sizeof(cp)));
+        const auto &cfg = dispatcher_.config();
+        const size_t cfg_off = std::min<size_t>(cp.offset, sizeof(VirtioFsConfig));
+        const size_t copy_len =
+            std::min<size_t>(cp.size, sizeof(VirtioFsConfig) - cfg_off);
+        if (copy_len > 0) {
+          std::memcpy(cp.region,
+                      reinterpret_cast<const uint8_t *>(&cfg) + cfg_off,
+                      copy_len);
+        }
+        return send_reply(sock_fd, hdr.request, &cp, 12 + copy_len);
+      }
+      default:
+        close_unused_fds();
+        return maybe_reply_ack(sock_fd, hdr, static_cast<uint64_t>(-ENOTSUP));
+    }
+  }
+
+  // Processes all available split-virtqueue descriptor chains on `qidx`
+  // directly over guest shared memory (`memfd`), writes completions into
+  // `VirtqUsed`, and rings the guest's `call_fd` eventfd.
+  size_t process_vring_once(uint32_t qidx) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (qidx >= vrings_.size()) return 0;
+    auto &vr = vrings_[qidx];
+    if (vr.num == 0) return 0;
+
+    auto *descs = reinterpret_cast<VirtqDesc *>(
+        translate_uva(vr.desc_user_addr, vr.num * sizeof(VirtqDesc)));
+    auto *avail_hdr = reinterpret_cast<VirtqAvailHeader *>(
+        translate_uva(vr.avail_user_addr,
+                      sizeof(VirtqAvailHeader) + vr.num * sizeof(uint16_t)));
+    auto *used_hdr = reinterpret_cast<VirtqUsedHeader *>(
+        translate_uva(vr.used_user_addr,
+                      sizeof(VirtqUsedHeader) + vr.num * sizeof(VirtqUsedElem)));
+    if (!descs || !avail_hdr || !used_hdr) return 0;
+
+    auto *avail_ring = reinterpret_cast<uint16_t *>(
+        reinterpret_cast<uint8_t *>(avail_hdr) + sizeof(VirtqAvailHeader));
+    auto *used_ring = reinterpret_cast<VirtqUsedElem *>(
+        reinterpret_cast<uint8_t *>(used_hdr) + sizeof(VirtqUsedHeader));
+
+    std::atomic_thread_fence(std::memory_order_acquire);
+    size_t processed = 0;
+    while (vr.last_avail_idx != avail_hdr->idx) {
+      uint16_t head = avail_ring[vr.last_avail_idx % vr.num];
+      vr.last_avail_idx++;
+
+      std::vector<struct iovec> in_iovs;
+      std::vector<struct iovec> out_iovs;
+      uint16_t idx = head;
+      uint32_t hops = 0;
+      bool valid = true;
+      while (hops++ < vr.num) {
+        if (idx >= vr.num) {
+          valid = false;
+          break;
+        }
+        const VirtqDesc &d = descs[idx];
+        uint8_t *hva = translate_gpa(d.addr, d.len);
+        if (!hva) {
+          valid = false;
+          break;
+        }
+        struct iovec iv {
+          hva, d.len
+        };
+        if (d.flags & kVirtqDescFWrite) {
+          out_iovs.push_back(iv);
+        } else {
+          in_iovs.push_back(iv);
+        }
+        if ((d.flags & kVirtqDescFNext) == 0) break;
+        idx = d.next;
+      }
+
+      size_t written = 0;
+      if (valid && !in_iovs.empty() && !out_iovs.empty()) {
+        written = dispatcher_.process_virtqueue_request(
+            in_iovs.data(), static_cast<int>(in_iovs.size()), out_iovs.data(),
+            static_cast<int>(out_iovs.size()));
+      }
+
+      VirtqUsedElem &ue = used_ring[used_hdr->idx % vr.num];
+      ue.id = head;
+      ue.len = static_cast<uint32_t>(written);
+      std::atomic_thread_fence(std::memory_order_release);
+      used_hdr->idx++;
+      processed++;
+    }
+
+    if (processed > 0 && vr.call_fd >= 0) {
+      uint64_t one = 1;
+      ssize_t wn = ::write(vr.call_fd, &one, sizeof(one));
+      (void)wn;
+    }
+    return processed;
+  }
+
+  size_t mapped_region_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return mem_regions_.size();
+  }
+  uint64_t negotiated_features() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return negotiated_features_;
+  }
+  bool owner_set() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return owner_set_;
+  }
+
+ private:
+  static bool recv_exact(int fd, void *buf, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+      ssize_t n = ::recv(fd, static_cast<uint8_t *>(buf) + got, len - got, 0);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) return false;
+      got += static_cast<size_t>(n);
+    }
+    return true;
+  }
+
+  static bool recv_header_and_fds(int fd, VhostUserMsgHeader *hdr_out,
+                                  std::vector<int> *fds_out) {
+    struct iovec iov {};
+    iov.iov_base = hdr_out;
+    iov.iov_len = sizeof(VhostUserMsgHeader);
+    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 8)] = {};
+    struct msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+
+    ssize_t n = 0;
+    do {
+      n = ::recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+    } while (n < 0 && errno == EINTR);
+    if (n != static_cast<ssize_t>(sizeof(VhostUserMsgHeader))) return false;
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+      if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+        size_t cnt = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        const int *fdp = reinterpret_cast<const int *>(CMSG_DATA(cmsg));
+        for (size_t i = 0; i < cnt; ++i) fds_out->push_back(fdp[i]);
+      }
+    }
+    return true;
+  }
+
+  static bool send_reply(int fd, uint32_t req, const void *data, size_t len) {
+    if (len > 65536u) return false;
+    VhostUserMsgHeader rh{};
+    rh.request = req;
+    rh.flags = kVhostUserVersion | kVhostUserReplyMask;
+    rh.size = static_cast<uint32_t>(len);
+    std::vector<uint8_t> buf(sizeof(rh) + len);
+    std::memcpy(buf.data(), &rh, sizeof(rh));
+    if (len > 0) std::memcpy(buf.data() + sizeof(rh), data, len);
+    size_t sent = 0;
+    while (sent < buf.size()) {
+      ssize_t n = ::send(fd, buf.data() + sent, buf.size() - sent, MSG_NOSIGNAL);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) return false;
+      sent += static_cast<size_t>(n);
+    }
+    return true;
+  }
+
+  static bool maybe_reply_ack(int fd, const VhostUserMsgHeader &req_hdr,
+                              uint64_t status) {
+    if ((req_hdr.flags & kVhostUserNeedReply) == 0) return true;
+    return send_reply(fd, req_hdr.request, &status, sizeof(status));
+  }
+
+  mutable std::mutex mu_;
+  uint32_t num_queues_ = 2;
+  VirtioFsDispatcher dispatcher_;
+  std::vector<MappedMemoryRegion> mem_regions_;
+  std::vector<VringState> vrings_;
+  uint64_t negotiated_features_ = 0;
+  uint64_t protocol_features_ = 0;
+  bool owner_set_ = false;
+};
+
+}  // namespace virtiofs
+}  // namespace OssFileSystem

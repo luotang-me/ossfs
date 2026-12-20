@@ -82,9 +82,20 @@ class CloudDriveAdminServer {
   std::atomic<bool> stopping_{false};
   std::atomic<bool> running_{false};
   std::thread worker_;
+  struct ClientFdSlot {
+    std::mutex mu;
+    int fd = -1;
+    explicit ClientFdSlot(int f) : fd(f) {}
+    void shutdown_if_open();
+    void close_once();
+  };
+  struct ClientWorker {
+    std::shared_ptr<ClientFdSlot> fd_slot;
+    std::shared_ptr<std::atomic<bool>> done;
+    std::thread th;
+  };
   std::mutex clients_mu_;
-  std::vector<std::pair<std::shared_ptr<std::atomic<bool>>, std::thread>>
-      client_workers_;
+  std::vector<ClientWorker> client_workers_;
 };
 
 // Client helper: sends a single command line over AF_UNIX to socket_path and

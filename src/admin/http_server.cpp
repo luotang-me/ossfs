@@ -16,8 +16,12 @@
 
 #include "http_server.h"
 
+#include <arpa/inet.h>
+#include <errno.h>
 #include <photon/net/http/server.h>
 #include <photon/thread/thread.h>
+
+#include <cstring>
 
 #include "common/filesystem.h"
 #include "common/logger.h"
@@ -26,18 +30,31 @@
 namespace OssFileSystem {
 namespace Admin {
 
-int start_http_server(const bool &is_stopping, std::string &exposed_ip,
-                      uint16_t port) {
-  auto tcpserver = photon::net::new_tcp_socket_server();
-  if (!tcpserver) {
-    LOG_ERRNO_RETURN(1, -1, "fail to new_tcp_socket_server");
+int start_http_server(const std::atomic<bool> &is_stopping,
+                      std::string &exposed_ip, uint16_t port) {
+  // Validate exposed_ip before binding so typos or "localhost" never silently
+  // fall back to 0.0.0.0 and expose /metrics publicly (H22).
+  std::string bind_ip = exposed_ip;
+  if (bind_ip == "localhost") {
+    bind_ip = "127.0.0.1";
   }
-  DEFER(delete tcpserver);
+  struct in_addr v4 {};
+  struct in6_addr v6 {};
+  if (bind_ip.empty() ||
+      (::inet_pton(AF_INET, bind_ip.c_str(), &v4) != 1 &&
+       ::inet_pton(AF_INET6, bind_ip.c_str(), &v6) != 1)) {
+    LOG_ERROR("Refusing to bind metrics HTTP server on invalid --metrics_ip=`",
+              exposed_ip);
+    return -EINVAL;
+  }
 
-  tcpserver->timeout(1000UL * 1000 * 10);  // 10s
-  // Exposed to any ip.
-  tcpserver->bind(port, photon::net::IPAddr(exposed_ip.c_str()));
-  tcpserver->listen();
+  // Allocate and register DEFERs so LIFO teardown stops & deletes tcpserver
+  // BEFORE server and handler are destroyed (preventing shutdown UAF) (H22).
+  Metric::MetricHandler *handler = new Metric::MetricHandler();
+  if (!handler) {
+    LOG_ERRNO_RETURN(1, -1, "fail to new MetricHandler");
+  }
+  DEFER(delete handler);
 
   auto server = photon::net::http::new_http_server();
   if (!server) {
@@ -45,21 +62,36 @@ int start_http_server(const bool &is_stopping, std::string &exposed_ip,
   }
   DEFER(delete server);
 
-  Metric::MetricHandler *handler = new Metric::MetricHandler();
-  if (!handler) {
-    LOG_ERRNO_RETURN(1, -1, "fail to new MetricHandler");
+  auto tcpserver = photon::net::new_tcp_socket_server();
+  if (!tcpserver) {
+    LOG_ERRNO_RETURN(1, -1, "fail to new_tcp_socket_server");
   }
-  DEFER(delete handler);
+  DEFER({
+    tcpserver->terminate();
+    delete tcpserver;
+  });
+
+  tcpserver->timeout(1000UL * 1000 * 10);  // 10s
+  if (tcpserver->bind(port, photon::net::IPAddr(bind_ip.c_str())) != 0) {
+    LOG_ERROR("metrics HTTP server bind(`:`) failed: `", bind_ip, port,
+              strerror(errno));
+    return -1;
+  }
+  if (tcpserver->listen() != 0) {
+    LOG_ERROR("metrics HTTP server listen(`:`) failed: `", bind_ip, port,
+              strerror(errno));
+    return -1;
+  }
 
   server->add_handler(handler);
   tcpserver->set_handler(server->get_connection_handler());
   tcpserver->start_loop();
 
-  while (!is_stopping) {
-    photon::thread_usleep(1000 * 1000 * 1);
+  while (!is_stopping.load(std::memory_order_acquire)) {
+    photon::thread_usleep(200 * 1000);
   }
 
-  LOG_INFO("http server stoppped.");
+  LOG_INFO("http server stopped.");
   return 0;
 }
 

@@ -57,6 +57,9 @@ class ShmRingServer {
 
   int start();
   void stop();
+  void set_session_cleanup(std::function<void()> cb) {
+    session_cleanup_ = std::move(cb);
+  }
 
   bool running() const {
     return running_.load(std::memory_order_acquire);
@@ -94,6 +97,7 @@ class ShmRingServer {
   std::string socket_path_;
   ReadHandler read_handler_;
   StatHandler stat_handler_;
+  std::function<void()> session_cleanup_;
   size_t arena_bytes_;
   int listen_fd_ = -1;
   int stop_pipe_[2] = {-1, -1};

@@ -15,6 +15,7 @@
  */
 
 #include "cd_oauth.h"
+#include "cd_rdma_http.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -71,6 +72,13 @@ constexpr uint64_t kOneDriveMaxSimpleUpload = 250ULL * 1024 * 1024;
 // (up to 256 MiB) on high-bandwidth links.
 constexpr uint64_t kGoogleChunkAlign = 256 * 1024;
 constexpr uint64_t kGoogleMaxChunk = 256ULL * 1024 * 1024;
+// S3 / RustFS multipart upload constraints (AWS S3 spec: 5 MiB min non-final
+// part, 5 GiB max single-shot PUT).
+constexpr uint64_t kS3MinMultipartPartSize = 5ULL * 1024 * 1024;
+constexpr uint64_t kS3DefaultMultipartPartSize = 16ULL * 1024 * 1024;
+constexpr uint64_t kS3MaxMultipartPartSize = 512ULL * 1024 * 1024;
+constexpr uint64_t kS3DefaultUploadCutoff = 64ULL * 1024 * 1024;
+constexpr uint64_t kS3MaxSinglePutSize = 5ULL * 1024 * 1024 * 1024;
 
 constexpr size_t kMaxConfigSize = 1024 * 1024;
 
@@ -386,7 +394,8 @@ std::string expand_google_scope_list(std::string_view raw) {
 
 int CloudDriveConfig::finalize(std::string *error) {
   if (provider == Provider::kUnknown) {
-    *error = "\"provider\" must be \"onedrive\", \"gdrive\", or \"baidu\"";
+    *error =
+        "\"provider\" must be \"onedrive\", \"gdrive\", \"baidu\", or \"s3\"";
     return -EINVAL;
   }
 
@@ -467,6 +476,7 @@ int CloudDriveConfig::finalize(std::string *error) {
       access_token.empty() && !cookie_bduss.empty();
   const bool baidu_online_api =
       provider == Provider::kBaidu && use_online_api;
+  const bool is_s3 = (provider == Provider::kS3);
 
   if (use_service_account) {
     std::string sa_email, sa_pk, sa_kid, sa_token_uri;
@@ -550,8 +560,8 @@ int CloudDriveConfig::finalize(std::string *error) {
                "\"tenant_url\" is required for client_credentials auth";
       return -EINVAL;
     }
-  } else if (baidu_access_token_only || baidu_cookie_only) {
-    // Access-token-only or Cookie (BDUSS/STOKEN) mode.
+  } else if (baidu_access_token_only || baidu_cookie_only || is_s3) {
+    // Access-token-only / Cookie (Baidu) or AWS Signature V4 static key (S3).
   } else if (baidu_online_api) {
     if (refresh_token.empty() && access_token.empty()) {
       *error = "\"refresh_token\" or \"access_token\" is required for "
@@ -642,6 +652,83 @@ int CloudDriveConfig::finalize(std::string *error) {
     if (token_url.empty()) token_url = kBaiduTokenUrl;
     if (api_base_url.empty()) api_base_url = kBaiduApiBase;
     if (upload_base_url.empty()) upload_base_url = kBaiduUploadBase;
+  } else if (provider == Provider::kS3) {
+    if (s3_endpoint.empty() && !api_base_url.empty()) {
+      s3_endpoint = api_base_url;
+    }
+    // Parse and normalize comma/semicolon-separated S3 endpoints.
+    std::vector<std::string> eps;
+    size_t pos = 0;
+    while (pos < s3_endpoint.size()) {
+      while (pos < s3_endpoint.size() &&
+             (s3_endpoint[pos] == ',' || s3_endpoint[pos] == ';' ||
+              std::isspace(static_cast<unsigned char>(s3_endpoint[pos])))) {
+        pos++;
+      }
+      size_t start = pos;
+      while (pos < s3_endpoint.size() && s3_endpoint[pos] != ',' &&
+             s3_endpoint[pos] != ';' &&
+             !std::isspace(static_cast<unsigned char>(s3_endpoint[pos]))) {
+        pos++;
+      }
+      if (pos > start) {
+        std::string ep =
+            strip_trailing_slash(s3_endpoint.substr(start, pos - start));
+        const bool is_http = (ep.size() > 7 && ep.compare(0, 7, "http://") == 0);
+        const bool is_https =
+            (ep.size() > 8 && ep.compare(0, 8, "https://") == 0);
+        const bool is_rdma =
+            (ep.size() > 7 &&
+             (ep.compare(0, 7, "rdma://") == 0 ||
+              ep.compare(0, 7, "roce://") == 0));
+        if (!is_http && !is_https && !is_rdma) {
+          *error = "\"s3_endpoint\" entry \"" + ep +
+                   "\" must start with http://, https://, rdma://, or roce://";
+          return -EINVAL;
+        }
+        size_t host_start = is_https ? 8 : 7;
+        size_t host_end = ep.find('/', host_start);
+        if (host_end != std::string::npos) {
+          ep = ep.substr(0, host_end);
+        }
+        if (ep.size() <= host_start) {
+          *error = "\"s3_endpoint\" contains an empty host";
+          return -EINVAL;
+        }
+        eps.push_back(std::move(ep));
+      }
+    }
+    if (eps.empty()) {
+      *error = "\"s3_endpoint\" (or \"api_base_url\") is required for S3";
+      return -EINVAL;
+    }
+    s3_endpoint.clear();
+    for (size_t i = 0; i < eps.size(); i++) {
+      if (i > 0) s3_endpoint.push_back(',');
+      s3_endpoint += eps[i];
+    }
+    api_base_url = eps.front();
+
+    s3_bucket = strip_leading_slash(strip_trailing_slash(s3_bucket));
+    if (s3_bucket.empty() || s3_bucket.find('/') != std::string::npos) {
+      *error = "\"s3_bucket\" must be a non-empty bucket name without '/'";
+      return -EINVAL;
+    }
+    if (s3_prefix.empty() && !root_folder_id.empty()) {
+      s3_prefix = root_folder_id;
+    }
+    s3_prefix = strip_leading_slash(strip_trailing_slash(s3_prefix));
+    if (s3_region.empty()) {
+      s3_region = region.empty() ? "us-east-1" : region;
+    }
+    if (s3_access_key.empty()) {
+      *error = "\"s3_access_key\" is required for S3";
+      return -EINVAL;
+    }
+    if (s3_secret_key.empty()) {
+      *error = "\"s3_secret_key\" is required for S3";
+      return -EINVAL;
+    }
   } else {
     std::string auth_host, graph_origin, canon_region;
     if (!resolve_onedrive_region(region, &auth_host, &graph_origin,
@@ -718,6 +805,19 @@ int CloudDriveConfig::finalize(std::string *error) {
     }
     if (upload_cutoff > 5ULL * 1024 * 1024) {
       upload_cutoff = 5ULL * 1024 * 1024;
+    }
+  } else if (provider == Provider::kS3) {
+    if (!upload_chunk_size_explicit &&
+        upload_chunk_size == 10ULL * 1024 * 1024) {
+      upload_chunk_size = kS3DefaultMultipartPartSize;
+    }
+    upload_chunk_size = std::clamp<uint64_t>(
+        upload_chunk_size, kS3MinMultipartPartSize, kS3MaxMultipartPartSize);
+    if (!upload_cutoff_explicit && upload_cutoff == 4ULL * 1024 * 1024) {
+      upload_cutoff = kS3DefaultUploadCutoff;
+    }
+    if (upload_cutoff > kS3MaxSinglePutSize) {
+      upload_cutoff = kS3MaxSinglePutSize;
     }
   } else {
     upload_chunk_size = std::min(upload_chunk_size, kOneDriveMaxChunk);
@@ -889,6 +989,7 @@ int CloudDriveConfig::finalize(std::string *error) {
     }
   }
   {
+    register_rdma_http_transport_factories();
     http_transport = to_lower_ascii(http_transport);
     if (http_transport == "http3" || http_transport == "h3") {
       http_transport = "curl";
@@ -954,6 +1055,10 @@ int CloudDriveConfig::finalize(std::string *error) {
       if (streaming_upload_chunk_size == 0) {
         streaming_upload_chunk_size = kOneDriveStreamAlign;
       }
+    } else if (provider == Provider::kS3) {
+      streaming_upload_chunk_size =
+          std::clamp<uint64_t>(streaming_upload_chunk_size,
+                               kS3MinMultipartPartSize, kS3MaxMultipartPartSize);
     }
   }
   if (hedged_read_delay_ms > 60000) hedged_read_delay_ms = 60000;
@@ -1022,7 +1127,9 @@ std::string CloudDriveConfig::to_json() const {
 
   std::vector<std::string> lines;
   lines.push_back(field("provider", provider_name(provider)));
-  lines.push_back(field("client_id", client_id));
+  if (provider != Provider::kS3 || !client_id.empty()) {
+    lines.push_back(field("client_id", client_id));
+  }
   if (!client_secret.empty())
     lines.push_back(field("client_secret", client_secret));
   if (!refresh_token.empty())
@@ -1031,9 +1138,54 @@ std::string CloudDriveConfig::to_json() const {
     lines.push_back(field("access_token", access_token));
     lines.push_back(field("expiry", format_rfc3339_utc(access_token_expiry)));
   }
-  lines.push_back(field("token_url", token_url));
+  if (provider != Provider::kS3 || !token_url.empty()) {
+    lines.push_back(field("token_url", token_url));
+  }
   if (!scope.empty()) lines.push_back(field("scope", scope));
   lines.push_back(field("api_base_url", api_base_url));
+  if (provider == Provider::kS3) {
+    if (!s3_endpoint.empty()) lines.push_back(field("s3_endpoint", s3_endpoint));
+    if (!s3_bucket.empty()) lines.push_back(field("s3_bucket", s3_bucket));
+    if (!s3_prefix.empty()) lines.push_back(field("s3_prefix", s3_prefix));
+    if (!s3_region.empty()) lines.push_back(field("s3_region", s3_region));
+    if (!s3_access_key.empty()) {
+      lines.push_back(field("s3_access_key", s3_access_key));
+    }
+    if (!s3_secret_key.empty()) {
+      lines.push_back(field("s3_secret_key", s3_secret_key));
+    }
+    if (!s3_session_token.empty()) {
+      lines.push_back(field("s3_session_token", s3_session_token));
+    }
+    if (!s3_path_style) lines.push_back(boolean("s3_path_style", false));
+    if (!s3_unsigned_payload) {
+      lines.push_back(boolean("s3_unsigned_payload", false));
+    }
+    if (s3_auto_create_bucket) {
+      lines.push_back(boolean("s3_auto_create_bucket", true));
+    }
+    if (!s3_conditional_read) {
+      lines.push_back(boolean("s3_conditional_read", false));
+    }
+    if (!s3_verify_ambiguous_complete) {
+      lines.push_back(boolean("s3_verify_ambiguous_complete", false));
+    }
+    if (s3_try_native_rename) {
+      lines.push_back(boolean("s3_try_native_rename", true));
+    }
+    if (!s3_preserve_http_meta_on_replace) {
+      lines.push_back(boolean("s3_preserve_http_meta_on_replace", false));
+    }
+    if (!s3_credentials_file.empty()) {
+      lines.push_back(field("s3_credentials_file", s3_credentials_file));
+    }
+    if (async_meta_writeback) {
+      lines.push_back(boolean("async_meta_writeback", true));
+    }
+    if (s3_complete_dir_cache) {
+      lines.push_back(boolean("s3_complete_dir_cache", true));
+    }
+  }
   if (!upload_base_url.empty())
     lines.push_back(field("upload_base_url", upload_base_url));
   if (!drive_id.empty()) lines.push_back(field("drive_id", drive_id));
@@ -1067,7 +1219,9 @@ std::string CloudDriveConfig::to_json() const {
   }
   uint64_t default_cutoff = (provider == Provider::kGoogleDrive)
                                 ? (5ULL * 1024 * 1024)
-                                : (4ULL * 1024 * 1024);
+                                : ((provider == Provider::kS3)
+                                       ? kS3DefaultUploadCutoff
+                                       : (4ULL * 1024 * 1024));
   if (upload_cutoff_explicit || upload_cutoff != default_cutoff) {
     lines.push_back(num("upload_cutoff", upload_cutoff));
   }
@@ -1298,6 +1452,17 @@ std::string CloudDriveConfig::to_json() const {
   if (streaming_upload_min_size > 0) {
     lines.push_back(
         num("streaming_upload_min_size", streaming_upload_min_size));
+  }
+  if (streaming_upload_min_parts > 0) {
+    lines.push_back(
+        num("streaming_upload_min_parts", streaming_upload_min_parts));
+  }
+  if (new_dir_complete_cache_ttl_sec != 60) {
+    lines.push_back(num("new_dir_complete_cache_ttl_sec",
+                        new_dir_complete_cache_ttl_sec));
+  }
+  if (auto_resource_budget) {
+    lines.push_back(boolean("auto_resource_budget", true));
   }
   if (!http_transport.empty() && http_transport != "photon") {
     lines.push_back(field("http_transport", http_transport));
@@ -1560,6 +1725,28 @@ std::string CloudDriveConfig::to_json() const {
   if (!peer_cache_secret.empty()) {
     lines.push_back(field("peer_cache_secret", peer_cache_secret));
   }
+  if (!peer_cache_rdma_dev.empty()) {
+    lines.push_back(field("peer_cache_rdma_dev", peer_cache_rdma_dev));
+  }
+  if (peer_cache_rdma_mr_mb != 64) {
+    lines.push_back(num("peer_cache_rdma_mr_mb", peer_cache_rdma_mr_mb));
+  }
+  if (peer_cache_rdma_qps != 4) {
+    lines.push_back(num("peer_cache_rdma_qps", peer_cache_rdma_qps));
+  }
+  if (peer_cache_rdma_tos != 0) {
+    lines.push_back(num("peer_cache_rdma_tos", peer_cache_rdma_tos));
+  }
+  if (peer_cache_bypass_slow_ms != 80) {
+    lines.push_back(
+        num("peer_cache_bypass_slow_ms", peer_cache_bypass_slow_ms));
+  }
+  if (prefetch_otmpfile_spill) {
+    lines.push_back(boolean("prefetch_otmpfile_spill", true));
+  }
+  if (!persist_node_state_path.empty()) {
+    lines.push_back(field("persist_node_state_path", persist_node_state_path));
+  }
 
   std::string out = "{\n";
   for (size_t i = 0; i < lines.size(); i++) {
@@ -1621,7 +1808,10 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.upload_cutoff_explicit = static_cast<bool>(doc["upload_cutoff"]);
   int64_t default_cutoff = (c.provider == Provider::kGoogleDrive)
                                ? (5LL * 1024 * 1024)
-                               : (4LL * 1024 * 1024);
+                               : ((c.provider == Provider::kS3)
+                                      ? static_cast<int64_t>(
+                                            kS3DefaultUploadCutoff)
+                                      : (4LL * 1024 * 1024));
   c.upload_cutoff = json_int(doc["upload_cutoff"], default_cutoff);
   c.hash_type = json_str(doc["hash_type"], "auto");
   c.custom_host = json_str(doc["custom_host"]);
@@ -1674,9 +1864,12 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.change_poll_interval_sec = json_int(doc["change_poll_interval_sec"], 0);
   int64_t default_file_ttl = (c.change_poll_interval_sec > 0) ? 300 : 10;
   c.file_cache_ttl_sec = json_int(doc["file_cache_ttl_sec"], default_file_ttl);
-  int64_t default_chunk = (c.provider == Provider::kBaidu)
-                              ? static_cast<int64_t>(kBaiduDefaultSlice)
-                              : (10LL * 1024 * 1024);
+  int64_t default_chunk =
+      (c.provider == Provider::kBaidu)
+          ? static_cast<int64_t>(kBaiduDefaultSlice)
+          : ((c.provider == Provider::kS3)
+                 ? static_cast<int64_t>(kS3DefaultMultipartPartSize)
+                 : (10LL * 1024 * 1024));
   c.upload_chunk_size_explicit = static_cast<bool>(doc["upload_chunk_size"]);
   c.upload_chunk_size = json_int(doc["upload_chunk_size"], default_chunk);
   c.fast_list = json_bool(doc["fast_list"], false);
@@ -1743,6 +1936,11 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
       json_int(doc["streaming_upload_chunk_size"], 0);
   c.streaming_upload_min_size =
       json_int(doc["streaming_upload_min_size"], 0);
+  c.streaming_upload_min_parts = static_cast<uint32_t>(std::clamp<int64_t>(
+      json_int(doc["streaming_upload_min_parts"], 0), 0, 16));
+  c.new_dir_complete_cache_ttl_sec = static_cast<uint64_t>(std::max<int64_t>(
+      0, json_int(doc["new_dir_complete_cache_ttl_sec"], 60)));
+  c.auto_resource_budget = json_bool(doc["auto_resource_budget"], false);
   c.http_transport = json_str(doc["http_transport"]);
   c.enable_http2 = json_bool(doc["enable_http2"], false);
   c.use_socketio_changes = json_bool(doc["use_socketio_changes"], false);
@@ -1863,6 +2061,44 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.peer_cache_timeout_ms = static_cast<uint64_t>(
       std::max<int64_t>(10, json_int(doc["peer_cache_timeout_ms"], 150)));
   c.peer_cache_secret = json_str(doc["peer_cache_secret"]);
+  c.peer_cache_rdma_dev = json_str(doc["peer_cache_rdma_dev"]);
+  c.peer_cache_rdma_mr_mb = static_cast<uint64_t>(
+      std::clamp<int64_t>(json_int(doc["peer_cache_rdma_mr_mb"], 64), 4, 512));
+  c.peer_cache_rdma_qps = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["peer_cache_rdma_qps"], 4), 1, 8));
+  c.peer_cache_rdma_tos = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["peer_cache_rdma_tos"], 0), 0, 255));
+
+  if (c.provider == Provider::kS3) {
+    c.s3_endpoint = json_str(doc["s3_endpoint"], json_str(doc["endpoint"]));
+    c.s3_bucket = json_str(doc["s3_bucket"], json_str(doc["bucket"]));
+    c.s3_prefix = json_str(doc["s3_prefix"], json_str(doc["prefix"]));
+    c.s3_region = json_str(doc["s3_region"], c.region);
+    c.s3_access_key = json_str(
+        doc["s3_access_key"],
+        json_str(doc["access_key_id"], json_str(doc["access_key"])));
+    c.s3_secret_key = json_str(
+        doc["s3_secret_key"],
+        json_str(doc["secret_access_key"], json_str(doc["secret_key"])));
+    c.s3_session_token =
+        json_str(doc["s3_session_token"], json_str(doc["session_token"]));
+    c.s3_path_style = json_bool(doc["s3_path_style"], true);
+    c.s3_unsigned_payload = json_bool(doc["s3_unsigned_payload"], true);
+    c.s3_auto_create_bucket = json_bool(doc["s3_auto_create_bucket"], false);
+    c.s3_conditional_read = json_bool(doc["s3_conditional_read"], true);
+    c.s3_verify_ambiguous_complete =
+        json_bool(doc["s3_verify_ambiguous_complete"], true);
+    c.s3_try_native_rename = json_bool(doc["s3_try_native_rename"], false);
+    c.s3_preserve_http_meta_on_replace =
+        json_bool(doc["s3_preserve_http_meta_on_replace"], true);
+    c.s3_credentials_file = json_str(doc["s3_credentials_file"]);
+    c.async_meta_writeback = json_bool(doc["async_meta_writeback"], false);
+    c.s3_complete_dir_cache = json_bool(doc["s3_complete_dir_cache"], false);
+  }
+  c.peer_cache_bypass_slow_ms = static_cast<uint64_t>(std::max<int64_t>(
+      5, json_int(doc["peer_cache_bypass_slow_ms"], 80)));
+  c.prefetch_otmpfile_spill = json_bool(doc["prefetch_otmpfile_spill"], false);
+  c.persist_node_state_path = json_str(doc["persist_node_state_path"]);
 
   int r = c.finalize(error);
   if (r < 0) return r;
@@ -2078,6 +2314,11 @@ int OAuthTokenManager::get_access_token(IHttpTransport *transport,
                                         uint64_t *generation,
                                         bool force_refresh,
                                         uint64_t rejected_generation) {
+  if (cfg_.provider == Provider::kS3) {
+    if (token) token->clear();
+    if (generation) *generation = 1;
+    return 0;
+  }
   constexpr uint64_t kPollUs = 10 * 1000;
   constexpr uint64_t kMaxWaitUs = 120ULL * 1000 * 1000;
 

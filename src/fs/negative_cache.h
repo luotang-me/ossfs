@@ -73,6 +73,10 @@ class NegativeCache {
              n_lru_map_->size());
   }
 
+  void clear() {
+    n_lru_map_->prune([](const std::string &, int64_t) { return true; });
+  }
+
   static std::atomic<uint64_t> create_cache_hit_cnt_;
   static std::atomic<uint64_t> lookup_cache_hit_cnt_;
 

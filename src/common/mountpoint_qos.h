@@ -1,0 +1,135 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+namespace OssFileSystem {
+
+// 7-dimension lock-free mountpoint QoS token bucket controller (inspired by
+// ByteFuse MountpointQosController).
+//
+// Features:
+//   - 7 independent dimensions: read_iops, read_bw, write_iops, write_bw,
+//     meta_read_iops, meta_write_iops, readdir_iops.
+//   - __uint128_t nanosecond refill arithmetic (zero overflow, sub-ms accuracy).
+//   - Dual-dimension atomic admission (IOPS + BW): checks BOTH buckets before
+//     deducting EITHER, preventing partial token leakage on contention.
+//   - Oversized-request safe bypass: a single request exceeding burst capacity
+//     is admitted with a sampled warning instead of deadlocking forever.
+//   - Dynamic runtime reconfiguration via admin UDS (`cd-qos ...`).
+class MountpointQosController {
+ public:
+  enum class Dim : size_t {
+    kReadIops = 0,
+    kReadBw = 1,
+    kWriteIops = 2,
+    kWriteBw = 3,
+    kMetaReadIops = 4,
+    kMetaWriteIops = 5,
+    kReaddirIops = 6,
+    kCount = 7,
+  };
+
+  static constexpr size_t kNumDims = static_cast<size_t>(Dim::kCount);
+
+  struct DimConfig {
+    uint64_t rate_per_sec = 0;  // 0 = unlimited
+    uint64_t burst = 0;         // 0 = default to rate_per_sec (1s burst)
+  };
+
+  MountpointQosController();
+
+  static MountpointQosController &global();
+
+  static const char *dim_name(Dim d);
+  static bool parse_dim_name(std::string_view name, Dim *out);
+
+  // Dynamically updates rate and optional burst for one dimension (0 disables).
+  void configure(Dim d, uint64_t rate_per_sec, uint64_t burst = 0);
+
+  // Disables all 7 QoS limits immediately.
+  void reset_all();
+
+  // Interrupts any blocked QoS waiters immediately (called on unmount teardown).
+  void stop();
+  void resume();
+
+  // Parses comma/space separated "key=val" pairs (e.g.
+  // "read_bw=20971520 write_iops=500") and applies them atomically per key.
+  bool apply_spec(std::string_view spec, std::string *err_out = nullptr);
+
+  bool any_enabled() const {
+    return active_mask_.load(std::memory_order_relaxed) != 0;
+  }
+
+  // Blocks (cooperatively yielding when running on a Photon coroutine or
+  // sleeping briefly on OS threads) until `cost` tokens are available for `d`.
+  void acquire_single(Dim d, uint64_t cost = 1);
+
+  // Dual-dimension acquisition (e.g. kReadIops + kReadBw): verifies both
+  // buckets have sufficient tokens before committing both, with oversized-req
+  // safe bypass when bytes > burst.
+  void acquire_dual(Dim iops_dim, uint64_t iops_cost, Dim bw_dim,
+                    uint64_t bytes);
+
+  uint64_t throttled_ops() const {
+    return throttled_ops_.load(std::memory_order_relaxed);
+  }
+  uint64_t throttle_wait_us() const {
+    return throttle_wait_us_.load(std::memory_order_relaxed);
+  }
+  uint64_t oversized_bypasses() const {
+    return oversized_bypasses_.load(std::memory_order_relaxed);
+  }
+  DimConfig get_config(Dim d) const;
+  std::string format_status_json() const;
+
+ private:
+  struct alignas(64) Bucket {
+    std::atomic<uint64_t> rate_per_sec{0};
+    std::atomic<uint64_t> burst{0};
+    std::atomic<uint64_t> tokens{0};
+    std::atomic<uint64_t> last_refill_ns{0};
+    std::atomic<uint64_t> throttled{0};
+  };
+
+  static uint64_t steady_now_ns();
+  static void wait_us(uint64_t us);
+  void refill(Bucket &b, uint64_t now_ns);
+  // Returns 0 if acquired, or recommended wait time in microseconds if
+  // currently insufficient. Sets *bypassed = true if cost > burst.
+  uint64_t try_consume(Bucket &b, uint64_t cost, uint64_t now_ns,
+                       bool *bypassed);
+  uint64_t try_consume_norefill(Bucket &b, uint64_t cost, bool *bypassed);
+  uint64_t estimate_wait_us(const Bucket &b, uint64_t missing) const;
+
+  std::array<Bucket, kNumDims> buckets_;
+  // Keep fast-path read-mostly bitmask and shutdown flag isolated from
+  // write-heavy throttle counters to eliminate cross-core false sharing.
+  alignas(64) std::atomic<uint32_t> active_mask_{0};
+  alignas(64) std::atomic<bool> stopping_{false};
+  alignas(64) std::atomic<uint64_t> throttled_ops_{0};
+  std::atomic<uint64_t> throttle_wait_us_{0};
+  std::atomic<uint64_t> oversized_bypasses_{0};
+};
+
+}  // namespace OssFileSystem

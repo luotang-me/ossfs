@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -88,6 +89,8 @@ struct FuseLLOptions {
   // P2 forward kernel data-plane options:
   FuseIoUringMode io_uring_kmbuf = FuseIoUringMode::kAuto;
   FuseIoUringMode iomap = FuseIoUringMode::kAuto;
+  // P0-4 Inflight FUSE op hang monitor threshold (ms; 0 = disabled):
+  uint64_t slow_req_threshold_ms = 30000;
 };
 
 struct FuseNegotiatedCaps {
@@ -180,6 +183,16 @@ void *take_upgraded_fuse_fh_checked(uint64_t raw_fh, bool *is_dead);
 void *resolve_upgraded_fuse_dir_fh_checked(uint64_t raw_fh, bool *is_dead);
 void *take_upgraded_fuse_dir_fh_checked(uint64_t raw_fh, bool *is_dead);
 
+// Strict live-handle guard for systemd FDSTORE=1 crash recovery: rejects any
+// raw fi->fh not opened by this process (pre-crash heap pointers) as dead
+// (-ESTALE on read/write/readdir, 0 on flush/release/releasedir).
+void set_fuse_strict_live_handle_guard(bool enabled);
+bool is_fuse_strict_live_handle_guard_enabled();
+
+// Optional callback invoked once FUSE_INIT finishes negotiating caps.
+void set_fuse_init_complete_callback(
+    std::function<void(const FuseNegotiatedCaps &)> cb);
+
 // Smooth upgrade FUSE_PASSTHROUGH safety & state migration:
 // Atomically freezes new write-passthrough attaches; returns false if any
 // write-passthrough handle is currently active (caller rejects HANDOFF).
@@ -198,6 +211,12 @@ void restore_fuse_passthrough_from_upgrade(
         OssFileSystem::FusePassthroughTracker::UpgradeHandleSnapshot>
         &handles);
 void drain_idle_fuse_passthrough_pool(int fuse_fd);
+void enable_fuse_passthrough_fdstore_persist(const std::string &state_path);
+void disable_fuse_passthrough_fdstore_persist();
+void invalidate_fuse_passthrough_inode(uint64_t ino);
+bool restore_fuse_passthrough_from_fdstore(const std::string &state_path,
+                                           size_t *backings_restored = nullptr,
+                                           size_t *handles_restored = nullptr);
 OssFileSystem::FusePassthroughTracker::Stats get_fuse_passthrough_stats();
 
 // Live FUSE transport & passthrough runtime telemetry exposed to cd-status /

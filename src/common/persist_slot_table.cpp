@@ -1,0 +1,474 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "common/persist_slot_table.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstring>
+
+#include "common/logger.h"
+
+namespace OssFileSystem {
+
+namespace {
+constexpr char kMagic[8] = {'O', 'S', 'S', 'F', 'S', 'P', 'S', '1'};
+constexpr uint32_t kFlagActive = 1u << 0;
+constexpr uint32_t kFlagDir = 1u << 1;
+constexpr uint32_t kFlagHidden = 1u << 2;
+}  // namespace
+
+struct MmapPersistSlotTable::Header {
+  char magic[8];
+  uint32_t format_version;
+  uint32_t slot_stride;
+  uint64_t slot_count;
+  uint64_t next_nodeid_watermark;
+  uint64_t generation;
+  uint8_t reserved[kHeaderBytes - 40];
+};
+
+struct MmapPersistSlotTable::SlotCopy {
+  uint64_t seq;
+  uint64_t nodeid;
+  uint64_t parent_nodeid;
+  uint64_t size;
+  int64_t mtime_sec;
+  int64_t mtime_nsec;
+  uint32_t mode;
+  uint32_t flags;
+  uint16_t path_len;
+  uint16_t etag_len;
+  uint32_t crc32;
+  char path[384];
+  char etag[64];
+};
+
+struct MmapPersistSlotTable::SlotPair {
+  SlotCopy copies[2];
+};
+
+MmapPersistSlotTable::~MmapPersistSlotTable() {
+  close();
+}
+
+uint32_t MmapPersistSlotTable::compute_crc32(const uint8_t *data, size_t len) {
+  static uint32_t table[256];
+  static bool inited = []() {
+    for (uint32_t i = 0; i < 256; ++i) {
+      uint32_t c = i;
+      for (int k = 0; k < 8; ++k) {
+        c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+      }
+      table[i] = c;
+    }
+    return true;
+  }();
+  (void)inited;
+  uint32_t crc = 0xFFFFFFFFu;
+  for (size_t i = 0; i < len; ++i) {
+    crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+  }
+  return crc ^ 0xFFFFFFFFu;
+}
+
+bool MmapPersistSlotTable::validate_copy(const SlotCopy &c) {
+  uint64_t seq = __atomic_load_n(&c.seq, __ATOMIC_ACQUIRE);
+  if (seq == 0) return false;
+  if (c.path_len >= sizeof(c.path) || c.etag_len >= sizeof(c.etag)) {
+    return false;
+  }
+  uint8_t buf[kSlotCopyBytes];
+  std::memcpy(buf, &c, kSlotCopyBytes);
+  std::memcpy(buf, &seq, sizeof(uint64_t));
+  // Zero out crc32 field before computing checksum.
+  const size_t crc_off = offsetof(SlotCopy, crc32);
+  std::memset(buf + crc_off, 0, sizeof(uint32_t));
+  uint32_t calc = compute_crc32(buf, kSlotCopyBytes);
+  return calc == c.crc32;
+}
+
+void MmapPersistSlotTable::write_copy(SlotCopy *dst, uint64_t next_seq,
+                                      uint32_t flags,
+                                      const PersistedNodeRecord &rec) {
+  // Invalidate target copy while mutating so a crash mid-copy is never seen as
+  // a valid newer sequence.
+  __atomic_store_n(&dst->seq, 0ULL, __ATOMIC_RELEASE);
+  dst->nodeid = rec.nodeid;
+  dst->parent_nodeid = rec.parent_nodeid;
+  dst->size = rec.size;
+  dst->mtime_sec = rec.mtime_sec;
+  dst->mtime_nsec = rec.mtime_nsec;
+  dst->mode = rec.mode;
+  dst->flags = flags;
+
+  const size_t plen = std::min<size_t>(rec.path.size(), sizeof(dst->path) - 1);
+  const size_t elen = std::min<size_t>(rec.etag.size(), sizeof(dst->etag) - 1);
+  dst->path_len = static_cast<uint16_t>(plen);
+  dst->etag_len = static_cast<uint16_t>(elen);
+  std::memset(dst->path, 0, sizeof(dst->path));
+  std::memset(dst->etag, 0, sizeof(dst->etag));
+  if (plen > 0) std::memcpy(dst->path, rec.path.data(), plen);
+  if (elen > 0) std::memcpy(dst->etag, rec.etag.data(), elen);
+
+  // Compute CRC32 with seq=next_seq and crc32=0.
+  uint8_t buf[kSlotCopyBytes];
+  std::memcpy(buf, dst, kSlotCopyBytes);
+  std::memcpy(buf, &next_seq, sizeof(uint64_t));
+  std::memset(buf + offsetof(SlotCopy, crc32), 0, sizeof(uint32_t));
+  dst->crc32 = compute_crc32(buf, kSlotCopyBytes);
+
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __atomic_store_n(&dst->seq, next_seq, __ATOMIC_RELEASE);
+}
+
+MmapPersistSlotTable::Header *MmapPersistSlotTable::header() const {
+  return reinterpret_cast<Header *>(base_);
+}
+
+MmapPersistSlotTable::SlotPair *MmapPersistSlotTable::slot_at(
+    size_t idx) const {
+  return reinterpret_cast<SlotPair *>(base_ + kHeaderBytes +
+                                      idx * kSlotPairBytes);
+}
+
+int MmapPersistSlotTable::open_or_create(const std::string &file_path,
+                                         size_t slot_count) {
+  static_assert(sizeof(Header) == kHeaderBytes, "Header must be 4096 bytes");
+  static_assert(sizeof(SlotCopy) == kSlotCopyBytes, "SlotCopy must be 512 bytes");
+  static_assert(sizeof(SlotPair) == kSlotPairBytes, "SlotPair must be 1024 bytes");
+  std::lock_guard<std::mutex> lk(mu_);
+  if (base_ != nullptr) return -EBUSY;
+  if (file_path.empty() || slot_count == 0) return -EINVAL;
+
+  size_t slash = file_path.rfind('/');
+  if (slash != std::string::npos && slash > 0) {
+    std::string pdir = file_path.substr(0, slash);
+    ::mkdir(pdir.c_str(), 0700);
+  }
+
+  int fd = ::open(file_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0) return -errno;
+
+  struct stat st {};
+  if (::fstat(fd, &st) != 0) {
+    int e = -errno;
+    ::close(fd);
+    return e;
+  }
+
+  bool existing_valid = false;
+  size_t eff_slots = slot_count;
+  if (static_cast<size_t>(st.st_size) >= kHeaderBytes + kSlotPairBytes) {
+    Header tmp{};
+    if (::pread(fd, &tmp, sizeof(tmp), 0) == static_cast<ssize_t>(sizeof(tmp)) &&
+        std::memcmp(tmp.magic, kMagic, 8) == 0 &&
+        tmp.format_version == kFormatVersion &&
+        tmp.slot_stride == kSlotPairBytes && tmp.slot_count > 0 &&
+        static_cast<size_t>(st.st_size) >=
+            kHeaderBytes + tmp.slot_count * kSlotPairBytes) {
+      existing_valid = true;
+      eff_slots = static_cast<size_t>(tmp.slot_count);
+    }
+  }
+
+  const size_t total_bytes = kHeaderBytes + eff_slots * kSlotPairBytes;
+  if (!existing_valid) {
+    if (::ftruncate(fd, static_cast<off_t>(total_bytes)) != 0) {
+      int e = -errno;
+      ::close(fd);
+      return e;
+    }
+  }
+
+  void *mem = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
+                     fd, 0);
+  if (mem == MAP_FAILED) {
+    int e = -errno;
+    ::close(fd);
+    return e;
+  }
+
+  fd_ = fd;
+  base_ = static_cast<uint8_t *>(mem);
+  mapped_bytes_ = total_bytes;
+  slot_count_ = eff_slots;
+  file_path_ = file_path;
+  path_to_slot_.clear();
+  free_slots_.clear();
+  recovered_.clear();
+  torn_copies_skipped_ = 0;
+
+  Header *hdr = header();
+  if (!existing_valid) {
+    std::memset(base_, 0, total_bytes);
+    std::memcpy(hdr->magic, kMagic, 8);
+    hdr->format_version = kFormatVersion;
+    hdr->slot_stride = kSlotPairBytes;
+    hdr->slot_count = eff_slots;
+    __atomic_store_n(&hdr->next_nodeid_watermark, 2 + kNodeIdReserveBlock,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&hdr->generation, 1ULL, __ATOMIC_RELEASE);
+    local_next_nodeid_ = 2;
+    local_reserved_limit_ = 2 + kNodeIdReserveBlock;
+    free_slots_.reserve(eff_slots);
+    for (size_t i = eff_slots; i > 0; --i) {
+      free_slots_.push_back(i - 1);
+    }
+    LOG_INFO("persist_slot_table initialized fresh at ` (slots=`)", file_path_,
+             eff_slots);
+    return 0;
+  }
+
+  // Recover all valid A/B dual-copy slots.
+  uint64_t max_seen_nodeid = 1;
+  uint64_t persisted_wm =
+      __atomic_load_n(&hdr->next_nodeid_watermark, __ATOMIC_ACQUIRE);
+  for (size_t i = 0; i < eff_slots; ++i) {
+    const SlotPair *sp = slot_at(i);
+    bool v0 = validate_copy(sp->copies[0]);
+    bool v1 = validate_copy(sp->copies[1]);
+    if (!v0 && __atomic_load_n(&sp->copies[0].seq, __ATOMIC_ACQUIRE) != 0) {
+      torn_copies_skipped_++;
+    }
+    if (!v1 && __atomic_load_n(&sp->copies[1].seq, __ATOMIC_ACQUIRE) != 0) {
+      torn_copies_skipped_++;
+    }
+    const SlotCopy *best = nullptr;
+    if (v0 && v1) {
+      best = (__atomic_load_n(&sp->copies[0].seq, __ATOMIC_ACQUIRE) >=
+              __atomic_load_n(&sp->copies[1].seq, __ATOMIC_ACQUIRE))
+                 ? &sp->copies[0]
+                 : &sp->copies[1];
+    } else if (v0) {
+      best = &sp->copies[0];
+    } else if (v1) {
+      best = &sp->copies[1];
+    }
+    if (best && (best->flags & kFlagActive) != 0) {
+      PersistedNodeRecord rec;
+      rec.nodeid = best->nodeid;
+      rec.parent_nodeid = best->parent_nodeid;
+      rec.size = best->size;
+      rec.mtime_sec = best->mtime_sec;
+      rec.mtime_nsec = best->mtime_nsec;
+      rec.mode = best->mode;
+      rec.is_dir = (best->flags & kFlagDir) != 0;
+      rec.is_hidden = (best->flags & kFlagHidden) != 0;
+      rec.path.assign(best->path, best->path_len);
+      rec.etag.assign(best->etag, best->etag_len);
+      if (rec.nodeid > max_seen_nodeid) max_seen_nodeid = rec.nodeid;
+      path_to_slot_[rec.path] = i;
+      recovered_.push_back(std::move(rec));
+    } else {
+      free_slots_.push_back(i);
+    }
+  }
+
+  // Advance monotonic nodeid cursor strictly past BOTH persisted watermark and
+  // any recovered nodeid so a SIGKILL can never cause an inode ID collision!
+  uint64_t safe_start = std::max<uint64_t>(persisted_wm, max_seen_nodeid + 1);
+  if (safe_start < 2) safe_start = 2;
+  local_next_nodeid_ = safe_start;
+  local_reserved_limit_ = safe_start + kNodeIdReserveBlock;
+  __atomic_store_n(&hdr->next_nodeid_watermark, local_reserved_limit_,
+                   __ATOMIC_RELEASE);
+  __atomic_fetch_add(&hdr->generation, 1ULL, __ATOMIC_ACQ_REL);
+
+  LOG_INFO(
+      "persist_slot_table recovered from ` (slots=`, active=`, torn_skipped=`, "
+      "next_nodeid=`, watermark=`)",
+      file_path_, eff_slots, recovered_.size(), torn_copies_skipped_,
+      local_next_nodeid_, local_reserved_limit_);
+  return 0;
+}
+
+void MmapPersistSlotTable::close() {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (base_ != nullptr) {
+    ::munmap(base_, mapped_bytes_);
+    base_ = nullptr;
+    mapped_bytes_ = 0;
+  }
+  if (fd_ >= 0) {
+    ::close(fd_);
+    fd_ = -1;
+  }
+  slot_count_ = 0;
+  path_to_slot_.clear();
+  free_slots_.clear();
+}
+
+bool MmapPersistSlotTable::upsert(const PersistedNodeRecord &rec) {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (base_ == nullptr || rec.path.empty()) return false;
+
+  size_t slot_idx = 0;
+  auto it = path_to_slot_.find(rec.path);
+  if (it != path_to_slot_.end()) {
+    slot_idx = it->second;
+  } else {
+    if (free_slots_.empty()) return false;
+    slot_idx = free_slots_.back();
+    free_slots_.pop_back();
+    path_to_slot_[rec.path] = slot_idx;
+  }
+
+  SlotPair *sp = slot_at(slot_idx);
+  uint64_t s0 = validate_copy(sp->copies[0])
+                    ? __atomic_load_n(&sp->copies[0].seq, __ATOMIC_ACQUIRE)
+                    : 0;
+  uint64_t s1 = validate_copy(sp->copies[1])
+                    ? __atomic_load_n(&sp->copies[1].seq, __ATOMIC_ACQUIRE)
+                    : 0;
+  uint64_t next_seq = std::max(s0, s1) + 1;
+  SlotCopy *target = &sp->copies[next_seq & 1u];
+
+  uint32_t flags = kFlagActive | (rec.is_dir ? kFlagDir : 0u) |
+                   (rec.is_hidden ? kFlagHidden : 0u);
+  write_copy(target, next_seq, flags, rec);
+
+  if (rec.nodeid >= local_reserved_limit_) {
+    local_next_nodeid_ = rec.nodeid + 1;
+    local_reserved_limit_ = local_next_nodeid_ + kNodeIdReserveBlock;
+    __atomic_store_n(&header()->next_nodeid_watermark, local_reserved_limit_,
+                     __ATOMIC_RELEASE);
+  }
+  return true;
+}
+
+bool MmapPersistSlotTable::remove_by_path(const std::string &path) {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (base_ == nullptr) return false;
+  auto it = path_to_slot_.find(path);
+  if (it == path_to_slot_.end()) return false;
+  size_t slot_idx = it->second;
+  path_to_slot_.erase(it);
+
+  SlotPair *sp = slot_at(slot_idx);
+  uint64_t s0 = validate_copy(sp->copies[0])
+                    ? __atomic_load_n(&sp->copies[0].seq, __ATOMIC_ACQUIRE)
+                    : 0;
+  uint64_t s1 = validate_copy(sp->copies[1])
+                    ? __atomic_load_n(&sp->copies[1].seq, __ATOMIC_ACQUIRE)
+                    : 0;
+  uint64_t next_seq = std::max(s0, s1) + 1;
+  PersistedNodeRecord empty_rec;
+  write_copy(&sp->copies[next_seq & 1u], next_seq, /*flags=*/0, empty_rec);
+  free_slots_.push_back(slot_idx);
+  return true;
+}
+
+uint64_t MmapPersistSlotTable::allocate_nodeid() {
+  std::lock_guard<std::mutex> lk(mu_);
+  uint64_t id = local_next_nodeid_++;
+  if (base_ != nullptr && local_next_nodeid_ >= local_reserved_limit_) {
+    local_reserved_limit_ = local_next_nodeid_ + kNodeIdReserveBlock;
+    __atomic_store_n(&header()->next_nodeid_watermark, local_reserved_limit_,
+                     __ATOMIC_RELEASE);
+  }
+  return id;
+}
+
+uint64_t MmapPersistSlotTable::nodeid_watermark() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (base_ == nullptr) return local_reserved_limit_;
+  return __atomic_load_n(&header()->next_nodeid_watermark, __ATOMIC_ACQUIRE);
+}
+
+std::vector<PersistedNodeRecord> MmapPersistSlotTable::scan_live_records()
+    const {
+  std::lock_guard<std::mutex> lk(mu_);
+  std::vector<PersistedNodeRecord> out;
+  if (base_ == nullptr) return out;
+  for (size_t i = 0; i < slot_count_; ++i) {
+    const SlotPair *sp = slot_at(i);
+    bool v0 = validate_copy(sp->copies[0]);
+    bool v1 = validate_copy(sp->copies[1]);
+    const SlotCopy *best = nullptr;
+    if (v0 && v1) {
+      best = (__atomic_load_n(&sp->copies[0].seq, __ATOMIC_ACQUIRE) >=
+              __atomic_load_n(&sp->copies[1].seq, __ATOMIC_ACQUIRE))
+                 ? &sp->copies[0]
+                 : &sp->copies[1];
+    } else if (v0) {
+      best = &sp->copies[0];
+    } else if (v1) {
+      best = &sp->copies[1];
+    }
+    if (best && (best->flags & kFlagActive) != 0) {
+      PersistedNodeRecord rec;
+      rec.nodeid = best->nodeid;
+      rec.parent_nodeid = best->parent_nodeid;
+      rec.size = best->size;
+      rec.mtime_sec = best->mtime_sec;
+      rec.mtime_nsec = best->mtime_nsec;
+      rec.mode = best->mode;
+      rec.is_dir = (best->flags & kFlagDir) != 0;
+      rec.is_hidden = (best->flags & kFlagHidden) != 0;
+      rec.path.assign(best->path, best->path_len);
+      rec.etag.assign(best->etag, best->etag_len);
+      out.push_back(std::move(rec));
+    }
+  }
+  return out;
+}
+
+size_t MmapPersistSlotTable::active_slot_count() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return path_to_slot_.size();
+}
+
+bool MmapPersistSlotTable::corrupt_copy_for_test(const std::string &path,
+                                                 int copy_idx) {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (base_ == nullptr || (copy_idx != 0 && copy_idx != 1)) return false;
+  auto it = path_to_slot_.find(path);
+  if (it == path_to_slot_.end()) return false;
+  SlotPair *sp = slot_at(it->second);
+  // Flip payload bits while leaving a non-zero seq -> simulates torn write!
+  sp->copies[copy_idx].size ^= 0xDEADBEEFULL;
+  if (__atomic_load_n(&sp->copies[copy_idx].seq, __ATOMIC_ACQUIRE) == 0) {
+    __atomic_store_n(&sp->copies[copy_idx].seq, 999999ULL, __ATOMIC_RELEASE);
+  }
+  return true;
+}
+
+std::string MmapPersistSlotTable::format_status_json() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  uint64_t wm = base_ ? __atomic_load_n(&header()->next_nodeid_watermark,
+                                        __ATOMIC_ACQUIRE)
+                      : 0;
+  uint64_t gen =
+      base_ ? __atomic_load_n(&header()->generation, __ATOMIC_ACQUIRE) : 0;
+  std::string out = "{";
+  out += "\"open\":" + std::string(base_ ? "true" : "false");
+  out += ",\"capacity\":" + std::to_string(slot_count_);
+  out += ",\"active_slots\":" + std::to_string(path_to_slot_.size());
+  out += ",\"recovered_slots\":" + std::to_string(recovered_.size());
+  out += ",\"torn_copies_skipped\":" + std::to_string(torn_copies_skipped_);
+  out += ",\"nodeid_watermark\":" + std::to_string(wm);
+  out += ",\"generation\":" + std::to_string(gen);
+  out += "}";
+  return out;
+}
+
+}  // namespace OssFileSystem

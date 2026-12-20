@@ -18,6 +18,8 @@
 
 #include <photon/thread/timer.h>
 
+#include <condition_variable>
+#include <deque>
 #include <list>
 #include <map>
 #include <mutex>
@@ -28,6 +30,7 @@
 #include "common/compact_etag.h"
 #include "common/fault_injector.h"
 #include "common/filesystem.h"
+#include "common/persist_slot_table.h"
 #include "common/logger.h"
 #include "common/lru_map.h"
 #include "credentials/creds_provider.h"
@@ -225,6 +228,7 @@ class OssFs : public IFileSystemFuseLL {
   ~OssFs();
 
   int init();
+  void detach_fuse_session() override;
   int lookup(uint64_t parent, std::string_view name, uint64_t *nodeid,
              struct stat *stbuf) override;
   int forget(uint64_t nodeid, uint64_t nlookup) override;
@@ -263,6 +267,7 @@ class OssFs : public IFileSystemFuseLL {
                                             int flags, int *fd_out,
                                             std::string *version_out) override;
   void disable_write_passthrough(uint64_t nodeid, void *fh) override;
+  void maybe_notify_store_on_open(uint64_t nodeid, int flags) override;
   ssize_t write(uint64_t nodeid, void *fh, const char *buf, size_t size,
                 off_t off) override;
   ssize_t write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,
@@ -365,6 +370,13 @@ class OssFs : public IFileSystemFuseLL {
                              uint64_t *out_next_nodeid);
   size_t import_upgrade_inodes(
       const std::vector<UpgradeInodeSnapshot> &inodes, uint64_t next_nodeid);
+  size_t checkpoint_inodes_to_persist_table(MmapPersistSlotTable *table);
+  size_t recover_inodes_from_persist_table(const MmapPersistSlotTable &table);
+  int refresh_clean_inode_from_remote(FileInode *inode,
+                                      std::string_view full_path);
+  uint64_t xattr_empty_fastpath_hits() const {
+    return xattr_empty_fastpath_hits_.load(std::memory_order_relaxed);
+  }
 
   // Invalidates local inode attr/data/readdir caches (including stateless
   // no_opendir EOF & stashed handles) and notifies FUSE kernel for remote
@@ -472,6 +484,11 @@ class OssFs : public IFileSystemFuseLL {
     kPathTypeWrite = 2,
   };
   const InodeRef get_inode_ref(uint64_t nodeid, InodeRefPathType path_type);
+  // Atomically acquires read path locks for two inodes in a single
+  // inodes_map_lck_ critical section via try_get_path2() so concurrent
+  // writer-preferring rename/rmdir on a shared ancestor cannot deadlock.
+  std::pair<InodeRef, InodeRef> get_inode_ref_pair(uint64_t nodeid1,
+                                                   uint64_t nodeid2);
   void return_inode_ref(const InodeRef &ref);
 
   // parent path wlock and inode path rlock if it presents
@@ -664,6 +681,43 @@ class OssFs : public IFileSystemFuseLL {
     dirty_nodeids_.erase(nodeid);
   }
 
+  void add_write_passthrough_nodeid(uint64_t nodeid) {
+    std::lock_guard<std::mutex> l(dirty_nodeids_lock_);
+    write_passthrough_nodeids_.insert(nodeid);
+  }
+
+  void erase_write_passthrough_nodeid(uint64_t nodeid) {
+    std::lock_guard<std::mutex> l(dirty_nodeids_lock_);
+    write_passthrough_nodeids_.erase(nodeid);
+  }
+
+  std::vector<uint64_t> get_dirty_and_write_pt_nodeids() {
+    std::lock_guard<std::mutex> l(dirty_nodeids_lock_);
+    std::vector<uint64_t> out;
+    out.reserve(dirty_nodeids_.size() + write_passthrough_nodeids_.size());
+    for (uint64_t id : dirty_nodeids_) {
+      out.push_back(id);
+    }
+    for (uint64_t id : write_passthrough_nodeids_) {
+      if (dirty_nodeids_.find(id) == dirty_nodeids_.end()) {
+        out.push_back(id);
+      }
+    }
+    return out;
+  }
+
+  struct NotifyStoreTask {
+    uint64_t nodeid = 0;
+    int cfd = -1;
+    off_t coff = 0;
+    size_t len = 0;
+    uint64_t expected_object_epoch = 0;
+  };
+  void enqueue_notify_store_task(uint64_t nodeid, int cfd, off_t coff,
+                                 size_t len, uint64_t expected_object_epoch);
+  void run_notify_store_worker();
+  void stop_notify_store_worker();
+
   void refresh_inode_etag(Inode *inode, const struct stat *stbuf,
                           const CompactEtag &remote_etag) {
     if (!inode->is_file()) return;
@@ -785,8 +839,8 @@ class OssFs : public IFileSystemFuseLL {
 
   std::unique_ptr<IIdManager> id_manager_;
 
-  // key: nodeid. Stores all inodes (active and stale)
-  std::map<uint64_t, Inode *> global_inodes_map_;
+  // key: nodeid. Stores all inodes (active and stale) in O(1) hash map (H6).
+  std::unordered_map<uint64_t, Inode *> global_inodes_map_;
   // lock the global map and inodes' ref_ctr
   std::mutex inodes_map_lck_;
 
@@ -815,9 +869,21 @@ class OssFs : public IFileSystemFuseLL {
   // Derived from upload_buffer_size at construction, aligned to chunk_size.
   uint64_t random_write_base_part_size_ = 0;
 
-  // tracking all the dirty inodes
+  // tracking all the dirty inodes (and active write-passthrough inodes that
+  // may be mutated directly in kernel page cache without calling pwrite()).
   std::unordered_set<uint64_t> dirty_nodeids_;
+  std::unordered_set<uint64_t> write_passthrough_nodeids_;
   std::mutex dirty_nodeids_lock_;
+
+  // Dedicated non-Photon OS worker for blocking fuse_lowlevel_notify_store()
+  // calls so background Photon vCPU executors never stall and shutdown joins
+  // deterministically before fuse_session_destroy().
+  static constexpr size_t kMaxNotifyStoreQueue = 64;
+  std::mutex notify_store_mu_;
+  std::condition_variable notify_store_cv_;
+  std::deque<NotifyStoreTask> notify_store_queue_;
+  bool notify_store_stop_ = false;
+  std::thread *notify_store_th_ = nullptr;
 
   std::thread *transmission_control_th_ = nullptr;
   photon::spinlock tc_lock_;
@@ -882,6 +948,7 @@ class OssFs : public IFileSystemFuseLL {
   std::unordered_map<uint64_t, std::list<StashedStatelessDirHandle>::iterator>
       stateless_dh_index_;
 
+  std::atomic<uint64_t> xattr_empty_fastpath_hits_{0};
   AsyncTaskManager *async_task_manager_ = nullptr;
 
   friend class OssWriter;

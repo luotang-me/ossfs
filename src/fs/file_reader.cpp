@@ -155,16 +155,16 @@ OssCachedReader::OssCachedReader(OssFs *fs, std::string_view path,
       cache_(std::move(cache)),
       cache_handle_(cache_handle) {
   const size_t block_size = cache_->block_size();
-  size_t init_num_blocks =
+  init_num_blocks_ =
       (fs_->options_.cache_refill_unit + block_size - 1) / block_size;
 
-  // Only allow min_reserved_buffer_size_per_file to be set to 0 or 1 MB
-  // currently.
+  // Defer reserving min_reserved_buffer_size_per_file until the first actual
+  // do_pread() cache miss so O_WRONLY, FUSE_PASSTHROUGH, and scanner handles
+  // consume zero SharedDataBufferPool blocks (H7).
   if (fs_->active_file_handles_.fetch_add(1) <
       fs_->options_.max_total_reserved_buffer_count) {
-    if (fs_->options_.min_reserved_buffer_size_per_file > 0 &&
-        get_remote_size() > 0) {
-      try_realloc_cache_blocks(init_num_blocks);
+    if (fs_->options_.min_reserved_buffer_size_per_file > 0) {
+      eligible_for_reserved_blocks_ = true;
     }
   }
 
@@ -226,7 +226,9 @@ again:
     return r;
   }
 
-  // Cache miss: check if prefetched data was evicted.
+  // Cache miss: lazily reserve initial per-file cache blocks if eligible,
+  // then check if prefetched data was evicted.
+  ensure_initial_cache_blocks();
   detect_eviction_on_cache_miss(get_remote_size(), offset);
 
   auto refill_offset = align_down(offset, refill_unit);
@@ -287,10 +289,12 @@ ssize_t OssRandWriterCachedReader::pread_rlocked(void *buf, size_t count,
     return read_chunks_randwrite(fs_, inode_, static_cast<char *>(buf), count,
                                  offset, inode_->rw_ctx->upload_path);
   }
-  // File is not dirty; fall back to cached read. Under the inode rlock the
-  // writer cannot be mid-flush, so sync the anchor before the verified GET.
+  // File is not dirty; sync the anchor under inode rlock and return
+  // -E_CONTINUE_READ so OssFileHandle::pread() performs the WAN download after
+  // releasing inode_lock (avoiding blocking concurrent readdirplus/lookup/
+  // invalidation on the same inode) (H4).
   refresh_attr_if_needed_and_drop_cache();
-  return OssCachedReader::pread(buf, count, offset);
+  return -E_CONTINUE_READ;
 }
 
 size_t OssCachedReader::select_refill_unit(off_t offset, size_t count) {
@@ -562,8 +566,22 @@ size_t OssCachedReader::get_dynamic_max_window(size_t configured_max,
                   (1.0 - kMinWindowRatio);
     return static_cast<size_t>(configured_max * ratio);
   } else {
-    return prefetch_chunk_size_ * 4;
+    return std::min(configured_max, prefetch_chunk_size_ * 4);
   }
+}
+
+void OssCachedReader::ensure_initial_cache_blocks() {
+  if (init_blocks_checked_.load(std::memory_order_acquire)) return;
+  if (!eligible_for_reserved_blocks_ || init_num_blocks_ == 0) {
+    init_blocks_checked_.store(true, std::memory_order_release);
+    return;
+  }
+  photon::scoped_lock lock(prefetch_mutex_);
+  if (init_blocks_checked_.load(std::memory_order_relaxed)) return;
+  if (get_remote_size() > 0 && total_blocks_ < init_num_blocks_) {
+    try_realloc_cache_blocks(init_num_blocks_);
+  }
+  init_blocks_checked_.store(true, std::memory_order_release);
 }
 
 double OssCachedReader::get_dynamic_expansion_factor(double pool_usage) const {

@@ -66,8 +66,72 @@ struct FuseUpgradePassthroughBacking {
   bool invalidated = false;
 };
 
+struct UpgradeCapabilityVector {
+  static constexpr uint32_t kCapIoUring = 1u << 0;
+  static constexpr uint32_t kCapPassthrough = 1u << 1;
+  static constexpr uint32_t kCapPersistSlotTable = 1u << 2;
+  static constexpr uint32_t kCapMountpointQos = 1u << 3;
+  static constexpr uint32_t kCapInflightMonitor = 1u << 4;
+
+  uint32_t state_format_ver = 2;
+  uint32_t inode_table_ver = 1;
+  uint32_t uring_handoff_ver = 1;
+  uint32_t persist_slot_ver = 1;
+  uint32_t required_caps = 0;
+  uint32_t supported_caps = kCapIoUring | kCapPassthrough |
+                            kCapPersistSlotTable | kCapMountpointQos |
+                            kCapInflightMonitor;
+
+  static UpgradeCapabilityVector current() {
+    return UpgradeCapabilityVector{};
+  }
+};
+
+// Bidirectional live-upgrade capability compatibility check (inspired by
+// ByteFuse LiveUpgrade CapabilityVector). Rejects incompatible format versions
+// or missing required capabilities BEFORE handing off /dev/fuse so the old
+// mount remains intact and uninterrupted.
+inline bool check_upgrade_capability_compatibility(
+    const UpgradeCapabilityVector &old_caps,
+    const UpgradeCapabilityVector &new_caps, std::string *reason_out) {
+  if (old_caps.state_format_ver > new_caps.state_format_ver) {
+    if (reason_out) {
+      *reason_out = "incompatible upgrade state_format_ver: old=" +
+                    std::to_string(old_caps.state_format_ver) + " > target=" +
+                    std::to_string(new_caps.state_format_ver);
+    }
+    return false;
+  }
+  if (old_caps.inode_table_ver > new_caps.inode_table_ver) {
+    if (reason_out) {
+      *reason_out = "incompatible inode_table_ver: old=" +
+                    std::to_string(old_caps.inode_table_ver) + " > target=" +
+                    std::to_string(new_caps.inode_table_ver);
+    }
+    return false;
+  }
+  if (old_caps.uring_handoff_ver > new_caps.uring_handoff_ver) {
+    if (reason_out) {
+      *reason_out = "incompatible uring_handoff_ver: old=" +
+                    std::to_string(old_caps.uring_handoff_ver) + " > target=" +
+                    std::to_string(new_caps.uring_handoff_ver);
+    }
+    return false;
+  }
+  const uint32_t missing = old_caps.required_caps & ~new_caps.supported_caps;
+  if (missing != 0) {
+    if (reason_out) {
+      *reason_out = "target binary missing required upgrade capability bits: " +
+                    std::to_string(missing);
+    }
+    return false;
+  }
+  return true;
+}
+
 struct FuseUpgradeState {
-  uint32_t version = 1;
+  uint32_t version = 2;
+  UpgradeCapabilityVector capabilities;
   uint32_t proto_major = 7;
   uint32_t proto_minor = 38;
   uint32_t max_readahead = 64U * 1024U * 1024U;
@@ -85,6 +149,13 @@ struct FuseUpgradeState {
   bool io_uring = false;
   bool io_uring_bufpool = false;
   uint32_t io_uring_q_depth = 0;
+  bool atomic_o_trunc = true;
+  bool expire_only = false;
+  bool no_open = false;
+  bool no_opendir = false;
+  bool handle_killpriv = false;
+  bool allow_idmap = false;
+  bool dont_mask = false;
   uint64_t next_nodeid = 2;
   std::vector<FuseUpgradeOpenHandle> open_handles;
   std::vector<FuseUpgradeOpenDirHandle> open_dir_handles;
@@ -536,7 +607,23 @@ inline bool save_upgrade_state_file(const std::string &path,
      << "  \"io_uring_bufpool\": " << (st.io_uring_bufpool ? "true" : "false")
      << ",\n"
      << "  \"io_uring_q_depth\": " << st.io_uring_q_depth << ",\n"
+     << "  \"atomic_o_trunc\": " << (st.atomic_o_trunc ? "true" : "false")
+     << ",\n"
+     << "  \"expire_only\": " << (st.expire_only ? "true" : "false") << ",\n"
+     << "  \"no_open\": " << (st.no_open ? "true" : "false") << ",\n"
+     << "  \"no_opendir\": " << (st.no_opendir ? "true" : "false") << ",\n"
+     << "  \"handle_killpriv\": " << (st.handle_killpriv ? "true" : "false")
+     << ",\n"
+     << "  \"allow_idmap\": " << (st.allow_idmap ? "true" : "false") << ",\n"
+     << "  \"dont_mask\": " << (st.dont_mask ? "true" : "false") << ",\n"
      << "  \"next_nodeid\": " << st.next_nodeid << ",\n"
+     << "  \"capabilities\": {\"state_format_ver\": "
+     << st.capabilities.state_format_ver
+     << ", \"inode_table_ver\": " << st.capabilities.inode_table_ver
+     << ", \"uring_handoff_ver\": " << st.capabilities.uring_handoff_ver
+     << ", \"persist_slot_ver\": " << st.capabilities.persist_slot_ver
+     << ", \"required_caps\": " << st.capabilities.required_caps
+     << ", \"supported_caps\": " << st.capabilities.supported_caps << "},\n"
      << "  \"open_handles\": [\n";
   for (size_t i = 0; i < st.open_handles.size(); ++i) {
     const auto &oh = st.open_handles[i];
@@ -698,9 +785,62 @@ inline bool load_upgrade_state_file(const std::string &path,
       } else if (key == "io_uring_q_depth") {
         if (!jp.parse_uint64(&uval)) return false;
         st.io_uring_q_depth = static_cast<uint32_t>(uval);
+      } else if (key == "atomic_o_trunc") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.atomic_o_trunc = bval;
+      } else if (key == "expire_only") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.expire_only = bval;
+      } else if (key == "no_open") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.no_open = bval;
+      } else if (key == "no_opendir") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.no_opendir = bval;
+      } else if (key == "handle_killpriv") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.handle_killpriv = bval;
+      } else if (key == "allow_idmap") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.allow_idmap = bval;
+      } else if (key == "dont_mask") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.dont_mask = bval;
       } else if (key == "next_nodeid") {
         if (!jp.parse_uint64(&uval)) return false;
         st.next_nodeid = uval;
+      } else if (key == "capabilities") {
+        if (!jp.consume('{')) return false;
+        if (!jp.peek('}')) {
+          while (true) {
+            std::string ck;
+            if (!jp.parse_string(&ck) || !jp.consume(':')) return false;
+            uint64_t cv = 0;
+            if (ck == "state_format_ver") {
+              if (!jp.parse_uint64(&cv)) return false;
+              st.capabilities.state_format_ver = static_cast<uint32_t>(cv);
+            } else if (ck == "inode_table_ver") {
+              if (!jp.parse_uint64(&cv)) return false;
+              st.capabilities.inode_table_ver = static_cast<uint32_t>(cv);
+            } else if (ck == "uring_handoff_ver") {
+              if (!jp.parse_uint64(&cv)) return false;
+              st.capabilities.uring_handoff_ver = static_cast<uint32_t>(cv);
+            } else if (ck == "persist_slot_ver") {
+              if (!jp.parse_uint64(&cv)) return false;
+              st.capabilities.persist_slot_ver = static_cast<uint32_t>(cv);
+            } else if (ck == "required_caps") {
+              if (!jp.parse_uint64(&cv)) return false;
+              st.capabilities.required_caps = static_cast<uint32_t>(cv);
+            } else if (ck == "supported_caps") {
+              if (!jp.parse_uint64(&cv)) return false;
+              st.capabilities.supported_caps = static_cast<uint32_t>(cv);
+            } else {
+              if (!jp.skip_value()) return false;
+            }
+            if (jp.consume('}')) break;
+            if (!jp.consume(',')) return false;
+          }
+        }
       } else if (key == "open_handles") {
         if (!jp.consume('[')) return false;
         if (!jp.peek(']')) {
@@ -904,9 +1044,19 @@ inline void replay_fuse_init_for_upgrade(struct fuse_session *se,
   pkt.init.minor = st.proto_minor ? st.proto_minor : FUSE_KERNEL_MINOR_VERSION;
   pkt.init.max_readahead = st.max_readahead;
 
-  uint32_t flags = FUSE_ASYNC_READ | FUSE_ATOMIC_O_TRUNC | FUSE_BIG_WRITES |
-                   FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO |
-                   FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS;
+  uint32_t flags = FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_DO_READDIRPLUS |
+                   FUSE_READDIRPLUS_AUTO | FUSE_PARALLEL_DIROPS |
+                   FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS;
+  if (st.atomic_o_trunc) flags |= FUSE_ATOMIC_O_TRUNC;
+  if (st.dont_mask) flags |= FUSE_DONT_MASK;
+  if (st.no_open) flags |= FUSE_NO_OPEN_SUPPORT;
+  if (st.no_opendir) flags |= FUSE_NO_OPENDIR_SUPPORT;
+  if (st.handle_killpriv) {
+    flags |= FUSE_HANDLE_KILLPRIV;
+#ifdef FUSE_HANDLE_KILLPRIV_V2
+    flags |= FUSE_HANDLE_KILLPRIV_V2;
+#endif
+  }
   if (st.splice_read) flags |= FUSE_SPLICE_READ;
   if (st.splice_write) flags |= FUSE_SPLICE_WRITE;
   if (st.async_dio) flags |= FUSE_ASYNC_DIO;
@@ -916,12 +1066,16 @@ inline void replay_fuse_init_for_upgrade(struct fuse_session *se,
 
   uint32_t flags2 = 0;
   // Kernel wire bits shifted by 32 (verified against Linux 7.3.5 & libfuse 3.19):
+  //   FUSE_HAS_EXPIRE_ONLY      = bit 35 -> flags2 bit 3  (1U << 3)
   //   FUSE_DIRECT_IO_ALLOW_MMAP = bit 36 -> flags2 bit 4  (1U << 4)
   //   FUSE_PASSTHROUGH          = bit 37 -> flags2 bit 5  (1U << 5)
+  //   FUSE_ALLOW_IDMAP          = bit 40 -> flags2 bit 8  (1U << 8)
   //   FUSE_OVER_IO_URING        = bit 41 -> flags2 bit 9  (1U << 9)
   //   FUSE_IO_URING_BUFPOOL     = bit 43 -> flags2 bit 11 (1U << 11)
+  if (st.expire_only) flags2 |= (1U << 3);
   if (st.direct_io_allow_mmap) flags2 |= (1U << 4);
   if (st.passthrough && !st.writeback_cache) flags2 |= (1U << 5);
+  if (st.allow_idmap) flags2 |= (1U << 8);
   if (st.io_uring) {
     flags2 |= (1U << 9);
     // Intentionally leave FUSE_IO_URING_BUFPOOL (bit 43 / flags2 bit 11) clear

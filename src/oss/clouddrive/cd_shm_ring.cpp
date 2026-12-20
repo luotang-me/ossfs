@@ -16,6 +16,11 @@
 
 #include "cd_shm_ring.h"
 
+#include <photon/photon.h>
+#include <photon/io/signal.h>
+#include <photon/thread/thread.h>
+#include <photon/common/utility.h>
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -259,6 +264,7 @@ void ShmRingServer::reap_finished_sessions() {
 }
 
 void ShmRingServer::accept_loop() {
+  photon::block_all_signal();
   while (!stopping_.load(std::memory_order_acquire)) {
     struct pollfd pfds[2] {};
     pfds[0].fd = listen_fd_;
@@ -363,13 +369,25 @@ void ShmRingServer::handle_new_client(int client_fd) {
 }
 
 void ShmRingServer::run_session(std::shared_ptr<Session> sess) {
+  // Initialize a single Photon vCPU once for this session worker thread so
+  // cache misses reuse the session vCPU & store without spawning an OS thread
+  // per miss (H19).
+  photon::block_all_signal();
+  const bool photon_ok =
+      (photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE) == 0);
+  DEFER({
+    if (session_cleanup_) session_cleanup_();
+    if (photon_ok) photon::fini();
+  });
+
   active_sessions_.fetch_add(1, std::memory_order_relaxed);
   auto *hdr = static_cast<Ossfs2ShmRingHeader *>(sess->map_ptr);
   uint8_t *arena =
       static_cast<uint8_t *>(sess->map_ptr) + hdr->arena_offset;
   const uint64_t arena_sz = hdr->arena_size;
 
-  while (!stopping_.load(std::memory_order_acquire)) {
+  bool client_dead = false;
+  while (!stopping_.load(std::memory_order_acquire) && !client_dead) {
     uint32_t head = atomic_load_acq(&hdr->sq_head);
     uint32_t tail = atomic_load_acq(&hdr->sq_tail);
     if (head == tail) {
@@ -444,13 +462,35 @@ void ShmRingServer::run_session(std::shared_ptr<Session> sess) {
       total_ops_.fetch_add(1, std::memory_order_relaxed);
       atomic_add_rel64(&hdr->total_ops, 1);
 
-      // Wait briefly if CQ is full before publishing completion.
+      // Wait briefly if CQ is full before publishing completion, polling
+      // client_fd for disconnect so a crashed client cannot trap this worker
+      // and leak its memfd slot indefinitely (H19).
       uint32_t cq_tail = atomic_load_acq(&hdr->cq_tail);
       while ((cq_tail - atomic_load_acq(&hdr->cq_head)) >= OSSFS2_SHM_RING_CAP &&
              !stopping_.load(std::memory_order_acquire)) {
-        ::usleep(100);
+        struct pollfd cpfd {};
+        cpfd.fd = sess->client_fd;
+        cpfd.events = POLLIN | POLLHUP | POLLERR;
+        int cr = ::poll(&cpfd, 1, 1);
+        if (cr > 0) {
+          if (cpfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            client_dead = true;
+            break;
+          }
+          if (cpfd.revents & POLLIN) {
+            char dummy[16];
+            ssize_t cn = ::recv(sess->client_fd, dummy, sizeof(dummy),
+                                MSG_PEEK | MSG_DONTWAIT);
+            if (cn == 0 ||
+                (cn < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+                 errno != EINTR)) {
+              client_dead = true;
+              break;
+            }
+          }
+        }
       }
-      if (stopping_.load(std::memory_order_acquire)) break;
+      if (client_dead || stopping_.load(std::memory_order_acquire)) break;
 
       Ossfs2ShmCqe &cqe = hdr->cq[cq_tail & OSSFS2_SHM_RING_MASK];
       cqe.user_data = user_data;

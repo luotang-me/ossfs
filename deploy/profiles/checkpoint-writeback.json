@@ -1,0 +1,20 @@
+{
+  "provider": "s3",
+  "s3_endpoint": "http://rustfs-1:9000,http://rustfs-2:9000,http://rustfs-3:9000,http://rustfs-4:9000",
+  "s3_bucket": "checkpoints",
+  "s3_access_key": "REPLACE_AK",
+  "s3_secret_key": "REPLACE_SK",
+  "s3_path_style": true,
+  "s3_unsigned_payload": true,
+  "http_transport": "photon",
+  "async_writeback": true,
+  "journal_dir": "/var/lib/ossfs2/checkpoints/journal",
+  "read_cache": true,
+  "read_cache_dir": "/var/cache/ossfs2/checkpoints/cache",
+  "read_cache_max_bytes": 17179869184,
+  "persist_node_state_path": "/var/lib/ossfs2/checkpoints/node_state",
+  "admin_socket_path": "/run/ossfs2/checkpoints_admin.sock",
+  "streaming_upload": true,
+  "upload_concurrency": 32,
+  "s3_preserve_http_meta_on_replace": true
+}

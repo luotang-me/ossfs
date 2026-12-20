@@ -32,6 +32,8 @@
 #include <memory>
 
 #include "cd_json.h"
+#include "cd_read_cache.h"
+#include "common/disk_probe.h"
 #include "common/logger.h"
 #include "metric/metrics.h"
 
@@ -52,13 +54,6 @@ std::string to_hex(const unsigned char *data, size_t len) {
     out[2 * i + 1] = kHex[data[i] & 0xf];
   }
   return out;
-}
-
-std::string sha256_bytes_hex(std::string_view input) {
-  unsigned char digest[EVP_MAX_MD_SIZE];
-  unsigned int dlen = 0;
-  EVP_Digest(input.data(), input.size(), digest, &dlen, EVP_sha256(), nullptr);
-  return to_hex(digest, dlen);
 }
 
 bool is_fast_fingerprint(std::string_view s) {
@@ -393,13 +388,10 @@ std::string derive_journal_dir(const CloudDriveConfig &cfg,
   if (!cfg.journal_dir.empty()) return cfg.journal_dir;
   if (base_temp_dir.empty()) return {};
 
-  std::string scope = std::string(provider_name(cfg.provider)) + "|" +
-                      cfg.client_id + "|" + cfg.drive_id + "|" +
-                      cfg.root_folder_id + "|" + cfg.api_base_url;
-  if (!cfg.team_drive_id.empty()) scope += "|td:" + cfg.team_drive_id;
-  if (!cfg.site_id.empty()) scope += "|site:" + cfg.site_id;
-  if (!cfg.user_id.empty()) scope += "|user:" + cfg.user_id;
-  std::string hash = sha256_bytes_hex(scope).substr(0, 16);
+  // Delegate to the single authoritative account-scope fingerprint (H16) so
+  // journal_dir, read_cache, and meta_cache_scope isolate identically across
+  // crypt settings, Baidu cookie_bduss, region, shared_with_me, trashed_only.
+  std::string hash = derive_read_cache_account_scope(cfg);
   std::string base = base_temp_dir;
   while (base.size() > 1 && base.back() == '/') base.pop_back();
   return base + "/.cd_journal/" + hash;
@@ -462,11 +454,9 @@ UploadJournal::~UploadJournal() {
 
 int UploadJournal::check_free_space(uint64_t needed_bytes) const {
   if (min_free_bytes_ == 0) return 0;
-  struct statvfs sv {};
-  if (::statvfs(dir_.c_str(), &sv) != 0) return 0;
-  uint64_t block = sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize;
-  if (block == 0) return 0;
-  uint64_t avail = static_cast<uint64_t>(sv.f_bavail) * block;
+  auto res = DiskQuotaProbeService::global().probe(dir_);
+  if (res.total_bytes == 0 && res.avail_bytes == 0) return 0;
+  uint64_t avail = res.avail_bytes;
   // Guard against uint64 overflow when needed_bytes + min_free_bytes_ is huge.
   if (avail < min_free_bytes_ || avail - min_free_bytes_ < needed_bytes) {
     LOG_ERROR("cloud drive journal dir ` low on disk space: avail=` B, needed=` B, watermark=` B",
@@ -662,7 +652,15 @@ bool UploadJournal::parse_entry(std::string_view text,
 
 int UploadJournal::persist_entry_locked(const UploadJournalEntry &entry) {
   return write_file_atomic(dir_, meta_path(entry.entry_id),
-                           serialize_entry(entry), ++seq_);
+                           serialize_entry(entry),
+                           seq_.fetch_add(1, std::memory_order_relaxed) + 1);
+}
+
+int UploadJournal::persist_entry_serialized(const std::string &entry_id,
+                                            const std::string &serialized_json,
+                                            uint64_t seq_num) {
+  std::lock_guard<std::mutex> dl(disk_io_mu_);
+  return write_file_atomic(dir_, meta_path(entry_id), serialized_json, seq_num);
 }
 
 void UploadJournal::remove_files(const std::string &entry_id) {
@@ -805,6 +803,7 @@ int UploadJournal::init() {
   for (const auto &pid : pruned) {
     remove_files(pid);
   }
+  sync_fast_counts_locked();
 
   if (!entries_.empty()) {
     LOG_INFO("loaded ` cloud drive journal entries from `", entries_.size(),
@@ -860,7 +859,8 @@ int UploadJournal::begin_upload(const std::string &norm_path,
       if (pr < 0) return pr;
       eit->second = std::move(updated);
       in_flight_.insert(candidate_id);
-      in_flight_paths_.insert(norm_path);
+      add_in_flight_path_locked(norm_path);
+      sync_fast_counts_locked();
       *out_entry = eit->second;
       if (reused) *reused = true;
       return 0;
@@ -903,14 +903,19 @@ int UploadJournal::begin_upload(const std::string &norm_path,
   entry.created_at = now;
   entry.updated_at = now;
 
+  // Persist the brand-new entry metadata to disk OUTSIDE mu_ so fsync +
+  // fsync_dir never stalls unrelated hot reads/stats (H5).
+  const std::string entry_json = serialize_entry(entry);
+  const uint64_t entry_seq = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+  int pr = persist_entry_serialized(new_id, entry_json, entry_seq);
+  if (pr < 0) {
+    ::unlink(data_path(new_id).c_str());
+    return pr;
+  }
+
   std::string superseded_id;
   {
     std::lock_guard<std::mutex> l(mu_);
-    int pr = persist_entry_locked(entry);
-    if (pr < 0) {
-      ::unlink(data_path(new_id).c_str());
-      return pr;
-    }
     auto pit = path_to_id_.find(norm_path);
     if (pit != path_to_id_.end() && in_flight_.count(pit->second) == 0) {
       superseded_id = pit->second;
@@ -919,7 +924,8 @@ int UploadJournal::begin_upload(const std::string &norm_path,
     entries_[new_id] = entry;
     path_to_id_[norm_path] = new_id;
     in_flight_.insert(new_id);
-    in_flight_paths_.insert(norm_path);
+    add_in_flight_path_locked(norm_path);
+    sync_fast_counts_locked();
   }
   if (!superseded_id.empty()) {
     remove_files(superseded_id);
@@ -976,14 +982,19 @@ int UploadJournal::enqueue_async_upload(const std::string &norm_path,
   entry.next_retry_at =
       delay_sec > 0 ? (now + static_cast<time_t>(delay_sec)) : 0;
 
+  // Persist the brand-new entry metadata OUTSIDE mu_ so fsync never blocks
+  // unrelated hot reads/stats (H5).
+  const std::string entry_json = serialize_entry(entry);
+  const uint64_t entry_seq = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+  int pr = persist_entry_serialized(new_id, entry_json, entry_seq);
+  if (pr < 0) {
+    ::unlink(data_path(new_id).c_str());
+    return pr;
+  }
+
   std::string superseded_id;
   {
     std::lock_guard<std::mutex> l(mu_);
-    int pr = persist_entry_locked(entry);
-    if (pr < 0) {
-      ::unlink(data_path(new_id).c_str());
-      return pr;
-    }
     auto pit = path_to_id_.find(norm_path);
     if (pit != path_to_id_.end() && in_flight_.count(pit->second) == 0) {
       superseded_id = pit->second;
@@ -991,6 +1002,7 @@ int UploadJournal::enqueue_async_upload(const std::string &norm_path,
     }
     entries_[new_id] = entry;
     path_to_id_[norm_path] = new_id;
+    sync_fast_counts_locked();
   }
   if (!superseded_id.empty()) {
     remove_files(superseded_id);
@@ -1013,18 +1025,24 @@ void UploadJournal::promote_all_delayed_entries() {
 
 int UploadJournal::update_checkpoint(const std::string &entry_id,
                                      const UploadCheckpoint &cp) {
-  std::lock_guard<std::mutex> l(mu_);
-  auto it = entries_.find(entry_id);
-  if (it == entries_.end()) return -ENOENT;
-  it->second.session_url = cp.session_url;
-  it->second.committed_offset = cp.committed_offset;
-  it->second.uploaded_parts = cp.uploaded_parts;
-  it->second.upload_base = cp.upload_base;
-  if (!cp.crypt_header.empty()) {
-    it->second.crypt_header = cp.crypt_header;
+  std::string serialized;
+  uint64_t seq_num = 0;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    auto it = entries_.find(entry_id);
+    if (it == entries_.end()) return -ENOENT;
+    it->second.session_url = cp.session_url;
+    it->second.committed_offset = cp.committed_offset;
+    it->second.uploaded_parts = cp.uploaded_parts;
+    it->second.upload_base = cp.upload_base;
+    if (!cp.crypt_header.empty()) {
+      it->second.crypt_header = cp.crypt_header;
+    }
+    it->second.updated_at = time(nullptr);
+    serialized = serialize_entry(it->second);
+    seq_num = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
   }
-  it->second.updated_at = time(nullptr);
-  return persist_entry_locked(it->second);
+  return persist_entry_serialized(entry_id, serialized, seq_num);
 }
 
 void UploadJournal::complete(const std::string &entry_id) {
@@ -1032,18 +1050,19 @@ void UploadJournal::complete(const std::string &entry_id) {
   bool found = false;
   {
     std::lock_guard<std::mutex> l(mu_);
-    in_flight_.erase(entry_id);
+    const bool was_in_flight = (in_flight_.erase(entry_id) > 0);
     cancel_tokens_.erase(entry_id);
     auto it = entries_.find(entry_id);
     if (it != entries_.end()) {
       completed_size = it->second.file_size;
       found = true;
-      in_flight_paths_.erase(it->second.path);
+      if (was_in_flight) remove_in_flight_path_locked(it->second.path);
       auto pit = path_to_id_.find(it->second.path);
       if (pit != path_to_id_.end() && pit->second == entry_id) {
         path_to_id_.erase(pit);
       }
       entries_.erase(it);
+      sync_fast_counts_locked();
     }
   }
   remove_files(entry_id);
@@ -1063,11 +1082,11 @@ void UploadJournal::mark_retry_pending(const std::string &entry_id, int err,
   bool exhausted = false;
   {
     std::lock_guard<std::mutex> l(mu_);
-    in_flight_.erase(entry_id);
+    const bool was_in_flight = (in_flight_.erase(entry_id) > 0);
     cancel_tokens_.erase(entry_id);
     auto it = entries_.find(entry_id);
     if (it == entries_.end()) return;
-    in_flight_paths_.erase(it->second.path);
+    if (was_in_flight) remove_in_flight_path_locked(it->second.path);
     auto pit = path_to_id_.find(it->second.path);
     if (pit != path_to_id_.end() && pit->second != entry_id) {
       // A newer write already superseded this older in-flight attempt; drop it.
@@ -1099,6 +1118,7 @@ void UploadJournal::mark_retry_pending(const std::string &entry_id, int err,
       marked = true;
       retry_count_.fetch_add(1, std::memory_order_relaxed);
     }
+    sync_fast_counts_locked();
   }
   if (!superseded_to_remove.empty()) remove_files(superseded_to_remove);
   for (const auto &pid : pruned) remove_files(pid);
@@ -1160,11 +1180,11 @@ void UploadJournal::mark_conflict(const std::string &entry_id,
       }
     }
 
-    in_flight_.erase(entry_id);
+    const bool was_in_flight = (in_flight_.erase(entry_id) > 0);
     cancel_tokens_.erase(entry_id);
     auto it = entries_.find(entry_id);
     if (it == entries_.end()) return;
-    in_flight_paths_.erase(it->second.path);
+    if (was_in_flight) remove_in_flight_path_locked(it->second.path);
 
     auto pit = path_to_id_.find(it->second.path);
     if (pit != path_to_id_.end() && pit->second == entry_id) {
@@ -1209,6 +1229,7 @@ void UploadJournal::mark_conflict(const std::string &entry_id,
       preserved_data = data_path(entry_id);
     }
     collect_excess_terminal_locked(&pruned);
+    sync_fast_counts_locked();
   }
   if (!duplicate_to_remove.empty()) {
     remove_files(duplicate_to_remove);
@@ -1224,11 +1245,11 @@ void UploadJournal::mark_failed(const std::string &entry_id, int err) {
   std::vector<std::string> pruned;
   {
     std::lock_guard<std::mutex> l(mu_);
-    in_flight_.erase(entry_id);
+    const bool was_in_flight = (in_flight_.erase(entry_id) > 0);
     cancel_tokens_.erase(entry_id);
     auto it = entries_.find(entry_id);
     if (it == entries_.end()) return;
-    in_flight_paths_.erase(it->second.path);
+    if (was_in_flight) remove_in_flight_path_locked(it->second.path);
     auto pit = path_to_id_.find(it->second.path);
     if (pit != path_to_id_.end() && pit->second == entry_id) {
       path_to_id_.erase(pit);
@@ -1238,6 +1259,7 @@ void UploadJournal::mark_failed(const std::string &entry_id, int err) {
     it->second.updated_at = time(nullptr);
     persist_entry_locked(it->second);
     collect_excess_terminal_locked(&pruned);
+    sync_fast_counts_locked();
   }
   for (const auto &pid : pruned) {
     remove_files(pid);
@@ -1271,6 +1293,7 @@ void UploadJournal::discard_pending_for_path(const std::string &norm_path,
       to_remove = pit->second;
       entries_.erase(eit);
       path_to_id_.erase(pit);
+      sync_fast_counts_locked();
     }
   }
   if (!to_remove.empty()) remove_files(to_remove);
@@ -1278,6 +1301,7 @@ void UploadJournal::discard_pending_for_path(const std::string &norm_path,
 
 bool UploadJournal::find_active_for_path(const std::string &norm_path,
                                          UploadJournalEntry *out) {
+  if (active_path_count_.load(std::memory_order_acquire) == 0) return false;
   std::lock_guard<std::mutex> l(mu_);
   auto pit = path_to_id_.find(norm_path);
   if (pit == path_to_id_.end()) return false;
@@ -1301,6 +1325,7 @@ static bool path_matches_dir_prefix(const std::string &path,
 }
 
 bool UploadJournal::has_active_for_path(const std::string &norm_path) {
+  if (active_path_count_.load(std::memory_order_acquire) == 0) return false;
   std::lock_guard<std::mutex> l(mu_);
   if (in_flight_paths_.count(norm_path) != 0) return true;
   auto pit = path_to_id_.find(norm_path);
@@ -1312,9 +1337,10 @@ bool UploadJournal::has_active_for_path(const std::string &norm_path) {
 }
 
 bool UploadJournal::has_active_under_prefix(const std::string &dir_prefix) {
+  if (active_path_count_.load(std::memory_order_acquire) == 0) return false;
   std::lock_guard<std::mutex> l(mu_);
-  for (const auto &p : in_flight_paths_) {
-    if (path_matches_dir_prefix(p, dir_prefix)) return true;
+  for (const auto &[p, cnt] : in_flight_paths_) {
+    if (cnt > 0 && path_matches_dir_prefix(p, dir_prefix)) return true;
   }
   for (const auto &[path, id] : path_to_id_) {
     if (!path_matches_dir_prefix(path, dir_prefix)) continue;
@@ -1329,15 +1355,17 @@ bool UploadJournal::has_active_under_prefix(const std::string &dir_prefix) {
 }
 
 bool UploadJournal::has_in_flight_under_prefix(const std::string &dir_prefix) {
+  if (in_flight_path_count_.load(std::memory_order_acquire) == 0) return false;
   std::lock_guard<std::mutex> l(mu_);
-  for (const auto &p : in_flight_paths_) {
-    if (path_matches_dir_prefix(p, dir_prefix)) return true;
+  for (const auto &[p, cnt] : in_flight_paths_) {
+    if (cnt > 0 && path_matches_dir_prefix(p, dir_prefix)) return true;
   }
   return false;
 }
 
 std::vector<UploadJournalEntry> UploadJournal::list_all_active() {
   std::vector<UploadJournalEntry> out;
+  if (active_path_count_.load(std::memory_order_acquire) == 0) return out;
   std::lock_guard<std::mutex> l(mu_);
   for (const auto &[path, id] : path_to_id_) {
     auto eit = entries_.find(id);
@@ -1406,9 +1434,10 @@ std::vector<UploadJournalEntry> UploadJournal::claim_entries_under_prefix(
     entry.updated_at = now;
     persist_entry_locked(entry);
     in_flight_.insert(id);
-    in_flight_paths_.insert(entry.path);
+    add_in_flight_path_locked(entry.path);
     claimed.push_back(entry);
   }
+  sync_fast_counts_locked();
   std::sort(claimed.begin(), claimed.end(),
             [](const UploadJournalEntry &a, const UploadJournalEntry &b) {
               return a.created_at < b.created_at;
@@ -1419,6 +1448,7 @@ std::vector<UploadJournalEntry> UploadJournal::claim_entries_under_prefix(
 std::vector<UploadJournalEntry> UploadJournal::list_active_under_dir(
     const std::string &dir_path) {
   std::vector<UploadJournalEntry> out;
+  if (active_path_count_.load(std::memory_order_acquire) == 0) return out;
   std::lock_guard<std::mutex> l(mu_);
   for (const auto &[path, id] : path_to_id_) {
     if (path == "/") continue;
@@ -1515,6 +1545,7 @@ int UploadJournal::resolve_conflict(const std::string &entry_id, bool retry) {
       if (pr < 0) return pr;
       path_to_id_[it->second.path] = entry_id;
     }
+    sync_fast_counts_locked();
   }
   if (should_remove_files) {
     remove_files(entry_id);
@@ -1523,6 +1554,7 @@ int UploadJournal::resolve_conflict(const std::string &entry_id, bool retry) {
 }
 
 bool UploadJournal::has_due_pending(time_t now) {
+  if (active_path_count_.load(std::memory_order_acquire) == 0) return false;
   if (now == 0) now = time(nullptr);
   std::lock_guard<std::mutex> l(mu_);
   for (const auto &[id, entry] : entries_) {
@@ -1537,11 +1569,13 @@ bool UploadJournal::has_due_pending(time_t now) {
 }
 
 bool UploadJournal::has_in_flight_for_path(const std::string &norm_path) {
+  if (in_flight_path_count_.load(std::memory_order_acquire) == 0) return false;
   std::lock_guard<std::mutex> l(mu_);
   return in_flight_paths_.count(norm_path) != 0;
 }
 
 uint64_t UploadJournal::pending_bytes() {
+  if (active_path_count_.load(std::memory_order_acquire) == 0) return 0;
   uint64_t total = 0;
   std::lock_guard<std::mutex> l(mu_);
   for (const auto &[id, entry] : entries_) {
@@ -1554,6 +1588,7 @@ uint64_t UploadJournal::pending_bytes() {
 }
 
 size_t UploadJournal::active_count() {
+  if (active_path_count_.load(std::memory_order_acquire) == 0) return 0;
   size_t count = 0;
   std::lock_guard<std::mutex> l(mu_);
   for (const auto &[id, entry] : entries_) {
@@ -1610,10 +1645,11 @@ std::vector<UploadJournalEntry> UploadJournal::claim_due_entries(time_t now) {
       entry.updated_at = now;
       persist_entry_locked(entry);
       in_flight_.insert(id);
-      in_flight_paths_.insert(entry.path);
+      add_in_flight_path_locked(entry.path);
       claimed.push_back(entry);
     }
   }
+  sync_fast_counts_locked();
   std::sort(claimed.begin(), claimed.end(),
             [](const UploadJournalEntry &a, const UploadJournalEntry &b) {
               return a.created_at < b.created_at;
@@ -1623,109 +1659,140 @@ std::vector<UploadJournalEntry> UploadJournal::claim_due_entries(time_t now) {
 
 bool UploadJournal::claim_one_due_entry(UploadJournalEntry *out, time_t now,
                                         uint64_t max_file_size) {
+  if (active_path_count_.load(std::memory_order_acquire) == 0) return false;
   if (now == 0) now = time(nullptr);
-  std::lock_guard<std::mutex> l(mu_);
-  UploadJournalEntry *best = nullptr;
-  for (auto &[id, entry] : entries_) {
-    if (entry.state == JournalState::kRetryPending &&
-        in_flight_.count(id) == 0 &&
-        in_flight_paths_.count(entry.path) == 0 &&
-        entry.next_retry_at <= now &&
-        (max_file_size == 0 || entry.file_size <= max_file_size)) {
-      if (!best || entry.created_at < best->created_at ||
-          (entry.created_at == best->created_at &&
-           entry.entry_id < best->entry_id)) {
-        best = &entry;
+  UploadJournalEntry snap;
+  std::string serialized;
+  uint64_t seq_num = 0;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    UploadJournalEntry *best = nullptr;
+    for (auto &[id, entry] : entries_) {
+      if (entry.state == JournalState::kRetryPending &&
+          in_flight_.count(id) == 0 &&
+          in_flight_paths_.count(entry.path) == 0 &&
+          entry.next_retry_at <= now &&
+          (max_file_size == 0 || entry.file_size <= max_file_size)) {
+        if (!best || entry.created_at < best->created_at ||
+            (entry.created_at == best->created_at &&
+             entry.entry_id < best->entry_id)) {
+          best = &entry;
+        }
       }
     }
+    if (!best) return false;
+    best->state = JournalState::kUploading;
+    best->attempts++;
+    best->updated_at = now;
+    in_flight_.insert(best->entry_id);
+    add_in_flight_path_locked(best->path);
+    sync_fast_counts_locked();
+    snap = *best;
+    serialized = serialize_entry(snap);
+    seq_num = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
   }
-  if (!best) return false;
-  best->state = JournalState::kUploading;
-  best->attempts++;
-  best->updated_at = now;
-  persist_entry_locked(*best);
-  in_flight_.insert(best->entry_id);
-  in_flight_paths_.insert(best->path);
-  if (out) *out = *best;
+  persist_entry_serialized(snap.entry_id, serialized, seq_num);
+  if (out) *out = std::move(snap);
   return true;
 }
 
 bool UploadJournal::claim_one_due_entry_fair(UploadJournalEntry *out,
                                              size_t total_workers, time_t now) {
+  if (active_path_count_.load(std::memory_order_acquire) == 0) return false;
   if (now == 0) now = time(nullptr);
-  std::lock_guard<std::mutex> l(mu_);
+  UploadJournalEntry snap;
+  std::string serialized;
+  uint64_t seq_num = 0;
+  {
+    std::lock_guard<std::mutex> l(mu_);
 
-  size_t large_in_flight = 0;
-  for (const auto &id : in_flight_) {
-    auto it = entries_.find(id);
-    if (it != entries_.end() &&
-        it->second.file_size > kSmallFileThresholdBytes) {
-      large_in_flight++;
+    size_t large_in_flight = 0;
+    for (const auto &id : in_flight_) {
+      auto it = entries_.find(id);
+      if (it != entries_.end() &&
+          it->second.file_size > kSmallFileThresholdBytes) {
+        large_in_flight++;
+      }
     }
+    const bool restrict_to_small =
+        total_workers >= 2 && large_in_flight >= total_workers - 1;
+
+    UploadJournalEntry *best_small = nullptr;
+    UploadJournalEntry *best_any = nullptr;
+    auto is_older = [](const UploadJournalEntry &a,
+                       const UploadJournalEntry &b) {
+      return a.created_at < b.created_at ||
+             (a.created_at == b.created_at && a.entry_id < b.entry_id);
+    };
+
+    for (auto &[id, entry] : entries_) {
+      if (entry.state != JournalState::kRetryPending ||
+          in_flight_.count(id) != 0 ||
+          in_flight_paths_.count(entry.path) != 0 ||
+          entry.next_retry_at > now) {
+        continue;
+      }
+      if (entry.file_size <= kSmallFileThresholdBytes) {
+        if (!best_small || is_older(entry, *best_small)) best_small = &entry;
+      }
+      if (!restrict_to_small) {
+        if (!best_any || is_older(entry, *best_any)) best_any = &entry;
+      }
+    }
+
+    // Always prefer due small files when any large upload is already in flight
+    // (or when large slots are saturated) so multi-GB uploads cannot starve
+    // small interactive writes.
+    UploadJournalEntry *best =
+        (best_small && (restrict_to_small || large_in_flight > 0)) ? best_small
+                                                                   : best_any;
+    if (!best) best = best_small;
+    if (!best) return false;
+
+    best->state = JournalState::kUploading;
+    best->attempts++;
+    best->updated_at = now;
+    in_flight_.insert(best->entry_id);
+    add_in_flight_path_locked(best->path);
+    sync_fast_counts_locked();
+    snap = *best;
+    serialized = serialize_entry(snap);
+    seq_num = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
   }
-  const bool restrict_to_small =
-      total_workers >= 2 && large_in_flight >= total_workers - 1;
-
-  UploadJournalEntry *best_small = nullptr;
-  UploadJournalEntry *best_any = nullptr;
-  auto is_older = [](const UploadJournalEntry &a, const UploadJournalEntry &b) {
-    return a.created_at < b.created_at ||
-           (a.created_at == b.created_at && a.entry_id < b.entry_id);
-  };
-
-  for (auto &[id, entry] : entries_) {
-    if (entry.state != JournalState::kRetryPending ||
-        in_flight_.count(id) != 0 ||
-        in_flight_paths_.count(entry.path) != 0 ||
-        entry.next_retry_at > now) {
-      continue;
-    }
-    if (entry.file_size <= kSmallFileThresholdBytes) {
-      if (!best_small || is_older(entry, *best_small)) best_small = &entry;
-    }
-    if (!restrict_to_small) {
-      if (!best_any || is_older(entry, *best_any)) best_any = &entry;
-    }
-  }
-
-  // Always prefer due small files when any large upload is already in flight
-  // (or when large slots are saturated) so multi-GB uploads cannot starve
-  // small interactive writes.
-  UploadJournalEntry *best =
-      (best_small && (restrict_to_small || large_in_flight > 0)) ? best_small
-                                                                 : best_any;
-  if (!best) best = best_small;
-  if (!best) return false;
-
-  best->state = JournalState::kUploading;
-  best->attempts++;
-  best->updated_at = now;
-  persist_entry_locked(*best);
-  in_flight_.insert(best->entry_id);
-  in_flight_paths_.insert(best->path);
-  if (out) *out = *best;
+  persist_entry_serialized(snap.entry_id, serialized, seq_num);
+  if (out) *out = std::move(snap);
   return true;
 }
 
 bool UploadJournal::claim_entry_for_path(const std::string &norm_path,
                                          UploadJournalEntry *out) {
-  std::lock_guard<std::mutex> l(mu_);
-  if (in_flight_paths_.count(norm_path) != 0) return false;
-  auto pit = path_to_id_.find(norm_path);
-  if (pit == path_to_id_.end()) return false;
-  auto eit = entries_.find(pit->second);
-  if (eit == entries_.end() ||
-      eit->second.state != JournalState::kRetryPending ||
-      in_flight_.count(eit->first) != 0) {
-    return false;
+  if (active_path_count_.load(std::memory_order_acquire) == 0) return false;
+  UploadJournalEntry snap;
+  std::string serialized;
+  uint64_t seq_num = 0;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    if (in_flight_paths_.count(norm_path) != 0) return false;
+    auto pit = path_to_id_.find(norm_path);
+    if (pit == path_to_id_.end()) return false;
+    auto eit = entries_.find(pit->second);
+    if (eit == entries_.end() ||
+        eit->second.state != JournalState::kRetryPending ||
+        in_flight_.count(eit->first) != 0) {
+      return false;
+    }
+    eit->second.state = JournalState::kUploading;
+    eit->second.attempts++;
+    eit->second.updated_at = time(nullptr);
+    in_flight_.insert(eit->first);
+    add_in_flight_path_locked(norm_path);
+    sync_fast_counts_locked();
+    snap = eit->second;
+    serialized = serialize_entry(snap);
+    seq_num = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
   }
-  eit->second.state = JournalState::kUploading;
-  eit->second.attempts++;
-  eit->second.updated_at = time(nullptr);
-  persist_entry_locked(eit->second);
-  in_flight_.insert(eit->first);
-  in_flight_paths_.insert(norm_path);
-  if (out) *out = eit->second;
+  persist_entry_serialized(snap.entry_id, serialized, seq_num);
+  if (out) *out = std::move(snap);
   return true;
 }
 
@@ -1799,6 +1866,7 @@ bool UploadJournal::rekey_queued_new_entry(
     eit->second = std::move(updated);
     path_to_id_.erase(pit);
     path_to_id_[new_path] = eid;
+    sync_fast_counts_locked();
     if (out) *out = eit->second;
   }
   for (const auto &sid : superseded_ids) {

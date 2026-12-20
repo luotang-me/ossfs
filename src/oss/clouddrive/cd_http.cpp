@@ -117,6 +117,60 @@ bool sleep_us_cancelable(uint64_t us, const CancelTokenPtr &cancel) {
   return !cancel->is_cancelled();
 }
 
+namespace {
+std::mutex &scoped_cancel_mu() {
+  static std::mutex mu;
+  return mu;
+}
+std::unordered_map<const void *, CancelTokenPtr> &scoped_cancel_coros() {
+  static std::unordered_map<const void *, CancelTokenPtr> m;
+  return m;
+}
+thread_local CancelTokenPtr g_tl_scoped_cancel;
+}  // namespace
+
+ScopedCancelToken::ScopedCancelToken(CancelTokenPtr token) {
+  if (!token) return;
+  active_ = true;
+  coro_ = static_cast<const void *>(photon::CURRENT);
+  if (coro_ != nullptr) {
+    std::lock_guard<std::mutex> lk(scoped_cancel_mu());
+    auto &map = scoped_cancel_coros();
+    auto it = map.find(coro_);
+    if (it != map.end()) prev_ = std::move(it->second);
+    map[coro_] = std::move(token);
+  } else {
+    prev_ = std::move(g_tl_scoped_cancel);
+    g_tl_scoped_cancel = std::move(token);
+  }
+}
+
+ScopedCancelToken::~ScopedCancelToken() {
+  if (!active_) return;
+  if (coro_ != nullptr) {
+    std::lock_guard<std::mutex> lk(scoped_cancel_mu());
+    auto &map = scoped_cancel_coros();
+    if (prev_) {
+      map[coro_] = std::move(prev_);
+    } else {
+      map.erase(coro_);
+    }
+  } else {
+    g_tl_scoped_cancel = std::move(prev_);
+  }
+}
+
+CancelTokenPtr current_scoped_cancel_token() {
+  const void *coro = static_cast<const void *>(photon::CURRENT);
+  if (coro != nullptr) {
+    std::lock_guard<std::mutex> lk(scoped_cancel_mu());
+    auto &map = scoped_cancel_coros();
+    auto it = map.find(coro);
+    return (it != map.end()) ? it->second : CancelTokenPtr{};
+  }
+  return g_tl_scoped_cancel;
+}
+
 void fsync_dir(const std::string &dir) {
   if (dir.empty()) return;
   int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -821,9 +875,57 @@ struct SharedEndpointResolver::Impl {
   struct InflightResolve {
     std::string host;
     std::mutex mu;
+    std::condition_variable cv;
+    std::vector<photon::semaphore *> photon_waiters;
     bool done = false;
     bool ok = false;
     CacheEntry entry;
+
+    void notify_all_locked(std::vector<photon::semaphore *> *sems_out) {
+      cv.notify_all();
+      if (sems_out) {
+        *sems_out = std::move(photon_waiters);
+      }
+      photon_waiters.clear();
+    }
+
+    // Event-driven wait (zero 5ms polling sleep): uses photon::semaphore on
+    // Photon coroutines and std::condition_variable on OS threads.
+    bool wait_until(uint64_t deadline_us,
+                    std::atomic<uint64_t> *wakeup_counter) {
+      if (photon::CURRENT != nullptr) {
+        photon::semaphore sem(0);
+        {
+          std::lock_guard<std::mutex> rlk(mu);
+          if (done) return ok;
+          photon_waiters.push_back(&sem);
+        }
+        uint64_t now = steady_now_us();
+        uint64_t rem = (deadline_us > now) ? (deadline_us - now) : 0;
+        if (rem > 0) {
+          (void)sem.wait(1, rem);
+        }
+        std::lock_guard<std::mutex> rlk(mu);
+        auto it = std::find(photon_waiters.begin(), photon_waiters.end(), &sem);
+        if (it != photon_waiters.end()) photon_waiters.erase(it);
+        if (done && wakeup_counter) {
+          wakeup_counter->fetch_add(1, std::memory_order_relaxed);
+        }
+        return done && ok;
+      }
+      std::unique_lock<std::mutex> rlk(mu);
+      if (done) return ok;
+      uint64_t now = steady_now_us();
+      uint64_t rem = (deadline_us > now) ? (deadline_us - now) : 0;
+      if (rem > 0) {
+        cv.wait_for(rlk, std::chrono::microseconds(rem),
+                    [&]() { return done; });
+      }
+      if (done && wakeup_counter) {
+        wakeup_counter->fetch_add(1, std::memory_order_relaxed);
+      }
+      return done && ok;
+    }
   };
 
   Impl(uint64_t ttl_us, uint64_t cooldown_us,
@@ -844,18 +946,26 @@ struct SharedEndpointResolver::Impl {
   }
 
   void enqueue_resolve(std::shared_ptr<InflightResolve> req) {
-    std::lock_guard<std::mutex> lk(pool_mu);
-    if (stopping) {
-      std::lock_guard<std::mutex> rlk(req->mu);
-      req->done = true;
-      req->ok = false;
-      return;
+    std::vector<photon::semaphore *> to_signal;
+    {
+      std::lock_guard<std::mutex> lk(pool_mu);
+      if (stopping) {
+        {
+          std::lock_guard<std::mutex> rlk(req->mu);
+          req->done = true;
+          req->ok = false;
+          req->notify_all_locked(&to_signal);
+        }
+      } else {
+        queue.push_back(std::move(req));
+        if (workers.size() < kMaxDnsWorkers && workers.size() < queue.size()) {
+          workers.emplace_back([this]() { worker_loop(); });
+        }
+        pool_cv.notify_one();
+        return;
+      }
     }
-    queue.push_back(std::move(req));
-    if (workers.size() < kMaxDnsWorkers && workers.size() < queue.size()) {
-      workers.emplace_back([this]() { worker_loop(); });
-    }
-    pool_cv.notify_one();
+    for (auto *sem : to_signal) sem->signal(1);
   }
 
   void worker_loop() {
@@ -906,12 +1016,15 @@ struct SharedEndpointResolver::Impl {
           cache[req->host] = fresh;
         }
       }
+      std::vector<photon::semaphore *> to_signal;
       {
         std::lock_guard<std::mutex> rlk(req->mu);
         req->entry = std::move(fresh);
         req->ok = ok;
         req->done = true;
+        req->notify_all_locked(&to_signal);
       }
+      for (auto *sem : to_signal) sem->signal(1);
     }
   }
 
@@ -946,6 +1059,100 @@ void SharedEndpointResolver::clear() {
   impl_->cache.clear();
   impl_->inflight.clear();
   impl_->selector.clear();
+}
+
+void SharedEndpointResolver::seed_host_ips(const std::string &host,
+                                           const std::vector<std::string> &ips,
+                                           uint64_t custom_ttl_us) {
+  if (host.empty() || ips.empty()) return;
+  Impl::CacheEntry entry;
+  for (const auto &ip_s : ips) {
+    photon::net::IPAddr addr(ip_s.c_str());
+    if (addr.undefined()) continue;
+    if (addr.is_ipv4()) {
+      if (std::find(entry.ipv4.begin(), entry.ipv4.end(), addr) ==
+          entry.ipv4.end()) {
+        entry.ipv4.push_back(addr);
+      }
+    } else if (addr.is_ipv6()) {
+      if (std::find(entry.ipv6.begin(), entry.ipv6.end(), addr) ==
+          entry.ipv6.end()) {
+        entry.ipv6.push_back(addr);
+      }
+    }
+  }
+  if (entry.ipv4.empty() && entry.ipv6.empty()) return;
+  entry.prefer_v6 = entry.ipv4.empty() && !entry.ipv6.empty();
+  uint64_t ttl = custom_ttl_us > 0 ? custom_ttl_us : impl_->dns_ttl_us;
+  entry.expire_at_us = steady_now_us() + ttl;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->cache[host] = std::move(entry);
+}
+
+bool SharedEndpointResolver::lookup_cached_ip(std::string_view host,
+                                              bool allow_ipv4, bool allow_ipv6,
+                                              std::string *ip_out) {
+  if (host.empty() || (!allow_ipv4 && !allow_ipv6)) return false;
+  std::string key(host);
+  uint64_t now = steady_now_us();
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  auto it = impl_->cache.find(key);
+  if (it == impl_->cache.end() || it->second.expire_at_us <= now) return false;
+  auto pick_vec = [&](const std::vector<photon::net::IPAddr> &vec,
+                      size_t &idx) -> photon::net::IPAddr {
+    if (vec.empty()) return photon::net::IPAddr();
+    std::vector<std::string> keys;
+    keys.reserve(vec.size());
+    for (const auto &a : vec) keys.push_back(ip_to_key(a));
+    size_t chosen = impl_->selector.select(keys, now);
+    if (chosen >= vec.size()) return photon::net::IPAddr();
+    idx = (chosen + 1) % vec.size();
+    return vec[chosen];
+  };
+  auto &entry = it->second;
+  photon::net::IPAddr ip;
+  if (entry.prefer_v6) {
+    if (allow_ipv6) ip = pick_vec(entry.ipv6, entry.next_v6);
+    if (ip.undefined() && allow_ipv4) ip = pick_vec(entry.ipv4, entry.next_v4);
+  } else {
+    if (allow_ipv4) ip = pick_vec(entry.ipv4, entry.next_v4);
+    if (ip.undefined() && allow_ipv6) ip = pick_vec(entry.ipv6, entry.next_v6);
+  }
+  if (ip.undefined()) return false;
+  if (ip_out) *ip_out = ip_to_key(ip);
+  return true;
+}
+
+bool SharedEndpointResolver::resolve_host_async(const std::string &host,
+                                                bool allow_ipv4,
+                                                bool allow_ipv6,
+                                                std::string *ip_out,
+                                                uint64_t timeout_us) {
+  if (host.empty() || (!allow_ipv4 && !allow_ipv6)) return false;
+  if (lookup_cached_ip(host, allow_ipv4, allow_ipv6, ip_out)) return true;
+
+  std::shared_ptr<Impl::InflightResolve> inflight;
+  bool enqueue = false;
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    auto iit = impl_->inflight.find(host);
+    if (iit != impl_->inflight.end()) {
+      inflight = iit->second;
+    } else {
+      inflight = std::make_shared<Impl::InflightResolve>();
+      inflight->host = host;
+      impl_->inflight[host] = inflight;
+      enqueue = true;
+    }
+  }
+  if (enqueue) {
+    impl_->enqueue_resolve(inflight);
+  }
+  uint64_t deadline = steady_now_us() + timeout_us;
+  if (!inflight->wait_until(deadline, &event_wakeups_)) {
+    return false;
+  }
+  return lookup_cached_ip(host, allow_ipv4, allow_ipv6, ip_out);
 }
 
 // Per-client DNS resolver delegating cached addresses & EWMA RTT stats to a
@@ -1125,21 +1332,10 @@ class CloudDriveResolver : public photon::net::Resolver {
       imp.enqueue_resolve(inflight);
     }
 
-    // Wait cooperatively (without blocking the Photon vCPU or spawning extra
-    // threads) until the single-flight DNS lookup finishes or times out.
+    // P6-3: Event-driven wait (photon::semaphore on Photon vCPU, condvar on OS
+    // threads) — zero 5ms polling jitter when async DNS completes.
     uint64_t deadline = steady_now_us() + kDnsResolveTimeoutUs;
-    bool ok = false;
-    while (true) {
-      {
-        std::lock_guard<std::mutex> rlk(inflight->mu);
-        if (inflight->done) {
-          ok = inflight->ok;
-          break;
-        }
-      }
-      if (steady_now_us() >= deadline) break;
-      sleep_us(5000);
-    }
+    bool ok = inflight->wait_until(deadline, &shared_->event_wakeups_);
 
     if (!ok) {
       LOG_ERROR("cloud drive DNS resolution for '`' failed", host);
@@ -1789,7 +1985,10 @@ PhotonHttpTransport::PhotonHttpTransport(const PhotonTransportOptions &opts)
   resolver_ = new CloudDriveResolver(opts_.enable_ipv4, opts_.enable_ipv6,
                                      opts_.shared_resolver);
   client_->set_resolver(resolver_, true);
-  client_->timeout(opts_.timeout_us);
+  // Leave Photon Client's global m_timeout unlimited so per-operation
+  // op->timeout (up to 600s for bulk transfers) is never clamped by Photon's
+  // std::min(op->timeout, m_timeout) (H20).
+  client_->timeout(UINT64_MAX);
   if (opts_.connection_idle_expiration_us > 0) {
     client_->set_connection_idle_expiration(
         opts_.connection_idle_expiration_us);
@@ -2148,7 +2347,8 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
       if (r <= 0) {
         int e = (r < 0 && errno) ? errno : ECONNRESET;
         if (attempt == 0 && raw_hdr.empty() &&
-            (!can_sendfile || req.method == HttpMethod::kGet)) {
+            (!can_sendfile || req.method == HttpMethod::kGet) &&
+            (req.method != HttpMethod::kPost || req.idempotent_post)) {
           retry_stale = true;
           break;
         }
@@ -2171,60 +2371,107 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
       }
     }
 
-    // Parse status line and headers.
-    resp.clear();
-    std::string_view hdr_view(raw_hdr.data(), hdr_end);
-    size_t line_end = hdr_view.find("\r\n");
-    std::string_view status_line = (line_end == std::string_view::npos)
-                                       ? hdr_view
-                                       : hdr_view.substr(0, line_end);
-    size_t sp1 = status_line.find(' ');
-    if (sp1 == std::string_view::npos) {
-      *handled = true;
-      return -EPROTO;
-    }
-    bool http10 = (status_line.size() >= 8 &&
-                   strncasecmp(status_line.data(), "HTTP/1.0", 8) == 0);
-    resp.status = std::atoi(std::string(status_line.substr(sp1 + 1)).c_str());
-
+    // Parse status line and headers, skipping any 1xx interim responses
+    // (e.g., 100 Continue / 103 Early Hints) until the final header block (H20).
     bool has_cl_resp = false;
     uint64_t content_length = 0;
     bool is_chunked = false;
-    bool keep_alive = !http10;
+    bool keep_alive = true;
     std::string_view location;
 
-    size_t pos = (line_end == std::string_view::npos) ? hdr_view.size()
-                                                      : line_end + 2;
-    while (pos < hdr_view.size()) {
-      size_t nl = hdr_view.find("\r\n", pos);
-      std::string_view line = (nl == std::string_view::npos)
-                                  ? hdr_view.substr(pos)
-                                  : hdr_view.substr(pos, nl - pos);
-      pos = (nl == std::string_view::npos) ? hdr_view.size() : nl + 2;
-      size_t col = line.find(':');
-      if (col == std::string_view::npos) continue;
-      std::string_view k = line.substr(0, col);
-      std::string_view v = line.substr(col + 1);
-      while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) {
-        v.remove_prefix(1);
+    while (true) {
+      resp.clear();
+      has_cl_resp = false;
+      content_length = 0;
+      is_chunked = false;
+      location = {};
+
+      std::string_view hdr_view(raw_hdr.data(), hdr_end);
+      size_t line_end = hdr_view.find("\r\n");
+      std::string_view status_line = (line_end == std::string_view::npos)
+                                         ? hdr_view
+                                         : hdr_view.substr(0, line_end);
+      size_t sp1 = status_line.find(' ');
+      if (sp1 == std::string_view::npos) {
+        *handled = true;
+        return -EPROTO;
       }
-      while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) {
-        v.remove_suffix(1);
+      bool http10 = (status_line.size() >= 8 &&
+                     strncasecmp(status_line.data(), "HTTP/1.0", 8) == 0);
+      keep_alive = !http10;
+      resp.status = std::atoi(std::string(status_line.substr(sp1 + 1)).c_str());
+
+      size_t pos = (line_end == std::string_view::npos) ? hdr_view.size()
+                                                        : line_end + 2;
+      while (pos < hdr_view.size()) {
+        size_t nl = hdr_view.find("\r\n", pos);
+        std::string_view line = (nl == std::string_view::npos)
+                                    ? hdr_view.substr(pos)
+                                    : hdr_view.substr(pos, nl - pos);
+        pos = (nl == std::string_view::npos) ? hdr_view.size() : nl + 2;
+        size_t col = line.find(':');
+        if (col == std::string_view::npos) continue;
+        std::string_view k = line.substr(0, col);
+        std::string_view v = line.substr(col + 1);
+        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) {
+          v.remove_prefix(1);
+        }
+        while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) {
+          v.remove_suffix(1);
+        }
+        resp.headers.push_back({std::string(k), std::string(v)});
+        if (k.size() == 14 && strncasecmp(k.data(), "Content-Length", 14) == 0) {
+          std::string cl_str(v);
+          char *endp = nullptr;
+          errno = 0;
+          unsigned long long parsed_cl =
+              std::strtoull(cl_str.c_str(), &endp, 10);
+          if (cl_str.empty() || !std::isdigit(static_cast<unsigned char>(cl_str[0])) ||
+              !endp || *endp != '\0' || errno == ERANGE) {
+            *handled = true;
+            return -EPROTO;
+          }
+          if (has_cl_resp && content_length != static_cast<uint64_t>(parsed_cl)) {
+            *handled = true;
+            return -EPROTO;
+          }
+          has_cl_resp = true;
+          content_length = static_cast<uint64_t>(parsed_cl);
+        } else if (k.size() == 17 &&
+                   strncasecmp(k.data(), "Transfer-Encoding", 17) == 0) {
+          if (contains_token_ci(v, "chunked")) is_chunked = true;
+        } else if (k.size() == 10 &&
+                   strncasecmp(k.data(), "Connection", 10) == 0) {
+          if (contains_token_ci(v, "close")) keep_alive = false;
+          if (contains_token_ci(v, "keep-alive")) keep_alive = true;
+        } else if (k.size() == 8 && strncasecmp(k.data(), "Location", 8) == 0) {
+          location = v;
+        }
       }
-      resp.headers.push_back({std::string(k), std::string(v)});
-      if (k.size() == 14 && strncasecmp(k.data(), "Content-Length", 14) == 0) {
-        has_cl_resp = true;
-        content_length = std::strtoull(std::string(v).c_str(), nullptr, 10);
-      } else if (k.size() == 17 &&
-                 strncasecmp(k.data(), "Transfer-Encoding", 17) == 0) {
-        if (contains_token_ci(v, "chunked")) is_chunked = true;
-      } else if (k.size() == 10 &&
-                 strncasecmp(k.data(), "Connection", 10) == 0) {
-        if (contains_token_ci(v, "close")) keep_alive = false;
-        if (contains_token_ci(v, "keep-alive")) keep_alive = true;
-      } else if (k.size() == 8 && strncasecmp(k.data(), "Location", 8) == 0) {
-        location = v;
+
+      if (resp.status >= 100 && resp.status < 200 && resp.status != 101) {
+        raw_hdr.erase(0, hdr_end + 4);
+        hdr_end = raw_hdr.find("\r\n\r\n");
+        while (hdr_end == std::string::npos) {
+          if (req.cancel_token && req.cancel_token->is_cancelled()) {
+            *handled = true;
+            return -ECANCELED;
+          }
+          ssize_t r = sock->recv(hbuf, sizeof(hbuf));
+          if (r <= 0) {
+            *handled = true;
+            return -(r < 0 && errno ? errno : ECONNRESET);
+          }
+          raw_hdr.append(hbuf, static_cast<size_t>(r));
+          hdr_end = raw_hdr.find("\r\n\r\n");
+          if (raw_hdr.size() > 64 * 1024 && hdr_end == std::string::npos) {
+            *handled = true;
+            return -EPROTO;
+          }
+        }
+        continue;
       }
+      break;
     }
 
     // Redirects on idempotent GETs fall back cleanly to Photon's redirect loop
@@ -2274,6 +2521,10 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
       while (true) {
         size_t crlf = cbuf.find("\r\n");
         while (crlf == std::string::npos) {
+          if (cbuf.size() > 16 * 1024) {
+            *handled = true;
+            return -EPROTO;
+          }
           int fr = fill_more();
           if (fr < 0) {
             *handled = true;
@@ -2281,10 +2532,43 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
           }
           crlf = cbuf.find("\r\n");
         }
-        size_t csz = std::strtoull(cbuf.substr(0, crlf).c_str(), nullptr, 16);
+        std::string size_line = cbuf.substr(0, crlf);
+        size_t semi = size_line.find(';');
+        if (semi != std::string::npos) size_line.resize(semi);
+        while (!size_line.empty() &&
+               (size_line.back() == ' ' || size_line.back() == '\t')) {
+          size_line.pop_back();
+        }
+        char *endp = nullptr;
+        errno = 0;
+        unsigned long long parsed_csz =
+            std::strtoull(size_line.c_str(), &endp, 16);
+        if (size_line.empty() ||
+            !std::isxdigit(static_cast<unsigned char>(size_line[0])) ||
+            !endp || *endp != '\0' || errno == ERANGE) {
+          *handled = true;
+          return -EPROTO;
+        }
+        size_t csz = static_cast<size_t>(parsed_csz);
         cbuf.erase(0, crlf + 2);
         if (csz == 0) {
-          while (cbuf.size() < 2) {
+          // Consume optional Chunked Trailer headers through terminating CRLF
+          // so keep-alive connections are never left with unconsumed trailer
+          // bytes (H20).
+          while (true) {
+            if (cbuf.size() >= 2 && cbuf[0] == '\r' && cbuf[1] == '\n') {
+              cbuf.erase(0, 2);
+              break;
+            }
+            size_t tend = cbuf.find("\r\n\r\n");
+            if (tend != std::string::npos) {
+              cbuf.erase(0, tend + 4);
+              break;
+            }
+            if (cbuf.size() > 16 * 1024) {
+              *handled = true;
+              return -EPROTO;
+            }
             int fr = fill_more();
             if (fr < 0) {
               *handled = true;
@@ -2325,6 +2609,10 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
             *handled = true;
             return fr;
           }
+        }
+        if (cbuf[0] != '\r' || cbuf[1] != '\n') {
+          *handled = true;
+          return -EPROTO;
         }
         cbuf.erase(0, 2);
       }
@@ -2538,6 +2826,12 @@ int PhotonHttpTransport::send(HttpRequest &req, HttpResponse &resp) {
     return -ECANCELED;
   }
 
+  // Zero-copy fast path for non-redirect requests (e.g. all S3 / RustFS RPCs):
+  // avoids deep-copying req.body (up to 64 MiB), req.headers, and req.url.
+  if (!req.follow_redirects) {
+    return send_once(req, resp, /*allow_zero_copy=*/true);
+  }
+
   HttpRequest cur = req;
   cur.follow_redirects = false;
   std::string cur_origin = extract_http_origin(cur.url);
@@ -2630,8 +2924,9 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
   // redirects always strip Authorization, Proxy-Authorization, and Cookie.
   op->follow = 0;
   // Status-level retries are done by the caller. Allow one connection-level
-  // retry for stale pooled connections.
-  op->retry = 1;
+  // retry for stale pooled connections ONLY on idempotent requests (never
+  // replay a non-idempotent POST whose body may already have been sent) (H20).
+  op->retry = (req.method != HttpMethod::kPost || req.idempotent_post) ? 1 : 0;
   const bool is_bulk =
       (req.sink != nullptr || req.body_size >= 1024ULL * 1024);
   uint64_t eff_timeout_us =
@@ -2709,6 +3004,36 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
 
   bool to_sink = req.sink != nullptr && resp.ok();
   if (to_sink) req.sink->reset();
+  const uint64_t eff_ls_bps = req.low_speed_limit_bps > 0
+                                  ? req.low_speed_limit_bps
+                                  : opts_.low_speed_limit_bps;
+  const uint64_t eff_ls_sec = req.low_speed_time_sec > 0
+                                  ? req.low_speed_time_sec
+                                  : opts_.low_speed_time_sec;
+  const uint64_t stall_window_us =
+      opts_.read_stall_timeout_sec > 0
+          ? (opts_.read_stall_timeout_sec * 1000000ULL)
+          : ((is_bulk && eff_ls_sec > 0) ? (eff_ls_sec * 1000000ULL) : 0ULL);
+  uint64_t ls_window_start_us = steady_now_us();
+  uint64_t ls_window_bytes = 0;
+  auto check_stall_or_low_speed = [&](uint64_t got_bytes) -> bool {
+    if (stall_window_us == 0) return true;
+    ls_window_bytes += got_bytes;
+    uint64_t now = steady_now_us();
+    if (now <= ls_window_start_us) return true;
+    uint64_t dt_us = now - ls_window_start_us;
+    if (dt_us < stall_window_us) return true;
+    if (opts_.read_stall_timeout_sec > 0 && ls_window_bytes == 0) {
+      return false;
+    }
+    if (eff_ls_bps > 0 &&
+        ls_window_bytes * 1000000ULL < eff_ls_bps * dt_us) {
+      return false;
+    }
+    ls_window_start_us = now;
+    ls_window_bytes = 0;
+    return true;
+  };
   if (req.method != HttpMethod::kHead) {
     // P0 Zero-Extra-Copy direct read path: when sink exposes caller memory
     // spans (IovecSink), read directly from HTTP body stream into caller
@@ -2738,6 +3063,11 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
           return -e;
         }
         if (n == 0) break;
+        if (!check_stall_or_low_speed(static_cast<uint64_t>(n))) {
+          LOG_WARN("HTTP download stalled/below low_speed (` B/s): `",
+                   eff_ls_bps, redact_http_url(req.url));
+          return -ETIMEDOUT;
+        }
         req.sink->advance_written(static_cast<size_t>(n));
         resp.sink_bytes += static_cast<uint64_t>(n);
         direct_iov_bytes_.fetch_add(static_cast<uint64_t>(n),
@@ -2759,6 +3089,11 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
           return -e;
         }
         if (n == 0) break;
+        if (!check_stall_or_low_speed(static_cast<uint64_t>(n))) {
+          LOG_WARN("HTTP response stalled/below low_speed (` B/s): `",
+                   eff_ls_bps, redact_http_url(req.url));
+          return -ETIMEDOUT;
+        }
         if (to_sink) {
           ssize_t w = req.sink->write(buf.data(), static_cast<size_t>(n));
           if (w != n) return w < 0 ? static_cast<int>(w) : -EIO;

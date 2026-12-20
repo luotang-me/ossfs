@@ -20,6 +20,23 @@
 
 namespace OssFileSystem {
 
+void OssDirHandle::ingest_page_to_session_cache(
+    const std::string &page_start_marker) {
+  if (!session_cache_ || cur_list_res_.empty()) return;
+  if (!page_start_marker.empty()) {
+    session_cache_->record_page_token(next_cache_offset_, page_start_marker);
+  }
+  for (const auto &ent : cur_list_res_) {
+    clouddrive::ReadDirCachedEntry ce;
+    ce.offset = next_cache_offset_++;
+    ce.name.assign(ent.name().data(), ent.name().size());
+    ce.size = ent.size();
+    ce.mtime_sec = static_cast<int64_t>(ent.mtime().tv_sec);
+    ce.is_dir = (ent.type() == DT_DIR);
+    session_cache_->append_entry(ce, page_start_marker);
+  }
+}
+
 bool OssDirHandle::out_of_order(off_t off, bool *is_offset_tuned) {
   if (is_offset_tuned) *is_offset_tuned = false;
 
@@ -66,6 +83,16 @@ bool OssDirHandle::out_of_order(off_t off, bool *is_offset_tuned) {
     if (is_offset_tuned) *is_offset_tuned = true;
     return false;
   }
+  if (session_cache_ && off >= 0) {
+    uint64_t page_off = 0;
+    std::string tok;
+    if (session_cache_->find_page_token(static_cast<uint64_t>(off), &page_off,
+                                        &tok)) {
+      LOG_DEBUG(
+          "[ReadDirSessionCache] out-of-order seek off=` matched page token at off=`",
+          off, page_off);
+    }
+  }
   return true;
 }
 
@@ -96,19 +123,23 @@ int OssDirHandle::next(bool *need_construct_inodes) {
     // empty, readdir() will return 0 this time. And we need to make sure the
     // next readdir() won't get anything.
     auto start_iter = cur_list_res_.begin();
-    if (cur_list_res_.size() > last_response_cap_) {
-      start_iter += cur_list_res_.size() - last_response_cap_;
+    const size_t resp_cap = std::max<size_t>(1, effective_last_response_cap_);
+    if (cur_list_res_.size() > resp_cap) {
+      start_iter += cur_list_res_.size() - resp_cap;
     }
     last_response_.assign(start_iter, cur_list_res_.end());
 
     cur_list_res_.clear();
     if (!has_tried_listing_ || !last_marker_.empty()) {
       if (need_construct_inodes) *need_construct_inodes = false;
+      std::string page_start_marker;
       do {
+        page_start_marker = last_marker_;
         r = fs_->get_one_list_results(full_path_, cur_list_res_, last_marker_);
         if (r < 0) return r;
       } while (!last_marker_.empty() && cur_list_res_.empty());
       has_tried_listing_ = true;
+      ingest_page_to_session_cache(page_start_marker);
 
       if (!cur_list_res_.empty()) {
         if (need_construct_inodes) *need_construct_inodes = true;
@@ -136,6 +167,7 @@ int OssDirHandle::refresh_dir(std::map<estring, ObjDirent> &dirty_children) {
   last_response_.clear();
   cur_list_res_.clear();
   has_tried_listing_ = false;
+  next_cache_offset_ = 0;
 
   if (!dirty_children_.empty()) return 0;
 
@@ -146,11 +178,14 @@ int OssDirHandle::refresh_dir(std::map<estring, ObjDirent> &dirty_children) {
   int r = 0;
   // Maybe the obj name is invalid and we get an empty cur_list_res_ (e.g.
   // max_keys=1). Retry until we get a non-empty cur_list_res_.
+  std::string page_start_marker;
   do {
+    page_start_marker = last_marker_;
     r = fs_->get_one_list_results(full_path_, cur_list_res_, last_marker_);
     if (r < 0) return r;
   } while (!last_marker_.empty() && cur_list_res_.empty());
   has_tried_listing_ = true;
+  ingest_page_to_session_cache(page_start_marker);
 
   return r;
 }

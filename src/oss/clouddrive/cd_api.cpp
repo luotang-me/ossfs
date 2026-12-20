@@ -488,34 +488,40 @@ void AdaptiveConcurrencyController::release() {
   cv_.notify_all();
 }
 
-void AdaptiveConcurrencyController::on_success(uint64_t rtt_us) {
+void AdaptiveConcurrencyController::on_success(uint64_t rtt_us,
+                                               bool sample_vegas_rtt) {
   uint64_t now = pacer_now_us();
   double rtt = static_cast<double>(std::max<uint64_t>(rtt_us, 1));
   std::lock_guard<std::mutex> lk(mu_);
-  rtt_samples_++;
-  if (min_rtt_us_ <= 0.0 || rtt < min_rtt_us_) {
-    min_rtt_us_ = rtt;
-  } else if (rtt_samples_ % 100 == 0) {
-    // Gently relax stale historical min_rtt so route changes adapt cleanly.
-    min_rtt_us_ = min_rtt_us_ * 1.02;
-  }
-  if (ewma_rtt_us_ <= 0.0) {
-    ewma_rtt_us_ = rtt;
-  } else {
-    ewma_rtt_us_ = 0.8 * ewma_rtt_us_ + 0.2 * rtt;
-  }
+  bool vegas_backed_off = false;
+  if (sample_vegas_rtt) {
+    rtt_samples_++;
+    if (min_rtt_us_ <= 0.0 || rtt < min_rtt_us_) {
+      min_rtt_us_ = rtt;
+    } else if (rtt_samples_ % 100 == 0) {
+      // Gently relax stale historical min_rtt so route changes adapt cleanly.
+      min_rtt_us_ = min_rtt_us_ * 1.02;
+    }
+    if (ewma_rtt_us_ <= 0.0) {
+      ewma_rtt_us_ = rtt;
+    } else {
+      ewma_rtt_us_ = 0.8 * ewma_rtt_us_ + 0.2 * rtt;
+    }
 
-  // Vegas queueing delay check: require a measurable baseline (>= 500 us) so
-  // sub-millisecond loopback jitter does not trigger spurious backoffs.
-  if (rtt_samples_ >= 4 && min_rtt_us_ >= 500.0 &&
-      rtt > min_rtt_us_ * 2.5 && ewma_rtt_us_ > min_rtt_us_ * 2.0 &&
-      (last_decrease_us_ == 0 ||
-       (now >= last_decrease_us_ &&
-        now - last_decrease_us_ >= decrease_debounce_us_))) {
-    cwnd_ = std::max<double>(static_cast<double>(min_limit_), cwnd_ * 0.85);
-    last_decrease_us_ = now;
-    vegas_decreases_.fetch_add(1, std::memory_order_relaxed);
-  } else {
+    // Vegas queueing delay check: require a measurable baseline (>= 500 us) so
+    // sub-millisecond loopback jitter does not trigger spurious backoffs.
+    if (rtt_samples_ >= 4 && min_rtt_us_ >= 500.0 &&
+        rtt > min_rtt_us_ * 2.5 && ewma_rtt_us_ > min_rtt_us_ * 2.0 &&
+        (last_decrease_us_ == 0 ||
+         (now >= last_decrease_us_ &&
+          now - last_decrease_us_ >= decrease_debounce_us_))) {
+      cwnd_ = std::max<double>(static_cast<double>(min_limit_), cwnd_ * 0.85);
+      last_decrease_us_ = now;
+      vegas_decreases_.fetch_add(1, std::memory_order_relaxed);
+      vegas_backed_off = true;
+    }
+  }
+  if (!vegas_backed_off) {
     // AIMD additive increase: fast ramp below 4, +1 per full window above 4.
     double inc = (cwnd_ < 4.0) ? 0.5 : (1.0 / cwnd_);
     cwnd_ = std::min<double>(static_cast<double>(max_limit_), cwnd_ + inc);
@@ -768,7 +774,8 @@ static void set_header(HttpRequest &req, std::string_view name,
 }
 
 static bool is_retryable_errno(int r) {
-  return r != -ENOMEM && r != -ENOBUFS && r != -EINVAL && r != -ECANCELED;
+  return r != -ENOMEM && r != -ENOBUFS && r != -EINVAL && r != -ECANCELED &&
+         r != -EFBIG;
 }
 
 // +/-20% jitter so that per-vCPU stores retrying after the same throttling
@@ -842,7 +849,12 @@ static uint64_t parse_range_header_bytes(const HttpRequest &req) {
 
 class HedgeMemorySink : public ResponseSink {
  public:
-  explicit HedgeMemorySink(size_t max_bytes) : max_bytes_(max_bytes) {}
+  explicit HedgeMemorySink(size_t max_bytes, size_t reserve_hint = 0)
+      : max_bytes_(max_bytes) {
+    if (reserve_hint > 0) {
+      buf_.reserve(std::min(reserve_hint, max_bytes_));
+    }
+  }
   void reset() override {
     buf_.clear();
   }
@@ -911,6 +923,11 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       req.add_header("client-request-id", generate_uuid_v4());
     }
   }
+  const bool is_bg =
+      req.is_background || OssFileSystem::is_current_background_io();
+  if (!req.cancel_token) {
+    req.cancel_token = current_scoped_cancel_token();
+  }
   for (int attempt = 1;; attempt++) {
     if (req.cancel_token && req.cancel_token->is_cancelled()) {
       return -ECANCELED;
@@ -926,8 +943,6 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       apply_auth(req, token);
     }
 
-    const bool is_bg =
-        req.is_background || OssFileSystem::is_current_background_io();
     const bool is_meta =
         (!is_bg && req.sink == nullptr && req.body_size == 0 &&
          req.body.size() <= 16384);
@@ -971,9 +986,12 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
         bounded_sink_bytes = req.sink->remaining_capacity();
       }
     }
+    const bool on_photon_cur = (photon::CURRENT != nullptr);
+    const bool transport_can_hedge =
+        on_photon_cur || (transport_ && transport_->is_thread_safe_for_hedging());
     const bool hedge_eligible =
-        (hedged_reads_ != nullptr && allow_retry && attempt == 1 &&
-         req.method == HttpMethod::kGet && !is_bg &&
+        (hedged_reads_ != nullptr && transport_can_hedge && allow_retry &&
+         attempt == 1 && req.method == HttpMethod::kGet && !is_bg &&
          (req.sink == nullptr ||
           (bounded_sink_bytes > 0 &&
            bounded_sink_bytes <= kMaxHedgedSinkBytes)));
@@ -987,6 +1005,11 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       const size_t max_sink_cap = static_cast<size_t>(
           std::min<uint64_t>(kMaxHedgedSinkBytes,
                              std::max<uint64_t>(bounded_sink_bytes, 64 * 1024)));
+      const size_t reserve_hint =
+          use_buf_sink
+              ? static_cast<size_t>(
+                    std::min<uint64_t>(bounded_sink_bytes, 1024ULL * 1024))
+              : 0u;
 
       struct AttemptCtx {
         HttpRequest req;
@@ -997,8 +1020,8 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
         uint64_t elapsed_us = 0;
         bool done = false;
         photon::thread *pth = nullptr;
-        explicit AttemptCtx(size_t cap)
-            : mem_sink(cap), cancel(std::make_shared<CancelToken>()) {}
+        explicit AttemptCtx(size_t cap, size_t hint)
+            : mem_sink(cap, hint), cancel(std::make_shared<CancelToken>()) {}
       };
       struct RaceCtx {
         std::mutex mu;
@@ -1006,46 +1029,55 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
         photon::semaphore sem{0};
       };
       auto race = std::make_shared<RaceCtx>();
-      auto primary = std::make_shared<AttemptCtx>(max_sink_cap);
+      auto primary = std::make_shared<AttemptCtx>(max_sink_cap, reserve_hint);
       primary->req = req;
       primary->req.cancel_token = primary->cancel;
       if (use_buf_sink) primary->req.sink = &primary->mem_sink;
 
-      auto run_attempt = [&](const std::shared_ptr<AttemptCtx> &ctx) {
+      // Capture shared_ptrs by value (never `this` or stack locals) so if a
+      // non-Photon OS thread loses the race and is detached on a hung peer,
+      // it can never UAF CloudApiBase or execute()'s stack frame (H21).
+      std::shared_ptr<IHttpTransport> tr_hold = transport_;
+      auto run_attempt_fn = [](std::shared_ptr<IHttpTransport> tr,
+                               std::shared_ptr<RaceCtx> rctx,
+                               std::shared_ptr<AttemptCtx> ctx) {
         if (photon::CURRENT != nullptr) {
-          std::lock_guard<std::mutex> lk(race->mu);
+          std::lock_guard<std::mutex> lk(rctx->mu);
           ctx->pth = photon::CURRENT;
         }
         auto t0 = std::chrono::steady_clock::now();
-        int rc = transport_->send(ctx->req, ctx->resp);
+        int rc = tr->send(ctx->req, ctx->resp);
         uint64_t el = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0)
                 .count());
         {
-          std::lock_guard<std::mutex> lk(race->mu);
+          std::lock_guard<std::mutex> lk(rctx->mu);
           ctx->rc = rc;
           ctx->elapsed_us = el;
           ctx->done = true;
           ctx->pth = nullptr;
         }
         if (photon::CURRENT != nullptr) {
-          race->sem.signal(1);
+          rctx->sem.signal(1);
         } else {
-          race->cv.notify_all();
+          rctx->cv.notify_all();
         }
       };
 
-      const bool on_photon = (photon::CURRENT != nullptr);
+      const bool on_photon = on_photon_cur;
       photon::join_handle *p_jh = nullptr;
       std::thread p_th;
       if (on_photon) {
         p_jh = photon::thread_enable_join(
-            photon::thread_create11([&run_attempt, primary]() {
-              run_attempt(primary);
-            }));
+            photon::thread_create11(
+                [run_attempt_fn, tr_hold, race, primary]() {
+                  run_attempt_fn(tr_hold, race, primary);
+                }));
       } else {
-        p_th = std::thread([&run_attempt, primary]() { run_attempt(primary); });
+        p_th = std::thread([run_attempt_fn, tr_hold, race, primary]() {
+          run_attempt_fn(tr_hold, race, primary);
+        });
       }
 
       auto cancel_attempt = [&](const std::shared_ptr<AttemptCtx> &ctx) {
@@ -1103,17 +1135,19 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
           DECLARE_METRIC_VALUE(cd_hedged_read_fired, Metric::kOssMetrics,
                                delay_us, 0, 1);
         }
-        hedge = std::make_shared<AttemptCtx>(max_sink_cap);
+        hedge = std::make_shared<AttemptCtx>(max_sink_cap, reserve_hint);
         hedge->req = req;
         hedge->req.cancel_token = hedge->cancel;
         if (use_buf_sink) hedge->req.sink = &hedge->mem_sink;
         if (on_photon) {
           h_jh = photon::thread_enable_join(
-              photon::thread_create11([&run_attempt, hedge]() {
-                run_attempt(hedge);
+              photon::thread_create11([run_attempt_fn, tr_hold, race, hedge]() {
+                run_attempt_fn(tr_hold, race, hedge);
               }));
         } else {
-          h_th = std::thread([&run_attempt, hedge]() { run_attempt(hedge); });
+          h_th = std::thread([run_attempt_fn, tr_hold, race, hedge]() {
+            run_attempt_fn(tr_hold, race, hedge);
+          });
         }
       }
 
@@ -1152,14 +1186,36 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
         cancel_attempt(primary);
       }
 
-      // Join both attempts before returning so transport_ is never accessed
-      // after execute() returns.
       if (on_photon) {
         if (p_jh) photon::thread_join(p_jh);
         if (h_jh) photon::thread_join(h_jh);
       } else {
-        if (p_th.joinable()) p_th.join();
-        if (h_th.joinable()) h_th.join();
+        // On non-Photon threads, join the winning attempt immediately and give
+        // the cancelled loser a short grace window before detaching so a stuck
+        // slow primary does not defeat hedging tail-latency gains (H21).
+        auto finish_os_thread = [&](std::thread &th,
+                                    const std::shared_ptr<AttemptCtx> &ctx,
+                                    bool is_winner) {
+          if (!th.joinable()) return;
+          if (is_winner) {
+            th.join();
+            return;
+          }
+          bool done_soon = false;
+          {
+            std::unique_lock<std::mutex> lk(race->mu);
+            done_soon = race->cv.wait_for(
+                lk, std::chrono::milliseconds(50),
+                [&]() { return ctx && ctx->done; });
+          }
+          if (done_soon) {
+            th.join();
+          } else {
+            th.detach();
+          }
+        };
+        finish_os_thread(p_th, primary, winner == 1);
+        finish_os_thread(h_th, hedge, winner == 2);
       }
 
       if (req.cancel_token && req.cancel_token->is_cancelled()) {
@@ -1244,6 +1300,11 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
                              xfer_bytes, 1);
         break;
       }
+      case Provider::kS3: {
+        DECLARE_METRIC_VALUE(cd_s3_api, Metric::kOssMetrics, elapsed_us,
+                             xfer_bytes, 1);
+        break;
+      }
       default:
         break;
     }
@@ -1252,8 +1313,11 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       if (adaptive_conc_ && r != -ECANCELED) {
         adaptive_conc_->on_error();
       }
-      if (allow_retry && attempt < retry_.max_attempts &&
-          is_retryable_errno(r)) {
+      const bool post_ambiguous_net_err =
+          (req.method == HttpMethod::kPost && !req.idempotent_post &&
+           (!req.body.empty() || req.body_size > 0 || req.body_source != nullptr));
+      if (allow_retry && !post_ambiguous_net_err &&
+          attempt < retry_.max_attempts && is_retryable_errno(r)) {
         uint64_t delay = retry_.delay_us(attempt);
         {
           DECLARE_METRIC_VALUE(cd_api_retry, Metric::kOssMetrics, delay, 0, 1);
@@ -1340,7 +1404,15 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       if (broadcast_throttle) {
         adaptive_conc_->on_throttle();
       } else if (resp.ok()) {
-        adaptive_conc_->on_success(elapsed_us);
+        // Only feed small metadata RPCs into Vegas RTT delay throttling so
+        // healthy multi-MiB downloads/uploads don't falsely shrink cwnd
+        // against 30ms metadata min_rtt (H9).
+        const bool is_bulk_transfer =
+            (req.sink != nullptr) || (req.body_source != nullptr) ||
+            (req.body.size() >= 64U * 1024U) ||
+            (resp.body.size() >= 64U * 1024U);
+        adaptive_conc_->on_success(elapsed_us,
+                                   /*sample_vegas_rtt=*/!is_bulk_transfer);
       }
     }
     uint64_t throttle_delay_us = 0;

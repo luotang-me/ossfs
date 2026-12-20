@@ -20,7 +20,9 @@
 #include <fcntl.h>
 #include <photon/common/utility.h>
 #include <photon/net/utils.h>
+#include <photon/thread/thread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/dir.h>
 #include <sys/poll.h>
 #include <sys/stat.h>
@@ -38,6 +40,8 @@
 #include <sstream>
 
 #include "common/logger.h"
+
+extern char **environ;
 
 std::string join_paths(const std::string &first, const std::string &second) {
   if (first.empty()) {
@@ -304,10 +308,21 @@ int run_process_safe(const std::vector<std::string> &args,
   stdout_output.clear();
   stderr_output.clear();
 
+  // Build argv BEFORE spawning so no heap allocation ever runs between fork
+  // and exec, and use pipe2(O_CLOEXEC) + posix_spawn() so multi-threaded
+  // daemons neither deadlock on malloc locks nor leak /dev/fuse or pipes (H22).
+  std::vector<char *> cargs;
+  cargs.reserve(args.size() + 1);
+  for (const auto &arg : args) {
+    cargs.push_back(const_cast<char *>(arg.c_str()));
+  }
+  cargs.push_back(nullptr);
+
   int stdout_pipe[2] = {-1, -1};
   int stderr_pipe[2] = {-1, -1};
 
-  if (pipe(stdout_pipe) == -1 || pipe(stderr_pipe) == -1) {
+  if (::pipe2(stdout_pipe, O_CLOEXEC) == -1 ||
+      ::pipe2(stderr_pipe, O_CLOEXEC) == -1) {
     if (stdout_pipe[0] != -1) {
       close(stdout_pipe[0]);
       close(stdout_pipe[1]);
@@ -319,36 +334,49 @@ int run_process_safe(const std::vector<std::string> &args,
     return -1;
   }
 
-  pid_t pid = fork();
-  if (pid == -1) {
+  posix_spawn_file_actions_t actions;
+  posix_spawnattr_t attr;
+  if (::posix_spawn_file_actions_init(&actions) != 0) {
     close(stdout_pipe[0]);
     close(stdout_pipe[1]);
     close(stderr_pipe[0]);
     close(stderr_pipe[1]);
     return -1;
   }
-
-  if (pid == 0) {
-    // child
+  if (::posix_spawnattr_init(&attr) != 0) {
+    ::posix_spawn_file_actions_destroy(&actions);
     close(stdout_pipe[0]);
-    close(stderr_pipe[0]);
-
-    dup2(stdout_pipe[1], STDOUT_FILENO);
-    dup2(stderr_pipe[1], STDERR_FILENO);
-
     close(stdout_pipe[1]);
+    close(stderr_pipe[0]);
     close(stderr_pipe[1]);
+    return -1;
+  }
+  (void)::posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1],
+                                           STDOUT_FILENO);
+  (void)::posix_spawn_file_actions_adddup2(&actions, stderr_pipe[1],
+                                           STDERR_FILENO);
+  (void)::posix_spawn_file_actions_addclose(&actions, stdout_pipe[0]);
+  (void)::posix_spawn_file_actions_addclose(&actions, stdout_pipe[1]);
+  (void)::posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]);
+  (void)::posix_spawn_file_actions_addclose(&actions, stderr_pipe[1]);
 
-    std::vector<char *> cargs;
-    cargs.reserve(args.size() + 1);
+  sigset_t empty_mask;
+  sigemptyset(&empty_mask);
+  (void)::posix_spawnattr_setsigmask(&attr, &empty_mask);
+  (void)::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
 
-    for (const auto &arg : args) {
-      cargs.push_back(const_cast<char *>(arg.c_str()));
-    }
-    cargs.push_back(nullptr);
-
-    execv(cargs[0], cargs.data());
-    _exit(errno);
+  pid_t pid = -1;
+  int sp_rc = ::posix_spawn(&pid, cargs[0], &actions, &attr, cargs.data(),
+                            environ);
+  ::posix_spawn_file_actions_destroy(&actions);
+  ::posix_spawnattr_destroy(&attr);
+  if (sp_rc != 0 || pid <= 0) {
+    close(stdout_pipe[0]);
+    close(stdout_pipe[1]);
+    close(stderr_pipe[0]);
+    close(stderr_pipe[1]);
+    errno = sp_rc ? sp_rc : errno;
+    return -1;
   }
 
   // parent
@@ -368,6 +396,14 @@ int run_process_safe(const std::vector<std::string> &args,
   bool timed_out = false;
   bool truncated = false;
 
+  auto yield_us = [](uint64_t us) {
+    if (photon::CURRENT != nullptr) {
+      photon::thread_usleep(us);
+    } else {
+      ::usleep(static_cast<useconds_t>(us));
+    }
+  };
+
   while (!eof[0] || !eof[1]) {
     if (timeout_sec > 0) {
       auto now = std::chrono::steady_clock::now();
@@ -380,10 +416,12 @@ int run_process_safe(const std::vector<std::string> &args,
       }
     }
 
+    bool made_progress = false;
     for (int i = 0; i < 2; i++) {
       if (!eof[i]) {
         ssize_t n = read(read_fd[i], buf, sizeof(buf));
         if (n > 0) {
+          made_progress = true;
           output[i]->append(buf, n);
           if (output[i]->size() > max_output_size) {
             truncated = true;
@@ -396,27 +434,58 @@ int run_process_safe(const std::vector<std::string> &args,
         } else {
           // n == 0: EOF
           eof[i] = true;
+          made_progress = true;
         }
       }
     }
 
-    // Small delay to prevent busy waiting
-    usleep(10000);  // 10ms
+    if (!made_progress && (!eof[0] || !eof[1])) {
+      if (photon::CURRENT != nullptr) {
+        // Yield Photon coroutine instead of blocking vCPU in ::usleep (H22).
+        photon::thread_usleep(5000);
+      } else {
+        struct pollfd pfds[2] {};
+        nfds_t nf = 0;
+        for (int i = 0; i < 2; ++i) {
+          if (!eof[i]) {
+            pfds[nf].fd = read_fd[i];
+            pfds[nf].events = POLLIN | POLLHUP | POLLERR;
+            nf++;
+          }
+        }
+        if (nf > 0) {
+          (void)::poll(pfds, nf, 10);
+        }
+      }
+    }
   }
 
 exit:
   if (timed_out || truncated) {
     kill(pid, SIGTERM);
-    usleep(10000);  // 10ms
+    yield_us(10000);  // 10ms
     kill(pid, SIGKILL);
   }
 
   close(stdout_pipe[0]);
   close(stderr_pipe[0]);
 
-  int status;
-  if (waitpid(pid, &status, 0) == -1) {
-    return -1;
+  int status = 0;
+  if (photon::CURRENT != nullptr) {
+    while (true) {
+      pid_t wr = ::waitpid(pid, &status, WNOHANG);
+      if (wr == pid) break;
+      if (wr < 0) {
+        if (errno == EINTR) continue;
+        return -1;
+      }
+      photon::thread_usleep(2000);
+    }
+  } else {
+    while (::waitpid(pid, &status, 0) == -1) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
   }
 
   if (timed_out) {

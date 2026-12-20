@@ -1,0 +1,3312 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Native S3-compatible / RustFS / MinIO backend implementing ICloudDriveApi
+// with AWS Signature Version 4 (AWS4-HMAC-SHA256), multi-endpoint active-active
+// round-robin & failover, parallel S3 Multipart Upload, zero-disk streaming
+// uploads, native server-side CopyObject, and 1000-key multi-object Delete.
+
+#include "cd_s3.h"
+#include "common/idle_preupload.h"
+
+#include <errno.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <photon/thread/thread.h>
+#include <photon/thread/thread11.h>
+#include <strings.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "cd_hardlink.h"
+#include "common/diagnostic_log.h"
+#include "common/logger.h"
+#include "common/op_hang_monitor.h"
+#include "common/pool_monitor.h"
+
+namespace OssFileSystem {
+namespace clouddrive {
+
+namespace {
+
+constexpr const char kEmptySha256Hex[] =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+constexpr const char kUnsignedPayload[] = "UNSIGNED-PAYLOAD";
+constexpr uint64_t kS3MinPartBytes = 5ULL * 1024 * 1024;
+constexpr uint64_t kS3MaxPartBytes = 512ULL * 1024 * 1024;
+constexpr uint64_t kS3MaxSinglePutBytes = 5ULL * 1024 * 1024 * 1024;
+constexpr uint64_t kS3MaxParts = 10000ULL;
+constexpr size_t kS3DeleteBatchMax = 1000;
+constexpr uint64_t kZeroCopyMsgTxMinBytes = 256ULL * 1024;
+constexpr uint64_t kZeroCopyMsgTxMaxBytes = 64ULL * 1024 * 1024;
+constexpr uint64_t kS3VirtualQuotaBytes = 100ULL * 1024 * 1024 * 1024 * 1024;
+
+std::string bytes_to_hex_lower(const uint8_t *data, size_t len) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(len * 2);
+  for (size_t i = 0; i < len; i++) {
+    out.push_back(kHex[(data[i] >> 4) & 0x0F]);
+    out.push_back(kHex[data[i] & 0x0F]);
+  }
+  return out;
+}
+
+bool hmac_sha256_raw(const void *key, size_t key_len, std::string_view msg,
+                     uint8_t out[32]) {
+  unsigned int out_len = 0;
+  unsigned char buf[EVP_MAX_MD_SIZE];
+  if (!HMAC(EVP_sha256(), key, static_cast<int>(key_len),
+            reinterpret_cast<const unsigned char *>(msg.data()), msg.size(),
+            buf, &out_len) ||
+      out_len != 32) {
+    return false;
+  }
+  std::memcpy(out, buf, 32);
+  return true;
+}
+
+std::string format_amz_date_utc(time_t t) {
+  struct tm tm_utc {};
+  gmtime_r(&t, &tm_utc);
+  char buf[80];
+  std::snprintf(buf, sizeof(buf), "%04d%02d%02dT%02d%02d%02dZ",
+                tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
+                tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
+  return std::string(buf);
+}
+
+std::string trim_and_collapse_ws(std::string_view s) {
+  size_t a = 0;
+  while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' ||
+                          s[a] == '\n')) {
+    a++;
+  }
+  size_t b = s.size();
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' ||
+                   s[b - 1] == '\n')) {
+    b--;
+  }
+  std::string out;
+  out.reserve(b - a);
+  bool prev_space = false;
+  for (size_t i = a; i < b; i++) {
+    char c = s[i];
+    if (c == ' ' || c == '\t') {
+      if (!prev_space) {
+        out.push_back(' ');
+        prev_space = true;
+      }
+    } else {
+      out.push_back(c);
+      prev_space = false;
+    }
+  }
+  return out;
+}
+
+int64_t civil_days_since_epoch(int64_t y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  const int64_t era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = static_cast<unsigned>(y - era * 400);
+  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+bool parse_u64_sv(std::string_view sv, uint64_t *out) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+    sv.remove_suffix(1);
+  }
+  if (sv.empty() || !out) return false;
+  uint64_t v = 0;
+  for (char c : sv) {
+    if (c < '0' || c > '9') return false;
+    uint64_t d = static_cast<uint64_t>(c - '0');
+    if (v > (std::numeric_limits<uint64_t>::max() - d) / 10) return false;
+    v = v * 10 + d;
+  }
+  *out = v;
+  return true;
+}
+
+std::string strip_etag_quotes(std::string_view raw) {
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
+    raw.remove_prefix(1);
+  }
+  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) {
+    raw.remove_suffix(1);
+  }
+  if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+    raw = raw.substr(1, raw.size() - 2);
+  }
+  return std::string(raw);
+}
+
+std::string quote_etag(std::string_view unquoted_or_quoted) {
+  std::string clean = strip_etag_quotes(unquoted_or_quoted);
+  if (clean.empty()) return {};
+  return "\"" + clean + "\"";
+}
+
+// Finds the inner text of the next <tag ...>...</tag> occurrence starting at
+// *cursor. Advances *cursor past </tag>. Zero heap allocations for standard
+// S3 XML tag names (<= 90 bytes).
+bool find_next_xml_element(std::string_view xml, std::string_view tag,
+                           size_t *cursor, std::string_view *inner_out) {
+  if (!cursor || !inner_out || tag.empty()) return false;
+  char close_stack[96];
+  std::string close_heap;
+  std::string_view close_tag;
+  if (tag.size() + 3 <= sizeof(close_stack)) {
+    close_stack[0] = '<';
+    close_stack[1] = '/';
+    std::memcpy(close_stack + 2, tag.data(), tag.size());
+    close_stack[2 + tag.size()] = '>';
+    close_tag = std::string_view(close_stack, tag.size() + 3);
+  } else {
+    close_heap = "</" + std::string(tag) + ">";
+    close_tag = close_heap;
+  }
+
+  size_t pos = *cursor;
+  while (pos < xml.size()) {
+    size_t lt = xml.find('<', pos);
+    if (lt == std::string_view::npos) return false;
+    size_t name_start = lt + 1;
+    if (name_start >= xml.size()) return false;
+    if (xml[name_start] == '/' || xml[name_start] == '?' ||
+        xml[name_start] == '!') {
+      pos = name_start + 1;
+      continue;
+    }
+    size_t gt = xml.find('>', name_start);
+    if (gt == std::string_view::npos) return false;
+
+    // Extract tag name (strip optional XML namespace prefix "ns:").
+    size_t name_end = name_start;
+    while (name_end < gt && xml[name_end] != ' ' && xml[name_end] != '\t' &&
+           xml[name_end] != '\r' && xml[name_end] != '\n' &&
+           xml[name_end] != '/') {
+      name_end++;
+    }
+    std::string_view full_name = xml.substr(name_start, name_end - name_start);
+    std::string_view local_name = full_name;
+    size_t colon = full_name.rfind(':');
+    if (colon != std::string_view::npos) {
+      local_name = full_name.substr(colon + 1);
+    }
+
+    if (local_name == tag) {
+      // Self-closing tag: <Tag/>
+      if (gt > name_start && xml[gt - 1] == '/') {
+        *inner_out = std::string_view{};
+        *cursor = gt + 1;
+        return true;
+      }
+      // Match closing tag (with matching optional namespace prefix).
+      size_t close_pos = std::string_view::npos;
+      size_t close_len = close_tag.size();
+      if (full_name == tag) {
+        close_pos = xml.find(close_tag, gt + 1);
+      } else {
+        char exact_stack[96];
+        std::string exact_heap;
+        std::string_view exact_close;
+        if (full_name.size() + 3 <= sizeof(exact_stack)) {
+          exact_stack[0] = '<';
+          exact_stack[1] = '/';
+          std::memcpy(exact_stack + 2, full_name.data(), full_name.size());
+          exact_stack[2 + full_name.size()] = '>';
+          exact_close = std::string_view(exact_stack, full_name.size() + 3);
+        } else {
+          exact_heap = "</" + std::string(full_name) + ">";
+          exact_close = exact_heap;
+        }
+        close_pos = xml.find(exact_close, gt + 1);
+        close_len = exact_close.size();
+        if (close_pos == std::string_view::npos) {
+          close_pos = xml.find(close_tag, gt + 1);
+          close_len = close_tag.size();
+        }
+      }
+      if (close_pos == std::string_view::npos) return false;
+      *inner_out = xml.substr(gt + 1, close_pos - (gt + 1));
+      *cursor = close_pos + close_len;
+      return true;
+    }
+    pos = gt + 1;
+  }
+  return false;
+}
+
+uint64_t jitter_us(uint64_t us) {
+  thread_local std::minstd_rand rng(std::random_device{}());
+  if (us < 10) return us;
+  uint64_t span = us / 5;
+  return us - span + rng() % (2 * span + 1);
+}
+
+bool is_retryable_s3_errno(int r) {
+  return r != -ENOMEM && r != -ENOBUFS && r != -EINVAL && r != -ECANCELED;
+}
+
+bool is_ambiguous_complete_error(int r) {
+  switch (r) {
+    case -EIO:
+    case -ETIMEDOUT:
+    case -ECONNRESET:
+    case -EPIPE:
+    case -EAGAIN:
+    case -ENOENT:
+    case -ECOMM:
+    case -EHOSTUNREACH:
+    case -ENETUNREACH:
+      return true;
+    default:
+      return false;
+  }
+}
+
+int hex_nibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+bool has_header_ci(const std::vector<HttpHeader> &hdrs, std::string_view name) {
+  for (const auto &h : hdrs) {
+    if (ascii_equals_ignore_case(h.name, name)) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+bool parse_s3_endpoint(std::string_view raw, S3ParsedEndpoint *out) {
+  if (!out) return false;
+  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front()))) {
+    raw.remove_prefix(1);
+  }
+  while (!raw.empty() &&
+         (std::isspace(static_cast<unsigned char>(raw.back())) ||
+          raw.back() == '/')) {
+    raw.remove_suffix(1);
+  }
+  S3ParsedEndpoint ep;
+  uint16_t default_port = 80;
+  size_t host_start = 0;
+  if (raw.size() > 7 && strncasecmp(raw.data(), "http://", 7) == 0) {
+    ep.scheme = "http";
+    default_port = 80;
+    host_start = 7;
+  } else if (raw.size() > 8 && strncasecmp(raw.data(), "https://", 8) == 0) {
+    ep.scheme = "https";
+    default_port = 443;
+    host_start = 8;
+  } else if (raw.size() > 7 && strncasecmp(raw.data(), "rdma://", 7) == 0) {
+    ep.scheme = "rdma";
+    default_port = 19600;
+    host_start = 7;
+  } else if (raw.size() > 7 && strncasecmp(raw.data(), "roce://", 7) == 0) {
+    ep.scheme = "roce";
+    default_port = 19600;
+    host_start = 7;
+  } else {
+    return false;
+  }
+  std::string_view rest = raw.substr(host_start);
+  size_t slash = rest.find_first_of("/?#");
+  std::string_view auth =
+      (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+  if (auth.empty() || auth.find('@') != std::string_view::npos) return false;
+
+  if (auth.front() == '[') {
+    size_t close = auth.find(']');
+    if (close == std::string_view::npos || close <= 1) return false;
+    ep.host = to_lower_ascii(auth.substr(1, close - 1));
+    std::string_view after = auth.substr(close + 1);
+    if (!after.empty()) {
+      if (after.front() != ':' || after.size() < 2) return false;
+      uint64_t p = 0;
+      if (!parse_u64_sv(after.substr(1), &p) || p == 0 || p > 65535) {
+        return false;
+      }
+      ep.port = static_cast<uint16_t>(p);
+    } else {
+      ep.port = default_port;
+    }
+    ep.host_hdr = "[" + ep.host + "]";
+    if (ep.port != default_port) {
+      ep.host_hdr += ":" + std::to_string(ep.port);
+    }
+  } else {
+    size_t colon = auth.rfind(':');
+    if (colon != std::string_view::npos) {
+      ep.host = to_lower_ascii(auth.substr(0, colon));
+      uint64_t p = 0;
+      if (!parse_u64_sv(auth.substr(colon + 1), &p) || p == 0 || p > 65535) {
+        return false;
+      }
+      ep.port = static_cast<uint16_t>(p);
+    } else {
+      ep.host = to_lower_ascii(auth);
+      ep.port = default_port;
+    }
+    if (ep.host.empty()) return false;
+    ep.host_hdr = ep.host;
+    if (ep.port != default_port) {
+      ep.host_hdr += ":" + std::to_string(ep.port);
+    }
+  }
+  ep.base_url = ep.scheme + "://" + ep.host_hdr;
+  *out = std::move(ep);
+  return true;
+}
+
+std::vector<S3ParsedEndpoint> parse_s3_endpoints(std::string_view csv) {
+  std::vector<S3ParsedEndpoint> out;
+  size_t pos = 0;
+  while (pos < csv.size()) {
+    while (pos < csv.size() &&
+           (csv[pos] == ',' || csv[pos] == ';' ||
+            std::isspace(static_cast<unsigned char>(csv[pos])))) {
+      pos++;
+    }
+    size_t start = pos;
+    while (pos < csv.size() && csv[pos] != ',' && csv[pos] != ';' &&
+           !std::isspace(static_cast<unsigned char>(csv[pos]))) {
+      pos++;
+    }
+    if (pos > start) {
+      S3ParsedEndpoint ep;
+      if (parse_s3_endpoint(csv.substr(start, pos - start), &ep)) {
+        out.push_back(std::move(ep));
+      }
+    }
+  }
+  return out;
+}
+
+std::string s3_sha256_hex(std::string_view data) {
+  if (data.empty()) return std::string(kEmptySha256Hex);
+  uint8_t digest[EVP_MAX_MD_SIZE];
+  unsigned int dlen = 0;
+  if (EVP_Digest(data.data(), data.size(), digest, &dlen, EVP_sha256(),
+                 nullptr) != 1 ||
+      dlen != 32) {
+    return {};
+  }
+  return bytes_to_hex_lower(digest, dlen);
+}
+
+std::string s3_md5_base64(std::string_view data) {
+  uint8_t digest[EVP_MAX_MD_SIZE];
+  unsigned int dlen = 0;
+  if (EVP_Digest(data.data(), data.size(), digest, &dlen, EVP_md5(),
+                 nullptr) != 1 ||
+      dlen != 16) {
+    return {};
+  }
+  return base64_encode(digest, dlen);
+}
+
+std::string s3_compute_multipart_etag(
+    const std::vector<std::string> &part_etags) {
+  if (part_etags.empty()) return {};
+  std::string raw_concat;
+  raw_concat.reserve(part_etags.size() * 16);
+  for (const auto &et : part_etags) {
+    std::string clean = strip_etag_quotes(et);
+    if (clean.size() != 32) return {};
+    for (size_t i = 0; i < 32; i += 2) {
+      int hi = hex_nibble(clean[i]);
+      int lo = hex_nibble(clean[i + 1]);
+      if (hi < 0 || lo < 0) return {};
+      raw_concat.push_back(static_cast<char>((hi << 4) | lo));
+    }
+  }
+  uint8_t digest[EVP_MAX_MD_SIZE];
+  unsigned int dlen = 0;
+  if (EVP_Digest(raw_concat.data(), raw_concat.size(), digest, &dlen, EVP_md5(),
+                 nullptr) != 1 ||
+      dlen != 16) {
+    return {};
+  }
+  return bytes_to_hex_lower(digest, dlen) + "-" +
+         std::to_string(part_etags.size());
+}
+
+bool s3_derive_signing_key(std::string_view secret_key,
+                           std::string_view date_stamp,
+                           std::string_view region, std::string_view service,
+                           uint8_t key_out[32]) {
+  std::string k_secret = "AWS4" + std::string(secret_key);
+  uint8_t k_date[32];
+  uint8_t k_region[32];
+  uint8_t k_service[32];
+  if (!hmac_sha256_raw(k_secret.data(), k_secret.size(), date_stamp, k_date) ||
+      !hmac_sha256_raw(k_date, 32, region, k_region) ||
+      !hmac_sha256_raw(k_region, 32, service, k_service) ||
+      !hmac_sha256_raw(k_service, 32, "aws4_request", key_out)) {
+    return false;
+  }
+  return true;
+}
+
+bool s3_sign_v4(const S3SigV4Input &in, S3SigV4Output *out,
+                const uint8_t *cached_signing_key) {
+  if (!out || in.method.empty() || in.host_hdr.empty() ||
+      in.canonical_uri.empty() || in.access_key.empty() ||
+      in.secret_key.empty()) {
+    return false;
+  }
+  const std::string amz_date =
+      in.amz_date.empty() ? format_amz_date_utc(time(nullptr)) : in.amz_date;
+  if (amz_date.size() < 8) return false;
+  const std::string date_stamp = amz_date.substr(0, 8);
+  const std::string payload_hash =
+      in.payload_sha256.empty() ? std::string(kEmptySha256Hex)
+                                : in.payload_sha256;
+  const std::string region = in.region.empty() ? "us-east-1" : in.region;
+  const std::string service = in.service.empty() ? "s3" : in.service;
+
+  // 1. Canonical query string: RFC 3986 encode each key and value, then sort
+  // lexicographically by (encoded_key, encoded_value).
+  std::vector<std::pair<std::string, std::string>> enc_params;
+  enc_params.reserve(in.query_params.size());
+  for (const auto &kv : in.query_params) {
+    enc_params.emplace_back(url_encode(kv.first, false),
+                            url_encode(kv.second, false));
+  }
+  std::sort(enc_params.begin(), enc_params.end());
+  std::string canonical_query;
+  for (size_t i = 0; i < enc_params.size(); i++) {
+    if (i > 0) canonical_query.push_back('&');
+    canonical_query += enc_params[i].first;
+    canonical_query.push_back('=');
+    canonical_query += enc_params[i].second;
+  }
+
+  // 2. Canonical headers & signed headers list (always sign host,
+  // x-amz-content-sha256, x-amz-date, optional x-amz-security-token, plus any
+  // content-md5 / x-amz-* headers in extra_headers).
+  std::map<std::string, std::string> canon_hdrs;
+  canon_hdrs["host"] = trim_and_collapse_ws(in.host_hdr);
+  canon_hdrs["x-amz-content-sha256"] = trim_and_collapse_ws(payload_hash);
+  canon_hdrs["x-amz-date"] = trim_and_collapse_ws(amz_date);
+  if (!in.session_token.empty()) {
+    canon_hdrs["x-amz-security-token"] = trim_and_collapse_ws(in.session_token);
+  }
+  for (const auto &h : in.extra_headers) {
+    std::string lname = to_lower_ascii(h.name);
+    if (lname == "host" || lname == "authorization" || lname == "x-amz-date" ||
+        lname == "x-amz-content-sha256" || lname == "x-amz-security-token") {
+      continue;
+    }
+    if (lname == "content-md5" || lname.compare(0, 6, "x-amz-") == 0) {
+      auto it = canon_hdrs.find(lname);
+      std::string v = trim_and_collapse_ws(h.value);
+      if (it == canon_hdrs.end()) {
+        canon_hdrs.emplace(std::move(lname), std::move(v));
+      } else {
+        it->second += ",";
+        it->second += v;
+      }
+    }
+  }
+
+  std::string canonical_headers_str;
+  std::string signed_headers_str;
+  for (const auto &kv : canon_hdrs) {
+    canonical_headers_str += kv.first;
+    canonical_headers_str.push_back(':');
+    canonical_headers_str += kv.second;
+    canonical_headers_str.push_back('\n');
+    if (!signed_headers_str.empty()) signed_headers_str.push_back(';');
+    signed_headers_str += kv.first;
+  }
+
+  // 3. Canonical request & string to sign.
+  std::string canonical_request;
+  canonical_request.reserve(in.method.size() + in.canonical_uri.size() +
+                            canonical_query.size() +
+                            canonical_headers_str.size() +
+                            signed_headers_str.size() + payload_hash.size() +
+                            16);
+  canonical_request += in.method;
+  canonical_request.push_back('\n');
+  canonical_request += in.canonical_uri;
+  canonical_request.push_back('\n');
+  canonical_request += canonical_query;
+  canonical_request.push_back('\n');
+  canonical_request += canonical_headers_str;
+  canonical_request.push_back('\n');
+  canonical_request += signed_headers_str;
+  canonical_request.push_back('\n');
+  canonical_request += payload_hash;
+
+  const std::string cred_scope =
+      date_stamp + "/" + region + "/" + service + "/aws4_request";
+  const std::string canonical_req_hash = s3_sha256_hex(canonical_request);
+  if (canonical_req_hash.empty()) return false;
+
+  std::string string_to_sign = "AWS4-HMAC-SHA256\n" + amz_date + "\n" +
+                               cred_scope + "\n" + canonical_req_hash;
+
+  uint8_t derived_key[32];
+  const uint8_t *signing_key = cached_signing_key;
+  if (!signing_key) {
+    if (!s3_derive_signing_key(in.secret_key, date_stamp, region, service,
+                               derived_key)) {
+      return false;
+    }
+    signing_key = derived_key;
+  }
+
+  uint8_t sig_raw[32];
+  if (!hmac_sha256_raw(signing_key, 32, string_to_sign, sig_raw)) {
+    return false;
+  }
+  const std::string sig_hex = bytes_to_hex_lower(sig_raw, 32);
+
+  out->canonical_query = std::move(canonical_query);
+  out->amz_date = amz_date;
+  out->payload_sha256 = payload_hash;
+  out->signed_headers = signed_headers_str;
+  out->canonical_request = std::move(canonical_request);
+  out->string_to_sign = std::move(string_to_sign);
+  out->signature = sig_hex;
+  out->authorization = "AWS4-HMAC-SHA256 Credential=" + in.access_key + "/" +
+                       cred_scope + ", SignedHeaders=" + signed_headers_str +
+                       ", Signature=" + sig_hex;
+  return true;
+}
+
+std::string s3_xml_escape(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (char c : s) {
+    switch (c) {
+      case '&':
+        out += "&amp;";
+        break;
+      case '<':
+        out += "&lt;";
+        break;
+      case '>':
+        out += "&gt;";
+        break;
+      case '"':
+        out += "&quot;";
+        break;
+      case '\'':
+        out += "&apos;";
+        break;
+      default:
+        out.push_back(c);
+        break;
+    }
+  }
+  return out;
+}
+
+std::string s3_xml_unescape(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    if (s[i] == '&') {
+      size_t semi = s.find(';', i + 1);
+      if (semi != std::string_view::npos && semi - i <= 10) {
+        std::string_view ent = s.substr(i + 1, semi - i - 1);
+        if (ent == "amp") {
+          out.push_back('&');
+          i = semi + 1;
+          continue;
+        }
+        if (ent == "lt") {
+          out.push_back('<');
+          i = semi + 1;
+          continue;
+        }
+        if (ent == "gt") {
+          out.push_back('>');
+          i = semi + 1;
+          continue;
+        }
+        if (ent == "quot") {
+          out.push_back('"');
+          i = semi + 1;
+          continue;
+        }
+        if (ent == "apos") {
+          out.push_back('\'');
+          i = semi + 1;
+          continue;
+        }
+        if (ent.size() >= 2 && ent[0] == '#') {
+          unsigned long cp = 0;
+          bool ok = true;
+          if (ent.size() >= 3 && (ent[1] == 'x' || ent[1] == 'X')) {
+            for (size_t k = 2; k < ent.size(); k++) {
+              char c = ent[k];
+              if (c >= '0' && c <= '9') {
+                cp = (cp << 4) | static_cast<unsigned long>(c - '0');
+              } else if (c >= 'a' && c <= 'f') {
+                cp = (cp << 4) | static_cast<unsigned long>(c - 'a' + 10);
+              } else if (c >= 'A' && c <= 'F') {
+                cp = (cp << 4) | static_cast<unsigned long>(c - 'A' + 10);
+              } else {
+                ok = false;
+                break;
+              }
+            }
+          } else {
+            for (size_t k = 1; k < ent.size(); k++) {
+              char c = ent[k];
+              if (c >= '0' && c <= '9') {
+                cp = cp * 10 + static_cast<unsigned long>(c - '0');
+              } else {
+                ok = false;
+                break;
+              }
+            }
+          }
+          if (ok && cp > 0 && cp <= 0x10FFFF) {
+            if (cp < 0x80) {
+              out.push_back(static_cast<char>(cp));
+            } else if (cp < 0x800) {
+              out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else if (cp < 0x10000) {
+              out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+              out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else {
+              out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+              out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+              out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+            i = semi + 1;
+            continue;
+          }
+        }
+      }
+    }
+    out.push_back(s[i++]);
+  }
+  return out;
+}
+
+std::string s3_url_decode(std::string_view s, bool plus_as_space) {
+  auto hex_val = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    if (s[i] == '%' && i + 2 < s.size()) {
+      int hi = hex_val(s[i + 1]);
+      int lo = hex_val(s[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 3;
+        continue;
+      }
+    }
+    if (plus_as_space && s[i] == '+') {
+      out.push_back(' ');
+      i++;
+      continue;
+    }
+    out.push_back(s[i++]);
+  }
+  return out;
+}
+
+bool s3_parse_http_date(std::string_view s, struct timespec *out) {
+  if (!out) return false;
+  // IMF-fixdate (RFC 7231): "Fri, 18 Dec 2026 08:12:34 GMT"
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
+    s.remove_prefix(1);
+  }
+  size_t comma = s.find(',');
+  if (comma != std::string_view::npos) {
+    s.remove_prefix(comma + 1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
+      s.remove_prefix(1);
+    }
+  }
+  int day = 0, year = 0, hour = 0, min = 0, sec = 0;
+  char mon_buf[8] = {};
+  std::string copy(s);
+  if (std::sscanf(copy.c_str(), "%d %3s %d %d:%d:%d", &day, mon_buf, &year,
+                  &hour, &min, &sec) != 6) {
+    return parse_rfc3339(s, out);
+  }
+  static constexpr const char *kMonths[12] = {
+      "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  unsigned mon = 0;
+  for (unsigned i = 0; i < 12; i++) {
+    if (strncasecmp(mon_buf, kMonths[i], 3) == 0) {
+      mon = i + 1;
+      break;
+    }
+  }
+  if (mon == 0 || day < 1 || day > 31 || hour < 0 || hour > 23 || min < 0 ||
+      min > 59 || sec < 0 || sec > 60) {
+    return false;
+  }
+  int64_t days = civil_days_since_epoch(year, mon, static_cast<unsigned>(day));
+  int64_t secs = days * 86400LL + hour * 3600LL + min * 60LL + sec;
+  out->tv_sec = static_cast<time_t>(secs);
+  out->tv_nsec = 0;
+  return true;
+}
+
+std::string s3_extract_xml_tag(std::string_view xml, std::string_view tag) {
+  size_t cur = 0;
+  std::string_view inner;
+  if (!find_next_xml_element(xml, tag, &cur, &inner)) return {};
+  return s3_xml_unescape(inner);
+}
+
+std::string s3_extract_error_code(std::string_view xml) {
+  size_t cur = 0;
+  std::string_view err_block;
+  if (!find_next_xml_element(xml, "Error", &cur, &err_block)) return {};
+  return s3_extract_xml_tag(err_block, "Code");
+}
+
+bool s3_parse_list_v2_xml(std::string_view xml, S3ListV2Result *out) {
+  if (!out) return false;
+  *out = S3ListV2Result{};
+
+  size_t root_cur = 0;
+  std::string_view body;
+  if (!find_next_xml_element(xml, "ListBucketResult", &root_cur, &body)) {
+    return false;
+  }
+
+  const bool url_encoded =
+      ascii_equals_ignore_case(s3_extract_xml_tag(body, "EncodingType"), "url");
+  auto decode_key = [&](std::string_view raw) -> std::string {
+    std::string unesc = s3_xml_unescape(raw);
+    return url_encoded ? s3_url_decode(unesc, /*plus_as_space=*/true) : unesc;
+  };
+
+  out->is_truncated =
+      ascii_equals_ignore_case(s3_extract_xml_tag(body, "IsTruncated"), "true");
+  out->next_continuation_token =
+      s3_extract_xml_tag(body, "NextContinuationToken");
+  uint64_t kc = 0;
+  if (parse_u64_sv(s3_extract_xml_tag(body, "KeyCount"), &kc)) {
+    out->key_count = kc;
+  }
+
+  // Parse <Contents> entries.
+  size_t c_cur = 0;
+  std::string_view c_block;
+  while (find_next_xml_element(body, "Contents", &c_cur, &c_block)) {
+    size_t k_cur = 0;
+    std::string_view raw_key;
+    if (!find_next_xml_element(c_block, "Key", &k_cur, &raw_key)) continue;
+    S3ListObjectEntry entry;
+    entry.key = decode_key(raw_key);
+    uint64_t sz = 0;
+    if (parse_u64_sv(s3_extract_xml_tag(c_block, "Size"), &sz)) {
+      entry.size = sz;
+    }
+    std::string lm = s3_extract_xml_tag(c_block, "LastModified");
+    if (!lm.empty()) {
+      (void)parse_rfc3339(lm, &entry.mtime);
+    }
+    entry.etag = strip_etag_quotes(s3_extract_xml_tag(c_block, "ETag"));
+    out->objects.push_back(std::move(entry));
+  }
+
+  // Parse <CommonPrefixes> entries.
+  size_t p_cur = 0;
+  std::string_view p_block;
+  while (find_next_xml_element(body, "CommonPrefixes", &p_cur, &p_block)) {
+    size_t sub_cur = 0;
+    std::string_view raw_pfx;
+    while (find_next_xml_element(p_block, "Prefix", &sub_cur, &raw_pfx)) {
+      out->common_prefixes.push_back(decode_key(raw_pfx));
+    }
+  }
+
+  if (out->key_count == 0) {
+    out->key_count = out->objects.size() + out->common_prefixes.size();
+  }
+  return true;
+}
+
+void s3_parse_delete_errors_xml(std::string_view xml,
+                                std::vector<S3DeleteError> *out) {
+  if (!out) return;
+  out->clear();
+  size_t cur = 0;
+  std::string_view block;
+  while (find_next_xml_element(xml, "Error", &cur, &block)) {
+    S3DeleteError e;
+    e.key = s3_extract_xml_tag(block, "Key");
+    e.code = s3_extract_xml_tag(block, "Code");
+    e.message = s3_extract_xml_tag(block, "Message");
+    out->push_back(std::move(e));
+  }
+}
+
+namespace {
+
+class S3Api final : public CloudApiBase {
+ public:
+  S3Api(const CloudDriveConfig &cfg, std::shared_ptr<OAuthTokenManager> tokens,
+        std::unique_ptr<IHttpTransport> transport,
+        std::shared_ptr<CloudProviderShared> provider_shared)
+      : CloudApiBase(cfg, std::move(tokens), std::move(transport)),
+        provider_shared_(std::move(provider_shared)),
+        endpoints_(parse_s3_endpoints(cfg.s3_endpoint)),
+        prefix_slash_(cfg.s3_prefix.empty() ? "" : (cfg.s3_prefix + "/")) {
+    auto init_store = [&]() -> std::shared_ptr<HazardCredentialStore> {
+      auto st = std::make_shared<HazardCredentialStore>(S3CredentialsSnapshot{
+          cfg.s3_access_key, cfg.s3_secret_key, cfg.s3_session_token, 1});
+      if (!cfg.s3_credentials_file.empty()) {
+        std::string err;
+        if (!st->reload_from_json_file(cfg.s3_credentials_file, &err)) {
+          LOG_WARN("s3 initial credentials file reload failed (`): `",
+                   cfg.s3_credentials_file, err);
+        }
+      }
+      return st;
+    };
+    if (provider_shared_) {
+      std::lock_guard<std::mutex> lk(provider_shared_->s3_creds_init_mu);
+      if (!provider_shared_->s3_creds) {
+        provider_shared_->s3_creds = init_store();
+      }
+      creds_ = provider_shared_->s3_creds;
+    } else {
+      creds_ = init_store();
+    }
+  }
+
+  Provider provider() const override {
+    return Provider::kS3;
+  }
+
+  void set_min_part_size_for_test(uint64_t bytes) {
+    if (bytes > 0) {
+      min_part_size_ = bytes;
+      test_part_size_override_ = bytes;
+    }
+  }
+
+  void set_multipart_copy_threshold_for_test(uint64_t bytes) {
+    multipart_copy_threshold_ = bytes > 0 ? bytes : kS3MaxSinglePutBytes;
+  }
+
+  int get_root(DriveItem *out) override {
+    if (!out) return -EINVAL;
+    // Validate bucket reachability with HEAD /<bucket>.
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kHead, /*object_key=*/"", /*bucket_only=*/true,
+                    {}, {}, {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, nullptr, &resp);
+    if (r < 0) return r;
+    if (resp.status == 404 && cfg_.s3_auto_create_bucket) {
+      HttpResponse cr;
+      int cr_rc = send_s3(HttpMethod::kPut, "", /*bucket_only=*/true, {}, {},
+                          {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                          /*allow_unsigned=*/false, nullptr, &cr);
+      if (cr_rc < 0) return cr_rc;
+      if (!cr.ok() && cr.status != 409) {
+        return map_s3_error("PUT", "", cr);
+      }
+      resp.status = 200;
+    } else if (resp.status == 405) {
+      // Some S3 gateways disallow HEAD on bucket; fall back to ListObjectsV2.
+      int lr = send_s3(HttpMethod::kGet, "", /*bucket_only=*/true,
+                       {{"list-type", "2"}, {"max-keys", "1"}}, {}, {}, nullptr,
+                       0, 0, nullptr, /*allow_retry=*/true,
+                       /*allow_unsigned=*/false, nullptr, &resp);
+      if (lr < 0) return lr;
+    }
+    if (!resp.ok()) {
+      return map_s3_error("HEAD", "", resp);
+    }
+
+    DriveItem root;
+    root.id = "/";
+    root.name = "";
+    root.parent_id = "";
+    root.is_dir = true;
+    root.size = 0;
+    time_t now = time(nullptr);
+    root.mtime = timespec{now, 0};
+    root.btime = root.mtime;
+    *out = std::move(root);
+    return 0;
+  }
+
+  int get_item(const std::string &id, DriveItem *out) override {
+    if (!out) return -EINVAL;
+    SdkStageGuard stage(SdkRequestStage::kRemoteHead);
+    std::string norm_id = normalize_item_id(id);
+    if (norm_id == "/") return get_root(out);
+
+    std::string_view parent_sv, name_sv;
+    split_path(norm_id, &parent_sv, &name_sv);
+    std::string parent_id(parent_sv);
+    std::string name(name_sv);
+    const std::string key = item_id_to_key(norm_id);
+
+    // 1. Check exact file object via HEAD.
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kHead, key, /*bucket_only=*/false, {}, {}, {},
+                    nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, nullptr, &resp);
+    if (r < 0) return r;
+    if (resp.ok()) {
+      *out = item_from_head(norm_id, parent_id, name, resp);
+      return 0;
+    }
+    if (resp.status != 404) {
+      return map_s3_error("HEAD", key, resp);
+    }
+
+    // 2. Fall back to checking whether key + "/" is a folder marker or
+    // implicit prefix with >= 1 child object.
+    return probe_folder(norm_id, parent_id, name, key + "/", out);
+  }
+
+  int revalidate_item(const DriveItem &cached, DriveItem *out) override {
+    if (!out) return -EINVAL;
+    if (cached.is_dir || cached.id == "/" || cached.etag.empty()) {
+      return get_item(cached.id, out);
+    }
+    const std::string norm_id = normalize_item_id(cached.id);
+    const std::string key = item_id_to_key(norm_id);
+    std::vector<HttpHeader> hdrs;
+    hdrs.push_back({"If-None-Match", quote_etag(cached.etag)});
+
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kHead, key, /*bucket_only=*/false, {}, hdrs, {},
+                    nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, nullptr, &resp);
+    if (r < 0) return r;
+    if (resp.status == 304) {
+      *out = cached;
+      return 0;
+    }
+    if (resp.ok()) {
+      std::string_view parent_sv, name_sv;
+      split_path(norm_id, &parent_sv, &name_sv);
+      *out = item_from_head(norm_id, std::string(parent_sv),
+                            std::string(name_sv), resp);
+      return 0;
+    }
+    if (resp.status == 404) return -ENOENT;
+    return map_s3_error("HEAD", key, resp);
+  }
+
+  int resolve_path_direct(const DriveItem &base, std::string_view rel_path,
+                          DriveItem *out) override {
+    if (!out || !base.is_dir) return -ENOTSUP;
+    std::string target_id = join_item_id(base.id, rel_path);
+    return get_item(target_id, out);
+  }
+
+  int find_children(const std::string &parent_id, std::string_view name,
+                    std::vector<DriveItem> *out) override {
+    if (!out) return -EINVAL;
+    out->clear();
+    if (name.empty()) return 0;
+
+    std::string norm_parent = normalize_item_id(parent_id);
+    std::string child_id = join_item_id(norm_parent, name);
+    DriveItem item;
+    int r = get_item(child_id, &item);
+    if (r == -ENOENT) return 0;
+    if (r < 0) return r;
+    out->push_back(std::move(item));
+    return 0;
+  }
+
+  int list_children(const std::string &parent_id, std::vector<DriveItem> *out,
+                    std::string *page_token, int page_size = 0) override {
+    if (!out) return -EINVAL;
+    SdkStageGuard stage(SdkRequestStage::kRemoteList);
+    std::string norm_parent = normalize_item_id(parent_id);
+    std::string dir_prefix = dir_id_to_prefix(norm_parent);
+
+    uint64_t max_keys = (page_size > 0) ? static_cast<uint64_t>(page_size)
+                                        : cfg_.list_chunk;
+    max_keys = std::clamp<uint64_t>(max_keys, 1, 1000);
+
+    std::vector<std::pair<std::string, std::string>> query = {
+        {"list-type", "2"},
+        {"delimiter", "/"},
+        {"encoding-type", "url"},
+        {"max-keys", std::to_string(max_keys)},
+    };
+    if (!dir_prefix.empty()) {
+      query.emplace_back("prefix", dir_prefix);
+    }
+    if (page_token && !page_token->empty()) {
+      query.emplace_back("continuation-token", *page_token);
+    }
+
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kGet, "", /*bucket_only=*/true, query, {}, {},
+                    nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, nullptr, &resp);
+    if (r < 0) return r;
+    if (!resp.ok()) {
+      return map_s3_error("GET", dir_prefix, resp);
+    }
+
+    S3ListV2Result parsed;
+    if (!s3_parse_list_v2_xml(resp.body, &parsed)) {
+      LOG_ERROR("s3: failed to parse ListObjectsV2 XML for prefix '`'",
+                dir_prefix);
+      return -EIO;
+    }
+
+    std::unordered_set<std::string> seen_dirs;
+    time_t now = time(nullptr);
+
+    for (const auto &cp : parsed.common_prefixes) {
+      if (cp.size() <= dir_prefix.size() ||
+          cp.compare(0, dir_prefix.size(), dir_prefix) != 0) {
+        continue;
+      }
+      std::string rel = cp.substr(dir_prefix.size());
+      while (!rel.empty() && rel.back() == '/') rel.pop_back();
+      if (rel.empty() || rel.find('/') != std::string::npos) continue;
+      if (!seen_dirs.insert(rel).second) continue;
+
+      DriveItem d;
+      d.id = join_item_id(norm_parent, rel);
+      d.name = rel;
+      d.parent_id = norm_parent;
+      d.is_dir = true;
+      d.size = 0;
+      d.mtime = timespec{now, 0};
+      d.btime = d.mtime;
+      out->push_back(std::move(d));
+    }
+
+    for (const auto &obj : parsed.objects) {
+      if (obj.key == dir_prefix) continue;  // Skip self directory marker.
+      if (obj.key.size() <= dir_prefix.size() ||
+          obj.key.compare(0, dir_prefix.size(), dir_prefix) != 0) {
+        continue;
+      }
+      std::string rel = obj.key.substr(dir_prefix.size());
+      if (rel.empty()) continue;
+      if (rel.back() == '/') {
+        rel.pop_back();
+        if (rel.empty() || rel.find('/') != std::string::npos) continue;
+        if (!seen_dirs.insert(rel).second) continue;
+        DriveItem d;
+        d.id = join_item_id(norm_parent, rel);
+        d.name = rel;
+        d.parent_id = norm_parent;
+        d.is_dir = true;
+        d.size = 0;
+        d.mtime = obj.mtime.tv_sec > 0 ? obj.mtime : timespec{now, 0};
+        d.btime = d.mtime;
+        out->push_back(std::move(d));
+        continue;
+      }
+      if (rel.find('/') != std::string::npos) continue;
+
+      DriveItem f;
+      f.id = join_item_id(norm_parent, rel);
+      f.name = rel;
+      f.parent_id = norm_parent;
+      f.is_dir = false;
+      f.size = obj.size;
+      f.mtime = obj.mtime;
+      f.btime = obj.mtime;
+      f.version = obj.etag;
+      f.etag = quote_etag(obj.etag);
+      if (is_hex_md5(obj.etag)) {
+        f.content_hash = to_lower_ascii(obj.etag);
+      }
+      out->push_back(std::move(f));
+    }
+
+    if (page_token) {
+      if (parsed.is_truncated && !parsed.next_continuation_token.empty()) {
+        *page_token = parsed.next_continuation_token;
+      } else {
+        page_token->clear();
+      }
+    }
+    return 0;
+  }
+
+  ssize_t download(const DriveItem &item, uint64_t offset, uint64_t size,
+                   ResponseSink *sink) override {
+    if (!sink) return -EINVAL;
+    if (size == 0 || item.size == 0 || offset >= item.size) return 0;
+
+    const uint64_t want = std::min<uint64_t>(size, item.size - offset);
+    const std::string key = item_id_to_key(normalize_item_id(item.id));
+    std::vector<HttpHeader> hdrs;
+    hdrs.push_back(
+        {"Range", "bytes=" + std::to_string(offset) + "-" +
+                      std::to_string(offset + want - 1)});
+    const bool use_if_match =
+        cfg_.s3_conditional_read && !item.version.empty() &&
+        item.version.compare(0, 6, "local:") != 0;
+    if (use_if_match) {
+      hdrs.push_back({"If-Match", quote_etag(item.version)});
+    }
+
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kGet, key, /*bucket_only=*/false, {}, hdrs, {},
+                    nullptr, 0, 0, sink, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, nullptr, &resp);
+    if (r < 0) return r;
+    if (resp.status == 412) {
+      if (provider_shared_) {
+        provider_shared_->s3_conditional_read_stale.fetch_add(
+            1, std::memory_order_relaxed);
+      }
+      return -ESTALE;
+    }
+    if (resp.status == 416) {
+      if (use_if_match) {
+        if (provider_shared_) {
+          provider_shared_->s3_conditional_read_stale.fetch_add(
+              1, std::memory_order_relaxed);
+        }
+        return -ESTALE;
+      }
+      return 0;
+    }
+    if (!resp.ok()) {
+      return map_s3_error("GET", key, resp);
+    }
+
+    uint64_t drift_total = 0;
+    std::string reason;
+    int vr = validate_range_response(resp, offset, want, item.size,
+                                     &drift_total, &reason);
+    if (vr < 0) {
+      LOG_ERROR("s3 range validation failed for `: `", key, reason);
+      return vr;
+    }
+    return static_cast<ssize_t>(resp.sink_bytes);
+  }
+
+  int create_folder(const std::string &parent_id, std::string_view name,
+                    DriveItem *out) override {
+    if (name.empty()) return -EINVAL;
+    std::string norm_parent = normalize_item_id(parent_id);
+    std::string child_id = join_item_id(norm_parent, name);
+    std::string marker_key = item_id_to_key(child_id) + "/";
+
+    const time_t now = time(nullptr);
+    std::vector<HttpHeader> hdrs = {
+        {"Content-Type", "application/x-directory"},
+        {"x-amz-meta-mtime", std::to_string(now)},
+        {"x-amz-meta-btime", std::to_string(now)},
+    };
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kPut, marker_key, /*bucket_only=*/false, {},
+                    hdrs, {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, nullptr, &resp);
+    if (r < 0) return r;
+    if (!resp.ok()) {
+      return map_s3_error("PUT", marker_key, resp);
+    }
+    if (out) {
+      DriveItem d;
+      d.id = child_id;
+      d.name = std::string(name);
+      d.parent_id = norm_parent;
+      d.is_dir = true;
+      d.size = 0;
+      d.mtime = timespec{now, 0};
+      d.btime = d.mtime;
+      *out = std::move(d);
+    }
+    return 0;
+  }
+
+  int upload_new(const std::string &parent_id, std::string_view name,
+                 UploadSource *src, DriveItem *out,
+                 UploadSessionState *state = nullptr) override {
+    if (name.empty()) return -EINVAL;
+    std::string norm_parent = normalize_item_id(parent_id);
+    std::string child_id = join_item_id(norm_parent, name);
+    return upload_object(child_id, norm_parent, name, src, out, state, {});
+  }
+
+  int upload_replace(const DriveItem &item, UploadSource *src, DriveItem *out,
+                     UploadSessionState *state = nullptr,
+                     const std::string * /*expected_version*/ = nullptr)
+      override {
+    std::string norm_id = normalize_item_id(item.id);
+    if (norm_id == "/") return -EISDIR;
+    std::string_view parent_sv, name_sv;
+    split_path(norm_id, &parent_sv, &name_sv);
+    std::vector<HttpHeader> preserved;
+    if (cfg_.s3_preserve_http_meta_on_replace) {
+      preserved = fetch_preserved_http_headers(
+          item_id_to_key(norm_id), state ? state->cancel_token : nullptr);
+    }
+    return upload_object(norm_id, std::string(parent_sv), name_sv, src, out,
+                         state, preserved);
+  }
+
+  int copy(const DriveItem &src, const std::string &dst_parent_id,
+           std::string_view dst_name, DriveItem *out) override {
+    if (src.is_dir) return -EISDIR;
+    if (dst_name.empty()) return -EINVAL;
+    std::string norm_dst_parent = normalize_item_id(dst_parent_id);
+    std::string dst_id = join_item_id(norm_dst_parent, dst_name);
+    std::string src_key = item_id_to_key(normalize_item_id(src.id));
+    std::string dst_key = item_id_to_key(dst_id);
+
+    std::string copied_etag;
+    struct timespec copied_mtime = src.mtime;
+    int r = (src.size > multipart_copy_threshold_)
+                ? copy_key_multipart(src_key, dst_key, src.size, dst_name,
+                                     &copied_etag, &copied_mtime)
+                : copy_single_key(src_key, dst_key, /*replace_metadata=*/false,
+                                  {}, &copied_etag, &copied_mtime);
+    if (r < 0) return r;
+
+    if (out) {
+      DriveItem dst = src;
+      dst.id = dst_id;
+      dst.parent_id = norm_dst_parent;
+      dst.name = std::string(dst_name);
+      dst.is_dir = false;
+      if (!copied_etag.empty()) {
+        dst.version = copied_etag;
+        dst.etag = quote_etag(copied_etag);
+        if (is_hex_md5(copied_etag)) {
+          dst.content_hash = to_lower_ascii(copied_etag);
+        }
+      }
+      if (copied_mtime.tv_sec > 0) dst.mtime = copied_mtime;
+      *out = std::move(dst);
+    }
+    return 0;
+  }
+
+  int create_hardlink(const DriveItem &src, const std::string &dst_parent_id,
+                      std::string_view dst_name, const std::string &group_id,
+                      const std::vector<std::string> &refs,
+                      DriveItem *out) override {
+    if (src.is_dir) return -EISDIR;
+    if (dst_name.empty()) return -EINVAL;
+    std::string norm_dst_parent = normalize_item_id(dst_parent_id);
+    std::string dst_id = join_item_id(norm_dst_parent, dst_name);
+    std::string src_key = item_id_to_key(normalize_item_id(src.id));
+    std::string dst_key = item_id_to_key(dst_id);
+
+    std::vector<HttpHeader> meta = fetch_preserved_http_headers(src_key, nullptr);
+    meta.erase(
+        std::remove_if(meta.begin(), meta.end(),
+                       [](const HttpHeader &h) {
+                         return ascii_equals_ignore_case(h.name, HardlinkRegistry::kHdrGroup) ||
+                                ascii_equals_ignore_case(h.name, HardlinkRegistry::kHdrRole) ||
+                                ascii_equals_ignore_case(h.name, HardlinkRegistry::kHdrAnchor) ||
+                                ascii_equals_ignore_case(h.name, HardlinkRegistry::kHdrRefs);
+                       }),
+        meta.end());
+    if (!has_header_ci(meta, "Content-Type")) {
+      meta.push_back({"Content-Type", infer_mime_type(dst_name)});
+    }
+    const bool is_self_retag = (src_key == dst_key);
+    if (!group_id.empty() && !refs.empty()) {
+      meta.push_back({HardlinkRegistry::kHdrGroup, group_id});
+      meta.push_back(
+          {HardlinkRegistry::kHdrRole, is_self_retag ? "anchor" : "alias"});
+      meta.push_back({HardlinkRegistry::kHdrAnchor, src_key});
+      meta.push_back(
+          {HardlinkRegistry::kHdrRefs, HardlinkRegistry::encode_refs(refs)});
+    }
+
+    std::string copied_etag;
+    struct timespec copied_mtime = src.mtime;
+    int r = copy_single_key(src_key, dst_key, /*replace_metadata=*/true, meta,
+                            &copied_etag, &copied_mtime);
+    if (r < 0) return r;
+    if (out) {
+      DriveItem dst = src;
+      dst.id = dst_id;
+      dst.parent_id = norm_dst_parent;
+      dst.name = std::string(dst_name);
+      dst.is_dir = false;
+      dst.hardlink_group = group_id;
+      dst.hardlink_refs = refs;
+      if (!copied_etag.empty()) {
+        dst.version = copied_etag;
+        dst.etag = quote_etag(copied_etag);
+        if (is_hex_md5(copied_etag)) {
+          dst.content_hash = to_lower_ascii(copied_etag);
+        }
+      }
+      if (copied_mtime.tv_sec > 0) dst.mtime = copied_mtime;
+      *out = std::move(dst);
+    }
+    return 0;
+  }
+
+  int move(const DriveItem &item, const std::string &new_parent_id,
+           std::string_view new_name, DriveItem *out) override {
+    if (new_name.empty()) return -EINVAL;
+    SdkStageGuard stage(SdkRequestStage::kRemoteRename);
+    std::string norm_src_id = normalize_item_id(item.id);
+    if (norm_src_id == "/") return -EBUSY;
+
+    std::string target_parent =
+        new_parent_id.empty()
+            ? (item.parent_id.empty() ? std::string("/") : item.parent_id)
+            : new_parent_id;
+    target_parent = normalize_item_id(target_parent);
+    std::string dst_id = join_item_id(target_parent, new_name);
+    if (dst_id == norm_src_id) {
+      if (out) *out = item;
+      return 0;
+    }
+
+    if (!item.is_dir) {
+      // P0-2 (TosFuse RenameCapabilityCache): Optionally try native server-side
+      // rename (x-amz-rename-source) when enabled, caching bucket-level
+      // unsupported/denied state with backoff so unsupported S3 clusters pay
+      // at most one probe instead of failing on every rename.
+      if (cfg_.s3_try_native_rename && provider_shared_) {
+        bool is_probe = false;
+        auto dec = provider_shared_->s3_rename_cap.decide(cfg_.s3_bucket,
+                                                          &is_probe);
+        if (dec == RenameCapabilityCache::Decision::kTryNative) {
+          const std::string src_key = item_id_to_key(norm_src_id);
+          const std::string dst_key = item_id_to_key(dst_id);
+          std::string rename_src =
+              "/" + url_encode(cfg_.s3_bucket, false) + "/" +
+              url_encode(src_key, /*keep_slash=*/true);
+          // Use POST /<dst>?rename (never PUT, which vanilla S3/RustFS/MinIO
+          // silently treats as a 0-byte PutObject!). Standard S3 servers
+          // return 501 NotImplemented with zero side effects.
+          HttpResponse resp;
+          int nr = send_s3(HttpMethod::kPost, dst_key, /*bucket_only=*/false,
+                           {{"rename", ""}},
+                           {{"x-amz-rename-source", rename_src}}, {}, nullptr,
+                           0, 0, nullptr, /*allow_retry=*/false,
+                           /*allow_unsigned=*/false, nullptr, &resp);
+          if (nr == 0 && resp.ok()) {
+            provider_shared_->s3_rename_cap.record_supported(cfg_.s3_bucket);
+            if (out) {
+              DriveItem moved = item;
+              moved.id = dst_id;
+              moved.parent_id = target_parent;
+              moved.name = std::string(new_name);
+              std::string et = strip_etag_quotes(resp.header("ETag"));
+              if (!et.empty()) {
+                moved.version = et;
+                moved.etag = quote_etag(et);
+              }
+              *out = std::move(moved);
+            }
+            return 0;
+          }
+          if (nr == 0 &&
+              (resp.status == 405 || resp.status == 501 ||
+               resp.status == 400)) {
+            provider_shared_->s3_rename_cap.record_unsupported(cfg_.s3_bucket);
+          } else if (nr == 0 && resp.status == 403) {
+            provider_shared_->s3_rename_cap.record_denied(cfg_.s3_bucket);
+          } else if (is_probe) {
+            provider_shared_->s3_rename_cap.release_probe_without_update(
+                cfg_.s3_bucket);
+          }
+        }
+      }
+      DriveItem copied;
+      int r = copy(item, target_parent, new_name, &copied);
+      if (r < 0) return r;
+      int dr = delete_single_key(item_id_to_key(norm_src_id));
+      if (dr < 0 && dr != -ENOENT) {
+        LOG_WARN("s3 move: failed to delete source key after copy: err `", dr);
+      }
+      if (out) *out = std::move(copied);
+      return 0;
+    }
+
+    // Directory move: copy all objects under src_prefix -> dst_prefix, then
+    // batch-delete source keys.
+    const std::string src_prefix = item_id_to_key(norm_src_id) + "/";
+    const std::string dst_prefix = item_id_to_key(dst_id) + "/";
+    std::vector<std::string> src_keys;
+    int lr = list_all_keys_under_prefix(src_prefix, &src_keys);
+    if (lr < 0) return lr;
+
+    bool has_dst_marker = false;
+    std::vector<std::pair<std::string, std::string>> copy_pairs;
+    copy_pairs.reserve(src_keys.size());
+    for (const auto &sk : src_keys) {
+      if (sk.size() < src_prefix.size() ||
+          sk.compare(0, src_prefix.size(), src_prefix) != 0) {
+        continue;
+      }
+      std::string dk = dst_prefix + sk.substr(src_prefix.size());
+      if (dk == dst_prefix) has_dst_marker = true;
+      copy_pairs.emplace_back(sk, std::move(dk));
+    }
+    const size_t copy_workers = std::min<size_t>(
+        copy_pairs.size(), std::clamp<size_t>(cfg_.upload_concurrency, 1, 16));
+    if (copy_workers <= 1 || photon::CURRENT == nullptr) {
+      for (const auto &p : copy_pairs) {
+        int cr = copy_single_key(p.first, p.second, /*replace_metadata=*/false,
+                                 {}, nullptr, nullptr);
+        if (cr < 0) return cr;
+      }
+    } else {
+      std::atomic<size_t> next_i{0};
+      std::atomic<int> first_err{0};
+      const int caller_slot = InflightOpTracker::current_thread_slot();
+      std::vector<photon::join_handle *> jhs;
+      jhs.reserve(copy_workers);
+      for (size_t w = 0; w < copy_workers; ++w) {
+        jhs.push_back(photon::thread_enable_join(photon::thread_create11([&]() {
+          ScopedSlotAttach attach(caller_slot, false);
+          while (first_err.load(std::memory_order_acquire) == 0) {
+            size_t i = next_i.fetch_add(1, std::memory_order_relaxed);
+            if (i >= copy_pairs.size()) break;
+            int cr = copy_single_key(copy_pairs[i].first, copy_pairs[i].second,
+                                     /*replace_metadata=*/false, {}, nullptr,
+                                     nullptr);
+            if (cr < 0) {
+              int expected = 0;
+              first_err.compare_exchange_strong(expected, cr,
+                                                std::memory_order_acq_rel);
+              break;
+            }
+          }
+        })));
+      }
+      for (auto *jh : jhs) {
+        if (jh) photon::thread_join(jh);
+      }
+      int err = first_err.load(std::memory_order_acquire);
+      if (err < 0) return err;
+    }
+    if (!has_dst_marker) {
+      DriveItem marker_out;
+      int cr = create_folder(target_parent, new_name, &marker_out);
+      if (cr < 0) return cr;
+    }
+    if (!src_keys.empty()) {
+      OpAmplificationRecorder::global().record_rename_dir(copy_pairs.size());
+      int dr = delete_keys_batch(src_keys);
+      if (dr < 0) {
+        LOG_WARN("s3 dir move: failed to delete some source keys under `: `",
+                 src_prefix, dr);
+      }
+    }
+    if (out) {
+      DriveItem moved = item;
+      moved.id = dst_id;
+      moved.parent_id = target_parent;
+      moved.name = std::string(new_name);
+      moved.is_dir = true;
+      moved.mtime = timespec{time(nullptr), 0};
+      *out = std::move(moved);
+    }
+    return 0;
+  }
+
+  int remove(const DriveItem &item) override {
+    std::string norm_id = normalize_item_id(item.id);
+    if (norm_id == "/") return -EBUSY;
+    std::string key = item_id_to_key(norm_id);
+    if (item.is_dir) key.push_back('/');
+    return delete_single_key(key);
+  }
+
+  int remove_batch(const std::vector<DriveItem> &items) override {
+    if (items.empty()) return 0;
+    std::vector<std::string> keys;
+    keys.reserve(items.size());
+    for (const auto &it : items) {
+      std::string norm_id = normalize_item_id(it.id);
+      if (norm_id == "/") continue;
+      std::string k = item_id_to_key(norm_id);
+      if (it.is_dir) k.push_back('/');
+      keys.push_back(std::move(k));
+    }
+    if (keys.empty()) return 0;
+    return delete_keys_batch(keys);
+  }
+
+  int set_mtime(const DriveItem &item, struct timespec mtime,
+                DriveItem *out) override {
+    std::string norm_id = normalize_item_id(item.id);
+    if (norm_id == "/") return -EINVAL;
+    if (item.is_dir) {
+      if (out) {
+        *out = item;
+        out->mtime = mtime;
+      }
+      return 0;
+    }
+    if (item.size > kS3MaxSinglePutBytes) {
+      return -ENOTSUP;
+    }
+    const std::string key = item_id_to_key(norm_id);
+    std::vector<HttpHeader> meta = {
+        {"Content-Type", infer_mime_type(item.name)},
+        {"x-amz-meta-mtime", std::to_string(mtime.tv_sec)},
+    };
+    if (item.btime.tv_sec > 0) {
+      meta.push_back({"x-amz-meta-btime", std::to_string(item.btime.tv_sec)});
+    }
+    std::string new_etag;
+    int r = copy_single_key(key, key, /*replace_metadata=*/true, meta,
+                            &new_etag, nullptr);
+    if (r < 0) return r;
+    if (out) {
+      *out = item;
+      out->mtime = mtime;
+      if (!new_etag.empty()) {
+        out->version = new_etag;
+        out->etag = quote_etag(new_etag);
+        if (is_hex_md5(new_etag)) {
+          out->content_hash = to_lower_ascii(new_etag);
+        }
+      }
+    }
+    return 0;
+  }
+
+  int get_quota(DriveQuota *out) override {
+    if (!out) return -EINVAL;
+    DriveItem root;
+    int r = get_root(&root);
+    if (r < 0) return r;
+    out->total_bytes = kS3VirtualQuotaBytes;
+    out->used_bytes = 0;
+    out->free_bytes = kS3VirtualQuotaBytes;
+    out->has_limit = false;
+    return 0;
+  }
+
+  bool supports_streaming_upload(
+      uint64_t /*known_total_size*/ = 0) const override {
+    return true;
+  }
+
+  uint64_t streaming_chunk_size(uint64_t configured = 0) override {
+    if (test_part_size_override_ > 0) {
+      return configured > 0 ? configured : test_part_size_override_;
+    }
+    uint64_t sz = configured > 0 ? configured : cfg_.upload_chunk_size;
+    return std::clamp<uint64_t>(sz, min_part_size_, kS3MaxPartBytes);
+  }
+
+  int begin_streaming_upload(
+      const std::string &parent_id, std::string_view name,
+      const DriveItem *replace_item, uint64_t /*known_total_size*/,
+      uint64_t chunk_size_hint,
+      std::unique_ptr<StreamingUploadHandle> *handle_out) override;
+
+ private:
+  friend class S3StreamingUploadHandle;
+
+  static std::string normalize_item_id(std::string_view id) {
+    if (id.empty() || id == "/") return "/";
+    return normalize_path(id);
+  }
+
+  static std::string join_item_id(std::string_view parent_id,
+                                  std::string_view name) {
+    return normalize_path(join_path(normalize_item_id(parent_id), name));
+  }
+
+  std::string item_id_to_key(std::string_view norm_id) const {
+    if (norm_id.empty() || norm_id == "/") return prefix_slash_;
+    if (norm_id.front() == '/') norm_id.remove_prefix(1);
+    return prefix_slash_ + std::string(norm_id);
+  }
+
+  std::string dir_id_to_prefix(std::string_view norm_id) const {
+    if (norm_id.empty() || norm_id == "/") return prefix_slash_;
+    return item_id_to_key(norm_id) + "/";
+  }
+
+  uint64_t pick_start_endpoint_index() {
+    if (endpoints_.size() <= 1) return 0;
+    if (provider_shared_) {
+      return provider_shared_->s3_endpoint_cursor.fetch_add(
+          1, std::memory_order_relaxed);
+    }
+    return local_cursor_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // Returns a cached daily AWS SigV4 derived signing key (32 bytes) using a
+  // lock-free thread-local fast path (zero mutex contention on hot path).
+  bool get_signing_key(std::string_view date_stamp,
+                       std::string_view secret_key, uint8_t out[32]) {
+    struct TlsSigKey {
+      const S3Api *owner = nullptr;
+      uint64_t cred_hash = 0;
+      char date[8] = {};
+      uint8_t key[32] = {};
+      bool valid = false;
+    };
+    auto hash_creds = [&]() -> uint64_t {
+      uint64_t h = 14695981039346656037ULL;
+      for (unsigned char c : secret_key) {
+        h ^= c;
+        h *= 1099511628211ULL;
+      }
+      h ^= 0xFF;
+      for (unsigned char c : cfg_.s3_region) {
+        h ^= c;
+        h *= 1099511628211ULL;
+      }
+      return h;
+    };
+    const uint64_t ch = hash_creds();
+    thread_local TlsSigKey tls;
+    if (date_stamp.size() == 8 && tls.valid && tls.owner == this &&
+        tls.cred_hash == ch && std::memcmp(tls.date, date_stamp.data(), 8) == 0) {
+      std::memcpy(out, tls.key, 32);
+      return true;
+    }
+    uint8_t derived[32];
+    bool have = false;
+    {
+      std::lock_guard<std::mutex> lk(key_mu_);
+      if (cached_date_stamp_ == date_stamp && cached_key_valid_ &&
+          cached_cred_hash_ == ch) {
+        std::memcpy(derived, cached_signing_key_, 32);
+        have = true;
+      }
+    }
+    if (!have) {
+      if (!s3_derive_signing_key(secret_key, date_stamp, cfg_.s3_region,
+                                 "s3", derived)) {
+        return false;
+      }
+      std::lock_guard<std::mutex> lk(key_mu_);
+      cached_date_stamp_.assign(date_stamp.data(), date_stamp.size());
+      cached_cred_hash_ = ch;
+      std::memcpy(cached_signing_key_, derived, 32);
+      cached_key_valid_ = true;
+    }
+    if (date_stamp.size() == 8) {
+      tls.owner = this;
+      tls.cred_hash = ch;
+      std::memcpy(tls.date, date_stamp.data(), 8);
+      std::memcpy(tls.key, derived, 32);
+      tls.valid = true;
+    }
+    std::memcpy(out, derived, 32);
+    return true;
+  }
+
+  void build_endpoint_target(const S3ParsedEndpoint &ep,
+                             std::string_view object_key, bool bucket_only,
+                             std::string *base_url_out,
+                             std::string *host_hdr_out,
+                             std::string *canonical_uri_out) const {
+    if (cfg_.s3_path_style) {
+      *base_url_out = ep.base_url;
+      *host_hdr_out = ep.host_hdr;
+      std::string uri = "/" + url_encode(cfg_.s3_bucket, false);
+      if (!bucket_only) {
+        uri.push_back('/');
+        uri += url_encode(object_key, /*keep_slash=*/true);
+      }
+      *canonical_uri_out = std::move(uri);
+    } else {
+      // Virtual-hosted style: <bucket>.<host>[:port]/<key>
+      std::string vh_host = cfg_.s3_bucket + "." + ep.host_hdr;
+      *host_hdr_out = vh_host;
+      *base_url_out = ep.scheme + "://" + vh_host;
+      std::string uri = "/";
+      if (!bucket_only) {
+        uri += url_encode(object_key, /*keep_slash=*/true);
+      }
+      *canonical_uri_out = std::move(uri);
+    }
+  }
+
+  int send_s3(HttpMethod method, std::string_view object_key, bool bucket_only,
+              const std::vector<std::pair<std::string, std::string>> &query,
+              const std::vector<HttpHeader> &extra_headers,
+              const std::string &inline_body, UploadSource *body_source,
+              uint64_t body_offset, uint64_t body_size, ResponseSink *sink,
+              bool allow_retry, bool allow_unsigned_payload,
+              const CancelTokenPtr &cancel_token, HttpResponse *resp_out) {
+    if (endpoints_.empty()) return -EINVAL;
+    // P7-1: Foreground S3 RPC takes strict priority over idle pre-upload.
+    IdlePreuploadScheduler::ScopedOrdinaryOp fg_preupload_guard;
+
+    // Pre-compute payload SHA-256 once so retries across endpoints reuse it.
+    std::string payload_sha;
+    if (body_source != nullptr && body_size > 0) {
+      if (allow_unsigned_payload && cfg_.s3_unsigned_payload) {
+        payload_sha = kUnsignedPayload;
+      } else {
+        int hr =
+            compute_sha256_hex(body_source, body_offset, body_size, &payload_sha);
+        if (hr < 0) return hr;
+      }
+    } else if (!inline_body.empty()) {
+      if (allow_unsigned_payload && cfg_.s3_unsigned_payload) {
+        payload_sha = kUnsignedPayload;
+      } else {
+        payload_sha = s3_sha256_hex(inline_body);
+      }
+    } else {
+      payload_sha = kEmptySha256Hex;
+    }
+
+    const uint64_t start_ep = pick_start_endpoint_index();
+    const bool multi_ep = endpoints_.size() > 1;
+    const int outer_max =
+        allow_retry ? std::max(1, retry_.effective_max_attempts(false)) : 1;
+
+    for (int attempt = 1;; attempt++) {
+      if (cancel_token && cancel_token->is_cancelled()) return -ECANCELED;
+
+      const S3ParsedEndpoint &ep =
+          endpoints_[(start_ep + static_cast<uint64_t>(attempt - 1)) %
+                     endpoints_.size()];
+      std::string base_url, host_hdr, canonical_uri;
+      build_endpoint_target(ep, object_key, bucket_only, &base_url, &host_hdr,
+                            &canonical_uri);
+
+      auto cred_guard = creds_->acquire();
+      const std::string &cur_ak = cred_guard->access_key;
+      const std::string &cur_sk = cred_guard->secret_key;
+      const std::string &cur_st = cred_guard->session_token;
+
+      const std::string amz_date = format_amz_date_utc(time(nullptr));
+      uint8_t signing_key[32];
+      const uint8_t *key_ptr =
+          get_signing_key(std::string_view(amz_date).substr(0, 8), cur_sk,
+                          signing_key)
+              ? signing_key
+              : nullptr;
+
+      S3SigV4Input sin;
+      sin.method = http_method_name(method);
+      sin.host_hdr = host_hdr;
+      sin.canonical_uri = canonical_uri;
+      sin.query_params = query;
+      sin.extra_headers = extra_headers;
+      sin.payload_sha256 = payload_sha;
+      sin.access_key = cur_ak;
+      sin.secret_key = cur_sk;
+      sin.session_token = cur_st;
+      sin.region = cfg_.s3_region;
+      sin.amz_date = amz_date;
+
+      S3SigV4Output sout;
+      {
+        SdkStageGuard sign_stage(SdkRequestStage::kHttpSign);
+        if (!s3_sign_v4(sin, &sout, key_ptr)) {
+          return -EIO;
+        }
+      }
+
+      HttpRequest req;
+      req.method = method;
+      req.url = base_url + canonical_uri;
+      if (!sout.canonical_query.empty()) {
+        req.url.push_back('?');
+        req.url += sout.canonical_query;
+      }
+      req.headers = extra_headers;
+      req.add_header("x-amz-date", sout.amz_date);
+      req.add_header("x-amz-content-sha256", sout.payload_sha256);
+      if (!cur_st.empty()) {
+        req.add_header("x-amz-security-token", cur_st);
+      }
+      req.add_header("Authorization", sout.authorization);
+      req.authenticated = false;
+      req.follow_redirects = false;
+      req.cancel_token = cancel_token;
+      req.sink = sink;
+      // Zero-copy large inline bodies (>= 4 KiB) via stack IovecUploadSource
+      // so 5-64 MiB S3 upload chunks are never copied into req.body.
+      struct iovec inline_iov {};
+      std::unique_ptr<IovecUploadSource> inline_src;
+      if (body_source != nullptr && body_size > 0) {
+        req.body_source = body_source;
+        req.body_offset = body_offset;
+        req.body_size = body_size;
+      } else if (!inline_body.empty()) {
+        if (inline_body.size() >= 4096) {
+          inline_iov.iov_base = const_cast<char *>(inline_body.data());
+          inline_iov.iov_len = inline_body.size();
+          inline_src = std::make_unique<IovecUploadSource>(&inline_iov, 1);
+          req.body_source = inline_src.get();
+          req.body_offset = 0;
+          req.body_size = inline_body.size();
+        } else {
+          req.body = inline_body;
+        }
+      } else if (method == HttpMethod::kPut || method == HttpMethod::kPost) {
+        req.send_empty_body = true;
+      }
+
+      resp_out->clear();
+      // When multiple endpoints exist, execute() runs a single attempt so we
+      // can fail over to the next endpoint and re-sign with its Host header.
+      int r = 0;
+      {
+        SdkStageGuard io_stage(SdkRequestStage::kHttpSend);
+        r = execute(req, *resp_out, /*allow_retry=*/allow_retry && !multi_ep);
+      }
+      if (!multi_ep || !allow_retry) {
+        return r;
+      }
+
+      if (r < 0) {
+        if (attempt >= outer_max || !is_retryable_s3_errno(r)) return r;
+        LOG_WARN("s3 ` ` on ` failed with errno `, failing over (attempt `/`)",
+                 http_method_name(method), redact_url(req.url), ep.host_hdr, -r,
+                 attempt, outer_max);
+        // Immediate failover to next endpoint on first hop; jittered backoff
+        // once all endpoints have been tried.
+        if (static_cast<size_t>(attempt) >= endpoints_.size()) {
+          uint64_t delay = retry_.delay_us(attempt);
+          if (!sleep_us_cancelable(jitter_us(delay), cancel_token)) {
+            return -ECANCELED;
+          }
+        }
+        continue;
+      }
+
+      const bool rl = is_rate_limited(*resp_out);
+      const int eff_max = retry_.effective_max_attempts(rl);
+      if (attempt < eff_max && (rl || is_retryable(*resp_out))) {
+        LOG_WARN("s3 ` ` on ` got HTTP `, failing over (attempt `/`)",
+                 http_method_name(method), redact_url(req.url), ep.host_hdr,
+                 resp_out->status, attempt, eff_max);
+        if (rl || static_cast<size_t>(attempt) >= endpoints_.size()) {
+          uint64_t delay =
+              retry_.delay_us(attempt, resp_out->header("Retry-After"));
+          if (!sleep_us_cancelable(jitter_us(delay), cancel_token)) {
+            return -ECANCELED;
+          }
+        }
+        continue;
+      }
+      return 0;
+    }
+  }
+
+  DriveItem item_from_head(const std::string &id, const std::string &parent_id,
+                           const std::string &name,
+                           const HttpResponse &resp) const {
+    DriveItem it;
+    it.id = id;
+    it.parent_id = parent_id;
+    it.name = name;
+    it.is_dir = false;
+    uint64_t cl = 0;
+    if (parse_u64_sv(resp.header("Content-Length"), &cl)) {
+      it.size = cl;
+    }
+    std::string raw_etag = strip_etag_quotes(resp.header("ETag"));
+    it.version = raw_etag;
+    it.etag = quote_etag(raw_etag);
+    if (is_hex_md5(raw_etag)) {
+      it.content_hash = to_lower_ascii(raw_etag);
+    }
+
+    struct timespec mt {};
+    uint64_t meta_mtime = 0;
+    if (parse_u64_sv(resp.header("x-amz-meta-mtime"), &meta_mtime) &&
+        meta_mtime > 0) {
+      mt.tv_sec = static_cast<time_t>(meta_mtime);
+    } else {
+      std::string_view lm = resp.header("Last-Modified");
+      if (!lm.empty()) (void)s3_parse_http_date(lm, &mt);
+    }
+    it.mtime = mt;
+
+    uint64_t meta_btime = 0;
+    if (parse_u64_sv(resp.header("x-amz-meta-btime"), &meta_btime) &&
+        meta_btime > 0) {
+      it.btime = timespec{static_cast<time_t>(meta_btime), 0};
+    } else {
+      it.btime = mt;
+    }
+
+    // P6-2: Parse POSIX object hardlink metadata for lazy restart rebuild.
+    std::string_view hl_group = resp.header(HardlinkRegistry::kHdrGroup);
+    std::string_view hl_refs = resp.header(HardlinkRegistry::kHdrRefs);
+    if (!hl_group.empty() && !hl_refs.empty()) {
+      it.hardlink_group.assign(hl_group.data(), hl_group.size());
+      it.hardlink_refs = HardlinkRegistry::decode_refs(hl_refs);
+    }
+    return it;
+  }
+
+  int probe_folder(const std::string &norm_id, const std::string &parent_id,
+                   const std::string &name, const std::string &dir_prefix,
+                   DriveItem *out) {
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kGet, "", /*bucket_only=*/true,
+                    {{"list-type", "2"},
+                     {"prefix", dir_prefix},
+                     {"max-keys", "1"},
+                     {"encoding-type", "url"}},
+                    {}, {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, nullptr, &resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return map_s3_error("GET", dir_prefix, resp);
+
+    S3ListV2Result parsed;
+    if (!s3_parse_list_v2_xml(resp.body, &parsed)) return -EIO;
+    if (parsed.objects.empty() && parsed.common_prefixes.empty()) {
+      return -ENOENT;
+    }
+    DriveItem d;
+    d.id = norm_id;
+    d.parent_id = parent_id;
+    d.name = name;
+    d.is_dir = true;
+    d.size = 0;
+    if (!parsed.objects.empty() && parsed.objects[0].mtime.tv_sec > 0) {
+      d.mtime = parsed.objects[0].mtime;
+    } else {
+      d.mtime = timespec{time(nullptr), 0};
+    }
+    d.btime = d.mtime;
+    *out = std::move(d);
+    return 0;
+  }
+
+  std::string next_upload_token() {
+    uint64_t seq = provider_shared_
+                       ? (provider_shared_->s3_upload_token_seq.fetch_add(
+                              1, std::memory_order_relaxed) +
+                          1)
+                       : (local_token_seq_.fetch_add(
+                              1, std::memory_order_relaxed) +
+                          1);
+    uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    return "ossfs2-" + std::to_string(::getpid()) + "-" + std::to_string(ns) +
+           "-" + std::to_string(seq);
+  }
+
+  std::vector<HttpHeader> fetch_preserved_http_headers(
+      const std::string &key, const CancelTokenPtr &cancel_token) {
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kHead, key, /*bucket_only=*/false, {}, {}, {},
+                    nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, cancel_token, &resp);
+    if (r < 0 || !resp.ok()) return {};
+    std::vector<HttpHeader> out;
+    for (const auto &h : resp.headers) {
+      std::string low = to_lower_ascii(h.name);
+      if (low == "content-type" || low == "cache-control" ||
+          low == "content-disposition" || low == "content-encoding" ||
+          low == "content-language" || low == "expires" ||
+          low == "x-amz-storage-class") {
+        if (!h.value.empty()) out.push_back(h);
+      } else if (low.compare(0, 11, "x-amz-meta-") == 0) {
+        if (low == "x-amz-meta-mtime" ||
+            low == "x-amz-meta-ossfs-upload-token") {
+          continue;
+        }
+        out.push_back(h);
+      }
+    }
+    return out;
+  }
+
+  bool verify_ambiguous_complete(const std::string &key, uint64_t expected_size,
+                                 const std::string &upload_token,
+                                 const std::vector<std::string> &part_etags,
+                                 const CancelTokenPtr &cancel_token,
+                                 std::string *final_etag_out) {
+    SdkStageGuard stage(SdkRequestStage::kUploadVerifyComplete);
+    HttpResponse head_resp;
+    int hr = send_s3(HttpMethod::kHead, key, /*bucket_only=*/false, {}, {}, {},
+                     nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                     /*allow_unsigned=*/false, cancel_token, &head_resp);
+    if (hr < 0 || !head_resp.ok()) return false;
+    uint64_t remote_size = 0;
+    if (!parse_u64_sv(head_resp.header("Content-Length"), &remote_size) ||
+        remote_size != expected_size) {
+      return false;
+    }
+    const std::string remote_etag = strip_etag_quotes(head_resp.header("ETag"));
+    const std::string_view remote_token =
+        head_resp.header("x-amz-meta-ossfs-upload-token");
+    const bool token_match =
+        !upload_token.empty() && remote_token == upload_token;
+    const std::string expected_mp_etag = s3_compute_multipart_etag(part_etags);
+    const bool etag_match =
+        !expected_mp_etag.empty() && remote_etag == expected_mp_etag;
+    if (!token_match && !etag_match) return false;
+
+    if (final_etag_out) *final_etag_out = remote_etag;
+    if (provider_shared_) {
+      provider_shared_->s3_ambiguous_complete_verified.fetch_add(
+          1, std::memory_order_relaxed);
+    }
+    LOG_WARN(
+        "s3: verified ambiguous CompleteMultipartUpload via HEAD for ` "
+        "(size=`, etag=`, match=`)",
+        key, remote_size, remote_etag, token_match ? "upload-token" : "etag");
+    return true;
+  }
+
+  int upload_object(const std::string &item_id, const std::string &parent_id,
+                    std::string_view name, UploadSource *src, DriveItem *out,
+                    UploadSessionState *state,
+                    const std::vector<HttpHeader> &preserved_hdrs) {
+    const uint64_t total = src ? src->size() : 0;
+    const std::string key = item_id_to_key(item_id);
+    if (total == 0 ||
+        (total <= cfg_.upload_cutoff && total <= kS3MaxSinglePutBytes)) {
+      return upload_single_put(item_id, parent_id, name, key, src, total, out,
+                               state ? state->cancel_token : nullptr,
+                               preserved_hdrs);
+    }
+    return upload_multipart(item_id, parent_id, name, key, src, total, out,
+                            state, preserved_hdrs);
+  }
+
+  int upload_single_put(const std::string &item_id,
+                        const std::string &parent_id, std::string_view name,
+                        const std::string &key, UploadSource *src,
+                        uint64_t total, DriveItem *out,
+                        const CancelTokenPtr &cancel_token,
+                        const std::vector<HttpHeader> &preserved_hdrs = {}) {
+    SdkStageGuard stage(SdkRequestStage::kUploadPart);
+    const time_t now = time(nullptr);
+    std::vector<HttpHeader> hdrs = preserved_hdrs;
+    if (!has_header_ci(hdrs, "Content-Type")) {
+      hdrs.push_back({"Content-Type", infer_mime_type(name)});
+    }
+    if (!has_header_ci(hdrs, "x-amz-meta-btime")) {
+      hdrs.push_back({"x-amz-meta-btime", std::to_string(now)});
+    }
+
+    // If MSG_ZEROCOPY TX is enabled on a memory-backed UploadSource (no raw_fd)
+    // within [256 KiB, 64 MiB], materialize into inline_body so
+    // PhotonHttpTransport engages SO_ZEROCOPY / MSG_ZEROCOPY TX.
+    std::string inline_buf;
+    UploadSource *use_src = src;
+    uint64_t use_size = total;
+    if (cfg_.enable_net_zerocopy_tx && src != nullptr && src->raw_fd() < 0 &&
+        total >= kZeroCopyMsgTxMinBytes && total <= kZeroCopyMsgTxMaxBytes) {
+      inline_buf.resize(static_cast<size_t>(total));
+      ssize_t rd = src->pread(&inline_buf[0], static_cast<size_t>(total), 0);
+      if (rd != static_cast<ssize_t>(total)) {
+        return rd < 0 ? static_cast<int>(rd) : -EIO;
+      }
+      use_src = nullptr;
+      use_size = 0;
+    }
+
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kPut, key, /*bucket_only=*/false, {}, hdrs,
+                    inline_buf, use_src, 0, use_size, nullptr,
+                    /*allow_retry=*/true, /*allow_unsigned=*/true, cancel_token,
+                    &resp);
+    if (r < 0) return r;
+    if (!resp.ok()) {
+      return map_s3_error("PUT", key, resp);
+    }
+    if (out) {
+      *out = build_uploaded_item(item_id, parent_id, name, total,
+                                 strip_etag_quotes(resp.header("ETag")), now);
+    }
+    return 0;
+  }
+
+  int initiate_multipart(const std::string &key, std::string_view name,
+                         time_t now, const std::string &upload_token,
+                         const std::vector<HttpHeader> &preserved_hdrs,
+                         const CancelTokenPtr &cancel_token,
+                         std::string *upload_id_out) {
+    SdkStageGuard stage(SdkRequestStage::kUploadInitiate);
+    std::vector<HttpHeader> hdrs = preserved_hdrs;
+    if (!has_header_ci(hdrs, "Content-Type")) {
+      hdrs.push_back({"Content-Type", infer_mime_type(name)});
+    }
+    if (!has_header_ci(hdrs, "x-amz-meta-btime")) {
+      hdrs.push_back({"x-amz-meta-btime", std::to_string(now)});
+    }
+    if (!upload_token.empty()) {
+      hdrs.push_back({"x-amz-meta-ossfs-upload-token", upload_token});
+    }
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kPost, key, /*bucket_only=*/false,
+                    {{"uploads", ""}}, hdrs, {}, nullptr, 0, 0, nullptr,
+                    /*allow_retry=*/true, /*allow_unsigned=*/false,
+                    cancel_token, &resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return map_s3_error("POST", key, resp);
+    std::string uid = s3_extract_xml_tag(resp.body, "UploadId");
+    if (uid.empty()) {
+      LOG_ERROR("s3: InitiateMultipartUpload missing <UploadId> for `", key);
+      return -EIO;
+    }
+    *upload_id_out = std::move(uid);
+    return 0;
+  }
+
+  int upload_multipart_part(const std::string &key,
+                            const std::string &upload_id, uint32_t part_num,
+                            const std::string &inline_body, UploadSource *src,
+                            uint64_t offset, uint64_t len,
+                            const CancelTokenPtr &cancel_token,
+                            std::string *etag_out) {
+    SdkStageGuard stage(SdkRequestStage::kUploadPart);
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kPut, key, /*bucket_only=*/false,
+                    {{"partNumber", std::to_string(part_num)},
+                     {"uploadId", upload_id}},
+                    {}, inline_body, src, offset, len, nullptr,
+                    /*allow_retry=*/true, /*allow_unsigned=*/true, cancel_token,
+                    &resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return map_s3_error("PUT", key, resp);
+    std::string et = strip_etag_quotes(resp.header("ETag"));
+    if (et.empty()) {
+      LOG_ERROR("s3: UploadPart ` missing ETag for `", part_num, key);
+      return -EIO;
+    }
+    *etag_out = std::move(et);
+    return 0;
+  }
+
+  int complete_multipart(const std::string &key, const std::string &upload_id,
+                         const std::vector<std::string> &part_etags,
+                         const CancelTokenPtr &cancel_token,
+                         std::string *final_etag_out) {
+    SdkStageGuard stage(SdkRequestStage::kUploadComplete);
+    std::string xml = "<CompleteMultipartUpload>";
+    for (size_t i = 0; i < part_etags.size(); i++) {
+      xml += "<Part><PartNumber>";
+      xml += std::to_string(i + 1);
+      xml += "</PartNumber><ETag>";
+      xml += s3_xml_escape(quote_etag(part_etags[i]));
+      xml += "</ETag></Part>";
+    }
+    xml += "</CompleteMultipartUpload>";
+
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kPost, key, /*bucket_only=*/false,
+                    {{"uploadId", upload_id}},
+                    {{"Content-Type", "application/xml"}}, xml, nullptr, 0, 0,
+                    nullptr, /*allow_retry=*/true, /*allow_unsigned=*/false,
+                    cancel_token, &resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return map_s3_error("POST", key, resp);
+    // S3 CompleteMultipartUpload may return HTTP 200 with an <Error> body.
+    std::string err_code = s3_extract_error_code(resp.body);
+    if (!err_code.empty()) {
+      LOG_ERROR("s3: CompleteMultipartUpload 200-Error ` for `", err_code, key);
+      return map_s3_error_code(err_code, 500);
+    }
+    if (final_etag_out) {
+      std::string et = strip_etag_quotes(s3_extract_xml_tag(resp.body, "ETag"));
+      if (et.empty()) et = strip_etag_quotes(resp.header("ETag"));
+      *final_etag_out = std::move(et);
+    }
+    return 0;
+  }
+
+  void abort_multipart(const std::string &key, const std::string &upload_id) {
+    if (upload_id.empty()) return;
+    SdkStageGuard stage(SdkRequestStage::kUploadAbort);
+    HttpResponse resp;
+    (void)send_s3(HttpMethod::kDelete, key, /*bucket_only=*/false,
+                  {{"uploadId", upload_id}}, {}, {}, nullptr, 0, 0, nullptr,
+                  /*allow_retry=*/false, /*allow_unsigned=*/false, nullptr,
+                  &resp);
+  }
+
+  int upload_multipart(const std::string &item_id, const std::string &parent_id,
+                       std::string_view name, const std::string &key,
+                       UploadSource *src, uint64_t total, DriveItem *out,
+                       UploadSessionState *state,
+                       const std::vector<HttpHeader> &preserved_hdrs = {}) {
+    const CancelTokenPtr cancel = state ? state->cancel_token : nullptr;
+    const time_t now = time(nullptr);
+
+    uint64_t part_size =
+        test_part_size_override_ > 0
+            ? test_part_size_override_
+            : std::max<uint64_t>(cfg_.upload_chunk_size, min_part_size_);
+    if (part_size == 0) part_size = min_part_size_;
+    if ((total + part_size - 1) / part_size > kS3MaxParts) {
+      uint64_t min_for_limit = (total + kS3MaxParts - 1) / kS3MaxParts;
+      constexpr uint64_t kAlign = 1024ULL * 1024;
+      part_size = ((min_for_limit + kAlign - 1) / kAlign) * kAlign;
+    }
+    const size_t num_parts =
+        static_cast<size_t>((total + part_size - 1) / part_size);
+    if (num_parts == 0 || num_parts > kS3MaxParts) return -EFBIG;
+
+    const std::string upload_token =
+        cfg_.s3_verify_ambiguous_complete ? next_upload_token() : std::string{};
+    std::string upload_id;
+    int r = initiate_multipart(key, name, now, upload_token, preserved_hdrs,
+                               cancel, &upload_id);
+    if (r < 0) return r;
+    if (state) {
+      state->session_url = upload_id;
+      state->committed_offset = 0;
+      state->uploaded_parts.clear();
+      state->emit_checkpoint();
+    }
+
+    std::vector<std::string> part_etags(num_parts);
+    std::atomic<size_t> next_idx{0};
+    std::atomic<int> first_err{0};
+    std::mutex cp_mu;
+
+    auto run_part = [&](size_t idx) -> int {
+      if (cancel && cancel->is_cancelled()) return -ECANCELED;
+      if (first_err.load(std::memory_order_acquire) < 0) return -ECANCELED;
+      const uint64_t off = static_cast<uint64_t>(idx) * part_size;
+      const uint64_t len = std::min<uint64_t>(part_size, total - off);
+
+      std::string inline_buf;
+      UploadSource *use_src = src;
+      uint64_t use_off = off;
+      uint64_t use_len = len;
+      if (cfg_.enable_net_zerocopy_tx && src != nullptr && src->raw_fd() < 0 &&
+          len >= kZeroCopyMsgTxMinBytes && len <= kZeroCopyMsgTxMaxBytes) {
+        inline_buf.resize(static_cast<size_t>(len));
+        ssize_t rd = src->pread(&inline_buf[0], static_cast<size_t>(len), off);
+        if (rd != static_cast<ssize_t>(len)) {
+          return rd < 0 ? static_cast<int>(rd) : -EIO;
+        }
+        use_src = nullptr;
+        use_off = 0;
+        use_len = 0;
+      }
+
+      std::string etag;
+      int pr = upload_multipart_part(key, upload_id,
+                                     static_cast<uint32_t>(idx + 1), inline_buf,
+                                     use_src, use_off, use_len, cancel, &etag);
+      if (pr < 0) return pr;
+      part_etags[idx] = std::move(etag);
+      if (state) {
+        std::lock_guard<std::mutex> lk(cp_mu);
+        state->uploaded_parts.push_back(static_cast<uint64_t>(idx + 1));
+        state->committed_offset += len;
+        state->emit_checkpoint();
+      }
+      return 0;
+    };
+
+    const size_t workers = std::min<size_t>(
+        num_parts, std::clamp<size_t>(cfg_.upload_concurrency, 1, 16));
+    if (workers <= 1 || photon::CURRENT == nullptr) {
+      for (size_t idx = 0; idx < num_parts; idx++) {
+        int pr = run_part(idx);
+        if (pr < 0) {
+          first_err.store(pr, std::memory_order_release);
+          break;
+        }
+      }
+    } else {
+      std::vector<photon::join_handle *> handles;
+      handles.reserve(workers);
+      for (size_t w = 0; w < workers; w++) {
+        handles.push_back(photon::thread_enable_join(
+            photon::thread_create11([&]() {
+              while (true) {
+                if (first_err.load(std::memory_order_acquire) < 0) break;
+                size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= num_parts) break;
+                int pr = run_part(idx);
+                if (pr < 0) {
+                  int expected = 0;
+                  first_err.compare_exchange_strong(expected, pr,
+                                                    std::memory_order_acq_rel);
+                  break;
+                }
+              }
+            })));
+      }
+      for (auto *jh : handles) {
+        if (jh) photon::thread_join(jh);
+      }
+    }
+
+    int err = first_err.load(std::memory_order_acquire);
+    if (err < 0) {
+      abort_multipart(key, upload_id);
+      return err;
+    }
+
+    std::string final_etag;
+    r = complete_multipart(key, upload_id, part_etags, cancel, &final_etag);
+    if (r < 0 && cfg_.s3_verify_ambiguous_complete &&
+        is_ambiguous_complete_error(r)) {
+      if (verify_ambiguous_complete(key, total, upload_token, part_etags,
+                                    cancel, &final_etag)) {
+        r = 0;
+      }
+    }
+    if (r < 0) {
+      abort_multipart(key, upload_id);
+      return r;
+    }
+    if (out) {
+      *out =
+          build_uploaded_item(item_id, parent_id, name, total, final_etag, now);
+    }
+    return 0;
+  }
+
+  DriveItem build_uploaded_item(const std::string &item_id,
+                                const std::string &parent_id,
+                                std::string_view name, uint64_t total,
+                                const std::string &unquoted_etag,
+                                time_t now) const {
+    DriveItem it;
+    it.id = item_id;
+    it.parent_id = parent_id;
+    it.name = std::string(name);
+    it.is_dir = false;
+    it.size = total;
+    it.mtime = timespec{now, 0};
+    it.btime = it.mtime;
+    it.version = unquoted_etag;
+    it.etag = quote_etag(unquoted_etag);
+    if (is_hex_md5(unquoted_etag)) {
+      it.content_hash = to_lower_ascii(unquoted_etag);
+    }
+    return it;
+  }
+
+  int upload_part_copy_range(const std::string &src_key,
+                             const std::string &dst_key,
+                             const std::string &upload_id, uint32_t part_num,
+                             uint64_t range_start, uint64_t range_end_inclusive,
+                             const CancelTokenPtr &cancel,
+                             std::string *etag_out) {
+    SdkStageGuard stage(SdkRequestStage::kUploadPart);
+    if (range_end_inclusive < range_start) return -EINVAL;
+    std::string copy_src = "/" + url_encode(cfg_.s3_bucket, false) + "/" +
+                           url_encode(src_key, /*keep_slash=*/true);
+    std::string range_hdr = "bytes=" + std::to_string(range_start) + "-" +
+                            std::to_string(range_end_inclusive);
+    std::vector<HttpHeader> hdrs = {
+        {"x-amz-copy-source", copy_src},
+        {"x-amz-copy-source-range", range_hdr},
+    };
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kPut, dst_key, /*bucket_only=*/false,
+                    {{"partNumber", std::to_string(part_num)},
+                     {"uploadId", upload_id}},
+                    hdrs, {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, cancel, &resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return map_s3_error("PUT", dst_key, resp);
+    std::string err_code = s3_extract_error_code(resp.body);
+    if (!err_code.empty()) {
+      return map_s3_error_code(err_code, 500);
+    }
+    std::string et = strip_etag_quotes(s3_extract_xml_tag(resp.body, "ETag"));
+    if (et.empty()) et = strip_etag_quotes(resp.header("ETag"));
+    if (et.empty()) return -EIO;
+    if (etag_out) *etag_out = std::move(et);
+    if (provider_shared_) {
+      provider_shared_->s3_multipart_part_copies.fetch_add(
+          1, std::memory_order_relaxed);
+    }
+    return 0;
+  }
+
+  int copy_key_multipart(const std::string &src_key, const std::string &dst_key,
+                         uint64_t total_size, std::string_view dst_name,
+                         std::string *etag_out, struct timespec *mtime_out) {
+    if (total_size == 0) {
+      return copy_single_key(src_key, dst_key, false, {}, etag_out, mtime_out);
+    }
+    uint64_t part_sz = std::max<uint64_t>(min_part_size_, 64ULL * 1024 * 1024);
+    if (total_size > part_sz * kS3MaxParts) {
+      part_sz = (total_size + kS3MaxParts - 1) / kS3MaxParts;
+    }
+    if (part_sz > total_size) part_sz = total_size;
+    // Ensure at least 2 parts when invoked for testing with small thresholds.
+    if (part_sz == total_size && total_size >= 2 * min_part_size_) {
+      part_sz = min_part_size_;
+    }
+    const size_t num_parts =
+        static_cast<size_t>((total_size + part_sz - 1) / part_sz);
+    std::string upload_id;
+    std::string token =
+        cfg_.s3_verify_ambiguous_complete ? next_upload_token() : std::string();
+    std::vector<HttpHeader> preserved =
+        cfg_.s3_preserve_http_meta_on_replace
+            ? fetch_preserved_http_headers(src_key, nullptr)
+            : std::vector<HttpHeader>{};
+    int r = initiate_multipart(dst_key, dst_name, time(nullptr), token,
+                               preserved, nullptr, &upload_id);
+    if (r < 0) return r;
+
+    std::vector<std::string> part_etags(num_parts);
+    const size_t workers = std::min<size_t>(
+        num_parts, std::clamp<size_t>(cfg_.upload_concurrency, 1, 16));
+    if (workers <= 1 || photon::CURRENT == nullptr) {
+      for (size_t i = 0; i < num_parts; ++i) {
+        uint64_t start = static_cast<uint64_t>(i) * part_sz;
+        uint64_t end = std::min<uint64_t>(start + part_sz, total_size) - 1;
+        r = upload_part_copy_range(src_key, dst_key, upload_id,
+                                   static_cast<uint32_t>(i + 1), start, end,
+                                   nullptr, &part_etags[i]);
+        if (r < 0) {
+          abort_multipart(dst_key, upload_id);
+          return r;
+        }
+      }
+    } else {
+      std::atomic<size_t> next_i{0};
+      std::atomic<int> first_err{0};
+      const int caller_slot = InflightOpTracker::current_thread_slot();
+      std::vector<photon::join_handle *> jhs;
+      jhs.reserve(workers);
+      for (size_t w = 0; w < workers; ++w) {
+        jhs.push_back(photon::thread_enable_join(photon::thread_create11([&]() {
+          ScopedSlotAttach attach(caller_slot, false);
+          while (first_err.load(std::memory_order_acquire) == 0) {
+            size_t i = next_i.fetch_add(1, std::memory_order_relaxed);
+            if (i >= num_parts) break;
+            uint64_t start = static_cast<uint64_t>(i) * part_sz;
+            uint64_t end = std::min<uint64_t>(start + part_sz, total_size) - 1;
+            int pr = upload_part_copy_range(src_key, dst_key, upload_id,
+                                            static_cast<uint32_t>(i + 1), start,
+                                            end, nullptr, &part_etags[i]);
+            if (pr < 0) {
+              int expected = 0;
+              first_err.compare_exchange_strong(expected, pr,
+                                                std::memory_order_acq_rel);
+              break;
+            }
+          }
+        })));
+      }
+      for (auto *jh : jhs) {
+        if (jh) photon::thread_join(jh);
+      }
+      int err = first_err.load(std::memory_order_acquire);
+      if (err < 0) {
+        abort_multipart(dst_key, upload_id);
+        return err;
+      }
+    }
+
+    std::string final_etag;
+    r = complete_multipart(dst_key, upload_id, part_etags, nullptr,
+                           &final_etag);
+    if (r < 0 && cfg_.s3_verify_ambiguous_complete &&
+        is_ambiguous_complete_error(r)) {
+      if (verify_ambiguous_complete(dst_key, total_size, token, part_etags,
+                                    nullptr, &final_etag)) {
+        r = 0;
+      }
+    }
+    if (r < 0) {
+      abort_multipart(dst_key, upload_id);
+      return r;
+    }
+    if (etag_out) *etag_out = std::move(final_etag);
+    if (mtime_out) *mtime_out = timespec{time(nullptr), 0};
+    return 0;
+  }
+
+  // ICloudDriveApi low-level S3 MPU + UploadPartCopy hooks (P3-3).
+  bool supports_multipart_copy() const override {
+    return true;
+  }
+
+  int s3_init_multipart(const std::string &path, std::string *upload_id_out,
+                        std::string *key_out,
+                        std::string *upload_token_out) override {
+    if (!upload_id_out || !key_out) return -EINVAL;
+    std::string norm = normalize_item_id(path);
+    if (norm == "/") return -EISDIR;
+    std::string_view psv, nsv;
+    split_path(norm, &psv, &nsv);
+    std::string key = item_id_to_key(norm);
+    std::string token =
+        cfg_.s3_verify_ambiguous_complete ? next_upload_token() : std::string();
+    std::vector<HttpHeader> preserved =
+        cfg_.s3_preserve_http_meta_on_replace
+            ? fetch_preserved_http_headers(key, nullptr)
+            : std::vector<HttpHeader>{};
+    std::string uid;
+    int r = initiate_multipart(key, nsv, time(nullptr), token, preserved,
+                               nullptr, &uid);
+    if (r < 0) return r;
+    *upload_id_out = std::move(uid);
+    *key_out = std::move(key);
+    if (upload_token_out) *upload_token_out = std::move(token);
+    return 0;
+  }
+
+  int s3_upload_part_source(const std::string &key,
+                            const std::string &upload_id, uint32_t part_num,
+                            UploadSource *src, uint64_t offset, uint64_t len,
+                            std::string *etag_out) override {
+    if (!src || len == 0) return -EINVAL;
+    return upload_multipart_part(key, upload_id, part_num, {}, src, offset, len,
+                                 nullptr, etag_out);
+  }
+
+  int s3_upload_part_copy(const std::string &src_key,
+                          const std::string &dst_key,
+                          const std::string &upload_id, uint32_t part_num,
+                          uint64_t range_start, uint64_t range_end_inclusive,
+                          std::string *etag_out) override {
+    return upload_part_copy_range(src_key, dst_key, upload_id, part_num,
+                                  range_start, range_end_inclusive, nullptr,
+                                  etag_out);
+  }
+
+  int s3_complete_multipart(const std::string &key,
+                            const std::string &upload_id,
+                            const std::string &upload_token,
+                            uint64_t total_size,
+                            const std::vector<std::string> &part_etags,
+                            std::string *final_etag_out) override {
+    std::string et;
+    int r = complete_multipart(key, upload_id, part_etags, nullptr, &et);
+    if (r < 0 && cfg_.s3_verify_ambiguous_complete &&
+        is_ambiguous_complete_error(r)) {
+      if (verify_ambiguous_complete(key, total_size, upload_token, part_etags,
+                                    nullptr, &et)) {
+        r = 0;
+      }
+    }
+    if (r < 0) return r;
+    if (final_etag_out) *final_etag_out = std::move(et);
+    return 0;
+  }
+
+  int s3_abort_multipart(const std::string &key,
+                         const std::string &upload_id) override {
+    abort_multipart(key, upload_id);
+    return 0;
+  }
+
+  int copy_single_key(const std::string &src_key, const std::string &dst_key,
+                      bool replace_metadata,
+                      const std::vector<HttpHeader> &extra_meta,
+                      std::string *etag_out, struct timespec *mtime_out) {
+    std::string copy_src = "/" + url_encode(cfg_.s3_bucket, false) + "/" +
+                           url_encode(src_key, /*keep_slash=*/true);
+    std::vector<HttpHeader> hdrs = extra_meta;
+    hdrs.push_back({"x-amz-copy-source", copy_src});
+    if (replace_metadata) {
+      hdrs.push_back({"x-amz-metadata-directive", "REPLACE"});
+    }
+
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kPut, dst_key, /*bucket_only=*/false, {}, hdrs,
+                    {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, nullptr, &resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return map_s3_error("PUT", dst_key, resp);
+
+    std::string err_code = s3_extract_error_code(resp.body);
+    if (!err_code.empty()) {
+      return map_s3_error_code(err_code, 500);
+    }
+    if (etag_out) {
+      std::string et = strip_etag_quotes(s3_extract_xml_tag(resp.body, "ETag"));
+      if (et.empty()) et = strip_etag_quotes(resp.header("ETag"));
+      *etag_out = std::move(et);
+    }
+    if (mtime_out) {
+      std::string lm = s3_extract_xml_tag(resp.body, "LastModified");
+      if (!lm.empty()) (void)parse_rfc3339(lm, mtime_out);
+    }
+    return 0;
+  }
+
+  int delete_single_key(const std::string &key) {
+    SdkStageGuard stage(SdkRequestStage::kRemoteDelete);
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kDelete, key, /*bucket_only=*/false, {}, {}, {},
+                    nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, nullptr, &resp);
+    if (r < 0) return r;
+    if (resp.ok() || resp.status == 404) return 0;
+    return map_s3_error("DELETE", key, resp);
+  }
+
+  int delete_keys_batch(const std::vector<std::string> &keys) {
+    size_t pos = 0;
+    while (pos < keys.size()) {
+      size_t end = std::min(keys.size(), pos + kS3DeleteBatchMax);
+      std::string xml = "<Delete><Quiet>true</Quiet>";
+      for (size_t i = pos; i < end; i++) {
+        xml += "<Object><Key>";
+        xml += s3_xml_escape(keys[i]);
+        xml += "</Key></Object>";
+      }
+      xml += "</Delete>";
+
+      std::vector<HttpHeader> hdrs = {
+          {"Content-Type", "application/xml"},
+          {"Content-MD5", s3_md5_base64(xml)},
+      };
+      HttpResponse resp;
+      int r = send_s3(HttpMethod::kPost, "", /*bucket_only=*/true,
+                      {{"delete", ""}}, hdrs, xml, nullptr, 0, 0, nullptr,
+                      /*allow_retry=*/true, /*allow_unsigned=*/false, nullptr,
+                      &resp);
+      if (r < 0) return r;
+      if (!resp.ok()) return map_s3_error("POST", "?delete", resp);
+
+      std::vector<S3DeleteError> errs;
+      s3_parse_delete_errors_xml(resp.body, &errs);
+      for (const auto &e : errs) {
+        if (e.code == "NoSuchKey") continue;
+        LOG_ERROR("s3 delete_batch failed for key `: ` (`)", e.key, e.code,
+                  e.message);
+        return map_s3_error_code(e.code, 500);
+      }
+      pos = end;
+    }
+    return 0;
+  }
+
+  int list_all_keys_under_prefix(const std::string &prefix,
+                                 std::vector<std::string> *keys_out) {
+    keys_out->clear();
+    std::string token;
+    while (true) {
+      std::vector<std::pair<std::string, std::string>> query = {
+          {"list-type", "2"},
+          {"encoding-type", "url"},
+          {"max-keys", "1000"},
+          {"prefix", prefix},
+      };
+      if (!token.empty()) {
+        query.emplace_back("continuation-token", token);
+      }
+      HttpResponse resp;
+      int r = send_s3(HttpMethod::kGet, "", /*bucket_only=*/true, query, {}, {},
+                      nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                      /*allow_unsigned=*/false, nullptr, &resp);
+      if (r < 0) return r;
+      if (!resp.ok()) return map_s3_error("GET", prefix, resp);
+
+      S3ListV2Result parsed;
+      if (!s3_parse_list_v2_xml(resp.body, &parsed)) return -EIO;
+      for (auto &obj : parsed.objects) {
+        keys_out->push_back(std::move(obj.key));
+      }
+      if (!parsed.is_truncated || parsed.next_continuation_token.empty()) {
+        break;
+      }
+      token = std::move(parsed.next_continuation_token);
+    }
+    return 0;
+  }
+
+  bool is_auth_error(const HttpResponse & /*resp*/) const override {
+    // S3 uses static AWS4-HMAC-SHA256 credentials (no OAuth token refresh).
+    return false;
+  }
+
+  bool is_rate_limited(const HttpResponse &resp) const override {
+    if (resp.status == 429) return true;
+    if (resp.status == 503 && !resp.body.empty()) {
+      std::string code = s3_extract_error_code(resp.body);
+      return code == "SlowDown" || code == "Throttling";
+    }
+    return false;
+  }
+
+  bool should_abort_retry(const HttpRequest & /*req*/,
+                          const HttpResponse &resp) const override {
+    // In multi-endpoint mode, send_s3() owns the retry/failover loop so each
+    // retry rotates to the next endpoint and re-signs with its Host header.
+    return endpoints_.size() > 1 &&
+           (is_rate_limited(resp) || is_retryable(resp));
+  }
+
+  int map_s3_error_code(std::string_view code, int http_status) const {
+    if (code == "NoSuchKey" || code == "NoSuchBucket" || code == "NotFound" ||
+        code == "NoSuchUpload") {
+      return -ENOENT;
+    }
+    if (code == "AccessDenied" || code == "InvalidAccessKeyId" ||
+        code == "SignatureDoesNotMatch" || code == "AccountProblem" ||
+        code == "ExpiredToken") {
+      return -EACCES;
+    }
+    if (code == "EntityTooLarge") return -EFBIG;
+    if (code == "PreconditionFailed") return -ESTALE;
+    if (code == "SlowDown" || code == "ServiceUnavailable" ||
+        code == "Throttling") {
+      return -EAGAIN;
+    }
+    if (code == "InvalidArgument" || code == "InvalidPart" ||
+        code == "EntityTooSmall" || code == "MalformedXML") {
+      return -EINVAL;
+    }
+    return http_status_to_errno(http_status);
+  }
+
+  int map_s3_error(const char *verb, std::string_view key,
+                   const HttpResponse &resp) const {
+    std::string code = s3_extract_error_code(resp.body);
+    std::string raw_msg = s3_extract_xml_tag(resp.body, "Message");
+    std::string safe_msg = diagnostic_log::sanitize(raw_msg, 256);
+    int err = map_s3_error_code(code, resp.status);
+    if (err != -ENOENT) {
+      LOG_WARN("s3 ` `/` failed: HTTP ` code='`' msg='`' (errno=`)", verb,
+               cfg_.s3_bucket, key, resp.status, code, safe_msg, -err);
+    }
+    return err;
+  }
+
+  int error_from_response(const HttpRequest &req,
+                          const HttpResponse &resp) const override {
+    return map_s3_error(http_method_name(req.method), redact_url(req.url),
+                        resp);
+  }
+
+  std::shared_ptr<CloudProviderShared> provider_shared_;
+  std::vector<S3ParsedEndpoint> endpoints_;
+  std::string prefix_slash_;
+  std::atomic<uint64_t> local_cursor_{0};
+  std::atomic<uint64_t> local_token_seq_{0};
+  uint64_t min_part_size_ = kS3MinPartBytes;
+  uint64_t test_part_size_override_ = 0;
+
+  std::mutex key_mu_;
+  std::string cached_date_stamp_;
+  uint64_t cached_cred_hash_ = 0;
+  uint8_t cached_signing_key_[32] = {};
+  bool cached_key_valid_ = false;
+  uint64_t multipart_copy_threshold_ = kS3MaxSinglePutBytes;
+  std::shared_ptr<HazardCredentialStore> creds_;
+};
+
+class S3StreamingUploadHandle final : public StreamingUploadHandle {
+ public:
+  S3StreamingUploadHandle(S3Api *api, std::string item_id,
+                          std::string parent_id, std::string name,
+                          std::string key, uint64_t chunk_size,
+                          std::vector<HttpHeader> preserved_hdrs = {})
+      : api_(api),
+        item_id_(std::move(item_id)),
+        parent_id_(std::move(parent_id)),
+        name_(std::move(name)),
+        key_(std::move(key)),
+        chunk_size_(chunk_size),
+        started_at_(time(nullptr)),
+        preserved_hdrs_(std::move(preserved_hdrs)),
+        min_deferred_parts_(
+            std::min<uint32_t>(api ? api->cfg_.streaming_upload_min_parts : 0,
+                               16)),
+        max_inflight_(std::clamp<size_t>(
+            api ? api->cfg_.upload_concurrency : 4, 2, 16)) {
+    buf_.reserve(
+        static_cast<size_t>(std::min<uint64_t>(chunk_size_, 16ULL * 1024 * 1024)));
+  }
+
+  ~S3StreamingUploadHandle() override {
+    abort();
+  }
+
+  uint64_t chunk_size() const override {
+    return chunk_size_;
+  }
+
+  uint64_t uploaded_bytes() const override {
+    return uploaded_bytes_;
+  }
+
+  int write_chunk(const void *data, size_t len, bool is_final,
+                  DriveItem *out) override {
+    if (aborted_ || finished_) return -EINVAL;
+    if (len > 0 && data != nullptr) {
+      buf_.append(static_cast<const char *>(data), len);
+    }
+
+    // P0-3 (TosFuse deferred multipart): Buffer up to min_deferred_parts_ full
+    // chunks before initiating MPU. Files whose total size stays within
+    // min_deferred_parts_ chunks complete in ONE single-shot PUT (0
+    // CreateMultipartUpload / CompleteMultipartUpload RTTs).
+    if (!multipart_started_ && min_deferred_parts_ > 0) {
+      while (buf_.size() >= chunk_size_ &&
+             deferred_parts_.size() < min_deferred_parts_) {
+        std::string chunk;
+        if (buf_.size() == chunk_size_) {
+          chunk = std::move(buf_);
+          buf_.clear();
+        } else {
+          chunk.assign(buf_.data(), static_cast<size_t>(chunk_size_));
+          buf_.erase(0, static_cast<size_t>(chunk_size_));
+        }
+        deferred_bytes_ += chunk.size();
+        deferred_parts_.push_back(std::move(chunk));
+      }
+
+      if (deferred_parts_.size() >= min_deferred_parts_ && !buf_.empty()) {
+        // Strictly exceeded min_deferred_parts_ chunks: promote to multipart now
+        // so streaming parts overlap across endpoints.
+        int pr = promote_deferred_to_multipart();
+        if (pr < 0) return pr;
+      } else if (is_final) {
+        const uint64_t total_buffered = deferred_bytes_ + buf_.size();
+        if (total_buffered <= kS3MaxSinglePutBytes) {
+          std::string single_body;
+          if (deferred_parts_.empty()) {
+            single_body = std::move(buf_);
+            buf_.clear();
+          } else {
+            single_body.reserve(static_cast<size_t>(total_buffered));
+            for (const auto &p : deferred_parts_) {
+              single_body.append(p);
+            }
+            single_body.append(buf_);
+            deferred_parts_.clear();
+            deferred_bytes_ = 0;
+            buf_.clear();
+          }
+          HttpResponse resp;
+          std::vector<HttpHeader> hdrs = preserved_hdrs_;
+          if (!has_header_ci(hdrs, "Content-Type")) {
+            hdrs.push_back({"Content-Type", infer_mime_type(name_)});
+          }
+          if (!has_header_ci(hdrs, "x-amz-meta-btime")) {
+            hdrs.push_back({"x-amz-meta-btime", std::to_string(started_at_)});
+          }
+          int r = api_->send_s3(HttpMethod::kPut, key_, /*bucket_only=*/false,
+                                {}, hdrs, single_body, nullptr, 0, 0, nullptr,
+                                /*allow_retry=*/true, /*allow_unsigned=*/true,
+                                nullptr, &resp);
+          if (r < 0) return r;
+          if (!resp.ok()) return api_->map_s3_error("PUT", key_, resp);
+
+          uploaded_bytes_ += total_buffered;
+          finished_ = true;
+          if (api_->provider_shared_ && total_buffered >= chunk_size_) {
+            api_->provider_shared_->s3_deferred_single_puts.fetch_add(
+                1, std::memory_order_relaxed);
+          }
+          if (out) {
+            *out = api_->build_uploaded_item(
+                item_id_, parent_id_, name_, uploaded_bytes_,
+                strip_etag_quotes(resp.header("ETag")), started_at_);
+          }
+          return 0;
+        }
+        // Exceeds 5 GiB single PUT ceiling: promote to multipart.
+        int pr = promote_deferred_to_multipart();
+        if (pr < 0) return pr;
+      } else {
+        return 0;
+      }
+    }
+
+    // Fast path (min_deferred_parts_ == 0): entire file completes before
+    // starting multipart -> single-shot PUT with zero MPU RTTs.
+    if (is_final && !multipart_started_ &&
+        buf_.size() <= kS3MaxSinglePutBytes) {
+      HttpResponse resp;
+      std::vector<HttpHeader> hdrs = preserved_hdrs_;
+      if (!has_header_ci(hdrs, "Content-Type")) {
+        hdrs.push_back({"Content-Type", infer_mime_type(name_)});
+      }
+      if (!has_header_ci(hdrs, "x-amz-meta-btime")) {
+        hdrs.push_back({"x-amz-meta-btime", std::to_string(started_at_)});
+      }
+      int r = api_->send_s3(HttpMethod::kPut, key_, /*bucket_only=*/false, {},
+                            hdrs, buf_, nullptr, 0, 0, nullptr,
+                            /*allow_retry=*/true, /*allow_unsigned=*/true,
+                            nullptr, &resp);
+      if (r < 0) return r;
+      if (!resp.ok()) return api_->map_s3_error("PUT", key_, resp);
+
+      uploaded_bytes_ += buf_.size();
+      finished_ = true;
+      if (out) {
+        *out = api_->build_uploaded_item(
+            item_id_, parent_id_, name_, uploaded_bytes_,
+            strip_etag_quotes(resp.header("ETag")), started_at_);
+      }
+      buf_.clear();
+      return 0;
+    }
+
+    // Flush full chunks via S3 UploadPart.
+    while (buf_.size() >= chunk_size_) {
+      int r = flush_part(chunk_size_);
+      if (r < 0) return r;
+    }
+
+    if (!is_final) return 0;
+
+    // Finalize multipart upload: flush remaining tail bytes (S3 permits a
+    // final part smaller than 5 MiB), drain all async inflight parts, and
+    // CompleteMultipartUpload.
+    if (!buf_.empty()) {
+      int r = flush_part(buf_.size());
+      if (r < 0) {
+        (void)drain_all_inflight();
+        abort();
+        return r;
+      }
+    }
+    int drain_r = drain_all_inflight();
+    if (drain_r < 0) {
+      abort();
+      return drain_r;
+    }
+    if (!multipart_started_) {
+      // Defensive: empty final call without multipart.
+      return -EINVAL;
+    }
+    std::string final_etag;
+    int r = api_->complete_multipart(key_, upload_id_, part_etags_, nullptr,
+                                     &final_etag);
+    if (r < 0 && api_->cfg_.s3_verify_ambiguous_complete &&
+        is_ambiguous_complete_error(r)) {
+      if (api_->verify_ambiguous_complete(key_, uploaded_bytes_, upload_token_,
+                                          part_etags_, nullptr, &final_etag)) {
+        r = 0;
+      }
+    }
+    if (r < 0) {
+      abort();
+      return r;
+    }
+    finished_ = true;
+    upload_id_.clear();
+    if (out) {
+      *out = api_->build_uploaded_item(item_id_, parent_id_, name_,
+                                       uploaded_bytes_, final_etag,
+                                       started_at_);
+    }
+    return 0;
+  }
+
+  void abort() override {
+    if (aborted_ || finished_) return;
+    aborted_ = true;
+    part_versions_.bump_upload_generation();
+    (void)drain_all_inflight();
+    if (multipart_started_ && !upload_id_.empty()) {
+      api_->abort_multipart(key_, upload_id_);
+      upload_id_.clear();
+    }
+    deferred_parts_.clear();
+    deferred_bytes_ = 0;
+    buf_.clear();
+  }
+
+ private:
+  struct InflightPart {
+    std::shared_ptr<std::string> body;
+    uint32_t part_num = 0;
+    std::string etag;
+    int err = 0;
+    photon::join_handle *jh = nullptr;
+  };
+
+  int drain_oldest_inflight() {
+    if (inflight_.empty()) return 0;
+    auto st = std::move(inflight_.front());
+    inflight_.pop_front();
+    if (st->jh) {
+      photon::thread_join(st->jh);
+      st->jh = nullptr;
+    }
+    if (st->err < 0) return st->err;
+    auto [ug, pg] = part_versions_.snapshot_part(st->part_num);
+    (void)part_versions_.try_commit_part(st->part_num, ug, pg, st->etag);
+    part_etags_.push_back(std::move(st->etag));
+    uploaded_bytes_ += st->body->size();
+    return 0;
+  }
+
+  int drain_all_inflight() {
+    int first_err = 0;
+    while (!inflight_.empty()) {
+      int r = drain_oldest_inflight();
+      if (r < 0 && first_err == 0) first_err = r;
+    }
+    return first_err;
+  }
+
+  int ensure_multipart_started() {
+    if (multipart_started_) return 0;
+    if (api_->cfg_.s3_verify_ambiguous_complete) {
+      upload_token_ = api_->next_upload_token();
+    }
+    int r = api_->initiate_multipart(key_, name_, started_at_, upload_token_,
+                                     preserved_hdrs_, nullptr, &upload_id_);
+    if (r < 0) return r;
+    multipart_started_ = true;
+    return 0;
+  }
+
+  int promote_deferred_to_multipart() {
+    int r = ensure_multipart_started();
+    if (r < 0) return r;
+    const size_t n = deferred_parts_.size();
+    if (n == 0) return 0;
+
+    std::vector<std::string> etags(n);
+    const size_t base_part = part_etags_.size();
+    const size_t workers = std::min<size_t>(
+        n, std::clamp<size_t>(api_->cfg_.upload_concurrency, 1, 8));
+    if (workers <= 1 || photon::CURRENT == nullptr) {
+      for (size_t i = 0; i < n; i++) {
+        uint32_t pnum = static_cast<uint32_t>(base_part + i + 1);
+        if (part_versions_.get_committed_etag(pnum, &etags[i])) {
+          continue;  // Reuse ETag already pre-uploaded during idle window.
+        }
+        int pr = api_->upload_multipart_part(
+            key_, upload_id_, pnum,
+            deferred_parts_[i], nullptr, 0, 0, nullptr, &etags[i]);
+        if (pr < 0) return pr;
+      }
+    } else {
+      std::atomic<size_t> next_i{0};
+      std::atomic<int> first_err{0};
+      std::vector<photon::join_handle *> handles;
+      handles.reserve(workers);
+      for (size_t w = 0; w < workers; w++) {
+        handles.push_back(photon::thread_enable_join(
+            photon::thread_create11([&]() {
+              while (true) {
+                if (first_err.load(std::memory_order_acquire) < 0) break;
+                size_t i = next_i.fetch_add(1, std::memory_order_relaxed);
+                if (i >= n) break;
+                uint32_t pnum = static_cast<uint32_t>(base_part + i + 1);
+                if (part_versions_.get_committed_etag(pnum, &etags[i])) {
+                  continue;
+                }
+                int pr = api_->upload_multipart_part(
+                    key_, upload_id_, pnum,
+                    deferred_parts_[i], nullptr, 0, 0, nullptr, &etags[i]);
+                if (pr < 0) {
+                  int expected = 0;
+                  first_err.compare_exchange_strong(expected, pr,
+                                                    std::memory_order_acq_rel);
+                  break;
+                }
+              }
+            })));
+      }
+      for (auto *jh : handles) {
+        if (jh) photon::thread_join(jh);
+      }
+      int err = first_err.load(std::memory_order_acquire);
+      if (err < 0) return err;
+    }
+
+    for (size_t i = 0; i < n; i++) {
+      part_etags_.push_back(std::move(etags[i]));
+    }
+    next_part_num_ += static_cast<uint32_t>(n);
+    uploaded_bytes_ += deferred_bytes_;
+    deferred_parts_.clear();
+    deferred_bytes_ = 0;
+    return 0;
+  }
+
+  int flush_part(size_t n) {
+    int r = ensure_multipart_started();
+    if (r < 0) return r;
+    auto part_body = std::make_shared<std::string>();
+    if (n == buf_.size()) {
+      *part_body = std::move(buf_);
+      buf_.clear();
+    } else {
+      part_body->assign(buf_.data(), n);
+      buf_.erase(0, n);
+    }
+
+    const uint32_t part_num = next_part_num_++;
+    // Async concurrent pipeline when running inside Photon (P3-2): overlaps
+    // up to max_inflight_ parts across all RustFS endpoints while writer
+    // continues streaming.
+    if (photon::CURRENT != nullptr && max_inflight_ > 1) {
+      while (inflight_.size() >= max_inflight_) {
+        int dr = drain_oldest_inflight();
+        if (dr < 0) return dr;
+      }
+      auto st = std::make_shared<InflightPart>();
+      st->body = std::move(part_body);
+      st->part_num = part_num;
+      const int caller_slot = InflightOpTracker::current_thread_slot();
+      S3Api *api = api_;
+      const std::string key = key_;
+      const std::string uid = upload_id_;
+      st->jh = photon::thread_enable_join(
+          photon::thread_create11([api, key, uid, st, caller_slot]() {
+            ScopedSlotAttach attach(caller_slot, false);
+            st->err = api->upload_multipart_part(
+                key, uid, st->part_num, *st->body, nullptr, 0, 0, nullptr,
+                &st->etag);
+          }));
+      inflight_.push_back(std::move(st));
+      return 0;
+    }
+
+    std::string etag;
+    r = api_->upload_multipart_part(key_, upload_id_, part_num, *part_body,
+                                    nullptr, 0, 0, nullptr, &etag);
+    if (r < 0) return r;
+    part_etags_.push_back(std::move(etag));
+    uploaded_bytes_ += part_body->size();
+    return 0;
+  }
+
+  S3Api *api_;
+  std::string item_id_;
+  std::string parent_id_;
+  std::string name_;
+  std::string key_;
+  uint64_t chunk_size_;
+  time_t started_at_;
+  std::vector<HttpHeader> preserved_hdrs_;
+  uint32_t min_deferred_parts_ = 0;
+  size_t max_inflight_ = 4;
+  std::vector<std::string> deferred_parts_;
+  uint64_t deferred_bytes_ = 0;
+  std::string buf_;
+  bool multipart_started_ = false;
+  bool finished_ = false;
+  bool aborted_ = false;
+  std::string upload_id_;
+  std::string upload_token_;
+  uint32_t next_part_num_ = 1;
+  std::deque<std::shared_ptr<InflightPart>> inflight_;
+  std::vector<std::string> part_etags_;
+  PartVersionTracker part_versions_;
+  uint64_t uploaded_bytes_ = 0;
+};
+
+int S3Api::begin_streaming_upload(
+    const std::string &parent_id, std::string_view name,
+    const DriveItem *replace_item, uint64_t /*known_total_size*/,
+    uint64_t chunk_size_hint,
+    std::unique_ptr<StreamingUploadHandle> *handle_out) {
+  if (!handle_out) return -EINVAL;
+  std::string item_id, norm_parent, eff_name;
+  bool is_replace = false;
+  if (replace_item != nullptr && !replace_item->id.empty()) {
+    item_id = normalize_item_id(replace_item->id);
+    if (item_id == "/") return -EISDIR;
+    std::string_view psv, nsv;
+    split_path(item_id, &psv, &nsv);
+    norm_parent.assign(psv.data(), psv.size());
+    eff_name.assign(nsv.data(), nsv.size());
+    is_replace = true;
+  } else {
+    if (name.empty()) return -EINVAL;
+    norm_parent = normalize_item_id(parent_id);
+    item_id = join_item_id(norm_parent, name);
+    eff_name.assign(name.data(), name.size());
+  }
+  const std::string key = item_id_to_key(item_id);
+  std::vector<HttpHeader> preserved;
+  if (is_replace && cfg_.s3_preserve_http_meta_on_replace) {
+    preserved = fetch_preserved_http_headers(key, nullptr);
+  }
+  uint64_t csz = streaming_chunk_size(chunk_size_hint);
+  *handle_out = std::make_unique<S3StreamingUploadHandle>(
+      this, item_id, norm_parent, eff_name, key, csz, std::move(preserved));
+  return 0;
+}
+
+}  // namespace
+
+std::unique_ptr<ICloudDriveApi> new_s3_api(
+    const CloudDriveConfig &cfg, std::shared_ptr<OAuthTokenManager> tokens,
+    std::unique_ptr<IHttpTransport> transport,
+    std::shared_ptr<CloudProviderShared> provider_shared) {
+  return std::make_unique<S3Api>(cfg, std::move(tokens), std::move(transport),
+                                 std::move(provider_shared));
+}
+
+void set_s3_min_part_size_for_test(ICloudDriveApi *api, uint64_t bytes) {
+  if (!api) return;
+  auto *s3 = dynamic_cast<S3Api *>(api);
+  if (s3) s3->set_min_part_size_for_test(bytes);
+}
+
+void set_s3_multipart_copy_threshold_for_test(ICloudDriveApi *api,
+                                              uint64_t bytes) {
+  if (!api) return;
+  auto *s3 = dynamic_cast<S3Api *>(api);
+  if (s3) s3->set_multipart_copy_threshold_for_test(bytes);
+}
+
+}  // namespace clouddrive
+}  // namespace OssFileSystem

@@ -1,0 +1,2061 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "fs.h"
+
+#include <fcntl.h>
+#include <gflags/gflags.h>
+#include <linux/fs.h>
+#include <photon/common/iovector.h>
+#include <photon/common/utility.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <queue>
+#include <thread>
+
+#include "common/cgroup_mem.h"
+#include "common/fuse.h"
+#include "common/macros.h"
+#include "common/utils.h"
+#include "disk_cache.h"
+#include "error_codes.h"
+#include "file.h"
+#include "file_hdfs.h"
+#include "mem_cache.h"
+#include "metric/metrics.h"
+#include "random_write_context.h"
+
+#include "fs_internal.h"
+
+namespace OssFileSystem {
+
+const uint64_t TEMP_NODEID = std::numeric_limits<uint64_t>::max();
+
+
+// ********************* internal functions *********************
+int OssFs::stat_remote(std::string_view path, struct stat *stbuf,
+                       CompactEtag *etag) {
+  std::string raw_etag;
+  int r = PERFORM_BACKGROUND_OBJ_REQUEST(this, stat, path, stbuf,
+                                         etag != nullptr ? &raw_etag : nullptr);
+  if (r == 0 && etag != nullptr) {
+    etag->assign(raw_etag);
+  }
+  return r;
+}
+
+int OssFs::lookup_try_local_attr_cache(
+    DirInode *parent_inode, std::string_view name, const std::string &full_path,
+    struct stat *stbuf, struct Attribute *old_attr, CompactEtag *old_etag) {
+  Inode *child_inode = parent_inode->find_child_node(name);
+  if (child_inode != nullptr) {
+    std::unique_lock<std::shared_mutex> cl(child_inode->inode_lock);
+    if (!(child_inode->is_stale)) {
+      // Case 1: cache hit (is dirty or not expired).
+      if (child_inode->is_attr_valid(options_.attr_timeout)) {
+        // Exclusive with forget (if (lookup_cnt == 0)
+        // staged_inodes_cache_->insert()).
+        increment_inode_lookupcnt(child_inode, parent_inode->nodeid, name);
+        child_inode->fill_statbuf(stbuf);
+        return 0;
+      }
+
+      if (old_attr) *old_attr = child_inode->attr;
+      if (old_etag) *old_etag = get_inode_etag(child_inode);
+    }
+  }
+
+  if (negative_cache_ && negative_cache_->exists(full_path)) {
+    NegativeCache::lookup_cache_hit_cnt_++;
+    LOG_EVERY_N(1000, ALOG_INFO, "Lookup: negative cache hit `",
+                NegativeCache::lookup_cache_hit_cnt_.load());
+    return -ENOENT;
+  }
+
+  return -E_CONTINUE_LOOKUP;
+}
+
+int OssFs::lookup_get_remote_attr(DirInode *parent_inode, std::string_view name,
+                                  const std::string &full_path,
+                                  struct stat *stbuf, CompactEtag *remote_etag,
+                                  time_t *attr_time) {
+  int r = 0;
+  if (lookup_from_staged_cache_if_enabled(parent_inode->nodeid, name, stbuf,
+                                          remote_etag, attr_time)) {
+    r = -E_LOOKUP_FROM_STAGED_CACHE;
+  } else {
+    FAULT_INJECTION(FI_Lookup_Oss_Failure, [&]() { r = -EIO; });
+    if (r < 0) return r;
+
+    FAULT_INJECTION(FI_Lookup_Delay_Before_Getting_OSS_Response, []() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2 * 1000));
+    });
+
+    r = stat_remote(full_path, stbuf, remote_etag);
+    *attr_time = time(0);
+  }
+
+  FAULT_INJECTION(FI_Lookup_Delay_After_Getting_Remote_attr, []() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2 * 1000));
+  });
+  return r;
+}
+
+int OssFs::lookup_update_local_cache(
+    DirInode *parent_inode, std::string_view name, bool acquire_write_path_lock,
+    Inode *wlocked_inode, const std::string &full_path,
+    const struct Attribute &old_attr, const CompactEtag &old_etag,
+    int req_status, struct stat *stbuf, const CompactEtag &remote_etag) {
+  Inode *child_inode = parent_inode->find_child_node(name);
+  int r = req_status;
+  if (r == -E_LOOKUP_FROM_STAGED_CACHE) {
+    if (child_inode) {
+      std::unique_lock<std::shared_mutex> cl(child_inode->inode_lock);
+
+      if (!(child_inode->is_stale)) {
+        increment_inode_lookupcnt(child_inode, parent_inode->nodeid, name);
+        child_inode->fill_statbuf(stbuf);
+        return 0;
+      }
+    }
+    return -E_CONTINUE_LOOKUP;
+  }
+
+  // Update inode accoding to the OSS response.
+  if (child_inode) {
+    std::unique_lock<std::shared_mutex> cl(child_inode->inode_lock);
+    if (!(child_inode->is_stale)) {  // active child
+      // !!! Needs to handle file/dir change here. Mark the old inode as stale
+      // and create a new one. FUSE kernel can handle this.
+      if (r == 0) {
+        InodeType new_type = Inode::mode_to_inode_type(stbuf->st_mode);
+        if (child_inode->type != new_type) {
+          LOG_ERROR("inode type changed for ` from ` to `", full_path,
+                    Inode::inode_type_to_string(child_inode->type),
+                    Inode::inode_type_to_string(new_type));
+          r = -ENOENT;  // just go through the reverse delete process
+        }
+      }
+      if (r < 0) {
+        // Case 2: local inode is expired, and the file does not exist on OSS,
+        //         try to mark this active child as stale.
+        if (r == -ENOENT) {
+          if (old_attr == child_inode->attr &&
+              old_etag.equals(get_inode_etag(child_inode))) {
+            if (child_inode->is_dir() && options_.allow_rename_dir &&
+                options_.allow_mark_dir_stale_recursively &&
+                !static_cast<DirInode *>(child_inode)->is_dir_empty()) {
+              if (!acquire_write_path_lock) {
+                return -E_WRITE_PATH_NEEDED;
+              }
+              // acquire_write_path_lock == true
+              // We need to make sure the write path lock is held in the case of
+              // dir.
+              if (wlocked_inode) {
+                RELEASE_ASSERT(wlocked_inode == child_inode);
+                mark_inode_stale_if_needed(child_inode, true);
+                LOG_DEBUG("mark inode stale recursively for dir `:` `",
+                          parent_inode->nodeid, name, full_path);
+              } else {
+                // Do nothing. This means that the child inode is newly
+                // created after we get the path lock, so we can just ignore
+                // this new inode!!!
+              }
+            } else {
+              mark_inode_stale_if_needed(child_inode, false /*no effect*/);
+            }
+          }
+
+          if (negative_cache_) negative_cache_->insert(full_path);
+        }
+
+        LOG_ERROR("[lookup] fail to stat from cloud. path ` with error `",
+                  full_path, r);
+        return r;
+      }
+
+      // Case 3: update the active child's attr.
+      increment_inode_lookupcnt(child_inode, parent_inode->nodeid, name);
+      if (old_attr == child_inode->attr &&
+          old_etag.equals(get_inode_etag(child_inode))) {
+        apply_remote_stat(child_inode, stbuf, remote_etag);
+      }
+
+      child_inode->fill_statbuf(stbuf);
+      return 0;
+    } else {
+      // The child is stale and it's found in the cloud. we need to create its
+      // inode locally.
+    }
+  }  // if child inode is not null
+
+  if (r < 0) {
+    // Since OSS returned error, we should remove the staged cache in case the
+    // next lookup hits the staged cache, causing users' misunderstanding.
+    rm_from_staged_cache_if_needed(parent_inode->nodeid, name);
+
+    if (r != -ENOENT) {
+      LOG_ERROR("[lookup] fail to stat from cloud. path ` with error `",
+                full_path, r);
+    } else {
+      if (negative_cache_) negative_cache_->insert(full_path);
+    }
+    return r;
+  }
+
+  return -E_CONTINUE_LOOKUP;
+}
+
+// With parent's wlock held outside.
+void OssFs::lookup_create_new_inode(DirInode *parent_inode,
+                                    std::string_view name,
+                                    const CompactEtag &remote_etag,
+                                    const uint64_t allocated_nodeid,
+                                    struct stat *stbuf, time_t *attr_time) {
+  bool is_dir = S_ISDIR(stbuf->st_mode);
+  if (is_dir && get_backend_type() == IObjStore::StorageBackend::kOSS) {
+    // OSS SDK returns epoch 0 for dir mtime. Use current time instead.
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    stbuf->st_mtim = now;
+  }
+
+  uint64_t parent = parent_inode->nodeid;
+  Inode *child_inode = create_new_inode(
+      allocated_nodeid, name, stbuf->st_size, stbuf->st_mtim, stbuf->st_atim,
+      Inode::mode_to_inode_type(stbuf->st_mode), false, parent, parent_inode,
+      remote_etag, stbuf->st_mode & kPermMask, stbuf->st_uid, stbuf->st_gid);
+
+  // A new inode may be created and forgotten and inserted to the staged cache
+  // after lookup_try_local_attr_cache and before lookup_update_local_cache, so
+  // we also need to try to remove it from the staged cache.
+  increment_inode_lookupcnt(child_inode, parent, name);
+  child_inode->update_attr(stbuf->st_size, stbuf->st_mtim, stbuf->st_atim);
+  child_inode->fill_statbuf(stbuf);
+
+  if (attr_time) child_inode->attr_time = *attr_time;
+
+  {
+    std::lock_guard<std::mutex> l(inodes_map_lck_);
+    // If this is the case that we are overwriting an existing node with same
+    // name, it's possbile we will break the path which has been acquired.
+    add_new_inode_to_global_map(child_inode);
+    parent_inode->add_child_node(child_inode);
+  }
+}
+
+int OssFs::lookup_with_inode_ref(DirInode *parent_inode, std::string_view name,
+                                 const std::string &full_path,
+                                 bool with_write_path_lock,
+                                 Inode *wlocked_inode, struct stat *stbuf) {
+  struct Attribute old_attr;
+  CompactEtag old_etag;
+  CompactEtag remote_etag;
+  time_t attr_time = 0;
+
+  int r = 0;
+  {
+    std::shared_lock<std::shared_mutex> pl(parent_inode->inode_lock);
+    if (parent_inode->is_stale) return -ESTALE;
+    r = lookup_try_local_attr_cache(parent_inode, name, full_path, stbuf,
+                                    &old_attr, &old_etag);
+    if (r != -E_CONTINUE_LOOKUP) return r;
+  }
+
+  r = lookup_get_remote_attr(parent_inode, name, full_path, stbuf, &remote_etag,
+                             &attr_time);
+  bool lookup_from_staged_cache = (r == -E_LOOKUP_FROM_STAGED_CACHE);
+
+  std::unique_lock<std::shared_mutex> pl(parent_inode->inode_lock);
+  if (parent_inode->is_stale) {
+    LOG_ERROR("parent ` becomes stale", parent_inode->nodeid);
+    return -ESTALE;
+  }
+
+  r = lookup_update_local_cache(parent_inode, name, with_write_path_lock,
+                                wlocked_inode, full_path, old_attr, old_etag, r,
+                                stbuf, remote_etag);
+  if (r != -E_CONTINUE_LOOKUP) return r;
+
+  // Child inode does not exist, or is stale. When reaching here, the
+  // child inode must be stale or not exist, and we need to create a new inode.
+  uint64_t allocated_nodeid =
+      lookup_from_staged_cache ? stbuf->st_ino : id_manager_->next_id();
+  lookup_create_new_inode(parent_inode, name, remote_etag, allocated_nodeid,
+                          stbuf, &attr_time);
+  return 0;
+}
+
+// With inode's wlock held outside.
+void OssFs::increment_inode_lookupcnt(Inode *inode, uint64_t parent_nodeid,
+                                      std::string_view name) {
+  if (inode->lookup_cnt == 0) {
+    rm_from_staged_cache_if_needed(parent_nodeid, name);
+  }
+
+  inode->increment_lookupcnt();
+}
+
+// Common logic for create, mkdir and symlink.
+int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
+                           uint64_t *nodeid, struct stat *stbuf, void **fh,
+                           InodeType type, std::string_view link, mode_t mode,
+                           uid_t uid, gid_t gid) {
+  GET_INODE_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(parent);
+  if (name.size() > kOssfsMaxFileNameLength) return -ENAMETOOLONG;
+
+  RELEASE_ASSERT_WITH_MSG(ref.inode->is_dir(),
+                          "create: parent inode: ` is not a directory", parent);
+  DirInode *parent_inode = static_cast<DirInode *>(ref.inode);
+  int r = 0;
+
+  std::unique_lock<std::shared_mutex> pwl(parent_inode->inode_lock);
+  if (parent_inode->is_stale) return -ESTALE;
+
+  Inode *child = parent_inode->find_child_node(name);
+  if (child != nullptr) {
+    std::shared_lock<std::shared_mutex> crl(child->inode_lock);
+    if (!(child->is_stale)) {
+      LOG_ERROR("fail to create a new inode. nodeid `, ` already exists",
+                child->nodeid, name);
+      return -EEXIST;
+    }
+    // It's OK that the stale child is erased from the
+    // parent_inode->children, since it still is in the
+    // global map waiting for an upcoming forget req.
+    std::lock_guard<std::mutex> l(inodes_map_lck_);
+    parent_inode->erase_child_node(name, child->nodeid);
+  }
+
+  auto full_path = ref.inode_path;  // parent path
+  if (full_path.back() != '/') full_path.append("/");
+  full_path.append(name.data(), name.size());
+
+  // Not found in negative cache, look it up on the cloud.
+  if (!negative_cache_ || !negative_cache_->exists(full_path)) {
+    if (negative_cache_) {
+      LOG_WARN("parent: `, full_path `, negative cache miss", parent,
+               full_path);
+    }
+
+    if (exists_in_staged_cache(parent, name)) return -EEXIST;
+
+    // Not exists at local, or is expired.
+    struct stat st;
+    r = stat_remote(full_path, &st, nullptr);
+    if (r == 0) {
+      return -EEXIST;
+    } else if (r != -ENOENT) {
+      LOG_ERROR("fail to stat from cloud, path ` with error `", full_path, r);
+      return r;
+    }
+  } else {
+    NegativeCache::create_cache_hit_cnt_++;
+  }
+
+  total_create_cnt_++;
+  LOG_EVERY_N(1000, ALOG_INFO, "total create cnt: `, negative cache hit cnt: `",
+              total_create_cnt_.load(),
+              NegativeCache::create_cache_hit_cnt_.load());
+
+  size_t file_size = 0;
+  if (type == InodeType::kDir) {
+    iovec iov{nullptr, 0};
+    uint64_t expected_crc64 = 0;
+    r = PERFORM_BACKGROUND_OBJ_REQUEST(this, put_object,
+                                       add_backslash(full_path), &iov, 1,
+                                       &expected_crc64, mode & kPermMask);
+    if (r < 0) {
+      LOG_ERROR("fail to mkdir from cloud. path ` with error `", full_path, r);
+      return r;
+    }
+  } else if (type == InodeType::kSymlink) {
+    r = PERFORM_BACKGROUND_OBJ_REQUEST(this, put_symlink, full_path, link);
+    if (r < 0) {
+      LOG_ERROR("fail to create symlink from cloud. path ` link ` with error `",
+                full_path, link, r);
+      return r;
+    }
+    file_size = r;
+  } else {
+    // kFile
+    if (fh == nullptr) {
+      // mknod: create empty file on backend immediately.
+      iovec iov{nullptr, 0};
+      uint64_t expected_crc64 = 0;
+      r = PERFORM_BACKGROUND_OBJ_REQUEST(this, put_object, full_path, &iov, 1,
+                                         &expected_crc64, mode & kPermMask);
+      if (r < 0) {
+        LOG_ERROR("mknod: put_object failed, path `, r: `", full_path, r);
+        return r;
+      }
+    }
+    // creat (fh != nullptr): empty body, upload delayed to flush().
+  }
+
+  struct timespec now;
+  clock_gettime(CLOCK_REALTIME, &now);
+  Inode *child_inode;
+  child_inode = create_new_inode(id_manager_->next_id(), name, file_size, now,
+                                 now, type, false, parent, parent_inode,
+                                 CompactEtag{}, mode & kPermMask, uid, gid);
+
+  // A create request is equivalent to mknod + open, so we need to open the
+  // regular file here. For mknod (fh == nullptr), skip file handle creation.
+  if (type == InodeType::kFile) {
+    FileInode *child_file_inode = static_cast<FileInode *>(child_inode);
+    // Attach shared inode BlockCache on creation so newly created files do not
+    // miss the shared cache layer until a later open() (H14).
+    if (!child_file_inode->cache) {
+      child_file_inode->cache = create_inode_cache(file_size);
+    }
+    if (fh != nullptr) {
+      auto file_handle = create_file_handle(full_path, child_file_inode,
+                                            flags | O_CREAT, mode & kPermMask);
+      r = file_handle->open();  // this will never return error.
+      if (r < 0) {
+        LOG_ERROR("fail to open file after create. path ` with error `",
+                  full_path, r);
+        file_handle->release();
+        delete child_inode;
+        return r;
+      }
+
+      *fh = file_handle;
+      child_file_inode->open_ref_cnt++;
+    }
+  }
+
+  *nodeid = child_inode->nodeid;
+  LOG_DEBUG("create nodeid `", *nodeid);
+
+  memset(stbuf, 0, sizeof(struct stat));
+  child_inode->fill_statbuf(stbuf);
+
+  // Staged cache may just be timeout, erase it.
+  increment_inode_lookupcnt(child_inode, parent, name);
+
+  {
+    std::lock_guard<std::mutex> l(inodes_map_lck_);
+    add_new_inode_to_global_map(child_inode);
+    parent_inode->add_child_node_directly(child_inode);
+  }
+
+  if (negative_cache_) negative_cache_->erase(full_path);
+
+  if (options_.hdfs_set_owner_on_create && is_hdfs_mode()) {
+    int r2 =
+        PERFORM_BACKGROUND_OBJ_REQUEST(this, set_owner, full_path, uid, gid,
+                                       IObjStore::kSetUid | IObjStore::kSetGid);
+    if (r2 < 0) {
+      LOG_WARN("set_owner on create failed, path: `, uid: `, gid: `, r: `",
+               full_path, uid, gid, r2);
+    }
+  }
+
+  return 0;
+}
+
+int OssFs::get_one_list_results(std::string_view full_path,
+                                std::vector<ObjDirent> &results,
+                                std::string &marker) {
+  results.clear();
+  return PERFORM_BACKGROUND_OBJ_REQUEST(this, list_dir, full_path, results,
+                                        &marker);
+}
+
+// Mint a new inode if it doesn't exist based on the given results.
+// Not increment lookup_cnt.
+void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
+                                       OssDirHandle *dh) {
+  std::vector<ObjDirent> ents;
+  dh->get_cur_list_res(ents);
+  for (size_t i = dh->get_list_pos(); i < ents.size(); i++) {
+    const auto &oss_ent = ents[i];
+
+    uint64_t allocated_nodeid = 0;
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    InodeType inode_type = Inode::dirent_type_to_inode_type(oss_ent.type());
+    st.st_mode = Attribute::get_default_full_mode(inode_type);
+    st.st_size = oss_ent.size();
+    st.st_mtim = oss_ent.mtime();
+    st.st_atim = oss_ent.atime();
+
+    Inode *child_inode = parent_inode->find_child_node(oss_ent.name());
+    // Update the attr of the existing non-stale children.
+    if (child_inode != nullptr) {
+      std::unique_lock<std::shared_mutex> cl(child_inode->inode_lock);
+      if (child_inode->type != inode_type) {
+        LOG_ERROR("inode type changed for `:` from ` to `",
+                  parent_inode->nodeid, oss_ent.name(),
+                  Inode::inode_type_to_string(child_inode->type),
+                  Inode::inode_type_to_string(inode_type));
+        mark_inode_stale_if_needed(child_inode, false /*non recursively*/);
+      }
+
+      if (!(child_inode->is_stale)) {
+        // The list probe reports permission and owner outside st; fold them in.
+        st.st_mode = (child_inode->get_mode() & ~kPermMask) |
+                     (oss_ent.mode() & kPermMask);
+        st.st_uid = oss_ent.uid();
+        st.st_gid = oss_ent.gid();
+        try_update_inode_attr_from_list(child_inode, &st, oss_ent.etag());
+        // Add an extra lookup_cnt to prevent this child_inode from being
+        // forgot. Make sure inodes with extra lookup_cnt are all in the
+        // pending_fill_nodeids_. Make sure one child_inode's lookup are not
+        // incremented extraly twice.
+        if (dh->insert_pending_fill_nodeids(child_inode->nodeid)) {
+          // There are both a file and a non-empty dir in the bucket, and the
+          // dir's inode is constructed first. When the file's inode is to be
+          // constructed, the dir's inode will not be marked stale since it's
+          // non-empty. In this case, this child_inode may be inserted twice,
+          // and we need to avoid its lookup_cnt from being incremented twice.
+          increment_inode_lookupcnt(child_inode, parent_inode->nodeid,
+                                    oss_ent.name());
+        }
+
+        continue;
+      }
+
+      std::lock_guard<std::mutex> l(inodes_map_lck_);
+      parent_inode->erase_child_node(child_inode->name, child_inode->nodeid);
+    } else {
+      struct stat stbuf;
+      memset(&stbuf, 0, sizeof(stbuf));
+      if (lookup_from_staged_cache_if_enabled(parent_inode->nodeid,
+                                              oss_ent.name(), &stbuf)) {
+        // Reuse nodeid.
+        bool is_type_changed = S_ISDIR(stbuf.st_mode) ^ S_ISDIR(st.st_mode);
+        if (!is_type_changed) {
+          allocated_nodeid = stbuf.st_ino;
+        }
+      }
+    }
+
+    if (inode_type == InodeType::kDir &&
+        get_backend_type() == IObjStore::StorageBackend::kOSS) {
+      // OSS SDK returns epoch 0 for dir mtime. Use current time instead.
+      struct timespec now;
+      clock_gettime(CLOCK_REALTIME, &now);
+      st.st_mtim = now;
+    }
+
+    if (allocated_nodeid == 0) {
+      allocated_nodeid = id_manager_->next_id();
+    }
+
+    auto new_child_node = create_new_inode(
+        allocated_nodeid, oss_ent.name(), st.st_size, st.st_mtim, st.st_atim,
+        inode_type, false, parent_inode->nodeid, parent_inode, oss_ent.etag(),
+        oss_ent.mode(), oss_ent.uid(), oss_ent.gid());
+    new_child_node->fill_statbuf(&st);
+    {
+      std::lock_guard<std::mutex> l(inodes_map_lck_);
+      add_new_inode_to_global_map(new_child_node);
+      parent_inode->add_child_node_directly(new_child_node);
+    }
+
+    // Add an extra lookup_cnt to prevent this child_inode from being forgot.
+    // Inodes with an extra lookup_cnt are all in the pending_fill_nodeids_.
+    // One child_inode's lookup_cnt are not incremented twice.
+    if (dh->insert_pending_fill_nodeids(new_child_node->nodeid)) {
+      increment_inode_lookupcnt(new_child_node, parent_inode->nodeid,
+                                oss_ent.name());
+    }
+  }
+}
+
+// Only increment the lookupcnt if this inode exists and is not stale.
+int OssFs::remember_inode_if_needed_with_fill(
+    DirInode *parent_inode, const char *name, off_t offset, OssDirHandle *odh,
+    int (*filler)(void *ctx, uint64_t nodeid, const char *name,
+                  const struct stat *stbuf, off_t off),
+    void *filler_ctx) {
+  int r = 0;
+  std::string_view name_view{name};
+  Inode *child_inode = parent_inode->find_child_node(name_view);
+
+  if (child_inode != nullptr) {
+    std::unique_lock<std::shared_mutex> cl(child_inode->inode_lock);
+    if (!(child_inode->is_stale)) {
+      struct stat stbuf;
+      memset(&stbuf, 0, sizeof(struct stat));
+      child_inode->fill_statbuf(&stbuf);
+      r = filler(filler_ctx, child_inode->nodeid, name, &stbuf, offset);
+      if (r == 0) {
+        if (!odh->erase_pending_fill_nodeids(child_inode->nodeid)) {
+          // Normally, the lookup_cnt of the inode's in pending_fill_nodeids_
+          // have been incremented before. But if there are both a file and a
+          // dir on the cloud with the same name, this entry will be filled
+          // twice. And for the second filling time, this inode is already not
+          // in the pending_fill_nodeids_, so we should increment its lookup_cnt
+          // to keep it consistent with the kernel lookup_cnt.
+          increment_inode_lookupcnt(child_inode, parent_inode->nodeid,
+                                    name_view);
+        }
+      }
+      return r;
+    }  // if child_inode is not stale
+  }    // if child inode is not null
+
+  // child inode became stale or was destroyed during readdir
+  LOG_INFO("parent `, child name ` is stale, can't be filled, skip it",
+           parent_inode->nodeid, name_view);
+  return -ESTALE;
+}
+
+// with parent's rlock held
+int OssFs::get_dirty_children(DirInode *parent_inode,
+                              std::string_view full_path,
+                              std::map<estring, ObjDirent> &dirty_children_) {
+  dirty_children_.clear();
+  parent_inode->children.for_each([&](Inode *child) {
+    std::shared_lock<std::shared_mutex> cl(child->inode_lock);
+    if (child->is_stale || child->is_dir() ||
+        !static_cast<FileInode *>(child)->is_dirty) {
+      return;
+    }
+
+    // For readdirplus, these attributes are not used actually. Attributes are
+    // obtained from the Inodes when being filled.
+    dirty_children_.emplace(
+        child->name, ObjDirent(child->name, child->attr.size, child->attr.mtime,
+                               DT_REG, get_inode_etag(child)));
+  });
+
+  return 0;
+}
+
+// with parent's wlock held
+int OssFs::refresh_dir_plus(DirInode *parent_inode, OssDirHandle *odh) {
+  int r = 0;
+  // We save current dirty children to a temporary set, in case a
+  // currently dirty child becomes clean and is in the list result (filled
+  // twice)
+  std::map<estring, ObjDirent> dirty_children;
+  if ((r = get_dirty_children(parent_inode, odh->get_full_path(),
+                              dirty_children)) != 0) {
+    return r;
+  }
+
+  // Inodes are constructed right after next() and refresh_dir() (ListObj sent)
+  // rather than constructed after being filled. Consider this case:
+  // 1. We get 100 entries (already exist locally) by ListObj.
+  // 2. Current readdir() only succeeds to fill 25 entries.
+  // 3. Unlink one of the rest 75 files.
+  // 4. The following readdir() comes, and tries to fill and construct inodes
+  // for the
+  //    rest 75 files, causing a new inode created for the file unlinked in
+  //    step 3.
+  if ((r = odh->refresh_dir(dirty_children)) != 0) {
+    return r;
+  }
+
+  FAULT_INJECTION(FI_Readdir_Delay_Before_Construct, []() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+  });
+
+  // refresh_dir will trigger listobj
+  construct_inodes_if_needed(parent_inode, odh);
+
+  FAULT_INJECTION(FI_Readdir_Delay_After_Construct_Inodes, []() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  });
+
+  return 0;
+}
+
+// parent's rlock inside
+int OssFs::refresh_dir(DirInode *parent_inode, OssDirHandle *odh) {
+  int r = 0;
+  // We save current dirty children to a temporary set, in case a
+  // currently dirty child becomes clean and is in the list result (filled
+  // twice)
+  std::map<estring, ObjDirent> dirty_children;
+  if ((r = get_dirty_children(parent_inode, odh->get_full_path(),
+                              dirty_children)) != 0) {
+    return r;
+  }
+
+  return odh->refresh_dir(dirty_children);
+}
+
+// Refresh the dir handle and move to the target offset step by step.
+int OssFs::seek_dir_plus(DirInode *parent_inode, OssDirHandle *odh,
+                         off_t target_offset, int (*is_interrupted)(void *ctx),
+                         void *interrupted_ctx, bool stateless) {
+  if (target_offset == 0) {
+    return refresh_dir_plus(parent_inode, odh);
+  }
+
+  int r = 0;
+  bool is_offset_tuned = false;
+  if (!stateless && !odh->out_of_order(target_offset, &is_offset_tuned)) {
+    if (is_offset_tuned) {
+      // TODO: constructing from the cached listing snapshot may resurrect
+      // locally deleted children as ghost inodes if a deletion landed after
+      // the snapshot. Fix with a listing-freshness guard in a future version.
+      // Since the inodes in last_response could have been forgotten, so it's
+      // necessary to construct inodes for them.
+      construct_inodes_if_needed(parent_inode, odh);
+    }
+
+    return r;
+  }
+
+  if (!stateless) {
+    // clang-format off
+    LOG_WARN(
+        "readdir out of order! dir nodeid: `, dir path: `, current offset: `, offset in handle: `",
+        parent_inode->nodeid, odh->get_full_path(), target_offset,
+        odh->telldir());
+    // clang-format on
+  }
+
+  r = refresh_dir_plus(parent_inode, odh);
+  if (r < 0) return r;
+
+  auto ent = odh->get();
+  while (ent) {
+    if (is_interrupted && is_interrupted(interrupted_ctx)) {
+      LOG_WARN("readdir interrupted! path: `, current offset: `",
+               odh->get_full_path(), odh->telldir() + 2);
+      return -EINTR;
+    }
+
+    odh->increment_fill_cnt();
+    bool need_construct_inodes = false;
+    r = odh->next(&need_construct_inodes);
+    if (r < 0) {
+      return r;
+    } else if (r == 0) {  // reaches the end
+      return (stateless && odh->telldir() <= target_offset) ? 0 : -EINVAL;
+    }
+
+    if (need_construct_inodes) {
+      construct_inodes_if_needed(parent_inode, odh);
+    }
+
+    if (odh->telldir() == target_offset) {
+      return 0;
+    }
+
+    ent = odh->get();
+  }
+
+  return (stateless && odh->telldir() <= target_offset) ? 0 : -EINVAL;
+}
+
+// Refresh the dir handle and move to the target offset step by step.
+int OssFs::seek_dir(DirInode *parent_inode, OssDirHandle *odh,
+                    off_t target_offset, int (*is_interrupted)(void *ctx),
+                    void *interrupted_ctx, bool stateless) {
+  if (target_offset == 0) {
+    return refresh_dir(parent_inode, odh);
+  }
+
+  if (!stateless && !odh->out_of_order(target_offset)) {
+    return 0;
+  }
+
+  if (!stateless) {
+    // clang-format off
+    LOG_WARN(
+        "readdir out of order! dir nodeid: `, dir path: `, current offset: `, offset in handle: `",
+        parent_inode->nodeid, odh->get_full_path(), target_offset,
+        odh->telldir());
+    // clang-format on
+  }
+
+  int r = refresh_dir(parent_inode, odh);
+  if (r < 0) return r;
+
+  auto ent = odh->get();
+  while (ent) {
+    if (is_interrupted && is_interrupted(interrupted_ctx)) {
+      LOG_WARN("readdir interrupted! path: `, current offset: `",
+               odh->get_full_path(), odh->telldir() + 2);
+      return -EINTR;
+    }
+
+    odh->increment_fill_cnt();
+    r = odh->next();
+    if (r < 0) {
+      return r;
+    } else if (r == 0) {  // reaches the end
+      return (stateless && odh->telldir() <= target_offset) ? 0 : -EINVAL;
+    }
+
+    if (odh->telldir() == target_offset) {
+      return 0;
+    }
+
+    ent = odh->get();
+  }
+
+  return (stateless && odh->telldir() <= target_offset) ? 0 : -EINVAL;
+}
+
+// with parent's wlock held outdise
+int OssFs::readdir_fill_plus(DirInode *parent_inode, OssDirHandle *odh,
+                             int (*filler)(void *ctx, uint64_t nodeid,
+                                           const char *name,
+                                           const struct stat *stbuf, off_t off),
+                             void *filler_ctx,
+                             std::unordered_set<std::string> *filled_names) {
+  int r = 0;
+  auto dent = odh->get();
+  while (dent) {
+    // Offset means the next one to fill, so +1 below is required!
+    // +3 here includes . and ..
+    r = remember_inode_if_needed_with_fill(parent_inode, dent->name_cstr(),
+                                           odh->telldir() + 3, odh, filler,
+                                           filler_ctx);
+    if (r == 0) {
+      // Filling succeeded.
+      if (filled_names) filled_names->emplace(dent->name());
+      odh->increment_fill_cnt();
+    } else if (r != -ESTALE) {
+      return r;
+    }
+    // If filler returns -ESTALE, just continue to try to fill the next one.
+
+    bool need_construct_inodes = false;
+    if ((r = odh->next(&need_construct_inodes)) != 1) {
+      break;
+    }
+
+    if (need_construct_inodes) {
+      construct_inodes_if_needed(parent_inode, odh);
+
+      FAULT_INJECTION(FI_Readdir_Delay_After_Construct_Inodes, []() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      });
+    }
+
+    dent = odh->get();
+  }
+
+  return r;
+}
+
+int OssFs::readdir_fill(DirInode *parent_inode, OssDirHandle *odh,
+                        int (*filler)(void *ctx, uint64_t nodeid,
+                                      const char *name,
+                                      const struct stat *stbuf, off_t off),
+                        void *filler_ctx) {
+  int r = 0;
+  auto dent = odh->get();
+  while (dent) {
+    // Offset means the next one to fill, so +1 below is required!
+    // +3 here includes . and ..
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    st.st_mode = Attribute::get_default_full_mode(
+        Inode::dirent_type_to_inode_type(dent->type()));
+    st.st_size = dent->size();
+    st.st_mtim = dent->mtime();
+    st.st_ino = TEMP_NODEID;
+    r = filler(filler_ctx, TEMP_NODEID, dent->name_cstr(), &st,
+               odh->telldir() + 3);
+
+    if (r == 0) {
+      odh->increment_fill_cnt();
+    } else {
+      return r;
+    }
+
+    if ((r = odh->next()) != 1) {
+      break;
+    }
+
+    dent = odh->get();
+  }
+  return r;
+}
+
+void OssFs::try_update_inode_attr_from_list(Inode *inode, struct stat *stbuf,
+                                            const CompactEtag &remote_etag) {
+  assert(inode);
+  assert(stbuf);
+
+  if (!inode->is_dir() && static_cast<FileInode *>(inode)->is_dirty) {
+    return;
+  }
+
+  apply_remote_stat(inode, stbuf, remote_etag);
+}
+
+// [WARNING] MUST NOT be inside any lock.
+int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
+                                bool recursive) {
+  if (nodeid == kMountPointNodeId) {
+    return 0;
+  }
+
+  Inode *inode = nullptr;
+  {
+    auto ref = get_inode_ref(nodeid, InodeRefPathType::kPathTypeNone);
+    inode = ref.inode;
+  }
+  if (!inode) return -ESTALE;
+
+  uint64_t parent_nodeid;
+  {
+    if (nlookup != 0) {
+      std::unique_lock<std::shared_mutex> cl(inode->inode_lock);
+      inode->decrement_lookupcnt(nlookup);
+      if (inode->lookup_cnt > 0) {
+        std::lock_guard<std::mutex> l(inodes_map_lck_);
+        inode->ref_ctr--;
+        return 0;
+      }
+      parent_nodeid = inode->parent_nodeid;
+    } else {
+      std::shared_lock<std::shared_mutex> cl(inode->inode_lock);
+      if (inode->lookup_cnt > 0) {
+        std::lock_guard<std::mutex> l(inodes_map_lck_);
+        inode->ref_ctr--;
+        return 0;
+      }
+      parent_nodeid = inode->parent_nodeid;
+    }
+  }
+
+  // During the lock-released period,
+  // 1. both the parent and the inode could become stale;
+  // 2. the parent inode could be destroyed;
+  // 3. a concurrent cross-directory rename could move `inode` to a different
+  //    parent directory (re-verify inode->parent_nodeid after re-locking).
+  for (;;) {
+    Inode *parent_inode = nullptr;
+    {
+      auto ref = get_inode_ref(parent_nodeid, InodeRefPathType::kPathTypeNone);
+      parent_inode = ref.inode;
+    }
+    // CASE 1: parent is destroyed, no need to dissolve parent-child
+    // relationship. This inode was stale when creating a file with the same
+    // name, so it has no relationship with its original parent, and its
+    // original parent inode might be destroyed.
+    if (!parent_inode) {
+      bool need_delete_inode = false;
+      std::unique_lock<std::shared_mutex> cl(inode->inode_lock);
+      if (!inode->is_stale && inode->parent_nodeid != parent_nodeid) {
+        // Moved to a different parent during the lock-release window; retry
+        // with the current parent so we unlink from its intrusive child list.
+        parent_nodeid = inode->parent_nodeid;
+        continue;
+      }
+      {
+        std::lock_guard<std::mutex> l(inodes_map_lck_);
+        inode->ref_ctr--;  // restore the ref incremented above
+        if (inode->can_be_invalidated()) {
+          // wait tree lock here?
+          remove_inode_from_global_map(inode->nodeid);
+          need_delete_inode = true;
+        }
+      }
+
+      cl.unlock();
+      // [WARNING] DO NOT delete inode inside inode->lock
+      if (need_delete_inode) {
+        if (inode->is_dir()) {
+          evict_stateless_dir_handle(inode->nodeid);
+        } else {
+          notify_passthrough_invalidate(inode->nodeid);
+        }
+        delete inode;
+      }
+      return 0;
+    }
+
+    std::unique_lock<std::shared_mutex> pl(parent_inode->inode_lock);
+    std::unique_lock<std::shared_mutex> cl(inode->inode_lock);
+    if (!inode->is_stale && inode->parent_nodeid != parent_nodeid) {
+      // Concurrent cross-dir rename reparented `inode` while locks were
+      // dropped; release old parent ref and retry with the new parent.
+      uint64_t old_pid = parent_inode->nodeid;
+      bool inv_old_parent = false;
+      {
+        std::lock_guard<std::mutex> l(inodes_map_lck_);
+        parent_inode->ref_ctr--;
+        inv_old_parent = (parent_inode->ref_ctr == 0);
+      }
+      parent_nodeid = inode->parent_nodeid;
+      cl.unlock();
+      pl.unlock();
+      if (inv_old_parent && old_pid != nodeid) {
+        try_invalidate_inode(old_pid, 0, true);
+      }
+      continue;
+    }
+    // CASE 2: parent exists (no matter the parent and the inode are stale or
+    // not)
+    bool need_delete_inode = false;
+    {
+      std::lock_guard<std::mutex> l(inodes_map_lck_);
+      inode->ref_ctr--;  // restore the ref incremented above
+      if (inode->can_be_invalidated()) {
+        remove_inode_from_global_map(inode->nodeid);
+
+        // Once parent_nodeid is specified, parent_inode->is_dir becomes invariant
+        RELEASE_ASSERT_WITH_MSG(parent_inode->is_dir(),
+                                "try_invalidate_inode: parent ` should be a dir",
+                                parent_inode->nodeid);
+        // The nodeid below is necessary: in case this inode was stale, and a new
+        // file with the same name was created, and the parent_inode mis-erased
+        // the new child.
+        static_cast<DirInode *>(parent_inode)
+            ->erase_child_node(inode->name,
+                               inode->nodeid);  // no lock inside
+        need_delete_inode = true;
+      }
+      parent_inode->ref_ctr--;
+      if (parent_inode->ref_ctr != 0) recursive = false;
+    }
+
+    cl.unlock();
+    parent_nodeid = parent_inode->nodeid;
+    pl.unlock();
+    // [WARNING] DO NOT delete inode inside inode->lock
+    if (need_delete_inode) {
+      if (inode->is_dir()) {
+        evict_stateless_dir_handle(inode->nodeid);
+      } else {
+        notify_passthrough_invalidate(inode->nodeid);
+      }
+      delete inode;
+
+      if (recursive) {
+        // Recursively invalidate the ancestors if needed.
+        // We pass parent's nodeid instead of parent inode, so no need to
+        // worry that parent inode might be deleted by other threads
+        try_invalidate_inode(parent_nodeid, 0, true);
+      }
+    }
+
+    return 0;
+  }
+}
+
+Inode *OssFs::create_new_inode(uint64_t nodeid, std::string_view name,
+                               uint64_t size, struct timespec mtime,
+                               struct timespec atime, InodeType type,
+                               bool is_dirty, uint64_t parent_nodeid,
+                               Inode *parent_node,
+                               const CompactEtag &remote_etag, mode_t perm,
+                               uid_t uid, gid_t gid) {
+  Inode *inode = nullptr;
+  if (type == InodeType::kDir) {
+    inode = new DirInode(nodeid, name, mtime, parent_nodeid, parent_node);
+  } else {
+    inode = new FileInode(nodeid, name, size, mtime, type, is_dirty,
+                          parent_nodeid, parent_node, remote_etag);
+  }
+  if (inode == nullptr) {
+    LOG_ERROR("fail to create a new inode.");
+    return nullptr;
+  }
+
+  if (is_hdfs_mode()) {
+    inode->ensure_posix_ext();
+    inode->set_mode(Attribute::build_mode(type, perm & kPermMask));
+    inode->set_uid(uid);
+    inode->set_gid(gid);
+    inode->set_atime(atime);
+  } else if (is_cloud_drive_mode() && (perm & kPermMask) != 0 &&
+             (perm & 0222) == 0) {
+    inode->ensure_posix_ext();
+    inode->set_mode(Attribute::build_mode(type, perm & kPermMask));
+    inode->set_uid(Attribute::DEFAULT_UID);
+    inode->set_gid(Attribute::DEFAULT_GID);
+    inode->set_atime(atime.tv_sec != 0 ? atime : mtime);
+  }
+
+  return inode;
+}
+
+int OssFs::forget_and_insert_to_staged_cache(uint64_t nodeid,
+                                             uint64_t nlookup) {
+  auto ref = get_inode_ref(
+      nodeid, InodeRefPathType::kPathTypeNone);  // only inode reference here
+  auto inode = ref.inode;
+  if (!inode) return -ESTALE;
+
+  std::unique_lock<std::shared_mutex> l(inode->inode_lock);
+  RELEASE_ASSERT_WITH_MSG(inode->lookup_cnt >= nlookup,
+                          "nodeid: `, lookup_cnt: `, which should be >= `",
+                          nodeid, inode->lookup_cnt, nlookup);
+  inode->decrement_lookupcnt(nlookup);
+
+  auto restore_refctr = [&]() {
+    std::lock_guard<std::mutex> l(inodes_map_lck_);
+    inode->ref_ctr--;
+  };
+
+  if (inode->is_stale || !inode->is_attr_valid(options_.attr_timeout)) {
+    restore_refctr();
+
+    if (inode->lookup_cnt > 0) {
+      return 0;
+    }
+
+    l.unlock();
+    return try_invalidate_inode(nodeid, 0, true);
+  }
+
+  // We need to make sure that {remove from staged cache, increment lookupcnt}
+  // (in lookup and readdirplus) and {if(lookup_cnt==0) insert_lru}
+  // (in forget) are mutually exclusive, so hold inode's lock here.
+  bool is_referenced = (inode->lookup_cnt > 0);
+  if (!is_referenced) {
+    // Only inodes with lookup_cnt == 0 are inserted.
+    staged_inodes_cache_->insert(
+        inode->parent_nodeid, inode->name, inode->attr.size, inode->attr.mtime,
+        get_inode_etag(inode), inode->nodeid, inode->type, inode->attr_time);
+  }
+
+  restore_refctr();
+  l.unlock();
+
+  if (is_referenced) return 0;
+
+  return try_invalidate_inode(nodeid, 0, true);
+}
+
+// Should be called before anywhere inode->lookup_cnt++.
+void OssFs::rm_from_staged_cache_if_needed(uint64_t parent,
+                                           std::string_view name) {
+  if (!enable_staged_cache()) return;
+
+  uint64_t parent_nodeid = parent;
+  staged_inodes_cache_->erase(parent_nodeid, name);
+}
+
+bool OssFs::lookup_from_staged_cache_if_enabled(uint64_t parent_nodeid,
+                                                std::string_view name,
+                                                struct stat *stbuf,
+                                                CompactEtag *remote_etag,
+                                                time_t *attr_time) {
+  if (!enable_staged_cache()) return false;
+
+  std::unique_ptr<StagedInodeCache::CacheEntry> entry;
+
+  if (staged_inodes_cache_->find_and_erase(parent_nodeid, name, &entry)) {
+    RELEASE_ASSERT(entry.get());
+    if (stbuf) {
+      stbuf->st_size = entry->size;
+      stbuf->st_mtim = entry->mtime;
+      stbuf->st_mode = Attribute::get_default_full_mode(entry->type);
+      stbuf->st_ino = entry->nodeid;
+    }
+
+    if (attr_time) *attr_time = entry->attr_time;
+
+    // The entry is consumed by find_and_erase, so the etag can be moved out
+    // directly: no re-encoding to text and no re-parsing on a staged hit.
+    if (remote_etag) *remote_etag = std::move(entry->etag);
+
+    return true;
+  }
+
+  return false;
+}
+
+bool OssFs::exists_in_staged_cache(uint64_t parent_nodeid,
+                                   std::string_view name) {
+  if (!enable_staged_cache()) return false;
+
+  return staged_inodes_cache_->exists(parent_nodeid, name);
+}
+
+int OssFs::init() {
+  srand(time(nullptr));
+
+  transmission_control_th_ =
+      new std::thread(&OssFs::transmission_control, this);
+  health_check_th_ = new std::thread(&OssFs::run_health_check, this);
+  reverse_invalidate_th_ =
+      new std::thread(&OssFs::run_reverse_invalidate, this);
+
+  if (options_.enable_admin_server) {
+    std::promise<bool> uds_server_running;
+    uds_server_th_ = new std::thread(&OssFs::start_uds_server, this,
+                                     std::ref(uds_server_running));
+    if (!uds_server_running.get_future().get()) {
+      LOG_ERROR("Failed to start uds server");
+    }
+  }
+
+  if (!options_.ram_role.empty()) {
+    creds_provider_ = new_ram_role_creds_provider(
+        options_.ram_role, options_.credential_refresh_backoff);
+  } else if (!options_.credential_process.empty()) {
+    creds_provider_ = new_process_creds_provider(
+        options_.credential_process, options_.credential_refresh_interval,
+        options_.credential_refresh_backoff);
+  }
+
+  int r = 0;
+  {
+    auto t0 = std::chrono::steady_clock::now();
+    if (creds_provider_) {
+      ScopedBlockAllSignal block_signals;
+      creds_refresh_executor_ = new photon::Executor(
+          OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE, {}, EXECUTOR_QUEUE_OPTION);
+      r = creds_refresh_executor_->perform([&]() {
+        auto [result, next] =
+            do_refresh_creds(true, options_.skip_check_bucket);
+        creds_refresh_timer_ =
+            new photon::Timer(next, {this, &OssFs::refresh_creds}, true);
+        return result;
+      });
+    } else if (!options_.skip_check_bucket) {
+      r = PERFORM_BACKGROUND_OBJ_REQUEST(this, check_bucket);
+    }
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count();
+    LOG_INFO("[MountTiming] bucket validation ` in ` us",
+             options_.skip_check_bucket ? "skipped" : "completed", elapsed);
+  }
+
+  if (r < 0) {
+    LOG_ERROR("fail to check bucket with error `", r);
+    return r;
+  }
+
+  if (is_cloud_drive_mode() && !options_.readonly) {
+    int rr = PERFORM_BACKGROUND_OBJ_REQUEST(this, recover_pending_uploads);
+    if (rr < 0) {
+      LOG_WARN("cloud drive startup upload recovery returned `", rr);
+    }
+  }
+  if (is_cloud_drive_mode()) {
+    int sr = PERFORM_BACKGROUND_OBJ_REQUEST(this, sync_remote_changes, nullptr,
+                                            true);
+    if (sr < 0) {
+      LOG_WARN("cloud drive startup change-feed sync returned `", sr);
+    }
+  }
+
+  if (creds_provider_) {
+    register_creds_refresh_handler();
+  }
+
+  if (is_hdfs_mode()) {
+    init_hdfs_root_inode();
+    Attribute::DEFAULT_BLKSIZE = 512;
+
+    if (options_.max_inode_cache_count > 0 && options_.attr_timeout > 0) {
+      LOG_WARN("Staged inode cache disabled in HDFS mode (TODO: PosixExtAttr)");
+      return -EINVAL;
+    }
+  }
+
+  return r;
+}
+
+void OssFs::init_hdfs_root_inode() {
+  struct timespec now;
+  clock_gettime(CLOCK_REALTIME, &now);
+  mp_inode_->ensure_posix_ext();
+  mp_inode_->set_mode(Attribute::build_mode(InodeType::kDir, 0755));
+  mp_inode_->set_uid(kReservedUnresolvedUid);
+  mp_inode_->set_gid(kReservedUnresolvedGid);
+  mp_inode_->set_atime(now);
+}
+
+IFileHandleFuseLL *OssFs::create_file_handle(const std::string &path,
+                                             FileInode *inode, int flags,
+                                             mode_t mode) {
+  // Dispatch to appropriate file handle based on storage backend type.
+  switch (get_backend_type()) {
+    case IObjStore::StorageBackend::kHDFS:
+      return new HdfsFileHandle(this, path, inode, flags, mode);
+    case IObjStore::StorageBackend::kOSS:
+    default:
+      return create_oss_file_handle(this, path, inode, flags);
+  }
+}
+
+int OssFs::access(uint64_t nodeid, int mask, uid_t caller_uid,
+                  gid_t caller_gid) {
+  // OSS mode: no per-object POSIX metadata to check against.
+  if (!is_hdfs_mode()) {
+    return 0;
+  }
+
+  // HDFS mode: perform custom permission check.
+  struct stat stbuf;
+  int r = getattr(nodeid, &stbuf);
+  if (r < 0) return r;
+  resolve_unresolved_uid_gid(&stbuf, caller_uid, caller_gid);
+  return check_hdfs_access(&stbuf, mask, caller_uid, caller_gid);
+}
+
+std::shared_ptr<ICache> OssFs::create_inode_cache(uint64_t file_size) {
+  std::shared_ptr<ICache> cache = nullptr;
+  switch (options_.cache_type) {
+    case CacheType::kFhCache:
+      cache = std::make_shared<BlockCache>(data_buffers_);
+      break;
+    case CacheType::kDiskCache:
+      if (file_size > options_.disk_data_cache_max_file_size) {
+        cache = std::make_shared<BlockCache>(data_buffers_);
+      } else {
+        cache = std::make_shared<DiskCache>(bg_vcpu_env_.bg_disk_cache_env,
+                                            data_buffers_);
+      }
+      break;
+    default:
+      std::abort();
+  }
+  return cache;
+}
+
+void OssFs::evict_inode_cache(FileInode *inode, std::string_view path) {
+  if (inode->cache) {
+    inode->cache->drop(
+        CacheKey{path, &inode->etag, inode->attr.mtime, inode->attr.size});
+  }
+}
+
+// See details in file.cpp schedule_prefetch().
+void OssFs::init_prefetch_options() {
+  // 1. Calculate the prefetch concurrency.
+  if (options_.prefetch_chunks > 0 && enable_prefetching()) {
+    // We use three times of prefetch_concurrency as the prefetch buffer size.
+    // Adjust the prefetch_concurrency if prefethc_chunk_size * prefetch_chunks
+    // is smaller than default.
+    uint32_t old = options_.prefetch_concurrency;
+    options_.prefetch_concurrency =
+        std::min(options_.prefetch_chunks / 3,
+                 static_cast<int>(options_.prefetch_concurrency));
+    options_.prefetch_concurrency = std::max(options_.prefetch_concurrency, 1U);
+    if (options_.prefetch_concurrency != old) {
+      LOG_INFO("reset prefetch_concurrency with prefetch_chunks `, from ` to `",
+               options_.prefetch_chunks, old, options_.prefetch_concurrency);
+      prefetch_sem_ =
+          std::make_unique<photon::semaphore>(options_.prefetch_concurrency);
+    }
+  }
+
+  options_.prefetch_concurrency_per_file = std::min(
+      options_.prefetch_concurrency_per_file, options_.prefetch_concurrency);
+
+  // 2. Calculate prefetch window size of single file handle.
+  max_prefetch_size_per_handle_ =
+      static_cast<size_t>(options_.prefetch_concurrency_per_file) *
+      options_.prefetch_chunk_size;
+  max_prefetch_window_size_per_handle_ = max_prefetch_size_per_handle_ * 2;
+}
+
+int OssFs::truncate_inode_data(Inode *inode, std::string_view full_path,
+                               size_t to_size) {
+  if (inode->is_dir()) return -EISDIR;
+  FileInode *file_inode = static_cast<FileInode *>(inode);
+
+  // Currently, only truncation to 0 is allowed.
+  RELEASE_ASSERT_WITH_MSG(to_size == 0, "to_size == `, which should be 0",
+                          to_size);
+
+  struct stat stbuf = {};
+  std::string new_etag;
+
+  auto background_env = bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
+  int r = background_env.executor->perform([&]() {
+    auto obj_store = background_env.obj_store;
+    iovec iov{nullptr, 0};
+    uint64_t expected_crc64 = 0;
+
+    ssize_t ret = 0;
+    if (write_mode() == WriteMode::Appendable) {
+      ret = obj_store->delete_object(full_path);
+      if (ret < 0) {
+        LOG_ERROR("Failed to unlink file: `, nodeid: ` r: `", full_path,
+                  file_inode->nodeid, ret);
+        return ret;
+      }
+
+      ret = obj_store->append_object(full_path, &iov, 1, 0, &expected_crc64);
+    } else {
+      ret = obj_store->put_object(full_path, &iov, 1, &expected_crc64);
+    }
+
+    if (ret < 0) {
+      LOG_ERROR("Failed to upload file: `, nodeid: ` r: `", full_path,
+                file_inode->nodeid, ret);
+      return ret;
+    }
+
+    int stat_r = obj_store->stat(full_path, &stbuf, &new_etag);
+    return static_cast<ssize_t>(stat_r);
+  });
+
+  if (r < 0) {
+    return r;
+  }
+
+  file_inode->invalidate_data_cache = true;
+  file_inode->etag.assign(new_etag);
+  file_inode->update_attr(0, stbuf.st_mtim, stbuf.st_atim);
+  return 0;
+}
+
+// Realign the remote_size snapshot after a remote attr.size refresh; a stale
+// one makes flush zero-fill [remote_size, attr.size) over remote data.
+void OssFs::resync_randwrite_remote_size(Inode *inode) {
+  if (write_mode() != WriteMode::Random || inode->is_dir()) return;
+  auto *file_inode = static_cast<FileInode *>(inode);
+  if (file_inode->is_dirty || !file_inode->rw_ctx) return;
+
+  auto *ctx = file_inode->rw_ctx;
+  if (ctx->remote_size != static_cast<uint64_t>(file_inode->attr.size)) {
+    LOG_INFO("resync remote_size ` -> `, nodeid `, path `", ctx->remote_size,
+             file_inode->attr.size, file_inode->nodeid, ctx->upload_path);
+    ctx->remote_size = file_inode->attr.size;
+  }
+}
+
+// Inode wlock + path rlock held outside.
+int OssFs::random_write_truncate(FileInode *inode, std::string_view full_path,
+                                 uint64_t new_size) {
+  const auto max_size = options_.random_write_max_file_size;
+  if (new_size > max_size) {
+    LOG_ERROR("truncate exceeds max file size `: file: ` nodeid `, new_size `",
+              max_size, full_path, inode->nodeid, new_size);
+    return -EFBIG;
+  }
+
+  // With no open dirty writer to flush this truncate later, flush it now so
+  // the file's dirty/clean status does not change.
+  const bool needs_sync_flush = (inode->rw_ctx == nullptr || !inode->is_dirty);
+
+  // Creates a transient writer for the file.
+  auto writer = create_oss_writer(this, full_path, inode, /*flags=*/0);
+
+  int r = writer->open();
+  if (r < 0) {
+    LOG_ERROR("random truncate: open failed, nodeid `, r `", inode->nodeid, r);
+    return r;
+  }
+  DEFER(writer->close());
+
+  r = writer->truncate(new_size);
+  if (r < 0) return r;
+
+  if (needs_sync_flush) {
+    r = writer->flush();
+    if (r < 0) {
+      LOG_ERROR("random truncate: flush failed, nodeid `, r `", inode->nodeid,
+                r);
+    }
+  }
+  return r;
+}
+
+int OssFs::staging_disk_avail(int staging_fd, uint64_t *avail_out) {
+  // Free bytes of the staging filesystem from one fstatvfs call.
+  auto query_avail = [](int fd, uint64_t *out) -> int {
+    struct statvfs vfs;
+    if (::fstatvfs(fd, &vfs) < 0) {
+      int r = -errno;
+      LOG_ERROR("fstatvfs failed for staging file fd `: `", fd, r);
+      return r;
+    }
+    *out = static_cast<uint64_t>(vfs.f_bavail) *
+           static_cast<uint64_t>(vfs.f_frsize);
+    return 0;
+  };
+
+  // Compensate a snapshot with staging growth since it was taken.
+  auto effective = [&](uint64_t avail, uint64_t usage_snap) -> uint64_t {
+    uint64_t usage_now = staging_disk_usage_.load(std::memory_order_relaxed);
+    uint64_t growth = usage_now > usage_snap ? usage_now - usage_snap : 0;
+    return avail > growth ? avail - growth : 0;
+  };
+
+  // Refresh and publish the snapshot. usage_now is sampled BEFORE fstatvfs
+  // to keep the estimate conservative: bytes flushed during the fstatvfs
+  // call may be absent from its result but are counted in usage_now, so the
+  // growth compensation slightly understates avail. Sampling after fstatvfs
+  // would overstate avail instead, which could let a budget check pass on
+  // an almost-full disk.
+  auto refresh_cache = [&]() -> int {
+    uint64_t usage_now = staging_disk_usage_.load(std::memory_order_relaxed);
+    uint64_t avail = 0;
+    int r = query_avail(staging_fd, &avail);
+    if (r < 0) return r;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    SCOPED_LOCK(staging_avail_lock_);
+    staging_avail_bytes_ = avail;
+    staging_avail_usage_snap_ = usage_now;
+    staging_avail_ts_ns_ =
+        static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
+    *avail_out = effective(staging_avail_bytes_, staging_avail_usage_snap_);
+    return 0;
+  };
+
+  struct timespec now_ts;
+  clock_gettime(CLOCK_MONOTONIC, &now_ts);
+  uint64_t now_ns =
+      static_cast<uint64_t>(now_ts.tv_sec) * 1000000000ULL + now_ts.tv_nsec;
+  {
+    SCOPED_LOCK(staging_avail_lock_);
+    if (staging_avail_ts_ns_ != 0 &&
+        now_ns - staging_avail_ts_ns_ < staging_avail_refresh_ns_) {
+      *avail_out = effective(staging_avail_bytes_, staging_avail_usage_snap_);
+      return 0;
+    }
+  }
+
+  // Cache stale: elect one refresher to publish the new snapshot. Losers
+  // still need an accurate value (the stale snapshot may miss disk space
+  // consumed by others, e.g. after a long idle period), so they run their
+  // own fstatvfs without touching the cache.
+  if (!staging_avail_refreshing_.exchange(true)) {
+    int r = refresh_cache();
+    staging_avail_refreshing_.store(false);
+    return r;
+  }
+  return query_avail(staging_fd, avail_out);
+}
+
+bool OssFs::mark_dir_stale_recursively(DirInode *dir_inode,
+                                       uint64_t &walked_cnt,
+                                       uint64_t &marked_cnt) {
+  walked_cnt++;
+  if (dir_inode->is_stale) return true;
+
+  bool all_children_stale = true;
+  dir_inode->children.for_each([&](Inode *inode) {
+    walked_cnt++;
+    if (inode->open_ref_cnt != 0) {
+      if (all_children_stale) all_children_stale = false;
+      return;
+    }
+    if (!inode->is_stale) {
+      if (inode->is_dir()) {
+        if (!mark_dir_stale_recursively(static_cast<DirInode *>(inode),
+                                        walked_cnt, marked_cnt)) {
+          if (all_children_stale) all_children_stale = false;
+        }
+      } else {
+        inode->is_stale = true;
+        marked_cnt++;
+      }
+    }
+  });
+
+  if (dir_inode->open_ref_cnt == 0 && all_children_stale) {
+    dir_inode->is_stale = true;
+    marked_cnt++;
+  }
+  return dir_inode->is_stale;
+}
+
+// Inode lock is already held and the caller should have write
+// path lock held before calling this function.
+// Write-path-lock enables us to access the children safely.
+// Global map lock makes sure the global directory view unchanged
+// during the process of the function.
+void OssFs::mark_inode_stale_if_needed(Inode *inode, bool recursively) {
+  if (inode->open_ref_cnt != 0 || inode->is_stale) return;
+  if (!inode->is_dir()) {
+    std::lock_guard<std::mutex> l(inodes_map_lck_);
+    inode->is_stale = true;
+    return;
+  }
+
+  // is dir for the following
+  DirInode *dir_inode = static_cast<DirInode *>(inode);
+  if (!recursively) {
+    if (dir_inode->is_dir_empty()) {
+      std::lock_guard<std::mutex> l(inodes_map_lck_);
+      inode->is_stale = true;
+    }
+    return;
+  }
+
+  // Try to mark dir stale recursively, the caller need to have write path
+  // lock held for this operation. Do a simple dfs walk through to mark
+  // non-opened file/dir as stale. If one dir has opened children/grandchildren,
+  // it will not be marked.
+  uint64_t walked_cnt = 0, marked_cnt = 0;
+  std::lock_guard<std::mutex> l(inodes_map_lck_);
+  auto before = std::chrono::steady_clock::now();
+  mark_dir_stale_recursively(dir_inode, walked_cnt, marked_cnt);
+  auto after = std::chrono::steady_clock::now();
+  auto cost =
+      std::chrono::duration_cast<std::chrono::microseconds>(after - before);
+  // clang-format off
+  LOG_DEBUG(
+      "mark_dir_stale_recursively: walked_cnt: `, marked_cnt: `, walk_time: `us",
+      walked_cnt, marked_cnt, cost.count());
+  // clang-format on
+}
+
+int OssFs::rename_file(std::string_view old_path, std::string_view new_path,
+                       bool dst_exists) {
+  int r = PERFORM_BACKGROUND_OBJ_REQUEST(
+      this, rename_object, old_path, new_path, options_.set_mime_for_rename_dst,
+      dst_exists);
+  if (r != 0) {
+    LOG_ERROR("fail to rename file from ` to ` with error: `", old_path,
+              new_path, r);
+  }
+  return r;
+}
+
+struct RenameContext {
+  enum RenameTaskType {
+    kRenameTaskInvalid = 0,
+    kRenameTaskCopy = 1,
+    kRenameTaskDelete = 2
+  };
+  RenameTaskType task_type = kRenameTaskInvalid;
+  OssFs *fs = nullptr;
+
+  size_t obj_index = -1;
+  const std::vector<std::string> *list_results = nullptr;
+  std::string_view old_parent_path;
+  std::string_view new_parent_path;
+
+  std::atomic<uint64_t> *running_tasks_cnt = nullptr;
+  std::atomic<int> *job_status = nullptr;
+};
+
+int OssFs::rename_dir(std::string_view old_path, std::string_view new_path,
+                      bool dst_exists) {
+  if (is_hdfs_mode() || is_cloud_drive_mode()) {
+    return do_rename_dir(old_path, new_path, dst_exists);
+  }
+  return rename_dir_copy_delete(old_path, new_path);
+}
+
+int OssFs::do_rename_dir(std::string_view old_path, std::string_view new_path,
+                         bool dst_exists) {
+  estring old_obj_parent, new_obj_parent;
+  old_obj_parent.appends(old_path, "/");
+  new_obj_parent.appends(new_path, "/");
+
+  int r = PERFORM_BACKGROUND_OBJ_REQUEST(this, rename_dir, old_obj_parent,
+                                         new_obj_parent, dst_exists);
+  if (r != 0) {
+    LOG_ERROR("fail to atomically rename directory ` to ` r = `", old_path,
+              new_path, r);
+    return r;
+  }
+
+  return 0;
+}
+
+int OssFs::rename_dir_copy_delete(std::string_view old_path,
+                                  std::string_view new_path) {
+  std::vector<std::string> list_results;
+  auto checker = [&]() -> bool {
+    // TODO: check if the file length is valid after copying.
+    return list_results.size() <= options_.rename_dir_limit;
+  };
+
+  estring old_obj_parent, new_obj_parent;
+  old_obj_parent.appends(old_path, "/");
+  new_obj_parent.appends(new_path, "/");
+  bool is_dir_obj = false;
+
+  auto before = std::chrono::steady_clock::now();
+
+  // We are listing all the objects with old_path/ specified as the prefix.
+  int r =
+      PERFORM_BACKGROUND_OBJ_REQUEST(this, list_dir_descendants, old_obj_parent,
+                                     list_results, checker, &is_dir_obj);
+  if (r != 0) {
+    LOG_ERROR("fail to list objects with prefix ` r = `", old_path, r);
+    return r;
+  }
+  if (!checker()) {
+    LOG_ERROR("trying to rename ` files one time, stop.", list_results.size());
+    return -E2BIG;
+  }
+
+  auto after = std::chrono::steady_clock::now();
+  auto cost =
+      std::chrono::duration_cast<std::chrono::microseconds>(after - before);
+  LOG_DEBUG("it cost ` us to list ` objs under `", cost.count(),
+            list_results.size(), old_obj_parent);
+
+  if (is_dir_obj) {
+    // Copy old_parent_path/ to new_parent_path/.
+    r = PERFORM_BACKGROUND_OBJ_REQUEST(this, copy_object, old_obj_parent,
+                                       new_obj_parent, true);
+    if (r != 0) {
+      LOG_ERROR("fail to copy ` to ` with r `", old_obj_parent, new_obj_parent,
+                r);
+      return r;
+    }
+  }
+
+  std::atomic<int> job_status{0};
+  auto task_types = {RenameContext::kRenameTaskCopy,
+                     RenameContext::kRenameTaskDelete};
+
+  for (auto task_type : task_types) {
+    std::atomic<uint64_t> running_tasks_cnt{0};
+    LOG_INFO("starting to submit rename tasks for ` total file cnt `",
+             task_type == RenameContext::kRenameTaskCopy ? "copy" : "delete",
+             list_results.size());
+    before = after;
+    for (size_t i = 0; i < list_results.size();) {
+      if (job_status.load() != 0) {
+        LOG_ERROR(
+            "stop index ` ` tasks for rename job under `", i,
+            task_type == RenameContext::kRenameTaskCopy ? "copy" : "delete",
+            old_obj_parent);
+        break;
+      }
+
+      if ((i + 1) % 10000 == 0) {
+        LOG_DEBUG(
+            "submitted ` ` tasks for rename job under `", i + 1,
+            task_type == RenameContext::kRenameTaskCopy ? "copy" : "delete",
+            old_obj_parent);
+      }
+
+      rename_sem_->wait(1);
+      running_tasks_cnt.fetch_add(1);
+
+      auto ctx = new RenameContext;
+      ctx->task_type = task_type;
+      ctx->fs = this;
+      ctx->obj_index = i;
+      ctx->list_results = &list_results;
+      ctx->old_parent_path = old_obj_parent;
+      ctx->new_parent_path = new_obj_parent;
+
+      if (task_type == RenameContext::kRenameTaskCopy) {
+        i++;
+      } else {
+        i += 1000;  // we do delete in batch modes
+      }
+
+      ctx->running_tasks_cnt = &running_tasks_cnt;
+      ctx->job_status = &job_status;
+
+      auto th = photon::thread_create(do_rename_task, ctx);
+      photon::thread_migrate(th,
+                             bg_vcpu_env_.bg_obj_store_env->get_vcpu_next());
+    }
+
+    while (running_tasks_cnt.load() > 0) {
+      AUTO_USLEEP(10000);
+    }
+
+    after = std::chrono::steady_clock::now();
+    cost =
+        std::chrono::duration_cast<std::chrono::microseconds>(after - before);
+    LOG_DEBUG("it cost ` us to do rename ` ` objs under `", cost.count(),
+              (task_type == RenameContext::kRenameTaskCopy ? "copy" : "delete"),
+              list_results.size(), old_obj_parent);
+
+    r = job_status.load();
+    if (r != 0) {
+      LOG_ERROR(
+          "fail to ` objects under ` with r `",
+          (task_type == RenameContext::kRenameTaskCopy ? "copy" : "delete"),
+          old_obj_parent, r);
+      return r;
+    }
+  }
+
+  if (is_dir_obj) {
+    // Delete old_parent_path/.
+    r = PERFORM_BACKGROUND_OBJ_REQUEST(this, delete_object, old_obj_parent);
+    if (r != 0) {
+      LOG_ERROR("fail to delete ` with r `", old_obj_parent, r);
+      return r;
+    }
+  }
+
+  return 0;
+}
+
+void *OssFs::do_rename_task(void *arg) {
+  auto ctx = (RenameContext *)arg;
+  thread_local auto obj_store =
+      ctx->fs->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
+
+  int r = 0;
+
+  if (ctx->task_type == RenameContext::kRenameTaskCopy) {
+    estring src_obj_path, dst_obj_path;
+    src_obj_path.appends(ctx->old_parent_path,
+                         ctx->list_results->at(ctx->obj_index));
+    dst_obj_path.appends(ctx->new_parent_path,
+                         ctx->list_results->at(ctx->obj_index));
+    r = obj_store->copy_object(src_obj_path, dst_obj_path);
+  } else {
+    auto start_it = ctx->list_results->begin() + ctx->obj_index;
+    auto end_it = (ctx->obj_index + 1000) < ctx->list_results->size()
+                      ? (ctx->list_results->begin() + ctx->obj_index + 1000)
+                      : ctx->list_results->end();
+    std::vector<std::string_view> batch_objs(start_it,
+                                             end_it);  // [start_it, end_it)
+    if (end_it != ctx->list_results->end()) {
+      LOG_DEBUG("rename from ` trying to delete objs from ` to `",
+                ctx->old_parent_path, *start_it, *end_it);
+    } else {
+      LOG_DEBUG("rename from ` trying to delete objs from ` to the end",
+                ctx->old_parent_path, *start_it);
+    }
+    r = obj_store->delete_objects_under_dir(ctx->old_parent_path, batch_objs);
+  }
+  if (r < 0) {
+    LOG_ERROR(
+        "Failed to do rename ` task from ` to ` name ` r `",
+        (ctx->task_type == RenameContext::kRenameTaskCopy ? "copy" : "delete"),
+        ctx->old_parent_path, ctx->new_parent_path,
+        ctx->list_results->at(ctx->obj_index), r);
+
+    int old_v = 0, new_v = r;
+    ctx->job_status->compare_exchange_strong(old_v, new_v);
+    RELEASE_ASSERT(ctx->job_status->load() != 0);
+  }
+
+  ctx->running_tasks_cnt->fetch_sub(1);
+  ctx->fs->rename_sem_->signal(1);
+
+  delete ctx;
+  return nullptr;
+}
+
+void OssFs::update_max_refill_range_lat(uint64_t latency_us) {
+  if (!options_.enable_transmission_control) return;
+
+  tc_lock_.lock();
+  max_refill_range_lat_us_ = std::max(max_refill_range_lat_us_, latency_us);
+  tc_lock_.unlock();
+}
+
+uint64_t OssFs::transmission_control() {
+  if (!options_.enable_transmission_control) return 0;
+  if (!enable_prefetching()) return 0;
+
+  INIT_PHOTON();
+
+  uint32_t curr_prefetch_concurrency = options_.prefetch_concurrency;
+  int already_locked = 0;
+  const uint64_t MAX_LAT_THRESHOLD = options_.tc_max_latency_threshold_us;
+  const uint32_t MIN_PREFETCH_CONCURRENCY =
+      std::min(options_.prefetch_concurrency, static_cast<uint32_t>(4));
+
+  LOG_INFO("Start transmission control");
+  while (!is_stopping_) {
+    tc_lock_.lock();
+    if (max_refill_range_lat_us_ > MAX_LAT_THRESHOLD) {
+      curr_prefetch_concurrency =
+          std::max(curr_prefetch_concurrency / 2, MIN_PREFETCH_CONCURRENCY);
+    } else if (max_refill_range_lat_us_ < MAX_LAT_THRESHOLD / 2) {
+      curr_prefetch_concurrency = std::min(curr_prefetch_concurrency + 4,
+                                           options_.prefetch_concurrency);
+    }
+
+    max_refill_range_lat_us_ = 0;
+    tc_lock_.unlock();
+
+    int remain = options_.prefetch_concurrency - curr_prefetch_concurrency;
+    int need_lock = remain - already_locked;
+
+    if (need_lock > 0) {
+      LOG_INFO("Try to reduce ` max prefetch concurrency, current `", need_lock,
+               curr_prefetch_concurrency);
+      for (int i = 0; i < need_lock; i++) {
+        prefetch_sem_->wait(1);
+      }
+    } else if (need_lock < 0) {
+      LOG_INFO("Try to add ` max prefetch concurrency, current `", -need_lock,
+               curr_prefetch_concurrency);
+      for (int i = 0; i < -need_lock; i++) {
+        prefetch_sem_->signal(1);
+      }
+    }
+
+    already_locked += need_lock;
+
+    AUTO_USLEEP(100000);
+  }
+
+  prefetch_sem_->signal(already_locked);
+  LOG_INFO("Stop transmission control");
+  return 0;
+}
+
+int OssFs::for_each_evictable_inodes(
+    uint64_t threshold, std::function<int(const DentryView &)> cb) {
+  struct SortableDentry {
+    SortableDentry(uint64_t parent, uint64_t nodeid, bool is_dir, bool is_empty,
+                   const std::string &name)
+        : parent(parent),
+          nodeid(nodeid),
+          is_dir(is_dir),
+          is_empty(is_empty),
+          name(name) {}
+    uint64_t parent;
+    uint64_t nodeid;
+    bool is_dir;
+    bool is_empty;
+    std::string name;
+  };
+
+  struct SortableDentryComparator {
+    bool operator()(const SortableDentry &lhs, const SortableDentry &rhs) {
+      if (lhs.is_dir != rhs.is_dir) {
+        // file < dir
+        return rhs.is_dir;
+      } else if (lhs.is_dir) {
+        if (lhs.is_empty != rhs.is_empty) {
+          // empty dir < non-empty dir
+          return lhs.is_empty;
+        } else if (!lhs.is_empty) {
+          return lhs.nodeid > rhs.nodeid;
+        }
+      }
+
+      return lhs.nodeid < rhs.nodeid;
+    }
+  };
+
+  typedef std::priority_queue<SortableDentry, std::vector<SortableDentry>,
+                              SortableDentryComparator>
+      SortableDentryPriorityQueue;
+
+  std::unique_lock<std::mutex> im_lock(inodes_map_lck_);
+  if (enable_staged_cache()) {
+    const size_t active_inodes = global_inodes_map_.size();
+    im_lock.unlock();
+    // StagedInodeCache owns its own internal lock; run eviction completely
+    // outside global inodes_map_lck_ so foreground lookups never stall (H6).
+    if (active_inodes + staged_inodes_cache_->size() <= threshold) {
+      return 0;
+    }
+
+    uint64_t staged_inodes_left = 0;
+    if (active_inodes < threshold) {
+      staged_inodes_left = threshold - active_inodes;
+    }
+
+    auto start = std::chrono::steady_clock::now();
+    uint64_t evicted_cnt = staged_inodes_cache_->evict_keys(staged_inodes_left);
+    auto reclaim_cost_time_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count();
+    LOG_INFO("evicted ` staged node, costed: ` us", evicted_cnt,
+             reclaim_cost_time_us);
+
+    if (staged_inodes_left > 0) {
+      malloc_trim(0);
+      return 0;
+    }
+    im_lock.lock();
+    // It's OK if staged_inodes_cache_'s size is changed after evict_keys.
+    // Handle it the next time.
+  }
+
+  uint64_t scan_cost_time_us = 0;
+  if (global_inodes_map_.size() <= threshold) {
+    return 0;
+  }
+
+  uint64_t reclaim_count = global_inodes_map_.size() - threshold;
+  auto start = std::chrono::steady_clock::now();
+  uint64_t non_empty_dir_cnt = 0;
+
+  std::vector<SortableDentry> underlying_container;
+  underlying_container.reserve(reclaim_count + 1);
+
+  SortableDentryPriorityQueue sorted_dentries(SortableDentryComparator(),
+                                              std::move(underlying_container));
+
+  for (const auto &it : global_inodes_map_) {
+    if (is_stopping_) break;
+    auto inode = it.second;
+    if (inode->nodeid == kMountPointNodeId) continue;
+
+    if (inode->is_dir()) {
+      DirInode *dir_inode = static_cast<DirInode *>(inode);
+      bool is_empty = dir_inode->children.empty();
+      sorted_dentries.emplace(dir_inode->parent_nodeid, dir_inode->nodeid, true,
+                              is_empty, dir_inode->name);
+      if (!is_empty) non_empty_dir_cnt++;
+    } else {
+      sorted_dentries.emplace(inode->parent_nodeid, inode->nodeid, false, false,
+                              inode->name);
+    }
+
+    if (sorted_dentries.size() > reclaim_count) {
+      if (sorted_dentries.top().is_dir && !sorted_dentries.top().is_empty) {
+        non_empty_dir_cnt--;
+      }
+
+      sorted_dentries.pop();
+
+      // We have already collected enough inodes, so we can stop.
+      if (non_empty_dir_cnt == 0) {
+        break;
+      }
+    }
+  }
+  im_lock.unlock();
+
+  scan_cost_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now() - start)
+                          .count();
+
+  start = std::chrono::steady_clock::now();
+  while (!sorted_dentries.empty() && !is_stopping_) {
+    auto dentry = sorted_dentries.top();
+    sorted_dentries.pop();
+
+    int r = cb({dentry.parent, dentry.nodeid, dentry.name});
+    if (r == -ENOSYS || r == -EBADF) {
+      return r;
+    }
+  }
+
+  auto end = std::chrono::steady_clock::now();
+  LOG_INFO(
+      "drop_cached_inodes scan cost ` us, callback cost ` us, reclaim_count: `",
+      scan_cost_time_us,
+      std::chrono::duration_cast<std::chrono::microseconds>(end - start)
+          .count(),
+      reclaim_count);
+
+  malloc_trim(0);
+  return 0;
+}
+
+}  // namespace OssFileSystem

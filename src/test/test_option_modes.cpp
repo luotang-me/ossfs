@@ -31,6 +31,7 @@
 #include <thread>
 #include <vector>
 
+#include "common/fuse_bdi.h"
 #include "fs/id_manager.h"
 #include "fuse_adapter_ll.h"
 #include "fuse_passthrough.h"
@@ -851,4 +852,173 @@ TEST(OptionModes, Batch3_H7_PassthroughConflictDrainAndReuseOnCacheMiss) {
   EXPECT_EQ(closed_ids[0], 201);
   ASSERT_TRUE(tracker.try_register_non_passthrough(50, 5002));
   tracker.on_release(5002, close_fn);
+}
+
+TEST(OptionModes, Batch3_H12_H13_PassthroughVersionAndUpgradeCapsRoundTrip) {
+  // H12: Version-strict try_reuse_active_ro & idle-pool race eviction.
+  OssFileSystem::FusePassthroughTracker tracker;
+  std::vector<int32_t> closed_ids;
+  auto open_fn = [](int32_t bid) {
+    return [bid](int32_t *out, int *e) -> bool {
+      *out = bid;
+      *e = 0;
+      return true;
+    };
+  };
+  auto close_fn = [&](int32_t bid) { closed_ids.push_back(bid); };
+
+  tracker.set_idle_pool_capacity(4, close_fn);
+  int32_t bid1 = 0;
+  bool conflict = false;
+  ASSERT_TRUE(tracker.try_attach(70, 7001, "v1", open_fn(301), close_fn, &bid1,
+                                 /*is_write_pt=*/false, &conflict));
+  EXPECT_EQ(bid1, 301);
+
+  // Mismatched version "v2" must NOT reuse active "v1" backing_id.
+  int32_t reused = 0;
+  EXPECT_FALSE(tracker.try_reuse_active_ro(70, 7002, "v2", &reused));
+  EXPECT_EQ(reused, 0);
+  // Exact version "v1" reuses cleanly.
+  EXPECT_TRUE(tracker.try_reuse_active_ro(70, 7002, "v1", &reused));
+  EXPECT_EQ(reused, 301);
+
+  // Release both -> backing 301 moves to idle pool; invalidate_inode evicts it.
+  tracker.on_release(7001, close_fn);
+  tracker.on_release(7002, close_fn);
+  EXPECT_TRUE(closed_ids.empty());
+  tracker.invalidate_inode(70, close_fn);
+  ASSERT_EQ(closed_ids.size(), 1u);
+  EXPECT_EQ(closed_ids[0], 301);
+
+  // H13: FuseUpgradeState preserves all negotiated FUSE capability flags.
+  OssFileSystem::FuseUpgradeState st;
+  st.proto_major = 7;
+  st.proto_minor = 43;
+  st.atomic_o_trunc = false;
+  st.expire_only = true;
+  st.no_open = true;
+  st.no_opendir = true;
+  st.handle_killpriv = true;
+  st.allow_idmap = true;
+  st.dont_mask = true;
+  st.io_uring = true;
+  st.io_uring_bufpool = true;
+
+  std::string path =
+      "/tmp/ossfs2_b3_h13_state_" + std::to_string(::getpid()) + ".json";
+  std::string err;
+  ASSERT_TRUE(OssFileSystem::save_upgrade_state_file(path, st, &err)) << err;
+  OssFileSystem::FuseUpgradeState loaded;
+  ASSERT_TRUE(OssFileSystem::load_upgrade_state_file(path, &loaded, &err))
+      << err;
+  ::unlink(path.c_str());
+
+  EXPECT_FALSE(loaded.atomic_o_trunc);
+  EXPECT_TRUE(loaded.expire_only);
+  EXPECT_TRUE(loaded.no_open);
+  EXPECT_TRUE(loaded.no_opendir);
+  EXPECT_TRUE(loaded.handle_killpriv);
+  EXPECT_TRUE(loaded.allow_idmap);
+  EXPECT_TRUE(loaded.dont_mask);
+  EXPECT_TRUE(loaded.io_uring);
+  EXPECT_TRUE(loaded.io_uring_bufpool);
+}
+
+TEST(OptionModes, Batch4_M1_M3_M4_M12_BdiGuardUringCancelTrackerAndLogLevel) {
+  // M1: resolve_mount_dev_major_minor rejects non-FUSE / non-zero major mounts
+  // so root daemon can never tune host block device BDI under /sys/class/bdi.
+  std::string mi =
+      "/tmp/ossfs2_b4_m1_mountinfo_" + std::to_string(::getpid());
+  {
+    std::ofstream ofs(mi);
+    ofs << "10 1 8:0 / /mnt/host_ext4 rw - ext4 /dev/sda rw\n";
+    ofs << "11 1 8:1 / /mnt/fake_fuse_maj rw - fuse.ossfs2 src rw\n";
+    ofs << "12 1 0:88 / /mnt/real_fuse rw - fuse.ossfs2 src rw\n";
+  }
+  unsigned int maj = 99, min = 99;
+  EXPECT_FALSE(OssFileSystem::resolve_mount_dev_major_minor(
+      "/mnt/host_ext4", &maj, &min, mi, /*allow_stat_fallback=*/false));
+  EXPECT_FALSE(OssFileSystem::resolve_mount_dev_major_minor(
+      "/mnt/fake_fuse_maj", &maj, &min, mi, /*allow_stat_fallback=*/false));
+  ASSERT_TRUE(OssFileSystem::resolve_mount_dev_major_minor(
+      "/mnt/real_fuse", &maj, &min, mi, /*allow_stat_fallback=*/false));
+  EXPECT_EQ(maj, 0u);
+  EXPECT_EQ(min, 88u);
+  ::unlink(mi.c_str());
+
+  // M3: FuseUringAsyncPool fast-cancels queued cancellable tasks on stop and
+  // honors stop_and_drain(timeout_ms) without hanging.
+  {
+    OssFileSystem::FuseUringAsyncPool pool;
+    pool.start(1);
+    std::mutex mu;
+    std::condition_variable cv;
+    bool started = false;
+    bool release_blocker = false;
+    std::atomic<int> cancelled{0};
+    std::atomic<int> ran_slow{0};
+
+    ASSERT_TRUE(pool.try_submit([&]() {
+      std::unique_lock<std::mutex> lk(mu);
+      started = true;
+      cv.notify_all();
+      cv.wait(lk, [&]() { return release_blocker; });
+    }));
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [&]() { return started; });
+    }
+    for (int i = 0; i < 4; ++i) {
+      ASSERT_TRUE(pool.try_submit(
+          [&]() { ran_slow.fetch_add(1, std::memory_order_relaxed); },
+          [&]() { cancelled.fetch_add(1, std::memory_order_relaxed); }));
+    }
+    // Bounded drain times out while blocker holds the single worker.
+    EXPECT_FALSE(pool.stop_and_drain(/*timeout_ms=*/80));
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      release_blocker = true;
+    }
+    cv.notify_all();
+    EXPECT_TRUE(pool.stop_and_drain(/*timeout_ms=*/5000));
+    EXPECT_EQ(ran_slow.load(), 0);
+    EXPECT_EQ(cancelled.load(), 4);
+    EXPECT_EQ(pool.stats().cancelled_on_stop, 4u);
+  }
+
+  // M4: FusePassthroughTracker O(1) active_backing_ids_ counter invariants.
+  {
+    OssFileSystem::FusePassthroughTracker tracker;
+    auto close_fn = [](int32_t) {};
+    auto open_fn = [](int32_t bid) {
+      return [bid](int32_t *out, int *e) {
+        *out = bid;
+        *e = 0;
+        return true;
+      };
+    };
+    tracker.set_idle_pool_capacity(4, close_fn);
+    int32_t bid = 0;
+    ASSERT_TRUE(tracker.try_attach(1, 101, "v1", open_fn(11), close_fn, &bid));
+    ASSERT_TRUE(tracker.try_attach(2, 102, "v1", open_fn(12), close_fn, &bid));
+    EXPECT_EQ(tracker.stats().active_backing_ids, 2u);
+    tracker.on_release(101, close_fn);
+    EXPECT_EQ(tracker.stats().active_backing_ids, 1u);
+    EXPECT_EQ(tracker.stats().pooled_backing_ids, 1u);
+    ASSERT_TRUE(tracker.try_attach(1, 103, "v1", open_fn(99), close_fn, &bid));
+    EXPECT_EQ(bid, 11);
+    EXPECT_EQ(tracker.stats().active_backing_ids, 2u);
+    tracker.on_release(102, close_fn);
+    tracker.on_release(103, close_fn);
+    EXPECT_EQ(tracker.stats().active_backing_ids, 0u);
+  }
+
+  // M12: --log_level validator rejects invalid values and accepts warn/error,
+  // and --metrics_filter defaults to "oss,internal".
+  EXPECT_EQ(FLAGS_metrics_filter, "oss,internal");
+  std::string orig_lvl = FLAGS_log_level;
+  EXPECT_FALSE(gflags::SetCommandLineOption("log_level", "warn").empty());
+  EXPECT_FALSE(gflags::SetCommandLineOption("log_level", "error").empty());
+  EXPECT_TRUE(gflags::SetCommandLineOption("log_level", "bogus_level").empty());
+  EXPECT_FALSE(gflags::SetCommandLineOption("log_level", orig_lvl.c_str()).empty());
 }

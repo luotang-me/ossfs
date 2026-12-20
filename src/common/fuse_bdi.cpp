@@ -128,8 +128,11 @@ bool resolve_mount_dev_major_minor(const std::string &mountpoint,
   if (mountpoint.empty() || !major_out || !minor_out) return false;
   const std::string target = normalize_mountpoint_for_match(mountpoint);
 
-  // Match the LAST matching mountinfo entry (in case of overmounts) so we
+  // Match the LAST matching FUSE mountinfo entry (in case of overmounts) so we
   // inspect the active FUSE superblock without triggering any VFS upcall.
+  // Require both a FUSE fstype ("fuse" or "fuse.*") and anonymous device
+  // major == 0 so a root daemon can never accidentally tune a host block disk
+  // under /sys/class/bdi/<maj>:<min>/ (M1).
   bool found = false;
   unsigned int best_maj = 0;
   unsigned int best_min = 0;
@@ -144,8 +147,14 @@ bool resolve_mount_dev_major_minor(const std::string &mountpoint,
           target) {
         continue;
       }
+      size_t sep = line.find(" - ");
+      if (sep == std::string::npos) continue;
+      std::istringstream tail(line.substr(sep + 3));
+      std::string fstype;
+      if (!(tail >> fstype)) continue;
+      if (fstype != "fuse" && fstype.rfind("fuse.", 0) != 0) continue;
       unsigned int maj = 0, min = 0;
-      if (std::sscanf(dev_str.c_str(), "%u:%u", &maj, &min) == 2) {
+      if (std::sscanf(dev_str.c_str(), "%u:%u", &maj, &min) == 2 && maj == 0) {
         best_maj = maj;
         best_min = min;
         found = true;
@@ -160,7 +169,7 @@ bool resolve_mount_dev_major_minor(const std::string &mountpoint,
 
   if (allow_stat_fallback) {
     struct stat st {};
-    if (::stat(target.c_str(), &st) == 0) {
+    if (::stat(target.c_str(), &st) == 0 && major(st.st_dev) == 0) {
       *major_out = major(st.st_dev);
       *minor_out = minor(st.st_dev);
       return true;
@@ -193,6 +202,12 @@ FuseBdiTuningResult apply_fuse_bdi_tuning(const std::string &mountpoint,
   if (!res.resolved_dev) {
     res.error = "failed to resolve device major:minor for mountpoint " +
                 mountpoint;
+    return res;
+  }
+  if (!has_override_dev && res.dev_major != 0) {
+    res.resolved_dev = false;
+    res.error = "refusing to tune non-FUSE bdi device major=" +
+                std::to_string(res.dev_major);
     return res;
   }
 

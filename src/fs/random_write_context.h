@@ -110,6 +110,8 @@ struct RandomWriteContext {
   // sync, ftruncate, rename dirty-flush) never prematurely clear the flag on
   // close().
   bool write_passthrough_active = false;
+  bool write_pt_marked_dirty = false;
+  bool write_pt_seeded_existing = false;
   void *write_passthrough_owner = nullptr;
   uint64_t passthrough_synced_size = 0;
   struct timespec passthrough_synced_mtime = {};

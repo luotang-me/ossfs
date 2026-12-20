@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -81,6 +82,25 @@ void signal_clouddrive_cache_forget() noexcept {
 
 uint64_t clouddrive_cache_forget_epoch() noexcept {
   return static_cast<uint64_t>(g_sighup_forget_epoch);
+}
+
+void CloudDriveAdminServer::ClientFdSlot::shutdown_if_open() {
+  std::lock_guard<std::mutex> lk(mu);
+  if (fd >= 0) {
+    ::shutdown(fd, SHUT_RDWR);
+  }
+}
+
+void CloudDriveAdminServer::ClientFdSlot::close_once() {
+  int raw = -1;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    raw = fd;
+    fd = -1;
+  }
+  if (raw >= 0) {
+    ::close(raw);
+  }
 }
 
 CloudDriveAdminServer::CloudDriveAdminServer(std::string socket_path,
@@ -178,14 +198,20 @@ void CloudDriveAdminServer::stop() {
   if (worker_.joinable()) {
     worker_.join();
   }
-  std::vector<std::pair<std::shared_ptr<std::atomic<bool>>, std::thread>>
-      to_join;
+  std::vector<ClientWorker> to_join;
   {
     std::lock_guard<std::mutex> lk(clients_mu_);
     to_join.swap(client_workers_);
   }
+  // M7: Wake any client handler blocked in recv()/send() so unmount never
+  // stalls for the 30s SO_RCVTIMEO timeout (race-free against close_once()).
   for (auto &w : to_join) {
-    if (w.second.joinable()) w.second.join();
+    if (w.fd_slot) {
+      w.fd_slot->shutdown_if_open();
+    }
+  }
+  for (auto &w : to_join) {
+    if (w.th.joinable()) w.th.join();
   }
   if (listen_fd_ >= 0) {
     ::close(listen_fd_);
@@ -208,6 +234,9 @@ void CloudDriveAdminServer::stop() {
 }
 
 void CloudDriveAdminServer::serve_loop() {
+  sigset_t all_sigs;
+  sigfillset(&all_sigs);
+  ::pthread_sigmask(SIG_BLOCK, &all_sigs, nullptr);
   while (!stopping_.load(std::memory_order_acquire)) {
     struct pollfd pfds[2] = {};
     pfds[0].fd = stop_pipe_[0];
@@ -248,8 +277,8 @@ void CloudDriveAdminServer::serve_loop() {
       {
         std::lock_guard<std::mutex> lk(clients_mu_);
         for (auto it = client_workers_.begin(); it != client_workers_.end();) {
-          if (it->first->load(std::memory_order_acquire)) {
-            if (it->second.joinable()) it->second.join();
+          if (it->done && it->done->load(std::memory_order_acquire)) {
+            if (it->th.joinable()) it->th.join();
             it = client_workers_.erase(it);
           } else {
             ++it;
@@ -258,14 +287,16 @@ void CloudDriveAdminServer::serve_loop() {
         spawn_thread = (client_workers_.size() < 8);
       }
       if (spawn_thread) {
+        auto fd_slot = std::make_shared<ClientFdSlot>(cfd);
         auto done = std::make_shared<std::atomic<bool>>(false);
-        std::thread ct([this, cfd, done]() {
+        std::thread ct([this, cfd, fd_slot, done]() {
           handle_client(cfd);
-          ::close(cfd);
+          fd_slot->close_once();
           done->store(true, std::memory_order_release);
         });
         std::lock_guard<std::mutex> lk(clients_mu_);
-        client_workers_.emplace_back(std::move(done), std::move(ct));
+        client_workers_.push_back(
+            ClientWorker{std::move(fd_slot), std::move(done), std::move(ct)});
       } else {
         // Never handle a slow client inline on the accept thread; reject
         // immediately so accept and stop() remain responsive.

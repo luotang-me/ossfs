@@ -85,6 +85,7 @@ class LogOutputFile final : public BaseLogOutput {
   atomic<uint64_t> log_file_size{0};
   unsigned int log_file_max_cnt = 10;
   bool is_default_log_dir = false;
+  atomic<int64_t> reopen_backoff_until_ns{0};
 
   void destruct() override {
     log_output_file_close();
@@ -116,6 +117,15 @@ class LogOutputFile final : public BaseLogOutput {
     if (log_file_name && log_file_size_limit) {
       log_file_size += length;
       if (log_file_size > log_file_size_limit) {
+        int64_t backoff_until =
+            reopen_backoff_until_ns.load(std::memory_order_relaxed);
+        int64_t now_ns = 0;
+        if (backoff_until > 0) {
+          now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+          if (now_ns < backoff_until) return;
+        }
         static mutex log_file_lock;
         lock_guard<mutex> guard(log_file_lock);
         if (log_file_size > log_file_size_limit) {
@@ -155,6 +165,8 @@ class LogOutputFile final : public BaseLogOutput {
     free(log_file_name);
     log_file_name = strdup(fn);
     log_file_size_limit = max(rotate_limit, (uint64_t)(1024 * 1024));
+    log_file_max_cnt = static_cast<unsigned int>(std::max(1, max_log_files));
+    reopen_backoff_until_ns.store(0, std::memory_order_relaxed);
     is_default_log_dir = is_default;
     return 0;
   }
@@ -175,6 +187,13 @@ class LogOutputFile final : public BaseLogOutput {
       fd = fopen(log_file_name);
     }
     if (fd < 0) {
+      // Back off rotation retries for 5 seconds on failure to avoid lock spin
+      // and log flooding when the log directory is read-only/full (H22).
+      int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+      reopen_backoff_until_ns.store(now_ns + 5LL * 1000 * 1000 * 1000,
+                                    std::memory_order_relaxed);
       static char msg[] = "failed to open log output file: ";
       std::ignore = ::write(log_file_fd, msg, sizeof(msg) - 1);
       if (log_file_name)
@@ -184,6 +203,7 @@ class LogOutputFile final : public BaseLogOutput {
       return;
     }
 
+    reopen_backoff_until_ns.store(0, std::memory_order_relaxed);
     log_file_size = 0;
     dup2(fd, log_file_fd);  // to make sure log_file_fd
     close(fd);              // doesn't change
@@ -192,10 +212,11 @@ class LogOutputFile final : public BaseLogOutput {
   void log_file_rotate() {
     if (!log_file_name || access(log_file_name, F_OK) != 0) return;
 
-    int fn_length = (int)strlen(log_file_name);
+    size_t fn_length = strlen(log_file_name);
+    if (fn_length + 16 >= PATH_MAX) return;
     char fn0[PATH_MAX], fn1[PATH_MAX];
-    strcpy(fn0, log_file_name);
-    strcpy(fn1, log_file_name);
+    memcpy(fn0, log_file_name, fn_length + 1);
+    memcpy(fn1, log_file_name, fn_length + 1);
 
     unsigned int last_generation = 1;  // not include
     while (true) {

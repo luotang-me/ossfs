@@ -52,6 +52,7 @@ namespace Metric {
                     .count();                                          \
   DECLARE_METRIC_VALUE(name, type, period, 0, 1)
 
+struct AtomicMetricsVal;
 struct MetricsVal;
 class MetricsCollector;
 
@@ -73,7 +74,7 @@ static_assert(sizeof(kMetricsTypeName) / sizeof(std::string_view) ==
 class MetricsNode {
   std::string_view name_;
   MetricsType type_;
-  MetricsVal *val_ptr_ = nullptr;
+  AtomicMetricsVal *val_ptr_ = nullptr;
   std::shared_ptr<MetricsCollector> collector_;
 
   friend class MetricsCollector;

@@ -1,0 +1,451 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "common/mountpoint_qos.h"
+
+#include <photon/thread/thread.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
+
+#include "common/logger.h"
+#include "common/op_hang_monitor.h"
+
+namespace OssFileSystem {
+
+MountpointQosController::MountpointQosController() {
+  const uint64_t now = steady_now_ns();
+  for (auto &b : buckets_) {
+    b.last_refill_ns.store(now, std::memory_order_relaxed);
+  }
+}
+
+MountpointQosController &MountpointQosController::global() {
+  static MountpointQosController inst;
+  return inst;
+}
+
+const char *MountpointQosController::dim_name(Dim d) {
+  switch (d) {
+    case Dim::kReadIops:
+      return "read_iops";
+    case Dim::kReadBw:
+      return "read_bw";
+    case Dim::kWriteIops:
+      return "write_iops";
+    case Dim::kWriteBw:
+      return "write_bw";
+    case Dim::kMetaReadIops:
+      return "meta_read_iops";
+    case Dim::kMetaWriteIops:
+      return "meta_write_iops";
+    case Dim::kReaddirIops:
+      return "readdir_iops";
+    case Dim::kCount:
+      break;
+  }
+  return "unknown";
+}
+
+bool MountpointQosController::parse_dim_name(std::string_view name, Dim *out) {
+  if (!out) return false;
+  for (size_t i = 0; i < kNumDims; ++i) {
+    Dim d = static_cast<Dim>(i);
+    if (name == dim_name(d)) {
+      *out = d;
+      return true;
+    }
+  }
+  return false;
+}
+
+uint64_t MountpointQosController::steady_now_ns() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+void MountpointQosController::wait_us(uint64_t us) {
+  if (us == 0) return;
+  if (photon::CURRENT != nullptr) {
+    photon::thread_usleep(us);
+  } else {
+    std::this_thread::sleep_for(std::chrono::microseconds(us));
+  }
+}
+
+void MountpointQosController::configure(Dim d, uint64_t rate_per_sec,
+                                        uint64_t burst) {
+  const size_t idx = static_cast<size_t>(d);
+  if (idx >= kNumDims) return;
+  auto &b = buckets_[idx];
+  const uint64_t eff_burst =
+      (rate_per_sec == 0) ? 0 : (burst > 0 ? burst : rate_per_sec);
+  b.rate_per_sec.store(rate_per_sec, std::memory_order_release);
+  b.burst.store(eff_burst, std::memory_order_release);
+  // Seed bucket with initial burst (capped to 200ms worth for smooth ramp-in if
+  // burst is large, minimum 1 token / 64 KiB for immediate startup).
+  uint64_t init_tok = eff_burst;
+  if (d == Dim::kReadBw || d == Dim::kWriteBw) {
+    init_tok = std::min<uint64_t>(
+        eff_burst, std::max<uint64_t>(eff_burst / 5, 65536ULL));
+  } else if (eff_burst > 10) {
+    init_tok = std::max<uint64_t>(1, eff_burst / 5);
+  }
+  b.tokens.store(init_tok, std::memory_order_release);
+  b.last_refill_ns.store(steady_now_ns(), std::memory_order_release);
+
+  const uint32_t bit = 1u << static_cast<uint32_t>(idx);
+  if (rate_per_sec > 0) {
+    active_mask_.fetch_or(bit, std::memory_order_release);
+  } else {
+    active_mask_.fetch_and(~bit, std::memory_order_release);
+  }
+}
+
+void MountpointQosController::reset_all() {
+  for (size_t i = 0; i < kNumDims; ++i) {
+    configure(static_cast<Dim>(i), 0, 0);
+  }
+}
+
+void MountpointQosController::stop() {
+  stopping_.store(true, std::memory_order_release);
+}
+
+void MountpointQosController::resume() {
+  stopping_.store(false, std::memory_order_release);
+}
+
+bool MountpointQosController::apply_spec(std::string_view spec,
+                                         std::string *err_out) {
+  size_t pos = 0;
+  bool applied_any = false;
+  while (pos < spec.size()) {
+    while (pos < spec.size() &&
+           (spec[pos] == ' ' || spec[pos] == '\t' || spec[pos] == ',')) {
+      pos++;
+    }
+    if (pos >= spec.size()) break;
+    size_t start = pos;
+    while (pos < spec.size() && spec[pos] != ' ' && spec[pos] != '\t' &&
+           spec[pos] != ',') {
+      pos++;
+    }
+    std::string_view tok = spec.substr(start, pos - start);
+    size_t eq = tok.find('=');
+    if (eq == std::string_view::npos || eq == 0 || eq + 1 >= tok.size()) {
+      if (err_out) *err_out = "invalid qos token: " + std::string(tok);
+      return false;
+    }
+    std::string_view k = tok.substr(0, eq);
+    std::string_view v = tok.substr(eq + 1);
+    Dim dim{};
+    if (!parse_dim_name(k, &dim)) {
+      if (err_out) *err_out = "unknown qos dimension: " + std::string(k);
+      return false;
+    }
+    // Optional "rate:burst" syntax.
+    size_t colon = v.find(':');
+    std::string rate_s(colon == std::string_view::npos ? v : v.substr(0, colon));
+    std::string burst_s(
+        colon == std::string_view::npos ? std::string_view{} : v.substr(colon + 1));
+    char *ep1 = nullptr;
+    unsigned long long rate = std::strtoull(rate_s.c_str(), &ep1, 10);
+    if (!ep1 || *ep1 != '\0') {
+      if (err_out) *err_out = "invalid qos rate: " + rate_s;
+      return false;
+    }
+    unsigned long long burst = 0;
+    if (!burst_s.empty()) {
+      char *ep2 = nullptr;
+      burst = std::strtoull(burst_s.c_str(), &ep2, 10);
+      if (!ep2 || *ep2 != '\0') {
+        if (err_out) *err_out = "invalid qos burst: " + burst_s;
+        return false;
+      }
+    }
+    configure(dim, static_cast<uint64_t>(rate), static_cast<uint64_t>(burst));
+    applied_any = true;
+  }
+  return applied_any;
+}
+
+void MountpointQosController::refill(Bucket &b, uint64_t now_ns) {
+  const uint64_t rate = b.rate_per_sec.load(std::memory_order_acquire);
+  if (rate == 0) return;
+  const uint64_t burst = b.burst.load(std::memory_order_acquire);
+  uint64_t prev_ns = b.last_refill_ns.load(std::memory_order_acquire);
+  if (now_ns <= prev_ns) return;
+  const uint64_t delta_ns = now_ns - prev_ns;
+  // Exact 128-bit nanosecond refill math: added = delta_ns * rate / 1e9.
+  const __uint128_t num =
+      static_cast<__uint128_t>(delta_ns) * static_cast<__uint128_t>(rate);
+  const uint64_t added = static_cast<uint64_t>(num / 1000000000ULL);
+  if (added == 0) return;
+
+  // Advance last_refill_ns only by the exact time consumed by `added` tokens
+  // so sub-token remainders are preserved with zero drift.
+  const uint64_t consumed_ns = static_cast<uint64_t>(
+      (static_cast<__uint128_t>(added) * 1000000000ULL) / rate);
+  const uint64_t next_ns =
+      (consumed_ns > 0 && prev_ns + consumed_ns <= now_ns)
+          ? (prev_ns + consumed_ns)
+          : now_ns;
+  if (!b.last_refill_ns.compare_exchange_strong(prev_ns, next_ns,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_relaxed)) {
+    return;
+  }
+  uint64_t cur = b.tokens.load(std::memory_order_relaxed);
+  while (true) {
+    uint64_t next = (cur + added > burst) ? burst : (cur + added);
+    if (b.tokens.compare_exchange_weak(cur, next, std::memory_order_release,
+                                       std::memory_order_relaxed)) {
+      break;
+    }
+  }
+}
+
+uint64_t MountpointQosController::estimate_wait_us(const Bucket &b,
+                                                   uint64_t missing) const {
+  const uint64_t rate = b.rate_per_sec.load(std::memory_order_relaxed);
+  if (rate == 0 || missing == 0) return 0;
+  __uint128_t us = (static_cast<__uint128_t>(missing) * 1000000ULL + rate - 1) /
+                   static_cast<__uint128_t>(rate);
+  uint64_t w = static_cast<uint64_t>(us);
+  return std::clamp<uint64_t>(w, 100ULL, 25000ULL);
+}
+
+uint64_t MountpointQosController::try_consume_norefill(Bucket &b, uint64_t cost,
+                                                       bool *bypassed) {
+  if (bypassed) *bypassed = false;
+  const uint64_t rate = b.rate_per_sec.load(std::memory_order_acquire);
+  if (rate == 0 || cost == 0) return 0;
+  const uint64_t burst = b.burst.load(std::memory_order_acquire);
+  if (cost > burst) {
+    // Oversized-request safe bypass: never deadlock when a single request
+    // exceeds bucket burst capacity.
+    if (bypassed) *bypassed = true;
+    uint64_t n =
+        oversized_bypasses_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & (n - 1)) == 0) {
+      LOG_WARN("qos oversized request bypassed safely (cost=` > burst=`, count=`)",
+               cost, burst, n);
+    }
+    return 0;
+  }
+  uint64_t cur = b.tokens.load(std::memory_order_acquire);
+  while (cur >= cost) {
+    if (b.tokens.compare_exchange_weak(cur, cur - cost,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+      return 0;
+    }
+  }
+  return estimate_wait_us(b, cost - cur);
+}
+
+uint64_t MountpointQosController::try_consume(Bucket &b, uint64_t cost,
+                                              uint64_t now_ns, bool *bypassed) {
+  if (bypassed) *bypassed = false;
+  const uint64_t rate = b.rate_per_sec.load(std::memory_order_acquire);
+  if (rate == 0 || cost == 0) return 0;
+  const uint64_t burst = b.burst.load(std::memory_order_acquire);
+  if (cost > burst) {
+    if (bypassed) *bypassed = true;
+    uint64_t n =
+        oversized_bypasses_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & (n - 1)) == 0) {
+      LOG_WARN("qos oversized request bypassed safely (cost=` > burst=`, count=`)",
+               cost, burst, n);
+    }
+    return 0;
+  }
+  refill(b, now_ns);
+  uint64_t cur = b.tokens.load(std::memory_order_acquire);
+  while (cur >= cost) {
+    if (b.tokens.compare_exchange_weak(cur, cur - cost,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+      return 0;
+    }
+  }
+  return estimate_wait_us(b, cost - cur);
+}
+
+void MountpointQosController::acquire_single(Dim d, uint64_t cost) {
+  const uint32_t bit = 1u << static_cast<uint32_t>(d);
+  if (__builtin_expect((active_mask_.load(std::memory_order_relaxed) & bit) == 0,
+                       1)) {
+    return;
+  }
+  auto &b = buckets_[static_cast<size_t>(d)];
+  bool counted_throttle = false;
+  int op_slot = InflightOpTracker::current_thread_slot();
+  bool marked_qos_stage = false;
+  while (!stopping_.load(std::memory_order_acquire)) {
+    bool bypassed = false;
+    uint64_t w_us = try_consume(b, cost, steady_now_ns(), &bypassed);
+    if (w_us == 0) break;
+    if (!counted_throttle) {
+      counted_throttle = true;
+      b.throttled.fetch_add(1, std::memory_order_relaxed);
+      throttled_ops_.fetch_add(1, std::memory_order_relaxed);
+      if (op_slot >= 0) {
+        InflightOpTracker::global().set_fuse_stage(op_slot,
+                                                   FuseOpStage::kQosWait);
+        marked_qos_stage = true;
+      }
+    }
+    throttle_wait_us_.fetch_add(w_us, std::memory_order_relaxed);
+    wait_us(w_us);
+  }
+  if (marked_qos_stage) {
+    InflightOpTracker::global().set_fuse_stage(op_slot,
+                                               FuseOpStage::kSubmitBackend);
+  }
+}
+
+void MountpointQosController::acquire_dual(Dim iops_dim, uint64_t iops_cost,
+                                           Dim bw_dim, uint64_t bytes) {
+  const uint32_t mask = (1u << static_cast<uint32_t>(iops_dim)) |
+                        (1u << static_cast<uint32_t>(bw_dim));
+  const uint32_t active = active_mask_.load(std::memory_order_relaxed) & mask;
+  if (__builtin_expect(active == 0, 1)) return;
+  if (active == (1u << static_cast<uint32_t>(iops_dim))) {
+    acquire_single(iops_dim, iops_cost);
+    return;
+  }
+  if (active == (1u << static_cast<uint32_t>(bw_dim))) {
+    acquire_single(bw_dim, bytes);
+    return;
+  }
+
+  auto &bi = buckets_[static_cast<size_t>(iops_dim)];
+  auto &bb = buckets_[static_cast<size_t>(bw_dim)];
+  bool counted_throttle = false;
+  int op_slot = InflightOpTracker::current_thread_slot();
+  bool marked_qos_stage = false;
+
+  while (!stopping_.load(std::memory_order_acquire)) {
+    const uint64_t now = steady_now_ns();
+    refill(bi, now);
+    refill(bb, now);
+
+    // Check BOTH dimensions before consuming EITHER to prevent half-deducted
+    // token leakage when one dimension is saturated.
+    const uint64_t bw_burst = bb.burst.load(std::memory_order_acquire);
+    const uint64_t iops_burst = bi.burst.load(std::memory_order_acquire);
+    const bool bw_over = (bw_burst > 0 && bytes > bw_burst);
+    const bool iops_over = (iops_burst > 0 && iops_cost > iops_burst);
+
+    uint64_t cur_i = bi.tokens.load(std::memory_order_acquire);
+    uint64_t cur_b = bb.tokens.load(std::memory_order_acquire);
+
+    uint64_t wi = (!iops_over && iops_cost > cur_i)
+                      ? estimate_wait_us(bi, iops_cost - cur_i)
+                      : 0;
+    uint64_t wb = (!bw_over && bytes > cur_b)
+                      ? estimate_wait_us(bb, bytes - cur_b)
+                      : 0;
+    if (wi == 0 && wb == 0) {
+      bool bi_ok = true;
+      if (!iops_over) {
+        bool byp = false;
+        bi_ok = (try_consume_norefill(bi, iops_cost, &byp) == 0);
+      }
+      if (bi_ok) {
+        bool byp = false;
+        if (bw_over) {
+          (void)try_consume_norefill(bb, bytes, &byp);
+          break;
+        }
+        if (try_consume_norefill(bb, bytes, &byp) == 0) {
+          break;
+        }
+        // Refund iops_cost if bw raced concurrently!
+        if (!iops_over) {
+          uint64_t c = bi.tokens.load(std::memory_order_relaxed);
+          while (!bi.tokens.compare_exchange_weak(
+              c, std::min(c + iops_cost, iops_burst), std::memory_order_release,
+              std::memory_order_relaxed)) {
+          }
+        }
+      }
+    }
+
+    uint64_t w_us = std::max<uint64_t>(100ULL, std::max(wi, wb));
+    if (!counted_throttle) {
+      counted_throttle = true;
+      if (wi >= wb) {
+        bi.throttled.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        bb.throttled.fetch_add(1, std::memory_order_relaxed);
+      }
+      throttled_ops_.fetch_add(1, std::memory_order_relaxed);
+      if (op_slot >= 0) {
+        InflightOpTracker::global().set_fuse_stage(op_slot,
+                                                   FuseOpStage::kQosWait);
+        marked_qos_stage = true;
+      }
+    }
+    throttle_wait_us_.fetch_add(w_us, std::memory_order_relaxed);
+    wait_us(w_us);
+  }
+  if (marked_qos_stage) {
+    InflightOpTracker::global().set_fuse_stage(op_slot,
+                                               FuseOpStage::kSubmitBackend);
+  }
+}
+
+MountpointQosController::DimConfig MountpointQosController::get_config(
+    Dim d) const {
+  const size_t idx = static_cast<size_t>(d);
+  if (idx >= kNumDims) return {};
+  return {buckets_[idx].rate_per_sec.load(std::memory_order_acquire),
+          buckets_[idx].burst.load(std::memory_order_acquire)};
+}
+
+std::string MountpointQosController::format_status_json() const {
+  std::string out = "{\"enabled\":" +
+                    std::string(any_enabled() ? "true" : "false") +
+                    ",\"throttled_ops\":" + std::to_string(throttled_ops()) +
+                    ",\"throttle_wait_ms\":" +
+                    std::to_string(throttle_wait_us() / 1000ULL) +
+                    ",\"oversized_bypasses\":" +
+                    std::to_string(oversized_bypasses()) + ",\"dims\":{";
+  for (size_t i = 0; i < kNumDims; ++i) {
+    if (i > 0) out += ',';
+    Dim d = static_cast<Dim>(i);
+    out += "\"" + std::string(dim_name(d)) + "\":{\"rate\":" +
+           std::to_string(buckets_[i].rate_per_sec.load(
+               std::memory_order_acquire)) +
+           ",\"burst\":" +
+           std::to_string(buckets_[i].burst.load(std::memory_order_acquire)) +
+           ",\"throttled\":" +
+           std::to_string(
+               buckets_[i].throttled.load(std::memory_order_relaxed)) +
+           "}";
+  }
+  out += "}}";
+  return out;
+}
+
+}  // namespace OssFileSystem

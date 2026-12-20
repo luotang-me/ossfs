@@ -199,9 +199,19 @@ int OssFsOptions::apply_mem_limit(OssFsOptions *fs_options,
                                              write_buffer_mem, rw_ratio);
   }
 
-  // prefetch buffer
+  // prefetch buffer: respect a valid explicitly bounded prefetch_chunks when it
+  // fits within total_rw_mem_limit so low-RAM CloudDrive mounts don't inflate
+  // read_buffer_mem to 6 GiB and crush upload_concurrency to 1 (H2).
   uint64_t read_buffer_mem =
       fs_options->prefetch_chunk_size * fs_options->prefetch_concurrency * 3;
+  if (fs_options->prefetch_chunks > 0) {
+    uint64_t explicit_read_mem =
+        static_cast<uint64_t>(fs_options->prefetch_chunks) *
+        fs_options->prefetch_chunk_size;
+    if (explicit_read_mem < total_rw_mem_limit) {
+      read_buffer_mem = std::min(read_buffer_mem, explicit_read_mem);
+    }
+  }
 
   if (write_buffer_mem + read_buffer_mem < total_rw_mem_limit) {
     // Nothing to do.
@@ -223,9 +233,17 @@ int OssFsOptions::apply_mem_limit(OssFsOptions *fs_options,
            total_mem_limit, new_write_buffer_mem, new_read_buffer_mem);
 
   uint32_t old_upload_concurrency = fs_options->upload_concurrency;
-  fs_options->upload_concurrency =
-      std::max(new_write_buffer_mem / fs_options->upload_buffer_size,
-               static_cast<uint64_t>(1));
+  // In disk-staged random write mode (temp_dir non-empty), multipart parts
+  // stream from staging_fd instead of pinning upload_buffer_size RAM blocks;
+  // preserve a concurrency floor (up to 8) so uploads don't serialize to 1 (H2).
+  uint32_t min_upload_concurrency =
+      fs_options->temp_dir.empty()
+          ? 1U
+          : std::min<uint32_t>(old_upload_concurrency, 8U);
+  fs_options->upload_concurrency = std::max<uint32_t>(
+      static_cast<uint32_t>(new_write_buffer_mem /
+                            fs_options->upload_buffer_size),
+      min_upload_concurrency);
   LOG_INFO("upload_concurrency changed from ` to `", old_upload_concurrency,
            fs_options->upload_concurrency);
 

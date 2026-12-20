@@ -48,14 +48,26 @@ int OssFileHandle::fdatasync() {
   // We don't care whether the inode is stale or not here as if
   // the inode is stale, we will not flush any data anyway.
   std::unique_lock<std::shared_mutex> l(inode_->inode_lock);
+  if (fs_->write_mode() == WriteMode::Random && inode_->rw_ctx != nullptr &&
+      !ref.inode_path.empty() &&
+      inode_->rw_ctx->upload_path != ref.inode_path) {
+    inode_->rw_ctx->upload_path = ref.inode_path;
+  }
   return fdatasync_lock_held();
+}
+
+void OssFileHandle::close_reader() {
+  if (!reader_closed_ && reader_) {
+    reader_closed_ = true;
+    reader_->close();
+  }
 }
 
 int OssFileHandle::close() {
   if (closed_) return -EBADF;
   closed_ = true;
 
-  reader_->close();
+  close_reader();
   int r = fdatasync_lock_held();
   if (writer_) writer_->close();
 
@@ -123,6 +135,13 @@ int OssFileHandle::open() {
 
 ssize_t OssFileHandle::pread(void *buf, size_t count, off_t offset) {
   bool path_refreshed = false;
+  bool etag_refreshed = false;
+
+  // P1-1 + P4-1 (Open-Unlink detached inode protection): Lock-free atomic check
+  // avoids acquiring inode_lock twice on every FUSE read.
+  if (unlikely(inode_->is_hidden.load(std::memory_order_acquire))) {
+    path_refreshed = true;
+  }
 
 retry_with_path_lock:
   // Resolve the current path.
@@ -149,18 +168,37 @@ retry_with_path_lock:
     r = reader_->pread_rlocked(buf, count, offset);
   }
   // Inode rlock released.
+  if (r == -E_CONTINUE_READ) {
+    r = reader_->pread(buf, count, offset);
+  }
   if (is_refill_verify_error(r)) {
+    // P0-1 (ByteFuse clean remote-overwrite self-refresh): When a clean inode
+    // hits ETag mismatch after an external overwrite, refresh remote stat/ETag
+    // once and retry cleanly instead of returning -EIO.
+    if (r == -E_REFILL_ETAG_MISMATCH && !etag_refreshed) {
+      etag_refreshed = true;
+      InodeRef cur_ref = fs_->get_inode_ref(
+          inode_->nodeid, OssFs::InodeRefPathType::kPathTypeRead);
+      DEFER(fs_->return_inode_ref(cur_ref));
+      if (!cur_ref.inode) return -ESTALE;
+      reader_->set_path(cur_ref.inode_path);
+      int rr = fs_->refresh_clean_inode_from_remote(inode_, cur_ref.inode_path);
+      if (rr == -ENOENT) return -ENOENT;
+      if (rr == 0) {
+        path_refreshed = true;
+        goto retry_with_path_lock;
+      }
+    }
     // Retry once with the refreshed path.
     if (!path_refreshed) {
       path_refreshed = true;
       goto retry_with_path_lock;
     }
     // Retry exhausted: trust the error. The anchored path really does not
-    // exist, or the object was replaced externally.
+    // exist, or the object was replaced externally while locally dirty.
     return (r == -E_REFILL_PATH_ENOENT) ? -ENOENT : -EIO;
   }
-  if (r != -E_CONTINUE_READ) return r;
-  return reader_->pread(buf, count, offset);
+  return r;
 }
 
 ssize_t OssFileHandle::pin(off_t offset, size_t count, void **buf) {

@@ -1,0 +1,169 @@
+groups:
+  - name: ossfs2-availability
+    interval: 15s
+    rules:
+      - alert: Ossfs2MountDown
+        expr: ossfs2_active_mounts == 0 or up{job="ossfs2"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          component: ossfs2
+        annotations:
+          summary: "OSSFS2 mount down on {{ $labels.instance }}"
+          description: "ossfs2 exporter unreachable or reports 0 active mounts for >1m. Check systemd unit `ossfs2@.service` and FDSTORE status."
+          runbook: "systemctl status ossfs2@<name>; journalctl -u ossfs2@<name> -n 100"
+
+      - alert: Ossfs2OfflineModeActive
+        expr: ossfs2_cd_offline_mode > 0
+        for: 2m
+        labels:
+          severity: warning
+          component: ossfs2
+        annotations:
+          summary: "OSSFS2 entered offline/degraded mode on {{ $labels.instance }}"
+          description: "Backend RustFS/S3 or cloud drive connectivity has been degraded into offline cache mode for >2m."
+
+  - name: ossfs2-fuse-kernel-health
+    interval: 15s
+    rules:
+      - alert: Ossfs2FuseRequestHangDetected
+        expr: increase(ossfs2_fuse_request_hangs_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: fuse-kernel
+        annotations:
+          summary: "FUSE request hang detected on {{ $labels.instance }}"
+          description: "{{ $value }} FUSE request(s) exceeded --slow_req_threshold_ms in the last 5m. Inspect `/sys/fs/fuse/connections/*/waiting` and run `ossfs2 ebpf-trace`."
+
+      - alert: Ossfs2KernelFuseQueueBacklog
+        expr: ossfs2_kernel_fuse_waiting_reqs > 256
+        for: 2m
+        labels:
+          severity: warning
+          component: fuse-kernel
+        annotations:
+          summary: "High kernel FUSE waiting queue depth ({{ $value }}) on {{ $labels.instance }}"
+          description: "Kernel FUSE waiting requests stayed above 256 for >2m; daemon threads or upstream RustFS may be saturated."
+
+      - alert: Ossfs2PassthroughConflictSpike
+        expr: increase(ossfs2_fuse_pt_conflict_ebusy_total[5m]) > 10
+        for: 1m
+        labels:
+          severity: warning
+          component: fuse-passthrough
+        annotations:
+          summary: "Elevated FUSE_PASSTHROUGH conflict EBUSY count on {{ $labels.instance }}"
+          description: "{{ $value }} open(2) calls returned EBUSY due to active incompatible passthrough handles in the last 5m (e.g. concurrent write against held RO passthrough fd)."
+
+      - alert: Ossfs2FdstoreCrashRecoveryTriggered
+        expr: increase(ossfs2_fuse_pt_fdstore_reuses_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: info
+          component: systemd-fdstore
+        annotations:
+          summary: "OSSFS2 recovered live FUSE_PASSTHROUGH backing_ids via systemd FDSTORE=1 on {{ $labels.instance }}"
+          description: "Mount survived a daemon restart/SIGKILL and seamlessly reused {{ $value }} pre-crash passthrough backing_id(s) with zero ENOTCONN/EIO. Inspect core/oom logs for crash cause."
+
+  - name: ossfs2-ebpf-latency
+    interval: 15s
+    rules:
+      - alert: Ossfs2EbpfKernelFuseP99High
+        expr: ossfs2_ebpf_fuse_active == 1 and ossfs2_ebpf_fuse_latency_p99_us > 100000
+        for: 2m
+        labels:
+          severity: warning
+          component: ebpf-tracer
+        annotations:
+          summary: "Native eBPF kernel FUSE P99 latency > 100ms ({{ $value }} us) on {{ $labels.instance }}"
+          description: "Kernel-measured FUSE P99 latency exceeded 100ms for >2m. Correlate with RustFS 5xx/slow ops and RoCE Peer Cache fallback rate."
+
+      - alert: Ossfs2EbpfRequestCompletionGap
+        expr: ossfs2_ebpf_fuse_active == 1 and (ossfs2_ebpf_fuse_requests_started_total - ossfs2_ebpf_fuse_requests_completed_total) > 64
+        for: 2m
+        labels:
+          severity: critical
+          component: ebpf-tracer
+        annotations:
+          summary: "Uncompleted kernel FUSE requests accumulating ({{ $value }}) on {{ $labels.instance }}"
+          description: "Native bpf(2) eBPF probes report >64 started FUSE requests not completing for >2m; possible FUSE worker stall or io_uring queue wedge."
+
+  - name: ossfs2-roce-peercache
+    interval: 15s
+    rules:
+      - alert: Ossfs2PeerCacheRdmaFallbackRateHigh
+        expr: |
+          sum by (instance) (rate(ossfs2_cd_peer_cache_rdma_fallbacks_total[5m]))
+          / clamp_min(sum by (instance) (rate(ossfs2_cd_peer_cache_rdma_hits_total[5m]) + rate(ossfs2_cd_peer_cache_rdma_fallbacks_total[5m])), 1e-6)
+          > 0.10
+        for: 3m
+        labels:
+          severity: warning
+          component: roce-peercache
+        annotations:
+          summary: "RoCEv2 Peer Cache RDMA fallback ratio > 10% on {{ $labels.instance }}"
+          description: "More than 10% of Peer Cache RDMA requests fell back to HTTP/S3 over 3m. Check mlx5 HCA link state (`ibv_devinfo`), GID index, and TOR PFC/ECN."
+
+      - alert: Ossfs2PeerCacheCircuitBreakerOpen
+        expr: ossfs2_cd_peer_cache_bypass_state > 0
+        for: 2m
+        labels:
+          severity: warning
+          component: roce-peercache
+        annotations:
+          summary: "Peer Cache slow-path circuit breaker OPEN on {{ $labels.instance }}"
+          description: "Peer Cache exceeded peer_cache_bypass_slow_ms and bypassed peer nodes directly to upstream RustFS/S3."
+
+  - name: ossfs2-storage-errors-and-writeback
+    interval: 15s
+    rules:
+      - alert: Ossfs2Upstream5xxSpike
+        expr: sum by (instance) (rate(ossfs2_cd_err_http_5xx_total[5m])) > 1
+        for: 2m
+        labels:
+          severity: warning
+          component: backend-s3
+        annotations:
+          summary: "Backend RustFS/S3 HTTP 5xx rate > 1/s on {{ $labels.instance }}"
+          description: "Check RustFS cluster node health (`systemctl status rustfs.service`) and endpoint failover logs."
+
+      - alert: Ossfs2DownloadVerificationFailure
+        expr: increase(ossfs2_cd_download_verify_fail_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: data-integrity
+        annotations:
+          summary: "Data checksum / ETag verification failure on {{ $labels.instance }}"
+          description: "{{ $value }} downloaded object(s) failed integrity verification in the last 5m."
+
+      - alert: Ossfs2S3CredentialReloadFailed
+        expr: increase(ossfs2_cd_s3_cred_reloads_failed_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: security
+        annotations:
+          summary: "Dynamic S3/STS credential reload failed on {{ $labels.instance }}"
+          description: "Check credential file permissions/format before active STS token expires."
+
+      - alert: Ossfs2WritebackJournalBacklog
+        expr: ossfs2_cd_journal_pending > 100 or ossfs2_cd_journal_conflicts > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: writeback-journal
+        annotations:
+          summary: "Writeback journal backlog or conflict on {{ $labels.instance }}"
+          description: "Pending uploads > 100 or remote version conflict detected. Inspect `journal_dir`."
+
+      - alert: Ossfs2MemoryPressureCritical
+        expr: ossfs2_cd_mem_pressure_level >= 2 or (ossfs2_cd_mem_usage_bytes / clamp_min(ossfs2_cd_mem_budget_bytes, 1)) > 0.90
+        for: 3m
+        labels:
+          severity: critical
+          component: memory
+        annotations:
+          summary: "OSSFS2 memory pressure critical on {{ $labels.instance }}"
+          description: "Memory usage exceeded 90% of configured budget or entered pressure level >= 2 for >3m."

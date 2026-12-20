@@ -28,6 +28,7 @@
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -40,24 +41,34 @@
 #include "admin/cli_handler.h"
 #include "admin/http_server.h"
 #include "common/cgroup_mem.h"
+#include "common/cpu_budget.h"
 #include "common/erofs_export.h"
+#include "common/ebpf_fuse_tracer.h"
+#include "common/fdstore_handoff.h"
 #include "common/fstab.h"
 #include "common/fuse_bpf_filter.h"
 #include "common/fuse_sys_probe.h"
 #include "common/logger.h"
 #include "common/macros.h"
+#include "common/mount_manager.h"
+#include "common/mountpoint_qos.h"
 #include "common/numa_affinity.h"
+#include "common/rdma_rc_transport.h"
 #include "common/ssl_probe.h"
 #include "common/utils.h"
+#include "common/vduse_virtiofs_server.h"
 #include "fs/disk_cache_env.h"
 #include "fs/fs.h"
+#include "fs/vduse_bridge.h"
 #include "fuse_adapter_ll.h"
 #include "fuse_passthrough.h"
 #include "fuse_upgrade.h"
+#include "metric/metrics.h"
 #include "options.h"
 #include "workload_profile.h"
 #include "oss/clouddrive/cd_admin.h"
 #include "oss/clouddrive/cd_authorize.h"
+#include "oss/clouddrive/cd_rdma_http.h"
 #include "oss/clouddrive/cd_store.h"
 #include "oss/oss_store.h"
 
@@ -70,6 +81,8 @@ static const std::string kUserAgentPrefix = "ossfs2-";
 static OssFileSystem::BackgroundVCpuEnv g_bg_vcpu_env;
 static std::string g_mountpoint;
 static std::string g_upgrade_mountpoint;
+static bool g_recovered_from_fdstore = false;
+static std::string g_fdstore_mountpoint;
 static bool g_log_to_stdout = false;
 static bool g_log_to_syslog = false;
 static bool g_use_default_permissions = false;
@@ -216,8 +229,16 @@ int create_background_obj_stores() {
       options.cloud_drive_journal_dir = FLAGS_temp_dir;
     }
     std::string err;
-    int cr = OssFileSystem::clouddrive::init_cloud_drive_shared(
-        FLAGS_cloud_drive_config, options, &options.cloud_drive_shared, &err);
+    int cr = 0;
+    {
+      // Block signals while initializing CloudDriveShared so all background
+      // threads (admin UDS, SHM ring, peer cache, Socket.IO, quota probe,
+      // metadata writeback) inherit a masked signal set and cannot swallow
+      // SIGTERM/SIGINT from the main FUSE thread (H22).
+      ScopedBlockAllSignal block_cd_signals;
+      cr = OssFileSystem::clouddrive::init_cloud_drive_shared(
+          FLAGS_cloud_drive_config, options, &options.cloud_drive_shared, &err);
+    }
     if (cr < 0) {
       LOG_ERROR("failed to load cloud drive config `: `",
                 FLAGS_cloud_drive_config, err);
@@ -230,6 +251,17 @@ int create_background_obj_stores() {
              OssFileSystem::clouddrive::provider_name(
                  options.cloud_drive_shared->config.provider),
              FLAGS_cloud_drive_config);
+  }
+
+  // Clamp default oss_vcpu_count to host hardware concurrency BEFORE deriving
+  // store_count so small-vCPU hosts (e.g. 2 vCPU VPS) don't allocate excess
+  // Photon executors and HTTP connection pools per mount (H1).
+  auto hw_concurrency = std::thread::hardware_concurrency();
+  if (hw_concurrency > 0 &&
+      gflags::GetCommandLineFlagInfoOrDie("oss_vcpu_count").is_default &&
+      FLAGS_oss_vcpu_count > hw_concurrency) {
+    FLAGS_oss_vcpu_count = hw_concurrency;
+    LOG_DEBUG("oss_vcpu_count is set to `", hw_concurrency);
   }
 
   // HDFS mode: only need 1 store (SDK manages its own threads,
@@ -282,14 +314,6 @@ int create_background_obj_stores() {
 
   g_bg_vcpu_env.bg_obj_store_env = new OssFileSystem::BGVCpuObjStoreEnv;
 
-  auto hw_concurrency = std::thread::hardware_concurrency();
-  if (hw_concurrency > 0 &&
-      gflags::GetCommandLineFlagInfoOrDie("oss_vcpu_count").is_default &&
-      FLAGS_oss_vcpu_count > hw_concurrency) {
-    FLAGS_oss_vcpu_count = hw_concurrency;
-    LOG_DEBUG("oss_vcpu_count is set to ", hw_concurrency);
-  }
-
   for (unsigned i = 0; i < store_count; i++) {
     auto executor = new photon::Executor(
         OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE, {}, EXECUTOR_QUEUE_OPTION);
@@ -316,14 +340,6 @@ static int create_background_disk_cache(OssFileSystem::OssFsOptions *fs_opts) {
   fs_opts->share_fd_read_buffer = true;
 
   ScopedBlockAllSignal block_signals;
-
-  static const rlim_t kNofileLimit = 1048576;
-  rlimit nofile_limit{.rlim_cur = kNofileLimit, .rlim_max = kNofileLimit};
-  if (setrlimit(RLIMIT_NOFILE, &nofile_limit) != 0) {
-    // If failed to set the open file limit, we use system default value and
-    // it will limit the bandwidth in small-file read scenarios.
-    LOG_WARN("Failed to set open file limit to 1048576, errno `", errno);
-  }
 
   int io_engine_type = photon::fs::ioengine_libaio;
   uint64_t photon_io_init = photon::INIT_IO_LIBAIO;
@@ -357,7 +373,8 @@ static int create_background_disk_cache(OssFileSystem::OssFsOptions *fs_opts) {
   return 0;
 }
 
-static int start_http_server(bool &is_stopping) {
+static int start_http_server(const std::atomic<bool> &is_stopping) {
+  photon::block_all_signal();
   INIT_PHOTON();
   return OssFileSystem::Admin::start_http_server(is_stopping, FLAGS_metrics_ip,
                                                  uint16_t(FLAGS_metrics_port));
@@ -441,7 +458,24 @@ static int adjust_fs_options_with_mem_limit(
         "total_mem_limit is not set, use half of available memory ` Bytes (cgroup_v`)",
         total_mem_limit, cg_info.cgroup_version);
     if (pressure_budget == 0) {
-      pressure_budget = align_down((avail_mem * 8) / 10, 1048576);
+      // Align auto memory-pressure budget with total_mem_limit (avail/2) rather
+      // than 0.8*host so co-located mounts on small-RAM VPS trigger backpressure
+      // well before host OOM (H10).
+      pressure_budget = total_mem_limit;
+    }
+    // Bound inode cache by default on constrained (<8 GiB) hosts unless the
+    // user explicitly configured --max_inode_cache_count.
+    if (avail_mem < 8ULL * 1024 * 1024 * 1024 &&
+        fs_options->max_inode_cache_count == 0 &&
+        gflags::GetCommandLineFlagInfoOrDie("max_inode_cache_count")
+            .is_default) {
+      fs_options->max_inode_cache_count = 100000;
+      if (fs_options->inode_cache_eviction_interval_ms == 0) {
+        fs_options->inode_cache_eviction_interval_ms = 5000;
+      }
+      LOG_INFO(
+          "Auto-set max_inode_cache_count=100000 on constrained host (` MiB)",
+          avail_mem / (1024ULL * 1024));
     }
   }
 
@@ -539,6 +573,15 @@ static int init_fs_options(OssFileSystem::OssFsOptions *fs_options) {
         LOG_ERROR("temp_dir ` has only ` bytes available, required ` bytes",
                   FLAGS_temp_dir, avail, fs_options->temp_dir_free_bytes);
         return -EINVAL;
+      }
+      struct statfs sfs {};
+      constexpr unsigned long kTmpfsMagic = 0x01021994UL;
+      if (::statfs(FLAGS_temp_dir.c_str(), &sfs) == 0 &&
+          static_cast<unsigned long>(sfs.f_type) == kTmpfsMagic) {
+        LOG_WARN(
+            "temp_dir ` is mounted on tmpfs (RAM-backed); large staged writes "
+            "or write-passthrough may consume host RAM/swap",
+            FLAGS_temp_dir);
       }
     } else {
       LOG_WARN("statvfs(`) failed: `, ignored temp_dir_free_percent",
@@ -703,6 +746,38 @@ static void parse_fuse_options() {
   fuse_opt.parallel_direct_writes = FLAGS_fuse_parallel_direct_writes;
   fuse_opt.max_background = FLAGS_fuse_max_background;
   fuse_opt.congestion_threshold = FLAGS_fuse_congestion_threshold;
+  fuse_opt.slow_req_threshold_ms = FLAGS_fuse_slow_req_threshold_ms;
+  {
+    auto &qos = OssFileSystem::MountpointQosController::global();
+    using Dim = OssFileSystem::MountpointQosController::Dim;
+    qos.configure(Dim::kReadIops, FLAGS_qos_read_iops);
+    qos.configure(Dim::kReadBw, FLAGS_qos_read_bw_bps);
+    qos.configure(Dim::kWriteIops, FLAGS_qos_write_iops);
+    qos.configure(Dim::kWriteBw, FLAGS_qos_write_bw_bps);
+    qos.configure(Dim::kMetaReadIops, FLAGS_qos_meta_read_iops);
+    qos.configure(Dim::kMetaWriteIops, FLAGS_qos_meta_write_iops);
+    qos.configure(Dim::kReaddirIops, FLAGS_qos_readdir_iops);
+    if (qos.any_enabled()) {
+      LOG_INFO("Mountpoint QoS controller configured: `",
+               qos.format_status_json());
+    }
+  }
+  if (FLAGS_fuse_auto_resource_budget) {
+    auto cpu_info = OssFileSystem::probe_effective_cpus();
+    auto budget = OssFileSystem::AutoResourceBudget::from_effective_cpus(
+        cpu_info.effective_cpus, false);
+    if (FLAGS_fuse_max_background == 256) {
+      fuse_opt.max_background = budget.fuse_max_background;
+    }
+    if (FLAGS_fuse_congestion_threshold == 0) {
+      fuse_opt.congestion_threshold = budget.fuse_congestion_threshold;
+    }
+    LOG_INFO(
+        "FUSE auto_resource_budget applied (effective_cpus=`, source=`, "
+        "max_background=`, congestion_threshold=`)",
+        cpu_info.effective_cpus, cpu_info.source, fuse_opt.max_background,
+        fuse_opt.congestion_threshold);
+  }
   fuse_opt.max_readahead = FLAGS_fuse_max_readahead;
   fuse_opt.max_write = FLAGS_fuse_max_write;
   fuse_opt.passthrough = FLAGS_fuse_passthrough;
@@ -736,8 +811,7 @@ static void parse_fuse_options() {
   }
   if (FLAGS_fuse_io_uring == "on") {
     fuse_opt.io_uring = FuseIoUringMode::kOn;
-  } else if (FLAGS_fuse_io_uring == "off" ||
-             !FLAGS_upgrade_state_file.empty()) {
+  } else if (FLAGS_fuse_io_uring == "off") {
     fuse_opt.io_uring = FuseIoUringMode::kOff;
   } else {
     fuse_opt.io_uring = FuseIoUringMode::kAuto;
@@ -753,8 +827,11 @@ static void parse_fuse_options() {
   }
   fuse_opt.no_interrupt = FLAGS_fuse_no_interrupt;
   fuse_opt.direct_io_allow_mmap = FLAGS_fuse_direct_io_allow_mmap;
-  fuse_opt.mountpoint =
-      !g_mountpoint.empty() ? g_mountpoint : g_upgrade_mountpoint;
+  fuse_opt.mountpoint = !g_mountpoint.empty()
+                            ? g_mountpoint
+                            : (!g_upgrade_mountpoint.empty()
+                                   ? g_upgrade_mountpoint
+                                   : g_fdstore_mountpoint);
   fuse_opt.bdi_read_ahead_kb = FLAGS_fuse_bdi_read_ahead_kb;
   fuse_opt.bdi_max_ratio = FLAGS_fuse_bdi_max_ratio;
   fuse_opt.bdi_strict_limit = FLAGS_fuse_bdi_strict_limit;
@@ -956,7 +1033,17 @@ static void trim_mount_options() {
 
 // File logging is mandatory: an unsafe log dir fails the mount.
 static int init_logger() {
-  int log_level = FLAGS_log_level == "debug" ? ALOG_DEBUG : ALOG_INFO;
+  std::string lvl = FLAGS_log_level;
+  std::transform(lvl.begin(), lvl.end(), lvl.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  int log_level = ALOG_INFO;
+  if (lvl == "debug") {
+    log_level = ALOG_DEBUG;
+  } else if (lvl == "warn" || lvl == "warning") {
+    log_level = ALOG_WARN;
+  } else if (lvl == "error") {
+    log_level = ALOG_ERROR;
+  }
 
   if (g_log_to_syslog) {
     // Syslog mode: send all logs to syslog (collected by journald).
@@ -970,11 +1057,27 @@ static int init_logger() {
   }
 
   if (!g_log_to_stdout) {
-    // The log dirs were validated in main() before daemonize.
-    // TODO: use filelock to avoid log files being overwritten by multiple
-    // instances
+    // Isolate per-instance log filenames when multiple mounts share the
+    // default /tmp/ossfs2/<user>/ directory so rotation does not collide (H22).
+    std::string log_name = LOG_FILE_PREFIX;
+    if (is_default_log_dir_path(FLAGS_log_dir) &&
+        !FLAGS_cloud_drive_config.empty()) {
+      std::string stem =
+          std::filesystem::path(FLAGS_cloud_drive_config).stem().string();
+      std::string safe;
+      for (char c : stem) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' ||
+            c == '_') {
+          safe.push_back(c);
+          if (safe.size() >= 32) break;
+        }
+      }
+      if (!safe.empty()) {
+        log_name = "ossfs2-" + safe + ".log";
+      }
+    }
     std::string base =
-        join_paths(get_log_file_base_dir(FLAGS_log_dir), LOG_FILE_PREFIX);
+        join_paths(get_log_file_base_dir(FLAGS_log_dir), log_name);
     if (FLAGS_enable_photon_logs) {
       if (log_output_file(base.c_str(), FLAGS_log_file_max_size,
                           FLAGS_log_file_max_count) != 0) {
@@ -1005,12 +1108,50 @@ static int init_logger() {
   return 0;
 }
 
+// M10: Raise RLIMIT_NOFILE in the common startup path (for OSS, HDFS, and
+// CloudDrive alike). Under non-root where raising rlim_max returns EPERM,
+// gracefully fall back to raising rlim_cur up to the existing rlim_max.
+static void raise_nofile_rlimit() {
+  constexpr rlim_t kTargetNofile = 1048576;
+  struct rlimit cur {};
+  if (::getrlimit(RLIMIT_NOFILE, &cur) != 0) {
+    LOG_WARN("getrlimit(RLIMIT_NOFILE) failed, errno `", errno);
+    return;
+  }
+  if (cur.rlim_cur >= kTargetNofile) return;
+  struct rlimit target {};
+  target.rlim_cur = std::max(cur.rlim_cur, kTargetNofile);
+  target.rlim_max = std::max(cur.rlim_max, kTargetNofile);
+  if (::setrlimit(RLIMIT_NOFILE, &target) == 0) {
+    LOG_INFO("Raised RLIMIT_NOFILE from `/` to `/`", cur.rlim_cur,
+             cur.rlim_max, target.rlim_cur, target.rlim_max);
+    return;
+  }
+  int saved_errno = errno;
+  if (cur.rlim_cur < cur.rlim_max) {
+    struct rlimit fallback {.rlim_cur = cur.rlim_max, .rlim_max = cur.rlim_max};
+    if (::setrlimit(RLIMIT_NOFILE, &fallback) == 0) {
+      LOG_INFO(
+          "Raised RLIMIT_NOFILE soft limit from ` to hard limit ` (target ` denied: errno `)",
+          cur.rlim_cur, fallback.rlim_cur, kTargetNofile, saved_errno);
+      return;
+    }
+  }
+  LOG_WARN("Failed to raise RLIMIT_NOFILE (current `/` target `), errno `",
+           cur.rlim_cur, cur.rlim_max, kTargetNofile, saved_errno);
+}
+
 static void test_handler(int sig) {
   LOG_INFO("[TestSignalHandler] thread ` got `", syscall(SYS_gettid), sig);
 }
 
 static void clouddrive_sighup_handler(int /*sig*/) {
   OssFileSystem::clouddrive::signal_clouddrive_cache_forget();
+}
+
+static volatile sig_atomic_t g_vduse_stop_requested = 0;
+static void vduse_stop_signal_handler(int /*sig*/) {
+  g_vduse_stop_requested = 1;
 }
 
 static int set_one_signal_handler(int sig, void (*handler)(int)) {
@@ -1058,9 +1199,16 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   };
   std::unique_ptr<std::thread, decltype(http_server_thread_deleter)>
       http_server_thread(nullptr, http_server_thread_deleter);
-  bool is_stopping = false;
+  std::atomic<bool> is_stopping{false};
 
   auto mount_start = std::chrono::steady_clock::now();
+
+  raise_nofile_rlimit();
+  if (!FLAGS_metrics_filter.empty()) {
+    std::string mf_msg =
+        OssFileSystem::Metric::set_enabled_metrics(FLAGS_metrics_filter);
+    LOG_INFO("Metrics filter applied: `", mf_msg);
+  }
 
   if (!SSLProbe::setup_ssl_env()) {
     LOG_WARN("Failed to get SSL certificate file");
@@ -1105,7 +1253,10 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     auto oss_fs =
         std::make_unique<OssFileSystem::OssFs>(fs_options, g_bg_vcpu_env);
     auto t0 = std::chrono::steady_clock::now();
-    err = oss_fs->init();
+    {
+      ScopedBlockAllSignal block_fs_signals;
+      err = oss_fs->init();
+    }
     auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                        std::chrono::steady_clock::now() - t0)
                        .count();
@@ -1120,9 +1271,158 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   }
 
   if (FLAGS_metrics_port > 0) {
+    ScopedBlockAllSignal block_http_signals;
     http_server_thread.reset(
         new std::thread([&]() { start_http_server(is_stopping); }));
     LOG_INFO("http server started");
+  }
+
+  // P11-1: Real Linux 7.3+ kernel VDUSE Virtio-FS transport (zero /dev/fuse).
+  if (!FLAGS_vduse_dev.empty()) {
+    std::string tag =
+        FLAGS_vduse_tag.empty() ? FLAGS_vduse_dev : FLAGS_vduse_tag;
+    std::string mnt_path =
+        !g_mountpoint.empty()
+            ? g_mountpoint
+            : (fuse_opts.mountpoint ? std::string(fuse_opts.mountpoint)
+                                    : std::string());
+    if (mnt_path.empty()) {
+      LOG_ERROR("VDUSE mount requires a non-empty mountpoint");
+      err = -EINVAL;
+      goto exit;
+    }
+
+    const std::string vduse_dev_path = "/dev/vduse/" + FLAGS_vduse_dev;
+    const bool vduse_preexisting = (::access(vduse_dev_path.c_str(), F_OK) == 0);
+    const std::string vduse_slot_path =
+        "/tmp/ossfs2_vduse_" + FLAGS_vduse_dev + ".slot";
+    if (!vduse_preexisting) {
+      ::unlink(vduse_slot_path.c_str());
+    }
+    OssFileSystem::MmapPersistSlotTable vduse_slot_table;
+    size_t vduse_recovered_inodes = 0;
+    if (vduse_slot_table.open_or_create(vduse_slot_path, 65536) == 0) {
+      if (vduse_preexisting && oss_fs_raw &&
+          vduse_slot_table.active_slot_count() > 0) {
+        vduse_recovered_inodes =
+            oss_fs_raw->recover_inodes_from_persist_table(vduse_slot_table);
+        LOG_INFO(
+            "VDUSE reconnect recovered ` inodes from persist slot table `",
+            vduse_recovered_inodes, vduse_slot_path);
+      }
+    } else {
+      LOG_WARN("Failed to open VDUSE persist slot table `", vduse_slot_path);
+    }
+
+    OssFileSystem::OssFsVirtioBridge bridge(oss_fs_raw);
+    uint32_t bridge_workers =
+        std::clamp<uint32_t>(FLAGS_vduse_queues * 2, 4, 8);
+    bridge.start(bridge_workers);
+
+    OssFileSystem::virtiofs::VduseVirtioFsServer vduse_srv;
+    std::string verr;
+    int vr = vduse_srv.start(
+        FLAGS_vduse_dev, tag, FLAGS_vduse_queues,
+        bridge.make_direct_handler(), /*auto_attach_vdpa=*/true, &verr,
+        [&bridge](std::function<void()> fn) {
+          bridge.submit_async(std::move(fn));
+        });
+    if (vr != 0) {
+      LOG_ERROR("VduseVirtioFsServer::start failed: ` (`)", verr, vr);
+      bridge.stop();
+      vduse_slot_table.close();
+      err = vr;
+      goto exit;
+    }
+
+    if (vduse_srv.reconnected()) {
+      LOG_INFO(
+          "VDUSE reconnected to live virtiofs mount (skipping ::mount): "
+          "dev=/dev/vduse/` tag=` mnt=` recovered_inodes=`",
+          FLAGS_vduse_dev, tag, mnt_path, vduse_recovered_inodes);
+    } else {
+      int mr = -1;
+      int last_errno = 0;
+      for (int attempt = 0; attempt < 40; ++attempt) {
+        mr = ::mount(tag.c_str(), mnt_path.c_str(), "virtiofs",
+                     FLAGS_ro ? MS_RDONLY : 0, nullptr);
+        if (mr == 0) break;
+        last_errno = errno;
+        if (last_errno != ENOENT && last_errno != ENODEV &&
+            last_errno != EAGAIN) {
+          break;
+        }
+        ::usleep(50000);
+      }
+      if (mr != 0) {
+        LOG_ERROR("mount(-t virtiofs, tag=`, mnt=`) failed: ` (`)", tag,
+                  mnt_path, strerror(last_errno), last_errno);
+        vduse_srv.stop();
+        bridge.stop();
+        vduse_slot_table.close();
+        err = -last_errno;
+        goto exit;
+      }
+    }
+
+    {
+      OssFileSystem::MountInstanceDescriptor mdesc;
+      mdesc.mount_id = "pid-" + std::to_string(::getpid());
+      mdesc.mountpoint = mnt_path;
+      mdesc.backend =
+          !FLAGS_cloud_drive_config.empty() ? "clouddrive" : "oss";
+      mdesc.bucket = FLAGS_oss_bucket;
+      mdesc.transport = OssFileSystem::FuseTransportKind::kVduse;
+      mdesc.readonly = FLAGS_ro;
+      (void)OssFileSystem::MountInstanceManager::global().register_mount(
+          std::move(mdesc));
+    }
+
+    g_vduse_stop_requested = 0;
+    struct sigaction vsa {};
+    vsa.sa_handler = vduse_stop_signal_handler;
+    sigemptyset(&vsa.sa_mask);
+    vsa.sa_flags = 0;
+    ::sigaction(SIGINT, &vsa, nullptr);
+    ::sigaction(SIGTERM, &vsa, nullptr);
+
+    LOG_INFO(
+        "Mounted VDUSE Virtio-FS (zero /dev/fuse): dev=/dev/vduse/` tag=` mnt=` "
+        "reconnected=`",
+        FLAGS_vduse_dev, tag, mnt_path, vduse_srv.reconnected() ? 1 : 0);
+
+    completed = 0;
+    if (!FLAGS_f) {
+      ssize_t wn = ::write(pipefd, &completed, sizeof(completed));
+      (void)wn;
+    }
+
+    uint64_t vduse_ticks = 0;
+    while (!g_vduse_stop_requested) {
+      ::usleep(50000);
+      if (++vduse_ticks % 10 == 0 && vduse_slot_table.is_open() && oss_fs_raw) {
+        (void)oss_fs_raw->checkpoint_inodes_to_persist_table(&vduse_slot_table);
+      }
+    }
+
+    LOG_INFO("Unmounting VDUSE Virtio-FS mountpoint `...", mnt_path);
+    if (::umount2(mnt_path.c_str(), 0) != 0) {
+      LOG_WARN("umount2(`) returned errno=`, falling back to MNT_DETACH",
+               mnt_path, errno);
+      (void)::umount2(mnt_path.c_str(), MNT_DETACH);
+    }
+    auto vstats = vduse_srv.stats();
+    LOG_INFO(
+        "VDUSE Virtio-FS session stats: reqs=` ctrl=` iotlb_miss=` irqs=` "
+        "in_bytes=` out_bytes=` errs=`",
+        vstats.requests_total, vstats.control_msgs, vstats.iotlb_misses,
+        vstats.irq_injects, vstats.bytes_in, vstats.bytes_out, vstats.errors);
+    vduse_srv.stop();
+    bridge.stop();
+    vduse_slot_table.close();
+    ::unlink(vduse_slot_path.c_str());
+    err = 0;
+    goto exit;
   }
 
   parse_fuse_options();
@@ -1194,6 +1494,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         snap.pt_peak_active_backing_ids =
             rt.passthrough.peak_active_backing_ids;
         snap.pt_peak_active_handles = rt.passthrough.peak_active_handles;
+        snap.pt_fdstore_reuses = rt.passthrough.fdstore_reuses;
+        snap.pt_conflict_ebusy = rt.passthrough.conflict_ebusy;
         snap.pt_disabled = rt.passthrough.disabled;
         if (oss_fs_raw) {
           const auto ns = oss_fs_raw->get_notify_store_stats();
@@ -1203,6 +1505,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           snap.notify_store_unused_fast_closes = ns.unused_fast_closes;
           snap.notify_store_skipped_backoff = ns.skipped_backoff;
           snap.notify_store_failed_ops = ns.failed_ops;
+          snap.xattr_empty_fastpath_hits = oss_fs_raw->xattr_empty_fastpath_hits();
         }
         return snap;
       });
@@ -1227,11 +1530,47 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       LOG_ERROR("fuse_session_mount failed with error: `", strerror(errno));
       goto mnt_error;
     }
+    if (std::getenv("NOTIFY_SOCKET") != nullptr) {
+      if (!g_recovered_from_fdstore) {
+        std::string fdstore_err;
+        int sfd = fuse_session_fd(session);
+        if (sfd >= 0 && OssFileSystem::fdstore_send_fuse_fd(
+                            sfd, OssFileSystem::kDefaultFuseFdStoreName, "",
+                            &fdstore_err)) {
+          LOG_INFO("Pushed /dev/fuse fd ` to systemd FDSTORE (`)", sfd,
+                   OssFileSystem::kDefaultFuseFdStoreName);
+        } else if (!fdstore_err.empty()) {
+          LOG_WARN("systemd FDSTORE handoff skipped: `", fdstore_err);
+        }
+        (void)OssFileSystem::fdstore_notify_ready("mounted");
+      } else {
+        LOG_INFO(
+            "Reusing /dev/fuse fd ` already held in systemd FDSTORE (`)",
+            fuse_session_fd(session), OssFileSystem::kDefaultFuseFdStoreName);
+      }
+    }
     auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                        std::chrono::steady_clock::now() - t0)
                        .count();
     LOG_INFO("[MountTiming] fuse session setup and mount completed in ` us",
              elapsed);
+    {
+      OssFileSystem::MountInstanceDescriptor mdesc;
+      mdesc.mount_id = "pid-" + std::to_string(::getpid());
+      mdesc.mountpoint =
+          g_mountpoint.empty() ? std::string(fuse_opts.mountpoint ? fuse_opts.mountpoint : "")
+                               : g_mountpoint;
+      mdesc.backend =
+          !FLAGS_cloud_drive_config.empty() ? "clouddrive" : "oss";
+      mdesc.bucket = FLAGS_oss_bucket;
+      mdesc.transport =
+          get_fuse_runtime_telemetry().uring_negotiated
+              ? OssFileSystem::FuseTransportKind::kFuseIoUring
+              : OssFileSystem::FuseTransportKind::kNativeFuse;
+      mdesc.readonly = FLAGS_ro;
+      (void)OssFileSystem::MountInstanceManager::global().register_mount(
+          std::move(mdesc));
+    }
   }
 
   {
@@ -1251,10 +1590,100 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   fs->set_fuse_session(session);
   reset_fuse_loop_handoff_state();
 
+  {  // FDSTORE & smooth upgrade scope (keeps goto mnt_error well-formed).
+  bool need_uring_drain_kick = false;
+  std::string uring_kick_mountpoint;
+  const bool systemd_fdstore_active =
+      (std::getenv("NOTIFY_SOCKET") != nullptr) || g_recovered_from_fdstore;
+  const std::string fdstore_mp =
+      !g_mountpoint.empty() ? g_mountpoint : g_fdstore_mountpoint;
+  std::string fdstore_state_dir =
+      !FLAGS_log_dir.empty() ? FLAGS_log_dir : "/tmp/ossfs2_fdstore";
+  std::string fdstore_init_path;
+  std::string fdstore_slot_path;
+  std::string fdstore_pt_path;
+  OssFileSystem::MmapPersistSlotTable fdstore_slot_table;
+  if (systemd_fdstore_active && !fdstore_mp.empty()) {
+    (void)::mkdir(fdstore_state_dir.c_str(), 0700);
+    fdstore_init_path =
+        OssFileSystem::fdstore_init_state_path(fdstore_state_dir, fdstore_mp);
+    fdstore_slot_path =
+        OssFileSystem::fdstore_slot_table_path(fdstore_state_dir, fdstore_mp);
+    fdstore_pt_path = OssFileSystem::fdstore_passthrough_state_path(
+        fdstore_state_dir, fdstore_mp);
+    if (!g_recovered_from_fdstore) {
+      ::unlink(fdstore_pt_path.c_str());
+    }
+    if (fdstore_slot_table.open_or_create(fdstore_slot_path, 65536) == 0) {
+      LOG_INFO("systemd FDSTORE persist slot table ready at ` (active=`)",
+               fdstore_slot_path, fdstore_slot_table.active_slot_count());
+    } else {
+      LOG_WARN("systemd FDSTORE persist slot table failed to open at `",
+               fdstore_slot_path);
+    }
+    set_fuse_init_complete_callback(
+        [init_path = fdstore_init_path](const FuseNegotiatedCaps &caps) {
+          OssFileSystem::FuseUpgradeState st;
+          st.capabilities = OssFileSystem::UpgradeCapabilityVector::current();
+          st.proto_major = caps.proto_major;
+          st.proto_minor = caps.proto_minor;
+          st.max_readahead = caps.max_readahead;
+          st.max_write = caps.max_write;
+          st.max_background = caps.max_background;
+          st.congestion_threshold = caps.congestion_threshold;
+          st.splice_read = caps.splice_read;
+          st.splice_write = caps.splice_write;
+          st.explicit_inval_data = caps.explicit_inval_data;
+          st.auto_inval_data = caps.auto_inval_data;
+          st.async_dio = caps.async_dio;
+          st.writeback_cache = caps.writeback_cache;
+          st.direct_io_allow_mmap = caps.direct_io_allow_mmap;
+          st.passthrough = caps.passthrough;
+          st.io_uring = caps.io_uring;
+          st.io_uring_bufpool = caps.io_uring_bufpool;
+          st.io_uring_q_depth =
+              caps.io_uring
+                  ? static_cast<uint32_t>(FLAGS_fuse_io_uring_q_depth)
+                  : 0u;
+          st.atomic_o_trunc = caps.atomic_o_trunc;
+          st.expire_only = caps.expire_only;
+          st.no_open = caps.no_open;
+          st.no_opendir = caps.no_opendir;
+          st.handle_killpriv = caps.handle_killpriv;
+          st.allow_idmap = caps.allow_idmap;
+          st.dont_mask = caps.dont_mask;
+          std::string save_err;
+          if (OssFileSystem::save_upgrade_state_file(init_path, st,
+                                                     &save_err)) {
+            LOG_INFO("Saved systemd FDSTORE init state to ` (io_uring=` pt=`)",
+                     init_path, st.io_uring ? 1 : 0, st.passthrough ? 1 : 0);
+          } else {
+            LOG_WARN("Failed to save systemd FDSTORE init state `: `",
+                     init_path, save_err);
+          }
+        });
+  }
+
   // If this process was launched by `ossfs2 upgrade`, restore the inode table,
   // re-open legacy file handles, replay synthetic FUSE_INIT into libfuse, and
   // signal readiness BEFORE entering the FUSE loop.
   if (!FLAGS_upgrade_state_file.empty()) {
+    // Defer SIGTERM/SIGINT during the pre-ready takeover window so an early
+    // signal cannot abort mid-replay before the FUSE loop drain guard is
+    // installed (H13).
+    sigset_t takeover_block_set, takeover_old_mask;
+    sigemptyset(&takeover_block_set);
+    sigaddset(&takeover_block_set, SIGTERM);
+    sigaddset(&takeover_block_set, SIGINT);
+    const bool masked_takeover_sigs =
+        (::pthread_sigmask(SIG_BLOCK, &takeover_block_set,
+                           &takeover_old_mask) == 0);
+    DEFER({
+      if (masked_takeover_sigs) {
+        ::pthread_sigmask(SIG_SETMASK, &takeover_old_mask, nullptr);
+      }
+    });
+
     OssFileSystem::FuseUpgradeState up_state;
     std::string load_err;
     if (!OssFileSystem::load_upgrade_state_file(FLAGS_upgrade_state_file,
@@ -1263,6 +1692,17 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                 FLAGS_upgrade_state_file, load_err);
       err = -EINVAL;
       goto mnt_error;
+    }
+    {
+      std::string cap_err;
+      if (!OssFileSystem::check_upgrade_capability_compatibility(
+              up_state.capabilities,
+              OssFileSystem::UpgradeCapabilityVector::current(), &cap_err)) {
+        LOG_ERROR("Smooth upgrade rejected due to capability mismatch: `",
+                  cap_err);
+        err = -ENOTSUP;
+        goto mnt_error;
+      }
     }
     ::unlink(FLAGS_upgrade_state_file.c_str());
 
@@ -1368,6 +1808,25 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       restore_fuse_passthrough_from_upgrade(pt_backings, pt_handles);
     }
     OssFileSystem::replay_fuse_init_for_upgrade(session, up_state);
+    if (up_state.io_uring && !get_fuse_negotiated_caps().io_uring) {
+      LOG_ERROR(
+          "Smooth upgrade FUSE_IO_URING restoration failed after synthetic "
+          "FUSE_INIT replay; aborting takeover");
+      if (FLAGS_upgrade_ready_fd >= 0) {
+        const char err_msg[] = "ERROR: io_uring restore failed\n";
+        ssize_t wn = ::write(FLAGS_upgrade_ready_fd, err_msg,
+                             sizeof(err_msg) - 1);
+        (void)wn;
+        ::close(FLAGS_upgrade_ready_fd);
+        FLAGS_upgrade_ready_fd = -1;
+      }
+      err = -EIO;
+      goto mnt_error;
+    }
+    if (up_state.io_uring && !g_upgrade_mountpoint.empty()) {
+      need_uring_drain_kick = true;
+      uring_kick_mountpoint = g_upgrade_mountpoint;
+    }
     LOG_INFO(
         "Smooth upgrade takeover ready: io_uring=` restored_inodes=` reopened_handles=`/` (tombstoned=`) reopened_dir_handles=`/` (tombstoned=`) passthrough_backings=`",
         up_state.io_uring ? 1 : 0, restored_inodes, reopened_fhs,
@@ -1382,6 +1841,66 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       ::close(FLAGS_upgrade_ready_fd);
       FLAGS_upgrade_ready_fd = -1;
     }
+  } else if (g_recovered_from_fdstore) {
+    // Crash-survival takeover via systemd FDSTORE=1: restore persisted inode
+    // mappings from A/B MmapPersistSlotTable, enable strict live-handle guard
+    // (so stale pre-crash fi->fh pointers safely return -ESTALE / 0 instead of
+    // dereferencing dead heap memory), and replay synthetic FUSE_INIT so
+    // libfuse sets se->got_init = 1 on the surviving /dev/fuse fd.
+    size_t recovered_inodes = 0;
+    if (fdstore_slot_table.is_open()) {
+      recovered_inodes =
+          oss_fs_raw->recover_inodes_from_persist_table(fdstore_slot_table);
+    }
+    set_fuse_strict_live_handle_guard(true);
+
+    OssFileSystem::FuseUpgradeState fdstore_st;
+    std::string load_err;
+    bool loaded_init =
+        !fdstore_init_path.empty() &&
+        OssFileSystem::load_upgrade_state_file(fdstore_init_path, &fdstore_st,
+                                               &load_err);
+    if (!loaded_init) {
+      fdstore_st.passthrough = FLAGS_fuse_passthrough && !FLAGS_writeback_cache;
+      fdstore_st.io_uring = (FLAGS_fuse_io_uring == "on");
+      fdstore_st.io_uring_bufpool = false;
+      fdstore_st.writeback_cache = FLAGS_writeback_cache;
+      fdstore_st.direct_io_allow_mmap = FLAGS_fuse_direct_io_allow_mmap;
+      LOG_WARN(
+          "systemd FDSTORE init state unavailable (`), synthesizing defaults "
+          "(io_uring=` passthrough=`)",
+          load_err, fdstore_st.io_uring ? 1 : 0, fdstore_st.passthrough ? 1 : 0);
+    }
+    set_fuse_loop_threads_hint(FLAGS_fuse_threads);
+    size_t restored_pt_backings = 0;
+    size_t restored_pt_handles = 0;
+    if (!fdstore_pt_path.empty() &&
+        restore_fuse_passthrough_from_fdstore(
+            fdstore_pt_path, &restored_pt_backings, &restored_pt_handles)) {
+      LOG_INFO(
+          "systemd FDSTORE=1 restored FUSE_PASSTHROUGH state from `: "
+          "backings=` handles=`",
+          fdstore_pt_path, restored_pt_backings, restored_pt_handles);
+    }
+    OssFileSystem::replay_fuse_init_for_upgrade(session, fdstore_st);
+    if (fdstore_st.io_uring && !g_fdstore_mountpoint.empty()) {
+      need_uring_drain_kick = true;
+      uring_kick_mountpoint = g_fdstore_mountpoint;
+    }
+    LOG_INFO(
+        "systemd FDSTORE=1 crash-survival takeover ready: fd=` mp=` "
+        "recovered_inodes=` loaded_init=` io_uring=` passthrough=` "
+        "pt_backings=` pt_handles=` strict_fh_guard=1",
+        fuse_session_fd(session), g_fdstore_mountpoint, recovered_inodes,
+        loaded_init ? 1 : 0, fdstore_st.io_uring ? 1 : 0,
+        fdstore_st.passthrough ? 1 : 0, restored_pt_backings,
+        restored_pt_handles);
+    if (std::getenv("NOTIFY_SOCKET") != nullptr) {
+      (void)OssFileSystem::fdstore_notify_ready("recovered-fdstore");
+    }
+  }
+  if (systemd_fdstore_active && !fdstore_pt_path.empty()) {
+    enable_fuse_passthrough_fdstore_persist(fdstore_pt_path);
   }
 
   // Start lightweight Smooth Upgrade SCM_RIGHTS UDS listener when enabled.
@@ -1474,21 +1993,12 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                   ::close(cfd);
                   continue;
                 }
-                auto caps = get_fuse_negotiated_caps();
 #ifndef FUSE_CAP_OVER_IO_URING
+                auto caps = get_fuse_negotiated_caps();
                 if (caps.io_uring) {
                   const char no_uring[] =
                       "ERROR: smooth upgrade with FUSE_IO_URING requires libfuse >= 3.18\n";
                   (void)::write(cfd, no_uring, sizeof(no_uring) - 1);
-                  ::close(cfd);
-                  continue;
-                }
-#else
-                if (caps.io_uring && caps.io_uring_bufpool) {
-                  const char no_bp[] =
-                      "ERROR: smooth upgrade with FUSE_IO_URING requires --fuse_io_uring_bufpool=off "
-                      "(Linux dev_uring rejects second bufpool registration with -EEXIST/-EOPNOTSUPP)\n";
-                  (void)::write(cfd, no_bp, sizeof(no_bp) - 1);
                   ::close(cfd);
                   continue;
                 }
@@ -1526,8 +2036,55 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     }
   }
 
+  std::atomic<bool> fdstore_ckpt_stop{false};
+  std::thread fdstore_ckpt_th;
+  if (systemd_fdstore_active && fdstore_slot_table.is_open() && oss_fs_raw) {
+    fdstore_ckpt_th = std::thread(
+        [&fdstore_ckpt_stop, &fdstore_slot_table, oss_fs_raw]() {
+          sigset_t all_sigs;
+          sigfillset(&all_sigs);
+          pthread_sigmask(SIG_BLOCK, &all_sigs, nullptr);
+          while (!fdstore_ckpt_stop.load(std::memory_order_acquire)) {
+            for (int i = 0; i < 10 &&
+                            !fdstore_ckpt_stop.load(std::memory_order_acquire);
+                 ++i) {
+              ::usleep(50 * 1000);
+            }
+            if (fdstore_ckpt_stop.load(std::memory_order_acquire)) break;
+            (void)oss_fs_raw->checkpoint_inodes_to_persist_table(
+                &fdstore_slot_table);
+          }
+        });
+  }
+
+  std::thread uring_kick_th;
+  if (need_uring_drain_kick && !uring_kick_mountpoint.empty()) {
+    uring_kick_th = std::thread([mp = uring_kick_mountpoint]() {
+      sigset_t all_sigs;
+      sigfillset(&all_sigs);
+      pthread_sigmask(SIG_BLOCK, &all_sigs, nullptr);
+      // Let FUSE_IO_URING ring threads finish registering all per-CPU entries
+      // before issuing per-CPU statfs(2) drain kicks.
+      ::usleep(30 * 1000);
+      int kicked = OssFileSystem::kick_fuse_uring_per_cpu_drain(mp, 2);
+      LOG_INFO(
+          "FUSE_IO_URING post-handoff per-CPU drain kick completed: mp=` "
+          "statfs_kicks=`",
+          mp, kicked);
+    });
+  }
+
   err = fuse_session_loop_mt_with_photon(session, FLAGS_fuse_threads,
                                          FLAGS_fuse_clone_fd);
+
+  if (uring_kick_th.joinable()) {
+    uring_kick_th.join();
+  }
+  if (fdstore_ckpt_th.joinable()) {
+    fdstore_ckpt_stop.store(true, std::memory_order_release);
+    fdstore_ckpt_th.join();
+  }
+  set_fuse_init_complete_callback(nullptr);
 
   // Stop smooth upgrade listener before handling handoff or normal unmount.
   if (upgrade_listener_th.joinable()) {
@@ -1559,6 +2116,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
 
     auto caps = get_fuse_negotiated_caps();
     OssFileSystem::FuseUpgradeState st;
+    st.capabilities = OssFileSystem::UpgradeCapabilityVector::current();
     st.proto_major = caps.proto_major;
     st.proto_minor = caps.proto_minor;
     st.max_readahead = caps.max_readahead;
@@ -1577,6 +2135,13 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     st.io_uring_bufpool = caps.io_uring_bufpool;
     st.io_uring_q_depth =
         caps.io_uring ? static_cast<uint32_t>(FLAGS_fuse_io_uring_q_depth) : 0u;
+    st.atomic_o_trunc = caps.atomic_o_trunc;
+    st.expire_only = caps.expire_only;
+    st.no_open = caps.no_open;
+    st.no_opendir = caps.no_opendir;
+    st.handle_killpriv = caps.handle_killpriv;
+    st.allow_idmap = caps.allow_idmap;
+    st.dont_mask = caps.dont_mask;
     oss_fs_raw->export_upgrade_inodes(&st.inodes, &st.next_nodeid);
     // Drain any idle pooled RO backing_ids before snapshotting active handles
     // so no unreferenced kernel backing_id leaks across smooth upgrade.
@@ -1606,17 +2171,36 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
 
     std::string save_err;
     int fuse_fd = fuse_session_fd(session);
-    if (fuse_fd >= 0 &&
-        OssFileSystem::save_upgrade_state_file(handoff_state_path, st,
-                                               &save_err)) {
+    // Verify the upgrade coordinator is still connected before tearing down
+    // OssFs so a dead/timed-out client does not trigger an irreversible blind
+    // teardown (H13).
+    struct pollfd liveness_pfd {};
+    liveness_pfd.fd = handoff_client_fd;
+    liveness_pfd.events = POLLHUP | POLLERR;
+    const bool client_alive =
+        (::poll(&liveness_pfd, 1, 0) >= 0 &&
+         (liveness_pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) == 0);
+    if (!client_alive) {
+      LOG_ERROR(
+          "Smooth upgrade client disconnected during flush; aborting handoff "
+          "before fs teardown");
+    } else if (fuse_fd >= 0 &&
+               OssFileSystem::save_upgrade_state_file(handoff_state_path, st,
+                                                      &save_err)) {
       // All FUSE workers are stopped and the snapshot is safely on disk. Tear
       // down OssFs and background stores NOW (while keeping session /dev/fuse
       // fd open!) so journal_dir, read_cache_dir, disk_data_cache_dir, and
       // admin_socket_path locks are cleanly released and metadata snapshots
       // flushed before the new process boots and adopts them.
-      fs.reset();
+      // Stop metrics HTTP server and clear telemetry callback BEFORE fs.reset()
+      // so /metrics requests cannot race with teardown during smooth upgrade
+      // handoff (H22).
       OssFileSystem::clouddrive::set_fuse_telemetry_provider(nullptr);
+      is_stopping.store(true, std::memory_order_release);
+      http_server_thread.reset();
       oss_fs_raw = nullptr;
+      fs.reset();
+      fdstore_slot_table.close();
       if (g_bg_vcpu_env.bg_obj_store_env) {
         delete g_bg_vcpu_env.bg_obj_store_env;
         g_bg_vcpu_env.bg_obj_store_env = nullptr;
@@ -1631,10 +2215,12 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
               handoff_client_fd, fuse_fd, "OK " + handoff_state_path + "\n",
               &send_err)) {
         // Hold /dev/fuse fd open until new process confirms takeover.
+        const int handoff_timeout_ms = static_cast<int>(
+            std::max<uint64_t>(5, FLAGS_upgrade_handoff_timeout_sec) * 1000ULL);
         struct pollfd cpfd {};
         cpfd.fd = handoff_client_fd;
         cpfd.events = POLLIN;
-        if (::poll(&cpfd, 1, 30000) > 0) {
+        if (::poll(&cpfd, 1, handoff_timeout_ms) > 0) {
           char cbuf[64] = {};
           ssize_t cn = ::read(handoff_client_fd, cbuf, sizeof(cbuf) - 1);
           if (cn > 0 && strncmp(cbuf, "COMMIT", 6) == 0) {
@@ -1657,30 +2243,66 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     handoff_client_fd = -1;
   }
   }  // end smooth upgrade listener & handoff scope
+  }  // end FDSTORE & smooth upgrade scope
 
-  if (!did_upgrade_handoff && FLAGS_fuse_device_fd < 0) {
-    fuse_session_unmount(session);
+  if (!did_upgrade_handoff) {
+    // On normal shutdown (SIGTERM/SIGINT/umount), flush any still-dirty or
+    // active write-passthrough inodes before tearing down the FUSE session so
+    // buffered writes are persisted instead of silently discarded in ~OssFs().
+    if (oss_fs_raw != nullptr) {
+      std::thread flush_th([&]() {
+        photon::block_all_signal();
+        photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
+        DEFER(photon::fini());
+        int fr = oss_fs_raw->flush_all_dirty_inodes();
+        if (fr < 0) {
+          LOG_WARN("Shutdown flush_all_dirty_inodes returned `", fr);
+        }
+      });
+      flush_th.join();
+    }
+    drain_idle_fuse_passthrough_pool(fuse_session_fd(session));
+    if (fs) {
+      fs->detach_fuse_session();
+    }
+    if (FLAGS_fuse_device_fd < 0) {
+      fuse_session_unmount(session);
+    }
   }
 
 mnt_error:
   fuse_remove_signal_handlers(session);
 
 sighandler_error:
+  if (fs) {
+    fs->detach_fuse_session();
+  }
   fuse_session_destroy(session);
+  disable_fuse_passthrough_fdstore_persist();
   clear_upgraded_fuse_handles();
+  set_fuse_strict_live_handle_guard(false);
 
   if (!did_upgrade_handoff && !g_upgrade_mountpoint.empty()) {
     if (::umount2(g_upgrade_mountpoint.c_str(), UMOUNT_NOFOLLOW) != 0) {
       (void)::umount2(g_upgrade_mountpoint.c_str(),
                       MNT_DETACH | UMOUNT_NOFOLLOW);
     }
+  } else if (!did_upgrade_handoff && g_recovered_from_fdstore &&
+             !g_fdstore_mountpoint.empty()) {
+    if (::umount2(g_fdstore_mountpoint.c_str(), UMOUNT_NOFOLLOW) != 0) {
+      (void)::umount2(g_fdstore_mountpoint.c_str(),
+                      MNT_DETACH | UMOUNT_NOFOLLOW);
+    }
   }
 
 exit:
-  fs.reset();
-  is_stopping = true;
-
+  OssFileSystem::MountInstanceManager::global().unregister_mount(
+      "pid-" + std::to_string(::getpid()));
+  OssFileSystem::clouddrive::set_fuse_telemetry_provider(nullptr);
+  oss_fs_raw = nullptr;
+  is_stopping.store(true, std::memory_order_release);
   http_server_thread.reset();
+  fs.reset();
 
   if (g_bg_vcpu_env.bg_obj_store_env) {
     delete g_bg_vcpu_env.bg_obj_store_env;
@@ -1834,10 +2456,22 @@ static void do_show_mount_help() {
 
 int main(int argc, char *argv[]) {
   mallopt(M_MMAP_THRESHOLD, 128 * 1024);
-  mallopt(M_TRIM_THRESHOLD, 64 * 1024 * 1024);
+  const long phys_pages = ::sysconf(_SC_PHYS_PAGES);
+  const long page_sz = ::sysconf(_SC_PAGE_SIZE);
+  const uint64_t host_bytes =
+      (phys_pages > 0 && page_sz > 0)
+          ? static_cast<uint64_t>(phys_pages) * static_cast<uint64_t>(page_sz)
+          : 0;
+  // On constrained hosts (<=8 GiB), trim glibc arenas & Photon pooled stacks at
+  // 16 MiB instead of 64 MiB to curb RSS bloat across multiple co-located mounts.
+  const size_t trim_threshold =
+      (host_bytes > 0 && host_bytes <= 8ULL * 1024 * 1024 * 1024)
+          ? (16UL * 1024 * 1024)
+          : (64UL * 1024 * 1024);
+  mallopt(M_TRIM_THRESHOLD, static_cast<int>(trim_threshold));
 
   photon::use_pooled_stack_allocator();
-  photon::pooled_stack_trim_threshold(64UL * 1024 * 1024);
+  photon::pooled_stack_trim_threshold(trim_threshold);
 
   int r = 0;
   bool stats_continue = false;
@@ -2164,6 +2798,82 @@ int main(int argc, char *argv[]) {
   sub_erofs->add_flag("--fscache", erofs_opts.fscache_mode,
                       "Emit EROFS-over-fscache on-demand mount recipe");
 
+  std::string rdma_mode = "server";
+  std::string rdma_dev = "mlx5_0";
+  std::string rdma_host = "127.0.0.1";
+  uint16_t rdma_port = 19400;
+  uint64_t rdma_mr_mb = 64;
+  uint64_t rdma_chunk_kb = 4096;
+  uint32_t rdma_iters = 512;
+  uint32_t rdma_qd = 16;
+  std::string rdma_file;
+  bool rdma_once = true;
+  CLI::App *sub_rdma_peer = app.add_subcommand(
+      "rdma-peer",
+      "P11-2 Real libibverbs/mlx5 RoCEv2 RC Queue-Pair peer-cache server & "
+      "100GbE one-sided RDMA_READ/WRITE benchmark.");
+  sub_rdma_peer->add_option("MODE", rdma_mode, "Mode: server or client")
+      ->required();
+  sub_rdma_peer->add_option("--dev", rdma_dev,
+                            "RDMA HCA device name (default: mlx5_0)");
+  sub_rdma_peer->add_option("--host", rdma_host,
+                            "Peer server IP/hostname (client mode)");
+  sub_rdma_peer->add_option("--port", rdma_port,
+                            "TCP QP-handshake port (default: 19400)");
+  sub_rdma_peer->add_option("--mr-mb,--mr_mb", rdma_mr_mb,
+                            "Registered MR size in MiB (default: 64)");
+  sub_rdma_peer->add_option("--chunk-kb,--chunk_kb", rdma_chunk_kb,
+                            "Benchmark WR chunk size in KiB (default: 4096)");
+  sub_rdma_peer->add_option("--iters", rdma_iters,
+                            "Benchmark WR iterations (default: 512)");
+  sub_rdma_peer->add_option("--qd", rdma_qd,
+                            "Benchmark in-flight queue depth (default: 16)");
+  sub_rdma_peer->add_option("--file", rdma_file,
+                            "Optional file to load into server MR");
+  sub_rdma_peer->add_flag("--once,!--loop", rdma_once,
+                          "Server exits after serving one client (default)");
+
+  std::string gw_listen = "0.0.0.0:19600";
+  std::string gw_upstream = "http://127.0.0.1:9000";
+  std::string gw_dev = "auto";
+  uint64_t gw_mr_mb = 32;
+  uint32_t gw_tos = 0;
+  CLI::App *sub_rdma_gw = app.add_subcommand(
+      "rdma-s3-gateway",
+      "Run native RoCEv2 S3-over-RDMA gateway proxying rdma:// requests to "
+      "local/LAN RustFS or S3 upstream.");
+  sub_rdma_gw->add_option("--listen", gw_listen,
+                          "Listen host:port (default: 0.0.0.0:19600)");
+  sub_rdma_gw->add_option("--upstream", gw_upstream,
+                          "Upstream HTTP S3/RustFS URL (default: http://127.0.0.1:9000)");
+  sub_rdma_gw->add_option("--dev", gw_dev,
+                          "RDMA HCA device name or 'auto' (default: auto)");
+  sub_rdma_gw->add_option("--mr-mb,--mr_mb", gw_mr_mb,
+                          "Registered hardware MR per session in MiB (default: 32)");
+  sub_rdma_gw->add_option("--tos", gw_tos,
+                          "RoCEv2 IPv4 DSCP/TOS value (default: 0)");
+
+  uint32_t ebpf_duration_sec = 5;
+  uint32_t ebpf_flush_interval_sec = 0;
+  std::string ebpf_format = "json";
+  std::string ebpf_prom_textfile;
+  CLI::App *sub_ebpf = app.add_subcommand(
+      "ebpf-trace",
+      "Run native zero-dependency Linux bpf(2) FUSE kernel latency tracer "
+      "(no bpftrace required).");
+  sub_ebpf->add_option("--duration", ebpf_duration_sec,
+                       "Capture duration in seconds (default: 5)");
+  sub_ebpf->add_option("--format", ebpf_format,
+                       "Output format: json or prometheus (default: json)");
+  sub_ebpf->add_option(
+      "--prom-textfile,--prom_textfile", ebpf_prom_textfile,
+      "Atomically write Prometheus textfile exposition to this path (for "
+      "node_exporter textfile collector)");
+  sub_ebpf->add_option(
+      "--interval", ebpf_flush_interval_sec,
+      "Periodic textfile flush interval in seconds during capture (0 = end "
+      "only)");
+
   app.add_flag("-v,--version", show_version, "Show version");
 
   if (argc >= 2 && strcmp(argv[1], "upgrade") == 0) {
@@ -2258,11 +2968,13 @@ int main(int argc, char *argv[]) {
       return 1;
     }
 
+    const int up_timeout_ms = static_cast<int>(
+        std::max<uint64_t>(5, FLAGS_upgrade_handoff_timeout_sec) * 1000ULL);
     int fuse_fd = -1;
     std::string resp;
     std::string recv_err;
     if (!OssFileSystem::recv_fd_over_uds(sfd, &fuse_fd, &resp, &recv_err,
-                                         30000)) {
+                                         up_timeout_ms)) {
       fprintf(stderr, "ERROR: %s\n", recv_err.c_str());
       return 1;
     }
@@ -2356,7 +3068,7 @@ int main(int argc, char *argv[]) {
     rpfd.events = POLLIN;
     bool new_ready = false;
     pid_t daemon_pid = child;
-    int pr = ::poll(&rpfd, 1, 30000);
+    int pr = ::poll(&rpfd, 1, up_timeout_ms);
     if (pr > 0) {
       char rbuf[64] = {};
       ssize_t rn = ::read(ready_pipe[0], rbuf, sizeof(rbuf) - 1);
@@ -2412,11 +3124,6 @@ int main(int argc, char *argv[]) {
     return 0;
   }
 
-  // TODO: should we throw an error if the flags are not be defined?
-  // Currently, we ignore them. See more details in
-  // https://github.com/gflags/gflags/issues/61
-  gflags::SetCommandLineOption("flagfile", mount_config.c_str());
-
   if (sub_mount->parsed()) {
     if (show_mount_help) {
       do_show_mount_help();
@@ -2425,6 +3132,73 @@ int main(int argc, char *argv[]) {
 
     auto opts = sub_mount->remaining();
     std::vector<char *> cmd_args;
+    // M12: Expand -c/--conf lines directly into argv before CLI overrides so
+    // gflags::ParseCommandLineFlags() strictly rejects unknown/invalid options
+    // instead of gflags's --flagfile silently ignoring undefined flags.
+    if (!mount_config.empty()) {
+      std::function<bool(const std::string &, int)> load_conf =
+          [&](const std::string &cfg_path, int depth) -> bool {
+        if (depth > 8) {
+          fprintf(stderr, "ERROR: nested config file depth exceeded: %s\n",
+                  cfg_path.c_str());
+          return false;
+        }
+        std::ifstream ifs(cfg_path);
+        if (!ifs.is_open()) {
+          fprintf(stderr, "ERROR: cannot open config file %s: %s\n",
+                  cfg_path.c_str(), strerror(errno));
+          return false;
+        }
+        std::string line;
+        size_t lineno = 0;
+        while (std::getline(ifs, line)) {
+          ++lineno;
+          size_t b = 0;
+          while (b < line.size() &&
+                 (line[b] == ' ' || line[b] == '\t' || line[b] == '\r')) {
+            ++b;
+          }
+          size_t e = line.size();
+          while (e > b && (line[e - 1] == ' ' || line[e - 1] == '\t' ||
+                           line[e - 1] == '\r')) {
+            --e;
+          }
+          if (b >= e || line[b] == '#') continue;
+          std::string tok = line.substr(b, e - b);
+          if (tok[0] != '-') {
+            fprintf(stderr,
+                    "ERROR: invalid option at %s:%zu (expected --flag): %s\n",
+                    cfg_path.c_str(), lineno, tok.c_str());
+            return false;
+          }
+          if (tok.rfind("--flagfile=", 0) == 0) {
+            if (!load_conf(tok.substr(11), depth + 1)) return false;
+            continue;
+          }
+          size_t eq = tok.find('=');
+          size_t ws = tok.find_first_of(" \t");
+          if (ws != std::string::npos && (eq == std::string::npos || ws < eq)) {
+            std::string k = tok.substr(0, ws);
+            size_t vb = ws;
+            while (vb < tok.size() && (tok[vb] == ' ' || tok[vb] == '\t')) ++vb;
+            std::string v = tok.substr(vb);
+            if (k == "--flagfile") {
+              if (!load_conf(v, depth + 1)) return false;
+              continue;
+            }
+            cmd_args.push_back(strdup(k.c_str()));
+            cmd_args.push_back(strdup(v.c_str()));
+          } else {
+            cmd_args.push_back(strdup(tok.c_str()));
+          }
+        }
+        return true;
+      };
+      if (!load_conf(mount_config, 0)) {
+        for (auto opt : cmd_args) free(opt);
+        return -1;
+      }
+    }
     for (auto opt : opts) {
       cmd_args.push_back(strdup(opt.c_str()));
     }
@@ -2465,7 +3239,45 @@ int main(int argc, char *argv[]) {
     }
     if (!FLAGS_cloud_drive_config.empty() && !FLAGS_ro &&
         FLAGS_temp_dir.empty()) {
-      FLAGS_temp_dir = "/tmp/ossfs2_staging_" + std::to_string(getuid());
+      const uid_t euid = ::geteuid();
+      std::string auto_stg = "/tmp/ossfs2_staging_" + std::to_string(euid);
+      if (::mkdir(auto_stg.c_str(), 0700) != 0 && errno != EEXIST) {
+        fprintf(stderr, "ERROR: cannot create auto temp_dir %s: %s\n",
+                auto_stg.c_str(), strerror(errno));
+        return -1;
+      }
+      struct stat st {};
+      if (::lstat(auto_stg.c_str(), &st) != 0) {
+        fprintf(stderr, "ERROR: cannot lstat auto temp_dir %s: %s\n",
+                auto_stg.c_str(), strerror(errno));
+        return -1;
+      }
+      if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr,
+                "ERROR: auto temp_dir %s must be a real directory (not a symlink/file)\n",
+                auto_stg.c_str());
+        return -1;
+      }
+      if (st.st_uid != euid) {
+        fprintf(stderr,
+                "ERROR: auto temp_dir %s is owned by uid %u (expected %u)\n",
+                auto_stg.c_str(), static_cast<unsigned>(st.st_uid),
+                static_cast<unsigned>(euid));
+        return -1;
+      }
+      if ((st.st_mode & 0077) != 0) {
+        int dfd = ::open(auto_stg.c_str(),
+                         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dfd < 0 || ::fchmod(dfd, 0700) != 0) {
+          if (dfd >= 0) ::close(dfd);
+          fprintf(stderr,
+                  "ERROR: failed to restrict permissions on auto temp_dir %s to 0700\n",
+                  auto_stg.c_str());
+          return -1;
+        }
+        ::close(dfd);
+      }
+      FLAGS_temp_dir = std::move(auto_stg);
     }
     // Normalize prefix: strip one leading and one trailing slash.
     {
@@ -2488,6 +3300,36 @@ int main(int argc, char *argv[]) {
     if (g_log_to_stdout || g_log_to_syslog) FLAGS_log_dir.clear();
 
     if (FLAGS_fuse_device_fd < 0) {
+      int recovered_fd = OssFileSystem::fdstore_recover_fuse_fd();
+      if (recovered_fd >= 0) {
+        FLAGS_fuse_device_fd = recovered_fd;
+        g_recovered_from_fdstore = true;
+        g_fdstore_mountpoint = mountpoint;
+        while (g_fdstore_mountpoint.size() > 1 &&
+               g_fdstore_mountpoint.back() == '/') {
+          g_fdstore_mountpoint.pop_back();
+        }
+        LOG_INFO("Recovered /dev/fuse fd ` from systemd FDSTORE (`) for mp=`",
+                 recovered_fd, OssFileSystem::kDefaultFuseFdStoreName,
+                 g_fdstore_mountpoint);
+      }
+    }
+
+    const bool vduse_reconnecting =
+        !FLAGS_vduse_dev.empty() &&
+        (::access(("/dev/vduse/" + FLAGS_vduse_dev).c_str(), F_OK) == 0);
+    if (FLAGS_fuse_device_fd < 0 && vduse_reconnecting) {
+      // VDUSE reconnect after SIGKILL: the virtiofs mountpoint is ALREADY live
+      // and any stat()/realpath()/opendir() on it would block waiting for this
+      // daemon to reconnect to /dev/vduse/<dev>. Preserve the raw path directly.
+      std::string mp = mountpoint;
+      while (mp.size() > 1 && mp.back() == '/') mp.pop_back();
+      g_mountpoint = mp;
+      LOG_INFO(
+          "Detected existing /dev/vduse/` -> skipping mountpoint stat for "
+          "live VDUSE reconnect on mp=`",
+          FLAGS_vduse_dev, g_mountpoint);
+    } else if (FLAGS_fuse_device_fd < 0) {
       // mountpoint was mounted by ossfs2 itself, so we can access mountpoint
       // directory.
 
@@ -3037,6 +3879,88 @@ int main(int argc, char *argv[]) {
     if (!res.error.empty()) {
       printf("note=%s\n", res.error.c_str());
     }
+    return 0;
+  } else if (sub_rdma_peer->parsed()) {
+    size_t mr_bytes =
+        std::max<size_t>(1, rdma_mr_mb) * 1024u * 1024u;
+    if (rdma_mode == "server") {
+      std::string rerr;
+      int rc = OssFileSystem::rdma::run_rdma_peer_server(
+          rdma_dev, rdma_port, mr_bytes, rdma_file, rdma_once, &rerr);
+      if (rc < 0) {
+        fprintf(stderr, "ERROR: rdma-peer server failed: %s (%d)\n",
+                rerr.c_str(), rc);
+        return 1;
+      }
+      return 0;
+    } else if (rdma_mode == "client") {
+      size_t chunk_bytes = std::max<size_t>(4, rdma_chunk_kb) * 1024u;
+      auto res = OssFileSystem::rdma::run_rdma_peer_client_bench(
+          rdma_dev, rdma_host, rdma_port, mr_bytes, chunk_bytes, rdma_iters,
+          rdma_qd);
+      std::string js = OssFileSystem::rdma::format_rdma_bench_json(res);
+      printf("%s", js.c_str());
+      return res.ok && res.sha256_verified ? 0 : 1;
+    }
+    fprintf(stderr, "ERROR: unknown rdma-peer MODE '%s' (expected server|client)\n",
+            rdma_mode.c_str());
+    return 1;
+  } else if (sub_rdma_gw->parsed()) {
+    static std::atomic<bool> g_gw_stop{false};
+    auto sig_fn = [](int) { g_gw_stop.store(true, std::memory_order_release); };
+    std::signal(SIGINT, sig_fn);
+    std::signal(SIGTERM, sig_fn);
+    OssFileSystem::clouddrive::RdmaS3Gateway gw;
+    std::string gerr;
+    int grc = gw.start(gw_listen, gw_upstream, gw_dev, gw_mr_mb, gw_tos, &gerr);
+    if (grc < 0) {
+      fprintf(stderr, "ERROR: rdma-s3-gateway start failed: %s (%d)\n",
+              gerr.c_str(), grc);
+      return 1;
+    }
+    printf("RDMA_S3_GATEWAY_READY listen=%s upstream=%s hw_rdma=%d\n",
+           gw.bound_addr().c_str(), gw_upstream.c_str(),
+           gw.stats().hardware_rdma_active ? 1 : 0);
+    fflush(stdout);
+    while (!g_gw_stop.load(std::memory_order_acquire)) {
+      ::usleep(100 * 1000);
+    }
+    auto gs = gw.stats();
+    printf("RDMA_S3_GATEWAY_STOP requests=%" PRIu64 " rdma_in=%" PRIu64
+           " rdma_out=%" PRIu64 " inline=%" PRIu64 " errors=%" PRIu64 "\n",
+           gs.requests_served, gs.rdma_bytes_in, gs.rdma_bytes_out,
+           gs.inline_bytes, gs.upstream_errors);
+    gw.stop();
+    return 0;
+  } else if (sub_ebpf->parsed()) {
+    OssFileSystem::NativeEbpfFuseCollector collector;
+    std::string eerr;
+    if (collector.start("", &eerr) < 0) {
+      fprintf(stderr, "ERROR: ebpf-trace start failed: %s\n", eerr.c_str());
+      return 1;
+    }
+    uint32_t dur = std::clamp<uint32_t>(ebpf_duration_sec, 1, 86400);
+    for (uint32_t i = 0; i < dur; ++i) {
+      ::sleep(1);
+      if (ebpf_flush_interval_sec > 0 && !ebpf_prom_textfile.empty() &&
+          ((i + 1) % ebpf_flush_interval_sec == 0)) {
+        (void)collector.write_prometheus_textfile(ebpf_prom_textfile);
+      }
+    }
+    if (!ebpf_prom_textfile.empty()) {
+      if (!collector.write_prometheus_textfile(ebpf_prom_textfile)) {
+        fprintf(stderr, "ERROR: failed to write Prometheus textfile: %s\n",
+                ebpf_prom_textfile.c_str());
+        collector.stop();
+        return 1;
+      }
+    }
+    if (ebpf_format == "prometheus" || ebpf_format == "prom") {
+      printf("%s", collector.format_prometheus().c_str());
+    } else {
+      printf("%s", collector.format_json().c_str());
+    }
+    collector.stop();
     return 0;
   } else {
     (void)sub_upgrade;

@@ -1,0 +1,189 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <cstdint>
+#include <ctime>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "common/shared_staging_quota.h"
+
+namespace OssFileSystem {
+
+// P8-2 (Single-Daemon Multi-Mount Manager + Transport Abstraction):
+// Decouples FUSE transport flavors (Native /dev/fuse, Linux 6.14+ FUSE_IO_URING,
+// VDUSE virtio-fs, vhost-user-fs) from filesystem mount lifecycle and tracks
+// all active mount instances sharing a common `SharedStagingQuota`.
+
+enum class FuseTransportKind : uint8_t {
+  kNativeFuse = 0,
+  kFuseIoUring = 1,
+  kVduse = 2,
+  kVhostUser = 3,
+};
+
+inline const char *fuse_transport_name(FuseTransportKind k) {
+  switch (k) {
+    case FuseTransportKind::kNativeFuse:
+      return "native_dev_fuse";
+    case FuseTransportKind::kFuseIoUring:
+      return "fuse_io_uring";
+    case FuseTransportKind::kVduse:
+      return "vduse_virtiofs";
+    case FuseTransportKind::kVhostUser:
+      return "vhost_user_fs";
+  }
+  return "unknown";
+}
+
+struct MountInstanceDescriptor {
+  std::string mount_id;
+  std::string mountpoint;
+  std::string backend;      // e.g. "s3", "oss", "onedrive"
+  std::string bucket;
+  FuseTransportKind transport = FuseTransportKind::kNativeFuse;
+  int64_t mounted_at_sec = 0;
+  uint64_t fuse_ops_total = 0;
+  uint64_t staging_used_bytes = 0;
+  bool readonly = false;
+  bool active = true;
+};
+
+class MountInstanceManager {
+ public:
+  explicit MountInstanceManager(
+      uint64_t shared_quota_bytes = 16ULL * 1024 * 1024 * 1024)
+      : shared_quota_(shared_quota_bytes) {}
+
+  static MountInstanceManager &global() {
+    static MountInstanceManager inst;
+    return inst;
+  }
+
+  SharedStagingQuota &shared_quota() { return shared_quota_; }
+  const SharedStagingQuota &shared_quota() const { return shared_quota_; }
+
+  bool register_mount(MountInstanceDescriptor desc,
+                      SharedStagingQuota::EvictCallback evict_cb = nullptr) {
+    if (desc.mount_id.empty()) return false;
+    if (desc.mounted_at_sec == 0) {
+      desc.mounted_at_sec = static_cast<int64_t>(std::time(nullptr));
+    }
+    desc.active = true;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (instances_.count(desc.mount_id) != 0) return false;
+      instances_[desc.mount_id] = desc;
+    }
+    (void)shared_quota_.join(desc.mount_id, std::move(evict_cb));
+    return true;
+  }
+
+  void unregister_mount(const std::string &mount_id) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      instances_.erase(mount_id);
+    }
+    shared_quota_.leave(mount_id);
+  }
+
+  void update_transport(const std::string &mount_id, FuseTransportKind kind) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = instances_.find(mount_id);
+    if (it != instances_.end()) {
+      it->second.transport = kind;
+    }
+  }
+
+  void update_ops_count(const std::string &mount_id, uint64_t ops) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = instances_.find(mount_id);
+    if (it != instances_.end()) {
+      it->second.fuse_ops_total = ops;
+    }
+  }
+
+  std::vector<MountInstanceDescriptor> list_mounts() const {
+    std::vector<MountInstanceDescriptor> out;
+    std::lock_guard<std::mutex> lk(mu_);
+    out.reserve(instances_.size());
+    for (const auto &[id, d] : instances_) {
+      MountInstanceDescriptor copy = d;
+      copy.staging_used_bytes = shared_quota_.mount_used_bytes(id);
+      out.push_back(std::move(copy));
+    }
+    return out;
+  }
+
+  size_t active_mount_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return instances_.size();
+  }
+
+  std::string format_json() const {
+    auto list = list_mounts();
+    auto q = shared_quota_.snapshot();
+    std::string out = "{";
+    out += "\"active_mounts\":" + std::to_string(list.size());
+    out += ",\"shared_quota_limit_bytes\":" + std::to_string(q.total_limit_bytes);
+    out += ",\"shared_quota_used_bytes\":" + std::to_string(q.total_used_bytes);
+    out += ",\"shared_quota_clean_evicted_bytes\":" +
+           std::to_string(q.clean_evicted_bytes);
+    out += ",\"shared_quota_dirty_evicted_bytes\":" +
+           std::to_string(q.dirty_evicted_bytes);
+    out += ",\"shared_quota_fair_tier_defers\":" +
+           std::to_string(q.fair_tier_defers);
+    out += ",\"mounts\":[";
+    for (size_t i = 0; i < list.size(); ++i) {
+      if (i > 0) out += ",";
+      const auto &m = list[i];
+      out += "{\"mount_id\":\"" + escape_json(m.mount_id) + "\"";
+      out += ",\"mountpoint\":\"" + escape_json(m.mountpoint) + "\"";
+      out += ",\"backend\":\"" + escape_json(m.backend) + "\"";
+      out += ",\"bucket\":\"" + escape_json(m.bucket) + "\"";
+      out += ",\"transport\":\"" + std::string(fuse_transport_name(m.transport)) + "\"";
+      out += ",\"readonly\":" + std::string(m.readonly ? "true" : "false");
+      out += ",\"mounted_at_sec\":" + std::to_string(m.mounted_at_sec);
+      out += ",\"fuse_ops_total\":" + std::to_string(m.fuse_ops_total);
+      out += ",\"staging_used_bytes\":" + std::to_string(m.staging_used_bytes);
+      out += "}";
+    }
+    out += "]}\n";
+    return out;
+  }
+
+ private:
+  static std::string escape_json(const std::string &s) {
+    std::string r;
+    r.reserve(s.size());
+    for (char c : s) {
+      if (c == '"' || c == '\\') r.push_back('\\');
+      r.push_back(c);
+    }
+    return r;
+  }
+
+  mutable std::mutex mu_;
+  SharedStagingQuota shared_quota_;
+  std::unordered_map<std::string, MountInstanceDescriptor> instances_;
+};
+
+}  // namespace OssFileSystem

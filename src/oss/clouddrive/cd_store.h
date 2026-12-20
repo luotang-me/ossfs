@@ -26,20 +26,32 @@
 #include "cd_admin.h"
 #include "cd_api.h"
 #include "cd_crypt.h"
+#include "cd_hardlink.h"
 #include "cd_id_cache.h"
 #include "cd_journal.h"
+#include "cd_meta_writeback.h"
 #include "cd_oauth.h"
 #include "cd_peer_cache.h"
 #include "cd_read_cache.h"
 #include "cd_shm_ring.h"
 #include "cd_socketio.h"
+#include "common/access_log.h"
 #include "common/cgroup_mem.h"
+#include "common/cpu_budget.h"
+#include "common/disk_probe.h"
+#include "common/mountpoint_qos.h"
+#include "common/op_hang_monitor.h"
+#include "common/mmap_flat_table.h"
+#include "common/persist_slot_table.h"
+#include "common/sharded_histogram.h"
 #include "oss/obj_store.h"
 
 namespace OssFileSystem {
 namespace clouddrive {
 
 // Process-wide state shared across all per-vCPU CloudDriveStore instances.
+class CloudDriveStore;
+
 struct CloudDriveShared {
   ~CloudDriveShared();
 
@@ -100,6 +112,7 @@ struct CloudDriveShared {
   // (<10ms, <50ms, <200ms, <1000ms, <5000ms, >=5000ms).
   std::atomic<uint64_t> slow_ops_total{0};
   std::atomic<uint64_t> op_latency_buckets[6]{{0}, {0}, {0}, {0}, {0}, {0}};
+  ShardedLatencyHistogram op_latency_hist;
   void record_op_timing(const char *op, std::string_view path,
                         uint64_t total_us, uint64_t meta_us,
                         uint64_t cache_us, uint64_t net_us, ssize_t res);
@@ -112,6 +125,26 @@ struct CloudDriveShared {
   std::atomic<uint64_t> download_verify_pass{0};
   std::atomic<uint64_t> download_verify_fail{0};
   std::atomic<uint64_t> download_verify_skipped{0};
+  std::atomic<uint64_t> remote_overwrite_refreshes{0};
+  EffectiveCpuInfo effective_cpu_info;
+  AutoResourceBudget auto_budget;
+  std::unique_ptr<DiskQuotaProbeService> disk_probe;
+  std::unique_ptr<MmapPersistSlotTable> persist_table;
+  // P9-3: Growable fixed-VA MmapFlatTable + transactional CrashSafeOpLog WAL.
+  std::unique_ptr<MmapFlatTable> flat_table;
+  std::unique_ptr<CrashSafeOpLog> op_log;
+  std::vector<CrashSafeOpLog::PendingOp> recovered_uncommitted_ops;
+  std::atomic<uint64_t> oplog_committed_total{0};
+  std::atomic<uint64_t> flat_table_reclaimed_bytes{0};
+  // P9-4: SharedStagingQuota registration ID for read-cache CLEAN eviction.
+  std::string quota_mount_id;
+  // P4-4: Async coalescing metadata writeback cache for set_times/utimens.
+  std::mutex meta_wb_init_mu;
+  std::unique_ptr<MetadataWritebackCache> meta_writeback;
+  CloudDriveStore *meta_wb_worker_store = nullptr;
+  void ensure_meta_writeback_started();
+  // P5-4: POSIX hardlink Anchor/Alias group registry.
+  HardlinkRegistry hardlinks;
 
   // Explicit on-demand background data warmup job (cd-warmup, Fluid/GooseFS
   // DataLoad style) with cooperative cancellation and foreground yield.
@@ -152,6 +185,7 @@ struct CloudDriveShared {
   std::mutex quota_mu;
   DriveQuota cached_quota;
   uint64_t quota_expire_at_us = 0;
+  bool quota_cached_no_limit = false;
 
   // Leader-follower batch metadata revalidation queue (shared across vCPUs;
   // batch_reval_mu is never held across network I/O or sleep_us).
@@ -202,6 +236,10 @@ struct CloudDriveShared {
   bool socketio_stopping = false;
   std::unique_ptr<SocketIoPushClient> socketio_client;
   std::atomic<bool> shutting_down{false};
+  CancelTokenPtr shutdown_cancel = std::make_shared<CancelToken>();
+  // Single-flight coordinator for full-file read-cache checksum verification (M6).
+  std::mutex verify_mu;
+  std::unordered_set<std::string> verify_inflight;
   void start_socketio_if_needed();
   void stop_socketio();
 
@@ -223,14 +261,19 @@ struct CloudDriveShared {
   std::unordered_set<std::string> baidu_dlink_prefetch_dirs;
   std::atomic<uint64_t> sf_discovery_runs{0};
 
-  // Cross-vCPU multi-page list_dir accumulator so paginated listings spanning
-  // multiple vCPUs still complete sync_dir_children() cleanly.
+  // Cross-vCPU multi-page list_dir accumulator keyed by per-enumeration session
+  // ID (encoded into *context) so concurrent readdir loops on the same
+  // directory never overwrite each other's intermediate pages (H15).
   struct PendingSyncPage {
+    std::string dir_path;
     uint64_t start_gen = 0;
+    uint64_t updated_us = 0;
+    bool any_incomplete = false;
     std::vector<DriveItem> items;
   };
+  std::atomic<uint64_t> pending_sync_seq{1};
   std::mutex pending_sync_mu;
-  std::unordered_map<std::string, PendingSyncPage> pending_sync_pages;
+  std::unordered_map<uint64_t, PendingSyncPage> pending_sync_pages;
 
   // Pending control-plane invalidation paths (SIGHUP, cd-forget, cd-refresh)
   // drained by OssFs::run_health_check() to flush inode & FUSE kernel caches.
@@ -307,6 +350,7 @@ class CloudDriveStore : public IObjStore {
       }
       case Provider::kGoogleDrive:
         return 2;
+      case Provider::kS3:
       case Provider::kBaidu:
       default:
         return 1;
@@ -494,28 +538,28 @@ class CloudDriveStore : public IObjStore {
 
   int get_symlink(std::string_view path, std::string &target) override;
   ssize_t put_symlink(std::string_view path, std::string_view target) override;
+  int create_hardlink(std::string_view src_path, std::string_view dst_path,
+                      uint32_t *nlink_out = nullptr) override;
 
   ssize_t append_object(std::string_view, const struct iovec *, int, off_t,
                         uint64_t *, std::string *) override {
     return -ENOTSUP;
   }
 
-  int init_multipart_upload(std::string_view, void **) override {
-    return -ENOTSUP;
+  bool supports_multipart_upload_copy() const override {
+    return shared_ && shared_->config.provider == Provider::kS3;
   }
-  ssize_t upload_part(void *, const struct iovec *, int, int,
-                      uint64_t *) override {
-    return -ENOTSUP;
-  }
-  int upload_part_copy(void *, off_t, size_t, int, uint64_t *) override {
-    return -ENOTSUP;
-  }
-  int complete_multipart_upload(void *, uint64_t *, std::string *) override {
-    return -ENOTSUP;
-  }
-  int abort_multipart_upload(void *) override {
-    return -ENOTSUP;
-  }
+  int init_multipart_upload(std::string_view path, void **context) override;
+  ssize_t upload_part(void *context, const struct iovec *iov, int iovcnt,
+                      int part_number, uint64_t *expected_crc64 = nullptr) override;
+  ssize_t upload_part_from_fd(void *context, int fd, off_t offset,
+                              size_t count, int part_number,
+                              uint64_t *expected_crc64 = nullptr) override;
+  int upload_part_copy(void *context, off_t offset, size_t count,
+                       int part_number, uint64_t *crc64_out = nullptr) override;
+  int complete_multipart_upload(void *context, uint64_t *expected_crc64,
+                                std::string *etag = nullptr) override;
+  int abort_multipart_upload(void *context) override;
 
   bool supports_cloud_streaming_upload(
       uint64_t known_total_size = 0) const override;
@@ -551,6 +595,9 @@ class CloudDriveStore : public IObjStore {
 
   int set_times(std::string_view path, int64_t mtime_ms,
                 int64_t atime_ms) override;
+  // Synchronous metadata timestamp flush invoked by MetadataWritebackCache
+  // worker thread (P4-4).
+  int flush_times_sync(const std::string &norm, int64_t mtime_ms);
 
   int statfs(struct statvfs *stbuf) override;
 
@@ -638,6 +685,14 @@ class CloudDriveStore : public IObjStore {
   void wait_for_preceding_direct_read(const std::string &norm, uint64_t offset);
   void maybe_record_discovered_md5(const std::string &norm,
                                    const DriveItem &item);
+  // P6-2: Lazily restores hardlink group state from remote HEAD headers and
+  // propagates writes across all hardlink peer aliases in sorted key order.
+  void maybe_restore_hardlink_meta(const std::string &norm,
+                                   const DriveItem &item);
+  void sync_hardlink_peers_after_write(const std::string &written_norm,
+                                       const DriveItem &written_item);
+  void refresh_hardlink_group_metadata(const std::string &group_id,
+                                       const std::vector<std::string> &peers);
   // Verifies a 100%-cached SparseReadCache entry against the remote file hash
   // (ModelScope Hub verify-before-publish pattern) before exposing it via
   // FUSE_PASSTHROUGH / bypass or continuing to serve it. Returns 0 if valid or
@@ -678,6 +733,8 @@ struct FuseTelemetrySnapshot {
   uint64_t pt_active_handles = 0;
   uint64_t pt_peak_active_backing_ids = 0;
   uint64_t pt_peak_active_handles = 0;
+  uint64_t pt_fdstore_reuses = 0;
+  uint64_t pt_conflict_ebusy = 0;
   bool pt_disabled = false;
   uint64_t notify_store_injected_ops = 0;
   uint64_t notify_store_injected_bytes = 0;
@@ -685,6 +742,7 @@ struct FuseTelemetrySnapshot {
   uint64_t notify_store_unused_fast_closes = 0;
   uint64_t notify_store_skipped_backoff = 0;
   uint64_t notify_store_failed_ops = 0;
+  uint64_t xattr_empty_fastpath_hits = 0;
 };
 
 using FuseTelemetryProvider = std::function<FuseTelemetrySnapshot()>;

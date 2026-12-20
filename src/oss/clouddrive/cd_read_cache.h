@@ -25,6 +25,7 @@
 #include <list>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -163,6 +164,11 @@ class SparseReadCache {
   // When now_sec == 0, uses std::time(nullptr). Returns evicted count.
   size_t evict_expired(uint64_t max_age_sec, uint64_t now_sec = 0);
 
+  // P9-4: SharedStagingQuota CLEAN eviction hook. Evicts unpinned LRU entries
+  // until at least `target_bytes` are freed (or no victims remain), returning
+  // actual bytes reclaimed.
+  uint64_t evict_bytes_for_quota(uint64_t target_bytes);
+
   // Computes contiguous block-aligned missing [offset, len] intervals needed
   // to cover [offset, offset + len) of file_size. Empty when fully cached.
   std::vector<std::pair<uint64_t, uint64_t>> find_missing_ranges(
@@ -209,6 +215,25 @@ class SparseReadCache {
   bool pin_footer(const std::string &key);
   bool is_footer_pinned(const std::string &key);
 
+  // P1-2 (ByteFuse Prefetch O_TMPFILE Spillover): Anonymous unlinked ring-slot
+  // file on dir_ for transient speculative read-ahead blocks. Leaves zero
+  // directory entries / .meta files and is automatically reclaimed by the
+  // kernel on close or SIGKILL.
+  bool enable_otmpfile_spill(uint64_t max_spill_bytes = 0);
+  bool otmpfile_spill_active() const {
+    return spill_fd_ >= 0;
+  }
+  bool write_prefetch_spill_block(const std::string &raw_key,
+                                  uint64_t file_size, uint64_t block_idx,
+                                  const void *data, size_t len);
+  uint64_t otmpfile_spill_writes() const {
+    return otmpfile_spill_writes_.load(std::memory_order_relaxed);
+  }
+  uint64_t otmpfile_spill_hits() const {
+    return otmpfile_spill_hits_.load(std::memory_order_relaxed);
+  }
+  size_t otmpfile_spill_cached_blocks();
+
   CompressMode compress_mode() const {
     return compress_mode_;
   }
@@ -229,6 +254,9 @@ class SparseReadCache {
   }
   uint64_t misses() const {
     return misses_.load(std::memory_order_relaxed);
+  }
+  uint64_t lockfree_fd_opens() const {
+    return lockfree_fd_opens_.load(std::memory_order_relaxed);
   }
 
  private:
@@ -292,10 +320,21 @@ class SparseReadCache {
   static bool parse_meta(const std::string &key, std::string_view raw,
                          EntryMeta *out);
 
-  std::shared_ptr<FdHandle> borrow_read_fd_locked(const std::string &key,
-                                                  uint64_t file_size,
-                                                  uint64_t offset,
-                                                  uint64_t len);
+  struct BorrowedFdResult {
+    std::shared_ptr<FdHandle> handle;
+    std::unordered_set<uint64_t> comp_blocks;
+    uint64_t instance_id = 0;
+    std::string full_link_path;
+    bool compressed_rejected = false;
+  };
+
+  // P6-1: Acquires a pooled read FD for `key` covering [offset, offset+len).
+  // Executes ::open() and evicted FD ::close() strictly outside mu_ so slow
+  // filesystem metadata opens never stall concurrent cache hits/evictions.
+  BorrowedFdResult borrow_read_fd(const std::string &key, uint64_t file_size,
+                                  uint64_t offset, uint64_t len,
+                                  bool reject_if_compressed = false,
+                                  bool collect_comp_blocks = false);
   int persist_meta_file(const EntryMeta &e, uint64_t tmp_seq);
   void tombstone_entry_files_locked(
       const std::string &key, const std::string &full_link_path,
@@ -347,6 +386,16 @@ class SparseReadCache {
   std::unordered_map<std::string, uint64_t> persisted_gen_;
   std::unordered_map<std::string, uint64_t> data_synced_gen_;
   std::unordered_set<std::string> dirty_meta_keys_;
+  // Non-Photon OS background flusher for non-fsync .meta updates so Photon
+  // HTTP vCPU threads never block on fdatasync/fsync/fsync_dir (H5).
+  void schedule_async_meta_flush_locked();
+  void run_async_meta_flusher();
+  void stop_async_meta_flusher();
+  std::mutex meta_flush_mu_;
+  std::condition_variable meta_flush_cv_;
+  bool meta_flush_pending_ = false;
+  bool meta_flush_stop_ = false;
+  std::thread *meta_flush_th_ = nullptr;
   std::list<std::string> fd_lru_;
   std::unordered_map<std::string, PooledFd> open_read_fds_;
   std::unordered_map<std::string, std::unordered_set<std::string>> item_to_keys_;
@@ -356,6 +405,36 @@ class SparseReadCache {
   std::unordered_set<std::string> prefetching_;
   std::atomic<uint64_t> hits_{0};
   std::atomic<uint64_t> misses_{0};
+  std::atomic<uint64_t> lockfree_fd_opens_{0};
+
+  // P1-2: Anonymous O_TMPFILE prefetch spillover ring.
+  struct SpillSlot {
+    std::string tag;
+    std::string key;
+    uint64_t file_size = 0;
+    uint32_t valid_len = 0;
+    uint64_t gen = 0;
+  };
+  struct SpillLoc {
+    uint32_t slot = 0;
+    uint64_t gen = 0;
+    uint64_t file_size = 0;
+    uint32_t valid_len = 0;
+  };
+  ssize_t read_from_spill_to_iov(const std::string &scoped_key,
+                                 uint64_t file_size, uint64_t offset,
+                                 const struct iovec *iov, int iovcnt);
+  void invalidate_spill_key(const std::string &scoped_key);
+  void clear_spill();
+
+  int spill_fd_ = -1;
+  uint32_t spill_slots_ = 0;
+  std::mutex spill_mu_;
+  uint64_t spill_cursor_ = 0;
+  std::vector<SpillSlot> spill_ring_;
+  std::unordered_map<std::string, SpillLoc> spill_map_;
+  std::atomic<uint64_t> otmpfile_spill_writes_{0};
+  std::atomic<uint64_t> otmpfile_spill_hits_{0};
 };
 
 }  // namespace clouddrive

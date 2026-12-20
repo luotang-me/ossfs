@@ -78,6 +78,8 @@ class EnableFilePrefetching {
   }
 
   ssize_t do_prefetch_range(IObjStore *obj_store, off_t offset, size_t count);
+  ssize_t do_small_file_prefetch(IObjStore *obj_store, off_t offset,
+                                 size_t count);
 
   void reset_prefetch(off_t remote_size, off_t offset);
   void adjust_next_prefetch_off(off_t remote_size, off_t offset);
