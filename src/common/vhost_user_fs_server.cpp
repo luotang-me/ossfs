@@ -346,6 +346,11 @@ bool VhostUserFsServer::notify_inval_entry(uint64_t parent,
   return transport_ ? transport_->notify_inval_entry(parent, name) : false;
 }
 
+bool VhostUserFsServer::notify_delete(uint64_t parent, uint64_t child,
+                                      std::string_view name) {
+  return transport_ ? transport_->notify_delete(parent, child, name) : false;
+}
+
 bool VhostUserFsServer::notification_queue_enabled() const {
   return transport_ ? transport_->notification_queue_enabled() : false;
 }

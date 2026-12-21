@@ -142,11 +142,13 @@ class VduseVirtioFsServer : public IFuseTransport {
 
   // Actively invalidates guest kernel page cache / dentry cache via Virtio-FS
   // Notification Queue (VIRTIO_FS_F_NOTIFICATION) when negotiated.
-  bool notify_inval_inode(uint64_t nodeid, int64_t off, int64_t len);
-  bool notify_inval_entry(uint64_t parent, std::string_view name);
+  bool notify_inval_inode(uint64_t nodeid, int64_t off, int64_t len) override;
+  bool notify_inval_entry(uint64_t parent, std::string_view name) override;
+  bool notify_delete(uint64_t parent, uint64_t child,
+                     std::string_view name) override;
 
   bool reconnected() const { return reconnected_; }
-  bool notification_queue_enabled() const {
+  bool notification_queue_enabled() const override {
     return notify_q_enabled_.load(std::memory_order_acquire);
   }
   const std::string &device_name() const { return dev_name_; }

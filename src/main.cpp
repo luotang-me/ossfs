@@ -1399,6 +1399,9 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       OssFileSystem::MountInstanceManager::global().attach_transport(
           vduse_mount_id, &vduse_srv);
     }
+    if (oss_fs_raw) {
+      oss_fs_raw->set_fuse_transport(&vduse_srv);
+    }
 
     g_vduse_stop_requested = 0;
     struct sigaction vsa {};
@@ -1409,9 +1412,9 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     ::sigaction(SIGTERM, &vsa, nullptr);
 
     LOG_INFO(
-        "Mounted VDUSE Virtio-FS (zero /dev/fuse): dev=/dev/vduse/` tag=` mnt=` "
-        "reconnected=`",
-        FLAGS_vduse_dev, tag, mnt_path, vduse_srv.reconnected() ? 1 : 0);
+        "Mounted VDUSE Virtio-FS (zero /dev/fuse): dev=/dev/vduse/` tag=` mnt=` reconnected=` notify_q=`",
+        FLAGS_vduse_dev, tag, mnt_path, vduse_srv.reconnected() ? 1 : 0,
+        vduse_srv.notification_queue_enabled() ? 1 : 0);
 
     completed = 0;
     if (!FLAGS_f) {
@@ -1446,6 +1449,9 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         vstats.scatter_zero_copy_ops, vstats.inflight_replays,
         vstats.notifications_sent, vstats.bytes_in, vstats.bytes_out,
         vstats.errors);
+    if (oss_fs_raw) {
+      oss_fs_raw->detach_fuse_transport();
+    }
     OssFileSystem::MountInstanceManager::global().unregister_mount(
         vduse_mount_id);
     vduse_srv.stop();
@@ -1500,6 +1506,9 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       OssFileSystem::MountInstanceManager::global().attach_transport(
           vhost_mount_id, &vhost_srv);
     }
+    if (oss_fs_raw) {
+      oss_fs_raw->set_fuse_transport(&vhost_srv);
+    }
 
     g_vduse_stop_requested = 0;
     struct sigaction vsa {};
@@ -1510,9 +1519,9 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     ::sigaction(SIGTERM, &vsa, nullptr);
 
     LOG_INFO(
-        "Listening vhost-user-fs backend (zero /dev/fuse): socket=` tag=` "
-        "queues=`",
-        FLAGS_vhost_user_socket, tag, FLAGS_vhost_user_queues);
+        "Listening vhost-user-fs backend (zero /dev/fuse): socket=` tag=` queues=` notify_q=`",
+        FLAGS_vhost_user_socket, tag, FLAGS_vhost_user_queues,
+        FLAGS_vhost_user_notify_queue ? 1 : 0);
 
     completed = 0;
     if (!FLAGS_f) {
@@ -1525,6 +1534,9 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     }
 
     LOG_INFO("Stopping vhost-user-fs backend on `...", FLAGS_vhost_user_socket);
+    if (oss_fs_raw) {
+      oss_fs_raw->detach_fuse_transport();
+    }
     OssFileSystem::MountInstanceManager::global().unregister_mount(
         vhost_mount_id);
     auto vstats = vhost_srv.stats();

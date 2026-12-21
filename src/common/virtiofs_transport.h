@@ -90,6 +90,15 @@ struct FuseNotifyInvalEntryOut {
 static_assert(sizeof(FuseNotifyInvalEntryOut) == 16,
               "FuseNotifyInvalEntryOut must be 16 bytes");
 
+struct FuseNotifyDeleteOut {
+  uint64_t parent = 0;
+  uint64_t child = 0;
+  uint32_t namelen = 0;
+  uint32_t padding = 0;
+};
+static_assert(sizeof(FuseNotifyDeleteOut) == 24,
+              "FuseNotifyDeleteOut must be 24 bytes");
+
 inline size_t write_notify_message_to_iovs(const struct iovec *iov, int iovcnt,
                                            int32_t notify_code,
                                            const void *payload,
@@ -1367,6 +1376,20 @@ class VhostUserFsTransport {
     std::memcpy(buf.data() + sizeof(out), name.data(), name.size());
     return send_notification_payload(kFuseNotifyInvalEntry, buf.data(),
                                      buf.size());
+  }
+
+  // Actively notifies guest kernel of remote deletion `(parent, child, name)`
+  // via Notification Queue (VQ 1, FUSE_NOTIFY_DELETE=6).
+  bool notify_delete(uint64_t parent, uint64_t child, std::string_view name) {
+    if (name.empty() || name.size() > 4000) return false;
+    std::vector<uint8_t> buf(sizeof(FuseNotifyDeleteOut) + name.size() + 1, 0);
+    FuseNotifyDeleteOut out{};
+    out.parent = parent;
+    out.child = child;
+    out.namelen = static_cast<uint32_t>(name.size());
+    std::memcpy(buf.data(), &out, sizeof(out));
+    std::memcpy(buf.data() + sizeof(out), name.data(), name.size());
+    return send_notification_payload(kFuseNotifyDelete, buf.data(), buf.size());
   }
 
   uint64_t notifications_sent() const {

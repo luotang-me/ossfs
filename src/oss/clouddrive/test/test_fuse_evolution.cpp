@@ -40,6 +40,7 @@
 #include "common/fuse_iomap.h"
 #include "common/fuse_sys_probe.h"
 #include "common/io_priority.h"
+#include "common/mount_manager.h"
 #include "fs/fs.h"
 #include "fuse_adapter_ll.h"
 #include "fuse_upgrade.h"
@@ -2911,6 +2912,135 @@ TEST(FuseEvolutionTest, Batch2_H4_H6_H7_LockFreeReadAndDeepPathStackOverflow) {
     ASSERT_EQ(ossfs.release(fnid, rfh), 0);
   }
   delete bg_env.bg_obj_store_env;
+}
+
+TEST(FuseEvolutionTest,
+     VirtioNotifyQueueWiredToOssFsRemoteInvalidationAndDelete) {
+  namespace fs = std::filesystem;
+  std::string tmp = make_temp_dir("virtio_notify_wiring");
+
+  class RecordingNotifyTransport : public IFuseTransport {
+   public:
+    FuseTransportKind transport_kind() const override {
+      return FuseTransportKind::kVhostUser;
+    }
+    std::string transport_endpoint() const override { return "/tmp/mock.sock"; }
+    bool running() const override { return true; }
+    void stop() override {}
+    FuseTransportStats transport_stats() const override { return {}; }
+    bool notification_queue_enabled() const override { return enabled; }
+    bool notify_inval_inode(uint64_t nodeid, int64_t off,
+                            int64_t len) override {
+      std::lock_guard<std::mutex> lk(mu);
+      inval_inodes.push_back({nodeid, off, len});
+      return true;
+    }
+    bool notify_inval_entry(uint64_t parent, std::string_view name) override {
+      std::lock_guard<std::mutex> lk(mu);
+      inval_entries.push_back({parent, std::string(name)});
+      return true;
+    }
+    bool notify_delete(uint64_t parent, uint64_t child,
+                       std::string_view name) override {
+      std::lock_guard<std::mutex> lk(mu);
+      deleted_entries.push_back({parent, child, std::string(name)});
+      return true;
+    }
+
+    bool enabled = true;
+    std::mutex mu;
+    std::vector<std::tuple<uint64_t, int64_t, int64_t>> inval_inodes;
+    std::vector<std::pair<uint64_t, std::string>> inval_entries;
+    std::vector<std::tuple<uint64_t, uint64_t, std::string>> deleted_entries;
+  };
+
+  auto api = std::make_unique<FuseEvoMockApi>();
+  api->file_item_.id = "item-report";
+  api->file_item_.name = "report.txt";
+  api->file_item_.is_dir = false;
+  api->file_item_.size = 11;
+  api->file_item_.etag = "v1";
+  api->file_data_ = "hello-world";
+
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kGoogleDrive;
+  cfg.journal_dir = tmp + "/jrn";
+  cfg.read_cache_dir = tmp + "/rc";
+  cfg.meta_cache_path = tmp + "/meta.bin";
+  auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp);
+  ObjStoreOptions sopts;
+  sopts.cloud_drive_shared = shared;
+  auto *cd_store =
+      new clouddrive::CloudDriveStore(shared, std::move(api), sopts);
+  auto *executor =
+      new photon::Executor(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+  BackgroundVCpuEnv bg_env;
+  bg_env.bg_obj_store_env = new BGVCpuObjStoreEnv();
+  bg_env.bg_obj_store_env->add_obj_store_env(executor, cd_store);
+
+  OssFsOptions fs_opts;
+  fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+  fs_opts.temp_dir = tmp + "/stg";
+  fs::create_directories(fs_opts.temp_dir);
+  fs_opts.temp_dir_free_bytes = 0;
+  fs_opts.enable_admin_server = false;
+
+  RecordingNotifyTransport tr;
+  {
+    OssFs ossfs(fs_opts, bg_env);
+    ASSERT_EQ(ossfs.init(), 0);
+    EXPECT_FALSE(ossfs.has_virtio_notify_transport());
+
+    uint64_t nid = 0;
+    struct stat st {};
+    ASSERT_EQ(ossfs.lookup(1, "report.txt", &nid, &st), 0);
+    ASSERT_GT(nid, 1u);
+
+    // Without fuse_se_ or Virtio transport, notify_kernel_delete -> -ENOTCONN.
+    EXPECT_EQ(ossfs.notify_kernel_delete(1, nid, "report.txt"), -ENOTCONN);
+
+    // Attach IFuseTransport with Notification Queue active (fuse_se_ == nullptr).
+    ossfs.set_fuse_transport(&tr);
+    EXPECT_TRUE(ossfs.has_virtio_notify_transport());
+
+    // 1. Remote modification triggers INVAL_INODE (file + root dir) & INVAL_ENTRY.
+    ossfs.invalidate_cloud_drive_paths({"report.txt"});
+    {
+      std::lock_guard<std::mutex> lk(tr.mu);
+      bool saw_file_inval = false;
+      bool saw_root_inval = false;
+      for (const auto &tup : tr.inval_inodes) {
+        if (std::get<0>(tup) == nid) saw_file_inval = true;
+        if (std::get<0>(tup) == 1u) saw_root_inval = true;
+      }
+      EXPECT_TRUE(saw_file_inval);
+      EXPECT_TRUE(saw_root_inval);
+      bool saw_entry_inval = false;
+      for (const auto &pr : tr.inval_entries) {
+        if (pr.first == 1u && pr.second == "report.txt") saw_entry_inval = true;
+      }
+      EXPECT_TRUE(saw_entry_inval);
+    }
+
+    // 2. Direct delete notification routes through FUSE_NOTIFY_DELETE.
+    EXPECT_EQ(ossfs.notify_kernel_delete(1, nid, "report.txt"), 0);
+    {
+      std::lock_guard<std::mutex> lk(tr.mu);
+      ASSERT_EQ(tr.deleted_entries.size(), 1u);
+      EXPECT_EQ(std::get<0>(tr.deleted_entries[0]), 1u);
+      EXPECT_EQ(std::get<1>(tr.deleted_entries[0]), nid);
+      EXPECT_EQ(std::get<2>(tr.deleted_entries[0]), "report.txt");
+    }
+
+    // 3. Detaching transport cleanly disables notification dispatch.
+    ossfs.detach_fuse_transport();
+    EXPECT_FALSE(ossfs.has_virtio_notify_transport());
+    EXPECT_EQ(ossfs.notify_kernel_delete(1, nid, "report.txt"), -ENOTCONN);
+  }
+
+  delete bg_env.bg_obj_store_env;
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
 }
 
 }  // namespace

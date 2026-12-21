@@ -116,8 +116,19 @@ OssFs::OssFs(const OssFsOptions &options, BackgroundVCpuEnv bg_vcpu_env,
   async_task_manager_ = new AsyncTaskManager(options_.async_task_limit);
 }
 
+void OssFs::set_fuse_transport(IFuseTransport *transport) {
+  std::unique_lock<std::shared_mutex> lk(fuse_transport_mu_);
+  fuse_transport_ = transport;
+}
+
+void OssFs::detach_fuse_transport() {
+  std::unique_lock<std::shared_mutex> lk(fuse_transport_mu_);
+  fuse_transport_ = nullptr;
+}
+
 void OssFs::detach_fuse_session() {
   is_stopping_.store(true, std::memory_order_release);
+  detach_fuse_transport();
   set_passthrough_invalidation_callback(nullptr);
   stop_notify_store_worker();
   if (reverse_invalidate_th_) {

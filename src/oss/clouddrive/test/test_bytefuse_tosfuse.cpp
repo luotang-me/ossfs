@@ -5841,32 +5841,38 @@ TEST(ByteFuseTosFuseP15Test, VirtioFsNotificationQueueInvalInodeAndEntryE2E) {
   auto *used1_ring = reinterpret_cast<virtiofs::VirtqUsedElem *>(
       ram0 + 0x2000 + sizeof(virtiofs::VirtqUsedHeader));
 
-  // 5. Guest posts 2 writable notification buffers onto VQ 1 and kicks kick1.
+  // 5. Guest posts 3 writable notification buffers onto VQ 1 and kicks kick1.
   //    Verify server does NOT consume them as FUSE requests!
   *used1_event = 0;
   constexpr size_t kBuf0Off = 0x10000;
   constexpr size_t kBuf1Off = 0x12000;
+  constexpr size_t kBuf2Off = 0x14000;
   descs1[0] = {kGpa0 + kBuf0Off, 4096, virtiofs::kVirtqDescFWrite, 0};
   descs1[1] = {kGpa0 + kBuf1Off, 4096, virtiofs::kVirtqDescFWrite, 0};
+  descs1[2] = {kGpa0 + kBuf2Off, 4096, virtiofs::kVirtqDescFWrite, 0};
   avail1_ring[0] = 0;
   avail1_ring[1] = 1;
-  __atomic_store_n(&avail1->idx, static_cast<uint16_t>(2), __ATOMIC_RELEASE);
+  avail1_ring[2] = 2;
+  __atomic_store_n(&avail1->idx, static_cast<uint16_t>(3), __ATOMIC_RELEASE);
   uint64_t one = 1;
   ASSERT_EQ(::write(kick1, &one, sizeof(one)), 8);
   ::usleep(30000);
   EXPECT_EQ(__atomic_load_n(&used1->idx, __ATOMIC_ACQUIRE), 0u);
 
-  // 6. Push FUSE_NOTIFY_INVAL_INODE and FUSE_NOTIFY_INVAL_ENTRY from host!
+  // 6. Push FUSE_NOTIFY_INVAL_INODE, FUSE_NOTIFY_INVAL_ENTRY, and
+  //    FUSE_NOTIFY_DELETE from host!
   ASSERT_TRUE(srv.notify_inval_inode(77, 4096, 8192));
   *used1_event = 1;
   ASSERT_TRUE(srv.notify_inval_entry(1, "stale.txt"));
-  // Queue now exhausted -> 3rd push cleanly returns false.
+  *used1_event = 2;
+  ASSERT_TRUE(srv.notify_delete(1, 88, "gone.bin"));
+  // Queue now exhausted -> 4th push cleanly returns false.
   EXPECT_FALSE(srv.notify_inval_inode(77, 0, -1));
 
-  EXPECT_EQ(__atomic_load_n(&used1->idx, __ATOMIC_ACQUIRE), 2u);
+  EXPECT_EQ(__atomic_load_n(&used1->idx, __ATOMIC_ACQUIRE), 3u);
   uint64_t cv = 0;
   EXPECT_EQ(::read(call1, &cv, sizeof(cv)), 8);
-  EXPECT_EQ(srv.stats().notifications_sent, 2u);
+  EXPECT_EQ(srv.stats().notifications_sent, 3u);
 
   // Validate Notification 0: FUSE_NOTIFY_INVAL_INODE
   virtiofs::FuseOutHeader oh0{};
@@ -5896,6 +5902,22 @@ TEST(ByteFuseTosFuseP15Test, VirtioFsNotificationQueueInvalInodeAndEntryE2E) {
   EXPECT_EQ(ne.parent, 1u);
   EXPECT_EQ(ne.namelen, 9u);
   EXPECT_STREQ(entry_name, "stale.txt");
+
+  // Validate Notification 2: FUSE_NOTIFY_DELETE
+  virtiofs::FuseOutHeader oh2{};
+  virtiofs::FuseNotifyDeleteOut nd{};
+  std::memcpy(&oh2, ram0 + kBuf2Off, sizeof(oh2));
+  std::memcpy(&nd, ram0 + kBuf2Off + sizeof(oh2), sizeof(nd));
+  const char *del_name =
+      reinterpret_cast<const char *>(ram0 + kBuf2Off + sizeof(oh2) + sizeof(nd));
+  EXPECT_EQ(used1_ring[2].id, 2u);
+  EXPECT_EQ(used1_ring[2].len, sizeof(oh2) + sizeof(nd) + 9u);
+  EXPECT_EQ(oh2.unique, 0u);
+  EXPECT_EQ(oh2.error, virtiofs::kFuseNotifyDelete);
+  EXPECT_EQ(nd.parent, 1u);
+  EXPECT_EQ(nd.child, 88u);
+  EXPECT_EQ(nd.namelen, 8u);
+  EXPECT_STREQ(del_name, "gone.bin");
 
   // 7. Verify VQ 2 (first request queue shifted by +1 when notify Q active)
   //    still processes FUSE_INIT normally!

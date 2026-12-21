@@ -37,6 +37,7 @@
 #include "common/cgroup_mem.h"
 #include "common/fuse.h"
 #include "common/macros.h"
+#include "common/mount_manager.h"
 #include "common/utils.h"
 #include "disk_cache.h"
 #include "error_codes.h"
@@ -50,9 +51,24 @@
 
 namespace OssFileSystem {
 
+bool OssFs::has_virtio_notify_transport() const {
+  std::shared_lock<std::shared_mutex> lk(fuse_transport_mu_);
+  return fuse_transport_ != nullptr &&
+         fuse_transport_->notification_queue_enabled();
+}
+
 int OssFs::reverse_invalidate_kernel_entry(const DentryView &dentry,
                                            bool expire_only) {
-  if (fuse_se_ == nullptr) return -ENOTCONN;
+  if (fuse_se_ == nullptr) {
+    std::shared_lock<std::shared_mutex> lk(fuse_transport_mu_);
+    if (fuse_transport_ != nullptr &&
+        fuse_transport_->notification_queue_enabled()) {
+      return fuse_transport_->notify_inval_entry(dentry.parent, dentry.name)
+                 ? 0
+                 : -EAGAIN;
+    }
+    return -ENOTCONN;
+  }
 
   auto start = std::chrono::steady_clock::now();
   int r = 0;
@@ -125,8 +141,15 @@ int OssFs::notify_kernel_increment_epoch() {
 
 int OssFs::notify_kernel_delete(uint64_t parent, uint64_t child,
                                 std::string_view name) {
-  if (fuse_se_ == nullptr) return -ENOTCONN;
   if (parent == 0 || name.empty()) return -EINVAL;
+  if (fuse_se_ == nullptr) {
+    std::shared_lock<std::shared_mutex> lk(fuse_transport_mu_);
+    if (fuse_transport_ != nullptr &&
+        fuse_transport_->notification_queue_enabled()) {
+      return fuse_transport_->notify_delete(parent, child, name) ? 0 : -EAGAIN;
+    }
+    return -ENOTCONN;
+  }
   int r = fuse_lowlevel_notify_delete(fuse_se_, parent, child, name.data(),
                                       name.length());
   if (r == 0) return 0;
@@ -370,7 +393,9 @@ void OssFs::run_reverse_invalidate() {
     FAULT_INJECTION(FI_Reverse_Invalidate_Inode_Forcefully,
                     [&]() { reverse_invalidate_forcefully = true; });
     if (!reverse_invalidate_forcefully) {
-      if (fuse_se_ == nullptr) return interval;
+      if (fuse_se_ == nullptr && !has_virtio_notify_transport()) {
+        return interval;
+      }
     }
 
     thread_local bool support_fuse_invalidate = true;
@@ -545,15 +570,25 @@ void OssFs::invalidate_cloud_drive_paths(
     if (is_dir) {
       evict_stateless_dir_handle(t.nodeid);
     }
-    if (fuse_se_ != nullptr) {
+    const bool use_virtio_notify =
+        (fuse_se_ == nullptr) && has_virtio_notify_transport();
+    if (fuse_se_ != nullptr || use_virtio_notify) {
       if (inval_file_pages || is_dir) {
-        // Under FUSE_CAP_NO_OPENDIR_SUPPORT, opendir never runs so notifying
-        // the kernel on directory inodes (including root '/') is required to
-        // flush cached directory entries and attributes.
-        int ir = fuse_lowlevel_notify_inval_inode(fuse_se_, t.nodeid, 0, 0);
-        if (ir != 0 && ir != -ENOENT) {
-          LOG_DEBUG("fuse_lowlevel_notify_inval_inode(`) returned `", t.nodeid,
-                    ir);
+        // Under FUSE_CAP_NO_OPENDIR_SUPPORT (or Virtio-FS Notification Queue),
+        // notifying the kernel on modified files / directories flushes cached
+        // page cache, directory entries, and attributes immediately.
+        if (fuse_se_ != nullptr) {
+          int ir = fuse_lowlevel_notify_inval_inode(fuse_se_, t.nodeid, 0, 0);
+          if (ir != 0 && ir != -ENOENT) {
+            LOG_DEBUG("fuse_lowlevel_notify_inval_inode(`) returned `",
+                      t.nodeid, ir);
+          }
+        } else {
+          std::shared_lock<std::shared_mutex> lk(fuse_transport_mu_);
+          if (fuse_transport_ != nullptr &&
+              fuse_transport_->notification_queue_enabled()) {
+            (void)fuse_transport_->notify_inval_inode(t.nodeid, 0, 0);
+          }
         }
       }
       if (!epoch_bumped && t.nodeid != kMountPointNodeId &&

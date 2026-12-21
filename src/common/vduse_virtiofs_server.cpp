@@ -820,6 +820,19 @@ bool VduseVirtioFsServer::notify_inval_entry(uint64_t parent,
                                    buf.size());
 }
 
+bool VduseVirtioFsServer::notify_delete(uint64_t parent, uint64_t child,
+                                        std::string_view name) {
+  if (name.empty() || name.size() > 4000) return false;
+  std::vector<uint8_t> buf(sizeof(FuseNotifyDeleteOut) + name.size() + 1, 0);
+  FuseNotifyDeleteOut out{};
+  out.parent = parent;
+  out.child = child;
+  out.namelen = static_cast<uint32_t>(name.size());
+  std::memcpy(buf.data(), &out, sizeof(out));
+  std::memcpy(buf.data() + sizeof(out), name.data(), name.size());
+  return send_notification_payload(kFuseNotifyDelete, buf.data(), buf.size());
+}
+
 bool VduseVirtioFsServer::send_notification_payload(int32_t notify_code,
                                                     const void *payload,
                                                     size_t payload_len) {

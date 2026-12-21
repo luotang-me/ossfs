@@ -23,6 +23,7 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 
 #include "async_task.h"
@@ -92,6 +93,7 @@
 namespace OssFileSystem {
 
 class HdfsFileHandle;
+class IFuseTransport;
 
 enum class CacheType : uint8_t {
   // kFhCache mode binds memory cache data to file handles.
@@ -229,6 +231,9 @@ class OssFs : public IFileSystemFuseLL {
 
   int init();
   void detach_fuse_session() override;
+  void set_fuse_transport(IFuseTransport *transport);
+  void detach_fuse_transport();
+  bool has_virtio_notify_transport() const;
   int lookup(uint64_t parent, std::string_view name, uint64_t *nodeid,
              struct stat *stbuf) override;
   int forget(uint64_t nodeid, uint64_t nlookup) override;
@@ -949,6 +954,8 @@ class OssFs : public IFileSystemFuseLL {
       stateless_dh_index_;
 
   std::atomic<uint64_t> xattr_empty_fastpath_hits_{0};
+  mutable std::shared_mutex fuse_transport_mu_;
+  IFuseTransport *fuse_transport_ = nullptr;
   AsyncTaskManager *async_task_manager_ = nullptr;
 
   friend class OssWriter;

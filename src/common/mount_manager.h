@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -81,6 +82,22 @@ class IFuseTransport {
   virtual bool running() const = 0;
   virtual void stop() = 0;
   virtual FuseTransportStats transport_stats() const = 0;
+
+  // Optional active host-to-guest cache invalidation over Virtio-FS
+  // Notification Queue (VIRTIO_FS_F_NOTIFICATION).
+  virtual bool notification_queue_enabled() const { return false; }
+  virtual bool notify_inval_inode(uint64_t /*nodeid*/, int64_t /*off*/,
+                                  int64_t /*len*/) {
+    return false;
+  }
+  virtual bool notify_inval_entry(uint64_t /*parent*/,
+                                  std::string_view /*name*/) {
+    return false;
+  }
+  virtual bool notify_delete(uint64_t /*parent*/, uint64_t /*child*/,
+                             std::string_view /*name*/) {
+    return false;
+  }
 };
 
 // Lightweight IFuseTransport adapter wrapping the native /dev/fuse or

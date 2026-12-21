@@ -72,9 +72,11 @@ class VhostUserFsServer : public IFuseTransport {
 
   void stop() override;
 
-  bool notify_inval_inode(uint64_t nodeid, int64_t off, int64_t len);
-  bool notify_inval_entry(uint64_t parent, std::string_view name);
-  bool notification_queue_enabled() const;
+  bool notify_inval_inode(uint64_t nodeid, int64_t off, int64_t len) override;
+  bool notify_inval_entry(uint64_t parent, std::string_view name) override;
+  bool notify_delete(uint64_t parent, uint64_t child,
+                     std::string_view name) override;
+  bool notification_queue_enabled() const override;
 
   FuseTransportKind transport_kind() const override {
     return FuseTransportKind::kVhostUser;
