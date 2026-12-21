@@ -200,6 +200,7 @@ struct CloudDriveShared {
   std::mutex batch_reval_mu;
   bool batch_reval_in_flight = false;
   std::vector<std::shared_ptr<BatchRevalidateSlot>> batch_reval_queue;
+  std::unordered_set<std::string> async_sibling_reval_dirs;
 
   void save_meta_cache_if_dirty(bool force);
   void forget_all_caches();

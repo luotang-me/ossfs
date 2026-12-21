@@ -442,6 +442,165 @@ TEST(CloudDriveApiTest, ConcurrentCrossDirBatchMetaCoalescing) {
   EXPECT_EQ(total_subreqs.load(), 4);
 }
 
+TEST(CloudDriveApiTest, AsyncSiblingBatchRefreshAndCompleteDirDirTtl) {
+  INIT_PHOTON();
+  // 1. With batch_meta_refresh_async_siblings=true on OneDrive, foreground stat
+  //    of 1 expired file issues 1 single GET /items/{id} (never waiting on a
+  //    slow /$batch), while expired siblings are refreshed asynchronously in
+  //    background via POST /$batch.
+  {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kOneDrive;
+    cfg.client_id = "cid";
+    cfg.refresh_token = "rt";
+    cfg.drive_id = "drv-1";
+    cfg.access_token = "at";
+    cfg.access_token_expiry = time(nullptr) + 3600;
+    cfg.batch_meta_refresh = true;
+    cfg.batch_meta_refresh_max_size = 20;
+    cfg.batch_meta_refresh_async_siblings = true;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    auto shared = make_cloud_drive_shared(cfg);
+    shared->id_cache =
+        std::make_shared<IdPathCache>(300ULL * 1000 * 1000, 60ULL * 1000);
+    shared->id_cache->put("/", DriveItem{"root", "/", "", true, 0, {}, "r0"});
+    shared->id_cache->put("/dir",
+                          DriveItem{"dir-1", "dir", "root", true, 0, {}, "d0"});
+    auto seed = [&](const std::string &id, const std::string &name,
+                    uint64_t sz, const std::string &ver,
+                    const std::string &etag) {
+      DriveItem it{id, name, "dir-1", false, sz, {}, ver};
+      it.etag = etag;
+      shared->id_cache->put("/dir/" + name, it);
+    };
+    seed("id-1", "f1.txt", 10, "c:1", "\"e1\"");
+    seed("id-2", "f2.txt", 20, "c:2", "\"e2\"");
+    seed("id-3", "f3.txt", 30, "c:3", "\"e3\"");
+    sleep_us(80 * 1000);
+
+    std::atomic<int> single_get_calls{0};
+    std::atomic<int> bg_batch_calls{0};
+    std::atomic<int> bg_batch_items{0};
+    auto fake = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("/items/id-1?") != std::string::npos) {
+            single_get_calls.fetch_add(1);
+            resp.status = 304;
+            return 0;
+          }
+          if (req.method == HttpMethod::kPost &&
+              req.url == "https://graph.microsoft.com/v1.0/$batch") {
+            // Simulate slow OneDrive Personal /$batch (40ms) to prove
+            // foreground stat did not block on it.
+            sleep_us(40 * 1000);
+            bg_batch_calls.fetch_add(1);
+            auto doc = parse_json(req.body);
+            auto reqs = doc["requests"];
+            bg_batch_items.fetch_add(static_cast<int>(reqs.num_children()));
+            std::string out = "{\"responses\":[";
+            for (size_t i = 0; i < reqs.num_children(); i++) {
+              if (i > 0) out += ',';
+              std::string rid = json_str(reqs[i]["id"]);
+              std::string u = json_str(reqs[i]["url"]);
+              if (u.find("/items/id-2?") != std::string::npos) {
+                out += "{\"id\":\"" + rid +
+                       "\",\"status\":200,\"body\":{\"id\":\"id-2\","
+                       "\"name\":\"f2.txt\",\"size\":222,\"file\":{},"
+                       "\"cTag\":\"c:2-new\",\"eTag\":\"\\\"e2-new\\\"\","
+                       "\"parentReference\":{\"id\":\"dir-1\"}}}";
+              } else {
+                out += "{\"id\":\"" + rid + "\",\"status\":304}";
+              }
+            }
+            out += "]}";
+            resp.status = 200;
+            resp.body = std::move(out);
+            return 0;
+          }
+          resp.status = 500;
+          return 0;
+        });
+    auto api = new_onedrive_api(cfg, shared->tokens, std::move(fake),
+                                shared->download_urls);
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+
+    struct stat st {};
+    ASSERT_EQ(store.stat("/dir/f1.txt", &st, nullptr), 0);
+    EXPECT_EQ(st.st_size, 10);
+    EXPECT_EQ(single_get_calls.load(), 1);
+    // Background /$batch has NOT blocked the foreground stat return!
+    EXPECT_EQ(bg_batch_calls.load(), 0);
+
+    // Wait for background sibling batch to complete.
+    for (int i = 0; i < 40 && bg_batch_calls.load() == 0; i++) {
+      sleep_us(10 * 1000);
+    }
+    EXPECT_EQ(bg_batch_calls.load(), 1);
+    EXPECT_EQ(bg_batch_items.load(), 2);  // id-2 and id-3 only (not id-1)
+
+    // Subsequent stat of f2.txt hits refreshed cache with 0 extra RPCs.
+    ASSERT_EQ(store.stat("/dir/f2.txt", &st, nullptr), 0);
+    EXPECT_EQ(st.st_size, 222);
+    EXPECT_EQ(single_get_calls.load(), 1);
+    EXPECT_EQ(bg_batch_calls.load(), 1);
+  }
+
+  // 2. IdPathCache::complete_dirs_ uses dir_ttl_us_ (not short file_ttl_us_),
+  //    never returns false kNegative for expired existing files, and delta-
+  //    backed snapshots preserve retained entries instead of wiping to 0.
+  {
+    TempDirGuard tmp("cd_cdir_ttl");
+    IdPathCache cache(/*dir_ttl_us=*/300ULL * 1000 * 1000,
+                      /*file_ttl_us=*/50ULL * 1000, /*max_entries=*/1000,
+                      /*retain_expired=*/true, /*case_insensitive=*/true);
+    cache.put("/", DriveItem{"root", "/", "", true, 0, {}, "r0"});
+    DriveItem sub{"sub-1", "sub", "root", true, 0, {}, "s0"};
+    DriveItem f1{"f-1", "Keep.mp4", "root", false, 1234, {}, "v1"};
+    f1.etag = "\"e1\"";
+    ASSERT_TRUE(cache.sync_dir_children("/", {sub, f1}));
+    DriveItem sub2{"sub-2", "nested", "sub-1", true, 0, {}, "s2"};
+    ASSERT_TRUE(cache.sync_dir_children("/sub", {sub2}));
+
+    sleep_us(80 * 1000);  // Past file_ttl (50ms), well inside dir_ttl (300s).
+
+    // Absent child under "/" is STILL negative (0 remote 404s) for dir_ttl_us_.
+    DriveItem got;
+    EXPECT_EQ(cache.lookup("/missing.mp4", &got),
+              IdPathCache::LookupStatus::kNegative);
+    // Existing expired file MUST return kMiss (NOT false kNegative!), both
+    // exact-case and case-insensitive, so resolve_path revalidates via get_stale.
+    EXPECT_EQ(cache.lookup("/Keep.mp4", &got),
+              IdPathCache::LookupStatus::kMiss);
+    EXPECT_EQ(cache.lookup("/keep.mp4", &got),
+              IdPathCache::LookupStatus::kMiss);
+    ASSERT_TRUE(cache.get_stale("/Keep.mp4", &got));
+    EXPECT_EQ(got.id, "f-1");
+
+    // Directory containing only subdirs stays complete for full dir_ttl_us_.
+    std::vector<DriveItem> listed;
+    EXPECT_TRUE(cache.list_complete_dir("/sub", &listed));
+    EXPECT_EQ(listed.size(), 1u);
+
+    // Delta-backed snapshot preserves retained expired entries + complete_dirs.
+    const std::string snap = tmp.path() + "/meta.bin";
+    ASSERT_EQ(
+        cache.save_snapshot(snap, Provider::kOneDrive, "scope-od", "delta-tok"),
+        0);
+    IdPathCache reloaded(300ULL * 1000 * 1000, 50ULL * 1000);
+    std::string tok;
+    int loaded =
+        reloaded.load_snapshot(snap, Provider::kOneDrive, "scope-od", 3600,
+                               /*allow_delta_resume=*/true, &tok);
+    EXPECT_EQ(loaded, 4);
+    EXPECT_EQ(tok, "delta-tok");
+    EXPECT_TRUE(reloaded.list_complete_dir("/sub", &listed));
+  }
+}
+
 TEST(CloudDriveMockServerTest, AdaptiveDoublingPrefetchStreamingSeekAndLowAmp) {
   INIT_PHOTON();
   TempDirGuard staging("cd_adapt_pf");

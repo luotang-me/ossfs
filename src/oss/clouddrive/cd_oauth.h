@@ -420,6 +420,12 @@ struct CloudDriveConfig {
   bool batch_meta_refresh = true;
   uint64_t batch_meta_refresh_max_size = 20;
   uint64_t batch_meta_refresh_coalesce_ms = 0;
+  // When true, single foreground stat/open revalidations issue a single fast
+  // GET instead of blocking on unrequested expired siblings in /$batch, and
+  // offload sibling batch revalidation to a background coroutine. Prevents
+  // multi-second foreground stalls on slow provider batch endpoints (e.g.
+  // OneDrive Personal /$batch).
+  bool batch_meta_refresh_async_siblings = false;
 
   // Opt-in zero-disk sequential streaming chunked upload for newly created or
   // O_TRUNC-cleared large files. Streams chunks directly to the remote upload

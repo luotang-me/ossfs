@@ -259,6 +259,12 @@ class IdPathCache {
   void bump_subtree_dir_gen_locked(const std::string &path);
   void bump_global_gen_locked();
 
+  uint64_t complete_dir_ttl_us() const {
+    return (dir_ttl_us_ > 0 && file_ttl_us_ > 0)
+               ? std::max(dir_ttl_us_, file_ttl_us_)
+               : 0;
+  }
+
   const uint64_t dir_ttl_us_;
   const uint64_t file_ttl_us_;
   const uint64_t negative_ttl_us_;
@@ -277,8 +283,8 @@ class IdPathCache {
   std::unordered_map<std::string, std::unordered_set<std::string>>
       shortcut_target_to_paths_;
   // Directories whose full direct-child set is cached in map_ until the stored
-  // steady_clock deadline (bounded by file_ttl_us_). Transparent std::less<>
-  // allows zero-allocation std::string_view lookups on hot paths.
+  // steady_clock deadline (bounded by complete_dir_ttl_us()). Transparent
+  // std::less<> allows zero-allocation std::string_view lookups on hot paths.
   std::map<std::string, uint64_t, std::less<>> complete_dirs_;
   // Per-directory monotonic mutation generations for stale listing/negative
   // rejection (M11). Every dir's effective generation is max(global_gen_,

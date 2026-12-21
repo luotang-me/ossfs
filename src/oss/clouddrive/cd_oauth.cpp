@@ -1512,6 +1512,9 @@ std::string CloudDriveConfig::to_json() const {
     lines.push_back(
         num("batch_meta_refresh_coalesce_ms", batch_meta_refresh_coalesce_ms));
   }
+  if (batch_meta_refresh_async_siblings) {
+    lines.push_back(boolean("batch_meta_refresh_async_siblings", true));
+  }
   if (streaming_upload) {
     lines.push_back(boolean("streaming_upload", true));
   }
@@ -2001,6 +2004,8 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
       json_int(doc["batch_meta_refresh_max_size"], 20);
   c.batch_meta_refresh_coalesce_ms =
       json_int(doc["batch_meta_refresh_coalesce_ms"], 0);
+  c.batch_meta_refresh_async_siblings =
+      json_bool(doc["batch_meta_refresh_async_siblings"], false);
   c.streaming_upload = json_bool(doc["streaming_upload"], false);
   c.streaming_upload_chunk_size =
       json_int(doc["streaming_upload_chunk_size"], 0);

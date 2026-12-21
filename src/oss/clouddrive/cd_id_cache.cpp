@@ -273,6 +273,7 @@ IdPathCache::LookupStatus IdPathCache::lookup(const std::string &path,
   uint64_t now = now_us();
   std::shared_lock<std::shared_mutex> l(mu_);
   auto it = map_.find(path);
+  bool has_expired_positive = false;
   if (it != map_.end()) {
     if (it->second.expire_at_us > now) {
       if (it->second.is_negative) {
@@ -283,6 +284,9 @@ IdPathCache::LookupStatus IdPathCache::lookup(const std::string &path,
       if (out) *out = it->second.item;
       DECLARE_METRIC_VALUE(cd_id_cache_hit, Metric::kInternalMetrics, 0, 0, 1);
       return LookupStatus::kHit;
+    }
+    if (!it->second.is_negative) {
+      has_expired_positive = true;
     }
   }
   if (case_insensitive_ && path != "/") {
@@ -302,20 +306,23 @@ IdPathCache::LookupStatus IdPathCache::lookup(const std::string &path,
         cit = map_.lower_bound(next_key);
         continue;
       }
-      if (!cit->second.is_negative && cit->second.expire_at_us > now) {
+      if (!cit->second.is_negative) {
         std::string_view cname(cit->first.data() + prefix.size(),
                                cit->first.size() - prefix.size());
         if (ascii_equals_ignore_case(cname, name_sv)) {
-          if (out) *out = cit->second.item;
-          DECLARE_METRIC_VALUE(cd_id_cache_hit, Metric::kInternalMetrics, 0, 0,
-                               1);
-          return LookupStatus::kHit;
+          if (cit->second.expire_at_us > now) {
+            if (out) *out = cit->second.item;
+            DECLARE_METRIC_VALUE(cd_id_cache_hit, Metric::kInternalMetrics, 0,
+                                 0, 1);
+            return LookupStatus::kHit;
+          }
+          has_expired_positive = true;
         }
       }
       ++cit;
     }
   }
-  if (path != "/" && !complete_dirs_.empty()) {
+  if (!has_expired_positive && path != "/" && !complete_dirs_.empty()) {
     std::string_view parent_sv, name_sv;
     split_path(path, &parent_sv, &name_sv);
     auto cit = complete_dirs_.find(parent_sv);
@@ -325,7 +332,7 @@ IdPathCache::LookupStatus IdPathCache::lookup(const std::string &path,
       return LookupStatus::kNegative;
     }
   }
-  if (path != "/" && !new_dir_sets_.empty()) {
+  if (!has_expired_positive && path != "/" && !new_dir_sets_.empty()) {
     std::string_view parent_sv, name_sv;
     split_path(path, &parent_sv, &name_sv);
     auto nit = new_dir_sets_.find(std::string(parent_sv));
@@ -813,16 +820,17 @@ bool IdPathCache::sync_dir_children(const std::string &dir_path,
     }
   }
 
+  const uint64_t cdir_ttl = complete_dir_ttl_us();
   erase_new_dir_set_locked(dir_path);
   for (const DriveItem *item_ptr : accepted) {
     const DriveItem &item = *item_ptr;
     std::string child_path = join_path(dir_path, item.name);
     put_locked(child_path, item, now, /*is_readdir=*/true);
-    if (item.is_dir && item.is_empty_dir && file_ttl_us_ > 0) {
-      complete_dirs_[child_path] = now + file_ttl_us_;
+    if (item.is_dir && item.is_empty_dir && cdir_ttl > 0) {
+      complete_dirs_[child_path] = now + cdir_ttl;
     }
   }
-  if (file_ttl_us_ > 0) {
+  if (cdir_ttl > 0) {
     if (complete_dirs_.size() >= max_entries_ &&
         complete_dirs_.find(dir_path) == complete_dirs_.end()) {
       for (auto it = complete_dirs_.begin(); it != complete_dirs_.end();) {
@@ -845,7 +853,7 @@ bool IdPathCache::sync_dir_children(const std::string &dir_path,
         }
       }
     }
-    complete_dirs_[dir_path] = now + file_ttl_us_;
+    complete_dirs_[dir_path] = now + cdir_ttl;
   }
   bump_dir_gen_locked(dir_path);
   mutation_version_.fetch_add(1, std::memory_order_relaxed);
@@ -853,7 +861,8 @@ bool IdPathCache::sync_dir_children(const std::string &dir_path,
 }
 
 void IdPathCache::mark_dir_complete(const std::string &dir_path) {
-  if (file_ttl_us_ == 0) return;
+  const uint64_t cdir_ttl = complete_dir_ttl_us();
+  if (cdir_ttl == 0) return;
   uint64_t now = now_us();
   std::unique_lock<std::shared_mutex> l(mu_);
   if (complete_dirs_.size() >= max_entries_ &&
@@ -877,7 +886,7 @@ void IdPathCache::mark_dir_complete(const std::string &dir_path) {
       }
     }
   }
-  complete_dirs_[dir_path] = now + file_ttl_us_;
+  complete_dirs_[dir_path] = now + cdir_ttl;
   bump_dir_gen_locked(dir_path);
   mutation_version_.fetch_add(1, std::memory_order_relaxed);
 }
@@ -949,7 +958,7 @@ void IdPathCache::set_readdir_reserve_percent(uint32_t pct) {
 
 bool IdPathCache::list_complete_dir(const std::string &dir_path,
                                     std::vector<DriveItem> *out) {
-  if (file_ttl_us_ == 0) return false;
+  if (complete_dir_ttl_us() == 0) return false;
   uint64_t now = now_us();
   std::shared_lock<std::shared_mutex> l(mu_);
   auto cit = complete_dirs_.find(dir_path);
@@ -988,7 +997,7 @@ bool IdPathCache::list_complete_dir_stale(const std::string &dir_path,
                                           bool *is_stale_out,
                                           uint64_t stale_grace_us) {
   if (is_stale_out) *is_stale_out = false;
-  if (file_ttl_us_ == 0) return false;
+  if (complete_dir_ttl_us() == 0) return false;
   uint64_t now = now_us();
   std::shared_lock<std::shared_mutex> l(mu_);
   auto cit = complete_dirs_.find(dir_path);
@@ -1413,16 +1422,26 @@ int IdPathCache::save_snapshot(const std::string &file_path, Provider provider,
   uint64_t now = now_us();
   {
     std::shared_lock<std::shared_mutex> l(mu_);
+    // When delta polling is active (non-empty change_token) and expired entries
+    // are retained for revalidation, preserve retained positive entries and
+    // complete_dirs_ across idle snapshot flushes so meta snapshots are not
+    // wiped to 0 entries between accesses; load_snapshot() resumes from the
+    // saved delta token on restart.
+    const bool keep_retained_for_delta =
+        retain_expired_ && !change_token.empty();
     snap_entries.reserve(map_.size());
     for (const auto &[path, e] : map_) {
-      if (e.is_negative || e.expire_at_us <= now) continue;
+      if (e.is_negative) continue;
+      if (!keep_retained_for_delta && e.expire_at_us <= now) continue;
       // Skip synthetic unsynced async entries; UploadJournal persists them.
       if (e.item.version.compare(0, 6, "local:") == 0) continue;
       snap_entries.emplace_back(path, e.item);
     }
     snap_complete.reserve(complete_dirs_.size());
     for (const auto &[dir_path, deadline] : complete_dirs_) {
-      if (deadline > now) snap_complete.push_back(dir_path);
+      if (keep_retained_for_delta || deadline > now) {
+        snap_complete.push_back(dir_path);
+      }
     }
   }
 
@@ -1714,9 +1733,13 @@ int IdPathCache::load_snapshot(const std::string &file_path, Provider provider,
       estimated_bytes_ += estimate_entry_bytes(path, ent);
       map_.emplace(std::move(path), std::move(ent));
     }
-    if (eff_file_ttl > 0) {
+    const uint64_t eff_complete_ttl =
+        (eff_dir_ttl > 0 && eff_file_ttl > 0)
+            ? std::max(eff_dir_ttl, eff_file_ttl)
+            : 0;
+    if (eff_complete_ttl > 0) {
       for (auto &d : loaded_complete) {
-        complete_dirs_[std::move(d)] = now + eff_file_ttl;
+        complete_dirs_[std::move(d)] = now + eff_complete_ttl;
       }
     }
   }

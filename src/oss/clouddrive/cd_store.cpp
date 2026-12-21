@@ -731,15 +731,21 @@ int CloudDriveStore::revalidate_stale_entry(const std::string &norm_path,
 
   // Piggyback expired sibling entries in the same parent directory up to
   // max_batch so sequential stat loops (ls -l, git status, find) pay 1 RTT
-  // instead of N RTTs.
-  if (!batch_items.empty() && batch_items.size() < max_batch) {
+  // instead of N RTTs. When batch_meta_refresh_async_siblings is enabled,
+  // offload unrequested expired siblings to a background coroutine so a single
+  // foreground stat/open never blocks on a slow multi-item /$batch round-trip.
+  const bool async_siblings = shared_->config.batch_meta_refresh_async_siblings;
+  if (!batch_items.empty() &&
+      (async_siblings || batch_items.size() < max_batch)) {
     std::string_view parent_sv, name_sv;
     split_path(norm_path, &parent_sv, &name_sv);
     std::vector<std::pair<std::string, DriveItem>> stale_siblings;
     shared_->id_cache->list_stale_dir_children(
         std::string(parent_sv), &stale_siblings, max_batch);
+    std::vector<std::string> async_sibling_paths;
     for (auto &sp : stale_siblings) {
-      if (batch_items.size() >= max_batch) break;
+      if (!async_siblings && batch_items.size() >= max_batch) break;
+      if (async_siblings && async_sibling_paths.size() >= max_batch) break;
       if (path_to_idx.count(sp.first) != 0) continue;
       if (api_->provider() == Provider::kBaidu) {
         if (sp.second.fs_id == 0) continue;
@@ -751,15 +757,69 @@ int CloudDriveStore::revalidate_stale_entry(const std::string &norm_path,
         // (which also captures its HTTP ETag for subsequent 304 checks).
         if (sp.second.id.empty()) continue;
       }
-      size_t idx = batch_items.size();
-      path_to_idx[sp.first] = idx;
-      batch_paths.push_back(std::move(sp.first));
-      batch_items.push_back(std::move(sp.second));
-      waiters_by_idx.emplace_back();
+      if (async_siblings) {
+        async_sibling_paths.push_back(std::move(sp.first));
+      } else {
+        size_t idx = batch_items.size();
+        path_to_idx[sp.first] = idx;
+        batch_paths.push_back(std::move(sp.first));
+        batch_items.push_back(std::move(sp.second));
+        waiters_by_idx.emplace_back();
+      }
+    }
+    if (async_siblings && !async_sibling_paths.empty() &&
+        photon::CURRENT != nullptr &&
+        !shutting_down_.load(std::memory_order_acquire) &&
+        !shared_->shutting_down.load(std::memory_order_acquire) &&
+        active_readaheads_.load(std::memory_order_acquire) < 8) {
+      std::string parent_dir(parent_sv);
+      bool spawn_bg = false;
+      {
+        std::lock_guard<std::mutex> lk(shared_->batch_reval_mu);
+        spawn_bg = shared_->async_sibling_reval_dirs.insert(parent_dir).second;
+      }
+      if (spawn_bg) {
+        active_readaheads_.fetch_add(1, std::memory_order_acq_rel);
+        photon::thread_create11(
+            [this, parent_dir = std::move(parent_dir),
+             paths = std::move(async_sibling_paths)]() {
+              DEFER({
+                {
+                  std::lock_guard<std::mutex> lk(shared_->batch_reval_mu);
+                  shared_->async_sibling_reval_dirs.erase(parent_dir);
+                }
+                active_readaheads_.fetch_sub(1, std::memory_order_release);
+              });
+              if (shutting_down_.load(std::memory_order_acquire) ||
+                  shared_->shutting_down.load(std::memory_order_acquire)) {
+                return;
+              }
+              OssFileSystem::ScopedBackgroundIo bg_scope;
+              ScopedCancelToken cancel_scope(shared_->shutdown_cancel);
+              revalidate_paths_batch(paths);
+            });
+      }
     }
   }
 
-  if (!batch_items.empty()) {
+  if (async_siblings && batch_items.size() == 1) {
+    RevalidateResult single;
+    single.err = api_->revalidate_item(batch_items[0], &single.item);
+    DriveItem applied;
+    bool rw = false;
+    bool ok = apply_revalidated_item(batch_paths[0], batch_items[0], single,
+                                     &applied, &rw);
+    for (auto &w : waiters_by_idx[0]) {
+      w->needs_rewalk = rw;
+      if (ok) {
+        w->result.err = 0;
+        w->result.not_modified = single.not_modified;
+        w->result.item = applied;
+      } else {
+        w->result.err = single.err;
+      }
+    }
+  } else if (!batch_items.empty()) {
     std::vector<RevalidateResult> results;
     int br = api_->revalidate_batch(batch_items, &results);
     if (br < 0 || results.size() != batch_items.size()) {

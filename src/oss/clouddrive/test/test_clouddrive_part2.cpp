@@ -3626,6 +3626,7 @@ TEST(CloudDriveConfigTest, AdaptivePrefetchAndBatchMetaRefreshConfig) {
     EXPECT_TRUE(cfg.batch_meta_refresh);
     EXPECT_EQ(cfg.batch_meta_refresh_max_size, 20u);
     EXPECT_EQ(cfg.batch_meta_refresh_coalesce_ms, 0u);
+    EXPECT_FALSE(cfg.batch_meta_refresh_async_siblings);
   }
   // 2. Clamping and explicit disable + custom roundtrip.
   {
@@ -3636,7 +3637,8 @@ TEST(CloudDriveConfigTest, AdaptivePrefetchAndBatchMetaRefreshConfig) {
             R"("adaptive_prefetch":false,"adaptive_prefetch_initial_size":524288,)"
             R"("adaptive_prefetch_max_size":268435456,)"
             R"("batch_meta_refresh":false,"batch_meta_refresh_max_size":80,)"
-            R"("batch_meta_refresh_coalesce_ms":15})",
+            R"("batch_meta_refresh_coalesce_ms":15,)"
+            R"("batch_meta_refresh_async_siblings":true})",
             &cfg, &err),
         0)
         << err;
@@ -3647,6 +3649,7 @@ TEST(CloudDriveConfigTest, AdaptivePrefetchAndBatchMetaRefreshConfig) {
     // OneDrive caps batch size at 20.
     EXPECT_EQ(cfg.batch_meta_refresh_max_size, 20u);
     EXPECT_EQ(cfg.batch_meta_refresh_coalesce_ms, 15u);
+    EXPECT_TRUE(cfg.batch_meta_refresh_async_siblings);
 
     CloudDriveConfig rt;
     ASSERT_EQ(parse_cloud_drive_config(cfg.to_json(), &rt, &err), 0) << err;
@@ -3656,6 +3659,7 @@ TEST(CloudDriveConfigTest, AdaptivePrefetchAndBatchMetaRefreshConfig) {
     EXPECT_FALSE(rt.batch_meta_refresh);
     EXPECT_EQ(rt.batch_meta_refresh_max_size, 20u);
     EXPECT_EQ(rt.batch_meta_refresh_coalesce_ms, 15u);
+    EXPECT_TRUE(rt.batch_meta_refresh_async_siblings);
   }
   // 3. Google Drive / Baidu allow batch_meta_refresh_max_size up to 100.
   {

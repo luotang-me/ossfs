@@ -176,7 +176,7 @@ void CompactEtag::assign(std::string_view raw) {
   }
 
   if (next_kind == Kind::kOther) {
-    LOG_WARN("Nonstandard OSS ETag, length `, etag `", raw.size(), raw);
+    LOG_DEBUG("Nonstandard OSS ETag, length `, etag `", raw.size(), raw);
     void *mem = ::operator new(sizeof(HeapValue) + raw.size());
     auto *blob = new (mem) HeapValue{raw.size()};
     memcpy(blob->data, raw.data(), raw.size());
