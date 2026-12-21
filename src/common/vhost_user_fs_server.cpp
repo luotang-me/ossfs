@@ -29,6 +29,7 @@
 #include <cstring>
 
 #include "common/logger.h"
+#include "common/numa_affinity.h"
 
 namespace OssFileSystem {
 namespace virtiofs {
@@ -258,6 +259,8 @@ void VhostUserFsServer::ctrl_event_loop() {
 }
 
 void VhostUserFsServer::vq_event_loop(uint32_t qidx) {
+  (void)NumaAffinityScheduler::instance().pin_current_thread(qidx,
+                                                             "vhost-user-vq");
   int epfd = ::epoll_create1(EPOLL_CLOEXEC);
   if (epfd < 0) return;
 

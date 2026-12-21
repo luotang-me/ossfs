@@ -24,6 +24,7 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -161,6 +162,145 @@ struct FuseUpgradeState {
   std::vector<FuseUpgradeOpenDirHandle> open_dir_handles;
   std::vector<FuseUpgradePassthroughBacking> passthrough_backings;
   std::vector<OssFs::UpgradeInodeSnapshot> inodes;
+};
+
+// P16-C2 (Bidirectional Hot-Downgrade):
+// Downgrades a FuseUpgradeState snapshot to `target_format_ver` (e.g. v2 -> v1)
+// by clearing newer-only capability extensions while verifying that no
+// incompatible required_caps would cause silent semantic loss on the older
+// target binary.
+inline bool export_downgrade_snapshot(const FuseUpgradeState &src,
+                                      uint32_t target_format_ver,
+                                      uint32_t target_supported_caps,
+                                      FuseUpgradeState *out,
+                                      std::string *err_out = nullptr) {
+  if (!out) return false;
+  if (target_format_ver == 0 || target_format_ver > src.version) {
+    if (err_out) {
+      *err_out = "invalid downgrade target_format_ver=" +
+                 std::to_string(target_format_ver);
+    }
+    return false;
+  }
+  const uint32_t missing_req =
+      src.capabilities.required_caps & ~target_supported_caps;
+  if (missing_req != 0) {
+    if (err_out) {
+      *err_out = "cannot downgrade: target missing required capability bits " +
+                 std::to_string(missing_req);
+    }
+    return false;
+  }
+  *out = src;
+  out->version = target_format_ver;
+  out->capabilities.state_format_ver = target_format_ver;
+  out->capabilities.supported_caps &= target_supported_caps;
+  if (target_format_ver == 1) {
+    // Strip v2-only fields cleanly for v1 receiver compatibility.
+    out->io_uring_bufpool = false;
+    out->passthrough_backings.clear();
+  }
+  return true;
+}
+
+// P16-C2 (Degraded Crash-Recovery Preflight Deferral):
+// During crash recovery (FDSTORE=1 or VDUSE reconnect), transient backend
+// network/reachability errors MUST be deferred rather than aborting startup so
+// the mount stays attached and recovers lazily once the network returns.
+inline bool should_defer_init_failure(bool is_crash_recovery, int err_code) {
+  if (!is_crash_recovery) return false;
+  int e = err_code < 0 ? -err_code : err_code;
+  switch (e) {
+    case ETIMEDOUT:
+    case ECONNREFUSED:
+    case ECONNRESET:
+    case EHOSTUNREACH:
+    case ENETUNREACH:
+    case ENETDOWN:
+    case EAGAIN:
+    case EBUSY:
+    case EIO:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// P16-C2 (LocalRuntimeDirectory Guard):
+// Validates and initializes a local runtime directory (for sockets, mmap node
+// tables, WAL journals), rejecting:
+//   - Symlinked paths (prevents symlink attacks / unexpected redirection)
+//   - Paths residing inside the target FUSE mountpoint (prevents recursive
+//     FUSE self-deadlock on mount/recovery)
+//   - FUSE filesystems (FUSE_SUPER_MAGIC = 0x65735546)
+class LocalRuntimeDirectory {
+ public:
+  static constexpr unsigned long kFuseSuperMagic = 0x65735546UL;
+
+  static bool validate_and_prepare(const std::string &dir_path,
+                                   const std::string &mountpoint,
+                                   std::string *err_out = nullptr) {
+    if (dir_path.empty() || dir_path[0] != '/') {
+      if (err_out) *err_out = "runtime directory must be an absolute path";
+      return false;
+    }
+    // Reject paths nested inside the mountpoint itself.
+    if (!mountpoint.empty()) {
+      std::string mp = mountpoint;
+      while (mp.size() > 1 && mp.back() == '/') mp.pop_back();
+      std::string dp = dir_path;
+      while (dp.size() > 1 && dp.back() == '/') dp.pop_back();
+      if (dp == mp || (dp.size() > mp.size() &&
+                       dp.compare(0, mp.size(), mp) == 0 &&
+                       dp[mp.size()] == '/')) {
+        if (err_out) {
+          *err_out = "runtime directory " + dir_path +
+                     " must not reside inside FUSE mountpoint " + mountpoint;
+        }
+        return false;
+      }
+    }
+    struct stat st {};
+    if (::lstat(dir_path.c_str(), &st) == 0) {
+      if (S_ISLNK(st.st_mode)) {
+        if (err_out) {
+          *err_out = "runtime directory must not be a symlink: " + dir_path;
+        }
+        return false;
+      }
+      if (!S_ISDIR(st.st_mode)) {
+        if (err_out) {
+          *err_out = "runtime path exists and is not a directory: " + dir_path;
+        }
+        return false;
+      }
+    } else if (errno == ENOENT) {
+      if (::mkdir(dir_path.c_str(), 0700) != 0 && errno != EEXIST) {
+        if (err_out) {
+          *err_out = "mkdir(" + dir_path + ") failed: " +
+                     std::string(strerror(errno));
+        }
+        return false;
+      }
+    } else {
+      if (err_out) {
+        *err_out = "lstat(" + dir_path + ") failed: " +
+                   std::string(strerror(errno));
+      }
+      return false;
+    }
+    struct statfs sfs {};
+    if (::statfs(dir_path.c_str(), &sfs) == 0) {
+      if (static_cast<unsigned long>(sfs.f_type) == kFuseSuperMagic) {
+        if (err_out) {
+          *err_out = "runtime directory must not reside on a FUSE filesystem: " +
+                     dir_path;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
 };
 
 inline std::string default_upgrade_socket_path(pid_t pid) {

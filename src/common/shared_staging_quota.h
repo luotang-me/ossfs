@@ -18,7 +18,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -27,47 +30,66 @@
 
 namespace OssFileSystem {
 
-// P8-1 (TosFuse Mode 2 Shared Staging Quota):
+// P8-1 / P16-C2 (TosFuse Mode 2 Event-Driven Shared Staging Quota):
 // Coordinates a single local NVMe/tmpfs staging disk budget across multiple
-// co-located FUSE mounts inside one daemon (or shared cache pool):
-//   - Dynamic mount registration: `join(mount_id)` / `leave(mount_id)`
+// co-located FUSE mounts (both SparseReadCache AND OssRandomWriter):
+//   - Dynamic mount registration (`join` / `leave`) with orphan byte retention
+//     when open FDs outlive a mount teardown (`orphan_bytes_`).
+//   - 90% high / 80% low watermark hysteresis preventing boundary thrashing.
 //   - 3-tier fair-sharing scheduler preventing heavy mounts from starving
-//     light mounts when contention rises:
-//       Tier 0 (usage <= 1.0x fair_share): granted every round (interval = 1)
-//       Tier 1 (usage <= 1.5x fair_share): granted every 2nd round (interval = 2)
-//       Tier 2 (usage >  1.5x fair_share): granted every 3rd round (interval = 3)
-//   - 2-phase eviction: requests `EvictPhase::kClean` (already-synced read/write
-//     cache blocks) before touching `EvictPhase::kDirty` (staged uploads),
-//     bounded by `kMaxQuotaRetries = 3` to prevent infinite reclaim loops.
-
+//     light mounts under contention.
+//   - 2-phase eviction: `EvictPhase::kClean` before `EvictPhase::kDirty`.
+//   - Event-driven non-polling waiter queue (`acquire_wait`) woken immediately
+//     on `release()` or `release_orphan_bytes()` via condition_variable.
 class SharedStagingQuota {
  public:
   static constexpr uint32_t kMaxQuotaRetries = 3;
+  static constexpr uint32_t kDefaultHighWatermarkPct = 90;
+  static constexpr uint32_t kDefaultLowWatermarkPct = 80;
 
   enum class EvictPhase : uint8_t {
     kClean = 0,
     kDirty = 1,
   };
 
-  // Callback returns bytes actually freed by the mount for the requested phase.
   using EvictCallback = std::function<uint64_t(EvictPhase, uint64_t target_bytes)>;
 
   struct Snapshot {
     uint64_t total_limit_bytes = 0;
     uint64_t total_used_bytes = 0;
+    uint64_t orphan_bytes = 0;
     size_t active_mounts = 0;
+    size_t waiting_callers = 0;
+    bool pressure_active = false;
     uint64_t clean_evicted_bytes = 0;
     uint64_t dirty_evicted_bytes = 0;
     uint64_t fair_tier_defers = 0;
     uint64_t exhausted_failures = 0;
+    uint64_t waiter_wakeups = 0;
   };
 
   explicit SharedStagingQuota(uint64_t total_limit_bytes = 10ULL * 1024 * 1024 * 1024)
       : total_limit_bytes_(total_limit_bytes) {}
 
   void set_total_limit(uint64_t total_limit_bytes) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      total_limit_bytes_ = total_limit_bytes;
+      update_hysteresis_locked();
+    }
+    wait_cv_.notify_all();
+  }
+
+  void set_watermarks(uint32_t high_pct, uint32_t low_pct) {
     std::lock_guard<std::mutex> lk(mu_);
-    total_limit_bytes_ = total_limit_bytes;
+    high_watermark_pct_ = std::clamp<uint32_t>(high_pct, 10, 100);
+    low_watermark_pct_ = std::clamp<uint32_t>(low_pct, 5, high_watermark_pct_);
+    update_hysteresis_locked();
+  }
+
+  bool is_under_pressure() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pressure_active_;
   }
 
   bool join(const std::string &mount_id, EvictCallback cb = nullptr) {
@@ -81,19 +103,38 @@ class SharedStagingQuota {
     return true;
   }
 
-  void leave(const std::string &mount_id) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = mounts_.find(mount_id);
-    if (it == mounts_.end()) return;
-    if (total_used_bytes_ >= it->second.used_bytes) {
-      total_used_bytes_ -= it->second.used_bytes;
-    } else {
-      total_used_bytes_ = 0;
+  // Unregisters a mount. If `retain_as_orphan_bytes > 0` (e.g. open unlinked
+  // staging FDs still holding disk blocks after unmount), those bytes stay
+  // accounted in `orphan_bytes_` until `release_orphan_bytes()` is invoked.
+  void leave(const std::string &mount_id, uint64_t retain_as_orphan_bytes = 0) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = mounts_.find(mount_id);
+      if (it == mounts_.end()) return;
+      uint64_t retained = std::min(retain_as_orphan_bytes, it->second.used_bytes);
+      uint64_t freed = it->second.used_bytes - retained;
+      orphan_bytes_ += retained;
+      total_used_bytes_ =
+          (total_used_bytes_ >= freed) ? (total_used_bytes_ - freed) : 0;
+      mounts_.erase(it);
+      update_hysteresis_locked();
     }
-    mounts_.erase(it);
+    wait_cv_.notify_all();
   }
 
-  // Returns the 3-tier fairness tier (0, 1, or 2) for `mount_id`.
+  void release_orphan_bytes(uint64_t bytes) {
+    if (bytes == 0) return;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      uint64_t dec = std::min(bytes, orphan_bytes_);
+      orphan_bytes_ -= dec;
+      total_used_bytes_ =
+          (total_used_bytes_ >= dec) ? (total_used_bytes_ - dec) : 0;
+      update_hysteresis_locked();
+    }
+    wait_cv_.notify_all();
+  }
+
   uint32_t fair_tier(const std::string &mount_id) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = mounts_.find(mount_id);
@@ -103,9 +144,6 @@ class SharedStagingQuota {
     return compute_tier_locked(it->second.used_bytes);
   }
 
-  // Attempts to acquire `bytes` for `mount_id`, respecting 3-tier fair-share
-  // pacing (when `enforce_fairness` is true and global usage >= 75%) and
-  // triggering up to `kMaxQuotaRetries` 2-phase (CLEAN -> DIRTY) evictions.
   bool try_acquire(const std::string &mount_id, uint64_t bytes,
                    bool enforce_fairness = true) {
     if (bytes == 0) return true;
@@ -117,13 +155,11 @@ class SharedStagingQuota {
         auto it = mounts_.find(mount_id);
         if (it == mounts_.end()) return false;
 
-        // 3-tier fair pacing activates under global pressure (>= 75% full)
-        // when >= 2 mounts share the pool.
         if (enforce_fairness && attempt == 0 && mounts_.size() >= 2 &&
             total_limit_bytes_ > 0 &&
-            total_used_bytes_ * 4 >= total_limit_bytes_ * 3) {
+            (pressure_active_ || total_used_bytes_ * 4 >= total_limit_bytes_ * 3)) {
           uint32_t tier = compute_tier_locked(it->second.used_bytes);
-          uint32_t interval = tier + 1;  // Tier 0 -> 1, Tier 1 -> 2, Tier 2 -> 3
+          uint32_t interval = tier + 1;
           uint64_t r = ++it->second.round_counter;
           if ((r % interval) != 0) {
             fair_tier_defers_++;
@@ -134,6 +170,7 @@ class SharedStagingQuota {
         if (total_used_bytes_ + bytes <= total_limit_bytes_) {
           it->second.used_bytes += bytes;
           total_used_bytes_ += bytes;
+          update_hysteresis_locked();
           return true;
         }
         if (attempt == kMaxQuotaRetries) {
@@ -141,8 +178,13 @@ class SharedStagingQuota {
           return false;
         }
         deficit = (total_used_bytes_ + bytes) - total_limit_bytes_;
-        // Collect eviction callbacks sorted by highest usage first so heavy
-        // consumers give back space before light mounts.
+        // When hysteresis pressure is active, proactively reclaim down to low
+        // watermark (80%) so back-to-back allocations don't thrash.
+        uint64_t low_target =
+            (total_limit_bytes_ * low_watermark_pct_) / 100ULL;
+        if (pressure_active_ && total_used_bytes_ + bytes > low_target) {
+          deficit = std::max(deficit, (total_used_bytes_ + bytes) - low_target);
+        }
         std::vector<std::pair<uint64_t, std::string>> order;
         order.reserve(mounts_.size());
         for (const auto &[id, me] : mounts_) {
@@ -165,7 +207,6 @@ class SharedStagingQuota {
         return false;
       }
 
-      // Phase 1: CLEAN eviction across all mounts (never hold mu_ during I/O!).
       uint64_t freed_clean = 0;
       for (const auto &[vid, cb] : victims) {
         if (freed_clean >= deficit) break;
@@ -182,7 +223,6 @@ class SharedStagingQuota {
       }
       if (freed_clean >= deficit) continue;
 
-      // Phase 2: DIRTY eviction only when CLEAN reclaim was insufficient.
       uint64_t remaining = deficit - freed_clean;
       uint64_t freed_dirty = 0;
       for (const auto &[vid, cb] : victims) {
@@ -207,15 +247,63 @@ class SharedStagingQuota {
     return false;
   }
 
+  // Event-driven non-polling acquisition: attempts immediate `try_acquire`,
+  // then blocks on `wait_cv_` until `release()` frees capacity or `timeout_ms`
+  // elapses. Zero sleep-loop polling.
+  bool acquire_wait(const std::string &mount_id, uint64_t bytes,
+                    uint64_t timeout_ms, bool enforce_fairness = false) {
+    if (try_acquire(mount_id, bytes, enforce_fairness)) return true;
+    if (timeout_ms == 0) return false;
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    std::unique_lock<std::mutex> lk(mu_);
+    waiting_callers_++;
+    bool acquired = false;
+    while (!acquired) {
+      auto it = mounts_.find(mount_id);
+      if (it == mounts_.end()) break;
+      if (total_used_bytes_ + bytes <= total_limit_bytes_) {
+        it->second.used_bytes += bytes;
+        total_used_bytes_ += bytes;
+        update_hysteresis_locked();
+        waiter_wakeups_++;
+        acquired = true;
+        break;
+      }
+      if (wait_cv_.wait_until(lk, deadline) == std::cv_status::timeout) {
+        // One final check at deadline.
+        auto it2 = mounts_.find(mount_id);
+        if (it2 != mounts_.end() &&
+            total_used_bytes_ + bytes <= total_limit_bytes_) {
+          it2->second.used_bytes += bytes;
+          total_used_bytes_ += bytes;
+          update_hysteresis_locked();
+          waiter_wakeups_++;
+          acquired = true;
+        }
+        break;
+      }
+    }
+    waiting_callers_--;
+    return acquired;
+  }
+
   void release(const std::string &mount_id, uint64_t bytes) {
     if (bytes == 0) return;
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = mounts_.find(mount_id);
-    if (it == mounts_.end()) return;
-    uint64_t dec = std::min(bytes, it->second.used_bytes);
-    it->second.used_bytes -= dec;
-    total_used_bytes_ =
-        (total_used_bytes_ >= dec) ? (total_used_bytes_ - dec) : 0;
+    bool notify = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = mounts_.find(mount_id);
+      if (it == mounts_.end()) return;
+      uint64_t dec = std::min(bytes, it->second.used_bytes);
+      it->second.used_bytes -= dec;
+      total_used_bytes_ =
+          (total_used_bytes_ >= dec) ? (total_used_bytes_ - dec) : 0;
+      update_hysteresis_locked();
+      notify = (waiting_callers_ > 0);
+    }
+    if (notify) wait_cv_.notify_all();
   }
 
   uint64_t mount_used_bytes(const std::string &mount_id) const {
@@ -229,11 +317,15 @@ class SharedStagingQuota {
     Snapshot s;
     s.total_limit_bytes = total_limit_bytes_;
     s.total_used_bytes = total_used_bytes_;
+    s.orphan_bytes = orphan_bytes_;
     s.active_mounts = mounts_.size();
+    s.waiting_callers = waiting_callers_;
+    s.pressure_active = pressure_active_;
     s.clean_evicted_bytes = clean_evicted_bytes_;
     s.dirty_evicted_bytes = dirty_evicted_bytes_;
     s.fair_tier_defers = fair_tier_defers_;
     s.exhausted_failures = exhausted_failures_;
+    s.waiter_wakeups = waiter_wakeups_;
     return s;
   }
 
@@ -245,22 +337,45 @@ class SharedStagingQuota {
     EvictCallback evict_cb;
   };
 
+  void update_hysteresis_locked() {
+    if (total_limit_bytes_ == 0) {
+      pressure_active_ = false;
+      return;
+    }
+    const uint64_t high_bytes =
+        (total_limit_bytes_ * high_watermark_pct_) / 100ULL;
+    const uint64_t low_bytes =
+        (total_limit_bytes_ * low_watermark_pct_) / 100ULL;
+    if (!pressure_active_ && total_used_bytes_ >= high_bytes) {
+      pressure_active_ = true;
+    } else if (pressure_active_ && total_used_bytes_ <= low_bytes) {
+      pressure_active_ = false;
+    }
+  }
+
   uint32_t compute_tier_locked(uint64_t used) const {
     if (mounts_.empty() || total_limit_bytes_ == 0) return 0;
     uint64_t fair = total_limit_bytes_ / mounts_.size();
     if (fair == 0) return 0;
-    if (used <= fair) return 0;                 // <= 1.0x fair share
-    if (used * 2 <= fair * 3) return 1;         // <= 1.5x fair share
-    return 2;                                   // >  1.5x fair share
+    if (used <= fair) return 0;
+    if (used * 2 <= fair * 3) return 1;
+    return 2;
   }
 
   mutable std::mutex mu_;
+  std::condition_variable wait_cv_;
   uint64_t total_limit_bytes_ = 0;
   uint64_t total_used_bytes_ = 0;
+  uint64_t orphan_bytes_ = 0;
+  uint32_t high_watermark_pct_ = kDefaultHighWatermarkPct;
+  uint32_t low_watermark_pct_ = kDefaultLowWatermarkPct;
+  bool pressure_active_ = false;
+  size_t waiting_callers_ = 0;
   uint64_t clean_evicted_bytes_ = 0;
   uint64_t dirty_evicted_bytes_ = 0;
   uint64_t fair_tier_defers_ = 0;
   uint64_t exhausted_failures_ = 0;
+  uint64_t waiter_wakeups_ = 0;
   std::unordered_map<std::string, MountEntry> mounts_;
 };
 

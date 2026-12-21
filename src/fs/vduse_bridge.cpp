@@ -39,6 +39,7 @@
 
 #include "common/fuse.h"
 #include "common/logger.h"
+#include "common/posix_lock_manager.h"
 
 namespace OssFileSystem {
 
@@ -130,6 +131,50 @@ constexpr uint32_t kFuseOpStatx = 52;
 constexpr uint32_t kStatxDontSync = 0x4000u;
 constexpr uint32_t kStatxBasicStats = 0x000007ffu;
 constexpr uint32_t kStatxBtime = 0x00000800u;
+constexpr uint32_t kFuseWriteKillPriv = (1u << 2);
+
+void maybe_kill_priv_on_write(IFileSystemFuseLL *fs,
+                              const virtiofs::FuseInHeader &in_hdr,
+                              uint32_t write_flags) {
+  if (!fs || (write_flags & kFuseWriteKillPriv) == 0) return;
+  struct stat st {};
+  if (fs->getattr(in_hdr.nodeid, &st) != 0) return;
+  if (!S_ISREG(st.st_mode)) return;
+  mode_t kill_bits = S_ISUID;
+  if ((st.st_mode & S_ISGID) && (st.st_mode & S_IXGRP)) {
+    kill_bits |= S_ISGID;
+  }
+  if ((st.st_mode & kill_bits) != 0) {
+    st.st_mode &= ~kill_bits;
+    (void)fs->setattr(in_hdr.nodeid, &st, FUSE_SET_ATTR_MODE, nullptr,
+                      in_hdr.uid, in_hdr.gid);
+  }
+}
+
+void fuse_lock_to_flock(const struct fuse_file_lock &flk, struct flock *out) {
+  std::memset(out, 0, sizeof(*out));
+  out->l_type = static_cast<short>(flk.type);
+  out->l_whence = SEEK_SET;
+  out->l_start = static_cast<off_t>(flk.start);
+  if (flk.end >= 0x7fffffffffffffffULL || flk.end < flk.start) {
+    out->l_len = 0;
+  } else {
+    out->l_len = static_cast<off_t>(flk.end - flk.start + 1ULL);
+  }
+  out->l_pid = static_cast<pid_t>(flk.pid);
+}
+
+void flock_to_fuse_lock(const struct flock &fl, struct fuse_file_lock *out) {
+  std::memset(out, 0, sizeof(*out));
+  out->type = static_cast<uint32_t>(fl.l_type);
+  out->start = static_cast<uint64_t>(fl.l_start >= 0 ? fl.l_start : 0);
+  if (fl.l_len == 0) {
+    out->end = 0x7fffffffffffffffULL;
+  } else {
+    out->end = out->start + static_cast<uint64_t>(fl.l_len) - 1ULL;
+  }
+  out->pid = static_cast<uint32_t>(fl.l_pid);
+}
 
 struct VirtioFuseSxTime {
   int64_t tv_sec = 0;
@@ -770,6 +815,7 @@ int OssFsVirtioBridge::execute_iov_on_photon(
       }
     }
     if (n < 0) return static_cast<int>(n);
+    if (n > 0) maybe_kill_priv_on_write(fs_, in_hdr, wi.write_flags);
     struct fuse_write_out wo {};
     wo.size = static_cast<uint32_t>(n);
     write_bytes_to_iovs(out_payload_iov, out_payload_cnt, &wo, sizeof(wo),
@@ -1066,6 +1112,7 @@ int OssFsVirtioBridge::execute_on_photon(
       ssize_t n = fs_->write(in_hdr.nodeid, live_fh, data, to_write,
                              static_cast<off_t>(wi.offset));
       if (n < 0) return static_cast<int>(n);
+      if (n > 0) maybe_kill_priv_on_write(fs_, in_hdr, wi.write_flags);
       if (out_cap < sizeof(struct fuse_write_out)) return -ERANGE;
       struct fuse_write_out wo {};
       wo.size = static_cast<uint32_t>(n);
@@ -1077,12 +1124,41 @@ int OssFsVirtioBridge::execute_on_photon(
       if (in_len < sizeof(struct fuse_flush_in)) return -EINVAL;
       struct fuse_flush_in fi {};
       std::memcpy(&fi, in_payload, sizeof(fi));
+      if (fi.lock_owner != 0) {
+        PosixLockManager::global().release_owner(in_hdr.nodeid, fi.lock_owner);
+      }
       void *live_fh = nullptr;
       bool is_dead = false;
       if (!resolve_file_fh(fi.fh, &live_fh, &is_dead) || is_dead) {
         return 0;
       }
       return fs_->flush(in_hdr.nodeid, live_fh);
+    }
+    case FUSE_GETLK: {
+      if (in_len < sizeof(struct fuse_lk_in)) return -EINVAL;
+      if (out_cap < sizeof(struct fuse_lk_out)) return -ERANGE;
+      struct fuse_lk_in li {};
+      std::memcpy(&li, in_payload, sizeof(li));
+      struct flock fl {};
+      fuse_lock_to_flock(li.lk, &fl);
+      int r = PosixLockManager::global().getlk(in_hdr.nodeid, li.owner, &fl);
+      if (r < 0) return r;
+      struct fuse_lk_out lo {};
+      flock_to_fuse_lock(fl, &lo.lk);
+      std::memcpy(out_payload, &lo, sizeof(lo));
+      *out_len = sizeof(lo);
+      return 0;
+    }
+    case FUSE_SETLK:
+    case FUSE_SETLKW: {
+      if (in_len < sizeof(struct fuse_lk_in)) return -EINVAL;
+      struct fuse_lk_in li {};
+      std::memcpy(&li, in_payload, sizeof(li));
+      struct flock fl {};
+      fuse_lock_to_flock(li.lk, &fl);
+      const bool sleep = (in_hdr.opcode == FUSE_SETLKW);
+      return PosixLockManager::global().setlk(in_hdr.nodeid, li.owner, fl,
+                                              sleep, sleep ? 30000ULL : 0ULL);
     }
     case FUSE_FSYNC: {
       if (in_len < sizeof(struct fuse_fsync_in)) return -EINVAL;

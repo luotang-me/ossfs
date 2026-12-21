@@ -48,11 +48,13 @@
 #include "common/fstab.h"
 #include "common/fuse_bpf_filter.h"
 #include "common/fuse_sys_probe.h"
+#include "common/jemalloc_helper.h"
 #include "common/logger.h"
 #include "common/macros.h"
 #include "common/mount_manager.h"
 #include "common/mountpoint_qos.h"
 #include "common/numa_affinity.h"
+#include "common/prctl_guard.h"
 #include "common/rdma_rc_transport.h"
 #include "common/ssl_probe.h"
 #include "common/utils.h"
@@ -2614,6 +2616,14 @@ static void do_show_mount_help() {
 }
 
 int main(int argc, char *argv[]) {
+  // Kernel hardening for FUSE/VDUSE daemons:
+  // 1. PR_SET_IO_FLUSHER avoids direct-reclaim writeback deadlocks.
+  // 2. PR_SET_THP_DISABLE eliminates khugepaged latency spikes & RSS bloat.
+  // 3. jemalloc background_thread=true (when linked/preloaded) enables smooth
+  //    async page decay without blocking FUSE request workers.
+  (void)OssFileSystem::apply_process_runtime_guards();
+  (void)OssFileSystem::JemallocHelper::enable_background_thread();
+
   mallopt(M_MMAP_THRESHOLD, 128 * 1024);
   const long phys_pages = ::sysconf(_SC_PHYS_PAGES);
   const long page_sz = ::sysconf(_SC_PAGE_SIZE);

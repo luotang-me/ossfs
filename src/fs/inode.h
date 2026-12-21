@@ -40,6 +40,7 @@
 #include "common/compact_etag.h"
 #include "common/logger.h"
 #include "common/macros.h"
+#include "dir_name_cache.h"
 #include "random_write_context.h"
 
 namespace OssFileSystem {
@@ -148,6 +149,9 @@ struct Inode {
   // lookups directly with -ENODATA/0 without a background Photon executor hop.
   std::atomic<bool> xattrs_known_empty{false};
   std::atomic<bool> sys_xattrs_known_empty{false};
+  // P16-D: Lock-free fast-path indicator for FUSE_WRITE_KILL_PRIV SUID/SGID
+  // clearing (0 overhead on the 99.9999% non-setuid/setgid write path).
+  std::atomic<bool> has_suid_sgid{false};
 
   void clear_xattr_empty_hints() {
     xattrs_known_empty.store(false, std::memory_order_release);
@@ -267,6 +271,27 @@ struct Inode {
 
   void set_mode(mode_t mode) {
     if (posix_ext) posix_ext->mode = mode;
+    has_suid_sgid.store((mode & (S_ISUID | S_ISGID)) != 0,
+                        std::memory_order_release);
+  }
+  bool clear_suid_sgid_bits_locked() {
+    if (!posix_ext) {
+      has_suid_sgid.store(false, std::memory_order_release);
+      return false;
+    }
+    mode_t mode = posix_ext->mode;
+    mode_t kill_bits = S_ISUID;
+    if ((mode & S_ISGID) && (mode & S_IXGRP)) {
+      kill_bits |= S_ISGID;
+    }
+    mode_t next = mode & ~kill_bits;
+    bool changed = (next != mode);
+    if (changed) {
+      posix_ext->mode = next;
+    }
+    has_suid_sgid.store((next & (S_ISUID | S_ISGID)) != 0,
+                        std::memory_order_release);
+    return changed;
   }
   void set_uid(uid_t uid) {
     if (posix_ext) posix_ext->uid = uid;
@@ -437,6 +462,7 @@ class DirChildren {
 
 struct DirInode final : public Inode {
   DirChildren children;
+  DirectoryNameCache name_cache;
   std::chrono::steady_clock::time_point kernel_readdir_cache_time = {};
   // Fast-path EOF offset cache for stateless FUSE_NO_OPENDIR_SUPPORT reads.
   std::atomic<int64_t> stateless_eof_off{-1};

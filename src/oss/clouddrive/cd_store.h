@@ -43,6 +43,7 @@
 #include "common/op_hang_monitor.h"
 #include "common/mmap_flat_table.h"
 #include "common/persist_slot_table.h"
+#include "common/s3_zero_head.h"
 #include "common/sharded_histogram.h"
 #include "oss/obj_store.h"
 
@@ -288,6 +289,10 @@ struct CloudDriveShared {
   std::condition_variable inflight_reads_cv;
   std::unordered_map<std::string, std::vector<std::pair<uint64_t, uint64_t>>>
       inflight_reads;
+
+  // P16-B1: Zero-HEAD Create->Open receipt baseline & single-link evidence.
+  ImmediateCreateBaseline create_baseline;
+  SingleLinkEvidenceCache single_link_evidence;
 
   void record_pending_invalidation(const std::string &path);
   bool drain_pending_invalidations(std::vector<std::string> *paths);

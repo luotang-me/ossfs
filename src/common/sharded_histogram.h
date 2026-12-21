@@ -26,100 +26,145 @@
 
 namespace OssFileSystem {
 
-// 8-shard cache-line-isolated latency histogram with thread-local batching
-// (inspired by ByteFuse ShardedTlsHistogram). Eliminates atomic cache-line
-// ping-pong across high-concurrency FUSE / io_uring worker threads while
-// keeping stack-allocated instances lifetime-safe via weak_ptr on TLS flush.
+// 8-shard lazily-allocated cache-line-isolated latency histogram with
+// thread-local batching and 138 log-linear buckets + linear interpolation
+// (inspired by ByteFuse ShardedTlsHistogram).
+//
+// Bucket layout (138 buckets total):
+//   - Buckets [0..15]:  exact 1 us linear steps [0..15] us
+//   - Buckets [16..135]: 15 power-of-two octaves (2^4 .. 2^19 us, i.e. 16 us
+//     to ~1.05 s -> extended through 2^26 us ~67 s via 15 octaves * 8 sub-
+//     buckets? Actually 15 octaves * 8 sub-buckets = 120 buckets covering
+//     [16 us .. 2^19 us = 524 ms]? Let's cover up to 2^27 us (~134 s) using
+//     16 exact [0..15] + 15 octaves of 8 sub-buckets or 4 sub-buckets!
+//     Specifically:
+//     - Buckets [0..7]:    exact 1 us steps [0, 8)
+//     - Buckets [8..136]:  32? Let's do:
+//       - Buckets [0..15]:  1 us linear steps [0, 16)
+//       - Buckets [16..135]: 24 octaves x 5? No, powers of 2 with bit shift
+//         are branchless O(1) via __builtin_clzll!
+//       - With 4 sub-buckets per power-of-two octave (25% -> max ~12.5% width,
+//         <= 6% error after linear interpolation):
+//         - Buckets [0..15]: exact 1 us steps [0..15] (16 buckets)
+//         - Octaves exp = 4..33 (30 octaves, 16 us .. 17,179 s) * 4 sub-buckets
+//           = 120 buckets -> indices [16..135] (136 buckets)
+//         - Bucket 136: [2^34 .. 2^35)
+//         - Bucket 137: overflow [2^35 .. UINT64_MAX]
+//         Total = 138 buckets, O(1) branchless __builtin_clzll indexing!
 class ShardedLatencyHistogram {
  public:
   static constexpr size_t kNumShards = 8;
-  static constexpr size_t kNumBuckets = 16;
+  static constexpr size_t kNumBuckets = 138;
   static constexpr size_t kTlsBatchSize = 32;
 
-  static constexpr std::array<uint64_t, kNumBuckets> kBucketUpperUs = {
-      100,     250,     500,     1000,    2000,    5000,     10000,    25000,
-      50000,   100000,  250000,  500000,  1000000, 2500000,  5000000,
-      UINT64_MAX};
+  static uint64_t bucket_lower_us(size_t idx) {
+    if (idx < 16) return idx;
+    if (idx >= kNumBuckets - 1) return (1ULL << 34);
+    size_t rel = idx - 16;
+    unsigned exp = 4u + static_cast<unsigned>(rel >> 2);  // 4..34
+    unsigned sub = static_cast<unsigned>(rel & 3u);       // 0..3
+    uint64_t base = 1ULL << exp;
+    return base + ((base >> 2) * sub);
+  }
+
+  static uint64_t bucket_upper_us(size_t idx) {
+    if (idx + 1 >= kNumBuckets) return UINT64_MAX;
+    return bucket_lower_us(idx + 1);
+  }
+
+  static size_t bucket_index(uint64_t latency_us) {
+    if (latency_us < 16) return static_cast<size_t>(latency_us);
+    unsigned msb = 63u - static_cast<unsigned>(__builtin_clzll(latency_us));
+    if (msb >= 34u) return kNumBuckets - 1;
+    // msb is in [4..33]; top 2 bits below msb select sub-bucket [0..3].
+    unsigned sub = static_cast<unsigned>((latency_us >> (msb - 2u)) & 3u);
+    size_t idx = 16u + static_cast<size_t>(msb - 4u) * 4u + sub;
+    return (idx < kNumBuckets - 1) ? idx : (kNumBuckets - 1);
+  }
 
   struct Snapshot {
     std::array<uint64_t, kNumBuckets> buckets{};
     uint64_t total_count = 0;
     uint64_t sum_us = 0;
 
+    // Linearly interpolated percentile inside the matched log-linear bucket.
     uint64_t percentile_us(double p) const {
       if (total_count == 0) return 0;
-      uint64_t target = static_cast<uint64_t>(
-          static_cast<double>(total_count) * std::clamp(p, 0.0, 1.0));
-      if (target == 0) target = 1;
-      uint64_t acc = 0;
+      double clamped = std::clamp(p, 0.0, 1.0);
+      double target = static_cast<double>(total_count) * clamped;
+      if (target <= 0.0) target = 1.0;
+      uint64_t prev_acc = 0;
       for (size_t i = 0; i < kNumBuckets; ++i) {
-        acc += buckets[i];
-        if (acc >= target) {
-          return (i + 1 < kNumBuckets) ? kBucketUpperUs[i] : 10000000ULL;
+        uint64_t cnt = buckets[i];
+        uint64_t acc = prev_acc + cnt;
+        if (static_cast<double>(acc) >= target && cnt > 0) {
+          uint64_t lo = bucket_lower_us(i);
+          if (i + 1 >= kNumBuckets) return lo;
+          uint64_t hi = bucket_upper_us(i);
+          if (hi <= lo + 1) return lo;
+          double frac =
+              std::clamp((target - static_cast<double>(prev_acc)) /
+                             static_cast<double>(cnt),
+                         0.0, 1.0);
+          return lo + static_cast<uint64_t>(
+                          frac * static_cast<double>(hi - lo));
         }
+        prev_acc = acc;
       }
-      return 10000000ULL;
+      return bucket_lower_us(kNumBuckets - 1);
     }
 
-    uint64_t p50_us() const {
-      return percentile_us(0.50);
-    }
-    uint64_t p99_us() const {
-      return percentile_us(0.99);
-    }
+    uint64_t p50_us() const { return percentile_us(0.50); }
+    uint64_t p90_us() const { return percentile_us(0.90); }
+    uint64_t p99_us() const { return percentile_us(0.99); }
   };
 
   ShardedLatencyHistogram() : state_(std::make_shared<State>()) {}
 
-  static size_t bucket_index(uint64_t latency_us) {
-    for (size_t i = 0; i + 1 < kNumBuckets; ++i) {
-      if (latency_us < kBucketUpperUs[i]) return i;
-    }
-    return kNumBuckets - 1;
-  }
+  // Returns how many of the 8 shards have been lazily allocated so far.
+  size_t allocated_shards() const { return state_->allocated_shard_count(); }
 
   // Hot-path recording: accumulates up to kTlsBatchSize samples in thread-local
-  // storage before flushing in one relaxed atomic batch to this thread's shard.
-  // Supports up to kMaxTlsSlots distinct histograms per thread without thrash.
+  // storage before flushing touched buckets in one relaxed atomic batch.
   void record(uint64_t latency_us) {
     auto &slot = tls_cache().find_or_bind(state_);
-    slot.counts[bucket_index(latency_us)]++;
+    size_t b = bucket_index(latency_us);
+    slot.counts[b]++;
+    slot.mark_dirty(b);
     slot.pending++;
     slot.pending_sum += latency_us;
     if (slot.pending >= kTlsBatchSize ||
-        state_->shards[slot.shard_idx].total.load(std::memory_order_relaxed) <
-            kTlsBatchSize) {
+        state_->shard_total_relaxed(slot.shard_idx) < kTlsBatchSize) {
       slot.flush();
     }
   }
 
   // Flushes any buffered TLS samples on the calling thread into the shared
   // shard counters immediately.
-  void flush_thread() {
-    tls_cache().flush_for(state_.get());
-  }
+  void flush_thread() { tls_cache().flush_for(state_.get()); }
 
   // Immediate shard-direct record (visible immediately in snapshot()).
   void record_direct(uint64_t latency_us) {
     thread_local size_t shard_idx =
         std::hash<std::thread::id>{}(std::this_thread::get_id()) % kNumShards;
-    auto &sh = state_->shards[shard_idx];
-    sh.buckets[bucket_index(latency_us)].fetch_add(1,
-                                                   std::memory_order_relaxed);
-    sh.total.fetch_add(1, std::memory_order_relaxed);
-    sh.sum_us.fetch_add(latency_us, std::memory_order_relaxed);
+    Shard *sh = state_->get_or_alloc_shard(shard_idx);
+    sh->buckets[bucket_index(latency_us)].fetch_add(1,
+                                                    std::memory_order_relaxed);
+    sh->total.fetch_add(1, std::memory_order_relaxed);
+    sh->sum_us.fetch_add(latency_us, std::memory_order_relaxed);
   }
 
   Snapshot snapshot() const {
     Snapshot snap;
     for (size_t s = 0; s < kNumShards; ++s) {
+      const Shard *sh = state_->shards[s].load(std::memory_order_acquire);
+      if (!sh) continue;
       for (size_t b = 0; b < kNumBuckets; ++b) {
-        snap.buckets[b] +=
-            state_->shards[s].buckets[b].load(std::memory_order_relaxed);
+        uint64_t v = sh->buckets[b].load(std::memory_order_relaxed);
+        if (v) snap.buckets[b] += v;
       }
-      snap.total_count +=
-          state_->shards[s].total.load(std::memory_order_relaxed);
-      snap.sum_us += state_->shards[s].sum_us.load(std::memory_order_relaxed);
+      snap.total_count += sh->total.load(std::memory_order_relaxed);
+      snap.sum_us += sh->sum_us.load(std::memory_order_relaxed);
     }
     return snap;
   }
@@ -132,19 +177,62 @@ class ShardedLatencyHistogram {
   };
 
   struct State {
-    std::array<Shard, kNumShards> shards;
+    std::array<std::atomic<Shard *>, kNumShards> shards{};
+
+    State() {
+      for (auto &p : shards) p.store(nullptr, std::memory_order_relaxed);
+    }
+    ~State() {
+      for (auto &p : shards) {
+        delete p.load(std::memory_order_relaxed);
+      }
+    }
+
+    Shard *get_or_alloc_shard(size_t idx) {
+      Shard *sh = shards[idx].load(std::memory_order_acquire);
+      if (sh) return sh;
+      auto *fresh = new Shard();
+      Shard *expected = nullptr;
+      if (!shards[idx].compare_exchange_strong(expected, fresh,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+        delete fresh;
+        return expected;
+      }
+      return fresh;
+    }
+
+    uint64_t shard_total_relaxed(size_t idx) const {
+      const Shard *sh = shards[idx].load(std::memory_order_acquire);
+      return sh ? sh->total.load(std::memory_order_relaxed) : 0;
+    }
+
+    size_t allocated_shard_count() const {
+      size_t n = 0;
+      for (size_t i = 0; i < kNumShards; ++i) {
+        if (shards[i].load(std::memory_order_acquire) != nullptr) ++n;
+      }
+      return n;
+    }
 
     void flush_batch(size_t shard_idx,
                      const std::array<uint32_t, kNumBuckets> &counts,
+                     const std::array<uint64_t, 3> &dirty_mask,
                      uint32_t pending, uint64_t pending_sum) {
-      auto &sh = shards[shard_idx];
-      for (size_t b = 0; b < kNumBuckets; ++b) {
-        if (counts[b] > 0) {
-          sh.buckets[b].fetch_add(counts[b], std::memory_order_relaxed);
+      Shard *sh = get_or_alloc_shard(shard_idx);
+      for (size_t w = 0; w < 3; ++w) {
+        uint64_t m = dirty_mask[w];
+        while (m != 0) {
+          unsigned bit = static_cast<unsigned>(__builtin_ctzll(m));
+          size_t b = w * 64u + bit;
+          if (b < kNumBuckets && counts[b] > 0) {
+            sh->buckets[b].fetch_add(counts[b], std::memory_order_relaxed);
+          }
+          m &= (m - 1);
         }
       }
-      sh.total.fetch_add(pending, std::memory_order_relaxed);
-      sh.sum_us.fetch_add(pending_sum, std::memory_order_relaxed);
+      sh->total.fetch_add(pending, std::memory_order_relaxed);
+      sh->sum_us.fetch_add(pending_sum, std::memory_order_relaxed);
     }
   };
 
@@ -156,14 +244,26 @@ class ShardedLatencyHistogram {
     size_t shard_idx = 0;
     uint32_t pending = 0;
     uint64_t pending_sum = 0;
+    std::array<uint64_t, 3> dirty_mask{};
     std::array<uint32_t, kNumBuckets> counts{};
+
+    void mark_dirty(size_t b) { dirty_mask[b >> 6] |= (1ULL << (b & 63u)); }
 
     void flush() {
       if (pending == 0) return;
       if (auto st = owner.lock()) {
-        st->flush_batch(shard_idx, counts, pending, pending_sum);
+        st->flush_batch(shard_idx, counts, dirty_mask, pending, pending_sum);
       }
-      counts.fill(0);
+      for (size_t w = 0; w < 3; ++w) {
+        uint64_t m = dirty_mask[w];
+        while (m != 0) {
+          unsigned bit = static_cast<unsigned>(__builtin_ctzll(m));
+          size_t b = w * 64u + bit;
+          if (b < kNumBuckets) counts[b] = 0;
+          m &= (m - 1);
+        }
+        dirty_mask[w] = 0;
+      }
       pending = 0;
       pending_sum = 0;
     }

@@ -79,9 +79,24 @@ class NumaAffinityScheduler {
   NumaTopology topology() const;
 
   // Selects the target NUMA node for a worker index (optionally preferring a
-  // specific node such as a NIC's local NUMA node). Returns nullptr if inactive.
+  // specific node such as a NIC's local NUMA node). Returns -1 if inactive.
   int select_node_for_worker(size_t worker_index,
                              int preferred_node = -1) const;
+
+  // Returns the nearest VirtioFS request VQ index assigned to `numa_node_id`
+  // out of `num_request_queues` queues (distributed evenly across online NUMA
+  // nodes). Returns 0 if `num_request_queues == 0`.
+  size_t get_nearest_vq_per_numa(size_t num_request_queues,
+                                 int numa_node_id) const;
+
+  // Returns all request VQ indices affinitized to `numa_node_id`.
+  std::vector<size_t> get_vqs_for_numa(size_t num_request_queues,
+                                       int numa_node_id) const;
+
+  // Deterministic mapping helper (usable independently of live sysfs state).
+  static size_t select_nearest_vq_for_numa(size_t num_request_queues,
+                                           size_t numa_node_count,
+                                           size_t numa_ordinal);
 
   // Pins the calling OS thread onto the CPU set of the selected NUMA node via
   // pthread_setaffinity_np(). Returns the pinned NUMA node id (>= 0), or -1 if

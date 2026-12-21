@@ -238,19 +238,41 @@ constexpr uint32_t kVhostUserSetProtocolFeatures = 16;
 constexpr uint32_t kVhostUserGetQueueNum = 17;
 constexpr uint32_t kVhostUserSetVringEnable = 18;
 constexpr uint32_t kVhostUserGetConfig = 24;
+constexpr uint32_t kVhostUserGetInflightFd = 31;
+constexpr uint32_t kVhostUserSetInflightFd = 32;
 constexpr uint32_t kVhostUserResetDevice = 34;
 constexpr uint32_t kVhostUserGetMaxMemslots = 36;
 constexpr uint32_t kVhostUserAddMemReg = 37;
 constexpr uint32_t kVhostUserRemMemReg = 38;
 constexpr uint32_t kVhostUserSetStatus = 39;
 constexpr uint32_t kVhostUserGetStatus = 40;
+constexpr uint32_t kVhostUserSetDeviceStateFd = 42;
+constexpr uint32_t kVhostUserCheckDeviceState = 43;
 
 constexpr uint64_t kVhostUserProtocolFMq = 1ULL << 0;
 constexpr uint64_t kVhostUserProtocolFReplyAck = 1ULL << 3;
 constexpr uint64_t kVhostUserProtocolFConfig = 1ULL << 9;
+constexpr uint64_t kVhostUserProtocolFInflightShmfd = 1ULL << 12;
 constexpr uint64_t kVhostUserProtocolFResetDevice = 1ULL << 13;
 constexpr uint64_t kVhostUserProtocolFConfigureMemSlots = 1ULL << 15;
 constexpr uint64_t kVhostUserProtocolFStatus = 1ULL << 16;
+constexpr uint64_t kVhostUserProtocolFDeviceState = 1ULL << 19;
+
+constexpr uint32_t kVhostUserTransferDirectionSave = 0;
+constexpr uint32_t kVhostUserTransferDirectionLoad = 1;
+constexpr uint32_t kVhostUserTransferPhaseStopped = 0;
+
+struct VhostUserInflightDesc {
+  uint64_t mmap_size = 0;
+  uint64_t mmap_offset = 0;
+  uint16_t num_queues = 0;
+  uint16_t queue_size = 0;
+};
+
+struct VhostUserDeviceStateTransfer {
+  uint32_t direction = 0;
+  uint32_t phase = 0;
+};
 
 constexpr uint64_t kVirtioRingFIndirectDesc = 1ULL << 28;
 constexpr uint64_t kVirtioRingFEventIdx = 1ULL << 29;
@@ -886,6 +908,11 @@ class VhostUserFsTransport {
     drain_in_flight();
     reset_vrings_locked(/*reset_enable_default=*/true);
     unmap_all_regions_locked();
+    if (inflight_shm_fd_ >= 0) {
+      ::close(inflight_shm_fd_);
+      inflight_shm_fd_ = -1;
+      inflight_shm_size_ = 0;
+    }
     owner_set_ = false;
     device_status_ = 0;
   }
@@ -985,9 +1012,11 @@ class VhostUserFsTransport {
           close_unused_fds();
           uint64_t pf = kVhostUserProtocolFMq | kVhostUserProtocolFConfig |
                         kVhostUserProtocolFReplyAck |
+                        kVhostUserProtocolFInflightShmfd |
                         kVhostUserProtocolFResetDevice |
                         kVhostUserProtocolFConfigureMemSlots |
-                        kVhostUserProtocolFStatus;
+                        kVhostUserProtocolFStatus |
+                        kVhostUserProtocolFDeviceState;
           ok = send_reply(sock_fd, hdr.request, &pf, sizeof(pf));
           break;
         }
@@ -1266,6 +1295,103 @@ class VhostUserFsTransport {
           close_unused_fds();
           uint64_t st = device_status_;
           ok = send_reply(sock_fd, hdr.request, &st, sizeof(st));
+          break;
+        }
+        case kVhostUserGetInflightFd: {
+          close_unused_fds();
+          if (payload.size() < sizeof(VhostUserInflightDesc)) return false;
+          VhostUserInflightDesc desc{};
+          std::memcpy(&desc, payload.data(), sizeof(desc));
+          const uint16_t nq =
+              desc.num_queues > 0
+                  ? desc.num_queues
+                  : static_cast<uint16_t>(vrings_.size());
+          const uint16_t qsz = desc.queue_size > 0 ? desc.queue_size : 256;
+          // Standard vhost-user split-ring inflight region size per queue:
+          // header(64) + qsz * 16 bytes, page-aligned.
+          const uint64_t per_q = 64ULL + static_cast<uint64_t>(qsz) * 16ULL;
+          const uint64_t total = ((per_q * nq + 4095ULL) / 4096ULL) * 4096ULL;
+          if (inflight_shm_fd_ < 0 || inflight_shm_size_ < total) {
+            if (inflight_shm_fd_ >= 0) ::close(inflight_shm_fd_);
+            inflight_shm_fd_ = create_anon_shm_fd(total);
+            inflight_shm_size_ = (inflight_shm_fd_ >= 0) ? total : 0;
+          }
+          desc.mmap_size = inflight_shm_size_;
+          desc.mmap_offset = 0;
+          desc.num_queues = nq;
+          desc.queue_size = qsz;
+          ok = send_reply_with_fd(sock_fd, hdr.request, &desc, sizeof(desc),
+                                  inflight_shm_fd_);
+          break;
+        }
+        case kVhostUserSetInflightFd: {
+          if (payload.size() < sizeof(VhostUserInflightDesc)) {
+            close_unused_fds();
+            return false;
+          }
+          VhostUserInflightDesc desc{};
+          std::memcpy(&desc, payload.data(), sizeof(desc));
+          if (!fds.empty()) {
+            if (inflight_shm_fd_ >= 0) ::close(inflight_shm_fd_);
+            inflight_shm_fd_ = fds[0];
+            inflight_shm_size_ = desc.mmap_size;
+            for (size_t i = 1; i < fds.size(); ++i) ::close(fds[i]);
+            fds.clear();
+          }
+          ok = maybe_reply_ack(sock_fd, hdr, 0);
+          break;
+        }
+        case kVhostUserSetDeviceStateFd: {
+          if (payload.size() < sizeof(VhostUserDeviceStateTransfer)) {
+            close_unused_fds();
+            return false;
+          }
+          VhostUserDeviceStateTransfer tr{};
+          std::memcpy(&tr, payload.data(), sizeof(tr));
+          int xfer_fd = -1;
+          if (!fds.empty()) {
+            xfer_fd = fds[0];
+            for (size_t i = 1; i < fds.size(); ++i) ::close(fds[i]);
+            fds.clear();
+          }
+          uint64_t reply_val = 0;  // 0 = success, non-zero = error
+          if (xfer_fd >= 0) {
+            if (tr.direction == kVhostUserTransferDirectionSave) {
+              std::string blob = serialize_device_state_locked();
+              size_t off = 0;
+              while (off < blob.size()) {
+                ssize_t wn = ::write(xfer_fd, blob.data() + off,
+                                     blob.size() - off);
+                if (wn <= 0) {
+                  reply_val = 1;
+                  break;
+                }
+                off += static_cast<size_t>(wn);
+              }
+            } else if (tr.direction == kVhostUserTransferDirectionLoad) {
+              std::string blob;
+              char buf[1024];
+              ssize_t rn = 0;
+              while ((rn = ::read(xfer_fd, buf, sizeof(buf))) > 0) {
+                blob.append(buf, static_cast<size_t>(rn));
+                if (blob.size() > 1024 * 1024) break;
+              }
+              if (!deserialize_device_state_locked(blob)) {
+                reply_val = 1;
+              }
+            }
+            ::close(xfer_fd);
+          } else {
+            reply_val = 1;
+          }
+          last_device_state_err_ = reply_val;
+          ok = send_reply(sock_fd, hdr.request, &reply_val, sizeof(reply_val));
+          break;
+        }
+        case kVhostUserCheckDeviceState: {
+          close_unused_fds();
+          uint64_t err_val = last_device_state_err_;
+          ok = send_reply(sock_fd, hdr.request, &err_val, sizeof(err_val));
           break;
         }
         default:
@@ -1837,6 +1963,102 @@ class VhostUserFsTransport {
     return true;
   }
 
+  static int create_anon_shm_fd(uint64_t size) {
+    int fd = -1;
+#ifdef __NR_memfd_create
+    fd = static_cast<int>(::syscall(__NR_memfd_create, "ossfs-vu-inflight", 1u));
+#endif
+    if (fd < 0) {
+      char tmpl[] = "/tmp/ossfs2_vu_inflight_XXXXXX";
+      fd = ::mkstemp(tmpl);
+      if (fd >= 0) ::unlink(tmpl);
+    }
+    if (fd >= 0 && size > 0) {
+      if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
+        ::close(fd);
+        return -1;
+      }
+    }
+    return fd;
+  }
+
+  static bool send_reply_with_fd(int sock_fd, uint32_t req, const void *data,
+                                 size_t len, int pass_fd) {
+    if (pass_fd < 0) return send_reply(sock_fd, req, data, len);
+    if (len > 65536u) return false;
+    VhostUserMsgHeader rh{};
+    rh.request = req;
+    rh.flags = kVhostUserVersion | kVhostUserReplyMask;
+    rh.size = static_cast<uint32_t>(len);
+    std::vector<uint8_t> buf(sizeof(rh) + len);
+    std::memcpy(buf.data(), &rh, sizeof(rh));
+    if (len > 0) std::memcpy(buf.data() + sizeof(rh), data, len);
+
+    struct iovec iov {};
+    iov.iov_base = buf.data();
+    iov.iov_len = buf.size();
+    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))] = {};
+    struct msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(cmsg), &pass_fd, sizeof(int));
+
+    ssize_t n = 0;
+    do {
+      n = ::sendmsg(sock_fd, &msg, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    return n == static_cast<ssize_t>(buf.size());
+  }
+
+  std::string serialize_device_state_locked() const {
+    // Compact deterministic binary migration snapshot:
+    // magic(4)="OFDS" | version(4)=1 | features(8) | proto_features(8) |
+    // status(1) | pad(3) | num_queues(4) | per-queue last_avail_idx(2)
+    std::string out;
+    const uint32_t nq = static_cast<uint32_t>(vrings_.size());
+    out.resize(32 + nq * sizeof(uint16_t), '\0');
+    uint8_t *p = reinterpret_cast<uint8_t *>(&out[0]);
+    std::memcpy(p + 0, "OFDS", 4);
+    uint32_t ver = 1;
+    std::memcpy(p + 4, &ver, 4);
+    std::memcpy(p + 8, &negotiated_features_, 8);
+    std::memcpy(p + 16, &protocol_features_, 8);
+    p[24] = device_status_;
+    std::memcpy(p + 28, &nq, 4);
+    for (uint32_t i = 0; i < nq; ++i) {
+      uint16_t idx = vrings_[i]->last_avail_idx;
+      std::memcpy(p + 32 + i * sizeof(uint16_t), &idx, sizeof(uint16_t));
+    }
+    return out;
+  }
+
+  bool deserialize_device_state_locked(std::string_view blob) {
+    if (blob.size() < 32 || blob.compare(0, 4, "OFDS") != 0) return false;
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(blob.data());
+    uint32_t ver = 0, nq = 0;
+    std::memcpy(&ver, p + 4, 4);
+    if (ver != 1) return false;
+    std::memcpy(&negotiated_features_, p + 8, 8);
+    std::memcpy(&protocol_features_, p + 16, 8);
+    device_status_ = p[24];
+    std::memcpy(&nq, p + 28, 4);
+    if (blob.size() < 32 + static_cast<size_t>(nq) * sizeof(uint16_t)) {
+      return false;
+    }
+    for (uint32_t i = 0; i < nq && i < vrings_.size(); ++i) {
+      uint16_t idx = 0;
+      std::memcpy(&idx, p + 32 + i * sizeof(uint16_t), sizeof(uint16_t));
+      vrings_[i]->last_avail_idx = idx;
+    }
+    return true;
+  }
+
   static bool maybe_reply_ack(int fd, const VhostUserMsgHeader &req_hdr,
                               uint64_t status) {
     if ((req_hdr.flags & kVhostUserNeedReply) == 0) return true;
@@ -1854,6 +2076,9 @@ class VhostUserFsTransport {
   uint64_t protocol_features_ = 0;
   uint8_t device_status_ = 0;
   bool owner_set_ = false;
+  int inflight_shm_fd_ = -1;
+  uint64_t inflight_shm_size_ = 0;
+  uint64_t last_device_state_err_ = 0;
   mutable std::atomic<uint64_t> in_flight_{0};
   std::atomic<uint64_t> control_msgs_{0};
   std::atomic<uint64_t> indirect_descs_{0};

@@ -16,21 +16,209 @@
 
 #pragma once
 
+#include <errno.h>
+
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace OssFileSystem {
 namespace clouddrive {
 
-// POSIX object hardlink metadata protocol & deadlock-free group tracker
-// (inspired by TosFuse hardlink.{h,cc} Anchor/Alias protocol + GroupLockManager).
+// POSIX object hardlink Anchor/Alias protocol, deadlock-free sorted
+// GroupLockManager, exact URL-encoded 8 KiB S3 wire-header budget validator,
+// UploadMetadataMutex::ObserveRelease fencing, and SymlinkSplitEpochFence
+// seqlock (inspired by TosFuse hardlink.{h,cc} & ByteFuse concurrency fences).
+class GroupLockManager {
+ public:
+  class ScopedGroupLocks {
+   public:
+    ScopedGroupLocks() = default;
+    explicit ScopedGroupLocks(
+        std::vector<std::pair<std::shared_ptr<std::mutex>,
+                              std::unique_lock<std::mutex>>>
+            locks)
+        : locks_(std::move(locks)) {}
+    ScopedGroupLocks(ScopedGroupLocks &&) = default;
+    ScopedGroupLocks &operator=(ScopedGroupLocks &&) = default;
+    ScopedGroupLocks(const ScopedGroupLocks &) = delete;
+    ScopedGroupLocks &operator=(const ScopedGroupLocks &) = delete;
+
+    size_t locked_count() const { return locks_.size(); }
+
+   private:
+    std::vector<
+        std::pair<std::shared_ptr<std::mutex>, std::unique_lock<std::mutex>>>
+        locks_;
+  };
+
+  // Acquires per-group mutexes in strictly sorted lexicographical order after
+  // deduplication, eliminating AB-BA deadlocks across cross-group mutations.
+  ScopedGroupLocks acquire(std::vector<std::string> group_ids) {
+    group_ids.erase(std::remove_if(group_ids.begin(), group_ids.end(),
+                                   [](const std::string &s) { return s.empty(); }),
+                    group_ids.end());
+    std::sort(group_ids.begin(), group_ids.end());
+    group_ids.erase(std::unique(group_ids.begin(), group_ids.end()),
+                    group_ids.end());
+
+    std::vector<std::shared_ptr<std::mutex>> mutexes;
+    mutexes.reserve(group_ids.size());
+    {
+      std::lock_guard<std::mutex> lk(table_mu_);
+      for (const auto &gid : group_ids) {
+        auto &wp = locks_[gid];
+        auto sp = wp.lock();
+        if (!sp) {
+          sp = std::make_shared<std::mutex>();
+          wp = sp;
+        }
+        mutexes.push_back(std::move(sp));
+      }
+    }
+
+    std::vector<
+        std::pair<std::shared_ptr<std::mutex>, std::unique_lock<std::mutex>>>
+        held;
+    held.reserve(mutexes.size());
+    for (auto &m : mutexes) {
+      std::unique_lock<std::mutex> ulk(*m);
+      held.emplace_back(std::move(m), std::move(ulk));
+    }
+    acquisitions_.fetch_add(1, std::memory_order_relaxed);
+    return ScopedGroupLocks(std::move(held));
+  }
+
+  uint64_t acquisitions() const {
+    return acquisitions_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  mutable std::mutex table_mu_;
+  std::unordered_map<std::string, std::weak_ptr<std::mutex>> locks_;
+  std::atomic<uint64_t> acquisitions_{0};
+};
+
+// Coordinates in-flight upload metadata commits against concurrent release /
+// unlink / rename events so stale post-release metadata commits are fenced.
+class UploadMetadataMutex {
+ public:
+  uint64_t begin_upload(const std::string &path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto &st = states_[path];
+    st.active_uploads++;
+    return ++st.generation;
+  }
+
+  bool can_commit(const std::string &path, uint64_t upload_gen) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = states_.find(path);
+    if (it == states_.end()) return false;
+    return it->second.generation == upload_gen && !it->second.released;
+  }
+
+  void end_upload(const std::string &path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = states_.find(path);
+    if (it == states_.end()) return;
+    if (it->second.active_uploads > 0) it->second.active_uploads--;
+    if (it->second.active_uploads == 0 && it->second.released) {
+      states_.erase(it);
+    }
+  }
+
+  // Called on file release/unlink/rename to fence any older in-flight upload's
+  // metadata commit. Returns true if an upload was active when observed.
+  bool observe_release(const std::string &path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = states_.find(path);
+    if (it == states_.end()) return false;
+    it->second.generation++;
+    it->second.released = true;
+    const bool had_active = it->second.active_uploads > 0;
+    if (!had_active) {
+      states_.erase(it);
+    }
+    observed_releases_.fetch_add(1, std::memory_order_relaxed);
+    return had_active;
+  }
+
+  uint64_t observed_releases() const {
+    return observed_releases_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  struct State {
+    uint64_t generation = 0;
+    uint32_t active_uploads = 0;
+    bool released = false;
+  };
+  mutable std::mutex mu_;
+  std::unordered_map<std::string, State> states_;
+  std::atomic<uint64_t> observed_releases_{0};
+};
+
+// Striped 64-slot seqlock fencing symlink create/replace/unlink against
+// concurrent readlink/stat so readers never observe split symlink state.
+class SymlinkSplitEpochFence {
+ public:
+  static constexpr size_t kStripes = 64;
+
+  uint64_t begin_write(std::string_view path) {
+    auto &ep = stripe(path).epoch;
+    // Odd epoch = write in progress.
+    return ep.fetch_add(1, std::memory_order_acq_rel) + 1;
+  }
+
+  void end_write(std::string_view path) {
+    auto &ep = stripe(path).epoch;
+    // Even epoch = write finished.
+    ep.fetch_add(1, std::memory_order_release);
+  }
+
+  // Returns an even snapshot epoch (spinning briefly only if a writer is
+  // mid-update on the same stripe).
+  uint64_t read_begin(std::string_view path) const {
+    const auto &ep = stripe(path).epoch;
+    for (int spin = 0; spin < 1000; ++spin) {
+      uint64_t v = ep.load(std::memory_order_acquire);
+      if ((v & 1ULL) == 0) return v;
+    }
+    return ep.load(std::memory_order_acquire);
+  }
+
+  bool read_validate(std::string_view path, uint64_t start_epoch) const {
+    if ((start_epoch & 1ULL) != 0) return false;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return stripe(path).epoch.load(std::memory_order_acquire) == start_epoch;
+  }
+
+ private:
+  struct alignas(64) Stripe {
+    std::atomic<uint64_t> epoch{0};
+  };
+
+  static size_t stripe_idx(std::string_view path) {
+    return std::hash<std::string_view>{}(path) & (kStripes - 1);
+  }
+  Stripe &stripe(std::string_view path) { return stripes_[stripe_idx(path)]; }
+  const Stripe &stripe(std::string_view path) const {
+    return stripes_[stripe_idx(path)];
+  }
+
+  std::array<Stripe, kStripes> stripes_;
+};
+
 class HardlinkRegistry {
  public:
   static constexpr size_t kMaxLinkCount = 32;
@@ -41,15 +229,51 @@ class HardlinkRegistry {
   static constexpr const char kHdrAnchor[] = "x-amz-meta-ossfs-hardlink-anchor";
   static constexpr const char kHdrRefs[] = "x-amz-meta-ossfs-hardlink-refs";
 
-  // Validates that adding `extra_bytes` of ref metadata does not exceed S3's
-  // 8 KiB user-metadata header ceiling.
+  // Computes exact URL/RFC-3986 percent-encoded wire length of a metadata
+  // value (S3 counts every `%XX` escape toward the 2 KiB / 8 KiB user-metadata
+  // header budget).
+  static size_t url_encoded_wire_len(std::string_view s) {
+    size_t n = 0;
+    for (unsigned char c : s) {
+      const bool unreserved =
+          (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+          (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
+          c == '~' || c == '/';
+      n += unreserved ? 1 : 3;
+    }
+    return n;
+  }
+
+  // Exact wire-header budget validator for arbitrary user metadata headers
+  // (S3 enforces <= 8 KiB total across all x-amz-meta-* key+value wire bytes).
+  static bool validate_wire_header_budget(
+      const std::vector<std::pair<std::string, std::string>> &meta_headers,
+      size_t limit_bytes = kMaxMetadataBytes) {
+    size_t total = 0;
+    for (const auto &kv : meta_headers) {
+      // Account for header name (excluding "x-amz-meta-" prefix or full line
+      // conservatively) + ": " + URL-encoded value + "\r\n".
+      total += kv.first.size() + 4 + url_encoded_wire_len(kv.second);
+      if (total > limit_bytes) return false;
+    }
+    return total <= limit_bytes;
+  }
+
+  // Validates that adding `new_ref` to `refs` stays within link cap and exact
+  // URL-encoded 8 KiB wire-header budget.
   static bool validate_metadata_growth(const std::vector<std::string> &refs,
                                        std::string_view new_ref) {
     if (refs.size() + 1 > kMaxLinkCount) return false;
-    size_t total = 256;  // baseline headers overhead
-    for (const auto &r : refs) total += r.size() + 4;
-    total += new_ref.size() + 4;
-    return total <= kMaxMetadataBytes;
+    std::vector<std::string> next = refs;
+    next.emplace_back(new_ref);
+    std::string encoded = encode_refs(next);
+    std::vector<std::pair<std::string, std::string>> hdrs = {
+        {kHdrGroup, "hl-0000000000"},
+        {kHdrRole, "anchor"},
+        {kHdrAnchor, next.front()},
+        {kHdrRefs, encoded},
+    };
+    return validate_wire_header_budget(hdrs, kMaxMetadataBytes);
   }
 
   static std::string encode_refs(const std::vector<std::string> &refs) {
@@ -107,12 +331,14 @@ class HardlinkRegistry {
     return out;
   }
 
-  // Registers a hardlink relationship between `src_path` and `dst_path`.
-  // Returns 0 on success (filling *group_id_out and *refs_out), -EMLINK if
-  // link count > kMaxLinkCount or metadata > 8 KiB.
+  // Registers a hardlink between `src_path` and `dst_path`.
+  // In Anchor/Alias mode, `src_path` (or its existing group anchor) owns the
+  // data payload while `dst_path` becomes a 0-byte pointer alias pointing to
+  // the anchor. Returns 0 on success, or -EMLINK if link/header budget fails.
   int register_link(const std::string &src_path, const std::string &dst_path,
                     std::string *group_id_out,
-                    std::vector<std::string> *refs_out) {
+                    std::vector<std::string> *refs_out,
+                    std::string *anchor_path_out = nullptr) {
     std::lock_guard<std::mutex> lk(mu_);
     std::string gid;
     auto git = path_to_group_.find(src_path);
@@ -121,54 +347,102 @@ class HardlinkRegistry {
     } else {
       gid = "hl-" + std::to_string(next_group_id_.fetch_add(
                         1, std::memory_order_relaxed));
-      groups_[gid].push_back(src_path);
+      auto &gs = groups_[gid];
+      gs.anchor_path = src_path;
+      gs.refs.push_back(src_path);
       path_to_group_[src_path] = gid;
     }
-    auto &refs = groups_[gid];
-    if (std::find(refs.begin(), refs.end(), dst_path) == refs.end()) {
-      if (!validate_metadata_growth(refs, dst_path)) {
+    auto &gs = groups_[gid];
+    if (gs.anchor_path.empty()) gs.anchor_path = src_path;
+    if (std::find(gs.refs.begin(), gs.refs.end(), dst_path) == gs.refs.end()) {
+      if (!validate_metadata_growth(gs.refs, dst_path)) {
         return -EMLINK;
       }
-      refs.push_back(dst_path);
-      std::sort(refs.begin(), refs.end());
+      gs.refs.push_back(dst_path);
+      std::sort(gs.refs.begin(), gs.refs.end());
       path_to_group_[dst_path] = gid;
     }
     if (group_id_out) *group_id_out = gid;
-    if (refs_out) *refs_out = refs;
+    if (refs_out) *refs_out = gs.refs;
+    if (anchor_path_out) *anchor_path_out = gs.anchor_path;
     total_links_created_.fetch_add(1, std::memory_order_relaxed);
     return 0;
   }
 
-  // Unregisters a path on unlink; returns remaining peer paths in the group.
-  std::vector<std::string> unregister_path(const std::string &path) {
-    return unregister_path_with_group(path, nullptr);
-  }
-
-  // P9-5: Unregisters a path on unlink and optionally outputs its prior group ID
-  // so callers can refresh or clear remote hardlink headers on surviving peers.
-  std::vector<std::string> unregister_path_with_group(
-      const std::string &path, std::string *group_id_out) {
+  // Returns true if `path` is a 0-byte pointer alias whose backing data lives
+  // at `*anchor_out`.
+  bool is_alias(const std::string &path, std::string *anchor_out = nullptr) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto git = path_to_group_.find(path);
-    if (git == path_to_group_.end()) return {};
-    std::string gid = git->second;
-    if (group_id_out) *group_id_out = gid;
-    path_to_group_.erase(git);
-    auto it = groups_.find(gid);
-    if (it == groups_.end()) return {};
-    auto &refs = it->second;
-    refs.erase(std::remove(refs.begin(), refs.end(), path), refs.end());
-    std::vector<std::string> rem = refs;
-    if (refs.size() <= 1) {
-      for (const auto &p : refs) path_to_group_.erase(p);
-      groups_.erase(it);
-    }
-    return rem;
+    if (git == path_to_group_.end()) return false;
+    auto it = groups_.find(git->second);
+    if (it == groups_.end() || it->second.anchor_path.empty()) return false;
+    if (it->second.anchor_path == path) return false;
+    if (anchor_out) *anchor_out = it->second.anchor_path;
+    return true;
   }
 
-  // P9-5: Updates a hardlink member's path in-place on rename(), preserving the
-  // hardlink group and re-sorting peer refs deterministically. Returns true if
-  // `old_path` belonged to a hardlink group.
+  // Returns the backing anchor path if `path` is an alias, otherwise `path`.
+  std::string resolve_data_path(const std::string &path) const {
+    std::string anchor;
+    return is_alias(path, &anchor) ? anchor : path;
+  }
+
+  std::string anchor_for_group(const std::string &group_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = groups_.find(group_id);
+    return (it == groups_.end()) ? std::string() : it->second.anchor_path;
+  }
+
+  struct UnlinkOutcome {
+    std::string group_id;
+    bool was_anchor = false;
+    std::string old_anchor;
+    std::string promoted_new_anchor;  // non-empty iff anchor unlinked & survivor exists
+    std::vector<std::string> remaining_refs;
+  };
+
+  // Unregisters a path on unlink with Anchor promotion semantics: if the anchor
+  // itself is unlinked while aliases survive, promotes the first surviving
+  // alias to be the new anchor so data survives zero-copy-alias deletion.
+  UnlinkOutcome unregister_path_with_promotion(const std::string &path) {
+    UnlinkOutcome out;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto git = path_to_group_.find(path);
+    if (git == path_to_group_.end()) return out;
+    out.group_id = git->second;
+    path_to_group_.erase(git);
+    auto it = groups_.find(out.group_id);
+    if (it == groups_.end()) return out;
+    auto &gs = it->second;
+    out.was_anchor = (gs.anchor_path == path);
+    out.old_anchor = gs.anchor_path;
+    gs.refs.erase(std::remove(gs.refs.begin(), gs.refs.end(), path),
+                  gs.refs.end());
+    out.remaining_refs = gs.refs;
+    if (out.was_anchor && !gs.refs.empty()) {
+      out.promoted_new_anchor = gs.refs.front();
+      gs.anchor_path = out.promoted_new_anchor;
+      anchor_promotions_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (gs.refs.size() <= 1) {
+      for (const auto &p : gs.refs) path_to_group_.erase(p);
+      groups_.erase(it);
+    }
+    return out;
+  }
+
+  std::vector<std::string> unregister_path(const std::string &path) {
+    return unregister_path_with_promotion(path).remaining_refs;
+  }
+
+  std::vector<std::string> unregister_path_with_group(
+      const std::string &path, std::string *group_id_out) {
+    auto res = unregister_path_with_promotion(path);
+    if (group_id_out) *group_id_out = std::move(res.group_id);
+    return res.remaining_refs;
+  }
+
   bool rename_path(const std::string &old_path, const std::string &new_path,
                    std::string *group_id_out = nullptr,
                    std::vector<std::string> *refs_out = nullptr) {
@@ -177,16 +451,18 @@ class HardlinkRegistry {
     auto git = path_to_group_.find(old_path);
     if (git == path_to_group_.end()) return false;
     std::string gid = git->second;
-    // If new_path belonged to a different group (rename overwrite), detach it.
     auto dst_git = path_to_group_.find(new_path);
     if (dst_git != path_to_group_.end() && dst_git->second != gid) {
       auto dit = groups_.find(dst_git->second);
       if (dit != groups_.end()) {
-        auto &drefs = dit->second;
-        drefs.erase(std::remove(drefs.begin(), drefs.end(), new_path),
-                    drefs.end());
-        if (drefs.size() <= 1) {
-          for (const auto &p : drefs) path_to_group_.erase(p);
+        auto &dgs = dit->second;
+        dgs.refs.erase(std::remove(dgs.refs.begin(), dgs.refs.end(), new_path),
+                       dgs.refs.end());
+        if (dgs.anchor_path == new_path && !dgs.refs.empty()) {
+          dgs.anchor_path = dgs.refs.front();
+        }
+        if (dgs.refs.size() <= 1) {
+          for (const auto &p : dgs.refs) path_to_group_.erase(p);
           groups_.erase(dit);
         }
       }
@@ -195,36 +471,34 @@ class HardlinkRegistry {
     path_to_group_.erase(git);
     auto it = groups_.find(gid);
     if (it == groups_.end()) return false;
-    auto &refs = it->second;
-    refs.erase(std::remove(refs.begin(), refs.end(), old_path), refs.end());
-    if (std::find(refs.begin(), refs.end(), new_path) == refs.end()) {
-      refs.push_back(new_path);
+    auto &gs = it->second;
+    if (gs.anchor_path == old_path) {
+      gs.anchor_path = new_path;
     }
-    std::sort(refs.begin(), refs.end());
+    gs.refs.erase(std::remove(gs.refs.begin(), gs.refs.end(), old_path),
+                  gs.refs.end());
+    if (std::find(gs.refs.begin(), gs.refs.end(), new_path) == gs.refs.end()) {
+      gs.refs.push_back(new_path);
+    }
+    std::sort(gs.refs.begin(), gs.refs.end());
     path_to_group_[new_path] = gid;
     if (group_id_out) *group_id_out = gid;
-    if (refs_out) *refs_out = refs;
+    if (refs_out) *refs_out = gs.refs;
     return true;
   }
 
-  // Returns the group ID owning `path`, or empty if `path` is not hardlinked.
   std::string group_id_for(const std::string &path) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto git = path_to_group_.find(path);
     return git == path_to_group_.end() ? std::string() : git->second;
   }
 
-  // P6-2: Lazily rebuilds hardlink group state after a cold restart using
-  // `x-amz-meta-ossfs-hardlink-group` and `x-amz-meta-ossfs-hardlink-refs`
-  // parsed from remote object HEAD headers. Idempotent and safe to call on
-  // every stat()/resolve_path().
   bool restore_from_remote_meta(const std::string &path,
                                 const std::string &group_id,
-                                const std::vector<std::string> &refs) {
+                                const std::vector<std::string> &refs,
+                                const std::string &anchor_path = {}) {
     if (group_id.empty() || refs.size() < 2) return false;
     std::lock_guard<std::mutex> lk(mu_);
-    // Advance next_group_id_ past any numeric "hl-<N>" suffix so subsequent
-    // link() calls after restart never collide with persisted group IDs.
     if (group_id.size() > 3 && group_id.compare(0, 3, "hl-") == 0) {
       uint64_t parsed = 0;
       bool valid = true;
@@ -245,13 +519,18 @@ class HardlinkRegistry {
       }
     }
 
-    auto &dst_refs = groups_[group_id];
+    auto &gs = groups_[group_id];
+    if (!anchor_path.empty()) {
+      gs.anchor_path = anchor_path;
+    } else if (gs.anchor_path.empty()) {
+      gs.anchor_path = path;
+    }
     bool changed = false;
     auto insert_path = [&](const std::string &p) {
       if (p.empty()) return;
-      if (dst_refs.size() >= kMaxLinkCount) return;
-      if (std::find(dst_refs.begin(), dst_refs.end(), p) == dst_refs.end()) {
-        dst_refs.push_back(p);
+      if (gs.refs.size() >= kMaxLinkCount) return;
+      if (std::find(gs.refs.begin(), gs.refs.end(), p) == gs.refs.end()) {
+        gs.refs.push_back(p);
         changed = true;
       }
       path_to_group_[p] = group_id;
@@ -259,21 +538,19 @@ class HardlinkRegistry {
     insert_path(path);
     for (const auto &r : refs) insert_path(r);
     if (changed) {
-      std::sort(dst_refs.begin(), dst_refs.end());
+      std::sort(gs.refs.begin(), gs.refs.end());
       restored_groups_.fetch_add(1, std::memory_order_relaxed);
     }
     return changed;
   }
 
-  // Returns all peer paths (including `path` itself) in sorted order (used for
-  // deadlock-free ordered multi-key propagation on write/update).
   std::vector<std::string> peer_paths(const std::string &path) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto git = path_to_group_.find(path);
     if (git == path_to_group_.end()) return {};
     auto it = groups_.find(git->second);
     if (it == groups_.end()) return {};
-    return it->second;
+    return it->second.refs;
   }
 
   uint32_t link_count(const std::string &path) const {
@@ -281,8 +558,8 @@ class HardlinkRegistry {
     auto git = path_to_group_.find(path);
     if (git == path_to_group_.end()) return 1;
     auto it = groups_.find(git->second);
-    if (it == groups_.end() || it->second.empty()) return 1;
-    return static_cast<uint32_t>(it->second.size());
+    if (it == groups_.end() || it->second.refs.empty()) return 1;
+    return static_cast<uint32_t>(it->second.refs.size());
   }
 
   uint64_t total_links_created() const {
@@ -294,18 +571,35 @@ class HardlinkRegistry {
   uint64_t peer_syncs() const {
     return peer_syncs_.load(std::memory_order_relaxed);
   }
+  uint64_t anchor_promotions() const {
+    return anchor_promotions_.load(std::memory_order_relaxed);
+  }
   void record_peer_sync() {
     peer_syncs_.fetch_add(1, std::memory_order_relaxed);
   }
 
+  GroupLockManager &group_locks() { return group_locks_; }
+  UploadMetadataMutex &upload_meta_mutex() { return upload_meta_mu_; }
+  SymlinkSplitEpochFence &symlink_split_epochs() { return symlink_epochs_; }
+
  private:
+  struct GroupState {
+    std::string anchor_path;
+    std::vector<std::string> refs;
+  };
+
   mutable std::mutex mu_;
   std::unordered_map<std::string, std::string> path_to_group_;
-  std::unordered_map<std::string, std::vector<std::string>> groups_;
+  std::unordered_map<std::string, GroupState> groups_;
   std::atomic<uint64_t> next_group_id_{1};
   std::atomic<uint64_t> total_links_created_{0};
   std::atomic<uint64_t> restored_groups_{0};
   std::atomic<uint64_t> peer_syncs_{0};
+  std::atomic<uint64_t> anchor_promotions_{0};
+
+  GroupLockManager group_locks_;
+  UploadMetadataMutex upload_meta_mu_;
+  SymlinkSplitEpochFence symlink_epochs_;
 };
 
 }  // namespace clouddrive

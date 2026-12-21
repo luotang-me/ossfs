@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -36,9 +37,16 @@ namespace OssFileSystem {
 // callbacks (cache-miss remote reads, staged/streaming writes, flush/fsync
 // commits) off libfuse 3.18+'s per-CPU ring threads.
 //
-// P3 Upgrade: Uses lock-free IntrusiveMpscQueue on the submission path and
-// atomic in_flight_ accounting on completion, eliminating 2 of 3 mutex
-// acquisitions per offloaded FUSE op.
+// P16 Upgrade:
+//   - Handle-local idle worker affinity (`try_submit_with_affinity(fh_key, ...)`):
+//     hashes file handle / inode onto a preferred worker's lock-free local MPSC
+//     lane when idle to maximize L1/L2 + TLS cache locality, while remaining
+//     100% work-conserving via work-stealing from global/sibling lanes.
+//   - Uncontended same-worker inline fast path: when opted in and already on
+//     the affine worker (or uncontended with 0 in-flight), runs inline with
+//     zero queue/futex overhead.
+//   - Submits per-lane arrival timestamps into PoolHealthMonitor for accurate
+//     interval-delta submit vs consume Jain fairness & pending stall tracking.
 //
 // Shutdown invariant: stop_and_drain() MUST complete BEFORE fuse_session_exit()
 // triggers fuse_uring_stop(), guaranteeing in_flight == 0 before libfuse frees
@@ -47,6 +55,8 @@ class FuseUringAsyncPool {
  public:
   struct Stats {
     uint64_t offloaded = 0;
+    uint64_t affinity_hits = 0;
+    uint64_t inline_fast_path_hits = 0;
     uint64_t inline_fallbacks = 0;
     uint64_t cancelled_on_stop = 0;
     size_t workers = 0;
@@ -54,9 +64,7 @@ class FuseUringAsyncPool {
   };
 
   FuseUringAsyncPool() = default;
-  ~FuseUringAsyncPool() {
-    stop_and_drain();
-  }
+  ~FuseUringAsyncPool() { stop_and_drain(); }
 
   FuseUringAsyncPool(const FuseUringAsyncPool &) = delete;
   FuseUringAsyncPool &operator=(const FuseUringAsyncPool &) = delete;
@@ -75,39 +83,75 @@ class FuseUringAsyncPool {
       ready_head_ = nullptr;
       ready_tail_ = nullptr;
       offloaded_.store(0, std::memory_order_relaxed);
+      affinity_hits_.store(0, std::memory_order_relaxed);
+      inline_fast_path_hits_.store(0, std::memory_order_relaxed);
       inline_fallbacks_.store(0, std::memory_order_relaxed);
       cancelled_on_stop_.store(0, std::memory_order_relaxed);
+      lanes_.clear();
+      lanes_.reserve(num_workers);
+      for (size_t i = 0; i < num_workers; ++i) {
+        lanes_.push_back(std::make_unique<WorkerLane>());
+      }
+      num_lanes_.store(num_workers, std::memory_order_release);
     }
 
     PoolHealthMonitor::global().configure_lanes(num_workers);
     workers_.reserve(num_workers);
     for (size_t i = 0; i < num_workers; ++i) {
       workers_.emplace_back([this, i, on_worker_start, on_worker_exit]() {
+        tls_pool_owner() = this;
+        tls_worker_lane() = static_cast<int64_t>(i);
         if (on_worker_start) on_worker_start();
         worker_loop(i);
         if (on_worker_exit) on_worker_exit();
+        tls_pool_owner() = nullptr;
+        tls_worker_lane() = -1;
       });
     }
   }
 
-  bool is_active() const {
-    return running_.load(std::memory_order_acquire);
+  bool is_active() const { return running_.load(std::memory_order_acquire); }
+
+  // Selects preferred worker lane for an affinity key (e.g. file handle or ino).
+  size_t preferred_lane_for(uint64_t affinity_key) const {
+    size_t n = num_lanes_.load(std::memory_order_acquire);
+    if (n == 0) return 0;
+    uint64_t h = (affinity_key * 11400714819323198485ULL) >> 32;
+    return static_cast<size_t>(h % n);
   }
 
-  // Lock-free multi-producer enqueue via IntrusiveMpscQueue.
-  // Returns true if accepted (guaranteed to complete before stop_and_drain()
-  // returns); returns false if stopped/draining so caller executes inline.
-  // If on_cancel is provided and stop_and_drain() begins before the task starts
-  // running, workers invoke on_cancel() (e.g. fuse_reply_err(req, EINTR))
-  // instead of executing the full slow task (M3).
-  bool try_submit(std::function<void()> task,
-                  std::function<void()> on_cancel = {}) {
+  // Handle-local affinity submission with optional uncontended inline fast path.
+  // When `allow_inline_fast_path` is true and either:
+  //   (a) caller is already executing on the affine worker thread, OR
+  //   (b) pool is completely uncontended (in_flight == 0),
+  // executes `task()` synchronously inline and returns true with zero queue/
+  // wakeup overhead. Note: libfuse io_uring ring callbacks pass
+  // `allow_inline_fast_path = false` so slow backend I/O never blocks ring
+  // threads, while still benefiting from handle-local idle worker affinity!
+  bool try_submit_with_affinity(uint64_t affinity_key,
+                                std::function<void()> task,
+                                std::function<void()> on_cancel = {},
+                                bool allow_inline_fast_path = false) {
     if (!running_.load(std::memory_order_acquire)) {
       inline_fallbacks_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-    // Increment in_flight_ BEFORE checking stopping_ so stop_and_drain()
-    // cannot observe in_flight_ == 0 while a submit is still pushing.
+
+    if (allow_inline_fast_path && !stopping_.load(std::memory_order_acquire)) {
+      const bool on_same_worker =
+          (tls_pool_owner() == this && tls_worker_lane() >= 0 &&
+           (affinity_key == 0 ||
+            static_cast<size_t>(tls_worker_lane()) ==
+                preferred_lane_for(affinity_key)));
+      const bool uncontended =
+          (in_flight_.load(std::memory_order_acquire) == 0);
+      if (on_same_worker || uncontended) {
+        inline_fast_path_hits_.fetch_add(1, std::memory_order_relaxed);
+        task();
+        return true;
+      }
+    }
+
     in_flight_.fetch_add(1, std::memory_order_acq_rel);
     if (stopping_.load(std::memory_order_acquire) ||
         !running_.load(std::memory_order_acquire)) {
@@ -121,24 +165,50 @@ class FuseUringAsyncPool {
     }
 
     auto *node = new TaskNode{nullptr, std::move(task), std::move(on_cancel)};
-    incoming_.push(node);
+    const size_t n = num_lanes_.load(std::memory_order_acquire);
+    bool routed_local = false;
+    if (affinity_key != 0 && n > 0) {
+      size_t pref = preferred_lane_for(affinity_key);
+      if (pref < lanes_.size() &&
+          lanes_[pref]->idle.load(std::memory_order_acquire)) {
+        lanes_[pref]->local_q.push(node);
+        PoolHealthMonitor::global().mark_submitted(pref);
+        affinity_hits_.fetch_add(1, std::memory_order_relaxed);
+        routed_local = true;
+      }
+    }
+    if (!routed_local) {
+      incoming_.push(node);
+      if (n > 0) {
+        size_t lane = (affinity_key != 0)
+                          ? preferred_lane_for(affinity_key)
+                          : (submit_rr_.fetch_add(1, std::memory_order_relaxed) %
+                             n);
+        PoolHealthMonitor::global().mark_submitted(lane);
+      }
+    }
+
     offloaded_.fetch_add(1, std::memory_order_relaxed);
-    // Full barrier pairs with worker's sleeping_workers_ publish so ARM64
-    // Store-Load reordering can never miss a wakeup.
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
-    // Only touch mu_/cv_ when at least one worker is asleep.
     if (sleeping_workers_.load(std::memory_order_acquire) > 0) {
       std::lock_guard<std::mutex> lk(mu_);
-      cv_.notify_one();
+      if (routed_local) {
+        cv_.notify_all();
+      } else {
+        cv_.notify_one();
+      }
     }
     return true;
   }
 
-  // Stops accepting new tasks, fast-cancels queued cancellable tasks, waits
-  // until running tasks finish (up to timeout_ms when > 0, or interrupted early
-  // by force_abort_fn returning true), and joins all worker threads cleanly.
-  // Returns true if fully drained and joined; false if timed out or aborted.
+  // Backward-compatible lock-free multi-producer enqueue.
+  bool try_submit(std::function<void()> task,
+                  std::function<void()> on_cancel = {}) {
+    return try_submit_with_affinity(0, std::move(task), std::move(on_cancel),
+                                    /*allow_inline_fast_path=*/false);
+  }
+
   bool stop_and_drain(uint64_t timeout_ms = 0,
                       const std::function<bool()> &force_abort_fn = {}) {
     std::vector<std::thread> to_join;
@@ -152,8 +222,14 @@ class FuseUringAsyncPool {
       running_.store(false, std::memory_order_release);
       cv_.notify_all();
       auto is_drained = [this]() {
-        return in_flight_.load(std::memory_order_acquire) == 0 &&
-               ready_head_ == nullptr && incoming_.empty();
+        if (in_flight_.load(std::memory_order_acquire) != 0 ||
+            ready_head_ != nullptr || !incoming_.empty()) {
+          return false;
+        }
+        for (const auto &lane : lanes_) {
+          if (lane && !lane->local_q.empty()) return false;
+        }
+        return true;
       };
       if (timeout_ms == 0 && !force_abort_fn) {
         drain_cv_.wait(lk, is_drained);
@@ -186,6 +262,11 @@ class FuseUringAsyncPool {
     for (auto &th : to_join) {
       if (th.joinable()) th.join();
     }
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      lanes_.clear();
+      num_lanes_.store(0, std::memory_order_release);
+    }
     return true;
   }
 
@@ -193,6 +274,8 @@ class FuseUringAsyncPool {
     std::lock_guard<std::mutex> lk(mu_);
     return Stats{
         offloaded_.load(std::memory_order_relaxed),
+        affinity_hits_.load(std::memory_order_relaxed),
+        inline_fast_path_hits_.load(std::memory_order_relaxed),
         inline_fallbacks_.load(std::memory_order_relaxed),
         cancelled_on_stop_.load(std::memory_order_relaxed),
         workers_.size(),
@@ -207,8 +290,21 @@ class FuseUringAsyncPool {
     std::function<void()> on_cancel;
   };
 
-  void steal_incoming_locked() {
-    TaskNode *batch = incoming_.steal_all_fifo();
+  struct alignas(64) WorkerLane {
+    IntrusiveMpscQueue<TaskNode> local_q;
+    std::atomic<bool> idle{false};
+  };
+
+  static FuseUringAsyncPool *&tls_pool_owner() {
+    thread_local FuseUringAsyncPool *owner = nullptr;
+    return owner;
+  }
+  static int64_t &tls_worker_lane() {
+    thread_local int64_t idx = -1;
+    return idx;
+  }
+
+  void append_batch_locked(TaskNode *batch) {
     if (!batch) return;
     TaskNode *tail = batch;
     while (tail->mpsc_next != nullptr) {
@@ -223,14 +319,57 @@ class FuseUringAsyncPool {
     }
   }
 
+  bool any_work_pending_locked() const {
+    if (ready_head_ != nullptr || !incoming_.empty()) return true;
+    for (const auto &lane : lanes_) {
+      if (lane && !lane->local_q.empty()) return true;
+    }
+    return false;
+  }
+
+  void steal_incoming_locked(size_t self_idx) {
+    // 1. Prioritize this worker's own handle-affine local queue!
+    if (self_idx < lanes_.size() && !lanes_[self_idx]->local_q.empty()) {
+      append_batch_locked(lanes_[self_idx]->local_q.steal_all_fifo());
+    }
+    // 2. Drain global incoming queue.
+    if (!incoming_.empty()) {
+      append_batch_locked(incoming_.steal_all_fifo());
+    }
+    // 3. Work-conserving steal from sibling local queues if still empty.
+    if (ready_head_ == nullptr) {
+      const size_t n = lanes_.size();
+      for (size_t off = 1; off < n; ++off) {
+        size_t victim = (self_idx + off) % n;
+        if (!lanes_[victim]->local_q.empty()) {
+          append_batch_locked(lanes_[victim]->local_q.steal_all_fifo());
+          if (ready_head_ != nullptr) break;
+        }
+      }
+    }
+  }
+
   void worker_loop(size_t worker_idx) {
     while (true) {
       TaskNode *node = nullptr;
       {
         std::unique_lock<std::mutex> lk(mu_);
         while (true) {
+          // Always check own local handle-affine queue first for L1/TLS heat!
+          if (worker_idx < lanes_.size() &&
+              !lanes_[worker_idx]->local_q.empty()) {
+            TaskNode *local_batch =
+                lanes_[worker_idx]->local_q.steal_all_fifo();
+            if (local_batch) {
+              node = local_batch;
+              TaskNode *rest = local_batch->mpsc_next;
+              node->mpsc_next = nullptr;
+              if (rest) append_batch_locked(rest);
+              break;
+            }
+          }
           if (ready_head_ == nullptr) {
-            steal_incoming_locked();
+            steal_incoming_locked(worker_idx);
           }
           if (ready_head_ != nullptr) {
             node = ready_head_;
@@ -243,20 +382,27 @@ class FuseUringAsyncPool {
               in_flight_.load(std::memory_order_acquire) == 0) {
             break;
           }
+          if (worker_idx < lanes_.size()) {
+            lanes_[worker_idx]->idle.store(true, std::memory_order_release);
+          }
           sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
           std::atomic_thread_fence(std::memory_order_seq_cst);
-          // Re-check incoming_ after publishing sleeping_workers_ so a
-          // concurrent producer cannot miss our sleep transition!
-          steal_incoming_locked();
+          steal_incoming_locked(worker_idx);
           if (ready_head_ != nullptr) {
             sleeping_workers_.fetch_sub(1, std::memory_order_acq_rel);
+            if (worker_idx < lanes_.size()) {
+              lanes_[worker_idx]->idle.store(false, std::memory_order_release);
+            }
             continue;
           }
           cv_.wait(lk, [this]() {
-            return ready_head_ != nullptr || !incoming_.empty() ||
+            return any_work_pending_locked() ||
                    stopping_.load(std::memory_order_acquire);
           });
           sleeping_workers_.fetch_sub(1, std::memory_order_acq_rel);
+          if (worker_idx < lanes_.size()) {
+            lanes_[worker_idx]->idle.store(false, std::memory_order_release);
+          }
         }
       }
 
@@ -286,12 +432,17 @@ class FuseUringAsyncPool {
   IntrusiveMpscQueue<TaskNode> incoming_;
   TaskNode *ready_head_ = nullptr;
   TaskNode *ready_tail_ = nullptr;
+  std::vector<std::unique_ptr<WorkerLane>> lanes_;
+  std::atomic<size_t> num_lanes_{0};
   std::vector<std::thread> workers_;
   std::atomic<bool> stopping_{false};
   std::atomic<bool> running_{false};
   std::atomic<size_t> in_flight_{0};
   std::atomic<uint32_t> sleeping_workers_{0};
+  std::atomic<uint64_t> submit_rr_{0};
   std::atomic<uint64_t> offloaded_{0};
+  std::atomic<uint64_t> affinity_hits_{0};
+  std::atomic<uint64_t> inline_fast_path_hits_{0};
   std::atomic<uint64_t> inline_fallbacks_{0};
   std::atomic<uint64_t> cancelled_on_stop_{0};
 };

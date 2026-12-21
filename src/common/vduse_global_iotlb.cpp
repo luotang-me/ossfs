@@ -21,13 +21,152 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 #include "common/logger.h"
 
 namespace OssFileSystem {
 namespace virtiofs {
 
-std::shared_ptr<GlobalIotlb::DeviceTable> GlobalIotlb::get_or_create_table(
+namespace {
+
+// Process-immortal Epoch-Based Reclamation (EBR) reader-slot pool.
+// Each participating thread claims one cache-line-padded slot via thread_local
+// RAII so steady-state IOTLB lookups take ZERO locks and cause ZERO cross-core
+// shared cache-line bouncing.
+class IotlbEbrPool {
+ public:
+  static constexpr size_t kMaxReaderSlots = 256;
+
+  struct alignas(64) ReaderSlot {
+    std::atomic<uint8_t> claimed{0};
+    std::atomic<uint64_t> state{0};  // (epoch << 1) | active_bit
+  };
+
+  static IotlbEbrPool &instance() {
+    // Intentionally leaked immortal singleton so thread_local destructors
+    // running during process teardown never dereference a destroyed pool.
+    static IotlbEbrPool *pool = new IotlbEbrPool();
+    return *pool;
+  }
+
+  int claim_slot() {
+    for (size_t i = 0; i < kMaxReaderSlots; ++i) {
+      uint8_t expected = 0;
+      if (slots_[i].claimed.compare_exchange_strong(
+              expected, 1, std::memory_order_acq_rel,
+              std::memory_order_relaxed)) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
+
+  void release_slot(int idx) {
+    if (idx < 0 || static_cast<size_t>(idx) >= kMaxReaderSlots) return;
+    slots_[idx].state.store(0, std::memory_order_release);
+    slots_[idx].claimed.store(0, std::memory_order_release);
+  }
+
+  uint64_t current_epoch() const {
+    return global_epoch_.load(std::memory_order_relaxed);
+  }
+
+  uint64_t advance_epoch() {
+    return global_epoch_.fetch_add(1, std::memory_order_seq_cst);
+  }
+
+  uint64_t min_active_epoch() const {
+    uint64_t min_e = std::numeric_limits<uint64_t>::max();
+    for (size_t i = 0; i < kMaxReaderSlots; ++i) {
+      uint64_t st = slots_[i].state.load(std::memory_order_acquire);
+      if ((st & 1ULL) != 0) {
+        uint64_t e = st >> 1;
+        if (e < min_e) min_e = e;
+      }
+    }
+    return min_e;
+  }
+
+  ReaderSlot *slot_at(int idx) {
+    return (idx >= 0 && static_cast<size_t>(idx) < kMaxReaderSlots)
+               ? &slots_[idx]
+               : nullptr;
+  }
+
+ private:
+  IotlbEbrPool() = default;
+  alignas(64) std::atomic<uint64_t> global_epoch_{2};
+  std::array<ReaderSlot, kMaxReaderSlots> slots_;
+};
+
+struct ThreadEbrSlot {
+  int idx = -1;
+  uint32_t nest = 0;
+  ThreadEbrSlot() { idx = IotlbEbrPool::instance().claim_slot(); }
+  ~ThreadEbrSlot() {
+    if (idx >= 0) IotlbEbrPool::instance().release_slot(idx);
+  }
+};
+
+class EbrReadGuard {
+ public:
+  EbrReadGuard() {
+    thread_local ThreadEbrSlot tls;
+    tls_ = &tls;
+    if (tls_->idx >= 0) {
+      slot_ = IotlbEbrPool::instance().slot_at(tls_->idx);
+      if (tls_->nest++ == 0) {
+        uint64_t e = IotlbEbrPool::instance().current_epoch();
+        slot_->state.store((e << 1) | 1ULL, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+      }
+      lockless_ = true;
+    }
+  }
+
+  ~EbrReadGuard() {
+    if (lockless_ && tls_ && slot_) {
+      if (--tls_->nest == 0) {
+        slot_->state.store(0, std::memory_order_release);
+      }
+    }
+  }
+
+  bool is_lockless() const { return lockless_; }
+
+ private:
+  ThreadEbrSlot *tls_ = nullptr;
+  IotlbEbrPool::ReaderSlot *slot_ = nullptr;
+  bool lockless_ = false;
+};
+
+}  // namespace
+
+GlobalIotlb::DeviceTable::~DeviceTable() {
+  RegionSnapshot *cur = active_snap.exchange(nullptr, std::memory_order_acq_rel);
+  delete cur;
+  for (auto &item : retired) {
+    delete item.snap;
+  }
+  retired.clear();
+}
+
+GlobalIotlb::GlobalIotlb() {
+  for (auto &slot : fast_tables_) {
+    slot.store(nullptr, std::memory_order_relaxed);
+  }
+}
+
+GlobalIotlb::~GlobalIotlb() {
+  for (auto &slot : fast_tables_) {
+    slot.store(nullptr, std::memory_order_relaxed);
+  }
+  std::unique_lock<std::shared_mutex> ulk(map_mu_);
+  tables_.clear();
+}
+
+std::shared_ptr<GlobalIotlb::DeviceTable> GlobalIotlb::get_or_create_table_slow(
     uint64_t dev_id) {
   {
     std::shared_lock<std::shared_mutex> slk(map_mu_);
@@ -36,18 +175,68 @@ std::shared_ptr<GlobalIotlb::DeviceTable> GlobalIotlb::get_or_create_table(
   }
   std::unique_lock<std::shared_mutex> ulk(map_mu_);
   auto &slot = tables_[dev_id];
-  if (!slot) slot = std::make_shared<DeviceTable>();
+  if (!slot) {
+    slot = std::make_shared<DeviceTable>();
+    if (dev_id < kFastDevSlots) {
+      fast_tables_[dev_id].store(slot.get(), std::memory_order_release);
+    }
+  }
   return slot;
 }
 
-std::shared_ptr<GlobalIotlb::DeviceTable> GlobalIotlb::find_table(
-    uint64_t dev_id) const {
-  std::shared_lock<std::shared_mutex> slk(map_mu_);
-  auto it = tables_.find(dev_id);
-  return (it != tables_.end()) ? it->second : nullptr;
+GlobalIotlb::DeviceTable *GlobalIotlb::get_or_create_table_fast(
+    uint64_t dev_id, std::shared_ptr<DeviceTable> *pin_out) {
+  if (dev_id < kFastDevSlots) {
+    DeviceTable *raw = fast_tables_[dev_id].load(std::memory_order_acquire);
+    if (raw != nullptr) return raw;
+  }
+  auto sp = get_or_create_table_slow(dev_id);
+  DeviceTable *raw = sp.get();
+  if (pin_out) *pin_out = std::move(sp);
+  return raw;
 }
 
-IotlbRegionPtr GlobalIotlb::lookup_locked(
+GlobalIotlb::DeviceTable *GlobalIotlb::find_table_fast(
+    uint64_t dev_id, std::shared_ptr<DeviceTable> *pin_out) const {
+  if (dev_id < kFastDevSlots) {
+    DeviceTable *raw = fast_tables_[dev_id].load(std::memory_order_acquire);
+    if (raw != nullptr) return raw;
+    return nullptr;
+  }
+  std::shared_lock<std::shared_mutex> slk(map_mu_);
+  auto it = tables_.find(dev_id);
+  if (it == tables_.end()) return nullptr;
+  if (pin_out) *pin_out = it->second;
+  return it->second.get();
+}
+
+void GlobalIotlb::publish_snapshot_locked(DeviceTable *tbl,
+                                          RegionSnapshot *next_snap) {
+  RegionSnapshot *old_snap =
+      tbl->active_snap.exchange(next_snap, std::memory_order_acq_rel);
+  snapshot_swaps_.fetch_add(1, std::memory_order_relaxed);
+  if (old_snap != nullptr) {
+    uint64_t retired_at = IotlbEbrPool::instance().advance_epoch();
+    tbl->retired.push_back(RetiredSnapshot{old_snap, retired_at});
+  }
+  reclaim_retired_locked(tbl);
+}
+
+void GlobalIotlb::reclaim_retired_locked(DeviceTable *tbl) {
+  if (tbl->retired.empty()) return;
+  uint64_t min_e = IotlbEbrPool::instance().min_active_epoch();
+  size_t keep = 0;
+  for (size_t i = 0; i < tbl->retired.size(); ++i) {
+    if (tbl->retired[i].retired_epoch < min_e) {
+      delete tbl->retired[i].snap;
+    } else {
+      tbl->retired[keep++] = tbl->retired[i];
+    }
+  }
+  tbl->retired.resize(keep);
+}
+
+IotlbRegionPtr GlobalIotlb::lookup_sorted(
     const std::vector<IotlbRegionPtr> &regs, uint64_t addr, uint8_t req_perm) {
   if (regs.empty()) return nullptr;
   auto it = std::upper_bound(
@@ -62,7 +251,7 @@ IotlbRegionPtr GlobalIotlb::lookup_locked(
   return nullptr;
 }
 
-void GlobalIotlb::insert_locked(std::vector<IotlbRegionPtr> &regs,
+void GlobalIotlb::insert_sorted(std::vector<IotlbRegionPtr> &regs,
                                 IotlbRegionPtr nm) {
   if (!nm) return;
   auto it = std::lower_bound(
@@ -112,7 +301,8 @@ size_t GlobalIotlb::try_register_umem(uint64_t dev_id, int dev_fd,
   if (ps <= 0) ps = 4096;
   const size_t page_sz = static_cast<size_t>(ps);
 
-  auto tbl = get_or_create_table(dev_id);
+  std::shared_ptr<DeviceTable> pin;
+  DeviceTable *tbl = get_or_create_table_fast(dev_id, &pin);
   size_t registered = 0;
   size_t total_reg_bytes = 0;
   uint64_t cursor = 0;
@@ -148,8 +338,14 @@ size_t GlobalIotlb::try_register_umem(uint64_t dev_id, int dev_fd,
                 info.start, info.start + want - 1, static_cast<uint8_t *>(va),
                 want, kVdusePermRw, /*is_umem=*/true, /*owns_mmap=*/true);
             {
-              std::unique_lock<std::shared_mutex> ulk(tbl->mu);
-              insert_locked(tbl->regions, std::move(reg));
+              std::lock_guard<std::mutex> lk(tbl->write_mu);
+              auto *next = new RegionSnapshot();
+              if (const auto *cur =
+                      tbl->active_snap.load(std::memory_order_relaxed)) {
+                next->regions = cur->regions;
+              }
+              insert_sorted(next->regions, std::move(reg));
+              publish_snapshot_locked(tbl, next);
             }
             registered++;
             total_reg_bytes += want;
@@ -171,18 +367,27 @@ size_t GlobalIotlb::try_register_umem(uint64_t dev_id, int dev_fd,
 }
 
 void GlobalIotlb::deregister_umem(uint64_t dev_id, int dev_fd) {
-  auto tbl = find_table(dev_id);
+  std::shared_ptr<DeviceTable> pin;
+  DeviceTable *tbl = find_table_fast(dev_id, &pin);
   if (!tbl) return;
   std::vector<IotlbRegionPtr> umems;
   {
-    std::unique_lock<std::shared_mutex> ulk(tbl->mu);
-    auto it = tbl->regions.begin();
-    while (it != tbl->regions.end()) {
-      if ((*it)->is_umem) {
-        umems.push_back(*it);
-        it = tbl->regions.erase(it);
+    std::lock_guard<std::mutex> lk(tbl->write_mu);
+    const auto *cur = tbl->active_snap.load(std::memory_order_relaxed);
+    if (cur && !cur->regions.empty()) {
+      auto *next = new RegionSnapshot();
+      next->regions.reserve(cur->regions.size());
+      for (const auto &r : cur->regions) {
+        if (r->is_umem) {
+          umems.push_back(r);
+        } else {
+          next->regions.push_back(r);
+        }
+      }
+      if (!umems.empty()) {
+        publish_snapshot_locked(tbl, next);
       } else {
-        ++it;
+        delete next;
       }
     }
   }
@@ -200,9 +405,15 @@ void GlobalIotlb::deregister_umem(uint64_t dev_id, int dev_fd) {
 
 void GlobalIotlb::insert_region(uint64_t dev_id, IotlbRegionPtr region) {
   if (!region) return;
-  auto tbl = get_or_create_table(dev_id);
-  std::unique_lock<std::shared_mutex> ulk(tbl->mu);
-  insert_locked(tbl->regions, std::move(region));
+  std::shared_ptr<DeviceTable> pin;
+  DeviceTable *tbl = get_or_create_table_fast(dev_id, &pin);
+  std::lock_guard<std::mutex> lk(tbl->write_mu);
+  auto *next = new RegionSnapshot();
+  if (const auto *cur = tbl->active_snap.load(std::memory_order_relaxed)) {
+    next->regions = cur->regions;
+  }
+  insert_sorted(next->regions, std::move(region));
+  publish_snapshot_locked(tbl, next);
 }
 
 bool GlobalIotlb::resolve_slices(uint64_t dev_id, int dev_fd, uint64_t iova,
@@ -210,20 +421,43 @@ bool GlobalIotlb::resolve_slices(uint64_t dev_id, int dev_fd, uint64_t iova,
                                  std::vector<struct iovec> *out_iovs,
                                  std::vector<IotlbRegionPtr> *out_pins,
                                  const MissFetcher &custom_fetcher) {
-  auto tbl = get_or_create_table(dev_id);
+  std::shared_ptr<DeviceTable> pin;
+  DeviceTable *tbl = get_or_create_table_fast(dev_id, &pin);
   uint64_t cur = iova;
   size_t rem = len;
   while (rem > 0) {
     IotlbRegionPtr reg;
+    bool hit_lockless = false;
     {
-      std::shared_lock<std::shared_mutex> slk(tbl->mu);
-      reg = lookup_locked(tbl->regions, cur, req_perm);
+      EbrReadGuard ebr;
+      if (ebr.is_lockless()) {
+        const RegionSnapshot *snap =
+            tbl->active_snap.load(std::memory_order_acquire);
+        if (snap) {
+          reg = lookup_sorted(snap->regions, cur, req_perm);
+          if (reg) hit_lockless = true;
+        }
+      } else {
+        std::lock_guard<std::mutex> lk(tbl->write_mu);
+        const RegionSnapshot *snap =
+            tbl->active_snap.load(std::memory_order_relaxed);
+        if (snap) {
+          reg = lookup_sorted(snap->regions, cur, req_perm);
+        }
+      }
     }
     if (reg) {
       hits_.fetch_add(1, std::memory_order_relaxed);
+      if (hit_lockless) {
+        lockless_hits_.fetch_add(1, std::memory_order_relaxed);
+      }
     } else {
-      std::unique_lock<std::shared_mutex> ulk(tbl->mu);
-      reg = lookup_locked(tbl->regions, cur, req_perm);
+      std::lock_guard<std::mutex> lk(tbl->write_mu);
+      const RegionSnapshot *snap =
+          tbl->active_snap.load(std::memory_order_relaxed);
+      if (snap) {
+        reg = lookup_sorted(snap->regions, cur, req_perm);
+      }
       if (reg) {
         hits_.fetch_add(1, std::memory_order_relaxed);
       } else {
@@ -232,7 +466,10 @@ bool GlobalIotlb::resolve_slices(uint64_t dev_id, int dev_fd, uint64_t iova,
                   : fetch_via_kernel_fd(dev_fd, cur, cur + rem - 1);
         if (!reg) return false;
         misses_.fetch_add(1, std::memory_order_relaxed);
-        insert_locked(tbl->regions, reg);
+        auto *next = new RegionSnapshot();
+        if (snap) next->regions = snap->regions;
+        insert_sorted(next->regions, reg);
+        publish_snapshot_locked(tbl, next);
       }
     }
     uint64_t avail = reg->last - cur + 1;
@@ -269,57 +506,73 @@ uint8_t *GlobalIotlb::resolve_contiguous(uint64_t dev_id, int dev_fd,
 
 size_t GlobalIotlb::evict_range(uint64_t dev_id, uint64_t start,
                                 uint64_t last) {
-  auto tbl = find_table(dev_id);
+  std::shared_ptr<DeviceTable> pin;
+  DeviceTable *tbl = find_table_fast(dev_id, &pin);
   if (!tbl) return 0;
   std::vector<IotlbRegionPtr> dropped;
   {
-    std::unique_lock<std::shared_mutex> ulk(tbl->mu);
-    auto it = std::lower_bound(
-        tbl->regions.begin(), tbl->regions.end(), start,
-        [](const IotlbRegionPtr &r, uint64_t s) { return r->last < s; });
-    while (it != tbl->regions.end() && (*it)->start <= last) {
-      if ((*it)->is_umem) {
-        ++it;
-        continue;
+    std::lock_guard<std::mutex> lk(tbl->write_mu);
+    const auto *cur = tbl->active_snap.load(std::memory_order_relaxed);
+    if (cur && !cur->regions.empty()) {
+      auto *next = new RegionSnapshot();
+      next->regions.reserve(cur->regions.size());
+      for (const auto &r : cur->regions) {
+        if (!r->is_umem && r->last >= start && r->start <= last) {
+          dropped.push_back(r);
+        } else {
+          next->regions.push_back(r);
+        }
       }
-      dropped.push_back(std::move(*it));
-      it = tbl->regions.erase(it);
+      if (!dropped.empty()) {
+        publish_snapshot_locked(tbl, next);
+      } else {
+        delete next;
+        reclaim_retired_locked(tbl);
+      }
     }
   }
   if (!dropped.empty()) {
     evictions_.fetch_add(dropped.size(), std::memory_order_relaxed);
   }
-  // `dropped` releases its table references outside tbl->mu; any in-flight
-  // coroutine still holding an IotlbRegionPtr keeps its mmap safely alive.
+  // `dropped` releases its table references outside tbl->write_mu; any
+  // in-flight coroutine holding an IotlbRegionPtr keeps its mmap alive.
   return dropped.size();
 }
 
 void GlobalIotlb::clear_device(uint64_t dev_id) {
-  std::shared_ptr<DeviceTable> tbl;
-  {
-    std::unique_lock<std::shared_mutex> ulk(map_mu_);
-    auto it = tables_.find(dev_id);
-    if (it == tables_.end()) return;
-    tbl = std::move(it->second);
-    tables_.erase(it);
-  }
+  std::shared_ptr<DeviceTable> pin;
+  DeviceTable *tbl = find_table_fast(dev_id, &pin);
+  if (!tbl) return;
   std::vector<IotlbRegionPtr> dropped;
   {
-    std::unique_lock<std::shared_mutex> ulk(tbl->mu);
-    dropped.swap(tbl->regions);
+    std::lock_guard<std::mutex> lk(tbl->write_mu);
+    const auto *cur = tbl->active_snap.load(std::memory_order_relaxed);
+    if (cur) {
+      dropped = cur->regions;
+    }
+    publish_snapshot_locked(tbl, nullptr);
   }
   for (const auto &r : dropped) {
     if (r && r->is_umem) {
       umem_bytes_.fetch_sub(r->len, std::memory_order_relaxed);
     }
   }
+  // Note: for dev_id < kFastDevSlots we keep the lightweight empty DeviceTable
+  // entry alive so lockless fast_tables_[dev_id] loads never dangle; for
+  // overflow dev_ids (>= kFastDevSlots) erase from tables_.
+  if (dev_id >= kFastDevSlots) {
+    std::unique_lock<std::shared_mutex> ulk(map_mu_);
+    tables_.erase(dev_id);
+  }
 }
 
 GlobalIotlb::Stats GlobalIotlb::stats() const {
   Stats s;
   s.hits = hits_.load(std::memory_order_relaxed);
+  s.lockless_hits = lockless_hits_.load(std::memory_order_relaxed);
   s.misses = misses_.load(std::memory_order_relaxed);
   s.evictions = evictions_.load(std::memory_order_relaxed);
+  s.snapshot_swaps = snapshot_swaps_.load(std::memory_order_relaxed);
   s.umem_registrations = umem_registrations_.load(std::memory_order_relaxed);
   s.umem_bytes = umem_bytes_.load(std::memory_order_relaxed);
   std::vector<std::shared_ptr<DeviceTable>> snap;
@@ -329,17 +582,25 @@ GlobalIotlb::Stats GlobalIotlb::stats() const {
     for (const auto &[id, t] : tables_) snap.push_back(t);
   }
   for (const auto &t : snap) {
-    std::shared_lock<std::shared_mutex> slk(t->mu);
-    s.active_regions += t->regions.size();
+    std::lock_guard<std::mutex> lk(t->write_mu);
+    const auto *cur = t->active_snap.load(std::memory_order_relaxed);
+    if (cur) s.active_regions += cur->regions.size();
   }
   return s;
 }
 
 size_t GlobalIotlb::device_region_count(uint64_t dev_id) const {
-  auto tbl = find_table(dev_id);
+  std::shared_ptr<DeviceTable> pin;
+  DeviceTable *tbl = find_table_fast(dev_id, &pin);
   if (!tbl) return 0;
-  std::shared_lock<std::shared_mutex> slk(tbl->mu);
-  return tbl->regions.size();
+  EbrReadGuard ebr;
+  if (ebr.is_lockless()) {
+    const auto *cur = tbl->active_snap.load(std::memory_order_acquire);
+    return cur ? cur->regions.size() : 0;
+  }
+  std::lock_guard<std::mutex> lk(tbl->write_mu);
+  const auto *cur = tbl->active_snap.load(std::memory_order_relaxed);
+  return cur ? cur->regions.size() : 0;
 }
 
 }  // namespace virtiofs

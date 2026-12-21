@@ -78,7 +78,24 @@ class MountpointQosController {
   bool apply_spec(std::string_view spec, std::string *err_out = nullptr);
 
   bool any_enabled() const {
-    return active_mask_.load(std::memory_order_relaxed) != 0;
+    return active_mask_.load(std::memory_order_relaxed) != 0 ||
+           disable_data_write_.load(std::memory_order_relaxed) ||
+           disable_metadata_write_.load(std::memory_order_relaxed);
+  }
+
+  // P16-C2: Dynamic runtime write-protect kill switches (toggleable live via
+  // `cd-qos set disable_data_write=1 disable_metadata_write=1`).
+  void set_disable_data_write(bool v) {
+    disable_data_write_.store(v, std::memory_order_release);
+  }
+  void set_disable_metadata_write(bool v) {
+    disable_metadata_write_.store(v, std::memory_order_release);
+  }
+  bool is_data_write_disabled() const {
+    return disable_data_write_.load(std::memory_order_acquire);
+  }
+  bool is_metadata_write_disabled() const {
+    return disable_metadata_write_.load(std::memory_order_acquire);
   }
 
   // Blocks (cooperatively yielding when running on a Photon coroutine or
@@ -127,6 +144,8 @@ class MountpointQosController {
   // write-heavy throttle counters to eliminate cross-core false sharing.
   alignas(64) std::atomic<uint32_t> active_mask_{0};
   alignas(64) std::atomic<bool> stopping_{false};
+  std::atomic<bool> disable_data_write_{false};
+  std::atomic<bool> disable_metadata_write_{false};
   alignas(64) std::atomic<uint64_t> throttled_ops_{0};
   std::atomic<uint64_t> throttle_wait_us_{0};
   std::atomic<uint64_t> oversized_bypasses_{0};

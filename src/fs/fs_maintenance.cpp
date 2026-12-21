@@ -546,6 +546,7 @@ void OssFs::invalidate_cloud_drive_paths(
         if (ref.inode->is_dir()) {
           is_dir = true;
           auto *di = static_cast<DirInode *>(ref.inode);
+          di->name_cache.invalidate();
           di->kernel_readdir_cache_time = {};
           di->stateless_eof_off.store(-1, std::memory_order_release);
           di->stateless_eof_ms.store(0, std::memory_order_release);

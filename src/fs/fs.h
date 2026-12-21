@@ -37,7 +37,11 @@
 #include "credentials/creds_provider.h"
 #include "dir.h"
 #include "fs/id_manager.h"
+#include "dir_name_cache.h"
+#include "hidden_namespace.h"
 #include "inode.h"
+#include "node_table_budget.h"
+#include "xattr_cache.h"
 #include "negative_cache.h"
 #include "shared_data_pool.h"
 #include "staged_inode_cache.h"
@@ -298,6 +302,8 @@ class OssFs : public IFileSystemFuseLL {
               uid_t uid, gid_t gid, uint64_t *nodeid,
               struct stat *stbuf) override;
   ssize_t readlink(uint64_t nodeid, char *buf, size_t size) override;
+  int link(uint64_t ino, uint64_t newparent, std::string_view newname,
+           uint64_t *nodeid, struct stat *stbuf) override;
 
   int fallocate(uint64_t nodeid, off_t offset, off_t length, void *fh) override;
 
@@ -344,6 +350,9 @@ class OssFs : public IFileSystemFuseLL {
   int warmup_internal(std::string_view warm_path);
   std::string warmup(std::string_view warm_path);
   std::string dump_status();
+  // P16-D: Non-blocking exact node-table inspector (never stalls behind a
+  // writer holding inode_lock; validates optional expected binding generation).
+  std::string inspect_node_exact(uint64_t nodeid, uint64_t expected_gen = 0);
 
   // 3FS-style background periodic flush of dirty open file handles.
   // Uses non-blocking try_to_lock per inode so active foreground writes are
@@ -381,6 +390,21 @@ class OssFs : public IFileSystemFuseLL {
                                       std::string_view full_path);
   uint64_t xattr_empty_fastpath_hits() const {
     return xattr_empty_fastpath_hits_.load(std::memory_order_relaxed);
+  }
+  XAttrCache::Stats xattr_cache_stats() const { return xattr_cache_.stats(); }
+  uint64_t dir_name_cache_negative_hits() const {
+    return dir_name_cache_negative_hits_.load(std::memory_order_relaxed);
+  }
+  const MountHiddenNamespace &hidden_namespace() const { return hidden_ns_; }
+  OverwriteRetentionTable &overwrite_retention() { return overwrite_retention_; }
+  HiddenDeleteQueue &hidden_delete_queue() { return hidden_delete_queue_; }
+  RenameCopyEtagHandoff &rename_copy_etag_handoff() {
+    return rename_copy_etag_handoff_;
+  }
+  double consume_lookup_negative_ttl_clamp_sec() const override {
+    double v = tls_lookup_neg_ttl_clamp_sec();
+    tls_lookup_neg_ttl_clamp_sec() = -1.0;
+    return v;
   }
 
   // Invalidates local inode attr/data/readdir caches (including stateless
@@ -473,11 +497,23 @@ class OssFs : public IFileSystemFuseLL {
 
  private:
   void add_new_inode_to_global_map(Inode *inode) {
-    global_inodes_map_[inode->nodeid] = inode;
+    bool inserted = global_inodes_map_.emplace(inode->nodeid, inode).second;
+    if (inserted) {
+      NodeTableBudget::global().account_added(
+          1, sizeof(FileInode) + inode->name.size() + 64);
+    } else {
+      global_inodes_map_[inode->nodeid] = inode;
+    }
   }
 
   void remove_inode_from_global_map(uint64_t nodeid) {
-    global_inodes_map_.erase(nodeid);
+    auto it = global_inodes_map_.find(nodeid);
+    if (it != global_inodes_map_.end()) {
+      uint64_t est = sizeof(FileInode) +
+                     (it->second ? it->second->name.size() : 0) + 64;
+      global_inodes_map_.erase(it);
+      NodeTableBudget::global().release_active(1, est);
+    }
   }
 
   void increment_inode_lookupcnt(Inode *inode, uint64_t parent_nodeid,
@@ -954,6 +990,17 @@ class OssFs : public IFileSystemFuseLL {
       stateless_dh_index_;
 
   std::atomic<uint64_t> xattr_empty_fastpath_hits_{0};
+  std::atomic<uint64_t> dir_name_cache_negative_hits_{0};
+  static double &tls_lookup_neg_ttl_clamp_sec() {
+    thread_local double clamp = -1.0;
+    return clamp;
+  }
+  XAttrCache xattr_cache_;
+  MountHiddenNamespace hidden_ns_;
+  OverwriteRetentionTable overwrite_retention_;
+  UnlinkIntentJournal unlink_intent_journal_;
+  HiddenDeleteQueue hidden_delete_queue_;
+  RenameCopyEtagHandoff rename_copy_etag_handoff_;
   mutable std::shared_mutex fuse_transport_mu_;
   IFuseTransport *fuse_transport_ = nullptr;
   AsyncTaskManager *async_task_manager_ = nullptr;

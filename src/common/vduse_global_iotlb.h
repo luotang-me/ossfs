@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <sys/uio.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -109,25 +110,38 @@ struct IotlbRegion {
 
 using IotlbRegionPtr = std::shared_ptr<const IotlbRegion>;
 
-// Process-wide reference-counted O(log N) sorted-interval IOTLB with Linux
-// VDUSE UMEM static bounce-buffer registration (VDUSE_IOTLB_GET_INFO +
-// VDUSE_IOTLB_REG_UMEM / DEREG_UMEM).
+// Process-wide lockless-read O(log N) sorted-interval IOTLB with Epoch-Based
+// Reclamation (EBR) immutable snapshot publishing and Linux VDUSE UMEM static
+// bounce-buffer registration (VDUSE_IOTLB_GET_INFO + VDUSE_IOTLB_REG_UMEM /
+// DEREG_UMEM).
+//
+// Steady-state IOVA translation performs ZERO mutex/shared_mutex acquisitions:
+// 1. Fast direct-indexed atomic device slot lookup (dev_id < kFastDevSlots).
+// 2. Per-thread cache-line-padded EBR reader guard + atomic acquire load of
+//    the immutable sorted RegionSnapshot vector.
+// Writers (miss insert / evict / clear) copy-on-write a new RegionSnapshot
+// under per-device write_mu, atomically swap active_snap, and reclaim retired
+// snapshots once active reader epochs advance.
 class GlobalIotlb {
  public:
   using MissFetcher = std::function<IotlbRegionPtr(uint64_t start, uint64_t last,
                                                    uint8_t req_perm)>;
 
+  static constexpr size_t kFastDevSlots = 1024;
+
   struct Stats {
     uint64_t hits = 0;
+    uint64_t lockless_hits = 0;
     uint64_t misses = 0;
     uint64_t evictions = 0;
+    uint64_t snapshot_swaps = 0;
     uint64_t umem_registrations = 0;
     uint64_t umem_bytes = 0;
     size_t active_regions = 0;
   };
 
-  GlobalIotlb() = default;
-  ~GlobalIotlb() = default;
+  GlobalIotlb();
+  ~GlobalIotlb();
 
   GlobalIotlb(const GlobalIotlb &) = delete;
   GlobalIotlb &operator=(const GlobalIotlb &) = delete;
@@ -180,28 +194,50 @@ class GlobalIotlb {
   size_t device_region_count(uint64_t dev_id) const;
 
  private:
-  struct DeviceTable {
-    mutable std::shared_mutex mu;
+  struct RegionSnapshot {
     std::vector<IotlbRegionPtr> regions;  // Sorted ascending by `start`.
   };
 
-  std::shared_ptr<DeviceTable> get_or_create_table(uint64_t dev_id);
-  std::shared_ptr<DeviceTable> find_table(uint64_t dev_id) const;
+  struct RetiredSnapshot {
+    RegionSnapshot *snap = nullptr;
+    uint64_t retired_epoch = 0;
+  };
 
-  static IotlbRegionPtr lookup_locked(const std::vector<IotlbRegionPtr> &regs,
+  struct DeviceTable {
+    mutable std::mutex write_mu;
+    std::atomic<RegionSnapshot *> active_snap{nullptr};
+    std::vector<RetiredSnapshot> retired;
+
+    DeviceTable() = default;
+    ~DeviceTable();
+  };
+
+  std::shared_ptr<DeviceTable> get_or_create_table_slow(uint64_t dev_id);
+  DeviceTable *get_or_create_table_fast(uint64_t dev_id,
+                                        std::shared_ptr<DeviceTable> *pin_out);
+  DeviceTable *find_table_fast(uint64_t dev_id,
+                               std::shared_ptr<DeviceTable> *pin_out) const;
+
+  void publish_snapshot_locked(DeviceTable *tbl, RegionSnapshot *next_snap);
+  static void reclaim_retired_locked(DeviceTable *tbl);
+
+  static IotlbRegionPtr lookup_sorted(const std::vector<IotlbRegionPtr> &regs,
                                       uint64_t addr, uint8_t req_perm);
-  static void insert_locked(std::vector<IotlbRegionPtr> &regs,
+  static void insert_sorted(std::vector<IotlbRegionPtr> &regs,
                             IotlbRegionPtr nm);
   static IotlbRegionPtr fetch_via_kernel_fd(int dev_fd, uint64_t start,
                                             uint64_t last);
 
   std::atomic<uint64_t> next_dev_id_{1};
+  std::array<std::atomic<DeviceTable *>, kFastDevSlots> fast_tables_;
   mutable std::shared_mutex map_mu_;
   std::unordered_map<uint64_t, std::shared_ptr<DeviceTable>> tables_;
 
   std::atomic<uint64_t> hits_{0};
+  std::atomic<uint64_t> lockless_hits_{0};
   std::atomic<uint64_t> misses_{0};
   std::atomic<uint64_t> evictions_{0};
+  std::atomic<uint64_t> snapshot_swaps_{0};
   std::atomic<uint64_t> umem_registrations_{0};
   std::atomic<uint64_t> umem_bytes_{0};
 };

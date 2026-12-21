@@ -44,6 +44,7 @@
 #include "common/ebpf_fuse_tracer.h"
 #include "common/failpoint.h"
 #include "common/idle_preupload.h"
+#include "common/jemalloc_helper.h"
 #include "common/live_config.h"
 #include "common/logger.h"
 #include "common/macros.h"
@@ -54,10 +55,6 @@
 #include "metric/metrics_server.h"
 
 #include "cd_store_internal.h"
-
-extern "C" int mallctl(const char *name, void *oldp, size_t *oldlenp,
-                       void *newp, size_t newlen) __attribute__((weak));
-
 
 namespace OssFileSystem {
 namespace clouddrive {
@@ -251,7 +248,7 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
            "cd-shared-drives, cd-empty-trash, cd-untrash <item_id>, "
            "cd-warmup <path|status|cancel> [max_mb], "
            "cd-inflight [threshold_ms], cd-cpu-budget, "
-           "cd-accesslog <sec|status|dump|off>, cd-inode-peek <path>, "
+           "cd-accesslog <sec|status|dump|jsonl|off>, cd-inode-peek <path>, "
            "cd-mem-purge [fraction], cd-qos <status|reset|set k=v...>, "
            "cd-persist-state, cd-reload-creds [path], "
            "cd-pool-health [stall_ms], cd-flags <list|get k|set k v>, "
@@ -564,6 +561,7 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     std::string norm = normalize_path(arg_path);
     if (config.normalize_unicode_nfc) norm = normalize_utf8_nfc_basic(norm);
     if (id_cache) id_cache->erase_subtree(norm);
+    create_baseline.invalidate_prefix(norm);
     if (download_urls) download_urls->clear();
     record_pending_invalidation(norm);
     return "OK forgot " + norm + "\n";
@@ -593,6 +591,7 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
       norm = normalize_path(arg_path);
       if (config.normalize_unicode_nfc) norm = normalize_utf8_nfc_basic(norm);
       if (id_cache) id_cache->erase_subtree(norm);
+      create_baseline.invalidate_prefix(norm);
       if (download_urls) download_urls->clear();
       record_pending_invalidation(norm);
       force_poll_requested.store(true, std::memory_order_release);
@@ -1376,11 +1375,21 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
       }
       return FuseAccessLog::global().format_dump_json(limit) + "\n";
     }
+    if (rest == "jsonl" || rest.rfind("jsonl ", 0) == 0) {
+      size_t limit = 1024;
+      if (rest.size() > 6) {
+        std::string s(trim_ws(rest.substr(6)));
+        char *ep = nullptr;
+        unsigned long v = std::strtoul(s.c_str(), &ep, 10);
+        if (ep && *ep == '\0' && v > 0) limit = std::min<size_t>(v, 4096);
+      }
+      return FuseAccessLog::global().format_jsonl_v2(limit);
+    }
     std::string s(rest);
     char *ep = nullptr;
     unsigned long sec = std::strtoul(s.c_str(), &ep, 10);
     if (!ep || *ep != '\0') {
-      return "ERROR usage: cd-accesslog <seconds|status|dump [limit]|off>\n";
+      return "ERROR usage: cd-accesslog <seconds|status|dump [limit]|jsonl [limit]|off>\n";
     }
     FuseAccessLog::global().enable_for_seconds(sec);
     return FuseAccessLog::global().format_status_json() + "\n";
@@ -1440,32 +1449,39 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
       return rss;
     };
     double frac = 0.5;
-    if (!rest.empty()) {
-      std::string s(rest);
-      char *ep = nullptr;
-      double v = std::strtod(s.c_str(), &ep);
-      if (ep && *ep == '\0' && v >= 0.0 && v <= 1.0) frac = v;
+    JemallocHelper::ReclaimMode rmode =
+        JemallocHelper::ReclaimMode::kDecayAndPurge;
+    for (const auto &tok : split_ws_tokens(rest)) {
+      if (tok == "decay") {
+        rmode = JemallocHelper::ReclaimMode::kDecay;
+      } else if (tok == "purge") {
+        rmode = JemallocHelper::ReclaimMode::kPurge;
+      } else if (tok == "both" || tok == "all") {
+        rmode = JemallocHelper::ReclaimMode::kDecayAndPurge;
+      } else {
+        char *ep = nullptr;
+        double v = std::strtod(tok.c_str(), &ep);
+        if (ep && *ep == '\0' && v >= 0.0 && v <= 1.0) frac = v;
+      }
     }
     const uint64_t rss_before = read_rss_kb();
     const size_t evicted =
         id_cache ? id_cache->trim_for_memory_pressure(frac) : 0;
     if (download_urls) download_urls->clear();
-    int trimmed = 0;
-    if (mallctl != nullptr) {
-      trimmed = (mallctl("arena.4096.purge", nullptr, nullptr, nullptr, 0) == 0)
-                    ? 1
-                    : 0;
-    } else {
-#ifdef __GLIBC__
-      trimmed = ::malloc_trim(0);
-#endif
-    }
+    auto rres = JemallocHelper::reclaim(rmode);
     const uint64_t rss_after = read_rss_kb();
-    std::string out = "{\"rss_before_kb\":" + std::to_string(rss_before) +
-                      ",\"rss_after_kb\":" + std::to_string(rss_after) +
-                      ",\"evicted_entries\":" + std::to_string(evicted) +
-                      ",\"malloc_trim_ret\":" + std::to_string(trimmed) +
-                      "}\n";
+    std::string out =
+        "{\"rss_before_kb\":" + std::to_string(rss_before) +
+        ",\"rss_after_kb\":" + std::to_string(rss_after) +
+        ",\"evicted_entries\":" + std::to_string(evicted) +
+        ",\"malloc_trim_ret\":" + std::to_string(rres.malloc_trim_ret) +
+        ",\"busy_skipped\":" +
+        std::string(rres.busy_skipped ? "true" : "false") +
+        ",\"used_jemalloc\":" +
+        std::string(rres.used_jemalloc ? "true" : "false") +
+        ",\"decay_ok\":" + std::string(rres.decay_ok ? "true" : "false") +
+        ",\"purge_ok\":" + std::string(rres.purge_ok ? "true" : "false") +
+        ",\"duration_us\":" + std::to_string(rres.duration_us) + "}\n";
     return out;
   }
 
@@ -1584,44 +1600,7 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
   }
 
   if (cmd == "cd-mem-stats") {
-    uint64_t rss_kb = 0;
-    if (FILE *sf = ::fopen("/proc/self/status", "r")) {
-      char line[256];
-      while (::fgets(line, sizeof(line), sf)) {
-        if (std::strncmp(line, "VmRSS:", 6) == 0) {
-          rss_kb = std::strtoull(line + 6, nullptr, 10);
-          break;
-        }
-      }
-      ::fclose(sf);
-    }
-    if (mallctl != nullptr) {
-      uint64_t epoch = 1;
-      size_t sz = sizeof(epoch);
-      size_t allocated = 0, active = 0, resident = 0;
-      for (int attempt = 0; attempt < 3; ++attempt) {
-        (void)mallctl("epoch", &epoch, &sz, &epoch, sz);
-        size_t ssz = sizeof(size_t);
-        (void)mallctl("stats.allocated", &allocated, &ssz, nullptr, 0);
-        (void)mallctl("stats.active", &active, &ssz, nullptr, 0);
-        (void)mallctl("stats.resident", &resident, &ssz, nullptr, 0);
-        if (allocated <= active) break;
-      }
-      return "{\"allocator\":\"jemalloc\",\"rss_kb\":" + std::to_string(rss_kb) +
-             ",\"allocated_bytes\":" + std::to_string(allocated) +
-             ",\"active_bytes\":" + std::to_string(active) +
-             ",\"resident_bytes\":" + std::to_string(resident) + "}\n";
-    }
-#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
-    struct mallinfo2 mi = ::mallinfo2();
-    return "{\"allocator\":\"glibc\",\"rss_kb\":" + std::to_string(rss_kb) +
-           ",\"allocated_bytes\":" + std::to_string(mi.uordblks) +
-           ",\"free_bytes\":" + std::to_string(mi.fordblks) +
-           ",\"arena_bytes\":" + std::to_string(mi.arena) +
-           ",\"mmap_bytes\":" + std::to_string(mi.hblkhd) + "}\n";
-#else
-    return "{\"allocator\":\"glibc\",\"rss_kb\":" + std::to_string(rss_kb) + "}\n";
-#endif
+    return JemallocHelper::format_stats_json() + "\n";
   }
 
   if (cmd == "cd-failpoint") {

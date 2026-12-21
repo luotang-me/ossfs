@@ -223,6 +223,77 @@ int NumaAffinityScheduler::select_node_for_worker(size_t worker_index,
   return topo_.nodes[worker_index % topo_.nodes.size()].node_id;
 }
 
+size_t NumaAffinityScheduler::select_nearest_vq_for_numa(
+    size_t num_request_queues, size_t numa_node_count, size_t numa_ordinal) {
+  if (num_request_queues == 0) return 0;
+  if (numa_node_count == 0) return 0;
+  size_t ord = numa_ordinal % numa_node_count;
+  if (num_request_queues >= numa_node_count) {
+    // Round-robin assignment: VQ q lives on NUMA (q % numa_node_count), so
+    // the first VQ owned by ordinal `ord` is exactly `ord`.
+    return ord;
+  }
+  // Fewer VQs than NUMA nodes: fold NUMA ordinals evenly across available VQs.
+  return (ord * num_request_queues) / numa_node_count;
+}
+
+size_t NumaAffinityScheduler::get_nearest_vq_per_numa(size_t num_request_queues,
+                                                      int numa_node_id) const {
+  if (num_request_queues == 0) return 0;
+  std::lock_guard<std::mutex> lk(mu_);
+  if (topo_.nodes.empty()) return 0;
+  size_t ord = 0;
+  bool found = false;
+  for (size_t i = 0; i < topo_.nodes.size(); ++i) {
+    if (topo_.nodes[i].node_id == numa_node_id) {
+      ord = i;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    ord = (numa_node_id >= 0)
+              ? (static_cast<size_t>(numa_node_id) % topo_.nodes.size())
+              : 0;
+  }
+  return select_nearest_vq_for_numa(num_request_queues, topo_.nodes.size(),
+                                    ord);
+}
+
+std::vector<size_t> NumaAffinityScheduler::get_vqs_for_numa(
+    size_t num_request_queues, int numa_node_id) const {
+  std::vector<size_t> out;
+  if (num_request_queues == 0) return out;
+  std::lock_guard<std::mutex> lk(mu_);
+  if (topo_.nodes.empty()) {
+    for (size_t q = 0; q < num_request_queues; ++q) out.push_back(q);
+    return out;
+  }
+  size_t ord = topo_.nodes.size();
+  for (size_t i = 0; i < topo_.nodes.size(); ++i) {
+    if (topo_.nodes[i].node_id == numa_node_id) {
+      ord = i;
+      break;
+    }
+  }
+  if (ord == topo_.nodes.size()) {
+    out.push_back(select_nearest_vq_for_numa(
+        num_request_queues, topo_.nodes.size(),
+        numa_node_id >= 0 ? static_cast<size_t>(numa_node_id) : 0));
+    return out;
+  }
+  for (size_t q = 0; q < num_request_queues; ++q) {
+    if ((q % topo_.nodes.size()) == ord) {
+      out.push_back(q);
+    }
+  }
+  if (out.empty()) {
+    out.push_back(select_nearest_vq_for_numa(num_request_queues,
+                                             topo_.nodes.size(), ord));
+  }
+  return out;
+}
+
 int NumaAffinityScheduler::pin_current_thread(size_t worker_index,
                                               const char *role,
                                               int preferred_node) {

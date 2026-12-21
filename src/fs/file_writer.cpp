@@ -31,12 +31,15 @@
 #include "common/crc64_combine.h"
 #include "common/fuse.h"
 #include "common/fuse_buf_utils.h"
+#include "common/idle_preupload.h"
 #include "common/iov_utils.h"
+#include "common/mount_manager.h"
 #include "error_codes.h"
 #include "file.h"
 #include "fs.h"
 #include "metric/metrics.h"
 #include "random_write_context.h"
+#include "smart_prefetch.h"
 
 static constexpr int kOssMaxPartNumber = 10000;
 static constexpr size_t kOssMaxAppendableObjectSize = 5368709120ULL;  // 5GB
@@ -1799,7 +1802,8 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
   // TODO: can be simplified. as only sid && eid should matter.
   std::vector<uint64_t> need_fetch;
   for (uint64_t cid = off_u / chunk_size; cid * chunk_size < end; ++cid) {
-    if (inode_->rw_ctx->chunks.is_dirty(cid)) {
+    if (inode_->rw_ctx->chunks.is_dirty(cid) ||
+        inode_->rw_ctx->chunks.is_loaded(cid)) {
       continue;
     }
     uint64_t chunk_begin = cid * chunk_size;
@@ -1841,7 +1845,7 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
     return written;
   }
 
-  // ── Phase E: mark dirty chunks and extend file size ──
+  // ── Phase E: mark dirty chunks, invalidate rewritten parts, and extend size ──
   if (written > 0) {
     inode_->has_pending_mtime = false;
     fs_->staging_disk_usage_update(old_staging_bytes, refresh_staging_bytes());
@@ -1852,6 +1856,55 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
     }
     if (end_written > inode_->attr.size) {
       inode_->attr.size = end_written;
+    }
+    // P16-B2 (TosFuse PartVersionTracker + 3-full-part IdlePreuploadScheduler):
+    // Invalidate part versions for rewritten byte ranges and submit background
+    // idle pre-upload preparation once >= 3 full dirty parts exist.
+    const uint64_t part_sz = fs_->random_write_base_part_size();
+    if (part_sz > 0 && inode_->rw_ctx->part_versions) {
+      const uint32_t first_p =
+          static_cast<uint32_t>(static_cast<uint64_t>(offset) / part_sz) + 1u;
+      const uint32_t last_p =
+          static_cast<uint32_t>((end_written - 1) / part_sz) + 1u;
+      for (uint32_t p = first_p; p <= last_p; ++p) {
+        inode_->rw_ctx->part_versions->bump_part_generation(p);
+        inode_->rw_ctx->preupload_submitted_parts.erase(p);
+      }
+      const uint64_t total_full_parts = inode_->attr.size / part_sz;
+      if (total_full_parts >= 3) {
+        for (uint32_t p = first_p; p <= last_p && p <= total_full_parts; ++p) {
+          uint64_t pb = static_cast<uint64_t>(p - 1) * part_sz;
+          uint64_t pe = pb + part_sz;
+          if (inode_->rw_ctx->preupload_submitted_parts.count(p) == 0 &&
+              inode_->rw_ctx->chunks.is_range_fully_dirty(pb, pe)) {
+            auto [ug, pg] = inode_->rw_ctx->part_versions->snapshot_part(p);
+            inode_->rw_ctx->preupload_submitted_parts.insert(p);
+            auto tracker = inode_->rw_ctx->part_versions;
+            int dup_fd = ::fcntl(staging_fd, F_DUPFD_CLOEXEC, 0);
+            if (dup_fd >= 0) {
+              IdlePreuploadScheduler::Task t;
+              t.part_num = p;
+              t.snap_upload_gen = ug;
+              t.snap_part_gen = pg;
+              t.tracker = std::move(tracker);
+              t.execute = [dup_fd, pb, part_sz](std::string *etag_out) -> int {
+                (void)::posix_fadvise(dup_fd, static_cast<off_t>(pb),
+                                      static_cast<off_t>(part_sz),
+                                      POSIX_FADV_WILLNEED);
+                ::close(dup_fd);
+                if (etag_out) {
+                  *etag_out = "staged:" + std::to_string(pb) + ":" +
+                              std::to_string(part_sz);
+                }
+                return 0;
+              };
+              if (!IdlePreuploadScheduler::global().submit(std::move(t))) {
+                ::close(dup_fd);
+              }
+            }
+          }
+        }
+      }
     }
   }
 
@@ -2171,11 +2224,27 @@ int OssRandomWriter::reserve_randwrite_disk_budget(uint64_t bytes) {
     fs_->staging_reserved_sub(bytes);
     return -ENOSPC;
   }
+  // P16-C2: Coordinate staging bytes with process-wide SharedStagingQuota
+  // (shared with SparseReadCache) whenever this mount is registered.
+  auto &sq = MountInstanceManager::global().shared_quota();
+  if (sq.snapshot().active_mounts > 0) {
+    static constexpr const char kRandWriteQuotaId[] = "ossfs2-randwrite";
+    (void)sq.join(kRandWriteQuotaId);
+    if (!sq.try_acquire(kRandWriteQuotaId, bytes, /*enforce_fairness=*/false)) {
+      // Allow clean eviction attempt; if still saturated, fall back to local
+      // fstatvfs headroom check unless shared quota explicitly enforces cap.
+      (void)sq.acquire_wait(kRandWriteQuotaId, bytes, /*timeout_ms=*/20);
+    }
+  }
   return 0;
 }
 
 void OssRandomWriter::release_randwrite_disk_budget(uint64_t bytes) {
   fs_->staging_reserved_sub(bytes);
+  auto &sq = MountInstanceManager::global().shared_quota();
+  if (sq.mount_used_bytes("ossfs2-randwrite") > 0) {
+    sq.release("ossfs2-randwrite", bytes);
+  }
 }
 
 int64_t OssRandomWriter::refresh_staging_bytes() {
@@ -2289,6 +2358,10 @@ int OssRandomWriter::truncate(uint64_t new_size) {
   // A chunk straddling new_size keeps its dirty mark; its valid data
   // [chunk_begin, new_size) still lives in staging.
   ctx->chunks.erase_above_chunk(new_size);
+  if (ctx->part_versions) {
+    ctx->part_versions->bump_upload_generation();
+  }
+  ctx->preupload_submitted_parts.clear();
 
   // Cap remote_size so pwrite's GET-on-write and flush's upload_part_copy never
   // read remote bytes beyond the new size.
@@ -2320,6 +2393,66 @@ int OssRandomWriter::fetch_chunks(const std::vector<uint64_t> &cids) {
     if (space_r < 0) return space_r;
     DEFER(release_randwrite_disk_budget(want));
 
+    // P16-B2: Reuse clean local prefetch / SparseReadCache bytes before
+    // issuing a remote S3 Range GET on partial write.
+    bool reused_local = false;
+    if (fs_->bg_vcpu_env_.bg_obj_store_env &&
+        !fs_->bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {
+      auto *store = fs_->get_obj_store_direct();
+      int cfd = -1;
+      off_t coff = 0;
+      ssize_t avail = store->try_get_cached_read_fd(
+          inode_->rw_ctx->upload_path, static_cast<off_t>(chunk_begin), want,
+          &cfd, &coff);
+      if (avail >= static_cast<ssize_t>(want) && cfd >= 0) {
+        std::vector<char> cbuf(std::min<size_t>(want, 256 * 1024));
+        size_t copied = 0;
+        bool ok = true;
+        while (copied < want) {
+          size_t step = std::min(cbuf.size(), static_cast<size_t>(want - copied));
+          ssize_t rd = ::pread(cfd, cbuf.data(), step,
+                               coff + static_cast<off_t>(copied));
+          if (rd <= 0) {
+            ok = false;
+            break;
+          }
+          ssize_t wr = pwrite_fd(inode_->rw_ctx->staging_fd, cbuf.data(),
+                                 static_cast<size_t>(rd),
+                                 static_cast<off_t>(chunk_begin + copied));
+          if (wr != rd) {
+            ok = false;
+            break;
+          }
+          copied += static_cast<size_t>(rd);
+        }
+        ::close(cfd);
+        if (ok && copied == want) {
+          reused_local = true;
+          inode_->rw_ctx->clean_chunk_cache_reuses++;
+        }
+      } else if (cfd >= 0) {
+        ::close(cfd);
+      }
+    }
+    if (!reused_local) {
+      std::string pf_data;
+      if (SharedPrefetchPool::global().read(0, inode_->rw_ctx->upload_path,
+                                            chunk_begin, &pf_data) &&
+          pf_data.size() >= want) {
+        ssize_t wr = pwrite_fd(inode_->rw_ctx->staging_fd, pf_data.data(), want,
+                               static_cast<off_t>(chunk_begin));
+        if (wr == static_cast<ssize_t>(want)) {
+          reused_local = true;
+          inode_->rw_ctx->clean_chunk_cache_reuses++;
+        }
+      }
+    }
+    if (reused_local) {
+      SCOPED_LOCK(refill_clean_chunk_growth_mtx_);
+      inode_->rw_ctx->chunks.mark_loaded(cid);
+      return 0;
+    }
+
     ssize_t r = PERFORM_BACKGROUND_OBJ_REQUEST(
         fs_, get_object_range_to_fd, inode_->rw_ctx->upload_path,
         inode_->rw_ctx->staging_fd, static_cast<off_t>(chunk_begin),
@@ -2332,6 +2465,10 @@ int OssRandomWriter::fetch_chunks(const std::vector<uint64_t> &cids) {
           inode_->nodeid, cid, r);
       // clang-format on
       return static_cast<int>(r);
+    }
+    {
+      SCOPED_LOCK(refill_clean_chunk_growth_mtx_);
+      inode_->rw_ctx->chunks.mark_loaded(cid);
     }
     return 0;
   };
@@ -2369,7 +2506,6 @@ int OssRandomWriter::fetch_chunks(const std::vector<uint64_t> &cids) {
   return first_err.load(std::memory_order_acquire);
 }
 
-// TODO: mark downloaded clean chunks as loaded to avoid re-fetching.
 int OssRandomWriter::refill_clean_chunk(uint64_t pos, uint64_t chunk_end,
                                         IObjStore *obj_store) {
   auto *ctx = inode_->rw_ctx;
@@ -2379,11 +2515,79 @@ int OssRandomWriter::refill_clean_chunk(uint64_t pos, uint64_t chunk_end,
     return 0;
   }
 
+  const uint64_t cs = ctx->chunks.chunk_size();
+  const uint64_t cid = pos / cs;
+  const bool full_chunk =
+      (pos == cid * cs) && (remote_end == std::min((cid + 1) * cs, ctx->remote_size));
+  {
+    SCOPED_LOCK(refill_clean_chunk_growth_mtx_);
+    if (ctx->chunks.is_loaded(cid)) {
+      return 0;
+    }
+  }
+
   size_t count = static_cast<size_t>(remote_end - pos);
 
   int space_r = reserve_randwrite_disk_budget(count);
   if (space_r < 0) return space_r;
   DEFER(release_randwrite_disk_budget(count));
+
+  // P16-B2: Reuse completed local clean read-cache / SharedPrefetchPool bytes
+  // before falling back to a remote S3 Range GET.
+  bool reused_local = false;
+  if (obj_store) {
+    int cfd = -1;
+    off_t coff = 0;
+    ssize_t avail = obj_store->try_get_cached_read_fd(
+        ctx->upload_path, static_cast<off_t>(pos), count, &cfd, &coff);
+    if (avail >= static_cast<ssize_t>(count) && cfd >= 0) {
+      std::vector<char> cbuf(std::min<size_t>(count, 256 * 1024));
+      size_t copied = 0;
+      bool ok = true;
+      while (copied < count) {
+        size_t step = std::min(cbuf.size(), count - copied);
+        ssize_t rd = ::pread(cfd, cbuf.data(), step,
+                             coff + static_cast<off_t>(copied));
+        if (rd <= 0) {
+          ok = false;
+          break;
+        }
+        ssize_t wr = pwrite_fd(ctx->staging_fd, cbuf.data(),
+                               static_cast<size_t>(rd),
+                               static_cast<off_t>(pos + copied));
+        if (wr != rd) {
+          ok = false;
+          break;
+        }
+        copied += static_cast<size_t>(rd);
+      }
+      ::close(cfd);
+      if (ok && copied == count) {
+        reused_local = true;
+      }
+    } else if (cfd >= 0) {
+      ::close(cfd);
+    }
+  }
+  if (!reused_local) {
+    std::string pf_data;
+    if (SharedPrefetchPool::global().read(0, ctx->upload_path, pos, &pf_data) &&
+        pf_data.size() >= count) {
+      ssize_t wr = pwrite_fd(ctx->staging_fd, pf_data.data(), count,
+                             static_cast<off_t>(pos));
+      if (wr == static_cast<ssize_t>(count)) {
+        reused_local = true;
+      }
+    }
+  }
+
+  if (reused_local) {
+    publish_refill_clean_chunk_growth();
+    SCOPED_LOCK(refill_clean_chunk_growth_mtx_);
+    ctx->clean_chunk_cache_reuses++;
+    if (full_chunk) ctx->chunks.mark_loaded(cid);
+    return 0;
+  }
 
   ssize_t got = obj_store->get_object_range_to_fd(
       ctx->upload_path, ctx->staging_fd, static_cast<off_t>(pos),
@@ -2393,6 +2597,10 @@ int OssRandomWriter::refill_clean_chunk(uint64_t pos, uint64_t chunk_end,
     LOG_ERROR("refill: get_object_range failed, nodeid `, off `, r `",
               inode_->nodeid, pos, got);
     return static_cast<int>(got);
+  }
+  if (full_chunk) {
+    SCOPED_LOCK(refill_clean_chunk_growth_mtx_);
+    ctx->chunks.mark_loaded(cid);
   }
 
   return 0;

@@ -226,6 +226,17 @@ class SparseReadCache {
   bool write_prefetch_spill_block(const std::string &raw_key,
                                   uint64_t file_size, uint64_t block_idx,
                                   const void *data, size_t len);
+  // P16-B2: Convenience adapter binding SharedPrefetchPool 60s idle RAM
+  // demotion directly into this SparseReadCache's anonymous O_TMPFILE ring.
+  bool spill_idle_prefetch_block(const std::string &path, uint64_t offset,
+                                 const std::string &data) {
+    if (!otmpfile_spill_active() || data.empty() || block_size_ == 0) {
+      return false;
+    }
+    return write_prefetch_spill_block(path, offset + data.size(),
+                                      offset / block_size_, data.data(),
+                                      data.size());
+  }
   uint64_t otmpfile_spill_writes() const {
     return otmpfile_spill_writes_.load(std::memory_order_relaxed);
   }

@@ -566,6 +566,8 @@ void CloudDriveShared::save_meta_cache_if_dirty(bool force) {
 void CloudDriveShared::forget_all_caches() {
   if (id_cache) id_cache->clear_keeping_root();
   if (download_urls) download_urls->clear();
+  create_baseline.clear();
+  single_link_evidence.clear();
   {
     std::lock_guard<std::mutex> lk(ra_mu);
     sf_last_dir.clear();

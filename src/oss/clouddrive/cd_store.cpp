@@ -1163,6 +1163,15 @@ int CloudDriveStore::head_object(std::string_view path, ObjHeaderMeta &meta) {
       return 0;
     }
   }
+  ImmediateCreateReceipt create_rec;
+  if (shared_->create_baseline.lookup(norm, &create_rec)) {
+    meta.size = create_rec.size;
+    meta.mtime = create_rec.mtime.tv_sec;
+    meta.etag = create_rec.etag;
+    meta.type = std::string(kOssObjectTypeNormal);
+    meta.storage_class = "Standard";
+    return 0;
+  }
   DriveItem item;
   int r = resolve_path(norm, &item);
   if (r < 0) return r;
@@ -1201,6 +1210,23 @@ int CloudDriveStore::stat(std::string_view path, struct stat *buf,
       if (etag) {
         *etag = UploadJournal::synthetic_etag_for_sha(pending.content_sha256);
       }
+      return 0;
+    }
+  }
+  if (!trailing_slash) {
+    ImmediateCreateReceipt create_rec;
+    if (shared_->create_baseline.lookup(norm, &create_rec)) {
+      if (buf) {
+        DriveItem synth;
+        synth.is_dir = false;
+        synth.size = create_rec.size;
+        synth.mtime = create_rec.mtime;
+        synth.version = create_rec.etag;
+        fill_stat_from_item(synth, shared_->config, buf);
+        uint32_t nl = shared_->hardlinks.link_count(norm);
+        if (nl > 1) buf->st_nlink = nl;
+      }
+      if (etag) *etag = create_rec.etag;
       return 0;
     }
   }
@@ -2437,6 +2463,7 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
                              journaled ? &state : nullptr,
                              atomic_if_match ? expected_etag : nullptr);
     if (r == -ESTALE && check_conflict) {
+      shared_->create_baseline.invalidate(norm);
       std::string rem_ver = "<modified>";
       DriveItem fresh;
       if (api_->get_item(existing.id, &fresh) == 0) {
@@ -2452,6 +2479,7 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
       }
       return -ESTALE;
     } else if (r == -ENOENT) {
+      shared_->create_baseline.invalidate(norm);
       shared_->id_cache->erase(norm);
       if (check_conflict) {
         if (journaled) {
@@ -2479,6 +2507,9 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
         shared_->read_cache->invalidate_item(existing.effective_id());
       }
       shared_->id_cache->put(norm, updated);
+      shared_->create_baseline.record(ImmediateCreateReceipt{
+          norm, updated.version, updated.size, updated.mtime, 0,
+          shared_->hardlinks.group_id_for(norm).empty()});
       sync_hardlink_peers_after_write(norm, updated);
       if (etag) *etag = updated.version;
       return static_cast<ssize_t>(src->size());
@@ -2554,6 +2585,9 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
   }
   if (journaled) shared_->journal->complete(jentry.entry_id);
   shared_->id_cache->put(norm, created);
+  shared_->create_baseline.record(ImmediateCreateReceipt{
+      norm, created.version, created.size, created.mtime, 0, true});
+  shared_->single_link_evidence.mark_single_link(norm);
   sync_hardlink_peers_after_write(norm, created);
   if (shared_->persist_table && shared_->persist_table->is_open()) {
     PersistedNodeRecord rec;
@@ -2770,8 +2804,12 @@ void CloudDriveStore::process_claimed_journal_entry(
     bool is_latest = shared_->journal->is_latest_for_path(entry.entry_id);
     if (is_latest) {
       shared_->id_cache->put(entry.path, result);
+      shared_->create_baseline.record(ImmediateCreateReceipt{
+          entry.path, result.version, result.size, result.mtime, 0,
+          shared_->hardlinks.group_id_for(entry.path).empty()});
       sync_hardlink_peers_after_write(entry.path, result);
     } else {
+      shared_->create_baseline.invalidate(entry.path);
       // A newer async write superseded this entry while it was uploading;
       // propagate the newly created remote ID so the newer write replaces
       // in place without creating a duplicate.
@@ -3322,6 +3360,10 @@ int CloudDriveStore::rename_object(std::string_view src_path,
     (void)shared_->meta_writeback->drain_path(src_norm);
     shared_->meta_writeback->retire_path(dst_norm);
   }
+  shared_->create_baseline.invalidate_prefix(src_norm);
+  shared_->create_baseline.invalidate_prefix(dst_norm);
+  shared_->single_link_evidence.invalidate(src_norm);
+  shared_->single_link_evidence.invalidate(dst_norm);
   if (shared_->is_ignored_path(dst_norm)) return -EACCES;
   int plr = check_onedrive_path_limit(
       shared_->config, dst_norm,
@@ -3535,6 +3577,10 @@ int CloudDriveStore::rename_dir(std::string_view src_path,
     (void)shared_->meta_writeback->drain_path(src_norm);
     shared_->meta_writeback->retire_path(dst_norm);
   }
+  shared_->create_baseline.invalidate_prefix(src_norm);
+  shared_->create_baseline.invalidate_prefix(dst_norm);
+  shared_->single_link_evidence.invalidate(src_norm);
+  shared_->single_link_evidence.invalidate(dst_norm);
   if (shared_->config.expose_lost_and_found &&
       (src_norm == "/lost+found" || dst_norm == "/lost+found")) {
     return -EROFS;
@@ -3643,10 +3689,56 @@ int CloudDriveStore::delete_object(std::string_view path) {
   if (shared_->meta_writeback) {
     shared_->meta_writeback->retire_path(norm);
   }
-  int r = resolve_path(norm, &item);
-  if (r == -ENOENT) return 0;
-  if (r < 0) return r;
-  if (trailing_slash && !item.is_dir) return -ENOTDIR;
+  shared_->create_baseline.invalidate(norm);
+  int r = 0;
+  // P16-B1 (Zero-HEAD SingleLinkEvidence): on S3/RustFS, if this file has
+  // authoritative single-link evidence and no hardlink group, delete directly
+  // by key without paying an extra pre-delete HEAD RPC.
+  if (shared_->config.provider == Provider::kS3 && !trailing_slash &&
+      shared_->hardlinks.link_count(norm) <= 1 &&
+      shared_->single_link_evidence.is_known_single_link(norm)) {
+    item.id = norm;
+    item.is_dir = false;
+  } else {
+    r = resolve_path(norm, &item);
+    if (r == -ENOENT) return 0;
+    if (r < 0) return r;
+    if (trailing_slash && !item.is_dir) return -ENOTDIR;
+  }
+  shared_->single_link_evidence.invalidate(norm);
+
+  // P16-C1: Anchor/Alias promotion BEFORE deleting an unlinked anchor so
+  // surviving zero-copy pointer aliases never lose their backing data!
+  std::string pre_hl_gid = shared_->hardlinks.group_id_for(norm);
+  auto hl_guard = pre_hl_gid.empty()
+                      ? GroupLockManager::ScopedGroupLocks{}
+                      : shared_->hardlinks.group_locks().acquire({pre_hl_gid});
+  if (shared_->config.s3_hardlink_anchor_alias && !pre_hl_gid.empty() &&
+      shared_->hardlinks.anchor_for_group(pre_hl_gid) == norm) {
+    auto peers = shared_->hardlinks.peer_paths(norm);
+    std::string candidate;
+    for (const auto &p : peers) {
+      if (p != norm) {
+        candidate = p;
+        break;
+      }
+    }
+    if (!candidate.empty()) {
+      std::string_view cp_sv, cn_sv;
+      split_path(candidate, &cp_sv, &cn_sv);
+      DriveItem cp_item;
+      if (resolve_path(std::string(cp_sv), &cp_item) == 0 && cp_item.is_dir) {
+        DriveItem promoted;
+        int pr = api_->copy(item, cp_item.effective_id(), cn_sv, &promoted);
+        if (pr == 0) {
+          promoted.hardlink_role = "anchor";
+          promoted.hardlink_anchor.clear();
+          promoted.size = item.size;
+          shared_->id_cache->put(candidate, promoted);
+        }
+      }
+    }
+  }
 
   uint64_t wal_tx = 0;
   if (shared_->op_log) {
@@ -3664,14 +3756,13 @@ int CloudDriveStore::delete_object(std::string_view path) {
     if (shared_->persist_table && shared_->persist_table->is_open()) {
       shared_->persist_table->remove_by_path(norm);
     }
-    // P9-5: Unlink hardlink alias cleanly refreshes surviving peers' refs (or
-    // strips stale hardlink headers when down to a single standalone survivor).
-    std::string hl_gid;
-    auto remaining = shared_->hardlinks.unregister_path_with_group(norm, &hl_gid);
-    if (remaining.size() >= 2) {
-      refresh_hardlink_group_metadata(hl_gid, remaining);
-    } else if (remaining.size() == 1) {
-      refresh_hardlink_group_metadata("", remaining);
+    // P9-5 / P16-C1: Unlink hardlink alias/anchor cleanly refreshes surviving
+    // peers' refs (and promotes new anchor in Anchor/Alias mode).
+    auto outcome = shared_->hardlinks.unregister_path_with_promotion(norm);
+    if (outcome.remaining_refs.size() >= 2) {
+      refresh_hardlink_group_metadata(outcome.group_id, outcome.remaining_refs);
+    } else if (outcome.remaining_refs.size() == 1) {
+      refresh_hardlink_group_metadata("", outcome.remaining_refs);
     }
     if (wal_tx > 0 && shared_->op_log) {
       if (shared_->op_log->commit_op(wal_tx)) {
@@ -3714,6 +3805,7 @@ int CloudDriveStore::delete_objects_under_dir(
       } else if (removed_unsynced_new) {
         DriveItem cached;
         if (!shared_->id_cache->get(child_norm, &cached) || cached.id.empty()) {
+          shared_->create_baseline.invalidate(child_norm);
           shared_->id_cache->erase_subtree(child_norm);
           shared_->id_cache->put_negative(child_norm);
           continue;
@@ -3739,6 +3831,7 @@ int CloudDriveStore::delete_objects_under_dir(
     }
     for (const auto &p : target_paths) {
       if (shared_->journal) shared_->journal->discard_pending_for_path(p);
+      shared_->create_baseline.invalidate_prefix(p);
       shared_->id_cache->erase_subtree(p);
       shared_->id_cache->put_negative(p);
     }
@@ -3845,6 +3938,7 @@ ssize_t CloudDriveStore::put_symlink(std::string_view path,
       api_->resolve_item_size(&created);
     }
   }
+  shared_->create_baseline.invalidate(norm);
   shared_->id_cache->put(norm, created);
   return static_cast<ssize_t>(target.size());
 }

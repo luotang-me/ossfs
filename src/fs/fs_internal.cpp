@@ -93,6 +93,18 @@ int OssFs::lookup_try_local_attr_cache(
     return -ENOENT;
   }
 
+  // P16-B1 (ByteFuse DirectoryNameCache CompleteNameSet): if parent dir has a
+  // fresh complete name snapshot (from mkdir or full readdir) and `name` is
+  // absent, short-circuit with -ENOENT (0 remote HEAD) and propagate remaining
+  // TTL clamp so FUSE negative dentry never outlives the directory snapshot.
+  uint64_t rem_ms = 0;
+  if (parent_inode->name_cache.query(name, &rem_ms) ==
+      DirectoryNameCache::QueryResult::kDefinitelyAbsent) {
+    dir_name_cache_negative_hits_.fetch_add(1, std::memory_order_relaxed);
+    tls_lookup_neg_ttl_clamp_sec() = static_cast<double>(rem_ms) / 1000.0;
+    return -ENOENT;
+  }
+
   return -E_CONTINUE_LOOKUP;
 }
 
@@ -263,6 +275,7 @@ void OssFs::lookup_create_new_inode(DirInode *parent_inode,
     add_new_inode_to_global_map(child_inode);
     parent_inode->add_child_node(child_inode);
   }
+  parent_inode->name_cache.record_add(name);
 }
 
 int OssFs::lookup_with_inode_ref(DirInode *parent_inode, std::string_view name,
@@ -460,6 +473,12 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
     std::lock_guard<std::mutex> l(inodes_map_lck_);
     add_new_inode_to_global_map(child_inode);
     parent_inode->add_child_node_directly(child_inode);
+  }
+  parent_inode->name_cache.record_add(name);
+  if (type == InodeType::kDir) {
+    uint64_t new_dir_ttl_ms =
+        std::max<uint64_t>(options_.attr_timeout, 5ULL) * 1000ULL;
+    static_cast<DirInode *>(child_inode)->name_cache.mark_empty(new_dir_ttl_ms);
   }
 
   if (negative_cache_) negative_cache_->erase(full_path);

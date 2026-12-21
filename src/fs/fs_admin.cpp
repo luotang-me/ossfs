@@ -34,6 +34,16 @@ std::string OssFs::process_uds_request(std::string_view action,
     return warmup(param);
   } else if (action == "dump-status") {
     return dump_status();
+  } else if (action == "nodetable-exact") {
+    unsigned long long nodeid = 0;
+    unsigned long long expected_gen = 0;
+    std::string p(param);
+    if (std::sscanf(p.c_str(), "%llu %llu", &nodeid, &expected_gen) >= 1 &&
+        nodeid > 0) {
+      return inspect_node_exact(static_cast<uint64_t>(nodeid),
+                                static_cast<uint64_t>(expected_gen));
+    }
+    return "{\"error\":\"usage: nodetable-exact <nodeid> [expected_gen]\"}";
   }
 
   std::string output = "Not supported for action \"" + std::string(action) +

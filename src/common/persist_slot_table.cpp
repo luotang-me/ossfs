@@ -459,8 +459,10 @@ std::string MmapPersistSlotTable::format_status_json() const {
                       : 0;
   uint64_t gen =
       base_ ? __atomic_load_n(&header()->generation, __ATOMIC_ACQUIRE) : 0;
+  uint32_t fv = base_ ? header()->format_version : kFormatVersion;
   std::string out = "{";
   out += "\"open\":" + std::string(base_ ? "true" : "false");
+  out += ",\"format_version\":" + std::to_string(fv);
   out += ",\"capacity\":" + std::to_string(slot_count_);
   out += ",\"active_slots\":" + std::to_string(path_to_slot_.size());
   out += ",\"recovered_slots\":" + std::to_string(recovered_.size());
@@ -469,6 +471,44 @@ std::string MmapPersistSlotTable::format_status_json() const {
   out += ",\"generation\":" + std::to_string(gen);
   out += "}";
   return out;
+}
+
+uint32_t MmapPersistSlotTable::format_version() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return base_ ? header()->format_version : kFormatVersion;
+}
+
+bool MmapPersistSlotTable::rewrite_layout_in_place(
+    uint32_t target_format_version, std::string *err_out) {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!base_ || fd_ < 0) {
+    if (err_out) *err_out = "persist slot table is not open";
+    return false;
+  }
+  if (target_format_version == 0 || target_format_version > kFormatVersion) {
+    if (err_out) {
+      *err_out = "unsupported target format_version: " +
+                 std::to_string(target_format_version);
+    }
+    return false;
+  }
+  for (const auto &[path, idx] : path_to_slot_) {
+    (void)path;
+    if (idx >= slot_count_) continue;
+    SlotPair *sp = slot_at(idx);
+    bool v0 = validate_copy(sp->copies[0]);
+    bool v1 = validate_copy(sp->copies[1]);
+    if (!v0 && !v1) continue;
+    int winner = (v0 && (!v1 || sp->copies[0].seq >= sp->copies[1].seq)) ? 0 : 1;
+    sp->copies[winner ^ 1] = sp->copies[winner];
+  }
+  Header *hdr = header();
+  hdr->format_version = target_format_version;
+  hdr->generation++;
+  std::atomic_thread_fence(std::memory_order_release);
+  (void)::msync(base_, mapped_bytes_, MS_SYNC);
+  (void)::fsync(fd_);
+  return true;
 }
 
 }  // namespace OssFileSystem

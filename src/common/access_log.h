@@ -27,11 +27,18 @@
 
 namespace OssFileSystem {
 
-// Time-bounded on-demand FUSE access log (inspired by TosFuse AccessLog).
-// Zero overhead on the hot path when inactive (a single relaxed atomic load);
-// when enabled for a bounded duration via `cd-accesslog <sec>`, captures
-// structured FUSE op records into a bounded ring buffer and automatically
-// disables itself once the deadline expires.
+// Multi-stage latency breakdown for AccessLogTrace JSONL v2 (microseconds).
+struct AccessLogStageBreakdown {
+  uint64_t queue_us = 0;
+  uint64_t cache_us = 0;
+  uint64_t prefetch_us = 0;
+  uint64_t rpc_us = 0;
+  uint64_t callback_us = 0;
+};
+
+// Time-bounded on-demand FUSE access log & multi-stage AccessLogTrace JSONL v2
+// (inspired by TosFuse AccessLog + ByteFuse multi-stage trace).
+// Zero overhead on the hot path when inactive (single relaxed atomic load).
 class FuseAccessLog {
  public:
   static constexpr size_t kRingCapacity = 4096;
@@ -43,6 +50,7 @@ class FuseAccessLog {
     uint64_t size = 0;
     uint64_t latency_us = 0;
     int32_t err = 0;
+    AccessLogStageBreakdown stages;
   };
 
   static FuseAccessLog &global() {
@@ -60,9 +68,7 @@ class FuseAccessLog {
     enabled_until_ns_.store(deadline, std::memory_order_release);
   }
 
-  void disable() {
-    enabled_until_ns_.store(0, std::memory_order_release);
-  }
+  void disable() { enabled_until_ns_.store(0, std::memory_order_release); }
 
   bool is_active() const {
     const uint64_t until = enabled_until_ns_.load(std::memory_order_relaxed);
@@ -82,6 +88,14 @@ class FuseAccessLog {
 
   void record(TrackedFuseOp op, uint64_t ino, uint64_t size,
               uint64_t latency_us, int32_t err) {
+    AccessLogStageBreakdown st;
+    st.callback_us = latency_us;
+    record_traced(op, ino, size, latency_us, err, st);
+  }
+
+  void record_traced(TrackedFuseOp op, uint64_t ino, uint64_t size,
+                     uint64_t latency_us, int32_t err,
+                     const AccessLogStageBreakdown &stages) {
     const uint64_t until = enabled_until_ns_.load(std::memory_order_relaxed);
     if (__builtin_expect(until == 0, 1)) return;
     const uint64_t now = steady_now_ns();
@@ -96,6 +110,7 @@ class FuseAccessLog {
     rec.size = size;
     rec.latency_us = latency_us;
     rec.err = err;
+    rec.stages = stages;
     std::lock_guard<std::mutex> lk(mu_);
     ring_[write_idx_ % kRingCapacity] = rec;
     write_idx_++;
@@ -130,26 +145,47 @@ class FuseAccessLog {
     out += ",\"remaining_sec\":" + std::to_string(remaining_seconds());
     out += ",\"total_recorded\":" + std::to_string(total_recorded());
     out += ",\"capacity\":" + std::to_string(kRingCapacity);
+    out += ",\"format_version\":2";
     out += "}";
     return out;
   }
 
+  static std::string format_record_v2_json(const Record &r) {
+    return "{\"v\":2,\"ts_us\":" + std::to_string(r.ts_us) + ",\"op\":\"" +
+           fuse_op_name(r.op) + "\",\"ino\":" + std::to_string(r.ino) +
+           ",\"size\":" + std::to_string(r.size) + ",\"latency_us\":" +
+           std::to_string(r.latency_us) + ",\"err\":" + std::to_string(r.err) +
+           ",\"stages\":{\"queue_us\":" + std::to_string(r.stages.queue_us) +
+           ",\"cache_us\":" + std::to_string(r.stages.cache_us) +
+           ",\"prefetch_us\":" + std::to_string(r.stages.prefetch_us) +
+           ",\"rpc_us\":" + std::to_string(r.stages.rpc_us) +
+           ",\"callback_us\":" + std::to_string(r.stages.callback_us) + "}}";
+  }
+
   std::string format_dump_json(size_t max_entries = 128) const {
     auto recs = dump_recent(max_entries);
-    std::string out = "{\"active\":" +
+    std::string out = "{\"v\":2,\"active\":" +
                       std::string(is_active() ? "true" : "false") +
                       ",\"count\":" + std::to_string(recs.size()) +
                       ",\"records\":[";
     for (size_t i = 0; i < recs.size(); ++i) {
       if (i > 0) out += ',';
-      out += "{\"ts_us\":" + std::to_string(recs[i].ts_us) + ",\"op\":\"" +
-             fuse_op_name(recs[i].op) + "\",\"ino\":" +
-             std::to_string(recs[i].ino) + ",\"size\":" +
-             std::to_string(recs[i].size) + ",\"latency_us\":" +
-             std::to_string(recs[i].latency_us) + ",\"err\":" +
-             std::to_string(recs[i].err) + "}";
+      out += format_record_v2_json(recs[i]);
     }
     out += "]}";
+    return out;
+  }
+
+  // Emits newline-delimited AccessLogTrace JSONL v2 (directly consumable by
+  // tools/accesslog_analyze.py).
+  std::string format_jsonl_v2(size_t max_entries = 1024) const {
+    auto recs = dump_recent(max_entries);
+    std::string out;
+    out.reserve(recs.size() * 160);
+    for (const auto &r : recs) {
+      out += format_record_v2_json(r);
+      out.push_back('\n');
+    }
     return out;
   }
 

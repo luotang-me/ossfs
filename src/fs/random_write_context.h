@@ -21,10 +21,12 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_set>
 
+#include "common/idle_preupload.h"
 #include "common/macros.h"
 
 namespace photon {
@@ -60,6 +62,24 @@ class ChunkMap {
 
   void mark_dirty(uint64_t cid) {
     dirty_chunks_.insert(cid);
+    loaded_chunks_.insert(cid);
+  }
+
+  bool is_loaded(uint64_t cid) const {
+    return loaded_chunks_.count(cid) != 0 || dirty_chunks_.count(cid) != 0;
+  }
+
+  void mark_loaded(uint64_t cid) { loaded_chunks_.insert(cid); }
+
+  // Returns true if every chunk overlapping [range_begin, range_end) is dirty.
+  bool is_range_fully_dirty(uint64_t begin, uint64_t end) const {
+    if (end <= begin) return false;
+    auto start_chunk = begin / chunk_size_;
+    auto end_chunk = (end + chunk_size_ - 1) / chunk_size_;
+    for (auto cid = start_chunk; cid < end_chunk; ++cid) {
+      if (!is_dirty(cid)) return false;
+    }
+    return true;
   }
 
   size_t dirty_chunk_count() const {
@@ -71,15 +91,20 @@ class ChunkMap {
     for (auto it = dirty_chunks_.begin(); it != dirty_chunks_.end();) {
       it = (*it >= threshold) ? dirty_chunks_.erase(it) : std::next(it);
     }
+    for (auto it = loaded_chunks_.begin(); it != loaded_chunks_.end();) {
+      it = (*it >= threshold) ? loaded_chunks_.erase(it) : std::next(it);
+    }
   }
 
   void clear() {
     dirty_chunks_.clear();
+    loaded_chunks_.clear();
   }
 
  private:
   const uint64_t chunk_size_;
   std::unordered_set<uint64_t> dirty_chunks_;
+  std::unordered_set<uint64_t> loaded_chunks_;
 };
 
 // All access to RandomWriteContext is serialized by the owning inode's
@@ -128,6 +153,13 @@ struct RandomWriteContext {
   void *stream_ctx = nullptr;
   photon::Executor *stream_executor = nullptr;
   IObjStore *stream_store = nullptr;
+
+  // P16-B2: Idle pre-upload & part version tracking for OssRandomWriter
+  // (3-full-part threshold background pre-upload + partial-rewrite invalidation).
+  std::shared_ptr<PartVersionTracker> part_versions =
+      std::make_shared<PartVersionTracker>();
+  std::unordered_set<uint32_t> preupload_submitted_parts;
+  uint64_t clean_chunk_cache_reuses = 0;
 
   // Coordination for out-of-order concurrent pwrite() threads waiting up to
   // stream_write_wait_ms for preceding sequential chunks to advance

@@ -38,6 +38,7 @@
 
 #include "cd_json.h"
 #include "common/logger.h"
+#include "common/s3_sse.h"
 
 namespace OssFileSystem {
 namespace clouddrive {
@@ -1035,6 +1036,53 @@ int CloudDriveConfig::finalize(std::string *error) {
       *error = "\"crypt_format\" must be \"v2\" or \"v1\"";
       return -EINVAL;
     }
+    s3_checksum_mode = to_lower_ascii(s3_checksum_mode);
+    if (s3_checksum_mode.empty()) {
+      s3_checksum_mode = "none";
+    } else if (s3_checksum_mode == "crc64-nvme" ||
+               s3_checksum_mode == "crc64_nvme") {
+      s3_checksum_mode = "crc64nvme";
+    }
+    if (s3_checksum_mode != "none" && s3_checksum_mode != "crc32c" &&
+        s3_checksum_mode != "crc64nvme") {
+      *error =
+          "\"s3_checksum_mode\" must be \"none\", \"crc32c\", or \"crc64nvme\"";
+      return -EINVAL;
+    }
+    s3_sse_mode = to_lower_ascii(s3_sse_mode);
+    if (s3_sse_mode.empty()) {
+      s3_sse_mode = "none";
+    } else if (s3_sse_mode == "aes256") {
+      s3_sse_mode = "sse-s3";
+    } else if (s3_sse_mode == "aws:kms" || s3_sse_mode == "kms") {
+      s3_sse_mode = "sse-kms";
+    } else if (s3_sse_mode == "ssec") {
+      s3_sse_mode = "sse-c";
+    }
+    if (s3_sse_mode != "none" && s3_sse_mode != "sse-s3" &&
+        s3_sse_mode != "sse-kms" && s3_sse_mode != "sse-c") {
+      *error =
+          "\"s3_sse_mode\" must be \"none\", \"sse-s3\", \"sse-kms\", or \"sse-c\"";
+      return -EINVAL;
+    }
+    if (s3_sse_mode == "sse-c") {
+      if (s3_sse_c_key.empty() && s3_sse_c_key_file.empty()) {
+        *error =
+            "\"s3_sse_c_key\" or \"s3_sse_c_key_file\" is required for sse-c";
+        return -EINVAL;
+      }
+      if (!s3_sse_c_key.empty()) {
+        std::string norm_b64, norm_md5, sse_err;
+        if (!S3SseManager::validate_and_normalize_ssec_key(
+                s3_sse_c_key, s3_sse_c_key_md5, &norm_b64, &norm_md5,
+                &sse_err)) {
+          *error = sse_err;
+          return -EINVAL;
+        }
+        secure_zeroize_string(norm_b64);
+        secure_zeroize_string(norm_md5);
+      }
+    }
   }
   if (streaming_upload_chunk_size > 0) {
     if (provider == Provider::kGoogleDrive) {
@@ -1184,6 +1232,28 @@ std::string CloudDriveConfig::to_json() const {
     }
     if (s3_complete_dir_cache) {
       lines.push_back(boolean("s3_complete_dir_cache", true));
+    }
+    if (!s3_checksum_mode.empty() && s3_checksum_mode != "none") {
+      lines.push_back(field("s3_checksum_mode", s3_checksum_mode));
+    }
+    if (s3_conditional_create) {
+      lines.push_back(boolean("s3_conditional_create", true));
+    }
+    if (s3_hardlink_anchor_alias) {
+      lines.push_back(boolean("s3_hardlink_anchor_alias", true));
+    }
+    if (!s3_sse_mode.empty() && s3_sse_mode != "none") {
+      lines.push_back(field("s3_sse_mode", s3_sse_mode));
+    }
+    if (!s3_sse_kms_key_id.empty()) {
+      lines.push_back(field("s3_sse_kms_key_id", s3_sse_kms_key_id));
+    }
+    // Never serialize raw inline s3_sse_c_key to disk/diagnostic JSON.
+    if (!s3_sse_c_key_file.empty()) {
+      lines.push_back(field("s3_sse_c_key_file", s3_sse_c_key_file));
+    }
+    if (!s3_sse_c_key_md5.empty()) {
+      lines.push_back(field("s3_sse_c_key_md5", s3_sse_c_key_md5));
     }
   }
   if (!upload_base_url.empty())
@@ -2094,6 +2164,15 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
     c.s3_credentials_file = json_str(doc["s3_credentials_file"]);
     c.async_meta_writeback = json_bool(doc["async_meta_writeback"], false);
     c.s3_complete_dir_cache = json_bool(doc["s3_complete_dir_cache"], false);
+    c.s3_checksum_mode = json_str(doc["s3_checksum_mode"], "none");
+    c.s3_conditional_create = json_bool(doc["s3_conditional_create"], false);
+    c.s3_hardlink_anchor_alias =
+        json_bool(doc["s3_hardlink_anchor_alias"], false);
+    c.s3_sse_mode = json_str(doc["s3_sse_mode"], "none");
+    c.s3_sse_kms_key_id = json_str(doc["s3_sse_kms_key_id"]);
+    c.s3_sse_c_key = json_str(doc["s3_sse_c_key"]);
+    c.s3_sse_c_key_file = json_str(doc["s3_sse_c_key_file"]);
+    c.s3_sse_c_key_md5 = json_str(doc["s3_sse_c_key_md5"]);
   }
   c.peer_cache_bypass_slow_ms = static_cast<uint64_t>(std::max<int64_t>(
       5, json_int(doc["peer_cache_bypass_slow_ms"], 80)));

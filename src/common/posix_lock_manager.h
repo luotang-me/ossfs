@@ -1,0 +1,353 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace OssFileSystem {
+
+// P16-D: Full POSIX Byte-Range Lock Engine (fcntl F_GETLK / F_SETLK / F_SETLKW)
+// with Coalesced Lease Renewal (inspired by ByteFuse PosixLockManager):
+//   - Supports F_RDLCK (shared), F_WRLCK (exclusive), and F_UNLCK with exact
+//     range splitting, merging, upgrades, and downgrades per (ino, lock_owner).
+//   - Non-blocking F_SETLK returns -EAGAIN immediately on conflict; blocking
+//     F_SETLKW waits on condition_variable until conflicting owners unlock or
+//     timeout/cancel fires.
+//   - `release_owner(ino, owner)` automatically clears all locks held by a
+//     closing process/owner on FUSE flush()/release().
+//   - `renew_coalesced_leases()` batches all active locked inodes due for
+//     renewal into ONE coalesced callback invocation per renewal epoch instead
+//     of O(N) per-lock heartbeats.
+class PosixLockManager {
+ public:
+  static constexpr uint64_t kEndOfFile = std::numeric_limits<uint64_t>::max();
+  static constexpr uint64_t kDefaultLeaseMs = 30000;
+
+  struct LockRange {
+    uint64_t owner = 0;
+    pid_t pid = 0;
+    int16_t type = F_UNLCK;  // F_RDLCK or F_WRLCK
+    uint64_t start = 0;      // inclusive
+    uint64_t end = 0;        // inclusive (kEndOfFile = EOF)
+  };
+
+  struct Stats {
+    size_t active_inodes = 0;
+    size_t active_ranges = 0;
+    uint64_t getlk_ops = 0;
+    uint64_t setlk_ops = 0;
+    uint64_t conflicts = 0;
+    uint64_t blocking_waits = 0;
+    uint64_t coalesced_renew_batches = 0;
+    uint64_t leases_renewed = 0;
+  };
+
+  static PosixLockManager &global() {
+    static PosixLockManager inst;
+    return inst;
+  }
+
+  // Converts POSIX struct flock (SEEK_SET) into inclusive [start, end].
+  static bool flock_to_range(const struct flock &fl, uint64_t *start_out,
+                             uint64_t *end_out) {
+    if (fl.l_start < 0 || fl.l_len < 0) return false;
+    uint64_t s = static_cast<uint64_t>(fl.l_start);
+    uint64_t e = (fl.l_len == 0)
+                     ? kEndOfFile
+                     : (s + static_cast<uint64_t>(fl.l_len) - 1ULL);
+    if (e < s) return false;
+    *start_out = s;
+    *end_out = e;
+    return true;
+  }
+
+  // Implements F_GETLK: populates `*fl` with the first conflicting lock from a
+  // different owner, or sets `fl->l_type = F_UNLCK` when no conflict exists.
+  int getlk(uint64_t ino, uint64_t owner, struct flock *fl) {
+    if (!fl) return -EINVAL;
+    getlk_ops_.fetch_add(1, std::memory_order_relaxed);
+    if (fl->l_type == F_UNLCK) return 0;
+    if (fl->l_type != F_RDLCK && fl->l_type != F_WRLCK) return -EINVAL;
+
+    uint64_t s = 0, e = 0;
+    if (!flock_to_range(*fl, &s, &e)) return -EINVAL;
+
+    std::lock_guard<std::mutex> lk(mu_);
+    const LockRange *conflict = find_conflict_locked(ino, owner, fl->l_type, s, e);
+    if (!conflict) {
+      fl->l_type = F_UNLCK;
+      return 0;
+    }
+    conflicts_.fetch_add(1, std::memory_order_relaxed);
+    fl->l_type = conflict->type;
+    fl->l_whence = SEEK_SET;
+    fl->l_start = static_cast<off_t>(conflict->start);
+    fl->l_len = (conflict->end == kEndOfFile)
+                    ? 0
+                    : static_cast<off_t>(conflict->end - conflict->start + 1ULL);
+    fl->l_pid = conflict->pid;
+    return 0;
+  }
+
+  // Implements F_SETLK (`sleep == false`) and F_SETLKW (`sleep == true`).
+  // `wait_timeout_ms == 0` waits until conflict clears or shutdown; non-zero
+  // returns -EAGAIN if the timeout expires.
+  int setlk(uint64_t ino, uint64_t owner, const struct flock &fl, bool sleep,
+            uint64_t wait_timeout_ms = 0) {
+    setlk_ops_.fetch_add(1, std::memory_order_relaxed);
+    if (fl.l_type != F_RDLCK && fl.l_type != F_WRLCK && fl.l_type != F_UNLCK) {
+      return -EINVAL;
+    }
+    uint64_t s = 0, e = 0;
+    if (!flock_to_range(fl, &s, &e)) return -EINVAL;
+
+    std::unique_lock<std::mutex> lk(mu_);
+    if (fl.l_type == F_UNLCK) {
+      apply_unlock_locked(ino, owner, s, e);
+      cv_.notify_all();
+      return 0;
+    }
+
+    auto deadline =
+        (sleep && wait_timeout_ms > 0)
+            ? (std::chrono::steady_clock::now() +
+               std::chrono::milliseconds(wait_timeout_ms))
+            : std::chrono::steady_clock::time_point::max();
+
+    while (find_conflict_locked(ino, owner, fl.l_type, s, e) != nullptr) {
+      conflicts_.fetch_add(1, std::memory_order_relaxed);
+      if (!sleep) return -EAGAIN;
+      blocking_waits_.fetch_add(1, std::memory_order_relaxed);
+      if (wait_timeout_ms > 0) {
+        if (cv_.wait_until(lk, deadline) == std::cv_status::timeout) {
+          if (find_conflict_locked(ino, owner, fl.l_type, s, e) != nullptr) {
+            return -EAGAIN;
+          }
+          break;
+        }
+      } else {
+        cv_.wait(lk);
+      }
+    }
+
+    apply_lock_locked(ino, owner, fl.l_pid, fl.l_type, s, e);
+    touch_lease_locked(ino);
+    cv_.notify_all();
+    return 0;
+  }
+
+  // Releases all locks held by `owner` on `ino` (POSIX close/flush semantics).
+  size_t release_owner(uint64_t ino, uint64_t owner) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = locks_.find(ino);
+    if (it == locks_.end()) return 0;
+    auto &vec = it->second;
+    size_t before = vec.size();
+    vec.erase(std::remove_if(vec.begin(), vec.end(),
+                             [owner](const LockRange &r) {
+                               return r.owner == owner;
+                             }),
+              vec.end());
+    size_t removed = before - vec.size();
+    if (vec.empty()) {
+      locks_.erase(it);
+      lease_renewed_ms_.erase(ino);
+    }
+    if (removed > 0) cv_.notify_all();
+    return removed;
+  }
+
+  // Coalesced lease renewal: scans all active locked inodes whose lease is due
+  // (`now - last_renew >= renew_interval_ms`) and invokes `batch_renew_fn` ONCE
+  // with the coalesced vector of inode IDs.
+  size_t renew_coalesced_leases(
+      uint64_t renew_interval_ms,
+      const std::function<bool(const std::vector<uint64_t> &)> &batch_renew_fn,
+      uint64_t override_now_ms = 0) {
+    if (!batch_renew_fn) return 0;
+    const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+    std::vector<uint64_t> due;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (const auto &[ino, vec] : locks_) {
+        if (vec.empty()) continue;
+        uint64_t last = lease_renewed_ms_[ino];
+        if (now >= last + renew_interval_ms) {
+          due.push_back(ino);
+        }
+      }
+    }
+    if (due.empty()) return 0;
+    std::sort(due.begin(), due.end());
+    if (!batch_renew_fn(due)) return 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (uint64_t ino : due) {
+        if (locks_.count(ino) != 0) {
+          lease_renewed_ms_[ino] = now;
+        }
+      }
+    }
+    coalesced_renew_batches_.fetch_add(1, std::memory_order_relaxed);
+    leases_renewed_.fetch_add(due.size(), std::memory_order_relaxed);
+    return due.size();
+  }
+
+  void clear() {
+    std::lock_guard<std::mutex> lk(mu_);
+    locks_.clear();
+    lease_renewed_ms_.clear();
+    cv_.notify_all();
+  }
+
+  Stats stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    Stats s;
+    s.active_inodes = locks_.size();
+    for (const auto &[ino, vec] : locks_) {
+      (void)ino;
+      s.active_ranges += vec.size();
+    }
+    s.getlk_ops = getlk_ops_.load(std::memory_order_relaxed);
+    s.setlk_ops = setlk_ops_.load(std::memory_order_relaxed);
+    s.conflicts = conflicts_.load(std::memory_order_relaxed);
+    s.blocking_waits = blocking_waits_.load(std::memory_order_relaxed);
+    s.coalesced_renew_batches =
+        coalesced_renew_batches_.load(std::memory_order_relaxed);
+    s.leases_renewed = leases_renewed_.load(std::memory_order_relaxed);
+    return s;
+  }
+
+ private:
+  static uint64_t now_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+
+  static bool ranges_overlap(uint64_t a_s, uint64_t a_e, uint64_t b_s,
+                             uint64_t b_e) {
+    return a_s <= b_e && b_s <= a_e;
+  }
+
+  const LockRange *find_conflict_locked(uint64_t ino, uint64_t owner,
+                                        int16_t type, uint64_t s,
+                                        uint64_t e) const {
+    auto it = locks_.find(ino);
+    if (it == locks_.end()) return nullptr;
+    for (const auto &r : it->second) {
+      if (r.owner == owner) continue;
+      if (!ranges_overlap(r.start, r.end, s, e)) continue;
+      if (type == F_WRLCK || r.type == F_WRLCK) {
+        return &r;
+      }
+    }
+    return nullptr;
+  }
+
+  void apply_unlock_locked(uint64_t ino, uint64_t owner, uint64_t s,
+                           uint64_t e) {
+    auto it = locks_.find(ino);
+    if (it == locks_.end()) return;
+    std::vector<LockRange> next;
+    next.reserve(it->second.size() + 1);
+    for (const auto &r : it->second) {
+      if (r.owner != owner || !ranges_overlap(r.start, r.end, s, e)) {
+        next.push_back(r);
+        continue;
+      }
+      // Left remainder before s.
+      if (r.start < s) {
+        LockRange left = r;
+        left.end = s - 1ULL;
+        next.push_back(left);
+      }
+      // Right remainder after e.
+      if (e != kEndOfFile && r.end > e) {
+        LockRange right = r;
+        right.start = e + 1ULL;
+        next.push_back(right);
+      }
+    }
+    if (next.empty()) {
+      locks_.erase(it);
+      lease_renewed_ms_.erase(ino);
+    } else {
+      it->second.swap(next);
+    }
+  }
+
+  void apply_lock_locked(uint64_t ino, uint64_t owner, pid_t pid, int16_t type,
+                         uint64_t s, uint64_t e) {
+    // First carve out any overlapping segments owned by the same owner
+    // (handles split, upgrade, downgrade uniformly).
+    apply_unlock_locked(ino, owner, s, e);
+    auto &vec = locks_[ino];
+    vec.push_back(LockRange{owner, pid, type, s, e});
+    // Coalesce adjacent same-owner same-type ranges.
+    std::sort(vec.begin(), vec.end(),
+              [](const LockRange &a, const LockRange &b) {
+                if (a.owner != b.owner) return a.owner < b.owner;
+                return a.start < b.start;
+              });
+    std::vector<LockRange> merged;
+    merged.reserve(vec.size());
+    for (const auto &r : vec) {
+      if (!merged.empty() && merged.back().owner == r.owner &&
+          merged.back().type == r.type && merged.back().end != kEndOfFile &&
+          merged.back().end + 1ULL >= r.start) {
+        merged.back().end = std::max(merged.back().end, r.end);
+      } else {
+        merged.push_back(r);
+      }
+    }
+    vec.swap(merged);
+  }
+
+  void touch_lease_locked(uint64_t ino) {
+    if (lease_renewed_ms_.find(ino) == lease_renewed_ms_.end()) {
+      lease_renewed_ms_[ino] = now_ms();
+    }
+  }
+
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::unordered_map<uint64_t, std::vector<LockRange>> locks_;
+  std::unordered_map<uint64_t, uint64_t> lease_renewed_ms_;
+  std::atomic<uint64_t> getlk_ops_{0};
+  std::atomic<uint64_t> setlk_ops_{0};
+  std::atomic<uint64_t> conflicts_{0};
+  std::atomic<uint64_t> blocking_waits_{0};
+  std::atomic<uint64_t> coalesced_renew_batches_{0};
+  std::atomic<uint64_t> leases_renewed_{0};
+};
+
+}  // namespace OssFileSystem

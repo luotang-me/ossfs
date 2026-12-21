@@ -142,10 +142,16 @@ struct DriveItem {
   std::map<std::string, std::string> app_properties;
   bool content_restricted = false;
   std::string content_restriction_reason;
-  // P6-2: POSIX object hardlink metadata parsed from S3 HEAD headers so cold
-  // restarts lazily rebuild hardlink groups and multi-alias writes sync peers.
+  // P6-2 / P16-C1: POSIX object hardlink metadata parsed from S3 HEAD headers
+  // (supporting both legacy full-copy and zero-copy Anchor/Alias modes).
   std::string hardlink_group;
+  std::string hardlink_role;
+  std::string hardlink_anchor;
   std::vector<std::string> hardlink_refs;
+  // P16-D: Arbitrary writable `user.*` xattrs persisted on S3/RustFS as
+  // `x-amz-meta-user-*` object metadata headers.
+  std::map<std::string, std::string> user_xattrs;
+  bool user_xattrs_loaded = false;
 
   const std::string &effective_id() const {
     return shortcut_target_id.empty() ? id : shortcut_target_id;

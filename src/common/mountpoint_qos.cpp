@@ -123,6 +123,8 @@ void MountpointQosController::reset_all() {
   for (size_t i = 0; i < kNumDims; ++i) {
     configure(static_cast<Dim>(i), 0, 0);
   }
+  disable_data_write_.store(false, std::memory_order_release);
+  disable_metadata_write_.store(false, std::memory_order_release);
 }
 
 void MountpointQosController::stop() {
@@ -156,6 +158,24 @@ bool MountpointQosController::apply_spec(std::string_view spec,
     }
     std::string_view k = tok.substr(0, eq);
     std::string_view v = tok.substr(eq + 1);
+    if (k == "disable_data_write" || k == "disable_metadata_write") {
+      bool bval = false;
+      if (v == "1" || v == "true" || v == "on" || v == "yes") {
+        bval = true;
+      } else if (v == "0" || v == "false" || v == "off" || v == "no") {
+        bval = false;
+      } else {
+        if (err_out) *err_out = "invalid boolean for " + std::string(k) + ": " + std::string(v);
+        return false;
+      }
+      if (k == "disable_data_write") {
+        set_disable_data_write(bval);
+      } else {
+        set_disable_metadata_write(bval);
+      }
+      applied_any = true;
+      continue;
+    }
     Dim dim{};
     if (!parse_dim_name(k, &dim)) {
       if (err_out) *err_out = "unknown qos dimension: " + std::string(k);
@@ -424,9 +444,13 @@ MountpointQosController::DimConfig MountpointQosController::get_config(
 }
 
 std::string MountpointQosController::format_status_json() const {
-  std::string out = "{\"enabled\":" +
-                    std::string(any_enabled() ? "true" : "false") +
-                    ",\"throttled_ops\":" + std::to_string(throttled_ops()) +
+  std::string out =
+      "{\"enabled\":" + std::string(any_enabled() ? "true" : "false") +
+      ",\"disable_data_write\":" +
+      std::string(is_data_write_disabled() ? "true" : "false") +
+      ",\"disable_metadata_write\":" +
+      std::string(is_metadata_write_disabled() ? "true" : "false") +
+      ",\"throttled_ops\":" + std::to_string(throttled_ops()) +
                     ",\"throttle_wait_ms\":" +
                     std::to_string(throttle_wait_us() / 1000ULL) +
                     ",\"oversized_bypasses\":" +

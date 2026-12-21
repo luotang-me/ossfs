@@ -47,12 +47,14 @@ class EnableFilePrefetching {
   struct PrefetchContext {
     EnableFilePrefetching *prefetcher;
     std::vector<uint32_t> chunk_indices;
+    uint64_t generation = 0;
   };
 
   struct RangePrefetchContext {
     EnableFilePrefetching *prefetcher;
     off_t offset;
     size_t size;
+    uint64_t generation = 0;
   };
 
   EnableFilePrefetching(OssFs *fs);
@@ -133,6 +135,9 @@ class EnableFilePrefetching {
   std::unordered_set<off_t> in_flight_small_offsets_;
   std::vector<std::pair<off_t, size_t>> in_flight_ranges_;
   uint32_t last_reset_prefetch_chunk_idx_ = 0;
+  // P16-B2: Cold-lookahead cancellation generation (bumped on seek or cold
+  // prefetch error so superseded lookahead tasks abort without wasted GETs).
+  std::atomic<uint64_t> prefetch_gen_{1};
 };
 
 };  // namespace OssFileSystem

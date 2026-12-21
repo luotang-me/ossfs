@@ -20,6 +20,7 @@
 
 #include "file.h"
 #include "fs.h"
+#include "smart_prefetch.h"
 
 namespace OssFileSystem {
 
@@ -106,7 +107,8 @@ void EnableFilePrefetching<Derived>::do_prefetch(size_t remote_size,
             }
             if (!inserted) continue;
             auto ctx = new RangePrefetchContext{
-                this, static_cast<off_t>(off), len};
+                this, static_cast<off_t>(off), len,
+                prefetch_gen_.load(std::memory_order_acquire)};
             auto th = photon::thread_create(do_range_prefetch_tsk, ctx);
             photon::thread_migrate(th, env->get_vcpu_next());
           }
@@ -162,6 +164,7 @@ template <typename Derived>
 void EnableFilePrefetching<Derived>::reset_prefetch(off_t remote_size,
                                                     off_t offset) {
   is_prefetching_scheduled_ = false;
+  prefetch_gen_.fetch_add(1, std::memory_order_acq_rel);
   last_reset_prefetch_chunk_idx_ = offset / prefetch_chunk_size_;
   last_reset_prefetch_off_ = offset;
   auto alignment = adaptive_enabled_
@@ -170,6 +173,14 @@ void EnableFilePrefetching<Derived>::reset_prefetch(off_t remote_size,
   next_prefetch_off_ =
       std::min(align_up(offset, alignment), (uint64_t)remote_size);
   next_prefetch_size_ = prefetch_chunk_size_;
+  // P16-B2: Demote out-of-window blocks to kRevisitOnly instead of hard-drop
+  // so shuffled AI DataLoader seeks still hit RAM (while evicting before active).
+  const uint64_t keep_start = static_cast<uint64_t>(std::max<off_t>(0, offset));
+  const uint64_t keep_end =
+      keep_start + std::max<size_t>(prefetch_window_size_, prefetch_chunk_size_);
+  SharedPrefetchPool::global().demote_to_revisit_on_seek(
+      0, std::string(static_cast<Derived *>(this)->get_path()), keep_start,
+      keep_end);
   if (adaptive_enabled_) {
     adaptive_cur_chunk_size_ = adaptive_initial_chunk_size_;
     adaptive_last_chunk_size_ = 0;
@@ -287,7 +298,8 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
     LOG_DEBUG("adaptive prefetch scheduled file: `, off: `, size: `",
               static_cast<Derived *>(this)->get_path(), start, target);
 
-    auto ctx = new RangePrefetchContext{this, start, target};
+    auto ctx = new RangePrefetchContext{
+        this, start, target, prefetch_gen_.load(std::memory_order_acquire)};
     auto th = photon::thread_create(do_adaptive_prefetch_tsk, ctx);
     photon::thread_migrate(
         th, fs_->bg_vcpu_env_.bg_obj_store_env->get_vcpu_next());
@@ -345,6 +357,7 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
   auto ctx = new PrefetchContext;
   ctx->prefetcher = this;
   ctx->chunk_indices = std::move(to_download);
+  ctx->generation = prefetch_gen_.load(std::memory_order_acquire);
 
   auto th = photon::thread_create(prefetch_tsk, ctx);
   photon::thread_migrate(
@@ -359,10 +372,18 @@ void *EnableFilePrefetching<Derived>::prefetch_tsk(void *args) {
       photon::thread_sleep(1);
   });
   for (auto index : ctx->chunk_indices) {
+    if (ctx->generation !=
+        ctx->prefetcher->prefetch_gen_.load(std::memory_order_acquire)) {
+      SharedPrefetchPool::global().record_cold_lookahead_cancellation();
+      SCOPED_LOCK(ctx->prefetcher->in_flight_lock_);
+      ctx->prefetcher->in_flight_chunks_.erase(index);
+      continue;
+    }
     ctx->prefetcher->fs_->prefetch_sem_->wait(1);
     auto sub_ctx = new PrefetchContext;
     sub_ctx->prefetcher = ctx->prefetcher;
     sub_ctx->chunk_indices = {index};
+    sub_ctx->generation = ctx->generation;
 
     // TODO: use photon::threadpool with pooled_stack_allocator
     auto th = photon::thread_create(do_prefetch_tsk, sub_ctx);
@@ -381,9 +402,21 @@ void *EnableFilePrefetching<Derived>::do_prefetch_tsk(void *args) {
   auto prefetcher = ctx->prefetcher;
   auto chunk_size = prefetcher->prefetch_chunk_size_;
   auto chunk_index = ctx->chunk_indices.front();
-  thread_local auto back_fs =
-      prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
-  prefetcher->do_prefetch_range(back_fs, chunk_index * chunk_size, chunk_size);
+  if (ctx->generation != 0 &&
+      ctx->generation != prefetcher->prefetch_gen_.load(std::memory_order_acquire)) {
+    SharedPrefetchPool::global().record_cold_lookahead_cancellation();
+  } else {
+    thread_local auto back_fs =
+        prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
+    ssize_t pr = prefetcher->do_prefetch_range(
+        back_fs, chunk_index * chunk_size, chunk_size);
+    if (pr < 0) {
+      // Cold-lookahead failure cancellation: abort remaining queued tasks in
+      // this speculative wave instead of amplifying backend errors.
+      prefetcher->prefetch_gen_.fetch_add(1, std::memory_order_acq_rel);
+      SharedPrefetchPool::global().record_cold_lookahead_cancellation();
+    }
+  }
 
   prefetcher->fs_->prefetch_sem_->signal(1);
 
@@ -402,13 +435,23 @@ void *EnableFilePrefetching<Derived>::do_range_prefetch_tsk(void *args) {
   auto prefetcher = ctx->prefetcher;
   off_t off = ctx->offset;
   size_t sz = ctx->size;
+  uint64_t gen = ctx->generation;
   delete ctx;
 
-  prefetcher->fs_->prefetch_sem_->wait(1);
-  auto back_fs =
-      prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
-  prefetcher->do_prefetch_range(back_fs, off, sz);
-  prefetcher->fs_->prefetch_sem_->signal(1);
+  if (gen != 0 &&
+      gen != prefetcher->prefetch_gen_.load(std::memory_order_acquire)) {
+    SharedPrefetchPool::global().record_cold_lookahead_cancellation();
+  } else {
+    prefetcher->fs_->prefetch_sem_->wait(1);
+    auto back_fs =
+        prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
+    ssize_t pr = prefetcher->do_prefetch_range(back_fs, off, sz);
+    prefetcher->fs_->prefetch_sem_->signal(1);
+    if (pr < 0) {
+      prefetcher->prefetch_gen_.fetch_add(1, std::memory_order_acq_rel);
+      SharedPrefetchPool::global().record_cold_lookahead_cancellation();
+    }
+  }
 
   {
     SCOPED_LOCK(prefetcher->in_flight_lock_);
@@ -423,13 +466,23 @@ void *EnableFilePrefetching<Derived>::do_adaptive_prefetch_tsk(void *args) {
   auto prefetcher = ctx->prefetcher;
   off_t off = ctx->offset;
   size_t sz = ctx->size;
+  uint64_t gen = ctx->generation;
   delete ctx;
 
-  prefetcher->fs_->prefetch_sem_->wait(1);
-  auto back_fs =
-      prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
-  prefetcher->do_prefetch_range(back_fs, off, sz);
-  prefetcher->fs_->prefetch_sem_->signal(1);
+  if (gen != 0 &&
+      gen != prefetcher->prefetch_gen_.load(std::memory_order_acquire)) {
+    SharedPrefetchPool::global().record_cold_lookahead_cancellation();
+  } else {
+    prefetcher->fs_->prefetch_sem_->wait(1);
+    auto back_fs =
+        prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
+    ssize_t pr = prefetcher->do_prefetch_range(back_fs, off, sz);
+    prefetcher->fs_->prefetch_sem_->signal(1);
+    if (pr < 0) {
+      prefetcher->prefetch_gen_.fetch_add(1, std::memory_order_acq_rel);
+      SharedPrefetchPool::global().record_cold_lookahead_cancellation();
+    }
+  }
 
   {
     SCOPED_LOCK(prefetcher->in_flight_lock_);

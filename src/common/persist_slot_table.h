@@ -115,6 +115,13 @@ class MmapPersistSlotTable {
   // intact sibling copy.
   bool corrupt_copy_for_test(const std::string &path, int copy_idx);
 
+  // P16-C2 (Bidirectional Hot-Downgrade): Rewrites header format_version and
+  // re-checksums active A/B slots in place with msync/fsync so an older binary
+  // can cleanly resume from this mmap slot table.
+  bool rewrite_layout_in_place(uint32_t target_format_version,
+                               std::string *err_out = nullptr);
+  uint32_t format_version() const;
+
   std::string format_status_json() const;
 
  private:

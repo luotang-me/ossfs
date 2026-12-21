@@ -285,6 +285,23 @@ struct CloudDriveConfig {
   // P4-2: Allow serving complete directory listings from IdPathCache within
   // dir_cache_ttl_sec on S3/RustFS (eliminates repeated ListObjectsV2 RPCs).
   bool s3_complete_dir_cache = false;
+  // P16-A2: S3 end-to-end payload integrity checksum mode: "none", "crc32c",
+  // or "crc64nvme" (attached to PutObject / UploadPart / CompleteMultipartUpload
+  // and verified on GetObject when echoed by server).
+  std::string s3_checksum_mode = "none";
+  // P16-B1: Send `If-None-Match: *` on new S3 single-PUT creates (maps HTTP 412
+  // to -EEXIST with zero pre-create HEAD probe).
+  bool s3_conditional_create = false;
+  // P16-C1: Zero-copy Anchor/Alias S3 hardlinks (0-byte alias objects pointing
+  // to data-bearing anchor, with anchor promotion on anchor unlink).
+  bool s3_hardlink_anchor_alias = false;
+  // P16-D: Native S3 Server-Side Encryption ("none", "sse-s3", "sse-kms",
+  // "sse-c") with frozen retry snapshots and file-backed SSE-C key hot-reload.
+  std::string s3_sse_mode = "none";
+  std::string s3_sse_kms_key_id;
+  std::string s3_sse_c_key;       // Inline 32B raw or Base64(32B) (redacted in to_json)
+  std::string s3_sse_c_key_file;  // File-backed SSE-C key with hot reload
+  std::string s3_sse_c_key_md5;   // Optional expected Base64(MD5(raw_key))
 
   bool tls_verify = true;
   std::string ca_file;

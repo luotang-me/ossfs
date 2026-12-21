@@ -567,6 +567,9 @@ struct DriveMetadataPatch {
   bool has_content_restriction = false;
   bool content_restriction_read_only = false;
   std::string content_restriction_reason;
+  // P16-D: Arbitrary writable `user.*` xattrs (S3/RustFS).
+  std::map<std::string, std::string> set_user_xattrs;
+  std::vector<std::string> remove_user_xattrs;
 };
 
 // A single remote change event returned by provider delta / changes APIs

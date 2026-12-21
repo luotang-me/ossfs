@@ -55,6 +55,9 @@
 #include "common/logger.h"
 #include "common/op_hang_monitor.h"
 #include "common/pool_monitor.h"
+#include "common/s3_checksum.h"
+#include "common/s3_sse.h"
+#include "common/s3_zero_head.h"
 
 namespace OssFileSystem {
 namespace clouddrive {
@@ -930,6 +933,13 @@ class S3Api final : public CloudApiBase {
     } else {
       creds_ = init_store();
     }
+    std::string sse_err;
+    if (!sse_mgr_.configure(parse_s3_sse_mode(cfg.s3_sse_mode),
+                            cfg.s3_sse_kms_key_id, cfg.s3_sse_c_key,
+                            cfg.s3_sse_c_key_file, cfg.s3_sse_c_key_md5,
+                            &sse_err)) {
+      LOG_ERROR("s3 SSE configuration failed: `", sse_err);
+    }
   }
 
   Provider provider() const override {
@@ -1195,21 +1205,58 @@ class S3Api final : public CloudApiBase {
     if (size == 0 || item.size == 0 || offset >= item.size) return 0;
 
     const uint64_t want = std::min<uint64_t>(size, item.size - offset);
-    const std::string key = item_id_to_key(normalize_item_id(item.id));
+    // P16-C1 (Anchor/Alias hardlink): 0-byte pointer aliases redirect reads
+    // transparently to their data-bearing anchor object key. Skip If-Match
+    // because the alias object's ETag is the empty-body MD5, not the anchor's.
+    const bool is_alias_redirect =
+        (item.hardlink_role == "alias" && !item.hardlink_anchor.empty());
+    const std::string key =
+        is_alias_redirect ? item.hardlink_anchor
+                          : item_id_to_key(normalize_item_id(item.id));
     std::vector<HttpHeader> hdrs;
     hdrs.push_back(
         {"Range", "bytes=" + std::to_string(offset) + "-" +
                       std::to_string(offset + want - 1)});
     const bool use_if_match =
-        cfg_.s3_conditional_read && !item.version.empty() &&
+        !is_alias_redirect && cfg_.s3_conditional_read &&
+        !item.version.empty() &&
         item.version.compare(0, 6, "local:") != 0;
     if (use_if_match) {
       hdrs.push_back({"If-Match", quote_etag(item.version)});
     }
+    const S3ChecksumMode csum_mode = parse_s3_checksum_mode(cfg_.s3_checksum_mode);
+    const bool verify_full_csum =
+        (csum_mode != S3ChecksumMode::kNone) && (offset == 0) &&
+        (want == item.size);
+    if (verify_full_csum) {
+      hdrs.push_back({"x-amz-checksum-mode", "ENABLED"});
+    }
+
+    struct ChecksumVerifySink final : public ResponseSink {
+      ResponseSink *inner = nullptr;
+      S3IncrementalChecksum hasher;
+      ChecksumVerifySink(ResponseSink *s, S3ChecksumMode m)
+          : inner(s), hasher(m) {}
+      ssize_t write(const void *buf, size_t n) override {
+        ssize_t r = inner ? inner->write(buf, n) : static_cast<ssize_t>(n);
+        if (r > 0) hasher.update(buf, static_cast<size_t>(r));
+        return r;
+      }
+      void reset() override {
+        hasher = S3IncrementalChecksum(hasher.mode());
+        if (inner) inner->reset();
+      }
+    };
+    std::unique_ptr<ChecksumVerifySink> csum_sink;
+    ResponseSink *use_sink = sink;
+    if (verify_full_csum) {
+      csum_sink = std::make_unique<ChecksumVerifySink>(sink, csum_mode);
+      use_sink = csum_sink.get();
+    }
 
     HttpResponse resp;
     int r = send_s3(HttpMethod::kGet, key, /*bucket_only=*/false, {}, hdrs, {},
-                    nullptr, 0, 0, sink, /*allow_retry=*/true,
+                    nullptr, 0, 0, use_sink, /*allow_retry=*/true,
                     /*allow_unsigned=*/false, nullptr, &resp);
     if (r < 0) return r;
     if (resp.status == 412) {
@@ -1240,6 +1287,20 @@ class S3Api final : public CloudApiBase {
     if (vr < 0) {
       LOG_ERROR("s3 range validation failed for `: `", key, reason);
       return vr;
+    }
+    if (csum_sink && resp.sink_bytes == want) {
+      std::string_view srv_csum = resp.header(s3_checksum_header_name(csum_mode));
+      // Ignore composite "-N" CRC32C checksums on full GET (composite requires
+      // per-part boundaries); verify exact single-object / FULL_OBJECT match.
+      if (!srv_csum.empty() && srv_csum.find('-') == std::string_view::npos) {
+        std::string local_b64 = csum_sink->hasher.finalize_base64();
+        if (srv_csum != local_b64) {
+          LOG_ERROR(
+              "s3 checksum mismatch on GET `: mode=` expected=` actual=`",
+              key, s3_checksum_mode_name(csum_mode), srv_csum, local_b64);
+          return -EIO;
+        }
+      }
     }
     return static_cast<ssize_t>(resp.sink_bytes);
   }
@@ -1285,7 +1346,12 @@ class S3Api final : public CloudApiBase {
     if (name.empty()) return -EINVAL;
     std::string norm_parent = normalize_item_id(parent_id);
     std::string child_id = join_item_id(norm_parent, name);
-    return upload_object(child_id, norm_parent, name, src, out, state, {});
+    std::vector<HttpHeader> extra_hdrs;
+    if (cfg_.s3_conditional_create) {
+      extra_hdrs.push_back({"If-None-Match", "*"});
+    }
+    return upload_object(child_id, norm_parent, name, src, out, state,
+                         extra_hdrs);
   }
 
   int upload_replace(const DriveItem &item, UploadSource *src, DriveItem *out,
@@ -1299,7 +1365,8 @@ class S3Api final : public CloudApiBase {
     std::vector<HttpHeader> preserved;
     if (cfg_.s3_preserve_http_meta_on_replace) {
       preserved = fetch_preserved_http_headers(
-          item_id_to_key(norm_id), state ? state->cancel_token : nullptr);
+          item_id_to_key(norm_id), state ? state->cancel_token : nullptr,
+          item.version);
     }
     return upload_object(norm_id, std::string(parent_sv), name_sv, src, out,
                          state, preserved);
@@ -1367,19 +1434,56 @@ class S3Api final : public CloudApiBase {
       meta.push_back({"Content-Type", infer_mime_type(dst_name)});
     }
     const bool is_self_retag = (src_key == dst_key);
+    const std::string anchor_key =
+        (!src.hardlink_anchor.empty() && src.hardlink_role == "alias")
+            ? src.hardlink_anchor
+            : src_key;
     if (!group_id.empty() && !refs.empty()) {
       meta.push_back({HardlinkRegistry::kHdrGroup, group_id});
       meta.push_back(
           {HardlinkRegistry::kHdrRole, is_self_retag ? "anchor" : "alias"});
-      meta.push_back({HardlinkRegistry::kHdrAnchor, src_key});
+      meta.push_back({HardlinkRegistry::kHdrAnchor, anchor_key});
       meta.push_back(
           {HardlinkRegistry::kHdrRefs, HardlinkRegistry::encode_refs(refs)});
+      if (cfg_.s3_hardlink_anchor_alias && !is_self_retag) {
+        meta.push_back({"x-amz-meta-ossfs-hardlink-size",
+                        std::to_string(src.size)});
+      }
+    }
+    // P16-C1: Enforce exact URL-encoded 8 KiB wire-header budget before S3 RPC.
+    {
+      std::vector<std::pair<std::string, std::string>> wire_meta;
+      wire_meta.reserve(meta.size());
+      for (const auto &h : meta) {
+        if (to_lower_ascii(h.name).compare(0, 11, "x-amz-meta-") == 0) {
+          wire_meta.emplace_back(h.name, h.value);
+        }
+      }
+      if (!HardlinkRegistry::validate_wire_header_budget(wire_meta)) {
+        return -EMLINK;
+      }
     }
 
     std::string copied_etag;
     struct timespec copied_mtime = src.mtime;
-    int r = copy_single_key(src_key, dst_key, /*replace_metadata=*/true, meta,
-                            &copied_etag, &copied_mtime);
+    int r = 0;
+    if (cfg_.s3_hardlink_anchor_alias && !is_self_retag && !group_id.empty()) {
+      // P16-C1: Zero-copy 0-byte pointer alias PUT (avoids copying multi-GB
+      // data on link() while preserving anchor pointer and logical size).
+      HttpResponse alias_resp;
+      r = send_s3(HttpMethod::kPut, dst_key, /*bucket_only=*/false, {}, meta,
+                  {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                  /*allow_unsigned=*/false, nullptr, &alias_resp);
+      if (r == 0 && !alias_resp.ok()) {
+        r = map_s3_error("PUT", dst_key, alias_resp);
+      }
+      if (r == 0) {
+        copied_etag = strip_etag_quotes(alias_resp.header("ETag"));
+      }
+    } else {
+      r = copy_single_key(src_key, dst_key, /*replace_metadata=*/true, meta,
+                          &copied_etag, &copied_mtime);
+    }
     if (r < 0) return r;
     if (out) {
       DriveItem dst = src;
@@ -1388,6 +1492,9 @@ class S3Api final : public CloudApiBase {
       dst.name = std::string(dst_name);
       dst.is_dir = false;
       dst.hardlink_group = group_id;
+      dst.hardlink_role =
+          group_id.empty() ? std::string() : (is_self_retag ? "anchor" : "alias");
+      dst.hardlink_anchor = group_id.empty() ? std::string() : anchor_key;
       dst.hardlink_refs = refs;
       if (!copied_etag.empty()) {
         dst.version = copied_etag;
@@ -1629,6 +1736,121 @@ class S3Api final : public CloudApiBase {
     return 0;
   }
 
+  int update_metadata(const DriveItem &item, const DriveMetadataPatch &patch,
+                      DriveItem *out = nullptr) override {
+    if (patch.set_user_xattrs.empty() && patch.remove_user_xattrs.empty()) {
+      return -EOPNOTSUPP;
+    }
+    std::string norm_id = normalize_item_id(item.id);
+    if (norm_id == "/") return -EOPNOTSUPP;
+    if (!item.is_dir && item.size > kS3MaxSinglePutBytes) {
+      return -EFBIG;
+    }
+    const std::string key =
+        item.is_dir ? (item_id_to_key(norm_id) + "/") : item_id_to_key(norm_id);
+
+    auto normalize_user_xattr_key = [](std::string_view raw,
+                                       std::string *canon_out,
+                                       std::string *suffix_out) -> bool {
+      if (raw.size() <= 5 || raw.compare(0, 5, "user.") != 0) return false;
+      std::string_view suf = raw.substr(5);
+      if (suf.empty() || suf.size() > 128) return false;
+      std::string low;
+      low.reserve(suf.size());
+      for (char c : suf) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' ||
+            c == '_' || c == '-') {
+          low.push_back(c);
+        } else if (c >= 'A' && c <= 'Z') {
+          low.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else {
+          return false;
+        }
+      }
+      if (suffix_out) *suffix_out = low;
+      if (canon_out) *canon_out = "user." + low;
+      return true;
+    };
+
+    std::vector<HttpHeader> meta =
+        fetch_preserved_http_headers(key, nullptr, item.version);
+    if (!has_header_ci(meta, "Content-Type")) {
+      meta.push_back({"Content-Type", item.is_dir ? "application/x-directory"
+                                                  : infer_mime_type(item.name)});
+    }
+    std::map<std::string, std::string> merged_xattrs = item.user_xattrs;
+    for (const auto &h : meta) {
+      std::string low = to_lower_ascii(h.name);
+      if (low.size() > 16 && low.compare(0, 16, "x-amz-meta-user-") == 0) {
+        std::string xname = "user." + low.substr(16);
+        if (merged_xattrs.find(xname) == merged_xattrs.end()) {
+          merged_xattrs[xname] = s3_url_decode(h.value, false);
+        }
+      }
+    }
+    for (const auto &rm : patch.remove_user_xattrs) {
+      std::string canon;
+      if (!normalize_user_xattr_key(rm, &canon, nullptr)) return -EINVAL;
+      auto it = merged_xattrs.find(canon);
+      if (it == merged_xattrs.end()) return -ENODATA;
+      merged_xattrs.erase(it);
+    }
+    for (const auto &[k, v] : patch.set_user_xattrs) {
+      std::string canon;
+      if (!normalize_user_xattr_key(k, &canon, nullptr)) return -EINVAL;
+      merged_xattrs[canon] = v;
+    }
+
+    // Replace all x-amz-meta-user-* headers with the updated merged set.
+    meta.erase(std::remove_if(meta.begin(), meta.end(),
+                              [](const HttpHeader &h) {
+                                std::string low = to_lower_ascii(h.name);
+                                return low.compare(0, 16,
+                                                   "x-amz-meta-user-") == 0;
+                              }),
+               meta.end());
+    for (const auto &[xk, xv] : merged_xattrs) {
+      if (xk.size() > 5 && xk.compare(0, 5, "user.") == 0) {
+        meta.push_back({"x-amz-meta-user-" + xk.substr(5),
+                        url_encode(xv, /*keep_slash=*/false)});
+      }
+    }
+
+    // Enforce exact URL-encoded 8 KiB wire-header budget before S3 CopyObject.
+    {
+      std::vector<std::pair<std::string, std::string>> wire_meta;
+      wire_meta.reserve(meta.size());
+      for (const auto &h : meta) {
+        if (to_lower_ascii(h.name).compare(0, 11, "x-amz-meta-") == 0) {
+          wire_meta.emplace_back(h.name, h.value);
+        }
+      }
+      if (!HardlinkRegistry::validate_wire_header_budget(wire_meta)) {
+        return -ENOSPC;
+      }
+    }
+
+    std::string new_etag;
+    int r = copy_single_key(key, key, /*replace_metadata=*/true, meta,
+                            &new_etag, nullptr);
+    if (r < 0) return r;
+    early_http_props_.put(key, new_etag, extract_preserved_pairs(meta));
+
+    if (out) {
+      *out = item;
+      out->user_xattrs = std::move(merged_xattrs);
+      out->user_xattrs_loaded = true;
+      if (!new_etag.empty()) {
+        out->version = new_etag;
+        out->etag = quote_etag(new_etag);
+        if (is_hex_md5(new_etag)) {
+          out->content_hash = to_lower_ascii(new_etag);
+        }
+      }
+    }
+    return 0;
+  }
+
   int get_quota(DriveQuota *out) override {
     if (!out) return -EINVAL;
     DriveItem root;
@@ -1818,6 +2040,10 @@ class S3Api final : public CloudApiBase {
     const bool multi_ep = endpoints_.size() > 1;
     const int outer_max =
         allow_retry ? std::max(1, retry_.effective_max_attempts(false)) : 1;
+    // P16-D: Freeze immutable SSE snapshot across retries unless SsecRecovery
+    // explicitly reloads a rotated key file on HTTP 400/403.
+    auto sse_snap = sse_mgr_.freeze_snapshot();
+    bool ssec_reloaded = false;
 
     for (int attempt = 1;; attempt++) {
       if (cancel_token && cancel_token->is_cancelled()) return -ECANCELED;
@@ -1828,6 +2054,25 @@ class S3Api final : public CloudApiBase {
       std::string base_url, host_hdr, canonical_uri;
       build_endpoint_target(ep, object_key, bucket_only, &base_url, &host_hdr,
                             &canonical_uri);
+
+      std::vector<HttpHeader> eff_headers = extra_headers;
+      if (!bucket_only && sse_snap && sse_snap->mode != S3SseMode::kNone) {
+        const bool for_write_or_init =
+            (method == HttpMethod::kPut || method == HttpMethod::kPost);
+        for (const auto &kv :
+             sse_snap->build_headers(for_write_or_init, false)) {
+          if (!has_header_ci(eff_headers, kv.first)) {
+            eff_headers.push_back(HttpHeader{kv.first, kv.second});
+          }
+        }
+        if (has_header_ci(eff_headers, "x-amz-copy-source")) {
+          for (const auto &kv : sse_snap->build_headers(false, true)) {
+            if (!has_header_ci(eff_headers, kv.first)) {
+              eff_headers.push_back(HttpHeader{kv.first, kv.second});
+            }
+          }
+        }
+      }
 
       auto cred_guard = creds_->acquire();
       const std::string &cur_ak = cred_guard->access_key;
@@ -1847,7 +2092,7 @@ class S3Api final : public CloudApiBase {
       sin.host_hdr = host_hdr;
       sin.canonical_uri = canonical_uri;
       sin.query_params = query;
-      sin.extra_headers = extra_headers;
+      sin.extra_headers = eff_headers;
       sin.payload_sha256 = payload_sha;
       sin.access_key = cur_ak;
       sin.secret_key = cur_sk;
@@ -1870,7 +2115,7 @@ class S3Api final : public CloudApiBase {
         req.url.push_back('?');
         req.url += sout.canonical_query;
       }
-      req.headers = extra_headers;
+      req.headers = eff_headers;
       req.add_header("x-amz-date", sout.amz_date);
       req.add_header("x-amz-content-sha256", sout.payload_sha256);
       if (!cur_st.empty()) {
@@ -1911,6 +2156,21 @@ class S3Api final : public CloudApiBase {
       {
         SdkStageGuard io_stage(SdkRequestStage::kHttpSend);
         r = execute(req, *resp_out, /*allow_retry=*/allow_retry && !multi_ep);
+      }
+      // P16-D (SsecRecovery): Reload rotated file-backed SSE-C key once on
+      // HTTP 400/403 key-mismatch and retry with the refreshed frozen snapshot.
+      if (r == 0 && allow_retry && !ssec_reloaded && sse_snap &&
+          sse_snap->mode == S3SseMode::kSseC &&
+          !cfg_.s3_sse_c_key_file.empty() &&
+          (resp_out->status == 400 || resp_out->status == 403)) {
+        std::string reload_err;
+        if (sse_mgr_.maybe_reload_if_changed(&reload_err)) {
+          LOG_INFO("s3 SsecRecovery reloaded rotated SSE-C key file for `",
+                   object_key);
+          sse_snap = sse_mgr_.freeze_snapshot();
+          ssec_reloaded = true;
+          continue;
+        }
       }
       if (!multi_ep || !allow_retry) {
         return r;
@@ -1989,12 +2249,33 @@ class S3Api final : public CloudApiBase {
       it.btime = mt;
     }
 
-    // P6-2: Parse POSIX object hardlink metadata for lazy restart rebuild.
+    // P6-2 / P16-C1: Parse POSIX object hardlink metadata (including
+    // zero-copy Anchor/Alias role, anchor key, and logical size).
     std::string_view hl_group = resp.header(HardlinkRegistry::kHdrGroup);
     std::string_view hl_refs = resp.header(HardlinkRegistry::kHdrRefs);
+    std::string_view hl_role = resp.header(HardlinkRegistry::kHdrRole);
+    std::string_view hl_anchor = resp.header(HardlinkRegistry::kHdrAnchor);
     if (!hl_group.empty() && !hl_refs.empty()) {
       it.hardlink_group.assign(hl_group.data(), hl_group.size());
+      it.hardlink_role.assign(hl_role.data(), hl_role.size());
+      it.hardlink_anchor.assign(hl_anchor.data(), hl_anchor.size());
       it.hardlink_refs = HardlinkRegistry::decode_refs(hl_refs);
+      if (it.hardlink_role == "alias" && it.size == 0) {
+        uint64_t alias_sz = 0;
+        if (parse_u64_sv(resp.header("x-amz-meta-ossfs-hardlink-size"),
+                         &alias_sz)) {
+          it.size = alias_sz;
+        }
+      }
+    }
+    // P16-D: Parse persisted arbitrary `user.*` xattrs from `x-amz-meta-user-*`.
+    it.user_xattrs_loaded = true;
+    for (const auto &h : resp.headers) {
+      std::string low = to_lower_ascii(h.name);
+      if (low.size() > 16 && low.compare(0, 16, "x-amz-meta-user-") == 0) {
+        it.user_xattrs["user." + low.substr(16)] =
+            s3_url_decode(h.value, /*plus_as_space=*/false);
+      }
     }
     return it;
   }
@@ -2050,28 +2331,50 @@ class S3Api final : public CloudApiBase {
            "-" + std::to_string(seq);
   }
 
-  std::vector<HttpHeader> fetch_preserved_http_headers(
-      const std::string &key, const CancelTokenPtr &cancel_token) {
-    HttpResponse resp;
-    int r = send_s3(HttpMethod::kHead, key, /*bucket_only=*/false, {}, {}, {},
-                    nullptr, 0, 0, nullptr, /*allow_retry=*/true,
-                    /*allow_unsigned=*/false, cancel_token, &resp);
-    if (r < 0 || !resp.ok()) return {};
-    std::vector<HttpHeader> out;
-    for (const auto &h : resp.headers) {
+  static std::vector<EarlyHttpPropertiesCache::HeaderPair>
+  extract_preserved_pairs(const std::vector<HttpHeader> &hdrs) {
+    std::vector<EarlyHttpPropertiesCache::HeaderPair> out;
+    for (const auto &h : hdrs) {
       std::string low = to_lower_ascii(h.name);
       if (low == "content-type" || low == "cache-control" ||
           low == "content-disposition" || low == "content-encoding" ||
           low == "content-language" || low == "expires" ||
           low == "x-amz-storage-class") {
-        if (!h.value.empty()) out.push_back(h);
+        if (!h.value.empty()) out.emplace_back(h.name, h.value);
       } else if (low.compare(0, 11, "x-amz-meta-") == 0) {
         if (low == "x-amz-meta-mtime" ||
             low == "x-amz-meta-ossfs-upload-token") {
           continue;
         }
-        out.push_back(h);
+        out.emplace_back(h.name, h.value);
       }
+    }
+    return out;
+  }
+
+  std::vector<HttpHeader> fetch_preserved_http_headers(
+      const std::string &key, const CancelTokenPtr &cancel_token,
+      std::string_view expected_etag = {}) {
+    std::vector<EarlyHttpPropertiesCache::HeaderPair> cached;
+    if (early_http_props_.get(key, expected_etag, &cached)) {
+      std::vector<HttpHeader> out;
+      out.reserve(cached.size());
+      for (auto &kv : cached) {
+        out.push_back(HttpHeader{std::move(kv.first), std::move(kv.second)});
+      }
+      return out;
+    }
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kHead, key, /*bucket_only=*/false, {}, {}, {},
+                    nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, cancel_token, &resp);
+    if (r < 0 || !resp.ok()) return {};
+    auto pairs = extract_preserved_pairs(resp.headers);
+    early_http_props_.put(key, strip_etag_quotes(resp.header("ETag")), pairs);
+    std::vector<HttpHeader> out;
+    out.reserve(pairs.size());
+    for (auto &kv : pairs) {
+      out.push_back(HttpHeader{std::move(kv.first), std::move(kv.second)});
     }
     return out;
   }
@@ -2130,6 +2433,59 @@ class S3Api final : public CloudApiBase {
                             state, preserved_hdrs);
   }
 
+  struct PartChecksumInfo {
+    std::string b64;
+    uint32_t crc32c = 0;
+    uint64_t crc64nvme = 0;
+    uint64_t len = 0;
+  };
+
+  static int compute_payload_checksum(S3ChecksumMode mode,
+                                      const std::string &inline_body,
+                                      UploadSource *src, uint64_t offset,
+                                      uint64_t len, PartChecksumInfo *out) {
+    if (!out) return 0;
+    *out = PartChecksumInfo{};
+    if (mode == S3ChecksumMode::kNone) return 0;
+    S3IncrementalChecksum hasher(mode);
+    if (src != nullptr && len > 0) {
+      constexpr size_t kBuf = 256 * 1024;
+      std::vector<char> tmp(static_cast<size_t>(std::min<uint64_t>(kBuf, len)));
+      uint64_t pos = 0;
+      while (pos < len) {
+        size_t chunk = static_cast<size_t>(
+            std::min<uint64_t>(tmp.size(), len - pos));
+        ssize_t rd = src->pread(tmp.data(), chunk, offset + pos);
+        if (rd <= 0) return rd < 0 ? static_cast<int>(rd) : -EIO;
+        hasher.update(tmp.data(), static_cast<size_t>(rd));
+        pos += static_cast<uint64_t>(rd);
+      }
+    } else if (!inline_body.empty()) {
+      hasher.update(inline_body.data(), inline_body.size());
+    }
+    out->b64 = hasher.finalize_base64();
+    out->crc32c = hasher.crc32c();
+    out->crc64nvme = hasher.crc64nvme();
+    out->len = hasher.bytes();
+    return 0;
+  }
+
+  static bool verify_echoed_checksum(S3ChecksumMode mode,
+                                     const HttpResponse &resp,
+                                     const std::string &expected_b64,
+                                     std::string_view op,
+                                     std::string_view key) {
+    if (mode == S3ChecksumMode::kNone || expected_b64.empty()) return true;
+    std::string_view echoed = resp.header(s3_checksum_header_name(mode));
+    if (echoed.empty()) return true;
+    if (echoed != expected_b64) {
+      LOG_ERROR("s3 ` checksum mismatch for `: sent=` echoed=`", op, key,
+                expected_b64, echoed);
+      return false;
+    }
+    return true;
+  }
+
   int upload_single_put(const std::string &item_id,
                         const std::string &parent_id, std::string_view name,
                         const std::string &key, UploadSource *src,
@@ -2163,6 +2519,17 @@ class S3Api final : public CloudApiBase {
       use_size = 0;
     }
 
+    const S3ChecksumMode csum_mode = parse_s3_checksum_mode(cfg_.s3_checksum_mode);
+    PartChecksumInfo csum_info;
+    if (csum_mode != S3ChecksumMode::kNone) {
+      int cr = compute_payload_checksum(csum_mode, inline_buf, use_src, 0,
+                                        use_size, &csum_info);
+      if (cr < 0) return cr;
+      hdrs.push_back({"x-amz-checksum-algorithm",
+                      s3_checksum_algorithm_header_value(csum_mode)});
+      hdrs.push_back({s3_checksum_header_name(csum_mode), csum_info.b64});
+    }
+
     HttpResponse resp;
     int r = send_s3(HttpMethod::kPut, key, /*bucket_only=*/false, {}, hdrs,
                     inline_buf, use_src, 0, use_size, nullptr,
@@ -2170,11 +2537,18 @@ class S3Api final : public CloudApiBase {
                     &resp);
     if (r < 0) return r;
     if (!resp.ok()) {
+      if (resp.status == 412 && has_header_ci(hdrs, "If-None-Match")) {
+        return -EEXIST;
+      }
       return map_s3_error("PUT", key, resp);
     }
+    if (!verify_echoed_checksum(csum_mode, resp, csum_info.b64, "PUT", key)) {
+      return -EIO;
+    }
+    std::string put_etag = strip_etag_quotes(resp.header("ETag"));
+    early_http_props_.put(key, put_etag, extract_preserved_pairs(hdrs));
     if (out) {
-      *out = build_uploaded_item(item_id, parent_id, name, total,
-                                 strip_etag_quotes(resp.header("ETag")), now);
+      *out = build_uploaded_item(item_id, parent_id, name, total, put_etag, now);
     }
     return 0;
   }
@@ -2195,6 +2569,14 @@ class S3Api final : public CloudApiBase {
     if (!upload_token.empty()) {
       hdrs.push_back({"x-amz-meta-ossfs-upload-token", upload_token});
     }
+    const S3ChecksumMode csum_mode = parse_s3_checksum_mode(cfg_.s3_checksum_mode);
+    if (csum_mode != S3ChecksumMode::kNone) {
+      hdrs.push_back({"x-amz-checksum-algorithm",
+                      s3_checksum_algorithm_header_value(csum_mode)});
+      if (csum_mode == S3ChecksumMode::kCrc64Nvme) {
+        hdrs.push_back({"x-amz-checksum-type", "FULL_OBJECT"});
+      }
+    }
     HttpResponse resp;
     int r = send_s3(HttpMethod::kPost, key, /*bucket_only=*/false,
                     {{"uploads", ""}}, hdrs, {}, nullptr, 0, 0, nullptr,
@@ -2208,6 +2590,10 @@ class S3Api final : public CloudApiBase {
       return -EIO;
     }
     *upload_id_out = std::move(uid);
+    // P16-B1 (EarlyMultipartHttpProperties): capture the 6 preserved HTTP
+    // headers already sent on CreateMultipartUpload so post-MPU / replacement
+    // paths never need an extra HEAD round-trip.
+    early_http_props_.put(key, "", extract_preserved_pairs(hdrs));
     return 0;
   }
 
@@ -2216,45 +2602,99 @@ class S3Api final : public CloudApiBase {
                             const std::string &inline_body, UploadSource *src,
                             uint64_t offset, uint64_t len,
                             const CancelTokenPtr &cancel_token,
-                            std::string *etag_out) {
+                            std::string *etag_out,
+                            PartChecksumInfo *csum_out = nullptr) {
     SdkStageGuard stage(SdkRequestStage::kUploadPart);
+    const S3ChecksumMode csum_mode = parse_s3_checksum_mode(cfg_.s3_checksum_mode);
+    std::vector<HttpHeader> hdrs;
+    PartChecksumInfo csum_info;
+    if (csum_mode != S3ChecksumMode::kNone) {
+      int cr = compute_payload_checksum(csum_mode, inline_body, src, offset,
+                                        len, &csum_info);
+      if (cr < 0) return cr;
+      hdrs.push_back({"x-amz-checksum-algorithm",
+                      s3_checksum_algorithm_header_value(csum_mode)});
+      hdrs.push_back({s3_checksum_header_name(csum_mode), csum_info.b64});
+    }
     HttpResponse resp;
     int r = send_s3(HttpMethod::kPut, key, /*bucket_only=*/false,
                     {{"partNumber", std::to_string(part_num)},
                      {"uploadId", upload_id}},
-                    {}, inline_body, src, offset, len, nullptr,
+                    hdrs, inline_body, src, offset, len, nullptr,
                     /*allow_retry=*/true, /*allow_unsigned=*/true, cancel_token,
                     &resp);
     if (r < 0) return r;
     if (!resp.ok()) return map_s3_error("PUT", key, resp);
+    if (!verify_echoed_checksum(csum_mode, resp, csum_info.b64, "UploadPart",
+                                key)) {
+      return -EIO;
+    }
     std::string et = strip_etag_quotes(resp.header("ETag"));
     if (et.empty()) {
       LOG_ERROR("s3: UploadPart ` missing ETag for `", part_num, key);
       return -EIO;
     }
     *etag_out = std::move(et);
+    if (csum_out) *csum_out = std::move(csum_info);
     return 0;
   }
 
   int complete_multipart(const std::string &key, const std::string &upload_id,
                          const std::vector<std::string> &part_etags,
                          const CancelTokenPtr &cancel_token,
-                         std::string *final_etag_out) {
+                         std::string *final_etag_out,
+                         const std::vector<PartChecksumInfo> *part_csums = nullptr) {
     SdkStageGuard stage(SdkRequestStage::kUploadComplete);
+    const S3ChecksumMode csum_mode = parse_s3_checksum_mode(cfg_.s3_checksum_mode);
+    const bool have_csums =
+        (csum_mode != S3ChecksumMode::kNone) && part_csums != nullptr &&
+        part_csums->size() == part_etags.size();
     std::string xml = "<CompleteMultipartUpload>";
     for (size_t i = 0; i < part_etags.size(); i++) {
       xml += "<Part><PartNumber>";
       xml += std::to_string(i + 1);
       xml += "</PartNumber><ETag>";
       xml += s3_xml_escape(quote_etag(part_etags[i]));
-      xml += "</ETag></Part>";
+      xml += "</ETag>";
+      if (have_csums && !(*part_csums)[i].b64.empty()) {
+        const char *tag = s3_checksum_xml_tag(csum_mode);
+        xml += "<";
+        xml += tag;
+        xml += ">";
+        xml += s3_xml_escape((*part_csums)[i].b64);
+        xml += "</";
+        xml += tag;
+        xml += ">";
+      }
+      xml += "</Part>";
     }
     xml += "</CompleteMultipartUpload>";
 
+    std::vector<HttpHeader> hdrs = {{"Content-Type", "application/xml"}};
+    std::string combined_b64;
+    if (have_csums && !part_csums->empty()) {
+      if (csum_mode == S3ChecksumMode::kCrc32c) {
+        std::vector<uint32_t> crcs;
+        crcs.reserve(part_csums->size());
+        for (const auto &pc : *part_csums) crcs.push_back(pc.crc32c);
+        combined_b64 = s3_composite_crc32c_base64(crcs);
+      } else if (csum_mode == S3ChecksumMode::kCrc64Nvme) {
+        uint64_t acc = (*part_csums)[0].crc64nvme;
+        for (size_t i = 1; i < part_csums->size(); ++i) {
+          acc = crc64nvme_combine(acc, (*part_csums)[i].crc64nvme,
+                                  (*part_csums)[i].len);
+        }
+        combined_b64 = crc64nvme_to_base64(acc);
+        hdrs.push_back({"x-amz-checksum-type", "FULL_OBJECT"});
+      }
+      if (!combined_b64.empty()) {
+        hdrs.push_back({s3_checksum_header_name(csum_mode), combined_b64});
+      }
+    }
+
     HttpResponse resp;
     int r = send_s3(HttpMethod::kPost, key, /*bucket_only=*/false,
-                    {{"uploadId", upload_id}},
-                    {{"Content-Type", "application/xml"}}, xml, nullptr, 0, 0,
+                    {{"uploadId", upload_id}}, hdrs, xml, nullptr, 0, 0,
                     nullptr, /*allow_retry=*/true, /*allow_unsigned=*/false,
                     cancel_token, &resp);
     if (r < 0) return r;
@@ -2264,6 +2704,19 @@ class S3Api final : public CloudApiBase {
     if (!err_code.empty()) {
       LOG_ERROR("s3: CompleteMultipartUpload 200-Error ` for `", err_code, key);
       return map_s3_error_code(err_code, 500);
+    }
+    if (!combined_b64.empty()) {
+      std::string xml_csum =
+          s3_extract_xml_tag(resp.body, s3_checksum_xml_tag(csum_mode));
+      if (!xml_csum.empty() && xml_csum != combined_b64) {
+        LOG_ERROR("s3 CompleteMultipartUpload checksum mismatch for `: sent=` xml=`",
+                  key, combined_b64, xml_csum);
+        return -EIO;
+      }
+      if (!verify_echoed_checksum(csum_mode, resp, combined_b64,
+                                  "CompleteMultipartUpload", key)) {
+        return -EIO;
+      }
     }
     if (final_etag_out) {
       std::string et = strip_etag_quotes(s3_extract_xml_tag(resp.body, "ETag"));
@@ -2319,6 +2772,7 @@ class S3Api final : public CloudApiBase {
     }
 
     std::vector<std::string> part_etags(num_parts);
+    std::vector<PartChecksumInfo> part_csums(num_parts);
     std::atomic<size_t> next_idx{0};
     std::atomic<int> first_err{0};
     std::mutex cp_mu;
@@ -2346,11 +2800,14 @@ class S3Api final : public CloudApiBase {
       }
 
       std::string etag;
+      PartChecksumInfo pcsum;
       int pr = upload_multipart_part(key, upload_id,
                                      static_cast<uint32_t>(idx + 1), inline_buf,
-                                     use_src, use_off, use_len, cancel, &etag);
+                                     use_src, use_off, use_len, cancel, &etag,
+                                     &pcsum);
       if (pr < 0) return pr;
       part_etags[idx] = std::move(etag);
+      part_csums[idx] = std::move(pcsum);
       if (state) {
         std::lock_guard<std::mutex> lk(cp_mu);
         state->uploaded_parts.push_back(static_cast<uint64_t>(idx + 1));
@@ -2402,7 +2859,8 @@ class S3Api final : public CloudApiBase {
     }
 
     std::string final_etag;
-    r = complete_multipart(key, upload_id, part_etags, cancel, &final_etag);
+    r = complete_multipart(key, upload_id, part_etags, cancel, &final_etag,
+                           &part_csums);
     if (r < 0 && cfg_.s3_verify_ambiguous_complete &&
         is_ambiguous_complete_error(r)) {
       if (verify_ambiguous_complete(key, total, upload_token, part_etags,
@@ -2850,6 +3308,8 @@ class S3Api final : public CloudApiBase {
   bool cached_key_valid_ = false;
   uint64_t multipart_copy_threshold_ = kS3MaxSinglePutBytes;
   std::shared_ptr<HazardCredentialStore> creds_;
+  EarlyHttpPropertiesCache early_http_props_;
+  S3SseManager sse_mgr_;
 };
 
 class S3StreamingUploadHandle final : public StreamingUploadHandle {
@@ -2943,12 +3403,27 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
           if (!has_header_ci(hdrs, "x-amz-meta-btime")) {
             hdrs.push_back({"x-amz-meta-btime", std::to_string(started_at_)});
           }
+          const S3ChecksumMode csum_mode =
+              parse_s3_checksum_mode(api_->cfg_.s3_checksum_mode);
+          S3Api::PartChecksumInfo csum_info;
+          if (csum_mode != S3ChecksumMode::kNone) {
+            int cr = S3Api::compute_payload_checksum(
+                csum_mode, single_body, nullptr, 0, 0, &csum_info);
+            if (cr < 0) return cr;
+            hdrs.push_back({"x-amz-checksum-algorithm",
+                            s3_checksum_algorithm_header_value(csum_mode)});
+            hdrs.push_back({s3_checksum_header_name(csum_mode), csum_info.b64});
+          }
           int r = api_->send_s3(HttpMethod::kPut, key_, /*bucket_only=*/false,
                                 {}, hdrs, single_body, nullptr, 0, 0, nullptr,
                                 /*allow_retry=*/true, /*allow_unsigned=*/true,
                                 nullptr, &resp);
           if (r < 0) return r;
           if (!resp.ok()) return api_->map_s3_error("PUT", key_, resp);
+          if (!S3Api::verify_echoed_checksum(csum_mode, resp, csum_info.b64,
+                                             "PUT", key_)) {
+            return -EIO;
+          }
 
           uploaded_bytes_ += total_buffered;
           finished_ = true;
@@ -2983,12 +3458,27 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
       if (!has_header_ci(hdrs, "x-amz-meta-btime")) {
         hdrs.push_back({"x-amz-meta-btime", std::to_string(started_at_)});
       }
+      const S3ChecksumMode csum_mode =
+          parse_s3_checksum_mode(api_->cfg_.s3_checksum_mode);
+      S3Api::PartChecksumInfo csum_info;
+      if (csum_mode != S3ChecksumMode::kNone) {
+        int cr = S3Api::compute_payload_checksum(csum_mode, buf_, nullptr, 0, 0,
+                                                 &csum_info);
+        if (cr < 0) return cr;
+        hdrs.push_back({"x-amz-checksum-algorithm",
+                        s3_checksum_algorithm_header_value(csum_mode)});
+        hdrs.push_back({s3_checksum_header_name(csum_mode), csum_info.b64});
+      }
       int r = api_->send_s3(HttpMethod::kPut, key_, /*bucket_only=*/false, {},
                             hdrs, buf_, nullptr, 0, 0, nullptr,
                             /*allow_retry=*/true, /*allow_unsigned=*/true,
                             nullptr, &resp);
       if (r < 0) return r;
       if (!resp.ok()) return api_->map_s3_error("PUT", key_, resp);
+      if (!S3Api::verify_echoed_checksum(csum_mode, resp, csum_info.b64, "PUT",
+                                         key_)) {
+        return -EIO;
+      }
 
       uploaded_bytes_ += buf_.size();
       finished_ = true;
@@ -3031,7 +3521,7 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
     }
     std::string final_etag;
     int r = api_->complete_multipart(key_, upload_id_, part_etags_, nullptr,
-                                     &final_etag);
+                                     &final_etag, &part_checksums_);
     if (r < 0 && api_->cfg_.s3_verify_ambiguous_complete &&
         is_ambiguous_complete_error(r)) {
       if (api_->verify_ambiguous_complete(key_, uploaded_bytes_, upload_token_,
@@ -3072,6 +3562,7 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
     std::shared_ptr<std::string> body;
     uint32_t part_num = 0;
     std::string etag;
+    S3Api::PartChecksumInfo checksum;
     int err = 0;
     photon::join_handle *jh = nullptr;
   };
@@ -3088,6 +3579,7 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
     auto [ug, pg] = part_versions_.snapshot_part(st->part_num);
     (void)part_versions_.try_commit_part(st->part_num, ug, pg, st->etag);
     part_etags_.push_back(std::move(st->etag));
+    part_checksums_.push_back(std::move(st->checksum));
     uploaded_bytes_ += st->body->size();
     return 0;
   }
@@ -3120,6 +3612,7 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
     if (n == 0) return 0;
 
     std::vector<std::string> etags(n);
+    std::vector<S3Api::PartChecksumInfo> csums(n);
     const size_t base_part = part_etags_.size();
     const size_t workers = std::min<size_t>(
         n, std::clamp<size_t>(api_->cfg_.upload_concurrency, 1, 8));
@@ -3131,7 +3624,7 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
         }
         int pr = api_->upload_multipart_part(
             key_, upload_id_, pnum,
-            deferred_parts_[i], nullptr, 0, 0, nullptr, &etags[i]);
+            deferred_parts_[i], nullptr, 0, 0, nullptr, &etags[i], &csums[i]);
         if (pr < 0) return pr;
       }
     } else {
@@ -3152,7 +3645,8 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
                 }
                 int pr = api_->upload_multipart_part(
                     key_, upload_id_, pnum,
-                    deferred_parts_[i], nullptr, 0, 0, nullptr, &etags[i]);
+                    deferred_parts_[i], nullptr, 0, 0, nullptr, &etags[i],
+                    &csums[i]);
                 if (pr < 0) {
                   int expected = 0;
                   first_err.compare_exchange_strong(expected, pr,
@@ -3171,6 +3665,7 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
 
     for (size_t i = 0; i < n; i++) {
       part_etags_.push_back(std::move(etags[i]));
+      part_checksums_.push_back(std::move(csums[i]));
     }
     next_part_num_ += static_cast<uint32_t>(n);
     uploaded_bytes_ += deferred_bytes_;
@@ -3212,17 +3707,19 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
             ScopedSlotAttach attach(caller_slot, false);
             st->err = api->upload_multipart_part(
                 key, uid, st->part_num, *st->body, nullptr, 0, 0, nullptr,
-                &st->etag);
+                &st->etag, &st->checksum);
           }));
       inflight_.push_back(std::move(st));
       return 0;
     }
 
     std::string etag;
+    S3Api::PartChecksumInfo pcsum;
     r = api_->upload_multipart_part(key_, upload_id_, part_num, *part_body,
-                                    nullptr, 0, 0, nullptr, &etag);
+                                    nullptr, 0, 0, nullptr, &etag, &pcsum);
     if (r < 0) return r;
     part_etags_.push_back(std::move(etag));
+    part_checksums_.push_back(std::move(pcsum));
     uploaded_bytes_ += part_body->size();
     return 0;
   }
@@ -3248,6 +3745,7 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
   uint32_t next_part_num_ = 1;
   std::deque<std::shared_ptr<InflightPart>> inflight_;
   std::vector<std::string> part_etags_;
+  std::vector<S3Api::PartChecksumInfo> part_checksums_;
   PartVersionTracker part_versions_;
   uint64_t uploaded_bytes_ = 0;
 };

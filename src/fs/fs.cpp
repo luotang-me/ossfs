@@ -174,6 +174,18 @@ OssFs::~OssFs() {
   JOIN_AND_DELETE_THREAD(health_check_th_);
   JOIN_AND_DELETE_THREAD(transmission_control_th_);
 
+  if (bg_vcpu_env_.bg_obj_store_env &&
+      !bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {
+    // P16-C1: Clean-umount sweep of any retained overwrite / deferred hidden
+    // delete objects under .ossfs2-hidden/<mount_id>/.
+    for (auto &ent : overwrite_retention_.drain_all()) {
+      hidden_delete_queue_.enqueue(std::move(ent.hidden_key));
+    }
+    hidden_delete_queue_.sweep_all_on_umount([this](const std::string &key) {
+      return PERFORM_BACKGROUND_OBJ_REQUEST(this, delete_object, key);
+    });
+  }
+
   if (is_cloud_drive_mode() && bg_vcpu_env_.bg_obj_store_env) {
     PERFORM_BACKGROUND_OBJ_REQUEST(this, flush_background_work, true);
   }
@@ -258,6 +270,12 @@ int OssFs::forget(uint64_t nodeid, uint64_t nlookup) {
   FAULT_INJECTION(FI_Forget_Delay, []() {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
   });
+
+  // P16-C1: Release any Lookup-to-Open retained read entry once forgotten.
+  RetainedReadEntry retained_ev;
+  if (overwrite_retention_.take(nodeid, &retained_ev)) {
+    hidden_delete_queue_.enqueue(std::move(retained_ev.hidden_key));
+  }
 
   if (!enable_staged_cache()) {
     try_invalidate_inode(nodeid, nlookup, true);
@@ -1102,9 +1120,35 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
 
   bool need_hide = enable_hide_inode() && dst_node && !dst_node->is_stale &&
                    dst_node->is_file() && dst_node->open_ref_cnt > 0;
+  // P16-C1 (Lookup-to-Open overwrite retention, kRetainedRead 128-slot cap):
+  // When an overwritten file has active kernel lookup_cnt > 0 but open_ref_cnt
+  // == 0, copy/preserve it under mount-scoped `.ossfs2-hidden/<mount_id>/` so
+  // an in-flight `lookup() -> open(O_RDONLY)` does not fail with -ESTALE.
+  bool need_retain_lookup =
+      enable_hide_inode() && !need_hide && dst_node && !dst_node->is_stale &&
+      dst_node->is_file() && dst_node->open_ref_cnt == 0 &&
+      dst_node->lookup_cnt > 0 && is_cloud_drive_mode();
   if (need_hide) {
     r = hide_inode(n_parent, dst_node, dst_parent_path);
     if (r < 0) return r;
+  } else if (need_retain_lookup) {
+    std::string hkey = hidden_ns_.make_hidden_key(
+        dst_node->nodeid, hidden_inode_seq_.fetch_add(1));
+    int hr = rename_file(dst_path, hkey, /*dst_exists=*/false);
+    if (hr == 0) {
+      RetainedReadEntry ent;
+      ent.nodeid = dst_node->nodeid;
+      ent.original_path = dst_path;
+      ent.hidden_key = std::move(hkey);
+      ent.etag = get_inode_etag(dst_node).to_string();
+      ent.size = dst_node->attr.size;
+      RetainedReadEntry evicted;
+      bool did_evict = false;
+      overwrite_retention_.retain(std::move(ent), &evicted, &did_evict);
+      if (did_evict && !evicted.hidden_key.empty()) {
+        hidden_delete_queue_.enqueue(std::move(evicted.hidden_key));
+      }
+    }
   }
 
   if (src_node->is_dir()) {
@@ -1115,6 +1159,15 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
   if (r < 0) {
     LOG_ERROR("fail to rename from ` to ` on the cloud", src_path, dst_path);
     return r;
+  }
+
+  // P16-C1 (AcceptRenameCopyETag): adopt new ETag from Copy+Delete fallback
+  // immediately so post-rename reads do not incur spurious 412 invalidations.
+  if (!src_node->is_dir()) {
+    std::string copied_etag;
+    if (rename_copy_etag_handoff_.consume(dst_path, &copied_etag)) {
+      static_cast<FileInode *>(src_node)->etag.assign(copied_etag);
+    }
   }
 
   {
@@ -1136,6 +1189,8 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
 
     n_parent->add_child_node_directly(src_node);
   }
+  o_parent->name_cache.record_remove(old_name);
+  n_parent->name_cache.record_add(new_name);
 
   // Keep RandomWriteContext::upload_path aligned immediately on file rename
   // (including hide_inode() -> ".fuse_hidden...") so write-passthrough flushes
@@ -1281,7 +1336,9 @@ void OssFs::delete_hidden_inode(FileInode *inode, std::string_view inode_path) {
   // the path first.
   int dr = PERFORM_BACKGROUND_OBJ_REQUEST(this, delete_object, inode_path);
   if (dr < 0 && dr != -ENOENT) {
-    LOG_ERROR("fail to delete hidden object `, error: `", inode_path, dr);
+    LOG_ERROR("fail to delete hidden object `, error: `, queuing backoff retry",
+              inode_path, dr);
+    hidden_delete_queue_.enqueue(std::string(inode_path));
     return;
   }
 
@@ -1289,6 +1346,7 @@ void OssFs::delete_hidden_inode(FileInode *inode, std::string_view inode_path) {
     std::lock_guard<std::mutex> ml(inodes_map_lck_);
     inode->is_stale = true;
   }
+  parent->name_cache.record_remove(inode->name);
   LOG_INFO("deleted hidden object `, nodeid: `", inode_path, inode->nodeid);
 }
 
@@ -1366,11 +1424,93 @@ int OssFs::unlink(uint64_t parent, std::string_view name, uid_t caller_uid,
     std::lock_guard<std::mutex> l(inodes_map_lck_);
     child->is_stale = true;
   }
+  parent_inode->name_cache.record_remove(name);
   if (!child->is_dir()) {
     notify_passthrough_invalidate(child->nodeid);
   }
 
   return 0;
+}
+
+std::string OssFs::inspect_node_exact(uint64_t nodeid, uint64_t expected_gen) {
+  auto ref = get_inode_ref(nodeid, InodeRefPathType::kPathTypeNone);
+  Inode *inode = ref.inode;
+  if (!inode) {
+    return "{\"found\":false,\"nodeid\":" + std::to_string(nodeid) + "}";
+  }
+  DEFER(return_inode_ref(ref));
+
+  const uint64_t obj_epoch = inode->object_epoch.load(std::memory_order_acquire);
+  const uint64_t bind_epoch =
+      inode->binding_epoch.load(std::memory_order_acquire);
+  if (expected_gen != 0 && expected_gen != bind_epoch) {
+    return "{\"found\":false,\"generation_mismatch\":true,\"nodeid\":" +
+           std::to_string(nodeid) + ",\"expected_gen\":" +
+           std::to_string(expected_gen) + ",\"actual_gen\":" +
+           std::to_string(bind_epoch) + "}";
+  }
+
+  const bool stale = inode->is_stale.load(std::memory_order_acquire);
+  const bool hidden = inode->is_hidden.load(std::memory_order_acquire);
+  const bool xattr_empty =
+      inode->xattrs_known_empty.load(std::memory_order_acquire);
+  const bool sys_xattr_empty =
+      inode->sys_xattrs_known_empty.load(std::memory_order_acquire);
+
+  uint64_t lookup_cnt = 0;
+  int open_ref = 0;
+  int ref_ctr = 0;
+  uint64_t parent_id = 0;
+  {
+    std::lock_guard<std::mutex> l(inodes_map_lck_);
+    lookup_cnt = inode->lookup_cnt;
+    open_ref = inode->open_ref_cnt;
+    ref_ctr = inode->ref_ctr;
+    parent_id = inode->parent_nodeid;
+  }
+
+  std::string out = "{\"found\":true,\"nodeid\":" + std::to_string(nodeid);
+  out += ",\"type\":\"" + Inode::inode_type_to_string(inode->type) + "\"";
+  out += ",\"parent_nodeid\":" + std::to_string(parent_id);
+  out += ",\"is_stale\":" + std::string(stale ? "true" : "false");
+  out += ",\"is_hidden\":" + std::string(hidden ? "true" : "false");
+  out += ",\"object_epoch\":" + std::to_string(obj_epoch);
+  out += ",\"binding_epoch\":" + std::to_string(bind_epoch);
+  out += ",\"lookup_cnt\":" + std::to_string(lookup_cnt);
+  out += ",\"open_ref_cnt\":" + std::to_string(open_ref);
+  out += ",\"ref_ctr\":" + std::to_string(ref_ctr);
+  out += ",\"xattrs_known_empty\":" + std::string(xattr_empty ? "true" : "false");
+  out += ",\"sys_xattrs_known_empty\":" +
+         std::string(sys_xattr_empty ? "true" : "false");
+
+  std::shared_lock<std::shared_mutex> rl(inode->inode_lock, std::try_to_lock);
+  if (rl.owns_lock()) {
+    auto esc = [](std::string_view sv) {
+      std::string r;
+      r.reserve(sv.size());
+      for (char c : sv) {
+        if (c == '"' || c == '\\') r.push_back('\\');
+        if (static_cast<unsigned char>(c) >= 0x20) r.push_back(c);
+      }
+      return r;
+    };
+    out += ",\"lock_contended\":false";
+    out += ",\"name\":\"" + esc(inode->name) + "\"";
+    out += ",\"size\":" + std::to_string(inode->attr.size);
+    out += ",\"mode\":" + std::to_string(static_cast<uint32_t>(inode->get_mode()));
+    out += ",\"mtime_sec\":" + std::to_string(inode->attr.mtime.tv_sec);
+    if (inode->is_file()) {
+      const auto *fi = static_cast<const FileInode *>(inode);
+      out += ",\"is_dirty\":" + std::string(fi->is_dirty ? "true" : "false");
+      out += ",\"pending_create\":" +
+             std::string(fi->pending_create ? "true" : "false");
+      out += ",\"etag\":\"" + esc(fi->etag.to_string()) + "\"";
+    }
+  } else {
+    out += ",\"lock_contended\":true";
+  }
+  out += "}";
+  return out;
 }
 
 }  // namespace OssFileSystem

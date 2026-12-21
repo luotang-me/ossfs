@@ -52,6 +52,7 @@
 #include "common/logger.h"
 #include "common/macros.h"
 #include "common/numa_affinity.h"
+#include "common/posix_lock_manager.h"
 #include "fs/fs.h"
 #include "fuse_passthrough.h"
 #ifdef FUSE_CAP_OVER_IO_URING
@@ -771,7 +772,8 @@ struct ScopedFuseCallbackGuard {
 template <typename Fn>
 static bool submit_uring_with_slot(OssFileSystem::FuseUringAsyncPool &pool,
                                    ScopedFuseCallbackGuard &guard, Fn &&fn,
-                                   fuse_req_t cancel_req = nullptr) {
+                                   fuse_req_t cancel_req = nullptr,
+                                   uint64_t affinity_key = 0) {
   int detached = guard.detach_slot();
   std::function<void()> on_cancel;
   if (cancel_req != nullptr) {
@@ -781,13 +783,14 @@ static bool submit_uring_with_slot(OssFileSystem::FuseUringAsyncPool &pool,
       fuse_reply_err(cancel_req, EINTR);
     };
   }
-  if (pool.try_submit(
+  if (pool.try_submit_with_affinity(
+          affinity_key,
           [fn = std::forward<Fn>(fn), detached]() mutable {
             OssFileSystem::ScopedSlotAttach attach(detached,
                                                    /*take_ownership=*/true);
             fn();
           },
-          std::move(on_cancel))) {
+          std::move(on_cancel), /*allow_inline_fast_path=*/false)) {
     return true;
   }
   guard.reattach_slot(detached);
@@ -1132,8 +1135,15 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   }
 #endif
 
-  // Disable and let kernel handle internally.
-  fuse_cap_unset(conn, FUSE_CAP_POSIX_LOCKS);
+  // Enable POSIX byte-range locks when getlk/setlk handlers are installed and
+  // open/flush are active (for POSIX close-releases-locks semantics).
+  struct fuse_lowlevel_ops *ll_ops = get_fuse_ll_oper();
+  if (ll_ops->getlk != nullptr && ll_ops->setlk != nullptr &&
+      !fuse_options.no_open && fuse_cap_supported(conn, FUSE_CAP_POSIX_LOCKS)) {
+    fuse_cap_set(conn, FUSE_CAP_POSIX_LOCKS);
+  } else {
+    fuse_cap_unset(conn, FUSE_CAP_POSIX_LOCKS);
+  }
   if (!fuse_options.enable_flock &&
       fuse_cap_supported(conn, FUSE_CAP_FLOCK_LOCKS)) {
     fuse_cap_unset(conn, FUSE_CAP_FLOCK_LOCKS);
@@ -1411,10 +1421,20 @@ static void ossfs2_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
     } else {
       // TODO: optimize for cases we want to return ENOENT immediately.
       if (r == -ENOENT && fuse_options.negative_timeout > 0) {
-        fe.ino = 0;
-        fe.entry_timeout = fuse_options.negative_timeout;
-        fuse_reply_entry(req, &fe);
+        double clamp_sec = fuse_ll_fs->consume_lookup_negative_ttl_clamp_sec();
+        double neg_ttl = fuse_options.negative_timeout;
+        if (clamp_sec >= 0.0 && clamp_sec < neg_ttl) {
+          neg_ttl = clamp_sec;
+        }
+        if (neg_ttl > 0.0) {
+          fe.ino = 0;
+          fe.entry_timeout = neg_ttl;
+          fuse_reply_entry(req, &fe);
+        } else {
+          fuse_reply_err(req, ENOENT);
+        }
       } else {
+        (void)fuse_ll_fs->consume_lookup_negative_ttl_clamp_sec();
         fuse_reply_err(req, -r);
       }
     }
@@ -1422,7 +1442,8 @@ static void ossfs2_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
 #ifdef FUSE_CAP_OVER_IO_URING
   if (g_uring_meta_pool.is_active() && fuse_req_is_uring(req)) {
     if (submit_uring_with_slot(g_uring_meta_pool, fuse_cb_guard,
-                               std::move(run_lookup), req)) {
+                               std::move(run_lookup), req,
+                               static_cast<uint64_t>(parent))) {
       return;
     }
   }
@@ -1589,6 +1610,11 @@ static void ossfs2_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
   ScopedFuseCallbackGuard fuse_cb_guard(OssFileSystem::TrackedFuseOp::kSetattr);
   record_fuse_req_transport(req);
   LOG_DEBUG("SETATTR. pid: `, ino: `, to_set: `", get_pid(req), ino, to_set);
+  if (OssFileSystem::MountpointQosController::global()
+          .is_metadata_write_disabled()) {
+    fuse_reply_err(req, EROFS);
+    return;
+  }
 
   const struct fuse_ctx *ctx = fuse_req_ctx(req);
   const uid_t req_uid = ctx ? ctx->uid : 0;
@@ -1701,6 +1727,11 @@ static void ossfs2_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name,
   record_fuse_req_transport(req);
   LOG_DEBUG("MKDIR. pid: `, parent: `, name: `, mode: `", get_pid(req), parent,
             name, OCT(mode));
+  if (OssFileSystem::MountpointQosController::global()
+          .is_metadata_write_disabled()) {
+    fuse_reply_err(req, EROFS);
+    return;
+  }
 
   const struct fuse_ctx *ctx = fuse_req_ctx(req);
   const uid_t req_uid = ctx ? ctx->uid : 0;
@@ -1766,6 +1797,11 @@ static void ossfs2_unlink(fuse_req_t req, fuse_ino_t parent, const char *name) {
   ScopedFuseCallbackGuard fuse_cb_guard(OssFileSystem::TrackedFuseOp::kUnlink);
   record_fuse_req_transport(req);
   LOG_DEBUG("UNLINK. pid: `, parent: `, name: `", get_pid(req), parent, name);
+  if (OssFileSystem::MountpointQosController::global()
+          .is_metadata_write_disabled()) {
+    fuse_reply_err(req, EROFS);
+    return;
+  }
 
   const struct fuse_ctx *ctx = fuse_req_ctx(req);
   const uid_t req_uid = ctx ? ctx->uid : 0;
@@ -1796,6 +1832,11 @@ static void ossfs2_rmdir(fuse_req_t req, fuse_ino_t parent, const char *name) {
   ScopedFuseCallbackGuard fuse_cb_guard(OssFileSystem::TrackedFuseOp::kRmdir);
   record_fuse_req_transport(req);
   LOG_DEBUG("RMDIR. pid: `, parent: `, name: `", get_pid(req), parent, name);
+  if (OssFileSystem::MountpointQosController::global()
+          .is_metadata_write_disabled()) {
+    fuse_reply_err(req, EROFS);
+    return;
+  }
 
   std::string name_str(name ? name : "");
   auto run_rmdir = [req, parent, name_str = std::move(name_str)]() {
@@ -1844,6 +1885,11 @@ static void ossfs2_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
                           unsigned int flags) {
   ScopedFuseCallbackGuard fuse_cb_guard(OssFileSystem::TrackedFuseOp::kRename);
   record_fuse_req_transport(req);
+  if (OssFileSystem::MountpointQosController::global()
+          .is_metadata_write_disabled()) {
+    fuse_reply_err(req, EROFS);
+    return;
+  }
   LOG_DEBUG(
       "RENAME. pid: `, parent: `, name: `, newparent: `, newname: `, flags: `",
       get_pid(req), parent, name, newparent, newname, flags);
@@ -1876,6 +1922,11 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
   record_fuse_req_transport(req);
   LOG_DEBUG("CREATE. pid: `, parent: `, name: `, mode: ` flags: `",
             get_pid(req), parent, name, OCT(mode), fi->flags);
+  if (OssFileSystem::MountpointQosController::global()
+          .is_metadata_write_disabled()) {
+    fuse_reply_err(req, EROFS);
+    return;
+  }
 
   const struct fuse_ctx *ctx = fuse_req_ctx(req);
   const uid_t req_uid = ctx ? ctx->uid : 0;
@@ -2548,8 +2599,8 @@ static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
   };
 #ifdef FUSE_CAP_OVER_IO_URING
   if (g_uring_async_pool.is_active() && fuse_req_is_uring(req)) {
-    if (submit_uring_with_slot(g_uring_async_pool, fuse_cb_guard, run_read,
-                               req)) {
+    if (submit_uring_with_slot(g_uring_async_pool, fuse_cb_guard, run_read, req,
+                               fi ? fi->fh : static_cast<uint64_t>(ino))) {
       return;
     }
   }
@@ -2562,6 +2613,12 @@ static void ossfs2_write(fuse_req_t req, fuse_ino_t ino, const char *buf,
   ScopedFuseCallbackGuard fuse_cb_guard(OssFileSystem::TrackedFuseOp::kWrite);
   record_fuse_req_transport(req);
   auto time_before_req = std::chrono::steady_clock::now();
+  if (OssFileSystem::MountpointQosController::global()
+          .is_data_write_disabled()) {
+    fuse_reply_err(req, EROFS);
+    REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics, time_before_req);
+    return;
+  }
   bool dead_fh = false;
   void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
   if (dead_fh) {
@@ -2586,7 +2643,7 @@ static void ossfs2_write(fuse_req_t req, fuse_ino_t ino, const char *buf,
 #ifdef FUSE_CAP_OVER_IO_URING
   if (g_uring_async_pool.is_active() && fuse_req_is_uring(req)) {
     if (submit_uring_with_slot(g_uring_async_pool, fuse_cb_guard, run_write,
-                               req)) {
+                               req, fi ? fi->fh : static_cast<uint64_t>(ino))) {
       return;
     }
   }
@@ -2601,6 +2658,12 @@ static void ossfs2_write_buf(fuse_req_t req, fuse_ino_t ino,
   const size_t total_write_sz = bufv ? fuse_buf_size(bufv) : 0;
   record_fuse_req_transport(req);
   auto time_before_req = std::chrono::steady_clock::now();
+  if (OssFileSystem::MountpointQosController::global()
+          .is_data_write_disabled()) {
+    fuse_reply_err(req, EROFS);
+    REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics, time_before_req);
+    return;
+  }
   bool dead_fh = false;
   void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
   if (dead_fh) {
@@ -2636,7 +2699,7 @@ static void ossfs2_write_buf(fuse_req_t req, fuse_ino_t ino,
       }
     };
     if (submit_uring_with_slot(g_uring_async_pool, fuse_cb_guard, run_write,
-                               req)) {
+                               req, fi ? fi->fh : static_cast<uint64_t>(ino))) {
       return;
     }
   }
@@ -2661,6 +2724,10 @@ static void ossfs2_flush(fuse_req_t req, fuse_ino_t ino,
   ScopedFuseCallbackGuard fuse_cb_guard(OssFileSystem::TrackedFuseOp::kFlush);
   record_fuse_req_transport(req);
   LOG_DEBUG("FLUSH. pid: `, ino: `", get_pid(req), ino);
+
+  if (fi && fi->lock_owner != 0) {
+    OssFileSystem::PosixLockManager::global().release_owner(ino, fi->lock_owner);
+  }
 
   if (fuse_options.ignore_flush) {
     DECLARE_METRIC_LATENCY(flush, MetricsType::kFsMetrics);
@@ -2947,11 +3014,52 @@ static void ossfs2_flock(fuse_req_t req, fuse_ino_t ino,
   }
 }
 
+static void ossfs2_getlk(fuse_req_t req, fuse_ino_t ino,
+                         struct fuse_file_info *fi, struct flock *lock) {
+  ScopedFuseCallbackGuard fuse_cb_guard;
+  LOG_DEBUG("GETLK. pid: `, ino: `", get_pid(req), ino);
+  if (!lock) {
+    fuse_reply_err(req, EINVAL);
+    return;
+  }
+  struct flock out_lk = *lock;
+  const uint64_t owner = fi ? fi->lock_owner : 0;
+  int r = OssFileSystem::PosixLockManager::global().getlk(ino, owner, &out_lk);
+  if (r < 0) {
+    fuse_reply_err(req, -r);
+  } else {
+    fuse_reply_lock(req, &out_lk);
+  }
+}
+
+static void ossfs2_setlk(fuse_req_t req, fuse_ino_t ino,
+                         struct fuse_file_info *fi, struct flock *lock,
+                         int sleep) {
+  ScopedFuseCallbackGuard fuse_cb_guard;
+  LOG_DEBUG("SETLK. pid: `, ino: `, sleep: `", get_pid(req), ino, sleep);
+  if (!lock) {
+    fuse_reply_err(req, EINVAL);
+    return;
+  }
+  const uint64_t owner = fi ? fi->lock_owner : 0;
+  // Cap blocking F_SETLKW wait per request to 30s so interrupted/abandoned
+  // kernel waiters never stall a FUSE worker indefinitely.
+  const uint64_t timeout_ms = sleep ? 30000ULL : 0ULL;
+  int r = OssFileSystem::PosixLockManager::global().setlk(
+      ino, owner, *lock, sleep != 0, timeout_ms);
+  fuse_reply_err(req, r < 0 ? -r : 0);
+}
+
 static void ossfs2_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
                             const char *value, size_t size, int flags) {
   ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("SETXATTR. pid: `, ino: `, name: `, size: `", get_pid(req), ino,
             name, size);
+  if (OssFileSystem::MountpointQosController::global()
+          .is_metadata_write_disabled()) {
+    fuse_reply_err(req, EROFS);
+    return;
+  }
 
   DECLARE_METRIC_LATENCY(setxattr, MetricsType::kFsMetrics);
   int r = fuse_ll_fs->setxattr(ino, name, value, size, flags);
@@ -3026,6 +3134,11 @@ static void ossfs2_removexattr(fuse_req_t req, fuse_ino_t ino,
                                const char *name) {
   ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("REMOVEXATTR. pid: `, ino: `, name: `", get_pid(req), ino, name);
+  if (OssFileSystem::MountpointQosController::global()
+          .is_metadata_write_disabled()) {
+    fuse_reply_err(req, EROFS);
+    return;
+  }
 
   DECLARE_METRIC_LATENCY(removexattr, MetricsType::kFsMetrics);
   int r = fuse_ll_fs->removexattr(ino, name);
@@ -3164,6 +3277,8 @@ void enable_fuse_ll_xattr_and_lock() {
   fuse_ll_ops.listxattr = ossfs2_listxattr;
   fuse_ll_ops.removexattr = ossfs2_removexattr;
   fuse_ll_ops.flock = ossfs2_flock;
+  fuse_ll_ops.getlk = ossfs2_getlk;
+  fuse_ll_ops.setlk = ossfs2_setlk;
 }
 
 void enable_fuse_ll_cloud_drive_ops() {
@@ -3172,6 +3287,8 @@ void enable_fuse_ll_cloud_drive_ops() {
   fuse_ll_ops.listxattr = ossfs2_listxattr;
   fuse_ll_ops.removexattr = ossfs2_removexattr;
   fuse_ll_ops.copy_file_range = ossfs2_copy_file_range;
+  fuse_ll_ops.getlk = ossfs2_getlk;
+  fuse_ll_ops.setlk = ossfs2_setlk;
 }
 
 void enable_fuse_ll_no_open() {

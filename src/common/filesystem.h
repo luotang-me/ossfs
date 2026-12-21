@@ -171,6 +171,10 @@ class IFileSystemFuseLL {
 
   virtual int lookup(uint64_t parent, std::string_view name, uint64_t *nodeid,
                      struct stat *stbuf) = 0;
+  // Optional remaining TTL clamp (in seconds) returned by DirectoryNameCache
+  // when the last lookup on this thread answered -ENOENT from CompleteNameSet.
+  // Returns < 0.0 when no clamp applies.
+  virtual double consume_lookup_negative_ttl_clamp_sec() const { return -1.0; }
   virtual int forget(uint64_t nodeid, uint64_t nlookup) = 0;
   virtual int getattr(uint64_t nodeid, struct stat *stbuf) = 0;
   // Extended attribute lookup for FUSE_STATX (libfuse 3.18+ / Linux 6.14+).
