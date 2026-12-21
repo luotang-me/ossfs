@@ -215,6 +215,7 @@ bool OssCachedReader::refresh_attr_if_needed_and_drop_cache(off_t clean_size) {
 
 ssize_t OssCachedReader::do_pread(void *buf, size_t count, off_t offset,
                                   size_t refill_unit) {
+  uint64_t eagain_sleep_us = 100;
 again:
   ssize_t r = 0;
   {
@@ -241,7 +242,8 @@ again:
       fs_, do_refill_range, refill_offset, refill_size, count,
       static_cast<char *>(buf), offset, false);
   if (r == -EAGAIN) {
-    AUTO_USLEEP(100);
+    AUTO_USLEEP(eagain_sleep_us);
+    eagain_sleep_us = std::min<uint64_t>(eagain_sleep_us * 2, 5000);
     goto again;
   } else if (is_refill_verify_error(r)) {
     // Verified GET found a stale path or a replaced object version.
@@ -384,6 +386,7 @@ ssize_t OssCachedReader::bg_try_refill_range(IObjStore *obj_store, off_t offset,
     count = remote_size - offset;
   }
 
+  uint64_t bg_eagain_sleep_us = 100;
 again:
   auto res = cache_handle_->query_refill_range(offset, count);
   if (0 == res.second) return count;
@@ -391,7 +394,8 @@ again:
   ssize_t ret = do_refill_range(obj_store, res.first, res.second, count,
                                 nullptr, 0, true);
   if (ret == -EAGAIN) {
-    AUTO_USLEEP(100);
+    AUTO_USLEEP(bg_eagain_sleep_us);
+    bg_eagain_sleep_us = std::min<uint64_t>(bg_eagain_sleep_us * 2, 5000);
     goto again;
   }
 
@@ -481,6 +485,11 @@ ssize_t OssCachedReader::do_refill_range(IObjStore *obj_store,
       LOG_WARN("bg prefetch verification failed, discard refill data, path `",
                get_path());
       return -EIO;
+    }
+    if (ret == -EAGAIN) {
+      // Transient block-lock contention with a concurrent refill of the same
+      // cache block; caller retries with backoff.
+      return ret;
     }
     if (ret == -ECANCELED && from_bg_prefetch) {
       LOG_DEBUG("bg prefetch cancelled for `, offset : `, size : `", get_path(),
