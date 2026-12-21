@@ -412,6 +412,12 @@ struct CloudDriveConfig {
   bool adaptive_prefetch = true;
   uint64_t adaptive_prefetch_initial_size = 2ULL * 1024 * 1024;
   uint64_t adaptive_prefetch_max_size = 64ULL * 1024 * 1024;
+  // Optional override (bytes) for OssCachedReader's initial/random refill unit
+  // (0 = auto, derived from read_cache_block_size clamped to 64 KiB–1 MiB).
+  // Setting 1048576 (1 MiB) on high-TTFB cloud CDNs (e.g. OneDrive Personal)
+  // eliminates 256 KiB -> 512 KiB serial refill staircases on cold video seeks
+  // without changing SparseReadCache's on-disk block size.
+  uint64_t random_refill_unit = 0;
 
   // Batch metadata refresh / concurrent stat revalidation: piggybacks expired
   // directory siblings and coalesces concurrent stale stat calls into native

@@ -380,6 +380,10 @@ class CloudDriveStore : public IObjStore {
 
   size_t preferred_random_refill_unit() const override {
     if (!shared_) return 0;
+    if (shared_->config.random_refill_unit > 0) {
+      return static_cast<size_t>(std::clamp<uint64_t>(
+          shared_->config.random_refill_unit, 64ULL * 1024, 1024ULL * 1024));
+    }
     uint64_t bs = shared_->read_cache ? shared_->read_cache->block_size()
                                       : shared_->config.read_cache_block_size;
     if (bs == 0) bs = 256ULL * 1024;

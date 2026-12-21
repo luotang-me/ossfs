@@ -889,6 +889,100 @@ TEST(CloudDriveMockServerTest, CrossBlockRefillNoEnospcAndCloseCancelsPrefetch) 
     bg_env.reset();
   }
 
+  // 1b. random_refill_unit=1 MiB overrides read_cache_block_size=256 KiB so a
+  //     cold 256 KiB seek fetches a full 1 MiB refill in 1 RTT (preventing the
+  //     256 KiB -> 512 KiB serial staircase on high-TTFB CDNs).
+  {
+    TempDirGuard staging("cd_rru_1m");
+    MockCloudHttpServer server(Provider::kGoogleDrive);
+    server.add_node({"id-vid2", "video2.mp4", "root-id", false, false, payload,
+                     "v-vid2"});
+    uint16_t port = server.start();
+    ASSERT_NE(port, 0);
+
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "sec";
+    cfg.refresh_token = "rt";
+    cfg.token_url = "http://127.0.0.1:" + std::to_string(port) + "/token";
+    cfg.api_base_url = "http://127.0.0.1:" + std::to_string(port) + "/drive/v3";
+    cfg.upload_base_url =
+        "http://127.0.0.1:" + std::to_string(port) + "/upload/drive/v3";
+    cfg.tls_verify = false;
+    cfg.read_cache = false;
+    cfg.read_cache_block_size = 256 * 1024;
+    cfg.random_refill_unit = 1 * kMiB;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    ObjStoreOptions store_opts;
+    store_opts.request_timeout_us = 10ULL * 1000 * 1000;
+    store_opts.cloud_drive_shared = make_cloud_drive_shared(cfg);
+
+    auto bg_env = std::make_unique<BGVCpuObjStoreEnv>();
+    auto *executor = new photon::Executor(
+        OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE, {}, EXECUTOR_QUEUE_OPTION);
+    IObjStore *store = executor->perform(
+        [&]() { return new_obj_store("", "", store_opts); });
+    EXPECT_EQ(store->preferred_random_refill_unit(), 1 * kMiB);
+    bg_env->add_obj_store_env(executor, store);
+
+    OssFsOptions fs_opts;
+    fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+    fs_opts.temp_dir = staging.path();
+    fs_opts.temp_dir_free_bytes = 64ULL * 1024 * 1024;
+    fs_opts.attr_timeout = 60;
+    fs_opts.enable_admin_server = false;
+    fs_opts.prefetch_chunk_size = 8 * kMiB;
+    fs_opts.cache_refill_unit = 1 * kMiB;
+    fs_opts.cache_block_size = 1 * kMiB;
+    fs_opts.prefetch_concurrency = 4;
+    fs_opts.prefetch_concurrency_per_file = 4;
+    fs_opts.memory_data_cache_size = 64 * kMiB;
+
+    BackgroundVCpuEnv bg{};
+    bg.bg_obj_store_env = bg_env.get();
+    auto fs = std::make_unique<OssFs>(fs_opts, bg);
+    ASSERT_EQ(fs->init(), 0);
+
+    uint64_t nid = 0;
+    struct stat st {};
+    ASSERT_EQ(fs->lookup(kMountPointNodeId, "video2.mp4", &nid, &st), 0);
+
+    server.clear_recorded_ranges();
+    void *fh = nullptr;
+    bool keep = false;
+    ASSERT_EQ(fs->open(nid, O_RDONLY, &fh, &keep), 0);
+
+    // Cold seek to 4 MiB reading 256 KiB -> fetches full 1 MiB in 1 RTT, so
+    // the immediately following 256 KiB at 4 MiB + 256 KiB hits RAM (0 extra RTTs).
+    std::string a;
+    ASSERT_EQ(fs->read(nid, fh, 256 * 1024, 4 * kMiB,
+                       [&](void *buf, size_t n) {
+                         a.append(static_cast<char *>(buf), n);
+                       }),
+              static_cast<ssize_t>(256 * 1024));
+    ASSERT_EQ(server.recorded_ranges().size(), 1u);
+    EXPECT_EQ(server.recorded_ranges()[0].second, 1 * kMiB);
+
+    server.clear_recorded_ranges();
+    std::string b;
+    ASSERT_EQ(fs->read(nid, fh, 256 * 1024, 4 * kMiB + 256 * 1024,
+                       [&](void *buf, size_t n) {
+                         b.append(static_cast<char *>(buf), n);
+                       }),
+              static_cast<ssize_t>(256 * 1024));
+    EXPECT_TRUE(server.recorded_ranges().empty());
+    ASSERT_EQ(memcmp(b.data(), payload.data() + 4 * kMiB + 256 * 1024,
+                     256 * 1024),
+              0);
+
+    ASSERT_EQ(fs->release(nid, fh), 0);
+    fs.reset();
+    bg_env.reset();
+  }
+
   // 2. Cooperative CancelToken aborts slow in-flight background prefetch
   //    promptly on handle release AND on seek (reset_prefetch).
   {

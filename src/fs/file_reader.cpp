@@ -617,9 +617,18 @@ void OssCachedReader::ensure_cache_blocks_for_refill(uint64_t refill_off,
   if (block_size == 0) return;
   const uint64_t first_blk = refill_off / block_size;
   const uint64_t last_blk = (refill_off + refill_size - 1) / block_size;
+  const uint64_t span_blocks = last_blk - first_blk + 1;
+  uint64_t desired = span_blocks;
+  // On large cloud-drive files, reserve at least 4 blocks on first refill miss
+  // so 2+ concurrent kernel FUSE readahead threads on a newly opened handle do
+  // not contend on a tiny 1–2 block store and fall back to uncached direct GET.
+  if (eligible_for_reserved_blocks_ && fs_->is_cloud_drive_mode() &&
+      static_cast<uint64_t>(get_remote_size()) >= 4ULL * block_size) {
+    desired = std::max<uint64_t>(desired, 4ULL);
+  }
   // Cap synchronous refill expansion so a single huge pread cannot starve the
   // shared pool; oversized reads still fall back cleanly to direct_get.
-  const uint64_t needed = std::min<uint64_t>(last_blk - first_blk + 1, 16ULL);
+  const uint64_t needed = std::min<uint64_t>(desired, 16ULL);
   if (total_blocks_hint_.load(std::memory_order_acquire) >= needed) return;
   photon::scoped_lock lock(prefetch_mutex_);
   if (get_remote_size() > 0 && total_blocks_ < needed) {

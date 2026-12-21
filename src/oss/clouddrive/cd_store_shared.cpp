@@ -734,7 +734,15 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
       shared->op_log = std::move(wal);
     }
   }
-  shared->download_urls = std::make_shared<DownloadUrlCache>();
+  // OneDrive pre-authenticated downloadUrl tokens remain valid for ~60 minutes
+  // (with automatic 401/403 invalidation & retry in OneDriveApi::download); use
+  // a 30-minute TTL to avoid recurring ~1s 302 redirects during long video
+  // playback/seeking while keeping the conservative 5-minute TTL for others.
+  const uint64_t dlink_ttl_us =
+      (config.provider == Provider::kOneDrive)
+          ? (30ULL * 60 * 1000 * 1000)
+          : (5ULL * 60 * 1000 * 1000);
+  shared->download_urls = std::make_shared<DownloadUrlCache>(dlink_ttl_us);
   shared->shared_resolver = std::make_shared<SharedEndpointResolver>();
   shared->provider_shared = std::make_shared<CloudProviderShared>();
   shared->last_sighup_epoch.store(clouddrive_cache_forget_epoch(),

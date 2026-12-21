@@ -976,6 +976,14 @@ int CloudDriveConfig::finalize(std::string *error) {
     if (adaptive_prefetch_max_size < adaptive_prefetch_initial_size) {
       adaptive_prefetch_max_size = adaptive_prefetch_initial_size;
     }
+    if (random_refill_unit > 0) {
+      constexpr uint64_t kMinRefillUnit = 64ULL * 1024;
+      constexpr uint64_t kMaxRefillUnit = 1024ULL * 1024;
+      random_refill_unit =
+          std::clamp<uint64_t>(random_refill_unit, kMinRefillUnit,
+                               kMaxRefillUnit) /
+          kMinRefillUnit * kMinRefillUnit;
+    }
   }
   {
     const uint64_t provider_cap =
@@ -1501,6 +1509,9 @@ std::string CloudDriveConfig::to_json() const {
     lines.push_back(
         num("adaptive_prefetch_max_size", adaptive_prefetch_max_size));
   }
+  if (random_refill_unit > 0) {
+    lines.push_back(num("random_refill_unit", random_refill_unit));
+  }
   if (!batch_meta_refresh) {
     lines.push_back(boolean("batch_meta_refresh", false));
   }
@@ -1999,6 +2010,8 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
       json_int(doc["adaptive_prefetch_initial_size"], 2LL * 1024 * 1024);
   c.adaptive_prefetch_max_size =
       json_int(doc["adaptive_prefetch_max_size"], 64LL * 1024 * 1024);
+  c.random_refill_unit =
+      static_cast<uint64_t>(std::max<int64_t>(0, json_int(doc["random_refill_unit"], 0)));
   c.batch_meta_refresh = json_bool(doc["batch_meta_refresh"], true);
   c.batch_meta_refresh_max_size =
       json_int(doc["batch_meta_refresh_max_size"], 20);

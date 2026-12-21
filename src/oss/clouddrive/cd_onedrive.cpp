@@ -165,8 +165,10 @@ class OneDriveApi : public CloudApiBase {
               std::shared_ptr<DownloadUrlCache> download_urls,
               std::shared_ptr<CloudProviderShared> provider_shared)
       : CloudApiBase(cfg, std::move(tokens), std::move(transport)),
-        download_urls_(download_urls ? std::move(download_urls)
-                                     : std::make_shared<DownloadUrlCache>()),
+        download_urls_(
+            download_urls
+                ? std::move(download_urls)
+                : std::make_shared<DownloadUrlCache>(30ULL * 60 * 1000 * 1000)),
         provider_shared_(
             provider_shared ? std::move(provider_shared)
                             : std::make_shared<CloudProviderShared>()) {}
