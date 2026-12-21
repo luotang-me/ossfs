@@ -118,6 +118,11 @@ class OssCachedReader : public OssReader,
   // Lazily reserves initial read blocks on first actual cache miss so O_WRONLY
   // and FUSE_PASSTHROUGH handles never pin 1 MiB of buffer pool memory (H7).
   void ensure_initial_cache_blocks();
+  // Ensures this handle has enough BlockCache blocks to hold a single
+  // foreground refill range spanning multiple cache_block_size blocks (e.g.
+  // unaligned/cross-boundary video Range reads), preventing spurious -ENOSPC.
+  void ensure_cache_blocks_for_refill(uint64_t refill_off,
+                                      uint64_t refill_size);
 
   ssize_t do_refill_range(IObjStore *obj_store, uint64_t refill_off,
                           uint64_t refill_size, size_t count, char *input,
@@ -173,6 +178,7 @@ class OssCachedReader : public OssReader,
   // These blocks are returned to the cache when the file is closed.
   // And the prefetch window size is determined by this value.
   uint64_t total_blocks_ = 0;
+  std::atomic<uint64_t> total_blocks_hint_{0};
 
   // Adaptive random-preview refill sizing for cloud-drive backends (protected
   // by attr_lock_): narrows initial/random misses to cloud_random_refill_unit_

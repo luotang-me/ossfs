@@ -54,6 +54,7 @@ EnableFilePrefetching<Derived>::EnableFilePrefetching(OssFs *fs)
 
 template <typename Derived>
 EnableFilePrefetching<Derived>::~EnableFilePrefetching() {
+  cancel_in_flight_prefetch(/*create_fresh=*/false);
   wait_prefetch_done();
 }
 
@@ -108,7 +109,8 @@ void EnableFilePrefetching<Derived>::do_prefetch(size_t remote_size,
             if (!inserted) continue;
             auto ctx = new RangePrefetchContext{
                 this, static_cast<off_t>(off), len,
-                prefetch_gen_.load(std::memory_order_acquire)};
+                prefetch_gen_.load(std::memory_order_acquire),
+                current_prefetch_cancel()};
             auto th = photon::thread_create(do_range_prefetch_tsk, ctx);
             photon::thread_migrate(th, env->get_vcpu_next());
           }
@@ -165,6 +167,7 @@ void EnableFilePrefetching<Derived>::reset_prefetch(off_t remote_size,
                                                     off_t offset) {
   is_prefetching_scheduled_ = false;
   prefetch_gen_.fetch_add(1, std::memory_order_acq_rel);
+  cancel_in_flight_prefetch(/*create_fresh=*/true);
   last_reset_prefetch_chunk_idx_ = offset / prefetch_chunk_size_;
   last_reset_prefetch_off_ = offset;
   auto alignment = adaptive_enabled_
@@ -299,7 +302,8 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
               static_cast<Derived *>(this)->get_path(), start, target);
 
     auto ctx = new RangePrefetchContext{
-        this, start, target, prefetch_gen_.load(std::memory_order_acquire)};
+        this, start, target, prefetch_gen_.load(std::memory_order_acquire),
+        current_prefetch_cancel()};
     auto th = photon::thread_create(do_adaptive_prefetch_tsk, ctx);
     photon::thread_migrate(
         th, fs_->bg_vcpu_env_.bg_obj_store_env->get_vcpu_next());
@@ -358,6 +362,7 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
   ctx->prefetcher = this;
   ctx->chunk_indices = std::move(to_download);
   ctx->generation = prefetch_gen_.load(std::memory_order_acquire);
+  ctx->cancel = current_prefetch_cancel();
 
   auto th = photon::thread_create(prefetch_tsk, ctx);
   photon::thread_migrate(
@@ -373,17 +378,28 @@ void *EnableFilePrefetching<Derived>::prefetch_tsk(void *args) {
   });
   for (auto index : ctx->chunk_indices) {
     if (ctx->generation !=
-        ctx->prefetcher->prefetch_gen_.load(std::memory_order_acquire)) {
+            ctx->prefetcher->prefetch_gen_.load(std::memory_order_acquire) ||
+        (ctx->cancel && ctx->cancel->is_cancelled())) {
       SharedPrefetchPool::global().record_cold_lookahead_cancellation();
       SCOPED_LOCK(ctx->prefetcher->in_flight_lock_);
       ctx->prefetcher->in_flight_chunks_.erase(index);
       continue;
     }
     ctx->prefetcher->fs_->prefetch_sem_->wait(1);
+    if (ctx->generation !=
+            ctx->prefetcher->prefetch_gen_.load(std::memory_order_acquire) ||
+        (ctx->cancel && ctx->cancel->is_cancelled())) {
+      ctx->prefetcher->fs_->prefetch_sem_->signal(1);
+      SharedPrefetchPool::global().record_cold_lookahead_cancellation();
+      SCOPED_LOCK(ctx->prefetcher->in_flight_lock_);
+      ctx->prefetcher->in_flight_chunks_.erase(index);
+      continue;
+    }
     auto sub_ctx = new PrefetchContext;
     sub_ctx->prefetcher = ctx->prefetcher;
     sub_ctx->chunk_indices = {index};
     sub_ctx->generation = ctx->generation;
+    sub_ctx->cancel = ctx->cancel;
 
     // TODO: use photon::threadpool with pooled_stack_allocator
     auto th = photon::thread_create(do_prefetch_tsk, sub_ctx);
@@ -402,18 +418,26 @@ void *EnableFilePrefetching<Derived>::do_prefetch_tsk(void *args) {
   auto prefetcher = ctx->prefetcher;
   auto chunk_size = prefetcher->prefetch_chunk_size_;
   auto chunk_index = ctx->chunk_indices.front();
-  if (ctx->generation != 0 &&
-      ctx->generation != prefetcher->prefetch_gen_.load(std::memory_order_acquire)) {
+  uint64_t gen = ctx->generation;
+  auto cancel = ctx->cancel;
+  if ((gen != 0 &&
+       gen != prefetcher->prefetch_gen_.load(std::memory_order_acquire)) ||
+      (cancel && cancel->is_cancelled())) {
     SharedPrefetchPool::global().record_cold_lookahead_cancellation();
   } else {
+    clouddrive::ScopedCancelToken cancel_scope(cancel);
     thread_local auto back_fs =
         prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
     ssize_t pr = prefetcher->do_prefetch_range(
         back_fs, chunk_index * chunk_size, chunk_size);
     if (pr < 0) {
-      // Cold-lookahead failure cancellation: abort remaining queued tasks in
-      // this speculative wave instead of amplifying backend errors.
-      prefetcher->prefetch_gen_.fetch_add(1, std::memory_order_acq_rel);
+      if (pr != -ECANCELED && gen != 0) {
+        // Cold-lookahead failure cancellation: abort remaining queued tasks in
+        // this speculative wave without clobbering a newer generation.
+        uint64_t expected = gen;
+        prefetcher->prefetch_gen_.compare_exchange_strong(
+            expected, gen + 1, std::memory_order_acq_rel);
+      }
       SharedPrefetchPool::global().record_cold_lookahead_cancellation();
     }
   }
@@ -436,20 +460,34 @@ void *EnableFilePrefetching<Derived>::do_range_prefetch_tsk(void *args) {
   off_t off = ctx->offset;
   size_t sz = ctx->size;
   uint64_t gen = ctx->generation;
+  auto cancel = ctx->cancel;
   delete ctx;
 
-  if (gen != 0 &&
-      gen != prefetcher->prefetch_gen_.load(std::memory_order_acquire)) {
+  if ((gen != 0 &&
+       gen != prefetcher->prefetch_gen_.load(std::memory_order_acquire)) ||
+      (cancel && cancel->is_cancelled())) {
     SharedPrefetchPool::global().record_cold_lookahead_cancellation();
   } else {
     prefetcher->fs_->prefetch_sem_->wait(1);
-    auto back_fs =
-        prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
-    ssize_t pr = prefetcher->do_prefetch_range(back_fs, off, sz);
-    prefetcher->fs_->prefetch_sem_->signal(1);
-    if (pr < 0) {
-      prefetcher->prefetch_gen_.fetch_add(1, std::memory_order_acq_rel);
+    if ((gen != 0 &&
+         gen != prefetcher->prefetch_gen_.load(std::memory_order_acquire)) ||
+        (cancel && cancel->is_cancelled())) {
+      prefetcher->fs_->prefetch_sem_->signal(1);
       SharedPrefetchPool::global().record_cold_lookahead_cancellation();
+    } else {
+      clouddrive::ScopedCancelToken cancel_scope(cancel);
+      auto back_fs =
+          prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
+      ssize_t pr = prefetcher->do_prefetch_range(back_fs, off, sz);
+      prefetcher->fs_->prefetch_sem_->signal(1);
+      if (pr < 0) {
+        if (pr != -ECANCELED && gen != 0) {
+          uint64_t expected = gen;
+          prefetcher->prefetch_gen_.compare_exchange_strong(
+              expected, gen + 1, std::memory_order_acq_rel);
+        }
+        SharedPrefetchPool::global().record_cold_lookahead_cancellation();
+      }
     }
   }
 
@@ -467,20 +505,34 @@ void *EnableFilePrefetching<Derived>::do_adaptive_prefetch_tsk(void *args) {
   off_t off = ctx->offset;
   size_t sz = ctx->size;
   uint64_t gen = ctx->generation;
+  auto cancel = ctx->cancel;
   delete ctx;
 
-  if (gen != 0 &&
-      gen != prefetcher->prefetch_gen_.load(std::memory_order_acquire)) {
+  if ((gen != 0 &&
+       gen != prefetcher->prefetch_gen_.load(std::memory_order_acquire)) ||
+      (cancel && cancel->is_cancelled())) {
     SharedPrefetchPool::global().record_cold_lookahead_cancellation();
   } else {
     prefetcher->fs_->prefetch_sem_->wait(1);
-    auto back_fs =
-        prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
-    ssize_t pr = prefetcher->do_prefetch_range(back_fs, off, sz);
-    prefetcher->fs_->prefetch_sem_->signal(1);
-    if (pr < 0) {
-      prefetcher->prefetch_gen_.fetch_add(1, std::memory_order_acq_rel);
+    if ((gen != 0 &&
+         gen != prefetcher->prefetch_gen_.load(std::memory_order_acquire)) ||
+        (cancel && cancel->is_cancelled())) {
+      prefetcher->fs_->prefetch_sem_->signal(1);
       SharedPrefetchPool::global().record_cold_lookahead_cancellation();
+    } else {
+      clouddrive::ScopedCancelToken cancel_scope(cancel);
+      auto back_fs =
+          prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
+      ssize_t pr = prefetcher->do_prefetch_range(back_fs, off, sz);
+      prefetcher->fs_->prefetch_sem_->signal(1);
+      if (pr < 0) {
+        if (pr != -ECANCELED && gen != 0) {
+          uint64_t expected = gen;
+          prefetcher->prefetch_gen_.compare_exchange_strong(
+              expected, gen + 1, std::memory_order_acq_rel);
+        }
+        SharedPrefetchPool::global().record_cold_lookahead_cancellation();
+      }
     }
   }
 

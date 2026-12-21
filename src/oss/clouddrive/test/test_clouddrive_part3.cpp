@@ -778,6 +778,315 @@ TEST(CloudDriveMockServerTest, AdaptiveDoublingPrefetchStreamingSeekAndLowAmp) {
   bg_env.reset();
 }
 
+TEST(CloudDriveMockServerTest, CrossBlockRefillNoEnospcAndCloseCancelsPrefetch) {
+  INIT_PHOTON();
+  constexpr size_t kMiB = 1024ULL * 1024;
+  constexpr size_t kFileSize = 16 * kMiB;
+  std::string payload(kFileSize, '\0');
+  for (size_t i = 0; i < kFileSize; i += 4096) {
+    memset(&payload[i], static_cast<uint8_t>((i / 4096) & 0xFF), 4096);
+  }
+
+  // 1. Fresh handle reading an unaligned / cross-1-MiB-block range (1.5 MiB,
+  //    length 1.25 MiB -> spans blocks 1 and 2) MUST expand BlockCache blocks
+  //    on demand instead of failing with -ENOSPC and bypassing RAM cache.
+  {
+    TempDirGuard staging("cd_xblk_refill");
+    MockCloudHttpServer server(Provider::kGoogleDrive);
+    server.add_node({"id-vid", "video.mp4", "root-id", false, false, payload,
+                     "v-vid"});
+    uint16_t port = server.start();
+    ASSERT_NE(port, 0);
+
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "sec";
+    cfg.refresh_token = "rt";
+    cfg.token_url = "http://127.0.0.1:" + std::to_string(port) + "/token";
+    cfg.api_base_url = "http://127.0.0.1:" + std::to_string(port) + "/drive/v3";
+    cfg.upload_base_url =
+        "http://127.0.0.1:" + std::to_string(port) + "/upload/drive/v3";
+    cfg.tls_verify = false;
+    cfg.read_cache = false;  // isolate OssCachedReader BlockCache path
+    cfg.adaptive_prefetch = true;
+    cfg.adaptive_prefetch_initial_size = 2 * kMiB;
+    cfg.adaptive_prefetch_max_size = 8 * kMiB;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    ObjStoreOptions store_opts;
+    store_opts.request_timeout_us = 10ULL * 1000 * 1000;
+    store_opts.cloud_drive_shared = make_cloud_drive_shared(cfg);
+
+    auto bg_env = std::make_unique<BGVCpuObjStoreEnv>();
+    auto *executor = new photon::Executor(
+        OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE, {}, EXECUTOR_QUEUE_OPTION);
+    IObjStore *store = executor->perform(
+        [&]() { return new_obj_store("", "", store_opts); });
+    bg_env->add_obj_store_env(executor, store);
+
+    OssFsOptions fs_opts;
+    fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+    fs_opts.temp_dir = staging.path();
+    fs_opts.temp_dir_free_bytes = 64ULL * 1024 * 1024;
+    fs_opts.attr_timeout = 60;
+    fs_opts.enable_admin_server = false;
+    fs_opts.prefetch_chunk_size = 8 * kMiB;
+    fs_opts.cache_refill_unit = 1 * kMiB;
+    fs_opts.cache_block_size = 1 * kMiB;
+    fs_opts.prefetch_concurrency = 4;
+    fs_opts.prefetch_concurrency_per_file = 4;
+    fs_opts.memory_data_cache_size = 64 * kMiB;
+
+    BackgroundVCpuEnv bg{};
+    bg.bg_obj_store_env = bg_env.get();
+    auto fs = std::make_unique<OssFs>(fs_opts, bg);
+    ASSERT_EQ(fs->init(), 0);
+
+    uint64_t nid = 0;
+    struct stat st {};
+    ASSERT_EQ(fs->lookup(kMountPointNodeId, "video.mp4", &nid, &st), 0);
+    ASSERT_EQ(static_cast<size_t>(st.st_size), kFileSize);
+
+    server.clear_recorded_ranges();
+    void *fh = nullptr;
+    bool keep = false;
+    ASSERT_EQ(fs->open(nid, O_RDONLY, &fh, &keep), 0);
+
+    // Exact cross-block offset (1.5 MiB) & size (1.25 MiB) observed on live
+    // OneDrive video playback that previously hit -ENOSPC in BlockCacheStore.
+    constexpr off_t kCrossOff = 1536 * 1024;
+    constexpr size_t kCrossLen = 1280 * 1024;
+    std::string first;
+    first.reserve(kCrossLen);
+    ASSERT_EQ(fs->read(nid, fh, kCrossLen, kCrossOff,
+                       [&](void *buf, size_t n) {
+                         first.append(static_cast<char *>(buf), n);
+                       }),
+              static_cast<ssize_t>(kCrossLen));
+    ASSERT_EQ(first.size(), kCrossLen);
+    ASSERT_EQ(memcmp(first.data(), payload.data() + kCrossOff, kCrossLen), 0);
+    EXPECT_EQ(server.recorded_ranges().size(), 1u);
+
+    // Second read of the exact same range MUST hit OssCachedReader RAM cache
+    // (0 additional remote Range GETs), proving fill_range succeeded without
+    // falling back to uncached direct_get.
+    server.clear_recorded_ranges();
+    std::string second;
+    second.reserve(kCrossLen);
+    ASSERT_EQ(fs->read(nid, fh, kCrossLen, kCrossOff,
+                       [&](void *buf, size_t n) {
+                         second.append(static_cast<char *>(buf), n);
+                       }),
+              static_cast<ssize_t>(kCrossLen));
+    ASSERT_EQ(second.size(), kCrossLen);
+    ASSERT_EQ(memcmp(second.data(), payload.data() + kCrossOff, kCrossLen), 0);
+    EXPECT_TRUE(server.recorded_ranges().empty());
+
+    ASSERT_EQ(fs->release(nid, fh), 0);
+    fs.reset();
+    bg_env.reset();
+  }
+
+  // 2. Cooperative CancelToken aborts slow in-flight background prefetch
+  //    promptly on handle release AND on seek (reset_prefetch).
+  {
+    TempDirGuard staging("cd_cancel_pf");
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kOneDrive;
+    cfg.client_id = "cid";
+    cfg.refresh_token = "rt";
+    cfg.drive_id = "drv-1";
+    cfg.access_token = "at";
+    cfg.access_token_expiry = time(nullptr) + 3600;
+    cfg.read_cache = false;
+    cfg.adaptive_prefetch = true;
+    cfg.adaptive_prefetch_initial_size = 2 * kMiB;
+    cfg.adaptive_prefetch_max_size = 8 * kMiB;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    auto shared = make_cloud_drive_shared(cfg);
+    shared->id_cache->put("/", DriveItem{"root", "/", "", true, 0, {}, "r0"});
+    DriveItem vid{"id-slow", "slow.mp4", "root", false, kFileSize, {}, "v-slow"};
+    vid.etag = "\"e-slow\"";
+    shared->id_cache->put("/slow.mp4", vid);
+    shared->id_cache->mark_dir_complete("/");
+    shared->download_urls->put("id-slow", "v-slow",
+                               "https://cdn.example/slow.mp4", 600);
+
+    std::atomic<int> bg_started{0};
+    std::atomic<int> bg_saw_token{0};
+    std::atomic<int> bg_cancelled{0};
+
+    class SlowCancelTransport : public IHttpTransport {
+     public:
+      SlowCancelTransport(const std::string *data, std::atomic<int> *started,
+                          std::atomic<int> *saw_tok, std::atomic<int> *cancelled)
+          : data_(data),
+            started_(started),
+            saw_tok_(saw_tok),
+            cancelled_(cancelled) {}
+
+      int send(HttpRequest &req, HttpResponse &resp) override {
+        resp.clear();
+        if (req.url.find("/drives/drv-1/root") != std::string::npos) {
+          resp.status = 200;
+          resp.body = R"({"id":"root","name":"root","folder":{}})";
+          return 0;
+        }
+        std::string rh;
+        for (const auto &h : req.headers) {
+          if (strcasecmp(h.name.c_str(), "Range") == 0) {
+            rh = h.value;
+            break;
+          }
+        }
+        uint64_t rstart = 0, rend = 0;
+        if (sscanf(rh.c_str(), "bytes=%llu-%llu",
+                   reinterpret_cast<unsigned long long *>(&rstart),
+                   reinterpret_cast<unsigned long long *>(&rend)) != 2 ||
+            rend < rstart || rend >= data_->size()) {
+          resp.status = 400;
+          return 0;
+        }
+        const uint64_t rlen = rend - rstart + 1;
+        // Background prefetch requests cover [1 MiB, 3 MiB) (is_background or
+        // rstart == 1 MiB). Wait up to 2s unless cancelled via CancelToken.
+        if (rstart == 1 * kMiB) {
+          started_->fetch_add(1, std::memory_order_release);
+          if (req.cancel_token) {
+            saw_tok_->fetch_add(1, std::memory_order_release);
+          }
+          for (int i = 0; i < 100; ++i) {
+            if (req.cancel_token && req.cancel_token->is_cancelled()) {
+              cancelled_->fetch_add(1, std::memory_order_release);
+              return -ECANCELED;
+            }
+            sleep_us(20 * 1000);
+          }
+        }
+        resp.status = 206;
+        if (req.sink) {
+          req.sink->reset();
+          ssize_t w = req.sink->write(data_->data() + rstart, rlen);
+          if (w < 0) return static_cast<int>(w);
+          resp.sink_bytes = static_cast<uint64_t>(w);
+        } else {
+          resp.body.assign(data_->data() + rstart, rlen);
+        }
+        return 0;
+      }
+
+     private:
+      const std::string *data_;
+      std::atomic<int> *started_;
+      std::atomic<int> *saw_tok_;
+      std::atomic<int> *cancelled_;
+    };
+
+    auto bg_env = std::make_unique<BGVCpuObjStoreEnv>();
+    auto *executor = new photon::Executor(
+        OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE, {}, EXECUTOR_QUEUE_OPTION);
+    IObjStore *store = executor->perform([&]() -> IObjStore * {
+      auto tr = std::make_unique<SlowCancelTransport>(
+          &payload, &bg_started, &bg_saw_token, &bg_cancelled);
+      auto api = new_onedrive_api(cfg, shared->tokens, std::move(tr),
+                                  shared->download_urls);
+      return new CloudDriveStore(shared, std::move(api), ObjStoreOptions{});
+    });
+    bg_env->add_obj_store_env(executor, store);
+
+    OssFsOptions fs_opts;
+    fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+    fs_opts.temp_dir = staging.path();
+    fs_opts.temp_dir_free_bytes = 64ULL * 1024 * 1024;
+    fs_opts.attr_timeout = 60;
+    fs_opts.enable_admin_server = false;
+    fs_opts.prefetch_chunk_size = 8 * kMiB;
+    fs_opts.cache_refill_unit = 1 * kMiB;
+    fs_opts.cache_block_size = 1 * kMiB;
+    fs_opts.prefetch_concurrency = 4;
+    fs_opts.prefetch_concurrency_per_file = 4;
+    fs_opts.memory_data_cache_size = 64 * kMiB;
+
+    BackgroundVCpuEnv bg{};
+    bg.bg_obj_store_env = bg_env.get();
+    auto fs = std::make_unique<OssFs>(fs_opts, bg);
+    ASSERT_EQ(fs->init(), 0);
+
+    uint64_t nid = 0;
+    struct stat st {};
+    ASSERT_EQ(fs->lookup(kMountPointNodeId, "slow.mp4", &nid, &st), 0);
+
+    // 2a. Handle close cancels in-flight Wave 1 prefetch well under 2s.
+    {
+      void *fh = nullptr;
+      bool keep = false;
+      ASSERT_EQ(fs->open(nid, O_RDONLY, &fh, &keep), 0);
+      for (int i = 0; i < 4; ++i) {
+        std::string g = read_fs_range_open(fs.get(), nid, fh,
+                                           static_cast<off_t>(i * 128 * 1024),
+                                           128 * 1024);
+        ASSERT_EQ(g.size(), 128u * 1024u);
+      }
+      for (int i = 0; i < 50 && bg_started.load(std::memory_order_acquire) < 1;
+           ++i) {
+        photon::thread_usleep(10 * 1000);
+      }
+      ASSERT_GE(bg_started.load(std::memory_order_acquire), 1);
+
+      auto t0 = std::chrono::steady_clock::now();
+      ASSERT_EQ(fs->release(nid, fh), 0);
+      auto rel_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+      EXPECT_GE(bg_saw_token.load(std::memory_order_acquire), 1);
+      EXPECT_GE(bg_cancelled.load(std::memory_order_acquire), 1);
+      EXPECT_LT(rel_ms, 800);
+    }
+
+    // 2b. Seek reset cancels stale Wave 1 prefetch immediately while handle
+    //     stays open.
+    {
+      const int prev_started = bg_started.load(std::memory_order_acquire);
+      const int prev_cancelled = bg_cancelled.load(std::memory_order_acquire);
+      void *fh = nullptr;
+      bool keep = false;
+      ASSERT_EQ(fs->open(nid, O_RDONLY, &fh, &keep), 0);
+      for (int i = 0; i < 4; ++i) {
+        std::string g = read_fs_range_open(fs.get(), nid, fh,
+                                           static_cast<off_t>(i * 128 * 1024),
+                                           128 * 1024);
+        ASSERT_EQ(g.size(), 128u * 1024u);
+      }
+      for (int i = 0;
+           i < 50 && bg_started.load(std::memory_order_acquire) <= prev_started;
+           ++i) {
+        photon::thread_usleep(10 * 1000);
+      }
+      ASSERT_GT(bg_started.load(std::memory_order_acquire), prev_started);
+
+      // Seek far ahead to 10 MiB -> triggers reset_prefetch() -> cancels [1M,3M).
+      std::string seeked =
+          read_fs_range_open(fs.get(), nid, fh, 10 * kMiB, 128 * 1024);
+      ASSERT_EQ(seeked.size(), 128u * 1024u);
+      for (int i = 0;
+           i < 40 &&
+           bg_cancelled.load(std::memory_order_acquire) <= prev_cancelled;
+           ++i) {
+        photon::thread_usleep(10 * 1000);
+      }
+      EXPECT_GT(bg_cancelled.load(std::memory_order_acquire), prev_cancelled);
+      ASSERT_EQ(fs->release(nid, fh), 0);
+    }
+
+    fs.reset();
+    bg_env.reset();
+  }
+}
+
 TEST(CloudDriveConfigTest, StreamingUploadAndHttp2ConfigRoundtrip) {
   CloudDriveConfig cfg;
   std::string err;

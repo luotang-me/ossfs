@@ -25,6 +25,8 @@
 #include <utility>
 #include <vector>
 
+#include "oss/clouddrive/cd_http.h"
+
 namespace OssFileSystem {
 
 // photon::http_client only supports less than 28(32 - 4) iovcnt in 0.8 version.
@@ -48,6 +50,7 @@ class EnableFilePrefetching {
     EnableFilePrefetching *prefetcher;
     std::vector<uint32_t> chunk_indices;
     uint64_t generation = 0;
+    clouddrive::CancelTokenPtr cancel;
   };
 
   struct RangePrefetchContext {
@@ -55,6 +58,7 @@ class EnableFilePrefetching {
     off_t offset;
     size_t size;
     uint64_t generation = 0;
+    clouddrive::CancelTokenPtr cancel;
   };
 
   EnableFilePrefetching(OssFs *fs);
@@ -100,6 +104,22 @@ class EnableFilePrefetching {
            in_flight_ranges_.size();
   }
 
+  clouddrive::CancelTokenPtr current_prefetch_cancel() {
+    SCOPED_LOCK(in_flight_lock_);
+    return prefetch_cancel_;
+  }
+
+  void cancel_in_flight_prefetch(bool create_fresh) {
+    clouddrive::CancelTokenPtr old_tok;
+    {
+      SCOPED_LOCK(in_flight_lock_);
+      old_tok = std::move(prefetch_cancel_);
+      prefetch_cancel_ =
+          create_fresh ? std::make_shared<clouddrive::CancelToken>() : old_tok;
+    }
+    if (old_tok) old_tok->cancel();
+  }
+
   static void *prefetch_tsk(void *args);
   static void *do_prefetch_tsk(void *args);
   static void *do_range_prefetch_tsk(void *args);
@@ -138,6 +158,11 @@ class EnableFilePrefetching {
   // P16-B2: Cold-lookahead cancellation generation (bumped on seek or cold
   // prefetch error so superseded lookahead tasks abort without wasted GETs).
   std::atomic<uint64_t> prefetch_gen_{1};
+  // Cooperative HTTP cancellation token for the current prefetch generation
+  // (protected by in_flight_lock_); cancelled on seek reset and handle close so
+  // superseded in-flight downloads abort promptly instead of hogging bandwidth.
+  clouddrive::CancelTokenPtr prefetch_cancel_ =
+      std::make_shared<clouddrive::CancelToken>();
 };
 
 };  // namespace OssFileSystem

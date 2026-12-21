@@ -180,6 +180,7 @@ OssCachedReader::OssCachedReader(OssFs *fs, std::string_view path,
 }
 
 OssCachedReader::~OssCachedReader() {
+  cancel_in_flight_prefetch(/*create_fresh=*/false);
   wait_prefetch_done();
 
   cache_->release(cache_handle_, total_blocks_);
@@ -235,6 +236,7 @@ again:
   auto refill_end = align_up(offset + count, refill_unit);
   auto refill_size =
       std::min(get_remote_size() - refill_offset, refill_end - refill_offset);
+  ensure_cache_blocks_for_refill(refill_offset, refill_size);
   r = GET_BACKGROUND_OBJ_STORE_AND_PERFORM(
       fs_, do_refill_range, refill_offset, refill_size, count,
       static_cast<char *>(buf), offset, false);
@@ -393,7 +395,11 @@ again:
     goto again;
   }
 
-  if (ret < 0) {
+  if (ret == -ECANCELED) {
+    LOG_DEBUG(
+        "[file=`] bg_try_refill_range ` cancelled, count : `, offset : `",
+        this, get_path(), count, offset);
+  } else if (ret < 0) {
     LOG_WARN(
         "[file=`] bg_try_refill_range ` failed, ret : `, count : `, offset : `",
         this, get_path(), ret, count, offset);
@@ -475,6 +481,17 @@ ssize_t OssCachedReader::do_refill_range(IObjStore *obj_store,
       LOG_WARN("bg prefetch verification failed, discard refill data, path `",
                get_path());
       return -EIO;
+    }
+    if (ret == -ECANCELED && from_bg_prefetch) {
+      LOG_DEBUG("bg prefetch cancelled for `, offset : `, size : `", get_path(),
+                refill_off, refill_size);
+      return ret;
+    }
+    if (ret == -ENOSPC && !from_bg_prefetch) {
+      LOG_WARN(
+          "src file ` cache refill full (-ENOSPC), falling back to direct GET, expectRead : `, offset : `",
+          get_path(), refill_size, refill_off);
+      return ret;
     }
     // clang-format off
     LOG_ERROR(
@@ -584,6 +601,23 @@ void OssCachedReader::ensure_initial_cache_blocks() {
   init_blocks_checked_.store(true, std::memory_order_release);
 }
 
+void OssCachedReader::ensure_cache_blocks_for_refill(uint64_t refill_off,
+                                                     uint64_t refill_size) {
+  if (refill_size == 0) return;
+  const size_t block_size = cache_->block_size();
+  if (block_size == 0) return;
+  const uint64_t first_blk = refill_off / block_size;
+  const uint64_t last_blk = (refill_off + refill_size - 1) / block_size;
+  // Cap synchronous refill expansion so a single huge pread cannot starve the
+  // shared pool; oversized reads still fall back cleanly to direct_get.
+  const uint64_t needed = std::min<uint64_t>(last_blk - first_blk + 1, 16ULL);
+  if (total_blocks_hint_.load(std::memory_order_acquire) >= needed) return;
+  photon::scoped_lock lock(prefetch_mutex_);
+  if (get_remote_size() > 0 && total_blocks_ < needed) {
+    try_realloc_cache_blocks(needed, /*from_bg_prefetch=*/false);
+  }
+}
+
 double OssCachedReader::get_dynamic_expansion_factor(double pool_usage) const {
   if (pool_usage < kPoolUsageLowThreshold) {
     return kExpansionFactorAtLowUsage;
@@ -654,6 +688,7 @@ size_t OssCachedReader::try_realloc_cache_blocks(uint64_t new_total_blocks,
   size_t allocated_blocks =
       cache_->try_expand_blocks(new_num_blocks, max_blocks, !from_bg_prefetch);
   total_blocks_ += allocated_blocks;
+  total_blocks_hint_.store(total_blocks_, std::memory_order_release);
   return allocated_blocks;
 }
 
@@ -763,6 +798,7 @@ ssize_t OssAppendableCachedReader::read_from_appendable_dirty_inode(
 }
 
 int OssCachedReader::close() {
+  cancel_in_flight_prefetch(/*create_fresh=*/false);
   wait_prefetch_done();
   return 0;
 }
