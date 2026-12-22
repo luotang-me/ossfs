@@ -191,6 +191,36 @@ void append_process_metrics(std::string &output) {
     max_fds = static_cast<uint64_t>(rl.rlim_cur);
   }
 
+  uint64_t io_rchar_bytes = 0;
+  uint64_t io_wchar_bytes = 0;
+  uint64_t io_read_bytes = 0;
+  uint64_t io_write_bytes = 0;
+  bool has_proc_io = false;
+  if (std::ifstream ifs("/proc/self/io"); ifs.is_open()) {
+    has_proc_io = true;
+    std::string line;
+    while (std::getline(ifs, line)) {
+      unsigned long long val = 0;
+      if (line.compare(0, 6, "rchar:") == 0) {
+        if (std::sscanf(line.c_str() + 6, "%llu", &val) == 1) {
+          io_rchar_bytes = static_cast<uint64_t>(val);
+        }
+      } else if (line.compare(0, 6, "wchar:") == 0) {
+        if (std::sscanf(line.c_str() + 6, "%llu", &val) == 1) {
+          io_wchar_bytes = static_cast<uint64_t>(val);
+        }
+      } else if (line.compare(0, 11, "read_bytes:") == 0) {
+        if (std::sscanf(line.c_str() + 11, "%llu", &val) == 1) {
+          io_read_bytes = static_cast<uint64_t>(val);
+        }
+      } else if (line.compare(0, 12, "write_bytes:") == 0) {
+        if (std::sscanf(line.c_str() + 12, "%llu", &val) == 1) {
+          io_write_bytes = static_cast<uint64_t>(val);
+        }
+      }
+    }
+  }
+
   auto emit_u64 = [&](const char *name, const char *type, const char *help,
                       uint64_t v) {
     output += "# HELP ";
@@ -252,6 +282,20 @@ void append_process_metrics(std::string &output) {
   emit_f64("process_start_time_seconds", "gauge",
            "Start time of the process since unix epoch in seconds.",
            start_time_sec);
+  if (has_proc_io) {
+    emit_u64("process_io_read_bytes_total", "counter",
+             "Physical storage bytes read by the process (/proc/self/io).",
+             io_read_bytes);
+    emit_u64("process_io_write_bytes_total", "counter",
+             "Physical storage bytes written by the process (/proc/self/io).",
+             io_write_bytes);
+    emit_u64("process_io_rchar_bytes_total", "counter",
+             "Logical characters read by the process (/proc/self/io).",
+             io_rchar_bytes);
+    emit_u64("process_io_wchar_bytes_total", "counter",
+             "Logical characters written by the process (/proc/self/io).",
+             io_wchar_bytes);
+  }
 }
 }  // namespace
 

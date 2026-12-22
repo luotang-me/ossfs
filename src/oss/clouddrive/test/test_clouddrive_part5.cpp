@@ -1689,6 +1689,17 @@ TEST(CloudDriveStoreTest,
     EXPECT_NE(prom.find("process_open_fds "), std::string::npos);
     EXPECT_NE(prom.find("process_max_fds "), std::string::npos);
     EXPECT_NE(prom.find("process_start_time_seconds "), std::string::npos);
+    EXPECT_NE(prom.find("process_io_read_bytes_total "), std::string::npos);
+    EXPECT_NE(prom.find("process_io_write_bytes_total "), std::string::npos);
+    EXPECT_NE(prom.find("process_io_rchar_bytes_total "), std::string::npos);
+    EXPECT_NE(prom.find("process_io_wchar_bytes_total "), std::string::npos);
+    EXPECT_NE(prom.find("ossfs2_cd_active_fg_downloads "), std::string::npos);
+    EXPECT_NE(prom.find("ossfs2_cd_oauth_token_has_expiry "),
+              std::string::npos);
+    EXPECT_NE(prom.find("ossfs2_cd_oauth_token_expires_in_seconds "),
+              std::string::npos);
+    EXPECT_NE(prom.find("ossfs2_cd_oauth_last_error "), std::string::npos);
+    EXPECT_NE(prom.find("ossfs2_cd_has_change_token "), std::string::npos);
     auto extract_metric = [&](const std::string &name) -> double {
       const std::string key = "\n" + name + " ";
       const size_t pos = prom.find(key);

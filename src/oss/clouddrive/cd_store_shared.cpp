@@ -1339,6 +1339,7 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
             auto st = raw->journal->stats();
             emit("ossfs2_cd_journal_pending", st.pending_count);
             emit("ossfs2_cd_journal_uploading", st.uploading_count);
+            emit("ossfs2_cd_journal_pending_bytes", st.pending_bytes);
             emit("ossfs2_cd_journal_staged_bytes", st.staged_bytes);
             emit("ossfs2_cd_journal_uploading_bytes", st.uploading_bytes);
             emit("ossfs2_cd_journal_confirmed_uploads_total",
@@ -1346,7 +1347,32 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
             emit("ossfs2_cd_journal_confirmed_bytes_total", st.confirmed_bytes);
             emit("ossfs2_cd_journal_retries_total", st.retry_count);
             emit("ossfs2_cd_journal_conflicts", st.conflict_count);
+            emit("ossfs2_cd_journal_failed", st.failed_count);
           }
+          {
+            bool has_tok = false;
+            {
+              std::lock_guard<std::mutex> lk(raw->change_mu);
+              has_tok = !raw->change_token.empty();
+            }
+            emit("ossfs2_cd_has_change_token", has_tok ? 1 : 0);
+          }
+          if (raw->tokens) {
+            const auto tst = raw->tokens->token_status();
+            const time_t now_ts = std::time(nullptr);
+            const uint64_t rem_sec =
+                (tst.has_expiry && tst.expires_at > now_ts)
+                    ? static_cast<uint64_t>(tst.expires_at - now_ts)
+                    : 0;
+            const uint64_t err_abs =
+                (tst.last_error < 0) ? static_cast<uint64_t>(-tst.last_error)
+                                     : static_cast<uint64_t>(tst.last_error);
+            emit("ossfs2_cd_oauth_token_has_expiry", tst.has_expiry ? 1 : 0);
+            emit("ossfs2_cd_oauth_token_expires_in_seconds", rem_sec);
+            emit("ossfs2_cd_oauth_last_error", err_abs);
+          }
+          emit("ossfs2_cd_active_fg_downloads",
+               raw->active_fg_downloads.load(std::memory_order_relaxed));
           bool sio_conn = false;
           uint64_t sio_notifs = 0;
           {
@@ -1429,6 +1455,7 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
                    ? 1
                    : 0);
           if (ft.valid) {
+            emit("ossfs2_fuse_uring_negotiated", ft.uring_negotiated ? 1 : 0);
             emit("ossfs2_fuse_uring_ops_total", ft.uring_ops);
             emit("ossfs2_fuse_dev_fuse_ops_total", ft.dev_fuse_ops);
             emit("ossfs2_fuse_uring_async_offloaded_total",
@@ -1438,6 +1465,7 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
             emit("ossfs2_fuse_pt_attach_hits_total", ft.pt_attach_hits);
             emit("ossfs2_fuse_pt_pool_reuses_total", ft.pt_pool_reuses);
             emit("ossfs2_fuse_pt_pool_evictions_total", ft.pt_pool_evictions);
+            emit("ossfs2_fuse_pt_active_handles", ft.pt_active_handles);
             emit("ossfs2_fuse_pt_active_backing_ids", ft.pt_active_backing_ids);
             emit("ossfs2_fuse_pt_pooled_backing_ids", ft.pt_pooled_backing_ids);
             emit("ossfs2_fuse_pt_peak_backing_ids",
@@ -1455,6 +1483,8 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
                  ft.notify_store_unused_fast_closes);
             emit("ossfs2_fuse_notify_store_skipped_backoff_total",
                  ft.notify_store_skipped_backoff);
+            emit("ossfs2_fuse_notify_store_failed_ops_total",
+                 ft.notify_store_failed_ops);
           }
           if (raw->hedged_reads) {
             emit("ossfs2_cd_hedged_reads_fired_total",

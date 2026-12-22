@@ -656,6 +656,29 @@ class OAuthTokenManager {
     return sa_pool_index_;
   }
 
+  struct TokenStatus {
+    bool has_expiry = false;
+    time_t expires_at = 0;
+    int last_error = 0;
+  };
+  TokenStatus token_status() {
+    std::lock_guard<std::mutex> lk(mu_);
+    TokenStatus st;
+    if (expires_at_ > 0) {
+      st.has_expiry = true;
+      st.expires_at = expires_at_;
+    } else if (use_service_account_ && !sa_pool_.empty()) {
+      const time_t exp =
+          sa_pool_[sa_pool_index_ % sa_pool_.size()].cached_expires_at;
+      if (exp > 0) {
+        st.has_expiry = true;
+        st.expires_at = exp;
+      }
+    }
+    st.last_error = last_error_;
+    return st;
+  }
+
   // Overrides the cross-process .lock contention wait ceiling (primarily for
   // unit tests; defaults to 30 seconds).
   void set_lock_wait_timeout_us(uint64_t us) {
