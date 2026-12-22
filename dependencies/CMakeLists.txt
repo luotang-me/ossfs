@@ -4,6 +4,14 @@ set(PRE_BUILT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/pre-built)
 # openssl and aio are resolved, avoiding ABI/arch drift with OpenSSL 3.5+ LTS).
 set(PHOTONLIBOS_REF v0.10.0 CACHE STRING "PhotonLibOS git ref" FORCE)
 
+# liburing: build shared liburing.so from upstream axboe/liburing so libfuse3
+# links against modern io_uring (including io_uring_set_iowait / NO_IOWAIT)
+# bundled in /usr/local/lib64/ossfs2 without conflicting with system liburing2.
+set(OSSFS_LIBURING_GIT_REPO "https://github.com/axboe/liburing.git" CACHE STRING
+  "Git repository for building liburing from source")
+set(OSSFS_LIBURING_GIT_TAG "liburing-2.15" CACHE STRING
+  "Git tag or commit for liburing")
+
 # libfuse: track upstream libfuse/libfuse master directly by default (can be
 # overridden via OSSFS_LIBFUSE_PREFIX or pinned via OSSFS_LIBFUSE_GIT_TAG).
 set(OSSFS_LIBFUSE_GIT_REPO "https://github.com/libfuse/libfuse.git" CACHE STRING
@@ -17,6 +25,24 @@ if (NOT OSSFS_LIBFUSE_PREFIX)
   find_program(MESON_EXECUTABLE meson REQUIRED)
   find_program(NINJA_EXECUTABLE ninja REQUIRED)
 
+  set(LIBURING_INSTALL_DIR "${CMAKE_BINARY_DIR}/liburing-install")
+  ExternalProject_Add(liburing
+    PREFIX "${CMAKE_BINARY_DIR}/liburing-prefix"
+    GIT_REPOSITORY "${OSSFS_LIBURING_GIT_REPO}"
+    GIT_TAG "${OSSFS_LIBURING_GIT_TAG}"
+    GIT_SHALLOW TRUE
+    BUILD_IN_SOURCE 1
+    CONFIGURE_COMMAND ./configure
+      "--prefix=${LIBURING_INSTALL_DIR}"
+      "--libdir=${LIBURING_INSTALL_DIR}/lib"
+      "--libdevdir=${LIBURING_INSTALL_DIR}/lib"
+    BUILD_COMMAND sh -c
+      "make -C src -j$(nproc) ENABLE_SHARED=1"
+    INSTALL_COMMAND sh -c
+      "rm -rf '${LIBURING_INSTALL_DIR}' && make install ENABLE_SHARED=1"
+    UPDATE_COMMAND ""
+  )
+
   set(LIBFUSE_INSTALL_DIR "${CMAKE_BINARY_DIR}/libfuse-master")
   set(LIBFUSE_BUILD_DIR "${CMAKE_BINARY_DIR}/libfuse-build")
   if (OSSFS_LIBFUSE_UPDATE)
@@ -27,17 +53,19 @@ if (NOT OSSFS_LIBFUSE_PREFIX)
   endif()
 
   ExternalProject_Add(libfuse
+    DEPENDS liburing
     PREFIX "${CMAKE_BINARY_DIR}/libfuse-prefix"
     GIT_REPOSITORY "${OSSFS_LIBFUSE_GIT_REPO}"
     GIT_TAG "${OSSFS_LIBFUSE_GIT_TAG}"
     GIT_SHALLOW TRUE
     CONFIGURE_COMMAND sh -c
-      "rm -rf '${LIBFUSE_BUILD_DIR}' && '${MESON_EXECUTABLE}' setup '${LIBFUSE_BUILD_DIR}' '<SOURCE_DIR>' --prefix='${LIBFUSE_INSTALL_DIR}' --libdir=lib --buildtype=release -Dexamples=false -Dtests=false -Dutils=false -Duseroot=false -Dinitscriptdir= -Denable-io-uring=true"
+      "rm -rf '${LIBFUSE_BUILD_DIR}' && PKG_CONFIG_PATH='${LIBURING_INSTALL_DIR}/lib/pkgconfig' '${MESON_EXECUTABLE}' setup '${LIBFUSE_BUILD_DIR}' '<SOURCE_DIR>' --prefix='${LIBFUSE_INSTALL_DIR}' --libdir=lib --buildtype=release -Dexamples=false -Dtests=false -Dutils=false -Duseroot=false -Dinitscriptdir= -Denable-io-uring=true '-Dc_link_args=-Wl,-rpath,\$ORIGIN:${LIBURING_INSTALL_DIR}/lib'"
     BUILD_COMMAND "${NINJA_EXECUTABLE}" -C "${LIBFUSE_BUILD_DIR}"
     INSTALL_COMMAND "${NINJA_EXECUTABLE}" -C "${LIBFUSE_BUILD_DIR}" install
     UPDATE_COMMAND "${_LIBFUSE_UPDATE_CMD}"
   )
 
+  set(LIBURING_LIB_DIR "${LIBURING_INSTALL_DIR}/lib" PARENT_SCOPE)
   set(LIBFUSE_INCLUDE_DIRS "${LIBFUSE_INSTALL_DIR}/include" PARENT_SCOPE)
   set(LIBFUSE_LIBRARIES "${LIBFUSE_INSTALL_DIR}/lib/libfuse3.so" PARENT_SCOPE)
 endif()

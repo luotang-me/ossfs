@@ -332,8 +332,12 @@ set(OSSFS_LIBFUSE_RPATH_PREFIX "")
 if (OSSFS_CUSTOM_LIBFUSE)
   set(OSSFS_LIBFUSE_RPATH_PREFIX "${LIBFUSE_LIB_DIR}:")
 endif()
+set(OSSFS_LIBURING_RPATH_PREFIX "")
+if (LIBURING_LIB_DIR)
+  set(OSSFS_LIBURING_RPATH_PREFIX "${LIBURING_LIB_DIR}:")
+endif()
 set_target_properties(ossfs2 PROPERTIES
-  BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBFUSE_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib:${OSSFS2_RPATH}:${COMMON_RPATH}"
+  BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBFUSE_RPATH_PREFIX}${OSSFS_LIBURING_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib:${OSSFS2_RPATH}:${COMMON_RPATH}"
   INSTALL_RPATH "$ORIGIN/../lib64/ossfs2:${OSSFS2_RPATH}:${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBFUSE_RPATH_PREFIX}$ORIGIN:${COMMON_RPATH}")
 
 target_compile_definitions(ossfs2 PRIVATE
@@ -369,6 +373,10 @@ endif()
 
 install(TARGETS ossfs2 RUNTIME DESTINATION /usr/local/bin COMPONENT main)
 install(TARGETS ossfs2_bypass LIBRARY DESTINATION /usr/local/lib64/ossfs2 COMPONENT main)
+set(_OSSFS_PATCH_RPATH_SCRIPT "${CMAKE_BINARY_DIR}/ossfs2_patch_rpath.cmake")
+file(WRITE "${_OSSFS_PATCH_RPATH_SCRIPT}"
+  "file(RPATH_CHANGE FILE \"\${FILE}\" OLD_RPATH \"\${OLD_RPATH}\" NEW_RPATH \"\$ORIGIN\")\n")
+
 # Preserve SONAME symlinks (e.g. libfuse3.so.4 -> libfuse3.so.3.19.0) for both
 # libfuse master source builds and custom OSSFS_LIBFUSE_PREFIX installations.
 install(CODE "
@@ -380,6 +388,38 @@ install(CODE "
       \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2/\")
   endforeach()
 " COMPONENT main)
+
+if (LIBURING_LIB_DIR)
+  # Bundle shared liburing.so alongside libfuse3.so in /usr/local/lib64/ossfs2
+  # and normalize libfuse3's RUNPATH to $ORIGIN so it never falls back to an
+  # older system liburing.so.2.
+  install(CODE "
+    execute_process(COMMAND \${CMAKE_COMMAND} -E make_directory
+      \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2\")
+    file(GLOB _ossfs_uring_libs \"${LIBURING_LIB_DIR}/liburing.so*\")
+    foreach(_lib IN LISTS _ossfs_uring_libs)
+      execute_process(COMMAND cp -a \"\${_lib}\"
+        \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2/\")
+    endforeach()
+    find_program(_patchelf patchelf)
+    file(GLOB _installed_fuse_so \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2/libfuse3.so*\")
+    foreach(_so IN LISTS _installed_fuse_so)
+      if (NOT IS_SYMLINK \"\${_so}\")
+        if (_patchelf)
+          execute_process(COMMAND \"\${_patchelf}\" --set-rpath \"\\\$ORIGIN\" \"\${_so}\"
+            ERROR_QUIET)
+        else()
+          execute_process(
+            COMMAND \"\${CMAKE_COMMAND}\"
+              \"-DFILE=\${_so}\"
+              \"-DOLD_RPATH=\$ORIGIN:${LIBURING_LIB_DIR}\"
+              -P \"${_OSSFS_PATCH_RPATH_SCRIPT}\"
+            OUTPUT_QUIET ERROR_QUIET)
+        endif()
+      endif()
+    endforeach()
+  " COMPONENT main)
+endif()
 
 # Install JindoSDK shared library.
 # Use execute_process with cp to follow symlinks and install the real file,
@@ -396,9 +436,6 @@ install(CODE "
 if (OSSFS_CURL_RPATH)
   # Bundle custom HTTP/3 libcurl and its co-located ngtcp2/nghttp3 shared libs
   # alongside libfuse3/libjindosdk so packaged installs are self-contained.
-  set(_OSSFS_PATCH_RPATH_SCRIPT "${CMAKE_BINARY_DIR}/ossfs2_patch_rpath.cmake")
-  file(WRITE "${_OSSFS_PATCH_RPATH_SCRIPT}"
-    "file(RPATH_CHANGE FILE \"\${FILE}\" OLD_RPATH \"\${OLD_RPATH}\" NEW_RPATH \"\$ORIGIN\")\n")
   install(CODE "
     execute_process(COMMAND \${CMAKE_COMMAND} -E make_directory
       \"\$ENV{DESTDIR}/usr/local/lib64/ossfs2\")
@@ -465,7 +502,7 @@ if (ENABLE_TESTING)
                  src/fuse_adapter_ll.cpp)
 
   set_target_properties(ossfs2-test PROPERTIES
-    BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib")
+    BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBURING_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib")
   target_link_libraries(ossfs2-test ossfs2_common ${test_static_deps}
     ${LIBFUSE_LIBRARIES} ${CURL_LIBRARIES} z rt dl pthread -static-libgcc -static-libstdc++
     -Wl,--exclude-libs,libssl.a:libcrypto.a)
