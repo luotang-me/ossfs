@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <photon/net/http/server.h>
 #include <photon/thread/thread.h>
+#include <sys/socket.h>
 
 #include <cstring>
 
@@ -72,6 +73,12 @@ int start_http_server(const std::atomic<bool> &is_stopping,
   });
 
   tcpserver->timeout(1000UL * 1000 * 10);  // 10s
+  int reuse = 1;
+  if (tcpserver->setsockopt(SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) !=
+      0) {
+    LOG_WARN("metrics HTTP server setsockopt(SO_REUSEADDR) failed: `",
+             strerror(errno));
+  }
   if (tcpserver->bind(port, photon::net::IPAddr(bind_ip.c_str())) != 0) {
     LOG_ERROR("metrics HTTP server bind(`:`) failed: `", bind_ip, port,
               strerror(errno));
