@@ -1104,6 +1104,8 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
           if (raw->read_cache) {
             emit("ossfs2_cd_read_cache_bytes",
                  raw->read_cache->total_present_bytes());
+            emit("ossfs2_cd_read_cache_max_bytes",
+                 raw->read_cache->max_bytes());
             emit("ossfs2_cd_read_cache_entries",
                  raw->read_cache->entry_count());
             const uint64_t rc_h = raw->read_cache->hits();

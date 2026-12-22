@@ -1668,12 +1668,43 @@ TEST(CloudDriveStoreTest,
     ASSERT_TRUE(shared->id_cache->get("/sub/deep/leaf.txt", &leaf));
     EXPECT_EQ(leaf.id, "f-leaf");
 
-    // Prometheus /metrics exports CloudDrive runtime gauges!
+    // Prometheus /metrics exports CloudDrive runtime gauges & standard Linux
+    // process_* metrics!
     std::string prom = Metric::format_prometheus_metrics();
     EXPECT_NE(prom.find("ossfs2_cd_offline_mode 0"), std::string::npos);
     EXPECT_NE(prom.find("ossfs2_cd_id_cache_entries"), std::string::npos);
     EXPECT_NE(prom.find("ossfs2_cd_read_cache_bytes"), std::string::npos);
+    EXPECT_NE(prom.find("ossfs2_cd_read_cache_max_bytes"), std::string::npos);
     EXPECT_NE(prom.find("ossfs2_cd_socketio_connected"), std::string::npos);
+    EXPECT_NE(prom.find("# TYPE process_cpu_seconds_total counter"),
+              std::string::npos);
+    EXPECT_NE(prom.find("process_cpu_user_seconds_total "), std::string::npos);
+    EXPECT_NE(prom.find("process_cpu_system_seconds_total "),
+              std::string::npos);
+    EXPECT_NE(prom.find("process_resident_memory_bytes "), std::string::npos);
+    EXPECT_NE(prom.find("process_virtual_memory_bytes "), std::string::npos);
+    EXPECT_NE(prom.find("process_max_rss_bytes "), std::string::npos);
+    EXPECT_NE(prom.find("process_swap_bytes "), std::string::npos);
+    EXPECT_NE(prom.find("process_threads "), std::string::npos);
+    EXPECT_NE(prom.find("process_open_fds "), std::string::npos);
+    EXPECT_NE(prom.find("process_max_fds "), std::string::npos);
+    EXPECT_NE(prom.find("process_start_time_seconds "), std::string::npos);
+    auto extract_metric = [&](const std::string &name) -> double {
+      const std::string key = "\n" + name + " ";
+      const size_t pos = prom.find(key);
+      if (pos == std::string::npos) return -1.0;
+      return std::stod(prom.substr(pos + key.size()));
+    };
+    EXPECT_GT(extract_metric("process_resident_memory_bytes"), 0.0);
+    EXPECT_GE(extract_metric("process_max_rss_bytes"),
+              extract_metric("process_resident_memory_bytes"));
+    EXPECT_GT(extract_metric("process_virtual_memory_bytes"), 0.0);
+    EXPECT_GE(extract_metric("process_swap_bytes"), 0.0);
+    EXPECT_GE(extract_metric("process_threads"), 1.0);
+    EXPECT_GT(extract_metric("process_open_fds"), 0.0);
+    EXPECT_GT(extract_metric("process_max_fds"), 0.0);
+    EXPECT_GT(extract_metric("process_start_time_seconds"), 1700000000.0);
+    EXPECT_GE(extract_metric("process_cpu_seconds_total"), 0.0);
   }
 }
 
