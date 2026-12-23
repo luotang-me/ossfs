@@ -16,6 +16,8 @@
 
 #include "oss/clouddrive/cd_meta_writeback.h"
 
+#include <photon/thread/thread.h>
+
 #include <algorithm>
 #include <chrono>
 #include <vector>
@@ -29,8 +31,24 @@ DirectoryRenameScheduler::Result DirectoryRenameScheduler::execute(
     size_t total_workers, const MarkerFn &create_dst_marker,
     const MoveChildFn &move_child, const MarkerFn &delete_src_marker,
     const ParallelRunFn &parallel_run) {
+  return execute_with_nested_barriers(
+      src_marker, dst_marker, /*nested_dir_markers=*/{}, child_moves,
+      total_workers, /*has_live_open_descendants=*/false, create_dst_marker,
+      move_child, delete_src_marker, &DirectoryRenamePool::global(),
+      parallel_run);
+}
+
+DirectoryRenameScheduler::Result
+DirectoryRenameScheduler::execute_with_nested_barriers(
+    const std::string &src_marker, const std::string &dst_marker,
+    const std::vector<std::pair<std::string, std::string>> &nested_dir_markers,
+    const std::vector<std::pair<std::string, std::string>> &child_moves,
+    size_t total_workers, bool has_live_open_descendants,
+    const MarkerFn &create_dst_marker, const MoveChildFn &move_child,
+    const MarkerFn &delete_src_marker, DirectoryRenamePool *shared_pool,
+    const ParallelRunFn &parallel_run) {
   Result res;
-  // Barrier 1: create destination directory marker BEFORE any child moves.
+  // Barrier 1a: create destination root directory marker BEFORE children.
   if (create_dst_marker && !dst_marker.empty()) {
     int mr = create_dst_marker(dst_marker);
     if (mr < 0) {
@@ -40,10 +58,45 @@ DirectoryRenameScheduler::Result DirectoryRenameScheduler::execute(
     res.dst_marker_created = true;
   }
 
-  // Phase 2: bounded parallel child moves (K = max(1, W/4)).
-  const size_t k = std::min<size_t>(
-      std::max<size_t>(1, child_moves.size()),
-      compute_worker_bound(total_workers));
+  // Barrier 1b: create nested destination subdirectory markers shallow-to-deep
+  // so every child's destination parent prefix is visible before copy.
+  std::vector<std::pair<std::string, std::string>> sorted_nested =
+      nested_dir_markers;
+  auto path_depth = [](const std::string &p) -> size_t {
+    return static_cast<size_t>(std::count(p.begin(), p.end(), '/'));
+  };
+  std::sort(sorted_nested.begin(), sorted_nested.end(),
+            [&](const auto &a, const auto &b) {
+              size_t da = path_depth(a.second);
+              size_t db = path_depth(b.second);
+              if (da != db) return da < db;
+              return a.second < b.second;
+            });
+  if (create_dst_marker) {
+    for (const auto &nm : sorted_nested) {
+      if (nm.second.empty()) continue;
+      int mr = create_dst_marker(nm.second);
+      if (mr < 0) {
+        res.err = mr;
+        return res;
+      }
+      res.nested_dst_markers_created++;
+    }
+  }
+
+  // Phase 2: bounded parallel child moves via process-shared DirectoryRenamePool
+  // quota, or synchronous sequential fallback when live open descendants exist.
+  const size_t bound = compute_worker_bound(total_workers);
+  const size_t k =
+      has_live_open_descendants
+          ? 1u
+          : std::min<size_t>(std::max<size_t>(1, child_moves.size()), bound);
+  if (has_live_open_descendants) {
+    res.sync_fallback_used = true;
+  }
+  DirectoryRenamePool *pool =
+      shared_pool ? shared_pool : &DirectoryRenamePool::global();
+
   std::atomic<size_t> next_idx{0};
   std::atomic<int> first_err{0};
   std::atomic<size_t> moved{0};
@@ -54,6 +107,7 @@ DirectoryRenameScheduler::Result DirectoryRenameScheduler::execute(
     while (first_err.load(std::memory_order_acquire) == 0) {
       size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
       if (i >= child_moves.size()) break;
+      pool->acquire_slot();
       size_t cur = active.fetch_add(1, std::memory_order_acq_rel) + 1;
       size_t prev_peak = peak_active.load(std::memory_order_relaxed);
       while (cur > prev_peak &&
@@ -64,6 +118,7 @@ DirectoryRenameScheduler::Result DirectoryRenameScheduler::execute(
                                       child_moves[i].second)
                          : 0;
       active.fetch_sub(1, std::memory_order_acq_rel);
+      pool->release_slot();
       if (r < 0) {
         int exp = 0;
         first_err.compare_exchange_strong(exp, r, std::memory_order_acq_rel);
@@ -93,7 +148,21 @@ DirectoryRenameScheduler::Result DirectoryRenameScheduler::execute(
     return res;
   }
 
-  // Barrier 3: delete source directory marker ONLY AFTER all children moved.
+  // Barrier 3a: delete nested source subdirectory markers deep-to-shallow ONLY
+  // AFTER all leaf children have succeeded.
+  if (delete_src_marker) {
+    for (auto it = sorted_nested.rbegin(); it != sorted_nested.rend(); ++it) {
+      if (it->first.empty()) continue;
+      int dr = delete_src_marker(it->first);
+      if (dr < 0) {
+        res.err = dr;
+        return res;
+      }
+      res.nested_src_markers_deleted++;
+    }
+  }
+
+  // Barrier 3b: delete source root marker LAST.
   if (delete_src_marker && !src_marker.empty()) {
     int dr = delete_src_marker(src_marker);
     if (dr < 0) {
@@ -118,7 +187,9 @@ MetadataWritebackCache::MetadataWritebackCache(FlushFn flush_fn,
                                                ThreadWrapFn thread_wrap)
     : flush_fn_(std::move(flush_fn)),
       flush_delay_ms_(flush_delay_ms),
-      entry_budget_bytes_((max_memory_bytes * 80ULL) / 100ULL) {
+      entry_budget_bytes_((max_memory_bytes * 80ULL) / 100ULL),
+      inflight_budget_bytes_(std::max<uint64_t>(
+          4096ULL, (max_memory_bytes * 20ULL) / 100ULL)) {
   worker_ = std::thread([this, wrap = std::move(thread_wrap)]() {
     if (wrap) {
       wrap([this]() { worker_loop(); });
@@ -283,6 +354,34 @@ bool MetadataWritebackCache::peek_pending(const std::string &path,
   return true;
 }
 
+static void wait_done_cooperative(std::condition_variable &cv,
+                                  std::unique_lock<std::mutex> &lk,
+                                  const std::function<bool()> &pred) {
+  if (photon::CURRENT != nullptr) {
+    uint64_t sleep_us = 200;
+    while (!pred()) {
+      lk.unlock();
+      photon::thread_usleep(sleep_us);
+      if (sleep_us < 2000) sleep_us = std::min<uint64_t>(sleep_us * 2, 2000);
+      lk.lock();
+    }
+  } else {
+    cv.wait(lk, pred);
+  }
+}
+
+static uint64_t estimate_delta_bytes(const std::string &path,
+                                     const FullMetaDelta &m) {
+  uint64_t est = path.size() + sizeof(FullMetaDelta) + 64;
+  for (const auto &kv : m.xattr_sets) {
+    est += kv.first.size() + kv.second.size() + 32;
+  }
+  for (const auto &k : m.xattr_removes) {
+    est += k.size() + 16;
+  }
+  return est;
+}
+
 int MetadataWritebackCache::drain_path(const std::string &path) {
   std::unique_lock<std::mutex> lk(mu_);
   auto pit = pending_.find(path);
@@ -290,7 +389,7 @@ int MetadataWritebackCache::drain_path(const std::string &path) {
     pit->second.due_ms = 0;
     cv_.notify_all();
   }
-  done_cv_.wait(lk, [&]() {
+  wait_done_cooperative(done_cv_, lk, [&]() {
     return stopping_ ||
            (pending_.find(path) == pending_.end() &&
             inflight_gen_.find(path) == inflight_gen_.end());
@@ -315,9 +414,195 @@ void MetadataWritebackCache::retire_path(const std::string &path) {
     retired_.fetch_add(1, std::memory_order_relaxed);
   }
   last_error_.erase(path);
-  done_cv_.wait(lk, [&]() {
+  wait_done_cooperative(done_cv_, lk, [&]() {
     return stopping_ || inflight_gen_.find(path) == inflight_gen_.end();
   });
+}
+
+void MetadataWritebackCache::relocate_path(const std::string &old_path,
+                                           const std::string &new_path) {
+  if (old_path.empty() || new_path.empty() || old_path == new_path) return;
+  std::unique_lock<std::mutex> lk(mu_);
+  // Wait cooperatively for any in-flight flush on old_path before relocating.
+  wait_done_cooperative(done_cv_, lk, [&]() {
+    return stopping_ || inflight_gen_.find(old_path) == inflight_gen_.end();
+  });
+  auto pit = pending_.find(old_path);
+  if (pit == pending_.end()) return;
+  PendingDelta moved = std::move(pit->second);
+  pending_.erase(pit);
+  auto dst = pending_.find(new_path);
+  if (dst == pending_.end()) {
+    uint64_t new_est = estimate_delta_bytes(new_path, moved.meta);
+    entry_bytes_ = (entry_bytes_ >= moved.est_bytes)
+                       ? (entry_bytes_ - moved.est_bytes)
+                       : 0;
+    moved.est_bytes = new_est;
+    entry_bytes_ += new_est;
+    pending_.emplace(new_path, std::move(moved));
+  } else {
+    // Merge older fields without clobbering newer generations at new_path.
+    auto &dm = dst->second.meta;
+    if (moved.meta.has_times &&
+        (!dm.has_times || moved.meta.times_gen > dm.times_gen)) {
+      dm.has_times = true;
+      dm.mtime_ms = moved.meta.mtime_ms;
+      dm.atime_ms = moved.meta.atime_ms;
+      dm.times_gen = moved.meta.times_gen;
+    }
+    if (moved.meta.has_mode &&
+        (!dm.has_mode || moved.meta.mode_gen > dm.mode_gen)) {
+      dm.has_mode = true;
+      dm.mode = moved.meta.mode;
+      dm.mode_gen = moved.meta.mode_gen;
+    }
+    if (moved.meta.has_owner &&
+        (!dm.has_owner || moved.meta.owner_gen > dm.owner_gen)) {
+      dm.has_owner = true;
+      dm.uid = moved.meta.uid;
+      dm.gid = moved.meta.gid;
+      dm.owner_gen = moved.meta.owner_gen;
+    }
+    if (moved.meta.has_dir_marker) {
+      dm.has_dir_marker = true;
+    }
+    for (const auto &kv : moved.meta.xattr_sets) {
+      if (dm.xattr_sets.find(kv.first) == dm.xattr_sets.end() &&
+          dm.xattr_removes.find(kv.first) == dm.xattr_removes.end()) {
+        dm.xattr_sets[kv.first] = kv.second;
+      }
+    }
+    for (const auto &rk : moved.meta.xattr_removes) {
+      if (dm.xattr_sets.find(rk) == dm.xattr_sets.end()) {
+        dm.xattr_removes.insert(rk);
+      }
+    }
+    dst->second.due_ms = std::min(dst->second.due_ms, moved.due_ms);
+    const uint64_t old_sum = dst->second.est_bytes + moved.est_bytes;
+    const uint64_t new_est = estimate_delta_bytes(new_path, dm);
+    entry_bytes_ = (entry_bytes_ >= old_sum) ? (entry_bytes_ - old_sum) : 0;
+    dst->second.est_bytes = new_est;
+    entry_bytes_ += new_est;
+  }
+  cv_.notify_one();
+}
+
+void MetadataWritebackCache::relocate_prefix(const std::string &old_prefix,
+                                             const std::string &new_prefix) {
+  if (old_prefix.empty() || new_prefix.empty() || old_prefix == new_prefix) {
+    return;
+  }
+  std::string pfx = old_prefix;
+  if (pfx.back() != '/') pfx.push_back('/');
+  std::string dst_pfx = new_prefix;
+  if (dst_pfx.back() != '/') dst_pfx.push_back('/');
+
+  std::vector<std::string> targets;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto &kv : pending_) {
+      if (kv.first == old_prefix ||
+          (kv.first.size() > pfx.size() &&
+           kv.first.compare(0, pfx.size(), pfx) == 0)) {
+        targets.push_back(kv.first);
+      }
+    }
+    for (const auto &kv : inflight_gen_) {
+      if (kv.first == old_prefix ||
+          (kv.first.size() > pfx.size() &&
+           kv.first.compare(0, pfx.size(), pfx) == 0)) {
+        if (std::find(targets.begin(), targets.end(), kv.first) ==
+            targets.end()) {
+          targets.push_back(kv.first);
+        }
+      }
+    }
+  }
+  for (const auto &src_p : targets) {
+    std::string dst_p =
+        (src_p == old_prefix) ? new_prefix : (dst_pfx + src_p.substr(pfx.size()));
+    relocate_path(src_p, dst_p);
+  }
+}
+
+bool MetadataWritebackCache::is_transient_flush_error(int err) {
+  if (err >= 0) return false;
+  switch (err) {
+    case -ENOENT:
+    case -EROFS:
+    case -EACCES:
+    case -EPERM:
+    case -EINVAL:
+    case -ENOTSUP:
+    case -ENOSYS:
+      return false;
+    default:
+      return true;  // EAGAIN, ETIMEDOUT, EIO, ECONNRESET, 503/429, etc.
+  }
+}
+
+void MetadataWritebackCache::restore_after_failure_locked(
+    const std::string &path, const FullMetaDelta &failed_meta,
+    uint64_t failed_est_bytes, uint32_t failed_retries) {
+  uint32_t next_retries = failed_retries + 1;
+  uint64_t delay_ms = std::min<uint64_t>(5000ULL, 100ULL << next_retries);
+  uint64_t due = steady_now_ms() + delay_ms;
+  auto it = pending_.find(path);
+  if (it == pending_.end()) {
+    PendingDelta pd;
+    pd.meta = failed_meta;
+    pd.generation = next_gen_++;
+    pd.due_ms = due;
+    pd.est_bytes = failed_est_bytes;
+    pd.retries = next_retries;
+    entry_bytes_ += failed_est_bytes;
+    pending_.emplace(path, std::move(pd));
+  } else {
+    // Selective field restore: restore ONLY fields not superseded by newer
+    // pending mutations that arrived while the failed RPC was in flight.
+    auto &dst = it->second.meta;
+    if (failed_meta.has_times &&
+        (!dst.has_times || failed_meta.times_gen > dst.times_gen)) {
+      dst.has_times = true;
+      dst.mtime_ms = failed_meta.mtime_ms;
+      dst.atime_ms = failed_meta.atime_ms;
+      dst.times_gen = failed_meta.times_gen;
+    }
+    if (failed_meta.has_mode &&
+        (!dst.has_mode || failed_meta.mode_gen > dst.mode_gen)) {
+      dst.has_mode = true;
+      dst.mode = failed_meta.mode;
+      dst.mode_gen = failed_meta.mode_gen;
+    }
+    if (failed_meta.has_owner &&
+        (!dst.has_owner || failed_meta.owner_gen > dst.owner_gen)) {
+      dst.has_owner = true;
+      dst.uid = failed_meta.uid;
+      dst.gid = failed_meta.gid;
+      dst.owner_gen = failed_meta.owner_gen;
+    }
+    if (failed_meta.has_dir_marker &&
+        (!dst.has_dir_marker ||
+         failed_meta.dir_marker_gen > dst.dir_marker_gen)) {
+      dst.has_dir_marker = true;
+      dst.dir_marker_gen = failed_meta.dir_marker_gen;
+    }
+    for (const auto &kv : failed_meta.xattr_sets) {
+      if (dst.xattr_sets.find(kv.first) == dst.xattr_sets.end() &&
+          dst.xattr_removes.find(kv.first) == dst.xattr_removes.end()) {
+        dst.xattr_sets[kv.first] = kv.second;
+      }
+    }
+    for (const auto &rm : failed_meta.xattr_removes) {
+      if (dst.xattr_sets.find(rm) == dst.xattr_sets.end()) {
+        dst.xattr_removes.insert(rm);
+      }
+    }
+    it->second.retries = std::max(it->second.retries, next_retries);
+    it->second.due_ms = std::min(it->second.due_ms, due);
+  }
+  retried_.fetch_add(1, std::memory_order_relaxed);
+  cv_.notify_one();
 }
 
 bool MetadataWritebackCache::drain_all(uint64_t no_progress_escape_ms) {
@@ -364,6 +649,8 @@ MetadataWritebackCache::Stats MetadataWritebackCache::stats() const {
       drain_escapes_.load(std::memory_order_relaxed),
       pending_.size(),
       entry_bytes_,
+      retried_.load(std::memory_order_relaxed),
+      inflight_bytes_,
   };
 }
 
@@ -373,6 +660,8 @@ void MetadataWritebackCache::worker_loop() {
       std::string path;
       FullMetaDelta meta;
       uint64_t gen = 0;
+      uint64_t est_bytes = 0;
+      uint32_t retries = 0;
     };
     std::vector<FlushJob> batch;
     FullFlushFn full_cb;
@@ -388,12 +677,18 @@ void MetadataWritebackCache::worker_loop() {
             continue;
           }
           if (it->second.due_ms <= now || stopping_) {
+            if (!batch.empty() && !stopping_ &&
+                inflight_bytes_ + it->second.est_bytes >
+                    inflight_budget_bytes_) {
+              break;
+            }
+            const uint64_t eb = it->second.est_bytes;
             batch.push_back(FlushJob{it->first, std::move(it->second.meta),
-                                     it->second.generation});
+                                     it->second.generation, eb,
+                                     it->second.retries});
             inflight_gen_[it->first] = it->second.generation;
-            entry_bytes_ = (entry_bytes_ >= it->second.est_bytes)
-                               ? (entry_bytes_ - it->second.est_bytes)
-                               : 0;
+            entry_bytes_ = (entry_bytes_ >= eb) ? (entry_bytes_ - eb) : 0;
+            inflight_bytes_ += eb;
             it = pending_.erase(it);
             if (batch.size() >= 32) break;
           } else {
@@ -425,11 +720,22 @@ void MetadataWritebackCache::worker_loop() {
       }
       std::lock_guard<std::mutex> lk(mu_);
       inflight_gen_.erase(job.path);
+      inflight_bytes_ = (inflight_bytes_ >= job.est_bytes)
+                            ? (inflight_bytes_ - job.est_bytes)
+                            : 0;
       if (r == 0) {
+        last_error_.erase(job.path);
         flushed_.fetch_add(1, std::memory_order_relaxed);
       } else {
         flush_errors_.fetch_add(1, std::memory_order_relaxed);
         last_error_[job.path] = r;
+        // P23 (P0-5): Re-queue transient flush failures with exponential
+        // backoff instead of silently discarding user chmod/chown/xattr edits!
+        if (!stopping_ && is_transient_flush_error(r) &&
+            job.retries < kMaxTransientRetries) {
+          restore_after_failure_locked(job.path, job.meta, job.est_bytes,
+                                       job.retries);
+        }
       }
       done_cv_.notify_all();
     }

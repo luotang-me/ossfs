@@ -2496,7 +2496,7 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
       if (to_sink) {
         ssize_t w = req.sink->write(data, n);
         if (w != static_cast<ssize_t>(n)) {
-          return w < 0 ? static_cast<int>(w) : -EIO;
+          return w < 0 ? static_cast<int>(w) : -EMSGSIZE;
         }
         resp.sink_bytes += n;
       } else if (resp.body.size() < opts_.max_buffered_body) {
@@ -3048,14 +3048,15 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
           return -ECANCELED;
         }
         if (!req.sink->next_writable_span(&direct_buf, &direct_len)) {
-          // Verify stream is at EOF; extra trailing byte means overflow (-EIO).
+          // Verify stream is at EOF; extra trailing byte means deterministic
+          // sink overflow (-EMSGSIZE, non-retryable).
           char extra = 0;
           ssize_t probe = op->resp.read(&extra, 1);
           if (probe < 0) {
             int e = errno ? errno : EIO;
             return -e;
           }
-          if (probe > 0) return -EIO;
+          if (probe > 0) return -EMSGSIZE;
           break;
         }
         ssize_t n = op->resp.read(direct_buf, direct_len);
@@ -3097,7 +3098,7 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
         }
         if (to_sink) {
           ssize_t w = req.sink->write(buf.data(), static_cast<size_t>(n));
-          if (w != n) return w < 0 ? static_cast<int>(w) : -EIO;
+          if (w != n) return w < 0 ? static_cast<int>(w) : -EMSGSIZE;
           resp.sink_bytes += static_cast<uint64_t>(n);
         } else if (resp.body.size() < opts_.max_buffered_body) {
           size_t room = opts_.max_buffered_body - resp.body.size();

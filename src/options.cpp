@@ -408,6 +408,10 @@ DEFINE_OPTION(allow_other, bool, true,
               "Allow other users, including root, to access the filesystem",
               kFileSystemOptions, false, false, kModeAll);
 
+DEFINE_OPTION(allow_root, bool, false,
+              "Allow root user to access the filesystem when allow_other=false",
+              kFileSystemOptions, false, false, kModeAll);
+
 DEFINE_OPTION(default_permissions, bool, false,
               "Let kernel handle permission checks. In OSS mode this defaults "
               "to on when uid/gid/file_mode/dir_mode is set explicitly, and to "
@@ -465,6 +469,10 @@ DEFINE_OPTION(oss_bucket, string, "", "OSS bucket name", kOssBucketOptions,
               false, false, kModeAll);
 
 DEFINE_OPTION(oss_bucket_prefix, string, "", "OSS bucket prefix path",
+              kOssBucketOptions, false, false, kModeAll);
+DEFINE_OPTION(oss_bucket_prefix_url_encoded, bool, false,
+              "Decode single-pass %HH URL-encoded sequences in --oss_bucket_prefix "
+              "(rejecting malformed escapes and %00)",
               kOssBucketOptions, false, false, kModeAll);
 DEFINE_OPTION(oss_region, string, "",
               "OSS region ID. Used with the OSS signature v4",
@@ -1107,3 +1115,25 @@ DEFINE_OPTION(vhost_user_notify_queue, bool, false,
               "on --vhost_user_socket for active host-to-guest cache invalidation "
               "(requires VMM with VIRTIO_FS_F_NOTIFICATION support)",
               kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(vhost_user_mount_inflight_limit, uint64, 0,
+              "Per-mount in-flight request QoS limit for --vhost_user_socket "
+              "(0 = unlimited; backpressures avail ring without starving "
+              "control/flush opcodes)",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(vhost_user_global_inflight_limit, uint64, 0,
+              "Process-wide in-flight request QoS limit shared across all "
+              "vhost-user-fs mounts (0 = unlimited)",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(bandwidth_limit_mb, uint64, 0,
+              "Global virtual-timeline BandwidthGovernor limit in MiB/s "
+              "(throttles background prefetch only; foreground reads never "
+              "sleep; 0 = unlimited)",
+              kAdvancedOptions, false, true, kModeAll);
+
+DEFINE_OPTION(s3_fast_fail_sec, uint64, 0,
+              "RemoteFastFail circuit-breaker open window in seconds for S3 / "
+              "CloudDrive mounts (0 = inherit config or disabled; e.g. 60)",
+              kAdvancedOptions, false, true, kModeAll);

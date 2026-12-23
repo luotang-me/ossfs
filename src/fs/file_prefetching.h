@@ -133,6 +133,12 @@ class EnableFilePrefetching {
   static const uint32_t kOffsetDeviation = 2 * 1024 * 1024;
   off_t next_read_off_ = 0;
   int seq_read_cnt_ = 0;
+  // P27 (P1-3, TosFuse ba9165a46): Lock-free fast-skip state avoiding
+  // prefetch_mutex_ contention on repeated interior reads within the same
+  // already-scheduled refill block.
+  std::atomic<int64_t> last_prefetch_blk_idx_{-1};
+  std::atomic<bool> fast_skip_scheduled_{false};
+  std::atomic<off_t> fast_next_read_off_{0};
 
   // For prefetching tasks.
   bool is_prefetching_scheduled_ = false;

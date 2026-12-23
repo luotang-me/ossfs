@@ -63,6 +63,9 @@ class OssDirHandle {
   const clouddrive::ReadDirSessionCache *session_cache() const {
     return session_cache_.get();
   }
+  clouddrive::ReadDirSessionCache *session_cache_mutable() {
+    return session_cache_.get();
+  }
 
   DirInode *inode() const {
     return inode_;

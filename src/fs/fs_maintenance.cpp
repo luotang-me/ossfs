@@ -38,6 +38,10 @@
 #include "common/fuse.h"
 #include "common/macros.h"
 #include "common/mount_manager.h"
+#include "common/op_amplification.h"
+#include "common/ops_self_heal.h"
+#include "common/posix_lock_manager.h"
+#include "common/staging_fs_guard.h"
 #include "common/utils.h"
 #include "disk_cache.h"
 #include "error_codes.h"
@@ -60,6 +64,7 @@ bool OssFs::has_virtio_notify_transport() const {
 
 int OssFs::reverse_invalidate_kernel_entry(const DentryView &dentry,
                                            bool expire_only) {
+  RequestStageTraceGuard inval_st(RequestStage38::kKernelNotifyInval);
   if (fuse_se_ == nullptr) {
     std::shared_lock<std::shared_mutex> lk(fuse_transport_mu_);
     if (fuse_transport_ != nullptr &&
@@ -140,6 +145,24 @@ int OssFs::notify_kernel_increment_epoch() {
 #endif
 }
 
+int OssFs::notify_kernel_inval_inode(uint64_t nodeid, off_t off, off_t len) {
+  if (nodeid == 0) return -EINVAL;
+  if (fuse_se_ == nullptr) {
+    std::shared_lock<std::shared_mutex> lk(fuse_transport_mu_);
+    if (fuse_transport_ != nullptr &&
+        fuse_transport_->notification_queue_enabled()) {
+      return fuse_transport_->notify_inval_inode(nodeid, off, len) ? 0
+                                                                   : -EAGAIN;
+    }
+    return -ENOTCONN;
+  }
+  int r = fuse_lowlevel_notify_inval_inode(fuse_se_, nodeid, off, len);
+  if (r == 0) return 0;
+  int err = (r < 0) ? -r : errno;
+  if (err == ENOENT) return 0;
+  return -err;
+}
+
 int OssFs::notify_kernel_delete(uint64_t parent, uint64_t child,
                                 std::string_view name) {
   if (parent == 0 || name.empty()) return -EINVAL;
@@ -164,8 +187,57 @@ int OssFs::notify_kernel_delete(uint64_t parent, uint64_t child,
 }
 
 int OssFs::prune_kernel_inodes(size_t max_count) {
-  if (fuse_se_ == nullptr) return -ENOTCONN;
   if (max_count == 0) return 0;
+  // P24 (P1-4): Support both native FUSE (notify_prune) and VirtioFS/VDUSE
+  // notification queue fallback so MemoryPressureMonitor & NodeTableReclaimer
+  // actively reclaim idle inodes across all transports.
+  if (fuse_se_ == nullptr) {
+    if (!has_virtio_notify_transport()) return -ENOTCONN;
+    struct Candidate {
+      uint64_t nodeid = 0;
+      uint64_t parent_nodeid = 0;
+      std::string name;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(std::min<size_t>(max_count, 512));
+    {
+      std::lock_guard<std::mutex> lock(inodes_map_lck_);
+      for (const auto &kv : global_inodes_map_) {
+        Inode *inode = kv.second;
+        if (!inode || inode->nodeid == kMountPointNodeId) continue;
+        if (inode->is_file()) {
+          const auto *fi = static_cast<const FileInode *>(inode);
+          if (fi->is_dirty || fi->open_ref_cnt > 0) continue;
+        } else if (inode->is_dir()) {
+          const auto *di = static_cast<const DirInode *>(inode);
+          if (!di->children.empty() || !di->alias_children.empty()) continue;
+        }
+        Candidate c;
+        c.nodeid = inode->nodeid;
+        c.parent_nodeid = inode->parent_nodeid;
+        c.name = inode->name;
+        candidates.push_back(std::move(c));
+        if (candidates.size() >= max_count) break;
+      }
+    }
+    if (candidates.empty()) return 0;
+    int submitted = 0;
+    std::shared_lock<std::shared_mutex> lk(fuse_transport_mu_);
+    if (fuse_transport_ == nullptr ||
+        !fuse_transport_->notification_queue_enabled()) {
+      return -ENOTCONN;
+    }
+    for (const auto &c : candidates) {
+      bool ok = false;
+      if (c.parent_nodeid != 0 && !c.name.empty()) {
+        ok = fuse_transport_->notify_inval_entry(c.parent_nodeid, c.name);
+      } else {
+        ok = fuse_transport_->notify_inval_inode(c.nodeid, 0, 0);
+      }
+      if (ok) ++submitted;
+    }
+    return submitted;
+  }
 #if FUSE_VERSION >= FUSE_MAKE_VERSION(3, 19)
   std::vector<fuse_ino_t> candidates;
   candidates.reserve(std::min<size_t>(max_count, 512));
@@ -179,7 +251,7 @@ int OssFs::prune_kernel_inodes(size_t max_count) {
         if (fi->is_dirty || fi->open_ref_cnt > 0) continue;
       } else if (inode->is_dir()) {
         const auto *di = static_cast<const DirInode *>(inode);
-        if (!di->children.empty()) continue;
+        if (!di->children.empty() || !di->alias_children.empty()) continue;
       }
       candidates.push_back(inode->nodeid);
       if (candidates.size() >= max_count) break;
@@ -239,7 +311,44 @@ void OssFs::enqueue_notify_store_task(uint64_t nodeid, int cfd, off_t coff,
     notify_store_th_ = new std::thread(&OssFs::run_notify_store_worker, this);
   }
   notify_store_queue_.push_back(
-      NotifyStoreTask{nodeid, cfd, coff, len, expected_object_epoch});
+      NotifyStoreTask{nodeid, cfd, coff, len, expected_object_epoch, false});
+  notify_store_cv_.notify_one();
+}
+
+void OssFs::enqueue_async_notify_inval_inode(uint64_t nodeid, off_t off,
+                                             off_t len) {
+  if (nodeid == 0) return;
+  if (fuse_se_ == nullptr && !has_virtio_notify_transport()) return;
+  std::lock_guard<std::mutex> lk(notify_store_mu_);
+  if (notify_store_stop_ || is_stopping_.load(std::memory_order_acquire) ||
+      notify_store_queue_.size() >= kMaxNotifyStoreQueue * 4) {
+    return;
+  }
+  if (notify_store_th_ == nullptr) {
+    notify_store_th_ = new std::thread(&OssFs::run_notify_store_worker, this);
+  }
+  notify_store_queue_.push_back(NotifyStoreTask{
+      nodeid, -1, off, static_cast<size_t>(len > 0 ? len : 0), 0, true, false});
+  notify_store_cv_.notify_one();
+}
+
+void OssFs::enqueue_async_prune_kernel_inodes(size_t max_count) {
+  if (max_count == 0) return;
+  if (fuse_se_ == nullptr && !has_virtio_notify_transport()) return;
+  if (async_prune_pending_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(notify_store_mu_);
+  if (notify_store_stop_ || is_stopping_.load(std::memory_order_acquire) ||
+      notify_store_queue_.size() >= kMaxNotifyStoreQueue * 4) {
+    async_prune_pending_.store(false, std::memory_order_release);
+    return;
+  }
+  if (notify_store_th_ == nullptr) {
+    notify_store_th_ = new std::thread(&OssFs::run_notify_store_worker, this);
+  }
+  notify_store_queue_.push_back(
+      NotifyStoreTask{0, -1, 0, max_count, 0, false, true});
   notify_store_cv_.notify_one();
 }
 
@@ -263,6 +372,23 @@ void OssFs::run_notify_store_worker() {
       if (notify_store_stop_) break;
       task = notify_store_queue_.front();
       notify_store_queue_.pop_front();
+    }
+
+    if (task.is_prune) {
+      async_prune_pending_.store(false, std::memory_order_release);
+      if (!is_stopping_.load(std::memory_order_acquire)) {
+        (void)prune_kernel_inodes(task.len);
+        (void)node_admission_queue_.on_capacity_released();
+      }
+      continue;
+    }
+
+    if (task.is_inval) {
+      if (!is_stopping_.load(std::memory_order_acquire)) {
+        (void)notify_kernel_inval_inode(task.nodeid, task.coff,
+                                        static_cast<off_t>(task.len));
+      }
+      continue;
     }
 
     std::vector<char> buf(task.len);
@@ -451,6 +577,16 @@ void OssFs::invalidate_cloud_drive_paths(
   }
 
   {
+    // P24 (P1-6): On remote metadata change invalidation, preserve stashed
+    // readdir pagination cookies while clearing stale entry attributes.
+    std::lock_guard<std::mutex> dlk(stateless_dh_mu_);
+    for (auto &ent : stateless_dh_lru_) {
+      if (ent.dh && ent.dh->session_cache_mutable()) {
+        (void)ent.dh->session_cache_mutable()->invalidate_attributes_only();
+      }
+    }
+  }
+  {
     std::lock_guard<std::mutex> lock(inodes_map_lck_);
     if (full_reset) {
       if (mp_inode_ && seen_nodeids.insert(mp_inode_->nodeid).second) {
@@ -576,21 +712,16 @@ void OssFs::invalidate_cloud_drive_paths(
         (fuse_se_ == nullptr) && has_virtio_notify_transport();
     if (fuse_se_ != nullptr || use_virtio_notify) {
       if (inval_file_pages || is_dir) {
-        // Under FUSE_CAP_NO_OPENDIR_SUPPORT (or Virtio-FS Notification Queue),
-        // notifying the kernel on modified files / directories flushes cached
-        // page cache, directory entries, and attributes immediately.
-        if (fuse_se_ != nullptr) {
-          int ir = fuse_lowlevel_notify_inval_inode(fuse_se_, t.nodeid, 0, 0);
-          if (ir != 0 && ir != -ENOENT) {
-            LOG_DEBUG("fuse_lowlevel_notify_inval_inode(`) returned `",
-                      t.nodeid, ir);
-          }
+        if (use_virtio_notify) {
+          // Virtio-FS Notification Queue pushes non-blockingly into the guest
+          // notify virtqueue ring (no kernel folio self-deadlock).
+          (void)notify_kernel_inval_inode(t.nodeid, 0, 0);
         } else {
-          std::shared_lock<std::shared_mutex> lk(fuse_transport_mu_);
-          if (fuse_transport_ != nullptr &&
-              fuse_transport_->notification_queue_enabled()) {
-            (void)fuse_transport_->notify_inval_inode(t.nodeid, 0, 0);
-          }
+          // Under native /dev/fuse (including FUSE_CAP_NO_OPENDIR_SUPPORT),
+          // dispatch kernel page-cache/attr invalidation asynchronously on the
+          // dedicated non-FUSE notification worker to avoid kernel folio
+          // self-deadlock while concurrent FUSE_READ holds a folio lock.
+          enqueue_async_notify_inval_inode(t.nodeid, 0, 0);
         }
       }
       if (!epoch_bumped && t.nodeid != kMountPointNodeId &&
@@ -629,14 +760,63 @@ void OssFs::run_health_check() {
   if (periodic_sync_us > 0 && periodic_sync_us < interval) {
     interval = periodic_sync_us;
   }
+  // P25 (P2-3) + P28 (P2-5): Wire PeriodicTaskScheduler with deterministic
+  // FNV-1a phase offsets so periodic maintenance (log rotation, idle prefetch
+  // demotion, coalesced lock lease renewal) is centrally scheduled and
+  // staggered across co-located mounts.
+  const std::string phase_key =
+      std::to_string(static_cast<unsigned long long>(::getpid())) + ":" +
+      options_.temp_dir;
+  const uint64_t report_phase_us =
+      stable_report_phase_sec(phase_key, 30ULL) * 1000000ULL;
   uint64_t last_sysinfo_us = 0;
   uint64_t last_periodic_sync_us = 0;
+
+  PeriodicTaskScheduler maintenance_sched;
+  const uint64_t start_now_ms = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+  maintenance_sched.add_task(
+      "prefetch_idle_demote", 30000ULL,
+      []() { (void)SharedPrefetchPool::global().demote_idle_ram_blocks(); },
+      stable_report_phase_sec(phase_key + ":prefetch", 30ULL) * 1000ULL,
+      start_now_ms);
+  maintenance_sched.add_task(
+      "posix_lock_lease_renew", PosixLockManager::kDefaultLeaseMs / 2,
+      []() {
+        (void)PosixLockManager::global().renew_coalesced_leases(
+            PosixLockManager::kDefaultLeaseMs / 2,
+            [](const std::vector<uint64_t> &inodes) {
+              LOG_DEBUG(
+                  "Coalesced POSIX lock lease renewal for ` active inode(s)",
+                  inodes.size());
+              return true;
+            });
+      },
+      0ULL, start_now_ms);
+  if (!options_.log_dir.empty() && options_.log_dir != "/dev/stdout" &&
+      options_.log_dir != "syslog") {
+    maintenance_sched.add_task(
+        "log_cleaner", 600ULL * 1000ULL,
+        [log_dir = options_.log_dir]() {
+          LogCleaner::Policy pol;
+          (void)LogCleaner::clean_directory(log_dir, pol);
+        },
+        stable_report_phase_sec(phase_key + ":log", 600ULL) * 1000ULL,
+        start_now_ms);
+  }
 
   auto thread_func = [&]() {
     uint64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
                           std::chrono::steady_clock::now().time_since_epoch())
                           .count();
-    if (last_sysinfo_us == 0 || now_us - last_sysinfo_us >= 30000000ULL) {
+    if (last_sysinfo_us == 0) {
+      last_sysinfo_us =
+          (now_us > report_phase_us) ? (now_us - report_phase_us) : now_us;
+    }
+    if (now_us >= last_sysinfo_us &&
+        now_us - last_sysinfo_us >= 30000000ULL) {
       last_sysinfo_us = now_us;
       uint64_t inode_count = 0;
       {
@@ -659,10 +839,37 @@ void OssFs::run_health_check() {
       if (enable_staged_cache()) {
         staged_inodes_cache_->print_staged_cache_status();
       }
-      if (fuse_se_ != nullptr &&
+      const bool can_prune =
+          (fuse_se_ != nullptr) || has_virtio_notify_transport();
+      if (can_prune &&
           MemoryPressureMonitor::instance().level() ==
               MemoryPressureMonitor::Level::kHigh) {
         (void)prune_kernel_inodes(256);
+      }
+      // P21 (P1-3) + P24 (P1-4): Wire NodeTableReclaimer hysteresis sweep
+      // across both native FUSE and VirtioFS/VDUSE notification transports.
+      (void)node_reclaimer_.maybe_sweep(
+          [this, can_prune](uint64_t target_nodes,
+                            uint64_t /*target_bytes*/)
+              -> std::pair<uint64_t, uint64_t> {
+            size_t cap = static_cast<size_t>(
+                std::min<uint64_t>(std::max<uint64_t>(target_nodes, 64), 512));
+            int pruned = can_prune ? prune_kernel_inodes(cap) : 0;
+            uint64_t n = pruned > 0 ? static_cast<uint64_t>(pruned) : 0;
+            return {n, n * sizeof(FileInode)};
+          });
+      if (!options_.temp_dir.empty()) {
+        DiskMonitor::Snapshot dm;
+        if (DiskMonitor::global().sample_path(options_.temp_dir, &dm) &&
+            (dm.space_low || dm.inodes_low)) {
+          LOG_WARN(
+              "[DiskMonitor] staging dir ` resource low: free_bytes_pct=`% "
+              "free_inodes_pct=`% (avail_inodes=`/`)",
+              options_.temp_dir,
+              static_cast<int>(dm.free_bytes_ratio * 100.0),
+              static_cast<int>(dm.free_inodes_ratio * 100.0),
+              dm.avail_inodes, dm.total_inodes);
+        }
       }
     }
     if (periodic_sync_us > 0 && !options_.readonly &&
@@ -685,7 +892,9 @@ void OssFs::run_health_check() {
       }
       (void)drain_hidden_deletes_once();
     }
-    (void)SharedPrefetchPool::global().demote_idle_ram_blocks();
+    // P28 (P2-5): Drive PeriodicTaskScheduler (idle prefetch demotion,
+    // coalesced POSIX lock lease renewal, and staggered LogCleaner).
+    (void)maintenance_sched.tick(now_us / 1000ULL);
     if (is_cloud_drive_mode()) {
       std::vector<std::string> pending_inval;
       if (PERFORM_BACKGROUND_OBJ_REQUEST(this, drain_pending_invalidations,
@@ -844,6 +1053,37 @@ void OssFs::export_upgrade_inodes(
   }
   if (!out_inodes || !mp_inode_) return;
 
+  auto fill_snapshot = [](Inode *child, UpgradeInodeSnapshot *snap) {
+    snap->nodeid = child->nodeid;
+    snap->parent_nodeid = child->parent_nodeid;
+    snap->name = child->name;
+    snap->type = static_cast<uint8_t>(child->type);
+    snap->size = child->attr.size;
+    snap->mtime_sec = static_cast<int64_t>(child->attr.mtime.tv_sec);
+    snap->mtime_nsec = static_cast<int64_t>(child->attr.mtime.tv_nsec);
+    snap->mode = static_cast<uint32_t>(child->get_mode());
+    snap->uid = static_cast<uint32_t>(child->get_uid());
+    snap->gid = static_cast<uint32_t>(child->get_gid());
+    snap->lookup_cnt = child->lookup_cnt;
+    snap->is_hidden = child->is_hidden.load(std::memory_order_acquire);
+    snap->object_epoch = child->current_object_epoch();
+    snap->binding_epoch = child->current_binding_epoch();
+    if (child->is_file()) {
+      auto *fi = static_cast<FileInode *>(child);
+      snap->etag = fi->etag.to_string();
+      snap->is_unlinked_tmpfile = fi->is_unlinked_tmpfile;
+    }
+    if (child->has_retained_detached_meta()) {
+      snap->has_retained_meta = true;
+      snap->retained_symlink_target = child->retained_meta->symlink_target;
+      snap->retained_xattrs.reserve(child->retained_meta->xattrs.size());
+      for (const auto &kv : child->retained_meta->xattrs) {
+        snap->retained_xattrs.emplace_back(kv.first, kv.second);
+      }
+    }
+  };
+
+  std::unordered_set<uint64_t> exported_ids;
   std::vector<DirInode *> queue;
   if (mp_inode_->is_dir()) {
     queue.push_back(static_cast<DirInode *>(mp_inode_));
@@ -853,25 +1093,35 @@ void OssFs::export_upgrade_inodes(
     dir->children.for_each([&](Inode *child) {
       if (!child || child->is_stale || child->is_hidden) return;
       UpgradeInodeSnapshot snap;
-      snap.nodeid = child->nodeid;
-      snap.parent_nodeid = child->parent_nodeid;
-      snap.name = child->name;
-      snap.type = static_cast<uint8_t>(child->type);
-      snap.size = child->attr.size;
-      snap.mtime_sec = static_cast<int64_t>(child->attr.mtime.tv_sec);
-      snap.mtime_nsec = static_cast<int64_t>(child->attr.mtime.tv_nsec);
-      snap.mode = static_cast<uint32_t>(child->get_mode());
-      snap.uid = static_cast<uint32_t>(child->get_uid());
-      snap.gid = static_cast<uint32_t>(child->get_gid());
-      snap.lookup_cnt = child->lookup_cnt;
-      if (child->is_file()) {
-        snap.etag = static_cast<FileInode *>(child)->etag.to_string();
-      }
+      fill_snapshot(child, &snap);
+      exported_ids.insert(child->nodeid);
       out_inodes->push_back(std::move(snap));
       if (child->is_dir()) {
         queue.push_back(static_cast<DirInode *>(child));
       }
     });
+  }
+  // P24 (P1-6): Also export live open hidden/unlinked/retained-meta inodes
+  // (e.g. open-unlinked files or O_TMPFILE handles) so live migration preserves
+  // fstat/fgetxattr/read without tombstoning them.
+  for (const auto &kv : global_inodes_map_) {
+    Inode *child = kv.second;
+    if (!child || child->nodeid == kMountPointNodeId) continue;
+    if (exported_ids.count(child->nodeid) != 0) continue;
+    bool keep = false;
+    if (child->is_file()) {
+      const auto *fi = static_cast<const FileInode *>(child);
+      keep = (fi->open_ref_cnt > 0) &&
+             (fi->is_hidden.load(std::memory_order_acquire) ||
+              fi->is_unlinked_tmpfile || fi->has_retained_detached_meta());
+    } else if (child->has_retained_detached_meta()) {
+      keep = true;
+    }
+    if (!keep) continue;
+    UpgradeInodeSnapshot snap;
+    fill_snapshot(child, &snap);
+    exported_ids.insert(child->nodeid);
+    out_inodes->push_back(std::move(snap));
   }
 }
 
@@ -887,13 +1137,17 @@ size_t OssFs::import_upgrade_inodes(
       continue;
     }
     auto pit = global_inodes_map_.find(s.parent_nodeid);
-    if (pit == global_inodes_map_.end() || !pit->second ||
-        !pit->second->is_dir()) {
+    DirInode *parent_dir = nullptr;
+    if (pit != global_inodes_map_.end() && pit->second && pit->second->is_dir()) {
+      parent_dir = static_cast<DirInode *>(pit->second);
+    } else if ((s.is_hidden || s.is_unlinked_tmpfile || s.has_retained_meta) &&
+               mp_inode_ && mp_inode_->is_dir()) {
+      parent_dir = static_cast<DirInode *>(mp_inode_);
+    } else {
       LOG_WARN("upgrade restore skipped nodeid ` (missing parent `)", s.nodeid,
                s.parent_nodeid);
       continue;
     }
-    DirInode *parent_dir = static_cast<DirInode *>(pit->second);
     struct timespec mt {
       static_cast<time_t>(s.mtime_sec), static_cast<long>(s.mtime_nsec)
     };
@@ -901,13 +1155,38 @@ size_t OssFs::import_upgrade_inodes(
     if (!s.etag.empty()) ce.assign(s.etag);
     Inode *inode = create_new_inode(
         s.nodeid, s.name, s.size, mt, mt, static_cast<InodeType>(s.type),
-        /*is_dirty=*/false, s.parent_nodeid, parent_dir, ce,
+        /*is_dirty=*/false, parent_dir->nodeid, parent_dir, ce,
         static_cast<mode_t>(s.mode), static_cast<uid_t>(s.uid),
         static_cast<gid_t>(s.gid));
     if (!inode) continue;
     inode->lookup_cnt = std::max<uint64_t>(1, s.lookup_cnt);
     inode->attr_time = time(nullptr);
-    parent_dir->add_child_node(inode);
+    inode->is_hidden.store(s.is_hidden, std::memory_order_release);
+    if (s.object_epoch > 0) {
+      inode->object_epoch.store(s.object_epoch, std::memory_order_release);
+    }
+    if (s.binding_epoch > 0) {
+      inode->binding_epoch.store(s.binding_epoch, std::memory_order_release);
+    }
+    if (inode->is_file()) {
+      static_cast<FileInode *>(inode)->is_unlinked_tmpfile =
+          s.is_unlinked_tmpfile;
+    }
+    if (s.has_retained_meta) {
+      auto rm = std::make_unique<RetainedDetachedMeta>();
+      rm->active = true;
+      inode->fill_statbuf(&rm->st);
+      rm->st.st_nlink = 0;
+      rm->symlink_target = s.retained_symlink_target;
+      for (const auto &kv : s.retained_xattrs) {
+        rm->xattrs[kv.first] = kv.second;
+      }
+      inode->retained_meta = std::move(rm);
+      inode->is_stale = true;
+    }
+    if (!s.is_hidden && !s.is_unlinked_tmpfile && !s.has_retained_meta) {
+      parent_dir->add_child_node(inode);
+    }
     global_inodes_map_[s.nodeid] = inode;
     max_next = std::max(max_next, s.nodeid + 1);
     restored++;
@@ -1015,18 +1294,40 @@ int OssFs::refresh_clean_inode_from_remote(FileInode *inode,
     if (inode->is_stale) return -ESTALE;
     if (inode->is_dirty) return -EIO;
   }
+  if (auto *store = get_obj_store_direct()) {
+    store->invalidate_cached_meta(full_path);
+  }
   struct stat stbuf {};
   CompactEtag remote_etag;
   int r = stat_remote(full_path, &stbuf, &remote_etag);
   if (r < 0) return r;
+  uint64_t nodeid = 0;
   {
     std::unique_lock<std::shared_mutex> wl(inode->inode_lock);
     if (inode->is_stale) return -ESTALE;
     if (inode->is_dirty) return -EIO;
+    // P20 (P0-7): Detect remote file -> dir / symlink type change and mark
+    // stale instead of corrupting a FileInode in place.
+    InodeType new_type = Inode::mode_to_inode_type(stbuf.st_mode);
+    if (new_type != inode->type) {
+      LOG_WARN("refresh_clean_inode_from_remote: type changed for ` (` -> `)",
+               full_path, Inode::inode_type_to_string(inode->type),
+               Inode::inode_type_to_string(new_type));
+      std::lock_guard<std::mutex> ml(inodes_map_lck_);
+      inode->is_stale = true;
+      return -ESTALE;
+    }
     apply_remote_stat(inode, &stbuf, remote_etag);
     inode->renew_object_epoch();
     inode->invalidate_data_cache = true;
     evict_inode_cache(inode, full_path);
+    nodeid = inode->nodeid;
+  }
+  // P20 (P0-7): Actively purge kernel page cache asynchronously off the FUSE
+  // worker thread so readers never splice old cached pages after remote
+  // overwrite AND never self-deadlock on the kernel's locked FUSE_READ folio.
+  if (nodeid > kMountPointNodeId) {
+    enqueue_async_notify_inval_inode(nodeid, 0, 0);
   }
   return 0;
 }

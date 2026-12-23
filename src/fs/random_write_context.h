@@ -114,18 +114,30 @@ class ChunkMap {
 struct PreuploadSession {
   std::mutex mu;
   void *mpu_ctx = nullptr;
+  // P26 (P0-11): Single shared dup'd staging FD per session (eliminates
+  // per-task F_DUPFD_CLOEXEC EMFILE exhaustion) and lazy off-inode-lock MPU
+  // initializer executed by the idle pre-upload worker.
+  int shared_dup_fd = -1;
+  bool init_attempted = false;
   uint64_t part_size = 0;
   std::string upload_path;
   std::atomic<bool> cancelled{false};
   std::atomic<uint32_t> inflight{0};
+  std::function<int(void **)> init_fn;
   std::function<void(void *)> abort_fn;
 
   ~PreuploadSession() {
     void *ctx = nullptr;
+    int fd_to_close = -1;
     {
       std::lock_guard<std::mutex> lk(mu);
       ctx = mpu_ctx;
       mpu_ctx = nullptr;
+      fd_to_close = shared_dup_fd;
+      shared_dup_fd = -1;
+    }
+    if (fd_to_close >= 0) {
+      ::close(fd_to_close);
     }
     if (ctx && abort_fn) {
       abort_fn(ctx);

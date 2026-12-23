@@ -19,8 +19,10 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -236,6 +238,68 @@ class FdSink : public ResponseSink {
   uint64_t written_ = 0;
 };
 
+// P21 (P1-2, TosFuse 2c2a3ba0f): OOM-safe char buffer allocation and direct
+// zero-intermediate-buffer sink (256 KiB streaming chunk transfer unit).
+inline constexpr size_t kDirectTransferChunkBytes = 256ULL * 1024;
+
+inline bool try_allocate_char_buffer(size_t n, std::string *out) noexcept {
+  if (!out) return false;
+  try {
+    out->clear();
+    out->resize(n);
+    return true;
+  } catch (const std::bad_alloc &) {
+    out->clear();
+    out->shrink_to_fit();
+    return false;
+  } catch (...) {
+    out->clear();
+    return false;
+  }
+}
+
+class DirectBufferSink : public ResponseSink {
+ public:
+  DirectBufferSink(char *buf, size_t capacity)
+      : buf_(buf), capacity_(capacity) {}
+  void reset() override { written_ = 0; }
+  ssize_t write(const void *src, size_t n) override {
+    if (!buf_ && n > 0) return -EINVAL;
+    size_t avail = (written_ < capacity_) ? (capacity_ - written_) : 0;
+    if (n > avail) {
+      if (avail > 0) {
+        std::memcpy(buf_ + written_, src, avail);
+        written_ += avail;
+      }
+      // P26 (P0-13): Return non-retryable -EMSGSIZE on buffer overflow so HTTP
+      // layers never waste retry attempts & backoff on deterministic overflow.
+      return -EMSGSIZE;
+    }
+    if (n > 0) {
+      std::memcpy(buf_ + written_, src, n);
+      written_ += n;
+    }
+    return static_cast<ssize_t>(n);
+  }
+  bool next_writable_span(void **buf, size_t *len) override {
+    if (!buf_ || written_ >= capacity_) return false;
+    *buf = buf_ + written_;
+    *len = capacity_ - written_;
+    return true;
+  }
+  void advance_written(size_t n) override {
+    written_ = std::min(capacity_, written_ + n);
+  }
+  bool supports_direct_buffer() const { return buf_ != nullptr; }
+  size_t written() const { return written_; }
+  size_t capacity() const { return capacity_; }
+
+ private:
+  char *buf_ = nullptr;
+  size_t capacity_ = 0;
+  size_t written_ = 0;
+};
+
 struct HttpHeader {
   std::string name;
   std::string value;
@@ -274,6 +338,9 @@ struct HttpRequest {
   // Optional per-request timeout override in microseconds (0 inherits the
   // transport default timeout).
   uint64_t timeout_us = 0;
+  // Optional per-request connect timeout override in microseconds (0 uses
+  // min(timeout_ms, 30000)).
+  uint64_t connect_timeout_us = 0;
   // Optional low-speed stall abort thresholds (bytes/sec and seconds).
   // When 0, large/streaming transfers inherit PhotonTransportOptions defaults.
   uint64_t low_speed_limit_bps = 0;
@@ -597,6 +664,11 @@ bool curl_http_transport_supported();
 // P6-3: Returns true when libcurl was compiled with async DNS (CURL_VERSION_ASYNCHDNS,
 // e.g. c-ares or threaded resolver) and optionally fills *ares_version_out.
 bool curl_async_dns_supported(std::string *ares_version_out = nullptr);
+
+// P21 (P1-5): Strict runtime c-ares check (returns true ONLY when libcurl was
+// built with genuine c-ares, rejecting the threaded libc resolver vulnerable
+// to curl#4852).
+bool curl_cares_dns_supported(std::string *ares_version_out = nullptr);
 
 // Creates a libcurl multi-handle IHttpTransport bridged non-blockingly onto
 // Photon's CascadingEventEngine (with HTTP/2 ALPN multiplexing when enabled).

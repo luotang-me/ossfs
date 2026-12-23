@@ -219,17 +219,29 @@ int MmapPersistSlotTable::open_or_create(const std::string &file_path,
   }
 
   bool existing_valid = false;
+  bool needs_layout_upgrade = false;
+  uint32_t prior_version = 0;
   size_t eff_slots = slot_count;
   if (static_cast<size_t>(st.st_size) >= kHeaderBytes + kSlotPairBytes) {
     Header tmp{};
     if (::pread(fd, &tmp, sizeof(tmp), 0) == static_cast<ssize_t>(sizeof(tmp)) &&
         std::memcmp(tmp.magic, kMagic, 8) == 0 &&
-        tmp.format_version == kFormatVersion &&
         tmp.slot_stride == kSlotPairBytes && tmp.slot_count > 0 &&
         static_cast<size_t>(st.st_size) >=
             kHeaderBytes + tmp.slot_count * kSlotPairBytes) {
-      existing_valid = true;
-      eff_slots = static_cast<size_t>(tmp.slot_count);
+      if (tmp.format_version == kFormatVersion) {
+        existing_valid = true;
+        eff_slots = static_cast<size_t>(tmp.slot_count);
+      } else if (tmp.format_version == 0 ||
+                 tmp.format_version < kFormatVersion) {
+        // P24 (P1-5): Compatible prior layout or crash-interrupted in-place
+        // rewrite (format_version == 0). Preserve valid CRC32 A/B slots and
+        // complete crash-safe 4-phase migration instead of wiping with memset(0).
+        existing_valid = true;
+        needs_layout_upgrade = true;
+        prior_version = tmp.format_version;
+        eff_slots = static_cast<size_t>(tmp.slot_count);
+      }
     }
   }
 
@@ -247,7 +259,11 @@ int MmapPersistSlotTable::open_or_create(const std::string &file_path,
     }
   } else {
     // Ensure no sparse holes exist on an already-initialized backing file.
-    (void)preallocate_file_blocks(fd, total_bytes, /*keep_size=*/true);
+    int pa = preallocate_file_blocks(fd, total_bytes, /*keep_size=*/true);
+    if (pa < 0 && needs_layout_upgrade) {
+      ::close(fd);
+      return pa;
+    }
   }
 
   void *mem = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
@@ -289,6 +305,43 @@ int MmapPersistSlotTable::open_or_create(const std::string &file_path,
     LOG_INFO("persist_slot_table initialized fresh at ` (slots=`)", file_path_,
              eff_slots);
     return 0;
+  }
+
+  if (needs_layout_upgrade) {
+    // 4-phase crash-safe in-place upgrade:
+    //   1) preallocate already done above
+    //   2) publish version=0 + fdatasync
+    //   3) mirror winning CRC32-valid A/B copy per slot + fdatasync
+    //   4) publish target kFormatVersion + generation++ + fsync
+    __atomic_store_n(&hdr->format_version, 0u, __ATOMIC_RELEASE);
+    (void)::msync(base_, kHeaderBytes, MS_SYNC);
+    (void)::fdatasync(fd_);
+    for (size_t i = 0; i < eff_slots; ++i) {
+      SlotPair *sp = slot_at(i);
+      bool v0 = validate_copy(sp->copies[0]);
+      bool v1 = validate_copy(sp->copies[1]);
+      if (v0 && !v1) {
+        sp->copies[1] = sp->copies[0];
+      } else if (v1 && !v0) {
+        sp->copies[0] = sp->copies[1];
+      } else if (v0 && v1) {
+        int winner = (__atomic_load_n(&sp->copies[0].seq, __ATOMIC_ACQUIRE) >=
+                      __atomic_load_n(&sp->copies[1].seq, __ATOMIC_ACQUIRE))
+                         ? 0
+                         : 1;
+        sp->copies[winner ^ 1] = sp->copies[winner];
+      }
+    }
+    (void)::msync(base_, mapped_bytes_, MS_SYNC);
+    (void)::fdatasync(fd_);
+    __atomic_fetch_add(&hdr->generation, 1ULL, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&hdr->format_version, kFormatVersion, __ATOMIC_RELEASE);
+    (void)::msync(base_, kHeaderBytes, MS_SYNC);
+    (void)::fsync(fd_);
+    LOG_INFO(
+        "persist_slot_table completed crash-safe in-place upgrade at ` "
+        "(prior_ver=` -> cur_ver=`, slots=`)",
+        file_path_, prior_version, kFormatVersion, eff_slots);
   }
 
   // Recover all valid A/B dual-copy slots.

@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <photon/thread/thread.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -343,6 +345,7 @@ class SharedStagingQuota {
 
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout_ms);
+    uint64_t photon_backoff_us = 250;
     std::unique_lock<std::mutex> lk(mu_);
     waiting_callers_++;
     bool acquired = false;
@@ -357,7 +360,21 @@ class SharedStagingQuota {
         acquired = true;
         break;
       }
-      if (wait_cv_.wait_until(lk, deadline) == std::cv_status::timeout) {
+      if (photon::CURRENT != nullptr) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        uint64_t rem_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(deadline -
+                                                                  now)
+                .count());
+        uint64_t sleep_us = std::min(photon_backoff_us,
+                                     std::max<uint64_t>(1, rem_us));
+        photon_backoff_us =
+            std::min<uint64_t>(photon_backoff_us * 2ULL, 4000ULL);
+        lk.unlock();
+        photon::thread_usleep(sleep_us);
+        lk.lock();
+      } else if (wait_cv_.wait_until(lk, deadline) == std::cv_status::timeout) {
         // One final check at deadline.
         auto it2 = mounts_.find(mount_id);
         if (it2 != mounts_.end() &&
@@ -443,7 +460,14 @@ class SharedStagingQuota {
 
   uint32_t compute_tier_locked(uint64_t used) const {
     if (mounts_.empty() || total_limit_bytes_ == 0) return 0;
-    uint64_t fair = total_limit_bytes_ / mounts_.size();
+    // P27 (P1-5): Divide Q/M by active competing mounts (used_bytes > 0 or
+    // waiting) rather than counting idle zero-usage mounts.
+    size_t active_m = 0;
+    for (const auto &kv : mounts_) {
+      if (kv.second.used_bytes > 0) ++active_m;
+    }
+    if (active_m == 0) active_m = 1;
+    uint64_t fair = total_limit_bytes_ / active_m;
     if (fair == 0) return 0;
     if (used <= fair) return 0;
     if (used * 2 <= fair * 3) return 1;
@@ -457,23 +481,38 @@ class SharedStagingQuota {
   };
 
   void satisfy_async_waiters_locked(NotificationScope *notif) {
+    // P23/P24 (Mode-2 fair async waiter selection): purge removed mounts, then
+    // select the eligible waiter belonging to the mount with the lowest current
+    // `used_bytes` (tie-breaking by arrival order) so a heavy mount cannot
+    // starve lighter co-located mounts in the async queue.
+    for (auto it = async_waiters_.begin(); it != async_waiters_.end();) {
+      if (mounts_.find(it->mount_id) == mounts_.end()) {
+        notif->add(std::move(it->cb), false);
+        it = async_waiters_.erase(it);
+      } else {
+        ++it;
+      }
+    }
     while (!async_waiters_.empty()) {
-      auto &front = async_waiters_.front();
-      auto it = mounts_.find(front.mount_id);
-      if (it == mounts_.end()) {
-        notif->add(std::move(front.cb), false);
-        async_waiters_.pop_front();
-        continue;
+      auto best_it = async_waiters_.end();
+      uint64_t best_used = UINT64_MAX;
+      for (auto it = async_waiters_.begin(); it != async_waiters_.end(); ++it) {
+        auto mit = mounts_.find(it->mount_id);
+        if (mit == mounts_.end()) continue;
+        if (total_used_bytes_ + it->bytes > total_limit_bytes_) continue;
+        if (mit->second.used_bytes < best_used) {
+          best_used = mit->second.used_bytes;
+          best_it = it;
+        }
       }
-      if (total_used_bytes_ + front.bytes > total_limit_bytes_) {
-        break;
-      }
-      it->second.used_bytes += front.bytes;
-      total_used_bytes_ += front.bytes;
+      if (best_it == async_waiters_.end()) break;
+      auto mit = mounts_.find(best_it->mount_id);
+      mit->second.used_bytes += best_it->bytes;
+      total_used_bytes_ += best_it->bytes;
       update_hysteresis_locked();
       waiter_wakeups_++;
-      notif->add(std::move(front.cb), true);
-      async_waiters_.pop_front();
+      notif->add(std::move(best_it->cb), true);
+      async_waiters_.erase(best_it);
     }
   }
 

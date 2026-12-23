@@ -46,9 +46,15 @@ struct AutoResourceBudget {
                                                 bool managed_pool = false);
 };
 
-// Probes the current process's effective CPU count (respecting cpuset affinity
-// and cgroup v1/v2 CPU quotas).
-EffectiveCpuInfo probe_effective_cpus();
+// Probes the current process's effective CPU count (respecting >1024-CPU
+// dynamic CPU_ALLOC affinity, /proc/self/mountinfo-resolved cgroup v1/v2
+// mounts, and an optional probe deadline timeout in milliseconds).
+EffectiveCpuInfo probe_effective_cpus(uint64_t timeout_ms = 500);
+
+// Testable helper parsing /proc/self/mountinfo to resolve the cgroup v2
+// unified mountpoint or cgroup v1 cpu controller mountpoint.
+std::string find_cgroup_mount_from_mountinfo(const std::string &mountinfo,
+                                             bool cgroup_v2);
 
 // Testable helper parsing a cgroup v2 cpu.max line (e.g. "400000 100000" or
 // "max 100000"). Returns 0.0 when unlimited or unparseable.
@@ -56,5 +62,9 @@ double parse_cgroup_v2_cpu_max(const std::string &content);
 
 // Testable helper computing quota CPUs from cgroup v1 quota/period values.
 double compute_cgroup_v1_quota_cpus(int64_t quota_us, int64_t period_us);
+
+// Testable helper querying sched_getaffinity with dynamically allocated
+// CPU_ALLOC sets supporting >1024-CPU hosts without EINVAL.
+uint32_t probe_affinity_cpu_count();
 
 }  // namespace OssFileSystem

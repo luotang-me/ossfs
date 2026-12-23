@@ -258,6 +258,10 @@ void enable_fuse_ll_xattr_and_lock();
 // server-side copy_file_range for the cloud drive backend.
 void enable_fuse_ll_cloud_drive_ops();
 
+// Enables POSIX fcntl(2) byte-range locks and BSD flock(2) for standard OSS
+// mounts (independent from xattr hooks).
+void enable_fuse_ll_locks_only();
+
 // Disables open/flush/release hooks for stateless read-only FUSE_NO_OPEN_SUPPORT.
 void enable_fuse_ll_no_open();
 

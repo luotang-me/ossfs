@@ -17,7 +17,10 @@
 #pragma once
 
 #include <errno.h>
+#include <photon/thread/thread.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -96,6 +99,68 @@ class FuseInterruptRegistry {
     return interrupts_received_.load(std::memory_order_relaxed);
   }
 
+  // P26 (P0-4): Fiber-isolated current interrupt token so multiplexed Photon
+  // coroutines on the same VirtioFS worker thread never clobber each other's
+  // FUSE_INTERRUPT cancel tokens.
+  static FuseInterruptTokenPtr &tls_current_token() {
+    thread_local FuseInterruptTokenPtr tok;
+    return tok;
+  }
+
+  struct FiberTokenShard {
+    std::mutex mu;
+    std::unordered_map<void *, FuseInterruptTokenPtr> map;
+  };
+
+  static FiberTokenShard &fiber_token_shard(void *fiber) {
+    static std::array<FiberTokenShard, 16> shards;
+    const uintptr_t h = reinterpret_cast<uintptr_t>(fiber);
+    return shards[(h >> 6) & 15];
+  }
+
+  static FuseInterruptTokenPtr swap_current_token(void *fiber,
+                                                  FuseInterruptTokenPtr next) {
+    if (fiber == nullptr) {
+      FuseInterruptTokenPtr old = std::move(tls_current_token());
+      tls_current_token() = std::move(next);
+      return old;
+    }
+    auto &sh = fiber_token_shard(fiber);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto it = sh.map.find(fiber);
+    FuseInterruptTokenPtr old =
+        (it != sh.map.end()) ? std::move(it->second) : FuseInterruptTokenPtr{};
+    if (next) {
+      sh.map[fiber] = std::move(next);
+    } else if (it != sh.map.end()) {
+      sh.map.erase(it);
+    }
+    return old;
+  }
+
+  static FuseInterruptTokenPtr current_token() {
+    void *fiber = static_cast<void *>(photon::CURRENT);
+    if (fiber == nullptr) return tls_current_token();
+    auto &sh = fiber_token_shard(fiber);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto it = sh.map.find(fiber);
+    return (it != sh.map.end()) ? it->second : FuseInterruptTokenPtr{};
+  }
+
+  class ScopedCurrentToken {
+   public:
+    explicit ScopedCurrentToken(FuseInterruptTokenPtr tok)
+        : fiber_(static_cast<void *>(photon::CURRENT)),
+          prev_(swap_current_token(fiber_, std::move(tok))) {}
+    ~ScopedCurrentToken() { (void)swap_current_token(fiber_, std::move(prev_)); }
+    ScopedCurrentToken(const ScopedCurrentToken &) = delete;
+    ScopedCurrentToken &operator=(const ScopedCurrentToken &) = delete;
+
+   private:
+    void *fiber_ = nullptr;
+    FuseInterruptTokenPtr prev_;
+  };
+
  private:
   std::mutex mu_;
   std::unordered_map<uint64_t, FuseInterruptTokenPtr> active_;
@@ -131,6 +196,7 @@ class CancellableAsyncLock {
                         std::chrono::milliseconds(timeout_ms))
                      : std::chrono::steady_clock::time_point{};
 
+    uint64_t photon_backoff_us = 250;
     std::unique_lock<std::mutex> wlk(waiter->mu);
     while (true) {
       uint8_t st = waiter->state.load(std::memory_order_acquire);
@@ -163,10 +229,29 @@ class CancellableAsyncLock {
         unlock(mode);
         return -ETIMEDOUT;
       }
-      auto poll_until = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(5);
-      if (has_deadline && deadline < poll_until) poll_until = deadline;
-      waiter->cv.wait_until(wlk, poll_until);
+      if (photon::CURRENT != nullptr) {
+        uint64_t sleep_us = photon_backoff_us;
+        if (has_deadline) {
+          auto now = std::chrono::steady_clock::now();
+          if (now < deadline) {
+            uint64_t rem_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(deadline -
+                                                                      now)
+                    .count());
+            if (rem_us < sleep_us) sleep_us = std::max<uint64_t>(1, rem_us);
+          }
+        }
+        photon_backoff_us =
+            std::min<uint64_t>(photon_backoff_us * 2ULL, 4000ULL);
+        wlk.unlock();
+        photon::thread_usleep(sleep_us);
+        wlk.lock();
+      } else {
+        auto poll_until = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(5);
+        if (has_deadline && deadline < poll_until) poll_until = deadline;
+        waiter->cv.wait_until(wlk, poll_until);
+      }
     }
   }
 
@@ -372,9 +457,35 @@ class AsyncPathLockTable {
     return FuseInterruptRegistry::global();
   }
 
+  size_t prune_expired() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return prune_expired_locked();
+  }
+
+  size_t tracked_entries() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return locks_.size();
+  }
+
  private:
+  size_t prune_expired_locked() {
+    size_t removed = 0;
+    for (auto it = locks_.begin(); it != locks_.end();) {
+      if (it->second.expired()) {
+        it = locks_.erase(it);
+        ++removed;
+      } else {
+        ++it;
+      }
+    }
+    return removed;
+  }
+
   std::shared_ptr<CancellableAsyncLock> get_or_create(const std::string &path) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (locks_.size() > 256 && ((++prune_tick_) & 63u) == 0) {
+      (void)prune_expired_locked();
+    }
     auto &wp = locks_[path];
     auto sp = wp.lock();
     if (!sp) {
@@ -384,7 +495,8 @@ class AsyncPathLockTable {
     return sp;
   }
 
-  std::mutex mu_;
+  mutable std::mutex mu_;
+  uint64_t prune_tick_ = 0;
   std::unordered_map<std::string, std::weak_ptr<CancellableAsyncLock>> locks_;
 };
 

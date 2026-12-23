@@ -775,7 +775,7 @@ static void set_header(HttpRequest &req, std::string_view name,
 
 static bool is_retryable_errno(int r) {
   return r != -ENOMEM && r != -ENOBUFS && r != -EINVAL && r != -ECANCELED &&
-         r != -EFBIG;
+         r != -EFBIG && r != -EMSGSIZE;
 }
 
 // +/-20% jitter so that per-vCPU stores retrying after the same throttling

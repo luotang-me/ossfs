@@ -34,6 +34,12 @@ void unregister_extra_metrics_provider(uint64_t id);
 // Renders the Prometheus exposition text served at /metrics.
 std::string format_prometheus_metrics();
 
+// P25 (P2-1): Records real FUSE/VirtioFS/S3 op latency into the lock-free
+// TlsSampleRing32 -> ShardedLatencyHistogram and MetricSeriesTtlRegistry
+// (using compile-time MetricTagSchemaFor sanitization).
+void record_fuse_op_latency_us(const char *op, const char *transport,
+                               uint64_t latency_us, int err = 0);
+
 class MetricHandler : public photon::net::http::HTTPHandler {
  public:
   void failed_resp(photon::net::http::Response &resp, int result = 404);

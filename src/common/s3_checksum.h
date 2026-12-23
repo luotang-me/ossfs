@@ -170,6 +170,34 @@ inline std::string base64_encode_bytes(const uint8_t *in, size_t len) {
   return out;
 }
 
+inline bool base64_decode_bytes(std::string_view in, std::vector<uint8_t> *out) {
+  if (!out) return false;
+  out->clear();
+  auto val = [](unsigned char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+  };
+  uint32_t acc = 0;
+  int bits = 0;
+  for (unsigned char c : in) {
+    if (c == '=') break;
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+    int v = val(c);
+    if (v < 0) return false;
+    acc = (acc << 6) | static_cast<uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out->push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+    }
+  }
+  return true;
+}
+
 }  // namespace s3_crc_detail
 
 inline uint32_t crc32c_update(uint32_t prev_crc, const void *data, size_t len) {
@@ -264,6 +292,34 @@ inline std::string crc64nvme_to_base64(uint64_t crc) {
       static_cast<uint8_t>(crc & 0xFFu),
   };
   return s3_crc_detail::base64_encode_bytes(be, sizeof(be));
+}
+
+inline bool crc32c_from_base64(std::string_view b64, uint32_t *out) {
+  std::vector<uint8_t> raw;
+  if (!out || !s3_crc_detail::base64_decode_bytes(b64, &raw) ||
+      raw.size() != 4) {
+    return false;
+  }
+  *out = (static_cast<uint32_t>(raw[0]) << 24) |
+         (static_cast<uint32_t>(raw[1]) << 16) |
+         (static_cast<uint32_t>(raw[2]) << 8) | static_cast<uint32_t>(raw[3]);
+  return true;
+}
+
+inline bool crc64nvme_from_base64(std::string_view b64, uint64_t *out) {
+  std::vector<uint8_t> raw;
+  if (!out || !s3_crc_detail::base64_decode_bytes(b64, &raw) ||
+      raw.size() != 8) {
+    return false;
+  }
+  *out = (static_cast<uint64_t>(raw[0]) << 56) |
+         (static_cast<uint64_t>(raw[1]) << 48) |
+         (static_cast<uint64_t>(raw[2]) << 40) |
+         (static_cast<uint64_t>(raw[3]) << 32) |
+         (static_cast<uint64_t>(raw[4]) << 24) |
+         (static_cast<uint64_t>(raw[5]) << 16) |
+         (static_cast<uint64_t>(raw[6]) << 8) | static_cast<uint64_t>(raw[7]);
+  return true;
 }
 
 // AWS S3 COMPOSITE multipart CRC32C: Base64(BE32(CRC32C(concat(BE32(part_i))))) + "-N"

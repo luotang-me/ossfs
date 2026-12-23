@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <photon/thread/thread.h>
 #include <sys/file.h>
 #include <unistd.h>
 
@@ -31,6 +32,8 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+
+#include "common/async_path_lock.h"
 
 namespace OssFileSystem {
 
@@ -68,6 +71,8 @@ class PosixLockManager {
     uint64_t flock_ops = 0;
     uint64_t conflicts = 0;
     uint64_t blocking_waits = 0;
+    uint64_t interrupted_waits = 0;
+    uint64_t cooperative_yields = 0;
     uint64_t coalesced_renew_batches = 0;
     uint64_t leases_renewed = 0;
   };
@@ -130,10 +135,14 @@ class PosixLockManager {
   }
 
   // Implements F_SETLK (`sleep == false`) and F_SETLKW (`sleep == true`).
-  // `wait_timeout_ms == 0` waits until conflict clears or shutdown; non-zero
-  // returns -EAGAIN if the timeout expires.
+  // `wait_timeout_ms == 0` waits until conflict clears or `cancel` fires
+  // (-EINTR); non-zero returns -EAGAIN if the timeout expires.
+  // P20 (P0-3): Uses cooperative Photon yields when running on a Photon vCPU
+  // so conflicting blocking locks NEVER freeze an OS worker thread, and checks
+  // `cancel` (FUSE_INTERRUPT) on every wake slice.
   int setlk(uint64_t ino, uint64_t owner, const struct flock &fl, bool sleep,
-            uint64_t wait_timeout_ms = 0) {
+            uint64_t wait_timeout_ms = 0,
+            const FuseInterruptTokenPtr &cancel = nullptr) {
     setlk_ops_.fetch_add(1, std::memory_order_relaxed);
     if (fl.l_type != F_RDLCK && fl.l_type != F_WRLCK && fl.l_type != F_UNLCK) {
       return -EINVAL;
@@ -148,26 +157,26 @@ class PosixLockManager {
       return 0;
     }
 
-    auto deadline =
-        (sleep && wait_timeout_ms > 0)
-            ? (std::chrono::steady_clock::now() +
-               std::chrono::milliseconds(wait_timeout_ms))
-            : std::chrono::steady_clock::time_point::max();
+    const bool has_deadline = (sleep && wait_timeout_ms > 0);
+    const auto deadline =
+        has_deadline ? (std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(wait_timeout_ms))
+                     : std::chrono::steady_clock::time_point::max();
+    uint64_t backoff_us = 500;
 
     while (find_conflict_locked(ino, owner, fl.l_type, s, e) != nullptr) {
       conflicts_.fetch_add(1, std::memory_order_relaxed);
       if (!sleep) return -EAGAIN;
-      blocking_waits_.fetch_add(1, std::memory_order_relaxed);
-      if (wait_timeout_ms > 0) {
-        if (cv_.wait_until(lk, deadline) == std::cv_status::timeout) {
-          if (find_conflict_locked(ino, owner, fl.l_type, s, e) != nullptr) {
-            return -EAGAIN;
-          }
-          break;
-        }
-      } else {
-        cv_.wait(lk);
+      if (cancel && cancel->is_cancelled()) {
+        interrupted_waits_.fetch_add(1, std::memory_order_relaxed);
+        return -EINTR;
       }
+      if (has_deadline && std::chrono::steady_clock::now() >= deadline) {
+        return -EAGAIN;
+      }
+      blocking_waits_.fetch_add(1, std::memory_order_relaxed);
+      int wr = wait_slice_locked(lk, has_deadline, deadline, &backoff_us, cancel);
+      if (wr < 0) return wr;
     }
 
     apply_lock_locked(ino, owner, fl.l_pid, fl.l_type, s, e);
@@ -175,6 +184,8 @@ class PosixLockManager {
     cv_.notify_all();
     return 0;
   }
+
+  void notify_interrupt() { cv_.notify_all(); }
 
   // Releases all locks held by `owner` on `ino` (POSIX close/flush semantics).
   size_t release_owner(uint64_t ino, uint64_t owner) {
@@ -233,10 +244,11 @@ class PosixLockManager {
     return due.size();
   }
 
-  // P18 (P1-2): Separate BSD flock(2) domain (FUSE_LK_FLOCK) independent from
-  // POSIX fcntl(2) byte-range locks (matches Linux kernel FL_FLOCK semantics).
+  // P18 (P1-2) / P20 (P0-3): Separate BSD flock(2) domain (FUSE_LK_FLOCK)
+  // with cooperative Photon yielding and FUSE_INTERRUPT (-EINTR) cancellation.
   int flock_op(uint64_t ino, uint64_t owner, pid_t pid, int16_t type,
-               bool sleep, uint64_t wait_timeout_ms = 0) {
+               bool sleep, uint64_t wait_timeout_ms = 0,
+               const FuseInterruptTokenPtr &cancel = nullptr) {
     flock_ops_.fetch_add(1, std::memory_order_relaxed);
     if (type != F_RDLCK && type != F_WRLCK && type != F_UNLCK) {
       return -EINVAL;
@@ -247,23 +259,25 @@ class PosixLockManager {
       cv_.notify_all();
       return 0;
     }
-    auto deadline =
-        (sleep && wait_timeout_ms > 0)
-            ? (std::chrono::steady_clock::now() +
-               std::chrono::milliseconds(wait_timeout_ms))
-            : std::chrono::steady_clock::time_point::max();
+    const bool has_deadline = (sleep && wait_timeout_ms > 0);
+    const auto deadline =
+        has_deadline ? (std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(wait_timeout_ms))
+                     : std::chrono::steady_clock::time_point::max();
+    uint64_t backoff_us = 500;
     while (has_flock_conflict_locked(ino, owner, type)) {
       conflicts_.fetch_add(1, std::memory_order_relaxed);
       if (!sleep) return -EAGAIN;
-      blocking_waits_.fetch_add(1, std::memory_order_relaxed);
-      if (wait_timeout_ms > 0) {
-        if (cv_.wait_until(lk, deadline) == std::cv_status::timeout) {
-          if (has_flock_conflict_locked(ino, owner, type)) return -EAGAIN;
-          break;
-        }
-      } else {
-        cv_.wait(lk);
+      if (cancel && cancel->is_cancelled()) {
+        interrupted_waits_.fetch_add(1, std::memory_order_relaxed);
+        return -EINTR;
       }
+      if (has_deadline && std::chrono::steady_clock::now() >= deadline) {
+        return -EAGAIN;
+      }
+      blocking_waits_.fetch_add(1, std::memory_order_relaxed);
+      int wr = wait_slice_locked(lk, has_deadline, deadline, &backoff_us, cancel);
+      if (wr < 0) return wr;
     }
     remove_flock_owner_locked(ino, owner);
     flocks_[ino].push_back(LockRange{owner, pid, type, 0, kEndOfFile});
@@ -273,7 +287,9 @@ class PosixLockManager {
   }
 
   // Convenience overload accepting BSD flock(2) bitmask (`LOCK_SH|LOCK_EX|LOCK_UN|LOCK_NB`).
-  int flock_op(uint64_t ino, uint64_t owner, int flock_flags) {
+  int flock_op(uint64_t ino, uint64_t owner, int flock_flags,
+               const FuseInterruptTokenPtr &cancel = nullptr,
+               uint64_t wait_timeout_ms = 0) {
     const int real_op = flock_flags & ~LOCK_NB;
     const bool sleep = ((flock_flags & LOCK_NB) == 0) && (real_op != LOCK_UN);
     int16_t type = F_UNLCK;
@@ -286,8 +302,13 @@ class PosixLockManager {
     } else {
       return -EINVAL;
     }
-    return flock_op(ino, owner, ::getpid(), type, sleep,
-                    sleep ? 30000ULL : 0ULL);
+    // When a cancellation token is supplied, allow unbounded POSIX blocking
+    // wait terminated cleanly by unlock or FUSE_INTERRUPT (-EINTR).
+    const uint64_t eff_timeout =
+        !sleep ? 0ULL
+               : (wait_timeout_ms > 0 ? wait_timeout_ms
+                                      : (cancel ? 0ULL : 30000ULL));
+    return flock_op(ino, owner, ::getpid(), type, sleep, eff_timeout, cancel);
   }
 
   size_t release_flock_owner(uint64_t ino, uint64_t owner) {
@@ -361,6 +382,8 @@ class PosixLockManager {
     s.flock_ops = flock_ops_.load(std::memory_order_relaxed);
     s.conflicts = conflicts_.load(std::memory_order_relaxed);
     s.blocking_waits = blocking_waits_.load(std::memory_order_relaxed);
+    s.interrupted_waits = interrupted_waits_.load(std::memory_order_relaxed);
+    s.cooperative_yields = cooperative_yields_.load(std::memory_order_relaxed);
     s.coalesced_renew_batches =
         coalesced_renew_batches_.load(std::memory_order_relaxed);
     s.leases_renewed = leases_renewed_.load(std::memory_order_relaxed);
@@ -368,6 +391,38 @@ class PosixLockManager {
   }
 
  private:
+  int wait_slice_locked(std::unique_lock<std::mutex> &lk, bool has_deadline,
+                        std::chrono::steady_clock::time_point deadline,
+                        uint64_t *backoff_us,
+                        const FuseInterruptTokenPtr &cancel) {
+    if (photon::CURRENT != nullptr) {
+      uint64_t sleep_us = *backoff_us;
+      if (has_deadline) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return -EAGAIN;
+        uint64_t rem_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(deadline - now)
+                .count());
+        if (rem_us == 0) return -EAGAIN;
+        if (sleep_us > rem_us) sleep_us = rem_us;
+      }
+      *backoff_us = std::min<uint64_t>(*backoff_us * 2ULL, 5000ULL);
+      cooperative_yields_.fetch_add(1, std::memory_order_relaxed);
+      lk.unlock();
+      photon::thread_usleep(sleep_us);
+      lk.lock();
+    } else {
+      auto slice_until =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+      if (has_deadline && deadline < slice_until) slice_until = deadline;
+      cv_.wait_until(lk, slice_until);
+    }
+    if (cancel && cancel->is_cancelled()) {
+      interrupted_waits_.fetch_add(1, std::memory_order_relaxed);
+      return -EINTR;
+    }
+    return 0;
+  }
   static uint64_t now_ms() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -499,6 +554,8 @@ class PosixLockManager {
   std::atomic<uint64_t> flock_ops_{0};
   std::atomic<uint64_t> conflicts_{0};
   std::atomic<uint64_t> blocking_waits_{0};
+  std::atomic<uint64_t> interrupted_waits_{0};
+  std::atomic<uint64_t> cooperative_yields_{0};
   std::atomic<uint64_t> coalesced_renew_batches_{0};
   std::atomic<uint64_t> leases_renewed_{0};
 };

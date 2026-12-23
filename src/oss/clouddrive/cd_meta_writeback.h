@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <photon/thread/thread.h>
 #include <sys/types.h>
 
 #include <atomic>
@@ -63,29 +64,66 @@ struct FullMetaDelta {
 // cleanly against authoritative remote directory listings.
 class DirectoryNlinkTracker {
  public:
+  static constexpr size_t kMaxTrackedDirs = 65536;
+
   void set_baseline(const std::string &dir_path, uint64_t subdirs) {
     std::lock_guard<std::mutex> lk(mu_);
+    evict_if_over_cap_locked();
     auto &e = entries_[dir_path];
     e.remote_subdirs = subdirs;
     e.local_delta = 0;
     e.reconciled = true;
+    e.mutation_epoch++;
+    e.touch_seq = ++touch_seq_;
   }
 
   void adjust_subdir_delta(const std::string &dir_path, int64_t delta) {
     std::lock_guard<std::mutex> lk(mu_);
-    entries_[dir_path].local_delta += delta;
+    evict_if_over_cap_locked();
+    auto &e = entries_[dir_path];
+    e.local_delta += delta;
+    e.mutation_epoch++;
+    e.touch_seq = ++touch_seq_;
+  }
+
+  // P23 (P0-12): Snapshot per-directory mutation_epoch before paginated
+  // readdir starts so concurrent mkdir/rmdir deltas are never clobbered by a
+  // stale listing snapshot.
+  uint64_t snapshot_mutation_epoch(const std::string &dir_path) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(dir_path);
+    return (it == entries_.end()) ? 0 : it->second.mutation_epoch;
+  }
+
+  // Reconciles against a fresh remote listing count ONLY if `mutation_epoch`
+  // has not advanced since `start_epoch` (pass UINT64_MAX to force).
+  uint64_t reconcile_from_listing_if_epoch(const std::string &dir_path,
+                                           uint64_t remote_subdirs,
+                                           uint64_t start_epoch) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(dir_path);
+    if (start_epoch != UINT64_MAX && it != entries_.end() &&
+        it->second.mutation_epoch != start_epoch) {
+      stale_skips_.fetch_add(1, std::memory_order_relaxed);
+      int64_t total = static_cast<int64_t>(it->second.remote_subdirs) +
+                      it->second.local_delta;
+      return 2ULL + static_cast<uint64_t>(total > 0 ? total : 0);
+    }
+    evict_if_over_cap_locked();
+    auto &e = entries_[dir_path];
+    e.remote_subdirs = remote_subdirs;
+    e.local_delta = 0;
+    e.reconciled = true;
+    e.touch_seq = ++touch_seq_;
+    reconciliations_.fetch_add(1, std::memory_order_relaxed);
+    return 2 + remote_subdirs;
   }
 
   // Reconciles against a fresh remote listing count and clears pending deltas.
   uint64_t reconcile_from_listing(const std::string &dir_path,
                                   uint64_t remote_subdirs) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto &e = entries_[dir_path];
-    e.remote_subdirs = remote_subdirs;
-    e.local_delta = 0;
-    e.reconciled = true;
-    reconciliations_.fetch_add(1, std::memory_order_relaxed);
-    return 2 + remote_subdirs;
+    return reconcile_from_listing_if_epoch(dir_path, remote_subdirs,
+                                           UINT64_MAX);
   }
 
   // Migrates tracked nlink counters across directory renames (including nested
@@ -101,14 +139,20 @@ class DirectoryNlinkTracker {
         (old_prefix.back() == '/') ? old_prefix : (old_prefix + "/");
     for (auto it = entries_.begin(); it != entries_.end();) {
       if (it->first == old_prefix) {
-        moved.emplace_back(new_prefix, it->second);
+        Entry e = it->second;
+        e.mutation_epoch++;
+        e.touch_seq = ++touch_seq_;
+        moved.emplace_back(new_prefix, e);
         it = entries_.erase(it);
       } else if (it->first.size() > old_slash.size() &&
                  it->first.compare(0, old_slash.size(), old_slash) == 0) {
         std::string suffix = it->first.substr(old_slash.size());
         std::string dst = (new_prefix.back() == '/') ? (new_prefix + suffix)
                                                      : (new_prefix + "/" + suffix);
-        moved.emplace_back(std::move(dst), it->second);
+        Entry e = it->second;
+        e.mutation_epoch++;
+        e.touch_seq = ++touch_seq_;
+        moved.emplace_back(std::move(dst), e);
         it = entries_.erase(it);
       } else {
         ++it;
@@ -132,23 +176,176 @@ class DirectoryNlinkTracker {
   uint64_t reconciliations() const {
     return reconciliations_.load(std::memory_order_relaxed);
   }
+  uint64_t stale_skips() const {
+    return stale_skips_.load(std::memory_order_relaxed);
+  }
+  size_t tracked_dirs() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return entries_.size();
+  }
 
  private:
   struct Entry {
     uint64_t remote_subdirs = 0;
     int64_t local_delta = 0;
+    uint64_t mutation_epoch = 0;
+    uint64_t touch_seq = 0;
     bool reconciled = false;
   };
+  void evict_if_over_cap_locked() {
+    if (entries_.size() < kMaxTrackedDirs) return;
+    // Evict oldest ~10% by touch_seq to keep memory strictly bounded.
+    std::vector<std::pair<uint64_t, std::string>> ages;
+    ages.reserve(entries_.size());
+    for (const auto &kv : entries_) {
+      ages.emplace_back(kv.second.touch_seq, kv.first);
+    }
+    size_t drop = std::max<size_t>(1, entries_.size() / 10);
+    std::nth_element(ages.begin(), ages.begin() + drop, ages.end());
+    for (size_t i = 0; i < drop; ++i) {
+      entries_.erase(ages[i].second);
+    }
+  }
+
   mutable std::mutex mu_;
   std::unordered_map<std::string, Entry> entries_;
+  uint64_t touch_seq_ = 0;
   std::atomic<uint64_t> reconciliations_{0};
+  std::atomic<uint64_t> stale_skips_{0};
+};
+
+// P21 (P1-13, TosFuse DirectoryScheduler):
+// Process-shared directory rename concurrency quota so concurrent directory
+// renames share a single bounded worker pool instead of multiplying threads
+// per rename, plus nested subdirectory marker barriers and live-open fallback.
+class DirectoryRenamePool {
+ public:
+  explicit DirectoryRenamePool(size_t max_workers = 16)
+      : max_workers_(std::max<size_t>(1, max_workers)) {}
+
+  static DirectoryRenamePool &global() {
+    static DirectoryRenamePool inst(16);
+    return inst;
+  }
+
+  void set_max_workers(size_t n) {
+    std::lock_guard<std::mutex> lk(mu_);
+    max_workers_ = std::max<size_t>(1, n);
+    cv_.notify_all();
+  }
+
+  size_t max_workers() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return max_workers_;
+  }
+
+  size_t acquire_slot() {
+    std::unique_lock<std::mutex> lk(mu_);
+    uint64_t backoff_us = 250;
+    while (active_ >= max_workers_) {
+      if (photon::CURRENT != nullptr) {
+        lk.unlock();
+        photon::thread_usleep(backoff_us);
+        backoff_us = std::min<uint64_t>(backoff_us * 2ULL, 4000ULL);
+        lk.lock();
+      } else {
+        cv_.wait(lk, [&]() { return active_ < max_workers_; });
+      }
+    }
+    active_++;
+    if (active_ > peak_active_) peak_active_ = active_;
+    total_acquired_.fetch_add(1, std::memory_order_relaxed);
+    return active_;
+  }
+
+  void release_slot() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (active_ > 0) active_--;
+    }
+    cv_.notify_one();
+  }
+
+  size_t peak_active() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return peak_active_;
+  }
+  uint64_t total_acquired() const {
+    return total_acquired_.load(std::memory_order_relaxed);
+  }
+  void reset_stats_for_test() {
+    std::lock_guard<std::mutex> lk(mu_);
+    peak_active_ = 0;
+    total_acquired_.store(0, std::memory_order_relaxed);
+  }
+
+  // Tracks directory paths currently undergoing rename while having live open
+  // descendant FDs so S3Api::move() on a background Photon vCPU can engage
+  // DirectoryRenameScheduler's synchronous sequential fallback cleanly.
+  class ScopedLiveOpenPrefix {
+   public:
+    ScopedLiveOpenPrefix(DirectoryRenamePool *pool, std::string path)
+        : pool_(pool), path_(std::move(path)) {
+      if (pool_ && !path_.empty()) pool_->add_live_open_prefix(path_);
+    }
+    ~ScopedLiveOpenPrefix() {
+      if (pool_ && !path_.empty()) pool_->remove_live_open_prefix(path_);
+    }
+    ScopedLiveOpenPrefix(const ScopedLiveOpenPrefix &) = delete;
+    ScopedLiveOpenPrefix &operator=(const ScopedLiveOpenPrefix &) = delete;
+
+   private:
+    DirectoryRenamePool *pool_ = nullptr;
+    std::string path_;
+  };
+
+  void add_live_open_prefix(const std::string &path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    live_open_prefixes_[path]++;
+  }
+  void remove_live_open_prefix(const std::string &path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = live_open_prefixes_.find(path);
+    if (it != live_open_prefixes_.end()) {
+      if (it->second <= 1) {
+        live_open_prefixes_.erase(it);
+      } else {
+        it->second--;
+      }
+    }
+  }
+  bool has_live_open_prefix(const std::string &path) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = live_open_prefixes_.find(path);
+    if (it != live_open_prefixes_.end() && it->second > 0) return true;
+    // Also match normalized without/with trailing slash.
+    if (!path.empty() && path.back() == '/') {
+      std::string trimmed = path.substr(0, path.size() - 1);
+      auto it2 = live_open_prefixes_.find(trimmed);
+      if (it2 != live_open_prefixes_.end() && it2->second > 0) return true;
+    }
+    return false;
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  size_t max_workers_;
+  size_t active_ = 0;
+  size_t peak_active_ = 0;
+  std::atomic<uint64_t> total_acquired_{0};
+  std::unordered_map<std::string, uint32_t> live_open_prefixes_;
 };
 
 // Bounded directory rename scheduler (K = max(1, W/4) concurrent workers with
-// strict marker barriers):
-//   Barrier 1: Ensure destination directory marker exists BEFORE moving children.
-//   Phase 2:   Move children concurrently using at most K = max(1, W/4) workers.
-//   Barrier 3: Delete source directory marker ONLY AFTER all children succeed.
+// strict marker barriers, nested subdirectory marker ordering, and live-open
+// descendant synchronous fallback):
+//   Barrier 1: Ensure destination root & nested subdirectory markers exist
+//              (shallow-to-deep) BEFORE moving children.
+//   Phase 2:   Move children concurrently using process-shared worker quota
+//              (or synchronously if live open descendants exist).
+//   Barrier 3: Delete nested source subdirectory markers (deep-to-shallow)
+//              and source root marker ONLY AFTER all children succeed.
 class DirectoryRenameScheduler {
  public:
   static size_t compute_worker_bound(size_t total_workers) {
@@ -161,13 +358,14 @@ class DirectoryRenameScheduler {
     size_t max_concurrency_used = 0;
     bool dst_marker_created = false;
     bool src_marker_deleted = false;
+    size_t nested_dst_markers_created = 0;
+    size_t nested_src_markers_deleted = 0;
+    bool sync_fallback_used = false;
   };
 
   using MarkerFn = std::function<int(const std::string &marker_key)>;
   using MoveChildFn =
       std::function<int(const std::string &src_key, const std::string &dst_key)>;
-  // Optional worker runner (e.g. Photon coroutines when invoked from a Photon
-  // vCPU); defaults to std::thread pool when unset.
   using ParallelRunFn =
       std::function<void(size_t worker_count, const std::function<void()> &fn)>;
 
@@ -176,6 +374,16 @@ class DirectoryRenameScheduler {
       const std::vector<std::pair<std::string, std::string>> &child_moves,
       size_t total_workers, const MarkerFn &create_dst_marker,
       const MoveChildFn &move_child, const MarkerFn &delete_src_marker,
+      const ParallelRunFn &parallel_run = nullptr);
+
+  static Result execute_with_nested_barriers(
+      const std::string &src_marker, const std::string &dst_marker,
+      const std::vector<std::pair<std::string, std::string>> &nested_dir_markers,
+      const std::vector<std::pair<std::string, std::string>> &child_moves,
+      size_t total_workers, bool has_live_open_descendants,
+      const MarkerFn &create_dst_marker, const MoveChildFn &move_child,
+      const MarkerFn &delete_src_marker,
+      DirectoryRenamePool *shared_pool = nullptr,
       const ParallelRunFn &parallel_run = nullptr);
 };
 
@@ -206,6 +414,8 @@ class MetadataWritebackCache {
     uint64_t drain_escapes = 0;
     size_t pending_entries = 0;
     uint64_t entry_bytes = 0;
+    uint64_t retried = 0;
+    uint64_t inflight_bytes = 0;
   };
 
   MetadataWritebackCache(FlushFn flush_fn, uint64_t flush_delay_ms = 200,
@@ -235,6 +445,9 @@ class MetadataWritebackCache {
 
   int drain_path(const std::string &path);
   void retire_path(const std::string &path);
+  void relocate_path(const std::string &old_path, const std::string &new_path);
+  void relocate_prefix(const std::string &old_prefix,
+                       const std::string &new_prefix);
 
   // Drains all pending entries with a bounded no-progress escape hatch
   // (default 5s) so unreachable backends cannot wedge unmount forever.
@@ -246,14 +459,22 @@ class MetadataWritebackCache {
   Stats stats() const;
 
  private:
+  static constexpr uint32_t kMaxTransientRetries = 5;
+
   struct PendingDelta {
     FullMetaDelta meta;
     uint64_t generation = 0;
     uint64_t due_ms = 0;
     uint64_t est_bytes = 0;
+    uint32_t retries = 0;
   };
 
   static uint64_t steady_now_ms();
+  static bool is_transient_flush_error(int err);
+  void restore_after_failure_locked(const std::string &path,
+                                    const FullMetaDelta &failed_meta,
+                                    uint64_t failed_est_bytes,
+                                    uint32_t failed_retries);
   void worker_loop();
   bool enqueue_delta_locked(const std::string &path,
                             const std::function<void(FullMetaDelta &)> &apply,
@@ -263,6 +484,7 @@ class MetadataWritebackCache {
   FullFlushFn full_flush_fn_;
   uint64_t flush_delay_ms_;
   uint64_t entry_budget_bytes_;
+  uint64_t inflight_budget_bytes_;
 
   mutable std::mutex mu_;
   std::condition_variable cv_;
@@ -271,6 +493,7 @@ class MetadataWritebackCache {
   std::unordered_map<std::string, uint64_t> inflight_gen_;
   std::unordered_map<std::string, int> last_error_;
   uint64_t entry_bytes_ = 0;
+  uint64_t inflight_bytes_ = 0;
   uint64_t next_gen_ = 1;
   bool stopping_ = false;
   std::thread worker_;
@@ -282,6 +505,7 @@ class MetadataWritebackCache {
   std::atomic<uint64_t> flush_errors_{0};
   std::atomic<uint64_t> retired_{0};
   std::atomic<uint64_t> drain_escapes_{0};
+  std::atomic<uint64_t> retried_{0};
 };
 
 }  // namespace clouddrive

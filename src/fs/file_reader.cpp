@@ -29,6 +29,7 @@
 #include "metric/metrics.h"
 #include "random_write_context.h"
 #include "common/bandwidth_governor.h"
+#include "common/op_amplification.h"
 #include "smart_prefetch.h"
 
 namespace OssFileSystem {
@@ -221,21 +222,40 @@ ssize_t OssCachedReader::do_pread(void *buf, size_t count, off_t offset,
 again:
   ssize_t r = 0;
   {
+    RequestStageTraceGuard blk_st(RequestStage38::kBlockCacheRead);
     ScopedRangeLock rl(*range_lock(), offset, count);
     r = cache_handle_->pread(static_cast<char *>(buf), offset, count);
   }
 
   if (r > 0) {
     RELEASE_ASSERT((size_t)r == count);
+    BandwidthGovernor::global().record_prefetch_outcome(true);
     return r;
   }
 
-  // Cache miss: lazily reserve initial per-file cache blocks if eligible,
-  // then check if prefetched data was evicted.
+  // P24 (P1-1): Probe cross-mount SharedPrefetchPool (RAM + O_TMPFILE spill)
+  // on cache miss BEFORE issuing a remote GET so revisit/shuffled reads hit
+  // prefetched blocks with zero extra S3 RPCs.
+  const auto refill_offset = align_down(offset, refill_unit);
+  {
+    RequestStageTraceGuard pf_st(RequestStage38::kPrefetchPoolRead);
+    const uint64_t mid = SharedPrefetchPool::mount_id_for_ptr(fs_);
+    const uint64_t epoch =
+        inode_->object_epoch.load(std::memory_order_acquire);
+    if (SharedPrefetchPool::global().read_range(
+            mid, get_path(), static_cast<uint64_t>(offset), buf, count,
+            static_cast<uint64_t>(refill_offset), epoch)) {
+      BandwidthGovernor::global().record_prefetch_outcome(true);
+      return static_cast<ssize_t>(count);
+    }
+  }
+
+  // Cache miss: record live miss feedback for BandwidthGovernor, lazily
+  // reserve initial per-file cache blocks if eligible, then check eviction.
+  BandwidthGovernor::global().record_prefetch_outcome(false);
   ensure_initial_cache_blocks();
   detect_eviction_on_cache_miss(get_remote_size(), offset);
 
-  auto refill_offset = align_down(offset, refill_unit);
   auto refill_end = align_up(offset + count, refill_unit);
   auto refill_size =
       std::min(get_remote_size() - refill_offset, refill_end - refill_offset);
@@ -458,14 +478,21 @@ ssize_t OssCachedReader::do_refill_range(IObjStore *obj_store,
     // P18 (P1-11): Virtual-timeline BandwidthGovernor throttles ONLY background
     // prefetch using hit-ratio feedback; foreground reads NEVER sleep.
     if (from_bg_prefetch && BandwidthGovernor::global().limit_bps() > 0) {
+      const double live_hit_ratio =
+          BandwidthGovernor::global().current_prefetch_hit_ratio();
       uint64_t delay_us =
-          BandwidthGovernor::global().throttle_background_delay_us(refill_size,
-                                                                   0.75);
+          BandwidthGovernor::global().throttle_background_delay_us(
+              refill_size, live_hit_ratio);
       if (delay_us > 0) {
         AUTO_USLEEP(std::min<uint64_t>(delay_us, 250000ULL));
       }
     }
     auto &buffer = rb.buffer;
+    // P26 (P0-10): Sample inode object_epoch BEFORE the remote GET so any
+    // concurrent overwrite/refresh while the GET is in flight prevents stale
+    // pre-overwrite bytes from poisoning SharedPrefetchPool under the new epoch.
+    const uint64_t pre_get_epoch =
+        inode_->object_epoch.load(std::memory_order_acquire);
     ssize_t got = do_verified_refill_get(obj_store, buffer.iovec(),
                                          buffer.iovcnt(), refill_off);
     if (got < 0) return got;
@@ -484,29 +511,31 @@ ssize_t OssCachedReader::do_refill_range(IObjStore *obj_store,
       RELEASE_ASSERT(copied == static_cast<size_t>(count));
     }
 
-    // P17 (P0-3): Populate global SharedPrefetchPool with completed prefetch
-    // blocks so seek-demote (kRevisitOnly), cross-mount budget enforcement,
-    // random-write clean-chunk reuse, and 60s idle O_TMPFILE spill operate on
-    // real live prefetched data.
+    // P17 (P0-3) + P26 (P0-10) + P27 (P1-2): Populate SharedPrefetchPool
+    // without zero-filling up to 4 MiB first, and ONLY if object_epoch did not
+    // advance while GET was in flight.
     if (got > 0 && static_cast<size_t>(got) <= 4ULL * 1024 * 1024 &&
-        (from_bg_prefetch || fs_->is_cloud_drive_mode())) {
-      std::string pf_block(static_cast<size_t>(got), '\0');
-      size_t copied_pf = 0;
+        (from_bg_prefetch || fs_->is_cloud_drive_mode()) &&
+        inode_->object_epoch.load(std::memory_order_acquire) == pre_get_epoch) {
+      std::string pf_block;
+      pf_block.reserve(static_cast<size_t>(got));
       const struct iovec *vi = buffer.iovec();
       int vc = buffer.iovcnt();
-      for (int idx = 0; idx < vc && copied_pf < static_cast<size_t>(got);
+      for (int idx = 0; idx < vc && pf_block.size() < static_cast<size_t>(got);
            ++idx) {
         size_t take = std::min(vi[idx].iov_len,
-                               static_cast<size_t>(got) - copied_pf);
+                               static_cast<size_t>(got) - pf_block.size());
         if (take > 0) {
-          std::memcpy(&pf_block[copied_pf], vi[idx].iov_base, take);
-          copied_pf += take;
+          pf_block.append(static_cast<const char *>(vi[idx].iov_base), take);
         }
       }
-      if (copied_pf == static_cast<size_t>(got)) {
+      if (pf_block.size() == static_cast<size_t>(got) &&
+          inode_->object_epoch.load(std::memory_order_acquire) ==
+              pre_get_epoch) {
+        const uint64_t mid = SharedPrefetchPool::mount_id_for_ptr(fs_);
         SharedPrefetchPool::global().insert(
-            0, get_path(), refill_off, std::move(pf_block),
-            PrefetchRetentionTier::kActiveWindow);
+            mid, get_path(), refill_off, std::move(pf_block),
+            PrefetchRetentionTier::kActiveWindow, 0, pre_get_epoch);
       }
     }
 
@@ -571,10 +600,28 @@ ssize_t OssCachedReader::do_verified_refill_get(IObjStore *obj_store,
                                                 const struct iovec *iov,
                                                 int iovcnt,
                                                 uint64_t refill_off) {
-  // TODO: extend ETag verification to streaming/appendable modes
-  // (requires writer flush to sync inode->etag for all modes).
-  return obj_store->get_object_range(get_path(), iov, iovcnt, refill_off,
-                                     nullptr);
+  // P26 (P0-10): Verify response ETag against expected ETag in non-random
+  // modes as well so mid-read concurrent object replacement is detected and
+  // rejected before populating read caches.
+  CompactEtag expected_etag;
+  std::string path_snap;
+  {
+    SCOPED_LOCK(attr_lock_);
+    expected_etag = etag_;
+    path_snap = path_;
+  }
+  std::string response_etag;
+  ssize_t ret = obj_store->get_object_range(
+      path_snap, iov, iovcnt, refill_off,
+      expected_etag.empty() ? nullptr : &response_etag);
+  if (ret >= 0 && !expected_etag.empty() && !response_etag.empty()) {
+    CompactEtag got_etag;
+    got_etag.assign(response_etag);
+    if (got_etag.to_string() != expected_etag.to_string()) {
+      return -ESTALE;
+    }
+  }
+  return ret;
 }
 
 ssize_t OssRandWriterCachedReader::do_verified_refill_get(

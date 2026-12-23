@@ -40,10 +40,12 @@
 
 #include "admin/cli_handler.h"
 #include "admin/http_server.h"
+#include "common/bandwidth_governor.h"
 #include "common/cgroup_mem.h"
 #include "common/cpu_budget.h"
 #include "common/erofs_export.h"
 #include "common/ebpf_fuse_tracer.h"
+#include "common/fast_init_probe.h"
 #include "common/fdstore_handoff.h"
 #include "common/fstab.h"
 #include "common/fuse_bpf_filter.h"
@@ -53,6 +55,8 @@
 #include "common/logger.h"
 #include "common/macros.h"
 #include "common/mount_manager.h"
+#include "common/mount_record_store.h"
+#include "common/mount_tracer.h"
 #include "common/mountpoint_qos.h"
 #include "common/numa_affinity.h"
 #include "common/ops_self_heal.h"
@@ -249,6 +253,14 @@ int create_background_obj_stores() {
       LOG_ERROR("failed to load cloud drive config `: `",
                 FLAGS_cloud_drive_config, err);
       return cr;
+    }
+    if (FLAGS_s3_fast_fail_sec > 0 && options.cloud_drive_shared) {
+      options.cloud_drive_shared->config.s3_fast_fail_sec =
+          FLAGS_s3_fast_fail_sec;
+      if (options.cloud_drive_shared->provider_shared) {
+        options.cloud_drive_shared->provider_shared->s3_fast_fail.configure(
+            FLAGS_s3_fast_fail_sec * 1000ULL);
+      }
     }
     g_cloud_drive_change_poll_active =
         options.cloud_drive_shared &&
@@ -531,6 +543,7 @@ static int init_fs_options(OssFileSystem::OssFsOptions *fs_options) {
       FLAGS_appendable_object_autoswitch_threshold;
 
   fs_options->temp_dir = FLAGS_temp_dir;
+  fs_options->log_dir = FLAGS_log_dir;
   fs_options->random_write_chunk_size =
       parse_bytes_string(FLAGS_random_write_chunk_size).value();
   if (!FLAGS_temp_dir.empty()) {
@@ -748,6 +761,53 @@ static int init_fs_options(OssFileSystem::OssFsOptions *fs_options) {
   fs_options->enable_admin_server = FLAGS_enable_admin_server;
   fs_options->periodic_sync_interval_sec = FLAGS_periodic_sync_interval_sec;
   fs_options->fuse_notify_store = FLAGS_fuse_notify_store;
+  if (FLAGS_bandwidth_limit_mb > 0) {
+    OssFileSystem::BandwidthGovernor::global().set_limit_bps(
+        FLAGS_bandwidth_limit_mb * 1024ULL * 1024ULL);
+    LOG_INFO("BandwidthGovernor enabled: limit=` MiB/s",
+             FLAGS_bandwidth_limit_mb);
+  }
+  {
+    // P21 (P1-3): Emit compact CRC16-verified PrefixMountOptionsCodec audit tag
+    // on mount startup for log/telemetry correlation.
+    std::map<std::string, std::string> tag_opts;
+    tag_opts["bucket"] = FLAGS_oss_bucket;
+    tag_opts["ro"] = FLAGS_ro ? "1" : "0";
+    tag_opts["attr_ttl"] = std::to_string(fs_options->attr_timeout);
+    tag_opts["bw_mb"] = std::to_string(FLAGS_bandwidth_limit_mb);
+    LOG_INFO("Mount audit options tag: `",
+             OssFileSystem::PrefixMountOptionsCodec::encode(tag_opts));
+    // P21 (P1-3) / P25 (P2-3): Non-blocking rolling-tail drain of /dev/kmsg
+    // (up to 4096 records, retaining the latest 64 KiB) so recent OOM/segfault
+    // restart events are captured even on long-uptime hosts with huge dmesg.
+    int kmsg_fd = ::open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (kmsg_fd >= 0) {
+      constexpr size_t kTailWindowBytes = 65536;
+      std::string kbuf;
+      kbuf.reserve(kTailWindowBytes * 2);
+      char chunk[4096];
+      for (int iter = 0; iter < 4096; ++iter) {
+        ssize_t n = ::read(kmsg_fd, chunk, sizeof(chunk));
+        if (n < 0) {
+          if (errno == EPIPE) continue;  // Ring buffer wrapped; keep reading.
+          break;
+        }
+        if (n == 0) break;
+        kbuf.append(chunk, static_cast<size_t>(n));
+        if (kbuf.size() > kTailWindowBytes * 2) {
+          kbuf.erase(0, kbuf.size() - kTailWindowBytes);
+        }
+      }
+      ::close(kmsg_fd);
+      auto prev_events =
+          OssFileSystem::RestartEventCollector::parse_dmesg(kbuf, "ossfs2");
+      if (!prev_events.empty()) {
+        LOG_WARN("Prior ossfs2 kernel restart events detected: `",
+                 OssFileSystem::RestartEventCollector::format_events_json(
+                     prev_events));
+      }
+    }
+  }
   return 0;
 }
 
@@ -1357,9 +1417,25 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     }
 
     OssFileSystem::virtiofs::VduseVirtioFsServer vduse_srv;
+    // P24 (P1-4): Enforce -o allow_other / -o allow_root user-space access
+    // policy and NUMA nearest-divisor VQ sizing on VDUSE Virtio-FS.
+    vduse_srv.set_access_policy(FLAGS_allow_other, FLAGS_allow_root,
+                                static_cast<uint32_t>(::geteuid()));
+    uint32_t eff_vduse_queues = FLAGS_vduse_queues;
+    {
+      auto topo = OssFileSystem::NumaAffinityScheduler::instance().topology();
+      if (!topo.nodes.empty() && !topo.nodes[0].cpus.empty() &&
+          gflags::GetCommandLineFlagInfoOrDie("vduse_queues").is_default) {
+        size_t per_numa = OssFileSystem::NumaAffinityScheduler::
+            compute_nearest_divisor_vq_per_numa(topo.nodes[0].cpus.size(),
+                                                eff_vduse_queues);
+        eff_vduse_queues = static_cast<uint32_t>(
+            std::clamp<size_t>(per_numa * topo.nodes.size(), 1, 16));
+      }
+    }
     std::string verr;
     int vr = vduse_srv.start(
-        FLAGS_vduse_dev, tag, FLAGS_vduse_queues,
+        FLAGS_vduse_dev, tag, eff_vduse_queues,
         bridge.make_direct_handler(), /*auto_attach_vdpa=*/true, &verr,
         [&bridge](std::function<void()> fn) {
           bridge.submit_async(std::move(fn));
@@ -1367,7 +1443,10 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         /*allow_reconnect=*/true, /*reconnect_state_path=*/"",
         bridge.make_direct_iov_handler(), FLAGS_vduse_notify_queue);
     if (vr != 0) {
-      LOG_ERROR("VduseVirtioFsServer::start failed: ` (`)", verr, vr);
+      LOG_ERROR("VduseVirtioFsServer::start failed: ` (`) `", verr, vr,
+                OssFileSystem::format_init_error_json(
+                    OssFileSystem::InitErrorCode::kVduseControlMissing, verr,
+                    -vr));
       bridge.stop();
       vduse_slot_table.close();
       err = vr;
@@ -1382,16 +1461,21 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     } else {
       int mr = -1;
       int last_errno = 0;
-      for (int attempt = 0; attempt < 40; ++attempt) {
-        mr = ::mount(tag.c_str(), mnt_path.c_str(), "virtiofs",
-                     FLAGS_ro ? MS_RDONLY : 0, nullptr);
-        if (mr == 0) break;
-        last_errno = errno;
-        if (last_errno != ENOENT && last_errno != ENODEV &&
-            last_errno != EAGAIN) {
-          break;
+      {
+        // P23 (P0-12): Suspend PR_SET_IO_FLUSHER around mount(2) so kernel
+        // mount allocations do not fail with premature OOM under GFP_NOFS.
+        OssFileSystem::ScopedSuspendIoFlusher io_flusher_guard;
+        for (int attempt = 0; attempt < 40; ++attempt) {
+          mr = ::mount(tag.c_str(), mnt_path.c_str(), "virtiofs",
+                       FLAGS_ro ? MS_RDONLY : 0, nullptr);
+          if (mr == 0) break;
+          last_errno = errno;
+          if (last_errno != ENOENT && last_errno != ENODEV &&
+              last_errno != EAGAIN) {
+            break;
+          }
+          ::usleep(50000);
         }
-        ::usleep(50000);
       }
       if (mr != 0) {
         LOG_ERROR("mount(-t virtiofs, tag=`, mnt=`) failed: ` (`)", tag,
@@ -1419,6 +1503,26 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           std::move(mdesc));
       OssFileSystem::MountInstanceManager::global().attach_transport(
           vduse_mount_id, &vduse_srv);
+      OssFileSystem::MountTracer::global().mark_phase(
+          OssFileSystem::MountPhase::kReady, 1, mnt_path);
+      const std::string vrec_dir =
+          FLAGS_temp_dir.empty()
+              ? OssFileSystem::MountRecordStore::default_mount_records_dir()
+              : (FLAGS_temp_dir + "/mounts");
+      OssFileSystem::MountRecordStore vrec_store(vrec_dir);
+      (void)vrec_store.prune_dead_pids();
+      OssFileSystem::MountRecord vmrec;
+      vmrec.mount_id = vduse_mount_id;
+      vmrec.pid = static_cast<int64_t>(::getpid());
+      vmrec.mountpoint = mnt_path;
+      vmrec.bucket = FLAGS_oss_bucket;
+      vmrec.prefix = FLAGS_oss_bucket_prefix;
+      vmrec.backend =
+          !FLAGS_cloud_drive_config.empty() ? "clouddrive" : "oss";
+      vmrec.transport = "vduse_virtiofs";
+      vmrec.started_at_sec = static_cast<int64_t>(::time(nullptr));
+      vmrec.updated_at_sec = vmrec.started_at_sec;
+      (void)vrec_store.save(vmrec);
     }
     if (oss_fs_raw) {
       oss_fs_raw->set_fuse_transport(&vduse_srv);
@@ -1471,6 +1575,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         vstats.notifications_sent, vstats.bytes_in, vstats.bytes_out,
         vstats.errors);
     if (oss_fs_raw) {
+      oss_fs_raw->set_shutdown_requests_drained(true);
       oss_fs_raw->detach_fuse_transport();
     }
     OssFileSystem::MountInstanceManager::global().unregister_mount(
@@ -1490,11 +1595,38 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     std::string tag =
         FLAGS_vhost_user_tag.empty() ? "ossfs2" : FLAGS_vhost_user_tag;
     OssFileSystem::OssFsVirtioBridge bridge(oss_fs_raw);
+    bridge.set_snapshot_identity(FLAGS_oss_bucket, FLAGS_oss_bucket_prefix);
     uint32_t bridge_workers =
         std::clamp<uint32_t>(FLAGS_vhost_user_queues * 2, 4, 16);
     bridge.start(bridge_workers);
 
     OssFileSystem::virtiofs::VhostUserFsServer vhost_srv;
+    vhost_srv.set_access_policy(FLAGS_allow_other, FLAGS_allow_root,
+                                static_cast<uint32_t>(::geteuid()));
+    uint32_t eff_vhost_queues = FLAGS_vhost_user_queues;
+    {
+      auto topo = OssFileSystem::NumaAffinityScheduler::instance().topology();
+      if (!topo.nodes.empty() && !topo.nodes[0].cpus.empty() &&
+          gflags::GetCommandLineFlagInfoOrDie("vhost_user_queues").is_default) {
+        size_t per_numa = OssFileSystem::NumaAffinityScheduler::
+            compute_nearest_divisor_vq_per_numa(topo.nodes[0].cpus.size(),
+                                                eff_vhost_queues);
+        eff_vhost_queues = static_cast<uint32_t>(
+            std::clamp<size_t>(per_numa * topo.nodes.size(), 1, 16));
+      }
+    }
+    // P27 (P1-8, ByteFuse tos_vhost_resources.h): Derive container-aware
+    // effective-CPU defaults when inflight limits are unset (0), preventing
+    // unbounded vhost-user queue growth in containers without manual flags.
+    const uint32_t eff_cpus_vhost = std::max<uint32_t>(
+        1u, static_cast<uint32_t>(
+                OssFileSystem::probe_effective_cpus(250).effective_cpus));
+    const uint32_t eff_global_inflight =
+        (FLAGS_vhost_user_global_inflight_limit > 0)
+            ? FLAGS_vhost_user_global_inflight_limit
+            : std::max<uint32_t>(256u, eff_cpus_vhost * 2u);
+    OssFileSystem::virtiofs::VhostUserFsServer::set_global_inflight_limit(
+        eff_global_inflight);
     vhost_srv.set_device_state_callbacks(
         [&bridge]() { return bridge.serialize_full_state_archive(); },
         [&bridge](std::string_view payload) {
@@ -1502,7 +1634,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         });
     std::string verr;
     int vr = vhost_srv.start(
-        FLAGS_vhost_user_socket, tag, FLAGS_vhost_user_queues,
+        FLAGS_vhost_user_socket, tag, eff_vhost_queues,
         bridge.make_direct_handler(), &verr,
         [&bridge](std::function<void()> fn) {
           bridge.submit_async(std::move(fn));
@@ -1514,6 +1646,11 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       err = vr;
       goto exit;
     }
+    const uint32_t eff_mount_inflight =
+        (FLAGS_vhost_user_mount_inflight_limit > 0)
+            ? FLAGS_vhost_user_mount_inflight_limit
+            : std::max<uint32_t>(64u, eff_global_inflight / 4u);
+    vhost_srv.set_mount_inflight_limit(eff_mount_inflight);
 
     const std::string vhost_mount_id = "pid-" + std::to_string(::getpid());
     {
@@ -1531,6 +1668,28 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           std::move(mdesc));
       OssFileSystem::MountInstanceManager::global().attach_transport(
           vhost_mount_id, &vhost_srv);
+      OssFileSystem::MountTracer::global().mark_phase(
+          OssFileSystem::MountPhase::kReady, 1,
+          !g_mountpoint.empty() ? g_mountpoint : ("virtiofs:" + tag));
+      const std::string hrec_dir =
+          FLAGS_temp_dir.empty()
+              ? OssFileSystem::MountRecordStore::default_mount_records_dir()
+              : (FLAGS_temp_dir + "/mounts");
+      OssFileSystem::MountRecordStore hrec_store(hrec_dir);
+      (void)hrec_store.prune_dead_pids();
+      OssFileSystem::MountRecord hmrec;
+      hmrec.mount_id = vhost_mount_id;
+      hmrec.pid = static_cast<int64_t>(::getpid());
+      hmrec.mountpoint =
+          !g_mountpoint.empty() ? g_mountpoint : ("virtiofs:" + tag);
+      hmrec.bucket = FLAGS_oss_bucket;
+      hmrec.prefix = FLAGS_oss_bucket_prefix;
+      hmrec.backend =
+          !FLAGS_cloud_drive_config.empty() ? "clouddrive" : "oss";
+      hmrec.transport = "vhost_user_fs";
+      hmrec.started_at_sec = static_cast<int64_t>(::time(nullptr));
+      hmrec.updated_at_sec = hmrec.started_at_sec;
+      (void)hrec_store.save(hmrec);
     }
     if (oss_fs_raw) {
       oss_fs_raw->set_fuse_transport(&vhost_srv);
@@ -1560,7 +1719,9 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     }
 
     LOG_INFO("Stopping vhost-user-fs backend on `...", FLAGS_vhost_user_socket);
+    vhost_srv.begin_unmount_drain();
     if (oss_fs_raw) {
+      oss_fs_raw->set_shutdown_requests_drained(true);
       oss_fs_raw->detach_fuse_transport();
     }
     OssFileSystem::MountInstanceManager::global().unregister_mount(
@@ -1595,8 +1756,6 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   set_fuse_ll_fs(fs.get());
   fs_ops_ll = get_fuse_ll_oper();
 
-  // OSS mode does not support xattr or locks; the hooks stay null so the
-  // kernel receives ENOSYS and stops sending these requests.
   if (FLAGS_cloud_drive_config.empty() &&
       OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint)) {
     enable_fuse_ll_xattr_and_lock();
@@ -1604,6 +1763,12 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   } else if (!FLAGS_cloud_drive_config.empty()) {
     enable_fuse_ll_cloud_drive_ops();
     LOG_INFO("Cloud drive mode: read-only xattr & copy_file_range fuse hooks enabled");
+  } else {
+    // P20 (P0-3): Enable advisory POSIX byte-range locks and BSD flock(2) on
+    // standard OSS mounts too (unless stateless --fuse_no_open disables open).
+    if (!(FLAGS_fuse_no_open && FLAGS_ro)) {
+      enable_fuse_ll_locks_only();
+    }
   }
   if (FLAGS_fuse_no_open && FLAGS_ro) {
     enable_fuse_ll_no_open();
@@ -1692,14 +1857,20 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       }
     }
 
-    if ((fuse_session_mount(session, fuse_opts.mountpoint)) != 0) {
-      int mount_errno = errno;
-      LOG_ERROR("fuse_session_mount failed with error: ` (`)",
-                strerror(mount_errno),
-                OssFileSystem::format_init_error_json(
-                    OssFileSystem::InitErrorCode::kFuseMountFailed,
-                    strerror(mount_errno), mount_errno));
-      goto mnt_error;
+    {
+      // P23 (P0-12): Temporarily drop PR_SET_IO_FLUSHER across
+      // fuse_session_mount() so kernel mount(2) / fusermount3 allocations can
+      // invoke direct reclaim safely.
+      OssFileSystem::ScopedSuspendIoFlusher io_flusher_guard;
+      if ((fuse_session_mount(session, fuse_opts.mountpoint)) != 0) {
+        int mount_errno = errno;
+        LOG_ERROR("fuse_session_mount failed with error: ` (`)",
+                  strerror(mount_errno),
+                  OssFileSystem::format_init_error_json(
+                      OssFileSystem::InitErrorCode::kFuseMountFailed,
+                      strerror(mount_errno), mount_errno));
+        goto mnt_error;
+      }
     }
     if (std::getenv("NOTIFY_SOCKET") != nullptr) {
       if (!g_recovered_from_fdstore) {
@@ -1759,6 +1930,38 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           std::move(mdesc));
       OssFileSystem::MountInstanceManager::global().attach_transport(
           native_mount_id, native_transport_view.get());
+      // P21 (P1-14) + P22 (P2-2): Record per-mount atomic MountRecord JSON
+      // and MountTracer lifecycle milestone.
+      OssFileSystem::MountTracer::global().mark_phase(
+          OssFileSystem::MountPhase::kReady, 0,
+          g_mountpoint.empty()
+              ? std::string(fuse_opts.mountpoint ? fuse_opts.mountpoint : "")
+              : g_mountpoint);
+      const std::string rec_dir =
+          FLAGS_temp_dir.empty()
+              ? OssFileSystem::MountRecordStore::default_mount_records_dir()
+              : (FLAGS_temp_dir + "/mounts");
+      OssFileSystem::MountRecordStore rec_store(rec_dir);
+      (void)rec_store.prune_dead_pids();
+      OssFileSystem::MountRecord mrec;
+      mrec.mount_id = native_mount_id;
+      mrec.pid = static_cast<int64_t>(::getpid());
+      mrec.mountpoint =
+          g_mountpoint.empty()
+              ? std::string(fuse_opts.mountpoint ? fuse_opts.mountpoint : "")
+              : g_mountpoint;
+      mrec.bucket = FLAGS_oss_bucket;
+      mrec.prefix = FLAGS_oss_bucket_prefix;
+      mrec.backend =
+          !FLAGS_cloud_drive_config.empty() ? "clouddrive" : "oss";
+      mrec.transport =
+          (native_kind == OssFileSystem::FuseTransportKind::kFuseIoUring)
+              ? "fuse_io_uring"
+              : "fuse";
+      mrec.state = "active";
+      mrec.started_at_sec = static_cast<int64_t>(::time(nullptr));
+      mrec.updated_at_sec = mrec.started_at_sec;
+      (void)rec_store.save(mrec);
     }
   }
 
@@ -2100,6 +2303,9 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     std::mutex handoff_mu;
     int handoff_client_fd = -1;
     std::string handoff_state_path;
+    bool handoff_is_downgrade = false;
+    uint32_t handoff_target_ver = 0;
+    uint32_t handoff_target_caps = 0;
 
   if (FLAGS_enable_admin_server || !FLAGS_upgrade_socket.empty()) {
     if (FLAGS_upgrade_socket.empty()) {
@@ -2130,7 +2336,10 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           upgrade_listener_th = std::thread([session, listen_fd,
                                              stop_fd = upgrade_stop_pipe[0],
                                              &handoff_mu, &handoff_client_fd,
-                                             &handoff_state_path]() {
+                                             &handoff_state_path,
+                                             &handoff_is_downgrade,
+                                             &handoff_target_ver,
+                                             &handoff_target_caps]() {
             sigset_t all_sigs;
             sigfillset(&all_sigs);
             pthread_sigmask(SIG_BLOCK, &all_sigs, nullptr);
@@ -2175,8 +2384,27 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                   cmd_str.pop_back();
                 }
                 const std::string kPrefix = "HANDOFF ";
-                if (cmd_str.rfind(kPrefix, 0) != 0 ||
-                    cmd_str.size() <= kPrefix.size()) {
+                const std::string kDgPrefix = "HANDOFF_DOWNGRADE ";
+                bool is_dg = false;
+                uint32_t dg_ver = 0;
+                uint32_t dg_caps = 0;
+                std::string parsed_state_path;
+                if (cmd_str.rfind(kDgPrefix, 0) == 0 &&
+                    cmd_str.size() > kDgPrefix.size()) {
+                  std::istringstream dss(cmd_str.substr(kDgPrefix.size()));
+                  if (!(dss >> dg_ver >> dg_caps >> parsed_state_path) ||
+                      parsed_state_path.empty()) {
+                    const char bad[] =
+                        "ERROR: expected HANDOFF_DOWNGRADE <ver> <caps> <state_path>\n";
+                    (void)::write(cfd, bad, sizeof(bad) - 1);
+                    ::close(cfd);
+                    continue;
+                  }
+                  is_dg = true;
+                } else if (cmd_str.rfind(kPrefix, 0) == 0 &&
+                           cmd_str.size() > kPrefix.size()) {
+                  parsed_state_path = cmd_str.substr(kPrefix.size());
+                } else {
                   const char bad[] = "ERROR: expected HANDOFF <state_path>\n";
                   (void)::write(cfd, bad, sizeof(bad) - 1);
                   ::close(cfd);
@@ -2202,10 +2430,13 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                 {
                   std::lock_guard<std::mutex> lk(handoff_mu);
                   handoff_client_fd = cfd;
-                  handoff_state_path = cmd_str.substr(kPrefix.size());
+                  handoff_state_path = std::move(parsed_state_path);
+                  handoff_is_downgrade = is_dg;
+                  handoff_target_ver = dg_ver;
+                  handoff_target_caps = dg_caps;
                 }
-                LOG_INFO("Smooth upgrade handoff requested (state=`)",
-                         cmd_str.substr(kPrefix.size()));
+                LOG_INFO("Smooth ` handoff requested (state=`)",
+                         is_dg ? "downgrade" : "upgrade", handoff_state_path);
                 request_fuse_loop_handoff(session);
                 break;
               }
@@ -2360,6 +2591,42 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
 
     std::string save_err;
     int fuse_fd = fuse_session_fd(session);
+    // P24 (P1-5): Wire DowngradeHandoffCoordinator (PREPARE -> SEAL -> COMMIT /
+    // ROLLBACK) when peer requests a cross-version downgrade handoff.
+    const std::string dg_txn_dir =
+        FLAGS_temp_dir.empty() ? "/tmp" : FLAGS_temp_dir;
+    OssFileSystem::DowngradeHandoffCoordinator dg_coord(dg_txn_dir);
+    bool dg_prepared = false;
+    if (handoff_is_downgrade) {
+      OssFileSystem::FuseUpgradeState dg_st;
+      OssFileSystem::DowngradeHandoffCoordinator::PeerCapabilities peer{
+          handoff_target_ver, handoff_target_caps};
+      // P27 (P1-9): Cross-check flock-locked peer capability files when
+      // present (reaping dead peers) and invoke a real pre-flush hook before
+      // sealing the downgrade transaction.
+      auto live_peers =
+          OssFileSystem::PeerCapabilityRegistry::inspect_live_peers(dg_txn_dir);
+      for (const auto &lp : live_peers) {
+        peer.max_format_ver = std::min(peer.max_format_ver, lp.format_ver);
+        peer.supported_caps &= lp.supported_caps;
+      }
+      auto pre_flush_fn = [&oss_fs_raw]() -> int {
+        return oss_fs_raw ? oss_fs_raw->flush_all_dirty_inodes() : 0;
+      };
+      if (!dg_coord.prepare(st, peer, pre_flush_fn, {}, &dg_st, &save_err) ||
+          !dg_coord.seal(&save_err)) {
+        std::string emsg = "ERROR: downgrade negotiation failed: " + save_err + "\n";
+        (void)::write(handoff_client_fd, emsg.data(), emsg.size());
+        LOG_ERROR("Smooth downgrade handoff aborted: `", save_err);
+        dg_coord.abort_and_rollback();
+        ::close(handoff_client_fd);
+        handoff_client_fd = -1;
+      } else {
+        st = std::move(dg_st);
+        dg_prepared = true;
+      }
+    }
+    if (handoff_client_fd >= 0) {
     // Verify the upgrade coordinator is still connected before tearing down
     // OssFs so a dead/timed-out client does not trigger an irreversible blind
     // teardown (H13).
@@ -2370,6 +2637,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         (::poll(&liveness_pfd, 1, 0) >= 0 &&
          (liveness_pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) == 0);
     if (!client_alive) {
+      if (dg_prepared) dg_coord.abort_and_rollback();
       LOG_ERROR(
           "Smooth upgrade client disconnected during flush; aborting handoff "
           "before fs teardown");
@@ -2413,28 +2681,42 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           char cbuf[64] = {};
           ssize_t cn = ::read(handoff_client_fd, cbuf, sizeof(cbuf) - 1);
           if (cn > 0 && strncmp(cbuf, "COMMIT", 6) == 0) {
+            if (dg_prepared) dg_coord.commit();
             did_upgrade_handoff = true;
             err = 0;
             LOG_INFO(
-                "Smooth upgrade handoff committed: exported_inodes=` open_handles=`",
-                st.inodes.size(), st.open_handles.size());
+                "Smooth ` handoff committed: exported_inodes=` open_handles=`",
+                dg_prepared ? "downgrade" : "upgrade", st.inodes.size(),
+                st.open_handles.size());
+          } else if (dg_prepared) {
+            dg_coord.abort_and_rollback();
           }
+        } else if (dg_prepared) {
+          dg_coord.abort_and_rollback();
         }
       } else {
+        if (dg_prepared) dg_coord.abort_and_rollback();
         LOG_ERROR("Smooth upgrade send_fd_over_uds failed: `", send_err);
       }
     } else {
+      if (dg_prepared) dg_coord.abort_and_rollback();
       std::string emsg = "ERROR: export state failed: " + save_err + "\n";
       (void)::write(handoff_client_fd, emsg.data(), emsg.size());
       LOG_ERROR("Smooth upgrade save state failed: `", save_err);
     }
     ::close(handoff_client_fd);
     handoff_client_fd = -1;
+    }
   }
   }  // end smooth upgrade listener & handoff scope
   }  // end FDSTORE & smooth upgrade scope
 
   if (!did_upgrade_handoff) {
+    // P23 (P0-6): FUSE worker loop has exited cleanly — caller requests are
+    // drained, so ~OssFs() may safely purge mount-private hidden leftovers.
+    if (oss_fs_raw != nullptr) {
+      oss_fs_raw->set_shutdown_requests_drained(true);
+    }
     // On normal shutdown (SIGTERM/SIGINT/umount), flush any still-dirty or
     // active write-passthrough inodes before tearing down the FUSE session so
     // buffered writes are persisted instead of silently discarded in ~OssFs().
@@ -2485,6 +2767,18 @@ sighandler_error:
   }
 
 exit:
+  OssFileSystem::MountTracer::global().mark_phase(
+      OssFileSystem::MountPhase::kStopped, err, "exit");
+  {
+    // P28 (P2-2): Match the exact directory used on mount save
+    // (`default_mount_records_dir()`) so clean unmounts never leak `pid-*.json`.
+    const std::string rec_dir =
+        FLAGS_temp_dir.empty()
+            ? OssFileSystem::MountRecordStore::default_mount_records_dir()
+            : (FLAGS_temp_dir + "/mounts");
+    OssFileSystem::MountRecordStore rec_store(rec_dir);
+    (void)rec_store.remove("pid-" + std::to_string(::getpid()));
+  }
   OssFileSystem::MountInstanceManager::global().unregister_mount(
       "pid-" + std::to_string(::getpid()));
   native_transport_view.reset();
@@ -3074,6 +3368,7 @@ int main(int argc, char *argv[]) {
 
   std::string cache_check_path;
   bool cache_check_repair = false;
+  bool cache_check_dump_records = false;
   CLI::App *sub_cache_check = app.add_subcommand(
       "cache-check",
       "Offline validator & repair engine for dual-CRC32C DiskCache pages, "
@@ -3083,20 +3378,50 @@ int main(int argc, char *argv[]) {
   sub_cache_check->add_flag(
       "--repair", cache_check_repair,
       "Truncate corrupted trailing framed DiskCache pages to last valid offset");
+  sub_cache_check->add_flag(
+      "--dump-records", cache_check_dump_records,
+      "Dump decoded per-record JSON entries from DiskCache, slot table, or WAL");
 
   app.add_flag("-v,--version", show_version, "Show version");
 
   if (argc >= 2 && strcmp(argv[1], "cache-check") == 0) {
     std::string target_path;
-    bool do_repair = false;
+    bool dump_records = false;
+    OssFileSystem::OfflineCacheInspector::Mode mode =
+        OssFileSystem::OfflineCacheInspector::Mode::kInspect;
     for (int i = 2; i < argc; ++i) {
       std::string a(argv[i]);
       if (a == "-h" || a == "--help") {
-        printf("Usage: ossfs2 cache-check [--repair] <path>\n");
+        printf(
+            "Usage: ossfs2 cache-check "
+            "[--mode=inspect|verify|repair|seal|abandon | --repair | --verify "
+            "| --seal | --abandon | --dump-records] <path>\n");
         return 0;
       }
       if (a == "--repair") {
-        do_repair = true;
+        mode = OssFileSystem::OfflineCacheInspector::Mode::kRepair;
+      } else if (a == "--dump-records") {
+        dump_records = true;
+      } else if (a == "--inspect") {
+        mode = OssFileSystem::OfflineCacheInspector::Mode::kInspect;
+      } else if (a == "--verify") {
+        mode = OssFileSystem::OfflineCacheInspector::Mode::kVerify;
+      } else if (a == "--seal") {
+        mode = OssFileSystem::OfflineCacheInspector::Mode::kSeal;
+      } else if (a == "--abandon") {
+        mode = OssFileSystem::OfflineCacheInspector::Mode::kAbandon;
+      } else if (a == "--mode" && i + 1 < argc) {
+        if (!OssFileSystem::OfflineCacheInspector::parse_mode(argv[++i],
+                                                              &mode)) {
+          fprintf(stderr, "ERROR: invalid --mode value\n");
+          return 2;
+        }
+      } else if (a.rfind("--mode=", 0) == 0) {
+        if (!OssFileSystem::OfflineCacheInspector::parse_mode(a.substr(7),
+                                                              &mode)) {
+          fprintf(stderr, "ERROR: invalid --mode value\n");
+          return 2;
+        }
       } else if (a == "--path" && i + 1 < argc) {
         target_path = argv[++i];
       } else if (a.rfind("--path=", 0) == 0) {
@@ -3106,13 +3431,23 @@ int main(int argc, char *argv[]) {
       }
     }
     if (target_path.empty()) {
-      fprintf(stderr, "Usage: ossfs2 cache-check [--repair] <path>\n");
+      fprintf(stderr,
+              "Usage: ossfs2 cache-check "
+              "[--mode=inspect|verify|repair|seal|abandon] <path>\n");
       return 2;
     }
+    if (dump_records) {
+      printf("%s\n",
+             OssFileSystem::OfflineCacheInspector::dump_records_json(target_path)
+                 .c_str());
+      return 0;
+    }
     auto rep =
-        OssFileSystem::OfflineCacheInspector::inspect_file(target_path, do_repair);
+        OssFileSystem::OfflineCacheInspector::run_mode(target_path, mode);
     printf("%s\n",
            OssFileSystem::OfflineCacheInspector::format_report_json(rep).c_str());
+    const bool do_repair =
+        (mode == OssFileSystem::OfflineCacheInspector::Mode::kRepair);
     return (rep.ok || (do_repair && rep.repaired_bytes > 0)) ? 0 : 1;
   }
 
@@ -3521,6 +3856,47 @@ int main(int argc, char *argv[]) {
     }
     // Normalize prefix: strip one leading and one trailing slash.
     {
+      if (!FLAGS_oss_bucket_prefix.empty() &&
+          FLAGS_oss_bucket_prefix_url_encoded) {
+        // P24 (P1-11): Strict single-pass %HH URL decoder for bucket prefix
+        // (rejecting malformed % escapes and %00 NUL bytes).
+        auto hex_val = [](char c) -> int {
+          if (c >= '0' && c <= '9') return c - '0';
+          if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+          if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+          return -1;
+        };
+        std::string decoded;
+        decoded.reserve(FLAGS_oss_bucket_prefix.size());
+        const std::string &raw = FLAGS_oss_bucket_prefix;
+        for (size_t i = 0; i < raw.size(); ++i) {
+          if (raw[i] == '%') {
+            if (i + 2 >= raw.size()) {
+              fprintf(stderr, "ERROR: %s\n",
+                      OssFileSystem::format_init_error_json(
+                          OssFileSystem::InitErrorCode::kInvalidOption,
+                          "truncated %HH escape in --oss_bucket_prefix", EINVAL)
+                          .c_str());
+              return -1;
+            }
+            int hi = hex_val(raw[i + 1]);
+            int lo = hex_val(raw[i + 2]);
+            if (hi < 0 || lo < 0 || (hi == 0 && lo == 0)) {
+              fprintf(stderr, "ERROR: %s\n",
+                      OssFileSystem::format_init_error_json(
+                          OssFileSystem::InitErrorCode::kInvalidOption,
+                          "invalid or %00 escape in --oss_bucket_prefix", EINVAL)
+                          .c_str());
+              return -1;
+            }
+            decoded.push_back(static_cast<char>((hi << 4) | lo));
+            i += 2;
+          } else {
+            decoded.push_back(raw[i]);
+          }
+        }
+        gflags::SetCommandLineOption("oss_bucket_prefix", decoded.c_str());
+      }
       std::string_view pfx = FLAGS_oss_bucket_prefix;
       if (!pfx.empty() && pfx.front() == '/') pfx.remove_prefix(1);
       if (!pfx.empty() && pfx.back() == '/') pfx.remove_suffix(1);
@@ -3556,9 +3932,12 @@ int main(int argc, char *argv[]) {
     }
 
     if (!FLAGS_vduse_dev.empty() && !FLAGS_vhost_user_socket.empty()) {
-      fprintf(stderr,
-              "ERROR: --vduse_dev and --vhost_user_socket are mutually "
-              "exclusive\n");
+      fprintf(stderr, "ERROR: %s\n",
+              OssFileSystem::format_init_error_json(
+                  OssFileSystem::InitErrorCode::kConflictingOptions,
+                  "--vduse_dev and --vhost_user_socket are mutually exclusive",
+                  EINVAL)
+                  .c_str());
       return -1;
     }
 
@@ -3642,6 +4021,8 @@ int main(int argc, char *argv[]) {
     }
 
     // Normalize and validate directory parameters, creating them if absent.
+    OssFileSystem::MountTracer::global().mark_phase(
+        OssFileSystem::MountPhase::kValidateStaging, 0, FLAGS_temp_dir);
     {
       if (!normalize_dir_flag(FLAGS_log_dir)) return -1;
       if (!normalize_dir_flag(FLAGS_disk_data_cache_dir)) return -1;
@@ -3650,22 +4031,47 @@ int main(int argc, char *argv[]) {
       if (!validate_dir_params(FLAGS_log_dir, FLAGS_disk_data_cache_dir,
                                FLAGS_temp_dir, g_mountpoint))
         return -1;
-      // P17 (P0-3): Enforce LocalRuntimeDirectory guard on temp_dir (reject
-      // symlinks, FUSE mountpoint recursion, and FUSE_SUPER_MAGIC backing) with
-      // structured InitErrorCode JSON diagnostics.
-      if (!FLAGS_temp_dir.empty()) {
+      // P17 (P0-3) / P24 (P1-8): Enforce LocalRuntimeDirectory guard on both
+      // temp_dir and disk_data_cache_dir (reject symlinks, FUSE mountpoint
+      // recursion, FUSE_SUPER_MAGIC, and unbounded TMPFS_MAGIC) with structured
+      // InitErrorCode JSON diagnostics + auto-staging quota recommendation.
+      auto check_runtime_dir = [&](const std::string &dir_p,
+                                   const char *label) -> bool {
+        if (dir_p.empty()) return true;
         std::string rt_err;
         if (!OssFileSystem::LocalRuntimeDirectory::validate_and_prepare(
-                FLAGS_temp_dir, g_mountpoint, &rt_err)) {
+                dir_p, g_mountpoint, &rt_err, {},
+                /*reject_unbounded_tmpfs=*/true)) {
           auto code = (rt_err.find("FUSE") != std::string::npos)
                           ? OssFileSystem::InitErrorCode::kRuntimeDirOnFuse
                           : OssFileSystem::InitErrorCode::kRuntimeDirInvalid;
           std::string ejson =
               OssFileSystem::format_init_error_json(code, rt_err, EINVAL);
           fprintf(stderr, "ERROR: %s\n", ejson.c_str());
-          LOG_ERROR("Runtime directory guard rejected temp_dir `: `",
-                    FLAGS_temp_dir, ejson);
-          return -1;
+          LOG_ERROR("Runtime directory guard rejected ` `: `", label, dir_p,
+                    ejson);
+          return false;
+        }
+        return true;
+      };
+      if (!check_runtime_dir(FLAGS_temp_dir, "temp_dir")) return -1;
+      if (!check_runtime_dir(FLAGS_disk_data_cache_dir, "disk_data_cache_dir")) {
+        return -1;
+      }
+      if (!FLAGS_temp_dir.empty()) {
+        size_t active_mounts = std::max<size_t>(
+            1, OssFileSystem::MountInstanceManager::global().active_mount_count() + 1);
+        uint64_t auto_quota =
+            OssFileSystem::StagingFsGuard::reconfigure_auto_quota_shares(
+                FLAGS_temp_dir, static_cast<uint32_t>(active_mounts),
+                8ULL * 1024 * 1024);
+        if (auto_quota > 0) {
+          OssFileSystem::MountInstanceManager::global()
+              .shared_quota()
+              .set_total_limit(auto_quota);
+          LOG_INFO(
+              "StagingFsGuard applied auto staging quota for ` (shares=`): ` MiB",
+              FLAGS_temp_dir, active_mounts, auto_quota >> 20);
         }
       }
     }

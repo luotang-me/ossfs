@@ -20,7 +20,10 @@
 // uploads, native server-side CopyObject, and 1000-key multi-object Delete.
 
 #include "cd_s3.h"
+#include "common/fast_init_probe.h"
 #include "common/idle_preupload.h"
+#include "common/init_error.h"
+#include "common/op_amplification.h"
 
 #include <errno.h>
 #include <openssl/evp.h>
@@ -41,6 +44,7 @@
 #include <ctime>
 #include <deque>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -290,7 +294,14 @@ uint64_t jitter_us(uint64_t us) {
 }
 
 bool is_retryable_s3_errno(int r) {
-  return r != -ENOMEM && r != -ENOBUFS && r != -EINVAL && r != -ECANCELED;
+  return r != -ENOMEM && r != -ENOBUFS && r != -EINVAL && r != -ECANCELED &&
+         r != -EMSGSIZE;
+}
+
+bool is_retryable_s3_200_error_code(std::string_view code) {
+  return code == "InternalError" || code == "SlowDown" ||
+         code == "ServiceUnavailable" || code == "RequestTimeout" ||
+         code == "Busy" || code == "OperationAborted";
 }
 
 bool is_ambiguous_complete_error(int r) {
@@ -952,6 +963,37 @@ class S3Api final : public CloudApiBase {
       LOG_ERROR("s3 SSE configuration failed: `", sse_err);
     }
     fast_fail().configure(cfg.s3_fast_fail_sec * 1000ULL);
+    if (!cfg.s3_storage_class.empty() &&
+        !is_known_s3_storage_class(cfg.s3_storage_class)) {
+      LOG_WARN("s3 unrecognized s3_storage_class='`' (passing through to server)",
+               cfg.s3_storage_class);
+    }
+    // P24 (P1-10): Verify libcurl async c-ares DNS capability at startup so
+    // non-blocking DNS timeout isolation is visible in daemon logs.
+    std::string ares_ver;
+    if (curl_cares_dns_supported(&ares_ver)) {
+      LOG_INFO("s3 async DNS resolver active: c-ares `", ares_ver);
+    } else {
+      LOG_WARN(
+          "s3 libcurl built without c-ares async DNS; DNS timeouts rely on "
+          "threaded resolver");
+    }
+  }
+
+  static bool is_known_s3_storage_class(std::string_view sc) {
+    return ascii_equals_ignore_case(sc, "STANDARD") ||
+           ascii_equals_ignore_case(sc, "REDUCED_REDUNDANCY") ||
+           ascii_equals_ignore_case(sc, "STANDARD_IA") ||
+           ascii_equals_ignore_case(sc, "ONEZONE_IA") ||
+           ascii_equals_ignore_case(sc, "INTELLIGENT_TIERING") ||
+           ascii_equals_ignore_case(sc, "GLACIER") ||
+           ascii_equals_ignore_case(sc, "DEEP_ARCHIVE") ||
+           ascii_equals_ignore_case(sc, "GLACIER_IR") ||
+           ascii_equals_ignore_case(sc, "EXPRESS_ONEZONE") ||
+           ascii_equals_ignore_case(sc, "IA") ||
+           ascii_equals_ignore_case(sc, "ARCHIVE") ||
+           ascii_equals_ignore_case(sc, "COLD_ARCHIVE") ||
+           ascii_equals_ignore_case(sc, "ARCHIVE_FR");
   }
 
   RemoteFastFail &fast_fail() const {
@@ -1200,42 +1242,138 @@ class S3Api final : public CloudApiBase {
 
   int get_root(DriveItem *out) override {
     if (!out) return -EINVAL;
-    // Validate bucket reachability with HEAD /<bucket>.
-    HttpResponse resp;
-    int r = send_s3(HttpMethod::kHead, /*object_key=*/"", /*bucket_only=*/true,
-                    {}, {}, {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
-                    /*allow_unsigned=*/false, nullptr, &resp);
-    if (r < 0) return r;
-    if (resp.status == 404 && cfg_.s3_auto_create_bucket) {
-      HttpResponse cr;
-      int cr_rc = send_s3(HttpMethod::kPut, "", /*bucket_only=*/true, {}, {},
-                          {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
-                          /*allow_unsigned=*/false, nullptr, &cr);
-      if (cr_rc < 0) return cr_rc;
-      if (!cr.ok() && cr.status != 409) {
-        return map_s3_error("PUT", "", cr);
+    // P21 (P1-8): On the initial mount probe of an S3Api instance, consult the
+    // 3-hour InitProbeCache before issuing HEAD /<bucket> so co-located mounts
+    // share warm bucket reachability probes, while explicit repeat get_root()
+    // calls on an active mount still perform live round-robin checks.
+    const bool first_probe =
+        !root_probed_once_.exchange(true, std::memory_order_acq_rel);
+    const std::string probe_key = InitProbeCache::make_key(
+        cfg_.s3_endpoint, cfg_.s3_bucket, cfg_.s3_prefix);
+    const FastInitProbeConfig probe_cfg{};
+    const uint64_t cold_req_us =
+        first_probe ? (probe_cfg.request_timeout_ms * 1000ULL) : 0ULL;
+    const uint64_t cold_conn_us =
+        first_probe ? (probe_cfg.connect_timeout_ms * 1000ULL) : 0ULL;
+
+    auto run_live_probe = [&](InitProbeEntry *pe_out) -> int {
+      HttpResponse resp;
+      int r = send_s3(HttpMethod::kHead, /*object_key=*/"",
+                      /*bucket_only=*/true, {}, {}, {}, nullptr, 0, 0, nullptr,
+                      /*allow_retry=*/!first_probe, /*allow_unsigned=*/false,
+                      nullptr, &resp, cold_req_us, cold_conn_us);
+      if (r < 0) return r;
+      if (resp.status == 404 && cfg_.s3_auto_create_bucket) {
+        HttpResponse cr;
+        int cr_rc = send_s3(HttpMethod::kPut, "", /*bucket_only=*/true, {}, {},
+                            {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                            /*allow_unsigned=*/false, nullptr, &cr, cold_req_us,
+                            cold_conn_us);
+        if (cr_rc < 0) return cr_rc;
+        if (!cr.ok() && cr.status != 409) {
+          return map_s3_error("PUT", "", cr);
+        }
+        resp.status = 200;
+      } else if (resp.status == 405) {
+        int lr = send_s3(HttpMethod::kGet, "", /*bucket_only=*/true,
+                         {{"list-type", "2"}, {"max-keys", "1"}}, {}, {},
+                         nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                         /*allow_unsigned=*/false, nullptr, &resp, cold_req_us,
+                         cold_conn_us);
+        if (lr < 0) return lr;
       }
-      resp.status = 200;
-    } else if (resp.status == 405) {
-      // Some S3 gateways disallow HEAD on bucket; fall back to ListObjectsV2.
-      int lr = send_s3(HttpMethod::kGet, "", /*bucket_only=*/true,
-                       {{"list-type", "2"}, {"max-keys", "1"}}, {}, {}, nullptr,
-                       0, 0, nullptr, /*allow_retry=*/true,
-                       /*allow_unsigned=*/false, nullptr, &resp);
-      if (lr < 0) return lr;
-    }
-    if (!resp.ok()) {
-      return map_s3_error("HEAD", "", resp);
-    }
-    if (cfg_.s3_reject_versioned_bucket) {
-      std::string ver_status;
-      int vr = check_bucket_versioning(&ver_status);
-      if (vr == 0 && ascii_equals_ignore_case(ver_status, "Enabled")) {
-        LOG_ERROR("s3 bucket ` has versioning Enabled (rejected by s3_reject_versioned_bucket)",
+      if (!resp.ok()) {
+        auto code = classify_head_http_init_error(
+            resp.status, resp.header("x-amz-bucket-region"), cfg_.s3_region);
+        LOG_ERROR("s3 bucket probe failed: `",
+                  format_init_error_json(code,
+                                         "HEAD /" + cfg_.s3_bucket + " HTTP " +
+                                             std::to_string(resp.status),
+                                         -map_s3_error("HEAD", "", resp)));
+        return map_s3_error("HEAD", "", resp);
+      }
+      if (cfg_.s3_reject_versioned_bucket) {
+        int cached_vr = versioning_check_result_.load(std::memory_order_acquire);
+        if (cached_vr == 0) {
+          std::string ver_status;
+          int vr = check_bucket_versioning(&ver_status);
+          if (vr == 0) {
+            if (ascii_equals_ignore_case(ver_status, "Enabled")) {
+              LOG_ERROR(
+                  "s3 bucket ` has versioning Enabled (rejected by "
+                  "s3_reject_versioned_bucket)",
                   cfg_.s3_bucket);
-        return -EPERM;
+              versioning_check_result_.store(-1, std::memory_order_release);
+              return -EPERM;
+            }
+            if (ascii_equals_ignore_case(ver_status, "Suspended")) {
+              LOG_WARN(
+                  "s3 bucket ` has versioning Suspended (prior versions may "
+                  "exist; continuing mount)",
+                  cfg_.s3_bucket);
+            }
+            versioning_check_result_.store(1, std::memory_order_release);
+          } else if (vr == -EACCES || vr == -EPERM) {
+            LOG_WARN(
+                "s3 bucket ` GetBucketVersioning returned access denied (`); "
+                "skipping repeated versioning checks",
+                cfg_.s3_bucket, vr);
+            versioning_check_result_.store(1, std::memory_order_release);
+          }
+        } else if (cached_vr < 0) {
+          return -EPERM;
+        }
+      }
+      if (pe_out) {
+        pe_out->reachable = true;
+        pe_out->versioning_checked =
+            cfg_.s3_reject_versioned_bucket &&
+            (versioning_check_result_.load(std::memory_order_acquire) != 0);
+        pe_out->bucket_versioned =
+            (versioning_check_result_.load(std::memory_order_acquire) < 0);
+        pe_out->last_err = 0;
+        pe_out->region = cfg_.s3_region;
+        pe_out->ttl_ms = probe_cfg.cache_ttl_sec * 1000ULL;
+      }
+      return 0;
+    };
+
+    InitProbeEntry resolved_probe;
+    int probe_rc = 0;
+    // P27 (P1-11): Enqueue prefix preparation deadline before live probe and
+    // expire overdue waiters on error so PrefixPreparationDeadlineQueue runs
+    // end-to-end in production.
+    const uint64_t prep_deadline_ms =
+        static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count()) +
+        15000ULL;
+    (void)PrefixPreparationDeadlineQueue::global().enqueue(
+        cfg_.s3_bucket, cfg_.s3_prefix, prep_deadline_ms, [](int) {});
+    if (first_probe) {
+      // P24 (P1-7): Single-flight coalesced cold-mount probe with short
+      // connect/request timeouts (1s / 4s) and 3-hour positive cache.
+      probe_rc = InitProbeCache::global().lookup_or_probe(
+          probe_key, run_live_probe, &resolved_probe, /*override_now_ms=*/0,
+          /*require_versioning_checked=*/cfg_.s3_reject_versioned_bucket);
+    } else {
+      probe_rc = run_live_probe(&resolved_probe);
+      if (probe_rc == 0) {
+        InitProbeCache::global().record(probe_key, resolved_probe);
       }
     }
+    if (probe_rc < 0) {
+      (void)PrefixPreparationDeadlineQueue::global().complete_prefix(
+          cfg_.s3_bucket, cfg_.s3_prefix, probe_rc);
+      (void)PrefixPreparationDeadlineQueue::global().expire_overdue();
+      return probe_rc;
+    }
+    if (cfg_.s3_reject_versioned_bucket && resolved_probe.bucket_versioned) {
+      return -EPERM;
+    }
+    (void)PrefixPreparationDeadlineQueue::global().complete_prefix(
+        cfg_.s3_bucket, cfg_.s3_prefix, 0);
 
     DriveItem root;
     root.id = "/";
@@ -1270,6 +1408,10 @@ class S3Api final : public CloudApiBase {
     if (r < 0) return r;
     if (resp.ok()) {
       *out = item_from_head(norm_id, parent_id, name, resp);
+      // P27 (P1-4): Cache preserved HTTP headers from HEAD so immediate
+      // setxattr/removexattr/set_mtime/upload_replace skips a duplicate HEAD!
+      early_http_props_.put(key, out->version,
+                            extract_preserved_pairs(resp.headers));
       return 0;
     }
     if (resp.status != 404) {
@@ -1283,36 +1425,12 @@ class S3Api final : public CloudApiBase {
 
   int revalidate_item(const DriveItem &cached, DriveItem *out) override {
     if (!out) return -EINVAL;
-    // P17 (P0-9): Items discovered via ListObjectsV2 have user_xattrs_loaded=false
-    // and lack x-amz-meta-* (mtime, POSIX mode/uid/gid, hardlink headers). Bypass
-    // If-None-Match (which returns headerless 304) so full POSIX metadata hydrates.
-    if (cached.is_dir || cached.id == "/" || cached.etag.empty() ||
-        !cached.user_xattrs_loaded) {
-      return get_item(cached.id, out);
-    }
-    const std::string norm_id = normalize_item_id(cached.id);
-    const std::string key = item_id_to_key(norm_id);
-    std::vector<HttpHeader> hdrs;
-    hdrs.push_back({"If-None-Match", quote_etag(cached.etag)});
-
-    HttpResponse resp;
-    int r = send_s3(HttpMethod::kHead, key, /*bucket_only=*/false, {}, hdrs, {},
-                    nullptr, 0, 0, nullptr, /*allow_retry=*/true,
-                    /*allow_unsigned=*/false, nullptr, &resp);
-    if (r < 0) return r;
-    if (resp.status == 304) {
-      *out = cached;
-      return 0;
-    }
-    if (resp.ok()) {
-      std::string_view parent_sv, name_sv;
-      split_path(norm_id, &parent_sv, &name_sv);
-      *out = item_from_head(norm_id, std::string(parent_sv),
-                            std::string(name_sv), resp);
-      return 0;
-    }
-    if (resp.status == 404) return -ENOENT;
-    return map_s3_error("HEAD", key, resp);
+    // P28 live-matrix fix: S3 HEAD has zero response body, so conditional
+    // `If-None-Match` saves zero payload while returning headerless 304 on
+    // metadata-only `CopyObject REPLACE` mutations (chmod/chown/utime/xattr)
+    // whose content MD5 ETag is unchanged — permanently blinding peer mounts.
+    // Always issue an unconditional HEAD so `x-amz-meta-*` stays fresh after TTL.
+    return get_item(cached.id, out);
   }
 
   int resolve_path_direct(const DriveItem &base, std::string_view rel_path,
@@ -1440,6 +1558,28 @@ class S3Api final : public CloudApiBase {
       if (is_hex_md5(obj.etag)) {
         f.content_hash = to_lower_ascii(obj.etag);
       }
+      // P20 (P0-8): Hydrate symlink / special-file type from EarlyHttpPropertiesCache
+      // when available so readdir does not misreport known symlinks/FIFOs as DT_REG.
+      std::vector<EarlyHttpPropertiesCache::HeaderPair> cached_hdrs;
+      if (early_http_props_.get(obj.key, obj.etag, &cached_hdrs)) {
+        for (const auto &kv : cached_hdrs) {
+          std::string low = to_lower_ascii(kv.first);
+          if (low == "x-amz-meta-ossfs-symlink" && kv.second == "1") {
+            f.is_symlink = true;
+          } else if (low == "x-amz-meta-ossfs-symlink-target" &&
+                     !kv.second.empty()) {
+            f.is_symlink = true;
+            f.symlink_target = s3_url_decode(kv.second, false);
+          } else if (low == "x-amz-meta-ossfs-mode") {
+            uint64_t m = 0;
+            if (parse_u64_sv(kv.second, &m)) {
+              f.has_posix_mode = true;
+              f.posix_mode = static_cast<uint32_t>(m & (S_IFMT | 07777ULL));
+              if (S_ISLNK(f.posix_mode)) f.is_symlink = true;
+            }
+          }
+        }
+      }
       out->push_back(std::move(f));
     }
 
@@ -1479,16 +1619,15 @@ class S3Api final : public CloudApiBase {
       hdrs.push_back({"If-Match", quote_etag(item.version)});
     }
     const S3ChecksumMode csum_mode = parse_s3_checksum_mode(cfg_.s3_checksum_mode);
-    const bool verify_full_csum =
-        (csum_mode != S3ChecksumMode::kNone) && (offset == 0) &&
-        (want == item.size);
-    if (verify_full_csum) {
+    const bool request_csum = (csum_mode != S3ChecksumMode::kNone);
+    if (request_csum) {
       hdrs.push_back({"x-amz-checksum-mode", "ENABLED"});
     }
 
     struct ChecksumVerifySink final : public ResponseSink {
       ResponseSink *inner = nullptr;
       S3IncrementalChecksum hasher;
+      void *last_direct_buf = nullptr;
       ChecksumVerifySink(ResponseSink *s, S3ChecksumMode m)
           : inner(s), hasher(m) {}
       ssize_t write(const void *buf, size_t n) override {
@@ -1496,14 +1635,28 @@ class S3Api final : public CloudApiBase {
         if (r > 0) hasher.update(buf, static_cast<size_t>(r));
         return r;
       }
+      bool next_writable_span(void **buf, size_t *len) override {
+        if (!inner) return false;
+        if (!inner->next_writable_span(buf, len)) return false;
+        last_direct_buf = *buf;
+        return true;
+      }
+      void advance_written(size_t n) override {
+        if (last_direct_buf != nullptr && n > 0) {
+          hasher.update(last_direct_buf, n);
+          last_direct_buf = static_cast<uint8_t *>(last_direct_buf) + n;
+        }
+        if (inner) inner->advance_written(n);
+      }
       void reset() override {
+        last_direct_buf = nullptr;
         hasher = S3IncrementalChecksum(hasher.mode());
         if (inner) inner->reset();
       }
     };
     std::unique_ptr<ChecksumVerifySink> csum_sink;
     ResponseSink *use_sink = sink;
-    if (verify_full_csum) {
+    if (request_csum) {
       csum_sink = std::make_unique<ChecksumVerifySink>(sink, csum_mode);
       use_sink = csum_sink.get();
     }
@@ -1521,14 +1674,14 @@ class S3Api final : public CloudApiBase {
       return -ESTALE;
     }
     if (resp.status == 416) {
-      if (use_if_match) {
-        if (provider_shared_) {
-          provider_shared_->s3_conditional_read_stale.fetch_add(
-              1, std::memory_order_relaxed);
-        }
-        return -ESTALE;
+      // P20 (P0-7): Always signal -ESTALE on 416 RangeNotSatisfiable so caller
+      // invalidates stale id_cache metadata and propagates the new shrunken ETag
+      // instead of silently returning 0 with an outdated ETag.
+      if (provider_shared_) {
+        provider_shared_->s3_conditional_read_stale.fetch_add(
+            1, std::memory_order_relaxed);
       }
-      return 0;
+      return -ESTALE;
     }
     if (!resp.ok()) {
       return map_s3_error("GET", key, resp);
@@ -1542,11 +1695,18 @@ class S3Api final : public CloudApiBase {
       LOG_ERROR("s3 range validation failed for `: `", key, reason);
       return vr;
     }
-    if (csum_sink && resp.sink_bytes == want) {
+    if (csum_sink && resp.sink_bytes > 0) {
+      // Verify when the response covers the full object (either full GET 200
+      // or Content-Range bytes 0-(N-1)/N). On partial sub-ranges, S3 returns
+      // the whole-object checksum which cannot be compared against a slice
+      // unless a range-specific header is provided.
+      const uint64_t obj_total = drift_total > 0 ? drift_total : item.size;
+      const bool covers_full_object =
+          (resp.status == 200) ||
+          (offset == 0 && resp.sink_bytes == obj_total);
       std::string_view srv_csum = resp.header(s3_checksum_header_name(csum_mode));
-      // Ignore composite "-N" CRC32C checksums on full GET (composite requires
-      // per-part boundaries); verify exact single-object / FULL_OBJECT match.
-      if (!srv_csum.empty() && srv_csum.find('-') == std::string_view::npos) {
+      if (covers_full_object && !srv_csum.empty() &&
+          srv_csum.find('-') == std::string_view::npos) {
         std::string local_b64 = csum_sink->hasher.finalize_base64();
         if (srv_csum != local_b64) {
           LOG_ERROR(
@@ -1612,7 +1772,9 @@ class S3Api final : public CloudApiBase {
     return 0;
   }
 
-  // P18 (P1-1): S3 POSIX symlink object creation (compat or native mode).
+  // P18 (P1-1) / P20 (P0-8): S3 POSIX symlink object creation with conditional
+  // `If-None-Match: *` cold-overwrite protection, >1 KiB long-target body
+  // fallback (avoiding S3 2 KiB user-metadata ceiling), and uid/gid persistence.
   int create_symlink(const std::string &parent_id, std::string_view name,
                      std::string_view target, DriveItem *out) override {
     if (name.empty() || target.empty()) return -EINVAL;
@@ -1622,27 +1784,42 @@ class S3Api final : public CloudApiBase {
     const time_t now = time(nullptr);
     const bool native_mode =
         ascii_equals_ignore_case(cfg_.s3_symlink_mode, "native");
+    const std::string encoded_target = url_encode(target, /*keep_slash=*/false);
+    // S3 user-defined metadata total header size limit is 2 KiB; keep the
+    // encoded target header <= 1024 B and fall back to object body for longer
+    // paths (up to PATH_MAX 4096 B).
+    const bool target_in_header = (encoded_target.size() <= 1024);
+    const uint32_t cur_uid = static_cast<uint32_t>(::geteuid());
+    const uint32_t cur_gid = static_cast<uint32_t>(::getegid());
     std::vector<HttpHeader> hdrs = {
         {"Content-Type", "application/x-symlink"},
+        {"If-None-Match", "*"},
         {"x-amz-meta-ossfs-symlink", "1"},
-        {"x-amz-meta-ossfs-symlink-target",
-         url_encode(target, /*keep_slash=*/false)},
         {"x-amz-meta-ossfs-mode",
          std::to_string(static_cast<uint32_t>(S_IFLNK | 0777))},
+        {"x-amz-meta-ossfs-uid", std::to_string(cur_uid)},
+        {"x-amz-meta-ossfs-gid", std::to_string(cur_gid)},
         {"x-amz-meta-mtime", std::to_string(now)},
         {"x-amz-meta-btime", std::to_string(now)},
     };
-    if (native_mode) {
+    if (target_in_header) {
+      hdrs.push_back({"x-amz-meta-ossfs-symlink-target", encoded_target});
+    }
+    if (native_mode && target_in_header) {
       hdrs.push_back({"x-amz-meta-ossfs-symlink-mode", "native"});
     }
     maybe_add_storage_class(hdrs);
-    std::string body = native_mode ? std::string{} : std::string(target);
+    std::string body =
+        (native_mode && target_in_header) ? std::string{} : std::string(target);
     HttpResponse resp;
     int r = send_s3(HttpMethod::kPut, key, /*bucket_only=*/false, {}, hdrs,
                     body, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
                     /*allow_unsigned=*/true, nullptr, &resp);
     if (r < 0) return r;
-    if (!resp.ok()) return map_s3_error("PUT", key, resp);
+    if (!resp.ok()) {
+      if (resp.status == 412) return -EEXIST;
+      return map_s3_error("PUT", key, resp);
+    }
     std::string put_etag = strip_etag_quotes(resp.header("ETag"));
     early_http_props_.put(key, put_etag, extract_preserved_pairs(hdrs));
     if (out) {
@@ -1660,6 +1837,10 @@ class S3Api final : public CloudApiBase {
       it.btime = it.mtime;
       it.has_posix_mode = true;
       it.posix_mode = static_cast<uint32_t>(S_IFLNK | 0777);
+      it.has_posix_uid = true;
+      it.posix_uid = cur_uid;
+      it.has_posix_gid = true;
+      it.posix_gid = cur_gid;
       it.user_xattrs_loaded = true;
       it.storage_class = cfg_.s3_storage_class;
       *out = std::move(it);
@@ -1667,7 +1848,8 @@ class S3Api final : public CloudApiBase {
     return 0;
   }
 
-  // P18 (P1-1): S3 POSIX special file (FIFO / socket / char / block + st_rdev).
+  // P18 (P1-1) / P20 (P0-8): S3 POSIX special file (FIFO/socket/char/block)
+  // with conditional `If-None-Match: *` preventing silent cold-object overwrite.
   int create_special_file(const std::string &parent_id, std::string_view name,
                           mode_t mode, dev_t rdev, uid_t uid, gid_t gid,
                           DriveItem *out) override {
@@ -1678,6 +1860,7 @@ class S3Api final : public CloudApiBase {
     const time_t now = time(nullptr);
     std::vector<HttpHeader> hdrs = {
         {"Content-Type", "application/x-special"},
+        {"If-None-Match", "*"},
         {"x-amz-meta-ossfs-mode",
          std::to_string(static_cast<uint32_t>(mode & (S_IFMT | 07777)))},
         {"x-amz-meta-ossfs-rdev", std::to_string(static_cast<uint64_t>(rdev))},
@@ -1692,7 +1875,10 @@ class S3Api final : public CloudApiBase {
                     nullptr, 0, 0, nullptr, /*allow_retry=*/true,
                     /*allow_unsigned=*/false, nullptr, &resp);
     if (r < 0) return r;
-    if (!resp.ok()) return map_s3_error("PUT", key, resp);
+    if (!resp.ok()) {
+      if (resp.status == 412) return -EEXIST;
+      return map_s3_error("PUT", key, resp);
+    }
     std::string put_etag = strip_etag_quotes(resp.header("ETag"));
     early_http_props_.put(key, put_etag, extract_preserved_pairs(hdrs));
     if (out) {
@@ -1736,6 +1922,10 @@ class S3Api final : public CloudApiBase {
     if (!resp.ok()) return map_s3_error("HEAD", key, resp);
     *out = item_from_head(norm_id, std::string(parent_sv), std::string(name_sv),
                           resp);
+    // P27 (P1-4): Cache preserved HTTP headers from directory HEAD to eliminate
+    // duplicate HEAD on directory setxattr/removexattr/set_mtime!
+    early_http_props_.put(key, out->version,
+                          extract_preserved_pairs(resp.headers));
     out->is_dir = true;
     out->size = 0;
     return 0;
@@ -1765,9 +1955,10 @@ class S3Api final : public CloudApiBase {
     split_path(norm_id, &parent_sv, &name_sv);
     std::vector<HttpHeader> preserved;
     if (cfg_.s3_preserve_http_meta_on_replace) {
-      preserved = fetch_preserved_http_headers(
+      int phr = fetch_preserved_http_headers(
           item_id_to_key(norm_id), state ? state->cancel_token : nullptr,
-          item.version);
+          &preserved, item.version);
+      if (phr < 0) return phr;
     }
     return upload_object(norm_id, std::string(parent_sv), name_sv, src, out,
                          state, preserved);
@@ -1823,7 +2014,9 @@ class S3Api final : public CloudApiBase {
     std::string src_key = item_id_to_key(normalize_item_id(src.id));
     std::string dst_key = item_id_to_key(dst_id);
 
-    std::vector<HttpHeader> meta = fetch_preserved_http_headers(src_key, nullptr);
+    std::vector<HttpHeader> meta;
+    int phr = fetch_preserved_http_headers(src_key, nullptr, &meta);
+    if (phr < 0) return phr;
     meta.erase(
         std::remove_if(meta.begin(), meta.end(),
                        [](const HttpHeader &h) {
@@ -1852,6 +2045,10 @@ class S3Api final : public CloudApiBase {
         meta.push_back({"x-amz-meta-ossfs-hardlink-size",
                         std::to_string(src.size)});
       }
+    } else if (src.hardlink_role == "plain") {
+      // P23 (P0-9): Explicit non-empty role tombstone so S3 gateways never
+      // leave stale role metadata when demoting a lone surviving hardlink.
+      meta.push_back({HardlinkRegistry::kHdrRole, "plain"});
     }
     // P16-C1: Enforce exact URL-encoded 8 KiB wire-header budget before S3 RPC.
     {
@@ -1935,10 +2132,15 @@ class S3Api final : public CloudApiBase {
       // rename (x-amz-rename-source) when enabled, caching bucket-level
       // unsupported/denied state with backoff so unsupported S3 clusters pay
       // at most one probe instead of failing on every rename.
+      bool native_probe_denied = false;
+      bool native_used_cached_fallback = false;
+      bool native_was_probe = false;
       if (cfg_.s3_try_native_rename && provider_shared_) {
-        bool is_probe = false;
         auto dec = provider_shared_->s3_rename_cap.decide(cfg_.s3_bucket,
-                                                          &is_probe);
+                                                          &native_was_probe);
+        if (dec == RenameCapabilityCache::Decision::kFallbackCopyDelete) {
+          native_used_cached_fallback = true;
+        }
         if (dec == RenameCapabilityCache::Decision::kTryNative) {
           const std::string src_key = item_id_to_key(norm_src_id);
           const std::string dst_key = item_id_to_key(dst_id);
@@ -1975,19 +2177,56 @@ class S3Api final : public CloudApiBase {
                resp.status == 400)) {
             provider_shared_->s3_rename_cap.record_unsupported(cfg_.s3_bucket);
           } else if (nr == 0 && resp.status == 403) {
-            provider_shared_->s3_rename_cap.record_denied(cfg_.s3_bucket);
-          } else if (is_probe) {
+            native_probe_denied = true;
+          } else if (native_was_probe) {
             provider_shared_->s3_rename_cap.release_probe_without_update(
                 cfg_.s3_bucket);
           }
         }
       }
+      const bool is_hidden_dst =
+          (dst_id.find("/.ossfs2-hidden/") != std::string::npos);
+      if (is_hidden_dst && provider_shared_ &&
+          provider_shared_->s3_rename_cap.is_hidden_copy_frozen(
+              cfg_.s3_bucket)) {
+        if (native_probe_denied) {
+          provider_shared_->s3_rename_cap.release_probe_without_update(
+              cfg_.s3_bucket);
+        }
+        return -EACCES;
+      }
       DriveItem copied;
       int r = copy(item, target_parent, new_name, &copied);
-      if (r < 0) return r;
+      if (r < 0) {
+        if (provider_shared_) {
+          if (r == -EACCES && is_hidden_dst) {
+            provider_shared_->s3_rename_cap.record_hidden_copy_denied(
+                cfg_.s3_bucket);
+          }
+          if (native_probe_denied) {
+            provider_shared_->s3_rename_cap.release_probe_without_update(
+                cfg_.s3_bucket);
+          } else if (native_used_cached_fallback && r == -EACCES) {
+            provider_shared_->s3_rename_cap.cancel_revalidation(cfg_.s3_bucket);
+          }
+        }
+        return r;
+      }
       int dr = delete_single_key(item_id_to_key(norm_src_id));
       if (dr < 0 && dr != -ENOENT) {
-        LOG_WARN("s3 move: failed to delete source key after copy: err `", dr);
+        if (native_probe_denied && provider_shared_) {
+          provider_shared_->s3_rename_cap.release_probe_without_update(
+              cfg_.s3_bucket);
+        }
+        LOG_ERROR(
+            "s3 move: copy published dst ` but delete(src `) failed: err ` "
+            "(published_before_delete_error)",
+            dst_id, norm_src_id, dr);
+        if (out) *out = std::move(copied);
+        return dr;
+      }
+      if (native_probe_denied && provider_shared_) {
+        provider_shared_->s3_rename_cap.record_denied(cfg_.s3_bucket);
       }
       if (out) *out = std::move(copied);
       return 0;
@@ -2006,6 +2245,9 @@ class S3Api final : public CloudApiBase {
 
     bool has_src_marker = false;
     std::string src_marker_etag;
+    std::vector<std::pair<std::string, std::string>> nested_dir_markers;
+    std::unordered_map<std::string, std::pair<std::string, std::string>>
+        nested_dst_to_src;
     std::vector<std::pair<std::string, std::string>> child_moves;
     std::vector<std::string> child_src_keys;
     std::unordered_map<std::string, std::pair<uint64_t, std::string>> child_info;
@@ -2023,19 +2265,36 @@ class S3Api final : public CloudApiBase {
         continue;
       }
       std::string dk = dst_prefix + obj.key.substr(src_prefix.size());
+      // P23 (P0-2): Partition nested subdirectory markers (`*/`) out of leaf
+      // `child_moves` so DirectoryRenameScheduler creates them shallow-to-deep
+      // BEFORE child copies and deletes them deep-to-shallow AFTER children.
+      if (!obj.key.empty() && obj.key.back() == '/') {
+        nested_dst_to_src.emplace(dk, std::make_pair(obj.key, obj.etag));
+        nested_dir_markers.emplace_back(obj.key, std::move(dk));
+        continue;
+      }
       child_info.emplace(obj.key, std::make_pair(obj.size, obj.etag));
       child_src_keys.push_back(obj.key);
       child_moves.emplace_back(obj.key, std::move(dk));
     }
 
     auto create_dst_marker = [&](const std::string &dst_marker) -> int {
-      if (has_src_marker) {
-        return copy_single_key(src_prefix, dst_marker,
-                               /*replace_metadata=*/false, {}, nullptr, nullptr,
-                               src_marker_etag);
+      if (dst_marker == dst_prefix) {
+        if (has_src_marker) {
+          return copy_single_key(src_prefix, dst_marker,
+                                 /*replace_metadata=*/false, {}, nullptr,
+                                 nullptr, src_marker_etag);
+        }
+        DriveItem marker_out;
+        return create_folder(target_parent, new_name, &marker_out);
       }
-      DriveItem marker_out;
-      return create_folder(target_parent, new_name, &marker_out);
+      auto nit = nested_dst_to_src.find(dst_marker);
+      if (nit != nested_dst_to_src.end()) {
+        return copy_single_key(nit->second.first, dst_marker,
+                               /*replace_metadata=*/false, {}, nullptr,
+                               nullptr, nit->second.second);
+      }
+      return 0;
     };
 
     auto move_child = [&](const std::string &sk, const std::string &dk) -> int {
@@ -2057,22 +2316,32 @@ class S3Api final : public CloudApiBase {
                              nullptr, etag);
     };
 
-    auto delete_src_marker = [&](const std::string &src_marker) -> int {
-      if (!child_src_keys.empty()) {
-        int dr = delete_keys_batch(child_src_keys);
-        if (dr < 0) {
-          LOG_WARN("s3 dir move: failed to delete some source child keys under `: `",
-                   src_prefix, dr);
+    bool children_deleted = false;
+    auto delete_src_marker = [&](const std::string &marker_key) -> int {
+      int first_err = 0;
+      if (!children_deleted) {
+        children_deleted = true;
+        if (!child_src_keys.empty()) {
+          int dr = delete_keys_batch(child_src_keys);
+          if (dr < 0) {
+            LOG_WARN("s3 dir move: failed to delete some source child keys under `: `",
+                     src_prefix, dr);
+            first_err = dr;
+          }
         }
       }
-      if (has_src_marker && !src_marker.empty()) {
-        int mr = delete_single_key(src_marker);
+      if (marker_key == src_prefix && !has_src_marker) {
+        return first_err;
+      }
+      if (!marker_key.empty()) {
+        int mr = delete_single_key(marker_key);
         if (mr < 0 && mr != -ENOENT) {
           LOG_WARN("s3 dir move: failed to delete source marker `: `",
-                   src_marker, mr);
+                   marker_key, mr);
+          if (first_err == 0) first_err = mr;
         }
       }
-      return 0;
+      return first_err;
     };
 
     DirectoryRenameScheduler::ParallelRunFn parallel_run;
@@ -2097,9 +2366,13 @@ class S3Api final : public CloudApiBase {
 
     const size_t total_workers =
         std::clamp<size_t>(cfg_.upload_concurrency, 1, 64);
-    auto sched_res = DirectoryRenameScheduler::execute(
-        src_prefix, dst_prefix, child_moves, total_workers, create_dst_marker,
-        move_child, delete_src_marker, parallel_run);
+    const bool has_live_open =
+        DirectoryRenamePool::global().has_live_open_prefix(norm_src_id) ||
+        DirectoryRenamePool::global().has_live_open_prefix("/" + norm_src_id);
+    auto sched_res = DirectoryRenameScheduler::execute_with_nested_barriers(
+        src_prefix, dst_prefix, nested_dir_markers, child_moves, total_workers,
+        has_live_open, create_dst_marker, move_child, delete_src_marker,
+        &DirectoryRenamePool::global(), parallel_run);
     if (sched_res.err < 0) return sched_res.err;
     if (!child_moves.empty()) {
       OpAmplificationRecorder::global().record_rename_dir(child_moves.size());
@@ -2155,8 +2428,10 @@ class S3Api final : public CloudApiBase {
     // etc.), and automatically use UploadPartCopy multipart rewrite for objects
     // > multipart_copy_threshold_ (>5 GiB) with source ETag pinning.
     const std::string key = item_id_to_key(norm_id);
-    std::vector<HttpHeader> meta = fetch_preserved_http_headers(
-        key, nullptr, item.version, /*keep_mtime=*/true);
+    std::vector<HttpHeader> meta;
+    int phr = fetch_preserved_http_headers(key, nullptr, &meta, item.version,
+                                           /*keep_mtime=*/true);
+    if (phr < 0) return phr;
     meta.erase(std::remove_if(meta.begin(), meta.end(),
                               [](const HttpHeader &h) {
                                 return ascii_equals_ignore_case(
@@ -2228,8 +2503,10 @@ class S3Api final : public CloudApiBase {
       return true;
     };
 
-    std::vector<HttpHeader> meta = fetch_preserved_http_headers(
-        key, nullptr, item.version, /*keep_mtime=*/true);
+    std::vector<HttpHeader> meta;
+    int phr = fetch_preserved_http_headers(key, nullptr, &meta, item.version,
+                                           /*keep_mtime=*/true);
+    if (phr < 0) return phr;
     if (!has_header_ci(meta, "Content-Type")) {
       meta.push_back({"Content-Type", item.is_dir ? "application/x-directory"
                                                   : infer_mime_type(item.name)});
@@ -2381,6 +2658,23 @@ class S3Api final : public CloudApiBase {
                                      nullptr, &meta, item.version)
                 : copy_single_key(key, key, /*replace_metadata=*/true, meta,
                                   &new_etag, nullptr, item.version);
+    // P20 (P0-11): Implicit S3 directories have no zero-byte `/` marker yet so
+    // CopyObject returns -ENOENT. Materialize the `/` marker object via PUT
+    // carrying the updated metadata headers!
+    if (r == -ENOENT && item.is_dir) {
+      HttpResponse put_resp;
+      maybe_add_storage_class(meta);
+      r = send_s3(HttpMethod::kPut, key, /*bucket_only=*/false, {}, meta, {},
+                  nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                  /*allow_unsigned=*/false, nullptr, &put_resp);
+      if (r == 0) {
+        if (!put_resp.ok()) {
+          r = map_s3_error("PUT", key, put_resp);
+        } else {
+          new_etag = strip_etag_quotes(put_resp.header("ETag"));
+        }
+      }
+    }
     if (r < 0) return r;
     early_http_props_.put(key, new_etag, extract_preserved_pairs(meta));
 
@@ -2585,13 +2879,43 @@ class S3Api final : public CloudApiBase {
               const std::string &inline_body, UploadSource *body_source,
               uint64_t body_offset, uint64_t body_size, ResponseSink *sink,
               bool allow_retry, bool allow_unsigned_payload,
-              const CancelTokenPtr &cancel_token, HttpResponse *resp_out) {
+              const CancelTokenPtr &cancel_token, HttpResponse *resp_out,
+              uint64_t timeout_override_us = 0,
+              uint64_t connect_timeout_override_us = 0) {
     if (endpoints_.empty()) return -EINVAL;
-    // P18 (P1-10): 60s RemoteFastFail circuit breaker check before RPC.
-    if (int ff_err = fast_fail().check_before_rpc(); ff_err < 0) {
+    // P18 (P1-10) / P20 (P0-2): RAII HalfOpenProbeGuard guarantees the
+    // half-open probe flag is ALWAYS released on 5xx, non-trip errors,
+    // cancellation, or early return so the breaker can never deadlock open.
+    // P25 (P2-1): Track real backend RPC counts & 38-stage timing in send_s3().
+    OpRpcCounterScope::record_backend_rpc(1);
+    RequestStageTraceGuard stage_guard(RequestStage38::kRemoteFastFailCheck);
+    int ff_err = 0;
+    auto ff_guard = fast_fail().acquire_probe_guard(&ff_err);
+    if (ff_err < 0) {
       return ff_err;
     }
-    // P7-1: Foreground S3 RPC takes strict priority over idle pre-upload.
+    stage_guard.transition(RequestStage38::kCredsAcquire);
+    auto record_http_outcome = [&](const HttpResponse &resp) {
+      if (RemoteFastFail::is_success_status(resp.status)) {
+        fast_fail().record_success();
+        ff_guard.disarm();
+        return;
+      }
+      std::string err_code = s3_extract_error_code(resp.body);
+      if (RemoteFastFail::is_auth_failure_status(
+              resp.status, err_code, /*is_head=*/method == HttpMethod::kHead)) {
+        std::string_view req_id = resp.header("x-amz-request-id");
+        if (req_id.empty()) req_id = resp.header("x-oss-request-id");
+        std::string_view host_id = resp.header("x-amz-id-2");
+        fast_fail().record_hard_failure(-EACCES, req_id, host_id, err_code);
+        ff_guard.disarm();
+      }
+      // 5xx / 429 / other 4xx leave ff_guard armed so ~HalfOpenProbeGuard()
+      // releases half_open_probe_ without falsely calling record_success().
+    };
+    // P7-1 + P26 (P0-11): Foreground S3 RPC takes strict priority over idle
+    // pre-upload, EXCEPT when invoked by an IdlePreuploadScheduler worker
+    // itself (otherwise worker #1 pauses workers #2..N!).
     IdlePreuploadScheduler::ScopedOrdinaryOp fg_preupload_guard;
 
     // Pre-compute payload SHA-256 once so retries across endpoints reuse it.
@@ -2696,6 +3020,7 @@ class S3Api final : public CloudApiBase {
       S3SigV4Output sout;
       {
         SdkStageGuard sign_stage(SdkRequestStage::kHttpSign);
+        RequestStageTraceGuard sig_st(RequestStage38::kSigV4Sign);
         if (!s3_sign_v4(sin, &sout, key_ptr)) {
           return -EIO;
         }
@@ -2719,6 +3044,10 @@ class S3Api final : public CloudApiBase {
       req.follow_redirects = false;
       req.cancel_token = cancel_token;
       req.sink = sink;
+      if (timeout_override_us > 0) req.timeout_us = timeout_override_us;
+      if (connect_timeout_override_us > 0) {
+        req.connect_timeout_us = connect_timeout_override_us;
+      }
       // Zero-copy large inline bodies (>= 4 KiB) via stack IovecUploadSource
       // so 5-64 MiB S3 upload chunks are never copied into req.body.
       struct iovec inline_iov {};
@@ -2748,6 +3077,7 @@ class S3Api final : public CloudApiBase {
       int r = 0;
       {
         SdkStageGuard io_stage(SdkRequestStage::kHttpSend);
+        RequestStageTraceGuard io_st(RequestStage38::kHttpSendBody);
         r = execute(req, *resp_out, /*allow_retry=*/allow_retry && !multi_ep);
       }
       // P17 (P0-7): One-shot reactive refresh & re-sign on ExpiredToken /
@@ -2779,11 +3109,10 @@ class S3Api final : public CloudApiBase {
       }
       if (!multi_ep || !allow_retry) {
         if (r == 0) {
-          if (resp_out->status > 0 && resp_out->status < 500) {
-            fast_fail().record_success();
-          }
+          record_http_outcome(*resp_out);
         } else if (RemoteFastFail::is_trip_worthy_errno(r)) {
           fast_fail().record_hard_failure(r);
+          ff_guard.disarm();
         }
         return r;
       }
@@ -2792,6 +3121,7 @@ class S3Api final : public CloudApiBase {
         if (attempt >= outer_max || !is_retryable_s3_errno(r)) {
           if (RemoteFastFail::is_trip_worthy_errno(r)) {
             fast_fail().record_hard_failure(r);
+            ff_guard.disarm();
           }
           return r;
         }
@@ -2824,9 +3154,7 @@ class S3Api final : public CloudApiBase {
         }
         continue;
       }
-      if (resp_out->status > 0 && resp_out->status < 500) {
-        fast_fail().record_success();
-      }
+      record_http_outcome(*resp_out);
       return 0;
     }
   }
@@ -2842,6 +3170,20 @@ class S3Api final : public CloudApiBase {
     uint64_t cl = 0;
     if (parse_u64_sv(resp.header("Content-Length"), &cl)) {
       it.size = cl;
+    }
+    // P24 (P1-11, TosFuse): Recognize 0-byte non-slash directory markers with
+    // Content-Type: application/x-directory or httpd/unix-directory.
+    if (it.size == 0) {
+      std::string_view ct = resp.header("Content-Type");
+      size_t semi = ct.find(';');
+      if (semi != std::string_view::npos) ct = ct.substr(0, semi);
+      while (!ct.empty() && (ct.back() == ' ' || ct.back() == '\t')) {
+        ct.remove_suffix(1);
+      }
+      if (ascii_equals_ignore_case(ct, "application/x-directory") ||
+          ascii_equals_ignore_case(ct, "httpd/unix-directory")) {
+        it.is_dir = true;
+      }
     }
     std::string raw_etag = strip_etag_quotes(resp.header("ETag"));
     it.version = raw_etag;
@@ -2875,7 +3217,7 @@ class S3Api final : public CloudApiBase {
     std::string_view hl_refs = resp.header(HardlinkRegistry::kHdrRefs);
     std::string_view hl_role = resp.header(HardlinkRegistry::kHdrRole);
     std::string_view hl_anchor = resp.header(HardlinkRegistry::kHdrAnchor);
-    if (!hl_group.empty() && !hl_refs.empty()) {
+    if (!hl_group.empty() && !hl_refs.empty() && hl_role != "plain") {
       it.hardlink_group.assign(hl_group.data(), hl_group.size());
       it.hardlink_role.assign(hl_role.data(), hl_role.size());
       it.hardlink_anchor.assign(hl_anchor.data(), hl_anchor.size());
@@ -3028,35 +3370,45 @@ class S3Api final : public CloudApiBase {
     return out;
   }
 
-  std::vector<HttpHeader> fetch_preserved_http_headers(
+  // P23 (P0-5): Fail-closed preserved HTTP header fetcher backed by
+  // TruncateRewriteContext (9 HTTP properties + user metadata). Returns 0 with
+  // empty `*out` ONLY when remote confirms HTTP 404; propagates transient
+  // 5xx/429/403/network errors so callers NEVER wipe existing xattrs/POSIX meta!
+  int fetch_preserved_http_headers(
       const std::string &key, const CancelTokenPtr &cancel_token,
-      std::string_view expected_etag = {}, bool keep_mtime = false) {
-    auto finalize_headers =
-        [keep_mtime](
+      std::vector<HttpHeader> *out, std::string_view expected_etag = {},
+      bool keep_mtime = false) {
+    if (!out) return -EINVAL;
+    out->clear();
+    auto materialize_from_pairs =
+        [keep_mtime, out](
             const std::vector<EarlyHttpPropertiesCache::HeaderPair> &pairs) {
-          std::vector<HttpHeader> out;
-          out.reserve(pairs.size());
-          for (const auto &kv : pairs) {
-            if (!keep_mtime &&
-                ascii_equals_ignore_case(kv.first, "x-amz-meta-mtime")) {
-              continue;
-            }
-            out.push_back(HttpHeader{kv.first, kv.second});
+          TruncateRewriteContext ctx =
+              TruncateRewriteContext::from_headers(pairs);
+          auto hdrs = ctx.to_headers(keep_mtime);
+          out->reserve(hdrs.size());
+          for (auto &kv : hdrs) {
+            out->push_back(HttpHeader{std::move(kv.first), std::move(kv.second)});
           }
-          return out;
         };
     std::vector<EarlyHttpPropertiesCache::HeaderPair> cached;
     if (early_http_props_.get(key, expected_etag, &cached)) {
-      return finalize_headers(cached);
+      materialize_from_pairs(cached);
+      return 0;
     }
     HttpResponse resp;
     int r = send_s3(HttpMethod::kHead, key, /*bucket_only=*/false, {}, {}, {},
                     nullptr, 0, 0, nullptr, /*allow_retry=*/true,
                     /*allow_unsigned=*/false, cancel_token, &resp);
-    if (r < 0 || !resp.ok()) return {};
+    if (r < 0) return r;
+    if (resp.status == 404) return 0;
+    if (!resp.ok()) {
+      return map_s3_error("HEAD", key, resp);
+    }
     auto pairs = extract_preserved_pairs(resp.headers);
     early_http_props_.put(key, strip_etag_quotes(resp.header("ETag")), pairs);
-    return finalize_headers(pairs);
+    materialize_from_pairs(pairs);
+    return 0;
   }
 
   bool verify_ambiguous_complete(const std::string &key, uint64_t expected_size,
@@ -3070,6 +3422,14 @@ class S3Api final : public CloudApiBase {
                      nullptr, 0, 0, nullptr, /*allow_retry=*/true,
                      /*allow_unsigned=*/false, cancel_token, &head_resp);
     if (hr < 0 || !head_resp.ok()) return false;
+    // P28 (P2-5): Reject directory markers or symlinks if a concurrent writer
+    // replaced the key with a non-regular object.
+    const std::string_view ctype = head_resp.header("Content-Type");
+    if (ascii_equals_ignore_case(ctype, "application/x-directory") ||
+        ascii_equals_ignore_case(ctype, "application/x-symlink") ||
+        head_resp.header("x-amz-meta-ossfs-symlink") == "1") {
+      return false;
+    }
     uint64_t remote_size = 0;
     if (!parse_u64_sv(head_resp.header("Content-Length"), &remote_size) ||
         remote_size != expected_size) {
@@ -3154,10 +3514,28 @@ class S3Api final : public CloudApiBase {
                                      const HttpResponse &resp,
                                      const std::string &expected_b64,
                                      std::string_view op,
-                                     std::string_view key) {
+                                     std::string_view key,
+                                     bool require_echo = false) {
     if (mode == S3ChecksumMode::kNone || expected_b64.empty()) return true;
     std::string_view echoed = resp.header(s3_checksum_header_name(mode));
-    if (echoed.empty()) return true;
+    if (echoed.empty()) {
+      std::string xml_echo =
+          s3_extract_xml_tag(resp.body, s3_checksum_xml_tag(mode));
+      if (!xml_echo.empty()) {
+        if (xml_echo != expected_b64) {
+          LOG_ERROR("s3 ` XML checksum mismatch for `: sent=` echoed=`", op, key,
+                    expected_b64, xml_echo);
+          return false;
+        }
+        return true;
+      }
+      if (require_echo) {
+        LOG_ERROR("s3 ` missing echoed checksum header ` for `", op,
+                  s3_checksum_header_name(mode), key);
+        return false;
+      }
+      return true;
+    }
     if (echoed != expected_b64) {
       LOG_ERROR("s3 ` checksum mismatch for `: sent=` echoed=`", op, key,
                 expected_b64, echoed);
@@ -3177,6 +3555,9 @@ class S3Api final : public CloudApiBase {
     std::vector<HttpHeader> hdrs = preserved_hdrs;
     if (!has_header_ci(hdrs, "Content-Type")) {
       hdrs.push_back({"Content-Type", infer_mime_type(name)});
+    }
+    if (!has_header_ci(hdrs, "x-amz-meta-mtime")) {
+      hdrs.push_back({"x-amz-meta-mtime", std::to_string(now)});
     }
     if (!has_header_ci(hdrs, "x-amz-meta-btime")) {
       hdrs.push_back({"x-amz-meta-btime", std::to_string(now)});
@@ -3243,6 +3624,9 @@ class S3Api final : public CloudApiBase {
     std::vector<HttpHeader> hdrs = preserved_hdrs;
     if (!has_header_ci(hdrs, "Content-Type")) {
       hdrs.push_back({"Content-Type", infer_mime_type(name)});
+    }
+    if (!has_header_ci(hdrs, "x-amz-meta-mtime")) {
+      hdrs.push_back({"x-amz-meta-mtime", std::to_string(now)});
     }
     if (!has_header_ci(hdrs, "x-amz-meta-btime")) {
       hdrs.push_back({"x-amz-meta-btime", std::to_string(now)});
@@ -3592,7 +3976,8 @@ class S3Api final : public CloudApiBase {
                              uint64_t range_start, uint64_t range_end_inclusive,
                              const CancelTokenPtr &cancel,
                              std::string *etag_out,
-                             std::string_view src_etag = {}) {
+                             std::string_view src_etag = {},
+                             PartChecksumInfo *csum_out = nullptr) {
     SdkStageGuard stage(SdkRequestStage::kUploadPart);
     if (range_end_inclusive < range_start) return -EINVAL;
     std::string copy_src = "/" + url_encode(cfg_.s3_bucket, false) + "/" +
@@ -3622,6 +4007,36 @@ class S3Api final : public CloudApiBase {
     if (et.empty()) et = strip_etag_quotes(resp.header("ETag"));
     if (et.empty()) return -EIO;
     if (etag_out) *etag_out = std::move(et);
+    if (csum_out) {
+      *csum_out = PartChecksumInfo{};
+      csum_out->len = range_end_inclusive - range_start + 1ULL;
+      const S3ChecksumMode csum_mode =
+          parse_s3_checksum_mode(cfg_.s3_checksum_mode);
+      if (csum_mode != S3ChecksumMode::kNone) {
+        std::string b64 =
+            s3_extract_xml_tag(resp.body, s3_checksum_xml_tag(csum_mode));
+        if (b64.empty()) {
+          std::string_view hdr_v =
+              resp.header(s3_checksum_header_name(csum_mode));
+          b64.assign(hdr_v.data(), hdr_v.size());
+        }
+        if (!b64.empty()) {
+          bool decoded_ok = true;
+          if (csum_mode == S3ChecksumMode::kCrc32c) {
+            decoded_ok = crc32c_from_base64(b64, &csum_out->crc32c);
+          } else if (csum_mode == S3ChecksumMode::kCrc64Nvme) {
+            decoded_ok = crc64nvme_from_base64(b64, &csum_out->crc64nvme);
+          }
+          if (decoded_ok) {
+            csum_out->b64 = b64;
+          } else {
+            csum_out->b64.clear();
+            csum_out->crc32c = 0;
+            csum_out->crc64nvme = 0;
+          }
+        }
+      }
+    }
     if (provider_shared_) {
       provider_shared_->s3_multipart_part_copies.fetch_add(
           1, std::memory_order_relaxed);
@@ -3655,17 +4070,20 @@ class S3Api final : public CloudApiBase {
     std::string upload_id;
     std::string token =
         cfg_.s3_verify_ambiguous_complete ? next_upload_token() : std::string();
-    std::vector<HttpHeader> preserved =
-        override_preserved
-            ? *override_preserved
-            : (cfg_.s3_preserve_http_meta_on_replace
-                   ? fetch_preserved_http_headers(src_key, nullptr, src_etag)
-                   : std::vector<HttpHeader>{});
+    std::vector<HttpHeader> preserved;
+    if (override_preserved) {
+      preserved = *override_preserved;
+    } else if (cfg_.s3_preserve_http_meta_on_replace) {
+      int phr = fetch_preserved_http_headers(src_key, nullptr, &preserved,
+                                             src_etag);
+      if (phr < 0) return phr;
+    }
     int r = initiate_multipart(dst_key, dst_name, time(nullptr), token,
                                preserved, nullptr, &upload_id);
     if (r < 0) return r;
 
     std::vector<std::string> part_etags(num_parts);
+    std::vector<PartChecksumInfo> part_csums(num_parts);
     const size_t workers = std::min<size_t>(
         num_parts, std::clamp<size_t>(cfg_.upload_concurrency, 1, 16));
     if (workers <= 1 || photon::CURRENT == nullptr) {
@@ -3674,7 +4092,8 @@ class S3Api final : public CloudApiBase {
         uint64_t end = std::min<uint64_t>(start + part_sz, total_size) - 1;
         r = upload_part_copy_range(src_key, dst_key, upload_id,
                                    static_cast<uint32_t>(i + 1), start, end,
-                                   nullptr, &part_etags[i], src_etag);
+                                   nullptr, &part_etags[i], src_etag,
+                                   &part_csums[i]);
         if (r < 0) {
           abort_multipart(dst_key, upload_id);
           return r;
@@ -3697,7 +4116,7 @@ class S3Api final : public CloudApiBase {
             int pr = upload_part_copy_range(src_key, dst_key, upload_id,
                                             static_cast<uint32_t>(i + 1), start,
                                             end, nullptr, &part_etags[i],
-                                            src_etag);
+                                            src_etag, &part_csums[i]);
             if (pr < 0) {
               int expected = 0;
               first_err.compare_exchange_strong(expected, pr,
@@ -3717,9 +4136,16 @@ class S3Api final : public CloudApiBase {
       }
     }
 
+    bool all_have_csum = !part_csums.empty();
+    for (const auto &pc : part_csums) {
+      if (pc.b64.empty()) {
+        all_have_csum = false;
+        break;
+      }
+    }
     std::string final_etag;
-    r = complete_multipart(dst_key, upload_id, part_etags, nullptr,
-                           &final_etag);
+    r = complete_multipart(dst_key, upload_id, part_etags, nullptr, &final_etag,
+                           all_have_csum ? &part_csums : nullptr);
     if (r < 0 && cfg_.s3_verify_ambiguous_complete &&
         is_ambiguous_complete_error(r)) {
       if (verify_ambiguous_complete(dst_key, total_size, token, part_etags,
@@ -3752,10 +4178,11 @@ class S3Api final : public CloudApiBase {
     std::string key = item_id_to_key(norm);
     std::string token =
         cfg_.s3_verify_ambiguous_complete ? next_upload_token() : std::string();
-    std::vector<HttpHeader> preserved =
-        cfg_.s3_preserve_http_meta_on_replace
-            ? fetch_preserved_http_headers(key, nullptr)
-            : std::vector<HttpHeader>{};
+    std::vector<HttpHeader> preserved;
+    if (cfg_.s3_preserve_http_meta_on_replace) {
+      int phr = fetch_preserved_http_headers(key, nullptr, &preserved);
+      if (phr < 0) return phr;
+    }
     std::string uid;
     int r = initiate_multipart(key, nsv, time(nullptr), token, preserved,
                                nullptr, &uid);
@@ -3771,8 +4198,14 @@ class S3Api final : public CloudApiBase {
                             UploadSource *src, uint64_t offset, uint64_t len,
                             std::string *etag_out) override {
     if (!src || len == 0) return -EINVAL;
-    return upload_multipart_part(key, upload_id, part_num, {}, src, offset, len,
-                                 nullptr, etag_out);
+    PartChecksumInfo pcsum;
+    int r = upload_multipart_part(key, upload_id, part_num, {}, src, offset,
+                                  len, nullptr, etag_out, &pcsum);
+    if (r == 0 && !pcsum.b64.empty()) {
+      std::lock_guard<std::mutex> lk(mpu_csum_mu_);
+      mpu_part_csums_[upload_id][part_num] = std::move(pcsum);
+    }
+    return r;
   }
 
   int s3_upload_part_copy(const std::string &src_key,
@@ -3780,9 +4213,15 @@ class S3Api final : public CloudApiBase {
                           const std::string &upload_id, uint32_t part_num,
                           uint64_t range_start, uint64_t range_end_inclusive,
                           std::string *etag_out) override {
-    return upload_part_copy_range(src_key, dst_key, upload_id, part_num,
-                                  range_start, range_end_inclusive, nullptr,
-                                  etag_out);
+    PartChecksumInfo pcsum;
+    int r = upload_part_copy_range(src_key, dst_key, upload_id, part_num,
+                                   range_start, range_end_inclusive, nullptr,
+                                   etag_out, {}, &pcsum);
+    if (r == 0 && !pcsum.b64.empty()) {
+      std::lock_guard<std::mutex> lk(mpu_csum_mu_);
+      mpu_part_csums_[upload_id][part_num] = std::move(pcsum);
+    }
+    return r;
   }
 
   int s3_complete_multipart(const std::string &key,
@@ -3791,8 +4230,28 @@ class S3Api final : public CloudApiBase {
                             uint64_t total_size,
                             const std::vector<std::string> &part_etags,
                             std::string *final_etag_out) override {
+    std::vector<PartChecksumInfo> ordered_csums;
+    bool have_all_csums = false;
+    {
+      std::lock_guard<std::mutex> lk(mpu_csum_mu_);
+      auto it = mpu_part_csums_.find(upload_id);
+      if (it != mpu_part_csums_.end() && !part_etags.empty()) {
+        have_all_csums = true;
+        ordered_csums.reserve(part_etags.size());
+        for (size_t i = 0; i < part_etags.size(); ++i) {
+          auto pit = it->second.find(static_cast<uint32_t>(i + 1));
+          if (pit == it->second.end() || pit->second.b64.empty()) {
+            have_all_csums = false;
+            ordered_csums.clear();
+            break;
+          }
+          ordered_csums.push_back(pit->second);
+        }
+      }
+    }
     std::string et;
-    int r = complete_multipart(key, upload_id, part_etags, nullptr, &et);
+    int r = complete_multipart(key, upload_id, part_etags, nullptr, &et,
+                               have_all_csums ? &ordered_csums : nullptr);
     if (r < 0 && cfg_.s3_verify_ambiguous_complete &&
         is_ambiguous_complete_error(r)) {
       if (verify_ambiguous_complete(key, total_size, upload_token, part_etags,
@@ -3800,13 +4259,29 @@ class S3Api final : public CloudApiBase {
         r = 0;
       }
     }
-    if (r < 0) return r;
+    // Always clean up mpu_part_csums_ after complete attempt so failed
+    // completions that aren't explicitly aborted cannot leak entries.
+    {
+      std::lock_guard<std::mutex> lk(mpu_csum_mu_);
+      mpu_part_csums_.erase(upload_id);
+    }
+    if (r < 0) {
+      // P26 (P0-2): Abort failed multipart upload after ambiguous-complete
+      // verification has confirmed the object was not committed so orphan
+      // multiparts never leak indefinitely on S3.
+      abort_multipart(key, upload_id);
+      return r;
+    }
     if (final_etag_out) *final_etag_out = std::move(et);
     return 0;
   }
 
   int s3_abort_multipart(const std::string &key,
                          const std::string &upload_id) override {
+    {
+      std::lock_guard<std::mutex> lk(mpu_csum_mu_);
+      mpu_part_csums_.erase(upload_id);
+    }
     abort_multipart(key, upload_id);
     return 0;
   }
@@ -3820,6 +4295,7 @@ class S3Api final : public CloudApiBase {
     std::string copy_src = "/" + url_encode(cfg_.s3_bucket, false) + "/" +
                            url_encode(src_key, /*keep_slash=*/true);
     std::vector<HttpHeader> hdrs = extra_meta;
+    maybe_add_storage_class(hdrs);
     hdrs.push_back({"x-amz-copy-source", copy_src});
     if (replace_metadata) {
       hdrs.push_back({"x-amz-metadata-directive", "REPLACE"});
@@ -3957,6 +4433,20 @@ class S3Api final : public CloudApiBase {
     return false;
   }
 
+  // P26 (P0-13): Retry transient S3 HTTP 200 XML `<Error>` bodies (e.g.
+  // InternalError / SlowDown / ServiceUnavailable returned mid-stream by
+  // CopyObject / UploadPartCopy). Non-idempotent CompleteMultipartUpload passes
+  // `allow_retry = false` so it is never retried.
+  bool is_retryable(const HttpResponse &resp) const override {
+    if (CloudApiBase::is_retryable(resp)) return true;
+    if (resp.status == 200 && !resp.body.empty() &&
+        resp.body.find("<Error>") != std::string::npos) {
+      std::string code = s3_extract_error_code(resp.body);
+      return is_retryable_s3_200_error_code(code);
+    }
+    return false;
+  }
+
   bool is_rate_limited(const HttpResponse &resp) const override {
     if (resp.status == 429) return true;
     if (resp.status == 503 && !resp.body.empty()) {
@@ -4014,7 +4504,8 @@ class S3Api final : public CloudApiBase {
     std::string host_id =
         host_id_sv.empty() ? s3_extract_xml_tag(resp.body, "HostId")
                            : std::string(host_id_sv);
-    int err = map_s3_error_code(code, resp.status);
+    int err = (resp.status == 431) ? -E2BIG
+                                   : map_s3_error_code(code, resp.status);
     if (!req_id.empty() || !host_id.empty() || !code.empty()) {
       fast_fail().record_request_diagnostics(req_id, host_id, code);
     }
@@ -4043,6 +4534,9 @@ class S3Api final : public CloudApiBase {
   uint64_t test_part_size_override_ = 0;
 
   std::mutex key_mu_;
+  std::mutex mpu_csum_mu_;
+  std::unordered_map<std::string, std::map<uint32_t, PartChecksumInfo>>
+      mpu_part_csums_;
   std::string cached_date_stamp_;
   uint64_t cached_cred_hash_ = 0;
   uint8_t cached_signing_key_[32] = {};
@@ -4053,6 +4547,8 @@ class S3Api final : public CloudApiBase {
   std::atomic<time_t> next_cred_refresh_at_{0};
   EarlyHttpPropertiesCache early_http_props_;
   S3SseManager sse_mgr_;
+  std::atomic<int> versioning_check_result_{0};
+  std::atomic<bool> root_probed_once_{false};
 };
 
 class S3StreamingUploadHandle final : public StreamingUploadHandle {
@@ -4518,7 +5014,8 @@ int S3Api::begin_streaming_upload(
   const std::string key = item_id_to_key(item_id);
   std::vector<HttpHeader> preserved;
   if (is_replace && cfg_.s3_preserve_http_meta_on_replace) {
-    preserved = fetch_preserved_http_headers(key, nullptr);
+    int phr = fetch_preserved_http_headers(key, nullptr, &preserved);
+    if (phr < 0) return phr;
   }
   uint64_t csz = streaming_chunk_size(chunk_size_hint);
   *handle_out = std::make_unique<S3StreamingUploadHandle>(

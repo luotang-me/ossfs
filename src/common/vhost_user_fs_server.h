@@ -52,6 +52,9 @@ class VhostUserFsServer : public IFuseTransport {
     uint64_t notifications_sent = 0;
     uint64_t qos_backpressure_events = 0;
     uint64_t qos_unmount_rejects = 0;
+    uint64_t rearm_kick_calls = 0;
+    uint64_t backpressure_wake_signals = 0;
+    uint64_t disconnect_resets = 0;
     uint64_t bytes_in = 0;
     uint64_t bytes_out = 0;
     uint64_t errors = 0;
@@ -72,6 +75,17 @@ class VhostUserFsServer : public IFuseTransport {
             FuseIovHandler iov_handler = nullptr,
             bool enable_notification_queue = false);
 
+  void set_access_policy(bool allow_other, bool allow_root,
+                         uint32_t mount_uid) {
+    allow_other_ = allow_other;
+    allow_root_ = allow_root;
+    mount_uid_ = mount_uid;
+    if (transport_) {
+      transport_->dispatcher().set_access_policy(allow_other, allow_root,
+                                                 mount_uid);
+    }
+  }
+
   void stop() override;
 
   bool notify_inval_inode(uint64_t nodeid, int64_t off, int64_t len) override;
@@ -88,6 +102,9 @@ class VhostUserFsServer : public IFuseTransport {
   bool consume_resend_notify_pending();
   void set_mount_inflight_limit(uint64_t lim);
   void begin_unmount_drain();
+  static void set_global_inflight_limit(uint64_t lim) {
+    VhostInflightQos::set_global_limit(lim);
+  }
 
   FuseTransportKind transport_kind() const override {
     return FuseTransportKind::kVhostUser;
@@ -124,6 +141,9 @@ class VhostUserFsServer : public IFuseTransport {
   int stop_fd_ = -1;
 
   std::unique_ptr<VhostUserFsTransport> transport_;
+  bool allow_other_ = true;
+  bool allow_root_ = false;
+  uint32_t mount_uid_ = 0;
   AsyncSubmitFn async_submit_;
   VhostUserFsTransport::DeviceStateSaveFn save_state_cb_;
   VhostUserFsTransport::DeviceStateLoadFn load_state_cb_;
@@ -132,6 +152,7 @@ class VhostUserFsServer : public IFuseTransport {
   std::atomic<bool> running_{false};
   std::atomic<bool> client_connected_{false};
   std::atomic<uint64_t> client_sessions_{0};
+  std::atomic<uint64_t> rearm_kick_calls_{0};
   std::thread ctrl_thread_;
 };
 

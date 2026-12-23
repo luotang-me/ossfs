@@ -14,11 +14,16 @@
  * limitations under the License.
  */
 
+#include <errno.h>
+#include <fcntl.h>
 #include <photon/ecosystem/simple_dom.h>
 #include <photon/thread/thread.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <random>
 
 #include "common/logger.h"
@@ -50,6 +55,67 @@ int CredentialsParser::from_json(const std::string &body, Result &out) {
 
 time_t CredentialsParser::expiration_to_time(std::string_view expiration) {
   return parse_iso8601_time(expiration);
+}
+
+int CredentialsParser::read_file_safe(const std::string &path,
+                                      std::string *body_out,
+                                      std::string *err_out, size_t max_bytes) {
+  if (path.empty() || !body_out) {
+    if (err_out) *err_out = "invalid credentials path";
+    return -EINVAL;
+  }
+  body_out->clear();
+  int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    int e = -errno;
+    if (err_out) {
+      *err_out = "open(" + path + ") failed: " + std::string(strerror(-e));
+    }
+    return e;
+  }
+  struct stat st {};
+  if (::fstat(fd, &st) != 0) {
+    int e = -errno;
+    ::close(fd);
+    if (err_out) *err_out = "fstat failed";
+    return e;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    ::close(fd);
+    if (err_out) {
+      *err_out = "credentials path is not a regular file (rejected FIFO/device/dir): " +
+                 path;
+    }
+    return -EINVAL;
+  }
+  if (static_cast<uint64_t>(st.st_size) > max_bytes) {
+    ::close(fd);
+    if (err_out) *err_out = "credentials file exceeds size limit";
+    return -EFBIG;
+  }
+  std::string buf;
+  buf.reserve(static_cast<size_t>(st.st_size) + 1);
+  char chunk[4096];
+  while (buf.size() <= max_bytes) {
+    ssize_t n = ::read(fd, chunk, sizeof(chunk));
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) {
+      int e = -errno;
+      ::close(fd);
+      if (err_out) *err_out = "read failed";
+      return e;
+    }
+    if (n == 0) break;
+    if (buf.size() + static_cast<size_t>(n) > max_bytes) {
+      ::close(fd);
+      if (err_out) *err_out = "credentials file grew past size limit";
+      return -EFBIG;
+    }
+    buf.append(chunk, static_cast<size_t>(n));
+  }
+  ::close(fd);
+  *body_out = std::move(buf);
+  return 0;
 }
 
 namespace {
@@ -164,6 +230,9 @@ CredentialsProvider::CredentialsInfo CredentialsProvider::refresh_credentials(
   ObjCredentials new_creds;
   time_t new_expiration = 0;
   if (!fetch_creds_with_retry(new_creds, new_expiration)) {
+    if (log_dedup_.should_log_failure("fetch_failed")) {
+      LOG_WARN("credentials refresh failed to fetch credentials");
+    }
     return {nullptr, retry_strategy_->next_failure_interval_usec()};
   }
 
@@ -171,10 +240,18 @@ CredentialsProvider::CredentialsInfo CredentialsProvider::refresh_credentials(
 
   if ((force || changed || current_expiration_ != new_expiration) &&
       !validator(new_creds)) {
+    if (log_dedup_.should_log_failure("validation_failed")) {
+      LOG_WARN("credentials refresh failed validation");
+    }
     current_expiration_ = 0;
     return {nullptr, retry_strategy_->next_failure_interval_usec()};
   }
 
+  uint64_t suppressed = 0;
+  if (log_dedup_.should_log_recovery(&suppressed)) {
+    LOG_INFO("credentials refresh recovered (suppressed ` duplicate failure logs)",
+             suppressed);
+  }
   current_creds_ = new_creds;
   current_expiration_ = new_expiration;
   retry_strategy_->on_success();

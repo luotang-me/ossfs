@@ -36,6 +36,9 @@ class IWriter {
                          struct fuse_bufvec *bufv, std::string *wpath) = 0;
   virtual int flush() = 0;
   virtual int truncate(uint64_t new_size) = 0;
+  virtual int fallocate_mode(int /*mode*/, off_t /*offset*/, off_t /*length*/) {
+    return -EOPNOTSUPP;
+  }
 
   virtual void close() = 0;
 
@@ -54,6 +57,13 @@ class IWriter {
 uint64_t calc_random_write_part_size(uint64_t file_size,
                                      uint64_t base_part_size,
                                      uint64_t chunk_size);
+
+// P21 (P1-2, TosFuse SyncForUpload / DropPageCacheAfterUpload):
+// Flushes staged dirty range outside pwrite()'s hot inode lock with EINTR retry
+// and strict error propagation, then evicts uploaded pages from host PageCache.
+int sync_staging_for_upload(int fd, off_t off, size_t len, bool write_through);
+void drop_staging_page_cache_after_upload(int fd, off_t off, size_t len,
+                                          bool force = false);
 
 std::unique_ptr<IWriter> create_oss_writer(OssFs *fs, std::string_view path,
                                            FileInode *inode, int flags,

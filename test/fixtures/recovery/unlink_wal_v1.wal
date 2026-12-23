@@ -1,0 +1,3 @@
+PREPARE /bucket/.ossfs_hidden/committed_obj_v1
+COMMIT /bucket/.ossfs_hidden/committed_obj_v1
+PREPARE /bucket/.ossfs_hidden/orphan_obj_v1

@@ -643,7 +643,7 @@ TEST(CloudDriveTransportTest, PhotonDirectIovecSinkAndZeroCopySendfileSplice) {
     EXPECT_EQ(st.direct_iov_bytes, kPayloadSize);
   }
 
-  // 2. P0 Direct IovecSink overflow still returns -EIO cleanly.
+  // 2. P0/P26 Direct IovecSink overflow returns non-retryable -EMSGSIZE cleanly.
   {
     std::string tiny(1024, '\0');
     struct iovec iov {
@@ -655,7 +655,7 @@ TEST(CloudDriveTransportTest, PhotonDirectIovecSinkAndZeroCopySendfileSplice) {
     req.url = "http://127.0.0.1:" + std::to_string(port) + "/big";
     req.sink = &sink;
     HttpResponse resp;
-    EXPECT_EQ(transport.send(req, resp), -EIO);
+    EXPECT_EQ(transport.send(req, resp), -EMSGSIZE);
   }
 
   // 3. P0 Zero-extra-copy IovecUploadSource via writev().

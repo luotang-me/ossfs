@@ -84,13 +84,66 @@ bool OssDirHandle::out_of_order(off_t off, bool *is_offset_tuned) {
     return false;
   }
   if (session_cache_ && off >= 0) {
-    uint64_t page_off = 0;
-    std::string tok;
-    if (session_cache_->find_page_token(static_cast<uint64_t>(off), &page_off,
-                                        &tok)) {
-      LOG_DEBUG(
-          "[ReadDirSessionCache] out-of-order seek off=` matched page token at off=`",
-          off, page_off);
+    const off_t dirty_cnt = static_cast<off_t>(dirty_children_.size());
+    if (off >= dirty_cnt) {
+      const uint64_t target_remote_off = static_cast<uint64_t>(off - dirty_cnt);
+      uint64_t page_off = 0;
+      std::string tok;
+      if (session_cache_->find_page_token(target_remote_off, &page_off, &tok) &&
+          !tok.empty() && page_off <= target_remote_off) {
+        // P21 (P1-3) / P23 (P0-11): Resume cleanly from the matched page token
+        // without silent EOF at `target_remote_off == page_off` or off-by-one
+        // duplication when `target_remote_off > page_off`. Save state so any
+        // transient fetch failure rolls back intact before falling back to 0.
+        LOG_DEBUG(
+            "[ReadDirSessionCache] out-of-order seek off=` (remote=`) resumed "
+            "from page token at remote_off=`",
+            off, target_remote_off, page_off);
+        std::string saved_marker = last_marker_;
+        auto saved_cur = cur_list_res_;
+        auto saved_last = last_response_;
+        auto saved_dirty_it = dirty_child_iter_;
+        size_t saved_pos = pos_;
+        off_t saved_fill = fill_cnt_;
+        uint64_t saved_next_cache = next_cache_offset_;
+        bool saved_tried = has_tried_listing_;
+
+        dirty_child_iter_ = dirty_children_.end();
+        last_marker_ = std::move(tok);
+        cur_list_res_.clear();
+        last_response_.clear();
+        pos_ = 0;
+        has_tried_listing_ = true;
+        next_cache_offset_ = page_off;
+
+        // First next() loads the page starting at `page_off` and positions
+        // `cur_list_res_[pos_]` at exact remote entry `page_off`.
+        int nr = next(nullptr);
+        bool positioned = (nr > 0);
+        uint64_t cur_remote = page_off;
+        while (positioned && cur_remote < target_remote_off) {
+          nr = next(nullptr);
+          if (nr <= 0) {
+            positioned = false;
+            break;
+          }
+          cur_remote++;
+        }
+        if (positioned && cur_remote == target_remote_off && get() != nullptr) {
+          fill_cnt_ = off;
+          if (is_offset_tuned) *is_offset_tuned = true;
+          return false;
+        }
+        // Roll back mutated cursor state cleanly before caller refreshes from 0.
+        last_marker_ = std::move(saved_marker);
+        cur_list_res_ = std::move(saved_cur);
+        last_response_ = std::move(saved_last);
+        dirty_child_iter_ = saved_dirty_it;
+        pos_ = saved_pos;
+        fill_cnt_ = saved_fill;
+        next_cache_offset_ = saved_next_cache;
+        has_tried_listing_ = saved_tried;
+      }
     }
   }
   return true;

@@ -98,6 +98,12 @@ class NumaAffinityScheduler {
                                            size_t numa_node_count,
                                            size_t numa_ordinal);
 
+  // P24 (P1-4): Computes the divisor of `cpus_per_numa` nearest to
+  // `desired_vqs_per_numa` (tie-breaking downward, clamped to [1, cpus_per_numa])
+  // so VirtioFS request queues divide evenly across per-NUMA cores.
+  static size_t compute_nearest_divisor_vq_per_numa(
+      size_t cpus_per_numa, size_t desired_vqs_per_numa);
+
   // Pins the calling OS thread onto the CPU set of the selected NUMA node via
   // pthread_setaffinity_np(). Returns the pinned NUMA node id (>= 0), or -1 if
   // pinning is inactive / skipped / unsupported.

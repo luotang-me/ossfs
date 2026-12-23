@@ -1,0 +1,13 @@
+/* P25 (P2-6): Optional GNU ld --version-script export map for ossfs2 shared
+ * libraries / bypass DSOs to keep internal C++ symbols hidden and avoid ABI
+ * collisions with host libcurl / OpenSSL / jemalloc.
+ */
+OSSFS2_1.0 {
+  global:
+    ossfs2_*;
+    extern "C++" {
+      OssFileSystem::*;
+    };
+  local:
+    *;
+};

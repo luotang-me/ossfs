@@ -15,6 +15,7 @@
  */
 
 #include "cd_oauth.h"
+#include "credentials/creds_provider.h"
 #include "cd_rdma_http.h"
 
 #include <dirent.h>
@@ -102,34 +103,14 @@ bool url_has_path(std::string_view url) {
 
 bool read_small_file(const std::string &path, std::string *text,
                      std::string *error) {
-  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
-    int e = errno;
-    if (error) *error = "cannot open " + path + ": " + std::string(strerror(e));
+  // P24 (P1-10): Use CredentialsParser::read_file_safe() (O_NONBLOCK + S_ISREG
+  // + bounded size) so FIFOs/pipes/devices never block config/token loads.
+  std::string err;
+  int r = CredentialsParser::read_file_safe(path, text, &err, kMaxConfigSize);
+  if (r < 0) {
+    if (error) *error = err.empty() ? ("cannot read " + path) : err;
     return false;
   }
-  struct stat st {};
-  if (::fstat(fd, &st) != 0) {
-    int e = errno;
-    ::close(fd);
-    if (error) *error = "cannot stat " + path + ": " + std::string(strerror(e));
-    return false;
-  }
-  if (static_cast<size_t>(st.st_size) > kMaxConfigSize) {
-    ::close(fd);
-    if (error) *error = path + " is too large";
-    return false;
-  }
-  text->assign(static_cast<size_t>(st.st_size), '\0');
-  size_t done = 0;
-  while (done < text->size()) {
-    ssize_t n = ::read(fd, &(*text)[done], text->size() - done);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) break;
-    done += static_cast<size_t>(n);
-  }
-  ::close(fd);
-  text->resize(done);
   return true;
 }
 
@@ -2301,39 +2282,16 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
 
 int load_cloud_drive_config(const std::string &path, CloudDriveConfig *cfg,
                             std::string *error) {
-  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
-    int e = errno;
-    *error = "cannot open " + path + ": " + std::string(strerror(e));
-    return -e;
-  }
-  struct stat st;
-  if (fstat(fd, &st) != 0) {
-    int e = errno;
-    ::close(fd);
-    *error = "cannot stat " + path;
-    return -e;
-  }
-  if (st.st_mode & (S_IRWXG | S_IRWXO)) {
+  struct stat st {};
+  if (::stat(path.c_str(), &st) == 0 && (st.st_mode & (S_IRWXG | S_IRWXO))) {
     LOG_WARN("cloud drive config ` is accessible by group/others and holds OAuth secrets, chmod 600 is recommended",
              path);
   }
-  if (static_cast<size_t>(st.st_size) > kMaxConfigSize) {
-    ::close(fd);
-    *error = path + " is too large";
-    return -EFBIG;
+  std::string text;
+  int rr = CredentialsParser::read_file_safe(path, &text, error, kMaxConfigSize);
+  if (rr < 0) {
+    return rr;
   }
-
-  std::string text(st.st_size, '\0');
-  size_t done = 0;
-  while (done < text.size()) {
-    ssize_t n = ::read(fd, &text[done], text.size() - done);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) break;
-    done += n;
-  }
-  ::close(fd);
-  text.resize(done);
   return parse_cloud_drive_config(text, cfg, error);
 }
 

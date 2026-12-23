@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <photon/thread/thread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -27,12 +28,14 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace OssFileSystem {
@@ -156,6 +159,16 @@ class HazardCredentialStore {
         }
       }
     }
+    // P24 (P1-10): When a publisher is waiting for overflow_mu_, serialize
+    // incoming overflow readers briefly behind publisher_intent_ so >128
+    // continuous readers cannot starve credential refresh writes.
+    while (publisher_intent_.load(std::memory_order_acquire) > 0) {
+      if (photon::CURRENT != nullptr) {
+        photon::thread_yield();
+      } else {
+        std::this_thread::yield();
+      }
+    }
     std::shared_lock<std::shared_mutex> lk(overflow_mu_);
     return ReadGuard(current_.load(std::memory_order_acquire), nullptr,
                      std::move(lk));
@@ -172,8 +185,10 @@ class HazardCredentialStore {
                                            std::move(session_token), next_ver};
     S3CredentialsSnapshot *old = nullptr;
     {
+      publisher_intent_.fetch_add(1, std::memory_order_acq_rel);
       std::unique_lock<std::shared_mutex> ul(overflow_mu_);
       old = current_.exchange(next, std::memory_order_acq_rel);
+      publisher_intent_.fetch_sub(1, std::memory_order_acq_rel);
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (old != nullptr) {
@@ -277,38 +292,57 @@ class HazardCredentialStore {
       return false;
     }
 
-    // Strict root JSON object validation before field extraction.
-    size_t a = 0;
-    while (a < body.size() &&
-           (body[a] == ' ' || body[a] == '\t' || body[a] == '\r' ||
-            body[a] == '\n')) {
-      ++a;
-    }
-    size_t b = body.size();
-    while (b > a &&
-           (body[b - 1] == ' ' || body[b - 1] == '\t' || body[b - 1] == '\r' ||
-            body[b - 1] == '\n')) {
-      --b;
-    }
-    if (b - a < 2 || body[a] != '{' || body[b - 1] != '}') {
-      if (err_out) *err_out = "credentials file is not a valid JSON object";
+    // P24 (P1-10): Strict RFC-8259 JSON object parser reporting exact byte
+    // offset on malformed syntax and rejecting non-string credential fields.
+    std::unordered_map<std::string, std::pair<bool, std::string>> fields;
+    std::string parse_err;
+    if (!parse_json_object_strict(body, &fields, &parse_err)) {
+      if (err_out) *err_out = parse_err;
       reloads_failed_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-    std::string_view trimmed(body.data() + a, b - a);
 
-    std::string ak = extract_json_str(trimmed, "access_key");
-    if (ak.empty()) ak = extract_json_str(trimmed, "AccessKeyId");
-    if (ak.empty()) ak = extract_json_str(trimmed, "s3_access_key");
+    auto take_string_field = [&](std::initializer_list<const char *> keys,
+                                 std::string *out,
+                                 bool *bad_type) -> bool {
+      for (const char *k : keys) {
+        auto it = fields.find(k);
+        if (it == fields.end()) continue;
+        if (!it->second.first) {
+          if (bad_type) *bad_type = true;
+          if (err_out) {
+            *err_out = std::string("credentials JSON field '") + k +
+                       "' must be a string";
+          }
+          return false;
+        }
+        *out = it->second.second;
+        return true;
+      }
+      return false;
+    };
 
-    std::string sk = extract_json_str(trimmed, "secret_key");
-    if (sk.empty()) sk = extract_json_str(trimmed, "SecretAccessKey");
-    if (sk.empty()) sk = extract_json_str(trimmed, "s3_secret_key");
-
-    std::string st = extract_json_str(trimmed, "session_token");
-    if (st.empty()) st = extract_json_str(trimmed, "SessionToken");
-    if (st.empty()) st = extract_json_str(trimmed, "Token");
-    if (st.empty()) st = extract_json_str(trimmed, "s3_session_token");
+    std::string ak, sk, st;
+    bool bad_type = false;
+    (void)take_string_field({"access_key", "AccessKeyId", "s3_access_key"}, &ak,
+                            &bad_type);
+    if (bad_type) {
+      reloads_failed_.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    (void)take_string_field({"secret_key", "SecretAccessKey", "s3_secret_key"},
+                            &sk, &bad_type);
+    if (bad_type) {
+      reloads_failed_.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    (void)take_string_field(
+        {"session_token", "SessionToken", "Token", "s3_session_token"}, &st,
+        &bad_type);
+    if (bad_type) {
+      reloads_failed_.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
 
     if (ak.empty() || sk.empty()) {
       if (err_out) {
@@ -386,36 +420,217 @@ class HazardCredentialStore {
     std::atomic<const void *> ptr{nullptr};
   };
 
-  // Minimal strict JSON string extractor for flat credentials objects.
-  static std::string extract_json_str(std::string_view json,
-                                      std::string_view key) {
-    std::string needle = "\"" + std::string(key) + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string_view::npos) return {};
-    pos += needle.size();
-    while (pos < json.size() &&
-           (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' ||
-            json[pos] == '\n')) {
-      ++pos;
-    }
-    if (pos >= json.size() || json[pos] != ':') return {};
-    ++pos;
-    while (pos < json.size() &&
-           (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' ||
-            json[pos] == '\n')) {
-      ++pos;
-    }
-    if (pos >= json.size() || json[pos] != '"') return {};
-    ++pos;
-    std::string out;
-    while (pos < json.size() && json[pos] != '"') {
-      if (json[pos] == '\\' && pos + 1 < json.size()) {
+  // P24 (P1-10): Strict RFC-8259 JSON object parser (supports escapes,
+  // nested arrays/objects, numbers/booleans/null, and exact error byte offset).
+  static bool parse_json_object_strict(
+      std::string_view s,
+      std::unordered_map<std::string, std::pair<bool, std::string>> *fields_out,
+      std::string *err_out) {
+    size_t pos = 0;
+    auto skip_ws = [&]() {
+      while (pos < s.size() &&
+             (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' ||
+              s[pos] == '\n')) {
         ++pos;
       }
-      out.push_back(json[pos++]);
+    };
+    auto fail = [&](const char *msg) -> bool {
+      if (err_out) {
+        *err_out = std::string("invalid credentials JSON at byte ") +
+                   std::to_string(pos) + ": " + msg;
+      }
+      return false;
+    };
+    auto parse_str = [&](std::string *out) -> bool {
+      if (pos >= s.size() || s[pos] != '"') return fail("expected '\"'");
+      ++pos;
+      if (out) out->clear();
+      while (pos < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[pos]);
+        if (c == '"') {
+          ++pos;
+          return true;
+        }
+        if (c < 0x20) return fail("unescaped control character in string");
+        if (c == '\\') {
+          ++pos;
+          if (pos >= s.size()) return fail("truncated escape sequence");
+          char esc = s[pos++];
+          switch (esc) {
+            case '"': if (out) out->push_back('"'); break;
+            case '\\': if (out) out->push_back('\\'); break;
+            case '/': if (out) out->push_back('/'); break;
+            case 'b': if (out) out->push_back('\b'); break;
+            case 'f': if (out) out->push_back('\f'); break;
+            case 'n': if (out) out->push_back('\n'); break;
+            case 'r': if (out) out->push_back('\r'); break;
+            case 't': if (out) out->push_back('\t'); break;
+            case 'u': {
+              if (pos + 4 > s.size()) return fail("truncated \\u escape");
+              uint32_t cp = 0;
+              for (int i = 0; i < 4; ++i) {
+                char h = s[pos++];
+                cp <<= 4;
+                if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
+                else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(h - 'a' + 10);
+                else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(h - 'A' + 10);
+                else return fail("invalid hex digit in \\u escape");
+              }
+              if (out) {
+                if (cp < 0x80) {
+                  out->push_back(static_cast<char>(cp));
+                } else if (cp < 0x800) {
+                  out->push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                  out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                } else {
+                  out->push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                  out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                  out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                }
+              }
+              break;
+            }
+            default:
+              return fail("invalid escape character");
+          }
+        } else {
+          if (out) out->push_back(static_cast<char>(c));
+          ++pos;
+        }
+      }
+      return fail("unterminated string");
+    };
+    std::function<bool(int)> skip_val = [&](int depth) -> bool {
+      if (depth > 32) return fail("JSON nesting depth exceeded");
+      skip_ws();
+      if (pos >= s.size()) return fail("unexpected end of JSON value");
+      char c = s[pos];
+      if (c == '"') return parse_str(nullptr);
+      if (c == '{') {
+        ++pos;
+        skip_ws();
+        if (pos < s.size() && s[pos] == '}') {
+          ++pos;
+          return true;
+        }
+        while (true) {
+          skip_ws();
+          if (!parse_str(nullptr)) return false;
+          skip_ws();
+          if (pos >= s.size() || s[pos] != ':') return fail("expected ':'");
+          ++pos;
+          if (!skip_val(depth + 1)) return false;
+          skip_ws();
+          if (pos < s.size() && s[pos] == ',') {
+            ++pos;
+            continue;
+          }
+          if (pos < s.size() && s[pos] == '}') {
+            ++pos;
+            return true;
+          }
+          return fail("expected ',' or '}'");
+        }
+      }
+      if (c == '[') {
+        ++pos;
+        skip_ws();
+        if (pos < s.size() && s[pos] == ']') {
+          ++pos;
+          return true;
+        }
+        while (true) {
+          if (!skip_val(depth + 1)) return false;
+          skip_ws();
+          if (pos < s.size() && s[pos] == ',') {
+            ++pos;
+            continue;
+          }
+          if (pos < s.size() && s[pos] == ']') {
+            ++pos;
+            return true;
+          }
+          return fail("expected ',' or ']'");
+        }
+      }
+      if (s.compare(pos, 4, "true") == 0) {
+        pos += 4;
+        return true;
+      }
+      if (s.compare(pos, 5, "false") == 0) {
+        pos += 5;
+        return true;
+      }
+      if (s.compare(pos, 4, "null") == 0) {
+        pos += 4;
+        return true;
+      }
+      if (c == '-' || (c >= '0' && c <= '9')) {
+        if (s[pos] == '-') ++pos;
+        if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+          return fail("invalid number");
+        }
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+        if (pos < s.size() && s[pos] == '.') {
+          ++pos;
+          if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+            return fail("invalid fractional number");
+          }
+          while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+        }
+        if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+          ++pos;
+          if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) ++pos;
+          if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+            return fail("invalid exponent");
+          }
+          while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+        }
+        return true;
+      }
+      return fail("unexpected token");
+    };
+
+    skip_ws();
+    if (pos >= s.size() || s[pos] != '{') return fail("expected '{'");
+    ++pos;
+    skip_ws();
+    if (pos < s.size() && s[pos] == '}') {
+      ++pos;
+      skip_ws();
+      return (pos == s.size()) ? true : fail("trailing tokens after '}'");
     }
-    if (pos >= json.size() || json[pos] != '"') return {};
-    return out;
+    while (true) {
+      skip_ws();
+      std::string k;
+      if (!parse_str(&k)) return false;
+      skip_ws();
+      if (pos >= s.size() || s[pos] != ':') return fail("expected ':'");
+      ++pos;
+      skip_ws();
+      if (pos >= s.size()) return fail("missing field value");
+      if (s[pos] == '"') {
+        std::string v;
+        if (!parse_str(&v)) return false;
+        if (fields_out) (*fields_out)[std::move(k)] = {true, std::move(v)};
+      } else {
+        if (!skip_val(1)) return false;
+        if (fields_out) (*fields_out)[std::move(k)] = {false, std::string()};
+      }
+      skip_ws();
+      if (pos < s.size() && s[pos] == ',') {
+        ++pos;
+        continue;
+      }
+      if (pos < s.size() && s[pos] == '}') {
+        ++pos;
+        break;
+      }
+      return fail("expected ',' or '}'");
+    }
+    skip_ws();
+    if (pos != s.size()) return fail("trailing tokens after JSON object");
+    return true;
   }
 
   std::atomic<const void *> *try_acquire_hazard_slot() const {
@@ -461,6 +676,7 @@ class HazardCredentialStore {
 
   alignas(64) std::atomic<S3CredentialsSnapshot *> current_{nullptr};
   mutable HazardSlot hazards_[kNumHazardSlots];
+  mutable std::atomic<uint32_t> publisher_intent_{0};
   mutable std::shared_mutex overflow_mu_;
   mutable std::mutex retire_mu_;
   std::vector<S3CredentialsSnapshot *> retired_;

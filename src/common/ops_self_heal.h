@@ -17,11 +17,17 @@
 #pragma once
 
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -38,6 +44,10 @@
 #include "common/persist_slot_table.h"
 #include "fs/disk_cache.h"
 #include "fs/node_table_budget.h"
+
+extern "C" {
+extern char **environ;
+}
 
 namespace OssFileSystem {
 
@@ -387,17 +397,126 @@ class PrefixMountOptionsCodec {
 };
 
 // Offline cache/WAL/slot-table validator & repair engine (`ossfs2 cache-check`).
+// P22 (P2-4): Supports inspect, verify, repair, seal, and abandon modes on
+// both individual cache/sidecar/WAL/slot files and cache directories.
 class OfflineCacheInspector {
  public:
+  enum class Mode : uint8_t {
+    kInspect = 0,
+    kVerify = 1,
+    kRepair = 2,
+    kSeal = 3,
+    kAbandon = 4,
+  };
+
   struct Report {
-    std::string kind;  // "framed_disk_cache" / "unlink_wal" / "slot_table" / "unknown"
+    std::string kind;  // "framed_disk_cache" / "disk_cache_crc_sidecar" / "unlink_wal" / "slot_table" / "cache_dir" / "unknown"
+    std::string mode = "inspect";
     bool ok = false;
+    bool sealed = false;
+    bool abandoned = false;
     uint64_t total_records = 0;
     uint64_t valid_records = 0;
     uint64_t corrupt_records = 0;
     uint64_t repaired_bytes = 0;
     std::string detail;
   };
+
+  static const char *mode_name(Mode m) {
+    switch (m) {
+      case Mode::kInspect:
+        return "inspect";
+      case Mode::kVerify:
+        return "verify";
+      case Mode::kRepair:
+        return "repair";
+      case Mode::kSeal:
+        return "seal";
+      case Mode::kAbandon:
+        return "abandon";
+    }
+    return "inspect";
+  }
+
+  static bool parse_mode(std::string_view s, Mode *out) {
+    if (!out) return false;
+    if (s == "inspect") {
+      *out = Mode::kInspect;
+      return true;
+    }
+    if (s == "verify") {
+      *out = Mode::kVerify;
+      return true;
+    }
+    if (s == "repair") {
+      *out = Mode::kRepair;
+      return true;
+    }
+    if (s == "seal") {
+      *out = Mode::kSeal;
+      return true;
+    }
+    if (s == "abandon") {
+      *out = Mode::kAbandon;
+      return true;
+    }
+    return false;
+  }
+
+  static Report run_mode(const std::string &path, Mode mode) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) {
+      Report rep;
+      rep.kind = "missing";
+      rep.mode = mode_name(mode);
+      rep.detail = "cannot stat path: " + path;
+      return rep;
+    }
+    if (S_ISDIR(st.st_mode)) {
+      return run_directory_mode(path, mode);
+    }
+    if (mode == Mode::kAbandon) {
+      Report rep;
+      rep.kind = "abandoned_file";
+      rep.mode = "abandon";
+      rep.repaired_bytes = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
+      if (::unlink(path.c_str()) == 0) {
+        rep.ok = true;
+        rep.abandoned = true;
+        rep.detail = "abandoned and removed " + path;
+      } else {
+        rep.detail = "failed to unlink " + path;
+      }
+      return rep;
+    }
+    Report rep = inspect_file(path, mode == Mode::kRepair);
+    rep.mode = mode_name(mode);
+    if (mode == Mode::kSeal) {
+      if (!rep.ok) {
+        rep.detail += " (seal refused: corrupt records present)";
+        return rep;
+      }
+      const std::string seal_path = path + ".sealed";
+      std::string body = "OSSFS2_SEALED\npath=" + path +
+                         "\nkind=" + rep.kind +
+                         "\nvalid_records=" + std::to_string(rep.valid_records) +
+                         "\n";
+      uint32_t crc = DiskCachePageCrcVerifier::crc32c(body.data(), body.size());
+      body += "crc32c=" + std::to_string(crc) + "\n";
+      std::ofstream ofs(seal_path, std::ios::binary | std::ios::trunc);
+      if (ofs.is_open()) {
+        ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
+        ofs.close();
+        rep.sealed = true;
+        rep.detail += (rep.detail.empty() ? "" : "; ") +
+                      std::string("sealed:") + seal_path;
+      } else {
+        rep.ok = false;
+        rep.detail += " (failed to write seal marker)";
+      }
+    }
+    return rep;
+  }
 
   static Report inspect_file(const std::string &path, bool repair = false) {
     Report rep;
@@ -417,6 +536,12 @@ class OfflineCacheInspector {
       uint32_t magic = 0;
       std::memcpy(&magic, bytes.data(), 4);
       if (magic == DiskCachePageHeader::kMagic) {
+        const bool is_sidecar =
+            path.size() >= 9 &&
+            path.compare(path.size() - 9, 9, ".odcp_crc") == 0;
+        if (is_sidecar) {
+          return inspect_crc_sidecar(path, bytes, repair);
+        }
         return inspect_framed_pages(path, bytes, repair);
       }
     }
@@ -431,7 +556,10 @@ class OfflineCacheInspector {
 
   static std::string format_report_json(const Report &r) {
     std::ostringstream oss;
-    oss << "{\"kind\":\"" << r.kind << "\",\"ok\":" << (r.ok ? "true" : "false")
+    oss << "{\"kind\":\"" << r.kind << "\",\"mode\":\"" << r.mode
+        << "\",\"ok\":" << (r.ok ? "true" : "false")
+        << ",\"sealed\":" << (r.sealed ? "true" : "false")
+        << ",\"abandoned\":" << (r.abandoned ? "true" : "false")
         << ",\"total_records\":" << r.total_records
         << ",\"valid_records\":" << r.valid_records
         << ",\"corrupt_records\":" << r.corrupt_records
@@ -441,6 +569,99 @@ class OfflineCacheInspector {
   }
 
  private:
+  static Report run_directory_mode(const std::string &dir_path, Mode mode) {
+    Report agg;
+    agg.kind = "cache_dir";
+    agg.mode = mode_name(mode);
+    std::vector<std::string> targets;
+    std::vector<std::string> stack{dir_path};
+    while (!stack.empty()) {
+      std::string cur = std::move(stack.back());
+      stack.pop_back();
+      DIR *dp = ::opendir(cur.c_str());
+      if (!dp) continue;
+      struct dirent *de = nullptr;
+      while ((de = ::readdir(dp)) != nullptr) {
+        if (de->d_name[0] == '.' &&
+            (de->d_name[1] == '\0' ||
+             (de->d_name[1] == '.' && de->d_name[2] == '\0'))) {
+          continue;
+        }
+        std::string full = cur + "/" + std::string(de->d_name);
+        struct stat st {};
+        if (::lstat(full.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+          stack.push_back(full);
+        } else if (S_ISREG(st.st_mode)) {
+          std::string_view n(de->d_name);
+          if (n == ".cache_sealed" || n == ".cache_abandoned") continue;
+          if ((n.size() >= 9 && n.substr(n.size() - 9) == ".odcp_crc") ||
+              (n.size() >= 4 && n.substr(n.size() - 4) == ".wal") ||
+              (n.size() >= 5 && n.substr(n.size() - 5) == ".slot") ||
+              (n.size() >= 8 && n.substr(n.size() - 8) == ".journal") ||
+              (n.size() >= 4 && n.substr(n.size() - 4) == ".bin")) {
+            targets.push_back(full);
+          }
+        }
+      }
+      ::closedir(dp);
+    }
+    std::sort(targets.begin(), targets.end());
+    size_t files_checked = 0;
+    size_t files_abandoned = 0;
+    for (const auto &f : targets) {
+      if (mode == Mode::kAbandon) {
+        struct stat fst {};
+        if (::stat(f.c_str(), &fst) == 0 && ::unlink(f.c_str()) == 0) {
+          agg.repaired_bytes +=
+              static_cast<uint64_t>(std::max<off_t>(0, fst.st_size));
+          files_abandoned++;
+        }
+        continue;
+      }
+      Report sub = inspect_file(f, mode == Mode::kRepair);
+      files_checked++;
+      agg.total_records += sub.total_records;
+      agg.valid_records += sub.valid_records;
+      agg.corrupt_records += sub.corrupt_records;
+      agg.repaired_bytes += sub.repaired_bytes;
+    }
+    if (mode == Mode::kAbandon) {
+      const std::string mark = dir_path + "/.cache_abandoned";
+      std::ofstream ofs(mark, std::ios::binary | std::ios::trunc);
+      if (ofs.is_open()) {
+        ofs << "abandoned_files=" << files_abandoned << "\n";
+      }
+      agg.ok = true;
+      agg.abandoned = true;
+      agg.detail = "abandoned_files=" + std::to_string(files_abandoned);
+      return agg;
+    }
+    agg.ok = (agg.corrupt_records == 0);
+    agg.detail = "files_checked=" + std::to_string(files_checked);
+    if (mode == Mode::kSeal) {
+      if (!agg.ok) {
+        agg.detail += " (seal refused: corrupt records present)";
+        return agg;
+      }
+      const std::string mark = dir_path + "/.cache_sealed";
+      std::string body = "OSSFS2_DIR_SEALED\nfiles_checked=" +
+                         std::to_string(files_checked) + "\nvalid_records=" +
+                         std::to_string(agg.valid_records) + "\n";
+      uint32_t crc = DiskCachePageCrcVerifier::crc32c(body.data(), body.size());
+      body += "crc32c=" + std::to_string(crc) + "\n";
+      std::ofstream ofs(mark, std::ios::binary | std::ios::trunc);
+      if (ofs.is_open()) {
+        ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
+        agg.sealed = true;
+        agg.detail += "; sealed:" + mark;
+      } else {
+        agg.ok = false;
+        agg.detail += " (failed to write dir seal marker)";
+      }
+    }
+    return agg;
+  }
   static Report inspect_framed_pages(const std::string &path,
                                      const std::string &bytes, bool repair) {
     Report rep;
@@ -489,6 +710,85 @@ class OfflineCacheInspector {
     return rep;
   }
 
+  static Report inspect_crc_sidecar(const std::string &path,
+                                    const std::string &bytes, bool repair) {
+    Report rep;
+    rep.kind = "disk_cache_crc_sidecar";
+    size_t off = 0;
+    size_t last_good_off = 0;
+    while (off < bytes.size()) {
+      if (bytes.size() - off < sizeof(DiskCachePageHeader)) {
+        rep.corrupt_records++;
+        rep.detail = "truncated trailing sidecar header";
+        break;
+      }
+      DiskCachePageHeader hdr{};
+      std::memcpy(&hdr, bytes.data() + off, sizeof(hdr));
+      rep.total_records++;
+      if (hdr.magic != DiskCachePageHeader::kMagic ||
+          DiskCachePageCrcVerifier::compute_header_crc(hdr) !=
+              hdr.header_crc32c) {
+        rep.corrupt_records++;
+        rep.detail = "sidecar header CRC32C mismatch at offset " +
+                     std::to_string(off);
+        break;
+      }
+      rep.valid_records++;
+      off += sizeof(hdr);
+      last_good_off = off;
+    }
+    if (rep.corrupt_records > 0 && repair) {
+      if (::truncate(path.c_str(), static_cast<off_t>(last_good_off)) == 0) {
+        rep.repaired_bytes = bytes.size() - last_good_off;
+        rep.detail += " (truncated to last valid record)";
+      }
+    }
+    rep.ok = (rep.corrupt_records == 0);
+    return rep;
+  }
+
+  static uint32_t compute_ieee_crc32(const uint8_t *data, size_t len) {
+    static const std::array<uint32_t, 256> kTbl = []() {
+      std::array<uint32_t, 256> t{};
+      for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) {
+          c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        }
+        t[i] = c;
+      }
+      return t;
+    }();
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+      crc = kTbl[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFu;
+  }
+
+  static bool validate_slot_copy_crc(const uint8_t *copy_bytes,
+                                     uint64_t *seq_out,
+                                     uint32_t *flags_out) {
+    uint64_t seq = 0;
+    uint32_t flags = 0;
+    uint16_t path_len = 0, etag_len = 0;
+    uint32_t stored_crc = 0;
+    std::memcpy(&seq, copy_bytes + 0, 8);
+    std::memcpy(&flags, copy_bytes + 52, 4);
+    std::memcpy(&path_len, copy_bytes + 56, 2);
+    std::memcpy(&etag_len, copy_bytes + 58, 2);
+    std::memcpy(&stored_crc, copy_bytes + 60, 4);
+    if (seq_out) *seq_out = seq;
+    if (flags_out) *flags_out = flags;
+    if (seq == 0) return false;
+    if (path_len >= 384 || etag_len >= 64) return false;
+    uint8_t buf[MmapPersistSlotTable::kSlotCopyBytes];
+    std::memcpy(buf, copy_bytes, sizeof(buf));
+    std::memset(buf + 60, 0, sizeof(uint32_t));
+    return compute_ieee_crc32(buf, sizeof(buf)) == stored_crc;
+  }
+
+ public:
   static Report inspect_slot_table(const std::string &bytes) {
     Report rep;
     rep.kind = "slot_table";
@@ -512,35 +812,50 @@ class OfflineCacheInspector {
       rep.detail = "invalid slot table header magic/version/stride";
       return rep;
     }
-    const size_t expected_min =
-        MmapPersistSlotTable::kHeaderBytes +
-        static_cast<size_t>(slot_count) * MmapPersistSlotTable::kSlotPairBytes;
-    if (bytes.size() < expected_min) {
+    // P23 (P0-12): Overflow-safe slot_count validation (prevents size_t wrap
+    // and heap buffer over-read on corrupt/crafted slot_count >= 2^54).
+    const size_t max_possible_slots =
+        (bytes.size() - MmapPersistSlotTable::kHeaderBytes) /
+        MmapPersistSlotTable::kSlotPairBytes;
+    if (slot_count > static_cast<uint64_t>(max_possible_slots)) {
       rep.corrupt_records = 1;
-      rep.detail = "truncated slot table payload";
+      rep.detail = "truncated or overflowing slot table payload";
       return rep;
     }
     rep.total_records = slot_count;
+    uint64_t torn_copies = 0;
     for (uint64_t i = 0; i < slot_count; ++i) {
       const size_t pair_off =
           MmapPersistSlotTable::kHeaderBytes +
           static_cast<size_t>(i) * MmapPersistSlotTable::kSlotPairBytes;
+      const auto *c0 =
+          reinterpret_cast<const uint8_t *>(bytes.data() + pair_off);
+      const auto *c1 = reinterpret_cast<const uint8_t *>(
+          bytes.data() + pair_off + MmapPersistSlotTable::kSlotCopyBytes);
       uint64_t seq0 = 0, seq1 = 0;
       uint32_t flags0 = 0, flags1 = 0;
-      std::memcpy(&seq0, bytes.data() + pair_off, 8);
-      std::memcpy(&flags0, bytes.data() + pair_off + 52, 4);
-      std::memcpy(&seq1, bytes.data() + pair_off + MmapPersistSlotTable::kSlotCopyBytes, 8);
-      std::memcpy(&flags1, bytes.data() + pair_off + MmapPersistSlotTable::kSlotCopyBytes + 52, 4);
-      uint64_t best_seq = (seq1 > seq0) ? seq1 : seq0;
-      uint32_t best_flags = (seq1 > seq0) ? flags1 : flags0;
-      if (best_seq > 0 && (best_flags & 1u) != 0) {
-        rep.valid_records++;
+      bool ok0 = validate_slot_copy_crc(c0, &seq0, &flags0);
+      bool ok1 = validate_slot_copy_crc(c1, &seq1, &flags1);
+      if (seq0 > 0 && !ok0) ++torn_copies;
+      if (seq1 > 0 && !ok1) ++torn_copies;
+      if ((seq0 > 0 || seq1 > 0) && !ok0 && !ok1) {
+        rep.corrupt_records++;
+        continue;
+      }
+      if (ok0 && ok1) {
+        uint32_t best_flags = (seq1 > seq0) ? flags1 : flags0;
+        if ((best_flags & 1u) != 0) rep.valid_records++;
+      } else if (ok0) {
+        if ((flags0 & 1u) != 0) rep.valid_records++;
+      } else if (ok1) {
+        if ((flags1 & 1u) != 0) rep.valid_records++;
       }
     }
-    rep.ok = true;
-    rep.detail = "slot table header & records verified (v=" +
+    rep.ok = (rep.corrupt_records == 0);
+    rep.detail = "slot table header & CRC32 records verified (v=" +
                  std::to_string(format_version) +
-                 ", watermark=" + std::to_string(watermark) + ")";
+                 ", watermark=" + std::to_string(watermark) +
+                 ", torn_copies=" + std::to_string(torn_copies) + ")";
     return rep;
   }
 
@@ -567,6 +882,377 @@ class OfflineCacheInspector {
     rep.detail =
         "uncommitted_intents=" + std::to_string(uncommitted.size());
     return rep;
+  }
+
+  // P25 (P2-6): Per-record diagnostic dumper for `ossfs2 cache-check --dump-records`.
+  static std::string dump_records_json(const std::string &path,
+                                       size_t max_records = 1024) {
+    std::string bytes;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+      return "{\"ok\":false,\"error\":\"cannot open file\",\"records\":[]}";
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    bytes = ss.str();
+
+    std::ostringstream out;
+    out << "{\"path\":\"";
+    for (char c : path) {
+      if (c == '"' || c == '\\') out << '\\';
+      out << c;
+    }
+    out << "\",\"records\":[";
+    size_t emitted = 0;
+
+    if (bytes.size() >= MmapPersistSlotTable::kHeaderBytes &&
+        std::memcmp(bytes.data(), "OSSFSPS1", 8) == 0) {
+      uint64_t slot_count = 0;
+      std::memcpy(&slot_count, bytes.data() + 16, 8);
+      const size_t max_slots =
+          (bytes.size() - MmapPersistSlotTable::kHeaderBytes) /
+          MmapPersistSlotTable::kSlotPairBytes;
+      const size_t limit =
+          static_cast<size_t>(std::min<uint64_t>(slot_count, max_slots));
+      for (size_t i = 0; i < limit && emitted < max_records; ++i) {
+        const size_t off = MmapPersistSlotTable::kHeaderBytes +
+                           i * MmapPersistSlotTable::kSlotPairBytes;
+        const auto *c0 = reinterpret_cast<const uint8_t *>(bytes.data() + off);
+        const auto *c1 = reinterpret_cast<const uint8_t *>(
+            bytes.data() + off + MmapPersistSlotTable::kSlotCopyBytes);
+        uint64_t s0 = 0, s1 = 0;
+        uint32_t f0 = 0, f1 = 0;
+        bool ok0 = validate_slot_copy_crc(c0, &s0, &f0);
+        bool ok1 = validate_slot_copy_crc(c1, &s1, &f1);
+        const uint8_t *best = nullptr;
+        uint64_t bseq = 0;
+        uint32_t bflags = 0;
+        if (ok0 && ok1) {
+          best = (s1 > s0) ? c1 : c0;
+          bseq = (s1 > s0) ? s1 : s0;
+          bflags = (s1 > s0) ? f1 : f0;
+        } else if (ok0) {
+          best = c0;
+          bseq = s0;
+          bflags = f0;
+        } else if (ok1) {
+          best = c1;
+          bseq = s1;
+          bflags = f1;
+        }
+        if (!best || (bflags & 1u) == 0) continue;
+        uint64_t nodeid = 0, size = 0;
+        uint16_t plen = 0;
+        std::memcpy(&nodeid, best + 8, 8);
+        std::memcpy(&size, best + 24, 8);
+        std::memcpy(&plen, best + 56, 2);
+        std::string rec_path(reinterpret_cast<const char *>(best + 64), plen);
+        if (emitted > 0) out << ',';
+        out << "{\"slot\":" << i << ",\"seq\":" << bseq
+            << ",\"nodeid\":" << nodeid << ",\"size\":" << size
+            << ",\"path\":\"";
+        for (char c : rec_path) {
+          if (c == '"' || c == '\\') out << '\\';
+          if (static_cast<unsigned char>(c) >= 0x20) out << c;
+        }
+        out << "\"}";
+        ++emitted;
+      }
+      out << "],\"kind\":\"slot_table\",\"emitted\":" << emitted << ",\"ok\":true}";
+      return out.str();
+    }
+
+    if (bytes.rfind("PREPARE ", 0) == 0 || bytes.rfind("COMMIT ", 0) == 0) {
+      std::istringstream iss(bytes);
+      std::string line;
+      while (std::getline(iss, line) && emitted < max_records) {
+        if (line.empty()) continue;
+        if (emitted > 0) out << ',';
+        out << "{\"line\":\"";
+        for (char c : line) {
+          if (c == '"' || c == '\\') out << '\\';
+          if (static_cast<unsigned char>(c) >= 0x20) out << c;
+        }
+        out << "\"}";
+        ++emitted;
+      }
+      out << "],\"kind\":\"unlink_wal\",\"emitted\":" << emitted << ",\"ok\":true}";
+      return out.str();
+    }
+
+    // Dual-CRC32C framed DiskCache pages
+    size_t pos = 0;
+    while (pos + sizeof(DiskCachePageHeader) <= bytes.size() &&
+           emitted < max_records) {
+      DiskCachePageHeader hdr{};
+      std::memcpy(&hdr, bytes.data() + pos, sizeof(hdr));
+      if (hdr.magic != DiskCachePageHeader::kMagic) break;
+      size_t rec_len = sizeof(hdr) + hdr.data_len;
+      bool intact = (pos + rec_len <= bytes.size()) &&
+                    (DiskCachePageCrcVerifier::verify_page(
+                         hdr, hdr.page_idx, bytes.data() + pos + sizeof(hdr),
+                         hdr.data_len) ==
+                     DiskCachePageCrcVerifier::VerifyResult::kOk);
+      if (emitted > 0) out << ',';
+      out << "{\"offset\":" << pos << ",\"page_index\":" << hdr.page_idx
+          << ",\"data_len\":" << hdr.data_len << ",\"valid\":"
+          << (intact ? "true" : "false") << "}";
+      ++emitted;
+      if (pos + rec_len > bytes.size()) break;
+      pos += rec_len;
+    }
+    out << "],\"kind\":\"disk_cache_pages\",\"emitted\":" << emitted
+        << ",\"ok\":true}";
+    return out.str();
+  }
+};
+
+// P25 (P2-3): Deterministic FNV-1a phase offset in [0, interval_sec) so
+// hundreds of co-located mounts never fire periodic reporting storms together.
+inline uint64_t stable_report_phase_sec(std::string_view mount_id,
+                                        uint64_t interval_sec) {
+  if (interval_sec <= 1) return 0;
+  uint64_t h = 14695981039346656037ULL;
+  for (unsigned char c : mount_id) {
+    h ^= static_cast<uint64_t>(c);
+    h *= 1099511628211ULL;
+  }
+  return h % interval_sec;
+}
+
+// P25 (P2-5): Range-validated hot-reloadable configuration value helper.
+template <typename T>
+class RangeValidatedFlag {
+ public:
+  RangeValidatedFlag(std::string name, T initial, T min_v, T max_v)
+      : name_(std::move(name)),
+        val_(initial),
+        min_v_(min_v),
+        max_v_(max_v) {}
+
+  bool set(T v, std::string *err_out = nullptr) {
+    if (v < min_v_ || v > max_v_) {
+      if (err_out) {
+        *err_out = name_ + " out of range [" + std::to_string(min_v_) + ", " +
+                   std::to_string(max_v_) + "]";
+      }
+      return false;
+    }
+    val_.store(v, std::memory_order_release);
+    return true;
+  }
+  T get() const { return val_.load(std::memory_order_acquire); }
+  T min_val() const { return min_v_; }
+  T max_val() const { return max_v_; }
+  const std::string &name() const { return name_; }
+
+ private:
+  std::string name_;
+  std::atomic<T> val_;
+  T min_v_;
+  T max_v_;
+};
+
+// P25 (P2-5): Lightweight unified PeriodicTaskScheduler supporting interval
+// registration, deterministic phase offset, and cooperative due-task dispatch.
+class PeriodicTaskScheduler {
+ public:
+  struct Task {
+    std::string name;
+    uint64_t interval_ms = 1000;
+    uint64_t next_run_ms = 0;
+    std::function<void()> fn;
+    uint64_t runs = 0;
+  };
+
+  void add_task(std::string name, uint64_t interval_ms,
+                std::function<void()> fn, uint64_t phase_offset_ms = 0,
+                uint64_t start_now_ms = 0) {
+    if (!fn || interval_ms == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    Task t;
+    t.name = std::move(name);
+    t.interval_ms = interval_ms;
+    t.next_run_ms = start_now_ms + (phase_offset_ms % interval_ms);
+    t.fn = std::move(fn);
+    tasks_.push_back(std::move(t));
+  }
+
+  size_t tick(uint64_t now_ms) {
+    std::vector<std::function<void()>> due;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (auto &t : tasks_) {
+        if (now_ms >= t.next_run_ms) {
+          due.push_back(t.fn);
+          t.runs++;
+          t.next_run_ms = now_ms + t.interval_ms;
+        }
+      }
+    }
+    for (auto &fn : due) fn();
+    return due.size();
+  }
+
+  size_t task_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return tasks_.size();
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::vector<Task> tasks_;
+};
+
+// P28 (P2-5, ByteFuse subprocess.rs): Safe subprocess execution helper using
+// pipe2(O_CLOEXEC) + posix_spawn with POSIX_SPAWN_SETSIGMASK |
+// POSIX_SPAWN_SETSIGDEF (so daemon signal masks / SIG_IGN never leak to child
+// helpers) plus UTF-8-boundary-safe tail truncation that strips broken leading
+// continuation bytes `(b & 0xc0) == 0x80`.
+class SubprocessRunner {
+ public:
+  struct Result {
+    int exit_code = -1;
+    int spawn_errno = 0;
+    bool timed_out = false;
+    bool truncated = false;
+    std::string output;
+  };
+
+  // Keeps at most `max_bytes` from the tail of `raw`, advancing past any split
+  // UTF-8 continuation bytes so the returned slice is always valid UTF-8.
+  static std::string utf8_safe_tail_truncate(std::string_view raw,
+                                             size_t max_bytes,
+                                             bool *truncated_out = nullptr) {
+    if (truncated_out) *truncated_out = false;
+    if (raw.size() <= max_bytes) {
+      return std::string(raw);
+    }
+    if (truncated_out) *truncated_out = true;
+    if (max_bytes == 0) return {};
+    size_t start = raw.size() - max_bytes;
+    while (start < raw.size() &&
+           (static_cast<unsigned char>(raw[start]) & 0xC0u) == 0x80u) {
+      ++start;
+    }
+    return std::string(raw.substr(start));
+  }
+
+  static Result run(const std::vector<std::string> &argv,
+                    uint64_t timeout_ms = 5000,
+                    size_t max_output_bytes = 65536) {
+    Result res;
+    if (argv.empty()) {
+      res.spawn_errno = EINVAL;
+      return res;
+    }
+    int pipefd[2] = {-1, -1};
+    if (::pipe2(pipefd, O_CLOEXEC) != 0) {
+      res.spawn_errno = errno;
+      return res;
+    }
+    (void)::fcntl(pipefd[0], F_SETFL,
+                  ::fcntl(pipefd[0], F_GETFL, 0) | O_NONBLOCK);
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&fa, pipefd[0]);
+    posix_spawn_file_actions_addclose(&fa, pipefd[1]);
+
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    sigset_t empty_mask, default_sigs;
+    sigemptyset(&empty_mask);
+    sigfillset(&default_sigs);
+    posix_spawnattr_setsigmask(&attr, &empty_mask);
+    posix_spawnattr_setsigdefault(&attr, &default_sigs);
+    posix_spawnattr_setflags(
+        &attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+
+    std::vector<char *> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (const auto &a : argv) cargv.push_back(const_cast<char *>(a.c_str()));
+    cargv.push_back(nullptr);
+
+    pid_t pid = -1;
+    int sret =
+        ::posix_spawnp(&pid, cargv[0], &fa, &attr, cargv.data(), ::environ);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+    ::close(pipefd[1]);
+    if (sret != 0) {
+      ::close(pipefd[0]);
+      res.spawn_errno = sret;
+      return res;
+    }
+
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(timeout_ms);
+    std::string raw;
+    const size_t raw_cap =
+        (max_output_bytes > 0) ? (max_output_bytes * 2 + 4096) : 65536;
+    char buf[4096];
+    bool eof = false;
+    while (!eof) {
+      auto now = std::chrono::steady_clock::now();
+      int wait_ms = 0;
+      if (timeout_ms > 0) {
+        if (now >= deadline) {
+          res.timed_out = true;
+          (void)::kill(pid, SIGKILL);
+          break;
+        }
+        wait_ms = static_cast<int>(
+            std::min<int64_t>(
+                100, std::chrono::duration_cast<std::chrono::milliseconds>(
+                         deadline - now)
+                         .count()));
+      } else {
+        wait_ms = 100;
+      }
+      struct pollfd pfd {};
+      pfd.fd = pipefd[0];
+      pfd.events = POLLIN;
+      int pr = ::poll(&pfd, 1, std::max(1, wait_ms));
+      if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+        while (true) {
+          ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+          if (n > 0) {
+            raw.append(buf, static_cast<size_t>(n));
+            if (raw.size() > raw_cap) {
+              raw.erase(0, raw.size() - raw_cap);
+              res.truncated = true;
+            }
+          } else if (n == 0) {
+            eof = true;
+            break;
+          } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+          } else if (errno == EINTR) {
+            continue;
+          } else {
+            eof = true;
+            break;
+          }
+        }
+      }
+    }
+    ::close(pipefd[0]);
+
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (WIFEXITED(status)) {
+      res.exit_code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+      res.exit_code = 128 + WTERMSIG(status);
+    }
+    bool tail_trunc = false;
+    res.output = utf8_safe_tail_truncate(raw, max_output_bytes, &tail_trunc);
+    if (tail_trunc) res.truncated = true;
+    return res;
   }
 };
 

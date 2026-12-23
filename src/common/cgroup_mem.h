@@ -25,11 +25,17 @@
 namespace OssFileSystem {
 
 struct CgroupMemoryInfo {
-  uint64_t limit_bytes = 0;    // 0 = unlimited / not detected
-  uint64_t current_bytes = 0;  // 0 = unavailable
-  int cgroup_version = 0;      // 0 = none, 1 = cgroup v1, 2 = cgroup v2
-  std::string cgroup_dir;      // Resolved directory containing memory.current / usage
+  uint64_t limit_bytes = 0;     // 0 = unlimited / not detected
+  uint64_t current_bytes = 0;   // 0 = unavailable
+  uint64_t oom_kill_count = 0;  // P25 (P2-3): memory.events(.local) / oom_control
+  int cgroup_version = 0;       // 0 = none, 1 = cgroup v1, 2 = cgroup v2
+  std::string cgroup_dir;       // Resolved directory containing memory.current / usage
 };
+
+// Reads cgroup v2 (`memory.events.local` / `memory.events`) or cgroup v1
+// (`memory.oom_control`) `oom_kill` counter without requiring CAP_SYSLOG.
+uint64_t read_cgroup_oom_kill_count(const std::string &cgroup_dir,
+                                    int cgroup_version);
 
 // Detects the tightest finite cgroup v1/v2 memory limit governing the current
 // process. Accepts custom roots/paths for deterministic unit testing.
@@ -105,6 +111,9 @@ class MemoryPressureMonitor {
   int cgroup_version() const {
     return cgroup_version_.load(std::memory_order_acquire);
   }
+  uint64_t oom_kill_count() const {
+    return oom_kill_count_.load(std::memory_order_acquire);
+  }
 
   // Test hooks for deterministic unit tests.
   void set_usage_reader_for_test(std::function<uint64_t()> reader);
@@ -119,6 +128,7 @@ class MemoryPressureMonitor {
   std::string usage_file_;
   std::string stat_file_;
   std::string stat_reclaimable_key_;
+  std::string cgroup_dir_;
   std::string meminfo_path_ = "/proc/meminfo";
   uint64_t cg_limit_bytes_ = 0;
   std::function<uint64_t()> test_usage_reader_;
@@ -126,6 +136,7 @@ class MemoryPressureMonitor {
   std::atomic<uint64_t> last_usage_bytes_{0};
   std::atomic<uint64_t> last_sample_us_{0};
   std::atomic<uint64_t> high_pressure_events_{0};
+  std::atomic<uint64_t> oom_kill_count_{0};
   std::atomic<int> cgroup_version_{0};
   std::atomic<uint8_t> cached_level_{static_cast<uint8_t>(Level::kNormal)};
 };

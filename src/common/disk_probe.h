@@ -80,21 +80,36 @@ class DiskQuotaProbeService {
     uint64_t total_bytes = 0;
     uint64_t avail_bytes = 0;
     uint64_t updated_ms = 0;
+    uint64_t io_started_ms = 0;
+    uint64_t generation = 0;
     bool valid = false;
+    bool last_ok = false;
     bool inflight = false;
+    uint64_t dev_id = 0;
+    int dir_fd = -1;
+  };
+
+  struct PendingReq {
+    std::string cache_key;
+    std::string dir_path;
   };
 
   struct State {
     uint64_t cache_ttl_ms = 3000;
     uint64_t timeout_ms = 5000;
     ProbeFn probe_fn;
+    bool using_custom_probe = false;
 
     std::mutex mu;
     std::condition_variable req_cv;
     std::condition_variable done_cv;
     std::condition_variable exit_cv;
     std::unordered_map<std::string, CachedEntry> cache;
-    std::deque<std::string> pending_queue;
+    std::unordered_map<uint64_t, std::string> dev_to_primary_key;
+    std::deque<PendingReq> pending_queue;
+    bool worker_busy = false;
+    uint64_t worker_busy_since_ms = 0;
+    std::string worker_busy_key;
     bool stopping = false;
     bool worker_exited = false;
 
@@ -103,9 +118,14 @@ class DiskQuotaProbeService {
     std::atomic<uint64_t> probe_runs{0};
   };
 
+  static bool is_abnormal_locked(const CachedEntry &e, uint64_t now_ms,
+                                 uint64_t timeout_ms);
   static uint64_t steady_now_ms();
-  static bool default_fstatvfs_probe(const std::string &path, uint64_t *total,
-                                     uint64_t *avail);
+  static bool probe_with_pinned_fd(const std::string &path, int *pinned_fd,
+                                   uint64_t *dev_id_out, uint64_t *total,
+                                   uint64_t *avail);
+  static void run_single_probe(const std::shared_ptr<State> &st,
+                               const PendingReq &target, bool on_main_worker);
   static void worker_loop(std::shared_ptr<State> st);
 
   std::shared_ptr<State> state_;

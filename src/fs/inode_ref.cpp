@@ -15,7 +15,9 @@
  */
 
 #include <gflags/gflags.h>
+#include <photon/thread/thread.h>
 
+#include <atomic>
 #include <climits>
 
 #include "common/utils.h"
@@ -42,7 +44,7 @@ struct LockQueueElement {
   std::string_view name2;
   Inode **wnode2 = nullptr;
 
-  bool done = false;
+  std::atomic<bool> done{false};
   int err = 0;
 };
 
@@ -181,7 +183,7 @@ static int try_get_path2(Inode *parent1, std::string_view name1, Inode *parent2,
 }
 
 static void queue_element_wakeup(LockQueueElement *qe) {
-  if (qe->done) return;
+  if (qe->done.load(std::memory_order_acquire)) return;
 
   int err = 0;
   if (!qe->path2) {
@@ -194,7 +196,7 @@ static void queue_element_wakeup(LockQueueElement *qe) {
   if (err == -EAGAIN) return;
 
   qe->err = err;
-  qe->done = true;
+  qe->done.store(true, std::memory_order_release);
   qe->cv.notify_one();
 }
 
@@ -207,7 +209,7 @@ static void wake_up_queued(LockQueueElement *head) {
 static void queue_path(LockQueueElement **head_ptr, LockQueueElement *qe) {
   LockQueueElement **qp;
 
-  qe->done = false;
+  qe->done.store(false, std::memory_order_relaxed);
   qe->next = nullptr;
   for (qp = head_ptr; *qp != nullptr; qp = &(*qp)->next)
     ;
@@ -225,7 +227,21 @@ static void dequeue_path(LockQueueElement **head_ptr, LockQueueElement *qe) {
 static int wait_path(LockQueueElement **head_ptr, LockQueueElement *qe,
                      std::unique_lock<std::mutex> &l) {
   queue_path(head_ptr, qe);
-  qe->cv.wait(l, [&] { return qe->done; });
+  if (photon::CURRENT != nullptr) {
+    // P26 (P0-4): Cooperatively yield the Photon coroutine instead of blocking
+    // the OS worker thread in std::condition_variable::wait(), preventing
+    // permanent VirtioFS/VDUSE Photon vCPU self-deadlock when another fiber on
+    // the same vCPU holds the contended pathlock.
+    uint64_t sleep_us = 50;
+    while (!qe->done.load(std::memory_order_acquire)) {
+      l.unlock();
+      photon::thread_usleep(sleep_us);
+      if (sleep_us < 1000) sleep_us = std::min<uint64_t>(sleep_us * 2, 1000);
+      l.lock();
+    }
+  } else {
+    qe->cv.wait(l, [&] { return qe->done.load(std::memory_order_acquire); });
+  }
   dequeue_path(head_ptr, qe);
   return qe->err;
 }
@@ -257,16 +273,34 @@ const InodeRef OssFs::get_inode_ref(uint64_t nodeid,
       qe.wnode1 = need_write_path ? &ref.inode : nullptr;
       err = wait_path(&path_lockq_, &qe, l);
     }
-    inode->ref_ctr--;  // try_get_path will increase ref_ctr there and release
-                       // the ref we add in this function
-    if (err) {
-      should_try_invalidate = inode->ref_ctr == 0;
+    const bool retain_stale_ref =
+        (err == -ESTALE && inode->is_stale &&
+         (inode->has_retained_detached_meta() ||
+          (inode->is_file() &&
+           (!static_cast<FileInode *>(inode)->promoted_hidden_path.empty() ||
+            overwrite_retention_.find(nodeid, nullptr)))));
+    if (retain_stale_ref) {
+      // Preserve the extra ref_ctr++ acquired at line 246 and leave
+      // ref.inode_path empty so return_inode_ref() decrements ref_ctr-- without
+      // touching pathlocks, letting callers' `if (inode->is_stale)` branches
+      // serve detached retained metadata (fstat/fchmod/f*xattr/readlink) and
+      // late O_PATH open(O_RDONLY) cleanly instead of returning premature -ESTALE.
+      ref.inode_path.clear();
+      ref.inode = inode;
+      ref.acquire_write_path = false;
+      err = 0;
+    } else {
+      inode->ref_ctr--;  // try_get_path will increase ref_ctr there and release
+                         // the ref we add in this function
+      if (err) {
+        should_try_invalidate = inode->ref_ctr == 0;
+      }
     }
   }
   l.unlock();
 
   if (!err) {
-    if (acquire_path) {
+    if (acquire_path && !ref.inode_path.empty()) {
       if (FLAGS_enable_locking_debug_logs)
         LOG_DEBUG("locking ipath ` with `lock", ref.inode_path,
                   need_write_path ? "w" : "r");

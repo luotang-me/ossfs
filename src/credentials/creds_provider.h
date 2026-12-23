@@ -36,6 +36,45 @@ class CredentialsParser {
   static int from_json(const std::string &body, Result &out);
 
   static time_t expiration_to_time(std::string_view expiration);
+
+  // P21 (P1-14, TosFuse credentials.cc): Safe credential file reader using
+  // O_NONBLOCK + fstat() to reject FIFOs/sockets/devices/oversize files before
+  // blocking read() can hang mount startup or background reload.
+  static int read_file_safe(const std::string &path, std::string *body_out,
+                            std::string *err_out = nullptr,
+                            size_t max_bytes = 1024ULL * 1024);
+};
+
+// P21 (P1-14): Edge-triggered credential reload log deduplicator (emits logs
+// only on OK -> FAIL, FAIL -> OK, or error-reason transitions).
+class CredReloadLogDedup {
+ public:
+  bool should_log_failure(const std::string &reason) {
+    if (!in_failure_ || reason != last_reason_) {
+      in_failure_ = true;
+      last_reason_ = reason;
+      suppressed_ = 0;
+      return true;
+    }
+    suppressed_++;
+    return false;
+  }
+
+  bool should_log_recovery(uint64_t *suppressed_out = nullptr) {
+    if (!in_failure_) return false;
+    if (suppressed_out) *suppressed_out = suppressed_;
+    in_failure_ = false;
+    last_reason_.clear();
+    suppressed_ = 0;
+    return true;
+  }
+
+  uint64_t suppressed_count() const { return suppressed_; }
+
+ private:
+  bool in_failure_ = false;
+  std::string last_reason_;
+  uint64_t suppressed_ = 0;
 };
 
 // Decides when the refresh loop should retry after a failed credential
@@ -156,6 +195,7 @@ class CredentialsProvider : public Object {
   int64_t force_refresh_not_before_us_ = 0;
 
   std::unique_ptr<RefreshRetryStrategy> retry_strategy_;
+  CredReloadLogDedup log_dedup_;
 };
 
 CredentialsProvider *new_ram_role_creds_provider(std::string_view ram_role,

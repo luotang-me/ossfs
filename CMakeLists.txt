@@ -286,8 +286,9 @@ set(static_deps
   ${CITYHASH_LIBRARIES})
 
 option(OSSFS_REQUIRE_CURL_CARES
-  "Fail CMake configure if libcurl lacks AsynchDNS (c-ares/threaded async DNS, anti-curl#4852)" OFF)
+  "Fail CMake configure if libcurl lacks genuine c-ares async DNS resolver (anti-curl#4852; rejects threaded libc resolver)" OFF)
 set(OSSFS_CURL_HAS_ASYNCH_DNS 0)
+set(OSSFS_CURL_HAS_CARES 0)
 if (CURL_FOUND)
   set(_CURL_CONFIG_BIN "")
   if (OSSFS_CURL_PREFIX AND EXISTS "${OSSFS_CURL_PREFIX}/bin/curl-config")
@@ -303,7 +304,41 @@ if (CURL_FOUND)
       ERROR_QUIET)
     if (_CURL_FEATURES MATCHES "AsynchDNS")
       set(OSSFS_CURL_HAS_ASYNCH_DNS 1)
-      message(STATUS "libcurl async DNS verified (AsynchDNS enabled via ${_CURL_CONFIG_BIN})")
+    endif()
+    # P21 (P1-5): Debian/Ubuntu libcurl prints `AsynchDNS` even when built with
+    # the threaded libc resolver (vulnerable to curl#4852). Inspect --libs /
+    # --static-libs AND ldd/readelf linkage for genuine c-ares (`libcares`).
+    execute_process(
+      COMMAND "${_CURL_CONFIG_BIN}" --static-libs
+      OUTPUT_VARIABLE _CURL_STATIC_LIBS
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+    execute_process(
+      COMMAND "${_CURL_CONFIG_BIN}" --libs
+      OUTPUT_VARIABLE _CURL_LIBS
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+    if ("${_CURL_STATIC_LIBS} ${_CURL_LIBS}" MATCHES "(^|[ \t/-])(lcares|libcares)")
+      set(OSSFS_CURL_HAS_CARES 1)
+    elseif (OSSFS_CUSTOM_CURL_LIBRARY AND EXISTS "${OSSFS_CUSTOM_CURL_LIBRARY}")
+      execute_process(
+        COMMAND ldd "${OSSFS_CUSTOM_CURL_LIBRARY}"
+        OUTPUT_VARIABLE _CURL_LDD_OUT
+        ERROR_QUIET)
+      if (_CURL_LDD_OUT MATCHES "libcares")
+        set(OSSFS_CURL_HAS_CARES 1)
+      endif()
+    endif()
+    if (OSSFS_CURL_HAS_CARES)
+      message(STATUS "libcurl genuine c-ares async DNS verified via ${_CURL_CONFIG_BIN}")
+    elseif (OSSFS_CURL_HAS_ASYNCH_DNS)
+      if (OSSFS_REQUIRE_CURL_CARES)
+        message(FATAL_ERROR
+          "libcurl reports AsynchDNS but lacks c-ares linkage (threaded libc resolver is vulnerable to curl#4852); required by OSSFS_REQUIRE_CURL_CARES=ON")
+      else()
+        message(STATUS
+          "libcurl has AsynchDNS without c-ares (threaded libc resolver); pass -DOSSFS_REQUIRE_CURL_CARES=ON with a c-ares libcurl to enforce c-ares")
+      endif()
     else()
       if (OSSFS_REQUIRE_CURL_CARES)
         message(FATAL_ERROR
@@ -321,7 +356,8 @@ if (CURL_FOUND)
   target_include_directories(ossfs2_common PRIVATE ${CURL_INCLUDE_DIRS})
   target_compile_definitions(ossfs2_common PUBLIC
     OSSFS_HAVE_LIBCURL=1
-    OSSFS_CURL_HAS_ASYNCH_DNS=${OSSFS_CURL_HAS_ASYNCH_DNS})
+    OSSFS_CURL_HAS_ASYNCH_DNS=${OSSFS_CURL_HAS_ASYNCH_DNS}
+    OSSFS_CURL_HAS_CARES=${OSSFS_CURL_HAS_CARES})
 endif()
 
 target_sources(ossfs2_common PRIVATE
@@ -533,6 +569,13 @@ if (ENABLE_TESTING)
 
   add_executable(ossfs2-test ${ossfs2_test_srcs} src/options.cpp
                  src/fuse_adapter_ll.cpp)
+
+  # Compile the consolidated 12k-line ByteFuse/TosFuse unit test TU at -O1 -g0
+  # (~20s instead of ~8m single-threaded -O2 -g) without altering ossfs2 flags
+  # or -Wall -Werror / sanitizer checks.
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/oss/clouddrive/test/test_bytefuse_tosfuse.cpp
+    PROPERTIES COMPILE_OPTIONS "-O1;-g0")
 
   set_target_properties(ossfs2-test PROPERTIES
     BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBURING_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib")

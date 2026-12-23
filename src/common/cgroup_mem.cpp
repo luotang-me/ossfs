@@ -153,6 +153,29 @@ bool walk_cgroup_hierarchy(const std::string &start_dir,
 
 }  // namespace
 
+uint64_t read_cgroup_oom_kill_count(const std::string &cgroup_dir,
+                                    int cgroup_version) {
+  if (cgroup_dir.empty()) return 0;
+  uint64_t v = 0;
+  if (cgroup_version == 2) {
+    if (read_cgroup_stat_field(cgroup_dir + "/memory.events.local", "oom_kill",
+                               &v)) {
+      return v;
+    }
+    if (read_cgroup_stat_field(cgroup_dir + "/memory.events", "oom_kill", &v)) {
+      return v;
+    }
+    return 0;
+  }
+  if (cgroup_version == 1) {
+    if (read_cgroup_stat_field(cgroup_dir + "/memory.oom_control", "oom_kill",
+                               &v)) {
+      return v;
+    }
+  }
+  return 0;
+}
+
 CgroupMemoryInfo detect_cgroup_memory(const std::string &cgroup_root,
                                       const std::string &proc_cgroup) {
   CgroupMemoryInfo info;
@@ -215,6 +238,8 @@ CgroupMemoryInfo detect_cgroup_memory(const std::string &cgroup_root,
       info.limit_bytes = lim;
       info.current_bytes = cur;
       info.cgroup_dir = std::move(udir);
+      info.oom_kill_count =
+          read_cgroup_oom_kill_count(info.cgroup_dir, info.cgroup_version);
       return info;
     }
   }
@@ -239,6 +264,8 @@ CgroupMemoryInfo detect_cgroup_memory(const std::string &cgroup_root,
       info.limit_bytes = lim;
       info.current_bytes = cur;
       info.cgroup_dir = std::move(udir);
+      info.oom_kill_count =
+          read_cgroup_oom_kill_count(info.cgroup_dir, info.cgroup_version);
       return info;
     }
   }
@@ -253,6 +280,8 @@ CgroupMemoryInfo detect_cgroup_memory(const std::string &cgroup_root,
     info.limit_bytes = lim;
     info.current_bytes = cur;
     info.cgroup_dir = std::move(udir);
+    info.oom_kill_count =
+        read_cgroup_oom_kill_count(info.cgroup_dir, info.cgroup_version);
   } else if (walk_cgroup_hierarchy(cgroup_root + "/memory",
                                    cgroup_root + "/memory",
                                    "memory.limit_in_bytes",
@@ -262,6 +291,8 @@ CgroupMemoryInfo detect_cgroup_memory(const std::string &cgroup_root,
     info.limit_bytes = lim;
     info.current_bytes = cur;
     info.cgroup_dir = std::move(udir);
+    info.oom_kill_count =
+        read_cgroup_oom_kill_count(info.cgroup_dir, info.cgroup_version);
   }
   return info;
 }
@@ -330,6 +361,8 @@ void MemoryPressureMonitor::configure(uint64_t budget_bytes,
   usage_file_.clear();
   stat_file_.clear();
   stat_reclaimable_key_.clear();
+  cgroup_dir_ = cg.cgroup_dir;
+  oom_kill_count_.store(cg.oom_kill_count, std::memory_order_release);
   cg_limit_bytes_ = cg.limit_bytes;
   // Only bind to cgroup memory counters when a finite cgroup memory limit
   // actually governs this process. On bare-metal/VM hosts without a container
@@ -445,6 +478,12 @@ MemoryPressureMonitor::Level MemoryPressureMonitor::sample(bool force) {
       }
     }
   }
+  if (!cgroup_dir_.empty() && cgroup_version_.load(std::memory_order_relaxed) > 0) {
+    oom_kill_count_.store(
+        read_cgroup_oom_kill_count(
+            cgroup_dir_, cgroup_version_.load(std::memory_order_relaxed)),
+        std::memory_order_release);
+  }
   last_usage_bytes_.store(usage, std::memory_order_release);
   last_sample_us_.store(now, std::memory_order_release);
 
@@ -480,12 +519,14 @@ void MemoryPressureMonitor::reset_for_test() {
   usage_file_.clear();
   stat_file_.clear();
   stat_reclaimable_key_.clear();
+  cgroup_dir_.clear();
   meminfo_path_ = "/proc/meminfo";
   cg_limit_bytes_ = 0;
   budget_bytes_.store(0, std::memory_order_release);
   last_usage_bytes_.store(0, std::memory_order_release);
   last_sample_us_.store(0, std::memory_order_release);
   high_pressure_events_.store(0, std::memory_order_relaxed);
+  oom_kill_count_.store(0, std::memory_order_release);
   cgroup_version_.store(0, std::memory_order_release);
   cached_level_.store(static_cast<uint8_t>(Level::kNormal),
                       std::memory_order_release);

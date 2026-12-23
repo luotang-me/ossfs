@@ -36,6 +36,7 @@ enum class InitErrorCode : uint16_t {
   kInvalidChecksumMode = 1004,
   kInvalidSseConfig = 1005,
   kConflictingOptions = 1006,
+  kInvalidOption = 1007,
 
   // OI1100..OI1199: Mountpoint & local runtime directory checks
   kMountpointMissing = 1101,
@@ -50,6 +51,7 @@ enum class InitErrorCode : uint16_t {
   kAuthDenied = 1203,
   kTlsHandshakeFailed = 1204,
   kSsecKeyMismatch = 1205,
+  kRegionMismatch = 1206,
 
   // OI1300..OI1399: Kernel FUSE / VDUSE / io_uring / FDSTORE transport
   kFuseMountFailed = 1301,
@@ -110,6 +112,10 @@ inline const char *init_error_remediation(InitErrorCode code) {
       return "Verify SSE-C customer key matches the object encryption key.";
     case InitErrorCode::kVduseControlMissing:
       return "Load kernel modules: modprobe vduse virtio_vdpa virtiofs.";
+    case InitErrorCode::kInvalidOption:
+      return "Check command-line option syntax and URL encoding.";
+    case InitErrorCode::kRegionMismatch:
+      return "Set --oss_region / s3_region to match the bucket's x-amz-bucket-region header.";
     case InitErrorCode::kDowngradeIncompatible:
       return "Disable newer required capability bits before downgrading.";
     default:
@@ -120,6 +126,31 @@ inline const char *init_error_remediation(InitErrorCode code) {
 inline bool is_deferrable_init_error(InitErrorCode code) {
   return code == InitErrorCode::kBackendUnreachable ||
          code == InitErrorCode::kTlsHandshakeFailed;
+}
+
+// P25 (P2-4): Classifies empty-body HEAD bucket probe responses using HTTP
+// status, `x-amz-bucket-region` header, and transport errno into OI1201..OI1206.
+inline InitErrorCode classify_head_http_init_error(
+    int http_status, std::string_view bucket_region_hdr = {},
+    std::string_view configured_region = {}, int transport_errno = 0) {
+  if (http_status == 0) {
+    if (transport_errno == EPROTO || transport_errno == EKEYREJECTED) {
+      return InitErrorCode::kTlsHandshakeFailed;
+    }
+    return InitErrorCode::kBackendUnreachable;
+  }
+  if ((http_status == 301 || http_status == 400 || http_status == 403) &&
+      !bucket_region_hdr.empty() && !configured_region.empty() &&
+      bucket_region_hdr != configured_region) {
+    return InitErrorCode::kRegionMismatch;
+  }
+  if (http_status == 404) return InitErrorCode::kBucketNotFound;
+  if (http_status == 401 || http_status == 403) return InitErrorCode::kAuthDenied;
+  if (http_status == 400) return InitErrorCode::kInvalidConfig;
+  if (http_status >= 500 || http_status == 429 || http_status == 408) {
+    return InitErrorCode::kBackendUnreachable;
+  }
+  return InitErrorCode::kInternalInitError;
 }
 
 inline std::string format_init_error_json(InitErrorCode code,

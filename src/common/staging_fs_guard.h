@@ -1,0 +1,306 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+namespace OssFileSystem {
+
+// P21 (P1-9, TosFuse disk_quota/disk_monitor + ByteFuse LocalRuntimeDirectory):
+//   1. Backing-FS safety guard rejecting FUSE_SUPER_MAGIC (recursive deadlock),
+//      unbounded TMPFS_MAGIC (OOM), and directories overlapping mountpoint or
+//      binary installation directory.
+//   2. Auto part_size-aligned staging quota calculator with 10% free reserve
+//      split fairly across active mounts.
+//   3. Continuous DiskMonitor tracking both byte capacity and inode exhaustion
+//      (f_favail / f_files) for health checks and /metrics.
+
+class StagingFsGuard {
+ public:
+  static constexpr unsigned long kFuseSuperMagic = 0x65735546UL;
+  static constexpr unsigned long kTmpfsSuperMagic = 0x01021994UL;
+  static constexpr double kDefaultReserveRatio = 0.10;
+
+  struct BackingFsProbe {
+    unsigned long fs_magic = 0;
+    uint64_t total_bytes = 0;
+    uint64_t avail_bytes = 0;
+    uint64_t total_inodes = 0;
+    uint64_t avail_inodes = 0;
+    uint64_t host_mem_total_bytes = 0;
+  };
+
+  static std::string canonicalize_for_overlap(std::string_view raw) {
+    if (raw.empty()) return {};
+    std::error_code ec;
+    std::filesystem::path p(raw);
+    std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
+    std::string out = ec ? p.lexically_normal().string() : canon.string();
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return out;
+  }
+
+  static bool paths_overlap(std::string_view a_raw, std::string_view b_raw) {
+    if (a_raw.empty() || b_raw.empty()) return false;
+    std::string a = canonicalize_for_overlap(a_raw);
+    std::string b = canonicalize_for_overlap(b_raw);
+    if (a.empty() || b.empty()) return false;
+    if (a == "/" || b == "/") return true;
+    auto is_prefix = [](std::string_view p, std::string_view child) {
+      return child == p || (child.size() > p.size() &&
+                            child.compare(0, p.size(), p) == 0 &&
+                            child[p.size()] == '/');
+    };
+    return is_prefix(a, b) || is_prefix(b, a);
+  }
+
+  static uint64_t read_host_mem_total_bytes() {
+    std::ifstream ifs("/proc/meminfo");
+    std::string line;
+    while (std::getline(ifs, line)) {
+      if (line.compare(0, 9, "MemTotal:") == 0) {
+        unsigned long long kb = 0;
+        if (std::sscanf(line.c_str() + 9, "%llu", &kb) == 1) {
+          return static_cast<uint64_t>(kb) * 1024ULL;
+        }
+      }
+    }
+    return 0;
+  }
+
+  static std::string detect_install_dir() {
+    char buf[4096] = {};
+    ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return {};
+    std::string exe(buf, static_cast<size_t>(n));
+    size_t slash = exe.rfind('/');
+    if (slash == std::string::npos || slash == 0) return {};
+    return exe.substr(0, slash);
+  }
+
+  static bool validate_probe(const BackingFsProbe &probe,
+                             std::string_view dir_path,
+                             std::string_view mountpoint,
+                             std::string_view install_dir,
+                             bool reject_unbounded_tmpfs,
+                             std::string *err_out = nullptr) {
+    if (!mountpoint.empty() && paths_overlap(dir_path, mountpoint)) {
+      if (err_out) {
+        *err_out = "staging directory " + std::string(dir_path) +
+                   " overlaps FUSE mountpoint " + std::string(mountpoint);
+      }
+      return false;
+    }
+    if (!install_dir.empty() && paths_overlap(dir_path, install_dir)) {
+      if (err_out) {
+        *err_out = "staging directory " + std::string(dir_path) +
+                   " overlaps binary install directory " +
+                   std::string(install_dir);
+      }
+      return false;
+    }
+    if (probe.fs_magic == kFuseSuperMagic) {
+      if (err_out) {
+        *err_out = "staging directory " + std::string(dir_path) +
+                   " must not reside on a FUSE filesystem (FUSE_SUPER_MAGIC)";
+      }
+      return false;
+    }
+    if (reject_unbounded_tmpfs && probe.fs_magic == kTmpfsSuperMagic) {
+      // Linux default tmpfs mounts without explicit `size=` default to 50% of
+      // RAM (or >= 45% of MemTotal). Reject unbounded tmpfs to prevent silent
+      // host/cgroup OOM kills during large staging uploads.
+      const bool looks_unbounded =
+          (probe.total_bytes == 0) ||
+          (probe.host_mem_total_bytes > 0 &&
+           probe.total_bytes >= (probe.host_mem_total_bytes * 45ULL) / 100ULL);
+      if (looks_unbounded) {
+        if (err_out) {
+          *err_out = "staging directory " + std::string(dir_path) +
+                     " resides on unbounded tmpfs (TMPFS_MAGIC, total=" +
+                     std::to_string(probe.total_bytes) +
+                     "); mount with an explicit size= cap or use local disk";
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool validate_directory(const std::string &dir_path,
+                                 const std::string &mountpoint,
+                                 const std::string &install_dir = {},
+                                 bool reject_unbounded_tmpfs = true,
+                                 std::string *err_out = nullptr) {
+    struct statfs sfs {};
+    if (::statfs(dir_path.c_str(), &sfs) != 0) {
+      if (err_out) *err_out = "statfs failed for " + dir_path;
+      return false;
+    }
+    BackingFsProbe p;
+    p.fs_magic = static_cast<unsigned long>(sfs.f_type);
+    p.total_bytes = static_cast<uint64_t>(sfs.f_blocks) *
+                    static_cast<uint64_t>(sfs.f_bsize);
+    p.avail_bytes = static_cast<uint64_t>(sfs.f_bavail) *
+                    static_cast<uint64_t>(sfs.f_bsize);
+    p.total_inodes = static_cast<uint64_t>(sfs.f_files);
+    p.avail_inodes = static_cast<uint64_t>(sfs.f_ffree);
+    p.host_mem_total_bytes = read_host_mem_total_bytes();
+    return validate_probe(p, dir_path, mountpoint, install_dir,
+                          reject_unbounded_tmpfs, err_out);
+  }
+
+  // Computes per-mount staging quota aligned down to `part_size` after leaving
+  // `reserve_ratio` (default 10%) free disk headroom across `mount_count`.
+  // P24 (P1-8): When `mount_count > 2`, applies TosFuse's 1.2x overcommit
+  // factor (clamped to `usable`) so multi-tenant pools avoid severe under-use.
+  static uint64_t compute_auto_staging_quota(
+      uint64_t total_bytes, uint64_t avail_bytes, uint32_t mount_count,
+      uint64_t part_size, double reserve_ratio = kDefaultReserveRatio) {
+    const uint64_t eff_mounts = std::max<uint64_t>(1, mount_count);
+    const uint64_t eff_part =
+        std::max<uint64_t>(part_size, 4ULL * 1024 * 1024);
+    const double clamped_res = std::clamp(reserve_ratio, 0.0, 0.90);
+    const uint64_t reserve =
+        static_cast<uint64_t>(static_cast<double>(total_bytes) * clamped_res);
+    if (avail_bytes <= reserve) return 0;
+    const uint64_t usable = avail_bytes - reserve;
+    uint64_t per_mount = usable / eff_mounts;
+    if (eff_mounts > 2) {
+      per_mount = std::min<uint64_t>(
+          usable, static_cast<uint64_t>(
+                      static_cast<double>(usable) * 1.2 /
+                      static_cast<double>(eff_mounts)));
+    }
+    return (per_mount / eff_part) * eff_part;
+  }
+
+  static uint64_t reconfigure_auto_quota_shares(
+      const std::string &dir_path, uint32_t active_mount_count,
+      uint64_t part_size, double reserve_ratio = kDefaultReserveRatio) {
+    struct statvfs sv {};
+    if (dir_path.empty() || ::statvfs(dir_path.c_str(), &sv) != 0) return 0;
+    const uint64_t fr = sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize;
+    return compute_auto_staging_quota(
+        static_cast<uint64_t>(sv.f_blocks) * fr,
+        static_cast<uint64_t>(sv.f_bavail) * fr, active_mount_count, part_size,
+        reserve_ratio);
+  }
+};
+
+class DiskMonitor {
+ public:
+  struct Snapshot {
+    std::string path;
+    uint64_t total_bytes = 0;
+    uint64_t avail_bytes = 0;
+    uint64_t total_inodes = 0;
+    uint64_t avail_inodes = 0;
+    double free_bytes_ratio = 1.0;
+    double free_inodes_ratio = 1.0;
+    bool space_low = false;
+    bool inodes_low = false;
+    uint64_t space_alerts = 0;
+    uint64_t inode_alerts = 0;
+  };
+
+  static DiskMonitor &global() {
+    static DiskMonitor inst;
+    return inst;
+  }
+
+  void configure_thresholds(double min_free_bytes_ratio,
+                            double min_free_inodes_ratio) {
+    std::lock_guard<std::mutex> lk(mu_);
+    min_free_bytes_ratio_ = std::clamp(min_free_bytes_ratio, 0.0, 0.95);
+    min_free_inodes_ratio_ = std::clamp(min_free_inodes_ratio, 0.0, 0.95);
+  }
+
+  Snapshot update_from_values(const std::string &path, uint64_t total_bytes,
+                              uint64_t avail_bytes, uint64_t total_inodes,
+                              uint64_t avail_inodes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    last_.path = path;
+    last_.total_bytes = total_bytes;
+    last_.avail_bytes = avail_bytes;
+    last_.total_inodes = total_inodes;
+    last_.avail_inodes = avail_inodes;
+    last_.free_bytes_ratio =
+        (total_bytes > 0)
+            ? (static_cast<double>(avail_bytes) / static_cast<double>(total_bytes))
+            : 1.0;
+    last_.free_inodes_ratio =
+        (total_inodes > 0)
+            ? (static_cast<double>(avail_inodes) / static_cast<double>(total_inodes))
+            : 1.0;
+    last_.space_low =
+        (total_bytes > 0 && last_.free_bytes_ratio < min_free_bytes_ratio_);
+    last_.inodes_low =
+        (total_inodes > 0 && last_.free_inodes_ratio < min_free_inodes_ratio_);
+    if (last_.space_low) {
+      space_alerts_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (last_.inodes_low) {
+      inode_alerts_.fetch_add(1, std::memory_order_relaxed);
+    }
+    last_.space_alerts = space_alerts_.load(std::memory_order_relaxed);
+    last_.inode_alerts = inode_alerts_.load(std::memory_order_relaxed);
+    return last_;
+  }
+
+  bool sample_path(const std::string &dir_path, Snapshot *out = nullptr) {
+    struct statvfs sv {};
+    if (dir_path.empty() || ::statvfs(dir_path.c_str(), &sv) != 0) return false;
+    const uint64_t fr = sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize;
+    Snapshot s = update_from_values(
+        dir_path, static_cast<uint64_t>(sv.f_blocks) * fr,
+        static_cast<uint64_t>(sv.f_bavail) * fr,
+        static_cast<uint64_t>(sv.f_files), static_cast<uint64_t>(sv.f_favail));
+    if (out) *out = s;
+    return true;
+  }
+
+  Snapshot snapshot() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    Snapshot s = last_;
+    s.space_alerts = space_alerts_.load(std::memory_order_relaxed);
+    s.inode_alerts = inode_alerts_.load(std::memory_order_relaxed);
+    return s;
+  }
+
+ private:
+  mutable std::mutex mu_;
+  double min_free_bytes_ratio_ = 0.10;
+  double min_free_inodes_ratio_ = 0.05;
+  Snapshot last_;
+  std::atomic<uint64_t> space_alerts_{0};
+  std::atomic<uint64_t> inode_alerts_{0};
+};
+
+}  // namespace OssFileSystem

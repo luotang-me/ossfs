@@ -33,7 +33,20 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/bandwidth_governor.h"
+#include "common/cgroup_mem.h"
+#include "common/jemalloc_helper.h"
 #include "common/logger.h"
+#include "common/mount_manager.h"
+#include "common/op_amplification.h"
+#include "common/request_cpu_scope.h"
+#include "common/sharded_histogram.h"
+#include "common/staging_fs_guard.h"
+#include "common/virtiofs_transport.h"
+#include "fs/disk_cache.h"
+#include "fs/node_table_budget.h"
+#include "fs/smart_prefetch.h"
+#include "metric/metric_tag_schema.h"
 #include "metric/metrics.h"
 
 DEFINE_uint64(metrics_interval, 60, "metrics collection interval in seconds");
@@ -42,6 +55,8 @@ namespace OssFileSystem {
 namespace Metric {
 
 namespace {
+void flush_fuse_op_series_to_ttl_registry(MetricSeriesTtlRegistry &ttl_reg);
+
 struct ExtraProviderRegistry {
   std::mutex mu;
   std::atomic<uint64_t> next_id{1};
@@ -297,7 +312,441 @@ void append_process_metrics(std::string &output) {
              io_wchar_bytes);
   }
 }
+
+// P22 (P2-1) / P25 (P2-1): Immortal singletons prevent static-destruction UAF
+// when worker threads exit and flush their thread_local TlsSampleRing32.
+MetricSeriesTtlRegistry &global_metrics_ttl_registry() {
+  static MetricSeriesTtlRegistry *reg = new MetricSeriesTtlRegistry();
+  return *reg;
+}
+
+ShardedLatencyHistogram &metrics_fuse_op_histogram() {
+  static ShardedLatencyHistogram *hist = new ShardedLatencyHistogram();
+  return *hist;
+}
+
+ShardedLatencyHistogram &metrics_scrape_histogram() {
+  static ShardedLatencyHistogram *hist = new ShardedLatencyHistogram();
+  return *hist;
+}
+
+void append_p17_p21_metrics(std::string &output) {
+  auto emit_u64 = [&](const char *name, const char *type, const char *help,
+                      uint64_t v) {
+    output += "# HELP ";
+    output += name;
+    output += " ";
+    output += help;
+    output += "\n# TYPE ";
+    output += name;
+    output += " ";
+    output += type;
+    output += "\n";
+    output += name;
+    output += " ";
+    output += std::to_string(v);
+    output += "\n";
+  };
+
+  auto emit_f64 = [&](const char *name, const char *type, const char *help,
+                      double v) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.4f", v);
+    output += "# HELP ";
+    output += name;
+    output += " ";
+    output += help;
+    output += "\n# TYPE ";
+    output += name;
+    output += " ";
+    output += type;
+    output += "\n";
+    output += name;
+    output += " ";
+    output += buf;
+    output += "\n";
+  };
+
+  // 1. Per-category thread CPU attribution (RequestCpuTracker)
+  static constexpr std::array<std::pair<CpuOpCategory, const char *>, 4> kCats =
+      {{{CpuOpCategory::kMeta, "meta"},
+        {CpuOpCategory::kRead, "read"},
+        {CpuOpCategory::kWrite, "write"},
+        {CpuOpCategory::kAdmin, "admin"}}};
+  output +=
+      "# HELP ossfs2_request_cpu_requests_total Request count per CPU category\n"
+      "# TYPE ossfs2_request_cpu_requests_total counter\n";
+  for (const auto &[cat, cname] : kCats) {
+    auto st = RequestCpuTracker::global().stats(cat);
+    output += "ossfs2_request_cpu_requests_total{category=\"";
+    output += cname;
+    output += "\"} ";
+    output += std::to_string(st.requests);
+    output += "\n";
+  }
+  output +=
+      "# HELP ossfs2_request_cpu_ns_total Thread CPU nanoseconds per category\n"
+      "# TYPE ossfs2_request_cpu_ns_total counter\n";
+  for (const auto &[cat, cname] : kCats) {
+    auto st = RequestCpuTracker::global().stats(cat);
+    output += "ossfs2_request_cpu_ns_total{category=\"";
+    output += cname;
+    output += "\"} ";
+    output += std::to_string(st.total_cpu_ns);
+    output += "\n";
+  }
+  output +=
+      "# HELP ossfs2_request_cpu_max_ns Max single-request CPU ns per category\n"
+      "# TYPE ossfs2_request_cpu_max_ns gauge\n";
+  for (const auto &[cat, cname] : kCats) {
+    auto st = RequestCpuTracker::global().stats(cat);
+    output += "ossfs2_request_cpu_max_ns{category=\"";
+    output += cname;
+    output += "\"} ";
+    output += std::to_string(st.max_cpu_ns);
+    output += "\n";
+  }
+
+  // 2. BandwidthGovernor foreground/background & live EWMA prefetch hit ratio
+  auto bw = BandwidthGovernor::global().stats();
+  emit_u64("ossfs2_bandwidth_limit_bps", "gauge",
+           "Configured BandwidthGovernor limit in bytes/sec.", bw.limit_bps);
+  emit_u64("ossfs2_bandwidth_fg_bytes_total", "counter",
+           "Foreground read bytes accounted by BandwidthGovernor.",
+           bw.fg_bytes);
+  emit_u64("ossfs2_bandwidth_bg_bytes_total", "counter",
+           "Background prefetch bytes accounted by BandwidthGovernor.",
+           bw.bg_bytes);
+  emit_u64("ossfs2_bandwidth_bg_throttled_ops_total", "counter",
+           "Background prefetch chunks delayed by BandwidthGovernor.",
+           bw.bg_throttled_ops);
+  emit_f64("ossfs2_bandwidth_prefetch_hit_ratio", "gauge",
+           "Live EWMA prefetch hit ratio feeding BandwidthGovernor.",
+           bw.prefetch_hit_ratio);
+
+  // 3. DiskCache dual-CRC32C integrity counters
+  auto dc = DiskCachePageCrcVerifier::global_stats();
+  emit_u64("ossfs2_disk_cache_pages_hashed_total", "counter",
+           "Total DiskCache pages hashed with dual-CRC32C.", dc.pages_hashed);
+  emit_u64("ossfs2_disk_cache_pages_verified_total", "counter",
+           "Total DiskCache pages verified with dual-CRC32C.",
+           dc.pages_verified);
+  emit_u64("ossfs2_disk_cache_corruptions_total", "counter",
+           "Total DiskCache page corruptions detected.",
+           dc.corruptions_detected);
+  emit_u64("ossfs2_disk_cache_corrupt_evicted_total", "counter",
+           "Total corrupt DiskCache blocks evicted.",
+           dc.corrupt_blocks_evicted);
+
+  // 4. Process-wide NodeTableBudget
+  auto nb = NodeTableBudget::global().snapshot();
+  emit_u64("ossfs2_node_table_active_nodes", "gauge",
+           "Active inode count in NodeTableBudget.", nb.active_nodes);
+  emit_u64("ossfs2_node_table_active_bytes", "gauge",
+           "Active inode RAM bytes in NodeTableBudget.", nb.active_bytes);
+  emit_u64("ossfs2_node_table_ordinary_rejects_total", "counter",
+           "Ordinary lookups rejected/deferred by NodeTableBudget.",
+           nb.ordinary_rejects);
+  emit_u64("ossfs2_node_table_readdir_rejects_total", "counter",
+           "Readdir requests rejected by NodeTableBudget.", nb.readdir_rejects);
+
+  // 5. Cross-mount SharedPrefetchPool
+  auto sp = SharedPrefetchPool::global().stats();
+  emit_u64("ossfs2_prefetch_pool_active_ram_bytes", "gauge",
+           "Active-window RAM bytes in SharedPrefetchPool.",
+           sp.active_ram_bytes);
+  emit_u64("ossfs2_prefetch_pool_revisit_ram_bytes", "gauge",
+           "Revisit-tier RAM bytes in SharedPrefetchPool.",
+           sp.revisit_ram_bytes);
+  emit_u64("ossfs2_prefetch_pool_hits_total", "counter",
+           "Total hits in SharedPrefetchPool (active + revisit).",
+           sp.hits_active + sp.hits_revisit);
+  emit_u64("ossfs2_prefetch_pool_spilled_blocks", "gauge",
+           "Number of O_TMPFILE-spilled blocks in SharedPrefetchPool.",
+           sp.spilled_blocks);
+  emit_u64("ossfs2_prefetch_pool_invalidations_total", "counter",
+           "Total SharedPrefetchPool invalidations.", sp.invalidations);
+
+  // 6. Vhost-user-fs global inflight QoS
+  emit_u64("ossfs2_vhost_global_inflight", "gauge",
+           "Current global inflight requests across vhost-user-fs mounts.",
+           virtiofs::VhostInflightQos::global_inflight_counter().load(
+               std::memory_order_relaxed));
+  emit_u64("ossfs2_vhost_global_limit", "gauge",
+           "Configured global inflight limit for vhost-user-fs mounts.",
+           virtiofs::VhostInflightQos::global_limit_value().load(
+               std::memory_order_relaxed));
+
+  // 7. 5-min double-buffered OpAmplificationRecorder
+  output +=
+      "# HELP ossfs2_op_amplification_avg Average backend RPCs per op (5m)\n"
+      "# TYPE ossfs2_op_amplification_avg gauge\n";
+  for (size_t i = 0; i < static_cast<size_t>(AmplifiedOpKind::kCount); ++i) {
+    auto k = static_cast<AmplifiedOpKind>(i);
+    auto snap = WindowedOpAmplificationRecorder::global().snapshot(k);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.3f", snap.avg);
+    output += "ossfs2_op_amplification_avg{op=\"";
+    output += amplified_op_name(k);
+    output += "\"} ";
+    output += buf;
+    output += "\n";
+  }
+  output +=
+      "# HELP ossfs2_op_amplification_p99 P99 backend RPCs per op (5m)\n"
+      "# TYPE ossfs2_op_amplification_p99 gauge\n";
+  for (size_t i = 0; i < static_cast<size_t>(AmplifiedOpKind::kCount); ++i) {
+    auto k = static_cast<AmplifiedOpKind>(i);
+    auto snap = WindowedOpAmplificationRecorder::global().snapshot(k);
+    output += "ossfs2_op_amplification_p99{op=\"";
+    output += amplified_op_name(k);
+    output += "\"} ";
+    output += std::to_string(snap.p99);
+    output += "\n";
+  }
+  output +=
+      "# HELP ossfs2_op_amplification_max Max backend RPCs per op (5m)\n"
+      "# TYPE ossfs2_op_amplification_max gauge\n";
+  for (size_t i = 0; i < static_cast<size_t>(AmplifiedOpKind::kCount); ++i) {
+    auto k = static_cast<AmplifiedOpKind>(i);
+    auto snap = WindowedOpAmplificationRecorder::global().snapshot(k);
+    output += "ossfs2_op_amplification_max{op=\"";
+    output += amplified_op_name(k);
+    output += "\"} ";
+    output += std::to_string(snap.max);
+    output += "\n";
+  }
+
+  // 8. 38-stage RequestStageStatsTable (emit active stages)
+  bool any_stage = false;
+  for (size_t i = 0; i < kNumRequestStages38; ++i) {
+    auto st =
+        RequestStageStatsTable::global().stats(static_cast<RequestStage38>(i));
+    if (st.calls == 0) continue;
+    if (!any_stage) {
+      output +=
+          "# HELP ossfs2_request_stage_calls_total Calls per 38-stage pipeline\n"
+          "# TYPE ossfs2_request_stage_calls_total counter\n";
+      any_stage = true;
+    }
+    output += "ossfs2_request_stage_calls_total{stage=\"";
+    output += request_stage38_name(static_cast<RequestStage38>(i));
+    output += "\"} ";
+    output += std::to_string(st.calls);
+    output += "\n";
+  }
+
+  // 9. DiskMonitor (bytes + inodes capacity and alerts)
+  auto dm = DiskMonitor::global().snapshot();
+  emit_u64("ossfs2_disk_monitor_avail_bytes", "gauge",
+           "Available bytes on monitored local cache/staging filesystem.",
+           dm.avail_bytes);
+  emit_u64("ossfs2_disk_monitor_avail_inodes", "gauge",
+           "Available inodes on monitored local cache/staging filesystem.",
+           dm.avail_inodes);
+  emit_f64("ossfs2_disk_monitor_free_bytes_ratio", "gauge",
+           "Free byte ratio on monitored local cache/staging filesystem.",
+           dm.free_bytes_ratio);
+  emit_f64("ossfs2_disk_monitor_free_inodes_ratio", "gauge",
+           "Free inode ratio on monitored local cache/staging filesystem.",
+           dm.free_inodes_ratio);
+  emit_u64("ossfs2_disk_monitor_space_alerts_total", "counter",
+           "Disk space low-water alerts triggered by DiskMonitor.",
+           dm.space_alerts);
+  emit_u64("ossfs2_disk_monitor_inode_alerts_total", "counter",
+           "Disk inode low-water alerts triggered by DiskMonitor.",
+           dm.inode_alerts);
+
+  // 10. MetricSeriesTtlRegistry + lock-free per-(op,transport,result) rollup +
+  // cgroup oom_kill
+  auto &ttl_reg = global_metrics_ttl_registry();
+  flush_fuse_op_series_to_ttl_registry(ttl_reg);
+  (void)ttl_reg.reclaim_idle();
+  auto fuse_hist_snap = metrics_fuse_op_histogram().snapshot();
+  emit_u64("ossfs2_fuse_op_tls_samples_total", "counter",
+           "Total real FUSE/VirtioFS op latency samples recorded via TlsSampleRing32.",
+           fuse_hist_snap.total_count);
+  emit_u64("ossfs2_fuse_op_tls_p99_us", "gauge",
+           "P99 FUSE/VirtioFS op latency in microseconds from ShardedLatencyHistogram.",
+           fuse_hist_snap.p99_us());
+  auto hist_snap = metrics_scrape_histogram().snapshot();
+  emit_u64("ossfs2_metrics_scrape_samples_total", "counter",
+           "Total /metrics scrape latency samples recorded via TlsSampleRing32.",
+           hist_snap.total_count);
+  emit_u64("ossfs2_metrics_scrape_p99_us", "gauge",
+           "P99 /metrics scrape duration in microseconds.",
+           hist_snap.p99_us());
+  emit_u64("ossfs2_metrics_ttl_active_series", "gauge",
+           "Active dynamic metric series tracked by MetricSeriesTtlRegistry.",
+           ttl_reg.active_series());
+  emit_u64("ossfs2_metrics_ttl_reclaimed_total", "counter",
+           "Idle dynamic metric series reclaimed by MetricSeriesTtlRegistry.",
+           ttl_reg.reclaimed_total());
+  emit_u64("ossfs2_cgroup_oom_kill_total", "counter",
+           "Cgroup memory oom_kill counter from memory.events(.local)/oom_control.",
+           MemoryPressureMonitor::instance().oom_kill_count());
+
+  // 11. P28 (P2-1): Build info, local staging capacity usage %, jemalloc arena
+  // gauges, and 4-component prefetch wait breakdown.
+#if defined(__aarch64__)
+  static constexpr const char *kBuildArch = "aarch64";
+#elif defined(__x86_64__)
+  static constexpr const char *kBuildArch = "x86_64";
+#else
+  static constexpr const char *kBuildArch = "unknown";
+#endif
+  output += "# HELP ossfs2_build_info Build and architecture info.\n";
+  output += "# TYPE ossfs2_build_info gauge\n";
+  output += "ossfs2_build_info{version=\"ossfs2-p28\",arch=\"";
+  output += kBuildArch;
+  output += "\"} 1\n";
+
+  {
+    auto sqs = MountInstanceManager::global().shared_quota().snapshot();
+    double pct = (sqs.total_limit_bytes > 0)
+                     ? (static_cast<double>(sqs.total_used_bytes) * 100.0 /
+                        static_cast<double>(sqs.total_limit_bytes))
+                     : 0.0;
+    emit_f64("ossfs2_local_part_capacity_usage_percent", "gauge",
+             "Shared local staging/part capacity usage percentage.", pct);
+  }
+  {
+    auto jm = JemallocHelper::read_stats();
+    emit_u64("ossfs2_jemalloc_allocated_bytes", "gauge",
+             "Allocator allocated bytes (jemalloc or glibc).",
+             jm.allocated_bytes);
+    emit_u64("ossfs2_jemalloc_allocated_bytes_valid", "gauge",
+             "1 when jemalloc allocated<=active consistency check succeeded.",
+             jm.allocated_bytes_valid ? 1ULL : 0ULL);
+    emit_u64("ossfs2_jemalloc_active_bytes", "gauge",
+             "Jemalloc active bytes.", jm.active_bytes);
+    emit_u64("ossfs2_jemalloc_resident_bytes", "gauge",
+             "Jemalloc resident bytes.", jm.resident_bytes);
+    emit_u64("ossfs2_jemalloc_retained_bytes", "gauge",
+             "Jemalloc retained bytes.", jm.retained_bytes);
+    emit_u64("ossfs2_jemalloc_mapped_bytes", "gauge",
+             "Jemalloc mapped bytes.", jm.mapped_bytes);
+  }
+  {
+    auto &st_tbl = RequestStageStatsTable::global();
+    auto stage_sum = [&](RequestStage38 s) -> uint64_t {
+      return st_tbl.stats(s).total_us;
+    };
+    auto bw_st = BandwidthGovernor::global().stats();
+    output +=
+        "# HELP ossfs2_prefetch_wait_us Prefetch/read wait attribution by component.\n";
+    output += "# TYPE ossfs2_prefetch_wait_us counter\n";
+    output += "ossfs2_prefetch_wait_us{component=\"memory\"} " +
+              std::to_string(stage_sum(RequestStage38::kPrefetchPoolRead)) + "\n";
+    output += "ossfs2_prefetch_wait_us{component=\"bw_governor\"} " +
+              std::to_string(bw_st.bg_throttled_us) + "\n";
+    output += "ossfs2_prefetch_wait_us{component=\"concurrency\"} " +
+              std::to_string(stage_sum(RequestStage38::kQosAdmission)) + "\n";
+    output += "ossfs2_prefetch_wait_us{component=\"spill\"} " +
+              std::to_string(stage_sum(RequestStage38::kDiskCacheRead)) + "\n";
+  }
+}
+// P27 (P1-1): Lock-free, zero-allocation hot-path FUSE/VirtioFS op latency
+// recorder. Hot FUSE callbacks ONLY push into thread_local TlsSampleRing32 and
+// bump a fixed 64-slot atomic table (~3ns, 0 heap allocs, 0 global mutex);
+// series_key formatting and MetricSeriesTtlRegistry updates happen lazily on
+// /metrics scrape.
+struct FuseOpSeriesSlot {
+  std::atomic<uint64_t> hash{0};
+  std::atomic<const char *> op{nullptr};
+  std::atomic<const char *> transport{nullptr};
+  std::atomic<uint8_t> is_err{0};
+  std::atomic<uint64_t> pending_count{0};
+  std::atomic<uint64_t> pending_sum_us{0};
+};
+
+constexpr size_t kFuseOpSeriesSlots = 64;
+std::array<FuseOpSeriesSlot, kFuseOpSeriesSlots> &fuse_op_series_slots() {
+  static std::array<FuseOpSeriesSlot, kFuseOpSeriesSlots> slots{};
+  return slots;
+}
+
+uint64_t hash_fuse_op_series(const char *op, const char *transport,
+                             bool is_err) {
+  uint64_t h = 1469598103934665603ULL;
+  auto mix = [&](const char *s) {
+    if (!s) return;
+    for (; *s != '\0'; ++s) {
+      h ^= static_cast<uint8_t>(*s);
+      h *= 1099511628211ULL;
+    }
+    h ^= 0xffu;
+    h *= 1099511628211ULL;
+  };
+  mix(op);
+  mix(transport);
+  h ^= is_err ? 1ULL : 0ULL;
+  h *= 1099511628211ULL;
+  return h == 0 ? 1ULL : h;
+}
+
+void flush_fuse_op_series_to_ttl_registry(MetricSeriesTtlRegistry &ttl_reg) {
+  constexpr auto kFuseSchema = MetricTagSchemaFor("ossfs2_fuse_op_latency_us");
+  auto &slots = fuse_op_series_slots();
+  for (auto &slot : slots) {
+    uint64_t cnt = slot.pending_count.exchange(0, std::memory_order_acq_rel);
+    if (cnt == 0) continue;
+    uint64_t sum = slot.pending_sum_us.exchange(0, std::memory_order_acq_rel);
+    const char *op = slot.op.load(std::memory_order_acquire);
+    const char *tr = slot.transport.load(std::memory_order_acquire);
+    bool is_err = slot.is_err.load(std::memory_order_acquire) != 0;
+    auto sanitized = kFuseSchema.sanitize_tags(
+        {{"op", op ? op : "unknown"},
+         {"transport", tr ? tr : "fuse"},
+         {"result", is_err ? "err" : "ok"}});
+    std::string series_key;
+    series_key.reserve(64);
+    for (const auto &kv : sanitized) {
+      if (!series_key.empty()) series_key.push_back(',');
+      series_key += kv.first + "=" + kv.second;
+    }
+    ttl_reg.record(series_key, sum / cnt);
+  }
+}
 }  // namespace
+
+void record_fuse_op_latency_us(const char *op, const char *transport,
+                               uint64_t latency_us, int err) {
+  thread_local TlsSampleRing32 tls_op_ring(&metrics_fuse_op_histogram());
+  tls_op_ring.push(latency_us);
+  const char *op_s = op ? op : "unknown";
+  const char *tr_s = transport ? transport : "fuse";
+  const bool is_err = (err != 0);
+  const uint64_t h = hash_fuse_op_series(op_s, tr_s, is_err);
+  auto &slots = fuse_op_series_slots();
+  const size_t start = static_cast<size_t>(h & (kFuseOpSeriesSlots - 1));
+  for (size_t probe = 0; probe < 8; ++probe) {
+    auto &slot = slots[(start + probe) & (kFuseOpSeriesSlots - 1)];
+    uint64_t cur = slot.hash.load(std::memory_order_acquire);
+    if (cur == h) {
+      slot.pending_count.fetch_add(1, std::memory_order_relaxed);
+      slot.pending_sum_us.fetch_add(latency_us, std::memory_order_relaxed);
+      return;
+    }
+    if (cur == 0) {
+      uint64_t expected = 0;
+      if (slot.hash.compare_exchange_strong(expected, h,
+                                            std::memory_order_acq_rel)) {
+        slot.op.store(op_s, std::memory_order_release);
+        slot.transport.store(tr_s, std::memory_order_release);
+        slot.is_err.store(is_err ? 1u : 0u, std::memory_order_release);
+        slot.pending_count.fetch_add(1, std::memory_order_relaxed);
+        slot.pending_sum_us.fetch_add(latency_us, std::memory_order_relaxed);
+        return;
+      }
+      if (expected == h) {
+        slot.pending_count.fetch_add(1, std::memory_order_relaxed);
+        slot.pending_sum_us.fetch_add(latency_us, std::memory_order_relaxed);
+        return;
+      }
+    }
+  }
+}
 
 uint64_t register_extra_metrics_provider(
     std::function<void(std::string &)> provider) {
@@ -331,6 +780,7 @@ static std::array<std::string, PrometheusMetrics::kMetricsCount> kMetricsNames =
 
 // Output last `FLAGS_metrics_interval` seconds metrics in prometheus format.
 static int collect_metrics(std::string &output) {
+  const auto scrape_t0 = std::chrono::steady_clock::now();
   auto cur_metrics = get_metrics_map(FLAGS_metrics_interval);
   auto get_metric_val = [&](const std::string &key) -> uint64_t {
     auto iter = cur_metrics.find(key);
@@ -365,6 +815,9 @@ static int collect_metrics(std::string &output) {
   // requiring an external process/node exporter.
   append_process_metrics(output);
 
+  // P22 (P2-1): Export full P17-P21 subsystem counters & gauges.
+  append_p17_p21_metrics(output);
+
   // Append live runtime gauges from registered extra providers (e.g. CloudDrive).
   std::vector<std::function<void(std::string &)>> snapshot;
   {
@@ -378,6 +831,23 @@ static int collect_metrics(std::string &output) {
   for (const auto &fn : snapshot) {
     fn(output);
   }
+
+  const uint64_t scrape_us = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - scrape_t0)
+          .count());
+  thread_local TlsSampleRing32 tls_scrape_ring(&metrics_scrape_histogram());
+  tls_scrape_ring.push(scrape_us);
+  tls_scrape_ring.flush();
+  constexpr auto kScrapeSchema = MetricTagSchemaFor("ossfs2_fuse_op_latency_us");
+  auto sc_tags = kScrapeSchema.sanitize_tags(
+      {{"op", "metrics_scrape"}, {"transport", "http"}, {"result", "ok"}});
+  std::string sc_key;
+  for (const auto &kv : sc_tags) {
+    if (!sc_key.empty()) sc_key.push_back(',');
+    sc_key += kv.first + "=" + kv.second;
+  }
+  global_metrics_ttl_registry().record(sc_key, scrape_us);
 
   return 0;
 }

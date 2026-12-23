@@ -269,12 +269,20 @@ int CloudDriveStore::set_xattr(std::string_view path, const char *name,
   } else if (api_->provider() == Provider::kS3 && nsv.size() > 5 &&
              nsv.compare(0, 5, "user.") == 0 &&
              nsv.compare(0, 16, "user.clouddrive.") != 0) {
-    // P16-D / P17 (P0-9): Arbitrary writable `user.*` xattrs persisted on the
-    // canonical target (hardlink anchor for aliases).
-    if (!target_item.user_xattrs_loaded && !target_item.is_dir) {
+    // P16-D / P17 (P0-9) / P20 (P0-11): Always read-before-modify via a fresh
+    // HEAD on S3 (for BOTH files and directories) so cross-mount xattr keys
+    // written by peer clients are never silently dropped on CopyObject REPLACE.
+    {
       DriveItem fresh;
-      if (api_->get_item(target_item.id, &fresh) == 0) {
+      int fr = target_item.is_dir ? api_->get_dir_metadata(target_item.id, &fresh)
+                                  : api_->get_item(target_item.id, &fresh);
+      if (fr == 0) {
         target_item = std::move(fresh);
+      } else if (target_item.is_dir && fr == -ENOENT) {
+        // Implicit S3 directory (no `/` marker yet): start with empty xattrs;
+        // S3Api::update_metadata() will materialize the `/` marker on PUT.
+        target_item.user_xattrs.clear();
+        target_item.user_xattrs_loaded = true;
       }
     }
     std::string canon_key = "user." + to_lower_ascii(nsv.substr(5));
@@ -351,10 +359,16 @@ int CloudDriveStore::remove_xattr(std::string_view path, const char *name) {
   } else if (api_->provider() == Provider::kS3 && nsv.size() > 5 &&
              nsv.compare(0, 5, "user.") == 0 &&
              nsv.compare(0, 16, "user.clouddrive.") != 0) {
-    if (!target_item.user_xattrs_loaded && !target_item.is_dir) {
+    // P20 (P0-11): Always refresh from remote before removing a user.* xattr
+    // (supporting both files and implicit/explicit S3 directories).
+    {
       DriveItem fresh;
-      if (api_->get_item(target_item.id, &fresh) == 0) {
+      int fr = target_item.is_dir ? api_->get_dir_metadata(target_item.id, &fresh)
+                                  : api_->get_item(target_item.id, &fresh);
+      if (fr == 0) {
         target_item = std::move(fresh);
+      } else if (target_item.is_dir && fr == -ENOENT) {
+        return -ENODATA;
       }
     }
     patch.remove_user_xattrs.emplace_back("user." +
@@ -457,25 +471,32 @@ int CloudDriveStore::get_xattr(std::string_view path, const char *name,
       }
     }
   }
-  if (api_->provider() == Provider::kS3 && !item.is_dir &&
+  if (api_->provider() == Provider::kS3 &&
       nsv.size() > 5 && nsv.compare(0, 5, "user.") == 0 &&
       nsv.compare(0, 16, "user.clouddrive.") != 0) {
     if (!item.user_xattrs_loaded) {
       DriveItem fresh;
-      if (api_->get_item(item.id, &fresh) == 0) {
+      int fr = item.is_dir ? api_->get_dir_metadata(item.id, &fresh)
+                           : api_->get_item(item.id, &fresh);
+      if (fr == 0) {
         item = std::move(fresh);
-        maybe_restore_hardlink_meta(norm, item);
+        if (!item.is_dir) maybe_restore_hardlink_meta(norm, item);
         shared_->id_cache->put(norm, item);
+      } else if (item.is_dir && fr == -ENOENT) {
+        // Implicit S3 directory has no marker object -> no user.* xattrs.
+        return -ENODATA;
       }
     }
-    std::string target_norm;
-    DriveItem target_item;
-    std::string hl_gid;
-    if (resolve_hardlink_meta_target(norm, &item, &target_norm, &target_item,
-                                     &hl_gid) == 0 &&
-        target_norm != norm) {
-      item.user_xattrs = target_item.user_xattrs;
-      item.user_xattrs_loaded = target_item.user_xattrs_loaded;
+    if (!item.is_dir) {
+      std::string target_norm;
+      DriveItem target_item;
+      std::string hl_gid;
+      if (resolve_hardlink_meta_target(norm, &item, &target_norm, &target_item,
+                                       &hl_gid) == 0 &&
+          target_norm != norm) {
+        item.user_xattrs = target_item.user_xattrs;
+        item.user_xattrs_loaded = target_item.user_xattrs_loaded;
+      }
     }
   }
   std::string lookup_name =
@@ -1314,6 +1335,55 @@ int CloudDriveStore::truncate_object(std::string_view path, size_t to_size) {
   }
   if (item.size == to_size) return 0;
 
+  // P23 (P0-5): For large server-side shrink on S3-compatible backends, avoid
+  // downloading gigabytes to /tmp by rewriting via UploadPartCopy!
+  constexpr size_t kServerSideTruncateMinBytes = 5ULL * 1024 * 1024;
+  if (to_size < item.size && to_size >= kServerSideTruncateMinBytes &&
+      supports_multipart_upload_copy() && !shared_->crypt) {
+    void *mpu_ctx = nullptr;
+    int mr = init_multipart_upload(path, &mpu_ctx);
+    if (mr == 0 && mpu_ctx != nullptr) {
+      constexpr size_t kCopyPartBytes = 64ULL * 1024 * 1024;
+      constexpr uint64_t kMaxS3Parts = 10000ULL;
+      // P27 (P1-10): Dynamically upsize part_sz when to_size > 640 GiB so we
+      // never exceed S3's 10,000-part limit.
+      size_t part_sz = kCopyPartBytes;
+      if (to_size / part_sz >= kMaxS3Parts) {
+        size_t min_part = (to_size + kMaxS3Parts - 1) / kMaxS3Parts;
+        part_sz = ((min_part + (1ULL << 20) - 1) >> 20) << 20;
+      }
+      size_t off = 0;
+      int part_num = 1;
+      int copy_err = 0;
+      while (off < to_size) {
+        size_t rem = to_size - off;
+        size_t step = (rem > part_sz && rem - part_sz < kServerSideTruncateMinBytes)
+                          ? rem
+                          : std::min(rem, part_sz);
+        copy_err = upload_part_copy(mpu_ctx, static_cast<off_t>(off), step,
+                                    part_num, nullptr);
+        if (copy_err < 0) break;
+        off += step;
+        part_num++;
+      }
+      if (copy_err == 0) {
+        // P26 (P0-2): complete_multipart_upload() unconditionally takes
+        // ownership and destroys `mpu_ctx` on every outcome (including error).
+        // Null `mpu_ctx` first so we never UAF / double-free via abort!
+        void *ctx_to_complete = mpu_ctx;
+        mpu_ctx = nullptr;
+        int cr = complete_multipart_upload(ctx_to_complete, nullptr, nullptr);
+        if (cr == 0) {
+          invalidate_cached_meta(path);
+          return 0;
+        }
+      }
+      if (mpu_ctx != nullptr) {
+        (void)abort_multipart_upload(mpu_ctx);
+      }
+    }
+  }
+
   if (shared_->journal) {
     int fsr = shared_->journal->check_free_space(to_size);
     if (fsr < 0) return fsr;
@@ -1326,7 +1396,10 @@ int CloudDriveStore::truncate_object(std::string_view path, size_t to_size) {
   int tmp_fd = ::mkstemp(tmpl_buf.data());
   if (tmp_fd < 0) return -errno;
   ::unlink(tmpl_buf.data());
-  DEFER(::close(tmp_fd));
+  bool tmp_fd_closed = false;
+  DEFER({
+    if (!tmp_fd_closed && tmp_fd >= 0) (void)::close(tmp_fd);
+  });
 
   uint64_t copy_len = std::min<uint64_t>(to_size, item.size);
   if (copy_len > 0) {
@@ -1344,7 +1417,14 @@ int CloudDriveStore::truncate_object(std::string_view path, size_t to_size) {
           ? &item.version
           : nullptr;
   ssize_t ur = upload_from_source(path, &src, nullptr, exp_etag);
-  return ur < 0 ? static_cast<int>(ur) : 0;
+  // P28 (P2-5): Propagate explicit ::close(tmp_fd) error (e.g. delayed EIO/ENOSPC
+  // on local staging filesystem) rather than silently discarding it in DEFER.
+  int close_rc = ::close(tmp_fd);
+  int close_errno = errno;
+  tmp_fd_closed = true;
+  if (ur < 0) return static_cast<int>(ur);
+  if (close_rc != 0) return -close_errno;
+  return 0;
 }
 
 int CloudDriveStore::copy_object(std::string_view src_path,
@@ -1861,7 +1941,9 @@ void CloudDriveStore::refresh_hardlink_group_metadata(
         continue;
       }
       if (peer == anchor_path || group_id.empty()) {
-        src_for_retag.hardlink_role = group_id.empty() ? "" : "anchor";
+        // P23 (P0-9): Write explicit non-empty "plain" tombstone on demotion
+        // because S3 gateways may drop empty metadata headers.
+        src_for_retag.hardlink_role = group_id.empty() ? "plain" : "anchor";
         src_for_retag.hardlink_anchor.clear();
       }
     }
@@ -2223,6 +2305,19 @@ int CloudDriveStore::flush_background_work(bool for_unmount) {
     if (shared_->read_cache) {
       shared_->read_cache->flush_dirty_meta();
     }
+    // P21 (P1-3): Drain all coalesced dirty parent-directory metadata updates
+    // on unmount so cached parent mtime/entry sets remain consistent.
+    {
+      auto due_parents =
+          shared_->parent_dir_coalescer.drain_due_parents(/*force_all=*/true);
+      for (const auto &dp : due_parents) {
+        DriveItem pitem;
+        if (shared_->id_cache && shared_->id_cache->get(dp, &pitem)) {
+          pitem.mtime = timespec{::time(nullptr), 0};
+          shared_->id_cache->put(dp, pitem);
+        }
+      }
+    }
     shared_->save_meta_cache_if_dirty(true);
   } else {
     shared_->check_sighup_forget();
@@ -2257,6 +2352,26 @@ int CloudDriveStore::flush_background_work(bool for_unmount) {
       if (reclaimed > 0) {
         shared_->flat_table_reclaimed_bytes.fetch_add(
             reclaimed, std::memory_order_relaxed);
+      }
+    }
+    // P21 (P1-3) + P27 (P1-11): Periodically flush due (30s coalesced)
+    // parent-dir touches to both RAM id_cache and MetadataWritebackCache.
+    {
+      auto due_parents =
+          shared_->parent_dir_coalescer.drain_due_parents(/*force_all=*/false);
+      if (!due_parents.empty()) {
+        const int64_t now_ms =
+            static_cast<int64_t>(::time(nullptr)) * 1000LL;
+        for (const auto &dp : due_parents) {
+          DriveItem pitem;
+          if (shared_->id_cache && shared_->id_cache->get(dp, &pitem)) {
+            pitem.mtime = timespec{now_ms / 1000LL, 0};
+            shared_->id_cache->put(dp, pitem);
+          }
+          if (shared_->meta_writeback && dp != "/") {
+            (void)shared_->meta_writeback->enqueue_times(dp, now_ms, -1);
+          }
+        }
       }
     }
     if (shared_->read_cache) {

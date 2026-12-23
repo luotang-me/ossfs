@@ -237,6 +237,8 @@ class SparseReadCache {
                                       offset / block_size_, data.data(),
                                       data.size());
   }
+  bool read_idle_prefetch_block(const std::string &path, uint64_t offset,
+                                std::string *data_out);
   uint64_t otmpfile_spill_writes() const {
     return otmpfile_spill_writes_.load(std::memory_order_relaxed);
   }

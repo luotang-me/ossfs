@@ -819,15 +819,27 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
         }
         if (config.prefetch_otmpfile_spill) {
           rc->enable_otmpfile_spill();
-          // P17 (P0-3): Wire SharedPrefetchPool 60s idle RAM -> O_TMPFILE spill
-          // callback via weak_ptr so teardown never leaves a dangling ref.
+          // P17 (P0-3) + P26 (P0-10): Wire scoped SharedPrefetchPool spill
+          // callbacks keyed by `(mount_id, object_epoch, path)` so concurrent
+          // mounts or rewritten objects can never cross-read stale spilled
+          // bytes!
           std::weak_ptr<SparseReadCache> weak_spill_rc = rc;
-          SharedPrefetchPool::global().set_spill_callback(
-              [weak_spill_rc](const std::string &p, uint64_t off,
-                              const std::string &data) -> bool {
+          SharedPrefetchPool::global().set_default_scoped_spill_callbacks(
+              [weak_spill_rc](uint64_t mid, const std::string &p, uint64_t off,
+                              uint64_t epoch, const std::string &data) -> bool {
                 auto locked = weak_spill_rc.lock();
-                return locked ? locked->spill_idle_prefetch_block(p, off, data)
-                              : false;
+                if (!locked) return false;
+                std::string sk = "m" + std::to_string(mid) + ":e" +
+                                 std::to_string(epoch) + ":" + p;
+                return locked->spill_idle_prefetch_block(sk, off, data);
+              },
+              [weak_spill_rc](uint64_t mid, const std::string &p, uint64_t off,
+                              uint64_t epoch, std::string *data_out) -> bool {
+                auto locked = weak_spill_rc.lock();
+                if (!locked) return false;
+                std::string sk = "m" + std::to_string(mid) + ":e" +
+                                 std::to_string(epoch) + ":" + p;
+                return locked->read_idle_prefetch_block(sk, off, data_out);
               });
         }
         // P9-4: Register read_cache CLEAN eviction hook with SharedStagingQuota
@@ -1222,10 +1234,20 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
             emit("ossfs2_cd_meta_wb_pending_entries", mws.pending_entries);
           }
           {
-            auto ps = PoolHealthMonitor::global().snapshot();
+            // P28 (P2-1): Use snapshot_interval() so Jain fairness, submit/
+            // consume balance, and max_no_progress stall indicators are
+            // actually computed and exported on every /metrics scrape.
+            auto ps = PoolHealthMonitor::global().snapshot_interval();
             auto as = OpAmplificationRecorder::global().snapshot();
             emit("ossfs2_pool_jain_fairness_milli",
                  static_cast<uint64_t>(ps.jain_fairness * 1000.0));
+            emit("ossfs2_pool_submit_jain_fairness_milli",
+                 static_cast<uint64_t>(ps.submit_jain_fairness * 1000.0));
+            emit("ossfs2_pool_consume_jain_fairness_milli",
+                 static_cast<uint64_t>(ps.consume_jain_fairness * 1000.0));
+            emit("ossfs2_pool_max_no_progress_ms", ps.max_no_progress_ms);
+            emit("ossfs2_pool_max_pending_no_progress_us",
+                 ps.max_pending_no_progress_us);
             emit("ossfs2_pool_stalled_lanes", ps.stalled_lanes);
             emit("ossfs2_cd_amp_list_calls_total", as.list_calls);
             emit("ossfs2_cd_amp_list_entries_total", as.list_entries);

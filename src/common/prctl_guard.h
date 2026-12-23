@@ -138,4 +138,30 @@ inline ProcessRuntimeGuardStatus query_live_process_runtime_guards() {
   return st;
 }
 
+// P23 (P0-12, ByteFuse native_fuse_dev.cc): Temporarily clears
+// PR_SET_IO_FLUSHER around mount(2) / fuse_session_mount() so kernel
+// percpu_alloc() during mount does not fail with ENOMEM under PF_MEMALLOC_NOFS.
+class ScopedSuspendIoFlusher {
+ public:
+  ScopedSuspendIoFlusher() {
+    int cur = ::prctl(PR_GET_IO_FLUSHER, 0, 0, 0, 0);
+    if (cur > 0) {
+      if (::prctl(PR_SET_IO_FLUSHER, 0, 0, 0, 0) == 0) {
+        suspended_ = true;
+      }
+    }
+  }
+  ~ScopedSuspendIoFlusher() {
+    if (suspended_) {
+      (void)::prctl(PR_SET_IO_FLUSHER, 1, 0, 0, 0);
+    }
+  }
+  ScopedSuspendIoFlusher(const ScopedSuspendIoFlusher &) = delete;
+  ScopedSuspendIoFlusher &operator=(const ScopedSuspendIoFlusher &) = delete;
+  bool was_suspended() const { return suspended_; }
+
+ private:
+  bool suspended_ = false;
+};
+
 }  // namespace OssFileSystem

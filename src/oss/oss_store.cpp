@@ -76,8 +76,13 @@ ssize_t fd_body_writer_cb(void *ctx_ptr, IStream *output) {
   // The HTTP layer re-invokes this callback on retry; reset the accumulator
   // so the CRC always reflects exactly the body of the final attempt.
   if (ctx->crc64_acc) *ctx->crc64_acc = 0;
-  constexpr size_t kBufSize = 128 * 1024;
-  char buf[kBufSize];
+  // P27 (P1-2, TosFuse 2c2a3ba0f): Use a 256 KiB heap buffer instead of a
+  // 128 KiB Photon coroutine stack array to double streaming transfer chunk
+  // size and eliminate Photon fiber stack pressure.
+  constexpr size_t kBufSize = 256 * 1024;
+  std::unique_ptr<char[]> buf_guard(new (std::nothrow) char[kBufSize]);
+  if (!buf_guard) return -1;
+  char *buf = buf_guard.get();
   size_t remaining = ctx->count;
   off_t offset = 0;  // offset relative to ctx->base_offset
   while (remaining > 0) {
@@ -118,8 +123,10 @@ struct FdReaderCtx {
 // short-read.
 ssize_t fd_body_reader_cb(void *ctx_ptr, IStream *input) {
   auto *ctx = static_cast<FdReaderCtx *>(ctx_ptr);
-  constexpr size_t kBufSize = 128 * 1024;
-  char buf[kBufSize];
+  constexpr size_t kBufSize = 256 * 1024;
+  std::unique_ptr<char[]> buf_guard(new (std::nothrow) char[kBufSize]);
+  if (!buf_guard) return -ENOMEM;
+  char *buf = buf_guard.get();
   size_t total = 0;
   while (total < ctx->count) {
     size_t to_read = std::min(ctx->count - total, kBufSize);

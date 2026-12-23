@@ -44,12 +44,53 @@ class RemoteFastFail {
     uint64_t fast_fails = 0;
     uint64_t trips = 0;
     uint64_t recoveries = 0;
+    uint64_t inconclusive_probe_releases = 0;
     uint32_t consecutive_failures = 0;
     bool open = false;
+    bool half_open_probe_inflight = false;
     int last_errno = 0;
     std::string last_request_id;
     std::string last_host_id;
     std::string last_error_code;
+  };
+
+  // P20 (P0-2): RAII guard ensuring half_open_probe_ is ALWAYS released if a
+  // probe fails with a non-trip errno, HTTP 5xx, cancellation, or early return.
+  class HalfOpenProbeGuard {
+   public:
+    HalfOpenProbeGuard() = default;
+    HalfOpenProbeGuard(RemoteFastFail *owner, bool is_probe)
+        : owner_(owner), is_probe_(is_probe) {}
+    ~HalfOpenProbeGuard() { release_inconclusive(); }
+    HalfOpenProbeGuard(const HalfOpenProbeGuard &) = delete;
+    HalfOpenProbeGuard &operator=(const HalfOpenProbeGuard &) = delete;
+    HalfOpenProbeGuard(HalfOpenProbeGuard &&o) noexcept
+        : owner_(o.owner_), is_probe_(o.is_probe_) {
+      o.owner_ = nullptr;
+      o.is_probe_ = false;
+    }
+    HalfOpenProbeGuard &operator=(HalfOpenProbeGuard &&o) noexcept {
+      if (this != &o) {
+        release_inconclusive();
+        owner_ = o.owner_;
+        is_probe_ = o.is_probe_;
+        o.owner_ = nullptr;
+        o.is_probe_ = false;
+      }
+      return *this;
+    }
+    void disarm() { is_probe_ = false; }
+    bool is_probe() const { return is_probe_; }
+    void release_inconclusive() {
+      if (owner_ && is_probe_) {
+        owner_->release_half_open_probe();
+        is_probe_ = false;
+      }
+    }
+
+   private:
+    RemoteFastFail *owner_ = nullptr;
+    bool is_probe_ = false;
   };
 
   explicit RemoteFastFail(uint64_t window_ms = kDefaultWindowMs,
@@ -64,7 +105,11 @@ class RemoteFastFail {
   }
 
   // Returns 0 if caller may proceed, or negative cached errno if circuit is open.
-  int check_before_rpc(uint64_t override_now_ms = 0) {
+  // When `admitted_as_probe_out` is non-null, sets it to true iff this caller
+  // claimed the exclusive half-open probe slot.
+  int check_before_rpc(bool *admitted_as_probe_out,
+                       uint64_t override_now_ms = 0) {
+    if (admitted_as_probe_out) *admitted_as_probe_out = false;
     const uint64_t win = window_ms_.load(std::memory_order_acquire);
     if (win == 0) return 0;
     const uint64_t open_until = open_until_ms_.load(std::memory_order_acquire);
@@ -79,11 +124,30 @@ class RemoteFastFail {
     bool expected = false;
     if (half_open_probe_.compare_exchange_strong(expected, true,
                                                  std::memory_order_acq_rel)) {
+      if (admitted_as_probe_out) *admitted_as_probe_out = true;
       return 0;
     }
     fast_fails_.fetch_add(1, std::memory_order_relaxed);
     int err = last_errno_.load(std::memory_order_acquire);
     return err < 0 ? err : -EIO;
+  }
+
+  int check_before_rpc(uint64_t override_now_ms = 0) {
+    return check_before_rpc(nullptr, override_now_ms);
+  }
+
+  HalfOpenProbeGuard acquire_probe_guard(int *err_out,
+                                         uint64_t override_now_ms = 0) {
+    bool is_probe = false;
+    int err = check_before_rpc(&is_probe, override_now_ms);
+    if (err_out) *err_out = err;
+    return HalfOpenProbeGuard(this, err == 0 && is_probe);
+  }
+
+  void release_half_open_probe() {
+    if (half_open_probe_.exchange(false, std::memory_order_acq_rel)) {
+      inconclusive_probe_releases_.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 
   void record_success() {
@@ -145,10 +209,14 @@ class RemoteFastFail {
     s.fast_fails = fast_fails_.load(std::memory_order_relaxed);
     s.trips = trips_.load(std::memory_order_relaxed);
     s.recoveries = recoveries_.load(std::memory_order_relaxed);
+    s.inconclusive_probe_releases =
+        inconclusive_probe_releases_.load(std::memory_order_relaxed);
     s.consecutive_failures =
         consecutive_failures_.load(std::memory_order_acquire);
     const uint64_t until = open_until_ms_.load(std::memory_order_acquire);
     s.open = (until > 0 && now < until);
+    s.half_open_probe_inflight =
+        half_open_probe_.load(std::memory_order_acquire);
     s.last_errno = last_errno_.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lk(diag_mu_);
     s.last_request_id = last_request_id_;
@@ -160,6 +228,31 @@ class RemoteFastFail {
   static bool is_trip_worthy_errno(int neg_errno) {
     return neg_errno == -ECONNREFUSED || neg_errno == -EHOSTUNREACH ||
            neg_errno == -ENETUNREACH || neg_errno == -ETIMEDOUT;
+  }
+
+  // Only 2xx/3xx and expected conditional/missing/EOF statuses count as backend
+  // reachability+auth success. 401/403/429/5xx must NEVER reset the breaker.
+  static bool is_success_status(int http_status) {
+    return (http_status >= 200 && http_status < 400) || http_status == 404 ||
+           http_status == 412 || http_status == 416;
+  }
+
+  // Terminal authentication/authorization errors trip the breaker on persistent
+  // failure instead of falsely calling record_success().
+  // P23 (P0-7): Bodyless HTTP 403 on HEAD is the standard S3/OSS/RustFS
+  // response for non-existent keys when IAM omits s3:ListBucket, so it must
+  // NEVER trip the mount-wide circuit breaker.
+  static bool is_auth_failure_status(int http_status,
+                                     std::string_view err_code = {},
+                                     bool is_head = false) {
+    if (http_status == 401) return true;
+    if (http_status != 403) return false;
+    if (err_code.empty()) return !is_head;
+    return err_code == "InvalidAccessKeyId" ||
+           err_code == "SignatureDoesNotMatch" ||
+           err_code == "AccessDenied" || err_code == "ExpiredToken" ||
+           err_code == "InvalidToken" || err_code == "AccountProblem" ||
+           err_code == "InvalidSecurity" || err_code == "RequestTimeTooSkewed";
   }
 
  private:
@@ -179,13 +272,15 @@ class RemoteFastFail {
   std::atomic<uint64_t> fast_fails_{0};
   std::atomic<uint64_t> trips_{0};
   std::atomic<uint64_t> recoveries_{0};
+  std::atomic<uint64_t> inconclusive_probe_releases_{0};
   mutable std::mutex diag_mu_;
   std::string last_request_id_;
   std::string last_host_id_;
   std::string last_error_code_;
 };
 
-// P18 (P1-9): 30-second parent-directory metadata mutation coalescer.
+// P18 (P1-9) / P21 (P1-3): 30-second parent-directory metadata mutation
+// coalescer with pending dirty-parent tracking and periodic / unmount drain.
 // Prevents high-rate child create/unlink/mkdir storms from issuing O(N) remote
 // parent-marker PUTs by coalescing repeated parent mtime/nlink touches per dir.
 class ParentDirMetaCoalescer {
@@ -195,32 +290,77 @@ class ParentDirMetaCoalescer {
   explicit ParentDirMetaCoalescer(uint64_t window_ms = kDefaultCoalesceMs)
       : window_ms_(window_ms) {}
 
-  // Returns true if the caller should execute a remote parent metadata refresh
-  // now (at most once per `window_ms_` per directory), or false if coalesced.
-  bool should_flush_now(std::string_view dir_path,
-                        uint64_t override_now_ms = 0) {
+  // Marks `dir_path` dirty (child added/removed/renamed) and returns true if
+  // an immediate flush is admitted right now (first mutation or window
+  // elapsed), or false if deferred for periodic / unmount batch drain.
+  bool record_dirty_parent(std::string_view dir_path,
+                           uint64_t override_now_ms = 0) {
     if (dir_path.empty() || dir_path == "/") return false;
     const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
     std::lock_guard<std::mutex> lk(mu_);
     std::string key(dir_path);
     auto it = last_flushed_ms_.find(key);
     if (it != last_flushed_ms_.end() && (now - it->second) < window_ms_) {
+      if (dirty_since_ms_.size() < 16384 &&
+          dirty_since_ms_.find(key) == dirty_since_ms_.end()) {
+        dirty_since_ms_[std::move(key)] = now;
+      }
       coalesced_skips_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
     if (last_flushed_ms_.size() >= 16384 && it == last_flushed_ms_.end()) {
       last_flushed_ms_.clear();
     }
+    dirty_since_ms_.erase(key);
     last_flushed_ms_[std::move(key)] = now;
     flushes_admitted_.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
 
+  // Backward-compatible alias for record_dirty_parent().
+  bool should_flush_now(std::string_view dir_path,
+                        uint64_t override_now_ms = 0) {
+    return record_dirty_parent(dir_path, override_now_ms);
+  }
+
+  // Returns all dirty parent directories whose coalesce window has expired (or
+  // all pending dirty parents when `force_all == true`, e.g. on unmount) and
+  // advances their last-flushed timestamps.
+  std::vector<std::string> drain_due_parents(bool force_all = false,
+                                             uint64_t override_now_ms = 0) {
+    const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+    std::vector<std::string> due;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = dirty_since_ms_.begin(); it != dirty_since_ms_.end();) {
+      auto fit = last_flushed_ms_.find(it->first);
+      const uint64_t last = (fit != last_flushed_ms_.end()) ? fit->second : 0;
+      if (force_all || now < last || (now - last) >= window_ms_) {
+        due.push_back(it->first);
+        last_flushed_ms_[it->first] = now;
+        it = dirty_since_ms_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (!due.empty()) {
+      drained_batches_.fetch_add(1, std::memory_order_relaxed);
+      flushes_admitted_.fetch_add(due.size(), std::memory_order_relaxed);
+    }
+    return due;
+  }
+
+  size_t pending_dirty_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return dirty_since_ms_.size();
+  }
   uint64_t flushes_admitted() const {
     return flushes_admitted_.load(std::memory_order_relaxed);
   }
   uint64_t coalesced_skips() const {
     return coalesced_skips_.load(std::memory_order_relaxed);
+  }
+  uint64_t drained_batches() const {
+    return drained_batches_.load(std::memory_order_relaxed);
   }
 
  private:
@@ -234,8 +374,10 @@ class ParentDirMetaCoalescer {
   uint64_t window_ms_;
   mutable std::mutex mu_;
   std::unordered_map<std::string, uint64_t> last_flushed_ms_;
+  std::unordered_map<std::string, uint64_t> dirty_since_ms_;
   std::atomic<uint64_t> flushes_admitted_{0};
   std::atomic<uint64_t> coalesced_skips_{0};
+  std::atomic<uint64_t> drained_batches_{0};
 };
 
 }  // namespace OssFileSystem

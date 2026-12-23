@@ -277,7 +277,9 @@ class NodeAdmissionQueue {
   // Immediately invokes `on_admitted` if capacity is available; otherwise
   // enqueues non-blockingly (returns false only if max_waiters_ is exceeded).
   bool try_admit_or_enqueue(uint64_t count, uint64_t bytes,
-                            NodeAdmissionClass cls, AdmittedCb on_admitted) {
+                            NodeAdmissionClass cls, AdmittedCb on_admitted,
+                            uint64_t *ticket_out = nullptr) {
+    if (ticket_out) *ticket_out = 0;
     if (!budget_ || !on_admitted) return false;
     NodeBudgetReservation res;
     if (budget_->reserve_pending(count, bytes, cls, &res)) {
@@ -294,9 +296,25 @@ class NodeAdmissionQueue {
       on_admitted(res);
       return true;
     }
-    waiters_.push_back(Waiter{count, bytes, cls, std::move(on_admitted)});
+    uint64_t tid = ++next_ticket_;
+    waiters_.push_back(Waiter{tid, count, bytes, cls, std::move(on_admitted)});
+    if (ticket_out) *ticket_out = tid;
     enqueued_.fetch_add(1, std::memory_order_relaxed);
     return true;
+  }
+
+  // Removes a waiter by ticket so callers that stop waiting never leave zombie
+  // entries accumulating in the queue under sustained pressure.
+  bool cancel_waiter(uint64_t ticket) {
+    if (ticket == 0) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = waiters_.begin(); it != waiters_.end(); ++it) {
+      if (it->ticket == ticket) {
+        waiters_.erase(it);
+        return true;
+      }
+    }
+    return false;
   }
 
   // Wakes as many queued waiters as can now reserve capacity, prioritizing
@@ -335,6 +353,7 @@ class NodeAdmissionQueue {
 
  private:
   struct Waiter {
+    uint64_t ticket = 0;
     uint64_t count = 0;
     uint64_t bytes = 0;
     NodeAdmissionClass cls = NodeAdmissionClass::kOrdinary;
@@ -344,6 +363,7 @@ class NodeAdmissionQueue {
   NodeTableBudget *budget_;
   size_t max_waiters_;
   mutable std::mutex mu_;
+  uint64_t next_ticket_ = 0;
   std::deque<Waiter> waiters_;
   std::atomic<uint64_t> enqueued_{0};
   std::atomic<uint64_t> woken_{0};

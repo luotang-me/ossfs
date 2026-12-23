@@ -98,6 +98,8 @@ int VhostUserFsServer::start(const std::string &socket_path,
 
   transport_ = std::make_unique<VhostUserFsTransport>(
       fs_tag_, req_qs, std::move(handler), enable_notification_queue);
+  transport_->dispatcher().set_access_policy(allow_other_, allow_root_,
+                                             mount_uid_);
   if (iov_handler) {
     transport_->dispatcher().set_iov_handler(std::move(iov_handler));
   }
@@ -121,6 +123,8 @@ int VhostUserFsServer::start(const std::string &socket_path,
   }
 
   transport_->set_vring_update_callback(
+      [this](uint32_t qidx) { notify_vring_rearm(qidx); });
+  transport_->set_vring_wake_callback(
       [this](uint32_t qidx) { notify_vring_rearm(qidx); });
 
   running_.store(true, std::memory_order_release);
@@ -150,6 +154,7 @@ void VhostUserFsServer::stop() {
   client_connected_.store(false, std::memory_order_release);
   if (transport_) {
     transport_->set_vring_update_callback(nullptr);
+    transport_->set_vring_wake_callback(nullptr);
     transport_->cleanup();
   }
   for (auto &w : workers_) {
@@ -204,7 +209,7 @@ void VhostUserFsServer::ctrl_event_loop() {
     }
     client_connected_.store(false, std::memory_order_release);
     if (transport_) {
-      transport_->cleanup();
+      transport_->reset_persistent_state_after_disconnect();
     }
     for (uint32_t i = 0; i < workers_.size(); ++i) {
       notify_vring_rearm(i);
@@ -277,13 +282,16 @@ void VhostUserFsServer::vq_event_loop(uint32_t qidx) {
   (void)::epoll_ctl(epfd, EPOLL_CTL_ADD, rfd, &ev);
 
   int watched_kick_fd = -1;
+  uint64_t watched_kick_gen = 0;
   auto rearm_kick = [&]() {
+    rearm_kick_calls_.fetch_add(1, std::memory_order_relaxed);
     if (watched_kick_fd >= 0) {
       (void)::epoll_ctl(epfd, EPOLL_CTL_DEL, watched_kick_fd, nullptr);
       ::close(watched_kick_fd);
       watched_kick_fd = -1;
     }
     if (!transport_) return;
+    watched_kick_gen = transport_->vring_kick_gen(qidx);
     int dfd = transport_->dup_vring_kick_fd(qidx);
     if (dfd >= 0) {
       struct epoll_event kev {};
@@ -312,7 +320,13 @@ void VhostUserFsServer::vq_event_loop(uint32_t qidx) {
   struct epoll_event events[4];
   while (running_.load(std::memory_order_acquire)) {
     int n = ::epoll_wait(epfd, events, 4, 200);
-    if (n <= 0) continue;
+    if (n <= 0) {
+      if (n == 0 && watched_kick_fd >= 0 && transport_ &&
+          transport_->is_vring_backpressure_stalled(qidx)) {
+        pump_queue();
+      }
+      continue;
+    }
     for (int i = 0; i < n; ++i) {
       int fd = events[i].data.fd;
       if (fd == stop_fd_) {
@@ -324,7 +338,11 @@ void VhostUserFsServer::vq_event_loop(uint32_t qidx) {
         uint64_t drained = 0;
         while (::read(rfd, &drained, sizeof(drained)) > 0) {
         }
-        rearm_kick();
+        const uint64_t cur_gen =
+            transport_ ? transport_->vring_kick_gen(qidx) : 0;
+        if (cur_gen != watched_kick_gen) {
+          rearm_kick();
+        }
         if (watched_kick_fd >= 0) {
           pump_queue();
         }
@@ -400,8 +418,11 @@ VhostUserFsServer::Stats VhostUserFsServer::stats() const {
     auto qst = transport_->qos().stats();
     s.qos_backpressure_events = qst.backpressure_events;
     s.qos_unmount_rejects = qst.unmount_rejects;
+    s.backpressure_wake_signals = transport_->backpressure_wake_signals();
+    s.disconnect_resets = transport_->disconnect_resets();
     s.active_queues = transport_->active_vring_count();
   }
+  s.rearm_kick_calls = rearm_kick_calls_.load(std::memory_order_relaxed);
   s.client_sessions = client_sessions_.load(std::memory_order_relaxed);
   s.client_connected = client_connected_.load(std::memory_order_acquire);
   return s;

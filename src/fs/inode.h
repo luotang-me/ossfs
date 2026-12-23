@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -116,13 +117,26 @@ struct Attribute {
   static mode_t DEFAULT_FILE_MODE;
 };
 
-// Posix extended attributes (mode/uid/gid/atime/rdev).
+// Posix extended attributes (mode/uid/gid/atime/ctime/rdev).
 struct PosixExtAttr {
   mode_t mode = 0;
   uid_t uid = 0;
   gid_t gid = 0;
   dev_t rdev = 0;
   struct timespec atime = {};
+  struct timespec ctime = {};
+  bool has_ctime = false;
+};
+
+// P20 (P0-10): Snapshot of stat + xattrs + symlink target retained on an open
+// inode after unlink() so POSIX fstat/fchmod/fchown/futimens/f*xattr/readlink
+// continue working cleanly until the last open fd is released.
+struct RetainedDetachedMeta {
+  bool active = false;
+  struct stat st {};
+  std::map<std::string, std::string> xattrs;
+  std::string symlink_target;
+  uint64_t owner_generation = 0;
 };
 
 struct Inode {
@@ -159,14 +173,73 @@ struct Inode {
   std::atomic<bool> sys_xattrs_known_empty{false};
   std::atomic<bool> security_cap_known_absent{false};
   std::atomic<bool> saw_security_capability_xattr{false};
+  // P26 (P0-15): Monotonic observation timestamps (ms) bounding empty-xattr
+  // fast paths to `attr_timeout` so remotely added xattrs/capabilities become
+  // visible once the attribute TTL expires.
+  std::atomic<uint64_t> xattr_empty_observed_ms_{0};
+  std::atomic<uint64_t> security_cap_absent_observed_ms_{0};
   // P16-D: Lock-free fast-path indicator for FUSE_WRITE_KILL_PRIV SUID/SGID
   // clearing (0 overhead on the 99.9999% non-setuid/setgid write path).
   std::atomic<bool> has_suid_sgid{false};
+
+  static uint64_t steady_now_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+
+  void mark_xattrs_known_empty(bool v) {
+    if (v) {
+      xattr_empty_observed_ms_.store(steady_now_ms(),
+                                     std::memory_order_release);
+      xattrs_known_empty.store(true, std::memory_order_release);
+    } else {
+      xattrs_known_empty.store(false, std::memory_order_release);
+      xattr_empty_observed_ms_.store(0, std::memory_order_release);
+    }
+  }
+
+  void mark_security_cap_known_absent(bool v) {
+    if (v) {
+      security_cap_absent_observed_ms_.store(steady_now_ms(),
+                                             std::memory_order_release);
+      security_cap_known_absent.store(true, std::memory_order_release);
+    } else {
+      security_cap_known_absent.store(false, std::memory_order_release);
+      security_cap_absent_observed_ms_.store(0, std::memory_order_release);
+    }
+  }
+
+  bool is_xattrs_known_empty_fresh(uint64_t ttl_sec) const {
+    if (ttl_sec == 0 || !xattrs_known_empty.load(std::memory_order_acquire)) {
+      return false;
+    }
+    const uint64_t obs =
+        xattr_empty_observed_ms_.load(std::memory_order_acquire);
+    if (obs == 0) return false;
+    const uint64_t now = steady_now_ms();
+    return now >= obs && (now - obs) < ttl_sec * 1000ULL;
+  }
+
+  bool is_security_cap_known_absent_fresh(uint64_t ttl_sec) const {
+    if (ttl_sec == 0 ||
+        !security_cap_known_absent.load(std::memory_order_acquire)) {
+      return false;
+    }
+    const uint64_t obs =
+        security_cap_absent_observed_ms_.load(std::memory_order_acquire);
+    if (obs == 0) return false;
+    const uint64_t now = steady_now_ms();
+    return now >= obs && (now - obs) < ttl_sec * 1000ULL;
+  }
 
   void clear_xattr_empty_hints() {
     xattrs_known_empty.store(false, std::memory_order_release);
     sys_xattrs_known_empty.store(false, std::memory_order_release);
     security_cap_known_absent.store(false, std::memory_order_release);
+    xattr_empty_observed_ms_.store(0, std::memory_order_release);
+    security_cap_absent_observed_ms_.store(0, std::memory_order_release);
   }
 
   uint64_t renew_object_epoch() {
@@ -178,6 +251,9 @@ struct Inode {
   }
   uint64_t current_object_epoch() const {
     return object_epoch.load(std::memory_order_acquire);
+  }
+  uint64_t current_binding_epoch() const {
+    return binding_epoch.load(std::memory_order_acquire);
   }
   bool is_object_epoch_current(uint64_t expected) const {
     return object_epoch.load(std::memory_order_acquire) == expected;
@@ -214,6 +290,11 @@ struct Inode {
   std::shared_mutex inode_lock;
 
   std::unique_ptr<PosixExtAttr> posix_ext;
+  std::unique_ptr<RetainedDetachedMeta> retained_meta;
+
+  bool has_retained_detached_meta() const {
+    return retained_meta != nullptr && retained_meta->active;
+  }
 
   Inode(uint64_t file_ino, std::string_view file_name, uint64_t file_size,
         struct timespec file_mtime, InodeType type, uint64_t parent_id,
@@ -282,11 +363,15 @@ struct Inode {
   struct timespec get_atime() const {
     return posix_ext ? posix_ext->atime : attr.mtime;
   }
+  struct timespec get_ctime() const {
+    return (posix_ext && posix_ext->has_ctime) ? posix_ext->ctime : attr.mtime;
+  }
   dev_t get_rdev() const {
     return posix_ext ? posix_ext->rdev : 0;
   }
   void set_rdev(dev_t rdev) {
     if (posix_ext) posix_ext->rdev = rdev;
+    attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
   }
   struct timespec get_mtime() const {
     return attr.mtime;
@@ -312,6 +397,7 @@ struct Inode {
     bool changed = (next != mode);
     if (changed) {
       posix_ext->mode = next;
+      attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
     }
     has_suid_sgid.store((next & (S_ISUID | S_ISGID)) != 0,
                         std::memory_order_release);
@@ -319,15 +405,29 @@ struct Inode {
   }
   void set_uid(uid_t uid) {
     if (posix_ext) posix_ext->uid = uid;
+    attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
   }
   void set_gid(gid_t gid) {
     if (posix_ext) posix_ext->gid = gid;
+    attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
   }
   void set_atime(struct timespec atime) {
     if (posix_ext) posix_ext->atime = atime;
+    attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
   }
   void set_mtime(struct timespec mtime) {
     attr.mtime = mtime;
+    attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
+  }
+  void touch_ctime() {
+    auto *ext = ensure_posix_ext();
+    clock_gettime(CLOCK_REALTIME, &ext->ctime);
+    ext->has_ctime = true;
+    attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
+  }
+  void set_size(uint64_t new_size) {
+    attr.size = new_size;
+    attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
   }
 
   static InodeType dirent_type_to_inode_type(unsigned char dtype);
@@ -349,6 +449,25 @@ struct FileInode final : public Inode {
   // CloudDrive mode and applied right after upload commit.
   bool has_pending_mtime = false;
   int64_t pending_mtime_ms = 0;
+  // P23 (P0-8): Deferred chmod/chown/xattr mutations recorded while the file
+  // is dirty or pending_create and persisted immediately after upload flush.
+  bool has_pending_mode = false;
+  bool has_pending_owner = false;
+  int pending_owner_flags = 0;
+  struct PendingXattrOp {
+    std::string name;
+    std::string value;
+    int flags = 0;
+    bool is_remove = false;
+  };
+  std::vector<PendingXattrOp> pending_xattr_ops;
+  // P23 (P0-6): Hidden object key promoted from OverwriteRetentionTable when
+  // a late open(O_RDONLY) activates a retained overwritten inode so LRU
+  // eviction cannot delete the backing S3 object while this fd is open.
+  std::string promoted_hidden_path;
+  // P23 (P0-9): Extra hardlink `(parent_nodeid, name)` bindings sharing this
+  // exact FileInode / st_ino (primary link remains in parent_nodeid/name).
+  std::vector<std::pair<uint64_t, std::string>> hardlink_aliases;
   // P18 (P1-1): Deferred inherited POSIX.1e access ACL for files created via
   // creat() whose remote object does not exist until first writer flush().
   std::string pending_access_acl;
@@ -389,6 +508,14 @@ struct FileInode final : public Inode {
     if (is_dirty) return true;
 
     return Inode::is_attr_valid(timeout);
+  }
+
+  // P26 (P0-1): Pin pending_create, dirty, and open file inodes across
+  // FUSE_FORGET so deferred creation / xattr / mode state is never silently
+  // evicted or dropped before flush/release completes.
+  bool can_be_invalidated() const override {
+    if (pending_create || is_dirty || open_ref_cnt > 0) return false;
+    return Inode::can_be_invalidated();
   }
 
   // Compare against the remote stat, mark the page cache for invalidation if
@@ -496,6 +623,9 @@ class DirChildren {
 
 struct DirInode final : public Inode {
   DirChildren children;
+  // P23 (P0-9): Hardlink secondary aliases pointing to a shared FileInode*
+  // without colliding on FileInode's intrusive `child_next` list pointer.
+  std::unordered_map<std::string, Inode *> alias_children;
   DirectoryNameCache name_cache;
   std::chrono::steady_clock::time_point kernel_readdir_cache_time = {};
   // Fast-path EOF offset cache for stateless FUSE_NO_OPENDIR_SUPPORT reads.

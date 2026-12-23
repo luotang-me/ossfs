@@ -25,6 +25,7 @@
 
 #include "common/logger.h"
 #include "common/op_hang_monitor.h"
+#include "common/shared_keyed_executor.h"
 
 namespace OssFileSystem {
 
@@ -433,6 +434,50 @@ void MountpointQosController::acquire_dual(Dim iops_dim, uint64_t iops_cost,
     InflightOpTracker::global().set_fuse_stage(op_slot,
                                                FuseOpStage::kSubmitBackend);
   }
+}
+
+void MountpointQosController::acquire_single_async(
+    Dim d, uint64_t cost, const std::string &mount_key,
+    std::function<void()> on_admitted, MountpointQosWorker *worker) {
+  acquire_single_async_impl(d, cost, mount_key, std::move(on_admitted), worker,
+                            /*already_counted_throttle=*/false);
+}
+
+void MountpointQosController::acquire_single_async_impl(
+    Dim d, uint64_t cost, const std::string &mount_key,
+    std::function<void()> on_admitted, MountpointQosWorker *worker,
+    bool already_counted_throttle) {
+  if (!on_admitted) return;
+  const uint32_t bit = 1u << static_cast<uint32_t>(d);
+  if (stopping_.load(std::memory_order_acquire) ||
+      (active_mask_.load(std::memory_order_relaxed) & bit) == 0) {
+    on_admitted();
+    return;
+  }
+  auto &b = buckets_[static_cast<size_t>(d)];
+  bool bypassed = false;
+  uint64_t w_us = try_consume(b, cost, steady_now_ns(), &bypassed);
+  if (w_us == 0) {
+    on_admitted();
+    return;
+  }
+  // P26 (P0-8): Count each throttled operation at most once across CAS retry
+  // re-enqueues while still accumulating total wait_us accurately.
+  if (!already_counted_throttle) {
+    b.throttled.fetch_add(1, std::memory_order_relaxed);
+    throttled_ops_.fetch_add(1, std::memory_order_relaxed);
+  }
+  throttle_wait_us_.fetch_add(w_us, std::memory_order_relaxed);
+  MountpointQosWorker *w = worker ? worker : &MountpointQosWorker::global();
+  auto cb_ptr = std::make_shared<std::function<void()>>(std::move(on_admitted));
+  w->schedule_after_us(w_us, mount_key, [this, d, cost, mount_key, cb_ptr, w]() {
+    if (stopping_.load(std::memory_order_acquire)) {
+      (*cb_ptr)();
+      return;
+    }
+    acquire_single_async_impl(d, cost, mount_key, std::move(*cb_ptr), w,
+                              /*already_counted_throttle=*/true);
+  });
 }
 
 MountpointQosController::DimConfig MountpointQosController::get_config(

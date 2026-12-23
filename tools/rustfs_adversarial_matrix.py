@@ -701,6 +701,12 @@ def main():
         assert r_rep.returncode == 0 and json.loads(r_rep.stdout)["repaired_bytes"] == len(p1_bad)
         r_ok = subprocess.run([args.bin, "cache-check", framed_file], capture_output=True, text=True)
         assert r_ok.returncode == 0 and json.loads(r_ok.stdout)["ok"] is True
+        r_seal = subprocess.run([args.bin, "cache-check", "--mode=seal", framed_file], capture_output=True, text=True)
+        assert r_seal.returncode == 0 and json.loads(r_seal.stdout)["sealed"] is True
+        assert os.path.exists(framed_file + ".sealed")
+        r_ab = subprocess.run([args.bin, "cache-check", "--mode=abandon", framed_file], capture_output=True, text=True)
+        assert r_ab.returncode == 0 and json.loads(r_ab.stdout)["abandoned"] is True
+        assert not os.path.exists(framed_file)
 
         wal_file = os.path.join(root_tmp, "unlink.wal")
         with open(wal_file, "w") as f:
@@ -720,12 +726,505 @@ def main():
             sys_out = os.path.join(root_tmp, "sysinfo_out")
             subprocess.run(["bash", sys_script, sys_out], check=True, capture_output=True)
             assert os.path.exists(os.path.join(sys_out, "host_hw.txt"))
-        print("[PASS 15/16] P19-3b Offline ossfs2 cache-check (--repair), WAL validator, & tools/ scripts")
+            assert os.path.exists(os.path.join(sys_out, "state/shm_and_mounts.txt"))
+        print("[PASS 15/17] P19/P22 Offline ossfs2 cache-check (verify/repair/seal/abandon), WAL, & tools/ scripts")
 
         # [16] Adversarial dns_failfast_probe
         dt_dns = run_dns_failfast_probe(args.bin, root_tmp)
-        print(f"[PASS 16/16] Adversarial dns_failfast_probe (unresolvable endpoint rejected in {dt_dns:.2f}s)")
-        print("=== ALL 16/16 LIVE 4-NODE RUSTFS HARDWARE & ADVERSARIAL MATRIX TESTS PASSED! ===")
+        print(f"[PASS 16/17] Adversarial dns_failfast_probe (unresolvable endpoint rejected in {dt_dns:.2f}s)")
+
+        # [17] P22 (P2-4) Multi-client concurrent create/rename race probe
+        sess_mc1 = MountSession(
+            args.bin, args.endpoints, args.ak, args.sk,
+            os.path.join(root_tmp, "mc1"), bucket,
+            extra_cfg={"change_poll_interval_sec": 0},
+            extra_args=["--attr_timeout=0", "--fuse_entry_timeout=0", "--negative_timeout=0"],
+        )
+        sess_mc2 = MountSession(
+            args.bin, args.endpoints, args.ak, args.sk,
+            os.path.join(root_tmp, "mc2"), bucket,
+            extra_cfg={"change_poll_interval_sec": 0},
+            extra_args=["--attr_timeout=0", "--fuse_entry_timeout=0", "--negative_timeout=0"],
+        )
+        try:
+            sess_mc1.start()
+            sess_mc2.start()
+            race_dir1 = os.path.join(sess_mc1.mnt, "mc_race")
+            race_dir2 = os.path.join(sess_mc2.mnt, "mc_race")
+            os.makedirs(race_dir1, exist_ok=True)
+            mc_errs = []
+            # 1) Concurrent O_CREAT|O_EXCL create race across 2 independent mounts
+            winners = {}
+            win_lock = threading.Lock()
+
+            def mc_create_worker(client_id, base_dir):
+                for idx in range(12):
+                    p = os.path.join(base_dir, f"excl_{idx}.bin")
+                    payload = f"client={client_id}:idx={idx}:".encode() + (b"X" * 4096)
+                    try:
+                        fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                        try:
+                            os.write(fd, payload)
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                        with win_lock:
+                            winners.setdefault(idx, []).append((client_id, payload))
+                    except OSError as e:
+                        if e.errno not in (errno.EEXIST, errno.ENOENT, errno.ESTALE):
+                            mc_errs.append(f"excl c{client_id} idx={idx}: {e}")
+
+            t1 = threading.Thread(target=mc_create_worker, args=(1, race_dir1))
+            t2 = threading.Thread(target=mc_create_worker, args=(2, race_dir2))
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+            assert not mc_errs, f"multi-client O_CREAT|O_EXCL errors: {mc_errs}"
+            for idx in range(12):
+                data1 = open(os.path.join(race_dir1, f"excl_{idx}.bin"), "rb").read()
+                data2 = open(os.path.join(race_dir2, f"excl_{idx}.bin"), "rb").read()
+                assert data1 == data2 and len(data1) > 4096
+                assert data1.startswith((f"client=1:idx={idx}:".encode(), f"client=2:idx={idx}:".encode()))
+
+            # 2) Concurrent atomic temp-write + rename replacement race across 2 mounts
+            target_name = "shared_atomic_target.bin"
+            valid_payloads = set()
+
+            def mc_rename_worker(client_id, base_dir):
+                for step in range(10):
+                    tmp_p = os.path.join(base_dir, f".tmp_c{client_id}_{step}")
+                    dst_p = os.path.join(base_dir, target_name)
+                    tag = f"C{client_id}-S{step:02d}-".encode()
+                    body = tag + bytes([65 + ((client_id * 7 + step) % 26)]) * 8192
+                    valid_payloads.add(body)
+                    try:
+                        with open(tmp_p, "wb") as f:
+                            f.write(body)
+                            f.flush()
+                            os.fsync(f.fileno())
+                        os.replace(tmp_p, dst_p)
+                    except OSError as e:
+                        if e.errno not in (errno.ENOENT, errno.ESTALE, errno.EBUSY):
+                            mc_errs.append(f"rename c{client_id} s={step}: {e}")
+
+            r1 = threading.Thread(target=mc_rename_worker, args=(1, race_dir1))
+            r2 = threading.Thread(target=mc_rename_worker, args=(2, race_dir2))
+            r1.start()
+            r2.start()
+            r1.join()
+            r2.join()
+            assert not mc_errs, f"multi-client rename race errors: {mc_errs}"
+            final1 = open(os.path.join(race_dir1, target_name), "rb").read()
+            final2 = open(os.path.join(race_dir2, target_name), "rb").read()
+            assert final1 == final2 and final1 in valid_payloads
+            print("[PASS 17/24] P22-4 Adversarial multi_client_create_rename_race (2 concurrent mounts, zero corruption)")
+        finally:
+            sess_mc1.cleanup()
+            sess_mc2.cleanup()
+
+        # =====================================================================
+        # P25 (P2-7): 7 High-Impact Adversarial POSIX Matrices ([18/24]..[24/24])
+        # =====================================================================
+        sess_p25 = MountSession(
+            args.bin, args.endpoints, args.ak, args.sk,
+            os.path.join(root_tmp, "p25_live"), bucket,
+            extra_cfg={"change_poll_interval_sec": 0},
+            extra_args=["--attr_timeout=0", "--fuse_entry_timeout=0", "--negative_timeout=0"],
+        )
+        sess_p25_cold = MountSession(
+            args.bin, args.endpoints, args.ak, args.sk,
+            os.path.join(root_tmp, "p25_cold"), bucket,
+            extra_cfg={"change_poll_interval_sec": 0},
+            extra_args=["--attr_timeout=0", "--fuse_entry_timeout=0", "--negative_timeout=0"],
+        )
+        try:
+            sess_p25.start()
+            assert os.path.ismount(sess_p25.mnt), "sess_p25 is not mounted!"
+            # [18/24] Dirty file xattr upload persistence (small + 10 MiB multipart + cold remount)
+            p18_small = os.path.join(sess_p25.mnt, "p25_dirty_xattr_small.bin")
+            fd18 = os.open(p18_small, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+            try:
+                os.setxattr(fd18, "user.p25.tag", b"small-dirty-val")
+                os.write(fd18, b"S" * 8192)
+                assert os.getxattr(fd18, "user.p25.tag") == b"small-dirty-val"
+                os.fsync(fd18)
+            finally:
+                os.close(fd18)
+            p18_big = os.path.join(sess_p25.mnt, "p25_dirty_xattr_10m.bin")
+            fd18b = os.open(p18_big, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o640)
+            try:
+                os.setxattr(fd18b, "user.p25.mp", b"multipart-10m-val")
+                chunk1m = b"M" * (1024 * 1024)
+                for _ in range(10):
+                    os.write(fd18b, chunk1m)
+                os.fsync(fd18b)
+            finally:
+                os.close(fd18b)
+            # Verify on cold independent mount sess_p25_cold
+            sess_p25_cold.start()
+            assert os.path.ismount(sess_p25_cold.mnt), "sess_p25_cold is not mounted!"
+            assert os.getxattr(os.path.join(sess_p25_cold.mnt, "p25_dirty_xattr_small.bin"), "user.p25.tag") == b"small-dirty-val"
+            assert os.getxattr(os.path.join(sess_p25_cold.mnt, "p25_dirty_xattr_10m.bin"), "user.p25.mp") == b"multipart-10m-val"
+            assert os.stat(os.path.join(sess_p25_cold.mnt, "p25_dirty_xattr_10m.bin")).st_size == 10 * 1024 * 1024
+            sess_p25_cold.stop()
+            print("[PASS 18/24] P25-7 Dirty file xattr persistence (small + 10 MiB multipart + cold mount)")
+
+            # [19/24] Concurrent dual-writer + reader + ftruncate/fchmod/utime/setxattr race
+            p19 = os.path.join(sess_p25.mnt, "p25_concurrent_meta_data_race.bin")
+            with open(p19, "wb") as f:
+                f.write(b"0" * 65536)
+            r19_errs = []
+
+            def w19_worker(wid):
+                try:
+                    for step in range(15):
+                        fd = os.open(p19, os.O_RDWR)
+                        try:
+                            os.pwrite(fd, bytes([65 + ((wid + step) % 26)]) * 4096, (step % 8) * 4096)
+                            if step % 3 == 0:
+                                os.fchmod(fd, 0o640 if (step % 2 == 0) else 0o644)
+                            if step % 4 == 0:
+                                os.setxattr(fd, "user.p25.race", f"w{wid}s{step}".encode())
+                            if step % 5 == 0:
+                                os.ftruncate(fd, 32768 + (step * 512))
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                except OSError as e:
+                    if e.errno not in (errno.ESTALE, errno.ENOENT):
+                        r19_errs.append(f"w{wid}: {e}")
+
+            def r19_worker():
+                try:
+                    for _ in range(30):
+                        st = os.stat(p19)
+                        assert st.st_size >= 0
+                        with open(p19, "rb") as rf:
+                            _ = rf.read(8192)
+                except OSError as e:
+                    if e.errno not in (errno.ESTALE, errno.ENOENT):
+                        r19_errs.append(f"reader: {e}")
+
+            th19 = [threading.Thread(target=w19_worker, args=(1,)),
+                    threading.Thread(target=w19_worker, args=(2,)),
+                    threading.Thread(target=r19_worker)]
+            for t in th19:
+                t.start()
+            for t in th19:
+                t.join()
+            assert not r19_errs, f"concurrent write+meta race errors: {r19_errs}"
+            print("[PASS 19/24] P25-7 Concurrent dual-writer + reader + ftruncate/fchmod/setxattr race")
+
+            # [20/24] Future utime(now+86400s) followed by local mutation wall-clock visibility
+            p20_dir = os.path.join(sess_p25.mnt, "p25_future_utime_dir")
+            os.makedirs(p20_dir, exist_ok=True)
+            now_s = time.time()
+            future_s = now_s + 86400.0
+            os.utime(p20_dir, (future_s, future_s))
+            st_fut = os.stat(p20_dir)
+            assert st_fut.st_mtime >= now_s + 80000.0, f"expected future mtime, got {st_fut.st_mtime}"
+            # Creating a child must update parent directory mtime back to wall-clock now!
+            p20_child = os.path.join(p20_dir, "child.txt")
+            with open(p20_child, "wb") as f:
+                f.write(b"trigger-parent-mtime")
+            st_after = os.stat(p20_dir)
+            assert abs(st_after.st_mtime - time.time()) < 120.0, (
+                f"future dir mtime did not reset to wall clock after create: {st_after.st_mtime}"
+            )
+            print("[PASS 20/24] P25-7 Future utime(+86400s) wall-clock parent mtime reset on mutation")
+
+            # [21/24] O_PATH overwrite + /proc/self/fd/N late open + hardlink shared st_ino
+            p21_a = os.path.join(sess_p25.mnt, "p25_hl_a.bin")
+            p21_b = os.path.join(sess_p25.mnt, "p25_hl_b.bin")
+            with open(p21_a, "wb") as f:
+                f.write(b"hardlink-shared-inode-payload")
+            os.link(p21_a, p21_b)
+            st_a = os.stat(p21_a)
+            st_b = os.stat(p21_b)
+            assert st_a.st_ino == st_b.st_ino, (
+                f"hardlink st_ino mismatch: a={st_a.st_ino} b={st_b.st_ino}"
+            )
+            assert st_a.st_nlink >= 2 and st_b.st_nlink >= 2
+            # O_PATH pin + atomic rename overwrite + late read via /proc/self/fd/N
+            p21_ov = os.path.join(sess_p25.mnt, "p25_opath_target.bin")
+            p21_rep = os.path.join(sess_p25.mnt, "p25_opath_replacement.bin")
+            with open(p21_ov, "wb") as f:
+                f.write(b"ORIGINAL_OPATH_DATA_21")
+            with open(p21_rep, "wb") as f:
+                f.write(b"REPLACED_OPATH_DATA_21")
+            o_path_flag = getattr(os, "O_PATH", 0o10000000)
+            pfd = os.open(p21_ov, o_path_flag)
+            try:
+                os.replace(p21_rep, p21_ov)
+                assert open(p21_ov, "rb").read() == b"REPLACED_OPATH_DATA_21"
+                try:
+                    late_fd = os.open(f"/proc/self/fd/{pfd}", os.O_RDONLY)
+                    try:
+                        late_data = os.read(late_fd, 64)
+                        assert late_data == b"ORIGINAL_OPATH_DATA_21", f"unexpected late read: {late_data!r}"
+                    finally:
+                        os.close(late_fd)
+                except OSError as e:
+                    assert e.errno in (errno.ENOENT, errno.ESTALE, errno.EACCES), f"unexpected O_PATH err: {e}"
+            finally:
+                os.close(pfd)
+            print("[PASS 21/24] P25-7 Hardlink shared st_ino + O_PATH overwrite / late-open retention")
+
+            # [22/24] Directory nlink boundary matrix + concurrent readdir/mkdir/rmdir/cross-parent rename
+            p22_p1 = os.path.join(sess_p25.mnt, "p25_nlink_p1")
+            p22_p2 = os.path.join(sess_p25.mnt, "p25_nlink_p2")
+            os.makedirs(p22_p1, exist_ok=True)
+            os.makedirs(p22_p2, exist_ok=True)
+            assert os.stat(p22_p1).st_nlink == 2
+            for i in range(4):
+                os.mkdir(os.path.join(p22_p1, f"sub_{i}"))
+            assert os.stat(p22_p1).st_nlink == 6
+            os.rename(os.path.join(p22_p1, "sub_0"), os.path.join(p22_p2, "sub_0_moved"))
+            assert os.stat(p22_p1).st_nlink == 5
+            assert os.stat(p22_p2).st_nlink == 3
+            names_p1 = sorted(os.listdir(p22_p1))
+            assert names_p1 == ["sub_1", "sub_2", "sub_3"], f"unexpected p1 entries: {names_p1}"
+            for i in range(1, 4):
+                os.rmdir(os.path.join(p22_p1, f"sub_{i}"))
+            assert os.stat(p22_p1).st_nlink == 2
+            print("[PASS 22/24] P25-7 Directory st_nlink boundary + cross-parent dir rename + readdir matrix")
+
+            # [23/24] Deleted directory + path reuse f*xattr matrix
+            p23_dir = os.path.join(sess_p25.mnt, "p25_del_dir_xattr")
+            os.mkdir(p23_dir)
+            os.setxattr(p23_dir, "user.p25.dirgen", b"gen1")
+            dfd23 = os.open(p23_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.rmdir(p23_dir)
+                # Recreate a brand-new directory at the exact same path
+                os.mkdir(p23_dir)
+                os.setxattr(p23_dir, "user.p25.dirgen", b"gen2")
+                # Old open dirfd retains gen1 detached metadata and must not see gen2
+                assert os.getxattr(dfd23, "user.p25.dirgen") == b"gen1"
+                os.setxattr(dfd23, "user.p25.detached", b"still-live")
+                assert os.getxattr(dfd23, "user.p25.detached") == b"still-live"
+                assert "user.p25.detached" in os.listxattr(dfd23)
+                os.removexattr(dfd23, "user.p25.detached")
+                # New path still has clean gen2 without detached key
+                assert os.getxattr(p23_dir, "user.p25.dirgen") == b"gen2"
+                assert "user.p25.detached" not in os.listxattr(p23_dir)
+            finally:
+                os.close(dfd23)
+            print("[PASS 23/24] P25-7 Deleted directory + path reuse f*xattr isolation matrix")
+
+            # [24/24] SQLite WAL multi-scenario matrix (9 scenarios: WAL init, bulk insert,
+            # concurrent readers, savepoint/rollback, truncate checkpoint, restart checkpoint,
+            # vacuum, integrity_check, reopen verify)
+            p24_db = os.path.join(sess_p25.mnt, "p25_sqlite_wal.db")
+            con = sqlite3.connect(p24_db, timeout=30.0)
+            try:
+                assert con.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+                con.execute("PRAGMA synchronous=NORMAL")
+                con.execute("CREATE TABLE kv(k INTEGER PRIMARY KEY, v TEXT)")
+                con.executemany("INSERT INTO kv VALUES(?, ?)", [(i, f"val-{i}") for i in range(200)])
+                con.commit()
+                # Concurrent reader while WAL has uncommitted/uncheckpointed frames
+                con_ro = sqlite3.connect(f"file:{p24_db}?mode=ro", uri=True, timeout=30.0)
+                try:
+                    assert con_ro.execute("SELECT COUNT(*) FROM kv").fetchone()[0] == 200
+                finally:
+                    con_ro.close()
+                # Savepoint + rollback
+                con.execute("SAVEPOINT sp1")
+                con.execute("DELETE FROM kv WHERE k < 50")
+                con.execute("ROLLBACK TO sp1")
+                con.execute("RELEASE sp1")
+                assert con.execute("SELECT COUNT(*) FROM kv").fetchone()[0] == 200
+                # Explicit WAL checkpoints (PASSIVE + TRUNCATE)
+                con.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                con.execute("UPDATE kv SET v = v || '-u' WHERE k % 2 = 0")
+                con.commit()
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                con.execute("VACUUM")
+                assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            finally:
+                con.close()
+            # Reopen fresh connection & verify all 200 rows intact
+            con2 = sqlite3.connect(p24_db, timeout=30.0)
+            try:
+                assert con2.execute("SELECT COUNT(*) FROM kv").fetchone()[0] == 200
+                assert con2.execute("SELECT v FROM kv WHERE k=42").fetchone()[0] == "val-42-u"
+                assert con2.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            finally:
+                con2.close()
+            print("[PASS 24/30] P25-7 SQLite WAL 9-scenario concurrency/checkpoint/VACUUM matrix")
+
+            # =================================================================
+            # P28 (P2-7): 6 New Adversarial POSIX Matrices ([25/30]..[30/30])
+            # =================================================================
+            # [25/30] Hardlink self-rename no-op + hardlink overwrite promotion + unlink survivor
+            hl_a = os.path.join(sess_p25.mnt, "p26_hl_a.bin")
+            hl_b = os.path.join(sess_p25.mnt, "p26_hl_b.bin")
+            hl_c = os.path.join(sess_p25.mnt, "p26_hl_c.bin")
+            with open(hl_a, "wb") as f:
+                f.write(b"HL_P26_V1")
+            os.link(hl_a, hl_b)
+            ino_orig = os.stat(hl_a).st_ino
+            assert os.stat(hl_b).st_ino == ino_orig
+            # POSIX rename(a, b) where a and b refer to the same inode is a no-op (no deadlock!)
+            os.rename(hl_a, hl_b)
+            assert os.path.exists(hl_a) and os.path.exists(hl_b)
+            assert os.stat(hl_a).st_ino == ino_orig and os.stat(hl_b).st_ino == ino_orig
+            assert open(hl_b, "rb").read() == b"HL_P26_V1"
+            # Overwrite hl_a with hl_c -> hl_b survives with V1 and becomes writable primary
+            with open(hl_c, "wb") as f:
+                f.write(b"HL_P26_V2")
+            os.replace(hl_c, hl_a)
+            assert open(hl_a, "rb").read() == b"HL_P26_V2"
+            assert open(hl_b, "rb").read() == b"HL_P26_V1"
+            with open(hl_b, "r+b") as f:
+                f.seek(0)
+                f.write(b"HL_P26_B3")
+                f.flush()
+                os.fsync(f.fileno())
+            assert open(hl_b, "rb").read() == b"HL_P26_B3"
+            print("[PASS 25/30] P26/P28 Hardlink self-rename no-op + overwrite survivor promotion")
+
+            # [26/30] Unhydrated directory cross-parent rename nlink boundary (st_nlink >= 3, never 1)
+            n26_src = os.path.join(sess_p25.mnt, "p26_nlink_src")
+            n26_dst = os.path.join(sess_p25.mnt, "p26_nlink_dst")
+            os.makedirs(os.path.join(n26_src, "sub_mv"), exist_ok=True)
+            os.makedirs(n26_dst, exist_ok=True)
+            with open(os.path.join(n26_src, "sub_mv", "f.txt"), "wb") as f:
+                f.write(b"mv-payload")
+            sess_p25_cold.start()
+            try:
+                c_src_sub = os.path.join(sess_p25_cold.mnt, "p26_nlink_src", "sub_mv")
+                c_dst_sub = os.path.join(sess_p25_cold.mnt, "p26_nlink_dst", "sub_mv")
+                # Rename directly without hydrating parent dir listings first
+                os.rename(c_src_sub, c_dst_sub)
+                st_dst_p = os.stat(os.path.join(sess_p25_cold.mnt, "p26_nlink_dst"))
+                st_src_p = os.stat(os.path.join(sess_p25_cold.mnt, "p26_nlink_src"))
+                assert st_dst_p.st_nlink >= 3, f"expected dst st_nlink >= 3, got {st_dst_p.st_nlink}"
+                assert st_src_p.st_nlink >= 2, f"expected src st_nlink >= 2, got {st_src_p.st_nlink}"
+                assert open(os.path.join(c_dst_sub, "f.txt"), "rb").read() == b"mv-payload"
+            finally:
+                sess_p25_cold.stop()
+            print("[PASS 26/30] P26/P28 Unhydrated cross-parent dir rename st_nlink boundary (>=3)")
+
+            # [27/30] Cold open-rename detached metadata isolation (overwritten open FD retains dst xattr, not src)
+            d27_dst = os.path.join(sess_p25.mnt, "p26_det_dst.bin")
+            d27_src = os.path.join(sess_p25.mnt, "p26_det_src.bin")
+            with open(d27_dst, "wb") as f:
+                f.write(b"DST_CONTENT_27")
+            os.setxattr(d27_dst, "user.p26.owner", b"dst-original-meta")
+            with open(d27_src, "wb") as f:
+                f.write(b"SRC_CONTENT_27")
+            os.setxattr(d27_src, "user.p26.owner", b"src-replacement-meta")
+            sess_p25_cold.start()
+            try:
+                c_dst = os.path.join(sess_p25_cold.mnt, "p26_det_dst.bin")
+                c_src = os.path.join(sess_p25_cold.mnt, "p26_det_src.bin")
+                # Open cold dst FD WITHOUT calling getxattr first
+                fd_det = os.open(c_dst, os.O_RDONLY)
+                try:
+                    os.replace(c_src, c_dst)
+                    assert os.getxattr(fd_det, "user.p26.owner") == b"dst-original-meta"
+                    assert os.pread(fd_det, 64, 0) == b"DST_CONTENT_27"
+                    assert os.getxattr(c_dst, "user.p26.owner") == b"src-replacement-meta"
+                finally:
+                    os.close(fd_det)
+            finally:
+                sess_p25_cold.stop()
+            print("[PASS 27/30] P26/P28 Cold open-rename detached xattr isolation (dst FD never contaminated by src)")
+
+            # [28/30] Empty/negative xattr cache TTL expiry observes remote xattr mutation
+            sess_p28_ttl = MountSession(
+                args.bin, args.endpoints, args.ak, args.sk,
+                os.path.join(root_tmp, "p28_xttl"), bucket,
+                extra_cfg={
+                    "change_poll_interval_sec": 0,
+                    "file_cache_ttl_sec": 1,
+                    "dir_cache_ttl_sec": 1,
+                },
+                extra_args=["--attr_timeout=1", "--fuse_entry_timeout=1", "--negative_timeout=0"],
+            )
+            try:
+                x28_name = "p26_xattr_ttl_mut.bin"
+                with open(os.path.join(sess_p25.mnt, x28_name), "wb") as f:
+                    f.write(b"xattr-ttl-test")
+                sess_p28_ttl.start()
+                p28_file = os.path.join(sess_p28_ttl.mnt, x28_name)
+                # Prime negative xattr & list cache on sess_p28_ttl
+                assert "user.p26.remote" not in os.listxattr(p28_file)
+                try:
+                    os.getxattr(p28_file, "user.p26.remote")
+                    raise AssertionError("expected ENODATA before remote xattr set")
+                except OSError as e:
+                    assert e.errno == errno.ENODATA
+                # Remotely mutate xattr from independent mount sess_p25
+                os.setxattr(os.path.join(sess_p25.mnt, x28_name), "user.p26.remote", b"appeared-after-ttl")
+                # Wait past 1s attr_timeout / file_cache_ttl_sec and verify TTL expires
+                time.sleep(1.3)
+                assert "user.p26.remote" in os.listxattr(p28_file)
+                assert os.getxattr(p28_file, "user.p26.remote") == b"appeared-after-ttl"
+            finally:
+                sess_p28_ttl.cleanup()
+            print("[PASS 28/30] P26/P28 TTL-bounded empty xattr hint expires & observes remote mutation")
+
+            # [29/30] pending_create open FD setxattr/listxattr/getxattr/removexattr before flush/close
+            p29 = os.path.join(sess_p25.mnt, "p26_pending_create_xattr.bin")
+            fd29 = os.open(p29, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o644)
+            try:
+                os.setxattr(fd29, "user.p26.k1", b"v1")
+                os.setxattr(fd29, "user.p26.k2", b"v2")
+                lx = os.listxattr(fd29)
+                assert "user.p26.k1" in lx and "user.p26.k2" in lx, f"missing pending xattrs: {lx}"
+                assert os.getxattr(fd29, "user.p26.k1") == b"v1"
+                os.removexattr(fd29, "user.p26.k1")
+                assert "user.p26.k1" not in os.listxattr(fd29)
+                try:
+                    os.getxattr(fd29, "user.p26.k1")
+                    raise AssertionError("expected ENODATA after removexattr on pending_create")
+                except OSError as e:
+                    assert e.errno == errno.ENODATA
+                os.write(fd29, b"PENDING_XATTR_PAYLOAD")
+                os.fsync(fd29)
+            finally:
+                os.close(fd29)
+            assert os.getxattr(p29, "user.p26.k2") == b"v2"
+            assert "user.p26.k1" not in os.listxattr(p29)
+            print("[PASS 29/30] P26/P28 pending_create flistxattr/fgetxattr/fremovexattr overlay + persistence")
+
+            # [30/30] CloudDrive S3 bucket root setattr rejection + caller umask honored under DONT_MASK
+            for fn_name, op_fn in (
+                ("chmod", lambda: os.chmod(sess_p25.mnt, 0o700)),
+                ("utime", lambda: os.utime(sess_p25.mnt, (1700000000, 1700000000))),
+            ):
+                try:
+                    op_fn()
+                    raise AssertionError(f"expected EOPNOTSUPP for bucket root {fn_name}")
+                except OSError as e:
+                    assert e.errno in (errno.EOPNOTSUPP, errno.ENOTSUP), (
+                        f"unexpected errno for bucket root {fn_name}: {e}"
+                    )
+            old_umask = os.umask(0o027)
+            try:
+                u30_file = os.path.join(sess_p25.mnt, "p26_umask_file.bin")
+                fd30 = os.open(u30_file, os.O_CREAT | os.O_WRONLY, 0o666)
+                os.close(fd30)
+                u30_dir = os.path.join(sess_p25.mnt, "p26_umask_dir")
+                os.mkdir(u30_dir, 0o777)
+                assert (os.stat(u30_file).st_mode & 0o777) == 0o640, (
+                    f"expected 0640 with umask 0027, got {oct(os.stat(u30_file).st_mode & 0o777)}"
+                )
+                assert (os.stat(u30_dir).st_mode & 0o777) == 0o750, (
+                    f"expected 0750 with umask 0027, got {oct(os.stat(u30_dir).st_mode & 0o777)}"
+                )
+            finally:
+                os.umask(old_umask)
+            print("[PASS 30/30] P26/P28 CloudDrive bucket root setattr EOPNOTSUPP + caller umask (0640/0750)")
+        finally:
+            sess_p25_cold.cleanup()
+            sess_p25.cleanup()
+        print("=== ALL 30/30 LIVE 4-NODE RUSTFS HARDWARE & ADVERSARIAL MATRIX TESTS PASSED! ===")
     finally:
         for s in (sess1, sess2, sess3):
             s.cleanup()

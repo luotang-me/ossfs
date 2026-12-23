@@ -81,8 +81,10 @@ def analyze(records: List[Dict[str, Any]], top_n: int) -> Dict[str, Any]:
         }
 
     slowest = sorted(records, key=lambda r: int(r.get("latency_us", 0)), reverse=True)[:top_n]
+    non_utf8_count = sum(1 for r in records if r.get("name") == "<non-UTF8>" or "name_hex" in r)
     return {
         "total_records": len(records),
+        "non_utf8_names": non_utf8_count,
         "ops": op_summary,
         "top_slowest": slowest,
     }

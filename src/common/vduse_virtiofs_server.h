@@ -32,25 +32,34 @@
 namespace OssFileSystem {
 namespace virtiofs {
 
-// Shared mmap-backed VDUSE reconnect log (v2): persists both per-VQ
-// `last_avail_idx` AND per-descriptor-head `inflight_heads` bitmap atomically
-// across abrupt SIGKILL so a restarted VDUSE daemon reconnects to
-// `/dev/vduse/<dev_name>`, replays any in-flight descriptors abandoned before
-// crash, and never drops or hangs live `mount -t virtiofs` mounts.
+// Shared mmap-backed VDUSE reconnect log (v3): persists per-VQ `last_avail_idx`,
+// monotonic submission counters (`inflight_counter`), 2-phase commit fence
+// (`last_batch_head`/`commit_used_idx`), negotiated FUSE_INIT flags/flags2, and
+// header CRC32 across abrupt SIGKILL so a restarted VDUSE daemon replays
+// unfinished descriptors in causal submission order without double-executing
+// already-published descriptors.
 struct alignas(64) VduseReconnectLog {
   static constexpr uint32_t kMagic = 0x56445553u;  // "VDUS"
-  static constexpr uint32_t kVersion = 2;
+  static constexpr uint32_t kVersion = 4;
   static constexpr uint32_t kMaxVqs = 16;
-  static constexpr uint32_t kMaxInflightHeads = 512;
+  static constexpr uint32_t kMaxInflightHeads = 1024;
 
   uint32_t magic = 0;
   uint32_t version = 0;
   uint32_t vq_num = 0;
   uint32_t generation = 0;
   uint32_t fuse_initialized = 0;
-  uint32_t reserved = 0;
+  uint32_t fuse_init_flags = 0;
+  uint32_t fuse_init_flags2 = 0;
+  uint32_t header_crc32 = 0;
+  uint64_t next_inflight_seq = 0;
   uint16_t last_avail_idx[kMaxVqs] = {};
+  uint16_t last_batch_head[kMaxVqs] = {};
+  uint16_t commit_used_idx[kMaxVqs] = {};
+  uint16_t commit_batch_len[kMaxVqs] = {};
+  uint8_t commit_pending[kMaxVqs] = {};
   uint8_t inflight_heads[kMaxVqs][kMaxInflightHeads] = {};
+  uint64_t inflight_counter[kMaxVqs][kMaxInflightHeads] = {};
   // P18 (P1-3): Conservative recovery fence recording the lowest active
   // monotonic call_id per VQ so crash recovery never drops in-flight ops.
   uint64_t min_active_call_id[kMaxVqs] = {};
@@ -220,16 +229,24 @@ class VduseReconnectState {
   uint16_t load_avail_idx(uint32_t qidx) const;
   void mark_inflight(uint32_t qidx, uint16_t head);
   void clear_inflight(uint32_t qidx, uint16_t head);
+  void pre_commit_used(uint32_t qidx, uint16_t last_head, uint16_t new_used,
+                       uint16_t batch_len = 1);
+  void post_commit_used(uint32_t qidx);
+  void reconcile_committed_used(uint32_t qidx, uint16_t actual_used_idx,
+                                const VirtqUsedElem *used_ring, uint32_t num);
   void store_min_active_call_id(uint32_t qidx, uint64_t call_id);
   uint64_t load_min_active_call_id(uint32_t qidx) const;
   std::vector<uint16_t> collect_inflight(uint32_t qidx) const;
-  void mark_fuse_initialized(bool v);
+  void mark_fuse_initialized(bool v, uint32_t flags = 0, uint32_t flags2 = 0);
   bool fuse_initialized() const;
+  void load_fuse_init_flags(uint32_t *flags_out, uint32_t *flags2_out) const;
   void reset_all();
   uint32_t generation() const;
   bool is_open() const { return log_ != nullptr; }
 
  private:
+  static uint32_t compute_header_crc32(const VduseReconnectLog &l);
+  void update_header_crc32();
   int fd_ = -1;
   VduseReconnectLog *log_ = nullptr;
   size_t map_len_ = 0;
@@ -262,6 +279,10 @@ class VduseVirtioFsServer : public IFuseTransport {
     uint64_t notifications_sent = 0;
     uint64_t batched_irq_completions = 0;
     uint64_t dead_timeout_warnings = 0;
+    uint64_t rw_vq_aligned_ops = 0;
+    uint64_t rw_vq_cross_ops = 0;
+    uint64_t suspend_events = 0;
+    uint64_t set_vq_ready_events = 0;
     uint64_t bytes_in = 0;
     uint64_t bytes_out = 0;
     uint64_t errors = 0;
@@ -281,6 +302,16 @@ class VduseVirtioFsServer : public IFuseTransport {
             const std::string &reconnect_state_path = "",
             FuseIovHandler iov_handler = nullptr,
             bool enable_notification_queue = false);
+
+  void set_access_policy(bool allow_other, bool allow_root,
+                         uint32_t mount_uid) {
+    allow_other_ = allow_other;
+    allow_root_ = allow_root;
+    mount_uid_ = mount_uid;
+    if (dispatcher_) {
+      dispatcher_->set_access_policy(allow_other, allow_root, mount_uid);
+    }
+  }
 
   void stop() override;
 
@@ -364,6 +395,9 @@ class VduseVirtioFsServer : public IFuseTransport {
   int stop_fd_ = -1;
 
   std::unique_ptr<VirtioFsDispatcher> dispatcher_;
+  bool allow_other_ = true;
+  bool allow_root_ = false;
+  uint32_t mount_uid_ = 0;
   AsyncSubmitFn async_submit_;
   std::vector<std::unique_ptr<VqRuntime>> vqs_;
 
@@ -383,6 +417,11 @@ class VduseVirtioFsServer : public IFuseTransport {
   std::atomic<uint64_t> notifications_sent_{0};
   std::atomic<uint64_t> dead_timeout_ms_{ShadowVirtq::kDefaultDeadTimeoutMs};
   std::atomic<uint64_t> dead_timeout_warnings_{0};
+  std::atomic<uint64_t> rw_vq_aligned_ops_{0};
+  std::atomic<uint64_t> rw_vq_cross_ops_{0};
+  std::atomic<uint64_t> suspend_events_{0};
+  std::atomic<uint64_t> set_vq_ready_events_{0};
+  std::atomic<bool> suspended_{false};
 };
 
 }  // namespace virtiofs

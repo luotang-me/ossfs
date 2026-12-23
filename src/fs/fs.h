@@ -27,10 +27,14 @@
 #include <unordered_map>
 
 #include "async_task.h"
+#include "attr_cache.h"
 #include "bg_vcpu_env.h"
+#include "common/async_path_lock.h"
 #include "common/compact_etag.h"
 #include "common/fault_injector.h"
 #include "common/filesystem.h"
+#include "common/op_amplification.h"
+#include "common/ops_self_heal.h"
 #include "common/persist_slot_table.h"
 #include "common/logger.h"
 #include "common/lru_map.h"
@@ -41,6 +45,7 @@
 #include "hidden_namespace.h"
 #include "inode.h"
 #include "node_table_budget.h"
+#include "oss/clouddrive/cd_hardlink.h"
 #include "xattr_cache.h"
 #include "negative_cache.h"
 #include "shared_data_pool.h"
@@ -54,11 +59,16 @@
     auto __r = (__fs)->bypass_executor()                                    \
                    ? (__fs)->get_obj_store_direct()->__func(__VA_ARGS__)    \
                    : [&]() {                                                \
+                       auto __rpc_slot =                                    \
+                           OssFileSystem::OpRpcCounterScope::               \
+                               capture_current_slot();                      \
                        auto __bg_env_ctx =                                  \
                            (__fs)                                           \
                                ->bg_vcpu_env()                              \
                                .bg_obj_store_env->get_obj_store_env_next(); \
                        return __bg_env_ctx.executor->perform([&]() {        \
+                         OssFileSystem::OpRpcCounterScope::InheritedScope   \
+                             __rpc_inh(__rpc_slot);                         \
                          IObjStore *__c = __bg_env_ctx.obj_store;           \
                          return __c->__func(__VA_ARGS__);                   \
                        });                                                  \
@@ -73,11 +83,16 @@
     auto __r = (__fs)->bypass_executor()                                    \
                    ? __func((__fs)->get_obj_store_direct(), __VA_ARGS__)    \
                    : [&]() {                                                \
+                       auto __rpc_slot =                                    \
+                           OssFileSystem::OpRpcCounterScope::               \
+                               capture_current_slot();                      \
                        auto __bg_env_ctx =                                  \
                            (__fs)                                           \
                                ->bg_vcpu_env()                              \
                                .bg_obj_store_env->get_obj_store_env_next(); \
                        return __bg_env_ctx.executor->perform([&]() {        \
+                         OssFileSystem::OpRpcCounterScope::InheritedScope   \
+                             __rpc_inh(__rpc_slot);                         \
                          IObjStore *__c = __bg_env_ctx.obj_store;           \
                          return __func(__c, __VA_ARGS__);                   \
                        });                                                  \
@@ -150,6 +165,7 @@ struct OssFsOptions {
 
   // ── Random write (disk-staged) ──
   std::string temp_dir;
+  std::string log_dir;
   uint64_t random_write_chunk_size = 2 * 1024 * 1024;
   uint64_t random_write_max_file_size = 100ULL * 1024 * 1024 * 1024;  // 100 GiB
   uint64_t temp_dir_free_bytes = 1ULL * 1024 * 1024 * 1024;           // 1 GiB
@@ -313,6 +329,8 @@ class OssFs : public IFileSystemFuseLL {
            uint64_t *nodeid, struct stat *stbuf) override;
 
   int fallocate(uint64_t nodeid, off_t offset, off_t length, void *fh) override;
+  int fallocate_mode(uint64_t nodeid, int mode, off_t offset, off_t length,
+                     void *fh) override;
 
   int mknod(uint64_t parent, std::string_view name, mode_t mode, uid_t uid,
             gid_t gid, uint64_t *nodeid, struct stat *stbuf,
@@ -387,6 +405,15 @@ class OssFs : public IFileSystemFuseLL {
     uint32_t gid = 0;
     uint64_t lookup_cnt = 0;
     std::string etag;
+    // P24 (P1-6): Preserve hidden/unlinked/epoch/retained-meta state across
+    // live migration & BFSNAP01/BFSNAPZ1 snapshots.
+    bool is_hidden = false;
+    bool is_unlinked_tmpfile = false;
+    uint64_t object_epoch = 0;
+    uint64_t binding_epoch = 0;
+    bool has_retained_meta = false;
+    std::string retained_symlink_target;
+    std::vector<std::pair<std::string, std::string>> retained_xattrs;
   };
   void export_upgrade_inodes(std::vector<UpgradeInodeSnapshot> *out_inodes,
                              uint64_t *out_next_nodeid);
@@ -404,13 +431,24 @@ class OssFs : public IFileSystemFuseLL {
     return dir_name_cache_negative_hits_.load(std::memory_order_relaxed);
   }
   const MountHiddenNamespace &hidden_namespace() const { return hidden_ns_; }
+  void set_shutdown_requests_drained(bool drained) {
+    shutdown_caller_requests_drained_.store(drained, std::memory_order_release);
+  }
+  bool shutdown_requests_drained() const {
+    return shutdown_caller_requests_drained_.load(std::memory_order_acquire);
+  }
   OverwriteRetentionTable &overwrite_retention() { return overwrite_retention_; }
   UnlinkIntentJournal &unlink_intent_journal() { return unlink_intent_journal_; }
+  clouddrive::SymlinkSplitEpochFence &symlink_split_epochs() {
+    return symlink_split_epochs_;
+  }
   HiddenDeleteQueue &hidden_delete_queue() { return hidden_delete_queue_; }
   RenameCopyEtagHandoff &rename_copy_etag_handoff() {
     return rename_copy_etag_handoff_;
   }
   NodeAdmissionQueue &node_admission_queue() { return node_admission_queue_; }
+  AsyncPathLockTable &async_path_locks() { return async_path_locks_; }
+  NodeTableReclaimer &node_reclaimer() { return node_reclaimer_; }
   bool init_unlink_intent_journal(const std::string &path) {
     return unlink_intent_journal_.open(path);
   }
@@ -429,6 +467,7 @@ class OssFs : public IFileSystemFuseLL {
   // Modern FUSE kernel notification helpers (libfuse 3.18+/3.19+, Linux 6.12+):
   // O(1) full-mount epoch bump, inotify-aware delete, and batch inode prune.
   int notify_kernel_increment_epoch();
+  int notify_kernel_inval_inode(uint64_t nodeid, off_t off = 0, off_t len = 0);
   int notify_kernel_delete(uint64_t parent, uint64_t child,
                            std::string_view name);
   int prune_kernel_inodes(size_t max_count = 256);
@@ -592,11 +631,12 @@ class OssFs : public IFileSystemFuseLL {
                                 const struct Attribute &old_attr,
                                 const CompactEtag &old_etag, int req_status,
                                 struct stat *stbuf,
-                                const CompactEtag &remote_etag);
-  void lookup_create_new_inode(DirInode *parent_inode, std::string_view name,
-                               const CompactEtag &etag,
-                               const uint64_t allocated_nodeid,
-                               struct stat *stbuf, time_t *attr_time);
+                                const CompactEtag &remote_etag,
+                                const AttrFetchToken *fetch_tok = nullptr);
+  int lookup_create_new_inode(DirInode *parent_inode, std::string_view name,
+                              const CompactEtag &etag,
+                              const uint64_t allocated_nodeid,
+                              struct stat *stbuf, time_t *attr_time);
   int lookup_with_inode_ref(DirInode *parent_inode, std::string_view name,
                             const std::string &full_path,
                             bool with_write_path_lock, Inode *wlocked_inode,
@@ -725,6 +765,8 @@ class OssFs : public IFileSystemFuseLL {
   // Delete the object of a hidden inode whose last handle was closed, under
   // the parent's and the inode's write locks, then mark the inode stale.
   void delete_hidden_inode(FileInode *inode, std::string_view inode_path);
+  void prepare_retained_detached_meta(Inode *inode,
+                                      const std::string &full_path);
   int rename_file(std::string_view oldpath, std::string_view newpath,
                   bool dst_exists);
   int rename_dir(std::string_view oldpath, std::string_view newpath,
@@ -784,9 +826,14 @@ class OssFs : public IFileSystemFuseLL {
     off_t coff = 0;
     size_t len = 0;
     uint64_t expected_object_epoch = 0;
+    bool is_inval = false;
+    bool is_prune = false;
   };
   void enqueue_notify_store_task(uint64_t nodeid, int cfd, off_t coff,
                                  size_t len, uint64_t expected_object_epoch);
+  void enqueue_async_notify_inval_inode(uint64_t nodeid, off_t off = 0,
+                                        off_t len = 0);
+  void enqueue_async_prune_kernel_inodes(size_t max_count);
   void run_notify_store_worker();
   void stop_notify_store_worker();
 
@@ -802,8 +849,14 @@ class OssFs : public IFileSystemFuseLL {
   void apply_remote_stat(Inode *inode, const struct stat *stbuf,
                          const CompactEtag &remote_etag) {
     refresh_inode_etag(inode, stbuf, remote_etag);
+    // P21 (P1-6): Apply escape_permission at ObjectStatToPosix level so
+    // OSS/S3 and `-o default_permissions` honor permissive 0777/0666 mode bits.
+    mode_t eff_mode = stbuf->st_mode;
+    if (options_.escape_permission) {
+      eff_mode = (eff_mode & S_IFMT) | (S_ISDIR(eff_mode) ? 0777 : 0666);
+    }
     if (!inode->posix_ext &&
-        (stbuf->st_mode != Attribute::get_default_full_mode(inode->type) ||
+        (eff_mode != Attribute::get_default_full_mode(inode->type) ||
          stbuf->st_uid != Attribute::DEFAULT_UID ||
          stbuf->st_gid != Attribute::DEFAULT_GID ||
          stbuf->st_rdev != 0 ||
@@ -811,7 +864,7 @@ class OssFs : public IFileSystemFuseLL {
           stbuf->st_atim.tv_sec != stbuf->st_mtim.tv_sec))) {
       inode->ensure_posix_ext();
     }
-    inode->set_mode(stbuf->st_mode);
+    inode->set_mode(eff_mode);
     inode->set_uid(stbuf->st_uid);
     inode->set_gid(stbuf->st_gid);
     inode->set_rdev(stbuf->st_rdev);
@@ -970,6 +1023,7 @@ class OssFs : public IFileSystemFuseLL {
   std::condition_variable notify_store_cv_;
   std::deque<NotifyStoreTask> notify_store_queue_;
   bool notify_store_stop_ = false;
+  std::atomic<bool> async_prune_pending_{false};
   std::thread *notify_store_th_ = nullptr;
 
   std::thread *transmission_control_th_ = nullptr;
@@ -1046,11 +1100,15 @@ class OssFs : public IFileSystemFuseLL {
   MountHiddenNamespace hidden_ns_;
   std::atomic<bool> hidden_ns_dir_ready_{false};
   std::atomic<bool> unlink_journal_replayed_{false};
+  std::atomic<bool> shutdown_caller_requests_drained_{true};
   OverwriteRetentionTable overwrite_retention_;
   UnlinkIntentJournal unlink_intent_journal_;
   HiddenDeleteQueue hidden_delete_queue_;
+  clouddrive::SymlinkSplitEpochFence symlink_split_epochs_;
   RenameCopyEtagHandoff rename_copy_etag_handoff_;
   NodeAdmissionQueue node_admission_queue_{&NodeTableBudget::global()};
+  AsyncPathLockTable async_path_locks_;
+  NodeTableReclaimer node_reclaimer_{&NodeTableBudget::global()};
   mutable std::shared_mutex fuse_transport_mu_;
   IFuseTransport *fuse_transport_ = nullptr;
   AsyncTaskManager *async_task_manager_ = nullptr;

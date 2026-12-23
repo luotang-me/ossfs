@@ -2749,6 +2749,48 @@ ssize_t SparseReadCache::read_from_spill_to_iov(const std::string &scoped_key,
   return static_cast<ssize_t>(total_len);
 }
 
+bool SparseReadCache::read_idle_prefetch_block(const std::string &path,
+                                               uint64_t offset,
+                                               std::string *data_out) {
+  if (!data_out || !otmpfile_spill_active() || block_size_ == 0) return false;
+  const std::string key = scope_key(path);
+  const std::string tag = key + "#" + std::to_string(offset / block_size_);
+  uint32_t slot_idx = 0;
+  uint64_t my_gen = 0;
+  uint32_t valid_len = 0;
+  int fd = -1;
+  {
+    std::lock_guard<std::mutex> lk(spill_mu_);
+    if (spill_fd_ < 0 || spill_map_.empty()) return false;
+    auto it = spill_map_.find(tag);
+    if (it == spill_map_.end() || it->second.valid_len == 0) return false;
+    fd = spill_fd_;
+    slot_idx = it->second.slot;
+    my_gen = it->second.gen;
+    valid_len = it->second.valid_len;
+  }
+  std::string buf(valid_len, '\0');
+  const off_t foff =
+      static_cast<off_t>(static_cast<uint64_t>(slot_idx) * block_size_);
+  size_t got = 0;
+  while (got < valid_len) {
+    ssize_t n = ::pread(fd, buf.data() + got, valid_len - got,
+                        foff + static_cast<off_t>(got));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    got += static_cast<size_t>(n);
+  }
+  {
+    std::lock_guard<std::mutex> lk(spill_mu_);
+    if (slot_idx >= spill_ring_.size() || spill_ring_[slot_idx].gen != my_gen) {
+      return false;
+    }
+  }
+  otmpfile_spill_hits_.fetch_add(1, std::memory_order_relaxed);
+  *data_out = std::move(buf);
+  return true;
+}
+
 void SparseReadCache::invalidate_spill_key(const std::string &scoped_key) {
   std::lock_guard<std::mutex> lk(spill_mu_);
   if (spill_map_.empty()) return;

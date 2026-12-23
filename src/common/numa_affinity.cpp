@@ -237,6 +237,28 @@ size_t NumaAffinityScheduler::select_nearest_vq_for_numa(
   return (ord * num_request_queues) / numa_node_count;
 }
 
+size_t NumaAffinityScheduler::compute_nearest_divisor_vq_per_numa(
+    size_t cpus_per_numa, size_t desired_vqs_per_numa) {
+  if (cpus_per_numa <= 1) return 1;
+  size_t target = std::clamp<size_t>(desired_vqs_per_numa, 1, cpus_per_numa);
+  if (cpus_per_numa % target == 0) return target;
+  size_t best = 1;
+  size_t best_dist = cpus_per_numa;
+  for (size_t d = 1; d * d <= cpus_per_numa; ++d) {
+    if (cpus_per_numa % d != 0) continue;
+    auto consider = [&](size_t cand) {
+      size_t dist = (cand >= target) ? (cand - target) : (target - cand);
+      if (dist < best_dist || (dist == best_dist && cand < best)) {
+        best_dist = dist;
+        best = cand;
+      }
+    };
+    consider(d);
+    if (d != cpus_per_numa / d) consider(cpus_per_numa / d);
+  }
+  return best;
+}
+
 size_t NumaAffinityScheduler::get_nearest_vq_per_numa(size_t num_request_queues,
                                                       int numa_node_id) const {
   if (num_request_queues == 0) return 0;

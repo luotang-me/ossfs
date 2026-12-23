@@ -22,6 +22,7 @@
 #include <linux/fuse.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -29,6 +30,7 @@
 #include <unistd.h>
 
 #include "common/fuse.h"
+#include "common/staging_fs_guard.h"
 
 #include <cctype>
 #include <cstdint>
@@ -203,6 +205,338 @@ inline bool export_downgrade_snapshot(const FuseUpgradeState &src,
   return true;
 }
 
+// P21 (P1-14, ByteFuse live-shutdown-downgrade / TosFuse layout_upgrade):
+// Orchestrates peer capability negotiation, 3-second PREPARE/SEAL pre-flush
+// lease, and atomic `.downgrade_txn` dirty-part backup/commit/rollback
+// wrapping `export_downgrade_snapshot()`.
+class DowngradeHandoffCoordinator {
+ public:
+  static constexpr uint64_t kDefaultPrepareLeaseMs = 3000;
+
+  enum class State : uint8_t {
+    kIdle = 0,
+    kPrepared = 1,
+    kSealed = 2,
+    kCommitted = 3,
+    kAborted = 4,
+  };
+
+  struct PeerCapabilities {
+    uint32_t max_format_ver = 1;
+    uint32_t supported_caps = 0;
+  };
+
+  explicit DowngradeHandoffCoordinator(
+      std::string txn_dir, uint64_t prepare_lease_ms = kDefaultPrepareLeaseMs)
+      : txn_dir_(std::move(txn_dir)),
+        prepare_lease_ms_(prepare_lease_ms > 0 ? prepare_lease_ms
+                                               : kDefaultPrepareLeaseMs) {}
+
+  // Step 1 (PREPARE): Negotiate downgrade compatibility with peer, run pre-flush
+  // hook, back up any remaining dirty part payloads into `<txn_dir>/.downgrade_txn`,
+  // and arm the 3-second PREPARE lease.
+  bool prepare(const FuseUpgradeState &current_state,
+               const PeerCapabilities &peer,
+               const std::function<int()> &pre_flush_fn,
+               const std::vector<std::pair<std::string, std::string>>
+                   &dirty_parts_backup,
+               FuseUpgradeState *downgraded_out, std::string *err_out = nullptr,
+               uint64_t override_now_ms = 0) {
+    if (!export_downgrade_snapshot(current_state, peer.max_format_ver,
+                                   peer.supported_caps, downgraded_out,
+                                   err_out)) {
+      state_ = State::kAborted;
+      return false;
+    }
+    if (pre_flush_fn) {
+      int fr = pre_flush_fn();
+      if (fr < 0) {
+        if (err_out) {
+          *err_out = "downgrade pre-flush failed with errno=" +
+                     std::to_string(-fr);
+        }
+        state_ = State::kAborted;
+        return false;
+      }
+    }
+    if (!txn_dir_.empty()) {
+      (void)::mkdir(txn_dir_.c_str(), 0700);
+      txn_path_ = txn_dir_ + "/.downgrade_txn";
+      const std::string tmp = txn_path_ + ".tmp";
+      std::ostringstream oss;
+      oss << "DGTXN1\n";
+      oss << "target_ver=" << peer.max_format_ver << "\n";
+      oss << "dirty_parts=" << dirty_parts_backup.size() << "\n";
+      for (const auto &[k, v] : dirty_parts_backup) {
+        oss << "part " << k << " " << v.size() << "\n";
+        oss.write(v.data(), static_cast<std::streamsize>(v.size()));
+        oss << "\n";
+      }
+      std::string payload = oss.str();
+      int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                      0600);
+      if (fd < 0) {
+        if (err_out) *err_out = "failed to create .downgrade_txn backup";
+        state_ = State::kAborted;
+        return false;
+      }
+      size_t off = 0;
+      while (off < payload.size()) {
+        ssize_t w = ::write(fd, payload.data() + off, payload.size() - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+          ::close(fd);
+          ::unlink(tmp.c_str());
+          if (err_out) *err_out = "failed to write .downgrade_txn backup";
+          state_ = State::kAborted;
+          return false;
+        }
+        off += static_cast<size_t>(w);
+      }
+      (void)::fdatasync(fd);
+      ::close(fd);
+      if (::rename(tmp.c_str(), txn_path_.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        if (err_out) *err_out = "failed to commit .downgrade_txn staging file";
+        state_ = State::kAborted;
+        return false;
+      }
+    }
+    const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+    lease_deadline_ms_ = now + prepare_lease_ms_;
+    state_ = State::kPrepared;
+    return true;
+  }
+
+  // Step 2 (SEAL): Verifies the 3-second PREPARE lease has not expired before
+  // sealing handoff. Expired leases abort and roll back cleanly.
+  bool seal(std::string *err_out = nullptr, uint64_t override_now_ms = 0) {
+    if (state_ != State::kPrepared) {
+      if (err_out) *err_out = "seal requires PREPARED state";
+      return false;
+    }
+    const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+    if (now > lease_deadline_ms_) {
+      if (err_out) *err_out = "downgrade PREPARE lease expired before SEAL";
+      abort_and_rollback();
+      return false;
+    }
+    state_ = State::kSealed;
+    return true;
+  }
+
+  // Step 3 (COMMIT): Removes `.downgrade_txn` once peer acknowledges takeover.
+  void commit() {
+    if (!txn_path_.empty()) {
+      ::unlink(txn_path_.c_str());
+    }
+    state_ = State::kCommitted;
+  }
+
+  // Aborts and cleans up `.downgrade_txn` without disturbing the live mount.
+  void abort_and_rollback() {
+    if (!txn_path_.empty()) {
+      ::unlink(txn_path_.c_str());
+    }
+    state_ = State::kAborted;
+  }
+
+  State state() const { return state_; }
+  const std::string &txn_path() const { return txn_path_; }
+
+ private:
+  static uint64_t now_ms() {
+    struct timespec ts {};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
+           static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+  }
+
+  std::string txn_dir_;
+  std::string txn_path_;
+  uint64_t prepare_lease_ms_ = kDefaultPrepareLeaseMs;
+  uint64_t lease_deadline_ms_ = 0;
+  State state_ = State::kIdle;
+};
+
+// P27 (P1-9, ByteFuse tos_handoff_capability.cc + tos_persist_capability.cc):
+// Filesystem-level flock-held peer capability registry so incumbent daemons
+// verify incoming peers securely (O_NOFOLLOW | O_NONBLOCK, st_uid == geteuid(),
+// st_nlink == 1), negotiate granular persisted-schema downgrade versions, and
+// reap unlocked dead-peer files automatically.
+class PeerCapabilityRegistry {
+ public:
+  struct PersistSchema {
+    uint32_t fdcache = 1;
+    uint32_t objects = 1;
+    uint32_t parts = 1;
+    uint32_t nodetable = 1;
+    uint32_t hardlink = 1;
+    uint32_t manifest = 1;
+    uint32_t mount_opts = 1;
+    uint32_t journal = 1;
+    uint32_t format_ver = 2;
+    uint32_t supported_caps = UpgradeCapabilityVector::current().supported_caps;
+    pid_t pid = 0;
+  };
+
+  class PeerLease {
+   public:
+    PeerLease() = default;
+    PeerLease(int fd, std::string path) : fd_(fd), path_(std::move(path)) {}
+    ~PeerLease() { release(); }
+    PeerLease(PeerLease &&o) noexcept : fd_(o.fd_), path_(std::move(o.path_)) {
+      o.fd_ = -1;
+    }
+    PeerLease &operator=(PeerLease &&o) noexcept {
+      if (this != &o) {
+        release();
+        fd_ = o.fd_;
+        path_ = std::move(o.path_);
+        o.fd_ = -1;
+      }
+      return *this;
+    }
+    PeerLease(const PeerLease &) = delete;
+    PeerLease &operator=(const PeerLease &) = delete;
+
+    bool valid() const { return fd_ >= 0; }
+    const std::string &path() const { return path_; }
+    void release() {
+      if (!path_.empty()) {
+        (void)::unlink(path_.c_str());
+        path_.clear();
+      }
+      if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+      }
+    }
+
+   private:
+    int fd_ = -1;
+    std::string path_;
+  };
+
+  static std::string cap_dir_for(const std::string &base_dir) {
+    if (base_dir.empty()) return {};
+    return base_dir + "/.ossfs-persist-capabilities";
+  }
+
+  static PeerLease advertise_self(const std::string &base_dir,
+                                  const PersistSchema &schema) {
+    const std::string dir = cap_dir_for(base_dir);
+    if (dir.empty()) return {};
+    (void)::mkdir(base_dir.c_str(), 0700);
+    (void)::mkdir(dir.c_str(), 0700);
+    std::string tmpl = dir + "/peer.XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    int fd = ::mkstemp(buf.data());
+    if (fd < 0) return {};
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    (void)::fchmod(fd, 0600);
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+      ::close(fd);
+      ::unlink(buf.data());
+      return {};
+    }
+    std::ostringstream oss;
+    oss << "fdcache=" << schema.fdcache << "\n"
+        << "objects=" << schema.objects << "\n"
+        << "parts=" << schema.parts << "\n"
+        << "nodetable=" << schema.nodetable << "\n"
+        << "hardlink=" << schema.hardlink << "\n"
+        << "manifest=" << schema.manifest << "\n"
+        << "mount_opts=" << schema.mount_opts << "\n"
+        << "journal=" << schema.journal << "\n"
+        << "format_ver=" << schema.format_ver << "\n"
+        << "supported_caps=" << schema.supported_caps << "\n"
+        << "pid=" << (schema.pid > 0 ? schema.pid : ::getpid()) << "\n";
+    std::string payload = oss.str();
+    size_t off = 0;
+    while (off < payload.size()) {
+      ssize_t wn = ::write(fd, payload.data() + off, payload.size() - off);
+      if (wn < 0 && errno == EINTR) continue;
+      if (wn <= 0) {
+        ::close(fd);
+        ::unlink(buf.data());
+        return {};
+      }
+      off += static_cast<size_t>(wn);
+    }
+    (void)::fdatasync(fd);
+    return PeerLease(fd, std::string(buf.data()));
+  }
+
+  static std::vector<PersistSchema> inspect_live_peers(
+      const std::string &base_dir, size_t *reaped_dead_out = nullptr) {
+    std::vector<PersistSchema> peers;
+    size_t reaped = 0;
+    const std::string dir = cap_dir_for(base_dir);
+    if (dir.empty()) {
+      if (reaped_dead_out) *reaped_dead_out = 0;
+      return peers;
+    }
+    DIR *dp = ::opendir(dir.c_str());
+    if (!dp) {
+      if (reaped_dead_out) *reaped_dead_out = 0;
+      return peers;
+    }
+    const uid_t my_uid = ::geteuid();
+    struct dirent *de = nullptr;
+    while ((de = ::readdir(dp)) != nullptr) {
+      std::string name(de->d_name);
+      if (name.compare(0, 5, "peer.") != 0) continue;
+      std::string full = dir + "/" + name;
+      int fd = ::open(full.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+      if (fd < 0) continue;
+      struct stat st {};
+      if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != my_uid ||
+          st.st_nlink != 1 || st.st_size <= 0 || st.st_size > 4096) {
+        ::close(fd);
+        continue;
+      }
+      // If we can acquire LOCK_EX|LOCK_NB, the advertising peer is dead — reap!
+      if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        (void)::unlink(full.c_str());
+        ::close(fd);
+        ++reaped;
+        continue;
+      }
+      char content[4096];
+      ssize_t rn = ::pread(fd, content, sizeof(content) - 1, 0);
+      ::close(fd);
+      if (rn <= 0) continue;
+      content[rn] = '\0';
+      PersistSchema sc;
+      std::istringstream iss(std::string(content, static_cast<size_t>(rn)));
+      std::string line;
+      while (std::getline(iss, line)) {
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        uint32_t v = static_cast<uint32_t>(std::strtoul(line.c_str() + eq + 1, nullptr, 10));
+        if (k == "fdcache") sc.fdcache = v;
+        else if (k == "objects") sc.objects = v;
+        else if (k == "parts") sc.parts = v;
+        else if (k == "nodetable") sc.nodetable = v;
+        else if (k == "hardlink") sc.hardlink = v;
+        else if (k == "manifest") sc.manifest = v;
+        else if (k == "mount_opts") sc.mount_opts = v;
+        else if (k == "journal") sc.journal = v;
+        else if (k == "format_ver") sc.format_ver = v;
+        else if (k == "supported_caps") sc.supported_caps = v;
+        else if (k == "pid") sc.pid = static_cast<pid_t>(v);
+      }
+      peers.push_back(sc);
+    }
+    ::closedir(dp);
+    if (reaped_dead_out) *reaped_dead_out = reaped;
+    return peers;
+  }
+};
+
 // P16-C2 (Degraded Crash-Recovery Preflight Deferral):
 // During crash recovery (FDSTORE=1 or VDUSE reconnect), transient backend
 // network/reachability errors MUST be deferred rather than aborting startup so
@@ -239,26 +573,32 @@ class LocalRuntimeDirectory {
 
   static bool validate_and_prepare(const std::string &dir_path,
                                    const std::string &mountpoint,
-                                   std::string *err_out = nullptr) {
+                                   std::string *err_out = nullptr,
+                                   const std::string &install_dir = {},
+                                   bool reject_unbounded_tmpfs = false) {
     if (dir_path.empty() || dir_path[0] != '/') {
       if (err_out) *err_out = "runtime directory must be an absolute path";
       return false;
     }
-    // Reject paths nested inside the mountpoint itself.
-    if (!mountpoint.empty()) {
-      std::string mp = mountpoint;
-      while (mp.size() > 1 && mp.back() == '/') mp.pop_back();
-      std::string dp = dir_path;
-      while (dp.size() > 1 && dp.back() == '/') dp.pop_back();
-      if (dp == mp || (dp.size() > mp.size() &&
-                       dp.compare(0, mp.size(), mp) == 0 &&
-                       dp[mp.size()] == '/')) {
-        if (err_out) {
-          *err_out = "runtime directory " + dir_path +
-                     " must not reside inside FUSE mountpoint " + mountpoint;
-        }
-        return false;
+    // Reject paths nested inside the mountpoint or binary installation dir.
+    if (!mountpoint.empty() &&
+        StagingFsGuard::paths_overlap(dir_path, mountpoint)) {
+      if (err_out) {
+        *err_out = "runtime directory " + dir_path +
+                   " must not reside inside FUSE mountpoint " + mountpoint;
       }
+      return false;
+    }
+    const std::string eff_install_dir =
+        install_dir.empty() ? StagingFsGuard::detect_install_dir() : install_dir;
+    if (!eff_install_dir.empty() &&
+        StagingFsGuard::paths_overlap(dir_path, eff_install_dir)) {
+      if (err_out) {
+        *err_out = "runtime directory " + dir_path +
+                   " must not overlap binary install directory " +
+                   eff_install_dir;
+      }
+      return false;
     }
     struct stat st {};
     if (::lstat(dir_path.c_str(), &st) == 0) {
@@ -289,15 +629,10 @@ class LocalRuntimeDirectory {
       }
       return false;
     }
-    struct statfs sfs {};
-    if (::statfs(dir_path.c_str(), &sfs) == 0) {
-      if (static_cast<unsigned long>(sfs.f_type) == kFuseSuperMagic) {
-        if (err_out) {
-          *err_out = "runtime directory must not reside on a FUSE filesystem: " +
-                     dir_path;
-        }
-        return false;
-      }
+    if (!StagingFsGuard::validate_directory(dir_path, mountpoint,
+                                            eff_install_dir,
+                                            reject_unbounded_tmpfs, err_out)) {
+      return false;
     }
     return true;
   }

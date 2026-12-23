@@ -19,10 +19,13 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 
 namespace OssFileSystem {
+
+class MountpointQosWorker;
 
 // 7-dimension lock-free mountpoint QoS token bucket controller (inspired by
 // ByteFuse MountpointQosController).
@@ -82,6 +85,10 @@ class MountpointQosController {
            disable_data_write_.load(std::memory_order_relaxed) ||
            disable_metadata_write_.load(std::memory_order_relaxed);
   }
+  bool is_dim_enabled(Dim d) const {
+    const uint32_t bit = 1u << static_cast<uint32_t>(d);
+    return (active_mask_.load(std::memory_order_relaxed) & bit) != 0;
+  }
 
   // P16-C2: Dynamic runtime write-protect kill switches (toggleable live via
   // `cd-qos set disable_data_write=1 disable_metadata_write=1`).
@@ -108,6 +115,14 @@ class MountpointQosController {
   void acquire_dual(Dim iops_dim, uint64_t iops_cost, Dim bw_dim,
                     uint64_t bytes);
 
+  // P21 (P1-11): Non-blocking timerfd-driven QoS acquisition. Immediately
+  // invokes `on_admitted()` when tokens are available, or schedules a
+  // timerfd continuation on `MountpointQosWorker` without blocking the calling
+  // FUSE worker thread.
+  void acquire_single_async(Dim d, uint64_t cost, const std::string &mount_key,
+                            std::function<void()> on_admitted,
+                            MountpointQosWorker *worker = nullptr);
+
   uint64_t throttled_ops() const {
     return throttled_ops_.load(std::memory_order_relaxed);
   }
@@ -128,6 +143,12 @@ class MountpointQosController {
     std::atomic<uint64_t> last_refill_ns{0};
     std::atomic<uint64_t> throttled{0};
   };
+
+  void acquire_single_async_impl(Dim d, uint64_t cost,
+                                 const std::string &mount_key,
+                                 std::function<void()> on_admitted,
+                                 MountpointQosWorker *worker,
+                                 bool already_counted_throttle);
 
   static uint64_t steady_now_ns();
   static void wait_us(uint64_t us);

@@ -280,18 +280,26 @@ IotlbRegionPtr GlobalIotlb::fetch_via_kernel_fd(int dev_fd, uint64_t start,
   if (ent.perm & kVdusePermRo) prot |= PROT_READ;
   if (ent.perm & kVdusePermWo) prot |= PROT_WRITE;
   if (prot == 0) prot = PROT_READ;
-  void *va = ::mmap(nullptr, mlen, prot, MAP_SHARED, mfd,
-                    static_cast<off_t>(ent.offset));
+  // P23 (P0-4): Page-align ent.offset down to host page_size (critical on
+  // 64 KiB ARM64 pages where sub-page VDUSE bounce offsets otherwise EINVAL).
+  long ps = ::sysconf(_SC_PAGESIZE);
+  const uint64_t page_sz = (ps >= 4096) ? static_cast<uint64_t>(ps) : 4096ULL;
+  const uint64_t map_off = ent.offset & ~(page_sz - 1ULL);
+  const size_t page_delta = static_cast<size_t>(ent.offset - map_off);
+  const size_t map_len = mlen + page_delta;
+  void *va = ::mmap(nullptr, map_len, prot, MAP_SHARED, mfd,
+                    static_cast<off_t>(map_off));
   ::close(mfd);
   if (va == MAP_FAILED) {
-    LOG_WARN("VDUSE IOTLB mmap failed len=` off=`: errno=`", mlen, ent.offset,
-             errno);
+    LOG_WARN("VDUSE IOTLB mmap failed len=` off=` (aligned off=` map_len=`): errno=`",
+             mlen, ent.offset, map_off, map_len, errno);
     return nullptr;
   }
+  auto *base_ptr = static_cast<uint8_t *>(va);
   return std::make_shared<IotlbRegion>(ent.start, ent.last,
-                                       static_cast<uint8_t *>(va), mlen,
+                                       base_ptr + page_delta, mlen,
                                        ent.perm, /*is_umem=*/false,
-                                       /*owns_mmap=*/true);
+                                       /*owns_mmap=*/true, base_ptr, map_len);
 }
 
 size_t GlobalIotlb::try_register_umem(uint64_t dev_id, int dev_fd,

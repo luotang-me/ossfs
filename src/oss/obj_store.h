@@ -544,6 +544,11 @@ class IObjStore {
     return -ENOSYS;
   };
 
+  // Forces the backend to drop any local cached metadata for `path` so the next
+  // stat() fetches fresh remote attributes/ETag (used on remote-overwrite
+  // ETag-mismatch refresh).
+  virtual void invalidate_cached_meta(std::string_view path) { (void)path; }
+
   // Drains pending cache-invalidation paths generated asynchronously by
   // control-plane actions (SIGHUP, cd-forget, cd-refresh) so OssFs can
   // invalidate its inode & FUSE kernel caches. Returns true if any paths were

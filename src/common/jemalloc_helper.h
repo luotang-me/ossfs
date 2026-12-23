@@ -17,6 +17,8 @@
 #pragma once
 
 #include <malloc.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -70,6 +72,7 @@ class JemallocHelper {
   struct MemStats {
     bool is_jemalloc = false;
     bool background_thread = false;
+    bool allocated_bytes_valid = false;
     uint64_t rss_kb = 0;
     size_t allocated_bytes = 0;
     size_t active_bytes = 0;
@@ -94,6 +97,7 @@ class JemallocHelper {
   };
 
   static bool set_prof_active(bool enable, std::string *err_out = nullptr) {
+    std::lock_guard<std::mutex> plk(process_wide_profile_mutex());
     MallctlFn fn = active_mallctl();
     if (!fn) {
       if (err_out) *err_out = "jemalloc not active";
@@ -113,9 +117,12 @@ class JemallocHelper {
   static bool dump_heap_profile(const std::string &path = {},
                                 std::string *actual_path_out = nullptr,
                                 std::string *err_out = nullptr) {
-    MallctlFn fn = active_mallctl();
-    if (!fn) {
-      if (err_out) *err_out = "jemalloc not active";
+    // P25 (P2-5) + P28 (P2-1): Non-reentrant process-wide profile dump guard +
+    // absolute-path validation + automatic parent directory creation.
+    std::unique_lock<std::mutex> plk(process_wide_profile_mutex(),
+                                     std::try_to_lock);
+    if (!plk.owns_lock()) {
+      if (err_out) *err_out = "heap profile dump already in progress";
       return false;
     }
     std::string target = path;
@@ -126,6 +133,31 @@ class JemallocHelper {
               .count());
       target = "/tmp/ossfs2_heap_" + std::to_string(::getpid()) + "_" +
                std::to_string(now_s) + ".heap";
+    } else if (target[0] != '/' || target.find("..") != std::string::npos) {
+      if (err_out) {
+        *err_out = "heap profile dump path must be an absolute path without '..'";
+      }
+      return false;
+    }
+    MallctlFn fn = active_mallctl();
+    if (!fn) {
+      if (err_out) *err_out = "jemalloc not active";
+      return false;
+    }
+    {
+      size_t sl = target.rfind('/');
+      if (sl != std::string::npos && sl > 0) {
+        std::string pdir = target.substr(0, sl);
+        size_t pos = 1;
+        while (pos < pdir.size()) {
+          size_t next = pdir.find('/', pos);
+          std::string sub =
+              (next == std::string::npos) ? pdir : pdir.substr(0, next);
+          (void)::mkdir(sub.c_str(), 0755);
+          if (next == std::string::npos) break;
+          pos = next + 1;
+        }
+      }
     }
     const char *cpath = target.c_str();
     int rc = fn("prof.dump", nullptr, nullptr, &cpath, sizeof(cpath));
@@ -280,16 +312,19 @@ class JemallocHelper {
       for (int attempt = 0; attempt < 3; ++attempt) {
         (void)fn("epoch", &epoch, &sz, &epoch, sz);
         size_t ssz = sizeof(size_t);
-        (void)fn("stats.allocated", &st.allocated_bytes, &ssz, nullptr, 0);
+        int r_alloc = fn("stats.allocated", &st.allocated_bytes, &ssz, nullptr, 0);
         ssz = sizeof(size_t);
-        (void)fn("stats.active", &st.active_bytes, &ssz, nullptr, 0);
+        int r_act = fn("stats.active", &st.active_bytes, &ssz, nullptr, 0);
         ssz = sizeof(size_t);
         (void)fn("stats.resident", &st.resident_bytes, &ssz, nullptr, 0);
         ssz = sizeof(size_t);
         (void)fn("stats.retained", &st.retained_bytes, &ssz, nullptr, 0);
         ssz = sizeof(size_t);
         (void)fn("stats.mapped", &st.mapped_bytes, &ssz, nullptr, 0);
-        if (st.allocated_bytes <= st.active_bytes) break;
+        if (r_alloc == 0 && r_act == 0 && st.allocated_bytes <= st.active_bytes) {
+          st.allocated_bytes_valid = true;
+          break;
+        }
       }
       return st;
     }
@@ -297,6 +332,7 @@ class JemallocHelper {
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
     struct mallinfo2 mi = ::mallinfo2();
     st.allocated_bytes = mi.uordblks;
+    st.allocated_bytes_valid = true;
     st.glibc_free_bytes = mi.fordblks;
     st.glibc_arena_bytes = mi.arena;
     st.glibc_mmap_bytes = mi.hblkhd;
@@ -311,6 +347,8 @@ class JemallocHelper {
       return "{\"allocator\":\"jemalloc\""
              ",\"background_thread\":" +
              std::string(st.background_thread ? "true" : "false") +
+             ",\"allocated_bytes_valid\":" +
+             std::string(st.allocated_bytes_valid ? "true" : "false") +
              ",\"rss_kb\":" + std::to_string(st.rss_kb) +
              ",\"allocated_bytes\":" + std::to_string(st.allocated_bytes) +
              ",\"active_bytes\":" + std::to_string(st.active_bytes) +
@@ -324,6 +362,8 @@ class JemallocHelper {
              ",\"prctl\":" + pr.to_json() + "}";
     }
     return "{\"allocator\":\"glibc\""
+           ",\"allocated_bytes_valid\":" +
+           std::string(st.allocated_bytes_valid ? "true" : "false") +
            ",\"rss_kb\":" +
            std::to_string(st.rss_kb) +
            ",\"allocated_bytes\":" + std::to_string(st.allocated_bytes) +
@@ -336,8 +376,12 @@ class JemallocHelper {
            ",\"prctl\":" + pr.to_json() + "}";
   }
 
-  // Exposed for concurrent-guard unit tests to hold the reclaim lock briefly.
+  // Exposed for concurrent-guard unit tests to hold the reclaim/profile locks.
   static std::mutex &reclaim_mutex() {
+    static std::mutex mu;
+    return mu;
+  }
+  static std::mutex &process_wide_profile_mutex() {
     static std::mutex mu;
     return mu;
   }

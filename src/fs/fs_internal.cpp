@@ -44,6 +44,7 @@
 #include "file.h"
 #include "file_hdfs.h"
 #include "mem_cache.h"
+#include "smart_prefetch.h"
 #include "metric/metrics.h"
 #include "random_write_context.h"
 
@@ -156,7 +157,8 @@ int OssFs::lookup_update_local_cache(
     DirInode *parent_inode, std::string_view name, bool acquire_write_path_lock,
     Inode *wlocked_inode, const std::string &full_path,
     const struct Attribute &old_attr, const CompactEtag &old_etag,
-    int req_status, struct stat *stbuf, const CompactEtag &remote_etag) {
+    int req_status, struct stat *stbuf, const CompactEtag &remote_etag,
+    const AttrFetchToken *fetch_tok) {
   Inode *child_inode = parent_inode->find_child_node(name);
   int r = req_status;
   if (r == -E_LOOKUP_FROM_STAGED_CACHE) {
@@ -225,10 +227,15 @@ int OssFs::lookup_update_local_cache(
         return r;
       }
 
-      // Case 3: update the active child's attr.
+      // Case 3: update the active child's attr via VersionedAttrCacheCoordinator
+      // anti-ABA guard so concurrent chmod/chown/write is never clobbered.
       increment_inode_lookupcnt(child_inode, parent_inode->nodeid, name);
-      if (old_attr == child_inode->attr &&
-          old_etag.equals(get_inode_etag(child_inode))) {
+      if (fetch_tok != nullptr && fetch_tok->pub_version > 0) {
+        (void)VersionedAttrCacheCoordinator::global().try_commit(
+            *child_inode, *fetch_tok,
+            [&]() { apply_remote_stat(child_inode, stbuf, remote_etag); });
+      } else if (old_attr == child_inode->attr &&
+                 old_etag.equals(get_inode_etag(child_inode))) {
         apply_remote_stat(child_inode, stbuf, remote_etag);
       }
 
@@ -272,21 +279,67 @@ bool OssFs::reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
   if (NodeTableBudget::global().reserve_pending(1, est, cls, res_out)) {
     return true;
   }
-  if (fuse_se_ != nullptr) {
-    (void)prune_kernel_inodes(64);
+  // P21 (P1-3): Wire NodeAdmissionQueue non-blocking backpressure queue on
+  // budget pressure before pruning kernel inodes and retrying admission.
+  struct WaitState {
+    std::mutex mu;
+    bool caller_done = false;
+    bool admitted = false;
+    NodeBudgetReservation res;
+  };
+  auto ws = std::make_shared<WaitState>();
+  uint64_t ticket = 0;
+  (void)node_admission_queue_.try_admit_or_enqueue(
+      1, est, cls,
+      [ws](NodeBudgetReservation r) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        if (ws->caller_done) {
+          NodeTableBudget::global().cancel_pending(&r);
+          return;
+        }
+        ws->res = r;
+        ws->admitted = true;
+      },
+      &ticket);
+  // P26 (P0-9): Never call synchronous kernel prune while callers may hold
+  // directory inode write locks (avoids VFS <-> FUSE daemon lock-inversion
+  // deadlock). Kick async pruning on the dedicated non-FUSE worker instead.
+  if (fuse_se_ != nullptr || has_virtio_notify_transport()) {
+    enqueue_async_prune_kernel_inodes(64);
+  }
+  (void)node_admission_queue_.on_capacity_released();
+  // P23 (P0-13): Immediately dequeue our waiter if still pending so sustained
+  // budget pressure never accumulates zombie waiters in node_admission_queue_.
+  if (ticket != 0) {
+    (void)node_admission_queue_.cancel_waiter(ticket);
+  }
+  {
+    std::lock_guard<std::mutex> lk(ws->mu);
+    ws->caller_done = true;
+    if (ws->admitted) {
+      if (res_out) {
+        *res_out = ws->res;
+      } else {
+        NodeTableBudget::global().cancel_pending(&ws->res);
+      }
+      return true;
+    }
   }
   return NodeTableBudget::global().reserve_pending(1, est, cls, res_out);
 }
 
 // With parent's wlock held outside.
-void OssFs::lookup_create_new_inode(DirInode *parent_inode,
-                                    std::string_view name,
-                                    const CompactEtag &remote_etag,
-                                    const uint64_t allocated_nodeid,
-                                    struct stat *stbuf, time_t *attr_time) {
+int OssFs::lookup_create_new_inode(DirInode *parent_inode,
+                                   std::string_view name,
+                                   const CompactEtag &remote_etag,
+                                   const uint64_t allocated_nodeid,
+                                   struct stat *stbuf, time_t *attr_time) {
   NodeBudgetReservation budget_res;
-  (void)reserve_inode_budget(NodeAdmissionClass::kOrdinary, name.size(),
-                             &budget_res);
+  if (!reserve_inode_budget(NodeAdmissionClass::kOrdinary, name.size(),
+                            &budget_res)) {
+    LOG_WARN("NodeTableBudget exhausted on lookup ` (ordinary ceiling)", name);
+    return -ENOMEM;
+  }
   DEFER({
     if (budget_res.active) {
       NodeTableBudget::global().cancel_pending(&budget_res);
@@ -327,6 +380,7 @@ void OssFs::lookup_create_new_inode(DirInode *parent_inode,
     parent_inode->add_child_node(child_inode);
   }
   parent_inode->name_cache.record_add(name);
+  return 0;
 }
 
 int OssFs::lookup_with_inode_ref(DirInode *parent_inode, std::string_view name,
@@ -339,12 +393,20 @@ int OssFs::lookup_with_inode_ref(DirInode *parent_inode, std::string_view name,
   time_t attr_time = 0;
 
   int r = 0;
+  AttrFetchToken fetch_tok;
   {
     std::shared_lock<std::shared_mutex> pl(parent_inode->inode_lock);
     if (parent_inode->is_stale) return -ESTALE;
     r = lookup_try_local_attr_cache(parent_inode, name, full_path, stbuf,
                                     &old_attr, &old_etag);
     if (r != -E_CONTINUE_LOOKUP) return r;
+    Inode *existing_child = parent_inode->find_child_node(name);
+    if (existing_child && !existing_child->is_stale) {
+      std::shared_lock<std::shared_mutex> cl(existing_child->inode_lock);
+      if (!existing_child->is_stale) {
+        fetch_tok = VersionedAttrCacheCoordinator::begin_fetch(*existing_child);
+      }
+    }
   }
 
   r = lookup_get_remote_attr(parent_inode, name, full_path, stbuf, &remote_etag,
@@ -357,18 +419,18 @@ int OssFs::lookup_with_inode_ref(DirInode *parent_inode, std::string_view name,
     return -ESTALE;
   }
 
-  r = lookup_update_local_cache(parent_inode, name, with_write_path_lock,
-                                wlocked_inode, full_path, old_attr, old_etag, r,
-                                stbuf, remote_etag);
+  r = lookup_update_local_cache(
+      parent_inode, name, with_write_path_lock, wlocked_inode, full_path,
+      old_attr, old_etag, r, stbuf, remote_etag,
+      fetch_tok.pub_version > 0 ? &fetch_tok : nullptr);
   if (r != -E_CONTINUE_LOOKUP) return r;
 
   // Child inode does not exist, or is stale. When reaching here, the
   // child inode must be stale or not exist, and we need to create a new inode.
   uint64_t allocated_nodeid =
       lookup_from_staged_cache ? stbuf->st_ino : id_manager_->next_id();
-  lookup_create_new_inode(parent_inode, name, remote_etag, allocated_nodeid,
-                          stbuf, &attr_time);
-  return 0;
+  return lookup_create_new_inode(parent_inode, name, remote_etag,
+                                 allocated_nodeid, stbuf, &attr_time);
 }
 
 // With inode's wlock held outside.
@@ -490,6 +552,16 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
     }
   }
 
+  // P26 (P0-15): Sample creation timestamp BEFORE remote PUT (clamping
+  // sub-second nsec to 0 on S3/CloudDrive integer-second mtime backends) so
+  // crossing a second boundary during PUT can never cause a backward mtime
+  // jump when attr_timeout expires.
+  struct timespec now;
+  clock_gettime(CLOCK_REALTIME, &now);
+  if (is_cloud_drive_mode()) {
+    now.tv_nsec = 0;
+  }
+
   size_t file_size = 0;
   if (type == InodeType::kDir) {
     iovec iov{nullptr, 0};
@@ -525,18 +597,47 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
     // creat (fh != nullptr): empty body, upload delayed to flush().
   }
 
-  struct timespec now;
-  clock_gettime(CLOCK_REALTIME, &now);
   Inode *child_inode;
   child_inode = create_new_inode(id_manager_->next_id(), name, file_size, now,
                                  now, type, false, parent, parent_inode,
                                  CompactEtag{}, mode & kPermMask, uid, gid);
+
+  // P26/P28 live-matrix fix: Honor caller's umask-masked creation mode in
+  // CloudDrive mode (for creat, mkdir, and mknod) and persist non-default modes
+  // onto S3 (`has_pending_mode` on delayed creat flush; immediate `set_permission`
+  // on mkdir/mknod) so both warm stat() and cold remounts match POSIX umask.
+  if (is_cloud_drive_mode() && !options_.escape_permission &&
+      (type == InodeType::kFile || type == InodeType::kDir) &&
+      (mode & kPermMask) != 0) {
+    const mode_t created_perm = mode & kPermMask;
+    child_inode->ensure_posix_ext();
+    child_inode->set_mode(Attribute::build_mode(type, created_perm));
+    if (type == InodeType::kFile && fh != nullptr) {
+      if (created_perm != 0644) {
+        static_cast<FileInode *>(child_inode)->has_pending_mode = true;
+      }
+    } else if ((type == InodeType::kDir && created_perm != 0755) ||
+               (type == InodeType::kFile && fh == nullptr &&
+                created_perm != 0644)) {
+      int pr = PERFORM_BACKGROUND_OBJ_REQUEST(this, set_permission, full_path,
+                                              created_perm);
+      if (pr < 0 && pr != -ENOSYS && pr != -ENOTSUP && pr != -EOPNOTSUPP) {
+        LOG_WARN("create_internal set_permission failed for `: `", full_path,
+                 pr);
+      }
+    }
+  }
 
   // A create request is equivalent to mknod + open, so we need to open the
   // regular file here. For mknod (fh == nullptr), skip file handle creation.
   if (type == InodeType::kFile) {
     FileInode *child_file_inode = static_cast<FileInode *>(child_inode);
     child_file_inode->posix_meta_hydrated = true;
+    // P24 (P1-11): Mark delayed-upload creat() files as pending_create until
+    // their first flush/commit persists the remote object.
+    if (fh != nullptr) {
+      child_file_inode->pending_create = true;
+    }
     // Attach shared inode BlockCache on creation so newly created files do not
     // miss the shared cache layer until a later open() (H14).
     if (!child_file_inode->cache) {
@@ -576,11 +677,28 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
     add_new_inode_to_global_map(child_inode, &budget_res);
     parent_inode->add_child_node_directly(child_inode);
     if (type == InodeType::kDir) {
-      parent_inode->cached_nlink =
-          (parent_inode->cached_nlink >= 2) ? (parent_inode->cached_nlink + 1) : 3;
+      if (parent_inode->cached_nlink >= 2) {
+        if (parent_inode->cached_nlink < UINT32_MAX) {
+          parent_inode->cached_nlink++;
+        }
+      } else {
+        parent_inode->cached_nlink = 3;
+      }
     }
   }
   parent_inode->name_cache.record_add(name);
+  const bool parent_was_future =
+      VersionedAttrCacheCoordinator::compare_timespec(now,
+                                                      parent_inode->attr.mtime) <
+      0;
+  (void)VersionedAttrCacheCoordinator::global().try_update_parent_time_ordered(
+      *parent_inode, now, /*is_local_mutation=*/true);
+  if (parent_was_future && is_cloud_drive_mode() && !ref.inode_path.empty()) {
+    int64_t now_ms = static_cast<int64_t>(now.tv_sec) * 1000LL +
+                     static_cast<int64_t>(now.tv_nsec) / 1000000LL;
+    (void)PERFORM_BACKGROUND_OBJ_REQUEST(this, set_times, ref.inode_path,
+                                         now_ms, -1);
+  }
   if (type == InodeType::kDir) {
     uint64_t new_dir_ttl_ms =
         std::max<uint64_t>(options_.attr_timeout, 5ULL) * 1000ULL;
@@ -675,12 +793,26 @@ void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
       }
 
       if (!(child_inode->is_stale)) {
-        // The list probe reports permission and owner outside st; fold them in.
-        st.st_mode = (child_inode->get_mode() & ~kPermMask) |
-                     (oss_ent.mode() & kPermMask);
-        st.st_uid = oss_ent.uid();
-        st.st_gid = oss_ent.gid();
-        try_update_inode_attr_from_list(child_inode, &st, oss_ent.etag());
+        // P24 (P1-2): Never let stale listing entries (e.g., 0-byte hardlink
+        // pointer aliases or pre-flush dirty files) clobber authoritative live
+        // file attributes during readdirplus.
+        bool suppress_list_attr = false;
+        if (child_inode->is_file()) {
+          const auto *fi = static_cast<const FileInode *>(child_inode);
+          if (fi->is_dirty || fi->pending_create ||
+              (st.st_size == 0 && fi->attr.size > 0 &&
+               !fi->hardlink_aliases.empty())) {
+            suppress_list_attr = true;
+          }
+        }
+        if (!suppress_list_attr) {
+          // The list probe reports permission and owner outside st; fold them in.
+          st.st_mode = (child_inode->get_mode() & ~kPermMask) |
+                       (oss_ent.mode() & kPermMask);
+          st.st_uid = oss_ent.uid();
+          st.st_gid = oss_ent.gid();
+          try_update_inode_attr_from_list(child_inode, &st, oss_ent.etag());
+        }
         // Add an extra lookup_cnt to prevent this child_inode from being
         // forgot. Make sure inodes with extra lookup_cnt are all in the
         // pending_fill_nodeids_. Make sure one child_inode's lookup are not
@@ -725,13 +857,28 @@ void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
       allocated_nodeid = id_manager_->next_id();
     }
 
+    // P26 (P0-9) + P27 (P1-10): Enforce NodeTableBudget hard cap and catch
+    // per-entry OOM so readdirplus degrades cleanly to name-only entries
+    // instead of leaking over budget or failing the whole readdir with -ENOMEM.
     NodeBudgetReservation rd_budget_res;
-    (void)reserve_inode_budget(NodeAdmissionClass::kReaddir,
-                               oss_ent.name().size(), &rd_budget_res);
-    auto new_child_node = create_new_inode(
-        allocated_nodeid, oss_ent.name(), st.st_size, st.st_mtim, st.st_atim,
-        inode_type, false, parent_inode->nodeid, parent_inode, oss_ent.etag(),
-        oss_ent.mode(), oss_ent.uid(), oss_ent.gid());
+    if (!reserve_inode_budget(NodeAdmissionClass::kReaddir,
+                              oss_ent.name().size(), &rd_budget_res)) {
+      continue;
+    }
+    Inode *new_child_node = nullptr;
+    try {
+      new_child_node = create_new_inode(
+          allocated_nodeid, oss_ent.name(), st.st_size, st.st_mtim, st.st_atim,
+          inode_type, false, parent_inode->nodeid, parent_inode, oss_ent.etag(),
+          oss_ent.mode(), oss_ent.uid(), oss_ent.gid());
+    } catch (const std::bad_alloc &) {
+      NodeTableBudget::global().cancel_pending(&rd_budget_res);
+      continue;
+    }
+    if (!new_child_node) {
+      NodeTableBudget::global().cancel_pending(&rd_budget_res);
+      continue;
+    }
     new_child_node->fill_statbuf(&st);
     {
       std::lock_guard<std::mutex> l(inodes_map_lck_);
@@ -1134,6 +1281,24 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
         std::lock_guard<std::mutex> l(inodes_map_lck_);
         inode->ref_ctr--;  // restore the ref incremented above
         if (inode->can_be_invalidated()) {
+          // P26 (P0-1): Unbind all secondary hardlink alias entries from their
+          // parent DirInode::alias_children BEFORE deleting `inode` so no
+          // dangling FileInode* remains in any directory!
+          if (inode->is_file()) {
+            auto *fi = static_cast<FileInode *>(inode);
+            for (const auto &al : fi->hardlink_aliases) {
+              auto pit = global_inodes_map_.find(al.first);
+              if (pit != global_inodes_map_.end() && pit->second &&
+                  pit->second->is_dir()) {
+                auto *ad = static_cast<DirInode *>(pit->second);
+                auto ait = ad->alias_children.find(al.second);
+                if (ait != ad->alias_children.end() && ait->second == fi) {
+                  ad->alias_children.erase(ait);
+                }
+              }
+            }
+            fi->hardlink_aliases.clear();
+          }
           // wait tree lock here?
           remove_inode_from_global_map(inode->nodeid);
           need_delete_inode = true;
@@ -1180,6 +1345,22 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
       std::lock_guard<std::mutex> l(inodes_map_lck_);
       inode->ref_ctr--;  // restore the ref incremented above
       if (inode->can_be_invalidated()) {
+        // P26 (P0-1): Unbind all secondary hardlink aliases before delete.
+        if (inode->is_file()) {
+          auto *fi = static_cast<FileInode *>(inode);
+          for (const auto &al : fi->hardlink_aliases) {
+            auto pit = global_inodes_map_.find(al.first);
+            if (pit != global_inodes_map_.end() && pit->second &&
+                pit->second->is_dir()) {
+              auto *ad = static_cast<DirInode *>(pit->second);
+              auto ait = ad->alias_children.find(al.second);
+              if (ait != ad->alias_children.end() && ait->second == fi) {
+                ad->alias_children.erase(ait);
+              }
+            }
+          }
+          fi->hardlink_aliases.clear();
+        }
         remove_inode_from_global_map(inode->nodeid);
 
         // Once parent_nodeid is specified, parent_inode->is_dir becomes invariant
@@ -1245,10 +1426,20 @@ Inode *OssFs::create_new_inode(uint64_t nodeid, std::string_view name,
 
   if (is_hdfs_mode()) {
     inode->ensure_posix_ext();
-    inode->set_mode(Attribute::build_mode(type, perm & kPermMask));
+    mode_t eff_perm = options_.escape_permission
+                          ? (type == InodeType::kDir ? 0777 : 0666)
+                          : (perm & kPermMask);
+    inode->set_mode(Attribute::build_mode(type, eff_perm));
     inode->set_uid(uid);
     inode->set_gid(gid);
     inode->set_atime(atime);
+  } else if (options_.escape_permission) {
+    inode->ensure_posix_ext();
+    inode->set_mode(
+        Attribute::build_mode(type, type == InodeType::kDir ? 0777 : 0666));
+    inode->set_uid(Attribute::DEFAULT_UID);
+    inode->set_gid(Attribute::DEFAULT_GID);
+    inode->set_atime(atime.tv_sec != 0 ? atime : mtime);
   } else if (is_cloud_drive_mode() && (perm & kPermMask) != 0 &&
              (perm & 0222) == 0) {
     inode->ensure_posix_ext();
@@ -1294,8 +1485,13 @@ int OssFs::forget_and_insert_to_staged_cache(uint64_t nodeid,
   // (in lookup and readdirplus) and {if(lookup_cnt==0) insert_lru}
   // (in forget) are mutually exclusive, so hold inode's lock here.
   bool is_referenced = (inode->lookup_cnt > 0);
-  if (!is_referenced) {
-    // Only inodes with lookup_cnt == 0 are inserted.
+  const bool pinned_file =
+      inode->is_file() &&
+      (static_cast<FileInode *>(inode)->pending_create ||
+       static_cast<FileInode *>(inode)->is_dirty ||
+       inode->open_ref_cnt > 0);
+  if (!is_referenced && !pinned_file) {
+    // Only unpinned inodes with lookup_cnt == 0 are inserted.
     staged_inodes_cache_->insert(
         inode->parent_nodeid, inode->name, inode->attr.size, inode->attr.mtime,
         get_inode_etag(inode), inode->nodeid, inode->type, inode->attr_time);
@@ -1411,6 +1607,12 @@ int OssFs::init() {
     return r;
   }
 
+  if (is_cloud_drive_mode() && !options_.readonly && options_.has_mp_umask) {
+    // P21 (P1-6): Persist mountpoint prefix directory mode metadata when
+    // --mp_umask is explicitly specified on a writable CloudDrive/S3 mount.
+    mode_t mp_mode = S_IFDIR | (0777 & ~options_.mp_umask);
+    (void)PERFORM_BACKGROUND_OBJ_REQUEST(this, set_permission, "/", mp_mode);
+  }
   if (is_cloud_drive_mode() && !options_.readonly) {
     int rr = PERFORM_BACKGROUND_OBJ_REQUEST(this, recover_pending_uploads);
     if (rr < 0) {
@@ -1508,6 +1710,8 @@ void OssFs::evict_inode_cache(FileInode *inode, std::string_view path) {
     inode->cache->drop(
         CacheKey{path, &inode->etag, inode->attr.mtime, inode->attr.size});
   }
+  SharedPrefetchPool::global().invalidate_path(
+      SharedPrefetchPool::mount_id_for_ptr(this), std::string(path));
 }
 
 // See details in file.cpp schedule_prefetch().
@@ -1587,6 +1791,9 @@ int OssFs::truncate_inode_data(Inode *inode, std::string_view full_path,
   }
 
   file_inode->invalidate_data_cache = true;
+  file_inode->renew_object_epoch();
+  SharedPrefetchPool::global().invalidate_path(
+      SharedPrefetchPool::mount_id_for_ptr(this), std::string(full_path));
   file_inode->etag.assign(new_etag);
   file_inode->update_attr(0, stbuf.st_mtim, stbuf.st_atim);
   return 0;

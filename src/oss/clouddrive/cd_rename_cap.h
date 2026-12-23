@@ -121,6 +121,39 @@ class RenameCapabilityCache {
     }
   }
 
+  // P23 (P0-7): Cancels cached denied/fallback backoff when a fallback
+  // Copy+Delete also fails with 403, preventing transient policy glitches from
+  // permanently suppressing native rename.
+  void cancel_revalidation(const std::string &bucket) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = buckets_.find(bucket);
+    if (it != buckets_.end()) {
+      it->second.state = State::kUnknown;
+      it->second.retry_after_ms = 0;
+      it->second.denied_streak = 0;
+      it->second.revalidation_in_flight = false;
+    }
+  }
+
+  // P23 (P0-7, TosFuse HiddenCopyFrozen): 1-hour circuit breaker for hidden
+  // namespace CopyObject 403 denials so repeated overwrite-retain attempts
+  // fail fast without hammering S3.
+  bool is_hidden_copy_frozen(const std::string &bucket,
+                             uint64_t now_override_ms = 0) const {
+    const uint64_t now = now_override_ms ? now_override_ms : now_ms();
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = hidden_copy_frozen_until_.find(bucket);
+    return it != hidden_copy_frozen_until_.end() && now < it->second;
+  }
+
+  void record_hidden_copy_denied(const std::string &bucket,
+                                 uint64_t now_override_ms = 0,
+                                 uint64_t freeze_ms = 3600ULL * 1000) {
+    const uint64_t now = now_override_ms ? now_override_ms : now_ms();
+    std::lock_guard<std::mutex> lk(mu_);
+    hidden_copy_frozen_until_[bucket] = now + freeze_ms;
+  }
+
   uint64_t skipped_probes() const {
     return skipped_probes_.load(std::memory_order_relaxed);
   }
@@ -142,8 +175,9 @@ class RenameCapabilityCache {
   }
 
   Config cfg_;
-  std::mutex mu_;
+  mutable std::mutex mu_;
   std::unordered_map<std::string, Entry> buckets_;
+  std::unordered_map<std::string, uint64_t> hidden_copy_frozen_until_;
   std::atomic<uint64_t> skipped_probes_{0};
 };
 

@@ -334,5 +334,102 @@ class EarlyHttpPropertiesCache {
   std::atomic<uint64_t> hits_{0};
 };
 
+// P20 (P0-11): 9-property TruncateRewriteContext (inspired by TosFuse
+// TruncateRewriteContext). Captures all 9 HTTP object metadata properties
+// across truncate()/replace rewrites so Content-Type, Cache-Control,
+// Content-Disposition, Content-Encoding, Content-Language, Expires,
+// x-amz-website-redirect-location, x-amz-storage-class, and all x-amz-meta-*
+// headers are never silently dropped on size change.
+struct TruncateRewriteContext {
+  std::string content_type;
+  std::string cache_control;
+  std::string content_disposition;
+  std::string content_encoding;
+  std::string content_language;
+  std::string expires;
+  std::string website_redirect_location;
+  std::string storage_class;
+  std::vector<EarlyHttpPropertiesCache::HeaderPair> user_meta;
+
+  static std::string to_lower_ascii(std::string_view s) {
+    std::string out(s);
+    for (char &c : out) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+  }
+
+  static TruncateRewriteContext from_headers(
+      const std::vector<EarlyHttpPropertiesCache::HeaderPair> &hdrs) {
+    TruncateRewriteContext ctx;
+    for (const auto &kv : hdrs) {
+      if (kv.second.empty()) continue;
+      std::string low = to_lower_ascii(kv.first);
+      if (low == "content-type") {
+        ctx.content_type = kv.second;
+      } else if (low == "cache-control") {
+        ctx.cache_control = kv.second;
+      } else if (low == "content-disposition") {
+        ctx.content_disposition = kv.second;
+      } else if (low == "content-encoding") {
+        ctx.content_encoding = kv.second;
+      } else if (low == "content-language") {
+        ctx.content_language = kv.second;
+      } else if (low == "expires") {
+        ctx.expires = kv.second;
+      } else if (low == "x-amz-website-redirect-location") {
+        ctx.website_redirect_location = kv.second;
+      } else if (low == "x-amz-storage-class") {
+        ctx.storage_class = kv.second;
+      } else if (low.compare(0, 11, "x-amz-meta-") == 0 &&
+                 low != "x-amz-meta-ossfs-upload-token") {
+        ctx.user_meta.push_back(kv);
+      }
+    }
+    return ctx;
+  }
+
+  std::vector<EarlyHttpPropertiesCache::HeaderPair> to_headers(
+      bool keep_mtime = false) const {
+    std::vector<EarlyHttpPropertiesCache::HeaderPair> out;
+    if (!content_type.empty()) out.emplace_back("Content-Type", content_type);
+    if (!cache_control.empty()) {
+      out.emplace_back("Cache-Control", cache_control);
+    }
+    if (!content_disposition.empty()) {
+      out.emplace_back("Content-Disposition", content_disposition);
+    }
+    if (!content_encoding.empty()) {
+      out.emplace_back("Content-Encoding", content_encoding);
+    }
+    if (!content_language.empty()) {
+      out.emplace_back("Content-Language", content_language);
+    }
+    if (!expires.empty()) out.emplace_back("Expires", expires);
+    if (!website_redirect_location.empty()) {
+      out.emplace_back("x-amz-website-redirect-location",
+                       website_redirect_location);
+    }
+    if (!storage_class.empty()) {
+      out.emplace_back("x-amz-storage-class", storage_class);
+    }
+    for (const auto &kv : user_meta) {
+      if (!keep_mtime && to_lower_ascii(kv.first) == "x-amz-meta-mtime") {
+        continue;
+      }
+      out.push_back(kv);
+    }
+    return out;
+  }
+
+  bool empty() const {
+    return content_type.empty() && cache_control.empty() &&
+           content_disposition.empty() && content_encoding.empty() &&
+           content_language.empty() && expires.empty() &&
+           website_redirect_location.empty() && storage_class.empty() &&
+           user_meta.empty();
+  }
+};
+
 }  // namespace clouddrive
 }  // namespace OssFileSystem

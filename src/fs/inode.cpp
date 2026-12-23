@@ -66,7 +66,7 @@ void Inode::fill_statbuf(struct stat *stbuf) const {
   stbuf->st_size = S_ISDIR(stbuf->st_mode) ? kDefaultDirSize : attr.size;
   stbuf->st_mtim = attr.mtime;
   stbuf->st_atim = get_atime();
-  stbuf->st_ctim = stbuf->st_mtim;
+  stbuf->st_ctim = get_ctime();
   stbuf->st_blksize = Attribute::DEFAULT_BLKSIZE;
   stbuf->st_blocks = stbuf->st_size >> 9;
 }
@@ -309,7 +309,8 @@ bool DirInode::can_be_invalidated() const {
   // earlier than its descendants' forget. Therefore we need to check if
   // inode->children is empty here and if not, we will delete the paren_inode's
   // later recursively.
-  return lookup_cnt == 0 && ref_ctr == 0 && children.empty();
+  return lookup_cnt == 0 && ref_ctr == 0 && children.empty() &&
+         alias_children.empty();
 }
 
 bool DirInode::is_dir_empty(std::string *child_name) const {
@@ -317,19 +318,40 @@ bool DirInode::is_dir_empty(std::string *child_name) const {
   // and then becomes stale, so it may return false for an empty dir,
   // but it will never return true for a non-empty dir.
   Inode *live = children.find_if([](Inode *child) { return !child->is_stale; });
-  if (live == nullptr) return true;
-  if (child_name) child_name->assign(live->name);
-  return false;
+  if (live != nullptr) {
+    if (child_name) child_name->assign(live->name);
+    return false;
+  }
+  for (const auto &kv : alias_children) {
+    if (kv.second && !kv.second->is_stale) {
+      if (child_name) child_name->assign(kv.first);
+      return false;
+    }
+  }
+  return true;
 }
 
 Inode *DirInode::find_child_node(std::string_view name) const {
-  return children.find(name);
+  Inode *c = children.find(name);
+  if (c != nullptr) return c;
+  if (!alias_children.empty()) {
+    auto it = alias_children.find(std::string(name));
+    if (it != alias_children.end()) return it->second;
+  }
+  return nullptr;
 }
 
 // Erase before the child_node->name changes (deleted or renamed), so the index
 // never holds an inode whose name no longer matches its list/bucket position.
 void DirInode::erase_child_node(std::string_view name, const uint64_t nodeid) {
   children.erase(name, nodeid);
+  if (!alias_children.empty()) {
+    auto it = alias_children.find(std::string(name));
+    if (it != alias_children.end() && it->second &&
+        it->second->nodeid == nodeid) {
+      alias_children.erase(it);
+    }
+  }
 }
 
 }  // namespace OssFileSystem

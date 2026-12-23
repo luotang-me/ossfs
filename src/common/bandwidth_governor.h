@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <unordered_map>
 
 namespace OssFileSystem {
 
@@ -39,6 +40,9 @@ class BandwidthGovernor {
     uint64_t bg_bytes = 0;
     uint64_t bg_throttled_ops = 0;
     uint64_t bg_throttled_us = 0;
+    double prefetch_hit_ratio = 0.75;
+    uint64_t prefetch_hits = 0;
+    uint64_t prefetch_misses = 0;
   };
 
   static BandwidthGovernor &global() {
@@ -53,6 +57,126 @@ class BandwidthGovernor {
   }
   uint64_t limit_bps() const {
     return limit_bps_.load(std::memory_order_acquire);
+  }
+
+  // P27 (P1-6): Per-mount bandwidth cap coexisting with process-wide global
+  // limit (`max(mount_delay, global_delay)`).
+  void set_mount_limit_bps(uint64_t mount_id, uint64_t bps) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (bps == 0) {
+      mount_budgets_.erase(mount_id);
+    } else {
+      mount_budgets_[mount_id].limit_bps = bps;
+    }
+  }
+
+  uint64_t mount_limit_bps(uint64_t mount_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = mount_budgets_.find(mount_id);
+    return it == mount_budgets_.end() ? 0 : it->second.limit_bps;
+  }
+
+  // P27 (P1-6): BeginTransfer start-time anchoring prevents fast bursts from
+  // escaping virtual-timeline pacing; supports both mount + global pacing.
+  uint64_t begin_transfer_anchor_us(uint64_t override_now_us = 0) const {
+    return override_now_us > 0 ? override_now_us : now_us();
+  }
+
+  uint64_t throttle_background_for_mount_us(uint64_t mount_id, uint64_t bytes,
+                                            double hit_ratio = 1.0,
+                                            uint64_t anchor_us = 0) {
+    const uint64_t now = anchor_us > 0 ? anchor_us : now_us();
+    uint64_t global_delay =
+        throttle_background_delay_us(bytes, hit_ratio, now);
+    uint64_t mount_delay = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = mount_budgets_.find(mount_id);
+      if (it != mount_budgets_.end() && it->second.limit_bps > 0) {
+        double scale =
+            (hit_ratio < 0.25) ? 0.25 : (hit_ratio < 0.75 ? 0.60 : 1.0);
+        uint64_t eff_bps = std::max<uint64_t>(
+            1, static_cast<uint64_t>(
+                   static_cast<double>(it->second.limit_bps) * scale));
+        uint64_t cost_us = bytes_to_us(bytes, eff_bps);
+        if (it->second.virtual_next_us > now) {
+          mount_delay = it->second.virtual_next_us - now;
+        }
+        it->second.virtual_next_us = std::min<uint64_t>(
+            std::max(now, it->second.virtual_next_us) + cost_us,
+            now + 2000000ULL);
+      }
+    }
+    return std::max(global_delay, mount_delay);
+  }
+
+  uint64_t pace_sequential_fallback_us(uint64_t mount_id, uint64_t bytes,
+                                       uint64_t anchor_us = 0) {
+    return throttle_background_for_mount_us(mount_id, bytes, 1.0, anchor_us);
+  }
+
+  // P27 (P1-6): Adaptive PrefetchConcurrencyLimiter (proportional step-down on
+  // throttling / low hit ratio; 2 consecutive healthy samples to step up).
+  class PrefetchConcurrencyLimiter {
+   public:
+    explicit PrefetchConcurrencyLimiter(uint32_t max_conc = 8,
+                                        uint32_t min_conc = 1)
+        : max_conc_(std::max<uint32_t>(1, max_conc)),
+          min_conc_(std::clamp<uint32_t>(min_conc, 1, max_conc_)),
+          cur_conc_(max_conc_) {}
+
+    uint32_t current() const {
+      return cur_conc_.load(std::memory_order_acquire);
+    }
+
+    uint32_t on_sample(uint64_t delay_us, double hit_ratio) {
+      std::lock_guard<std::mutex> lk(mu_);
+      uint32_t cur = cur_conc_.load(std::memory_order_relaxed);
+      if (delay_us >= 50000ULL || hit_ratio < 0.25) {
+        healthy_streak_ = 0;
+        uint32_t next = std::max(min_conc_, cur > 1 ? cur / 2 : min_conc_);
+        cur_conc_.store(next, std::memory_order_release);
+        return next;
+      }
+      if (delay_us == 0 && hit_ratio >= 0.70) {
+        if (++healthy_streak_ >= 2 && cur < max_conc_) {
+          healthy_streak_ = 0;
+          uint32_t next = std::min(max_conc_, cur + 1);
+          cur_conc_.store(next, std::memory_order_release);
+          return next;
+        }
+      } else {
+        healthy_streak_ = 0;
+      }
+      return cur;
+    }
+
+   private:
+    uint32_t max_conc_;
+    uint32_t min_conc_;
+    std::atomic<uint32_t> cur_conc_;
+    uint32_t healthy_streak_ = 0;
+    std::mutex mu_;
+  };
+
+  // P21 (P1-3): Live EWMA prefetch hit-ratio tracker so background throttling
+  // adapts to real sequential vs random workload usefulness (replaces fixed 0.75).
+  void record_prefetch_outcome(bool hit) {
+    if (hit) {
+      prefetch_hits_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      prefetch_misses_.fetch_add(1, std::memory_order_relaxed);
+    }
+    const uint64_t sample = hit ? 10000ULL : 0ULL;
+    uint64_t cur = ewma_hit_bps_.load(std::memory_order_relaxed);
+    // alpha = 1/16 EWMA in basis points [0..10000].
+    uint64_t next = (cur * 15ULL + sample) / 16ULL;
+    ewma_hit_bps_.store(next, std::memory_order_relaxed);
+  }
+
+  double current_prefetch_hit_ratio() const {
+    return static_cast<double>(ewma_hit_bps_.load(std::memory_order_relaxed)) /
+           10000.0;
   }
 
   // Zero-sleep foreground bandwidth accounting: advances virtual timeline only.
@@ -115,10 +239,14 @@ class BandwidthGovernor {
   void reset() {
     std::lock_guard<std::mutex> lk(mu_);
     virtual_next_us_ = 0;
+    mount_budgets_.clear();
     fg_bytes_.store(0, std::memory_order_relaxed);
     bg_bytes_.store(0, std::memory_order_relaxed);
     bg_throttled_ops_.store(0, std::memory_order_relaxed);
     bg_throttled_us_.store(0, std::memory_order_relaxed);
+    ewma_hit_bps_.store(7500, std::memory_order_relaxed);
+    prefetch_hits_.store(0, std::memory_order_relaxed);
+    prefetch_misses_.store(0, std::memory_order_relaxed);
   }
 
   Stats stats() const {
@@ -128,6 +256,9 @@ class BandwidthGovernor {
     s.bg_bytes = bg_bytes_.load(std::memory_order_relaxed);
     s.bg_throttled_ops = bg_throttled_ops_.load(std::memory_order_relaxed);
     s.bg_throttled_us = bg_throttled_us_.load(std::memory_order_relaxed);
+    s.prefetch_hit_ratio = current_prefetch_hit_ratio();
+    s.prefetch_hits = prefetch_hits_.load(std::memory_order_relaxed);
+    s.prefetch_misses = prefetch_misses_.load(std::memory_order_relaxed);
     return s;
   }
 
@@ -147,13 +278,21 @@ class BandwidthGovernor {
     return std::max<uint64_t>(1, us);
   }
 
+  struct MountBudget {
+    uint64_t limit_bps = 0;
+    uint64_t virtual_next_us = 0;
+  };
   std::atomic<uint64_t> limit_bps_{0};
-  std::mutex mu_;
+  mutable std::mutex mu_;
   uint64_t virtual_next_us_ = 0;
+  std::unordered_map<uint64_t, MountBudget> mount_budgets_;
   std::atomic<uint64_t> fg_bytes_{0};
   std::atomic<uint64_t> bg_bytes_{0};
   std::atomic<uint64_t> bg_throttled_ops_{0};
   std::atomic<uint64_t> bg_throttled_us_{0};
+  std::atomic<uint64_t> ewma_hit_bps_{7500};
+  std::atomic<uint64_t> prefetch_hits_{0};
+  std::atomic<uint64_t> prefetch_misses_{0};
 };
 
 }  // namespace OssFileSystem

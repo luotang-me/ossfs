@@ -442,6 +442,8 @@ int http_status_to_errno(int status) {
       return -EBUSY;
     case 429:
       return -EAGAIN;
+    case 431:
+      return -E2BIG;
     case 507:
       return -ENOSPC;
     default:

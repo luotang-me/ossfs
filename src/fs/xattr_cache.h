@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -57,9 +58,13 @@ class XAttrCache {
     size_t cached_nodes = 0;
   };
 
+  static constexpr size_t kNumShards = 16;
+
   explicit XAttrCache(size_t max_nodes = kDefaultMaxNodes,
                       uint64_t default_ttl_ms = kDefaultTtlMs)
       : max_nodes_(max_nodes > 0 ? max_nodes : kDefaultMaxNodes),
+        max_nodes_per_shard_(std::max<size_t>(
+            1, (max_nodes_ + kNumShards - 1) / kNumShards)),
         default_ttl_ms_(default_ttl_ms) {}
 
   static bool is_system_or_security_xattr(std::string_view name) {
@@ -78,19 +83,20 @@ class XAttrCache {
       return LookupResult::kMiss;
     }
     const uint64_t now = now_ms();
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = index_.find(nodeid);
-    if (it == index_.end()) {
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto it = sh.index.find(nodeid);
+    if (it == sh.index.end()) {
       misses_.fetch_add(1, std::memory_order_relaxed);
       return LookupResult::kMiss;
     }
     NodeEntry &ent = *(it->second);
     if (ent.object_epoch != object_epoch || now > ent.expire_ms) {
-      erase_locked(it);
+      erase_locked(sh, it);
       misses_.fetch_add(1, std::memory_order_relaxed);
       return LookupResult::kMiss;
     }
-    touch_locked(it->second);
+    touch_locked(sh, it->second);
     std::string kstr(key);
     auto vit = ent.values.find(kstr);
     if (vit != ent.values.end()) {
@@ -121,38 +127,44 @@ class XAttrCache {
     return LookupResult::kMiss;
   }
 
-  // P17 (P0-5): Per-node monotonic mutation epoch barrier (odd = mutation in
-  // flight, even = quiescent) so concurrent getxattr/listxattr reads cannot
-  // repopulate stale values or tombstones after a concurrent setxattr/removexattr.
+  // P17 (P0-5) / P23 (P0-12): Per-node monotonic mutation barrier with
+  // explicit `active_writers` refcount so overlapping concurrent mutations
+  // (M1 + M2) can NEVER reopen caching prematurely when M1 completes before M2.
+  static constexpr uint64_t kMutatingEpochSentinel = UINT64_MAX;
+
   uint64_t begin_mutation(uint64_t nodeid) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = index_.find(nodeid);
-    if (it != index_.end()) {
-      erase_locked(it);
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto it = sh.index.find(nodeid);
+    if (it != sh.index.end()) {
+      erase_locked(sh, it);
       invalidations_.fetch_add(1, std::memory_order_relaxed);
     }
-    uint64_t &ep = mutation_epochs_[nodeid];
-    if ((ep & 1ULL) == 0) {
-      ep += 1;  // Enter odd (mutating) epoch.
-    } else {
-      ep += 2;  // Keep odd for nested/overlapping mutation.
-    }
-    return ep;
+    auto &mb = sh.mutation_barriers[nodeid];
+    mb.active_writers++;
+    mb.barrier_seq++;
+    if (mb.barrier_seq == kMutatingEpochSentinel) mb.barrier_seq = 1;
+    return mb.barrier_seq;
   }
 
   void end_mutation(uint64_t nodeid) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = mutation_epochs_.find(nodeid);
-    if (it == mutation_epochs_.end()) return;
-    if ((it->second & 1ULL) != 0) {
-      it->second += 1;  // Return to even (quiescent) epoch.
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto it = sh.mutation_barriers.find(nodeid);
+    if (it == sh.mutation_barriers.end()) return;
+    if (it->second.active_writers > 0) {
+      it->second.active_writers--;
     }
-    if (mutation_epochs_.size() > max_nodes_ * 2) {
-      // Bound epoch table size without dropping active odd entries.
-      for (auto mit = mutation_epochs_.begin();
-           mit != mutation_epochs_.end() && mutation_epochs_.size() > max_nodes_;) {
-        if ((mit->second & 1ULL) == 0 && index_.count(mit->first) == 0) {
-          mit = mutation_epochs_.erase(mit);
+    it->second.barrier_seq++;
+    if (it->second.barrier_seq == kMutatingEpochSentinel) {
+      it->second.barrier_seq = 1;
+    }
+    if (sh.mutation_barriers.size() > max_nodes_per_shard_ * 2) {
+      for (auto mit = sh.mutation_barriers.begin();
+           mit != sh.mutation_barriers.end() &&
+           sh.mutation_barriers.size() > max_nodes_per_shard_;) {
+        if (mit->second.active_writers == 0 && sh.index.count(mit->first) == 0) {
+          mit = sh.mutation_barriers.erase(mit);
         } else {
           ++mit;
         }
@@ -160,25 +172,48 @@ class XAttrCache {
     }
   }
 
+  // P26 (P0-15): Advance per-node refill epoch on ERANGE / listxattr refresh /
+  // conflict invalidation so racing in-flight getxattr calls cannot backfill
+  // stale values even when no local setxattr/removexattr writer was active.
+  void bump_refill_epoch(uint64_t nodeid) {
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto &mb = sh.mutation_barriers[nodeid];
+    mb.barrier_seq++;
+    if (mb.barrier_seq == kMutatingEpochSentinel) mb.barrier_seq = 1;
+  }
+
   uint64_t read_mutation_epoch(uint64_t nodeid) const {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = mutation_epochs_.find(nodeid);
-    return (it == mutation_epochs_.end()) ? 0ULL : it->second;
+    const auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto it = sh.mutation_barriers.find(nodeid);
+    if (it == sh.mutation_barriers.end()) return 0ULL;
+    if (it->second.active_writers > 0) return kMutatingEpochSentinel;
+    return it->second.barrier_seq;
   }
 
   bool put_value_if_epoch(uint64_t nodeid, uint64_t object_epoch,
                           uint64_t expected_mut_epoch, std::string_view key,
                           std::string_view val, uint64_t ttl_ms = 0) {
-    if ((expected_mut_epoch & 1ULL) != 0 || key.empty() ||
+    if (expected_mut_epoch == kMutatingEpochSentinel || key.empty() ||
         is_dynamic_uncacheable_xattr(key) || val.size() > kMaxValueBytes) {
       return false;
     }
-    const uint64_t exp = now_ms() + (ttl_ms > 0 ? ttl_ms : default_ttl_ms_);
-    std::lock_guard<std::mutex> lk(mu_);
-    auto mit = mutation_epochs_.find(nodeid);
-    uint64_t cur_ep = (mit == mutation_epochs_.end()) ? 0ULL : mit->second;
-    if (cur_ep != expected_mut_epoch) return false;
-    NodeEntry &ent = get_or_reset_locked(nodeid, object_epoch, exp);
+    const uint64_t eff_ttl = ttl_ms > 0 ? ttl_ms : default_ttl_ms_;
+    if (eff_ttl == 0) return false;
+    const uint64_t exp = now_ms() + eff_ttl;
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto mit = sh.mutation_barriers.find(nodeid);
+    if (mit != sh.mutation_barriers.end()) {
+      if (mit->second.active_writers > 0 ||
+          mit->second.barrier_seq != expected_mut_epoch) {
+        return false;
+      }
+    } else if (expected_mut_epoch != 0ULL) {
+      return false;
+    }
+    NodeEntry &ent = get_or_reset_locked(sh, nodeid, object_epoch, exp);
     if (ent.values.size() >= kMaxKeysPerNode) return false;
     std::string kstr(key);
     ent.missing_keys.erase(kstr);
@@ -189,16 +224,25 @@ class XAttrCache {
   bool put_negative_if_epoch(uint64_t nodeid, uint64_t object_epoch,
                              uint64_t expected_mut_epoch, std::string_view key,
                              uint64_t ttl_ms = 0) {
-    if ((expected_mut_epoch & 1ULL) != 0 || key.empty() ||
+    if (expected_mut_epoch == kMutatingEpochSentinel || key.empty() ||
         is_dynamic_uncacheable_xattr(key)) {
       return false;
     }
-    const uint64_t exp = now_ms() + (ttl_ms > 0 ? ttl_ms : default_ttl_ms_);
-    std::lock_guard<std::mutex> lk(mu_);
-    auto mit = mutation_epochs_.find(nodeid);
-    uint64_t cur_ep = (mit == mutation_epochs_.end()) ? 0ULL : mit->second;
-    if (cur_ep != expected_mut_epoch) return false;
-    NodeEntry &ent = get_or_reset_locked(nodeid, object_epoch, exp);
+    const uint64_t eff_ttl = ttl_ms > 0 ? ttl_ms : default_ttl_ms_;
+    if (eff_ttl == 0) return false;
+    const uint64_t exp = now_ms() + eff_ttl;
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto mit = sh.mutation_barriers.find(nodeid);
+    if (mit != sh.mutation_barriers.end()) {
+      if (mit->second.active_writers > 0 ||
+          mit->second.barrier_seq != expected_mut_epoch) {
+        return false;
+      }
+    } else if (expected_mut_epoch != 0ULL) {
+      return false;
+    }
+    NodeEntry &ent = get_or_reset_locked(sh, nodeid, object_epoch, exp);
     if (ent.missing_keys.size() >= kMaxKeysPerNode) return false;
     std::string kstr(key);
     ent.values.erase(kstr);
@@ -210,17 +254,105 @@ class XAttrCache {
                          uint64_t expected_mut_epoch,
                          const std::vector<std::string> &names,
                          uint64_t ttl_ms = 0) {
-    if ((expected_mut_epoch & 1ULL) != 0 || names.size() > kMaxKeysPerNode) {
+    if (expected_mut_epoch == kMutatingEpochSentinel ||
+        names.size() > kMaxKeysPerNode) {
       return false;
     }
-    const uint64_t exp = now_ms() + (ttl_ms > 0 ? ttl_ms : default_ttl_ms_);
-    std::lock_guard<std::mutex> lk(mu_);
-    auto mit = mutation_epochs_.find(nodeid);
-    uint64_t cur_ep = (mit == mutation_epochs_.end()) ? 0ULL : mit->second;
-    if (cur_ep != expected_mut_epoch) return false;
-    NodeEntry &ent = get_or_reset_locked(nodeid, object_epoch, exp);
+    const uint64_t eff_ttl = ttl_ms > 0 ? ttl_ms : default_ttl_ms_;
+    if (eff_ttl == 0) return false;
+    const uint64_t exp = now_ms() + eff_ttl;
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto mit = sh.mutation_barriers.find(nodeid);
+    if (mit != sh.mutation_barriers.end()) {
+      if (mit->second.active_writers > 0 ||
+          mit->second.barrier_seq != expected_mut_epoch) {
+        return false;
+      }
+    } else if (expected_mut_epoch != 0ULL) {
+      return false;
+    }
+    NodeEntry &ent = get_or_reset_locked(sh, nodeid, object_epoch, exp);
     apply_list_reconcile_locked(ent, names);
     return true;
+  }
+
+  // P24 (P1-12) + P27 (P1-4): Sharded reconciliation against observed remote
+  // xattr key lists.
+  size_t invalidate_list_conflicts(uint64_t nodeid, uint64_t object_epoch,
+                                   const std::vector<std::string> &listed) {
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto mit = sh.mutation_barriers.find(nodeid);
+    if (mit != sh.mutation_barriers.end() && mit->second.active_writers > 0) {
+      return 0;
+    }
+    auto it = sh.index.find(nodeid);
+    if (it == sh.index.end()) return 0;
+    NodeEntry &ent = *(it->second);
+    if (ent.object_epoch != object_epoch) return 0;
+    size_t conflicts = 0;
+    auto contains = [&](const std::string &k) {
+      for (const auto &n : listed) {
+        if (n == k) return true;
+      }
+      return false;
+    };
+    for (auto vit = ent.values.begin(); vit != ent.values.end();) {
+      if (!contains(vit->first)) {
+        vit = ent.values.erase(vit);
+        ++conflicts;
+      } else {
+        ++vit;
+      }
+    }
+    for (auto nit = ent.missing_keys.begin(); nit != ent.missing_keys.end();) {
+      if (contains(*nit)) {
+        nit = ent.missing_keys.erase(nit);
+        ++conflicts;
+      } else {
+        ++nit;
+      }
+    }
+    if (conflicts > 0) {
+      ent.list_complete = false;
+      invalidations_.fetch_add(conflicts, std::memory_order_relaxed);
+    }
+    return conflicts;
+  }
+
+  // P27 (P1-4, ByteFuse InvalidateObservedValueConflicts): Reconcile cached
+  // values AND negative tombstones against authoritative observed `(key, val)`
+  // pairs (evicting entries whose remote values changed!).
+  size_t invalidate_observed_value_conflicts(
+      uint64_t nodeid, uint64_t object_epoch,
+      const std::vector<std::pair<std::string, std::string>> &observed_kvs) {
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto mit = sh.mutation_barriers.find(nodeid);
+    if (mit != sh.mutation_barriers.end() && mit->second.active_writers > 0) {
+      return 0;
+    }
+    auto it = sh.index.find(nodeid);
+    if (it == sh.index.end()) return 0;
+    NodeEntry &ent = *(it->second);
+    if (ent.object_epoch != object_epoch) return 0;
+    size_t conflicts = 0;
+    for (const auto &kv : observed_kvs) {
+      auto vit = ent.values.find(kv.first);
+      if (vit != ent.values.end() && vit->second != kv.second) {
+        ent.values.erase(vit);
+        ++conflicts;
+      }
+      if (ent.missing_keys.erase(kv.first) > 0) {
+        ++conflicts;
+      }
+    }
+    if (conflicts > 0) {
+      ent.list_complete = false;
+      invalidations_.fetch_add(conflicts, std::memory_order_relaxed);
+    }
+    return conflicts;
   }
 
   void put_value(uint64_t nodeid, uint64_t object_epoch, std::string_view key,
@@ -229,9 +361,12 @@ class XAttrCache {
         val.size() > kMaxValueBytes) {
       return;
     }
-    const uint64_t exp = now_ms() + (ttl_ms > 0 ? ttl_ms : default_ttl_ms_);
-    std::lock_guard<std::mutex> lk(mu_);
-    NodeEntry &ent = get_or_reset_locked(nodeid, object_epoch, exp);
+    const uint64_t eff_ttl = ttl_ms > 0 ? ttl_ms : default_ttl_ms_;
+    if (eff_ttl == 0) return;
+    const uint64_t exp = now_ms() + eff_ttl;
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    NodeEntry &ent = get_or_reset_locked(sh, nodeid, object_epoch, exp);
     if (ent.values.size() >= kMaxKeysPerNode) return;
     std::string kstr(key);
     ent.missing_keys.erase(kstr);
@@ -241,9 +376,12 @@ class XAttrCache {
   void put_negative(uint64_t nodeid, uint64_t object_epoch,
                     std::string_view key, uint64_t ttl_ms = 0) {
     if (key.empty() || is_dynamic_uncacheable_xattr(key)) return;
-    const uint64_t exp = now_ms() + (ttl_ms > 0 ? ttl_ms : default_ttl_ms_);
-    std::lock_guard<std::mutex> lk(mu_);
-    NodeEntry &ent = get_or_reset_locked(nodeid, object_epoch, exp);
+    const uint64_t eff_ttl = ttl_ms > 0 ? ttl_ms : default_ttl_ms_;
+    if (eff_ttl == 0) return;
+    const uint64_t exp = now_ms() + eff_ttl;
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    NodeEntry &ent = get_or_reset_locked(sh, nodeid, object_epoch, exp);
     if (ent.missing_keys.size() >= kMaxKeysPerNode) return;
     std::string kstr(key);
     ent.values.erase(kstr);
@@ -253,15 +391,16 @@ class XAttrCache {
   bool get_list(uint64_t nodeid, uint64_t object_epoch,
                 std::vector<std::string> *names_out) {
     const uint64_t now = now_ms();
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = index_.find(nodeid);
-    if (it == index_.end()) {
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto it = sh.index.find(nodeid);
+    if (it == sh.index.end()) {
       misses_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
     NodeEntry &ent = *(it->second);
     if (ent.object_epoch != object_epoch || now > ent.expire_ms) {
-      erase_locked(it);
+      erase_locked(sh, it);
       misses_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
@@ -269,7 +408,7 @@ class XAttrCache {
       misses_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-    touch_locked(it->second);
+    touch_locked(sh, it->second);
     if (names_out) *names_out = ent.listed_names;
     list_hits_.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -278,25 +417,30 @@ class XAttrCache {
   void put_list(uint64_t nodeid, uint64_t object_epoch,
                 const std::vector<std::string> &names, uint64_t ttl_ms = 0) {
     if (names.size() > kMaxKeysPerNode) return;
-    const uint64_t exp = now_ms() + (ttl_ms > 0 ? ttl_ms : default_ttl_ms_);
-    std::lock_guard<std::mutex> lk(mu_);
-    NodeEntry &ent = get_or_reset_locked(nodeid, object_epoch, exp);
+    const uint64_t eff_ttl = ttl_ms > 0 ? ttl_ms : default_ttl_ms_;
+    if (eff_ttl == 0) return;
+    const uint64_t exp = now_ms() + eff_ttl;
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    NodeEntry &ent = get_or_reset_locked(sh, nodeid, object_epoch, exp);
     apply_list_reconcile_locked(ent, names);
   }
 
   void invalidate_node(uint64_t nodeid) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = index_.find(nodeid);
-    if (it != index_.end()) {
-      erase_locked(it);
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto it = sh.index.find(nodeid);
+    if (it != sh.index.end()) {
+      erase_locked(sh, it);
       invalidations_.fetch_add(1, std::memory_order_relaxed);
     }
   }
 
   void invalidate_key(uint64_t nodeid, std::string_view key) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = index_.find(nodeid);
-    if (it == index_.end()) return;
+    auto &sh = shard_for(nodeid);
+    std::lock_guard<std::mutex> lk(sh.mu);
+    auto it = sh.index.find(nodeid);
+    if (it == sh.index.end()) return;
     NodeEntry &ent = *(it->second);
     std::string kstr(key);
     ent.values.erase(kstr);
@@ -307,9 +451,11 @@ class XAttrCache {
   }
 
   void clear() {
-    std::lock_guard<std::mutex> lk(mu_);
-    lru_.clear();
-    index_.clear();
+    for (auto &sh : shards_) {
+      std::lock_guard<std::mutex> lk(sh.mu);
+      sh.lru.clear();
+      sh.index.clear();
+    }
   }
 
   Stats stats() const {
@@ -319,8 +465,10 @@ class XAttrCache {
     s.list_hits = list_hits_.load(std::memory_order_relaxed);
     s.misses = misses_.load(std::memory_order_relaxed);
     s.invalidations = invalidations_.load(std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lk(mu_);
-    s.cached_nodes = index_.size();
+    for (const auto &sh : shards_) {
+      std::lock_guard<std::mutex> lk(sh.mu);
+      s.cached_nodes += sh.index.size();
+    }
     return s;
   }
 
@@ -363,24 +511,43 @@ class XAttrCache {
     ent.list_complete = true;
   }
 
-  void touch_locked(LruList::iterator lit) {
-    if (lit != lru_.begin()) {
-      lru_.splice(lru_.begin(), lru_, lit);
+  struct MutationBarrier {
+    uint32_t active_writers = 0;
+    uint64_t barrier_seq = 0;
+  };
+
+  struct Shard {
+    mutable std::mutex mu;
+    LruList lru;
+    std::unordered_map<uint64_t, LruList::iterator> index;
+    std::unordered_map<uint64_t, MutationBarrier> mutation_barriers;
+  };
+
+  Shard &shard_for(uint64_t nodeid) {
+    return shards_[nodeid & (kNumShards - 1)];
+  }
+  const Shard &shard_for(uint64_t nodeid) const {
+    return shards_[nodeid & (kNumShards - 1)];
+  }
+
+  static void touch_locked(Shard &sh, LruList::iterator lit) {
+    if (lit != sh.lru.begin()) {
+      sh.lru.splice(sh.lru.begin(), sh.lru, lit);
     }
   }
 
-  void erase_locked(
-      std::unordered_map<uint64_t, LruList::iterator>::iterator it) {
-    lru_.erase(it->second);
-    index_.erase(it);
+  static void erase_locked(
+      Shard &sh, std::unordered_map<uint64_t, LruList::iterator>::iterator it) {
+    sh.lru.erase(it->second);
+    sh.index.erase(it);
   }
 
-  NodeEntry &get_or_reset_locked(uint64_t nodeid, uint64_t object_epoch,
-                                 uint64_t expire_ms) {
-    auto it = index_.find(nodeid);
-    if (it != index_.end()) {
+  NodeEntry &get_or_reset_locked(Shard &sh, uint64_t nodeid,
+                                 uint64_t object_epoch, uint64_t expire_ms) {
+    auto it = sh.index.find(nodeid);
+    if (it != sh.index.end()) {
       NodeEntry &ent = *(it->second);
-      touch_locked(it->second);
+      touch_locked(sh, it->second);
       if (ent.object_epoch != object_epoch || now_ms() > ent.expire_ms) {
         ent.object_epoch = object_epoch;
         ent.values.clear();
@@ -391,26 +558,24 @@ class XAttrCache {
       ent.expire_ms = expire_ms;
       return ent;
     }
-    while (lru_.size() >= max_nodes_) {
-      auto &back = lru_.back();
-      index_.erase(back.nodeid);
-      lru_.pop_back();
+    while (sh.lru.size() >= max_nodes_per_shard_) {
+      auto &back = sh.lru.back();
+      sh.index.erase(back.nodeid);
+      sh.lru.pop_back();
     }
     NodeEntry fresh;
     fresh.nodeid = nodeid;
     fresh.object_epoch = object_epoch;
     fresh.expire_ms = expire_ms;
-    lru_.push_front(std::move(fresh));
-    index_[nodeid] = lru_.begin();
-    return lru_.front();
+    sh.lru.push_front(std::move(fresh));
+    sh.index[nodeid] = sh.lru.begin();
+    return sh.lru.front();
   }
 
   size_t max_nodes_;
+  size_t max_nodes_per_shard_;
   uint64_t default_ttl_ms_;
-  mutable std::mutex mu_;
-  LruList lru_;
-  std::unordered_map<uint64_t, LruList::iterator> index_;
-  std::unordered_map<uint64_t, uint64_t> mutation_epochs_;
+  std::array<Shard, kNumShards> shards_;
 
   std::atomic<uint64_t> positive_hits_{0};
   std::atomic<uint64_t> negative_hits_{0};

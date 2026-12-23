@@ -578,6 +578,19 @@ class HardlinkRegistry {
     peer_syncs_.fetch_add(1, std::memory_order_relaxed);
   }
 
+  // P23 (P0-9, TosFuse NoteRelationConflict): Latches sticky remote validation
+  // whenever cross-mount hardlink metadata disagrees with cached group state.
+  void note_relation_conflict() {
+    remote_validation_required_.store(true, std::memory_order_release);
+    relation_conflicts_.fetch_add(1, std::memory_order_relaxed);
+  }
+  bool remote_validation_required() const {
+    return remote_validation_required_.load(std::memory_order_acquire);
+  }
+  uint64_t relation_conflicts() const {
+    return relation_conflicts_.load(std::memory_order_relaxed);
+  }
+
   GroupLockManager &group_locks() { return group_locks_; }
   UploadMetadataMutex &upload_meta_mutex() { return upload_meta_mu_; }
   SymlinkSplitEpochFence &symlink_split_epochs() { return symlink_epochs_; }
@@ -596,6 +609,8 @@ class HardlinkRegistry {
   std::atomic<uint64_t> restored_groups_{0};
   std::atomic<uint64_t> peer_syncs_{0};
   std::atomic<uint64_t> anchor_promotions_{0};
+  std::atomic<bool> remote_validation_required_{false};
+  std::atomic<uint64_t> relation_conflicts_{0};
 
   GroupLockManager group_locks_;
   UploadMetadataMutex upload_meta_mu_;

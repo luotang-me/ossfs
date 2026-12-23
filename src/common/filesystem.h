@@ -349,6 +349,14 @@ class IFileSystemFuseLL {
     return -ENOSYS;
   }
 
+  // P21 (P1-7): Mode-aware fallocate supporting FALLOC_FL_KEEP_SIZE,
+  // FALLOC_FL_PUNCH_HOLE, and FALLOC_FL_ZERO_RANGE in random-write mode.
+  virtual int fallocate_mode(uint64_t nodeid, int mode, off_t offset,
+                             off_t length, void *fh) {
+    if (mode != 0) return -EOPNOTSUPP;
+    return fallocate(nodeid, offset, length, fh);
+  }
+
   virtual int flock(uint64_t nodeid, void *fh, int op, uint64_t lock_owner) {
     return -ENOSYS;
   }

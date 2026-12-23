@@ -62,10 +62,41 @@ template <typename Derived>
 void EnableFilePrefetching<Derived>::do_prefetch(size_t remote_size,
                                                  off_t offset, size_t count) {
   bool locked = true;
+  // P27 (P1-3): Fast-path skip prefetch_mutex_ on interior hits inside an
+  // already-notified refill block when prefetch is already active.
+  const size_t fast_unit =
+      std::max<size_t>(1, fs_->options_.cache_refill_unit);
+  const int64_t start_blk = static_cast<int64_t>(offset / fast_unit);
+  const int64_t end_blk =
+      count > 0 ? static_cast<int64_t>((offset + count - 1) / fast_unit)
+                : start_blk;
+  if (offset > 0 && start_blk == end_blk &&
+      fast_skip_scheduled_.load(std::memory_order_acquire) &&
+      last_prefetch_blk_idx_.load(std::memory_order_relaxed) == start_blk) {
+    const off_t end_off = offset + static_cast<off_t>(count);
+    off_t cur = fast_next_read_off_.load(std::memory_order_relaxed);
+    while (end_off > cur &&
+           !fast_next_read_off_.compare_exchange_weak(
+               cur, end_off, std::memory_order_release,
+               std::memory_order_relaxed)) {
+    }
+    return;
+  }
+
   prefetch_mutex_.lock();
   DEFER({
     if (locked) prefetch_mutex_.unlock();
   });
+
+  // Fold any lock-free fast-skip progress into next_read_off_ before checking
+  // sequential deviation so sequential sub-block reads never trigger false seeks.
+  {
+    const off_t fast_off = fast_next_read_off_.load(std::memory_order_acquire);
+    if (fast_off > next_read_off_ &&
+        fast_off <= offset + static_cast<off_t>(kOffsetDeviation)) {
+      next_read_off_ = fast_off;
+    }
+  }
 
   // Avoid prefetching when reading data in the same range.
   if (static_cast<size_t>(next_read_off_) == offset + count) {
@@ -133,16 +164,32 @@ void EnableFilePrefetching<Derived>::do_prefetch(size_t remote_size,
   if (unlikely(next_read_off_ + kOffsetDeviation < offset ||
                offset + kOffsetDeviation < next_read_off_)) {
     seq_read_cnt_ = 0;
+    fast_skip_scheduled_.store(false, std::memory_order_release);
     reset_prefetch(remote_size, offset);
   } else {
     seq_read_cnt_++;
   }
 
   next_read_off_ = offset + count;
+  fast_next_read_off_.store(next_read_off_, std::memory_order_release);
+  last_prefetch_blk_idx_.store(end_blk, std::memory_order_relaxed);
 
-  if (seq_read_cnt_ >= fs_->options_.seq_read_detect_count) {
+  // P27 (P1-3, TosFuse 73ea1ad35): Cold offset-0 overlap on large non-adaptive
+  // files when executing on a Photon vCPU — kick off immediate lookahead
+  // without waiting 3 full RTTs (adaptive CloudDrive preview reads remain gated
+  // by seq_read_detect_count to preserve low random-preview read amplification).
+  const bool cold_zero_overlap =
+      (!adaptive_enabled_ && photon::CURRENT != nullptr && offset == 0 &&
+       !is_prefetching_scheduled_ &&
+       static_cast<size_t>(remote_size) > prefetch_chunk_size_);
+  if (cold_zero_overlap ||
+      seq_read_cnt_ >= fs_->options_.seq_read_detect_count) {
     adjust_next_prefetch_off(remote_size, offset);
     schedule_prefetch(remote_size);
+    fast_skip_scheduled_.store(
+        is_prefetching_scheduled_ &&
+            seq_read_cnt_ >= fs_->options_.seq_read_detect_count,
+        std::memory_order_release);
   }
 }
 
@@ -166,6 +213,8 @@ template <typename Derived>
 void EnableFilePrefetching<Derived>::reset_prefetch(off_t remote_size,
                                                     off_t offset) {
   is_prefetching_scheduled_ = false;
+  fast_skip_scheduled_.store(false, std::memory_order_release);
+  fast_next_read_off_.store(0, std::memory_order_release);
   prefetch_gen_.fetch_add(1, std::memory_order_acq_rel);
   cancel_in_flight_prefetch(/*create_fresh=*/true);
   last_reset_prefetch_chunk_idx_ = offset / prefetch_chunk_size_;
@@ -182,7 +231,8 @@ void EnableFilePrefetching<Derived>::reset_prefetch(off_t remote_size,
   const uint64_t keep_end =
       keep_start + std::max<size_t>(prefetch_window_size_, prefetch_chunk_size_);
   SharedPrefetchPool::global().demote_to_revisit_on_seek(
-      0, std::string(static_cast<Derived *>(this)->get_path()), keep_start,
+      SharedPrefetchPool::mount_id_for_ptr(fs_),
+      std::string(static_cast<Derived *>(this)->get_path()), keep_start,
       keep_end);
   if (adaptive_enabled_) {
     adaptive_cur_chunk_size_ = adaptive_initial_chunk_size_;
@@ -229,6 +279,7 @@ bool EnableFilePrefetching<Derived>::is_prefetch_too_far_ahead() const {
 
 template <typename Derived>
 void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
+  if (photon::CURRENT == nullptr) return;
   if (adaptive_enabled_) {
     const size_t unit = std::max<size_t>(1, fs_->options_.cache_refill_unit);
     if (!is_prefetching_scheduled_ && next_prefetch_off_ < next_read_off_) {

@@ -79,14 +79,52 @@ class OssFsVirtioBridge {
                                size_t *tombstoned_out = nullptr,
                                bool enable_strict_guard = true);
 
-  // P17 (P0-6): Full-state binary/text archive for vhost-user OFDS v2 live
-  // migration SAVE/LOAD (open file & dir handles + exported inode metadata +
-  // uncommitted unlink intents).
-  std::string serialize_full_state_archive() const;
+  // P17 (P0-6) / P20 (P0-12): Verified BFSNAP01 snapshot archive for
+  // vhost-user live migration SAVE/LOAD (pre-save dirty flush + bucket/prefix/
+  // arch manifest + CRC32 integrity + staging atomic swap/rollback; also
+  // backward-compatible with legacy OFDS_BRIDGE_V1 archives).
+  static constexpr size_t kMaxSnapshotArchiveBytes = 64ULL * 1024 * 1024;
+  void set_snapshot_identity(std::string bucket, std::string prefix = {}) {
+    snapshot_bucket_ = std::move(bucket);
+    snapshot_prefix_ = std::move(prefix);
+  }
+  // P21 (P1-7): Configure entry/attr/negative FUSE cache timeouts (seconds)
+  // instead of hardcoding 1s in virtio-fs replies.
+  void set_cache_timeouts(uint64_t entry_sec, uint64_t attr_sec,
+                          uint64_t negative_sec = 0) {
+    entry_timeout_sec_.store(entry_sec, std::memory_order_release);
+    attr_timeout_sec_.store(attr_sec, std::memory_order_release);
+    negative_timeout_sec_.store(negative_sec, std::memory_order_release);
+  }
+  uint64_t entry_timeout_sec() const {
+    return entry_timeout_sec_.load(std::memory_order_acquire);
+  }
+  uint64_t attr_timeout_sec() const {
+    return attr_timeout_sec_.load(std::memory_order_acquire);
+  }
+  uint64_t negative_timeout_sec() const {
+    return negative_timeout_sec_.load(std::memory_order_acquire);
+  }
+  std::string serialize_full_state_archive(bool force_compress = false) const;
   bool restore_full_state_archive(std::string_view archive,
                                   size_t *restored_handles_out = nullptr,
                                   size_t *tombstoned_out = nullptr,
                                   size_t *restored_inodes_out = nullptr);
+  // P27 (P1-9, ByteFuse snapshot_archive.cc): Streaming gzip-to-file with
+  // statvfs free-space pre-check, O_NOFOLLOW, and atomic staged swap.
+  bool serialize_full_state_to_gz_file(const std::string &path) const;
+  bool restore_full_state_from_gz_file(const std::string &path,
+                                       size_t *restored_handles_out = nullptr,
+                                       size_t *tombstoned_out = nullptr,
+                                       size_t *restored_inodes_out = nullptr);
+  void set_negotiated_init_flags(uint32_t flags, uint32_t flags2) {
+    init_flags_.store(flags, std::memory_order_release);
+    init_flags2_.store(flags2, std::memory_order_release);
+  }
+  std::pair<uint32_t, uint32_t> negotiated_init_flags() const {
+    return {init_flags_.load(std::memory_order_acquire),
+            init_flags2_.load(std::memory_order_acquire)};
+  }
 
   size_t tracked_file_handle_count() const;
   size_t tracked_dir_handle_count() const;
@@ -147,6 +185,13 @@ class OssFsVirtioBridge {
   std::unordered_map<uint64_t, TrackedDirHandle> live_dirs_;
   std::atomic<bool> remapping_active_{false};
   std::atomic<uint64_t> next_synth_fh_{(1ULL << 62) | 1ULL};
+  std::string snapshot_bucket_;
+  std::string snapshot_prefix_;
+  std::atomic<uint64_t> entry_timeout_sec_{1};
+  std::atomic<uint64_t> attr_timeout_sec_{1};
+  std::atomic<uint64_t> negative_timeout_sec_{0};
+  std::atomic<uint32_t> init_flags_{0};
+  std::atomic<uint32_t> init_flags2_{0};
 };
 
 }  // namespace OssFileSystem

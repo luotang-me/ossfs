@@ -372,7 +372,7 @@ size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userp) {
     }
     ssize_t w = job->req->sink->write(ptr, total);
     if (w != static_cast<ssize_t>(total)) {
-      job->body_err = (w < 0) ? static_cast<int>(w) : -EIO;
+      job->body_err = (w < 0) ? static_cast<int>(w) : -EMSGSIZE;
       return 0;
     }
     job->resp->sink_bytes += total;
@@ -1317,8 +1317,12 @@ class CurlHttpTransport final : public IHttpTransport {
       curl_easy_setopt(easy, CURLOPT_MAX_RECV_SPEED_LARGE,
                        static_cast<curl_off_t>(opts_.max_recv_speed));
     }
-    curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS,
-                     std::min<long>(timeout_ms, 30000L));
+    long connect_timeout_ms =
+        (req.connect_timeout_us > 0)
+            ? std::max<long>(
+                  1L, static_cast<long>(req.connect_timeout_us / 1000ULL))
+            : std::min<long>(timeout_ms, 30000L);
+    curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, connect_timeout_ms);
     if (opts_.read_stall_timeout_sec > 0 && req.sink != nullptr &&
         req.method == HttpMethod::kGet) {
       job->read_stall_timeout_us = opts_.read_stall_timeout_sec * 1000000ULL;
@@ -1843,6 +1847,16 @@ bool curl_async_dns_supported(std::string *ares_version_out) {
   return (vi->features & CURL_VERSION_ASYNCHDNS) != 0;
 }
 
+bool curl_cares_dns_supported(std::string *ares_version_out) {
+  const curl_version_info_data *vi = curl_version_info(CURLVERSION_NOW);
+  if (!vi || !vi->ares || vi->ares[0] == '\0') {
+    if (ares_version_out) ares_version_out->clear();
+    return false;
+  }
+  if (ares_version_out) *ares_version_out = vi->ares;
+  return true;
+}
+
 std::unique_ptr<IHttpTransport> new_curl_http_transport(
     const PhotonTransportOptions &opts, bool enable_http2) {
   return std::make_unique<CurlHttpTransport>(opts, enable_http2);
@@ -1861,6 +1875,11 @@ bool curl_http_transport_supported() {
 }
 
 bool curl_async_dns_supported(std::string *ares_version_out) {
+  if (ares_version_out) ares_version_out->clear();
+  return false;
+}
+
+bool curl_cares_dns_supported(std::string *ares_version_out) {
   if (ares_version_out) ares_version_out->clear();
   return false;
 }

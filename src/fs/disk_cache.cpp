@@ -106,9 +106,10 @@ class DiskCacheStore : public ICacheStore {
 
   photon::mutex write_mutex_;
   bool serialize_writes_ = false;
-  // P19 (P2-1): Per-4KiB-page dual-CRC32C verification map (header + data).
-  mutable std::mutex crc_mu_;
-  std::unordered_map<uint32_t, DiskCachePageHeader> page_crcs_;
+  // P19 (P2-1) / P20 (P0-6): Bounded-LRU per-4KiB-page dual-CRC32C index with
+  // durable `.odcp_crc` sidecar persistence across daemon restarts.
+  DiskCacheCrcIndex page_crcs_;
+  uint64_t actual_size_ = 0;
 };
 
 int DiskCacheStore::init(const CacheKey &key) {
@@ -142,7 +143,15 @@ int DiskCacheStore::init(const CacheKey &key) {
     LOG_ERROR("Failed to init disk cache for `, key: `, ret: `", key.object_key,
               cache_key, ret);
   } else {
+    actual_size_ = key.size;
     local_store_->set_actual_size(key.size);
+    if (get_env() && get_env()->disk_cache_env) {
+      std::string spath = DiskCachePageCrcVerifier::crc_sidecar_path(
+          get_env()->disk_cache_env->options.cache_dir,
+          local_store_->get_store_key());
+      page_crcs_.set_sidecar_path(std::move(spath));
+      (void)page_crcs_.load_from_sidecar();
+    }
     LOG_DEBUG("Init disk cache for `, key: `", key.object_key, cache_key);
   }
   return ret;
@@ -212,40 +221,67 @@ void DiskCacheStore::release_store() {
 }
 
 ssize_t DiskCacheStore::pread(char *buf, off_t offset, size_t count) {
-  photon::scoped_rwlock l(store_lock_, photon::RLOCK);
-  if (unlikely(local_store_ == nullptr)) return -ENOENT;
+  bool corrupt_detected = false;
+  std::string corrupt_store_key;
+  ssize_t result_size = 0;
+  {
+    photon::scoped_rwlock l(store_lock_, photon::RLOCK);
+    if (unlikely(local_store_ == nullptr)) return -ENOENT;
 
-  iovec iov{buf, count};
-  auto ret = DO_DISKCACHE_REQUEST(this, local_store_->try_preadv2, &iov, 1,
-                                  offset, RW_V2_CACHE_ONLY);
-  if (ret.refill_size != 0) return -ENOENT;
-  if (ret.size > 0 && count > 0) {
-    constexpr size_t kPg = DiskCachePageCrcVerifier::kDefaultPageSize;
-    const uint64_t start = static_cast<uint64_t>(offset);
-    const uint64_t end = start + static_cast<uint64_t>(ret.size);
-    const uint64_t first_aligned = ((start + kPg - 1) / kPg) * kPg;
-    std::lock_guard<std::mutex> clk(crc_mu_);
-    for (uint64_t pos = first_aligned; pos + kPg <= end; pos += kPg) {
-      uint32_t pidx = static_cast<uint32_t>(pos / kPg);
-      auto it = page_crcs_.find(pidx);
-      if (it == page_crcs_.end()) continue;
-      auto vr = DiskCachePageCrcVerifier::verify_page(
-          it->second, pidx, buf + (pos - start), static_cast<uint32_t>(kPg));
-      if (vr != DiskCachePageCrcVerifier::VerifyResult::kOk) {
-        DiskCachePageCrcVerifier::global_corruptions_detected().fetch_add(
+    iovec iov{buf, count};
+    auto ret = DO_DISKCACHE_REQUEST(this, local_store_->try_preadv2, &iov, 1,
+                                    offset, RW_V2_CACHE_ONLY);
+    if (ret.refill_size != 0) return -ENOENT;
+    result_size = ret.size;
+    if (ret.size > 0 && count > 0) {
+      constexpr size_t kPg = DiskCachePageCrcVerifier::kDefaultPageSize;
+      const uint64_t start = static_cast<uint64_t>(offset);
+      const uint64_t end = start + static_cast<uint64_t>(ret.size);
+      const uint64_t first_aligned = ((start + kPg - 1) / kPg) * kPg;
+      for (uint64_t pos = first_aligned; pos < end; pos += kPg) {
+        const size_t page_len =
+            static_cast<size_t>(std::min<uint64_t>(kPg, end - pos));
+        const bool is_full_page = (page_len == kPg);
+        const bool is_eof_tail = (actual_size_ > 0 && pos + page_len == actual_size_);
+        if (!is_full_page && !is_eof_tail) break;
+        const uint32_t pidx = static_cast<uint32_t>(pos / kPg);
+        DiskCachePageHeader hdr{};
+        if (!page_crcs_.get(pidx, &hdr)) continue;
+        if (hdr.data_len != static_cast<uint32_t>(page_len)) continue;
+        auto vr = DiskCachePageCrcVerifier::verify_page(
+            hdr, pidx, buf + (pos - start), static_cast<uint32_t>(page_len));
+        if (vr != DiskCachePageCrcVerifier::VerifyResult::kOk) {
+          DiskCachePageCrcVerifier::global_corruptions_detected().fetch_add(
+              1, std::memory_order_relaxed);
+          corrupt_detected = true;
+          corrupt_store_key = local_store_->get_store_key();
+          LOG_ERROR(
+              "DiskCacheStore dual-CRC32C corruption detected on page ` "
+              "(len=`, err=`); evicting corrupt cache file for clean remote refetch",
+              pidx, page_len, static_cast<int>(vr));
+          break;
+        }
+        DiskCachePageCrcVerifier::global_pages_verified().fetch_add(
             1, std::memory_order_relaxed);
-        page_crcs_.erase(it);
-        LOG_ERROR(
-            "DiskCacheStore dual-CRC32C corruption detected on page ` (err=`); "
-            "evicting corrupted page for clean remote refetch",
-            pidx, static_cast<int>(vr));
-        return -ENOENT;
       }
-      DiskCachePageCrcVerifier::global_pages_verified().fetch_add(
-          1, std::memory_order_relaxed);
     }
   }
-  return ret.size;
+  if (corrupt_detected) {
+    // P20 (P0-6): Evict the corrupted local backing file under WLOCK so
+    // subsequent readers NEVER see unverified corrupted disk bytes.
+    photon::scoped_rwlock wl(store_lock_, photon::WLOCK);
+    page_crcs_.clear_and_unlink_sidecar();
+    if (local_store_ != nullptr &&
+        local_store_->get_store_key() == corrupt_store_key) {
+      auto cache_pool = get_env()->get_disk_cache_pool();
+      DO_DISKCACHE_REQUEST(this, cache_pool->evict, corrupt_store_key);
+      release_store();
+      DiskCachePageCrcVerifier::global_corrupt_blocks_evicted().fetch_add(
+          1, std::memory_order_relaxed);
+    }
+    return -ENOENT;
+  }
+  return result_size;
 }
 
 std::pair<off_t, size_t> DiskCacheStore::query_refill_range(off_t offset,
@@ -259,10 +295,7 @@ std::pair<off_t, size_t> DiskCacheStore::query_refill_range(off_t offset,
 
 void DiskCacheStore::drop(const CacheKey &key, bool /* force */) {
   photon::scoped_rwlock l(store_lock_, photon::WLOCK);
-  {
-    std::lock_guard<std::mutex> clk(crc_mu_);
-    page_crcs_.clear();
-  }
+  page_crcs_.clear_and_unlink_sidecar();
   if (likely(local_store_ != nullptr)) {
     auto cache_pool = get_env()->get_disk_cache_pool();
     DO_DISKCACHE_REQUEST(this, cache_pool->evict,
@@ -337,15 +370,18 @@ void DiskCacheStore::release_write_buffer(const RangeBuffer &range_buffer,
     LOG_WARN("Failed to write buffer, offset: `, count: `, ret: `, errno: `",
              range_buffer.offset, range_buffer.count, ret, errno);
   } else if (ret > 0) {
-    // P19 (P2-1): Record dual-CRC32C headers for every full 4 KiB page written.
+    // P19 (P2-1) / P20 (P0-6): Record & persist dual-CRC32C headers for every
+    // full 4 KiB page AND final EOF tail page (< 4 KiB), while invalidating any
+    // partially overwritten unaligned boundary pages so stale CRCs never fire.
     constexpr size_t kPg = DiskCachePageCrcVerifier::kDefaultPageSize;
     uint64_t cur_off = static_cast<uint64_t>(range_buffer.offset);
-    std::lock_guard<std::mutex> clk(crc_mu_);
+    std::vector<DiskCachePageHeader> batch;
     for (size_t i = 0; i < buffer.iovcnt(); ++i) {
       const char *base = static_cast<const char *>(buffer[i].iov_base);
       size_t len = buffer[i].iov_len;
       size_t p = 0;
       if ((cur_off % kPg) != 0) {
+        page_crcs_.erase(static_cast<uint32_t>(cur_off / kPg));
         size_t skip = kPg - (cur_off % kPg);
         if (skip >= len) {
           cur_off += len;
@@ -356,14 +392,29 @@ void DiskCacheStore::release_write_buffer(const RangeBuffer &range_buffer,
       }
       while (p + kPg <= len) {
         uint32_t pidx = static_cast<uint32_t>(cur_off / kPg);
-        page_crcs_[pidx] = DiskCachePageCrcVerifier::build_header(
-            pidx, base + p, static_cast<uint32_t>(kPg));
+        batch.push_back(DiskCachePageCrcVerifier::build_header(
+            pidx, base + p, static_cast<uint32_t>(kPg)));
         DiskCachePageCrcVerifier::global_pages_hashed().fetch_add(
             1, std::memory_order_relaxed);
         p += kPg;
         cur_off += kPg;
       }
-      cur_off += (len - p);
+      if (p < len) {
+        const size_t tail_len = len - p;
+        const uint32_t pidx = static_cast<uint32_t>(cur_off / kPg);
+        if (actual_size_ > 0 && cur_off + tail_len == actual_size_) {
+          batch.push_back(DiskCachePageCrcVerifier::build_header(
+              pidx, base + p, static_cast<uint32_t>(tail_len)));
+          DiskCachePageCrcVerifier::global_pages_hashed().fetch_add(
+              1, std::memory_order_relaxed);
+        } else {
+          page_crcs_.erase(pidx);
+        }
+        cur_off += tail_len;
+      }
+    }
+    if (!batch.empty()) {
+      page_crcs_.put_batch(batch, /*persist=*/true);
     }
   }
 }

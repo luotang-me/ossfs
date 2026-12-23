@@ -18,9 +18,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <fcntl.h>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "common/op_hang_monitor.h"
@@ -42,6 +48,7 @@ struct AccessLogStageBreakdown {
 class FuseAccessLog {
  public:
   static constexpr size_t kRingCapacity = 4096;
+  static constexpr size_t kDefaultAsyncQueueBytes = 64ULL * 1024 * 1024;
 
   struct Record {
     uint64_t ts_us = 0;
@@ -50,12 +57,119 @@ class FuseAccessLog {
     uint64_t size = 0;
     uint64_t latency_us = 0;
     int32_t err = 0;
+    std::string name;  // Optional entry/path name (sanitized for non-UTF8)
     AccessLogStageBreakdown stages;
   };
+
+  ~FuseAccessLog() { disable_async_file_sink(); }
 
   static FuseAccessLog &global() {
     static FuseAccessLog inst;
     return inst;
+  }
+
+  // P25 (P2-5): Strict UTF-8 validation + hex encoding for non-UTF8 filenames.
+  static bool is_valid_utf8(std::string_view s) {
+    size_t i = 0;
+    while (i < s.size()) {
+      unsigned char c = static_cast<unsigned char>(s[i]);
+      if (c <= 0x7F) {
+        ++i;
+      } else if ((c & 0xE0) == 0xC0) {
+        if (i + 1 >= s.size() || (static_cast<unsigned char>(s[i + 1]) & 0xC0) != 0x80) {
+          return false;
+        }
+        uint32_t cp = ((c & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+        if (cp < 0x80) return false;
+        i += 2;
+      } else if ((c & 0xF0) == 0xE0) {
+        if (i + 2 >= s.size() ||
+            (static_cast<unsigned char>(s[i + 1]) & 0xC0) != 0x80 ||
+            (static_cast<unsigned char>(s[i + 2]) & 0xC0) != 0x80) {
+          return false;
+        }
+        uint32_t cp = ((c & 0x0Fu) << 12) |
+                      ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) |
+                      (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+        if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        i += 3;
+      } else if ((c & 0xF8) == 0xF0) {
+        if (i + 3 >= s.size() ||
+            (static_cast<unsigned char>(s[i + 1]) & 0xC0) != 0x80 ||
+            (static_cast<unsigned char>(s[i + 2]) & 0xC0) != 0x80 ||
+            (static_cast<unsigned char>(s[i + 3]) & 0xC0) != 0x80) {
+          return false;
+        }
+        uint32_t cp = ((c & 0x07u) << 18) |
+                      ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) |
+                      ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) |
+                      (static_cast<unsigned char>(s[i + 3]) & 0x3Fu);
+        if (cp < 0x10000 || cp > 0x10FFFF) return false;
+        i += 4;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static std::string to_hex_lower(std::string_view s) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(s.size() * 2);
+    for (unsigned char c : s) {
+      out.push_back(kHex[(c >> 4) & 0xFu]);
+      out.push_back(kHex[c & 0xFu]);
+    }
+    return out;
+  }
+
+  // Optional async JSONL file sink with bounded queue (default 64 MiB).
+  bool enable_async_file_sink(const std::string &path,
+                              size_t max_queue_bytes = kDefaultAsyncQueueBytes) {
+    disable_async_file_sink();
+    if (path.empty()) return false;
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
+                    0600);
+    if (fd < 0) return false;
+    std::lock_guard<std::mutex> lk(sink_mu_);
+    sink_fd_ = fd;
+    sink_max_bytes_ = std::max<size_t>(max_queue_bytes, 4096);
+    sink_queued_bytes_ = 0;
+    sink_stop_ = false;
+    sink_active_.store(true, std::memory_order_release);
+    sink_thread_ = std::thread([this]() { sink_loop(); });
+    return true;
+  }
+
+  void disable_async_file_sink() {
+    std::thread th;
+    {
+      std::lock_guard<std::mutex> lk(sink_mu_);
+      sink_active_.store(false, std::memory_order_release);
+      sink_stop_ = true;
+      sink_cv_.notify_all();
+      th = std::move(sink_thread_);
+    }
+    if (th.joinable()) th.join();
+    std::lock_guard<std::mutex> lk(sink_mu_);
+    if (sink_fd_ >= 0) {
+      ::close(sink_fd_);
+      sink_fd_ = -1;
+    }
+    sink_queue_.clear();
+    sink_queued_bytes_ = 0;
+  }
+
+  bool wait_drained(uint64_t timeout_ms = 2000) {
+    std::unique_lock<std::mutex> lk(sink_mu_);
+    return sink_drained_cv_.wait_for(
+        lk, std::chrono::milliseconds(timeout_ms),
+        [this]() { return sink_queue_.empty() && !sink_writing_; });
+  }
+
+  uint64_t async_dropped_records() const {
+    return sink_dropped_.load(std::memory_order_relaxed);
   }
 
   void enable_for_seconds(uint64_t seconds) {
@@ -95,7 +209,8 @@ class FuseAccessLog {
 
   void record_traced(TrackedFuseOp op, uint64_t ino, uint64_t size,
                      uint64_t latency_us, int32_t err,
-                     const AccessLogStageBreakdown &stages) {
+                     const AccessLogStageBreakdown &stages,
+                     std::string_view name = {}) {
     const uint64_t until = enabled_until_ns_.load(std::memory_order_relaxed);
     if (__builtin_expect(until == 0, 1)) return;
     const uint64_t now = steady_now_ns();
@@ -110,11 +225,28 @@ class FuseAccessLog {
     rec.size = size;
     rec.latency_us = latency_us;
     rec.err = err;
+    if (!name.empty()) rec.name.assign(name.data(), name.size());
     rec.stages = stages;
-    std::lock_guard<std::mutex> lk(mu_);
-    ring_[write_idx_ % kRingCapacity] = rec;
-    write_idx_++;
-    total_recorded_.fetch_add(1, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      ring_[write_idx_ % kRingCapacity] = rec;
+      write_idx_++;
+      total_recorded_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (__builtin_expect(sink_active_.load(std::memory_order_acquire), 0)) {
+      std::string line = format_record_v2_json(rec);
+      line.push_back('\n');
+      std::lock_guard<std::mutex> slk(sink_mu_);
+      if (!sink_stop_ && sink_fd_ >= 0) {
+        if (sink_queued_bytes_ + line.size() <= sink_max_bytes_) {
+          sink_queued_bytes_ += line.size();
+          sink_queue_.push_back(std::move(line));
+          sink_cv_.notify_one();
+        } else {
+          sink_dropped_.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
   }
 
   std::vector<Record> dump_recent(size_t max_entries = 256) const {
@@ -140,26 +272,54 @@ class FuseAccessLog {
   }
 
   std::string format_status_json() const {
+    const bool async_active = sink_active_.load(std::memory_order_acquire);
     std::string out = "{";
     out += "\"active\":" + std::string(is_active() ? "true" : "false");
     out += ",\"remaining_sec\":" + std::to_string(remaining_seconds());
     out += ",\"total_recorded\":" + std::to_string(total_recorded());
     out += ",\"capacity\":" + std::to_string(kRingCapacity);
     out += ",\"format_version\":2";
+    out += ",\"async_file_active\":" +
+           std::string(async_active ? "true" : "false");
+    out += ",\"async_dropped\":" + std::to_string(async_dropped_records());
     out += "}";
     return out;
   }
 
   static std::string format_record_v2_json(const Record &r) {
+    std::string name_part;
+    if (!r.name.empty()) {
+      if (is_valid_utf8(r.name)) {
+        std::string esc;
+        esc.reserve(r.name.size() + 4);
+        for (unsigned char c : r.name) {
+          if (c == '"' || c == '\\') {
+            esc.push_back('\\');
+            esc.push_back(static_cast<char>(c));
+          } else if (c < 0x20) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+            esc.append(buf);
+          } else {
+            esc.push_back(static_cast<char>(c));
+          }
+        }
+        name_part = ",\"name\":\"" + esc + "\"";
+      } else {
+        name_part = ",\"name\":\"<non-UTF8>\",\"name_hex\":\"" +
+                    to_hex_lower(r.name) + "\"";
+      }
+    }
     return "{\"v\":2,\"ts_us\":" + std::to_string(r.ts_us) + ",\"op\":\"" +
            fuse_op_name(r.op) + "\",\"ino\":" + std::to_string(r.ino) +
-           ",\"size\":" + std::to_string(r.size) + ",\"latency_us\":" +
-           std::to_string(r.latency_us) + ",\"err\":" + std::to_string(r.err) +
-           ",\"stages\":{\"queue_us\":" + std::to_string(r.stages.queue_us) +
-           ",\"cache_us\":" + std::to_string(r.stages.cache_us) +
-           ",\"prefetch_us\":" + std::to_string(r.stages.prefetch_us) +
-           ",\"rpc_us\":" + std::to_string(r.stages.rpc_us) +
-           ",\"callback_us\":" + std::to_string(r.stages.callback_us) + "}}";
+           name_part + ",\"size\":" + std::to_string(r.size) +
+           ",\"latency_us\":" + std::to_string(r.latency_us) + ",\"err\":" +
+           std::to_string(r.err) + ",\"stages\":{\"queue_us\":" +
+           std::to_string(r.stages.queue_us) + ",\"cache_us\":" +
+           std::to_string(r.stages.cache_us) + ",\"prefetch_us\":" +
+           std::to_string(r.stages.prefetch_us) + ",\"rpc_us\":" +
+           std::to_string(r.stages.rpc_us) + ",\"callback_us\":" +
+           std::to_string(r.stages.callback_us) + "}}";
   }
 
   std::string format_dump_json(size_t max_entries = 128) const {
@@ -203,11 +363,65 @@ class FuseAccessLog {
             .count());
   }
 
+  void sink_loop() {
+    while (true) {
+      std::string batch;
+      int fd = -1;
+      {
+        std::unique_lock<std::mutex> lk(sink_mu_);
+        sink_cv_.wait(lk, [this]() {
+          return sink_stop_ || !sink_queue_.empty();
+        });
+        if (sink_queue_.empty()) {
+          if (sink_stop_) break;
+          continue;
+        }
+        sink_writing_ = true;
+        fd = sink_fd_;
+        while (!sink_queue_.empty() && batch.size() < 262144) {
+          sink_queued_bytes_ = (sink_queued_bytes_ > sink_queue_.front().size())
+                                   ? (sink_queued_bytes_ -
+                                      sink_queue_.front().size())
+                                   : 0;
+          batch.append(sink_queue_.front());
+          sink_queue_.pop_front();
+        }
+      }
+      if (fd >= 0 && !batch.empty()) {
+        size_t off = 0;
+        while (off < batch.size()) {
+          ssize_t w = ::write(fd, batch.data() + off, batch.size() - off);
+          if (w < 0 && errno == EINTR) continue;
+          if (w <= 0) break;
+          off += static_cast<size_t>(w);
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lk(sink_mu_);
+        sink_writing_ = false;
+        if (sink_queue_.empty()) sink_drained_cv_.notify_all();
+      }
+    }
+  }
+
   std::atomic<uint64_t> enabled_until_ns_{0};
   std::atomic<uint64_t> total_recorded_{0};
   mutable std::mutex mu_;
   std::vector<Record> ring_{kRingCapacity};
   size_t write_idx_ = 0;
+
+  std::atomic<bool> sink_active_{false};
+  std::atomic<uint64_t> sink_dropped_{0};
+  mutable std::mutex sink_mu_;
+  std::condition_variable sink_cv_;
+  std::condition_variable sink_drained_cv_;
+  int sink_fd_ = -1;
+  size_t sink_max_bytes_ = kDefaultAsyncQueueBytes;
+  size_t sink_queued_bytes_ = 0;
+  bool sink_stop_ = false;
+  bool sink_writing_ = false;
+  std::deque<std::string> sink_queue_;
+  std::thread sink_thread_;
 };
 
 }  // namespace OssFileSystem

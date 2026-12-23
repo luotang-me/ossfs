@@ -23,8 +23,15 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <list>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
 
 #include "bg_vcpu_env.h"
 #include "cache.h"
@@ -142,6 +149,7 @@ class DiskCachePageCrcVerifier {
     uint64_t pages_hashed = 0;
     uint64_t pages_verified = 0;
     uint64_t corruptions_detected = 0;
+    uint64_t corrupt_blocks_evicted = 0;
   };
 
   static std::atomic<uint64_t> &global_pages_hashed() {
@@ -156,11 +164,320 @@ class DiskCachePageCrcVerifier {
     static std::atomic<uint64_t> c{0};
     return c;
   }
-  static Stats global_stats() {
-    return Stats{global_pages_hashed().load(std::memory_order_relaxed),
-                 global_pages_verified().load(std::memory_order_relaxed),
-                 global_corruptions_detected().load(std::memory_order_relaxed)};
+  static std::atomic<uint64_t> &global_corrupt_blocks_evicted() {
+    static std::atomic<uint64_t> c{0};
+    return c;
   }
+  static Stats global_stats() {
+    return Stats{
+        global_pages_hashed().load(std::memory_order_relaxed),
+        global_pages_verified().load(std::memory_order_relaxed),
+        global_corruptions_detected().load(std::memory_order_relaxed),
+        global_corrupt_blocks_evicted().load(std::memory_order_relaxed)};
+  }
+
+  static constexpr const char *kCrcSidecarSubDir = "cache-crc";
+  static constexpr const char *kCrcSidecarSuffix = ".odcp_crc";
+  static constexpr uint32_t kSidecarMagic = 0x43524353u;  // "SRCC"
+
+  static std::string crc_sidecar_path(std::string_view cache_dir,
+                                      std::string_view store_key) {
+    if (cache_dir.empty() || store_key.empty()) return {};
+    std::string out(cache_dir);
+    if (!out.empty() && out.back() != '/') out.push_back('/');
+    out.append(kCrcSidecarSubDir);
+    if (store_key.front() != '/') out.push_back('/');
+    out.append(store_key.data(), store_key.size());
+    out.append(kCrcSidecarSuffix);
+    return out;
+  }
+};
+
+// P20 (P0-6): Bounded-LRU per-page dual-CRC32C index with durable on-disk
+// `.odcp_crc` sidecar persistence so CRC verification survives restarts and
+// never grows RAM unboundedly.
+class DiskCacheCrcIndex {
+ public:
+  static constexpr size_t kDefaultMaxEntries = 65536;  // ~2 MiB max RAM
+
+  explicit DiskCacheCrcIndex(size_t max_entries = kDefaultMaxEntries)
+      : max_entries_(max_entries > 0 ? max_entries : kDefaultMaxEntries) {}
+
+  void set_sidecar_path(std::string path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    sidecar_path_ = std::move(path);
+  }
+
+  size_t load_from_sidecar() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (sidecar_path_.empty()) return 0;
+    int fd = ::open(sidecar_path_.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    size_t loaded = 0;
+    // P23 (P0-12): Loop cleanly on EINTR and handle arbitrary short reads by
+    // preserving partial-header carry bytes across read() boundaries.
+    constexpr size_t kHdrSz = sizeof(DiskCachePageHeader);
+    uint8_t buf[kHdrSz * 128];
+    size_t carry = 0;
+    for (;;) {
+      ssize_t rn = ::read(fd, buf + carry, sizeof(buf) - carry);
+      if (rn < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (rn == 0) break;
+      size_t total = carry + static_cast<size_t>(rn);
+      size_t count = total / kHdrSz;
+      for (size_t i = 0; i < count; ++i) {
+        DiskCachePageHeader h{};
+        std::memcpy(&h, buf + i * kHdrSz, kHdrSz);
+        if (h.magic != DiskCachePageHeader::kMagic ||
+            DiskCachePageCrcVerifier::compute_header_crc(h) !=
+                h.header_crc32c) {
+          continue;
+        }
+        if (h.data_len == 0) {
+          // Tombstone persisted on partial overwrite: erase stale page CRC so
+          // it never resurrects across restarts!
+          erase_locked(h.page_idx);
+          continue;
+        }
+        put_locked(h.page_idx, h);
+        ++loaded;
+      }
+      carry = total % kHdrSz;
+      if (carry > 0) {
+        std::memmove(buf, buf + count * kHdrSz, carry);
+      }
+    }
+    ::close(fd);
+    return loaded;
+  }
+
+  void put(uint32_t page_idx, const DiskCachePageHeader &hdr,
+           bool persist = true) {
+    // P26 (P0-14): Serialize all sidecar file I/O (append + atomic compact)
+    // under sidecar_io_mu_ before snapshotting `lru_` so concurrent erase()
+    // tombstones or put_batch() appends can never be overwritten by an older
+    // compaction rename!
+    std::lock_guard<std::mutex> io_lk(sidecar_io_mu_);
+    std::string spath;
+    std::vector<DiskCachePageHeader> compact_snapshot;
+    bool need_compact = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      put_locked(page_idx, hdr);
+      if (persist) {
+        spath = sidecar_path_;
+        sidecar_appends_++;
+        if (sidecar_appends_ >= kSidecarCompactThreshold) {
+          sidecar_appends_ = 0;
+          need_compact = true;
+          compact_snapshot = snapshot_locked();
+        }
+      }
+    }
+    if (!spath.empty()) {
+      if (need_compact) {
+        rewrite_sidecar_atomic(spath, compact_snapshot);
+      } else {
+        append_headers_to_sidecar(spath, &hdr, 1);
+      }
+    }
+  }
+
+  void put_batch(const std::vector<DiskCachePageHeader> &hdrs,
+                 bool persist = true) {
+    if (hdrs.empty()) return;
+    std::lock_guard<std::mutex> io_lk(sidecar_io_mu_);
+    std::string spath;
+    std::vector<DiskCachePageHeader> compact_snapshot;
+    bool need_compact = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (const auto &h : hdrs) {
+        put_locked(h.page_idx, h);
+      }
+      if (persist) {
+        spath = sidecar_path_;
+        sidecar_appends_ += hdrs.size();
+        if (sidecar_appends_ >= kSidecarCompactThreshold) {
+          sidecar_appends_ = 0;
+          need_compact = true;
+          compact_snapshot = snapshot_locked();
+        }
+      }
+    }
+    if (!spath.empty()) {
+      if (need_compact) {
+        rewrite_sidecar_atomic(spath, compact_snapshot);
+      } else {
+        append_headers_to_sidecar(spath, hdrs.data(), hdrs.size());
+      }
+    }
+  }
+
+  bool get(uint32_t page_idx, DiskCachePageHeader *out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = map_.find(page_idx);
+    if (it == map_.end()) return false;
+    lru_.splice(lru_.begin(), lru_, it->second);
+    if (out) *out = it->second->second;
+    return true;
+  }
+
+  void erase(uint32_t page_idx, bool persist_tombstone = true) {
+    std::lock_guard<std::mutex> io_lk(sidecar_io_mu_);
+    std::string spath;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      erase_locked(page_idx);
+      if (persist_tombstone) spath = sidecar_path_;
+    }
+    if (!spath.empty()) {
+      // Persist an explicit tombstone record (len == 0, valid CRC) so a
+      // partially overwritten page never replays its stale pre-overwrite CRC
+      // after daemon restart.
+      DiskCachePageHeader tomb{};
+      tomb.magic = DiskCachePageHeader::kMagic;
+      tomb.page_idx = page_idx;
+      tomb.data_len = 0;
+      tomb.data_crc32c = 0;
+      tomb.header_crc32c = DiskCachePageCrcVerifier::compute_header_crc(tomb);
+      append_headers_to_sidecar(spath, &tomb, 1);
+    }
+  }
+
+  void clear_and_unlink_sidecar() {
+    std::lock_guard<std::mutex> io_lk(sidecar_io_mu_);
+    std::string spath;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      lru_.clear();
+      map_.clear();
+      sidecar_appends_ = 0;
+      spath = sidecar_path_;
+    }
+    if (!spath.empty()) {
+      (void)::unlink(spath.c_str());
+    }
+  }
+
+  size_t size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return map_.size();
+  }
+
+  size_t max_entries() const { return max_entries_; }
+
+ private:
+  static constexpr size_t kSidecarCompactThreshold = 32768;
+
+  void erase_locked(uint32_t page_idx) {
+    auto it = map_.find(page_idx);
+    if (it != map_.end()) {
+      lru_.erase(it->second);
+      map_.erase(it);
+    }
+  }
+
+  std::vector<DiskCachePageHeader> snapshot_locked() const {
+    std::vector<DiskCachePageHeader> out;
+    out.reserve(lru_.size());
+    for (const auto &kv : lru_) out.push_back(kv.second);
+    return out;
+  }
+
+  static void rewrite_sidecar_atomic(
+      const std::string &path, const std::vector<DiskCachePageHeader> &hdrs) {
+    if (path.empty()) return;
+    static std::atomic<uint64_t> compact_seq{1};
+    std::string tmp =
+        path + ".compact." + std::to_string(::getpid()) + "." +
+        std::to_string(compact_seq.fetch_add(1, std::memory_order_relaxed));
+    int fd = ::open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    const char *p = reinterpret_cast<const char *>(hdrs.data());
+    size_t rem = hdrs.size() * sizeof(DiskCachePageHeader);
+    bool ok = true;
+    while (rem > 0) {
+      ssize_t wn = ::write(fd, p, rem);
+      if (wn < 0) {
+        if (errno == EINTR) continue;
+        ok = false;
+        break;
+      }
+      if (wn == 0) {
+        ok = false;
+        break;
+      }
+      p += wn;
+      rem -= static_cast<size_t>(wn);
+    }
+    ::close(fd);
+    if (ok) {
+      (void)::rename(tmp.c_str(), path.c_str());
+    } else {
+      (void)::unlink(tmp.c_str());
+    }
+  }
+
+  void put_locked(uint32_t page_idx, const DiskCachePageHeader &hdr) {
+    auto it = map_.find(page_idx);
+    if (it != map_.end()) {
+      it->second->second = hdr;
+      lru_.splice(lru_.begin(), lru_, it->second);
+      return;
+    }
+    while (map_.size() >= max_entries_ && !lru_.empty()) {
+      auto last = std::prev(lru_.end());
+      map_.erase(last->first);
+      lru_.erase(last);
+    }
+    lru_.emplace_front(page_idx, hdr);
+    map_[page_idx] = lru_.begin();
+  }
+
+  static void append_headers_to_sidecar(const std::string &path,
+                                        const DiskCachePageHeader *hdrs,
+                                        size_t count) {
+    if (path.empty() || !hdrs || count == 0) return;
+    int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC,
+                    0644);
+    if (fd < 0 && errno == ENOENT) {
+      std::error_code ec;
+      auto parent = std::filesystem::path(path).parent_path();
+      if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+      }
+      fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC,
+                  0644);
+    }
+    if (fd < 0) return;
+    const char *p = reinterpret_cast<const char *>(hdrs);
+    size_t rem = count * sizeof(DiskCachePageHeader);
+    while (rem > 0) {
+      ssize_t wn = ::write(fd, p, rem);
+      if (wn < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (wn == 0) break;
+      p += wn;
+      rem -= static_cast<size_t>(wn);
+    }
+    ::close(fd);
+  }
+
+  const size_t max_entries_;
+  mutable std::mutex sidecar_io_mu_;
+  mutable std::mutex mu_;
+  std::string sidecar_path_;
+  size_t sidecar_appends_ = 0;
+  std::list<std::pair<uint32_t, DiskCachePageHeader>> lru_;
+  std::unordered_map<uint32_t,
+                     std::list<std::pair<uint32_t, DiskCachePageHeader>>::iterator>
+      map_;
 };
 
 class DiskCacheStore;

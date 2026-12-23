@@ -631,6 +631,16 @@ class CloudDriveStore : public IObjStore {
   int list_xattr(std::string_view path, char *list, size_t size) override;
   int remove_xattr(std::string_view path, const char *name) override;
 
+  void invalidate_cached_meta(std::string_view path) override {
+    if (!shared_) return;
+    std::string norm(path);
+    if (norm.empty() || norm.front() != '/') norm.insert(norm.begin(), '/');
+    while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
+    shared_->create_baseline.invalidate(norm);
+    shared_->single_link_evidence.invalidate(norm);
+    if (shared_->id_cache) shared_->id_cache->erase(norm);
+  }
+
   bool drain_pending_invalidations(std::vector<std::string> *paths) override;
   int refresh_dir_recursive(std::string_view path,
                             size_t max_dirs = 256) override;

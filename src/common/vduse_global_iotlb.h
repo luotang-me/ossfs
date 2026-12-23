@@ -83,24 +83,29 @@ struct IotlbRegion {
   uint64_t last = 0;
   uint8_t *host_va = nullptr;
   size_t len = 0;
+  uint8_t *mmap_base = nullptr;
+  size_t mmap_len = 0;
   uint8_t perm = 0;
   bool is_umem = false;
   bool owns_mmap = true;
 
   IotlbRegion() = default;
   IotlbRegion(uint64_t s, uint64_t l, uint8_t *va, size_t n, uint8_t p,
-              bool umem = false, bool owns = true)
+              bool umem = false, bool owns = true, uint8_t *mbase = nullptr,
+              size_t mlen = 0)
       : start(s),
         last(l),
         host_va(va),
         len(n),
+        mmap_base(mbase ? mbase : va),
+        mmap_len(mlen > 0 ? mlen : n),
         perm(p),
         is_umem(umem),
         owns_mmap(owns) {}
 
   ~IotlbRegion() {
-    if (owns_mmap && host_va && len > 0) {
-      ::munmap(host_va, len);
+    if (owns_mmap && mmap_base && mmap_len > 0) {
+      ::munmap(mmap_base, mmap_len);
     }
   }
 

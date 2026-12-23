@@ -144,13 +144,37 @@ class IdlePreuploadScheduler {
     uint64_t futex_wakeups = 0;
   };
 
+  // P26 (P0-11): Thread-local marker set while executing inside an idle
+  // pre-upload worker so S3 RPCs issued by idle workers do NOT self-pause
+  // sibling idle workers via ScopedOrdinaryOp.
+  static bool &tls_in_idle_worker() {
+    thread_local bool v = false;
+    return v;
+  }
+  static bool in_idle_worker() { return tls_in_idle_worker(); }
+
+  class ScopedIdleWorker {
+   public:
+    ScopedIdleWorker() : prev_(tls_in_idle_worker()) {
+      tls_in_idle_worker() = true;
+    }
+    ~ScopedIdleWorker() { tls_in_idle_worker() = prev_; }
+    ScopedIdleWorker(const ScopedIdleWorker &) = delete;
+    ScopedIdleWorker &operator=(const ScopedIdleWorker &) = delete;
+
+   private:
+    bool prev_ = false;
+  };
+
   // RAII guard marking a foreground S3/FUSE request active. While any ordinary
   // op is active (`ordinary_pending_ > 0`), idle pre-upload workers yield.
   class ScopedOrdinaryOp {
    public:
     explicit ScopedOrdinaryOp(IdlePreuploadScheduler *sched = nullptr)
-        : sched_(sched ? sched : &IdlePreuploadScheduler::global()) {
-      sched_->enter_ordinary_op();
+        : sched_(in_idle_worker()
+                     ? nullptr
+                     : (sched ? sched : &IdlePreuploadScheduler::global())) {
+      if (sched_) sched_->enter_ordinary_op();
     }
     ~ScopedOrdinaryOp() {
       if (sched_) sched_->leave_ordinary_op();
@@ -224,6 +248,8 @@ class IdlePreuploadScheduler {
     }
   }
 
+  static constexpr size_t kMaxQueuedTasks = 256;
+
   bool submit(Task task) {
     if (!task.execute) return false;
     {
@@ -237,6 +263,23 @@ class IdlePreuploadScheduler {
         for (uint32_t i = 0; i < n; ++i) {
           workers_.emplace_back([this]() { worker_loop(); });
         }
+      }
+      // P26 (P0-11): Coalesce duplicate queued tasks for the same
+      // `(tracker, part_num)` and bound total queue depth so repeated random
+      // rewrites can never grow the queue unboundedly.
+      if (task.tracker) {
+        for (auto &existing : queue_) {
+          if (existing.tracker.get() == task.tracker.get() &&
+              existing.part_num == task.part_num) {
+            existing = std::move(task);
+            submitted_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+          }
+        }
+      }
+      if (queue_.size() >= kMaxQueuedTasks) {
+        skipped_before_io_.fetch_add(1, std::memory_order_relaxed);
+        return false;
       }
       queue_.push_back(std::move(task));
       queued_count_.fetch_add(1, std::memory_order_release);
@@ -296,6 +339,7 @@ class IdlePreuploadScheduler {
   }
 
   void worker_loop() {
+    ScopedIdleWorker idle_scope;
     while (running_.load(std::memory_order_acquire)) {
       uint32_t seq = signal_seq_.load(std::memory_order_acquire);
       if (ordinary_pending_.load(std::memory_order_acquire) > 0) {

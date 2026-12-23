@@ -92,15 +92,20 @@ class VersionedAttrCacheCoordinator {
   }
 
   // Orders asynchronous parent directory mtime updates by monotonic timestamp
-  // so out-of-order background refreshes never regress parent directory mtime.
+  // so out-of-order background refreshes never regress parent directory mtime,
+  // while authoritative local mutating ops (`is_local_mutation = true`)
+  // unconditionally apply current wall-clock mtime even after an explicit
+  // future utime(now+86400s).
   template <typename InodeT>
   bool try_update_parent_time_ordered(InodeT &parent_inode,
-                                      const struct timespec &candidate_mtime) {
+                                      const struct timespec &candidate_mtime,
+                                      bool is_local_mutation = false) {
     if (candidate_mtime.tv_sec <= 0) {
       parent_time_skipped_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-    if (compare_timespec(candidate_mtime, parent_inode.attr.mtime) < 0) {
+    if (!is_local_mutation &&
+        compare_timespec(candidate_mtime, parent_inode.attr.mtime) < 0) {
       parent_time_skipped_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }

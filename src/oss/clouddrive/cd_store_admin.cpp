@@ -49,8 +49,15 @@
 #include "common/logger.h"
 #include "common/macros.h"
 #include "common/mount_manager.h"
+#include "common/mount_tracer.h"
+#include "common/mountpoint_qos.h"
+#include "common/op_amplification.h"
 #include "common/pool_monitor.h"
+#include "common/posix_lock_manager.h"
+#include "common/request_cpu_scope.h"
+#include "common/staging_fs_guard.h"
 #include "common/virtiofs_transport.h"
+#include "fs/node_table_budget.h"
 #include "metric/metrics.h"
 #include "metric/metrics_server.h"
 
@@ -248,7 +255,7 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
            "cd-shared-drives, cd-empty-trash, cd-untrash <item_id>, "
            "cd-warmup <path|status|cancel> [max_mb], "
            "cd-inflight [threshold_ms], cd-cpu-budget, "
-           "cd-accesslog <sec|status|dump|jsonl|off>, cd-inode-peek <path>, "
+           "cd-accesslog <sec|status|file <path|off> [max_q]|dump|jsonl|off>, cd-inode-peek <path>, "
            "cd-mem-purge [fraction], cd-mem-prof <status|start|stop|dump [path]>, "
            "cd-qos <status|reset|set k=v...>, "
            "cd-persist-state, cd-reload-creds [path], "
@@ -1386,11 +1393,29 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
       }
       return FuseAccessLog::global().format_jsonl_v2(limit);
     }
+    if (rest.rfind("file ", 0) == 0) {
+      auto ftoks = split_ws_tokens(trim_ws(rest.substr(5)));
+      if (ftoks.empty()) {
+        return "ERROR usage: cd-accesslog file <path|off> [max_q]\n";
+      }
+      if (ftoks[0] == "off" || ftoks[0] == "disable") {
+        FuseAccessLog::global().disable_async_file_sink();
+        return FuseAccessLog::global().format_status_json() + "\n";
+      }
+      size_t max_q =
+          (ftoks.size() >= 2)
+              ? static_cast<size_t>(std::strtoull(ftoks[1].c_str(), nullptr, 10))
+              : FuseAccessLog::kDefaultAsyncQueueBytes;
+      bool ok = FuseAccessLog::global().enable_async_file_sink(ftoks[0], max_q);
+      return std::string("{\"ok\":") + (ok ? "true" : "false") +
+             ",\"status\":" + FuseAccessLog::global().format_status_json() +
+             "}\n";
+    }
     std::string s(rest);
     char *ep = nullptr;
     unsigned long sec = std::strtoul(s.c_str(), &ep, 10);
     if (!ep || *ep != '\0') {
-      return "ERROR usage: cd-accesslog <seconds|status|dump [limit]|jsonl [limit]|off>\n";
+      return "ERROR usage: cd-accesslog <seconds|status|file <path|off> [max_q]|dump [limit]|jsonl [limit]|off>\n";
     }
     FuseAccessLog::global().enable_for_seconds(sec);
     return FuseAccessLog::global().format_status_json() + "\n";
@@ -1757,6 +1782,80 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     }
     out += "]}}\n";
     return out;
+  }
+
+  if (cmd == "lock-list") {
+    auto recs = PosixLockManager::global().export_all_locks();
+    std::ostringstream oss;
+    oss << "{\"count\":" << recs.size() << ",\"locks\":[";
+    for (size_t i = 0; i < recs.size(); ++i) {
+      if (i > 0) oss << ',';
+      oss << "{\"ino\":" << recs[i].ino << ",\"owner\":" << recs[i].owner
+          << ",\"pid\":" << recs[i].pid << ",\"type\":" << recs[i].type
+          << ",\"start\":" << recs[i].start << ",\"end\":" << recs[i].end
+          << ",\"is_flock\":" << (recs[i].is_flock ? "true" : "false") << "}";
+    }
+    oss << "]}\n";
+    return oss.str();
+  }
+
+  if (cmd == "lock-clear") {
+    auto toks = split_ws_tokens(rest);
+    if (toks.size() >= 2) {
+      uint64_t ino = std::strtoull(toks[0].c_str(), nullptr, 10);
+      uint64_t owner = std::strtoull(toks[1].c_str(), nullptr, 10);
+      size_t n1 = PosixLockManager::global().release_owner(ino, owner);
+      size_t n2 = PosixLockManager::global().release_flock_owner(ino, owner);
+      return "{\"ok\":true,\"cleared\":" + std::to_string(n1 + n2) + "}\n";
+    }
+    PosixLockManager::global().clear();
+    return "{\"ok\":true,\"cleared_all\":true}\n";
+  }
+
+  if (cmd == "debug-bundle") {
+    // P25 (P2-2): Unified UDS admin parity with OssFs::process_uds_request so
+    // `ossfs2 admin --socket <sock> debug-bundle` & `sysinfo_collector.sh`
+    // work seamlessly across BOTH CloudDriveAdminServer and /run/ossfs2 UDS.
+    auto nb = NodeTableBudget::global().snapshot();
+    auto dm = DiskMonitor::global().snapshot();
+    auto lk = PosixLockManager::global().stats();
+    auto rd_amp = WindowedOpAmplificationRecorder::global().snapshot(
+        AmplifiedOpKind::kReaddir);
+    auto rn_amp = WindowedOpAmplificationRecorder::global().snapshot(
+        AmplifiedOpKind::kRename);
+    auto cpu_r = RequestCpuTracker::global().stats(CpuOpCategory::kRead);
+    auto cpu_w = RequestCpuTracker::global().stats(CpuOpCategory::kWrite);
+    auto cpu_m = RequestCpuTracker::global().stats(CpuOpCategory::kMeta);
+    auto cpu_a = RequestCpuTracker::global().stats(CpuOpCategory::kAdmin);
+    std::ostringstream oss;
+    oss << "{\"mount_tracer\":" << MountTracer::global().format_json()
+        << ",\"memory\":" << JemallocHelper::format_stats_json()
+        << ",\"qos\":" << MountpointQosController::global().format_status_json()
+        << ",\"accesslog\":" << FuseAccessLog::global().format_status_json()
+        << ",\"node_budget\":{\"active_nodes\":" << nb.active_nodes
+        << ",\"active_bytes\":" << nb.active_bytes
+        << ",\"max_nodes\":" << nb.max_nodes
+        << ",\"max_bytes\":" << nb.max_bytes
+        << ",\"ordinary_rejects\":" << nb.ordinary_rejects
+        << ",\"readdir_rejects\":" << nb.readdir_rejects << "}"
+        << ",\"disk_monitor\":{\"avail_bytes\":" << dm.avail_bytes
+        << ",\"avail_inodes\":" << dm.avail_inodes
+        << ",\"space_alerts\":" << dm.space_alerts
+        << ",\"inode_alerts\":" << dm.inode_alerts << "}"
+        << ",\"locks\":{\"active_inodes\":" << lk.active_inodes
+        << ",\"active_ranges\":" << lk.active_ranges
+        << ",\"active_flocks\":" << lk.active_flocks << "}"
+        << ",\"cpu_ns\":{\"read\":" << cpu_r.total_cpu_ns
+        << ",\"write\":" << cpu_w.total_cpu_ns
+        << ",\"meta\":" << cpu_m.total_cpu_ns
+        << ",\"admin\":" << cpu_a.total_cpu_ns << "}"
+        << ",\"op_amplification\":{\"readdir\":{\"samples\":" << rd_amp.samples
+        << ",\"avg\":" << rd_amp.avg << ",\"p99\":" << rd_amp.p99
+        << ",\"max\":" << rd_amp.max
+        << "},\"rename\":{\"samples\":" << rn_amp.samples
+        << ",\"avg\":" << rn_amp.avg << ",\"p99\":" << rn_amp.p99
+        << ",\"max\":" << rn_amp.max << "}}}\n";
+    return oss.str();
   }
 
   return "ERROR unknown command: " + cmd + "\n";
