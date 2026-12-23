@@ -3043,5 +3043,158 @@ TEST(FuseEvolutionTest,
   fs::remove_all(tmp, ec);
 }
 
+TEST(FuseEvolutionTest,
+     GoogleDriveRemoteChangeEvictionUsesInvalEntryNotNotifyDeleteAndKeepsMode) {
+  namespace fs = std::filesystem;
+  std::string tmp = make_temp_dir("gd_sdead_mode");
+
+  class RecordingNotifyTransport : public IFuseTransport {
+   public:
+    FuseTransportKind transport_kind() const override {
+      return FuseTransportKind::kVhostUser;
+    }
+    std::string transport_endpoint() const override { return "/tmp/mock.sock"; }
+    bool running() const override { return true; }
+    void stop() override {}
+    FuseTransportStats transport_stats() const override { return {}; }
+    bool notification_queue_enabled() const override { return true; }
+    bool notify_inval_inode(uint64_t nodeid, int64_t off,
+                            int64_t len) override {
+      std::lock_guard<std::mutex> lk(mu);
+      inval_inodes.push_back({nodeid, off, len});
+      return true;
+    }
+    bool notify_inval_entry(uint64_t parent, std::string_view name) override {
+      std::lock_guard<std::mutex> lk(mu);
+      inval_entries.push_back({parent, std::string(name)});
+      return true;
+    }
+    bool notify_delete(uint64_t parent, uint64_t child,
+                       std::string_view name) override {
+      std::lock_guard<std::mutex> lk(mu);
+      deleted_entries.push_back({parent, child, std::string(name)});
+      return true;
+    }
+    std::mutex mu;
+    std::vector<std::tuple<uint64_t, int64_t, int64_t>> inval_inodes;
+    std::vector<std::pair<uint64_t, std::string>> inval_entries;
+    std::vector<std::tuple<uint64_t, uint64_t, std::string>> deleted_entries;
+  };
+
+  auto api = std::make_unique<FuseEvoMockApi>();
+  api->file_item_.id = "dir-luotang";
+  api->file_item_.name = "luotang.me";
+  api->file_item_.is_dir = true;
+  api->file_item_.size = 0;
+  api->file_item_.etag = "v1";
+
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kGoogleDrive;
+  cfg.journal_dir = tmp + "/jrn";
+  cfg.read_cache_dir = tmp + "/rc";
+  cfg.meta_cache_path = tmp + "/meta.bin";
+  auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp);
+  ObjStoreOptions sopts;
+  sopts.cloud_drive_shared = shared;
+  auto *cd_store =
+      new clouddrive::CloudDriveStore(shared, std::move(api), sopts);
+  auto *executor =
+      new photon::Executor(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+  BackgroundVCpuEnv bg_env;
+  bg_env.bg_obj_store_env = new BGVCpuObjStoreEnv();
+  bg_env.bg_obj_store_env->add_obj_store_env(executor, cd_store);
+
+  OssFsOptions fs_opts;
+  fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+  fs_opts.has_umask = true;
+  fs_opts.umask = 0077;
+  fs_opts.temp_dir = tmp + "/stg";
+  fs::create_directories(fs_opts.temp_dir);
+  fs_opts.temp_dir_free_bytes = 0;
+  fs_opts.enable_admin_server = false;
+
+  RecordingNotifyTransport tr;
+  {
+    OssFs ossfs(fs_opts, bg_env);
+    ASSERT_EQ(ossfs.init(), 0);
+    ossfs.set_fuse_transport(&tr);
+
+    // 1. Lookup populates dir inode; then run READDIRPLUS twice (the second
+    // pass updates the existing child_inode from ObjDirent whose mode()==0)
+    // and verify permissions are never clobbered to 0000 (`d---------`).
+    uint64_t dir_nid = 0;
+    struct stat st {};
+    ASSERT_EQ(ossfs.lookup(1, "luotang.me", &dir_nid, &st), 0);
+    ASSERT_GT(dir_nid, 1u);
+    ASSERT_NE(st.st_mode & 07777, 0u);
+
+    for (int pass = 0; pass < 2; ++pass) {
+      struct fuse_file_info fi {};
+      ASSERT_EQ(ossfs.opendir(1, &fi), 0);
+      void *dh = reinterpret_cast<void *>(fi.fh);
+      struct FillState {
+        bool saw_dir = false;
+        mode_t mode = 0;
+      } fstate;
+      auto filler = [](void *ctx, uint64_t /*ino*/, const char *name,
+                       const struct stat *stbuf, off_t /*off*/) -> int {
+        auto *fs = static_cast<FillState *>(ctx);
+        if (std::string_view(name) == "luotang.me") {
+          fs->saw_dir = true;
+          fs->mode = stbuf->st_mode;
+        }
+        return 0;
+      };
+      auto never_interrupted = [](void *) -> int { return 0; };
+      ASSERT_EQ(ossfs.readdir(1, 0, dh, filler, &fstate, never_interrupted,
+                              true, nullptr),
+                0);
+      ASSERT_EQ(ossfs.releasedir(1, dh), 0);
+      ASSERT_TRUE(fstate.saw_dir);
+      EXPECT_TRUE(S_ISDIR(fstate.mode));
+      EXPECT_NE(fstate.mode & 07777, 0u);
+    }
+
+    // 2. Simulate Google Drive change-feed eviction (`provider_allows_dups`
+    // evicts the cached entry so try_is_cached_present("/luotang.me") == 0).
+    // invalidate_cloud_drive_paths MUST emit INVAL_ENTRY (never NOTIFY_DELETE,
+    // which would mark kernel inode S_DEAD while dir_nid stays live).
+    clouddrive::DriveChange ch;
+    ch.item_id = "dir-luotang";
+    ch.parent_id = "root";
+    ch.deleted = false;
+    ch.has_item = true;
+    ch.item.id = "dir-luotang";
+    ch.item.name = "luotang.me";
+    ch.item.is_dir = true;
+    std::vector<std::string> changed;
+    shared->id_cache->apply_remote_change(ch, /*provider_allows_dups=*/true,
+                                          &changed);
+    ASSERT_EQ(cd_store->try_is_cached_present("/luotang.me"), 0);
+
+    ossfs.invalidate_cloud_drive_paths(changed.empty()
+                                           ? std::vector<std::string>{"/luotang.me"}
+                                           : changed);
+    {
+      std::lock_guard<std::mutex> lk(tr.mu);
+      EXPECT_TRUE(tr.deleted_entries.empty())
+          << "must not send FUSE_NOTIFY_DELETE for a live inode evicted from "
+             "IdPathCache (would poison kernel inode with S_DEAD)";
+      bool saw_inval_entry = false;
+      for (const auto &pr : tr.inval_entries) {
+        if (pr.first == 1u && pr.second == "luotang.me") {
+          saw_inval_entry = true;
+        }
+      }
+      EXPECT_TRUE(saw_inval_entry);
+    }
+    ossfs.detach_fuse_transport();
+  }
+
+  delete bg_env.bg_obj_store_env;
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 }  // namespace OssFileSystem

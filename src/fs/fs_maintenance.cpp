@@ -726,19 +726,26 @@ void OssFs::invalidate_cloud_drive_paths(
       }
       if (!epoch_bumped && t.nodeid != kMountPointNodeId &&
           t.parent_nodeid != 0 && !t.name.empty()) {
-        bool remotely_deleted = false;
+        // Never emit FUSE_NOTIFY_DELETE while `t.nodeid` remains live
+        // (non-stale) in OssFs's inode table, or when deletion is merely
+        // inferred from an IdPathCache miss (`try_is_cached_present() == 0`).
+        // On providers with `provider_allows_dups` (e.g. Google Drive),
+        // `IdPathCache::apply_remote_change()` evicts modified/newly-created
+        // entries on every change event; sending `fuse_lowlevel_notify_delete`
+        // marks the kernel's `struct inode` with `S_DEAD` (`IS_DEADDIR`), and
+        // reusing `t.nodeid` on a subsequent LOOKUP/READDIRPLUS permanently
+        // bricks the directory (empty readdir + ENOENT on mkdir/create).
+        // Use entry invalidation/expiration instead so the next LOOKUP
+        // revalidates remotely and cleanly retires truly deleted inodes.
+        bool cache_missing = false;
         if (!full_reset && is_cloud_drive_mode() && !t.full_path.empty()) {
           if (get_obj_store_direct()->try_is_cached_present(t.full_path) == 0) {
-            remotely_deleted = true;
+            cache_missing = true;
           }
         }
-        if (remotely_deleted) {
-          (void)notify_kernel_delete(t.parent_nodeid, t.nodeid, t.name);
-        } else {
-          reverse_invalidate_kernel_entry(
-              DentryView{t.parent_nodeid, t.nodeid, t.name},
-              /*expire_only=*/!full_reset);
-        }
+        reverse_invalidate_kernel_entry(
+            DentryView{t.parent_nodeid, t.nodeid, t.name},
+            /*expire_only=*/!full_reset && !cache_missing);
       }
     }
   }

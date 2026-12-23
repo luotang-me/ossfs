@@ -806,11 +806,27 @@ void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
           }
         }
         if (!suppress_list_attr) {
-          // The list probe reports permission and owner outside st; fold them in.
-          st.st_mode = (child_inode->get_mode() & ~kPermMask) |
-                       (oss_ent.mode() & kPermMask);
-          st.st_uid = oss_ent.uid();
-          st.st_gid = oss_ent.gid();
+          // Only HDFS listings populate authoritative POSIX mode/uid/gid on
+          // every ObjDirent (including legitimate 0000). OSS and CloudDrive
+          // listings default ObjDirent::mode/uid/gid to 0 when the backend
+          // does not carry per-entry POSIX metadata, so preserve the inode's
+          // current mode/uid/gid instead of clobbering permissions to 0000.
+          if (is_hdfs_mode()) {
+            st.st_mode = (child_inode->get_mode() & ~kPermMask) |
+                         (oss_ent.mode() & kPermMask);
+            st.st_uid = oss_ent.uid();
+            st.st_gid = oss_ent.gid();
+          } else {
+            const mode_t ent_perm = oss_ent.mode() & kPermMask;
+            if (is_cloud_drive_mode() && ent_perm != 0 &&
+                (ent_perm & 0222) == 0) {
+              st.st_mode = (child_inode->get_mode() & ~kPermMask) | ent_perm;
+            } else {
+              st.st_mode = child_inode->get_mode();
+            }
+            st.st_uid = child_inode->get_uid();
+            st.st_gid = child_inode->get_gid();
+          }
           try_update_inode_attr_from_list(child_inode, &st, oss_ent.etag());
         }
         // Add an extra lookup_cnt to prevent this child_inode from being
