@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "admin/uds_server.h"
+#include "common/jemalloc_helper.h"
 #include "common/utils.h"
 #include "fs.h"
 #include "metric/metrics.h"
@@ -44,6 +45,34 @@ std::string OssFs::process_uds_request(std::string_view action,
                                 static_cast<uint64_t>(expected_gen));
     }
     return "{\"error\":\"usage: nodetable-exact <nodeid> [expected_gen]\"}";
+  } else if (action == "cd-mem-prof") {
+    std::string p(param);
+    while (!p.empty() && p.front() == ' ') p.erase(p.begin());
+    while (!p.empty() && (p.back() == ' ' || p.back() == '\n' || p.back() == '\r')) {
+      p.pop_back();
+    }
+    std::string err;
+    if (p.empty() || p == "status") {
+      return JemallocHelper::format_prof_status_json();
+    } else if (p == "start" || p == "on") {
+      bool ok = JemallocHelper::set_prof_active(true, &err);
+      return std::string("{\"ok\":") + (ok ? "true" : "false") +
+             ",\"error\":\"" + err + "\",\"status\":" +
+             JemallocHelper::format_prof_status_json() + "}";
+    } else if (p == "stop" || p == "off") {
+      bool ok = JemallocHelper::set_prof_active(false, &err);
+      return std::string("{\"ok\":") + (ok ? "true" : "false") +
+             ",\"error\":\"" + err + "\",\"status\":" +
+             JemallocHelper::format_prof_status_json() + "}";
+    } else if (p.rfind("dump", 0) == 0) {
+      std::string path = (p.size() > 5) ? p.substr(5) : std::string();
+      std::string actual;
+      bool ok = JemallocHelper::dump_heap_profile(path, &actual, &err);
+      return std::string("{\"ok\":") + (ok ? "true" : "false") +
+             ",\"path\":\"" + actual + "\",\"error\":\"" + err +
+             "\",\"status\":" + JemallocHelper::format_prof_status_json() + "}";
+    }
+    return "{\"error\":\"usage: cd-mem-prof <status|start|stop|dump [path]>\"}";
   }
 
   std::string output = "Not supported for action \"" + std::string(action) +

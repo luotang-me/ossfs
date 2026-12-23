@@ -318,7 +318,15 @@ class IFileSystemFuseLL {
   // TODO: Mark functions below as pure virtual.
   virtual int mknod(uint64_t parent, std::string_view name, mode_t mode,
                     uid_t uid, gid_t gid, uint64_t *nodeid,
-                    struct stat *stbuf) {
+                    struct stat *stbuf, dev_t rdev = 0) {
+    (void)parent;
+    (void)name;
+    (void)mode;
+    (void)uid;
+    (void)gid;
+    (void)nodeid;
+    (void)stbuf;
+    (void)rdev;
     return -ENOSYS;
   }
 

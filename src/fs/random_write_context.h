@@ -107,6 +107,39 @@ class ChunkMap {
   std::unordered_set<uint64_t> loaded_chunks_;
 };
 
+// P17 (P0-3): Ref-counted background pre-upload MPU session shared between
+// RandomWriteContext and in-flight IdlePreuploadScheduler tasks so tasks never
+// dangle after truncate/close and flush_multipart() can claim the live upload
+// context and skip re-uploading unchanged pre-uploaded parts.
+struct PreuploadSession {
+  std::mutex mu;
+  void *mpu_ctx = nullptr;
+  uint64_t part_size = 0;
+  std::string upload_path;
+  std::atomic<bool> cancelled{false};
+  std::atomic<uint32_t> inflight{0};
+  std::function<void(void *)> abort_fn;
+
+  ~PreuploadSession() {
+    void *ctx = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      ctx = mpu_ctx;
+      mpu_ctx = nullptr;
+    }
+    if (ctx && abort_fn) {
+      abort_fn(ctx);
+    }
+  }
+
+  void *claim_mpu_ctx() {
+    std::lock_guard<std::mutex> lk(mu);
+    void *ctx = mpu_ctx;
+    mpu_ctx = nullptr;
+    return ctx;
+  }
+};
+
 // All access to RandomWriteContext is serialized by the owning inode's
 // lock; no internal synchronization needed.
 struct RandomWriteContext {
@@ -114,6 +147,10 @@ struct RandomWriteContext {
   RandomWriteContext(const RandomWriteContext &) = delete;
   RandomWriteContext &operator=(const RandomWriteContext &) = delete;
   ~RandomWriteContext() {
+    if (preupload_session) {
+      preupload_session->cancelled.store(true, std::memory_order_release);
+      preupload_session.reset();
+    }
     if (staging_fd >= 0) ::close(staging_fd);
   }
 
@@ -154,12 +191,19 @@ struct RandomWriteContext {
   photon::Executor *stream_executor = nullptr;
   IObjStore *stream_store = nullptr;
 
-  // P16-B2: Idle pre-upload & part version tracking for OssRandomWriter
-  // (3-full-part threshold background pre-upload + partial-rewrite invalidation).
+  // P16-B2 / P17 (P0-3): Idle pre-upload & part version tracking for
+  // OssRandomWriter (3-full-part threshold real background UploadPart +
+  // partial-rewrite invalidation + flush_multipart() ETag reuse).
   std::shared_ptr<PartVersionTracker> part_versions =
       std::make_shared<PartVersionTracker>();
   std::unordered_set<uint32_t> preupload_submitted_parts;
+  std::shared_ptr<PreuploadSession> preupload_session;
+  uint64_t preupload_reused_parts = 0;
   uint64_t clean_chunk_cache_reuses = 0;
+  // P19 (P2-4): Staging WRITE_THROUGH page-cache capping tracker.
+  uint64_t wt_unflushed_bytes = 0;
+  off_t wt_window_start = 0;
+  uint64_t wt_flushes = 0;
 
   // Coordination for out-of-order concurrent pwrite() threads waiting up to
   // stream_write_wait_ms for preceding sequential chunks to advance

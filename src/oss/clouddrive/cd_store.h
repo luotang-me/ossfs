@@ -294,6 +294,13 @@ struct CloudDriveShared {
   // P16-B1: Zero-HEAD Create->Open receipt baseline & single-link evidence.
   ImmediateCreateBaseline create_baseline;
   SingleLinkEvidenceCache single_link_evidence;
+  // P17 (P0-3): Always-on lazy directory st_nlink tracker & Copy+Delete rename
+  // ETag handoff map shared across per-vCPU CloudDriveStore instances.
+  DirectoryNlinkTracker dir_nlink_tracker;
+  // P18 (P1-9): 30s parent-directory metadata mutation coalescer.
+  ParentDirMetaCoalescer parent_dir_coalescer;
+  std::mutex rename_etag_mu;
+  std::unordered_map<std::string, std::string> rename_etags;
 
   void record_pending_invalidation(const std::string &path);
   bool drain_pending_invalidations(std::vector<std::string> *paths);
@@ -548,6 +555,8 @@ class CloudDriveStore : public IObjStore {
 
   int get_symlink(std::string_view path, std::string &target) override;
   ssize_t put_symlink(std::string_view path, std::string_view target) override;
+  int mknod_object(std::string_view path, mode_t mode, dev_t rdev, uid_t uid,
+                   gid_t gid) override;
   int create_hardlink(std::string_view src_path, std::string_view dst_path,
                       uint32_t *nlink_out = nullptr) override;
 
@@ -605,9 +614,13 @@ class CloudDriveStore : public IObjStore {
 
   int set_times(std::string_view path, int64_t mtime_ms,
                 int64_t atime_ms) override;
-  // Synchronous metadata timestamp flush invoked by MetadataWritebackCache
-  // worker thread (P4-4).
+  int set_permission(std::string_view path, mode_t mode) override;
+  int set_owner(std::string_view path, uid_t uid, gid_t gid,
+                int to_set) override;
+  // Synchronous metadata timestamp / full-delta flush invoked by
+  // MetadataWritebackCache worker thread (P4-4 / P17 P0-3).
   int flush_times_sync(const std::string &norm, int64_t mtime_ms);
+  int flush_full_meta_sync(const std::string &norm, const FullMetaDelta &delta);
 
   int statfs(struct statvfs *stbuf) override;
 
@@ -635,6 +648,13 @@ class CloudDriveStore : public IObjStore {
   bool try_get_cached_btime(std::string_view path,
                             struct timespec *btime_out) override;
   int try_is_cached_present(std::string_view path) override;
+  int stat_for_open(std::string_view path, struct stat *buf, std::string *etag,
+                    bool *has_posix_mode = nullptr,
+                    bool *has_posix_owner = nullptr) override;
+  bool consume_last_rename_etag(std::string_view dst_path,
+                                std::string *etag_out) override;
+  bool get_multipart_part_etag(void *context, int part_number,
+                               std::string *etag_out) override;
 
  private:
   std::string canonicalize_path(std::string_view path,
@@ -695,8 +715,19 @@ class CloudDriveStore : public IObjStore {
   void wait_for_preceding_direct_read(const std::string &norm, uint64_t offset);
   void maybe_record_discovered_md5(const std::string &norm,
                                    const DriveItem &item);
-  // P6-2: Lazily restores hardlink group state from remote HEAD headers and
-  // propagates writes across all hardlink peer aliases in sorted key order.
+  // P6-2 / P17 (P0-9): Lazily restores hardlink group state from remote HEAD
+  // headers, normalizes S3 anchor keys to canonical POSIX paths, redirects
+  // alias metadata operations to the data-bearing anchor under GroupLockManager,
+  // and propagates updated metadata caches across all hardlink peers.
+  std::string anchor_key_to_norm_path(std::string_view anchor_key) const;
+  int resolve_hardlink_meta_target(const std::string &norm,
+                                   DriveItem *orig_item,
+                                   std::string *target_norm_out,
+                                   DriveItem *target_item_out,
+                                   std::string *group_id_out);
+  void propagate_hardlink_meta_cache(const std::string &target_norm,
+                                     const std::string &orig_norm,
+                                     const DriveItem &updated);
   void maybe_restore_hardlink_meta(const std::string &norm,
                                    const DriveItem &item);
   void sync_hardlink_peers_after_write(const std::string &written_norm,

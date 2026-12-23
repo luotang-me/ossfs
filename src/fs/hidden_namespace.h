@@ -261,6 +261,16 @@ class UnlinkIntentJournal {
     return out;
   }
 
+  bool is_open() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return !path_.empty();
+  }
+
+  std::string path() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return path_;
+  }
+
   // Compacts/truncates the journal once all pending intents are swept.
   void truncate_clean() {
     std::lock_guard<std::mutex> lk(mu_);
@@ -274,6 +284,7 @@ class UnlinkIntentJournal {
 
  private:
   bool append_line(const char *tag, std::string_view key) {
+    while (!key.empty() && key.front() == '/') key.remove_prefix(1);
     std::lock_guard<std::mutex> lk(mu_);
     if (path_.empty() || key.empty()) return false;
     int fd = ::open(path_.c_str(), O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC,
@@ -301,6 +312,8 @@ class HiddenDeleteQueue {
  public:
   static constexpr uint64_t kInitialBackoffMs = 1000;
   static constexpr uint64_t kMaxBackoffMs = 30000;
+  static constexpr uint64_t kForbiddenFreezeMs = 60000;
+  static constexpr uint64_t kDefaultUmountBudgetMs = 3000;
   static constexpr uint32_t kDefaultMaxRetries = 12;
 
   struct Item {
@@ -315,6 +328,7 @@ class HiddenDeleteQueue {
     uint64_t deleted = 0;
     uint64_t retries = 0;
     uint64_t abandoned = 0;
+    uint64_t forbidden_freezes = 0;
   };
 
   static uint64_t backoff_ms_for_attempt(uint32_t failed_attempts) {
@@ -339,8 +353,34 @@ class HiddenDeleteQueue {
     enqueued_.fetch_add(1, std::memory_order_relaxed);
   }
 
+  // Replays all uncommitted PREPAREd hidden keys from the attached
+  // UnlinkIntentJournal (without duplicating PREPARE records) and runs one
+  // immediate delete pass.
+  size_t replay_from_journal(
+      const std::function<int(const std::string &)> &delete_fn,
+      uint64_t override_now_ms = 0) {
+    std::vector<std::string> uncommitted;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!journal_ || !journal_->is_open()) return 0;
+      uncommitted = journal_->recover_uncommitted();
+      if (uncommitted.empty()) return 0;
+      const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+      std::unordered_set<std::string> already_queued;
+      for (const auto &it : queue_) already_queued.insert(it.hidden_key);
+      for (auto &k : uncommitted) {
+        if (already_queued.insert(k).second) {
+          queue_.push_back(Item{std::move(k), 0, now});
+          enqueued_.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+    return delete_fn ? process_due(delete_fn, override_now_ms) : 0;
+  }
+
   // Processes all due entries (`next_retry_ms <= now`) using `delete_fn`,
-  // re-queuing transient failures with 1s..30s exponential backoff.
+  // re-queuing transient failures with 1s..30s exponential backoff and applying
+  // a 60s freeze backoff on HTTP 403 (-EACCES/-EPERM).
   // Returns number of objects successfully deleted in this pass.
   size_t process_due(const std::function<int(const std::string &)> &delete_fn,
                      uint64_t override_now_ms = 0,
@@ -374,7 +414,12 @@ class HiddenDeleteQueue {
       } else {
         it.attempts++;
         if (it.attempts < max_retries) {
-          it.next_retry_ms = now + backoff_ms_for_attempt(it.attempts);
+          if (r == -EACCES || r == -EPERM) {
+            it.next_retry_ms = now + kForbiddenFreezeMs;
+            forbidden_freezes_.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            it.next_retry_ms = now + backoff_ms_for_attempt(it.attempts);
+          }
           retries_.fetch_add(1, std::memory_order_relaxed);
           std::lock_guard<std::mutex> lk(mu_);
           queue_.push_back(std::move(it));
@@ -386,10 +431,15 @@ class HiddenDeleteQueue {
     return ok_cnt;
   }
 
-  // Clean-umount sweep: attempts immediate deletion of ALL queued hidden keys
-  // (ignoring retry timers) and truncates the intent journal if fully drained.
+  // Clean-umount sweep with bounded budget (default 3s, P0-10): attempts
+  // immediate deletion of queued hidden keys while within `budget_ms`. If the
+  // budget expires before draining all keys, re-queues untouched keys and
+  // PRESERVES the UnlinkIntentJournal (never truncating uncommitted intents).
   size_t sweep_all_on_umount(
-      const std::function<int(const std::string &)> &delete_fn) {
+      const std::function<int(const std::string &)> &delete_fn,
+      uint64_t budget_ms = kDefaultUmountBudgetMs,
+      bool *timed_out_out = nullptr) {
+    if (timed_out_out) *timed_out_out = false;
     if (!delete_fn) return 0;
     std::vector<Item> all;
     {
@@ -399,9 +449,18 @@ class HiddenDeleteQueue {
         queue_.pop_front();
       }
     }
+    const uint64_t start_ms = now_ms();
     size_t ok_cnt = 0;
     bool all_ok = true;
-    for (auto &it : all) {
+    bool timed_out = false;
+    size_t idx = 0;
+    for (; idx < all.size(); ++idx) {
+      if (budget_ms > 0 && idx > 0 && (now_ms() - start_ms) >= budget_ms) {
+        timed_out = true;
+        all_ok = false;
+        break;
+      }
+      auto &it = all[idx];
       int r = delete_fn(it.hidden_key);
       if (r == 0 || r == -ENOENT) {
         ok_cnt++;
@@ -411,6 +470,21 @@ class HiddenDeleteQueue {
       } else {
         all_ok = false;
       }
+      if (budget_ms > 0 && (now_ms() - start_ms) >= budget_ms &&
+          idx + 1 < all.size()) {
+        timed_out = true;
+        all_ok = false;
+        ++idx;
+        break;
+      }
+    }
+    if (timed_out) {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (; idx < all.size(); ++idx) {
+        queue_.push_back(std::move(all[idx]));
+      }
+      if (timed_out_out) *timed_out_out = true;
+      return ok_cnt;
     }
     if (all_ok) {
       std::lock_guard<std::mutex> lk(mu_);
@@ -427,6 +501,7 @@ class HiddenDeleteQueue {
         deleted_.load(std::memory_order_relaxed),
         retries_.load(std::memory_order_relaxed),
         abandoned_.load(std::memory_order_relaxed),
+        forbidden_freezes_.load(std::memory_order_relaxed),
     };
   }
 
@@ -445,6 +520,7 @@ class HiddenDeleteQueue {
   std::atomic<uint64_t> deleted_{0};
   std::atomic<uint64_t> retries_{0};
   std::atomic<uint64_t> abandoned_{0};
+  std::atomic<uint64_t> forbidden_freezes_{0};
 };
 
 // Handoff cache for Copy+Delete fallback rename ETags (`AcceptRenameCopyETag`):

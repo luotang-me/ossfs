@@ -21,3 +21,10 @@
 #include <fuse3/fuse.h>
 #include <fuse3/fuse_common.h>
 #include <fuse3/fuse_lowlevel.h>
+
+#ifndef FUSE_SET_ATTR_CTIME
+#define FUSE_SET_ATTR_CTIME (1 << 10)
+#endif
+#ifndef FUSE_SET_ATTR_KILL_SUIDGID
+#define FUSE_SET_ATTR_KILL_SUIDGID (1 << 11)
+#endif

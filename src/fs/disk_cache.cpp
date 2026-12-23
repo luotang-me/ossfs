@@ -19,6 +19,9 @@
 #include <photon/thread/thread.h>
 #include <sys/xattr.h>
 
+#include <mutex>
+#include <unordered_map>
+
 #include "common/fault_injector.h"
 #include "common/macros.h"
 #include "common/utils.h"
@@ -103,6 +106,9 @@ class DiskCacheStore : public ICacheStore {
 
   photon::mutex write_mutex_;
   bool serialize_writes_ = false;
+  // P19 (P2-1): Per-4KiB-page dual-CRC32C verification map (header + data).
+  mutable std::mutex crc_mu_;
+  std::unordered_map<uint32_t, DiskCachePageHeader> page_crcs_;
 };
 
 int DiskCacheStore::init(const CacheKey &key) {
@@ -212,7 +218,34 @@ ssize_t DiskCacheStore::pread(char *buf, off_t offset, size_t count) {
   iovec iov{buf, count};
   auto ret = DO_DISKCACHE_REQUEST(this, local_store_->try_preadv2, &iov, 1,
                                   offset, RW_V2_CACHE_ONLY);
-  return ret.refill_size == 0 ? ret.size : -ENOENT;
+  if (ret.refill_size != 0) return -ENOENT;
+  if (ret.size > 0 && count > 0) {
+    constexpr size_t kPg = DiskCachePageCrcVerifier::kDefaultPageSize;
+    const uint64_t start = static_cast<uint64_t>(offset);
+    const uint64_t end = start + static_cast<uint64_t>(ret.size);
+    const uint64_t first_aligned = ((start + kPg - 1) / kPg) * kPg;
+    std::lock_guard<std::mutex> clk(crc_mu_);
+    for (uint64_t pos = first_aligned; pos + kPg <= end; pos += kPg) {
+      uint32_t pidx = static_cast<uint32_t>(pos / kPg);
+      auto it = page_crcs_.find(pidx);
+      if (it == page_crcs_.end()) continue;
+      auto vr = DiskCachePageCrcVerifier::verify_page(
+          it->second, pidx, buf + (pos - start), static_cast<uint32_t>(kPg));
+      if (vr != DiskCachePageCrcVerifier::VerifyResult::kOk) {
+        DiskCachePageCrcVerifier::global_corruptions_detected().fetch_add(
+            1, std::memory_order_relaxed);
+        page_crcs_.erase(it);
+        LOG_ERROR(
+            "DiskCacheStore dual-CRC32C corruption detected on page ` (err=`); "
+            "evicting corrupted page for clean remote refetch",
+            pidx, static_cast<int>(vr));
+        return -ENOENT;
+      }
+      DiskCachePageCrcVerifier::global_pages_verified().fetch_add(
+          1, std::memory_order_relaxed);
+    }
+  }
+  return ret.size;
 }
 
 std::pair<off_t, size_t> DiskCacheStore::query_refill_range(off_t offset,
@@ -226,6 +259,10 @@ std::pair<off_t, size_t> DiskCacheStore::query_refill_range(off_t offset,
 
 void DiskCacheStore::drop(const CacheKey &key, bool /* force */) {
   photon::scoped_rwlock l(store_lock_, photon::WLOCK);
+  {
+    std::lock_guard<std::mutex> clk(crc_mu_);
+    page_crcs_.clear();
+  }
   if (likely(local_store_ != nullptr)) {
     auto cache_pool = get_env()->get_disk_cache_pool();
     DO_DISKCACHE_REQUEST(this, cache_pool->evict,
@@ -299,6 +336,35 @@ void DiskCacheStore::release_write_buffer(const RangeBuffer &range_buffer,
   if (ret != static_cast<ssize_t>(buffer.sum())) {
     LOG_WARN("Failed to write buffer, offset: `, count: `, ret: `, errno: `",
              range_buffer.offset, range_buffer.count, ret, errno);
+  } else if (ret > 0) {
+    // P19 (P2-1): Record dual-CRC32C headers for every full 4 KiB page written.
+    constexpr size_t kPg = DiskCachePageCrcVerifier::kDefaultPageSize;
+    uint64_t cur_off = static_cast<uint64_t>(range_buffer.offset);
+    std::lock_guard<std::mutex> clk(crc_mu_);
+    for (size_t i = 0; i < buffer.iovcnt(); ++i) {
+      const char *base = static_cast<const char *>(buffer[i].iov_base);
+      size_t len = buffer[i].iov_len;
+      size_t p = 0;
+      if ((cur_off % kPg) != 0) {
+        size_t skip = kPg - (cur_off % kPg);
+        if (skip >= len) {
+          cur_off += len;
+          continue;
+        }
+        p += skip;
+        cur_off += skip;
+      }
+      while (p + kPg <= len) {
+        uint32_t pidx = static_cast<uint32_t>(cur_off / kPg);
+        page_crcs_[pidx] = DiskCachePageCrcVerifier::build_header(
+            pidx, base + p, static_cast<uint32_t>(kPg));
+        DiskCachePageCrcVerifier::global_pages_hashed().fetch_add(
+            1, std::memory_order_relaxed);
+        p += kPg;
+        cur_off += kPg;
+      }
+      cur_off += (len - p);
+    }
   }
 }
 

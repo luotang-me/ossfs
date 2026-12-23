@@ -722,13 +722,53 @@ int CloudDriveConfig::finalize(std::string *error) {
     if (s3_region.empty()) {
       s3_region = region.empty() ? "us-east-1" : region;
     }
-    if (s3_access_key.empty()) {
-      *error = "\"s3_access_key\" is required for S3";
+    // P17 (P0-7): Adopt IRSA/OIDC environment variables when no static or
+    // explicit dynamic credential source was specified.
+    if (s3_access_key.empty() && s3_credentials_file.empty() &&
+        s3_web_identity_token_file.empty() && s3_role_arn.empty() &&
+        !s3_use_imdsv2) {
+      const char *env_tok = std::getenv("AWS_WEB_IDENTITY_TOKEN_FILE");
+      const char *env_arn = std::getenv("AWS_ROLE_ARN");
+      if (env_tok && env_tok[0] != '\0' && env_arn && env_arn[0] != '\0') {
+        s3_web_identity_token_file = env_tok;
+        s3_role_arn = env_arn;
+      }
+    }
+    if (!s3_web_identity_token_file.empty() != !s3_role_arn.empty()) {
+      *error =
+          "\"s3_web_identity_token_file\" and \"s3_role_arn\" must both be set";
       return -EINVAL;
     }
-    if (s3_secret_key.empty()) {
-      *error = "\"s3_secret_key\" is required for S3";
-      return -EINVAL;
+    const bool has_oidc =
+        !s3_web_identity_token_file.empty() && !s3_role_arn.empty();
+    if (has_oidc) {
+      if (s3_role_session_name.empty()) {
+        s3_role_session_name = "ossfs2-session";
+      }
+      if (s3_sts_endpoint.empty()) {
+        s3_sts_endpoint = "https://sts." + s3_region + ".amazonaws.com";
+      } else {
+        s3_sts_endpoint = strip_trailing_slash(s3_sts_endpoint);
+      }
+    }
+    if (s3_use_imdsv2) {
+      if (s3_imds_endpoint.empty()) {
+        s3_imds_endpoint = "http://169.254.169.254";
+      } else {
+        s3_imds_endpoint = strip_trailing_slash(s3_imds_endpoint);
+      }
+    }
+    const bool has_dynamic_creds =
+        !s3_credentials_file.empty() || has_oidc || s3_use_imdsv2;
+    if (!has_dynamic_creds) {
+      if (s3_access_key.empty()) {
+        *error = "\"s3_access_key\" is required for S3";
+        return -EINVAL;
+      }
+      if (s3_secret_key.empty()) {
+        *error = "\"s3_secret_key\" is required for S3";
+        return -EINVAL;
+      }
     }
   } else {
     std::string auth_host, graph_origin, canon_region;
@@ -1235,6 +1275,32 @@ std::string CloudDriveConfig::to_json() const {
     if (!s3_credentials_file.empty()) {
       lines.push_back(field("s3_credentials_file", s3_credentials_file));
     }
+    if (s3_cred_reload_interval_sec > 0) {
+      lines.push_back(
+          num("s3_cred_reload_interval_sec", s3_cred_reload_interval_sec));
+    }
+    if (!s3_web_identity_token_file.empty()) {
+      lines.push_back(
+          field("s3_web_identity_token_file", s3_web_identity_token_file));
+    }
+    if (!s3_role_arn.empty()) {
+      lines.push_back(field("s3_role_arn", s3_role_arn));
+    }
+    if (!s3_role_session_name.empty()) {
+      lines.push_back(field("s3_role_session_name", s3_role_session_name));
+    }
+    if (!s3_sts_endpoint.empty()) {
+      lines.push_back(field("s3_sts_endpoint", s3_sts_endpoint));
+    }
+    if (s3_use_imdsv2) {
+      lines.push_back(boolean("s3_use_imdsv2", true));
+    }
+    if (!s3_imds_endpoint.empty()) {
+      lines.push_back(field("s3_imds_endpoint", s3_imds_endpoint));
+    }
+    if (!s3_imds_role_name.empty()) {
+      lines.push_back(field("s3_imds_role_name", s3_imds_role_name));
+    }
     if (async_meta_writeback) {
       lines.push_back(boolean("async_meta_writeback", true));
     }
@@ -1262,6 +1328,18 @@ std::string CloudDriveConfig::to_json() const {
     }
     if (!s3_sse_c_key_md5.empty()) {
       lines.push_back(field("s3_sse_c_key_md5", s3_sse_c_key_md5));
+    }
+    if (!s3_storage_class.empty()) {
+      lines.push_back(field("s3_storage_class", s3_storage_class));
+    }
+    if (s3_reject_versioned_bucket) {
+      lines.push_back(boolean("s3_reject_versioned_bucket", true));
+    }
+    if (!s3_symlink_mode.empty() && s3_symlink_mode != "compat") {
+      lines.push_back(field("s3_symlink_mode", s3_symlink_mode));
+    }
+    if (s3_fast_fail_sec > 0) {
+      lines.push_back(num("s3_fast_fail_sec", s3_fast_fail_sec));
     }
   }
   if (!upload_base_url.empty())
@@ -2180,6 +2258,15 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
     c.s3_preserve_http_meta_on_replace =
         json_bool(doc["s3_preserve_http_meta_on_replace"], true);
     c.s3_credentials_file = json_str(doc["s3_credentials_file"]);
+    c.s3_cred_reload_interval_sec = static_cast<uint64_t>(
+        std::max<int64_t>(0, json_int(doc["s3_cred_reload_interval_sec"], 0)));
+    c.s3_web_identity_token_file = json_str(doc["s3_web_identity_token_file"]);
+    c.s3_role_arn = json_str(doc["s3_role_arn"]);
+    c.s3_role_session_name = json_str(doc["s3_role_session_name"]);
+    c.s3_sts_endpoint = json_str(doc["s3_sts_endpoint"]);
+    c.s3_use_imdsv2 = json_bool(doc["s3_use_imdsv2"], false);
+    c.s3_imds_endpoint = json_str(doc["s3_imds_endpoint"]);
+    c.s3_imds_role_name = json_str(doc["s3_imds_role_name"]);
     c.async_meta_writeback = json_bool(doc["async_meta_writeback"], false);
     c.s3_complete_dir_cache = json_bool(doc["s3_complete_dir_cache"], false);
     c.s3_checksum_mode = json_str(doc["s3_checksum_mode"], "none");
@@ -2191,6 +2278,15 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
     c.s3_sse_c_key = json_str(doc["s3_sse_c_key"]);
     c.s3_sse_c_key_file = json_str(doc["s3_sse_c_key_file"]);
     c.s3_sse_c_key_md5 = json_str(doc["s3_sse_c_key_md5"]);
+    c.s3_storage_class = json_str(doc["s3_storage_class"]);
+    c.s3_reject_versioned_bucket =
+        json_bool(doc["s3_reject_versioned_bucket"], false);
+    c.s3_symlink_mode = to_lower_ascii(json_str(doc["s3_symlink_mode"], "compat"));
+    if (c.s3_symlink_mode != "compat" && c.s3_symlink_mode != "native") {
+      c.s3_symlink_mode = "compat";
+    }
+    c.s3_fast_fail_sec = static_cast<uint64_t>(
+        std::max<int64_t>(0, json_int(doc["s3_fast_fail_sec"], 0)));
   }
   c.peer_cache_bypass_slow_ms = static_cast<uint64_t>(std::max<int64_t>(
       5, json_int(doc["peer_cache_bypass_slow_ms"], 80)));

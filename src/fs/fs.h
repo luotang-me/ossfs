@@ -174,6 +174,13 @@ struct OssFsOptions {
   mode_t file_mode = 0644;
   bool has_umask = false;
   mode_t umask = 0;
+  // P19 (P2-4): Mountpoint-specific umask, escape_permission, and staging
+  // WRITE_THROUGH mode (periodic fdatasync + POSIX_FADV_DONTNEED).
+  bool has_mp_umask = false;
+  mode_t mp_umask = 0;
+  bool escape_permission = false;
+  bool staging_write_through = false;
+  uint64_t staging_write_through_bytes = 4ULL * 1024 * 1024;
   uint64_t open_cache_sec = 0;
   bool readonly = false;
 
@@ -308,7 +315,8 @@ class OssFs : public IFileSystemFuseLL {
   int fallocate(uint64_t nodeid, off_t offset, off_t length, void *fh) override;
 
   int mknod(uint64_t parent, std::string_view name, mode_t mode, uid_t uid,
-            gid_t gid, uint64_t *nodeid, struct stat *stbuf) override;
+            gid_t gid, uint64_t *nodeid, struct stat *stbuf,
+            dev_t rdev = 0) override;
 
   int flock(uint64_t nodeid, void *fh, int op, uint64_t lock_owner) override;
 
@@ -397,10 +405,17 @@ class OssFs : public IFileSystemFuseLL {
   }
   const MountHiddenNamespace &hidden_namespace() const { return hidden_ns_; }
   OverwriteRetentionTable &overwrite_retention() { return overwrite_retention_; }
+  UnlinkIntentJournal &unlink_intent_journal() { return unlink_intent_journal_; }
   HiddenDeleteQueue &hidden_delete_queue() { return hidden_delete_queue_; }
   RenameCopyEtagHandoff &rename_copy_etag_handoff() {
     return rename_copy_etag_handoff_;
   }
+  NodeAdmissionQueue &node_admission_queue() { return node_admission_queue_; }
+  bool init_unlink_intent_journal(const std::string &path) {
+    return unlink_intent_journal_.open(path);
+  }
+  size_t drain_hidden_deletes_once();
+  size_t replay_unlink_intent_journal_once();
   double consume_lookup_negative_ttl_clamp_sec() const override {
     double v = tls_lookup_neg_ttl_clamp_sec();
     tls_lookup_neg_ttl_clamp_sec() = -1.0;
@@ -496,12 +511,24 @@ class OssFs : public IFileSystemFuseLL {
   }
 
  private:
-  void add_new_inode_to_global_map(Inode *inode) {
+  bool reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
+                            NodeBudgetReservation *res_out);
+  bool ensure_hidden_namespace_dir_ready();
+
+  void add_new_inode_to_global_map(Inode *inode,
+                                   NodeBudgetReservation *res = nullptr) {
     bool inserted = global_inodes_map_.emplace(inode->nodeid, inode).second;
     if (inserted) {
-      NodeTableBudget::global().account_added(
-          1, sizeof(FileInode) + inode->name.size() + 64);
+      if (res && res->active) {
+        NodeTableBudget::global().commit_pending(res);
+      } else {
+        NodeTableBudget::global().account_added(
+            1, sizeof(FileInode) + inode->name.size() + 64);
+      }
     } else {
+      if (res && res->active) {
+        NodeTableBudget::global().cancel_pending(res);
+      }
       global_inodes_map_[inode->nodeid] = inode;
     }
   }
@@ -513,6 +540,7 @@ class OssFs : public IFileSystemFuseLL {
                      (it->second ? it->second->name.size() : 0) + 64;
       global_inodes_map_.erase(it);
       NodeTableBudget::global().release_active(1, est);
+      (void)node_admission_queue_.on_capacity_released();
     }
   }
 
@@ -550,6 +578,9 @@ class OssFs : public IFileSystemFuseLL {
   // parsed into CompactEtag exactly once here. Pass etag == nullptr when the
   // caller does not need the etag.
   int stat_remote(std::string_view path, struct stat *stbuf, CompactEtag *etag);
+  int stat_remote_for_open(std::string_view path, struct stat *stbuf,
+                           CompactEtag *etag, bool *has_posix_mode,
+                           bool *has_posix_owner);
 
   int lookup_get_remote_attr(DirInode *parent_inode, std::string_view name,
                              const std::string &full_path, struct stat *stbuf,
@@ -771,13 +802,28 @@ class OssFs : public IFileSystemFuseLL {
   void apply_remote_stat(Inode *inode, const struct stat *stbuf,
                          const CompactEtag &remote_etag) {
     refresh_inode_etag(inode, stbuf, remote_etag);
+    if (!inode->posix_ext &&
+        (stbuf->st_mode != Attribute::get_default_full_mode(inode->type) ||
+         stbuf->st_uid != Attribute::DEFAULT_UID ||
+         stbuf->st_gid != Attribute::DEFAULT_GID ||
+         stbuf->st_rdev != 0 ||
+         (stbuf->st_atim.tv_sec != 0 &&
+          stbuf->st_atim.tv_sec != stbuf->st_mtim.tv_sec))) {
+      inode->ensure_posix_ext();
+    }
     inode->set_mode(stbuf->st_mode);
     inode->set_uid(stbuf->st_uid);
     inode->set_gid(stbuf->st_gid);
+    inode->set_rdev(stbuf->st_rdev);
+    if (stbuf->st_nlink > 0) {
+      inode->cached_nlink = static_cast<uint32_t>(stbuf->st_nlink);
+    }
     inode->update_attr(stbuf->st_size, stbuf->st_mtim, stbuf->st_atim);
     resync_randwrite_remote_size(inode);
   }
 
+  void maybe_clear_suid_sgid_after_write(uint64_t nodeid,
+                                         IFileHandleFuseLL *file_handle);
   const CompactEtag &get_inode_etag(const Inode *inode) {
     static const CompactEtag kEmptyEtag;
     if (!inode->is_file()) return kEmptyEtag;
@@ -991,16 +1037,20 @@ class OssFs : public IFileSystemFuseLL {
 
   std::atomic<uint64_t> xattr_empty_fastpath_hits_{0};
   std::atomic<uint64_t> dir_name_cache_negative_hits_{0};
+  DirectoryNameCacheBudget dir_name_budget_;
   static double &tls_lookup_neg_ttl_clamp_sec() {
     thread_local double clamp = -1.0;
     return clamp;
   }
   XAttrCache xattr_cache_;
   MountHiddenNamespace hidden_ns_;
+  std::atomic<bool> hidden_ns_dir_ready_{false};
+  std::atomic<bool> unlink_journal_replayed_{false};
   OverwriteRetentionTable overwrite_retention_;
   UnlinkIntentJournal unlink_intent_journal_;
   HiddenDeleteQueue hidden_delete_queue_;
   RenameCopyEtagHandoff rename_copy_etag_handoff_;
+  NodeAdmissionQueue node_admission_queue_{&NodeTableBudget::global()};
   mutable std::shared_mutex fuse_transport_mu_;
   IFuseTransport *fuse_transport_ = nullptr;
   AsyncTaskManager *async_task_manager_ = nullptr;

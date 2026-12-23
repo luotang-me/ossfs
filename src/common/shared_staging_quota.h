@@ -53,6 +53,36 @@ class SharedStagingQuota {
   };
 
   using EvictCallback = std::function<uint64_t(EvictPhase, uint64_t target_bytes)>;
+  using WakeCallback = std::function<void(bool granted)>;
+
+  // P18 (P1-8): RAII QuotaNotificationScope collects waiter wakeups under mu_
+  // and dispatches them strictly AFTER mu_ is unlocked (preventing deadlock
+  // when a waiter's completion callback re-enters SharedStagingQuota).
+  class NotificationScope {
+   public:
+    NotificationScope() = default;
+    ~NotificationScope() { dispatch(); }
+    NotificationScope(const NotificationScope &) = delete;
+    NotificationScope &operator=(const NotificationScope &) = delete;
+
+    void add(WakeCallback cb, bool granted) {
+      if (cb) pending_.emplace_back(std::move(cb), granted);
+    }
+    void mark_cv_notify() { notify_cv_ = true; }
+    bool should_notify_cv() const { return notify_cv_; }
+
+    void dispatch() {
+      auto local = std::move(pending_);
+      pending_.clear();
+      for (auto &item : local) {
+        item.first(item.second);
+      }
+    }
+
+   private:
+    std::vector<std::pair<WakeCallback, bool>> pending_;
+    bool notify_cv_ = false;
+  };
 
   struct Snapshot {
     uint64_t total_limit_bytes = 0;
@@ -72,10 +102,12 @@ class SharedStagingQuota {
       : total_limit_bytes_(total_limit_bytes) {}
 
   void set_total_limit(uint64_t total_limit_bytes) {
+    NotificationScope notif;
     {
       std::lock_guard<std::mutex> lk(mu_);
       total_limit_bytes_ = total_limit_bytes;
       update_hysteresis_locked();
+      satisfy_async_waiters_locked(&notif);
     }
     wait_cv_.notify_all();
   }
@@ -107,6 +139,7 @@ class SharedStagingQuota {
   // staging FDs still holding disk blocks after unmount), those bytes stay
   // accounted in `orphan_bytes_` until `release_orphan_bytes()` is invoked.
   void leave(const std::string &mount_id, uint64_t retain_as_orphan_bytes = 0) {
+    NotificationScope notif;
     {
       std::lock_guard<std::mutex> lk(mu_);
       auto it = mounts_.find(mount_id);
@@ -117,13 +150,24 @@ class SharedStagingQuota {
       total_used_bytes_ =
           (total_used_bytes_ >= freed) ? (total_used_bytes_ - freed) : 0;
       mounts_.erase(it);
+      // Cancel any queued async waiters belonging to the leaving mount.
+      for (auto wit = async_waiters_.begin(); wit != async_waiters_.end();) {
+        if (wit->mount_id == mount_id) {
+          notif.add(std::move(wit->cb), false);
+          wit = async_waiters_.erase(wit);
+        } else {
+          ++wit;
+        }
+      }
       update_hysteresis_locked();
+      satisfy_async_waiters_locked(&notif);
     }
     wait_cv_.notify_all();
   }
 
   void release_orphan_bytes(uint64_t bytes) {
     if (bytes == 0) return;
+    NotificationScope notif;
     {
       std::lock_guard<std::mutex> lk(mu_);
       uint64_t dec = std::min(bytes, orphan_bytes_);
@@ -131,8 +175,50 @@ class SharedStagingQuota {
       total_used_bytes_ =
           (total_used_bytes_ >= dec) ? (total_used_bytes_ - dec) : 0;
       update_hysteresis_locked();
+      satisfy_async_waiters_locked(&notif);
     }
     wait_cv_.notify_all();
+  }
+
+  // P18 (P1-8): Writable open admission is never implicitly capped by
+  // `quota / PartSize`; quota is demand-allocated only when parts/blocks write.
+  bool can_open_for_write(const std::string &mount_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return mounts_.count(mount_id) != 0;
+  }
+
+  // P18 (P1-8): Event-driven non-blocking async quota acquisition. If capacity
+  // is immediately available, invokes `on_granted(true)` after releasing mu_;
+  // otherwise queues waiter and invokes `on_granted(true)` via NotificationScope
+  // as soon as release() frees enough bytes (safe if callback re-enters quota).
+  bool acquire_async(const std::string &mount_id, uint64_t bytes,
+                     WakeCallback on_granted) {
+    if (bytes == 0) {
+      if (on_granted) on_granted(true);
+      return true;
+    }
+    NotificationScope notif;
+    bool immediate = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = mounts_.find(mount_id);
+      if (it == mounts_.end()) {
+        notif.add(std::move(on_granted), false);
+        return false;
+      }
+      if (async_waiters_.empty() &&
+          total_used_bytes_ + bytes <= total_limit_bytes_) {
+        it->second.used_bytes += bytes;
+        total_used_bytes_ += bytes;
+        update_hysteresis_locked();
+        immediate = true;
+        notif.add(std::move(on_granted), true);
+      } else {
+        async_waiters_.push_back(
+            AsyncWaiter{mount_id, bytes, std::move(on_granted)});
+      }
+    }
+    return immediate;
   }
 
   uint32_t fair_tier(const std::string &mount_id) const {
@@ -292,6 +378,7 @@ class SharedStagingQuota {
   void release(const std::string &mount_id, uint64_t bytes) {
     if (bytes == 0) return;
     bool notify = false;
+    NotificationScope notif;
     {
       std::lock_guard<std::mutex> lk(mu_);
       auto it = mounts_.find(mount_id);
@@ -301,6 +388,7 @@ class SharedStagingQuota {
       total_used_bytes_ =
           (total_used_bytes_ >= dec) ? (total_used_bytes_ - dec) : 0;
       update_hysteresis_locked();
+      satisfy_async_waiters_locked(&notif);
       notify = (waiting_callers_ > 0);
     }
     if (notify) wait_cv_.notify_all();
@@ -362,8 +450,36 @@ class SharedStagingQuota {
     return 2;
   }
 
+  struct AsyncWaiter {
+    std::string mount_id;
+    uint64_t bytes = 0;
+    WakeCallback cb;
+  };
+
+  void satisfy_async_waiters_locked(NotificationScope *notif) {
+    while (!async_waiters_.empty()) {
+      auto &front = async_waiters_.front();
+      auto it = mounts_.find(front.mount_id);
+      if (it == mounts_.end()) {
+        notif->add(std::move(front.cb), false);
+        async_waiters_.pop_front();
+        continue;
+      }
+      if (total_used_bytes_ + front.bytes > total_limit_bytes_) {
+        break;
+      }
+      it->second.used_bytes += front.bytes;
+      total_used_bytes_ += front.bytes;
+      update_hysteresis_locked();
+      waiter_wakeups_++;
+      notif->add(std::move(front.cb), true);
+      async_waiters_.pop_front();
+    }
+  }
+
   mutable std::mutex mu_;
   std::condition_variable wait_cv_;
+  std::deque<AsyncWaiter> async_waiters_;
   uint64_t total_limit_bytes_ = 0;
   uint64_t total_used_bytes_ = 0;
   uint64_t orphan_bytes_ = 0;

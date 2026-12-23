@@ -380,6 +380,17 @@ class IObjStore {
     return -ENOSYS;
   }
 
+  // P18 (P1-1): Create special file node (FIFO/sock/chr/blk/reg) with rdev.
+  virtual int mknod_object(std::string_view path, mode_t mode, dev_t rdev,
+                           uid_t uid, gid_t gid) {
+    (void)path;
+    (void)mode;
+    (void)rdev;
+    (void)uid;
+    (void)gid;
+    return -ENOSYS;
+  }
+
   virtual ssize_t append_object(std::string_view path, const struct iovec *iov,
                                 int iovcnt, off_t position,
                                 uint64_t *expected_crc64 = nullptr,
@@ -626,6 +637,36 @@ class IObjStore {
   virtual int try_is_cached_present(std::string_view path) {
     (void)path;
     return -1;
+  }
+
+  // P17 (P0-9): Open-path stat that hydrates cold ListObjectsV2-only metadata
+  // (custom x-amz-meta-mtime/mode/uid/gid/hardlink) even when ETag matches.
+  virtual int stat_for_open(std::string_view path, struct stat *buf,
+                            std::string *etag,
+                            bool *has_posix_mode = nullptr,
+                            bool *has_posix_owner = nullptr) {
+    if (has_posix_mode) *has_posix_mode = false;
+    if (has_posix_owner) *has_posix_owner = false;
+    return stat(path, buf, etag);
+  }
+
+  // P17 (P0-3): Consumes the new ETag produced by a Copy+Delete rename_object
+  // fallback so OssFs can publish it into RenameCopyEtagHandoff.
+  virtual bool consume_last_rename_etag(std::string_view dst_path,
+                                        std::string *etag_out) {
+    (void)dst_path;
+    (void)etag_out;
+    return false;
+  }
+
+  // P17 (P0-3): Queries the server ETag recorded for a multipart upload part
+  // (used by IdlePreuploadScheduler + OssRandomWriter part reuse).
+  virtual bool get_multipart_part_etag(void *context, int part_number,
+                                       std::string *etag_out) {
+    (void)context;
+    (void)part_number;
+    (void)etag_out;
+    return false;
   }
 };
 

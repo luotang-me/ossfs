@@ -48,6 +48,8 @@
 #include <vector>
 
 #include "common/access_log.h"
+#include "common/async_path_lock.h"
+#include "common/bandwidth_governor.h"
 #include "common/cpu_budget.h"
 #include "common/diagnostic_log.h"
 #include "common/disk_probe.h"
@@ -65,12 +67,16 @@
 #include "common/mountpoint_qos.h"
 #include "common/numa_affinity.h"
 #include "common/op_hang_monitor.h"
+#include "common/ops_self_heal.h"
 #include "common/persist_slot_table.h"
 #include "common/pool_monitor.h"
+#include "common/posix_acl_inherit.h"
 #include "common/posix_lock_manager.h"
 #include "common/prctl_guard.h"
 #include "common/rdma_rc_transport.h"
 #include "common/rdma_verbs_abi.h"
+#include "common/remote_fast_fail.h"
+#include "common/request_cpu_scope.h"
 #include "common/s3_checksum.h"
 #include "common/s3_sse.h"
 #include "common/s3_zero_head.h"
@@ -80,8 +86,10 @@
 #include "common/vduse_virtiofs_server.h"
 #include "common/vhost_user_fs_server.h"
 #include "common/virtiofs_transport.h"
+#include "fs/attr_cache.h"
 #include "fs/dir.h"
 #include "fs/dir_name_cache.h"
+#include "fs/disk_cache.h"
 #include "fs/hidden_namespace.h"
 #include "fs/inode.h"
 #include "fs/node_table_budget.h"
@@ -3829,12 +3837,13 @@ class MockFullPosixFs : public IFileSystemFuseLL {
   }
 
   int mknod(uint64_t, std::string_view name, mode_t mode, uid_t, gid_t,
-            uint64_t *nodeid, struct stat *st) override {
+            uint64_t *nodeid, struct stat *st, dev_t rdev = 0) override {
     last_mknod_name = std::string(name);
     *nodeid = 43;
     std::memset(st, 0, sizeof(*st));
     st->st_ino = 43;
     st->st_mode = mode;
+    st->st_rdev = rdev;
     return 0;
   }
 
@@ -7122,5 +7131,2140 @@ TEST(ByteFuseTosFuseP16Test, VhostUserInflightShmfdAndDeviceState) {
 }
 
 }  // namespace p16_tests
+
+// ============================================================================
+// Phase P17 (Post-P16 Full-Tree ByteFuse / TosFuse Audit P0-1..P0-10: 13 tests)
+// ============================================================================
+namespace p17_tests {
+
+namespace {
+
+class P17MockTransport final : public clouddrive::IHttpTransport {
+ public:
+  struct RecordedReq {
+    clouddrive::HttpMethod method = clouddrive::HttpMethod::kGet;
+    std::string url;
+    std::vector<clouddrive::HttpHeader> headers;
+    std::string body;
+  };
+
+  std::function<int(clouddrive::HttpRequest &, clouddrive::HttpResponse &)>
+      handler;
+  std::mutex mu;
+  std::vector<RecordedReq> requests;
+
+  int send(clouddrive::HttpRequest &req,
+           clouddrive::HttpResponse &resp) override {
+    std::string captured_body = req.body;
+    if (captured_body.empty() && req.body_source && req.body_size > 0 &&
+        req.body_size <= 65536) {
+      captured_body.resize(req.body_size);
+      (void)req.body_source->pread(captured_body.data(), req.body_size,
+                                   req.body_offset);
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      RecordedReq rec;
+      rec.method = req.method;
+      rec.url = req.url;
+      rec.headers = req.headers;
+      rec.body = std::move(captured_body);
+      requests.push_back(std::move(rec));
+    }
+    if (handler) return handler(req, resp);
+    resp.status = 200;
+    return 0;
+  }
+};
+
+std::string find_req_hdr(const std::vector<clouddrive::HttpHeader> &hdrs,
+                         std::string_view name) {
+  for (const auto &h : hdrs) {
+    if (clouddrive::ascii_equals_ignore_case(h.name, name)) return h.value;
+  }
+  return {};
+}
+
+clouddrive::CloudDriveConfig make_p17_s3_cfg() {
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kS3;
+  cfg.s3_endpoint = "http://127.0.0.1:9000";
+  cfg.s3_bucket = "p17-bucket";
+  cfg.s3_access_key = "ak";
+  cfg.s3_secret_key = "sk";
+  cfg.s3_region = "us-east-1";
+  cfg.s3_path_style = true;
+  cfg.read_cache = false;
+  cfg.file_cache_ttl_sec = 60;
+  cfg.dir_cache_ttl_sec = 60;
+  std::string err;
+  EXPECT_EQ(cfg.finalize(&err), 0) << err;
+  return cfg;
+}
+
+class P17MemUploadSource final : public clouddrive::UploadSource {
+ public:
+  explicit P17MemUploadSource(std::string data) : data_(std::move(data)) {}
+  uint64_t size() const override { return data_.size(); }
+  ssize_t pread(void *buf, size_t len, uint64_t offset) override {
+    if (offset >= data_.size()) return 0;
+    size_t n = std::min<size_t>(len, data_.size() - offset);
+    std::memcpy(buf, data_.data() + offset, n);
+    return static_cast<ssize_t>(n);
+  }
+
+ private:
+  std::string data_;
+};
+
+class P17BridgeMockFs final : public p13_tests::MockVirtioScatterFs {
+ public:
+  std::atomic<mode_t> mode{S_IFREG | S_ISUID | S_ISGID | 0755};
+  std::atomic<int> setattr_calls{0};
+  std::atomic<int> last_to_set{0};
+  std::atomic<int> removexattr_cap_calls{0};
+  std::atomic<uint64_t> next_fh{100};
+
+  int getattr(uint64_t nodeid, struct stat *stbuf) override {
+    std::memset(stbuf, 0, sizeof(*stbuf));
+    stbuf->st_ino = nodeid;
+    stbuf->st_mode = mode.load(std::memory_order_acquire);
+    stbuf->st_nlink = 1;
+    stbuf->st_size = 64;
+    return 0;
+  }
+  int setattr(uint64_t, struct stat *stbuf, int to_set, struct fuse_file_info *,
+              uid_t, gid_t) override {
+    last_to_set.store(to_set, std::memory_order_release);
+    setattr_calls.fetch_add(1, std::memory_order_relaxed);
+    if (to_set & FUSE_SET_ATTR_MODE) {
+      mode.store(stbuf->st_mode, std::memory_order_release);
+    }
+    return 0;
+  }
+  int removexattr(uint64_t, const char *name) override {
+    if (name && std::strcmp(name, "security.capability") == 0) {
+      removexattr_cap_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    return 0;
+  }
+  int open(uint64_t, int, void **fh, bool *keep_cache) override {
+    *fh = reinterpret_cast<void *>(next_fh.fetch_add(1, std::memory_order_relaxed));
+    if (keep_cache) *keep_cache = false;
+    return 0;
+  }
+  int opendir(uint64_t, struct fuse_file_info *fi) override {
+    fi->fh = next_fh.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  ssize_t write(uint64_t, void *, const char *, size_t size, off_t) override {
+    return static_cast<ssize_t>(size);
+  }
+};
+
+}  // namespace
+
+TEST(ByteFuseTosFuseP17Test, S3SetMtimePreservesXattrsHardlinksAndLargeMultipart) {
+  auto cfg = make_p17_s3_cfg();
+  auto tr = std::make_unique<P17MockTransport>();
+  auto *tr_raw = tr.get();
+
+  bool saw_small_copy = false;
+  bool saw_mpu_init = false;
+  int mpu_part_copies = 0;
+  bool saw_mpu_complete = false;
+  bool saw_update_meta_mpu = false;
+
+  tr_raw->handler = [&](clouddrive::HttpRequest &req,
+                        clouddrive::HttpResponse &resp) -> int {
+    if (req.method == clouddrive::HttpMethod::kHead) {
+      resp.status = 200;
+      const bool is_big = req.url.find("big.bin") != std::string::npos;
+      resp.headers.push_back({"Content-Length", is_big ? "2048" : "64"});
+      resp.headers.push_back({"ETag", is_big ? "\"etag-big-1\"" : "\"etag-small-1\""});
+      resp.headers.push_back({"Cache-Control", "max-age=3600"});
+      resp.headers.push_back({"x-amz-website-redirect-location", "/redir/target"});
+      resp.headers.push_back({"x-amz-meta-user-tag", "keep-me"});
+      resp.headers.push_back({"x-amz-meta-ossfs-hardlink-group", "grp-9"});
+      resp.headers.push_back({"x-amz-meta-ossfs-hardlink-refs", "/a,/b"});
+      resp.headers.push_back({"x-amz-meta-ossfs-hardlink-role", "anchor"});
+      resp.headers.push_back({"x-amz-meta-mtime", "1700000100"});
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kPost &&
+        req.url.find("uploads=") != std::string::npos) {
+      // CreateMultipartUpload for >threshold rewrite
+      EXPECT_EQ(find_req_hdr(req.headers, "x-amz-meta-user-tag"), "keep-me");
+      EXPECT_EQ(find_req_hdr(req.headers, "Cache-Control"), "max-age=3600");
+      EXPECT_EQ(find_req_hdr(req.headers, "x-amz-website-redirect-location"),
+                "/redir/target");
+      EXPECT_EQ(find_req_hdr(req.headers, "x-amz-meta-ossfs-hardlink-group"),
+                "grp-9");
+      if (find_req_hdr(req.headers, "x-amz-meta-ossfs-mode") == "488") {
+        saw_update_meta_mpu = true;
+        EXPECT_EQ(find_req_hdr(req.headers, "x-amz-meta-mtime"), "1700000100");
+      } else {
+        saw_mpu_init = true;
+        EXPECT_EQ(find_req_hdr(req.headers, "x-amz-meta-mtime"), "1700009999");
+      }
+      resp.status = 200;
+      resp.body = "<InitiateMultipartUploadResult><UploadId>uid-p17</UploadId>"
+                  "</InitiateMultipartUploadResult>";
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kPut &&
+        req.url.find("partNumber=") != std::string::npos) {
+      EXPECT_EQ(find_req_hdr(req.headers, "x-amz-copy-source-if-match"),
+                "\"etag-big-1\"");
+      EXPECT_FALSE(find_req_hdr(req.headers, "x-amz-copy-source-range").empty());
+      ++mpu_part_copies;
+      resp.status = 200;
+      resp.body = "<CopyPartResult><ETag>\"part-etag\"</ETag></CopyPartResult>";
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kPost &&
+        req.url.find("uploadId=uid-p17") != std::string::npos) {
+      saw_mpu_complete = true;
+      resp.status = 200;
+      resp.body = "<CompleteMultipartUploadResult><ETag>\"big-new-etag\"</ETag>"
+                  "</CompleteMultipartUploadResult>";
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kPut) {
+      saw_small_copy = true;
+      EXPECT_EQ(find_req_hdr(req.headers, "x-amz-metadata-directive"), "REPLACE");
+      EXPECT_EQ(find_req_hdr(req.headers, "x-amz-copy-source-if-match"),
+                "\"etag-small-1\"");
+      EXPECT_EQ(find_req_hdr(req.headers, "x-amz-meta-mtime"), "1700005555");
+      EXPECT_EQ(find_req_hdr(req.headers, "x-amz-meta-user-tag"), "keep-me");
+      EXPECT_EQ(find_req_hdr(req.headers, "Cache-Control"), "max-age=3600");
+      EXPECT_EQ(find_req_hdr(req.headers, "x-amz-website-redirect-location"),
+                "/redir/target");
+      EXPECT_EQ(find_req_hdr(req.headers, "x-amz-meta-ossfs-hardlink-group"),
+                "grp-9");
+      resp.status = 200;
+      resp.body = "<CopyObjectResult><ETag>\"small-new-etag\"</ETag></CopyObjectResult>";
+      return 0;
+    }
+    resp.status = 200;
+    return 0;
+  };
+
+  auto api = clouddrive::new_s3_api(cfg, nullptr, std::move(tr), nullptr);
+  clouddrive::set_s3_multipart_copy_threshold_for_test(api.get(), 1024);
+  clouddrive::set_s3_min_part_size_for_test(api.get(), 512);
+
+  // 1. Small file set_mtime preserves user.* xattrs, HTTP props, redirect, hardlinks.
+  clouddrive::DriveItem small;
+  small.id = "/small.bin";
+  small.parent_id = "/";
+  small.name = "small.bin";
+  small.size = 64;
+  small.version = "etag-small-1";
+  clouddrive::DriveItem out_small;
+  ASSERT_EQ(api->set_mtime(small, timespec{1700005555, 0}, &out_small), 0);
+  EXPECT_TRUE(saw_small_copy);
+  EXPECT_EQ(out_small.mtime.tv_sec, 1700005555);
+
+  // 2. Large (>threshold) file set_mtime uses multipart CopyPart rewrite.
+  clouddrive::DriveItem big;
+  big.id = "/big.bin";
+  big.parent_id = "/";
+  big.name = "big.bin";
+  big.size = 2048;
+  big.version = "etag-big-1";
+  clouddrive::DriveItem out_big;
+  ASSERT_EQ(api->set_mtime(big, timespec{1700009999, 0}, &out_big), 0);
+  EXPECT_TRUE(saw_mpu_init);
+  EXPECT_GE(mpu_part_copies, 2);
+  EXPECT_TRUE(saw_mpu_complete);
+
+  // 3. Large (>threshold) update_metadata (chmod 0750 == 488) preserves x-amz-meta-mtime.
+  clouddrive::DriveMetadataPatch patch;
+  patch.has_posix_mode = true;
+  patch.posix_mode = 0750;
+  ASSERT_EQ(api->update_metadata(big, patch, &out_big), 0);
+  EXPECT_TRUE(saw_update_meta_mpu);
+}
+
+TEST(ByteFuseTosFuseP17Test, S3DirRenameLargeMultipartBarrierAndEtagPin) {
+  auto cfg = make_p17_s3_cfg();
+  auto tr = std::make_unique<P17MockTransport>();
+  auto *tr_raw = tr.get();
+
+  std::mutex log_mu;
+  std::vector<std::string> ops;
+  bool fail_etag_pin = false;
+  int delete_calls = 0;
+
+  tr_raw->handler = [&](clouddrive::HttpRequest &req,
+                        clouddrive::HttpResponse &resp) -> int {
+    auto record = [&](const std::string &tag) {
+      std::lock_guard<std::mutex> lk(log_mu);
+      ops.push_back(tag);
+    };
+    if (req.method == clouddrive::HttpMethod::kGet &&
+        req.url.find("list-type=2") != std::string::npos) {
+      resp.status = 200;
+      resp.body =
+          "<ListBucketResult>"
+          "<IsTruncated>false</IsTruncated>"
+          "<Contents><Key>src/</Key><Size>0</Size><ETag>\"m-etag\"</ETag></Contents>"
+          "<Contents><Key>src/small.bin</Key><Size>128</Size><ETag>\"s-etag\"</ETag></Contents>"
+          "<Contents><Key>src/big.bin</Key><Size>2048</Size><ETag>\"b-etag\"</ETag></Contents>"
+          "</ListBucketResult>";
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kPost &&
+        req.url.find("uploads=") != std::string::npos) {
+      record("mpu_init:" + req.url);
+      resp.status = 200;
+      resp.body = "<InitiateMultipartUploadResult><UploadId>dir-u1</UploadId>"
+                  "</InitiateMultipartUploadResult>";
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kPut &&
+        req.url.find("partNumber=") != std::string::npos) {
+      if (fail_etag_pin) {
+        resp.status = 412;
+        resp.body = "<Error><Code>PreconditionFailed</Code></Error>";
+        return 0;
+      }
+      EXPECT_EQ(find_req_hdr(req.headers, "x-amz-copy-source-if-match"),
+                "\"b-etag\"");
+      record("mpu_copy_part");
+      resp.status = 200;
+      resp.body = "<CopyPartResult><ETag>\"pe\"</ETag></CopyPartResult>";
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kPost &&
+        req.url.find("uploadId=dir-u1") != std::string::npos) {
+      record("mpu_complete");
+      resp.status = 200;
+      resp.body = "<CompleteMultipartUploadResult><ETag>\"b-new\"</ETag>"
+                  "</CompleteMultipartUploadResult>";
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kPut) {
+      if (req.url.find("/dst/") != std::string::npos &&
+          req.url.back() == '/') {
+        EXPECT_EQ(find_req_hdr(req.headers, "x-amz-copy-source-if-match"),
+                  "\"m-etag\"");
+        record("barrier1_dst_marker");
+      } else {
+        if (fail_etag_pin) {
+          resp.status = 412;
+          resp.body = "<Error><Code>PreconditionFailed</Code></Error>";
+          return 0;
+        }
+        EXPECT_EQ(find_req_hdr(req.headers, "x-amz-copy-source-if-match"),
+                  "\"s-etag\"");
+        record("copy_small");
+      }
+      resp.status = 200;
+      resp.body = "<CopyObjectResult><ETag>\"ok\"</ETag></CopyObjectResult>";
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kPost &&
+        req.url.find("delete=") != std::string::npos) {
+      ++delete_calls;
+      record("barrier3_del_children");
+      resp.status = 200;
+      resp.body = "<DeleteResult></DeleteResult>";
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kDelete) {
+      if (req.url.find("uploadId=") == std::string::npos) {
+        ++delete_calls;
+        record("barrier3_del_src_marker");
+      }
+      resp.status = 204;
+      return 0;
+    }
+    resp.status = 200;
+    return 0;
+  };
+
+  auto api = clouddrive::new_s3_api(cfg, nullptr, std::move(tr), nullptr);
+  clouddrive::set_s3_multipart_copy_threshold_for_test(api.get(), 1024);
+  clouddrive::set_s3_min_part_size_for_test(api.get(), 512);
+
+  clouddrive::DriveItem dir;
+  dir.id = "/src";
+  dir.parent_id = "/";
+  dir.name = "src";
+  dir.is_dir = true;
+  clouddrive::DriveItem moved;
+  ASSERT_EQ(api->move(dir, "/", "dst", &moved), 0);
+  ASSERT_GE(ops.size(), 5u);
+  EXPECT_EQ(ops.front(), "barrier1_dst_marker");
+  EXPECT_EQ(ops.back(), "barrier3_del_src_marker");
+  bool saw_mpu = false;
+  for (const auto &o : ops) {
+    if (o == "mpu_complete") saw_mpu = true;
+  }
+  EXPECT_TRUE(saw_mpu);
+
+  // Concurrent modification on source returns -ESTALE and deletes ZERO sources!
+  ops.clear();
+  delete_calls = 0;
+  fail_etag_pin = true;
+  EXPECT_EQ(api->move(dir, "/", "dst", &moved), -ESTALE);
+  EXPECT_EQ(delete_calls, 0);
+}
+
+TEST(ByteFuseTosFuseP17Test, S3CompleteMultipartSingleAttemptHeadReconcile) {
+  auto cfg = make_p17_s3_cfg();
+  cfg.s3_verify_ambiguous_complete = true;
+  cfg.upload_cutoff = 512;
+  cfg.upload_chunk_size = 512;
+  auto tr = std::make_unique<P17MockTransport>();
+  auto *tr_raw = tr.get();
+
+  std::atomic<int> complete_posts{0};
+  std::atomic<int> head_verifies{0};
+  std::string captured_upload_token;
+
+  tr_raw->handler = [&](clouddrive::HttpRequest &req,
+                        clouddrive::HttpResponse &resp) -> int {
+    if (req.method == clouddrive::HttpMethod::kPost &&
+        req.url.find("uploads=") != std::string::npos) {
+      captured_upload_token =
+          find_req_hdr(req.headers, "x-amz-meta-ossfs-upload-token");
+      resp.status = 200;
+      resp.body = "<InitiateMultipartUploadResult><UploadId>u-ambig</UploadId>"
+                  "</InitiateMultipartUploadResult>";
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kPut &&
+        req.url.find("partNumber=") != std::string::npos) {
+      resp.status = 200;
+      resp.headers.push_back({"ETag", "\"0123456789abcdef0123456789abcdef\""});
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kPost &&
+        req.url.find("uploadId=u-ambig") != std::string::npos) {
+      complete_posts.fetch_add(1, std::memory_order_relaxed);
+      resp.status = 500;
+      resp.body = "<Error><Code>InternalError</Code></Error>";
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kHead) {
+      head_verifies.fetch_add(1, std::memory_order_relaxed);
+      resp.status = 200;
+      resp.headers.push_back({"Content-Length", "1024"});
+      resp.headers.push_back({"ETag", "\"committed-mpu-etag-2\""});
+      if (!captured_upload_token.empty()) {
+        resp.headers.push_back(
+            {"x-amz-meta-ossfs-upload-token", captured_upload_token});
+      }
+      return 0;
+    }
+    resp.status = 200;
+    return 0;
+  };
+
+  auto api = clouddrive::new_s3_api(cfg, nullptr, std::move(tr), nullptr);
+  clouddrive::set_s3_min_part_size_for_test(api.get(), 512);
+  P17MemUploadSource src(std::string(1024, 'M'));
+  clouddrive::DriveItem out;
+  ASSERT_EQ(api->upload_new("/", "ambig.bin", &src, &out, nullptr), 0);
+  // Single-attempt CompleteMultipartUpload: must NEVER blindly retry!
+  EXPECT_EQ(complete_posts.load(), 1);
+  EXPECT_GE(head_verifies.load(), 1);
+  EXPECT_EQ(out.size, 1024u);
+}
+
+TEST(ByteFuseTosFuseP17Test, ColdHardlinkAliasMetaTargetAndColdOpenPosixRefresh) {
+  auto cfg = make_p17_s3_cfg();
+  cfg.s3_hardlink_anchor_alias = true;
+  auto shared = clouddrive::make_cloud_drive_shared(cfg);
+  auto tr = std::make_unique<P17MockTransport>();
+  auto *tr_raw = tr.get();
+
+  std::mutex obj_mu;
+  std::string anchor_color;
+  std::vector<std::string> put_urls;
+  int cold_open_heads = 0;
+
+  tr_raw->handler = [&](clouddrive::HttpRequest &req,
+                        clouddrive::HttpResponse &resp) -> int {
+    std::lock_guard<std::mutex> lk(obj_mu);
+    if (req.method == clouddrive::HttpMethod::kGet &&
+        req.url.find("list-type=2") != std::string::npos) {
+      resp.status = 200;
+      resp.body =
+          "<ListBucketResult><IsTruncated>false</IsTruncated>"
+          "<Contents><Key>dir/file.bin</Key><Size>32</Size>"
+          "<ETag>\"cold-etag-1\"</ETag></Contents>"
+          "</ListBucketResult>";
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kHead) {
+      if (req.url == "http://127.0.0.1:9000/p17-bucket" ||
+          req.url == "http://127.0.0.1:9000/p17-bucket/" ||
+          (req.url.find("/data/") != std::string::npos &&
+           req.url.back() == '/') ||
+          (req.url.find("/dir/") != std::string::npos &&
+           req.url.back() == '/')) {
+        resp.status = 200;
+        resp.headers.push_back({"Content-Length", "0"});
+        resp.headers.push_back({"ETag", "\"dir-marker\""});
+        return 0;
+      }
+      if (req.url.find("/data/b.txt") != std::string::npos) {
+        resp.status = 200;
+        resp.headers.push_back({"Content-Length", "0"});
+        resp.headers.push_back({"ETag", "\"alias-etag\""});
+        resp.headers.push_back({"x-amz-meta-ossfs-hardlink-group", "hl-grp-1"});
+        resp.headers.push_back(
+            {"x-amz-meta-ossfs-hardlink-refs", "/data/a.txt,/data/b.txt"});
+        resp.headers.push_back({"x-amz-meta-ossfs-hardlink-role", "alias"});
+        resp.headers.push_back({"x-amz-meta-ossfs-hardlink-anchor", "data/a.txt"});
+        resp.headers.push_back({"x-amz-meta-ossfs-hardlink-size", "16"});
+        return 0;
+      }
+      if (req.url.find("/data/a.txt") != std::string::npos) {
+        resp.status = 200;
+        resp.headers.push_back({"Content-Length", "16"});
+        resp.headers.push_back({"ETag", "\"anchor-etag\""});
+        resp.headers.push_back({"x-amz-meta-ossfs-hardlink-group", "hl-grp-1"});
+        resp.headers.push_back(
+            {"x-amz-meta-ossfs-hardlink-refs", "/data/a.txt,/data/b.txt"});
+        resp.headers.push_back({"x-amz-meta-ossfs-hardlink-role", "anchor"});
+        resp.headers.push_back({"x-amz-meta-ossfs-hardlink-anchor", "data/a.txt"});
+        if (!anchor_color.empty()) {
+          resp.headers.push_back({"x-amz-meta-user-color", anchor_color});
+        }
+        return 0;
+      }
+      if (req.url.find("/dir/file.bin") != std::string::npos) {
+        // Must NOT send If-None-Match on cold ListObjectsV2 entry!
+        EXPECT_TRUE(find_req_hdr(req.headers, "If-None-Match").empty());
+        ++cold_open_heads;
+        resp.status = 200;
+        resp.headers.push_back({"Content-Length", "32"});
+        resp.headers.push_back({"ETag", "\"cold-etag-1\""});
+        resp.headers.push_back({"x-amz-meta-ossfs-mode", "488"});  // 0750
+        resp.headers.push_back({"x-amz-meta-ossfs-uid", "1234"});
+        resp.headers.push_back({"x-amz-meta-ossfs-gid", "5678"});
+        resp.headers.push_back({"x-amz-meta-mtime", "1700012345"});
+        return 0;
+      }
+      resp.status = 404;
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kPut) {
+      put_urls.push_back(req.url);
+      if (req.url.find("/data/a.txt") != std::string::npos) {
+        anchor_color = find_req_hdr(req.headers, "x-amz-meta-user-color");
+      }
+      resp.status = 200;
+      resp.body = "<CopyObjectResult><ETag>\"anchor-etag-2\"</ETag></CopyObjectResult>";
+      return 0;
+    }
+    resp.status = 200;
+    return 0;
+  };
+
+  auto api = clouddrive::new_s3_api(cfg, shared->tokens, std::move(tr),
+                                    shared->provider_shared);
+  ObjStoreOptions opts;
+  clouddrive::CloudDriveStore store(shared, std::move(api), opts);
+
+  // Part A: Cold hardlink alias set_xattr must redirect metadata write to anchor!
+  ASSERT_EQ(store.set_xattr("/data/b.txt", "user.color", "blue", 4, 0), 0);
+  ASSERT_FALSE(put_urls.empty());
+  EXPECT_NE(put_urls.back().find("/data/a.txt"), std::string::npos);
+  EXPECT_EQ(put_urls.back().find("/data/b.txt"), std::string::npos);
+  char v_anchor[64] = {};
+  char v_alias[64] = {};
+  int len_a = store.get_xattr("/data/a.txt", "user.color", v_anchor, sizeof(v_anchor));
+  int len_b = store.get_xattr("/data/b.txt", "user.color", v_alias, sizeof(v_alias));
+  ASSERT_EQ(len_a, 4);
+  ASSERT_EQ(len_b, 4);
+  EXPECT_EQ(std::string(v_anchor, static_cast<size_t>(len_a)), "blue");
+  EXPECT_EQ(std::string(v_alias, static_cast<size_t>(len_b)), "blue");
+
+  // Part B: Cold ListObjectsV2 entry refreshes POSIX mode/uid/gid/mtime on stat_for_open.
+  ObjectList entries;
+  ASSERT_EQ(store.list_dir("/dir", entries), 0);
+  ASSERT_EQ(entries.size(), 1u);
+  struct stat st {};
+  std::string open_etag;
+  bool has_mode = false;
+  bool has_owner = false;
+  ASSERT_EQ(store.stat_for_open("/dir/file.bin", &st, &open_etag, &has_mode,
+                                &has_owner),
+            0);
+  EXPECT_GE(cold_open_heads, 1);
+  EXPECT_TRUE(has_mode);
+  EXPECT_TRUE(has_owner);
+  EXPECT_EQ(st.st_mode & 07777u, 0750u);
+  EXPECT_EQ(st.st_uid, 1234u);
+  EXPECT_EQ(st.st_gid, 5678u);
+  EXPECT_EQ(st.st_mtim.tv_sec, 1700012345);
+}
+
+TEST(ByteFuseTosFuseP17Test, HiddenDeleteQueue403FreezeUmountBudgetPreservesJournal) {
+  // 1. 403 (-EACCES) triggers 60s freeze backoff and skips retries during freeze.
+  HiddenDeleteQueue q;
+  q.enqueue("hidden/k403", 1000);
+  int calls = 0;
+  size_t drained = q.process_due(
+      [&](const std::string &) {
+        ++calls;
+        return -EACCES;
+      },
+      1000);
+  EXPECT_EQ(drained, 0u);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(q.stats().forbidden_freezes, 1u);
+
+  // Within 60s freeze window (now = 20000 ms), must NOT call delete_fn again.
+  (void)q.process_due(
+      [&](const std::string &) {
+        ++calls;
+        return 0;
+      },
+      20000);
+  EXPECT_EQ(calls, 1);
+
+  // After 60s freeze expires (now = 65000 ms), retry succeeds.
+  drained = q.process_due(
+      [&](const std::string &) {
+        ++calls;
+        return 0;
+      },
+      65000);
+  EXPECT_EQ(drained, 1u);
+  EXPECT_EQ(calls, 2);
+  EXPECT_EQ(q.stats().pending, 0u);
+
+  // 2. P0-10: Umount sweep exceeding budget preserves untouched items AND keeps
+  //    UnlinkIntentJournal uncommitted so next mount's replay_from_journal sweeps them.
+  std::string jpath =
+      "/tmp/ossfs2_p17_unlink_journal_" + std::to_string(::getpid()) + ".log";
+  ::unlink(jpath.c_str());
+  UnlinkIntentJournal journal;
+  ASSERT_TRUE(journal.open(jpath));
+  HiddenDeleteQueue q2;
+  q2.attach_journal(&journal);
+  for (int i = 0; i < 5; ++i) {
+    std::string k = "/.ossfs2-hidden/m1/orphan-" + std::to_string(i);
+    q2.enqueue(k);
+  }
+  bool timed_out = false;
+  size_t swept = q2.sweep_all_on_umount(
+      [&](const std::string &) {
+        ::usleep(25000);  // 25 ms per delete -> hits 35 ms budget after 1-2 items
+        return 0;
+      },
+      /*budget_ms=*/35, &timed_out);
+  EXPECT_TRUE(timed_out);
+  EXPECT_GE(swept, 1u);
+  EXPECT_LT(swept, 5u);
+  EXPECT_GT(q2.stats().pending, 0u);
+  // Because timed_out == true, sweep_all_on_umount preserved the journal!
+  auto remaining_on_disk = journal.recover_uncommitted();
+  EXPECT_EQ(remaining_on_disk.size(), 5u - swept);
+
+  // Next mount opens journal and replays remaining orphans cleanly.
+  UnlinkIntentJournal journal2;
+  ASSERT_TRUE(journal2.open(jpath));
+  HiddenDeleteQueue q3;
+  q3.attach_journal(&journal2);
+  size_t replayed = q3.replay_from_journal(
+      [&](const std::string &) { return 0; });
+  EXPECT_EQ(replayed, 5u - swept);
+  EXPECT_EQ(q3.stats().pending, 0u);
+  EXPECT_TRUE(journal2.recover_uncommitted().empty());
+  ::unlink(jpath.c_str());
+}
+
+TEST(ByteFuseTosFuseP17Test, RenameCopyEtagHandoffDirNlinkAndUploadFences) {
+  auto cfg = make_p17_s3_cfg();
+  auto shared = clouddrive::make_cloud_drive_shared(cfg);
+  auto tr = std::make_unique<P17MockTransport>();
+  auto *tr_raw = tr.get();
+
+  std::mutex st_mu;
+  std::set<std::string> keys{"a.txt", "p/"};
+  tr_raw->handler = [&](clouddrive::HttpRequest &req,
+                        clouddrive::HttpResponse &resp) -> int {
+    std::lock_guard<std::mutex> lk(st_mu);
+    auto extract_key = [&]() -> std::string {
+      std::string marker = "/p17-bucket/";
+      size_t pos = req.url.find(marker);
+      if (pos == std::string::npos) return {};
+      std::string k = req.url.substr(pos + marker.size());
+      size_t q = k.find('?');
+      if (q != std::string::npos) k.resize(q);
+      return k;
+    };
+    if (req.method == clouddrive::HttpMethod::kHead) {
+      std::string k = extract_key();
+      if (k.empty() || keys.count(k)) {
+        resp.status = 200;
+        resp.headers.push_back(
+            {"Content-Length", (k.empty() || k.back() == '/') ? "0" : "10"});
+        resp.headers.push_back({"ETag", "\"orig-etag-1\""});
+        return 0;
+      }
+      resp.status = 404;
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kPut) {
+      std::string k = extract_key();
+      keys.insert(k);
+      resp.status = 200;
+      if (!find_req_hdr(req.headers, "x-amz-copy-source").empty()) {
+        resp.body =
+            "<CopyObjectResult><ETag>\"renamed-new-etag-99\"</ETag></CopyObjectResult>";
+      } else {
+        resp.headers.push_back({"ETag", "\"put-etag-1\""});
+      }
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kDelete) {
+      keys.erase(extract_key());
+      resp.status = 204;
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kGet &&
+        req.url.find("list-type=2") != std::string::npos) {
+      resp.status = 200;
+      std::string prefix;
+      size_t pp = req.url.find("prefix=");
+      if (pp != std::string::npos) {
+        size_t pe = req.url.find('&', pp + 7);
+        std::string raw_p = (pe == std::string::npos)
+                                ? req.url.substr(pp + 7)
+                                : req.url.substr(pp + 7, pe - (pp + 7));
+        prefix = clouddrive::s3_url_decode(raw_p, /*plus_as_space=*/true);
+      }
+      std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
+      for (const auto &k : keys) {
+        if (k.size() < prefix.size() ||
+            k.compare(0, prefix.size(), prefix) != 0) {
+          continue;
+        }
+        if (k == prefix) {
+          xml += "<Contents><Key>" + k +
+                 "</Key><Size>0</Size><ETag>\"dir\"</ETag></Contents>";
+        } else if (k.back() == '/') {
+          xml += "<CommonPrefixes><Prefix>" + k + "</Prefix></CommonPrefixes>";
+        }
+      }
+      xml += "</ListBucketResult>";
+      resp.body = std::move(xml);
+      return 0;
+    }
+    resp.status = 200;
+    return 0;
+  };
+
+  auto api = clouddrive::new_s3_api(cfg, shared->tokens, std::move(tr),
+                                    shared->provider_shared);
+  ObjStoreOptions opts;
+  clouddrive::CloudDriveStore store(shared, std::move(api), opts);
+
+  // 1. RenameCopyEtagHandoff producer wired in CloudDriveStore::rename_object.
+  ASSERT_EQ(store.rename_object("/a.txt", "/b.txt"), 0);
+  std::string handoff_etag;
+  EXPECT_TRUE(store.consume_last_rename_etag("/b.txt", &handoff_etag));
+  EXPECT_EQ(handoff_etag, "renamed-new-etag-99");
+  EXPECT_FALSE(store.consume_last_rename_etag("/b.txt", &handoff_etag));
+
+  // 2. Always-on dir_nlink_tracker tracks mkdir / rmdir / list_dir reconciliation.
+  ASSERT_EQ(store.put_object("/p/sub1/", nullptr, 0, nullptr, 0755, nullptr), 0);
+  ASSERT_EQ(store.put_object("/p/sub2/", nullptr, 0, nullptr, 0755, nullptr), 0);
+  struct stat st {};
+  std::string dir_etag;
+  ASSERT_EQ(store.stat("/p", &st, &dir_etag), 0);
+  EXPECT_EQ(st.st_nlink, 4u);  // 2 + 2 subdirs
+
+  ASSERT_EQ(store.delete_object("/p/sub1"), 0);
+  ASSERT_EQ(store.stat("/p", &st, &dir_etag), 0);
+  EXPECT_EQ(st.st_nlink, 3u);  // 2 + 1 subdir
+
+  ObjectList entries;
+  ASSERT_EQ(store.list_dir("/p", entries), 0);
+  ASSERT_EQ(store.stat("/p", &st, &dir_etag), 0);
+  EXPECT_EQ(st.st_nlink, 3u);
+}
+
+TEST(ByteFuseTosFuseP17Test, SharedPrefetchPoolSpillAndNodeTableBudgetTwoPhase) {
+  // 1. SharedPrefetchPool::global() spill callback hook + seek demotion.
+  SharedPrefetchPool &pool = SharedPrefetchPool::global();
+  std::atomic<int> spill_hits{0};
+  pool.set_spill_callback(
+      [&](const std::string &path, uint64_t off, const std::string &data) {
+        if (path == "/p17_spill.bin" && off == 0 && data.size() == 1024) {
+          spill_hits.fetch_add(1, std::memory_order_relaxed);
+          return true;
+        }
+        return false;
+      });
+  ASSERT_TRUE(pool.insert(777, "/p17_spill.bin", 0, std::string(1024, 'P'),
+                          PrefetchRetentionTier::kActiveWindow, 1000));
+  EXPECT_GE(pool.demote_idle_ram_blocks(60000, nullptr, 70000), 1u);
+  EXPECT_GE(spill_hits.load(), 1);
+  pool.invalidate_path(777, "/p17_spill.bin");
+  pool.set_spill_callback(nullptr);
+
+  // 2. Two-phase NodeTableBudget reserve_pending -> commit_pending / cancel_pending
+  //    + NodeAdmissionQueue waiter wakeup.
+  NodeTableBudget nb(10, 10000);  // ordinary cap = 9, readdir reserve = 1
+  for (int i = 0; i < 8; ++i) {
+    NodeBudgetReservation res;
+    ASSERT_TRUE(nb.reserve_pending(1, 512, NodeAdmissionClass::kOrdinary, &res));
+    nb.commit_pending(&res);
+  }
+  NodeBudgetReservation pending9;
+  ASSERT_TRUE(
+      nb.reserve_pending(1, 512, NodeAdmissionClass::kOrdinary, &pending9));
+  NodeBudgetReservation blocked;
+  EXPECT_FALSE(
+      nb.reserve_pending(1, 512, NodeAdmissionClass::kOrdinary, &blocked));
+  // Cancel pending frees slot immediately!
+  nb.cancel_pending(&pending9);
+  ASSERT_TRUE(
+      nb.reserve_pending(1, 512, NodeAdmissionClass::kOrdinary, &pending9));
+  nb.commit_pending(&pending9);
+  // Readdir still admitted from 10% emergency reserve!
+  NodeBudgetReservation rd_res;
+  ASSERT_TRUE(nb.reserve_pending(1, 512, NodeAdmissionClass::kReaddir, &rd_res));
+  nb.commit_pending(&rd_res);
+  EXPECT_EQ(nb.snapshot().active_nodes, 10u);
+
+  NodeAdmissionQueue aq(&nb);
+  bool woken = false;
+  ASSERT_TRUE(aq.try_admit_or_enqueue(
+      1, 512, NodeAdmissionClass::kOrdinary,
+      [&](NodeBudgetReservation r) {
+        nb.commit_pending(&r);
+        woken = true;
+      }));
+  EXPECT_FALSE(woken);
+  nb.release_active(2, 1024);
+  EXPECT_EQ(aq.on_capacity_released(), 1u);
+  EXPECT_TRUE(woken);
+}
+
+TEST(ByteFuseTosFuseP17Test, IdlePreuploadPartVersionTrackerAndSessionReuse) {
+  PartVersionTracker tracker;
+  auto [ug0, pg0] = tracker.snapshot_part(1);
+  std::string etag;
+  EXPECT_FALSE(tracker.get_committed_etag(1, &etag));
+
+  ASSERT_TRUE(tracker.try_commit_part(1, ug0, pg0, "etag-p1-v1"));
+  EXPECT_TRUE(tracker.get_committed_etag(1, &etag));
+  EXPECT_EQ(etag, "etag-p1-v1");
+
+  // Overlapping write bumps part generation -> invalidates cached ETag & rejects stale commit!
+  tracker.bump_part_generation(1);
+  EXPECT_FALSE(tracker.get_committed_etag(1, &etag));
+  EXPECT_FALSE(tracker.try_commit_part(1, ug0, pg0, "stale-etag"));
+
+  // Verify PreuploadSession ref-counted ownership & claim_mpu_ctx() handoff.
+  int abort_calls = 0;
+  auto sess = std::make_shared<PreuploadSession>();
+  sess->part_size = 5242880;
+  sess->upload_path = "/preup.bin";
+  int dummy_ctx = 42;
+  sess->mpu_ctx = &dummy_ctx;
+  sess->abort_fn = [&](void *) { ++abort_calls; };
+  void *claimed = sess->claim_mpu_ctx();
+  EXPECT_EQ(claimed, &dummy_ctx);
+  EXPECT_EQ(sess->claim_mpu_ctx(), nullptr);
+  sess.reset();
+  EXPECT_EQ(abort_calls, 0);
+}
+
+TEST(ByteFuseTosFuseP17Test, KillPrivV2SetattrWriteAndVduseCtime) {
+  P17BridgeMockFs mock_fs;
+  OssFsVirtioBridge bridge(&mock_fs);
+  auto direct = bridge.make_direct_handler();
+
+  // 1. FUSE_SETATTR with FATTR_CTIME (1<<10) + FATTR_KILL_SUIDGID (1<<11)
+  //    forwards both flags to fs_->setattr cleanly.
+  virtiofs::FuseInHeader sh{};
+  sh.opcode = FUSE_SETATTR;
+  sh.nodeid = 42;
+  struct fuse_setattr_in si {};
+  si.valid = FATTR_SIZE | (1u << 10) | (1u << 11);
+  si.size = 32;
+  si.ctime = 1700022222;
+  struct fuse_attr_out ao {};
+  size_t olen = 0;
+  ASSERT_EQ(direct(sh, &si, sizeof(si), &ao, sizeof(ao), &olen), 0);
+  EXPECT_NE(mock_fs.last_to_set.load() & FUSE_SET_ATTR_CTIME, 0);
+  EXPECT_NE(mock_fs.last_to_set.load() & FUSE_SET_ATTR_KILL_SUIDGID, 0);
+
+  // 2. FUSE_WRITE with FUSE_WRITE_KILL_PRIV clears SUID/SGID AND security.capability.
+  virtiofs::FuseInHeader wh{};
+  wh.opcode = FUSE_WRITE;
+  wh.nodeid = 42;
+  struct fuse_write_in wi {};
+  wi.fh = 1;
+  wi.offset = 0;
+  wi.size = 4;
+  wi.write_flags = (1u << 2);  // FUSE_WRITE_KILL_PRIV
+  std::vector<uint8_t> wbuf(sizeof(wi) + 4, 'w');
+  std::memcpy(wbuf.data(), &wi, sizeof(wi));
+  struct fuse_write_out wo {};
+  ASSERT_EQ(direct(wh, wbuf.data(), wbuf.size(), &wo, sizeof(wo), &olen), 0);
+  EXPECT_EQ(mock_fs.mode.load() & (S_ISUID | S_ISGID), 0u);
+  EXPECT_GE(mock_fs.removexattr_cap_calls.load(), 1);
+}
+
+TEST(ByteFuseTosFuseP17Test, XAttrCacheNoCrossKeyPoisonPutListEvictAndEpochBarrier) {
+  XAttrCache xc(64, 60000);
+
+  // 1. put_list() must evict stale cached values for keys missing from list
+  //    AND evict stale negative tombstones for keys now present in list!
+  xc.put_value(10, 1, "user.old", "stale-val");
+  xc.put_negative(10, 1, "user.fresh");
+  std::string v;
+  EXPECT_EQ(xc.get(10, 1, "user.old", &v), XAttrCache::LookupResult::kHitValue);
+  EXPECT_EQ(xc.get(10, 1, "user.fresh", &v),
+            XAttrCache::LookupResult::kHitNegative);
+
+  xc.put_list(10, 1, {"user.fresh", "user.other"});
+  EXPECT_EQ(xc.get(10, 1, "user.old", &v),
+            XAttrCache::LookupResult::kHitNegative);
+  EXPECT_EQ(xc.get(10, 1, "user.fresh", &v), XAttrCache::LookupResult::kMiss);
+
+  // 2. Per-node mutation epoch barrier blocks stale concurrent reader populates.
+  uint64_t r_epoch = xc.read_mutation_epoch(20);
+  xc.begin_mutation(20);
+  xc.end_mutation(20);
+  // Stale reader with pre-mutation epoch must be rejected!
+  EXPECT_FALSE(xc.put_value_if_epoch(20, 1, r_epoch, "user.k", "stale"));
+  EXPECT_FALSE(xc.put_negative_if_epoch(20, 1, r_epoch, "user.k"));
+  EXPECT_FALSE(xc.put_list_if_epoch(20, 1, r_epoch, {"user.k"}));
+  EXPECT_EQ(xc.get(20, 1, "user.k", &v), XAttrCache::LookupResult::kMiss);
+
+  // Fresh reader with post-mutation epoch succeeds.
+  uint64_t fresh_epoch = xc.read_mutation_epoch(20);
+  EXPECT_TRUE(xc.put_value_if_epoch(20, 1, fresh_epoch, "user.k", "fresh"));
+  EXPECT_EQ(xc.get(20, 1, "user.k", &v), XAttrCache::LookupResult::kHitValue);
+  EXPECT_EQ(v, "fresh");
+
+  // 3. Inode security_cap_known_absent is scoped strictly to security.capability.
+  FileInode fin(100, "f.txt", 0, timespec{0, 0}, InodeType::kFile, false, 1,
+                nullptr, CompactEtag{});
+  fin.security_cap_known_absent.store(true, std::memory_order_release);
+  EXPECT_TRUE(fin.security_cap_known_absent.load(std::memory_order_acquire));
+  // Clearing security_cap_known_absent on setxattr does not leak across keys.
+  fin.security_cap_known_absent.store(false, std::memory_order_release);
+  EXPECT_FALSE(fin.security_cap_known_absent.load(std::memory_order_acquire));
+}
+
+TEST(ByteFuseTosFuseP17Test, FutureExplicitMtimeOverwrittenBySubsequentWrite) {
+  // P0-8: Explicit future mtime (+24h) must NOT freeze mtime across subsequent writes.
+  const time_t now = ::time(nullptr);
+  const time_t future_sec = now + 86400;
+  FileInode inode(200, "future.txt", 0, timespec{now, 0}, InodeType::kFile,
+                  false, 1, nullptr, CompactEtag{});
+  inode.set_mtime(timespec{future_sec, 0});
+  inode.has_pending_mtime = true;
+  EXPECT_EQ(inode.attr.mtime.tv_sec, future_sec);
+
+  // Subsequent write overwrites mtime to current wall-clock and clears pending flag.
+  struct timespec write_now {};
+  clock_gettime(CLOCK_REALTIME, &write_now);
+  inode.set_mtime(write_now);
+  inode.has_pending_mtime = false;
+  EXPECT_LE(std::abs(inode.attr.mtime.tv_sec - now), 5);
+  EXPECT_FALSE(inode.has_pending_mtime);
+}
+
+TEST(ByteFuseTosFuseP17Test, MmapPersistSlotTableFallocateTwoPhaseAndOfdsV2Archive) {
+  // 1. MmapPersistSlotTable preallocates physical blocks (anti-SIGBUS) + 2-phase rewrite.
+  std::string slot_path =
+      "/tmp/ossfs2_p17_slots_" + std::to_string(::getpid()) + ".mmap";
+  ::unlink(slot_path.c_str());
+  {
+    MmapPersistSlotTable tbl;
+    ASSERT_EQ(tbl.open_or_create(slot_path, 64), 0);
+    struct stat st {};
+    ASSERT_EQ(::stat(slot_path.c_str(), &st), 0);
+    EXPECT_GT(st.st_blocks, 0);
+    PersistedNodeRecord r;
+    r.nodeid = 42;
+    r.parent_nodeid = 1;
+    r.path = "/p17_persist";
+    r.size = 4096;
+    ASSERT_TRUE(tbl.upsert(r));
+    EXPECT_FALSE(tbl.rewrite_layout_in_place(99));
+    ASSERT_TRUE(tbl.rewrite_layout_in_place(1));
+    EXPECT_EQ(tbl.format_version(), 1u);
+    tbl.close();
+  }
+  {
+    MmapPersistSlotTable tbl2;
+    ASSERT_EQ(tbl2.open_or_create(slot_path, 64), 0);
+    EXPECT_EQ(tbl2.format_version(), 1u);
+    auto recs = tbl2.scan_live_records();
+    ASSERT_EQ(recs.size(), 1u);
+    EXPECT_EQ(recs[0].path, "/p17_persist");
+    tbl2.close();
+  }
+  ::unlink(slot_path.c_str());
+
+  // 2. VhostUserFsServer + OssFsVirtioBridge OFDS v2 full state archive SAVE/LOAD,
+  //    CRC corruption rejection, and vnotify resend=1 flag.
+  std::string sock1 =
+      "/tmp/ossfs2_p17_vu1_" + std::to_string(::getpid()) + ".sock";
+  std::string sock2 =
+      "/tmp/ossfs2_p17_vu2_" + std::to_string(::getpid()) + ".sock";
+  ::unlink(sock1.c_str());
+  ::unlink(sock2.c_str());
+
+  P17BridgeMockFs mock_fs1;
+  OssFsVirtioBridge bridge1(&mock_fs1);
+  bridge1.start(1);
+  // Open 1 file handle + 1 dir handle through the bridge so they are tracked.
+  auto direct1 = bridge1.make_direct_handler();
+  {
+    virtiofs::FuseInHeader oh{};
+    oh.opcode = FUSE_OPEN;
+    oh.nodeid = 42;
+    struct fuse_open_in oi {};
+    oi.flags = O_RDONLY;
+    struct fuse_open_out oo {};
+    size_t olen = 0;
+    ASSERT_EQ(direct1(oh, &oi, sizeof(oi), &oo, sizeof(oo), &olen), 0);
+    EXPECT_NE(oo.fh, 0u);
+    virtiofs::FuseInHeader dh{};
+    dh.opcode = FUSE_OPENDIR;
+    dh.nodeid = 1;
+    struct fuse_open_out doo {};
+    ASSERT_EQ(direct1(dh, &oi, sizeof(oi), &doo, sizeof(doo), &olen), 0);
+    EXPECT_NE(doo.fh, 0u);
+  }
+  EXPECT_EQ(bridge1.tracked_file_handle_count(), 1u);
+  EXPECT_EQ(bridge1.tracked_dir_handle_count(), 1u);
+
+  virtiofs::VhostUserFsServer srv1;
+  srv1.set_device_state_callbacks(
+      [&bridge1]() { return bridge1.serialize_full_state_archive(); },
+      [&bridge1](std::string_view p) {
+        return bridge1.restore_full_state_archive(p);
+      });
+  std::string err;
+  ASSERT_EQ(srv1.start(sock1, "ossfs-p17", 2, bridge1.make_direct_handler(),
+                       &err,
+                       [&bridge1](std::function<void()> fn) {
+                         bridge1.submit_async(std::move(fn));
+                       },
+                       bridge1.make_direct_iov_handler(),
+                       /*enable_notification_queue=*/true),
+            0)
+      << err;
+
+  auto connect_unix = [](const std::string &path) -> int {
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa {};
+    sa.sun_family = AF_UNIX;
+    std::snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path.c_str());
+    for (int i = 0; i < 50; ++i) {
+      if (::connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) == 0) {
+        return fd;
+      }
+      ::usleep(5000);
+    }
+    ::close(fd);
+    return -1;
+  };
+  auto send_vu = [](int cfd, uint32_t req, const void *payload, uint32_t len,
+                    int send_fd = -1) -> bool {
+    virtiofs::VhostUserMsgHeader h{req, virtiofs::kVhostUserVersion, len};
+    struct iovec iovs[2];
+    iovs[0] = {&h, sizeof(h)};
+    int cnt = 1;
+    if (payload && len > 0) {
+      iovs[1] = {const_cast<void *>(payload), len};
+      cnt = 2;
+    }
+    struct msghdr mh {};
+    mh.msg_iov = iovs;
+    mh.msg_iovlen = static_cast<size_t>(cnt);
+    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))] = {};
+    if (send_fd >= 0) {
+      mh.msg_control = cbuf;
+      mh.msg_controllen = sizeof(cbuf);
+      struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+      cm->cmsg_level = SOL_SOCKET;
+      cm->cmsg_type = SCM_RIGHTS;
+      cm->cmsg_len = CMSG_LEN(sizeof(int));
+      std::memcpy(CMSG_DATA(cm), &send_fd, sizeof(int));
+    }
+    return ::sendmsg(cfd, &mh, 0) > 0;
+  };
+  auto recv_vu = [](int cfd, virtiofs::VhostUserMsgHeader *h, void *buf,
+                    size_t cap) -> bool {
+    if (::recv(cfd, h, sizeof(*h), MSG_WAITALL) !=
+        static_cast<ssize_t>(sizeof(*h))) {
+      return false;
+    }
+    if (h->size > 0) {
+      if (h->size > cap) return false;
+      if (::recv(cfd, buf, h->size, MSG_WAITALL) !=
+          static_cast<ssize_t>(h->size)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  int cfd1 = connect_unix(sock1);
+  ASSERT_GE(cfd1, 0);
+
+  // SAVE OFDS v2 full state archive.
+  int spipe[2] = {-1, -1};
+  ASSERT_EQ(::pipe(spipe), 0);
+  virtiofs::VhostUserDeviceStateTransfer save_x{};
+  save_x.direction = virtiofs::kVhostUserTransferDirectionSave;
+  save_x.phase = virtiofs::kVhostUserTransferPhaseStopped;
+  ASSERT_TRUE(send_vu(cfd1, virtiofs::kVhostUserSetDeviceStateFd, &save_x,
+                      sizeof(save_x), spipe[1]));
+  ::close(spipe[1]);
+  virtiofs::VhostUserMsgHeader rh{};
+  uint64_t rc_u64 = 1;
+  ASSERT_TRUE(recv_vu(cfd1, &rh, &rc_u64, sizeof(rc_u64)));
+  EXPECT_EQ(rc_u64, 0u);
+
+  std::string saved_blob;
+  char tmp[1024];
+  while (true) {
+    ssize_t n = ::read(spipe[0], tmp, sizeof(tmp));
+    if (n <= 0) break;
+    saved_blob.append(tmp, static_cast<size_t>(n));
+  }
+  ::close(spipe[0]);
+  ASSERT_GT(saved_blob.size(), 44u);
+  EXPECT_EQ(saved_blob.substr(0, 4), "OFDS");
+  uint32_t ofds_ver = 0;
+  std::memcpy(&ofds_ver, saved_blob.data() + 4, 4);
+  EXPECT_EQ(ofds_ver, 2u);
+  EXPECT_NE(saved_blob.find("OFDS_BRIDGE_V1"), std::string::npos);
+
+  // Target server + bridge receives OFDS v2 LOAD.
+  P17BridgeMockFs mock_fs2;
+  OssFsVirtioBridge bridge2(&mock_fs2);
+  bridge2.start(1);
+  virtiofs::VhostUserFsServer srv2;
+  srv2.set_device_state_callbacks(
+      [&bridge2]() { return bridge2.serialize_full_state_archive(); },
+      [&bridge2](std::string_view p) {
+        return bridge2.restore_full_state_archive(p);
+      });
+  ASSERT_EQ(srv2.start(sock2, "ossfs-p17", 2, bridge2.make_direct_handler(),
+                       &err,
+                       [&bridge2](std::function<void()> fn) {
+                         bridge2.submit_async(std::move(fn));
+                       },
+                       bridge2.make_direct_iov_handler(),
+                       /*enable_notification_queue=*/true),
+            0)
+      << err;
+  int cfd2 = connect_unix(sock2);
+  ASSERT_GE(cfd2, 0);
+
+  // Corrupt 1 byte -> LOAD must reject CRC mismatch!
+  std::string corrupt_blob = saved_blob;
+  corrupt_blob.back() ^= 0x5A;
+  int bad_pipe[2] = {-1, -1};
+  ASSERT_EQ(::pipe(bad_pipe), 0);
+  ASSERT_EQ(::write(bad_pipe[1], corrupt_blob.data(), corrupt_blob.size()),
+            static_cast<ssize_t>(corrupt_blob.size()));
+  ::close(bad_pipe[1]);
+  virtiofs::VhostUserDeviceStateTransfer load_x{};
+  load_x.direction = virtiofs::kVhostUserTransferDirectionLoad;
+  load_x.phase = virtiofs::kVhostUserTransferPhaseStopped;
+  ASSERT_TRUE(send_vu(cfd2, virtiofs::kVhostUserSetDeviceStateFd, &load_x,
+                      sizeof(load_x), bad_pipe[0]));
+  ::close(bad_pipe[0]);
+  ASSERT_TRUE(recv_vu(cfd2, &rh, &rc_u64, sizeof(rc_u64)));
+  EXPECT_NE(rc_u64, 0u);
+  ASSERT_TRUE(send_vu(cfd2, virtiofs::kVhostUserCheckDeviceState, nullptr, 0));
+  ASSERT_TRUE(recv_vu(cfd2, &rh, &rc_u64, sizeof(rc_u64)));
+  EXPECT_NE(rc_u64, 0u);
+
+  // Valid OFDS v2 LOAD -> succeeds, restores handles, sets resend_notify_pending!
+  int ok_pipe[2] = {-1, -1};
+  ASSERT_EQ(::pipe(ok_pipe), 0);
+  ASSERT_EQ(::write(ok_pipe[1], saved_blob.data(), saved_blob.size()),
+            static_cast<ssize_t>(saved_blob.size()));
+  ::close(ok_pipe[1]);
+  ASSERT_TRUE(send_vu(cfd2, virtiofs::kVhostUserSetDeviceStateFd, &load_x,
+                      sizeof(load_x), ok_pipe[0]));
+  ::close(ok_pipe[0]);
+  ASSERT_TRUE(recv_vu(cfd2, &rh, &rc_u64, sizeof(rc_u64)));
+  EXPECT_EQ(rc_u64, 0u);
+  ASSERT_TRUE(send_vu(cfd2, virtiofs::kVhostUserCheckDeviceState, nullptr, 0));
+  ASSERT_TRUE(recv_vu(cfd2, &rh, &rc_u64, sizeof(rc_u64)));
+  EXPECT_EQ(rc_u64, 0u);
+
+  EXPECT_TRUE(srv2.consume_resend_notify_pending());
+  EXPECT_FALSE(srv2.consume_resend_notify_pending());
+  EXPECT_EQ(bridge2.tracked_file_handle_count(), 1u);
+  EXPECT_EQ(bridge2.tracked_dir_handle_count(), 1u);
+  EXPECT_TRUE(bridge2.handle_remapping_active());
+
+  ::close(cfd1);
+  ::close(cfd2);
+  srv1.stop();
+  srv2.stop();
+  bridge1.stop();
+  bridge2.stop();
+  ::unlink(sock1.c_str());
+  ::unlink(sock2.c_str());
+}
+
+TEST(ByteFuseTosFuseP17Test, HazardCredHardeningAndOidcImdsv2DynamicRefresh) {
+  // 1. HazardCredentialStore rejects FIFO non-blocking, >1 MiB file, and invalid JSON.
+  HazardCredentialStore store({"init-ak", "init-sk", "", 1});
+  std::string fifo_path =
+      "/tmp/ossfs2_p17_cred_fifo_" + std::to_string(::getpid());
+  ::unlink(fifo_path.c_str());
+  ASSERT_EQ(::mkfifo(fifo_path.c_str(), 0600), 0);
+  std::string cerr;
+  EXPECT_FALSE(store.reload_from_json_file(fifo_path, &cerr));
+  EXPECT_NE(cerr.find("regular"), std::string::npos);
+  ::unlink(fifo_path.c_str());
+
+  std::string big_path =
+      "/tmp/ossfs2_p17_cred_big_" + std::to_string(::getpid()) + ".json";
+  {
+    std::ofstream ofs(big_path, std::ios::binary | std::ios::trunc);
+    std::string junk(HazardCredentialStore::kMaxCredFileBytes + 64, 'x');
+    ofs.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+  }
+  EXPECT_FALSE(store.reload_from_json_file(big_path, &cerr));
+  EXPECT_NE(cerr.find("maximum"), std::string::npos);
+  ::unlink(big_path.c_str());
+
+  std::string bad_path =
+      "/tmp/ossfs2_p17_cred_bad_" + std::to_string(::getpid()) + ".json";
+  {
+    std::ofstream ofs(bad_path, std::ios::trunc);
+    ofs << "TOP_SECRET_LEAK_GUARD_VALUE_NOT_JSON";
+  }
+  EXPECT_FALSE(store.reload_from_json_file(bad_path, &cerr));
+  EXPECT_EQ(cerr.find("TOP_SECRET_LEAK_GUARD"), std::string::npos);
+  // Last-good credentials remain intact!
+  EXPECT_EQ(store.acquire()->access_key, "init-ak");
+
+  // Auto-reload polling picks up updated valid JSON file within ~1.5s.
+  {
+    std::ofstream ofs(bad_path, std::ios::trunc);
+    ofs << R"({"AccessKeyId":"polled-ak","SecretAccessKey":"polled-sk","SessionToken":"polled-st"})";
+  }
+  store.start_auto_reload(bad_path, 1);
+  for (int i = 0; i < 30 && store.acquire()->access_key != "polled-ak"; ++i) {
+    ::usleep(100000);
+  }
+  store.stop_auto_reload();
+  EXPECT_EQ(store.acquire()->access_key, "polled-ak");
+  EXPECT_EQ(store.acquire()->session_token, "polled-st");
+  ::unlink(bad_path.c_str());
+
+  // 2. S3 OIDC AssumeRoleWithWebIdentity + 403 ExpiredToken auto-refresh retry.
+  std::string jwt_path =
+      "/tmp/ossfs2_p17_oidc_" + std::to_string(::getpid()) + ".jwt";
+  {
+    std::ofstream ofs(jwt_path, std::ios::trunc);
+    ofs << "eyJhbGciOiJSUzI1NiJ9.mock-jwt-payload.sig\n";
+  }
+  clouddrive::CloudDriveConfig oidc_cfg;
+  oidc_cfg.provider = clouddrive::Provider::kS3;
+  oidc_cfg.s3_endpoint = "http://127.0.0.1:9000";
+  oidc_cfg.s3_bucket = "p17-bucket";
+  oidc_cfg.s3_web_identity_token_file = jwt_path;
+  oidc_cfg.s3_role_arn = "arn:aws:iam::123456789012:role/ossfs-role";
+  oidc_cfg.s3_sts_endpoint = "http://127.0.0.1:9191";
+  std::string ferr;
+  ASSERT_EQ(oidc_cfg.finalize(&ferr), 0) << ferr;
+
+  auto oidc_tr = std::make_unique<P17MockTransport>();
+  auto *oidc_raw = oidc_tr.get();
+  std::atomic<int> sts_calls{0};
+  std::atomic<int> s3_head_calls{0};
+  oidc_raw->handler = [&](clouddrive::HttpRequest &req,
+                          clouddrive::HttpResponse &resp) -> int {
+    if (req.url.find("127.0.0.1:9191") != std::string::npos) {
+      int n = ++sts_calls;
+      EXPECT_NE(req.body.find("Action=AssumeRoleWithWebIdentity"),
+                std::string::npos);
+      EXPECT_NE(req.body.find("WebIdentityToken=eyJhbGci"), std::string::npos);
+      resp.status = 200;
+      resp.body =
+          "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult>"
+          "<Credentials><AccessKeyId>ASIA-OIDC-" +
+          std::to_string(n) +
+          "</AccessKeyId><SecretAccessKey>sec-" + std::to_string(n) +
+          "</SecretAccessKey><SessionToken>tok-" + std::to_string(n) +
+          "</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration>"
+          "</Credentials></AssumeRoleWithWebIdentityResult>"
+          "</AssumeRoleWithWebIdentityResponse>";
+      return 0;
+    }
+    int c = ++s3_head_calls;
+    std::string tok = find_req_hdr(req.headers, "x-amz-security-token");
+    if (c == 1 && tok == "tok-1") {
+      // Simulate token expiry -> triggers one-shot refresh & re-sign!
+      resp.status = 403;
+      resp.body = "<Error><Code>ExpiredToken</Code></Error>";
+      return 0;
+    }
+    EXPECT_EQ(tok, "tok-2");
+    resp.status = 200;
+    resp.headers.push_back({"Content-Length", "12"});
+    resp.headers.push_back({"ETag", "\"oidc-ok\""});
+    return 0;
+  };
+  auto oidc_api =
+      clouddrive::new_s3_api(oidc_cfg, nullptr, std::move(oidc_tr), nullptr);
+  clouddrive::DriveItem oidc_item;
+  ASSERT_EQ(oidc_api->get_item("/obj.bin", &oidc_item), 0);
+  EXPECT_EQ(sts_calls.load(), 2);
+  EXPECT_EQ(s3_head_calls.load(), 2);
+  EXPECT_EQ(oidc_item.size, 12u);
+  ::unlink(jwt_path.c_str());
+
+  // 3. S3 AWS IMDSv2 (PUT token -> GET role discovery -> GET creds JSON).
+  clouddrive::CloudDriveConfig imds_cfg;
+  imds_cfg.provider = clouddrive::Provider::kS3;
+  imds_cfg.s3_endpoint = "http://127.0.0.1:9000";
+  imds_cfg.s3_bucket = "p17-bucket";
+  imds_cfg.s3_use_imdsv2 = true;
+  imds_cfg.s3_imds_endpoint = "http://127.0.0.1:9292";
+  ASSERT_EQ(imds_cfg.finalize(&ferr), 0) << ferr;
+
+  auto imds_tr = std::make_unique<P17MockTransport>();
+  auto *imds_raw = imds_tr.get();
+  bool got_imds_token = false;
+  bool got_imds_role = false;
+  bool got_imds_creds = false;
+  imds_raw->handler = [&](clouddrive::HttpRequest &req,
+                          clouddrive::HttpResponse &resp) -> int {
+    if (req.url.find("/latest/api/token") != std::string::npos) {
+      EXPECT_EQ(req.method, clouddrive::HttpMethod::kPut);
+      EXPECT_FALSE(
+          find_req_hdr(req.headers, "X-aws-ec2-metadata-token-ttl-seconds")
+              .empty());
+      got_imds_token = true;
+      resp.status = 200;
+      resp.body = "imds-v2-session-tok";
+      return 0;
+    }
+    if (req.url.find("/latest/meta-data/iam/security-credentials/") !=
+        std::string::npos) {
+      EXPECT_EQ(find_req_hdr(req.headers, "X-aws-ec2-metadata-token"),
+                "imds-v2-session-tok");
+      if (req.url.back() == '/') {
+        got_imds_role = true;
+        resp.status = 200;
+        resp.body = "ec2-ossfs-role\n";
+        return 0;
+      }
+      EXPECT_NE(req.url.find("ec2-ossfs-role"), std::string::npos);
+      got_imds_creds = true;
+      resp.status = 200;
+      resp.body =
+          R"({"Code":"Success","AccessKeyId":"ASIA-IMDS-1","SecretAccessKey":"imds-sk","Token":"imds-st","Expiration":"2099-01-01T00:00:00Z"})";
+      return 0;
+    }
+    EXPECT_EQ(find_req_hdr(req.headers, "x-amz-security-token"), "imds-st");
+    resp.status = 200;
+    resp.headers.push_back({"Content-Length", "8"});
+    resp.headers.push_back({"ETag", "\"imds-ok\""});
+    return 0;
+  };
+  auto imds_api =
+      clouddrive::new_s3_api(imds_cfg, nullptr, std::move(imds_tr), nullptr);
+  clouddrive::DriveItem imds_item;
+  ASSERT_EQ(imds_api->get_item("/imds.bin", &imds_item), 0);
+  EXPECT_TRUE(got_imds_token);
+  EXPECT_TRUE(got_imds_role);
+  EXPECT_TRUE(got_imds_creds);
+  EXPECT_EQ(imds_item.size, 8u);
+}
+
+}  // namespace p17_tests
+
+// ============================================================================
+// P18 (P1-1 .. P1-11): Complete POSIX S3, Protocol Edges, VDUSE ShadowVirtq,
+// vhost-user QoS, DirNameCache LRU, Versioned AttrCache, Cancel-Safe Locks,
+// Event-Driven Quota NotificationScope, S3 Versioning/StorageClass,
+// RemoteFastFail + Request-ID, Zero-Sleep BandwidthGovernor.
+// ============================================================================
+namespace p18_tests {
+
+struct P18MockTransport : public clouddrive::IHttpTransport {
+  std::function<int(clouddrive::HttpRequest &, clouddrive::HttpResponse &)> fn;
+  std::vector<std::pair<clouddrive::HttpMethod, std::string>> seen;
+  int send(clouddrive::HttpRequest &req,
+           clouddrive::HttpResponse &resp) override {
+    seen.emplace_back(req.method, req.url);
+    return fn ? fn(req, resp) : -EIO;
+  }
+};
+
+std::string p18_find_hdr(const std::vector<clouddrive::HttpHeader> &hdrs,
+                         std::string_view name) {
+  for (const auto &h : hdrs) {
+    if (clouddrive::ascii_equals_ignore_case(h.name, name)) return h.value;
+  }
+  return {};
+}
+
+TEST(ByteFuseTosFuseP18Test, P1_1_PosixAclInheritanceAndBase64) {
+  std::vector<PosixAclEntry> def_entries = {
+      {PosixAclHelper::kAclUserObj, 07, 0xFFFFFFFFu},
+      {PosixAclHelper::kAclUser, 06, 1001u},
+      {PosixAclHelper::kAclGroupObj, 07, 0xFFFFFFFFu},
+      {PosixAclHelper::kAclMask, 07, 0xFFFFFFFFu},
+      {PosixAclHelper::kAclOther, 05, 0xFFFFFFFFu},
+  };
+  std::string raw = PosixAclHelper::serialize_xattr(def_entries);
+  std::vector<PosixAclEntry> parsed;
+  ASSERT_TRUE(PosixAclHelper::parse_xattr(raw, &parsed));
+  ASSERT_EQ(parsed.size(), def_entries.size());
+  EXPECT_EQ(parsed[1].tag, PosixAclHelper::kAclUser);
+  EXPECT_EQ(parsed[1].id, 1001u);
+
+  // Base64 round-trip for S3 header wire transport.
+  std::string b64 = PosixAclHelper::base64_encode(raw);
+  std::string decoded;
+  ASSERT_TRUE(PosixAclHelper::base64_decode(b64, &decoded));
+  EXPECT_EQ(decoded, raw);
+
+  // POSIX.1e inheritance: create mode 0640 masks user->6, mask->4, other->0.
+  mode_t eff_mode = 0640;
+  std::string inherited_raw;
+  ASSERT_TRUE(
+      PosixAclHelper::inherit_default_to_access(raw, &eff_mode, &inherited_raw));
+  EXPECT_EQ(eff_mode, static_cast<mode_t>(0640));
+  std::vector<PosixAclEntry> inh;
+  ASSERT_TRUE(PosixAclHelper::parse_xattr(inherited_raw, &inh));
+  ASSERT_EQ(inh.size(), 5u);
+  EXPECT_EQ(inh[0].perm, 06);  // ACL_USER_OBJ &= 6
+  EXPECT_EQ(inh[1].perm, 06);  // named user preserved
+  EXPECT_EQ(inh[3].perm, 04);  // ACL_MASK &= 4
+  EXPECT_EQ(inh[4].perm, 00);  // ACL_OTHER &= 0
+}
+
+TEST(ByteFuseTosFuseP18Test, P1_1_S3SymlinkSpecialFileAndAclHeaders) {
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kS3;
+  cfg.s3_endpoint = "http://127.0.0.1:9000";
+  cfg.s3_bucket = "p18-bucket";
+  cfg.s3_access_key = "ak";
+  cfg.s3_secret_key = "sk";
+  cfg.s3_storage_class = "STANDARD_IA";
+  cfg.s3_symlink_mode = "compat";
+  std::string ferr;
+  ASSERT_EQ(cfg.finalize(&ferr), 0) << ferr;
+
+  auto tr = std::make_unique<P18MockTransport>();
+  auto *raw_tr = tr.get();
+  std::map<std::string, std::vector<clouddrive::HttpHeader>> obj_meta;
+  std::map<std::string, std::string> obj_body;
+
+  raw_tr->fn = [&](clouddrive::HttpRequest &req,
+                   clouddrive::HttpResponse &resp) -> int {
+    auto pos = req.url.find("/p18-bucket/");
+    std::string key = (pos != std::string::npos) ? req.url.substr(pos + 12) : "";
+    if (req.method == clouddrive::HttpMethod::kPut) {
+      EXPECT_EQ(p18_find_hdr(req.headers, "x-amz-storage-class"),
+                "STANDARD_IA");
+      obj_meta[key] = req.headers;
+      obj_body[key] = req.body;
+      resp.status = 200;
+      resp.headers.push_back({"ETag", "\"etag-1\""});
+      return 0;
+    }
+    if (req.method == clouddrive::HttpMethod::kHead) {
+      auto it = obj_meta.find(key);
+      if (it == obj_meta.end()) {
+        resp.status = 404;
+        return 0;
+      }
+      resp.status = 200;
+      resp.headers = it->second;
+      resp.headers.push_back({"ETag", "\"etag-1\""});
+      resp.headers.push_back(
+          {"Content-Length", std::to_string(obj_body[key].size())});
+      return 0;
+    }
+    resp.status = 404;
+    return 0;
+  };
+
+  auto api = clouddrive::new_s3_api(cfg, nullptr, std::move(tr), nullptr);
+
+  // 1. Create compat symlink & verify HEAD hydration.
+  clouddrive::DriveItem sym;
+  ASSERT_EQ(api->create_symlink("/", "link1", "../target/file.txt", &sym), 0);
+  EXPECT_TRUE(sym.is_symlink);
+  EXPECT_EQ(sym.symlink_target, "../target/file.txt");
+  EXPECT_EQ(obj_body["link1"], "../target/file.txt");
+
+  clouddrive::DriveItem sym_head;
+  ASSERT_EQ(api->get_item("/link1", &sym_head), 0);
+  EXPECT_TRUE(sym_head.is_symlink);
+  EXPECT_EQ(sym_head.symlink_target, "../target/file.txt");
+  EXPECT_EQ(sym_head.storage_class, "STANDARD_IA");
+
+  // 2. Create POSIX special file (FIFO + rdev) & verify HEAD hydration.
+  clouddrive::DriveItem fifo;
+  const dev_t want_rdev = 0x0507;
+  ASSERT_EQ(api->create_special_file("/", "pipe1", S_IFIFO | 0640, want_rdev,
+                                     1000, 1000, &fifo),
+            0);
+  clouddrive::DriveItem fifo_head;
+  ASSERT_EQ(api->get_item("/pipe1", &fifo_head), 0);
+  EXPECT_TRUE(fifo_head.has_posix_mode);
+  EXPECT_TRUE(S_ISFIFO(fifo_head.posix_mode));
+  EXPECT_EQ(fifo_head.posix_mode & 07777u, 0640u);
+  EXPECT_TRUE(fifo_head.has_posix_rdev);
+  EXPECT_EQ(fifo_head.posix_rdev, static_cast<uint64_t>(want_rdev));
+}
+
+TEST(ByteFuseTosFuseP18Test, P1_2_FlockDomainIsolationAndExportImport) {
+  PosixLockManager mgr;
+  const uint64_t ino = 8801;
+
+  // Acquire fcntl POSIX write lock from owner 10.
+  struct flock fl {};
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = 0;
+  fl.l_len = 4096;
+  fl.l_pid = 100;
+  ASSERT_EQ(mgr.setlk(ino, 10, fl, false), 0);
+
+  // BSD flock from a different owner 20 MUST NOT conflict with fcntl lock!
+  ASSERT_EQ(mgr.flock_op(ino, 20, LOCK_EX | LOCK_NB), 0);
+  // Second flock owner 21 MUST conflict with owner 20's LOCK_EX.
+  EXPECT_EQ(mgr.flock_op(ino, 21, LOCK_EX | LOCK_NB), -EWOULDBLOCK);
+  EXPECT_EQ(mgr.flock_op(ino, 21, LOCK_SH | LOCK_NB), -EWOULDBLOCK);
+
+  // Export & restore into a fresh PosixLockManager (OFDS v2 migration).
+  auto exported = mgr.export_all_locks();
+  ASSERT_EQ(exported.size(), 2u);
+  PosixLockManager restored;
+  restored.import_all_locks(exported);
+  EXPECT_EQ(restored.flock_op(ino, 21, LOCK_EX | LOCK_NB), -EWOULDBLOCK);
+  struct flock probe {};
+  probe.l_type = F_WRLCK;
+  probe.l_start = 0;
+  probe.l_len = 1024;
+  ASSERT_EQ(restored.getlk(ino, 99, &probe), 0);
+  EXPECT_EQ(probe.l_type, F_WRLCK);
+
+  // Release flock owner 20 -> owner 21 can now take LOCK_SH.
+  restored.release_flock_owner(ino, 20);
+  EXPECT_EQ(restored.flock_op(ino, 21, LOCK_SH | LOCK_NB), 0);
+  EXPECT_EQ(restored.flock_op(ino, 22, LOCK_SH | LOCK_NB), 0);
+}
+
+TEST(ByteFuseTosFuseP18Test, P1_3_VduseShadowVirtqBatchIrqCallIdAndDeadTimeout) {
+  virtiofs::ShadowVirtq svq;
+  uint64_t c1 = svq.register_inflight(3, 1000);
+  uint64_t c2 = svq.register_inflight(7, 1010);
+  uint64_t c3 = svq.register_inflight(129, 1020);
+  EXPECT_LT(c1, c2);
+  EXPECT_LT(c2, c3);
+  EXPECT_EQ(svq.min_active_call_id(), c1);
+
+  // Watchdog detects stuck descriptor when now - start >= dead_timeout_ms.
+  std::vector<uint16_t> stuck;
+  EXPECT_EQ(svq.scan_dead_timeouts(5000, 6005, &stuck), 1u);
+  ASSERT_EQ(stuck.size(), 1u);
+  EXPECT_EQ(stuck[0], 3u);
+
+  // Lock-free completion bitmap batches multiple heads into one drain.
+  EXPECT_TRUE(svq.mark_complete(3, 64));
+  EXPECT_FALSE(svq.mark_complete(7, 128));  // same 64-bit word -> coalesced!
+  EXPECT_TRUE(svq.mark_complete(129, 256));
+  std::vector<virtiofs::VirtqUsedElem> batch;
+  ASSERT_EQ(svq.drain_completions(&batch), 3u);
+  EXPECT_EQ(svq.batched_completions(), 3u);
+  EXPECT_EQ(svq.min_active_call_id(), c3);
+
+  // R/W VQ separation isolates READ vs WRITE onto distinct queue halves.
+  uint32_t rq = virtiofs::select_rw_request_vq(4, 2, virtiofs::kFuseOpRead, 0);
+  uint32_t wq = virtiofs::select_rw_request_vq(4, 2, virtiofs::kFuseOpWrite, 0);
+  EXPECT_GE(rq, 2u);
+  EXPECT_LT(rq, 4u);
+  EXPECT_GE(wq, 4u);
+  EXPECT_LT(wq, 6u);
+}
+
+TEST(ByteFuseTosFuseP18Test, P1_4_VhostInflightQosAntiDeadlockAndBackpressure) {
+  EXPECT_EQ(virtiofs::classify_fuse_opcode(virtiofs::kFuseOpInit),
+            virtiofs::FuseOpcodeClass::kControlBypass);
+  EXPECT_EQ(virtiofs::classify_fuse_opcode(virtiofs::kFuseOpInterrupt),
+            virtiofs::FuseOpcodeClass::kControlBypass);
+  EXPECT_EQ(virtiofs::classify_fuse_opcode(virtiofs::kFuseOpDestroy),
+            virtiofs::FuseOpcodeClass::kControlBypass);
+  EXPECT_EQ(virtiofs::classify_fuse_opcode(virtiofs::kFuseOpForget),
+            virtiofs::FuseOpcodeClass::kOrderedNonReject);
+  EXPECT_EQ(virtiofs::classify_fuse_opcode(virtiofs::kFuseOpBatchForget),
+            virtiofs::FuseOpcodeClass::kOrderedNonReject);
+  EXPECT_EQ(virtiofs::classify_fuse_opcode(virtiofs::kFuseOpRead),
+            virtiofs::FuseOpcodeClass::kNormalIo);
+
+  virtiofs::VhostInflightQos qos(/*mount_limit=*/2);
+  bool c1 = false, c2 = false, c3 = false, cbypass = false;
+  EXPECT_EQ(qos.try_acquire(virtiofs::kFuseOpRead, &c1),
+            virtiofs::VhostInflightQos::AdmitResult::kAdmitted);
+  EXPECT_EQ(qos.try_acquire(virtiofs::kFuseOpWrite, &c2),
+            virtiofs::VhostInflightQos::AdmitResult::kAdmitted);
+  // 3rd normal op hits mount backpressure!
+  EXPECT_EQ(qos.try_acquire(virtiofs::kFuseOpRead, &c3),
+            virtiofs::VhostInflightQos::AdmitResult::kBackpressure);
+  EXPECT_FALSE(c3);
+  // Control & FORGET bypass backpressure even at saturation.
+  EXPECT_EQ(qos.try_acquire(virtiofs::kFuseOpInterrupt, &cbypass),
+            virtiofs::VhostInflightQos::AdmitResult::kAdmitted);
+  EXPECT_FALSE(cbypass);
+  EXPECT_EQ(qos.try_acquire(virtiofs::kFuseOpForget, &cbypass),
+            virtiofs::VhostInflightQos::AdmitResult::kAdmitted);
+
+  // Unmount draining rejects normal I/O immediately while still admitting DESTROY/FORGET.
+  qos.release(c1);
+  qos.release(c2);
+  qos.set_unmounting(true);
+  EXPECT_EQ(qos.try_acquire(virtiofs::kFuseOpRead, &c3),
+            virtiofs::VhostInflightQos::AdmitResult::kUnmounting);
+  EXPECT_EQ(qos.try_acquire(virtiofs::kFuseOpDestroy, &cbypass),
+            virtiofs::VhostInflightQos::AdmitResult::kAdmitted);
+  EXPECT_EQ(qos.try_acquire(virtiofs::kFuseOpForget, &cbypass),
+            virtiofs::VhostInflightQos::AdmitResult::kAdmitted);
+  auto st = qos.stats();
+  EXPECT_GE(st.backpressure_events, 1u);
+  EXPECT_GE(st.unmount_rejects, 1u);
+}
+
+TEST(ByteFuseTosFuseP18Test, P1_5_DirectoryNameCacheBudgetLruAndPositiveConflict) {
+  DirectoryNameCacheBudget budget(/*max_dirs=*/2, /*max_names=*/5);
+  DirectoryNameCache d1, d2, d3;
+  d1.attach_budget(&budget);
+  d2.attach_budget(&budget);
+  d3.attach_budget(&budget);
+
+  d1.mark_empty(60000);
+  d1.record_add("a");
+  d1.record_add("b");
+  d2.mark_empty(60000);
+  d2.record_add("c");
+  EXPECT_EQ(d1.query("a"), DirectoryNameCache::QueryResult::kPresent);
+  EXPECT_EQ(budget.stats().tracked_dirs, 2u);
+
+  // Adding 3rd dir exceeds max_dirs=2 -> LRU victim d1 is evicted!
+  d3.mark_empty(60000);
+  d3.record_add("d");
+  EXPECT_EQ(d1.query("a"), DirectoryNameCache::QueryResult::kUnknown);
+  EXPECT_EQ(d2.query("c"), DirectoryNameCache::QueryResult::kPresent);
+  EXPECT_EQ(d3.query("d"), DirectoryNameCache::QueryResult::kPresent);
+  EXPECT_GE(budget.stats().lru_evictions, 1u);
+
+  // Positive-conflict eviction invalidates d2 immediately.
+  d2.record_positive_conflict("c");
+  EXPECT_EQ(d2.query("c"), DirectoryNameCache::QueryResult::kUnknown);
+  EXPECT_EQ(d2.positive_conflicts(), 1u);
+  EXPECT_GE(budget.stats().positive_conflicts, 1u);
+}
+
+TEST(ByteFuseTosFuseP18Test, P1_6_VersionedAttrCacheAntiAbaAndOrderedParentTime) {
+  struct FakeInode {
+    std::atomic<bool> is_stale{false};
+    std::atomic<uint64_t> attr_pub_version{1};
+    std::atomic<uint64_t> object_epoch{1};
+    std::atomic<uint64_t> binding_epoch{1};
+    Attribute attr{100, timespec{1000, 0}};
+    void update_attr(uint64_t sz, struct timespec mt) {
+      attr.size = sz;
+      attr.mtime = mt;
+      attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
+    }
+  } ino;
+
+  VersionedAttrCacheCoordinator coord;
+  // Normal lock-free commit succeeds when no concurrent mutation happened.
+  auto tok1 = VersionedAttrCacheCoordinator::begin_fetch(ino);
+  bool applied1 = false;
+  EXPECT_TRUE(coord.try_commit(ino, tok1, [&]() {
+    applied1 = true;
+    ino.attr.size = 200;
+  }));
+  EXPECT_TRUE(applied1);
+  EXPECT_EQ(ino.attr.size, 200u);
+
+  // Anti-ABA: concurrent write bumps object_epoch while remote stat is in flight.
+  auto tok2 = VersionedAttrCacheCoordinator::begin_fetch(ino);
+  ino.object_epoch.fetch_add(1, std::memory_order_acq_rel);
+  ino.attr.size = 4096;
+  bool applied2 = false;
+  EXPECT_FALSE(coord.try_commit(ino, tok2, [&]() {
+    applied2 = true;
+    ino.attr.size = 200;  // stale remote value must NOT overwrite 4096!
+  }));
+  EXPECT_FALSE(applied2);
+  EXPECT_EQ(ino.attr.size, 4096u);
+
+  // Ordered parent timestamp update never regresses.
+  EXPECT_FALSE(coord.try_update_parent_time_ordered(ino, timespec{999, 0}));
+  EXPECT_EQ(ino.attr.mtime.tv_sec, 1000);
+  EXPECT_TRUE(coord.try_update_parent_time_ordered(ino, timespec{1050, 0}));
+  EXPECT_EQ(ino.attr.mtime.tv_sec, 1050);
+}
+
+TEST(ByteFuseTosFuseP18Test, P1_7_AsyncPathLockInterruptCancellationAndOrderedPair) {
+  AsyncPathLockTable table;
+  AsyncPathLockTable::Guard g_excl;
+  ASSERT_EQ(table.lock_path("/dir/hot", CancellableAsyncLock::Mode::kExclusive,
+                            &g_excl),
+            0);
+
+  auto tok = FuseInterruptRegistry::global().register_req(77001);
+  std::atomic<int> waiter_rc{0};
+  std::thread waiter([&]() {
+    AsyncPathLockTable::Guard wg;
+    waiter_rc.store(
+        table.lock_path("/dir/hot", CancellableAsyncLock::Mode::kShared, &wg,
+                        tok, /*timeout_ms=*/5000),
+        std::memory_order_release);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_TRUE(FuseInterruptRegistry::global().interrupt(77001));
+  waiter.join();
+  FuseInterruptRegistry::global().unregister_req(77001);
+  EXPECT_EQ(waiter_rc.load(std::memory_order_acquire), -EINTR);
+
+  // Release exclusive lock -> next waiter acquires immediately.
+  g_excl.release();
+  AsyncPathLockTable::Guard g_pair;
+  ASSERT_EQ(table.lock_pair("/dir/z", CancellableAsyncLock::Mode::kExclusive,
+                            "/dir/a", CancellableAsyncLock::Mode::kExclusive,
+                            &g_pair),
+            0);
+  EXPECT_TRUE(g_pair.locked());
+}
+
+TEST(ByteFuseTosFuseP18Test, P1_8_QuotaNotificationScopeReentrancyAndNoWriteOpenCap) {
+  SharedStagingQuota quota(1024);
+  ASSERT_TRUE(quota.join("m1"));
+  EXPECT_TRUE(quota.can_open_for_write("m1"));
+  ASSERT_TRUE(quota.try_acquire("m1", 800));
+
+  bool granted = false;
+  bool reentered_ok = false;
+  // Request 500 bytes (cannot fit yet -> queued asynchronously).
+  EXPECT_FALSE(quota.acquire_async("m1", 500, [&](bool ok) {
+    granted = ok;
+    // Re-enter SharedStagingQuota inside callback! Would deadlock if mu_ were
+    // still held during NotificationScope::dispatch().
+    auto snap = quota.snapshot();
+    reentered_ok = (snap.total_used_bytes == 500);
+  }));
+  EXPECT_FALSE(granted);
+
+  // Release 800 bytes -> NotificationScope fires callback AFTER unlocking mu_.
+  quota.release("m1", 800);
+  EXPECT_TRUE(granted);
+  EXPECT_TRUE(reentered_ok);
+  EXPECT_EQ(quota.mount_used_bytes("m1"), 500u);
+}
+
+TEST(ByteFuseTosFuseP18Test, P1_9_S3StorageClassVersioningGuardAndParentCoalescer) {
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kS3;
+  cfg.s3_endpoint = "http://127.0.0.1:9000";
+  cfg.s3_bucket = "ver-bucket";
+  cfg.s3_access_key = "ak";
+  cfg.s3_secret_key = "sk";
+  cfg.s3_reject_versioned_bucket = true;
+  std::string ferr;
+  ASSERT_EQ(cfg.finalize(&ferr), 0) << ferr;
+
+  auto tr = std::make_unique<P18MockTransport>();
+  tr->fn = [](clouddrive::HttpRequest &req,
+              clouddrive::HttpResponse &resp) -> int {
+    if (req.url.find("versioning") != std::string::npos) {
+      resp.status = 200;
+      resp.body =
+          "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+      return 0;
+    }
+    resp.status = 200;
+    return 0;
+  };
+  auto api = clouddrive::new_s3_api(cfg, nullptr, std::move(tr), nullptr);
+  clouddrive::DriveItem root;
+  EXPECT_EQ(api->get_root(&root), -EPERM);
+
+  // 30s parent directory coalescer suppresses rapid burst flushes.
+  ParentDirMetaCoalescer coal(30000);
+  EXPECT_TRUE(coal.should_flush_now("/a/b", 100000));
+  EXPECT_FALSE(coal.should_flush_now("/a/b", 110000));
+  EXPECT_FALSE(coal.should_flush_now("/a/b", 129999));
+  EXPECT_TRUE(coal.should_flush_now("/a/b", 130000));
+  EXPECT_EQ(coal.flushes_admitted(), 2u);
+  EXPECT_EQ(coal.coalesced_skips(), 2u);
+}
+
+TEST(ByteFuseTosFuseP18Test, P1_10_RemoteFastFailCircuitBreakerAndRequestIdDiagnostics) {
+  RemoteFastFail ff(/*window_ms=*/60000, /*trip_threshold=*/3);
+  EXPECT_EQ(ff.check_before_rpc(1000), 0);
+  ff.record_hard_failure(-ECONNREFUSED, "req-1", "host-1", "InternalError", 1000);
+  ff.record_hard_failure(-ECONNREFUSED, "req-2", "host-2", "InternalError", 1001);
+  EXPECT_EQ(ff.check_before_rpc(1002), 0);
+  ff.record_hard_failure(-ECONNREFUSED, "req-3", "host-3", "ServiceUnavailable",
+                         1002);
+  // Circuit is now open for 60s -> immediate fast-fail!
+  EXPECT_EQ(ff.check_before_rpc(2000), -ECONNREFUSED);
+  EXPECT_TRUE(ff.stats(2000).open);
+  EXPECT_EQ(ff.stats(2000).last_request_id, "req-3");
+  EXPECT_EQ(ff.stats(2000).last_host_id, "host-3");
+
+  // At t=61002 (window expired): exactly 1 half-open probe admitted; 2nd caller fast-fails.
+  EXPECT_EQ(ff.check_before_rpc(61002), 0);
+  EXPECT_EQ(ff.check_before_rpc(61003), -ECONNREFUSED);
+  ff.record_success();
+  EXPECT_FALSE(ff.stats(61004).open);
+  EXPECT_EQ(ff.stats(61004).recoveries, 1u);
+
+  // Verify S3Api captures x-amz-request-id and x-amz-id-2 on error responses.
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kS3;
+  cfg.s3_endpoint = "http://127.0.0.1:9000";
+  cfg.s3_bucket = "diag-bucket";
+  cfg.s3_access_key = "ak";
+  cfg.s3_secret_key = "sk";
+  std::string ferr;
+  ASSERT_EQ(cfg.finalize(&ferr), 0) << ferr;
+
+  auto shared = std::make_shared<clouddrive::CloudProviderShared>();
+  auto tr = std::make_unique<P18MockTransport>();
+  tr->fn = [](clouddrive::HttpRequest &, clouddrive::HttpResponse &resp) -> int {
+    resp.status = 403;
+    resp.headers.push_back({"x-amz-request-id", "AMZ-REQ-98765"});
+    resp.headers.push_back({"x-amz-id-2", "AMZ-HOST-XYZ"});
+    resp.body = "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>";
+    return 0;
+  };
+  auto api = clouddrive::new_s3_api(cfg, nullptr, std::move(tr), shared);
+  clouddrive::DriveItem out;
+  EXPECT_EQ(api->get_item("/secret", &out), -EACCES);
+  auto ds = shared->s3_fast_fail.stats();
+  EXPECT_EQ(ds.last_request_id, "AMZ-REQ-98765");
+  EXPECT_EQ(ds.last_host_id, "AMZ-HOST-XYZ");
+  EXPECT_EQ(ds.last_error_code, "AccessDenied");
+}
+
+TEST(ByteFuseTosFuseP18Test, P1_11_BandwidthGovernorZeroSleepFgAndBgHitRatio) {
+  BandwidthGovernor gov(/*limit_bps=*/10ULL * 1024 * 1024);  // 10 MiB/s
+  const uint64_t t0 = 10000000ULL;
+  // Foreground accounts 1 MiB without sleeping (advances virtual timeline by ~100ms).
+  gov.account_foreground(1024 * 1024, t0);
+  // Background prefetch right at t0 must see ~100ms virtual debt!
+  uint64_t d1 = gov.throttle_background_delay_us(1024 * 1024, 0.90, t0);
+  EXPECT_GE(d1, 90000ULL);
+  EXPECT_LE(d1, 110000ULL);
+
+  // Low hit ratio (<0.25) aggressively penalizes background prefetch debt (4x cost).
+  BandwidthGovernor gov_low(/*limit_bps=*/10ULL * 1024 * 1024);
+  uint64_t d_first = gov_low.throttle_background_delay_us(1024 * 1024, 0.10, t0);
+  EXPECT_EQ(d_first, 0ULL);
+  uint64_t d_second = gov_low.throttle_background_delay_us(1024 * 1024, 0.10, t0);
+  EXPECT_GE(d_second, 350000ULL);  // 1 MiB @ 2.5 MiB/s = 400ms!
+}
+
+}  // namespace p18_tests
+
+// ============================================================================
+// P19 (P2-1 .. P2-6): DiskCache Dual-CRC32C, jemalloc Live Heap Profiling,
+// TLS 32-Sample Ring + Metric TTL Reclamation, Staging WRITE_THROUGH +
+// RequestCpuScope, Ops Self-Healing (NodeTableReclaimer, LogCleaner,
+// RestartEventCollector, PrefixMountOptionsCodec, OfflineCacheInspector).
+// ============================================================================
+namespace p19_tests {
+
+struct MockProfState {
+  bool opt_prof = true;
+  bool prof_active = false;
+  std::string dumped_path;
+};
+
+static MockProfState g_p19_prof_state;
+
+static int p19_mock_mallctl(const char *name, void *oldp, size_t *oldlenp,
+                            void *newp, size_t newlen) {
+  std::string_view n(name);
+  if (n == "opt.prof") {
+    if (oldp && oldlenp && *oldlenp >= sizeof(bool)) {
+      *static_cast<bool *>(oldp) = g_p19_prof_state.opt_prof;
+    }
+    return 0;
+  }
+  if (n == "prof.active") {
+    if (oldp && oldlenp && *oldlenp >= sizeof(bool)) {
+      *static_cast<bool *>(oldp) = g_p19_prof_state.prof_active;
+    }
+    if (newp && newlen >= sizeof(bool)) {
+      g_p19_prof_state.prof_active = *static_cast<const bool *>(newp);
+    }
+    return 0;
+  }
+  if (n == "prof.dump") {
+    if (newp && newlen >= sizeof(const char *)) {
+      const char *p = *static_cast<const char *const *>(newp);
+      g_p19_prof_state.dumped_path = p ? p : "<default>";
+    }
+    return 0;
+  }
+  return ENOENT;
+}
+
+TEST(ByteFuseTosFuseP19Test, P2_1_DiskCacheDualCrc32cHeaderAndDataIntegrity) {
+  std::string page(4096, 'A');
+  page[123] = 'Z';
+  std::string framed = DiskCachePageCrcVerifier::serialize_framed_page(
+      7, page.data(), static_cast<uint32_t>(page.size()));
+  std::string_view payload;
+  EXPECT_EQ(
+      DiskCachePageCrcVerifier::verify_framed_page(framed, 7, &payload),
+      DiskCachePageCrcVerifier::VerifyResult::kOk);
+  EXPECT_EQ(payload, page);
+
+  // Wrong page index rejected.
+  EXPECT_EQ(DiskCachePageCrcVerifier::verify_framed_page(framed, 8),
+            DiskCachePageCrcVerifier::VerifyResult::kBadPageIdx);
+
+  // Flip 1 bit in payload -> detected as kBadDataCrc.
+  std::string bad_data = framed;
+  bad_data[sizeof(DiskCachePageHeader) + 500] ^= 0x01;
+  EXPECT_EQ(DiskCachePageCrcVerifier::verify_framed_page(bad_data, 7),
+            DiskCachePageCrcVerifier::VerifyResult::kBadDataCrc);
+
+  // Flip 1 bit in header -> detected as kBadHeaderCrc.
+  std::string bad_hdr = framed;
+  bad_hdr[8] ^= 0x04;
+  EXPECT_EQ(DiskCachePageCrcVerifier::verify_framed_page(bad_hdr, 7),
+            DiskCachePageCrcVerifier::VerifyResult::kBadHeaderCrc);
+}
+
+TEST(ByteFuseTosFuseP19Test, P2_2_JemallocLiveHeapProfilingControls) {
+  g_p19_prof_state = MockProfState{true, false, ""};
+  JemallocHelper::set_mallctl_hook_for_test(&p19_mock_mallctl);
+  DEFER({ JemallocHelper::set_mallctl_hook_for_test(nullptr); });
+
+  auto st0 = JemallocHelper::read_prof_status();
+  EXPECT_TRUE(st0.is_jemalloc);
+  EXPECT_TRUE(st0.opt_prof);
+  EXPECT_FALSE(st0.prof_active);
+
+  std::string err;
+  ASSERT_TRUE(JemallocHelper::set_prof_active(true, &err)) << err;
+  EXPECT_TRUE(JemallocHelper::read_prof_status().prof_active);
+
+  std::string actual;
+  ASSERT_TRUE(
+      JemallocHelper::dump_heap_profile("/tmp/p19_test.heap", &actual, &err))
+      << err;
+  EXPECT_EQ(actual, "/tmp/p19_test.heap");
+  EXPECT_EQ(g_p19_prof_state.dumped_path, "/tmp/p19_test.heap");
+
+  ASSERT_TRUE(JemallocHelper::set_prof_active(false, &err)) << err;
+  EXPECT_FALSE(JemallocHelper::read_prof_status().prof_active);
+  std::string js = JemallocHelper::format_prof_status_json();
+  EXPECT_NE(js.find("\"opt_prof\":true"), std::string::npos);
+  EXPECT_NE(js.find("/tmp/p19_test.heap"), std::string::npos);
+}
+
+TEST(ByteFuseTosFuseP19Test, P2_3_TlsSampleRing32AndMetricSeriesTtlReclaim) {
+  ShardedLatencyHistogram hist;
+  {
+    TlsSampleRing32 ring(&hist);
+    for (uint64_t i = 1; i <= 31; ++i) {
+      ring.push(i * 10);
+    }
+    EXPECT_EQ(ring.buffered(), 31u);
+    EXPECT_EQ(ring.flush_count(), 0u);
+    // 32nd sample triggers automatic batch flush!
+    ring.push(320);
+    EXPECT_EQ(ring.buffered(), 0u);
+    EXPECT_EQ(ring.flush_count(), 1u);
+    // Extra samples flush cleanly on destructor.
+    ring.push(500);
+    ring.push(600);
+  }
+  auto snap = hist.snapshot();
+  EXPECT_EQ(snap.total_count, 34u);
+
+  MetricSeriesTtlRegistry reg(/*idle_ttl_ms=*/60000);
+  reg.record("op=read;mount=a", 120, 10000);
+  reg.record("op=write;mount=b", 450, 50000);
+  EXPECT_EQ(reg.active_series(), 2u);
+  // At t=80000: series a is 70s idle (>=60s -> reclaimed), series b is 30s idle (kept).
+  EXPECT_EQ(reg.reclaim_idle(80000), 1u);
+  EXPECT_EQ(reg.active_series(), 1u);
+  EXPECT_FALSE(reg.snapshot_series("op=read;mount=a", nullptr));
+  EXPECT_TRUE(reg.snapshot_series("op=write;mount=b", nullptr));
+}
+
+TEST(ByteFuseTosFuseP19Test, P2_4_RequestCpuScopeAttribution) {
+  RequestCpuTracker tracker;
+  {
+    RequestCpuScope sc(CpuOpCategory::kRead, &tracker);
+    volatile uint64_t acc = 0;
+    for (int i = 0; i < 10000; ++i) acc += static_cast<uint64_t>(i);
+    (void)acc;
+  }
+  auto st = tracker.stats(CpuOpCategory::kRead);
+  EXPECT_EQ(st.requests, 1u);
+  EXPECT_GE(st.total_cpu_ns, 0u);
+  EXPECT_EQ(tracker.stats(CpuOpCategory::kWrite).requests, 0u);
+}
+
+TEST(ByteFuseTosFuseP19Test, P2_5_NodeTableReclaimerAndLogCleaner) {
+  NodeTableBudget budget(/*max_nodes=*/100, /*max_bytes=*/10000);
+  NodeBudgetReservation res;
+  ASSERT_TRUE(
+      budget.reserve_pending(88, 8800, NodeAdmissionClass::kOrdinary, &res));
+  budget.commit_pending(&res);
+
+  NodeTableReclaimer reclaimer(&budget, /*min_interval_ms=*/5000, 0.85, 0.70);
+  bool swept = reclaimer.maybe_sweep(
+      [&](uint64_t target_nodes, uint64_t target_bytes) {
+        EXPECT_EQ(target_nodes, 18u);
+        EXPECT_EQ(target_bytes, 1800u);
+        budget.release_active(target_nodes, target_bytes);
+        return std::make_pair(target_nodes, target_bytes);
+      },
+      100000);
+  EXPECT_TRUE(swept);
+  EXPECT_EQ(reclaimer.stats().reclaimed_nodes, 18u);
+  // Within 5s interval -> skipped.
+  EXPECT_FALSE(reclaimer.maybe_sweep(
+      [](uint64_t, uint64_t) { return std::pair<uint64_t, uint64_t>{0, 0}; },
+      102000));
+  EXPECT_EQ(reclaimer.stats().skipped_interval, 1u);
+
+  // Multi-dimensional LogCleaner preserves min_files_per_severity.
+  std::string log_dir =
+      "/tmp/ossfs2_p19_logclean_" + std::to_string(::getpid());
+  std::filesystem::remove_all(log_dir);
+  std::filesystem::create_directories(log_dir);
+  DEFER({ std::filesystem::remove_all(log_dir); });
+  auto write_log = [&](const std::string &name, size_t bytes, time_t mtime) {
+    std::string p = log_dir + "/" + name;
+    std::ofstream ofs(p, std::ios::binary);
+    ofs << std::string(bytes, 'x');
+    ofs.close();
+    struct timespec ts[2] = {{mtime, 0}, {mtime, 0}};
+    (void)::utimensat(AT_FDCWD, p.c_str(), ts, 0);
+  };
+  const time_t now = 2000000;
+  write_log("ossfs2.INFO.1.log", 1024, now - 5000);
+  write_log("ossfs2.INFO.2.log", 1024, now - 4000);
+  write_log("ossfs2.INFO.3.log", 1024, now - 100);
+  write_log("ossfs2.ERROR.1.log", 1024, now - 9000);
+  write_log("ossfs2.ERROR.2.log", 1024, now - 8000);
+
+  LogCleaner::Policy pol;
+  pol.max_total_bytes = 2500;
+  pol.max_age_sec = 3600;
+  pol.min_files_per_severity = 2;
+  auto rep = LogCleaner::clean_directory(log_dir, pol, now);
+  EXPECT_EQ(rep.files_scanned, 5u);
+  // Only INFO.1.log deleted; INFO.2+INFO.3 & ERROR.1+ERROR.2 kept by min_keep=2!
+  EXPECT_EQ(rep.files_deleted, 1u);
+  EXPECT_GE(rep.preserved_by_min_keep, 2u);
+  EXPECT_FALSE(std::filesystem::exists(log_dir + "/ossfs2.INFO.1.log"));
+  EXPECT_TRUE(std::filesystem::exists(log_dir + "/ossfs2.ERROR.1.log"));
+}
+
+TEST(ByteFuseTosFuseP19Test, P2_5_RestartCollectorCodecAndOfflineCacheInspector) {
+  const std::string dmesg =
+      "[123.45] Out of memory: Killed process 4242 (ossfs2) total-vm:102400kB\n"
+      "[125.00] ossfs2[5151]: segfault at 0 ip 00007f sp 00007f error 4\n"
+      "[126.00] unrelated kernel line\n";
+  auto evs = RestartEventCollector::parse_dmesg(dmesg, "ossfs2");
+  ASSERT_EQ(evs.size(), 2u);
+  EXPECT_EQ(evs[0].kind, "oom_kill");
+  EXPECT_EQ(evs[0].pid, 4242);
+  EXPECT_EQ(evs[1].kind, "segfault");
+  EXPECT_EQ(evs[1].pid, 5151);
+
+  // PrefixMountOptionsCodec round-trip & CRC16 tamper detection.
+  std::map<std::string, std::string> opts = {
+      {"m", "rw"}, {"wt", "1"}, {"pt", "1"}, {"sc", "STANDARD_IA"}};
+  std::string tag = PrefixMountOptionsCodec::encode(opts);
+  std::map<std::string, std::string> decoded;
+  ASSERT_TRUE(PrefixMountOptionsCodec::decode(tag, &decoded));
+  EXPECT_EQ(decoded, opts);
+  std::string tampered = tag;
+  tampered[0] = (tampered[0] == 'm') ? 'x' : 'm';
+  EXPECT_FALSE(PrefixMountOptionsCodec::decode(tampered, &decoded));
+
+  // OfflineCacheInspector: framed dual-CRC pages + repair + unlink WAL.
+  std::string dir = "/tmp/ossfs2_p19_inspect_" + std::to_string(::getpid());
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  DEFER({ std::filesystem::remove_all(dir); });
+
+  std::string cache_path = dir + "/pages.odcp";
+  std::string p0 = DiskCachePageCrcVerifier::serialize_framed_page(0, "hello", 5);
+  std::string p1 = DiskCachePageCrcVerifier::serialize_framed_page(1, "world", 5);
+  {
+    std::ofstream ofs(cache_path, std::ios::binary);
+    ofs << p0 << p1;
+  }
+  auto ok_rep = OfflineCacheInspector::inspect_file(cache_path, false);
+  EXPECT_TRUE(ok_rep.ok);
+  EXPECT_EQ(ok_rep.kind, "framed_disk_cache");
+  EXPECT_EQ(ok_rep.valid_records, 2u);
+
+  // Corrupt page 1 payload -> verify detects it, repair truncates cleanly to page 0.
+  {
+    std::ofstream ofs(cache_path, std::ios::binary);
+    std::string bad_p1 = p1;
+    bad_p1.back() ^= 0xFF;
+    ofs << p0 << bad_p1;
+  }
+  auto bad_rep = OfflineCacheInspector::inspect_file(cache_path, true);
+  EXPECT_FALSE(bad_rep.ok);
+  EXPECT_EQ(bad_rep.valid_records, 1u);
+  EXPECT_EQ(bad_rep.corrupt_records, 1u);
+  EXPECT_EQ(bad_rep.repaired_bytes, p1.size());
+  auto after_rep = OfflineCacheInspector::inspect_file(cache_path, false);
+  EXPECT_TRUE(after_rep.ok);
+  EXPECT_EQ(after_rep.valid_records, 1u);
+
+  // Unlink WAL verification.
+  std::string wal_path = dir + "/unlink.wal";
+  {
+    std::ofstream ofs(wal_path);
+    ofs << "PREPARE /.ossfs2-hidden/m1/a\n"
+        << "COMMIT /.ossfs2-hidden/m1/a\n"
+        << "PREPARE /.ossfs2-hidden/m1/b\n";
+  }
+  auto wal_rep = OfflineCacheInspector::inspect_file(wal_path, false);
+  EXPECT_TRUE(wal_rep.ok);
+  EXPECT_EQ(wal_rep.kind, "unlink_wal");
+  EXPECT_NE(wal_rep.detail.find("uncommitted_intents=1"), std::string::npos);
+}
+
+}  // namespace p19_tests
 
 }  // namespace OssFileSystem

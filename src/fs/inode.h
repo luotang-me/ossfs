@@ -116,11 +116,12 @@ struct Attribute {
   static mode_t DEFAULT_FILE_MODE;
 };
 
-// Posix extended attributes (mode/uid/gid/atime).
+// Posix extended attributes (mode/uid/gid/atime/rdev).
 struct PosixExtAttr {
   mode_t mode = 0;
   uid_t uid = 0;
   gid_t gid = 0;
+  dev_t rdev = 0;
   struct timespec atime = {};
 };
 
@@ -144,11 +145,20 @@ struct Inode {
   // so stale async GETATTR/READDIRPLUS responses cannot overwrite newer state.
   std::atomic<uint64_t> object_epoch{1};
   std::atomic<uint64_t> binding_epoch{1};
-  // P7-2 (ByteFuse xattrs_known_empty fast-path): short-circuits repetitive
-  // security.*/system.* (ls -la / cp -a / SELinux / POSIX ACL) and empty xattr
-  // lookups directly with -ENODATA/0 without a background Photon executor hop.
+  // P18 (P1-6): Monotonic publication version guarding lock-free remote getattr
+  // commits against ABA races with concurrent setattr/write/truncate/rename.
+  std::atomic<uint64_t> attr_pub_version{1};
+  // Authoritative st_nlink reported by backend (e.g. CloudDriveStore
+  // dir_nlink_tracker for directories and HardlinkRegistry for files);
+  // 0 falls back to default (2 for dirs, 1 for files).
+  uint32_t cached_nlink = 0;
+  // P7-2 / P17 (P0-5): Inode-level empty xattr hints. `security_cap_known_absent`
+  // is strictly scoped to `security.capability` probes so a missing capability
+  // xattr NEVER cross-poisons `system.posix_acl_*` or `security.selinux`.
   std::atomic<bool> xattrs_known_empty{false};
   std::atomic<bool> sys_xattrs_known_empty{false};
+  std::atomic<bool> security_cap_known_absent{false};
+  std::atomic<bool> saw_security_capability_xattr{false};
   // P16-D: Lock-free fast-path indicator for FUSE_WRITE_KILL_PRIV SUID/SGID
   // clearing (0 overhead on the 99.9999% non-setuid/setgid write path).
   std::atomic<bool> has_suid_sgid{false};
@@ -156,6 +166,7 @@ struct Inode {
   void clear_xattr_empty_hints() {
     xattrs_known_empty.store(false, std::memory_order_release);
     sys_xattrs_known_empty.store(false, std::memory_order_release);
+    security_cap_known_absent.store(false, std::memory_order_release);
   }
 
   uint64_t renew_object_epoch() {
@@ -249,7 +260,13 @@ struct Inode {
   void fill_statbuf(struct stat *stbuf) const;
 
   PosixExtAttr *ensure_posix_ext() {
-    if (!posix_ext) posix_ext = std::make_unique<PosixExtAttr>();
+    if (!posix_ext) {
+      posix_ext = std::make_unique<PosixExtAttr>();
+      posix_ext->mode = Attribute::get_default_full_mode(type);
+      posix_ext->uid = Attribute::DEFAULT_UID;
+      posix_ext->gid = Attribute::DEFAULT_GID;
+      posix_ext->atime = attr.mtime;
+    }
     return posix_ext.get();
   }
 
@@ -265,6 +282,12 @@ struct Inode {
   struct timespec get_atime() const {
     return posix_ext ? posix_ext->atime : attr.mtime;
   }
+  dev_t get_rdev() const {
+    return posix_ext ? posix_ext->rdev : 0;
+  }
+  void set_rdev(dev_t rdev) {
+    if (posix_ext) posix_ext->rdev = rdev;
+  }
   struct timespec get_mtime() const {
     return attr.mtime;
   }
@@ -273,6 +296,7 @@ struct Inode {
     if (posix_ext) posix_ext->mode = mode;
     has_suid_sgid.store((mode & (S_ISUID | S_ISGID)) != 0,
                         std::memory_order_release);
+    attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
   }
   bool clear_suid_sgid_bits_locked() {
     if (!posix_ext) {
@@ -325,6 +349,12 @@ struct FileInode final : public Inode {
   // CloudDrive mode and applied right after upload commit.
   bool has_pending_mtime = false;
   int64_t pending_mtime_ms = 0;
+  // P18 (P1-1): Deferred inherited POSIX.1e access ACL for files created via
+  // creat() whose remote object does not exist until first writer flush().
+  std::string pending_access_acl;
+  // P17 (P0-9): True once cold-open has hydrated full POSIX metadata via HEAD
+  // (or the file was created locally).
+  bool posix_meta_hydrated = false;
 
   // P1-3 FUSE_NOTIFY_STORE reuse & auto-backoff tracking (lock-free).
   std::atomic<bool> notify_store_injected{false};
@@ -368,6 +398,10 @@ struct FileInode final : public Inode {
   bool is_dirty_file() const {
     return is_dirty;
   }
+
+  // P18 (P1-11): Active writable open count (guarded by inode_lock) for
+  // multi-writer keep_cache auto-downgrade protection.
+  int active_writer_cnt = 0;
 
   bool is_data_changed(const struct stat *stbuf,
                        const CompactEtag &remote_etag) const;

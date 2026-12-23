@@ -249,7 +249,8 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
            "cd-warmup <path|status|cancel> [max_mb], "
            "cd-inflight [threshold_ms], cd-cpu-budget, "
            "cd-accesslog <sec|status|dump|jsonl|off>, cd-inode-peek <path>, "
-           "cd-mem-purge [fraction], cd-qos <status|reset|set k=v...>, "
+           "cd-mem-purge [fraction], cd-mem-prof <status|start|stop|dump [path]>, "
+           "cd-qos <status|reset|set k=v...>, "
            "cd-persist-state, cd-reload-creds [path], "
            "cd-pool-health [stall_ms], cd-flags <list|get k|set k v>, "
            "cd-mem-stats, cd-failpoint <status|clear|set name errno|delay_ms val [times]>, "
@@ -1483,6 +1484,36 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
         ",\"purge_ok\":" + std::string(rres.purge_ok ? "true" : "false") +
         ",\"duration_us\":" + std::to_string(rres.duration_us) + "}\n";
     return out;
+  }
+
+  if (cmd == "cd-mem-prof") {
+    auto toks = split_ws_tokens(rest);
+    if (toks.empty() || toks[0] == "status") {
+      return JemallocHelper::format_prof_status_json() + "\n";
+    }
+    std::string err;
+    if (toks[0] == "start" || toks[0] == "on") {
+      bool ok = JemallocHelper::set_prof_active(true, &err);
+      return std::string("{\"ok\":") + (ok ? "true" : "false") +
+             ",\"error\":\"" + json_escape(err) + "\",\"status\":" +
+             JemallocHelper::format_prof_status_json() + "}\n";
+    }
+    if (toks[0] == "stop" || toks[0] == "off") {
+      bool ok = JemallocHelper::set_prof_active(false, &err);
+      return std::string("{\"ok\":") + (ok ? "true" : "false") +
+             ",\"error\":\"" + json_escape(err) + "\",\"status\":" +
+             JemallocHelper::format_prof_status_json() + "}\n";
+    }
+    if (toks[0] == "dump") {
+      std::string target = (toks.size() >= 2) ? toks[1] : std::string();
+      std::string actual;
+      bool ok = JemallocHelper::dump_heap_profile(target, &actual, &err);
+      return std::string("{\"ok\":") + (ok ? "true" : "false") +
+             ",\"path\":\"" + json_escape(actual) + "\",\"error\":\"" +
+             json_escape(err) + "\",\"status\":" +
+             JemallocHelper::format_prof_status_json() + "}\n";
+    }
+    return "{\"error\":\"usage: cd-mem-prof <status|start|stop|dump [path]>\"}\n";
   }
 
   if (cmd == "cd-qos") {

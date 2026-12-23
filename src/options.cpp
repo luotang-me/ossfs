@@ -437,6 +437,19 @@ DEFINE_OPTION(umask, string, "",
               "Optional octal file creation mask (e.g. 0022) applied on "
               "create/mkdir; empty disables explicit masking",
               kFileSystemOptions, false, false, kModeAll);
+DEFINE_OPTION(mp_umask, string, "",
+              "Optional octal mountpoint root directory umask override (e.g. 0022)",
+              kFileSystemOptions, false, false, kModeAll);
+DEFINE_OPTION(escape_permission, bool, false,
+              "Bypass FUSE access() permission checks for shared container mounts",
+              kFileSystemOptions, false, false, kModeAll);
+DEFINE_OPTION(staging_write_through, bool, false,
+              "Enable staging WRITE_THROUGH mode (periodic fdatasync + "
+              "POSIX_FADV_DONTNEED to bound kernel PageCache growth)",
+              kFileSystemOptions, false, false, kModeAll);
+DEFINE_OPTION(staging_write_through_bytes, uint64, 4 * 1024 * 1024,
+              "Flush/drop window size in bytes for --staging_write_through",
+              kFileSystemOptions, false, false, kModeAll);
 
 static bool validate_seq_read_detect_count(const char *flagname,
                                            int32_t value) {

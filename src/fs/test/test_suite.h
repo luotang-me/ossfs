@@ -219,8 +219,9 @@ class Ossfs2TestSuite : public ::testing::Test {
     }
 
     int mknod(uint64_t parent, std::string_view name, mode_t mode, uid_t uid,
-              gid_t gid, uint64_t *nodeid, struct stat *stbuf) override {
-      return OssFs::mknod(parent, name, mode, uid, gid, nodeid, stbuf);
+              gid_t gid, uint64_t *nodeid, struct stat *stbuf,
+              dev_t rdev = 0) override {
+      return OssFs::mknod(parent, name, mode, uid, gid, nodeid, stbuf, rdev);
     }
 
     int fallocate(uint64_t nodeid, off_t offset, off_t length,

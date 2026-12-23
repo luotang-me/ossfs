@@ -152,6 +152,22 @@ struct DriveItem {
   // `x-amz-meta-user-*` object metadata headers.
   std::map<std::string, std::string> user_xattrs;
   bool user_xattrs_loaded = false;
+  // P17: Optional persisted POSIX mode/uid/gid headers parsed from S3 HEAD.
+  bool has_posix_mode = false;
+  uint32_t posix_mode = 0;
+  bool has_posix_uid = false;
+  uint32_t posix_uid = 0;
+  bool has_posix_gid = false;
+  uint32_t posix_gid = 0;
+  // P18 (P1-1 / P1-9): S3 native/compat symlinks, special files (rdev),
+  // persisted atime, POSIX ACL xattrs, and object storage class.
+  bool is_symlink = false;
+  std::string symlink_target;
+  bool has_posix_atime = false;
+  struct timespec posix_atime = {};
+  bool has_posix_rdev = false;
+  uint64_t posix_rdev = 0;
+  std::string storage_class;
 
   const std::string &effective_id() const {
     return shortcut_target_id.empty() ? id : shortcut_target_id;

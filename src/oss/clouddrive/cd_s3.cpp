@@ -46,15 +46,19 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "cd_hardlink.h"
+#include "cd_json.h"
+#include "cd_meta_writeback.h"
 #include "common/diagnostic_log.h"
 #include "common/logger.h"
 #include "common/op_hang_monitor.h"
 #include "common/pool_monitor.h"
+#include "common/posix_acl_inherit.h"
 #include "common/s3_checksum.h"
 #include "common/s3_sse.h"
 #include "common/s3_zero_head.h"
@@ -921,6 +925,13 @@ class S3Api final : public CloudApiBase {
           LOG_WARN("s3 initial credentials file reload failed (`): `",
                    cfg.s3_credentials_file, err);
         }
+        // P17 (P0-7): Periodic safe background file polling when configured.
+        if (cfg.s3_cred_reload_interval_sec > 0 &&
+            cfg.s3_web_identity_token_file.empty() && !cfg.s3_use_imdsv2) {
+          st->start_auto_reload(
+              cfg.s3_credentials_file,
+              static_cast<uint32_t>(cfg.s3_cred_reload_interval_sec));
+        }
       }
       return st;
     };
@@ -940,6 +951,18 @@ class S3Api final : public CloudApiBase {
                             &sse_err)) {
       LOG_ERROR("s3 SSE configuration failed: `", sse_err);
     }
+    fast_fail().configure(cfg.s3_fast_fail_sec * 1000ULL);
+  }
+
+  RemoteFastFail &fast_fail() const {
+    return provider_shared_ ? provider_shared_->s3_fast_fail : local_fast_fail_;
+  }
+
+  void maybe_add_storage_class(std::vector<HttpHeader> &hdrs) const {
+    if (!cfg_.s3_storage_class.empty() &&
+        !has_header_ci(hdrs, "x-amz-storage-class")) {
+      hdrs.push_back({"x-amz-storage-class", cfg_.s3_storage_class});
+    }
   }
 
   Provider provider() const override {
@@ -955,6 +978,224 @@ class S3Api final : public CloudApiBase {
 
   void set_multipart_copy_threshold_for_test(uint64_t bytes) {
     multipart_copy_threshold_ = bytes > 0 ? bytes : kS3MaxSinglePutBytes;
+  }
+
+  // P17 (P0-7): Dynamic S3 credential providers (Kubernetes/OIDC
+  // AssumeRoleWithWebIdentity, AWS IMDSv2 instance profile, and file reload).
+  bool has_oidc_creds() const {
+    return !cfg_.s3_web_identity_token_file.empty() &&
+           !cfg_.s3_role_arn.empty();
+  }
+
+  bool has_dynamic_creds() const {
+    return has_oidc_creds() || cfg_.s3_use_imdsv2 ||
+           !cfg_.s3_credentials_file.empty();
+  }
+
+  bool refresh_via_oidc(std::string *err_out) {
+    std::string jwt;
+    if (!HazardCredentialStore::read_regular_file_bounded(
+            cfg_.s3_web_identity_token_file, &jwt, err_out)) {
+      return false;
+    }
+    while (!jwt.empty() &&
+           (jwt.back() == '\r' || jwt.back() == '\n' || jwt.back() == ' ' ||
+            jwt.back() == '\t')) {
+      jwt.pop_back();
+    }
+    if (jwt.empty()) {
+      if (err_out) *err_out = "OIDC web identity token file is empty";
+      return false;
+    }
+    std::string form =
+        "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=" +
+        url_encode(cfg_.s3_role_arn, false) +
+        "&RoleSessionName=" +
+        url_encode(cfg_.s3_role_session_name.empty() ? "ossfs2-session"
+                                                     : cfg_.s3_role_session_name,
+                   false) +
+        "&WebIdentityToken=" + url_encode(jwt, false);
+    HttpRequest req;
+    req.method = HttpMethod::kPost;
+    req.url = cfg_.s3_sts_endpoint.empty()
+                  ? ("https://sts." + cfg_.s3_region + ".amazonaws.com")
+                  : cfg_.s3_sts_endpoint;
+    req.add_header("Content-Type", "application/x-www-form-urlencoded");
+    req.add_header("Accept", "application/xml");
+    req.body = std::move(form);
+    req.authenticated = false;
+    req.follow_redirects = false;
+
+    HttpResponse resp;
+    int r = execute(req, resp, /*allow_retry=*/true);
+    if (r < 0 || !resp.ok()) {
+      if (err_out) {
+        *err_out = "OIDC AssumeRoleWithWebIdentity failed (rc=" +
+                   std::to_string(r) + ", status=" +
+                   std::to_string(resp.status) + ")";
+      }
+      return false;
+    }
+    std::string ak = s3_extract_xml_tag(resp.body, "AccessKeyId");
+    std::string sk = s3_extract_xml_tag(resp.body, "SecretAccessKey");
+    std::string st = s3_extract_xml_tag(resp.body, "SessionToken");
+    std::string exp_str = s3_extract_xml_tag(resp.body, "Expiration");
+    if (ak.empty() || sk.empty()) {
+      if (err_out) {
+        *err_out = "OIDC STS response missing AccessKeyId/SecretAccessKey";
+      }
+      return false;
+    }
+    creds_->publish(std::move(ak), std::move(sk), std::move(st));
+    update_next_cred_refresh(exp_str);
+    return true;
+  }
+
+  bool refresh_via_imdsv2(std::string *err_out) {
+    const std::string base = cfg_.s3_imds_endpoint.empty()
+                                 ? "http://169.254.169.254"
+                                 : cfg_.s3_imds_endpoint;
+    // Step 1: Acquire IMDSv2 session token via PUT /latest/api/token.
+    HttpRequest tok_req;
+    tok_req.method = HttpMethod::kPut;
+    tok_req.url = base + "/latest/api/token";
+    tok_req.add_header("X-aws-ec2-metadata-token-ttl-seconds", "21600");
+    tok_req.send_empty_body = true;
+    tok_req.authenticated = false;
+    tok_req.follow_redirects = false;
+
+    HttpResponse tok_resp;
+    int r = execute(tok_req, tok_resp, /*allow_retry=*/false);
+    if (r < 0 || !tok_resp.ok()) {
+      if (err_out) {
+        *err_out = "IMDSv2 token request failed (rc=" + std::to_string(r) +
+                   ", status=" + std::to_string(tok_resp.status) + ")";
+      }
+      return false;
+    }
+    std::string imds_token = trim_and_collapse_ws(tok_resp.body);
+    if (imds_token.empty()) {
+      if (err_out) *err_out = "IMDSv2 returned empty metadata token";
+      return false;
+    }
+
+    // Step 2: Discover IAM role name if not explicitly configured.
+    std::string role = cfg_.s3_imds_role_name;
+    if (role.empty()) {
+      HttpRequest role_req;
+      role_req.method = HttpMethod::kGet;
+      role_req.url = base + "/latest/meta-data/iam/security-credentials/";
+      role_req.add_header("X-aws-ec2-metadata-token", imds_token);
+      role_req.authenticated = false;
+      role_req.follow_redirects = false;
+      HttpResponse role_resp;
+      r = execute(role_req, role_resp, /*allow_retry=*/false);
+      if (r < 0 || !role_resp.ok()) {
+        if (err_out) {
+          *err_out = "IMDSv2 role discovery failed (rc=" + std::to_string(r) +
+                     ", status=" + std::to_string(role_resp.status) + ")";
+        }
+        return false;
+      }
+      size_t nl = role_resp.body.find_first_of("\r\n");
+      role = trim_and_collapse_ws(
+          nl == std::string::npos
+              ? std::string_view(role_resp.body)
+              : std::string_view(role_resp.body).substr(0, nl));
+      if (role.empty()) {
+        if (err_out) *err_out = "IMDSv2 returned empty IAM role name";
+        return false;
+      }
+    }
+
+    // Step 3: Fetch temporary IAM role credentials JSON.
+    HttpRequest cred_req;
+    cred_req.method = HttpMethod::kGet;
+    cred_req.url = base + "/latest/meta-data/iam/security-credentials/" +
+                   url_encode(role, false);
+    cred_req.add_header("X-aws-ec2-metadata-token", imds_token);
+    cred_req.authenticated = false;
+    cred_req.follow_redirects = false;
+    HttpResponse cred_resp;
+    r = execute(cred_req, cred_resp, /*allow_retry=*/false);
+    if (r < 0 || !cred_resp.ok()) {
+      if (err_out) {
+        *err_out = "IMDSv2 credential fetch failed (rc=" + std::to_string(r) +
+                   ", status=" + std::to_string(cred_resp.status) + ")";
+      }
+      return false;
+    }
+    auto doc = parse_json(cred_resp.body);
+    if (!doc) {
+      if (err_out) *err_out = "IMDSv2 response is not valid JSON";
+      return false;
+    }
+    std::string ak = json_str(doc["AccessKeyId"]);
+    std::string sk = json_str(doc["SecretAccessKey"]);
+    std::string st = json_str(doc["Token"], json_str(doc["SessionToken"]));
+    std::string exp_str = json_str(doc["Expiration"]);
+    if (ak.empty() || sk.empty()) {
+      if (err_out) {
+        *err_out = "IMDSv2 credentials JSON missing AccessKeyId/SecretAccessKey";
+      }
+      return false;
+    }
+    creds_->publish(std::move(ak), std::move(sk), std::move(st));
+    update_next_cred_refresh(exp_str);
+    return true;
+  }
+
+  void update_next_cred_refresh(std::string_view exp_iso) {
+    const time_t now = ::time(nullptr);
+    uint64_t interval =
+        cfg_.s3_cred_reload_interval_sec > 0 ? cfg_.s3_cred_reload_interval_sec
+                                             : 300;
+    time_t next_t = now + static_cast<time_t>(interval);
+    struct timespec exp_ts {};
+    if (!exp_iso.empty() && parse_rfc3339(exp_iso, &exp_ts) &&
+        exp_ts.tv_sec > now) {
+      time_t lead = (exp_ts.tv_sec - now > 300) ? (exp_ts.tv_sec - 300)
+                                                : (now + (exp_ts.tv_sec - now) / 2);
+      next_t = std::min(next_t, std::max<time_t>(now + 1, lead));
+    }
+    next_cred_refresh_at_.store(next_t, std::memory_order_release);
+  }
+
+  bool refresh_dynamic_credentials(bool force, std::string *err_out = nullptr) {
+    if (!has_dynamic_creds()) return false;
+    std::lock_guard<std::mutex> lk(cred_refresh_mu_);
+    const time_t now = ::time(nullptr);
+    if (!force) {
+      auto g = creds_->acquire();
+      const bool empty = (!g || g->access_key.empty() || g->secret_key.empty());
+      const time_t due =
+          next_cred_refresh_at_.load(std::memory_order_acquire);
+      if (!empty && (due == 0 || now < due)) {
+        return true;
+      }
+    }
+    bool ok = false;
+    if (has_oidc_creds()) {
+      ok = refresh_via_oidc(err_out);
+    } else if (cfg_.s3_use_imdsv2) {
+      ok = refresh_via_imdsv2(err_out);
+    } else if (!cfg_.s3_credentials_file.empty()) {
+      ok = creds_->reload_from_json_file(cfg_.s3_credentials_file, err_out);
+      if (ok) update_next_cred_refresh({});
+    }
+    if (!ok && err_out && !err_out->empty()) {
+      LOG_WARN("s3 dynamic credential refresh failed: `", *err_out);
+    }
+    return ok;
+  }
+
+  static bool is_expired_cred_error(const HttpResponse &resp) {
+    if (resp.status != 403 && resp.status != 400) return false;
+    if (resp.body.empty()) return resp.status == 403;
+    std::string code = s3_extract_error_code(resp.body);
+    return code == "ExpiredToken" || code == "InvalidToken" ||
+           code == "TokenRefreshRequired" || code == "InvalidAccessKeyId" ||
+           code == "SignatureDoesNotMatch";
   }
 
   int get_root(DriveItem *out) override {
@@ -985,6 +1226,15 @@ class S3Api final : public CloudApiBase {
     }
     if (!resp.ok()) {
       return map_s3_error("HEAD", "", resp);
+    }
+    if (cfg_.s3_reject_versioned_bucket) {
+      std::string ver_status;
+      int vr = check_bucket_versioning(&ver_status);
+      if (vr == 0 && ascii_equals_ignore_case(ver_status, "Enabled")) {
+        LOG_ERROR("s3 bucket ` has versioning Enabled (rejected by s3_reject_versioned_bucket)",
+                  cfg_.s3_bucket);
+        return -EPERM;
+      }
     }
 
     DriveItem root;
@@ -1033,7 +1283,11 @@ class S3Api final : public CloudApiBase {
 
   int revalidate_item(const DriveItem &cached, DriveItem *out) override {
     if (!out) return -EINVAL;
-    if (cached.is_dir || cached.id == "/" || cached.etag.empty()) {
+    // P17 (P0-9): Items discovered via ListObjectsV2 have user_xattrs_loaded=false
+    // and lack x-amz-meta-* (mtime, POSIX mode/uid/gid, hardlink headers). Bypass
+    // If-None-Match (which returns headerless 304) so full POSIX metadata hydrates.
+    if (cached.is_dir || cached.id == "/" || cached.etag.empty() ||
+        !cached.user_xattrs_loaded) {
       return get_item(cached.id, out);
     }
     const std::string norm_id = normalize_item_id(cached.id);
@@ -1318,6 +1572,7 @@ class S3Api final : public CloudApiBase {
         {"x-amz-meta-mtime", std::to_string(now)},
         {"x-amz-meta-btime", std::to_string(now)},
     };
+    maybe_add_storage_class(hdrs);
     HttpResponse resp;
     int r = send_s3(HttpMethod::kPut, marker_key, /*bucket_only=*/false, {},
                     hdrs, {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
@@ -1335,8 +1590,154 @@ class S3Api final : public CloudApiBase {
       d.size = 0;
       d.mtime = timespec{now, 0};
       d.btime = d.mtime;
+      d.storage_class = cfg_.s3_storage_class;
       *out = std::move(d);
     }
+    return 0;
+  }
+
+  // P18 (P1-9): Check S3 GetBucketVersioning status ("Enabled" / "Suspended" / "").
+  int check_bucket_versioning(std::string *status_out) override {
+    if (status_out) status_out->clear();
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kGet, "", /*bucket_only=*/true,
+                    {{"versioning", ""}}, {}, {}, nullptr, 0, 0, nullptr,
+                    /*allow_retry=*/true, /*allow_unsigned=*/false, nullptr,
+                    &resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return map_s3_error("GET", "?versioning", resp);
+    if (status_out) {
+      *status_out = s3_extract_xml_tag(resp.body, "Status");
+    }
+    return 0;
+  }
+
+  // P18 (P1-1): S3 POSIX symlink object creation (compat or native mode).
+  int create_symlink(const std::string &parent_id, std::string_view name,
+                     std::string_view target, DriveItem *out) override {
+    if (name.empty() || target.empty()) return -EINVAL;
+    std::string norm_parent = normalize_item_id(parent_id);
+    std::string child_id = join_item_id(norm_parent, name);
+    std::string key = item_id_to_key(child_id);
+    const time_t now = time(nullptr);
+    const bool native_mode =
+        ascii_equals_ignore_case(cfg_.s3_symlink_mode, "native");
+    std::vector<HttpHeader> hdrs = {
+        {"Content-Type", "application/x-symlink"},
+        {"x-amz-meta-ossfs-symlink", "1"},
+        {"x-amz-meta-ossfs-symlink-target",
+         url_encode(target, /*keep_slash=*/false)},
+        {"x-amz-meta-ossfs-mode",
+         std::to_string(static_cast<uint32_t>(S_IFLNK | 0777))},
+        {"x-amz-meta-mtime", std::to_string(now)},
+        {"x-amz-meta-btime", std::to_string(now)},
+    };
+    if (native_mode) {
+      hdrs.push_back({"x-amz-meta-ossfs-symlink-mode", "native"});
+    }
+    maybe_add_storage_class(hdrs);
+    std::string body = native_mode ? std::string{} : std::string(target);
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kPut, key, /*bucket_only=*/false, {}, hdrs,
+                    body, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/true, nullptr, &resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return map_s3_error("PUT", key, resp);
+    std::string put_etag = strip_etag_quotes(resp.header("ETag"));
+    early_http_props_.put(key, put_etag, extract_preserved_pairs(hdrs));
+    if (out) {
+      DriveItem it;
+      it.id = child_id;
+      it.parent_id = norm_parent;
+      it.name = std::string(name);
+      it.is_dir = false;
+      it.is_symlink = true;
+      it.symlink_target = std::string(target);
+      it.size = target.size();
+      it.version = put_etag;
+      it.etag = quote_etag(put_etag);
+      it.mtime = timespec{now, 0};
+      it.btime = it.mtime;
+      it.has_posix_mode = true;
+      it.posix_mode = static_cast<uint32_t>(S_IFLNK | 0777);
+      it.user_xattrs_loaded = true;
+      it.storage_class = cfg_.s3_storage_class;
+      *out = std::move(it);
+    }
+    return 0;
+  }
+
+  // P18 (P1-1): S3 POSIX special file (FIFO / socket / char / block + st_rdev).
+  int create_special_file(const std::string &parent_id, std::string_view name,
+                          mode_t mode, dev_t rdev, uid_t uid, gid_t gid,
+                          DriveItem *out) override {
+    if (name.empty()) return -EINVAL;
+    std::string norm_parent = normalize_item_id(parent_id);
+    std::string child_id = join_item_id(norm_parent, name);
+    std::string key = item_id_to_key(child_id);
+    const time_t now = time(nullptr);
+    std::vector<HttpHeader> hdrs = {
+        {"Content-Type", "application/x-special"},
+        {"x-amz-meta-ossfs-mode",
+         std::to_string(static_cast<uint32_t>(mode & (S_IFMT | 07777)))},
+        {"x-amz-meta-ossfs-rdev", std::to_string(static_cast<uint64_t>(rdev))},
+        {"x-amz-meta-ossfs-uid", std::to_string(static_cast<uint32_t>(uid))},
+        {"x-amz-meta-ossfs-gid", std::to_string(static_cast<uint32_t>(gid))},
+        {"x-amz-meta-mtime", std::to_string(now)},
+        {"x-amz-meta-btime", std::to_string(now)},
+    };
+    maybe_add_storage_class(hdrs);
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kPut, key, /*bucket_only=*/false, {}, hdrs, {},
+                    nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, nullptr, &resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return map_s3_error("PUT", key, resp);
+    std::string put_etag = strip_etag_quotes(resp.header("ETag"));
+    early_http_props_.put(key, put_etag, extract_preserved_pairs(hdrs));
+    if (out) {
+      DriveItem it;
+      it.id = child_id;
+      it.parent_id = norm_parent;
+      it.name = std::string(name);
+      it.is_dir = false;
+      it.size = 0;
+      it.version = put_etag;
+      it.etag = quote_etag(put_etag);
+      it.mtime = timespec{now, 0};
+      it.btime = it.mtime;
+      it.has_posix_mode = true;
+      it.posix_mode = static_cast<uint32_t>(mode & (S_IFMT | 07777));
+      it.has_posix_rdev = true;
+      it.posix_rdev = static_cast<uint64_t>(rdev);
+      it.has_posix_uid = true;
+      it.posix_uid = static_cast<uint32_t>(uid);
+      it.has_posix_gid = true;
+      it.posix_gid = static_cast<uint32_t>(gid);
+      it.user_xattrs_loaded = true;
+      it.storage_class = cfg_.s3_storage_class;
+      *out = std::move(it);
+    }
+    return 0;
+  }
+
+  int get_dir_metadata(const std::string &dir_id, DriveItem *out) override {
+    if (!out) return -EINVAL;
+    std::string norm_id = normalize_item_id(dir_id);
+    if (norm_id == "/") return -EOPNOTSUPP;
+    std::string_view parent_sv, name_sv;
+    split_path(norm_id, &parent_sv, &name_sv);
+    std::string key = item_id_to_key(norm_id) + "/";
+    HttpResponse resp;
+    int r = send_s3(HttpMethod::kHead, key, /*bucket_only=*/false, {}, {}, {},
+                    nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                    /*allow_unsigned=*/false, nullptr, &resp);
+    if (r < 0) return r;
+    if (!resp.ok()) return map_s3_error("HEAD", key, resp);
+    *out = item_from_head(norm_id, std::string(parent_sv), std::string(name_sv),
+                          resp);
+    out->is_dir = true;
+    out->size = 0;
     return 0;
   }
 
@@ -1385,9 +1786,11 @@ class S3Api final : public CloudApiBase {
     struct timespec copied_mtime = src.mtime;
     int r = (src.size > multipart_copy_threshold_)
                 ? copy_key_multipart(src_key, dst_key, src.size, dst_name,
-                                     &copied_etag, &copied_mtime)
+                                     &copied_etag, &copied_mtime, nullptr,
+                                     src.version)
                 : copy_single_key(src_key, dst_key, /*replace_metadata=*/false,
-                                  {}, &copied_etag, &copied_mtime);
+                                  {}, &copied_etag, &copied_mtime,
+                                  src.version);
     if (r < 0) return r;
 
     if (out) {
@@ -1590,76 +1993,116 @@ class S3Api final : public CloudApiBase {
       return 0;
     }
 
-    // Directory move: copy all objects under src_prefix -> dst_prefix, then
-    // batch-delete source keys.
+    // Directory move (P17 P0-2): preserve {key, size, etag}, enforce strict
+    // Barrier-1 destination marker creation BEFORE child copies via
+    // DirectoryRenameScheduler (K = max(1, W/4)), automatically use multipart
+    // copy for >5 GiB children with source ETag pinning, and delete source
+    // keys + source marker ONLY AFTER all child copies succeed (Barrier 3).
     const std::string src_prefix = item_id_to_key(norm_src_id) + "/";
     const std::string dst_prefix = item_id_to_key(dst_id) + "/";
-    std::vector<std::string> src_keys;
-    int lr = list_all_keys_under_prefix(src_prefix, &src_keys);
+    std::vector<S3ListObjectEntry> src_objs;
+    int lr = list_all_objects_under_prefix(src_prefix, &src_objs);
     if (lr < 0) return lr;
 
-    bool has_dst_marker = false;
-    std::vector<std::pair<std::string, std::string>> copy_pairs;
-    copy_pairs.reserve(src_keys.size());
-    for (const auto &sk : src_keys) {
-      if (sk.size() < src_prefix.size() ||
-          sk.compare(0, src_prefix.size(), src_prefix) != 0) {
+    bool has_src_marker = false;
+    std::string src_marker_etag;
+    std::vector<std::pair<std::string, std::string>> child_moves;
+    std::vector<std::string> child_src_keys;
+    std::unordered_map<std::string, std::pair<uint64_t, std::string>> child_info;
+    child_moves.reserve(src_objs.size());
+    child_src_keys.reserve(src_objs.size());
+    child_info.reserve(src_objs.size());
+    for (const auto &obj : src_objs) {
+      if (obj.key.size() < src_prefix.size() ||
+          obj.key.compare(0, src_prefix.size(), src_prefix) != 0) {
         continue;
       }
-      std::string dk = dst_prefix + sk.substr(src_prefix.size());
-      if (dk == dst_prefix) has_dst_marker = true;
-      copy_pairs.emplace_back(sk, std::move(dk));
+      if (obj.key == src_prefix) {
+        has_src_marker = true;
+        src_marker_etag = obj.etag;
+        continue;
+      }
+      std::string dk = dst_prefix + obj.key.substr(src_prefix.size());
+      child_info.emplace(obj.key, std::make_pair(obj.size, obj.etag));
+      child_src_keys.push_back(obj.key);
+      child_moves.emplace_back(obj.key, std::move(dk));
     }
-    const size_t copy_workers = std::min<size_t>(
-        copy_pairs.size(), std::clamp<size_t>(cfg_.upload_concurrency, 1, 16));
-    if (copy_workers <= 1 || photon::CURRENT == nullptr) {
-      for (const auto &p : copy_pairs) {
-        int cr = copy_single_key(p.first, p.second, /*replace_metadata=*/false,
-                                 {}, nullptr, nullptr);
-        if (cr < 0) return cr;
+
+    auto create_dst_marker = [&](const std::string &dst_marker) -> int {
+      if (has_src_marker) {
+        return copy_single_key(src_prefix, dst_marker,
+                               /*replace_metadata=*/false, {}, nullptr, nullptr,
+                               src_marker_etag);
       }
-    } else {
-      std::atomic<size_t> next_i{0};
-      std::atomic<int> first_err{0};
-      const int caller_slot = InflightOpTracker::current_thread_slot();
-      std::vector<photon::join_handle *> jhs;
-      jhs.reserve(copy_workers);
-      for (size_t w = 0; w < copy_workers; ++w) {
-        jhs.push_back(photon::thread_enable_join(photon::thread_create11([&]() {
-          ScopedSlotAttach attach(caller_slot, false);
-          while (first_err.load(std::memory_order_acquire) == 0) {
-            size_t i = next_i.fetch_add(1, std::memory_order_relaxed);
-            if (i >= copy_pairs.size()) break;
-            int cr = copy_single_key(copy_pairs[i].first, copy_pairs[i].second,
-                                     /*replace_metadata=*/false, {}, nullptr,
-                                     nullptr);
-            if (cr < 0) {
-              int expected = 0;
-              first_err.compare_exchange_strong(expected, cr,
-                                                std::memory_order_acq_rel);
-              break;
-            }
-          }
-        })));
-      }
-      for (auto *jh : jhs) {
-        if (jh) photon::thread_join(jh);
-      }
-      int err = first_err.load(std::memory_order_acquire);
-      if (err < 0) return err;
-    }
-    if (!has_dst_marker) {
       DriveItem marker_out;
-      int cr = create_folder(target_parent, new_name, &marker_out);
-      if (cr < 0) return cr;
-    }
-    if (!src_keys.empty()) {
-      OpAmplificationRecorder::global().record_rename_dir(copy_pairs.size());
-      int dr = delete_keys_batch(src_keys);
-      if (dr < 0) {
-        LOG_WARN("s3 dir move: failed to delete some source keys under `: `",
-                 src_prefix, dr);
+      return create_folder(target_parent, new_name, &marker_out);
+    };
+
+    auto move_child = [&](const std::string &sk, const std::string &dk) -> int {
+      uint64_t sz = 0;
+      std::string etag;
+      auto it = child_info.find(sk);
+      if (it != child_info.end()) {
+        sz = it->second.first;
+        etag = it->second.second;
       }
+      if (sz > multipart_copy_threshold_) {
+        std::string_view leaf(dk);
+        size_t sl = leaf.rfind('/');
+        if (sl != std::string_view::npos) leaf.remove_prefix(sl + 1);
+        return copy_key_multipart(sk, dk, sz, leaf, nullptr, nullptr, nullptr,
+                                  etag);
+      }
+      return copy_single_key(sk, dk, /*replace_metadata=*/false, {}, nullptr,
+                             nullptr, etag);
+    };
+
+    auto delete_src_marker = [&](const std::string &src_marker) -> int {
+      if (!child_src_keys.empty()) {
+        int dr = delete_keys_batch(child_src_keys);
+        if (dr < 0) {
+          LOG_WARN("s3 dir move: failed to delete some source child keys under `: `",
+                   src_prefix, dr);
+        }
+      }
+      if (has_src_marker && !src_marker.empty()) {
+        int mr = delete_single_key(src_marker);
+        if (mr < 0 && mr != -ENOENT) {
+          LOG_WARN("s3 dir move: failed to delete source marker `: `",
+                   src_marker, mr);
+        }
+      }
+      return 0;
+    };
+
+    DirectoryRenameScheduler::ParallelRunFn parallel_run;
+    if (photon::CURRENT != nullptr) {
+      const int caller_slot = InflightOpTracker::current_thread_slot();
+      parallel_run = [caller_slot](size_t worker_count,
+                                   const std::function<void()> &fn) {
+        std::vector<photon::join_handle *> jhs;
+        jhs.reserve(worker_count);
+        for (size_t w = 0; w < worker_count; ++w) {
+          jhs.push_back(photon::thread_enable_join(
+              photon::thread_create11([caller_slot, &fn]() {
+                ScopedSlotAttach attach(caller_slot, false);
+                fn();
+              })));
+        }
+        for (auto *jh : jhs) {
+          if (jh) photon::thread_join(jh);
+        }
+      };
+    }
+
+    const size_t total_workers =
+        std::clamp<size_t>(cfg_.upload_concurrency, 1, 64);
+    auto sched_res = DirectoryRenameScheduler::execute(
+        src_prefix, dst_prefix, child_moves, total_workers, create_dst_marker,
+        move_child, delete_src_marker, parallel_run);
+    if (sched_res.err < 0) return sched_res.err;
+    if (!child_moves.empty()) {
+      OpAmplificationRecorder::global().record_rename_dir(child_moves.size());
     }
     if (out) {
       DriveItem moved = item;
@@ -1707,21 +2150,34 @@ class S3Api final : public CloudApiBase {
       }
       return 0;
     }
-    if (item.size > kS3MaxSinglePutBytes) {
-      return -ENOTSUP;
-    }
+    // P17 (P0-1): Preserve all existing user.* xattrs, hardlink headers, and
+    // HTTP properties (Content-Type, Cache-Control, Storage-Class, redirect,
+    // etc.), and automatically use UploadPartCopy multipart rewrite for objects
+    // > multipart_copy_threshold_ (>5 GiB) with source ETag pinning.
     const std::string key = item_id_to_key(norm_id);
-    std::vector<HttpHeader> meta = {
-        {"Content-Type", infer_mime_type(item.name)},
-        {"x-amz-meta-mtime", std::to_string(mtime.tv_sec)},
-    };
-    if (item.btime.tv_sec > 0) {
+    std::vector<HttpHeader> meta = fetch_preserved_http_headers(
+        key, nullptr, item.version, /*keep_mtime=*/true);
+    meta.erase(std::remove_if(meta.begin(), meta.end(),
+                              [](const HttpHeader &h) {
+                                return ascii_equals_ignore_case(
+                                    h.name, "x-amz-meta-mtime");
+                              }),
+               meta.end());
+    if (!has_header_ci(meta, "Content-Type")) {
+      meta.push_back({"Content-Type", infer_mime_type(item.name)});
+    }
+    meta.push_back({"x-amz-meta-mtime", std::to_string(mtime.tv_sec)});
+    if (item.btime.tv_sec > 0 && !has_header_ci(meta, "x-amz-meta-btime")) {
       meta.push_back({"x-amz-meta-btime", std::to_string(item.btime.tv_sec)});
     }
     std::string new_etag;
-    int r = copy_single_key(key, key, /*replace_metadata=*/true, meta,
-                            &new_etag, nullptr);
+    int r = (item.size > multipart_copy_threshold_)
+                ? copy_key_multipart(key, key, item.size, item.name, &new_etag,
+                                     nullptr, &meta, item.version)
+                : copy_single_key(key, key, /*replace_metadata=*/true, meta,
+                                  &new_etag, nullptr, item.version);
     if (r < 0) return r;
+    early_http_props_.put(key, new_etag, extract_preserved_pairs(meta));
     if (out) {
       *out = item;
       out->mtime = mtime;
@@ -1738,14 +2194,14 @@ class S3Api final : public CloudApiBase {
 
   int update_metadata(const DriveItem &item, const DriveMetadataPatch &patch,
                       DriveItem *out = nullptr) override {
-    if (patch.set_user_xattrs.empty() && patch.remove_user_xattrs.empty()) {
+    if (patch.set_user_xattrs.empty() && patch.remove_user_xattrs.empty() &&
+        !patch.has_posix_mode && !patch.has_posix_owner && !patch.has_mtime &&
+        !patch.has_atime && !patch.has_posix_rdev &&
+        !patch.has_posix_acl_access && !patch.has_posix_acl_default) {
       return -EOPNOTSUPP;
     }
     std::string norm_id = normalize_item_id(item.id);
     if (norm_id == "/") return -EOPNOTSUPP;
-    if (!item.is_dir && item.size > kS3MaxSinglePutBytes) {
-      return -EFBIG;
-    }
     const std::string key =
         item.is_dir ? (item_id_to_key(norm_id) + "/") : item_id_to_key(norm_id);
 
@@ -1772,8 +2228,8 @@ class S3Api final : public CloudApiBase {
       return true;
     };
 
-    std::vector<HttpHeader> meta =
-        fetch_preserved_http_headers(key, nullptr, item.version);
+    std::vector<HttpHeader> meta = fetch_preserved_http_headers(
+        key, nullptr, item.version, /*keep_mtime=*/true);
     if (!has_header_ci(meta, "Content-Type")) {
       meta.push_back({"Content-Type", item.is_dir ? "application/x-directory"
                                                   : infer_mime_type(item.name)});
@@ -1815,6 +2271,95 @@ class S3Api final : public CloudApiBase {
                         url_encode(xv, /*keep_slash=*/false)});
       }
     }
+    if (patch.has_posix_mode) {
+      uint32_t eff_mode = patch.posix_mode;
+      if ((eff_mode & S_IFMT) == 0 && item.has_posix_mode &&
+          (item.posix_mode & S_IFMT) != 0) {
+        eff_mode |= (item.posix_mode & S_IFMT);
+      }
+      meta.erase(std::remove_if(meta.begin(), meta.end(),
+                                [](const HttpHeader &h) {
+                                  return ascii_equals_ignore_case(
+                                      h.name, "x-amz-meta-ossfs-mode");
+                                }),
+                 meta.end());
+      meta.push_back({"x-amz-meta-ossfs-mode",
+                      std::to_string(eff_mode & (S_IFMT | 07777))});
+    }
+    if (patch.has_posix_owner) {
+      meta.erase(std::remove_if(meta.begin(), meta.end(),
+                                [](const HttpHeader &h) {
+                                  return ascii_equals_ignore_case(
+                                             h.name, "x-amz-meta-ossfs-uid") ||
+                                         ascii_equals_ignore_case(
+                                             h.name, "x-amz-meta-ossfs-gid");
+                                }),
+                 meta.end());
+      meta.push_back({"x-amz-meta-ossfs-uid", std::to_string(patch.posix_uid)});
+      meta.push_back({"x-amz-meta-ossfs-gid", std::to_string(patch.posix_gid)});
+    }
+    if (patch.has_mtime) {
+      meta.erase(std::remove_if(meta.begin(), meta.end(),
+                                [](const HttpHeader &h) {
+                                  return ascii_equals_ignore_case(
+                                      h.name, "x-amz-meta-mtime");
+                                }),
+                 meta.end());
+      meta.push_back({"x-amz-meta-mtime", std::to_string(patch.mtime.tv_sec)});
+    } else if (!item.is_dir && item.mtime.tv_sec > 0 &&
+               !has_header_ci(meta, "x-amz-meta-mtime")) {
+      meta.push_back({"x-amz-meta-mtime", std::to_string(item.mtime.tv_sec)});
+    }
+    if (patch.has_atime) {
+      meta.erase(std::remove_if(meta.begin(), meta.end(),
+                                [](const HttpHeader &h) {
+                                  return ascii_equals_ignore_case(
+                                      h.name, "x-amz-meta-atime");
+                                }),
+                 meta.end());
+      meta.push_back({"x-amz-meta-atime", std::to_string(patch.atime.tv_sec)});
+    }
+    if (patch.has_posix_rdev) {
+      meta.erase(std::remove_if(meta.begin(), meta.end(),
+                                [](const HttpHeader &h) {
+                                  return ascii_equals_ignore_case(
+                                      h.name, "x-amz-meta-ossfs-rdev");
+                                }),
+                 meta.end());
+      meta.push_back(
+          {"x-amz-meta-ossfs-rdev", std::to_string(patch.posix_rdev)});
+    }
+    if (patch.has_posix_acl_access) {
+      meta.erase(std::remove_if(meta.begin(), meta.end(),
+                                [](const HttpHeader &h) {
+                                  return ascii_equals_ignore_case(
+                                      h.name, "x-amz-meta-ossfs-acl-access");
+                                }),
+                 meta.end());
+      if (patch.posix_acl_access.empty()) {
+        merged_xattrs.erase("system.posix_acl_access");
+      } else {
+        meta.push_back({"x-amz-meta-ossfs-acl-access",
+                        PosixAclHelper::base64_encode(patch.posix_acl_access)});
+        merged_xattrs["system.posix_acl_access"] = patch.posix_acl_access;
+      }
+    }
+    if (patch.has_posix_acl_default) {
+      meta.erase(std::remove_if(meta.begin(), meta.end(),
+                                [](const HttpHeader &h) {
+                                  return ascii_equals_ignore_case(
+                                      h.name, "x-amz-meta-ossfs-acl-default");
+                                }),
+                 meta.end());
+      if (patch.posix_acl_default.empty()) {
+        merged_xattrs.erase("system.posix_acl_default");
+      } else {
+        meta.push_back(
+            {"x-amz-meta-ossfs-acl-default",
+             PosixAclHelper::base64_encode(patch.posix_acl_default)});
+        merged_xattrs["system.posix_acl_default"] = patch.posix_acl_default;
+      }
+    }
 
     // Enforce exact URL-encoded 8 KiB wire-header budget before S3 CopyObject.
     {
@@ -1831,8 +2376,11 @@ class S3Api final : public CloudApiBase {
     }
 
     std::string new_etag;
-    int r = copy_single_key(key, key, /*replace_metadata=*/true, meta,
-                            &new_etag, nullptr);
+    int r = (!item.is_dir && item.size > multipart_copy_threshold_)
+                ? copy_key_multipart(key, key, item.size, item.name, &new_etag,
+                                     nullptr, &meta, item.version)
+                : copy_single_key(key, key, /*replace_metadata=*/true, meta,
+                                  &new_etag, nullptr, item.version);
     if (r < 0) return r;
     early_http_props_.put(key, new_etag, extract_preserved_pairs(meta));
 
@@ -1840,6 +2388,32 @@ class S3Api final : public CloudApiBase {
       *out = item;
       out->user_xattrs = std::move(merged_xattrs);
       out->user_xattrs_loaded = true;
+      if (patch.has_posix_mode) {
+        out->has_posix_mode = true;
+        uint32_t eff_mode = patch.posix_mode;
+        if ((eff_mode & S_IFMT) == 0 && item.has_posix_mode &&
+            (item.posix_mode & S_IFMT) != 0) {
+          eff_mode |= (item.posix_mode & S_IFMT);
+        }
+        out->posix_mode = eff_mode & (S_IFMT | 07777);
+      }
+      if (patch.has_posix_owner) {
+        out->has_posix_uid = true;
+        out->posix_uid = patch.posix_uid;
+        out->has_posix_gid = true;
+        out->posix_gid = patch.posix_gid;
+      }
+      if (patch.has_mtime) {
+        out->mtime = patch.mtime;
+      }
+      if (patch.has_atime) {
+        out->has_posix_atime = true;
+        out->posix_atime = patch.atime;
+      }
+      if (patch.has_posix_rdev) {
+        out->has_posix_rdev = true;
+        out->posix_rdev = patch.posix_rdev;
+      }
       if (!new_etag.empty()) {
         out->version = new_etag;
         out->etag = quote_etag(new_etag);
@@ -2013,6 +2587,10 @@ class S3Api final : public CloudApiBase {
               bool allow_retry, bool allow_unsigned_payload,
               const CancelTokenPtr &cancel_token, HttpResponse *resp_out) {
     if (endpoints_.empty()) return -EINVAL;
+    // P18 (P1-10): 60s RemoteFastFail circuit breaker check before RPC.
+    if (int ff_err = fast_fail().check_before_rpc(); ff_err < 0) {
+      return ff_err;
+    }
     // P7-1: Foreground S3 RPC takes strict priority over idle pre-upload.
     IdlePreuploadScheduler::ScopedOrdinaryOp fg_preupload_guard;
 
@@ -2044,9 +2622,24 @@ class S3Api final : public CloudApiBase {
     // explicitly reloads a rotated key file on HTTP 400/403.
     auto sse_snap = sse_mgr_.freeze_snapshot();
     bool ssec_reloaded = false;
+    bool cred_refreshed = false;
 
     for (int attempt = 1;; attempt++) {
       if (cancel_token && cancel_token->is_cancelled()) return -ECANCELED;
+
+      // P17 (P0-7): Ensure dynamic credentials (OIDC / IMDSv2 / file) are
+      // initialized and proactively refreshed before signing.
+      if (has_dynamic_creds()) {
+        auto pre_g = creds_->acquire();
+        const bool missing =
+            (!pre_g || pre_g->access_key.empty() || pre_g->secret_key.empty());
+        const time_t due =
+            next_cred_refresh_at_.load(std::memory_order_acquire);
+        if (missing || (due > 0 && ::time(nullptr) >= due)) {
+          std::string cerr;
+          (void)refresh_dynamic_credentials(/*force=*/missing, &cerr);
+        }
+      }
 
       const S3ParsedEndpoint &ep =
           endpoints_[(start_ep + static_cast<uint64_t>(attempt - 1)) %
@@ -2157,6 +2750,18 @@ class S3Api final : public CloudApiBase {
         SdkStageGuard io_stage(SdkRequestStage::kHttpSend);
         r = execute(req, *resp_out, /*allow_retry=*/allow_retry && !multi_ep);
       }
+      // P17 (P0-7): One-shot reactive refresh & re-sign on ExpiredToken /
+      // rotated credential 403/400 errors.
+      if (r == 0 && allow_retry && !cred_refreshed && has_dynamic_creds() &&
+          is_expired_cred_error(*resp_out)) {
+        std::string cerr;
+        if (refresh_dynamic_credentials(/*force=*/true, &cerr)) {
+          LOG_INFO("s3 refreshed dynamic credentials after HTTP ` for `",
+                   resp_out->status, object_key);
+          cred_refreshed = true;
+          continue;
+        }
+      }
       // P16-D (SsecRecovery): Reload rotated file-backed SSE-C key once on
       // HTTP 400/403 key-mismatch and retry with the refreshed frozen snapshot.
       if (r == 0 && allow_retry && !ssec_reloaded && sse_snap &&
@@ -2173,11 +2778,23 @@ class S3Api final : public CloudApiBase {
         }
       }
       if (!multi_ep || !allow_retry) {
+        if (r == 0) {
+          if (resp_out->status > 0 && resp_out->status < 500) {
+            fast_fail().record_success();
+          }
+        } else if (RemoteFastFail::is_trip_worthy_errno(r)) {
+          fast_fail().record_hard_failure(r);
+        }
         return r;
       }
 
       if (r < 0) {
-        if (attempt >= outer_max || !is_retryable_s3_errno(r)) return r;
+        if (attempt >= outer_max || !is_retryable_s3_errno(r)) {
+          if (RemoteFastFail::is_trip_worthy_errno(r)) {
+            fast_fail().record_hard_failure(r);
+          }
+          return r;
+        }
         LOG_WARN("s3 ` ` on ` failed with errno `, failing over (attempt `/`)",
                  http_method_name(method), redact_url(req.url), ep.host_hdr, -r,
                  attempt, outer_max);
@@ -2206,6 +2823,9 @@ class S3Api final : public CloudApiBase {
           }
         }
         continue;
+      }
+      if (resp_out->status > 0 && resp_out->status < 500) {
+        fast_fail().record_success();
       }
       return 0;
     }
@@ -2277,6 +2897,62 @@ class S3Api final : public CloudApiBase {
             s3_url_decode(h.value, /*plus_as_space=*/false);
       }
     }
+    // P17 / P18 (P1-1): Parse optional persisted POSIX mode (with full S_IFMT),
+    // uid/gid/atime/rdev, symlink target, storage class, and POSIX.1e ACLs.
+    uint64_t parsed_posix = 0;
+    if (parse_u64_sv(resp.header("x-amz-meta-ossfs-mode"), &parsed_posix)) {
+      it.has_posix_mode = true;
+      it.posix_mode = static_cast<uint32_t>(parsed_posix & (S_IFMT | 07777ULL));
+    }
+    if (parse_u64_sv(resp.header("x-amz-meta-ossfs-uid"), &parsed_posix)) {
+      it.has_posix_uid = true;
+      it.posix_uid = static_cast<uint32_t>(parsed_posix);
+    }
+    if (parse_u64_sv(resp.header("x-amz-meta-ossfs-gid"), &parsed_posix)) {
+      it.has_posix_gid = true;
+      it.posix_gid = static_cast<uint32_t>(parsed_posix);
+    }
+    if (parse_u64_sv(resp.header("x-amz-meta-atime"), &parsed_posix) &&
+        parsed_posix > 0) {
+      it.has_posix_atime = true;
+      it.posix_atime = timespec{static_cast<time_t>(parsed_posix), 0};
+    }
+    if (parse_u64_sv(resp.header("x-amz-meta-ossfs-rdev"), &parsed_posix)) {
+      it.has_posix_rdev = true;
+      it.posix_rdev = parsed_posix;
+    }
+    std::string_view sym_flag = resp.header("x-amz-meta-ossfs-symlink");
+    std::string_view sym_target =
+        resp.header("x-amz-meta-ossfs-symlink-target");
+    if (sym_flag == "1" || !sym_target.empty() ||
+        (it.has_posix_mode && S_ISLNK(it.posix_mode))) {
+      it.is_symlink = true;
+      if (!sym_target.empty()) {
+        it.symlink_target =
+            s3_url_decode(sym_target, /*plus_as_space=*/false);
+        if (it.size == 0) it.size = it.symlink_target.size();
+      }
+    }
+    std::string_view sc = resp.header("x-amz-storage-class");
+    if (!sc.empty()) {
+      it.storage_class.assign(sc.data(), sc.size());
+    }
+    std::string_view acl_acc_b64 = resp.header("x-amz-meta-ossfs-acl-access");
+    if (!acl_acc_b64.empty()) {
+      std::string raw_acl;
+      if (PosixAclHelper::base64_decode(acl_acc_b64, &raw_acl) &&
+          !raw_acl.empty()) {
+        it.user_xattrs["system.posix_acl_access"] = std::move(raw_acl);
+      }
+    }
+    std::string_view acl_def_b64 = resp.header("x-amz-meta-ossfs-acl-default");
+    if (!acl_def_b64.empty()) {
+      std::string raw_acl;
+      if (PosixAclHelper::base64_decode(acl_def_b64, &raw_acl) &&
+          !raw_acl.empty()) {
+        it.user_xattrs["system.posix_acl_default"] = std::move(raw_acl);
+      }
+    }
     return it;
   }
 
@@ -2339,11 +3015,11 @@ class S3Api final : public CloudApiBase {
       if (low == "content-type" || low == "cache-control" ||
           low == "content-disposition" || low == "content-encoding" ||
           low == "content-language" || low == "expires" ||
-          low == "x-amz-storage-class") {
+          low == "x-amz-storage-class" ||
+          low == "x-amz-website-redirect-location") {
         if (!h.value.empty()) out.emplace_back(h.name, h.value);
       } else if (low.compare(0, 11, "x-amz-meta-") == 0) {
-        if (low == "x-amz-meta-mtime" ||
-            low == "x-amz-meta-ossfs-upload-token") {
+        if (low == "x-amz-meta-ossfs-upload-token") {
           continue;
         }
         out.emplace_back(h.name, h.value);
@@ -2354,15 +3030,24 @@ class S3Api final : public CloudApiBase {
 
   std::vector<HttpHeader> fetch_preserved_http_headers(
       const std::string &key, const CancelTokenPtr &cancel_token,
-      std::string_view expected_etag = {}) {
+      std::string_view expected_etag = {}, bool keep_mtime = false) {
+    auto finalize_headers =
+        [keep_mtime](
+            const std::vector<EarlyHttpPropertiesCache::HeaderPair> &pairs) {
+          std::vector<HttpHeader> out;
+          out.reserve(pairs.size());
+          for (const auto &kv : pairs) {
+            if (!keep_mtime &&
+                ascii_equals_ignore_case(kv.first, "x-amz-meta-mtime")) {
+              continue;
+            }
+            out.push_back(HttpHeader{kv.first, kv.second});
+          }
+          return out;
+        };
     std::vector<EarlyHttpPropertiesCache::HeaderPair> cached;
     if (early_http_props_.get(key, expected_etag, &cached)) {
-      std::vector<HttpHeader> out;
-      out.reserve(cached.size());
-      for (auto &kv : cached) {
-        out.push_back(HttpHeader{std::move(kv.first), std::move(kv.second)});
-      }
-      return out;
+      return finalize_headers(cached);
     }
     HttpResponse resp;
     int r = send_s3(HttpMethod::kHead, key, /*bucket_only=*/false, {}, {}, {},
@@ -2371,12 +3056,7 @@ class S3Api final : public CloudApiBase {
     if (r < 0 || !resp.ok()) return {};
     auto pairs = extract_preserved_pairs(resp.headers);
     early_http_props_.put(key, strip_etag_quotes(resp.header("ETag")), pairs);
-    std::vector<HttpHeader> out;
-    out.reserve(pairs.size());
-    for (auto &kv : pairs) {
-      out.push_back(HttpHeader{std::move(kv.first), std::move(kv.second)});
-    }
-    return out;
+    return finalize_headers(pairs);
   }
 
   bool verify_ambiguous_complete(const std::string &key, uint64_t expected_size,
@@ -2501,6 +3181,7 @@ class S3Api final : public CloudApiBase {
     if (!has_header_ci(hdrs, "x-amz-meta-btime")) {
       hdrs.push_back({"x-amz-meta-btime", std::to_string(now)});
     }
+    maybe_add_storage_class(hdrs);
 
     // If MSG_ZEROCOPY TX is enabled on a memory-backed UploadSource (no raw_fd)
     // within [256 KiB, 64 MiB], materialize into inline_body so
@@ -2566,6 +3247,7 @@ class S3Api final : public CloudApiBase {
     if (!has_header_ci(hdrs, "x-amz-meta-btime")) {
       hdrs.push_back({"x-amz-meta-btime", std::to_string(now)});
     }
+    maybe_add_storage_class(hdrs);
     if (!upload_token.empty()) {
       hdrs.push_back({"x-amz-meta-ossfs-upload-token", upload_token});
     }
@@ -2692,10 +3374,14 @@ class S3Api final : public CloudApiBase {
       }
     }
 
+    // P17 (P0-2): CompleteMultipartUpload is non-idempotent. Issue a single
+    // attempt (allow_retry=false) so timeouts/connection drops immediately
+    // enter verify_ambiguous_complete() HEAD reconciliation instead of blind
+    // retrying into a false 404 NoSuchUpload.
     HttpResponse resp;
     int r = send_s3(HttpMethod::kPost, key, /*bucket_only=*/false,
                     {{"uploadId", upload_id}}, hdrs, xml, nullptr, 0, 0,
-                    nullptr, /*allow_retry=*/true, /*allow_unsigned=*/false,
+                    nullptr, /*allow_retry=*/false, /*allow_unsigned=*/false,
                     cancel_token, &resp);
     if (r < 0) return r;
     if (!resp.ok()) return map_s3_error("POST", key, resp);
@@ -2905,7 +3591,8 @@ class S3Api final : public CloudApiBase {
                              const std::string &upload_id, uint32_t part_num,
                              uint64_t range_start, uint64_t range_end_inclusive,
                              const CancelTokenPtr &cancel,
-                             std::string *etag_out) {
+                             std::string *etag_out,
+                             std::string_view src_etag = {}) {
     SdkStageGuard stage(SdkRequestStage::kUploadPart);
     if (range_end_inclusive < range_start) return -EINVAL;
     std::string copy_src = "/" + url_encode(cfg_.s3_bucket, false) + "/" +
@@ -2916,6 +3603,9 @@ class S3Api final : public CloudApiBase {
         {"x-amz-copy-source", copy_src},
         {"x-amz-copy-source-range", range_hdr},
     };
+    if (!src_etag.empty() && src_etag.compare(0, 6, "local:") != 0) {
+      hdrs.push_back({"x-amz-copy-source-if-match", quote_etag(src_etag)});
+    }
     HttpResponse resp;
     int r = send_s3(HttpMethod::kPut, dst_key, /*bucket_only=*/false,
                     {{"partNumber", std::to_string(part_num)},
@@ -2939,11 +3629,17 @@ class S3Api final : public CloudApiBase {
     return 0;
   }
 
-  int copy_key_multipart(const std::string &src_key, const std::string &dst_key,
-                         uint64_t total_size, std::string_view dst_name,
-                         std::string *etag_out, struct timespec *mtime_out) {
+  int copy_key_multipart(
+      const std::string &src_key, const std::string &dst_key,
+      uint64_t total_size, std::string_view dst_name, std::string *etag_out,
+      struct timespec *mtime_out,
+      const std::vector<HttpHeader> *override_preserved = nullptr,
+      std::string_view src_etag = {}) {
     if (total_size == 0) {
-      return copy_single_key(src_key, dst_key, false, {}, etag_out, mtime_out);
+      return copy_single_key(src_key, dst_key, override_preserved != nullptr,
+                             override_preserved ? *override_preserved
+                                                : std::vector<HttpHeader>{},
+                             etag_out, mtime_out, src_etag);
     }
     uint64_t part_sz = std::max<uint64_t>(min_part_size_, 64ULL * 1024 * 1024);
     if (total_size > part_sz * kS3MaxParts) {
@@ -2960,9 +3656,11 @@ class S3Api final : public CloudApiBase {
     std::string token =
         cfg_.s3_verify_ambiguous_complete ? next_upload_token() : std::string();
     std::vector<HttpHeader> preserved =
-        cfg_.s3_preserve_http_meta_on_replace
-            ? fetch_preserved_http_headers(src_key, nullptr)
-            : std::vector<HttpHeader>{};
+        override_preserved
+            ? *override_preserved
+            : (cfg_.s3_preserve_http_meta_on_replace
+                   ? fetch_preserved_http_headers(src_key, nullptr, src_etag)
+                   : std::vector<HttpHeader>{});
     int r = initiate_multipart(dst_key, dst_name, time(nullptr), token,
                                preserved, nullptr, &upload_id);
     if (r < 0) return r;
@@ -2976,7 +3674,7 @@ class S3Api final : public CloudApiBase {
         uint64_t end = std::min<uint64_t>(start + part_sz, total_size) - 1;
         r = upload_part_copy_range(src_key, dst_key, upload_id,
                                    static_cast<uint32_t>(i + 1), start, end,
-                                   nullptr, &part_etags[i]);
+                                   nullptr, &part_etags[i], src_etag);
         if (r < 0) {
           abort_multipart(dst_key, upload_id);
           return r;
@@ -2998,7 +3696,8 @@ class S3Api final : public CloudApiBase {
             uint64_t end = std::min<uint64_t>(start + part_sz, total_size) - 1;
             int pr = upload_part_copy_range(src_key, dst_key, upload_id,
                                             static_cast<uint32_t>(i + 1), start,
-                                            end, nullptr, &part_etags[i]);
+                                            end, nullptr, &part_etags[i],
+                                            src_etag);
             if (pr < 0) {
               int expected = 0;
               first_err.compare_exchange_strong(expected, pr,
@@ -3115,7 +3814,9 @@ class S3Api final : public CloudApiBase {
   int copy_single_key(const std::string &src_key, const std::string &dst_key,
                       bool replace_metadata,
                       const std::vector<HttpHeader> &extra_meta,
-                      std::string *etag_out, struct timespec *mtime_out) {
+                      std::string *etag_out, struct timespec *mtime_out,
+                      std::string_view src_etag = {},
+                      bool if_none_match = false) {
     std::string copy_src = "/" + url_encode(cfg_.s3_bucket, false) + "/" +
                            url_encode(src_key, /*keep_slash=*/true);
     std::vector<HttpHeader> hdrs = extra_meta;
@@ -3123,13 +3824,22 @@ class S3Api final : public CloudApiBase {
     if (replace_metadata) {
       hdrs.push_back({"x-amz-metadata-directive", "REPLACE"});
     }
+    if (!src_etag.empty() && src_etag.compare(0, 6, "local:") != 0) {
+      hdrs.push_back({"x-amz-copy-source-if-match", quote_etag(src_etag)});
+    }
+    if (if_none_match) {
+      hdrs.push_back({"If-None-Match", "*"});
+    }
 
     HttpResponse resp;
     int r = send_s3(HttpMethod::kPut, dst_key, /*bucket_only=*/false, {}, hdrs,
                     {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
                     /*allow_unsigned=*/false, nullptr, &resp);
     if (r < 0) return r;
-    if (!resp.ok()) return map_s3_error("PUT", dst_key, resp);
+    if (!resp.ok()) {
+      if (resp.status == 412 && if_none_match) return -EEXIST;
+      return map_s3_error("PUT", dst_key, resp);
+    }
 
     std::string err_code = s3_extract_error_code(resp.body);
     if (!err_code.empty()) {
@@ -3195,9 +3905,9 @@ class S3Api final : public CloudApiBase {
     return 0;
   }
 
-  int list_all_keys_under_prefix(const std::string &prefix,
-                                 std::vector<std::string> *keys_out) {
-    keys_out->clear();
+  int list_all_objects_under_prefix(const std::string &prefix,
+                                    std::vector<S3ListObjectEntry> *objs_out) {
+    objs_out->clear();
     std::string token;
     while (true) {
       std::vector<std::pair<std::string, std::string>> query = {
@@ -3219,12 +3929,25 @@ class S3Api final : public CloudApiBase {
       S3ListV2Result parsed;
       if (!s3_parse_list_v2_xml(resp.body, &parsed)) return -EIO;
       for (auto &obj : parsed.objects) {
-        keys_out->push_back(std::move(obj.key));
+        objs_out->push_back(std::move(obj));
       }
       if (!parsed.is_truncated || parsed.next_continuation_token.empty()) {
         break;
       }
       token = std::move(parsed.next_continuation_token);
+    }
+    return 0;
+  }
+
+  int list_all_keys_under_prefix(const std::string &prefix,
+                                 std::vector<std::string> *keys_out) {
+    keys_out->clear();
+    std::vector<S3ListObjectEntry> objs;
+    int r = list_all_objects_under_prefix(prefix, &objs);
+    if (r < 0) return r;
+    keys_out->reserve(objs.size());
+    for (auto &o : objs) {
+      keys_out->push_back(std::move(o.key));
     }
     return 0;
   }
@@ -3279,10 +4002,27 @@ class S3Api final : public CloudApiBase {
     std::string code = s3_extract_error_code(resp.body);
     std::string raw_msg = s3_extract_xml_tag(resp.body, "Message");
     std::string safe_msg = diagnostic_log::sanitize(raw_msg, 256);
+    // P18 (P1-10): Extract x-amz-request-id / x-amz-id-2 (plus OSS/TOS/XML
+    // fallbacks) for structured logging & RemoteFastFail diagnostics.
+    std::string_view req_id_sv = resp.header("x-amz-request-id");
+    if (req_id_sv.empty()) req_id_sv = resp.header("x-oss-request-id");
+    if (req_id_sv.empty()) req_id_sv = resp.header("x-tos-request-id");
+    std::string req_id =
+        req_id_sv.empty() ? s3_extract_xml_tag(resp.body, "RequestId")
+                          : std::string(req_id_sv);
+    std::string_view host_id_sv = resp.header("x-amz-id-2");
+    std::string host_id =
+        host_id_sv.empty() ? s3_extract_xml_tag(resp.body, "HostId")
+                           : std::string(host_id_sv);
     int err = map_s3_error_code(code, resp.status);
+    if (!req_id.empty() || !host_id.empty() || !code.empty()) {
+      fast_fail().record_request_diagnostics(req_id, host_id, code);
+    }
     if (err != -ENOENT) {
-      LOG_WARN("s3 ` `/` failed: HTTP ` code='`' msg='`' (errno=`)", verb,
-               cfg_.s3_bucket, key, resp.status, code, safe_msg, -err);
+      LOG_WARN(
+          "s3 ` `/` failed: HTTP ` code='`' req_id='`' host_id='`' msg='`' (errno=`)",
+          verb, cfg_.s3_bucket, key, resp.status, code, req_id, host_id,
+          safe_msg, -err);
     }
     return err;
   }
@@ -3298,6 +4038,7 @@ class S3Api final : public CloudApiBase {
   std::string prefix_slash_;
   std::atomic<uint64_t> local_cursor_{0};
   std::atomic<uint64_t> local_token_seq_{0};
+  mutable RemoteFastFail local_fast_fail_;
   uint64_t min_part_size_ = kS3MinPartBytes;
   uint64_t test_part_size_override_ = 0;
 
@@ -3308,6 +4049,8 @@ class S3Api final : public CloudApiBase {
   bool cached_key_valid_ = false;
   uint64_t multipart_copy_threshold_ = kS3MaxSinglePutBytes;
   std::shared_ptr<HazardCredentialStore> creds_;
+  std::mutex cred_refresh_mu_;
+  std::atomic<time_t> next_cred_refresh_at_{0};
   EarlyHttpPropertiesCache early_http_props_;
   S3SseManager sse_mgr_;
 };
@@ -3804,6 +4547,14 @@ void set_s3_multipart_copy_threshold_for_test(ICloudDriveApi *api,
   if (!api) return;
   auto *s3 = dynamic_cast<S3Api *>(api);
   if (s3) s3->set_multipart_copy_threshold_for_test(bytes);
+}
+
+bool refresh_s3_credentials_for_test(ICloudDriveApi *api,
+                                     std::string *err_out) {
+  if (!api) return false;
+  auto *s3 = dynamic_cast<S3Api *>(api);
+  if (!s3) return false;
+  return s3->refresh_dynamic_credentials(/*force=*/true, err_out);
 }
 
 }  // namespace clouddrive

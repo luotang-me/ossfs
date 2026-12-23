@@ -121,6 +121,108 @@ class XAttrCache {
     return LookupResult::kMiss;
   }
 
+  // P17 (P0-5): Per-node monotonic mutation epoch barrier (odd = mutation in
+  // flight, even = quiescent) so concurrent getxattr/listxattr reads cannot
+  // repopulate stale values or tombstones after a concurrent setxattr/removexattr.
+  uint64_t begin_mutation(uint64_t nodeid) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = index_.find(nodeid);
+    if (it != index_.end()) {
+      erase_locked(it);
+      invalidations_.fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t &ep = mutation_epochs_[nodeid];
+    if ((ep & 1ULL) == 0) {
+      ep += 1;  // Enter odd (mutating) epoch.
+    } else {
+      ep += 2;  // Keep odd for nested/overlapping mutation.
+    }
+    return ep;
+  }
+
+  void end_mutation(uint64_t nodeid) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = mutation_epochs_.find(nodeid);
+    if (it == mutation_epochs_.end()) return;
+    if ((it->second & 1ULL) != 0) {
+      it->second += 1;  // Return to even (quiescent) epoch.
+    }
+    if (mutation_epochs_.size() > max_nodes_ * 2) {
+      // Bound epoch table size without dropping active odd entries.
+      for (auto mit = mutation_epochs_.begin();
+           mit != mutation_epochs_.end() && mutation_epochs_.size() > max_nodes_;) {
+        if ((mit->second & 1ULL) == 0 && index_.count(mit->first) == 0) {
+          mit = mutation_epochs_.erase(mit);
+        } else {
+          ++mit;
+        }
+      }
+    }
+  }
+
+  uint64_t read_mutation_epoch(uint64_t nodeid) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = mutation_epochs_.find(nodeid);
+    return (it == mutation_epochs_.end()) ? 0ULL : it->second;
+  }
+
+  bool put_value_if_epoch(uint64_t nodeid, uint64_t object_epoch,
+                          uint64_t expected_mut_epoch, std::string_view key,
+                          std::string_view val, uint64_t ttl_ms = 0) {
+    if ((expected_mut_epoch & 1ULL) != 0 || key.empty() ||
+        is_dynamic_uncacheable_xattr(key) || val.size() > kMaxValueBytes) {
+      return false;
+    }
+    const uint64_t exp = now_ms() + (ttl_ms > 0 ? ttl_ms : default_ttl_ms_);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto mit = mutation_epochs_.find(nodeid);
+    uint64_t cur_ep = (mit == mutation_epochs_.end()) ? 0ULL : mit->second;
+    if (cur_ep != expected_mut_epoch) return false;
+    NodeEntry &ent = get_or_reset_locked(nodeid, object_epoch, exp);
+    if (ent.values.size() >= kMaxKeysPerNode) return false;
+    std::string kstr(key);
+    ent.missing_keys.erase(kstr);
+    ent.values[std::move(kstr)] = std::string(val);
+    return true;
+  }
+
+  bool put_negative_if_epoch(uint64_t nodeid, uint64_t object_epoch,
+                             uint64_t expected_mut_epoch, std::string_view key,
+                             uint64_t ttl_ms = 0) {
+    if ((expected_mut_epoch & 1ULL) != 0 || key.empty() ||
+        is_dynamic_uncacheable_xattr(key)) {
+      return false;
+    }
+    const uint64_t exp = now_ms() + (ttl_ms > 0 ? ttl_ms : default_ttl_ms_);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto mit = mutation_epochs_.find(nodeid);
+    uint64_t cur_ep = (mit == mutation_epochs_.end()) ? 0ULL : mit->second;
+    if (cur_ep != expected_mut_epoch) return false;
+    NodeEntry &ent = get_or_reset_locked(nodeid, object_epoch, exp);
+    if (ent.missing_keys.size() >= kMaxKeysPerNode) return false;
+    std::string kstr(key);
+    ent.values.erase(kstr);
+    ent.missing_keys.insert(std::move(kstr));
+    return true;
+  }
+
+  bool put_list_if_epoch(uint64_t nodeid, uint64_t object_epoch,
+                         uint64_t expected_mut_epoch,
+                         const std::vector<std::string> &names,
+                         uint64_t ttl_ms = 0) {
+    if ((expected_mut_epoch & 1ULL) != 0 || names.size() > kMaxKeysPerNode) {
+      return false;
+    }
+    const uint64_t exp = now_ms() + (ttl_ms > 0 ? ttl_ms : default_ttl_ms_);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto mit = mutation_epochs_.find(nodeid);
+    uint64_t cur_ep = (mit == mutation_epochs_.end()) ? 0ULL : mit->second;
+    if (cur_ep != expected_mut_epoch) return false;
+    NodeEntry &ent = get_or_reset_locked(nodeid, object_epoch, exp);
+    apply_list_reconcile_locked(ent, names);
+    return true;
+  }
+
   void put_value(uint64_t nodeid, uint64_t object_epoch, std::string_view key,
                  std::string_view val, uint64_t ttl_ms = 0) {
     if (key.empty() || is_dynamic_uncacheable_xattr(key) ||
@@ -179,8 +281,7 @@ class XAttrCache {
     const uint64_t exp = now_ms() + (ttl_ms > 0 ? ttl_ms : default_ttl_ms_);
     std::lock_guard<std::mutex> lk(mu_);
     NodeEntry &ent = get_or_reset_locked(nodeid, object_epoch, exp);
-    ent.listed_names = names;
-    ent.list_complete = true;
+    apply_list_reconcile_locked(ent, names);
   }
 
   void invalidate_node(uint64_t nodeid) {
@@ -243,6 +344,25 @@ class XAttrCache {
             .count());
   }
 
+  // P17 (P0-5): Reconcile authoritative listxattr result against cached
+  // per-key values and negative tombstones so contradicting entries are evicted.
+  static void apply_list_reconcile_locked(
+      NodeEntry &ent, const std::vector<std::string> &names) {
+    std::unordered_set<std::string> name_set(names.begin(), names.end());
+    for (auto vit = ent.values.begin(); vit != ent.values.end();) {
+      if (name_set.find(vit->first) == name_set.end()) {
+        vit = ent.values.erase(vit);
+      } else {
+        ++vit;
+      }
+    }
+    for (const auto &n : names) {
+      ent.missing_keys.erase(n);
+    }
+    ent.listed_names = names;
+    ent.list_complete = true;
+  }
+
   void touch_locked(LruList::iterator lit) {
     if (lit != lru_.begin()) {
       lru_.splice(lru_.begin(), lru_, lit);
@@ -290,6 +410,7 @@ class XAttrCache {
   mutable std::mutex mu_;
   LruList lru_;
   std::unordered_map<uint64_t, LruList::iterator> index_;
+  std::unordered_map<uint64_t, uint64_t> mutation_epochs_;
 
   std::atomic<uint64_t> positive_hits_{0};
   std::atomic<uint64_t> negative_hits_{0};

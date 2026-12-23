@@ -126,6 +126,10 @@ void s3_parse_delete_errors_xml(std::string_view xml,
 void set_s3_min_part_size_for_test(ICloudDriveApi *api, uint64_t bytes);
 void set_s3_multipart_copy_threshold_for_test(ICloudDriveApi *api,
                                               uint64_t bytes);
+// P17 (P0-7): Trigger dynamic credential refresh (OIDC / IMDSv2 / file) on an
+// S3Api instance and optionally inspect the active snapshot.
+bool refresh_s3_credentials_for_test(ICloudDriveApi *api,
+                                     std::string *err_out = nullptr);
 
 }  // namespace clouddrive
 }  // namespace OssFileSystem

@@ -83,6 +83,96 @@ class JemallocHelper {
     uint64_t reclaims_busy_skipped = 0;
   };
 
+  // P19 (P2-2): Live jemalloc heap profiling status & controls (`prof.active`,
+  // `prof.dump`, `opt.prof`) exposed over UDS `cd-mem-prof`.
+  struct ProfStatus {
+    bool is_jemalloc = false;
+    bool opt_prof = false;
+    bool prof_active = false;
+    uint64_t dumps_completed = 0;
+    std::string last_dump_path;
+  };
+
+  static bool set_prof_active(bool enable, std::string *err_out = nullptr) {
+    MallctlFn fn = active_mallctl();
+    if (!fn) {
+      if (err_out) *err_out = "jemalloc not active";
+      return false;
+    }
+    bool val = enable;
+    int rc = fn("prof.active", nullptr, nullptr, &val, sizeof(val));
+    if (rc != 0) {
+      if (err_out) {
+        *err_out = "mallctl(prof.active) failed rc=" + std::to_string(rc);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  static bool dump_heap_profile(const std::string &path = {},
+                                std::string *actual_path_out = nullptr,
+                                std::string *err_out = nullptr) {
+    MallctlFn fn = active_mallctl();
+    if (!fn) {
+      if (err_out) *err_out = "jemalloc not active";
+      return false;
+    }
+    std::string target = path;
+    if (target.empty()) {
+      auto now_s = static_cast<long long>(
+          std::chrono::duration_cast<std::chrono::seconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count());
+      target = "/tmp/ossfs2_heap_" + std::to_string(::getpid()) + "_" +
+               std::to_string(now_s) + ".heap";
+    }
+    const char *cpath = target.c_str();
+    int rc = fn("prof.dump", nullptr, nullptr, &cpath, sizeof(cpath));
+    if (rc != 0) {
+      if (err_out) {
+        *err_out = "mallctl(prof.dump) failed rc=" + std::to_string(rc);
+      }
+      return false;
+    }
+    prof_dumps_completed().fetch_add(1, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(prof_meta_mutex());
+      last_prof_dump_path() = target;
+    }
+    if (actual_path_out) *actual_path_out = target;
+    return true;
+  }
+
+  static ProfStatus read_prof_status() {
+    ProfStatus st;
+    st.dumps_completed =
+        prof_dumps_completed().load(std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(prof_meta_mutex());
+      st.last_dump_path = last_prof_dump_path();
+    }
+    MallctlFn fn = active_mallctl();
+    if (!fn) return st;
+    st.is_jemalloc = true;
+    size_t sz = sizeof(bool);
+    (void)fn("opt.prof", &st.opt_prof, &sz, nullptr, 0);
+    sz = sizeof(bool);
+    (void)fn("prof.active", &st.prof_active, &sz, nullptr, 0);
+    return st;
+  }
+
+  static std::string format_prof_status_json() {
+    ProfStatus st = read_prof_status();
+    return "{\"is_jemalloc\":" +
+           std::string(st.is_jemalloc ? "true" : "false") +
+           ",\"opt_prof\":" + std::string(st.opt_prof ? "true" : "false") +
+           ",\"prof_active\":" +
+           std::string(st.prof_active ? "true" : "false") +
+           ",\"dumps_completed\":" + std::to_string(st.dumps_completed) +
+           ",\"last_dump_path\":\"" + st.last_dump_path + "\"}";
+  }
+
   static void set_mallctl_hook_for_test(MallctlFn fn) {
     test_hook().store(fn, std::memory_order_release);
   }
@@ -268,6 +358,18 @@ class JemallocHelper {
   static std::atomic<uint64_t> &busy_skipped_count() {
     static std::atomic<uint64_t> c{0};
     return c;
+  }
+  static std::atomic<uint64_t> &prof_dumps_completed() {
+    static std::atomic<uint64_t> c{0};
+    return c;
+  }
+  static std::mutex &prof_meta_mutex() {
+    static std::mutex mu;
+    return mu;
+  }
+  static std::string &last_prof_dump_path() {
+    static std::string s;
+    return s;
   }
 };
 

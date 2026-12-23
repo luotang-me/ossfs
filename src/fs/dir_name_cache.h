@@ -19,13 +19,79 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <list>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace OssFileSystem {
+
+class DirectoryNameCache;
+
+// P18 (P1-5): Mount-wide LRU budget controller enforcing global `max_dirs` and
+// `max_names` across all DirectoryNameCache instances (lock order: budget_mu_
+// -> cache->mu_; cache methods NEVER hold cache->mu_ when notifying budget).
+class DirectoryNameCacheBudget {
+ public:
+  static constexpr size_t kDefaultMaxDirs = 8192;
+  static constexpr size_t kDefaultMaxNames = 500000;
+
+  struct Stats {
+    size_t tracked_dirs = 0;
+    size_t total_names = 0;
+    size_t max_dirs = 0;
+    size_t max_names = 0;
+    uint64_t lru_evictions = 0;
+    uint64_t positive_conflicts = 0;
+  };
+
+  explicit DirectoryNameCacheBudget(size_t max_dirs = kDefaultMaxDirs,
+                                    size_t max_names = kDefaultMaxNames)
+      : max_dirs_(max_dirs > 0 ? max_dirs : 1),
+        max_names_(max_names > 0 ? max_names : 1) {}
+
+  void configure(size_t max_dirs, size_t max_names) {
+    std::lock_guard<std::mutex> lk(mu_);
+    max_dirs_ = max_dirs > 0 ? max_dirs : 1;
+    max_names_ = max_names > 0 ? max_names : 1;
+  }
+
+  void on_cache_updated(DirectoryNameCache *cache, size_t new_name_count,
+                        bool active);
+  void unregister(DirectoryNameCache *cache);
+  void record_positive_conflict_stat() {
+    positive_conflicts_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  Stats stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    Stats s;
+    s.tracked_dirs = lru_.size();
+    s.total_names = total_names_;
+    s.max_dirs = max_dirs_;
+    s.max_names = max_names_;
+    s.lru_evictions = lru_evictions_.load(std::memory_order_relaxed);
+    s.positive_conflicts = positive_conflicts_.load(std::memory_order_relaxed);
+    return s;
+  }
+
+ private:
+  struct Node {
+    DirectoryNameCache *cache = nullptr;
+    size_t names = 0;
+  };
+  mutable std::mutex mu_;
+  size_t max_dirs_;
+  size_t max_names_;
+  size_t total_names_ = 0;
+  std::list<Node> lru_;
+  std::unordered_map<DirectoryNameCache *, std::list<Node>::iterator> index_;
+  std::atomic<uint64_t> lru_evictions_{0};
+  std::atomic<uint64_t> positive_conflicts_{0};
+};
 
 // Per-directory CompleteNameSet cache (inspired by ByteFuse DirectoryNameCache):
 // Tracks the complete set of child entry names in a directory with monotonic
@@ -41,6 +107,19 @@ namespace OssFileSystem {
 class DirectoryNameCache {
  public:
   static constexpr size_t kMaxTrackedNames = 65536;
+
+  DirectoryNameCache() = default;
+  ~DirectoryNameCache() {
+    if (budget_) budget_->unregister(this);
+  }
+  DirectoryNameCache(const DirectoryNameCache &) = delete;
+  DirectoryNameCache &operator=(const DirectoryNameCache &) = delete;
+
+  void attach_budget(DirectoryNameCacheBudget *budget) {
+    if (budget_ == budget) return;
+    if (budget_) budget_->unregister(this);
+    budget_ = budget;
+  }
 
   enum class QueryResult : uint8_t {
     kUnknown = 0,
@@ -86,6 +165,7 @@ class DirectoryNameCache {
         return false;
       }
       bool committed = false;
+      size_t new_cnt = 0;
       {
         std::lock_guard<std::mutex> lk(cache_->mu_);
         if (cache_->generation_ == start_gen_ &&
@@ -95,8 +175,12 @@ class DirectoryNameCache {
           cache_->generation_++;
           cache_->revision_++;
           cache_->expire_ms_ = now_ms() + ttl_ms;
+          new_cnt = cache_->names_.size();
           committed = true;
         }
+      }
+      if (committed && cache_->budget_) {
+        cache_->budget_->on_cache_updated(cache_, new_cnt, /*active=*/true);
       }
       active_ = false;
       return committed;
@@ -121,47 +205,97 @@ class DirectoryNameCache {
   // Marks a freshly created directory (mkdir) as known-empty for `ttl_ms`.
   void mark_empty(uint64_t ttl_ms) {
     if (ttl_ms == 0) return;
-    std::lock_guard<std::mutex> lk(mu_);
-    names_.clear();
-    complete_ = true;
-    generation_++;
-    revision_++;
-    expire_ms_ = now_ms() + ttl_ms;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      names_.clear();
+      complete_ = true;
+      generation_++;
+      revision_++;
+      expire_ms_ = now_ms() + ttl_ms;
+    }
+    if (budget_) budget_->on_cache_updated(this, 0, /*active=*/true);
   }
 
   // Records a newly added child name (create / mkdir / symlink / rename-in /
   // lookup hit). Maintains completeness if already complete and within cap.
   void record_add(std::string_view name) {
     if (name.empty()) return;
-    std::lock_guard<std::mutex> lk(mu_);
-    revision_++;
-    if (!complete_) return;
-    if (names_.size() >= kMaxTrackedNames) {
-      complete_ = false;
-      names_.clear();
-      generation_++;
-      return;
+    bool notify = false;
+    bool active = false;
+    size_t cnt = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      revision_++;
+      if (!complete_) return;
+      if (names_.size() >= kMaxTrackedNames) {
+        complete_ = false;
+        names_.clear();
+        generation_++;
+        notify = true;
+        active = false;
+        cnt = 0;
+      } else {
+        names_.emplace(name);
+        notify = true;
+        active = true;
+        cnt = names_.size();
+      }
     }
-    names_.emplace(name);
+    if (notify && budget_) budget_->on_cache_updated(this, cnt, active);
   }
 
   // Records a removed child name (unlink / rmdir / rename-out).
   void record_remove(std::string_view name) {
     if (name.empty()) return;
-    std::lock_guard<std::mutex> lk(mu_);
-    revision_++;
-    if (!complete_) return;
-    names_.erase(std::string(name));
+    bool notify = false;
+    size_t cnt = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      revision_++;
+      if (!complete_) return;
+      if (names_.erase(std::string(name)) > 0) {
+        notify = true;
+        cnt = names_.size();
+      }
+    }
+    if (notify && budget_) budget_->on_cache_updated(this, cnt, /*active=*/true);
+  }
+
+  // P18 (P1-5): Positive-conflict eviction — when cache reported kPresent for
+  // `name` yet remote stat returned -ENOENT, immediately invalidate the entire
+  // directory snapshot so stale negative caching is prevented.
+  void record_positive_conflict(std::string_view /*name*/) {
+    invalidate();
+    positive_conflicts_.fetch_add(1, std::memory_order_relaxed);
+    if (budget_) budget_->record_positive_conflict_stat();
   }
 
   // Invalidates completeness immediately (e.g. external event or cache drop).
   void invalidate() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      complete_ = false;
+      names_.clear();
+      generation_++;
+      revision_++;
+      expire_ms_ = 0;
+    }
+    if (budget_) budget_->on_cache_updated(this, 0, /*active=*/false);
+  }
+
+  // Invoked exclusively by DirectoryNameCacheBudget under budget_mu_ during LRU
+  // eviction (never calls back into budget_).
+  void invalidate_from_budget() {
     std::lock_guard<std::mutex> lk(mu_);
     complete_ = false;
     names_.clear();
     generation_++;
     revision_++;
     expire_ms_ = 0;
+  }
+
+  uint64_t positive_conflicts() const {
+    return positive_conflicts_.load(std::memory_order_relaxed);
   }
 
   QueryResult query(std::string_view name,
@@ -206,6 +340,55 @@ class DirectoryNameCache {
   uint64_t revision_ = 0;
   uint64_t expire_ms_ = 0;
   std::unordered_set<std::string> names_;
+  DirectoryNameCacheBudget *budget_ = nullptr;
+  std::atomic<uint64_t> positive_conflicts_{0};
 };
+
+inline void DirectoryNameCacheBudget::on_cache_updated(
+    DirectoryNameCache *cache, size_t new_name_count, bool active) {
+  if (!cache) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = index_.find(cache);
+  if (!active) {
+    if (it != index_.end()) {
+      total_names_ -= it->second->names;
+      lru_.erase(it->second);
+      index_.erase(it);
+    }
+    return;
+  }
+  if (it != index_.end()) {
+    total_names_ -= it->second->names;
+    it->second->names = new_name_count;
+    total_names_ += new_name_count;
+    lru_.splice(lru_.begin(), lru_, it->second);
+  } else {
+    lru_.push_front(Node{cache, new_name_count});
+    index_[cache] = lru_.begin();
+    total_names_ += new_name_count;
+  }
+  // Evict least-recently-used directories until both max_dirs_ and max_names_
+  // budgets are satisfied (never evicting the just-updated entry at front).
+  while (lru_.size() > 1 &&
+         (lru_.size() > max_dirs_ || total_names_ > max_names_)) {
+    auto victim = lru_.back();
+    total_names_ -= victim.names;
+    index_.erase(victim.cache);
+    lru_.pop_back();
+    victim.cache->invalidate_from_budget();
+    lru_evictions_.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+inline void DirectoryNameCacheBudget::unregister(DirectoryNameCache *cache) {
+  if (!cache) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = index_.find(cache);
+  if (it != index_.end()) {
+    total_names_ -= it->second->names;
+    lru_.erase(it->second);
+    index_.erase(it);
+  }
+}
 
 }  // namespace OssFileSystem

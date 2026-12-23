@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <vector>
 
@@ -242,6 +243,17 @@ void VduseReconnectState::clear_inflight(uint32_t qidx, uint16_t head) {
     return;
   }
   __atomic_store_n(&log_->inflight_heads[qidx][head], 0u, __ATOMIC_RELEASE);
+}
+
+void VduseReconnectState::store_min_active_call_id(uint32_t qidx,
+                                                   uint64_t call_id) {
+  if (!log_ || qidx >= VduseReconnectLog::kMaxVqs) return;
+  __atomic_store_n(&log_->min_active_call_id[qidx], call_id, __ATOMIC_RELEASE);
+}
+
+uint64_t VduseReconnectState::load_min_active_call_id(uint32_t qidx) const {
+  if (!log_ || qidx >= VduseReconnectLog::kMaxVqs) return 0;
+  return __atomic_load_n(&log_->min_active_call_id[qidx], __ATOMIC_ACQUIRE);
 }
 
 std::vector<uint16_t> VduseReconnectState::collect_inflight(
@@ -469,6 +481,7 @@ int VduseVirtioFsServer::start(const std::string &dev_name,
       return err;
     }
     vq->kick_fd = kfd;
+    vq->complete_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     VduseVqEventfdUapi vqe{i, kfd};
     if (::ioctl(dev_fd_, kIoctlVduseVqSetupKickfd, &vqe) < 0) {
       int err = -errno;
@@ -585,6 +598,10 @@ void VduseVirtioFsServer::stop() {
     if (vq && vq->kick_fd >= 0) {
       ::close(vq->kick_fd);
       vq->kick_fd = -1;
+    }
+    if (vq && vq->complete_fd >= 0) {
+      ::close(vq->complete_fd);
+      vq->complete_fd = -1;
     }
   }
   vqs_.clear();
@@ -1074,16 +1091,37 @@ void VduseVirtioFsServer::handle_vq_kick(uint32_t qidx) {
       inline_processed++;
     } else {
       in_flight_.fetch_add(1, std::memory_order_acq_rel);
+      uint64_t now_ms = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count());
+      (void)vq.shadow.register_inflight(head, now_ms);
+      reconnect_state_.store_min_active_call_id(
+          qidx, vq.shadow.min_active_call_id());
       auto in_copy = std::make_shared<std::vector<struct iovec>>(
           std::move(in_iovs));
       auto out_copy = std::make_shared<std::vector<struct iovec>>(
           std::move(out_iovs));
-      async_submit_([this, complete_one, head, in_copy, out_copy, req_pins]() {
+      VqRuntime *vq_ptr = &vq;
+      async_submit_([this, vq_ptr, qidx, complete_one, head, in_copy, out_copy,
+                     req_pins]() {
         size_t written = dispatcher_->process_virtqueue_request(
             in_copy->data(), static_cast<int>(in_copy->size()),
             out_copy->empty() ? nullptr : out_copy->data(),
             static_cast<int>(out_copy->size()));
-        complete_one(head, written);
+        if (vq_ptr->complete_fd >= 0 && head < ShadowVirtq::kMaxSlots) {
+          // Lock-free ShadowVirtq batch completion: mark bitmap and coalesce
+          // used_ring publication + VDUSE_VQ_INJECT_IRQ on the VQ thread!
+          if (vq_ptr->shadow.mark_complete(head,
+                                           static_cast<uint32_t>(written))) {
+            uint64_t one = 1;
+            ssize_t wn = ::write(vq_ptr->complete_fd, &one, sizeof(one));
+            (void)wn;
+          }
+        } else {
+          vq_ptr->shadow.clear_inflight(head);
+          complete_one(head, written);
+        }
         req_pins->clear();
         in_flight_.fetch_sub(1, std::memory_order_release);
       });
@@ -1196,6 +1234,89 @@ void VduseVirtioFsServer::ctrl_event_loop() {
   ::close(epfd);
 }
 
+void VduseVirtioFsServer::flush_shadow_completions(uint32_t qidx) {
+  if (qidx >= vqs_.size()) return;
+  auto &vq = *vqs_[qidx];
+  if (vq.complete_fd >= 0) {
+    uint64_t drained = 0;
+    while (::read(vq.complete_fd, &drained, sizeof(drained)) > 0) {
+    }
+  }
+  std::vector<VirtqUsedElem> batch;
+  batch.reserve(32);
+  if (vq.shadow.drain_completions(&batch) == 0) return;
+
+  uint32_t num = 0;
+  uint64_t driver_addr = 0;
+  uint64_t device_addr = 0;
+  {
+    std::lock_guard<std::mutex> lk(vq.info_mu);
+    if (!vq.ready.load(std::memory_order_acquire) || vq.num == 0) return;
+    num = vq.num;
+    driver_addr = vq.driver_addr;
+    device_addr = vq.device_addr;
+  }
+  const bool ev_idx = event_idx_enabled_.load(std::memory_order_acquire);
+  const size_t extra = ev_idx ? sizeof(uint16_t) : 0;
+  auto &giotlb = GlobalIotlb::instance();
+  IotlbRegionPtr avail_pin, used_pin;
+  auto *avail_hdr = reinterpret_cast<VirtqAvailHeader *>(
+      giotlb.resolve_contiguous(
+          iotlb_dev_id_, dev_fd_, driver_addr,
+          sizeof(VirtqAvailHeader) + num * sizeof(uint16_t) + extra,
+          kVdusePermRo, &avail_pin));
+  auto *used_hdr = reinterpret_cast<VirtqUsedHeader *>(
+      giotlb.resolve_contiguous(
+          iotlb_dev_id_, dev_fd_, device_addr,
+          sizeof(VirtqUsedHeader) + num * sizeof(VirtqUsedElem) + extra,
+          kVdusePermRw, &used_pin));
+  if (!avail_hdr || !used_hdr) return;
+
+  auto *avail_ring = reinterpret_cast<uint16_t *>(
+      reinterpret_cast<uint8_t *>(avail_hdr) + sizeof(VirtqAvailHeader));
+  auto *used_ring = reinterpret_cast<VirtqUsedElem *>(
+      reinterpret_cast<uint8_t *>(used_hdr) + sizeof(VirtqUsedHeader));
+  const uint16_t *used_event_ptr = ev_idx ? (avail_ring + num) : nullptr;
+
+  uint16_t old_used = 0;
+  uint16_t new_used = 0;
+  {
+    std::lock_guard<std::mutex> ulk(vq.used_mu);
+    old_used = __atomic_load_n(&used_hdr->idx, __ATOMIC_RELAXED);
+    uint16_t cur = old_used;
+    for (const auto &elem : batch) {
+      VirtqUsedElem &ue = used_ring[cur % num];
+      ue.id = elem.id;
+      ue.len = elem.len;
+      cur++;
+      reconnect_state_.clear_inflight(qidx, static_cast<uint16_t>(elem.id));
+    }
+    new_used = cur;
+    __atomic_store_n(&used_hdr->idx, new_used, __ATOMIC_RELEASE);
+  }
+  reconnect_state_.store_min_active_call_id(qidx,
+                                            vq.shadow.min_active_call_id());
+
+  bool need_irq = true;
+  if (ev_idx && used_event_ptr) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    need_irq = vring_need_event(
+        __atomic_load_n(used_event_ptr, __ATOMIC_ACQUIRE), new_used, old_used);
+  } else {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    need_irq = (__atomic_load_n(&avail_hdr->flags, __ATOMIC_ACQUIRE) &
+                kVirtqAvailFNoInterrupt) == 0;
+  }
+  if (need_irq) {
+    uint32_t q = qidx;
+    if (::ioctl(dev_fd_, kIoctlVduseVqInjectIrq, &q) == 0) {
+      irq_injects_.fetch_add(1, std::memory_order_relaxed);
+    }
+  } else {
+    irq_suppressed_.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
 void VduseVirtioFsServer::vq_event_loop(uint32_t qidx) {
   (void)NumaAffinityScheduler::instance().pin_current_thread(qidx, "vduse-vq");
   int epfd = ::epoll_create1(EPOLL_CLOEXEC);
@@ -1208,22 +1329,49 @@ void VduseVirtioFsServer::vq_event_loop(uint32_t qidx) {
   ev.events = EPOLLIN;
   ev.data.fd = kfd;
   (void)::epoll_ctl(epfd, EPOLL_CTL_ADD, kfd, &ev);
+  int cfd = vqs_[qidx]->complete_fd;
+  if (cfd >= 0) {
+    ev.events = EPOLLIN;
+    ev.data.fd = cfd;
+    (void)::epoll_ctl(epfd, EPOLL_CTL_ADD, cfd, &ev);
+  }
 
-  struct epoll_event events[4];
+  struct epoll_event events[8];
   while (running_.load(std::memory_order_acquire)) {
     arm_vq_avail_event(qidx);
-    int n = ::epoll_wait(epfd, events, 4, 200);
-    if (n <= 0) continue;
+    int n = ::epoll_wait(epfd, events, 8, 200);
+    if (n <= 0) {
+      // Periodic dead-timeout inflight watchdog scan.
+      uint64_t dt_ms = dead_timeout_ms_.load(std::memory_order_acquire);
+      if (dt_ms > 0) {
+        uint64_t now_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        std::vector<uint16_t> stuck;
+        size_t cnt = vqs_[qidx]->shadow.scan_dead_timeouts(dt_ms, now_ms, &stuck);
+        if (cnt > 0) {
+          dead_timeout_warnings_.fetch_add(cnt, std::memory_order_relaxed);
+          LOG_WARN("VDUSE vq[`]: detected ` inflight descriptors exceeding dead_timeout `ms",
+                   qidx, cnt, dt_ms);
+        }
+      }
+      continue;
+    }
     for (int i = 0; i < n; ++i) {
       if (events[i].data.fd == stop_fd_) {
+        flush_shadow_completions(qidx);
         ::close(epfd);
         return;
       }
-      if (events[i].data.fd == kfd) {
+      if (events[i].data.fd == cfd) {
+        flush_shadow_completions(qidx);
+      } else if (events[i].data.fd == kfd) {
         handle_vq_kick(qidx);
       }
     }
   }
+  flush_shadow_completions(qidx);
   ::close(epfd);
 }
 
@@ -1245,6 +1393,13 @@ VduseVirtioFsServer::Stats VduseVirtioFsServer::stats() const {
   s.indirect_descs = indirect_descs_.load(std::memory_order_relaxed);
   s.inflight_replays = inflight_replays_.load(std::memory_order_relaxed);
   s.notifications_sent = notifications_sent_.load(std::memory_order_relaxed);
+  uint64_t batched = 0;
+  for (const auto &vqp : vqs_) {
+    if (vqp) batched += vqp->shadow.batched_completions();
+  }
+  s.batched_irq_completions = batched;
+  s.dead_timeout_warnings =
+      dead_timeout_warnings_.load(std::memory_order_relaxed);
   s.reconnected = reconnected_;
   return s;
 }

@@ -37,6 +37,7 @@
 #include "common/cgroup_mem.h"
 #include "common/fuse.h"
 #include "common/macros.h"
+#include "common/posix_lock_manager.h"
 #include "common/utils.h"
 #include "disk_cache.h"
 #include "error_codes.h"
@@ -111,10 +112,18 @@ int OssFs::open(uint64_t nodeid, int flags, void **fh, bool *keep_page_cache) {
       open_cache_fresh = true;
     }
   }
-  if (options_.close_to_open && !inode->is_dirty && !open_cache_fresh) {
+  const bool need_cold_posix_refresh =
+      is_cloud_drive_mode() && !inode->is_dirty && !inode->posix_meta_hydrated;
+  if ((options_.close_to_open && !inode->is_dirty && !open_cache_fresh) ||
+      need_cold_posix_refresh) {
     struct stat stbuf = {};
     CompactEtag remote_etag;
-    int r = stat_remote(full_path, &stbuf, &remote_etag);
+    bool has_posix_mode = false;
+    bool has_posix_owner = false;
+    int r = is_cloud_drive_mode()
+                ? stat_remote_for_open(full_path, &stbuf, &remote_etag,
+                                       &has_posix_mode, &has_posix_owner)
+                : stat_remote(full_path, &stbuf, &remote_etag);
     if (r < 0) {
       LOG_ERROR("fail to open ` on the cloud with r `", full_path, r);
       if (r == -ENOENT) {
@@ -140,6 +149,16 @@ int OssFs::open(uint64_t nodeid, int flags, void **fh, bool *keep_page_cache) {
 
     inode->refresh_etag(&stbuf, remote_etag);
     inode->update_attr(stbuf.st_size, stbuf.st_mtim, stbuf.st_atim);
+    if (has_posix_mode) {
+      inode->ensure_posix_ext();
+      inode->set_mode(stbuf.st_mode);
+    }
+    if (has_posix_owner) {
+      inode->ensure_posix_ext();
+      inode->set_uid(stbuf.st_uid);
+      inode->set_gid(stbuf.st_gid);
+    }
+    inode->posix_meta_hydrated = true;
     resync_randwrite_remote_size(inode);
   }
 
@@ -171,8 +190,19 @@ int OssFs::open(uint64_t nodeid, int flags, void **fh, bool *keep_page_cache) {
 
   *fh = file_handle;
   inode->open_ref_cnt++;
+  const bool is_writable_open = ((flags & O_ACCMODE) != O_RDONLY);
+  if (is_writable_open) {
+    inode->active_writer_cnt++;
+  }
 
-  *keep_page_cache = ((flags & O_TRUNC) == 0) && !inode->invalidate_data_cache;
+  // P18 (P1-11): Multi-writer keep_cache auto-downgrade guard: when multiple
+  // writers (or concurrent writer + reader) share an inode, disable keep_cache
+  // so stale Linux FUSE buffered pages are never served across writers.
+  const bool multi_writer_race =
+      (inode->active_writer_cnt > 1) ||
+      (inode->active_writer_cnt > 0 && inode->open_ref_cnt > 1);
+  *keep_page_cache = ((flags & O_TRUNC) == 0) &&
+                     !inode->invalidate_data_cache && !multi_writer_race;
   inode->invalidate_data_cache = false;
 
   // clang-format off
@@ -288,6 +318,7 @@ int OssFs::tmpfile(uint64_t parent, int flags, mode_t mode, uid_t uid,
   }
 
   child->open_ref_cnt = 1;
+  child->active_writer_cnt = 1;
   child->increment_lookupcnt();
   {
     std::lock_guard<std::mutex> l(inodes_map_lck_);
@@ -300,15 +331,33 @@ int OssFs::tmpfile(uint64_t parent, int flags, mode_t mode, uid_t uid,
   return 0;
 }
 
-off_t OssFs::lseek(uint64_t nodeid, void * /*fh*/, off_t off, int whence) {
+off_t OssFs::lseek(uint64_t nodeid, void *fh, off_t off, int whence) {
   if (whence != SEEK_DATA && whence != SEEK_HOLE) return -EINVAL;
   if (off < 0) return -ENXIO;
 
-  GET_INODE_REF_ONLY_WITH_RET(nodeid);
-  if (!ref.inode->is_file()) return -EISDIR;
-  FileInode *inode = static_cast<FileInode *>(ref.inode);
+  // P18 (P1-2): Resolve FileInode directly via open file handle `fh` so
+  // lseek(SEEK_DATA/SEEK_HOLE) succeeds on open-unlinked files without -ESTALE.
+  FileInode *inode = nullptr;
+  InodeRef fallback_ref{};
+  bool have_fallback_ref = false;
+  DEFER({
+    if (have_fallback_ref) return_inode_ref(fallback_ref);
+  });
+  if (fh != nullptr) {
+    auto *handle = static_cast<IFileHandleFuseLL *>(fh);
+    Inode *raw = static_cast<Inode *>(handle->get_inode());
+    if (!raw) return -EBADF;
+    if (!raw->is_file()) return -EISDIR;
+    inode = static_cast<FileInode *>(raw);
+  } else {
+    fallback_ref = get_inode_ref(nodeid, InodeRefPathType::kPathTypeNone);
+    if (fallback_ref.inode == nullptr) return -ESTALE;
+    have_fallback_ref = true;
+    if (!fallback_ref.inode->is_file()) return -EISDIR;
+    inode = static_cast<FileInode *>(fallback_ref.inode);
+  }
   std::shared_lock<std::shared_mutex> rl(inode->inode_lock);
-  if (inode->is_stale) return -ESTALE;
+  if (fh == nullptr && inode->is_stale) return -ESTALE;
 
   uint64_t file_size = inode->attr.size;
   if (write_mode() == WriteMode::Random && inode->rw_ctx != nullptr &&
@@ -358,6 +407,14 @@ int OssFs::release(uint64_t nodeid, void *fh) {
   {
     std::unique_lock<std::shared_mutex> l(inode->inode_lock);
     inode->open_ref_cnt--;
+    if (!is_hdfs_mode() &&
+        static_cast<OssFileHandle *>(handle)->raw_writer() != nullptr &&
+        inode->active_writer_cnt > 0) {
+      inode->active_writer_cnt--;
+    }
+    if (inode->open_ref_cnt == 0) {
+      inode->active_writer_cnt = 0;
+    }
 
     if (inode->open_ref_cnt == 0 && inode->is_unlinked_tmpfile) {
       // Unlinked O_TMPFILE: mark stale before close() so flush() skips remote
@@ -911,6 +968,9 @@ int OssFs::rmdir(uint64_t parent, std::string_view name) {
   {
     std::lock_guard<std::mutex> ml(inodes_map_lck_);
     child->is_stale = true;
+    if (parent_inode->cached_nlink > 2) {
+      parent_inode->cached_nlink--;
+    }
   }
   static_cast<DirInode *>(child)->name_cache.invalidate();
   parent_inode->name_cache.record_remove(name);
@@ -936,35 +996,41 @@ int OssFs::symlink(uint64_t parent, std::string_view name,
   if (!options_.enable_symlink) return -ENOTSUP;
   if (link.empty()) return -EINVAL;
 
-  // Normalize link to handle '.', '..', consecutive '/', etc.
-  std::string normalized_link =
-      std::filesystem::path(link).lexically_normal().string();
-  std::string effective_link = normalized_link;
+  // P18 (P1-1): In CloudDrive S3 mode, preserve POSIX symlink targets verbatim
+  // (including relative, absolute, and dangling targets) instead of restricting
+  // to mountpoint-relative OSS symlinks.
+  std::string effective_link(link);
+  if (!is_cloud_drive_mode()) {
+    // Normalize link to handle '.', '..', consecutive '/', etc.
+    std::string normalized_link =
+        std::filesystem::path(link).lexically_normal().string();
+    effective_link = normalized_link;
 
-  auto starts_with_mountpoint = [this](std::string_view path) {
-    // Normalized Mount point path(e.g., "/mnt/ossfs")
-    auto mp = options_.mountpoint;
-    if (mp.empty() || path.size() <= mp.size() + 1) return false;
-    return path.substr(0, mp.size()) == mp && path[mp.size()] == '/';
-  };
+    auto starts_with_mountpoint = [this](std::string_view path) {
+      // Normalized Mount point path(e.g., "/mnt/ossfs")
+      auto mp = options_.mountpoint;
+      if (mp.empty() || path.size() <= mp.size() + 1) return false;
+      return path.substr(0, mp.size()) == mp && path[mp.size()] == '/';
+    };
 
-  if (normalized_link.front() == '/') {
-    if (!starts_with_mountpoint(normalized_link)) {
-      LOG_WARN("Absolute symlink target not under mountpoint: `",
-               normalized_link);
-      return -EINVAL;
+    if (normalized_link.front() == '/') {
+      if (!starts_with_mountpoint(normalized_link)) {
+        LOG_WARN("Absolute symlink target not under mountpoint: `",
+                 normalized_link);
+        return -EINVAL;
+      }
+
+      // Strip mountpoint: "/mnt/ossfs2/a/c/file" -> "a/c/file"
+      std::string mount_rel =
+          std::string(normalized_link.substr(options_.mountpoint.size() + 1));
+
+      // Make relative to symlink's parent directory.
+      GET_INODE_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(parent);
+      auto parent_rel = std::filesystem::path(ref.inode_path.substr(1));
+      effective_link = std::filesystem::path(mount_rel)
+                           .lexically_relative(parent_rel)
+                           .string();
     }
-
-    // Strip mountpoint: "/mnt/ossfs2/a/c/file" -> "a/c/file"
-    std::string mount_rel =
-        std::string(normalized_link.substr(options_.mountpoint.size() + 1));
-
-    // Make relative to symlink's parent directory.
-    GET_INODE_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(parent);
-    auto parent_rel = std::filesystem::path(ref.inode_path.substr(1));
-    effective_link = std::filesystem::path(mount_rel)
-                         .lexically_relative(parent_rel)
-                         .string();
   }
 
   return create_internal(parent, name, 0, nodeid, stbuf, nullptr,
@@ -1080,25 +1146,103 @@ int OssFs::link(uint64_t ino, uint64_t newparent, std::string_view newname,
 }
 
 int OssFs::mknod(uint64_t parent, std::string_view name, mode_t mode, uid_t uid,
-                 gid_t gid, uint64_t *nodeid, struct stat *stbuf) {
-  LOG_INFO("mknod. parent: `, name: `, mode: 0o`", parent, name, OCT(mode));
+                 gid_t gid, uint64_t *nodeid, struct stat *stbuf, dev_t rdev) {
+  LOG_INFO("mknod. parent: `, name: `, mode: 0o`, rdev: `", parent, name,
+           OCT(mode), rdev);
+  if (options_.readonly) return -EROFS;
 
-  if (!is_hdfs_mode()) return -ENOSYS;
-
-  // Only regular file (S_IFREG or 0) is supported.
   mode_t type = mode & S_IFMT;
-  if (type != 0 && type != S_IFREG) {
+  if (is_hdfs_mode()) {
+    // Only regular file (S_IFREG or 0) is supported on HDFS.
+    if (type != 0 && type != S_IFREG) {
+      LOG_WARN("mknod: unsupported type 0o`", OCT(type));
+      return -ENOTSUP;
+    }
+    return create_internal(parent, name, 0, nodeid, stbuf, nullptr,
+                           InodeType::kFile, "", mode & kPermMask, uid, gid);
+  }
+  if (!is_cloud_drive_mode()) return -ENOSYS;
+
+  // P18 (P1-1): CloudDrive S3 POSIX mknod supporting S_IFREG, S_IFIFO,
+  // S_IFSOCK, S_IFCHR, S_IFBLK with full mode & st_rdev persistence.
+  if (type == 0 || type == S_IFREG) {
+    return create_internal(parent, name, 0, nodeid, stbuf, nullptr,
+                           InodeType::kFile, "", mode & kPermMask, uid, gid);
+  }
+  if (type != S_IFIFO && type != S_IFSOCK && type != S_IFCHR &&
+      type != S_IFBLK) {
     LOG_WARN("mknod: unsupported type 0o`", OCT(type));
     return -ENOTSUP;
   }
+  if (name.size() > kOssfsMaxFileNameLength) return -ENAMETOOLONG;
 
-  // mknod: fh=nullptr triggers immediate backend file creation, no handle.
-  return create_internal(parent, name, 0, nodeid, stbuf, nullptr,
-                         InodeType::kFile, "", mode & kPermMask, uid, gid);
+  GET_INODE_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(parent);
+  if (!ref.inode->is_dir()) return -ENOTDIR;
+  DirInode *parent_inode = static_cast<DirInode *>(ref.inode);
+  std::unique_lock<std::shared_mutex> pwl(parent_inode->inode_lock);
+  if (parent_inode->is_stale) return -ESTALE;
+
+  if (Inode *existing = parent_inode->find_child_node(name)) {
+    std::shared_lock<std::shared_mutex> crl(existing->inode_lock);
+    if (!existing->is_stale) return -EEXIST;
+    std::lock_guard<std::mutex> l(inodes_map_lck_);
+    parent_inode->erase_child_node(name, existing->nodeid);
+  }
+
+  std::string full_path = ref.inode_path;
+  if (full_path.empty() || full_path.back() != '/') full_path.push_back('/');
+  full_path.append(name.data(), name.size());
+
+  NodeBudgetReservation budget_res;
+  if (!reserve_inode_budget(NodeAdmissionClass::kOrdinary, name.size(),
+                            &budget_res)) {
+    return -ENOMEM;
+  }
+  DEFER({
+    if (budget_res.active) {
+      NodeTableBudget::global().cancel_pending(&budget_res);
+    }
+  });
+
+  int r = PERFORM_BACKGROUND_OBJ_REQUEST(this, mknod_object, full_path, mode,
+                                         rdev, uid, gid);
+  if (r < 0) return r;
+
+  struct timespec now {};
+  clock_gettime(CLOCK_REALTIME, &now);
+  Inode *child_inode = create_new_inode(
+      id_manager_->next_id(), name, 0, now, now, InodeType::kFile, false,
+      parent, parent_inode, CompactEtag{}, mode & kPermMask, uid, gid);
+  child_inode->ensure_posix_ext();
+  child_inode->set_mode(mode & (S_IFMT | 07777));
+  child_inode->set_uid(uid);
+  child_inode->set_gid(gid);
+  child_inode->set_rdev(rdev);
+  static_cast<FileInode *>(child_inode)->posix_meta_hydrated = true;
+
+  increment_inode_lookupcnt(child_inode, parent, name);
+  {
+    std::lock_guard<std::mutex> l(inodes_map_lck_);
+    add_new_inode_to_global_map(child_inode, &budget_res);
+    parent_inode->add_child_node_directly(child_inode);
+  }
+  parent_inode->name_cache.record_add(name);
+  if (negative_cache_) negative_cache_->erase(full_path);
+
+  if (nodeid) *nodeid = child_inode->nodeid;
+  if (stbuf) {
+    memset(stbuf, 0, sizeof(struct stat));
+    child_inode->fill_statbuf(stbuf);
+  }
+  return 0;
 }
 
 int OssFs::flock(uint64_t nodeid, void *fh, int op, uint64_t lock_owner) {
-  if (!is_hdfs_mode()) return -ENOTSUP;
+  if (!is_hdfs_mode()) {
+    // P18 (P1-2): Advisory BSD flock() routed into dedicated FL_FLOCK domain
+    // inside PosixLockManager (independent from fcntl POSIX byte-range locks).
+    return PosixLockManager::global().flock_op(nodeid, lock_owner, op);
+  }
 
   int real_op = op & ~LOCK_NB;
 
@@ -1151,11 +1295,19 @@ int OssFs::setxattr(uint64_t nodeid, const char *name, const char *value,
   std::unique_lock<std::shared_mutex> l(ref.inode->inode_lock);
   if (ref.inode->is_stale) return -ESTALE;
   const auto &full_path = ref.inode_path;
+  (void)xattr_cache_.begin_mutation(nodeid);
+  DEFER({ xattr_cache_.end_mutation(nodeid); });
 
   int r = PERFORM_BACKGROUND_OBJ_REQUEST(this, set_xattr, full_path, name,
                                          value, size, flags);
   if (r == 0) {
     ref.inode->clear_xattr_empty_hints();
+    if (name && std::string_view(name) == "security.capability") {
+      ref.inode->saw_security_capability_xattr.store(true,
+                                                     std::memory_order_release);
+      ref.inode->security_cap_known_absent.store(false,
+                                                 std::memory_order_release);
+    }
     xattr_cache_.invalidate_node(nodeid);
     if (name && value && !XAttrCache::is_dynamic_uncacheable_xattr(name)) {
       xattr_cache_.put_value(nodeid, ref.inode->current_object_epoch(), name,
@@ -1209,16 +1361,20 @@ int OssFs::getxattr(uint64_t nodeid, const char *name, char *value,
     return (r == -EAGAIN) ? -ENODATA : r;
   }
 
-  // Fast-path 1: inode-level empty xattr hints (zero Photon executor hop).
+  // Fast-path 1 (P17 P0-5): strictly scoped empty-xattr fast paths. Never use
+  // a missing `security.capability` probe to poison unrelated `system.posix_acl_*`
+  // or `security.selinux` keys.
   if (ref.inode->xattrs_known_empty.load(std::memory_order_acquire) ||
-      (XAttrCache::is_system_or_security_xattr(name_sv) &&
-       ref.inode->sys_xattrs_known_empty.load(std::memory_order_acquire))) {
+      (name_sv == "security.capability" &&
+       ref.inode->security_cap_known_absent.load(std::memory_order_acquire))) {
     xattr_empty_fastpath_hits_.fetch_add(1, std::memory_order_relaxed);
     return -ENODATA;
   }
 
-  // Fast-path 2: versioned positive/negative XAttrCache keyed by object_epoch.
+  // Fast-path 2: versioned positive/negative XAttrCache keyed by object_epoch
+  // with per-node mutation epoch barrier.
   const uint64_t obj_epoch = ref.inode->current_object_epoch();
+  const uint64_t mut_epoch = xattr_cache_.read_mutation_epoch(nodeid);
   std::string cached_val;
   auto hit = xattr_cache_.get(nodeid, obj_epoch, name_sv, &cached_val);
   if (hit == XAttrCache::LookupResult::kHitNegative) {
@@ -1243,14 +1399,29 @@ int OssFs::getxattr(uint64_t nodeid, const char *name, char *value,
     r = PERFORM_BACKGROUND_OBJ_REQUEST(this, get_xattr, full_path, name, value,
                                        size);
   }
-  if (r == -ENODATA || r == -ENOTSUP) {
-    if (XAttrCache::is_system_or_security_xattr(name_sv)) {
-      ref.inode->sys_xattrs_known_empty.store(true, std::memory_order_release);
+  if (r == -ERANGE) {
+    xattr_cache_.invalidate_key(nodeid, name_sv);
+  } else if (r == -ENODATA || r == -ENOTSUP) {
+    if (name_sv == "security.capability") {
+      ref.inode->security_cap_known_absent.store(true,
+                                                 std::memory_order_release);
+      ref.inode->saw_security_capability_xattr.store(false,
+                                                     std::memory_order_release);
     }
-    xattr_cache_.put_negative(nodeid, obj_epoch, name_sv);
-  } else if (r >= 0 && value != nullptr && size >= static_cast<size_t>(r)) {
-    xattr_cache_.put_value(nodeid, obj_epoch, name_sv,
-                           std::string_view(value, static_cast<size_t>(r)));
+    (void)xattr_cache_.put_negative_if_epoch(nodeid, obj_epoch, mut_epoch,
+                                             name_sv);
+  } else if (r >= 0) {
+    if (name_sv == "security.capability") {
+      ref.inode->saw_security_capability_xattr.store(true,
+                                                     std::memory_order_release);
+      ref.inode->security_cap_known_absent.store(false,
+                                                 std::memory_order_release);
+    }
+    if (value != nullptr && size >= static_cast<size_t>(r)) {
+      (void)xattr_cache_.put_value_if_epoch(
+          nodeid, obj_epoch, mut_epoch, name_sv,
+          std::string_view(value, static_cast<size_t>(r)));
+    }
   }
   LOG_DEBUG("getxattr, nodeid: `, path: `, name: `, size: `, r: `", nodeid,
             full_path, name, size, r);
@@ -1273,6 +1444,7 @@ int OssFs::listxattr(uint64_t nodeid, char *list, size_t size) {
   }
 
   const uint64_t obj_epoch = ref.inode->current_object_epoch();
+  const uint64_t mut_epoch = xattr_cache_.read_mutation_epoch(nodeid);
   std::vector<std::string> cached_names;
   if (xattr_cache_.get_list(nodeid, obj_epoch, &cached_names)) {
     size_t total = 0;
@@ -1298,13 +1470,15 @@ int OssFs::listxattr(uint64_t nodeid, char *list, size_t size) {
   if (r == -EAGAIN) {
     r = PERFORM_BACKGROUND_OBJ_REQUEST(this, list_xattr, full_path, list, size);
   }
-  if (r == 0) {
+  if (r == -ERANGE) {
+    xattr_cache_.invalidate_node(nodeid);
+  } else if (r == 0) {
     ref.inode->xattrs_known_empty.store(true, std::memory_order_release);
-    ref.inode->sys_xattrs_known_empty.store(true, std::memory_order_release);
-    xattr_cache_.put_list(nodeid, obj_epoch, {});
+    ref.inode->security_cap_known_absent.store(true, std::memory_order_release);
+    (void)xattr_cache_.put_list_if_epoch(nodeid, obj_epoch, mut_epoch, {});
   } else if (r > 0 && list != nullptr && size >= static_cast<size_t>(r)) {
     std::vector<std::string> names;
-    bool has_sys = false;
+    bool has_sec_cap = false;
     size_t pos = 0;
     size_t len = static_cast<size_t>(r);
     while (pos < len) {
@@ -1312,15 +1486,19 @@ int OssFs::listxattr(uint64_t nodeid, char *list, size_t size) {
       while (end < len && list[end] != '\0') ++end;
       if (end > pos) {
         std::string nm(list + pos, end - pos);
-        if (XAttrCache::is_system_or_security_xattr(nm)) has_sys = true;
+        if (nm == "security.capability") has_sec_cap = true;
         names.push_back(std::move(nm));
       }
       pos = end + 1;
     }
-    if (!has_sys) {
-      ref.inode->sys_xattrs_known_empty.store(true, std::memory_order_release);
+    if (!has_sec_cap) {
+      ref.inode->security_cap_known_absent.store(true,
+                                                 std::memory_order_release);
+    } else {
+      ref.inode->saw_security_capability_xattr.store(true,
+                                                     std::memory_order_release);
     }
-    xattr_cache_.put_list(nodeid, obj_epoch, names);
+    (void)xattr_cache_.put_list_if_epoch(nodeid, obj_epoch, mut_epoch, names);
   }
   LOG_DEBUG("listxattr, nodeid: `, path: `, size: `, r: `", nodeid, full_path,
             size, r);
@@ -1336,10 +1514,16 @@ int OssFs::removexattr(uint64_t nodeid, const char *name) {
   std::unique_lock<std::shared_mutex> l(ref.inode->inode_lock);
   if (ref.inode->is_stale) return -ESTALE;
   const auto &full_path = ref.inode_path;
+  (void)xattr_cache_.begin_mutation(nodeid);
+  DEFER({ xattr_cache_.end_mutation(nodeid); });
 
   int r = PERFORM_BACKGROUND_OBJ_REQUEST(this, remove_xattr, full_path, name);
   if (r == 0) {
     ref.inode->clear_xattr_empty_hints();
+    if (name && std::string_view(name) == "security.capability") {
+      ref.inode->saw_security_capability_xattr.store(false,
+                                                     std::memory_order_release);
+    }
     xattr_cache_.invalidate_node(nodeid);
   }
   LOG_DEBUG("removexattr, nodeid: `, path: `, name: `, r: `", nodeid, full_path,
@@ -1828,20 +2012,39 @@ void OssFs::disable_write_passthrough(uint64_t nodeid, void *fh) {
   }
 }
 
-static void maybe_clear_suid_sgid_after_write(IFileHandleFuseLL *file_handle) {
+void OssFs::maybe_clear_suid_sgid_after_write(uint64_t nodeid,
+                                              IFileHandleFuseLL *file_handle) {
   if (!file_handle) return;
   Inode *inode = static_cast<Inode *>(file_handle->get_inode());
   if (!inode || !inode->is_file()) return;
-  if (!inode->has_suid_sgid.load(std::memory_order_acquire)) return;
-  std::unique_lock<std::shared_mutex> wl(inode->inode_lock);
-  (void)inode->clear_suid_sgid_bits_locked();
+  bool cleared = false;
+  mode_t cleared_mode = 0;
+  if (inode->has_suid_sgid.load(std::memory_order_acquire)) {
+    std::unique_lock<std::shared_mutex> wl(inode->inode_lock);
+    cleared = inode->clear_suid_sgid_bits_locked();
+    if (cleared) cleared_mode = inode->get_mode() & 07777;
+  }
+  if (cleared && is_cloud_drive_mode()) {
+    auto ref = get_inode_ref(nodeid, InodeRefPathType::kPathTypeRead);
+    if (ref.inode) {
+      DEFER(return_inode_ref(ref));
+      (void)PERFORM_BACKGROUND_OBJ_REQUEST(this, set_permission, ref.inode_path,
+                                           cleared_mode);
+    }
+  }
+  // P17 (P0-4): Under FUSE_HANDLE_KILLPRIV_V2, writes to a file carrying
+  // `security.capability` must also clear file capabilities best-effort.
+  if (inode->saw_security_capability_xattr.exchange(
+          false, std::memory_order_acq_rel)) {
+    (void)removexattr(nodeid, "security.capability");
+  }
 }
 
 ssize_t OssFs::write(uint64_t nodeid, void *fh, const char *buf, size_t size,
                      off_t off) {
   auto file_handle = static_cast<IFileHandleFuseLL *>(fh);
   ssize_t r = file_handle->pwrite(buf, size, off);
-  if (r > 0) maybe_clear_suid_sgid_after_write(file_handle);
+  if (r > 0) maybe_clear_suid_sgid_after_write(nodeid, file_handle);
   return r;
 }
 
@@ -1849,7 +2052,7 @@ ssize_t OssFs::write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,
                          off_t off) {
   auto file_handle = static_cast<IFileHandleFuseLL *>(fh);
   ssize_t r = file_handle->write_buf(bufv, off);
-  if (r > 0) maybe_clear_suid_sgid_after_write(file_handle);
+  if (r > 0) maybe_clear_suid_sgid_after_write(nodeid, file_handle);
   return r;
 }
 

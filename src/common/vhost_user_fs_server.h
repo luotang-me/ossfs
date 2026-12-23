@@ -50,6 +50,8 @@ class VhostUserFsServer : public IFuseTransport {
     uint64_t indirect_descs = 0;
     uint64_t scatter_zero_copy_ops = 0;
     uint64_t notifications_sent = 0;
+    uint64_t qos_backpressure_events = 0;
+    uint64_t qos_unmount_rejects = 0;
     uint64_t bytes_in = 0;
     uint64_t bytes_out = 0;
     uint64_t errors = 0;
@@ -77,6 +79,15 @@ class VhostUserFsServer : public IFuseTransport {
   bool notify_delete(uint64_t parent, uint64_t child,
                      std::string_view name) override;
   bool notification_queue_enabled() const override;
+
+  // P17 (P0-6): Register application-level OFDS v2 migration SAVE/LOAD state
+  // callbacks (open handles, node table metadata, unlink intents).
+  void set_device_state_callbacks(
+      VhostUserFsTransport::DeviceStateSaveFn save_cb,
+      VhostUserFsTransport::DeviceStateLoadFn load_cb);
+  bool consume_resend_notify_pending();
+  void set_mount_inflight_limit(uint64_t lim);
+  void begin_unmount_drain();
 
   FuseTransportKind transport_kind() const override {
     return FuseTransportKind::kVhostUser;
@@ -114,6 +125,8 @@ class VhostUserFsServer : public IFuseTransport {
 
   std::unique_ptr<VhostUserFsTransport> transport_;
   AsyncSubmitFn async_submit_;
+  VhostUserFsTransport::DeviceStateSaveFn save_state_cb_;
+  VhostUserFsTransport::DeviceStateLoadFn load_state_cb_;
   std::vector<std::unique_ptr<VqWorker>> workers_;
 
   std::atomic<bool> running_{false};

@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -61,12 +62,24 @@ class PosixLockManager {
   struct Stats {
     size_t active_inodes = 0;
     size_t active_ranges = 0;
+    size_t active_flocks = 0;
     uint64_t getlk_ops = 0;
     uint64_t setlk_ops = 0;
+    uint64_t flock_ops = 0;
     uint64_t conflicts = 0;
     uint64_t blocking_waits = 0;
     uint64_t coalesced_renew_batches = 0;
     uint64_t leases_renewed = 0;
+  };
+
+  struct PersistedLockRecord {
+    uint64_t ino = 0;
+    uint64_t owner = 0;
+    pid_t pid = 0;
+    int16_t type = F_UNLCK;
+    uint64_t start = 0;
+    uint64_t end = kEndOfFile;
+    bool is_flock = false;
   };
 
   static PosixLockManager &global() {
@@ -220,9 +233,113 @@ class PosixLockManager {
     return due.size();
   }
 
+  // P18 (P1-2): Separate BSD flock(2) domain (FUSE_LK_FLOCK) independent from
+  // POSIX fcntl(2) byte-range locks (matches Linux kernel FL_FLOCK semantics).
+  int flock_op(uint64_t ino, uint64_t owner, pid_t pid, int16_t type,
+               bool sleep, uint64_t wait_timeout_ms = 0) {
+    flock_ops_.fetch_add(1, std::memory_order_relaxed);
+    if (type != F_RDLCK && type != F_WRLCK && type != F_UNLCK) {
+      return -EINVAL;
+    }
+    std::unique_lock<std::mutex> lk(mu_);
+    if (type == F_UNLCK) {
+      remove_flock_owner_locked(ino, owner);
+      cv_.notify_all();
+      return 0;
+    }
+    auto deadline =
+        (sleep && wait_timeout_ms > 0)
+            ? (std::chrono::steady_clock::now() +
+               std::chrono::milliseconds(wait_timeout_ms))
+            : std::chrono::steady_clock::time_point::max();
+    while (has_flock_conflict_locked(ino, owner, type)) {
+      conflicts_.fetch_add(1, std::memory_order_relaxed);
+      if (!sleep) return -EAGAIN;
+      blocking_waits_.fetch_add(1, std::memory_order_relaxed);
+      if (wait_timeout_ms > 0) {
+        if (cv_.wait_until(lk, deadline) == std::cv_status::timeout) {
+          if (has_flock_conflict_locked(ino, owner, type)) return -EAGAIN;
+          break;
+        }
+      } else {
+        cv_.wait(lk);
+      }
+    }
+    remove_flock_owner_locked(ino, owner);
+    flocks_[ino].push_back(LockRange{owner, pid, type, 0, kEndOfFile});
+    touch_lease_locked(ino);
+    cv_.notify_all();
+    return 0;
+  }
+
+  // Convenience overload accepting BSD flock(2) bitmask (`LOCK_SH|LOCK_EX|LOCK_UN|LOCK_NB`).
+  int flock_op(uint64_t ino, uint64_t owner, int flock_flags) {
+    const int real_op = flock_flags & ~LOCK_NB;
+    const bool sleep = ((flock_flags & LOCK_NB) == 0) && (real_op != LOCK_UN);
+    int16_t type = F_UNLCK;
+    if (real_op == LOCK_SH) {
+      type = F_RDLCK;
+    } else if (real_op == LOCK_EX) {
+      type = F_WRLCK;
+    } else if (real_op == LOCK_UN) {
+      type = F_UNLCK;
+    } else {
+      return -EINVAL;
+    }
+    return flock_op(ino, owner, ::getpid(), type, sleep,
+                    sleep ? 30000ULL : 0ULL);
+  }
+
+  size_t release_flock_owner(uint64_t ino, uint64_t owner) {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t removed = remove_flock_owner_locked(ino, owner);
+    if (removed > 0) cv_.notify_all();
+    return removed;
+  }
+
+  // P18 (P1-7): Snapshot/restore all active POSIX & flock locks for hot upgrade
+  // / OFDS v2 migration durability.
+  std::vector<PersistedLockRecord> export_all_locks() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<PersistedLockRecord> out;
+    for (const auto &[ino, vec] : locks_) {
+      for (const auto &r : vec) {
+        out.push_back(
+            PersistedLockRecord{ino, r.owner, r.pid, r.type, r.start, r.end, false});
+      }
+    }
+    for (const auto &[ino, vec] : flocks_) {
+      for (const auto &r : vec) {
+        out.push_back(
+            PersistedLockRecord{ino, r.owner, r.pid, r.type, r.start, r.end, true});
+      }
+    }
+    return out;
+  }
+
+  size_t import_all_locks(const std::vector<PersistedLockRecord> &recs) {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t imported = 0;
+    for (const auto &r : recs) {
+      if (r.type != F_RDLCK && r.type != F_WRLCK) continue;
+      if (r.is_flock) {
+        remove_flock_owner_locked(r.ino, r.owner);
+        flocks_[r.ino].push_back(
+            LockRange{r.owner, r.pid, r.type, 0, kEndOfFile});
+      } else {
+        apply_lock_locked(r.ino, r.owner, r.pid, r.type, r.start, r.end);
+      }
+      touch_lease_locked(r.ino);
+      ++imported;
+    }
+    cv_.notify_all();
+    return imported;
+  }
+
   void clear() {
     std::lock_guard<std::mutex> lk(mu_);
     locks_.clear();
+    flocks_.clear();
     lease_renewed_ms_.clear();
     cv_.notify_all();
   }
@@ -235,8 +352,13 @@ class PosixLockManager {
       (void)ino;
       s.active_ranges += vec.size();
     }
+    for (const auto &[ino, vec] : flocks_) {
+      (void)ino;
+      s.active_flocks += vec.size();
+    }
     s.getlk_ops = getlk_ops_.load(std::memory_order_relaxed);
     s.setlk_ops = setlk_ops_.load(std::memory_order_relaxed);
+    s.flock_ops = flock_ops_.load(std::memory_order_relaxed);
     s.conflicts = conflicts_.load(std::memory_order_relaxed);
     s.blocking_waits = blocking_waits_.load(std::memory_order_relaxed);
     s.coalesced_renew_batches =
@@ -338,12 +460,43 @@ class PosixLockManager {
     }
   }
 
+  bool has_flock_conflict_locked(uint64_t ino, uint64_t owner,
+                                 int16_t type) const {
+    auto it = flocks_.find(ino);
+    if (it == flocks_.end()) return false;
+    for (const auto &r : it->second) {
+      if (r.owner == owner) continue;
+      if (type == F_WRLCK || r.type == F_WRLCK) return true;
+    }
+    return false;
+  }
+
+  size_t remove_flock_owner_locked(uint64_t ino, uint64_t owner) {
+    auto it = flocks_.find(ino);
+    if (it == flocks_.end()) return 0;
+    auto &vec = it->second;
+    size_t before = vec.size();
+    vec.erase(std::remove_if(vec.begin(), vec.end(),
+                             [owner](const LockRange &r) {
+                               return r.owner == owner;
+                             }),
+              vec.end());
+    size_t removed = before - vec.size();
+    if (vec.empty()) {
+      flocks_.erase(it);
+      if (locks_.count(ino) == 0) lease_renewed_ms_.erase(ino);
+    }
+    return removed;
+  }
+
   mutable std::mutex mu_;
   std::condition_variable cv_;
   std::unordered_map<uint64_t, std::vector<LockRange>> locks_;
+  std::unordered_map<uint64_t, std::vector<LockRange>> flocks_;
   std::unordered_map<uint64_t, uint64_t> lease_renewed_ms_;
   std::atomic<uint64_t> getlk_ops_{0};
   std::atomic<uint64_t> setlk_ops_{0};
+  std::atomic<uint64_t> flock_ops_{0};
   std::atomic<uint64_t> conflicts_{0};
   std::atomic<uint64_t> blocking_waits_{0};
   std::atomic<uint64_t> coalesced_renew_batches_{0};

@@ -1144,8 +1144,11 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
   } else {
     fuse_cap_unset(conn, FUSE_CAP_POSIX_LOCKS);
   }
-  if (!fuse_options.enable_flock &&
+  if (ll_ops->flock != nullptr && !fuse_options.no_open &&
       fuse_cap_supported(conn, FUSE_CAP_FLOCK_LOCKS)) {
+    fuse_cap_set(conn, FUSE_CAP_FLOCK_LOCKS);
+  } else if (!fuse_options.enable_flock &&
+             fuse_cap_supported(conn, FUSE_CAP_FLOCK_LOCKS)) {
     fuse_cap_unset(conn, FUSE_CAP_FLOCK_LOCKS);
   }
 
@@ -1781,7 +1784,7 @@ static void ossfs2_mknod(fuse_req_t req, fuse_ino_t parent, const char *name,
 
   const struct fuse_ctx *ctx = fuse_req_ctx(req);
   int r = fuse_ll_fs->mknod(parent, name, mode, ctx->uid, ctx->gid, &fe.ino,
-                            &fe.attr);
+                            &fe.attr, rdev);
 
   if (r == 0) {
     resolve_uid_gid_from_req(req, &fe.attr);
@@ -2767,9 +2770,14 @@ static void ossfs2_release(fuse_req_t req, fuse_ino_t ino,
   LOG_DEBUG("RELEASE. pid: `, ino: `", get_pid(req), ino);
 
   const uint64_t fh_id = fi ? fi->fh : 0;
-  auto run_release = [req, ino, fh_id]() {
+  const uint64_t flock_owner = fi ? fi->lock_owner : 0;
+  auto run_release = [req, ino, fh_id, flock_owner]() {
     ScopedFuseCallbackGuard cb_guard;
     DECLARE_METRIC_LATENCY(release, MetricsType::kFsMetrics);
+    if (flock_owner != 0) {
+      OssFileSystem::PosixLockManager::global().release_flock_owner(
+          ino, flock_owner);
+    }
 
 #ifdef FUSE_CAP_PASSTHROUGH
     if (g_passthrough_active.load(std::memory_order_relaxed)) {
@@ -3287,6 +3295,7 @@ void enable_fuse_ll_cloud_drive_ops() {
   fuse_ll_ops.listxattr = ossfs2_listxattr;
   fuse_ll_ops.removexattr = ossfs2_removexattr;
   fuse_ll_ops.copy_file_range = ossfs2_copy_file_range;
+  fuse_ll_ops.flock = ossfs2_flock;
   fuse_ll_ops.getlk = ossfs2_getlk;
   fuse_ll_ops.setlk = ossfs2_setlk;
 }

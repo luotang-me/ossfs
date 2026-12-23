@@ -34,6 +34,49 @@ constexpr char kMagic[8] = {'O', 'S', 'S', 'F', 'S', 'P', 'S', '1'};
 constexpr uint32_t kFlagActive = 1u << 0;
 constexpr uint32_t kFlagDir = 1u << 1;
 constexpr uint32_t kFlagHidden = 1u << 2;
+
+// P17 (P0-6): Preallocate physical backing blocks before mmap+memset so a full
+// tmpfs/local filesystem returns a clean -ENOSPC error instead of killing the
+// daemon with SIGBUS on mmap page faults.
+int preallocate_file_blocks(int fd, size_t size, bool keep_size) {
+  if (fd < 0 || size == 0) return 0;
+  int r = 0;
+#ifdef __linux__
+  do {
+    r = ::fallocate(fd, keep_size ? FALLOC_FL_KEEP_SIZE : 0, 0,
+                    static_cast<off_t>(size));
+  } while (r < 0 && errno == EINTR);
+  if (r == 0) return 0;
+  int err = errno;
+  if (err == ENOSPC || err == EDQUOT) return -ENOSPC;
+  if (err != EOPNOTSUPP && err != ENOSYS && err != EINVAL) {
+    return -err;
+  }
+#endif
+  if (!keep_size) {
+    int pr = ::posix_fallocate(fd, 0, static_cast<off_t>(size));
+    if (pr == 0) return 0;
+    if (pr == ENOSPC || pr == EDQUOT) return -ENOSPC;
+    if (pr != EOPNOTSUPP && pr != EINVAL && pr != ENOSYS) return -pr;
+    // Fallback for filesystems without fallocate: explicitly zero-write blocks.
+    static const uint8_t kZeroBuf[65536] = {};
+    size_t off = 0;
+    while (off < size) {
+      size_t step = std::min(sizeof(kZeroBuf), size - off);
+      ssize_t wn = ::pwrite(fd, kZeroBuf, step, static_cast<off_t>(off));
+      if (wn < 0) {
+        if (errno == EINTR) continue;
+        return (errno == ENOSPC || errno == EDQUOT) ? -ENOSPC : -errno;
+      }
+      if (wn == 0) return -ENOSPC;
+      off += static_cast<size_t>(wn);
+    }
+    if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
+      return -errno;
+    }
+  }
+  return 0;
+}
 }  // namespace
 
 struct MmapPersistSlotTable::Header {
@@ -192,11 +235,19 @@ int MmapPersistSlotTable::open_or_create(const std::string &file_path,
 
   const size_t total_bytes = kHeaderBytes + eff_slots * kSlotPairBytes;
   if (!existing_valid) {
+    int pa = preallocate_file_blocks(fd, total_bytes, /*keep_size=*/false);
+    if (pa < 0) {
+      ::close(fd);
+      return pa;
+    }
     if (::ftruncate(fd, static_cast<off_t>(total_bytes)) != 0) {
       int e = -errno;
       ::close(fd);
       return e;
     }
+  } else {
+    // Ensure no sparse holes exist on an already-initialized backing file.
+    (void)preallocate_file_blocks(fd, total_bytes, /*keep_size=*/true);
   }
 
   void *mem = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
@@ -233,6 +284,8 @@ int MmapPersistSlotTable::open_or_create(const std::string &file_path,
     for (size_t i = eff_slots; i > 0; --i) {
       free_slots_.push_back(i - 1);
     }
+    (void)::msync(base_, mapped_bytes_, MS_SYNC);
+    (void)::fsync(fd_);
     LOG_INFO("persist_slot_table initialized fresh at ` (slots=`)", file_path_,
              eff_slots);
     return 0;
@@ -492,6 +545,21 @@ bool MmapPersistSlotTable::rewrite_layout_in_place(
     }
     return false;
   }
+  // P17 (P0-6): Guarantee physical backing blocks (anti-SIGBUS) before 2-phase
+  // in-place rewrite:
+  //   Phase 1: mark header format_version=0 + fdatasync (in-transition barrier)
+  //   Body:    mirror winning CRC-valid copy into both A/B halves + fdatasync
+  //   Phase 2: publish target format_version + generation++ + fsync
+  int pa = preallocate_file_blocks(fd_, mapped_bytes_, /*keep_size=*/true);
+  if (pa < 0) {
+    if (err_out) *err_out = "preallocate failed before rewrite (-ENOSPC)";
+    return false;
+  }
+  Header *hdr = header();
+  __atomic_store_n(&hdr->format_version, 0u, __ATOMIC_RELEASE);
+  (void)::msync(base_, kHeaderBytes, MS_SYNC);
+  (void)::fdatasync(fd_);
+
   for (const auto &[path, idx] : path_to_slot_) {
     (void)path;
     if (idx >= slot_count_) continue;
@@ -502,11 +570,13 @@ bool MmapPersistSlotTable::rewrite_layout_in_place(
     int winner = (v0 && (!v1 || sp->copies[0].seq >= sp->copies[1].seq)) ? 0 : 1;
     sp->copies[winner ^ 1] = sp->copies[winner];
   }
-  Header *hdr = header();
-  hdr->format_version = target_format_version;
-  hdr->generation++;
-  std::atomic_thread_fence(std::memory_order_release);
   (void)::msync(base_, mapped_bytes_, MS_SYNC);
+  (void)::fdatasync(fd_);
+
+  __atomic_fetch_add(&hdr->generation, 1ULL, __ATOMIC_ACQ_REL);
+  __atomic_store_n(&hdr->format_version, target_format_version,
+                   __ATOMIC_RELEASE);
+  (void)::msync(base_, kHeaderBytes, MS_SYNC);
   (void)::fsync(fd_);
   return true;
 }

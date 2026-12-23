@@ -98,16 +98,45 @@ void fill_stat_from_item(const DriveItem &item, const CloudDriveConfig &cfg,
                          struct stat *buf) {
   if (!buf) return;
   if (item.is_dir) {
-    buf->st_mode = item.read_only ? kCloudReadOnlyDirMode : kCloudDirMode;
+    if (item.has_posix_mode) {
+      mode_t perm = static_cast<mode_t>(item.posix_mode & 07777U);
+      if (item.read_only) perm &= ~static_cast<mode_t>(0222);
+      buf->st_mode = S_IFDIR | perm;
+    } else {
+      buf->st_mode = item.read_only ? kCloudReadOnlyDirMode : kCloudDirMode;
+    }
+  } else if (item.is_symlink ||
+             (item.has_posix_mode && S_ISLNK(item.posix_mode))) {
+    mode_t perm =
+        item.has_posix_mode ? static_cast<mode_t>(item.posix_mode & 07777U)
+                            : static_cast<mode_t>(0777);
+    buf->st_mode = S_IFLNK | perm;
   } else {
     bool is_ro = item.read_only ||
                  (cfg.large_file_read_only > 0 &&
                   item.size > cfg.large_file_read_only);
-    buf->st_mode = is_ro ? kCloudReadOnlyFileMode : kCloudFileMode;
+    if (item.has_posix_mode) {
+      mode_t ftype = static_cast<mode_t>(item.posix_mode & S_IFMT);
+      if (ftype == 0) ftype = S_IFREG;
+      mode_t perm = static_cast<mode_t>(item.posix_mode & 07777U);
+      if (is_ro && ftype == S_IFREG) perm &= ~static_cast<mode_t>(0222);
+      buf->st_mode = ftype | perm;
+    } else {
+      buf->st_mode = is_ro ? kCloudReadOnlyFileMode : kCloudFileMode;
+    }
   }
-  buf->st_size = item.is_dir ? 0 : static_cast<off_t>(item.size);
+  if (item.has_posix_uid) buf->st_uid = static_cast<uid_t>(item.posix_uid);
+  if (item.has_posix_gid) buf->st_gid = static_cast<gid_t>(item.posix_gid);
+  if (item.has_posix_rdev) buf->st_rdev = static_cast<dev_t>(item.posix_rdev);
+  buf->st_size =
+      item.is_dir
+          ? 0
+          : static_cast<off_t>(
+                (item.is_symlink && !item.symlink_target.empty())
+                    ? item.symlink_target.size()
+                    : item.size);
   buf->st_mtim = item.mtime;
-  buf->st_atim = item.mtime;
+  buf->st_atim = item.has_posix_atime ? item.posix_atime : item.mtime;
   buf->st_ctim = item.mtime;
 }
 
@@ -1236,6 +1265,14 @@ int CloudDriveStore::head_object(std::string_view path, ObjHeaderMeta &meta) {
   int r = resolve_path(norm, &item);
   if (r < 0) return r;
   if (item.is_dir) return -EISDIR;
+  if (api_->provider() == Provider::kS3 && !item.user_xattrs_loaded) {
+    DriveItem fresh;
+    if (api_->get_item(item.id, &fresh) == 0) {
+      item = std::move(fresh);
+      maybe_restore_hardlink_meta(norm, item);
+      shared_->id_cache->put(norm, item);
+    }
+  }
   if (item.size == 0 &&
       (!item.export_mime.empty() || !item.shortcut_target_id.empty())) {
     if (api_->resolve_item_size(&item) == 0) {
@@ -1246,7 +1283,7 @@ int CloudDriveStore::head_object(std::string_view path, ObjHeaderMeta &meta) {
   meta.mtime = item.mtime.tv_sec;
   meta.etag = item.version;
   meta.type = std::string(kOssObjectTypeNormal);
-  meta.storage_class = "Standard";
+  meta.storage_class = item.storage_class.empty() ? "Standard" : item.storage_class;
   return 0;
 }
 
@@ -1296,6 +1333,19 @@ int CloudDriveStore::stat(std::string_view path, struct stat *buf,
   int r = resolve_path(norm, &item);
   if (r < 0) return r;
   if (trailing_slash && !item.is_dir) return -ENOENT;
+  if (!item.is_dir && api_->provider() == Provider::kS3 &&
+      !item.user_xattrs_loaded && shared_->config.s3_hardlink_anchor_alias &&
+      item.size == 0) {
+    // P17 (P0-9): Cold ListObjectsV2 returns 0 bytes for zero-copy hardlink
+    // pointer aliases; hydrate via HEAD so stat() reports true logical size
+    // and hardlink group membership immediately.
+    DriveItem fresh;
+    if (api_->get_item(item.id, &fresh) == 0) {
+      item = std::move(fresh);
+      maybe_restore_hardlink_meta(norm, item);
+      shared_->id_cache->put(norm, item);
+    }
+  }
   if (!item.is_dir && item.size == 0 &&
       (!item.export_mime.empty() || !item.shortcut_target_id.empty())) {
     if (api_->resolve_item_size(&item) == 0) {
@@ -1303,6 +1353,15 @@ int CloudDriveStore::stat(std::string_view path, struct stat *buf,
     }
   }
   fill_stat_from_item(item, shared_->config, buf);
+  if (buf) {
+    if (item.is_dir) {
+      buf->st_nlink = static_cast<nlink_t>(
+          shared_->dir_nlink_tracker.effective_nlink(norm));
+    } else {
+      uint32_t nl = shared_->hardlinks.link_count(norm);
+      if (nl > 1) buf->st_nlink = nl;
+    }
+  }
   if (etag) *etag = item.version;
   return 0;
   }();
@@ -1312,6 +1371,87 @@ int CloudDriveStore::stat(std::string_view path, struct stat *buf,
           .count());
   shared_->record_op_timing("stat", path, total_us, total_us, 0, 0, final_r);
   return final_r;
+}
+
+int CloudDriveStore::stat_for_open(std::string_view path, struct stat *buf,
+                                   std::string *etag, bool *has_posix_mode,
+                                   bool *has_posix_owner) {
+  if (has_posix_mode) *has_posix_mode = false;
+  if (has_posix_owner) *has_posix_owner = false;
+  shared_->check_sighup_forget();
+  bool trailing_slash = false;
+  std::string norm = canonicalize_path(path, &trailing_slash);
+  if (shared_->is_ignored_path(norm)) return -ENOENT;
+  if (shared_->journal) {
+    UploadJournalEntry pending;
+    if (shared_->journal->find_active_for_path(norm, &pending)) {
+      if (trailing_slash) return -ENOENT;
+      fill_stat_from_pending(pending, buf);
+      if (pending.desired_mtime_sec > 0 && buf) {
+        buf->st_mtim = timespec{pending.desired_mtime_sec, 0};
+      }
+      if (etag) {
+        *etag = UploadJournal::synthetic_etag_for_sha(pending.content_sha256);
+      }
+      return 0;
+    }
+  }
+  if (!trailing_slash) {
+    ImmediateCreateReceipt create_rec;
+    if (shared_->create_baseline.lookup(norm, &create_rec)) {
+      if (buf) {
+        DriveItem synth;
+        synth.is_dir = false;
+        synth.size = create_rec.size;
+        synth.mtime = create_rec.mtime;
+        synth.version = create_rec.etag;
+        fill_stat_from_item(synth, shared_->config, buf);
+        uint32_t nl = shared_->hardlinks.link_count(norm);
+        if (nl > 1) buf->st_nlink = nl;
+      }
+      if (etag) *etag = create_rec.etag;
+      return 0;
+    }
+  }
+  DriveItem item;
+  int r = resolve_path(norm, &item);
+  if (r < 0) return r;
+  if (trailing_slash && !item.is_dir) return -ENOENT;
+  // P17 (P0-9): Cold-open POSIX metadata refresh. If this S3 entry was
+  // populated only by ListObjectsV2 (!user_xattrs_loaded), perform a full HEAD
+  // unconditionally (even when ETag matches) to hydrate custom mtime, POSIX
+  // mode/uid/gid, hardlink headers, and user.* xattrs.
+  if (api_->provider() == Provider::kS3 && !item.is_dir &&
+      !item.user_xattrs_loaded) {
+    DriveItem fresh;
+    int hr = api_->get_item(item.id, &fresh);
+    note_network_result(hr);
+    if (hr == 0) {
+      item = std::move(fresh);
+      maybe_restore_hardlink_meta(norm, item);
+      shared_->id_cache->put(norm, item);
+    } else if (hr == -ENOENT) {
+      shared_->id_cache->erase(norm);
+      return -ENOENT;
+    }
+  }
+  if (!item.is_dir && item.size == 0 &&
+      (!item.export_mime.empty() || !item.shortcut_target_id.empty())) {
+    if (api_->resolve_item_size(&item) == 0) {
+      shared_->id_cache->put(norm, item);
+    }
+  }
+  fill_stat_from_item(item, shared_->config, buf);
+  if (buf && !item.is_dir) {
+    uint32_t nl = shared_->hardlinks.link_count(norm);
+    if (nl > 1) buf->st_nlink = nl;
+  }
+  if (has_posix_mode) *has_posix_mode = item.has_posix_mode;
+  if (has_posix_owner) {
+    *has_posix_owner = item.has_posix_uid || item.has_posix_gid;
+  }
+  if (etag) *etag = item.version;
+  return 0;
 }
 
 int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
@@ -1397,8 +1537,10 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
 
   auto emit_cached_dir = [&](std::vector<DriveItem> &cached) {
     results.reserve(results.size() + cached.size());
+    uint64_t subdir_cnt = 0;
     for (auto &it : cached) {
       if (shared_->is_ignored_path(join_path(norm, it.name))) continue;
+      if (it.is_dir) subdir_cnt++;
       if (!it.is_dir && it.size == 0 && !it.shortcut_target_id.empty()) {
         std::string tpath;
         DriveItem target;
@@ -1415,6 +1557,7 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
                            it.is_dir ? DT_DIR : DT_REG,
                            CompactEtag(it.version));
     }
+    shared_->dir_nlink_tracker.reconcile_from_listing(norm, subdir_cnt);
     overlay_pending();
     maybe_append_lost_and_found();
     if (context) context->clear();
@@ -2305,6 +2448,12 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
   if (plr < 0) return plr;
   std::string parent_path(parent_sv);
 
+  // P17 (P0-3): Fence upload metadata publication against concurrent unlink or
+  // rename via UploadMetadataMutex so stale post-release commits never win.
+  const uint64_t upload_meta_gen =
+      shared_->hardlinks.upload_meta_mutex().begin_upload(norm);
+  DEFER({ shared_->hardlinks.upload_meta_mutex().end_upload(norm); });
+
   auto preserve_conflict = [&](const std::string &target_id,
                                const std::string &parent_id,
                                const std::string &exp_ver,
@@ -2566,11 +2715,14 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
       if (shared_->read_cache) {
         shared_->read_cache->invalidate_item(existing.effective_id());
       }
-      shared_->id_cache->put(norm, updated);
-      shared_->create_baseline.record(ImmediateCreateReceipt{
-          norm, updated.version, updated.size, updated.mtime, 0,
-          shared_->hardlinks.group_id_for(norm).empty()});
-      sync_hardlink_peers_after_write(norm, updated);
+      if (shared_->hardlinks.upload_meta_mutex().can_commit(norm,
+                                                            upload_meta_gen)) {
+        shared_->id_cache->put(norm, updated);
+        shared_->create_baseline.record(ImmediateCreateReceipt{
+            norm, updated.version, updated.size, updated.mtime, 0,
+            shared_->hardlinks.group_id_for(norm).empty()});
+        sync_hardlink_peers_after_write(norm, updated);
+      }
       if (etag) *etag = updated.version;
       return static_cast<ssize_t>(src->size());
     }
@@ -2644,11 +2796,14 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
     return r;
   }
   if (journaled) shared_->journal->complete(jentry.entry_id);
-  shared_->id_cache->put(norm, created);
-  shared_->create_baseline.record(ImmediateCreateReceipt{
-      norm, created.version, created.size, created.mtime, 0, true});
-  shared_->single_link_evidence.mark_single_link(norm);
-  sync_hardlink_peers_after_write(norm, created);
+  if (shared_->hardlinks.upload_meta_mutex().can_commit(norm,
+                                                        upload_meta_gen)) {
+    shared_->id_cache->put(norm, created);
+    shared_->create_baseline.record(ImmediateCreateReceipt{
+        norm, created.version, created.size, created.mtime, 0, true});
+    shared_->single_link_evidence.mark_single_link(norm);
+    sync_hardlink_peers_after_write(norm, created);
+  }
   if (shared_->persist_table && shared_->persist_table->is_open()) {
     PersistedNodeRecord rec;
     rec.nodeid = shared_->persist_table->allocate_nodeid();
@@ -3005,6 +3160,8 @@ ssize_t CloudDriveStore::put_object(std::string_view path,
     shared_->id_cache->put(norm, created);
     shared_->id_cache->mark_dir_complete(norm);
     shared_->id_cache->mark_new_dir_complete(norm);
+    shared_->dir_nlink_tracker.set_baseline(norm, 0);
+    shared_->dir_nlink_tracker.adjust_subdir_delta(parent_path, +1);
     if (shared_->persist_table && shared_->persist_table->is_open()) {
       PersistedNodeRecord rec;
       rec.nodeid = shared_->persist_table->allocate_nodeid();
@@ -3407,6 +3564,29 @@ int CloudDriveStore::abort_multipart_upload(void *context) {
   return 0;
 }
 
+bool CloudDriveStore::get_multipart_part_etag(void *context, int part_number,
+                                              std::string *etag_out) {
+  auto *ctx = static_cast<S3MultipartUploadCtx *>(context);
+  if (!ctx || part_number <= 0) return false;
+  std::lock_guard<std::mutex> lk(ctx->mu);
+  auto it = ctx->part_etags.find(part_number);
+  if (it == ctx->part_etags.end() || it->second.empty()) return false;
+  if (etag_out) *etag_out = it->second;
+  return true;
+}
+
+bool CloudDriveStore::consume_last_rename_etag(std::string_view dst_path,
+                                               std::string *etag_out) {
+  if (!shared_) return false;
+  std::string norm = canonicalize_path(dst_path);
+  std::lock_guard<std::mutex> lk(shared_->rename_etag_mu);
+  auto it = shared_->rename_etags.find(norm);
+  if (it == shared_->rename_etags.end()) return false;
+  if (etag_out) *etag_out = std::move(it->second);
+  shared_->rename_etags.erase(it);
+  return true;
+}
+
 int CloudDriveStore::rename_object(std::string_view src_path,
                                    std::string_view dst_path,
                                    bool /*set_mime*/, bool /*dst_exists*/) {
@@ -3605,8 +3785,14 @@ int CloudDriveStore::rename_object(std::string_view src_path,
     shared_->journal->discard_pending_for_path(src_norm);
     shared_->journal->discard_pending_for_path(dst_norm);
   }
+  shared_->hardlinks.upload_meta_mutex().observe_release(src_norm);
   shared_->id_cache->erase(src_norm);
   shared_->id_cache->put(dst_norm, moved);
+  if (!moved.version.empty()) {
+    std::lock_guard<std::mutex> rlk(shared_->rename_etag_mu);
+    if (shared_->rename_etags.size() >= 1024) shared_->rename_etags.clear();
+    shared_->rename_etags[dst_norm] = moved.version;
+  }
   // P9-5: If a hardlink alias was renamed, update the group's refs in-memory
   // and refresh remote hardlink metadata across all surviving peers.
   {
@@ -3709,6 +3895,16 @@ int CloudDriveStore::rename_dir(std::string_view src_path,
     shared_->id_cache->move_subtree(src_norm, dst_norm);
   }
   shared_->id_cache->put(dst_norm, moved);
+  shared_->dir_nlink_tracker.rename_prefix(src_norm, dst_norm);
+  {
+    std::string_view sp_sv, sn_sv;
+    split_path(src_norm, &sp_sv, &sn_sv);
+    std::string src_parent_path(sp_sv);
+    if (src_parent_path != dst_parent_path) {
+      shared_->dir_nlink_tracker.adjust_subdir_delta(src_parent_path, -1);
+      shared_->dir_nlink_tracker.adjust_subdir_delta(dst_parent_path, +1);
+    }
+  }
   return 0;
 }
 
@@ -3804,9 +4000,15 @@ int CloudDriveStore::delete_object(std::string_view path) {
   if (shared_->op_log) {
     wal_tx = shared_->op_log->begin_op(CrashSafeOpLog::OpKind::kUnlink, norm);
   }
+  shared_->hardlinks.upload_meta_mutex().observe_release(norm);
   r = api_->remove(item);
   if (r == -ENOENT) r = 0;
   if (r == 0) {
+    if (item.is_dir) {
+      std::string_view p_sv, n_sv;
+      split_path(norm, &p_sv, &n_sv);
+      shared_->dir_nlink_tracker.adjust_subdir_delta(std::string(p_sv), -1);
+    }
     if (shared_->journal) shared_->journal->discard_pending_for_path(norm);
     if (shared_->read_cache) {
       shared_->read_cache->invalidate_item(item.effective_id());
@@ -3932,21 +4134,61 @@ static std::string compute_relative_posix_path(const std::string &from_dir,
 
 int CloudDriveStore::get_symlink(std::string_view path, std::string &target) {
   std::string norm = canonicalize_path(path);
-  DriveItem item;
-  int r = resolve_path(norm, &item);
-  if (r < 0) return r;
-  if (item.shortcut_target_id.empty()) return -EINVAL;
+  // P17 (P0-3): Seqlock-fence symlink reads against concurrent symlink
+  // replacement so readers never observe split target/cache state.
+  auto &fence = shared_->hardlinks.symlink_split_epochs();
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    uint64_t ep = fence.read_begin(norm);
+    DriveItem item;
+    int r = resolve_path(norm, &item, /*bypass_cache=*/attempt > 0);
+    if (r < 0) return r;
+    if (api_->provider() == Provider::kS3) {
+      if (!item.is_symlink && !item.user_xattrs_loaded && !item.is_dir) {
+        DriveItem fresh;
+        if (api_->get_item(item.id, &fresh) == 0) {
+          item = std::move(fresh);
+          shared_->id_cache->put(norm, item);
+        }
+      }
+      if (!item.is_symlink) return -EINVAL;
+      std::string cand = item.symlink_target;
+      if (cand.empty() && item.size > 0 && item.size <= 4096) {
+        std::string body_buf(static_cast<size_t>(item.size), '\0');
+        struct iovec iov {
+          body_buf.data(), body_buf.size()
+        };
+        IovecSink sink(&iov, 1);
+        ssize_t dr = api_->download(item, 0, item.size, &sink);
+        if (dr > 0) {
+          body_buf.resize(static_cast<size_t>(dr));
+          cand = std::move(body_buf);
+        }
+      }
+      if (cand.empty()) return -EINVAL;
+      if (fence.read_validate(norm, ep) || attempt == 2) {
+        target = std::move(cand);
+        return 0;
+      }
+      continue;
+    }
+    if (item.shortcut_target_id.empty()) return -EINVAL;
 
-  std::string resolved_path;
-  if (shared_->id_cache->find_path_by_id(item.shortcut_target_id,
-                                         &resolved_path)) {
-    std::string_view parent_sv, name_sv;
-    split_path(norm, &parent_sv, &name_sv);
-    target = compute_relative_posix_path(std::string(parent_sv), resolved_path);
-    return 0;
+    std::string resolved_path;
+    std::string cand;
+    if (shared_->id_cache->find_path_by_id(item.shortcut_target_id,
+                                           &resolved_path)) {
+      std::string_view parent_sv, name_sv;
+      split_path(norm, &parent_sv, &name_sv);
+      cand = compute_relative_posix_path(std::string(parent_sv), resolved_path);
+    } else {
+      cand = "gdrive-id://" + item.shortcut_target_id;
+    }
+    if (fence.read_validate(norm, ep) || attempt == 2) {
+      target = std::move(cand);
+      return 0;
+    }
   }
-  target = "gdrive-id://" + item.shortcut_target_id;
-  return 0;
+  return -EAGAIN;
 }
 
 ssize_t CloudDriveStore::put_symlink(std::string_view path,
@@ -3957,10 +4199,29 @@ ssize_t CloudDriveStore::put_symlink(std::string_view path,
   if (shared_->is_ignored_path(norm)) return -EACCES;
   if (target.empty()) return -EINVAL;
 
+  auto &fence = shared_->hardlinks.symlink_split_epochs();
+  (void)fence.begin_write(norm);
+  DEFER({ fence.end_write(norm); });
+
   std::string_view parent_sv, name;
   split_path(norm, &parent_sv, &name);
   if (!is_valid_posix_name(name)) return -EINVAL;
   std::string parent_path(parent_sv);
+
+  DriveItem parent;
+  int pr = resolve_path(parent_path, &parent);
+  if (pr < 0) return pr;
+  if (!parent.is_dir) return -ENOTDIR;
+
+  if (api_->provider() == Provider::kS3) {
+    DriveItem created;
+    int cr = api_->create_symlink(parent.effective_id(), name, target, &created);
+    if (cr < 0) return cr;
+    shared_->create_baseline.invalidate(norm);
+    shared_->id_cache->put(norm, created);
+    (void)shared_->parent_dir_coalescer.should_flush_now(parent_path);
+    return static_cast<ssize_t>(target.size());
+  }
 
   std::string target_id;
   DriveItem resolved_target;
@@ -3977,11 +4238,6 @@ ssize_t CloudDriveStore::put_symlink(std::string_view path,
     have_resolved_target = true;
   }
   if (target_id.empty()) return -EINVAL;
-
-  DriveItem parent;
-  int pr = resolve_path(parent_path, &parent);
-  if (pr < 0) return pr;
-  if (!parent.is_dir) return -ENOTDIR;
 
   DriveItem created;
   int cr =
@@ -4001,6 +4257,34 @@ ssize_t CloudDriveStore::put_symlink(std::string_view path,
   shared_->create_baseline.invalidate(norm);
   shared_->id_cache->put(norm, created);
   return static_cast<ssize_t>(target.size());
+}
+
+int CloudDriveStore::mknod_object(std::string_view path, mode_t mode,
+                                  dev_t rdev, uid_t uid, gid_t gid) {
+  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (api_->provider() != Provider::kS3) return -ENOSYS;
+  std::string norm = canonicalize_path(path);
+  if (norm == "/") return -EISDIR;
+  if (shared_->is_ignored_path(norm)) return -EACCES;
+
+  std::string_view parent_sv, name;
+  split_path(norm, &parent_sv, &name);
+  if (!is_valid_posix_name(name)) return -EINVAL;
+  std::string parent_path(parent_sv);
+
+  DriveItem parent;
+  int pr = resolve_path(parent_path, &parent);
+  if (pr < 0) return pr;
+  if (!parent.is_dir) return -ENOTDIR;
+
+  DriveItem created;
+  int cr = api_->create_special_file(parent.effective_id(), name, mode, rdev,
+                                     uid, gid, &created);
+  if (cr < 0) return cr;
+  shared_->create_baseline.invalidate(norm);
+  shared_->id_cache->put(norm, created);
+  (void)shared_->parent_dir_coalescer.should_flush_now(parent_path);
+  return 0;
 }
 
 }  // namespace clouddrive

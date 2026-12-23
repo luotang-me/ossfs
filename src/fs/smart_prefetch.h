@@ -339,20 +339,22 @@ class SharedPrefetchPool {
             .count());
   }
 
-  void remove_locked(const Loc &loc) {
-    auto &ent = *(loc.it);
+  void remove_locked(Loc loc) {
+    const auto tier = loc.tier;
+    const auto list_it = loc.it;
+    auto &ent = *list_it;
     if (ent.spilled) {
       if (spilled_blocks_ > 0) spilled_blocks_--;
-    } else if (loc.tier == PrefetchRetentionTier::kActiveWindow) {
+    } else if (tier == PrefetchRetentionTier::kActiveWindow) {
       active_ram_bytes_ -= ent.size;
     } else {
       revisit_ram_bytes_ -= ent.size;
     }
     index_.erase(ent.key);
-    if (loc.tier == PrefetchRetentionTier::kActiveWindow) {
-      active_lru_.erase(loc.it);
+    if (tier == PrefetchRetentionTier::kActiveWindow) {
+      active_lru_.erase(list_it);
     } else {
-      revisit_lru_.erase(loc.it);
+      revisit_lru_.erase(list_it);
     }
   }
 

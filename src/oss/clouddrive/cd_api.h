@@ -34,6 +34,7 @@
 #include "cd_oauth.h"
 #include "cd_rename_cap.h"
 #include "common/hazard_cred.h"
+#include "common/remote_fast_fail.h"
 #include "cd_util.h"
 
 namespace OssFileSystem {
@@ -570,6 +571,23 @@ struct DriveMetadataPatch {
   // P16-D: Arbitrary writable `user.*` xattrs (S3/RustFS).
   std::map<std::string, std::string> set_user_xattrs;
   std::vector<std::string> remove_user_xattrs;
+  // P17: Optional full-fidelity POSIX metadata writeback fields (S3/RustFS).
+  bool has_posix_mode = false;
+  uint32_t posix_mode = 0;
+  bool has_posix_owner = false;
+  uint32_t posix_uid = 0;
+  uint32_t posix_gid = 0;
+  bool has_mtime = false;
+  struct timespec mtime = {};
+  // P18 (P1-1): Optional atime, special-file rdev, and POSIX.1e ACLs (S3/RustFS).
+  bool has_atime = false;
+  struct timespec atime = {};
+  bool has_posix_rdev = false;
+  uint64_t posix_rdev = 0;
+  bool has_posix_acl_access = false;
+  std::string posix_acl_access;  // raw binary ACL v2; empty => remove
+  bool has_posix_acl_default = false;
+  std::string posix_acl_default;  // raw binary ACL v2; empty => remove
 };
 
 // A single remote change event returned by provider delta / changes APIs
@@ -799,6 +817,41 @@ class ICloudDriveApi {
     (void)name;
     (void)target_id;
     (void)out;
+    return -EOPNOTSUPP;
+  }
+
+  // P18 (P1-1): Creates a POSIX symlink object (S3 compat/native mode) and
+  // special files (FIFO/socket/char/block with st_rdev), plus directory marker
+  // metadata fetch and bucket versioning guard (P1-9).
+  virtual int create_symlink(const std::string &parent_id,
+                             std::string_view name, std::string_view target,
+                             DriveItem *out) {
+    (void)parent_id;
+    (void)name;
+    (void)target;
+    (void)out;
+    return -EOPNOTSUPP;
+  }
+  virtual int create_special_file(const std::string &parent_id,
+                                  std::string_view name, mode_t mode,
+                                  dev_t rdev, uid_t uid, gid_t gid,
+                                  DriveItem *out) {
+    (void)parent_id;
+    (void)name;
+    (void)mode;
+    (void)rdev;
+    (void)uid;
+    (void)gid;
+    (void)out;
+    return -EOPNOTSUPP;
+  }
+  virtual int get_dir_metadata(const std::string &dir_id, DriveItem *out) {
+    (void)dir_id;
+    (void)out;
+    return -EOPNOTSUPP;
+  }
+  virtual int check_bucket_versioning(std::string *status_out) {
+    (void)status_out;
     return -EOPNOTSUPP;
   }
 
@@ -1375,6 +1428,8 @@ struct CloudProviderShared {
   // P4-3: Shared lock-free 128-slot Hazard-Pointer S3/STS credential store.
   std::mutex s3_creds_init_mu;
   std::shared_ptr<HazardCredentialStore> s3_creds;
+  // P18 (P1-10): Shared 60s RemoteFastFail circuit breaker + request-id tracker.
+  RemoteFastFail s3_fast_fail;
 };
 
 std::unique_ptr<ICloudDriveApi> new_google_drive_api(

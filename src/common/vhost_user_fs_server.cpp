@@ -101,6 +101,9 @@ int VhostUserFsServer::start(const std::string &socket_path,
   if (iov_handler) {
     transport_->dispatcher().set_iov_handler(std::move(iov_handler));
   }
+  if (save_state_cb_ || load_state_cb_) {
+    transport_->set_device_state_callbacks(save_state_cb_, load_state_cb_);
+  }
 
   workers_.clear();
   workers_.reserve(vq_num_);
@@ -358,6 +361,28 @@ bool VhostUserFsServer::notification_queue_enabled() const {
   return transport_ ? transport_->notification_queue_enabled() : false;
 }
 
+void VhostUserFsServer::set_device_state_callbacks(
+    VhostUserFsTransport::DeviceStateSaveFn save_cb,
+    VhostUserFsTransport::DeviceStateLoadFn load_cb) {
+  save_state_cb_ = std::move(save_cb);
+  load_state_cb_ = std::move(load_cb);
+  if (transport_) {
+    transport_->set_device_state_callbacks(save_state_cb_, load_state_cb_);
+  }
+}
+
+bool VhostUserFsServer::consume_resend_notify_pending() {
+  return transport_ ? transport_->consume_resend_notify_pending() : false;
+}
+
+void VhostUserFsServer::set_mount_inflight_limit(uint64_t lim) {
+  if (transport_) transport_->qos().set_mount_limit(lim);
+}
+
+void VhostUserFsServer::begin_unmount_drain() {
+  if (transport_) transport_->begin_unmount_drain();
+}
+
 VhostUserFsServer::Stats VhostUserFsServer::stats() const {
   Stats s;
   if (transport_) {
@@ -372,6 +397,9 @@ VhostUserFsServer::Stats VhostUserFsServer::stats() const {
     s.call_suppressed = transport_->call_suppressed();
     s.indirect_descs = transport_->indirect_descs();
     s.notifications_sent = transport_->notifications_sent();
+    auto qst = transport_->qos().stats();
+    s.qos_backpressure_events = qst.backpressure_events;
+    s.qos_unmount_rejects = qst.unmount_rejects;
     s.active_queues = transport_->active_vring_count();
   }
   s.client_sessions = client_sessions_.load(std::memory_order_relaxed);

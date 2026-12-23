@@ -37,6 +37,7 @@
 #include <string>
 #include <string_view>
 
+#include "common/async_path_lock.h"
 #include "common/fuse.h"
 #include "common/logger.h"
 #include "common/posix_lock_manager.h"
@@ -132,6 +133,8 @@ constexpr uint32_t kStatxDontSync = 0x4000u;
 constexpr uint32_t kStatxBasicStats = 0x000007ffu;
 constexpr uint32_t kStatxBtime = 0x00000800u;
 constexpr uint32_t kFuseWriteKillPriv = (1u << 2);
+constexpr uint32_t kFattrCtime = (1u << 10);
+constexpr uint32_t kFattrKillSuidgid = (1u << 11);
 
 void maybe_kill_priv_on_write(IFileSystemFuseLL *fs,
                               const virtiofs::FuseInHeader &in_hdr,
@@ -146,9 +149,12 @@ void maybe_kill_priv_on_write(IFileSystemFuseLL *fs,
   }
   if ((st.st_mode & kill_bits) != 0) {
     st.st_mode &= ~kill_bits;
-    (void)fs->setattr(in_hdr.nodeid, &st, FUSE_SET_ATTR_MODE, nullptr,
+    (void)fs->setattr(in_hdr.nodeid, &st,
+                      FUSE_SET_ATTR_MODE | FUSE_SET_ATTR_KILL_SUIDGID, nullptr,
                       in_hdr.uid, in_hdr.gid);
   }
+  // P17 (P0-4): Also clear `security.capability` best-effort under KILLPRIV_V2.
+  (void)fs->removexattr(in_hdr.nodeid, "security.capability");
 }
 
 void fuse_lock_to_flock(const struct fuse_file_lock &flk, struct flock *out) {
@@ -272,6 +278,43 @@ size_t write_bytes_to_iovs(const struct iovec *iov, int iovcnt, const void *src,
   return pos;
 }
 
+std::string hex_encode_str(std::string_view s) {
+  if (s.empty()) return "-";
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(s.size() * 2);
+  for (unsigned char c : s) {
+    out.push_back(kHex[(c >> 4) & 0x0F]);
+    out.push_back(kHex[c & 0x0F]);
+  }
+  return out;
+}
+
+bool hex_decode_str(std::string_view hex, std::string *out) {
+  if (!out) return false;
+  if (hex == "-") {
+    out->clear();
+    return true;
+  }
+  if ((hex.size() & 1u) != 0) return false;
+  auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  std::string decoded;
+  decoded.reserve(hex.size() / 2);
+  for (size_t i = 0; i < hex.size(); i += 2) {
+    int hi = nib(hex[i]);
+    int lo = nib(hex[i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    decoded.push_back(static_cast<char>((hi << 4) | lo));
+  }
+  *out = std::move(decoded);
+  return true;
+}
+
 }  // namespace
 
 OssFsVirtioBridge::OssFsVirtioBridge(IFileSystemFuseLL *fs) : fs_(fs) {}
@@ -373,6 +416,20 @@ bool OssFsVirtioBridge::resolve_dir_fh(uint64_t ext_fh, void **out_ptr,
   *out_ptr = it->second.live_ptr;
   *is_dead = false;
   return true;
+}
+
+void OssFsVirtioBridge::update_dir_cursor(uint64_t ext_fh, off_t cursor_off) {
+  std::unique_lock<std::shared_mutex> lk(handles_mu_);
+  auto it = live_dirs_.find(ext_fh);
+  if (it != live_dirs_.end() && !it->second.dead) {
+    it->second.last_readdir_offset = cursor_off;
+  }
+}
+
+off_t OssFsVirtioBridge::get_dir_cursor(uint64_t ext_fh) const {
+  std::shared_lock<std::shared_mutex> lk(handles_mu_);
+  auto it = live_dirs_.find(ext_fh);
+  return (it != live_dirs_.end()) ? it->second.last_readdir_offset : 0;
 }
 
 bool OssFsVirtioBridge::take_dir_release(uint64_t ext_fh, void **out_ptr,
@@ -592,6 +649,253 @@ size_t OssFsVirtioBridge::restore_handles_state(const std::string &path,
   }
   if (tombstoned_out) *tombstoned_out = tombstoned;
   return reopened;
+}
+
+std::string OssFsVirtioBridge::serialize_full_state_archive() const {
+  std::ostringstream oss;
+  oss << "OFDS_BRIDGE_V1\n";
+
+  if (auto *oss_fs = dynamic_cast<OssFs *>(fs_)) {
+    std::vector<OssFs::UpgradeInodeSnapshot> snaps;
+    uint64_t next_nodeid = 2;
+    oss_fs->export_upgrade_inodes(&snaps, &next_nodeid);
+    oss << "NEXT_NODEID " << next_nodeid << '\n';
+    for (const auto &s : snaps) {
+      oss << "I " << s.nodeid << ' ' << s.parent_nodeid << ' '
+          << static_cast<unsigned>(s.type) << ' ' << s.size << ' '
+          << s.mtime_sec << ' ' << s.mtime_nsec << ' ' << s.mode << ' '
+          << s.uid << ' ' << s.gid << ' ' << s.lookup_cnt << ' '
+          << hex_encode_str(s.name) << ' ' << hex_encode_str(s.etag) << '\n';
+    }
+    if (oss_fs->unlink_intent_journal().is_open()) {
+      auto pending = oss_fs->unlink_intent_journal().recover_uncommitted();
+      for (const auto &k : pending) {
+        oss << "U " << hex_encode_str(k) << '\n';
+      }
+    }
+  }
+
+  {
+    std::shared_lock<std::shared_mutex> lk(handles_mu_);
+    for (const auto &kv : live_files_) {
+      oss << "F " << kv.first << ' ' << kv.second.nodeid << ' '
+          << kv.second.flags << ' ' << (kv.second.dead ? 1 : 0) << '\n';
+    }
+    for (const auto &kv : live_dirs_) {
+      oss << "D " << kv.first << ' ' << kv.second.nodeid << ' '
+          << (kv.second.dead ? 1 : 0) << ' ' << kv.second.last_readdir_offset
+          << '\n';
+    }
+  }
+  // P18 (P1-7): Persist active POSIX fcntl + BSD flock advisory locks across
+  // daemon upgrade / vhost-user OFDS v2 migration.
+  for (const auto &lk : PosixLockManager::global().export_all_locks()) {
+    oss << "L " << lk.ino << ' ' << (lk.is_flock ? 1 : 0) << ' '
+        << lk.owner << ' ' << lk.pid << ' ' << lk.type << ' ' << lk.start
+        << ' ' << lk.end << '\n';
+  }
+  return oss.str();
+}
+
+bool OssFsVirtioBridge::restore_full_state_archive(
+    std::string_view archive, size_t *restored_handles_out,
+    size_t *tombstoned_out, size_t *restored_inodes_out) {
+  if (restored_handles_out) *restored_handles_out = 0;
+  if (tombstoned_out) *tombstoned_out = 0;
+  if (restored_inodes_out) *restored_inodes_out = 0;
+  if (archive.empty()) return false;
+
+  std::istringstream iss{std::string(archive)};
+  std::string hdr;
+  if (!std::getline(iss, hdr) || hdr != "OFDS_BRIDGE_V1") {
+    return false;
+  }
+
+  struct RawFileRec {
+    uint64_t ext_fh = 0;
+    uint64_t nodeid = 0;
+    int flags = 0;
+    bool dead = false;
+  };
+  struct RawDirRec {
+    uint64_t ext_fh = 0;
+    uint64_t nodeid = 0;
+    bool dead = false;
+    off_t last_readdir_offset = 0;
+  };
+
+  uint64_t next_nodeid = 2;
+  std::vector<OssFs::UpgradeInodeSnapshot> inodes;
+  std::vector<RawFileRec> file_recs;
+  std::vector<RawDirRec> dir_recs;
+  std::vector<std::string> unlink_keys;
+  std::vector<PosixLockManager::PersistedLockRecord> lock_recs;
+
+  std::string line;
+  while (std::getline(iss, line)) {
+    if (line.empty()) continue;
+    std::istringstream lss(line);
+    std::string tag;
+    if (!(lss >> tag)) continue;
+    if (tag == "NEXT_NODEID") {
+      if (!(lss >> next_nodeid)) return false;
+    } else if (tag == "I") {
+      OssFs::UpgradeInodeSnapshot s;
+      unsigned type_u = 0;
+      std::string hex_name, hex_etag;
+      if (!(lss >> s.nodeid >> s.parent_nodeid >> type_u >> s.size >>
+            s.mtime_sec >> s.mtime_nsec >> s.mode >> s.uid >> s.gid >>
+            s.lookup_cnt >> hex_name >> hex_etag)) {
+        return false;
+      }
+      s.type = static_cast<uint8_t>(type_u);
+      if (!hex_decode_str(hex_name, &s.name) ||
+          !hex_decode_str(hex_etag, &s.etag)) {
+        return false;
+      }
+      inodes.push_back(std::move(s));
+    } else if (tag == "F") {
+      RawFileRec r;
+      int dead_i = 0;
+      if (!(lss >> r.ext_fh >> r.nodeid >> r.flags >> dead_i)) return false;
+      r.dead = (dead_i != 0);
+      file_recs.push_back(r);
+    } else if (tag == "D") {
+      RawDirRec r;
+      int dead_i = 0;
+      if (!(lss >> r.ext_fh >> r.nodeid >> dead_i)) return false;
+      r.dead = (dead_i != 0);
+      off_t cursor_off = 0;
+      if (lss >> cursor_off) r.last_readdir_offset = cursor_off;
+      dir_recs.push_back(r);
+    } else if (tag == "L") {
+      PosixLockManager::PersistedLockRecord lr;
+      int flock_i = 0;
+      if (!(lss >> lr.ino >> flock_i >> lr.owner >> lr.pid >> lr.type >>
+            lr.start >> lr.end)) {
+        return false;
+      }
+      lr.is_flock = (flock_i != 0);
+      lock_recs.push_back(lr);
+    } else if (tag == "U") {
+      std::string hex_key, key;
+      if (!(lss >> hex_key) || !hex_decode_str(hex_key, &key)) return false;
+      if (!key.empty()) unlink_keys.push_back(std::move(key));
+    } else {
+      return false;
+    }
+  }
+
+  size_t restored_inodes = 0;
+  if (auto *oss_fs = dynamic_cast<OssFs *>(fs_)) {
+    if (!inodes.empty()) {
+      restored_inodes = oss_fs->import_upgrade_inodes(inodes, next_nodeid);
+    }
+    for (const auto &k : unlink_keys) {
+      if (oss_fs->unlink_intent_journal().is_open()) {
+        (void)oss_fs->unlink_intent_journal().record_prepare(k);
+      }
+      oss_fs->hidden_delete_queue().enqueue(k);
+    }
+  }
+  if (restored_inodes_out) *restored_inodes_out = restored_inodes;
+  if (!lock_recs.empty()) {
+    PosixLockManager::global().import_all_locks(lock_recs);
+  }
+
+  remapping_active_.store(true, std::memory_order_release);
+  if (!fs_ || (file_recs.empty() && dir_recs.empty())) {
+    return true;
+  }
+
+  std::unordered_map<uint64_t, TrackedFileHandle> restored_files;
+  std::unordered_map<uint64_t, TrackedDirHandle> restored_dirs;
+  size_t reopened = 0;
+  size_t tombstoned = 0;
+
+  auto do_reopen = [&]() {
+    for (const auto &rec : file_recs) {
+      int clean_flags = rec.flags & ~(O_CREAT | O_EXCL | O_TRUNC);
+      if (rec.dead) {
+        restored_files[rec.ext_fh] =
+            TrackedFileHandle{rec.nodeid, clean_flags, nullptr, true};
+        ++tombstoned;
+        continue;
+      }
+      void *new_fh = nullptr;
+      bool keep_cache = false;
+      int orr = fs_->open(rec.nodeid, clean_flags, &new_fh, &keep_cache);
+      if (orr == 0 && new_fh != nullptr) {
+        restored_files[rec.ext_fh] =
+            TrackedFileHandle{rec.nodeid, clean_flags, new_fh, false};
+        ++reopened;
+      } else {
+        restored_files[rec.ext_fh] =
+            TrackedFileHandle{rec.nodeid, clean_flags, nullptr, true};
+        ++tombstoned;
+      }
+    }
+    for (const auto &rec : dir_recs) {
+      if (rec.dead) {
+        restored_dirs[rec.ext_fh] =
+            TrackedDirHandle{rec.nodeid, nullptr, true, rec.last_readdir_offset};
+        ++tombstoned;
+        continue;
+      }
+      struct fuse_file_info dfi {};
+      int drr = fs_->opendir(rec.nodeid, &dfi);
+      if (drr == 0 && dfi.fh != 0) {
+        restored_dirs[rec.ext_fh] = TrackedDirHandle{
+            rec.nodeid, reinterpret_cast<void *>(dfi.fh), false,
+            rec.last_readdir_offset};
+        ++reopened;
+      } else {
+        restored_dirs[rec.ext_fh] =
+            TrackedDirHandle{rec.nodeid, nullptr, true, rec.last_readdir_offset};
+        ++tombstoned;
+      }
+    }
+  };
+
+  if (photon::CURRENT != nullptr) {
+    do_reopen();
+  } else if (running_.load(std::memory_order_acquire) && !workers_.empty()) {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    submit_async([&]() {
+      do_reopen();
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        done = true;
+      }
+      cv.notify_one();
+    });
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&]() { return done; });
+  } else {
+    std::thread reopen_th([&]() {
+      photon::block_all_signal();
+      photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE);
+      DEFER(photon::fini());
+      do_reopen();
+    });
+    reopen_th.join();
+  }
+
+  {
+    std::unique_lock<std::shared_mutex> lk(handles_mu_);
+    for (auto &kv : restored_files) {
+      live_files_[kv.first] = kv.second;
+    }
+    for (auto &kv : restored_dirs) {
+      live_dirs_[kv.first] = kv.second;
+    }
+    remapping_active_.store(true, std::memory_order_release);
+  }
+  if (restored_handles_out) *restored_handles_out = reopened;
+  if (tombstoned_out) *tombstoned_out = tombstoned;
+  return true;
 }
 
 void OssFsVirtioBridge::start(uint32_t num_workers) {
@@ -941,6 +1245,14 @@ int OssFsVirtioBridge::execute_on_photon(
       }
       if (si.valid & FATTR_ATIME_NOW) to_set |= FUSE_SET_ATTR_ATIME_NOW;
       if (si.valid & FATTR_MTIME_NOW) to_set |= FUSE_SET_ATTR_MTIME_NOW;
+      if (si.valid & kFattrCtime) {
+        st.st_ctim.tv_sec = static_cast<time_t>(si.ctime);
+        st.st_ctim.tv_nsec = static_cast<long>(si.ctimensec);
+        to_set |= FUSE_SET_ATTR_CTIME;
+      }
+      if (si.valid & kFattrKillSuidgid) {
+        to_set |= FUSE_SET_ATTR_KILL_SUIDGID;
+      }
       struct fuse_file_info ffi {};
       struct fuse_file_info *fip = nullptr;
       if (si.valid & FATTR_FH) {
@@ -1139,6 +1451,11 @@ int OssFsVirtioBridge::execute_on_photon(
       if (out_cap < sizeof(struct fuse_lk_out)) return -ERANGE;
       struct fuse_lk_in li {};
       std::memcpy(&li, in_payload, sizeof(li));
+#ifdef FUSE_LK_FLOCK
+      if ((li.lk_flags & FUSE_LK_FLOCK) != 0) {
+        return -EINVAL;
+      }
+#endif
       struct flock fl {};
       fuse_lock_to_flock(li.lk, &fl);
       int r = PosixLockManager::global().getlk(in_hdr.nodeid, li.owner, &fl);
@@ -1154,9 +1471,25 @@ int OssFsVirtioBridge::execute_on_photon(
       if (in_len < sizeof(struct fuse_lk_in)) return -EINVAL;
       struct fuse_lk_in li {};
       std::memcpy(&li, in_payload, sizeof(li));
+      const bool sleep = (in_hdr.opcode == FUSE_SETLKW);
+#ifdef FUSE_LK_FLOCK
+      if ((li.lk_flags & FUSE_LK_FLOCK) != 0) {
+        int op = 0;
+        if (li.lk.type == F_RDLCK) {
+          op = LOCK_SH;
+        } else if (li.lk.type == F_WRLCK) {
+          op = LOCK_EX;
+        } else if (li.lk.type == F_UNLCK) {
+          op = LOCK_UN;
+        } else {
+          return -EINVAL;
+        }
+        if (!sleep && op != LOCK_UN) op |= LOCK_NB;
+        return PosixLockManager::global().flock_op(in_hdr.nodeid, li.owner, op);
+      }
+#endif
       struct flock fl {};
       fuse_lock_to_flock(li.lk, &fl);
-      const bool sleep = (in_hdr.opcode == FUSE_SETLKW);
       return PosixLockManager::global().setlk(in_hdr.nodeid, li.owner, fl,
                                               sleep, sleep ? 30000ULL : 0ULL);
     }
@@ -1175,6 +1508,13 @@ int OssFsVirtioBridge::execute_on_photon(
       if (in_len < sizeof(struct fuse_release_in)) return -EINVAL;
       struct fuse_release_in ri {};
       std::memcpy(&ri, in_payload, sizeof(ri));
+#ifdef FUSE_RELEASE_FLOCK_UNLOCK
+      if ((ri.release_flags & FUSE_RELEASE_FLOCK_UNLOCK) != 0 &&
+          ri.lock_owner != 0) {
+        PosixLockManager::global().release_flock_owner(in_hdr.nodeid,
+                                                       ri.lock_owner);
+      }
+#endif
       void *live_fh = nullptr;
       bool is_dead = false;
       if (!take_file_release(ri.fh, &live_fh, &is_dead) || is_dead) {
@@ -1211,6 +1551,7 @@ int OssFsVirtioBridge::execute_on_photon(
                            live_dh, &virtio_readdir_filler, &pctx,
                            &never_interrupted, pctx.plus, nullptr);
       if (r < 0) return r;
+      update_dir_cursor(ri.fh, static_cast<off_t>(ri.offset));
       *out_len = pctx.pos;
       return 0;
     }
@@ -1288,21 +1629,53 @@ int OssFsVirtioBridge::execute_on_photon(
       return 0;
     }
     case FUSE_SETXATTR: {
-      if (in_len <= sizeof(struct fuse_setxattr_in)) return -EINVAL;
-      struct fuse_setxattr_in si {};
-      std::memcpy(&si, in_payload, sizeof(si));
-      const uint8_t *p =
-          static_cast<const uint8_t *>(in_payload) + sizeof(si);
-      size_t rem = in_len - sizeof(si);
-      std::string_view name = extract_cstr(p, rem);
-      if (name.empty() || name.size() + 1 > rem) return -EINVAL;
-      const char *val =
-          reinterpret_cast<const char *>(p + name.size() + 1);
-      size_t val_avail = rem - (name.size() + 1);
-      if (si.size > val_avail) return -EINVAL;
+      // Linux FUSE ABI: without FUSE_SETXATTR_EXT negotiated in FUSE_INIT, the
+      // kernel sends the 8-byte compat fuse_setxattr_in (size + flags), whereas
+      // Linux 5.13+ headers define sizeof(struct fuse_setxattr_in) == 16.
+      constexpr size_t kCompatSetxattrInSize = 8;
+      if (in_len <= kCompatSetxattrInSize) return -EINVAL;
+      uint32_t x_size = 0;
+      uint32_t x_flags = 0;
+      std::memcpy(&x_size, in_payload, sizeof(uint32_t));
+      std::memcpy(&x_flags,
+                  static_cast<const uint8_t *>(in_payload) + sizeof(uint32_t),
+                  sizeof(uint32_t));
+      size_t hdr_sz = kCompatSetxattrInSize;
+      auto matches_layout = [&](size_t off, std::string_view *name_out,
+                                const char **val_out) -> bool {
+        if (in_len <= off) return false;
+        const uint8_t *p = static_cast<const uint8_t *>(in_payload) + off;
+        size_t rem = in_len - off;
+        std::string_view n = extract_cstr(p, rem);
+        if (n.empty() || n.size() + 1 > rem) return false;
+        size_t val_avail = rem - (n.size() + 1);
+        if (x_size > val_avail) return false;
+        if (val_avail != x_size) return false;
+        *name_out = n;
+        *val_out = reinterpret_cast<const char *>(p + n.size() + 1);
+        return true;
+      };
+      std::string_view name;
+      const char *val = nullptr;
+      if (!matches_layout(kCompatSetxattrInSize, &name, &val)) {
+        if (sizeof(struct fuse_setxattr_in) > kCompatSetxattrInSize &&
+            matches_layout(sizeof(struct fuse_setxattr_in), &name, &val)) {
+          hdr_sz = sizeof(struct fuse_setxattr_in);
+        } else {
+          // Fallback for padded inputs where val_avail >= x_size.
+          const uint8_t *p =
+              static_cast<const uint8_t *>(in_payload) + hdr_sz;
+          size_t rem = in_len - hdr_sz;
+          name = extract_cstr(p, rem);
+          if (name.empty() || name.size() + 1 > rem) return -EINVAL;
+          val = reinterpret_cast<const char *>(p + name.size() + 1);
+          if (x_size > rem - (name.size() + 1)) return -EINVAL;
+        }
+      }
+      (void)hdr_sz;
       std::string name_s(name);
-      return fs_->setxattr(in_hdr.nodeid, name_s.c_str(), val, si.size,
-                           static_cast<int>(si.flags));
+      return fs_->setxattr(in_hdr.nodeid, name_s.c_str(), val, x_size,
+                           static_cast<int>(x_flags));
     }
     case FUSE_REMOVEXATTR: {
       std::string name(extract_cstr(in_payload, in_len));
@@ -1347,7 +1720,7 @@ int OssFsVirtioBridge::execute_on_photon(
       uint64_t nodeid = 0;
       struct stat st {};
       int r = fs_->mknod(in_hdr.nodeid, name, mi.mode, in_hdr.uid, in_hdr.gid,
-                         &nodeid, &st);
+                         &nodeid, &st, static_cast<dev_t>(mi.rdev));
       if (r < 0) return r;
       if (out_cap < sizeof(struct fuse_entry_out)) return -ERANGE;
       struct fuse_entry_out eo {};
@@ -1418,7 +1791,15 @@ int OssFsVirtioBridge::execute_on_photon(
 #endif
     case FUSE_ACCESS:
       return 0;
-    case FUSE_INTERRUPT:
+    case FUSE_INTERRUPT: {
+      if (in_len >= sizeof(struct fuse_interrupt_in)) {
+        struct fuse_interrupt_in ii {};
+        std::memcpy(&ii, in_payload, sizeof(ii));
+        (void)AsyncPathLockTable::global_interrupt_registry().interrupt(
+            ii.unique);
+      }
+      return 0;
+    }
     case kFuseOpSyncfs:
       return 0;
     case kFuseOpTmpfile: {

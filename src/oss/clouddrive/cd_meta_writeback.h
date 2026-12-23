@@ -88,6 +88,37 @@ class DirectoryNlinkTracker {
     return 2 + remote_subdirs;
   }
 
+  // Migrates tracked nlink counters across directory renames (including nested
+  // subdirectories under old_prefix).
+  void rename_prefix(const std::string &old_prefix,
+                     const std::string &new_prefix) {
+    if (old_prefix.empty() || new_prefix.empty() || old_prefix == new_prefix) {
+      return;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::pair<std::string, Entry>> moved;
+    const std::string old_slash =
+        (old_prefix.back() == '/') ? old_prefix : (old_prefix + "/");
+    for (auto it = entries_.begin(); it != entries_.end();) {
+      if (it->first == old_prefix) {
+        moved.emplace_back(new_prefix, it->second);
+        it = entries_.erase(it);
+      } else if (it->first.size() > old_slash.size() &&
+                 it->first.compare(0, old_slash.size(), old_slash) == 0) {
+        std::string suffix = it->first.substr(old_slash.size());
+        std::string dst = (new_prefix.back() == '/') ? (new_prefix + suffix)
+                                                     : (new_prefix + "/" + suffix);
+        moved.emplace_back(std::move(dst), it->second);
+        it = entries_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto &kv : moved) {
+      entries_[std::move(kv.first)] = kv.second;
+    }
+  }
+
   // Returns effective POSIX st_nlink (2 + max(0, remote_subdirs + delta)).
   uint64_t effective_nlink(const std::string &dir_path) const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -135,12 +166,17 @@ class DirectoryRenameScheduler {
   using MarkerFn = std::function<int(const std::string &marker_key)>;
   using MoveChildFn =
       std::function<int(const std::string &src_key, const std::string &dst_key)>;
+  // Optional worker runner (e.g. Photon coroutines when invoked from a Photon
+  // vCPU); defaults to std::thread pool when unset.
+  using ParallelRunFn =
+      std::function<void(size_t worker_count, const std::function<void()> &fn)>;
 
   static Result execute(
       const std::string &src_marker, const std::string &dst_marker,
       const std::vector<std::pair<std::string, std::string>> &child_moves,
       size_t total_workers, const MarkerFn &create_dst_marker,
-      const MoveChildFn &move_child, const MarkerFn &delete_src_marker);
+      const MoveChildFn &move_child, const MarkerFn &delete_src_marker,
+      const ParallelRunFn &parallel_run = nullptr);
 };
 
 // Coalescing async full-fidelity metadata writeback cache (inspired by

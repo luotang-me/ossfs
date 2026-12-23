@@ -285,10 +285,43 @@ set(static_deps
   ${AIO_LIBRARIES}
   ${CITYHASH_LIBRARIES})
 
+option(OSSFS_REQUIRE_CURL_CARES
+  "Fail CMake configure if libcurl lacks AsynchDNS (c-ares/threaded async DNS, anti-curl#4852)" OFF)
+set(OSSFS_CURL_HAS_ASYNCH_DNS 0)
+if (CURL_FOUND)
+  set(_CURL_CONFIG_BIN "")
+  if (OSSFS_CURL_PREFIX AND EXISTS "${OSSFS_CURL_PREFIX}/bin/curl-config")
+    set(_CURL_CONFIG_BIN "${OSSFS_CURL_PREFIX}/bin/curl-config")
+  else()
+    find_program(_CURL_CONFIG_BIN NAMES curl-config)
+  endif()
+  if (_CURL_CONFIG_BIN)
+    execute_process(
+      COMMAND "${_CURL_CONFIG_BIN}" --features
+      OUTPUT_VARIABLE _CURL_FEATURES
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+    if (_CURL_FEATURES MATCHES "AsynchDNS")
+      set(OSSFS_CURL_HAS_ASYNCH_DNS 1)
+      message(STATUS "libcurl async DNS verified (AsynchDNS enabled via ${_CURL_CONFIG_BIN})")
+    else()
+      if (OSSFS_REQUIRE_CURL_CARES)
+        message(FATAL_ERROR
+          "libcurl lacks AsynchDNS/c-ares (features='${_CURL_FEATURES}'); required by OSSFS_REQUIRE_CURL_CARES=ON")
+      else()
+        message(WARNING
+          "libcurl lacks AsynchDNS/c-ares (features='${_CURL_FEATURES}'); synchronous DNS may stall on curl#4852")
+      endif()
+    endif()
+  endif()
+endif()
+
 add_library(ossfs2_common STATIC ${ossfs2_common_srcs})
 if (CURL_FOUND)
   target_include_directories(ossfs2_common PRIVATE ${CURL_INCLUDE_DIRS})
-  target_compile_definitions(ossfs2_common PUBLIC OSSFS_HAVE_LIBCURL=1)
+  target_compile_definitions(ossfs2_common PUBLIC
+    OSSFS_HAVE_LIBCURL=1
+    OSSFS_CURL_HAS_ASYNCH_DNS=${OSSFS_CURL_HAS_ASYNCH_DNS})
 endif()
 
 target_sources(ossfs2_common PRIVATE

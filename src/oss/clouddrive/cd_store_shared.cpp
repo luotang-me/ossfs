@@ -18,6 +18,7 @@
 #include "cd_zerocopy_net.h"
 #include "common/io_priority.h"
 #include "common/numa_affinity.h"
+#include "fs/smart_prefetch.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -500,6 +501,15 @@ void CloudDriveShared::ensure_meta_writeback_started() {
         DEFER({ raw->meta_wb_worker_store = nullptr; });
         loop_body();
       });
+  // P17 (P0-3): Wire full-fidelity metadata flush (times, mode, owner, xattrs,
+  // dir markers) into MetadataWritebackCache.
+  meta_writeback->set_full_flush_fn(
+      [raw](const std::string &path, const FullMetaDelta &delta) -> int {
+        auto *st = raw->meta_wb_worker_store;
+        if (!st) return -EIO;
+        OssFileSystem::ScopedBackgroundIo bg_scope;
+        return st->flush_full_meta_sync(path, delta);
+      });
 }
 
 void CloudDriveShared::stop_async_workers(uint64_t flush_timeout_sec) {
@@ -809,6 +819,16 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
         }
         if (config.prefetch_otmpfile_spill) {
           rc->enable_otmpfile_spill();
+          // P17 (P0-3): Wire SharedPrefetchPool 60s idle RAM -> O_TMPFILE spill
+          // callback via weak_ptr so teardown never leaves a dangling ref.
+          std::weak_ptr<SparseReadCache> weak_spill_rc = rc;
+          SharedPrefetchPool::global().set_spill_callback(
+              [weak_spill_rc](const std::string &p, uint64_t off,
+                              const std::string &data) -> bool {
+                auto locked = weak_spill_rc.lock();
+                return locked ? locked->spill_idle_prefetch_block(p, off, data)
+                              : false;
+              });
         }
         // P9-4: Register read_cache CLEAN eviction hook with SharedStagingQuota
         // via weak_ptr so destruction never leaks or creates cycles.

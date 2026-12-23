@@ -43,6 +43,7 @@
 #include "error_codes.h"
 #include "file.h"
 #include "file_hdfs.h"
+#include "smart_prefetch.h"
 #include "mem_cache.h"
 #include "metric/metrics.h"
 #include "random_write_context.h"
@@ -673,6 +674,18 @@ void OssFs::run_health_check() {
     if (is_cloud_drive_mode() && !options_.readonly) {
       PERFORM_BACKGROUND_OBJ_REQUEST(this, recover_pending_uploads);
     }
+    // P17 (P0-3): Startup replay of any crash-orphaned UnlinkIntentJournal
+    // hidden keys, periodic drain of due HiddenDeleteQueue backoff items, and
+    // periodic 60s idle SharedPrefetchPool RAM -> O_TMPFILE demotion.
+    if (!options_.readonly) {
+      bool expected_replay = false;
+      if (unlink_journal_replayed_.compare_exchange_strong(
+              expected_replay, true, std::memory_order_acq_rel)) {
+        (void)replay_unlink_intent_journal_once();
+      }
+      (void)drain_hidden_deletes_once();
+    }
+    (void)SharedPrefetchPool::global().demote_idle_ram_blocks();
     if (is_cloud_drive_mode()) {
       std::vector<std::string> pending_inval;
       if (PERFORM_BACKGROUND_OBJ_REQUEST(this, drain_pending_invalidations,

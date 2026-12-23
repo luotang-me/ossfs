@@ -50,6 +50,7 @@ void Inode::update_attr(uint64_t file_size, struct timespec file_mtime,
     set_atime(file_atime);
   }
   attr_time = time(nullptr);
+  attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void Inode::fill_statbuf(struct stat *stbuf) const {
@@ -57,8 +58,11 @@ void Inode::fill_statbuf(struct stat *stbuf) const {
   stbuf->st_mode = get_mode();
   stbuf->st_uid = get_uid();
   stbuf->st_gid = get_gid();
+  stbuf->st_rdev = get_rdev();
 
-  stbuf->st_nlink = S_ISDIR(stbuf->st_mode) ? 2 : 1;
+  const nlink_t def_nlink = S_ISDIR(stbuf->st_mode) ? 2 : 1;
+  stbuf->st_nlink =
+      (cached_nlink > 0) ? static_cast<nlink_t>(cached_nlink) : def_nlink;
   stbuf->st_size = S_ISDIR(stbuf->st_mode) ? kDefaultDirSize : attr.size;
   stbuf->st_mtim = attr.mtime;
   stbuf->st_atim = get_atime();

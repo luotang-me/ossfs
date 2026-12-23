@@ -28,6 +28,8 @@
 #include "mem_cache.h"
 #include "metric/metrics.h"
 #include "random_write_context.h"
+#include "common/bandwidth_governor.h"
+#include "smart_prefetch.h"
 
 namespace OssFileSystem {
 
@@ -453,10 +455,23 @@ ssize_t OssCachedReader::do_refill_range(IObjStore *obj_store,
   // requested tail while the buffer is still populated.
   auto filler = [&](RangeBuffer &rb) -> ssize_t {
     filler_invoked = true;
+    // P18 (P1-11): Virtual-timeline BandwidthGovernor throttles ONLY background
+    // prefetch using hit-ratio feedback; foreground reads NEVER sleep.
+    if (from_bg_prefetch && BandwidthGovernor::global().limit_bps() > 0) {
+      uint64_t delay_us =
+          BandwidthGovernor::global().throttle_background_delay_us(refill_size,
+                                                                   0.75);
+      if (delay_us > 0) {
+        AUTO_USLEEP(std::min<uint64_t>(delay_us, 250000ULL));
+      }
+    }
     auto &buffer = rb.buffer;
     ssize_t got = do_verified_refill_get(obj_store, buffer.iovec(),
                                          buffer.iovcnt(), refill_off);
     if (got < 0) return got;
+    if (!from_bg_prefetch && got > 0) {
+      BandwidthGovernor::global().account_foreground(static_cast<uint64_t>(got));
+    }
 
     if (input) {
       RELEASE_ASSERT(offset >= static_cast<off_t>(refill_off));
@@ -467,6 +482,32 @@ ssize_t OssCachedReader::do_refill_range(IObjStore *obj_store,
       buffer.slice(tail_size, offset - refill_off, &tail_buffer);
       auto copied = tail_buffer.memcpy_to(input, count);
       RELEASE_ASSERT(copied == static_cast<size_t>(count));
+    }
+
+    // P17 (P0-3): Populate global SharedPrefetchPool with completed prefetch
+    // blocks so seek-demote (kRevisitOnly), cross-mount budget enforcement,
+    // random-write clean-chunk reuse, and 60s idle O_TMPFILE spill operate on
+    // real live prefetched data.
+    if (got > 0 && static_cast<size_t>(got) <= 4ULL * 1024 * 1024 &&
+        (from_bg_prefetch || fs_->is_cloud_drive_mode())) {
+      std::string pf_block(static_cast<size_t>(got), '\0');
+      size_t copied_pf = 0;
+      const struct iovec *vi = buffer.iovec();
+      int vc = buffer.iovcnt();
+      for (int idx = 0; idx < vc && copied_pf < static_cast<size_t>(got);
+           ++idx) {
+        size_t take = std::min(vi[idx].iov_len,
+                               static_cast<size_t>(got) - copied_pf);
+        if (take > 0) {
+          std::memcpy(&pf_block[copied_pf], vi[idx].iov_base, take);
+          copied_pf += take;
+        }
+      }
+      if (copied_pf == static_cast<size_t>(got)) {
+        SharedPrefetchPool::global().insert(
+            0, get_path(), refill_off, std::move(pf_block),
+            PrefetchRetentionTier::kActiveWindow);
+      }
     }
 
     FAULT_INJECTION(FaultInjectionId::FI_Do_Refill_Range_Delay_Before_Release,

@@ -51,7 +51,158 @@ struct alignas(64) VduseReconnectLog {
   uint32_t reserved = 0;
   uint16_t last_avail_idx[kMaxVqs] = {};
   uint8_t inflight_heads[kMaxVqs][kMaxInflightHeads] = {};
+  // P18 (P1-3): Conservative recovery fence recording the lowest active
+  // monotonic call_id per VQ so crash recovery never drops in-flight ops.
+  uint64_t min_active_call_id[kMaxVqs] = {};
 };
+
+// P18 (P1-3): Lock-free ShadowVirtq completion bitmap + active_call_id fence +
+// inflight dead-timeout watchdog (inspired by ByteFuse VDUSE ShadowVirtq).
+class ShadowVirtq {
+ public:
+  static constexpr uint32_t kMaxSlots = VduseReconnectLog::kMaxInflightHeads;
+  static constexpr uint32_t kWordCount = kMaxSlots / 64;
+  static constexpr uint64_t kDefaultDeadTimeoutMs = 60000;
+
+  ShadowVirtq() { reset(); }
+
+  void reset() {
+    for (uint32_t w = 0; w < kWordCount; ++w) {
+      done_bitmap_[w].store(0, std::memory_order_relaxed);
+    }
+    for (uint32_t i = 0; i < kMaxSlots; ++i) {
+      written_len_[i].store(0, std::memory_order_relaxed);
+      active_call_id_[i].store(0, std::memory_order_relaxed);
+      inflight_start_ms_[i].store(0, std::memory_order_relaxed);
+      dead_reported_[i].store(0, std::memory_order_relaxed);
+    }
+  }
+
+  uint64_t register_inflight(uint16_t head, uint64_t now_ms) {
+    uint64_t cid = next_call_id_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (head < kMaxSlots) {
+      inflight_start_ms_[head].store(now_ms, std::memory_order_relaxed);
+      dead_reported_[head].store(0, std::memory_order_relaxed);
+      active_call_id_[head].store(cid, std::memory_order_release);
+    }
+    return cid;
+  }
+
+  void clear_inflight(uint16_t head) {
+    if (head < kMaxSlots) {
+      active_call_id_[head].store(0, std::memory_order_release);
+      inflight_start_ms_[head].store(0, std::memory_order_relaxed);
+      dead_reported_[head].store(0, std::memory_order_relaxed);
+    }
+  }
+
+  // Lock-free worker completion: stores written byte length and atomically sets
+  // the slot bit in `done_bitmap_`. Returns true if this completion was the
+  // first pending item in its 64-slot word.
+  bool mark_complete(uint16_t head, uint32_t written_len) {
+    if (head >= kMaxSlots) return false;
+    written_len_[head].store(written_len, std::memory_order_relaxed);
+    uint64_t bit = 1ULL << (head & 63u);
+    uint64_t prev =
+        done_bitmap_[head >> 6].fetch_or(bit, std::memory_order_release);
+    return prev == 0;
+  }
+
+  // Drains all pending completions across the bitmap into `out` in one batch so
+  // the caller can commit all of them to used_ring with a single IRQ injection.
+  size_t drain_completions(std::vector<VirtqUsedElem> *out) {
+    if (!out) return 0;
+    size_t count = 0;
+    for (uint32_t w = 0; w < kWordCount; ++w) {
+      uint64_t mask = done_bitmap_[w].load(std::memory_order_relaxed);
+      if (mask == 0) continue;
+      mask = done_bitmap_[w].exchange(0, std::memory_order_acq_rel);
+      while (mask != 0) {
+        uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(mask));
+        uint16_t head = static_cast<uint16_t>((w << 6) | bit);
+        uint32_t len = written_len_[head].load(std::memory_order_acquire);
+        clear_inflight(head);
+        out->push_back(VirtqUsedElem{head, len});
+        count++;
+        mask &= (mask - 1);
+      }
+    }
+    if (count > 1) {
+      batched_completions_.fetch_add(count, std::memory_order_relaxed);
+    }
+    return count;
+  }
+
+  // Returns the lowest currently active call_id (conservative recovery fence),
+  // or `next_call_id_` if no requests are currently in flight.
+  uint64_t min_active_call_id() const {
+    uint64_t min_id = UINT64_MAX;
+    for (uint32_t i = 0; i < kMaxSlots; ++i) {
+      uint64_t cid = active_call_id_[i].load(std::memory_order_acquire);
+      if (cid > 0 && cid < min_id) min_id = cid;
+    }
+    return (min_id == UINT64_MAX)
+               ? next_call_id_.load(std::memory_order_acquire)
+               : min_id;
+  }
+
+  // Watchdog scan: detects in-flight heads exceeding `dead_timeout_ms`.
+  size_t scan_dead_timeouts(uint64_t dead_timeout_ms, uint64_t now_ms,
+                            std::vector<uint16_t> *stuck_heads_out = nullptr) {
+    if (dead_timeout_ms == 0) return 0;
+    size_t found = 0;
+    for (uint32_t i = 0; i < kMaxSlots; ++i) {
+      if (active_call_id_[i].load(std::memory_order_acquire) == 0) continue;
+      uint64_t start = inflight_start_ms_[i].load(std::memory_order_relaxed);
+      if (start > 0 && now_ms >= start && (now_ms - start) >= dead_timeout_ms) {
+        uint8_t expected = 0;
+        if (dead_reported_[i].compare_exchange_strong(
+                expected, 1, std::memory_order_acq_rel)) {
+          dead_timeouts_.fetch_add(1, std::memory_order_relaxed);
+          if (stuck_heads_out) stuck_heads_out->push_back(static_cast<uint16_t>(i));
+          found++;
+        }
+      }
+    }
+    return found;
+  }
+
+  uint64_t batched_completions() const {
+    return batched_completions_.load(std::memory_order_relaxed);
+  }
+  uint64_t dead_timeouts() const {
+    return dead_timeouts_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  std::atomic<uint64_t> done_bitmap_[kWordCount];
+  std::atomic<uint32_t> written_len_[kMaxSlots];
+  std::atomic<uint64_t> active_call_id_[kMaxSlots];
+  std::atomic<uint64_t> inflight_start_ms_[kMaxSlots];
+  std::atomic<uint8_t> dead_reported_[kMaxSlots];
+  std::atomic<uint64_t> next_call_id_{0};
+  std::atomic<uint64_t> batched_completions_{0};
+  std::atomic<uint64_t> dead_timeouts_{0};
+};
+
+// P18 (P1-3): R/W VQ separation selector (isolates read/meta queues from
+// write/mutate queues when >= 2 request VQs exist, with NUMA-local modulo).
+inline uint32_t select_rw_request_vq(uint32_t num_request_queues,
+                                     uint32_t first_req_q, uint32_t fuse_opcode,
+                                     uint32_t numa_hint = 0) {
+  if (num_request_queues <= 1) return first_req_q;
+  const uint32_t read_qs = std::max<uint32_t>(1, num_request_queues / 2);
+  const uint32_t write_qs = num_request_queues - read_qs;
+  const bool is_write_op =
+      (fuse_opcode == kFuseOpWrite || fuse_opcode == kFuseOpFlush ||
+       fuse_opcode == 20 /*FSYNC*/ || fuse_opcode == 35 /*CREATE*/ ||
+       fuse_opcode == 10 /*UNLINK*/ || fuse_opcode == 12 /*RENAME*/ ||
+       fuse_opcode == 45 /*RENAME2*/);
+  if (is_write_op && write_qs > 0) {
+    return first_req_q + read_qs + (numa_hint % write_qs);
+  }
+  return first_req_q + (numa_hint % read_qs);
+}
 
 class VduseReconnectState {
  public:
@@ -69,6 +220,8 @@ class VduseReconnectState {
   uint16_t load_avail_idx(uint32_t qidx) const;
   void mark_inflight(uint32_t qidx, uint16_t head);
   void clear_inflight(uint32_t qidx, uint16_t head);
+  void store_min_active_call_id(uint32_t qidx, uint64_t call_id);
+  uint64_t load_min_active_call_id(uint32_t qidx) const;
   std::vector<uint16_t> collect_inflight(uint32_t qidx) const;
   void mark_fuse_initialized(bool v);
   bool fuse_initialized() const;
@@ -107,6 +260,8 @@ class VduseVirtioFsServer : public IFuseTransport {
     uint64_t scatter_zero_copy_ops = 0;
     uint64_t inflight_replays = 0;
     uint64_t notifications_sent = 0;
+    uint64_t batched_irq_completions = 0;
+    uint64_t dead_timeout_warnings = 0;
     uint64_t bytes_in = 0;
     uint64_t bytes_out = 0;
     uint64_t errors = 0;
@@ -153,6 +308,9 @@ class VduseVirtioFsServer : public IFuseTransport {
   }
   const std::string &device_name() const { return dev_name_; }
   const std::string &fs_tag() const { return fs_tag_; }
+  void set_dead_timeout_ms(uint64_t ms) {
+    dead_timeout_ms_.store(ms, std::memory_order_release);
+  }
   Stats stats() const;
 
  private:
@@ -165,8 +323,10 @@ class VduseVirtioFsServer : public IFuseTransport {
     uint16_t last_avail_idx = 0;
     std::atomic<bool> ready{false};
     int kick_fd = -1;
+    int complete_fd = -1;
     std::mutex info_mu;
     std::mutex used_mu;
+    ShadowVirtq shadow;
     std::vector<uint16_t> pending_replay_heads;
     std::thread kick_thread;
   };
@@ -175,6 +335,7 @@ class VduseVirtioFsServer : public IFuseTransport {
   void vq_event_loop(uint32_t qidx);
   void handle_control_request();
   void handle_vq_kick(uint32_t qidx);
+  void flush_shadow_completions(uint32_t qidx);
   void arm_vq_avail_event(uint32_t qidx);
   void refresh_all_vq_info(bool preserve_avail_idx = false);
   void refresh_negotiated_features();
@@ -220,6 +381,8 @@ class VduseVirtioFsServer : public IFuseTransport {
   std::atomic<uint64_t> indirect_descs_{0};
   std::atomic<uint64_t> inflight_replays_{0};
   std::atomic<uint64_t> notifications_sent_{0};
+  std::atomic<uint64_t> dead_timeout_ms_{ShadowVirtq::kDefaultDeadTimeoutMs};
+  std::atomic<uint64_t> dead_timeout_warnings_{0};
 };
 
 }  // namespace virtiofs

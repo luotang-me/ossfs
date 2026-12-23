@@ -277,9 +277,18 @@ struct CloudDriveConfig {
   // P1-1 (TosFuse): Preserve HTTP object metadata (Content-Type, Cache-Control,
   // StorageClass, user x-amz-meta-*) across truncate/overwrite replacements.
   bool s3_preserve_http_meta_on_replace = true;
-  // P4-3: Optional JSON credentials file for lock-free Hazard-Pointer hot
-  // reload (`cd-reload-creds` or startup load).
+  // P4-3 / P17 (P0-7): Optional JSON credentials file, background auto-reload
+  // interval, Kubernetes/OIDC AssumeRoleWithWebIdentity, and AWS IMDSv2
+  // instance-profile dynamic credential providers.
   std::string s3_credentials_file;
+  uint64_t s3_cred_reload_interval_sec = 0;
+  std::string s3_web_identity_token_file;
+  std::string s3_role_arn;
+  std::string s3_role_session_name;
+  std::string s3_sts_endpoint;
+  bool s3_use_imdsv2 = false;
+  std::string s3_imds_endpoint;
+  std::string s3_imds_role_name;
   // P4-4: Coalescing async metadata writeback for setattr/utimens (opt-in).
   bool async_meta_writeback = false;
   // P4-2: Allow serving complete directory listings from IdPathCache within
@@ -302,6 +311,12 @@ struct CloudDriveConfig {
   std::string s3_sse_c_key;       // Inline 32B raw or Base64(32B) (redacted in to_json)
   std::string s3_sse_c_key_file;  // File-backed SSE-C key with hot reload
   std::string s3_sse_c_key_md5;   // Optional expected Base64(MD5(raw_key))
+  // P18 (P1-1 / P1-9 / P1-10): S3 storage class, bucket versioning guard,
+  // symlink encoding ("compat"|"native"), and RemoteFastFail window (seconds).
+  std::string s3_storage_class;
+  bool s3_reject_versioned_bucket = false;
+  std::string s3_symlink_mode = "compat";
+  uint64_t s3_fast_fail_sec = 0;
 
   bool tls_verify = true;
   std::string ca_file;

@@ -48,12 +48,14 @@
 #include "common/fstab.h"
 #include "common/fuse_bpf_filter.h"
 #include "common/fuse_sys_probe.h"
+#include "common/init_error.h"
 #include "common/jemalloc_helper.h"
 #include "common/logger.h"
 #include "common/macros.h"
 #include "common/mount_manager.h"
 #include "common/mountpoint_qos.h"
 #include "common/numa_affinity.h"
+#include "common/ops_self_heal.h"
 #include "common/prctl_guard.h"
 #include "common/rdma_rc_transport.h"
 #include "common/ssl_probe.h"
@@ -63,6 +65,7 @@
 #include "fs/disk_cache_env.h"
 #include "fs/fs.h"
 #include "fs/vduse_bridge.h"
+#include "fuse_upgrade.h"
 #include "fuse_adapter_ll.h"
 #include "fuse_passthrough.h"
 #include "fuse_upgrade.h"
@@ -725,6 +728,22 @@ static int init_fs_options(OssFileSystem::OssFsOptions *fs_options) {
       return -EINVAL;
     }
   }
+
+  if (!FLAGS_mp_umask.empty()) {
+    char *endp = nullptr;
+    unsigned long mask = std::strtoul(FLAGS_mp_umask.c_str(), &endp, 8);
+    if (endp && *endp == '\0' && mask <= 0777) {
+      fs_options->has_mp_umask = true;
+      fs_options->mp_umask = static_cast<mode_t>(mask);
+    } else {
+      LOG_ERROR("Invalid --mp_umask value: ` (expected octal 0000..0777)",
+                FLAGS_mp_umask);
+      return -EINVAL;
+    }
+  }
+  fs_options->escape_permission = FLAGS_escape_permission;
+  fs_options->staging_write_through = FLAGS_staging_write_through;
+  fs_options->staging_write_through_bytes = FLAGS_staging_write_through_bytes;
 
   fs_options->enable_admin_server = FLAGS_enable_admin_server;
   fs_options->periodic_sync_interval_sec = FLAGS_periodic_sync_interval_sec;
@@ -1476,6 +1495,11 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     bridge.start(bridge_workers);
 
     OssFileSystem::virtiofs::VhostUserFsServer vhost_srv;
+    vhost_srv.set_device_state_callbacks(
+        [&bridge]() { return bridge.serialize_full_state_archive(); },
+        [&bridge](std::string_view payload) {
+          return bridge.restore_full_state_archive(payload);
+        });
     std::string verr;
     int vr = vhost_srv.start(
         FLAGS_vhost_user_socket, tag, FLAGS_vhost_user_queues,
@@ -1669,7 +1693,12 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     }
 
     if ((fuse_session_mount(session, fuse_opts.mountpoint)) != 0) {
-      LOG_ERROR("fuse_session_mount failed with error: `", strerror(errno));
+      int mount_errno = errno;
+      LOG_ERROR("fuse_session_mount failed with error: ` (`)",
+                strerror(mount_errno),
+                OssFileSystem::format_init_error_json(
+                    OssFileSystem::InitErrorCode::kFuseMountFailed,
+                    strerror(mount_errno), mount_errno));
       goto mnt_error;
     }
     if (std::getenv("NOTIFY_SOCKET") != nullptr) {
@@ -3043,7 +3072,49 @@ int main(int argc, char *argv[]) {
       "Periodic textfile flush interval in seconds during capture (0 = end "
       "only)");
 
+  std::string cache_check_path;
+  bool cache_check_repair = false;
+  CLI::App *sub_cache_check = app.add_subcommand(
+      "cache-check",
+      "Offline validator & repair engine for dual-CRC32C DiskCache pages, "
+      "unlink WAL, and MmapPersistSlotTable.");
+  sub_cache_check->add_option("path", cache_check_path,
+                              "Path to cache/WAL/slot-table file to inspect");
+  sub_cache_check->add_flag(
+      "--repair", cache_check_repair,
+      "Truncate corrupted trailing framed DiskCache pages to last valid offset");
+
   app.add_flag("-v,--version", show_version, "Show version");
+
+  if (argc >= 2 && strcmp(argv[1], "cache-check") == 0) {
+    std::string target_path;
+    bool do_repair = false;
+    for (int i = 2; i < argc; ++i) {
+      std::string a(argv[i]);
+      if (a == "-h" || a == "--help") {
+        printf("Usage: ossfs2 cache-check [--repair] <path>\n");
+        return 0;
+      }
+      if (a == "--repair") {
+        do_repair = true;
+      } else if (a == "--path" && i + 1 < argc) {
+        target_path = argv[++i];
+      } else if (a.rfind("--path=", 0) == 0) {
+        target_path = a.substr(7);
+      } else if (!a.empty() && a[0] != '-') {
+        target_path = a;
+      }
+    }
+    if (target_path.empty()) {
+      fprintf(stderr, "Usage: ossfs2 cache-check [--repair] <path>\n");
+      return 2;
+    }
+    auto rep =
+        OssFileSystem::OfflineCacheInspector::inspect_file(target_path, do_repair);
+    printf("%s\n",
+           OssFileSystem::OfflineCacheInspector::format_report_json(rep).c_str());
+    return (rep.ok || (do_repair && rep.repaired_bytes > 0)) ? 0 : 1;
+  }
 
   if (argc >= 2 && strcmp(argv[1], "upgrade") == 0) {
     pid_t up_pid = 0;
@@ -3579,6 +3650,24 @@ int main(int argc, char *argv[]) {
       if (!validate_dir_params(FLAGS_log_dir, FLAGS_disk_data_cache_dir,
                                FLAGS_temp_dir, g_mountpoint))
         return -1;
+      // P17 (P0-3): Enforce LocalRuntimeDirectory guard on temp_dir (reject
+      // symlinks, FUSE mountpoint recursion, and FUSE_SUPER_MAGIC backing) with
+      // structured InitErrorCode JSON diagnostics.
+      if (!FLAGS_temp_dir.empty()) {
+        std::string rt_err;
+        if (!OssFileSystem::LocalRuntimeDirectory::validate_and_prepare(
+                FLAGS_temp_dir, g_mountpoint, &rt_err)) {
+          auto code = (rt_err.find("FUSE") != std::string::npos)
+                          ? OssFileSystem::InitErrorCode::kRuntimeDirOnFuse
+                          : OssFileSystem::InitErrorCode::kRuntimeDirInvalid;
+          std::string ejson =
+              OssFileSystem::format_init_error_json(code, rt_err, EINVAL);
+          fprintf(stderr, "ERROR: %s\n", ejson.c_str());
+          LOG_ERROR("Runtime directory guard rejected temp_dir `: `",
+                    FLAGS_temp_dir, ejson);
+          return -1;
+        }
+      }
     }
 
     // Secure log dirs before daemonize and before the HDFS SDK uses them.

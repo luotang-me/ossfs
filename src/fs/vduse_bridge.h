@@ -79,6 +79,15 @@ class OssFsVirtioBridge {
                                size_t *tombstoned_out = nullptr,
                                bool enable_strict_guard = true);
 
+  // P17 (P0-6): Full-state binary/text archive for vhost-user OFDS v2 live
+  // migration SAVE/LOAD (open file & dir handles + exported inode metadata +
+  // uncommitted unlink intents).
+  std::string serialize_full_state_archive() const;
+  bool restore_full_state_archive(std::string_view archive,
+                                  size_t *restored_handles_out = nullptr,
+                                  size_t *tombstoned_out = nullptr,
+                                  size_t *restored_inodes_out = nullptr);
+
   size_t tracked_file_handle_count() const;
   size_t tracked_dir_handle_count() const;
   bool handle_remapping_active() const {
@@ -105,6 +114,7 @@ class OssFsVirtioBridge {
     uint64_t nodeid = 0;
     void *live_ptr = nullptr;
     bool dead = false;
+    off_t last_readdir_offset = 0;
   };
 
   uint64_t track_file_open(uint64_t nodeid, int flags, void *live_ptr);
@@ -112,6 +122,8 @@ class OssFsVirtioBridge {
   bool take_file_release(uint64_t ext_fh, void **out_ptr, bool *is_dead);
   uint64_t track_dir_open(uint64_t nodeid, void *live_ptr);
   bool resolve_dir_fh(uint64_t ext_fh, void **out_ptr, bool *is_dead) const;
+  void update_dir_cursor(uint64_t ext_fh, off_t cursor_off);
+  off_t get_dir_cursor(uint64_t ext_fh) const;
   bool take_dir_release(uint64_t ext_fh, void **out_ptr, bool *is_dead);
 
   void worker_loop(Worker *w);

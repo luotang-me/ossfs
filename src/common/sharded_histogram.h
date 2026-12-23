@@ -19,9 +19,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace OssFileSystem {
@@ -316,6 +320,128 @@ class ShardedLatencyHistogram {
   }
 
   std::shared_ptr<State> state_;
+};
+
+// P19 (P2-3): Lightweight 32-sample TLS ring buffer (only 256 B per thread,
+// deferring bucket_index() hashing until flush) + idle metric series TTL
+// reclaimer so dynamic per-path/per-op histograms never leak unbounded memory.
+class TlsSampleRing32 {
+ public:
+  static constexpr size_t kCap = 32;
+
+  explicit TlsSampleRing32(ShardedLatencyHistogram *target = nullptr)
+      : target_(target) {}
+  ~TlsSampleRing32() { flush(); }
+
+  void bind(ShardedLatencyHistogram *target) {
+    if (target_ != target) {
+      flush();
+      target_ = target;
+    }
+  }
+
+  void push(uint64_t sample_us) {
+    buf_[count_++] = sample_us;
+    if (count_ >= kCap) flush();
+  }
+
+  size_t buffered() const { return count_; }
+  uint64_t flush_count() const { return flushes_; }
+
+  void flush() {
+    if (count_ == 0 || !target_) {
+      count_ = 0;
+      return;
+    }
+    for (size_t i = 0; i < count_; ++i) {
+      target_->record_direct(buf_[i]);
+    }
+    count_ = 0;
+    flushes_++;
+  }
+
+ private:
+  ShardedLatencyHistogram *target_ = nullptr;
+  std::array<uint64_t, kCap> buf_{};
+  size_t count_ = 0;
+  uint64_t flushes_ = 0;
+};
+
+class MetricSeriesTtlRegistry {
+ public:
+  static constexpr uint64_t kDefaultIdleTtlMs = 300000;
+
+  explicit MetricSeriesTtlRegistry(uint64_t idle_ttl_ms = kDefaultIdleTtlMs)
+      : idle_ttl_ms_(idle_ttl_ms) {}
+
+  void record(const std::string &series_key, uint64_t latency_us,
+              uint64_t override_now_ms = 0) {
+    const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+    std::shared_ptr<Entry> ent;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto &sp = series_[series_key];
+      if (!sp) sp = std::make_shared<Entry>();
+      ent = sp;
+    }
+    ent->last_touch_ms.store(now, std::memory_order_release);
+    ent->hist.record_direct(latency_us);
+  }
+
+  size_t reclaim_idle(uint64_t override_now_ms = 0) {
+    const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+    size_t reclaimed = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = series_.begin(); it != series_.end();) {
+      uint64_t last = it->second->last_touch_ms.load(std::memory_order_acquire);
+      if (now >= last && (now - last) >= idle_ttl_ms_) {
+        it = series_.erase(it);
+        reclaimed++;
+      } else {
+        ++it;
+      }
+    }
+    reclaimed_total_.fetch_add(reclaimed, std::memory_order_relaxed);
+    return reclaimed;
+  }
+
+  size_t active_series() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return series_.size();
+  }
+  uint64_t reclaimed_total() const {
+    return reclaimed_total_.load(std::memory_order_relaxed);
+  }
+
+  bool snapshot_series(const std::string &series_key,
+                       ShardedLatencyHistogram::Snapshot *out) const {
+    std::shared_ptr<Entry> ent;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = series_.find(series_key);
+      if (it == series_.end()) return false;
+      ent = it->second;
+    }
+    if (out) *out = ent->hist.snapshot();
+    return true;
+  }
+
+ private:
+  struct Entry {
+    std::atomic<uint64_t> last_touch_ms{0};
+    ShardedLatencyHistogram hist;
+  };
+  static uint64_t now_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+
+  uint64_t idle_ttl_ms_;
+  mutable std::mutex mu_;
+  std::unordered_map<std::string, std::shared_ptr<Entry>> series_;
+  std::atomic<uint64_t> reclaimed_total_{0};
 };
 
 }  // namespace OssFileSystem

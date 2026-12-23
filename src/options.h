@@ -171,6 +171,10 @@ DECLARE_bool(hdfs_set_owner_on_create);
 DECLARE_bool(direct_io);
 DECLARE_bool(writeback_cache);
 DECLARE_string(umask);
+DECLARE_string(mp_umask);
+DECLARE_bool(escape_permission);
+DECLARE_bool(staging_write_through);
+DECLARE_uint64(staging_write_through_bytes);
 
 // ==================== Oss Bucket Options ====================
 DECLARE_string(oss_endpoint);

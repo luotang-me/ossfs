@@ -27,7 +27,8 @@ DirectoryRenameScheduler::Result DirectoryRenameScheduler::execute(
     const std::string &src_marker, const std::string &dst_marker,
     const std::vector<std::pair<std::string, std::string>> &child_moves,
     size_t total_workers, const MarkerFn &create_dst_marker,
-    const MoveChildFn &move_child, const MarkerFn &delete_src_marker) {
+    const MoveChildFn &move_child, const MarkerFn &delete_src_marker,
+    const ParallelRunFn &parallel_run) {
   Result res;
   // Barrier 1: create destination directory marker BEFORE any child moves.
   if (create_dst_marker && !dst_marker.empty()) {
@@ -74,6 +75,8 @@ DirectoryRenameScheduler::Result DirectoryRenameScheduler::execute(
 
   if (k <= 1 || child_moves.size() <= 1) {
     worker();
+  } else if (parallel_run) {
+    parallel_run(k, worker);
   } else {
     std::vector<std::thread> threads;
     threads.reserve(k);

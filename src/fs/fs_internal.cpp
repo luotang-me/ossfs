@@ -37,6 +37,7 @@
 #include "common/cgroup_mem.h"
 #include "common/fuse.h"
 #include "common/macros.h"
+#include "common/posix_acl_inherit.h"
 #include "common/utils.h"
 #include "disk_cache.h"
 #include "error_codes.h"
@@ -56,9 +57,26 @@ const uint64_t TEMP_NODEID = std::numeric_limits<uint64_t>::max();
 // ********************* internal functions *********************
 int OssFs::stat_remote(std::string_view path, struct stat *stbuf,
                        CompactEtag *etag) {
+  if (is_cloud_drive_mode() && stbuf) {
+    stbuf->st_uid = Attribute::DEFAULT_UID;
+    stbuf->st_gid = Attribute::DEFAULT_GID;
+  }
   std::string raw_etag;
   int r = PERFORM_BACKGROUND_OBJ_REQUEST(this, stat, path, stbuf,
                                          etag != nullptr ? &raw_etag : nullptr);
+  if (r == 0 && etag != nullptr) {
+    etag->assign(raw_etag);
+  }
+  return r;
+}
+
+int OssFs::stat_remote_for_open(std::string_view path, struct stat *stbuf,
+                                CompactEtag *etag, bool *has_posix_mode,
+                                bool *has_posix_owner) {
+  std::string raw_etag;
+  int r = PERFORM_BACKGROUND_OBJ_REQUEST(
+      this, stat_for_open, path, stbuf, etag != nullptr ? &raw_etag : nullptr,
+      has_posix_mode, has_posix_owner);
   if (r == 0 && etag != nullptr) {
     etag->assign(raw_etag);
   }
@@ -231,12 +249,33 @@ int OssFs::lookup_update_local_cache(
       LOG_ERROR("[lookup] fail to stat from cloud. path ` with error `",
                 full_path, r);
     } else {
-      if (negative_cache_) negative_cache_->insert(full_path);
+      // P18 (P1-5): Positive-conflict eviction — if DirectoryNameCache claimed
+      // `name` was present yet remote returned -ENOENT, invalidate dir cache
+      // immediately and clamp negative entry TTL to 0.
+      if (parent_inode->name_cache.query(name) ==
+          DirectoryNameCache::QueryResult::kPresent) {
+        parent_inode->name_cache.record_positive_conflict(name);
+        tls_lookup_neg_ttl_clamp_sec() = 0.0;
+      } else if (negative_cache_) {
+        negative_cache_->insert(full_path);
+      }
     }
     return r;
   }
 
   return -E_CONTINUE_LOOKUP;
+}
+
+bool OssFs::reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
+                                 NodeBudgetReservation *res_out) {
+  const uint64_t est = sizeof(FileInode) + name_len + 64;
+  if (NodeTableBudget::global().reserve_pending(1, est, cls, res_out)) {
+    return true;
+  }
+  if (fuse_se_ != nullptr) {
+    (void)prune_kernel_inodes(64);
+  }
+  return NodeTableBudget::global().reserve_pending(1, est, cls, res_out);
 }
 
 // With parent's wlock held outside.
@@ -245,6 +284,14 @@ void OssFs::lookup_create_new_inode(DirInode *parent_inode,
                                     const CompactEtag &remote_etag,
                                     const uint64_t allocated_nodeid,
                                     struct stat *stbuf, time_t *attr_time) {
+  NodeBudgetReservation budget_res;
+  (void)reserve_inode_budget(NodeAdmissionClass::kOrdinary, name.size(),
+                             &budget_res);
+  DEFER({
+    if (budget_res.active) {
+      NodeTableBudget::global().cancel_pending(&budget_res);
+    }
+  });
   bool is_dir = S_ISDIR(stbuf->st_mode);
   if (is_dir && get_backend_type() == IObjStore::StorageBackend::kOSS) {
     // OSS SDK returns epoch 0 for dir mtime. Use current time instead.
@@ -263,7 +310,11 @@ void OssFs::lookup_create_new_inode(DirInode *parent_inode,
   // after lookup_try_local_attr_cache and before lookup_update_local_cache, so
   // we also need to try to remove it from the staged cache.
   increment_inode_lookupcnt(child_inode, parent, name);
-  child_inode->update_attr(stbuf->st_size, stbuf->st_mtim, stbuf->st_atim);
+  if (is_cloud_drive_mode() || is_hdfs_mode()) {
+    apply_remote_stat(child_inode, stbuf, remote_etag);
+  } else {
+    child_inode->update_attr(stbuf->st_size, stbuf->st_mtim, stbuf->st_atim);
+  }
   child_inode->fill_statbuf(stbuf);
 
   if (attr_time) child_inode->attr_time = *attr_time;
@@ -272,7 +323,7 @@ void OssFs::lookup_create_new_inode(DirInode *parent_inode,
     std::lock_guard<std::mutex> l(inodes_map_lck_);
     // If this is the case that we are overwriting an existing node with same
     // name, it's possbile we will break the path which has been acquired.
-    add_new_inode_to_global_map(child_inode);
+    add_new_inode_to_global_map(child_inode, &budget_res);
     parent_inode->add_child_node(child_inode);
   }
   parent_inode->name_cache.record_add(name);
@@ -392,6 +443,53 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
               total_create_cnt_.load(),
               NegativeCache::create_cache_hit_cnt_.load());
 
+  // P17 (P0-3): Enforce two-phase NodeTableBudget admission before allocating
+  // remote objects and inodes (90% ordinary ceiling; 10% reserved for readdir).
+  NodeBudgetReservation budget_res;
+  if (!reserve_inode_budget(NodeAdmissionClass::kOrdinary, name.size(),
+                            &budget_res)) {
+    LOG_WARN("NodeTableBudget exhausted on create ` (ordinary ceiling)", name);
+    return -ENOMEM;
+  }
+  DEFER({
+    if (budget_res.active) {
+      NodeTableBudget::global().cancel_pending(&budget_res);
+    }
+  });
+
+  // P18 (P1-1): POSIX.1e default ACL inheritance from parent directory on
+  // CloudDrive S3 mode (system.posix_acl_default -> child access + dir default).
+  std::string inherited_default_acl;
+  std::string inherited_access_acl;
+  if (is_cloud_drive_mode() &&
+      (type == InodeType::kFile || type == InodeType::kDir) &&
+      !parent_inode->sys_xattrs_known_empty.load(std::memory_order_acquire)) {
+    std::string cached_acl;
+    auto acl_res = xattr_cache_.get(parent, parent_inode->current_object_epoch(),
+                                    "system.posix_acl_default", &cached_acl);
+    bool have_acl = (acl_res == XAttrCache::LookupResult::kHitValue);
+    if (acl_res == XAttrCache::LookupResult::kMiss) {
+      char acl_buf[2048];
+      int cr = PERFORM_BACKGROUND_OBJ_REQUEST(
+          this, try_get_cached_xattr, ref.inode_path,
+          "system.posix_acl_default", acl_buf, sizeof(acl_buf));
+      if (cr > 0) {
+        cached_acl.assign(acl_buf, static_cast<size_t>(cr));
+        have_acl = true;
+      }
+    }
+    if (have_acl && !cached_acl.empty()) {
+      mode_t eff_mode = mode & kPermMask;
+      if (PosixAclHelper::inherit_default_to_access(cached_acl, &eff_mode,
+                                                    &inherited_access_acl)) {
+        mode = (mode & ~kPermMask) | (eff_mode & kPermMask);
+        if (type == InodeType::kDir) {
+          inherited_default_acl = cached_acl;
+        }
+      }
+    }
+  }
+
   size_t file_size = 0;
   if (type == InodeType::kDir) {
     iovec iov{nullptr, 0};
@@ -438,6 +536,7 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
   // regular file here. For mknod (fh == nullptr), skip file handle creation.
   if (type == InodeType::kFile) {
     FileInode *child_file_inode = static_cast<FileInode *>(child_inode);
+    child_file_inode->posix_meta_hydrated = true;
     // Attach shared inode BlockCache on creation so newly created files do not
     // miss the shared cache layer until a later open() (H14).
     if (!child_file_inode->cache) {
@@ -457,6 +556,9 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
 
       *fh = file_handle;
       child_file_inode->open_ref_cnt++;
+      if ((flags & O_ACCMODE) != O_RDONLY) {
+        child_file_inode->active_writer_cnt++;
+      }
     }
   }
 
@@ -471,8 +573,12 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
 
   {
     std::lock_guard<std::mutex> l(inodes_map_lck_);
-    add_new_inode_to_global_map(child_inode);
+    add_new_inode_to_global_map(child_inode, &budget_res);
     parent_inode->add_child_node_directly(child_inode);
+    if (type == InodeType::kDir) {
+      parent_inode->cached_nlink =
+          (parent_inode->cached_nlink >= 2) ? (parent_inode->cached_nlink + 1) : 3;
+    }
   }
   parent_inode->name_cache.record_add(name);
   if (type == InodeType::kDir) {
@@ -482,6 +588,40 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
   }
 
   if (negative_cache_) negative_cache_->erase(full_path);
+
+  if (!inherited_access_acl.empty() && is_cloud_drive_mode()) {
+    child_inode->ensure_posix_ext();
+    child_inode->set_mode(Attribute::build_mode(type, mode & kPermMask));
+    if (stbuf) stbuf->st_mode = child_inode->get_mode();
+    // For regular files opened via creat(), the object may not exist remotely
+    // until flush; persist immediately for directories and mknod'd files, and
+    // always populate xattr_cache_ so immediate getxattr() observes inheritance.
+    if (type == InodeType::kDir || fh == nullptr) {
+      (void)PERFORM_BACKGROUND_OBJ_REQUEST(
+          this, set_xattr, full_path, "system.posix_acl_access",
+          inherited_access_acl.data(), inherited_access_acl.size(), 0);
+      if (!inherited_default_acl.empty()) {
+        (void)PERFORM_BACKGROUND_OBJ_REQUEST(
+            this, set_xattr, full_path, "system.posix_acl_default",
+            inherited_default_acl.data(), inherited_default_acl.size(), 0);
+      }
+    } else if (type == InodeType::kFile) {
+      static_cast<FileInode *>(child_inode)->pending_access_acl =
+          inherited_access_acl;
+    }
+    const uint64_t xttl_ms =
+        std::max<uint64_t>(options_.attr_timeout, 5ULL) * 1000ULL;
+    xattr_cache_.put_value(child_inode->nodeid,
+                           child_inode->current_object_epoch(),
+                           "system.posix_acl_access", inherited_access_acl,
+                           xttl_ms);
+    if (!inherited_default_acl.empty()) {
+      xattr_cache_.put_value(child_inode->nodeid,
+                             child_inode->current_object_epoch(),
+                             "system.posix_acl_default", inherited_default_acl,
+                             xttl_ms);
+    }
+  }
 
   if (options_.hdfs_set_owner_on_create && is_hdfs_mode()) {
     int r2 =
@@ -585,6 +725,9 @@ void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
       allocated_nodeid = id_manager_->next_id();
     }
 
+    NodeBudgetReservation rd_budget_res;
+    (void)reserve_inode_budget(NodeAdmissionClass::kReaddir,
+                               oss_ent.name().size(), &rd_budget_res);
     auto new_child_node = create_new_inode(
         allocated_nodeid, oss_ent.name(), st.st_size, st.st_mtim, st.st_atim,
         inode_type, false, parent_inode->nodeid, parent_inode, oss_ent.etag(),
@@ -592,7 +735,7 @@ void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
     new_child_node->fill_statbuf(&st);
     {
       std::lock_guard<std::mutex> l(inodes_map_lck_);
-      add_new_inode_to_global_map(new_child_node);
+      add_new_inode_to_global_map(new_child_node, &rd_budget_res);
       parent_inode->add_child_node_directly(new_child_node);
     }
 
@@ -1088,7 +1231,9 @@ Inode *OssFs::create_new_inode(uint64_t nodeid, std::string_view name,
                                uid_t uid, gid_t gid) {
   Inode *inode = nullptr;
   if (type == InodeType::kDir) {
-    inode = new DirInode(nodeid, name, mtime, parent_nodeid, parent_node);
+    auto *dinode = new DirInode(nodeid, name, mtime, parent_nodeid, parent_node);
+    dinode->name_cache.attach_budget(&dir_name_budget_);
+    inode = dinode;
   } else {
     inode = new FileInode(nodeid, name, size, mtime, type, is_dirty,
                           parent_nodeid, parent_node, remote_etag);
@@ -1322,6 +1467,9 @@ IFileHandleFuseLL *OssFs::create_file_handle(const std::string &path,
 
 int OssFs::access(uint64_t nodeid, int mask, uid_t caller_uid,
                   gid_t caller_gid) {
+  if (options_.escape_permission) {
+    return 0;
+  }
   // OSS mode: no per-object POSIX metadata to check against.
   if (!is_hdfs_mode()) {
     return 0;
@@ -1646,6 +1794,16 @@ int OssFs::rename_file(std::string_view old_path, std::string_view new_path,
   if (r != 0) {
     LOG_ERROR("fail to rename file from ` to ` with error: `", old_path,
               new_path, r);
+  } else if (bg_vcpu_env_.bg_obj_store_env &&
+             !bg_vcpu_env_.bg_obj_store_env->obj_stores.empty()) {
+    // P17 (P0-3): Produce Copy+Delete rename ETag into RenameCopyEtagHandoff
+    // so do_rename_locked() adopts the destination object's new ETag directly.
+    std::string copied_etag;
+    if (get_obj_store_direct()->consume_last_rename_etag(new_path,
+                                                         &copied_etag) &&
+        !copied_etag.empty()) {
+      rename_copy_etag_handoff_.publish(new_path, copied_etag);
+    }
   }
   return r;
 }
