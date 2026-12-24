@@ -53,6 +53,7 @@ const char *http_method_name(HttpMethod m);
 // Sleeps without blocking other photon threads when called on a photon
 // thread; falls back to a plain OS sleep otherwise.
 void sleep_us(uint64_t us);
+bool is_on_photon_thread();
 
 // Cooperative cancellation token shared between caller (e.g. UploadJournal /
 // CloudDriveStore) and in-flight HTTP requests / retry backoffs.
@@ -356,6 +357,10 @@ struct HttpRequest {
   // read-only search/batch queries) where transport-level / network-error
   // retry is safe even after the body may have been transmitted (H20).
   bool idempotent_post = false;
+  // P41-7: Disables ALL inner retries inside CloudApiBase::execute() (including
+  // pre_send_safe and HTTP 429) for callers like S3Api::send_s3() that own the
+  // outer retry loop and must re-sign SigV4 timestamps on every retry.
+  bool disable_inner_retries = false;
   // Number of TpsPacer quota tokens consumed by this request (>1 for Google
   // Drive /batch/drive/v3 requests whose sub-requests count individually).
   uint32_t batch_cost = 1;
@@ -485,6 +490,12 @@ inline bool is_retryable_stale_reused_conn_error(
 // P30 (P1): Tiered HTTP slow-request thresholds & DeleteObject deadline clamp.
 inline constexpr uint64_t kHttpSlowWarnUs = 500ULL * 1000;
 inline constexpr uint64_t kHttpSlowErrorUs = 2000ULL * 1000;
+// P42-3: Bulk-transfer and TTFB slow-request thresholds so healthy 32-64 MiB
+// uploads/downloads never trigger false LOG_ERROR storms.
+inline constexpr uint64_t kHttpBulkSlowWarnUs = 10ULL * 1000 * 1000;
+inline constexpr uint64_t kHttpBulkSlowErrorUs = 60ULL * 1000 * 1000;
+inline constexpr uint64_t kHttpTtfbSlowWarnUs = 2ULL * 1000 * 1000;
+inline constexpr uint64_t kHttpTtfbSlowErrorUs = 10ULL * 1000 * 1000;
 inline constexpr uint64_t kDefaultDeleteDeadlineCapUs = 10ULL * 1000 * 1000;
 
 inline uint64_t clamp_delete_deadline_us(uint64_t requested_timeout_us,
@@ -506,18 +517,28 @@ struct SharedCurlPoolKey {
   std::string host;        // lowercase hostname (SNI identity)
   uint16_t port = 0;
   bool tls_verify = true;
-  std::string dns_policy;  // "ipv4", "ipv6", "dual", or custom resolver tag
+  std::string dns_policy;    // "ipv4", "ipv6", "dual", or custom resolver tag
+  std::string ca_file_hash;  // P41-9: Partition pools across custom CA bundles
+  std::string proxy;         // P41-9: Partition pools across HTTP/SOCKS proxies
 
   std::string canonical_key() const {
-    return proto + "|" + host + "|" + std::to_string(port) + "|" +
-           (tls_verify ? "verify1" : "verify0") + "|" + dns_policy;
+    std::string out = proto + "|" + host + "|" + std::to_string(port) + "|" +
+                      (tls_verify ? "verify1" : "verify0") + "|" + dns_policy;
+    if (!ca_file_hash.empty() || !proxy.empty()) {
+      out += "|" + ca_file_hash + "|" + proxy;
+    }
+    return out;
   }
 
   static SharedCurlPoolKey from_url(std::string_view url, bool tls_verify,
-                                    std::string_view dns_policy = "dual") {
+                                    std::string_view dns_policy = "dual",
+                                    std::string_view ca_file_hash = {},
+                                    std::string_view proxy = {}) {
     SharedCurlPoolKey k;
     k.tls_verify = tls_verify;
     k.dns_policy = std::string(dns_policy.empty() ? "dual" : dns_policy);
+    k.ca_file_hash = std::string(ca_file_hash);
+    k.proxy = std::string(proxy);
     size_t sp = url.find("://");
     std::string_view rest = url;
     if (sp != std::string_view::npos) {
@@ -661,7 +682,22 @@ class SharedCurlPool {
     }
     const auto t0 = std::chrono::steady_clock::now();
     const auto deadline = t0 + std::chrono::milliseconds(timeout_ms);
-    bool got = cv_.wait_until(lk, deadline, [&]() { return try_take_locked(); });
+    bool got = false;
+    if (is_on_photon_thread()) {
+      // P42-1: Never park a Photon vCPU on std::condition_variable::wait_until.
+      while (true) {
+        lk.unlock();
+        sleep_us(1000);
+        lk.lock();
+        if (try_take_locked()) {
+          got = true;
+          break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) break;
+      }
+    } else {
+      got = cv_.wait_until(lk, deadline, [&]() { return try_take_locked(); });
+    }
     const uint64_t waited_us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - t0)

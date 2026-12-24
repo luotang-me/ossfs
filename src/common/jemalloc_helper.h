@@ -197,6 +197,50 @@ class JemallocHelper {
     return st;
   }
 
+  static std::string escape_json_bounded(std::string_view s,
+                                         size_t max_len = 4096) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    const size_t n = std::min(s.size(), max_len);
+    std::string out;
+    out.reserve(n + 8);
+    for (size_t i = 0; i < n; ++i) {
+      unsigned char c = static_cast<unsigned char>(s[i]);
+      switch (c) {
+        case '"':
+          out += "\\\"";
+          break;
+        case '\\':
+          out += "\\\\";
+          break;
+        case '\b':
+          out += "\\b";
+          break;
+        case '\f':
+          out += "\\f";
+          break;
+        case '\n':
+          out += "\\n";
+          break;
+        case '\r':
+          out += "\\r";
+          break;
+        case '\t':
+          out += "\\t";
+          break;
+        default:
+          if (c < 0x20u) {
+            out += "\\u00";
+            out.push_back(kHex[(c >> 4) & 0x0Fu]);
+            out.push_back(kHex[c & 0x0Fu]);
+          } else {
+            out.push_back(static_cast<char>(c));
+          }
+          break;
+      }
+    }
+    return out;
+  }
+
   static std::string format_prof_status_json() {
     ProfStatus st = read_prof_status();
     return "{\"is_jemalloc\":" +
@@ -205,7 +249,8 @@ class JemallocHelper {
            ",\"prof_active\":" +
            std::string(st.prof_active ? "true" : "false") +
            ",\"dumps_completed\":" + std::to_string(st.dumps_completed) +
-           ",\"last_dump_path\":\"" + st.last_dump_path + "\"}";
+           ",\"last_dump_path\":\"" + escape_json_bounded(st.last_dump_path) +
+           "\"}";
   }
 
   static void set_mallctl_hook_for_test(MallctlFn fn) {

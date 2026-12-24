@@ -110,9 +110,34 @@ class DiskCacheStore : public ICacheStore {
   // durable `.odcp_crc` sidecar persistence across daemon restarts.
   DiskCacheCrcIndex page_crcs_;
   uint64_t actual_size_ = 0;
+  // P41-14: Save CacheKey components so corruption eviction can reopen
+  // local_store_ cleanly instead of wedging acquire_write_buffer() at -ENOSPC.
+  std::string saved_object_key_;
+  uint64_t saved_size_ = 0;
+  struct timespec saved_mtime_ = {};
+  CompactEtag saved_etag_;
+  bool has_saved_key_ = false;
+  bool reopen_after_evict_locked();
 };
 
+bool DiskCacheStore::reopen_after_evict_locked() {
+  if (!has_saved_key_) return false;
+  CacheKey k{saved_object_key_,
+             saved_etag_.empty() ? nullptr : &saved_etag_,
+             saved_mtime_, saved_size_};
+  return init(k) == 0;
+}
+
 int DiskCacheStore::init(const CacheKey &key) {
+  saved_object_key_.assign(key.object_key.data(), key.object_key.size());
+  saved_size_ = key.size;
+  saved_mtime_ = key.mtime;
+  if (key.etag) {
+    saved_etag_ = *key.etag;
+  } else {
+    saved_etag_.clear();
+  }
+  has_saved_key_ = true;
   auto source_key = make_source_key(key);
   auto cache_key = "/" + cityhash128_base64url(source_key);
   // Split the first 3 characters to construct the prefix directory,
@@ -323,8 +348,9 @@ ssize_t DiskCacheStore::pread(char *buf, off_t offset, size_t count) {
     }
   }
   if (corrupt_detected) {
-    // P20 (P0-6): Evict the corrupted local backing file under WLOCK so
-    // subsequent readers NEVER see unverified corrupted disk bytes.
+    // P20 (P0-6) + P41-14: Evict the corrupted local backing file under WLOCK
+    // and immediately reopen a fresh store so subsequent refills heal cleanly
+    // instead of wedging acquire_write_buffer() on -ENOSPC.
     photon::scoped_rwlock wl(store_lock_, photon::WLOCK);
     page_crcs_.clear_and_unlink_sidecar();
     if (local_store_ != nullptr &&
@@ -334,6 +360,7 @@ ssize_t DiskCacheStore::pread(char *buf, off_t offset, size_t count) {
       release_store();
       DiskCachePageCrcVerifier::global_corrupt_blocks_evicted().fetch_add(
           1, std::memory_order_relaxed);
+      (void)reopen_after_evict_locked();
     }
     return -ENOENT;
   }
@@ -368,9 +395,18 @@ void DiskCacheStore::drop(const CacheKey &key, bool /* force */) {
 }
 
 int DiskCacheStore::acquire_write_buffer(RangeBuffer &range_buffer) {
+  bool need_reopen = false;
   {
     photon::scoped_rwlock l(store_lock_, photon::RLOCK);
-    if (unlikely(local_store_ == nullptr)) {
+    if (likely(local_store_ != nullptr)) {
+      range_buffer.token = local_store_->get_store_key();
+    } else {
+      need_reopen = true;
+    }
+  }
+  if (unlikely(need_reopen)) {
+    photon::scoped_rwlock wl(store_lock_, photon::WLOCK);
+    if (local_store_ == nullptr && !reopen_after_evict_locked()) {
       return -ENOSPC;
     }
     range_buffer.token = local_store_->get_store_key();
@@ -453,6 +489,24 @@ void DiskCacheStore::release_write_buffer(const RangeBuffer &range_buffer,
     LOG_DEBUG("Skip stale disk cache write, offset: `, count: `",
               range_buffer.offset, range_buffer.count);
     return;
+  }
+
+  // P41-14: Always invalidate touched page_crcs_ BEFORE issuing do_pwritev2()
+  // (critical under libaio where serialize_writes_ == false and pread() runs
+  // concurrently under RLOCK!) so a concurrent reader never checks newly
+  // written bytes against a stale prior CRC and triggers false corruption.
+  {
+    constexpr size_t kPg = DiskCachePageCrcVerifier::kDefaultPageSize;
+    const uint64_t start_off = static_cast<uint64_t>(range_buffer.offset);
+    const size_t total_len = buffer.sum();
+    if (total_len > 0) {
+      const uint32_t first_pg = static_cast<uint32_t>(start_off / kPg);
+      const uint32_t last_pg =
+          static_cast<uint32_t>((start_off + total_len - 1) / kPg);
+      for (uint32_t pg = first_pg; pg <= last_pg; ++pg) {
+        page_crcs_.erase(pg);
+      }
+    }
   }
 
   const auto wr_t0 = std::chrono::steady_clock::now();

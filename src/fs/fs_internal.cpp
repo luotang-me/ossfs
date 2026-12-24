@@ -484,6 +484,7 @@ void OssFs::increment_inode_lookupcnt(Inode *inode, uint64_t parent_nodeid,
   }
 
   inode->increment_lookupcnt();
+  persist_mmap_inode_refs(inode);
 }
 
 // Common logic for create, mkdir and symlink.
@@ -871,7 +872,10 @@ void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
         bool suppress_list_attr = false;
         if (child_inode->is_file()) {
           const auto *fi = static_cast<const FileInode *>(child_inode);
-          if (fi->is_dirty || fi->pending_create ||
+          const bool write_pt =
+              (write_mode() == WriteMode::Random && fi->rw_ctx != nullptr &&
+               fi->rw_ctx->write_passthrough_active);
+          if (fi->is_dirty || fi->pending_create || write_pt ||
               (st.st_size == 0 && fi->attr.size > 0 &&
                !fi->hardlink_aliases.empty())) {
             suppress_list_attr = true;
@@ -1008,6 +1012,18 @@ int OssFs::remember_inode_if_needed_with_fill(
       struct stat stbuf;
       memset(&stbuf, 0, sizeof(struct stat));
       child_inode->fill_statbuf(&stbuf);
+      if (child_inode->is_file() && write_mode() == WriteMode::Random) {
+        const auto *fi = static_cast<const FileInode *>(child_inode);
+        if (fi->rw_ctx != nullptr && fi->rw_ctx->write_passthrough_active &&
+            fi->rw_ctx->staging_fd >= 0) {
+          struct stat bst {};
+          if (::fstat(fi->rw_ctx->staging_fd, &bst) == 0) {
+            stbuf.st_size = bst.st_size;
+            stbuf.st_blocks = bst.st_blocks;
+            stbuf.st_mtim = bst.st_mtim;
+          }
+        }
+      }
       r = filler(filler_ctx, child_inode->nodeid, name, &stbuf, offset);
       if (r == 0) {
         if (!odh->erase_pending_fill_nodeids(child_inode->nodeid)) {
@@ -1074,9 +1090,12 @@ int OssFs::refresh_dir_plus(DirInode *parent_inode, OssDirHandle *odh) {
   // for the
   //    rest 75 files, causing a new inode created for the file unlinked in
   //    step 3.
+  const uint64_t snap_ep =
+      parent_inode->name_mutation_epoch.load(std::memory_order_acquire);
   if ((r = odh->refresh_dir(dirty_children)) != 0) {
     return r;
   }
+  odh->record_snapshot_mutation_epoch(snap_ep);
 
   FAULT_INJECTION(FI_Readdir_Delay_Before_Construct, []() {
     std::this_thread::sleep_for(std::chrono::milliseconds(3000));
@@ -1119,11 +1138,27 @@ int OssFs::seek_dir_plus(DirInode *parent_inode, OssDirHandle *odh,
   bool is_offset_tuned = false;
   if (!stateless && !odh->out_of_order(target_offset, &is_offset_tuned)) {
     if (is_offset_tuned) {
-      // TODO: constructing from the cached listing snapshot may resurrect
-      // locally deleted children as ghost inodes if a deletion landed after
-      // the snapshot. Fix with a listing-freshness guard in a future version.
-      // Since the inodes in last_response could have been forgotten, so it's
-      // necessary to construct inodes for them.
+      // P41-10: Listing-freshness guard — if the directory mutated after this
+      // snapshot was taken, refresh instead of constructing ghost inodes from
+      // stale buffered entries!
+      const uint64_t cur_ep =
+          parent_inode->name_mutation_epoch.load(std::memory_order_acquire);
+      if (odh->snapshot_mutation_epoch() != 0 &&
+          odh->snapshot_mutation_epoch() != cur_ep) {
+        r = refresh_dir_plus(parent_inode, odh);
+        if (r < 0) return r;
+        auto ent = odh->get();
+        while (ent && odh->telldir() < target_offset) {
+          if (is_interrupted && is_interrupted(interrupted_ctx)) return -EINTR;
+          bool need_construct = false;
+          r = odh->next(&need_construct);
+          if (r < 0) return r;
+          if (need_construct) construct_inodes_if_needed(parent_inode, odh);
+          odh->increment_fill_cnt();
+          ent = odh->get();
+        }
+        return 0;
+      }
       construct_inodes_if_needed(parent_inode, odh);
     }
 
@@ -1248,6 +1283,11 @@ int OssFs::readdir_fill_plus(DirInode *parent_inode, OssDirHandle *odh,
       // READDIRPLUS entry (`nodeid = 0`, 0 entry/attr TTL) rather than silently
       // dropping the file from `ls`!
       struct stat name_only_st {};
+      // P41-10 (ByteFuse kUnknownInode): Never leave dirent d_ino == 0 on
+      // name-only READDIRPLUS fallback or libc readdir() silently skips the
+      // entry as deleted; keep wire entry_out.nodeid = 0 while stamping
+      // TEMP_NODEID onto dirent.ino.
+      name_only_st.st_ino = TEMP_NODEID;
       name_only_st.st_mode = Attribute::get_default_full_mode(
           Inode::dirent_type_to_inode_type(dent->type()));
       name_only_st.st_size = dent->size();
@@ -1350,6 +1390,9 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
     if (nlookup != 0) {
       std::unique_lock<std::shared_mutex> cl(inode->inode_lock);
       inode->decrement_lookupcnt(nlookup);
+  if (inode->lookup_cnt > 0) {
+    persist_mmap_inode_refs(inode);
+  }
       if (inode->lookup_cnt > 0) {
         std::lock_guard<std::mutex> l(inodes_map_lck_);
         inode->ref_ctr--;
@@ -1531,10 +1574,84 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
       delete inode;
 
       if (recursive) {
-        // Recursively invalidate the ancestors if needed.
-        // We pass parent's nodeid instead of parent inode, so no need to
-        // worry that parent inode might be deleted by other threads
-        try_invalidate_inode(parent_nodeid, 0, true);
+        // P41-13: Iterative ancestor invalidation bounded to 64 levels per
+        // slice to prevent Photon coroutine stack overflow on deep trees!
+        uint64_t next_pid = parent_nodeid;
+        for (int depth = 0; depth < 64 && next_pid != 0 &&
+                            next_pid != static_cast<uint64_t>(kMountPointNodeId);
+             ++depth) {
+          Inode *anc = nullptr;
+          {
+            std::lock_guard<std::mutex> ml(inodes_map_lck_);
+            auto ait = global_inodes_map_.find(next_pid);
+            if (ait == global_inodes_map_.end() || !ait->second) break;
+            anc = ait->second;
+            anc->ref_ctr++;
+          }
+          uint64_t anc_parent_id = 0;
+          {
+            std::shared_lock<std::shared_mutex> al(anc->inode_lock);
+            if (anc->lookup_cnt > 0) {
+              std::lock_guard<std::mutex> ml(inodes_map_lck_);
+              anc->ref_ctr--;
+              break;
+            }
+            anc_parent_id = anc->parent_nodeid;
+          }
+          Inode *anc_parent = nullptr;
+          {
+            auto pref = get_inode_ref(anc_parent_id, InodeRefPathType::kPathTypeNone);
+            anc_parent = pref.inode;
+          }
+          if (!anc_parent) {
+            bool del_anc = false;
+            {
+              std::unique_lock<std::shared_mutex> al(anc->inode_lock);
+              std::lock_guard<std::mutex> ml(inodes_map_lck_);
+              anc->ref_ctr--;
+              if (anc->can_be_invalidated()) {
+                remove_inode_from_global_map(anc->nodeid);
+                del_anc = true;
+              }
+            }
+            if (del_anc) {
+              if (mmap_node_table_) (void)mmap_node_table_->remove_node(anc->nodeid);
+              if (anc->is_dir()) evict_stateless_dir_handle(anc->nodeid);
+              delete anc;
+            }
+            break;
+          }
+          bool del_anc = false;
+          bool cont_up = false;
+          {
+            std::unique_lock<std::shared_mutex> apl(anc_parent->inode_lock);
+            std::unique_lock<std::shared_mutex> al(anc->inode_lock);
+            if (!anc->is_stale && anc->parent_nodeid != anc_parent_id) {
+              std::lock_guard<std::mutex> ml(inodes_map_lck_);
+              anc->ref_ctr--;
+              anc_parent->ref_ctr--;
+              break;
+            }
+            std::lock_guard<std::mutex> ml(inodes_map_lck_);
+            anc->ref_ctr--;
+            if (anc->can_be_invalidated()) {
+              remove_inode_from_global_map(anc->nodeid);
+              if (anc_parent->is_dir()) {
+                static_cast<DirInode *>(anc_parent)
+                    ->erase_child_node(anc->name, anc->nodeid);
+              }
+              del_anc = true;
+            }
+            anc_parent->ref_ctr--;
+            cont_up = (del_anc && anc_parent->ref_ctr == 0);
+          }
+          if (!del_anc) break;
+          if (mmap_node_table_) (void)mmap_node_table_->remove_node(anc->nodeid);
+          if (anc->is_dir()) evict_stateless_dir_handle(anc->nodeid);
+          delete anc;
+          if (!cont_up) break;
+          next_pid = anc_parent_id;
+        }
       }
     }
 
@@ -1588,26 +1705,46 @@ Inode *OssFs::create_new_inode(uint64_t nodeid, std::string_view name,
     inode->set_atime(atime.tv_sec != 0 ? atime : mtime);
   }
 
-  if (mmap_node_table_ && inode) {
-    MmapNodeTable::NodeRecord rec;
-    rec.nodeid = inode->nodeid;
-    rec.parent_nodeid = inode->parent_nodeid;
-    rec.generation = inode->binding_epoch.load(std::memory_order_acquire);
-    rec.size = inode->attr.size;
-    rec.mtime_sec = static_cast<int64_t>(inode->attr.mtime.tv_sec);
-    rec.mtime_nsec = static_cast<int32_t>(inode->attr.mtime.tv_nsec);
-    rec.mode = static_cast<uint32_t>(inode->get_mode());
-    rec.uid = static_cast<uint32_t>(inode->get_uid());
-    rec.gid = static_cast<uint32_t>(inode->get_gid());
-    rec.lookup_cnt = static_cast<uint32_t>(inode->lookup_cnt);
-    rec.open_ref_cnt =
-        static_cast<uint32_t>(inode->open_ref_cnt > 0 ? inode->open_ref_cnt : 0);
-    rec.is_dir = inode->is_dir();
-    rec.name = inode->name;
-    (void)mmap_node_table_->upsert_node(rec, /*sync_wal=*/false);
-  }
-
+  persist_mmap_inode(inode);
   return inode;
+}
+
+void OssFs::persist_mmap_inode(const Inode *inode, bool unlinked_override) {
+  if (!mmap_node_table_ || !inode) return;
+  MmapNodeTable::NodeRecord rec;
+  rec.nodeid = inode->nodeid;
+  rec.parent_nodeid = inode->parent_nodeid;
+  rec.generation = inode->binding_epoch.load(std::memory_order_acquire);
+  rec.size = inode->attr.size;
+  rec.mtime_sec = static_cast<int64_t>(inode->attr.mtime.tv_sec);
+  rec.mtime_nsec = static_cast<int32_t>(inode->attr.mtime.tv_nsec);
+  rec.mode = static_cast<uint32_t>(inode->get_mode());
+  rec.uid = static_cast<uint32_t>(inode->get_uid());
+  rec.gid = static_cast<uint32_t>(inode->get_gid());
+  rec.lookup_cnt = static_cast<uint32_t>(inode->lookup_cnt);
+  rec.open_ref_cnt =
+      static_cast<uint32_t>(inode->open_ref_cnt > 0 ? inode->open_ref_cnt : 0);
+  rec.is_dir = inode->is_dir();
+  rec.is_symlink = inode->is_symlink();
+  rec.unlinked = unlinked_override || inode->is_hidden.load(std::memory_order_acquire);
+  rec.name = inode->name;
+  (void)mmap_node_table_->upsert_node(rec, /*sync_wal=*/false);
+  if (global_meta_store_ && inode->nodeid + 1 > 2) {
+    (void)global_meta_store_->commit_nodeid_upper_bound(inode->nodeid + 1);
+  }
+}
+
+void OssFs::persist_mmap_inode_refs(const Inode *inode) {
+  if (!mmap_node_table_ || !inode) return;
+  (void)mmap_node_table_->update_ref_counts(
+      inode->nodeid, static_cast<uint32_t>(inode->lookup_cnt),
+      static_cast<uint32_t>(inode->open_ref_cnt > 0 ? inode->open_ref_cnt : 0),
+      /*sync_wal=*/false);
+}
+
+void OssFs::persist_mmap_remove_inode(uint64_t nodeid) {
+  if (!mmap_node_table_ || nodeid == 0) return;
+  (void)mmap_node_table_->remove_node(nodeid, /*sync_wal=*/false);
 }
 
 int OssFs::forget_and_insert_to_staged_cache(uint64_t nodeid,
@@ -1622,6 +1759,9 @@ int OssFs::forget_and_insert_to_staged_cache(uint64_t nodeid,
                           "nodeid: `, lookup_cnt: `, which should be >= `",
                           nodeid, inode->lookup_cnt, nlookup);
   inode->decrement_lookupcnt(nlookup);
+  if (inode->lookup_cnt > 0) {
+    persist_mmap_inode_refs(inode);
+  }
 
   auto restore_refctr = [&]() {
     std::lock_guard<std::mutex> l(inodes_map_lck_);
@@ -1855,6 +1995,9 @@ int OssFs::access(uint64_t nodeid, int mask, uid_t caller_uid,
   int r = getattr(nodeid, &stbuf);
   if (r < 0) return r;
   resolve_unresolved_uid_gid(&stbuf, caller_uid, caller_gid);
+  if (is_cloud_drive_mode()) {
+    return check_posix_access(&stbuf, mask, caller_uid, caller_gid);
+  }
   return check_hdfs_access(&stbuf, mask, caller_uid, caller_gid);
 }
 

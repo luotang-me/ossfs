@@ -407,7 +407,7 @@ class S3SseManager {
       buf.append(tmp, static_cast<size_t>(rn));
     }
     ::close(fd);
-    std::memset(tmp, 0, sizeof(tmp));
+    OPENSSL_cleanse(tmp, sizeof(tmp));
     if (read_err || buf.empty()) {
       secure_zeroize_string(buf);
       if (err_out) *err_out = "failed reading SSE-C key file";
@@ -435,7 +435,11 @@ class S3SseManager {
     {
       std::lock_guard<std::mutex> lk(mu_);
       current_ = std::move(snap);
+      last_file_dev_ = st.st_dev;
+      last_file_ino_ = st.st_ino;
       last_file_mtime_ = st.st_mtim;
+      last_file_ctime_ = st.st_ctim;
+      last_file_size_ = st.st_size;
       // P37-13: Clear fail-closed state on successful key reload so a
       // recovered/restored key file unblocks requests without restart!
       fail_closed_ = false;
@@ -449,13 +453,21 @@ class S3SseManager {
   // or SsecRecovery on HTTP 400/403 key-mismatch errors).
   bool maybe_reload_if_changed(std::string *err_out = nullptr) {
     std::string path;
+    dev_t prev_dev = 0;
+    ino_t prev_ino = 0;
     struct timespec prev_mt {};
+    struct timespec prev_ct {};
+    off_t prev_sz = 0;
     bool was_fail_closed = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (key_file_.empty()) return false;
       path = key_file_;
+      prev_dev = last_file_dev_;
+      prev_ino = last_file_ino_;
       prev_mt = last_file_mtime_;
+      prev_ct = last_file_ctime_;
+      prev_sz = last_file_size_;
       was_fail_closed = fail_closed_;
     }
     if (was_fail_closed) {
@@ -479,8 +491,12 @@ class S3SseManager {
     }
     struct stat st {};
     if (::stat(path.c_str(), &st) != 0) return false;
-    if (st.st_mtim.tv_sec == prev_mt.tv_sec &&
-        st.st_mtim.tv_nsec == prev_mt.tv_nsec) {
+    if (st.st_dev == prev_dev && st.st_ino == prev_ino &&
+        st.st_mtim.tv_sec == prev_mt.tv_sec &&
+        st.st_mtim.tv_nsec == prev_mt.tv_nsec &&
+        st.st_ctim.tv_sec == prev_ct.tv_sec &&
+        st.st_ctim.tv_nsec == prev_ct.tv_nsec &&
+        st.st_size == prev_sz) {
       return false;
     }
     return reload_key_file(err_out);
@@ -506,7 +522,11 @@ class S3SseManager {
   std::string expected_md5_;
   bool fail_closed_ = false;
   std::string config_error_;
+  dev_t last_file_dev_ = 0;
+  ino_t last_file_ino_ = 0;
   struct timespec last_file_mtime_ = {};
+  struct timespec last_file_ctime_ = {};
+  off_t last_file_size_ = 0;
   std::atomic<uint64_t> next_version_{1};
   std::atomic<uint64_t> reloads_ok_{0};
   std::atomic<uint64_t> reloads_failed_{0};

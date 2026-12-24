@@ -509,8 +509,12 @@ struct TruncateRewriteContext {
       out.emplace_back("x-amz-storage-class", storage_class);
     }
     for (const auto &kv : user_meta) {
-      if (!keep_mtime && to_lower_ascii(kv.first) == "x-amz-meta-mtime") {
-        continue;
+      if (!keep_mtime) {
+        std::string low = to_lower_ascii(kv.first);
+        if (low == "x-amz-meta-mtime" || low == "x-amz-meta-mtime-ns" ||
+            low == "x-amz-meta-ctime" || low == "x-amz-meta-ctime-ns") {
+          continue;
+        }
       }
       out.push_back(kv);
     }

@@ -326,7 +326,12 @@ again:
                                     static_cast<uint64_t>(offset));
     };
     r = GET_BACKGROUND_OBJ_STORE_AND_PERFORM(fs_, direct_get, 0);
-    if (!is_refill_verify_error(r) && r < 0) {
+    if (r >= 0 && static_cast<size_t>(r) != count) {
+      LOG_ERROR(
+          "direct GET short read for file: `, nodeid: `, offset: `, expected: `, got: `",
+          get_path(), inode_->nodeid, offset, count, r);
+      r = -EIO;
+    } else if (!is_refill_verify_error(r) && r < 0) {
       LOG_ERROR("fail to read file: `, nodeid: `, offset: `, count: `, r: `",
                 get_path(), inode_->nodeid, offset, count, r);
     }
@@ -344,6 +349,10 @@ again:
 }
 
 ssize_t OssCachedReader::pread_rlocked(void *buf, size_t count, off_t offset) {
+  // P41-11: Refresh reader etag_/remote_size_ and drop stale cache when the
+  // inode was refreshed after a mid-read ETag mismatch in WriteMode::Streaming
+  // (previously returned -E_CONTINUE_READ without syncing, causing permanent -EIO).
+  refresh_attr_if_needed_and_drop_cache();
   return -E_CONTINUE_READ;
 }
 
@@ -570,6 +579,12 @@ ssize_t OssCachedReader::do_refill_range(IObjStore *obj_store,
                                    buffer.iovcnt(), refill_off);
     }
     if (got < 0) return got;
+    // P41-11: Never copy uninitialized pool bytes into caller buffer on short GET.
+    if (static_cast<size_t>(got) != refill_size) {
+      LOG_ERROR("short refill GET for `, off `, expected `, got `", get_path(),
+                refill_off, refill_size, got);
+      return -EIO;
+    }
     if (!from_bg_prefetch && got > 0) {
       BandwidthGovernor::global().account_foreground(static_cast<uint64_t>(got));
     }
@@ -1033,17 +1048,43 @@ uint64_t OssCachedReader::get_prefetch_alignment() {
 
 OssDirectReader::OssDirectReader(OssFs *fs, std::string_view path,
                                  FileInode *inode)
-    : OssReader(inode, path), fs_(fs) {}
+    : OssReader(inode, path),
+      fs_(fs),
+      direct_expected_etag_(inode ? inode->etag : CompactEtag{}) {}
+
+void OssDirectReader::refresh_direct_expected_etag() {
+  std::lock_guard<std::mutex> lk(direct_etag_mu_);
+  direct_expected_etag_ = inode_->etag;
+}
 
 ssize_t OssDirectReader::pread_rlocked(void *buf, size_t count, off_t offset) {
   file_size_ = inode_->attr.size;
+  refresh_direct_expected_etag();
   return -E_CONTINUE_READ;
 }
 
 ssize_t OssDirectReader::read_range_from_oss(void *buf, size_t count,
                                              off_t offset) {
-  return OssFileSystem::read_range_from_oss(fs_, get_path(), buf, count,
-                                            offset);
+  CompactEtag expected_etag;
+  {
+    std::lock_guard<std::mutex> lk(direct_etag_mu_);
+    expected_etag = direct_expected_etag_;
+  }
+  std::string response_etag;
+  iovec iov{buf, count};
+  ssize_t r = PERFORM_BACKGROUND_OBJ_REQUEST(
+      fs_, get_object_range, get_path(), &iov, 1, offset, &response_etag);
+  if (r < 0) return r;
+  if (static_cast<size_t>(r) != count) {
+    LOG_ERROR("OssDirectReader short read for `, off `, expected `, got `",
+              get_path(), offset, count, r);
+    return -EIO;
+  }
+  if (!expected_etag.empty() && !response_etag.empty() &&
+      !expected_etag.equals(response_etag)) {
+    return -E_REFILL_ETAG_MISMATCH;
+  }
+  return r;
 }
 
 ssize_t OssDirectReader::pread(void *buf, size_t count, off_t offset) {
@@ -1059,6 +1100,7 @@ ssize_t OssDirectReader::pread(void *buf, size_t count, off_t offset) {
 ssize_t OssAppendableDirectReader::pread_rlocked(void *buf, size_t count,
                                                  off_t offset) {
   file_size_ = inode_->attr.size;
+  refresh_direct_expected_etag();
   if (inode_->is_dirty) {
     auto r = read_from_appendable_dirty_inode(buf, count, offset);
     if (r != -E_NO_DIRTY_DATA) return r;
@@ -1091,6 +1133,7 @@ ssize_t OssRandWriterDirectReader::pread_rlocked(void *buf, size_t count,
                                  offset, inode_->rw_ctx->upload_path);
   }
   file_size_ = inode_->attr.size;
+  refresh_direct_expected_etag();
   return -E_CONTINUE_READ;
 }
 

@@ -3137,6 +3137,8 @@ TEST(CloudDriveStoreTest,
     ASSERT_NE(shared->crypt, nullptr);
     auto raw_api = new_google_drive_api(cfg, shared->tokens, std::move(tr),
                                         shared->provider_shared);
+    static_cast<CloudApiBase *>(raw_api.get())
+        ->set_retry_policy(RetryPolicy{2, 1000, 5000});
     auto crypt_api =
         new_crypt_cloud_drive_api(std::move(raw_api), shared->crypt);
     CloudDriveStore store(shared, std::move(crypt_api), ObjStoreOptions{});

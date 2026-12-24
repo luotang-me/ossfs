@@ -646,6 +646,10 @@ class MetadataWritebackCache {
   MetadataWritebackCache &operator=(const MetadataWritebackCache &) = delete;
 
   void set_full_flush_fn(FullFlushFn fn);
+  void set_retry_base_ms_for_test(uint64_t base_ms) {
+    std::lock_guard<std::mutex> lk(mu_);
+    retry_base_ms_ = std::max<uint64_t>(1, base_ms);
+  }
 
   // Enqueues/coalesces timestamp delta (backward-compatible API).
   bool enqueue_times(const std::string &path, int64_t mtime_ms,
@@ -672,6 +676,7 @@ class MetadataWritebackCache {
   uint64_t current_data_epoch(const std::string &path) const;
 
   int drain_path(const std::string &path);
+  int drain_prefix(const std::string &prefix);
   void retire_path(const std::string &path);
   void relocate_path(const std::string &old_path, const std::string &new_path);
   void relocate_prefix(const std::string &old_prefix,
@@ -713,6 +718,7 @@ class MetadataWritebackCache {
   FlushFn flush_fn_;
   FullFlushFn full_flush_fn_;
   uint64_t flush_delay_ms_;
+  uint64_t retry_base_ms_ = 100ULL;
   uint64_t entry_budget_bytes_;
   uint64_t inflight_budget_bytes_;
 
@@ -725,6 +731,9 @@ class MetadataWritebackCache {
   std::unordered_map<std::string, FullMetaDelta> inflight_meta_;
   std::unordered_map<std::string, uint64_t> data_epochs_;
   std::unordered_map<std::string, int> last_error_;
+  // P41-12: Active retirement tombstones so in-flight jobs that fail
+  // transiently while retire_path() is waiting NEVER resurrect deleted paths!
+  std::unordered_map<std::string, uint64_t> retired_gen_;
   uint64_t entry_bytes_ = 0;
   uint64_t inflight_bytes_ = 0;
   uint64_t next_gen_ = 1;

@@ -29,6 +29,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -635,6 +636,19 @@ struct FileInode final : public Inode {
   // P18 (P1-1): Deferred inherited POSIX.1e access ACL for files created via
   // creat() whose remote object does not exist until first writer flush().
   std::string pending_access_acl;
+  // P41-1: Authoritative check for any deferred POSIX metadata not yet flushed.
+  bool has_pending_meta() const {
+    return has_pending_mode || (has_pending_owner && pending_owner_flags != 0) ||
+           has_pending_mtime || has_pending_atime ||
+           !pending_xattr_ops.empty() || !pending_access_acl.empty();
+  }
+  // P41-1: Inode-owned flush coalescing state (pinned by InodeRef for the
+  // entire duration of fdatasync(), eliminating raw rw_ctx pointer UAF).
+  std::mutex flush_mu;
+  std::condition_variable flush_cv;
+  bool flush_in_progress = false;
+  uint64_t flush_gen = 0;
+  int last_flush_err = 0;
   // P17 (P0-9): True once cold-open has hydrated full POSIX metadata via HEAD
   // (or the file was created locally).
   bool posix_meta_hydrated = false;
@@ -678,7 +692,9 @@ struct FileInode final : public Inode {
   // FUSE_FORGET so deferred creation / xattr / mode state is never silently
   // evicted or dropped before flush/release completes.
   bool can_be_invalidated() const override {
-    if (pending_create || is_dirty || open_ref_cnt > 0) return false;
+    if (pending_create || is_dirty || has_pending_meta() || open_ref_cnt > 0) {
+      return false;
+    }
     return Inode::can_be_invalidated();
   }
 
@@ -855,10 +871,10 @@ struct DirInode final : public Inode {
     return alias_children.empty();
   }
   DirectoryNameCache name_cache;
-  // P38-4 (ByteFuse ObserveName negative-cache fence): Monotonically bumped on
-  // every local child add/erase/alias mutation so a racing remote -ENOENT
-  // cannot poison NegativeCache after a concurrent create/mkdir/rename landed.
-  std::atomic<uint64_t> name_mutation_epoch{0};
+  // P38-4 + P41-10 (ByteFuse ObserveName negative-cache fence): Initialized to
+  // 1 (not 0!) so the very first child mutation in every fresh directory bumps
+  // 1 -> 2 and activates `pre_name_epoch != 0` checks cleanly.
+  std::atomic<uint64_t> name_mutation_epoch{1};
   std::chrono::steady_clock::time_point kernel_readdir_cache_time = {};
   // Fast-path EOF offset cache for stateless FUSE_NO_OPENDIR_SUPPORT reads.
   std::atomic<int64_t> stateless_eof_off{-1};
@@ -908,6 +924,7 @@ struct ParentRef {
 struct ParentRef2 {
   ParentRef ref1;
   ParentRef ref2;
+  int err = 0;
 };
 
 struct DentryView {

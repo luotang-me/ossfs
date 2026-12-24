@@ -73,6 +73,10 @@ void record_fuse_op_latency_us(const char *op, const char *transport,
 void record_io_size_latency_us(uint64_t io_bytes, uint64_t latency_us);
 uint64_t fuse_op_series_overflow_count();
 
+// P43-6: Kubernetes / systemd liveness & readiness probe state for /healthz and /readyz.
+void set_service_ready(bool ready);
+bool is_service_ready();
+
 class MetricHandler : public photon::net::http::HTTPHandler {
  public:
   void failed_resp(photon::net::http::Response &resp, int result = 404);

@@ -2579,7 +2579,14 @@ TEST(CloudDriveApiTest, Batch3_M12_M13_StatelessReaddirPaginationAndInvalidation
 }
 
 TEST(CloudDriveApiTest, Batch3_M14_SmallFilePrefetchAsyncAndWarmNoRescan) {
-  TempDirGuard rc_dir("cd_b3_m14_rc");
+  std::string rc_base =
+      (::access("/dev/shm", W_OK | X_OK) == 0) ? "/dev/shm" : "/tmp";
+  std::string rc_root = rc_base + "/cd_b3_m14_rc_" + std::to_string(::getpid());
+  std::filesystem::create_directories(rc_root);
+  DEFER({
+    std::error_code ec;
+    std::filesystem::remove_all(rc_root, ec);
+  });
   CloudDriveConfig cfg;
   cfg.provider = Provider::kBaidu;
   cfg.client_id = "cid";
@@ -2589,11 +2596,12 @@ TEST(CloudDriveApiTest, Batch3_M14_SmallFilePrefetchAsyncAndWarmNoRescan) {
   cfg.access_token_expiry = time(nullptr) + 3600;
   cfg.download_api = "official";
   cfg.read_cache = true;
-  cfg.read_cache_dir = rc_dir.path() + "/rc";
+  cfg.read_cache_dir = rc_root + "/rc";
   cfg.read_cache_max_bytes = 16ULL * 1024 * 1024;
+  cfg.journal_min_free_bytes = 0;
   cfg.read_cache_block_size = 64ULL * 1024;
   cfg.read_cache_read_ahead = 0;
-  cfg.journal_dir = rc_dir.path() + "/journal";
+  cfg.journal_dir = rc_root + "/journal";
   cfg.small_file_prefetch = true;
   cfg.small_file_prefetch_max_size = 256ULL * 1024;
   cfg.small_file_prefetch_count = 6;

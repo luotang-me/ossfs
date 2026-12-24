@@ -62,6 +62,34 @@ uint64_t calc_random_write_part_size(uint64_t file_size,
   return part_size <= kOssMaxPartSize ? part_size : 0;
 }
 
+uint64_t calc_adaptive_streaming_part_size(uint64_t base_part_size,
+                                           size_t completed_parts) {
+  constexpr uint64_t kMinAdaptiveBasePartSize = 5ULL * 1024 * 1024;
+  constexpr uint64_t kMaxAdaptiveStreamingPartSize = 1024ULL * 1024 * 1024;
+  if (base_part_size < kMinAdaptiveBasePartSize) return base_part_size;
+  uint64_t part_size = base_part_size;
+  uint32_t doublings = 0;
+  if (completed_parts >= 5000) {
+    doublings = 7;
+  } else if (completed_parts >= 3000) {
+    doublings = 6;
+  } else {
+    doublings = static_cast<uint32_t>(completed_parts / 500);
+  }
+  const uint64_t cap = std::min<uint64_t>(
+      kOssMaxPartSize,
+      std::max<uint64_t>(base_part_size, kMaxAdaptiveStreamingPartSize));
+  while (doublings > 0 && part_size < cap) {
+    if (part_size > cap / 2) {
+      part_size = cap;
+      break;
+    }
+    part_size *= 2;
+    --doublings;
+  }
+  return part_size;
+}
+
 int sync_staging_for_upload(int fd, off_t off, size_t len, bool write_through) {
   if (!write_through || len == 0) return 0;
   if (fd < 0) return -EBADF;
@@ -319,7 +347,7 @@ class OssSeqWriter : public OssWriter {
   inline int check_writing_permission();
   inline int check_and_update_write_offset(off_t &offset);
 
-  inline void get_buffer();
+  inline bool get_buffer();
   inline void free_buffer(std::vector<iovec> &buf);
   inline void clear_current_buffer();
   inline bool verify_crc64();
@@ -345,6 +373,9 @@ class OssSeqWriter : public OssWriter {
   virtual size_t get_fault_injection_buffer_index() {
     return 0;
   };
+  virtual uint64_t current_upload_part_size() const {
+    return fs_->options_.upload_buffer_size;
+  }
 
   // We will delay updating current offset until the write actually happens,
   // -1 means not yet written. This is used for operation patterns like
@@ -353,6 +384,7 @@ class OssSeqWriter : public OssWriter {
 
   std::vector<iovec> buffer_;
   size_t buffer_size_ = 0;
+  uint64_t active_buffer_capacity_ = 0;
   // Current buffer index, used for calculating write offset or upload part
   // number.
   size_t buffer_index_ = 0;
@@ -373,6 +405,10 @@ class OssStreamingWriter : public OssSeqWriter {
       : OssSeqWriter(fs, path, inode, flags) {}
 
  private:
+  uint64_t current_upload_part_size() const override {
+    return calc_adaptive_streaming_part_size(fs_->options_.upload_buffer_size,
+                                             buffer_index_);
+  }
   int check_file_size_limit(size_t count) override;
 
   int on_first_write(off_t &offset, size_t &count) override;
@@ -448,6 +484,8 @@ class OssRandomWriter : public OssWriter {
   ssize_t pwrite(size_t count, off_t offset, const void *buf,
                  struct fuse_bufvec *bufv, std::string *wpath) override;
   int flush() override;
+  int flush_unlocked_upload(
+      std::unique_lock<std::shared_mutex> &inode_wlock) override;
   void close() override;
   bool get_is_dirty() override;
   int truncate(uint64_t new_size) override;
@@ -476,8 +514,14 @@ class OssRandomWriter : public OssWriter {
   void publish_refill_clean_chunk_growth();
 
   // ── flush helpers ──
-  int flush_no_multipart(uint64_t file_size);
-  int flush_multipart(uint64_t file_size);
+  int flush_no_multipart(uint64_t file_size,
+                         std::string *new_etag_out = nullptr);
+  int flush_multipart(uint64_t file_size, std::string *new_etag_out = nullptr,
+                      void *preclaimed_upload_ctx = nullptr,
+                      bool preclaimed_reused_preupload = false);
+  int finish_random_flush_commit_locked(uint64_t file_size, int upload_r,
+                                        bool has_pt_stat,
+                                        const struct stat &pt_stat_snapshot);
   int refill_range(uint64_t range_begin, uint64_t range_end,
                    IObjStore *obj_store);
   int refill_clean_chunk(uint64_t pos, uint64_t chunk_end,
@@ -563,10 +607,10 @@ bool OssWriter::flush_pending_access_acl(const std::string &path,
                                          int *err_out) {
   if (err_out) *err_out = 0;
   if (!fs_->is_cloud_drive_mode()) return false;
-  inode_->pending_create = false;
-  // P23 (P0-8) + P34-2 + P37-2: Snapshot deferred chmod/chown/mtime/atime/
-  // xattr/ACL mutations WITHOUT clearing flags before RPC succeeds so transient
-  // errors never permanently drop POSIX attributes.
+  // P23 (P0-8) + P34-2 + P37-2 + P41-1: Snapshot deferred chmod/chown/mtime/
+  // atime/xattr/ACL mutations WITHOUT clearing flags or pending_create before
+  // RPC succeeds so transient errors never silently drop POSIX attributes on
+  // retry.
   const bool need_mode = inode_->has_pending_mode;
   const int oflags = inode_->has_pending_owner ? inode_->pending_owner_flags : 0;
   const bool need_atime = inode_->has_pending_atime;
@@ -577,7 +621,10 @@ bool OssWriter::flush_pending_access_acl(const std::string &path,
   const bool has_any_non_mtime =
       need_mode || oflags != 0 || need_atime || !xattr_ops.empty() ||
       !acl.empty();
-  if (!has_any_non_mtime && !apply_mtime) return false;
+  if (!has_any_non_mtime && !apply_mtime) {
+    inode_->pending_create = false;
+    return false;
+  }
 
   auto is_benign_unsupported = [](int rc) {
     return rc == -ENOSYS || rc == -ENOTSUP || rc == -EOPNOTSUPP;
@@ -629,6 +676,7 @@ bool OssWriter::flush_pending_access_acl(const std::string &path,
 
   int br = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, batch_set_meta, path, upd);
   if (br == 0) {
+    inode_->pending_create = false;
     inode_->has_pending_mode = false;
     inode_->has_pending_owner = false;
     inode_->pending_owner_flags = 0;
@@ -694,26 +742,28 @@ bool OssWriter::flush_pending_access_acl(const std::string &path,
       if (first_err == 0) first_err = orr;
     }
   }
-  if (!xattr_ops.empty()) {
+  if (!coalesced_xattrs.empty()) {
     std::vector<FileInode::PendingXattrOp> remaining_xattrs;
-    for (const auto &op : xattr_ops) {
-      if (op.is_remove) {
+    for (const auto &[k, vr] : coalesced_xattrs) {
+      if (vr.first) {
         int rr = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, remove_xattr, path,
-                                                op.name.c_str());
+                                                k.c_str());
         if (rr < 0 && rr != -ENODATA && !is_benign_unsupported(rr)) {
           LOG_WARN("deferred remove_xattr(`) failed after flush: `, err `",
-                   op.name, path, rr);
-          remaining_xattrs.push_back(op);
+                   k, path, rr);
+          remaining_xattrs.push_back(
+              FileInode::PendingXattrOp{k, {}, 0, /*is_remove=*/true});
           if (first_err == 0) first_err = rr;
         }
       } else {
         int sr = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, set_xattr, path,
-                                                op.name.c_str(), op.value.data(),
-                                                op.value.size(), 0);
+                                                k.c_str(), vr.second.data(),
+                                                vr.second.size(), 0);
         if (sr < 0 && !is_benign_unsupported(sr)) {
           LOG_WARN("deferred set_xattr(`) failed after flush: `, err `",
-                   op.name, path, sr);
-          remaining_xattrs.push_back(op);
+                   k, path, sr);
+          remaining_xattrs.push_back(
+              FileInode::PendingXattrOp{k, vr.second, 0, /*is_remove=*/false});
           if (first_err == 0) first_err = sr;
         }
       }
@@ -926,7 +976,6 @@ ssize_t OssSeqWriter::pwrite(size_t count, off_t offset, const void *buf,
   }
 
   uint64_t buffer_off = buffer_size_;
-  const uint64_t upload_buffer_size = fs_->options_.upload_buffer_size;
 
   r = check_file_size_limit(count);
   if (r < 0) return r;
@@ -934,8 +983,11 @@ ssize_t OssSeqWriter::pwrite(size_t count, off_t offset, const void *buf,
   size_t written = 0;
   while (written < count) {
     if (buffer_.empty()) {
-      get_buffer();
+      if (!get_buffer()) return -ENOMEM;
     }
+    const uint64_t upload_buffer_size =
+        active_buffer_capacity_ > 0 ? active_buffer_capacity_
+                                    : current_upload_part_size();
 
     size_t write_size =
         std::min(count - written, upload_buffer_size - buffer_off);
@@ -986,6 +1038,7 @@ ssize_t OssSeqWriter::pwrite(size_t count, off_t offset, const void *buf,
       r = schedule_upload(++buffer_index_);
       if (r < 0) break;
 
+      active_buffer_capacity_ = 0;
       buffer_size_ = 0;
       buffer_off = 0;
     }
@@ -1053,17 +1106,18 @@ cleanup:
   return r;
 }
 
-void OssSeqWriter::get_buffer() {
-  // TODO: use dynamic buffer size to support large file
-  //       more intelligently.
+bool OssSeqWriter::get_buffer() {
   RELEASE_ASSERT(buffer_.empty());
   RELEASE_ASSERT(fs_->data_buffers_ != nullptr);
   const size_t block_size = fs_->data_buffers_->block_size();
-  const uint64_t buffer_bytes = fs_->options_.upload_buffer_size;
+  const uint64_t buffer_bytes = current_upload_part_size();
   const size_t block_count = (buffer_bytes + block_size - 1) / block_size;
 
   auto blocks = fs_->data_buffers_->allocate_write(block_count);
-  RELEASE_ASSERT(blocks.size() == block_count);
+  if (blocks.size() != block_count) {
+    if (!blocks.empty()) fs_->data_buffers_->deallocate_write(blocks);
+    return false;
+  }
 
   buffer_.reserve(block_count);
   uint64_t remain = buffer_bytes;
@@ -1072,6 +1126,8 @@ void OssSeqWriter::get_buffer() {
     buffer_.push_back({block, seg_len});
     remain -= seg_len;
   }
+  active_buffer_capacity_ = buffer_bytes;
+  return true;
 }
 
 void OssSeqWriter::free_buffer(std::vector<iovec> &buf) {
@@ -1089,6 +1145,7 @@ void OssSeqWriter::clear_current_buffer() {
   if (!buffer_.empty()) {
     free_buffer(buffer_);
     buffer_size_ = 0;
+    active_buffer_capacity_ = 0;
   }
 }
 
@@ -1240,9 +1297,11 @@ void OssStreamingWriter::do_abort_multipart() {
 int OssStreamingWriter::do_upload_empty() {
   iovec iov{nullptr, 0};
   std::string new_etag;
+  mode_t put_mode = inode_->get_mode() & kPermMask;
+  if (put_mode == 0 && !inode_->has_explicit_mode()) put_mode = 0644;
   ssize_t r =
       PERFORM_BACKGROUND_OBJ_REQUEST(fs_, put_object, upload_path_, &iov, 1,
-                                     &expected_crc64_, 0755, &new_etag);
+                                     &expected_crc64_, put_mode, &new_etag);
   if (r < 0) {
     LOG_ERROR("Failed to upload file: `, nodeid: ` r: `", upload_path_,
               inode_->nodeid, r);
@@ -1287,7 +1346,10 @@ int OssStreamingWriter::merge_remote_data_of_normal_object() {
   size_t remain_size = inode_->attr.size % part_size;
   RELEASE_ASSERT(buffer_.empty() && buffer_size_ == 0);
 
-  get_buffer();
+  if (!get_buffer()) {
+    immutable_ = true;
+    return -ENOMEM;
+  }
 
   auto view = build_iov_view(buffer_, 0, remain_size);
 
@@ -1348,9 +1410,11 @@ int OssStreamingWriter::do_upload_buffer() {
     }
   } else {
     std::string new_etag;
+    mode_t put_mode = inode_->get_mode() & kPermMask;
+    if (put_mode == 0 && !inode_->has_explicit_mode()) put_mode = 0644;
     r = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, put_object, upload_path_,
                                        view.data(), iovcnt(view),
-                                       expected_crc64, 0755, &new_etag);
+                                       expected_crc64, put_mode, &new_etag);
     if (r < 0) {
       LOG_ERROR("Failed to upload file: `, nodeid: ` r: `", upload_path_,
                 inode_->nodeid, r);
@@ -1388,14 +1452,44 @@ int OssStreamingWriter::truncate_internal() {
 }
 
 int OssStreamingWriter::check_file_size_limit(size_t count) {
-  // Check if exceeds max part number (10000)
-  uint64_t buffer_off = buffer_size_;
-  const uint64_t upload_buffer_size = fs_->options_.upload_buffer_size;
-  size_t num_new_buffers = (buffer_off + count - 1) / upload_buffer_size;
-  if (kOssMaxPartNumber < buffer_index_ + 1 + num_new_buffers) {
-    LOG_ERROR("file: `, nodeid: ` has already reached the max part number: `",
-              upload_path_, inode_->nodeid, kOssMaxPartNumber);
+  if (count == 0) return 0;
+  constexpr uint64_t kMaxS3ObjectSize = 5ULL * 1024 * 1024 * 1024 * 1024;
+  const uint64_t base_part_size = fs_->options_.upload_buffer_size;
+  if (base_part_size < 5ULL * 1024 * 1024) {
+    // Preserve exact fixed-part-size boundary for small unit-test buffers.
+    uint64_t buffer_off = buffer_size_;
+    size_t num_new_buffers = (buffer_off + count - 1) / base_part_size;
+    if (kOssMaxPartNumber < buffer_index_ + 1 + num_new_buffers) {
+      LOG_ERROR("file: `, nodeid: ` has already reached the max part number: `",
+                upload_path_, inode_->nodeid, kOssMaxPartNumber);
+      return -EFBIG;
+    }
+    return 0;
+  }
+  if (write_off_ >= 0 &&
+      static_cast<uint64_t>(write_off_) + count > kMaxS3ObjectSize) {
+    LOG_ERROR("file: `, nodeid: ` exceeds max 5TiB object size", upload_path_,
+              inode_->nodeid);
     return -EFBIG;
+  }
+  size_t sim_index = buffer_index_;
+  uint64_t sim_off = buffer_size_;
+  uint64_t rem = count;
+  while (rem > 0) {
+    if (sim_index >= static_cast<size_t>(kOssMaxPartNumber)) {
+      LOG_ERROR("file: `, nodeid: ` has already reached the max part number: `",
+                upload_path_, inode_->nodeid, kOssMaxPartNumber);
+      return -EFBIG;
+    }
+    const uint64_t part_cap =
+        (sim_index == buffer_index_ && active_buffer_capacity_ > 0)
+            ? active_buffer_capacity_
+            : calc_adaptive_streaming_part_size(base_part_size, sim_index);
+    const uint64_t avail = (part_cap > sim_off) ? (part_cap - sim_off) : 0;
+    if (rem <= avail) break;
+    rem -= avail;
+    ++sim_index;
+    sim_off = 0;
   }
   return 0;
 }
@@ -1629,7 +1723,7 @@ int OssAppendableWriter::switch_object_type_normal_to_appendable() {
   size_t copy_num_parts = inode_->attr.size / part_size;
 
   RELEASE_ASSERT(buffer_.empty() && buffer_size_ == 0);
-  get_buffer();
+  if (!get_buffer()) return -ENOMEM;
 
   auto background_env =
       fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
@@ -2374,13 +2468,23 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
                   fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
               const bool wt = fs_->options_.staging_write_through;
               OssFs *fs_raw = fs_;
-              t.execute = [sess, bg_ctx, pb, part_sz, p, wt,
-                           fs_raw](std::string *etag_out) -> int {
+              auto pv_ref = inode_->rw_ctx->part_versions;
+              t.execute = [sess, bg_ctx, pb, part_sz, p, wt, fs_raw, pv_ref, ug,
+                           pg](std::string *etag_out) -> int {
                 if (sess->cancelled.load(std::memory_order_acquire)) {
                   return -ECANCELED;
                 }
                 sess->enter_inflight();
                 DEFER(sess->leave_inflight());
+                // P41-11: Enter per-part rewrite barrier BEFORE init_fn AND
+                // re-verify part generation after entering the barrier so a
+                // concurrent pwrite() can never slip past wait_parts_range_inflight()
+                // and mutate staging_fd during upload_part_from_fd()!
+                sess->enter_part_inflight(p);
+                DEFER(sess->leave_part_inflight(p));
+                if (pv_ref && !pv_ref->is_current(p, ug, pg)) {
+                  return -ECANCELED;
+                }
                 void *ctx_ptr = nullptr;
                 int sfd = -1;
                 {
@@ -2398,13 +2502,10 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
                   ctx_ptr = sess->mpu_ctx;
                 }
                 if (!ctx_ptr || sfd < 0 ||
-                    sess->cancelled.load(std::memory_order_acquire)) {
+                    sess->cancelled.load(std::memory_order_acquire) ||
+                    (pv_ref && !pv_ref->is_current(p, ug, pg))) {
                   return -ECANCELED;
                 }
-                // P33-6: Enter per-part rewrite barrier so pwrite/truncate
-                // cannot mutate staging_fd bytes while this upload reads them.
-                sess->enter_part_inflight(p);
-                DEFER(sess->leave_part_inflight(p));
                 std::string srv_etag;
                 int sr = sync_staging_for_upload(
                     sfd, static_cast<off_t>(pb), part_sz, wt);
@@ -2440,20 +2541,26 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
             } else {
               int dup_fd = ::fcntl(staging_fd, F_DUPFD_CLOEXEC, 0);
               if (dup_fd >= 0) {
-                t.execute = [dup_fd, pb, part_sz](std::string *etag_out) -> int {
-                  (void)::posix_fadvise(dup_fd, static_cast<off_t>(pb),
+                // P42-5 / P41: Own dup_fd in a shared_ptr with close deleter so
+                // coalesced/discarded queue tasks never leak the FD.
+                auto owned_fd = std::shared_ptr<int>(
+                    new int(dup_fd), [](int *pfd) {
+                      if (pfd) {
+                        if (*pfd >= 0) ::close(*pfd);
+                        delete pfd;
+                      }
+                    });
+                t.execute = [owned_fd, pb, part_sz](std::string *etag_out) -> int {
+                  (void)::posix_fadvise(*owned_fd, static_cast<off_t>(pb),
                                         static_cast<off_t>(part_sz),
                                         POSIX_FADV_WILLNEED);
-                  ::close(dup_fd);
                   if (etag_out) {
                     *etag_out = "staged:" + std::to_string(pb) + ":" +
                                 std::to_string(part_sz);
                   }
                   return 0;
                 };
-                if (!IdlePreuploadScheduler::global().submit(std::move(t))) {
-                  ::close(dup_fd);
-                }
+                (void)IdlePreuploadScheduler::global().submit(std::move(t));
               }
             }
           }
@@ -2496,7 +2603,43 @@ int OssRandomWriter::flush() {
     }
   }
 
-  if (!inode_->is_dirty) return 0;
+  if (!inode_->is_dirty) {
+    // P41-1: If data already flushed cleanly on an earlier attempt whose
+    // batch_set_meta() failed transiently, retry ONLY the remaining deferred
+    // POSIX metadata instead of short-circuiting and dropping it forever!
+    if (fs_->is_cloud_drive_mode() && inode_->has_pending_meta() &&
+        !inode_->is_stale && !inode_->is_unlinked_tmpfile &&
+        inode_->rw_ctx != nullptr) {
+      bool apply_mtime = inode_->has_pending_mtime;
+      int64_t pending_ms = inode_->pending_mtime_ms;
+      struct timespec pending_ts = inode_->pending_mtime_ts;
+      int meta_err = 0;
+      bool mtime_applied = flush_pending_access_acl(
+          inode_->rw_ctx->upload_path, apply_mtime, pending_ms, &meta_err);
+      if (mtime_applied) {
+        inode_->has_pending_mtime = false;
+      }
+      if (apply_mtime && !mtime_applied && meta_err == 0) {
+        int tr = PERFORM_BACKGROUND_OBJ_REQUEST(
+            fs_, set_times, inode_->rw_ctx->upload_path, pending_ms, pending_ms);
+        if (tr < 0 && tr != -ENOSYS && tr != -ENOTSUP && tr != -EOPNOTSUPP) {
+          meta_err = tr;
+        } else {
+          inode_->has_pending_mtime = false;
+          if (tr == 0) {
+            struct timespec ts =
+                (pending_ts.tv_sec > 0)
+                    ? pending_ts
+                    : timespec{static_cast<time_t>(pending_ms / 1000),
+                               static_cast<long>((pending_ms % 1000) * 1000000LL)};
+            inode_->set_mtime(ts);
+          }
+        }
+      }
+      return meta_err;
+    }
+    return 0;
+  }
 
   if (inode_->is_unlinked_tmpfile && !inode_->is_stale) {
     // Open-unlinked pending_create / O_TMPFILE: keep local staging intact
@@ -2686,7 +2829,13 @@ int OssRandomWriter::flush() {
   int r = (file_size <= fs_->random_write_base_part_size() || !can_multipart)
               ? flush_no_multipart(file_size)
               : flush_multipart(file_size);
+  return finish_random_flush_commit_locked(file_size, r, has_pt_stat,
+                                           pt_stat_snapshot);
+}
 
+int OssRandomWriter::finish_random_flush_commit_locked(
+    uint64_t file_size, int r, bool has_pt_stat,
+    const struct stat &pt_stat_snapshot) {
   // Refill publishers already chained growth into usage, so this last link
   // off the CURRENT cache is normally a no-op; it heals any cache drift and
   // yields the authoritative staging_bytes for the truncate deduction below.
@@ -2717,9 +2866,9 @@ int OssRandomWriter::flush() {
   // (the pre-existing behavior), so warn and continue.
   if (staging_bytes > 0 && !inode_->rw_ctx->write_passthrough_active) {
     if (::ftruncate(inode_->rw_ctx->staging_fd, 0) < 0) {
-      int r = -errno;
+      int tr_err = -errno;
       LOG_WARN("release staging after flush failed: nodeid `, err `",
-               inode_->nodeid, r);
+               inode_->nodeid, tr_err);
     } else {
       fs_->staging_disk_usage_update(staging_bytes, 0);
       inode_->rw_ctx->staging_disk_bytes = 0;
@@ -2771,8 +2920,98 @@ int OssRandomWriter::flush() {
   return meta_err;
 }
 
+// P42-9 (TosFuse off-exclusive-inode_lock flush): Downgrade inode_lock from
+// unique_lock to shared_lock across the WAN upload phase so concurrent pread()
+// and getattr() on the same inode never stall behind multi-second fsync uploads,
+// then re-acquire unique_lock and verify object_epoch before committing clean
+// state and truncating staging_fd.
+int OssRandomWriter::flush_unlocked_upload(
+    std::unique_lock<std::shared_mutex> &inode_wlock) {
+  if (!inode_wlock.owns_lock() || !inode_->rw_ctx ||
+      inode_->rw_ctx->stream_eligible || !inode_->is_dirty ||
+      inode_->is_unlinked_tmpfile || inode_->is_stale ||
+      inode_->rw_ctx->write_passthrough_active) {
+    return flush();
+  }
+
+  const uint64_t file_size = inode_->attr.size;
+  const bool can_multipart =
+      !fs_->is_cloud_drive_mode() ||
+      (fs_->get_obj_store_direct() &&
+       fs_->get_obj_store_direct()->supports_multipart_upload_copy());
+  const bool use_multipart =
+      !(file_size <= fs_->random_write_base_part_size() || !can_multipart);
+
+  // Claim and drain any preupload_session while exclusive inode_wlock is held.
+  void *preclaimed_mpu = nullptr;
+  bool preclaimed_reused = false;
+  if (use_multipart && inode_->rw_ctx->preupload_session) {
+    const uint64_t chunk_size = inode_->rw_ctx->chunks.chunk_size();
+    const uint64_t base_part_size = fs_->random_write_base_part_size();
+    const uint64_t part_size =
+        calc_random_write_part_size(file_size, base_part_size, chunk_size);
+    if (part_size == 0) {
+      LOG_ERROR("flush_multipart: file too large, nodeid `, size `",
+                inode_->nodeid, file_size);
+      return -EFBIG;
+    }
+    auto sess = std::move(inode_->rw_ctx->preupload_session);
+    const bool drained = sess->cancel_and_wait_inflight(5000);
+    if (!drained) {
+      inode_->rw_ctx->preupload_session = std::move(sess);
+      LOG_ERROR("flush_multipart timed out draining preupload_session: nodeid `",
+                inode_->nodeid);
+      return -EBUSY;
+    }
+    if (sess->part_size == part_size &&
+        sess->upload_path == inode_->rw_ctx->upload_path) {
+      preclaimed_mpu = sess->claim_mpu_ctx();
+      if (preclaimed_mpu != nullptr) {
+        preclaimed_reused = true;
+      }
+    }
+  }
+
+  const uint64_t snap_epoch = inode_->current_object_epoch();
+  std::string uploaded_etag;
+  int upload_r = 0;
+
+  // Downgrade to shared_lock during WAN upload; readers & getattr proceed
+  // concurrently while writers/close/truncate remain serialized by shared_lock.
+  inode_wlock.unlock();
+  {
+    std::shared_lock<std::shared_mutex> inode_rlock(inode_->inode_lock);
+    upload_r = use_multipart
+                   ? flush_multipart(file_size, &uploaded_etag, preclaimed_mpu,
+                                     preclaimed_reused)
+                   : flush_no_multipart(file_size, &uploaded_etag);
+  }
+  inode_wlock.lock();
+
+  if (upload_r == 0 && !uploaded_etag.empty()) {
+    inode_->etag.assign(uploaded_etag);
+  }
+  if (!inode_->rw_ctx || inode_->is_stale) {
+    return upload_r;
+  }
+  // If a writer raced into the tiny downgrade->upgrade gap and mutated staging,
+  // keep the newer dirty state intact instead of truncating staging_fd!
+  if (inode_->current_object_epoch() != snap_epoch) {
+    if (upload_r < 0) return upload_r;
+    int64_t pre_bytes = inode_->rw_ctx->staging_disk_bytes;
+    int64_t staging_bytes = refresh_staging_bytes();
+    fs_->staging_disk_usage_update(pre_bytes, staging_bytes);
+    return 0;
+  }
+
+  struct stat unused_pt_stat {};
+  return finish_random_flush_commit_locked(file_size, upload_r,
+                                           /*has_pt_stat=*/false,
+                                           unused_pt_stat);
+}
+
 bool OssRandomWriter::get_is_dirty() {
-  return inode_->is_dirty;
+  return inode_->is_dirty || inode_->has_pending_meta();
 }
 
 void OssRandomWriter::mark_dirty() {
@@ -2836,10 +3075,14 @@ int OssRandomWriter::reserve_randwrite_disk_budget(uint64_t bytes,
   if (sq.snapshot().active_mounts > 0) {
     const uint64_t mid = SharedPrefetchPool::mount_id_for_ptr(fs_);
     const std::string mount_qid = "rw-" + std::to_string(mid);
-    (void)sq.join(mount_qid, [](SharedStagingQuota::EvictPhase phase,
-                                uint64_t target_bytes) -> uint64_t {
+    OssFs *fs_ptr = fs_;
+    (void)sq.join(mount_qid, [fs_ptr](SharedStagingQuota::EvictPhase phase,
+                                      uint64_t target_bytes) -> uint64_t {
       if (phase == SharedStagingQuota::EvictPhase::kClean) {
         return SharedPrefetchPool::global().evict_clean_bytes(target_bytes);
+      }
+      if (phase == SharedStagingQuota::EvictPhase::kDirty && fs_ptr) {
+        return fs_ptr->evict_largest_dirty_staging_bytes(target_bytes);
       }
       return 0;
     });
@@ -3091,6 +3334,17 @@ int OssRandomWriter::fallocate_mode(int mode, off_t offset, off_t length) {
     }
   }
 
+  if (ctx->write_passthrough_active && ctx->staging_fd >= 0) {
+    // P41-11: Reconcile kernel write-passthrough size before computing old_size.
+    struct stat pt_st {};
+    if (::fstat(ctx->staging_fd, &pt_st) == 0) {
+      const uint64_t pt_sz = static_cast<uint64_t>(pt_st.st_size);
+      if (pt_sz != inode_->attr.size) {
+        inode_->set_size(pt_sz);
+      }
+    }
+  }
+
   const uint64_t old_size = inode_->attr.size;
   const uint64_t cs = ctx->chunks.chunk_size();
 
@@ -3169,6 +3423,12 @@ int OssRandomWriter::fallocate_mode(int mode, off_t offset, off_t length) {
                   inode_->nodeid);
         return -EBUSY;
       }
+    } else if (pre_part_sz > 0 && mod_end > mod_start) {
+      // P41-11: Also wait on overlapping in-flight pre-uploaded parts during
+      // extending fallocate(mode=0) before mutating staging_fd!
+      const uint32_t fp = static_cast<uint32_t>(mod_start / pre_part_sz) + 1u;
+      const uint32_t lp = static_cast<uint32_t>((mod_end - 1) / pre_part_sz) + 1u;
+      ctx->preupload_session->wait_parts_range_inflight(fp, lp);
     }
   }
 
@@ -3247,6 +3507,7 @@ int OssRandomWriter::fallocate_mode(int mode, off_t offset, off_t length) {
   struct timespec now {};
   clock_gettime(CLOCK_REALTIME, &now);
   inode_->set_mtime(now);
+  inode_->has_pending_mtime = false;
   inode_->renew_object_epoch();
   mark_dirty();
   SharedPrefetchPool::global().invalidate_path(
@@ -3341,10 +3602,16 @@ int OssRandomWriter::fetch_chunks(const std::vector<uint64_t> &cids) {
       return 0;
     }
 
+    std::string pinned_etag_str;
+    const std::string *pinned_etag = nullptr;
+    if (!inode_->etag.empty()) {
+      pinned_etag_str = inode_->etag.to_string();
+      pinned_etag = &pinned_etag_str;
+    }
     ssize_t r = PERFORM_BACKGROUND_OBJ_REQUEST(
         fs_, get_object_range_to_fd, inode_->rw_ctx->upload_path,
         inode_->rw_ctx->staging_fd, static_cast<off_t>(chunk_begin),
-        static_cast<off_t>(chunk_begin), want);
+        static_cast<off_t>(chunk_begin), want, pinned_etag);
     FAULT_INJECTION(FI_RandomWrite_Get_Chunk_Fail, [&]() { r = -EIO; });
     if (r < 0) {
       // clang-format off
@@ -3353,6 +3620,14 @@ int OssRandomWriter::fetch_chunks(const std::vector<uint64_t> &cids) {
           inode_->nodeid, cid, r);
       // clang-format on
       return static_cast<int>(r);
+    }
+    // P41-11: Reject short/0-byte remote reads instead of marking chunk loaded
+    // with trailing zeros that silently corrupt the file on flush!
+    if (static_cast<size_t>(r) != want) {
+      LOG_ERROR(
+          "fetch_chunks: short read, nodeid: `, cid: `, expected: `, got: `",
+          inode_->nodeid, cid, want, r);
+      return -EIO;
     }
     {
       SCOPED_LOCK(refill_clean_chunk_growth_mtx_);
@@ -3485,14 +3760,26 @@ int OssRandomWriter::refill_clean_chunk(uint64_t pos, uint64_t chunk_end,
     return 0;
   }
 
+  std::string pinned_etag_str;
+  const std::string *pinned_etag = nullptr;
+  if (!inode_->etag.empty()) {
+    pinned_etag_str = inode_->etag.to_string();
+    pinned_etag = &pinned_etag_str;
+  }
   ssize_t got = obj_store->get_object_range_to_fd(
       ctx->upload_path, ctx->staging_fd, static_cast<off_t>(pos),
-      static_cast<off_t>(pos), count);
+      static_cast<off_t>(pos), count, pinned_etag);
   publish_refill_clean_chunk_growth();
   if (got < 0) {
     LOG_ERROR("refill: get_object_range failed, nodeid `, off `, r `",
               inode_->nodeid, pos, got);
     return static_cast<int>(got);
+  }
+  // P41-11: Reject short/0-byte clean refills instead of uploading zeros!
+  if (static_cast<size_t>(got) != count) {
+    LOG_ERROR("refill: short read, nodeid `, off `, expected `, got `",
+              inode_->nodeid, pos, count, got);
+    return -EIO;
   }
   if (full_chunk) {
     SCOPED_LOCK(refill_clean_chunk_growth_mtx_);
@@ -3520,7 +3807,8 @@ int OssRandomWriter::refill_range(uint64_t range_begin, uint64_t range_end,
 }
 
 // Single-shot PUT for files that fit in one multipart part.
-int OssRandomWriter::flush_no_multipart(uint64_t file_size) {
+int OssRandomWriter::flush_no_multipart(uint64_t file_size,
+                                        std::string *new_etag_out) {
   auto bg_ctx = fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store_env_next();
   std::string new_etag;
   int r = bg_ctx.executor->perform([&]() {
@@ -3554,17 +3842,28 @@ int OssRandomWriter::flush_no_multipart(uint64_t file_size) {
     LOG_ERROR("flush_no_multipart: failed, nodeid `, size `, r `",
               inode_->nodeid, file_size, r);
   } else if (!new_etag.empty()) {
-    inode_->etag.assign(new_etag);
+    if (new_etag_out) {
+      *new_etag_out = std::move(new_etag);
+    } else {
+      inode_->etag.assign(new_etag);
+    }
   }
   return r;
 }
 
-int OssRandomWriter::flush_multipart(uint64_t file_size) {
+int OssRandomWriter::flush_multipart(uint64_t file_size,
+                                     std::string *new_etag_out,
+                                     void *preclaimed_upload_ctx,
+                                     bool preclaimed_reused_preupload) {
   const uint64_t chunk_size = inode_->rw_ctx->chunks.chunk_size();
   const uint64_t base_part_size = fs_->random_write_base_part_size();
   const uint64_t part_size =
       calc_random_write_part_size(file_size, base_part_size, chunk_size);
   if (part_size == 0) {
+    if (preclaimed_upload_ctx != nullptr) {
+      (void)PERFORM_BACKGROUND_OBJ_REQUEST(fs_, abort_multipart_upload,
+                                           preclaimed_upload_ctx);
+    }
     LOG_ERROR("flush_multipart: file too large, nodeid `, size `",
               inode_->nodeid, file_size);
     return -EFBIG;
@@ -3576,13 +3875,21 @@ int OssRandomWriter::flush_multipart(uint64_t file_size) {
         inode_->nodeid, file_size, part_size);
   }
 
-  void *upload_ctx = nullptr;
-  bool reused_preupload_session = false;
-  if (inode_->rw_ctx->preupload_session) {
+  void *upload_ctx = preclaimed_upload_ctx;
+  bool reused_preupload_session = preclaimed_reused_preupload;
+  if (upload_ctx == nullptr && !new_etag_out &&
+      inode_->rw_ctx->preupload_session) {
     auto sess = std::move(inode_->rw_ctx->preupload_session);
     const bool drained = sess->cancel_and_wait_inflight(5000);
-    if (drained &&
-        sess->part_size == part_size &&
+    if (!drained) {
+      // P41-11: NEVER proceed to flush + ftruncate(staging_fd, 0) while a
+      // background pre-upload worker is still reading staging_fd!
+      inode_->rw_ctx->preupload_session = std::move(sess);
+      LOG_ERROR("flush_multipart timed out draining preupload_session: nodeid `",
+                inode_->nodeid);
+      return -EBUSY;
+    }
+    if (sess->part_size == part_size &&
         sess->upload_path == inode_->rw_ctx->upload_path) {
       upload_ctx = sess->claim_mpu_ctx();
       if (upload_ctx != nullptr) {
@@ -3643,8 +3950,11 @@ int OssRandomWriter::flush_multipart(uint64_t file_size) {
           committed_et.compare(0, 7, "staged:") != 0 &&
           direct_store->get_multipart_part_etag(upload_ctx, pnum, &srv_et) &&
           srv_et == committed_et) {
-        // P17 (P0-3): Reuse unchanged background pre-uploaded part ETag!
-        inode_->rw_ctx->preupload_reused_parts++;
+        // P17 (P0-3) + P42-9: Reuse unchanged background pre-uploaded part ETag.
+        {
+          SCOPED_LOCK(refill_clean_chunk_growth_mtx_);
+          inode_->rw_ctx->preupload_reused_parts++;
+        }
         continue;
       }
     }
@@ -3695,7 +4005,11 @@ int OssRandomWriter::flush_multipart(uint64_t file_size) {
     goto cleanup;
   }
   if (!new_etag.empty()) {
-    inode_->etag.assign(new_etag);
+    if (new_etag_out) {
+      *new_etag_out = std::move(new_etag);
+    } else {
+      inode_->etag.assign(new_etag);
+    }
   }
   return 0;
 

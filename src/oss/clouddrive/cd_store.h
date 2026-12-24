@@ -422,8 +422,9 @@ class CloudDriveStore : public IObjStore {
                            int iovcnt, off_t offset,
                            std::string *response_etag = nullptr) override;
 
-  ssize_t get_object_range_to_fd(std::string_view path, int fd, off_t fd_offset,
-                                 off_t obj_offset, size_t count) override;
+  ssize_t get_object_range_to_fd(
+      std::string_view path, int fd, off_t fd_offset, off_t obj_offset,
+      size_t count, const std::string *expected_etag = nullptr) override;
 
   ssize_t put_object(std::string_view path, const struct iovec *iov, int iovcnt,
                      uint64_t *expected_crc64 = nullptr, mode_t mode = 0755,

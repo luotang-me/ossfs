@@ -20,9 +20,12 @@ import glob
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
-from typing import Any, Dict, List, Tuple
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 # Mainline Linux <linux/vduse.h>:
 #   #define VDUSE_BASE 0x81
@@ -61,20 +64,59 @@ def destroy_vduse_device_ioctl(device: str,
 
 
 def run_cmd(argv: List[str], timeout: float = 5.0) -> Dict[str, Any]:
+    """Run subprocess immune to kernel D-state hangs (never blocks on pipes/wait)."""
+    stdout_fp = None
+    stderr_fp = None
     try:
-        p = subprocess.run(
+        stdout_fp = tempfile.TemporaryFile(mode="w+b")
+        stderr_fp = tempfile.TemporaryFile(mode="w+b")
+        proc = subprocess.Popen(
             argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout,
-            check=False,
+            stdout=stdout_fp,
+            stderr=stderr_fp,
+            start_new_session=True,
         )
-        return {"rc": p.returncode, "stdout": p.stdout.strip(), "stderr": p.stderr.strip()}
     except FileNotFoundError:
+        if stdout_fp:
+            stdout_fp.close()
+        if stderr_fp:
+            stderr_fp.close()
         return {"rc": 127, "stdout": "", "stderr": f"command not found: {argv[0]}"}
-    except subprocess.TimeoutExpired:
-        return {"rc": 124, "stdout": "", "stderr": "timeout"}
+    except OSError as exc:
+        if stdout_fp:
+            stdout_fp.close()
+        if stderr_fp:
+            stderr_fp.close()
+        return {"rc": 1, "stdout": "", "stderr": str(exc)}
+
+    deadline = time.monotonic() + max(0.05, timeout)
+    rc: Optional[int] = None
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            break
+        if time.monotonic() >= deadline:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            stdout_fp.close()
+            stderr_fp.close()
+            return {"rc": 124, "stdout": "", "stderr": "timeout (child may be in D-state)"}
+        time.sleep(0.02)
+
+    try:
+        stdout_fp.seek(0)
+        stderr_fp.seek(0)
+        out_txt = stdout_fp.read().decode("utf-8", errors="replace").strip()
+        err_txt = stderr_fp.read().decode("utf-8", errors="replace").strip()
+        return {"rc": rc, "stdout": out_txt, "stderr": err_txt}
+    finally:
+        stdout_fp.close()
+        stderr_fp.close()
 
 
 def loaded_modules() -> Dict[str, bool]:

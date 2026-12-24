@@ -3,17 +3,21 @@ set(actually_built)
 function(build_from_src [dep])
 
   if (dep STREQUAL "gflags")
+    if (CMAKE_BUILD_TYPE STREQUAL "Debug")
+      set(POSTFIX "_debug")
+    else()
+      set(POSTFIX "")
+    endif ()
     ExternalProject_Add(
             gflags
             URL ${GFLAGS_SOURCE}
             URL_MD5 400fc3ef65a56f73d390778da0c15cb0
+            UPDATE_DISCONNECTED ON
             CMAKE_ARGS ${_OSSFS_CCACHE_CMAKE_ARGS} -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_TESTING=OFF
             BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> -- -j${_OSSFS_EXTPROJ_JOBS}
             INSTALL_COMMAND ""
+            BUILD_BYPRODUCTS "<BINARY_DIR>/lib/libgflags${POSTFIX}.a"
     )
-    if (CMAKE_BUILD_TYPE STREQUAL "Debug")
-      set(POSTFIX "_debug")
-    endif ()
     ExternalProject_Get_Property(gflags BINARY_DIR)
     set(GFLAGS_INCLUDE_DIRS ${BINARY_DIR}/include PARENT_SCOPE)
     set(GFLAGS_LIBRARIES ${BINARY_DIR}/lib/libgflags${POSTFIX}.a PARENT_SCOPE)
@@ -23,9 +27,11 @@ function(build_from_src [dep])
             googletest
             URL ${GOOGLETEST_SOURCE}
             URL_MD5 ae87634285dbe148a7abc6d19c4c05bd
+            UPDATE_DISCONNECTED ON
             CMAKE_ARGS ${_OSSFS_CCACHE_CMAKE_ARGS} -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} -DCMAKE_CXX_STANDARD=17 -DINSTALL_GTEST=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON
             BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> -- -j${_OSSFS_EXTPROJ_JOBS}
             INSTALL_COMMAND ""
+            BUILD_BYPRODUCTS "<BINARY_DIR>/lib/libgmock.a" "<BINARY_DIR>/lib/libgtest.a"
     )
     ExternalProject_Get_Property(googletest SOURCE_DIR)
     ExternalProject_Get_Property(googletest BINARY_DIR)
@@ -50,8 +56,9 @@ function(build_from_src [dep])
             UPDATE_DISCONNECTED ON
             BUILD_IN_SOURCE ON
             CONFIGURE_COMMAND ./config -fPIC --prefix=${BINARY_DIR} --openssldir=${BINARY_DIR} --libdir=lib enable-ktls no-shared no-tests
-            BUILD_COMMAND $(MAKE) -j${_OSSFS_EXTPROJ_JOBS} build_libs
+            BUILD_COMMAND make -j${_OSSFS_EXTPROJ_JOBS} build_libs
             INSTALL_COMMAND sh -c "${install_cmd}"
+            BUILD_BYPRODUCTS "${BINARY_DIR}/lib/libssl.a" "${BINARY_DIR}/lib/libcrypto.a"
             LOG_CONFIGURE ON
             LOG_BUILD ON
             LOG_INSTALL ON
@@ -71,8 +78,9 @@ function(build_from_src [dep])
             UPDATE_DISCONNECTED ON
             BUILD_IN_SOURCE ON
             CONFIGURE_COMMAND ""
-            BUILD_COMMAND $(MAKE) prefix=${BINARY_DIR} install
+            BUILD_COMMAND make prefix=${BINARY_DIR} install
             INSTALL_COMMAND ""
+            BUILD_BYPRODUCTS "${BINARY_DIR}/lib/libaio.a"
     )
     set(AIO_INCLUDE_DIRS ${BINARY_DIR}/include PARENT_SCOPE)
     set(AIO_LIBRARIES ${BINARY_DIR}/lib/libaio.a PARENT_SCOPE)
@@ -87,8 +95,9 @@ function(build_from_src [dep])
             BUILD_IN_SOURCE ON
             PATCH_COMMAND touch aclocal.m4 configure Makefile.in src/Makefile.in config.h.in
             CONFIGURE_COMMAND ./configure --build=${ARCH}-unknown-linux-gnu --prefix=${BINARY_DIR} --disable-shared
-            BUILD_COMMAND $(MAKE) all CXXFLAGS=-g\ -O3\ -fPIC
-            INSTALL_COMMAND $(MAKE) install
+            BUILD_COMMAND make -j${_OSSFS_EXTPROJ_JOBS} all CXXFLAGS=-g\ -O3\ -fPIC
+            INSTALL_COMMAND make install
+            BUILD_BYPRODUCTS "${BINARY_DIR}/lib/libcityhash.a"
             LOG_CONFIGURE ON
             LOG_BUILD ON
             LOG_INSTALL ON

@@ -16,7 +16,10 @@
 
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <limits>
+#include <mutex>
 #include <vector>
 
 #include "mem_pool.h"
@@ -41,7 +44,16 @@ class SharedDataBufferPool : public FixedBlockMemoryPool {
   // Read share against the read quota, not against the whole pool.
   double read_usage_ratio();
 
-  // Exempt from the read quota and from the capacity.
+  // P41-13: Optional hard ceiling + cooperative backpressure on dirty write
+  // buffers (defaults to SIZE_MAX when unset so legacy unbounded callers keep
+  // working while bounded deployments avoid host/cgroup OOM).
+  void set_write_hard_limit_blocks(size_t max_write_blocks,
+                                   uint64_t wait_timeout_ms = 5000) {
+    SCOPED_LOCK(lock_);
+    write_hard_limit_blocks_ = max_write_blocks;
+    write_wait_timeout_ms_ = wait_timeout_ms;
+  }
+
   std::vector<char *> allocate_write(size_t count);
 
   void deallocate_write(const std::vector<char *> &addresses);
@@ -51,6 +63,10 @@ class SharedDataBufferPool : public FixedBlockMemoryPool {
  private:
   const size_t read_quota_blocks_ = std::numeric_limits<size_t>::max();
   size_t write_used_ = 0;
+  size_t write_hard_limit_blocks_ = std::numeric_limits<size_t>::max();
+  uint64_t write_wait_timeout_ms_ = 5000;
+  std::mutex write_wait_mu_;
+  std::condition_variable write_wait_cv_;
 
   friend class ::FixedMemoryPoolTest;
 };

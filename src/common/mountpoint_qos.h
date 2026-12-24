@@ -115,6 +115,12 @@ class MountpointQosController {
   void acquire_dual(Dim iops_dim, uint64_t iops_cost, Dim bw_dim,
                     uint64_t bytes);
 
+  // P42-4: Lock-free non-blocking dual-dimension fast-path check; returns true
+  // if admitted immediately (tokens available & no queued waiters), or false
+  // if caller should offload to `acquire_dual_async` / `dispatch_data_op`.
+  bool try_acquire_dual_fast(Dim iops_dim, uint64_t iops_cost, Dim bw_dim,
+                             uint64_t bytes);
+
   // P21 (P1-11): Non-blocking timerfd-driven QoS acquisition. Immediately
   // invokes `on_admitted()` when tokens are available, or schedules a
   // timerfd continuation on `MountpointQosWorker` without blocking the calling
@@ -151,6 +157,9 @@ class MountpointQosController {
     std::atomic<uint64_t> tokens{0};
     std::atomic<uint64_t> last_refill_ns{0};
     std::atomic<uint64_t> throttled{0};
+    // P42-4: Active waiter count for FIFO anti-starvation gating so small IOs
+    // cannot barge ahead and starve queued large IOs.
+    std::atomic<uint32_t> pending_waiters{0};
   };
 
   void acquire_single_async_impl(Dim d, uint64_t cost,

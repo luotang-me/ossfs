@@ -196,6 +196,42 @@ class DiskCachePageCrcVerifier {
     out.append(kCrcSidecarSuffix);
     return out;
   }
+
+  // P41-14: Sweep orphan `.odcp_crc` sidecars in `<cache_dir>/cache-crc/`
+  // whose backing file in `<cache_dir>/cache-data/` was evicted by Photon LRU.
+  static size_t sweep_orphan_sidecars(const std::string &cache_dir,
+                                      size_t max_delete = 4096) {
+    if (cache_dir.empty() || max_delete == 0) return 0;
+    std::string crc_root = cache_dir;
+    if (!crc_root.empty() && crc_root.back() != '/') crc_root.push_back('/');
+    std::string data_root = crc_root + "cache-data";
+    crc_root += kCrcSidecarSubDir;
+    std::error_code ec;
+    if (!std::filesystem::exists(crc_root, ec)) return 0;
+    const size_t suffix_len = std::strlen(kCrcSidecarSuffix);
+    size_t deleted = 0;
+    std::filesystem::recursive_directory_iterator it(
+        crc_root, std::filesystem::directory_options::skip_permission_denied, ec);
+    std::filesystem::recursive_directory_iterator end;
+    for (; !ec && it != end && deleted < max_delete; it.increment(ec)) {
+      if (!it->is_regular_file(ec)) continue;
+      std::string full = it->path().string();
+      if (full.size() <= crc_root.size() + suffix_len) continue;
+      if (full.compare(full.size() - suffix_len, suffix_len, kCrcSidecarSuffix) != 0) {
+        continue;
+      }
+      std::string rel = full.substr(crc_root.size(),
+                                    full.size() - crc_root.size() - suffix_len);
+      std::string data_file = data_root + rel;
+      std::error_code dec;
+      if (!std::filesystem::exists(data_file, dec)) {
+        if (::unlink(full.c_str()) == 0) {
+          deleted++;
+        }
+      }
+    }
+    return deleted;
+  }
 };
 
 // P20 (P0-6): Bounded-LRU per-page dual-CRC32C index with durable on-disk

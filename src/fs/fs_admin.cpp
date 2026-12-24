@@ -22,6 +22,7 @@
 #include "common/failpoint.h"
 #include "common/jemalloc_helper.h"
 #include "common/live_config.h"
+#include "common/mount_record_store.h"
 #include "common/mount_tracer.h"
 #include "common/mountpoint_qos.h"
 #include "common/multi_mount_control_plane.h"
@@ -480,22 +481,111 @@ std::string OssFs::process_uds_request(std::string_view action,
     } else if (p == "start" || p == "on") {
       bool ok = JemallocHelper::set_prof_active(true, &err);
       return std::string("{\"ok\":") + (ok ? "true" : "false") +
-             ",\"error\":\"" + err + "\",\"status\":" +
-             JemallocHelper::format_prof_status_json() + "}";
+             ",\"error\":\"" + JemallocHelper::escape_json_bounded(err) +
+             "\",\"status\":" + JemallocHelper::format_prof_status_json() + "}";
     } else if (p == "stop" || p == "off") {
       bool ok = JemallocHelper::set_prof_active(false, &err);
       return std::string("{\"ok\":") + (ok ? "true" : "false") +
-             ",\"error\":\"" + err + "\",\"status\":" +
-             JemallocHelper::format_prof_status_json() + "}";
+             ",\"error\":\"" + JemallocHelper::escape_json_bounded(err) +
+             "\",\"status\":" + JemallocHelper::format_prof_status_json() + "}";
     } else if (p.rfind("dump", 0) == 0) {
       std::string path = (p.size() > 5) ? p.substr(5) : std::string();
       std::string actual;
       bool ok = JemallocHelper::dump_heap_profile(path, &actual, &err);
       return std::string("{\"ok\":") + (ok ? "true" : "false") +
-             ",\"path\":\"" + actual + "\",\"error\":\"" + err +
+             ",\"path\":\"" + JemallocHelper::escape_json_bounded(actual) +
+             "\",\"error\":\"" + JemallocHelper::escape_json_bounded(err) +
              "\",\"status\":" + JemallocHelper::format_prof_status_json() + "}";
     }
     return "{\"error\":\"usage: cd-mem-prof <status|start|stop|dump [path]>\"}";
+  } else if (action == "cd-premount") {
+    // P43-5: Wire PreMountGuardFs + MultiMountControlPlane warm-pool premount.
+    std::istringstream iss{std::string(param)};
+    std::string slot_id, mp, placeholder;
+    int raw_fd = -1;
+    iss >> slot_id >> mp >> placeholder;
+    if (slot_id.empty() || mp.empty()) {
+      return "{\"error\":\"usage: cd-premount <slot_id> <mountpoint> [placeholder_dir]\"}";
+    }
+    bool added = MultiMountControlPlane::global().premount_raw_fuse(
+        slot_id, mp, raw_fd, FuseTransportKind::kNativeFuse);
+    uint64_t wire_ino = 0;
+    int prc = 0;
+    if (!placeholder.empty()) {
+      prc = premount_guard_.mkdir_placeholder(1, placeholder, 0755, &wire_ino);
+    }
+    return std::string("{\"ok\":") + (added ? "true" : "false") +
+           ",\"slot_id\":\"" + MultiMountControlPlane::escape_json_bounded(slot_id) +
+           "\",\"placeholder_rc\":" + std::to_string(prc) +
+           ",\"wire_ino\":" + std::to_string(wire_ino) + "}";
+  } else if (action == "cd-switch-backend") {
+    // P43-5: Two-phase PreMountGuardFs freeze -> activate_backend -> switch_backend.
+    std::istringstream iss{std::string(param)};
+    std::string slot_id, backend, bucket;
+    iss >> slot_id >> backend >> bucket;
+    if (slot_id.empty() || backend.empty()) {
+      return "{\"error\":\"usage: cd-switch-backend <slot_id> <backend> [bucket]\"}";
+    }
+    MultiMountControlPlane::MountSpec spec;
+    spec.mount_id = slot_id;
+    spec.backend = backend;
+    spec.bucket = bucket;
+    std::string err;
+    int rc = MultiMountControlPlane::global().switch_backend(
+        slot_id, spec,
+        [this](const std::string &, int, const MultiMountControlPlane::MountSpec &,
+               std::string *bind_err) -> int {
+          if (premount_guard_.phase() == PreMountGuardFs::Phase::kGuardActive) {
+            int fr = premount_guard_.begin_freeze();
+            if (fr != 0) {
+              if (bind_err) *bind_err = "premount freeze failed";
+              return fr;
+            }
+            int ar = premount_guard_.activate_backend(
+                [this](const std::string &rel, uint64_t *bino) -> int {
+                  uint64_t nid = 0;
+                  struct stat st {};
+                  int lr = lookup(kMountPointNodeId, rel, &nid, &st);
+                  if (lr == 0 && bino) *bino = nid;
+                  return lr;
+                });
+            if (ar != 0) {
+              premount_guard_.rollback_freeze();
+              if (bind_err) *bind_err = "premount activate_backend failed";
+              return ar;
+            }
+          }
+          return 0;
+        },
+        &err);
+    return std::string("{\"ok\":") + (rc == 0 ? "true" : "false") +
+           ",\"rc\":" + std::to_string(rc) + ",\"mapped_proxy_inodes\":" +
+           std::to_string(premount_guard_.node_id_proxy().mapped_entries()) +
+           ",\"error\":\"" + MultiMountControlPlane::escape_json_bounded(err) +
+           "\"}";
+  } else if (action == "cd-recover-mounts") {
+    // P43-5: Recover persisted mount specs newest-first via MultiMountControlPlane.
+    const std::string rec_dir =
+        options_.temp_dir.empty()
+            ? MountRecordStore::default_mount_records_dir()
+            : (options_.temp_dir + "/mounts");
+    MountRecordStore rstore(rec_dir);
+    std::vector<MultiMountControlPlane::MountSpec> specs;
+    for (const auto &r : rstore.list_all()) {
+      MultiMountControlPlane::MountSpec sp;
+      sp.mount_id = r.mount_id;
+      sp.mountpoint = r.mountpoint;
+      sp.backend = r.backend;
+      sp.bucket = r.bucket;
+      sp.created_at_ns = r.started_at_sec * 1000000000ULL;
+      specs.push_back(std::move(sp));
+    }
+    auto sum = MultiMountControlPlane::global().recover_mountpoints(
+        std::move(specs), nullptr);
+    return "{\"attempted\":" + std::to_string(sum.order_attempted.size()) +
+           ",\"recovered\":" + std::to_string(sum.recovered_now.size()) +
+           ",\"background\":" + std::to_string(sum.scheduled_background.size()) +
+           "}";
   }
 
   std::string output = "Not supported for action \"" + std::string(action) +

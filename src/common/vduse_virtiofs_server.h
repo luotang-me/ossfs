@@ -65,6 +65,19 @@ struct alignas(64) VduseReconnectLog {
   uint64_t min_active_call_id[kMaxVqs] = {};
 };
 
+// P44-4: ABI layout guards for mmap-persisted VduseReconnectLog v5 so compiler
+// or struct-edit drift can never silently corrupt crash-recovery images.
+static_assert(alignof(VduseReconnectLog) == 64,
+              "VduseReconnectLog must remain 64-byte aligned");
+static_assert(offsetof(VduseReconnectLog, magic) == 0,
+              "VduseReconnectLog::magic offset drift");
+static_assert(offsetof(VduseReconnectLog, header_crc32) == 28,
+              "VduseReconnectLog::header_crc32 offset drift");
+static_assert(offsetof(VduseReconnectLog, next_inflight_seq) == 32,
+              "VduseReconnectLog::next_inflight_seq offset drift");
+static_assert(offsetof(VduseReconnectLog, last_avail_idx) == 40,
+              "VduseReconnectLog::last_avail_idx offset drift");
+
 // P18 (P1-3): Lock-free ShadowVirtq completion bitmap + active_call_id fence +
 // inflight dead-timeout watchdog (inspired by ByteFuse VDUSE ShadowVirtq).
 class ShadowVirtq {
@@ -146,6 +159,13 @@ class ShadowVirtq {
       batched_completions_.fetch_add(count, std::memory_order_relaxed);
     }
     return count;
+  }
+
+  bool has_pending_completions() const {
+    for (uint32_t w = 0; w < kWordCount; ++w) {
+      if (done_bitmap_[w].load(std::memory_order_acquire) != 0) return true;
+    }
+    return false;
   }
 
   void retire_inflight_batch(const std::vector<VirtqUsedElem> &batch) {
@@ -443,9 +463,10 @@ class VduseVirtioFsServer : public IFuseTransport {
   uint32_t mount_uid_ = 0;
   mutable std::shared_mutex fuse_init_rwlock_;
   AsyncSubmitFn async_submit_;
-  std::vector<std::unique_ptr<VqRuntime>> vqs_;
+  std::vector<std::shared_ptr<VqRuntime>> vqs_;
 
   std::atomic<bool> running_{false};
+  std::atomic<bool> accepting_{false};
   std::atomic<bool> event_idx_enabled_{false};
   std::atomic<bool> notify_q_enabled_{false};
   std::atomic<uint64_t> in_flight_{0};

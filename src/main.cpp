@@ -80,6 +80,7 @@
 #include "fuse_passthrough.h"
 #include "fuse_upgrade.h"
 #include "metric/metrics.h"
+#include "metric/metrics_server.h"
 #include "options.h"
 #include "workload_profile.h"
 #include "oss/clouddrive/cd_admin.h"
@@ -1440,9 +1441,19 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                        .count();
     LOG_INFO("[MountTiming] fs->init completed in ` us", elapsed);
     if (err != 0) {
-      LOG_ERROR("Init OssFileSystem failed with error `", err);
-      completed = static_cast<char>(err);
-      goto exit;
+      const bool is_recovery_boot =
+          !FLAGS_upgrade_state_file.empty() ||
+          (!FLAGS_vduse_dev.empty() &&
+           (::access(("/dev/vduse/" + FLAGS_vduse_dev).c_str(), F_OK) == 0));
+      if (OssFileSystem::should_defer_init_failure(is_recovery_boot, err)) {
+        LOG_WARN("Init OssFileSystem transient error ` deferred during crash recovery",
+                 err);
+        err = 0;
+      } else {
+        LOG_ERROR("Init OssFileSystem failed with error `", err);
+        completed = static_cast<char>(err);
+        goto exit;
+      }
     }
     oss_fs_raw = oss_fs.get();
     fs = std::move(oss_fs);
@@ -1673,7 +1684,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
               ? OssFileSystem::MountRecordStore::default_mount_records_dir()
               : (FLAGS_temp_dir + "/mounts");
       OssFileSystem::MountRecordStore vrec_store(vrec_dir);
-      (void)vrec_store.prune_dead_pids();
+      (void)vrec_store.archive_dead_pids();
+      OssFileSystem::Metric::set_service_ready(true);
       OssFileSystem::MountRecord vmrec;
       vmrec.mount_id = vduse_mount_id;
       vmrec.pid = static_cast<int64_t>(::getpid());
@@ -1860,7 +1872,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
               ? OssFileSystem::MountRecordStore::default_mount_records_dir()
               : (FLAGS_temp_dir + "/mounts");
       OssFileSystem::MountRecordStore hrec_store(hrec_dir);
-      (void)hrec_store.prune_dead_pids();
+      (void)hrec_store.archive_dead_pids();
+      OssFileSystem::Metric::set_service_ready(true);
       OssFileSystem::MountRecord hmrec;
       hmrec.mount_id = vhost_mount_id;
       hmrec.pid = static_cast<int64_t>(::getpid());
@@ -2142,7 +2155,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
               ? OssFileSystem::MountRecordStore::default_mount_records_dir()
               : (FLAGS_temp_dir + "/mounts");
       OssFileSystem::MountRecordStore rec_store(rec_dir);
-      (void)rec_store.prune_dead_pids();
+      (void)rec_store.archive_dead_pids();
+      OssFileSystem::Metric::set_service_ready(true);
       OssFileSystem::MountRecord mrec;
       mrec.mount_id = native_mount_id;
       mrec.pid = static_cast<int64_t>(::getpid());
@@ -2304,14 +2318,30 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       if (::access(arch_gz.c_str(), R_OK) == 0) {
         OssFileSystem::StreamingSnapshotArchive::Manifest mf;
         std::string arch_err;
+        auto first_entry_check =
+            [](const OssFileSystem::StreamingSnapshotArchive::Manifest &m,
+               const std::string &first_rel, std::string *verr) -> bool {
+          if (m.file_count == 0 || first_rel.empty()) {
+            if (verr) *verr = "empty snapshot archive";
+            return false;
+          }
+          if (m.total_uncompressed_bytes > 4ULL * 1024 * 1024 * 1024) {
+            if (verr) *verr = "snapshot archive exceeds 4 GiB safety cap";
+            return false;
+          }
+          return true;
+        };
         if (OssFileSystem::StreamingSnapshotArchive::extract_to_dir(
-                arch_gz, FLAGS_upgrade_archive_dir, &mf, &arch_err)) {
+                arch_gz, FLAGS_upgrade_archive_dir, &mf, &arch_err, UINT64_MAX,
+                UINT64_MAX, first_entry_check, /*allow_overwrite=*/true)) {
           LOG_INFO("Extracted StreamingSnapshotArchive ` (` files) into `",
-                   arch_gz, mf.file_count, FLAGS_upgrade_archive_dir);
+                   OssFileSystem::log_escaped(arch_gz), mf.file_count,
+                   OssFileSystem::log_escaped(FLAGS_upgrade_archive_dir));
           ::unlink(arch_gz.c_str());
         } else {
-          LOG_WARN("StreamingSnapshotArchive extract failed for `: `", arch_gz,
-                   arch_err);
+          LOG_WARN("StreamingSnapshotArchive extract failed for `: `",
+                   OssFileSystem::log_escaped(arch_gz),
+                   OssFileSystem::log_escaped(arch_err));
         }
       }
     }
@@ -2866,13 +2896,18 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           prepare_compact_tmpfs_inplace_upgrade(dg_txn_dir, est_snap_bytes,
                                                 &save_err);
       bool fh_ok = true;
+      OssFileSystem::RollbackStop dg_rollback_stop;
       std::unordered_map<uint64_t, uint64_t> pre_flush_fh_gens;
-      if (headroom_ok) {
-        auto live_snap_before = snapshot_fuse_live_handles();
-        for (const auto &lh : live_snap_before) {
+      auto check_live_fhs = [&](std::string *err_out) -> bool {
+        pre_flush_fh_gens.clear();
+        auto live_snap = snapshot_fuse_live_handles();
+        for (const auto &lh : live_snap) {
           pre_flush_fh_gens[lh.fh] = lh.dead ? 0ULL : 1ULL;
         }
         for (const auto &oh : st.open_handles) {
+          // P43-4: Skip already-tombstoned handles (oh.dead == true) so
+          // closed tombstones never falsely abort downgrade handoff!
+          if (oh.dead) continue;
           auto git = pre_flush_fh_gens.find(oh.old_fh);
           uint64_t cur_gen = (git != pre_flush_fh_gens.end()) ? git->second : 0ULL;
           OssFileSystem::DowngradeHandoffCoordinator::VersionedFhRef expected{
@@ -2881,29 +2916,46 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
               oh.old_fh, cur_gen, oh.nodeid};
           if (!OssFileSystem::DowngradeHandoffCoordinator::
                   verify_versioned_fh_pre_flush(expected, actual)) {
-            fh_ok = false;
-            save_err = "open handle generation mismatch/closed during downgrade pre-flush";
-            break;
+            if (err_out) {
+              *err_out =
+                  "open handle generation mismatch/closed during downgrade pre-flush";
+            }
+            return false;
           }
         }
+        return true;
+      };
+      if (headroom_ok) {
+        fh_ok = check_live_fhs(&save_err);
       }
-      // P37-22: Execute flush_all_dirty_inodes() inside a Photon executor
-      // thread when called from the non-Photon main handoff thread!
-      auto pre_flush_fn = [&oss_fs_raw]() -> int {
+      // P37-22 + P43-4: Execute flush_all_dirty_inodes() under RollbackStop
+      // lease AND re-verify live handles AFTER flush before sealing!
+      auto pre_flush_fn = [&oss_fs_raw, &dg_rollback_stop, &check_live_fhs,
+                           &save_err]() -> int {
+        if (!dg_rollback_stop.acquire_lease()) return -ECANCELED;
+        DEFER(dg_rollback_stop.release_lease());
         if (!oss_fs_raw) return 0;
+        int fr = 0;
         if (photon::CURRENT != nullptr) {
-          return oss_fs_raw->flush_all_dirty_inodes();
+          fr = oss_fs_raw->flush_all_dirty_inodes();
+        } else {
+          photon::Executor ex(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE, {},
+                              EXECUTOR_QUEUE_OPTION);
+          fr = ex.perform([&]() { return oss_fs_raw->flush_all_dirty_inodes(); });
         }
-        photon::Executor ex(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE, {},
-                            EXECUTOR_QUEUE_OPTION);
-        return ex.perform([&]() { return oss_fs_raw->flush_all_dirty_inodes(); });
+        if (fr == 0 && !check_live_fhs(&save_err)) {
+          return -ESTALE;
+        }
+        return fr;
       };
       if (!headroom_ok || !fh_ok ||
           !dg_coord.prepare(st, peer, pre_flush_fn, {}, &dg_st, &save_err) ||
           !dg_coord.seal(&save_err)) {
+        (void)dg_rollback_stop.stop_and_drain(5000);
         std::string emsg = "ERROR: downgrade negotiation failed: " + save_err + "\n";
         (void)::write(handoff_client_fd, emsg.data(), emsg.size());
-        LOG_ERROR("Smooth downgrade handoff aborted: `", save_err);
+        LOG_ERROR("Smooth downgrade handoff aborted: `",
+                  OssFileSystem::log_escaped(save_err));
         dg_coord.abort_and_rollback();
         ::close(handoff_client_fd);
         handoff_client_fd = -1;
@@ -2925,6 +2977,22 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
             !FLAGS_cloud_drive_config.empty() ? "clouddrive" : "oss";
         cur_rec.transport = "fuse_io_uring";
         cur_rec.state = "downgrading";
+        // P43-4: Filter exported snapshot options through SnapshotOptionFilter
+        // so secrets and host-local paths never leak into downgrade records.
+        std::map<std::string, std::string> raw_opts{
+            {"bucket", FLAGS_oss_bucket},
+            {"prefix", FLAGS_oss_bucket_prefix},
+            {"backend", cur_rec.backend},
+            {"temp_dir", FLAGS_temp_dir},
+            {"log_dir", FLAGS_log_dir},
+            {"oss_access_key_secret", FLAGS_oss_access_key_secret}};
+        auto safe_opts = OssFileSystem::SnapshotOptionFilter::filter(raw_opts);
+        std::string opt_tag;
+        for (const auto &kv : safe_opts) {
+          if (!opt_tag.empty()) opt_tag.push_back(',');
+          opt_tag += kv.first + "=" + kv.second;
+        }
+        cur_rec.options_tag = std::move(opt_tag);
         auto dg_rec = OssFileSystem::DowngradeHandoffCoordinator::
             build_downgrade_mount_record(cur_rec, peer.max_format_ver);
         (void)rec_store.save(dg_rec);
@@ -3127,6 +3195,7 @@ sighandler_error:
   }
 
 exit:
+  OssFileSystem::Metric::set_service_ready(false);
   OssFileSystem::MountTracer::global().mark_phase(
       OssFileSystem::MountPhase::kStopped, err, "exit");
   {

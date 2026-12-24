@@ -106,7 +106,7 @@ int virtio_readdir_filler(void *ctx_ptr, uint64_t nodeid, const char *name,
   size_t namelen = std::strlen(name);
   if (!ctx->plus) {
     size_t ent_size = FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET + namelen);
-    if (ctx->pos + ent_size > ctx->cap) return 1;
+    if (ctx->pos + ent_size > ctx->cap) return -ENOSPC;
     auto *de = reinterpret_cast<struct fuse_dirent *>(ctx->buf + ctx->pos);
     std::memset(de, 0, ent_size);
     de->ino = stbuf ? stbuf->st_ino : nodeid;
@@ -118,7 +118,7 @@ int virtio_readdir_filler(void *ctx_ptr, uint64_t nodeid, const char *name,
     return 0;
   }
   size_t ent_size = FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET_DIRENTPLUS + namelen);
-  if (ctx->pos + ent_size > ctx->cap) return 1;
+  if (ctx->pos + ent_size > ctx->cap) return -ENOSPC;
   auto *dp = reinterpret_cast<struct fuse_direntplus *>(ctx->buf + ctx->pos);
   std::memset(dp, 0, ent_size);
   if (stbuf) {
@@ -245,7 +245,12 @@ void maybe_kill_priv_on_write(IFileSystemFuseLL *fs,
                       FUSE_SET_ATTR_MODE | FUSE_SET_ATTR_KILL_SUIDGID, nullptr,
                       in_hdr.uid, in_hdr.gid);
   }
-  // P17 (P0-4): Also clear `security.capability` best-effort under KILLPRIV_V2.
+  // P17 (P0-4) + P42-7: Clear `security.capability` best-effort under
+  // KILLPRIV_V2, skipping the synchronous removexattr() RPC on OssFs mounts
+  // that have never observed a `security.capability` xattr.
+  if (auto *oss_fs = dynamic_cast<OssFs *>(fs)) {
+    if (!oss_fs->mount_saw_security_capability_xattr()) return;
+  }
   (void)fs->removexattr(in_hdr.nodeid, "security.capability");
 }
 
@@ -1856,14 +1861,15 @@ void OssFsVirtioBridge::stop() {
   workers_.clear();
 }
 
-void OssFsVirtioBridge::submit_async(std::function<void()> task) {
+bool OssFsVirtioBridge::submit_async(std::function<void()> task) {
   if (!running_.load(std::memory_order_acquire) || workers_.empty()) {
-    return;
+    return false;
   }
   size_t idx = rr_idx_.fetch_add(1, std::memory_order_relaxed) % workers_.size();
   Worker *w = workers_[idx].get();
   {
     std::lock_guard<std::mutex> lk(w->mu);
+    if (!running_.load(std::memory_order_acquire)) return false;
     w->queue.push_back(std::move(task));
   }
   if (w->wake_fd >= 0) {
@@ -1871,6 +1877,7 @@ void OssFsVirtioBridge::submit_async(std::function<void()> task) {
     ssize_t wn = ::write(w->wake_fd, &one, sizeof(one));
     (void)wn;
   }
+  return true;
 }
 
 void OssFsVirtioBridge::worker_loop(Worker *w) {
@@ -1924,21 +1931,64 @@ virtiofs::FuseOpcodeHandler OssFsVirtioBridge::make_direct_handler() {
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
     int rc = -EIO;
-    try {
-      rc = execute_on_photon(in_hdr, in_payload, in_len, out_payload, out_cap,
-                             out_len);
-    } catch (const std::bad_alloc &) {
-      if (out_len) *out_len = 0;
-      LOG_ERROR("VirtioBridge caught std::bad_alloc on opcode `", in_hdr.opcode);
-      rc = -ENOMEM;
+    // P43-2: Wire OpLogStore crash-recovery idempotency dedup for non-idempotent
+    // VirtioFS mutating ops (UNLINK / RMDIR / RENAME / RENAME2).
+    const bool use_oplog =
+        (in_hdr.unique != 0 &&
+         (in_hdr.opcode == FUSE_UNLINK || in_hdr.opcode == FUSE_RMDIR ||
+          in_hdr.opcode == FUSE_RENAME || in_hdr.opcode == FUSE_RENAME2));
+    OssFs *oss_fs_oplog =
+        use_oplog ? dynamic_cast<OssFs *>(fs_) : nullptr;
+    uint32_t oplog_slot = UINT32_MAX;
+    bool oplog_dedup_hit = false;
+    if (oss_fs_oplog && oss_fs_oplog->oplog_store() &&
+        oss_fs_oplog->oplog_store()->is_open()) {
+      DoneOplogMap::ResultEntry prior;
+      if (oss_fs_oplog->dedup_fuse_oplog_lookup(in_hdr.unique, in_hdr.opcode,
+                                                &prior) &&
+          prior.state == OplogState::kDone) {
+        if (out_len) *out_len = 0;
+        rc = prior.err;
+        oplog_dedup_hit = true;
+      } else {
+        (void)oss_fs_oplog->record_fuse_oplog_ready(
+            in_hdr.unique, in_hdr.opcode, in_hdr.nodeid, 0, &oplog_slot);
+      }
+    }
+    if (!oplog_dedup_hit) {
+      try {
+        rc = execute_on_photon(in_hdr, in_payload, in_len, out_payload, out_cap,
+                               out_len);
+      } catch (const std::bad_alloc &) {
+        if (out_len) *out_len = 0;
+        LOG_ERROR("VirtioBridge caught std::bad_alloc on opcode `", in_hdr.opcode);
+        rc = -ENOMEM;
+      }
+      if (oss_fs_oplog && oss_fs_oplog->oplog_store() &&
+          oss_fs_oplog->oplog_store()->is_open()) {
+        oss_fs_oplog->record_fuse_oplog_done(in_hdr.unique, in_hdr.opcode, rc,
+                                             in_hdr.nodeid, 0, oplog_slot);
+        oss_fs_oplog->mark_fuse_oplog_reclaimable(in_hdr.unique, in_hdr.opcode,
+                                                  oplog_slot);
+      }
     }
     const uint64_t t1_us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
+    const uint64_t lat_us = (t1_us >= t0_us) ? (t1_us - t0_us) : 0;
     Metric::record_fuse_op_latency_us(
         fuse_op_name(virtio_opcode_to_tracked_op(in_hdr.opcode)), "virtiofs",
-        t1_us >= t0_us ? (t1_us - t0_us) : 0, rc);
+        lat_us, rc);
+    if (in_hdr.opcode == FUSE_READ) {
+      Metric::record_io_size_latency_us(out_len ? *out_len : 0, lat_us);
+    } else if (in_hdr.opcode == FUSE_WRITE) {
+      const uint64_t wbytes =
+          in_len > sizeof(struct fuse_write_in)
+              ? (in_len - sizeof(struct fuse_write_in))
+              : 0;
+      Metric::record_io_size_latency_us(wbytes, lat_us);
+    }
     access_log.finish(rc, out_len ? *out_len : 0);
     return rc;
   };
@@ -1972,9 +2022,19 @@ virtiofs::FuseIovHandler OssFsVirtioBridge::make_direct_iov_handler() {
           std::chrono::duration_cast<std::chrono::microseconds>(
               std::chrono::steady_clock::now().time_since_epoch())
               .count());
+      const uint64_t lat_us = (t1_us >= t0_us) ? (t1_us - t0_us) : 0;
       Metric::record_fuse_op_latency_us(
           fuse_op_name(virtio_opcode_to_tracked_op(in_hdr.opcode)), "virtiofs",
-          t1_us >= t0_us ? (t1_us - t0_us) : 0, rc);
+          lat_us, rc);
+      if (in_hdr.opcode == FUSE_READ) {
+        Metric::record_io_size_latency_us(out_len ? *out_len : 0, lat_us);
+      } else if (in_hdr.opcode == FUSE_WRITE) {
+        const uint64_t wbytes =
+            in_payload_len > sizeof(struct fuse_write_in)
+                ? (in_payload_len - sizeof(struct fuse_write_in))
+                : 0;
+        Metric::record_io_size_latency_us(wbytes, lat_us);
+      }
     }
     access_log.finish(rc, out_len ? *out_len : 0, rc == -EAGAIN);
     return rc;
@@ -2117,24 +2177,32 @@ virtiofs::FuseOpcodeHandler OssFsVirtioBridge::make_handler() {
     bool done = false;
     int rc = -EIO;
     size_t local_out_len = 0;
-    submit_async([&]() {
-      VirtioAccessLogGuard access_log(in_hdr.opcode, in_hdr.nodeid, in_len);
-      try {
-        rc = execute_on_photon(in_hdr, in_payload, in_len, out_payload, out_cap,
-                               &local_out_len);
-      } catch (const std::bad_alloc &) {
-        local_out_len = 0;
-        rc = -ENOMEM;
-      }
-      access_log.finish(rc, local_out_len);
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        done = true;
-      }
-      cv.notify_one();
-    });
+    if (!submit_async([&]() {
+          VirtioAccessLogGuard access_log(in_hdr.opcode, in_hdr.nodeid, in_len);
+          try {
+            rc = execute_on_photon(in_hdr, in_payload, in_len, out_payload,
+                                   out_cap, &local_out_len);
+          } catch (const std::bad_alloc &) {
+            local_out_len = 0;
+            rc = -ENOMEM;
+          }
+          access_log.finish(rc, local_out_len);
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            done = true;
+          }
+          cv.notify_one();
+        })) {
+      return -ESHUTDOWN;
+    }
     std::unique_lock<std::mutex> lk(mu);
-    cv.wait(lk, [&]() { return done; });
+    while (!done) {
+      if (!cv.wait_for(lk, std::chrono::milliseconds(50),
+                       [&]() { return done; }) &&
+          !running_.load(std::memory_order_acquire)) {
+        return -ESHUTDOWN;
+      }
+    }
     if (out_len) *out_len = local_out_len;
     return rc;
   };
@@ -2654,17 +2722,25 @@ int OssFsVirtioBridge::execute_on_photon(
       pctx.plus = (in_hdr.opcode == FUSE_READDIRPLUS);
       pctx.entry_valid = entry_ttl;
       pctx.attr_valid = attr_ttl;
-      int r = fs_->readdir(in_hdr.nodeid, static_cast<off_t>(ri.offset),
-                           live_dh, &virtio_readdir_filler, &pctx,
-                           &never_interrupted, pctx.plus, nullptr);
-      if (r < 0 && r != -ENOSPC) {
-        if (pctx.plus && !pctx.plus_nodeids.empty()) {
+      if (pctx.plus) {
+        pctx.plus_nodeids.reserve(
+            std::min<size_t>(pctx.cap / 128 + 16, 1024));
+      }
+      bool committed = false;
+      DEFER({
+        if (!committed && pctx.plus && !pctx.plus_nodeids.empty()) {
           for (uint64_t child_id : pctx.plus_nodeids) {
             fs_->forget(child_id, 1);
           }
         }
+      });
+      int r = fs_->readdir(in_hdr.nodeid, static_cast<off_t>(ri.offset),
+                           live_dh, &virtio_readdir_filler, &pctx,
+                           &never_interrupted, pctx.plus, nullptr);
+      if (r < 0 && r != -ENOSPC) {
         return r;
       }
+      committed = true;
       update_dir_cursor(ri.fh, static_cast<off_t>(ri.offset));
       *out_len = pctx.pos;
       return 0;

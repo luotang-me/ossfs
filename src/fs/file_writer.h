@@ -18,6 +18,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 
 #include "common/filesystem.h"
 
@@ -35,6 +37,13 @@ class IWriter {
   virtual ssize_t pwrite(size_t count, off_t offset, const void *buf,
                          struct fuse_bufvec *bufv, std::string *wpath) = 0;
   virtual int flush() = 0;
+  // P42-9: Optional off-exclusive-inode_lock flush entrypoint; caller passes an
+  // acquired unique_lock on inode_->inode_lock which the implementation may
+  // downgrade to shared_lock during WAN upload and re-lock before returning.
+  virtual int flush_unlocked_upload(
+      std::unique_lock<std::shared_mutex> & /*inode_wlock*/) {
+    return flush();
+  }
   virtual int truncate(uint64_t new_size) = 0;
   virtual int fallocate_mode(int /*mode*/, off_t /*offset*/, off_t /*length*/) {
     return -EOPNOTSUPP;
@@ -57,6 +66,13 @@ class IWriter {
 uint64_t calc_random_write_part_size(uint64_t file_size,
                                      uint64_t base_part_size,
                                      uint64_t chunk_size);
+
+// P42-5 (TosFuse adaptive multipart part sizing): Scales streaming multipart
+// part size in doubling tiers for production part sizes (>= 5 MiB) so
+// sequential uploads smoothly reach the 5 TiB S3/OSS object limit within
+// 10,000 parts without over-allocating memory on small files.
+uint64_t calc_adaptive_streaming_part_size(uint64_t base_part_size,
+                                           size_t completed_parts);
 
 // P21 (P1-2, TosFuse SyncForUpload / DropPageCacheAfterUpload):
 // Flushes staged dirty range outside pwrite()'s hot inode lock with EINTR retry

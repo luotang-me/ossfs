@@ -87,6 +87,9 @@ struct UdsHandlerContext {
   std::string socket_path;
   dev_t sock_dev = 0;
   ino_t sock_ino = 0;
+  // P43-8 (ByteFuse control_worker.cc): Keep companion .lock flock open for
+  // the entire UDS server lifetime and never unlink(".lock").
+  int bind_lock_fd = -1;
 };
 
 // Static pointer to the context. Since each process has only one UDS server
@@ -341,6 +344,10 @@ photon::net::ISocketServer *create_uds_server(
   DEFER({
     if (!ok) {
       if (uds_server) delete uds_server;
+      if (ctx->bind_lock_fd >= 0) {
+        ::close(ctx->bind_lock_fd);
+        ctx->bind_lock_fd = -1;
+      }
       delete ctx;
     }
   });
@@ -352,9 +359,9 @@ photon::net::ISocketServer *create_uds_server(
   }
 
   ::mkdir(kUdsDir.c_str(), 0755);
-  // P29 (NEW-P0-14): Hold companion .lock flock during UDS bind/stale-probe
-  // and verify ECONNREFUSED + (st_dev, st_ino) before unlinking so a live
-  // daemon's control socket can never be hijacked.
+  // P29 (NEW-P0-14) + P43-8 (ByteFuse control_worker.cc): Hold companion
+  // .lock flock for the ENTIRE UDS server lifetime (stored in ctx->bind_lock_fd)
+  // and never unlink(".lock") so concurrent restarts always lock the same inode.
   const std::string lock_path = uds_path + ".lock";
   int bind_lock_fd = open_or_create_with_flock_verified(
       lock_path, 0600, /*timeout_ms=*/2000);
@@ -362,9 +369,7 @@ photon::net::ISocketServer *create_uds_server(
     LOG_ERROR("Failed to acquire UDS bind lock ` (errno=`)", lock_path, errno);
     return nullptr;
   }
-  DEFER({
-    ::close(bind_lock_fd);
-  });
+  ctx->bind_lock_fd = bind_lock_fd;
 
   int r = uds_server->bind(uds_path.c_str(), uds_path.size());
   if (r != 0) {
@@ -428,17 +433,17 @@ void destroy_uds_server(photon::net::ISocketServer *server) {
         photon::thread_usleep(10 * 1000);
       }
       if (!g_uds_context->socket_path.empty()) {
-        bool removed_sock = false;
         if (g_uds_context->sock_ino != 0) {
-          removed_sock = unlink_uds_if_same_inode(g_uds_context->socket_path,
-                                                  g_uds_context->sock_dev,
-                                                  g_uds_context->sock_ino);
+          (void)unlink_uds_if_same_inode(g_uds_context->socket_path,
+                                         g_uds_context->sock_dev,
+                                         g_uds_context->sock_ino);
         }
-        // Only unlink companion .lock when this server still owned the socket
-        // inode so we never remove a freshly restarted daemon's bind lock.
-        if (removed_sock) {
-          (void)::unlink((g_uds_context->socket_path + ".lock").c_str());
-        }
+      }
+      // P43-8: Release .lock flock AFTER unlinking socket, and NEVER unlink
+      // the .lock file itself so sibling restarts always synchronize on one inode.
+      if (g_uds_context->bind_lock_fd >= 0) {
+        ::close(g_uds_context->bind_lock_fd);
+        g_uds_context->bind_lock_fd = -1;
       }
       if (g_uds_context->active_conns.load(std::memory_order_acquire) == 0) {
         delete g_uds_context;

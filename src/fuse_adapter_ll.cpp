@@ -860,6 +860,10 @@ struct ScopedFuseCallbackGuard {
       }
       OssFileSystem::Metric::record_fuse_op_latency_us(
           OssFileSystem::fuse_op_name(tracked_op), "fuse", lat_us, log_err);
+      if (tracked_op == OssFileSystem::TrackedFuseOp::kRead ||
+          tracked_op == OssFileSystem::TrackedFuseOp::kWrite) {
+        OssFileSystem::Metric::record_io_size_latency_us(log_size, lat_us);
+      }
     }
     if (inflight_slot >= 0) {
       OssFileSystem::InflightOpTracker::global().release_slot(inflight_slot);
@@ -2616,6 +2620,7 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 static void ossfs2_tmpfile(fuse_req_t req, fuse_ino_t parent, mode_t mode,
                            struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
+  record_fuse_req_transport(req);
   LOG_DEBUG("TMPFILE. pid: `, parent: `, mode: ` flags: `", get_pid(req),
             parent, OCT(mode), fi->flags);
   if (OssFileSystem::MountpointQosController::global()
@@ -2626,90 +2631,101 @@ static void ossfs2_tmpfile(fuse_req_t req, fuse_ino_t parent, mode_t mode,
     return;
   }
 
-  DECLARE_METRIC_LATENCY(create, MetricsType::kFsMetrics);
-  struct fuse_entry_param fe {};
-  void *fh = nullptr;
-  const struct fuse_ctx *ctx = fuse_req_ctx(req);
-  int r = fuse_ll_fs->tmpfile(parent, fi->flags, mode, ctx->uid, ctx->gid,
-                              ctx->umask, &fe.ino, &fe.attr, &fh);
-  if (r != 0) {
-    fuse_reply_err(req, -r);
-    return;
-  }
-
-  resolve_uid_gid_from_req(req, &fe.attr);
-  fe.attr_timeout = fuse_options.attr_timeout;
-  fe.entry_timeout = 0;
-  if (fuse_options.direct_io) {
-    fi->direct_io = 1;
-    if (fuse_options.parallel_direct_writes) {
-      fi->parallel_direct_writes = 1;
+  struct fuse_file_info fi_copy = *fi;
+  const struct fuse_ctx *ctx_ptr = fuse_req_ctx(req);
+  const uid_t req_uid = ctx_ptr ? ctx_ptr->uid : 0;
+  const gid_t req_gid = ctx_ptr ? ctx_ptr->gid : 0;
+  const mode_t req_umask = ctx_ptr ? ctx_ptr->umask : 0;
+  auto run_tmpfile = [req, parent, mode, fi_copy, req_uid, req_gid,
+                      req_umask]() mutable {
+    ScopedFuseCallbackGuard cb_guard;
+    DECLARE_METRIC_LATENCY(create, MetricsType::kFsMetrics);
+    struct fuse_entry_param fe {};
+    void *fh = nullptr;
+    int r = fuse_ll_fs->tmpfile(parent, fi_copy.flags, mode, req_uid, req_gid,
+                                req_umask, &fe.ino, &fe.attr, &fh);
+    if (r != 0) {
+      fuse_reply_err(req, -r);
+      return;
     }
-  }
-  fi->fh = reinterpret_cast<uint64_t>(fh);
-  register_live_fh(fi->fh, fe.ino, fi->flags);
-#ifdef FUSE_CAP_PASSTHROUGH
-  auto close_backing = [req](int32_t bid) {
-    if (bid > 0) fuse_passthrough_close(req, bid);
-  };
-  if (g_passthrough_active.load(std::memory_order_relaxed)) {
-    bool attached_write_pt = false;
-    if (fuse_options.passthrough_write &&
-        !g_passthrough_tracker.is_disabled() &&
-        !g_passthrough_tracker.is_write_pt_frozen() &&
-        !(fi->flags & O_APPEND)) {
-      int backing_fd = -1;
-      std::string pt_ver;
-      if (fuse_ll_fs->try_open_write_passthrough_backing_fd(
-              fe.ino, fh, fi->flags, &backing_fd, &pt_ver) == 0 &&
-          backing_fd >= 0) {
-        int32_t backing_id = 0;
-        bool pt_conflict = false;
-        auto open_backing = [req, backing_fd](int32_t *bid_out,
-                                              int *err_out) -> bool {
-          errno = 0;
-          int bid = fuse_passthrough_open(req, backing_fd);
-          if (bid > 0) {
-            *bid_out = static_cast<int32_t>(bid);
-            return true;
-          }
-          *err_out = errno;
-          return false;
-        };
-        bool attached = g_passthrough_tracker.try_attach(
-            fe.ino, fi->fh, pt_ver, open_backing, close_backing, &backing_id,
-            /*is_write_pt=*/true, &pt_conflict);
-        ::close(backing_fd);
-        if (attached && backing_id > 0) {
-          fi->backing_id = backing_id;
-          fi->direct_io = 0;
-          fi->parallel_direct_writes = 0;
-          fi->keep_cache = 0;
-          attached_write_pt = true;
-        } else {
-          fuse_ll_fs->disable_write_passthrough(fe.ino, fh);
-        }
-      } else if (backing_fd >= 0) {
-        ::close(backing_fd);
+
+    resolve_uid_gid_from_req(req, &fe.attr);
+    fe.attr_timeout = fuse_options.attr_timeout;
+    fe.entry_timeout = 0;
+    if (fuse_options.direct_io) {
+      fi_copy.direct_io = 1;
+      if (fuse_options.parallel_direct_writes) {
+        fi_copy.parallel_direct_writes = 1;
       }
     }
-    if (!attached_write_pt) {
-      g_passthrough_tracker.on_non_passthrough_open(fe.ino, fi->fh);
-    }
-  }
-#endif
-  if (fuse_reply_create(req, &fe, fi) != 0) {
-    unregister_live_fh(fi->fh);
+    fi_copy.fh = reinterpret_cast<uint64_t>(fh);
+    register_live_fh(fi_copy.fh, fe.ino, fi_copy.flags);
 #ifdef FUSE_CAP_PASSTHROUGH
+    auto close_backing = [req](int32_t bid) {
+      if (bid > 0) fuse_passthrough_close(req, bid);
+    };
     if (g_passthrough_active.load(std::memory_order_relaxed)) {
-      g_passthrough_tracker.on_release(fi->fh, close_fuse_backing_by_fd,
-                                       /*allow_pool=*/false);
-      fuse_ll_fs->disable_write_passthrough(fe.ino, fh);
+      bool attached_write_pt = false;
+      if (fuse_options.passthrough_write &&
+          !g_passthrough_tracker.is_disabled() &&
+          !g_passthrough_tracker.is_write_pt_frozen() &&
+          !(fi_copy.flags & O_APPEND)) {
+        int backing_fd = -1;
+        std::string pt_ver;
+        if (fuse_ll_fs->try_open_write_passthrough_backing_fd(
+                fe.ino, fh, fi_copy.flags, &backing_fd, &pt_ver) == 0 &&
+            backing_fd >= 0) {
+          int32_t backing_id = 0;
+          bool pt_conflict = false;
+          auto open_backing = [req, backing_fd](int32_t *bid_out,
+                                                int *err_out) -> bool {
+            errno = 0;
+            int bid = fuse_passthrough_open(req, backing_fd);
+            if (bid > 0) {
+              *bid_out = static_cast<int32_t>(bid);
+              return true;
+            }
+            *err_out = errno;
+            return false;
+          };
+          bool attached = g_passthrough_tracker.try_attach(
+              fe.ino, fi_copy.fh, pt_ver, open_backing, close_backing,
+              &backing_id, /*is_write_pt=*/true, &pt_conflict);
+          ::close(backing_fd);
+          if (attached && backing_id > 0) {
+            fi_copy.backing_id = backing_id;
+            fi_copy.direct_io = 0;
+            fi_copy.parallel_direct_writes = 0;
+            fi_copy.keep_cache = 0;
+            attached_write_pt = true;
+          } else {
+            fuse_ll_fs->disable_write_passthrough(fe.ino, fh);
+          }
+        } else if (backing_fd >= 0) {
+          ::close(backing_fd);
+        }
+      }
+      if (!attached_write_pt) {
+        g_passthrough_tracker.on_non_passthrough_open(fe.ino, fi_copy.fh);
+      }
     }
 #endif
-    fuse_ll_fs->release(fe.ino, fh);
-    fuse_ll_fs->forget(fe.ino, 1);
-  }
+    if (fuse_reply_create(req, &fe, &fi_copy) != 0) {
+      unregister_live_fh(fi_copy.fh);
+#ifdef FUSE_CAP_PASSTHROUGH
+      if (g_passthrough_active.load(std::memory_order_relaxed)) {
+        g_passthrough_tracker.on_release(fi_copy.fh, close_fuse_backing_by_fd,
+                                         /*allow_pool=*/false);
+        fuse_ll_fs->disable_write_passthrough(fe.ino, fh);
+      }
+#endif
+      fuse_ll_fs->release(fe.ino, fh);
+      fuse_ll_fs->forget(fe.ino, 1);
+    }
+  };
+  dispatch_meta_op(req, fuse_cb_guard,
+                   OssFileSystem::MountpointQosController::Dim::kMetaWriteIops,
+                   std::move(run_tmpfile));
 }
 #endif
 
@@ -3032,16 +3048,11 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
       fuse_reply_err(req, -r);
     }
   };
-  fuse_cb_guard.suppress_metrics();
-#ifdef FUSE_CAP_OVER_IO_URING
-  if (g_uring_meta_pool.is_active() && fuse_req_is_uring(req)) {
-    if (submit_uring_with_slot(g_uring_meta_pool, fuse_cb_guard,
-                               std::move(run_open), req)) {
-      return;
-    }
-  }
-#endif
-  run_open();
+  // P42-4: Route ossfs2_open() through dispatch_meta_op(kMetaReadIops) so
+  // both Meta QoS and FUSE_IO_URING metadata offload apply consistently.
+  dispatch_meta_op(req, fuse_cb_guard,
+                   OssFileSystem::MountpointQosController::Dim::kMetaReadIops,
+                   std::move(run_open), static_cast<uint64_t>(ino));
 }
 
 static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
@@ -3062,83 +3073,156 @@ static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
   ssize_t splice_len = fuse_ll_fs->try_get_read_cache_fd(
       ino, fh, size, off, &backing_fd, &backing_off);
   if (splice_len >= 0 && backing_fd >= 0) {
-    OssFileSystem::MountpointQosController::global().acquire_dual(
-        OssFileSystem::MountpointQosController::Dim::kReadIops, 1,
-        OssFileSystem::MountpointQosController::Dim::kReadBw, size);
-    // Below 16 KiB, libfuse's splice_write path allocates+closes a pipe pair
-    // per read (pipe2 + 2x splice + 2x close), which costs more than a direct
-    // pread() + fuse_reply_buf() writev. Above 16 KiB, kernel-to-kernel
-    // splice() delivers ~3x higher throughput (2.5+ GB/s).
-    constexpr ssize_t kMinSpliceWriteBytes = 16 * 1024;
-    if (splice_len == 0) {
-      ::close(backing_fd);
-      fuse_cb_guard.set_outcome(ino, 0, 0);
-      fuse_reply_buf(req, nullptr, 0);
-      REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics,
-                                   time_before_req, 0);
-      return;
-    }
+    auto finish_cache_hit = [req, ino, backing_fd, backing_off, splice_len,
+                             time_before_req]() {
+      ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kRead);
+      constexpr ssize_t kMinSpliceWriteBytes = 16 * 1024;
+      if (splice_len == 0) {
+        ::close(backing_fd);
+        cb_guard.set_outcome(ino, 0, 0);
+        fuse_reply_buf(req, nullptr, 0);
+        REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics,
+                                     time_before_req, 0);
+        return;
+      }
 #ifdef FUSE_CAP_OVER_IO_URING
-    // Zero-copy direct-into-ring-buffer read under FUSE_IO_URING: pread()
-    // straight into libfuse's pinned op_payload so send_reply_uring() skips
-    // memcpy and avoids fallback pipe/buffer copies for every block size.
-    char *uring_payload = nullptr;
-    size_t uring_payload_sz = 0;
-    if (fuse_req_get_payload(req, &uring_payload, &uring_payload_sz, nullptr) ==
-            0 &&
-        uring_payload != nullptr &&
-        uring_payload_sz >= static_cast<size_t>(splice_len)) {
-      size_t total_read = 0;
-      ssize_t got = 0;
-      while (total_read < static_cast<size_t>(splice_len)) {
-        got = ::pread(backing_fd, uring_payload + total_read,
-                      static_cast<size_t>(splice_len) - total_read,
-                      backing_off + static_cast<off_t>(total_read));
-        if (got < 0) {
-          if (errno == EINTR) continue;
-          break;
+      char *uring_payload = nullptr;
+      size_t uring_payload_sz = 0;
+      if (fuse_req_get_payload(req, &uring_payload, &uring_payload_sz,
+                               nullptr) == 0 &&
+          uring_payload != nullptr &&
+          uring_payload_sz >= static_cast<size_t>(splice_len)) {
+        size_t total_read = 0;
+        ssize_t got = 0;
+        while (total_read < static_cast<size_t>(splice_len)) {
+          got = ::pread(backing_fd, uring_payload + total_read,
+                        static_cast<size_t>(splice_len) - total_read,
+                        backing_off + static_cast<off_t>(total_read));
+          if (got < 0) {
+            if (errno == EINTR) continue;
+            break;
+          }
+          if (got == 0) break;
+          total_read += static_cast<size_t>(got);
         }
-        if (got == 0) break;
-        total_read += static_cast<size_t>(got);
-      }
-      ::close(backing_fd);
-      if (got >= 0) {
-        fuse_cb_guard.set_outcome(ino, total_read, 0);
-        fuse_reply_buf(req, uring_payload, total_read);
-        REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics,
-                                     time_before_req, total_read);
+        ::close(backing_fd);
+        if (got >= 0) {
+          cb_guard.set_outcome(ino, total_read, 0);
+          fuse_reply_buf(req, uring_payload, total_read);
+          REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics,
+                                       time_before_req, total_read);
+          return;
+        }
+        cb_guard.set_outcome(ino, 0, EIO);
+        fuse_reply_err(req, EIO);
+        REPORT_ALL_METRIC_FAILED(read, MetricsType::kIoMetrics, time_before_req);
         return;
       }
-      // Fall through to normal read path on unexpected pread error.
-    } else
 #endif
-    if (splice_len < kMinSpliceWriteBytes) {
-      char small_buf[kMinSpliceWriteBytes];
-      ssize_t got = ::pread(backing_fd, small_buf,
-                            static_cast<size_t>(splice_len), backing_off);
-      ::close(backing_fd);
-      if (got >= 0) {
-        fuse_cb_guard.set_outcome(ino, static_cast<uint64_t>(got), 0);
-        fuse_reply_buf(req, small_buf, static_cast<size_t>(got));
-        REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics,
-                                     time_before_req, got);
+      if (splice_len < kMinSpliceWriteBytes) {
+        char small_buf[kMinSpliceWriteBytes];
+        ssize_t got = ::pread(backing_fd, small_buf,
+                              static_cast<size_t>(splice_len), backing_off);
+        ::close(backing_fd);
+        if (got >= 0) {
+          cb_guard.set_outcome(ino, static_cast<uint64_t>(got), 0);
+          fuse_reply_buf(req, small_buf, static_cast<size_t>(got));
+          REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics,
+                                       time_before_req, got);
+          return;
+        }
+        cb_guard.set_outcome(ino, 0, EIO);
+        fuse_reply_err(req, EIO);
+        REPORT_ALL_METRIC_FAILED(read, MetricsType::kIoMetrics, time_before_req);
         return;
       }
-      // Fall through to normal read path on unexpected pread error.
-    } else {
       struct fuse_bufvec bufv =
           FUSE_BUFVEC_INIT(static_cast<size_t>(splice_len));
       bufv.buf[0].flags =
           static_cast<enum fuse_buf_flags>(FUSE_BUF_IS_FD | FUSE_BUF_FD_SEEK);
       bufv.buf[0].fd = backing_fd;
       bufv.buf[0].pos = backing_off;
-      fuse_cb_guard.set_outcome(ino, static_cast<uint64_t>(splice_len), 0);
+      cb_guard.set_outcome(ino, static_cast<uint64_t>(splice_len), 0);
       fuse_reply_data(req, &bufv, FUSE_BUF_SPLICE_MOVE);
       ::close(backing_fd);
       REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics,
                                    time_before_req, splice_len);
+    };
+
+    // P42-4: Lock-free QoS fast-path check; if rate-limited, offload cache-hit
+    // reply onto MountpointQosWorker via dispatch_data_op() so fuse-ring-*
+    // threads never block synchronously!
+    if (!OssFileSystem::MountpointQosController::global().try_acquire_dual_fast(
+            OssFileSystem::MountpointQosController::Dim::kReadIops, 1,
+            OssFileSystem::MountpointQosController::Dim::kReadBw, size)) {
+      // RAII FD owner guarantees backing_fd is closed even if QoS worker drops
+      // the continuation under OOM/shutdown.
+      auto fd_holder = std::shared_ptr<int>(
+          new int(backing_fd), [](int *p) {
+            if (p) {
+              if (*p >= 0) ::close(*p);
+              delete p;
+            }
+          });
+      dispatch_data_op(
+          req, fuse_cb_guard,
+          OssFileSystem::MountpointQosController::Dim::kReadIops,
+          OssFileSystem::MountpointQosController::Dim::kReadBw, size,
+          [req, ino, fd_holder, backing_off, splice_len, time_before_req]() {
+            int bfd = *fd_holder;
+            *fd_holder = -1;
+            if (bfd < 0) {
+              fuse_reply_err(req, EIO);
+              return;
+            }
+            ScopedFuseCallbackGuard cb_guard(
+                OssFileSystem::TrackedFuseOp::kRead);
+            constexpr ssize_t kMinSpliceWriteBytes = 16 * 1024;
+            if (splice_len == 0) {
+              ::close(bfd);
+              cb_guard.set_outcome(ino, 0, 0);
+              fuse_reply_buf(req, nullptr, 0);
+              REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics,
+                                           time_before_req, 0);
+              return;
+            }
+            if (splice_len < kMinSpliceWriteBytes) {
+              char small_buf[kMinSpliceWriteBytes];
+              ssize_t got = ::pread(bfd, small_buf,
+                                    static_cast<size_t>(splice_len),
+                                    backing_off);
+              ::close(bfd);
+              if (got >= 0) {
+                cb_guard.set_outcome(ino, static_cast<uint64_t>(got), 0);
+                fuse_reply_buf(req, small_buf, static_cast<size_t>(got));
+                REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics,
+                                             time_before_req, got);
+              } else {
+                cb_guard.set_outcome(ino, 0, EIO);
+                fuse_reply_err(req, EIO);
+                REPORT_ALL_METRIC_FAILED(read, MetricsType::kIoMetrics,
+                                         time_before_req);
+              }
+              return;
+            }
+            struct fuse_bufvec bufv =
+                FUSE_BUFVEC_INIT(static_cast<size_t>(splice_len));
+            bufv.buf[0].flags = static_cast<enum fuse_buf_flags>(
+                FUSE_BUF_IS_FD | FUSE_BUF_FD_SEEK);
+            bufv.buf[0].fd = bfd;
+            bufv.buf[0].pos = backing_off;
+            cb_guard.set_outcome(ino, static_cast<uint64_t>(splice_len), 0);
+            fuse_reply_data(req, &bufv, FUSE_BUF_SPLICE_MOVE);
+            ::close(bfd);
+            REPORT_ALL_METRIC_SUCCESSFUL(read, MetricsType::kIoMetrics,
+                                         time_before_req, splice_len);
+          },
+          fi ? fi->fh : static_cast<uint64_t>(ino));
       return;
     }
+    fuse_cb_guard.suppress_metrics();
+    finish_cache_hit();
+    return;
   }
   // Use direct writev (fuse_reply_buf) for in-memory buffers so enabling
   // FUSE_CAP_SPLICE_WRITE gives zero-copy kernel splice for FUSE_BUF_IS_FD
@@ -3257,44 +3341,102 @@ static void ossfs2_write_buf(fuse_req_t req, fuse_ino_t ino,
   }
 
   const bool kill_priv = extract_write_kill_priv(fi);
-#ifdef FUSE_CAP_OVER_IO_URING
-  // Under FUSE_IO_URING, libfuse wraps ring_ent->op_payload (owned by req
-  // until fuse_reply_*) in a single in-memory fuse_bufvec entry. Offloading
-  // via fuse_ll_fs->write_with_kill_priv() keeps zero-copy ownership and avoids
-  // HOL blocking per-CPU ring threads on disk staging or cloud uploads.
-  if (g_uring_async_pool.is_active() && fuse_req_is_uring(req) &&
-      bufv->count == 1 && bufv->idx == 0 &&
-      !(bufv->buf[0].flags & FUSE_BUF_IS_FD) &&
-      bufv->off <= bufv->buf[0].size) {
+  // P42-4: Route in-memory ossfs2_write_buf() through non-blocking
+  // dispatch_data_op() (using MountpointQosWorker + io_uring async pool) so
+  // write QoS throttling never blocks fuse-ring-* or FUSE worker threads.
+  const bool single_in_mem_buf =
+      (bufv != nullptr && bufv->count == 1 && bufv->idx == 0 &&
+       !(bufv->buf[0].flags & FUSE_BUF_IS_FD) &&
+       bufv->off <= bufv->buf[0].size);
+  if (single_in_mem_buf) {
     const char *ptr = static_cast<const char *>(bufv->buf[0].mem) + bufv->off;
     const size_t len = bufv->buf[0].size - bufv->off;
-    auto run_write = [req, ino, fh, ptr, len, off, kill_priv,
-                      time_before_req]() {
-      ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kWrite);
-      OssFileSystem::MountpointQosController::global().acquire_dual(
-          OssFileSystem::MountpointQosController::Dim::kWriteIops, 1,
-          OssFileSystem::MountpointQosController::Dim::kWriteBw, len);
-      ssize_t r =
-          fuse_ll_fs->write_with_kill_priv(ino, fh, ptr, len, off, kill_priv);
-      cb_guard.set_outcome(ino, r >= 0 ? static_cast<uint64_t>(r) : len,
-                           r < 0 ? static_cast<int>(r) : 0);
-      if (r >= 0) {
-        fuse_reply_write(req, r);
-        REPORT_ALL_METRIC_SUCCESSFUL(write, MetricsType::kIoMetrics,
-                                     time_before_req, r);
-      } else {
-        fuse_reply_err(req, -r);
-        REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics,
-                                 time_before_req);
-      }
-    };
-    if (submit_uring_with_slot(g_uring_async_pool, fuse_cb_guard, run_write,
-                               req, fi ? fi->fh : static_cast<uint64_t>(ino))) {
+    const bool uring_req =
+#ifdef FUSE_CAP_OVER_IO_URING
+        (g_uring_async_pool.is_active() && fuse_req_is_uring(req));
+#else
+        false;
+#endif
+    auto &qos = OssFileSystem::MountpointQosController::global();
+    const bool write_qos_on =
+        qos.is_dim_enabled(
+            OssFileSystem::MountpointQosController::Dim::kWriteIops) ||
+        qos.is_dim_enabled(
+            OssFileSystem::MountpointQosController::Dim::kWriteBw);
+    if (uring_req) {
+      // Under FUSE_IO_URING, req owns ring_ent->op_payload until fuse_reply_*.
+      auto run_write = [req, ino, fh, ptr, len, off, kill_priv,
+                        time_before_req]() {
+        ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kWrite);
+        ssize_t r =
+            fuse_ll_fs->write_with_kill_priv(ino, fh, ptr, len, off, kill_priv);
+        cb_guard.set_outcome(ino, r >= 0 ? static_cast<uint64_t>(r) : len,
+                             r < 0 ? static_cast<int>(r) : 0);
+        if (r >= 0) {
+          fuse_reply_write(req, r);
+          REPORT_ALL_METRIC_SUCCESSFUL(write, MetricsType::kIoMetrics,
+                                       time_before_req, r);
+        } else {
+          fuse_reply_err(req, -r);
+          REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics,
+                                   time_before_req);
+        }
+      };
       fuse_cb_guard.suppress_metrics();
+      dispatch_data_op(req, fuse_cb_guard,
+                       OssFileSystem::MountpointQosController::Dim::kWriteIops,
+                       OssFileSystem::MountpointQosController::Dim::kWriteBw,
+                       len, std::move(run_write),
+                       fi ? fi->fh : static_cast<uint64_t>(ino));
       return;
     }
+    if (write_qos_on &&
+        !qos.try_acquire_dual_fast(
+            OssFileSystem::MountpointQosController::Dim::kWriteIops, 1,
+            OssFileSystem::MountpointQosController::Dim::kWriteBw, len)) {
+      // Non-uring worker throttled by write QoS: copy payload into an owned
+      // buffer so libfuse's stack fuse_bufvec can safely return immediately.
+      auto owned_buf = std::make_shared<std::string>(ptr, len);
+      auto run_write = [req, ino, fh, owned_buf, off, kill_priv,
+                        time_before_req]() {
+        ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kWrite);
+        ssize_t r = fuse_ll_fs->write_with_kill_priv(
+            ino, fh, owned_buf->data(), owned_buf->size(), off, kill_priv);
+        cb_guard.set_outcome(
+            ino, r >= 0 ? static_cast<uint64_t>(r) : owned_buf->size(),
+            r < 0 ? static_cast<int>(r) : 0);
+        if (r >= 0) {
+          fuse_reply_write(req, r);
+          REPORT_ALL_METRIC_SUCCESSFUL(write, MetricsType::kIoMetrics,
+                                       time_before_req, r);
+        } else {
+          fuse_reply_err(req, -r);
+          REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics,
+                                   time_before_req);
+        }
+      };
+      fuse_cb_guard.suppress_metrics();
+      dispatch_data_op(req, fuse_cb_guard,
+                       OssFileSystem::MountpointQosController::Dim::kWriteIops,
+                       OssFileSystem::MountpointQosController::Dim::kWriteBw,
+                       len, std::move(run_write),
+                       fi ? fi->fh : static_cast<uint64_t>(ino));
+      return;
+    }
+    // Non-uring unthrottled fast path (QoS disabled or fast-acquired above).
+    auto r = fuse_ll_fs->write_with_kill_priv(ino, fh, ptr, len, off, kill_priv);
+    fuse_cb_guard.set_outcome(ino, r >= 0 ? static_cast<uint64_t>(r) : len,
+                              r < 0 ? static_cast<int>(r) : 0);
+    if (r >= 0) {
+      fuse_reply_write(req, r);
+      REPORT_ALL_METRIC_SUCCESSFUL(write, MetricsType::kIoMetrics,
+                                   time_before_req, r);
+    } else {
+      fuse_reply_err(req, -r);
+      REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics, time_before_req);
+    }
+    return;
   }
-#endif
 
   OssFileSystem::MountpointQosController::global().acquire_dual(
       OssFileSystem::MountpointQosController::Dim::kWriteIops, 1,
@@ -3352,8 +3494,9 @@ static void ossfs2_flush(fuse_req_t req, fuse_ino_t ino,
   fuse_cb_guard.suppress_metrics();
 #ifdef FUSE_CAP_OVER_IO_URING
   if (g_uring_async_pool.is_active() && fuse_req_is_uring(req)) {
+    const uint64_t flush_aff = fi ? fi->fh : static_cast<uint64_t>(ino);
     if (submit_uring_with_slot(g_uring_async_pool, fuse_cb_guard,
-                               std::move(run_flush), req)) {
+                               std::move(run_flush), req, flush_aff)) {
       return;
     }
   }
@@ -3377,7 +3520,16 @@ static void ossfs2_release(fuse_req_t req, fuse_ino_t ino,
           ino, flock_owner);
     }
 
+    bool dead_fh = false;
+    void *real_fh = take_and_unregister_fuse_fh(fh_id, &dead_fh);
+    int r = 0;
+    if (!dead_fh && real_fh != nullptr) {
+      r = fuse_ll_fs->release(ino, real_fh);
+    }
 #ifdef FUSE_CAP_PASSTHROUGH
+    // P41-6: Release passthrough tracking & wake drain waiters ONLY AFTER
+    // fuse_ll_fs->release() completes write-passthrough upload, and strictly
+    // BEFORE fuse_reply_err(req, ...) frees `req`!
     if (g_passthrough_active.load(std::memory_order_relaxed)) {
       g_passthrough_tracker.on_release(fh_id, [req](int32_t bid) {
         if (bid > 0) {
@@ -3386,14 +3538,6 @@ static void ossfs2_release(fuse_req_t req, fuse_ino_t ino,
       });
     }
 #endif
-
-    bool dead_fh = false;
-    void *real_fh = take_and_unregister_fuse_fh(fh_id, &dead_fh);
-    if (dead_fh || real_fh == nullptr) {
-      fuse_reply_err(req, 0);
-      return;
-    }
-    int r = fuse_ll_fs->release(ino, real_fh);
     if (r == 0) {
       fuse_reply_err(req, 0);
     } else {
@@ -3403,8 +3547,9 @@ static void ossfs2_release(fuse_req_t req, fuse_ino_t ino,
   fuse_cb_guard.suppress_metrics();
 #ifdef FUSE_CAP_OVER_IO_URING
   if (g_uring_async_pool.is_active() && fuse_req_is_uring(req)) {
+    const uint64_t rel_aff = fh_id ? fh_id : static_cast<uint64_t>(ino);
     if (submit_uring_with_slot(g_uring_async_pool, fuse_cb_guard,
-                               std::move(run_release), req)) {
+                               std::move(run_release), req, rel_aff)) {
       return;
     }
   }
@@ -3450,8 +3595,9 @@ static void ossfs2_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
   fuse_cb_guard.suppress_metrics();
 #ifdef FUSE_CAP_OVER_IO_URING
   if (g_uring_async_pool.is_active() && fuse_req_is_uring(req)) {
+    const uint64_t fsync_aff = fi ? fi->fh : static_cast<uint64_t>(ino);
     if (submit_uring_with_slot(g_uring_async_pool, fuse_cb_guard,
-                               std::move(run_fsync), req)) {
+                               std::move(run_fsync), req, fsync_aff)) {
       return;
     }
   }

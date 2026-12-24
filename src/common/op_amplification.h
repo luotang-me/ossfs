@@ -225,12 +225,15 @@ inline const char *amplified_op_name(AmplifiedOpKind k) {
   return "unknown";
 }
 
-// Lock-free double-buffered 5-minute window backend-RPC amplification recorder
-// (avg / p99 / max per op kind).
+// P43-6 (TosFuse op_amplification_metrics.cc): Lock-free 257-bucket log-linear
+// atomic double-buffered 5-minute window backend-RPC amplification recorder
+// (avg / p99 / max per op kind). Zero mutexes, zero 4096-ring truncation, zero
+// 2-window mixing when current window has samples, and zero O(N log N) sort on
+// /metrics scrapes.
 class WindowedOpAmplificationRecorder {
  public:
   static constexpr uint64_t kDefaultWindowSec = 300;  // 5 minutes
-  static constexpr size_t kRingCapacity = 4096;
+  static constexpr size_t kNumBuckets = 257;
 
   struct Summary {
     uint64_t samples = 0;
@@ -248,26 +251,71 @@ class WindowedOpAmplificationRecorder {
     return inst;
   }
 
+  static size_t value_to_bucket(uint64_t v) {
+    if (v < 64ULL) return static_cast<size_t>(v);
+    unsigned msb = 63u - static_cast<unsigned>(__builtin_clzll(v));
+    if (msb >= 54u) return kNumBuckets - 1;
+    // msb in [6..53] => 48 octaves x 4 sub-buckets = 192 buckets [64..255].
+    unsigned sub = static_cast<unsigned>((v >> (msb - 2u)) & 3u);
+    size_t idx = 64u + static_cast<size_t>(msb - 6u) * 4u + sub;
+    return (idx < kNumBuckets - 1) ? idx : (kNumBuckets - 1);
+  }
+
+  static uint64_t bucket_lower(size_t b) {
+    if (b < 64u) return static_cast<uint64_t>(b);
+    if (b >= kNumBuckets - 1) return (1ULL << 54);
+    size_t rel = b - 64u;
+    unsigned exp = 6u + static_cast<unsigned>(rel >> 2);
+    unsigned sub = static_cast<unsigned>(rel & 3u);
+    uint64_t base = 1ULL << exp;
+    return base + ((base >> 2) * sub);
+  }
+
+  static uint64_t bucket_upper(size_t b) {
+    if (b + 1 >= kNumBuckets) return UINT64_MAX;
+    return bucket_lower(b + 1) - 1ULL;
+  }
+
   void record(AmplifiedOpKind op, uint64_t backend_rpcs,
               uint64_t override_now_sec = 0) {
     size_t idx = static_cast<size_t>(op);
     if (idx >= static_cast<size_t>(AmplifiedOpKind::kCount)) return;
     const uint64_t now_s = override_now_sec > 0 ? override_now_sec : now_sec();
-    const uint64_t win_id = now_s / window_sec_;
-    auto &track = ops_[idx];
-    auto &buf = track.bufs[win_id & 1u];
+    const uint64_t win_id = (now_s / window_sec_) + 1ULL;  // >= 1 (0 = empty)
+    auto &buf = ops_[idx].bufs[win_id & 1u];
 
-    // P31: Lock-free double-buffered ring rotation (zero mutex on hot record()).
-    uint64_t prev_win = buf.window_id.load(std::memory_order_acquire);
-    if (prev_win != win_id) {
-      if (buf.window_id.compare_exchange_strong(prev_win, win_id,
-                                                std::memory_order_acq_rel)) {
-        buf.count.store(0, std::memory_order_release);
+    // Rotate window atomically via a per-buffer spin-clear marker (win_id | kResetBit)
+    // so concurrent writers never race against clearing old bucket counters.
+    constexpr uint64_t kResetBit = (1ULL << 63);
+    while (true) {
+      uint64_t cur = buf.window_id.load(std::memory_order_acquire);
+      if (cur == win_id) break;
+      if ((cur & kResetBit) != 0) {
+        continue;  // another thread is finishing bucket reset
+      }
+      if (buf.window_id.compare_exchange_weak(cur, win_id | kResetBit,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+        buf.samples.store(0, std::memory_order_relaxed);
+        buf.sum.store(0, std::memory_order_relaxed);
+        buf.max_val.store(0, std::memory_order_relaxed);
+        for (auto &bk : buf.buckets) {
+          bk.store(0, std::memory_order_relaxed);
+        }
+        buf.window_id.store(win_id, std::memory_order_release);
+        break;
       }
     }
-    uint64_t pos = buf.count.fetch_add(1, std::memory_order_relaxed);
-    buf.samples[pos % kRingCapacity].store(backend_rpcs,
-                                           std::memory_order_release);
+
+    const size_t b = value_to_bucket(backend_rpcs);
+    buf.buckets[b].fetch_add(1, std::memory_order_relaxed);
+    buf.samples.fetch_add(1, std::memory_order_relaxed);
+    buf.sum.fetch_add(backend_rpcs, std::memory_order_relaxed);
+    uint64_t prev_max = buf.max_val.load(std::memory_order_relaxed);
+    while (backend_rpcs > prev_max &&
+           !buf.max_val.compare_exchange_weak(prev_max, backend_rpcs,
+                                              std::memory_order_relaxed)) {
+    }
   }
 
   Summary snapshot(AmplifiedOpKind op, uint64_t override_now_sec = 0) const {
@@ -275,32 +323,51 @@ class WindowedOpAmplificationRecorder {
     size_t idx = static_cast<size_t>(op);
     if (idx >= static_cast<size_t>(AmplifiedOpKind::kCount)) return out;
     const uint64_t now_s = override_now_sec > 0 ? override_now_sec : now_sec();
-    const uint64_t cur_win = now_s / window_sec_;
+    const uint64_t cur_win = (now_s / window_sec_) + 1ULL;
     const auto &track = ops_[idx];
 
-    std::vector<uint64_t> vals;
-    // Collect active window (and previous window if active is just starting).
-    for (int b = 0; b < 2; ++b) {
-      const auto &buf = track.bufs[b];
-      uint64_t wid = buf.window_id.load(std::memory_order_acquire);
-      if (wid == cur_win || (cur_win > 0 && wid == cur_win - 1)) {
-        size_t n = static_cast<size_t>(std::min<uint64_t>(
-            buf.count.load(std::memory_order_acquire), kRingCapacity));
-        for (size_t i = 0; i < n; ++i) {
-          vals.push_back(buf.samples[i].load(std::memory_order_acquire));
+    auto read_window = [](const WindowBuffer &buf, uint64_t expected_win,
+                          Summary *dst) -> bool {
+      if (buf.window_id.load(std::memory_order_acquire) != expected_win) {
+        return false;
+      }
+      uint64_t total = 0;
+      std::array<uint64_t, kNumBuckets> snap{};
+      for (size_t b = 0; b < kNumBuckets; ++b) {
+        snap[b] = buf.buckets[b].load(std::memory_order_relaxed);
+        total += snap[b];
+      }
+      const uint64_t sum = buf.sum.load(std::memory_order_relaxed);
+      const uint64_t max_v = buf.max_val.load(std::memory_order_relaxed);
+      if (buf.window_id.load(std::memory_order_acquire) != expected_win) {
+        return false;
+      }
+      if (total == 0) return false;
+      dst->samples = total;
+      dst->avg = static_cast<double>(sum) / static_cast<double>(total);
+      dst->max = max_v;
+      const uint64_t target =
+          std::min<uint64_t>(total, ((total * 99ULL) / 100ULL) + 1ULL);
+      uint64_t acc = 0;
+      for (size_t b = 0; b < kNumBuckets; ++b) {
+        acc += snap[b];
+        if (acc >= target) {
+          dst->p99 = std::min<uint64_t>(max_v, bucket_upper(b));
+          if (b < 64u) dst->p99 = static_cast<uint64_t>(b);
+          break;
         }
       }
+      return true;
+    };
+
+    // Active window strictly preferred (eliminates 2-window skew/mixing); fall
+    // back to immediate previous window only when current window has no samples.
+    if (read_window(track.bufs[cur_win & 1u], cur_win, &out)) {
+      return out;
     }
-    if (vals.empty()) return out;
-    std::sort(vals.begin(), vals.end());
-    uint64_t sum = 0;
-    for (uint64_t v : vals) sum += v;
-    out.samples = vals.size();
-    out.avg = static_cast<double>(sum) / static_cast<double>(vals.size());
-    size_t p99_idx =
-        std::min(vals.size() - 1, (vals.size() * 99) / 100);
-    out.p99 = vals[p99_idx];
-    out.max = vals.back();
+    if (cur_win > 1) {
+      (void)read_window(track.bufs[(cur_win - 1ULL) & 1u], cur_win - 1ULL, &out);
+    }
     return out;
   }
 
@@ -308,7 +375,12 @@ class WindowedOpAmplificationRecorder {
     for (auto &t : ops_) {
       for (auto &b : t.bufs) {
         b.window_id.store(0, std::memory_order_release);
-        b.count.store(0, std::memory_order_release);
+        b.samples.store(0, std::memory_order_release);
+        b.sum.store(0, std::memory_order_release);
+        b.max_val.store(0, std::memory_order_release);
+        for (auto &bk : b.buckets) {
+          bk.store(0, std::memory_order_relaxed);
+        }
       }
     }
   }
@@ -316,8 +388,10 @@ class WindowedOpAmplificationRecorder {
  private:
   struct WindowBuffer {
     std::atomic<uint64_t> window_id{0};
-    std::atomic<uint64_t> count{0};
-    std::array<std::atomic<uint64_t>, kRingCapacity> samples{};
+    std::atomic<uint64_t> samples{0};
+    std::atomic<uint64_t> sum{0};
+    std::atomic<uint64_t> max_val{0};
+    std::array<std::atomic<uint64_t>, kNumBuckets> buckets{};
   };
   struct OpTrack {
     std::array<WindowBuffer, 2> bufs{};

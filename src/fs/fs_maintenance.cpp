@@ -21,6 +21,7 @@
 #include <linux/fs.h>
 #include <photon/common/iovector.h>
 #include <photon/common/utility.h>
+#include <pwd.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -840,11 +841,42 @@ void OssFs::run_health_check() {
         "log_cleaner", 600ULL * 1000ULL,
         [log_dir = options_.log_dir]() {
           LogCleaner::Policy pol;
-          (void)LogCleaner::clean_directory(log_dir, pol);
+          pol.max_file_count = 128;
+          pol.active_log_basename = "ossfs2.log";
+          std::string scan_dir = log_dir;
+          {
+            uid_t uid = ::getuid();
+            struct passwd pwd {};
+            struct passwd *res = nullptr;
+            char pbuf[1024];
+            std::string sub;
+            if (::getpwuid_r(uid, &pwd, pbuf, sizeof(pbuf), &res) == 0 &&
+                res != nullptr && res->pw_name != nullptr) {
+              sub = join_paths(log_dir, std::string(res->pw_name));
+            } else {
+              sub = join_paths(log_dir, std::to_string(uid));
+            }
+            struct stat st {};
+            if (::stat(sub.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+              scan_dir = std::move(sub);
+            }
+          }
+          (void)LogCleaner::clean_directory(scan_dir, pol);
         },
         stable_report_phase_sec(phase_key + ":log", 600ULL) * 1000ULL,
         start_now_ms);
   }
+  maintenance_sched.add_task(
+      "mmap_node_table_checkpoint", 60ULL * 1000ULL,
+      [this]() {
+        if (!mmap_node_table_ || !mmap_node_table_->is_open()) return;
+        (void)mmap_node_table_->checkpoint();
+        for (size_t tier = 0; tier < ThreeTierNamePool::kNumTiers; ++tier) {
+          (void)mmap_node_table_->compact_name_pool_tier(tier);
+        }
+      },
+      stable_report_phase_sec(phase_key + ":mmap", 60ULL) * 1000ULL,
+      start_now_ms);
 
   auto thread_func = [&]() {
     uint64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1057,8 +1089,11 @@ void OssFs::flush_parent_meta_coalescer(bool force_all) {
     int64_t mtime_ms = static_cast<int64_t>(mt.tv_sec) * 1000LL +
                        static_cast<int64_t>(mt.tv_nsec) / 1000000LL;
     if (mtime_ms > 0) {
-      (void)PERFORM_BACKGROUND_OBJ_REQUEST(this, set_times, dir_path, mtime_ms,
-                                           0);
+      int sr = PERFORM_BACKGROUND_OBJ_REQUEST(this, set_times, dir_path,
+                                              mtime_ms, 0);
+      if (sr == 0) {
+        parent_meta_coalescer_.clear_ryow_overlay(dir_path);
+      }
     }
   }
 }

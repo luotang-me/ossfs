@@ -105,6 +105,8 @@ void sleep_us(uint64_t us) {
   }
 }
 
+bool is_on_photon_thread() { return photon::CURRENT != nullptr; }
+
 bool sleep_us_cancelable(uint64_t us, const CancelTokenPtr &cancel) {
   if (!cancel) {
     sleep_us(us);
@@ -1006,6 +1008,14 @@ struct SharedEndpointResolver::Impl {
       // P39-1: Use non-blocking c-ares `ares_getaddrinfo` when compiled with
       // c-ares (avoiding libc blocking getaddrinfo/gethostbyname stalls).
       {
+        // P39-1 + P41-9: Non-blocking c-ares DNS resolution using ares_getsock()
+        // + ::poll() (never ::select(), which overflows FD_SETSIZE=1024 in
+        // high-NOFILE FUSE daemons!) and never falling back to blocking
+        // gethostbyname() after a real c-ares timeout/NXDOMAIN.
+        static std::once_flag cares_init_once;
+        std::call_once(cares_init_once, []() {
+          (void)ares_library_init(ARES_LIB_INIT_ALL);
+        });
         struct CaresCtx {
           std::vector<photon::net::IPAddr> *addrs = nullptr;
           bool done = false;
@@ -1014,8 +1024,10 @@ struct SharedEndpointResolver::Impl {
         struct ares_options aopts {};
         aopts.timeout = 2000;
         aopts.tries = 2;
+        bool cares_started = false;
         if (ares_init_options(&ch, &aopts,
                               ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES) == ARES_SUCCESS) {
+          cares_started = true;
           struct ares_addrinfo_hints hints {};
           hints.ai_family = AF_UNSPEC;
           hints.ai_socktype = SOCK_STREAM;
@@ -1046,22 +1058,56 @@ struct SharedEndpointResolver::Impl {
           ares_getaddrinfo(ch, req->host.c_str(), nullptr, &hints, cb, &cctx);
           const uint64_t deadline = steady_now_us() + 5000000ULL;
           while (!cctx.done && steady_now_us() < deadline) {
-            fd_set rfds, wfds;
-            FD_ZERO(&rfds);
-            FD_ZERO(&wfds);
-            int nfds = ares_fds(ch, &rfds, &wfds);
-            if (nfds <= 0) break;
-            struct timeval tv { 0, 200000 };
-            struct timeval *tvp = ares_timeout(ch, &tv, &tv);
-            if (::select(nfds, &rfds, &wfds, nullptr, tvp) >= 0) {
-              ares_process(ch, &rfds, &wfds);
+            ares_socket_t socks[ARES_GETSOCK_MAXNUM];
+            int bitmask = ares_getsock(ch, socks, ARES_GETSOCK_MAXNUM);
+            struct pollfd pfds[ARES_GETSOCK_MAXNUM];
+            nfds_t nfds = 0;
+            for (int i = 0; i < ARES_GETSOCK_MAXNUM; ++i) {
+              short ev = 0;
+              if (ARES_GETSOCK_READABLE(bitmask, i)) ev |= POLLIN;
+              if (ARES_GETSOCK_WRITABLE(bitmask, i)) ev |= POLLOUT;
+              if (ev != 0) {
+                pfds[nfds].fd = socks[i];
+                pfds[nfds].events = ev;
+                pfds[nfds].revents = 0;
+                ++nfds;
+              }
+            }
+            if (nfds == 0) break;
+            struct timeval max_tv { 0, 200000 };
+            struct timeval tv {};
+            struct timeval *tvp = ares_timeout(ch, &max_tv, &tv);
+            int timeout_ms = 200;
+            if (tvp) {
+              timeout_ms = static_cast<int>(tvp->tv_sec * 1000 +
+                                            (tvp->tv_usec + 999) / 1000);
+              if (timeout_ms < 1) timeout_ms = 1;
+              if (timeout_ms > 200) timeout_ms = 200;
+            }
+            int pr = ::poll(pfds, nfds, timeout_ms);
+            if (pr > 0) {
+              for (nfds_t i = 0; i < nfds; ++i) {
+                ares_socket_t rfd =
+                    (pfds[i].revents & (POLLIN | POLLERR | POLLHUP))
+                        ? pfds[i].fd
+                        : ARES_SOCKET_BAD;
+                ares_socket_t wfd =
+                    (pfds[i].revents & (POLLOUT | POLLERR | POLLHUP))
+                        ? pfds[i].fd
+                        : ARES_SOCKET_BAD;
+                if (rfd != ARES_SOCKET_BAD || wfd != ARES_SOCKET_BAD) {
+                  ares_process_fd(ch, rfd, wfd);
+                }
+              }
+            } else if (pr == 0) {
+              ares_process_fd(ch, ARES_SOCKET_BAD, ARES_SOCKET_BAD);
             }
           }
           ares_destroy(ch);
         }
-      }
-      if (all.empty()) {
-        photon::net::gethostbyname(req->host, all);
+        if (!cares_started && all.empty()) {
+          photon::net::gethostbyname(req->host, all);
+        }
       }
 #else
       photon::net::gethostbyname(req->host, all);
@@ -1347,6 +1393,28 @@ class CloudDriveResolver : public photon::net::Resolver {
     } else {
       imp.selector.report_failure(k, now);
     }
+  }
+
+  // P42-1: Returns interleaved dual-stack candidate IPs for RFC 8305
+  // Happy Eyeballs connect probing when multiple endpoints exist.
+  std::vector<std::string> candidate_ips(const std::string &host) {
+    std::vector<std::string> raw;
+    auto &imp = *shared_->impl_;
+    bool pref_v6 = false;
+    {
+      std::lock_guard<std::mutex> lk(imp.mu);
+      auto it = imp.cache.find(host);
+      if (it != imp.cache.end()) {
+        pref_v6 = it->second.prefer_v6;
+        if (allow_ipv4_) {
+          for (const auto &a : it->second.ipv4) raw.push_back(ip_to_key(a));
+        }
+        if (allow_ipv6_) {
+          for (const auto &a : it->second.ipv6) raw.push_back(ip_to_key(a));
+        }
+      }
+    }
+    return interleave_happy_eyeballs_ips(raw, pref_v6);
   }
 
  private:
@@ -2163,6 +2231,20 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
                                opts_.low_speed_time_sec > 0
                                    ? (600ULL * 1000 * 1000)
                                    : 0);
+  // P42-2: Per-progress stall watchdog window + low-speed rate enforcement so
+  // blackholed zero-copy connections abort promptly instead of hanging 600s!
+  const uint64_t req_stall_sec =
+      req.low_speed_time_sec > 0 ? req.low_speed_time_sec
+                                 : opts_.low_speed_time_sec;
+  const uint64_t eff_ls_bps =
+      req.low_speed_limit_bps > 0 ? req.low_speed_limit_bps
+                                  : opts_.low_speed_limit_bps;
+  const uint64_t stall_window_us =
+      (req_stall_sec > 0)
+          ? std::min<uint64_t>(eff_timeout_us,
+                               std::max<uint64_t>(req_stall_sec * 1000000ULL,
+                                                  1000000ULL))
+          : eff_timeout_us;
 
   // Build HTTP/1.1 request headers once so connection retries reuse them.
   std::string hdr;
@@ -2252,11 +2334,71 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
         if (!ip.undefined()) {
           resolver_->report_result(ip, steady_now_us() - start_us, false);
         }
+        // P42-1: On connect failure with multi-IP/dual-stack host, run an RFC
+        // 8305 Happy Eyeballs probe to identify a healthy winning IP and update
+        // SharedEndpointResolver preference before retrying!
+        if (attempt == 0 && opts_.proxy.empty()) {
+          auto cand = resolver_->candidate_ips(parsed.host);
+          if (cand.size() > 1) {
+            std::string win_ip;
+            const uint64_t he_to =
+                std::min<uint64_t>(eff_timeout_us, 3ULL * 1000 * 1000);
+            int pfd = happy_eyeballs_connect_tcp(cand, parsed.port, he_to, 250,
+                                                 &win_ip);
+            if (pfd >= 0) {
+              ::close(pfd);
+              if (opts_.shared_resolver && !win_ip.empty()) {
+                opts_.shared_resolver->observe_resolved_ip(
+                    parsed.host, win_ip, /*ok=*/true,
+                    steady_now_us() - start_us,
+                    opts_.dns_cache_timeout_sec * 1000000ULL);
+              }
+              continue;
+            }
+          }
+        }
       }
       *handled = true;
       return -e;
     }
-    sock->timeout(eff_timeout_us);
+    const uint64_t sock_io_timeout_us =
+        std::min<uint64_t>(eff_timeout_us, stall_window_us);
+    sock->timeout(sock_io_timeout_us);
+    uint64_t last_progress_us = steady_now_us();
+    uint64_t rate_win_start_us = last_progress_us;
+    uint64_t rate_win_bytes = 0;
+    const uint64_t overall_deadline_us = last_progress_us + eff_timeout_us;
+    auto check_stall = [&](uint64_t now) -> int {
+      if (now >= overall_deadline_us) return -ETIMEDOUT;
+      if (now >= last_progress_us &&
+          (now - last_progress_us) >= stall_window_us) {
+        return -ETIMEDOUT;
+      }
+      if (eff_ls_bps > 0 && req_stall_sec > 0 && now > rate_win_start_us &&
+          (now - rate_win_start_us) >= stall_window_us) {
+        uint64_t elapsed_us = now - rate_win_start_us;
+        uint64_t min_bytes =
+            (eff_ls_bps * (elapsed_us / 1000ULL)) / 1000ULL;
+        if (rate_win_bytes < min_bytes) {
+          LOG_WARN("zero-copy HTTP stalled below low_speed (` B/s): `",
+                   eff_ls_bps, redact_http_url(req.url));
+          return -ETIMEDOUT;
+        }
+        rate_win_start_us = now;
+        rate_win_bytes = 0;
+      }
+      return 0;
+    };
+    auto note_progress = [&](uint64_t bytes) {
+      uint64_t now = steady_now_us();
+      last_progress_us = now;
+      rate_win_bytes += bytes;
+      if (eff_ls_bps > 0 && req_stall_sec > 0 && now > rate_win_start_us &&
+          (now - rate_win_start_us) >= stall_window_us) {
+        rate_win_start_us = now;
+        rate_win_bytes = bytes;
+      }
+    };
     int sock_fd = extract_socket_fd(sock);
     apply_socket_tuning(sock_fd, opts_);
     bool drop_sock = true;
@@ -2333,7 +2475,7 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
             return -ECANCELED;
           }
           uint64_t now = steady_now_us();
-          if (now >= send_deadline_us) {
+          if (now >= send_deadline_us || check_stall(now) < 0) {
             saved_err = ETIMEDOUT;
             io_err = true;
             break;
@@ -2346,7 +2488,11 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
             // Delayed-ACK interaction with large non-blocking chunks.
             const size_t ktls_chunk =
                 std::min<uint64_t>(64ULL * 1024, req.body_size - sent);
-            uint64_t rem_us = send_deadline_us - now;
+            uint64_t rem_us = std::min<uint64_t>(
+                send_deadline_us - now,
+                (last_progress_us + stall_window_us > now)
+                    ? (last_progress_us + stall_window_us - now)
+                    : 0ULL);
             uint64_t slice_us = req.cancel_token
                                     ? std::min<uint64_t>(rem_us, 50000ULL)
                                     : std::min<uint64_t>(rem_us, 500000ULL);
@@ -2355,6 +2501,7 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
                 slice_us);
             if (w > 0) {
               sent += static_cast<uint64_t>(w);
+              note_progress(static_cast<uint64_t>(w));
               zero_copy_sendfile_bytes_.fetch_add(static_cast<uint64_t>(w),
                                                   std::memory_order_relaxed);
               continue;
@@ -2369,6 +2516,7 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
             ssize_t w = ::sendfile(sock_fd, src_fd, &cur_off, chunk);
             if (w > 0) {
               sent += static_cast<uint64_t>(w);
+              note_progress(static_cast<uint64_t>(w));
               zero_copy_sendfile_bytes_.fetch_add(static_cast<uint64_t>(w),
                                                   std::memory_order_relaxed);
               continue;
@@ -2380,10 +2528,14 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
             }
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-              uint64_t rem_us = send_deadline_us - now;
+              uint64_t rem_us = std::min<uint64_t>(
+                  send_deadline_us - now,
+                  (last_progress_us + stall_window_us > now)
+                      ? (last_progress_us + stall_window_us - now)
+                      : 0ULL);
               uint64_t slice_us = req.cancel_token
                                       ? std::min<uint64_t>(rem_us, 50000ULL)
-                                      : rem_us;
+                                      : std::min<uint64_t>(rem_us, 500000ULL);
               int wr = wait_socket_writable(sock_fd, slice_us);
               if (wr < 0 && wr != -ETIMEDOUT) {
                 saved_err = -wr;
@@ -2404,6 +2556,7 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
             break;
           }
           sent += static_cast<uint64_t>(w);
+          note_progress(static_cast<uint64_t>(w));
           zero_copy_sendfile_bytes_.fetch_add(static_cast<uint64_t>(w),
                                               std::memory_order_relaxed);
         }
@@ -2795,7 +2948,7 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
               return -ECANCELED;
             }
             uint64_t now = steady_now_us();
-            if (now >= recv_deadline_us) {
+            if (now >= recv_deadline_us || check_stall(now) < 0) {
               *handled = true;
               return -ETIMEDOUT;
             }
@@ -2805,10 +2958,14 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
             if (in_pipe < 0) {
               if (errno == EINTR) continue;
               if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                uint64_t rem_us = recv_deadline_us - now;
+                uint64_t rem_us = std::min<uint64_t>(
+                    recv_deadline_us - now,
+                    (last_progress_us + stall_window_us > now)
+                        ? (last_progress_us + stall_window_us - now)
+                        : 0ULL);
                 uint64_t slice_us = req.cancel_token
                                         ? std::min<uint64_t>(rem_us, 50000ULL)
-                                        : rem_us;
+                                        : std::min<uint64_t>(rem_us, 500000ULL);
                 int rr = wait_socket_readable(sock_fd, slice_us);
                 if (rr < 0 && rr != -ETIMEDOUT) {
                   *handled = true;
@@ -2823,6 +2980,7 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
               *handled = true;
               return -EIO;
             }
+            note_progress(static_cast<uint64_t>(in_pipe));
             size_t pipe_rem = static_cast<size_t>(in_pipe);
             while (pipe_rem > 0) {
               off_t out_off = req.sink->raw_write_offset();
@@ -2881,12 +3039,17 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
             *handled = true;
             return -ECANCELED;
           }
+          if (check_stall(steady_now_us()) < 0) {
+            *handled = true;
+            return -ETIMEDOUT;
+          }
           ssize_t r =
               sock->recv(tmp.data(), std::min<uint64_t>(tmp.size(), rem));
           if (r <= 0) {
             *handled = true;
             return -(r < 0 && errno ? errno : EIO);
           }
+          note_progress(static_cast<uint64_t>(r));
           int wr = consume_bytes(tmp.data(), static_cast<size_t>(r));
           if (wr < 0) {
             *handled = true;
@@ -3307,14 +3470,23 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
   total_requests_.fetch_add(1, std::memory_order_relaxed);
   http1_requests_.fetch_add(1, std::memory_order_relaxed);
   const uint64_t total_lat_us = steady_now_us() - start_us;
-  if (total_lat_us >= kHttpSlowErrorUs) {
+  const bool is_bulk_req =
+      is_bulk || (req.sink != nullptr || req.body_size >= 1024ULL * 1024 ||
+                  resp.sink_bytes >= 1024ULL * 1024);
+  const uint64_t slow_err_us =
+      is_bulk_req ? kHttpBulkSlowErrorUs : kHttpSlowErrorUs;
+  const uint64_t slow_warn_us =
+      is_bulk_req ? kHttpBulkSlowWarnUs : kHttpSlowWarnUs;
+  if (total_lat_us >= slow_err_us) {
     slow_error_requests_.fetch_add(1, std::memory_order_relaxed);
-    LOG_ERROR("HTTP slow error (`ms): ` ` status=`", total_lat_us / 1000ULL,
+    LOG_ERROR("HTTP slow error (`ms, bulk=`): ` ` status=`",
+              total_lat_us / 1000ULL, is_bulk_req ? 1 : 0,
               http_method_name(req.method), redact_http_url(req.url),
               resp.status);
-  } else if (total_lat_us >= kHttpSlowWarnUs) {
+  } else if (total_lat_us >= slow_warn_us) {
     slow_warn_requests_.fetch_add(1, std::memory_order_relaxed);
-    LOG_WARN("HTTP slow warn (`ms): ` ` status=`", total_lat_us / 1000ULL,
+    LOG_WARN("HTTP slow warn (`ms, bulk=`): ` ` status=`",
+             total_lat_us / 1000ULL, is_bulk_req ? 1 : 0,
              http_method_name(req.method), redact_http_url(req.url),
              resp.status);
   }

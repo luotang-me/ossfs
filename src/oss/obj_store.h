@@ -289,9 +289,9 @@ class IObjStore {
                                    off_t offset,
                                    std::string *response_etag = nullptr) = 0;
 
-  virtual ssize_t get_object_range_to_fd(std::string_view path, int fd,
-                                         off_t fd_offset, off_t obj_offset,
-                                         size_t count) {
+  virtual ssize_t get_object_range_to_fd(
+      std::string_view path, int fd, off_t fd_offset, off_t obj_offset,
+      size_t count, const std::string *expected_etag = nullptr) {
     return -ENOSYS;
   }
 

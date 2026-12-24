@@ -600,13 +600,15 @@ TEST(CloudDriveMockServerTest, EndToEndGoogleDrive) {
   std::string d1 = "dup~id1111111111.txt";
   std::string d2 = "dup~id2222222222.txt";
   {
-    auto m = mount_cloud_fs(Provider::kGoogleDrive, port, staging.path());
+    auto m = mount_cloud_fs(Provider::kGoogleDrive, port, staging.path(),
+                          1280 * 1024, {}, true, /*fast_retry=*/true);
     auto entries = list_fs_dir(m->fs.get(), kMountPointNodeId);
     EXPECT_NE(std::find(entries.begin(), entries.end(), d1), entries.end());
     EXPECT_NE(std::find(entries.begin(), entries.end(), d2), entries.end());
   }
   // Remount and look up disambiguated names directly without readdir.
-  auto m = mount_cloud_fs(Provider::kGoogleDrive, port, staging.path());
+  auto m = mount_cloud_fs(Provider::kGoogleDrive, port, staging.path(),
+                          1280 * 1024, {}, true, /*fast_retry=*/true);
   uint64_t nid1 = 0, nid2 = 0;
   struct stat st1 {}, st2 {};
   ASSERT_EQ(m->fs->lookup(kMountPointNodeId, d1, &nid1, &st1), 0);
@@ -739,7 +741,8 @@ TEST(CloudDriveMockServerTest, EndToEndOneDrive) {
   uint16_t port = server.start();
   ASSERT_NE(port, 0);
 
-  auto m = mount_cloud_fs(Provider::kOneDrive, port, staging.path());
+  auto m = mount_cloud_fs(Provider::kOneDrive, port, staging.path(),
+                          1280 * 1024, {}, true, /*fast_retry=*/true);
   auto entries = list_fs_dir(m->fs.get(), kMountPointNodeId);
   ASSERT_EQ(entries.size(), 4u);
 
@@ -872,7 +875,8 @@ TEST(CloudDriveMockServerTest, EndToEndBaidu) {
   uint16_t port = server.start();
   ASSERT_NE(port, 0);
 
-  auto m = mount_cloud_fs(Provider::kBaidu, port, staging.path(), 1024 * 1024);
+  auto m = mount_cloud_fs(Provider::kBaidu, port, staging.path(), 1024 * 1024,
+                          {}, true, /*fast_retry=*/true);
   auto entries = list_fs_dir(m->fs.get(), kMountPointNodeId);
   ASSERT_EQ(entries.size(), 3u);
 

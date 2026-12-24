@@ -133,6 +133,65 @@ make install
 > [!NOTE] 
 > For both pre-compiled packages and source compilation, aarch64 support is currently only available for Alibaba Cloud Linux 3. Other ARM-based systems are not supported.
 
+### Fast Development Build & Testing
+
+For rapid local iteration and parallel unit testing, use [`scripts/dev_build.sh`](scripts/dev_build.sh). It automatically detects whether the host has a supported native toolchain (`g++ >= 9` and libcurl headers) or falls back to a persistent background Docker builder container (`ossfs-dev-builder`) with Ninja, `ccache`, `lld`/`mold`, offline dependency cache, and sharded CTest enabled:
+
+```bash
+# 1. Configure (Ninja + ccache + fast linker + fast-dev symbols + PCH + 8 CTest shards)
+./scripts/dev_build.sh configure --fast-dev --pch --shards 8
+
+# 2. L1 single-TU syntax/type check (~1s warm)
+./scripts/dev_build.sh obj src/oss/clouddrive/cd_s3.cpp
+
+# 3. L2 incremental build & link (default targets: ossfs2 ossfs2-test curl_dns_probe)
+./scripts/dev_build.sh build ossfs2-test
+
+# 4. Run targeted unit tests (GTest filter) or full parallel sharded CTest (~19s on 64 cores)
+./scripts/dev_build.sh test "CloudDriveMockServerTest.EndToEndBaidu"
+./scripts/dev_build.sh test
+
+# 5. Inspect ccache statistics, open builder shell, or stop the persistent container
+./scripts/dev_build.sh ccache-stats
+./scripts/dev_build.sh shell
+./scripts/dev_build.sh stop-container
+```
+
+#### Build Profiles & Flags
+
+| Flag / Profile | Description |
+| :--- | :--- |
+| `--fast-dev` (default) | Enables `-DOSSFS_FAST_DEV_BUILD=ON` (`-O1 -g1` for `ossfs2_common`/`ossfs2`) for ~5× smaller artifacts and fast linking. |
+| `--release` | Full `RelWithDebInfo` (`-O2 -g`), matching production builds (`OSSFS_FAST_DEV_BUILD=OFF`). |
+| `--asan` / `--tsan` | Enables AddressSanitizer + UBSan (`-DENABLE_ASAN=ON -DENABLE_UBSAN=ON`) or ThreadSanitizer (`-DENABLE_TSAN=ON`). |
+| `--pch` / `--no-pch` | Toggles CMake precompiled headers (`-DENABLE_PCH=ON/OFF`) on `ossfs2_common` and `ossfs2-test`. |
+| `--shards N` | Sets `OSSFS_TEST_SHARDS` for parallel CTest execution (defaults to `8` on `>= 32`-core hosts, `4` otherwise). |
+| `--native` / `--docker` | Forces host-native compilation or persistent Docker builder mode. |
+
+#### Direct CMake Options & Offline Cache
+
+You can also invoke CMake + Ninja directly without the wrapper script:
+
+```bash
+cmake -G Ninja -B build-dev \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DENABLE_TESTING=ON \
+  -DENABLE_CCACHE=ON \
+  -DOSSFS_LINKER=auto \
+  -DOSSFS_FAST_DEV_BUILD=ON \
+  -DENABLE_PCH=ON \
+  -DOSSFS_TEST_SHARDS=8 \
+  -DOSSFS_DEPS_CACHE_DIR="$HOME/.cache/ossfs-deps"
+ninja -C build-dev -j$(nproc) ossfs2 ossfs2-test
+ctest --test-dir build-dev --output-on-failure -j8
+```
+
+Key options and environment variables:
+* `OSSFS_LINKER`: `auto` (default, prefers `mold` > `lld` > `gold` > `bfd`), `mold`, `lld`, `gold`, or `bfd`.
+* `OSSFS_FAST_DEV_BUILD`: Uses `-O1 -g1` during local development; automatically disabled when `SEPARATE_DEBUG_SYMBOLS=ON` or `CPACK_GENERATOR` is set so release packaging is unaffected.
+* `OSSFS_DEPS_CACHE_DIR`: Directory containing pre-fetched dependency tarballs (`openssl`, `PhotonLibOS`, `gflags`, `googletest`, `CLI11`, `libaio`, `cityhash`) and optional `photon_deps/{rapidjson,rapidxml,rapidyaml}-src` for fully offline CMake configuration.
+* `OSSFS_DEV_IMAGE` / `OSSFS_CCACHE_DIR` / `OSSFS_BUILD_ROOT`: Override the Docker dev image (default `local/ossfs-dev-debian11:ccache-lld`), host `ccache` directory (`~/.cache/ossfs-ccache`), and out-of-tree build root (`~/.cache/ossfs-builds`).
+
 ## Contributing
 Contributions are welcome! Please follow these steps:
 

@@ -18,13 +18,17 @@
 
 #include <errno.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 namespace OssFileSystem {
 
@@ -102,13 +106,13 @@ class NodeTableBudget {
             ? mb
             : ((mb * (100ULL - kReaddirReservePct)) / 100ULL);
 
-    // CAS loop on pending_nodes_ (paired with active_nodes_) and then
-    // pending_bytes_ (rolling back pending_nodes_ if bytes exceed ceiling).
+    // P42-6: Single unified used_nodes_ / used_bytes_ atomics (covering BOTH
+    // active + pending) eliminate the transient 2x double-count during
+    // commit_pending()!
     if (mn > 0 && count > 0) {
-      uint64_t cur_pn = pending_nodes_.load(std::memory_order_relaxed);
+      uint64_t cur_un = used_nodes_.load(std::memory_order_acquire);
       while (true) {
-        uint64_t act_n = active_nodes_.load(std::memory_order_acquire);
-        if (act_n + cur_pn + count > eff_nodes) {
+        if (cur_un + count > eff_nodes) {
           if (cls == NodeAdmissionClass::kReaddir) {
             readdir_rejects_.fetch_add(1, std::memory_order_relaxed);
           } else {
@@ -116,23 +120,22 @@ class NodeTableBudget {
           }
           return false;
         }
-        if (pending_nodes_.compare_exchange_weak(cur_pn, cur_pn + count,
-                                                 std::memory_order_acq_rel,
-                                                 std::memory_order_relaxed)) {
+        if (used_nodes_.compare_exchange_weak(cur_un, cur_un + count,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
           break;
         }
       }
     } else if (count > 0) {
-      pending_nodes_.fetch_add(count, std::memory_order_acq_rel);
+      used_nodes_.fetch_add(count, std::memory_order_acq_rel);
     }
 
     if (mb > 0 && bytes > 0) {
-      uint64_t cur_pb = pending_bytes_.load(std::memory_order_relaxed);
+      uint64_t cur_ub = used_bytes_.load(std::memory_order_acquire);
       while (true) {
-        uint64_t act_b = active_bytes_.load(std::memory_order_acquire);
-        if (act_b + cur_pb + bytes > eff_bytes) {
+        if (cur_ub + bytes > eff_bytes) {
           if (count > 0) {
-            pending_nodes_.fetch_sub(count, std::memory_order_acq_rel);
+            sub_clamped(used_nodes_, count);
           }
           if (cls == NodeAdmissionClass::kReaddir) {
             readdir_rejects_.fetch_add(1, std::memory_order_relaxed);
@@ -141,19 +144,21 @@ class NodeTableBudget {
           }
           return false;
         }
-        if (pending_bytes_.compare_exchange_weak(cur_pb, cur_pb + bytes,
-                                                 std::memory_order_acq_rel,
-                                                 std::memory_order_relaxed)) {
+        if (used_bytes_.compare_exchange_weak(cur_ub, cur_ub + bytes,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
           break;
         }
       }
     } else if (bytes > 0) {
-      pending_bytes_.fetch_add(bytes, std::memory_order_acq_rel);
+      used_bytes_.fetch_add(bytes, std::memory_order_acq_rel);
     }
 
+    if (count > 0) pending_nodes_.fetch_add(count, std::memory_order_acq_rel);
+    if (bytes > 0) pending_bytes_.fetch_add(bytes, std::memory_order_acq_rel);
+
     if (cls == NodeAdmissionClass::kReaddir && mn > 0) {
-      uint64_t used_n = active_nodes_.load(std::memory_order_relaxed) +
-                        pending_nodes_.load(std::memory_order_relaxed);
+      uint64_t used_n = used_nodes_.load(std::memory_order_relaxed);
       if (used_n > (mn * (100ULL - kReaddirReservePct)) / 100ULL) {
         reserved_hits_.fetch_add(1, std::memory_order_relaxed);
       }
@@ -167,15 +172,15 @@ class NodeTableBudget {
   }
 
   // Transitions a pending reservation into active committed usage (`CommitPending`).
+  // P42-6: Because used_nodes_/used_bytes_ already include the pending charge,
+  // commit_pending() only decrements diagnostic pending counters (zero 2x spike!).
   void commit_pending(NodeBudgetReservation *res) {
     if (!res || !res->active) return;
     if (res->count > 0) {
-      active_nodes_.fetch_add(res->count, std::memory_order_acq_rel);
-      pending_nodes_.fetch_sub(res->count, std::memory_order_acq_rel);
+      sub_clamped(pending_nodes_, res->count);
     }
     if (res->bytes > 0) {
-      active_bytes_.fetch_add(res->bytes, std::memory_order_acq_rel);
-      pending_bytes_.fetch_sub(res->bytes, std::memory_order_acq_rel);
+      sub_clamped(pending_bytes_, res->bytes);
     }
     res->active = false;
     commits_.fetch_add(1, std::memory_order_relaxed);
@@ -185,10 +190,12 @@ class NodeTableBudget {
   void cancel_pending(NodeBudgetReservation *res) {
     if (!res || !res->active) return;
     if (res->count > 0) {
-      pending_nodes_.fetch_sub(res->count, std::memory_order_acq_rel);
+      sub_clamped(pending_nodes_, res->count);
+      sub_clamped(used_nodes_, res->count);
     }
     if (res->bytes > 0) {
-      pending_bytes_.fetch_sub(res->bytes, std::memory_order_acq_rel);
+      sub_clamped(pending_bytes_, res->bytes);
+      sub_clamped(used_bytes_, res->bytes);
     }
     res->active = false;
     cancels_.fetch_add(1, std::memory_order_relaxed);
@@ -196,47 +203,198 @@ class NodeTableBudget {
 
   // Direct accounting for already-created / destroyed inodes.
   void account_added(uint64_t count, uint64_t bytes) {
-    if (count > 0) active_nodes_.fetch_add(count, std::memory_order_relaxed);
-    if (bytes > 0) active_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    if (count > 0) used_nodes_.fetch_add(count, std::memory_order_acq_rel);
+    if (bytes > 0) used_bytes_.fetch_add(bytes, std::memory_order_acq_rel);
   }
 
   void release_active(uint64_t count, uint64_t bytes) {
-    if (count > 0) {
-      uint64_t cur = active_nodes_.load(std::memory_order_relaxed);
-      while (cur > 0) {
-        uint64_t next = (cur > count) ? (cur - count) : 0;
-        if (active_nodes_.compare_exchange_weak(cur, next,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_relaxed)) {
-          break;
-        }
-      }
-    }
-    if (bytes > 0) {
-      uint64_t cur = active_bytes_.load(std::memory_order_relaxed);
-      while (cur > 0) {
-        uint64_t next = (cur > bytes) ? (cur - bytes) : 0;
-        if (active_bytes_.compare_exchange_weak(cur, next,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_relaxed)) {
-          break;
-        }
-      }
-    }
+    if (count > 0) sub_clamped(used_nodes_, count);
+    if (bytes > 0) sub_clamped(used_bytes_, bytes);
   }
 
-  // P38-6: Per-mount lightweight Account view (ByteFuse NodeTableBudget::Account)
-  // that tracks a single mount's active nodes/bytes alongside the global budget
-  // and supports two-step `reserve_pending_after_reclaim()` admission.
+  // P42-6: Atomically transfers reclaimed (reclaimed_nodes, reclaimed_bytes)
+  // directly into a caller's pending reservation (releasing any surplus and
+  // charging any deficit without opening a steal window to concurrent callers!).
+  bool transfer_reclaimed_to_pending(uint64_t reclaimed_nodes,
+                                     uint64_t reclaimed_bytes,
+                                     uint64_t need_nodes, uint64_t need_bytes,
+                                     NodeAdmissionClass cls,
+                                     NodeBudgetReservation *res_out) {
+    if (res_out) *res_out = NodeBudgetReservation{};
+    const uint64_t mn = max_nodes_.load(std::memory_order_acquire);
+    const uint64_t mb = max_bytes_.load(std::memory_order_acquire);
+    const uint64_t eff_nodes =
+        (cls == NodeAdmissionClass::kReaddir || mn == 0)
+            ? mn
+            : ((mn * (100ULL - kReaddirReservePct)) / 100ULL);
+    const uint64_t eff_bytes =
+        (cls == NodeAdmissionClass::kReaddir || mb == 0)
+            ? mb
+            : ((mb * (100ULL - kReaddirReservePct)) / 100ULL);
+
+    // Apply net node change atomically; if reclaimed >= need, release surplus.
+    if (reclaimed_nodes >= need_nodes) {
+      const uint64_t surplus = reclaimed_nodes - need_nodes;
+      if (surplus > 0) sub_clamped(used_nodes_, surplus);
+    } else {
+      const uint64_t deficit = need_nodes - reclaimed_nodes;
+      if (mn > 0) {
+        uint64_t cur = used_nodes_.load(std::memory_order_acquire);
+        while (true) {
+          if (cur + deficit > eff_nodes) {
+            if (reclaimed_nodes > 0) sub_clamped(used_nodes_, reclaimed_nodes);
+            if (reclaimed_bytes > 0) sub_clamped(used_bytes_, reclaimed_bytes);
+            return false;
+          }
+          if (used_nodes_.compare_exchange_weak(cur, cur + deficit,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+            break;
+          }
+        }
+      } else {
+        used_nodes_.fetch_add(deficit, std::memory_order_acq_rel);
+      }
+    }
+
+    if (reclaimed_bytes >= need_bytes) {
+      const uint64_t surplus = reclaimed_bytes - need_bytes;
+      if (surplus > 0) sub_clamped(used_bytes_, surplus);
+    } else {
+      const uint64_t deficit = need_bytes - reclaimed_bytes;
+      if (mb > 0) {
+        uint64_t cur = used_bytes_.load(std::memory_order_acquire);
+        while (true) {
+          if (cur + deficit > eff_bytes) {
+            // Roll back node transfer completely.
+            sub_clamped(used_nodes_, need_nodes);
+            if (reclaimed_bytes > 0) sub_clamped(used_bytes_, reclaimed_bytes);
+            return false;
+          }
+          if (used_bytes_.compare_exchange_weak(cur, cur + deficit,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+            break;
+          }
+        }
+      } else {
+        used_bytes_.fetch_add(deficit, std::memory_order_acq_rel);
+      }
+    }
+
+    if (need_nodes > 0) pending_nodes_.fetch_add(need_nodes, std::memory_order_acq_rel);
+    if (need_bytes > 0) pending_bytes_.fetch_add(need_bytes, std::memory_order_acq_rel);
+    if (res_out) {
+      res_out->count = need_nodes;
+      res_out->bytes = need_bytes;
+      res_out->active = true;
+    }
+    return true;
+  }
+
+  // P38-6 + P42-6: Per-mount lightweight Account view with:
+  //   - >= 90% global soft fair-share throttling across co-located mounts
+  //   - lock-free 63-bit refcount + bit-63 closed-bit unmount drain gate
+  //   - atomic reclaimed-quota transfer in reserve_pending_after_reclaim().
   class Account {
    public:
+    static constexpr uint64_t kClosedBit = (1ULL << 63);
+
     explicit Account(NodeTableBudget *parent = nullptr, uint64_t mount_id = 0)
-        : parent_(parent), mount_id_(mount_id) {}
+        : parent_(parent), mount_id_(mount_id) {
+      if (parent_) {
+        parent_->active_accounts_.fetch_add(1, std::memory_order_acq_rel);
+        registered_ = true;
+      }
+    }
+
+    ~Account() {
+      (void)close_and_drain(0);
+    }
+
+    Account(const Account &) = delete;
+    Account &operator=(const Account &) = delete;
+
+    // Lock-free 63-bit refcount + bit-63 closed gate for unmount draining.
+    bool try_enter() {
+      uint64_t cur = drain_gate_.load(std::memory_order_acquire);
+      while (true) {
+        if ((cur & kClosedBit) != 0) return false;
+        if (drain_gate_.compare_exchange_weak(cur, cur + 1ULL,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+          return true;
+        }
+      }
+    }
+
+    void leave() {
+      uint64_t prev = drain_gate_.fetch_sub(1ULL, std::memory_order_acq_rel);
+      if ((prev & ~kClosedBit) == 1ULL && (prev & kClosedBit) != 0) {
+        std::lock_guard<std::mutex> lk(drain_mu_);
+        drain_cv_.notify_all();
+      }
+    }
+
+    bool close_and_drain(uint64_t timeout_ms = 5000) {
+      drain_gate_.fetch_or(kClosedBit, std::memory_order_acq_rel);
+      bool drained = true;
+      if ((drain_gate_.load(std::memory_order_acquire) & ~kClosedBit) != 0) {
+        if (timeout_ms == 0) {
+          drained = false;
+        } else {
+          std::unique_lock<std::mutex> lk(drain_mu_);
+          drained = drain_cv_.wait_for(
+              lk, std::chrono::milliseconds(timeout_ms), [this]() {
+                return (drain_gate_.load(std::memory_order_acquire) &
+                        ~kClosedBit) == 0;
+              });
+        }
+      }
+      if (registered_ && parent_) {
+        registered_ = false;
+        sub_clamped(parent_->active_accounts_, 1);
+      }
+      return drained;
+    }
+
+    bool is_closed() const {
+      return (drain_gate_.load(std::memory_order_acquire) & kClosedBit) != 0;
+    }
 
     bool reserve_pending(uint64_t count, uint64_t bytes,
                          NodeAdmissionClass cls,
                          NodeBudgetReservation *res_out) {
+      if (!try_enter()) {
+        if (res_out) *res_out = NodeBudgetReservation{};
+        return false;
+      }
+      struct LeaveGuard {
+        Account *a;
+        ~LeaveGuard() { a->leave(); }
+      } lg{this};
       if (!parent_) return true;
+      // P42-6: Per-mount soft fair-share gate when global budget >= 90% full
+      // and multiple mounts are active: throttle over-share ordinary callers.
+      if (cls == NodeAdmissionClass::kOrdinary) {
+        const uint64_t n_accts =
+            parent_->active_accounts_.load(std::memory_order_acquire);
+        const uint64_t mn = parent_->max_nodes_.load(std::memory_order_acquire);
+        if (n_accts > 1 && mn > 0) {
+          const uint64_t used_n =
+              parent_->used_nodes_.load(std::memory_order_acquire);
+          const uint64_t high_water = (mn * 90ULL) / 100ULL;
+          const uint64_t fair_nodes = std::max<uint64_t>(1, mn / n_accts);
+          if (used_n >= high_water &&
+              active_nodes_.load(std::memory_order_acquire) + count >
+                  fair_nodes) {
+            parent_->ordinary_rejects_.fetch_add(1, std::memory_order_relaxed);
+            parent_->fair_share_rejects_.fetch_add(1, std::memory_order_relaxed);
+            if (res_out) *res_out = NodeBudgetReservation{};
+            return false;
+          }
+        }
+      }
       return parent_->reserve_pending(count, bytes, cls, res_out);
     }
 
@@ -245,6 +403,14 @@ class NodeTableBudget {
                                        NodeAdmissionClass cls,
                                        NodeBudgetReservation *res_out,
                                        ReclaimFn &&reclaim_fn) {
+      if (!try_enter()) {
+        if (res_out) *res_out = NodeBudgetReservation{};
+        return false;
+      }
+      struct LeaveGuard {
+        Account *a;
+        ~LeaveGuard() { a->leave(); }
+      } lg{this};
       if (!parent_) return true;
       return parent_->reserve_pending_after_reclaim(
           count, bytes, cls, res_out, std::forward<ReclaimFn>(reclaim_fn));
@@ -278,21 +444,14 @@ class NodeTableBudget {
     }
 
    private:
-    static void sub_clamped(std::atomic<uint64_t> &a, uint64_t delta) {
-      uint64_t cur = a.load(std::memory_order_relaxed);
-      while (cur > 0) {
-        uint64_t next = (cur > delta) ? (cur - delta) : 0;
-        if (a.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
-                                    std::memory_order_relaxed)) {
-          break;
-        }
-      }
-    }
-
     NodeTableBudget *parent_ = nullptr;
     uint64_t mount_id_ = 0;
+    bool registered_ = false;
     std::atomic<uint64_t> active_nodes_{0};
     std::atomic<uint64_t> active_bytes_{0};
+    std::atomic<uint64_t> drain_gate_{0};
+    std::mutex drain_mu_;
+    std::condition_variable drain_cv_;
   };
 
   template <typename ReclaimFn>
@@ -301,18 +460,31 @@ class NodeTableBudget {
                                      NodeBudgetReservation *res_out,
                                      ReclaimFn &&reclaim_fn) {
     if (reserve_pending(count, bytes, cls, res_out)) return true;
-    reclaim_fn();
-    return reserve_pending(count, bytes, cls, res_out);
+    using Ret = decltype(reclaim_fn());
+    if constexpr (std::is_same_v<Ret, std::pair<uint64_t, uint64_t>>) {
+      auto [rn, rb] = reclaim_fn();
+      if (rn > 0 || rb > 0) {
+        return transfer_reclaimed_to_pending(rn, rb, count, bytes, cls, res_out);
+      }
+      return reserve_pending(count, bytes, cls, res_out);
+    } else {
+      reclaim_fn();
+      return reserve_pending(count, bytes, cls, res_out);
+    }
   }
 
   Snapshot snapshot() const {
+    const uint64_t un = used_nodes_.load(std::memory_order_acquire);
+    const uint64_t ub = used_bytes_.load(std::memory_order_acquire);
+    const uint64_t pn = pending_nodes_.load(std::memory_order_acquire);
+    const uint64_t pb = pending_bytes_.load(std::memory_order_acquire);
     return Snapshot{
         max_nodes_.load(std::memory_order_acquire),
         max_bytes_.load(std::memory_order_acquire),
-        active_nodes_.load(std::memory_order_acquire),
-        active_bytes_.load(std::memory_order_acquire),
-        pending_nodes_.load(std::memory_order_acquire),
-        pending_bytes_.load(std::memory_order_acquire),
+        (un >= pn) ? (un - pn) : 0ULL,
+        (ub >= pb) ? (ub - pb) : 0ULL,
+        pn,
+        pb,
         reserved_hits_.load(std::memory_order_relaxed),
         ordinary_rejects_.load(std::memory_order_relaxed),
         readdir_rejects_.load(std::memory_order_relaxed),
@@ -321,27 +493,45 @@ class NodeTableBudget {
     };
   }
 
+  uint64_t fair_share_rejects() const {
+    return fair_share_rejects_.load(std::memory_order_relaxed);
+  }
+
   void reset_for_test() {
-    active_nodes_.store(0, std::memory_order_release);
-    active_bytes_.store(0, std::memory_order_release);
+    used_nodes_.store(0, std::memory_order_release);
+    used_bytes_.store(0, std::memory_order_release);
     pending_nodes_.store(0, std::memory_order_release);
     pending_bytes_.store(0, std::memory_order_release);
     reserved_hits_.store(0, std::memory_order_relaxed);
     ordinary_rejects_.store(0, std::memory_order_relaxed);
+    fair_share_rejects_.store(0, std::memory_order_relaxed);
     readdir_rejects_.store(0, std::memory_order_relaxed);
     commits_.store(0, std::memory_order_relaxed);
     cancels_.store(0, std::memory_order_relaxed);
   }
 
  private:
+  static void sub_clamped(std::atomic<uint64_t> &a, uint64_t delta) {
+    uint64_t cur = a.load(std::memory_order_relaxed);
+    while (cur > 0) {
+      uint64_t next = (cur > delta) ? (cur - delta) : 0;
+      if (a.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                  std::memory_order_relaxed)) {
+        break;
+      }
+    }
+  }
+
   std::atomic<uint64_t> max_nodes_;
   std::atomic<uint64_t> max_bytes_;
-  alignas(64) std::atomic<uint64_t> active_nodes_{0};
-  alignas(64) std::atomic<uint64_t> active_bytes_{0};
+  alignas(64) std::atomic<uint64_t> used_nodes_{0};
+  alignas(64) std::atomic<uint64_t> used_bytes_{0};
   alignas(64) std::atomic<uint64_t> pending_nodes_{0};
   alignas(64) std::atomic<uint64_t> pending_bytes_{0};
+  std::atomic<uint64_t> active_accounts_{0};
   std::atomic<uint64_t> reserved_hits_{0};
   std::atomic<uint64_t> ordinary_rejects_{0};
+  std::atomic<uint64_t> fair_share_rejects_{0};
   std::atomic<uint64_t> readdir_rejects_{0};
   std::atomic<uint64_t> commits_{0};
   std::atomic<uint64_t> cancels_{0};

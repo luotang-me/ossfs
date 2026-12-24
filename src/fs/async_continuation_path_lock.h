@@ -63,6 +63,11 @@ class AsyncContinuationPathLock {
     // FORGET exemption flag so FUSE_FORGET never stalls behind write locks.
     uint64_t expected_generation = 0;
     bool is_forget_exempt = false;
+    // P42-8: Optional leaf child name under `nodeid` (parent dir). When set,
+    // `nodeid` and all ancestors are locked in SHARED READ mode while the
+    // leaf key `(nodeid, leaf_name)` is locked exclusively — unlocking full
+    // sibling concurrency within the same directory!
+    std::string leaf_name;
   };
 
   using ParentResolver = std::function<bool(uint64_t nodeid, uint64_t *parent_out,
@@ -73,6 +78,7 @@ class AsyncContinuationPathLock {
     uint64_t grant_id = 0;
     std::vector<uint64_t> read_nodes;
     std::vector<uint64_t> write_nodes;
+    std::vector<std::string> leaf_write_keys;
     std::vector<std::string> resolved_paths;
   };
 
@@ -114,11 +120,41 @@ class AsyncContinuationPathLock {
     size_t active_grants = 0;
   };
 
+  explicit AsyncContinuationPathLock(size_t max_waiters = 8192)
+      : max_waiters_(std::max<size_t>(1, max_waiters)) {}
+
+  // P42-8: Closes the path lock table and wakes all queued waiters with
+  // `-ESHUTDOWN` strictly outside `mu_`.
+  size_t close() {
+    std::vector<Continuation> drained;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      closed_ = true;
+      for (auto &w : waiters_) {
+        if (w && !w->completed) {
+          w->completed = true;
+          waiter_index_.erase(w->waiter_id);
+          if (w->continuation) drained.push_back(std::move(w->continuation));
+        }
+      }
+      waiters_.clear();
+      waiter_index_.clear();
+    }
+    for (auto &cb : drained) {
+      call_without_node_context(std::move(cb), -ESHUTDOWN, Grant{});
+    }
+    return drained.size();
+  }
+
+  bool is_closed() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return closed_;
+  }
+
   // Submits a non-blocking path lock acquisition for one or two target nodes
-  // (e.g. `rename(src, dst)`). Returns:
-  //   - `0` if the continuation was already executed synchronously (outside mu_)
-  //   - `waiter_id > 0` if contended and queued asynchronously (zero thread block!)
-  // Pass `out_queued != nullptr` to distinguish queued vs immediate execution.
+  // (e.g. `rename(src, dst)`). Resolvers are ALWAYS invoked strictly OUTSIDE
+  // `mu_` (eliminating lock inversion with `inodes_map_lck_`), and queued
+  // continuations are bounded by `max_waiters_` (-ENOMEM on overflow).
   uint64_t run_with_paths_async(const std::vector<LockTarget> &targets,
                                 ParentResolver resolver,
                                 Continuation continuation,
@@ -127,29 +163,42 @@ class AsyncContinuationPathLock {
     if (out_queued) *out_queued = false;
     if (!continuation) return 0;
 
+    // P42-8: Resolve ancestor chains & generations strictly OUTSIDE mu_!
+    ResolvedPlan plan;
+    int resolve_err = resolve_targets_unlocked(targets, resolver, gen_resolver,
+                                               &plan);
+
     Grant immediate_grant;
     int immediate_err = 0;
     uint64_t queued_id = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
-      immediate_err =
-          try_acquire_locked(targets, resolver, gen_resolver, &immediate_grant);
-      if (immediate_err == 0) {
-        immediate_grants_++;
-      } else if (immediate_err == -EAGAIN) {
-        auto w = std::make_shared<Waiter>();
-        w->waiter_id = next_waiter_id_++;
-        w->targets = targets;
-        w->resolver = std::move(resolver);
-        w->gen_resolver = std::move(gen_resolver);
-        w->continuation = std::move(continuation);
-        waiters_.push_back(w);
-        waiter_index_[w->waiter_id] = w;
-        queued_id = w->waiter_id;
-        if (out_queued) *out_queued = true;
-        return queued_id;
-      } else if (immediate_err == -ELOOP) {
-        eloop_rejections_++;
+      if (closed_) {
+        immediate_err = -ESHUTDOWN;
+      } else if (resolve_err != 0) {
+        immediate_err = resolve_err;
+        if (immediate_err == -ELOOP) eloop_rejections_++;
+      } else {
+        immediate_err = try_commit_plan_locked(plan, &immediate_grant);
+        if (immediate_err == 0) {
+          immediate_grants_++;
+        } else if (immediate_err == -EAGAIN) {
+          if (waiter_index_.size() >= max_waiters_) {
+            immediate_err = -ENOMEM;
+          } else {
+            auto w = std::make_shared<Waiter>();
+            w->waiter_id = next_waiter_id_++;
+            w->targets = targets;
+            w->resolver = std::move(resolver);
+            w->gen_resolver = std::move(gen_resolver);
+            w->continuation = std::move(continuation);
+            waiters_.push_back(w);
+            waiter_index_[w->waiter_id] = w;
+            queued_id = w->waiter_id;
+            if (out_queued) *out_queued = true;
+            return queued_id;
+          }
+        }
       }
     }
     // CallWithoutNodeContext: execute continuation strictly OUTSIDE mu_!
@@ -180,7 +229,8 @@ class AsyncContinuationPathLock {
   }
 
   // Releases a previously granted lock set and wakes any newly unblocked
-  // continuations (all executed outside mu_ via CallWithoutNodeContext).
+  // continuations strictly outside mu_ via an iterative off-stack trampoline
+  // (preventing stack overflow under deep release-chain cascades!).
   void release(const Grant &grant) {
     if (grant.grant_id == 0) return;
     struct ReadyDispatch {
@@ -189,9 +239,13 @@ class AsyncContinuationPathLock {
       Grant grant;
     };
     std::vector<ReadyDispatch> ready;
+    std::vector<std::shared_ptr<Waiter>> candidates;
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (active_grants_.erase(grant.grant_id) == 0) return;
+      for (const auto &lk_key : grant.leaf_write_keys) {
+        leaf_writers_.erase(lk_key);
+      }
       for (uint64_t nid : grant.write_nodes) {
         auto it = states_.find(nid);
         if (it != states_.end()) {
@@ -212,19 +266,48 @@ class AsyncContinuationPathLock {
           }
         }
       }
+      // Snapshot non-completed queued waiters to resolve OUTSIDE mu_.
+      candidates.reserve(waiters_.size());
+      for (auto &w : waiters_) {
+        if (w && !w->completed) candidates.push_back(w);
+      }
+    }
 
-      // FIFO fairness scan: attempt to satisfy queued waiters in order.
-      std::deque<std::shared_ptr<Waiter>> remaining;
-      while (!waiters_.empty()) {
-        auto w = std::move(waiters_.front());
-        waiters_.pop_front();
+    // Resolve each queued waiter OUTSIDE mu_ to avoid lock-order inversion.
+    struct ResolvedCandidate {
+      std::shared_ptr<Waiter> w;
+      int resolve_err = 0;
+      ResolvedPlan plan;
+    };
+    std::vector<ResolvedCandidate> resolved;
+    resolved.reserve(candidates.size());
+    for (auto &w : candidates) {
+      ResolvedCandidate rc;
+      rc.w = w;
+      rc.resolve_err =
+          resolve_targets_unlocked(w->targets, w->resolver, w->gen_resolver,
+                                   &rc.plan);
+      resolved.push_back(std::move(rc));
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (auto &rc : resolved) {
+        auto &w = rc.w;
         if (w->completed) continue;
-        Grant g;
-        int err = try_acquire_locked(w->targets, w->resolver, w->gen_resolver, &g);
-        if (err == -EAGAIN) {
-          remaining.push_back(std::move(w));
+        if (closed_) {
+          w->completed = true;
+          waiter_index_.erase(w->waiter_id);
+          ready.push_back(ReadyDispatch{std::move(w->continuation), -ESHUTDOWN,
+                                        Grant{}});
           continue;
         }
+        Grant g;
+        int err = rc.resolve_err;
+        if (err == 0) {
+          err = try_commit_plan_locked(rc.plan, &g);
+        }
+        if (err == -EAGAIN) continue;
         w->completed = true;
         waiter_index_.erase(w->waiter_id);
         if (err == 0) {
@@ -232,13 +315,39 @@ class AsyncContinuationPathLock {
         } else if (err == -ELOOP) {
           eloop_rejections_++;
         }
-        ready.push_back(ReadyDispatch{std::move(w->continuation), err, std::move(g)});
+        ready.push_back(
+            ReadyDispatch{std::move(w->continuation), err, std::move(g)});
       }
-      waiters_ = std::move(remaining);
+      // Compact completed waiters from deque head/body.
+      while (!waiters_.empty() &&
+             (!waiters_.front() || waiters_.front()->completed)) {
+        waiters_.pop_front();
+      }
+      if (waiters_.size() > waiter_index_.size() * 2 + 64) {
+        std::deque<std::shared_ptr<Waiter>> compact;
+        for (auto &w : waiters_) {
+          if (w && !w->completed) compact.push_back(std::move(w));
+        }
+        waiters_ = std::move(compact);
+      }
     }
 
-    // CallWithoutNodeContext: fire all ready continuations outside mu_!
+    // P42-8: Iterative off-stack trampoline prevents stack overflow if a
+    // continuation calls release() re-entrantly on the same thread!
+    thread_local std::deque<ReadyDispatch> tl_trampoline;
+    thread_local bool tl_draining = false;
     for (auto &d : ready) {
+      if (d.cb) tl_trampoline.push_back(std::move(d));
+    }
+    if (tl_draining) return;
+    tl_draining = true;
+    struct DrainReset {
+      bool *flag;
+      ~DrainReset() { *flag = false; }
+    } dr{&tl_draining};
+    while (!tl_trampoline.empty()) {
+      auto d = std::move(tl_trampoline.front());
+      tl_trampoline.pop_front();
       if (d.cb) {
         call_without_node_context(std::move(d.cb), d.err, std::move(d.grant));
       }
@@ -285,18 +394,32 @@ class AsyncContinuationPathLock {
     tls_in_continuation() = prev;
   }
 
-  // Resolves full ancestor chain for each target, checks for cycles (-ELOOP),
-  // deduplicates read/write nodes (upgrading read+write on same node -> write),
-  // validates expected generation (-ESTALE), exempts FORGET targets, and
-  // either acquires all atomically or returns -EAGAIN with zero side effects.
-  int try_acquire_locked(const std::vector<LockTarget> &targets,
-                         const ParentResolver &resolver,
-                         const GenerationResolver &gen_resolver, Grant *out) {
-    if (!resolver) return -EINVAL;
+  struct ResolvedPlan {
     std::unordered_set<uint64_t> want_write;
     std::unordered_set<uint64_t> want_read;
+    std::unordered_set<std::string> want_leaf_writes;
     std::vector<std::string> resolved_paths;
-    resolved_paths.reserve(targets.size());
+  };
+
+  static std::string make_leaf_key(uint64_t parent_nid,
+                                   std::string_view leaf_name) {
+    std::string k = std::to_string(parent_nid);
+    k.push_back('\x1f');
+    k.append(leaf_name.data(), leaf_name.size());
+    return k;
+  }
+
+  // P42-8: Resolves full ancestor chain & generations strictly OUTSIDE mu_!
+  static int resolve_targets_unlocked(const std::vector<LockTarget> &targets,
+                                      const ParentResolver &resolver,
+                                      const GenerationResolver &gen_resolver,
+                                      ResolvedPlan *plan) {
+    if (!resolver) return -EINVAL;
+    plan->want_write.clear();
+    plan->want_read.clear();
+    plan->want_leaf_writes.clear();
+    plan->resolved_paths.clear();
+    plan->resolved_paths.reserve(targets.size());
 
     for (const auto &t : targets) {
       if (t.nodeid == 0) return -ENOENT;
@@ -308,17 +431,25 @@ class AsyncContinuationPathLock {
         }
       }
       if (t.is_forget_exempt) {
-        resolved_paths.emplace_back();
+        plan->resolved_paths.emplace_back();
         continue;
       }
-      if (t.mode == LockMode::kWrite) {
-        want_write.insert(t.nodeid);
+      if (!t.leaf_name.empty()) {
+        // Leaf-keyed lock: lock parent dir + ancestors in SHARED READ mode,
+        // and lock only `(parent_nodeid, leaf_name)` exclusively!
+        if (t.nodeid != kRootNodeId) {
+          plan->want_read.insert(t.nodeid);
+        }
+        plan->want_leaf_writes.insert(make_leaf_key(t.nodeid, t.leaf_name));
+      } else if (t.mode == LockMode::kWrite) {
+        plan->want_write.insert(t.nodeid);
       } else {
-        want_read.insert(t.nodeid);
+        plan->want_read.insert(t.nodeid);
       }
 
       std::unordered_set<uint64_t> visited;
       std::vector<std::string> comps;
+      if (!t.leaf_name.empty()) comps.push_back(t.leaf_name);
       uint64_t cur = t.nodeid;
       size_t depth = 0;
       while (cur != kRootNodeId) {
@@ -332,37 +463,46 @@ class AsyncContinuationPathLock {
         }
         if (!name.empty()) comps.push_back(std::move(name));
         if (parent != kRootNodeId && parent != 0) {
-          want_read.insert(parent);
+          plan->want_read.insert(parent);
         }
         if (parent == 0) return -ESTALE;
         cur = parent;
       }
 
       if (comps.empty()) {
-        resolved_paths.emplace_back("/");
+        plan->resolved_paths.emplace_back("/");
       } else {
         std::string full;
         for (auto it = comps.rbegin(); it != comps.rend(); ++it) {
           full.push_back('/');
           full.append(*it);
         }
-        resolved_paths.push_back(std::move(full));
+        plan->resolved_paths.push_back(std::move(full));
       }
     }
 
     // Any node requested for both read and write is acquired exclusively as write.
-    for (uint64_t wn : want_write) {
-      want_read.erase(wn);
+    for (uint64_t wn : plan->want_write) {
+      plan->want_read.erase(wn);
     }
+    return 0;
+  }
 
+  int try_commit_plan_locked(const ResolvedPlan &plan, Grant *out) {
     // Conflict check (all-or-nothing, zero partial lock leaks).
-    for (uint64_t wn : want_write) {
-      auto it = states_.find(wn);
-      if (it != states_.end() && (it->second.readers > 0 || it->second.writers > 0)) {
+    for (const auto &lk_key : plan.want_leaf_writes) {
+      if (leaf_writers_.count(lk_key) != 0) {
         return -EAGAIN;
       }
     }
-    for (uint64_t rn : want_read) {
+    for (uint64_t wn : plan.want_write) {
+      auto it = states_.find(wn);
+      if (it != states_.end() &&
+          (it->second.readers > 0 || it->second.writers > 0)) {
+        return -EAGAIN;
+      }
+    }
+    for (uint64_t rn : plan.want_read) {
       auto it = states_.find(rn);
       if (it != states_.end() && it->second.writers > 0) {
         return -EAGAIN;
@@ -372,9 +512,14 @@ class AsyncContinuationPathLock {
     // Commit acquisition!
     Grant g;
     g.grant_id = next_grant_id_++;
-    g.read_nodes.assign(want_read.begin(), want_read.end());
-    g.write_nodes.assign(want_write.begin(), want_write.end());
-    g.resolved_paths = std::move(resolved_paths);
+    g.read_nodes.assign(plan.want_read.begin(), plan.want_read.end());
+    g.write_nodes.assign(plan.want_write.begin(), plan.want_write.end());
+    g.leaf_write_keys.assign(plan.want_leaf_writes.begin(),
+                             plan.want_leaf_writes.end());
+    g.resolved_paths = plan.resolved_paths;
+    for (const auto &lk_key : g.leaf_write_keys) {
+      leaf_writers_.insert(lk_key);
+    }
     for (uint64_t wn : g.write_nodes) {
       states_[wn].writers++;
     }
@@ -387,7 +532,10 @@ class AsyncContinuationPathLock {
   }
 
   mutable std::mutex mu_;
+  size_t max_waiters_ = 8192;
+  bool closed_ = false;
   std::unordered_map<uint64_t, NodeLockState> states_;
+  std::unordered_set<std::string> leaf_writers_;
   std::deque<std::shared_ptr<Waiter>> waiters_;
   std::unordered_map<uint64_t, std::shared_ptr<Waiter>> waiter_index_;
   std::unordered_set<uint64_t> active_grants_;

@@ -228,6 +228,8 @@ bool MetadataWritebackCache::enqueue_delta_locked(
   if (it != pending_.end()) {
     if (extra_bytes > 0 && entry_budget_bytes_ > 0 &&
         entry_bytes_ + extra_bytes > entry_budget_bytes_) {
+      // P41-12: Wake worker immediately when entry budget pressure rejects writes!
+      cv_.notify_all();
       return false;
     }
     apply(it->second.meta);
@@ -242,6 +244,7 @@ bool MetadataWritebackCache::enqueue_delta_locked(
   }
   const uint64_t est = path.size() + sizeof(PendingDelta) + 64 + extra_bytes;
   if (entry_budget_bytes_ > 0 && entry_bytes_ + est > entry_budget_bytes_) {
+    cv_.notify_all();
     return false;
   }
   PendingDelta pd;
@@ -513,8 +516,48 @@ int MetadataWritebackCache::drain_path(const std::string &path) {
   return 0;
 }
 
+int MetadataWritebackCache::drain_prefix(const std::string &prefix) {
+  if (prefix.empty()) return 0;
+  std::string norm_p = prefix;
+  while (norm_p.size() > 1 && norm_p.back() == '/') norm_p.pop_back();
+  const std::string slash = norm_p + "/";
+  auto matches = [&](const std::string &p) -> bool {
+    return p == norm_p ||
+           (p.size() > slash.size() && p.compare(0, slash.size(), slash) == 0);
+  };
+  std::unique_lock<std::mutex> lk(mu_);
+  for (auto &kv : pending_) {
+    if (matches(kv.first)) kv.second.due_ms = 0;
+  }
+  cv_.notify_all();
+  auto has_any_locked = [&]() -> bool {
+    for (const auto &kv : pending_) {
+      if (matches(kv.first)) return true;
+    }
+    for (const auto &kv : inflight_gen_) {
+      if (matches(kv.first)) return true;
+    }
+    return false;
+  };
+  wait_done_cooperative(done_cv_, lk,
+                        [&]() { return stopping_ || !has_any_locked(); });
+  int first_err = 0;
+  for (auto it = last_error_.begin(); it != last_error_.end();) {
+    if (matches(it->first)) {
+      if (first_err == 0) first_err = it->second;
+      it = last_error_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return first_err;
+}
+
 void MetadataWritebackCache::retire_path(const std::string &path) {
   std::unique_lock<std::mutex> lk(mu_);
+  // P41-12: Fence in-flight jobs BEFORE waiting so transient failures on an
+  // in-flight flush NEVER resurrect the retired/deleted path into pending_!
+  retired_gen_[path] = next_gen_++;
   auto pit = pending_.find(path);
   if (pit != pending_.end()) {
     entry_bytes_ = (entry_bytes_ >= pit->second.est_bytes)
@@ -528,6 +571,7 @@ void MetadataWritebackCache::retire_path(const std::string &path) {
   wait_done_cooperative(done_cv_, lk, [&]() {
     return stopping_ || inflight_gen_.find(path) == inflight_gen_.end();
   });
+  retired_gen_.erase(path);
 }
 
 void MetadataWritebackCache::relocate_path(const std::string &old_path,
@@ -659,7 +703,7 @@ void MetadataWritebackCache::restore_after_failure_locked(
   uint32_t next_retries = failed_retries + 1;
   uint32_t shift = std::min<uint32_t>(next_retries, 10U);
   uint64_t delay_ms =
-      std::min<uint64_t>(kMaxRetryBackoffMs, 100ULL << shift);
+      std::min<uint64_t>(kMaxRetryBackoffMs, retry_base_ms_ << shift);
   uint64_t due = steady_now_ms() + delay_ms;
   auto it = pending_.find(path);
   if (it == pending_.end()) {
@@ -713,6 +757,12 @@ void MetadataWritebackCache::restore_after_failure_locked(
         dst.xattr_removes.insert(rm);
       }
     }
+    // P41-12: Re-account est_bytes / entry_bytes_ after merging xattrs.
+    uint64_t old_est = it->second.est_bytes;
+    uint64_t new_est = estimate_delta_bytes(path, dst);
+    entry_bytes_ = (entry_bytes_ >= old_est) ? (entry_bytes_ - old_est) : 0;
+    it->second.est_bytes = new_est;
+    entry_bytes_ += new_est;
     it->second.retries = std::max(it->second.retries, next_retries);
     it->second.due_ms = std::min(it->second.due_ms, due);
   }
@@ -786,13 +836,18 @@ void MetadataWritebackCache::worker_loop() {
       while (true) {
         if (stopping_ && pending_.empty()) return;
         const uint64_t now = steady_now_ms();
+        // P41-12: Flush early when entry_bytes_ reaches 80% of entry budget so
+        // memory-pressure rejections drain promptly without stalling flush_delay_ms_.
+        const bool under_pressure =
+            (entry_budget_bytes_ > 0 &&
+             entry_bytes_ * 10ULL >= entry_budget_bytes_ * 8ULL);
         uint64_t earliest_due = UINT64_MAX;
         for (auto it = pending_.begin(); it != pending_.end();) {
           if (inflight_gen_.find(it->first) != inflight_gen_.end()) {
             ++it;
             continue;
           }
-          if (it->second.due_ms <= now || stopping_) {
+          if (it->second.due_ms <= now || stopping_ || under_pressure) {
             if (!batch.empty() && !stopping_ &&
                 inflight_bytes_ + it->second.est_bytes >
                     inflight_budget_bytes_) {
@@ -869,12 +924,15 @@ void MetadataWritebackCache::worker_loop() {
       } else {
         flush_errors_.fetch_add(1, std::memory_order_relaxed);
         last_error_[job.path] = r;
-        // P23 (P0-5) + P29 (NEW-P0-10): NEVER silently discard user
-        // chmod/chown/xattr edits after 5 transient errors — keep retrying
-        // with capped exponential backoff (up to 30s) until success, permanent
-        // error, or daemon shutdown!
-        if (!stopping_ && is_transient_flush_error(r)) {
-          restore_after_failure_locked(job.path, job.meta, job.est_bytes,
+        // P23 (P0-5) + P29 (NEW-P0-10) + P41-12: Retry transient errors with
+        // filtered eff_meta (no superseded flags), and NEVER resurrect a path
+        // that was retired/deleted while the RPC was in flight!
+        auto rit = retired_gen_.find(job.path);
+        const bool is_retired =
+            (rit != retired_gen_.end() && rit->second > job.gen);
+        if (!stopping_ && !is_retired && is_transient_flush_error(r)) {
+          uint64_t eff_est = estimate_delta_bytes(job.path, eff_meta);
+          restore_after_failure_locked(job.path, eff_meta, eff_est,
                                        job.retries, job.data_epoch);
         }
       }

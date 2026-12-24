@@ -37,8 +37,10 @@
 #include "common/fault_injector.h"
 #include "common/filesystem.h"
 #include "common/op_amplification.h"
+#include "common/oplog_persist_engine.h"
 #include "common/ops_self_heal.h"
 #include "common/persist_slot_table.h"
+#include "common/persisted_dir_cursor.h"
 #include "common/remote_fast_fail.h"
 #include "common/logger.h"
 #include "common/lru_map.h"
@@ -49,6 +51,7 @@
 #include "hidden_namespace.h"
 #include "inode.h"
 #include "node_table_budget.h"
+#include "premount_guard.h"
 #include "oss/clouddrive/cd_hardlink.h"
 #include "oss/clouddrive/cd_meta_writeback.h"
 #include "xattr_cache.h"
@@ -435,17 +438,31 @@ class OssFs : public IFileSystemFuseLL {
   std::string inspect_nodetable_paginated(uint64_t start_inode = 0,
                                           size_t limit = 128);
 
-  // P32 + P35: Crash-consistent MmapNodeTable + non-blocking AsyncContinuationPathLock.
+  // P32 + P35 + P43-1/2/3: Crash-consistent A/B MmapNodeTable + three-file
+  // OpLogStore/GlobalMetaStore + PersistedDirCursorStore + PreMountGuardFs.
   int open_mmap_node_table(const std::string &table_path,
                            const std::string &wal_path,
                            size_t initial_slots = 256);
   MmapNodeTable *mmap_node_table() { return mmap_node_table_.get(); }
+  GlobalMetaStore *global_meta_store() { return global_meta_store_.get(); }
+  OpLogStore *oplog_store() { return oplog_store_.get(); }
+  PersistedDirCursorStore *dir_cursor_store() { return dir_cursor_store_.get(); }
+  PreMountGuardFs &premount_guard() { return premount_guard_; }
   AsyncContinuationPathLock &async_path_lock() { return async_path_lock_; }
   bool dedup_fuse_oplog_lookup(uint64_t fuse_unique, uint32_t opcode,
                                DoneOplogMap::ResultEntry *out);
+  int record_fuse_oplog_ready(uint64_t fuse_unique, uint32_t opcode,
+                              uint64_t nodeid = 0, uint64_t generation = 0,
+                              uint32_t *slot_out = nullptr);
   void record_fuse_oplog_done(uint64_t fuse_unique, uint32_t opcode,
                               int32_t err, uint64_t nodeid,
-                              uint64_t generation = 0);
+                              uint64_t generation = 0,
+                              uint32_t slot_hint = UINT32_MAX);
+  void mark_fuse_oplog_reclaimable(uint64_t fuse_unique, uint32_t opcode,
+                                   uint32_t slot_hint = UINT32_MAX);
+  void persist_mmap_inode(const Inode *inode, bool unlinked_override = false);
+  void persist_mmap_inode_refs(const Inode *inode);
+  void persist_mmap_remove_inode(uint64_t nodeid);
   AsyncContinuationPathLock::ParentResolver make_continuation_parent_resolver();
   AsyncContinuationPathLock::GenerationResolver
   make_continuation_gen_resolver();
@@ -662,6 +679,16 @@ class OssFs : public IFileSystemFuseLL {
 
   BackgroundVCpuEnv &bg_vcpu_env() {
     return bg_vcpu_env_;
+  }
+
+  // P42-7: Mount-wide lock-free latch for `security.capability`. When false,
+  // cold getxattr("security.capability") and VDUSE KILL_PRIV removexattr()
+  // short-circuit with zero remote RPCs.
+  bool mount_saw_security_capability_xattr() const {
+    return mount_saw_security_capability_xattr_.load(std::memory_order_acquire);
+  }
+  void mark_mount_saw_security_capability_xattr() {
+    mount_saw_security_capability_xattr_.store(true, std::memory_order_release);
   }
 
  private:
@@ -1056,21 +1083,12 @@ class OssFs : public IFileSystemFuseLL {
   // cast flavor and the mode precondition are audited in one place.
   HdfsFileHandle *as_hdfs_handle(void *fh);
 
-  void staging_disk_usage_update(int64_t old_bytes, int64_t new_bytes) {
-    if (old_bytes < 0 || new_bytes < 0 || old_bytes == new_bytes) return;
-    if (new_bytes > old_bytes) {
-      staging_disk_usage_.fetch_add(new_bytes - old_bytes,
-                                    std::memory_order_relaxed);
-    } else {
-      // Clamp at 0 so the subtraction can never underflow the unsigned
-      // counter.
-      uint64_t delta = static_cast<uint64_t>(old_bytes - new_bytes);
-      uint64_t cur = staging_disk_usage_.load(std::memory_order_relaxed);
-      while (!staging_disk_usage_.compare_exchange_weak(
-          cur, cur > delta ? cur - delta : 0, std::memory_order_relaxed)) {
-      }
-    }
-  }
+  // P42-5: Evict dirty staging bytes under SharedStagingQuota EvictPhase::kDirty
+  // by flushing the largest non-busy dirty FileInode (strictly try_lock so it
+  // can never deadlock against a caller holding its own inode_lock).
+  uint64_t evict_largest_dirty_staging_bytes(uint64_t target_bytes);
+
+  void staging_disk_usage_update(int64_t old_bytes, int64_t new_bytes);
 
   uint64_t staging_reserved_add(uint64_t bytes) {
     return staging_reserved_bytes_.fetch_add(bytes) + bytes;
@@ -1243,8 +1261,14 @@ class OssFs : public IFileSystemFuseLL {
   ParentDirMetaCoalescer parent_meta_coalescer_;
   clouddrive::DirectoryNlinkTracker dir_nlink_tracker_;
   std::unique_ptr<MmapNodeTable> mmap_node_table_;
+  std::unique_ptr<GlobalMetaStore> global_meta_store_;
+  std::unique_ptr<OpLogStore> oplog_store_;
+  std::unique_ptr<PersistedDirCursorStore> dir_cursor_store_;
+  PreMountGuardFs premount_guard_;
   AsyncContinuationPathLock async_path_lock_;
   std::atomic<uint64_t> link_unsupported_log_count_{0};
+  std::atomic<bool> mount_saw_security_capability_xattr_{false};
+  std::atomic<uint64_t> staging_quota_charged_{0};
   mutable std::shared_mutex fuse_transport_mu_;
   IFuseTransport *fuse_transport_ = nullptr;
   AsyncTaskManager *async_task_manager_ = nullptr;

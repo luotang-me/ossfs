@@ -62,6 +62,7 @@ if (NOT OSSFS_LIBFUSE_PREFIX)
       "rm -rf '${LIBFUSE_BUILD_DIR}' && PKG_CONFIG_PATH='${LIBURING_INSTALL_DIR}/lib/pkgconfig' '${MESON_EXECUTABLE}' setup '${LIBFUSE_BUILD_DIR}' '<SOURCE_DIR>' --prefix='${LIBFUSE_INSTALL_DIR}' --libdir=lib --buildtype=release -Dexamples=false -Dtests=false -Dutils=false -Duseroot=false -Dinitscriptdir= -Denable-io-uring=true '-Dc_link_args=-Wl,-rpath,\$ORIGIN:${LIBURING_INSTALL_DIR}/lib'"
     BUILD_COMMAND "${NINJA_EXECUTABLE}" -C "${LIBFUSE_BUILD_DIR}"
     INSTALL_COMMAND "${NINJA_EXECUTABLE}" -C "${LIBFUSE_BUILD_DIR}" install
+    BUILD_BYPRODUCTS "${LIBFUSE_INSTALL_DIR}/lib/libfuse3.so"
     UPDATE_COMMAND "${_LIBFUSE_UPDATE_CMD}"
   )
 
@@ -70,9 +71,11 @@ if (NOT OSSFS_LIBFUSE_PREFIX)
   set(LIBFUSE_LIBRARIES "${LIBFUSE_INSTALL_DIR}/lib/libfuse3.so" PARENT_SCOPE)
 endif()
 
-# process CLI11 (single-header v2.7.2; uses local file if present, else official release URL)
+# process CLI11 (single-header v2.7.2; checks OSSFS_DEPS_CACHE_DIR, then pre-built, else official URL)
 set(_CLI11_LOCAL "${PRE_BUILT_DIR}/CLI11/CLI11.hpp")
-if (EXISTS "${_CLI11_LOCAL}")
+if (OSSFS_DEPS_CACHE_DIR AND EXISTS "${OSSFS_DEPS_CACHE_DIR}/CLI11.hpp")
+  set(_CLI11_DEFAULT_URL "file://${OSSFS_DEPS_CACHE_DIR}/CLI11.hpp")
+elseif (EXISTS "${_CLI11_LOCAL}")
   set(_CLI11_DEFAULT_URL "file://${_CLI11_LOCAL}")
 else()
   set(_CLI11_DEFAULT_URL "https://github.com/CLIUtils/CLI11/releases/download/v2.7.2/CLI11.hpp")
@@ -89,6 +92,7 @@ ExternalProject_Add(CLI11
   BUILD_COMMAND ""
   INSTALL_COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/CLI11-2.7.2/include"
   COMMAND ${CMAKE_COMMAND} -E copy "<DOWNLOADED_FILE>" "${CMAKE_BINARY_DIR}/CLI11-2.7.2/include/CLI11.h"
+  BUILD_BYPRODUCTS "${CMAKE_BINARY_DIR}/CLI11-2.7.2/include/CLI11.h"
 )
 
 set(CLI11_INCLUDE_DIRS ${CMAKE_BINARY_DIR}/CLI11-2.7.2/include PARENT_SCOPE)
@@ -111,6 +115,7 @@ ExternalProject_Add(JindoSDK
   BUILD_COMMAND ""
   UPDATE_COMMAND ""
   INSTALL_COMMAND ""
+  BUILD_BYPRODUCTS "${CMAKE_BINARY_DIR}/jindosdk-${JINDOSDK_VERSION}-linux/lib/libjindosdk_c.so"
 )
 
 set(JINDOSDK_INCLUDE_DIRS ${CMAKE_BINARY_DIR}/jindosdk-${JINDOSDK_VERSION}-linux/include PARENT_SCOPE)

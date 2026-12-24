@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <openssl/crypto.h>
 #include <photon/thread/thread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -39,6 +40,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/logger.h"
+
 namespace OssFileSystem {
 
 struct S3CredentialsSnapshot {
@@ -46,6 +49,19 @@ struct S3CredentialsSnapshot {
   std::string secret_key;
   std::string session_token;
   uint64_t version = 1;
+
+  // P43-7: Scrub secret material from heap on snapshot retirement/destruction.
+  ~S3CredentialsSnapshot() {
+    if (!access_key.empty()) {
+      OPENSSL_cleanse(access_key.data(), access_key.size());
+    }
+    if (!secret_key.empty()) {
+      OPENSSL_cleanse(secret_key.data(), secret_key.size());
+    }
+    if (!session_token.empty()) {
+      OPENSSL_cleanse(session_token.data(), session_token.size());
+    }
+  }
 };
 
 // 128-slot lock-free Hazard-Pointer credential store (inspired by TosFuse
@@ -282,15 +298,22 @@ class HazardCredentialStore {
   // files, and never echoes secret payloads into err_out.
   bool reload_from_json_file(const std::string &path,
                              std::string *err_out = nullptr) {
-    if (path.empty()) {
-      if (err_out) *err_out = "empty credentials file path";
+    auto note_failure = [&](const std::string &reason) {
       reloads_failed_.fetch_add(1, std::memory_order_relaxed);
+      if (err_out) *err_out = reason;
+      if (!reload_failing_.exchange(true, std::memory_order_acq_rel)) {
+        LOG_WARN("HazardCredentialStore reload failed for `: ` (retaining last-good credentials)",
+                 log_escaped(path), log_escaped(reason));
+      }
       return false;
+    };
+    if (path.empty()) {
+      return note_failure("empty credentials file path");
     }
     std::string body;
-    if (!read_regular_file_bounded(path, &body, err_out, kMaxCredFileBytes)) {
-      reloads_failed_.fetch_add(1, std::memory_order_relaxed);
-      return false;
+    std::string io_err;
+    if (!read_regular_file_bounded(path, &body, &io_err, kMaxCredFileBytes)) {
+      return note_failure(io_err);
     }
 
     // P24 (P1-10): Strict RFC-8259 JSON object parser reporting exact byte
@@ -298,11 +321,12 @@ class HazardCredentialStore {
     std::unordered_map<std::string, std::pair<bool, std::string>> fields;
     std::string parse_err;
     if (!parse_json_object_strict(body, &fields, &parse_err)) {
-      if (err_out) *err_out = parse_err;
-      reloads_failed_.fetch_add(1, std::memory_order_relaxed);
-      return false;
+      if (!body.empty()) OPENSSL_cleanse(body.data(), body.size());
+      return note_failure(parse_err);
     }
+    if (!body.empty()) OPENSSL_cleanse(body.data(), body.size());
 
+    std::string alias_err;
     auto take_string_field = [&](std::initializer_list<const char *> keys,
                                  std::string *out,
                                  bool *bad_type) -> bool {
@@ -316,10 +340,8 @@ class HazardCredentialStore {
         if (it == fields.end()) continue;
         if (!it->second.first) {
           if (bad_type) *bad_type = true;
-          if (err_out) {
-            *err_out = std::string("credentials JSON field '") + k +
-                       "' must be a string";
-          }
+          alias_err = std::string("credentials JSON field '") + k +
+                      "' must be a string";
           return false;
         }
         if (!found) {
@@ -328,10 +350,8 @@ class HazardCredentialStore {
           first_key = k;
         } else if (it->second.second != first_val) {
           if (bad_type) *bad_type = true;
-          if (err_out) {
-            *err_out = std::string("conflicting credential aliases '") +
-                       first_key + "' and '" + k + "'";
-          }
+          alias_err = std::string("conflicting credential aliases '") +
+                      first_key + "' and '" + k + "'";
           return false;
         }
       }
@@ -343,33 +363,24 @@ class HazardCredentialStore {
     bool bad_type = false;
     (void)take_string_field({"access_key", "AccessKeyId", "s3_access_key"}, &ak,
                             &bad_type);
-    if (bad_type) {
-      reloads_failed_.fetch_add(1, std::memory_order_relaxed);
-      return false;
-    }
+    if (bad_type) return note_failure(alias_err);
     (void)take_string_field({"secret_key", "SecretAccessKey", "s3_secret_key"},
                             &sk, &bad_type);
-    if (bad_type) {
-      reloads_failed_.fetch_add(1, std::memory_order_relaxed);
-      return false;
-    }
+    if (bad_type) return note_failure(alias_err);
     (void)take_string_field(
         {"session_token", "SessionToken", "Token", "s3_session_token"}, &st,
         &bad_type);
-    if (bad_type) {
-      reloads_failed_.fetch_add(1, std::memory_order_relaxed);
-      return false;
-    }
+    if (bad_type) return note_failure(alias_err);
 
     if (ak.empty() || sk.empty()) {
-      if (err_out) {
-        *err_out =
-            "credentials JSON missing required access_key/secret_key fields";
-      }
-      reloads_failed_.fetch_add(1, std::memory_order_relaxed);
-      return false;
+      return note_failure(
+          "credentials JSON missing required access_key/secret_key fields");
     }
     publish(std::move(ak), std::move(sk), std::move(st));
+    if (reload_failing_.exchange(false, std::memory_order_acq_rel)) {
+      LOG_INFO("HazardCredentialStore reload recovered for `",
+               log_escaped(path));
+    }
     return true;
   }
 
@@ -711,6 +722,7 @@ class HazardCredentialStore {
   std::atomic<uint64_t> version_{1};
   std::atomic<uint64_t> reloads_ok_{0};
   std::atomic<uint64_t> reloads_failed_{0};
+  std::atomic<bool> reload_failing_{false};
   std::mutex poll_mu_;
   std::condition_variable poll_cv_;
   bool poll_stop_ = false;

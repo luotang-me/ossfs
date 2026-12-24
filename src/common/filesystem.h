@@ -69,6 +69,13 @@ void resolve_unresolved_uid_gid(struct stat *stbuf, uid_t req_uid,
 int check_hdfs_access(const struct stat *stbuf, int mask, uid_t current_uid,
                       gid_t current_gid);
 
+// P41-10 (ByteFuse AccessMask): Strict POSIX exclusive permission-class check
+// (root -> owner -> group -> other) honoring root X_OK on non-executable files
+// and reading per-process supplementary groups from /proc/<pid>/status when
+// caller_pid > 0.
+int check_posix_access(const struct stat *stbuf, int mask, uid_t current_uid,
+                       gid_t current_gid, pid_t caller_pid = 0);
+
 // Permission check operation types.
 // Covers all operations that VFS default_permissions would check.
 // The actual permission enforcement strategy is backend-specific:

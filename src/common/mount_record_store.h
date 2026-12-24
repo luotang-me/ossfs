@@ -241,10 +241,11 @@ class MountRecordStore {
     return removed;
   }
 
-  // P39-4: Non-destructive archival of stale mount records (`<id>.json` ->
-  // `<id>.json.stale.<boot_id>`) so post-mortem diagnostics retain dead mount
-  // state while removing stale entries from active discovery (`list_all()`).
-  size_t archive_dead_pids(std::vector<std::string> *archived_paths_out = nullptr) const {
+  // P39-4 + P43-5: Non-destructive archival of stale mount records (`<id>.json`
+  // -> `<id>.json.stale.<boot_id>`) with bounded stale archive retention so
+  // post-mortem diagnostics keep recent dead state without exhausting inodes.
+  size_t archive_dead_pids(std::vector<std::string> *archived_paths_out = nullptr,
+                           size_t max_stale_archives = 64) const {
     size_t archived = 0;
     const std::string boot = current_boot_id();
     const std::string boot_tag =
@@ -256,6 +257,29 @@ class MountRecordStore {
         if (::rename(src.c_str(), dst.c_str()) == 0) {
           if (archived_paths_out) archived_paths_out->push_back(dst);
           archived++;
+        }
+      }
+    }
+    if (max_stale_archives > 0) {
+      DIR *dp = ::opendir(dir_.c_str());
+      if (dp) {
+        std::vector<std::pair<time_t, std::string>> stales;
+        while (struct dirent *de = ::readdir(dp)) {
+          std::string_view name(de->d_name);
+          if (name.find(".json.stale.") == std::string_view::npos) continue;
+          std::string full = dir_ + "/" + std::string(name);
+          struct stat st {};
+          if (::lstat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            stales.emplace_back(st.st_mtim.tv_sec, std::move(full));
+          }
+        }
+        ::closedir(dp);
+        if (stales.size() > max_stale_archives) {
+          std::sort(stales.begin(), stales.end());
+          size_t to_prune = stales.size() - max_stale_archives;
+          for (size_t i = 0; i < to_prune; ++i) {
+            (void)::unlink(stales[i].second.c_str());
+          }
         }
       }
     }

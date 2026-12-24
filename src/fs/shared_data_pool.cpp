@@ -17,6 +17,7 @@
 #include "shared_data_pool.h"
 
 #include <photon/common/utility.h>
+#include <photon/thread/thread.h>
 
 #include "common/logger.h"
 #include "common/macros.h"
@@ -44,15 +45,41 @@ std::vector<char *> SharedDataBufferPool::try_allocate(size_t count,
 }
 
 std::vector<char *> SharedDataBufferPool::allocate_write(size_t count) {
+  if (count == 0) return {};
   std::vector<char *> addresses;
   size_t used_snapshot = 0;
   size_t write_snapshot = 0;
-  {
-    SCOPED_LOCK(lock_);
-    addresses = take_blocks_locked(count, std::numeric_limits<size_t>::max());
-    write_used_ += addresses.size();
-    used_snapshot = used_;
-    write_snapshot = write_used_;
+  const auto deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(write_wait_timeout_ms_);
+  while (true) {
+    bool over_hard_limit = false;
+    {
+      SCOPED_LOCK(lock_);
+      if (write_hard_limit_blocks_ != std::numeric_limits<size_t>::max() &&
+          count <= write_hard_limit_blocks_ &&
+          write_used_ + count > write_hard_limit_blocks_) {
+        over_hard_limit = true;
+      } else {
+        addresses =
+            take_blocks_locked(count, std::numeric_limits<size_t>::max());
+        write_used_ += addresses.size();
+        used_snapshot = used_;
+        write_snapshot = write_used_;
+      }
+    }
+    if (!over_hard_limit) break;
+    if (std::chrono::steady_clock::now() >= deadline) {
+      LOG_WARN("write buffer pool hard limit ` reached for request ` blocks",
+               write_hard_limit_blocks_, count);
+      return {};
+    }
+    if (photon::CURRENT != nullptr) {
+      photon::thread_usleep(1000);
+    } else {
+      std::unique_lock<std::mutex> wl(write_wait_mu_);
+      write_wait_cv_.wait_for(wl, std::chrono::milliseconds(2));
+    }
   }
 
   if (pool_capacity_ != std::numeric_limits<size_t>::max() &&
@@ -77,6 +104,7 @@ void SharedDataBufferPool::deallocate_write(
     free_cnt = return_blocks_locked(addresses);
   }
   free_excess(addresses, free_cnt);
+  write_wait_cv_.notify_all();
 }
 
 size_t SharedDataBufferPool::write_used_blocks() {

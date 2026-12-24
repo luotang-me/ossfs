@@ -262,6 +262,8 @@ class SharedPrefetchPool {
         (tier == PrefetchRetentionTier::kActiveWindow) ? active_lru_ : revisit_lru_;
     target_list.push_front(std::move(ent));
     index_[key] = Loc{tier, target_list.begin()};
+    // P42-5: Maintain O(1) secondary (mount_id, path) index.
+    path_index_[StreamKey{mount_id, path}].insert(key);
     if (tier == PrefetchRetentionTier::kActiveWindow) {
       active_ram_bytes_ += sz;
       active_stream_counts_[StreamKey{mount_id, path}]++;
@@ -491,22 +493,29 @@ class SharedPrefetchPool {
                                    uint64_t keep_start, uint64_t keep_end) {
     std::lock_guard<std::mutex> lk(mu_);
     size_t moved = 0;
-    for (auto it = active_lru_.begin(); it != active_lru_.end();) {
-      if (it->key.mount_id == mount_id && it->key.path == path &&
-          (it->key.offset + it->size <= keep_start ||
-           it->key.offset >= keep_end)) {
-        auto cur = it++;
+    // P42-5: O(blocks_in_file) lookup via secondary (mount_id, path) index
+    // instead of scanning all global blocks in active_lru_.
+    StreamKey sk{mount_id, path};
+    auto pit = path_index_.find(sk);
+    if (pit == path_index_.end()) return 0;
+    for (const auto &k : pit->second) {
+      auto iit = index_.find(k);
+      if (iit == index_.end() ||
+          iit->second.tier != PrefetchRetentionTier::kActiveWindow) {
+        continue;
+      }
+      auto cur = iit->second.it;
+      if (cur->key.offset + cur->size <= keep_start ||
+          cur->key.offset >= keep_end) {
         uint64_t sz = cur->size;
         cur->tier = PrefetchRetentionTier::kRevisitOnly;
         revisit_lru_.splice(revisit_lru_.begin(), active_lru_, cur);
-        index_[cur->key] = Loc{PrefetchRetentionTier::kRevisitOnly, cur};
+        iit->second = Loc{PrefetchRetentionTier::kRevisitOnly, cur};
         if (!cur->spilled) {
           active_ram_bytes_ -= sz;
           revisit_ram_bytes_ += sz;
         }
-        // P38-3: Decrement active_stream_counts_ when demoting a block out of
-        // kActiveWindow so per-stream active-window protection never leaks.
-        auto scit = active_stream_counts_.find(StreamKey{mount_id, path});
+        auto scit = active_stream_counts_.find(sk);
         if (scit != active_stream_counts_.end()) {
           if (scit->second <= 1) {
             active_stream_counts_.erase(scit);
@@ -515,8 +524,6 @@ class SharedPrefetchPool {
           }
         }
         moved++;
-      } else {
-        ++it;
       }
     }
     return moved;
@@ -620,27 +627,26 @@ class SharedPrefetchPool {
   size_t invalidate_path(uint64_t mount_id, const std::string &path) {
     std::lock_guard<std::mutex> lk(mu_);
     size_t removed = 0;
-    auto sweep = [&](std::list<BlockEntry> &lst) {
-      for (auto it = lst.begin(); it != lst.end();) {
-        if (it->key.mount_id == mount_id && it->key.path == path) {
-          auto cur = it++;
-          remove_locked(Loc{cur->tier, cur});
+    // P42-5: O(blocks_in_file) invalidation via secondary (mount_id, path) index.
+    StreamKey sk{mount_id, path};
+    auto pit = path_index_.find(sk);
+    if (pit != path_index_.end()) {
+      std::vector<PrefetchBlockKey> keys(pit->second.begin(), pit->second.end());
+      for (const auto &k : keys) {
+        auto iit = index_.find(k);
+        if (iit != index_.end()) {
+          remove_locked(iit->second);
           ++removed;
-        } else {
-          ++it;
         }
       }
-    };
-    sweep(active_lru_);
-    sweep(revisit_lru_);
-    for (auto it = spilled_lru_.begin(); it != spilled_lru_.end();) {
-      if (it->mount_id == mount_id && it->path == path) {
-        auto cur = it++;
-        spilled_index_.erase(*cur);
-        spilled_lru_.erase(cur);
+    }
+    auto spit = spilled_path_index_.find(sk);
+    if (spit != spilled_path_index_.end()) {
+      std::vector<PrefetchBlockKey> skeys(spit->second.begin(),
+                                          spit->second.end());
+      for (const auto &k : skeys) {
+        erase_spilled_key_locked(k);
         ++removed;
-      } else {
-        ++it;
       }
     }
     if (removed > 0) {
@@ -677,8 +683,8 @@ class SharedPrefetchPool {
     for (auto it = spilled_lru_.begin(); it != spilled_lru_.end();) {
       if (it->mount_id == mount_id && matches_prefix(it->path)) {
         auto cur = it++;
-        spilled_index_.erase(*cur);
-        spilled_lru_.erase(cur);
+        PrefetchBlockKey victim = *cur;
+        erase_spilled_key_locked(victim);
         ++removed;
       } else {
         ++it;
@@ -709,8 +715,8 @@ class SharedPrefetchPool {
     for (auto it = spilled_lru_.begin(); it != spilled_lru_.end();) {
       if (it->mount_id == mount_id) {
         auto cur = it++;
-        spilled_index_.erase(*cur);
-        spilled_lru_.erase(cur);
+        PrefetchBlockKey victim = *cur;
+        erase_spilled_key_locked(victim);
         ++removed;
       } else {
         ++it;
@@ -862,9 +868,11 @@ class SharedPrefetchPool {
     active_lru_.clear();
     revisit_lru_.clear();
     active_stream_counts_.clear();
+    path_index_.clear();
     index_.clear();
     spilled_lru_.clear();
     spilled_index_.clear();
+    spilled_path_index_.clear();
     active_ram_bytes_ = 0;
     revisit_ram_bytes_ = 0;
   }
@@ -956,6 +964,11 @@ class SharedPrefetchPool {
         }
       }
     }
+    auto pit = path_index_.find(StreamKey{ent.key.mount_id, ent.key.path});
+    if (pit != path_index_.end()) {
+      pit->second.erase(ent.key);
+      if (pit->second.empty()) path_index_.erase(pit);
+    }
     index_.erase(ent.key);
     if (tier == PrefetchRetentionTier::kActiveWindow) {
       active_lru_.erase(list_it);
@@ -969,6 +982,11 @@ class SharedPrefetchPool {
     if (it != spilled_index_.end()) {
       spilled_lru_.erase(it->second);
       spilled_index_.erase(it);
+      auto spit = spilled_path_index_.find(StreamKey{key.mount_id, key.path});
+      if (spit != spilled_path_index_.end()) {
+        spit->second.erase(key);
+        if (spit->second.empty()) spilled_path_index_.erase(spit);
+      }
     }
   }
 
@@ -977,14 +995,15 @@ class SharedPrefetchPool {
     if (max_spilled_entries_ == 0) return;
     spilled_lru_.push_front(key);
     spilled_index_[key] = spilled_lru_.begin();
+    spilled_path_index_[StreamKey{key.mount_id, key.path}].insert(key);
     trim_spilled_locked();
   }
 
   void trim_spilled_locked() {
     while (spilled_lru_.size() > max_spilled_entries_) {
       auto last = std::prev(spilled_lru_.end());
-      spilled_index_.erase(*last);
-      spilled_lru_.erase(last);
+      PrefetchBlockKey victim = *last;
+      erase_spilled_key_locked(victim);
       spilled_metadata_evictions_.fetch_add(1, std::memory_order_relaxed);
     }
   }
@@ -1048,11 +1067,19 @@ class SharedPrefetchPool {
   std::list<BlockEntry> active_lru_;
   std::list<BlockEntry> revisit_lru_;
   std::unordered_map<StreamKey, size_t, StreamKeyHash> active_stream_counts_;
+  std::unordered_map<
+      StreamKey, std::unordered_set<PrefetchBlockKey, PrefetchBlockKeyHash>,
+      StreamKeyHash>
+      path_index_;
   std::unordered_map<PrefetchBlockKey, Loc, PrefetchBlockKeyHash> index_;
   std::list<PrefetchBlockKey> spilled_lru_;
   std::unordered_map<PrefetchBlockKey, std::list<PrefetchBlockKey>::iterator,
                      PrefetchBlockKeyHash>
       spilled_index_;
+  std::unordered_map<
+      StreamKey, std::unordered_set<PrefetchBlockKey, PrefetchBlockKeyHash>,
+      StreamKeyHash>
+      spilled_path_index_;
   SpillCallback spill_cb_;
   SpillReadCallback spill_read_cb_;
   ScopedSpillCallback default_scoped_spill_cb_;

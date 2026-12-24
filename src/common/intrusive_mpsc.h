@@ -25,6 +25,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace OssFileSystem {
@@ -130,7 +131,8 @@ class PairedMpscSignal {
   }
 
   // Producer wakeup: only acquires mutex & notifies CV when consumer is sleeping.
-  void signal() {
+  // Returns true iff this call transitioned state from kSleeping -> kNotified.
+  bool signal_if_sleeping() {
     uint8_t expected = kSleeping;
     if (state_.compare_exchange_strong(expected, kNotified,
                                        std::memory_order_seq_cst)) {
@@ -140,8 +142,12 @@ class PairedMpscSignal {
       }
       wakeups_.fetch_add(1, std::memory_order_relaxed);
       cv_.notify_one();
+      return true;
     }
+    return false;
   }
+
+  void signal() { (void)signal_if_sleeping(); }
 
   // Sleeps until signaled or `timeout_us` elapses (0 = wait indefinitely).
   void wait_if_sleeping(uint64_t timeout_us = 0) {
@@ -169,10 +175,10 @@ class PairedMpscSignal {
   std::atomic<uint64_t> wakeups_{0};
 };
 
-// P39-5 (ByteFuse ShardedRcuTable): 100-slot process-wide atomic RCU reader
-// table avoiding `PTHREAD_KEYS_MAX` exhaustion when a single daemon hosts
-// hundreds of co-located mounts. Readers bind to a deterministic hash slot
-// (`hash(tid) % kSlots`) with zero pthread_key_create() allocations.
+// P39-5 + P41-13 (ByteFuse ShardedRcuTable): Process-wide lock-free RCU reader
+// registry avoiding `PTHREAD_KEYS_MAX` exhaustion while guaranteeing strict
+// per-thread epoch isolation (no hash-slot collision UAF or writer starvation)
+// and seq_cst reader announcement before entering the read critical section.
 class ShardedRcuTable {
  public:
   static constexpr size_t kSlots = 100;
@@ -197,20 +203,35 @@ class ShardedRcuTable {
     return idx;
   }
 
-  void enter(size_t slot) {
-    auto &s = slots_[slot % kSlots];
-    uint64_t depth = s.nesting.fetch_add(1, std::memory_order_relaxed);
-    if (depth == 0) {
-      uint64_t g = global_epoch_.load(std::memory_order_acquire);
-      s.epoch.store(g | 1ULL, std::memory_order_seq_cst);
+  ShardedRcuTable() : instance_id_(next_instance_id_.fetch_add(1, std::memory_order_relaxed)) {}
+  ~ShardedRcuTable() {
+    ReaderRecord *cur = head_.load(std::memory_order_acquire);
+    while (cur != nullptr) {
+      ReaderRecord *next = cur->next;
+      delete cur;
+      cur = next;
     }
   }
 
-  void leave(size_t slot) {
-    auto &s = slots_[slot % kSlots];
-    uint64_t prev = s.nesting.fetch_sub(1, std::memory_order_release);
-    if (prev == 1) {
-      s.epoch.store(0ULL, std::memory_order_release);
+  ShardedRcuTable(const ShardedRcuTable &) = delete;
+  ShardedRcuTable &operator=(const ShardedRcuTable &) = delete;
+
+  void enter(size_t /*slot*/) {
+    ReaderRecord *rec = local_record();
+    if (rec->nesting++ == 0) {
+      // Publish active marker with seq_cst BEFORE loading global_epoch_, then
+      // stamp the observed epoch (and re-fence) so synchronize() cannot miss
+      // this reader even under preemptions between load and store.
+      rec->epoch.store(1ULL, std::memory_order_seq_cst);
+      uint64_t g = global_epoch_.load(std::memory_order_seq_cst);
+      rec->epoch.store(g | 1ULL, std::memory_order_seq_cst);
+    }
+  }
+
+  void leave(size_t /*slot*/) {
+    ReaderRecord *rec = local_record();
+    if (rec->nesting > 0 && --rec->nesting == 0) {
+      rec->epoch.store(0ULL, std::memory_order_release);
     }
   }
 
@@ -218,10 +239,14 @@ class ShardedRcuTable {
   // before this call has exited its read-side critical section.
   void synchronize() {
     uint64_t target = global_epoch_.fetch_add(2, std::memory_order_seq_cst);
-    for (size_t i = 0; i < kSlots; ++i) {
+    for (ReaderRecord *cur = head_.load(std::memory_order_acquire);
+         cur != nullptr; cur = cur->next) {
       while (true) {
-        uint64_t e = slots_[i].epoch.load(std::memory_order_acquire);
-        if ((e & 1ULL) == 0 || (e & ~1ULL) > target) break;
+        uint64_t e = cur->epoch.load(std::memory_order_seq_cst);
+        if ((e & 1ULL) == 0) break;
+        // e == 1ULL means the reader just announced itself and hasn't stamped
+        // global_epoch_ yet: wait until it finishes stamping or exits.
+        if (e != 1ULL && (e & ~1ULL) > target) break;
         std::this_thread::yield();
       }
     }
@@ -233,12 +258,34 @@ class ShardedRcuTable {
   }
 
  private:
-  struct alignas(64) Slot {
+  struct alignas(64) ReaderRecord {
     std::atomic<uint64_t> epoch{0};
-    std::atomic<uint64_t> nesting{0};
+    uint64_t nesting = 0;
+    ReaderRecord *next = nullptr;
   };
+
+  ReaderRecord *local_record() {
+    struct ThreadCache {
+      std::unordered_map<uint64_t, ReaderRecord *> recs;
+    };
+    thread_local ThreadCache cache;
+    auto it = cache.recs.find(instance_id_);
+    if (it != cache.recs.end()) return it->second;
+    auto *rec = new ReaderRecord();
+    ReaderRecord *old_head = head_.load(std::memory_order_relaxed);
+    do {
+      rec->next = old_head;
+    } while (!head_.compare_exchange_weak(old_head, rec,
+                                          std::memory_order_release,
+                                          std::memory_order_relaxed));
+    cache.recs.emplace(instance_id_, rec);
+    return rec;
+  }
+
+  static inline std::atomic<uint64_t> next_instance_id_{1};
+  const uint64_t instance_id_;
   alignas(64) std::atomic<uint64_t> global_epoch_{2};
-  std::array<Slot, kSlots> slots_{};
+  std::atomic<ReaderRecord *> head_{nullptr};
   std::atomic<uint64_t> sync_count_{0};
 };
 

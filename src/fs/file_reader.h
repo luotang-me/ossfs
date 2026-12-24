@@ -263,10 +263,13 @@ class OssDirectReader : public OssReader {
   }
 
  protected:
+  void refresh_direct_expected_etag();
   ssize_t read_range_from_oss(void *buf, size_t count, off_t offset);
 
   OssFs *fs_ = nullptr;
   std::atomic<off_t> file_size_ = {0};
+  std::mutex direct_etag_mu_;
+  CompactEtag direct_expected_etag_;
 };
 
 // Reader variant used in WriteMode::Appendable when caching is

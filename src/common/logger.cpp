@@ -30,9 +30,12 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <filesystem>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "common/utils.h"
 
@@ -120,29 +123,56 @@ class LogOutputFile final : public BaseLogOutput {
   atomic<int64_t> reopen_backoff_until_ns{0};
   atomic<int64_t> write_err_backoff_until_ns{0};
 
-  void destruct() override {
-    log_output_file_close();
-    delete this;
+  // P43-7: Bounded async flusher ring so disk writes & log rotation never
+  // stall FUSE worker / Photon vCPU threads.
+  static constexpr size_t kMaxAsyncQueuedLines = 4096;
+  static constexpr size_t kMaxAsyncQueuedBytes = 16ULL * 1024 * 1024;
+  std::mutex io_mu_;
+  std::mutex async_mu_;
+  std::condition_variable async_cv_;
+  std::condition_variable async_drain_cv_;
+  std::deque<std::string> async_queue_;
+  size_t async_queued_bytes_ = 0;
+  bool async_stop_ = false;
+  bool async_running_ = false;
+  bool async_draining_ = false;
+  std::thread async_thread_;
+
+  ~LogOutputFile() { stop_async_flusher(); }
+
+  void start_async_flusher() {
+    std::lock_guard<std::mutex> lk(async_mu_);
+    if (async_running_) return;
+    async_stop_ = false;
+    async_running_ = true;
+    async_thread_ = std::thread([this]() { async_worker_loop(); });
   }
 
-  int fopen(const char *fn) {
-    auto mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
-    // Reject symlinked/foreign files; O_NONBLOCK avoids reader-less FIFO hangs.
-    int fd =
-        open(fn, O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK, mode);
-    if (fd < 0) return -1;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
-      close(fd);
-      errno = EACCES;
-      return -1;
+  void stop_async_flusher() {
+    std::thread th;
+    {
+      std::lock_guard<std::mutex> lk(async_mu_);
+      if (!async_running_) return;
+      async_stop_ = true;
+      async_cv_.notify_all();
+      th = std::move(async_thread_);
+      async_running_ = false;
     }
-    return fd;
+    if (th.joinable()) th.join();
   }
 
-  void write(int, const char *begin, const char *end) override {
-    if (log_file_fd < 0) return;
-    if (!throttle_allow()) return;
+  void flush_async_sync() {
+    std::unique_lock<std::mutex> lk(async_mu_);
+    if (!async_running_) return;
+    async_cv_.notify_all();
+    async_drain_cv_.wait(lk, [this]() {
+      return async_queue_.empty() && !async_draining_;
+    });
+  }
+
+  void write_direct_batch(const std::vector<std::string> &batch) {
+    std::lock_guard<std::mutex> iolk(io_mu_);
+    if (log_file_fd < 0 || batch.empty()) return;
     const int64_t err_until =
         write_err_backoff_until_ns.load(std::memory_order_relaxed);
     if (err_until > 0) {
@@ -151,40 +181,50 @@ class LogOutputFile final : public BaseLogOutput {
               std::chrono::steady_clock::now().time_since_epoch())
               .count();
       if (now_ns < err_until) {
-        g_log_dropped_total.fetch_add(1, std::memory_order_relaxed);
+        g_log_dropped_total.fetch_add(batch.size(), std::memory_order_relaxed);
         return;
       }
       write_err_backoff_until_ns.store(0, std::memory_order_relaxed);
     }
-    uint64_t length = end - begin;
-    iovec iov{(void *)begin, length};
-    // P37-17: Check ::writev() return value; advance log_file_size ONLY by
-    // bytes actually written and back off on ENOSPC/EDQUOT/EIO instead of
-    // spinning into a rotation storm!
-    ssize_t written = ::writev(log_file_fd, &iov, 1);
-    if (written < 0) {
-      const int werr = errno;
-      g_log_write_errors_total.fetch_add(1, std::memory_order_relaxed);
-      if (werr == ENOSPC || werr == EDQUOT || werr == EIO || werr == EPIPE) {
-        const int64_t now_ns =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count();
-        write_err_backoff_until_ns.store(now_ns + 1000000000LL,
-                                         std::memory_order_relaxed);
+    std::vector<iovec> iovs;
+    iovs.reserve(batch.size());
+    for (const auto &s : batch) {
+      if (!s.empty()) {
+        iovs.push_back(iovec{const_cast<char *>(s.data()), s.size()});
       }
-      return;
     }
-    if (log_file_name && log_file_size_limit && written > 0) {
-      log_file_size += static_cast<uint64_t>(written);
+    if (iovs.empty()) return;
+    size_t idx = 0;
+    uint64_t total_written = 0;
+    while (idx < iovs.size()) {
+      int cnt = static_cast<int>(std::min<size_t>(iovs.size() - idx, 64));
+      ssize_t written = ::writev(log_file_fd, &iovs[idx], cnt);
+      if (written < 0) {
+        const int werr = errno;
+        if (werr == EINTR) continue;
+        g_log_write_errors_total.fetch_add(1, std::memory_order_relaxed);
+        if (werr == ENOSPC || werr == EDQUOT || werr == EIO || werr == EPIPE) {
+          const int64_t now_ns =
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch())
+                  .count();
+          write_err_backoff_until_ns.store(now_ns + 1000000000LL,
+                                           std::memory_order_relaxed);
+        }
+        break;
+      }
+      total_written += static_cast<uint64_t>(written);
+      idx += static_cast<size_t>(cnt);
+    }
+    if (log_file_name && log_file_size_limit && total_written > 0) {
+      log_file_size += total_written;
       if (log_file_size > log_file_size_limit) {
         int64_t backoff_until =
             reopen_backoff_until_ns.load(std::memory_order_relaxed);
-        int64_t now_ns = 0;
         if (backoff_until > 0) {
-          now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                       std::chrono::steady_clock::now().time_since_epoch())
-                       .count();
+          int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
           if (now_ns < backoff_until) return;
         }
         static mutex log_file_lock;
@@ -195,6 +235,89 @@ class LogOutputFile final : public BaseLogOutput {
         }
       }
     }
+  }
+
+  void async_worker_loop() {
+    std::vector<std::string> batch;
+    batch.reserve(64);
+    while (true) {
+      batch.clear();
+      {
+        std::unique_lock<std::mutex> lk(async_mu_);
+        async_draining_ = false;
+        async_drain_cv_.notify_all();
+        async_cv_.wait(lk, [this]() {
+          return async_stop_ || !async_queue_.empty();
+        });
+        if (async_queue_.empty() && async_stop_) break;
+        async_draining_ = true;
+        while (!async_queue_.empty() && batch.size() < 64) {
+          async_queued_bytes_ = (async_queued_bytes_ >= async_queue_.front().size())
+                                    ? (async_queued_bytes_ - async_queue_.front().size())
+                                    : 0;
+          batch.push_back(std::move(async_queue_.front()));
+          async_queue_.pop_front();
+        }
+      }
+      write_direct_batch(batch);
+    }
+    std::lock_guard<std::mutex> lk(async_mu_);
+    async_draining_ = false;
+    async_drain_cv_.notify_all();
+  }
+
+  void destruct() override {
+    log_output_file_close();
+    delete this;
+  }
+
+  int fopen(const char *fn) {
+    auto mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
+    // Reject symlinked/foreign files; O_NONBLOCK avoids reader-less FIFO hangs;
+    // O_CLOEXEC prevents leaking log FDs into child processes.
+    int fd = open(fn,
+                  O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK |
+                      O_CLOEXEC,
+                  mode);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+      close(fd);
+      errno = EACCES;
+      return -1;
+    }
+    return fd;
+  }
+
+  void write(int level, const char *begin, const char *end) override {
+    if (log_file_fd < 0) return;
+    if (!throttle_allow()) return;
+    const size_t length = (end > begin) ? static_cast<size_t>(end - begin) : 0;
+    if (length == 0) return;
+    // P43-7: On Photon / FUSE worker coroutines, never stall the vCPU on disk
+    // write or log rotation — enqueue into the bounded async flusher ring.
+    // On plain OS threads (e.g. CLI / tests) or ALOG_FATAL, write synchronously
+    // so deterministic rotation/reopen & fatal diagnostics complete immediately.
+    if (photon::CURRENT != nullptr && level != ALOG_FATAL) {
+      std::unique_lock<std::mutex> lk(async_mu_);
+      if (async_running_) {
+        if (async_queue_.size() >= kMaxAsyncQueuedLines ||
+            async_queued_bytes_ + length > kMaxAsyncQueuedBytes) {
+          g_log_dropped_total.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        async_queue_.emplace_back(begin, length);
+        async_queued_bytes_ += length;
+        async_cv_.notify_one();
+        return;
+      }
+    }
+    if (level == ALOG_FATAL) {
+      flush_async_sync();
+    }
+    std::vector<std::string> single;
+    single.emplace_back(begin, length);
+    write_direct_batch(single);
   }
 
   static inline void add_generation(char *buf, int size,
@@ -208,10 +331,12 @@ class LogOutputFile final : public BaseLogOutput {
 
   void log_output_file_setting(int fd) {
     if (fd < 0) return;
+    stop_async_flusher();
     if (log_file_fd > 2 && log_file_fd != fd) close(log_file_fd);
 
     log_file_fd = fd;
-    log_file_size.store(lseek(fd, 0, SEEK_END));
+    off_t end_off = ::lseek(fd, 0, SEEK_END);
+    log_file_size.store(end_off > 0 ? static_cast<uint64_t>(end_off) : 0ULL);
     free(log_file_name);
     log_file_name = nullptr;
     log_file_size_limit = 0;
@@ -229,6 +354,7 @@ class LogOutputFile final : public BaseLogOutput {
     log_file_max_cnt = static_cast<unsigned int>(std::max(1, max_log_files));
     reopen_backoff_until_ns.store(0, std::memory_order_relaxed);
     is_default_log_dir = is_default;
+    start_async_flusher();
     return 0;
   }
 
@@ -301,6 +427,7 @@ class LogOutputFile final : public BaseLogOutput {
   }
 
   int log_output_file_close() {
+    stop_async_flusher();
     if (log_file_fd < 0) {
       errno = EALREADY;
       return -1;
@@ -388,6 +515,7 @@ int set_ossfs_log_setting(const char *fn, uint64_t rotate_limit,
 }
 
 void set_ossfs_log_to_stdout(int log_level) {
+  ossfs_log_output_file.flush_async_sync();
   ossfs_logger.log_output = ossfs_log_output_stdout;
   ossfs_logger.log_level = log_level;
   ossfs_logger_ptr = &ossfs_logger;
@@ -396,6 +524,7 @@ void set_ossfs_log_to_stdout(int log_level) {
 static SyslogLogOutput _ossfs_log_output_syslog;
 
 void set_ossfs_log_to_syslog(int log_level) {
+  ossfs_log_output_file.flush_async_sync();
   openlog("ossfs2", LOG_PID | LOG_NDELAY, LOG_USER);
   ossfs_logger.log_output = &_ossfs_log_output_syslog;
   ossfs_logger.log_level = log_level;

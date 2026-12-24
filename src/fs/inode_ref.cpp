@@ -20,6 +20,7 @@
 #include <atomic>
 #include <climits>
 
+#include "common/async_path_lock.h"
 #include "common/utils.h"
 #include "fs.h"
 
@@ -178,6 +179,16 @@ out_unlock:
   return err;
 }
 
+static bool is_inode_ancestor_of(const Inode *maybe_ancestor,
+                                 const Inode *descendant) {
+  if (!maybe_ancestor || !descendant) return false;
+  for (const Inode *cur = descendant; cur != nullptr; cur = cur->parent) {
+    if (cur == maybe_ancestor) return true;
+    if (cur->nodeid == kMountPointNodeId) break;
+  }
+  return false;
+}
+
 static int try_get_path2(Inode *parent1, std::string_view name1, Inode *parent2,
                          std::string_view name2, std::string *path1,
                          std::string *path2, Inode **wnode1, Inode **wnode2) {
@@ -187,6 +198,31 @@ static int try_get_path2(Inode *parent1, std::string_view name1, Inode *parent2,
   if (has_detached_ancestor(parent1) || has_detached_ancestor(parent2)) {
     return -ESTALE;
   }
+  // P41-2 (ByteFuse validateAsyncPathPair / validateAsyncPathAncestry):
+  // Validate same-path, same-inode hardlinks, and ancestor-descendant cycles
+  // BEFORE taking either write pathlock to prevent permanent self-deadlock on
+  // wait_path().
+  if (parent1 == parent2 && name1 == name2) {
+    return -EALREADY;
+  }
+  Inode *c1 = (!name1.empty() && parent1->is_dir())
+                  ? static_cast<DirInode *>(parent1)->find_child_node(name1)
+                  : nullptr;
+  Inode *c2 = (!name2.empty() && parent2->is_dir())
+                  ? static_cast<DirInode *>(parent2)->find_child_node(name2)
+                  : nullptr;
+  if (c1 && c1->is_stale) c1 = nullptr;
+  if (c2 && c2->is_stale) c2 = nullptr;
+  if (c1 != nullptr && c1 == c2) {
+    return -EALREADY;
+  }
+  if (c1 != nullptr && c1->is_dir() && is_inode_ancestor_of(c1, parent2)) {
+    return -EINVAL;
+  }
+  if (c2 != nullptr && c2->is_dir() && is_inode_ancestor_of(c2, parent1)) {
+    return (c1 != nullptr && !c1->is_dir()) ? -EISDIR : -ENOTEMPTY;
+  }
+
   int err = try_get_path(parent1, name1, path1, wnode1);
   if (!err) {
     err = try_get_path(parent2, name2, path2, wnode2);
@@ -244,23 +280,56 @@ static void dequeue_path(LockQueueElement **head_ptr, LockQueueElement *qe) {
 
 static int wait_path(LockQueueElement **head_ptr, LockQueueElement *qe,
                      std::unique_lock<std::mutex> &l) {
+  auto cancel_tok = FuseInterruptRegistry::current_token();
+  if (cancel_tok && cancel_tok->is_cancelled()) {
+    return -EINTR;
+  }
   queue_path(head_ptr, qe);
+  bool interrupted = false;
   if (photon::CURRENT != nullptr) {
-    // P26 (P0-4): Cooperatively yield the Photon coroutine instead of blocking
-    // the OS worker thread in std::condition_variable::wait(), preventing
-    // permanent VirtioFS/VDUSE Photon vCPU self-deadlock when another fiber on
-    // the same vCPU holds the contended pathlock.
+    // P26 (P0-4) + P41-2: Cooperatively yield the Photon coroutine instead of
+    // blocking the OS worker thread, and honor FUSE_INTERRUPT cancellation.
     uint64_t sleep_us = 50;
     while (!qe->done.load(std::memory_order_acquire)) {
+      if (cancel_tok && cancel_tok->is_cancelled()) {
+        interrupted = true;
+        break;
+      }
       l.unlock();
       photon::thread_usleep(sleep_us);
       if (sleep_us < 1000) sleep_us = std::min<uint64_t>(sleep_us * 2, 1000);
       l.lock();
     }
+  } else if (cancel_tok) {
+    while (!qe->done.load(std::memory_order_acquire)) {
+      if (cancel_tok->is_cancelled()) {
+        interrupted = true;
+        break;
+      }
+      qe->cv.wait_for(l, std::chrono::milliseconds(5),
+                      [&] { return qe->done.load(std::memory_order_acquire); });
+    }
   } else {
     qe->cv.wait(l, [&] { return qe->done.load(std::memory_order_acquire); });
   }
   dequeue_path(head_ptr, qe);
+  if (interrupted && !qe->done.load(std::memory_order_acquire)) {
+    return -EINTR;
+  }
+  if (interrupted && qe->err == 0) {
+    // Lock was granted concurrently just as interrupt arrived; unwind cleanly.
+    if (!qe->path2) {
+      unlock_path(qe->parent1, qe->wnode1 ? *qe->wnode1 : nullptr, nullptr);
+      if (qe->wnode1) *qe->wnode1 = nullptr;
+    } else {
+      unlock_path(qe->parent1, qe->wnode1 ? *qe->wnode1 : nullptr, nullptr);
+      unlock_path(qe->parent2, qe->wnode2 ? *qe->wnode2 : nullptr, nullptr);
+      if (qe->wnode1) *qe->wnode1 = nullptr;
+      if (qe->wnode2) *qe->wnode2 = nullptr;
+    }
+    wake_up_queued(*head_ptr);
+    return -EINTR;
+  }
   return qe->err;
 }
 
@@ -542,13 +611,19 @@ const ParentRef2 OssFs::get_inode_ref(uint64_t parent1, std::string_view name1,
                 name2, ref.ref2.inode ? "w" : "r");
     }
   } else {
-    LOG_ERROR("get inode `:`  `:` failed with ` trying to invalidate ` `",
-              parent1, name1, parent2, name2, err,
-              should_try_invalidate1 ? "true" : "false",
-              should_try_invalidate2 ? "true" : "false");
+    ref.err = err;
+    if (err != -EALREADY && err != -EINVAL && err != -ENOTEMPTY &&
+        err != -EISDIR && err != -EINTR) {
+      LOG_ERROR("get inode `:`  `:` failed with ` trying to invalidate ` `",
+                parent1, name1, parent2, name2, err,
+                should_try_invalidate1 ? "true" : "false",
+                should_try_invalidate2 ? "true" : "false");
+    }
   }
   if (should_try_invalidate1) try_invalidate_inode(parent1, 0, true);
-  if (should_try_invalidate2) try_invalidate_inode(parent2, 0, true);
+  if (should_try_invalidate2 && parent2 != parent1) {
+    try_invalidate_inode(parent2, 0, true);
+  }
   return ref;
 }
 

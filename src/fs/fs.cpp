@@ -218,6 +218,18 @@ OssFs::~OssFs() {
   // departed mounts never leak quota accounting or block sibling rebalancing.
   MountInstanceManager::global().shared_quota().leave(
       "rw-" + std::to_string(mount_ptr_id));
+  if (dir_cursor_store_) {
+    dir_cursor_store_->close();
+    dir_cursor_store_.reset();
+  }
+  if (oplog_store_) {
+    oplog_store_->close();
+    oplog_store_.reset();
+  }
+  if (global_meta_store_) {
+    global_meta_store_->close();
+    global_meta_store_.reset();
+  }
   if (mmap_node_table_) {
     (void)mmap_node_table_->checkpoint();
     mmap_node_table_->close();
@@ -265,6 +277,18 @@ OssFs::~OssFs() {
 
   DELETE_VAR(async_task_manager_);
   DELETE_VAR(creds_provider_);
+  // P42-8: Wake any queued path-lock waiters cleanly with -ESHUTDOWN on unmount.
+  (void)async_path_lock_.close();
+  // P42-5: Release any persistent SharedStagingQuota charge held by this mount.
+  {
+    const uint64_t rem =
+        staging_quota_charged_.exchange(0, std::memory_order_acq_rel);
+    if (rem > 0) {
+      const std::string mount_qid =
+          "rw-" + std::to_string(SharedPrefetchPool::mount_id_for_ptr(this));
+      MountInstanceManager::global().shared_quota().release(mount_qid, rem);
+    }
+  }
 
   {
     std::lock_guard<std::mutex> lk(stateless_dh_mu_);
@@ -758,12 +782,12 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
   }
   // P29 (P0-6): Unflushed `pending_create` files do not exist remotely yet;
   // defer mode/owner/mtime updates just like `is_dirty_file()`.
-  const bool defer_remote_meta =
+  bool defer_remote_meta =
       !inode->is_dir() &&
       (static_cast<FileInode *>(inode)->is_dirty_file() ||
        static_cast<FileInode *>(inode)->pending_create);
 
-  const bool set_mtime = (to_set & FUSE_SET_ATTR_MTIME) != 0;
+  bool set_mtime = (to_set & FUSE_SET_ATTR_MTIME) != 0;
   const bool set_atime = (to_set & FUSE_SET_ATTR_ATIME) != 0;
   struct timespec new_mtime = inode->attr.mtime;
   struct timespec new_atime = inode->get_atime();
@@ -785,6 +809,69 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
       atime_ms = new_atime.tv_sec * 1000 + new_atime.tv_nsec / 1000000;
       inode->ensure_posix_ext();
       inode->set_atime(new_atime);
+    }
+  }
+
+  // P41-11: Execute FUSE_SET_ATTR_SIZE data truncation BEFORE persisting remote
+  // mode/owner/times so a truncate failure never leaves remote metadata half-
+  // mutated and an explicit FUSE_SET_ATTR_MTIME always wins over truncate's
+  // auto CLOCK_REALTIME mtime! Also update mtime/ctime on same-size truncate
+  // per POSIX truncate(2).
+  bool did_truncate_size = false;
+  if (to_set & FUSE_SET_ATTR_SIZE) {
+    if (write_mode() == WriteMode::Random) {
+      RELEASE_ASSERT(stbuf->st_size >= 0);
+      uint64_t new_size = static_cast<uint64_t>(stbuf->st_size);
+      auto *finode = static_cast<FileInode *>(inode);
+      if (new_size != inode->attr.size ||
+          (finode->rw_ctx != nullptr &&
+           finode->rw_ctx->write_passthrough_active)) {
+        int r = random_write_truncate(finode, ref.inode_path, new_size);
+        if (r < 0) {
+          rollback_attrs();
+          return r;
+        }
+        did_truncate_size = true;
+      } else {
+        // POSIX truncate(2): same-size truncate still updates mtime & ctime.
+        did_truncate_size = true;
+        if (!set_mtime) {
+          struct timespec now {};
+          clock_gettime(CLOCK_REALTIME, &now);
+          inode->set_mtime(now);
+          if (is_cloud_drive_mode()) {
+            new_mtime = now;
+            set_mtime = true;
+            mtime_ms = now.tv_sec * 1000 + now.tv_nsec / 1000000;
+          }
+        }
+        inode->touch_ctime();
+      }
+      // Refresh defer_remote_meta after random_write_truncate (which may have
+      // dirtied the file in staging).
+      if (is_cloud_drive_mode() && inode->is_file()) {
+        auto *dfi = static_cast<FileInode *>(inode);
+        if (dfi->pending_create || dfi->is_dirty_file()) {
+          defer_remote_meta = true;
+        }
+      }
+    } else {
+      if (inode->attr.size != 0) {
+        int r = truncate_inode_data(inode, ref.inode_path, 0);
+        if (r < 0) {
+          rollback_attrs();
+          return r;
+        }
+        did_truncate_size = true;
+      } else {
+        did_truncate_size = true;
+        if (!set_mtime) {
+          struct timespec now {};
+          clock_gettime(CLOCK_REALTIME, &now);
+          inode->set_mtime(now);
+        }
+        inode->touch_ctime();
+      }
     }
   }
 
@@ -920,7 +1007,7 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
   if (to_set & FUSE_SET_ATTR_CTIME) {
     inode->touch_ctime();
     inode->attr_time = time(nullptr);
-  } else if (mode_changed || owner_to_set != 0) {
+  } else if (mode_changed || owner_to_set != 0 || did_truncate_size) {
     inode->touch_ctime();
   }
   if (set_mtime) {
@@ -929,34 +1016,10 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
   } else if (set_atime) {
     inode->attr_time = time(nullptr);
   }
-  if (to_set & FUSE_SET_ATTR_SIZE) {
-    if (write_mode() == WriteMode::Random) {
-      RELEASE_ASSERT(stbuf->st_size >= 0);
-      uint64_t new_size = static_cast<uint64_t>(stbuf->st_size);
-      auto *finode = static_cast<FileInode *>(inode);
-      if (new_size != inode->attr.size ||
-          (finode->rw_ctx != nullptr &&
-           finode->rw_ctx->write_passthrough_active)) {
-        int r = random_write_truncate(finode, ref.inode_path, new_size);
-        if (r < 0) {
-          rollback_attrs();
-          return r;
-        }
-      }
-    } else {
-      if (inode->attr.size == 0) goto exit;
 
-      int r = truncate_inode_data(inode, ref.inode_path, 0);
-      if (r < 0) {
-        rollback_attrs();
-        return r;
-      }
-    }
-  }
-
-exit:
   // FUSE needs refill stat buffer.
   inode->fill_statbuf(stbuf);
+  persist_mmap_inode(inode);
   return 0;
 }
 
@@ -1432,7 +1495,25 @@ int OssFs::fallocate_mode(uint64_t nodeid, int mode, off_t offset, off_t length,
   auto *handle =
       dynamic_cast<OssFileHandle *>(static_cast<IFileHandleFuseLL *>(fh));
   if (!handle || !handle->raw_writer()) return -EOPNOTSUPP;
-  return handle->raw_writer()->fallocate_mode(mode, offset, length);
+  int fr = handle->raw_writer()->fallocate_mode(mode, offset, length);
+  l.unlock();
+  if (fr == 0) {
+    // P41-11: Clear SUID/SGID and security.capability after mutating file data/size.
+    const bool mutates_data =
+        ((mode & FALLOC_FL_KEEP_SIZE) == 0)
+#ifdef FALLOC_FL_PUNCH_HOLE
+        || ((mode & FALLOC_FL_PUNCH_HOLE) != 0)
+#endif
+#ifdef FALLOC_FL_ZERO_RANGE
+        || ((mode & FALLOC_FL_ZERO_RANGE) != 0)
+#endif
+        ;
+    if (mutates_data) {
+      maybe_clear_suid_sgid_after_write_inode(nodeid, fi, &ref.inode_path,
+                                              /*kill_priv=*/true);
+    }
+  }
+  return fr;
 }
 
 int OssFs::statfs(struct statvfs *stbuf) {
@@ -1466,6 +1547,22 @@ int OssFs::flush_dirty_inodes_for_rename(Inode *src_node,
 
   const bool random_mode = (write_mode() == WriteMode::Random);
   std::vector<std::pair<FileInode *, std::string>> dirty_inodes;
+  std::vector<FileInode *> pinned_descendants;
+  DEFER({
+    if (!pinned_descendants.empty()) {
+      std::vector<uint64_t> to_invalidate;
+      {
+        std::lock_guard<std::mutex> l(inodes_map_lck_);
+        for (FileInode *p : pinned_descendants) {
+          p->ref_ctr--;
+          if (p->ref_ctr == 0) to_invalidate.push_back(p->nodeid);
+        }
+      }
+      for (uint64_t nid : to_invalidate) {
+        try_invalidate_inode(nid, 0, true);
+      }
+    }
+  });
   if (!src_node->is_dir()) {
     FileInode *src_file_node = static_cast<FileInode *>(src_node);
     const bool has_write_pt =
@@ -1495,8 +1592,12 @@ int OssFs::flush_dirty_inodes_for_rename(Inode *src_node,
             }
             live_path.append(*rit);
           }
-          dirty_inodes.emplace_back(static_cast<FileInode *>(it->second),
-                                    std::move(live_path));
+          // P41-2: Pin descendant ref_ctr under inodes_map_lck_ so concurrent
+          // release()+forget() cannot delete `dinode` before we lock it!
+          auto *dfi = static_cast<FileInode *>(it->second);
+          dfi->ref_ctr++;
+          pinned_descendants.push_back(dfi);
+          dirty_inodes.emplace_back(dfi, std::move(live_path));
           break;
         }
         rel_parts.push_back(inode->name);
@@ -1567,11 +1668,24 @@ int OssFs::rename(uint64_t old_parent, std::string_view old_name,
   }
   if (new_name.size() > kOssfsMaxFileNameLength) return -ENAMETOOLONG;
 
-  GET_PARENT_REF2_AND_LOCK_PATH_IF_NEEDED_WITH_RET(old_parent, old_name,
-                                                   new_parent, new_name);
-  // P21 (P1-3): Acquire cancel-safe canonical-order AsyncPathLockTable pair
-  // guard so concurrent renames/unlinks respect FUSE_INTERRUPT cancellation.
-  AsyncPathLockTable::Guard path_lock_guard;
+  // P41-2: Pre-check identical (parent, name) before acquiring pathlocks,
+  // honoring RENAME_NOREPLACE -> -EEXIST per Linux renameat2(2).
+  if (old_parent == new_parent && old_name == new_name) {
+    return (flags & RENAME_NOREPLACE) ? -EEXIST : 0;
+  }
+
+  auto ref = get_inode_ref(old_parent, old_name, new_parent, new_name);
+  DEFER(return_inode_ref(ref));
+  if (ref.err == -EALREADY) {
+    return (flags & RENAME_NOREPLACE) ? -EEXIST : 0;
+  }
+  if (ref.err != 0) return ref.err;
+  if (!ref.ref1.parent || !ref.ref2.parent || !ref.ref1.inode) return -ESTALE;
+  // P42-8: Single unified leaf-keyed continuation path lock — locks parent
+  // directory + ancestors in SHARED READ and only the `(parent, name)` child
+  // entries exclusively, unlocking full sibling concurrency while respecting
+  // FUSE_INTERRUPT cancellation.
+  std::unique_ptr<AsyncContinuationPathLock::ScopedGrant> cont_rename_grant;
   {
     std::string p1 = ref.ref1.parent_path;
     if (!p1.empty() && p1.back() != '/') p1.push_back('/');
@@ -1585,21 +1699,17 @@ int OssFs::rename(uint64_t old_parent, std::string_view old_name,
         MountHiddenNamespace::overlaps_hidden_dir(p2)) {
       return -EACCES;
     }
-    int plr = async_path_locks_.lock_pair(
-        p1, CancellableAsyncLock::Mode::kExclusive, p2,
-        CancellableAsyncLock::Mode::kExclusive, &path_lock_guard,
-        FuseInterruptRegistry::current_token());
-    if (plr < 0) return plr;
-  }
-  std::unique_ptr<AsyncContinuationPathLock::ScopedGrant> cont_rename_grant;
-  {
     std::vector<AsyncContinuationPathLock::LockTarget> ctargets;
-    ctargets.push_back(AsyncContinuationPathLock::LockTarget{
-        old_parent, AsyncContinuationPathLock::LockMode::kWrite});
-    if (new_parent != old_parent) {
-      ctargets.push_back(AsyncContinuationPathLock::LockTarget{
-          new_parent, AsyncContinuationPathLock::LockMode::kWrite});
-    }
+    AsyncContinuationPathLock::LockTarget t1;
+    t1.nodeid = old_parent;
+    t1.mode = AsyncContinuationPathLock::LockMode::kWrite;
+    t1.leaf_name.assign(old_name.data(), old_name.size());
+    ctargets.push_back(std::move(t1));
+    AsyncContinuationPathLock::LockTarget t2;
+    t2.nodeid = new_parent;
+    t2.mode = AsyncContinuationPathLock::LockMode::kWrite;
+    t2.leaf_name.assign(new_name.data(), new_name.size());
+    ctargets.push_back(std::move(t2));
     int clr = acquire_continuation_path_lock(ctargets, &cont_rename_grant);
     if (clr < 0) return clr;
   }
@@ -1631,7 +1741,7 @@ int OssFs::rename(uint64_t old_parent, std::string_view old_name,
   RELEASE_ASSERT(src_node == ref.ref1.inode);
   Inode *dst_node = n_parent->find_child_node(new_name);
   if (dst_node == src_node) {
-    return 0;
+    return (flags & RENAME_NOREPLACE) ? -EEXIST : 0;
   }
   std::unique_lock<std::shared_mutex> scwl(src_node->inode_lock,
                                            std::defer_lock);
@@ -1735,7 +1845,7 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
   // FileInode). Locking dst_node->inode_lock here would instantly self-deadlock
   // on src_node->inode_lock!
   if (dst_node == src_node) {
-    return 0;
+    return (flags & RENAME_NOREPLACE) ? -EEXIST : 0;
   }
   bool locked_dst_locally = false;
   DEFER(if (locked_dst_locally && dst_node) dst_node->inode_lock.unlock());
@@ -1744,16 +1854,25 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
       dst_node->inode_lock.lock();
       locked_dst_locally = true;
     }
-    if (dst_node->is_dir() && !(dst_node->is_stale) &&
-        !static_cast<DirInode *>(dst_node)->is_dir_empty()) {
-      LOG_ERROR("dst `, ` not empty, rename is not supported", new_parent,
-                new_name);
-      return -ENOTEMPTY;
-    }
-    if (!dst_node->is_stale && (flags & RENAME_NOREPLACE)) {
-      LOG_ERROR("dst `, ` already exists, rename is not supported", new_parent,
-                new_name);
-      return -EEXIST;
+    if (!dst_node->is_stale) {
+      // P41-2: Enforce POSIX -EISDIR / -ENOTDIR on cached destinations too!
+      if (!src_node->is_dir() && dst_node->is_dir()) {
+        return -EISDIR;
+      }
+      if (src_node->is_dir() && !dst_node->is_dir()) {
+        return -ENOTDIR;
+      }
+      if (dst_node->is_dir() &&
+          !static_cast<DirInode *>(dst_node)->is_dir_empty()) {
+        LOG_ERROR("dst `, ` not empty, rename is not supported", new_parent,
+                  new_name);
+        return -ENOTEMPTY;
+      }
+      if (flags & RENAME_NOREPLACE) {
+        LOG_ERROR("dst `, ` already exists, rename is not supported", new_parent,
+                  new_name);
+        return -EEXIST;
+      }
     }
   }
 
@@ -1764,10 +1883,18 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
   src_path.append(old_name.data(), old_name.size());
   dst_path.append(new_name.data(), new_name.size());
 
+  // P41-2: Reject renaming a directory into its own subtree with -EINVAL.
+  if (src_node->is_dir() && dst_path.size() > src_path.size() &&
+      dst_path.compare(0, src_path.size(), src_path) == 0 &&
+      dst_path[src_path.size()] == '/') {
+    return -EINVAL;
+  }
+
   // Check if the destination node exists.
   // It's possible we have no local inode created but the dir/file exists
   // remotely.
   bool dst_exists = dst_node && !dst_node->is_stale;
+  bool cold_dst_was_dir = false;
   if (is_hdfs_mode()) {
     // Always probe even with a fresh local inode: other clients may have
     // changed the remote dst behind our back.
@@ -1785,8 +1912,8 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
     // If we are here, we'll be sure that no dst_path(file or dir) exists on the
     // cloud.
   } else if (src_node->is_dir() || (dst_node && dst_node->is_dir())) {
-    // P37-8: Enforce POSIX -ENOTDIR / -EISDIR against cold remote destination
-    // when dst_node is not cached locally.
+    // P37-8 + P41-2: Enforce POSIX -ENOTDIR / -EISDIR against cold remote
+    // destination when dst_node is not cached locally and record cold_dst_was_dir.
     if (dst_node == nullptr) {
       struct stat cold_st {};
       CompactEtag cold_etag;
@@ -1797,6 +1924,10 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
         }
         if (!src_node->is_dir() && S_ISDIR(cold_st.st_mode)) {
           return -EISDIR;
+        }
+        if (S_ISDIR(cold_st.st_mode)) {
+          cold_dst_was_dir = true;
+          dst_exists = true;
         }
       } else if (sr != -ENOENT) {
         return sr;
@@ -1821,6 +1952,8 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
     int sr = stat_remote(dst_path, &cold_st, &cold_etag);
     if (sr == 0 && S_ISDIR(cold_st.st_mode)) {
       return -EISDIR;
+    } else if (sr < 0 && sr != -ENOENT) {
+      return sr;
     }
   }
 
@@ -1998,7 +2131,8 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
 
   {
     std::lock_guard<std::mutex> l(inodes_map_lck_);
-    const bool dst_was_dir = (dst_node != nullptr && dst_node->is_dir());
+    const bool dst_was_dir =
+        (dst_node != nullptr && dst_node->is_dir()) || cold_dst_was_dir;
     bool src_is_alias = o_parent->has_alias_child(old_name, src_node);
 
     // Mark dst as stale and remove overwritten dst entry first (unless dst_node
@@ -2168,6 +2302,7 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
   if (src_node->is_dir()) {
     parent_meta_coalescer_.relocate_prefix(src_path, dst_path);
   }
+  persist_mmap_inode(src_node);
 
   return 0;
 }
@@ -2314,6 +2449,7 @@ int OssFs::hide_inode(DirInode *parent, Inode *src_node,
       }
       parent->name_cache.record_remove(old_name);
       src_node->is_hidden = true;
+      persist_mmap_inode(src_node, /*unlinked_override=*/true);
       if (write_mode() == WriteMode::Random) {
         auto *fi = static_cast<FileInode *>(src_node);
         if (fi->rw_ctx != nullptr) {
@@ -2347,6 +2483,7 @@ int OssFs::hide_inode(DirInode *parent, Inode *src_node,
                              /*is_internal_hide=*/true);
     if (r == 0) {
       src_node->is_hidden = true;
+      persist_mmap_inode(src_node, /*unlinked_override=*/true);
       return 0;
     }
     if (r != -EEXIST) return r;
@@ -2628,7 +2765,7 @@ int OssFs::unlink(uint64_t parent, std::string_view name, uid_t caller_uid,
   if (options_.readonly) return -EROFS;
 
   GET_PARENT_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(parent, name);
-  AsyncPathLockTable::Guard unlink_path_guard;
+  std::unique_ptr<AsyncContinuationPathLock::ScopedGrant> cont_unlink_grant;
   {
     std::string full_lock_path = ref.parent_path;
     if (!full_lock_path.empty() && full_lock_path.back() != '/') {
@@ -2640,17 +2777,11 @@ int OssFs::unlink(uint64_t parent, std::string_view name, uid_t caller_uid,
     if (MountHiddenNamespace::overlaps_hidden_dir(full_lock_path)) {
       return -EACCES;
     }
-    int plr = async_path_locks_.lock_path(
-        full_lock_path, CancellableAsyncLock::Mode::kExclusive,
-        &unlink_path_guard, FuseInterruptRegistry::current_token());
-    if (plr < 0) return plr;
-  }
-  std::unique_ptr<AsyncContinuationPathLock::ScopedGrant> cont_unlink_grant;
-  {
-    int clr = acquire_continuation_path_lock(
-        {AsyncContinuationPathLock::LockTarget{
-            parent, AsyncContinuationPathLock::LockMode::kWrite}},
-        &cont_unlink_grant);
+    AsyncContinuationPathLock::LockTarget ut;
+    ut.nodeid = parent;
+    ut.mode = AsyncContinuationPathLock::LockMode::kWrite;
+    ut.leaf_name.assign(name.data(), name.size());
+    int clr = acquire_continuation_path_lock({ut}, &cont_unlink_grant);
     if (clr < 0) return clr;
   }
   DirInode *parent_inode = ref.parent;
@@ -3111,18 +3242,75 @@ int OssFs::open_mmap_node_table(const std::string &table_path,
   auto tbl = std::make_unique<MmapNodeTable>();
   int rc = tbl->open_or_recover(table_path, wal_path, initial_slots);
   if (rc != 0) return rc;
-  // P38-5: Hydrate persisted nodes from MmapNodeTable into global_inodes_map_
-  // and advance id_manager_ past next_nodeid so restarts preserve NodeIDs.
-  std::vector<UpgradeInodeSnapshot> snaps;
+
+  // P43-2 + P43-3: Open companion A/B GlobalMetaStore (`meta`), OpLogStore
+  // (`oplog.table`), and PersistedDirCursorStore (`dir_cursors.mmap`) in the
+  // same state directory as `table_path`.
+  std::string state_dir;
+  size_t slash = table_path.rfind('/');
+  if (slash != std::string::npos && slash > 0) {
+    state_dir = table_path.substr(0, slash);
+  }
+  uint64_t meta_high_nodeid = 2;
+  if (!state_dir.empty()) {
+    const uint64_t mid =
+        std::max<uint64_t>(1, static_cast<uint64_t>(std::hash<std::string>{}(table_path)));
+    auto gm = std::make_unique<GlobalMetaStore>();
+    if (gm->open_or_create(state_dir, mid,
+                           std::max<uint64_t>(2, tbl->next_nodeid()), 1) == 0) {
+      uint64_t cur_epoch = 1;
+      (void)gm->advance_epoch(&cur_epoch);
+      if (auto mst = gm->get_state()) {
+        meta_high_nodeid = std::max<uint64_t>(2, mst->max_nodeid);
+      }
+      auto opl = std::make_unique<OpLogStore>();
+      if (opl->init(state_dir, /*create_file=*/true, mid, cur_epoch, 4096) == 0) {
+        oplog_store_ = std::move(opl);
+      }
+      global_meta_store_ = std::move(gm);
+    }
+    auto dcs = std::make_unique<PersistedDirCursorStore>();
+    if (dcs->open_or_recover(state_dir + "/dir_cursors.mmap", 256) == 0) {
+      dir_cursor_store_ = std::move(dcs);
+    }
+  }
+
+  // P38-5 + P43-1: Collect persisted nodes and hydrate in strict ROOT-BFS
+  // topological order so renamed directories (whose parent_nodeid > child_nodeid)
+  // always hydrate parents before children, preserving kSymlink and open-unlinked
+  // files!
+  std::unordered_map<uint64_t, MmapNodeTable::NodeRecord> all_recs;
+  std::unordered_map<uint64_t, std::vector<uint64_t>> children_by_parent;
+  std::vector<MmapNodeTable::NodeRecord> open_unlinked_recs;
+  uint64_t max_seen_nodeid = std::max<uint64_t>(2, tbl->next_nodeid());
+  max_seen_nodeid = std::max<uint64_t>(max_seen_nodeid, meta_high_nodeid);
+
   tbl->for_each_node([&](const MmapNodeTable::NodeRecord &rec) {
-    if (rec.nodeid <= kMountPointNodeId || rec.unlinked || rec.name.empty()) {
+    if (rec.nodeid <= kMountPointNodeId) return;
+    if (rec.nodeid + 1 > max_seen_nodeid) max_seen_nodeid = rec.nodeid + 1;
+    if (rec.unlinked) {
+      if (rec.open_ref_cnt > 0) {
+        open_unlinked_recs.push_back(rec);
+      }
       return;
     }
+    if (rec.name.empty()) return;
+    all_recs[rec.nodeid] = rec;
+    children_by_parent[rec.parent_nodeid].push_back(rec.nodeid);
+  });
+
+  auto to_snap = [](const MmapNodeTable::NodeRecord &rec) {
     UpgradeInodeSnapshot s;
     s.nodeid = rec.nodeid;
     s.parent_nodeid = rec.parent_nodeid;
     s.name = rec.name;
-    s.type = static_cast<uint8_t>(rec.is_dir ? InodeType::kDir : InodeType::kFile);
+    if (rec.is_symlink || S_ISLNK(rec.mode)) {
+      s.type = static_cast<uint8_t>(InodeType::kSymlink);
+    } else if (rec.is_dir || S_ISDIR(rec.mode)) {
+      s.type = static_cast<uint8_t>(InodeType::kDir);
+    } else {
+      s.type = static_cast<uint8_t>(InodeType::kFile);
+    }
     s.size = rec.size;
     s.mtime_sec = rec.mtime_sec;
     s.mtime_nsec = rec.mtime_nsec;
@@ -3130,22 +3318,54 @@ int OssFs::open_mmap_node_table(const std::string &table_path,
     s.uid = rec.uid;
     s.gid = rec.gid;
     s.lookup_cnt = rec.lookup_cnt > 0 ? rec.lookup_cnt : 1;
-    snaps.push_back(std::move(s));
-  });
-  if (!snaps.empty()) {
-    // Topological sort by parent_nodeid ascending (root=1 first) so parents
-    // exist before children during import_upgrade_inodes().
-    std::sort(snaps.begin(), snaps.end(),
-              [](const UpgradeInodeSnapshot &a, const UpgradeInodeSnapshot &b) {
-                if (a.parent_nodeid != b.parent_nodeid) {
-                  return a.parent_nodeid < b.parent_nodeid;
-                }
-                return a.nodeid < b.nodeid;
-              });
-    (void)import_upgrade_inodes(snaps,
-                                std::max<uint64_t>(2, tbl->next_nodeid()));
-  } else if (id_manager_ && tbl->next_nodeid() > 2) {
-    id_manager_->advance_to(tbl->next_nodeid());
+    s.is_hidden = rec.unlinked;
+    s.is_unlinked_tmpfile = rec.unlinked;
+    return s;
+  };
+
+  std::vector<UpgradeInodeSnapshot> ordered_snaps;
+  ordered_snaps.reserve(all_recs.size() + open_unlinked_recs.size());
+  std::deque<uint64_t> bfs_q;
+  std::unordered_set<uint64_t> visited;
+  bfs_q.push_back(kMountPointNodeId);
+  visited.insert(kMountPointNodeId);
+  while (!bfs_q.empty()) {
+    uint64_t pid = bfs_q.front();
+    bfs_q.pop_front();
+    auto cit = children_by_parent.find(pid);
+    if (cit == children_by_parent.end()) continue;
+    std::sort(cit->second.begin(), cit->second.end());
+    for (uint64_t cid : cit->second) {
+      if (!visited.insert(cid).second) continue;
+      auto rit = all_recs.find(cid);
+      if (rit == all_recs.end()) continue;
+      ordered_snaps.push_back(to_snap(rit->second));
+      if (rit->second.is_dir || S_ISDIR(rit->second.mode)) {
+        bfs_q.push_back(cid);
+      }
+    }
+  }
+  for (const auto &urec : open_unlinked_recs) {
+    UpgradeInodeSnapshot s = to_snap(urec);
+    if (s.parent_nodeid == 0 || visited.count(s.parent_nodeid) == 0) {
+      s.parent_nodeid = kMountPointNodeId;
+    }
+    if (s.name.empty()) {
+      s.name = ".ossfs_recovered_unlinked_" + std::to_string(s.nodeid);
+    }
+    ordered_snaps.push_back(std::move(s));
+  }
+
+  if (!ordered_snaps.empty()) {
+    // P42-7: Conservatively latch mount_saw_security_capability_xattr_ on
+    // crash recovery so pre-crash capability xattrs remain observable.
+    mark_mount_saw_security_capability_xattr();
+    (void)import_upgrade_inodes(ordered_snaps, max_seen_nodeid);
+  } else if (id_manager_ && max_seen_nodeid > 2) {
+    id_manager_->advance_to(max_seen_nodeid);
+  }
+  if (global_meta_store_) {
+    (void)global_meta_store_->commit_nodeid_upper_bound(max_seen_nodeid);
   }
   mmap_node_table_ = std::move(tbl);
   return 0;
@@ -3153,16 +3373,96 @@ int OssFs::open_mmap_node_table(const std::string &table_path,
 
 bool OssFs::dedup_fuse_oplog_lookup(uint64_t fuse_unique, uint32_t opcode,
                                     DoneOplogMap::ResultEntry *out) {
-  if (!mmap_node_table_ || fuse_unique == 0) return false;
+  if (fuse_unique == 0) return false;
+  if (oplog_store_ && oplog_store_->is_open()) {
+    OpLogStore::Record rec;
+    if (oplog_store_->lookup(OpLogStore::Key{0, fuse_unique}, &rec) &&
+        rec.opcode == opcode) {
+      if (out) {
+        out->fuse_unique = rec.key.unique;
+        out->opcode = rec.opcode;
+        out->err = rec.result_err;
+        out->state = (rec.status == OpLogStore::OpStatus::kReady)
+                         ? OplogState::kReady
+                         : OplogState::kDone;
+        if (rec.payload.size() >= 16) {
+          out->nodeid = oplog_le::get_u64(rec.payload.data());
+          out->generation = oplog_le::get_u64(rec.payload.data() + 8);
+        }
+      }
+      return true;
+    }
+  }
+  if (!mmap_node_table_) return false;
   return mmap_node_table_->lookup_fuse_done(fuse_unique, opcode, out);
+}
+
+int OssFs::record_fuse_oplog_ready(uint64_t fuse_unique, uint32_t opcode,
+                                   uint64_t nodeid, uint64_t generation,
+                                   uint32_t *slot_out) {
+  if (fuse_unique == 0) return 0;
+  if (oplog_store_ && oplog_store_->is_open()) {
+    OpLogStore::Record rec;
+    rec.opcode = opcode;
+    rec.key = OpLogStore::Key{0, fuse_unique};
+    rec.payload.resize(16);
+    oplog_le::put_u64(rec.payload.data(), nodeid);
+    oplog_le::put_u64(rec.payload.data() + 8, generation);
+    uint32_t slot = 0;
+    int rc = oplog_store_->write_ready(rec, &slot);
+    if (rc == 0 && slot_out) *slot_out = slot;
+    return rc;
+  }
+  if (!mmap_node_table_) return 0;
+  return mmap_node_table_->record_fuse_ready(fuse_unique, opcode, nodeid,
+                                             generation, /*sync_wal=*/false);
 }
 
 void OssFs::record_fuse_oplog_done(uint64_t fuse_unique, uint32_t opcode,
                                    int32_t err, uint64_t nodeid,
-                                   uint64_t generation) {
-  if (!mmap_node_table_ || fuse_unique == 0) return;
+                                   uint64_t generation, uint32_t slot_hint) {
+  if (fuse_unique == 0) return;
+  if (oplog_store_ && oplog_store_->is_open()) {
+    OpLogStore::Key key{0, fuse_unique};
+    uint32_t slot = slot_hint;
+    if (slot == UINT32_MAX) {
+      OpLogStore::Record existing;
+      if (!oplog_store_->lookup(key, &existing, &slot)) {
+        OpLogStore::Record r;
+        r.opcode = opcode;
+        r.key = key;
+        if (oplog_store_->write_ready(r, &slot) != 0) slot = UINT32_MAX;
+      }
+    }
+    if (slot != UINT32_MAX) {
+      OpLogStore::Payload pl(16);
+      oplog_le::put_u64(pl.data(), nodeid);
+      oplog_le::put_u64(pl.data() + 8, generation);
+      (void)oplog_store_->mark_done(slot, key, err, pl);
+    }
+  }
+  if (!mmap_node_table_) return;
   (void)mmap_node_table_->record_fuse_done(fuse_unique, opcode, err, nodeid,
                                            generation, /*sync_wal=*/false);
+}
+
+void OssFs::mark_fuse_oplog_reclaimable(uint64_t fuse_unique, uint32_t opcode,
+                                        uint32_t slot_hint) {
+  if (fuse_unique == 0) return;
+  if (oplog_store_ && oplog_store_->is_open()) {
+    OpLogStore::Key key{0, fuse_unique};
+    uint32_t slot = slot_hint;
+    if (slot == UINT32_MAX) {
+      OpLogStore::Record existing;
+      if (!oplog_store_->lookup(key, &existing, &slot)) slot = UINT32_MAX;
+    }
+    if (slot != UINT32_MAX) {
+      (void)oplog_store_->mark_reclaimable(slot, key);
+    }
+  }
+  if (mmap_node_table_) {
+    (void)mmap_node_table_->mark_fuse_reclaimable(fuse_unique, opcode);
+  }
 }
 
 AsyncContinuationPathLock::ParentResolver
@@ -3202,7 +3502,6 @@ int OssFs::acquire_continuation_path_lock(
   struct WaitState {
     std::mutex mu;
     std::condition_variable cv;
-    photon::condition_variable pcv;
     std::atomic<bool> done{false};
     int err = 0;
     AsyncContinuationPathLock::Grant grant;
@@ -3219,23 +3518,22 @@ int OssFs::acquire_continuation_path_lock(
           st->done.store(true, std::memory_order_release);
         }
         st->cv.notify_all();
-        if (photon::CURRENT != nullptr) {
-          st->pcv.notify_all();
-        }
       },
       &queued, make_continuation_gen_resolver());
 
   if (queued) {
     auto cancel_tok = FuseInterruptRegistry::current_token();
+    uint64_t sleep_slice_us = 200;
     while (!st->done.load(std::memory_order_acquire)) {
       if (cancel_tok && cancel_tok->is_cancelled()) {
         (void)async_path_lock_.cancel_waiter(wid);
       }
       if (photon::CURRENT != nullptr) {
-        // P38-5: Event-driven Photon CV wait (bounded 5ms for interrupt check)
-        // instead of 200 us busy polling.
+        // P42-8: Cross-vCPU-safe cooperative wait (never signal a Photon CV
+        // from a foreign OS thread or vCPU).
         if (!st->done.load(std::memory_order_acquire)) {
-          st->pcv.wait_no_lock(5000);
+          photon::thread_usleep(sleep_slice_us);
+          if (sleep_slice_us < 2000) sleep_slice_us = std::min<uint64_t>(sleep_slice_us * 2, 2000);
         }
       } else {
         std::unique_lock<std::mutex> lk(st->mu);
@@ -3255,6 +3553,113 @@ int OssFs::acquire_continuation_path_lock(
     async_path_lock_.release(st->grant);
   }
   return 0;
+}
+
+// P42-5: Out-of-line staging disk usage update with persistent SharedStagingQuota
+// tracking (released on truncate/close and ~OssFs()).
+void OssFs::staging_disk_usage_update(int64_t old_bytes, int64_t new_bytes) {
+  if (old_bytes < 0 || new_bytes < 0 || old_bytes == new_bytes) return;
+  auto &sq = MountInstanceManager::global().shared_quota();
+  const std::string mount_qid =
+      "rw-" + std::to_string(SharedPrefetchPool::mount_id_for_ptr(this));
+  if (new_bytes > old_bytes) {
+    const uint64_t delta = static_cast<uint64_t>(new_bytes - old_bytes);
+    staging_disk_usage_.fetch_add(delta, std::memory_order_relaxed);
+    if (sq.snapshot().active_mounts > 0) {
+      if (sq.try_acquire(mount_qid, delta, /*enforce_fairness=*/false)) {
+        staging_quota_charged_.fetch_add(delta, std::memory_order_relaxed);
+      }
+    }
+  } else {
+    uint64_t delta = static_cast<uint64_t>(old_bytes - new_bytes);
+    uint64_t cur = staging_disk_usage_.load(std::memory_order_relaxed);
+    while (!staging_disk_usage_.compare_exchange_weak(
+        cur, cur > delta ? cur - delta : 0, std::memory_order_relaxed)) {
+    }
+    uint64_t qcur = staging_quota_charged_.load(std::memory_order_relaxed);
+    while (qcur > 0) {
+      uint64_t rel = std::min(qcur, delta);
+      if (staging_quota_charged_.compare_exchange_weak(
+              qcur, qcur - rel, std::memory_order_acq_rel,
+              std::memory_order_relaxed)) {
+        if (rel > 0) sq.release(mount_qid, rel);
+        break;
+      }
+    }
+  }
+}
+
+// P42-5: Flush largest non-busy dirty FileInode(s) to reclaim staging bytes
+// during SharedStagingQuota EvictPhase::kDirty without risking inode_lock ABBA.
+uint64_t OssFs::evict_largest_dirty_staging_bytes(uint64_t target_bytes) {
+  if (write_mode_ != WriteMode::Random || target_bytes == 0) return 0;
+  std::vector<uint64_t> dirty_ids = get_dirty_nodeids();
+  if (dirty_ids.empty()) return 0;
+
+  struct Cand {
+    uint64_t nodeid = 0;
+    uint64_t bytes = 0;
+  };
+  std::vector<Cand> cands;
+  cands.reserve(dirty_ids.size());
+  {
+    std::lock_guard<std::mutex> lk(inodes_map_lck_);
+    for (uint64_t nid : dirty_ids) {
+      auto it = global_inodes_map_.find(nid);
+      if (it == global_inodes_map_.end() || !it->second || !it->second->is_file()) {
+        continue;
+      }
+      auto *fi = static_cast<FileInode *>(it->second);
+      std::shared_lock<std::shared_mutex> sl(fi->inode_lock, std::try_to_lock);
+      if (!sl.owns_lock() || !fi->rw_ctx || !fi->is_dirty || fi->is_stale ||
+          fi->is_unlinked_tmpfile || fi->rw_ctx->write_passthrough_active) {
+        continue;
+      }
+      uint64_t sb = fi->rw_ctx->staging_disk_bytes > 0
+                        ? static_cast<uint64_t>(fi->rw_ctx->staging_disk_bytes)
+                        : 0ULL;
+      if (sb > 0) cands.push_back(Cand{nid, sb});
+    }
+  }
+  std::sort(cands.begin(), cands.end(),
+            [](const Cand &a, const Cand &b) { return a.bytes > b.bytes; });
+
+  uint64_t freed_total = 0;
+  for (const auto &c : cands) {
+    if (freed_total >= target_bytes) break;
+    auto ref = get_inode_ref(c.nodeid, InodeRefPathType::kPathTypeRead);
+    DEFER(return_inode_ref(ref));
+    if (!ref.inode || !ref.inode->is_file()) continue;
+    auto *fi = static_cast<FileInode *>(ref.inode);
+    // Non-blocking try_lock on BOTH flush_mu and inode_lock guarantees we
+    // NEVER deadlock with the calling writer's own inode_lock!
+    std::unique_lock<std::mutex> fl(fi->flush_mu, std::try_to_lock);
+    if (!fl.owns_lock() || fi->flush_in_progress) continue;
+    std::unique_lock<std::shared_mutex> wl(fi->inode_lock, std::try_to_lock);
+    if (!wl.owns_lock() || !fi->rw_ctx || !fi->is_dirty || fi->is_stale ||
+        fi->is_unlinked_tmpfile || fi->rw_ctx->write_passthrough_active) {
+      continue;
+    }
+    const int64_t before = fi->rw_ctx->staging_disk_bytes;
+    if (before <= 0) continue;
+    fi->flush_in_progress = true;
+    fl.unlock();
+    auto tmp_writer = create_oss_writer(this, ref.inode_path, fi, O_WRONLY);
+    int fr = tmp_writer ? tmp_writer->flush() : -EIO;
+    const int64_t after = fi->rw_ctx ? fi->rw_ctx->staging_disk_bytes : 0;
+    wl.unlock();
+    {
+      std::lock_guard<std::mutex> fl2(fi->flush_mu);
+      fi->flush_in_progress = false;
+      fi->last_flush_err = fr;
+      fi->flush_gen++;
+    }
+    fi->flush_cv.notify_all();
+    if (fr == 0 && before > after) {
+      freed_total += static_cast<uint64_t>(before - after);
+    }
+  }
+  return freed_total;
 }
 
 }  // namespace OssFileSystem

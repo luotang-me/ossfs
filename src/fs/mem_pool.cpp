@@ -66,11 +66,20 @@ std::vector<char *> FixedBlockMemoryPool::take_blocks_locked(size_t count,
   addresses.reserve(count);
   for (size_t i = 0; i < count; ++i) {
     if (used_ >= limit) break;
-    ++used_;
     if (cached_block_list_.empty()) {
-      addresses.push_back(expand_one());
+      char *ptr = expand_one();
+      if (unlikely(ptr == nullptr)) {
+        // P41-13: Graceful OOM rollback instead of SIGABRT on posix_memalign.
+        size_t keep = return_blocks_locked(addresses);
+        free_excess(addresses, keep);
+        addresses.clear();
+        return addresses;
+      }
+      ++used_;
+      addresses.push_back(ptr);
       continue;
     }
+    ++used_;
     addresses.push_back(cached_block_list_.back());
     cached_block_list_.pop_back();
   }
@@ -133,7 +142,9 @@ double FixedBlockMemoryPool::get_usage_ratio() {
 char *FixedBlockMemoryPool::expand_one() {
   char *ptr = nullptr;
   int r = posix_memalign(reinterpret_cast<void **>(&ptr), 4096, block_size_);
-  RELEASE_ASSERT(r == 0);
+  if (unlikely(r != 0)) {
+    return nullptr;
+  }
   return ptr;
 }
 

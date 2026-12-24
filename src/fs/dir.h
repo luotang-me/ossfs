@@ -186,6 +186,18 @@ class OssDirHandle {
   }
   void abort_name_cache_guard() { name_cache_guard_.reset(); }
 
+  // P41-10: Track parent DirInode::name_mutation_epoch at listing snapshot time
+  // so seek_dir_plus() never resurrects deleted children as ghost inodes.
+  void record_snapshot_mutation_epoch(uint64_t ep) {
+    snapshot_mutation_epoch_ = ep;
+  }
+  uint64_t snapshot_mutation_epoch() const { return snapshot_mutation_epoch_; }
+
+  // P42-8: PageEvidenceSpan records for each remotely listed page.
+  const std::vector<PageEvidenceSpan> &page_evidence_spans() const {
+    return page_evidence_spans_;
+  }
+
   // P30 (P1): Records empty-terminal EOF offset so repeated readdir() at or
   // beyond terminal EOF skips redundant remote ListObjects RPCs.
   bool is_at_terminal_eof(off_t off) const {
@@ -221,6 +233,8 @@ class OssDirHandle {
 
   std::unordered_set<uint64_t> pending_fill_nodeids_;
   std::unique_ptr<DirectoryNameCache::ReaddirGuard> name_cache_guard_;
+  uint64_t snapshot_mutation_epoch_ = 0;
+  std::vector<PageEvidenceSpan> page_evidence_spans_;
 
   DECLARE_TEST_FRIENDS_CLASSES;
 };

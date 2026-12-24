@@ -229,7 +229,7 @@ def _parse_nodetable_header(buf: bytes) -> Dict[str, Any]:
         _pad,
     ) = struct.unpack_from("<QIIQQQQQII", buf, 0)
     calc_crc = crc32_ieee(buf[:56])
-    valid = (magic == NODETABLE_MAGIC) and (version == 1) and (crc == calc_crc)
+    valid = (magic == NODETABLE_MAGIC) and (version in (1, 2)) and (crc == calc_crc)
     if not valid and magic == NODETABLE_MAGIC and version == 1:
         # Backward compatibility fallback for pre-P37 test fixtures whose crc32
         # sat at offset 48 covering buf[:48].
@@ -284,11 +284,37 @@ def inspect_mmap_node_table(
     corrupt_slots = 0
     entries: List[Dict[str, Any]] = []
     if active_hdr is not None and len(data) >= hdr_region:
-        avail_slots = (len(data) - hdr_region) // NODETABLE_SLOT_BYTES
+        ver = chosen.get("version", 1)
+        slot_bytes = NODETABLE_SLOT_BYTES * 2 if ver == 2 else NODETABLE_SLOT_BYTES
+        avail_slots = (len(data) - hdr_region) // slot_bytes
         scan_slots = min(avail_slots, chosen["slot_capacity"])
         for i in range(scan_slots):
-            off = hdr_region + i * NODETABLE_SLOT_BYTES
-            raw = data[off : off + NODETABLE_SLOT_BYTES]
+            off = hdr_region + i * slot_bytes
+            if ver == 2:
+                best_raw = None
+                best_seq = 0
+                c_valid = []
+                for half in (0, 1):
+                    hraw = data[off + half * NODETABLE_SLOT_BYTES : off + (half + 1) * NODETABLE_SLOT_BYTES]
+                    stored_crc, slot_seq = struct.unpack_from("<IQ", hraw, 76)
+                    if slot_seq == 0:
+                        continue
+                    c1 = crc32_ieee(hraw[:76])
+                    c2 = crc32_ieee(hraw[80:128])
+                    calc_crc = (c1 ^ ((c2 * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                    if calc_crc == stored_crc:
+                        c_valid.append((slot_seq, hraw))
+                if len(c_valid) == 2 and c_valid[0][0] == c_valid[1][0]:
+                    corrupt_slots += 1
+                    continue
+                if not c_valid:
+                    continue
+                c_valid.sort(key=lambda x: x[0], reverse=True)
+                raw = c_valid[0][1]
+                name_slice = raw[88:128]
+            else:
+                raw = data[off : off + NODETABLE_SLOT_BYTES]
+                name_slice = raw[80:128]
             (
                 nodeid,
                 parent_id,
@@ -310,14 +336,15 @@ def inspect_mmap_node_table(
             ) = struct.unpack_from("<QQQQqiIIIIIIBBHII", raw, 0)
             if (flags & FLAT_FLAG_OCCUPIED) == 0:
                 continue
-            c1 = crc32_ieee(raw[:76])
-            c2 = crc32_ieee(raw[80:128])
-            calc_slot_crc = (c1 ^ ((c2 * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
-            if calc_slot_crc != stored_crc:
-                corrupt_slots += 1
-                continue
+            if ver != 2:
+                c1 = crc32_ieee(raw[:76])
+                c2 = crc32_ieee(raw[80:128])
+                calc_slot_crc = (c1 ^ ((c2 * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                if calc_slot_crc != stored_crc:
+                    corrupt_slots += 1
+                    continue
             occupied += 1
-            nm = raw[80:128].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            nm = name_slice.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
             if find_sub and find_sub not in nm:
                 continue
             if len(entries) < limit:

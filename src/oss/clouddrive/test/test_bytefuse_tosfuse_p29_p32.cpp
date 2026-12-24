@@ -320,6 +320,7 @@ TEST(ByteFuseTosFuseP29Test, NewP0_10_MetaWritebackRyowEpochAndUnboundedRetry) {
   MetadataWritebackCache wb(
       [](const std::string &, int64_t, int64_t) { return 0; },
       /*flush_delay_ms=*/10);
+  wb.set_retry_base_ms_for_test(2);
   wb_ptr = &wb;
   wb.set_full_flush_fn([&](const std::string &path, const FullMetaDelta &) {
     int c = ++calls;

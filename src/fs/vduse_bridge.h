@@ -49,8 +49,10 @@ class OssFsVirtioBridge {
   void stop();
 
   // Submits an arbitrary closure to run as a lightweight Photon coroutine on
-  // one of the bridge's Photon worker threads (non-blocking).
-  void submit_async(std::function<void()> task);
+  // one of the bridge's Photon worker threads (non-blocking). Returns false if
+  // the bridge is stopping/stopped so synchronous callers never hang waiting
+  // on a dropped callback.
+  bool submit_async(std::function<void()> task);
 
   // Direct handler that executes inline on the calling Photon coroutine (zero
   // extra hop; use together with `submit_async` from VduseVirtioFsServer or

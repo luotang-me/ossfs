@@ -37,4 +37,5 @@
                                                          name2)             \
   auto ref = get_inode_ref((pid1), (name1), (pid2), (name2));               \
   DEFER(return_inode_ref(ref));                                             \
+  if (ref.err != 0) return ref.err;                                         \
   if (!ref.ref1.parent || !ref.ref2.parent || !ref.ref1.inode) return -ESTALE;

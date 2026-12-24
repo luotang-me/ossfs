@@ -474,6 +474,146 @@ class EvidenceHardlinkAndProbeTests(unittest.TestCase):
         self.assertTrue(ok_res["ok"])
         self.assertGreater(ok_res["start_ticks"], 0)
 
+    def test_vduse_doctor_nonblocking_timeout(self):
+        """P43-9 / P44-5: Verify vduse_doctor.run_cmd kills stalled child via non-blocking poll."""
+        res = vduse_doctor.run_cmd(
+            [sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.15
+        )
+        self.assertEqual(res["rc"], 124)
+
+    def test_flatmap_tool_v2_ab_slots_and_equal_seq_corruption(self):
+        """P43-1 / P44-5: Verify MmapNodeTable v2 A/B slot recovery & equal-seq detection."""
+        hdr_region = 8192
+        slot_bytes = flatmap_tool.NODETABLE_SLOT_BYTES * 2  # 256 B A/B
+        buf = bytearray(hdr_region + 4 * slot_bytes)
+
+        # Write SuperHeader A (version=2, seq=1) and B (version=2, seq=2 -> active)
+        for idx, seq in ((0, 1), (1, 2)):
+            body = struct.pack(
+                "<QIIQQQQQ",
+                flatmap_tool.NODETABLE_MAGIC,
+                2,
+                4096,
+                seq,
+                4,
+                2,
+                10,
+                99,
+            )
+            crc = flatmap_tool.crc32_ieee(body)
+            buf[idx * 4096 : idx * 4096 + 64] = body + struct.pack("<II", crc, 0)
+
+        def make_v2_half(nid, pid, slot_seq, name, corrupt=False):
+            half = bytearray(128)
+            flags = flatmap_tool.FLAT_FLAG_OCCUPIED
+            enc = name.encode("utf-8")[:39]
+            struct.pack_into(
+                "<QQQQqiIIIIIIBBHI",
+                half,
+                0,
+                nid,
+                pid,
+                1,
+                512,
+                1700000000,
+                0,
+                0o100644,
+                0,
+                0,
+                1,
+                0,
+                flags,
+                0,
+                0,
+                len(enc),
+                0,
+            )
+            struct.pack_into("<Q", half, 80, slot_seq)
+            half[88 : 88 + len(enc)] = enc
+            c1 = flatmap_tool.crc32_ieee(bytes(half[:76]))
+            c2 = flatmap_tool.crc32_ieee(bytes(half[80:128]))
+            crc = (c1 ^ ((c2 * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
+            if corrupt:
+                crc ^= 0x12345678
+            struct.pack_into("<I", half, 76, crc)
+            return bytes(half)
+
+        # Slot 0: Half A (seq=1, "old.txt") + Half B (seq=2, "new.txt" -> winner)
+        s0 = hdr_region
+        buf[s0 : s0 + 128] = make_v2_half(2, 1, 1, "old.txt")
+        buf[s0 + 128 : s0 + 256] = make_v2_half(2, 1, 2, "new.txt")
+
+        # Slot 1: Half A (seq=5, valid "torn_ok.txt") + Half B (seq=6, torn CRC)
+        s1 = hdr_region + slot_bytes
+        buf[s1 : s1 + 128] = make_v2_half(3, 1, 5, "torn_ok.txt")
+        buf[s1 + 128 : s1 + 256] = make_v2_half(3, 1, 6, "torn_bad.txt", corrupt=True)
+
+        rep = flatmap_tool.inspect_bytes(bytes(buf))
+        self.assertTrue(rep["healthy"], rep)
+        self.assertEqual(rep["valid_occupied_slots"], 2)
+        self.assertEqual(rep["corrupt_slots"], 0)
+        names = [e["inline_name"] for e in rep["entries"]]
+        self.assertEqual(names, ["new.txt", "torn_ok.txt"])
+
+        # Inject equal-seq corruption in Slot 0 (both A & B valid with seq=2)
+        buf[s0 : s0 + 128] = make_v2_half(2, 1, 2, "dup_seq.txt")
+        rep_bad = flatmap_tool.inspect_bytes(bytes(buf))
+        self.assertFalse(rep_bad["healthy"], rep_bad)
+        self.assertEqual(rep_bad["corrupt_slots"], 1)
+
+    def test_build_version_cmake_idempotency_mtime_and_label_rejection(self):
+        """P44-5: Verify cmake/build_version.cmake idempotency, mtime preservation & invalid label rejection."""
+        import shutil
+        cmake_bin = shutil.which("cmake")
+        if not cmake_bin:
+            self.skipTest("cmake not available on PATH")
+        script = os.path.join(REPO_ROOT, "cmake", "build_version.cmake")
+        self.assertTrue(os.path.exists(script))
+        with tempfile.TemporaryDirectory() as td:
+            out_cpp = os.path.join(td, "build_version_generated.cpp")
+            cmd = [
+                cmake_bin,
+                f"-DSOURCE_DIR={REPO_ROOT}",
+                "-DVERSION_ID=2.0.11-rc1+build44",
+                f"-DOUTPUT_CPP={out_cpp}",
+                "-P",
+                script,
+            ]
+            r1 = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertTrue(os.path.exists(out_cpp))
+            with open(out_cpp, encoding="utf-8") as fp:
+                c1 = fp.read()
+            self.assertIn("2.0.11-rc1+build44", c1)
+            self.assertIn("ossfs2_commit_id", c1)
+
+            # Backdate mtime by 30s and re-run: copy_if_different MUST preserve mtime!
+            past = os.stat(out_cpp).st_mtime - 30.0
+            os.utime(out_cpp, (past, past))
+            mtime_before = os.stat(out_cpp).st_mtime_ns
+            r2 = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            mtime_after = os.stat(out_cpp).st_mtime_ns
+            self.assertEqual(mtime_before, mtime_after)
+            with open(out_cpp, encoding="utf-8") as fp:
+                self.assertEqual(fp.read(), c1)
+
+            # Reject unsafe VERSION_ID labels (shell metacharacters / quotes / spaces)
+            for bad_label in ('2.0"inject', "2.0;rm", "2.0 space", "2.0/slash"):
+                rb = subprocess.run(
+                    [
+                        cmake_bin,
+                        f"-DSOURCE_DIR={REPO_ROOT}",
+                        f"-DVERSION_ID={bad_label}",
+                        f"-DOUTPUT_CPP={out_cpp}",
+                        "-P",
+                        script,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(rb.returncode, 0, f"expected reject for {bad_label!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

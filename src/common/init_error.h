@@ -332,14 +332,41 @@ inline std::string format_init_error_json(InitErrorCode code,
                                           std::string_view detail,
                                           int sys_errno = 0) {
   auto esc = [](std::string_view s) {
+    static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-      if (c == '"' || c == '\\') out.push_back('\\');
-      if (c == '\n') {
-        out += "\\n";
-      } else {
-        out.push_back(c);
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+      switch (c) {
+        case '"':
+          out += "\\\"";
+          break;
+        case '\\':
+          out += "\\\\";
+          break;
+        case '\b':
+          out += "\\b";
+          break;
+        case '\f':
+          out += "\\f";
+          break;
+        case '\n':
+          out += "\\n";
+          break;
+        case '\r':
+          out += "\\r";
+          break;
+        case '\t':
+          out += "\\t";
+          break;
+        default:
+          if (c < 0x20u) {
+            out += "\\u00";
+            out.push_back(kHex[(c >> 4) & 0x0Fu]);
+            out.push_back(kHex[c & 0x0Fu]);
+          } else {
+            out.push_back(static_cast<char>(c));
+          }
+          break;
       }
     }
     return out;

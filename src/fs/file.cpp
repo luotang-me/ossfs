@@ -59,22 +59,22 @@ int OssFileHandle::fsync() {
 int OssFileHandle::fdatasync() {
   if (writer_ == nullptr) return 0;
 
-  // P34-3 + P38-1: Fast-path clean fdatasync under shared inode_lock (zero
-  // writer exclusion on clean reads), and claim `flush_in_progress` under
-  // `flush_mu` BEFORE acquiring `inode_lock` so concurrent fdatasync() calls
-  // genuinely coalesce on `flush_cv` without piling up behind `inode_lock`.
-  RandomWriteContext *coalesce_ctx = nullptr;
-  {
-    std::shared_lock<std::shared_mutex> sl(inode_->inode_lock);
+  auto is_dirty_locked = [&]() -> bool {
     const bool pt_active = (fs_->write_mode() == WriteMode::Random &&
                             inode_->rw_ctx != nullptr &&
                             inode_->rw_ctx->write_passthrough_active);
-    if (!inode_->is_dirty && !inode_->pending_create && !pt_active &&
-        !writer_->get_is_dirty()) {
+    return inode_->is_dirty || inode_->pending_create ||
+           inode_->has_pending_meta() || pt_active || writer_->get_is_dirty();
+  };
+
+  // P34-3 + P38-1 + P41-1: Fast-path clean fdatasync under shared inode_lock
+  // (zero writer exclusion on clean reads), and coordinate flush ownership on
+  // inode_->flush_mu (pinned by InodeRef, never raw rw_ctx*) WITHOUT ever
+  // waiting on flush_cv while holding inode_lock (eliminates ABBA deadlock).
+  {
+    std::shared_lock<std::shared_mutex> sl(inode_->inode_lock);
+    if (!is_dirty_locked()) {
       return 0;
-    }
-    if (fs_->write_mode() == WriteMode::Random && inode_->rw_ctx != nullptr) {
-      coalesce_ctx = inode_->rw_ctx;
     }
   }
 
@@ -82,55 +82,48 @@ int OssFileHandle::fdatasync() {
                                 OssFs::InodeRefPathType::kPathTypeRead);
   DEFER(fs_->return_inode_ref(ref));
 
-  RandomWriteContext *claimed_ctx = nullptr;
+  bool owns_flush = false;
   int r = 0;
   DEFER({
-    if (claimed_ctx != nullptr) {
+    if (owns_flush) {
       {
-        std::lock_guard<std::mutex> fl(claimed_ctx->flush_mu);
-        claimed_ctx->flush_in_progress = false;
-        claimed_ctx->last_flush_err = r;
-        claimed_ctx->flush_gen++;
+        std::lock_guard<std::mutex> fl(inode_->flush_mu);
+        inode_->flush_in_progress = false;
+        inode_->last_flush_err = r;
+        inode_->flush_gen++;
       }
-      claimed_ctx->flush_cv.notify_all();
+      inode_->flush_cv.notify_all();
     }
   });
 
-  if (coalesce_ctx != nullptr) {
-    bool waited = false;
-    int coalesced_err = 0;
-    {
-      std::unique_lock<std::mutex> fl(coalesce_ctx->flush_mu);
-      if (coalesce_ctx->flush_in_progress) {
-        const uint64_t target_gen = coalesce_ctx->flush_gen;
-        coalesce_ctx->flush_cv.wait(fl, [&]() {
-          return !coalesce_ctx->flush_in_progress ||
-                 coalesce_ctx->flush_gen != target_gen;
-        });
-        coalesced_err = coalesce_ctx->last_flush_err;
-        waited = true;
-      }
-      if (!waited) {
-        coalesce_ctx->flush_in_progress = true;
-        claimed_ctx = coalesce_ctx;
-      }
-    }
-    if (waited) {
-      std::shared_lock<std::shared_mutex> sl(inode_->inode_lock);
-      const bool pt_active = (inode_->rw_ctx != nullptr &&
-                              inode_->rw_ctx->write_passthrough_active);
-      if (!inode_->is_dirty && !inode_->pending_create && !pt_active &&
-          !writer_->get_is_dirty()) {
-        return coalesced_err;
-      }
-      // Still dirty after the coalesced flush: claim the next flush turn.
-      if (inode_->rw_ctx != nullptr) {
-        std::unique_lock<std::mutex> fl(inode_->rw_ctx->flush_mu);
-        while (inode_->rw_ctx->flush_in_progress) {
-          inode_->rw_ctx->flush_cv.wait(fl);
+  if (fs_->write_mode() == WriteMode::Random) {
+    while (true) {
+      bool waited = false;
+      int coalesced_err = 0;
+      {
+        std::unique_lock<std::mutex> fl(inode_->flush_mu);
+        if (inode_->flush_in_progress) {
+          const uint64_t target_gen = inode_->flush_gen;
+          inode_->flush_cv.wait(fl, [&]() {
+            return !inode_->flush_in_progress ||
+                   inode_->flush_gen != target_gen;
+          });
+          coalesced_err = inode_->last_flush_err;
+          waited = true;
+        } else {
+          inode_->flush_in_progress = true;
+          owns_flush = true;
+          break;
         }
-        inode_->rw_ctx->flush_in_progress = true;
-        claimed_ctx = inode_->rw_ctx;
+      }
+      if (waited) {
+        // Re-check cleanliness under shared inode_lock AFTER dropping flush_mu.
+        // If still dirty (e.g., new writes arrived during the coalesced flush),
+        // drop inode_lock first and loop back to claim the next flush turn.
+        std::shared_lock<std::shared_mutex> sl(inode_->inode_lock);
+        if (!is_dirty_locked()) {
+          return coalesced_err;
+        }
       }
     }
   }
@@ -152,12 +145,11 @@ int OssFileHandle::fdatasync() {
       active_ctx->upload_path != ref.inode_path) {
     active_ctx->upload_path = ref.inode_path;
   }
-  if (active_ctx != nullptr && claimed_ctx == nullptr) {
-    std::lock_guard<std::mutex> fl(active_ctx->flush_mu);
-    active_ctx->flush_in_progress = true;
-    claimed_ctx = active_ctx;
+  if (fs_->write_mode() == WriteMode::Random && writer_) {
+    r = writer_->flush_unlocked_upload(l);
+  } else {
+    r = fdatasync_lock_held();
   }
-  r = fdatasync_lock_held();
   return r;
 }
 

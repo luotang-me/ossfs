@@ -18,6 +18,7 @@
 
 #include <dirent.h>
 #include <gflags/gflags.h>
+#include <photon/thread/thread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -609,8 +610,16 @@ void append_p17_p21_metrics(std::string &output) {
       for (uint64_t le : kPromBoundsUs) {
         uint64_t cum = 0;
         for (size_t b = 0; b < ShardedLatencyHistogram::kNumBuckets; ++b) {
-          if (ShardedLatencyHistogram::bucket_lower_us(b) <= le) {
-            cum += snap.buckets[b];
+          const uint64_t cnt = snap.buckets[b];
+          if (cnt == 0) continue;
+          const uint64_t lo = ShardedLatencyHistogram::bucket_lower_us(b);
+          const uint64_t hi = ShardedLatencyHistogram::bucket_upper_us(b);
+          if (hi != UINT64_MAX && hi - 1ULL <= le) {
+            cum += cnt;
+          } else if (lo <= le && hi != UINT64_MAX && hi > lo) {
+            const uint64_t width = hi - lo;
+            const uint64_t inside = std::min<uint64_t>((le - lo) + 1ULL, width);
+            cum += (cnt * inside) / width;
           }
         }
         output += std::string(metric_name) + "_bucket{" + extra_label_prefix +
@@ -1159,7 +1168,13 @@ std::string format_prometheus_metrics_cached(uint64_t ttl_ms) {
         collecting = true;
         break;
       }
-      cache_cv.wait(lk, [&]() { return !collecting; });
+      if (photon::CURRENT != nullptr) {
+        lk.unlock();
+        photon::thread_usleep(1000);
+        lk.lock();
+      } else {
+        cache_cv.wait(lk, [&]() { return !collecting; });
+      }
     }
   }
   std::string fresh;
@@ -1184,6 +1199,16 @@ std::string format_prometheus_metrics_cached(uint64_t ttl_ms) {
   return fresh;
 }
 
+static std::atomic<bool> g_service_ready{true};
+
+void set_service_ready(bool ready) {
+  g_service_ready.store(ready, std::memory_order_release);
+}
+
+bool is_service_ready() {
+  return g_service_ready.load(std::memory_order_acquire);
+}
+
 void MetricHandler::failed_resp(photon::net::http::Response &resp, int result) {
   resp.set_result(result);
   resp.headers.content_length(0);
@@ -1201,6 +1226,21 @@ int MetricHandler::handle_request(photon::net::http::Request &req,
                         "text/plain; version=0.0.4; charset=utf-8");
     resp.headers.insert("Content-Length", std::to_string(metric_str.size()));
     return resp.write(metric_str.c_str(), metric_str.size());
+  } else if (target == "/healthz") {
+    static constexpr std::string_view kOkBody = "{\"status\":\"ok\"}\n";
+    resp.set_result(200);
+    resp.headers.insert("Content-Type", "application/json");
+    resp.headers.insert("Content-Length", std::to_string(kOkBody.size()));
+    return resp.write(kOkBody.data(), kOkBody.size());
+  } else if (target == "/readyz") {
+    const bool ready = is_service_ready();
+    const std::string_view body =
+        ready ? std::string_view("{\"status\":\"ready\"}\n")
+              : std::string_view("{\"status\":\"not_ready\"}\n");
+    resp.set_result(ready ? 200 : 503);
+    resp.headers.insert("Content-Type", "application/json");
+    resp.headers.insert("Content-Length", std::to_string(body.size()));
+    return resp.write(body.data(), body.size());
   } else {
     failed_resp(resp);
     LOG_ERROR_RETURN(0, 0, "` not supported", target);

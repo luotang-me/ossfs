@@ -297,15 +297,18 @@ class ParentDirMetaCoalescer {
   // Marks `dir_path` dirty (child added/removed/renamed) and returns true if
   // an immediate flush is admitted right now (first mutation or window
   // elapsed), or false if deferred for periodic / unmount batch drain.
-  // P30 (P1): Also maintains a RYOW mtime overlay while respecting explicit
-  // utimensat timestamps and relocating cleanly on directory rename.
+  // P30 (P1) + P41-12: Normalize trailing `/` consistently across ALL methods,
+  // enqueue EVERY dirty parent into `dirty_since_ms_` (so isolated/first child
+  // mutations are never dropped when callers defer remote set_times to
+  // flush_parent_meta_coalescer), and expire RYOW overlays once flushed.
   bool record_dirty_parent(std::string_view dir_path,
                            uint64_t override_now_ms = 0,
                            const struct timespec *mutation_mtime = nullptr) {
     if (dir_path.empty() || dir_path == "/") return false;
     const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+    std::string key = normalize_dir_key(dir_path);
+    if (key.empty() || key == "/") return false;
     std::lock_guard<std::mutex> lk(mu_);
-    std::string key(dir_path);
     struct timespec eff_mt {};
     if (mutation_mtime && mutation_mtime->tv_sec > 0) {
       eff_mt = *mutation_mtime;
@@ -316,11 +319,12 @@ class ParentDirMetaCoalescer {
     // Child mutation supersedes any previous explicit utimensat pin.
     ov.mtime = eff_mt;
     ov.explicit_utimens = false;
+    ov.recorded_ms = now;
     auto it = last_flushed_ms_.find(key);
     if (it != last_flushed_ms_.end() && (now - it->second) < window_ms_) {
       if (dirty_since_ms_.size() < 16384 &&
           dirty_since_ms_.find(key) == dirty_since_ms_.end()) {
-        dirty_since_ms_[std::move(key)] = now;
+        dirty_since_ms_[key] = now;
       }
       coalesced_skips_.fetch_add(1, std::memory_order_relaxed);
       return false;
@@ -329,8 +333,10 @@ class ParentDirMetaCoalescer {
       last_flushed_ms_.clear();
       ryow_overlay_.clear();
     }
-    dirty_since_ms_.erase(key);
-    last_flushed_ms_[std::move(key)] = now;
+    if (dirty_since_ms_.size() < 16384) {
+      dirty_since_ms_[key] = now;
+    }
+    last_flushed_ms_[key] = now;
     flushes_admitted_.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
@@ -343,25 +349,49 @@ class ParentDirMetaCoalescer {
                                uint64_t override_now_ms = 0) {
     if (dir_path.empty() || dir_path == "/") return;
     const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+    std::string key = normalize_dir_key(dir_path);
+    if (key.empty() || key == "/") return;
     std::lock_guard<std::mutex> lk(mu_);
-    std::string key(dir_path);
     auto &ov = ryow_overlay_[key];
     ov.mtime = explicit_mtime;
     ov.explicit_utimens = true;
+    ov.recorded_ms = now;
     dirty_since_ms_.erase(key);
     last_flushed_ms_[std::move(key)] = now;
   }
 
-  // P30 (P1): RYOW mtime lookup for getattr()/stat() on a coalesced directory.
+  // P30 (P1) + P41-12: RYOW mtime lookup for getattr()/stat() on a coalesced
+  // directory; automatically expires flushed non-pending overlays past 2x the
+  // coalesce window so remote refreshes from sibling mounts are never pinned
+  // behind stale local mtimes forever.
   bool peek_ryow_mtime(std::string_view dir_path, struct timespec *out,
-                       bool *is_explicit_utimens = nullptr) const {
+                       bool *is_explicit_utimens = nullptr,
+                       uint64_t override_now_ms = 0) const {
     if (dir_path.empty()) return false;
+    std::string key = normalize_dir_key(dir_path);
+    if (key.empty()) return false;
+    const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
     std::lock_guard<std::mutex> lk(mu_);
-    auto it = ryow_overlay_.find(std::string(dir_path));
+    auto it = ryow_overlay_.find(key);
     if (it == ryow_overlay_.end()) return false;
+    const bool pending_dirty = (dirty_since_ms_.find(key) != dirty_since_ms_.end());
+    if (!pending_dirty && !it->second.explicit_utimens &&
+        it->second.recorded_ms > 0 && now >= it->second.recorded_ms &&
+        (now - it->second.recorded_ms) > std::max<uint64_t>(window_ms_ * 2, 10000ULL)) {
+      return false;
+    }
     if (out) *out = it->second.mtime;
     if (is_explicit_utimens) *is_explicit_utimens = it->second.explicit_utimens;
     return true;
+  }
+
+  void clear_ryow_overlay(std::string_view dir_path) {
+    if (dir_path.empty()) return;
+    std::string key = normalize_dir_key(dir_path);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (dirty_since_ms_.find(key) == dirty_since_ms_.end()) {
+      ryow_overlay_.erase(key);
+    }
   }
 
   // P30 (P1): Migrates pending dirty state, flush windows, and RYOW mtime
@@ -463,7 +493,13 @@ class ParentDirMetaCoalescer {
   struct RyowOverlay {
     struct timespec mtime {};
     bool explicit_utimens = false;
+    uint64_t recorded_ms = 0;
   };
+  static std::string normalize_dir_key(std::string_view p) {
+    std::string key(p);
+    while (key.size() > 1 && key.back() == '/') key.pop_back();
+    return key;
+  }
   static uint64_t now_ms() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(

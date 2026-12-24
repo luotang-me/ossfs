@@ -16,9 +16,11 @@
 
 #include "common/filesystem.h"
 
+#include <fcntl.h>
 #include <grp.h>
 #include <pwd.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -100,6 +102,7 @@ int check_hdfs_access(const struct stat *stbuf, int mask, uid_t current_uid,
 
   mode_t file_mode = stbuf->st_mode & kPermMask;
   mode_t base_mask = S_IRWXO;
+  if (current_uid == stbuf->st_uid) base_mask |= S_IRWXU;
 
   // Primary gid comparison (fast path).
   bool in_group = (current_gid == stbuf->st_gid);
@@ -139,5 +142,103 @@ int check_hdfs_access(const struct stat *stbuf, int mask, uid_t current_uid,
   if ((mask & X_OK) && !(mode & (S_IXUSR | S_IXGRP | S_IXOTH))) {
     return -EACCES;
   }
+  return 0;
+}
+
+static bool is_pid_in_supplementary_group(pid_t pid, gid_t target_gid,
+                                          bool *proc_read_ok) {
+  if (proc_read_ok) *proc_read_ok = false;
+  if (pid <= 0) return false;
+  char path[64];
+  int n = std::snprintf(path, sizeof(path), "/proc/%d/status",
+                        static_cast<int>(pid));
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) return false;
+  int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char buf[4096];
+  ssize_t total = 0;
+  while (total < static_cast<ssize_t>(sizeof(buf) - 1)) {
+    ssize_t r = ::read(fd, buf + total, sizeof(buf) - 1 - total);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    total += r;
+  }
+  ::close(fd);
+  if (total <= 0) return false;
+  buf[total] = '\0';
+  const char *p = std::strstr(buf, "\nGroups:");
+  if (!p) {
+    if (std::strncmp(buf, "Groups:", 7) == 0) {
+      p = buf + 7;
+    } else {
+      return false;
+    }
+  } else {
+    p += 8;
+  }
+  if (proc_read_ok) *proc_read_ok = true;
+  while (*p != '\0' && *p != '\n') {
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == '\0' || *p == '\n') break;
+    char *end = nullptr;
+    unsigned long g = std::strtoul(p, &end, 10);
+    if (end == p) break;
+    if (static_cast<gid_t>(g) == target_gid) return true;
+    p = end;
+  }
+  return false;
+}
+
+int check_posix_access(const struct stat *stbuf, int mask, uid_t current_uid,
+                       gid_t current_gid, pid_t caller_pid) {
+  if (!stbuf) return -EINVAL;
+  if (mask == F_OK) return 0;
+
+  const mode_t mode = stbuf->st_mode;
+  if (current_uid == 0) {
+    // POSIX / Linux root semantics: R_OK and W_OK are always granted; X_OK on
+    // regular files requires at least one execute bit set.
+    if ((mask & X_OK) && !S_ISDIR(mode) &&
+        !(mode & (S_IXUSR | S_IXGRP | S_IXOTH))) {
+      return -EACCES;
+    }
+    return 0;
+  }
+
+  // Exclusive POSIX permission class: owner -> group -> other.
+  unsigned perms = 0;
+  if (current_uid == stbuf->st_uid) {
+    perms = (mode >> 6) & 7u;
+  } else {
+    bool in_group = (current_gid == stbuf->st_gid);
+    if (!in_group) {
+      FAULT_INJECTION(FI_Hdfs_UserGroup_Mapping, [&] {
+        auto name_it = g_test_user_mapping.uid_to_name.find(current_uid);
+        auto mem_it = g_test_user_mapping.group_members.find(stbuf->st_gid);
+        if (name_it != g_test_user_mapping.uid_to_name.end() &&
+            mem_it != g_test_user_mapping.group_members.end()) {
+          for (const auto &member : mem_it->second) {
+            if (member == name_it->second) {
+              in_group = true;
+              break;
+            }
+          }
+        }
+      });
+    }
+    if (!in_group) {
+      bool proc_ok = false;
+      in_group =
+          is_pid_in_supplementary_group(caller_pid, stbuf->st_gid, &proc_ok);
+      if (!in_group && !proc_ok) {
+        in_group = is_uid_include_group(current_uid, stbuf->st_gid);
+      }
+    }
+    perms = in_group ? ((mode >> 3) & 7u) : (mode & 7u);
+  }
+
+  if ((mask & R_OK) && !(perms & 4u)) return -EACCES;
+  if ((mask & W_OK) && !(perms & 2u)) return -EACCES;
+  if ((mask & X_OK) && !(perms & 1u)) return -EACCES;
   return 0;
 }

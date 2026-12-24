@@ -32,6 +32,7 @@ if(ENABLE_STATIC_CARES_CURL AND NOT CARES_LIBRARY)
       BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> -- -j${_OSSFS_EXTPROJ_JOBS}
     )
     set(CARES_INCLUDE_DIR "${_CARES_PREFIX}/install/include")
+    file(MAKE_DIRECTORY "${CARES_INCLUDE_DIR}")
     set(CARES_LIBRARY "${_CARES_PREFIX}/install/lib/libcares.a")
     set(OSSFS_CURL_CARES_CMAKE_FLAGS
       "-DENABLE_ARES=ON"
@@ -74,6 +75,7 @@ if(ENABLE_STATIC_CARES_CURL)
       BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> -- -j${_OSSFS_EXTPROJ_JOBS}
     )
     set(OSSFS_STATIC_CURL_INCLUDE_DIR "${_CURL_STATIC_PREFIX}/install/include")
+    file(MAKE_DIRECTORY "${OSSFS_STATIC_CURL_INCLUDE_DIR}")
     set(OSSFS_STATIC_CURL_LIBRARY "${_CURL_STATIC_PREFIX}/install/lib/libcurl.a")
   endif()
 endif()
@@ -84,6 +86,7 @@ find_package_handle_standard_args(CAres
 )
 
 if(CAres_FOUND AND NOT TARGET CAres::cares)
+  file(MAKE_DIRECTORY "${CARES_INCLUDE_DIR}")
   add_library(CAres::cares UNKNOWN IMPORTED)
   set_target_properties(CAres::cares PROPERTIES
     IMPORTED_LOCATION "${CARES_LIBRARY}"

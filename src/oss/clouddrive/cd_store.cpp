@@ -1336,16 +1336,42 @@ int CloudDriveStore::stat(std::string_view path, struct stat *buf,
     std::string anchor_norm = anchor_key_to_norm_path(item.hardlink_anchor);
     if (!anchor_norm.empty() && anchor_norm != norm) {
       DriveItem anchor_it;
-      if (shared_->id_cache->get(anchor_norm, &anchor_it) && !anchor_it.is_dir) {
+      // P41-8: Always resolve anchor on cold mounts (even when alias carries
+      // x-amz-meta-ossfs-hardlink-etag) and copy full POSIX attrs & xattrs!
+      bool got_anchor =
+          (shared_->id_cache->get(anchor_norm, &anchor_it) && !anchor_it.is_dir);
+      if (!got_anchor && shared_->config.s3_hardlink_anchor_alias &&
+          resolve_path(anchor_norm, &anchor_it) == 0 && !anchor_it.is_dir) {
+        got_anchor = true;
+      }
+      if (got_anchor) {
         item.size = anchor_it.size;
         item.mtime = anchor_it.mtime;
         if (!anchor_it.version.empty()) item.version = anchor_it.version;
-      } else if (item.version == "d41d8cd98f00b204e9800998ecf8427e" &&
-                 resolve_path(anchor_norm, &anchor_it) == 0 &&
-                 !anchor_it.is_dir) {
-        item.size = anchor_it.size;
-        item.mtime = anchor_it.mtime;
-        if (!anchor_it.version.empty()) item.version = anchor_it.version;
+        if (anchor_it.has_posix_mode) {
+          item.has_posix_mode = true;
+          item.posix_mode = anchor_it.posix_mode;
+        }
+        if (anchor_it.has_posix_uid) {
+          item.has_posix_uid = true;
+          item.posix_uid = anchor_it.posix_uid;
+        }
+        if (anchor_it.has_posix_gid) {
+          item.has_posix_gid = true;
+          item.posix_gid = anchor_it.posix_gid;
+        }
+        if (anchor_it.has_posix_atime) {
+          item.has_posix_atime = true;
+          item.posix_atime = anchor_it.posix_atime;
+        }
+        if (anchor_it.has_posix_ctime) {
+          item.has_posix_ctime = true;
+          item.posix_ctime = anchor_it.posix_ctime;
+        }
+        if (anchor_it.user_xattrs_loaded) {
+          item.user_xattrs = anchor_it.user_xattrs;
+          item.user_xattrs_loaded = true;
+        }
       }
     }
   }
@@ -1455,16 +1481,42 @@ int CloudDriveStore::stat_for_open(std::string_view path, struct stat *buf,
     std::string anchor_norm = anchor_key_to_norm_path(item.hardlink_anchor);
     if (!anchor_norm.empty() && anchor_norm != norm) {
       DriveItem anchor_it;
-      if (shared_->id_cache->get(anchor_norm, &anchor_it) && !anchor_it.is_dir) {
+      // P41-8: Always resolve anchor on cold mounts (even when alias carries
+      // x-amz-meta-ossfs-hardlink-etag) and copy full POSIX attrs & xattrs!
+      bool got_anchor =
+          (shared_->id_cache->get(anchor_norm, &anchor_it) && !anchor_it.is_dir);
+      if (!got_anchor && shared_->config.s3_hardlink_anchor_alias &&
+          resolve_path(anchor_norm, &anchor_it) == 0 && !anchor_it.is_dir) {
+        got_anchor = true;
+      }
+      if (got_anchor) {
         item.size = anchor_it.size;
         item.mtime = anchor_it.mtime;
         if (!anchor_it.version.empty()) item.version = anchor_it.version;
-      } else if (item.version == "d41d8cd98f00b204e9800998ecf8427e" &&
-                 resolve_path(anchor_norm, &anchor_it) == 0 &&
-                 !anchor_it.is_dir) {
-        item.size = anchor_it.size;
-        item.mtime = anchor_it.mtime;
-        if (!anchor_it.version.empty()) item.version = anchor_it.version;
+        if (anchor_it.has_posix_mode) {
+          item.has_posix_mode = true;
+          item.posix_mode = anchor_it.posix_mode;
+        }
+        if (anchor_it.has_posix_uid) {
+          item.has_posix_uid = true;
+          item.posix_uid = anchor_it.posix_uid;
+        }
+        if (anchor_it.has_posix_gid) {
+          item.has_posix_gid = true;
+          item.posix_gid = anchor_it.posix_gid;
+        }
+        if (anchor_it.has_posix_atime) {
+          item.has_posix_atime = true;
+          item.posix_atime = anchor_it.posix_atime;
+        }
+        if (anchor_it.has_posix_ctime) {
+          item.has_posix_ctime = true;
+          item.posix_ctime = anchor_it.posix_ctime;
+        }
+        if (anchor_it.user_xattrs_loaded) {
+          item.user_xattrs = anchor_it.user_xattrs;
+          item.user_xattrs_loaded = true;
+        }
       }
     }
   }
@@ -2197,7 +2249,7 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
         (item.export_mime.empty() && static_cast<uint64_t>(offset) < item.size)
             ? std::min<uint64_t>(count, item.size - static_cast<uint64_t>(offset))
             : count;
-    if (got > 0 && got != static_cast<ssize_t>(expected_got)) {
+    if (got >= 0 && got != static_cast<ssize_t>(expected_got)) {
       if (!item.export_mime.empty() && got < static_cast<ssize_t>(count)) {
         item.size = static_cast<uint64_t>(offset) + static_cast<uint64_t>(got);
         shared_->id_cache->put(norm, item);
@@ -2234,11 +2286,11 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
   return final_ret;
 }
 
-ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
-                                                off_t fd_offset,
-                                                off_t obj_offset,
-                                                size_t count) {
+ssize_t CloudDriveStore::get_object_range_to_fd(
+    std::string_view path, int fd, off_t fd_offset, off_t obj_offset,
+    size_t count, const std::string *expected_etag) {
   auto time_before_req = std::chrono::steady_clock::now();
+  const bool pin_etag = (expected_etag != nullptr && !expected_etag->empty());
   ssize_t final_ret = [&]() -> ssize_t {
   if (fd_offset < 0 || obj_offset < 0) return -EINVAL;
   if (count == 0) return 0;
@@ -2260,6 +2312,14 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
     int r = resolve_path(norm, &item, pass > 0);
     if (r < 0) return r;
     if (item.is_dir) return -EISDIR;
+    // P41-11: Pin If-Match ETag when requested by RMW staging fetches so
+    // concurrent external overwrites never silently splice two versions.
+    if (pin_etag) {
+      if (!item.version.empty() && item.version != *expected_etag) {
+        return -ESTALE;
+      }
+      item.version = *expected_etag;
+    }
 
     const bool use_read_cache =
         shared_->read_cache && !item.version.empty() && item.size > 0 &&
@@ -2302,7 +2362,7 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
         bool is_dirty =
             shared_->journal &&
             shared_->journal->find_active_for_path(norm, &dirty_check);
-        if (is_dirty) return -ESTALE;
+        if (is_dirty || pin_etag) return -ESTALE;
         if (pass == 0) {
           SdkStageGuard rstage(SdkRequestStage::kRemoteOverwriteRefresh);
           shared_->create_baseline.invalidate(norm);
@@ -2400,7 +2460,7 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
             ? std::min<uint64_t>(count,
                                  item.size - static_cast<uint64_t>(obj_offset))
             : count;
-    if (got > 0 && got != static_cast<ssize_t>(expected_got)) {
+    if (got >= 0 && got != static_cast<ssize_t>(expected_got)) {
       if (!item.export_mime.empty() && got < static_cast<ssize_t>(count)) {
         item.size =
             static_cast<uint64_t>(obj_offset) + static_cast<uint64_t>(got);
@@ -2534,7 +2594,26 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
       norm = anchor_norm;
     } else {
       DriveItem probe_it;
-      if (shared_->id_cache->get(orig_norm, &probe_it) && !probe_it.is_dir &&
+      bool have_probe = shared_->id_cache->get(orig_norm, &probe_it);
+      // P41-8: Hydrate cold S3 targets before checking hardlink_role == "alias"
+      // so writing through a cold alias redirects to the anchor instead of
+      // splitting the hardlink group!
+      if (!have_probe || (!probe_it.is_dir && !probe_it.user_xattrs_loaded)) {
+        DriveItem hydrated;
+        if (resolve_path(orig_norm, &hydrated) == 0 && !hydrated.is_dir) {
+          if (!hydrated.user_xattrs_loaded) {
+            DriveItem full;
+            if (api_->get_item(hydrated.id, &full) == 0) {
+              hydrated = std::move(full);
+              maybe_restore_hardlink_meta(orig_norm, hydrated);
+              shared_->id_cache->put(orig_norm, hydrated);
+            }
+          }
+          probe_it = std::move(hydrated);
+          have_probe = true;
+        }
+      }
+      if (have_probe && !probe_it.is_dir &&
           probe_it.hardlink_role == "alias" &&
           !probe_it.hardlink_anchor.empty()) {
         std::string resolved_anchor =
@@ -3571,7 +3650,26 @@ int CloudDriveStore::init_multipart_upload(std::string_view path,
       norm = anchor_norm;
     } else {
       DriveItem probe_it;
-      if (shared_->id_cache->get(orig_norm, &probe_it) && !probe_it.is_dir &&
+      bool have_probe = shared_->id_cache->get(orig_norm, &probe_it);
+      // P41-8: Hydrate cold S3 targets before checking hardlink_role == "alias"
+      // so writing through a cold alias redirects to the anchor instead of
+      // splitting the hardlink group!
+      if (!have_probe || (!probe_it.is_dir && !probe_it.user_xattrs_loaded)) {
+        DriveItem hydrated;
+        if (resolve_path(orig_norm, &hydrated) == 0 && !hydrated.is_dir) {
+          if (!hydrated.user_xattrs_loaded) {
+            DriveItem full;
+            if (api_->get_item(hydrated.id, &full) == 0) {
+              hydrated = std::move(full);
+              maybe_restore_hardlink_meta(orig_norm, hydrated);
+              shared_->id_cache->put(orig_norm, hydrated);
+            }
+          }
+          probe_it = std::move(hydrated);
+          have_probe = true;
+        }
+      }
+      if (have_probe && !probe_it.is_dir &&
           probe_it.hardlink_role == "alias" &&
           !probe_it.hardlink_anchor.empty()) {
         std::string resolved_anchor =
@@ -3829,8 +3927,16 @@ int CloudDriveStore::rename_object(std::string_view src_path,
   std::string dst_norm = canonicalize_path(dst_path);
   if (src_norm == dst_norm) return 0;
   if (src_norm == "/" || dst_norm == "/") return -EBUSY;
+  // P41-2: Reject renaming a directory into its own subtree.
+  if (dst_norm.size() > src_norm.size() &&
+      dst_norm.compare(0, src_norm.size(), src_norm) == 0 &&
+      dst_norm[src_norm.size()] == '/') {
+    return -EINVAL;
+  }
   if (shared_->meta_writeback) {
-    (void)shared_->meta_writeback->drain_path(src_norm);
+    // P41-12: Drain ALL pending & in-flight descendant writebacks under
+    // src_norm before moving the directory on remote storage!
+    (void)shared_->meta_writeback->drain_prefix(src_norm);
     shared_->meta_writeback->retire_path(dst_norm);
   }
   shared_->create_baseline.invalidate_prefix(src_norm);
@@ -4163,8 +4269,16 @@ int CloudDriveStore::rename_dir(std::string_view src_path,
   std::string dst_norm = canonicalize_path(dst_path);
   if (src_norm == dst_norm) return 0;
   if (src_norm == "/" || dst_norm == "/") return -EBUSY;
+  // P41-2: Reject renaming a directory into its own subtree.
+  if (dst_norm.size() > src_norm.size() &&
+      dst_norm.compare(0, src_norm.size(), src_norm) == 0 &&
+      dst_norm[src_norm.size()] == '/') {
+    return -EINVAL;
+  }
   if (shared_->meta_writeback) {
-    (void)shared_->meta_writeback->drain_path(src_norm);
+    // P41-12: Drain ALL pending & in-flight descendant writebacks under
+    // src_norm before moving the directory on remote storage!
+    (void)shared_->meta_writeback->drain_prefix(src_norm);
     shared_->meta_writeback->retire_path(dst_norm);
   }
   shared_->create_baseline.invalidate_prefix(src_norm);
@@ -4210,6 +4324,7 @@ int CloudDriveStore::rename_dir(std::string_view src_path,
     api_->register_item_context(dst_parent);
   }
 
+  bool replaced_dst_dir = false;
   DriveItem dst_existing;
   r = resolve_path(dst_norm, &dst_existing);
   if (r == 0) {
@@ -4222,6 +4337,7 @@ int CloudDriveStore::rename_dir(std::string_view src_path,
       int dr = api_->remove(dst_existing);
       if (dr < 0 && dr != -ENOENT) return dr;
       shared_->id_cache->erase_subtree(dst_norm);
+      replaced_dst_dir = true;
     }
   } else if (r != -ENOENT) {
     return r;
@@ -4260,7 +4376,11 @@ int CloudDriveStore::rename_dir(std::string_view src_path,
     std::string src_parent_path(sp_sv);
     if (src_parent_path != dst_parent_path) {
       shared_->dir_nlink_tracker.adjust_subdir_delta(src_parent_path, -1);
-      shared_->dir_nlink_tracker.adjust_subdir_delta(dst_parent_path, +1);
+      if (!replaced_dst_dir) {
+        shared_->dir_nlink_tracker.adjust_subdir_delta(dst_parent_path, +1);
+      }
+    } else if (replaced_dst_dir) {
+      shared_->dir_nlink_tracker.adjust_subdir_delta(dst_parent_path, -1);
     }
     (void)shared_->parent_dir_coalescer.record_dirty_parent(src_parent_path);
     if (dst_parent_path != src_parent_path) {

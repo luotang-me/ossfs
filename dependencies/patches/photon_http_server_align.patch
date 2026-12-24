@@ -1,0 +1,37 @@
+--- a/net/http/headers.h
++++ b/net/http/headers.h
+@@ -17,6 +17,7 @@
+ #pragma once
+ #include <cassert>
+ #include <cerrno>
++#include <cstdint>
+ #include <memory>
+ #include <algorithm>
+ #include <sys/uio.h>
+@@ -69,7 +70,13 @@ public:
+     }
+     int reset(void* buf, uint16_t buf_capacity, uint16_t buf_size = 0) {
+         m_buf = (char*)buf;
+-        m_buf_capacity = buf_capacity;
++        uintptr_t base_addr = reinterpret_cast<uintptr_t>(m_buf);
++        uintptr_t end_addr = base_addr + buf_capacity;
++        uintptr_t aligned_end = end_addr & ~(alignof(KV) - 1);
++        m_buf_capacity =
++            (aligned_end >= base_addr + buf_size)
++                ? static_cast<uint16_t>(aligned_end - base_addr)
++                : buf_capacity;
+         reset();
+         if (buf_size) {
+             m_buf_size = buf_size;
+@@ -171,7 +178,10 @@ class CommonHeaders : public Headers {
+ public:
+     CommonHeaders() {
+         m_buf = m_buffer;
+-        m_buf_capacity = BUF_CAPACITY;
++        uintptr_t base_addr = reinterpret_cast<uintptr_t>(m_buf);
++        uintptr_t end_addr = base_addr + BUF_CAPACITY;
++        uintptr_t aligned_end = end_addr & ~(alignof(KV) - 1);
++        m_buf_capacity = static_cast<uint16_t>(aligned_end - base_addr);
+     }
+ protected:
+     char m_buffer[BUF_CAPACITY];

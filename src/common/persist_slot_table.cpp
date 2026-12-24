@@ -494,7 +494,10 @@ bool MmapPersistSlotTable::remove_by_path(const std::string &path) {
   const bool v1 = validate_copy(sp->copies[1]);
   uint64_t s0 = v0 ? __atomic_load_n(&sp->copies[0].seq, __ATOMIC_ACQUIRE) : 0;
   uint64_t s1 = v1 ? __atomic_load_n(&sp->copies[1].seq, __ATOMIC_ACQUIRE) : 0;
-  uint64_t next_seq = std::max(s0, s1) + 1;
+  constexpr uint64_t kMaxReusableSeq = UINT64_MAX - 1ULL;
+  uint64_t cur_max = std::max(s0, s1);
+  if (cur_max >= kMaxReusableSeq) return false;
+  uint64_t next_seq = cur_max + 1;
   int current_idx = (v0 && (!v1 || s0 >= s1)) ? 0 : (v1 ? 1 : 0);
   int target_idx =
       (v0 || v1) ? (1 - current_idx) : static_cast<int>(next_seq & 1ULL);
@@ -642,7 +645,13 @@ bool MmapPersistSlotTable::rewrite_layout_in_place(
     bool v1 = validate_copy(sp->copies[1]);
     if (!v0 && !v1) continue;
     int winner = (v0 && (!v1 || sp->copies[0].seq >= sp->copies[1].seq)) ? 0 : 1;
-    sp->copies[winner ^ 1] = sp->copies[winner];
+    // P41-14: Never duplicate equal `seq` across both A/B halves (violates the
+    // equal-seq conflict detector on crash). Zero the loser half cleanly so
+    // the winner remains the sole authoritative copy.
+    SlotCopy &loser = sp->copies[winner ^ 1];
+    __atomic_store_n(&loser.seq, 0ULL, __ATOMIC_SEQ_CST);
+    std::memset(reinterpret_cast<char *>(&loser) + sizeof(loser.seq), 0,
+                sizeof(SlotCopy) - sizeof(loser.seq));
   }
   (void)::msync(base_, mapped_bytes_, MS_SYNC);
   (void)::fdatasync(fd_);

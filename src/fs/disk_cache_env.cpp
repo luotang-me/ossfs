@@ -22,6 +22,7 @@
 #include <cstring>
 
 #include "common/utils.h"
+#include "disk_cache.h"
 
 namespace OssFileSystem {
 
@@ -43,6 +44,9 @@ int DiskCacheEnv::init() {
   if (acquire_dir_exclusive_lock(options.cache_dir) != 0) {
     return -1;
   }
+
+  // P41-14: Reclaim orphan `.odcp_crc` sidecars left behind by evicted backing files.
+  (void)DiskCachePageCrcVerifier::sweep_orphan_sidecars(options.cache_dir);
 
   auto local_fs =
       photon::fs::new_localfs_adaptor(data_dir.c_str(), options.io_engine_type);

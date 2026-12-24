@@ -97,8 +97,19 @@ void MountpointQosController::configure(Dim d, uint64_t rate_per_sec,
   if (idx >= kNumDims) return;
   auto &b = buckets_[idx];
   const uint64_t prev_rate = b.rate_per_sec.load(std::memory_order_acquire);
-  const uint64_t eff_burst =
-      (rate_per_sec == 0) ? 0 : (burst > 0 ? burst : rate_per_sec);
+  // P42-4: Enforce minimum 2 MiB auto-burst floor on data bandwidth buckets
+  // (when burst==0) so 1-2 MiB reads/writes never hit oversized bypass or
+  // starve behind tiny buckets. Explicit non-zero burst values are honored.
+  uint64_t eff_burst = 0;
+  if (rate_per_sec > 0) {
+    if (burst > 0) {
+      eff_burst = burst;
+    } else if (d == Dim::kReadBw || d == Dim::kWriteBw) {
+      eff_burst = std::max<uint64_t>(rate_per_sec, 2ULL * 1024 * 1024);
+    } else {
+      eff_burst = rate_per_sec;
+    }
+  }
   b.rate_per_sec.store(rate_per_sec, std::memory_order_release);
   b.burst.store(eff_burst, std::memory_order_release);
   if (prev_rate > 0 && rate_per_sec > 0) {
@@ -334,12 +345,37 @@ void MountpointQosController::acquire_single(Dim d, uint64_t cost) {
   }
   auto &b = buckets_[static_cast<size_t>(d)];
   bool counted_throttle = false;
+  bool registered_waiter = false;
   int op_slot = InflightOpTracker::current_thread_slot();
   bool marked_qos_stage = false;
+  struct WaiterGuard {
+    std::atomic<uint32_t> *cnt = nullptr;
+    ~WaiterGuard() {
+      if (cnt) cnt->fetch_sub(1, std::memory_order_acq_rel);
+    }
+  } wg;
   while (!stopping_.load(std::memory_order_acquire)) {
     bool bypassed = false;
-    uint64_t w_us = try_consume(b, cost, steady_now_ns(), &bypassed);
+    // P42-4: FIFO admission gate — new arrivals defer if waiters are already
+    // queued on this bucket so small IOs cannot starve large queued IOs.
+    uint64_t w_us = 0;
+    if (!registered_waiter &&
+        b.pending_waiters.load(std::memory_order_acquire) > 0) {
+      const uint64_t burst = b.burst.load(std::memory_order_acquire);
+      if (burst == 0 || cost <= burst) {
+        w_us = std::max<uint64_t>(100ULL, estimate_wait_us(b, cost));
+      } else {
+        w_us = try_consume(b, cost, steady_now_ns(), &bypassed);
+      }
+    } else {
+      w_us = try_consume(b, cost, steady_now_ns(), &bypassed);
+    }
     if (w_us == 0) break;
+    if (!registered_waiter) {
+      registered_waiter = true;
+      b.pending_waiters.fetch_add(1, std::memory_order_acq_rel);
+      wg.cnt = &b.pending_waiters;
+    }
     if (!counted_throttle) {
       counted_throttle = true;
       b.throttled.fetch_add(1, std::memory_order_relaxed);
@@ -377,8 +413,17 @@ void MountpointQosController::acquire_dual(Dim iops_dim, uint64_t iops_cost,
   auto &bi = buckets_[static_cast<size_t>(iops_dim)];
   auto &bb = buckets_[static_cast<size_t>(bw_dim)];
   bool counted_throttle = false;
+  bool registered_waiter = false;
   int op_slot = InflightOpTracker::current_thread_slot();
   bool marked_qos_stage = false;
+  struct DualWaiterGuard {
+    std::atomic<uint32_t> *c1 = nullptr;
+    std::atomic<uint32_t> *c2 = nullptr;
+    ~DualWaiterGuard() {
+      if (c1) c1->fetch_sub(1, std::memory_order_acq_rel);
+      if (c2) c2->fetch_sub(1, std::memory_order_acq_rel);
+    }
+  } wg;
 
   while (!stopping_.load(std::memory_order_acquire)) {
     const uint64_t now = steady_now_ns();
@@ -392,6 +437,11 @@ void MountpointQosController::acquire_dual(Dim iops_dim, uint64_t iops_cost,
     const bool bw_over = (bw_burst > 0 && bytes > bw_burst);
     const bool iops_over = (iops_burst > 0 && iops_cost > iops_burst);
 
+    const bool fifo_blocked =
+        !registered_waiter &&
+        ((!iops_over && bi.pending_waiters.load(std::memory_order_acquire) > 0) ||
+         (!bw_over && bb.pending_waiters.load(std::memory_order_acquire) > 0));
+
     uint64_t cur_i = bi.tokens.load(std::memory_order_acquire);
     uint64_t cur_b = bb.tokens.load(std::memory_order_acquire);
 
@@ -401,7 +451,7 @@ void MountpointQosController::acquire_dual(Dim iops_dim, uint64_t iops_cost,
     uint64_t wb = (!bw_over && bytes > cur_b)
                       ? estimate_wait_us(bb, bytes - cur_b)
                       : 0;
-    if (wi == 0 && wb == 0) {
+    if (!fifo_blocked && wi == 0 && wb == 0) {
       bool bi_ok = true;
       if (!iops_over) {
         bool byp = false;
@@ -428,6 +478,13 @@ void MountpointQosController::acquire_dual(Dim iops_dim, uint64_t iops_cost,
     }
 
     uint64_t w_us = std::max<uint64_t>(100ULL, std::max(wi, wb));
+    if (!registered_waiter) {
+      registered_waiter = true;
+      bi.pending_waiters.fetch_add(1, std::memory_order_acq_rel);
+      bb.pending_waiters.fetch_add(1, std::memory_order_acq_rel);
+      wg.c1 = &bi.pending_waiters;
+      wg.c2 = &bb.pending_waiters;
+    }
     if (!counted_throttle) {
       counted_throttle = true;
       if (wi >= wb) {
@@ -449,6 +506,67 @@ void MountpointQosController::acquire_dual(Dim iops_dim, uint64_t iops_cost,
     InflightOpTracker::global().set_fuse_stage(op_slot,
                                                FuseOpStage::kSubmitBackend);
   }
+}
+
+bool MountpointQosController::try_acquire_dual_fast(Dim iops_dim,
+                                                    uint64_t iops_cost,
+                                                    Dim bw_dim,
+                                                    uint64_t bytes) {
+  const uint32_t mask = (1u << static_cast<uint32_t>(iops_dim)) |
+                        (1u << static_cast<uint32_t>(bw_dim));
+  const uint32_t active = active_mask_.load(std::memory_order_relaxed) & mask;
+  if (__builtin_expect(active == 0, 1) ||
+      stopping_.load(std::memory_order_acquire)) {
+    return true;
+  }
+  const uint64_t now = steady_now_ns();
+  if (active == (1u << static_cast<uint32_t>(iops_dim))) {
+    auto &bi = buckets_[static_cast<size_t>(iops_dim)];
+    if (bi.pending_waiters.load(std::memory_order_acquire) > 0) return false;
+    bool byp = false;
+    return try_consume(bi, iops_cost, now, &byp) == 0;
+  }
+  if (active == (1u << static_cast<uint32_t>(bw_dim))) {
+    auto &bb = buckets_[static_cast<size_t>(bw_dim)];
+    if (bb.pending_waiters.load(std::memory_order_acquire) > 0) return false;
+    bool byp = false;
+    return try_consume(bb, bytes, now, &byp) == 0;
+  }
+  auto &bi = buckets_[static_cast<size_t>(iops_dim)];
+  auto &bb = buckets_[static_cast<size_t>(bw_dim)];
+  refill(bi, now);
+  refill(bb, now);
+  const uint64_t bw_burst = bb.burst.load(std::memory_order_acquire);
+  const uint64_t iops_burst = bi.burst.load(std::memory_order_acquire);
+  const bool bw_over = (bw_burst > 0 && bytes > bw_burst);
+  const bool iops_over = (iops_burst > 0 && iops_cost > iops_burst);
+  if ((!iops_over && bi.pending_waiters.load(std::memory_order_acquire) > 0) ||
+      (!bw_over && bb.pending_waiters.load(std::memory_order_acquire) > 0)) {
+    return false;
+  }
+  if ((!iops_over && iops_cost > bi.tokens.load(std::memory_order_acquire)) ||
+      (!bw_over && bytes > bb.tokens.load(std::memory_order_acquire))) {
+    return false;
+  }
+  bool byp = false;
+  if (!iops_over && try_consume_norefill(bi, iops_cost, &byp) != 0) {
+    return false;
+  }
+  if (bw_over) {
+    (void)try_consume_norefill(bb, bytes, &byp);
+    return true;
+  }
+  if (try_consume_norefill(bb, bytes, &byp) == 0) {
+    return true;
+  }
+  if (!iops_over) {
+    uint64_t c = bi.tokens.load(std::memory_order_relaxed);
+    while (!bi.tokens.compare_exchange_weak(
+        c, std::min(c + iops_cost, iops_burst), std::memory_order_release,
+        std::memory_order_relaxed)) {
+    }
+  }
+  return false;
 }
 
 void MountpointQosController::acquire_single_async(
@@ -473,14 +591,30 @@ void MountpointQosController::acquire_single_async_impl(
   }
   auto &b = buckets_[static_cast<size_t>(d)];
   bool bypassed = false;
-  uint64_t w_us = try_consume(b, cost, steady_now_ns(), &bypassed);
+  uint64_t w_us = 0;
+  // P42-4: Enforce FIFO admission when waiters are already queued on `d`.
+  if (!already_counted_throttle &&
+      b.pending_waiters.load(std::memory_order_acquire) > 0) {
+    const uint64_t burst = b.burst.load(std::memory_order_acquire);
+    if (burst == 0 || cost <= burst) {
+      w_us = std::max<uint64_t>(100ULL, estimate_wait_us(b, cost));
+    } else {
+      w_us = try_consume(b, cost, steady_now_ns(), &bypassed);
+    }
+  } else {
+    w_us = try_consume(b, cost, steady_now_ns(), &bypassed);
+  }
   if (w_us == 0) {
+    if (already_counted_throttle) {
+      b.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    }
     on_admitted();
     return;
   }
   // P26 (P0-8): Count each throttled operation at most once across CAS retry
   // re-enqueues while still accumulating total wait_us accurately.
   if (!already_counted_throttle) {
+    b.pending_waiters.fetch_add(1, std::memory_order_acq_rel);
     b.throttled.fetch_add(1, std::memory_order_relaxed);
     throttled_ops_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -494,6 +628,8 @@ void MountpointQosController::acquire_single_async_impl(
         w_us, mount_key,
         [this, d, cost, mount_key, cb_ptr, oom_ptr, w]() {
           if (stopping_.load(std::memory_order_acquire)) {
+            buckets_[static_cast<size_t>(d)].pending_waiters.fetch_sub(
+                1, std::memory_order_acq_rel);
             (*cb_ptr)();
             return;
           }
@@ -501,13 +637,17 @@ void MountpointQosController::acquire_single_async_impl(
                                     std::move(*oom_ptr),
                                     /*already_counted_throttle=*/true);
         },
-        [oom_ptr]() {
+        [this, d, oom_ptr]() {
+          buckets_[static_cast<size_t>(d)].pending_waiters.fetch_sub(
+              1, std::memory_order_acq_rel);
           if (*oom_ptr) (*oom_ptr)();
         });
     if (h == 0 && !*oom_ptr && *cb_ptr) {
+      b.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
       (*cb_ptr)();
     }
   } catch (const std::bad_alloc &) {
+    b.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
     if (on_oom) {
       on_oom();
     }
@@ -559,6 +699,10 @@ void MountpointQosController::acquire_dual_async_impl(
   const uint64_t iops_burst = bi.burst.load(std::memory_order_acquire);
   const bool bw_over = (bw_burst > 0 && bytes > bw_burst);
   const bool iops_over = (iops_burst > 0 && iops_cost > iops_burst);
+  const bool fifo_blocked =
+      !already_counted_throttle &&
+      ((!iops_over && bi.pending_waiters.load(std::memory_order_acquire) > 0) ||
+       (!bw_over && bb.pending_waiters.load(std::memory_order_acquire) > 0));
 
   uint64_t cur_i = bi.tokens.load(std::memory_order_acquire);
   uint64_t cur_b = bb.tokens.load(std::memory_order_acquire);
@@ -567,7 +711,7 @@ void MountpointQosController::acquire_dual_async_impl(
                     : 0;
   uint64_t wb =
       (!bw_over && bytes > cur_b) ? estimate_wait_us(bb, bytes - cur_b) : 0;
-  if (wi == 0 && wb == 0) {
+  if (!fifo_blocked && wi == 0 && wb == 0) {
     bool bi_ok = true;
     if (!iops_over) {
       bool byp = false;
@@ -577,10 +721,18 @@ void MountpointQosController::acquire_dual_async_impl(
       bool byp = false;
       if (bw_over) {
         (void)try_consume_norefill(bb, bytes, &byp);
+        if (already_counted_throttle) {
+          bi.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+          bb.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+        }
         on_admitted();
         return;
       }
       if (try_consume_norefill(bb, bytes, &byp) == 0) {
+        if (already_counted_throttle) {
+          bi.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+          bb.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+        }
         on_admitted();
         return;
       }
@@ -596,6 +748,8 @@ void MountpointQosController::acquire_dual_async_impl(
 
   uint64_t w_us = std::max<uint64_t>(100ULL, std::max(wi, wb));
   if (!already_counted_throttle) {
+    bi.pending_waiters.fetch_add(1, std::memory_order_acq_rel);
+    bb.pending_waiters.fetch_add(1, std::memory_order_acq_rel);
     if (wi >= wb) {
       bi.throttled.fetch_add(1, std::memory_order_relaxed);
     } else {
@@ -614,6 +768,10 @@ void MountpointQosController::acquire_dual_async_impl(
         [this, iops_dim, iops_cost, bw_dim, bytes, mount_key, cb_ptr, oom_ptr,
          w]() {
           if (stopping_.load(std::memory_order_acquire)) {
+            buckets_[static_cast<size_t>(iops_dim)].pending_waiters.fetch_sub(
+                1, std::memory_order_acq_rel);
+            buckets_[static_cast<size_t>(bw_dim)].pending_waiters.fetch_sub(
+                1, std::memory_order_acq_rel);
             (*cb_ptr)();
             return;
           }
@@ -621,13 +779,21 @@ void MountpointQosController::acquire_dual_async_impl(
                                   std::move(*cb_ptr), w, std::move(*oom_ptr),
                                   /*already_counted_throttle=*/true);
         },
-        [oom_ptr]() {
+        [this, iops_dim, bw_dim, oom_ptr]() {
+          buckets_[static_cast<size_t>(iops_dim)].pending_waiters.fetch_sub(
+              1, std::memory_order_acq_rel);
+          buckets_[static_cast<size_t>(bw_dim)].pending_waiters.fetch_sub(
+              1, std::memory_order_acq_rel);
           if (*oom_ptr) (*oom_ptr)();
         });
     if (h == 0 && !*oom_ptr && *cb_ptr) {
+      bi.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+      bb.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
       (*cb_ptr)();
     }
   } catch (const std::bad_alloc &) {
+    bi.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    bb.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
     if (on_oom) {
       on_oom();
     }

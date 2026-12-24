@@ -16,11 +16,11 @@ jobs:
         cmake-options:
           - ""
           - "-DCMAKE_BUILD_TYPE=Debug -DENABLE_TESTING=ON -DSEPARATE_DEBUG_SYMBOLS=ON"
-      fail-fast: false 
+      fail-fast: false
 
     container:
       image: ubuntu:24.04
-    
+
     steps:
       - uses: actions/checkout@v4
 
@@ -32,7 +32,10 @@ jobs:
             cmake \
             make \
             perl \
-            patch
+            patch \
+            python3 \
+            libcurl4-openssl-dev \
+            zlib1g-dev
 
       - name: Set default GCC version
         run: |
@@ -51,5 +54,96 @@ jobs:
         if: contains(matrix.cmake-options, 'ENABLE_TESTING=ON')
         run: |
           touch /etc/ossfs2-gtest.conf
-          ctest --output-on-failure --verbose
+          ctest --output-on-failure -j4 --verbose
         working-directory: build
+
+  # P44-6: Hermetic Python ops & build-version contract test suite
+  tools-hermetic:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools dependencies
+        run: |
+          apt-get update
+          apt-get install -y python3 cmake git
+      - name: Run hermetic tools & build_version tests
+        run: python3 test/tools/test_tools_hermetic.py -v
+
+  # P44-6: Full x86_64 ASan + LSan + UBSan regression suite (sharded CTest)
+  asan-ubsan:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y g++ cmake make perl patch python3 libcurl4-openssl-dev zlib1g-dev
+      - name: Configure & build (ASan + UBSan)
+        run: |
+          mkdir build && cd build
+          cmake -DCMAKE_BUILD_TYPE=Debug -DENABLE_TESTING=ON -DENABLE_ASAN=ON -DENABLE_UBSAN=ON ..
+          make -j$(nproc) ossfs2-test
+      - name: Run sharded ASan + LSan + UBSan CTest
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:halt_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          touch /etc/ossfs2-gtest.conf
+          cd build
+          ctest --output-on-failure -j4
+
+  # P44-6: TSan core concurrency & transport regression suite
+  tsan-core:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y g++ cmake make perl patch python3 libcurl4-openssl-dev zlib1g-dev
+      - name: Configure & build (TSan)
+        run: |
+          mkdir build && cd build
+          cmake -DCMAKE_BUILD_TYPE=Debug -DENABLE_TESTING=ON -DENABLE_TSAN=ON ..
+          make -j$(nproc) ossfs2-test
+      - name: Run TSan core concurrency & transport tests
+        env:
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+        run: |
+          touch /etc/ossfs2-gtest.conf
+          cd build
+          ./ossfs2-test --gtest_brief=1 --gtest_filter="ByteFuseTosFuseP37P40Test.*:ByteFuseTosFuseP41P44Test.*:ByteFuseTosFuseP29P32Test.*:ByteFuseTosFuseP33P36Test.*"
+
+  # P44-6: Clang libFuzzer smoke run (-max_total_time=10 per target)
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang & dependencies
+        run: |
+          apt-get update
+          apt-get install -y clang cmake make perl patch python3 libcurl4-openssl-dev zlib1g-dev
+      - name: Build libFuzzer targets
+        run: |
+          mkdir build && cd build
+          cmake -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+                -DCMAKE_BUILD_TYPE=RelWithDebInfo -DENABLE_FUZZERS=ON ..
+          make -j$(nproc) \
+            fuzz_s3_xml fuzz_cred_json fuzz_uds_frame fuzz_http_date \
+            fuzz_vhost_device_state fuzz_virtiofs_frame fuzz_vduse_reconnect_log
+      - name: Run 10s fuzz smoke per target
+        run: |
+          cd build
+          for f in fuzz_s3_xml fuzz_cred_json fuzz_uds_frame fuzz_http_date \
+                   fuzz_vhost_device_state fuzz_virtiofs_frame fuzz_vduse_reconnect_log; do
+            echo "=== Fuzz smoke: $f ==="
+            ./"$f" -max_total_time=10 -rss_limit_mb=2048
+          done

@@ -253,7 +253,7 @@ class OidcIrsaCredentialsProvider : public CredentialsProvider {
  private:
   OidcIrsaConfig cfg_;
   std::mutex transport_mu_;
-  std::unique_ptr<clouddrive::IHttpTransport> transport_;
+  std::shared_ptr<clouddrive::IHttpTransport> transport_;
   std::string transport_endpoint_;
 };
 

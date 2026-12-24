@@ -16,8 +16,10 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <openssl/crypto.h>
 #include <photon/ecosystem/simple_dom.h>
 #include <photon/thread/thread.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -488,12 +490,18 @@ int OidcIrsaCredentialsProvider::get_credentials(ObjCredentials &out_creds,
     return -EINVAL;
   }
   std::string jwt;
+  DEFER({
+    if (!jwt.empty()) {
+      OPENSSL_cleanse(jwt.data(), jwt.size());
+      jwt.clear();
+    }
+  });
   std::string read_err;
   int rr = CredentialsParser::read_file_safe(cfg_.token_file, &jwt, &read_err,
                                              256ULL * 1024);
   if (rr < 0) {
-    LOG_WARN("OIDC/IRSA failed reading token_file `: ` (err=`)", cfg_.token_file,
-             read_err, rr);
+    LOG_WARN("OIDC/IRSA failed reading token_file `: ` (err=`)",
+             log_escaped(cfg_.token_file), log_escaped(read_err), rr);
     return rr;
   }
   while (!jwt.empty() && (jwt.back() == '\n' || jwt.back() == '\r' ||
@@ -543,6 +551,12 @@ int OidcIrsaCredentialsProvider::get_credentials(ObjCredentials &out_creds,
     const std::string session_name =
         cfg_.role_session_name.empty() ? "ossfs2-oidc" : cfg_.role_session_name;
     std::string form;
+    DEFER({
+      if (!form.empty()) {
+        OPENSSL_cleanse(form.data(), form.size());
+        form.clear();
+      }
+    });
     if (is_alibaba_rrsa) {
       form = "Action=AssumeRoleWithOIDC&Version=2015-04-01&Format=JSON";
       form += "&RoleArn=" + url_enc(cfg_.role_arn);
@@ -558,16 +572,27 @@ int OidcIrsaCredentialsProvider::get_credentials(ObjCredentials &out_creds,
       form += "&WebIdentityToken=" + url_enc(jwt);
     }
 
-    std::lock_guard<std::mutex> tlk(transport_mu_);
-    if (!transport_ || transport_endpoint_ != endpoint) {
-      clouddrive::PhotonTransportOptions topts;
-      topts.timeout_us = 10ULL * 1000 * 1000;
-      topts.verify_peer = (endpoint.rfind("https://", 0) == 0);
-      transport_ = clouddrive::new_curl_http_transport(topts, true);
-      if (!transport_) {
-        transport_ = std::make_unique<clouddrive::PhotonHttpTransport>(topts);
+    // P42-3: Hold transport_mu_ ONLY to obtain/create the shared transport,
+    // NEVER across network send() or retry backoff sleeps!
+    std::shared_ptr<clouddrive::IHttpTransport> transport;
+    {
+      std::lock_guard<std::mutex> tlk(transport_mu_);
+      if (!transport_ || transport_endpoint_ != endpoint) {
+        clouddrive::PhotonTransportOptions topts;
+        topts.timeout_us = 10ULL * 1000 * 1000;
+        topts.verify_peer =
+            (endpoint.size() >= 8 &&
+             ::strncasecmp(endpoint.c_str(), "https://", 8) == 0);
+        std::unique_ptr<clouddrive::IHttpTransport> created =
+            clouddrive::new_curl_http_transport(topts, true);
+        if (!created) {
+          created = std::make_unique<clouddrive::PhotonHttpTransport>(topts);
+        }
+        transport_ = std::shared_ptr<clouddrive::IHttpTransport>(
+            std::move(created));
+        transport_endpoint_ = endpoint;
       }
-      transport_endpoint_ = endpoint;
+      transport = transport_;
     }
 
     int last_err = -EIO;
@@ -581,8 +606,14 @@ int OidcIrsaCredentialsProvider::get_credentials(ObjCredentials &out_creds,
       hreq.body = form;
       hreq.body_size = form.size();
       hreq.timeout_us = 10ULL * 1000 * 1000;
+      DEFER({
+        if (!hreq.body.empty()) {
+          OPENSSL_cleanse(hreq.body.data(), hreq.body.size());
+          hreq.body.clear();
+        }
+      });
       clouddrive::HttpResponse hresp;
-      int hr = transport_->send(hreq, hresp);
+      int hr = transport->send(hreq, hresp);
       if (hr == 0 && hresp.ok()) {
         return parse_sts_response(hresp.body, &out_creds, &expiration);
       }
@@ -603,12 +634,14 @@ int OidcIrsaCredentialsProvider::get_credentials(ObjCredentials &out_creds,
           if (ra_sec > 0) set_retry_after(ra_sec);
         }
         LOG_WARN("OIDC/IRSA STS HTTP exchange to ` returned status=` (attempt `/3)",
-                 clouddrive::redact_http_url(endpoint), hresp.status, attempt);
+                 log_escaped(clouddrive::redact_http_url(endpoint)),
+                 hresp.status, attempt);
         last_err = (hresp.status == 401 || hresp.status == 403) ? -EACCES : -EIO;
         if (!retryable_http) return last_err;
       } else {
         LOG_WARN("OIDC/IRSA STS HTTP exchange to ` failed: err=` (attempt `/3)",
-                 clouddrive::redact_http_url(endpoint), hr, attempt);
+                 log_escaped(clouddrive::redact_http_url(endpoint)), hr,
+                 attempt);
         last_err = hr;
       }
       if (attempt < 3) {

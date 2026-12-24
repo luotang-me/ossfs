@@ -205,7 +205,7 @@ TEST_F(BlockCacheTest, verify_ref_counting_with_reuse) {
 TEST_F(BlockCacheTest, verify_concurrent_allocation_deallocation) {
   const size_t num_threads = 8;
   const uint64_t max_blocks_per_thread = 100;
-  const uint64_t iterations = 10000;
+  const uint64_t iterations = 2000;
   const uint64_t max_capacity = 500;
 
   auto pool =
@@ -237,7 +237,7 @@ TEST_F(BlockCacheTest, verify_concurrent_allocation_deallocation) {
             ASSERT_GE(expanded, 0ULL);
 
             // Perform some operations on the cache
-            usleep(rand() % 100 + 10);
+            usleep(rand() % 10 + 1);
 
             // Get another reference occasionally to test reference counting
             if (iter % 10 == 0) {

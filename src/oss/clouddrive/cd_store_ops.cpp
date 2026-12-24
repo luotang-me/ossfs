@@ -1751,6 +1751,10 @@ int CloudDriveStore::flush_full_meta_sync(const std::string &norm,
     } else if (rm == "system.posix_acl_default") {
       patch.has_posix_acl_default = true;
       patch.posix_acl_default.clear();
+    } else if (rm == "security.capability" && api_->provider() == Provider::kS3) {
+      // P41-8: S3 does not store Linux security.* xattrs; skip benign
+      // capability clears instead of failing update_metadata() with -EINVAL.
+      continue;
     } else {
       patch.remove_user_xattrs.push_back(rm);
     }

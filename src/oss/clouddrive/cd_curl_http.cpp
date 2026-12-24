@@ -25,6 +25,8 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <openssl/evp.h>
+#include <openssl/sha.h>
 #include <photon/io/fd-events.h>
 #include <photon/thread/thread.h>
 #include <strings.h>
@@ -165,45 +167,100 @@ int curl_sockopt_cb(void *clientp, curl_socket_t curlfd, curlsocktype purpose) {
   return CURL_SOCKOPT_OK;
 }
 
-// Process-wide CURLSH sharing DNS cache and TLS session tickets across all
-// per-vCPU CurlHttpTransport instances and fallback threads.
+// P41-9: Partition CURLSH by TLS verification policy + CA bundle content hash
+// so insecure (`verify_peer=false`) or custom-CA mounts NEVER share TLS session
+// tickets with strict `verify_peer=true` mounts!
 class SharedCurlCache {
  public:
-  static CURLSH *handle() {
+  static CURLSH *handle_for(bool verify_peer, std::string_view ca_file) {
     static SharedCurlCache inst;
-    return inst.sh_;
+    return inst.get_or_create(verify_peer, ca_file);
+  }
+
+  static CURLSH *handle() { return handle_for(true, {}); }
+  static std::string ca_fingerprint(std::string_view ca_file) {
+    return compute_ca_fingerprint(ca_file);
   }
 
  private:
-  SharedCurlCache() {
-    ensure_curl_global_init();
-    sh_ = curl_share_init();
-    if (!sh_) return;
-    curl_share_setopt(sh_, CURLSHOPT_USERDATA, this);
-    curl_share_setopt(sh_, CURLSHOPT_LOCKFUNC, &lock_cb);
-    curl_share_setopt(sh_, CURLSHOPT_UNLOCKFUNC, &unlock_cb);
-    curl_share_setopt(sh_, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
-    curl_share_setopt(sh_, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+  struct Partition {
+    CURLSH *sh = nullptr;
+    std::mutex locks[16];
+    Partition() = default;
+    ~Partition() {
+      if (sh) curl_share_cleanup(sh);
+    }
+  };
+
+  static std::string compute_ca_fingerprint(std::string_view ca_file) {
+    if (ca_file.empty()) return {};
+    std::string p(ca_file);
+    int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return "path:" + p;
+    unsigned char digest[SHA256_DIGEST_LENGTH] = {};
+    unsigned int digest_len = 0;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) {
+      ::close(fd);
+      return "path:" + p;
+    }
+    EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr);
+    char buf[4096];
+    for (;;) {
+      ssize_t rn = ::read(fd, buf, sizeof(buf));
+      if (rn < 0 && errno == EINTR) continue;
+      if (rn <= 0) break;
+      EVP_DigestUpdate(ctx, buf, static_cast<size_t>(rn));
+    }
+    ::close(fd);
+    EVP_DigestFinal_ex(ctx, digest, &digest_len);
+    EVP_MD_CTX_free(ctx);
+    static const char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(p.size() + 1 + SHA256_DIGEST_LENGTH * 2);
+    hex += p;
+    hex.push_back(':');
+    for (unsigned char b : digest) {
+      hex.push_back(kHex[(b >> 4) & 0x0f]);
+      hex.push_back(kHex[b & 0x0f]);
+    }
+    return hex;
   }
-  ~SharedCurlCache() {
-    if (sh_) curl_share_cleanup(sh_);
+
+  CURLSH *get_or_create(bool verify_peer, std::string_view ca_file) {
+    std::string key = std::string(verify_peer ? "v1|" : "v0|") +
+                      compute_ca_fingerprint(ca_file);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = parts_.find(key);
+    if (it != parts_.end()) return it->second->sh;
+    ensure_curl_global_init();
+    auto part = std::make_unique<Partition>();
+    part->sh = curl_share_init();
+    if (!part->sh) return nullptr;
+    curl_share_setopt(part->sh, CURLSHOPT_USERDATA, part.get());
+    curl_share_setopt(part->sh, CURLSHOPT_LOCKFUNC, &lock_cb);
+    curl_share_setopt(part->sh, CURLSHOPT_UNLOCKFUNC, &unlock_cb);
+    curl_share_setopt(part->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+    if (verify_peer) {
+      curl_share_setopt(part->sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+    }
+    CURLSH *ret = part->sh;
+    parts_.emplace(std::move(key), std::move(part));
+    return ret;
   }
 
   static void lock_cb(CURL *, curl_lock_data data, curl_lock_access,
                       void *userptr) {
-    auto *self = static_cast<SharedCurlCache *>(userptr);
-    size_t idx = static_cast<size_t>(data) % kNumLocks;
-    self->locks_[idx].lock();
+    auto *part = static_cast<Partition *>(userptr);
+    part->locks[static_cast<size_t>(data) % 16].lock();
   }
   static void unlock_cb(CURL *, curl_lock_data data, void *userptr) {
-    auto *self = static_cast<SharedCurlCache *>(userptr);
-    size_t idx = static_cast<size_t>(data) % kNumLocks;
-    self->locks_[idx].unlock();
+    auto *part = static_cast<Partition *>(userptr);
+    part->locks[static_cast<size_t>(data) % 16].unlock();
   }
 
-  static constexpr size_t kNumLocks = 16;
-  std::mutex locks_[kNumLocks];
-  CURLSH *sh_ = nullptr;
+  std::mutex mu_;
+  std::unordered_map<std::string, std::unique_ptr<Partition>> parts_;
 };
 
 #ifdef CURL_VERSION_HTTP3
@@ -282,6 +339,9 @@ struct RequestJob {
   long request_size = 0;
   curl_off_t size_upload = 0;
   curl_off_t size_download = 0;
+  std::string primary_ip;
+  curl_off_t total_time_us = 0;
+  curl_off_t starttransfer_time_us = 0;
   bool early_data_sent = false;
   bool in_multi = false;
   std::atomic<bool> cancel_requested{false};
@@ -495,6 +555,8 @@ class CurlHttpTransport final : public IHttpTransport {
       ca_path_ = detect_ca_bundle(opts_.ca_file);
       if (ca_path_.empty()) {
         LOG_ERROR("CurlHttpTransport: no CA bundle found for TLS verification, set SSL_CERT_FILE or ca_file in the cloud drive config");
+      } else {
+        ca_file_hash_ = SharedCurlCache::ca_fingerprint(ca_path_);
       }
     } else {
       LOG_WARN("cloud drive TLS certificate verification is disabled (curl)");
@@ -738,12 +800,26 @@ class CurlHttpTransport final : public IHttpTransport {
     };
 
     IntrusiveMpscQueue<JobNode> pending_add_mpsc;
+    PairedMpscSignal wake_signal;
     std::mutex queue_mu;
     std::vector<std::shared_ptr<RequestJob>> pending_cancel;
     std::unordered_map<CURL *, std::shared_ptr<RequestJob>> active_jobs;
     bool stopping = false;
 
     void wake() {
+      // P42-10: Use PairedMpscSignal to avoid redundant eventfd write syscalls
+      // when the shard pump is already awake; only write wake_fd on
+      // kSleeping -> kNotified transitions (or during shutdown).
+      bool need_fd = wake_signal.signal_if_sleeping();
+      if (wake_fd >= 0 && need_fd) {
+        uint64_t one = 1;
+        ssize_t ignored = ::write(wake_fd, &one, sizeof(one));
+        (void)ignored;
+      }
+    }
+
+    void wake_force() {
+      wake_signal.signal();
       if (wake_fd >= 0) {
         uint64_t one = 1;
         ssize_t ignored = ::write(wake_fd, &one, sizeof(one));
@@ -790,6 +866,28 @@ class CurlHttpTransport final : public IHttpTransport {
                   CURLE_OK &&
               ed_sent > 0) {
             job->early_data_sent = true;
+          }
+#endif
+          // P42-1 & P42-3: Extract peer IP, total RTT, and TTFB before
+          // removing the handle so resolver feedback and slow-log tiers work
+          // on both success and failure.
+          char *pip = nullptr;
+          if (curl_easy_getinfo(easy, CURLINFO_PRIMARY_IP, &pip) == CURLE_OK &&
+              pip && pip[0] != '\0') {
+            job->primary_ip.assign(pip);
+          }
+#ifdef CURLINFO_TOTAL_TIME_T
+          curl_off_t tot_us = 0;
+          if (curl_easy_getinfo(easy, CURLINFO_TOTAL_TIME_T, &tot_us) ==
+              CURLE_OK) {
+            job->total_time_us = tot_us;
+          }
+#endif
+#ifdef CURLINFO_STARTTRANSFER_TIME_T
+          curl_off_t ttfb_us = 0;
+          if (curl_easy_getinfo(easy, CURLINFO_STARTTRANSFER_TIME_T, &ttfb_us) ==
+              CURLE_OK) {
+            job->starttransfer_time_us = ttfb_us;
           }
 #endif
           job->resp->status = static_cast<int>(code);
@@ -933,6 +1031,18 @@ class CurlHttpTransport final : public IHttpTransport {
         }
 
         int n = 0;
+        // P42-10: Arm PairedMpscSignal before epoll wait and re-check MPSC +
+        // cancel/stop queues after seq_cst store so zero wakeups are ever lost.
+        wake_signal.prepare_sleep();
+        bool early_work = !pending_add_mpsc.empty();
+        if (!early_work) {
+          std::lock_guard<std::mutex> lk(queue_mu);
+          early_work = !pending_cancel.empty() || (stopping && active_count == 0);
+        }
+        if (early_work) {
+          (void)wake_signal.cancel_sleep();
+          continue;
+        }
         if (run_on_photon) {
           // Non-blocking drain first; yield into Photon master epoll when
           // idle, and cooperatively yield after bounded busy ticks so ready
@@ -948,6 +1058,7 @@ class CurlHttpTransport final : public IHttpTransport {
         } else {
           n = ::epoll_wait(ep.epoll_fd, evs, 64, wait_ms);
         }
+        (void)wake_signal.cancel_sleep();
         bool ev_completed = false;
         if (n > 0) {
           for (int i = 0; i < n; i++) {
@@ -1108,7 +1219,7 @@ class CurlHttpTransport final : public IHttpTransport {
         std::lock_guard<std::mutex> lk(r->queue_mu);
         r->stopping = true;
       }
-      r->wake();
+      r->wake_force();
     }
     for (auto &r : to_stop) {
       if (!r) continue;
@@ -1118,7 +1229,7 @@ class CurlHttpTransport final : public IHttpTransport {
           for (int i = 0;
                i < 5000 && !r->pump_exited.load(std::memory_order_acquire);
                i++) {
-            r->wake();
+            r->wake_force();
             photon::thread_usleep(1000);
           }
         } else {
@@ -1126,7 +1237,7 @@ class CurlHttpTransport final : public IHttpTransport {
           for (int i = 0;
                i < 100 && !r->pump_exited.load(std::memory_order_acquire);
                i++) {
-            r->wake();
+            r->wake_force();
             r->exit_cv.wait_for(elk, std::chrono::milliseconds(50), [&]() {
               return r->pump_exited.load(std::memory_order_acquire);
             });
@@ -1311,7 +1422,8 @@ class CurlHttpTransport final : public IHttpTransport {
     curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(easy, CURLOPT_TCP_KEEPIDLE, 30L);
     curl_easy_setopt(easy, CURLOPT_TCP_KEEPINTVL, 15L);
-    if (CURLSH *sh = SharedCurlCache::handle()) {
+    if (CURLSH *sh =
+            SharedCurlCache::handle_for(opts_.verify_peer, opts_.ca_file)) {
       curl_easy_setopt(easy, CURLOPT_SHARE, sh);
     }
     if (ep_state) {
@@ -1941,11 +2053,14 @@ class CurlHttpTransport final : public IHttpTransport {
     const char *dns_policy = (opts_.enable_ipv4 && opts_.enable_ipv6)
                                  ? "dual"
                                  : (opts_.enable_ipv6 ? "ipv6" : "ipv4");
-    const SharedCurlPoolKey pool_key =
-        SharedCurlPoolKey::from_url(req.url, opts_.verify_peer, dns_policy);
+    const SharedCurlPoolKey pool_key = SharedCurlPoolKey::from_url(
+        req.url, opts_.verify_peer, dns_policy, ca_file_hash_, opts_.proxy);
     uint64_t pool_handle_id = 0;
-    const bool pool_leased =
-        SharedCurlPool::global().acquire_slot(pool_key, &pool_handle_id);
+    const uint64_t pool_wait_ms =
+        std::min<uint64_t>(std::max<uint64_t>(eff_timeout_us / 1000ULL, 100ULL),
+                           5000ULL);
+    const bool pool_leased = SharedCurlPool::global().acquire_slot_blocking(
+        pool_key, pool_wait_ms, &pool_handle_id);
     // P33-19: RAII guard ensures cancelled / timed-out requests NEVER leak
     // SharedCurlPool slots!
     bool pool_released = false;
@@ -2026,16 +2141,46 @@ class CurlHttpTransport final : public IHttpTransport {
       pool_released = true;
     }
     const uint64_t total_lat_us = steady_now_us() - start_us;
-    if (total_lat_us >= kHttpSlowErrorUs) {
+    // P42-1: Feed observed peer IP + RTT back into SharedEndpointResolver on
+    // BOTH success and failure so unhealthy backend IPs enter cooldown.
+    if (opts_.shared_resolver && opts_.proxy.empty() &&
+        !job->primary_ip.empty()) {
+      std::string h;
+      uint16_t p = 0;
+      if (extract_host_port(req.url, &h, &p)) {
+        const bool ok_ip = (job->multi_err == CURLM_OK &&
+                            job->result == CURLE_OK && resp.status > 0 &&
+                            resp.status < 500);
+        const uint64_t rtt_us =
+            job->total_time_us > 0
+                ? static_cast<uint64_t>(job->total_time_us)
+                : total_lat_us;
+        opts_.shared_resolver->observe_resolved_ip(
+            h, job->primary_ip, ok_ip, rtt_us,
+            opts_.dns_cache_timeout_sec * 1000000ULL);
+      }
+    }
+    // P42-3: Separate metadata vs bulk-transfer vs TTFB slow-request tiers so
+    // healthy 32-64 MiB transfers do not trigger false LOG_ERROR storms.
+    const uint64_t warn_us = is_bulk ? kHttpBulkSlowWarnUs : kHttpSlowWarnUs;
+    const uint64_t err_us = is_bulk ? kHttpBulkSlowErrorUs : kHttpSlowErrorUs;
+    const uint64_t ttfb_us =
+        job->starttransfer_time_us > 0
+            ? static_cast<uint64_t>(job->starttransfer_time_us)
+            : 0ULL;
+    if (total_lat_us >= err_us || (is_bulk && ttfb_us >= kHttpTtfbSlowErrorUs)) {
       slow_error_requests_.fetch_add(1, std::memory_order_relaxed);
-      LOG_ERROR("curl HTTP slow error (`ms): ` ` status=`",
-                total_lat_us / 1000ULL, http_method_name(req.method),
-                redact_http_url(req.url), resp.status);
-    } else if (total_lat_us >= kHttpSlowWarnUs) {
+      LOG_ERROR("curl HTTP slow error (`ms, ttfb=`ms, bulk=`): ` ` status=`",
+                total_lat_us / 1000ULL, ttfb_us / 1000ULL, is_bulk ? 1 : 0,
+                http_method_name(req.method), redact_http_url(req.url),
+                resp.status);
+    } else if (total_lat_us >= warn_us ||
+               (is_bulk && ttfb_us >= kHttpTtfbSlowWarnUs)) {
       slow_warn_requests_.fetch_add(1, std::memory_order_relaxed);
-      LOG_WARN("curl HTTP slow warn (`ms): ` ` status=`",
-               total_lat_us / 1000ULL, http_method_name(req.method),
-               redact_http_url(req.url), resp.status);
+      LOG_WARN("curl HTTP slow warn (`ms, ttfb=`ms, bulk=`): ` ` status=`",
+               total_lat_us / 1000ULL, ttfb_us / 1000ULL, is_bulk ? 1 : 0,
+               http_method_name(req.method), redact_http_url(req.url),
+               resp.status);
     }
     if (job->multi_err != CURLM_OK) return -EIO;
     if (job->body_err < 0) return job->body_err;
@@ -2058,6 +2203,7 @@ class CurlHttpTransport final : public IHttpTransport {
   CurlSockOptCfg sockopt_cfg_;
   bool enable_http2_ = true;
   std::string ca_path_;
+  std::string ca_file_hash_;
   std::atomic<uint32_t> shard_count_{1};
   std::mutex shards_mu_;
   std::atomic<bool> shards_ready_{false};

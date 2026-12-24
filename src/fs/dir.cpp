@@ -22,6 +22,24 @@ namespace OssFileSystem {
 
 void OssDirHandle::ingest_page_to_session_cache(
     const std::string &page_start_marker) {
+  // P42-8: Record PageEvidenceSpan interval [first_name, last_name] +
+  // directory mutation epoch for every fetched page.
+  if (inode_) {
+    PageEvidenceSpan span;
+    span.starts_at_beginning = page_start_marker.empty();
+    span.reaches_eof = last_marker_.empty();
+    span.dir_epoch =
+        inode_->name_mutation_epoch.load(std::memory_order_acquire);
+    if (!cur_list_res_.empty()) {
+      span.first_name.assign(cur_list_res_.front().name().data(),
+                             cur_list_res_.front().name().size());
+      span.last_name.assign(cur_list_res_.back().name().data(),
+                            cur_list_res_.back().name().size());
+    }
+    if (page_evidence_spans_.size() < 256) {
+      page_evidence_spans_.push_back(std::move(span));
+    }
+  }
   if (!session_cache_ || cur_list_res_.empty()) return;
   const uint64_t page_start_off = next_cache_offset_;
   if (!page_start_marker.empty()) {
@@ -45,6 +63,11 @@ bool OssDirHandle::out_of_order(off_t off, bool *is_offset_tuned) {
   if (is_offset_tuned) *is_offset_tuned = false;
 
   if (off == fill_cnt_) return false;
+
+  // P42-8: Abort any active ReaddirGuard immediately on non-sequential seekdir
+  // jump so a partial or re-ordered directory scan can never publish a
+  // truncated DirectoryNameCache snapshot!
+  abort_name_cache_guard();
 
   if (dirty_child_iter_ != dirty_children_.end()) return true;
   if (unlikely(off > fill_cnt_)) return true;
@@ -268,6 +291,7 @@ int OssDirHandle::refresh_dir(std::map<estring, ObjDirent> &dirty_children) {
   next_cache_offset_ = 0;
   has_terminal_eof_ = false;
   terminal_eof_offset_ = 0;
+  page_evidence_spans_.clear();
 
   if (!dirty_children_.empty()) return 0;
 

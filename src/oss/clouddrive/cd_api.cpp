@@ -1353,8 +1353,12 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
           (req.method == HttpMethod::kPost && !req.idempotent_post &&
            (!req.body.empty() || req.body_size > 0 ||
             req.body_source != nullptr));
+      // P41-7: Honor req.disable_inner_retries strictly (e.g. S3Api::send_s3()
+      // owns outer retries + SigV4 re-signing) while preserving safe pre-send
+      // retries for non-idempotent POSTs when inner retries are enabled.
       const bool can_retry_net =
-          pre_send_safe || (allow_retry && !post_ambiguous_net_err);
+          !req.disable_inner_retries &&
+          (pre_send_safe || (allow_retry && !post_ambiguous_net_err));
       if (can_retry_net && attempt < retry_.max_attempts &&
           is_retryable_errno(r)) {
         uint64_t delay = retry_.delay_us(attempt);
@@ -1462,11 +1466,18 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       }
     }
     const int max_attempts = retry_.effective_max_attempts(rate_limited);
-    // P37-4: Strictly honor allow_retry == false (non-idempotent calls such as
-    // CompleteMultipartUpload or bounded DeleteObject MUST NEVER be retried
-    // even on HTTP 429/503; callers reconcile via HEAD instead).
+    // P37-4 + P41-7: Strictly honor `req.disable_inner_retries` (caller owns
+    // outer retry/re-sign loop, e.g., S3Api::send_s3 / CompleteMultipartUpload)
+    // while keeping HTTP 429 rate-limit retries symmetric with pre_send_safe
+    // for CloudDrive APIs and blocking ambiguous 5xx retries on non-idempotent
+    // POSTs.
+    const bool post_ambiguous_5xx =
+        (req.method == HttpMethod::kPost && !req.idempotent_post &&
+         (!req.body.empty() || req.body_size > 0 || req.body_source != nullptr) &&
+         resp.status >= 500 && !rate_limited);
     const bool can_retry_resp =
-        allow_retry && (rate_limited || is_retryable(resp));
+        !req.disable_inner_retries &&
+        (rate_limited || (allow_retry && is_retryable(resp) && !post_ambiguous_5xx));
     if (attempt < max_attempts && can_retry_resp) {
       uint64_t delay =
           broadcast_throttle

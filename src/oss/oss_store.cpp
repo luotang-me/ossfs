@@ -271,26 +271,37 @@ ssize_t OssStore::get_object_range(std::string_view path,
 
 ssize_t OssStore::get_object_range_to_fd(std::string_view path, int fd,
                                          off_t fd_offset, off_t obj_offset,
-                                         size_t count) {
+                                         size_t count,
+                                         const std::string *expected_etag) {
   auto time_before_req = std::chrono::steady_clock::now();
 
   FdReaderCtx ctx{fd, fd_offset, count};
   BodyReader reader{&ctx, &fd_body_reader_cb};
+  ObjectHeaderMeta meta;
+  ObjectHeaderMeta *meta_ptr =
+      (expected_etag && !expected_etag->empty()) ? &meta : nullptr;
 
   ssize_t r = 0;
   if (opts_.prefix.empty()) {
     r = DO_OSS_CALL(get_object_range, path.substr(1), obj_offset, count,
-                    reader);
+                    reader, meta_ptr);
   } else {
     estring obj_path;
     obj_path.appends(opts_.prefix, path);
-    r = DO_OSS_CALL(get_object_range, obj_path, obj_offset, count, reader);
+    r = DO_OSS_CALL(get_object_range, obj_path, obj_offset, count, reader,
+                    meta_ptr);
   }
 
-  if (r > 0 && r != static_cast<ssize_t>(count)) {
+  // P41-11: Check r >= 0 (including r == 0 when count > 0!) and ETag match.
+  if (r >= 0 && r != static_cast<ssize_t>(count)) {
     LOG_ERROR("Got unexpected size of object `, offset `, expected `, got `",
               path, obj_offset, count, r);
     return -EINVAL;
+  }
+  if (r >= 0 && meta_ptr && meta.has_etag() && meta.etag != *expected_etag) {
+    LOG_WARN("ETag mismatch on get_object_range_to_fd for `: expected=` got=`",
+             path, *expected_etag, meta.etag);
+    return -ESTALE;
   }
 
   if (r > 0) {
@@ -797,9 +808,8 @@ int OssStore::check_bucket(bool allow_auto_create) {
       return 0;
     }
   }
-  // P35-11: Wire PrefixPreparationDeadlineQueue + background watchdog into
-  // native OssStore cold-bucket validation with RAII completion guard so early
-  // exits can never leak waiters.
+  // P35-11 + P42-1: Wire PrefixPreparationDeadlineQueue + background watchdog
+  // with real saturation propagation (-EAGAIN) and deadline timeout tracking.
   PrefixPreparationDeadlineQueue::global().start_watchdog(200);
   const uint64_t prep_deadline_ms =
       static_cast<uint64_t>(
@@ -807,8 +817,17 @@ int OssStore::check_bucket(bool allow_auto_create) {
               std::chrono::steady_clock::now().time_since_epoch())
               .count()) +
       15000ULL;
-  (void)PrefixPreparationDeadlineQueue::global().enqueue(
-      opts_.bucket, opts_.prefix, prep_deadline_ms, [](int) {});
+  auto prep_timed_out = std::make_shared<std::atomic<bool>>(false);
+  int enq_rc = PrefixPreparationDeadlineQueue::global().enqueue(
+      opts_.bucket, opts_.prefix, prep_deadline_ms,
+      [prep_timed_out](int err) {
+        if (err == -ETIMEDOUT) {
+          prep_timed_out->store(true, std::memory_order_release);
+        }
+      });
+  if (enq_rc < 0) {
+    return enq_rc;
+  }
   int final_rc = 0;
   DEFER({
     (void)PrefixPreparationDeadlineQueue::global().complete_prefix(
@@ -824,6 +843,10 @@ int OssStore::check_bucket(bool allow_auto_create) {
   if (!opts_.prefix.empty()) obj_path.appends(opts_.prefix, "/");
 
   int r = oss_list_objects(obj_path, noop, false, 1, &marker);
+  if (r < 0 && prep_timed_out->load(std::memory_order_acquire)) {
+    final_rc = -ETIMEDOUT;
+    return -ETIMEDOUT;
+  }
   FAULT_INJECTION(FI_Check_Bucket_List_Not_Found, [&]() { r = -ENOENT; });
   if (r == -ENOENT && opts_.auto_create_bucket && allow_auto_create) {
     LOG_INFO("bucket ` not found, auto creating (agentic_bucket=`)",
