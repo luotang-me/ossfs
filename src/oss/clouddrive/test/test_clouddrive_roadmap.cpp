@@ -2272,6 +2272,475 @@ TEST(CloudDriveRoadmapP2Test,
   }
 }
 
+TEST(CloudDriveRoadmapP2Test,
+     TransportErrorDisposition_PreSendAndQuicDrainingClassification) {
+  // 1. Dead reused connection where literally 0 request/upload bytes were sent.
+  {
+    TransportErrorDisposition d;
+    d.connection_reused = true;
+    d.is_connection_reset_like = true;
+    d.is_send_phase_error = true;
+    d.http_status = 0;
+    d.request_bytes_sent = 0;
+    d.upload_bytes_sent = 0;
+    d.download_bytes_recv = 0;
+    EXPECT_TRUE(is_unambiguous_pre_send_stale_conn_error(d));
+    EXPECT_TRUE(is_retryable_stale_reused_conn_error(d));
+  }
+
+  // 2. HTTP/3 QUIC ngtcp2 ERR_DRAINING before any body bytes were uploaded.
+  {
+    TransportErrorDisposition d;
+    d.connection_reused = true;
+    d.is_connection_reset_like = true;
+    d.is_send_phase_error = true;
+    d.http_status = 0;
+    d.expected_body_bytes = 4096;
+    d.request_bytes_sent = 384;
+    d.upload_bytes_sent = 0;
+    d.download_bytes_recv = 0;
+    d.error_detail = "ngtcp2_conn_writev_stream returned error: ERR_DRAINING";
+    EXPECT_TRUE(is_quic_draining_send_error(d));
+    EXPECT_TRUE(is_unambiguous_pre_send_stale_conn_error(d));
+    EXPECT_TRUE(is_retryable_stale_reused_conn_error(d));
+  }
+
+  // 3. HTTP/3 QUIC ERR_CLOSING / ERR_IDLE_CLOSE with strictly partial body
+  //    (HTTP/3 FIN could never have been emitted).
+  {
+    TransportErrorDisposition d;
+    d.connection_reused = true;
+    d.is_connection_reset_like = true;
+    d.is_send_phase_error = true;
+    d.http_status = 0;
+    d.expected_body_bytes = 65536;
+    d.request_bytes_sent = 400;
+    d.upload_bytes_sent = 16384;
+    d.download_bytes_recv = 0;
+    d.error_detail = "ngtcp2_conn_writev_stream returned error: ERR_CLOSING";
+    EXPECT_TRUE(is_quic_draining_send_error(d));
+    EXPECT_TRUE(is_unambiguous_pre_send_stale_conn_error(d));
+  }
+
+  // 4. Conservative guard: ERR_DRAINING when upload_bytes_sent reached full
+  //    expected_body_bytes -> NOT unconditionally pre-send for non-idempotent
+  //    POST (delegated to higher-level disambiguation / idempotent IDs), while
+  //    still retryable for idempotent requests.
+  {
+    TransportErrorDisposition d;
+    d.connection_reused = true;
+    d.is_connection_reset_like = true;
+    d.is_send_phase_error = true;
+    d.http_status = 0;
+    d.expected_body_bytes = 4096;
+    d.request_bytes_sent = 384;
+    d.upload_bytes_sent = 4096;
+    d.download_bytes_recv = 0;
+    d.error_detail = "ngtcp2_conn_writev_stream returned error: ERR_DRAINING";
+    EXPECT_TRUE(is_quic_draining_send_error(d));
+    EXPECT_FALSE(is_unambiguous_pre_send_stale_conn_error(d));
+    EXPECT_TRUE(is_retryable_stale_reused_conn_error(d));
+  }
+
+  // 5. Mid-flight / post-send TCP reset without ERR_DRAINING -> NOT pre-send.
+  {
+    TransportErrorDisposition d;
+    d.connection_reused = true;
+    d.is_connection_reset_like = true;
+    d.is_send_phase_error = false;
+    d.http_status = 0;
+    d.expected_body_bytes = 128;
+    d.request_bytes_sent = 256;
+    d.upload_bytes_sent = 128;
+    d.download_bytes_recv = 0;
+    d.error_detail = "Recv failure: Connection reset by peer";
+    EXPECT_FALSE(is_quic_draining_send_error(d));
+    EXPECT_FALSE(is_unambiguous_pre_send_stale_conn_error(d));
+    EXPECT_TRUE(is_retryable_stale_reused_conn_error(d));
+  }
+
+  // 6. Fresh connection (not reused) or partial response arrived -> never
+  //    classified as stale reused-connection error.
+  {
+    TransportErrorDisposition fresh;
+    fresh.connection_reused = false;
+    fresh.is_connection_reset_like = true;
+    fresh.is_send_phase_error = true;
+    fresh.error_detail = "ngtcp2_conn_writev_stream returned error: ERR_DRAINING";
+    EXPECT_FALSE(is_unambiguous_pre_send_stale_conn_error(fresh));
+    EXPECT_FALSE(is_retryable_stale_reused_conn_error(fresh));
+
+    TransportErrorDisposition partial_resp;
+    partial_resp.connection_reused = true;
+    partial_resp.is_connection_reset_like = true;
+    partial_resp.http_status = 200;
+    partial_resp.download_bytes_recv = 32;
+    EXPECT_FALSE(is_unambiguous_pre_send_stale_conn_error(partial_resp));
+    EXPECT_FALSE(is_retryable_stale_reused_conn_error(partial_resp));
+  }
+}
+
+TEST(CloudDriveRoadmapP2Test,
+     CloudApiBase_PreSendErrorRetriesNonIdempotentPostWhileAmbiguousDoesNot) {
+  class PreSendPostTransport : public IHttpTransport {
+   public:
+    explicit PreSendPostTransport(bool mark_pre_send)
+        : mark_pre_send_(mark_pre_send) {}
+    int send(HttpRequest &req, HttpResponse &resp) override {
+      (void)req;
+      int n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n == 1) {
+        resp.transport_pre_send_error = mark_pre_send_;
+        return -ECONNRESET;
+      }
+      resp.status = 200;
+      resp.body =
+          R"({"id":"dir-pre-send-ok","name":"ok_dir","mimeType":"application/vnd.google-apps.folder","size":"0"})";
+      return 0;
+    }
+    bool mark_pre_send_;
+    std::atomic<int> calls{0};
+  };
+
+  auto make_cfg = []() {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "tok";
+    cfg.access_token_expiry = time(nullptr) + 3600;
+    cfg.root_folder_id = "root";
+    std::string err;
+    EXPECT_EQ(cfg.finalize(&err), 0) << err;
+    return cfg;
+  };
+
+  // Pre-send failure on non-idempotent POST retries safely and succeeds.
+  {
+    CloudDriveConfig cfg = make_cfg();
+    auto raw_tr = std::make_unique<PreSendPostTransport>(true);
+    auto *tr_ptr = raw_tr.get();
+    auto tokens = std::make_shared<OAuthTokenManager>(cfg, "");
+    auto api = new_google_drive_api(cfg, tokens, std::move(raw_tr));
+    ASSERT_NE(api, nullptr);
+    DriveItem created;
+    EXPECT_EQ(api->create_folder("root", "ok_dir", &created), 0);
+    EXPECT_EQ(created.id, "dir-pre-send-ok");
+    EXPECT_EQ(tr_ptr->calls.load(), 2);
+  }
+
+  // Ambiguous (non-pre-send) failure on non-idempotent POST must NOT retry.
+  {
+    CloudDriveConfig cfg = make_cfg();
+    auto raw_tr = std::make_unique<PreSendPostTransport>(false);
+    auto *tr_ptr = raw_tr.get();
+    auto tokens = std::make_shared<OAuthTokenManager>(cfg, "");
+    auto api = new_google_drive_api(cfg, tokens, std::move(raw_tr));
+    ASSERT_NE(api, nullptr);
+    DriveItem created;
+    EXPECT_EQ(api->create_folder("root", "no_dup_dir", &created), -ECONNRESET);
+    EXPECT_EQ(tr_ptr->calls.load(), 1);
+  }
+}
+
+TEST(CloudDriveRoadmapP2Test,
+     GoogleDriveMultipartUpload_DisambiguatesAndRecoversAfterEconnreset) {
+  const std::string payload = "hello-quic!";
+  // MD5("hello-quic!") computed directly via UploadSource helper.
+  struct iovec iov {
+    const_cast<char *>(payload.data()), payload.size()
+  };
+  IovecUploadSource src(&iov, 1);
+  std::string payload_md5;
+  ASSERT_EQ(compute_md5_hex(&src, 0, src.size(), &payload_md5), 0);
+
+  auto make_cfg = []() {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "tok";
+    cfg.access_token_expiry = time(nullptr) + 3600;
+    cfg.root_folder_id = "root";
+    cfg.use_generate_ids = false;
+    std::string err;
+    EXPECT_EQ(cfg.finalize(&err), 0) << err;
+    return cfg;
+  };
+
+  enum class Mode { kAbsentThenRetry, kAlreadyCommitted, kPartialReplace };
+  class MultipartResetMockTransport : public IHttpTransport {
+   public:
+    MultipartResetMockTransport(Mode m, std::string md5, size_t sz)
+        : mode_(m), md5_(std::move(md5)), sz_(sz) {}
+    int send(HttpRequest &req, HttpResponse &resp) override {
+      if (req.method == HttpMethod::kPost &&
+          req.url.find("uploadType=multipart") != std::string::npos) {
+        int n = post_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 1) {
+          // Ambiguous -ECONNRESET (transport_pre_send_error == false).
+          return -ECONNRESET;
+        }
+        resp.status = 200;
+        resp.body = R"({"id":"retried-id","name":"f.txt","mimeType":"text/plain","size":")" +
+                    std::to_string(sz_) + R"(","md5Checksum":")" + md5_ +
+                    R"("})";
+        return 0;
+      }
+      if (req.method == HttpMethod::kGet &&
+          req.url.find("/files?") != std::string::npos) {
+        list_calls.fetch_add(1, std::memory_order_relaxed);
+        resp.status = 200;
+        if (mode_ == Mode::kAbsentThenRetry) {
+          resp.body = R"({"files":[]})";
+        } else if (mode_ == Mode::kAlreadyCommitted) {
+          resp.body =
+              R"({"files":[{"id":"committed-id","name":"f.txt","mimeType":"text/plain","size":")" +
+              std::to_string(sz_) + R"(","md5Checksum":")" + md5_ + R"("}]})";
+        } else {
+          resp.body =
+              R"({"files":[{"id":"partial-id","name":"f.txt","mimeType":"text/plain","size":"1","md5Checksum":"00000000000000000000000000000000"}]})";
+        }
+        return 0;
+      }
+      if (req.method == HttpMethod::kPatch &&
+          req.url.find("/files/partial-id") != std::string::npos) {
+        patch_calls.fetch_add(1, std::memory_order_relaxed);
+        resp.status = 200;
+        resp.body =
+            R"({"id":"partial-id","name":"f.txt","mimeType":"text/plain","size":")" +
+            std::to_string(sz_) + R"(","md5Checksum":")" + md5_ + R"("})";
+        return 0;
+      }
+      resp.status = 404;
+      return 0;
+    }
+    Mode mode_;
+    std::string md5_;
+    size_t sz_;
+    std::atomic<int> post_calls{0};
+    std::atomic<int> list_calls{0};
+    std::atomic<int> patch_calls{0};
+  };
+
+  // A: Remote check confirms absent -> retries POST cleanly and succeeds.
+  {
+    CloudDriveConfig cfg = make_cfg();
+    auto raw_tr = std::make_unique<MultipartResetMockTransport>(
+        Mode::kAbsentThenRetry, payload_md5, payload.size());
+    auto *tr_ptr = raw_tr.get();
+    auto tokens = std::make_shared<OAuthTokenManager>(cfg, "");
+    auto api = new_google_drive_api(cfg, tokens, std::move(raw_tr));
+    DriveItem out;
+    ASSERT_EQ(api->upload_new("root", "f.txt", &src, &out, nullptr), 0);
+    EXPECT_EQ(out.id, "retried-id");
+    EXPECT_EQ(tr_ptr->post_calls.load(), 2);
+    EXPECT_EQ(tr_ptr->list_calls.load(), 1);
+    EXPECT_EQ(tr_ptr->patch_calls.load(), 0);
+  }
+
+  // B: Remote check finds already-committed file with matching size+MD5 ->
+  //    adopts it directly with ZERO second POST (zero duplicates).
+  {
+    CloudDriveConfig cfg = make_cfg();
+    auto raw_tr = std::make_unique<MultipartResetMockTransport>(
+        Mode::kAlreadyCommitted, payload_md5, payload.size());
+    auto *tr_ptr = raw_tr.get();
+    auto tokens = std::make_shared<OAuthTokenManager>(cfg, "");
+    auto api = new_google_drive_api(cfg, tokens, std::move(raw_tr));
+    DriveItem out;
+    ASSERT_EQ(api->upload_new("root", "f.txt", &src, &out, nullptr), 0);
+    EXPECT_EQ(out.id, "committed-id");
+    EXPECT_EQ(tr_ptr->post_calls.load(), 1);
+    EXPECT_EQ(tr_ptr->list_calls.load(), 1);
+    EXPECT_EQ(tr_ptr->patch_calls.load(), 0);
+  }
+
+  // C: Remote check finds partial/mismatched file -> replaces in-place via
+  //    PATCH with ZERO second POST (zero duplicates).
+  {
+    CloudDriveConfig cfg = make_cfg();
+    auto raw_tr = std::make_unique<MultipartResetMockTransport>(
+        Mode::kPartialReplace, payload_md5, payload.size());
+    auto *tr_ptr = raw_tr.get();
+    auto tokens = std::make_shared<OAuthTokenManager>(cfg, "");
+    auto api = new_google_drive_api(cfg, tokens, std::move(raw_tr));
+    DriveItem out;
+    ASSERT_EQ(api->upload_new("root", "f.txt", &src, &out, nullptr), 0);
+    EXPECT_EQ(out.id, "partial-id");
+    EXPECT_EQ(tr_ptr->post_calls.load(), 1);
+    EXPECT_EQ(tr_ptr->list_calls.load(), 1);
+    EXPECT_EQ(tr_ptr->patch_calls.load(), 1);
+  }
+}
+
+TEST(CloudDriveRoadmapP2Test,
+     CurlHttpTransport_StalePooledConnectionFreshConnectRetryLoopback) {
+  if (!curl_http_transport_supported()) {
+    GTEST_SKIP() << "libcurl transport not compiled in";
+  }
+  int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(lfd, 0);
+  int opt = 1;
+  ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+  struct sockaddr_in addr {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(lfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)),
+            0);
+  ASSERT_EQ(::listen(lfd, 8), 0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(::getsockname(lfd, reinterpret_cast<struct sockaddr *>(&addr), &alen),
+            0);
+  uint16_t port = ntohs(addr.sin_port);
+
+  auto read_http_req = [](int fd, std::string *out) -> bool {
+    out->clear();
+    char buf[2048];
+    size_t hdr_end = std::string::npos;
+    size_t content_len = 0;
+    while (true) {
+      ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+      if (n <= 0) return false;
+      out->append(buf, static_cast<size_t>(n));
+      if (hdr_end == std::string::npos) {
+        hdr_end = out->find("\r\n\r\n");
+        if (hdr_end != std::string::npos) {
+          size_t cl = out->find("Content-Length:");
+          if (cl == std::string::npos) cl = out->find("content-length:");
+          if (cl != std::string::npos && cl < hdr_end) {
+            content_len = static_cast<size_t>(
+                std::strtoull(out->c_str() + cl + 15, nullptr, 10));
+          }
+        }
+      }
+      if (hdr_end != std::string::npos &&
+          out->size() >= hdr_end + 4 + content_len) {
+        return true;
+      }
+    }
+  };
+  auto send_rst = [](int fd) {
+    struct linger lg {
+      1, 0
+    };
+    ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+    ::close(fd);
+  };
+
+  std::atomic<int> accepted_conns{0};
+  std::atomic<int> post_received{0};
+  std::thread srv([&]() {
+    // Conn 1: serve GET /warmup with keep-alive, then RST when reused for
+    // GET /after-rst.
+    int c1 = ::accept(lfd, nullptr, nullptr);
+    if (c1 >= 0) {
+      accepted_conns.fetch_add(1, std::memory_order_relaxed);
+      std::string req1;
+      if (read_http_req(c1, &req1)) {
+        static constexpr char kResp1[] =
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+        (void)::send(c1, kResp1, sizeof(kResp1) - 1, MSG_NOSIGNAL);
+      }
+      std::string req2;
+      if (read_http_req(c1, &req2)) {
+        // Drop reused connection with TCP RST before writing any response.
+        send_rst(c1);
+      } else {
+        ::close(c1);
+      }
+    }
+
+    // Conn 2: serve the fresh-connect retry of GET /after-rst with keep-alive,
+    // then receive non-idempotent POST /commit-once and RST AFTER reading full
+    // body to prove CurlHttpTransport does NOT duplicate ambiguous POSTs.
+    int c2 = ::accept(lfd, nullptr, nullptr);
+    if (c2 >= 0) {
+      accepted_conns.fetch_add(1, std::memory_order_relaxed);
+      std::string req2_retry;
+      if (read_http_req(c2, &req2_retry)) {
+        static constexpr char kResp2[] =
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: keep-alive\r\n\r\nrecovered";
+        (void)::send(c2, kResp2, sizeof(kResp2) - 1, MSG_NOSIGNAL);
+      }
+      std::string post_req;
+      if (read_http_req(c2, &post_req)) {
+        post_received.fetch_add(1, std::memory_order_relaxed);
+        send_rst(c2);
+      } else {
+        ::close(c2);
+      }
+    }
+  });
+
+  PhotonTransportOptions opts;
+  opts.verify_peer = false;
+  opts.timeout_us = 5ULL * 1000 * 1000;
+  opts.curl_multi_shards = 1;
+  auto tr = new_curl_http_transport(opts, /*enable_http2=*/false);
+  ASSERT_NE(tr, nullptr);
+
+  const std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+  // 1. Warm up pooled connection.
+  {
+    HttpRequest req;
+    req.method = HttpMethod::kGet;
+    req.url = base + "/warmup";
+    req.follow_redirects = false;
+    HttpResponse resp;
+    ASSERT_EQ(tr->send(req, resp), 0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.body, "ok");
+  }
+
+  // 2. Reused connection gets RST on GET /after-rst -> transparently retries
+  //    on a fresh connection and succeeds (whether via libcurl's internal
+  //    HTTP/1.1 retry or CurlHttpTransport's fresh-connect fallback).
+  {
+    HttpRequest req;
+    req.method = HttpMethod::kGet;
+    req.url = base + "/after-rst";
+    req.follow_redirects = false;
+    HttpResponse resp;
+    ASSERT_EQ(tr->send(req, resp), 0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.body, "recovered");
+  }
+
+  // 3. Non-idempotent streaming POST (body_source, like Google Drive
+  //    multipart_upload) whose body was already read before RST must NOT be
+  //    silently rewound or retried (prevents duplicate file creation).
+  {
+    const std::string body = "payload-123";
+    struct iovec iov {
+      const_cast<char *>(body.data()), body.size()
+    };
+    IovecUploadSource src(&iov, 1);
+    HttpRequest req;
+    req.method = HttpMethod::kPost;
+    req.idempotent_post = false;
+    req.url = base + "/commit-once";
+    req.body_source = &src;
+    req.body_offset = 0;
+    req.body_size = src.size();
+    req.follow_redirects = false;
+    HttpResponse resp;
+    int r = tr->send(req, resp);
+    EXPECT_EQ(r, -ECONNRESET);
+    EXPECT_FALSE(resp.transport_pre_send_error);
+  }
+
+  ::shutdown(lfd, SHUT_RDWR);
+  ::close(lfd);
+  srv.join();
+  EXPECT_EQ(accepted_conns.load(), 2);
+  EXPECT_EQ(post_received.load(), 1);
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

@@ -446,7 +446,8 @@ class GoogleDriveApi : public CloudApiBase {
                        UploadSource *src, DriveItem *out,
                        std::string_view import_mime = {},
                        const CancelTokenPtr &cancel = nullptr,
-                       std::string_view mime_name = {});
+                       std::string_view mime_name = {},
+                       bool *used_idempotent_id_out = nullptr);
   int media_upload(const std::string &file_id, std::string_view name,
                    UploadSource *src, DriveItem *out,
                    const CancelTokenPtr &cancel = nullptr);

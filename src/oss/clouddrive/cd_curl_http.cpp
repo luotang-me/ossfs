@@ -247,6 +247,7 @@ int curl_code_to_errno(CURLcode code) {
     case CURLE_GOT_NOTHING:
     case CURLE_RECV_ERROR:
     case CURLE_SEND_ERROR:
+    case CURLE_SEND_FAIL_REWIND:
     case CURLE_PARTIAL_FILE:
     case CURLE_HTTP2:
     case CURLE_HTTP2_STREAM:
@@ -277,6 +278,10 @@ struct RequestJob {
   CURLcode result = CURLE_OK;
   CURLMcode multi_err = CURLM_OK;
   long http_version = 0;
+  long num_connects = 0;
+  long request_size = 0;
+  curl_off_t size_upload = 0;
+  curl_off_t size_download = 0;
   bool early_data_sent = false;
   bool in_multi = false;
   std::atomic<bool> cancel_requested{false};
@@ -301,6 +306,45 @@ struct RequestJob {
     }
   }
 };
+
+bool is_curl_connection_reset_like(CURLcode code) {
+  switch (code) {
+    case CURLE_GOT_NOTHING:
+    case CURLE_RECV_ERROR:
+    case CURLE_SEND_ERROR:
+    case CURLE_HTTP2:
+    case CURLE_HTTP2_STREAM:
+#if LIBCURL_VERSION_NUM >= 0x074400
+    case CURLE_HTTP3:
+#endif
+      return true;
+    default:
+      return false;
+  }
+}
+
+TransportErrorDisposition build_error_disposition(const HttpRequest &req,
+                                                  const HttpResponse &resp,
+                                                  const RequestJob &job,
+                                                  std::string_view err_detail) {
+  TransportErrorDisposition d;
+  d.connection_reused = (job.num_connects == 0);
+  d.is_connection_reset_like = is_curl_connection_reset_like(job.result);
+  d.is_send_phase_error = (job.result == CURLE_SEND_ERROR);
+  d.http_status = resp.status;
+  d.expected_body_bytes = !req.body.empty()
+                              ? req.body.size()
+                              : (req.body_source ? req.body_size : 0);
+  d.request_bytes_sent =
+      job.request_size > 0 ? static_cast<uint64_t>(job.request_size) : 0;
+  uint64_t curl_ul =
+      job.size_upload > 0 ? static_cast<uint64_t>(job.size_upload) : 0;
+  d.upload_bytes_sent = std::max<uint64_t>(curl_ul, job.body_read_pos);
+  d.download_bytes_recv =
+      job.size_download > 0 ? static_cast<uint64_t>(job.size_download) : 0;
+  d.error_detail = err_detail;
+  return d;
+}
 
 int curl_xferinfo_cb(void *clientp, curl_off_t /*dltotal*/, curl_off_t dlnow,
                      curl_off_t /*ultotal*/, curl_off_t ulnow) {
@@ -420,6 +464,12 @@ int curl_seek_cb(void *userp, curl_off_t offset, int origin) {
       static_cast<uint64_t>(offset) > job->req->body_size) {
     return CURL_SEEKFUNC_CANTSEEK;
   }
+  if (job->req->method == HttpMethod::kPost && !job->req->idempotent_post &&
+      job->body_read_pos > 0) {
+    // Refuse libcurl internal rewind on a non-idempotent POST after body bytes
+    // have been consumed so libcurl cannot silently duplicate a committed POST.
+    return CURL_SEEKFUNC_CANTSEEK;
+  }
   job->body_read_pos = static_cast<uint64_t>(offset);
   return CURL_SEEKFUNC_OK;
 }
@@ -536,6 +586,8 @@ class CurlHttpTransport final : public IHttpTransport {
         slow_warn_requests_.load(std::memory_order_relaxed);
     st.slow_error_requests =
         slow_error_requests_.load(std::memory_order_relaxed);
+    st.stale_conn_retries =
+        stale_conn_retries_.load(std::memory_order_relaxed);
     return st;
   }
 
@@ -717,9 +769,21 @@ class CurlHttpTransport final : public IHttpTransport {
           long code = 0;
           long http_ver = 0;
           long redir_cnt = 0;
+          long num_conns = 0;
+          long req_sz = 0;
+          curl_off_t ul_bytes = 0;
+          curl_off_t dl_bytes = 0;
           curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code);
           curl_easy_getinfo(easy, CURLINFO_HTTP_VERSION, &http_ver);
           curl_easy_getinfo(easy, CURLINFO_REDIRECT_COUNT, &redir_cnt);
+          curl_easy_getinfo(easy, CURLINFO_NUM_CONNECTS, &num_conns);
+          curl_easy_getinfo(easy, CURLINFO_REQUEST_SIZE, &req_sz);
+#ifdef CURLINFO_SIZE_UPLOAD_T
+          curl_easy_getinfo(easy, CURLINFO_SIZE_UPLOAD_T, &ul_bytes);
+#endif
+#ifdef CURLINFO_SIZE_DOWNLOAD_T
+          curl_easy_getinfo(easy, CURLINFO_SIZE_DOWNLOAD_T, &dl_bytes);
+#endif
 #ifdef CURLINFO_EARLYDATA_SENT_T
           curl_off_t ed_sent = 0;
           if (curl_easy_getinfo(easy, CURLINFO_EARLYDATA_SENT_T, &ed_sent) ==
@@ -733,6 +797,10 @@ class CurlHttpTransport final : public IHttpTransport {
             job->resp->redirects_followed = static_cast<uint32_t>(redir_cnt);
           }
           job->http_version = http_ver;
+          job->num_connects = num_conns;
+          job->request_size = req_sz;
+          job->size_upload = ul_bytes;
+          job->size_download = dl_bytes;
           job->result = res;
         }
         curl_multi_remove_handle(multi, easy);
@@ -1171,7 +1239,8 @@ class CurlHttpTransport final : public IHttpTransport {
   CURL *build_easy(const HttpRequest &req, const std::string &partition_key,
                    RequestJob *job, EpollMultiState *ep_state,
                    struct curl_slist **headers_out,
-                   struct curl_slist **resolve_out) {
+                   struct curl_slist **resolve_out,
+                   bool force_fresh_connect = false) {
     CURL *easy = acquire_easy(partition_key);
     if (!easy) return nullptr;
     if (resolve_out) *resolve_out = nullptr;
@@ -1291,6 +1360,33 @@ class CurlHttpTransport final : public IHttpTransport {
       // connection while allowing large bulk data streams to open fresh lanes.
       const bool is_metadata_req = !is_bulk;
       curl_easy_setopt(easy, CURLOPT_PIPEWAIT, is_metadata_req ? 1L : 0L);
+    }
+    // Honor idle connection expiration and proactively rotate HTTP/3 (QUIC)
+    // connections before remote edge idle (~30s) or max-lifetime (~240s)
+    // CONNECTION_CLOSE sweeps trigger ngtcp2 ERR_DRAINING resets.
+    long max_age_sec = 0;
+    if (opts_.connection_idle_expiration_us > 0) {
+      max_age_sec = std::max<long>(
+          1L,
+          static_cast<long>(opts_.connection_idle_expiration_us / 1000000ULL));
+    }
+    if (negotiated_h3) {
+      constexpr long kHttp3MaxIdleAgeSec = 25L;
+      max_age_sec = (max_age_sec > 0)
+                        ? std::min<long>(max_age_sec, kHttp3MaxIdleAgeSec)
+                        : kHttp3MaxIdleAgeSec;
+#ifdef CURLOPT_MAXLIFETIME_CONN
+      constexpr long kHttp3MaxLifetimeSec = 180L;
+      curl_easy_setopt(easy, CURLOPT_MAXLIFETIME_CONN, kHttp3MaxLifetimeSec);
+#endif
+    }
+#ifdef CURLOPT_MAXAGE_CONN
+    if (max_age_sec > 0) {
+      curl_easy_setopt(easy, CURLOPT_MAXAGE_CONN, max_age_sec);
+    }
+#endif
+    if (force_fresh_connect) {
+      curl_easy_setopt(easy, CURLOPT_FRESH_CONNECT, 1L);
     }
     uint64_t eff_timeout_us =
         req.timeout_us > 0 ? req.timeout_us : opts_.timeout_us;
@@ -1518,6 +1614,60 @@ class CurlHttpTransport final : public IHttpTransport {
   }
 
   int send_once(const HttpRequest &req, HttpResponse &resp) {
+    for (int conn_attempt = 0; conn_attempt < 2; conn_attempt++) {
+      const bool force_fresh = (conn_attempt > 0);
+      if (force_fresh) {
+        resp.clear();
+        if (req.sink) req.sink->reset();
+      }
+      TransportErrorDisposition disp;
+      std::string errbuf_str;
+      CURLcode curl_res = CURLE_OK;
+      int r = send_once_attempt(req, resp, force_fresh, &disp, &errbuf_str,
+                                &curl_res);
+      if (r == 0) return 0;
+      disp.error_detail = errbuf_str;
+      const bool pre_send = is_unambiguous_pre_send_stale_conn_error(disp);
+      if (conn_attempt == 0 &&
+          !(req.cancel_token && req.cancel_token->is_cancelled())) {
+        const bool idempotent_req =
+            (req.method != HttpMethod::kPost || req.idempotent_post);
+        const bool can_retry_fresh =
+            pre_send ||
+            (idempotent_req && is_retryable_stale_reused_conn_error(disp));
+        if (can_retry_fresh) {
+          stale_conn_retries_.fetch_add(1, std::memory_order_relaxed);
+          {
+            DECLARE_METRIC_VALUE(cd_http_stale_conn_retry,
+                                 Metric::kInternalMetrics, 0, 0, 1);
+          }
+          LOG_INFO("curl http ` ` hit stale/draining pooled connection (`); retrying immediately with fresh connection",
+                   http_method_name(req.method), redact_http_url(req.url),
+                   errbuf_str.empty() ? curl_easy_strerror(curl_res)
+                                      : errbuf_str.c_str());
+          continue;
+        }
+      }
+      if (curl_res != CURLE_OK) {
+        LOG_WARN("curl http ` ` failed: ` (`) (errno `)",
+                 http_method_name(req.method), redact_http_url(req.url),
+                 curl_easy_strerror(curl_res), errbuf_str.c_str(), -r);
+      }
+      if (pre_send) {
+        resp.transport_pre_send_error = true;
+      }
+      return r;
+    }
+    return -EIO;
+  }
+
+  int send_once_attempt(const HttpRequest &req, HttpResponse &resp,
+                        bool force_fresh_connect,
+                        TransportErrorDisposition *disp_out,
+                        std::string *errbuf_out, CURLcode *curl_res_out) {
+    if (disp_out) *disp_out = TransportErrorDisposition{};
+    if (errbuf_out) errbuf_out->clear();
+    if (curl_res_out) *curl_res_out = CURLE_OK;
     if (req.cancel_token && req.cancel_token->is_cancelled()) {
       return -ECANCELED;
     }
@@ -1593,7 +1743,7 @@ class CurlHttpTransport final : public IHttpTransport {
     job->easy =
         build_easy(req, easy_partition_key, job.get(),
                    can_use_shard ? &shard->ep : &fallback->ep, &hdrs,
-                   &resolve_list);
+                   &resolve_list, force_fresh_connect);
     if (!job->easy) return -ENOMEM;
 
     struct EasyGuard {
@@ -1627,9 +1777,21 @@ class CurlHttpTransport final : public IHttpTransport {
             long code = 0;
             long http_ver = 0;
             long redir_cnt = 0;
+            long num_conns = 0;
+            long req_sz = 0;
+            curl_off_t ul_bytes = 0;
+            curl_off_t dl_bytes = 0;
             curl_easy_getinfo(job->easy, CURLINFO_RESPONSE_CODE, &code);
             curl_easy_getinfo(job->easy, CURLINFO_HTTP_VERSION, &http_ver);
             curl_easy_getinfo(job->easy, CURLINFO_REDIRECT_COUNT, &redir_cnt);
+            curl_easy_getinfo(job->easy, CURLINFO_NUM_CONNECTS, &num_conns);
+            curl_easy_getinfo(job->easy, CURLINFO_REQUEST_SIZE, &req_sz);
+#ifdef CURLINFO_SIZE_UPLOAD_T
+            curl_easy_getinfo(job->easy, CURLINFO_SIZE_UPLOAD_T, &ul_bytes);
+#endif
+#ifdef CURLINFO_SIZE_DOWNLOAD_T
+            curl_easy_getinfo(job->easy, CURLINFO_SIZE_DOWNLOAD_T, &dl_bytes);
+#endif
 #ifdef CURLINFO_EARLYDATA_SENT_T
             curl_off_t ed_sent = 0;
             if (curl_easy_getinfo(job->easy, CURLINFO_EARLYDATA_SENT_T,
@@ -1643,6 +1805,10 @@ class CurlHttpTransport final : public IHttpTransport {
               resp.redirects_followed = static_cast<uint32_t>(redir_cnt);
             }
             job->http_version = http_ver;
+            job->num_connects = num_conns;
+            job->request_size = req_sz;
+            job->size_upload = ul_bytes;
+            job->size_download = dl_bytes;
             job->result = msg->data.result;
             *done_out = true;
           }
@@ -1723,9 +1889,13 @@ class CurlHttpTransport final : public IHttpTransport {
       if (job->body_err < 0) return job->body_err;
       if (job->result != CURLE_OK) {
         int e = curl_code_to_errno(job->result);
-        LOG_WARN("curl http ` ` failed: ` (`) (errno `)",
-                 http_method_name(req.method), redact_http_url(req.url),
-                 curl_easy_strerror(job->result), job->errbuf, -e);
+        if (errbuf_out) *errbuf_out = job->errbuf;
+        if (curl_res_out) *curl_res_out = job->result;
+        if (disp_out) {
+          *disp_out = build_error_disposition(
+              req, resp, *job,
+              errbuf_out ? std::string_view(*errbuf_out) : std::string_view());
+        }
         return e;
       }
       record_stats(job->http_version, job->early_data_sent);
@@ -1851,9 +2021,13 @@ class CurlHttpTransport final : public IHttpTransport {
     if (job->body_err < 0) return job->body_err;
     if (job->result != CURLE_OK) {
       int e = curl_code_to_errno(job->result);
-      LOG_WARN("curl http ` ` failed: ` (`) (errno `)",
-               http_method_name(req.method), redact_http_url(req.url),
-               curl_easy_strerror(job->result), job->errbuf, -e);
+      if (errbuf_out) *errbuf_out = job->errbuf;
+      if (curl_res_out) *curl_res_out = job->result;
+      if (disp_out) {
+        *disp_out = build_error_disposition(
+            req, resp, *job,
+            errbuf_out ? std::string_view(*errbuf_out) : std::string_view());
+      }
       return e;
     }
     record_stats(job->http_version, job->early_data_sent);
@@ -1887,6 +2061,7 @@ class CurlHttpTransport final : public IHttpTransport {
   std::atomic<uint64_t> dns_resolve_feed_hits_{0};
   std::atomic<uint64_t> slow_warn_requests_{0};
   std::atomic<uint64_t> slow_error_requests_{0};
+  std::atomic<uint64_t> stale_conn_retries_{0};
 };
 
 }  // namespace

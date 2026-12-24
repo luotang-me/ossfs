@@ -375,6 +375,10 @@ struct HttpResponse {
   uint64_t sink_bytes = 0;
   // Number of HTTP 3xx redirect hops automatically followed by the transport.
   uint32_t redirects_followed = 0;
+  // Set by transports when a negative-errno failure unambiguously occurred on
+  // a stale/draining pooled connection before the remote server could have
+  // committed the request, making retry safe even on non-idempotent POSTs.
+  bool transport_pre_send_error = false;
 
   // Case-insensitive header lookup. Returns an empty view when absent.
   std::string_view header(std::string_view name) const;
@@ -391,6 +395,7 @@ struct HttpResponse {
     body.clear();
     sink_bytes = 0;
     redirects_followed = 0;
+    transport_pre_send_error = false;
   }
 };
 
@@ -411,7 +416,69 @@ struct HttpTransportStats {
   uint64_t early_data_requests = 0;
   uint64_t slow_warn_requests = 0;   // >= 500ms
   uint64_t slow_error_requests = 0;  // >= 2000ms
+  uint64_t stale_conn_retries = 0;   // immediate fresh-connect retries
 };
+
+// Snapshot of a failed HTTP transport attempt used to decide whether a
+// connection-reset error came from a stale/draining pooled connection and
+// whether retrying on a fresh connection is guaranteed duplicate-free.
+struct TransportErrorDisposition {
+  bool connection_reused = false;         // CURLINFO_NUM_CONNECTS == 0
+  bool is_connection_reset_like = false;  // SEND/RECV/GOT_NOTHING/HTTP2/HTTP3
+  bool is_send_phase_error = false;       // CURLE_SEND_ERROR
+  int http_status = 0;                    // CURLINFO_RESPONSE_CODE
+  uint64_t expected_body_bytes = 0;       // req.body.size() or req.body_size
+  uint64_t request_bytes_sent = 0;        // CURLINFO_REQUEST_SIZE
+  uint64_t upload_bytes_sent = 0;         // max(CURLINFO_SIZE_UPLOAD_T, read_pos)
+  uint64_t download_bytes_recv = 0;       // CURLINFO_SIZE_DOWNLOAD_T
+  std::string_view error_detail;          // transport errbuf
+};
+
+inline bool is_quic_draining_send_error(const TransportErrorDisposition &d) {
+  if (!d.is_send_phase_error || d.http_status != 0 ||
+      d.download_bytes_recv != 0) {
+    return false;
+  }
+  if (d.error_detail.find("ngtcp2_conn_writev_stream") ==
+      std::string_view::npos) {
+    return false;
+  }
+  return d.error_detail.find("ERR_DRAINING") != std::string_view::npos ||
+         d.error_detail.find("ERR_CLOSING") != std::string_view::npos ||
+         d.error_detail.find("ERR_IDLE_CLOSE") != std::string_view::npos;
+}
+
+// Strict duplicate-free predicate for non-idempotent requests (e.g. POST
+// without pre-generated IDs): true ONLY when a reused pooled connection failed
+// with zero response bytes AND either zero request/body bytes were sent OR
+// ngtcp2 rejected stream transmission locally due to QUIC draining/closing
+// before the full request body could have been sent.
+inline bool is_unambiguous_pre_send_stale_conn_error(
+    const TransportErrorDisposition &d) {
+  if (!d.connection_reused || !d.is_connection_reset_like ||
+      d.http_status != 0 || d.download_bytes_recv != 0) {
+    return false;
+  }
+  if (d.request_bytes_sent == 0 && d.upload_bytes_sent == 0) {
+    return true;
+  }
+  if (is_quic_draining_send_error(d) &&
+      (d.upload_bytes_sent == 0 ||
+       (d.expected_body_bytes > 0 &&
+        d.upload_bytes_sent < d.expected_body_bytes))) {
+    return true;
+  }
+  return false;
+}
+
+// Predicate for idempotent requests (GET/HEAD/PUT/PATCH/DELETE or POST with
+// idempotent_post=true): true whenever a reused pooled connection reset or
+// drained before any HTTP response arrived.
+inline bool is_retryable_stale_reused_conn_error(
+    const TransportErrorDisposition &d) {
+  return d.connection_reused && d.is_connection_reset_like &&
+         d.http_status == 0 && d.download_bytes_recv == 0;
+}
 
 // P30 (P1): Tiered HTTP slow-request thresholds & DeleteObject deadline clamp.
 inline constexpr uint64_t kHttpSlowWarnUs = 500ULL * 1000;

@@ -118,6 +118,7 @@ int GoogleDriveApi::remove_batch(const std::vector<DriveItem> &items) {
 
     HttpRequest req;
     req.method = HttpMethod::kPost;
+    req.idempotent_post = true;
     req.url = batch_url;
     req.add_header("Content-Type", "multipart/mixed; boundary=" + boundary);
     req.accept_gzip = true;

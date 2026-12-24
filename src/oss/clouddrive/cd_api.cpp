@@ -1343,11 +1343,20 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       if (adaptive_conc_ && r != -ECANCELED) {
         adaptive_conc_->on_error();
       }
+      // Unambiguous pre-send transport failures (e.g., stale/draining pooled
+      // QUIC/HTTP2/TCP connection rejected before committing on the wire)
+      // guarantee zero server-side side effects, symmetric with HTTP 429
+      // rate-limit rejections, so retrying is safe even for non-idempotent POSTs.
+      const bool pre_send_safe = resp.transport_pre_send_error;
       const bool post_ambiguous_net_err =
+          !pre_send_safe &&
           (req.method == HttpMethod::kPost && !req.idempotent_post &&
-           (!req.body.empty() || req.body_size > 0 || req.body_source != nullptr));
-      if (allow_retry && !post_ambiguous_net_err &&
-          attempt < retry_.max_attempts && is_retryable_errno(r)) {
+           (!req.body.empty() || req.body_size > 0 ||
+            req.body_source != nullptr));
+      const bool can_retry_net =
+          pre_send_safe || (allow_retry && !post_ambiguous_net_err);
+      if (can_retry_net && attempt < retry_.max_attempts &&
+          is_retryable_errno(r)) {
         uint64_t delay = retry_.delay_us(attempt);
         {
           DECLARE_METRIC_VALUE(cd_api_retry, Metric::kOssMetrics, delay, 0, 1);

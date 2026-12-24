@@ -1168,6 +1168,7 @@ int GoogleDriveApi::revalidate_batch(const std::vector<DriveItem> &items,
 
     HttpRequest req;
     req.method = HttpMethod::kPost;
+    req.idempotent_post = true;
     req.url = batch_url;
     req.add_header("Content-Type", "multipart/mixed; boundary=" + boundary);
     req.accept_gzip = true;
@@ -1444,6 +1445,7 @@ void GoogleDriveApi::hydrate_shortcuts_batch(std::vector<DriveItem> *items) {
 
       HttpRequest req;
       req.method = HttpMethod::kPost;
+      req.idempotent_post = true;
       req.url = batch_url;
       req.add_header("Content-Type", "multipart/mixed; boundary=" + boundary);
       req.accept_gzip = true;
@@ -2284,13 +2286,15 @@ int GoogleDriveApi::multipart_upload(const std::string &parent_id,
                                      DriveItem *out,
                                      std::string_view import_mime,
                                      const CancelTokenPtr &cancel,
-                                     std::string_view mime_name) {
+                                     std::string_view mime_name,
+                                     bool *used_idempotent_id_out) {
   std::string rname = to_remote_name(name);
   std::string boundary = random_boundary();
   std::string inferred =
       infer_mime_type(mime_name.empty() ? name : mime_name);
   std::string now_iso = format_rfc3339_utc(time(nullptr));
   std::string gen_id = acquire_generated_id();
+  if (used_idempotent_id_out) *used_idempotent_id_out = !gen_id.empty();
   std::string meta = "{\"name\":\"" + json_escape(rname) + "\",\"parents\":[\"" +
                      json_escape(parent_id) + "\"],\"modifiedTime\":\"" +
                      now_iso + "\",\"createdTime\":\"" + now_iso + "\"";
@@ -2395,12 +2399,81 @@ int GoogleDriveApi::upload_new(const std::string &parent_id,
         std::min<uint64_t>(kSimpleUploadLimit, cfg_.upload_cutoff),
         cfg_.upload_chunk_size);
     if (src->size() <= simple_limit) {
+      auto is_transient_upload_net_error = [](int e) {
+        return e == -ECONNRESET || e == -EPIPE || e == -ECONNABORTED ||
+               e == -ETIMEDOUT || e == -ECONNREFUSED;
+      };
+      bool used_idempotent_id = false;
       rr = multipart_upload(parent_id, remote_name, src, out, import_mime,
-                            cancel, name);
+                            cancel, name, &used_idempotent_id);
+      if (!used_idempotent_id && is_transient_upload_net_error(rr)) {
+        // Non-idempotent POST multipart_upload (when use_generate_ids is false)
+        // cannot be blindly retried inside CloudApiBase without risking
+        // duplicate files on Google Drive. Disambiguate against remote state
+        // before retrying: if absent, retry safely; if already committed,
+        // verify size/hash and adopt (or replace in-place if mismatched).
+        for (int retry = 0; retry < 2 && is_transient_upload_net_error(rr);
+             retry++) {
+          if (cancel && cancel->is_cancelled()) {
+            rr = -ECANCELED;
+            break;
+          }
+          const uint64_t delay_us = (retry == 0 ? 150ULL : 500ULL) * 1000ULL;
+          if (!sleep_us_cancelable(delay_us, cancel)) {
+            rr = -ECANCELED;
+            break;
+          }
+          std::vector<DriveItem> matches;
+          int fr = find_children(parent_id, lookup_name, &matches);
+          if (fr != 0) {
+            break;
+          }
+          std::vector<DriveItem> file_matches;
+          for (auto &m : matches) {
+            if (!m.is_dir) file_matches.push_back(std::move(m));
+          }
+          if (file_matches.size() == 1) {
+            const DriveItem &existing = file_matches[0];
+            const bool has_remote_hash =
+                !existing.skip_checksum &&
+                (is_hex_md5(existing.content_hash) ||
+                 is_hex_sha1(existing.sha1_hash) ||
+                 is_hex_sha256(existing.sha256_hash));
+            const bool can_adopt =
+                !is_import && existing.size == src->size() &&
+                (src->size() == 0 ||
+                 (has_remote_hash && !cfg_.skip_hash_check &&
+                  cfg_.hash_type != "none" &&
+                  verify_upload_hash(name, src, existing) == 0));
+            if (can_adopt) {
+              LOG_INFO("gdrive multipart_upload recovered already-committed file ` (id=`) after transient net error `",
+                       name, existing.id, -rr);
+              *out = existing;
+              rr = 0;
+              break;
+            }
+            LOG_WARN("gdrive multipart_upload found existing/partial file ` (id=`) after transient net error `; replacing in-place",
+                     name, existing.id, -rr);
+            rr = upload_replace(existing, src, out, state);
+            break;
+          }
+          if (!file_matches.empty()) {
+            // Multiple pre-existing duplicates in parent folder: do not guess.
+            break;
+          }
+          LOG_WARN("gdrive multipart_upload for ` failed with errno ` and remote check confirmed absent; retrying (attempt `)",
+                   name, -rr, retry + 1);
+          rr = multipart_upload(parent_id, remote_name, src, out, import_mime,
+                                cancel, name, &used_idempotent_id);
+        }
+      }
     } else {
       for (int session_try = 0; session_try < 2; session_try++) {
         HttpRequest req;
         req.method = HttpMethod::kPost;
+        // Initiating a resumable upload session allocates no visible Drive file
+        // until chunk PUTs complete, so transport/API retry is duplicate-free.
+        req.idempotent_post = true;
         req.url = cfg_.upload_base_url + "/files?uploadType=resumable&fields=" +
                   url_encode(fields_) + "&" + kAllDrives + upload_extra_params();
         attach_resource_keys(req, {parent_id});
