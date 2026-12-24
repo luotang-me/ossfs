@@ -25,41 +25,52 @@
 
 namespace SSLProbe {
 
-inline bool setup_ssl_env() {
-  const char *env_name = "SSL_CERT_FILE";
-  const char *current_val = std::getenv(env_name);
-
-  if (current_val) {
-    std::filesystem::path p(current_val);
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(p, ec) && !ec) {
-      return true;
-    }
+  // P30 (P1): Unified 9-path multi-distro CA bundle list shared with cd_http.cpp.
+  inline const std::vector<std::string_view> &default_ca_bundle_paths() {
+    static const std::vector<std::string_view> paths = {
+        "/etc/ssl/certs/ca-certificates.crt",                  // Debian, Ubuntu, Gentoo
+        "/etc/pki/tls/certs/ca-bundle.crt",                    // RHEL, CentOS, Fedora
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",   // RHEL7+/CentOS7+/Rocky
+        "/etc/ssl/ca-bundle.pem",                              // OpenSUSE
+        "/etc/pki/tls/cacert.pem",                             // RHEL/CentOS legacy
+        "/etc/ssl/cert.pem",                                   // Alpine, Arch, macOS
+        "/var/lib/ca-certificates/ca-bundle.pem",              // OpenSUSE Tumbleweed
+        "/etc/ca-certificates/extracted/tls-ca-bundle.pem",    // Arch/Manjaro
+        "/usr/share/ca-certificates/cacert.pem",               // Fallback CA store
+    };
+    return paths;
   }
 
-  static const std::vector<std::string_view> paths = {
-      "/etc/ssl/certs/ca-certificates.crt",     // Debian, Ubuntu, Gentoo
-      "/etc/pki/tls/certs/ca-bundle.crt",       // RHEL, CentOS, Fedora
-      "/etc/ssl/ca-bundle.pem",                 // OpenSUSE
-      "/etc/pki/tls/cacert.pem",                // RHEL/CentOS
-      "/etc/ssl/cert.pem",                      // Alpine Linux, Arch Linux
-      "/var/lib/ca-certificates/ca-bundle.pem"  // OpenSUSE Tumbleweed
-  };
+  inline bool setup_ssl_env_impl() {
+    const char *env_name = "SSL_CERT_FILE";
+    const char *current_val = std::getenv(env_name);
 
-  for (const auto path_str : paths) {
-    std::filesystem::path p(path_str);
-    std::error_code ec;
-
-    if (std::filesystem::is_regular_file(p, ec) && !ec) {
-      if (setenv(env_name, p.string().c_str(), 1) == 0) {
+    if (current_val) {
+      std::filesystem::path p(current_val);
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(p, ec) && !ec) {
         return true;
-      } else {
-        return false;
       }
     }
+
+    for (const auto path_str : default_ca_bundle_paths()) {
+      std::filesystem::path p(path_str);
+      std::error_code ec;
+
+      if (std::filesystem::is_regular_file(p, ec) && !ec) {
+        if (setenv(env_name, p.string().c_str(), 1) == 0) {
+          return true;
+        } else {
+          return false;
+        }
+      }
+    }
+
+    return false;
   }
 
-  return false;
+inline bool setup_ssl_env() {
+  return setup_ssl_env_impl();
 }
 
 }  // namespace SSLProbe

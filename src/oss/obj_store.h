@@ -189,6 +189,8 @@ class RawObjHandle {
 
 bool is_hdfs_endpoint(std::string_view endpoint);
 
+struct OssStoreSharedState;
+
 struct ObjStoreOptions : public photon::objstore_from_photon::ClientOptions {
   std::string prefix;
   bool use_list_obj_v2 = true;
@@ -199,7 +201,9 @@ struct ObjStoreOptions : public photon::objstore_from_photon::ClientOptions {
   std::string hdfs_client_options;
   std::string cloud_drive_config_path;
   std::string cloud_drive_journal_dir;
+  uint64_t fast_fail_sec = 0;
   std::shared_ptr<clouddrive::CloudDriveShared> cloud_drive_shared;
+  std::shared_ptr<OssStoreSharedState> oss_shared_state;
 
   // Append a key=value to hdfs_client_options (comma-separated).
   // If overwrite is false (default) and the key already exists, skip.
@@ -271,6 +275,10 @@ class IObjStore {
                                const CredsMeta &meta) = 0;
 
   virtual void set_creds_refresh_handler(std::function<int(uint64_t)>) {}
+
+  // P29 (P0-18): Bind per-mount SharedPrefetchPool spill callbacks cleanly so
+  // concurrent mounts never clobber a single global callback slot.
+  virtual void set_prefetch_mount_id(uint64_t /*mount_id*/) {}
 
   virtual const ObjStoreOptions &get_options() const = 0;
 
@@ -412,6 +420,46 @@ class IObjStore {
                                int part_number,
                                uint64_t *crc64_out = nullptr) = 0;
 
+  // P33-5: Associate an expected base object ETag (`CopySourceIfMatch`) with
+  // an active multipart upload context so upload_part_copy rejects concurrent
+  // external object replacement atomically.
+  virtual void set_mpu_copy_source_etag(void *context,
+                                        std::string expected_etag) {
+    (void)context;
+    (void)expected_etag;
+  }
+
+  // P33-6: Record/guard part generation for background pre-uploads so a stale
+  // pre-upload completion can never overwrite a newer part ETag.
+  virtual bool try_commit_multipart_part_etag(void *context, int part_number,
+                                              uint64_t expected_gen,
+                                              const std::string &etag,
+                                              uint64_t size) {
+    (void)context;
+    (void)part_number;
+    (void)expected_gen;
+    (void)etag;
+    (void)size;
+    return true;
+  }
+  virtual void bump_multipart_part_generation(void *context, int part_number) {
+    (void)context;
+    (void)part_number;
+  }
+  virtual uint64_t get_multipart_part_generation(void *context,
+                                                 int part_number) const {
+    (void)context;
+    (void)part_number;
+    return 0;
+  }
+
+  // P33-10: Synchronously drain any queued async metadata writeback for `path`
+  // (required by POSIX fsync(2) metadata durability semantics).
+  virtual int drain_metadata_writeback(std::string_view path) {
+    (void)path;
+    return 0;
+  }
+
   virtual int complete_multipart_upload(void *context, uint64_t *expected_crc64,
                                         std::string *etag = nullptr) = 0;
 
@@ -518,6 +566,28 @@ class IObjStore {
 
   virtual int set_times(std::string_view path, int64_t mtime_ms,
                         int64_t atime_ms) {
+    return -ENOSYS;
+  }
+
+  // P34-2: Coalesced single-RPC metadata update (mode + owner + times + xattrs)
+  // eliminating 5x serial S3 CopyObject self-copies on flush() and setattr().
+  struct BatchMetaUpdate {
+    bool has_mode = false;
+    mode_t mode = 0;
+    bool has_owner = false;
+    uid_t uid = 0;
+    gid_t gid = 0;
+    int owner_flags = 0;  // kSetUid | kSetGid
+    bool has_times = false;
+    int64_t mtime_ms = -1;
+    int64_t atime_ms = 0;
+    std::vector<std::pair<std::string, std::string>> xattr_sets;
+    std::vector<std::string> xattr_removes;
+  };
+  virtual int batch_set_meta(std::string_view path,
+                             const BatchMetaUpdate &upd) {
+    (void)path;
+    (void)upd;
     return -ENOSYS;
   }
 

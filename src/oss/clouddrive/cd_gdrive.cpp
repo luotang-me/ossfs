@@ -30,6 +30,8 @@
 #include <photon/thread/thread11.h>
 #include <strings.h>
 
+#include "common/utils.h"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -467,10 +469,8 @@ void erase_gd_export_cache_locked(CloudProviderShared *ps,
 }
 
 std::string random_boundary() {
-  thread_local std::mt19937_64 rng([]() {
-    std::random_device rd;
-    return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
-  }());
+  // P29 (NEW-P0-8): Avoid raw std::random_device (throws on EMFILE).
+  thread_local std::mt19937_64 rng(safe_random_seed());
   static const char kHex[] = "0123456789abcdef";
   uint64_t a = rng();
   uint64_t b = rng();

@@ -10,7 +10,7 @@ Usage:
   inject_ctl_fault.sh --socket <uds_path> <action> [args...]
 
 Actions:
-  failpoint-set <name> <errno|delay_ms> <val> [times]
+  failpoint-set <name> <errno|delay|delay_ms> <val> [times]
   failpoint-clear
   failpoint-status
   qos-readonly-on
@@ -48,8 +48,15 @@ shift
 
 case "$ACTION" in
   failpoint-set)
-    [ $# -ge 3 ] || { echo "ERROR: failpoint-set requires <name> <errno|delay_ms> <val> [times]" >&2; exit 2; }
-    exec "$BIN" admin --socket "$SOCK" cd-failpoint set "$@"
+    [ $# -ge 3 ] || { echo "ERROR: failpoint-set requires <name> <errno|delay|delay_ms> <val> [times]" >&2; exit 2; }
+    FP_NAME="$1"
+    FP_KIND="$2"
+    shift 2
+    # P31: Unify `delay` and `delay_ms` across both UDS endpoints.
+    if [ "$FP_KIND" = "delay" ]; then
+      FP_KIND="delay_ms"
+    fi
+    exec "$BIN" admin --socket "$SOCK" cd-failpoint set "$FP_NAME" "$FP_KIND" "$@"
     ;;
   failpoint-clear)
     exec "$BIN" admin --socket "$SOCK" cd-failpoint clear

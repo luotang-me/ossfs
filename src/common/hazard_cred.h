@@ -36,6 +36,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace OssFileSystem {
@@ -305,6 +306,11 @@ class HazardCredentialStore {
     auto take_string_field = [&](std::initializer_list<const char *> keys,
                                  std::string *out,
                                  bool *bad_type) -> bool {
+      // P33-18: Inspect ALL key aliases and reject conflicting values instead
+      // of silently picking the first alias.
+      bool found = false;
+      std::string first_val;
+      const char *first_key = nullptr;
       for (const char *k : keys) {
         auto it = fields.find(k);
         if (it == fields.end()) continue;
@@ -316,10 +322,21 @@ class HazardCredentialStore {
           }
           return false;
         }
-        *out = it->second.second;
-        return true;
+        if (!found) {
+          found = true;
+          first_val = it->second.second;
+          first_key = k;
+        } else if (it->second.second != first_val) {
+          if (bad_type) *bad_type = true;
+          if (err_out) {
+            *err_out = std::string("conflicting credential aliases '") +
+                       first_key + "' and '" + k + "'";
+          }
+          return false;
+        }
       }
-      return false;
+      if (found && out) *out = std::move(first_val);
+      return found;
     };
 
     std::string ak, sk, st;
@@ -513,9 +530,14 @@ class HazardCredentialStore {
           ++pos;
           return true;
         }
+        std::unordered_set<std::string> nested_keys;
         while (true) {
           skip_ws();
-          if (!parse_str(nullptr)) return false;
+          std::string nk;
+          if (!parse_str(&nk)) return false;
+          if (!nested_keys.insert(nk).second) {
+            return fail("duplicate JSON key in nested object");
+          }
           skip_ws();
           if (pos >= s.size() || s[pos] != ':') return fail("expected ':'");
           ++pos;
@@ -600,10 +622,16 @@ class HazardCredentialStore {
       skip_ws();
       return (pos == s.size()) ? true : fail("trailing tokens after '}'");
     }
+    std::unordered_set<std::string> seen_keys;
     while (true) {
       skip_ws();
       std::string k;
       if (!parse_str(&k)) return false;
+      // P33-18 (TosFuse CheckDuplicateKeys): Reject duplicate JSON keys so
+      // malformed/tampered credential JSON cannot silently shadow earlier keys.
+      if (!seen_keys.insert(k).second) {
+        return fail("duplicate JSON key");
+      }
       skip_ws();
       if (pos >= s.size() || s[pos] != ':') return fail("expected ':'");
       ++pos;

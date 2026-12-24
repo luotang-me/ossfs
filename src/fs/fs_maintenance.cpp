@@ -210,7 +210,7 @@ int OssFs::prune_kernel_inodes(size_t max_count) {
           if (fi->is_dirty || fi->open_ref_cnt > 0) continue;
         } else if (inode->is_dir()) {
           const auto *di = static_cast<const DirInode *>(inode);
-          if (!di->children.empty() || !di->alias_children.empty()) continue;
+          if (!di->children.empty() || !di->alias_children_empty()) continue;
         }
         Candidate c;
         c.nodeid = inode->nodeid;
@@ -251,7 +251,7 @@ int OssFs::prune_kernel_inodes(size_t max_count) {
         if (fi->is_dirty || fi->open_ref_cnt > 0) continue;
       } else if (inode->is_dir()) {
         const auto *di = static_cast<const DirInode *>(inode);
-        if (!di->children.empty() || !di->alias_children.empty()) continue;
+        if (!di->children.empty() || !di->alias_children_empty()) continue;
       }
       candidates.push_back(inode->nodeid);
       if (candidates.size() >= max_count) break;
@@ -596,8 +596,23 @@ void OssFs::invalidate_cloud_drive_paths(
         Inode *inode = kv.second;
         if (!inode || inode->nodeid == kMountPointNodeId) continue;
         if (seen_nodeids.insert(inode->nodeid).second) {
-          targets.push_back(
-              {inode->parent_nodeid, inode->nodeid, inode->name, ""});
+          // P29 (P0-17): Reconstruct canonical full path under `inodes_map_lck_`
+          // so `evict_inode_cache()` receives the exact cache key on full_reset
+          // instead of bare filename `fi->name`!
+          std::vector<std::string_view> comps;
+          size_t depth = 0;
+          for (Inode *cur = inode;
+               cur && cur->nodeid != kMountPointNodeId && depth < 512;
+               cur = cur->parent, ++depth) {
+            comps.push_back(cur->name);
+          }
+          std::string reconstructed = "/";
+          for (auto cit = comps.rbegin(); cit != comps.rend(); ++cit) {
+            if (reconstructed.size() > 1) reconstructed.push_back('/');
+            reconstructed.append(cit->data(), cit->size());
+          }
+          targets.push_back({inode->parent_nodeid, inode->nodeid, inode->name,
+                             std::move(reconstructed)});
         }
       }
     } else {
@@ -680,6 +695,10 @@ void OssFs::invalidate_cloud_drive_paths(
       {
         std::unique_lock<std::shared_mutex> wl(ref.inode->inode_lock);
         ref.inode->attr_time = 0;
+        // P29 (P0-17): Clear xattr empty fast-path hints AND per-node xattr
+        // cache across ALL invalidated targets (including directories/symlinks)!
+        ref.inode->clear_xattr_empty_hints();
+        xattr_cache_.invalidate_node(t.nodeid);
         if (ref.inode->is_dir()) {
           is_dir = true;
           auto *di = static_cast<DirInode *>(ref.inode);
@@ -1051,6 +1070,68 @@ int OssFs::flush_all_dirty_inodes() {
   return first_err;
 }
 
+int OssFs::sync_dirty_inodes_bounded(uint64_t budget_ms,
+                                     uint64_t *flushed_out,
+                                     uint64_t *remaining_out) {
+  if (flushed_out) *flushed_out = 0;
+  if (remaining_out) *remaining_out = 0;
+  if (is_hdfs_mode() || options_.readonly) return 0;
+  auto dirty_ids = get_dirty_and_write_pt_nodeids();
+  if (dirty_ids.empty()) return 0;
+
+  const auto deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(std::max<uint64_t>(1, budget_ms));
+  const bool random_mode = (write_mode() == WriteMode::Random);
+  int first_err = 0;
+  uint64_t flushed = 0;
+  size_t processed = 0;
+  for (; processed < dirty_ids.size(); ++processed) {
+    if (processed > 0 && std::chrono::steady_clock::now() >= deadline) {
+      break;
+    }
+    uint64_t nodeid = dirty_ids[processed];
+    InodeRef ref = get_inode_ref(nodeid, InodeRefPathType::kPathTypeRead);
+    DEFER(return_inode_ref(ref));
+    if (!ref.inode || ref.inode->is_stale || !ref.inode->is_file()) continue;
+
+    FileInode *finode = static_cast<FileInode *>(ref.inode);
+    std::unique_lock<std::shared_mutex> wl(finode->inode_lock, std::try_to_lock);
+    if (!wl.owns_lock()) continue;
+    if (finode->is_unlinked_tmpfile) continue;
+    int r = 0;
+    bool did_flush = false;
+    if (!random_mode && finode->dirty_fh) {
+      r = finode->dirty_fh->fdatasync_lock_held();
+      did_flush = true;
+    } else if (random_mode && finode->rw_ctx &&
+               (finode->is_dirty ||
+                finode->rw_ctx->write_passthrough_active)) {
+      if (!ref.inode_path.empty() &&
+          finode->rw_ctx->upload_path != ref.inode_path) {
+        finode->rw_ctx->upload_path = ref.inode_path;
+      }
+      auto writer = create_oss_writer(this, finode->rw_ctx->upload_path, finode,
+                                      /*flags=*/0);
+      r = writer->open();
+      if (r == 0) {
+        DEFER(writer->close());
+        r = writer->flush();
+      }
+      did_flush = true;
+    }
+    if (r < 0 && first_err == 0) {
+      first_err = r;
+    } else if (did_flush && r == 0) {
+      flushed++;
+    }
+  }
+  const auto still_dirty = get_dirty_and_write_pt_nodeids();
+  if (flushed_out) *flushed_out = flushed;
+  if (remaining_out) *remaining_out = still_dirty.size();
+  return first_err;
+}
+
 void OssFs::export_upgrade_inodes(
     std::vector<UpgradeInodeSnapshot> *out_inodes, uint64_t *out_next_nodeid) {
   if (out_inodes) out_inodes->clear();
@@ -1188,13 +1269,14 @@ size_t OssFs::import_upgrade_inodes(
       for (const auto &kv : s.retained_xattrs) {
         rm->xattrs[kv.first] = kv.second;
       }
-      inode->retained_meta = std::move(rm);
+      inode->set_retained_meta(std::move(rm));
       inode->is_stale = true;
     }
     if (!s.is_hidden && !s.is_unlinked_tmpfile && !s.has_retained_meta) {
       parent_dir->add_child_node(inode);
     }
-    global_inodes_map_[s.nodeid] = inode;
+    // P29 (P0-16): Account upgrade-restored inodes in NodeTableBudget.
+    add_new_inode_to_global_map(inode);
     max_next = std::max(max_next, s.nodeid + 1);
     restored++;
   }

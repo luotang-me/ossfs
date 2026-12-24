@@ -20,7 +20,10 @@
 
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 
 namespace OssFileSystem {
 namespace Metric {
@@ -34,11 +37,37 @@ void unregister_extra_metrics_provider(uint64_t id);
 // Renders the Prometheus exposition text served at /metrics.
 std::string format_prometheus_metrics();
 
+// P31: 1-second TTL cached Prometheus exposition text for HTTP /metrics scrape
+// storm protection (ttl_ms == 0 bypasses cache).
+std::string format_prometheus_metrics_cached(uint64_t ttl_ms = 1000);
+
+// P31: Prometheus label value escaping (`\`, `"`, `\n`).
+std::string escape_prom_label_value(std::string_view raw);
+
+// P31: Dynamic high-cardinality label folding guard (caps unique values per
+// dimension and folds overflow into "__other__").
+class DynamicCardinalityGuard {
+ public:
+  explicit DynamicCardinalityGuard(size_t max_cardinality = 64)
+      : max_cardinality_(max_cardinality > 0 ? max_cardinality : 64) {}
+
+  std::string fold(std::string_view value);
+  size_t active_cardinality() const;
+  uint64_t folded_overflow_count() const;
+
+ private:
+  size_t max_cardinality_;
+  mutable std::mutex mu_;
+  std::unordered_set<std::string> seen_;
+  uint64_t folded_count_ = 0;
+};
+
 // P25 (P2-1): Records real FUSE/VirtioFS/S3 op latency into the lock-free
 // TlsSampleRing32 -> ShardedLatencyHistogram and MetricSeriesTtlRegistry
 // (using compile-time MetricTagSchemaFor sanitization).
 void record_fuse_op_latency_us(const char *op, const char *transport,
                                uint64_t latency_us, int err = 0);
+uint64_t fuse_op_series_overflow_count();
 
 class MetricHandler : public photon::net::http::HTTPHandler {
  public:

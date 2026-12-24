@@ -118,25 +118,79 @@ struct Attribute {
 };
 
 // Posix extended attributes (mode/uid/gid/atime/ctime/rdev).
+// P30 (P1): Explicit `uid_set`/`gid_set` preserve explicit `uid=0`/`gid=0`
+// (root) distinctly from "unset / inherit mount default".
 struct PosixExtAttr {
   mode_t mode = 0;
+  bool mode_set = false;
   uid_t uid = 0;
   gid_t gid = 0;
+  bool uid_set = false;
+  bool gid_set = false;
   dev_t rdev = 0;
   struct timespec atime = {};
   struct timespec ctime = {};
   bool has_ctime = false;
 };
 
-// P20 (P0-10): Snapshot of stat + xattrs + symlink target retained on an open
-// inode after unlink() so POSIX fstat/fchmod/fchown/futimens/f*xattr/readlink
-// continue working cleanly until the last open fd is released.
+// P20 (P0-10) + P33-10 + P36: Snapshot of stat + xattrs + symlink target
+// retained on an open/O_PATH inode after unlink() with explicit `has_xattrs`
+// degradation flag, global byte-budget cap, and `final_release_seen` fence.
 struct RetainedDetachedMeta {
+  static constexpr size_t kDefaultXattrBudgetBytes = 64ULL * 1024 * 1024;
+  static std::atomic<size_t> &global_xattr_bytes() {
+    static std::atomic<size_t> g{0};
+    return g;
+  }
+  static std::atomic<size_t> &global_xattr_budget_bytes() {
+    static std::atomic<size_t> g{kDefaultXattrBudgetBytes};
+    return g;
+  }
+
   bool active = false;
+  bool has_xattrs = false;
+  bool local_xattr_modified = false;
+  bool final_release_seen = false;
+  size_t accounted_xattr_bytes = 0;
   struct stat st {};
   std::map<std::string, std::string> xattrs;
   std::string symlink_target;
   uint64_t owner_generation = 0;
+
+  ~RetainedDetachedMeta() { release_xattr_budget(); }
+
+  void release_xattr_budget() {
+    if (accounted_xattr_bytes > 0) {
+      size_t cur = global_xattr_bytes().load(std::memory_order_relaxed);
+      while (cur > 0) {
+        size_t next = (cur > accounted_xattr_bytes)
+                          ? (cur - accounted_xattr_bytes)
+                          : 0;
+        if (global_xattr_bytes().compare_exchange_weak(
+                cur, next, std::memory_order_acq_rel,
+                std::memory_order_relaxed)) {
+          break;
+        }
+      }
+      accounted_xattr_bytes = 0;
+    }
+  }
+
+  bool try_charge_xattr_budget(size_t bytes) {
+    if (bytes == 0) return true;
+    const size_t cap =
+        global_xattr_budget_bytes().load(std::memory_order_acquire);
+    size_t cur = global_xattr_bytes().load(std::memory_order_relaxed);
+    while (true) {
+      if (cur + bytes > cap) return false;
+      if (global_xattr_bytes().compare_exchange_weak(
+              cur, cur + bytes, std::memory_order_acq_rel,
+              std::memory_order_relaxed)) {
+        accounted_xattr_bytes += bytes;
+        return true;
+      }
+    }
+  }
 };
 
 struct Inode {
@@ -162,6 +216,12 @@ struct Inode {
   // P18 (P1-6): Monotonic publication version guarding lock-free remote getattr
   // commits against ABA races with concurrent setattr/write/truncate/rename.
   std::atomic<uint64_t> attr_pub_version{1};
+  // P33-20 (ByteFuse 4806445de): Consecutive unchanged read-only Open run
+  // `[unchanged_ro_open_base_version, unchanged_ro_open_end_version]` guarded
+  // under `inode_lock` so concurrent identical read-only opens preserve kernel
+  // page cache (`keep_cache`) without redundant purges.
+  uint64_t unchanged_ro_open_base_version = 0;
+  uint64_t unchanged_ro_open_end_version = 0;
   // Authoritative st_nlink reported by backend (e.g. CloudDriveStore
   // dir_nlink_tracker for directories and HardlinkRegistry for files);
   // 0 falls back to default (2 for dirs, 1 for files).
@@ -291,9 +351,25 @@ struct Inode {
 
   std::unique_ptr<PosixExtAttr> posix_ext;
   std::unique_ptr<RetainedDetachedMeta> retained_meta;
+  // P29 (P0-4): Atomic publication flag so lock-free / map-lock callers (such
+  // as get_inode_ref() and write()/write_buf() hot path) never dereference
+  // `retained_meta` without holding `inode_lock`.
+  std::atomic<bool> has_retained_meta_{false};
 
   bool has_retained_detached_meta() const {
     return retained_meta != nullptr && retained_meta->active;
+  }
+  bool has_retained_detached_meta_atomic() const {
+    return has_retained_meta_.load(std::memory_order_acquire);
+  }
+  void set_retained_meta(std::unique_ptr<RetainedDetachedMeta> rm) {
+    const bool active = (rm != nullptr && rm->active);
+    retained_meta = std::move(rm);
+    has_retained_meta_.store(active, std::memory_order_release);
+  }
+  void clear_retained_meta() {
+    has_retained_meta_.store(false, std::memory_order_release);
+    retained_meta.reset();
   }
 
   Inode(uint64_t file_ino, std::string_view file_name, uint64_t file_size,
@@ -366,6 +442,13 @@ struct Inode {
   struct timespec get_ctime() const {
     return (posix_ext && posix_ext->has_ctime) ? posix_ext->ctime : attr.mtime;
   }
+  void set_ctime(struct timespec ts) {
+    if (posix_ext) {
+      posix_ext->ctime = ts;
+      posix_ext->has_ctime = true;
+    }
+    attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
+  }
   dev_t get_rdev() const {
     return posix_ext ? posix_ext->rdev : 0;
   }
@@ -378,10 +461,16 @@ struct Inode {
   }
 
   void set_mode(mode_t mode) {
-    if (posix_ext) posix_ext->mode = mode;
+    if (posix_ext) {
+      posix_ext->mode = mode;
+      posix_ext->mode_set = true;
+    }
     has_suid_sgid.store((mode & (S_ISUID | S_ISGID)) != 0,
                         std::memory_order_release);
     attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
+  }
+  bool has_explicit_mode() const {
+    return posix_ext != nullptr && posix_ext->mode_set;
   }
   bool clear_suid_sgid_bits_locked() {
     if (!posix_ext) {
@@ -404,11 +493,63 @@ struct Inode {
     return changed;
   }
   void set_uid(uid_t uid) {
-    if (posix_ext) posix_ext->uid = uid;
+    if (posix_ext) {
+      posix_ext->uid = uid;
+      posix_ext->uid_set = true;
+    }
     attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
   }
   void set_gid(gid_t gid) {
-    if (posix_ext) posix_ext->gid = gid;
+    if (posix_ext) {
+      posix_ext->gid = gid;
+      posix_ext->gid_set = true;
+    }
+    attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
+  }
+  bool has_explicit_uid() const {
+    return posix_ext != nullptr && posix_ext->uid_set;
+  }
+  bool has_explicit_gid() const {
+    return posix_ext != nullptr && posix_ext->gid_set;
+  }
+
+  // P30 (P1) + P33-3 (TosFuse 79b946d43): `MergeLatestNonWriteAttrs` — merges
+  // non-write attributes (mode/uid/gid/nlink/rdev/atime) from a newer remote
+  // stat while preserving local dirty size & mtime. Explicitly supports
+  // updating uid/gid back to 0 (root) and explicit 0000 permissions.
+  void merge_latest_non_write_attrs(const struct stat &remote_st,
+                                    bool preserve_local_size_and_mtime,
+                                    bool remote_has_mode = true,
+                                    bool remote_has_uid = true,
+                                    bool remote_has_gid = true) {
+    ensure_posix_ext();
+    if (remote_has_mode) {
+      posix_ext->mode = (remote_st.st_mode & 07777) |
+                        Attribute::get_file_type_bits(type);
+      has_suid_sgid.store((posix_ext->mode & (S_ISUID | S_ISGID)) != 0,
+                          std::memory_order_release);
+    }
+    if (remote_has_uid) {
+      posix_ext->uid = remote_st.st_uid;
+      posix_ext->uid_set = true;
+    }
+    if (remote_has_gid) {
+      posix_ext->gid = remote_st.st_gid;
+      posix_ext->gid_set = true;
+    }
+    if (remote_st.st_rdev != 0) {
+      posix_ext->rdev = remote_st.st_rdev;
+    }
+    if (remote_st.st_nlink > 0) {
+      cached_nlink = static_cast<uint32_t>(remote_st.st_nlink);
+    }
+    if (remote_st.st_atim.tv_sec > 0) {
+      posix_ext->atime = remote_st.st_atim;
+    }
+    if (!preserve_local_size_and_mtime) {
+      attr.size = static_cast<uint64_t>(remote_st.st_size);
+      attr.mtime = remote_st.st_mtim;
+    }
     attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
   }
   void set_atime(struct timespec atime) {
@@ -465,6 +606,22 @@ struct FileInode final : public Inode {
   // a late open(O_RDONLY) activates a retained overwritten inode so LRU
   // eviction cannot delete the backing S3 object while this fd is open.
   std::string promoted_hidden_path;
+  // P29 (P0-4): Atomic publication flag for lock-free reads under map lock.
+  std::atomic<bool> has_promoted_hidden_{false};
+  void set_promoted_hidden_path(std::string p) {
+    promoted_hidden_path = std::move(p);
+    has_promoted_hidden_.store(!promoted_hidden_path.empty(),
+                               std::memory_order_release);
+  }
+  std::string take_promoted_hidden_path() {
+    has_promoted_hidden_.store(false, std::memory_order_release);
+    std::string out = std::move(promoted_hidden_path);
+    promoted_hidden_path.clear();
+    return out;
+  }
+  bool has_promoted_hidden_path_atomic() const {
+    return has_promoted_hidden_.load(std::memory_order_acquire);
+  }
   // P23 (P0-9): Extra hardlink `(parent_nodeid, name)` bindings sharing this
   // exact FileInode / st_ino (primary link remains in parent_nodeid/name).
   std::vector<std::pair<uint64_t, std::string>> hardlink_aliases;
@@ -526,6 +683,26 @@ struct FileInode final : public Inode {
     return is_dirty;
   }
 
+  // P30 (P1): `CommitDataBeforeFinalMetadata` invariant check — returns true
+  // when buffered dirty data must be flushed to remote storage before final
+  // chmod/chown/utimens/xattr metadata can be committed.
+  bool requires_data_commit_before_metadata() const {
+    return is_dirty || pending_create;
+  }
+
+  // P30 (P1): `KnownLinkCountAt` single-link fast-path helper: returns the
+  // known link count at `observed_binding_epoch` (1 when no aliases exist and
+  // cached_nlink <= 1), allowing callers to skip remote hardlink group HEADs.
+  uint32_t known_link_count_at(uint64_t observed_binding_epoch) const {
+    if (binding_epoch.load(std::memory_order_acquire) !=
+        observed_binding_epoch) {
+      return 0;  // Epoch moved; caller must re-check.
+    }
+    uint32_t local_links =
+        1u + static_cast<uint32_t>(hardlink_aliases.size());
+    return std::max<uint32_t>(local_links, cached_nlink > 0 ? cached_nlink : 1u);
+  }
+
   // P18 (P1-11): Active writable open count (guarded by inode_lock) for
   // multi-writer keep_cache auto-downgrade protection.
   int active_writer_cnt = 0;
@@ -546,9 +723,11 @@ class DirChildren {
   DirChildren &operator=(const DirChildren &) = delete;
 
   bool empty() const {
+    std::lock_guard<std::mutex> lk(mu_);
     return count_ == 0;
   }
   size_t size() const {
+    std::lock_guard<std::mutex> lk(mu_);
     return count_;
   }
 
@@ -559,24 +738,41 @@ class DirChildren {
 
   void erase(std::string_view name, uint64_t nodeid);
 
-  // Order is unspecified. fn must not insert or erase mid-walk: that rewrites
-  // child_next and can reallocate buckets_ under the iteration.
+  // Order is unspecified. P29 (P0-4): Snapshots child pointers under leaf `mu_`
+  // so concurrent cross-dir hardlink promotion or bucket reallocations never
+  // cause iterator/bucket UAF even if `fn` locks child inodes or mutates maps.
   template <class Fn>
   void for_each(Fn &&fn) const {
-    for (size_t i = 0; i < chain_count(); i++) {
-      for (Inode *e = chain_head(i); e != nullptr; e = e->child_next) {
-        fn(e);
+    std::vector<Inode *> snap;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      snap.reserve(count_);
+      for (size_t i = 0; i < chain_count(); i++) {
+        for (Inode *e = chain_head(i); e != nullptr; e = e->child_next) {
+          snap.push_back(e);
+        }
       }
+    }
+    for (Inode *e : snap) {
+      fn(e);
     }
   }
 
   // Same walk contract as for_each.
   template <class Pred>
   Inode *find_if(Pred &&pred) const {
-    for (size_t i = 0; i < chain_count(); i++) {
-      for (Inode *e = chain_head(i); e != nullptr; e = e->child_next) {
-        if (pred(e)) return e;
+    std::vector<Inode *> snap;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      snap.reserve(count_);
+      for (size_t i = 0; i < chain_count(); i++) {
+        for (Inode *e = chain_head(i); e != nullptr; e = e->child_next) {
+          snap.push_back(e);
+        }
       }
+    }
+    for (Inode *e : snap) {
+      if (pred(e)) return e;
     }
     return nullptr;
   }
@@ -613,6 +809,7 @@ class DirChildren {
   void grow_buckets();
   void merge_buckets();
 
+  mutable std::mutex mu_;
   Inode *head_ = nullptr;
   // Raw calloc/realloc, not a vector: std::allocator cannot grow in place, and
   // realloc lets glibc extend an mmap'd array by remapping pages instead.
@@ -623,9 +820,33 @@ class DirChildren {
 
 struct DirInode final : public Inode {
   DirChildren children;
-  // P23 (P0-9): Hardlink secondary aliases pointing to a shared FileInode*
-  // without colliding on FileInode's intrusive `child_next` list pointer.
+  // P23 (P0-9) + P29 (P0-4): Hardlink secondary aliases pointing to a shared
+  // FileInode* guarded by leaf `alias_mu` so cross-directory unlink/rename/
+  // invalidation never races with concurrent `find_child_node`/`is_dir_empty`.
+  mutable std::mutex alias_mu;
   std::unordered_map<std::string, Inode *> alias_children;
+
+  void set_alias_child(std::string_view n, Inode *ino) {
+    std::lock_guard<std::mutex> lk(alias_mu);
+    alias_children[std::string(n)] = ino;
+  }
+  void erase_alias_child(std::string_view n, Inode *expected = nullptr) {
+    std::lock_guard<std::mutex> lk(alias_mu);
+    auto it = alias_children.find(std::string(n));
+    if (it != alias_children.end() &&
+        (expected == nullptr || it->second == expected)) {
+      alias_children.erase(it);
+    }
+  }
+  bool has_alias_child(std::string_view n, Inode *expected) const {
+    std::lock_guard<std::mutex> lk(alias_mu);
+    auto it = alias_children.find(std::string(n));
+    return it != alias_children.end() && it->second == expected;
+  }
+  bool alias_children_empty() const {
+    std::lock_guard<std::mutex> lk(alias_mu);
+    return alias_children.empty();
+  }
   DirectoryNameCache name_cache;
   std::chrono::steady_clock::time_point kernel_readdir_cache_time = {};
   // Fast-path EOF offset cache for stateless FUSE_NO_OPENDIR_SUPPORT reads.

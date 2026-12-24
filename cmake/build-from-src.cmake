@@ -7,7 +7,8 @@ function(build_from_src [dep])
             gflags
             URL ${GFLAGS_SOURCE}
             URL_MD5 400fc3ef65a56f73d390778da0c15cb0
-            CMAKE_ARGS -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_TESTING=OFF
+            CMAKE_ARGS ${_OSSFS_CCACHE_CMAKE_ARGS} -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_TESTING=OFF
+            BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> -- -j${_OSSFS_EXTPROJ_JOBS}
             INSTALL_COMMAND ""
     )
     if (CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -22,7 +23,8 @@ function(build_from_src [dep])
             googletest
             URL ${GOOGLETEST_SOURCE}
             URL_MD5 ae87634285dbe148a7abc6d19c4c05bd
-            CMAKE_ARGS -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} -DCMAKE_CXX_STANDARD=17 -DINSTALL_GTEST=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+            CMAKE_ARGS ${_OSSFS_CCACHE_CMAKE_ARGS} -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} -DCMAKE_CXX_STANDARD=17 -DINSTALL_GTEST=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+            BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> -- -j${_OSSFS_EXTPROJ_JOBS}
             INSTALL_COMMAND ""
     )
     ExternalProject_Get_Property(googletest SOURCE_DIR)
@@ -48,7 +50,7 @@ function(build_from_src [dep])
             UPDATE_DISCONNECTED ON
             BUILD_IN_SOURCE ON
             CONFIGURE_COMMAND ./config -fPIC --prefix=${BINARY_DIR} --openssldir=${BINARY_DIR} --libdir=lib enable-ktls no-shared no-tests
-            BUILD_COMMAND $(MAKE) build_libs
+            BUILD_COMMAND $(MAKE) -j${_OSSFS_EXTPROJ_JOBS} build_libs
             INSTALL_COMMAND sh -c "${install_cmd}"
             LOG_CONFIGURE ON
             LOG_BUILD ON

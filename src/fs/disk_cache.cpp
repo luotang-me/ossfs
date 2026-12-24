@@ -227,11 +227,34 @@ ssize_t DiskCacheStore::pread(char *buf, off_t offset, size_t count) {
   {
     photon::scoped_rwlock l(store_lock_, photon::RLOCK);
     if (unlikely(local_store_ == nullptr)) return -ENOENT;
+    const std::string store_key(local_store_->get_store_key());
+    // P35-4: Consult 10-level LayeredCacheBypass (Read lane) before touching
+    // local SSD so degraded cache disks never stall foreground P99 latency.
+    if (cache_ &&
+        cache_->cache_bypass_.should_bypass(
+            clouddrive::LayeredCacheBypass::Lane::kRead, store_key)) {
+      return -ENOENT;
+    }
 
+    const auto io_t0 = std::chrono::steady_clock::now();
     iovec iov{buf, count};
     auto ret = DO_DISKCACHE_REQUEST(this, local_store_->try_preadv2, &iov, 1,
                                     offset, RW_V2_CACHE_ONLY);
-    if (ret.refill_size != 0) return -ENOENT;
+    const uint64_t io_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - io_t0)
+            .count());
+    if (ret.refill_size != 0) {
+      if (cache_) {
+        cache_->cache_bypass_.record(
+            clouddrive::LayeredCacheBypass::Lane::kRead, true, io_us);
+      }
+      return -ENOENT;
+    }
+    if (cache_) {
+      cache_->cache_bypass_.record(
+          clouddrive::LayeredCacheBypass::Lane::kRead, ret.size >= 0, io_us);
+    }
     result_size = ret.size;
     if (ret.size > 0 && count > 0) {
       constexpr size_t kPg = DiskCachePageCrcVerifier::kDefaultPageSize;
@@ -326,9 +349,24 @@ int DiskCacheStore::acquire_write_buffer(RangeBuffer &range_buffer) {
   auto alloc_ptrs = pool->allocate(block_num);
   if (unlikely(alloc_ptrs.size() != block_num)) {
     pool->deallocate(alloc_ptrs);
+    // P35-4: Fall back to page-aligned MemfdAlignedPool for single-block writes
+    // under FixedBlockMemoryPool saturation without polluting malloc arenas.
+    MemfdAlignedPool::Buffer mbuf;
+    if (block_num == 1 && range_buffer.count <= cache_->memfd_pool_.stats().block_size &&
+        cache_->memfd_pool_.acquire(&mbuf) && mbuf.ptr != nullptr) {
+      range_buffer.from_memfd_pool = true;
+      range_buffer.memfd_fd = mbuf.memfd;
+      range_buffer.memfd_size = mbuf.size;
+      range_buffer.buffer.resize(1);
+      range_buffer.buffer[0] = {mbuf.ptr, range_buffer.count};
+      return 0;
+    }
     return -ENOSPC;
   }
 
+  range_buffer.from_memfd_pool = false;
+  range_buffer.memfd_fd = -1;
+  range_buffer.memfd_size = 0;
   range_buffer.buffer.resize(block_num);
   for (size_t i = 0; i < block_num; ++i) {
     range_buffer.buffer[i] = {alloc_ptrs[i], block_size};
@@ -342,15 +380,28 @@ void DiskCacheStore::release_write_buffer(const RangeBuffer &range_buffer,
                                           bool evict) {
   auto &buffer = range_buffer.buffer;
   DEFER({
-    std::vector<char *> free_ptrs;
-    free_ptrs.reserve(buffer.iovcnt());
-    for (size_t i = 0; i < buffer.iovcnt(); ++i) {
-      free_ptrs.push_back(static_cast<char *>(buffer[i].iov_base));
+    if (range_buffer.from_memfd_pool && buffer.iovcnt() == 1) {
+      MemfdAlignedPool::Buffer mbuf;
+      mbuf.ptr = buffer[0].iov_base;
+      mbuf.size = range_buffer.memfd_size;
+      mbuf.memfd = range_buffer.memfd_fd;
+      cache_->memfd_pool_.release(mbuf);
+    } else {
+      std::vector<char *> free_ptrs;
+      free_ptrs.reserve(buffer.iovcnt());
+      for (size_t i = 0; i < buffer.iovcnt(); ++i) {
+        free_ptrs.push_back(static_cast<char *>(buffer[i].iov_base));
+      }
+      cache_->memory_pool_->deallocate(free_ptrs);
     }
-    cache_->memory_pool_->deallocate(free_ptrs);
   });
 
   if (evict) return;
+  if (cache_ &&
+      cache_->cache_bypass_.should_bypass(
+          clouddrive::LayeredCacheBypass::Lane::kWrite, range_buffer.token)) {
+    return;
+  }
 
   if (serialize_writes_) write_mutex_.lock();
   DEFER(if (serialize_writes_) write_mutex_.unlock());
@@ -363,9 +414,19 @@ void DiskCacheStore::release_write_buffer(const RangeBuffer &range_buffer,
     return;
   }
 
+  const auto wr_t0 = std::chrono::steady_clock::now();
   auto ret =
       DO_DISKCACHE_REQUEST(this, local_store_->do_pwritev2, buffer.iovec(),
                            buffer.iovcnt(), range_buffer.offset, 0);
+  const uint64_t wr_us = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - wr_t0)
+          .count());
+  if (cache_) {
+    cache_->cache_bypass_.record(
+        clouddrive::LayeredCacheBypass::Lane::kWrite,
+        ret == static_cast<ssize_t>(buffer.sum()), wr_us);
+  }
   if (ret != static_cast<ssize_t>(buffer.sum())) {
     LOG_WARN("Failed to write buffer, offset: `, count: `, ret: `, errno: `",
              range_buffer.offset, range_buffer.count, ret, errno);

@@ -32,6 +32,10 @@ namespace OssFileSystem {
 struct DiskProbeResult {
   uint64_t total_bytes = 0;
   uint64_t avail_bytes = 0;
+  uint64_t dev_id = 0;
+  unsigned long fs_magic = 0;
+  bool is_fuse_fs = false;
+  bool is_tmpfs = false;
   bool abnormal = false;
   bool from_cache = false;
 };
@@ -65,6 +69,10 @@ class DiskQuotaProbeService {
   DiskProbeResult probe(const std::string &dir_path,
                         bool force_refresh = false);
 
+  // P30 (P1): Closes pinned O_DIRECTORY fds that have been idle longer than
+  // `max_idle_ms` (off-lock) so long-running daemons don't pin unmounted dirs.
+  size_t release_idle_fds(uint64_t max_idle_ms = 60000);
+
   uint64_t abnormal_count() const {
     return state_->abnormal_count.load(std::memory_order_relaxed);
   }
@@ -86,6 +94,7 @@ class DiskQuotaProbeService {
     bool last_ok = false;
     bool inflight = false;
     uint64_t dev_id = 0;
+    unsigned long fs_magic = 0;
     int dir_fd = -1;
   };
 
@@ -122,7 +131,8 @@ class DiskQuotaProbeService {
                                  uint64_t timeout_ms);
   static uint64_t steady_now_ms();
   static bool probe_with_pinned_fd(const std::string &path, int *pinned_fd,
-                                   uint64_t *dev_id_out, uint64_t *total,
+                                   uint64_t *dev_id_out,
+                                   unsigned long *fs_magic_out, uint64_t *total,
                                    uint64_t *avail);
   static void run_single_probe(const std::shared_ptr<State> &st,
                                const PendingReq &target, bool on_main_worker);

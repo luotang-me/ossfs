@@ -18,6 +18,9 @@
 
 #include <photon/thread/thread.h>
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string_view>
@@ -27,6 +30,38 @@
 
 namespace OssFileSystem {
 namespace Metric {
+
+enum MetricsType {
+  kIoMetrics = 0,
+  kFsMetrics = 1,
+  kOssMetrics = 2,
+  kInternalMetrics = 3,
+  kMetricsTypeCount,
+};
+
+// P30 (P1): Fast lock-free category gate + testable clock source so disabled
+// metric categories NEVER pay steady_clock::now() overhead on hot paths.
+extern std::atomic<uint32_t> g_enabled_metrics_mask;
+using MetricClockFn = uint64_t (*)();
+extern std::atomic<MetricClockFn> g_metric_clock_fn;
+
+inline bool is_metric_type_enabled(MetricsType type) {
+  return (g_enabled_metrics_mask.load(std::memory_order_relaxed) &
+          (1U << static_cast<uint32_t>(type))) != 0;
+}
+
+inline uint64_t metric_clock_now_us() {
+  auto fn = g_metric_clock_fn.load(std::memory_order_acquire);
+  if (unlikely(fn != nullptr)) return fn();
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+inline void set_metric_clock_source_for_test(MetricClockFn fn) {
+  g_metric_clock_fn.store(fn, std::memory_order_release);
+}
 
 #define DECLARE_METRIC_LATENCY(name, type)                                    \
   static thread_local OssFileSystem::Metric::MetricsNode name##_metric(#name, \
@@ -38,31 +73,31 @@ namespace Metric {
                                                                        type); \
   name##_metric.report(latency, size, cnt);
 
-#define REPORT_ALL_METRIC_SUCCESSFUL(name, type, time_before, size)    \
-  auto time_now = std::chrono::steady_clock::now();                    \
-  auto period = std::chrono::duration_cast<std::chrono::microseconds>( \
-                    time_now - time_before)                            \
-                    .count();                                          \
-  DECLARE_METRIC_VALUE(name, type, period, size, 1)
+#define REPORT_ALL_METRIC_SUCCESSFUL(name, type, time_before, size)            \
+  do {                                                                         \
+    if (OssFileSystem::Metric::is_metric_type_enabled(type)) {                 \
+      auto time_now = std::chrono::steady_clock::now();                        \
+      auto period = std::chrono::duration_cast<std::chrono::microseconds>(     \
+                        time_now - (time_before))                              \
+                        .count();                                              \
+      DECLARE_METRIC_VALUE(name, type, period, size, 1);                       \
+    }                                                                          \
+  } while (0)
 
-#define REPORT_ALL_METRIC_FAILED(name, type, time_before)              \
-  auto time_now = std::chrono::steady_clock::now();                    \
-  auto period = std::chrono::duration_cast<std::chrono::microseconds>( \
-                    time_now - time_before)                            \
-                    .count();                                          \
-  DECLARE_METRIC_VALUE(name, type, period, 0, 1)
+#define REPORT_ALL_METRIC_FAILED(name, type, time_before)                      \
+  do {                                                                         \
+    if (OssFileSystem::Metric::is_metric_type_enabled(type)) {                 \
+      auto time_now = std::chrono::steady_clock::now();                        \
+      auto period = std::chrono::duration_cast<std::chrono::microseconds>(     \
+                        time_now - (time_before))                              \
+                        .count();                                              \
+      DECLARE_METRIC_VALUE(name, type, period, 0, 1);                          \
+    }                                                                          \
+  } while (0)
 
 struct AtomicMetricsVal;
 struct MetricsVal;
 class MetricsCollector;
-
-enum MetricsType {
-  kIoMetrics = 0,
-  kFsMetrics = 1,
-  kOssMetrics = 2,
-  kInternalMetrics = 3,
-  kMetricsTypeCount,
-};
 
 static const std::string_view kMetricsTypeName[] = {"io", "fs", "oss",
                                                     "internal"};
@@ -86,13 +121,15 @@ class MetricsNode {
   MetricsNode &operator=(MetricsNode &&) = delete;
 
   MetricsNode(std::string_view name, MetricsType type);
+  MetricsType type() const { return type_; }
   void report(uint64_t latency, uint64_t size = 0, uint64_t cnt = 1);
   ~MetricsNode();
 };
 
 class MetricsLatencyHelper {
   MetricsNode *node_ = nullptr;
-  std::chrono::steady_clock::time_point start_time_;
+  uint64_t start_us_ = 0;
+  bool enabled_ = false;
 
  public:
   MetricsLatencyHelper(const MetricsLatencyHelper &) = delete;

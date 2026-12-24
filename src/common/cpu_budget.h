@@ -48,13 +48,25 @@ struct AutoResourceBudget {
 
 // Probes the current process's effective CPU count (respecting >1024-CPU
 // dynamic CPU_ALLOC affinity, /proc/self/mountinfo-resolved cgroup v1/v2
-// mounts, and an optional probe deadline timeout in milliseconds).
+// mounts with column-4 root relative mapping, and an optional probe deadline
+// timeout in milliseconds).
 EffectiveCpuInfo probe_effective_cpus(uint64_t timeout_ms = 500);
+
+// P30 (P1): Process-wide cached CPU probe (avoids spawning repeated detached
+// probe threads when queried across mounts/subsystems).
+EffectiveCpuInfo probe_effective_cpus_cached(uint64_t timeout_ms = 500);
 
 // Testable helper parsing /proc/self/mountinfo to resolve the cgroup v2
 // unified mountpoint or cgroup v1 cpu controller mountpoint.
 std::string find_cgroup_mount_from_mountinfo(const std::string &mountinfo,
                                              bool cgroup_v2);
+
+// P30 (P1): Resolves effective cgroup filesystem path from mountinfo column 4
+// (`root`) + column 5 (`mountpoint`) + `/proc/self/cgroup` relative path,
+// fixing containerized cgroup-namespace mounts where `root != "/"`.
+std::string resolve_cgroup_dir_from_mountinfo_root(
+    const std::string &mount_root, const std::string &mountpoint,
+    const std::string &proc_cgroup_rel);
 
 // Testable helper parsing a cgroup v2 cpu.max line (e.g. "400000 100000" or
 // "max 100000"). Returns 0.0 when unlimited or unparseable.

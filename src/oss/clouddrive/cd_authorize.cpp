@@ -23,7 +23,13 @@
 #include <photon/net/http/server.h>
 #include <photon/net/socket.h>
 #include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
+
+extern "C" {
+extern char **environ;
+}
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -413,23 +419,31 @@ void try_open_browser(std::string_view url, bool no_browser) {
   if ((!display || !*display) && (!wayland || !*wayland)) return;
 
   std::string url_str(url);
-  pid_t pid = ::fork();
-  if (pid == 0) {
-    int devnull = ::open("/dev/null", O_RDWR);
-    if (devnull >= 0) {
-      ::dup2(devnull, STDIN_FILENO);
-      ::dup2(devnull, STDOUT_FILENO);
-      ::dup2(devnull, STDERR_FILENO);
-      if (devnull > STDERR_FILENO) ::close(devnull);
-    }
-    const char *argv[] = {"xdg-open", url_str.c_str(), nullptr};
-    ::execvp("xdg-open", const_cast<char *const *>(argv));
-    ::_exit(127);
-  }
-  if (pid > 0) {
+  // P30 (P1): Use posix_spawnp instead of raw ::fork() in multi-threaded process.
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDWR, 0);
+  posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_RDWR, 0);
+  posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_RDWR, 0);
+  posix_spawnattr_t attr;
+  posix_spawnattr_init(&attr);
+  sigset_t empty_mask, def_sigs;
+  sigemptyset(&empty_mask);
+  sigfillset(&def_sigs);
+  posix_spawnattr_setsigmask(&attr, &empty_mask);
+  posix_spawnattr_setsigdefault(&attr, &def_sigs);
+  posix_spawnattr_setflags(&attr,
+                           POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+  char *argv[] = {const_cast<char *>("xdg-open"),
+                  const_cast<char *>(url_str.c_str()), nullptr};
+  pid_t pid = -1;
+  if (::posix_spawnp(&pid, "xdg-open", &fa, &attr, argv, ::environ) == 0 &&
+      pid > 0) {
     int status = 0;
     ::waitpid(pid, &status, WNOHANG);
   }
+  posix_spawn_file_actions_destroy(&fa);
+  posix_spawnattr_destroy(&attr);
 }
 
 bool read_file_small(const std::string &path, std::string *text,

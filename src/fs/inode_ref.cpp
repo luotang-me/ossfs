@@ -66,11 +66,23 @@ static void unlock_path(Inode *parent, Inode *wnode, Inode *end) {
   }
 }
 
+static bool has_detached_ancestor(const Inode *node) {
+  if (!node) return true;
+  for (const Inode *cur = node; cur != nullptr; cur = cur->parent) {
+    if (cur->is_stale.load(std::memory_order_acquire)) return true;
+    if (cur->nodeid == kMountPointNodeId) return false;
+  }
+  return true;
+}
+
 static int try_get_path(Inode *parent, std::string_view name, std::string *path,
                         Inode **wnode) {
   RELEASE_ASSERT(parent);
   auto inode = parent;
-  if (inode->is_stale) return -ESTALE;
+  // P33-16 (ByteFuse 9e293e142): Validate detached state along the entire
+  // ancestor chain BEFORE checking/recording path contention (`pathlock +=
+  // PATHLOCK_WAIT_OFFSET`) so stale parents fail immediately with -ESTALE!
+  if (has_detached_ancestor(inode)) return -ESTALE;
 
   int err = 0;
   Inode *last = nullptr;
@@ -169,6 +181,12 @@ out_unlock:
 static int try_get_path2(Inode *parent1, std::string_view name1, Inode *parent2,
                          std::string_view name2, std::string *path1,
                          std::string *path2, Inode **wnode1, Inode **wnode2) {
+  // P33-16 (ByteFuse 9e293e142): Reject detached parent1 OR parent2 (or any
+  // stale ancestor) BEFORE entering path contention on parent1/name1 so a
+  // rename onto an already-detached destination never blocks behind a writer!
+  if (has_detached_ancestor(parent1) || has_detached_ancestor(parent2)) {
+    return -ESTALE;
+  }
   int err = try_get_path(parent1, name1, path1, wnode1);
   if (!err) {
     err = try_get_path(parent2, name2, path2, wnode2);
@@ -273,11 +291,13 @@ const InodeRef OssFs::get_inode_ref(uint64_t nodeid,
       qe.wnode1 = need_write_path ? &ref.inode : nullptr;
       err = wait_path(&path_lockq_, &qe, l);
     }
+    // P29 (P0-4): Read atomic publication flags instead of unsynchronized
+    // `retained_meta` / `promoted_hidden_path` heap fields under map lock.
     const bool retain_stale_ref =
         (err == -ESTALE && inode->is_stale &&
-         (inode->has_retained_detached_meta() ||
+         (inode->has_retained_detached_meta_atomic() ||
           (inode->is_file() &&
-           (!static_cast<FileInode *>(inode)->promoted_hidden_path.empty() ||
+           (static_cast<FileInode *>(inode)->has_promoted_hidden_path_atomic() ||
             overwrite_retention_.find(nodeid, nullptr)))));
     if (retain_stale_ref) {
       // Preserve the extra ref_ctr++ acquired at line 246 and leave
@@ -437,24 +457,33 @@ const ParentRef OssFs::get_inode_ref(uint64_t parent, std::string_view name) {
 
 void OssFs::return_inode_ref(const ParentRef &ref) {
   if (!ref.parent) return;
-  bool should_try_invalidate = false;
-  uint64_t nodeid = 0;
+  bool inv_child = false;
+  bool inv_parent = false;
+  uint64_t child_id = 0;
+  uint64_t parent_id = 0;
   {
     std::lock_guard<std::mutex> l(inodes_map_lck_);
     if (FLAGS_enable_locking_debug_logs)
       LOG_DEBUG("unlocking path ` and name with `lock", ref.parent_path,
                 ref.inode ? "w" : "r");
     unlock_path(ref.parent, ref.inode, nullptr);
+    // P33-4 (TosFuse 6d2c96789): Independently check BOTH child and parent
+    // ref_ctr == 0 (never `else if`), otherwise a child with lookup_cnt > 0
+    // skips invalidating a parent whose ref_ctr just hit 0!
     if (ref.inode && ref.inode->ref_ctr == 0) {
-      should_try_invalidate = true;
-      nodeid = ref.inode->nodeid;
-    } else if (ref.parent->ref_ctr == 0) {
-      should_try_invalidate = true;
-      nodeid = ref.parent->nodeid;
+      inv_child = true;
+      child_id = ref.inode->nodeid;
+    }
+    if (ref.parent->ref_ctr == 0) {
+      inv_parent = true;
+      parent_id = ref.parent->nodeid;
     }
     if (path_lockq_) wake_up_queued(path_lockq_);
   }
-  if (should_try_invalidate) try_invalidate_inode(nodeid, 0, true);
+  if (inv_child) try_invalidate_inode(child_id, 0, true);
+  if (inv_parent && (!inv_child || parent_id != child_id)) {
+    try_invalidate_inode(parent_id, 0, true);
+  }
 }
 
 const ParentRef2 OssFs::get_inode_ref(uint64_t parent1, std::string_view name1,
@@ -526,8 +555,8 @@ const ParentRef2 OssFs::get_inode_ref(uint64_t parent1, std::string_view name1,
 void OssFs::return_inode_ref(const ParentRef2 &ref) {
   if (!ref.ref1.parent && !ref.ref2.parent) return;
 
-  bool should_try_invalidate1 = false, should_try_invalidate2 = false;
-  uint64_t nodeid1 = 0, nodeid2 = 0;
+  bool inv_c1 = false, inv_p1 = false, inv_c2 = false, inv_p2 = false;
+  uint64_t c1 = 0, p1 = 0, c2 = 0, p2 = 0;
   {
     std::lock_guard<std::mutex> l(inodes_map_lck_);
     if (ref.ref1.parent) {
@@ -536,11 +565,12 @@ void OssFs::return_inode_ref(const ParentRef2 &ref) {
                   ref.ref1.inode ? "w" : "r");
       unlock_path(ref.ref1.parent, ref.ref1.inode, nullptr);
       if (ref.ref1.inode && ref.ref1.inode->ref_ctr == 0) {
-        should_try_invalidate1 = true;
-        nodeid1 = ref.ref1.inode->nodeid;
-      } else if (ref.ref1.parent->ref_ctr == 0) {
-        should_try_invalidate1 = true;
-        nodeid1 = ref.ref1.parent->nodeid;
+        inv_c1 = true;
+        c1 = ref.ref1.inode->nodeid;
+      }
+      if (ref.ref1.parent->ref_ctr == 0) {
+        inv_p1 = true;
+        p1 = ref.ref1.parent->nodeid;
       }
     }
     if (ref.ref2.parent) {
@@ -549,17 +579,25 @@ void OssFs::return_inode_ref(const ParentRef2 &ref) {
                   ref.ref2.inode ? "w" : "r");
       unlock_path(ref.ref2.parent, ref.ref2.inode, nullptr);
       if (ref.ref2.inode && ref.ref2.inode->ref_ctr == 0) {
-        should_try_invalidate2 = true;
-        nodeid2 = ref.ref2.inode->nodeid;
-      } else if (ref.ref2.parent->ref_ctr == 0) {
-        should_try_invalidate2 = true;
-        nodeid2 = ref.ref2.parent->nodeid;
+        inv_c2 = true;
+        c2 = ref.ref2.inode->nodeid;
+      }
+      if (ref.ref2.parent->ref_ctr == 0) {
+        inv_p2 = true;
+        p2 = ref.ref2.parent->nodeid;
       }
     }
     if (path_lockq_) wake_up_queued(path_lockq_);
   }
-  if (should_try_invalidate1) try_invalidate_inode(nodeid1, 0, true);
-  if (should_try_invalidate2) try_invalidate_inode(nodeid2, 0, true);
+  if (inv_c1) try_invalidate_inode(c1, 0, true);
+  if (inv_p1 && (!inv_c1 || p1 != c1)) try_invalidate_inode(p1, 0, true);
+  if (inv_c2 && (!inv_c1 || c2 != c1) && (!inv_p1 || c2 != p1)) {
+    try_invalidate_inode(c2, 0, true);
+  }
+  if (inv_p2 && (!inv_c1 || p2 != c1) && (!inv_p1 || p2 != p1) &&
+      (!inv_c2 || p2 != c2)) {
+    try_invalidate_inode(p2, 0, true);
+  }
 }
 
 }  // namespace OssFileSystem

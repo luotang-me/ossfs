@@ -86,6 +86,13 @@ class VhostUserFsServer : public IFuseTransport {
     }
   }
 
+  void set_default_permissions(bool enable) {
+    default_permissions_ = enable;
+    if (transport_) {
+      transport_->dispatcher().set_default_permissions(enable);
+    }
+  }
+
   void stop() override;
 
   bool notify_inval_inode(uint64_t nodeid, int64_t off, int64_t len) override;
@@ -114,6 +121,7 @@ class VhostUserFsServer : public IFuseTransport {
     return running_.load(std::memory_order_acquire);
   }
   FuseTransportStats transport_stats() const override;
+  std::string format_vring_diagnostics_json() const override;
 
   const std::string &socket_path() const { return socket_path_; }
   const std::string &fs_tag() const { return fs_tag_; }
@@ -143,6 +151,7 @@ class VhostUserFsServer : public IFuseTransport {
   std::unique_ptr<VhostUserFsTransport> transport_;
   bool allow_other_ = true;
   bool allow_root_ = false;
+  bool default_permissions_ = false;
   uint32_t mount_uid_ = 0;
   AsyncSubmitFn async_submit_;
   VhostUserFsTransport::DeviceStateSaveFn save_state_cb_;

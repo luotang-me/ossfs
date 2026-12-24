@@ -257,13 +257,17 @@ class WindowedOpAmplificationRecorder {
     auto &track = ops_[idx];
     auto &buf = track.bufs[win_id & 1u];
 
-    std::lock_guard<std::mutex> lk(buf.mu);
-    if (buf.window_id != win_id) {
-      buf.window_id = win_id;
-      buf.count = 0;
+    // P31: Lock-free double-buffered ring rotation (zero mutex on hot record()).
+    uint64_t prev_win = buf.window_id.load(std::memory_order_acquire);
+    if (prev_win != win_id) {
+      if (buf.window_id.compare_exchange_strong(prev_win, win_id,
+                                                std::memory_order_acq_rel)) {
+        buf.count.store(0, std::memory_order_release);
+      }
     }
-    uint64_t pos = buf.count++;
-    buf.samples[pos % kRingCapacity] = backend_rpcs;
+    uint64_t pos = buf.count.fetch_add(1, std::memory_order_relaxed);
+    buf.samples[pos % kRingCapacity].store(backend_rpcs,
+                                           std::memory_order_release);
   }
 
   Summary snapshot(AmplifiedOpKind op, uint64_t override_now_sec = 0) const {
@@ -278,13 +282,12 @@ class WindowedOpAmplificationRecorder {
     // Collect active window (and previous window if active is just starting).
     for (int b = 0; b < 2; ++b) {
       const auto &buf = track.bufs[b];
-      std::lock_guard<std::mutex> lk(buf.mu);
-      if (buf.window_id == cur_win ||
-          (cur_win > 0 && buf.window_id == cur_win - 1)) {
-        size_t n =
-            static_cast<size_t>(std::min<uint64_t>(buf.count, kRingCapacity));
+      uint64_t wid = buf.window_id.load(std::memory_order_acquire);
+      if (wid == cur_win || (cur_win > 0 && wid == cur_win - 1)) {
+        size_t n = static_cast<size_t>(std::min<uint64_t>(
+            buf.count.load(std::memory_order_acquire), kRingCapacity));
         for (size_t i = 0; i < n; ++i) {
-          vals.push_back(buf.samples[i]);
+          vals.push_back(buf.samples[i].load(std::memory_order_acquire));
         }
       }
     }
@@ -304,19 +307,17 @@ class WindowedOpAmplificationRecorder {
   void reset() {
     for (auto &t : ops_) {
       for (auto &b : t.bufs) {
-        std::lock_guard<std::mutex> lk(b.mu);
-        b.window_id = 0;
-        b.count = 0;
+        b.window_id.store(0, std::memory_order_release);
+        b.count.store(0, std::memory_order_release);
       }
     }
   }
 
  private:
   struct WindowBuffer {
-    mutable std::mutex mu;
-    uint64_t window_id = 0;
-    uint64_t count = 0;
-    std::array<uint64_t, kRingCapacity> samples{};
+    std::atomic<uint64_t> window_id{0};
+    std::atomic<uint64_t> count{0};
+    std::array<std::atomic<uint64_t>, kRingCapacity> samples{};
   };
   struct OpTrack {
     std::array<WindowBuffer, 2> bufs{};
@@ -333,28 +334,61 @@ class WindowedOpAmplificationRecorder {
   std::array<OpTrack, static_cast<size_t>(AmplifiedOpKind::kCount)> ops_{};
 };
 
-// P25 (P2-1) + P26 (P0-4): Fiber-safe & thread-safe backend RPC counter scope.
-// Uses shared_ptr<atomic<uint64_t>> isolated per `photon::CURRENT` fiber (or
-// thread_local when outside Photon) so multiplexed Photon coroutines on the
-// same OS worker thread can NEVER experience cross-fiber stack UAF.
+// P25 (P2-1) + P26 (P0-4) + P30 (P1): Lock-free zero-allocation fast-path RPC
+// counter scope on OS threads (inline stack atomic + thread_local raw pointer,
+// ZERO malloc/mutex on the hot path!). When running inside a multiplexed Photon
+// coroutine or when propagating across fiber hops (`capture_current_slot()`),
+// promotes cleanly to a fiber-isolated `SlotPtr` so multiplexed coroutines
+// never suffer cross-fiber stack UAF.
 class OpRpcCounterScope {
  public:
+  using SlotPtr = std::shared_ptr<std::atomic<uint64_t>>;
+
   explicit OpRpcCounterScope(AmplifiedOpKind op,
                              WindowedOpAmplificationRecorder *rec = nullptr,
                              bool record_on_zero = false)
       : op_(op),
         rec_(rec ? rec : &WindowedOpAmplificationRecorder::global()),
         record_on_zero_(record_on_zero),
-        fiber_key_(static_cast<void *>(photon::CURRENT)),
-        count_(std::make_shared<std::atomic<uint64_t>>(0)) {
-    prev_ = swap_slot(fiber_key_, count_);
+        fiber_key_(static_cast<void *>(photon::CURRENT)) {
+    if (fiber_key_ == nullptr) {
+      // Zero-allocation, lock-free OS-thread fast path!
+      prev_tls_raw_ = tls_raw_slot();
+      prev_tls_owner_ = tls_owner_scope();
+      prev_ = tls_slot();
+      tls_raw_slot() = &inline_count_;
+      tls_owner_scope() = this;
+      tls_slot().reset();
+      using_tls_fast_ = true;
+    } else {
+      count_ = std::make_shared<std::atomic<uint64_t>>(0);
+      prev_ = swap_slot(fiber_key_, count_);
+    }
   }
 
   ~OpRpcCounterScope() {
-    (void)swap_slot(fiber_key_, prev_);
-    uint64_t n = count_->load(std::memory_order_relaxed);
-    if (prev_ != nullptr && n > 0) {
-      prev_->fetch_add(n, std::memory_order_relaxed);
+    uint64_t n = 0;
+    if (using_tls_fast_) {
+      tls_raw_slot() = prev_tls_raw_;
+      tls_owner_scope() = prev_tls_owner_;
+      SlotPtr cur_promoted = std::move(promoted_);
+      if (!cur_promoted) cur_promoted = tls_slot();
+      tls_slot() = std::move(prev_);
+      n = inline_count_.load(std::memory_order_relaxed);
+      if (cur_promoted != nullptr) {
+        n += cur_promoted->load(std::memory_order_relaxed);
+      }
+      if (prev_tls_raw_ != nullptr && n > 0) {
+        prev_tls_raw_->fetch_add(n, std::memory_order_relaxed);
+      } else if (tls_slot() != nullptr && n > 0) {
+        tls_slot()->fetch_add(n, std::memory_order_relaxed);
+      }
+    } else {
+      (void)swap_slot(fiber_key_, prev_);
+      n = count_->load(std::memory_order_relaxed);
+      if (prev_ != nullptr && n > 0) {
+        prev_->fetch_add(n, std::memory_order_relaxed);
+      }
     }
     if (rec_ != nullptr && (n > 0 || record_on_zero_)) {
       rec_->record(op_, n);
@@ -365,15 +399,38 @@ class OpRpcCounterScope {
   OpRpcCounterScope &operator=(const OpRpcCounterScope &) = delete;
 
   static void record_backend_rpc(uint64_t n = 1) {
-    if (auto slot = load_slot(static_cast<void *>(photon::CURRENT))) {
+    void *fiber = static_cast<void *>(photon::CURRENT);
+    if (fiber == nullptr) {
+      if (auto *raw = tls_raw_slot()) {
+        raw->fetch_add(n, std::memory_order_relaxed);
+        return;
+      }
+      if (auto &sp = tls_slot()) {
+        sp->fetch_add(n, std::memory_order_relaxed);
+      }
+      return;
+    }
+    if (auto slot = load_slot(fiber)) {
       slot->fetch_add(n, std::memory_order_relaxed);
     }
   }
 
-  using SlotPtr = std::shared_ptr<std::atomic<uint64_t>>;
-
   static SlotPtr capture_current_slot() {
-    return load_slot(static_cast<void *>(photon::CURRENT));
+    void *fiber = static_cast<void *>(photon::CURRENT);
+    if (fiber == nullptr) {
+      if (auto &sp = tls_slot()) return sp;
+      if (auto *owner = tls_owner_scope()) {
+        // P33-19: Lazily promote to a shared bridge slot and bind BOTH
+        // `owner->promoted_` AND `tls_slot()` so ~OpRpcCounterScope() always
+        // folds cross-thread background RPC counts AND restores `tls_slot()`!
+        auto sp = std::make_shared<std::atomic<uint64_t>>(0);
+        owner->promoted_ = sp;
+        tls_slot() = sp;
+        return sp;
+      }
+      return {};
+    }
+    return load_slot(fiber);
   }
 
   // Propagates a caller's RPC counter slot across executor/fiber hops (e.g.
@@ -403,11 +460,15 @@ class OpRpcCounterScope {
   };
 
   uint64_t rpc_count() const {
-    return count_->load(std::memory_order_relaxed);
+    if (using_tls_fast_) {
+      uint64_t n = inline_count_.load(std::memory_order_relaxed);
+      if (promoted_) n += promoted_->load(std::memory_order_relaxed);
+      return n;
+    }
+    return count_ ? count_->load(std::memory_order_relaxed) : 0;
   }
 
  private:
-
   struct FiberShard {
     std::mutex mu;
     std::unordered_map<void *, SlotPtr> map;
@@ -422,6 +483,16 @@ class OpRpcCounterScope {
 
   static SlotPtr &tls_slot() {
     thread_local SlotPtr cur;
+    return cur;
+  }
+
+  static std::atomic<uint64_t> *&tls_raw_slot() {
+    thread_local std::atomic<uint64_t> *cur = nullptr;
+    return cur;
+  }
+
+  static OpRpcCounterScope *&tls_owner_scope() {
+    thread_local OpRpcCounterScope *cur = nullptr;
     return cur;
   }
 
@@ -454,7 +525,12 @@ class OpRpcCounterScope {
   AmplifiedOpKind op_;
   WindowedOpAmplificationRecorder *rec_;
   bool record_on_zero_ = false;
+  bool using_tls_fast_ = false;
   void *fiber_key_ = nullptr;
+  std::atomic<uint64_t> inline_count_{0};
+  std::atomic<uint64_t> *prev_tls_raw_ = nullptr;
+  OpRpcCounterScope *prev_tls_owner_ = nullptr;
+  SlotPtr promoted_;
   SlotPtr count_;
   SlotPtr prev_;
 };

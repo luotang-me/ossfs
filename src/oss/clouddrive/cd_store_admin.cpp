@@ -1491,14 +1491,25 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
       }
     }
     const uint64_t rss_before = read_rss_kb();
+    const auto jm_before = JemallocHelper::read_stats();
     const size_t evicted =
         id_cache ? id_cache->trim_for_memory_pressure(frac) : 0;
     if (download_urls) download_urls->clear();
     auto rres = JemallocHelper::reclaim(rmode);
     const uint64_t rss_after = read_rss_kb();
+    const auto jm_after = JemallocHelper::read_stats();
+    const uint64_t reclaimed_res =
+        (jm_before.resident_bytes > jm_after.resident_bytes)
+            ? (jm_before.resident_bytes - jm_after.resident_bytes)
+            : 0ULL;
     std::string out =
         "{\"rss_before_kb\":" + std::to_string(rss_before) +
         ",\"rss_after_kb\":" + std::to_string(rss_after) +
+        ",\"allocated_before_bytes\":" +
+        std::to_string(jm_before.allocated_bytes) +
+        ",\"allocated_after_bytes\":" +
+        std::to_string(jm_after.allocated_bytes) +
+        ",\"reclaimed_resident_bytes\":" + std::to_string(reclaimed_res) +
         ",\"evicted_entries\":" + std::to_string(evicted) +
         ",\"malloc_trim_ret\":" + std::to_string(rres.malloc_trim_ret) +
         ",\"busy_skipped\":" +
@@ -1635,6 +1646,9 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
       if (q > p) toks.emplace_back(rest.substr(p, q - p));
       p = q;
     }
+    if (toks.size() >= 3 && toks[0] == "get" && toks[1] == "--prefix") {
+      return reg.format_prefix_json(toks[2]) + "\n";
+    }
     if (toks.size() >= 2 && toks[0] == "get") {
       int64_t val = 0;
       if (!reg.get(toks[1], &val)) return "ERROR unknown flag: " + toks[1] + "\n";
@@ -1681,10 +1695,12 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
       FailpointRegistry::Action act = FailpointRegistry::Action::kNone;
       if (toks[2] == "errno") {
         act = FailpointRegistry::Action::kReturnErrno;
-      } else if (toks[2] == "delay_ms") {
+      } else if (toks[2] == "delay_ms" || toks[2] == "delay") {
         act = FailpointRegistry::Action::kDelayMs;
+      } else if (toks[2] == "abort") {
+        act = FailpointRegistry::Action::kAbort;
       } else {
-        return "ERROR unsupported action (use errno or delay_ms)\n";
+        return "ERROR unsupported action (use errno, delay, delay_ms, or abort)\n";
       }
       int val = std::atoi(toks[3].c_str());
       int times = toks.size() >= 5 ? std::atoi(toks[4].c_str()) : -1;
@@ -1819,6 +1835,7 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     auto nb = NodeTableBudget::global().snapshot();
     auto dm = DiskMonitor::global().snapshot();
     auto lk = PosixLockManager::global().stats();
+    auto ph = PoolHealthMonitor::global().snapshot(5000);
     auto rd_amp = WindowedOpAmplificationRecorder::global().snapshot(
         AmplifiedOpKind::kReaddir);
     auto rn_amp = WindowedOpAmplificationRecorder::global().snapshot(
@@ -1832,6 +1849,15 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
         << ",\"memory\":" << JemallocHelper::format_stats_json()
         << ",\"qos\":" << MountpointQosController::global().format_status_json()
         << ",\"accesslog\":" << FuseAccessLog::global().format_status_json()
+        << ",\"pool_health\":{\"lanes\":" << ph.lanes
+        << ",\"stalled_lanes\":" << ph.stalled_lanes
+        << ",\"pending_diff\":" << ph.pending_accounting_diff
+        << ",\"stalled_lane_indices\":[";
+    for (size_t i = 0; i < ph.stalled_lane_indices.size(); ++i) {
+      if (i > 0) oss << ',';
+      oss << ph.stalled_lane_indices[i];
+    }
+    oss << "]}"
         << ",\"node_budget\":{\"active_nodes\":" << nb.active_nodes
         << ",\"active_bytes\":" << nb.active_bytes
         << ",\"max_nodes\":" << nb.max_nodes

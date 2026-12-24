@@ -32,6 +32,7 @@
 
 #include "common/io_priority.h"
 #include "common/logger.h"
+#include "common/utils.h"
 #include "metric/metrics.h"
 
 namespace OssFileSystem {
@@ -633,20 +634,43 @@ int validate_range_response(const HttpResponse &resp, uint64_t offset,
     if (offset > 0) {
       return fail("HTTP 200 returned for non-zero Range offset");
     }
+    std::string_view cl_hdr;
+    if (!resp.singleton_header("Content-Length", &cl_hdr)) {
+      return fail("duplicate HTTP 200 Content-Length header");
+    }
+    uint64_t cl = 0;
+    const bool has_cl = !cl_hdr.empty();
+    if (has_cl && !parse_u64_strict(cl_hdr, &cl)) {
+      return fail("malformed HTTP 200 Content-Length header");
+    }
     if (expected_item_size > 0 && size < expected_item_size) {
-      std::string_view cl_hdr = resp.header("Content-Length");
-      uint64_t cl = 0;
-      if (!cl_hdr.empty() && parse_u64_strict(cl_hdr, &cl) && cl > size) {
+      if (has_cl && cl > size) {
         return fail("HTTP 200 Content-Length exceeds partial Range request");
       }
       if (resp.sink_bytes > size) {
         return fail("HTTP 200 payload exceeds partial Range request");
       }
     }
+    // P33-18: Reject truncated HTTP 200 responses where sink_bytes < Content-Length.
+    if (has_cl && resp.sink_bytes != cl) {
+      return fail("HTTP 200 payload truncated relative to Content-Length");
+    }
     return 0;
   }
   if (resp.status == 206) {
-    std::string_view cr = resp.header("Content-Range");
+    std::string_view cr;
+    if (!resp.singleton_header("Content-Range", &cr)) {
+      return fail("duplicate HTTP 206 Content-Range header");
+    }
+    std::string_view cl_hdr;
+    if (!resp.singleton_header("Content-Length", &cl_hdr)) {
+      return fail("duplicate HTTP 206 Content-Length header");
+    }
+    uint64_t cl = 0;
+    const bool has_cl = !cl_hdr.empty();
+    if (has_cl && !parse_u64_strict(cl_hdr, &cl)) {
+      return fail("malformed HTTP 206 Content-Length header");
+    }
     if (!cr.empty()) {
       ContentRangeSpec spec;
       if (!parse_content_range(cr, &spec)) {
@@ -665,10 +689,18 @@ int validate_range_response(const HttpResponse &resp, uint64_t offset,
       if (spec.has_total && spec.end >= spec.total) {
         return fail("HTTP 206 Content-Range end >= total");
       }
+      if (has_cl && cl != span) {
+        return fail("HTTP 206 Content-Length disagrees with Content-Range span");
+      }
+      if (resp.sink_bytes != span) {
+        return fail("HTTP 206 payload length mismatches Content-Range span");
+      }
       if (spec.has_total && expected_item_size > 0 &&
           spec.total != expected_item_size) {
         if (size_drift_total_out) *size_drift_total_out = spec.total;
       }
+    } else if (has_cl && resp.sink_bytes != cl) {
+      return fail("HTTP 206 payload truncated relative to Content-Length");
     }
     if (resp.sink_bytes > size) {
       return fail("HTTP 206 payload exceeds requested size");
@@ -781,7 +813,8 @@ static bool is_retryable_errno(int r) {
 // +/-20% jitter so that per-vCPU stores retrying after the same throttling
 // response do not hit the server in lockstep.
 static uint64_t with_jitter(uint64_t us) {
-  thread_local std::minstd_rand rng(std::random_device{}());
+  // P29 (NEW-P0-8): Avoid raw std::random_device (throws std::system_error on EMFILE).
+  thread_local std::minstd_rand rng(static_cast<uint32_t>(safe_random_seed()));
   if (us < 10) return us;
   uint64_t span = us / 5;
   return us - span + rng() % (2 * span + 1);
@@ -892,10 +925,7 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
     req.add_header(name, std::move(val));
   };
   auto generate_uuid_v4 = []() -> std::string {
-    thread_local std::mt19937_64 rng([]() {
-      std::random_device rd;
-      return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
-    }());
+    thread_local std::mt19937_64 rng(safe_random_seed());
     uint64_t a = rng();
     uint64_t b = rng();
     // RFC 4122 version 4, variant 1.

@@ -73,8 +73,11 @@ class JemallocHelper {
     bool is_jemalloc = false;
     bool background_thread = false;
     bool allocated_bytes_valid = false;
+    bool config_prof = false;
+    ssize_t opt_lg_prof_sample = -1;
     uint64_t rss_kb = 0;
     size_t allocated_bytes = 0;
+    size_t allocated_bytes_raw = 0;
     size_t active_bytes = 0;
     size_t resident_bytes = 0;
     size_t retained_bytes = 0;
@@ -307,12 +310,22 @@ class JemallocHelper {
     if (fn != nullptr) {
       st.is_jemalloc = true;
       st.background_thread = background_thread_enabled();
+      {
+        size_t bsz = sizeof(bool);
+        (void)fn("config.prof", &st.config_prof, &bsz, nullptr, 0);
+        size_t lsz = sizeof(ssize_t);
+        ssize_t lg_sample = -1;
+        if (fn("opt.lg_prof_sample", &lg_sample, &lsz, nullptr, 0) == 0) {
+          st.opt_lg_prof_sample = lg_sample;
+        }
+      }
       uint64_t epoch = 1;
       size_t sz = sizeof(epoch);
       for (int attempt = 0; attempt < 3; ++attempt) {
         (void)fn("epoch", &epoch, &sz, &epoch, sz);
         size_t ssz = sizeof(size_t);
         int r_alloc = fn("stats.allocated", &st.allocated_bytes, &ssz, nullptr, 0);
+        st.allocated_bytes_raw = st.allocated_bytes;
         ssz = sizeof(size_t);
         int r_act = fn("stats.active", &st.active_bytes, &ssz, nullptr, 0);
         ssz = sizeof(size_t);
@@ -332,6 +345,7 @@ class JemallocHelper {
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
     struct mallinfo2 mi = ::mallinfo2();
     st.allocated_bytes = mi.uordblks;
+    st.allocated_bytes_raw = mi.uordblks;
     st.allocated_bytes_valid = true;
     st.glibc_free_bytes = mi.fordblks;
     st.glibc_arena_bytes = mi.arena;
@@ -347,10 +361,16 @@ class JemallocHelper {
       return "{\"allocator\":\"jemalloc\""
              ",\"background_thread\":" +
              std::string(st.background_thread ? "true" : "false") +
+             ",\"config_prof\":" +
+             std::string(st.config_prof ? "true" : "false") +
+             ",\"opt_lg_prof_sample\":" +
+             std::to_string(st.opt_lg_prof_sample) +
              ",\"allocated_bytes_valid\":" +
              std::string(st.allocated_bytes_valid ? "true" : "false") +
              ",\"rss_kb\":" + std::to_string(st.rss_kb) +
              ",\"allocated_bytes\":" + std::to_string(st.allocated_bytes) +
+             ",\"allocated_bytes_raw\":" +
+             std::to_string(st.allocated_bytes_raw) +
              ",\"active_bytes\":" + std::to_string(st.active_bytes) +
              ",\"resident_bytes\":" + std::to_string(st.resident_bytes) +
              ",\"retained_bytes\":" + std::to_string(st.retained_bytes) +
@@ -362,11 +382,15 @@ class JemallocHelper {
              ",\"prctl\":" + pr.to_json() + "}";
     }
     return "{\"allocator\":\"glibc\""
+           ",\"config_prof\":false"
+           ",\"opt_lg_prof_sample\":-1"
            ",\"allocated_bytes_valid\":" +
            std::string(st.allocated_bytes_valid ? "true" : "false") +
            ",\"rss_kb\":" +
            std::to_string(st.rss_kb) +
            ",\"allocated_bytes\":" + std::to_string(st.allocated_bytes) +
+           ",\"allocated_bytes_raw\":" +
+           std::to_string(st.allocated_bytes_raw) +
            ",\"free_bytes\":" + std::to_string(st.glibc_free_bytes) +
            ",\"arena_bytes\":" + std::to_string(st.glibc_arena_bytes) +
            ",\"mmap_bytes\":" + std::to_string(st.glibc_mmap_bytes) +

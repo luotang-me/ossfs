@@ -37,6 +37,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/utils.h"
+
 namespace OssFileSystem {
 
 // P16-C1: Lifecycle & Overwrite Consistency Primitives (inspired by ByteFuse
@@ -77,8 +79,8 @@ class MountHiddenNamespace {
       if (h.size() >= 24) break;
     }
     if (h.empty()) h = "host";
-    std::random_device rd;
-    uint64_t r = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+    // P29 (NEW-P0-8): Never call raw std::random_device (throws on EMFILE).
+    uint64_t r = safe_random_seed();
     char buf[96];
     std::snprintf(buf, sizeof(buf), "%s-%d-%016llx", h.c_str(),
                   static_cast<int>(::getpid()),
@@ -104,6 +106,26 @@ class MountHiddenNamespace {
     std::string pfx = mount_prefix();
     if (!key.empty() && key.front() == '/') key.remove_prefix(1);
     return key.size() > pfx.size() && key.compare(0, pfx.size(), pfx) == 0;
+  }
+
+  // P29 (NEW-P0-13): Guard `.ossfs2-hidden` and all descendants against
+  // user-initiated unlink/rmdir/rename/create/link destruction across mounts.
+  static bool is_hidden_namespace_path(std::string_view path) {
+    while (!path.empty() && path.front() == '/') path.remove_prefix(1);
+    while (!path.empty() && path.back() == '/') path.remove_suffix(1);
+    constexpr std::string_view kRoot(kHiddenRootPrefix);
+    if (path == kRoot) return true;
+    return path.size() > kRoot.size() &&
+           path.compare(0, kRoot.size(), kRoot) == 0 &&
+           path[kRoot.size()] == '/';
+  }
+
+  static bool overlaps_hidden_dir(std::string_view path) {
+    return is_hidden_namespace_path(path);
+  }
+
+  static bool is_internal_key(std::string_view key) {
+    return is_hidden_namespace_path(key);
   }
 
  private:
@@ -213,8 +235,26 @@ class OverwriteRetentionTable {
 };
 
 // Crash-safe append-only UnlinkIntent WAL recording hidden object keys before
-// hide-rename (PREPARE) and after remote delete succeeds (COMMIT), enabling
-// deterministic orphan sweep after SIGKILL or clean unmount.
+// hide-rename (PREPARE), remote delete submission (SUBMIT), uncertain network
+// failures (QUARANTINE), and completion (COMMIT), with ETag / VersionId /
+// mount_id binding so cross-mount recovery never deletes another mount's
+// in-flight or uncertain objects (P30 Group 8).
+enum class UnlinkIntentState : uint8_t {
+  kPrepared = 0,
+  kSubmitted = 1,
+  kQuarantined = 2,
+  kCommitted = 3,
+};
+
+struct UnlinkIntentRecord {
+  std::string hidden_key;
+  std::string mount_id;
+  std::string etag;
+  std::string version_id;
+  UnlinkIntentState state = UnlinkIntentState::kPrepared;
+  std::string quarantine_reason;
+};
+
 class UnlinkIntentJournal {
  public:
   explicit UnlinkIntentJournal(std::string path = {}) : path_(std::move(path)) {}
@@ -233,31 +273,138 @@ class UnlinkIntentJournal {
     return append_line("P", hidden_key);
   }
 
+  bool record_prepare_v2(std::string_view hidden_key, std::string_view mount_id,
+                         std::string_view etag,
+                         std::string_view version_id = {}) {
+    return append_v2_line("P2", hidden_key, mount_id, etag, version_id, {});
+  }
+
+  bool record_submitted(std::string_view hidden_key,
+                        std::string_view mount_id = {}) {
+    return append_v2_line("S", hidden_key, mount_id, {}, {}, {});
+  }
+
+  bool record_quarantine(std::string_view hidden_key,
+                         std::string_view reason,
+                         std::string_view mount_id = {}) {
+    return append_v2_line("Q", hidden_key, mount_id, {}, {}, reason);
+  }
+
   bool record_commit(std::string_view hidden_key) {
     return append_line("C", hidden_key);
   }
 
-  // Replays the journal and returns all PREPAREd keys that were never COMMITted.
-  std::vector<std::string> recover_uncommitted() const {
+  // Replays the journal into full state-machine records (excluding COMMITted).
+  std::vector<UnlinkIntentRecord> recover_records() const {
     std::lock_guard<std::mutex> lk(mu_);
-    std::vector<std::string> out;
+    std::vector<UnlinkIntentRecord> out;
     if (path_.empty()) return out;
     std::ifstream ifs(path_);
     if (!ifs.is_open()) return out;
-    std::unordered_set<std::string> pending;
+    std::unordered_map<std::string, UnlinkIntentRecord> table;
     std::string line;
     while (std::getline(ifs, line)) {
-      if (line.size() < 3 || line[1] != '\t') continue;
-      char op = line[0];
-      std::string key = line.substr(2);
-      if (op == 'P') {
-        pending.insert(std::move(key));
-      } else if (op == 'C') {
-        pending.erase(key);
+      if (line.size() < 3) continue;
+      // P33-15: Verify trailing CRC32 checksum when present (`\tCRC=<8hex>`),
+      // dropping torn/corrupted tail lines instead of aliasing truncated keys.
+      std::string_view payload(line);
+      const size_t crc_pos = payload.rfind("\tCRC=");
+      if (crc_pos != std::string_view::npos) {
+        std::string_view body = payload.substr(0, crc_pos);
+        std::string_view hex = payload.substr(crc_pos + 5);
+        if (hex.size() != 8) continue;
+        uint32_t expected_crc = 0;
+        if (!parse_hex32(hex, &expected_crc)) continue;
+        if (crc32_ieee(body.data(), body.size()) != expected_crc) continue;
+        payload = body;
+      }
+      std::vector<std::string> cols;
+      size_t start = 0;
+      while (true) {
+        size_t tab = payload.find('\t', start);
+        if (tab == std::string_view::npos) {
+          cols.emplace_back(payload.substr(start));
+          break;
+        }
+        cols.emplace_back(payload.substr(start, tab - start));
+        start = tab + 1;
+      }
+      if (cols.size() < 2 || cols[1].empty()) continue;
+      const std::string &op = cols[0];
+      const std::string &key = cols[1];
+      if (op == "P") {
+        auto &r = table[key];
+        r.hidden_key = key;
+        r.state = UnlinkIntentState::kPrepared;
+      } else if (op == "P2") {
+        auto &r = table[key];
+        r.hidden_key = key;
+        if (cols.size() > 2) r.mount_id = cols[2];
+        if (cols.size() > 3) r.etag = cols[3];
+        if (cols.size() > 4) r.version_id = cols[4];
+        r.state = UnlinkIntentState::kPrepared;
+      } else if (op == "S") {
+        auto &r = table[key];
+        r.hidden_key = key;
+        if (cols.size() > 2 && !cols[2].empty()) r.mount_id = cols[2];
+        r.state = UnlinkIntentState::kSubmitted;
+      } else if (op == "Q") {
+        auto &r = table[key];
+        r.hidden_key = key;
+        if (cols.size() > 2 && !cols[2].empty()) r.mount_id = cols[2];
+        if (cols.size() > 5) r.quarantine_reason = cols[5];
+        r.state = UnlinkIntentState::kQuarantined;
+      } else if (op == "C") {
+        table.erase(key);
       }
     }
-    out.assign(pending.begin(), pending.end());
-    std::sort(out.begin(), out.end());
+    out.reserve(table.size());
+    for (auto &kv : table) out.push_back(std::move(kv.second));
+    std::sort(out.begin(), out.end(),
+              [](const UnlinkIntentRecord &a, const UnlinkIntentRecord &b) {
+                return a.hidden_key < b.hidden_key;
+              });
+    return out;
+  }
+
+  // Returns true if a new mount with `new_mount_id` must reject automatic
+  // startup cleanup because another mount has quarantined or uncertain
+  // submitted intents in this journal (prevents cross-mount data deletion!).
+  bool should_reject_new_mount(std::string_view new_mount_id,
+                               std::string *reason_out = nullptr) const {
+    auto recs = recover_records();
+    for (const auto &r : recs) {
+      const bool foreign_mount =
+          !r.mount_id.empty() && !new_mount_id.empty() &&
+          r.mount_id != new_mount_id;
+      if (r.state == UnlinkIntentState::kQuarantined) {
+        if (reason_out) {
+          *reason_out = "quarantined unlink intent for " + r.hidden_key +
+                        " (" + r.quarantine_reason + ")";
+        }
+        return true;
+      }
+      if (foreign_mount && r.state == UnlinkIntentState::kSubmitted) {
+        if (reason_out) {
+          *reason_out = "foreign mount " + r.mount_id +
+                        " has submitted uncertain unlink intent for " +
+                        r.hidden_key;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Replays the journal and returns all PREPAREd keys that were never COMMITted
+  // (excluding quarantined records which require explicit operator/ETag verify).
+  std::vector<std::string> recover_uncommitted() const {
+    std::vector<std::string> out;
+    for (const auto &r : recover_records()) {
+      if (r.state != UnlinkIntentState::kQuarantined) {
+        out.push_back(r.hidden_key);
+      }
+    }
     return out;
   }
 
@@ -283,6 +430,73 @@ class UnlinkIntentJournal {
   }
 
  private:
+  static uint32_t crc32_ieee(const void *data, size_t len) {
+    const auto *p = static_cast<const uint8_t *>(data);
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+      crc ^= p[i];
+      for (int b = 0; b < 8; ++b) {
+        crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+      }
+    }
+    return ~crc;
+  }
+
+  static std::string format_hex32(uint32_t v) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%08x", v);
+    return std::string(buf, 8);
+  }
+
+  static bool parse_hex32(std::string_view sv, uint32_t *out) {
+    if (sv.size() != 8) return false;
+    uint32_t v = 0;
+    for (char c : sv) {
+      uint32_t d = 0;
+      if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(10 + c - 'a');
+      else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(10 + c - 'A');
+      else return false;
+      v = (v << 4) | d;
+    }
+    if (out) *out = v;
+    return true;
+  }
+
+  static std::string sanitize_field(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+      if (c == '\t' || c == '\n' || c == '\r') {
+        out.push_back(' ');
+      } else {
+        out.push_back(c);
+      }
+    }
+    return out;
+  }
+
+  bool append_v2_line(const char *tag, std::string_view key,
+                      std::string_view mount_id, std::string_view etag,
+                      std::string_view version_id, std::string_view reason) {
+    while (!key.empty() && key.front() == '/') key.remove_prefix(1);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (path_.empty() || key.empty()) return false;
+    int fd = ::open(path_.c_str(), O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC,
+                    0600);
+    if (fd < 0) return false;
+    std::string body = std::string(tag) + "\t" + sanitize_field(key) + "\t" +
+                       sanitize_field(mount_id) + "\t" + sanitize_field(etag) +
+                       "\t" + sanitize_field(version_id) + "\t" +
+                       sanitize_field(reason);
+    std::string rec = body + "\tCRC=" +
+                      format_hex32(crc32_ieee(body.data(), body.size())) + "\n";
+    ssize_t wn = ::write(fd, rec.data(), rec.size());
+    (void)::fsync(fd);
+    ::close(fd);
+    return wn == static_cast<ssize_t>(rec.size());
+  }
+
   bool append_line(const char *tag, std::string_view key) {
     while (!key.empty() && key.front() == '/') key.remove_prefix(1);
     std::lock_guard<std::mutex> lk(mu_);
@@ -290,12 +504,9 @@ class UnlinkIntentJournal {
     int fd = ::open(path_.c_str(), O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC,
                     0600);
     if (fd < 0) return false;
-    std::string rec;
-    rec.reserve(key.size() + 3);
-    rec.append(tag);
-    rec.push_back('\t');
-    rec.append(key.data(), key.size());
-    rec.push_back('\n');
+    std::string body = std::string(tag) + "\t" + sanitize_field(key);
+    std::string rec = body + "\tCRC=" +
+                      format_hex32(crc32_ieee(body.data(), body.size())) + "\n";
     ssize_t wn = ::write(fd, rec.data(), rec.size());
     (void)::fsync(fd);
     ::close(fd);

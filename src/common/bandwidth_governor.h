@@ -16,11 +16,15 @@
 
 #pragma once
 
+#include <photon/thread/thread.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 namespace OssFileSystem {
@@ -115,6 +119,28 @@ class BandwidthGovernor {
     return throttle_background_for_mount_us(mount_id, bytes, 1.0, anchor_us);
   }
 
+  // P30 (P1): Cancellable cooperative throttle wait (10ms slices checking
+  // `is_cancelled()` so seeks/closes never block 250ms inside prefetch pacing!).
+  // Returns true if full wait elapsed, false if aborted early by cancellation.
+  static bool wait_throttle_cancellable_us(
+      uint64_t delay_us, const std::function<bool()> &is_cancelled = nullptr) {
+    if (delay_us == 0) return true;
+    constexpr uint64_t kMaxSingleCapUs = 250000ULL;
+    constexpr uint64_t kSliceUs = 10000ULL;
+    uint64_t remaining = std::min<uint64_t>(delay_us, kMaxSingleCapUs);
+    while (remaining > 0) {
+      if (is_cancelled && is_cancelled()) return false;
+      uint64_t step = std::min<uint64_t>(remaining, kSliceUs);
+      if (photon::CURRENT != nullptr) {
+        photon::thread_usleep(step);
+      } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(step));
+      }
+      remaining -= step;
+    }
+    return !(is_cancelled && is_cancelled());
+  }
+
   // P27 (P1-6): Adaptive PrefetchConcurrencyLimiter (proportional step-down on
   // throttling / low hit ratio; 2 consecutive healthy samples to step up).
   class PrefetchConcurrencyLimiter {
@@ -158,6 +184,12 @@ class BandwidthGovernor {
     uint32_t healthy_streak_ = 0;
     std::mutex mu_;
   };
+
+  // Process-wide closed-loop PrefetchConcurrencyLimiter shared across readers.
+  PrefetchConcurrencyLimiter &concurrency_limiter() { return conc_limiter_; }
+  const PrefetchConcurrencyLimiter &concurrency_limiter() const {
+    return conc_limiter_;
+  }
 
   // P21 (P1-3): Live EWMA prefetch hit-ratio tracker so background throttling
   // adapts to real sequential vs random workload usefulness (replaces fixed 0.75).
@@ -233,6 +265,9 @@ class BandwidthGovernor {
       bg_throttled_ops_.fetch_add(1, std::memory_order_relaxed);
       bg_throttled_us_.fetch_add(delay, std::memory_order_relaxed);
     }
+    // P35-5: Close the feedback loop into PrefetchConcurrencyLimiter so
+    // background throttling & low hit ratios step down active concurrency.
+    (void)conc_limiter_.on_sample(delay, hit_ratio);
     return delay;
   }
 
@@ -293,6 +328,7 @@ class BandwidthGovernor {
   std::atomic<uint64_t> ewma_hit_bps_{7500};
   std::atomic<uint64_t> prefetch_hits_{0};
   std::atomic<uint64_t> prefetch_misses_{0};
+  PrefetchConcurrencyLimiter conc_limiter_{16, 1};
 };
 
 }  // namespace OssFileSystem

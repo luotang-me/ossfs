@@ -459,10 +459,13 @@ class CurlHttpTransport final : public IHttpTransport {
     }
     {
       std::lock_guard<std::mutex> lk(easy_pool_mu_);
-      for (CURL *e : easy_pool_) {
-        if (e) curl_easy_cleanup(e);
+      for (auto &kv : easy_pools_) {
+        for (CURL *e : kv.second) {
+          if (e) curl_easy_cleanup(e);
+        }
       }
-      easy_pool_.clear();
+      easy_pools_.clear();
+      easy_pool_total_ = 0;
     }
   }
 
@@ -529,6 +532,10 @@ class CurlHttpTransport final : public IHttpTransport {
     st.curl_shards = shard_count_.load(std::memory_order_acquire);
     st.early_data_requests =
         early_data_requests_.load(std::memory_order_relaxed);
+    st.slow_warn_requests =
+        slow_warn_requests_.load(std::memory_order_relaxed);
+    st.slow_error_requests =
+        slow_error_requests_.load(std::memory_order_relaxed);
     return st;
   }
 
@@ -1077,12 +1084,15 @@ class CurlHttpTransport final : public IHttpTransport {
     return shards_[idx];
   }
 
-  CURL *acquire_easy() {
+  CURL *acquire_easy(const std::string &partition_key) {
     {
       std::lock_guard<std::mutex> lk(easy_pool_mu_);
-      if (!easy_pool_.empty()) {
-        CURL *e = easy_pool_.back();
-        easy_pool_.pop_back();
+      auto it = easy_pools_.find(partition_key);
+      if (it != easy_pools_.end() && !it->second.empty()) {
+        CURL *e = it->second.back();
+        it->second.pop_back();
+        if (easy_pool_total_ > 0) easy_pool_total_--;
+        if (it->second.empty()) easy_pools_.erase(it);
         curl_easy_reset(e);
         return e;
       }
@@ -1090,12 +1100,14 @@ class CurlHttpTransport final : public IHttpTransport {
     return curl_easy_init();
   }
 
-  void release_easy(CURL *easy) {
+  void release_easy(const std::string &partition_key, CURL *easy) {
     if (!easy) return;
     {
       std::lock_guard<std::mutex> lk(easy_pool_mu_);
-      if (easy_pool_.size() < 64) {
-        easy_pool_.push_back(easy);
+      auto &vec = easy_pools_[partition_key];
+      if (vec.size() < 32 && easy_pool_total_ < 128) {
+        vec.push_back(easy);
+        easy_pool_total_++;
         return;
       }
     }
@@ -1156,10 +1168,11 @@ class CurlHttpTransport final : public IHttpTransport {
     return true;
   }
 
-  CURL *build_easy(const HttpRequest &req, RequestJob *job,
-                   EpollMultiState *ep_state, struct curl_slist **headers_out,
+  CURL *build_easy(const HttpRequest &req, const std::string &partition_key,
+                   RequestJob *job, EpollMultiState *ep_state,
+                   struct curl_slist **headers_out,
                    struct curl_slist **resolve_out) {
-    CURL *easy = acquire_easy();
+    CURL *easy = acquire_easy(partition_key);
     if (!easy) return nullptr;
     if (resolve_out) *resolve_out = nullptr;
 
@@ -1281,6 +1294,9 @@ class CurlHttpTransport final : public IHttpTransport {
     }
     uint64_t eff_timeout_us =
         req.timeout_us > 0 ? req.timeout_us : opts_.timeout_us;
+    if (req.method == HttpMethod::kDelete) {
+      eff_timeout_us = clamp_delete_deadline_us(eff_timeout_us, req.timeout_us);
+    }
     long min_timeout_ms = req.timeout_us > 0 ? 10L : 1000L;
     long timeout_ms = std::max<long>(
         min_timeout_ms, static_cast<long>(eff_timeout_us / 1000ULL));
@@ -1565,15 +1581,24 @@ class CurlHttpTransport final : public IHttpTransport {
       }
     } fm_guard{this, &fallback};
 
+    const char *early_dns_policy =
+        (opts_.enable_ipv4 && opts_.enable_ipv6)
+            ? "dual"
+            : (opts_.enable_ipv6 ? "ipv6" : "ipv4");
+    const std::string easy_partition_key =
+        SharedCurlPoolKey::from_url(req.url, opts_.verify_peer, early_dns_policy)
+            .canonical_key();
     struct curl_slist *hdrs = nullptr;
     struct curl_slist *resolve_list = nullptr;
     job->easy =
-        build_easy(req, job.get(), can_use_shard ? &shard->ep : &fallback->ep,
-                   &hdrs, &resolve_list);
+        build_easy(req, easy_partition_key, job.get(),
+                   can_use_shard ? &shard->ep : &fallback->ep, &hdrs,
+                   &resolve_list);
     if (!job->easy) return -ENOMEM;
 
     struct EasyGuard {
       CurlHttpTransport *self;
+      std::string partition_key;
       CURL *easy;
       struct curl_slist *hdrs;
       struct curl_slist *resolve_list;
@@ -1581,12 +1606,12 @@ class CurlHttpTransport final : public IHttpTransport {
         if (easy) {
           if (resolve_list) curl_easy_setopt(easy, CURLOPT_RESOLVE, nullptr);
           if (hdrs) curl_easy_setopt(easy, CURLOPT_HTTPHEADER, nullptr);
-          self->release_easy(easy);
+          self->release_easy(partition_key, easy);
         }
         if (hdrs) curl_slist_free_all(hdrs);
         if (resolve_list) curl_slist_free_all(resolve_list);
       }
-    } guard{this, job->easy, hdrs, resolve_list};
+    } guard{this, easy_partition_key, job->easy, hdrs, resolve_list};
 
     if (!can_use_shard) {
       CURLM *local_multi = fallback->multi;
@@ -1723,6 +1748,24 @@ class CurlHttpTransport final : public IHttpTransport {
         (req.timeout_us == 0 && is_bulk && low_speed_bps > 0 &&
          low_speed_sec > 0);
     const uint64_t start_us = steady_now_us();
+    const char *dns_policy = (opts_.enable_ipv4 && opts_.enable_ipv6)
+                                 ? "dual"
+                                 : (opts_.enable_ipv6 ? "ipv6" : "ipv4");
+    const SharedCurlPoolKey pool_key =
+        SharedCurlPoolKey::from_url(req.url, opts_.verify_peer, dns_policy);
+    uint64_t pool_handle_id = 0;
+    const bool pool_leased =
+        SharedCurlPool::global().acquire_slot(pool_key, &pool_handle_id);
+    // P33-19: RAII guard ensures cancelled / timed-out requests NEVER leak
+    // SharedCurlPool slots!
+    bool pool_released = false;
+    bool pool_ok = false;
+    DEFER({
+      if (pool_leased && !pool_released) {
+        SharedCurlPool::global().release_slot(pool_key, pool_handle_id,
+                                              pool_ok);
+      }
+    });
 
     shard->pending_add_mpsc.push(new ShardRunner::JobNode{nullptr, job});
     shard->wake();
@@ -1787,6 +1830,23 @@ class CurlHttpTransport final : public IHttpTransport {
       }
       if (wait_done(wait_us)) break;
     }
+    if (pool_leased) {
+      pool_ok = (job->multi_err == CURLM_OK && job->result == CURLE_OK);
+      SharedCurlPool::global().release_slot(pool_key, pool_handle_id, pool_ok);
+      pool_released = true;
+    }
+    const uint64_t total_lat_us = steady_now_us() - start_us;
+    if (total_lat_us >= kHttpSlowErrorUs) {
+      slow_error_requests_.fetch_add(1, std::memory_order_relaxed);
+      LOG_ERROR("curl HTTP slow error (`ms): ` ` status=`",
+                total_lat_us / 1000ULL, http_method_name(req.method),
+                redact_http_url(req.url), resp.status);
+    } else if (total_lat_us >= kHttpSlowWarnUs) {
+      slow_warn_requests_.fetch_add(1, std::memory_order_relaxed);
+      LOG_WARN("curl HTTP slow warn (`ms): ` ` status=`",
+               total_lat_us / 1000ULL, http_method_name(req.method),
+               redact_http_url(req.url), resp.status);
+    }
     if (job->multi_err != CURLM_OK) return -EIO;
     if (job->body_err < 0) return job->body_err;
     if (job->result != CURLE_OK) {
@@ -1815,7 +1875,8 @@ class CurlHttpTransport final : public IHttpTransport {
   std::vector<std::unique_ptr<FallbackMulti>> fallback_pool_;
 
   std::mutex easy_pool_mu_;
-  std::vector<CURL *> easy_pool_;
+  std::unordered_map<std::string, std::vector<CURL *>> easy_pools_;
+  size_t easy_pool_total_ = 0;
 
   std::atomic<uint64_t> total_requests_{0};
   std::atomic<uint64_t> http3_requests_{0};
@@ -1824,6 +1885,8 @@ class CurlHttpTransport final : public IHttpTransport {
   std::atomic<uint64_t> ktls_connections_{0};
   std::atomic<uint64_t> early_data_requests_{0};
   std::atomic<uint64_t> dns_resolve_feed_hits_{0};
+  std::atomic<uint64_t> slow_warn_requests_{0};
+  std::atomic<uint64_t> slow_error_requests_{0};
 };
 
 }  // namespace

@@ -18,8 +18,9 @@
 
 #include <errno.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
+
+#include "common/ops_self_heal.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -80,27 +81,10 @@ struct ExportEntry {
 
 int run_exec_no_shell(const std::vector<std::string> &argv) {
   if (argv.empty()) return -EINVAL;
-  pid_t pid = ::fork();
-  if (pid < 0) return -errno;
-  if (pid == 0) {
-    std::vector<char *> cargv;
-    cargv.reserve(argv.size() + 1);
-    for (const auto &a : argv) {
-      cargv.push_back(const_cast<char *>(a.c_str()));
-    }
-    cargv.push_back(nullptr);
-    ::execvp(cargv[0], cargv.data());
-    _exit(127);
-  }
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0) {
-    if (errno == EINTR) continue;
-    return -errno;
-  }
-  if (WIFEXITED(status)) {
-    return WEXITSTATUS(status) == 0 ? 0 : -EIO;
-  }
-  return -EIO;
+  auto res = SubprocessRunner::run(argv, /*timeout_ms=*/600000);
+  if (res.spawn_errno != 0) return -res.spawn_errno;
+  if (res.timed_out) return -ETIMEDOUT;
+  return res.exit_code == 0 ? 0 : -EIO;
 }
 
 }  // namespace

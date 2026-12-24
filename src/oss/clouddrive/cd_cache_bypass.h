@@ -192,5 +192,239 @@ class SlidingCacheBypass {
   std::atomic<uint64_t> probe_epoch_{0};
 };
 
+// P30 (P1): 10-level read/write-split CacheBypass with background canary
+// SAMPLING state (inspired by ByteFuse DataCache::CacheBypass):
+//   - Level 0..10 bypasses 0%..100% of requests deterministically by key hash.
+//   - Separate independent state machines for Read and Write lanes so slow
+//     cache writes never degrade read hit rate (and vice versa).
+//   - When fully bypassed (level == 10), enters `Mode::kSampling` after
+//     cooldown so background canary probes test cache health OFF foreground P99!
+class LayeredCacheBypass {
+ public:
+  enum class Lane : uint8_t {
+    kRead = 0,
+    kWrite = 1,
+  };
+
+  enum class Mode : uint8_t {
+    kNormal = 0,
+    kDegraded = 1,
+    kBypassed = 2,
+    kSampling = 3,
+  };
+
+  struct Config {
+    uint64_t window_ms = 5000;
+    uint64_t cooldown_ms = 10000;
+    uint64_t slow_threshold_us = 80000;
+    uint32_t min_samples = 8;
+    double escalate_error_ratio = 0.20;
+    double escalate_slow_ratio = 0.45;
+    double recover_error_ratio = 0.05;
+    double recover_slow_ratio = 0.15;
+    uint32_t canary_required_successes = 3;
+  };
+
+  struct LaneSnapshot {
+    Mode mode = Mode::kNormal;
+    uint32_t level = 0;  // 0..10 (level * 10% bypassed)
+    uint64_t skips = 0;
+    uint64_t transitions = 0;
+    uint64_t canary_probes = 0;
+    uint64_t canary_successes = 0;
+  };
+
+  explicit LayeredCacheBypass(const Config &cfg) : cfg_(cfg) {
+    uint64_t now = now_ms();
+    lanes_[0].window_start_ms = now;
+    lanes_[1].window_start_ms = now;
+  }
+  LayeredCacheBypass() : LayeredCacheBypass(Config{}) {}
+
+  bool should_bypass(Lane lane, std::string_view key,
+                     uint64_t now_override_ms = 0) {
+    auto &l = lanes_[static_cast<size_t>(lane)];
+    const uint64_t now = now_override_ms ? now_override_ms : now_ms();
+    uint32_t lvl = l.level.load(std::memory_order_acquire);
+    if (lvl == 0) return false;
+
+    if (lvl >= 10) {
+      Mode m = l.mode.load(std::memory_order_acquire);
+      if (m == Mode::kBypassed) {
+        std::lock_guard<std::mutex> lk(l.mu);
+        if (l.mode.load(std::memory_order_relaxed) == Mode::kBypassed &&
+            now >= l.mode_entered_ms + cfg_.cooldown_ms) {
+          l.mode.store(Mode::kSampling, std::memory_order_release);
+          l.mode_entered_ms = now;
+          l.canary_streak = 0;
+          l.transitions.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      // Foreground traffic remains 100% bypassed during BOTH kBypassed and
+      // kSampling so canary probing never pollutes foreground P99 latency.
+      l.skips.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+
+    // Level 1..9: deterministic FNV-1a bucket in [0, 100).
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : key) {
+      h ^= c;
+      h *= 1099511628211ULL;
+    }
+    const uint32_t bucket = static_cast<uint32_t>(
+        (h ^ (l.epoch.load(std::memory_order_relaxed) * 2654435761ULL)) %
+        100ULL);
+    if (bucket < lvl * 10u) {
+      l.skips.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+    return false;
+  }
+
+  void record(Lane lane, bool ok, uint64_t latency_us,
+              uint64_t now_override_ms = 0) {
+    auto &l = lanes_[static_cast<size_t>(lane)];
+    const uint64_t now = now_override_ms ? now_override_ms : now_ms();
+    std::lock_guard<std::mutex> lk(l.mu);
+    if (now >= l.window_start_ms + cfg_.window_ms) {
+      evaluate_locked(l, now);
+      reset_window_locked(l, now);
+    }
+    l.win_total++;
+    if (!ok) l.win_fail++;
+    if (latency_us >= cfg_.slow_threshold_us) l.win_slow++;
+    if (l.win_total >= cfg_.min_samples) {
+      evaluate_locked(l, now);
+      reset_window_locked(l, now);
+    }
+  }
+
+  // Returns true when background canary thread should execute a lightweight
+  // health probe for `lane`.
+  bool should_run_canary(Lane lane, uint64_t now_override_ms = 0) {
+    auto &l = lanes_[static_cast<size_t>(lane)];
+    const uint64_t now = now_override_ms ? now_override_ms : now_ms();
+    Mode m = l.mode.load(std::memory_order_acquire);
+    if (m == Mode::kSampling) return true;
+    if (m == Mode::kBypassed) {
+      std::lock_guard<std::mutex> lk(l.mu);
+      if (l.mode.load(std::memory_order_relaxed) == Mode::kBypassed &&
+          now >= l.mode_entered_ms + cfg_.cooldown_ms) {
+        l.mode.store(Mode::kSampling, std::memory_order_release);
+        l.mode_entered_ms = now;
+        l.canary_streak = 0;
+        l.transitions.fetch_add(1, std::memory_order_relaxed);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Records the outcome of a background canary probe. After
+  // `canary_required_successes` consecutive fast/healthy probes, drops bypass
+  // level from 10 to 5 (`kDegraded`) to gradually re-admit traffic. A failed
+  // or slow probe returns immediately to `kBypassed` for another cooldown.
+  void record_canary_result(Lane lane, bool ok, uint64_t latency_us,
+                            uint64_t now_override_ms = 0) {
+    auto &l = lanes_[static_cast<size_t>(lane)];
+    const uint64_t now = now_override_ms ? now_override_ms : now_ms();
+    std::lock_guard<std::mutex> lk(l.mu);
+    l.canary_probes.fetch_add(1, std::memory_order_relaxed);
+    if (l.mode.load(std::memory_order_relaxed) != Mode::kSampling) return;
+    if (ok && latency_us < cfg_.slow_threshold_us) {
+      l.canary_successes.fetch_add(1, std::memory_order_relaxed);
+      l.canary_streak++;
+      if (l.canary_streak >= cfg_.canary_required_successes) {
+        set_level_locked(l, 5, Mode::kDegraded, now);
+        l.canary_streak = 0;
+      }
+    } else {
+      l.canary_streak = 0;
+      set_level_locked(l, 10, Mode::kBypassed, now);
+    }
+  }
+
+  LaneSnapshot snapshot(Lane lane) const {
+    const auto &l = lanes_[static_cast<size_t>(lane)];
+    return LaneSnapshot{
+        l.mode.load(std::memory_order_acquire),
+        l.level.load(std::memory_order_acquire),
+        l.skips.load(std::memory_order_relaxed),
+        l.transitions.load(std::memory_order_relaxed),
+        l.canary_probes.load(std::memory_order_relaxed),
+        l.canary_successes.load(std::memory_order_relaxed),
+    };
+  }
+
+ private:
+  struct LaneState {
+    std::mutex mu;
+    uint64_t window_start_ms = 0;
+    uint64_t mode_entered_ms = 0;
+    uint64_t win_total = 0;
+    uint64_t win_fail = 0;
+    uint64_t win_slow = 0;
+    uint32_t canary_streak = 0;
+    std::atomic<Mode> mode{Mode::kNormal};
+    std::atomic<uint32_t> level{0};
+    std::atomic<uint64_t> skips{0};
+    std::atomic<uint64_t> transitions{0};
+    std::atomic<uint64_t> epoch{0};
+    std::atomic<uint64_t> canary_probes{0};
+    std::atomic<uint64_t> canary_successes{0};
+  };
+
+  static uint64_t now_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+
+  static void reset_window_locked(LaneState &l, uint64_t now) {
+    l.window_start_ms = now;
+    l.win_total = 0;
+    l.win_fail = 0;
+    l.win_slow = 0;
+  }
+
+  static void set_level_locked(LaneState &l, uint32_t next_lvl, Mode next_mode,
+                               uint64_t now) {
+    const uint32_t prev_lvl = l.level.load(std::memory_order_relaxed);
+    const Mode prev_mode = l.mode.load(std::memory_order_relaxed);
+    if (prev_lvl == next_lvl && prev_mode == next_mode) return;
+    l.level.store(next_lvl, std::memory_order_release);
+    l.mode.store(next_mode, std::memory_order_release);
+    l.mode_entered_ms = now;
+    l.transitions.fetch_add(1, std::memory_order_relaxed);
+    l.epoch.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  void evaluate_locked(LaneState &l, uint64_t now) {
+    if (l.win_total < cfg_.min_samples) return;
+    const double fail_r =
+        static_cast<double>(l.win_fail) / static_cast<double>(l.win_total);
+    const double slow_r =
+        static_cast<double>(l.win_slow) / static_cast<double>(l.win_total);
+    const uint32_t cur = l.level.load(std::memory_order_relaxed);
+    if (fail_r >= cfg_.escalate_error_ratio ||
+        slow_r >= cfg_.escalate_slow_ratio) {
+      uint32_t step = (fail_r >= cfg_.escalate_error_ratio * 2.5) ? 3u : 1u;
+      uint32_t nxt = std::min<uint32_t>(10u, cur + step);
+      set_level_locked(l, nxt, (nxt >= 10u) ? Mode::kBypassed : Mode::kDegraded,
+                       now);
+    } else if (cur > 0 && cur < 10u && fail_r <= cfg_.recover_error_ratio &&
+               slow_r <= cfg_.recover_slow_ratio) {
+      uint32_t nxt = cur - 1u;
+      set_level_locked(l, nxt, (nxt == 0u) ? Mode::kNormal : Mode::kDegraded,
+                       now);
+    }
+  }
+
+  Config cfg_;
+  LaneState lanes_[2];
+};
+
 }  // namespace clouddrive
 }  // namespace OssFileSystem

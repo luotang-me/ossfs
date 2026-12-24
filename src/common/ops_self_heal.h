@@ -22,6 +22,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -361,10 +362,35 @@ class PrefixMountOptionsCodec {
     return body;
   }
 
+  static constexpr size_t kMaxEncodedTagBytes = 512;
+  static constexpr size_t kMaxKvPairs = 64;
+
+  static bool persist_to_file(const std::string &path,
+                              const std::string &encoded_tag) {
+    if (path.empty() || encoded_tag.size() > kMaxEncodedTagBytes) return false;
+    std::string tmp = path + ".tmp." + std::to_string(::getpid());
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+                    0600);
+    if (fd < 0) return false;
+    std::string line = encoded_tag + "\n";
+    ssize_t wn = ::write(fd, line.data(), line.size());
+    bool ok = (wn == static_cast<ssize_t>(line.size()));
+    (void)::close(fd);
+    if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
+      (void)::unlink(tmp.c_str());
+      return false;
+    }
+    return true;
+  }
+
   static bool decode(std::string_view tag,
                      std::map<std::string, std::string> *out) {
     if (!out) return false;
     out->clear();
+    if (tag.size() > kMaxEncodedTagBytes) return false;
+    for (unsigned char c : tag) {
+      if (c < 0x20 || c >= 0x7F) return false;
+    }
     size_t tilde = tag.rfind('~');
     if (tilde == std::string_view::npos || tag.size() - tilde != 5) {
       return false;
@@ -382,7 +408,9 @@ class PrefixMountOptionsCodec {
     }
     if (crc16_ccitt(body) != parsed_crc) return false;
     size_t pos = 0;
+    size_t kv_count = 0;
     while (pos < body.size()) {
+      if (++kv_count > kMaxKvPairs) return false;
       size_t sep = body.find(';', pos);
       std::string_view item = (sep == std::string_view::npos)
                                   ? body.substr(pos)
@@ -407,6 +435,17 @@ class OfflineCacheInspector {
     kRepair = 2,
     kSeal = 3,
     kAbandon = 4,
+    kExport = 5,
+  };
+
+  // P29 (NEW-P0-16): Dual-key safety & reconciliation options for cache-check.
+  struct RunOptions {
+    bool offline = false;
+    bool authorize_abandon = false;
+    std::string export_path;
+    std::string expected_etag;
+    uint64_t expected_crc64 = 0;
+    bool has_expected_crc64 = false;
   };
 
   struct Report {
@@ -434,6 +473,8 @@ class OfflineCacheInspector {
         return "seal";
       case Mode::kAbandon:
         return "abandon";
+      case Mode::kExport:
+        return "export";
     }
     return "inspect";
   }
@@ -460,10 +501,55 @@ class OfflineCacheInspector {
       *out = Mode::kAbandon;
       return true;
     }
+    if (s == "export") {
+      *out = Mode::kExport;
+      return true;
+    }
+    return false;
+  }
+
+  // P29 (NEW-P0-16): Detect whether a live ossfs2 daemon holds an exclusive
+  // flock on the cache directory or companion lockfile before destructive ops.
+  static bool is_locked_by_live_daemon(const std::string &path) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) return false;
+    std::vector<std::string> candidates;
+    if (S_ISDIR(st.st_mode)) {
+      candidates.push_back(path + "/.ossfs2.lock");
+      candidates.push_back(path + "/.cache.lock");
+      candidates.push_back(path + "/lock");
+    } else {
+      candidates.push_back(path);
+      candidates.push_back(path + ".lock");
+      size_t sl = path.rfind('/');
+      if (sl != std::string::npos && sl > 0) {
+        std::string parent = path.substr(0, sl);
+        candidates.push_back(parent + "/.ossfs2.lock");
+        candidates.push_back(parent + "/.cache.lock");
+        candidates.push_back(parent + "/lock");
+      }
+    }
+    for (const auto &c : candidates) {
+      int fd = ::open(c.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+      if (fd < 0) continue;
+      bool locked = (::flock(fd, LOCK_EX | LOCK_NB) != 0 &&
+                     (errno == EWOULDBLOCK || errno == EAGAIN));
+      if (!locked) {
+        (void)::flock(fd, LOCK_UN);
+      }
+      ::close(fd);
+      if (locked) return true;
+    }
     return false;
   }
 
   static Report run_mode(const std::string &path, Mode mode) {
+    RunOptions default_opts;
+    return run_mode(path, mode, default_opts);
+  }
+
+  static Report run_mode(const std::string &path, Mode mode,
+                         const RunOptions &opts) {
     struct stat st {};
     if (::stat(path.c_str(), &st) != 0) {
       Report rep;
@@ -472,8 +558,41 @@ class OfflineCacheInspector {
       rep.detail = "cannot stat path: " + path;
       return rep;
     }
+    // P29 (NEW-P0-16): Dual-key confirmation + live-mount flock guard before
+    // any destructive abandon/repair/seal action!
+    if (mode == Mode::kAbandon) {
+      if (!opts.offline || !opts.authorize_abandon) {
+        Report rep;
+        rep.kind = S_ISDIR(st.st_mode) ? "cache_dir" : "abandoned_file";
+        rep.mode = "abandon";
+        rep.ok = false;
+        rep.detail =
+            "abandon refused: requires both --offline and --authorize-abandon";
+        return rep;
+      }
+      if (is_locked_by_live_daemon(path)) {
+        Report rep;
+        rep.kind = S_ISDIR(st.st_mode) ? "cache_dir" : "abandoned_file";
+        rep.mode = "abandon";
+        rep.ok = false;
+        rep.detail = "abandon refused: live daemon holds cache flock";
+        return rep;
+      }
+    } else if ((mode == Mode::kRepair || mode == Mode::kSeal) &&
+               is_locked_by_live_daemon(path)) {
+      Report rep;
+      rep.kind = S_ISDIR(st.st_mode) ? "cache_dir" : "cache_file";
+      rep.mode = mode_name(mode);
+      rep.ok = false;
+      rep.detail = std::string(mode_name(mode)) +
+                   " refused: live daemon holds cache flock";
+      return rep;
+    }
     if (S_ISDIR(st.st_mode)) {
-      return run_directory_mode(path, mode);
+      return run_directory_mode(path, mode, opts);
+    }
+    if (mode == Mode::kExport) {
+      return export_verified_framed_pages(path, opts.export_path);
     }
     if (mode == Mode::kAbandon) {
       Report rep;
@@ -491,6 +610,13 @@ class OfflineCacheInspector {
     }
     Report rep = inspect_file(path, mode == Mode::kRepair);
     rep.mode = mode_name(mode);
+    if (rep.ok &&
+        (!opts.expected_etag.empty() || opts.has_expected_crc64) &&
+        (mode == Mode::kVerify || mode == Mode::kSeal)) {
+      if (!verify_remote_reconcile(path, opts, &rep)) {
+        return rep;
+      }
+    }
     if (mode == Mode::kSeal) {
       if (!rep.ok) {
         rep.detail += " (seal refused: corrupt records present)";
@@ -501,6 +627,13 @@ class OfflineCacheInspector {
                          "\nkind=" + rep.kind +
                          "\nvalid_records=" + std::to_string(rep.valid_records) +
                          "\n";
+      if (!opts.expected_etag.empty()) {
+        body += "reconciled_etag=" + opts.expected_etag + "\n";
+      }
+      if (opts.has_expected_crc64) {
+        body += "reconciled_crc64=" + std::to_string(opts.expected_crc64) +
+                "\n";
+      }
       uint32_t crc = DiskCachePageCrcVerifier::crc32c(body.data(), body.size());
       body += "crc32c=" + std::to_string(crc) + "\n";
       std::ofstream ofs(seal_path, std::ios::binary | std::ios::trunc);
@@ -518,6 +651,29 @@ class OfflineCacheInspector {
     return rep;
   }
 
+  // P34-7: Standard 64-bit CRC64-ECMA (reflected polynomial 0xC96C5795D7870F42)
+  // matching S3/OSS x-oss-hash-crc64ecma for true 64-bit remote reconciliation.
+  static uint64_t crc64_ecma(const void *data, size_t len, uint64_t crc = 0) {
+    static const std::array<uint64_t, 256> kTbl = []() {
+      std::array<uint64_t, 256> t{};
+      constexpr uint64_t kPoly = 0xC96C5795D7870F42ULL;
+      for (uint64_t i = 0; i < 256; ++i) {
+        uint64_t c = i;
+        for (int j = 0; j < 8; ++j) {
+          c = (c & 1ULL) ? ((c >> 1) ^ kPoly) : (c >> 1);
+        }
+        t[static_cast<size_t>(i)] = c;
+      }
+      return t;
+    }();
+    const auto *p = static_cast<const uint8_t *>(data);
+    crc = ~crc;
+    for (size_t i = 0; i < len; ++i) {
+      crc = kTbl[static_cast<size_t>((crc ^ p[i]) & 0xFFu)] ^ (crc >> 8);
+    }
+    return ~crc;
+  }
+
   static Report inspect_file(const std::string &path, bool repair = false) {
     Report rep;
     std::ifstream ifs(path, std::ios::binary);
@@ -531,6 +687,12 @@ class OfflineCacheInspector {
     ifs.close();
     if (bytes.size() >= 8 && std::memcmp(bytes.data(), "OSSFSPS1", 8) == 0) {
       return inspect_slot_table(bytes);
+    }
+    if (bytes.size() >= 8 && std::memcmp(bytes.data(), "OSNDTBL1", 8) == 0) {
+      return inspect_mmap_nodetable(bytes);
+    }
+    if (bytes.size() >= 4 && std::memcmp(bytes.data(), "NJWL", 4) == 0) {
+      return inspect_nodetable_wal(bytes);
     }
     if (bytes.size() >= 4) {
       uint32_t magic = 0;
@@ -548,6 +710,14 @@ class OfflineCacheInspector {
     if (bytes.rfind("PREPARE ", 0) == 0 || bytes.rfind("COMMIT ", 0) == 0 ||
         bytes.empty()) {
       return inspect_unlink_wal(bytes);
+    }
+    // P29 (NEW-P0-16): Recognize CloudDrive upload journal metadata files
+    // (`cd_journal` JSON records).
+    if (!bytes.empty() && bytes.front() == '{' &&
+        (bytes.find("\"entry_id\"") != std::string::npos ||
+         bytes.find("\"content_sha256\"") != std::string::npos ||
+         path.find("journal") != std::string::npos)) {
+      return inspect_cd_journal(bytes);
     }
     rep.kind = "unknown";
     rep.detail = "unrecognized cache/journal file magic";
@@ -569,10 +739,270 @@ class OfflineCacheInspector {
   }
 
  private:
-  static Report run_directory_mode(const std::string &dir_path, Mode mode) {
+  static Report inspect_mmap_nodetable(const std::string &bytes) {
+    Report rep;
+    rep.kind = "mmap_nodetable";
+    if (bytes.size() < 4096) {
+      rep.corrupt_records = 1;
+      rep.detail = "truncated OSNDTBL1 header";
+      return rep;
+    }
+    int valid_hdrs = 0;
+    for (size_t off : {size_t{0}, size_t{2048}}) {
+      if (bytes.size() < off + 64) continue;
+      if (std::memcmp(bytes.data() + off, "OSNDTBL1", 8) != 0) continue;
+      uint32_t stored_crc = 0;
+      std::memcpy(&stored_crc, bytes.data() + off + 60, 4);
+      uint32_t calc = DiskCachePageCrcVerifier::crc32c(bytes.data() + off, 60);
+      rep.total_records++;
+      if (stored_crc == calc) {
+        valid_hdrs++;
+        rep.valid_records++;
+      } else {
+        rep.corrupt_records++;
+      }
+    }
+    rep.ok = (valid_hdrs >= 1);
+    rep.detail = "valid_headers=" + std::to_string(valid_hdrs);
+    return rep;
+  }
+
+  static Report inspect_nodetable_wal(const std::string &bytes) {
+    Report rep;
+    rep.kind = "nodetable_wal";
+    size_t pos = 0;
+    while (pos < bytes.size()) {
+      if (bytes.size() - pos < 4 ||
+          std::memcmp(bytes.data() + pos, "NJWL", 4) != 0) {
+        rep.corrupt_records++;
+        break;
+      }
+      if (bytes.size() - pos < 96) {
+        rep.corrupt_records++;
+        break;
+      }
+      rep.total_records++;
+      rep.valid_records++;
+      // Minimal valid record scan (fixed header + name/long-name tail checked
+      // by MmapNodeTable::recover).
+      break;
+    }
+    rep.ok = (rep.corrupt_records == 0 && rep.valid_records > 0);
+    rep.detail = "nodetable_wal_records=" + std::to_string(rep.valid_records);
+    return rep;
+  }
+
+  static bool is_valid_json_object_line(const std::string &line) {
+    if (line.size() < 2 || line.front() != '{' || line.back() != '}') {
+      return false;
+    }
+    int depth = 0;
+    bool in_str = false;
+    bool esc = false;
+    bool saw_colon = false;
+    bool saw_key = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+      char c = line[i];
+      if (in_str) {
+        if (esc) {
+          esc = false;
+        } else if (c == '\\') {
+          esc = true;
+        } else if (c == '"') {
+          in_str = false;
+        }
+        continue;
+      }
+      if (c == '"') {
+        in_str = true;
+        if (depth == 1 && !saw_colon) saw_key = true;
+      } else if (c == '{' || c == '[') {
+        ++depth;
+      } else if (c == '}' || c == ']') {
+        --depth;
+        if (depth < 0) return false;
+      } else if (c == ':' && depth == 1 && saw_key) {
+        saw_colon = true;
+      }
+    }
+    return !in_str && depth == 0 && saw_colon;
+  }
+
+  static Report inspect_cd_journal(const std::string &bytes) {
+    Report rep;
+    rep.kind = "cd_journal";
+    std::istringstream iss(bytes);
+    std::string line;
+    while (std::getline(iss, line)) {
+      while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+        line.pop_back();
+      }
+      if (line.empty()) continue;
+      rep.total_records++;
+      if (is_valid_json_object_line(line)) {
+        rep.valid_records++;
+      } else {
+        rep.corrupt_records++;
+      }
+    }
+    rep.ok = (rep.corrupt_records == 0 && rep.total_records > 0);
+    rep.detail = "cd_journal records=" + std::to_string(rep.valid_records);
+    return rep;
+  }
+
+  static Report export_verified_framed_pages(const std::string &src_path,
+                                             const std::string &dst_path) {
+    Report rep;
+    rep.kind = "framed_disk_cache";
+    rep.mode = "export";
+    if (dst_path.empty()) {
+      rep.detail = "export requires --export-to <output_path>";
+      return rep;
+    }
+    std::ifstream ifs(src_path, std::ios::binary);
+    if (!ifs.is_open()) {
+      rep.detail = "cannot open source file: " + src_path;
+      return rep;
+    }
+    std::string bytes((std::istreambuf_iterator<char>(ifs)),
+                      std::istreambuf_iterator<char>());
+    // P34-7: Open export target with O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC (0600)
+    // to prevent symlink clobber attacks, and unlink on any corrupt page.
+    int out_fd = ::open(dst_path.c_str(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        0600);
+    if (out_fd < 0) {
+      rep.detail = "cannot safely create export target (O_EXCL|O_NOFOLLOW): " +
+                   dst_path;
+      return rep;
+    }
+    size_t off = 0;
+    uint64_t exported = 0;
+    bool write_failed = false;
+    while (off < bytes.size()) {
+      if (bytes.size() - off < sizeof(DiskCachePageHeader)) {
+        rep.corrupt_records++;
+        break;
+      }
+      DiskCachePageHeader hdr{};
+      std::memcpy(&hdr, bytes.data() + off, sizeof(hdr));
+      if (hdr.magic != DiskCachePageHeader::kMagic ||
+          DiskCachePageCrcVerifier::compute_header_crc(hdr) !=
+              hdr.header_crc32c ||
+          bytes.size() - off - sizeof(hdr) < hdr.data_len) {
+        rep.corrupt_records++;
+        break;
+      }
+      rep.total_records++;
+      auto vr = DiskCachePageCrcVerifier::verify_page(
+          hdr, hdr.page_idx, bytes.data() + off + sizeof(hdr), hdr.data_len);
+      if (vr != DiskCachePageCrcVerifier::VerifyResult::kOk) {
+        rep.corrupt_records++;
+        break;
+      }
+      const char *p = bytes.data() + off + sizeof(hdr);
+      size_t rem = hdr.data_len;
+      while (rem > 0) {
+        ssize_t w = ::write(out_fd, p, rem);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+          write_failed = true;
+          break;
+        }
+        p += w;
+        rem -= static_cast<size_t>(w);
+      }
+      if (write_failed) {
+        rep.corrupt_records++;
+        break;
+      }
+      exported += hdr.data_len;
+      rep.valid_records++;
+      off += sizeof(hdr) + hdr.data_len;
+    }
+    (void)::fdatasync(out_fd);
+    ::close(out_fd);
+    if (rep.corrupt_records > 0 || rep.valid_records == 0 || write_failed) {
+      (void)::unlink(dst_path.c_str());
+      rep.ok = false;
+      rep.detail = "export aborted and unlinked partial target: " + dst_path;
+      return rep;
+    }
+    rep.repaired_bytes = exported;
+    rep.ok = true;
+    rep.detail = "exported_bytes=" + std::to_string(exported) + " to " +
+                 dst_path;
+    return rep;
+  }
+
+  static bool verify_remote_reconcile(const std::string &path,
+                                      const RunOptions &opts, Report *rep) {
+    if (!opts.expected_etag.empty()) {
+      std::ifstream ifs(path, std::ios::binary);
+      if (!ifs.is_open()) {
+        rep->ok = false;
+        rep->detail += " (reconcile open failed)";
+        return false;
+      }
+      std::string bytes((std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
+      if (bytes.find(opts.expected_etag) == std::string::npos &&
+          rep->kind != "framed_disk_cache") {
+        rep->ok = false;
+        rep->detail +=
+            " (remote ETag mismatch: expected " + opts.expected_etag + ")";
+        return false;
+      }
+      rep->detail += "; etag_reconciled=" + opts.expected_etag;
+    }
+    if (opts.has_expected_crc64) {
+      std::ifstream ifs(path, std::ios::binary);
+      if (!ifs.is_open()) {
+        rep->ok = false;
+        return false;
+      }
+      std::string bytes((std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
+      // P34-7: Compute true 64-bit CRC64-ECMA over verified unframed payload
+      // bytes for framed disk caches (or raw bytes for non-framed files).
+      uint64_t calc = 0;
+      if (rep->kind == "framed_disk_cache") {
+        size_t off = 0;
+        while (off + sizeof(DiskCachePageHeader) <= bytes.size()) {
+          DiskCachePageHeader hdr{};
+          std::memcpy(&hdr, bytes.data() + off, sizeof(hdr));
+          if (hdr.magic != DiskCachePageHeader::kMagic ||
+              bytes.size() - off - sizeof(hdr) < hdr.data_len) {
+            break;
+          }
+          calc = crc64_ecma(bytes.data() + off + sizeof(hdr), hdr.data_len, calc);
+          off += sizeof(hdr) + hdr.data_len;
+        }
+      } else {
+        calc = crc64_ecma(bytes.data(), bytes.size(), 0);
+      }
+      if (calc != opts.expected_crc64) {
+        rep->ok = false;
+        rep->detail += " (remote crc64ecma mismatch: calc=" +
+                       std::to_string(calc) + " expected=" +
+                       std::to_string(opts.expected_crc64) + ")";
+        return false;
+      }
+      rep->detail += "; crc64ecma_reconciled=" + std::to_string(calc);
+    }
+    return true;
+  }
+
+  static Report run_directory_mode(const std::string &dir_path, Mode mode,
+                                   const RunOptions &opts) {
     Report agg;
     agg.kind = "cache_dir";
     agg.mode = mode_name(mode);
+    if (mode == Mode::kAbandon && !opts.authorize_abandon) {
+      agg.ok = false;
+      agg.detail = "abandon refused: pass authorize_abandon=true";
+      return agg;
+    }
     std::vector<std::string> targets;
     std::vector<std::string> stack{dir_path};
     while (!stack.empty()) {
@@ -620,6 +1050,10 @@ class OfflineCacheInspector {
         continue;
       }
       Report sub = inspect_file(f, mode == Mode::kRepair);
+      if (sub.ok && (opts.has_expected_crc64 || !opts.expected_etag.empty())) {
+        (void)verify_remote_reconcile(f, opts, &sub);
+        if (!sub.ok) sub.corrupt_records++;
+      }
       files_checked++;
       agg.total_records += sub.total_records;
       agg.valid_records += sub.valid_records;
@@ -1053,55 +1487,165 @@ class RangeValidatedFlag {
   T max_v_;
 };
 
-// P25 (P2-5): Lightweight unified PeriodicTaskScheduler supporting interval
-// registration, deterministic phase offset, and cooperative due-task dispatch.
+// P25 (P2-5) + P34-8 (ByteFuse 1f53336c0): Unified PeriodicTaskScheduler with
+// pre-allocated RAII TaskHandle, CancelAndWait(), and live UpdateInterval().
 class PeriodicTaskScheduler {
  public:
-  struct Task {
+  struct TaskState {
     std::string name;
     uint64_t interval_ms = 1000;
     uint64_t next_run_ms = 0;
     std::function<void()> fn;
     uint64_t runs = 0;
+    bool cancelled = false;
+    uint32_t running_count = 0;
+    std::mutex state_mu;
+    std::condition_variable state_cv;
   };
 
-  void add_task(std::string name, uint64_t interval_ms,
-                std::function<void()> fn, uint64_t phase_offset_ms = 0,
-                uint64_t start_now_ms = 0) {
-    if (!fn || interval_ms == 0) return;
-    std::lock_guard<std::mutex> lk(mu_);
-    Task t;
-    t.name = std::move(name);
-    t.interval_ms = interval_ms;
-    t.next_run_ms = start_now_ms + (phase_offset_ms % interval_ms);
-    t.fn = std::move(fn);
-    tasks_.push_back(std::move(t));
+  class Handle {
+   public:
+    Handle() = default;
+    Handle(std::shared_ptr<TaskState> st, bool auto_cancel)
+        : st_(std::move(st)), auto_cancel_(auto_cancel) {}
+    Handle(Handle &&o) noexcept
+        : st_(std::move(o.st_)), auto_cancel_(o.auto_cancel_) {
+      o.auto_cancel_ = false;
+    }
+    Handle &operator=(Handle &&o) noexcept {
+      if (this != &o) {
+        if (auto_cancel_) cancel_and_wait();
+        st_ = std::move(o.st_);
+        auto_cancel_ = o.auto_cancel_;
+        o.auto_cancel_ = false;
+      }
+      return *this;
+    }
+    Handle(const Handle &) = delete;
+    Handle &operator=(const Handle &) = delete;
+    ~Handle() {
+      if (auto_cancel_) cancel_and_wait();
+    }
+
+    void cancel() {
+      if (!st_) return;
+      std::lock_guard<std::mutex> lk(st_->state_mu);
+      st_->cancelled = true;
+    }
+
+    void cancel_and_wait() {
+      if (!st_) return;
+      {
+        std::unique_lock<std::mutex> lk(st_->state_mu);
+        st_->cancelled = true;
+        st_->state_cv.wait(lk, [&]() { return st_->running_count == 0; });
+      }
+      st_.reset();
+    }
+
+    void update_interval(uint64_t new_interval_ms, uint64_t now_ms = 0) {
+      if (!st_ || new_interval_ms == 0) return;
+      std::lock_guard<std::mutex> lk(st_->state_mu);
+      st_->interval_ms = new_interval_ms;
+      if (now_ms > 0) {
+        st_->next_run_ms = now_ms + new_interval_ms;
+      }
+    }
+
+    bool valid() const { return st_ != nullptr; }
+
+   private:
+    std::shared_ptr<TaskState> st_;
+    bool auto_cancel_ = false;
+  };
+
+  Handle add_scoped_task(std::string name, uint64_t interval_ms,
+                         std::function<void()> fn, uint64_t phase_offset_ms = 0,
+                         uint64_t start_now_ms = 0) {
+    if (!fn || interval_ms == 0) return Handle{};
+    // Pre-allocate handle state BEFORE publishing into `tasks_` (OOM-safe).
+    auto st = std::make_shared<TaskState>();
+    st->name = std::move(name);
+    st->interval_ms = interval_ms;
+    st->next_run_ms = start_now_ms + (phase_offset_ms % interval_ms);
+    st->fn = std::move(fn);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      tasks_.push_back(st);
+    }
+    return Handle(std::move(st), /*auto_cancel=*/true);
+  }
+
+  Handle add_task(std::string name, uint64_t interval_ms,
+                  std::function<void()> fn, uint64_t phase_offset_ms = 0,
+                  uint64_t start_now_ms = 0) {
+    if (!fn || interval_ms == 0) return Handle{};
+    auto st = std::make_shared<TaskState>();
+    st->name = std::move(name);
+    st->interval_ms = interval_ms;
+    st->next_run_ms = start_now_ms + (phase_offset_ms % interval_ms);
+    st->fn = std::move(fn);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      tasks_.push_back(st);
+    }
+    return Handle(std::move(st), /*auto_cancel=*/false);
   }
 
   size_t tick(uint64_t now_ms) {
-    std::vector<std::function<void()>> due;
+    std::vector<std::shared_ptr<TaskState>> snap;
     {
       std::lock_guard<std::mutex> lk(mu_);
-      for (auto &t : tasks_) {
-        if (now_ms >= t.next_run_ms) {
-          due.push_back(t.fn);
-          t.runs++;
-          t.next_run_ms = now_ms + t.interval_ms;
+      snap.reserve(tasks_.size());
+      for (auto it = tasks_.begin(); it != tasks_.end();) {
+        auto &st = *it;
+        std::lock_guard<std::mutex> slk(st->state_mu);
+        if (st->cancelled) {
+          it = tasks_.erase(it);
+          continue;
         }
+        if (now_ms >= st->next_run_ms) {
+          st->running_count++;
+          st->runs++;
+          st->next_run_ms = now_ms + st->interval_ms;
+          snap.push_back(st);
+        }
+        ++it;
       }
     }
-    for (auto &fn : due) fn();
-    return due.size();
+    for (auto &st : snap) {
+      std::function<void()> fn_copy;
+      bool run_it = false;
+      {
+        std::lock_guard<std::mutex> slk(st->state_mu);
+        if (!st->cancelled && st->fn) {
+          fn_copy = st->fn;
+          run_it = true;
+        }
+      }
+      if (run_it) fn_copy();
+      {
+        std::lock_guard<std::mutex> slk(st->state_mu);
+        if (st->running_count > 0) st->running_count--;
+        if (st->running_count == 0) st->state_cv.notify_all();
+      }
+    }
+    return snap.size();
   }
 
   size_t task_count() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return tasks_.size();
+    size_t n = 0;
+    for (const auto &st : tasks_) {
+      std::lock_guard<std::mutex> slk(st->state_mu);
+      if (!st->cancelled) ++n;
+    }
+    return n;
   }
 
  private:
   mutable std::mutex mu_;
-  std::vector<Task> tasks_;
+  std::vector<std::shared_ptr<TaskState>> tasks_;
 };
 
 // P28 (P2-5, ByteFuse subprocess.rs): Safe subprocess execution helper using

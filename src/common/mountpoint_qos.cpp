@@ -438,15 +438,17 @@ void MountpointQosController::acquire_dual(Dim iops_dim, uint64_t iops_cost,
 
 void MountpointQosController::acquire_single_async(
     Dim d, uint64_t cost, const std::string &mount_key,
-    std::function<void()> on_admitted, MountpointQosWorker *worker) {
+    std::function<void()> on_admitted, MountpointQosWorker *worker,
+    std::function<void()> on_oom) {
   acquire_single_async_impl(d, cost, mount_key, std::move(on_admitted), worker,
+                            std::move(on_oom),
                             /*already_counted_throttle=*/false);
 }
 
 void MountpointQosController::acquire_single_async_impl(
     Dim d, uint64_t cost, const std::string &mount_key,
     std::function<void()> on_admitted, MountpointQosWorker *worker,
-    bool already_counted_throttle) {
+    std::function<void()> on_oom, bool already_counted_throttle) {
   if (!on_admitted) return;
   const uint32_t bit = 1u << static_cast<uint32_t>(d);
   if (stopping_.load(std::memory_order_acquire) ||
@@ -469,15 +471,152 @@ void MountpointQosController::acquire_single_async_impl(
   }
   throttle_wait_us_.fetch_add(w_us, std::memory_order_relaxed);
   MountpointQosWorker *w = worker ? worker : &MountpointQosWorker::global();
-  auto cb_ptr = std::make_shared<std::function<void()>>(std::move(on_admitted));
-  w->schedule_after_us(w_us, mount_key, [this, d, cost, mount_key, cb_ptr, w]() {
-    if (stopping_.load(std::memory_order_acquire)) {
+  try {
+    auto cb_ptr =
+        std::make_shared<std::function<void()>>(std::move(on_admitted));
+    auto oom_ptr = std::make_shared<std::function<void()>>(std::move(on_oom));
+    uint64_t h = w->schedule_after_us_handle(
+        w_us, mount_key,
+        [this, d, cost, mount_key, cb_ptr, oom_ptr, w]() {
+          if (stopping_.load(std::memory_order_acquire)) {
+            (*cb_ptr)();
+            return;
+          }
+          acquire_single_async_impl(d, cost, mount_key, std::move(*cb_ptr), w,
+                                    std::move(*oom_ptr),
+                                    /*already_counted_throttle=*/true);
+        },
+        [oom_ptr]() {
+          if (*oom_ptr) (*oom_ptr)();
+        });
+    if (h == 0 && !*oom_ptr && *cb_ptr) {
       (*cb_ptr)();
-      return;
     }
-    acquire_single_async_impl(d, cost, mount_key, std::move(*cb_ptr), w,
-                              /*already_counted_throttle=*/true);
-  });
+  } catch (const std::bad_alloc &) {
+    if (on_oom) {
+      on_oom();
+    }
+  }
+}
+
+void MountpointQosController::acquire_dual_async(
+    Dim iops_dim, uint64_t iops_cost, Dim bw_dim, uint64_t bytes,
+    const std::string &mount_key, std::function<void()> on_admitted,
+    MountpointQosWorker *worker, std::function<void()> on_oom) {
+  acquire_dual_async_impl(iops_dim, iops_cost, bw_dim, bytes, mount_key,
+                          std::move(on_admitted), worker, std::move(on_oom),
+                          /*already_counted_throttle=*/false);
+}
+
+void MountpointQosController::acquire_dual_async_impl(
+    Dim iops_dim, uint64_t iops_cost, Dim bw_dim, uint64_t bytes,
+    const std::string &mount_key, std::function<void()> on_admitted,
+    MountpointQosWorker *worker, std::function<void()> on_oom,
+    bool already_counted_throttle) {
+  if (!on_admitted) return;
+  const uint32_t mask = (1u << static_cast<uint32_t>(iops_dim)) |
+                        (1u << static_cast<uint32_t>(bw_dim));
+  const uint32_t active = active_mask_.load(std::memory_order_relaxed) & mask;
+  if (stopping_.load(std::memory_order_acquire) || active == 0) {
+    on_admitted();
+    return;
+  }
+  if (active == (1u << static_cast<uint32_t>(iops_dim))) {
+    acquire_single_async_impl(iops_dim, iops_cost, mount_key,
+                              std::move(on_admitted), worker, std::move(on_oom),
+                              already_counted_throttle);
+    return;
+  }
+  if (active == (1u << static_cast<uint32_t>(bw_dim))) {
+    acquire_single_async_impl(bw_dim, bytes, mount_key, std::move(on_admitted),
+                              worker, std::move(on_oom),
+                              already_counted_throttle);
+    return;
+  }
+
+  auto &bi = buckets_[static_cast<size_t>(iops_dim)];
+  auto &bb = buckets_[static_cast<size_t>(bw_dim)];
+  const uint64_t now = steady_now_ns();
+  refill(bi, now);
+  refill(bb, now);
+
+  const uint64_t bw_burst = bb.burst.load(std::memory_order_acquire);
+  const uint64_t iops_burst = bi.burst.load(std::memory_order_acquire);
+  const bool bw_over = (bw_burst > 0 && bytes > bw_burst);
+  const bool iops_over = (iops_burst > 0 && iops_cost > iops_burst);
+
+  uint64_t cur_i = bi.tokens.load(std::memory_order_acquire);
+  uint64_t cur_b = bb.tokens.load(std::memory_order_acquire);
+  uint64_t wi = (!iops_over && iops_cost > cur_i)
+                    ? estimate_wait_us(bi, iops_cost - cur_i)
+                    : 0;
+  uint64_t wb =
+      (!bw_over && bytes > cur_b) ? estimate_wait_us(bb, bytes - cur_b) : 0;
+  if (wi == 0 && wb == 0) {
+    bool bi_ok = true;
+    if (!iops_over) {
+      bool byp = false;
+      bi_ok = (try_consume_norefill(bi, iops_cost, &byp) == 0);
+    }
+    if (bi_ok) {
+      bool byp = false;
+      if (bw_over) {
+        (void)try_consume_norefill(bb, bytes, &byp);
+        on_admitted();
+        return;
+      }
+      if (try_consume_norefill(bb, bytes, &byp) == 0) {
+        on_admitted();
+        return;
+      }
+      if (!iops_over) {
+        uint64_t c = bi.tokens.load(std::memory_order_relaxed);
+        while (!bi.tokens.compare_exchange_weak(
+            c, std::min(c + iops_cost, iops_burst), std::memory_order_release,
+            std::memory_order_relaxed)) {
+        }
+      }
+    }
+  }
+
+  uint64_t w_us = std::max<uint64_t>(100ULL, std::max(wi, wb));
+  if (!already_counted_throttle) {
+    if (wi >= wb) {
+      bi.throttled.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      bb.throttled.fetch_add(1, std::memory_order_relaxed);
+    }
+    throttled_ops_.fetch_add(1, std::memory_order_relaxed);
+  }
+  throttle_wait_us_.fetch_add(w_us, std::memory_order_relaxed);
+  MountpointQosWorker *w = worker ? worker : &MountpointQosWorker::global();
+  try {
+    auto cb_ptr =
+        std::make_shared<std::function<void()>>(std::move(on_admitted));
+    auto oom_ptr = std::make_shared<std::function<void()>>(std::move(on_oom));
+    uint64_t h = w->schedule_after_us_handle(
+        w_us, mount_key,
+        [this, iops_dim, iops_cost, bw_dim, bytes, mount_key, cb_ptr, oom_ptr,
+         w]() {
+          if (stopping_.load(std::memory_order_acquire)) {
+            (*cb_ptr)();
+            return;
+          }
+          acquire_dual_async_impl(iops_dim, iops_cost, bw_dim, bytes, mount_key,
+                                  std::move(*cb_ptr), w, std::move(*oom_ptr),
+                                  /*already_counted_throttle=*/true);
+        },
+        [oom_ptr]() {
+          if (*oom_ptr) (*oom_ptr)();
+        });
+    if (h == 0 && !*oom_ptr && *cb_ptr) {
+      (*cb_ptr)();
+    }
+  } catch (const std::bad_alloc &) {
+    if (on_oom) {
+      on_oom();
+    }
+  }
 }
 
 MountpointQosController::DimConfig MountpointQosController::get_config(

@@ -1335,14 +1335,21 @@ int CloudDriveStore::truncate_object(std::string_view path, size_t to_size) {
   }
   if (item.size == to_size) return 0;
 
-  // P23 (P0-5): For large server-side shrink on S3-compatible backends, avoid
-  // downloading gigabytes to /tmp by rewriting via UploadPartCopy!
-  constexpr size_t kServerSideTruncateMinBytes = 5ULL * 1024 * 1024;
-  if (to_size < item.size && to_size >= kServerSideTruncateMinBytes &&
+  // P23 (P0-5) + P34-3: For ANY server-side shrink (`0 < to_size < item.size`)
+  // on S3-compatible backends, rewrite via UploadPartCopy instead of
+  // downloading to /tmp! S3 allows a 1-part MPU of any size in [1B, 5 GiB],
+  // while multi-part MPUs keep every non-final part >= 5 MiB.
+  constexpr size_t kServerSideMultiPartMinBytes = 5ULL * 1024 * 1024;
+  if (to_size > 0 && to_size < item.size &&
       supports_multipart_upload_copy() && !shared_->crypt) {
     void *mpu_ctx = nullptr;
     int mr = init_multipart_upload(path, &mpu_ctx);
     if (mr == 0 && mpu_ctx != nullptr) {
+      // P33-5: Pin CopySourceIfMatch to the resolved source object ETag so
+      // concurrent external overwrite fails atomically with -ESTALE.
+      if (!item.version.empty()) {
+        set_mpu_copy_source_etag(mpu_ctx, item.version);
+      }
       constexpr size_t kCopyPartBytes = 64ULL * 1024 * 1024;
       constexpr uint64_t kMaxS3Parts = 10000ULL;
       // P27 (P1-10): Dynamically upsize part_sz when to_size > 640 GiB so we
@@ -1357,7 +1364,7 @@ int CloudDriveStore::truncate_object(std::string_view path, size_t to_size) {
       int copy_err = 0;
       while (off < to_size) {
         size_t rem = to_size - off;
-        size_t step = (rem > part_sz && rem - part_sz < kServerSideTruncateMinBytes)
+        size_t step = (rem > part_sz && rem - part_sz < kServerSideMultiPartMinBytes)
                           ? rem
                           : std::min(rem, part_sz);
         copy_err = upload_part_copy(mpu_ctx, static_cast<off_t>(off), step,
@@ -1374,6 +1381,7 @@ int CloudDriveStore::truncate_object(std::string_view path, size_t to_size) {
         mpu_ctx = nullptr;
         int cr = complete_multipart_upload(ctx_to_complete, nullptr, nullptr);
         if (cr == 0) {
+          shared_->create_baseline.invalidate(norm);
           invalidate_cached_meta(path);
           return 0;
         }
@@ -1381,8 +1389,14 @@ int CloudDriveStore::truncate_object(std::string_view path, size_t to_size) {
       if (mpu_ctx != nullptr) {
         (void)abort_multipart_upload(mpu_ctx);
       }
+      if (copy_err == -ESTALE) {
+        shared_->create_baseline.invalidate(norm);
+        invalidate_cached_meta(path);
+        return -ESTALE;
+      }
     }
   }
+  shared_->create_baseline.invalidate(norm);
 
   if (shared_->journal) {
     int fsr = shared_->journal->check_free_space(to_size);
@@ -1698,11 +1712,59 @@ int CloudDriveStore::flush_full_meta_sync(const std::string &norm,
   return 0;
 }
 
+int CloudDriveStore::batch_set_meta(std::string_view path,
+                                    const BatchMetaUpdate &upd) {
+  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (api_->provider() != Provider::kS3) return -ENOSYS;
+  std::string norm = canonicalize_path(path);
+  if (norm == "/") return 0;
+  shared_->create_baseline.invalidate(norm);
+
+  FullMetaDelta delta;
+  if (upd.has_mode) {
+    delta.has_mode = true;
+    delta.mode = upd.mode & 07777;
+  }
+  if (upd.has_owner && upd.owner_flags != 0) {
+    DriveItem existing;
+    int r = resolve_path(norm, &existing);
+    if (r < 0) return r;
+    const uid_t fallback_uid = ::geteuid();
+    const gid_t fallback_gid = ::getegid();
+    delta.has_owner = true;
+    delta.uid = (upd.owner_flags & kSetUid)
+                    ? upd.uid
+                    : (existing.has_posix_uid ? existing.posix_uid
+                                              : fallback_uid);
+    delta.gid = (upd.owner_flags & kSetGid)
+                    ? upd.gid
+                    : (existing.has_posix_gid ? existing.posix_gid
+                                              : fallback_gid);
+  }
+  if (upd.has_times) {
+    delta.has_times = true;
+    delta.mtime_ms = upd.mtime_ms;
+    delta.atime_ms = upd.atime_ms;
+  }
+  for (const auto &kv : upd.xattr_sets) {
+    delta.xattr_sets[kv.first] = kv.second;
+  }
+  for (const auto &rm : upd.xattr_removes) {
+    delta.xattr_removes.insert(rm);
+  }
+  if (!delta.has_mode && !delta.has_owner && !delta.has_times &&
+      delta.xattr_sets.empty() && delta.xattr_removes.empty()) {
+    return 0;
+  }
+  return flush_full_meta_sync(norm, delta);
+}
+
 int CloudDriveStore::set_permission(std::string_view path, mode_t mode) {
   if (shared_->config.trashed_only || is_offline()) return -EROFS;
   if (api_->provider() != Provider::kS3) return -ENOSYS;
   std::string norm = canonicalize_path(path);
   if (norm == "/") return 0;
+  shared_->create_baseline.invalidate(norm);
   if (shared_->config.async_meta_writeback) {
     shared_->ensure_meta_writeback_started();
     if (shared_->meta_writeback &&
@@ -1710,7 +1772,16 @@ int CloudDriveStore::set_permission(std::string_view path, mode_t mode) {
       DriveItem cached;
       if (shared_->id_cache->get(norm, &cached)) {
         cached.has_posix_mode = true;
-        cached.posix_mode = static_cast<uint32_t>(mode & 07777);
+        // P33-3 (TosFuse 79b946d43): Preserve S_IFMT file-type bits so async
+        // chmod never turns a FIFO/socket/device into a regular file.
+        uint32_t fmt = cached.posix_mode & S_IFMT;
+        if (fmt == 0) {
+          fmt = cached.is_dir
+                    ? static_cast<uint32_t>(S_IFDIR)
+                    : (cached.is_symlink ? static_cast<uint32_t>(S_IFLNK)
+                                         : static_cast<uint32_t>(S_IFREG));
+        }
+        cached.posix_mode = fmt | static_cast<uint32_t>(mode & 07777);
         shared_->id_cache->put(norm, cached);
       }
       return 0;
@@ -1728,23 +1799,34 @@ int CloudDriveStore::set_owner(std::string_view path, uid_t uid, gid_t gid,
   if (api_->provider() != Provider::kS3) return -ENOSYS;
   std::string norm = canonicalize_path(path);
   if (norm == "/") return 0;
+  shared_->create_baseline.invalidate(norm);
   DriveItem existing;
   int r = resolve_path(norm, &existing);
   if (r < 0) return r;
+  // P33-3: Never fabricate uid=0 (root) on chgrp-only when has_posix_uid is
+  // false; preserve mount default uid/gid for any unset component.
+  const uid_t fallback_uid = ::geteuid();
+  const gid_t fallback_gid = ::getegid();
   uid_t eff_uid = (to_set & kSetUid)
                       ? uid
-                      : (existing.has_posix_uid ? existing.posix_uid : 0);
+                      : (existing.has_posix_uid ? existing.posix_uid
+                                                : fallback_uid);
   gid_t eff_gid = (to_set & kSetGid)
                       ? gid
-                      : (existing.has_posix_gid ? existing.posix_gid : 0);
+                      : (existing.has_posix_gid ? existing.posix_gid
+                                                : fallback_gid);
   if (shared_->config.async_meta_writeback) {
     shared_->ensure_meta_writeback_started();
     if (shared_->meta_writeback &&
         shared_->meta_writeback->enqueue_owner(norm, eff_uid, eff_gid)) {
-      existing.has_posix_uid = true;
-      existing.posix_uid = eff_uid;
-      existing.has_posix_gid = true;
-      existing.posix_gid = eff_gid;
+      if ((to_set & kSetUid) || existing.has_posix_uid) {
+        existing.has_posix_uid = true;
+        existing.posix_uid = eff_uid;
+      }
+      if ((to_set & kSetGid) || existing.has_posix_gid) {
+        existing.has_posix_gid = true;
+        existing.posix_gid = eff_gid;
+      }
       shared_->id_cache->put(norm, existing);
       return 0;
     }
@@ -1809,6 +1891,30 @@ int CloudDriveStore::resolve_hardlink_meta_target(const std::string &norm,
         shared_->id_cache->put(anchor_norm, anchor_item);
       }
     }
+    // P33-7 (TosFuse cold-alias-metadata): Verify that the resolved anchor
+    // still belongs to the alias's hardlink group and still lists this alias
+    // before mutating metadata on the anchor (fail closed on replaced anchor).
+    if (api_->provider() == Provider::kS3 && !gid.empty()) {
+      if (anchor_item.hardlink_group != gid) {
+        shared_->id_cache->erase(norm);
+        shared_->id_cache->erase(anchor_norm);
+        return -ESTALE;
+      }
+      if (!anchor_item.hardlink_refs.empty()) {
+        bool claimed = false;
+        for (const auto &ref : anchor_item.hardlink_refs) {
+          if (ref == norm || anchor_key_to_norm_path(ref) == norm) {
+            claimed = true;
+            break;
+          }
+        }
+        if (!claimed) {
+          shared_->id_cache->erase(norm);
+          shared_->id_cache->erase(anchor_norm);
+          return -ESTALE;
+        }
+      }
+    }
     *target_norm_out = std::move(anchor_norm);
     *target_item_out = std::move(anchor_item);
     if (group_id_out) *group_id_out = std::move(gid);
@@ -1865,8 +1971,18 @@ void CloudDriveStore::sync_hardlink_peers_after_write(
   if (!api_ || written_item.is_dir) return;
   std::string group_id = shared_->hardlinks.group_id_for(written_norm);
   if (group_id.empty()) return;
+  // P29 (P0-2): Hold group lock across hardlink peer sync AND clear any stale
+  // alias pointer on `anchor_src` so `create_hardlink()` ALWAYS anchors on the
+  // freshly written object (never turning the anchor into a 0-byte self-alias).
+  auto glk = shared_->hardlinks.group_locks().acquire({group_id});
   auto peers = shared_->hardlinks.peer_paths(written_norm);
   if (peers.size() < 2) return;
+
+  DriveItem anchor_src = written_item;
+  anchor_src.hardlink_role = "anchor";
+  anchor_src.hardlink_anchor.clear();
+  anchor_src.hardlink_group = group_id;
+  anchor_src.hardlink_refs = peers;
 
   // Propagate in deterministic sorted order to prevent deadlocks across
   // concurrent writers targeting different aliases of the same hardlink group.
@@ -1879,7 +1995,7 @@ void CloudDriveStore::sync_hardlink_peers_after_write(
       continue;
     }
     DriveItem synced_item;
-    int sr = api_->create_hardlink(written_item, dp_item.effective_id(), n_sv,
+    int sr = api_->create_hardlink(anchor_src, dp_item.effective_id(), n_sv,
                                    group_id, peers, &synced_item);
     note_network_result(sr);
     if (sr != 0) {

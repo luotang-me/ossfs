@@ -48,6 +48,13 @@ struct ImmediateCreateReceipt {
   struct timespec mtime = {};
   uint64_t created_ms = 0;
   bool known_single_link = true;
+  uint64_t req_id = 0;
+  bool has_posix_mode = false;
+  mode_t posix_mode = 0;
+  bool has_posix_uid = false;
+  uid_t posix_uid = 0;
+  bool has_posix_gid = false;
+  gid_t posix_gid = 0;
 };
 
 class ImmediateCreateBaseline {
@@ -59,8 +66,17 @@ class ImmediateCreateBaseline {
                                    uint64_t ttl_ms = kDefaultTtlMs)
       : cap_(cap > 0 ? cap : kDefaultCapacity), ttl_ms_(ttl_ms) {}
 
+  void disable_on_multiwriter_conflict() {
+    disabled_.store(true, std::memory_order_release);
+    clear();
+  }
+
+  bool is_disabled() const {
+    return disabled_.load(std::memory_order_acquire);
+  }
+
   void record(const ImmediateCreateReceipt &rec) {
-    if (rec.path.empty()) return;
+    if (rec.path.empty() || disabled_.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(mu_);
     auto it = index_.find(rec.path);
     if (it != index_.end()) {
@@ -79,7 +95,30 @@ class ImmediateCreateBaseline {
     index_[lru_.front().path] = lru_.begin();
   }
 
+  // P33-2 (TosFuse 483e6b955): Single-use receipt consumption strictly for the
+  // immediate Create->Open transition.
+  bool take(std::string_view path, ImmediateCreateReceipt *out,
+            uint64_t expected_req_id = 0) {
+    if (disabled_.load(std::memory_order_acquire)) return false;
+    const uint64_t now = now_ms();
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = index_.find(std::string(path));
+    if (it == index_.end()) return false;
+    const bool expired = (now > it->second->created_ms + ttl_ms_);
+    const bool req_mismatch =
+        (expected_req_id != 0 && it->second->req_id != 0 &&
+         it->second->req_id != expected_req_id);
+    ImmediateCreateReceipt rec = std::move(*(it->second));
+    lru_.erase(it->second);
+    index_.erase(it);
+    if (expired || req_mismatch) return false;
+    if (out) *out = std::move(rec);
+    hits_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+
   bool lookup(std::string_view path, ImmediateCreateReceipt *out) {
+    if (disabled_.load(std::memory_order_acquire)) return false;
     const uint64_t now = now_ms();
     std::lock_guard<std::mutex> lk(mu_);
     auto it = index_.find(std::string(path));
@@ -152,6 +191,7 @@ class ImmediateCreateBaseline {
   std::unordered_map<std::string, std::list<ImmediateCreateReceipt>::iterator>
       index_;
   std::atomic<uint64_t> hits_{0};
+  std::atomic<bool> disabled_{false};
 };
 
 // Tracks paths with authoritative single-link (nlink == 1) evidence so
@@ -252,9 +292,107 @@ class EarlyHttpPropertiesCache {
 
   void put(std::string_view key, std::string_view etag,
            std::vector<HeaderPair> headers) {
-    if (key.empty()) return;
+    // P33-1 (TosFuse 58c97957e / 75ddc33b0): Reject unconfirmed empty ETags so
+    // an empty cached ETag can never wildcard-match arbitrary expected_etag.
+    if (key.empty() || etag.empty()) return;
     const uint64_t exp = now_ms() + ttl_ms_;
     std::lock_guard<std::mutex> lk(mu_);
+    put_confirmed_locked(key, etag, std::move(headers), exp);
+  }
+
+  void put_pending(std::string_view upload_id, std::string_view key,
+                   std::vector<HeaderPair> headers) {
+    if (upload_id.empty() || key.empty()) return;
+    const uint64_t exp = now_ms() + ttl_ms_;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (pending_.size() >= cap_) {
+      pending_.erase(pending_.begin());
+    }
+    pending_[std::string(upload_id)] =
+        PendingEntry{std::string(key), std::move(headers), exp};
+  }
+
+  void confirm_upload(std::string_view upload_id, std::string_view key,
+                      std::string_view final_etag) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto pit = pending_.find(std::string(upload_id));
+    if (pit == pending_.end()) {
+      if (!key.empty()) invalidate_locked(key);
+      return;
+    }
+    PendingEntry pe = std::move(pit->second);
+    pending_.erase(pit);
+    if (final_etag.empty() || (!key.empty() && pe.key != key)) {
+      if (!key.empty()) invalidate_locked(key);
+      return;
+    }
+    put_confirmed_locked(pe.key, final_etag, std::move(pe.headers),
+                         now_ms() + ttl_ms_);
+  }
+
+  void abort_upload(std::string_view upload_id, std::string_view key) {
+    std::lock_guard<std::mutex> lk(mu_);
+    pending_.erase(std::string(upload_id));
+    if (!key.empty()) invalidate_locked(key);
+  }
+
+  // Returns cached HTTP headers if key is present, unexpired, has a confirmed
+  // non-empty ETag, and matches `expected_etag` (when non-empty).
+  bool get(std::string_view key, std::string_view expected_etag,
+           std::vector<HeaderPair> *headers_out) {
+    const uint64_t now = now_ms();
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = index_.find(std::string(key));
+    if (it == index_.end()) return false;
+    if (now > it->second->expire_ms || it->second->etag.empty()) {
+      lru_.erase(it->second);
+      index_.erase(it);
+      return false;
+    }
+    if (!expected_etag.empty() && it->second->etag != expected_etag) {
+      return false;
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    if (headers_out) *headers_out = it->second->headers;
+    hits_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+
+  void invalidate(std::string_view key) {
+    std::lock_guard<std::mutex> lk(mu_);
+    invalidate_locked(key);
+  }
+
+  void clear() {
+    std::lock_guard<std::mutex> lk(mu_);
+    lru_.clear();
+    index_.clear();
+    pending_.clear();
+  }
+
+  uint64_t hits() const { return hits_.load(std::memory_order_relaxed); }
+
+ private:
+  struct Entry {
+    std::string key;
+    std::string etag;
+    std::vector<HeaderPair> headers;
+    uint64_t expire_ms = 0;
+  };
+  struct PendingEntry {
+    std::string key;
+    std::vector<HeaderPair> headers;
+    uint64_t expire_ms = 0;
+  };
+  void invalidate_locked(std::string_view key) {
+    auto it = index_.find(std::string(key));
+    if (it != index_.end()) {
+      lru_.erase(it->second);
+      index_.erase(it);
+    }
+  }
+  void put_confirmed_locked(std::string_view key, std::string_view etag,
+                            std::vector<HeaderPair> headers, uint64_t exp) {
     std::string kstr(key);
     auto it = index_.find(kstr);
     if (it != index_.end()) {
@@ -271,54 +409,6 @@ class EarlyHttpPropertiesCache {
     lru_.push_front(Entry{kstr, std::string(etag), std::move(headers), exp});
     index_[std::move(kstr)] = lru_.begin();
   }
-
-  // Returns cached HTTP headers if key is present, unexpired, and matches
-  // `expected_etag` (when non-empty).
-  bool get(std::string_view key, std::string_view expected_etag,
-           std::vector<HeaderPair> *headers_out) {
-    const uint64_t now = now_ms();
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = index_.find(std::string(key));
-    if (it == index_.end()) return false;
-    if (now > it->second->expire_ms) {
-      lru_.erase(it->second);
-      index_.erase(it);
-      return false;
-    }
-    if (!expected_etag.empty() && !it->second->etag.empty() &&
-        it->second->etag != expected_etag) {
-      return false;
-    }
-    lru_.splice(lru_.begin(), lru_, it->second);
-    if (headers_out) *headers_out = it->second->headers;
-    hits_.fetch_add(1, std::memory_order_relaxed);
-    return true;
-  }
-
-  void invalidate(std::string_view key) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = index_.find(std::string(key));
-    if (it != index_.end()) {
-      lru_.erase(it->second);
-      index_.erase(it);
-    }
-  }
-
-  void clear() {
-    std::lock_guard<std::mutex> lk(mu_);
-    lru_.clear();
-    index_.clear();
-  }
-
-  uint64_t hits() const { return hits_.load(std::memory_order_relaxed); }
-
- private:
-  struct Entry {
-    std::string key;
-    std::string etag;
-    std::vector<HeaderPair> headers;
-    uint64_t expire_ms = 0;
-  };
   static uint64_t now_ms() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -331,6 +421,7 @@ class EarlyHttpPropertiesCache {
   mutable std::mutex mu_;
   std::list<Entry> lru_;
   std::unordered_map<std::string, std::list<Entry>::iterator> index_;
+  std::unordered_map<std::string, PendingEntry> pending_;
   std::atomic<uint64_t> hits_{0};
 };
 

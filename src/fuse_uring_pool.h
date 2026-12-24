@@ -397,7 +397,8 @@ class FuseUringAsyncPool {
           }
           cv_.wait(lk, [this]() {
             return any_work_pending_locked() ||
-                   stopping_.load(std::memory_order_acquire);
+                   (stopping_.load(std::memory_order_acquire) &&
+                    in_flight_.load(std::memory_order_acquire) == 0);
           });
           sleeping_workers_.fetch_sub(1, std::memory_order_acq_rel);
           if (worker_idx < lanes_.size()) {
@@ -422,6 +423,7 @@ class FuseUringAsyncPool {
       if (rem == 0 && stopping_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(mu_);
         drain_cv_.notify_all();
+        cv_.notify_all();
       }
     }
   }

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -26,9 +27,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace OssFileSystem {
 
@@ -153,33 +156,87 @@ class StagingFsGuard {
     return true;
   }
 
+  static uint64_t saturating_mul_u64(uint64_t a, uint64_t b) {
+    if (a == 0 || b == 0) return 0;
+    unsigned __int128 prod = static_cast<unsigned __int128>(a) * b;
+    if (prod > std::numeric_limits<uint64_t>::max()) {
+      return std::numeric_limits<uint64_t>::max();
+    }
+    return static_cast<uint64_t>(prod);
+  }
+
   static bool validate_directory(const std::string &dir_path,
                                  const std::string &mountpoint,
                                  const std::string &install_dir = {},
                                  bool reject_unbounded_tmpfs = true,
                                  std::string *err_out = nullptr) {
+    // P30 (P1): Pin directory with O_DIRECTORY | O_NOFOLLOW and run fstatfs()
+    // on the pinned fd to eliminate symlink/remount TOCTOU and guard against
+    // f_blocks * f_bsize overflow. Also reject "/" or canonicalization errors
+    // fail-closed.
+    if (dir_path.empty()) {
+      if (err_out) *err_out = "empty staging directory path";
+      return false;
+    }
+    std::string canon = canonicalize_for_overlap(dir_path);
+    if (canon.empty() || canon == "/") {
+      if (err_out) *err_out = "staging directory cannot be root '/' or invalid";
+      return false;
+    }
+    int fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+      if (err_out) *err_out = "open(O_DIRECTORY|O_NOFOLLOW) failed for " + dir_path;
+      return false;
+    }
     struct statfs sfs {};
-    if (::statfs(dir_path.c_str(), &sfs) != 0) {
-      if (err_out) *err_out = "statfs failed for " + dir_path;
+    int sr = ::fstatfs(fd, &sfs);
+    ::close(fd);
+    if (sr != 0) {
+      if (err_out) *err_out = "fstatfs failed for " + dir_path;
       return false;
     }
     BackingFsProbe p;
     p.fs_magic = static_cast<unsigned long>(sfs.f_type);
-    p.total_bytes = static_cast<uint64_t>(sfs.f_blocks) *
-                    static_cast<uint64_t>(sfs.f_bsize);
-    p.avail_bytes = static_cast<uint64_t>(sfs.f_bavail) *
-                    static_cast<uint64_t>(sfs.f_bsize);
+    const uint64_t bsz = sfs.f_bsize > 0 ? static_cast<uint64_t>(sfs.f_bsize) : 4096ULL;
+    p.total_bytes = saturating_mul_u64(static_cast<uint64_t>(sfs.f_blocks), bsz);
+    p.avail_bytes = saturating_mul_u64(static_cast<uint64_t>(sfs.f_bavail), bsz);
     p.total_inodes = static_cast<uint64_t>(sfs.f_files);
     p.avail_inodes = static_cast<uint64_t>(sfs.f_ffree);
     p.host_mem_total_bytes = read_host_mem_total_bytes();
-    return validate_probe(p, dir_path, mountpoint, install_dir,
+    const std::string eff_install =
+        install_dir.empty() ? detect_install_dir() : install_dir;
+    return validate_probe(p, dir_path, mountpoint, eff_install,
                           reject_unbounded_tmpfs, err_out);
+  }
+
+  // P30 (P1): Detect `(st_dev, domain)` budget conflicts when multiple mounts
+  // register incompatible explicit budgets on the same backing filesystem device.
+  static bool register_or_check_dev_domain_budget(
+      uint64_t dev_id, const std::string &domain, uint64_t quota_bytes,
+      std::string *conflict_detail_out = nullptr) {
+    static std::mutex mu;
+    static std::unordered_map<std::string, uint64_t> registry;
+    std::string key = std::to_string(dev_id) + "|" + domain;
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = registry.find(key);
+    if (it != registry.end() && it->second != quota_bytes && quota_bytes > 0 &&
+        it->second > 0) {
+      if (conflict_detail_out) {
+        *conflict_detail_out = "dev=" + std::to_string(dev_id) +
+                               " domain=" + domain + " existing=" +
+                               std::to_string(it->second) + " requested=" +
+                               std::to_string(quota_bytes);
+      }
+      return false;
+    }
+    if (quota_bytes > 0) registry[key] = quota_bytes;
+    return true;
   }
 
   // Computes per-mount staging quota aligned down to `part_size` after leaving
   // `reserve_ratio` (default 10%) free disk headroom across `mount_count`.
-  // P24 (P1-8): When `mount_count > 2`, applies TosFuse's 1.2x overcommit
-  // factor (clamped to `usable`) so multi-tenant pools avoid severe under-use.
+  // P24 (P1-8) + P30: Integer 12/10 (1.2x) overcommit arithmetic avoiding
+  // floating-point precision loss on multi-TB disks.
   static uint64_t compute_auto_staging_quota(
       uint64_t total_bytes, uint64_t avail_bytes, uint32_t mount_count,
       uint64_t part_size, double reserve_ratio = kDefaultReserveRatio) {
@@ -193,10 +250,10 @@ class StagingFsGuard {
     const uint64_t usable = avail_bytes - reserve;
     uint64_t per_mount = usable / eff_mounts;
     if (eff_mounts > 2) {
-      per_mount = std::min<uint64_t>(
-          usable, static_cast<uint64_t>(
-                      static_cast<double>(usable) * 1.2 /
-                      static_cast<double>(eff_mounts)));
+      unsigned __int128 boosted =
+          (static_cast<unsigned __int128>(usable) * 12ULL) /
+          (static_cast<unsigned __int128>(eff_mounts) * 10ULL);
+      per_mount = std::min<uint64_t>(usable, static_cast<uint64_t>(boosted));
     }
     return (per_mount / eff_part) * eff_part;
   }
@@ -208,9 +265,9 @@ class StagingFsGuard {
     if (dir_path.empty() || ::statvfs(dir_path.c_str(), &sv) != 0) return 0;
     const uint64_t fr = sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize;
     return compute_auto_staging_quota(
-        static_cast<uint64_t>(sv.f_blocks) * fr,
-        static_cast<uint64_t>(sv.f_bavail) * fr, active_mount_count, part_size,
-        reserve_ratio);
+        saturating_mul_u64(static_cast<uint64_t>(sv.f_blocks), fr),
+        saturating_mul_u64(static_cast<uint64_t>(sv.f_bavail), fr),
+        active_mount_count, part_size, reserve_ratio);
   }
 };
 

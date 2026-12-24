@@ -97,6 +97,7 @@ struct ReaddirPackCtx {
   bool plus = false;
   uint64_t entry_valid = 1;
   uint64_t attr_valid = 1;
+  std::vector<uint64_t> plus_nodeids;
 };
 
 int virtio_readdir_filler(void *ctx_ptr, uint64_t nodeid, const char *name,
@@ -121,8 +122,9 @@ int virtio_readdir_filler(void *ctx_ptr, uint64_t nodeid, const char *name,
   auto *dp = reinterpret_cast<struct fuse_direntplus *>(ctx->buf + ctx->pos);
   std::memset(dp, 0, ent_size);
   if (stbuf) {
-    fill_fuse_entry_out(nodeid, *stbuf, &dp->entry_out, ctx->entry_valid,
-                        ctx->attr_valid);
+    const uint64_t ev = (nodeid == 0) ? 0 : ctx->entry_valid;
+    const uint64_t av = (nodeid == 0) ? 0 : ctx->attr_valid;
+    fill_fuse_entry_out(nodeid, *stbuf, &dp->entry_out, ev, av);
   }
   dp->dirent.ino = stbuf ? stbuf->st_ino : nodeid;
   dp->dirent.off = static_cast<uint64_t>(off);
@@ -130,6 +132,11 @@ int virtio_readdir_filler(void *ctx_ptr, uint64_t nodeid, const char *name,
   dp->dirent.type = stbuf ? ((stbuf->st_mode & S_IFMT) >> 12) : 0;
   std::memcpy(dp->dirent.name, name, namelen);
   ctx->pos += ent_size;
+  if (nodeid > 0 && name != nullptr &&
+      !(name[0] == '.' &&
+        (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))) {
+    ctx->plus_nodeids.push_back(nodeid);
+  }
   return 0;
 }
 
@@ -980,7 +987,7 @@ int enforce_virtio_qos(uint32_t opcode, size_t io_bytes, int open_flags = 0) {
       }
       return 0;
     case FUSE_CREATE:
-    case 47:  // FUSE_TMPFILE
+    case 51:  // FUSE_TMPFILE
       if (qos.is_data_write_disabled() || qos.is_metadata_write_disabled()) {
         return -EROFS;
       }
@@ -1407,6 +1414,7 @@ bool OssFsVirtioBridge::restore_full_state_archive(
       s.binding_epoch = bind_ep;
       s.has_retained_meta = (ret_i != 0);
       if (!hex_decode_str(hex_sym, &s.retained_symlink_target)) return false;
+      if (xcnt > 4096) return false;
       s.retained_xattrs.clear();
       s.retained_xattrs.reserve(xcnt);
       for (size_t xi = 0; xi < xcnt; ++xi) {
@@ -2078,8 +2086,9 @@ int OssFsVirtioBridge::execute_iov_on_photon(
         bufv->buf[i].fd = -1;
         bufv->buf[i].pos = 0;
       }
-      n = fs_->write_buf(in_hdr.nodeid, live_fh, bufv,
-                         static_cast<off_t>(wi.offset));
+      const bool kp = (wi.write_flags & kFuseWriteKillPriv) != 0;
+      n = fs_->write_buf_with_kill_priv(in_hdr.nodeid, live_fh, bufv,
+                                        static_cast<off_t>(wi.offset), kp);
       if (n == -ENOSYS) {
         // Fallback to flat contiguous write handler for minimal test mocks.
         return -EAGAIN;
@@ -2503,8 +2512,10 @@ int OssFsVirtioBridge::execute_on_photon(
           reinterpret_cast<const char *>(in_payload) + sizeof(wi);
       size_t avail = in_len - sizeof(wi);
       size_t to_write = std::min<size_t>(wi.size, avail);
-      ssize_t n = fs_->write(in_hdr.nodeid, live_fh, data, to_write,
-                             static_cast<off_t>(wi.offset));
+      const bool kp = (wi.write_flags & kFuseWriteKillPriv) != 0;
+      ssize_t n = fs_->write_with_kill_priv(in_hdr.nodeid, live_fh, data,
+                                            to_write,
+                                            static_cast<off_t>(wi.offset), kp);
       if (n < 0) return static_cast<int>(n);
       if (n > 0) maybe_kill_priv_on_write(fs_, in_hdr, wi.write_flags);
       if (out_cap < sizeof(struct fuse_write_out)) return -ERANGE;
@@ -2646,7 +2657,14 @@ int OssFsVirtioBridge::execute_on_photon(
       int r = fs_->readdir(in_hdr.nodeid, static_cast<off_t>(ri.offset),
                            live_dh, &virtio_readdir_filler, &pctx,
                            &never_interrupted, pctx.plus, nullptr);
-      if (r < 0) return r;
+      if (r < 0 && r != -ENOSPC) {
+        if (pctx.plus && !pctx.plus_nodeids.empty()) {
+          for (uint64_t child_id : pctx.plus_nodeids) {
+            fs_->forget(child_id, 1);
+          }
+        }
+        return r;
+      }
       update_dir_cursor(ri.fh, static_cast<off_t>(ri.offset));
       *out_len = pctx.pos;
       return 0;

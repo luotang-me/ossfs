@@ -167,6 +167,17 @@ class CredentialsProvider : public Object {
   int force_refresh(uint64_t observed_gen, CredentialsValidator validator,
                     CredentialsInfo *info);
 
+  // P30 (P1): Proportional early-refresh margin (`clamp(lifetime/3, 30, 1200)`)
+  // so 15-minute STS tokens refresh at 5 minutes remaining instead of entering
+  // a continuous 15-second refresh storm caused by a hardcoded 1200s margin.
+  static time_t compute_proportional_refresh_margin_sec(time_t lifetime_sec) {
+    if (lifetime_sec <= 0) return 60 * 20;
+    time_t third = lifetime_sec / 3;
+    if (third < 30) return 30;
+    if (third > 1200) return 1200;
+    return third;
+  }
+
  protected:
   virtual int get_credentials(ObjCredentials &out_creds, time_t &expiration) {
     return -ENOSYS;
@@ -188,6 +199,7 @@ class CredentialsProvider : public Object {
   // Unsynchronized: callers must serialize refreshes.
   ObjCredentials current_creds_;
   time_t current_expiration_ = 0;
+  time_t current_issued_time_ = 0;
   time_t last_refresh_time_ = 0;
   uint64_t generation_ = 0;
 
@@ -203,5 +215,40 @@ CredentialsProvider *new_ram_role_creds_provider(std::string_view ram_role,
 CredentialsProvider *new_process_creds_provider(
     std::string_view process_cmd, uint64_t refresh_interval_sec = 0,
     bool backoff_enabled = false);
+
+// P30 (P1): Native OIDC / Kubernetes IRSA / RRSA web-identity credentials
+// provider (reads projected JWT token file safely via O_NONBLOCK + S_ISREG,
+// exchanges via pluggable STS transport callback, and caches token/creds).
+struct OidcIrsaConfig {
+  std::string token_file;         // e.g. $AWS_WEB_IDENTITY_TOKEN_FILE
+  std::string role_arn;           // e.g. $AWS_ROLE_ARN / $ALIBABA_CLOUD_ROLE_ARN
+  std::string oidc_provider_arn;  // optional ($ALIBABA_CLOUD_OIDC_PROVIDER_ARN)
+  std::string role_session_name = "ossfs2-oidc";
+  std::string sts_endpoint;
+  // Pluggable exchange hook `(jwt_token, cfg, &response_body_out) -> 0/-errno`.
+  // Enables deterministic hermetic testing and custom STS HTTP callers.
+  std::function<int(const std::string &, const OidcIrsaConfig &, std::string *)>
+      sts_exchange_fn;
+};
+
+class OidcIrsaCredentialsProvider : public CredentialsProvider {
+ public:
+  OidcIrsaCredentialsProvider(OidcIrsaConfig cfg,
+                              bool backoff_enabled = false);
+
+  static OidcIrsaConfig from_environment();
+  static int parse_sts_response(const std::string &body,
+                                ObjCredentials *out_creds,
+                                time_t *out_expiration);
+
+ protected:
+  int get_credentials(ObjCredentials &out_creds, time_t &expiration) override;
+
+ private:
+  OidcIrsaConfig cfg_;
+};
+
+CredentialsProvider *new_oidc_irsa_creds_provider(
+    const OidcIrsaConfig &cfg, bool backoff_enabled = false);
 
 };  // namespace OssFileSystem

@@ -269,6 +269,10 @@ CloudDriveShared::~CloudDriveShared() {
     MountInstanceManager::global().shared_quota().leave(quota_mount_id);
     quota_mount_id.clear();
   }
+  uint64_t pmid = prefetch_mount_id.exchange(0, std::memory_order_acq_rel);
+  if (pmid != 0) {
+    SharedPrefetchPool::global().clear_mount_spill_callbacks(pmid);
+  }
   if (op_log) {
     op_log->close();
     op_log.reset();
@@ -819,28 +823,9 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
         }
         if (config.prefetch_otmpfile_spill) {
           rc->enable_otmpfile_spill();
-          // P17 (P0-3) + P26 (P0-10): Wire scoped SharedPrefetchPool spill
-          // callbacks keyed by `(mount_id, object_epoch, path)` so concurrent
-          // mounts or rewritten objects can never cross-read stale spilled
-          // bytes!
-          std::weak_ptr<SparseReadCache> weak_spill_rc = rc;
-          SharedPrefetchPool::global().set_default_scoped_spill_callbacks(
-              [weak_spill_rc](uint64_t mid, const std::string &p, uint64_t off,
-                              uint64_t epoch, const std::string &data) -> bool {
-                auto locked = weak_spill_rc.lock();
-                if (!locked) return false;
-                std::string sk = "m" + std::to_string(mid) + ":e" +
-                                 std::to_string(epoch) + ":" + p;
-                return locked->spill_idle_prefetch_block(sk, off, data);
-              },
-              [weak_spill_rc](uint64_t mid, const std::string &p, uint64_t off,
-                              uint64_t epoch, std::string *data_out) -> bool {
-                auto locked = weak_spill_rc.lock();
-                if (!locked) return false;
-                std::string sk = "m" + std::to_string(mid) + ":e" +
-                                 std::to_string(epoch) + ":" + p;
-                return locked->read_idle_prefetch_block(sk, off, data_out);
-              });
+          // P29 (P0-18): Spill callbacks are registered strictly per-mount in
+          // CloudDriveStore::set_prefetch_mount_id() instead of overwriting the
+          // process-wide default callback slot!
         }
         // P9-4: Register read_cache CLEAN eviction hook with SharedStagingQuota
         // via weak_ptr so destruction never leaks or creates cycles.

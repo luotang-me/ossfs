@@ -1,0 +1,13 @@
+# P31: Dedicated systemd slice for all ossfs2 mount instances.
+# Keeps ossfs2 daemons isolated from user/workload cgroups with full memory,
+# CPU, and task accounting enabled.
+
+[Unit]
+Description=OSSFS2 Mount Daemons Resource Slice
+Before=slices.target
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+TasksMax=infinity

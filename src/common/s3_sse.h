@@ -286,6 +286,8 @@ class S3SseManager {
       std::lock_guard<std::mutex> lk(mu_);
       current_ = std::make_shared<S3SseSnapshot>();
       key_file_.clear();
+      fail_closed_ = false;
+      config_error_.clear();
       return true;
     }
     if (mode == S3SseMode::kSseS3 || mode == S3SseMode::kSseKms) {
@@ -296,6 +298,8 @@ class S3SseManager {
       std::lock_guard<std::mutex> lk(mu_);
       current_ = std::move(snap);
       key_file_.clear();
+      fail_closed_ = false;
+      config_error_.clear();
       return true;
     }
     if (!key_file.empty()) {
@@ -304,11 +308,27 @@ class S3SseManager {
         key_file_ = key_file;
         expected_md5_ = expected_md5_b64;
       }
-      return reload_key_file(err_out);
+      if (!reload_key_file(err_out)) {
+        // P29 (NEW-P0-7): Fail-closed on SSE-C key load failure so requests
+        // NEVER silently downgrade to plaintext writes!
+        std::lock_guard<std::mutex> lk(mu_);
+        fail_closed_ = true;
+        config_error_ = err_out ? *err_out : "SSE-C key file load failed";
+        current_.reset();
+        return false;
+      }
+      std::lock_guard<std::mutex> lk(mu_);
+      fail_closed_ = false;
+      config_error_.clear();
+      return true;
     }
     std::string b64, md5;
     if (!validate_and_normalize_ssec_key(inline_key, expected_md5_b64, &b64,
                                          &md5, err_out)) {
+      std::lock_guard<std::mutex> lk(mu_);
+      fail_closed_ = true;
+      config_error_ = err_out ? *err_out : "invalid inline SSE-C key";
+      current_.reset();
       return false;
     }
     auto snap = std::make_shared<S3SseSnapshot>();
@@ -318,7 +338,18 @@ class S3SseManager {
     snap->version = next_version_.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(mu_);
     current_ = std::move(snap);
+    fail_closed_ = false;
+    config_error_.clear();
     return true;
+  }
+
+  // P29 (NEW-P0-7): Returns true when encryption was requested but failed to
+  // configure; callers MUST reject all object I/O instead of falling back to
+  // plaintext!
+  bool is_failed_closed(std::string *err_out = nullptr) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (fail_closed_ && err_out) *err_out = config_error_;
+    return fail_closed_;
   }
 
   // SsecRecovery file reloader: re-reads `key_file_` atomically, validates 32B
@@ -336,25 +367,50 @@ class S3SseManager {
       reloads_failed_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    // P29 (NEW-P0-7): Open with O_NONBLOCK to prevent FIFO/named-pipe hangs,
+    // verify S_ISREG, and loop ::read() across EINTR / short reads.
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
       if (err_out) *err_out = "cannot open SSE-C key file: " + path;
       reloads_failed_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
     struct stat st {};
-    if (::fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 256) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        st.st_size > 256) {
       ::close(fd);
-      if (err_out) *err_out = "invalid SSE-C key file size: " + path;
+      if (err_out) {
+        *err_out = "invalid SSE-C key file (must be regular file <=256B): " +
+                   path;
+      }
       reloads_failed_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-    std::string buf(static_cast<size_t>(st.st_size), '\0');
-    ssize_t rn = ::read(fd, &buf[0], buf.size());
+    std::string buf;
+    buf.reserve(static_cast<size_t>(st.st_size));
+    char tmp[260];
+    size_t total_read = 0;
+    bool read_err = false;
+    while (true) {
+      ssize_t rn = ::read(fd, tmp, sizeof(tmp));
+      if (rn < 0) {
+        if (errno == EINTR) continue;
+        read_err = true;
+        break;
+      }
+      if (rn == 0) break;
+      total_read += static_cast<size_t>(rn);
+      if (total_read > 256) {
+        read_err = true;
+        break;
+      }
+      buf.append(tmp, static_cast<size_t>(rn));
+    }
     ::close(fd);
-    if (rn != static_cast<ssize_t>(buf.size())) {
+    std::memset(tmp, 0, sizeof(tmp));
+    if (read_err || buf.empty()) {
       secure_zeroize_string(buf);
-      if (err_out) *err_out = "short read on SSE-C key file";
+      if (err_out) *err_out = "failed reading SSE-C key file";
       reloads_failed_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
@@ -423,6 +479,8 @@ class S3SseManager {
   std::shared_ptr<S3SseSnapshot> current_;
   std::string key_file_;
   std::string expected_md5_;
+  bool fail_closed_ = false;
+  std::string config_error_;
   struct timespec last_file_mtime_ = {};
   std::atomic<uint64_t> next_version_{1};
   std::atomic<uint64_t> reloads_ok_{0};

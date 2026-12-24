@@ -222,6 +222,8 @@ bool MetadataWritebackCache::enqueue_delta_locked(
     uint64_t extra_bytes) {
   if (stopping_) return false;
   const uint64_t now = steady_now_ms();
+  const uint64_t cur_dep =
+      data_epochs_.count(path) ? data_epochs_.at(path) : 0ULL;
   auto it = pending_.find(path);
   if (it != pending_.end()) {
     if (extra_bytes > 0 && entry_budget_bytes_ > 0 &&
@@ -230,6 +232,7 @@ bool MetadataWritebackCache::enqueue_delta_locked(
     }
     apply(it->second.meta);
     it->second.generation = next_gen_++;
+    it->second.data_epoch = cur_dep;
     it->second.due_ms = now + flush_delay_ms_;
     it->second.est_bytes += extra_bytes;
     entry_bytes_ += extra_bytes;
@@ -244,6 +247,7 @@ bool MetadataWritebackCache::enqueue_delta_locked(
   PendingDelta pd;
   apply(pd.meta);
   pd.generation = next_gen_++;
+  pd.data_epoch = cur_dep;
   pd.due_ms = now + flush_delay_ms_;
   pd.est_bytes = est;
   pending_.emplace(path, std::move(pd));
@@ -345,12 +349,79 @@ bool MetadataWritebackCache::enqueue_dir_marker(const std::string &path) {
       0);
 }
 
+uint64_t MetadataWritebackCache::advance_data_epoch(const std::string &path) {
+  std::lock_guard<std::mutex> lk(mu_);
+  // P33-17: Bound `data_epochs_` map so long-lived daemons never leak memory.
+  if (data_epochs_.size() > 65536 && data_epochs_.find(path) == data_epochs_.end()) {
+    for (auto it = data_epochs_.begin();
+         it != data_epochs_.end() && data_epochs_.size() > 32768;) {
+      if (pending_.find(it->first) == pending_.end() &&
+          inflight_gen_.find(it->first) == inflight_gen_.end()) {
+        it = data_epochs_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  return ++data_epochs_[path];
+}
+
+uint64_t MetadataWritebackCache::current_data_epoch(
+    const std::string &path) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = data_epochs_.find(path);
+  return (it == data_epochs_.end()) ? 0ULL : it->second;
+}
+
 bool MetadataWritebackCache::peek_pending(const std::string &path,
                                           FullMetaDelta *out) const {
   std::lock_guard<std::mutex> lk(mu_);
-  auto it = pending_.find(path);
-  if (it == pending_.end()) return false;
-  if (out) *out = it->second.meta;
+  auto pit = pending_.find(path);
+  auto iit = inflight_meta_.find(path);
+  if (pit == pending_.end() && iit == inflight_meta_.end()) return false;
+  if (!out) return true;
+  if (iit != inflight_meta_.end() && pit == pending_.end()) {
+    *out = iit->second;
+    return true;
+  }
+  if (pit != pending_.end() && iit == inflight_meta_.end()) {
+    *out = pit->second.meta;
+    return true;
+  }
+  // P29 (NEW-P0-10): Merge in-flight delta underneath newer pending delta so
+  // RYOW stat()/getxattr() never observes stale values during HTTP RTT!
+  FullMetaDelta merged = iit->second;
+  const FullMetaDelta &p = pit->second.meta;
+  if (p.has_times && (!merged.has_times || p.times_gen >= merged.times_gen)) {
+    merged.has_times = true;
+    merged.mtime_ms = p.mtime_ms;
+    merged.atime_ms = p.atime_ms;
+    merged.times_gen = p.times_gen;
+  }
+  if (p.has_mode && (!merged.has_mode || p.mode_gen >= merged.mode_gen)) {
+    merged.has_mode = true;
+    merged.mode = p.mode;
+    merged.mode_gen = p.mode_gen;
+  }
+  if (p.has_owner && (!merged.has_owner || p.owner_gen >= merged.owner_gen)) {
+    merged.has_owner = true;
+    merged.uid = p.uid;
+    merged.gid = p.gid;
+    merged.owner_gen = p.owner_gen;
+  }
+  if (p.has_dir_marker) {
+    merged.has_dir_marker = true;
+    merged.dir_marker_gen = std::max(merged.dir_marker_gen, p.dir_marker_gen);
+  }
+  for (const auto &kv : p.xattr_sets) {
+    merged.xattr_removes.erase(kv.first);
+    merged.xattr_sets[kv.first] = kv.second;
+  }
+  for (const auto &rk : p.xattr_removes) {
+    merged.xattr_sets.erase(rk);
+    merged.xattr_removes.insert(rk);
+  }
+  *out = std::move(merged);
   return true;
 }
 
@@ -368,6 +439,26 @@ static void wait_done_cooperative(std::condition_variable &cv,
   } else {
     cv.wait(lk, pred);
   }
+}
+
+static bool wait_done_cooperative_for(std::condition_variable &cv,
+                                      std::unique_lock<std::mutex> &lk,
+                                      uint64_t timeout_ms,
+                                      const std::function<bool()> &pred) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  if (photon::CURRENT != nullptr) {
+    uint64_t sleep_us = 200;
+    while (!pred()) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      lk.unlock();
+      photon::thread_usleep(sleep_us);
+      if (sleep_us < 2000) sleep_us = std::min<uint64_t>(sleep_us * 2, 2000);
+      lk.lock();
+    }
+    return true;
+  }
+  return cv.wait_until(lk, deadline, pred);
 }
 
 static uint64_t estimate_delta_bytes(const std::string &path,
@@ -389,11 +480,21 @@ int MetadataWritebackCache::drain_path(const std::string &path) {
     pit->second.due_ms = 0;
     cv_.notify_all();
   }
-  wait_done_cooperative(done_cv_, lk, [&]() {
-    return stopping_ ||
-           (pending_.find(path) == pending_.end() &&
-            inflight_gen_.find(path) == inflight_gen_.end());
-  });
+  // P33-17: Bounded drain timeout (30s) prevents sustained network blips from
+  // hanging FUSE rename/unlink/fsync threads indefinitely while keeping the
+  // pending dirty delta safely queued for retry!
+  constexpr uint64_t kDrainPathTimeoutMs = 30000;
+  const bool drained = wait_done_cooperative_for(
+      done_cv_, lk, kDrainPathTimeoutMs, [&]() {
+        return stopping_ ||
+               (pending_.find(path) == pending_.end() &&
+                inflight_gen_.find(path) == inflight_gen_.end());
+      });
+  if (!drained) {
+    auto eit = last_error_.find(path);
+    return (eit != last_error_.end() && eit->second < 0) ? eit->second
+                                                         : -ETIMEDOUT;
+  }
   auto eit = last_error_.find(path);
   if (eit != last_error_.end()) {
     int err = eit->second;
@@ -413,6 +514,7 @@ void MetadataWritebackCache::retire_path(const std::string &path) {
     pending_.erase(pit);
     retired_.fetch_add(1, std::memory_order_relaxed);
   }
+  data_epochs_.erase(path);
   last_error_.erase(path);
   wait_done_cooperative(done_cv_, lk, [&]() {
     return stopping_ || inflight_gen_.find(path) == inflight_gen_.end();
@@ -543,15 +645,19 @@ bool MetadataWritebackCache::is_transient_flush_error(int err) {
 
 void MetadataWritebackCache::restore_after_failure_locked(
     const std::string &path, const FullMetaDelta &failed_meta,
-    uint64_t failed_est_bytes, uint32_t failed_retries) {
+    uint64_t failed_est_bytes, uint32_t failed_retries,
+    uint64_t failed_data_epoch) {
   uint32_t next_retries = failed_retries + 1;
-  uint64_t delay_ms = std::min<uint64_t>(5000ULL, 100ULL << next_retries);
+  uint32_t shift = std::min<uint32_t>(next_retries, 10U);
+  uint64_t delay_ms =
+      std::min<uint64_t>(kMaxRetryBackoffMs, 100ULL << shift);
   uint64_t due = steady_now_ms() + delay_ms;
   auto it = pending_.find(path);
   if (it == pending_.end()) {
     PendingDelta pd;
     pd.meta = failed_meta;
     pd.generation = next_gen_++;
+    pd.data_epoch = failed_data_epoch;
     pd.due_ms = due;
     pd.est_bytes = failed_est_bytes;
     pd.retries = next_retries;
@@ -660,6 +766,7 @@ void MetadataWritebackCache::worker_loop() {
       std::string path;
       FullMetaDelta meta;
       uint64_t gen = 0;
+      uint64_t data_epoch = 0;
       uint64_t est_bytes = 0;
       uint32_t retries = 0;
     };
@@ -683,8 +790,12 @@ void MetadataWritebackCache::worker_loop() {
               break;
             }
             const uint64_t eb = it->second.est_bytes;
+            // P29 (NEW-P0-10): Keep a live copy in `inflight_meta_` across the
+            // HTTP RTT so `peek_pending()` preserves RYOW without gap!
+            inflight_meta_[it->first] = it->second.meta;
             batch.push_back(FlushJob{it->first, std::move(it->second.meta),
-                                     it->second.generation, eb,
+                                     it->second.generation,
+                                     it->second.data_epoch, eb,
                                      it->second.retries});
             inflight_gen_[it->first] = it->second.generation;
             entry_bytes_ = (entry_bytes_ >= eb) ? (entry_bytes_ - eb) : 0;
@@ -712,14 +823,34 @@ void MetadataWritebackCache::worker_loop() {
     }
 
     for (const auto &job : batch) {
+      // P29 (NEW-P0-10) + P33-17: If a newer data write advanced data_epoch,
+      // skip only superseded mtime/dir_marker updates — NEVER silently drop
+      // explicit user chmod/chown/xattr edits unless already carried on PUT!
+      FullMetaDelta eff_meta = job.meta;
+      bool skip_entirely = false;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto dit = data_epochs_.find(job.path);
+        if (dit != data_epochs_.end() && dit->second != job.data_epoch) {
+          eff_meta.has_times = false;
+          eff_meta.has_dir_marker = false;
+          if (!eff_meta.has_mode && !eff_meta.has_owner &&
+              eff_meta.xattr_sets.empty() && eff_meta.xattr_removes.empty()) {
+            skip_entirely = true;
+          }
+        }
+      }
       int r = 0;
-      if (full_cb) {
-        r = full_cb(job.path, job.meta);
-      } else if (flush_fn_ && job.meta.has_times) {
-        r = flush_fn_(job.path, job.meta.mtime_ms, job.meta.atime_ms);
+      if (!skip_entirely) {
+        if (full_cb) {
+          r = full_cb(job.path, eff_meta);
+        } else if (flush_fn_ && eff_meta.has_times) {
+          r = flush_fn_(job.path, eff_meta.mtime_ms, eff_meta.atime_ms);
+        }
       }
       std::lock_guard<std::mutex> lk(mu_);
       inflight_gen_.erase(job.path);
+      inflight_meta_.erase(job.path);
       inflight_bytes_ = (inflight_bytes_ >= job.est_bytes)
                             ? (inflight_bytes_ - job.est_bytes)
                             : 0;
@@ -729,12 +860,13 @@ void MetadataWritebackCache::worker_loop() {
       } else {
         flush_errors_.fetch_add(1, std::memory_order_relaxed);
         last_error_[job.path] = r;
-        // P23 (P0-5): Re-queue transient flush failures with exponential
-        // backoff instead of silently discarding user chmod/chown/xattr edits!
-        if (!stopping_ && is_transient_flush_error(r) &&
-            job.retries < kMaxTransientRetries) {
+        // P23 (P0-5) + P29 (NEW-P0-10): NEVER silently discard user
+        // chmod/chown/xattr edits after 5 transient errors — keep retrying
+        // with capped exponential backoff (up to 30s) until success, permanent
+        // error, or daemon shutdown!
+        if (!stopping_ && is_transient_flush_error(r)) {
           restore_after_failure_locked(job.path, job.meta, job.est_bytes,
-                                       job.retries);
+                                       job.retries, job.data_epoch);
         }
       }
       done_cv_.notify_all();

@@ -26,6 +26,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <fstream>
 #include <mutex>
@@ -39,6 +40,8 @@
 #include "common/logger.h"
 #include "common/mount_manager.h"
 #include "common/op_amplification.h"
+#include "common/op_hang_monitor.h"
+#include "common/pool_monitor.h"
 #include "common/request_cpu_scope.h"
 #include "common/sharded_histogram.h"
 #include "common/staging_fs_guard.h"
@@ -48,6 +51,7 @@
 #include "fs/smart_prefetch.h"
 #include "metric/metric_tag_schema.h"
 #include "metric/metrics.h"
+#include "oss/clouddrive/cd_http.h"
 
 DEFINE_uint64(metrics_interval, 60, "metrics collection interval in seconds");
 
@@ -563,12 +567,25 @@ void append_p17_p21_metrics(std::string &output) {
   flush_fuse_op_series_to_ttl_registry(ttl_reg);
   (void)ttl_reg.reclaim_idle();
   auto fuse_hist_snap = metrics_fuse_op_histogram().snapshot();
+  // P34-8: Compute windowed delta P99 since previous scrape (falling back to
+  // cumulative P99 when 0 new samples arrived in the interval).
+  static std::mutex prev_hist_mu;
+  static ShardedLatencyHistogram::Snapshot prev_fuse_snap;
+  uint64_t windowed_fuse_p99 = fuse_hist_snap.p99_us();
+  {
+    std::lock_guard<std::mutex> hlk(prev_hist_mu);
+    auto delta = fuse_hist_snap.delta_since(prev_fuse_snap);
+    if (delta.total_count > 0) {
+      windowed_fuse_p99 = delta.p99_us();
+      prev_fuse_snap = fuse_hist_snap;
+    }
+  }
   emit_u64("ossfs2_fuse_op_tls_samples_total", "counter",
            "Total real FUSE/VirtioFS op latency samples recorded via TlsSampleRing32.",
            fuse_hist_snap.total_count);
   emit_u64("ossfs2_fuse_op_tls_p99_us", "gauge",
-           "P99 FUSE/VirtioFS op latency in microseconds from ShardedLatencyHistogram.",
-           fuse_hist_snap.p99_us());
+           "Windowed P99 FUSE/VirtioFS op latency in microseconds from ShardedLatencyHistogram.",
+           windowed_fuse_p99);
   auto hist_snap = metrics_scrape_histogram().snapshot();
   emit_u64("ossfs2_metrics_scrape_samples_total", "counter",
            "Total /metrics scrape latency samples recorded via TlsSampleRing32.",
@@ -645,14 +662,94 @@ void append_p17_p21_metrics(std::string &output) {
     output += "ossfs2_prefetch_wait_us{component=\"spill\"} " +
               std::to_string(stage_sum(RequestStage38::kDiskCacheRead)) + "\n";
   }
+  // 12. P31: Sparse-zero per-opcode inflight ops gauge (only emits active ops)
+  // and fuse_op_series_overflow counter.
+  {
+    std::vector<HungOpSnapshot> inflight_ops;
+    InflightOpTracker::global().scan_hung_ops(0, &inflight_ops);
+    if (!inflight_ops.empty()) {
+      std::unordered_map<std::string, uint64_t> by_op;
+      for (const auto &h : inflight_ops) {
+        by_op[fuse_op_name(h.op)]++;
+      }
+      output +=
+          "# HELP ossfs2_fuse_inflight_ops Current in-flight FUSE ops by opcode (sparse non-zero).\n"
+          "# TYPE ossfs2_fuse_inflight_ops gauge\n";
+      for (const auto &kv : by_op) {
+        if (kv.second == 0) continue;
+        output += "ossfs2_fuse_inflight_ops{op=\"" +
+                  escape_prom_label_value(kv.first) + "\"} " +
+                  std::to_string(kv.second) + "\n";
+      }
+    }
+    emit_u64("ossfs2_fuse_op_series_overflows_total", "counter",
+             "Overflow events in lock-free FUSE op series hash table.",
+             fuse_op_series_overflow_count());
+  }
+
+  // 13. P35-9: Export bounded per-series TTL registry snapshots via
+  // DynamicCardinalityGuard AND SharedCurlPool connection-pool statistics.
+  {
+    static DynamicCardinalityGuard series_guard(128);
+    auto all_series = ttl_reg.snapshot_all_series(256);
+    if (!all_series.empty()) {
+      std::unordered_map<std::string, uint64_t> folded_counts;
+      std::unordered_map<std::string, uint64_t> folded_p99;
+      for (const auto &kv : all_series) {
+        std::string folded = series_guard.fold(kv.first);
+        folded_counts[folded] += kv.second.total_count;
+        uint64_t p99 = kv.second.p99_us();
+        if (p99 > folded_p99[folded]) folded_p99[folded] = p99;
+      }
+      output +=
+          "# HELP ossfs2_fuse_op_series_count Per-series FUSE op sample count (cardinality-guarded).\n"
+          "# TYPE ossfs2_fuse_op_series_count counter\n";
+      for (const auto &kv : folded_counts) {
+        output += "ossfs2_fuse_op_series_count{series=\"" +
+                  escape_prom_label_value(kv.first) + "\"} " +
+                  std::to_string(kv.second) + "\n";
+      }
+      output +=
+          "# HELP ossfs2_fuse_op_series_p99_us Per-series FUSE op P99 latency in microseconds.\n"
+          "# TYPE ossfs2_fuse_op_series_p99_us gauge\n";
+      for (const auto &kv : folded_p99) {
+        output += "ossfs2_fuse_op_series_p99_us{series=\"" +
+                  escape_prom_label_value(kv.first) + "\"} " +
+                  std::to_string(kv.second) + "\n";
+      }
+    }
+    emit_u64("ossfs2_metrics_cardinality_active", "gauge",
+             "Active dynamic metric label cardinality tracked by DynamicCardinalityGuard.",
+             series_guard.active_cardinality());
+    emit_u64("ossfs2_metrics_cardinality_folded_total", "counter",
+             "Overflow label values folded to __other__ by DynamicCardinalityGuard.",
+             series_guard.folded_overflow_count());
+
+    auto cp = clouddrive::SharedCurlPool::global().stats();
+    emit_u64("ossfs2_http_pool_active_leases", "gauge",
+             "Active HTTP connection-pool leases in SharedCurlPool.",
+             cp.active_leases);
+    emit_u64("ossfs2_http_pool_idle_handles", "gauge",
+             "Idle reusable HTTP handles in SharedCurlPool.", cp.idle_handles);
+    emit_u64("ossfs2_http_pool_reuse_hits_total", "counter",
+             "SharedCurlPool partition handle reuse hits.", cp.reuse_hits);
+    emit_u64("ossfs2_http_pool_new_creations_total", "counter",
+             "SharedCurlPool new handle creations.", cp.new_creations);
+    emit_u64("ossfs2_http_pool_saturation_events_total", "counter",
+             "SharedCurlPool per-partition saturation events.",
+             cp.saturation_events);
+    emit_u64("ossfs2_http_pool_partitions", "gauge",
+             "Distinct (proto,host,port,tls,dns) partitions in SharedCurlPool.",
+             cp.partition_count);
+  }
 }
-// P27 (P1-1): Lock-free, zero-allocation hot-path FUSE/VirtioFS op latency
-// recorder. Hot FUSE callbacks ONLY push into thread_local TlsSampleRing32 and
-// bump a fixed 64-slot atomic table (~3ns, 0 heap allocs, 0 global mutex);
-// series_key formatting and MetricSeriesTtlRegistry updates happen lazily on
-// /metrics scrape.
+// P27 (P1-1) + P31: Lock-free, zero-allocation hot-path FUSE/VirtioFS op
+// latency recorder. Raised from 64 -> 256 slots with a 3-state atomic publish
+// barrier (0=empty, 1=initializing, 2=ready) fixing the publish race so
+// flush_fuse_op_series_to_ttl_registry never observes half-initialized pointers.
 struct FuseOpSeriesSlot {
   std::atomic<uint64_t> hash{0};
+  std::atomic<uint8_t> state{0};  // 0=empty, 1=init, 2=ready
   std::atomic<const char *> op{nullptr};
   std::atomic<const char *> transport{nullptr};
   std::atomic<uint8_t> is_err{0};
@@ -660,10 +757,14 @@ struct FuseOpSeriesSlot {
   std::atomic<uint64_t> pending_sum_us{0};
 };
 
-constexpr size_t kFuseOpSeriesSlots = 64;
+constexpr size_t kFuseOpSeriesSlots = 256;
 std::array<FuseOpSeriesSlot, kFuseOpSeriesSlots> &fuse_op_series_slots() {
   static std::array<FuseOpSeriesSlot, kFuseOpSeriesSlots> slots{};
   return slots;
+}
+std::atomic<uint64_t> &fuse_op_series_overflows() {
+  static std::atomic<uint64_t> cnt{0};
+  return cnt;
 }
 
 uint64_t hash_fuse_op_series(const char *op, const char *transport,
@@ -689,6 +790,7 @@ void flush_fuse_op_series_to_ttl_registry(MetricSeriesTtlRegistry &ttl_reg) {
   constexpr auto kFuseSchema = MetricTagSchemaFor("ossfs2_fuse_op_latency_us");
   auto &slots = fuse_op_series_slots();
   for (auto &slot : slots) {
+    if (slot.state.load(std::memory_order_acquire) != 2u) continue;
     uint64_t cnt = slot.pending_count.exchange(0, std::memory_order_acq_rel);
     if (cnt == 0) continue;
     uint64_t sum = slot.pending_sum_us.exchange(0, std::memory_order_acq_rel);
@@ -703,49 +805,112 @@ void flush_fuse_op_series_to_ttl_registry(MetricSeriesTtlRegistry &ttl_reg) {
     series_key.reserve(64);
     for (const auto &kv : sanitized) {
       if (!series_key.empty()) series_key.push_back(',');
-      series_key += kv.first + "=" + kv.second;
+      series_key += kv.first + "=" + escape_prom_label_value(kv.second);
     }
     ttl_reg.record(series_key, sum / cnt);
   }
 }
 }  // namespace
 
+std::string escape_prom_label_value(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size() + 8);
+  for (char c : raw) {
+    if (c == '\\') {
+      out += "\\\\";
+    } else if (c == '"') {
+      out += "\\\"";
+    } else if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+std::string DynamicCardinalityGuard::fold(std::string_view value) {
+  std::string s(value);
+  std::lock_guard<std::mutex> lk(mu_);
+  if (seen_.find(s) != seen_.end()) return s;
+  if (seen_.size() < max_cardinality_) {
+    seen_.insert(s);
+    return s;
+  }
+  folded_count_++;
+  return "__other__";
+}
+
+size_t DynamicCardinalityGuard::active_cardinality() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return seen_.size();
+}
+
+uint64_t DynamicCardinalityGuard::folded_overflow_count() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return folded_count_;
+}
+
+uint64_t fuse_op_series_overflow_count() {
+  return fuse_op_series_overflows().load(std::memory_order_relaxed);
+}
+
 void record_fuse_op_latency_us(const char *op, const char *transport,
                                uint64_t latency_us, int err) {
-  thread_local TlsSampleRing32 tls_op_ring(&metrics_fuse_op_histogram());
-  tls_op_ring.push(latency_us);
+  // P34-8: Record directly into ShardedLatencyHistogram (which handles TLS
+  // batching AND immediate flush when low-volume <32 samples so <=31 samples
+  // are never stranded in a thread-local ring on scrape!).
+  metrics_fuse_op_histogram().record(latency_us);
   const char *op_s = op ? op : "unknown";
   const char *tr_s = transport ? transport : "fuse";
   const bool is_err = (err != 0);
   const uint64_t h = hash_fuse_op_series(op_s, tr_s, is_err);
   auto &slots = fuse_op_series_slots();
   const size_t start = static_cast<size_t>(h & (kFuseOpSeriesSlots - 1));
-  for (size_t probe = 0; probe < 8; ++probe) {
+  for (size_t probe = 0; probe < 16; ++probe) {
     auto &slot = slots[(start + probe) & (kFuseOpSeriesSlots - 1)];
-    uint64_t cur = slot.hash.load(std::memory_order_acquire);
-    if (cur == h) {
-      slot.pending_count.fetch_add(1, std::memory_order_relaxed);
-      slot.pending_sum_us.fetch_add(latency_us, std::memory_order_relaxed);
-      return;
+    uint8_t st = slot.state.load(std::memory_order_acquire);
+    // P34-8: Spin briefly if another thread is mid-publish (`state == 1`) so
+    // we never allocate a duplicate slot for the same `(op,transport,err)`.
+    for (int spin = 0; st == 1u && spin < 64; ++spin) {
+      st = slot.state.load(std::memory_order_acquire);
     }
-    if (cur == 0) {
-      uint64_t expected = 0;
-      if (slot.hash.compare_exchange_strong(expected, h,
-                                            std::memory_order_acq_rel)) {
-        slot.op.store(op_s, std::memory_order_release);
-        slot.transport.store(tr_s, std::memory_order_release);
-        slot.is_err.store(is_err ? 1u : 0u, std::memory_order_release);
+    if (st == 2u) {
+      if (slot.hash.load(std::memory_order_acquire) == h) {
         slot.pending_count.fetch_add(1, std::memory_order_relaxed);
         slot.pending_sum_us.fetch_add(latency_us, std::memory_order_relaxed);
         return;
       }
-      if (expected == h) {
+      continue;
+    }
+    if (st == 0u) {
+      uint8_t st_expected = 0;
+      if (slot.state.compare_exchange_strong(st_expected, 1u,
+                                             std::memory_order_acq_rel)) {
+        slot.op.store(op_s, std::memory_order_relaxed);
+        slot.transport.store(tr_s, std::memory_order_relaxed);
+        slot.is_err.store(is_err ? 1u : 0u, std::memory_order_relaxed);
+        slot.hash.store(h, std::memory_order_release);
+        slot.state.store(2u, std::memory_order_release);
+        slot.pending_count.fetch_add(1, std::memory_order_relaxed);
+        slot.pending_sum_us.fetch_add(latency_us, std::memory_order_relaxed);
+        return;
+      }
+      for (int spin = 0;
+           slot.state.load(std::memory_order_acquire) == 1u && spin < 64;
+           ++spin) {
+      }
+      if (slot.state.load(std::memory_order_acquire) == 2u &&
+          slot.hash.load(std::memory_order_acquire) == h) {
         slot.pending_count.fetch_add(1, std::memory_order_relaxed);
         slot.pending_sum_us.fetch_add(latency_us, std::memory_order_relaxed);
         return;
       }
     }
   }
+  fuse_op_series_overflows().fetch_add(1, std::memory_order_relaxed);
 }
 
 uint64_t register_extra_metrics_provider(
@@ -858,6 +1023,58 @@ std::string format_prometheus_metrics() {
   return out;
 }
 
+std::string format_prometheus_metrics_cached(uint64_t ttl_ms) {
+  if (ttl_ms == 0) return format_prometheus_metrics();
+  static std::mutex cache_mu;
+  static std::condition_variable cache_cv;
+  static bool collecting = false;
+  static std::string cached_body;
+  static uint64_t cached_at_ms = 0;
+  auto steady_now_ms = []() -> uint64_t {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  };
+  {
+    std::unique_lock<std::mutex> lk(cache_mu);
+    // P34-8: Single-flight scrape guard so concurrent /metrics scrapes wait
+    // for ONE collector instead of triggering N thundering-herd /proc scans.
+    while (true) {
+      const uint64_t now_ms = steady_now_ms();
+      if (!cached_body.empty() && now_ms >= cached_at_ms &&
+          (now_ms - cached_at_ms) < ttl_ms) {
+        return cached_body;
+      }
+      if (!collecting) {
+        collecting = true;
+        break;
+      }
+      cache_cv.wait(lk, [&]() { return !collecting; });
+    }
+  }
+  std::string fresh;
+  try {
+    collect_metrics(fresh);
+  } catch (...) {
+    {
+      std::lock_guard<std::mutex> lk(cache_mu);
+      collecting = false;
+    }
+    cache_cv.notify_all();
+    throw;
+  }
+  const uint64_t done_ms = steady_now_ms();
+  {
+    std::lock_guard<std::mutex> lk(cache_mu);
+    cached_body = fresh;
+    cached_at_ms = done_ms;
+    collecting = false;
+  }
+  cache_cv.notify_all();
+  return fresh;
+}
+
 void MetricHandler::failed_resp(photon::net::http::Response &resp, int result) {
   resp.set_result(result);
   resp.headers.content_length(0);
@@ -869,8 +1086,7 @@ int MetricHandler::handle_request(photon::net::http::Request &req,
                                   std::string_view not_used) {
   auto target = req.target();
   if (target == "/metrics") {
-    std::string metric_str;
-    collect_metrics(metric_str);
+    std::string metric_str = format_prometheus_metrics_cached(1000);
     resp.set_result(200);
     resp.headers.insert("Content-Type",
                         "text/plain; version=0.0.4; charset=utf-8");

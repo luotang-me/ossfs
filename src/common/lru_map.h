@@ -16,12 +16,14 @@
 
 #pragma once
 
+#include <array>
 #include <functional>
 #include <list>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 using std::lock_guard;
 using std::mutex;
@@ -194,4 +196,232 @@ class LruMap {
   MapType map_;
   Filter validator_{nullptr};  // check if the kv is still valid
   mutex mut_;
+};
+
+// P31 + P35-8: 16-shard LRU cache that ALWAYS destroys evicted/overwritten/
+// erased/pruned values OUTSIDE the shard mutex (preventing destructor
+// lock-inversion and replacing single-mutex LruMap in NegativeCache and
+// StagedInodeCache).
+template <typename K, typename V, size_t kNumShards = 16>
+class ShardedLruMap {
+ public:
+  using IsValidFunc = std::function<bool(const K &, const V &)>;
+  using PrunePredicate = std::function<bool(const K &, const V &)>;
+
+  explicit ShardedLruMap(size_t total_capacity = 4096,
+                         IsValidFunc is_valid = nullptr)
+      : max_total_cap_(total_capacity),
+        per_shard_cap_(
+            total_capacity == 0
+                ? 0
+                : std::max<size_t>(
+                      1, (total_capacity + kNumShards - 1) / kNumShards)),
+        is_valid_(std::move(is_valid)) {}
+
+  explicit ShardedLruMap(IsValidFunc is_valid)
+      : max_total_cap_(0), per_shard_cap_(0), is_valid_(std::move(is_valid)) {}
+
+  template <typename Val>
+  void insert(const K &key, Val &&val) {
+    std::vector<V> to_destroy;
+    {
+      auto &sh = shard_for(key);
+      std::lock_guard<std::mutex> lk(sh.mu);
+      auto it = sh.map.find(key);
+      if (it != sh.map.end()) {
+        to_destroy.push_back(std::move(it->second->second));
+        it->second->second = std::forward<Val>(val);
+        sh.list.splice(sh.list.begin(), sh.list, it->second);
+      } else {
+        sh.list.emplace_front(key, std::forward<Val>(val));
+        sh.map.emplace(sh.list.front().first, sh.list.begin());
+        if (per_shard_cap_ > 0) {
+          while (sh.list.size() > per_shard_cap_) {
+            auto &back = sh.list.back();
+            to_destroy.push_back(std::move(back.second));
+            sh.map.erase(back.first);
+            sh.list.pop_back();
+          }
+        }
+      }
+    }
+    // `to_destroy` runs destructors strictly OUTSIDE `sh.mu`!
+  }
+
+  bool get(const K &key, V *out) {
+    std::vector<V> expired;
+    bool found = false;
+    {
+      auto &sh = shard_for(key);
+      std::lock_guard<std::mutex> lk(sh.mu);
+      auto it = sh.map.find(key);
+      if (it != sh.map.end()) {
+        if (is_valid_ && !is_valid_(it->second->first, it->second->second)) {
+          expired.push_back(std::move(it->second->second));
+          sh.list.erase(it->second);
+          sh.map.erase(it);
+        } else {
+          sh.list.splice(sh.list.begin(), sh.list, it->second);
+          if (out) *out = it->second->second;
+          found = true;
+        }
+      }
+    }
+    return found;
+  }
+
+  bool probe(const K &key) {
+    std::vector<V> expired;
+    bool found = false;
+    {
+      auto &sh = shard_for(key);
+      std::lock_guard<std::mutex> lk(sh.mu);
+      auto it = sh.map.find(key);
+      if (it != sh.map.end()) {
+        if (is_valid_ && !is_valid_(it->second->first, it->second->second)) {
+          expired.push_back(std::move(it->second->second));
+          sh.list.erase(it->second);
+          sh.map.erase(it);
+        } else {
+          sh.list.splice(sh.list.begin(), sh.list, it->second);
+          found = true;
+        }
+      }
+    }
+    return found;
+  }
+
+  bool find_and_erase(const K &key, V *out) {
+    std::vector<V> expired;
+    bool found = false;
+    {
+      auto &sh = shard_for(key);
+      std::lock_guard<std::mutex> lk(sh.mu);
+      auto it = sh.map.find(key);
+      if (it != sh.map.end()) {
+        if (is_valid_ && !is_valid_(it->second->first, it->second->second)) {
+          expired.push_back(std::move(it->second->second));
+        } else {
+          if (out) *out = std::move(it->second->second);
+          found = true;
+        }
+        sh.list.erase(it->second);
+        sh.map.erase(it);
+      }
+    }
+    return found;
+  }
+
+  bool erase(const K &key) {
+    std::vector<V> to_destroy;
+    bool removed = false;
+    {
+      auto &sh = shard_for(key);
+      std::lock_guard<std::mutex> lk(sh.mu);
+      auto it = sh.map.find(key);
+      if (it != sh.map.end()) {
+        to_destroy.push_back(std::move(it->second->second));
+        sh.list.erase(it->second);
+        sh.map.erase(it);
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
+  uint64_t prune(const PrunePredicate &pred) {
+    std::vector<V> to_destroy;
+    uint64_t evicted = 0;
+    for (auto &sh : shards_) {
+      std::lock_guard<std::mutex> lk(sh.mu);
+      for (auto it = sh.list.begin(); it != sh.list.end();) {
+        if (pred(it->first, it->second)) {
+          to_destroy.push_back(std::move(it->second));
+          sh.map.erase(it->first);
+          it = sh.list.erase(it);
+          ++evicted;
+        } else {
+          ++it;
+        }
+      }
+    }
+    return evicted;
+  }
+
+  uint64_t prune(uint64_t left_cnt) {
+    std::vector<V> to_destroy;
+    uint64_t evicted = 0;
+    if (left_cnt == 0) {
+      for (auto &sh : shards_) {
+        std::lock_guard<std::mutex> lk(sh.mu);
+        for (auto &kv : sh.list) {
+          to_destroy.push_back(std::move(kv.second));
+          ++evicted;
+        }
+        sh.map.clear();
+        sh.list.clear();
+      }
+      return evicted;
+    }
+    // Pass 1: evict expired entries across all shards.
+    if (is_valid_) {
+      for (auto &sh : shards_) {
+        std::lock_guard<std::mutex> lk(sh.mu);
+        for (auto it = sh.list.begin(); it != sh.list.end();) {
+          if (!is_valid_(it->first, it->second)) {
+            to_destroy.push_back(std::move(it->second));
+            sh.map.erase(it->first);
+            it = sh.list.erase(it);
+            ++evicted;
+          } else {
+            ++it;
+          }
+        }
+      }
+    }
+    // Pass 2: trim oldest entries per shard down to fair share of `left_cnt`.
+    const size_t per_shard_left = static_cast<size_t>(left_cnt / kNumShards);
+    size_t rem = static_cast<size_t>(left_cnt % kNumShards);
+    for (size_t i = 0; i < kNumShards; ++i) {
+      const size_t cap_i = per_shard_left + (i < rem ? 1 : 0);
+      auto &sh = shards_[i];
+      std::lock_guard<std::mutex> lk(sh.mu);
+      while (sh.list.size() > cap_i) {
+        auto &back = sh.list.back();
+        to_destroy.push_back(std::move(back.second));
+        sh.map.erase(back.first);
+        sh.list.pop_back();
+        ++evicted;
+      }
+    }
+    return evicted;
+  }
+
+  size_t size() const {
+    size_t total = 0;
+    for (const auto &sh : shards_) {
+      std::lock_guard<std::mutex> lk(sh.mu);
+      total += sh.list.size();
+    }
+    return total;
+  }
+
+  void clear() { (void)prune(static_cast<uint64_t>(0)); }
+
+ private:
+  struct alignas(64) Shard {
+    mutable std::mutex mu;
+    std::list<std::pair<K, V>> list;
+    std::unordered_map<K, typename std::list<std::pair<K, V>>::iterator> map;
+  };
+
+  Shard &shard_for(const K &key) {
+    size_t h = std::hash<K>{}(key);
+    return shards_[h % kNumShards];
+  }
+
+  size_t max_total_cap_;
+  size_t per_shard_cap_;
+  IsValidFunc is_valid_;
+  std::array<Shard, kNumShards> shards_;
 };

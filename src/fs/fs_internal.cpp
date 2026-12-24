@@ -301,16 +301,28 @@ bool OssFs::reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
         ws->admitted = true;
       },
       &ticket);
-  // P26 (P0-9): Never call synchronous kernel prune while callers may hold
-  // directory inode write locks (avoids VFS <-> FUSE daemon lock-inversion
-  // deadlock). Kick async pruning on the dedicated non-FUSE worker instead.
+  // P26 (P0-9) + P30 (P1): Trigger async kernel prune on the dedicated worker
+  // and wait cooperatively up to 50ms (2ms Photon slices) for capacity wakeup
+  // from NodeAdmissionQueue before cancelling and returning -ENOMEM.
   if (fuse_se_ != nullptr || has_virtio_notify_transport()) {
     enqueue_async_prune_kernel_inodes(64);
   }
   (void)node_admission_queue_.on_capacity_released();
-  // P23 (P0-13): Immediately dequeue our waiter if still pending so sustained
-  // budget pressure never accumulates zombie waiters in node_admission_queue_.
   if (ticket != 0) {
+    const auto wait_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (std::chrono::steady_clock::now() < wait_deadline) {
+      {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        if (ws->admitted) break;
+      }
+      if (photon::CURRENT != nullptr) {
+        photon::thread_usleep(2000);
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      (void)node_admission_queue_.on_capacity_released();
+    }
     (void)node_admission_queue_.cancel_waiter(ticket);
   }
   {
@@ -477,6 +489,10 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
   auto full_path = ref.inode_path;  // parent path
   if (full_path.back() != '/') full_path.append("/");
   full_path.append(name.data(), name.size());
+  // P29 (NEW-P0-13): Prevent user-initiated creation inside `.ossfs2-hidden`.
+  if (MountHiddenNamespace::overlaps_hidden_dir(full_path)) {
+    return -EACCES;
+  }
 
   // Not found in negative cache, look it up on the cloud.
   if (!negative_cache_ || !negative_cache_->exists(full_path)) {
@@ -581,6 +597,11 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
       return r;
     }
     file_size = r;
+    // P29 (P0-10): Bump symlink_split_epochs_ using the exact canonical
+    // `full_path` read by `open()` so concurrent file->symlink replacements
+    // always hit the same stripe!
+    (void)symlink_split_epochs_.begin_write(full_path);
+    symlink_split_epochs_.end_write(full_path);
   } else {
     // kFile
     if (fh == nullptr) {
@@ -602,13 +623,10 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
                                  now, type, false, parent, parent_inode,
                                  CompactEtag{}, mode & kPermMask, uid, gid);
 
-  // P26/P28 live-matrix fix: Honor caller's umask-masked creation mode in
-  // CloudDrive mode (for creat, mkdir, and mknod) and persist non-default modes
-  // onto S3 (`has_pending_mode` on delayed creat flush; immediate `set_permission`
-  // on mkdir/mknod) so both warm stat() and cold remounts match POSIX umask.
+  // P26/P28 + P33-3 (TosFuse 79b946d43): Honor caller's umask-masked creation
+  // mode in CloudDrive mode — including explicit 0000 permissions!
   if (is_cloud_drive_mode() && !options_.escape_permission &&
-      (type == InodeType::kFile || type == InodeType::kDir) &&
-      (mode & kPermMask) != 0) {
+      (type == InodeType::kFile || type == InodeType::kDir)) {
     const mode_t created_perm = mode & kPermMask;
     child_inode->ensure_posix_ext();
     child_inode->set_mode(Attribute::build_mode(type, created_perm));
@@ -693,6 +711,9 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
       0;
   (void)VersionedAttrCacheCoordinator::global().try_update_parent_time_ordered(
       *parent_inode, now, /*is_local_mutation=*/true);
+  if (!ref.inode_path.empty()) {
+    (void)parent_meta_coalescer_.record_dirty_parent(ref.inode_path, 0, &now);
+  }
   if (parent_was_future && is_cloud_drive_mode() && !ref.inode_path.empty()) {
     int64_t now_ms = static_cast<int64_t>(now.tv_sec) * 1000LL +
                      static_cast<int64_t>(now.tv_nsec) / 1000000LL;
@@ -1269,6 +1290,15 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
     }
   }
 
+  // P33-4 (TosFuse 6d2c96789): Release Lookup-to-Open overwrite retention ONLY
+  // after verifying lookup_cnt has actually reached 0 (never on partial forget).
+  {
+    RetainedReadEntry retained_ev;
+    if (overwrite_retention_.take(nodeid, &retained_ev)) {
+      hidden_delete_queue_.enqueue(std::move(retained_ev.hidden_key));
+    }
+  }
+
   // During the lock-released period,
   // 1. both the parent and the inode could become stale;
   // 2. the parent inode could be destroyed;
@@ -1307,10 +1337,7 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
               if (pit != global_inodes_map_.end() && pit->second &&
                   pit->second->is_dir()) {
                 auto *ad = static_cast<DirInode *>(pit->second);
-                auto ait = ad->alias_children.find(al.second);
-                if (ait != ad->alias_children.end() && ait->second == fi) {
-                  ad->alias_children.erase(ait);
-                }
+                ad->erase_alias_child(al.second, fi);
               }
             }
             fi->hardlink_aliases.clear();
@@ -1324,6 +1351,9 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
       cl.unlock();
       // [WARNING] DO NOT delete inode inside inode->lock
       if (need_delete_inode) {
+        if (mmap_node_table_) {
+          (void)mmap_node_table_->remove_node(inode->nodeid);
+        }
         if (inode->is_dir()) {
           evict_stateless_dir_handle(inode->nodeid);
         } else {
@@ -1369,10 +1399,7 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
             if (pit != global_inodes_map_.end() && pit->second &&
                 pit->second->is_dir()) {
               auto *ad = static_cast<DirInode *>(pit->second);
-              auto ait = ad->alias_children.find(al.second);
-              if (ait != ad->alias_children.end() && ait->second == fi) {
-                ad->alias_children.erase(ait);
-              }
+              ad->erase_alias_child(al.second, fi);
             }
           }
           fi->hardlink_aliases.clear();
@@ -1400,6 +1427,9 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
     pl.unlock();
     // [WARNING] DO NOT delete inode inside inode->lock
     if (need_delete_inode) {
+      if (mmap_node_table_) {
+        (void)mmap_node_table_->remove_node(inode->nodeid);
+      }
       if (inode->is_dir()) {
         evict_stateless_dir_handle(inode->nodeid);
       } else {
@@ -1463,6 +1493,25 @@ Inode *OssFs::create_new_inode(uint64_t nodeid, std::string_view name,
     inode->set_uid(Attribute::DEFAULT_UID);
     inode->set_gid(Attribute::DEFAULT_GID);
     inode->set_atime(atime.tv_sec != 0 ? atime : mtime);
+  }
+
+  if (mmap_node_table_ && inode) {
+    MmapNodeTable::NodeRecord rec;
+    rec.nodeid = inode->nodeid;
+    rec.parent_nodeid = inode->parent_nodeid;
+    rec.generation = inode->binding_epoch.load(std::memory_order_acquire);
+    rec.size = inode->attr.size;
+    rec.mtime_sec = static_cast<int64_t>(inode->attr.mtime.tv_sec);
+    rec.mtime_nsec = static_cast<int32_t>(inode->attr.mtime.tv_nsec);
+    rec.mode = static_cast<uint32_t>(inode->get_mode());
+    rec.uid = static_cast<uint32_t>(inode->get_uid());
+    rec.gid = static_cast<uint32_t>(inode->get_gid());
+    rec.lookup_cnt = static_cast<uint32_t>(inode->lookup_cnt);
+    rec.open_ref_cnt =
+        static_cast<uint32_t>(inode->open_ref_cnt > 0 ? inode->open_ref_cnt : 0);
+    rec.is_dir = inode->is_dir();
+    rec.name = inode->name;
+    (void)mmap_node_table_->upsert_node(rec, /*sync_wal=*/false);
   }
 
   return inode;
@@ -1592,6 +1641,13 @@ int OssFs::init() {
     creds_provider_ = new_process_creds_provider(
         options_.credential_process, options_.credential_refresh_interval,
         options_.credential_refresh_backoff);
+  } else if (!options_.oidc_irsa_token_file.empty()) {
+    // P35-11: Wire native OIDC / Kubernetes IRSA / RRSA credentials provider
+    // when projected web-identity token file is active.
+    auto oidc_cfg = OidcIrsaCredentialsProvider::from_environment();
+    oidc_cfg.token_file = options_.oidc_irsa_token_file;
+    creds_provider_ = new_oidc_irsa_creds_provider(
+        oidc_cfg, options_.credential_refresh_backoff);
   }
 
   int r = 0;

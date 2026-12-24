@@ -24,20 +24,26 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/dir.h>
+#include <sys/file.h>
 #include <sys/poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <wordexp.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <sstream>
+#include <thread>
 
 #include "common/logger.h"
 
@@ -362,8 +368,14 @@ int run_process_safe(const std::vector<std::string> &args,
 
   sigset_t empty_mask;
   sigemptyset(&empty_mask);
+  sigset_t sigdef_set;
+  sigemptyset(&sigdef_set);
+  sigaddset(&sigdef_set, SIGPIPE);
   (void)::posix_spawnattr_setsigmask(&attr, &empty_mask);
-  (void)::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+  (void)::posix_spawnattr_setsigdefault(&attr, &sigdef_set);
+  (void)::posix_spawnattr_setflags(&attr,
+                                   POSIX_SPAWN_SETSIGMASK |
+                                       POSIX_SPAWN_SETSIGDEF);
 
   pid_t pid = -1;
   int sp_rc = ::posix_spawn(&pid, cargs[0], &actions, &attr, cargs.data(),
@@ -843,4 +855,242 @@ bool validate_dir_params(std::string_view log_dir, std::string_view cache_dir,
   if (!temp.empty() && !ensure_dir(temp)) return false;
 
   return true;
+}
+
+uint64_t safe_random_seed() noexcept {
+  static std::atomic<uint64_t> counter{1};
+  uint64_t fallback =
+      static_cast<uint64_t>(
+          std::chrono::steady_clock::now().time_since_epoch().count()) ^
+      (static_cast<uint64_t>(::getpid()) << 32) ^
+      static_cast<uint64_t>(
+          std::hash<std::thread::id>{}(std::this_thread::get_id())) ^
+      (counter.fetch_add(0x9e3779b97f4a7c15ULL, std::memory_order_relaxed) *
+       0xbf58476d1ce4e5b9ULL);
+  try {
+    std::random_device rd;
+    uint64_t hi = static_cast<uint64_t>(rd());
+    uint64_t lo = static_cast<uint64_t>(rd());
+    return (hi << 32) ^ lo ^ fallback;
+  } catch (...) {
+    return fallback;
+  }
+}
+
+int open_or_create_with_flock_verified(const std::string &path, mode_t mode,
+                                       int timeout_ms) {
+  const auto deadline =
+      (timeout_ms > 0)
+          ? (std::chrono::steady_clock::now() +
+             std::chrono::milliseconds(timeout_ms))
+          : std::chrono::steady_clock::time_point{};
+  constexpr int kMaxUnlinkRetries = 16;
+  int unlink_retries = 0;
+  while (unlink_retries < kMaxUnlinkRetries) {
+    int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW,
+                    mode);
+    if (fd < 0) return -1;
+
+    while (true) {
+      if (::flock(fd, LOCK_EX | LOCK_NB) == 0) break;
+      int err = errno;
+      if (err == EINTR) continue;
+      if (err != EWOULDBLOCK && err != EAGAIN) {
+        ::close(fd);
+        errno = err;
+        return -1;
+      }
+      if (timeout_ms <= 0 || std::chrono::steady_clock::now() >= deadline) {
+        ::close(fd);
+        errno = EWOULDBLOCK;
+        return -1;
+      }
+      if (photon::CURRENT != nullptr) {
+        photon::thread_usleep(5000);
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+
+    struct stat fd_st {};
+    struct stat path_st {};
+    if (::fstat(fd, &fd_st) == 0 && ::lstat(path.c_str(), &path_st) == 0 &&
+        fd_st.st_dev == path_st.st_dev && fd_st.st_ino == path_st.st_ino) {
+      return fd;
+    }
+    // Path was unlinked/replaced between open() and flock(); retry on new inode.
+    ::close(fd);
+    ++unlink_retries;
+  }
+  errno = EAGAIN;
+  return -1;
+}
+
+bool probe_uds_socket_alive(const std::string &path) {
+  struct sockaddr_un addr {};
+  if (path.empty() || path.size() >= sizeof(addr.sun_path)) return true;
+  int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) return true;
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, path.data(), path.size());
+  addr.sun_path[path.size()] = '\0';
+  int rc = ::connect(fd, reinterpret_cast<struct sockaddr *>(&addr),
+                     sizeof(addr));
+  int err = (rc == 0) ? 0 : errno;
+  ::close(fd);
+  if (rc == 0) return true;
+  if (err == ECONNREFUSED || err == ENOENT) return false;
+  // EAGAIN / EINPROGRESS / EACCES / etc. conservatively assume live listener.
+  return true;
+}
+
+bool unlink_uds_if_same_inode(const std::string &path, dev_t expected_dev,
+                              ino_t expected_ino) {
+  if (path.empty() || expected_ino == 0) return false;
+  struct stat st {};
+  if (::lstat(path.c_str(), &st) != 0) return false;
+  if (!S_ISSOCK(st.st_mode)) return false;
+  if (st.st_dev != expected_dev || st.st_ino != expected_ino) return false;
+  return ::unlink(path.c_str()) == 0;
+}
+
+bool uds_peer_closed(int fd) {
+  if (fd < 0) return true;
+  // On Linux AF_UNIX SOCK_STREAM, a client calling shutdown(SHUT_WR) after
+  // writing its request sets POLLIN/POLLRDHUP (and recv(MSG_PEEK) == 0), while
+  // still expecting our reply! Only POLLHUP / POLLERR / POLLNVAL indicates the
+  // peer closed its read half (full disconnect).
+  struct pollfd pfd {};
+  pfd.fd = fd;
+  pfd.events = 0;
+  int pr = ::poll(&pfd, 1, 0);
+  if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+    return true;
+  }
+  return false;
+}
+
+bool is_sensitive_option_key(std::string_view key) {
+  if (key.empty()) return false;
+  // P34-7: Unescape backslash / octal-escaped key characters (e.g. \163ecret,
+  // sec\ret) so obfuscated option names cannot evade redaction.
+  std::string low;
+  low.reserve(key.size());
+  for (size_t i = 0; i < key.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(key[i]);
+    if (c == '\\' && i + 1 < key.size()) {
+      unsigned char nxt = static_cast<unsigned char>(key[i + 1]);
+      if (nxt >= '0' && nxt <= '7') {
+        unsigned val = 0;
+        size_t digits = 0;
+        while (digits < 3 && i + 1 + digits < key.size()) {
+          unsigned char d = static_cast<unsigned char>(key[i + 1 + digits]);
+          if (d < '0' || d > '7') break;
+          val = (val << 3) | static_cast<unsigned>(d - '0');
+          ++digits;
+        }
+        c = static_cast<unsigned char>(val & 0xFFu);
+        i += digits;
+      } else if ((nxt == 'x' || nxt == 'X') && i + 3 < key.size()) {
+        auto hex = [](unsigned char ch) -> int {
+          if (ch >= '0' && ch <= '9') return ch - '0';
+          if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+          if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+          return -1;
+        };
+        int hi = hex(static_cast<unsigned char>(key[i + 2]));
+        int lo = hex(static_cast<unsigned char>(key[i + 3]));
+        if (hi >= 0 && lo >= 0) {
+          c = static_cast<unsigned char>((hi << 4) | lo);
+          i += 3;
+        } else {
+          c = nxt;
+          ++i;
+        }
+      } else {
+        c = nxt;
+        ++i;
+      }
+    }
+    low.push_back(static_cast<char>(std::tolower(c)));
+  }
+  static constexpr std::string_view kPatterns[] = {
+      "key",      "secret",     "token",   "password", "passwd", "auth",
+      "sig",      "cred",       "cookie",  "sas",      "kms",    "sse_c",
+      "sse-c",    "passphrase", "private", "bearer",
+  };
+  for (std::string_view p : kPatterns) {
+    if (low.find(p) != std::string::npos) return true;
+  }
+  return false;
+}
+
+std::string redact_mount_options(std::string_view raw_opts) {
+  if (raw_opts.empty()) return {};
+  std::string out;
+  out.reserve(raw_opts.size());
+  size_t pos = 0;
+  bool redact_next_ws_value = false;
+  while (pos < raw_opts.size()) {
+    // Support both comma-separated (-o a=1,b=2) and whitespace-separated CLI
+    // opts, respecting `\,` and `\ ` backslash escapes so secrets containing
+    // escaped commas never leak trailing fragments.
+    size_t sep = pos;
+    while (sep < raw_opts.size()) {
+      char ch = raw_opts[sep];
+      if (ch == '\\' && sep + 1 < raw_opts.size()) {
+        sep += 2;
+        continue;
+      }
+      if (ch == ',' || ch == ' ' || ch == '\t' || ch == '\n') break;
+      ++sep;
+    }
+    std::string_view tok = raw_opts.substr(pos, sep - pos);
+    if (redact_next_ws_value && !tok.empty()) {
+      // Space-separated `--oss_access_key_secret <SECRET>` pair: redact value
+      // token unless it starts a brand-new `--flag`.
+      if (tok.rfind("--", 0) != 0) {
+        out.append("<REDACTED>");
+        redact_next_ws_value = false;
+      } else {
+        redact_next_ws_value = false;
+        // Re-evaluate this token as a flag below.
+        goto handle_tok;
+      }
+    } else {
+    handle_tok:
+      size_t eq = tok.find('=');
+      if (eq != std::string_view::npos) {
+        std::string_view k = tok.substr(0, eq);
+        while (!k.empty() && k.front() == '-') k.remove_prefix(1);
+        if (is_sensitive_option_key(k)) {
+          out.append(tok.data(), eq + 1);
+          out.append("<REDACTED>");
+        } else {
+          out.append(tok.data(), tok.size());
+        }
+        redact_next_ws_value = false;
+      } else {
+        out.append(tok.data(), tok.size());
+        if (!tok.empty() && tok.front() == '-' && sep < raw_opts.size() &&
+            (raw_opts[sep] == ' ' || raw_opts[sep] == '\t')) {
+          std::string_view k = tok;
+          while (!k.empty() && k.front() == '-') k.remove_prefix(1);
+          redact_next_ws_value = is_sensitive_option_key(k);
+        } else {
+          redact_next_ws_value = false;
+        }
+      }
+    }
+    if (sep < raw_opts.size()) {
+      out.push_back(raw_opts[sep]);
+      if (raw_opts[sep] == ',' || raw_opts[sep] == '\n') {
+        redact_next_ws_value = false;
+      }
+      pos = sep + 1;
+    } else {
+      break;
+    }
+  }
+  return out;
 }

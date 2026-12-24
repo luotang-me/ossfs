@@ -21,6 +21,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -29,6 +30,9 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -36,6 +40,7 @@
 #include "bg_vcpu_env.h"
 #include "cache.h"
 #include "mem_pool.h"
+#include "oss/clouddrive/cd_cache_bypass.h"
 
 namespace OssFileSystem {
 
@@ -203,6 +208,8 @@ class DiskCacheCrcIndex {
   explicit DiskCacheCrcIndex(size_t max_entries = kDefaultMaxEntries)
       : max_entries_(max_entries > 0 ? max_entries : kDefaultMaxEntries) {}
 
+  ~DiskCacheCrcIndex() { stop_compactor(); }
+
   void set_sidecar_path(std::string path) {
     std::lock_guard<std::mutex> lk(mu_);
     sidecar_path_ = std::move(path);
@@ -256,32 +263,28 @@ class DiskCacheCrcIndex {
 
   void put(uint32_t page_idx, const DiskCachePageHeader &hdr,
            bool persist = true) {
-    // P26 (P0-14): Serialize all sidecar file I/O (append + atomic compact)
-    // under sidecar_io_mu_ before snapshotting `lru_` so concurrent erase()
-    // tombstones or put_batch() appends can never be overwritten by an older
-    // compaction rename!
     std::lock_guard<std::mutex> io_lk(sidecar_io_mu_);
     std::string spath;
-    std::vector<DiskCachePageHeader> compact_snapshot;
-    bool need_compact = false;
+    bool schedule_compact = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
       put_locked(page_idx, hdr);
       if (persist) {
         spath = sidecar_path_;
         sidecar_appends_++;
+        sidecar_epoch_++;
         if (sidecar_appends_ >= kSidecarCompactThreshold) {
           sidecar_appends_ = 0;
-          need_compact = true;
-          compact_snapshot = snapshot_locked();
+          schedule_compact = true;
         }
       }
     }
     if (!spath.empty()) {
-      if (need_compact) {
-        rewrite_sidecar_atomic(spath, compact_snapshot);
-      } else {
-        append_headers_to_sidecar(spath, &hdr, 1);
+      append_headers_to_sidecar(spath, &hdr, 1);
+      if (schedule_compact) {
+        // P29 (P0-15): Offload multi-MB `.odcp_crc` compaction to a background
+        // OS thread so Photon worker fibers never block on full sidecar rewrite!
+        trigger_async_compact();
       }
     }
   }
@@ -291,8 +294,7 @@ class DiskCacheCrcIndex {
     if (hdrs.empty()) return;
     std::lock_guard<std::mutex> io_lk(sidecar_io_mu_);
     std::string spath;
-    std::vector<DiskCachePageHeader> compact_snapshot;
-    bool need_compact = false;
+    bool schedule_compact = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
       for (const auto &h : hdrs) {
@@ -301,18 +303,17 @@ class DiskCacheCrcIndex {
       if (persist) {
         spath = sidecar_path_;
         sidecar_appends_ += hdrs.size();
+        sidecar_epoch_++;
         if (sidecar_appends_ >= kSidecarCompactThreshold) {
           sidecar_appends_ = 0;
-          need_compact = true;
-          compact_snapshot = snapshot_locked();
+          schedule_compact = true;
         }
       }
     }
     if (!spath.empty()) {
-      if (need_compact) {
-        rewrite_sidecar_atomic(spath, compact_snapshot);
-      } else {
-        append_headers_to_sidecar(spath, hdrs.data(), hdrs.size());
+      append_headers_to_sidecar(spath, hdrs.data(), hdrs.size());
+      if (schedule_compact) {
+        trigger_async_compact();
       }
     }
   }
@@ -332,6 +333,7 @@ class DiskCacheCrcIndex {
     {
       std::lock_guard<std::mutex> lk(mu_);
       erase_locked(page_idx);
+      sidecar_epoch_++;
       if (persist_tombstone) spath = sidecar_path_;
     }
     if (!spath.empty()) {
@@ -349,6 +351,7 @@ class DiskCacheCrcIndex {
   }
 
   void clear_and_unlink_sidecar() {
+    drain_async_compact();
     std::lock_guard<std::mutex> io_lk(sidecar_io_mu_);
     std::string spath;
     {
@@ -356,11 +359,19 @@ class DiskCacheCrcIndex {
       lru_.clear();
       map_.clear();
       sidecar_appends_ = 0;
+      sidecar_epoch_++;
       spath = sidecar_path_;
     }
     if (!spath.empty()) {
       (void)::unlink(spath.c_str());
     }
+  }
+
+  void drain_async_compact() {
+    std::unique_lock<std::mutex> lk(compact_mu_);
+    compact_done_cv_.wait(lk, [this]() {
+      return !compact_requested_ && !compact_running_;
+    });
   }
 
   size_t size() const {
@@ -469,18 +480,270 @@ class DiskCacheCrcIndex {
     ::close(fd);
   }
 
+  void trigger_async_compact() {
+    std::lock_guard<std::mutex> lk(compact_mu_);
+    if (compact_stop_) return;
+    compact_requested_ = true;
+    if (!compact_thread_.joinable()) {
+      compact_thread_ = std::thread([this]() { compactor_loop(); });
+    }
+    compact_cv_.notify_one();
+  }
+
+  void stop_compactor() {
+    std::thread th;
+    {
+      std::lock_guard<std::mutex> lk(compact_mu_);
+      compact_stop_ = true;
+      compact_cv_.notify_all();
+      th = std::move(compact_thread_);
+    }
+    if (th.joinable()) th.join();
+  }
+
+  void compactor_loop() {
+    while (true) {
+      {
+        std::unique_lock<std::mutex> lk(compact_mu_);
+        compact_cv_.wait(lk, [this]() {
+          return compact_stop_ || compact_requested_;
+        });
+        if (compact_stop_ && !compact_requested_) break;
+        compact_requested_ = false;
+        compact_running_ = true;
+      }
+      // Snapshot under mu_, write tmp file OFF both locks (never blocking
+      // Photon callers), then publish atomically only if epoch is unchanged.
+      std::string spath;
+      std::vector<DiskCachePageHeader> snap;
+      uint64_t snap_epoch = 0;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        spath = sidecar_path_;
+        snap_epoch = sidecar_epoch_;
+        snap = snapshot_locked();
+      }
+      if (!spath.empty()) {
+        static std::atomic<uint64_t> compact_seq{1};
+        std::string tmp =
+            spath + ".compact." + std::to_string(::getpid()) + "." +
+            std::to_string(compact_seq.fetch_add(1, std::memory_order_relaxed));
+        bool ok = write_headers_to_new_file(tmp, snap);
+        if (ok) {
+          std::lock_guard<std::mutex> io_lk(sidecar_io_mu_);
+          uint64_t cur_epoch = 0;
+          {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_epoch = sidecar_epoch_;
+          }
+          if (cur_epoch == snap_epoch) {
+            if (::rename(tmp.c_str(), spath.c_str()) != 0) {
+              (void)::unlink(tmp.c_str());
+            }
+          } else {
+            // Concurrent append/erase landed while writing tmp; discard tmp
+            // so we never clobber newer records/tombstones!
+            (void)::unlink(tmp.c_str());
+          }
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lk(compact_mu_);
+        compact_running_ = false;
+        compact_done_cv_.notify_all();
+      }
+    }
+  }
+
+  static bool write_headers_to_new_file(
+      const std::string &tmp, const std::vector<DiskCachePageHeader> &hdrs) {
+    int fd = ::open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    const char *p = reinterpret_cast<const char *>(hdrs.data());
+    size_t rem = hdrs.size() * sizeof(DiskCachePageHeader);
+    bool ok = true;
+    while (rem > 0) {
+      ssize_t wn = ::write(fd, p, rem);
+      if (wn < 0) {
+        if (errno == EINTR) continue;
+        ok = false;
+        break;
+      }
+      if (wn == 0) {
+        ok = false;
+        break;
+      }
+      p += wn;
+      rem -= static_cast<size_t>(wn);
+    }
+    ::close(fd);
+    if (!ok) (void)::unlink(tmp.c_str());
+    return ok;
+  }
+
   const size_t max_entries_;
   mutable std::mutex sidecar_io_mu_;
   mutable std::mutex mu_;
   std::string sidecar_path_;
   size_t sidecar_appends_ = 0;
+  uint64_t sidecar_epoch_ = 0;
   std::list<std::pair<uint32_t, DiskCachePageHeader>> lru_;
   std::unordered_map<uint32_t,
                      std::list<std::pair<uint32_t, DiskCachePageHeader>>::iterator>
       map_;
+
+  std::mutex compact_mu_;
+  std::condition_variable compact_cv_;
+  std::condition_variable compact_done_cv_;
+  bool compact_requested_ = false;
+  bool compact_running_ = false;
+  bool compact_stop_ = false;
+  std::thread compact_thread_;
 };
 
 class DiskCacheStore;
+
+// P30 (P1): Page-aligned memfd prefetch buffer pool (with anonymous mmap
+// fallback when memfd_create is unavailable) for zero-copy O_DIRECT / DMA
+// aligned prefetch staging without polluting malloc arenas.
+class MemfdAlignedPool {
+ public:
+  struct Buffer {
+    void *ptr = nullptr;
+    size_t size = 0;
+    int memfd = -1;
+  };
+
+  struct Stats {
+    size_t block_size = 0;
+    size_t max_blocks = 0;
+    size_t allocated_blocks = 0;
+    size_t free_blocks = 0;
+    uint64_t acquires = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+  };
+
+  explicit MemfdAlignedPool(size_t block_size = 1024ULL * 1024,
+                            size_t max_blocks = 64)
+      : max_blocks_(std::max<size_t>(1, max_blocks)) {
+    long ps = ::sysconf(_SC_PAGESIZE);
+    size_t page_sz = (ps > 0) ? static_cast<size_t>(ps) : 4096ULL;
+    block_size_ = ((std::max<size_t>(block_size, page_sz) + page_sz - 1) /
+                   page_sz) *
+                  page_sz;
+  }
+
+  ~MemfdAlignedPool() { trim_idle(0); }
+
+  MemfdAlignedPool(const MemfdAlignedPool &) = delete;
+  MemfdAlignedPool &operator=(const MemfdAlignedPool &) = delete;
+
+  bool acquire(Buffer *out) {
+    if (!out) return false;
+    *out = Buffer{};
+    acquires_.fetch_add(1, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!free_list_.empty()) {
+        *out = free_list_.back();
+        free_list_.pop_back();
+        hits_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+      }
+      if (allocated_ >= max_blocks_) return false;
+      allocated_++;
+    }
+    misses_.fetch_add(1, std::memory_order_relaxed);
+    Buffer buf{};
+    buf.size = block_size_;
+    int fd = -1;
+#ifdef __NR_memfd_create
+    fd = static_cast<int>(::syscall(__NR_memfd_create, "ossfs-prefetch", 1u));
+#endif
+    void *p = MAP_FAILED;
+    if (fd >= 0) {
+      if (::ftruncate(fd, static_cast<off_t>(block_size_)) == 0) {
+        p = ::mmap(nullptr, block_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                   0);
+      }
+      if (p == MAP_FAILED) {
+        ::close(fd);
+        fd = -1;
+      }
+    }
+    if (p == MAP_FAILED) {
+      p = ::mmap(nullptr, block_size_, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
+    if (p == MAP_FAILED) {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (allocated_ > 0) allocated_--;
+      return false;
+    }
+    buf.ptr = p;
+    buf.memfd = fd;
+    *out = buf;
+    return true;
+  }
+
+  void release(Buffer buf) {
+    if (!buf.ptr) return;
+    bool keep = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (free_list_.size() < max_blocks_) {
+        free_list_.push_back(buf);
+        keep = true;
+      } else if (allocated_ > 0) {
+        allocated_--;
+      }
+    }
+    if (!keep) {
+      destroy_buffer(buf);
+    }
+  }
+
+  size_t trim_idle(size_t keep_blocks = 0) {
+    std::vector<Buffer> to_free;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      while (free_list_.size() > keep_blocks) {
+        to_free.push_back(free_list_.back());
+        free_list_.pop_back();
+        if (allocated_ > 0) allocated_--;
+      }
+    }
+    for (const auto &b : to_free) destroy_buffer(b);
+    return to_free.size() * block_size_;
+  }
+
+  Stats stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return Stats{block_size_,
+                 max_blocks_,
+                 allocated_,
+                 free_list_.size(),
+                 acquires_.load(std::memory_order_relaxed),
+                 hits_.load(std::memory_order_relaxed),
+                 misses_.load(std::memory_order_relaxed)};
+  }
+
+ private:
+  static void destroy_buffer(const Buffer &b) {
+    if (b.ptr && b.size > 0) (void)::munmap(b.ptr, b.size);
+    if (b.memfd >= 0) ::close(b.memfd);
+  }
+
+  size_t block_size_ = 0;
+  size_t max_blocks_ = 0;
+  mutable std::mutex mu_;
+  std::vector<Buffer> free_list_;
+  size_t allocated_ = 0;
+  std::atomic<uint64_t> acquires_{0};
+  std::atomic<uint64_t> hits_{0};
+  std::atomic<uint64_t> misses_{0};
+};
 
 class DiskCache : public ICache {
  public:
@@ -500,6 +763,9 @@ class DiskCache : public ICache {
   CacheHandle *get(const CacheKey &key) override;
   bool drop(const CacheKey &key) override;
   void release(CacheHandle *h, uint64_t count) override;
+
+  clouddrive::LayeredCacheBypass &cache_bypass() { return cache_bypass_; }
+  MemfdAlignedPool &prefetch_memfd_pool() { return memfd_pool_; }
 
   size_t capacity() override {
     return std::numeric_limits<size_t>::max();
@@ -523,6 +789,8 @@ class DiskCache : public ICache {
   int ref_cnt_ = 0;
   DiskCacheStore *cache_store_ = nullptr;
   RangeLock range_lock_;
+  clouddrive::LayeredCacheBypass cache_bypass_;
+  MemfdAlignedPool memfd_pool_{1024ULL * 1024, 32};
 
   friend class DiskCacheStore;
 };

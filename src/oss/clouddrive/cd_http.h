@@ -378,6 +378,10 @@ struct HttpResponse {
 
   // Case-insensitive header lookup. Returns an empty view when absent.
   std::string_view header(std::string_view name) const;
+  // P33-18 (TosFuse Singleton()): Returns false if >1 header with `name`
+  // exists (rejecting ambiguous duplicate ETag/Content-Length/Content-Range).
+  // Sets `*out` to empty view when absent (returns true).
+  bool singleton_header(std::string_view name, std::string_view *out) const;
   bool ok() const {
     return status >= 200 && status < 300;
   }
@@ -405,6 +409,204 @@ struct HttpTransportStats {
   uint64_t ktls_connections = 0;
   uint64_t curl_shards = 0;
   uint64_t early_data_requests = 0;
+  uint64_t slow_warn_requests = 0;   // >= 500ms
+  uint64_t slow_error_requests = 0;  // >= 2000ms
+};
+
+// P30 (P1): Tiered HTTP slow-request thresholds & DeleteObject deadline clamp.
+inline constexpr uint64_t kHttpSlowWarnUs = 500ULL * 1000;
+inline constexpr uint64_t kHttpSlowErrorUs = 2000ULL * 1000;
+inline constexpr uint64_t kDefaultDeleteDeadlineCapUs = 10ULL * 1000 * 1000;
+
+inline uint64_t clamp_delete_deadline_us(uint64_t requested_timeout_us,
+                                         uint64_t remaining_budget_us) {
+  uint64_t eff = (requested_timeout_us > 0) ? requested_timeout_us
+                                            : kDefaultDeleteDeadlineCapUs;
+  if (remaining_budget_us > 0 && remaining_budget_us < eff) {
+    eff = remaining_budget_us;
+  }
+  return std::max<uint64_t>(eff, 100000ULL);  // floor 100ms
+}
+
+// P30 (P1): Cross-mount SharedCurlPool keyed strictly by
+// `(proto, host, port, tls_verify, dns_policy)` (inspired by TosFuse
+// ids-shared-pool.md) so distinct hosts sharing an IP or distinct TLS/DNS
+// policies NEVER share TLS session/connection pools, with ConnectionPoolStats.
+struct SharedCurlPoolKey {
+  std::string proto;       // "http" or "https"
+  std::string host;        // lowercase hostname (SNI identity)
+  uint16_t port = 0;
+  bool tls_verify = true;
+  std::string dns_policy;  // "ipv4", "ipv6", "dual", or custom resolver tag
+
+  std::string canonical_key() const {
+    return proto + "|" + host + "|" + std::to_string(port) + "|" +
+           (tls_verify ? "verify1" : "verify0") + "|" + dns_policy;
+  }
+
+  static SharedCurlPoolKey from_url(std::string_view url, bool tls_verify,
+                                    std::string_view dns_policy = "dual") {
+    SharedCurlPoolKey k;
+    k.tls_verify = tls_verify;
+    k.dns_policy = std::string(dns_policy.empty() ? "dual" : dns_policy);
+    size_t sp = url.find("://");
+    std::string_view rest = url;
+    if (sp != std::string_view::npos) {
+      k.proto.assign(url.data(), sp);
+      for (char &c : k.proto) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      }
+      rest = url.substr(sp + 3);
+    } else {
+      k.proto = "https";
+    }
+    size_t auth_end = rest.find_first_of("/?#");
+    std::string_view auth =
+        (auth_end == std::string_view::npos) ? rest : rest.substr(0, auth_end);
+    size_t at = auth.rfind('@');
+    if (at != std::string_view::npos) auth = auth.substr(at + 1);
+    uint16_t def_port = (k.proto == "http") ? 80u : 443u;
+    k.port = def_port;
+    if (!auth.empty() && auth.front() == '[') {
+      size_t cb = auth.find(']');
+      if (cb != std::string_view::npos) {
+        k.host.assign(auth.data(), cb + 1);
+        if (cb + 1 < auth.size() && auth[cb + 1] == ':') {
+          unsigned long p = std::strtoul(
+              std::string(auth.substr(cb + 2)).c_str(), nullptr, 10);
+          if (p > 0 && p <= 65535) k.port = static_cast<uint16_t>(p);
+        }
+      }
+    } else {
+      size_t colon = auth.rfind(':');
+      if (colon != std::string_view::npos) {
+        k.host.assign(auth.data(), colon);
+        unsigned long p = std::strtoul(
+            std::string(auth.substr(colon + 1)).c_str(), nullptr, 10);
+        if (p > 0 && p <= 65535) k.port = static_cast<uint16_t>(p);
+      } else {
+        k.host.assign(auth.data(), auth.size());
+      }
+    }
+    for (char &c : k.host) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return k;
+  }
+};
+
+struct ConnectionPoolStats {
+  uint64_t active_leases = 0;
+  uint64_t idle_handles = 0;
+  uint64_t reuse_hits = 0;
+  uint64_t new_creations = 0;
+  uint64_t saturation_events = 0;
+  uint64_t wait_events = 0;
+  uint64_t wait_total_us = 0;
+  size_t partition_count = 0;
+};
+
+class SharedCurlPool {
+ public:
+  static SharedCurlPool &global() {
+    static SharedCurlPool inst;
+    return inst;
+  }
+
+  explicit SharedCurlPool(size_t max_per_partition = 64)
+      : max_per_partition_(std::max<size_t>(1, max_per_partition)) {}
+
+  // Acquires an opaque pooled handle token (`handle_id`) strictly isolated to
+  // `key` = `(proto, host, port, tls_verify, dns_policy)`. Returns true on
+  // acquisition; sets `*reused_out` when reusing an idle handle from the same
+  // partition; sets `*saturated_out` and returns false when partition cap hit.
+  bool acquire_slot(const SharedCurlPoolKey &key, uint64_t *handle_id_out,
+                    bool *reused_out = nullptr,
+                    uint64_t wait_us_recorded = 0) {
+    if (reused_out) *reused_out = false;
+    const std::string pkey = key.canonical_key();
+    std::lock_guard<std::mutex> lk(mu_);
+    if (wait_us_recorded > 0) {
+      wait_events_++;
+      wait_total_us_ += wait_us_recorded;
+    }
+    auto &part = partitions_[pkey];
+    if (!part.idle_ids.empty()) {
+      uint64_t id = part.idle_ids.back();
+      part.idle_ids.pop_back();
+      part.active++;
+      active_leases_++;
+      idle_handles_--;
+      reuse_hits_++;
+      if (handle_id_out) *handle_id_out = id;
+      if (reused_out) *reused_out = true;
+      return true;
+    }
+    if (part.active >= max_per_partition_) {
+      saturation_events_++;
+      return false;
+    }
+    uint64_t id = next_handle_id_++;
+    part.active++;
+    active_leases_++;
+    new_creations_++;
+    if (handle_id_out) *handle_id_out = id;
+    return true;
+  }
+
+  void release_slot(const SharedCurlPoolKey &key, uint64_t handle_id,
+                    bool keep_reusable = true) {
+    const std::string pkey = key.canonical_key();
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = partitions_.find(pkey);
+    if (it == partitions_.end()) return;
+    if (it->second.active > 0) {
+      it->second.active--;
+      if (active_leases_ > 0) active_leases_--;
+    }
+    if (keep_reusable && handle_id != 0 &&
+        it->second.idle_ids.size() < max_per_partition_) {
+      it->second.idle_ids.push_back(handle_id);
+      idle_handles_++;
+    }
+  }
+
+  ConnectionPoolStats stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ConnectionPoolStats{active_leases_,     idle_handles_,
+                               reuse_hits_,        new_creations_,
+                               saturation_events_, wait_events_,
+                               wait_total_us_,     partitions_.size()};
+  }
+
+  void clear_for_test() {
+    std::lock_guard<std::mutex> lk(mu_);
+    partitions_.clear();
+    active_leases_ = 0;
+    idle_handles_ = 0;
+    reuse_hits_ = 0;
+    new_creations_ = 0;
+    saturation_events_ = 0;
+    wait_events_ = 0;
+    wait_total_us_ = 0;
+  }
+
+ private:
+  struct Partition {
+    size_t active = 0;
+    std::vector<uint64_t> idle_ids;
+  };
+  size_t max_per_partition_;
+  mutable std::mutex mu_;
+  std::unordered_map<std::string, Partition> partitions_;
+  uint64_t next_handle_id_ = 1;
+  uint64_t active_leases_ = 0;
+  uint64_t idle_handles_ = 0;
+  uint64_t reuse_hits_ = 0;
+  uint64_t new_creations_ = 0;
+  uint64_t saturation_events_ = 0;
+  uint64_t wait_events_ = 0;
+  uint64_t wait_total_us_ = 0;
 };
 
 // Sends one HTTP request. Implementations do not retry on HTTP status codes;
@@ -656,6 +858,8 @@ class PhotonHttpTransport : public IHttpTransport {
   std::atomic<uint64_t> zero_copy_splice_bytes_{0};
   std::atomic<uint64_t> zero_copy_msg_tx_bytes_{0};
   std::atomic<uint64_t> ktls_connections_{0};
+  std::atomic<uint64_t> slow_warn_requests_{0};
+  std::atomic<uint64_t> slow_error_requests_{0};
 };
 
 // Returns true when this binary was built with libcurl HTTP/2 transport support.

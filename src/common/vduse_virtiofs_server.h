@@ -40,8 +40,8 @@ namespace virtiofs {
 // already-published descriptors.
 struct alignas(64) VduseReconnectLog {
   static constexpr uint32_t kMagic = 0x56445553u;  // "VDUS"
-  static constexpr uint32_t kVersion = 4;
-  static constexpr uint32_t kMaxVqs = 16;
+  static constexpr uint32_t kVersion = 5;
+  static constexpr uint32_t kMaxVqs = 64;
   static constexpr uint32_t kMaxInflightHeads = 1024;
 
   uint32_t magic = 0;
@@ -119,7 +119,11 @@ class ShadowVirtq {
 
   // Drains all pending completions across the bitmap into `out` in one batch so
   // the caller can commit all of them to used_ring with a single IRQ injection.
-  size_t drain_completions(std::vector<VirtqUsedElem> *out) {
+  // P29 (P0-8): When `clear_inflight_now == false`, active_call_id_ is NOT
+  // retired until `retire_inflight_batch()` is called AFTER `used_hdr->idx` is
+  // published to guest memory!
+  size_t drain_completions(std::vector<VirtqUsedElem> *out,
+                           bool clear_inflight_now = true) {
     if (!out) return 0;
     size_t count = 0;
     for (uint32_t w = 0; w < kWordCount; ++w) {
@@ -130,7 +134,9 @@ class ShadowVirtq {
         uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(mask));
         uint16_t head = static_cast<uint16_t>((w << 6) | bit);
         uint32_t len = written_len_[head].load(std::memory_order_acquire);
-        clear_inflight(head);
+        if (clear_inflight_now) {
+          clear_inflight(head);
+        }
         out->push_back(VirtqUsedElem{head, len});
         count++;
         mask &= (mask - 1);
@@ -140,6 +146,12 @@ class ShadowVirtq {
       batched_completions_.fetch_add(count, std::memory_order_relaxed);
     }
     return count;
+  }
+
+  void retire_inflight_batch(const std::vector<VirtqUsedElem> &batch) {
+    for (const auto &elem : batch) {
+      clear_inflight(static_cast<uint16_t>(elem.id));
+    }
   }
 
   // Returns the lowest currently active call_id (conservative recovery fence),
@@ -181,6 +193,22 @@ class ShadowVirtq {
   }
   uint64_t dead_timeouts() const {
     return dead_timeouts_.load(std::memory_order_relaxed);
+  }
+  void active_inflight_stats(uint64_t now_ms, uint32_t *count_out,
+                             uint64_t *max_age_ms_out) const {
+    uint32_t cnt = 0;
+    uint64_t max_age = 0;
+    for (uint32_t i = 0; i < kMaxSlots; ++i) {
+      if (active_call_id_[i].load(std::memory_order_acquire) == 0) continue;
+      cnt++;
+      uint64_t st = inflight_start_ms_[i].load(std::memory_order_relaxed);
+      if (st > 0 && now_ms >= st) {
+        uint64_t age = now_ms - st;
+        if (age > max_age) max_age = age;
+      }
+    }
+    if (count_out) *count_out = cnt;
+    if (max_age_ms_out) *max_age_ms_out = max_age;
   }
 
  private:
@@ -312,6 +340,12 @@ class VduseVirtioFsServer : public IFuseTransport {
       dispatcher_->set_access_policy(allow_other, allow_root, mount_uid);
     }
   }
+  void set_default_permissions(bool enabled) {
+    default_permissions_ = enabled;
+    if (dispatcher_) {
+      dispatcher_->set_default_permissions(enabled);
+    }
+  }
 
   void stop() override;
 
@@ -325,6 +359,7 @@ class VduseVirtioFsServer : public IFuseTransport {
     return running_.load(std::memory_order_acquire);
   }
   FuseTransportStats transport_stats() const override;
+  std::string format_vring_diagnostics_json() const override;
 
   // Actively invalidates guest kernel page cache / dentry cache via Virtio-FS
   // Notification Queue (VIRTIO_FS_F_NOTIFICATION) when negotiated.
@@ -352,10 +387,12 @@ class VduseVirtioFsServer : public IFuseTransport {
     uint64_t driver_addr = 0;
     uint64_t device_addr = 0;
     uint16_t last_avail_idx = 0;
+    uint16_t signalled_used = 0;
+    bool signalled_used_valid = false;
     std::atomic<bool> ready{false};
     int kick_fd = -1;
     int complete_fd = -1;
-    std::mutex info_mu;
+    mutable std::mutex info_mu;
     std::mutex used_mu;
     ShadowVirtq shadow;
     std::vector<uint16_t> pending_replay_heads;
@@ -397,7 +434,9 @@ class VduseVirtioFsServer : public IFuseTransport {
   std::unique_ptr<VirtioFsDispatcher> dispatcher_;
   bool allow_other_ = true;
   bool allow_root_ = false;
+  bool default_permissions_ = false;
   uint32_t mount_uid_ = 0;
+  mutable std::shared_mutex fuse_init_rwlock_;
   AsyncSubmitFn async_submit_;
   std::vector<std::unique_ptr<VqRuntime>> vqs_;
 

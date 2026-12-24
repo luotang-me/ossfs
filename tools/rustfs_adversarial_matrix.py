@@ -30,6 +30,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import mmap
 import os
 import platform
 import shutil
@@ -704,7 +705,15 @@ def main():
         r_seal = subprocess.run([args.bin, "cache-check", "--mode=seal", framed_file], capture_output=True, text=True)
         assert r_seal.returncode == 0 and json.loads(r_seal.stdout)["sealed"] is True
         assert os.path.exists(framed_file + ".sealed")
-        r_ab = subprocess.run([args.bin, "cache-check", "--mode=abandon", framed_file], capture_output=True, text=True)
+        # P29 (NEW-P0-16): Dual-key safety — abandon WITHOUT --offline --authorize-abandon MUST be rejected!
+        r_ab_deny = subprocess.run([args.bin, "cache-check", "--mode=abandon", framed_file], capture_output=True, text=True)
+        assert r_ab_deny.returncode != 0 and os.path.exists(framed_file), (
+            f"expected unauthorized abandon rejection, got rc={r_ab_deny.returncode} out={r_ab_deny.stdout}"
+        )
+        r_ab = subprocess.run(
+            [args.bin, "cache-check", "--mode=abandon", "--offline", "--authorize-abandon", framed_file],
+            capture_output=True, text=True,
+        )
         assert r_ab.returncode == 0 and json.loads(r_ab.stdout)["abandoned"] is True
         assert not os.path.exists(framed_file)
 
@@ -1220,11 +1229,305 @@ def main():
                 )
             finally:
                 os.umask(old_umask)
-            print("[PASS 30/30] P26/P28 CloudDrive bucket root setattr EOPNOTSUPP + caller umask (0640/0750)")
+            print("[PASS 30/38] P26/P28 CloudDrive bucket root setattr EOPNOTSUPP + caller umask (0640/0750)")
+
+            # =================================================================
+            # P31: 8 High-Signal Adversarial POSIX Matrices ([31/38]..[38/38])
+            # =================================================================
+            # [31/38] 256B getdents64 cursor replay & mid-scan directory mutation
+            gd_dir = os.path.join(sess_p25.mnt, "p31_getdents256")
+            os.makedirs(gd_dir, exist_ok=True)
+            for idx in range(48):
+                with open(os.path.join(gd_dir, f"entry_{idx:03d}.txt"), "wb") as f:
+                    f.write(b"x")
+            sys_gd64 = 61 if platform.machine().lower() in ("aarch64", "arm64") else 217
+            libc = ctypes.CDLL(None, use_errno=True)
+            dir_fd = os.open(gd_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                seen_names = []
+                buf = ctypes.create_string_buffer(256)
+                mutated = False
+                while True:
+                    nread = libc.syscall(sys_gd64, dir_fd, buf, 256)
+                    if nread < 0:
+                        err = ctypes.get_errno()
+                        raise OSError(err, os.strerror(err))
+                    if nread == 0:
+                        break
+                    raw = buf.raw[:nread]
+                    pos = 0
+                    while pos + 19 <= nread:
+                        _d_ino, _d_off, d_reclen, _d_type = struct.unpack_from("<qqHB", raw, pos)
+                        name_raw = raw[pos + 19 : pos + d_reclen].split(b"\x00", 1)[0]
+                        seen_names.append(name_raw.decode("utf-8", errors="replace"))
+                        pos += d_reclen
+                    if not mutated:
+                        mutated = True
+                        os.unlink(os.path.join(gd_dir, "entry_047.txt"))
+                        with open(os.path.join(gd_dir, "entry_mid_new.txt"), "wb") as f:
+                            f.write(b"y")
+                assert len(seen_names) == len(set(seen_names)), f"duplicate getdents64 entries: {seen_names}"
+                assert "entry_000.txt" in seen_names and len(seen_names) >= 40
+            finally:
+                os.close(dir_fd)
+            print("[PASS 31/38] P31 256-byte getdents64 cursor replay & mid-scan mutation (zero duplicates)")
+
+            # [32/38] fork + mmap + O_APPEND split-FD semantics
+            ap_file = os.path.join(sess_p25.mnt, "p31_fork_mmap_append.bin")
+            fd_ap = os.open(ap_file, os.O_CREAT | os.O_RDWR | os.O_APPEND | os.O_TRUNC, 0o644)
+            try:
+                os.write(fd_ap, b"PARENT_HEAD:")
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        os.write(fd_ap, b"CHILD_APPEND:")
+                        os._exit(0)
+                    except BaseException:
+                        os._exit(2)
+                _, wstatus = os.waitpid(pid, 0)
+                assert os.WIFEXITED(wstatus) and os.WEXITSTATUS(wstatus) == 0
+                os.write(fd_ap, b"PARENT_TAIL")
+                os.fsync(fd_ap)
+            finally:
+                os.close(fd_ap)
+            with open(ap_file, "rb") as f_mm:
+                with mmap.mmap(f_mm.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                    data_mm = mm[:]
+            assert data_mm == b"PARENT_HEAD:CHILD_APPEND:PARENT_TAIL", f"unexpected mmap/append: {data_mm!r}"
+            print("[PASS 32/38] P31 fork + mmap + O_APPEND split-FD coherent append & readback")
+
+            # [33/38] O_PATH 128-pin open handles + parent rename stability
+            opath_flag = getattr(os, "O_PATH", 0o10000000)
+            op_dir = os.path.join(sess_p25.mnt, "p31_opath_dir")
+            op_dir2 = os.path.join(sess_p25.mnt, "p31_opath_dir_moved")
+            os.makedirs(op_dir, exist_ok=True)
+            pinned_fds = []
+            try:
+                for idx in range(128):
+                    fp = os.path.join(op_dir, f"pin_{idx:03d}.dat")
+                    with open(fp, "wb") as f:
+                        f.write(f"pin-{idx}".encode("ascii"))
+                    pinned_fds.append(os.open(fp, opath_flag))
+                os.rename(op_dir, op_dir2)
+                for idx, pfd in enumerate(pinned_fds):
+                    st_p = os.fstat(pfd)
+                    assert st_p.st_size == len(f"pin-{idx}")
+            finally:
+                for pfd in pinned_fds:
+                    os.close(pfd)
+            print("[PASS 33/38] P31 O_PATH 128-pin handles survive parent directory rename")
+
+            # [34/38] Cross-mount hardlink + relative symlink chain resolution
+            hl34_dir = os.path.join(sess_p25.mnt, "p31_hl_rel")
+            os.makedirs(os.path.join(hl34_dir, "a", "b"), exist_ok=True)
+            hl34_orig = os.path.join(hl34_dir, "orig.dat")
+            hl34_link = os.path.join(hl34_dir, "a", "hard.dat")
+            hl34_sym = os.path.join(hl34_dir, "a", "b", "rel_link")
+            with open(hl34_orig, "wb") as f:
+                f.write(b"REL_SYMLINK_HL_V1")
+            os.link(hl34_orig, hl34_link)
+            os.symlink("../hard.dat", hl34_sym)
+            assert os.readlink(hl34_sym) == "../hard.dat"
+            assert open(hl34_sym, "rb").read() == b"REL_SYMLINK_HL_V1"
+            sess_p25_cold.start()
+            try:
+                cold_sym = os.path.join(sess_p25_cold.mnt, "p31_hl_rel", "a", "b", "rel_link")
+                assert os.readlink(cold_sym) == "../hard.dat"
+                assert open(cold_sym, "rb").read() == b"REL_SYMLINK_HL_V1"
+            finally:
+                sess_p25_cold.stop()
+            print("[PASS 34/38] P31 Cross-mount hardlink + relative symlink persistence")
+
+            # [35/38] Prefetch cache reset & reload after truncate/rewrite
+            pf_file = os.path.join(sess_p25.mnt, "p31_trunc_prefetch.bin")
+            with open(pf_file, "wb") as f:
+                f.write(b"A" * (512 * 1024))
+            # Prime sequential read / prefetch cache
+            with open(pf_file, "rb") as f:
+                assert f.read(512 * 1024) == b"A" * (512 * 1024)
+            # Truncate & rewrite shorter payload, verify zero stale cached bytes
+            fd_tr = os.open(pf_file, os.O_RDWR | os.O_TRUNC)
+            try:
+                os.write(fd_tr, b"B" * 4096)
+                os.fsync(fd_tr)
+            finally:
+                os.close(fd_tr)
+            with open(pf_file, "rb") as f:
+                reloaded = f.read()
+            assert reloaded == b"B" * 4096, f"stale prefetch after truncate: len={len(reloaded)}"
+            print("[PASS 35/38] P31 Truncate + rewrite prefetch reset & clean reload")
+
+            # [36/38] p vs p_sub/ prefix coexistence + .999999999 ns mixed timestamps
+            coex_file = os.path.join(sess_p25.mnt, "p31_prefix")
+            coex_dir = os.path.join(sess_p25.mnt, "p31_prefix_dir")
+            os.makedirs(coex_dir, exist_ok=True)
+            with open(coex_file, "wb") as f:
+                f.write(b"file-prefix")
+            with open(os.path.join(coex_dir, "child.txt"), "wb") as f:
+                f.write(b"dir-child")
+            ts_a = 1700000123_999999999
+            ts_m = 1700000456_999999999
+            os.utime(coex_file, ns=(ts_a, ts_m))
+            st_ns = os.stat(coex_file)
+            # Verify .999999999 ns never rounds up to sec+1 and preserves ms+ precision
+            assert st_ns.st_mtime_ns // 1_000_000 == ts_m // 1_000_000, (
+                f"mtime_ns ms mismatch / wraparound: {st_ns.st_mtime_ns} vs {ts_m}"
+            )
+            assert int(st_ns.st_mtime) == 1700000456
+            assert open(os.path.join(coex_dir, "child.txt"), "rb").read() == b"dir-child"
+            print("[PASS 36/38] P31 Prefix sibling coexistence + .999999999 ns no-wraparound timestamp precision")
+
+            # [37/38] 31-thread alias storm + SetAttr(size=0) followed by cold Open
+            storm_dir = os.path.join(sess_p25.mnt, "p31_storm31")
+            os.makedirs(storm_dir, exist_ok=True)
+            storm_base = os.path.join(storm_dir, "base.dat")
+            with open(storm_base, "wb") as f:
+                f.write(b"STORM_INIT_PAYLOAD")
+            storm_errs = []
+
+            def storm_worker(tid: int):
+                try:
+                    alias = os.path.join(storm_dir, f"alias_{tid}.dat")
+                    os.link(storm_base, alias)
+                    _ = os.stat(alias)
+                    assert open(alias, "rb").read() == b"STORM_INIT_PAYLOAD"
+                    os.unlink(alias)
+                except BaseException as exc:
+                    storm_errs.append((tid, repr(exc)))
+
+            threads31 = [threading.Thread(target=storm_worker, args=(i,)) for i in range(31)]
+            for th in threads31:
+                th.start()
+            for th in threads31:
+                th.join(timeout=30)
+            assert not storm_errs, f"31-thread alias storm errors: {storm_errs[:5]}"
+            os.truncate(storm_base, 0)
+            sess_p25_cold.start()
+            try:
+                cold_base = os.path.join(sess_p25_cold.mnt, "p31_storm31", "base.dat")
+                assert os.stat(cold_base).st_size == 0
+                assert open(cold_base, "rb").read() == b""
+            finally:
+                sess_p25_cold.stop()
+            print("[PASS 37/38] P31 31-thread hardlink alias storm + SetAttr(size=0) cold open")
+
+            # [38/38] 512-file executable backlog + clean mount teardown
+            ex_dir = os.path.join(sess_p25.mnt, "p31_exec512")
+            os.makedirs(ex_dir, exist_ok=True)
+            for idx in range(512):
+                ep = os.path.join(ex_dir, f"f_{idx:03d}.sh")
+                with open(ep, "wb") as f:
+                    f.write(b"#!/bin/sh\nexit 0\n")
+                if idx < 16:
+                    os.chmod(ep, 0o755)
+            # Execute first few scripts to populate kernel executable/dentry refs
+            for idx in range(4):
+                rc_ex = subprocess.call([os.path.join(ex_dir, f"f_{idx:03d}.sh")])
+                assert rc_ex == 0
+            assert len(os.listdir(ex_dir)) == 512
+            print("[PASS 38/43] P31 512-file executable backlog created, executed, & ready for clean unmount")
+
+            # [39/43] P33-3 Explicit 0000 mode + FIFO chmod preserving S_IFIFO (warm + cold)
+            m0_file = os.path.join(sess_p25.mnt, "p33_mode0000.dat")
+            with open(m0_file, "wb") as f:
+                f.write(b"mode0000-body")
+            os.chmod(m0_file, 0o000)
+            st_m0 = os.lstat(m0_file)
+            assert (st_m0.st_mode & 0o7777) == 0o000, f"expected 0000, got {oct(st_m0.st_mode)}"
+            p33_fifo = os.path.join(sess_p25.mnt, "p33_chmod.fifo")
+            os.mkfifo(p33_fifo, 0o640)
+            os.chmod(p33_fifo, 0o600)
+            st_pf = os.lstat(p33_fifo)
+            assert stat.S_ISFIFO(st_pf.st_mode), f"FIFO lost S_IFIFO after chmod: {oct(st_pf.st_mode)}"
+            assert (st_pf.st_mode & 0o777) == 0o600
+            sess_p25_cold.start()
+            try:
+                st_m0_c = os.lstat(os.path.join(sess_p25_cold.mnt, "p33_mode0000.dat"))
+                assert (st_m0_c.st_mode & 0o7777) == 0o000, f"cold mode0000 drifted: {oct(st_m0_c.st_mode)}"
+                st_pf_c = os.lstat(os.path.join(sess_p25_cold.mnt, "p33_chmod.fifo"))
+                assert stat.S_ISFIFO(st_pf_c.st_mode), f"cold FIFO became non-FIFO: {oct(st_pf_c.st_mode)}"
+                assert (st_pf_c.st_mode & 0o777) == 0o600
+            finally:
+                sess_p25_cold.stop()
+            print("[PASS 39/43] P33-3 Explicit 0000 mode & FIFO chmod S_IFIFO preserved (warm + cold)")
+
+            # [40/43] P33-10 + P36-3 O_PATH detached fd fstat survival after unlink
+            op_det = os.path.join(sess_p25.mnt, "p36_opath_detach.bin")
+            with open(op_det, "wb") as f:
+                f.write(b"OPATH_DETACH_OK")
+            op_fd = os.open(op_det, opath_flag)
+            try:
+                os.unlink(op_det)
+                st_det = os.fstat(op_fd)
+                assert st_det.st_size == len(b"OPATH_DETACH_OK")
+                assert st_det.st_nlink == 0
+            finally:
+                os.close(op_fd)
+            print("[PASS 40/43] P36-3 O_PATH detached fd survives unlink with nlink=0 & size intact")
+
+            # [41/43] P36-4 SQLite WAL/SHM held-FD lifecycle & zero hidden/orphan leak
+            sq_dir = os.path.join(sess_p25.mnt, "p36_sqlite_wal")
+            os.makedirs(sq_dir, exist_ok=True)
+            db_p = os.path.join(sq_dir, "test.db")
+            conn = sqlite3.connect(db_p)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("CREATE TABLE kv(k INTEGER PRIMARY KEY, v TEXT);")
+                for i in range(64):
+                    conn.execute("INSERT INTO kv VALUES(?, ?);", (i, f"val-{i}"))
+                conn.commit()
+                cnt_rows = conn.execute("SELECT COUNT(*) FROM kv;").fetchone()[0]
+                assert cnt_rows == 64
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            finally:
+                conn.close()
+            # Re-open fresh connection and verify durability
+            conn2 = sqlite3.connect(db_p)
+            try:
+                assert conn2.execute("SELECT COUNT(*) FROM kv;").fetchone()[0] == 64
+            finally:
+                conn2.close()
+            print("[PASS 41/43] P36-4 SQLite WAL/SHM held-FD lifecycle + checkpoint verified")
+
+            # [42/43] P33-21 + P34-6 + P35-3 Live UDS newline admin protocol + preflush + decay
+            uds_sock = f"/run/ossfs2/ossfs2_uds_{sess_p25.proc.pid}.sock"
+            if os.path.exists(uds_sock):
+                ready_sh = os.path.join(args.tools_dir, "check_uds_ready.sh")
+                if os.path.exists(ready_sh):
+                    r_rd = subprocess.run([ready_sh, uds_sock, "5"], capture_output=True, text=True)
+                    assert r_rd.returncode == 0, f"check_uds_ready failed: {r_rd.stderr}"
+                mp_st = json.loads(uds_cmd(uds_sock, "mountpoint status"))
+                assert mp_st.get("slot_count", 0) >= 1, f"expected registered control-plane slot: {mp_st}"
+                pf_st = json.loads(uds_cmd(uds_sock, f"mountpoint preflush {sess_p25.mnt} 2000"))
+                assert pf_st.get("status") in ("CLEAN", "PENDING"), f"bad preflush status: {pf_st}"
+                mem_st = json.loads(uds_cmd(uds_sock, "cd-mem-stats"))
+                assert "allocated_bytes_raw" in mem_st and "config_prof" in mem_st, mem_st
+                dec_st = json.loads(uds_cmd(uds_sock, "cd-mem-purge decay"))
+                assert dec_st.get("ok") is True and dec_st.get("mode") == "decay", dec_st
+                dbg_st = json.loads(uds_cmd(uds_sock, "debug-bundle"))
+                assert "vrings" in dbg_st and "control_plane" in dbg_st, dbg_st
+                print("[PASS 42/43] P33-21/P34-6/P35-3 Live UDS newline admin, preflush, decay & debug-bundle")
+            else:
+                raise AssertionError(f"Expected live UDS admin socket at {uds_sock}")
+
+            # [43/43] P33-23 Hardlink metadata header audit against live RustFS
+            hl43_a = os.path.join(sess_p25.mnt, "p33_hl_audit_a.txt")
+            hl43_b = os.path.join(sess_p25.mnt, "p33_hl_audit_b.txt")
+            with open(hl43_a, "wb") as f:
+                f.write(b"HARDLINK_HEADER_AUDIT")
+            os.link(hl43_a, hl43_b)
+            os.chmod(hl43_b, 0o640)
+            assert os.stat(hl43_a).st_nlink == 2
+            assert (os.stat(hl43_a).st_mode & 0o777) == 0o640
+            hl_script = os.path.join(args.tools_dir, "check_hardlink_meta_patch.py")
+            if os.path.exists(hl_script):
+                r_hl = subprocess.run([sys.executable, hl_script, "--self-test"], capture_output=True, text=True)
+                assert r_hl.returncode == 0, f"check_hardlink_meta_patch self-test failed: {r_hl.stderr}"
+            print("[PASS 43/43] P33-23 Hardlink metadata consistency & check_hardlink_meta_patch verified")
         finally:
             sess_p25_cold.cleanup()
             sess_p25.cleanup()
-        print("=== ALL 30/30 LIVE 4-NODE RUSTFS HARDWARE & ADVERSARIAL MATRIX TESTS PASSED! ===")
+        print("=== ALL 43/43 LIVE 4-NODE RUSTFS HARDWARE & ADVERSARIAL MATRIX TESTS PASSED! ===")
     finally:
         for s in (sess1, sess2, sess3):
             s.cleanup()

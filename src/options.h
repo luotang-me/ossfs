@@ -289,3 +289,5 @@ DECLARE_uint64(vhost_user_mount_inflight_limit);
 DECLARE_uint64(vhost_user_global_inflight_limit);
 DECLARE_uint64(bandwidth_limit_mb);
 DECLARE_uint64(s3_fast_fail_sec);
+DECLARE_string(node_table_mmap_path);
+DECLARE_string(upgrade_archive_dir);

@@ -54,6 +54,11 @@ struct MountRecord {
   int64_t started_at_sec = 0;
   int64_t updated_at_sec = 0;
   std::string options_tag;
+  // P29 (NEW-P0-15): Kernel boot epoch + /proc/<pid>/stat start_ticks prevent
+  // cross-reboot or recycled-PID false liveness positives! Placed at the end
+  // to preserve aggregate initialization compatibility for existing callers.
+  std::string boot_id;
+  uint64_t proc_start_ticks = 0;
 };
 
 class MountRecordStore {
@@ -81,7 +86,67 @@ class MountRecordStore {
     return dir_ + "/" + sanitize_id(mount_id) + ".json";
   }
 
-  bool save(const MountRecord &rec, std::string *err_out = nullptr) const {
+  static std::string current_boot_id() {
+    std::ifstream ifs("/proc/sys/kernel/random/boot_id");
+    std::string id;
+    if (ifs.is_open()) {
+      std::getline(ifs, id);
+      while (!id.empty() &&
+             (id.back() == '\n' || id.back() == '\r' || id.back() == ' ')) {
+        id.pop_back();
+      }
+    }
+    return id;
+  }
+
+  static uint64_t read_proc_start_ticks(pid_t pid) {
+    if (pid <= 0) return 0;
+    std::string p = "/proc/" + std::to_string(static_cast<long long>(pid)) +
+                    "/stat";
+    std::ifstream ifs(p);
+    if (!ifs.is_open()) return 0;
+    std::string line;
+    std::getline(ifs, line);
+    // Field 2 is `(comm)` which may contain spaces/parens; jump past last ')'.
+    size_t rparen = line.rfind(')');
+    if (rparen == std::string::npos || rparen + 2 >= line.size()) return 0;
+    std::istringstream iss(line.substr(rparen + 2));
+    // After ')': field 3 (state) is token #1; field 22 (starttime) is token #20.
+    std::string tok;
+    for (int i = 1; i <= 20; ++i) {
+      if (!(iss >> tok)) return 0;
+    }
+    char *ep = nullptr;
+    unsigned long long v = std::strtoull(tok.c_str(), &ep, 10);
+    return (ep && *ep == '\0') ? static_cast<uint64_t>(v) : 0ULL;
+  }
+
+  static bool is_record_alive(const MountRecord &r,
+                              const std::string &cur_boot = {}) {
+    const std::string boot = cur_boot.empty() ? current_boot_id() : cur_boot;
+    if (!r.boot_id.empty() && !boot.empty() && r.boot_id != boot) {
+      return false;  // Stale record from an earlier host boot!
+    }
+    if (r.pid <= 1) return false;
+    if (::kill(static_cast<pid_t>(r.pid), 0) < 0 && errno == ESRCH) {
+      return false;
+    }
+    if (r.proc_start_ticks > 0) {
+      uint64_t live_ticks =
+          read_proc_start_ticks(static_cast<pid_t>(r.pid));
+      if (live_ticks != 0 && live_ticks != r.proc_start_ticks) {
+        return false;  // PID was recycled by an unrelated newer process!
+      }
+    }
+    return true;
+  }
+
+  bool save(const MountRecord &rec_in, std::string *err_out = nullptr) const {
+    MountRecord rec = rec_in;
+    if (rec.boot_id.empty()) rec.boot_id = current_boot_id();
+    if (rec.proc_start_ticks == 0 && rec.pid > 0) {
+      rec.proc_start_ticks = read_proc_start_ticks(static_cast<pid_t>(rec.pid));
+    }
     if (dir_.empty() || rec.mount_id.empty()) {
       if (err_out) *err_out = "empty dir or mount_id";
       return false;
@@ -163,12 +228,13 @@ class MountRecordStore {
     return res;
   }
 
-  // Removes records owned by dead PIDs (kill(pid, 0) == -1 && errno == ESRCH).
+  // Removes records owned by dead PIDs, recycled PIDs (mismatched start_ticks),
+  // or prior host boots (mismatched /proc/sys/kernel/random/boot_id).
   size_t prune_dead_pids() const {
     size_t removed = 0;
+    const std::string boot = current_boot_id();
     for (const auto &r : list_all()) {
-      if (r.pid > 1 && ::kill(static_cast<pid_t>(r.pid), 0) < 0 &&
-          errno == ESRCH) {
+      if (r.pid > 1 && !is_record_alive(r, boot)) {
         if (remove(r.mount_id)) removed++;
       }
     }
@@ -188,6 +254,8 @@ class MountRecordStore {
     std::ostringstream oss;
     oss << "{\"mount_id\":\"" << esc(r.mount_id) << "\""
         << ",\"pid\":" << r.pid
+        << ",\"boot_id\":\"" << esc(r.boot_id) << "\""
+        << ",\"proc_start_ticks\":" << r.proc_start_ticks
         << ",\"mountpoint\":\"" << esc(r.mountpoint) << "\""
         << ",\"bucket\":\"" << esc(r.bucket) << "\""
         << ",\"prefix\":\"" << esc(r.prefix) << "\""
@@ -235,6 +303,9 @@ class MountRecordStore {
     out->mount_id = extract_json_str(body, "mount_id");
     if (out->mount_id.empty()) return false;
     out->pid = extract_json_i64(body, "pid");
+    out->boot_id = extract_json_str(body, "boot_id");
+    out->proc_start_ticks =
+        static_cast<uint64_t>(std::max<int64_t>(0, extract_json_i64(body, "proc_start_ticks")));
     out->mountpoint = extract_json_str(body, "mountpoint");
     out->bucket = extract_json_str(body, "bucket");
     out->prefix = extract_json_str(body, "prefix");

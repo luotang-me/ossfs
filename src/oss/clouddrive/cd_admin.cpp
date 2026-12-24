@@ -29,6 +29,7 @@
 #include <cstring>
 
 #include "common/logger.h"
+#include "common/utils.h"
 
 namespace OssFileSystem {
 namespace clouddrive {
@@ -122,7 +123,17 @@ int CloudDriveAdminServer::start() {
   }
 
   // Only remove an existing path if it is already a Unix socket so we never
-  // clobber an unrelated user file.
+  // P29 (NEW-P0-14): Hold companion .lock flock during bind and refuse to
+  // clobber a live listener or non-socket file.
+  int bind_lock_fd = open_or_create_with_flock_verified(
+      socket_path_ + ".lock", 0600, /*timeout_ms=*/2000);
+  struct LockCloser {
+    int fd;
+    ~LockCloser() {
+      if (fd >= 0) ::close(fd);
+    }
+  } lock_guard{bind_lock_fd};
+
   struct stat st {};
   if (::lstat(socket_path_.c_str(), &st) == 0) {
     if (!S_ISSOCK(st.st_mode)) {
@@ -130,7 +141,12 @@ int CloudDriveAdminServer::start() {
                 socket_path_);
       return -EEXIST;
     }
-    ::unlink(socket_path_.c_str());
+    if (probe_uds_socket_alive(socket_path_)) {
+      LOG_ERROR("cloud drive admin socket ` is owned by a live daemon",
+                socket_path_);
+      return -EADDRINUSE;
+    }
+    (void)unlink_uds_if_same_inode(socket_path_, st.st_dev, st.st_ino);
   }
 
   if (::pipe(stop_pipe_) != 0) {
@@ -165,6 +181,12 @@ int CloudDriveAdminServer::start() {
     return err;
   }
   ::chmod(socket_path_.c_str(), 0600);
+  struct stat bound_st {};
+  if (::lstat(socket_path_.c_str(), &bound_st) == 0 &&
+      S_ISSOCK(bound_st.st_mode)) {
+    sock_dev_ = bound_st.st_dev;
+    sock_ino_ = bound_st.st_ino;
+  }
 
   if (::listen(fd, 16) != 0) {
     int err = -errno;
@@ -225,11 +247,10 @@ void CloudDriveAdminServer::stop() {
     ::close(stop_pipe_[1]);
     stop_pipe_[1] = -1;
   }
-  if (!socket_path_.empty()) {
-    struct stat st {};
-    if (::lstat(socket_path_.c_str(), &st) == 0 && S_ISSOCK(st.st_mode)) {
-      ::unlink(socket_path_.c_str());
-    }
+  if (!socket_path_.empty() && sock_ino_ != 0) {
+    (void)unlink_uds_if_same_inode(socket_path_, sock_dev_, sock_ino_);
+    sock_dev_ = 0;
+    sock_ino_ = 0;
   }
 }
 
@@ -328,6 +349,11 @@ void CloudDriveAdminServer::handle_client(int client_fd) {
   while (!cmd.empty() && (cmd.back() == '\r' || cmd.back() == '\n' ||
                           cmd.back() == ' ' || cmd.back() == '\t')) {
     cmd.pop_back();
+  }
+  // P29 (NEW-P0-14): Abort before executing expensive admin handlers if the
+  // peer already closed/disconnected.
+  if (uds_peer_closed(client_fd)) {
+    return;
   }
 
   std::string reply = handler_ ? handler_(cmd) : std::string("ERROR no handler\n");

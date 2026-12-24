@@ -1,0 +1,19 @@
+# P31: Graceful pre-shutdown unmount barrier for ossfs2 FUSE/Virtio-FS mounts.
+# Ensures mounts are cleanly unmounted BEFORE network/daemon teardown during
+# host reboot or halt, preventing D-state shutdown hangs.
+
+[Unit]
+Description=OSSFS2 Graceful Pre-Shutdown Unmount Barrier
+DefaultDependencies=no
+After=network-online.target ossfs2.slice
+Before=shutdown.target reboot.target halt.target umount.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/bin/sh -c 'if command -v python3 >/dev/null 2>&1 && [ -x /usr/local/share/ossfs2/tools/force_umount.py ]; then /usr/bin/python3 /usr/local/share/ossfs2/tools/force_umount.py --all-ossfs; else /bin/umount -a -t fuse.ossfs2,virtiofs -i -c -l 2>/dev/null || true; fi'
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

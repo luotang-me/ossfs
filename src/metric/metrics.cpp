@@ -40,8 +40,10 @@ const size_t kIntervalCountPerSec = 1'000'000 / kIntervalUsec;
 const size_t kMaxHistorySec = 600;
 const size_t kMaxHistorySize = kMaxHistorySec * kIntervalCountPerSec;
 
-// M11: Lock-free atomic category mask (bit 0 = io always enabled by default).
+// M11 / P30: Lock-free atomic category mask (bit 0 = io always enabled by default)
+// plus optional testable clock hook so disabled categories never invoke the clock.
 std::atomic<uint32_t> g_enabled_metrics_mask{1U};
+std::atomic<MetricClockFn> g_metric_clock_fn{nullptr};
 
 std::string set_enabled_metrics(std::string_view filter) {
   if (filter.find("all") != std::string::npos) {
@@ -274,12 +276,17 @@ MetricsNode::~MetricsNode() {
 }
 
 MetricsLatencyHelper::MetricsLatencyHelper(MetricsNode *node)
-    : node_(node), start_time_(std::chrono::steady_clock::now()) {}
+    : node_(node),
+      enabled_(node != nullptr && is_metric_type_enabled(node->type())) {
+  if (enabled_) {
+    start_us_ = metric_clock_now_us();
+  }
+}
 
 MetricsLatencyHelper::~MetricsLatencyHelper() {
-  auto latency = std::chrono::duration_cast<std::chrono::microseconds>(
-                     std::chrono::steady_clock::now() - start_time_)
-                     .count();
+  if (!enabled_ || !node_) return;
+  uint64_t now = metric_clock_now_us();
+  uint64_t latency = (now >= start_us_) ? (now - start_us_) : 0;
   node_->report(latency);
 }
 

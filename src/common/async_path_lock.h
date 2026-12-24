@@ -458,21 +458,26 @@ class AsyncPathLockTable {
   }
 
   size_t prune_expired() {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<std::mutex> lk(state_->mu);
     return prune_expired_locked();
   }
 
   size_t tracked_entries() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return locks_.size();
+    std::lock_guard<std::mutex> lk(state_->mu);
+    return state_->locks.size();
   }
 
  private:
+  struct TableState {
+    mutable std::mutex mu;
+    std::unordered_map<std::string, std::weak_ptr<CancellableAsyncLock>> locks;
+  };
+
   size_t prune_expired_locked() {
     size_t removed = 0;
-    for (auto it = locks_.begin(); it != locks_.end();) {
+    for (auto it = state_->locks.begin(); it != state_->locks.end();) {
       if (it->second.expired()) {
-        it = locks_.erase(it);
+        it = state_->locks.erase(it);
         ++removed;
       } else {
         ++it;
@@ -481,23 +486,34 @@ class AsyncPathLockTable {
     return removed;
   }
 
+  // P36-3: O(1) weak_ptr custom deleter removes the map entry immediately when
+  // the last shared_ptr holder drops, eliminating periodic O(N) full-table sweeps.
   std::shared_ptr<CancellableAsyncLock> get_or_create(const std::string &path) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (locks_.size() > 256 && ((++prune_tick_) & 63u) == 0) {
-      (void)prune_expired_locked();
-    }
-    auto &wp = locks_[path];
+    std::lock_guard<std::mutex> lk(state_->mu);
+    auto &wp = state_->locks[path];
     auto sp = wp.lock();
     if (!sp) {
-      sp = std::make_shared<CancellableAsyncLock>();
+      std::weak_ptr<TableState> weak_state = state_;
+      std::string key_copy = path;
+      sp = std::shared_ptr<CancellableAsyncLock>(
+          new CancellableAsyncLock(),
+          [weak_state = std::move(weak_state),
+           key_copy = std::move(key_copy)](CancellableAsyncLock *ptr) {
+            delete ptr;
+            if (auto st = weak_state.lock()) {
+              std::lock_guard<std::mutex> dlk(st->mu);
+              auto it = st->locks.find(key_copy);
+              if (it != st->locks.end() && it->second.expired()) {
+                st->locks.erase(it);
+              }
+            }
+          });
       wp = sp;
     }
     return sp;
   }
 
-  mutable std::mutex mu_;
-  uint64_t prune_tick_ = 0;
-  std::unordered_map<std::string, std::weak_ptr<CancellableAsyncLock>> locks_;
+  std::shared_ptr<TableState> state_ = std::make_shared<TableState>();
 };
 
 }  // namespace OssFileSystem

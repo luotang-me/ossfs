@@ -19,6 +19,7 @@
 #include "common/io_priority.h"
 #include "common/numa_affinity.h"
 #include "common/op_amplification.h"
+#include "fs/smart_prefetch.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1253,15 +1254,8 @@ int CloudDriveStore::head_object(std::string_view path, ObjHeaderMeta &meta) {
       return 0;
     }
   }
-  ImmediateCreateReceipt create_rec;
-  if (shared_->create_baseline.lookup(norm, &create_rec)) {
-    meta.size = create_rec.size;
-    meta.mtime = create_rec.mtime.tv_sec;
-    meta.etag = create_rec.etag;
-    meta.type = std::string(kOssObjectTypeNormal);
-    meta.storage_class = "Standard";
-    return 0;
-  }
+  // P33-2 (TosFuse 483e6b955): ImmediateCreateBaseline is strictly reserved
+  // for single-use immediate Create->Open transitions, NEVER head_object/stat.
   DriveItem item;
   int r = resolve_path(norm, &item);
   if (r < 0) return r;
@@ -1311,23 +1305,7 @@ int CloudDriveStore::stat(std::string_view path, struct stat *buf,
       return 0;
     }
   }
-  if (!trailing_slash) {
-    ImmediateCreateReceipt create_rec;
-    if (shared_->create_baseline.lookup(norm, &create_rec)) {
-      if (buf) {
-        DriveItem synth;
-        synth.is_dir = false;
-        synth.size = create_rec.size;
-        synth.mtime = create_rec.mtime;
-        synth.version = create_rec.etag;
-        fill_stat_from_item(synth, shared_->config, buf);
-        uint32_t nl = shared_->hardlinks.link_count(norm);
-        if (nl > 1) buf->st_nlink = nl;
-      }
-      if (etag) *etag = create_rec.etag;
-      return 0;
-    }
-  }
+  // P33-2 (TosFuse 483e6b955): Never serve stat() from ImmediateCreateBaseline.
   DriveItem item;
   // Stat always verifies fresh metadata when the file entry expired;
   // IdPathCache already enforces short file_cache_ttl_sec.
@@ -1399,16 +1377,28 @@ int CloudDriveStore::stat_for_open(std::string_view path, struct stat *buf,
   }
   if (!trailing_slash) {
     ImmediateCreateReceipt create_rec;
-    if (shared_->create_baseline.lookup(norm, &create_rec)) {
+    // P33-2 (TosFuse 483e6b955): Single-use consumption for Create->Open only.
+    if (shared_->create_baseline.take(norm, &create_rec)) {
       if (buf) {
         DriveItem synth;
         synth.is_dir = false;
         synth.size = create_rec.size;
         synth.mtime = create_rec.mtime;
         synth.version = create_rec.etag;
+        synth.has_posix_mode = create_rec.has_posix_mode;
+        synth.posix_mode = create_rec.posix_mode;
+        synth.has_posix_uid = create_rec.has_posix_uid;
+        synth.posix_uid = create_rec.posix_uid;
+        synth.has_posix_gid = create_rec.has_posix_gid;
+        synth.posix_gid = create_rec.posix_gid;
         fill_stat_from_item(synth, shared_->config, buf);
         uint32_t nl = shared_->hardlinks.link_count(norm);
         if (nl > 1) buf->st_nlink = nl;
+      }
+      if (has_posix_mode) *has_posix_mode = create_rec.has_posix_mode;
+      if (has_posix_owner) {
+        *has_posix_owner =
+            create_rec.has_posix_uid || create_rec.has_posix_gid;
       }
       if (etag) *etag = create_rec.etag;
       return 0;
@@ -2152,6 +2142,7 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
       if (pass == 0) {
         SdkStageGuard rstage(SdkRequestStage::kRemoteOverwriteRefresh);
         shared_->id_cache->erase(norm);
+        shared_->create_baseline.invalidate(norm);
         if (shared_->read_cache && !rc_key.empty()) {
           shared_->read_cache->invalidate_key(rc_key);
         }
@@ -2352,6 +2343,7 @@ ssize_t CloudDriveStore::get_object_range_to_fd(std::string_view path, int fd,
       if (pass == 0) {
         SdkStageGuard rstage(SdkRequestStage::kRemoteOverwriteRefresh);
         shared_->id_cache->erase(norm);
+        shared_->create_baseline.invalidate(norm);
         if (shared_->read_cache && !rc_key.empty()) {
           shared_->read_cache->invalidate_key(rc_key);
         }
@@ -2490,9 +2482,37 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
                                             std::string *etag,
                                             const std::string *expected_etag) {
   if (shared_->config.trashed_only || is_offline()) return -EROFS;
-  std::string norm = canonicalize_path(path);
-  if (norm == "/") return -EISDIR;
-  if (shared_->is_ignored_path(norm)) return -EACCES;
+  std::string orig_norm = canonicalize_path(path);
+  if (orig_norm == "/") return -EISDIR;
+  if (shared_->is_ignored_path(orig_norm)) return -EACCES;
+
+  // P29 (P0-2): In S3 anchor-alias hardlink mode, writes through ANY alias
+  // MUST redirect directly to the backing anchor object so peer sync never
+  // overwrites the anchor with a 0-byte pointer alias!
+  std::string norm = orig_norm;
+  if (shared_->config.s3_hardlink_anchor_alias && api_ &&
+      api_->provider() == Provider::kS3) {
+    std::string anchor_norm;
+    if (shared_->hardlinks.is_alias(orig_norm, &anchor_norm) &&
+        !anchor_norm.empty()) {
+      norm = anchor_norm;
+    } else {
+      DriveItem probe_it;
+      if (shared_->id_cache->get(orig_norm, &probe_it) && !probe_it.is_dir &&
+          probe_it.hardlink_role == "alias" &&
+          !probe_it.hardlink_anchor.empty()) {
+        std::string resolved_anchor =
+            anchor_key_to_norm_path(probe_it.hardlink_anchor);
+        if (!resolved_anchor.empty()) norm = std::move(resolved_anchor);
+      }
+    }
+  }
+  if (shared_->meta_writeback) {
+    (void)shared_->meta_writeback->advance_data_epoch(norm);
+    if (orig_norm != norm) {
+      (void)shared_->meta_writeback->advance_data_epoch(orig_norm);
+    }
+  }
 
   std::string_view parent_sv, name;
   split_path(norm, &parent_sv, &name);
@@ -3174,6 +3194,37 @@ void CloudDriveStore::drain_prefix(const std::string &dir_prefix) {
   }
 }
 
+void CloudDriveStore::set_prefetch_mount_id(uint64_t mount_id) {
+  if (!shared_ || mount_id == 0) return;
+  uint64_t prev =
+      shared_->prefetch_mount_id.exchange(mount_id, std::memory_order_acq_rel);
+  if (prev != 0 && prev != mount_id) {
+    SharedPrefetchPool::global().clear_mount_spill_callbacks(prev);
+  }
+  if (!shared_->config.prefetch_otmpfile_spill || !shared_->read_cache) {
+    return;
+  }
+  std::weak_ptr<SparseReadCache> weak_spill_rc = shared_->read_cache;
+  SharedPrefetchPool::global().set_mount_spill_callbacks(
+      mount_id,
+      [weak_spill_rc](uint64_t mid, const std::string &p, uint64_t off,
+                      uint64_t epoch, const std::string &data) -> bool {
+        auto locked = weak_spill_rc.lock();
+        if (!locked) return false;
+        std::string sk = "m" + std::to_string(mid) + ":e" +
+                         std::to_string(epoch) + ":" + p;
+        return locked->spill_idle_prefetch_block(sk, off, data);
+      },
+      [weak_spill_rc](uint64_t mid, const std::string &p, uint64_t off,
+                      uint64_t epoch, std::string *data_out) -> bool {
+        auto locked = weak_spill_rc.lock();
+        if (!locked) return false;
+        std::string sk = "m" + std::to_string(mid) + ":e" +
+                         std::to_string(epoch) + ":" + p;
+        return locked->read_idle_prefetch_block(sk, off, data_out);
+      });
+}
+
 ssize_t CloudDriveStore::put_object(std::string_view path,
                                     const struct iovec *iov, int iovcnt,
                                     uint64_t * /*expected_crc64*/,
@@ -3422,6 +3473,7 @@ int CloudDriveStore::write_cloud_streaming_chunk(void *stream_ctx,
       shared_->read_cache->invalidate_item(result.effective_id());
     }
   }
+  shared_->create_baseline.invalidate(guard->norm_path);
   shared_->id_cache->put(guard->norm_path, result);
   sync_hardlink_peers_after_write(guard->norm_path, result);
   if (shared_->persist_table && shared_->persist_table->is_open()) {
@@ -3456,9 +3508,11 @@ struct S3MultipartUploadCtx {
   std::string key;
   std::string upload_id;
   std::string upload_token;
-  std::mutex mu;
+  std::string copy_source_if_match_etag;
+  mutable std::mutex mu;
   std::map<int, std::string> part_etags;
   std::map<int, uint64_t> part_sizes;
+  std::map<int, uint64_t> part_gens;
 };
 }  // namespace
 
@@ -3468,8 +3522,34 @@ int CloudDriveStore::init_multipart_upload(std::string_view path,
   *context = nullptr;
   if (!api_ || !api_->supports_multipart_copy()) return -ENOTSUP;
   if (shared_->config.trashed_only || is_offline()) return -EROFS;
-  std::string norm = canonicalize_path(path);
-  if (norm == "/") return -EISDIR;
+  std::string orig_norm = canonicalize_path(path);
+  if (orig_norm == "/") return -EISDIR;
+  // P29 (P0-2): Redirect multipart uploads targeting a hardlink alias directly
+  // to the group's anchor key so S3 anchor-alias data is never lost!
+  std::string norm = orig_norm;
+  if (shared_->config.s3_hardlink_anchor_alias && api_ &&
+      api_->provider() == Provider::kS3) {
+    std::string anchor_norm;
+    if (shared_->hardlinks.is_alias(orig_norm, &anchor_norm) &&
+        !anchor_norm.empty()) {
+      norm = anchor_norm;
+    } else {
+      DriveItem probe_it;
+      if (shared_->id_cache->get(orig_norm, &probe_it) && !probe_it.is_dir &&
+          probe_it.hardlink_role == "alias" &&
+          !probe_it.hardlink_anchor.empty()) {
+        std::string resolved_anchor =
+            anchor_key_to_norm_path(probe_it.hardlink_anchor);
+        if (!resolved_anchor.empty()) norm = std::move(resolved_anchor);
+      }
+    }
+  }
+  if (shared_->meta_writeback) {
+    (void)shared_->meta_writeback->advance_data_epoch(norm);
+    if (orig_norm != norm) {
+      (void)shared_->meta_writeback->advance_data_epoch(orig_norm);
+    }
+  }
 
   std::string upload_id, key, token;
   int r = api_->s3_init_multipart(norm, &upload_id, &key, &token);
@@ -3515,6 +3595,12 @@ ssize_t CloudDriveStore::upload_part_from_fd(void *context, int fd,
     return -EINVAL;
   }
   (void)expected_crc64;
+  uint64_t snap_gen = 0;
+  {
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    auto git = ctx->part_gens.find(part_number);
+    if (git != ctx->part_gens.end()) snap_gen = git->second;
+  }
   FdUploadSource src(fd, offset, count);
   std::string etag;
   int r = api_->s3_upload_part_source(ctx->key, ctx->upload_id,
@@ -3524,10 +3610,49 @@ ssize_t CloudDriveStore::upload_part_from_fd(void *context, int fd,
   if (r < 0) return r;
   {
     std::lock_guard<std::mutex> lk(ctx->mu);
+    auto git = ctx->part_gens.find(part_number);
+    uint64_t cur_gen = (git != ctx->part_gens.end()) ? git->second : 0;
+    if (cur_gen != snap_gen) {
+      return -ESTALE;
+    }
     ctx->part_etags[part_number] = std::move(etag);
     ctx->part_sizes[part_number] = count;
   }
   return static_cast<ssize_t>(count);
+}
+
+void CloudDriveStore::set_mpu_copy_source_etag(void *context,
+                                               std::string expected_etag) {
+  auto *ctx = static_cast<S3MultipartUploadCtx *>(context);
+  if (!ctx) return;
+  std::lock_guard<std::mutex> lk(ctx->mu);
+  ctx->copy_source_if_match_etag = std::move(expected_etag);
+}
+
+void CloudDriveStore::bump_multipart_part_generation(void *context,
+                                                     int part_number) {
+  auto *ctx = static_cast<S3MultipartUploadCtx *>(context);
+  if (!ctx || part_number <= 0) return;
+  std::lock_guard<std::mutex> lk(ctx->mu);
+  ctx->part_gens[part_number]++;
+  ctx->part_etags.erase(part_number);
+  ctx->part_sizes.erase(part_number);
+}
+
+uint64_t CloudDriveStore::get_multipart_part_generation(
+    void *context, int part_number) const {
+  const auto *ctx = static_cast<const S3MultipartUploadCtx *>(context);
+  if (!ctx || part_number <= 0) return 0;
+  std::lock_guard<std::mutex> lk(ctx->mu);
+  auto it = ctx->part_gens.find(part_number);
+  return (it != ctx->part_gens.end()) ? it->second : 0;
+}
+
+int CloudDriveStore::drain_metadata_writeback(std::string_view path) {
+  if (!shared_ || !shared_->meta_writeback) return 0;
+  std::string norm = canonicalize_path(path);
+  shared_->meta_writeback->drain_path(norm);
+  return 0;
 }
 
 int CloudDriveStore::upload_part_copy(void *context, off_t offset, size_t count,
@@ -3537,10 +3662,15 @@ int CloudDriveStore::upload_part_copy(void *context, off_t offset, size_t count,
   (void)crc64_out;  // Leave sentinel untouched (S3 CopyPart omits x-oss-crc64).
   uint64_t range_start = static_cast<uint64_t>(offset);
   uint64_t range_end = range_start + static_cast<uint64_t>(count) - 1;
+  std::string src_etag;
+  {
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    src_etag = ctx->copy_source_if_match_etag;
+  }
   std::string etag;
   int r = api_->s3_upload_part_copy(ctx->key, ctx->key, ctx->upload_id,
                                     static_cast<uint32_t>(part_number),
-                                    range_start, range_end, &etag);
+                                    range_start, range_end, &etag, src_etag);
   note_network_result(r);
   if (r < 0) return r;
   {
@@ -3599,6 +3729,7 @@ int CloudDriveStore::complete_multipart_upload(void *context,
   updated.mtime = timespec{time(nullptr), 0};
   updated.version = final_etag;
   updated.etag = final_etag.empty() ? std::string() : ("\"" + final_etag + "\"");
+  shared_->create_baseline.invalidate(guard->norm_path);
   shared_->id_cache->put(guard->norm_path, updated);
   sync_hardlink_peers_after_write(guard->norm_path, updated);
   (void)shared_->parent_dir_coalescer.record_dirty_parent(

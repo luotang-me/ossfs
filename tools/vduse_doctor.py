@@ -14,12 +14,50 @@ Usage:
 """
 
 import argparse
+import errno
+import fcntl
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
+
+# Mainline Linux <linux/vduse.h>:
+#   #define VDUSE_BASE 0x81
+#   #define VDUSE_NAME_MAX 256
+#   #define VDUSE_DESTROY_DEV _IOW(VDUSE_BASE, 0x03, char[VDUSE_NAME_MAX])
+VDUSE_NAME_MAX = 256
+VDUSE_DESTROY_DEV = (1 << 30) | (VDUSE_NAME_MAX << 16) | (0x81 << 8) | 0x03
+_OCTAL_ESC_RE = re.compile(r"\\([0-7]{3})")
+
+
+def _unescape_mountinfo(raw: str) -> str:
+    return _OCTAL_ESC_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def destroy_vduse_device_ioctl(device: str,
+                               control_path: str = "/dev/vduse/control") -> Tuple[bool, str]:
+    """Invoke kernel VDUSE_DESTROY_DEV ioctl directly on /dev/vduse/control."""
+    raw_name = device.encode("utf-8")
+    if not raw_name or len(raw_name) >= VDUSE_NAME_MAX or b"/" in raw_name:
+        return False, f"invalid VDUSE device name: {device!r}"
+    buf = bytearray(VDUSE_NAME_MAX)
+    buf[: len(raw_name)] = raw_name
+    try:
+        fd = os.open(control_path, os.O_RDWR | os.O_CLOEXEC)
+    except OSError as exc:
+        return False, f"open({control_path}) failed: {exc}"
+    try:
+        fcntl.ioctl(fd, VDUSE_DESTROY_DEV, buf)
+        return True, "VDUSE_DESTROY_DEV ioctl succeeded"
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return True, "device already gone (ENOENT)"
+        return False, f"VDUSE_DESTROY_DEV ioctl failed: {exc}"
+    finally:
+        os.close(fd)
 
 
 def run_cmd(argv: List[str], timeout: float = 5.0) -> Dict[str, Any]:
@@ -99,7 +137,7 @@ def list_virtiofs_mounts() -> List[Dict[str, str]]:
                 right = parts[1].split()
                 if len(left) >= 5 and len(right) >= 2 and right[0] == "virtiofs":
                     mounts.append({
-                        "mountpoint": left[4],
+                        "mountpoint": _unescape_mountinfo(left[4]),
                         "tag": right[1],
                         "fstype": right[0],
                     })
@@ -163,28 +201,53 @@ def diagnose() -> Dict[str, Any]:
     }
 
 
-def cleanup_device(device: str, yes: bool) -> int:
+def cleanup_device(device: str, yes: bool, force: bool = False) -> int:
     mounts = list_virtiofs_mounts()
     actions: List[List[str]] = []
     for m in mounts:
         if m["tag"] == device or device in m["mountpoint"]:
-            actions.append(["umount", "-l", m["mountpoint"]])
+            actions.append(["umount", "-i", "-c", "-l", m["mountpoint"]])
     actions.append(["vdpa", "dev", "del", device])
 
     if not yes:
         print(f"[DRY-RUN] Planned cleanup for VDUSE device '{device}':")
         for cmd in actions:
             print("  " + " ".join(cmd))
+        print(f"  ioctl VDUSE_DESTROY_DEV('/dev/vduse/control', '{device}')")
         print("Re-run with --yes to execute.")
         return 0
+
+    # P29 (NEW-P0-15): Pre-delete TOCTOU recheck — refuse to destroy a device
+    # currently owned by a live ossfs2 process unless --force is explicitly passed.
+    if not force:
+        live_owners = [p for p in list_ossfs_vduse_procs() if device in p["cmdline"]]
+        if live_owners:
+            pids = [p["pid"] for p in live_owners]
+            print(
+                f"ERROR: refusing to destroy VDUSE device '{device}': live "
+                f"ossfs2 process(es) still reference it (pids={pids}); pass "
+                f"--force to override.",
+                file=sys.stderr,
+            )
+            return 3
 
     rc = 0
     for cmd in actions:
         res = run_cmd(cmd, timeout=15.0)
         status = "OK" if res["rc"] == 0 else f"ERR({res['rc']}): {res['stderr']}"
         print(f"  {' '.join(cmd)} -> {status}")
-        if res["rc"] != 0:
+        if res["rc"] != 0 and cmd[:3] != ["vdpa", "dev", "del"]:
             rc = 1
+
+    # Invoke mainline VDUSE_DESTROY_DEV ioctl directly to tear down orphaned
+    # /dev/vduse/<device> nodes even when vdpa binding was already removed.
+    if os.path.exists(f"/dev/vduse/{device}") and os.path.exists("/dev/vduse/control"):
+        ok, msg = destroy_vduse_device_ioctl(device)
+        print(f"  VDUSE_DESTROY_DEV({device}) -> {'OK' if ok else 'ERR'}: {msg}")
+        if not ok:
+            rc = 1
+
+    # Post-ioctl existence verification.
     if os.path.exists(f"/dev/vduse/{device}"):
         print(
             f"WARNING: /dev/vduse/{device} still exists (owning process may still hold dev_fd).",
@@ -200,12 +263,14 @@ def main() -> int:
     ap.add_argument("--cleanup", action="store_true", help="Clean up a specific VDUSE device")
     ap.add_argument("--device", default="", help="Target VDUSE device name for --cleanup")
     ap.add_argument("--yes", action="store_true", help="Execute destructive --cleanup actions")
+    ap.add_argument("--force", action="store_true",
+                    help="Allow --cleanup even if a live ossfs2 process references the device")
     args = ap.parse_args()
 
     if args.cleanup:
         if not args.device:
             ap.error("--cleanup requires --device <name>")
-        return cleanup_device(args.device, args.yes)
+        return cleanup_device(args.device, args.yes, args.force)
 
     report = diagnose()
     if args.json:

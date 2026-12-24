@@ -44,10 +44,12 @@ inline int fuse_bufvec_advance(struct fuse_bufvec *bufv, size_t len) {
 
   if (!buf) return 0;
 
+  if (bufv->off > buf->size || len > buf->size - bufv->off) {
+    return 0;
+  }
   bufv->off += len;
-  RELEASE_ASSERT(bufv->off <= buf->size);
   if (bufv->off == buf->size) {
-    RELEASE_ASSERT(bufv->idx < bufv->count);
+    if (bufv->idx >= bufv->count) return 0;
     bufv->idx++;
     if (bufv->idx == bufv->count) return 0;
     bufv->off = 0;
@@ -62,35 +64,42 @@ inline ssize_t fuse_buf_to_buf_copy(char *dst, const struct fuse_buf *src,
   ssize_t res = 0;
   size_t copied = 0;
 
-  while (copied < len) {
+  while (len > 0) {
     if (src->flags & FUSE_BUF_FD_SEEK) {
       res = pread(src->fd, dst + copied, len, src->pos + src_off);
     } else {
       res = read(src->fd, dst + copied, len);
     }
     if (res == -1) {
+      if (errno == EINTR && (src->flags & FUSE_BUF_FD_RETRY)) continue;
       if (!copied) return -errno;
       break;
     }
     if (res == 0) break;
 
-    copied += res;
+    copied += static_cast<size_t>(res);
     if (!(src->flags & FUSE_BUF_FD_RETRY)) break;
 
-    src_off += res;
-    len -= res;
+    src_off += static_cast<size_t>(res);
+    len -= static_cast<size_t>(res);
   }
 
-  return copied;
+  return static_cast<ssize_t>(copied);
 }
 
 // Copy data from a fuse_bufvec to dst.
 inline ssize_t fuse_bufvec_to_buf_copy(char *dst, struct fuse_bufvec *srcv,
                                        size_t len) {
+  if (srcv == nullptr || (len > 0 && dst == nullptr)) return -EINVAL;
   size_t copied = 0;
 
   while (copied < len) {
     const struct fuse_buf *src = fuse_bufvec_current(srcv);
+    // P33-14 (ByteFuse fuse_buf.cc:299-315): Guard null exhausted srcv AND
+    // break immediately on short read / FD EOF (res == 0) to prevent infinite
+    // 100% CPU spin!
+    if (src == nullptr) break;
+    if (srcv->off > src->size) break;
 
     size_t src_len = src->size - srcv->off;
     size_t copy_len = std::min(src_len, len - copied);
@@ -102,13 +111,17 @@ inline ssize_t fuse_bufvec_to_buf_copy(char *dst, struct fuse_bufvec *srcv,
         if (!copied) return res;
         break;
       }
+      if (res == 0) break;
     } else {
-      memcpy(dst + copied, (char *)src->mem + srcv->off, copy_len);
-      res = copy_len;
+      if (copy_len > 0) {
+        memcpy(dst + copied, (char *)src->mem + srcv->off, copy_len);
+      }
+      res = static_cast<ssize_t>(copy_len);
     }
 
-    copied += res;
-    if (!fuse_bufvec_advance(srcv, res)) break;
+    copied += static_cast<size_t>(res);
+    if (!fuse_bufvec_advance(srcv, static_cast<size_t>(res))) break;
+    if (static_cast<size_t>(res) < copy_len) break;
   }
 
   return copied;

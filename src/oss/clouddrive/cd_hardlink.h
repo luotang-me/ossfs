@@ -17,6 +17,7 @@
 #pragma once
 
 #include <errno.h>
+#include <photon/thread/thread.h>
 
 #include <algorithm>
 #include <array>
@@ -62,8 +63,12 @@ class GroupLockManager {
         locks_;
   };
 
+  GroupLockManager() : table_(std::make_shared<LockTable>()) {}
+
   // Acquires per-group mutexes in strictly sorted lexicographical order after
   // deduplication, eliminating AB-BA deadlocks across cross-group mutations.
+  // P29 (P0-16): Uses cooperative Photon try_lock+yield when inside a Photon
+  // fiber AND automatically erases expired weak_ptr entries from LockTable!
   ScopedGroupLocks acquire(std::vector<std::string> group_ids) {
     group_ids.erase(std::remove_if(group_ids.begin(), group_ids.end(),
                                    [](const std::string &s) { return s.empty(); }),
@@ -75,12 +80,25 @@ class GroupLockManager {
     std::vector<std::shared_ptr<std::mutex>> mutexes;
     mutexes.reserve(group_ids.size());
     {
-      std::lock_guard<std::mutex> lk(table_mu_);
+      std::lock_guard<std::mutex> lk(table_->mu);
       for (const auto &gid : group_ids) {
-        auto &wp = locks_[gid];
+        auto &wp = table_->locks[gid];
         auto sp = wp.lock();
         if (!sp) {
-          sp = std::make_shared<std::mutex>();
+          std::weak_ptr<LockTable> wtbl = table_;
+          std::string key_copy = gid;
+          sp = std::shared_ptr<std::mutex>(
+              new std::mutex(),
+              [wtbl, key_copy](std::mutex *m) {
+                delete m;
+                if (auto tbl = wtbl.lock()) {
+                  std::lock_guard<std::mutex> dlk(tbl->mu);
+                  auto it = tbl->locks.find(key_copy);
+                  if (it != tbl->locks.end() && it->second.expired()) {
+                    tbl->locks.erase(it);
+                  }
+                }
+              });
           wp = sp;
         }
         mutexes.push_back(std::move(sp));
@@ -92,11 +110,25 @@ class GroupLockManager {
         held;
     held.reserve(mutexes.size());
     for (auto &m : mutexes) {
-      std::unique_lock<std::mutex> ulk(*m);
+      std::unique_lock<std::mutex> ulk(*m, std::defer_lock);
+      if (photon::CURRENT != nullptr) {
+        uint64_t sleep_us = 100;
+        while (!ulk.try_lock()) {
+          photon::thread_usleep(sleep_us);
+          if (sleep_us < 2000) sleep_us = std::min<uint64_t>(sleep_us * 2, 2000);
+        }
+      } else {
+        ulk.lock();
+      }
       held.emplace_back(std::move(m), std::move(ulk));
     }
     acquisitions_.fetch_add(1, std::memory_order_relaxed);
     return ScopedGroupLocks(std::move(held));
+  }
+
+  size_t active_table_entries() const {
+    std::lock_guard<std::mutex> lk(table_->mu);
+    return table_->locks.size();
   }
 
   uint64_t acquisitions() const {
@@ -104,8 +136,11 @@ class GroupLockManager {
   }
 
  private:
-  mutable std::mutex table_mu_;
-  std::unordered_map<std::string, std::weak_ptr<std::mutex>> locks_;
+  struct LockTable {
+    mutable std::mutex mu;
+    std::unordered_map<std::string, std::weak_ptr<std::mutex>> locks;
+  };
+  std::shared_ptr<LockTable> table_;
   std::atomic<uint64_t> acquisitions_{0};
 };
 
@@ -175,6 +210,7 @@ class SymlinkSplitEpochFence {
   static constexpr size_t kStripes = 64;
 
   uint64_t begin_write(std::string_view path) {
+    global_epoch_.fetch_add(1, std::memory_order_acq_rel);
     auto &ep = stripe(path).epoch;
     // Odd epoch = write in progress.
     return ep.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -184,6 +220,21 @@ class SymlinkSplitEpochFence {
     auto &ep = stripe(path).epoch;
     // Even epoch = write finished.
     ep.fetch_add(1, std::memory_order_release);
+    global_epoch_.fetch_add(1, std::memory_order_release);
+  }
+
+  // P33-16: NodeID-indexed overloads and global epoch so `ossfs2_open()` can
+  // sample the symlink fence BEFORE async worker queueing and path locking.
+  uint64_t begin_write(uint64_t nodeid) {
+    global_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    auto &ep = stripe(nodeid).epoch;
+    return ep.fetch_add(1, std::memory_order_acq_rel) + 1;
+  }
+
+  void end_write(uint64_t nodeid) {
+    auto &ep = stripe(nodeid).epoch;
+    ep.fetch_add(1, std::memory_order_release);
+    global_epoch_.fetch_add(1, std::memory_order_release);
   }
 
   // Returns an even snapshot epoch (spinning briefly only if a writer is
@@ -197,10 +248,39 @@ class SymlinkSplitEpochFence {
     return ep.load(std::memory_order_acquire);
   }
 
+  uint64_t read_begin(uint64_t nodeid) const {
+    const auto &ep = stripe(nodeid).epoch;
+    for (int spin = 0; spin < 1000; ++spin) {
+      uint64_t v = ep.load(std::memory_order_acquire);
+      if ((v & 1ULL) == 0) return v;
+    }
+    return ep.load(std::memory_order_acquire);
+  }
+
+  uint64_t read_begin_global() const {
+    for (int spin = 0; spin < 1000; ++spin) {
+      uint64_t v = global_epoch_.load(std::memory_order_acquire);
+      if ((v & 1ULL) == 0) return v;
+    }
+    return global_epoch_.load(std::memory_order_acquire);
+  }
+
   bool read_validate(std::string_view path, uint64_t start_epoch) const {
     if ((start_epoch & 1ULL) != 0) return false;
     std::atomic_thread_fence(std::memory_order_acquire);
     return stripe(path).epoch.load(std::memory_order_acquire) == start_epoch;
+  }
+
+  bool read_validate(uint64_t nodeid, uint64_t start_epoch) const {
+    if ((start_epoch & 1ULL) != 0) return false;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return stripe(nodeid).epoch.load(std::memory_order_acquire) == start_epoch;
+  }
+
+  bool read_validate_global(uint64_t start_epoch) const {
+    if ((start_epoch & 1ULL) != 0) return false;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return global_epoch_.load(std::memory_order_acquire) == start_epoch;
   }
 
  private:
@@ -211,17 +291,30 @@ class SymlinkSplitEpochFence {
   static size_t stripe_idx(std::string_view path) {
     return std::hash<std::string_view>{}(path) & (kStripes - 1);
   }
+  static size_t stripe_idx(uint64_t nodeid) {
+    uint64_t x = nodeid * 0x9e3779b97f4a7c15ULL;
+    return static_cast<size_t>((x ^ (x >> 32)) & (kStripes - 1));
+  }
   Stripe &stripe(std::string_view path) { return stripes_[stripe_idx(path)]; }
   const Stripe &stripe(std::string_view path) const {
     return stripes_[stripe_idx(path)];
   }
+  Stripe &stripe(uint64_t nodeid) { return node_stripes_[stripe_idx(nodeid)]; }
+  const Stripe &stripe(uint64_t nodeid) const {
+    return node_stripes_[stripe_idx(nodeid)];
+  }
 
   std::array<Stripe, kStripes> stripes_;
+  std::array<Stripe, kStripes> node_stripes_;
+  alignas(64) std::atomic<uint64_t> global_epoch_{0};
 };
 
 class HardlinkRegistry {
  public:
   static constexpr size_t kMaxLinkCount = 32;
+  // P29 (P0-16): Decode up to 128 remote hardlink refs without silent
+  // truncation while capping new local link admission at kMaxLinkCount (32).
+  static constexpr size_t kMaxDecodedLinkCount = 128;
   static constexpr size_t kMaxMetadataBytes = 8192;
 
   static constexpr const char kHdrGroup[] = "x-amz-meta-ossfs-hardlink-group";
@@ -260,10 +353,12 @@ class HardlinkRegistry {
   }
 
   // Validates that adding `new_ref` to `refs` stays within link cap and exact
-  // URL-encoded 8 KiB wire-header budget.
+  // URL-encoded 8 KiB wire-header budget (including existing xattr overhead).
   static bool validate_metadata_growth(const std::vector<std::string> &refs,
-                                       std::string_view new_ref) {
+                                       std::string_view new_ref,
+                                       size_t existing_xattr_wire_bytes = 0) {
     if (refs.size() + 1 > kMaxLinkCount) return false;
+    if (existing_xattr_wire_bytes >= kMaxMetadataBytes) return false;
     std::vector<std::string> next = refs;
     next.emplace_back(new_ref);
     std::string encoded = encode_refs(next);
@@ -273,7 +368,8 @@ class HardlinkRegistry {
         {kHdrAnchor, next.front()},
         {kHdrRefs, encoded},
     };
-    return validate_wire_header_budget(hdrs, kMaxMetadataBytes);
+    return validate_wire_header_budget(
+        hdrs, kMaxMetadataBytes - existing_xattr_wire_bytes);
   }
 
   static std::string encode_refs(const std::vector<std::string> &refs) {
@@ -528,7 +624,7 @@ class HardlinkRegistry {
     bool changed = false;
     auto insert_path = [&](const std::string &p) {
       if (p.empty()) return;
-      if (gs.refs.size() >= kMaxLinkCount) return;
+      if (gs.refs.size() >= kMaxDecodedLinkCount) return;
       if (std::find(gs.refs.begin(), gs.refs.end(), p) == gs.refs.end()) {
         gs.refs.push_back(p);
         changed = true;

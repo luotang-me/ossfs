@@ -27,7 +27,7 @@ namespace OssFileSystem {
 class NegativeCache {
  public:
   NegativeCache(uint64_t negative_cache_ttl, uint64_t negative_cache_size)
-      : n_lru_map_(std::make_unique<LruMap<std::string, int64_t>>(
+      : n_lru_map_(std::make_unique<ShardedLruMap<std::string, int64_t>>(
             negative_cache_size,
             [to = negative_cache_ttl](const std::string &key,
                                       int64_t cache_time) -> bool {
@@ -81,7 +81,7 @@ class NegativeCache {
   static std::atomic<uint64_t> lookup_cache_hit_cnt_;
 
  private:
-  std::unique_ptr<LruMap<std::string, int64_t>>
+  std::unique_ptr<ShardedLruMap<std::string, int64_t>>
       n_lru_map_;  // value: cache time
   friend class ::Ossfs2NegativeCacheTest;
 };

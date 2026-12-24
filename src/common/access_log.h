@@ -42,6 +42,149 @@ struct AccessLogStageBreakdown {
   uint64_t callback_us = 0;
 };
 
+// P30 (P1): Interval-overlap foreground-wait-on-prefetch attribution helper
+// (computes exact overlap in microseconds between [fg_start, fg_end] and
+// [pf_start, pf_end] so foreground latency caused by in-flight prefetch is
+// cleanly separated from pure cache or backend RPC time).
+inline uint64_t compute_interval_overlap_us(uint64_t fg_start_us,
+                                            uint64_t fg_end_us,
+                                            uint64_t pf_start_us,
+                                            uint64_t pf_end_us) {
+  if (fg_end_us <= fg_start_us || pf_end_us <= pf_start_us) return 0;
+  const uint64_t lo = std::max(fg_start_us, pf_start_us);
+  const uint64_t hi = std::min(fg_end_us, pf_end_us);
+  return (hi > lo) ? (hi - lo) : 0;
+}
+
+// Thread-local zero-overhead stage accumulator active ONLY when AccessLog is
+// turned on for the current FUSE callback.
+class AccessLogStageAccumulator {
+ public:
+  enum class Stage : uint8_t {
+    kQueue = 0,
+    kCache = 1,
+    kPrefetch = 2,
+    kRpc = 3,
+  };
+
+  struct ScopedRoot {
+    AccessLogStageBreakdown *prev = nullptr;
+    AccessLogStageBreakdown current;
+    bool active = false;
+
+    explicit ScopedRoot(bool enable) : active(enable) {
+      if (active) {
+        prev = tls_slot();
+        tls_slot() = &current;
+        uint64_t q_us = consume_pending_queue_us();
+        if (q_us > 0) {
+          current.queue_us += q_us;
+        }
+      } else {
+        (void)consume_pending_queue_us();
+      }
+    }
+    ~ScopedRoot() {
+      if (active) {
+        tls_slot() = prev;
+      }
+    }
+    ScopedRoot(const ScopedRoot &) = delete;
+    ScopedRoot &operator=(const ScopedRoot &) = delete;
+  };
+
+  // P34-4: Cross-thread slot propagation (for Photon background executors) so
+  // `rpc_us` and nested stage timers accumulate back into the caller's FUSE
+  // AccessLog record rather than dropping to zero on background threads.
+  static AccessLogStageBreakdown *capture_current_slot() { return tls_slot(); }
+
+  struct InheritedScope {
+    AccessLogStageBreakdown *prev = nullptr;
+    bool active = false;
+    explicit InheritedScope(AccessLogStageBreakdown *inherited)
+        : active(inherited != nullptr) {
+      if (active) {
+        prev = tls_slot();
+        tls_slot() = inherited;
+      }
+    }
+    ~InheritedScope() {
+      if (active) {
+        tls_slot() = prev;
+      }
+    }
+    InheritedScope(const InheritedScope &) = delete;
+    InheritedScope &operator=(const InheritedScope &) = delete;
+  };
+
+  static void set_pending_queue_us(uint64_t us) { pending_queue_us() = us; }
+  static uint64_t consume_pending_queue_us() {
+    uint64_t v = pending_queue_us();
+    pending_queue_us() = 0;
+    return v;
+  }
+
+  static void add(Stage st, uint64_t us) {
+    AccessLogStageBreakdown *cur = tls_slot();
+    if (!cur || us == 0) return;
+    switch (st) {
+      case Stage::kQueue:
+        __atomic_fetch_add(&cur->queue_us, us, __ATOMIC_RELAXED);
+        break;
+      case Stage::kCache:
+        __atomic_fetch_add(&cur->cache_us, us, __ATOMIC_RELAXED);
+        break;
+      case Stage::kPrefetch:
+        __atomic_fetch_add(&cur->prefetch_us, us, __ATOMIC_RELAXED);
+        break;
+      case Stage::kRpc:
+        __atomic_fetch_add(&cur->rpc_us, us, __ATOMIC_RELAXED);
+        break;
+    }
+  }
+
+  static bool is_active() { return tls_slot() != nullptr; }
+
+  class ScopedTimer {
+   public:
+    explicit ScopedTimer(Stage st) : stage_(st), active_(tls_slot() != nullptr) {
+      if (active_) {
+        start_ns_ = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+      }
+    }
+    ~ScopedTimer() {
+      if (!active_) return;
+      uint64_t now_ns = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count());
+      if (now_ns > start_ns_) {
+        add(stage_, (now_ns - start_ns_) / 1000ULL);
+      }
+    }
+    ScopedTimer(const ScopedTimer &) = delete;
+    ScopedTimer &operator=(const ScopedTimer &) = delete;
+
+   private:
+    Stage stage_;
+    bool active_ = false;
+    uint64_t start_ns_ = 0;
+  };
+
+ private:
+  static AccessLogStageBreakdown *&tls_slot() {
+    thread_local AccessLogStageBreakdown *slot = nullptr;
+    return slot;
+  }
+  static uint64_t &pending_queue_us() {
+    thread_local uint64_t q = 0;
+    return q;
+  }
+};
+
 // Time-bounded on-demand FUSE access log & multi-stage AccessLogTrace JSONL v2
 // (inspired by TosFuse AccessLog + ByteFuse multi-stage trace).
 // Zero overhead on the hot path when inactive (single relaxed atomic load).
@@ -125,9 +268,13 @@ class FuseAccessLog {
   }
 
   // Optional async JSONL file sink with bounded queue (default 64 MiB).
+  // P29 (P0-16): Serialize enable/disable lifecycle with `sink_lifecycle_mu_`
+  // so concurrent `cd-accesslog file` toggles can never overwrite a joinable
+  // `sink_thread_` (std::terminate) or leak FDs!
   bool enable_async_file_sink(const std::string &path,
                               size_t max_queue_bytes = kDefaultAsyncQueueBytes) {
-    disable_async_file_sink();
+    std::lock_guard<std::mutex> life_lk(sink_lifecycle_mu_);
+    disable_async_file_sink_locked();
     if (path.empty()) return false;
     int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
                     0600);
@@ -143,22 +290,8 @@ class FuseAccessLog {
   }
 
   void disable_async_file_sink() {
-    std::thread th;
-    {
-      std::lock_guard<std::mutex> lk(sink_mu_);
-      sink_active_.store(false, std::memory_order_release);
-      sink_stop_ = true;
-      sink_cv_.notify_all();
-      th = std::move(sink_thread_);
-    }
-    if (th.joinable()) th.join();
-    std::lock_guard<std::mutex> lk(sink_mu_);
-    if (sink_fd_ >= 0) {
-      ::close(sink_fd_);
-      sink_fd_ = -1;
-    }
-    sink_queue_.clear();
-    sink_queued_bytes_ = 0;
+    std::lock_guard<std::mutex> life_lk(sink_lifecycle_mu_);
+    disable_async_file_sink_locked();
   }
 
   bool wait_drained(uint64_t timeout_ms = 2000) {
@@ -363,6 +496,25 @@ class FuseAccessLog {
             .count());
   }
 
+  void disable_async_file_sink_locked() {
+    std::thread th;
+    {
+      std::lock_guard<std::mutex> lk(sink_mu_);
+      sink_active_.store(false, std::memory_order_release);
+      sink_stop_ = true;
+      sink_cv_.notify_all();
+      th = std::move(sink_thread_);
+    }
+    if (th.joinable()) th.join();
+    std::lock_guard<std::mutex> lk(sink_mu_);
+    if (sink_fd_ >= 0) {
+      ::close(sink_fd_);
+      sink_fd_ = -1;
+    }
+    sink_queue_.clear();
+    sink_queued_bytes_ = 0;
+  }
+
   void sink_loop() {
     while (true) {
       std::string batch;
@@ -412,6 +564,7 @@ class FuseAccessLog {
 
   std::atomic<bool> sink_active_{false};
   std::atomic<uint64_t> sink_dropped_{0};
+  std::mutex sink_lifecycle_mu_;
   mutable std::mutex sink_mu_;
   std::condition_variable sink_cv_;
   std::condition_variable sink_drained_cv_;

@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 #include "common/logger.h"
 
@@ -152,9 +153,11 @@ bool MmapPersistSlotTable::validate_copy(const SlotCopy &c) {
 void MmapPersistSlotTable::write_copy(SlotCopy *dst, uint64_t next_seq,
                                       uint32_t flags,
                                       const PersistedNodeRecord &rec) {
-  // Invalidate target copy while mutating so a crash mid-copy is never seen as
-  // a valid newer sequence.
-  __atomic_store_n(&dst->seq, 0ULL, __ATOMIC_RELEASE);
+  // P33-15 (ByteFuse mmap_persist_store.cc:272-273): Use seq_cst store + fence
+  // when invalidating target copy before writing payload bytes so weak-memory
+  // architectures (ARM64) can never reorder payload writes ahead of seq = 0!
+  __atomic_store_n(&dst->seq, 0ULL, __ATOMIC_SEQ_CST);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   dst->nodeid = rec.nodeid;
   dst->parent_nodeid = rec.parent_nodeid;
   dst->size = rec.size;
@@ -201,6 +204,11 @@ int MmapPersistSlotTable::open_or_create(const std::string &file_path,
   std::lock_guard<std::mutex> lk(mu_);
   if (base_ != nullptr) return -EBUSY;
   if (file_path.empty() || slot_count == 0) return -EINVAL;
+  // P29 (P0-14): Guard against size_t multiplication overflow on slot_count.
+  if (slot_count >
+      (std::numeric_limits<size_t>::max() - kHeaderBytes) / kSlotPairBytes) {
+    return -EOVERFLOW;
+  }
 
   size_t slash = file_path.rfind('/');
   if (slash != std::string::npos && slash > 0) {
@@ -208,12 +216,14 @@ int MmapPersistSlotTable::open_or_create(const std::string &file_path,
     ::mkdir(pdir.c_str(), 0700);
   }
 
-  int fd = ::open(file_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  // P29 (P0-14): Use O_NOFOLLOW and verify regular file to block symlink attacks.
+  int fd = ::open(file_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
+                  0600);
   if (fd < 0) return -errno;
 
   struct stat st {};
-  if (::fstat(fd, &st) != 0) {
-    int e = -errno;
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    int e = (errno != 0) ? -errno : -EINVAL;
     ::close(fd);
     return e;
   }
@@ -224,11 +234,12 @@ int MmapPersistSlotTable::open_or_create(const std::string &file_path,
   size_t eff_slots = slot_count;
   if (static_cast<size_t>(st.st_size) >= kHeaderBytes + kSlotPairBytes) {
     Header tmp{};
+    const uint64_t max_slots_in_file =
+        (static_cast<uint64_t>(st.st_size) - kHeaderBytes) / kSlotPairBytes;
     if (::pread(fd, &tmp, sizeof(tmp), 0) == static_cast<ssize_t>(sizeof(tmp)) &&
         std::memcmp(tmp.magic, kMagic, 8) == 0 &&
         tmp.slot_stride == kSlotPairBytes && tmp.slot_count > 0 &&
-        static_cast<size_t>(st.st_size) >=
-            kHeaderBytes + tmp.slot_count * kSlotPairBytes) {
+        tmp.slot_count <= max_slots_in_file) {
       if (tmp.format_version == kFormatVersion) {
         existing_valid = true;
         eff_slots = static_cast<size_t>(tmp.slot_count);
@@ -320,16 +331,18 @@ int MmapPersistSlotTable::open_or_create(const std::string &file_path,
       SlotPair *sp = slot_at(i);
       bool v0 = validate_copy(sp->copies[0]);
       bool v1 = validate_copy(sp->copies[1]);
+      // P33-15 (ByteFuse persist_slot_table.cc:134-173): Never copy identical
+      // seq into the sibling slot (breaks A/B parity & equal-seq detection).
+      // Instead invalidate the losing/corrupt copy by zeroing its seq!
       if (v0 && !v1) {
-        sp->copies[1] = sp->copies[0];
+        __atomic_store_n(&sp->copies[1].seq, 0ULL, __ATOMIC_SEQ_CST);
       } else if (v1 && !v0) {
-        sp->copies[0] = sp->copies[1];
+        __atomic_store_n(&sp->copies[0].seq, 0ULL, __ATOMIC_SEQ_CST);
       } else if (v0 && v1) {
-        int winner = (__atomic_load_n(&sp->copies[0].seq, __ATOMIC_ACQUIRE) >=
-                      __atomic_load_n(&sp->copies[1].seq, __ATOMIC_ACQUIRE))
-                         ? 0
-                         : 1;
-        sp->copies[winner ^ 1] = sp->copies[winner];
+        uint64_t q0 = __atomic_load_n(&sp->copies[0].seq, __ATOMIC_ACQUIRE);
+        uint64_t q1 = __atomic_load_n(&sp->copies[1].seq, __ATOMIC_ACQUIRE);
+        int loser = (q0 >= q1) ? 1 : 0;
+        __atomic_store_n(&sp->copies[loser].seq, 0ULL, __ATOMIC_SEQ_CST);
       }
     }
     (void)::msync(base_, mapped_bytes_, MS_SYNC);
@@ -439,14 +452,21 @@ bool MmapPersistSlotTable::upsert(const PersistedNodeRecord &rec) {
   }
 
   SlotPair *sp = slot_at(slot_idx);
-  uint64_t s0 = validate_copy(sp->copies[0])
-                    ? __atomic_load_n(&sp->copies[0].seq, __ATOMIC_ACQUIRE)
-                    : 0;
-  uint64_t s1 = validate_copy(sp->copies[1])
-                    ? __atomic_load_n(&sp->copies[1].seq, __ATOMIC_ACQUIRE)
-                    : 0;
-  uint64_t next_seq = std::max(s0, s1) + 1;
-  SlotCopy *target = &sp->copies[next_seq & 1u];
+  const bool v0 = validate_copy(sp->copies[0]);
+  const bool v1 = validate_copy(sp->copies[1]);
+  uint64_t s0 = v0 ? __atomic_load_n(&sp->copies[0].seq, __ATOMIC_ACQUIRE) : 0;
+  uint64_t s1 = v1 ? __atomic_load_n(&sp->copies[1].seq, __ATOMIC_ACQUIRE) : 0;
+  constexpr uint64_t kMaxReusableSeq = UINT64_MAX - 1ULL;
+  uint64_t cur_max = std::max(s0, s1);
+  if (cur_max >= kMaxReusableSeq) return false;
+  // P33-15 (ByteFuse persist_slot_table.cc:134-173): Always write to the
+  // inactive sibling (`1 - current`), NEVER overwrite the active winner even
+  // if parity drifted after a crash/upgrade.
+  uint64_t next_seq = cur_max + 1;
+  int current_idx = (v0 && (!v1 || s0 >= s1)) ? 0 : (v1 ? 1 : 0);
+  int target_idx =
+      (v0 || v1) ? (1 - current_idx) : static_cast<int>(next_seq & 1ULL);
+  SlotCopy *target = &sp->copies[target_idx];
 
   uint32_t flags = kFlagActive | (rec.is_dir ? kFlagDir : 0u) |
                    (rec.is_hidden ? kFlagHidden : 0u);
@@ -470,15 +490,16 @@ bool MmapPersistSlotTable::remove_by_path(const std::string &path) {
   path_to_slot_.erase(it);
 
   SlotPair *sp = slot_at(slot_idx);
-  uint64_t s0 = validate_copy(sp->copies[0])
-                    ? __atomic_load_n(&sp->copies[0].seq, __ATOMIC_ACQUIRE)
-                    : 0;
-  uint64_t s1 = validate_copy(sp->copies[1])
-                    ? __atomic_load_n(&sp->copies[1].seq, __ATOMIC_ACQUIRE)
-                    : 0;
+  const bool v0 = validate_copy(sp->copies[0]);
+  const bool v1 = validate_copy(sp->copies[1]);
+  uint64_t s0 = v0 ? __atomic_load_n(&sp->copies[0].seq, __ATOMIC_ACQUIRE) : 0;
+  uint64_t s1 = v1 ? __atomic_load_n(&sp->copies[1].seq, __ATOMIC_ACQUIRE) : 0;
   uint64_t next_seq = std::max(s0, s1) + 1;
+  int current_idx = (v0 && (!v1 || s0 >= s1)) ? 0 : (v1 ? 1 : 0);
+  int target_idx =
+      (v0 || v1) ? (1 - current_idx) : static_cast<int>(next_seq & 1ULL);
   PersistedNodeRecord empty_rec;
-  write_copy(&sp->copies[next_seq & 1u], next_seq, /*flags=*/0, empty_rec);
+  write_copy(&sp->copies[target_idx], next_seq, /*flags=*/0, empty_rec);
   free_slots_.push_back(slot_idx);
   return true;
 }

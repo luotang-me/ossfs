@@ -21,7 +21,16 @@
 #include <sys/stat.h>
 
 #include <functional>
+#include <map>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
 
+#include "common/fast_init_probe.h"
+#include "common/hazard_cred.h"
+#include "common/remote_fast_fail.h"
+#include "oss/clouddrive/cd_hardlink.h"
 #include "obj_store.h"
 #include "oss_patched.h"
 
@@ -30,6 +39,37 @@ namespace OssFileSystem {
 using namespace photon::objstore_from_photon;
 
 class RawObjHandle;
+
+// P33-9: Process/mount-shared state across all per-vCPU OssStore instances so
+// round-robin RPC dispatch never splits xattrs, hardlink aliases, multipart
+// tracking (ambiguous-complete + CopySourceIfMatch), credentials, or circuit
+// breaker state across `obj_stores[0..N-1]`.
+struct OssStoreSharedState {
+  struct MpuTrackInfo {
+    std::string path;
+    std::string copy_source_if_match_etag;
+    std::map<int, uint64_t> part_sizes;
+  };
+
+  explicit OssStoreSharedState(uint64_t fast_fail_sec = 0) {
+    fast_fail.configure(fast_fail_sec * 1000ULL);
+  }
+
+  std::mutex mpu_track_mu;
+  std::unordered_map<void *, MpuTrackInfo> mpu_tracks;
+  RemoteFastFail fast_fail;
+  HazardCredentialStore hazard_creds;
+  clouddrive::HardlinkRegistry hardlink_reg;
+  mutable std::shared_mutex xattr_mu;
+  std::unordered_map<std::string, std::map<std::string, std::string>>
+      object_xattrs;
+  PrefixPreparationDeadlineQueue prefix_deadline_queue;
+};
+
+inline std::shared_ptr<OssStoreSharedState> create_oss_store_shared_state(
+    uint64_t fast_fail_sec = 0) {
+  return std::make_shared<OssStoreSharedState>(fast_fail_sec);
+}
 
 //
 // OssStore implements IObjStore for OSS object store backend.
@@ -124,6 +164,16 @@ class OssStore : public IObjStore {
   int upload_part_copy(void *context, off_t offset, size_t count,
                        int part_number, uint64_t *crc64_out = nullptr) override;
 
+  // P31 + P33-5: Associates an expected source ETag (`CopySourceIfMatch` guard)
+  // with an active multipart upload context in shared state across all vCPUs.
+  void set_mpu_copy_source_etag(void *context,
+                                std::string expected_etag) override;
+
+  // P31: Zero-RAM `/dev/zero` sparse streaming object uploader.
+  ssize_t put_zero_object_stream(std::string_view path, size_t size,
+                                 uint64_t *expected_crc64 = nullptr,
+                                 std::string *etag = nullptr);
+
   int complete_multipart_upload(void *context, uint64_t *expected_crc64,
                                 std::string *etag = nullptr) override;
 
@@ -156,19 +206,27 @@ class OssStore : public IObjStore {
     return -ENOTSUP;
   }
 
-  int set_xattr(std::string_view, const char *, const char *, size_t,
-                int) override {
-    return -ENOTSUP;
+  int set_xattr(std::string_view path, const char *name, const char *value,
+                size_t size, int flags) override;
+  int get_xattr(std::string_view path, const char *name, char *value,
+                size_t size) override;
+  int list_xattr(std::string_view path, char *list, size_t size) override;
+  int remove_xattr(std::string_view path, const char *name) override;
+
+  int create_hardlink(std::string_view src_path, std::string_view dst_path,
+                      uint32_t *nlink_out = nullptr) override;
+
+  RemoteFastFail &remote_fast_fail() { return shared_->fast_fail; }
+  const HazardCredentialStore &hazard_creds() const {
+    return shared_->hazard_creds;
   }
-  int get_xattr(std::string_view, const char *, char *, size_t) override {
-    return -ENOTSUP;
+  std::string creds_fingerprint() const;
+  clouddrive::HardlinkRegistry &hardlink_registry() {
+    return shared_->hardlink_reg;
   }
-  int list_xattr(std::string_view, char *, size_t) override {
-    return -ENOTSUP;
-  }
-  int remove_xattr(std::string_view, const char *) override {
-    return -ENOTSUP;
-  }
+  std::shared_ptr<OssStoreSharedState> shared_state() const { return shared_; }
+
+  static constexpr size_t kMaxObjectXattrBudgetBytes = 8192;
 
  private:
   int oss_stat_file(std::string_view path, struct stat *buf, std::string *etag);
@@ -190,6 +248,7 @@ class OssStore : public IObjStore {
   std::unique_ptr<Client> oss_client_;
   std::function<int(uint64_t)> creds_refresh_handler_;
   CredsMeta creds_meta_;
+  std::shared_ptr<OssStoreSharedState> shared_;
 };
 
 IObjStore *new_oss_store(const char *key, const char *key_secret,

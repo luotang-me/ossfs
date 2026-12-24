@@ -126,6 +126,7 @@ DirChildren::~DirChildren() {
 }
 
 Inode *DirChildren::find(std::string_view name) const {
+  std::lock_guard<std::mutex> lk(mu_);
   size_t i = bucketed() ? bucket_of(hash_name(name), nbuckets_) : 0;
   for (Inode *e = chain_head(i); e != nullptr; e = e->child_next) {
     if (e->name == name) return e;
@@ -134,6 +135,7 @@ Inode *DirChildren::find(std::string_view name) const {
 }
 
 void DirChildren::insert_replace(Inode *inode) {
+  std::lock_guard<std::mutex> lk(mu_);
   Inode **slot = find_slot(inode->name);
   if (*slot == inode) return;
   if (*slot != nullptr) detach(slot);
@@ -141,12 +143,14 @@ void DirChildren::insert_replace(Inode *inode) {
 }
 
 void DirChildren::insert_unique(Inode *inode) {
+  std::lock_guard<std::mutex> lk(mu_);
   Inode **slot = find_slot(inode->name);
   if (*slot != nullptr) return;
   attach(slot, inode);
 }
 
 void DirChildren::erase(std::string_view name, uint64_t nodeid) {
+  std::lock_guard<std::mutex> lk(mu_);
   Inode **slot = find_slot(name);
   if (*slot == nullptr || (*slot)->nodeid != nodeid) return;
   detach(slot);
@@ -310,7 +314,7 @@ bool DirInode::can_be_invalidated() const {
   // inode->children is empty here and if not, we will delete the paren_inode's
   // later recursively.
   return lookup_cnt == 0 && ref_ctr == 0 && children.empty() &&
-         alias_children.empty();
+         alias_children_empty();
 }
 
 bool DirInode::is_dir_empty(std::string *child_name) const {
@@ -322,6 +326,7 @@ bool DirInode::is_dir_empty(std::string *child_name) const {
     if (child_name) child_name->assign(live->name);
     return false;
   }
+  std::lock_guard<std::mutex> lk(alias_mu);
   for (const auto &kv : alias_children) {
     if (kv.second && !kv.second->is_stale) {
       if (child_name) child_name->assign(kv.first);
@@ -334,6 +339,7 @@ bool DirInode::is_dir_empty(std::string *child_name) const {
 Inode *DirInode::find_child_node(std::string_view name) const {
   Inode *c = children.find(name);
   if (c != nullptr) return c;
+  std::lock_guard<std::mutex> lk(alias_mu);
   if (!alias_children.empty()) {
     auto it = alias_children.find(std::string(name));
     if (it != alias_children.end()) return it->second;
@@ -345,6 +351,7 @@ Inode *DirInode::find_child_node(std::string_view name) const {
 // never holds an inode whose name no longer matches its list/bucket position.
 void DirInode::erase_child_node(std::string_view name, const uint64_t nodeid) {
   children.erase(name, nodeid);
+  std::lock_guard<std::mutex> lk(alias_mu);
   if (!alias_children.empty()) {
     auto it = alias_children.find(std::string(name));
     if (it != alias_children.end() && it->second &&

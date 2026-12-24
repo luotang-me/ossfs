@@ -147,7 +147,8 @@ class BlockCacheStore : public ICacheStore {
     unlock_blocks(range_buffer.offset, range_buffer.count, evict);
   }
 
-  void update_retention_range(BlockCacheHandle *h, off_t offset, size_t count);
+  void update_retention_range(BlockCacheHandle *h, off_t offset, size_t count,
+                              bool retain_nonseq = false);
 
   void clear_retention_range(BlockCacheHandle *h) {
     retention_manager_.remove_range(h);
@@ -254,14 +255,17 @@ struct BlockCacheHandle : public CacheHandle {
     static_cast<BlockCacheStore *>(cache_store)->clear_retention_range(this);
   }
 
-  void on_read_success(off_t offset, size_t prefetch_buffer_size) override {
+  void on_read_success(off_t offset, size_t prefetch_buffer_size,
+                       bool retain_nonseq = false) override {
     static_cast<BlockCacheStore *>(cache_store)
-        ->update_retention_range(this, offset, prefetch_buffer_size);
+        ->update_retention_range(this, offset, prefetch_buffer_size,
+                                 retain_nonseq);
   }
 
  private:
   int64_t retention_index = -1;
 
+  friend class BlockCacheStore;
   friend class BlockCacheStore::RetentionManager;
 };
 

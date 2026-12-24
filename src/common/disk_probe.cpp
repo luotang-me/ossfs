@@ -17,11 +17,15 @@
 #include "disk_probe.h"
 
 #include <fcntl.h>
+#include <photon/thread/thread.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
+#include <limits>
 
 namespace OssFileSystem {
 
@@ -42,32 +46,34 @@ bool DiskQuotaProbeService::is_abnormal_locked(const CachedEntry &e,
 bool DiskQuotaProbeService::probe_with_pinned_fd(const std::string &path,
                                                  int *pinned_fd,
                                                  uint64_t *dev_id_out,
+                                                 unsigned long *fs_magic_out,
                                                  uint64_t *total,
                                                  uint64_t *avail) {
   int fd = (pinned_fd && *pinned_fd >= 0) ? *pinned_fd : -1;
   bool opened_here = false;
   if (fd < 0) {
-    fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return false;
     opened_here = true;
   }
   struct stat st {};
   struct statvfs svfs {};
+  struct statfs sfs {};
   int sr = ::fstat(fd, &st);
   int vr = (sr == 0) ? ::fstatvfs(fd, &svfs) : -1;
-  if (sr != 0 || vr != 0) {
+  int fr_rc = (vr == 0) ? ::fstatfs(fd, &sfs) : -1;
+  if (sr != 0 || vr != 0 || fr_rc != 0) {
     if (opened_here) {
       ::close(fd);
     } else if (pinned_fd) {
       ::close(fd);
       *pinned_fd = -1;
-      // Retry once with a freshly opened O_DIRECTORY fd in case directory was
-      // recreated or remounted.
-      fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
       if (fd < 0) return false;
       sr = ::fstat(fd, &st);
       vr = (sr == 0) ? ::fstatvfs(fd, &svfs) : -1;
-      if (sr != 0 || vr != 0) {
+      fr_rc = (vr == 0) ? ::fstatfs(fd, &sfs) : -1;
+      if (sr != 0 || vr != 0 || fr_rc != 0) {
         ::close(fd);
         return false;
       }
@@ -83,9 +89,17 @@ bool DiskQuotaProbeService::probe_with_pinned_fd(const std::string &path,
     }
   }
   if (dev_id_out) *dev_id_out = static_cast<uint64_t>(st.st_dev);
+  if (fs_magic_out) *fs_magic_out = static_cast<unsigned long>(sfs.f_type);
   uint64_t fr = svfs.f_frsize > 0 ? svfs.f_frsize : svfs.f_bsize;
-  *total = static_cast<uint64_t>(svfs.f_blocks) * fr;
-  *avail = static_cast<uint64_t>(svfs.f_bavail) * fr;
+  auto sat_mul = [](uint64_t a, uint64_t b) -> uint64_t {
+    if (a == 0 || b == 0) return 0;
+    unsigned __int128 p = static_cast<unsigned __int128>(a) * b;
+    return p > std::numeric_limits<uint64_t>::max()
+               ? std::numeric_limits<uint64_t>::max()
+               : static_cast<uint64_t>(p);
+  };
+  *total = sat_mul(static_cast<uint64_t>(svfs.f_blocks), fr);
+  *avail = sat_mul(static_cast<uint64_t>(svfs.f_bavail), fr);
   return true;
 }
 
@@ -165,6 +179,7 @@ void DiskQuotaProbeService::run_single_probe(const std::shared_ptr<State> &st,
   uint64_t total = 0;
   uint64_t avail = 0;
   uint64_t dev_id = 0;
+  unsigned long fs_magic = 0;
   st->probe_runs.fetch_add(1, std::memory_order_relaxed);
   bool ok = false;
   if (st->using_custom_probe && st->probe_fn) {
@@ -172,7 +187,7 @@ void DiskQuotaProbeService::run_single_probe(const std::shared_ptr<State> &st,
   } else {
     ok = probe_with_pinned_fd(target.dir_path,
                               on_main_worker ? &pinned_fd : nullptr, &dev_id,
-                              &total, &avail);
+                              &fs_magic, &total, &avail);
   }
   uint64_t now = steady_now_ms();
 
@@ -202,6 +217,7 @@ void DiskQuotaProbeService::run_single_probe(const std::shared_ptr<State> &st,
       e.avail_bytes = avail;
       e.updated_ms = now;
       e.valid = true;
+      if (fs_magic != 0) e.fs_magic = fs_magic;
       if (dev_id != 0) {
         e.dev_id = dev_id;
         st->dev_to_primary_key[dev_id] = target.cache_key;
@@ -213,6 +229,7 @@ void DiskQuotaProbeService::run_single_probe(const std::shared_ptr<State> &st,
             kv.second.updated_ms = now;
             kv.second.valid = true;
             kv.second.last_ok = true;
+            if (fs_magic != 0) kv.second.fs_magic = fs_magic;
           }
         }
       }
@@ -265,10 +282,24 @@ DiskProbeResult DiskQuotaProbeService::probe(const std::string &dir_path,
   const std::string ckey = "path:" + dir_path;
   std::unique_lock<std::mutex> lk(state_->mu);
   auto &ent = state_->cache[ckey];
+  static constexpr unsigned long kFuseSuperMagic = 0x65735546UL;
+  static constexpr unsigned long kTmpfsSuperMagic = 0x01021994UL;
+  auto make_res = [](const CachedEntry &ce, bool abnormal, bool from_cache) {
+    DiskProbeResult r;
+    r.total_bytes = ce.total_bytes;
+    r.avail_bytes = ce.avail_bytes;
+    r.dev_id = ce.dev_id;
+    r.fs_magic = ce.fs_magic;
+    r.is_fuse_fs = (ce.fs_magic == kFuseSuperMagic);
+    r.is_tmpfs = (ce.fs_magic == kTmpfsSuperMagic);
+    r.abnormal = abnormal;
+    r.from_cache = from_cache;
+    return r;
+  };
   if (!force_refresh && ent.valid &&
       now - ent.updated_ms <= state_->cache_ttl_ms) {
     state_->cache_hits.fetch_add(1, std::memory_order_relaxed);
-    return DiskProbeResult{ent.total_bytes, ent.avail_bytes, false, true};
+    return make_res(ent, false, true);
   }
   // If this path shares a known st_dev with a sibling already refreshed within
   // TTL, serve immediately with zero syscall!
@@ -281,9 +312,10 @@ DiskProbeResult DiskQuotaProbeService::probe(const std::string &dir_path,
         ent.total_bytes = pit->second.total_bytes;
         ent.avail_bytes = pit->second.avail_bytes;
         ent.updated_ms = pit->second.updated_ms;
+        ent.fs_magic = pit->second.fs_magic;
         ent.valid = true;
         state_->cache_hits.fetch_add(1, std::memory_order_relaxed);
-        return DiskProbeResult{ent.total_bytes, ent.avail_bytes, false, true};
+        return make_res(ent, false, true);
       }
     }
   }
@@ -292,23 +324,30 @@ DiskProbeResult DiskQuotaProbeService::probe(const std::string &dir_path,
   if (is_abnormal_locked(ent, now, state_->timeout_ms)) {
     state_->abnormal_count.fetch_add(1, std::memory_order_relaxed);
     if (ent.valid) {
-      return DiskProbeResult{ent.total_bytes, ent.avail_bytes, true, true};
+      return make_res(ent, true, true);
     }
-    return DiskProbeResult{kConservativeFallbackAvailBytes,
-                           kConservativeFallbackAvailBytes, true, false};
+    DiskProbeResult fb;
+    fb.total_bytes = kConservativeFallbackAvailBytes;
+    fb.avail_bytes = kConservativeFallbackAvailBytes;
+    fb.abnormal = true;
+    fb.from_cache = false;
+    return fb;
   }
 
   bool spawn_escape_thread = false;
   if (!ent.inflight) {
     ent.inflight = true;
     ent.io_started_ms = now;
-    // If the main probe worker is currently stuck on a DIFFERENT hung mount,
-    // dispatch this healthy path on a detached one-shot helper thread so one
-    // dead NFS/NVMe mount never starves healthy devices!
+    // P29 (P0-15): Whenever the main probe worker is busy on a DIFFERENT path
+    // (which may be a hung NFS/NVMe mount), dispatch immediately on a one-shot
+    // helper thread if the main worker has been busy at all (>= 25ms or
+    // >= timeout_ms/8) so a hung disk NEVER poisons or starves a healthy disk!
+    const uint64_t escape_thresh_ms =
+        std::min<uint64_t>(25ULL, std::max<uint64_t>(1ULL, state_->timeout_ms / 8));
     if (state_->worker_busy && state_->worker_busy_key != ckey &&
         state_->worker_busy_since_ms > 0 &&
         now >= state_->worker_busy_since_ms &&
-        (now - state_->worker_busy_since_ms) >= state_->timeout_ms / 2) {
+        (now - state_->worker_busy_since_ms) >= escape_thresh_ms) {
       spawn_escape_thread = true;
     } else {
       state_->pending_queue.push_back(PendingReq{ckey, dir_path});
@@ -327,30 +366,101 @@ DiskProbeResult DiskQuotaProbeService::probe(const std::string &dir_path,
     lk.lock();
   }
 
-  const bool completed = state_->done_cv.wait_for(
-      lk, std::chrono::milliseconds(state_->timeout_ms), [&]() {
-        if (state_->stopping) return true;
-        auto it = state_->cache.find(ckey);
-        if (it == state_->cache.end()) return true;
-        return !it->second.inflight && it->second.generation != start_gen;
-      });
+  auto is_done_locked = [&]() -> bool {
+    if (state_->stopping) return true;
+    auto it = state_->cache.find(ckey);
+    if (it == state_->cache.end()) return true;
+    return !it->second.inflight && it->second.generation != start_gen;
+  };
+
+  // P29 (P0-15): Wait cooperatively via photon::thread_usleep when called
+  // from a Photon fiber so OS vCPU threads never block on disk probes!
+  // Also rescue queued requests onto an escape helper thread if the main
+  // worker stalls on a different hung path mid-wait.
+  const uint64_t wait_deadline_ms = steady_now_ms() + state_->timeout_ms;
+  bool escaped_mid_wait = spawn_escape_thread;
+  bool completed = is_done_locked();
+  while (!completed) {
+    const uint64_t cur_now = steady_now_ms();
+    if (cur_now >= wait_deadline_ms) break;
+    if (!escaped_mid_wait && state_->worker_busy &&
+        state_->worker_busy_key != ckey) {
+      // Remove from pending_queue if still queued behind a hung disk and run
+      // immediately on an escape thread!
+      bool pulled = false;
+      for (auto qit = state_->pending_queue.begin();
+           qit != state_->pending_queue.end(); ++qit) {
+        if (qit->cache_key == ckey) {
+          state_->pending_queue.erase(qit);
+          pulled = true;
+          break;
+        }
+      }
+      if (pulled) {
+        escaped_mid_wait = true;
+        auto st = state_;
+        PendingReq req{ckey, dir_path};
+        lk.unlock();
+        std::thread([st = std::move(st), req = std::move(req)]() {
+          run_single_probe(st, req, /*on_main_worker=*/false);
+        }).detach();
+        lk.lock();
+        completed = is_done_locked();
+        if (completed) break;
+      }
+    }
+    const uint64_t rem_ms = wait_deadline_ms - cur_now;
+    const uint64_t slice_ms = std::min<uint64_t>(rem_ms, 20ULL);
+    if (photon::CURRENT != nullptr) {
+      lk.unlock();
+      photon::thread_usleep(std::min<uint64_t>(slice_ms * 1000ULL, 5000ULL));
+      lk.lock();
+      completed = is_done_locked();
+    } else {
+      completed = state_->done_cv.wait_for(
+          lk, std::chrono::milliseconds(slice_ms), is_done_locked);
+    }
+  }
 
   auto it = state_->cache.find(ckey);
   if (completed && it != state_->cache.end() && it->second.valid &&
       it->second.last_ok &&
       steady_now_ms() - it->second.updated_ms <=
           state_->cache_ttl_ms + state_->timeout_ms) {
-    return DiskProbeResult{it->second.total_bytes, it->second.avail_bytes,
-                           false, false};
+    return make_res(it->second, false, false);
   }
 
   state_->abnormal_count.fetch_add(1, std::memory_order_relaxed);
   if (it != state_->cache.end() && it->second.valid) {
-    return DiskProbeResult{it->second.total_bytes, it->second.avail_bytes, true,
-                           true};
+    return make_res(it->second, true, true);
   }
-  return DiskProbeResult{kConservativeFallbackAvailBytes,
-                         kConservativeFallbackAvailBytes, true, false};
+  DiskProbeResult fb;
+  fb.total_bytes = kConservativeFallbackAvailBytes;
+  fb.avail_bytes = kConservativeFallbackAvailBytes;
+  fb.abnormal = true;
+  fb.from_cache = false;
+  return fb;
+}
+
+size_t DiskQuotaProbeService::release_idle_fds(uint64_t max_idle_ms) {
+  const uint64_t now = steady_now_ms();
+  std::vector<int> fds_to_close;
+  {
+    std::lock_guard<std::mutex> lk(state_->mu);
+    for (auto &kv : state_->cache) {
+      auto &e = kv.second;
+      if (e.dir_fd >= 0 && !e.inflight &&
+          (max_idle_ms == 0 ||
+           (now >= e.updated_ms && (now - e.updated_ms) >= max_idle_ms))) {
+        fds_to_close.push_back(e.dir_fd);
+        e.dir_fd = -1;
+      }
+    }
+  }
+  for (int fd : fds_to_close) {
+    ::close(fd);
+  }
+  return fds_to_close.size();
 }
 
 }  // namespace OssFileSystem

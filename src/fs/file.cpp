@@ -38,22 +38,99 @@ OssFileHandle::OssFileHandle(OssFs *fs, std::string_view path, FileInode *inode,
   RELEASE_ASSERT(reader_ != nullptr);
 }
 
+int OssFileHandle::fsync() {
+  int r = fdatasync();
+  if (r < 0) return r;
+  // P33-10: POSIX fsync(2) must also flush queued async metadata writeback
+  // (chmod/chown/utimens/xattr) for this file path.
+  auto ref = fs_->get_inode_ref(inode_->nodeid,
+                                OssFs::InodeRefPathType::kPathTypeRead);
+  if (ref.inode) {
+    DEFER(fs_->return_inode_ref(ref));
+    if (!ref.inode_path.empty()) {
+      int dr = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, drain_metadata_writeback,
+                                              ref.inode_path);
+      if (dr < 0 && dr != -ENOSYS && dr != -ENOTSUP) return dr;
+    }
+  }
+  return 0;
+}
+
 int OssFileHandle::fdatasync() {
   if (writer_ == nullptr) return 0;
+
+  // P34-3: Fast-path clean fdatasync under shared inode_lock (zero writer
+  // exclusion on clean reads), and coalesce concurrent fdatasync() calls
+  // sharing a RandomWriteContext so redundant serial WAN flushes are skipped.
+  RandomWriteContext *coalesce_ctx = nullptr;
+  {
+    std::shared_lock<std::shared_mutex> sl(inode_->inode_lock);
+    const bool pt_active = (fs_->write_mode() == WriteMode::Random &&
+                            inode_->rw_ctx != nullptr &&
+                            inode_->rw_ctx->write_passthrough_active);
+    if (!inode_->is_dirty && !inode_->pending_create && !pt_active &&
+        !writer_->get_is_dirty()) {
+      return 0;
+    }
+    if (fs_->write_mode() == WriteMode::Random && inode_->rw_ctx != nullptr) {
+      coalesce_ctx = inode_->rw_ctx;
+    }
+  }
 
   auto ref = fs_->get_inode_ref(inode_->nodeid,
                                 OssFs::InodeRefPathType::kPathTypeRead);
   DEFER(fs_->return_inode_ref(ref));
 
+  if (coalesce_ctx != nullptr) {
+    bool waited = false;
+    int coalesced_err = 0;
+    {
+      std::unique_lock<std::mutex> fl(coalesce_ctx->flush_mu);
+      if (coalesce_ctx->flush_in_progress) {
+        const uint64_t target_gen = coalesce_ctx->flush_gen;
+        coalesce_ctx->flush_cv.wait(fl, [&]() {
+          return !coalesce_ctx->flush_in_progress ||
+                 coalesce_ctx->flush_gen != target_gen;
+        });
+        coalesced_err = coalesce_ctx->last_flush_err;
+        waited = true;
+      }
+    }
+    if (waited) {
+      std::shared_lock<std::shared_mutex> sl(inode_->inode_lock);
+      const bool pt_active = (inode_->rw_ctx != nullptr &&
+                              inode_->rw_ctx->write_passthrough_active);
+      if (!inode_->is_dirty && !inode_->pending_create && !pt_active &&
+          !writer_->get_is_dirty()) {
+        return coalesced_err;
+      }
+    }
+  }
+
   // We don't care whether the inode is stale or not here as if
   // the inode is stale, we will not flush any data anyway.
   std::unique_lock<std::shared_mutex> l(inode_->inode_lock);
-  if (fs_->write_mode() == WriteMode::Random && inode_->rw_ctx != nullptr &&
-      !ref.inode_path.empty() &&
-      inode_->rw_ctx->upload_path != ref.inode_path) {
-    inode_->rw_ctx->upload_path = ref.inode_path;
+  RandomWriteContext *active_ctx =
+      (fs_->write_mode() == WriteMode::Random) ? inode_->rw_ctx : nullptr;
+  if (active_ctx != nullptr && !ref.inode_path.empty() &&
+      active_ctx->upload_path != ref.inode_path) {
+    active_ctx->upload_path = ref.inode_path;
   }
-  return fdatasync_lock_held();
+  if (active_ctx != nullptr) {
+    std::lock_guard<std::mutex> fl(active_ctx->flush_mu);
+    active_ctx->flush_in_progress = true;
+  }
+  int r = fdatasync_lock_held();
+  if (active_ctx != nullptr) {
+    {
+      std::lock_guard<std::mutex> fl(active_ctx->flush_mu);
+      active_ctx->flush_in_progress = false;
+      active_ctx->last_flush_err = r;
+      active_ctx->flush_gen++;
+    }
+    active_ctx->flush_cv.notify_all();
+  }
+  return r;
 }
 
 void OssFileHandle::close_reader() {

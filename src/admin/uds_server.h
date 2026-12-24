@@ -18,12 +18,23 @@
 
 #include <photon/net/socket.h>
 
+#include <cstdint>
 #include <functional>
+#include <string>
+#include <string_view>
 
 namespace OssFileSystem {
 namespace Admin {
 
 std::string generate_uds_path_from_pid(pid_t pid);
+
+// P31: Adaptive UDS read timeout (>= 30s default, 60s for slow diagnostics).
+uint64_t compute_uds_read_timeout_us(std::string_view action);
+
+// P31: Auto-discovers the single active ossfs2 UDS socket in `dir` when `--pid`
+// is omitted (returns empty string if 0 or >1 live daemons exist).
+std::string discover_single_daemon_uds_path(
+    const std::string &dir = "/run/ossfs2");
 
 void send_uds_request(const std::string &uds_path, const std::string &action,
                       const std::string &additional_param, std::string &output);

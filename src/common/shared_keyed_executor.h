@@ -34,6 +34,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace OssFileSystem {
@@ -56,8 +57,12 @@ class SharedKeyedExecutor {
   };
 
   explicit SharedKeyedExecutor(size_t num_workers = 4,
-                               size_t max_inflight_per_key = 4)
-      : max_inflight_per_key_(std::max<size_t>(1, max_inflight_per_key)) {
+                               size_t max_inflight_per_key = 4,
+                               std::function<void()> on_worker_start = nullptr,
+                               std::function<void()> on_worker_exit = nullptr)
+      : max_inflight_per_key_(std::max<size_t>(1, max_inflight_per_key)),
+        on_worker_start_(std::move(on_worker_start)),
+        on_worker_exit_(std::move(on_worker_exit)) {
     const size_t nw = std::max<size_t>(1, num_workers);
     workers_.reserve(nw);
     for (size_t i = 0; i < nw; ++i) {
@@ -72,20 +77,51 @@ class SharedKeyedExecutor {
 
   bool submit(const std::string &key, std::function<void()> task) {
     if (!task) return false;
-    {
+    try {
       std::lock_guard<std::mutex> lk(mu_);
       if (stopping_) return false;
+      if (closed_keys_.count(key) != 0) return false;
       auto &q = queues_[key];
+      const bool need_ring = !q.in_ring;
       q.tasks.push_back(std::move(task));
-      if (!q.in_ring) {
-        q.in_ring = true;
-        rr_ring_.push_back(key);
+      if (need_ring) {
+        try {
+          rr_ring_.push_back(key);
+          q.in_ring = true;
+        } catch (const std::bad_alloc &) {
+          // P33-12 (ByteFuse shared_keyed_executor.h): Roll back task & empty
+          // queue entry atomically on OOM so close_key_and_wait() never hangs.
+          q.tasks.pop_back();
+          if (q.tasks.empty() && q.inflight == 0) {
+            queues_.erase(key);
+          }
+          return false;
+        }
       }
       pending_tasks_++;
       submitted_.fetch_add(1, std::memory_order_relaxed);
+    } catch (const std::bad_alloc &) {
+      return false;
     }
     cv_.notify_one();
     return true;
+  }
+
+  // P29 (P0-1): Rejects new submissions for `key` and waits until all queued
+  // and in-flight tasks for `key` complete (per-mount safe unmount drain).
+  void close_key_and_wait(const std::string &key) {
+    std::unique_lock<std::mutex> lk(mu_);
+    closed_keys_.insert(key);
+    drain_cv_.wait(lk, [&]() {
+      auto it = queues_.find(key);
+      if (it == queues_.end()) return true;
+      return it->second.tasks.empty() && it->second.inflight == 0;
+    });
+  }
+
+  void reopen_key(const std::string &key) {
+    std::lock_guard<std::mutex> lk(mu_);
+    closed_keys_.erase(key);
   }
 
   void drain_all() {
@@ -126,6 +162,24 @@ class SharedKeyedExecutor {
   };
 
   void worker_loop() {
+    if (on_worker_start_) {
+      try {
+        on_worker_start_();
+      } catch (...) {
+      }
+    }
+    struct ExitGuard {
+      const std::function<void()> &fn;
+      ~ExitGuard() {
+        if (fn) {
+          try {
+            fn();
+          } catch (...) {
+          }
+        }
+      }
+    } exit_guard{on_worker_exit_};
+
     while (true) {
       std::string chosen_key;
       std::function<void()> task;
@@ -153,14 +207,22 @@ class SharedKeyedExecutor {
             pending_tasks_--;
             chosen_key = k;
             if (!q.tasks.empty()) {
-              rr_ring_.push_back(std::move(k));
+              try {
+                rr_ring_.push_back(std::move(k));
+              } catch (const std::bad_alloc &) {
+                q.in_ring = false;
+              }
             } else {
               q.in_ring = false;
             }
             break;
           }
           if (!q.tasks.empty()) {
-            rr_ring_.push_back(std::move(k));
+            try {
+              rr_ring_.push_back(std::move(k));
+            } catch (const std::bad_alloc &) {
+              q.in_ring = false;
+            }
           } else {
             q.in_ring = false;
           }
@@ -181,9 +243,14 @@ class SharedKeyedExecutor {
           if (it->second.inflight > 0) it->second.inflight--;
           if (it->second.tasks.empty() && it->second.inflight == 0) {
             queues_.erase(it);
+            drain_cv_.notify_all();
           } else if (!it->second.tasks.empty() && !it->second.in_ring) {
-            it->second.in_ring = true;
-            rr_ring_.push_back(chosen_key);
+            try {
+              rr_ring_.push_back(chosen_key);
+              it->second.in_ring = true;
+            } catch (const std::bad_alloc &) {
+              it->second.in_ring = false;
+            }
           }
         }
         if (pending_tasks_ == 0 && total_inflight_ == 0) {
@@ -206,10 +273,13 @@ class SharedKeyedExecutor {
   }
 
   size_t max_inflight_per_key_;
+  std::function<void()> on_worker_start_;
+  std::function<void()> on_worker_exit_;
   mutable std::mutex mu_;
   std::condition_variable cv_;
   std::condition_variable drain_cv_;
   std::unordered_map<std::string, KeyQueue> queues_;
+  std::unordered_set<std::string> closed_keys_;
   std::deque<std::string> rr_ring_;
   size_t pending_tasks_ = 0;
   size_t total_inflight_ = 0;
@@ -230,8 +300,11 @@ class MountpointQosWorker {
     size_t pending = 0;
   };
 
-  explicit MountpointQosWorker(SharedKeyedExecutor *executor = nullptr)
-      : executor_(executor) {
+  static constexpr size_t kDefaultMaxPending = 8192;
+
+  explicit MountpointQosWorker(SharedKeyedExecutor *executor = nullptr,
+                               size_t max_pending = kDefaultMaxPending)
+      : executor_(executor), max_pending_(max_pending) {
     timer_fd_ = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     epfd_ = ::epoll_create1(EPOLL_CLOEXEC);
@@ -258,59 +331,126 @@ class MountpointQosWorker {
     return inst;
   }
 
-  bool schedule_after_us(uint64_t delay_us, const std::string &mount_key,
-                         std::function<void()> cb) {
-    if (!cb) return false;
+  // Schedules `cb` after `delay_us` and returns a non-zero cancellation handle
+  // (or 0 on failure / OOM / capacity exceeded). If `on_fail` is provided and
+  // scheduling fails (e.g. OOM or queue cap), `on_fail` is invoked rather than
+  // silently dropping the callback.
+  uint64_t schedule_after_us_handle(uint64_t delay_us,
+                                    const std::string &mount_key,
+                                    std::function<void()> cb,
+                                    std::function<void()> on_fail = nullptr) {
+    if (!cb) return 0;
     const uint64_t due_ns = now_ns() + delay_us * 1000ULL;
     bool run_inline = false;
-    {
+    uint64_t handle = 0;
+    try {
       std::lock_guard<std::mutex> lk(mu_);
       if (!running_.load(std::memory_order_acquire) || wake_fd_ < 0) {
         run_inline = true;
       } else {
-        const uint64_t prev_top =
-            heap_.empty() ? UINT64_MAX : heap_.top().due_ns;
-        heap_.push(Item{due_ns, seq_++, mount_key, std::move(cb)});
-        scheduled_.fetch_add(1, std::memory_order_relaxed);
-        if (due_ns < prev_top) {
-          uint64_t one = 1;
-          ssize_t wn = ::write(wake_fd_, &one, sizeof(one));
-          (void)wn;
+        if (max_pending_ > 0 && heap_.size() >= max_pending_) {
+          if (on_fail) {
+            on_fail();
+          } else {
+            run_inline = true;
+          }
+        } else {
+          const uint64_t prev_top =
+              heap_.empty() ? UINT64_MAX : heap_.top().due_ns;
+          handle = seq_++;
+          if (handle == 0) handle = seq_++;
+          heap_.push(Item{due_ns, handle, mount_key, std::move(cb)});
+          scheduled_.fetch_add(1, std::memory_order_relaxed);
+          if (due_ns < prev_top) {
+            uint64_t one = 1;
+            ssize_t wn = ::write(wake_fd_, &one, sizeof(one));
+            (void)wn;
+          }
         }
       }
+    } catch (const std::bad_alloc &) {
+      if (on_fail) {
+        try {
+          on_fail();
+        } catch (...) {
+        }
+      }
+      return 0;
     }
     if (run_inline) {
-      cb();
+      try {
+        cb();
+      } catch (...) {
+      }
+      return 1;
     }
+    return handle;
+  }
+
+  bool schedule_after_us(uint64_t delay_us, const std::string &mount_key,
+                         std::function<void()> cb) {
+    return schedule_after_us_handle(delay_us, mount_key, std::move(cb)) != 0;
+  }
+
+  bool cancel(uint64_t handle) {
+    if (handle == 0) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    cancelled_.insert(handle);
     return true;
   }
 
-  // P26 (P0-8): Flush all queued delayed callbacks immediately and drain the
-  // underlying SharedKeyedExecutor while keeping the singleton worker reusable
-  // (called from ossfs2_destroy() BEFORE fuse_session / fuse_ll_fs teardown so
-  // no delayed FUSE callback can ever UAF freed session state).
+  // P26 (P0-8) + P29 (P0-1): Flush all queued delayed callbacks immediately,
+  // wait for any `due` batch currently being dispatched by `event_loop()`, AND
+  // drain the underlying SharedKeyedExecutor while keeping the worker reusable.
   void flush_due_now_and_drain() {
-    std::vector<Item> pending;
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      while (!heap_.empty()) {
-        pending.push_back(std::move(const_cast<Item &>(heap_.top())));
-        heap_.pop();
-      }
-    }
-    for (auto &it : pending) {
-      if (!it.cb) continue;
-      if (executor_) {
-        executor_->submit(it.mount_key, std::move(it.cb));
-      } else {
-        try {
-          it.cb();
-        } catch (...) {
+    while (true) {
+      std::vector<Item> pending;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        // First wait for any in-flight event_loop() `due` dispatch batch to
+        // finish submitting to executor_ so no item escapes drain_all().
+        dispatch_cv_.wait(lk, [&]() { return event_loop_dispatching_ == 0; });
+        while (!heap_.empty()) {
+          Item it = std::move(const_cast<Item &>(heap_.top()));
+          heap_.pop();
+          if (cancelled_.erase(it.seq) > 0) continue;
+          pending.push_back(std::move(it));
         }
+        if (pending.empty()) break;
+        ++event_loop_dispatching_;
+      }
+      for (auto &it : pending) {
+        if (!it.cb) continue;
+        if (executor_) {
+          if (!executor_->submit(it.mount_key, std::move(it.cb))) {
+            try {
+              if (it.cb) it.cb();
+            } catch (...) {
+            }
+          }
+        } else {
+          try {
+            it.cb();
+          } catch (...) {
+          }
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        --event_loop_dispatching_;
+        if (event_loop_dispatching_ == 0) dispatch_cv_.notify_all();
+      }
+      if (executor_) {
+        executor_->drain_all();
       }
     }
     if (executor_) {
       executor_->drain_all();
+    }
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      dispatch_cv_.wait(lk, [&]() { return event_loop_dispatching_ == 0; });
+      cancelled_.clear();
     }
   }
 
@@ -333,9 +473,14 @@ class MountpointQosWorker {
     {
       std::lock_guard<std::mutex> lk(mu_);
       while (!heap_.empty()) {
-        pending_cbs.push_back(std::move(const_cast<Item &>(heap_.top()).cb));
+        Item it = std::move(const_cast<Item &>(heap_.top()));
         heap_.pop();
+        // P33-12: Never execute cancelled callbacks during shutdown (prevents
+        // UAF and double FUSE replies after FUSE_INTERRUPT / timeout cancel).
+        if (cancelled_.erase(it.seq) > 0) continue;
+        pending_cbs.push_back(std::move(it.cb));
       }
+      cancelled_.clear();
       if (epfd_ >= 0) {
         ::close(epfd_);
         epfd_ = -1;
@@ -354,6 +499,7 @@ class MountpointQosWorker {
     }
     if (executor_) {
       executor_->drain_all();
+      executor_ = nullptr;
     }
   }
 
@@ -409,19 +555,37 @@ class MountpointQosWorker {
         std::lock_guard<std::mutex> lk(mu_);
         const uint64_t now = now_ns();
         while (!heap_.empty() && heap_.top().due_ns <= now) {
-          due.push_back(std::move(const_cast<Item &>(heap_.top())));
+          Item it = std::move(const_cast<Item &>(heap_.top()));
           heap_.pop();
+          if (cancelled_.erase(it.seq) > 0) continue;
+          due.push_back(std::move(it));
+        }
+        if (!due.empty()) {
+          ++event_loop_dispatching_;
         }
         arm_timer_locked();
       }
-      for (auto &it : due) {
-        dispatched_.fetch_add(1, std::memory_order_relaxed);
-        if (executor_) {
-          if (!executor_->submit(it.mount_key, std::move(it.cb))) {
-            // Executor stopped; ignore.
+      if (!due.empty()) {
+        for (auto &it : due) {
+          dispatched_.fetch_add(1, std::memory_order_relaxed);
+          if (executor_) {
+            if (!executor_->submit(it.mount_key, std::move(it.cb))) {
+              try {
+                if (it.cb) it.cb();
+              } catch (...) {
+              }
+            }
+          } else if (it.cb) {
+            try {
+              it.cb();
+            } catch (...) {
+            }
           }
-        } else if (it.cb) {
-          it.cb();
+        }
+        {
+          std::lock_guard<std::mutex> lk(mu_);
+          --event_loop_dispatching_;
+          if (event_loop_dispatching_ == 0) dispatch_cv_.notify_all();
         }
       }
       if (!running_.load(std::memory_order_acquire)) break;
@@ -441,9 +605,12 @@ class MountpointQosWorker {
     {
       std::lock_guard<std::mutex> lk(mu_);
       while (!heap_.empty()) {
-        rem.push_back(std::move(const_cast<Item &>(heap_.top())));
+        Item it = std::move(const_cast<Item &>(heap_.top()));
         heap_.pop();
+        if (cancelled_.erase(it.seq) > 0) continue;
+        rem.push_back(std::move(it));
       }
+      cancelled_.clear();
     }
     for (auto &it : rem) {
       if (it.cb) it.cb();
@@ -451,11 +618,15 @@ class MountpointQosWorker {
   }
 
   SharedKeyedExecutor *executor_ = nullptr;
+  size_t max_pending_ = kDefaultMaxPending;
   int timer_fd_ = -1;
   int wake_fd_ = -1;
   int epfd_ = -1;
   mutable std::mutex mu_;
+  std::condition_variable dispatch_cv_;
+  size_t event_loop_dispatching_ = 0;
   std::priority_queue<Item, std::vector<Item>, std::greater<Item>> heap_;
+  std::unordered_set<uint64_t> cancelled_;
   uint64_t seq_ = 1;
   std::atomic<bool> running_{false};
   std::thread th_;

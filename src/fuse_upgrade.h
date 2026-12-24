@@ -26,10 +26,13 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include "common/fuse.h"
+#include "common/mount_record_store.h"
 #include "common/staging_fs_guard.h"
 
 #include <cctype>
@@ -164,6 +167,8 @@ struct FuseUpgradeState {
   std::vector<FuseUpgradeOpenDirHandle> open_dir_handles;
   std::vector<FuseUpgradePassthroughBacking> passthrough_backings;
   std::vector<OssFs::UpgradeInodeSnapshot> inodes;
+  // P29 (NEW-P0-18): Serialized PosixLockManager active fcntl/flock state.
+  std::string posix_locks_blob;
 };
 
 // P16-C2 (Bidirectional Hot-Downgrade):
@@ -293,8 +298,14 @@ class DowngradeHandoffCoordinator {
         }
         off += static_cast<size_t>(w);
       }
-      (void)::fdatasync(fd);
-      ::close(fd);
+      int sync_rc = ::fdatasync(fd);
+      int close_rc = ::close(fd);
+      if (sync_rc != 0 || close_rc != 0) {
+        ::unlink(tmp.c_str());
+        if (err_out) *err_out = "failed to sync/close .downgrade_txn backup";
+        state_ = State::kAborted;
+        return false;
+      }
       if (::rename(tmp.c_str(), txn_path_.c_str()) != 0) {
         ::unlink(tmp.c_str());
         if (err_out) *err_out = "failed to commit .downgrade_txn staging file";
@@ -343,6 +354,240 @@ class DowngradeHandoffCoordinator {
 
   State state() const { return state_; }
   const std::string &txn_path() const { return txn_path_; }
+
+  // P30 (P1): Startup recovery for an interrupted downgrade commit — parses
+  // `<txn_dir>/.downgrade_txn` and returns backed-up dirty parts for replay or
+  // cleanup without losing uncommitted writes.
+  struct InterruptedDowngradeRecovery {
+    bool found = false;
+    uint32_t target_ver = 0;
+    std::vector<std::pair<std::string, std::string>> dirty_parts;
+  };
+
+  static bool recover_interrupted_downgrade_commit(
+      const std::string &txn_dir, InterruptedDowngradeRecovery *out,
+      std::string *err_out = nullptr) {
+    if (!out) return false;
+    *out = InterruptedDowngradeRecovery{};
+    if (txn_dir.empty()) return true;
+    std::string p = txn_dir + "/.downgrade_txn";
+    int fd = ::open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+      if (errno == ENOENT) return true;
+      if (err_out) *err_out = "failed to open .downgrade_txn";
+      return false;
+    }
+    std::string body;
+    char buf[4096];
+    while (true) {
+      ssize_t rn = ::read(fd, buf, sizeof(buf));
+      if (rn < 0 && errno == EINTR) continue;
+      if (rn < 0) {
+        ::close(fd);
+        if (err_out) *err_out = "failed to read .downgrade_txn";
+        return false;
+      }
+      if (rn == 0) break;
+      body.append(buf, static_cast<size_t>(rn));
+    }
+    ::close(fd);
+    std::istringstream iss(body);
+    std::string magic;
+    if (!std::getline(iss, magic) || magic != "DGTXN1") {
+      if (err_out) *err_out = "corrupt .downgrade_txn magic";
+      return false;
+    }
+    out->found = true;
+    std::string line;
+    size_t expected_parts = 0;
+    while (std::getline(iss, line)) {
+      if (line.rfind("target_ver=", 0) == 0) {
+        out->target_ver = static_cast<uint32_t>(
+            std::strtoul(line.c_str() + 11, nullptr, 10));
+      } else if (line.rfind("dirty_parts=", 0) == 0) {
+        expected_parts =
+            static_cast<size_t>(std::strtoull(line.c_str() + 12, nullptr, 10));
+        break;
+      }
+    }
+    for (size_t i = 0; i < expected_parts; ++i) {
+      std::string hdr;
+      if (!std::getline(iss, hdr) || hdr.rfind("part ", 0) != 0) {
+        if (err_out) *err_out = "truncated part header in .downgrade_txn";
+        return false;
+      }
+      size_t sp = hdr.rfind(' ');
+      if (sp == std::string::npos || sp <= 5) return false;
+      std::string k = hdr.substr(5, sp - 5);
+      size_t sz =
+          static_cast<size_t>(std::strtoull(hdr.c_str() + sp + 1, nullptr, 10));
+      std::string val(sz, '\0');
+      if (sz > 0 &&
+          !iss.read(val.data(), static_cast<std::streamsize>(sz))) {
+        if (err_out) *err_out = "truncated part payload in .downgrade_txn";
+        return false;
+      }
+      char nl = 0;
+      iss.get(nl);
+      out->dirty_parts.emplace_back(std::move(k), std::move(val));
+    }
+    return true;
+  }
+
+  // P30 (P1): Builds a downgrade-compatible MountRecord (stripping newer
+  // transport/options tags so the target older daemon parses it cleanly).
+  static MountRecord build_downgrade_mount_record(const MountRecord &cur,
+                                                  uint32_t target_format_ver) {
+    MountRecord out = cur;
+    if (target_format_ver <= 1 && out.transport == "fuse_io_uring") {
+      out.transport = "fuse";
+    }
+    return out;
+  }
+
+  // P30 (P1): DirtyPartBackup with EXDEV fallback and strict byte-for-byte +
+  // CRC32 readback verification so cross-filesystem downgrade backups can
+  // never silently corrupt dirty parts.
+  static bool backup_dirty_part_exdev_safe(const std::string &src_path,
+                                           const std::string &dst_path,
+                                           std::string *err_out = nullptr) {
+    if (src_path.empty() || dst_path.empty()) return false;
+    if (::link(src_path.c_str(), dst_path.c_str()) == 0) {
+      return true;
+    }
+    if (errno != EXDEV && errno != EPERM && errno != EOPNOTSUPP) {
+      if (err_out) {
+        *err_out = "link backup failed: " + std::string(strerror(errno));
+      }
+      return false;
+    }
+    int sfd = ::open(src_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) {
+      if (err_out) *err_out = "failed to open dirty part source";
+      return false;
+    }
+    std::string tmp = dst_path + ".exdev.tmp." + std::to_string(::getpid());
+    ::unlink(tmp.c_str());
+    int dfd = ::open(tmp.c_str(),
+                     O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (dfd < 0) {
+      ::close(sfd);
+      if (err_out) *err_out = "failed to create EXDEV backup temp file";
+      return false;
+    }
+    uLong src_crc = ::crc32(0L, Z_NULL, 0);
+    uint64_t total_bytes = 0;
+    char buf[65536];
+    bool ok = true;
+    while (true) {
+      ssize_t rn = ::read(sfd, buf, sizeof(buf));
+      if (rn < 0 && errno == EINTR) continue;
+      if (rn < 0) {
+        ok = false;
+        break;
+      }
+      if (rn == 0) break;
+      src_crc = ::crc32(src_crc, reinterpret_cast<const Bytef *>(buf),
+                        static_cast<uInt>(rn));
+      size_t off = 0;
+      while (off < static_cast<size_t>(rn)) {
+        ssize_t wn = ::write(dfd, buf + off, static_cast<size_t>(rn) - off);
+        if (wn < 0 && errno == EINTR) continue;
+        if (wn <= 0) {
+          ok = false;
+          break;
+        }
+        off += static_cast<size_t>(wn);
+      }
+      if (!ok) break;
+      total_bytes += static_cast<uint64_t>(rn);
+    }
+    if (ok && ::fdatasync(dfd) != 0) ok = false;
+    // Byte-for-byte readback verification against source.
+    if (ok) {
+      uLong dst_crc = ::crc32(0L, Z_NULL, 0);
+      uint64_t verify_bytes = 0;
+      if (::lseek(sfd, 0, SEEK_SET) != 0 || ::lseek(dfd, 0, SEEK_SET) != 0) {
+        ok = false;
+      }
+      char sbuf[32768], dbuf[32768];
+      while (ok) {
+        ssize_t sr = ::read(sfd, sbuf, sizeof(sbuf));
+        if (sr < 0 && errno == EINTR) continue;
+        if (sr < 0) {
+          ok = false;
+          break;
+        }
+        if (sr == 0) break;
+        ssize_t dr = 0;
+        while (dr < sr) {
+          ssize_t r = ::read(dfd, dbuf + dr, static_cast<size_t>(sr - dr));
+          if (r < 0 && errno == EINTR) continue;
+          if (r <= 0) {
+            ok = false;
+            break;
+          }
+          dr += r;
+        }
+        if (!ok || std::memcmp(sbuf, dbuf, static_cast<size_t>(sr)) != 0) {
+          ok = false;
+          break;
+        }
+        dst_crc = ::crc32(dst_crc, reinterpret_cast<const Bytef *>(dbuf),
+                          static_cast<uInt>(sr));
+        verify_bytes += static_cast<uint64_t>(sr);
+      }
+      if (ok && (verify_bytes != total_bytes || dst_crc != src_crc)) ok = false;
+    }
+    ::close(sfd);
+    ::close(dfd);
+    if (!ok) {
+      ::unlink(tmp.c_str());
+      if (err_out) *err_out = "EXDEV dirty part copy/verify failed";
+      return false;
+    }
+    if (::rename(tmp.c_str(), dst_path.c_str()) != 0) {
+      ::unlink(tmp.c_str());
+      if (err_out) *err_out = "EXDEV dirty part atomic rename failed";
+      return false;
+    }
+    return true;
+  }
+
+  // P30 (P1): Versioned file-handle ABA guard prior to online downgrade flush.
+  struct VersionedFhRef {
+    uint64_t fh_id = 0;
+    uint64_t generation = 0;
+    uint64_t nodeid = 0;
+  };
+  static bool verify_versioned_fh_pre_flush(const VersionedFhRef &snap,
+                                            const VersionedFhRef &live) {
+    return snap.fh_id != 0 && snap.fh_id == live.fh_id &&
+           snap.generation == live.generation && snap.nodeid == live.nodeid;
+  }
+
+  // P30 (P1): Compact tmpfs in-place upgrade headroom check (verifies tmpfs
+  // free space allows in-place staging without exceeding 85% tmpfs budget).
+  static bool prepare_compact_tmpfs_inplace_upgrade(
+      const std::string &dir_path, uint64_t required_bytes,
+      std::string *err_out = nullptr) {
+    struct statvfs vfs {};
+    if (::statvfs(dir_path.c_str(), &vfs) != 0) {
+      if (err_out) *err_out = "statvfs failed on upgrade dir";
+      return false;
+    }
+    const uint64_t frsize = vfs.f_frsize > 0 ? vfs.f_frsize : vfs.f_bsize;
+    const uint64_t avail = static_cast<uint64_t>(vfs.f_bavail) * frsize;
+    const uint64_t safety_margin = std::max<uint64_t>(
+        required_bytes / 10ULL, 4ULL * 1024 * 1024);
+    if (avail < required_bytes + safety_margin) {
+      if (err_out) {
+        *err_out = "insufficient compact tmpfs headroom for in-place upgrade";
+      }
+      return false;
+    }
+    return true;
+  }
 
  private:
   static uint64_t now_ms() {
@@ -497,11 +742,16 @@ class PeerCapabilityRegistry {
         ::close(fd);
         continue;
       }
-      // If we can acquire LOCK_EX|LOCK_NB, the advertising peer is dead — reap!
+      // If we can acquire LOCK_EX|LOCK_NB AND the path still points to the
+      // same inode (anti-unlink-race verification), the peer is dead — reap!
       if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
-        (void)::unlink(full.c_str());
+        struct stat cur_st {};
+        if (::lstat(full.c_str(), &cur_st) == 0 &&
+            cur_st.st_dev == st.st_dev && cur_st.st_ino == st.st_ino) {
+          (void)::unlink(full.c_str());
+          ++reaped;
+        }
         ::close(fd);
-        ++reaped;
         continue;
       }
       char content[4096];
@@ -1124,7 +1374,9 @@ inline bool save_upgrade_state_file(const std::string &path,
        << "\", \"invalidated\": " << (pb.invalidated ? "true" : "false")
        << "}" << (i + 1 < st.passthrough_backings.size() ? "," : "") << "\n";
   }
-  os << "  ],\n  \"inodes\": [\n";
+  os << "  ],\n  \"posix_locks_blob\": \""
+     << upgrade_detail::json_escape_str(st.posix_locks_blob)
+     << "\",\n  \"inodes\": [\n";
   for (size_t i = 0; i < st.inodes.size(); ++i) {
     const auto &in = st.inodes[i];
     os << "    {\"nodeid\": " << in.nodeid
@@ -1135,7 +1387,26 @@ inline bool save_upgrade_state_file(const std::string &path,
        << ", \"mtime_nsec\": " << in.mtime_nsec << ", \"mode\": " << in.mode
        << ", \"uid\": " << in.uid << ", \"gid\": " << in.gid
        << ", \"lookup_cnt\": " << in.lookup_cnt << ", \"etag\": \""
-       << upgrade_detail::json_escape_str(in.etag) << "\"}"
+       << upgrade_detail::json_escape_str(in.etag)
+       << "\", \"is_hidden\": " << (in.is_hidden ? "true" : "false")
+       << ", \"is_unlinked_tmpfile\": "
+       << (in.is_unlinked_tmpfile ? "true" : "false")
+       << ", \"object_epoch\": " << in.object_epoch
+       << ", \"binding_epoch\": " << in.binding_epoch
+       << ", \"has_retained_meta\": "
+       << (in.has_retained_meta ? "true" : "false")
+       << ", \"retained_symlink_target\": \""
+       << upgrade_detail::json_escape_str(in.retained_symlink_target)
+       << "\", \"retained_xattrs\": [";
+    for (size_t xi = 0; xi < in.retained_xattrs.size(); ++xi) {
+      if (xi > 0) os << ", ";
+      os << "{\"k\": \""
+         << upgrade_detail::json_escape_str(in.retained_xattrs[xi].first)
+         << "\", \"v\": \""
+         << upgrade_detail::json_escape_str(in.retained_xattrs[xi].second)
+         << "\"}";
+    }
+    os << "]}"
        << (i + 1 < st.inodes.size() ? "," : "") << "\n";
   }
   os << "  ]\n}\n";
@@ -1167,8 +1438,23 @@ inline bool save_upgrade_state_file(const std::string &path,
     }
     off += static_cast<size_t>(w);
   }
-  ::fdatasync(fd);
-  ::close(fd);
+  if (::fdatasync(fd) != 0) {
+    if (err) {
+      *err = "fdatasync state file failed: ";
+      err->append(strerror(errno));
+    }
+    ::close(fd);
+    ::unlink(tmp_path.c_str());
+    return false;
+  }
+  if (::close(fd) != 0) {
+    if (err) {
+      *err = "close state file failed: ";
+      err->append(strerror(errno));
+    }
+    ::unlink(tmp_path.c_str());
+    return false;
+  }
   if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
     if (err) {
       *err = "rename state file failed: ";
@@ -1422,6 +1708,8 @@ inline bool load_upgrade_state_file(const std::string &path,
         } else {
           jp.consume(']');
         }
+      } else if (key == "posix_locks_blob") {
+        if (!jp.parse_string(&st.posix_locks_blob)) return false;
       } else if (key == "inodes") {
         if (!jp.consume('[')) return false;
         if (!jp.peek(']')) {
@@ -1464,6 +1752,54 @@ inline bool load_upgrade_state_file(const std::string &path,
                   if (!jp.parse_uint64(&in.lookup_cnt)) return false;
                 } else if (ik == "etag") {
                   if (!jp.parse_string(&in.etag)) return false;
+                } else if (ik == "is_hidden") {
+                  if (!jp.parse_bool(&in.is_hidden)) return false;
+                } else if (ik == "is_unlinked_tmpfile") {
+                  if (!jp.parse_bool(&in.is_unlinked_tmpfile)) return false;
+                } else if (ik == "object_epoch") {
+                  if (!jp.parse_uint64(&in.object_epoch)) return false;
+                } else if (ik == "binding_epoch") {
+                  if (!jp.parse_uint64(&in.binding_epoch)) return false;
+                } else if (ik == "has_retained_meta") {
+                  if (!jp.parse_bool(&in.has_retained_meta)) return false;
+                } else if (ik == "retained_symlink_target") {
+                  if (!jp.parse_string(&in.retained_symlink_target)) {
+                    return false;
+                  }
+                } else if (ik == "retained_xattrs") {
+                  if (!jp.consume('[')) return false;
+                  if (!jp.peek(']')) {
+                    while (true) {
+                      if (in.retained_xattrs.size() >= 4096) return false;
+                      if (!jp.consume('{')) return false;
+                      std::string xk, xv;
+                      if (!jp.peek('}')) {
+                        while (true) {
+                          std::string fk;
+                          if (!jp.parse_string(&fk) || !jp.consume(':')) {
+                            return false;
+                          }
+                          if (fk == "k") {
+                            if (!jp.parse_string(&xk)) return false;
+                          } else if (fk == "v") {
+                            if (!jp.parse_string(&xv)) return false;
+                          } else if (!jp.skip_value()) {
+                            return false;
+                          }
+                          if (jp.consume('}')) break;
+                          if (!jp.consume(',')) return false;
+                        }
+                      } else {
+                        jp.consume('}');
+                      }
+                      in.retained_xattrs.emplace_back(std::move(xk),
+                                                      std::move(xv));
+                      if (jp.consume(']')) break;
+                      if (!jp.consume(',')) return false;
+                    }
+                  } else {
+                    jp.consume(']');
+                  }
                 } else if (!jp.skip_value()) {
                   return false;
                 }
@@ -1572,5 +1908,350 @@ inline void replay_fuse_init_for_upgrade(struct fuse_session *se,
   fbuf.mem = &pkt;
   fuse_session_process_buf(se, &fbuf);
 }
+
+// P30 (P1): Streaming gzip SnapshotArchive (manifest-first, statvfs space &
+// inode pre-check, O_NOFOLLOW | O_EXCL extraction, per-entry CRC32).
+// Never buffers the entire archive in RAM — streams 64 KiB chunks directly
+// between disk files and zlib gzFile handles.
+class StreamingSnapshotArchive {
+ public:
+  struct EntrySpec {
+    std::string rel_path;  // relative path without leading '/' or '..'
+    std::string src_path;  // local source file path on disk
+  };
+
+  struct Manifest {
+    uint32_t version = 1;
+    uint64_t file_count = 0;
+    uint64_t total_uncompressed_bytes = 0;
+  };
+
+  static bool is_safe_relative_path(std::string_view p) {
+    if (p.empty() || p.front() == '/' || p.back() == '/') return false;
+    if (p.find('\0') != std::string_view::npos) return false;
+    size_t pos = 0;
+    while (pos < p.size()) {
+      size_t slash = p.find('/', pos);
+      std::string_view comp = (slash == std::string_view::npos)
+                                  ? p.substr(pos)
+                                  : p.substr(pos, slash - pos);
+      if (comp.empty() || comp == "." || comp == "..") return false;
+      if (slash == std::string_view::npos) break;
+      pos = slash + 1;
+    }
+    return true;
+  }
+
+  static bool create_archive(const std::string &gz_path,
+                             const std::vector<EntrySpec> &entries,
+                             std::string *err_out = nullptr) {
+    if (gz_path.empty()) return false;
+    uint64_t total_bytes = 0;
+    std::vector<uint64_t> sizes;
+    sizes.reserve(entries.size());
+    for (const auto &e : entries) {
+      if (!is_safe_relative_path(e.rel_path)) {
+        if (err_out) *err_out = "unsafe archive entry path: " + e.rel_path;
+        return false;
+      }
+      struct stat st {};
+      if (::lstat(e.src_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (err_out) *err_out = "archive source is not regular file: " + e.src_path;
+        return false;
+      }
+      uint64_t sz = static_cast<uint64_t>(st.st_size);
+      sizes.push_back(sz);
+      total_bytes += sz;
+    }
+
+    std::string tmp = gz_path + ".tmp." + std::to_string(::getpid());
+    ::unlink(tmp.c_str());
+    int out_fd = ::open(tmp.c_str(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        0600);
+    if (out_fd < 0) {
+      if (err_out) *err_out = "failed to create temp archive file";
+      return false;
+    }
+    gzFile gzf = ::gzdopen(out_fd, "wb6");
+    if (!gzf) {
+      ::close(out_fd);
+      ::unlink(tmp.c_str());
+      if (err_out) *err_out = "gzdopen failed";
+      return false;
+    }
+
+    auto write_all = [&](const void *data, size_t len) -> bool {
+      const char *p = static_cast<const char *>(data);
+      size_t rem = len;
+      while (rem > 0) {
+        int chunk = static_cast<int>(std::min<size_t>(rem, 65536ULL));
+        int wn = ::gzwrite(gzf, p, static_cast<unsigned int>(chunk));
+        if (wn <= 0) return false;
+        p += wn;
+        rem -= static_cast<size_t>(wn);
+      }
+      return true;
+    };
+
+    // Manifest-first header so extractors can run statvfs pre-check BEFORE
+    // touching the destination directory!
+    std::ostringstream mhdr;
+    mhdr << "OSSFS_SNAP_V1 " << entries.size() << " " << total_bytes << "\n";
+    std::string mline = mhdr.str();
+    bool ok = write_all(mline.data(), mline.size());
+
+    char buf[65536];
+    for (size_t i = 0; ok && i < entries.size(); ++i) {
+      int sfd = ::open(entries[i].src_path.c_str(),
+                       O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+      if (sfd < 0) {
+        ok = false;
+        break;
+      }
+      // Compute CRC32 streaming pass first, then emit entry header + payload.
+      uLong ecrc = ::crc32(0L, Z_NULL, 0);
+      uint64_t counted = 0;
+      while (true) {
+        ssize_t rn = ::read(sfd, buf, sizeof(buf));
+        if (rn < 0 && errno == EINTR) continue;
+        if (rn < 0) {
+          ok = false;
+          break;
+        }
+        if (rn == 0) break;
+        ecrc = ::crc32(ecrc, reinterpret_cast<const Bytef *>(buf),
+                       static_cast<uInt>(rn));
+        counted += static_cast<uint64_t>(rn);
+      }
+      if (!ok || counted != sizes[i] || ::lseek(sfd, 0, SEEK_SET) != 0) {
+        ::close(sfd);
+        ok = false;
+        break;
+      }
+      char ehdr[512];
+      int elen = std::snprintf(
+          ehdr, sizeof(ehdr), "ENTRY %zu %llu %08lx\n",
+          entries[i].rel_path.size(),
+          static_cast<unsigned long long>(counted),
+          static_cast<unsigned long>(ecrc & 0xFFFFFFFFUL));
+      if (elen <= 0 || !write_all(ehdr, static_cast<size_t>(elen)) ||
+          !write_all(entries[i].rel_path.data(), entries[i].rel_path.size()) ||
+          !write_all("\n", 1)) {
+        ::close(sfd);
+        ok = false;
+        break;
+      }
+      uint64_t left = counted;
+      while (left > 0 && ok) {
+        ssize_t rn = ::read(sfd, buf, std::min<size_t>(sizeof(buf), left));
+        if (rn < 0 && errno == EINTR) continue;
+        if (rn <= 0) {
+          ok = false;
+          break;
+        }
+        ok = write_all(buf, static_cast<size_t>(rn));
+        left -= static_cast<uint64_t>(rn);
+      }
+      ::close(sfd);
+    }
+    if (::gzclose(gzf) != Z_OK) ok = false;
+    if (!ok) {
+      ::unlink(tmp.c_str());
+      if (err_out && err_out->empty()) *err_out = "failed writing streaming gzip archive";
+      return false;
+    }
+    if (::rename(tmp.c_str(), gz_path.c_str()) != 0) {
+      ::unlink(tmp.c_str());
+      if (err_out) *err_out = "failed renaming archive into place";
+      return false;
+    }
+    return true;
+  }
+
+  static bool extract_to_dir(const std::string &gz_path,
+                             const std::string &dst_dir,
+                             Manifest *manifest_out = nullptr,
+                             std::string *err_out = nullptr,
+                             uint64_t override_avail_bytes = UINT64_MAX,
+                             uint64_t override_avail_inodes = UINT64_MAX) {
+    if (gz_path.empty() || dst_dir.empty()) return false;
+    int in_fd = ::open(gz_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (in_fd < 0) {
+      if (err_out) *err_out = "failed to open archive file";
+      return false;
+    }
+    gzFile gzf = ::gzdopen(in_fd, "rb");
+    if (!gzf) {
+      ::close(in_fd);
+      if (err_out) *err_out = "gzdopen read failed";
+      return false;
+    }
+
+    auto read_line = [&](std::string *line_out) -> bool {
+      line_out->clear();
+      char c = 0;
+      while (line_out->size() < 4096) {
+        int r = ::gzread(gzf, &c, 1);
+        if (r <= 0) return false;
+        if (c == '\n') return true;
+        line_out->push_back(c);
+      }
+      return false;
+    };
+
+    std::string mline;
+    if (!read_line(&mline)) {
+      (void)::gzclose(gzf);
+      if (err_out) *err_out = "missing manifest header";
+      return false;
+    }
+    Manifest mf;
+    std::string magic;
+    std::istringstream mss(mline);
+    if (!(mss >> magic >> mf.file_count >> mf.total_uncompressed_bytes) ||
+        magic != "OSSFS_SNAP_V1") {
+      (void)::gzclose(gzf);
+      if (err_out) *err_out = "invalid manifest header";
+      return false;
+    }
+    if (manifest_out) *manifest_out = mf;
+
+    // statvfs free-space AND free-inode pre-check BEFORE creating any files.
+    struct statvfs vfs {};
+    if (::statvfs(dst_dir.c_str(), &vfs) != 0) {
+      (void)::gzclose(gzf);
+      if (err_out) *err_out = "statvfs failed on extraction dir";
+      return false;
+    }
+    const uint64_t frsize = vfs.f_frsize > 0 ? vfs.f_frsize : vfs.f_bsize;
+    const uint64_t avail_bytes =
+        (override_avail_bytes != UINT64_MAX)
+            ? override_avail_bytes
+            : static_cast<uint64_t>(vfs.f_bavail) * frsize;
+    const uint64_t avail_inodes =
+        (override_avail_inodes != UINT64_MAX)
+            ? override_avail_inodes
+            : static_cast<uint64_t>(vfs.f_favail);
+    if (avail_bytes < mf.total_uncompressed_bytes) {
+      (void)::gzclose(gzf);
+      if (err_out) *err_out = "insufficient free space for snapshot extraction";
+      return false;
+    }
+    if (vfs.f_files > 0 && avail_inodes < mf.file_count) {
+      (void)::gzclose(gzf);
+      if (err_out) *err_out = "insufficient free inodes for snapshot extraction";
+      return false;
+    }
+
+    char buf[65536];
+    for (uint64_t i = 0; i < mf.file_count; ++i) {
+      std::string ehdr;
+      if (!read_line(&ehdr)) {
+        (void)::gzclose(gzf);
+        if (err_out) *err_out = "truncated entry header";
+        return false;
+      }
+      std::string etag, crc_hex;
+      size_t path_len = 0;
+      uint64_t payload_sz = 0;
+      std::istringstream ess(ehdr);
+      if (!(ess >> etag >> path_len >> payload_sz >> crc_hex) ||
+          etag != "ENTRY" || path_len == 0 || path_len > 1024) {
+        (void)::gzclose(gzf);
+        if (err_out) *err_out = "malformed entry header";
+        return false;
+      }
+      std::string rel_path(path_len, '\0');
+      if (::gzread(gzf, rel_path.data(), static_cast<unsigned int>(path_len)) !=
+          static_cast<int>(path_len)) {
+        (void)::gzclose(gzf);
+        if (err_out) *err_out = "truncated entry path";
+        return false;
+      }
+      char nl = 0;
+      if (::gzread(gzf, &nl, 1) != 1 || nl != '\n' ||
+          !is_safe_relative_path(rel_path)) {
+        (void)::gzclose(gzf);
+        if (err_out) *err_out = "unsafe or malformed entry path";
+        return false;
+      }
+      uint32_t expected_crc =
+          static_cast<uint32_t>(std::strtoul(crc_hex.c_str(), nullptr, 16));
+
+      std::string full_out = dst_dir + "/" + rel_path;
+      // P34-7: Verify every intermediate parent directory is a real directory
+      // (never a symlink) via lstat() before creating or writing the entry.
+      for (size_t sp = dst_dir.size() + 1; sp < full_out.size(); ++sp) {
+        if (full_out[sp] == '/') {
+          std::string sub = full_out.substr(0, sp);
+          struct stat dst_st {};
+          if (::lstat(sub.c_str(), &dst_st) == 0) {
+            if (!S_ISDIR(dst_st.st_mode)) {
+              (void)::gzclose(gzf);
+              if (err_out) {
+                *err_out = "refusing symlink/non-dir intermediate path: " + sub;
+              }
+              return false;
+            }
+          } else {
+            if (::mkdir(sub.c_str(), 0700) != 0 && errno != EEXIST) {
+              (void)::gzclose(gzf);
+              if (err_out) *err_out = "failed to create dir: " + sub;
+              return false;
+            }
+            if (::lstat(sub.c_str(), &dst_st) != 0 || !S_ISDIR(dst_st.st_mode)) {
+              (void)::gzclose(gzf);
+              if (err_out) *err_out = "intermediate path is not a dir: " + sub;
+              return false;
+            }
+          }
+        }
+      }
+      int ofd = ::open(full_out.c_str(),
+                       O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                       0600);
+      if (ofd < 0) {
+        (void)::gzclose(gzf);
+        if (err_out) *err_out = "O_EXCL|O_NOFOLLOW open failed for " + rel_path;
+        return false;
+      }
+      uLong calc_crc = ::crc32(0L, Z_NULL, 0);
+      uint64_t rem = payload_sz;
+      bool ok = true;
+      while (rem > 0) {
+        unsigned int want =
+            static_cast<unsigned int>(std::min<uint64_t>(rem, sizeof(buf)));
+        int rn = ::gzread(gzf, buf, want);
+        if (rn <= 0) {
+          ok = false;
+          break;
+        }
+        calc_crc = ::crc32(calc_crc, reinterpret_cast<const Bytef *>(buf),
+                           static_cast<uInt>(rn));
+        size_t off = 0;
+        while (off < static_cast<size_t>(rn)) {
+          ssize_t wn = ::write(ofd, buf + off, static_cast<size_t>(rn) - off);
+          if (wn < 0 && errno == EINTR) continue;
+          if (wn <= 0) {
+            ok = false;
+            break;
+          }
+          off += static_cast<size_t>(wn);
+        }
+        if (!ok) break;
+        rem -= static_cast<uint64_t>(rn);
+      }
+      ::close(ofd);
+      if (!ok || static_cast<uint32_t>(calc_crc & 0xFFFFFFFFUL) != expected_crc) {
+        ::unlink(full_out.c_str());
+        (void)::gzclose(gzf);
+        if (err_out) *err_out = "entry payload CRC32 mismatch for " + rel_path;
+        return false;
+      }
+    }
+    return ::gzclose(gzf) == Z_OK;
+  }
+};
 
 }  // namespace OssFileSystem

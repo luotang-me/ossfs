@@ -48,6 +48,11 @@ struct RangeBuffer {
   PrefetchIOVector buffer;
   // Store token captured at acquire time to reject stale write cache.
   std::string token;
+  // P35-4: Optional MemfdAlignedPool fallback metadata when FixedBlockMemoryPool
+  // is temporarily saturated.
+  bool from_memfd_pool = false;
+  int memfd_fd = -1;
+  size_t memfd_size = 0;
 };
 
 // Identity key of the cached source. Each store decides on its own which
@@ -152,7 +157,8 @@ struct CacheHandle {
     return got;
   }
 
-  virtual void on_read_success(off_t offset, size_t prefetch_buffer_size) {}
+  virtual void on_read_success(off_t offset, size_t prefetch_buffer_size,
+                               bool retain_nonseq = false) {}
 
  protected:
   ICacheStore *cache_store = nullptr;

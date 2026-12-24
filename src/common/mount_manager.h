@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "common/shared_staging_quota.h"
+#include "common/staging_fs_guard.h"
 
 namespace OssFileSystem {
 
@@ -98,6 +99,9 @@ class IFuseTransport {
                              std::string_view /*name*/) {
     return false;
   }
+
+  // P36-1: Live per-vring diagnostics JSON array (VDUSE & vhost-user-fs).
+  virtual std::string format_vring_diagnostics_json() const { return "[]"; }
 };
 
 // Lightweight IFuseTransport adapter wrapping the native /dev/fuse or
@@ -170,6 +174,33 @@ class MountInstanceManager {
   SharedStagingQuota &shared_quota() { return shared_quota_; }
   const SharedStagingQuota &shared_quota() const { return shared_quota_; }
 
+  // P30 (P1): Configures automatic staging quota rebalancing across active
+  // mounts whenever mounts join/leave via StagingFsGuard::reconfigure_auto_quota_shares.
+  void configure_auto_staging_rebalance(const std::string &staging_dir,
+                                        uint64_t part_size = 8ULL * 1024 * 1024) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto_staging_dir_ = staging_dir;
+    auto_staging_part_size_ = std::max<uint64_t>(part_size, 4ULL * 1024 * 1024);
+  }
+
+  void rebalance_auto_staging_quota() {
+    std::string dir;
+    uint64_t part_sz = 0;
+    uint32_t count = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      dir = auto_staging_dir_;
+      part_sz = auto_staging_part_size_;
+      count = static_cast<uint32_t>(std::max<size_t>(1, instances_.size()));
+    }
+    if (dir.empty()) return;
+    uint64_t per_mount =
+        StagingFsGuard::reconfigure_auto_quota_shares(dir, count, part_sz);
+    if (per_mount > 0) {
+      shared_quota_.set_total_limit(per_mount * count);
+    }
+  }
+
   bool register_mount(MountInstanceDescriptor desc,
                       SharedStagingQuota::EvictCallback evict_cb = nullptr) {
     if (desc.mount_id.empty()) return false;
@@ -183,6 +214,7 @@ class MountInstanceManager {
       instances_[desc.mount_id] = desc;
     }
     (void)shared_quota_.join(desc.mount_id, std::move(evict_cb));
+    rebalance_auto_staging_quota();
     return true;
   }
 
@@ -193,6 +225,7 @@ class MountInstanceManager {
       transports_.erase(mount_id);
     }
     shared_quota_.leave(mount_id);
+    rebalance_auto_staging_quota();
   }
 
   void attach_transport(const std::string &mount_id,
@@ -342,6 +375,8 @@ class MountInstanceManager {
   SharedStagingQuota shared_quota_;
   std::unordered_map<std::string, MountInstanceDescriptor> instances_;
   std::unordered_map<std::string, IFuseTransport *> transports_;
+  std::string auto_staging_dir_;
+  uint64_t auto_staging_part_size_ = 8ULL * 1024 * 1024;
 };
 
 }  // namespace OssFileSystem

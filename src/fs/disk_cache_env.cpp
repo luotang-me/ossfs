@@ -17,6 +17,7 @@
 #include "disk_cache_env.h"
 
 #include <sys/file.h>
+#include <sys/statvfs.h>
 
 #include <cstring>
 
@@ -59,9 +60,18 @@ int DiskCacheEnv::init() {
 
   local_fs = photon::fs::new_aligned_fs_adaptor(local_fs, kAlignment, true,
                                                 true, io_alloc);
+  uint64_t effective_avail_floor = options.disk_available_space;
+  struct statvfs svfs {};
+  if (::statvfs(data_dir.c_str(), &svfs) == 0 && svfs.f_frsize > 0) {
+    uint64_t total_bytes =
+        static_cast<uint64_t>(svfs.f_blocks) * static_cast<uint64_t>(svfs.f_frsize);
+    effective_avail_floor =
+        DiskCacheOptions::compute_effective_available_space_floor(
+            options.disk_available_space, total_bytes, options.min_free_ratio);
+  }
   cache_fs = photon::fs::new_full_file_cached_fs(
       nullptr, local_fs, options.cache_refill_unit, options.cache_size_in_GB,
-      30'000'000 /* recycle interval (30 s) */, options.disk_available_space,
+      30'000'000 /* recycle interval (30 s) */, effective_avail_floor,
       io_alloc, 0, nullptr);
   if (cache_fs == nullptr) {
     delete local_fs;
@@ -88,8 +98,24 @@ int DiskCacheEnv::acquire_dir_exclusive_lock(const std::string &dir) {
   // caching mechanism never cleans it up.
   static constexpr const char *kDiskCacheLockFileName = ".ossfs2.lock";
   const std::string lock_path = join_paths(dir, kDiskCacheLockFileName);
-  dir_lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+  dir_lock_fd = open_or_create_with_flock_verified(lock_path, 0644, 0);
   if (dir_lock_fd < 0) {
+    if (errno == EWOULDBLOCK || errno == EAGAIN) {
+      int err = errno;
+      char buf[32] = {0};
+      int rfd = ::open(lock_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+      if (rfd >= 0) {
+        (void)::pread(rfd, buf, sizeof(buf) - 1, 0);
+        ::close(rfd);
+      }
+      errno = err;
+      // clang-format off
+      LOG_ERRNO_RETURN(
+          0, -1,
+          "Failed to acquire exclusive lock on `, holder pid `, another instance may be using the same disk cache dir",
+          dir, trim_string_view(std::string_view(buf)));
+      // clang-format on
+    }
     if (errno == EACCES) {
       LOG_ERRNO_RETURN(
           0, -1,
@@ -98,21 +124,6 @@ int DiskCacheEnv::acquire_dir_exclusive_lock(const std::string &dir) {
           lock_path, dir);
     }
     LOG_ERRNO_RETURN(0, -1, "Failed to open disk cache lock file `", lock_path);
-  }
-  if (::flock(dir_lock_fd, LOCK_EX | LOCK_NB) != 0) {
-    // Best effort: read the holder pid recorded in the lock file. The kernel
-    // releases flock automatically when the holder exits (even abnormally),
-    // so the pid here is diagnostics only, never used for staleness checks.
-    int err = errno;
-    char buf[32] = {0};
-    ::pread(dir_lock_fd, buf, sizeof(buf) - 1, 0);
-    errno = err;
-    // clang-format off
-    LOG_ERRNO_RETURN(
-        0, -1,
-        "Failed to acquire exclusive lock on `, holder pid `, another instance may be using the same disk cache dir",
-        dir, trim_string_view(std::string_view(buf)));
-    // clang-format on
   }
   // Record our pid for diagnostics.
   char pid_buf[32];

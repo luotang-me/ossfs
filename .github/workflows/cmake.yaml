@@ -3,6 +3,9 @@ name: Cmake build check x86_64
 on:
   pull_request:
     branches: [ "main" ]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
 
 jobs:
   build:
@@ -42,5 +45,11 @@ jobs:
         run: cmake ${{ matrix.cmake-options }} ..
         working-directory: build
       - name: make
-        run: make -j2
+        run: make -j$(nproc)
+        working-directory: build
+      - name: ctest
+        if: contains(matrix.cmake-options, 'ENABLE_TESTING=ON')
+        run: |
+          touch /etc/ossfs2-gtest.conf
+          ctest --output-on-failure --verbose
         working-directory: build

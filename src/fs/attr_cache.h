@@ -40,9 +40,26 @@ struct AttrFetchToken {
   uint64_t binding_epoch = 0;
 };
 
+// P33-20 (ByteFuse 4806445de): Distinguish generic attr refresh from identical
+// consecutive read-only Open replies so concurrent read-only opens preserve
+// kernel page cache (`keep_cache`) without redundant purges, and separate
+// `data_cache_dirty` from `attr_cache_dirty`.
+enum class AttrPublishMode : uint8_t {
+  kGeneral = 0,
+  kReadOnlyOpen = 1,
+};
+
+struct AttrPublishResult {
+  bool accepted = false;
+  bool data_cache_dirty = false;
+  bool attr_cache_dirty = false;
+  bool keep_page_cache = true;
+};
+
 struct AttrCacheStats {
   uint64_t commits = 0;
   uint64_t stale_aborts = 0;
+  uint64_t ro_open_keep_cache_hits = 0;
   uint64_t parent_time_updates = 0;
   uint64_t parent_time_skipped = 0;
 };
@@ -63,6 +80,14 @@ class VersionedAttrCacheCoordinator {
     return tok;
   }
 
+  template <typename T, typename = void>
+  struct HasRoOpenInterval : std::false_type {};
+  template <typename T>
+  struct HasRoOpenInterval<
+      T, std::void_t<decltype(std::declval<T &>().unchanged_ro_open_base_version),
+                     decltype(std::declval<T &>().unchanged_ro_open_end_version)>>
+      : std::true_type {};
+
   // Must be called with exclusive lock held on `inode.inode_lock`.
   // Returns true if the remote stat is still current and `apply_fn()` was run;
   // returns false if a concurrent local mutation superseded the fetch.
@@ -80,8 +105,65 @@ class VersionedAttrCacheCoordinator {
     }
     apply_fn();
     inode.attr_pub_version.fetch_add(1, std::memory_order_acq_rel);
+    if constexpr (HasRoOpenInterval<InodeT>::value) {
+      inode.unchanged_ro_open_base_version = 0;
+      inode.unchanged_ro_open_end_version = 0;
+    }
     commits_.fetch_add(1, std::memory_order_relaxed);
     return true;
+  }
+
+  // P33-20 (ByteFuse 4806445de): Extended commit supporting consecutive
+  // identical `kReadOnlyOpen` runs (`[unchanged_ro_open_base_version,
+  // unchanged_ro_open_end_version]`) and separate data vs attr invalidation.
+  template <typename InodeT, typename ApplyFn>
+  AttrPublishResult try_commit_ex(InodeT &inode, const AttrFetchToken &tok,
+                                  AttrPublishMode mode, bool data_changed,
+                                  bool attr_changed, ApplyFn &&apply_fn) {
+    AttrPublishResult res{};
+    if (inode.is_stale.load(std::memory_order_acquire) ||
+        inode.object_epoch.load(std::memory_order_acquire) !=
+            tok.object_epoch ||
+        inode.binding_epoch.load(std::memory_order_acquire) !=
+            tok.binding_epoch) {
+      stale_aborts_.fetch_add(1, std::memory_order_relaxed);
+      res.keep_page_cache = false;
+      return res;
+    }
+    const uint64_t cur_v =
+        inode.attr_pub_version.load(std::memory_order_acquire);
+    const bool exact_match = (cur_v == tok.pub_version);
+    const bool ro_run_match =
+        (mode == AttrPublishMode::kReadOnlyOpen && !data_changed &&
+         !attr_changed && inode.unchanged_ro_open_base_version != 0 &&
+         tok.pub_version >= inode.unchanged_ro_open_base_version &&
+         cur_v == inode.unchanged_ro_open_end_version);
+    if (!exact_match && !ro_run_match) {
+      stale_aborts_.fetch_add(1, std::memory_order_relaxed);
+      res.keep_page_cache = false;
+      return res;
+    }
+    apply_fn();
+    const uint64_t new_v =
+        inode.attr_pub_version.fetch_add(1, std::memory_order_acq_rel) + 1;
+    res.accepted = true;
+    res.data_cache_dirty = data_changed;
+    res.attr_cache_dirty = attr_changed || data_changed;
+    res.keep_page_cache = !data_changed;
+    if (mode == AttrPublishMode::kReadOnlyOpen && !data_changed &&
+        !attr_changed) {
+      if (inode.unchanged_ro_open_base_version == 0 ||
+          cur_v != inode.unchanged_ro_open_end_version) {
+        inode.unchanged_ro_open_base_version = tok.pub_version;
+      }
+      inode.unchanged_ro_open_end_version = new_v;
+      ro_open_keep_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      inode.unchanged_ro_open_base_version = 0;
+      inode.unchanged_ro_open_end_version = 0;
+    }
+    commits_.fetch_add(1, std::memory_order_relaxed);
+    return res;
   }
 
   static int compare_timespec(const struct timespec &a,
@@ -118,6 +200,8 @@ class VersionedAttrCacheCoordinator {
     AttrCacheStats s;
     s.commits = commits_.load(std::memory_order_relaxed);
     s.stale_aborts = stale_aborts_.load(std::memory_order_relaxed);
+    s.ro_open_keep_cache_hits =
+        ro_open_keep_cache_hits_.load(std::memory_order_relaxed);
     s.parent_time_updates =
         parent_time_updates_.load(std::memory_order_relaxed);
     s.parent_time_skipped =
@@ -128,6 +212,7 @@ class VersionedAttrCacheCoordinator {
   void reset_stats_for_test() {
     commits_.store(0, std::memory_order_relaxed);
     stale_aborts_.store(0, std::memory_order_relaxed);
+    ro_open_keep_cache_hits_.store(0, std::memory_order_relaxed);
     parent_time_updates_.store(0, std::memory_order_relaxed);
     parent_time_skipped_.store(0, std::memory_order_relaxed);
   }
@@ -135,6 +220,7 @@ class VersionedAttrCacheCoordinator {
  private:
   std::atomic<uint64_t> commits_{0};
   std::atomic<uint64_t> stale_aborts_{0};
+  std::atomic<uint64_t> ro_open_keep_cache_hits_{0};
   std::atomic<uint64_t> parent_time_updates_{0};
   std::atomic<uint64_t> parent_time_skipped_{0};
 };

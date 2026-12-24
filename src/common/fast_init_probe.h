@@ -29,6 +29,7 @@
 #include <photon/thread/thread.h>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -72,16 +73,25 @@ class InitProbeCache {
     return inst;
   }
 
+  // P29 (P0-13): Include optional credential/SSE fingerprint in the cache key
+  // so distinct credentials or encryption configs on the same bucket never
+  // share cached reachability probes!
   static std::string make_key(std::string_view endpoint,
                               std::string_view bucket,
-                              std::string_view prefix = {}) {
+                              std::string_view prefix = {},
+                              std::string_view auth_fingerprint = {}) {
     std::string k;
-    k.reserve(endpoint.size() + bucket.size() + prefix.size() + 4);
+    k.reserve(endpoint.size() + bucket.size() + prefix.size() +
+              auth_fingerprint.size() + 6);
     k.append(endpoint.data(), endpoint.size());
     k.push_back('|');
     k.append(bucket.data(), bucket.size());
     k.push_back('|');
     k.append(prefix.data(), prefix.size());
+    if (!auth_fingerprint.empty()) {
+      k.push_back('|');
+      k.append(auth_fingerprint.data(), auth_fingerprint.size());
+    }
     return k;
   }
 
@@ -270,6 +280,38 @@ class PrefixPreparationDeadlineQueue {
       size_t global_cap = kDefaultGlobalCap)
       : per_mount_cap_(per_mount_cap), global_cap_(global_cap) {}
 
+  ~PrefixPreparationDeadlineQueue() { stop_watchdog(); }
+
+  // P30 (P1): Background watchdog thread that automatically expires overdue
+  // prefix-preparation waiters so callers are never stranded if no external
+  // poller runs.
+  void start_watchdog(uint64_t poll_interval_ms = 200) {
+    std::lock_guard<std::mutex> lk(wd_mu_);
+    if (wd_running_) return;
+    wd_poll_ms_ = std::max<uint64_t>(5, poll_interval_ms);
+    wd_stop_ = false;
+    wd_running_ = true;
+    wd_thread_ = std::thread([this]() { watchdog_loop(); });
+  }
+
+  void stop_watchdog() {
+    std::thread th;
+    {
+      std::lock_guard<std::mutex> lk(wd_mu_);
+      if (!wd_running_) return;
+      wd_stop_ = true;
+      wd_running_ = false;
+      wd_cv_.notify_all();
+      th = std::move(wd_thread_);
+    }
+    if (th.joinable()) th.join();
+  }
+
+  bool watchdog_running() const {
+    std::lock_guard<std::mutex> lk(wd_mu_);
+    return wd_running_;
+  }
+
   static PrefixPreparationDeadlineQueue &global() {
     static PrefixPreparationDeadlineQueue inst;
     return inst;
@@ -417,6 +459,21 @@ class PrefixPreparationDeadlineQueue {
             .count());
   }
 
+  void watchdog_loop() {
+    while (true) {
+      uint64_t interval_ms = 200;
+      {
+        std::unique_lock<std::mutex> lk(wd_mu_);
+        interval_ms = wd_poll_ms_;
+        if (wd_cv_.wait_for(lk, std::chrono::milliseconds(interval_ms),
+                            [this]() { return wd_stop_; })) {
+          break;
+        }
+      }
+      (void)expire_overdue();
+    }
+  }
+
   static constexpr size_t kMaxReadyPrefixes = 16384;
   size_t per_mount_cap_;
   size_t global_cap_;
@@ -430,6 +487,13 @@ class PrefixPreparationDeadlineQueue {
   std::atomic<uint64_t> rejected_global_cap_{0};
   std::atomic<uint64_t> completed_ready_{0};
   std::atomic<uint64_t> expired_timeouts_{0};
+
+  mutable std::mutex wd_mu_;
+  std::condition_variable wd_cv_;
+  bool wd_running_ = false;
+  bool wd_stop_ = false;
+  uint64_t wd_poll_ms_ = 200;
+  std::thread wd_thread_;
 };
 
 }  // namespace OssFileSystem

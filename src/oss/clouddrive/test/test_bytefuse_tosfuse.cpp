@@ -10631,9 +10631,17 @@ TEST(ByteFuseTosFuseP22Test, P2_4_OfflineCacheInspectorModesAndSidecarDir) {
   EXPECT_TRUE(r_seal.sealed);
   EXPECT_TRUE(std::filesystem::exists(dir + "/.cache_sealed"));
 
-  // Abandon cleans files and writes marker.
-  auto r_ab = OfflineCacheInspector::run_mode(
+  // P29 (NEW-P0-16): Abandon without dual-key (--offline + --authorize-abandon)
+  // must refuse; with dual-key enabled it cleans files and writes marker.
+  auto r_ab_refused = OfflineCacheInspector::run_mode(
       dir, OfflineCacheInspector::Mode::kAbandon);
+  EXPECT_FALSE(r_ab_refused.ok);
+  EXPECT_FALSE(r_ab_refused.abandoned);
+  OfflineCacheInspector::RunOptions ab_opts;
+  ab_opts.offline = true;
+  ab_opts.authorize_abandon = true;
+  auto r_ab = OfflineCacheInspector::run_mode(
+      dir, OfflineCacheInspector::Mode::kAbandon, ab_opts);
   EXPECT_TRUE(r_ab.ok);
   EXPECT_TRUE(r_ab.abandoned);
   EXPECT_FALSE(std::filesystem::exists(sidecar));
@@ -10687,8 +10695,10 @@ TEST(ByteFuseTosFuseP23Test, P0_2_CooperativeLocksQuotaFairnessAndNestedDirBarri
               0);
     EXPECT_TRUE(lk.locked());
   }
-  EXPECT_EQ(table.prune_expired(), 64u);
+  // P36-3: O(1) weak_ptr custom deleter reclaims expired entries immediately
+  // on guard drop without requiring an O(N) prune_expired() sweep.
   EXPECT_EQ(table.tracked_entries(), 0u);
+  EXPECT_EQ(table.prune_expired(), 0u);
   auto tok = std::make_shared<FuseInterruptToken>();
   AsyncPathLockTable::Guard hold;
   ASSERT_EQ(table.lock_path("/p23/contended",

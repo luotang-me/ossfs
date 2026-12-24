@@ -84,13 +84,35 @@ bool OssDirHandle::out_of_order(off_t off, bool *is_offset_tuned) {
     return false;
   }
   if (session_cache_ && off >= 0) {
+    if (is_at_terminal_eof(off)) {
+      fill_cnt_ = off;
+      cur_list_res_.clear();
+      pos_ = 0;
+      if (is_offset_tuned) *is_offset_tuned = true;
+      return false;
+    }
     const off_t dirty_cnt = static_cast<off_t>(dirty_children_.size());
     if (off >= dirty_cnt) {
       const uint64_t target_remote_off = static_cast<uint64_t>(off - dirty_cnt);
       uint64_t page_off = 0;
       std::string tok;
-      if (session_cache_->find_page_token(target_remote_off, &page_off, &tok) &&
-          !tok.empty() && page_off <= target_remote_off) {
+      bool have_anchor = false;
+      // P30 (P1): Probe Tier-2 ReadDirSessionCache::find_sparse_anchor first
+      // (stride-16 checkpoints with embedded page_token) before falling back to
+      // Tier-3 page-boundary continuation tokens.
+      clouddrive::ReadDirSparseAnchor sparse_anchor;
+      if (session_cache_->find_sparse_anchor(target_remote_off, &sparse_anchor) &&
+          !sparse_anchor.page_token.empty() &&
+          sparse_anchor.offset <= target_remote_off) {
+        page_off = sparse_anchor.offset;
+        tok = sparse_anchor.page_token;
+        have_anchor = true;
+      } else if (session_cache_->find_page_token(target_remote_off, &page_off,
+                                                 &tok) &&
+                 !tok.empty() && page_off <= target_remote_off) {
+        have_anchor = true;
+      }
+      if (have_anchor) {
         // P21 (P1-3) / P23 (P0-11): Resume cleanly from the matched page token
         // without silent EOF at `target_remote_off == page_off` or off-by-one
         // duplication when `target_remote_off > page_off`. Save state so any
@@ -186,13 +208,27 @@ int OssDirHandle::next(bool *need_construct_inodes) {
     if (!has_tried_listing_ || !last_marker_.empty()) {
       if (need_construct_inodes) *need_construct_inodes = false;
       std::string page_start_marker;
+      std::unordered_set<std::string> seen_markers;
       do {
         page_start_marker = last_marker_;
         r = fs_->get_one_list_results(full_path_, cur_list_res_, last_marker_);
         if (r < 0) return r;
+        // P29 (NEW-P0-9): Abort on repeated/stalled pagination marker across
+        // empty filtered pages instead of spinning forever.
+        if (!last_marker_.empty() && cur_list_res_.empty() &&
+            !seen_markers.insert(last_marker_).second) {
+          LOG_ERROR("readdir stalled on repeated pagination marker ` for `",
+                    last_marker_, full_path_);
+          last_marker_.clear();
+          return -EIO;
+        }
       } while (!last_marker_.empty() && cur_list_res_.empty());
       has_tried_listing_ = true;
       ingest_page_to_session_cache(page_start_marker);
+      if (last_marker_.empty() && cur_list_res_.empty()) {
+        has_terminal_eof_ = true;
+        terminal_eof_offset_ = fill_cnt_;
+      }
 
       if (!cur_list_res_.empty()) {
         if (need_construct_inodes) *need_construct_inodes = true;
@@ -221,6 +257,8 @@ int OssDirHandle::refresh_dir(std::map<estring, ObjDirent> &dirty_children) {
   cur_list_res_.clear();
   has_tried_listing_ = false;
   next_cache_offset_ = 0;
+  has_terminal_eof_ = false;
+  terminal_eof_offset_ = 0;
 
   if (!dirty_children_.empty()) return 0;
 
@@ -232,13 +270,26 @@ int OssDirHandle::refresh_dir(std::map<estring, ObjDirent> &dirty_children) {
   // Maybe the obj name is invalid and we get an empty cur_list_res_ (e.g.
   // max_keys=1). Retry until we get a non-empty cur_list_res_.
   std::string page_start_marker;
+  std::unordered_set<std::string> seen_markers;
   do {
     page_start_marker = last_marker_;
     r = fs_->get_one_list_results(full_path_, cur_list_res_, last_marker_);
     if (r < 0) return r;
+    // P29 (NEW-P0-9): Abort on repeated/stalled pagination marker.
+    if (!last_marker_.empty() && cur_list_res_.empty() &&
+        !seen_markers.insert(last_marker_).second) {
+      LOG_ERROR("refresh_dir stalled on repeated pagination marker ` for `",
+                last_marker_, full_path_);
+      last_marker_.clear();
+      return -EIO;
+    }
   } while (!last_marker_.empty() && cur_list_res_.empty());
   has_tried_listing_ = true;
   ingest_page_to_session_cache(page_start_marker);
+  if (last_marker_.empty() && cur_list_res_.empty()) {
+    has_terminal_eof_ = true;
+    terminal_eof_offset_ = 0;
+  }
 
   return r;
 }

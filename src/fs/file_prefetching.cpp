@@ -16,6 +16,7 @@
 
 #include "file_prefetching.h"
 
+#include "common/bandwidth_governor.h"
 #include "common/io_priority.h"
 
 #include "file.h"
@@ -311,8 +312,13 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
     }
 
     auto running_tsks = in_flight_count();
-    if (running_tsks >=
-        static_cast<size_t>(fs_->options_.prefetch_concurrency_per_file)) {
+    // P35-5: Dynamically cap per-file prefetch concurrency via closed-loop
+    // BandwidthGovernor::PrefetchConcurrencyLimiter::current().
+    const size_t dyn_conc = std::min<size_t>(
+        static_cast<size_t>(fs_->options_.prefetch_concurrency_per_file),
+        std::max<size_t>(
+            1, BandwidthGovernor::global().concurrency_limiter().current()));
+    if (running_tsks >= dyn_conc) {
       return;
     }
 
@@ -376,9 +382,11 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
   auto start = next_prefetch_off_;
 
   auto running_tsks = in_flight_count();
-  uint64_t max_tsks = std::min(
+  const uint64_t dyn_conc = std::min<uint64_t>(
       static_cast<uint64_t>(fs_->options_.prefetch_concurrency_per_file),
-      expected_task_count);
+      std::max<uint64_t>(
+          1, BandwidthGovernor::global().concurrency_limiter().current()));
+  uint64_t max_tsks = std::min(dyn_conc, expected_task_count);
   if (max_tsks <= running_tsks) return;
 
   max_tsks = max_tsks - running_tsks;

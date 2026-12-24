@@ -19,12 +19,15 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_set>
+
+#include <photon/thread/thread.h>
 
 #include "common/idle_preupload.h"
 #include "common/macros.h"
@@ -123,8 +126,93 @@ struct PreuploadSession {
   std::string upload_path;
   std::atomic<bool> cancelled{false};
   std::atomic<uint32_t> inflight{0};
+  std::condition_variable inflight_cv;
   std::function<int(void **)> init_fn;
   std::function<void(void *)> abort_fn;
+
+  // P33-6 (TosFuse BeginRewrite / FinishRewriteBarrier): Per-part in-flight
+  // barrier serializing local staging_fd rewrites against concurrent
+  // IdlePreuploadScheduler part uploads.
+  std::unordered_map<uint32_t, uint32_t> part_inflight;
+  std::condition_variable part_cv;
+
+  void enter_part_inflight(uint32_t part_num) {
+    std::lock_guard<std::mutex> lk(mu);
+    part_inflight[part_num]++;
+  }
+
+  void leave_part_inflight(uint32_t part_num) {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = part_inflight.find(part_num);
+    if (it != part_inflight.end()) {
+      if (it->second <= 1) {
+        part_inflight.erase(it);
+      } else {
+        it->second--;
+      }
+      part_cv.notify_all();
+    }
+  }
+
+  bool wait_parts_range_inflight(uint32_t first_p, uint32_t last_p,
+                                 uint64_t max_wait_ms = 5000) {
+    if (first_p > last_p) return true;
+    auto has_overlap = [&]() -> bool {
+      for (const auto &kv : part_inflight) {
+        if (kv.first >= first_p && kv.first <= last_p && kv.second > 0) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(max_wait_ms);
+    if (photon::CURRENT != nullptr) {
+      while (std::chrono::steady_clock::now() < deadline) {
+        {
+          std::lock_guard<std::mutex> lk(mu);
+          if (!has_overlap()) return true;
+        }
+        photon::thread_usleep(2000);
+      }
+      std::lock_guard<std::mutex> lk(mu);
+      return !has_overlap();
+    }
+    std::unique_lock<std::mutex> lk(mu);
+    return part_cv.wait_until(lk, deadline, [&]() { return !has_overlap(); });
+  }
+
+  void enter_inflight() {
+    inflight.fetch_add(1, std::memory_order_acq_rel);
+  }
+
+  void leave_inflight() {
+    if (inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      std::lock_guard<std::mutex> lk(mu);
+      inflight_cv.notify_all();
+    }
+  }
+
+  // P29 (NEW-P0-11): Cancel session and wait for all in-flight pre-upload
+  // readers using `shared_dup_fd` to exit BEFORE truncating/mutating/closing
+  // the underlying staging FD.
+  bool cancel_and_wait_inflight(uint64_t max_wait_ms = 5000) {
+    cancelled.store(true, std::memory_order_release);
+    if (inflight.load(std::memory_order_acquire) == 0) return true;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(max_wait_ms);
+    if (photon::CURRENT != nullptr) {
+      while (inflight.load(std::memory_order_acquire) > 0 &&
+             std::chrono::steady_clock::now() < deadline) {
+        photon::thread_usleep(2000);
+      }
+      return inflight.load(std::memory_order_acquire) == 0;
+    }
+    std::unique_lock<std::mutex> lk(mu);
+    return inflight_cv.wait_until(lk, deadline, [this]() {
+      return inflight.load(std::memory_order_acquire) == 0;
+    });
+  }
 
   ~PreuploadSession() {
     void *ctx = nullptr;
@@ -160,7 +248,7 @@ struct RandomWriteContext {
   RandomWriteContext &operator=(const RandomWriteContext &) = delete;
   ~RandomWriteContext() {
     if (preupload_session) {
-      preupload_session->cancelled.store(true, std::memory_order_release);
+      (void)preupload_session->cancel_and_wait_inflight(5000);
       preupload_session.reset();
     }
     if (staging_fd >= 0) ::close(staging_fd);
@@ -224,6 +312,15 @@ struct RandomWriteContext {
   std::condition_variable stream_wait_cv;
   std::atomic<bool> stream_eligible_atomic{false};
   std::atomic<uint64_t> stream_written_atomic{0};
+
+  // P34-3: Coalesced fdatasync/flush coordination so concurrent fdatasync()
+  // callers wait on the active flush generation without executing redundant
+  // serial WAN uploads or stalling clean readers on exclusive inode_lock.
+  std::mutex flush_mu;
+  std::condition_variable flush_cv;
+  bool flush_in_progress = false;
+  uint64_t flush_gen = 0;
+  int last_flush_err = 0;
 
   void notify_stream_progress() {
     {

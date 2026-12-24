@@ -200,6 +200,22 @@ class IFileSystemFuseLL {
 
   virtual int open(uint64_t nodeid, int flags, void **fh,
                    bool *keep_page_cache) = 0;
+  // P33-16: Pre-dispatch symlink epoch snapshot & validation entry points so
+  // `ossfs2_open()` samples the symlink fence BEFORE async worker queueing or
+  // path locking.
+  virtual uint64_t snapshot_symlink_node_epoch(uint64_t nodeid) const {
+    (void)nodeid;
+    return 0;
+  }
+  virtual uint64_t snapshot_symlink_global_epoch() const { return 0; }
+  virtual int open_with_symlink_epoch(uint64_t nodeid, int flags, void **fh,
+                                      bool *keep_page_cache,
+                                      uint64_t entry_node_sym_epoch,
+                                      uint64_t entry_global_sym_epoch) {
+    (void)entry_node_sym_epoch;
+    (void)entry_global_sym_epoch;
+    return open(nodeid, flags, fh, keep_page_cache);
+  }
   virtual int creat(uint64_t parent, std::string_view name, int flags,
                     mode_t mode, uid_t uid, gid_t gid, mode_t umask,
                     uint64_t *nodeid, struct stat *stbuf, void **fh) = 0;
@@ -293,6 +309,20 @@ class IFileSystemFuseLL {
                         off_t off) = 0;
   virtual ssize_t write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,
                             off_t off) = 0;
+  // P34-5 (FUSE_WRITE_KILL_PRIV / KILLPRIV_V2): Respect kernel `fi->kill_priv`
+  // so root / CAP_FSETID writes (`kill_priv == false`) preserve SUID/SGID/caps.
+  virtual ssize_t write_with_kill_priv(uint64_t nodeid, void *fh,
+                                       const char *buf, size_t size, off_t off,
+                                       bool kill_priv) {
+    (void)kill_priv;
+    return write(nodeid, fh, buf, size, off);
+  }
+  virtual ssize_t write_buf_with_kill_priv(uint64_t nodeid, void *fh,
+                                           struct fuse_bufvec *bufv, off_t off,
+                                           bool kill_priv) {
+    (void)kill_priv;
+    return write_buf(nodeid, fh, bufv, off);
+  }
   virtual int fsync(uint64_t nodeid, void *fh, bool datasync) = 0;
   virtual int flush(uint64_t nodeid, void *fh) = 0;
   virtual int release(uint64_t nodeid, void *fh) = 0;

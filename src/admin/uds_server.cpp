@@ -16,6 +16,7 @@
 
 #include "uds_server.h"
 
+#include <dirent.h>
 #include <photon/net/http/client.h>
 #include <photon/thread/thread.h>
 #include <sys/socket.h>
@@ -38,8 +39,42 @@ static const uint32_t kUdsRecvSize = 1024;
 static const uint32_t kUdsMessageLengthSize = 10;
 static const size_t kMaxUdsRequestBytes = 64U * 1024U;
 static const size_t kMaxUdsResponseBytes = 4U * 1024U * 1024U;
-static const uint64_t kUdsIoTimeoutUs = 5ULL * 1000 * 1000;  // 5s
+// P31: Adaptive UDS read timeout (>= 30s default; 60s for heavy diagnostics).
+static const uint64_t kUdsIoTimeoutUs = 30ULL * 1000 * 1000;        // 30s
+static const uint64_t kUdsSlowActionTimeoutUs = 60ULL * 1000 * 1000;  // 60s
 static const std::string kUdsDir = "/run/ossfs2";
+
+uint64_t compute_uds_read_timeout_us(std::string_view action) {
+  if (action == "debug-bundle" || action == "debug-nodetable" ||
+      action == "cd-mem-purge" || action == "cd-mem-prof" ||
+      action == "warmup" || action == "dump-status") {
+    return kUdsSlowActionTimeoutUs;
+  }
+  return kUdsIoTimeoutUs;
+}
+
+std::string discover_single_daemon_uds_path(const std::string &dir) {
+  DIR *dp = ::opendir(dir.c_str());
+  if (!dp) return {};
+  std::string found;
+  while (struct dirent *de = ::readdir(dp)) {
+    std::string_view name(de->d_name);
+    if (name.rfind("ossfs2_uds_", 0) != 0) continue;
+    if (name.size() < 5 || name.substr(name.size() - 5) != ".sock") continue;
+    std::string full = join_paths(dir, std::string(name));
+    struct stat st {};
+    if (::lstat(full.c_str(), &st) != 0 || !S_ISSOCK(st.st_mode)) continue;
+    if (!probe_uds_socket_alive(full)) continue;
+    if (!found.empty()) {
+      // Ambiguous: multiple live daemons running; caller must pass --pid.
+      ::closedir(dp);
+      return {};
+    }
+    found = std::move(full);
+  }
+  ::closedir(dp);
+  return found;
+}
 
 // Context structure to hold the process function on the heap.
 // This fixes a use-after-free bug where Photon's Delegate only stores
@@ -49,6 +84,9 @@ struct UdsHandlerContext {
   std::function<std::string(std::string_view, std::string_view)> process;
   std::atomic<int> active_conns{0};
   std::atomic<bool> stopping{false};
+  std::string socket_path;
+  dev_t sock_dev = 0;
+  ino_t sock_ino = 0;
 };
 
 // Static pointer to the context. Since each process has only one UDS server
@@ -156,23 +194,108 @@ static int uds_connection_handler(UdsHandlerContext *ctx,
   }
 #endif
 
+  // P33-21: Dual-protocol UDS framing auto-detection!
+  //   - If first byte is ASCII digit ('0'..'9'): 10-byte NUL-padded length
+  //     prefix + `action,param` (legacy `ossfs2 stats/warmup/dump-status`).
+  //   - If first byte is ASCII letter ('A'..'Z'|'a'..'z'): strictly printable
+  //     newline-terminated `action [param...]\n` (unified with `ossfs2 admin`,
+  //     `sysinfo_collector.sh`, `inject_ctl_fault.sh`). Any embedded NUL,
+  //     control byte, non-alpha prefix (e.g. `-5`), or EOF without `\n` fails
+  //     closed!
+  char first = 0;
+  if (!recv_exact(sock, &first, 1)) return -1;
+
+  const bool is_digit_prefix = (first >= '0' && first <= '9');
+  const bool is_alpha_prefix =
+      (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z');
+  if (!is_digit_prefix && !is_alpha_prefix) return -1;
+  bool line_protocol = is_alpha_prefix;
   std::string input;
-  if (!recv_message(sock, input, kMaxUdsRequestBytes, /*allow_empty=*/false)) {
-    return -1;
+  if (!line_protocol) {
+    char length_buf[kUdsMessageLengthSize + 1] = {0};
+    length_buf[0] = first;
+    if (!recv_exact(sock, length_buf + 1, kUdsMessageLengthSize - 1)) {
+      return -1;
+    }
+    size_t digits = 0;
+    while (digits < kUdsMessageLengthSize && length_buf[digits] != '\0') {
+      if (length_buf[digits] < '0' || length_buf[digits] > '9') return -1;
+      ++digits;
+    }
+    if (digits == 0) return -1;
+    char *endp = nullptr;
+    errno = 0;
+    unsigned long long parsed = std::strtoull(length_buf, &endp, 10);
+    if (errno != 0 || endp != length_buf + digits ||
+        parsed == 0 || parsed > kMaxUdsRequestBytes) {
+      return -1;
+    }
+    size_t remaining = static_cast<size_t>(parsed);
+    input.reserve(remaining);
+    char buf[kUdsRecvSize];
+    while (remaining > 0) {
+      size_t want = std::min<size_t>(kUdsRecvSize, remaining);
+      ssize_t recv_size = sock->recv(buf, want);
+      if (recv_size <= 0) return -1;
+      input.append(buf, static_cast<size_t>(recv_size));
+      remaining -= static_cast<size_t>(recv_size);
+    }
+  } else {
+    input.push_back(first);
+    bool got_newline = false;
+    while (input.size() < kMaxUdsRequestBytes) {
+      char ch = 0;
+      ssize_t n = sock->recv(&ch, 1);
+      if (n <= 0) return -1;  // Reject truncated / non-newline-terminated probe
+      if (ch == '\n') {
+        got_newline = true;
+        break;
+      }
+      if (ch == '\r') continue;
+      const unsigned char uc = static_cast<unsigned char>(ch);
+      if (uc == 0 || (uc < 0x20 && uc != '\t') || uc == 0x7f) {
+        return -1;  // Reject NUL / binary / control injection
+      }
+      input.push_back(ch);
+    }
+    if (!got_newline) return -1;
+    while (!input.empty() && (input.back() == ' ' || input.back() == '\t')) {
+      input.pop_back();
+    }
+    if (input.empty()) return -1;
   }
 
   std::string_view input_view = input;
   std::string_view action, param;
-  auto pos = input.find(',');
-  if (pos == std::string::npos) {
-    action = input_view;
+  if (!line_protocol) {
+    auto pos = input.find(',');
+    if (pos == std::string::npos) {
+      action = input_view;
+    } else {
+      action = input_view.substr(0, pos);
+      param = input_view.substr(pos + 1, input.size() - pos - 1);
+    }
   } else {
-    action = input_view.substr(0, pos);
-    param = input_view.substr(pos + 1, input.size() - pos - 1);
+    auto pos = input.find_first_of(" \t,");
+    if (pos == std::string::npos) {
+      action = input_view;
+    } else {
+      action = input_view.substr(0, pos);
+      size_t pstart = input.find_first_not_of(" \t", pos + 1);
+      if (pstart != std::string::npos) {
+        param = input_view.substr(pstart);
+      }
+    }
   }
 
+  sock->timeout(compute_uds_read_timeout_us(action));
   std::string output = ctx->process(action, param);
-  (void)send_message(sock, output);
+  if (line_protocol) {
+    if (output.empty() || output.back() != '\n') output.push_back('\n');
+    (void)send_exact(sock, output.data(), output.size());
+  } else {
+    (void)send_message(sock, output);
+  }
   return 0;
 }
 
@@ -185,14 +308,15 @@ void send_uds_request(const std::string &uds_path, const std::string &action,
     return;
   }
   DEFER(delete client);
-  client->timeout(kUdsIoTimeoutUs);  // 5s
+  const uint64_t io_timeout_us = compute_uds_read_timeout_us(action);
+  client->timeout(kUdsIoTimeoutUs);
   auto stream = client->connect(uds_path.c_str(), uds_path.size());
   if (stream == nullptr) {
     std::cerr << "Failed to connect to " << uds_path << std::endl;
     return;
   }
   DEFER(delete stream);
-  stream->timeout(kUdsIoTimeoutUs);
+  stream->timeout(io_timeout_us);
 
   std::string sent_content = action + "," + additional_param;
   if (!send_message(stream, sent_content)) {
@@ -228,12 +352,35 @@ photon::net::ISocketServer *create_uds_server(
   }
 
   ::mkdir(kUdsDir.c_str(), 0755);
+  // P29 (NEW-P0-14): Hold companion .lock flock during UDS bind/stale-probe
+  // and verify ECONNREFUSED + (st_dev, st_ino) before unlinking so a live
+  // daemon's control socket can never be hijacked.
+  const std::string lock_path = uds_path + ".lock";
+  int bind_lock_fd = open_or_create_with_flock_verified(
+      lock_path, 0600, /*timeout_ms=*/2000);
+  if (bind_lock_fd < 0) {
+    LOG_ERROR("Failed to acquire UDS bind lock ` (errno=`)", lock_path, errno);
+    return nullptr;
+  }
+  DEFER({
+    ::close(bind_lock_fd);
+  });
+
   int r = uds_server->bind(uds_path.c_str(), uds_path.size());
   if (r != 0) {
     if (errno == EADDRINUSE) {
-      LOG_WARN("Remove UDS file: `", uds_path);
-      ::unlink(uds_path.c_str());
-      r = uds_server->bind(uds_path.c_str(), uds_path.size());
+      struct stat stale_st {};
+      if (::lstat(uds_path.c_str(), &stale_st) == 0 &&
+          S_ISSOCK(stale_st.st_mode) && !probe_uds_socket_alive(uds_path)) {
+        LOG_WARN("Remove stale dead UDS file: `", uds_path);
+        (void)unlink_uds_if_same_inode(uds_path, stale_st.st_dev,
+                                       stale_st.st_ino);
+        r = uds_server->bind(uds_path.c_str(), uds_path.size());
+      } else {
+        LOG_ERROR("Refusing to clobber active/non-socket UDS path `", uds_path);
+        errno = EADDRINUSE;
+        return nullptr;
+      }
     }
 
     if (r != 0) {
@@ -242,6 +389,12 @@ photon::net::ISocketServer *create_uds_server(
     }
   }
   (void)::chmod(uds_path.c_str(), 0600);
+  struct stat bound_st {};
+  if (::lstat(uds_path.c_str(), &bound_st) == 0 && S_ISSOCK(bound_st.st_mode)) {
+    ctx->socket_path = uds_path;
+    ctx->sock_dev = bound_st.st_dev;
+    ctx->sock_ino = bound_st.st_ino;
+  }
 
   // Use static handler with heap-allocated context.
   // Explicitly construct Handler (Delegate) with context pointer and function.
@@ -266,13 +419,21 @@ void destroy_uds_server(photon::net::ISocketServer *server) {
     server->terminate();
     if (g_uds_context) {
       // Wait for any in-flight UDS handler coroutines to finish before
-      // freeing UdsHandlerContext (bounded slightly beyond the 5s socket IO
-      // timeout so shutdown can never hang indefinitely).
+      // freeing UdsHandlerContext (bounded up to 31s to match adaptive 30s IO
+      // timeout while keeping idle teardown instantaneous).
       for (int i = 0;
-           i < 600 &&
+           i < 3100 &&
            g_uds_context->active_conns.load(std::memory_order_acquire) > 0;
            ++i) {
         photon::thread_usleep(10 * 1000);
+      }
+      if (!g_uds_context->socket_path.empty()) {
+        if (g_uds_context->sock_ino != 0) {
+          (void)unlink_uds_if_same_inode(g_uds_context->socket_path,
+                                         g_uds_context->sock_dev,
+                                         g_uds_context->sock_ino);
+        }
+        (void)::unlink((g_uds_context->socket_path + ".lock").c_str());
       }
       if (g_uds_context->active_conns.load(std::memory_order_acquire) == 0) {
         delete g_uds_context;

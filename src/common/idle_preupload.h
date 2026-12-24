@@ -24,7 +24,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -124,12 +126,18 @@ class PartVersionTracker {
 class IdlePreuploadScheduler {
  public:
   struct Task {
+    uint64_t mount_id = 0;
     uint32_t part_num = 0;
     uint64_t snap_upload_gen = 0;
     uint64_t snap_part_gen = 0;
     std::shared_ptr<PartVersionTracker> tracker;
     std::function<int(std::string *etag_out)> execute;
   };
+
+  static uint64_t next_mount_id() {
+    static std::atomic<uint64_t> seq{1};
+    return seq.fetch_add(1, std::memory_order_relaxed);
+  }
 
   struct Stats {
     uint32_t ordinary_pending = 0;
@@ -291,6 +299,29 @@ class IdlePreuploadScheduler {
     return true;
   }
 
+  // P29 (P0-12): Cancel all queued pre-upload tasks belonging to `mount_id`
+  // and wait until every in-flight worker executing a task for `mount_id` has
+  // exited before `~OssFs()` destroys `bg_vcpu_env_` / `upload_sem_`!
+  bool cancel_and_drain_mount(uint64_t mount_id, uint64_t timeout_ms = 5000) {
+    if (mount_id == 0) return true;
+    std::unique_lock<std::mutex> lk(mu_);
+    for (auto it = queue_.begin(); it != queue_.end();) {
+      if (it->mount_id == mount_id) {
+        it = queue_.erase(it);
+        queued_count_.fetch_sub(1, std::memory_order_release);
+        skipped_before_io_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        ++it;
+      }
+    }
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(timeout_ms);
+    return drain_cv_.wait_until(lk, deadline, [&]() {
+      auto it = active_per_mount_.find(mount_id);
+      return it == active_per_mount_.end() || it->second == 0;
+    });
+  }
+
   // Blocks until all queued & in-flight tasks finish or timeout_ms elapses.
   bool drain_for_test(uint64_t timeout_ms = 5000) {
     auto deadline = std::chrono::steady_clock::now() +
@@ -362,6 +393,9 @@ class IdlePreuploadScheduler {
           queue_.pop_front();
           queued_count_.fetch_sub(1, std::memory_order_release);
           active_idle_workers_.fetch_add(1, std::memory_order_acq_rel);
+          if (task.mount_id != 0) {
+            active_per_mount_[task.mount_id]++;
+          }
           got = true;
         }
       }
@@ -397,10 +431,24 @@ class IdlePreuploadScheduler {
         }
       }
       active_idle_workers_.fetch_sub(1, std::memory_order_acq_rel);
+      if (task.mount_id != 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = active_per_mount_.find(task.mount_id);
+        if (it != active_per_mount_.end()) {
+          if (it->second <= 1) {
+            active_per_mount_.erase(it);
+            drain_cv_.notify_all();
+          } else {
+            it->second--;
+          }
+        }
+      }
     }
   }
 
   std::mutex mu_;
+  std::condition_variable drain_cv_;
+  std::unordered_map<uint64_t, uint32_t> active_per_mount_;
   std::deque<Task> queue_;
   std::vector<std::thread> workers_;
   std::atomic<bool> running_{false};

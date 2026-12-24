@@ -50,6 +50,8 @@ struct MetricTagSchema {
   // Normalizes arbitrary runtime tag pairs against this compile-time whitelist:
   // unknown/unbounded tags are dropped; missing whitelisted tags receive their
   // deterministic default value ("unknown" / "0").
+  // P31: Later (local) entries override earlier (global) entries instead of
+  // stopping at the first match!
   std::vector<std::pair<std::string, std::string>> sanitize_tags(
       const std::vector<std::pair<std::string_view, std::string_view>> &raw)
       const {
@@ -60,12 +62,25 @@ struct MetricTagSchema {
       for (const auto &kv : raw) {
         if (kv.first == tags[i].key && !kv.second.empty()) {
           chosen = kv.second;
-          break;
         }
       }
       out.emplace_back(std::string(tags[i].key), std::string(chosen));
     }
     return out;
+  }
+
+  // P31: Merges global default tags with per-call local tags, guaranteeing
+  // local tags strictly override global tags before whitelist sanitization.
+  std::vector<std::pair<std::string, std::string>> merge_and_sanitize_tags(
+      const std::vector<std::pair<std::string_view, std::string_view>>
+          &global_tags,
+      const std::vector<std::pair<std::string_view, std::string_view>>
+          &local_tags) const {
+    std::vector<std::pair<std::string_view, std::string_view>> merged;
+    merged.reserve(global_tags.size() + local_tags.size());
+    merged.insert(merged.end(), global_tags.begin(), global_tags.end());
+    merged.insert(merged.end(), local_tags.begin(), local_tags.end());
+    return sanitize_tags(merged);
   }
 };
 

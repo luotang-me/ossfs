@@ -20,7 +20,36 @@ endif ()
 option(ENABLE_TESTING "Build testing" OFF)
 option(ENABLE_COVERAGE "Build with coverage" OFF)
 option(ENABLE_ASAN "Build with address sanitizer" OFF)
+option(ENABLE_TSAN "Build with thread sanitizer" OFF)
+option(ENABLE_UBSAN "Build with undefined behavior sanitizer" OFF)
+option(ENABLE_CCACHE "Use ccache compiler launcher when available" OFF)
 option(SEPARATE_DEBUG_SYMBOLS "Separate debug symbols" OFF)
+
+# P31: Optional ccache launcher + bounded ExternalProject build parallelism (-j16)
+set(_OSSFS_CCACHE_CMAKE_ARGS)
+if (ENABLE_CCACHE)
+  find_program(_CCACHE_PROG ccache)
+  if (_CCACHE_PROG)
+    set(CMAKE_C_COMPILER_LAUNCHER "${_CCACHE_PROG}")
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${_CCACHE_PROG}")
+    list(APPEND _OSSFS_CCACHE_CMAKE_ARGS
+      "-DCMAKE_C_COMPILER_LAUNCHER=${_CCACHE_PROG}"
+      "-DCMAKE_CXX_COMPILER_LAUNCHER=${_CCACHE_PROG}")
+    message(STATUS "ENABLE_CCACHE=ON: using ${_CCACHE_PROG}")
+  else()
+    message(WARNING "ENABLE_CCACHE=ON but ccache executable was not found")
+  endif()
+endif()
+include(ProcessorCount)
+ProcessorCount(_OSSFS_NPROC)
+if (NOT _OSSFS_NPROC OR _OSSFS_NPROC LESS 1)
+  set(_OSSFS_NPROC 4)
+endif()
+if (_OSSFS_NPROC GREATER 16)
+  set(_OSSFS_EXTPROJ_JOBS 16)
+else()
+  set(_OSSFS_EXTPROJ_JOBS ${_OSSFS_NPROC})
+endif()
 
 if (NOT CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 9)
   message(FATAL_ERROR "need gcc version >= 9.0" )
@@ -36,40 +65,89 @@ set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2 -DNDEBUG -g")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
 
-# Get OSSFS2 version, commit ID and build time
-execute_process(
-  COMMAND git log --format=%H -n1
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-  OUTPUT_VARIABLE OSSFS_COMMIT_ID
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-)
-
-execute_process(
-  COMMAND date -u "+%Y-%m-%d.%H:%M:%S.%Z"
-  OUTPUT_VARIABLE OSSFS_BUILD_TIME
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-)
-
+# P31: Single-TU version metadata generation (eliminates global
+# -DOSSFS_COMMIT_ID / -DOSSFS_BUILD_TIME rebuild storms and gracefully handles
+# source tarballs without `.git`).
 set(OSSFS_VERSION_ID ${PROJECT_VERSION})
+set(_OSSFS_BUILD_VERSION_CPP "${CMAKE_BINARY_DIR}/build_version_generated.cpp")
+execute_process(
+  COMMAND ${CMAKE_COMMAND}
+    -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+    -DVERSION_ID=${OSSFS_VERSION_ID}
+    -DOUTPUT_CPP=${_OSSFS_BUILD_VERSION_CPP}
+    -P ${CMAKE_SOURCE_DIR}/cmake/build_version.cmake
+)
+add_custom_target(ossfs_build_version_gen
+  COMMAND ${CMAKE_COMMAND}
+    -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+    -DVERSION_ID=${OSSFS_VERSION_ID}
+    -DOUTPUT_CPP=${_OSSFS_BUILD_VERSION_CPP}
+    -P ${CMAKE_SOURCE_DIR}/cmake/build_version.cmake
+  BYPRODUCTS ${_OSSFS_BUILD_VERSION_CPP}
+  COMMENT "Checking build_version_generated.cpp"
+)
+set(OSSFS_COMMIT_ID "unknown")
+if (EXISTS "${CMAKE_SOURCE_DIR}/.git")
+  execute_process(
+    COMMAND git -c safe.directory=${CMAKE_SOURCE_DIR} log --format=%H -n1
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    OUTPUT_VARIABLE _ossfs_git_sha
+    RESULT_VARIABLE _ossfs_git_rc
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+  if (_ossfs_git_rc EQUAL 0 AND NOT "${_ossfs_git_sha}" STREQUAL "")
+    set(OSSFS_COMMIT_ID "${_ossfs_git_sha}")
+  endif()
+endif()
 
 add_definitions("-D_FILE_OFFSET_BITS=64")
 
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Werror -Wno-error=unused-result")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -ffunction-sections -fdata-sections")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Werror -Wno-error=unused-result -ffunction-sections -fdata-sections")
 if (${ARCH} STREQUAL x86_64)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -msse4.2 -mpclmul")
 endif ()
 
+if (ENABLE_ASAN AND ENABLE_TSAN)
+  message(FATAL_ERROR "ENABLE_ASAN and ENABLE_TSAN are mutually exclusive")
+endif()
+
 if (ENABLE_TESTING AND ENABLE_COVERAGE)
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fprofile-arcs -ftest-coverage -g")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fprofile-arcs -ftest-coverage -g")
   set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fprofile-arcs -ftest-coverage -g")
   set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fprofile-arcs -ftest-coverage -g")
 endif()
 
+set(_PHOTON_EXTRA_CXX_FLAGS "-Wno-unused-value")
 if (ENABLE_ASAN)
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=address -fno-omit-frame-pointer")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=address -fno-omit-frame-pointer")
   set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -lasan")
   set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -lasan")
 endif ()
+if (ENABLE_TSAN)
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=thread -fno-omit-frame-pointer")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=thread -fno-omit-frame-pointer")
+  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=thread")
+  set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fsanitize=thread")
+  set(_PHOTON_EXTRA_CXX_FLAGS "${_PHOTON_EXTRA_CXX_FLAGS} -fsanitize=thread -fno-omit-frame-pointer")
+endif ()
+if (ENABLE_UBSAN)
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer")
+  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=undefined")
+  set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fsanitize=undefined")
+  set(_PHOTON_EXTRA_CXX_FLAGS "${_PHOTON_EXTRA_CXX_FLAGS} -fsanitize=undefined -fno-sanitize-recover=all")
+endif ()
+
+set(_OSSFS_STDLIB_LINK_FLAGS -static-libgcc -static-libstdc++)
+if (ENABLE_TSAN)
+  # TSan intercepts dynamic libstdc++ synchronization primitives cleanly;
+  # static libstdc++ under TSan causes false positives / linker conflicts.
+  set(_OSSFS_STDLIB_LINK_FLAGS "")
+endif()
 
 # Set default build type to Release
 if (NOT CMAKE_BUILD_TYPE)
@@ -170,8 +248,9 @@ ExternalProject_Add(PhotonLibOS
   UPDATE_DISCONNECTED ON
   DEPENDS ${_PHOTON_DEPS}
   CMAKE_ARGS
+    ${_OSSFS_CCACHE_CMAKE_ARGS}
     -DCMAKE_BUILD_TYPE=${_PHOTON_BUILD_TYPE}
-    -DCMAKE_CXX_FLAGS=-Wno-unused-value
+    -DCMAKE_CXX_FLAGS=${_PHOTON_EXTRA_CXX_FLAGS}
     -DPHOTON_CXX_STANDARD=17
     -DPHOTON_BUILD_TESTING=OFF
     -DPHOTON_BUILD_WITH_ASAN=${ENABLE_ASAN}
@@ -184,7 +263,7 @@ ExternalProject_Add(PhotonLibOS
     -DOPENSSL_CRYPTO_LIBRARIES=${_PHOTON_OPENSSL_CRYPTO_LIB}
     -DAIO_INCLUDE_DIRS=${AIO_INCLUDE_DIRS}
     -DAIO_LIBRARIES=${AIO_LIBRARIES}
-  BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target _photon_static_archive copy_includes
+  BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target _photon_static_archive copy_includes -- -j${_OSSFS_EXTPROJ_JOBS}
   INSTALL_COMMAND ""
 )
 
@@ -287,6 +366,7 @@ set(static_deps
 
 option(OSSFS_REQUIRE_CURL_CARES
   "Fail CMake configure if libcurl lacks genuine c-ares async DNS resolver (anti-curl#4852; rejects threaded libc resolver)" OFF)
+include(cmake/cares.cmake)
 set(OSSFS_CURL_HAS_ASYNCH_DNS 0)
 set(OSSFS_CURL_HAS_CARES 0)
 if (CURL_FOUND)
@@ -351,7 +431,19 @@ if (CURL_FOUND)
   endif()
 endif()
 
-add_library(ossfs2_common STATIC ${ossfs2_common_srcs})
+add_library(ossfs2_common STATIC ${ossfs2_common_srcs} ${_OSSFS_BUILD_VERSION_CPP})
+add_dependencies(ossfs2_common ossfs_build_version_gen)
+if (TARGET ossfs_cares_static)
+  add_dependencies(ossfs2_common ossfs_cares_static)
+endif()
+if (ENABLE_TESTING AND ENABLE_COVERAGE)
+  # P31 + P34-9: Keep CRC/checksum/crypto-heavy TUs at -O2 in coverage builds.
+  set_source_files_properties(
+    src/fs/disk_cache.cpp
+    src/oss/oss_store.cpp
+    src/oss/clouddrive/cd_s3.cpp
+    PROPERTIES COMPILE_OPTIONS "-O2")
+endif()
 if (CURL_FOUND)
   target_include_directories(ossfs2_common PRIVATE ${CURL_INCLUDE_DIRS})
   target_compile_definitions(ossfs2_common PUBLIC
@@ -410,25 +502,30 @@ set_target_properties(ossfs2 PROPERTIES
   INSTALL_RPATH "$ORIGIN/../lib64/ossfs2:${OSSFS2_RPATH}:${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBFUSE_RPATH_PREFIX}$ORIGIN:${COMMON_RPATH}")
 
 target_compile_definitions(ossfs2 PRIVATE
-  OSSFS_COMMIT_ID=${OSSFS_COMMIT_ID}
-  OSSFS_BUILD_TIME=${OSSFS_BUILD_TIME}
   OSSFS_VERSION_ID=${OSSFS_VERSION_ID})
+target_link_options(ossfs2 PRIVATE
+  -Wl,--gc-sections -Wl,--as-needed)
 
 target_link_libraries(ossfs2 ossfs2_common ${static_deps} ${LIBFUSE_LIBRARIES}
-  ${CURL_LIBRARIES} z rt dl pthread -static-libgcc -static-libstdc++
+  ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS} z rt dl pthread ${_OSSFS_STDLIB_LINK_FLAGS}
   -Wl,--exclude-libs,libssl.a:libcrypto.a)
 
 # DAOS libioil-style LD_PRELOAD transparent read-bypass library for older Linux
 # kernels (3.10 / 4.19 / 5.4 / 5.15) lacking FUSE_PASSTHROUGH / FUSE_IO_URING.
 add_library(ossfs2_bypass SHARED src/bypass/ossfs2_bypass.c)
+set(_OSSFS2_EXPMAP "${CMAKE_CURRENT_SOURCE_DIR}/src/ossfs2.expmap")
 set_target_properties(ossfs2_bypass PROPERTIES
   C_STANDARD 11
   C_STANDARD_REQUIRED ON
   C_EXTENSIONS ON
   INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/src"
-  INSTALL_RPATH "")
+  INSTALL_RPATH ""
+  LINK_DEPENDS "${_OSSFS2_EXPMAP}")
 target_compile_options(ossfs2_bypass PRIVATE
   -Wall -Wextra -Werror -U_FORTIFY_SOURCE -U_FILE_OFFSET_BITS)
+target_link_options(ossfs2_bypass PRIVATE
+  "-Wl,--version-script=${_OSSFS2_EXPMAP}"
+  "-Wl,-Bsymbolic")
 target_link_libraries(ossfs2_bypass PRIVATE ${CMAKE_DL_LIBS} pthread)
 
 if (SEPARATE_DEBUG_SYMBOLS OR CPACK_GENERATOR)
@@ -548,6 +645,16 @@ add_custom_command(
 add_custom_target(generate_ossfs2_symlink ALL DEPENDS ${CMAKE_BINARY_DIR}/mount.ossfs2)
 install(FILES ${CMAKE_BINARY_DIR}/mount.ossfs2 DESTINATION /usr/sbin
         COMPONENT main)
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/tools/
+        DESTINATION /usr/local/share/ossfs2/tools
+        COMPONENT main
+        USE_SOURCE_PERMISSIONS)
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/deploy/systemd/
+        DESTINATION /usr/local/share/ossfs2/systemd
+        COMPONENT main)
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/deploy/profiles/
+        DESTINATION /usr/local/share/ossfs2/profiles
+        COMPONENT main)
 
 if (SEPARATE_DEBUG_SYMBOLS OR CPACK_GENERATOR)
   install(FILES ${CMAKE_BINARY_DIR}/ossfs2.debug DESTINATION 
@@ -555,6 +662,7 @@ if (SEPARATE_DEBUG_SYMBOLS OR CPACK_GENERATOR)
 endif()
 
 if (ENABLE_TESTING)
+  enable_testing()
   set(test_static_deps ${static_deps})
   list(APPEND test_static_deps ${GOOGLETEST_LIBRARIES})
 
@@ -570,18 +678,42 @@ if (ENABLE_TESTING)
   add_executable(ossfs2-test ${ossfs2_test_srcs} src/options.cpp
                  src/fuse_adapter_ll.cpp)
 
-  # Compile the consolidated 12k-line ByteFuse/TosFuse unit test TU at -O1 -g0
-  # (~20s instead of ~8m single-threaded -O2 -g) without altering ossfs2 flags
-  # or -Wall -Werror / sanitizer checks.
+  # Compile unit test TUs at -O1 (-g1 under sanitizers, -g0 otherwise) so test
+  # builds complete in ~15-20s instead of ~4m while keeping full -O2 -g on
+  # production ossfs2 and preserving -Wall -Werror / sanitizer checks.
+  if (ENABLE_ASAN OR ENABLE_UBSAN OR ENABLE_TSAN)
+    set(_OSSFS_TEST_OPT_FLAGS "-O1;-g1")
+  else()
+    set(_OSSFS_TEST_OPT_FLAGS "-O1;-g0")
+  endif()
   set_source_files_properties(
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/oss/clouddrive/test/test_bytefuse_tosfuse.cpp
-    PROPERTIES COMPILE_OPTIONS "-O1;-g0")
+    ${ossfs2_test_srcs}
+    PROPERTIES COMPILE_OPTIONS "${_OSSFS_TEST_OPT_FLAGS}")
 
   set_target_properties(ossfs2-test PROPERTIES
     BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBURING_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib")
+  target_compile_definitions(ossfs2-test PRIVATE
+    OSSFS_VERSION_ID=${OSSFS_VERSION_ID})
+  target_link_options(ossfs2-test PRIVATE
+    -Wl,--gc-sections -Wl,--as-needed)
   target_link_libraries(ossfs2-test ossfs2_common ${test_static_deps}
-    ${LIBFUSE_LIBRARIES} ${CURL_LIBRARIES} z rt dl pthread -static-libgcc -static-libstdc++
+    ${LIBFUSE_LIBRARIES} ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS} z rt dl pthread
+    ${_OSSFS_STDLIB_LINK_FLAGS}
     -Wl,--exclude-libs,libssl.a:libcrypto.a)
+
+  add_test(NAME ossfs2_unit_tests
+    COMMAND ossfs2-test --gtest_brief=1 --gtest_filter=-*Ossfs2*Test.*:*Hdfs*Test.*)
+  set_tests_properties(ossfs2_unit_tests PROPERTIES
+    COST 100
+    RUN_SERIAL TRUE)
+
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if (Python3_FOUND)
+    add_test(NAME ossfs2_tools_unit_tests
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/tools/test_tools_hermetic.py -v)
+    set_tests_properties(ossfs2_tools_unit_tests PROPERTIES
+      COST 10)
+  endif()
 endif()
 
 set(CPACK_COMPONENTS_ALL main debuginfo)

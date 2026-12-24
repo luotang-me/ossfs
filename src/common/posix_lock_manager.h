@@ -357,6 +357,56 @@ class PosixLockManager {
     return imported;
   }
 
+  // P29 (NEW-P0-18): Compact text serialization for native FUSE smooth-upgrade
+  // state handoff (`FuseUpgradeState::posix_locks_blob`).
+  std::string serialize_state() const {
+    auto recs = export_all_locks();
+    if (recs.empty()) return {};
+    std::string out;
+    out.reserve(recs.size() * 64);
+    for (const auto &r : recs) {
+      char buf[160];
+      int n = std::snprintf(
+          buf, sizeof(buf), "%llu,%llu,%lld,%d,%llu,%llu,%d;",
+          static_cast<unsigned long long>(r.ino),
+          static_cast<unsigned long long>(r.owner),
+          static_cast<long long>(r.pid), static_cast<int>(r.type),
+          static_cast<unsigned long long>(r.start),
+          static_cast<unsigned long long>(r.end), r.is_flock ? 1 : 0);
+      if (n > 0) out.append(buf, static_cast<size_t>(n));
+    }
+    return out;
+  }
+
+  size_t deserialize_state(std::string_view blob) {
+    if (blob.empty()) return 0;
+    std::vector<PersistedLockRecord> recs;
+    size_t pos = 0;
+    while (pos < blob.size()) {
+      size_t semi = blob.find(';', pos);
+      if (semi == std::string_view::npos) semi = blob.size();
+      std::string item(blob.substr(pos, semi - pos));
+      pos = semi + 1;
+      if (item.empty()) continue;
+      unsigned long long ino = 0, owner = 0, start = 0, end = 0;
+      long long pid = 0;
+      int type = 0, is_flock = 0;
+      if (std::sscanf(item.c_str(), "%llu,%llu,%lld,%d,%llu,%llu,%d", &ino,
+                      &owner, &pid, &type, &start, &end, &is_flock) == 7) {
+        PersistedLockRecord rec;
+        rec.ino = static_cast<uint64_t>(ino);
+        rec.owner = static_cast<uint64_t>(owner);
+        rec.pid = static_cast<pid_t>(pid);
+        rec.type = static_cast<int16_t>(type);
+        rec.start = static_cast<uint64_t>(start);
+        rec.end = static_cast<uint64_t>(end);
+        rec.is_flock = (is_flock != 0);
+        recs.push_back(rec);
+      }
+    }
+    return import_all_locks(recs);
+  }
+
   void clear() {
     std::lock_guard<std::mutex> lk(mu_);
     locks_.clear();

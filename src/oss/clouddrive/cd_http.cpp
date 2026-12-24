@@ -299,13 +299,14 @@ ssize_t IovecSink::write(const void *buf, size_t n) {
     advance_written(len);
     copied += len;
   }
-  // The server sent more than the requested range.
-  if (copied != n) return -EIO;
+  // P33-18 (TosFuse external-get-response): Return non-retryable -EMSGSIZE
+  // (NOT retryable -EIO) when server body overflows caller sink capacity.
+  if (copied != n) return -EMSGSIZE;
   return static_cast<ssize_t>(n);
 }
 
 ssize_t FdSink::write(const void *buf, size_t n) {
-  if (written_ + n > capacity_) return -EIO;
+  if (written_ + n > capacity_) return -EMSGSIZE;
   size_t done = 0;
   while (done < n) {
     ssize_t r = ::pwrite(fd_, static_cast<const char *>(buf) + done, n - done,
@@ -329,6 +330,22 @@ std::string_view HttpResponse::header(std::string_view name) const {
     }
   }
   return "";
+}
+
+bool HttpResponse::singleton_header(std::string_view name,
+                                    std::string_view *out) const {
+  if (out) *out = "";
+  if (name.empty()) return true;
+  bool found = false;
+  for (const auto &h : headers) {
+    if (h.name.size() == name.size() &&
+        strncasecmp(h.name.data(), name.data(), name.size()) == 0) {
+      if (found) return false;
+      found = true;
+      if (out) *out = h.value;
+    }
+  }
+  return true;
 }
 
 namespace {
@@ -1668,12 +1685,17 @@ std::string detect_ca_bundle(const std::string &configured_ca) {
   if (!configured_ca.empty()) return configured_ca;
   const char *env = std::getenv("SSL_CERT_FILE");
   if (env && env[0] != '\0') return std::string(env);
+  // P30 (P1): Unified 9-path multi-distro CA bundle probe (aligned with ssl_probe.h).
   static constexpr const char *kDefaultCaPaths[] = {
       "/etc/ssl/certs/ca-certificates.crt",
       "/etc/pki/tls/certs/ca-bundle.crt",
-      "/etc/ssl/ca-bundle.pem",
       "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+      "/etc/ssl/ca-bundle.pem",
+      "/etc/pki/tls/cacert.pem",
       "/etc/ssl/cert.pem",
+      "/var/lib/ca-certificates/ca-bundle.pem",
+      "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+      "/usr/share/ca-certificates/cacert.pem",
   };
   for (const char *path : kDefaultCaPaths) {
     if (::access(path, R_OK) == 0) {
@@ -2017,6 +2039,8 @@ HttpTransportStats PhotonHttpTransport::transport_stats() const {
   st.zero_copy_msg_tx_bytes =
       zero_copy_msg_tx_bytes_.load(std::memory_order_relaxed);
   st.ktls_connections = ktls_connections_.load(std::memory_order_relaxed);
+  st.slow_warn_requests = slow_warn_requests_.load(std::memory_order_relaxed);
+  st.slow_error_requests = slow_error_requests_.load(std::memory_order_relaxed);
   return st;
 }
 
@@ -2932,6 +2956,9 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
       (req.sink != nullptr || req.body_size >= 1024ULL * 1024);
   uint64_t eff_timeout_us =
       req.timeout_us > 0 ? req.timeout_us : opts_.timeout_us;
+  if (req.method == HttpMethod::kDelete) {
+    eff_timeout_us = clamp_delete_deadline_us(eff_timeout_us, req.timeout_us);
+  }
   if (req.timeout_us == 0 && is_bulk && opts_.low_speed_time_sec > 0) {
     eff_timeout_us =
         std::max<uint64_t>(eff_timeout_us, 600ULL * 1000 * 1000);
@@ -3110,6 +3137,18 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
   }
   total_requests_.fetch_add(1, std::memory_order_relaxed);
   http1_requests_.fetch_add(1, std::memory_order_relaxed);
+  const uint64_t total_lat_us = steady_now_us() - start_us;
+  if (total_lat_us >= kHttpSlowErrorUs) {
+    slow_error_requests_.fetch_add(1, std::memory_order_relaxed);
+    LOG_ERROR("HTTP slow error (`ms): ` ` status=`", total_lat_us / 1000ULL,
+              http_method_name(req.method), redact_http_url(req.url),
+              resp.status);
+  } else if (total_lat_us >= kHttpSlowWarnUs) {
+    slow_warn_requests_.fetch_add(1, std::memory_order_relaxed);
+    LOG_WARN("HTTP slow warn (`ms): ` ` status=`", total_lat_us / 1000ULL,
+             http_method_name(req.method), redact_http_url(req.url),
+             resp.status);
+  }
   if (!to_sink && !resp.body.empty()) {
     std::string_view ce = resp.header("Content-Encoding");
     if (contains_token_ci(ce, "gzip")) {

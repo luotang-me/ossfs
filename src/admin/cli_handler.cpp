@@ -29,14 +29,25 @@
 namespace OssFileSystem {
 namespace Admin {
 
+static std::string resolve_target_uds_path(pid_t pid) {
+  if (pid != 0) {
+    return generate_uds_path_from_pid(pid);
+  }
+  auto discovered = discover_single_daemon_uds_path();
+  if (discovered.empty()) {
+    std::cerr << "Error: pid is not specified and single daemon UDS could not "
+                 "be auto-discovered"
+              << std::endl;
+  }
+  return discovered;
+}
+
 static int send_uds_request_common(pid_t pid, const std::string &command,
                                    const std::string &params = "") {
-  if (pid == 0) {
-    std::cerr << "Error: pid is not specified" << std::endl;
+  auto uds_path = resolve_target_uds_path(pid);
+  if (uds_path.empty()) {
     return 1;
   }
-
-  auto uds_path = generate_uds_path_from_pid(pid);
   std::string output;
   send_uds_request(uds_path, command, params, output);
   std::cout << output << std::endl;
@@ -69,11 +80,10 @@ static void print_time() {
 
 int stats_show_command_handler(bool stats_continue, pid_t pid,
                                size_t interval) {
-  if (pid == 0) {
-    std::cerr << "Error: pid is not specified" << std::endl;
+  auto uds_path = resolve_target_uds_path(pid);
+  if (uds_path.empty()) {
     return 1;
   }
-  auto uds_path = generate_uds_path_from_pid(pid);
   if (stats_continue) {
     while (true) {
       print_time();
@@ -87,11 +97,10 @@ int stats_show_command_handler(bool stats_continue, pid_t pid,
 }
 
 int stats_set_command_handler(pid_t pid, const std::string &filter) {
-  if (pid == 0) {
-    std::cerr << "Error: pid is not specified" << std::endl;
+  auto uds_path = resolve_target_uds_path(pid);
+  if (uds_path.empty()) {
     return 1;
   }
-  auto uds_path = generate_uds_path_from_pid(pid);
   set_enabled_metrics_to_uds_server(uds_path, filter);
   return 0;
 }

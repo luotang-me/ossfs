@@ -239,13 +239,17 @@ class FusePassthroughTracker {
 
   // Smooth upgrade write-passthrough freeze: atomically refuses new
   // write-passthrough attaches if no write-passthrough handles are active.
-  // Returns false (without setting freeze) if any write-pt handle is open.
-  bool try_begin_write_pt_freeze() {
+  // P34-7: Enforces a 3-second auto-thaw lease so a crashed upgrade peer can
+  // never permanently wedge write-passthrough on the surviving live mount.
+  bool try_begin_write_pt_freeze(uint64_t lease_ms = 3000) {
     std::lock_guard<std::mutex> lk(mu_);
     if (total_write_passthrough_opens_ > 0) {
       return false;
     }
     write_pt_frozen_ = true;
+    write_pt_freeze_deadline_ =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(std::max<uint64_t>(1, lease_ms));
     return true;
   }
 
@@ -256,7 +260,7 @@ class FusePassthroughTracker {
 
   bool is_write_pt_frozen() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return write_pt_frozen_;
+    return is_write_pt_frozen_locked();
   }
 
   // Waits up to timeout_ms for active passthrough handles on ino to finish
@@ -434,7 +438,7 @@ class FusePassthroughTracker {
     bool reused_fastpath = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
-      if (is_write_pt && write_pt_frozen_) {
+      if (is_write_pt && is_write_pt_frozen_locked()) {
         auto it = inodes_.find(ino);
         if (strict_conflict && it != inodes_.end() &&
             it->second.passthrough_opens > 0) {
@@ -560,7 +564,7 @@ class FusePassthroughTracker {
     {
       std::lock_guard<std::mutex> lk(mu_);
       auto &st = inodes_[ino];
-      if (is_write_pt && write_pt_frozen_) {
+      if (is_write_pt && is_write_pt_frozen_locked()) {
         redundant_bid_to_close = new_bid;
         if (strict_conflict && st.passthrough_opens > 0) {
           *conflict_with_active_pt_out = true;
@@ -1073,9 +1077,19 @@ class FusePassthroughTracker {
   size_t idle_pool_capacity_ = 0;
   std::list<IdleBacking> idle_lru_;
   std::unordered_map<uint64_t, std::list<IdleBacking>::iterator> idle_index_;
+  bool is_write_pt_frozen_locked() const {
+    if (!write_pt_frozen_) return false;
+    if (std::chrono::steady_clock::now() > write_pt_freeze_deadline_) {
+      write_pt_frozen_ = false;
+      return false;
+    }
+    return true;
+  }
+
   uint32_t total_write_passthrough_opens_ = 0;
   uint64_t active_backing_ids_ = 0;
-  bool write_pt_frozen_ = false;
+  mutable bool write_pt_frozen_ = false;
+  mutable std::chrono::steady_clock::time_point write_pt_freeze_deadline_{};
   std::atomic<bool> disabled_{false};
   std::atomic<uint64_t> attach_hits_{0};
   std::atomic<uint64_t> attach_reuses_{0};

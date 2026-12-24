@@ -1,0 +1,23 @@
+{
+  "_comment": "P31/P33-22: High-density Serverless / Container Sandbox profile (all keys verified against cd_oauth.cpp).",
+  "provider": "s3",
+  "s3_endpoint": "http://127.0.0.1:9000",
+  "s3_bucket": "sandbox-data",
+  "s3_region": "us-east-1",
+  "auto_resource_budget": true,
+  "read_cache": true,
+  "read_cache_max_bytes": 134217728,
+  "read_cache_block_size": 1048576,
+  "read_cache_read_ahead": 2,
+  "upload_concurrency": 4,
+  "parallel_download": true,
+  "parallel_download_concurrency": 4,
+  "parallel_download_chunk_size": 4194304,
+  "parallel_download_max_bytes": 134217728,
+  "http_max_host_connections": 32,
+  "http_max_cached_connections": 32,
+  "dir_cache_ttl_sec": 15,
+  "file_cache_ttl_sec": 15,
+  "s3_fast_fail_sec": 30,
+  "s3_reject_versioned_bucket": true
+}

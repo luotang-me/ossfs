@@ -1137,3 +1137,15 @@ DEFINE_OPTION(s3_fast_fail_sec, uint64, 0,
               "RemoteFastFail circuit-breaker open window in seconds for S3 / "
               "CloudDrive mounts (0 = inherit config or disabled; e.g. 60)",
               kAdvancedOptions, false, true, kModeAll);
+
+DEFINE_OPTION(node_table_mmap_path, string, "",
+              "Optional path to crash-consistent MmapNodeTable backing file "
+              "(WAL at <path>.wal) for live inode persistence and FUSE oplog "
+              "deduplication",
+              kAdvancedOptions, false, true, kModeAll);
+
+DEFINE_OPTION(upgrade_archive_dir, string, "",
+              "Optional snapshot directory archived/extracted via "
+              "StreamingSnapshotArchive (.tar.gz) during smooth upgrade / "
+              "downgrade handoff",
+              kAdvancedOptions, false, true, kModeAll);

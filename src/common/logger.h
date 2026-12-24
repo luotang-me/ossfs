@@ -16,8 +16,43 @@
 
 #pragma once
 
+#include <errno.h>
 #include <photon/common/alog-stdstring.h>
 #include <photon/common/alog.h>
+
+#include <cstdio>
+#include <string>
+#include <string_view>
+
+namespace OssFileSystem {
+// P30 (P1): Safe full 0x00-0xFF log escaper preventing CRLF/control-byte log
+// injection and escaping non-ASCII / quote / backslash bytes cleanly.
+inline std::string log_escaped(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (unsigned char c : raw) {
+    if (c == '\\') {
+      out.append("\\\\");
+    } else if (c == '"') {
+      out.append("\\\"");
+    } else if (c == '\n') {
+      out.append("\\n");
+    } else if (c == '\r') {
+      out.append("\\r");
+    } else if (c == '\t') {
+      out.append("\\t");
+    } else if (c < 0x20 || c >= 0x7F) {
+      char buf[8];
+      int n = std::snprintf(buf, sizeof(buf), "\\x%02x",
+                            static_cast<unsigned int>(c));
+      if (n > 0) out.append(buf, static_cast<size_t>(n));
+    } else {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+  return out;
+}
+}  // namespace OssFileSystem
 
 #undef LOG_DEBUG
 #undef LOG_INFO
@@ -97,11 +132,15 @@ struct OssfsSTFMTLogBuffer : public LogBuffer {
 template <typename FMT, typename... Ts>
 inline void __ossfs_log__(int level, ILogOutput *output,
                           const OssfsPrologue &prolog, FMT fmt, Ts &&...xs) {
+  const int saved_errno = errno;
   char buf[LOG_BUFFER_SIZE];
-  OssfsSTFMTLogBuffer log(buf, sizeof(buf), output);
-  log << prolog;
-  log.print_fmt(fmt, std::forward<Ts>(xs)..., '\n');
-  log.level = level;
+  {
+    OssfsSTFMTLogBuffer log(buf, sizeof(buf), output);
+    log << prolog;
+    log.print_fmt(fmt, std::forward<Ts>(xs)..., '\n');
+    log.level = level;
+  }
+  errno = saved_errno;
 }
 
 #define DEFINE_OSSFS_PROLOGUE(level)                                         \
@@ -128,12 +167,18 @@ inline void __ossfs_log__(int level, ILogOutput *output,
     LogBuilder<decltype(L)>(level, ::std::move(L), &logger);               \
   })
 
-#define __OSSFS_LOG__(...)                   \
-  ({                                         \
-    if (ossfs_logger_ptr == &default_logger) \
-      __LOG__(__VA_ARGS__);                  \
-    else                                     \
-      __DO_OSSFS_LOG__(__VA_ARGS__);         \
+// P30 (P1): Preserve caller `errno` across both custom and default alog paths.
+#define __OSSFS_LOG__(...)                                 \
+  ({                                                       \
+    struct __OssfsErrnoRestorer {                          \
+      int saved;                                           \
+      __OssfsErrnoRestorer() : saved(errno) {}             \
+      ~__OssfsErrnoRestorer() { errno = saved; }           \
+    } __ossfs_errno_guard;                                 \
+    if (ossfs_logger_ptr == &default_logger)               \
+      __LOG__(__VA_ARGS__);                                \
+    else                                                   \
+      __DO_OSSFS_LOG__(__VA_ARGS__);                       \
   })
 
 #define LOG_DEBUG(...) \

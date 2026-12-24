@@ -65,6 +65,12 @@ int sync_staging_for_upload(int fd, off_t off, size_t len, bool write_through);
 void drop_staging_page_cache_after_upload(int fd, off_t off, size_t len,
                                           bool force = false);
 
+// P30 (P1): Staging write hardening helpers.
+bool is_enospc_fail_fast(int err);
+int ftruncate_eintr_safe(int fd, off_t length);
+ssize_t pwrite_fd_incremental_crc64(int fd, const char *buf, size_t size,
+                                    off_t off, uint64_t *crc64_acc);
+
 std::unique_ptr<IWriter> create_oss_writer(OssFs *fs, std::string_view path,
                                            FileInode *inode, int flags,
                                            bool is_dirty = false);

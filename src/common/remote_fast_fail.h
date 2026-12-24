@@ -17,6 +17,7 @@
 #pragma once
 
 #include <errno.h>
+#include <time.h>
 
 #include <atomic>
 #include <chrono>
@@ -25,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace OssFileSystem {
 
@@ -293,12 +295,25 @@ class ParentDirMetaCoalescer {
   // Marks `dir_path` dirty (child added/removed/renamed) and returns true if
   // an immediate flush is admitted right now (first mutation or window
   // elapsed), or false if deferred for periodic / unmount batch drain.
+  // P30 (P1): Also maintains a RYOW mtime overlay while respecting explicit
+  // utimensat timestamps and relocating cleanly on directory rename.
   bool record_dirty_parent(std::string_view dir_path,
-                           uint64_t override_now_ms = 0) {
+                           uint64_t override_now_ms = 0,
+                           const struct timespec *mutation_mtime = nullptr) {
     if (dir_path.empty() || dir_path == "/") return false;
     const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
     std::lock_guard<std::mutex> lk(mu_);
     std::string key(dir_path);
+    struct timespec eff_mt {};
+    if (mutation_mtime && mutation_mtime->tv_sec > 0) {
+      eff_mt = *mutation_mtime;
+    } else {
+      ::clock_gettime(CLOCK_REALTIME, &eff_mt);
+    }
+    auto &ov = ryow_overlay_[key];
+    // Child mutation supersedes any previous explicit utimensat pin.
+    ov.mtime = eff_mt;
+    ov.explicit_utimens = false;
     auto it = last_flushed_ms_.find(key);
     if (it != last_flushed_ms_.end() && (now - it->second) < window_ms_) {
       if (dirty_since_ms_.size() < 16384 &&
@@ -310,11 +325,79 @@ class ParentDirMetaCoalescer {
     }
     if (last_flushed_ms_.size() >= 16384 && it == last_flushed_ms_.end()) {
       last_flushed_ms_.clear();
+      ryow_overlay_.clear();
     }
     dirty_since_ms_.erase(key);
     last_flushed_ms_[std::move(key)] = now;
     flushes_admitted_.fetch_add(1, std::memory_order_relaxed);
     return true;
+  }
+
+  // P30 (P1): Records an explicit `utimensat()` timestamp on `dir_path` so
+  // subsequent background coalesced drains honor the user-specified mtime
+  // instead of clobbering it with wall-clock time.
+  void record_explicit_utimens(std::string_view dir_path,
+                               const struct timespec &explicit_mtime,
+                               uint64_t override_now_ms = 0) {
+    if (dir_path.empty() || dir_path == "/") return;
+    const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+    std::lock_guard<std::mutex> lk(mu_);
+    std::string key(dir_path);
+    auto &ov = ryow_overlay_[key];
+    ov.mtime = explicit_mtime;
+    ov.explicit_utimens = true;
+    dirty_since_ms_.erase(key);
+    last_flushed_ms_[std::move(key)] = now;
+  }
+
+  // P30 (P1): RYOW mtime lookup for getattr()/stat() on a coalesced directory.
+  bool peek_ryow_mtime(std::string_view dir_path, struct timespec *out,
+                       bool *is_explicit_utimens = nullptr) const {
+    if (dir_path.empty()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = ryow_overlay_.find(std::string(dir_path));
+    if (it == ryow_overlay_.end()) return false;
+    if (out) *out = it->second.mtime;
+    if (is_explicit_utimens) *is_explicit_utimens = it->second.explicit_utimens;
+    return true;
+  }
+
+  // P30 (P1): Migrates pending dirty state, flush windows, and RYOW mtime
+  // overlays across directory renames (matching prefix and all descendants).
+  void relocate_prefix(std::string_view old_prefix,
+                       std::string_view new_prefix) {
+    if (old_prefix.empty() || new_prefix.empty() || old_prefix == new_prefix) {
+      return;
+    }
+    std::string old_s(old_prefix);
+    std::string new_s(new_prefix);
+    while (old_s.size() > 1 && old_s.back() == '/') old_s.pop_back();
+    while (new_s.size() > 1 && new_s.back() == '/') new_s.pop_back();
+    const std::string old_slash = old_s + "/";
+    auto remap_map = [&](auto &m) {
+      std::vector<std::pair<std::string, typename std::decay_t<decltype(m)>::mapped_type>>
+          moved;
+      for (auto it = m.begin(); it != m.end();) {
+        if (it->first == old_s) {
+          moved.emplace_back(new_s, std::move(it->second));
+          it = m.erase(it);
+        } else if (it->first.size() > old_slash.size() &&
+                   it->first.compare(0, old_slash.size(), old_slash) == 0) {
+          std::string dst = new_s + "/" + it->first.substr(old_slash.size());
+          moved.emplace_back(std::move(dst), std::move(it->second));
+          it = m.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      for (auto &kv : moved) {
+        m[std::move(kv.first)] = std::move(kv.second);
+      }
+    };
+    std::lock_guard<std::mutex> lk(mu_);
+    remap_map(last_flushed_ms_);
+    remap_map(dirty_since_ms_);
+    remap_map(ryow_overlay_);
   }
 
   // Backward-compatible alias for record_dirty_parent().
@@ -364,6 +447,10 @@ class ParentDirMetaCoalescer {
   }
 
  private:
+  struct RyowOverlay {
+    struct timespec mtime {};
+    bool explicit_utimens = false;
+  };
   static uint64_t now_ms() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -375,6 +462,7 @@ class ParentDirMetaCoalescer {
   mutable std::mutex mu_;
   std::unordered_map<std::string, uint64_t> last_flushed_ms_;
   std::unordered_map<std::string, uint64_t> dirty_since_ms_;
+  std::unordered_map<std::string, RyowOverlay> ryow_overlay_;
   std::atomic<uint64_t> flushes_admitted_{0};
   std::atomic<uint64_t> coalesced_skips_{0};
   std::atomic<uint64_t> drained_batches_{0};

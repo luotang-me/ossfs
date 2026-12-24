@@ -39,18 +39,34 @@ struct DiskCacheOptions {
   DiskCacheOptions(std::string_view cache_dir, uint64_t cache_size_in_GB,
                    uint64_t cache_refill_unit = 1024 * 1024,
                    int io_engine_type = photon::fs::ioengine_libaio,
-                   uint64_t disk_available_space = 1 << 30)
+                   uint64_t disk_available_space = 1 << 30,
+                   double min_free_ratio = 0.05)
       : cache_dir(cache_dir),
         cache_size_in_GB(cache_size_in_GB),
         cache_refill_unit(cache_refill_unit),
         io_engine_type(io_engine_type),
-        disk_available_space(disk_available_space) {}
+        disk_available_space(disk_available_space),
+        min_free_ratio(min_free_ratio) {}
 
   std::string cache_dir;
   uint64_t cache_size_in_GB = 0;
   uint64_t cache_refill_unit = 1024 * 1024;
   int io_engine_type = photon::fs::ioengine_libaio;
   uint64_t disk_available_space = 1 << 30;
+  // P31: Percentage floor (`min_radio` / free-space ratio) so large volumes
+  // reserve at least `min_free_ratio * total_bytes` in addition to the byte floor.
+  double min_free_ratio = 0.05;
+
+  static uint64_t compute_effective_available_space_floor(
+      uint64_t fixed_floor_bytes, uint64_t fs_total_bytes,
+      double min_free_ratio_pct) {
+    double clamped = min_free_ratio_pct;
+    if (clamped < 0.0) clamped = 0.0;
+    if (clamped > 0.90) clamped = 0.90;
+    uint64_t ratio_floor =
+        static_cast<uint64_t>(static_cast<double>(fs_total_bytes) * clamped);
+    return std::max(fixed_floor_bytes, ratio_floor);
+  }
 };
 
 struct DiskCacheEnv {

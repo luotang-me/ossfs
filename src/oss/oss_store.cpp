@@ -28,27 +28,48 @@
 #include <filesystem>
 #include <memory>
 
+#include "common/fast_init_probe.h"
 #include "common/fault_injector.h"
 #include "common/logger.h"
+#include "common/op_amplification.h"
 #include "common/utils.h"
 #include "metric/metrics.h"
 
 namespace OssFileSystem {
 
-#define DO_OSS_CALL(func, ...)                               \
-  ({                                                         \
-    refresh_creds_if_expired();                              \
-    DECLARE_METRIC_LATENCY(oss_##func, Metric::kOssMetrics); \
-    auto ret = oss_client_->func(__VA_ARGS__);               \
-    if (ret < 0) {                                           \
-      int saved_errno = errno;                               \
-      if (unlikely(saved_errno == 0)) {                      \
-        LOG_WARN("Got unexpected errno 0");                  \
-        saved_errno = EFAULT;                                \
-      }                                                      \
-      ret = -saved_errno;                                    \
-    }                                                        \
-    ret;                                                     \
+#define DO_OSS_CALL(func, ...)                                       \
+  ({                                                                 \
+    int __ff_err = 0;                                                \
+    auto __ff_guard = shared_->fast_fail.acquire_probe_guard(&__ff_err); \
+    decltype(oss_client_->func(__VA_ARGS__)) ret = 0;                \
+    if (__ff_err < 0) {                                              \
+      ret = __ff_err;                                                \
+    } else {                                                         \
+      OpRpcCounterScope::record_backend_rpc(1);                      \
+      refresh_creds_if_expired();                                    \
+      DECLARE_METRIC_LATENCY(oss_##func, Metric::kOssMetrics);       \
+      ret = oss_client_->func(__VA_ARGS__);                          \
+      if (ret < 0) {                                                 \
+        int saved_errno = errno;                                     \
+        if (unlikely(saved_errno == 0)) {                            \
+          LOG_WARN("Got unexpected errno 0");                        \
+          saved_errno = EFAULT;                                      \
+        }                                                            \
+        ret = -saved_errno;                                          \
+        if (RemoteFastFail::is_trip_worthy_errno(                    \
+                static_cast<int>(ret))) {                            \
+          __ff_guard.disarm();                                       \
+          shared_->fast_fail.record_hard_failure(static_cast<int>(ret)); \
+        } else if (ret == -ENOENT) {                                 \
+          __ff_guard.disarm();                                       \
+          shared_->fast_fail.record_success();                       \
+        }                                                            \
+      } else {                                                       \
+        __ff_guard.disarm();                                         \
+        shared_->fast_fail.record_success();                         \
+      }                                                              \
+    }                                                                \
+    ret;                                                             \
   })
 
 #define MAKE_CCL estring::make_conditional_cat_list
@@ -159,11 +180,38 @@ static bool starts_with_dotdot(const std::filesystem::path &path) {
 }
 
 OssStore::OssStore(const ObjStoreOptions &options, Authenticator *auth)
-    : opts_(options), oss_client_(new_oss_client(options, auth)) {}
+    : opts_(options),
+      oss_client_(new_oss_client(options, auth)),
+      shared_(options.oss_shared_state
+                  ? options.oss_shared_state
+                  : create_oss_store_shared_state(options.fast_fail_sec)) {}
 
 void OssStore::set_credentials(ObjCredentials &&creds, const CredsMeta &meta) {
+  (void)shared_->hazard_creds.publish(creds.accessKeyId, creds.accessKeySecret,
+                                      creds.securityToken);
   oss_client_->set_credentials(std::move(creds));
   creds_meta_ = meta;
+}
+
+std::string OssStore::creds_fingerprint() const {
+  auto guard = shared_->hazard_creds.acquire();
+  if (!guard || guard->access_key.empty()) return "anon";
+  uint64_t h = 14695981039346656037ULL;
+  auto mix = [&](std::string_view sv) {
+    for (unsigned char c : sv) {
+      h ^= c;
+      h *= 1099511628211ULL;
+    }
+    h ^= 0xFFu;
+    h *= 1099511628211ULL;
+  };
+  mix(guard->access_key);
+  mix(guard->secret_key);
+  mix(guard->session_token);
+  char buf[24];
+  std::snprintf(buf, sizeof(buf), "%016llx",
+                static_cast<unsigned long long>(h));
+  return std::string(buf);
 }
 
 void OssStore::refresh_creds_if_expired() {
@@ -271,6 +319,15 @@ ssize_t OssStore::put_object(std::string_view path, const struct iovec *iov,
     REPORT_ALL_METRIC_SUCCESSFUL(oss_write, Metric::kOssMetrics,
                                  time_before_req, r);
   }
+  if (r >= 0) {
+    // P33-9: Propagate writes to registered hardlink peers in shared state.
+    std::string sp(path);
+    for (const auto &peer : shared_->hardlink_reg.peer_paths(sp)) {
+      if (peer != sp) {
+        (void)copy_object(sp, peer, /*overwrite=*/true, /*set_mime=*/false);
+      }
+    }
+  }
   return r;
 }
 
@@ -298,6 +355,14 @@ ssize_t OssStore::put_object_from_fd(std::string_view path, int fd,
     REPORT_ALL_METRIC_SUCCESSFUL(oss_write_from_disk, Metric::kOssMetrics,
                                  time_before_req, r);
   }
+  if (r >= 0) {
+    std::string sp(path);
+    for (const auto &peer : shared_->hardlink_reg.peer_paths(sp)) {
+      if (peer != sp) {
+        (void)copy_object(sp, peer, /*overwrite=*/true, /*set_mime=*/false);
+      }
+    }
+  }
   return r;
 }
 
@@ -322,6 +387,15 @@ ssize_t OssStore::append_object(std::string_view path, const struct iovec *iov,
     REPORT_ALL_METRIC_SUCCESSFUL(oss_write, Metric::kOssMetrics,
                                  time_before_req, r);
   }
+  if (r >= 0) {
+    // P33-9: Propagate writes to registered hardlink peers in shared state.
+    std::string sp(path);
+    for (const auto &peer : shared_->hardlink_reg.peer_paths(sp)) {
+      if (peer != sp) {
+        (void)copy_object(sp, peer, /*overwrite=*/true, /*set_mime=*/false);
+      }
+    }
+  }
   return r;
 }
 
@@ -339,12 +413,20 @@ int OssStore::copy_object(std::string_view src_path, std::string_view dst_path,
 }
 
 int OssStore::init_multipart_upload(std::string_view path, void **context) {
-  if (opts_.prefix.empty())
-    return DO_OSS_CALL(init_multipart_upload, path.substr(1), context);
-
-  estring obj_path;
-  obj_path.appends(opts_.prefix, path);
-  return DO_OSS_CALL(init_multipart_upload, obj_path, context);
+  int r = 0;
+  if (opts_.prefix.empty()) {
+    r = DO_OSS_CALL(init_multipart_upload, path.substr(1), context);
+  } else {
+    estring obj_path;
+    obj_path.appends(opts_.prefix, path);
+    r = DO_OSS_CALL(init_multipart_upload, obj_path, context);
+  }
+  if (r == 0 && context && *context != nullptr) {
+    std::lock_guard<std::mutex> lk(shared_->mpu_track_mu);
+    shared_->mpu_tracks[*context] =
+        OssStoreSharedState::MpuTrackInfo{std::string(path), {}, {}};
+  }
+  return r;
 }
 
 ssize_t OssStore::upload_part(void *context, const struct iovec *iov,
@@ -354,6 +436,13 @@ ssize_t OssStore::upload_part(void *context, const struct iovec *iov,
   ssize_t r = DO_OSS_CALL(upload_part, context, iov, iovcnt, part_number,
                           expected_crc64);
   if (r > 0) {
+    {
+      std::lock_guard<std::mutex> lk(shared_->mpu_track_mu);
+      auto it = shared_->mpu_tracks.find(context);
+      if (it != shared_->mpu_tracks.end()) {
+        it->second.part_sizes[part_number] = static_cast<uint64_t>(r);
+      }
+    }
     REPORT_ALL_METRIC_SUCCESSFUL(oss_write, Metric::kOssMetrics,
                                  time_before_req, r);
   }
@@ -371,23 +460,78 @@ ssize_t OssStore::upload_part_from_fd(void *context, int fd, off_t offset,
   ssize_t r =
       DO_OSS_CALL(upload_part, context, count, part_number, writer, opts);
   if (r > 0) {
+    {
+      std::lock_guard<std::mutex> lk(shared_->mpu_track_mu);
+      auto it = shared_->mpu_tracks.find(context);
+      if (it != shared_->mpu_tracks.end()) {
+        it->second.part_sizes[part_number] = static_cast<uint64_t>(r);
+      }
+    }
     REPORT_ALL_METRIC_SUCCESSFUL(oss_write_from_disk, Metric::kOssMetrics,
                                  time_before_req, r);
   }
   return r;
 }
 
+void OssStore::set_mpu_copy_source_etag(void *context,
+                                        std::string expected_etag) {
+  std::lock_guard<std::mutex> lk(shared_->mpu_track_mu);
+  auto it = shared_->mpu_tracks.find(context);
+  if (it != shared_->mpu_tracks.end()) {
+    it->second.copy_source_if_match_etag = std::move(expected_etag);
+  }
+}
+
+ssize_t OssStore::put_zero_object_stream(std::string_view path, size_t size,
+                                         uint64_t *expected_crc64,
+                                         std::string *etag) {
+  if (size == 0) {
+    struct iovec iov { nullptr, 0 };
+    return put_object(path, &iov, 1, expected_crc64, 0, etag);
+  }
+  int zfd = ::open("/dev/zero", O_RDONLY | O_CLOEXEC);
+  if (zfd < 0) return -errno;
+  DEFER(::close(zfd));
+  return put_object_from_fd(path, zfd, 0, size, expected_crc64, etag);
+}
+
 int OssStore::upload_part_copy(void *context, off_t offset, size_t count,
                                int part_number, uint64_t *crc64_out) {
-  // Adapt to new photon API: upload_part_copy now takes
-  // ObjectPartCopyOptions& instead of uint64_t* for crc64 output.
+  std::string track_path;
+  std::string expected_src_etag;
+  {
+    std::lock_guard<std::mutex> lk(shared_->mpu_track_mu);
+    auto it = shared_->mpu_tracks.find(context);
+    if (it != shared_->mpu_tracks.end()) {
+      track_path = it->second.path;
+      expected_src_etag = it->second.copy_source_if_match_etag;
+    }
+  }
+  if (!expected_src_etag.empty() && !track_path.empty()) {
+    ObjHeaderMeta hm;
+    int hr = head_object(track_path, hm);
+    if (hr < 0) return hr;
+    if (hm.etag != expected_src_etag) {
+      LOG_WARN("upload_part_copy CopySourceIfMatch mismatch on `: expected=` actual=`",
+               track_path, expected_src_etag, hm.etag);
+      return -ESTALE;
+    }
+  }
   ObjectPartCopyOptions copy_opts;
   int r = DO_OSS_CALL(upload_part_copy, context, offset, count, part_number,
                       std::string_view{}, copy_opts);
-  if (r == 0 && crc64_out && copy_opts.crc64.has_value())
-    *crc64_out = copy_opts.crc64.value();
-  // Simulate a copy-part response without the CRC64 header: photon leaves
-  // the sentinel untouched in that case.
+  if (r == 0) {
+    {
+      std::lock_guard<std::mutex> lk(shared_->mpu_track_mu);
+      auto it = shared_->mpu_tracks.find(context);
+      if (it != shared_->mpu_tracks.end()) {
+        it->second.part_sizes[part_number] = static_cast<uint64_t>(count);
+      }
+    }
+    if (crc64_out && copy_opts.crc64.has_value()) {
+      *crc64_out = copy_opts.crc64.value();
+    }
+  }
   FAULT_INJECTION(FI_RandomWrite_Copy_Part_No_Crc, [&]() {
     if (r == 0 && crc64_out) *crc64_out = ~0ULL;
   });
@@ -396,26 +540,94 @@ int OssStore::upload_part_copy(void *context, off_t offset, size_t count,
 
 int OssStore::complete_multipart_upload(void *context, uint64_t *expected_crc64,
                                         std::string *etag) {
+  OssStoreSharedState::MpuTrackInfo track;
+  bool have_track = false;
+  {
+    std::lock_guard<std::mutex> lk(shared_->mpu_track_mu);
+    auto it = shared_->mpu_tracks.find(context);
+    if (it != shared_->mpu_tracks.end()) {
+      track = std::move(it->second);
+      shared_->mpu_tracks.erase(it);
+      have_track = true;
+    }
+  }
   ObjectUploadOptions opts;
   opts.expected_crc64 = expected_crc64;
   opts.etag = etag;
-  return DO_OSS_CALL(complete_multipart_upload, context, opts);
+  int r = DO_OSS_CALL(complete_multipart_upload, context, opts);
+  const bool ambiguous =
+      (r == -EIO || r == -ETIMEDOUT || r == -ECONNRESET || r == -EPIPE ||
+       r == -EAGAIN || r == -ENOENT || r == -ECOMM);
+  if (ambiguous && have_track && !track.path.empty() &&
+      !track.part_sizes.empty()) {
+    uint64_t expected_size = 0;
+    for (const auto &kv : track.part_sizes) expected_size += kv.second;
+    ObjHeaderMeta hm;
+    if (head_object(track.path, hm) == 0 &&
+        static_cast<uint64_t>(hm.size) == expected_size && !hm.etag.empty()) {
+      const std::string suffix = "-" + std::to_string(track.part_sizes.size());
+      const bool suffix_ok =
+          (hm.etag.size() > suffix.size() &&
+           hm.etag.compare(hm.etag.size() - suffix.size(), suffix.size(),
+                           suffix) == 0);
+      const bool crc_ok =
+          (expected_crc64 == nullptr || hm.crc64 == 0 ||
+           hm.crc64 == *expected_crc64);
+      if (suffix_ok && crc_ok) {
+        LOG_WARN(
+            "OssStore complete_multipart_upload ambiguous err ` verified "
+            "committed via HEAD: path=` size=` etag=`",
+            r, track.path, expected_size, hm.etag);
+        if (etag) *etag = hm.etag;
+        r = 0;
+      }
+    }
+  }
+  if (r == 0 && have_track && !track.path.empty()) {
+    for (const auto &peer : shared_->hardlink_reg.peer_paths(track.path)) {
+      if (peer != track.path) {
+        (void)copy_object(track.path, peer, /*overwrite=*/true,
+                          /*set_mime=*/false);
+      }
+    }
+  }
+  return r;
 }
 
 int OssStore::abort_multipart_upload(void *context) {
+  {
+    std::lock_guard<std::mutex> lk(shared_->mpu_track_mu);
+    shared_->mpu_tracks.erase(context);
+  }
   return DO_OSS_CALL(abort_multipart_upload, context);
 }
 
 int OssStore::rename_object(std::string_view src_path,
                             std::string_view dst_path, bool set_mime,
                             bool /*dst_exists*/) {
-  if (opts_.prefix.empty())
-    return DO_OSS_CALL(rename_object, src_path.substr(1), dst_path.substr(1),
-                       set_mime);
-  estring src_obj_path, dst_obj_path;
-  src_obj_path.appends(opts_.prefix, src_path);
-  dst_obj_path.appends(opts_.prefix, dst_path);
-  return DO_OSS_CALL(rename_object, src_obj_path, dst_obj_path, set_mime);
+  int r = 0;
+  if (opts_.prefix.empty()) {
+    r = DO_OSS_CALL(rename_object, src_path.substr(1), dst_path.substr(1),
+                    set_mime);
+  } else {
+    estring src_obj_path, dst_obj_path;
+    src_obj_path.appends(opts_.prefix, src_path);
+    dst_obj_path.appends(opts_.prefix, dst_path);
+    r = DO_OSS_CALL(rename_object, src_obj_path, dst_obj_path, set_mime);
+  }
+  if (r == 0) {
+    std::string sp(src_path), dp(dst_path);
+    (void)shared_->hardlink_reg.rename_path(sp, dp);
+    std::unique_lock<std::shared_mutex> xlk(shared_->xattr_mu);
+    auto xit = shared_->object_xattrs.find(sp);
+    if (xit != shared_->object_xattrs.end()) {
+      shared_->object_xattrs[dp] = std::move(xit->second);
+      shared_->object_xattrs.erase(xit);
+    } else {
+      shared_->object_xattrs.erase(dp);
+    }
+  }
+  return r;
 }
 
 int OssStore::delete_objects_under_dir(
@@ -428,11 +640,21 @@ int OssStore::delete_objects_under_dir(
 }
 
 int OssStore::delete_object(std::string_view path) {
-  if (opts_.prefix.empty()) return DO_OSS_CALL(delete_object, path.substr(1));
-
-  estring obj_path;
-  obj_path.appends(opts_.prefix, path);
-  return DO_OSS_CALL(delete_object, obj_path);
+  int r = 0;
+  if (opts_.prefix.empty()) {
+    r = DO_OSS_CALL(delete_object, path.substr(1));
+  } else {
+    estring obj_path;
+    obj_path.appends(opts_.prefix, path);
+    r = DO_OSS_CALL(delete_object, obj_path);
+  }
+  if (r == 0 || r == -ENOENT) {
+    std::string p(path);
+    (void)shared_->hardlink_reg.unregister_path_with_promotion(p);
+    std::unique_lock<std::shared_mutex> xlk(shared_->xattr_mu);
+    shared_->object_xattrs.erase(p);
+  }
+  return r;
 }
 
 // oss stat function will check both file and dir
@@ -491,6 +713,39 @@ int OssStore::list_dir(std::string_view path, ObjectList &results,
 }
 
 int OssStore::check_bucket(bool allow_auto_create) {
+  // P30 (P1): Cache verified bucket probes in InitProbeCache keyed by
+  // `(endpoint, bucket, prefix, creds_fingerprint)` so credential re-checks
+  // and multi-mount cold starts avoid redundant list storms.
+  const std::string probe_key = InitProbeCache::make_key(
+      opts_.endpoint, opts_.bucket, opts_.prefix, creds_fingerprint());
+  if (!allow_auto_create) {
+    InitProbeEntry cached;
+    if (InitProbeCache::global().lookup(probe_key, &cached) &&
+        cached.reachable && cached.last_err == 0) {
+      return 0;
+    }
+  }
+  // P35-11: Wire PrefixPreparationDeadlineQueue + background watchdog into
+  // native OssStore cold-bucket validation with RAII completion guard so early
+  // exits can never leak waiters.
+  PrefixPreparationDeadlineQueue::global().start_watchdog(200);
+  const uint64_t prep_deadline_ms =
+      static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count()) +
+      15000ULL;
+  (void)PrefixPreparationDeadlineQueue::global().enqueue(
+      opts_.bucket, opts_.prefix, prep_deadline_ms, [](int) {});
+  int final_rc = 0;
+  DEFER({
+    (void)PrefixPreparationDeadlineQueue::global().complete_prefix(
+        opts_.bucket, opts_.prefix, final_rc);
+    if (final_rc < 0) {
+      (void)PrefixPreparationDeadlineQueue::global().expire_overdue();
+    }
+  });
+
   auto noop = [](const ListObjectsCBParameters &) { return 0; };
   std::string marker;  // provide marker to do one time list only
   estring obj_path;
@@ -505,9 +760,17 @@ int OssStore::check_bucket(bool allow_auto_create) {
     // -ENOTSUP maps from HTTP 409 (bucket already exists), treat as success.
     if (cr < 0 && cr != -ENOTSUP) {
       LOG_ERROR("failed to auto create bucket `, error `", opts_.bucket, cr);
+      final_rc = cr;
       return cr;
     }
-    return 0;
+    r = 0;
+  }
+  final_rc = r;
+  if (r == 0) {
+    InitProbeEntry ent;
+    ent.reachable = true;
+    ent.last_err = 0;
+    InitProbeCache::global().record(probe_key, std::move(ent));
   }
   return r;
 }
@@ -823,6 +1086,161 @@ int OssStore::set_owner(std::string_view path, uid_t uid, gid_t gid,
                         int to_set) {
   LOG_WARN("OSS does not support chown. path: `", path);
   return -ENOTSUP;
+}
+
+// P30 (P1): Native OssStore POSIX hardlink parity using HardlinkRegistry +
+// server-side CopyObject (non-overwriting) so `link(2)` works cleanly outside
+// CloudDrive mode as well.
+int OssStore::create_hardlink(std::string_view src_path,
+                              std::string_view dst_path,
+                              uint32_t *nlink_out) {
+  if (src_path.empty() || dst_path.empty()) return -EINVAL;
+  if (src_path == dst_path) return -EEXIST;
+  struct stat st {};
+  int sr = stat(src_path, &st, nullptr);
+  if (sr < 0) return sr;
+  if (S_ISDIR(st.st_mode)) return -EPERM;
+
+  int cr = copy_object(src_path, dst_path, /*overwrite=*/false,
+                       /*set_mime=*/false);
+  if (cr < 0) return cr;
+
+  std::string gid;
+  std::vector<std::string> refs;
+  int rr = shared_->hardlink_reg.register_link(
+      std::string(src_path), std::string(dst_path), &gid, &refs);
+  if (rr < 0) {
+    (void)delete_object(dst_path);
+    return rr;
+  }
+  // Share existing xattrs onto the linked peer.
+  {
+    std::unique_lock<std::shared_mutex> xlk(shared_->xattr_mu);
+    auto xit = shared_->object_xattrs.find(std::string(src_path));
+    if (xit != shared_->object_xattrs.end()) {
+      shared_->object_xattrs[std::string(dst_path)] = xit->second;
+    }
+  }
+  if (nlink_out) {
+    *nlink_out = std::max<uint32_t>(2u, static_cast<uint32_t>(refs.size()));
+  }
+  return 0;
+}
+
+// P30 (P1) + P33-9: Native OssStore xattr parity with 8 KiB budget shared
+// across all per-vCPU OssStore instances.
+int OssStore::set_xattr(std::string_view path, const char *name,
+                        const char *value, size_t size, int flags) {
+  if (!name || name[0] == '\0') return -EINVAL;
+  if (size > 0 && !value) return -EINVAL;
+  if (path.empty()) return -ENOENT;
+
+  std::string key(path);
+  while (key.size() > 1 && key.back() == '/') key.pop_back();
+  std::string xname(name);
+  if (xname.size() > 255) return -ERANGE;
+
+  {
+    std::shared_lock<std::shared_mutex> rlk(shared_->xattr_mu);
+    if (shared_->object_xattrs.find(key) == shared_->object_xattrs.end() &&
+        key != "/") {
+      rlk.unlock();
+      struct stat st {};
+      int sr = stat(key, &st, nullptr);
+      if (sr < 0) return sr;
+    }
+  }
+
+  std::unique_lock<std::shared_mutex> wlk(shared_->xattr_mu);
+  auto &xm = shared_->object_xattrs[key];
+  auto it = xm.find(xname);
+  const bool exists = (it != xm.end());
+  if ((flags & 0x1 /*XATTR_CREATE*/) && exists) return -EEXIST;
+  if ((flags & 0x2 /*XATTR_REPLACE*/) && !exists) return -ENODATA;
+
+  size_t total_bytes = 0;
+  for (const auto &kv : xm) {
+    if (kv.first == xname) continue;
+    total_bytes += kv.first.size() + kv.second.size();
+  }
+  total_bytes += xname.size() + size;
+  if (total_bytes > kMaxObjectXattrBudgetBytes) {
+    return -ENOSPC;
+  }
+  xm[xname] = std::string(value ? value : "", size);
+  for (const auto &peer : shared_->hardlink_reg.peer_paths(key)) {
+    if (peer != key) shared_->object_xattrs[peer][xname] = xm[xname];
+  }
+  return 0;
+}
+
+int OssStore::get_xattr(std::string_view path, const char *name, char *value,
+                        size_t size) {
+  if (!name || name[0] == '\0') return -EINVAL;
+  if (path.empty()) return -ENOENT;
+  std::string key(path);
+  while (key.size() > 1 && key.back() == '/') key.pop_back();
+
+  std::shared_lock<std::shared_mutex> rlk(shared_->xattr_mu);
+  auto oit = shared_->object_xattrs.find(key);
+  if (oit == shared_->object_xattrs.end()) return -ENODATA;
+  auto it = oit->second.find(name);
+  if (it == oit->second.end()) return -ENODATA;
+  const auto &val = it->second;
+  if (size == 0) return static_cast<int>(val.size());
+  if (size < val.size()) return -ERANGE;
+  if (value && !val.empty()) {
+    std::memcpy(value, val.data(), val.size());
+  }
+  return static_cast<int>(val.size());
+}
+
+int OssStore::list_xattr(std::string_view path, char *list, size_t size) {
+  if (path.empty()) return -ENOENT;
+  std::string key(path);
+  while (key.size() > 1 && key.back() == '/') key.pop_back();
+
+  std::shared_lock<std::shared_mutex> rlk(shared_->xattr_mu);
+  auto oit = shared_->object_xattrs.find(key);
+  if (oit == shared_->object_xattrs.end() || oit->second.empty()) return 0;
+  size_t total = 0;
+  for (const auto &kv : oit->second) total += kv.first.size() + 1;
+  if (size == 0) return static_cast<int>(total);
+  if (size < total) return -ERANGE;
+  if (list && total > 0) {
+    size_t off = 0;
+    for (const auto &kv : oit->second) {
+      std::memcpy(list + off, kv.first.data(), kv.first.size());
+      off += kv.first.size();
+      list[off++] = '\0';
+    }
+  }
+  return static_cast<int>(total);
+}
+
+int OssStore::remove_xattr(std::string_view path, const char *name) {
+  if (!name || name[0] == '\0') return -EINVAL;
+  if (path.empty()) return -ENOENT;
+  std::string key(path);
+  while (key.size() > 1 && key.back() == '/') key.pop_back();
+
+  std::unique_lock<std::shared_mutex> wlk(shared_->xattr_mu);
+  auto oit = shared_->object_xattrs.find(key);
+  if (oit == shared_->object_xattrs.end()) return -ENODATA;
+  auto it = oit->second.find(name);
+  if (it == oit->second.end()) return -ENODATA;
+  oit->second.erase(it);
+  if (oit->second.empty()) shared_->object_xattrs.erase(oit);
+  for (const auto &peer : shared_->hardlink_reg.peer_paths(key)) {
+    if (peer != key) {
+      auto pit = shared_->object_xattrs.find(peer);
+      if (pit != shared_->object_xattrs.end()) {
+        pit->second.erase(name);
+        if (pit->second.empty()) shared_->object_xattrs.erase(pit);
+      }
+    }
+  }
+  return 0;
 }
 
 }  // namespace OssFileSystem

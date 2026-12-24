@@ -97,79 +97,148 @@ std::string unescape_mountinfo_path(std::string_view raw) {
   return out;
 }
 
-std::string find_proc_cgroup_v2_path(const std::string &cg2_root) {
-  const std::string root = cg2_root.empty() ? "/sys/fs/cgroup" : cg2_root;
-  std::ifstream ifs("/proc/self/cgroup");
-  std::string line;
-  while (std::getline(ifs, line)) {
-    if (line.rfind("0::", 0) == 0) {
-      std::string rel = line.substr(3);
-      if (rel.empty() || rel == "/" || has_dotdot_segment(rel)) return root;
-      if (rel.front() != '/') rel.insert(rel.begin(), '/');
-      return root + rel;
-    }
+}  // namespace
+
+// P30 (P1): Resolve cgroup directory respecting mountinfo column 4 (`root`),
+// fixing containerized cgroup-ns mounts where root != "/".
+std::string resolve_cgroup_dir_from_mountinfo_root(
+    const std::string &mount_root, const std::string &mountpoint,
+    const std::string &proc_cgroup_rel) {
+  auto trim_slash = [](std::string s) {
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    return s;
+  };
+  std::string mp = trim_slash(mountpoint);
+  std::string mroot = mount_root.empty() ? std::string("/") : trim_slash(mount_root);
+  std::string rel = proc_cgroup_rel.empty() ? std::string("/") : trim_slash(proc_cgroup_rel);
+  if (has_dotdot_segment(rel) || has_dotdot_segment(mroot)) return mp;
+  if (rel.front() != '/') rel.insert(rel.begin(), '/');
+  if (mroot.front() != '/') mroot.insert(mroot.begin(), '/');
+
+  std::string sub;
+  if (mroot == "/") {
+    sub = (rel == "/") ? "" : rel;
+  } else if (rel == mroot) {
+    sub = "";
+  } else if (rel.size() > mroot.size() &&
+             rel.compare(0, mroot.size(), mroot) == 0 &&
+             rel[mroot.size()] == '/') {
+    sub = rel.substr(mroot.size());
+  } else {
+    // Container cgroup-ns where /proc/self/cgroup already reports namespace-local
+    // path (e.g. "/") while mount_root reflects host-side subtree path.
+    sub = (rel == "/") ? "" : rel;
   }
-  return root;
+  return sub.empty() ? mp : (mp + sub);
 }
 
-std::string find_proc_cgroup_v1_cpu_path(const std::string &cg1_root) {
-  const std::string root =
-      cg1_root.empty() ? "/sys/fs/cgroup/cpu" : cg1_root;
+namespace {
+
+struct CgroupMountEntry {
+  std::string root;
+  std::string mountpoint;
+};
+
+std::vector<CgroupMountEntry> find_all_cgroup_mounts_from_mountinfo(
+    const std::string &mountinfo, bool cgroup_v2) {
+  std::vector<CgroupMountEntry> out;
+  std::istringstream iss(mountinfo);
+  std::string line;
+  while (std::getline(iss, line)) {
+    size_t sep = line.find(" - ");
+    if (sep == std::string::npos) continue;
+    std::istringstream left(line.substr(0, sep));
+    std::string id, parent, dev, root, mp;
+    if (!(left >> id >> parent >> dev >> root >> mp)) continue;
+    std::istringstream right(line.substr(sep + 3));
+    std::string fstype, src, super_opts;
+    if (!(right >> fstype >> src >> super_opts)) continue;
+    if (cgroup_v2) {
+      if (fstype == "cgroup2") {
+        out.push_back(CgroupMountEntry{unescape_mountinfo_path(root),
+                                       unescape_mountinfo_path(mp)});
+      }
+    } else if (fstype == "cgroup") {
+      std::string padded = "," + super_opts + ",";
+      if (padded.find(",cpu,") != std::string::npos) {
+        out.push_back(CgroupMountEntry{unescape_mountinfo_path(root),
+                                       unescape_mountinfo_path(mp)});
+      }
+    }
+  }
+  return out;
+}
+
+std::string read_proc_cgroup_rel(bool cgroup_v2) {
   std::ifstream ifs("/proc/self/cgroup");
   std::string line;
   while (std::getline(ifs, line)) {
-    size_t c1 = line.find(':');
-    if (c1 == std::string::npos) continue;
-    size_t c2 = line.find(':', c1 + 1);
-    if (c2 == std::string::npos) continue;
-    std::string ctrls = "," + line.substr(c1 + 1, c2 - c1 - 1) + ",";
-    if (ctrls.find(",cpu,") == std::string::npos) continue;
-    std::string rel = line.substr(c2 + 1);
-    if (rel.empty() || rel == "/" || has_dotdot_segment(rel)) return root;
-    if (rel.front() != '/') rel.insert(rel.begin(), '/');
-    return root + rel;
+    if (cgroup_v2) {
+      if (line.rfind("0::", 0) == 0) {
+        std::string rel = line.substr(3);
+        return rel.empty() ? std::string("/") : rel;
+      }
+    } else {
+      size_t c1 = line.find(':');
+      if (c1 == std::string::npos) continue;
+      size_t c2 = line.find(':', c1 + 1);
+      if (c2 == std::string::npos) continue;
+      std::string ctrls = "," + line.substr(c1 + 1, c2 - c1 - 1) + ",";
+      if (ctrls.find(",cpu,") == std::string::npos) continue;
+      std::string rel = line.substr(c2 + 1);
+      return rel.empty() ? std::string("/") : rel;
+    }
   }
-  return root;
+  return "/";
 }
 
 double probe_cgroup_v2_quota_cpus(
-    const std::string &cg2_root,
+    const std::vector<CgroupMountEntry> &mounts,
     std::chrono::steady_clock::time_point deadline) {
   if (deadline_exceeded(deadline)) return 0.0;
-  const std::string root = cg2_root.empty() ? "/sys/fs/cgroup" : cg2_root;
-  std::string cur = find_proc_cgroup_v2_path(root);
+  std::vector<CgroupMountEntry> candidates = mounts;
+  if (candidates.empty()) {
+    candidates.push_back(CgroupMountEntry{"/", "/sys/fs/cgroup"});
+  }
+  const std::string proc_rel = read_proc_cgroup_rel(/*cgroup_v2=*/true);
   double min_quota = 0.0;
-  // Walk up ancestor directories to respect parent slice CPUQuota limits.
-  for (int depth = 0; depth < 16 && !cur.empty(); ++depth) {
+  for (const auto &m : candidates) {
     if (deadline_exceeded(deadline)) break;
-    std::string line;
-    if (read_first_line(cur + "/cpu.max", &line)) {
-      double q = parse_cgroup_v2_cpu_max(line);
-      if (q > 0.0 && (min_quota == 0.0 || q < min_quota)) {
-        min_quota = q;
+    std::string mp = m.mountpoint.empty() ? std::string("/sys/fs/cgroup") : m.mountpoint;
+    std::string cur = resolve_cgroup_dir_from_mountinfo_root(m.root, mp, proc_rel);
+    // P30 (P1): Walk all ancestor slices up to mountpoint without 16-level cap.
+    while (!cur.empty()) {
+      if (deadline_exceeded(deadline)) break;
+      std::string line;
+      if (read_first_line(cur + "/cpu.max", &line)) {
+        double q = parse_cgroup_v2_cpu_max(line);
+        if (q > 0.0 && (min_quota == 0.0 || q < min_quota)) {
+          min_quota = q;
+        }
       }
+      if (cur == mp || cur.size() <= mp.size()) break;
+      size_t slash = cur.rfind('/');
+      if (slash == std::string::npos || slash < mp.size()) break;
+      cur.resize(slash);
     }
-    if (cur == root || cur.size() <= root.size()) break;
-    size_t slash = cur.rfind('/');
-    if (slash == std::string::npos || slash < root.size()) break;
-    cur.resize(slash);
   }
   return min_quota;
 }
 
 double probe_cgroup_v1_quota_cpus(
-    const std::string &cg1_cpu_root,
+    const std::vector<CgroupMountEntry> &mounts,
     std::chrono::steady_clock::time_point deadline) {
   if (deadline_exceeded(deadline)) return 0.0;
-  std::vector<std::string> roots;
-  if (!cg1_cpu_root.empty()) roots.push_back(cg1_cpu_root);
-  roots.push_back("/sys/fs/cgroup/cpu");
-  roots.push_back("/sys/fs/cgroup/cpu,cpuacct");
+  std::vector<CgroupMountEntry> candidates = mounts;
+  candidates.push_back(CgroupMountEntry{"/", "/sys/fs/cgroup/cpu"});
+  candidates.push_back(CgroupMountEntry{"/", "/sys/fs/cgroup/cpu,cpuacct"});
+  const std::string proc_rel = read_proc_cgroup_rel(/*cgroup_v2=*/false);
   double min_quota = 0.0;
-  for (const auto &root : roots) {
+  for (const auto &m : candidates) {
     if (deadline_exceeded(deadline)) break;
-    std::string cur = find_proc_cgroup_v1_cpu_path(root);
-    for (int depth = 0; depth < 16 && !cur.empty(); ++depth) {
+    std::string mp = m.mountpoint;
+    std::string cur = resolve_cgroup_dir_from_mountinfo_root(m.root, mp, proc_rel);
+    while (!cur.empty()) {
       if (deadline_exceeded(deadline)) break;
       int64_t quota = -1;
       int64_t period = 0;
@@ -180,46 +249,21 @@ double probe_cgroup_v1_quota_cpus(
           min_quota = q;
         }
       }
-      if (cur == root || cur.size() <= root.size()) break;
+      if (cur == mp || cur.size() <= mp.size()) break;
       size_t slash = cur.rfind('/');
-      if (slash == std::string::npos || slash < root.size()) break;
+      if (slash == std::string::npos || slash < mp.size()) break;
       cur.resize(slash);
     }
-    if (min_quota > 0.0) return min_quota;
   }
-  return 0.0;
+  return min_quota;
 }
 
 }  // namespace
 
 std::string find_cgroup_mount_from_mountinfo(const std::string &mountinfo,
                                              bool cgroup_v2) {
-  std::istringstream iss(mountinfo);
-  std::string line;
-  while (std::getline(iss, line)) {
-    size_t sep = line.find(" - ");
-    if (sep == std::string::npos) continue;
-    // Left side: id parent major:minor root mountpoint options...
-    std::istringstream left(line.substr(0, sep));
-    std::string id, parent, dev, root, mp;
-    if (!(left >> id >> parent >> dev >> root >> mp)) continue;
-    // Right side: fstype source super_options
-    std::istringstream right(line.substr(sep + 3));
-    std::string fstype, src, super_opts;
-    if (!(right >> fstype >> src >> super_opts)) continue;
-    if (cgroup_v2) {
-      if (fstype == "cgroup2") return unescape_mountinfo_path(mp);
-    } else {
-      if (fstype == "cgroup") {
-        // Match ",cpu," or ",cpu" or "cpu," or exact "cpu" in super_opts.
-        std::string padded = "," + super_opts + ",";
-        if (padded.find(",cpu,") != std::string::npos) {
-          return unescape_mountinfo_path(mp);
-        }
-      }
-    }
-  }
-  return {};
+  auto list = find_all_cgroup_mounts_from_mountinfo(mountinfo, cgroup_v2);
+  return list.empty() ? std::string{} : list.front().mountpoint;
 }
 
 uint32_t probe_affinity_cpu_count() {
@@ -296,18 +340,17 @@ EffectiveCpuInfo probe_effective_cpus(uint64_t timeout_ms) {
   auto pstate = std::make_shared<AsyncProbeState>();
   std::thread([pstate, deadline]() {
     std::string mountinfo;
-    std::string cg2_root;
-    std::string cg1_cpu_root;
+    std::vector<CgroupMountEntry> cg2_mounts;
+    std::vector<CgroupMountEntry> cg1_mounts;
     if (!deadline_exceeded(deadline) &&
         read_entire_file("/proc/self/mountinfo", &mountinfo)) {
-      cg2_root = find_cgroup_mount_from_mountinfo(mountinfo, /*cgroup_v2=*/true);
-      cg1_cpu_root =
-          find_cgroup_mount_from_mountinfo(mountinfo, /*cgroup_v2=*/false);
+      cg2_mounts = find_all_cgroup_mounts_from_mountinfo(mountinfo, true);
+      cg1_mounts = find_all_cgroup_mounts_from_mountinfo(mountinfo, false);
     }
-    double cg = probe_cgroup_v2_quota_cpus(cg2_root, deadline);
+    double cg = probe_cgroup_v2_quota_cpus(cg2_mounts, deadline);
     const char *cg_src = "cgroup_v2";
     if (cg <= 0.0) {
-      cg = probe_cgroup_v1_quota_cpus(cg1_cpu_root, deadline);
+      cg = probe_cgroup_v1_quota_cpus(cg1_mounts, deadline);
       cg_src = "cgroup_v1";
     }
     {
@@ -336,6 +379,13 @@ EffectiveCpuInfo probe_effective_cpus(uint64_t timeout_ms) {
     }
   }
   return info;
+}
+
+EffectiveCpuInfo probe_effective_cpus_cached(uint64_t timeout_ms) {
+  static std::once_flag once;
+  static EffectiveCpuInfo cached;
+  std::call_once(once, [&]() { cached = probe_effective_cpus(timeout_ms); });
+  return cached;
 }
 
 AutoResourceBudget AutoResourceBudget::from_effective_cpus(double cpus,

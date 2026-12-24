@@ -58,7 +58,8 @@ class StagedInodeCache {
 
   StagedInodeCache(uint64_t timeout)
       : lru_map_(
-            std::make_unique<LruMap<std::string, std::unique_ptr<CacheEntry>>>(
+            std::make_unique<
+                ShardedLruMap<std::string, std::unique_ptr<CacheEntry>>>(
                 [to = timeout](
                     const std::string &key,
                     const std::unique_ptr<CacheEntry> &node) -> bool {
@@ -111,7 +112,8 @@ class StagedInodeCache {
         .append(name.data(), name.size());
   }
 
-  std::unique_ptr<LruMap<std::string, std::unique_ptr<CacheEntry>>> lru_map_;
+  std::unique_ptr<ShardedLruMap<std::string, std::unique_ptr<CacheEntry>>>
+      lru_map_;
 };
 
 }  // namespace OssFileSystem

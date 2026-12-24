@@ -81,11 +81,14 @@ class LiveConfigRegistry {
     return true;
   }
 
-  std::string format_list_json() const {
+  std::string format_prefix_json(std::string_view prefix) const {
     std::lock_guard<std::mutex> lk(mu_);
     std::string out = "{";
     bool first = true;
     for (const auto &kv : entries_) {
+      if (!prefix.empty() && kv.first.compare(0, prefix.size(), prefix) != 0) {
+        continue;
+      }
       if (!first) out.push_back(',');
       first = false;
       int64_t cur = kv.second.getter ? kv.second.getter() : 0;
@@ -95,6 +98,10 @@ class LiveConfigRegistry {
     }
     out.push_back('}');
     return out;
+  }
+
+  std::string format_list_json() const {
+    return format_prefix_json({});
   }
 
  private:

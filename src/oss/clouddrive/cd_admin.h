@@ -78,6 +78,8 @@ class CloudDriveAdminServer {
   std::string socket_path_;
   CommandHandler handler_;
   int listen_fd_ = -1;
+  dev_t sock_dev_ = 0;
+  ino_t sock_ino_ = 0;
   int stop_pipe_[2] = {-1, -1};
   std::atomic<bool> stopping_{false};
   std::atomic<bool> running_{false};

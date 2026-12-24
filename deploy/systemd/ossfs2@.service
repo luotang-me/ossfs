@@ -13,6 +13,7 @@
 Description=OSSFS2 High-Performance CloudDrive/RustFS Mount (%i)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
@@ -44,8 +45,14 @@ ExecReload=/bin/kill -HUP $MAINPID
 
 Restart=on-failure
 RestartSec=1s
+RestartPreventExitStatus=2 5 78 128
 TimeoutStartSec=30s
 TimeoutStopSec=30s
+
+# P31: Dedicated resource slice & unbounded task accounting for high-concurrency FUSE.
+Slice=ossfs2.slice
+TasksMax=infinity
+MemoryAccounting=yes
 
 # Required for RDMA hardware MR pinning (ibv_reg_mr) and FUSE io_uring rings.
 LimitNOFILE=1048576

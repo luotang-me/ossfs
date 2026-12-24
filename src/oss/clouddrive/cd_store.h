@@ -139,6 +139,8 @@ struct CloudDriveShared {
   std::atomic<uint64_t> flat_table_reclaimed_bytes{0};
   // P9-4: SharedStagingQuota registration ID for read-cache CLEAN eviction.
   std::string quota_mount_id;
+  // P29 (P0-18): Per-mount SharedPrefetchPool spill callback registration ID.
+  std::atomic<uint64_t> prefetch_mount_id{0};
   // P4-4: Async coalescing metadata writeback cache for set_times/utimens.
   std::mutex meta_wb_init_mu;
   std::unique_ptr<MetadataWritebackCache> meta_writeback;
@@ -404,6 +406,7 @@ class CloudDriveStore : public IObjStore {
   const ObjStoreOptions &get_options() const override {
     return opts_;
   }
+  void set_prefetch_mount_id(uint64_t mount_id) override;
 
   int head_object(std::string_view path, ObjHeaderMeta &meta) override;
 
@@ -576,6 +579,12 @@ class CloudDriveStore : public IObjStore {
                               uint64_t *expected_crc64 = nullptr) override;
   int upload_part_copy(void *context, off_t offset, size_t count,
                        int part_number, uint64_t *crc64_out = nullptr) override;
+  void set_mpu_copy_source_etag(void *context,
+                                std::string expected_etag) override;
+  void bump_multipart_part_generation(void *context, int part_number) override;
+  uint64_t get_multipart_part_generation(void *context,
+                                         int part_number) const override;
+  int drain_metadata_writeback(std::string_view path) override;
   int complete_multipart_upload(void *context, uint64_t *expected_crc64,
                                 std::string *etag = nullptr) override;
   int abort_multipart_upload(void *context) override;
@@ -614,6 +623,8 @@ class CloudDriveStore : public IObjStore {
 
   int set_times(std::string_view path, int64_t mtime_ms,
                 int64_t atime_ms) override;
+  int batch_set_meta(std::string_view path,
+                     const BatchMetaUpdate &upd) override;
   int set_permission(std::string_view path, mode_t mode) override;
   int set_owner(std::string_view path, uid_t uid, gid_t gid,
                 int to_set) override;

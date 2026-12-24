@@ -1186,13 +1186,12 @@ class ICloudDriveApi {
                                     std::string * /*etag_out*/) {
     return -ENOTSUP;
   }
-  virtual int s3_upload_part_copy(const std::string & /*src_key*/,
-                                  const std::string & /*dst_key*/,
-                                  const std::string & /*upload_id*/,
-                                  uint32_t /*part_num*/,
-                                  uint64_t /*range_start*/,
-                                  uint64_t /*range_end_inclusive*/,
-                                  std::string * /*etag_out*/) {
+  virtual int s3_upload_part_copy(
+      const std::string & /*src_key*/, const std::string & /*dst_key*/,
+      const std::string & /*upload_id*/, uint32_t /*part_num*/,
+      uint64_t /*range_start*/, uint64_t /*range_end_inclusive*/,
+      std::string * /*etag_out*/,
+      const std::string & /*copy_source_if_match*/ = {}) {
     return -ENOTSUP;
   }
   virtual int s3_complete_multipart(const std::string & /*key*/,

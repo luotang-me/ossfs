@@ -26,9 +26,12 @@
 #include <shared_mutex>
 #include <unordered_map>
 
+#include "async_continuation_path_lock.h"
 #include "async_task.h"
 #include "attr_cache.h"
 #include "bg_vcpu_env.h"
+#include "mmap_node_table.h"
+#include "common/access_log.h"
 #include "common/async_path_lock.h"
 #include "common/compact_etag.h"
 #include "common/fault_injector.h"
@@ -36,6 +39,7 @@
 #include "common/op_amplification.h"
 #include "common/ops_self_heal.h"
 #include "common/persist_slot_table.h"
+#include "common/remote_fast_fail.h"
 #include "common/logger.h"
 #include "common/lru_map.h"
 #include "credentials/creds_provider.h"
@@ -46,6 +50,7 @@
 #include "inode.h"
 #include "node_table_budget.h"
 #include "oss/clouddrive/cd_hardlink.h"
+#include "oss/clouddrive/cd_meta_writeback.h"
 #include "xattr_cache.h"
 #include "negative_cache.h"
 #include "shared_data_pool.h"
@@ -57,10 +62,19 @@
 #define PERFORM_BACKGROUND_OBJ_REQUEST(__fs, __func, ...)                   \
   ({                                                                        \
     auto __r = (__fs)->bypass_executor()                                    \
-                   ? (__fs)->get_obj_store_direct()->__func(__VA_ARGS__)    \
+                   ? [&]() {                                                \
+                       OssFileSystem::AccessLogStageAccumulator::ScopedTimer \
+                           __rpc_t(OssFileSystem::AccessLogStageAccumulator:: \
+                                       Stage::kRpc);                        \
+                       return (__fs)->get_obj_store_direct()->__func(       \
+                           __VA_ARGS__);                                    \
+                     }()                                                    \
                    : [&]() {                                                \
                        auto __rpc_slot =                                    \
                            OssFileSystem::OpRpcCounterScope::               \
+                               capture_current_slot();                      \
+                       auto __alog_slot =                                   \
+                           OssFileSystem::AccessLogStageAccumulator::       \
                                capture_current_slot();                      \
                        auto __bg_env_ctx =                                  \
                            (__fs)                                           \
@@ -69,6 +83,12 @@
                        return __bg_env_ctx.executor->perform([&]() {        \
                          OssFileSystem::OpRpcCounterScope::InheritedScope   \
                              __rpc_inh(__rpc_slot);                         \
+                         OssFileSystem::AccessLogStageAccumulator::         \
+                             InheritedScope __alog_inh(__alog_slot);        \
+                         OssFileSystem::AccessLogStageAccumulator::         \
+                             ScopedTimer __rpc_t(                           \
+                                 OssFileSystem::AccessLogStageAccumulator:: \
+                                     Stage::kRpc);                          \
                          IObjStore *__c = __bg_env_ctx.obj_store;           \
                          return __c->__func(__VA_ARGS__);                   \
                        });                                                  \
@@ -81,10 +101,19 @@
 #define GET_BACKGROUND_OBJ_STORE_AND_PERFORM(__fs, __func, ...)             \
   ({                                                                        \
     auto __r = (__fs)->bypass_executor()                                    \
-                   ? __func((__fs)->get_obj_store_direct(), __VA_ARGS__)    \
+                   ? [&]() {                                                \
+                       OssFileSystem::AccessLogStageAccumulator::ScopedTimer \
+                           __rpc_t(OssFileSystem::AccessLogStageAccumulator:: \
+                                       Stage::kRpc);                        \
+                       return __func((__fs)->get_obj_store_direct(),        \
+                                     __VA_ARGS__);                          \
+                     }()                                                    \
                    : [&]() {                                                \
                        auto __rpc_slot =                                    \
                            OssFileSystem::OpRpcCounterScope::               \
+                               capture_current_slot();                      \
+                       auto __alog_slot =                                   \
+                           OssFileSystem::AccessLogStageAccumulator::       \
                                capture_current_slot();                      \
                        auto __bg_env_ctx =                                  \
                            (__fs)                                           \
@@ -93,6 +122,12 @@
                        return __bg_env_ctx.executor->perform([&]() {        \
                          OssFileSystem::OpRpcCounterScope::InheritedScope   \
                              __rpc_inh(__rpc_slot);                         \
+                         OssFileSystem::AccessLogStageAccumulator::         \
+                             InheritedScope __alog_inh(__alog_slot);        \
+                         OssFileSystem::AccessLogStageAccumulator::         \
+                             ScopedTimer __rpc_t(                           \
+                                 OssFileSystem::AccessLogStageAccumulator:: \
+                                     Stage::kRpc);                          \
                          IObjStore *__c = __bg_env_ctx.obj_store;           \
                          return __func(__c, __VA_ARGS__);                   \
                        });                                                  \
@@ -213,6 +248,7 @@ struct OssFsOptions {
 
   std::string ram_role;
   std::string credential_process;
+  std::string oidc_irsa_token_file;
   uint64_t credential_refresh_interval =
       0;  // 0 means use default expiration-based strategy.
   bool credential_refresh_backoff = false;
@@ -279,6 +315,16 @@ class OssFs : public IFileSystemFuseLL {
 
   int open(uint64_t nodeid, int flags, void **fh,
            bool *keep_page_cache) override;
+  uint64_t snapshot_symlink_node_epoch(uint64_t nodeid) const override {
+    return symlink_split_epochs_.read_begin(nodeid);
+  }
+  uint64_t snapshot_symlink_global_epoch() const override {
+    return symlink_split_epochs_.read_begin_global();
+  }
+  int open_with_symlink_epoch(uint64_t nodeid, int flags, void **fh,
+                              bool *keep_page_cache,
+                              uint64_t entry_node_sym_epoch,
+                              uint64_t entry_global_sym_epoch) override;
   int creat(uint64_t parent, std::string_view name, int flags, mode_t mode,
             uid_t uid, gid_t gid, mode_t umask, uint64_t *nodeid,
             struct stat *stbuf, void **fh) override;
@@ -304,6 +350,12 @@ class OssFs : public IFileSystemFuseLL {
                 off_t off) override;
   ssize_t write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,
                     off_t off) override;
+  ssize_t write_with_kill_priv(uint64_t nodeid, void *fh, const char *buf,
+                               size_t size, off_t off,
+                               bool kill_priv) override;
+  ssize_t write_buf_with_kill_priv(uint64_t nodeid, void *fh,
+                                   struct fuse_bufvec *bufv, off_t off,
+                                   bool kill_priv) override;
   int fsync(uint64_t nodeid, void *fh, bool datasync) override;
   int flush(uint64_t nodeid, void *fh) override;
   int release(uint64_t nodeid, void *fh) override;
@@ -379,6 +431,27 @@ class OssFs : public IFileSystemFuseLL {
   // P16-D: Non-blocking exact node-table inspector (never stalls behind a
   // writer holding inode_lock; validates optional expected binding generation).
   std::string inspect_node_exact(uint64_t nodeid, uint64_t expected_gen = 0);
+  // P31: Paginated NodeTable dump (`debug-nodetable [start_inode] [limit]`).
+  std::string inspect_nodetable_paginated(uint64_t start_inode = 0,
+                                          size_t limit = 128);
+
+  // P32 + P35: Crash-consistent MmapNodeTable + non-blocking AsyncContinuationPathLock.
+  int open_mmap_node_table(const std::string &table_path,
+                           const std::string &wal_path,
+                           size_t initial_slots = 256);
+  MmapNodeTable *mmap_node_table() { return mmap_node_table_.get(); }
+  AsyncContinuationPathLock &async_path_lock() { return async_path_lock_; }
+  bool dedup_fuse_oplog_lookup(uint64_t fuse_unique, uint32_t opcode,
+                               DoneOplogMap::ResultEntry *out);
+  void record_fuse_oplog_done(uint64_t fuse_unique, uint32_t opcode,
+                              int32_t err, uint64_t nodeid,
+                              uint64_t generation = 0);
+  AsyncContinuationPathLock::ParentResolver make_continuation_parent_resolver();
+  AsyncContinuationPathLock::GenerationResolver
+  make_continuation_gen_resolver();
+  int acquire_continuation_path_lock(
+      const std::vector<AsyncContinuationPathLock::LockTarget> &targets,
+      std::unique_ptr<AsyncContinuationPathLock::ScopedGrant> *grant_out);
 
   // 3FS-style background periodic flush of dirty open file handles.
   // Uses non-blocking try_to_lock per inode so active foreground writes are
@@ -386,6 +459,10 @@ class OssFs : public IFileSystemFuseLL {
   size_t run_periodic_sync_dirty_inodes();
   // Blocking flush of all dirty inodes (used before smooth upgrade handoff).
   int flush_all_dirty_inodes();
+  // P35-3 / P34-6: Bounded single-mount preflush for `mountpoint preflush`.
+  int sync_dirty_inodes_bounded(uint64_t budget_ms,
+                                uint64_t *flushed_out = nullptr,
+                                uint64_t *remaining_out = nullptr);
   uint64_t periodic_sync_flushed_count() const {
     return periodic_sync_flushed_count_.load(std::memory_order_relaxed);
   }
@@ -439,6 +516,10 @@ class OssFs : public IFileSystemFuseLL {
   }
   OverwriteRetentionTable &overwrite_retention() { return overwrite_retention_; }
   UnlinkIntentJournal &unlink_intent_journal() { return unlink_intent_journal_; }
+  uint64_t preupload_mount_id() const { return preupload_mount_id_; }
+  void flush_pending_file_metadata_locked(FileInode *fi,
+                                          const std::string &path);
+
   clouddrive::SymlinkSplitEpochFence &symlink_split_epochs() {
     return symlink_split_epochs_;
   }
@@ -449,6 +530,38 @@ class OssFs : public IFileSystemFuseLL {
   NodeAdmissionQueue &node_admission_queue() { return node_admission_queue_; }
   AsyncPathLockTable &async_path_locks() { return async_path_locks_; }
   NodeTableReclaimer &node_reclaimer() { return node_reclaimer_; }
+  ParentDirMetaCoalescer &parent_meta_coalescer() {
+    return parent_meta_coalescer_;
+  }
+  clouddrive::DirectoryNlinkTracker &dir_nlink_tracker() {
+    return dir_nlink_tracker_;
+  }
+
+  // P30 (P1): OOM-safe pre-allocated release cleanup plan
+  // (`PrepareUnclaimedRelease`) reserving fixed storage before taking teardown
+  // locks so release() never throws std::bad_alloc during critical cleanup.
+  struct UnclaimedReleasePlan {
+    uint64_t nodeid = 0;
+    std::string hidden_path;
+    bool delete_hidden = false;
+    bool prepared = false;
+  };
+  static bool prepare_unclaimed_release(uint64_t nodeid,
+                                        std::string_view hidden_path,
+                                        bool delete_hidden,
+                                        UnclaimedReleasePlan *plan_out) noexcept {
+    if (!plan_out) return false;
+    try {
+      plan_out->nodeid = nodeid;
+      plan_out->hidden_path.assign(hidden_path.data(), hidden_path.size());
+      plan_out->delete_hidden = delete_hidden;
+      plan_out->prepared = true;
+      return true;
+    } catch (...) {
+      plan_out->prepared = false;
+      return false;
+    }
+  }
   bool init_unlink_intent_journal(const std::string &path) {
     return unlink_intent_journal_.open(path);
   }
@@ -749,11 +862,15 @@ class OssFs : public IFileSystemFuseLL {
 
   int flush_dirty_inodes_for_rename(Inode *src_node, std::string_view src_path);
   // Finish the rename after the caller holds the unique inode_lock of both
-  // parents and the unique inode_lock of src_node.
+  // parents and the unique inode_lock of src_node (and dst_node when
+  // dst_already_locked is true, locked in ascending nodeid order).
   int do_rename_locked(DirInode *o_parent, DirInode *n_parent, Inode *src_node,
                        std::string_view old_name, std::string_view new_name,
                        uint64_t new_parent, std::string_view src_parent_path,
-                       std::string_view dst_parent_path, unsigned int flags);
+                       std::string_view dst_parent_path, unsigned int flags,
+                       Inode *dst_node_hint = nullptr,
+                       bool dst_already_locked = false,
+                       bool is_internal_hide = false);
   // Probe the remote dst before rename, in HDFS mode only. On success sets
   // *dst_exists; returns a negative errno to reject the rename or on request
   // failure.
@@ -766,7 +883,8 @@ class OssFs : public IFileSystemFuseLL {
   // the parent's and the inode's write locks, then mark the inode stale.
   void delete_hidden_inode(FileInode *inode, std::string_view inode_path);
   void prepare_retained_detached_meta(Inode *inode,
-                                      const std::string &full_path);
+                                      const std::string &full_path,
+                                      bool local_only = false);
   int rename_file(std::string_view oldpath, std::string_view newpath,
                   bool dst_exists);
   int rename_dir(std::string_view oldpath, std::string_view newpath,
@@ -876,7 +994,11 @@ class OssFs : public IFileSystemFuseLL {
   }
 
   void maybe_clear_suid_sgid_after_write(uint64_t nodeid,
-                                         IFileHandleFuseLL *file_handle);
+                                         IFileHandleFuseLL *file_handle,
+                                         bool kill_priv = true);
+  void maybe_clear_suid_sgid_after_write_inode(uint64_t nodeid, FileInode *fi,
+                                               const std::string *known_path,
+                                               bool kill_priv = true);
   const CompactEtag &get_inode_etag(const Inode *inode) {
     static const CompactEtag kEmptyEtag;
     if (!inode->is_file()) return kEmptyEtag;
@@ -1092,6 +1214,11 @@ class OssFs : public IFileSystemFuseLL {
   std::atomic<uint64_t> xattr_empty_fastpath_hits_{0};
   std::atomic<uint64_t> dir_name_cache_negative_hits_{0};
   DirectoryNameCacheBudget dir_name_budget_;
+  static uint64_t next_runtime_id_() {
+    static std::atomic<uint64_t> seq{1};
+    return seq.fetch_add(1, std::memory_order_relaxed);
+  }
+  uint64_t runtime_id_ = next_runtime_id_();
   static double &tls_lookup_neg_ttl_clamp_sec() {
     thread_local double clamp = -1.0;
     return clamp;
@@ -1104,11 +1231,17 @@ class OssFs : public IFileSystemFuseLL {
   OverwriteRetentionTable overwrite_retention_;
   UnlinkIntentJournal unlink_intent_journal_;
   HiddenDeleteQueue hidden_delete_queue_;
+  uint64_t preupload_mount_id_ = IdlePreuploadScheduler::next_mount_id();
   clouddrive::SymlinkSplitEpochFence symlink_split_epochs_;
   RenameCopyEtagHandoff rename_copy_etag_handoff_;
   NodeAdmissionQueue node_admission_queue_{&NodeTableBudget::global()};
   AsyncPathLockTable async_path_locks_;
   NodeTableReclaimer node_reclaimer_{&NodeTableBudget::global()};
+  ParentDirMetaCoalescer parent_meta_coalescer_;
+  clouddrive::DirectoryNlinkTracker dir_nlink_tracker_;
+  std::unique_ptr<MmapNodeTable> mmap_node_table_;
+  AsyncContinuationPathLock async_path_lock_;
+  std::atomic<uint64_t> link_unsupported_log_count_{0};
   mutable std::shared_mutex fuse_transport_mu_;
   IFuseTransport *fuse_transport_ = nullptr;
   AsyncTaskManager *async_task_manager_ = nullptr;

@@ -34,6 +34,33 @@ namespace OssFileSystem {
 
 class OssFs;
 
+// P30 (P1): Readdirplus PageEvidenceSpan — records the lexicographic key range
+// `[first_name, last_name]` and directory mutation epoch covered by one remote
+// listing page so ghost-entry pruning and negative lookups only trust entries
+// strictly inside an un-mutated page span.
+struct PageEvidenceSpan {
+  std::string first_name;
+  std::string last_name;
+  bool starts_at_beginning = false;
+  bool reaches_eof = false;
+  uint64_t dir_epoch = 0;
+
+  bool covers_name(std::string_view name) const {
+    if (name.empty()) return false;
+    if (!starts_at_beginning && !first_name.empty() && name < first_name) {
+      return false;
+    }
+    if (!reaches_eof && !last_name.empty() && name > last_name) {
+      return false;
+    }
+    return true;
+  }
+
+  bool is_valid_at(uint64_t current_dir_epoch) const {
+    return dir_epoch == current_dir_epoch;
+  }
+};
+
 class OssDirHandle {
  public:
   // Dir handle lock. Protect the fill_cnt_, cur_list_res_ and
@@ -132,10 +159,18 @@ class OssDirHandle {
     return pos_;
   }
 
+  // P30 (P1): Records empty-terminal EOF offset so repeated readdir() at or
+  // beyond terminal EOF skips redundant remote ListObjects RPCs.
+  bool is_at_terminal_eof(off_t off) const {
+    return has_terminal_eof_ && off >= terminal_eof_offset_;
+  }
+
  private:
   OssFs *fs_ = nullptr;
   DirInode *inode_ = nullptr;
   const std::string full_path_;
+  bool has_terminal_eof_ = false;
+  off_t terminal_eof_offset_ = 0;
 
   // cur_list_res_ saves the results of the last ListObj req,
   // and is cleared when readdir has filled all the entries.

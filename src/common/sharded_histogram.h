@@ -63,9 +63,10 @@ class ShardedLatencyHistogram {
 
   static uint64_t bucket_lower_us(size_t idx) {
     if (idx < 16) return idx;
-    if (idx >= kNumBuckets - 1) return (1ULL << 34);
+    if (idx == kNumBuckets - 2) return (1ULL << 34);
+    if (idx >= kNumBuckets - 1) return (1ULL << 35);
     size_t rel = idx - 16;
-    unsigned exp = 4u + static_cast<unsigned>(rel >> 2);  // 4..34
+    unsigned exp = 4u + static_cast<unsigned>(rel >> 2);  // 4..33
     unsigned sub = static_cast<unsigned>(rel & 3u);       // 0..3
     uint64_t base = 1ULL << exp;
     return base + ((base >> 2) * sub);
@@ -79,17 +80,32 @@ class ShardedLatencyHistogram {
   static size_t bucket_index(uint64_t latency_us) {
     if (latency_us < 16) return static_cast<size_t>(latency_us);
     unsigned msb = 63u - static_cast<unsigned>(__builtin_clzll(latency_us));
-    if (msb >= 34u) return kNumBuckets - 1;
+    // P34-8: Reach bucket 136 ([2^34 .. 2^35)) instead of skipping to 137.
+    if (msb == 34u) return kNumBuckets - 2;
+    if (msb >= 35u) return kNumBuckets - 1;
     // msb is in [4..33]; top 2 bits below msb select sub-bucket [0..3].
     unsigned sub = static_cast<unsigned>((latency_us >> (msb - 2u)) & 3u);
     size_t idx = 16u + static_cast<size_t>(msb - 4u) * 4u + sub;
-    return (idx < kNumBuckets - 1) ? idx : (kNumBuckets - 1);
+    return (idx < kNumBuckets - 2) ? idx : (kNumBuckets - 2);
   }
 
   struct Snapshot {
     std::array<uint64_t, kNumBuckets> buckets{};
     uint64_t total_count = 0;
     uint64_t sum_us = 0;
+
+    // P34-8: Compute windowed delta between two snapshots (`this - prev`) for
+    // fresh scrape-interval P99 instead of stale cumulative all-time P99.
+    Snapshot delta_since(const Snapshot &prev) const {
+      Snapshot d;
+      for (size_t i = 0; i < kNumBuckets; ++i) {
+        d.buckets[i] =
+            (buckets[i] >= prev.buckets[i]) ? (buckets[i] - prev.buckets[i]) : 0;
+        d.total_count += d.buckets[i];
+      }
+      d.sum_us = (sum_us >= prev.sum_us) ? (sum_us - prev.sum_us) : 0;
+      return d;
+    }
 
     // Linearly interpolated percentile inside the matched log-linear bucket.
     uint64_t percentile_us(double p) const {
@@ -145,7 +161,7 @@ class ShardedLatencyHistogram {
 
   // Flushes any buffered TLS samples on the calling thread into the shared
   // shard counters immediately.
-  void flush_thread() { tls_cache().flush_for(state_.get()); }
+  void flush_thread() { tls_cache().flush_for(state_->id); }
 
   // Immediate shard-direct record (visible immediately in snapshot()).
   void record_direct(uint64_t latency_us) {
@@ -181,6 +197,11 @@ class ShardedLatencyHistogram {
   };
 
   struct State {
+    static uint64_t next_state_id() {
+      static std::atomic<uint64_t> seq{1};
+      return seq.fetch_add(1, std::memory_order_relaxed);
+    }
+    const uint64_t id = next_state_id();
     std::array<std::atomic<Shard *>, kNumShards> shards{};
 
     State() {
@@ -244,7 +265,7 @@ class ShardedLatencyHistogram {
 
   struct TlsSlot {
     std::weak_ptr<State> owner;
-    const State *owner_raw = nullptr;
+    uint64_t owner_id = 0;
     size_t shard_idx = 0;
     uint32_t pending = 0;
     uint64_t pending_sum = 0;
@@ -286,11 +307,23 @@ class ShardedLatencyHistogram {
     }
 
     TlsSlot &find_or_bind(const std::shared_ptr<State> &st) {
-      const State *raw = st.get();
+      const uint64_t sid = st->id;
+      // Fast path: pure thread-local check against monotonic 64-bit State::id.
+      // Prevents raw-pointer ABA on address reuse with ZERO shared-atomic
+      // weak_ptr control-block traffic on the hot record() path.
+      for (auto &s : slots) {
+        if (s.owner_id == sid) {
+          return s;
+        }
+      }
       TlsSlot *empty_slot = nullptr;
       for (auto &s : slots) {
-        if (s.owner_raw == raw) return s;
-        if (!empty_slot && s.owner_raw == nullptr) empty_slot = &s;
+        if (s.owner_id != 0 && s.owner.expired()) {
+          s.flush();
+          s.owner.reset();
+          s.owner_id = 0;
+        }
+        if (!empty_slot && s.owner_id == 0) empty_slot = &s;
       }
       TlsSlot *target = empty_slot;
       if (!target) {
@@ -299,14 +332,14 @@ class ShardedLatencyHistogram {
         target->flush();
       }
       target->owner = st;
-      target->owner_raw = raw;
+      target->owner_id = sid;
       target->shard_idx = shard_idx;
       return *target;
     }
 
-    void flush_for(const State *raw) {
+    void flush_for(uint64_t sid) {
       for (auto &s : slots) {
-        if (s.owner_raw == raw) {
+        if (s.owner_id == sid) {
           s.flush();
           return;
         }
@@ -424,6 +457,26 @@ class MetricSeriesTtlRegistry {
     }
     if (out) *out = ent->hist.snapshot();
     return true;
+  }
+
+  // P35-9: Snapshot all active dynamic series for bounded Prometheus export.
+  std::vector<std::pair<std::string, ShardedLatencyHistogram::Snapshot>>
+  snapshot_all_series(size_t max_series = 256) const {
+    std::vector<std::pair<std::string, std::shared_ptr<Entry>>> entries;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      entries.reserve(std::min(series_.size(), max_series));
+      for (const auto &kv : series_) {
+        if (entries.size() >= max_series) break;
+        entries.emplace_back(kv.first, kv.second);
+      }
+    }
+    std::vector<std::pair<std::string, ShardedLatencyHistogram::Snapshot>> out;
+    out.reserve(entries.size());
+    for (const auto &kv : entries) {
+      out.emplace_back(kv.first, kv.second->hist.snapshot());
+    }
+    return out;
   }
 
  private:

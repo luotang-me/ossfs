@@ -16,7 +16,10 @@
 
 #pragma once
 
+#include <errno.h>
+
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -270,37 +273,101 @@ class NodeTableBudget {
 class NodeAdmissionQueue {
  public:
   using AdmittedCb = std::function<void(NodeBudgetReservation)>;
+  using RejectedCb = std::function<void(int)>;
 
   explicit NodeAdmissionQueue(NodeTableBudget *budget, size_t max_waiters = 4096)
       : budget_(budget), max_waiters_(max_waiters) {}
 
   // Immediately invokes `on_admitted` if capacity is available; otherwise
-  // enqueues non-blockingly (returns false only if max_waiters_ is exceeded).
+  // enqueues non-blockingly (returns false if closed or max_waiters_ exceeded).
+  // P34-8: Optional `timeout_ms` + `on_rejected(errno)` support deadline expiry
+  // (-ENOMEM) and `close()` shutdown drain (-ESHUTDOWN).
   bool try_admit_or_enqueue(uint64_t count, uint64_t bytes,
                             NodeAdmissionClass cls, AdmittedCb on_admitted,
-                            uint64_t *ticket_out = nullptr) {
+                            uint64_t *ticket_out = nullptr,
+                            RejectedCb on_rejected = nullptr,
+                            uint64_t timeout_ms = 0,
+                            uint64_t override_now_ms = 0) {
     if (ticket_out) *ticket_out = 0;
     if (!budget_ || !on_admitted) return false;
+    if (closed_.load(std::memory_order_acquire)) {
+      if (on_rejected) on_rejected(-ESHUTDOWN);
+      return false;
+    }
     NodeBudgetReservation res;
     if (budget_->reserve_pending(count, bytes, cls, &res)) {
       on_admitted(res);
       return true;
     }
-    std::lock_guard<std::mutex> lk(mu_);
-    if (waiters_.size() >= max_waiters_) {
-      rejected_overflow_.fetch_add(1, std::memory_order_relaxed);
-      return false;
+    bool admitted_now = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (closed_.load(std::memory_order_acquire)) {
+        if (on_rejected) on_rejected(-ESHUTDOWN);
+        return false;
+      }
+      if (waiters_.size() >= max_waiters_) {
+        rejected_overflow_.fetch_add(1, std::memory_order_relaxed);
+        if (on_rejected) on_rejected(-ENOMEM);
+        return false;
+      }
+      // Re-check once under queue lock to avoid missed wakeups.
+      if (budget_->reserve_pending(count, bytes, cls, &res)) {
+        admitted_now = true;
+      } else {
+        uint64_t tid = ++next_ticket_;
+        uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+        uint64_t deadline = (timeout_ms > 0) ? (now + timeout_ms) : 0;
+        waiters_.push_back(Waiter{tid, count, bytes, cls, deadline,
+                                  std::move(on_admitted),
+                                  std::move(on_rejected)});
+        if (ticket_out) *ticket_out = tid;
+        enqueued_.fetch_add(1, std::memory_order_relaxed);
+      }
     }
-    // Re-check once under queue lock to avoid missed wakeups.
-    if (budget_->reserve_pending(count, bytes, cls, &res)) {
+    // P29 (P0-16): Always invoke callback OUTSIDE `mu_` so re-entrant
+    // cancel_waiter() or admission calls never self-deadlock!
+    if (admitted_now) {
       on_admitted(res);
-      return true;
     }
-    uint64_t tid = ++next_ticket_;
-    waiters_.push_back(Waiter{tid, count, bytes, cls, std::move(on_admitted)});
-    if (ticket_out) *ticket_out = tid;
-    enqueued_.fetch_add(1, std::memory_order_relaxed);
     return true;
+  }
+
+  // P34-8: Expires timed-out waiters with -ENOMEM outside `mu_`.
+  size_t expire_waiters(uint64_t override_now_ms = 0) {
+    const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+    std::vector<RejectedCb> timed_out;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (auto it = waiters_.begin(); it != waiters_.end();) {
+        if (it->deadline_ms > 0 && now >= it->deadline_ms) {
+          if (it->on_rejected) timed_out.push_back(std::move(it->on_rejected));
+          it = waiters_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    for (auto &cb : timed_out) cb(-ENOMEM);
+    expired_.fetch_add(timed_out.size(), std::memory_order_relaxed);
+    return timed_out.size();
+  }
+
+  // P34-8: Marks queue closed and wakes all queued waiters with -ESHUTDOWN.
+  size_t close() {
+    std::vector<RejectedCb> drained;
+    size_t count = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      closed_.store(true, std::memory_order_release);
+      count = waiters_.size();
+      for (auto &w : waiters_) {
+        if (w.on_rejected) drained.push_back(std::move(w.on_rejected));
+      }
+      waiters_.clear();
+    }
+    for (auto &cb : drained) cb(-ESHUTDOWN);
+    return count;
   }
 
   // Removes a waiter by ticket so callers that stop waiting never leave zombie
@@ -317,20 +384,29 @@ class NodeAdmissionQueue {
     return false;
   }
 
-  // Wakes as many queued waiters as can now reserve capacity, prioritizing
-  // kReaddir waiters first, then FIFO kOrdinary waiters.
+  // Wakes as many queued waiters as can now reserve capacity, strictly
+  // prioritizing kReaddir waiters in pass 1, then FIFO kOrdinary waiters in pass 2.
   size_t on_capacity_released() {
     if (!budget_) return 0;
     std::vector<std::pair<AdmittedCb, NodeBudgetReservation>> ready;
     {
       std::lock_guard<std::mutex> lk(mu_);
-      for (auto it = waiters_.begin(); it != waiters_.end();) {
-        NodeBudgetReservation res;
-        if (budget_->reserve_pending(it->count, it->bytes, it->cls, &res)) {
-          ready.emplace_back(std::move(it->cb), res);
-          it = waiters_.erase(it);
-        } else {
-          ++it;
+      for (int pass = 0; pass < 2; ++pass) {
+        const NodeAdmissionClass want =
+            (pass == 0) ? NodeAdmissionClass::kReaddir
+                        : NodeAdmissionClass::kOrdinary;
+        for (auto it = waiters_.begin(); it != waiters_.end();) {
+          if (it->cls != want) {
+            ++it;
+            continue;
+          }
+          NodeBudgetReservation res;
+          if (budget_->reserve_pending(it->count, it->bytes, it->cls, &res)) {
+            ready.emplace_back(std::move(it->cb), res);
+            it = waiters_.erase(it);
+          } else {
+            ++it;
+          }
         }
       }
     }
@@ -347,6 +423,8 @@ class NodeAdmissionQueue {
   }
   uint64_t enqueued() const { return enqueued_.load(std::memory_order_relaxed); }
   uint64_t woken() const { return woken_.load(std::memory_order_relaxed); }
+  uint64_t expired() const { return expired_.load(std::memory_order_relaxed); }
+  bool is_closed() const { return closed_.load(std::memory_order_acquire); }
   uint64_t rejected_overflow() const {
     return rejected_overflow_.load(std::memory_order_relaxed);
   }
@@ -357,16 +435,27 @@ class NodeAdmissionQueue {
     uint64_t count = 0;
     uint64_t bytes = 0;
     NodeAdmissionClass cls = NodeAdmissionClass::kOrdinary;
+    uint64_t deadline_ms = 0;
     AdmittedCb cb;
+    RejectedCb on_rejected;
   };
+
+  static uint64_t now_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
 
   NodeTableBudget *budget_;
   size_t max_waiters_;
   mutable std::mutex mu_;
   uint64_t next_ticket_ = 0;
   std::deque<Waiter> waiters_;
+  std::atomic<bool> closed_{false};
   std::atomic<uint64_t> enqueued_{0};
   std::atomic<uint64_t> woken_{0};
+  std::atomic<uint64_t> expired_{0};
   std::atomic<uint64_t> rejected_overflow_{0};
 };
 

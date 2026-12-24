@@ -190,6 +190,23 @@ class OssCachedReader : public OssReader,
   bool has_prev_pread_ = false;
   off_t last_pread_end_ = 0;
   uint32_t seq_pread_streak_ = 0;
+  // P30 (P1, TosFuse compatible-read-retention): Monotonic continuous read
+  // frontier starting from offset 0 (`read_prefix_end_`). When a non-sequential
+  // read hits a chunk EOF with memory headroom, retain cached blocks instead of
+  // collapsing the retention window and evicting random chunks!
+  std::atomic<off_t> read_prefix_end_{0};
+
+  bool advance_read_prefix_and_is_nonseq(off_t offset, size_t count) {
+    const off_t end = offset + static_cast<off_t>(count);
+    off_t cur = read_prefix_end_.load(std::memory_order_acquire);
+    while (offset <= cur && end > cur) {
+      if (read_prefix_end_.compare_exchange_weak(
+              cur, end, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return false;  // Contiguous sequential advance from offset 0.
+      }
+    }
+    return (offset > cur) || (offset > 0 && end <= cur);
+  }
 
   friend class EnableFilePrefetching<OssCachedReader>;
 

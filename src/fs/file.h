@@ -28,9 +28,7 @@ class OssFs;
 
 class OssFileHandle : public IFileHandleFuseLL {
  public:
-  int fsync() override {
-    return fdatasync();
-  }
+  int fsync() override;
   int fdatasync() override;
   int close() override;
   int open() override;

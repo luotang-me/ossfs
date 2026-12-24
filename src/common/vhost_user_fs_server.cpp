@@ -44,8 +44,8 @@ int VhostUserFsServer::start(const std::string &socket_path,
                              FuseIovHandler iov_handler,
                              bool enable_notification_queue) {
   stop();
-  if (socket_path.empty() || fs_tag.empty()) {
-    if (err_out) *err_out = "invalid vhost-user socket path or fs tag";
+  if (socket_path.empty() || socket_path[0] != '/' || fs_tag.empty()) {
+    if (err_out) *err_out = "invalid absolute vhost-user socket path or fs tag";
     return -EINVAL;
   }
   struct sockaddr_un addr {};
@@ -100,6 +100,7 @@ int VhostUserFsServer::start(const std::string &socket_path,
       fs_tag_, req_qs, std::move(handler), enable_notification_queue);
   transport_->dispatcher().set_access_policy(allow_other_, allow_root_,
                                              mount_uid_);
+  transport_->dispatcher().set_default_permissions(default_permissions_);
   if (iov_handler) {
     transport_->dispatcher().set_iov_handler(std::move(iov_handler));
   }
@@ -141,6 +142,24 @@ int VhostUserFsServer::start(const std::string &socket_path,
 
 void VhostUserFsServer::stop() {
   if (running_.exchange(false, std::memory_order_acq_rel)) {
+    // P30 (P1): 5-second shutdown diagnostic watchdog reporting stuck vring/
+    // control threads cleanly without killing the host process.
+    std::atomic<bool> shutdown_done{false};
+    std::thread wd([this, &shutdown_done]() {
+      for (int i = 0; i < 50 && !shutdown_done.load(std::memory_order_acquire);
+           ++i) {
+        ::usleep(100000);  // 100ms slices = 5s total
+      }
+      if (!shutdown_done.load(std::memory_order_acquire)) {
+        uint64_t inflight =
+            transport_ ? transport_->in_flight_count() : 0ULL;
+        LOG_ERROR(
+            "vhost-user-fs shutdown watchdog (>5s) on `: in_flight=` "
+            "workers=` client_connected=`",
+            socket_path_, inflight, workers_.size(),
+            client_connected_.load(std::memory_order_acquire));
+      }
+    });
     if (stop_fd_ >= 0) {
       uint64_t one = 1;
       ssize_t wn = ::write(stop_fd_, &one, sizeof(one));
@@ -150,6 +169,8 @@ void VhostUserFsServer::stop() {
     for (auto &w : workers_) {
       if (w && w->th.joinable()) w->th.join();
     }
+    shutdown_done.store(true, std::memory_order_release);
+    if (wd.joinable()) wd.join();
   }
   client_connected_.store(false, std::memory_order_release);
   if (transport_) {
@@ -312,6 +333,10 @@ void VhostUserFsServer::vq_event_loop(uint32_t qidx) {
                      ? transport_->process_vring_async(qidx, async_submit_)
                      : transport_->process_vring_once(qidx);
       if (n == 0) {
+        // P29 (NEW-P0-3): Break immediately when vring is QoS-backpressure
+        // stalled; calling arm_avail_event() would see cur_avail !=
+        // last_avail_idx and return true, spinning at 100% CPU until wakeup.
+        if (transport_->is_vring_backpressure_stalled(qidx)) break;
         if (!transport_->arm_avail_event(qidx)) break;
       }
     }
@@ -445,6 +470,11 @@ FuseTransportStats VhostUserFsServer::transport_stats() const {
   out.indirect_descs = st.indirect_descs;
   out.scatter_zero_copy_ops = st.scatter_zero_copy_ops;
   return out;
+}
+
+std::string VhostUserFsServer::format_vring_diagnostics_json() const {
+  if (!transport_) return "[]";
+  return transport_->format_vring_diagnostics_json();
 }
 
 }  // namespace virtiofs

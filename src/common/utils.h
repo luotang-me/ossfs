@@ -85,6 +85,32 @@ bool validate_dir_params(std::string_view log_dir, std::string_view cache_dir,
                          std::string_view temp_dir,
                          std::string_view mountpoint);
 
+// Async-signal-safe-friendly fallback random seed (never throws on EMFILE).
+uint64_t safe_random_seed() noexcept;
+
+// Race-free flock acquisition verifying that the locked fd still corresponds
+// to the live path inode (defends against unlink-between-open-and-flock).
+// timeout_ms == 0 means non-blocking (LOCK_NB); timeout_ms > 0 polls until
+// timeout expires. Returns locked fd >= 0 on success, or -1 with errno set.
+int open_or_create_with_flock_verified(const std::string &path, mode_t mode,
+                                       int timeout_ms = 0);
+
+// Non-blocking AF_UNIX connect probe: returns true if an active listener owns
+// `path`, false only when definitively dead (ECONNREFUSED / ENOENT).
+bool probe_uds_socket_alive(const std::string &path);
+
+// Unlinks `path` only if it is still a socket matching (expected_dev, expected_ino).
+bool unlink_uds_if_same_inode(const std::string &path, dev_t expected_dev,
+                              ino_t expected_ino);
+
+// Non-blocking poll probe returning true if the UDS peer has closed its read half.
+bool uds_peer_closed(int fd);
+
+// P30 (P1): Pattern-based mount option / CLI redactor matching sensitive keys
+// (key/secret/token/password/auth/sig/cred/cookie/sas/kms/sse-c/passphrase).
+bool is_sensitive_option_key(std::string_view key);
+std::string redact_mount_options(std::string_view raw_opts);
+
 // Blocks every blockable signal for the dynamic scope and restores the
 // previous mask on exit. A new thread inherits its creator's mask, so wrap a
 // spawn in this to keep signals off that thread -- blocking at the top of the

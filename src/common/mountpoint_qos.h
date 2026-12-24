@@ -121,7 +121,16 @@ class MountpointQosController {
   // FUSE worker thread.
   void acquire_single_async(Dim d, uint64_t cost, const std::string &mount_key,
                             std::function<void()> on_admitted,
-                            MountpointQosWorker *worker = nullptr);
+                            MountpointQosWorker *worker = nullptr,
+                            std::function<void()> on_oom = nullptr);
+
+  // P30 (P1): Non-blocking timerfd-driven dual-dimension QoS acquisition
+  // (e.g. kReadIops + kReadBw or kWriteIops + kWriteBw) for data-path ops.
+  void acquire_dual_async(Dim iops_dim, uint64_t iops_cost, Dim bw_dim,
+                          uint64_t bytes, const std::string &mount_key,
+                          std::function<void()> on_admitted,
+                          MountpointQosWorker *worker = nullptr,
+                          std::function<void()> on_oom = nullptr);
 
   uint64_t throttled_ops() const {
     return throttled_ops_.load(std::memory_order_relaxed);
@@ -148,7 +157,15 @@ class MountpointQosController {
                                  const std::string &mount_key,
                                  std::function<void()> on_admitted,
                                  MountpointQosWorker *worker,
+                                 std::function<void()> on_oom,
                                  bool already_counted_throttle);
+
+  void acquire_dual_async_impl(Dim iops_dim, uint64_t iops_cost, Dim bw_dim,
+                               uint64_t bytes, const std::string &mount_key,
+                               std::function<void()> on_admitted,
+                               MountpointQosWorker *worker,
+                               std::function<void()> on_oom,
+                               bool already_counted_throttle);
 
   static uint64_t steady_now_ns();
   static void wait_us(uint64_t us);

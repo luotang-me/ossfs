@@ -262,6 +262,10 @@ void enable_fuse_ll_cloud_drive_ops();
 // mounts (independent from xattr hooks).
 void enable_fuse_ll_locks_only();
 
+// P30 (P1): Enables native OSS POSIX xattr, copy_file_range, and advisory lock
+// hooks (bringing standard OSS mounts to parity with CloudDrive/HDFS).
+void enable_fuse_ll_oss_posix_ops(bool enable_xattr, bool enable_locks);
+
 // Disables open/flush/release hooks for stateless read-only FUSE_NO_OPEN_SUPPORT.
 void enable_fuse_ll_no_open();
 

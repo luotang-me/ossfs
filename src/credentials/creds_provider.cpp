@@ -28,6 +28,7 @@
 
 #include "common/logger.h"
 #include "common/utils.h"
+#include "oss/clouddrive/cd_http.h"
 #include "process_creds.h"
 #include "ram_role_creds.h"
 
@@ -170,7 +171,8 @@ int64_t BackoffRetryStrategy::next_failure_interval_usec() {
 
   // Jitter spreads mounts that fail in phase (e.g. batch-started sandboxes):
   // pick uniformly from [backoff/2, backoff].
-  thread_local std::mt19937_64 rng{std::random_device{}()};
+  // P29 (NEW-P0-8): Avoid raw std::random_device (throws on EMFILE).
+  thread_local std::mt19937_64 rng{safe_random_seed()};
   std::uniform_int_distribution<int64_t> dist(backoff / 2, backoff);
   int64_t interval = dist(rng);
 
@@ -221,9 +223,16 @@ CredentialsProvider::CredentialsInfo CredentialsProvider::refresh_credentials(
 
   // Expiration-based refresh mode.
   const auto poll_interval = std::chrono::microseconds(15ULL * 1000 * 1000);
-  const int expire_margin_in_sec = 60 * 20;
+  const time_t now_sec = time(nullptr);
+  const time_t lifetime_sec =
+      (current_expiration_ > 0 && current_issued_time_ > 0 &&
+       current_expiration_ > current_issued_time_)
+          ? (current_expiration_ - current_issued_time_)
+          : 3600;
+  const time_t expire_margin_in_sec =
+      compute_proportional_refresh_margin_sec(lifetime_sec);
 
-  if (!force && current_expiration_ >= time(nullptr) + expire_margin_in_sec) {
+  if (!force && current_expiration_ >= now_sec + expire_margin_in_sec) {
     return {nullptr, poll_interval.count()};
   }
 
@@ -254,6 +263,7 @@ CredentialsProvider::CredentialsInfo CredentialsProvider::refresh_credentials(
   }
   current_creds_ = new_creds;
   current_expiration_ = new_expiration;
+  current_issued_time_ = time(nullptr);
   retry_strategy_->on_success();
   if (changed) generation_++;
 
@@ -336,6 +346,195 @@ CredentialsProvider *new_process_creds_provider(std::string_view process_cmd,
                                                 bool backoff_enabled) {
   return new ProcessCredentialsProvider(process_cmd, refresh_interval_sec,
                                         backoff_enabled);
+}
+
+OidcIrsaCredentialsProvider::OidcIrsaCredentialsProvider(OidcIrsaConfig cfg,
+                                                         bool backoff_enabled)
+    : CredentialsProvider(backoff_enabled), cfg_(std::move(cfg)) {}
+
+OidcIrsaConfig OidcIrsaCredentialsProvider::from_environment() {
+  OidcIrsaConfig cfg;
+  auto env_str = [](const char *k) -> std::string {
+    const char *v = std::getenv(k);
+    return (v && v[0] != '\0') ? std::string(v) : std::string();
+  };
+  cfg.token_file = env_str("AWS_WEB_IDENTITY_TOKEN_FILE");
+  if (cfg.token_file.empty()) {
+    cfg.token_file = env_str("ALIBABA_CLOUD_OIDC_TOKEN_FILE");
+  }
+  cfg.role_arn = env_str("AWS_ROLE_ARN");
+  if (cfg.role_arn.empty()) {
+    cfg.role_arn = env_str("ALIBABA_CLOUD_ROLE_ARN");
+  }
+  cfg.oidc_provider_arn = env_str("ALIBABA_CLOUD_OIDC_PROVIDER_ARN");
+  std::string sess = env_str("AWS_ROLE_SESSION_NAME");
+  if (!sess.empty()) cfg.role_session_name = std::move(sess);
+  cfg.sts_endpoint = env_str("AWS_STS_ENDPOINT");
+  return cfg;
+}
+
+int OidcIrsaCredentialsProvider::parse_sts_response(const std::string &body,
+                                                    ObjCredentials *out_creds,
+                                                    time_t *out_expiration) {
+  if (!out_creds || !out_expiration || body.empty()) return -EINVAL;
+  if (body.find('\0') != std::string::npos) return -EINVAL;
+
+  // Support standard JSON (Alibaba STS / custom JSON STS) AND XML
+  // (AWS AssumeRoleWithWebIdentityResponse).
+  auto trimmed = body;
+  size_t first_non_ws = trimmed.find_first_not_of(" \t\r\n");
+  if (first_non_ws == std::string::npos) return -EINVAL;
+
+  if (trimmed[first_non_ws] == '{') {
+    auto root = photon::SimpleDOM::parse_copy(body.c_str(), body.size(),
+                                              photon::SimpleDOM::DOC_JSON);
+    auto node = root["Credentials"] ? root["Credentials"] : root;
+    auto ak = node["AccessKeyId"] ? node["AccessKeyId"].to_string_view()
+                                  : std::string_view{};
+    auto sk = node["AccessKeySecret"]
+                  ? node["AccessKeySecret"].to_string_view()
+                  : (node["SecretAccessKey"]
+                         ? node["SecretAccessKey"].to_string_view()
+                         : std::string_view{});
+    auto tok = node["SecurityToken"]
+                   ? node["SecurityToken"].to_string_view()
+                   : (node["SessionToken"]
+                          ? node["SessionToken"].to_string_view()
+                          : std::string_view{});
+    auto exp = node["Expiration"] ? node["Expiration"].to_string_view()
+                                  : std::string_view{};
+    if (ak.empty() || sk.empty()) return -EINVAL;
+    out_creds->accessKeyId.assign(ak.data(), ak.size());
+    out_creds->accessKeySecret.assign(sk.data(), sk.size());
+    out_creds->securityToken.assign(tok.data(), tok.size());
+    *out_expiration = exp.empty() ? -1 : CredentialsParser::expiration_to_time(exp);
+    return 0;
+  }
+
+  auto extract_xml_tag = [&](std::string_view tag) -> std::string {
+    std::string open = "<" + std::string(tag) + ">";
+    std::string close = "</" + std::string(tag) + ">";
+    size_t p = body.find(open);
+    if (p == std::string::npos) return {};
+    p += open.size();
+    size_t e = body.find(close, p);
+    if (e == std::string::npos) return {};
+    return body.substr(p, e - p);
+  };
+  std::string ak = extract_xml_tag("AccessKeyId");
+  std::string sk = extract_xml_tag("SecretAccessKey");
+  if (sk.empty()) sk = extract_xml_tag("AccessKeySecret");
+  std::string tok = extract_xml_tag("SessionToken");
+  if (tok.empty()) tok = extract_xml_tag("SecurityToken");
+  std::string exp = extract_xml_tag("Expiration");
+  if (ak.empty() || sk.empty()) return -EINVAL;
+  out_creds->accessKeyId = std::move(ak);
+  out_creds->accessKeySecret = std::move(sk);
+  out_creds->securityToken = std::move(tok);
+  *out_expiration = exp.empty() ? -1 : CredentialsParser::expiration_to_time(exp);
+  return 0;
+}
+
+int OidcIrsaCredentialsProvider::get_credentials(ObjCredentials &out_creds,
+                                                 time_t &expiration) {
+  if (cfg_.token_file.empty()) {
+    LOG_WARN("OIDC/IRSA credentials provider missing token_file");
+    return -EINVAL;
+  }
+  std::string jwt;
+  std::string read_err;
+  int rr = CredentialsParser::read_file_safe(cfg_.token_file, &jwt, &read_err,
+                                             256ULL * 1024);
+  if (rr < 0) {
+    LOG_WARN("OIDC/IRSA failed reading token_file `: ` (err=`)", cfg_.token_file,
+             read_err, rr);
+    return rr;
+  }
+  while (!jwt.empty() && (jwt.back() == '\n' || jwt.back() == '\r' ||
+                          jwt.back() == ' ' || jwt.back() == '\t')) {
+    jwt.pop_back();
+  }
+  if (jwt.empty()) return -EINVAL;
+
+  if (!cfg_.sts_exchange_fn) {
+    // Allow direct JSON/XML credential projection when token_file itself
+    // carries projected STS output (common in local/sidecar token injectors).
+    if (!jwt.empty() && (jwt.front() == '{' || jwt.front() == '<')) {
+      return parse_sts_response(jwt, &out_creds, &expiration);
+    }
+    // P35-11: Built-in HTTP POST AssumeRoleWithWebIdentity STS exchange when
+    // role_arn + sts_endpoint (or default https://sts.amazonaws.com) are set.
+    if (cfg_.role_arn.empty()) {
+      return -ENOTSUP;
+    }
+    auto url_enc = [](std::string_view s) -> std::string {
+      static const char kHex[] = "0123456789ABCDEF";
+      std::string out;
+      out.reserve(s.size() * 3 / 2 + 8);
+      for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
+            c == '~') {
+          out.push_back(static_cast<char>(c));
+        } else {
+          out.push_back('%');
+          out.push_back(kHex[(c >> 4) & 0xF]);
+          out.push_back(kHex[c & 0xF]);
+        }
+      }
+      return out;
+    };
+    const std::string endpoint =
+        cfg_.sts_endpoint.empty() ? "https://sts.amazonaws.com/"
+                                  : cfg_.sts_endpoint;
+    const std::string session_name =
+        cfg_.role_session_name.empty() ? "ossfs2-oidc" : cfg_.role_session_name;
+    std::string form = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15";
+    form += "&RoleArn=" + url_enc(cfg_.role_arn);
+    form += "&RoleSessionName=" + url_enc(session_name);
+    form += "&WebIdentityToken=" + url_enc(jwt);
+    if (!cfg_.oidc_provider_arn.empty()) {
+      form += "&OIDCProviderArn=" + url_enc(cfg_.oidc_provider_arn);
+    }
+    clouddrive::PhotonTransportOptions topts;
+    topts.timeout_us = 10ULL * 1000 * 1000;
+    topts.verify_peer = (endpoint.rfind("https://", 0) == 0);
+    auto transport = clouddrive::new_curl_http_transport(topts, true);
+    if (!transport) {
+      transport = std::make_unique<clouddrive::PhotonHttpTransport>(topts);
+    }
+    clouddrive::HttpRequest hreq;
+    hreq.method = clouddrive::HttpMethod::kPost;
+    hreq.url = endpoint;
+    hreq.headers.push_back(
+        {"Content-Type", "application/x-www-form-urlencoded; charset=utf-8"});
+    hreq.headers.push_back({"Accept", "application/json, application/xml"});
+    hreq.body = form.data();
+    hreq.body_size = form.size();
+    hreq.timeout_us = 10ULL * 1000 * 1000;
+    clouddrive::HttpResponse hresp;
+    int hr = transport->send(hreq, hresp);
+    if (hr < 0) {
+      LOG_WARN("OIDC/IRSA STS HTTP exchange to ` failed: err=`",
+               clouddrive::redact_http_url(endpoint), hr);
+      return hr;
+    }
+    if (!hresp.ok()) {
+      LOG_WARN("OIDC/IRSA STS HTTP exchange to ` returned status=`",
+               clouddrive::redact_http_url(endpoint), hresp.status);
+      return (hresp.status == 401 || hresp.status == 403) ? -EACCES : -EIO;
+    }
+    return parse_sts_response(hresp.body, &out_creds, &expiration);
+  }
+  std::string resp_body;
+  int er = cfg_.sts_exchange_fn(jwt, cfg_, &resp_body);
+  if (er < 0) return er;
+  return parse_sts_response(resp_body, &out_creds, &expiration);
+}
+
+CredentialsProvider *new_oidc_irsa_creds_provider(const OidcIrsaConfig &cfg,
+                                                  bool backoff_enabled) {
+  return new OidcIrsaCredentialsProvider(cfg, backoff_enabled);
 }
 
 };  // namespace OssFileSystem

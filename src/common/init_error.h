@@ -52,6 +52,13 @@ enum class InitErrorCode : uint16_t {
   kTlsHandshakeFailed = 1204,
   kSsecKeyMismatch = 1205,
   kRegionMismatch = 1206,
+  kDnsResolveFailed = 1207,
+  kClockSkewed = 1208,
+  kRateLimited = 1209,
+  kBucketVersionedRejected = 1210,
+  kProxyError = 1211,
+  kQuotaExceeded = 1212,
+  kRequestTimeout = 1213,
 
   // OI1300..OI1399: Kernel FUSE / VDUSE / io_uring / FDSTORE transport
   kFuseMountFailed = 1301,
@@ -116,6 +123,20 @@ inline const char *init_error_remediation(InitErrorCode code) {
       return "Check command-line option syntax and URL encoding.";
     case InitErrorCode::kRegionMismatch:
       return "Set --oss_region / s3_region to match the bucket's x-amz-bucket-region header.";
+    case InitErrorCode::kDnsResolveFailed:
+      return "Check DNS resolvers (/etc/resolv.conf) and endpoint hostname.";
+    case InitErrorCode::kClockSkewed:
+      return "Synchronize host system clock via NTP/chrony to within 15 minutes of server time.";
+    case InitErrorCode::kRateLimited:
+      return "Backend throttled startup probe; retry or raise bucket QPS limits.";
+    case InitErrorCode::kBucketVersionedRejected:
+      return "Disable bucket versioning or unset s3_reject_versioned_bucket.";
+    case InitErrorCode::kProxyError:
+      return "Verify HTTP(S) proxy host, port, and credentials.";
+    case InitErrorCode::kQuotaExceeded:
+      return "Check bucket storage/bandwidth quota and account standing.";
+    case InitErrorCode::kRequestTimeout:
+      return "Increase connect/request timeout or inspect network path latency.";
     case InitErrorCode::kDowngradeIncompatible:
       return "Disable newer required capability bits before downgrading.";
     default:
@@ -123,9 +144,163 @@ inline const char *init_error_remediation(InitErrorCode code) {
   }
 }
 
+// P30 (P1): Stage-aware startup initialization classifier (inspired by TosFuse
+// InitError): maps 60+ libcurl error codes and S3/OSS XML error codes into
+// structured OI1xxx codes, and enforces fail-closed non-deferrability on
+// `InitStage::kHeadBucket` when SSE encryption is configured!
+enum class InitStage : uint8_t {
+  kConfig = 0,
+  kLocalFs = 1,
+  kCredentials = 2,
+  kHeadBucket = 3,
+  kListPrefix = 4,
+  kTransport = 5,
+  kRecovery = 6,
+};
+
 inline bool is_deferrable_init_error(InitErrorCode code) {
   return code == InitErrorCode::kBackendUnreachable ||
-         code == InitErrorCode::kTlsHandshakeFailed;
+         code == InitErrorCode::kTlsHandshakeFailed ||
+         code == InitErrorCode::kDnsResolveFailed ||
+         code == InitErrorCode::kRateLimited ||
+         code == InitErrorCode::kRequestTimeout;
+}
+
+inline bool is_deferrable_init_error(InitErrorCode code, InitStage stage,
+                                     bool sse_encrypted) {
+  // Encrypted mounts MUST NEVER defer kHeadBucket preflight (fail-closed so
+  // wrong SSE-C/SSE-KMS keys or versioned/unverified buckets never mount).
+  if (sse_encrypted && stage == InitStage::kHeadBucket) {
+    return false;
+  }
+  if (stage == InitStage::kConfig || stage == InitStage::kLocalFs ||
+      stage == InitStage::kCredentials) {
+    return false;
+  }
+  return is_deferrable_init_error(code);
+}
+
+// Classifies libcurl numeric CURLcode values (covering 35+ transport/TLS/DNS/
+// proxy/HTTP error codes without requiring <curl/curl.h> in header-only callers).
+inline InitErrorCode classify_curl_init_error(int curl_code) {
+  switch (curl_code) {
+    case 0:  // CURLE_OK
+      return InitErrorCode::kOk;
+    case 1:  // CURLE_UNSUPPORTED_PROTOCOL
+    case 3:  // CURLE_URL_MALFORMAT
+    case 4:  // CURLE_NOT_BUILT_IN
+    case 43: // CURLE_BAD_FUNCTION_ARGUMENT
+    case 48: // CURLE_UNKNOWN_OPTION
+    case 49: // CURLE_SETOPT_OPTION_SYNTAX
+      return InitErrorCode::kInvalidEndpoint;
+    case 5:  // CURLE_COULDNT_RESOLVE_PROXY
+    case 97: // CURLE_PROXY
+      return InitErrorCode::kProxyError;
+    case 6:  // CURLE_COULDNT_RESOLVE_HOST
+      return InitErrorCode::kDnsResolveFailed;
+    case 7:  // CURLE_COULDNT_CONNECT
+    case 8:  // CURLE_WEIRD_SERVER_REPLY
+    case 16: // CURLE_HTTP2
+    case 18: // CURLE_PARTIAL_FILE
+    case 45: // CURLE_INTERFACE_FAILED
+    case 47: // CURLE_TOO_MANY_REDIRECTS
+    case 52: // CURLE_GOT_NOTHING
+    case 55: // CURLE_SEND_ERROR
+    case 56: // CURLE_RECV_ERROR
+    case 92: // CURLE_HTTP2_STREAM
+    case 95: // CURLE_HTTP3
+      return InitErrorCode::kBackendUnreachable;
+    case 28: // CURLE_OPERATION_TIMEDOUT
+      return InitErrorCode::kRequestTimeout;
+    case 35: // CURLE_SSL_CONNECT_ERROR
+    case 51: // CURLE_PEER_FAILED_VERIFICATION (legacy)
+    case 53: // CURLE_SSL_ENGINE_NOTFOUND
+    case 54: // CURLE_SSL_ENGINE_SETFAILED
+    case 58: // CURLE_SSL_CERTPROBLEM
+    case 59: // CURLE_SSL_CIPHER
+    case 60: // CURLE_PEER_FAILED_VERIFICATION / SSL_CACERT
+    case 64: // CURLE_USE_SSL_FAILED
+    case 66: // CURLE_SSL_ENGINE_INITFAILED
+    case 77: // CURLE_SSL_CACERT_BADFILE
+    case 80: // CURLE_SSL_SHUTDOWN_FAILED
+    case 82: // CURLE_SSL_CRL_BADFILE
+    case 83: // CURLE_SSL_ISSUER_ERROR
+    case 90: // CURLE_SSL_PINNEDPUBKEYNOTMATCH
+    case 91: // CURLE_SSL_INVALIDCERTSTATUS
+    case 96: // CURLE_QUIC_CONNECT_ERROR
+    case 98: // CURLE_HTTP3_CONNECT / SSL_CLIENTCERT
+      return InitErrorCode::kTlsHandshakeFailed;
+    case 9:  // CURLE_REMOTE_ACCESS_DENIED
+    case 67: // CURLE_LOGIN_DENIED
+      return InitErrorCode::kAuthDenied;
+    case 27: // CURLE_OUT_OF_MEMORY
+      return InitErrorCode::kQuotaInitFailed;
+    default:
+      return InitErrorCode::kBackendUnreachable;
+  }
+}
+
+// Classifies 35+ S3 / Aliyun OSS / RustFS / TOS XML `<Code>` error strings.
+inline InitErrorCode classify_s3_xml_init_error(std::string_view xml_code,
+                                                int http_status = 0) {
+  if (xml_code == "NoSuchBucket" || xml_code == "NoSuchKey") {
+    return InitErrorCode::kBucketNotFound;
+  }
+  if (xml_code == "InvalidBucketName" || xml_code == "InvalidURI" ||
+      xml_code == "InvalidArgument" || xml_code == "MalformedXML" ||
+      xml_code == "InvalidRequest" || xml_code == "BadDigest") {
+    return InitErrorCode::kInvalidConfig;
+  }
+  if (xml_code == "AccessDenied" || xml_code == "InvalidAccessKeyId" ||
+      xml_code == "SignatureDoesNotMatch" || xml_code == "ExpiredToken" ||
+      xml_code == "InvalidToken" || xml_code == "TokenRefreshRequired" ||
+      xml_code == "InvalidSecurity" || xml_code == "AccountProblem" ||
+      xml_code == "AllAccessDisabled" || xml_code == "NotSignedUp" ||
+      xml_code == "InvalidPayer" || xml_code == "AuthorizationHeaderMalformed" ||
+      xml_code == "InvalidPolicyDocument" || xml_code == "Unauthorized") {
+    return InitErrorCode::kAuthDenied;
+  }
+  if (xml_code == "RequestTimeTooSkewed") {
+    return InitErrorCode::kClockSkewed;
+  }
+  if (xml_code == "PermanentRedirect" || xml_code == "TemporaryRedirect" ||
+      xml_code == "IllegalLocationConstraintException" ||
+      xml_code == "AuthorizationQueryParametersError" ||
+      xml_code == "InvalidLocationConstraint") {
+    return InitErrorCode::kRegionMismatch;
+  }
+  if (xml_code == "InvalidEncryptionAlgorithmError" ||
+      xml_code == "KMS.DisabledException" ||
+      xml_code == "KMS.NotFoundException" ||
+      xml_code == "KMS.KMSInvalidStateException" ||
+      xml_code == "InvalidCustomerAlgorithm" ||
+      xml_code == "InvalidCustomerKey" ||
+      xml_code == "InvalidCustomerKeyMD5") {
+    return InitErrorCode::kSsecKeyMismatch;
+  }
+  if (xml_code == "SlowDown" || xml_code == "TooManyRequests" ||
+      xml_code == "RequestLimitExceeded" || xml_code == "QpsLimitExceeded") {
+    return InitErrorCode::kRateLimited;
+  }
+  if (xml_code == "QuotaExceeded" || xml_code == "StorageClassNotAllowed" ||
+      xml_code == "BucketQuotaExceeded") {
+    return InitErrorCode::kQuotaExceeded;
+  }
+  if (xml_code == "RequestTimeout") {
+    return InitErrorCode::kRequestTimeout;
+  }
+  if (xml_code == "InternalError" || xml_code == "ServiceUnavailable" ||
+      xml_code == "Busy" || xml_code == "BandwidthLimitExceeded") {
+    return InitErrorCode::kBackendUnreachable;
+  }
+  if (http_status != 0) {
+    if (http_status == 404) return InitErrorCode::kBucketNotFound;
+    if (http_status == 401 || http_status == 403) return InitErrorCode::kAuthDenied;
+    if (http_status == 429) return InitErrorCode::kRateLimited;
+    if (http_status == 408) return InitErrorCode::kRequestTimeout;
+    if (http_status >= 500) return InitErrorCode::kBackendUnreachable;
+  }
+  return InitErrorCode::kInternalInitError;
 }
 
 // P25 (P2-4): Classifies empty-body HEAD bucket probe responses using HTTP

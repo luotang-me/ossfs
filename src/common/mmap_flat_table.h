@@ -26,6 +26,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -122,18 +123,25 @@ class MmapFlatTable {
     if (page_size_ < 4096) page_size_ = 4096;
     // Align header area up to OS page size (64 KiB on ARM64 64K kernels!).
     header_region_bytes_ = align_up(kDualHeaderBytes, page_size_);
+    if (initial_slots >
+        (std::numeric_limits<size_t>::max() - header_region_bytes_ -
+         page_size_) /
+            sizeof(FlatTableSlot)) {
+      return -EOVERFLOW;
+    }
     reserve_bytes_ = align_up(
         std::max<size_t>(max_reserve_bytes,
                          header_region_bytes_ + initial_slots * sizeof(FlatTableSlot)),
         page_size_);
 
-    fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    // P29 (P0-14): Open with O_NOFOLLOW and verify regular file.
+    fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd_ < 0) return -errno;
     file_path_ = path;
 
     struct stat st {};
-    if (::fstat(fd_, &st) != 0) {
-      int err = -errno;
+    if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {
+      int err = (errno != 0) ? -errno : -EINVAL;
       close_locked();
       return err;
     }
@@ -150,6 +158,15 @@ class MmapFlatTable {
       reserve_bytes_ = align_up(target_bytes * 2, page_size_);
     }
     if (static_cast<size_t>(st.st_size) < target_bytes) {
+      // P29 (P0-14): Preallocate backing blocks via fallocate() before mmap so
+      // full tmpfs/disk fails cleanly with -ENOSPC instead of SIGBUS!
+      int pa = preallocate_range_locked(static_cast<size_t>(st.st_size),
+                                        target_bytes -
+                                            static_cast<size_t>(st.st_size));
+      if (pa < 0) {
+        close_locked();
+        return pa;
+      }
       if (::ftruncate(fd_, static_cast<off_t>(target_bytes)) != 0) {
         int err = -errno;
         close_locked();
@@ -306,8 +323,10 @@ class MmapFlatTable {
     return true;
   }
 
-  // Reclaims physical pages for any OS-page-aligned region whose slots are 100%
-  // free via madvise(MADV_DONTNEED) + best-effort FALLOC_FL_PUNCH_HOLE.
+  // P29 (P0-14 / P30): Coalesces contiguous 100%-free OS pages into spans and
+  // reclaims resident file-backed RAM cleanly via msync(MS_SYNC) +
+  // MADV_PAGEOUT + MADV_DONTNEED + posix_fadvise(POSIX_FADV_DONTNEED) WITHOUT
+  // FALLOC_FL_PUNCH_HOLE (avoiding sparse-hole SIGBUS hazards on ENOSPC).
   size_t reclaim_free_pages() {
     std::lock_guard<std::mutex> lk(mu_);
     if (!base_ || slot_capacity_ == 0) return 0;
@@ -316,6 +335,30 @@ class MmapFlatTable {
     const size_t num_pages = slot_capacity_ / slots_per_page;
     size_t reclaimed_bytes = 0;
     FlatTableSlot *slots = slots_base_locked();
+    auto flush_span = [&](size_t span_start_page, size_t span_pages) {
+      if (span_pages == 0) return;
+      const size_t span_bytes = span_pages * page_size_;
+      const size_t file_off =
+          header_region_bytes_ + span_start_page * page_size_;
+      uint8_t *span_addr = base_ + file_off;
+      (void)::msync(span_addr, span_bytes, MS_SYNC);
+#ifdef MADV_PAGEOUT
+      (void)::madvise(span_addr, span_bytes, MADV_PAGEOUT);
+#endif
+      int mr = ::madvise(span_addr, span_bytes, MADV_DONTNEED);
+#ifdef POSIX_FADV_DONTNEED
+      int fr = ::posix_fadvise(fd_, static_cast<off_t>(file_off),
+                               static_cast<off_t>(span_bytes),
+                               POSIX_FADV_DONTNEED);
+#else
+      int fr = -1;
+#endif
+      if (mr == 0 || fr == 0) {
+        reclaimed_bytes += span_bytes;
+      }
+    };
+    size_t run_start = 0;
+    size_t run_len = 0;
     for (size_t p = 0; p < num_pages; ++p) {
       bool all_free = true;
       size_t start_slot = p * slots_per_page;
@@ -326,17 +369,15 @@ class MmapFlatTable {
         }
       }
       if (all_free) {
-        uint8_t *page_addr =
-            base_ + header_region_bytes_ + p * page_size_;
-        if (::madvise(page_addr, page_size_, MADV_DONTNEED) == 0) {
-          reclaimed_bytes += page_size_;
-        }
-#ifdef FALLOC_FL_PUNCH_HOLE
-        off_t file_off = static_cast<off_t>(header_region_bytes_ + p * page_size_);
-        (void)::fallocate(fd_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                          file_off, static_cast<off_t>(page_size_));
-#endif
+        if (run_len == 0) run_start = p;
+        ++run_len;
+      } else if (run_len > 0) {
+        flush_span(run_start, run_len);
+        run_len = 0;
       }
+    }
+    if (run_len > 0) {
+      flush_span(run_start, run_len);
     }
     total_reclaimed_bytes_ += reclaimed_bytes;
     return reclaimed_bytes;
@@ -424,13 +465,56 @@ class MmapFlatTable {
     }
   }
 
+  int preallocate_range_locked(size_t offset, size_t len) {
+    if (fd_ < 0 || len == 0) return 0;
+#ifdef __linux__
+    int r = 0;
+    do {
+      r = ::fallocate(fd_, 0, static_cast<off_t>(offset),
+                      static_cast<off_t>(len));
+    } while (r < 0 && errno == EINTR);
+    if (r == 0) return 0;
+    int err = errno;
+    if (err == ENOSPC || err == EDQUOT) return -ENOSPC;
+    if (err != EOPNOTSUPP && err != ENOSYS && err != EINVAL) return -err;
+#endif
+    int pr = ::posix_fallocate(fd_, static_cast<off_t>(offset),
+                               static_cast<off_t>(len));
+    if (pr == 0) return 0;
+    if (pr == ENOSPC || pr == EDQUOT) return -ENOSPC;
+    if (pr != EOPNOTSUPP && pr != EINVAL && pr != ENOSYS) return -pr;
+    static const uint8_t kZeroBuf[65536] = {};
+    size_t pos = offset;
+    const size_t end = offset + len;
+    while (pos < end) {
+      size_t step = std::min(sizeof(kZeroBuf), end - pos);
+      ssize_t wn = ::pwrite(fd_, kZeroBuf, step, static_cast<off_t>(pos));
+      if (wn < 0) {
+        if (errno == EINTR) continue;
+        return (errno == ENOSPC || errno == EDQUOT) ? -ENOSPC : -errno;
+      }
+      if (wn == 0) return -ENOSPC;
+      pos += static_cast<size_t>(wn);
+    }
+    return 0;
+  }
+
   int grow_locked(size_t min_new_capacity) {
     if (!base_ || fd_ < 0) return -EINVAL;
     if (min_new_capacity <= slot_capacity_) return 0;
+    if (min_new_capacity >
+        (std::numeric_limits<size_t>::max() - header_region_bytes_ -
+         page_size_) /
+            sizeof(FlatTableSlot)) {
+      return -EOVERFLOW;
+    }
     size_t new_bytes = align_up(
         header_region_bytes_ + min_new_capacity * sizeof(FlatTableSlot),
         page_size_);
     if (new_bytes > reserve_bytes_) return -ENOSPC;
+    int pa = preallocate_range_locked(committed_bytes_,
+                                      new_bytes - committed_bytes_);
+    if (pa < 0) return pa;
     if (::ftruncate(fd_, static_cast<off_t>(new_bytes)) != 0) {
       return -errno;
     }

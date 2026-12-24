@@ -37,14 +37,18 @@ namespace OssFileSystem {
 //   `max_pending_no_progress_us` (queued-without-consume starvation).
 class PoolHealthMonitor {
  public:
-  static constexpr size_t kMaxLanes = 64;
+  // P30 (P1): Raised from 64 -> 256 so default --fuse_threads=128+ has zero
+  // monitoring blind spots, plus stalled lane indices & signed pending diff.
+  static constexpr size_t kMaxLanes = 256;
 
   struct Snapshot {
     size_t lanes = 0;
     uint64_t total_submitted = 0;
     uint64_t total_completed = 0;
+    int64_t pending_accounting_diff = 0;
     size_t active_lanes = 0;
     size_t stalled_lanes = 0;
+    std::vector<size_t> stalled_lane_indices;
     uint64_t max_no_progress_ms = 0;
     uint64_t max_pending_no_progress_us = 0;
     // Cumulative Jain's Fairness Index across completed work [0.0, 1.0].
@@ -210,6 +214,7 @@ class PoolHealthMonitor {
           }
           if (stall_threshold_ms > 0 && elapsed_ms >= stall_threshold_ms) {
             s.stalled_lanes++;
+            s.stalled_lane_indices.push_back(i);
           }
         }
       }
@@ -222,6 +227,9 @@ class PoolHealthMonitor {
         }
       }
     }
+    s.pending_accounting_diff =
+        static_cast<int64_t>(s.total_submitted) -
+        static_cast<int64_t>(s.total_completed);
     s.jain_fairness = compute_jain_fairness(cum_completed);
     s.submit_jain_fairness = compute_jain_fairness(delta_submitted);
     s.consume_jain_fairness = compute_jain_fairness(delta_completed);
