@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "fs/staged_inode_cache.h"
 #include "test_suite.h"
 
 DEFINE_uint64(test_mem_usage_file_num, 1000000,

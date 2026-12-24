@@ -29,6 +29,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace OssFileSystem {
 
@@ -292,7 +293,9 @@ class NodeTableBudget {
     return true;
   }
 
-  // P38-6 + P42-6: Per-mount lightweight Account view with:
+  // P38-6 + P42-6 + P48-3: Optional per-mount lightweight Account view
+  // reserved for co-located multi-mount daemon topologies (zero runtime
+  // overhead in single-mount processes unless instantiated and attached):
   //   - >= 90% global soft fair-share throttling across co-located mounts
   //   - lock-free 63-bit refcount + bit-63 closed-bit unmount drain gate
   //   - atomic reclaimed-quota transfer in reserve_pending_after_reclaim().
@@ -304,7 +307,7 @@ class NodeTableBudget {
         : parent_(parent), mount_id_(mount_id) {
       if (parent_) {
         parent_->active_accounts_.fetch_add(1, std::memory_order_acq_rel);
-        registered_ = true;
+        registered_.store(true, std::memory_order_release);
       }
     }
 
@@ -351,8 +354,7 @@ class NodeTableBudget {
               });
         }
       }
-      if (registered_ && parent_) {
-        registered_ = false;
+      if (registered_.exchange(false, std::memory_order_acq_rel) && parent_) {
         sub_clamped(parent_->active_accounts_, 1);
       }
       return drained;
@@ -373,7 +375,14 @@ class NodeTableBudget {
         Account *a;
         ~LeaveGuard() { a->leave(); }
       } lg{this};
-      if (!parent_) return true;
+      if (!parent_) {
+        if (res_out) {
+          res_out->count = count;
+          res_out->bytes = bytes;
+          res_out->active = (count > 0 || bytes > 0);
+        }
+        return true;
+      }
       // P42-6: Per-mount soft fair-share gate when global budget >= 90% full
       // and multiple mounts are active: throttle over-share ordinary callers.
       if (cls == NodeAdmissionClass::kOrdinary) {
@@ -411,7 +420,14 @@ class NodeTableBudget {
         Account *a;
         ~LeaveGuard() { a->leave(); }
       } lg{this};
-      if (!parent_) return true;
+      if (!parent_) {
+        if (res_out) {
+          res_out->count = count;
+          res_out->bytes = bytes;
+          res_out->active = (count > 0 || bytes > 0);
+        }
+        return true;
+      }
       return parent_->reserve_pending_after_reclaim(
           count, bytes, cls, res_out, std::forward<ReclaimFn>(reclaim_fn));
     }
@@ -446,7 +462,7 @@ class NodeTableBudget {
    private:
     NodeTableBudget *parent_ = nullptr;
     uint64_t mount_id_ = 0;
-    bool registered_ = false;
+    std::atomic<bool> registered_{false};
     std::atomic<uint64_t> active_nodes_{0};
     std::atomic<uint64_t> active_bytes_{0};
     std::atomic<uint64_t> drain_gate_{0};

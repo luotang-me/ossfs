@@ -138,20 +138,21 @@ make install
 For rapid local iteration and parallel unit testing, use [`scripts/dev_build.sh`](scripts/dev_build.sh). It automatically detects whether the host has a supported native toolchain (`g++ >= 9` and libcurl headers) or falls back to a persistent background Docker builder container (`ossfs-dev-builder`) with Ninja, `ccache`, `lld`/`mold`, offline dependency cache, and sharded CTest enabled:
 
 ```bash
-# 1. Configure (Ninja + ccache + fast linker + fast-dev symbols + PCH + 8 CTest shards)
+# 1. Configure (Ninja + ccache + fast linker + fast-dev symbols + STL/Photon PCH + 8 CTest shards)
 ./scripts/dev_build.sh configure --fast-dev --pch --shards 8
 
 # 2. L1 single-TU syntax/type check (~1s warm)
 ./scripts/dev_build.sh obj src/oss/clouddrive/cd_s3.cpp
 
-# 3. L2 incremental build & link (default targets: ossfs2 ossfs2-test curl_dns_probe)
+# 3. L2 incremental build & link (default -j capped at 32 on >=48-core hosts; override with --jobs N)
 ./scripts/dev_build.sh build ossfs2-test
 
-# 4. Run targeted unit tests (GTest filter) or full parallel sharded CTest (~19s on 64 cores)
+# 4. Run targeted unit tests (GTest filter) or full parallel sharded CTest (~13s on 64 cores)
 ./scripts/dev_build.sh test "CloudDriveMockServerTest.EndToEndBaidu"
 ./scripts/dev_build.sh test
 
-# 5. Inspect ccache statistics, open builder shell, or stop the persistent container
+# 5. Inspect header fan-out, ccache statistics, open builder shell, or stop the persistent container
+./scripts/dev_build.sh deps-fanout 25
 ./scripts/dev_build.sh ccache-stats
 ./scripts/dev_build.sh shell
 ./scripts/dev_build.sh stop-container
@@ -161,10 +162,12 @@ For rapid local iteration and parallel unit testing, use [`scripts/dev_build.sh`
 
 | Flag / Profile | Description |
 | :--- | :--- |
-| `--fast-dev` (default) | Enables `-DOSSFS_FAST_DEV_BUILD=ON` (`-O1 -g1` for `ossfs2_common`/`ossfs2`) for ~5× smaller artifacts and fast linking. |
+| `--fast-dev` (default) | Enables `-DOSSFS_FAST_DEV_BUILD=ON` (`-O1 -g1` for `ossfs2_common`/`ossfs2`, `-O1 -g0` for all `ossfs2-test` TUs) for ~5× smaller artifacts and fast linking. |
+| `--ultra-fast` | Enables `-DOSSFS_ULTRA_FAST_BUILD=ON` (`-O0 -g0`, disabled on packaging/sanitizers) for fastest syntax & logic compile loops. |
 | `--release` | Full `RelWithDebInfo` (`-O2 -g`), matching production builds (`OSSFS_FAST_DEV_BUILD=OFF`). |
 | `--asan` / `--tsan` | Enables AddressSanitizer + UBSan (`-DENABLE_ASAN=ON -DENABLE_UBSAN=ON`) or ThreadSanitizer (`-DENABLE_TSAN=ON`). |
-| `--pch` / `--no-pch` | Toggles CMake precompiled headers (`-DENABLE_PCH=ON/OFF`) on `ossfs2_common` and `ossfs2-test`. |
+| `--pch` / `--no-pch` | Toggles CMake STL + PhotonLibOS precompiled headers (`-DENABLE_PCH=ON/OFF`) on `ossfs2_common`, `ossfs2`, and `ossfs2-test`. |
+| `--jobs N` / `OSSFS_JOBS` | Overrides Ninja concurrency (defaults to `min(nproc, 32)` on `>= 48`-core hosts to avoid cross-NUMA thrash). |
 | `--shards N` | Sets `OSSFS_TEST_SHARDS` for parallel CTest execution (defaults to `8` on `>= 32`-core hosts, `4` otherwise). |
 | `--native` / `--docker` | Forces host-native compilation or persistent Docker builder mode. |
 

@@ -35,6 +35,7 @@
 #include "common/utils.h"
 #include "fs.h"
 #include "fs/node_table_budget.h"
+#include "fs/premount_guard.h"
 #include "fs/smart_prefetch.h"
 #include "metric/metrics.h"
 
@@ -499,7 +500,8 @@ std::string OssFs::process_uds_request(std::string_view action,
     }
     return "{\"error\":\"usage: cd-mem-prof <status|start|stop|dump [path]>\"}";
   } else if (action == "cd-premount") {
-    // P43-5: Wire PreMountGuardFs + MultiMountControlPlane warm-pool premount.
+    // P43-5 + P47-4: Wire PreMountGuardFs + MultiMountControlPlane warm-pool
+    // premount with multi-segment placeholder directory support.
     std::istringstream iss{std::string(param)};
     std::string slot_id, mp, placeholder;
     int raw_fd = -1;
@@ -509,17 +511,57 @@ std::string OssFs::process_uds_request(std::string_view action,
     }
     bool added = MultiMountControlPlane::global().premount_raw_fuse(
         slot_id, mp, raw_fd, FuseTransportKind::kNativeFuse);
+    (void)premount_guard().enable_guard();
     uint64_t wire_ino = 0;
     int prc = 0;
     if (!placeholder.empty()) {
-      prc = premount_guard_.mkdir_placeholder(1, placeholder, 0755, &wire_ino);
+      std::vector<std::string> segs;
+      size_t pos = 0;
+      while (pos < placeholder.size()) {
+        size_t slash = placeholder.find('/', pos);
+        std::string seg = (slash == std::string::npos)
+                              ? placeholder.substr(pos)
+                              : placeholder.substr(pos, slash - pos);
+        if (!seg.empty()) {
+          if (seg == "." || seg == "..") {
+            prc = -EINVAL;
+            segs.clear();
+            break;
+          }
+          segs.push_back(std::move(seg));
+        }
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+      }
+      if (prc == 0 && segs.empty()) {
+        prc = -EINVAL;
+      } else if (prc == 0) {
+        uint64_t cur_parent = PreMountGuardFs::kRootNodeId;
+        for (size_t i = 0; i < segs.size(); ++i) {
+          uint64_t next_ino = 0;
+          int mr = premount_guard().mkdir_placeholder(cur_parent, segs[i], 0755,
+                                                     &next_ino);
+          if (mr == 0 || (mr == -EEXIST && next_ino != 0)) {
+            cur_parent = next_ino;
+            wire_ino = next_ino;
+            if (i + 1 == segs.size()) {
+              prc = mr;
+            }
+          } else {
+            prc = mr;
+            wire_ino = 0;
+            break;
+          }
+        }
+      }
     }
     return std::string("{\"ok\":") + (added ? "true" : "false") +
            ",\"slot_id\":\"" + MultiMountControlPlane::escape_json_bounded(slot_id) +
            "\",\"placeholder_rc\":" + std::to_string(prc) +
            ",\"wire_ino\":" + std::to_string(wire_ino) + "}";
   } else if (action == "cd-switch-backend") {
-    // P43-5: Two-phase PreMountGuardFs freeze -> activate_backend -> switch_backend.
+    // P43-5 + P47-4: Two-phase PreMountGuardFs freeze -> multi-segment
+    // backend path resolution (with zero lookup_cnt leaks) -> activate_backend.
     std::istringstream iss{std::string(param)};
     std::string slot_id, backend, bucket;
     iss >> slot_id >> backend >> bucket;
@@ -535,22 +577,56 @@ std::string OssFs::process_uds_request(std::string_view action,
         slot_id, spec,
         [this](const std::string &, int, const MultiMountControlPlane::MountSpec &,
                std::string *bind_err) -> int {
-          if (premount_guard_.phase() == PreMountGuardFs::Phase::kGuardActive) {
-            int fr = premount_guard_.begin_freeze();
+          if (premount_guard().phase() == PreMountGuardFs::Phase::kGuardActive) {
+            int fr = premount_guard().begin_freeze();
             if (fr != 0) {
               if (bind_err) *bind_err = "premount freeze failed";
               return fr;
             }
-            int ar = premount_guard_.activate_backend(
-                [this](const std::string &rel, uint64_t *bino) -> int {
-                  uint64_t nid = 0;
-                  struct stat st {};
-                  int lr = lookup(kMountPointNodeId, rel, &nid, &st);
-                  if (lr == 0 && bino) *bino = nid;
-                  return lr;
+            std::vector<uint64_t> pinned_targets;
+            int ar = premount_guard().activate_backend(
+                [this, &pinned_targets](const std::string &rel,
+                                        uint64_t *bino) -> int {
+                  std::vector<std::string> segs;
+                  size_t pos = 0;
+                  while (pos < rel.size()) {
+                    size_t slash = rel.find('/', pos);
+                    std::string seg = (slash == std::string::npos)
+                                          ? rel.substr(pos)
+                                          : rel.substr(pos, slash - pos);
+                    if (!seg.empty()) {
+                      if (seg == "." || seg == "..") return -EINVAL;
+                      segs.push_back(std::move(seg));
+                    }
+                    if (slash == std::string::npos) break;
+                    pos = slash + 1;
+                  }
+                  if (segs.empty()) return -EINVAL;
+
+                  uint64_t cur = kMountPointNodeId;
+                  for (const auto &seg : segs) {
+                    uint64_t next = 0;
+                    struct stat st {};
+                    int lr = lookup(cur, seg, &next, &st);
+                    // Release every intermediate lookup_cnt reference immediately
+                    // whether the next hop succeeded or failed.
+                    if (cur != kMountPointNodeId) {
+                      (void)forget(cur, 1);
+                    }
+                    if (lr != 0) return lr;
+                    cur = next;
+                  }
+                  if (cur != kMountPointNodeId) {
+                    pinned_targets.push_back(cur);
+                  }
+                  if (bino) *bino = cur;
+                  return 0;
                 });
             if (ar != 0) {
-              premount_guard_.rollback_freeze();
+              for (uint64_t nid : pinned_targets) {
+                (void)forget(nid, 1);
+              }
+              premount_guard().rollback_freeze();
               if (bind_err) *bind_err = "premount activate_backend failed";
               return ar;
             }
@@ -560,7 +636,7 @@ std::string OssFs::process_uds_request(std::string_view action,
         &err);
     return std::string("{\"ok\":") + (rc == 0 ? "true" : "false") +
            ",\"rc\":" + std::to_string(rc) + ",\"mapped_proxy_inodes\":" +
-           std::to_string(premount_guard_.node_id_proxy().mapped_entries()) +
+           std::to_string(premount_guard().node_id_proxy().mapped_entries()) +
            ",\"error\":\"" + MultiMountControlPlane::escape_json_bounded(err) +
            "\"}";
   } else if (action == "cd-recover-mounts") {

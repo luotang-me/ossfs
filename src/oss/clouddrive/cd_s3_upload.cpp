@@ -169,52 +169,34 @@ bool S3Api::verify_echoed_checksum(S3ChecksumMode mode,
 
 
 
-int S3Api::upload_single_put(const std::string &item_id,
-                        const std::string &parent_id, std::string_view name,
-                        const std::string &key, UploadSource *src,
-                        uint64_t total, DriveItem *out,
-                        const CancelTokenPtr &cancel_token,
-                        const std::vector<HttpHeader> &preserved_hdrs) {
+int S3Api::execute_single_put_object(
+    const std::string &item_id, const std::string &parent_id,
+    std::string_view name, const std::string &key,
+    const std::string &inline_body, UploadSource *src, uint64_t total,
+    time_t ts_now, const CancelTokenPtr &cancel_token,
+    const std::vector<HttpHeader> &preserved_hdrs, DriveItem *out) {
     SdkStageGuard stage(SdkRequestStage::kUploadPart);
-    const time_t now = time(nullptr);
     std::vector<HttpHeader> hdrs = preserved_hdrs;
     if (!has_header_ci(hdrs, "Content-Type")) {
       hdrs.push_back({"Content-Type", infer_mime_type(name)});
     }
     if (!has_header_ci(hdrs, "x-amz-meta-mtime")) {
-      hdrs.push_back({"x-amz-meta-mtime", std::to_string(now)});
+      hdrs.push_back({"x-amz-meta-mtime", std::to_string(ts_now)});
     }
     if (!has_header_ci(hdrs, "x-amz-meta-btime")) {
-      hdrs.push_back({"x-amz-meta-btime", std::to_string(now)});
+      hdrs.push_back({"x-amz-meta-btime", std::to_string(ts_now)});
     }
     maybe_add_storage_class(hdrs);
 
-    // If MSG_ZEROCOPY TX is enabled on a memory-backed UploadSource (no raw_fd)
-    // within [256 KiB, 64 MiB], materialize into inline_body so
-    // PhotonHttpTransport engages SO_ZEROCOPY / MSG_ZEROCOPY TX.
-    std::string inline_buf;
-    UploadSource *use_src = src;
-    uint64_t use_size = total;
-    if (cfg_.enable_net_zerocopy_tx && src != nullptr && src->raw_fd() < 0 &&
-        total >= kZeroCopyMsgTxMinBytes && total <= kZeroCopyMsgTxMaxBytes) {
-      inline_buf.resize(static_cast<size_t>(total));
-      ssize_t rd = src->pread(&inline_buf[0], static_cast<size_t>(total), 0);
-      if (rd != static_cast<ssize_t>(total)) {
-        return rd < 0 ? static_cast<int>(rd) : -EIO;
-      }
-      use_src = nullptr;
-      use_size = 0;
-    }
-
     const S3ChecksumMode csum_mode = parse_s3_checksum_mode(cfg_.s3_checksum_mode);
-    const bool need_signed_sha =
-        !cfg_.s3_unsigned_payload && ((use_src != nullptr && use_size > 0) ||
-                                      !inline_buf.empty());
+    const uint64_t src_len = (src != nullptr) ? total : 0;
+    const bool has_payload = (src != nullptr && src_len > 0) || !inline_body.empty();
+    const bool need_signed_sha = !cfg_.s3_unsigned_payload && has_payload;
     PartChecksumInfo csum_info;
     std::string precomputed_sha;
     if (csum_mode != S3ChecksumMode::kNone || need_signed_sha) {
-      int cr = compute_payload_digests(csum_mode, need_signed_sha, inline_buf,
-                                       use_src, 0, use_size, &csum_info,
+      int cr = compute_payload_digests(csum_mode, need_signed_sha, inline_body,
+                                       src, 0, src_len, &csum_info,
                                        &precomputed_sha);
       if (cr < 0) return cr;
       if (csum_mode != S3ChecksumMode::kNone) {
@@ -226,10 +208,11 @@ int S3Api::upload_single_put(const std::string &item_id,
 
     HttpResponse resp;
     int r = send_s3(HttpMethod::kPut, key, /*bucket_only=*/false, {}, hdrs,
-                    inline_buf, use_src, 0, use_size, nullptr,
+                    inline_body, src, 0, src_len, nullptr,
                     /*allow_retry=*/true, /*allow_unsigned=*/true, cancel_token,
                     &resp, 0, 0,
-                    precomputed_sha.empty() ? nullptr : &precomputed_sha);
+                    precomputed_sha.empty() ? nullptr : &precomputed_sha, 0,
+                    S3SseScope::kWriteOrInit);
     if (r < 0) return r;
     if (!resp.ok()) {
       if (resp.status == 412 && has_header_ci(hdrs, "If-None-Match")) {
@@ -248,9 +231,36 @@ int S3Api::upload_single_put(const std::string &item_id,
     std::string put_etag = strip_etag_quotes(put_etag_sv);
     early_http_props_.put(key, put_etag, extract_preserved_pairs(hdrs));
     if (out) {
-      *out = build_uploaded_item(item_id, parent_id, name, total, put_etag, now);
+      *out =
+          build_uploaded_item(item_id, parent_id, name, total, put_etag, ts_now);
     }
     return 0;
+  }
+
+int S3Api::upload_single_put(const std::string &item_id,
+                        const std::string &parent_id, std::string_view name,
+                        const std::string &key, UploadSource *src,
+                        uint64_t total, DriveItem *out,
+                        const CancelTokenPtr &cancel_token,
+                        const std::vector<HttpHeader> &preserved_hdrs) {
+    const time_t now = time(nullptr);
+    // If MSG_ZEROCOPY TX is enabled on a memory-backed UploadSource (no raw_fd)
+    // within [256 KiB, 64 MiB], materialize into inline_body so
+    // PhotonHttpTransport engages SO_ZEROCOPY / MSG_ZEROCOPY TX.
+    std::string inline_buf;
+    UploadSource *use_src = src;
+    if (cfg_.enable_net_zerocopy_tx && src != nullptr && src->raw_fd() < 0 &&
+        total >= kZeroCopyMsgTxMinBytes && total <= kZeroCopyMsgTxMaxBytes) {
+      inline_buf.resize(static_cast<size_t>(total));
+      ssize_t rd = src->pread(&inline_buf[0], static_cast<size_t>(total), 0);
+      if (rd != static_cast<ssize_t>(total)) {
+        return rd < 0 ? static_cast<int>(rd) : -EIO;
+      }
+      use_src = nullptr;
+    }
+    return execute_single_put_object(item_id, parent_id, name, key, inline_buf,
+                                     use_src, total, now, cancel_token,
+                                     preserved_hdrs, out);
   }
 
 
@@ -287,7 +297,8 @@ int S3Api::initiate_multipart(const std::string &key, std::string_view name,
     int r = send_s3(HttpMethod::kPost, key, /*bucket_only=*/false,
                     {{"uploads", ""}}, hdrs, {}, nullptr, 0, 0, nullptr,
                     /*allow_retry=*/true, /*allow_unsigned=*/false,
-                    cancel_token, &resp);
+                    cancel_token, &resp, 0, 0, nullptr, 0,
+                    S3SseScope::kWriteOrInit);
     if (r < 0) return r;
     if (!resp.ok()) return map_s3_error("POST", key, resp);
     std::string uid = s3_extract_xml_tag(resp.body, "UploadId");
@@ -339,7 +350,8 @@ int S3Api::upload_multipart_part(const std::string &key,
                     hdrs, inline_body, src, offset, len, nullptr,
                     /*allow_retry=*/true, /*allow_unsigned=*/true, cancel_token,
                     &resp, 0, 0,
-                    precomputed_sha.empty() ? nullptr : &precomputed_sha);
+                    precomputed_sha.empty() ? nullptr : &precomputed_sha, 0,
+                    S3SseScope::kObjectData);
     if (r < 0) return r;
     if (!resp.ok()) return map_s3_error("PUT", key, resp);
     if (!verify_echoed_checksum(csum_mode, resp, csum_info.b64, "UploadPart",
@@ -363,11 +375,11 @@ int S3Api::upload_multipart_part(const std::string &key,
 
 
 
-int S3Api::complete_multipart(const std::string &key, const std::string &upload_id,
-                         const std::vector<std::string> &part_etags,
-                         const CancelTokenPtr &cancel_token,
-                         std::string *final_etag_out,
-                         const std::vector<PartChecksumInfo> *part_csums) {
+int S3Api::complete_multipart(
+    const std::string &key, const std::string &upload_id,
+    const std::vector<std::string> &part_etags,
+    const CancelTokenPtr &cancel_token, std::string *final_etag_out,
+    const std::vector<PartChecksumInfo> *part_csums, bool if_none_match) {
     SdkStageGuard stage(SdkRequestStage::kUploadComplete);
     const S3ChecksumMode csum_mode = parse_s3_checksum_mode(cfg_.s3_checksum_mode);
     const bool have_csums =
@@ -395,6 +407,9 @@ int S3Api::complete_multipart(const std::string &key, const std::string &upload_
     xml += "</CompleteMultipartUpload>";
 
     std::vector<HttpHeader> hdrs = {{"Content-Type", "application/xml"}};
+    if (if_none_match) {
+      hdrs.push_back({"If-None-Match", "*"});
+    }
     std::string combined_b64;
     if (have_csums && !part_csums->empty()) {
       if (csum_mode == S3ChecksumMode::kCrc32c) {
@@ -416,21 +431,28 @@ int S3Api::complete_multipart(const std::string &key, const std::string &upload_
       }
     }
 
-    // P17 (P0-2): CompleteMultipartUpload is non-idempotent. Issue a single
-    // attempt (allow_retry=false) so timeouts/connection drops immediately
-    // enter verify_ambiguous_complete() HEAD reconciliation instead of blind
-    // retrying into a false 404 NoSuchUpload.
+    // P17 (P0-2) + P46-2: CompleteMultipartUpload is non-idempotent and must
+    // NEVER send SSE/SSE-C headers (S3SseScope::kNone).
     HttpResponse resp;
     int r = send_s3(HttpMethod::kPost, key, /*bucket_only=*/false,
                     {{"uploadId", upload_id}}, hdrs, xml, nullptr, 0, 0,
                     nullptr, /*allow_retry=*/false, /*allow_unsigned=*/false,
-                    cancel_token, &resp);
+                    cancel_token, &resp, 0, 0, nullptr, 0, S3SseScope::kNone);
     if (r < 0) return r;
-    if (!resp.ok()) return map_s3_error("POST", key, resp);
+    if (!resp.ok()) {
+      if (if_none_match && (resp.status == 412 || resp.status == 409)) {
+        return -EEXIST;
+      }
+      return map_s3_error("POST", key, resp);
+    }
     // S3 CompleteMultipartUpload may return HTTP 200 with an <Error> body.
     std::string err_code = s3_extract_error_code(resp.body);
     if (!err_code.empty()) {
       LOG_ERROR("s3: CompleteMultipartUpload 200-Error ` for `", err_code, key);
+      if (if_none_match && (err_code == "PreconditionFailed" ||
+                            err_code == "ConditionalRequestConflict")) {
+        return -EEXIST;
+      }
       return map_s3_error_code(err_code, 500);
     }
     if (!combined_b64.empty()) {
@@ -687,47 +709,75 @@ int S3Api::upload_part_copy_range(
                     {{"partNumber", std::to_string(part_num)},
                      {"uploadId", upload_id}},
                     hdrs, {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
-                    /*allow_unsigned=*/false, cancel, &resp);
+                    /*allow_unsigned=*/false, cancel, &resp, 0, 0, nullptr, 0,
+                    S3SseScope::kCopyWithSource);
     if (r < 0) return r;
     if (!resp.ok()) return map_s3_error("PUT", dst_key, resp);
     std::string err_code = s3_extract_error_code(resp.body);
     if (!err_code.empty()) {
       return map_s3_error_code(err_code, 500);
     }
-    std::string et = strip_etag_quotes(s3_extract_xml_tag(resp.body, "ETag"));
-    if (et.empty()) et = strip_etag_quotes(resp.header("ETag"));
+    // P46-5: Strict singleton_header() for ETag and checksum headers, and
+    // fail closed with -EIO when checksum decoding fails.
+    std::string_view hdr_etag_sv;
+    if (!resp.singleton_header("ETag", &hdr_etag_sv)) {
+      LOG_ERROR("s3 UploadPartCopy duplicate ETag header for `", dst_key);
+      return -EIO;
+    }
+    const std::string raw_xml_et = s3_extract_xml_tag(resp.body, "ETag");
+    if (raw_xml_et.rfind("W/", 0) == 0 || raw_xml_et.rfind("w/", 0) == 0 ||
+        hdr_etag_sv.rfind("W/", 0) == 0 || hdr_etag_sv.rfind("w/", 0) == 0) {
+      LOG_ERROR("s3 UploadPartCopy weak ETag rejected for `", dst_key);
+      return -EIO;
+    }
+    const std::string xml_et = strip_etag_quotes(raw_xml_et);
+    const std::string hdr_et = strip_etag_quotes(hdr_etag_sv);
+    if (!xml_et.empty() && !hdr_et.empty() && xml_et != hdr_et) {
+      LOG_ERROR("s3 UploadPartCopy XML/HTTP ETag conflict for `: ` vs `",
+                dst_key, xml_et, hdr_et);
+      return -EIO;
+    }
+    std::string et = !xml_et.empty() ? xml_et : hdr_et;
     if (et.empty()) return -EIO;
-    if (etag_out) *etag_out = std::move(et);
-    if (csum_out) {
-      *csum_out = PartChecksumInfo{};
-      csum_out->len = range_end_inclusive - range_start + 1ULL;
-      const S3ChecksumMode csum_mode =
-          parse_s3_checksum_mode(cfg_.s3_checksum_mode);
-      if (csum_mode != S3ChecksumMode::kNone) {
-        std::string b64 =
-            s3_extract_xml_tag(resp.body, s3_checksum_xml_tag(csum_mode));
-        if (b64.empty()) {
-          std::string_view hdr_v =
-              resp.header(s3_checksum_header_name(csum_mode));
-          b64.assign(hdr_v.data(), hdr_v.size());
+
+    PartChecksumInfo parsed_csum;
+    parsed_csum.len = range_end_inclusive - range_start + 1ULL;
+    const S3ChecksumMode csum_mode =
+        parse_s3_checksum_mode(cfg_.s3_checksum_mode);
+    if (csum_mode != S3ChecksumMode::kNone) {
+      std::string_view hdr_csum_sv;
+      if (!resp.singleton_header(s3_checksum_header_name(csum_mode),
+                                 &hdr_csum_sv)) {
+        LOG_ERROR("s3 UploadPartCopy duplicate checksum header ` for `",
+                  s3_checksum_header_name(csum_mode), dst_key);
+        return -EIO;
+      }
+      std::string xml_b64 =
+          s3_extract_xml_tag(resp.body, s3_checksum_xml_tag(csum_mode));
+      if (!xml_b64.empty() && !hdr_csum_sv.empty() && xml_b64 != hdr_csum_sv) {
+        LOG_ERROR("s3 UploadPartCopy XML/HTTP checksum conflict for `: ` vs `",
+                  dst_key, xml_b64, hdr_csum_sv);
+        return -EIO;
+      }
+      std::string b64 =
+          !xml_b64.empty() ? std::move(xml_b64) : std::string(hdr_csum_sv);
+      if (!b64.empty()) {
+        bool decoded_ok = true;
+        if (csum_mode == S3ChecksumMode::kCrc32c) {
+          decoded_ok = crc32c_from_base64(b64, &parsed_csum.crc32c);
+        } else if (csum_mode == S3ChecksumMode::kCrc64Nvme) {
+          decoded_ok = crc64nvme_from_base64(b64, &parsed_csum.crc64nvme);
         }
-        if (!b64.empty()) {
-          bool decoded_ok = true;
-          if (csum_mode == S3ChecksumMode::kCrc32c) {
-            decoded_ok = crc32c_from_base64(b64, &csum_out->crc32c);
-          } else if (csum_mode == S3ChecksumMode::kCrc64Nvme) {
-            decoded_ok = crc64nvme_from_base64(b64, &csum_out->crc64nvme);
-          }
-          if (decoded_ok) {
-            csum_out->b64 = b64;
-          } else {
-            csum_out->b64.clear();
-            csum_out->crc32c = 0;
-            csum_out->crc64nvme = 0;
-          }
+        if (!decoded_ok) {
+          LOG_ERROR("s3 UploadPartCopy invalid ` checksum '`' for `",
+                    s3_checksum_mode_name(csum_mode), b64, dst_key);
+          return -EIO;
         }
+        parsed_csum.b64 = std::move(b64);
       }
     }
+    if (etag_out) *etag_out = std::move(et);
+    if (csum_out) *csum_out = std::move(parsed_csum);
     if (provider_shared_) {
       provider_shared_->s3_multipart_part_copies.fetch_add(
           1, std::memory_order_relaxed);
@@ -742,12 +792,52 @@ int S3Api::copy_key_multipart(
       uint64_t total_size, std::string_view dst_name, std::string *etag_out,
       struct timespec *mtime_out,
       const std::vector<HttpHeader> *override_preserved,
-      std::string_view src_etag) {
+      std::string_view src_etag, bool if_none_match,
+      RenameCopyEvidence *evidence_out) {
     if (total_size == 0) {
       return copy_single_key(src_key, dst_key, override_preserved != nullptr,
                              override_preserved ? *override_preserved
                                                 : std::vector<HttpHeader>{},
-                             etag_out, mtime_out, src_etag);
+                             etag_out, mtime_out, src_etag, if_none_match,
+                             evidence_out);
+    }
+    if (evidence_out) {
+      *evidence_out = RenameCopyEvidence{};
+      evidence_out->src_key = src_key;
+      evidence_out->dst_key = dst_key;
+      evidence_out->src_etag.assign(src_etag.data(), src_etag.size());
+      evidence_out->used_multipart = true;
+      evidence_out->conditional_guard = if_none_match;
+      evidence_out->outcome = RenameCopyEvidence::Outcome::kNotStarted;
+    }
+    // P46-7: Fast pre-HEAD existence guard when if_none_match=true on a
+    // distinct target key so we fail immediately with -EEXIST before paying
+    // for N UploadPartCopy RPCs (while still enforcing If-None-Match: * on
+    // CompleteMultipartUpload against concurrent races).
+    if (if_none_match && src_key != dst_key) {
+      HttpResponse dst_head;
+      int dhr = send_s3(HttpMethod::kHead, dst_key, /*bucket_only=*/false, {},
+                        {}, {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
+                        /*allow_unsigned=*/false, nullptr, &dst_head, 0, 0,
+                        nullptr, 0, S3SseScope::kObjectData);
+      if (dhr < 0) {
+        if (evidence_out) evidence_out->copy_err = dhr;
+        return dhr;
+      }
+      if (dst_head.ok()) {
+        if (evidence_out) {
+          evidence_out->outcome =
+              RenameCopyEvidence::Outcome::kTargetExistsBeforeCopy;
+          evidence_out->dst_etag = strip_etag_quotes(dst_head.header("ETag"));
+          evidence_out->copy_err = -EEXIST;
+        }
+        return -EEXIST;
+      }
+      if (dst_head.status != 404) {
+        int err = map_s3_error("HEAD", dst_key, dst_head);
+        if (evidence_out) evidence_out->copy_err = err;
+        return err;
+      }
     }
     uint64_t part_sz = std::max<uint64_t>(min_part_size_, 64ULL * 1024 * 1024);
     if (total_size > part_sz * kS3MaxParts) {
@@ -772,20 +862,52 @@ int S3Api::copy_key_multipart(
         HttpResponse hresp;
         int hr = send_s3(HttpMethod::kHead, src_key, /*bucket_only=*/false, {},
                          {}, {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
-                         /*allow_unsigned=*/false, nullptr, &hresp);
-        if (hr < 0) return hr;
-        if (!hresp.ok()) return map_s3_error("HEAD", src_key, hresp);
+                         /*allow_unsigned=*/false, nullptr, &hresp, 0, 0,
+                         nullptr, 0, S3SseScope::kObjectData);
+        if (hr < 0) {
+          if (evidence_out) {
+            evidence_out->outcome = RenameCopyEvidence::Outcome::kCopyFailed;
+            evidence_out->copy_err = hr;
+          }
+          return hr;
+        }
+        if (!hresp.ok()) {
+          int err = map_s3_error("HEAD", src_key, hresp);
+          if (evidence_out) {
+            evidence_out->outcome = RenameCopyEvidence::Outcome::kCopyFailed;
+            evidence_out->copy_err = err;
+          }
+          return err;
+        }
         std::string cur_et = strip_etag_quotes(hresp.header("ETag"));
-        if (!cur_et.empty() && cur_et != src_etag) return -ESTALE;
+        if (!cur_et.empty() && cur_et != src_etag) {
+          if (evidence_out) {
+            evidence_out->outcome = RenameCopyEvidence::Outcome::kCopyFailed;
+            evidence_out->copy_err = -ESTALE;
+          }
+          return -ESTALE;
+        }
       }
     } else if (cfg_.s3_preserve_http_meta_on_replace) {
       int phr = fetch_preserved_http_headers(src_key, nullptr, &preserved,
                                              src_etag);
-      if (phr < 0) return phr;
+      if (phr < 0) {
+        if (evidence_out) {
+          evidence_out->outcome = RenameCopyEvidence::Outcome::kCopyFailed;
+          evidence_out->copy_err = phr;
+        }
+        return phr;
+      }
     }
     int r = initiate_multipart(dst_key, dst_name, time(nullptr), token,
                                preserved, nullptr, &upload_id);
-    if (r < 0) return r;
+    if (r < 0) {
+      if (evidence_out) {
+        evidence_out->outcome = RenameCopyEvidence::Outcome::kCopyFailed;
+        evidence_out->copy_err = r;
+      }
+      return r;
+    }
 
     std::vector<std::string> part_etags(num_parts);
     std::vector<PartChecksumInfo> part_csums(num_parts);
@@ -801,6 +923,10 @@ int S3Api::copy_key_multipart(
                                    &part_csums[i]);
         if (r < 0) {
           abort_multipart(dst_key, upload_id);
+          if (evidence_out) {
+            evidence_out->outcome = RenameCopyEvidence::Outcome::kCopyFailed;
+            evidence_out->copy_err = r;
+          }
           return r;
         }
       }
@@ -837,6 +963,10 @@ int S3Api::copy_key_multipart(
       int err = first_err.load(std::memory_order_acquire);
       if (err < 0) {
         abort_multipart(dst_key, upload_id);
+        if (evidence_out) {
+          evidence_out->outcome = RenameCopyEvidence::Outcome::kCopyFailed;
+          evidence_out->copy_err = err;
+        }
         return err;
       }
     }
@@ -850,7 +980,8 @@ int S3Api::copy_key_multipart(
     }
     std::string final_etag;
     r = complete_multipart(dst_key, upload_id, part_etags, nullptr, &final_etag,
-                           all_have_csum ? &part_csums : nullptr);
+                           all_have_csum ? &part_csums : nullptr,
+                           if_none_match);
     if (r < 0 && cfg_.s3_verify_ambiguous_complete &&
         is_ambiguous_complete_error(r)) {
       if (verify_ambiguous_complete(dst_key, total_size, token, part_etags,
@@ -861,7 +992,18 @@ int S3Api::copy_key_multipart(
     }
     if (r < 0) {
       abort_multipart(dst_key, upload_id);
+      if (evidence_out) {
+        evidence_out->outcome =
+            (r == -EEXIST && if_none_match)
+                ? RenameCopyEvidence::Outcome::kTargetExistsBeforeCopy
+                : RenameCopyEvidence::Outcome::kCopyFailed;
+        evidence_out->copy_err = r;
+      }
       return r;
+    }
+    if (evidence_out) {
+      evidence_out->dst_etag = final_etag;
+      evidence_out->copy_err = 0;
     }
     if (etag_out) *etag_out = std::move(final_etag);
     if (mtime_out) *mtime_out = timespec{time(nullptr), 0};
@@ -974,7 +1116,17 @@ int S3Api::copy_single_key(const std::string &src_key,
                            const std::string &dst_key, bool replace_metadata,
                            const std::vector<HttpHeader> &extra_meta,
                            std::string *etag_out, struct timespec *mtime_out,
-                           std::string_view src_etag, bool if_none_match) {
+                           std::string_view src_etag, bool if_none_match,
+                           RenameCopyEvidence *evidence_out) {
+    if (evidence_out) {
+      *evidence_out = RenameCopyEvidence{};
+      evidence_out->src_key = src_key;
+      evidence_out->dst_key = dst_key;
+      evidence_out->src_etag.assign(src_etag.data(), src_etag.size());
+      evidence_out->used_multipart = false;
+      evidence_out->conditional_guard = if_none_match;
+      evidence_out->outcome = RenameCopyEvidence::Outcome::kNotStarted;
+    }
     std::string copy_src = "/" + url_encode(cfg_.s3_bucket, false) + "/" +
                            url_encode(src_key, /*keep_slash=*/true);
     std::vector<HttpHeader> hdrs = extra_meta;
@@ -993,44 +1145,85 @@ int S3Api::copy_single_key(const std::string &src_key,
     HttpResponse resp;
     int r = send_s3(HttpMethod::kPut, dst_key, /*bucket_only=*/false, {}, hdrs,
                     {}, nullptr, 0, 0, nullptr, /*allow_retry=*/true,
-                    /*allow_unsigned=*/false, nullptr, &resp);
-    if (r < 0) return r;
+                    /*allow_unsigned=*/false, nullptr, &resp, 0, 0, nullptr, 0,
+                    S3SseScope::kCopyWithSource);
+    if (r < 0) {
+      if (evidence_out) {
+        evidence_out->outcome = RenameCopyEvidence::Outcome::kCopyFailed;
+        evidence_out->copy_err = r;
+      }
+      return r;
+    }
     if (!resp.ok()) {
-      if (resp.status == 412 && if_none_match) {
+      if ((resp.status == 412 || resp.status == 409) && if_none_match) {
         // P29 (NEW-P0-12): When BOTH x-amz-copy-source-if-match and
         // If-None-Match:* were sent, verify whether dst actually exists before
         // returning -EEXIST (otherwise 412 came from source ETag mismatch!).
-        if (!src_etag.empty() && src_etag.compare(0, 6, "local:") != 0) {
+        if (resp.status == 412 && !src_etag.empty() &&
+            src_etag.compare(0, 6, "local:") != 0) {
           HttpResponse probe_dst;
           int pr = send_s3(HttpMethod::kHead, dst_key, /*bucket_only=*/false,
                            {}, {}, {}, nullptr, 0, 0, nullptr,
                            /*allow_retry=*/false, /*allow_unsigned=*/false,
-                           nullptr, &probe_dst);
+                           nullptr, &probe_dst, 0, 0, nullptr, 0,
+                           S3SseScope::kObjectData);
           if (pr == 0 && probe_dst.status == 404) {
+            if (evidence_out) {
+              evidence_out->outcome = RenameCopyEvidence::Outcome::kCopyFailed;
+              evidence_out->copy_err = -ESTALE;
+            }
             return -ESTALE;
           }
         }
+        if (evidence_out) {
+          evidence_out->outcome =
+              RenameCopyEvidence::Outcome::kTargetExistsBeforeCopy;
+          evidence_out->copy_err = -EEXIST;
+        }
         return -EEXIST;
       }
-      return map_s3_error("PUT", dst_key, resp);
+      int err = map_s3_error("PUT", dst_key, resp);
+      if (evidence_out) {
+        evidence_out->outcome = RenameCopyEvidence::Outcome::kCopyFailed;
+        evidence_out->copy_err = err;
+      }
+      return err;
     }
 
     std::string err_code = s3_extract_error_code(resp.body);
     if (!err_code.empty()) {
-      return map_s3_error_code(err_code, 500);
+      int err = map_s3_error_code(err_code, 500);
+      if (evidence_out) {
+        evidence_out->outcome = RenameCopyEvidence::Outcome::kCopyFailed;
+        evidence_out->copy_err = err;
+      }
+      return err;
     }
     std::string_view hdr_etag_sv;
     if (!resp.singleton_header("ETag", &hdr_etag_sv)) {
+      if (evidence_out) {
+        evidence_out->outcome = RenameCopyEvidence::Outcome::kCopyFailed;
+        evidence_out->copy_err = -EIO;
+      }
       return -EIO;
     }
     const std::string xml_et =
         strip_etag_quotes(s3_extract_xml_tag(resp.body, "ETag"));
     const std::string hdr_et = strip_etag_quotes(hdr_etag_sv);
     if (!xml_et.empty() && !hdr_et.empty() && xml_et != hdr_et) {
+      if (evidence_out) {
+        evidence_out->outcome = RenameCopyEvidence::Outcome::kCopyFailed;
+        evidence_out->copy_err = -EIO;
+      }
       return -EIO;
     }
+    const std::string final_et = !xml_et.empty() ? xml_et : hdr_et;
+    if (evidence_out) {
+      evidence_out->dst_etag = final_et;
+      evidence_out->copy_err = 0;
+    }
     if (etag_out) {
-      *etag_out = !xml_et.empty() ? xml_et : hdr_et;
+      *etag_out = final_et;
     }
     early_http_props_.invalidate(dst_key);
     if (mtime_out) {
@@ -1127,9 +1320,10 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
       } else if (is_final) {
         const uint64_t total_buffered = deferred_bytes_ + buf_.size();
         if (total_buffered <= kS3MaxSinglePutBytes) {
-          // P34-1 (TosFuse 2c2a3ba0f): Stream deferred_parts_ + buf_ via
-          // zero-copy IovecUploadSource instead of concatenating into a giant
-          // single_body copy!
+          // P34-1 + P46-4: Stream deferred_parts_ + buf_ via zero-copy
+          // IovecUploadSource through the unified single-PUT helper (single-pass
+          // SHA-256 + checksum, StorageClass, mtime, singleton ETag, and
+          // early_http_props_ population).
           std::vector<struct iovec> segs;
           segs.reserve(deferred_parts_.size() + (buf_.empty() ? 0 : 1));
           for (auto &p : deferred_parts_) {
@@ -1142,57 +1336,19 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
           }
           IovecUploadSource seg_src(segs.empty() ? nullptr : segs.data(),
                                     static_cast<int>(segs.size()));
-          HttpResponse resp;
-          std::vector<HttpHeader> hdrs = preserved_hdrs_;
-          if (!has_header_ci(hdrs, "Content-Type")) {
-            hdrs.push_back({"Content-Type", infer_mime_type(name_)});
-          }
-          if (!has_header_ci(hdrs, "x-amz-meta-btime")) {
-            hdrs.push_back({"x-amz-meta-btime", std::to_string(started_at_)});
-          }
-          const S3ChecksumMode csum_mode =
-              parse_s3_checksum_mode(api_->cfg_.s3_checksum_mode);
-          const bool need_signed_sha =
-              !api_->cfg_.s3_unsigned_payload && total_buffered > 0;
-          S3Api::PartChecksumInfo csum_info;
-          std::string precomputed_sha;
-          if (csum_mode != S3ChecksumMode::kNone || need_signed_sha) {
-            int cr = S3Api::compute_payload_digests(
-                csum_mode, need_signed_sha, {}, &seg_src, 0, total_buffered,
-                &csum_info, &precomputed_sha);
-            if (cr < 0) return cr;
-            if (csum_mode != S3ChecksumMode::kNone) {
-              hdrs.push_back({"x-amz-checksum-algorithm",
-                              s3_checksum_algorithm_header_value(csum_mode)});
-              hdrs.push_back({s3_checksum_header_name(csum_mode), csum_info.b64});
-            }
-          }
-          int r = api_->send_s3(
-              HttpMethod::kPut, key_, /*bucket_only=*/false, {}, hdrs, {},
-              total_buffered > 0 ? &seg_src : nullptr, 0, total_buffered,
-              nullptr, /*allow_retry=*/true, /*allow_unsigned=*/true, nullptr,
-              &resp, 0, 0,
-              precomputed_sha.empty() ? nullptr : &precomputed_sha);
+          int r = api_->execute_single_put_object(
+              item_id_, parent_id_, name_, key_, {},
+              total_buffered > 0 ? &seg_src : nullptr, total_buffered,
+              started_at_, nullptr, preserved_hdrs_, out);
           deferred_parts_.clear();
           deferred_bytes_ = 0;
           buf_.clear();
           if (r < 0) return r;
-          if (!resp.ok()) return api_->map_s3_error("PUT", key_, resp);
-          if (!S3Api::verify_echoed_checksum(csum_mode, resp, csum_info.b64,
-                                             "PUT", key_)) {
-            return -EIO;
-          }
-
           uploaded_bytes_ += total_buffered;
           finished_ = true;
           if (api_->provider_shared_ && total_buffered >= chunk_size_) {
             api_->provider_shared_->s3_deferred_single_puts.fetch_add(
                 1, std::memory_order_relaxed);
-          }
-          if (out) {
-            *out = api_->build_uploaded_item(
-                item_id_, parent_id_, name_, uploaded_bytes_,
-                strip_etag_quotes(resp.header("ETag")), started_at_);
           }
           return 0;
         }
@@ -1205,46 +1361,18 @@ class S3StreamingUploadHandle final : public StreamingUploadHandle {
     }
 
     // Fast path (min_deferred_parts_ == 0): entire file completes before
-    // starting multipart -> single-shot PUT with zero MPU RTTs.
+    // starting multipart -> single-shot PUT via unified single-PUT helper
+    // (single-pass SHA-256 + checksum, StorageClass, mtime, singleton ETag,
+    // and early_http_props_ population).
     if (is_final && !multipart_started_ &&
         buf_.size() <= kS3MaxSinglePutBytes) {
-      HttpResponse resp;
-      std::vector<HttpHeader> hdrs = preserved_hdrs_;
-      if (!has_header_ci(hdrs, "Content-Type")) {
-        hdrs.push_back({"Content-Type", infer_mime_type(name_)});
-      }
-      if (!has_header_ci(hdrs, "x-amz-meta-btime")) {
-        hdrs.push_back({"x-amz-meta-btime", std::to_string(started_at_)});
-      }
-      const S3ChecksumMode csum_mode =
-          parse_s3_checksum_mode(api_->cfg_.s3_checksum_mode);
-      S3Api::PartChecksumInfo csum_info;
-      if (csum_mode != S3ChecksumMode::kNone) {
-        int cr = S3Api::compute_payload_checksum(csum_mode, buf_, nullptr, 0, 0,
-                                                 &csum_info);
-        if (cr < 0) return cr;
-        hdrs.push_back({"x-amz-checksum-algorithm",
-                        s3_checksum_algorithm_header_value(csum_mode)});
-        hdrs.push_back({s3_checksum_header_name(csum_mode), csum_info.b64});
-      }
-      int r = api_->send_s3(HttpMethod::kPut, key_, /*bucket_only=*/false, {},
-                            hdrs, buf_, nullptr, 0, 0, nullptr,
-                            /*allow_retry=*/true, /*allow_unsigned=*/true,
-                            nullptr, &resp);
+      const uint64_t total_len = buf_.size();
+      int r = api_->execute_single_put_object(
+          item_id_, parent_id_, name_, key_, buf_, nullptr, total_len,
+          started_at_, nullptr, preserved_hdrs_, out);
       if (r < 0) return r;
-      if (!resp.ok()) return api_->map_s3_error("PUT", key_, resp);
-      if (!S3Api::verify_echoed_checksum(csum_mode, resp, csum_info.b64, "PUT",
-                                         key_)) {
-        return -EIO;
-      }
-
-      uploaded_bytes_ += buf_.size();
+      uploaded_bytes_ += total_len;
       finished_ = true;
-      if (out) {
-        *out = api_->build_uploaded_item(
-            item_id_, parent_id_, name_, uploaded_bytes_,
-            strip_etag_quotes(resp.header("ETag")), started_at_);
-      }
       buf_.clear();
       return 0;
     }

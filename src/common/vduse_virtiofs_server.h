@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -91,6 +92,7 @@ class ShadowVirtq {
   void reset() {
     for (uint32_t w = 0; w < kWordCount; ++w) {
       done_bitmap_[w].store(0, std::memory_order_relaxed);
+      post_cb_bitmap_[w].store(0, std::memory_order_relaxed);
     }
     for (uint32_t i = 0; i < kMaxSlots; ++i) {
       written_len_[i].store(0, std::memory_order_relaxed);
@@ -98,6 +100,69 @@ class ShadowVirtq {
       inflight_start_ms_[i].store(0, std::memory_order_relaxed);
       dead_reported_[i].store(0, std::memory_order_relaxed);
     }
+    {
+      std::lock_guard<std::mutex> lk(post_cb_mu_);
+      for (auto &cb : post_publish_cbs_) cb = nullptr;
+    }
+    next_call_id_.store(0, std::memory_order_release);
+  }
+
+  // P45-11: Restores monotonic call_id floor on VDUSE reconnect so newly
+  // assigned call_ids never regress below pre-crash min_active_call_id.
+  void restore_next_call_id(uint64_t min_call_id) {
+    uint64_t cur = next_call_id_.load(std::memory_order_acquire);
+    while (cur < min_call_id &&
+           !next_call_id_.compare_exchange_weak(cur, min_call_id,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+    }
+  }
+  uint64_t next_call_id() const {
+    return next_call_id_.load(std::memory_order_acquire);
+  }
+
+  void set_post_publish_cb(uint16_t head, PostReplyCallback cb) {
+    if (head >= kMaxSlots || !cb) return;
+    {
+      std::lock_guard<std::mutex> lk(post_cb_mu_);
+      post_publish_cbs_[head] = std::move(cb);
+    }
+    const uint64_t bit = 1ULL << (head & 63u);
+    post_cb_bitmap_[head >> 6].fetch_or(bit, std::memory_order_release);
+  }
+
+  void take_post_publish_cbs(const std::vector<VirtqUsedElem> &batch,
+                             std::vector<PostReplyCallback> *out) {
+    if (!out) return;
+    bool any = false;
+    for (const auto &elem : batch) {
+      const uint32_t h = elem.id;
+      if (h < kMaxSlots &&
+          (post_cb_bitmap_[h >> 6].load(std::memory_order_acquire) &
+           (1ULL << (h & 63u))) != 0) {
+        any = true;
+        break;
+      }
+    }
+    if (!any) return;
+    std::lock_guard<std::mutex> lk(post_cb_mu_);
+    for (const auto &elem : batch) {
+      const uint32_t h = elem.id;
+      if (h >= kMaxSlots) continue;
+      const uint64_t bit = 1ULL << (h & 63u);
+      if ((post_cb_bitmap_[h >> 6].fetch_and(~bit, std::memory_order_acq_rel) &
+           bit) != 0) {
+        if (post_publish_cbs_[h]) {
+          out->push_back(std::move(post_publish_cbs_[h]));
+          post_publish_cbs_[h] = nullptr;
+        }
+      }
+    }
+  }
+
+  void discard_post_publish_cbs(const std::vector<VirtqUsedElem> &batch) {
+    std::vector<PostReplyCallback> ignored;
+    take_post_publish_cbs(batch, &ignored);
   }
 
   uint64_t register_inflight(uint16_t head, uint64_t now_ms) {
@@ -233,10 +298,13 @@ class ShadowVirtq {
 
  private:
   std::atomic<uint64_t> done_bitmap_[kWordCount];
+  std::atomic<uint64_t> post_cb_bitmap_[kWordCount];
   std::atomic<uint32_t> written_len_[kMaxSlots];
   std::atomic<uint64_t> active_call_id_[kMaxSlots];
   std::atomic<uint64_t> inflight_start_ms_[kMaxSlots];
   std::atomic<uint8_t> dead_reported_[kMaxSlots];
+  std::mutex post_cb_mu_;
+  std::array<PostReplyCallback, kMaxSlots> post_publish_cbs_{};
   std::atomic<uint64_t> next_call_id_{0};
   std::atomic<uint64_t> batched_completions_{0};
   std::atomic<uint64_t> dead_timeouts_{0};
@@ -321,6 +389,7 @@ class VduseVirtioFsServer : public IFuseTransport {
     uint64_t umem_regions = 0;
     uint64_t irq_injects = 0;
     uint64_t irq_suppressed = 0;
+    uint64_t notify_on_empty_irqs = 0;
     uint64_t indirect_descs = 0;
     uint64_t scatter_zero_copy_ops = 0;
     uint64_t inflight_replays = 0;
@@ -388,28 +457,63 @@ class VduseVirtioFsServer : public IFuseTransport {
   bool notify_delete(uint64_t parent, uint64_t child,
                      std::string_view name) override;
 
+  // P47-10: Base Virtio feature mask advertised on VDUSE_CREATE_DEV (includes
+  // VIRTIO_F_NOTIFY_ON_EMPTY bit 24 matching Linux libvduse / ByteFuse).
+  static constexpr uint64_t advertised_base_features() {
+    return kVirtioFVersion1 | (1ULL << 33 /*VIRTIO_F_ACCESS_PLATFORM*/) |
+           kVirtioFNotifyOnEmpty | kVirtioRingFIndirectDesc |
+           kVirtioRingFEventIdx;
+  }
+
   bool reconnected() const { return reconnected_; }
   bool notification_queue_enabled() const override {
     return notify_q_enabled_.load(std::memory_order_acquire);
+  }
+  bool notify_on_empty_enabled() const {
+    return notify_on_empty_enabled_.load(std::memory_order_acquire);
   }
   const std::string &device_name() const { return dev_name_; }
   const std::string &fs_tag() const { return fs_tag_; }
   void set_dead_timeout_ms(uint64_t ms) {
     dead_timeout_ms_.store(ms, std::memory_order_release);
   }
+  uint64_t recovery_inflight_remaining() const {
+    return recovery_inflight_remaining_.load(std::memory_order_acquire);
+  }
+  uint64_t global_min_active_call_id() const {
+    if (recovery_inflight_remaining_.load(std::memory_order_acquire) > 0) {
+      return 1ULL;
+    }
+    uint64_t min_id = UINT64_MAX;
+    for (const auto &vq : vqs_) {
+      if (!vq) continue;
+      uint64_t cid = vq->shadow.min_active_call_id();
+      if (cid > 0 && cid < min_id) min_id = cid;
+    }
+    return (min_id == UINT64_MAX) ? 0ULL : min_id;
+  }
   Stats stats() const;
 
  private:
   struct VqRuntime {
+    VqRuntime() {
+      for (auto &f : recovery_head_flags) {
+        f.store(0, std::memory_order_relaxed);
+      }
+    }
     uint32_t index = 0;
     uint32_t num = 0;
+    std::atomic<uint32_t> num_atomic{0};
     uint64_t desc_addr = 0;
     uint64_t driver_addr = 0;
     uint64_t device_addr = 0;
     uint16_t last_avail_idx = 0;
+    std::atomic<uint16_t> avail_idx_snapshot{0};
     uint16_t signalled_used = 0;
     bool signalled_used_valid = false;
     std::atomic<uint32_t> inuse{0};
+    std::atomic<uint64_t> completed_total{0};
+    std::atomic<bool> inuse_cap_blocked{false};
     std::atomic<bool> ready{false};
     int kick_fd = -1;
     int complete_fd = -1;
@@ -417,8 +521,14 @@ class VduseVirtioFsServer : public IFuseTransport {
     std::mutex used_mu;
     ShadowVirtq shadow;
     std::vector<uint16_t> pending_replay_heads;
+    std::array<std::atomic<uint8_t>, VduseReconnectLog::kMaxInflightHeads>
+        recovery_head_flags{};
     std::thread kick_thread;
   };
+
+  uint64_t effective_min_active_call_id(uint32_t qidx) const;
+  void persist_min_active_call_id(uint32_t qidx);
+  void finish_recovery_head(VqRuntime &vq, uint16_t head);
 
   void ctrl_event_loop();
   void vq_event_loop(uint32_t qidx);
@@ -442,10 +552,14 @@ class VduseVirtioFsServer : public IFuseTransport {
                                 std::vector<IotlbRegionPtr> *out_pins);
   static int run_vdpa_cmd(const std::vector<std::string> &args);
 
+  void register_telemetry_provider();
+  void unregister_telemetry_provider();
+
   std::string dev_name_;
   std::string fs_tag_;
   uint32_t vq_num_ = 2;
   uint64_t iotlb_dev_id_ = 0;
+  uint64_t telemetry_provider_id_ = 0;
   bool vdpa_attached_ = false;
   bool dev_created_ = false;
   bool reconnected_ = false;
@@ -469,7 +583,9 @@ class VduseVirtioFsServer : public IFuseTransport {
   std::atomic<bool> accepting_{false};
   std::atomic<bool> event_idx_enabled_{false};
   std::atomic<bool> notify_q_enabled_{false};
+  std::atomic<bool> notify_on_empty_enabled_{false};
   std::atomic<uint64_t> in_flight_{0};
+  std::atomic<uint64_t> recovery_inflight_remaining_{0};
   std::thread ctrl_thread_;
 
   std::atomic<uint64_t> control_msgs_{0};
@@ -477,6 +593,7 @@ class VduseVirtioFsServer : public IFuseTransport {
   std::atomic<uint64_t> umem_regions_{0};
   std::atomic<uint64_t> irq_injects_{0};
   std::atomic<uint64_t> irq_suppressed_{0};
+  std::atomic<uint64_t> notify_on_empty_irqs_{0};
   std::atomic<uint64_t> indirect_descs_{0};
   std::atomic<uint64_t> inflight_replays_{0};
   std::atomic<uint64_t> notifications_sent_{0};

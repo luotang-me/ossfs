@@ -68,10 +68,11 @@ struct FuseUpgradeOpenDirHandle {
   uint64_t old_fh = 0;
   uint64_t nodeid = 0;
   bool dead = false;
-  // P43-3: Persisted open directory cursor for zero-rescan upgrade recovery.
+  // P43-3 + P47-3: Persisted open directory cursor for zero-rescan upgrade recovery.
   uint64_t offset = 0;
   std::string last_marker;
   bool is_eof = false;
+  uint64_t persistent_fh_id = 0;
 };
 
 struct FuseUpgradePassthroughBacking {
@@ -301,6 +302,8 @@ class PeerCapabilityRegistry {
     uint32_t format_ver = 2;
     uint32_t supported_caps = UpgradeCapabilityVector::current().supported_caps;
     pid_t pid = 0;
+    uint64_t lock_dev = 0;
+    uint64_t lock_ino = 0;
   };
 
   class PeerLease {
@@ -327,7 +330,18 @@ class PeerCapabilityRegistry {
     const std::string &path() const { return path_; }
     void release() {
       if (!path_.empty()) {
-        (void)::unlink(path_.c_str());
+        if (fd_ >= 0) {
+          struct stat fd_st {};
+          struct stat path_st {};
+          if (::fstat(fd_, &fd_st) == 0 &&
+              ::lstat(path_.c_str(), &path_st) == 0 &&
+              fd_st.st_dev == path_st.st_dev &&
+              fd_st.st_ino == path_st.st_ino) {
+            (void)::unlink(path_.c_str());
+          }
+        } else {
+          (void)::unlink(path_.c_str());
+        }
         path_.clear();
       }
       if (fd_ >= 0) {
@@ -346,11 +360,21 @@ class PeerCapabilityRegistry {
     return base_dir + "/.ossfs-persist-capabilities";
   }
 
+  // P45-12a: Derive a mount-scoped (st_dev, st_ino) lockfile identity inside
+  // `cap_dir_for(base_dir)` keyed by `mount_key` (e.g., canonical mountpoint
+  // path), avoiding any stat() on the live FUSE mountpoint itself.
+  static bool resolve_mount_lock_identity(const std::string &base_dir,
+                                          const std::string &mount_key,
+                                          uint64_t *dev_out,
+                                          uint64_t *ino_out);
+
   static PeerLease advertise_self(const std::string &base_dir,
                                   const PersistSchema &schema);
 
   static std::vector<PersistSchema> inspect_live_peers(
-      const std::string &base_dir, size_t *reaped_dead_out = nullptr);
+      const std::string &base_dir, size_t *reaped_dead_out = nullptr,
+      pid_t exclude_pid = 0, uint64_t filter_lock_dev = 0,
+      uint64_t filter_lock_ino = 0, bool *ambiguous_out = nullptr);
 };
 
 // P16-C2 (Degraded Crash-Recovery Preflight Deferral):

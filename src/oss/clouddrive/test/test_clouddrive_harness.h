@@ -63,7 +63,7 @@
 #include "oss/clouddrive/cd_admin.h"
 #include "oss/clouddrive/cd_api.h"
 #include "oss/clouddrive/cd_authorize.h"
-#include "oss/clouddrive/cd_http.h"
+#include "oss/clouddrive/cd_photon_http.h"
 #include "oss/clouddrive/cd_id_cache.h"
 #include "oss/clouddrive/cd_journal.h"
 #include "oss/clouddrive/cd_socketio.h"

@@ -21,6 +21,7 @@
 // round-robin & failover, parallel S3 Multipart Upload, zero-disk streaming
 // uploads, native server-side CopyObject, and 1000-key multi-object Delete.
 
+#include "cd_photon_http.h"
 #include "cd_s3.h"
 #include "common/fast_init_probe.h"
 #include "common/idle_preupload.h"
@@ -46,6 +47,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -103,8 +105,19 @@ std::string trim_and_collapse_ws(std::string_view s);
 bool parse_u64_sv(std::string_view sv, uint64_t *out);
 std::string strip_etag_quotes(std::string_view raw);
 std::string quote_etag(std::string_view unquoted_or_quoted);
+enum class XmlSingletonStatus : uint8_t {
+  kOk = 0,
+  kMissing = 1,
+  kDuplicate = 2,
+  kMalformed = 3,
+};
+
 bool find_next_xml_element(std::string_view xml, std::string_view tag,
                            size_t *cursor, std::string_view *body_out);
+bool s3_xml_extract_text(std::string_view inner, std::string *out);
+XmlSingletonStatus extract_singleton_xml_tag(std::string_view xml,
+                                             std::string_view tag,
+                                             std::string *out);
 uint64_t jitter_us(uint64_t us);
 bool is_retryable_s3_errno(int r);
 bool is_retryable_s3_200_error_code(std::string_view code);
@@ -160,9 +173,16 @@ class S3Api final : public CloudApiBase {
       if (!provider_shared_->s3_creds) {
         provider_shared_->s3_creds = init_store();
       }
+      if (!provider_shared_->s3_dyn_cred_state) {
+        provider_shared_->s3_dyn_cred_state =
+            std::make_shared<CloudProviderShared::S3DynamicCredState>();
+      }
       creds_ = provider_shared_->s3_creds;
+      dyn_cred_state_ = provider_shared_->s3_dyn_cred_state;
     } else {
       creds_ = init_store();
+      dyn_cred_state_ =
+          std::make_shared<CloudProviderShared::S3DynamicCredState>();
     }
     auto init_sse = [&]() -> std::shared_ptr<S3SseManager> {
       auto mgr = std::make_shared<S3SseManager>();
@@ -184,14 +204,20 @@ class S3Api final : public CloudApiBase {
     } else {
       sse_mgr_ = init_sse();
     }
+    if (!cfg.s3_endpoint.empty() && endpoints_.empty()) {
+      init_cred_error_ = -EINVAL;
+      init_cred_error_msg_ = "invalid s3_endpoint configuration";
+    }
+    ssec_probe_ctx_ = std::make_shared<SsecProbeContext>();
     fast_fail().configure(cfg.s3_fast_fail_sec * 1000ULL);
     if (!cfg.s3_storage_class.empty() &&
         !is_known_s3_storage_class(cfg.s3_storage_class)) {
       LOG_WARN("s3 unrecognized s3_storage_class='`' (passing through to server)",
                cfg.s3_storage_class);
     }
-    // P42-3: Start proactive background pre-expiry refresh for OIDC / IMDSv2
-    // so foreground S3 RPCs never stall on synchronous credential renewal.
+    // P42-3 + P46-6: Attach to single shared CloudProviderShared dynamic
+    // credential refresher (never spawning N_vcpu duplicate OS threads, and
+    // always using a cancelable thread-safe transport).
     if (init_cred_error_ == 0 && (has_oidc_creds() || cfg_.s3_use_imdsv2)) {
       start_dynamic_cred_refresher();
     }
@@ -205,20 +231,19 @@ class S3Api final : public CloudApiBase {
     }
   }
 
-  ~S3Api() override { stop_dynamic_cred_refresher(); }
+  ~S3Api() override {
+    stop_ssec_async_recovery();
+    stop_dynamic_cred_refresher();
+  }
 
   void start_dynamic_cred_refresher();
+  void stop_dynamic_cred_refresher();
 
-  void stop_dynamic_cred_refresher() {
-    std::thread th;
-    {
-      std::lock_guard<std::mutex> lk(cred_bg_mu_);
-      cred_bg_stop_ = true;
-      cred_bg_cv_.notify_all();
-      th = std::move(cred_bg_th_);
-    }
-    if (th.joinable()) th.join();
-  }
+  // P47-6: Bounded 4s async SSE-C recovery probe (5s backoff) wired through a
+  // weak/shared state handle so ~S3Api() cancels & exits immediately with zero
+  // unmount hang even if a HeadBucket probe is stalled.
+  bool trigger_ssec_async_recovery();
+  void stop_ssec_async_recovery();
 
   static bool is_known_s3_storage_class(std::string_view sc);
 
@@ -260,16 +285,25 @@ class S3Api final : public CloudApiBase {
            !cfg_.s3_credentials_file.empty();
   }
 
-  bool refresh_via_oidc(std::string *err_out);
+  bool refresh_via_oidc(std::string *err_out,
+                        const CancelTokenPtr &cancel = nullptr);
 
-  bool refresh_via_imdsv2(std::string *err_out);
+  bool refresh_via_imdsv2(std::string *err_out,
+                          const CancelTokenPtr &cancel = nullptr);
 
-  void update_next_cred_refresh(std::string_view exp_iso);
+  static void update_next_cred_refresh_state(
+      const CloudDriveConfig &cfg,
+      CloudProviderShared::S3DynamicCredState &state, std::string_view exp_iso);
 
-  // P42-3: Singleflight lock-free-I/O credential refresh: NEVER holds
-  // cred_refresh_mu_ across OIDC/IMDSv2 network calls and yields cooperatively
-  // on Photon vCPUs when coalescing behind an in-flight refresh.
-  bool refresh_dynamic_credentials(bool force, std::string *err_out = nullptr);
+  void update_next_cred_refresh(std::string_view exp_iso) {
+    if (dyn_cred_state_) {
+      update_next_cred_refresh_state(cfg_, *dyn_cred_state_, exp_iso);
+    }
+  }
+
+  // P42-3 + P46-6: Mount-wide singleflight lock-free-I/O credential refresh.
+  bool refresh_dynamic_credentials(bool force, std::string *err_out = nullptr,
+                                   const CancelTokenPtr &cancel = nullptr);
 
   static bool is_expired_cred_error(const HttpResponse &resp) {
     if (resp.status != 403 && resp.status != 400) return false;
@@ -313,21 +347,8 @@ class S3Api final : public CloudApiBase {
   int create_folder(const std::string &parent_id, std::string_view name,
                     DriveItem *out) override;
 
-  // P18 (P1-9): Check S3 GetBucketVersioning status ("Enabled" / "Suspended" / "").
-  int check_bucket_versioning(std::string *status_out) override {
-    if (status_out) status_out->clear();
-    HttpResponse resp;
-    int r = send_s3(HttpMethod::kGet, "", /*bucket_only=*/true,
-                    {{"versioning", ""}}, {}, {}, nullptr, 0, 0, nullptr,
-                    /*allow_retry=*/true, /*allow_unsigned=*/false, nullptr,
-                    &resp);
-    if (r < 0) return r;
-    if (!resp.ok()) return map_s3_error("GET", "?versioning", resp);
-    if (status_out) {
-      *status_out = s3_extract_xml_tag(resp.body, "Status");
-    }
-    return 0;
-  }
+  // P18 (P1-9) + P46-3: Strict fail-closed S3 GetBucketVersioning check.
+  int check_bucket_versioning(std::string *status_out) override;
 
   // P18 (P1-1) / P20 (P0-8): S3 POSIX symlink object creation with conditional
   // `If-None-Match: *` cold-overwrite protection, >1 KiB long-target body
@@ -372,6 +393,20 @@ class S3Api final : public CloudApiBase {
 
   int move(const DriveItem &item, const std::string &new_parent_id,
            std::string_view new_name, DriveItem *out) override;
+
+  int move_with_evidence(const DriveItem &item,
+                         const std::string &new_parent_id,
+                         std::string_view new_name, DriveItem *out,
+                         RenameCopyEvidence *evidence_out,
+                         bool no_replace = false) override;
+
+  bool last_rename_copy_evidence(RenameCopyEvidence *out) const override {
+    if (!out) return false;
+    std::lock_guard<std::mutex> lk(rename_ev_mu_);
+    if (!has_last_rename_ev_) return false;
+    *out = last_rename_ev_;
+    return true;
+  }
 
   int remove(const DriveItem &item) override {
     std::string norm_id = normalize_item_id(item.id);
@@ -487,12 +522,14 @@ class S3Api final : public CloudApiBase {
               uint64_t timeout_override_us = 0,
               uint64_t connect_timeout_override_us = 0,
               const std::string *precomputed_payload_sha = nullptr,
-              uint64_t shared_deadline_steady_us = 0);
+              uint64_t shared_deadline_steady_us = 0,
+              S3SseScope sse_scope = S3SseScope::kNone);
 
   DriveItem item_from_head(const std::string &id, const std::string &parent_id,
                            const std::string &name,
                            const HttpResponse &resp,
-                           bool *dup_hdr_err_out = nullptr) const;
+                           bool *hdr_err_out = nullptr,
+                           bool allow_missing_dir_cl = false) const;
 
   int probe_folder(const std::string &norm_id, const std::string &parent_id,
                    const std::string &name, const std::string &dir_prefix,
@@ -510,7 +547,7 @@ class S3Api final : public CloudApiBase {
   int fetch_preserved_http_headers(
       const std::string &key, const CancelTokenPtr &cancel_token,
       std::vector<HttpHeader> *out, std::string_view expected_etag = {},
-      bool keep_mtime = false) {
+      bool keep_mtime = false, bool bypass_cache = false) {
     if (!out) return -EINVAL;
     out->clear();
     auto materialize_from_pairs =
@@ -524,15 +561,18 @@ class S3Api final : public CloudApiBase {
             out->push_back(HttpHeader{std::move(kv.first), std::move(kv.second)});
           }
         };
-    std::vector<EarlyHttpPropertiesCache::HeaderPair> cached;
-    if (early_http_props_.get(key, expected_etag, &cached)) {
-      materialize_from_pairs(cached);
-      return 0;
+    if (!bypass_cache) {
+      std::vector<EarlyHttpPropertiesCache::HeaderPair> cached;
+      if (early_http_props_.get(key, expected_etag, &cached)) {
+        materialize_from_pairs(cached);
+        return 0;
+      }
     }
     HttpResponse resp;
     int r = send_s3(HttpMethod::kHead, key, /*bucket_only=*/false, {}, {}, {},
                     nullptr, 0, 0, nullptr, /*allow_retry=*/true,
-                    /*allow_unsigned=*/false, cancel_token, &resp);
+                    /*allow_unsigned=*/false, cancel_token, &resp, 0, 0,
+                    nullptr, 0, S3SseScope::kObjectData);
     if (r < 0) return r;
     if (resp.status == 404) return 0;
     if (!resp.ok()) {
@@ -587,6 +627,18 @@ class S3Api final : public CloudApiBase {
                                      std::string_view key,
                                      bool require_echo = false);
 
+  // P46-4: Shared single-PUT helper unifying single-pass SHA-256 + checksum,
+  // StorageClass, mtime/btime, singleton ETag validation, and early_http_props_.
+  int execute_single_put_object(const std::string &item_id,
+                                const std::string &parent_id,
+                                std::string_view name, const std::string &key,
+                                const std::string &inline_body,
+                                UploadSource *src, uint64_t total,
+                                time_t ts_now,
+                                const CancelTokenPtr &cancel_token,
+                                const std::vector<HttpHeader> &preserved_hdrs,
+                                DriveItem *out);
+
   int upload_single_put(const std::string &item_id,
                         const std::string &parent_id, std::string_view name,
                         const std::string &key, UploadSource *src,
@@ -608,11 +660,12 @@ class S3Api final : public CloudApiBase {
                             std::string *etag_out,
                             PartChecksumInfo *csum_out = nullptr);
 
-  int complete_multipart(const std::string &key, const std::string &upload_id,
-                         const std::vector<std::string> &part_etags,
-                         const CancelTokenPtr &cancel_token,
-                         std::string *final_etag_out,
-                         const std::vector<PartChecksumInfo> *part_csums = nullptr);
+  int complete_multipart(
+      const std::string &key, const std::string &upload_id,
+      const std::vector<std::string> &part_etags,
+      const CancelTokenPtr &cancel_token, std::string *final_etag_out,
+      const std::vector<PartChecksumInfo> *part_csums = nullptr,
+      bool if_none_match = false);
 
   void abort_multipart(const std::string &key, const std::string &upload_id) {
     if (upload_id.empty()) return;
@@ -622,7 +675,7 @@ class S3Api final : public CloudApiBase {
     (void)send_s3(HttpMethod::kDelete, key, /*bucket_only=*/false,
                   {{"uploadId", upload_id}}, {}, {}, nullptr, 0, 0, nullptr,
                   /*allow_retry=*/false, /*allow_unsigned=*/false, nullptr,
-                  &resp);
+                  &resp, 0, 0, nullptr, 0, S3SseScope::kNone);
   }
 
   int upload_multipart(const std::string &item_id, const std::string &parent_id,
@@ -651,7 +704,8 @@ class S3Api final : public CloudApiBase {
       uint64_t total_size, std::string_view dst_name, std::string *etag_out,
       struct timespec *mtime_out,
       const std::vector<HttpHeader> *override_preserved = nullptr,
-      std::string_view src_etag = {});
+      std::string_view src_etag = {}, bool if_none_match = false,
+      RenameCopyEvidence *evidence_out = nullptr);
 
   // ICloudDriveApi low-level S3 MPU + UploadPartCopy hooks (P3-3).
   bool supports_multipart_copy() const override {
@@ -705,7 +759,8 @@ class S3Api final : public CloudApiBase {
                       const std::vector<HttpHeader> &extra_meta,
                       std::string *etag_out, struct timespec *mtime_out,
                       std::string_view src_etag = {},
-                      bool if_none_match = false);
+                      bool if_none_match = false,
+                      RenameCopyEvidence *evidence_out = nullptr);
 
   int delete_single_key(const std::string &key,
                         uint64_t shared_deadline_steady_us = 0);
@@ -801,18 +856,24 @@ class S3Api final : public CloudApiBase {
   bool cached_key_valid_ = false;
   uint64_t multipart_copy_threshold_ = kS3MaxSinglePutBytes;
   std::shared_ptr<HazardCredentialStore> creds_;
-  std::mutex cred_refresh_mu_;
-  std::condition_variable cred_refresh_cv_;
-  bool cred_refresh_in_flight_ = false;
-  uint64_t cred_refresh_gen_ = 0;
-  bool cred_refresh_last_ok_ = false;
-  std::string cred_refresh_last_err_;
-  std::mutex cred_bg_mu_;
-  std::condition_variable cred_bg_cv_;
-  bool cred_bg_stop_ = false;
-  std::thread cred_bg_th_;
-  std::atomic<time_t> next_cred_refresh_at_{0};
+  std::shared_ptr<CloudProviderShared::S3DynamicCredState> dyn_cred_state_;
+  bool dyn_cred_registered_ = false;
+  mutable std::mutex rename_ev_mu_;
+  bool has_last_rename_ev_ = false;
+  RenameCopyEvidence last_rename_ev_;
   EarlyHttpPropertiesCache early_http_props_;
+  struct SsecProbeContext {
+    std::mutex mu;
+    bool closed = false;
+    CancelTokenPtr cancel = std::make_shared<CancelToken>();
+    std::shared_ptr<IHttpTransport> transport;
+    CloudDriveConfig cfg;
+    std::vector<S3ParsedEndpoint> endpoints;
+    std::shared_ptr<HazardCredentialStore> creds;
+    std::shared_ptr<S3SseManager> sse_mgr;
+  };
+  std::shared_ptr<SsecProbeContext> ssec_probe_ctx_;
+  std::atomic<bool> ssec_recovery_owned_{false};
   std::shared_ptr<S3SseManager> sse_mgr_;
   std::atomic<int> versioning_check_result_{0};
   std::atomic<bool> root_probed_once_{false};

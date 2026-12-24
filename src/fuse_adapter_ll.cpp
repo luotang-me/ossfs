@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <fuse3/fuse_opt.h>
 #include <limits.h>
+#include <linux/fs.h>
 #include <photon/fs/filesystem.h>
 #include <photon/photon.h>
 #include <photon/thread/thread-pool.h>
@@ -56,6 +57,8 @@
 #include "common/numa_affinity.h"
 #include "common/posix_lock_manager.h"
 #include "fs/fs.h"
+#include "fs/mmap_node_table.h"
+#include "fs/premount_guard.h"
 #include "fuse_passthrough.h"
 #ifdef FUSE_CAP_OVER_IO_URING
 #include <fcntl.h>
@@ -67,7 +70,76 @@
 
 using OssFileSystem::Metric::MetricsType;
 
+#ifndef FS_IOC_GETFLAGS
+#define FS_IOC_GETFLAGS _IOR('f', 1, long)
+#endif
+#ifndef FS_IOC_GETVERSION
+#define FS_IOC_GETVERSION _IOR('v', 1, long)
+#endif
+#ifndef FS_IOC32_GETFLAGS
+#define FS_IOC32_GETFLAGS _IOR('f', 1, int)
+#endif
+#ifndef FS_IOC32_GETVERSION
+#define FS_IOC32_GETVERSION _IOR('v', 1, int)
+#endif
+#ifndef FUSE_IOCTL_UNRESTRICTED
+#define FUSE_IOCTL_UNRESTRICTED (1u << 1)
+#endif
+#ifndef FUSE_IOCTL_DIR
+#define FUSE_IOCTL_DIR (1u << 4)
+#endif
+
 static IFileSystemFuseLL *fuse_ll_fs = nullptr;
+static OssFileSystem::OssFs *g_fuse_ll_oss_fs = nullptr;
+
+// P47-4: Single relaxed atomic load fast-path for live FUSE premount guard
+// interception and bijective wire<->backend nodeid proxy translation.
+static inline OssFileSystem::PreMountGuardFs *active_premount_guard() {
+  if (__builtin_expect(g_fuse_ll_oss_fs != nullptr, 1)) {
+    auto &pmg = g_fuse_ll_oss_fs->premount_guard();
+    if (__builtin_expect(pmg.is_intercepting(), 0)) {
+      return &pmg;
+    }
+  }
+  return nullptr;
+}
+
+static inline bool premount_translate_in_or_reply(
+    fuse_req_t req, fuse_ino_t wire_ino, fuse_ino_t *backend_out,
+    OssFileSystem::PreMountGuardFs **pmg_out = nullptr) {
+  auto *pmg = active_premount_guard();
+  if (pmg_out) *pmg_out = pmg;
+  if (__builtin_expect(pmg == nullptr, 1)) {
+    *backend_out = wire_ino;
+    return true;
+  }
+  uint64_t bid = 0;
+  int tr = pmg->translate_in_nodeid(wire_ino, &bid);
+  if (tr != 0) {
+    fuse_reply_err(req, -tr);
+    return false;
+  }
+  *backend_out = static_cast<fuse_ino_t>(bid);
+  return true;
+}
+
+static inline void premount_translate_out_stat(
+    const OssFileSystem::PreMountGuardFs *pmg, struct stat *st) {
+  if (__builtin_expect(pmg != nullptr, 0) && st != nullptr &&
+      st->st_ino > OssFileSystem::PreMountGuardFs::kRootNodeId) {
+    st->st_ino = pmg->translate_out_nodeid(st->st_ino);
+  }
+}
+
+static inline void premount_translate_out_entry(
+    const OssFileSystem::PreMountGuardFs *pmg, struct fuse_entry_param *fe) {
+  if (__builtin_expect(pmg != nullptr, 0) && fe != nullptr) {
+    if (fe->ino > OssFileSystem::PreMountGuardFs::kRootNodeId) {
+      fe->ino = pmg->translate_out_nodeid(fe->ino);
+    }
+    premount_translate_out_stat(pmg, &fe->attr);
+  }
+}
 
 static FuseLLOptions fuse_options;
 
@@ -1330,6 +1402,7 @@ void set_fuse_ll_fs(IFileSystemFuseLL *fs) {
     g_async_forget_queue.stop_and_drain(/*permanent=*/true);
   }
   fuse_ll_fs = fs;
+  g_fuse_ll_oss_fs = dynamic_cast<OssFileSystem::OssFs *>(fs);
   g_async_forget_queue.bind_fs(fs);
   if (fuse_ll_fs) {
     fuse_ll_fs->set_passthrough_invalidation_callback(
@@ -1351,6 +1424,7 @@ struct readdir_ctx {
   size_t size = 0;
   size_t pos = 0;
   bool plus = false;
+  const OssFileSystem::PreMountGuardFs *pmg = nullptr;
   std::vector<uint64_t> plus_nodeids;
 };
 
@@ -1389,8 +1463,11 @@ static int dirent_filler(void *ctx, uint64_t nodeid, const char *name,
     struct fuse_entry_param e;
 
     memset(&e, 0, sizeof(e));
-    e.ino = nodeid;
+    e.ino = (c->pmg && nodeid > OssFileSystem::PreMountGuardFs::kRootNodeId)
+                ? c->pmg->translate_out_nodeid(nodeid)
+                : nodeid;
     e.attr = *stbuf;
+    premount_translate_out_stat(c->pmg, &e.attr);
     // P29 (NEW-P0-6): Name-only fallback entries (nodeid == 0) MUST carry zero
     // entry/attr TTL so the kernel never caches stale sizes or rolls back
     // concurrent O_APPEND offsets.
@@ -1408,6 +1485,7 @@ static int dirent_filler(void *ctx, uint64_t nodeid, const char *name,
         fuse_add_direntry_plus(c->req, c->buf + c->pos, left, name, &e, off);
   } else {
     struct stat stbuf_copy = *stbuf;
+    premount_translate_out_stat(c->pmg, &stbuf_copy);
     resolve_uid_gid_from_req(c->req, &stbuf_copy);
     needed = fuse_add_direntry(c->req, c->buf + c->pos, left, name, &stbuf_copy,
                                off);
@@ -1467,9 +1545,17 @@ static void ossfs2_init(void *userdata, struct fuse_conn_info *conn) {
     // SPLICE_F_MOVE is ignored by Linux kernels > 2.6.21.
   }
 
+#ifdef FUSE_CAP_PARALLEL_DIROPS
   if (fuse_cap_supported(conn, FUSE_CAP_PARALLEL_DIROPS)) {
     fuse_cap_set(conn, FUSE_CAP_PARALLEL_DIROPS);
   }
+#endif
+
+#ifdef FUSE_CAP_IOCTL_DIR
+  if (fuse_cap_supported(conn, FUSE_CAP_IOCTL_DIR)) {
+    fuse_cap_set(conn, FUSE_CAP_IOCTL_DIR);
+  }
+#endif
 
 #ifdef FUSE_CAP_SPLICE_READ
   if (fuse_cap_supported(conn, FUSE_CAP_SPLICE_READ)) {
@@ -1929,14 +2015,20 @@ static void ossfs2_destroy(void *userdata) {
 #endif
 }
 
+static inline void common_reply_entry_backend(fuse_req_t req,
+                                              struct fuse_entry_param *fe,
+                                              uint64_t backend_ino) {
+  // P29 (NEW-P0-6) + P47-4: Roll back kernel nlookup on ANY non-zero reply
+  // error using the real BACKEND nodeid (never the wire-translated ID).
+  if (fuse_reply_entry(req, fe) != 0 && backend_ino != 0) {
+    LOG_INFO("reply_entry failed/interrupted, forgetting inode `", backend_ino);
+    fuse_ll_fs->forget(backend_ino, 1);
+  }
+}
+
 static inline void common_reply_entry(fuse_req_t req,
                                       struct fuse_entry_param *fe) {
-  // P29 (NEW-P0-6): Roll back kernel nlookup on ANY non-zero reply error
-  // (e.g. -ENOENT interrupt, -EIO, -EPIPE, -ENODEV), not just -ENOENT.
-  if (fuse_reply_entry(req, fe) != 0 && fe->ino != 0) {
-    LOG_INFO("reply_entry failed/interrupted, forgetting inode `", fe->ino);
-    fuse_ll_fs->forget(fe->ino, 1);
-  }
+  common_reply_entry_backend(req, fe, fe ? fe->ino : 0);
 }
 
 static void ossfs2_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
@@ -1944,10 +2036,48 @@ static void ossfs2_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
   record_fuse_req_transport(req);
   LOG_DEBUG("LOOKUP. pid: `, parent: `, name: `", get_pid(req), parent, name);
 
+  OssFileSystem::PreMountGuardFs *pmg = active_premount_guard();
+  fuse_ino_t backend_parent = parent;
+  if (__builtin_expect(pmg != nullptr, 0)) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_err(req, EAGAIN);
+      return;
+    }
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive) {
+      OssFileSystem::PreMountGuardFs::PlaceholderDir dir;
+      int pr = pmg->lookup_placeholder(
+          parent, name ? std::string_view(name) : std::string_view(), &dir);
+      if (pr < 0) {
+        fuse_reply_err(req, -pr);
+        return;
+      }
+      struct fuse_entry_param fe {};
+      fe.ino = dir.wire_nodeid;
+      pr = pmg->getattr_placeholder(dir.wire_nodeid, &fe.attr);
+      if (pr < 0) {
+        fuse_reply_err(req, -pr);
+        return;
+      }
+      resolve_uid_gid_from_req(req, &fe.attr);
+      fe.attr_timeout = fuse_options.attr_timeout;
+      fe.entry_timeout = fuse_options.entry_timeout;
+      fuse_reply_entry(req, &fe);
+      return;
+    }
+    uint64_t bp = 0;
+    int tr = pmg->translate_in_nodeid(parent, &bp);
+    if (tr != 0) {
+      fuse_reply_err(req, -tr);
+      return;
+    }
+    backend_parent = static_cast<fuse_ino_t>(bp);
+  }
+
   if (__builtin_expect(OssFileSystem::has_fuse_metadata_filters(), 0)) {
     const struct fuse_ctx *fctx = fuse_req_ctx(req);
     auto dec = OssFileSystem::run_fuse_lookup_filters(
-        parent, name ? std::string_view(name) : std::string_view(),
+        backend_parent, name ? std::string_view(name) : std::string_view(),
         fctx ? fctx->uid : 0, fctx ? fctx->gid : 0);
     if (dec.action == OssFileSystem::FuseFilterAction::kDeny) {
       if (dec.err == ENOENT && fuse_options.negative_timeout > 0) {
@@ -1961,19 +2091,23 @@ static void ossfs2_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
       return;
     }
   }
-  auto run_lookup = [req, parent, name_copy = std::string(name ? name : "")]() {
+  auto run_lookup = [req, backend_parent, pmg,
+                     name_copy = std::string(name ? name : "")]() {
     ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kLookup);
     DECLARE_METRIC_LATENCY(lookup, MetricsType::kFsMetrics);
     struct fuse_entry_param fe;
     memset(&fe, 0, sizeof(fe));
-    int r = fuse_ll_fs->lookup(parent, name_copy.c_str(), &fe.ino, &fe.attr);
-    cb_guard.set_outcome(fe.ino ? fe.ino : parent,
+    int r = fuse_ll_fs->lookup(backend_parent, name_copy.c_str(), &fe.ino,
+                               &fe.attr);
+    const uint64_t backend_ino = fe.ino;
+    cb_guard.set_outcome(backend_ino ? backend_ino : backend_parent,
                          static_cast<uint64_t>(fe.attr.st_size), r, name_copy);
     if (r == 0) {
       resolve_uid_gid_from_req(req, &fe.attr);
+      premount_translate_out_entry(pmg, &fe);
       fe.attr_timeout = fuse_options.attr_timeout;
       fe.entry_timeout = fuse_options.entry_timeout;
-      common_reply_entry(req, &fe);
+      common_reply_entry_backend(req, &fe, backend_ino);
     } else {
       // TODO: optimize for cases we want to return ENOENT immediately.
       if (r == -ENOENT && fuse_options.negative_timeout > 0) {
@@ -1997,7 +2131,8 @@ static void ossfs2_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
   };
   dispatch_meta_op(req, fuse_cb_guard,
                    OssFileSystem::MountpointQosController::Dim::kMetaReadIops,
-                   std::move(run_lookup), static_cast<uint64_t>(parent));
+                   std::move(run_lookup),
+                   static_cast<uint64_t>(backend_parent));
 }
 
 static void ossfs2_forget(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup) {
@@ -2005,16 +2140,32 @@ static void ossfs2_forget(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup) {
   LOG_DEBUG("FORGET. pid: `, nodeid: `, nlookup: `", get_pid(req), ino,
             nlookup);
 
+  fuse_ino_t backend_ino = ino;
+  if (auto *pmg = active_premount_guard()) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive ||
+        phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_none(req);
+      return;
+    }
+    uint64_t bid = 0;
+    if (pmg->translate_in_nodeid(ino, &bid) != 0) {
+      fuse_reply_none(req);
+      return;
+    }
+    backend_ino = static_cast<fuse_ino_t>(bid);
+  }
+
   DECLARE_METRIC_LATENCY(forget, MetricsType::kFsMetrics);
 #ifdef FUSE_CAP_PASSTHROUGH
   if (g_passthrough_active.load(std::memory_order_relaxed)) {
-    g_passthrough_tracker.evict_idle_inode(ino, [req](int32_t bid) {
+    g_passthrough_tracker.evict_idle_inode(backend_ino, [req](int32_t bid) {
       if (bid > 0) fuse_passthrough_close(req, bid);
     });
   }
 #endif
-  if (!g_async_forget_queue.enqueue(ino, nlookup)) {
-    fuse_ll_fs->forget(ino, nlookup);
+  if (!g_async_forget_queue.enqueue(backend_ino, nlookup)) {
+    fuse_ll_fs->forget(backend_ino, nlookup);
   }
   fuse_reply_none(req);
 }
@@ -2023,6 +2174,40 @@ static void ossfs2_forget_multi(fuse_req_t req, size_t count,
                                 struct fuse_forget_data *forgets) {
   ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("FORGET_MULTI. pid: `, count: `", get_pid(req), count);
+
+  if (auto *pmg = active_premount_guard()) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive ||
+        phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_none(req);
+      return;
+    }
+    std::vector<struct fuse_forget_data> translated;
+    translated.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      uint64_t bid = 0;
+      if (pmg->translate_in_nodeid(forgets[i].ino, &bid) == 0) {
+        struct fuse_forget_data fd = forgets[i];
+        fd.ino = static_cast<fuse_ino_t>(bid);
+        translated.push_back(fd);
+      }
+    }
+    DECLARE_METRIC_LATENCY(forget, MetricsType::kFsMetrics);
+#ifdef FUSE_CAP_PASSTHROUGH
+    if (g_passthrough_active.load(std::memory_order_relaxed)) {
+      for (const auto &fd : translated) {
+        g_passthrough_tracker.evict_idle_inode(fd.ino, [req](int32_t bid) {
+          if (bid > 0) fuse_passthrough_close(req, bid);
+        });
+      }
+    }
+#endif
+    if (!translated.empty()) {
+      g_async_forget_queue.enqueue_batch(translated.data(), translated.size());
+    }
+    fuse_reply_none(req);
+    return;
+  }
 
   DECLARE_METRIC_LATENCY(forget, MetricsType::kFsMetrics);
 #ifdef FUSE_CAP_PASSTHROUGH
@@ -2047,10 +2232,38 @@ static void ossfs2_getattr(fuse_req_t req, fuse_ino_t ino,
   record_fuse_req_transport(req);
   LOG_DEBUG("GETATTR. pid: `, ino: `", get_pid(req), ino);
 
+  OssFileSystem::PreMountGuardFs *pmg = active_premount_guard();
+  fuse_ino_t backend_ino = ino;
+  if (__builtin_expect(pmg != nullptr, 0)) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_err(req, EAGAIN);
+      return;
+    }
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive) {
+      struct stat stbuf {};
+      int pr = pmg->getattr_placeholder(ino, &stbuf);
+      if (pr == 0) {
+        resolve_uid_gid_from_req(req, &stbuf);
+        fuse_reply_attr(req, &stbuf, fuse_options.attr_timeout);
+      } else {
+        fuse_reply_err(req, -pr);
+      }
+      return;
+    }
+    uint64_t bid = 0;
+    int tr = pmg->translate_in_nodeid(ino, &bid);
+    if (tr != 0) {
+      fuse_reply_err(req, -tr);
+      return;
+    }
+    backend_ino = static_cast<fuse_ino_t>(bid);
+  }
+
   if (__builtin_expect(OssFileSystem::has_fuse_metadata_filters(), 0)) {
     const struct fuse_ctx *fctx = fuse_req_ctx(req);
     auto dec = OssFileSystem::run_fuse_getattr_filters(
-        ino, fctx ? fctx->uid : 0, fctx ? fctx->gid : 0);
+        backend_ino, fctx ? fctx->uid : 0, fctx ? fctx->gid : 0);
     if (dec.action == OssFileSystem::FuseFilterAction::kDeny) {
       fuse_reply_err(req, dec.err > 0 ? dec.err : EACCES);
       return;
@@ -2065,15 +2278,16 @@ static void ossfs2_getattr(fuse_req_t req, fuse_ino_t ino,
       return;
     }
   }
-  auto run_getattr = [req, ino]() {
+  auto run_getattr = [req, backend_ino, pmg]() {
     ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kGetattr);
     DECLARE_METRIC_LATENCY(getattr, MetricsType::kFsMetrics);
     struct stat stbuf;
     memset(&stbuf, 0, sizeof(stbuf));
-    int r = fuse_ll_fs->getattr(ino, &stbuf);
-    cb_guard.set_outcome(ino, static_cast<uint64_t>(stbuf.st_size), r);
+    int r = fuse_ll_fs->getattr(backend_ino, &stbuf);
+    cb_guard.set_outcome(backend_ino, static_cast<uint64_t>(stbuf.st_size), r);
     if (r == 0) {
       resolve_uid_gid_from_req(req, &stbuf);
+      premount_translate_out_stat(pmg, &stbuf);
       fuse_reply_attr(req, &stbuf, fuse_options.attr_timeout);
     } else {
       fuse_reply_err(req, -r);
@@ -2092,6 +2306,45 @@ static void ossfs2_statx(fuse_req_t req, fuse_ino_t ino, int flags, int mask,
   (void)mask;
   LOG_DEBUG("STATX. pid: `, ino: `, flags: `, mask: `", get_pid(req), ino,
             flags, mask);
+
+  OssFileSystem::PreMountGuardFs *pmg = active_premount_guard();
+  fuse_ino_t backend_ino = ino;
+  if (__builtin_expect(pmg != nullptr, 0)) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_err(req, EAGAIN);
+      return;
+    }
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive) {
+      struct stat stbuf {};
+      int pr = pmg->getattr_placeholder(ino, &stbuf);
+      if (pr != 0) {
+        fuse_reply_err(req, -pr);
+        return;
+      }
+      resolve_uid_gid_from_req(req, &stbuf);
+      struct statx stx {};
+      stx.stx_mask = STATX_BASIC_STATS;
+      stx.stx_blksize = static_cast<uint32_t>(stbuf.st_blksize);
+      stx.stx_nlink = static_cast<uint32_t>(stbuf.st_nlink);
+      stx.stx_uid = stbuf.st_uid;
+      stx.stx_gid = stbuf.st_gid;
+      stx.stx_mode = static_cast<uint16_t>(stbuf.st_mode);
+      stx.stx_ino = stbuf.st_ino;
+      stx.stx_size = static_cast<uint64_t>(stbuf.st_size);
+      stx.stx_blocks = static_cast<uint64_t>(stbuf.st_blocks);
+      fuse_reply_statx(req, 0, &stx, fuse_options.attr_timeout);
+      return;
+    }
+    uint64_t bid = 0;
+    int tr = pmg->translate_in_nodeid(ino, &bid);
+    if (tr != 0) {
+      fuse_reply_err(req, -tr);
+      return;
+    }
+    backend_ino = static_cast<fuse_ino_t>(bid);
+  }
+
   if (fi != nullptr && fi->fh != 0) {
     bool dead_fh = false;
     (void)resolve_fuse_fh(fi->fh, &dead_fh);
@@ -2104,27 +2357,28 @@ static void ossfs2_statx(fuse_req_t req, fuse_ino_t ino, int flags, int mask,
   if (__builtin_expect(OssFileSystem::has_fuse_metadata_filters(), 0)) {
     const struct fuse_ctx *fctx = fuse_req_ctx(req);
     auto dec = OssFileSystem::run_fuse_getattr_filters(
-        ino, fctx ? fctx->uid : 0, fctx ? fctx->gid : 0);
+        backend_ino, fctx ? fctx->uid : 0, fctx ? fctx->gid : 0);
     if (dec.action == OssFileSystem::FuseFilterAction::kDeny) {
       fuse_reply_err(req, dec.err > 0 ? dec.err : EACCES);
       return;
     }
   }
-  auto run_statx = [req, ino, flags]() {
+  auto run_statx = [req, backend_ino, flags, pmg]() {
     ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kStatx);
     DECLARE_METRIC_LATENCY(getattr, MetricsType::kFsMetrics);
     struct stat stbuf {};
     struct timespec btime {};
     bool has_btime = false;
     const bool dont_sync = (flags & AT_STATX_DONT_SYNC) != 0;
-    int r =
-        fuse_ll_fs->getattr_statx(ino, &stbuf, dont_sync, &btime, &has_btime);
+    int r = fuse_ll_fs->getattr_statx(backend_ino, &stbuf, dont_sync, &btime,
+                                      &has_btime);
     if (r != 0) {
       fuse_reply_err(req, -r);
       return;
     }
 
     resolve_uid_gid_from_req(req, &stbuf);
+    premount_translate_out_stat(pmg, &stbuf);
     struct statx stx {};
     stx.stx_mask = STATX_BASIC_STATS | (has_btime ? STATX_BTIME : 0U);
     stx.stx_blksize = static_cast<uint32_t>(stbuf.st_blksize);
@@ -2167,6 +2421,11 @@ static void ossfs2_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
     fuse_reply_err(req, EROFS);
     return;
   }
+  OssFileSystem::PreMountGuardFs *pmg = nullptr;
+  fuse_ino_t backend_ino = ino;
+  if (!premount_translate_in_or_reply(req, ino, &backend_ino, &pmg)) {
+    return;
+  }
 
   const struct fuse_ctx *ctx = fuse_req_ctx(req);
   const uid_t req_uid = ctx ? ctx->uid : 0;
@@ -2177,8 +2436,8 @@ static void ossfs2_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
   struct fuse_file_info fi_val {};
   if (has_fi) fi_val = *fi;
 
-  auto run_setattr = [req, ino, attr_val, to_set, has_fi, fi_val, req_uid,
-                      req_gid]() mutable {
+  auto run_setattr = [req, backend_ino, pmg, attr_val, to_set, has_fi, fi_val,
+                      req_uid, req_gid]() mutable {
     ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kSetattr);
     DECLARE_METRIC_LATENCY(setattr, MetricsType::kFsMetrics);
     struct fuse_file_info *fi_to_pass = nullptr;
@@ -2187,7 +2446,7 @@ static void ossfs2_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
         bool dead_fh = false;
         void *real_fh = resolve_fuse_fh(fi_val.fh, &dead_fh);
         if (dead_fh) {
-          cb_guard.set_outcome(ino, 0, -ESTALE);
+          cb_guard.set_outcome(backend_ino, 0, -ESTALE);
           fuse_reply_err(req, ESTALE);
           return;
         }
@@ -2195,19 +2454,21 @@ static void ossfs2_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
       }
       fi_to_pass = &fi_val;
     }
-    int r = fuse_ll_fs->setattr(ino, &attr_val, to_set, fi_to_pass, req_uid,
-                                req_gid);
-    cb_guard.set_outcome(ino, static_cast<uint64_t>(attr_val.st_size), r);
+    int r = fuse_ll_fs->setattr(backend_ino, &attr_val, to_set, fi_to_pass,
+                                req_uid, req_gid);
+    cb_guard.set_outcome(backend_ino, static_cast<uint64_t>(attr_val.st_size),
+                         r);
     if (r == 0) {
 #ifdef FUSE_CAP_PASSTHROUGH
       if ((to_set & FUSE_SET_ATTR_SIZE) &&
           g_passthrough_active.load(std::memory_order_relaxed)) {
-        g_passthrough_tracker.invalidate_inode(ino, [req](int32_t bid) {
+        g_passthrough_tracker.invalidate_inode(backend_ino, [req](int32_t bid) {
           if (bid > 0) fuse_passthrough_close(req, bid);
         });
       }
 #endif
       resolve_uid_gid_from_req(req, &attr_val);
+      premount_translate_out_stat(pmg, &attr_val);
       fuse_reply_attr(req, &attr_val, fuse_options.attr_timeout);
     } else {
       fuse_reply_err(req, -r);
@@ -2226,6 +2487,9 @@ static void ossfs2_fallocate(fuse_req_t req, fuse_ino_t ino, int mode,
             get_pid(req), ino, OCT(mode), offset, length);
   if (OssFileSystem::MountpointQosController::global().is_data_write_disabled()) {
     fuse_reply_err(req, EROFS);
+    return;
+  }
+  if (!premount_translate_in_or_reply(req, ino, &ino)) {
     return;
   }
 
@@ -2251,6 +2515,9 @@ static void ossfs2_fallocate(fuse_req_t req, fuse_ino_t ino, int mode,
 static void ossfs2_readlink(fuse_req_t req, fuse_ino_t ino) {
   ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("READLINK. pid: `, ino: `", get_pid(req), ino);
+  if (!premount_translate_in_or_reply(req, ino, &ino)) {
+    return;
+  }
 
   DECLARE_METRIC_LATENCY(readlink, MetricsType::kFsMetrics);
   char buf[PATH_MAX + 1] = {0};
@@ -2263,6 +2530,83 @@ static void ossfs2_readlink(fuse_req_t req, fuse_ino_t ino) {
 
   fuse_reply_err(req, -r);
 }
+
+// P45-11: Native `/dev/fuse` OpLog lifecycle guard wiring lookup -> ready ->
+// exec -> done -> fuse_reply_* -> mark_reclaimable (strictly AFTER reply!).
+constexpr uint32_t kNativeFuseOpSymlink = 6;
+constexpr uint32_t kNativeFuseOpMknod = 8;
+constexpr uint32_t kNativeFuseOpMkdir = 9;
+constexpr uint32_t kNativeFuseOpUnlink = 10;
+constexpr uint32_t kNativeFuseOpRmdir = 11;
+constexpr uint32_t kNativeFuseOpRename = 12;
+constexpr uint32_t kNativeFuseOpLink = 13;
+constexpr uint32_t kNativeFuseOpCreate = 35;
+constexpr uint32_t kNativeFuseOpRename2 = 45;
+
+static uint64_t native_fuse_oplog_unique(fuse_req_t /*req*/) {
+  // libfuse3 does not expose fuse_req_unique(); avoid pointer-value reuse
+  // collisions across recycled fuse_req/ring entries via a monotonic sequence.
+  static std::atomic<uint64_t> seq{1};
+  return (1ULL << 62) | seq.fetch_add(1, std::memory_order_relaxed);
+}
+
+class NativeFuseOplogGuard {
+ public:
+  NativeFuseOplogGuard(fuse_req_t req, uint32_t opcode, uint64_t nodeid,
+                       uint32_t slot_id = 0)
+      : opcode_(opcode), slot_id_(slot_id) {
+    oss_fs_ = dynamic_cast<OssFileSystem::OssFs *>(fuse_ll_fs);
+    if (!oss_fs_) return;
+    const bool open =
+        (oss_fs_->oplog_store() && oss_fs_->oplog_store()->is_open()) ||
+        (oss_fs_->mmap_node_table() != nullptr);
+    if (!open) {
+      oss_fs_ = nullptr;
+      return;
+    }
+    unique_ = native_fuse_oplog_unique(req);
+    active_ = true;
+    if (oss_fs_->dedup_fuse_oplog_lookup(unique_, opcode_, &prior_, slot_id_)) {
+      if (prior_.state == OssFileSystem::OplogState::kDone) {
+        dedup_done_ = true;
+      }
+    } else {
+      (void)oss_fs_->record_fuse_oplog_ready(unique_, opcode_, nodeid, 0,
+                                             &oplog_slot_, slot_id_);
+    }
+  }
+
+  bool dedup_done() const { return dedup_done_; }
+  const OssFileSystem::DoneOplogMap::ResultEntry &prior() const {
+    return prior_;
+  }
+
+  void record_done(int32_t err, uint64_t nodeid, uint64_t generation = 0) {
+    if (!active_ || done_recorded_) return;
+    oss_fs_->record_fuse_oplog_done(unique_, opcode_, err, nodeid, generation,
+                                    oplog_slot_, slot_id_);
+    done_recorded_ = true;
+  }
+
+  void mark_reclaimable() {
+    if (!active_ || reclaimable_marked_) return;
+    oss_fs_->mark_fuse_oplog_reclaimable(unique_, opcode_, oplog_slot_,
+                                         slot_id_);
+    reclaimable_marked_ = true;
+  }
+
+ private:
+  OssFileSystem::OssFs *oss_fs_ = nullptr;
+  uint64_t unique_ = 0;
+  uint32_t opcode_ = 0;
+  uint32_t slot_id_ = 0;
+  uint32_t oplog_slot_ = UINT32_MAX;
+  OssFileSystem::DoneOplogMap::ResultEntry prior_{};
+  bool active_ = false;
+  bool dedup_done_ = false;
+  bool done_recorded_ = false;
+  bool reclaimable_marked_ = false;
+};
 
 static void ossfs2_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name,
                          mode_t mode) {
@@ -2280,25 +2624,72 @@ static void ossfs2_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name,
   const uid_t req_uid = ctx ? ctx->uid : 0;
   const gid_t req_gid = ctx ? ctx->gid : 0;
   const mode_t req_umask = ctx ? ctx->umask : 0;
-  std::string name_str(name ? name : "");
 
-  auto run_mkdir = [req, parent, name_str = std::move(name_str), mode, req_uid,
-                    req_gid, req_umask]() {
-    ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kMkdir);
-    DECLARE_METRIC_LATENCY(mkdir, MetricsType::kFsMetrics);
-    struct fuse_entry_param fe;
-    memset(&fe, 0, sizeof(fe));
-    int r = fuse_ll_fs->mkdir(parent, name_str, mode, req_uid, req_gid,
-                              req_umask, &fe.ino, &fe.attr);
-    cb_guard.set_outcome(fe.ino ? fe.ino : parent, 0, r, name_str);
-    if (r == 0) {
+  OssFileSystem::PreMountGuardFs *pmg = active_premount_guard();
+  fuse_ino_t backend_parent = parent;
+  if (__builtin_expect(pmg != nullptr, 0)) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_err(req, EAGAIN);
+      return;
+    }
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive) {
+      uint64_t wire_ino = 0;
+      const mode_t eff_mode = (mode & ~req_umask) & 07777;
+      int pr = pmg->mkdir_placeholder(
+          parent, name ? std::string_view(name) : std::string_view(), eff_mode,
+          &wire_ino);
+      if (pr < 0) {
+        fuse_reply_err(req, -pr);
+        return;
+      }
+      struct fuse_entry_param fe {};
+      fe.ino = wire_ino;
+      pr = pmg->getattr_placeholder(wire_ino, &fe.attr);
+      if (pr < 0) {
+        fuse_reply_err(req, -pr);
+        return;
+      }
       resolve_uid_gid_from_req(req, &fe.attr);
       fe.attr_timeout = fuse_options.attr_timeout;
       fe.entry_timeout = fuse_options.entry_timeout;
-      common_reply_entry(req, &fe);
+      fuse_reply_entry(req, &fe);
+      return;
+    }
+    uint64_t bp = 0;
+    int tr = pmg->translate_in_nodeid(parent, &bp);
+    if (tr != 0) {
+      fuse_reply_err(req, -tr);
+      return;
+    }
+    backend_parent = static_cast<fuse_ino_t>(bp);
+  }
+
+  std::string name_str(name ? name : "");
+
+  auto run_mkdir = [req, backend_parent, pmg, name_str = std::move(name_str),
+                    mode, req_uid, req_gid, req_umask]() {
+    ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kMkdir);
+    DECLARE_METRIC_LATENCY(mkdir, MetricsType::kFsMetrics);
+    NativeFuseOplogGuard oplog(req, kNativeFuseOpMkdir, backend_parent);
+    struct fuse_entry_param fe;
+    memset(&fe, 0, sizeof(fe));
+    int r = fuse_ll_fs->mkdir(backend_parent, name_str, mode, req_uid, req_gid,
+                              req_umask, &fe.ino, &fe.attr);
+    const uint64_t backend_ino = fe.ino;
+    oplog.record_done(r, r == 0 ? backend_ino : backend_parent, fe.generation);
+    cb_guard.set_outcome(backend_ino ? backend_ino : backend_parent, 0, r,
+                         name_str);
+    if (r == 0) {
+      resolve_uid_gid_from_req(req, &fe.attr);
+      premount_translate_out_entry(pmg, &fe);
+      fe.attr_timeout = fuse_options.attr_timeout;
+      fe.entry_timeout = fuse_options.entry_timeout;
+      common_reply_entry_backend(req, &fe, backend_ino);
     } else {
       fuse_reply_err(req, -r);
     }
+    oplog.mark_reclaimable();
   };
   dispatch_meta_op(req, fuse_cb_guard,
                    OssFileSystem::MountpointQosController::Dim::kMetaWriteIops,
@@ -2315,8 +2706,13 @@ static void ossfs2_mknod(fuse_req_t req, fuse_ino_t parent, const char *name,
     fuse_reply_err(req, EROFS);
     return;
   }
+  OssFileSystem::PreMountGuardFs *pmg = nullptr;
+  if (!premount_translate_in_or_reply(req, parent, &parent, &pmg)) {
+    return;
+  }
 
   DECLARE_METRIC_LATENCY(mknod, MetricsType::kFsMetrics);
+  NativeFuseOplogGuard oplog(req, kNativeFuseOpMknod, parent);
   struct fuse_entry_param fe;
   memset(&fe, 0, sizeof(fe));
 
@@ -2329,15 +2725,19 @@ static void ossfs2_mknod(fuse_req_t req, fuse_ino_t parent, const char *name,
   }
   int r = fuse_ll_fs->mknod(parent, name, eff_mode, ctx ? ctx->uid : 0,
                             ctx ? ctx->gid : 0, &fe.ino, &fe.attr, rdev);
+  const uint64_t backend_ino = fe.ino;
+  oplog.record_done(r, r == 0 ? backend_ino : parent, fe.generation);
 
   if (r == 0) {
     resolve_uid_gid_from_req(req, &fe.attr);
+    premount_translate_out_entry(pmg, &fe);
     fe.attr_timeout = fuse_options.attr_timeout;
     fe.entry_timeout = fuse_options.entry_timeout;
-    common_reply_entry(req, &fe);
+    common_reply_entry_backend(req, &fe, backend_ino);
   } else {
     fuse_reply_err(req, -r);
   }
+  oplog.mark_reclaimable();
 }
 
 static void ossfs2_path_interrupt_cb(fuse_req_t /*req*/, void *data) {
@@ -2354,6 +2754,9 @@ static void ossfs2_unlink(fuse_req_t req, fuse_ino_t parent, const char *name) {
     fuse_reply_err(req, EROFS);
     return;
   }
+  if (!premount_translate_in_or_reply(req, parent, &parent)) {
+    return;
+  }
 
   const struct fuse_ctx *ctx = fuse_req_ctx(req);
   const uid_t req_uid = ctx ? ctx->uid : 0;
@@ -2364,18 +2767,25 @@ static void ossfs2_unlink(fuse_req_t req, fuse_ino_t parent, const char *name) {
                      req_gid]() {
     ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kUnlink);
     DECLARE_METRIC_LATENCY(unlink, MetricsType::kFsMetrics);
-    auto cancel_tok = std::make_shared<OssFileSystem::FuseInterruptToken>();
-    if (fuse_req_interrupted(req)) cancel_tok->cancel();
-    fuse_req_interrupt_func(req, ossfs2_path_interrupt_cb, cancel_tok.get());
+    NativeFuseOplogGuard oplog(req, kNativeFuseOpUnlink, parent);
     int r = 0;
-    {
-      OssFileSystem::FuseInterruptRegistry::ScopedCurrentToken tok_guard(
-          cancel_tok);
-      r = fuse_ll_fs->unlink(parent, name_str, req_uid, req_gid);
+    if (oplog.dedup_done()) {
+      r = oplog.prior().err;
+    } else {
+      auto cancel_tok = std::make_shared<OssFileSystem::FuseInterruptToken>();
+      if (fuse_req_interrupted(req)) cancel_tok->cancel();
+      fuse_req_interrupt_func(req, ossfs2_path_interrupt_cb, cancel_tok.get());
+      {
+        OssFileSystem::FuseInterruptRegistry::ScopedCurrentToken tok_guard(
+            cancel_tok);
+        r = fuse_ll_fs->unlink(parent, name_str, req_uid, req_gid);
+      }
+      fuse_req_interrupt_func(req, nullptr, nullptr);
+      oplog.record_done(r, parent, 0);
     }
-    fuse_req_interrupt_func(req, nullptr, nullptr);
     cb_guard.set_outcome(parent, 0, r, name_str);
     fuse_reply_err(req, -r);
+    oplog.mark_reclaimable();
   };
   dispatch_meta_op(req, fuse_cb_guard,
                    OssFileSystem::MountpointQosController::Dim::kMetaWriteIops,
@@ -2392,13 +2802,42 @@ static void ossfs2_rmdir(fuse_req_t req, fuse_ino_t parent, const char *name) {
     return;
   }
 
+  if (auto *pmg = active_premount_guard()) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_err(req, EAGAIN);
+      return;
+    }
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive) {
+      int pr = pmg->rmdir_placeholder(
+          parent, name ? std::string_view(name) : std::string_view());
+      fuse_reply_err(req, -pr);
+      return;
+    }
+    uint64_t bp = 0;
+    int tr = pmg->translate_in_nodeid(parent, &bp);
+    if (tr != 0) {
+      fuse_reply_err(req, -tr);
+      return;
+    }
+    parent = static_cast<fuse_ino_t>(bp);
+  }
+
   std::string name_str(name ? name : "");
   auto run_rmdir = [req, parent, name_str = std::move(name_str)]() {
     ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kRmdir);
     DECLARE_METRIC_LATENCY(rmdir, MetricsType::kFsMetrics);
-    int r = fuse_ll_fs->rmdir(parent, name_str);
+    NativeFuseOplogGuard oplog(req, kNativeFuseOpRmdir, parent);
+    int r = 0;
+    if (oplog.dedup_done()) {
+      r = oplog.prior().err;
+    } else {
+      r = fuse_ll_fs->rmdir(parent, name_str);
+      oplog.record_done(r, parent, 0);
+    }
     cb_guard.set_outcome(parent, 0, r, name_str);
     fuse_reply_err(req, -r);
+    oplog.mark_reclaimable();
   };
   dispatch_meta_op(req, fuse_cb_guard,
                    OssFileSystem::MountpointQosController::Dim::kMetaWriteIops,
@@ -2415,21 +2854,30 @@ static void ossfs2_symlink(fuse_req_t req, const char *link, fuse_ino_t parent,
     fuse_reply_err(req, EROFS);
     return;
   }
+  OssFileSystem::PreMountGuardFs *pmg = nullptr;
+  if (!premount_translate_in_or_reply(req, parent, &parent, &pmg)) {
+    return;
+  }
 
   DECLARE_METRIC_LATENCY(symlink, MetricsType::kFsMetrics);
+  NativeFuseOplogGuard oplog(req, kNativeFuseOpSymlink, parent);
   struct fuse_entry_param fe;
   memset(&fe, 0, sizeof(fe));
   const struct fuse_ctx *ctx = fuse_req_ctx(req);
   int r = fuse_ll_fs->symlink(parent, name, link, ctx->uid, ctx->gid, &fe.ino,
                               &fe.attr);
+  const uint64_t backend_ino = fe.ino;
+  oplog.record_done(r, r == 0 ? backend_ino : parent, fe.generation);
   if (r == 0) {
     resolve_uid_gid_from_req(req, &fe.attr);
+    premount_translate_out_entry(pmg, &fe);
     fe.attr_timeout = fuse_options.attr_timeout;
     fe.entry_timeout = fuse_options.entry_timeout;
-    common_reply_entry(req, &fe);
+    common_reply_entry_backend(req, &fe, backend_ino);
   } else {
     fuse_reply_err(req, -r);
   }
+  oplog.mark_reclaimable();
 }
 
 static void ossfs2_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
@@ -2442,6 +2890,10 @@ static void ossfs2_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
     fuse_reply_err(req, EROFS);
     return;
   }
+  if (!premount_translate_in_or_reply(req, parent, &parent) ||
+      !premount_translate_in_or_reply(req, newparent, &newparent)) {
+    return;
+  }
   LOG_DEBUG(
       "RENAME. pid: `, parent: `, name: `, newparent: `, newname: `, flags: `",
       get_pid(req), parent, name, newparent, newname, flags);
@@ -2452,18 +2904,27 @@ static void ossfs2_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
                      new_name = std::move(new_name), flags]() {
     ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kRename);
     DECLARE_METRIC_LATENCY(rename, MetricsType::kFsMetrics);
-    auto cancel_tok = std::make_shared<OssFileSystem::FuseInterruptToken>();
-    if (fuse_req_interrupted(req)) cancel_tok->cancel();
-    fuse_req_interrupt_func(req, ossfs2_path_interrupt_cb, cancel_tok.get());
+    const uint32_t rename_op =
+        (flags != 0) ? kNativeFuseOpRename2 : kNativeFuseOpRename;
+    NativeFuseOplogGuard oplog(req, rename_op, parent);
     int r = 0;
-    {
-      OssFileSystem::FuseInterruptRegistry::ScopedCurrentToken tok_guard(
-          cancel_tok);
-      r = fuse_ll_fs->rename(parent, old_name, newparent, new_name, flags);
+    if (oplog.dedup_done()) {
+      r = oplog.prior().err;
+    } else {
+      auto cancel_tok = std::make_shared<OssFileSystem::FuseInterruptToken>();
+      if (fuse_req_interrupted(req)) cancel_tok->cancel();
+      fuse_req_interrupt_func(req, ossfs2_path_interrupt_cb, cancel_tok.get());
+      {
+        OssFileSystem::FuseInterruptRegistry::ScopedCurrentToken tok_guard(
+            cancel_tok);
+        r = fuse_ll_fs->rename(parent, old_name, newparent, new_name, flags);
+      }
+      fuse_req_interrupt_func(req, nullptr, nullptr);
+      oplog.record_done(r, parent, 0);
     }
-    fuse_req_interrupt_func(req, nullptr, nullptr);
     cb_guard.set_outcome(parent, 0, r, old_name);
     fuse_reply_err(req, -r);
+    oplog.mark_reclaimable();
   };
   dispatch_meta_op(req, fuse_cb_guard,
                    OssFileSystem::MountpointQosController::Dim::kMetaWriteIops,
@@ -2483,6 +2944,10 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
     fuse_reply_err(req, EROFS);
     return;
   }
+  OssFileSystem::PreMountGuardFs *pmg = nullptr;
+  if (!premount_translate_in_or_reply(req, parent, &parent, &pmg)) {
+    return;
+  }
 
   const struct fuse_ctx *ctx = fuse_req_ctx(req);
   const uid_t req_uid = ctx ? ctx->uid : 0;
@@ -2493,10 +2958,11 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
   // Offloading CREATE to g_uring_meta_pool prevents self-deadlock when
   // wait_for_passthrough_drain() awaits a FUSE_RELEASE queued on the same
   // fuse-ring-* thread (H3).
-  auto run_create = [req, parent, name_str = std::move(name_str), mode,
+  auto run_create = [req, parent, pmg, name_str = std::move(name_str), mode,
                      fi_val = *fi, req_uid, req_gid, req_umask]() mutable {
     ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kCreate);
     DECLARE_METRIC_LATENCY(create, MetricsType::kFsMetrics);
+    NativeFuseOplogGuard oplog(req, kNativeFuseOpCreate, parent);
     struct fuse_file_info *fi = &fi_val;
     struct fuse_entry_param fe;
     memset(&fe, 0, sizeof(fe));
@@ -2505,7 +2971,8 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 
     int r = fuse_ll_fs->creat(parent, name_str, fi->flags, mode, req_uid,
                               req_gid, req_umask, &fe.ino, &fe.attr, &fh);
-    cb_guard.set_outcome(fe.ino ? fe.ino : parent, 0, r, name_str);
+    const uint64_t backend_ino = fe.ino;
+    cb_guard.set_outcome(backend_ino ? backend_ino : parent, 0, r, name_str);
     if (r == 0) {
       resolve_uid_gid_from_req(req, &fe.attr);
       fe.attr_timeout = fuse_options.attr_timeout;
@@ -2583,7 +3050,9 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
               g_passthrough_tracker.record_conflict_ebusy();
               fuse_ll_fs->release(fe.ino, fh);
               fuse_ll_fs->forget(fe.ino, 1);
+              oplog.record_done(-EBUSY, parent, 0);
               fuse_reply_err(req, EBUSY);
+              oplog.mark_reclaimable();
               return;
             }
           }
@@ -2591,24 +3060,29 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
         }
       }
 #endif
+      oplog.record_done(0, backend_ino, fe.generation);
+      premount_translate_out_entry(pmg, &fe);
       if (fuse_reply_create(req, &fe, fi) != 0) {
-        // P29 (NEW-P0-6): Clean up on ANY non-zero reply error (not just
-        // -ENOENT); req has already been freed by libfuse.
+        // P29 (NEW-P0-6) + P47-4: Clean up on ANY non-zero reply error using
+        // real BACKEND nodeid; req has already been freed by libfuse.
         LOG_INFO("create reply failed/interrupted, releasing fh and forgetting inode `",
-                 fe.ino);
+                 backend_ino);
         unregister_live_fh(fi->fh);
 #ifdef FUSE_CAP_PASSTHROUGH
         if (g_passthrough_active.load(std::memory_order_relaxed)) {
           g_passthrough_tracker.on_release(fi->fh, close_fuse_backing_by_fd,
                                            /*allow_pool=*/false);
-          fuse_ll_fs->disable_write_passthrough(fe.ino, fh);
+          fuse_ll_fs->disable_write_passthrough(backend_ino, fh);
         }
 #endif
-        fuse_ll_fs->release(fe.ino, fh);
-        fuse_ll_fs->forget(fe.ino, 1);
+        fuse_ll_fs->release(backend_ino, fh);
+        fuse_ll_fs->forget(backend_ino, 1);
       }
+      oplog.mark_reclaimable();
     } else {
+      oplog.record_done(r, parent, 0);
       fuse_reply_err(req, -r);
+      oplog.mark_reclaimable();
     }
   };
   dispatch_meta_op(req, fuse_cb_guard,
@@ -2630,13 +3104,17 @@ static void ossfs2_tmpfile(fuse_req_t req, fuse_ino_t parent, mode_t mode,
     fuse_reply_err(req, EROFS);
     return;
   }
+  OssFileSystem::PreMountGuardFs *pmg = nullptr;
+  if (!premount_translate_in_or_reply(req, parent, &parent, &pmg)) {
+    return;
+  }
 
   struct fuse_file_info fi_copy = *fi;
   const struct fuse_ctx *ctx_ptr = fuse_req_ctx(req);
   const uid_t req_uid = ctx_ptr ? ctx_ptr->uid : 0;
   const gid_t req_gid = ctx_ptr ? ctx_ptr->gid : 0;
   const mode_t req_umask = ctx_ptr ? ctx_ptr->umask : 0;
-  auto run_tmpfile = [req, parent, mode, fi_copy, req_uid, req_gid,
+  auto run_tmpfile = [req, parent, pmg, mode, fi_copy, req_uid, req_gid,
                       req_umask]() mutable {
     ScopedFuseCallbackGuard cb_guard;
     DECLARE_METRIC_LATENCY(create, MetricsType::kFsMetrics);
@@ -2648,6 +3126,7 @@ static void ossfs2_tmpfile(fuse_req_t req, fuse_ino_t parent, mode_t mode,
       fuse_reply_err(req, -r);
       return;
     }
+    const uint64_t backend_ino = fe.ino;
 
     resolve_uid_gid_from_req(req, &fe.attr);
     fe.attr_timeout = fuse_options.attr_timeout;
@@ -2710,17 +3189,18 @@ static void ossfs2_tmpfile(fuse_req_t req, fuse_ino_t parent, mode_t mode,
       }
     }
 #endif
+    premount_translate_out_entry(pmg, &fe);
     if (fuse_reply_create(req, &fe, &fi_copy) != 0) {
       unregister_live_fh(fi_copy.fh);
 #ifdef FUSE_CAP_PASSTHROUGH
       if (g_passthrough_active.load(std::memory_order_relaxed)) {
         g_passthrough_tracker.on_release(fi_copy.fh, close_fuse_backing_by_fd,
                                          /*allow_pool=*/false);
-        fuse_ll_fs->disable_write_passthrough(fe.ino, fh);
+        fuse_ll_fs->disable_write_passthrough(backend_ino, fh);
       }
 #endif
-      fuse_ll_fs->release(fe.ino, fh);
-      fuse_ll_fs->forget(fe.ino, 1);
+      fuse_ll_fs->release(backend_ino, fh);
+      fuse_ll_fs->forget(backend_ino, 1);
     }
   };
   dispatch_meta_op(req, fuse_cb_guard,
@@ -2734,6 +3214,9 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
   ScopedFuseCallbackGuard fuse_cb_guard(OssFileSystem::TrackedFuseOp::kOpen);
   record_fuse_req_transport(req);
   LOG_DEBUG("OPEN. pid: `, ino: ` flags: `", get_pid(req), ino, fi->flags);
+  if (!premount_translate_in_or_reply(req, ino, &ino)) {
+    return;
+  }
   if ((((fi->flags & O_ACCMODE) != O_RDONLY) || (fi->flags & O_TRUNC)) &&
       OssFileSystem::MountpointQosController::global()
           .is_data_write_disabled()) {
@@ -3060,6 +3543,10 @@ static void ossfs2_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
   ScopedFuseCallbackGuard fuse_cb_guard(OssFileSystem::TrackedFuseOp::kRead);
   record_fuse_req_transport(req);
   auto time_before_req = std::chrono::steady_clock::now();
+  if (!premount_translate_in_or_reply(req, ino, &ino)) {
+    REPORT_ALL_METRIC_FAILED(read, MetricsType::kIoMetrics, time_before_req);
+    return;
+  }
   bool dead_fh = false;
   void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
   if (dead_fh) {
@@ -3288,6 +3775,10 @@ static void ossfs2_write(fuse_req_t req, fuse_ino_t ino, const char *buf,
     REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics, time_before_req);
     return;
   }
+  if (!premount_translate_in_or_reply(req, ino, &ino)) {
+    REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics, time_before_req);
+    return;
+  }
   bool dead_fh = false;
   void *fh = resolve_fuse_fh(fi->fh, &dead_fh);
   if (dead_fh) {
@@ -3296,12 +3787,20 @@ static void ossfs2_write(fuse_req_t req, fuse_ino_t ino, const char *buf,
     return;
   }
   const bool kill_priv = extract_write_kill_priv(fi);
-  auto run_write = [req, ino, fh, buf, size, off, kill_priv, time_before_req]() {
+  // P45-6: Copy libfuse's stack/borrowed `buf` into an owned heap buffer before
+  // offloading to dispatch_data_op() (async QoS / io_uring queues) so libfuse
+  // reusing or freeing `buf` after callback return never causes heap UAF.
+  auto owned_buf = std::make_shared<std::string>(
+      (buf != nullptr && size > 0) ? buf : "",
+      (buf != nullptr && size > 0) ? size : 0);
+  auto run_write = [req, ino, fh, owned_buf, off, kill_priv,
+                    time_before_req]() {
     ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kWrite);
-    ssize_t r =
-        fuse_ll_fs->write_with_kill_priv(ino, fh, buf, size, off, kill_priv);
-    cb_guard.set_outcome(ino, r >= 0 ? static_cast<uint64_t>(r) : size,
-                         r < 0 ? static_cast<int>(r) : 0);
+    ssize_t r = fuse_ll_fs->write_with_kill_priv(
+        ino, fh, owned_buf->data(), owned_buf->size(), off, kill_priv);
+    cb_guard.set_outcome(
+        ino, r >= 0 ? static_cast<uint64_t>(r) : owned_buf->size(),
+        r < 0 ? static_cast<int>(r) : 0);
     if (r >= 0) {
       fuse_reply_write(req, r);
       REPORT_ALL_METRIC_SUCCESSFUL(write, MetricsType::kIoMetrics,
@@ -3329,6 +3828,10 @@ static void ossfs2_write_buf(fuse_req_t req, fuse_ino_t ino,
   if (OssFileSystem::MountpointQosController::global()
           .is_data_write_disabled()) {
     fuse_reply_err(req, EROFS);
+    REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics, time_before_req);
+    return;
+  }
+  if (!premount_translate_in_or_reply(req, ino, &ino)) {
     REPORT_ALL_METRIC_FAILED(write, MetricsType::kIoMetrics, time_before_req);
     return;
   }
@@ -3459,6 +3962,9 @@ static void ossfs2_flush(fuse_req_t req, fuse_ino_t ino,
   ScopedFuseCallbackGuard fuse_cb_guard(OssFileSystem::TrackedFuseOp::kFlush);
   record_fuse_req_transport(req);
   LOG_DEBUG("FLUSH. pid: `, ino: `", get_pid(req), ino);
+  if (!premount_translate_in_or_reply(req, ino, &ino)) {
+    return;
+  }
 
   if (fi && fi->lock_owner != 0) {
     OssFileSystem::PosixLockManager::global().release_owner(ino, fi->lock_owner);
@@ -3509,6 +4015,18 @@ static void ossfs2_release(fuse_req_t req, fuse_ino_t ino,
   ScopedFuseCallbackGuard fuse_cb_guard(OssFileSystem::TrackedFuseOp::kRelease);
   record_fuse_req_transport(req);
   LOG_DEBUG("RELEASE. pid: `, ino: `", get_pid(req), ino);
+  if (auto *pmg = active_premount_guard()) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive ||
+        phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_err(req, 0);
+      return;
+    }
+    uint64_t bid = 0;
+    if (pmg->translate_in_nodeid(ino, &bid) == 0) {
+      ino = static_cast<fuse_ino_t>(bid);
+    }
+  }
 
   const uint64_t fh_id = fi ? fi->fh : 0;
   const uint64_t flock_owner = fi ? fi->lock_owner : 0;
@@ -3561,6 +4079,9 @@ static void ossfs2_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
                          struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard(OssFileSystem::TrackedFuseOp::kFsync);
   record_fuse_req_transport(req);
+  if (!premount_translate_in_or_reply(req, ino, &ino)) {
+    return;
+  }
   if (fuse_options.ignore_fsync) {
     DECLARE_METRIC_LATENCY(fsync, MetricsType::kFsMetrics);
     fuse_reply_err(req, 0);
@@ -3610,6 +4131,32 @@ static void ossfs2_opendir(fuse_req_t req, fuse_ino_t ino,
   ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("OPENDIR. pid: `, ino: `", get_pid(req), ino);
 
+  if (auto *pmg = active_premount_guard()) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_err(req, EAGAIN);
+      return;
+    }
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive) {
+      int pr = pmg->opendir_placeholder(ino);
+      if (pr < 0) {
+        fuse_reply_err(req, -pr);
+        return;
+      }
+      fi->fh = OssFileSystem::PreMountGuardFs::kPlaceholderDirFhTag |
+               static_cast<uint64_t>(ino);
+      fuse_reply_open(req, fi);
+      return;
+    }
+    uint64_t bid = 0;
+    int tr = pmg->translate_in_nodeid(ino, &bid);
+    if (tr != 0) {
+      fuse_reply_err(req, -tr);
+      return;
+    }
+    ino = static_cast<fuse_ino_t>(bid);
+  }
+
   DECLARE_METRIC_LATENCY(opendir, MetricsType::kFsMetrics);
   int r = fuse_ll_fs->opendir(ino, fi);
   if (r != 0) {
@@ -3634,7 +4181,84 @@ static void ossfs2_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
             ino, size, off, plus);
 
   const uint64_t dir_fh = (fi && fi->fh) ? fi->fh : 0;
-  auto run_readdir = [req, ino, size, off, plus, dir_fh]() {
+  OssFileSystem::PreMountGuardFs *pmg = active_premount_guard();
+  fuse_ino_t backend_ino = ino;
+  if (__builtin_expect(pmg != nullptr, 0)) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_err(req, EAGAIN);
+      return;
+    }
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive) {
+      struct stat self_st {};
+      int pr = pmg->getattr_placeholder(ino, &self_st);
+      if (pr < 0) {
+        fuse_reply_err(req, -pr);
+        return;
+      }
+      struct stat parent_st {};
+      const uint64_t parent_ino = pmg->parent_placeholder_ino(ino);
+      if (pmg->getattr_placeholder(parent_ino, &parent_st) != 0) {
+        parent_st = self_st;
+        parent_st.st_ino = parent_ino;
+      }
+      auto children = pmg->list_children(ino);
+      thread_local std::vector<char> tl_guard_buf;
+      if (tl_guard_buf.size() < size) {
+        tl_guard_buf.resize(size);
+      }
+      struct readdir_ctx rc;
+      rc.req = req;
+      rc.buf = tl_guard_buf.data();
+      rc.size = size;
+      rc.pos = 0;
+      rc.plus = plus;
+      rc.pmg = nullptr;
+      const uint64_t start_idx =
+          (off > 0) ? static_cast<uint64_t>(off) : 0ULL;
+      bool full = false;
+      if (start_idx == 0) {
+        if (dirent_filler(&rc, ino, ".", &self_st, 1) < 0) full = true;
+      }
+      if (!full && start_idx <= 1) {
+        if (dirent_filler(&rc, parent_ino, "..", &parent_st, 2) < 0) {
+          full = true;
+        }
+      }
+      for (size_t i = 0; !full && i < children.size(); ++i) {
+        const uint64_t entry_idx = 2ULL + i;
+        if (entry_idx < start_idx) continue;
+        struct stat cst {};
+        if (pmg->getattr_placeholder(children[i].wire_nodeid, &cst) != 0) {
+          continue;
+        }
+        if (dirent_filler(&rc, children[i].wire_nodeid,
+                          children[i].name.c_str(), &cst,
+                          static_cast<off_t>(entry_idx + 1)) < 0) {
+          break;
+        }
+      }
+      fuse_reply_buf(req, rc.buf, rc.pos);
+      return;
+    }
+    if ((dir_fh & OssFileSystem::PreMountGuardFs::kPlaceholderDirFhTag) != 0) {
+      fuse_reply_err(req, ESTALE);
+      return;
+    }
+    uint64_t bid = 0;
+    int tr = pmg->translate_in_nodeid(ino, &bid);
+    if (tr != 0) {
+      fuse_reply_err(req, -tr);
+      return;
+    }
+    backend_ino = static_cast<fuse_ino_t>(bid);
+  } else if ((dir_fh & OssFileSystem::PreMountGuardFs::kPlaceholderDirFhTag) !=
+             0) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+
+  auto run_readdir = [req, backend_ino, pmg, size, off, plus, dir_fh]() {
     ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kReaddir);
     DECLARE_METRIC_LATENCY(readdir, MetricsType::kFsMetrics);
     void *d = nullptr;
@@ -3642,7 +4266,7 @@ static void ossfs2_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
       bool dead_dir = false;
       d = resolve_fuse_dir_fh(dir_fh, &dead_dir);
       if (dead_dir) {
-        cb_guard.set_outcome(ino, 0, -ESTALE);
+        cb_guard.set_outcome(backend_ino, 0, -ESTALE);
         fuse_reply_err(req, ESTALE);
         return;
       }
@@ -3660,6 +4284,7 @@ static void ossfs2_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
     rc.size = size;
     rc.pos = 0;
     rc.plus = plus;
+    rc.pmg = pmg;
     // P37-10: Pre-reserve plus_nodeids before readdir() and guard rollback via
     // RAII DEFER so mid-buffer std::bad_alloc can NEVER leak lookup_cnt!
     if (plus) {
@@ -3677,9 +4302,9 @@ static void ossfs2_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
     struct interrupted_ctx ic;
     ic.req = req;
 
-    int r = fuse_ll_fs->readdir(ino, off, d, dirent_filler, &rc, is_interrupted,
-                                plus, &ic);
-    cb_guard.set_outcome(ino, rc.pos, (r == -ENOSPC) ? 0 : r);
+    int r = fuse_ll_fs->readdir(backend_ino, off, d, dirent_filler, &rc,
+                                is_interrupted, plus, &ic);
+    cb_guard.set_outcome(backend_ino, rc.pos, (r == -ENOSPC) ? 0 : r);
     if (r == 0 || r == -ENOSPC) {
       int rr = fuse_reply_buf(req, rc.buf, rc.pos);
       if (rr == 0) {
@@ -3713,9 +4338,22 @@ static void ossfs2_releasedir(fuse_req_t req, fuse_ino_t ino,
                               struct fuse_file_info *fi) {
   ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("RELEASEDIR. pid: `, ino: `", get_pid(req), ino);
-  if (!fi || fi->fh == 0) {
+  if (!fi || fi->fh == 0 ||
+      (fi->fh & OssFileSystem::PreMountGuardFs::kPlaceholderDirFhTag) != 0) {
     fuse_reply_err(req, 0);
     return;
+  }
+  if (auto *pmg = active_premount_guard()) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive ||
+        phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_err(req, 0);
+      return;
+    }
+    uint64_t bid = 0;
+    if (pmg->translate_in_nodeid(ino, &bid) == 0) {
+      ino = static_cast<fuse_ino_t>(bid);
+    }
   }
   bool dead_dir = false;
   void *d = take_and_unregister_fuse_dir_fh(fi->fh, &dead_dir);
@@ -3733,6 +4371,23 @@ static void ossfs2_statfs(fuse_req_t req, fuse_ino_t ino) {
   struct statvfs stbuf;
   memset(&stbuf, 0, sizeof(stbuf));
 
+  if (auto *pmg = active_premount_guard()) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_err(req, EAGAIN);
+      return;
+    }
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive) {
+      int pr = pmg->statfs_placeholder(&stbuf);
+      if (pr == 0) {
+        fuse_reply_statfs(req, &stbuf);
+      } else {
+        fuse_reply_err(req, -pr);
+      }
+      return;
+    }
+  }
+
   int r = 0;
 
   if (0 == (r = fuse_ll_fs->statfs(&stbuf))) {
@@ -3745,6 +4400,26 @@ static void ossfs2_statfs(fuse_req_t req, fuse_ino_t ino) {
 static void ossfs2_access(fuse_req_t req, fuse_ino_t ino, int mask) {
   ScopedFuseCallbackGuard fuse_cb_guard;
   DECLARE_METRIC_LATENCY(access, MetricsType::kFsMetrics);
+  if (auto *pmg = active_premount_guard()) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_err(req, EAGAIN);
+      return;
+    }
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive) {
+      struct stat st {};
+      int pr = pmg->getattr_placeholder(ino, &st);
+      fuse_reply_err(req, pr < 0 ? -pr : 0);
+      return;
+    }
+    uint64_t bid = 0;
+    int tr = pmg->translate_in_nodeid(ino, &bid);
+    if (tr != 0) {
+      fuse_reply_err(req, -tr);
+      return;
+    }
+    ino = static_cast<fuse_ino_t>(bid);
+  }
   const struct fuse_ctx *ctx = fuse_req_ctx(req);
   int r = fuse_ll_fs->access(ino, mask, ctx->uid, ctx->gid);
   if (r < 0) {
@@ -3942,6 +4617,10 @@ static void ossfs2_copy_file_range(fuse_req_t req, fuse_ino_t ino_in,
     fuse_reply_err(req, EROFS);
     return;
   }
+  if (!premount_translate_in_or_reply(req, ino_in, &ino_in) ||
+      !premount_translate_in_or_reply(req, ino_out, &ino_out)) {
+    return;
+  }
 
   bool dead_in = false, dead_out = false;
   void *fh_in = fi_in ? resolve_fuse_fh(fi_in->fh, &dead_in) : nullptr;
@@ -3964,6 +4643,9 @@ static void ossfs2_lseek(fuse_req_t req, fuse_ino_t ino, off_t off, int whence,
   ScopedFuseCallbackGuard fuse_cb_guard;
   LOG_DEBUG("LSEEK. pid: `, ino: `, off: `, whence: `", get_pid(req), ino, off,
             whence);
+  if (!premount_translate_in_or_reply(req, ino, &ino)) {
+    return;
+  }
 
   bool dead_fh = false;
   void *fh = (fi && fi->fh) ? resolve_fuse_fh(fi->fh, &dead_fh) : nullptr;
@@ -3989,29 +4671,136 @@ static void ossfs2_link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t newparent,
     fuse_reply_err(req, EROFS);
     return;
   }
+  OssFileSystem::PreMountGuardFs *pmg = nullptr;
+  if (!premount_translate_in_or_reply(req, ino, &ino, &pmg) ||
+      !premount_translate_in_or_reply(req, newparent, &newparent)) {
+    return;
+  }
   LOG_DEBUG("LINK. pid: `, ino: `, newparent: `, newname: `", get_pid(req), ino,
             newparent, newname);
 
   std::string link_name = newname ? newname : "";
-  auto run_link = [req, ino, newparent, link_name = std::move(link_name)]() {
+  auto run_link = [req, ino, newparent, pmg,
+                   link_name = std::move(link_name)]() {
     ScopedFuseCallbackGuard cb_guard(OssFileSystem::TrackedFuseOp::kCreate);
+    NativeFuseOplogGuard oplog(req, kNativeFuseOpLink, newparent);
     struct fuse_entry_param fe;
     memset(&fe, 0, sizeof(fe));
     int r = fuse_ll_fs->link(ino, newparent, link_name, &fe.ino, &fe.attr);
+    const uint64_t backend_ino = fe.ino;
+    oplog.record_done(r, r == 0 ? backend_ino : newparent, fe.generation);
     if (r == 0) {
-      cb_guard.set_outcome(fe.ino, 0, 0);
+      cb_guard.set_outcome(backend_ino, 0, 0);
       resolve_uid_gid_from_req(req, &fe.attr);
+      premount_translate_out_entry(pmg, &fe);
       fe.attr_timeout = fuse_options.attr_timeout;
       fe.entry_timeout = fuse_options.entry_timeout;
-      common_reply_entry(req, &fe);
+      common_reply_entry_backend(req, &fe, backend_ino);
     } else {
       cb_guard.set_outcome(ino, 0, -r);
       fuse_reply_err(req, -r);
     }
+    oplog.mark_reclaimable();
   };
   dispatch_meta_op(req, fuse_cb_guard,
                    OssFileSystem::MountpointQosController::Dim::kMetaWriteIops,
                    std::move(run_link), static_cast<uint64_t>(newparent));
+}
+
+// P47-10: Deduce exact libfuse3 ioctl `cmd` parameter type (`int` vs
+// `unsigned int` across libfuse3 <3.5 vs >=3.5 / FUSE_USE_VERSION 316) so
+// ossfs2_ioctl compiles cleanly under `-Wall -Werror` on every libfuse3 header.
+template <typename FnPtr>
+struct FuseIoctlCmdTrait;
+
+template <typename CmdT>
+struct FuseIoctlCmdTrait<void (*)(fuse_req_t, fuse_ino_t, CmdT, void *,
+                                  struct fuse_file_info *, unsigned,
+                                  const void *, size_t, size_t)> {
+  using type = CmdT;
+};
+
+using FuseIoctlCmdT =
+    typename FuseIoctlCmdTrait<decltype(fuse_lowlevel_ops::ioctl)>::type;
+
+static void ossfs2_ioctl(fuse_req_t req, fuse_ino_t ino, FuseIoctlCmdT cmd,
+                         void *arg, struct fuse_file_info *fi, unsigned flags,
+                         const void *in_buf, size_t in_bufsz,
+                         size_t out_bufsz) {
+  (void)arg;
+  (void)in_buf;
+  (void)in_bufsz;
+  ScopedFuseCallbackGuard fuse_cb_guard;
+  record_fuse_req_transport(req);
+
+  if (auto *pmg = active_premount_guard()) {
+    const auto phase = pmg->phase();
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kFreezing) {
+      fuse_reply_err(req, EAGAIN);
+      return;
+    }
+    if (phase == OssFileSystem::PreMountGuardFs::Phase::kGuardActive) {
+      struct stat st {};
+      if (pmg->getattr_placeholder(ino, &st) != 0) {
+        fuse_reply_err(req, ENOENT);
+        return;
+      }
+    } else {
+      uint64_t bid = 0;
+      int tr = pmg->translate_in_nodeid(ino, &bid);
+      if (tr != 0) {
+        fuse_reply_err(req, -tr);
+        return;
+      }
+    }
+  }
+
+  if (fi != nullptr && fi->fh != 0) {
+    if ((flags & FUSE_IOCTL_DIR) != 0) {
+      if ((fi->fh & OssFileSystem::PreMountGuardFs::kPlaceholderDirFhTag) ==
+          0) {
+        bool dead_dir = false;
+        (void)resolve_fuse_dir_fh(fi->fh, &dead_dir);
+        if (dead_dir) {
+          fuse_reply_err(req, ESTALE);
+          return;
+        }
+      }
+    } else {
+      bool dead_fh = false;
+      (void)resolve_fuse_fh(fi->fh, &dead_fh);
+      if (dead_fh) {
+        fuse_reply_err(req, ESTALE);
+        return;
+      }
+    }
+  }
+
+  if ((flags & FUSE_IOCTL_UNRESTRICTED) != 0) {
+    fuse_reply_err(req, ENOTTY);
+    return;
+  }
+
+  const uint32_t ucmd = static_cast<uint32_t>(cmd);
+  const bool is_getflags =
+      (ucmd == static_cast<uint32_t>(FS_IOC_GETFLAGS)) ||
+      (ucmd == static_cast<uint32_t>(FS_IOC32_GETFLAGS));
+  const bool is_getversion =
+      (ucmd == static_cast<uint32_t>(FS_IOC_GETVERSION)) ||
+      (ucmd == static_cast<uint32_t>(FS_IOC32_GETVERSION));
+  if (!is_getflags && !is_getversion) {
+    // Reject unknown/mutating ioctls with ENOTTY (never ENOSYS, which would
+    // permanently disable FUSE_IOCTL for this mount in the kernel).
+    fuse_reply_err(req, ENOTTY);
+    return;
+  }
+  if (out_bufsz < sizeof(uint32_t)) {
+    fuse_reply_err(req, EINVAL);
+    return;
+  }
+  unsigned long zero_val = 0;
+  const size_t reply_sz = std::min<size_t>(out_bufsz, sizeof(zero_val));
+  fuse_reply_ioctl(req, 0, &zero_val, reply_sz);
 }
 
 // P23 (P0-13): Per-callback C++ OOM trampoline so std::bad_alloc is caught
@@ -4079,7 +4868,7 @@ struct fuse_lowlevel_ops fuse_ll_ops = {
     .getlk = nullptr,
     .setlk = nullptr,
     .bmap = nullptr,
-    .ioctl = nullptr,
+    .ioctl = FUSE_OOM_WRAP(ossfs2_ioctl),
     .poll = nullptr,
     .write_buf = FUSE_OOM_WRAP(ossfs2_write_buf),
     .retrieve_reply = nullptr,

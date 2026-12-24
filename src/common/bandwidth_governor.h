@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 
@@ -63,6 +64,17 @@ class BandwidthGovernor {
     return limit_bps_.load(std::memory_order_acquire);
   }
 
+  static uint64_t mount_id_from_key(const std::string &mount_key) {
+    // Deterministic 64-bit FNV-1a hash mapping string mount keys into
+    // `mount_budgets_` cleanly without heap lookups on hot numeric paths.
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : mount_key) {
+      h ^= static_cast<uint64_t>(c);
+      h *= 1099511628211ULL;
+    }
+    return h;
+  }
+
   // P27 (P1-6): Per-mount bandwidth cap coexisting with process-wide global
   // limit (`max(mount_delay, global_delay)`).
   void set_mount_limit_bps(uint64_t mount_id, uint64_t bps) {
@@ -72,12 +84,22 @@ class BandwidthGovernor {
     } else {
       mount_budgets_[mount_id].limit_bps = bps;
     }
+    has_mount_budgets_.store(!mount_budgets_.empty(),
+                             std::memory_order_release);
+  }
+
+  void set_mount_limit_bps(const std::string &mount_id, uint64_t bps) {
+    set_mount_limit_bps(mount_id_from_key(mount_id), bps);
   }
 
   uint64_t mount_limit_bps(uint64_t mount_id) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = mount_budgets_.find(mount_id);
     return it == mount_budgets_.end() ? 0 : it->second.limit_bps;
+  }
+
+  uint64_t mount_limit_bps(const std::string &mount_id) const {
+    return mount_limit_bps(mount_id_from_key(mount_id));
   }
 
   // P27 (P1-6): BeginTransfer start-time anchoring prevents fast bursts from
@@ -119,9 +141,47 @@ class BandwidthGovernor {
     return delay;
   }
 
+  uint64_t throttle_background_for_mount_us(const std::string &mount_id,
+                                            uint64_t bytes,
+                                            double hit_ratio = 1.0,
+                                            uint64_t anchor_us = 0) {
+    return throttle_background_for_mount_us(mount_id_from_key(mount_id), bytes,
+                                            hit_ratio, anchor_us);
+  }
+
+  // P46-10: Pure READ-ONLY pacing delay query for sequential fallback demand
+  // reads. Inspects current global and per-mount virtual timeline deficit
+  // WITHOUT advancing either virtual clock or recording samples, preventing
+  // double-debit when `account_foreground*()` charges actual bytes on
+  // completion.
   uint64_t pace_sequential_fallback_us(uint64_t mount_id, uint64_t bytes,
-                                       uint64_t anchor_us = 0) {
-    return throttle_background_for_mount_us(mount_id, bytes, 1.0, anchor_us);
+                                       uint64_t anchor_us = 0) const {
+    (void)bytes;
+    const uint64_t global_bps = limit_bps_.load(std::memory_order_acquire);
+    if (global_bps == 0 &&
+        !has_mount_budgets_.load(std::memory_order_acquire)) {
+      return 0;
+    }
+    const uint64_t now = anchor_us > 0 ? anchor_us : now_us();
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t global_delay = 0;
+    if (global_bps > 0 && virtual_next_us_ > now) {
+      global_delay = virtual_next_us_ - now;
+    }
+    uint64_t mount_delay = 0;
+    auto it = mount_budgets_.find(mount_id);
+    if (it != mount_budgets_.end() && it->second.limit_bps > 0 &&
+        it->second.virtual_next_us > now) {
+      mount_delay = it->second.virtual_next_us - now;
+    }
+    return std::max(global_delay, mount_delay);
+  }
+
+  uint64_t pace_sequential_fallback_us(const std::string &mount_id,
+                                       uint64_t bytes,
+                                       uint64_t anchor_us = 0) const {
+    return pace_sequential_fallback_us(mount_id_from_key(mount_id), bytes,
+                                       anchor_us);
   }
 
   // P30 (P1): Cancellable cooperative throttle wait (10ms slices checking
@@ -246,6 +306,42 @@ class BandwidthGovernor {
     virtual_next_us_ = std::min<uint64_t>(base + cost_us, now + 2000000ULL);
   }
 
+  // P46-10: Per-mount + global zero-sleep foreground bandwidth accounting.
+  // Advances BOTH the global virtual timeline and the mount's own budget
+  // timeline so foreground demand bursts properly pace subsequent background
+  // prefetch and sequential fallback queries on that mount.
+  void account_foreground_for_mount(uint64_t mount_id, uint64_t bytes,
+                                    uint64_t override_now_us = 0) {
+    if (bytes == 0) return;
+    fg_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    const uint64_t global_bps = limit_bps_.load(std::memory_order_acquire);
+    const bool check_mounts =
+        has_mount_budgets_.load(std::memory_order_acquire);
+    if (global_bps == 0 && !check_mounts) return;
+    const uint64_t now = override_now_us > 0 ? override_now_us : now_us();
+    std::lock_guard<std::mutex> lk(mu_);
+    if (global_bps > 0) {
+      const uint64_t cost_us = bytes_to_us(bytes, global_bps);
+      uint64_t base = std::max(now, virtual_next_us_);
+      virtual_next_us_ = std::min<uint64_t>(base + cost_us, now + 2000000ULL);
+    }
+    if (check_mounts) {
+      auto it = mount_budgets_.find(mount_id);
+      if (it != mount_budgets_.end() && it->second.limit_bps > 0) {
+        const uint64_t m_cost_us = bytes_to_us(bytes, it->second.limit_bps);
+        uint64_t m_base = std::max(now, it->second.virtual_next_us);
+        it->second.virtual_next_us =
+            std::min<uint64_t>(m_base + m_cost_us, now + 2000000ULL);
+      }
+    }
+  }
+
+  void account_foreground_for_mount(const std::string &mount_id, uint64_t bytes,
+                                    uint64_t override_now_us = 0) {
+    account_foreground_for_mount(mount_id_from_key(mount_id), bytes,
+                                 override_now_us);
+  }
+
   // Computes cooperative delay in microseconds for a background prefetch chunk,
   // applying hit-ratio feedback (0.0..1.0) and advancing the virtual timeline.
   uint64_t throttle_background_delay_us(uint64_t bytes, double hit_ratio = 1.0,
@@ -304,6 +400,7 @@ class BandwidthGovernor {
     std::lock_guard<std::mutex> lk(mu_);
     virtual_next_us_ = 0;
     mount_budgets_.clear();
+    has_mount_budgets_.store(false, std::memory_order_release);
     fg_bytes_.store(0, std::memory_order_relaxed);
     bg_bytes_.store(0, std::memory_order_relaxed);
     bg_throttled_ops_.store(0, std::memory_order_relaxed);
@@ -347,6 +444,7 @@ class BandwidthGovernor {
     uint64_t virtual_next_us = 0;
   };
   std::atomic<uint64_t> limit_bps_{0};
+  std::atomic<bool> has_mount_budgets_{false};
   mutable std::mutex mu_;
   uint64_t virtual_next_us_ = 0;
   std::unordered_map<uint64_t, MountBudget> mount_budgets_;

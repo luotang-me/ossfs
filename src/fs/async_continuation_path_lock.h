@@ -46,70 +46,48 @@ namespace OssFileSystem {
 //      queued continuation atomically and delivers `-EINTR` exactly once.
 //   4. Ancestor cycle detection (`-ELOOP`): detects parent-pointer cycles or
 //      depth > kMaxPathDepth without infinite loops.
+enum class ContinuationLockMode : uint8_t {
+  kRead = 0,
+  kWrite = 1,
+};
+
+struct ContinuationLockTarget {
+  uint64_t nodeid = 0;
+  ContinuationLockMode mode = ContinuationLockMode::kRead;
+  // P35-2: Expected node generation/binding epoch (0 = skip check) and
+  // FORGET exemption flag so FUSE_FORGET never stalls behind write locks.
+  uint64_t expected_generation = 0;
+  bool is_forget_exempt = false;
+  // P42-8: Optional leaf child name under `nodeid` (parent dir). When set,
+  // `nodeid` and all ancestors are locked in SHARED READ mode while the
+  // leaf key `(nodeid, leaf_name)` is locked exclusively — unlocking full
+  // sibling concurrency within the same directory!
+  std::string leaf_name;
+};
+
+struct ContinuationGrant {
+  uint64_t grant_id = 0;
+  std::vector<uint64_t> read_nodes;
+  std::vector<uint64_t> write_nodes;
+  std::vector<std::string> leaf_write_keys;
+  std::vector<std::string> resolved_paths;
+};
+
+class ContinuationScopedGrant;
+
 class AsyncContinuationPathLock {
  public:
   static constexpr uint64_t kRootNodeId = 1;
   static constexpr size_t kMaxPathDepth = 4096;
 
-  enum class LockMode : uint8_t {
-    kRead = 0,
-    kWrite = 1,
-  };
-
-  struct LockTarget {
-    uint64_t nodeid = 0;
-    LockMode mode = LockMode::kRead;
-    // P35-2: Expected node generation/binding epoch (0 = skip check) and
-    // FORGET exemption flag so FUSE_FORGET never stalls behind write locks.
-    uint64_t expected_generation = 0;
-    bool is_forget_exempt = false;
-    // P42-8: Optional leaf child name under `nodeid` (parent dir). When set,
-    // `nodeid` and all ancestors are locked in SHARED READ mode while the
-    // leaf key `(nodeid, leaf_name)` is locked exclusively — unlocking full
-    // sibling concurrency within the same directory!
-    std::string leaf_name;
-  };
-
+  using LockMode = ContinuationLockMode;
+  using LockTarget = ContinuationLockTarget;
   using ParentResolver = std::function<bool(uint64_t nodeid, uint64_t *parent_out,
                                             std::string *name_out)>;
   using GenerationResolver = std::function<bool(uint64_t nodeid, uint64_t *gen_out)>;
-
-  struct Grant {
-    uint64_t grant_id = 0;
-    std::vector<uint64_t> read_nodes;
-    std::vector<uint64_t> write_nodes;
-    std::vector<std::string> leaf_write_keys;
-    std::vector<std::string> resolved_paths;
-  };
-
-  // Callback invoked with `(err, grant)`. When `err == 0`, the caller owns
-  // `grant` and MUST call `release(grant)` when finished (or wrap in ScopedGrant).
+  using Grant = ContinuationGrant;
   using Continuation = std::function<void(int err, Grant grant)>;
-
-  class ScopedGrant {
-   public:
-    ScopedGrant(AsyncContinuationPathLock *lock, Grant g)
-        : lock_(lock), grant_(std::move(g)), active_(lock != nullptr && g.grant_id != 0) {}
-    ~ScopedGrant() { reset(); }
-    ScopedGrant(const ScopedGrant &) = delete;
-    ScopedGrant &operator=(const ScopedGrant &) = delete;
-    ScopedGrant(ScopedGrant &&o) noexcept
-        : lock_(o.lock_), grant_(std::move(o.grant_)), active_(o.active_) {
-      o.active_ = false;
-    }
-    void reset() {
-      if (active_ && lock_) {
-        active_ = false;
-        lock_->release(grant_);
-      }
-    }
-    const Grant &grant() const { return grant_; }
-
-   private:
-    AsyncContinuationPathLock *lock_ = nullptr;
-    Grant grant_;
-    bool active_ = false;
-  };
+  using ScopedGrant = ContinuationScopedGrant;
 
   struct Stats {
     uint64_t immediate_grants = 0;
@@ -545,6 +523,33 @@ class AsyncContinuationPathLock {
   uint64_t queued_grants_ = 0;
   uint64_t interrupted_waiters_ = 0;
   uint64_t eloop_rejections_ = 0;
+};
+
+class ContinuationScopedGrant {
+ public:
+  ContinuationScopedGrant(AsyncContinuationPathLock *lock, ContinuationGrant g)
+      : lock_(lock),
+        grant_(std::move(g)),
+        active_(lock != nullptr && g.grant_id != 0) {}
+  ~ContinuationScopedGrant() { reset(); }
+  ContinuationScopedGrant(const ContinuationScopedGrant &) = delete;
+  ContinuationScopedGrant &operator=(const ContinuationScopedGrant &) = delete;
+  ContinuationScopedGrant(ContinuationScopedGrant &&o) noexcept
+      : lock_(o.lock_), grant_(std::move(o.grant_)), active_(o.active_) {
+    o.active_ = false;
+  }
+  void reset() {
+    if (active_ && lock_) {
+      active_ = false;
+      lock_->release(grant_);
+    }
+  }
+  const ContinuationGrant &grant() const { return grant_; }
+
+ private:
+  AsyncContinuationPathLock *lock_ = nullptr;
+  ContinuationGrant grant_;
+  bool active_ = false;
 };
 
 }  // namespace OssFileSystem

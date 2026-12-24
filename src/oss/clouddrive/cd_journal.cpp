@@ -15,6 +15,7 @@
  */
 
 #include "cd_journal.h"
+#include "cd_http.h"
 
 #include <dirent.h>
 #include <errno.h>

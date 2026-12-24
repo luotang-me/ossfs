@@ -20,6 +20,8 @@
 #include <fcntl.h>
 #include <photon/thread/thread.h>
 #include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -27,13 +29,18 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "common/async_path_lock.h"
+#include "common/oplog_persist_engine.h"
 
 namespace OssFileSystem {
 
@@ -53,6 +60,12 @@ class PosixLockManager {
  public:
   static constexpr uint64_t kEndOfFile = std::numeric_limits<uint64_t>::max();
   static constexpr uint64_t kDefaultLeaseMs = 30000;
+  static constexpr uint64_t kPersistMagic = 0x4F53504C4B303031ULL;  // "OSPLK001"
+  static constexpr uint32_t kPersistVersion = 1;
+  static constexpr size_t kPersistHeaderBytes = 48;
+  static constexpr size_t kPersistRecordBytes = 48;
+
+  using LeaseRenewFn = std::function<bool(const std::vector<uint64_t> &)>;
 
   struct LockRange {
     uint64_t owner = 0;
@@ -75,6 +88,9 @@ class PosixLockManager {
     uint64_t cooperative_yields = 0;
     uint64_t coalesced_renew_batches = 0;
     uint64_t leases_renewed = 0;
+    uint64_t lease_renew_errors = 0;
+    uint64_t persist_writes = 0;
+    uint64_t persist_errors = 0;
   };
 
   struct PersistedLockRecord {
@@ -93,17 +109,121 @@ class PosixLockManager {
   }
 
   // Converts POSIX struct flock (SEEK_SET) into inclusive [start, end].
+  // P47-5: Normalizes POSIX negative l_len (< 0) into
+  // [l_start + l_len, l_start - 1] per fcntl(2), rejecting underflow
+  // (l_start == 0 or l_start + l_len < 0) with -EINVAL.
   static bool flock_to_range(const struct flock &fl, uint64_t *start_out,
                              uint64_t *end_out) {
-    if (fl.l_start < 0 || fl.l_len < 0) return false;
-    uint64_t s = static_cast<uint64_t>(fl.l_start);
-    uint64_t e = (fl.l_len == 0)
-                     ? kEndOfFile
-                     : (s + static_cast<uint64_t>(fl.l_len) - 1ULL);
-    if (e < s) return false;
+    if (!start_out || !end_out) return false;
+    if (fl.l_start < 0) return false;
+    if (fl.l_len < 0) {
+      if (fl.l_start == 0) return false;
+      const int64_t norm_start =
+          static_cast<int64_t>(fl.l_start) + static_cast<int64_t>(fl.l_len);
+      if (norm_start < 0) return false;
+      *start_out = static_cast<uint64_t>(norm_start);
+      *end_out = static_cast<uint64_t>(fl.l_start) - 1ULL;
+      return true;
+    }
+    const uint64_t s = static_cast<uint64_t>(fl.l_start);
+    if (fl.l_len == 0) {
+      *start_out = s;
+      *end_out = kEndOfFile;
+      return true;
+    }
+    const uint64_t len_m1 = static_cast<uint64_t>(fl.l_len) - 1ULL;
+    if (s > kEndOfFile - len_m1) return false;
     *start_out = s;
-    *end_out = e;
+    *end_out = s + len_m1;
     return true;
+  }
+
+  // P47-5: Checksum-protected crash persistence so active POSIX & flock locks
+  // survive SIGKILL and recover deterministically without split-brain.
+  int open_persist_file(const std::string &path, bool recover_existing = true) {
+    if (path.empty()) return -EINVAL;
+    std::lock_guard<std::mutex> lk(mu_);
+    struct stat st {};
+    const bool exists = (::lstat(path.c_str(), &st) == 0);
+    if (exists) {
+      if (!S_ISREG(st.st_mode)) return -EINVAL;
+      if (recover_existing && st.st_size > 0) {
+        int rr = recover_from_persist_file_locked(path);
+        if (rr != 0) return rr;
+        persist_path_ = path;
+        persist_enabled_ = true;
+        return 0;
+      }
+    } else if (errno != ENOENT) {
+      return -errno;
+    }
+    persist_path_ = path;
+    persist_enabled_ = true;
+    int pr = persist_locked();
+    if (pr != 0) {
+      persist_enabled_ = false;
+      persist_path_.clear();
+      return pr;
+    }
+    return 0;
+  }
+
+  int recover_from_persist_file(const std::string &path = {}) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::string target = path.empty() ? persist_path_ : path;
+    if (target.empty()) return -EINVAL;
+    int rr = recover_from_persist_file_locked(target);
+    if (rr == 0 && !path.empty()) {
+      persist_path_ = path;
+      persist_enabled_ = true;
+    }
+    return rr;
+  }
+
+  void close_persist_file() {
+    std::lock_guard<std::mutex> lk(mu_);
+    persist_enabled_ = false;
+    persist_path_.clear();
+  }
+
+  bool persist_enabled() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return persist_enabled_;
+  }
+
+  std::string persist_path() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return persist_path_;
+  }
+
+  void set_lease_renew_fn(LeaseRenewFn fn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    lease_renew_fn_ = std::move(fn);
+  }
+
+  bool has_lease_renew_fn() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return static_cast<bool>(lease_renew_fn_);
+  }
+
+  std::vector<PersistedLockRecord> locks_for_inode(uint64_t ino) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<PersistedLockRecord> out;
+    auto it = locks_.find(ino);
+    if (it != locks_.end()) {
+      for (const auto &r : it->second) {
+        out.push_back(PersistedLockRecord{ino, r.owner, r.pid, r.type, r.start,
+                                          r.end, false});
+      }
+    }
+    auto fit = flocks_.find(ino);
+    if (fit != flocks_.end()) {
+      for (const auto &r : fit->second) {
+        out.push_back(PersistedLockRecord{ino, r.owner, r.pid, r.type, r.start,
+                                          r.end, true});
+      }
+    }
+    return out;
   }
 
   // Implements F_GETLK: populates `*fl` with the first conflicting lock from a
@@ -153,6 +273,7 @@ class PosixLockManager {
     std::unique_lock<std::mutex> lk(mu_);
     if (fl.l_type == F_UNLCK) {
       apply_unlock_locked(ino, owner, s, e);
+      (void)persist_locked();
       cv_.notify_all();
       return 0;
     }
@@ -179,7 +300,28 @@ class PosixLockManager {
       if (wr < 0) return wr;
     }
 
+    std::vector<LockRange> saved_ino_locks;
+    bool had_ino = false;
+    if (persist_enabled_) {
+      auto it = locks_.find(ino);
+      if (it != locks_.end()) {
+        had_ino = true;
+        saved_ino_locks = it->second;
+      }
+    }
     apply_lock_locked(ino, owner, fl.l_pid, fl.l_type, s, e);
+    if (persist_enabled_) {
+      int pr = persist_locked();
+      if (pr != 0) {
+        if (had_ino) {
+          locks_[ino] = std::move(saved_ino_locks);
+        } else {
+          locks_.erase(ino);
+          if (flocks_.count(ino) == 0) lease_renewed_ms_.erase(ino);
+        }
+        return pr;
+      }
+    }
     touch_lease_locked(ino);
     cv_.notify_all();
     return 0;
@@ -202,25 +344,38 @@ class PosixLockManager {
     size_t removed = before - vec.size();
     if (vec.empty()) {
       locks_.erase(it);
-      lease_renewed_ms_.erase(ino);
+      if (flocks_.count(ino) == 0) lease_renewed_ms_.erase(ino);
     }
-    if (removed > 0) cv_.notify_all();
+    if (removed > 0) {
+      (void)persist_locked();
+      cv_.notify_all();
+    }
     return removed;
   }
 
-  // Coalesced lease renewal: scans all active locked inodes whose lease is due
-  // (`now - last_renew >= renew_interval_ms`) and invokes `batch_renew_fn` ONCE
-  // with the coalesced vector of inode IDs.
+  // Coalesced lease renewal: scans all active locked inodes (POSIX & flock)
+  // whose lease is due (`now - last_renew >= renew_interval_ms`) and invokes
+  // `batch_renew_fn` (or the registered `LeaseRenewFn`) ONCE with the
+  // coalesced sorted vector of inode IDs.
   size_t renew_coalesced_leases(
       uint64_t renew_interval_ms,
-      const std::function<bool(const std::vector<uint64_t> &)> &batch_renew_fn,
+      const LeaseRenewFn &batch_renew_fn = {},
       uint64_t override_now_ms = 0) {
-    if (!batch_renew_fn) return 0;
+    LeaseRenewFn fn = batch_renew_fn;
     const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
     std::vector<uint64_t> due;
     {
       std::lock_guard<std::mutex> lk(mu_);
+      if (!fn) fn = lease_renew_fn_;
+      if (!fn) return 0;
       for (const auto &[ino, vec] : locks_) {
+        if (vec.empty()) continue;
+        uint64_t last = lease_renewed_ms_[ino];
+        if (now >= last + renew_interval_ms) {
+          due.push_back(ino);
+        }
+      }
+      for (const auto &[ino, vec] : flocks_) {
         if (vec.empty()) continue;
         uint64_t last = lease_renewed_ms_[ino];
         if (now >= last + renew_interval_ms) {
@@ -230,11 +385,15 @@ class PosixLockManager {
     }
     if (due.empty()) return 0;
     std::sort(due.begin(), due.end());
-    if (!batch_renew_fn(due)) return 0;
+    due.erase(std::unique(due.begin(), due.end()), due.end());
+    if (!fn(due)) {
+      lease_renew_errors_.fetch_add(1, std::memory_order_relaxed);
+      return 0;
+    }
     {
       std::lock_guard<std::mutex> lk(mu_);
       for (uint64_t ino : due) {
-        if (locks_.count(ino) != 0) {
+        if (locks_.count(ino) != 0 || flocks_.count(ino) != 0) {
           lease_renewed_ms_[ino] = now;
         }
       }
@@ -255,7 +414,9 @@ class PosixLockManager {
     }
     std::unique_lock<std::mutex> lk(mu_);
     if (type == F_UNLCK) {
-      remove_flock_owner_locked(ino, owner);
+      if (remove_flock_owner_locked(ino, owner) > 0) {
+        (void)persist_locked();
+      }
       cv_.notify_all();
       return 0;
     }
@@ -279,8 +440,29 @@ class PosixLockManager {
       int wr = wait_slice_locked(lk, has_deadline, deadline, &backoff_us, cancel);
       if (wr < 0) return wr;
     }
+    std::vector<LockRange> saved_flocks;
+    bool had_flock = false;
+    if (persist_enabled_) {
+      auto fit = flocks_.find(ino);
+      if (fit != flocks_.end()) {
+        had_flock = true;
+        saved_flocks = fit->second;
+      }
+    }
     remove_flock_owner_locked(ino, owner);
     flocks_[ino].push_back(LockRange{owner, pid, type, 0, kEndOfFile});
+    if (persist_enabled_) {
+      int pr = persist_locked();
+      if (pr != 0) {
+        if (had_flock) {
+          flocks_[ino] = std::move(saved_flocks);
+        } else {
+          flocks_.erase(ino);
+          if (locks_.count(ino) == 0) lease_renewed_ms_.erase(ino);
+        }
+        return pr;
+      }
+    }
     touch_lease_locked(ino);
     cv_.notify_all();
     return 0;
@@ -314,7 +496,10 @@ class PosixLockManager {
   size_t release_flock_owner(uint64_t ino, uint64_t owner) {
     std::lock_guard<std::mutex> lk(mu_);
     size_t removed = remove_flock_owner_locked(ino, owner);
-    if (removed > 0) cv_.notify_all();
+    if (removed > 0) {
+      (void)persist_locked();
+      cv_.notify_all();
+    }
     return removed;
   }
 
@@ -352,6 +537,9 @@ class PosixLockManager {
       }
       touch_lease_locked(r.ino);
       ++imported;
+    }
+    if (imported > 0) {
+      (void)persist_locked();
     }
     cv_.notify_all();
     return imported;
@@ -412,6 +600,7 @@ class PosixLockManager {
     locks_.clear();
     flocks_.clear();
     lease_renewed_ms_.clear();
+    (void)persist_locked();
     cv_.notify_all();
   }
 
@@ -437,10 +626,233 @@ class PosixLockManager {
     s.coalesced_renew_batches =
         coalesced_renew_batches_.load(std::memory_order_relaxed);
     s.leases_renewed = leases_renewed_.load(std::memory_order_relaxed);
+    s.lease_renew_errors = lease_renew_errors_.load(std::memory_order_relaxed);
+    s.persist_writes = persist_writes_.load(std::memory_order_relaxed);
+    s.persist_errors = persist_errors_.load(std::memory_order_relaxed);
     return s;
   }
 
  private:
+  static void fsync_parent_dir(const std::string &path) {
+    size_t slash = path.rfind('/');
+    std::string dir = (slash == std::string::npos)
+                          ? std::string(".")
+                          : (slash == 0 ? std::string("/")
+                                        : path.substr(0, slash));
+    int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+      (void)::fsync(dfd);
+      ::close(dfd);
+    }
+  }
+
+  int persist_locked() {
+    if (!persist_enabled_ || persist_path_.empty()) return 0;
+    std::vector<PersistedLockRecord> recs;
+    for (const auto &[ino, vec] : locks_) {
+      for (const auto &r : vec) {
+        recs.push_back(PersistedLockRecord{ino, r.owner, r.pid, r.type, r.start,
+                                           r.end, false});
+      }
+    }
+    for (const auto &[ino, vec] : flocks_) {
+      for (const auto &r : vec) {
+        recs.push_back(PersistedLockRecord{ino, r.owner, r.pid, r.type, r.start,
+                                           r.end, true});
+      }
+    }
+
+    const size_t total_bytes =
+        kPersistHeaderBytes + recs.size() * kPersistRecordBytes;
+    std::vector<uint8_t> buf(total_bytes, 0);
+    for (size_t i = 0; i < recs.size(); ++i) {
+      uint8_t *p = buf.data() + kPersistHeaderBytes + i * kPersistRecordBytes;
+      const auto &r = recs[i];
+      oplog_le::put_u64(p + 0, r.ino);
+      oplog_le::put_u64(p + 8, r.owner);
+      oplog_le::put_u64(p + 16, r.start);
+      oplog_le::put_u64(p + 24, r.end);
+      oplog_le::put_u64(p + 32, static_cast<uint64_t>(static_cast<int64_t>(r.pid)));
+      oplog_le::put_u16(p + 40, static_cast<uint16_t>(r.type));
+      oplog_le::put_u16(p + 42, r.is_flock ? 1u : 0u);
+      oplog_le::put_u32(p + 44, 0u);
+    }
+    const uint32_t payload_crc =
+        recs.empty()
+            ? 0u
+            : oplog_le::crc32c_sw(buf.data() + kPersistHeaderBytes,
+                                  recs.size() * kPersistRecordBytes);
+    const uint64_t next_seq = persist_seq_ + 1;
+    uint8_t *h = buf.data();
+    oplog_le::put_u64(h + 0, kPersistMagic);
+    oplog_le::put_u32(h + 8, kPersistVersion);
+    oplog_le::put_u32(h + 12, 0u);
+    oplog_le::put_u64(h + 16, next_seq);
+    oplog_le::put_u64(h + 24, static_cast<uint64_t>(recs.size()));
+    oplog_le::put_u32(h + 32, payload_crc);
+    const uint32_t hdr_crc = oplog_le::crc32c_sw(h, kPersistHeaderBytes);
+    oplog_le::put_u32(h + 12, hdr_crc);
+
+    const std::string tmp_path =
+        persist_path_ + ".tmp." + std::to_string(::getpid());
+    int fd = ::open(tmp_path.c_str(),
+                    O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+      persist_errors_.fetch_add(1, std::memory_order_relaxed);
+      return -errno;
+    }
+    size_t off = 0;
+    while (off < buf.size()) {
+      ssize_t wn = ::write(fd, buf.data() + off, buf.size() - off);
+      if (wn < 0) {
+        if (errno == EINTR) continue;
+        int err = -errno;
+        ::close(fd);
+        (void)::unlink(tmp_path.c_str());
+        persist_errors_.fetch_add(1, std::memory_order_relaxed);
+        return err;
+      }
+      if (wn == 0) {
+        ::close(fd);
+        (void)::unlink(tmp_path.c_str());
+        persist_errors_.fetch_add(1, std::memory_order_relaxed);
+        return -EIO;
+      }
+      off += static_cast<size_t>(wn);
+    }
+    while (::fdatasync(fd) != 0) {
+      if (errno == EINTR) continue;
+      if (errno == EINVAL) break;
+      int err = -errno;
+      ::close(fd);
+      (void)::unlink(tmp_path.c_str());
+      persist_errors_.fetch_add(1, std::memory_order_relaxed);
+      return err;
+    }
+    if (::close(fd) != 0) {
+      int err = -errno;
+      (void)::unlink(tmp_path.c_str());
+      persist_errors_.fetch_add(1, std::memory_order_relaxed);
+      return err;
+    }
+    if (::rename(tmp_path.c_str(), persist_path_.c_str()) != 0) {
+      int err = -errno;
+      (void)::unlink(tmp_path.c_str());
+      persist_errors_.fetch_add(1, std::memory_order_relaxed);
+      return err;
+    }
+    fsync_parent_dir(persist_path_);
+    persist_seq_ = next_seq;
+    persist_writes_.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+
+  int recover_from_persist_file_locked(const std::string &path) {
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -errno;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+      int err = (errno != 0) ? -errno : -EINVAL;
+      ::close(fd);
+      return err;
+    }
+    if (st.st_size < static_cast<off_t>(kPersistHeaderBytes)) {
+      ::close(fd);
+      return -EILSEQ;
+    }
+    const size_t fsize = static_cast<size_t>(st.st_size);
+    void *mapped = ::mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapped == MAP_FAILED) {
+      int err = -errno;
+      ::close(fd);
+      return err;
+    }
+    const auto *raw = static_cast<const uint8_t *>(mapped);
+    int rc = 0;
+    uint64_t seq = 0;
+    uint64_t rec_cnt = 0;
+    std::vector<PersistedLockRecord> recs;
+
+    if (oplog_le::get_u64(raw + 0) != kPersistMagic ||
+        oplog_le::get_u32(raw + 8) != kPersistVersion) {
+      rc = -EILSEQ;
+    } else {
+      const uint32_t stored_hcrc = oplog_le::get_u32(raw + 12);
+      uint8_t htmp[kPersistHeaderBytes];
+      std::memcpy(htmp, raw, kPersistHeaderBytes);
+      oplog_le::put_u32(htmp + 12, 0u);
+      if (oplog_le::crc32c_sw(htmp, kPersistHeaderBytes) != stored_hcrc) {
+        rc = -EILSEQ;
+      } else {
+        seq = oplog_le::get_u64(raw + 16);
+        rec_cnt = oplog_le::get_u64(raw + 24);
+        const uint32_t stored_pcrc = oplog_le::get_u32(raw + 32);
+        if (rec_cnt >
+                (std::numeric_limits<size_t>::max() - kPersistHeaderBytes) /
+                    kPersistRecordBytes ||
+            kPersistHeaderBytes + static_cast<size_t>(rec_cnt) *
+                                      kPersistRecordBytes !=
+                fsize) {
+          rc = -EILSEQ;
+        } else {
+          const uint32_t calc_pcrc =
+              (rec_cnt == 0)
+                  ? 0u
+                  : oplog_le::crc32c_sw(
+                        raw + kPersistHeaderBytes,
+                        static_cast<size_t>(rec_cnt) * kPersistRecordBytes);
+          if (calc_pcrc != stored_pcrc) {
+            rc = -EILSEQ;
+          } else {
+            recs.reserve(static_cast<size_t>(rec_cnt));
+            for (size_t i = 0; i < static_cast<size_t>(rec_cnt); ++i) {
+              const uint8_t *p =
+                  raw + kPersistHeaderBytes + i * kPersistRecordBytes;
+              PersistedLockRecord r;
+              r.ino = oplog_le::get_u64(p + 0);
+              r.owner = oplog_le::get_u64(p + 8);
+              r.start = oplog_le::get_u64(p + 16);
+              r.end = oplog_le::get_u64(p + 24);
+              r.pid = static_cast<pid_t>(static_cast<int64_t>(
+                  oplog_le::get_u64(p + 32)));
+              r.type = static_cast<int16_t>(oplog_le::get_u16(p + 40));
+              r.is_flock = (oplog_le::get_u16(p + 42) & 1u) != 0;
+              if (r.type != F_RDLCK && r.type != F_WRLCK) {
+                rc = -EILSEQ;
+                break;
+              }
+              if (r.end < r.start) {
+                rc = -EILSEQ;
+                break;
+              }
+              recs.push_back(r);
+            }
+          }
+        }
+      }
+    }
+
+    (void)::munmap(mapped, fsize);
+    ::close(fd);
+    if (rc != 0) return rc;
+
+    locks_.clear();
+    flocks_.clear();
+    lease_renewed_ms_.clear();
+    for (const auto &r : recs) {
+      if (r.is_flock) {
+        remove_flock_owner_locked(r.ino, r.owner);
+        flocks_[r.ino].push_back(
+            LockRange{r.owner, r.pid, r.type, 0, kEndOfFile});
+      } else {
+        apply_lock_locked(r.ino, r.owner, r.pid, r.type, r.start, r.end);
+      }
+      touch_lease_locked(r.ino);
+    }
+    persist_seq_ = seq;
+    cv_.notify_all();
+    return 0;
+  }
   int wait_slice_locked(std::unique_lock<std::mutex> &lk, bool has_deadline,
                         std::chrono::steady_clock::time_point deadline,
                         uint64_t *backoff_us,
@@ -526,7 +938,7 @@ class PosixLockManager {
     }
     if (next.empty()) {
       locks_.erase(it);
-      lease_renewed_ms_.erase(ino);
+      if (flocks_.count(ino) == 0) lease_renewed_ms_.erase(ino);
     } else {
       it->second.swap(next);
     }
@@ -599,6 +1011,10 @@ class PosixLockManager {
   std::unordered_map<uint64_t, std::vector<LockRange>> locks_;
   std::unordered_map<uint64_t, std::vector<LockRange>> flocks_;
   std::unordered_map<uint64_t, uint64_t> lease_renewed_ms_;
+  LeaseRenewFn lease_renew_fn_;
+  std::string persist_path_;
+  bool persist_enabled_ = false;
+  uint64_t persist_seq_ = 0;
   std::atomic<uint64_t> getlk_ops_{0};
   std::atomic<uint64_t> setlk_ops_{0};
   std::atomic<uint64_t> flock_ops_{0};
@@ -608,6 +1024,9 @@ class PosixLockManager {
   std::atomic<uint64_t> cooperative_yields_{0};
   std::atomic<uint64_t> coalesced_renew_batches_{0};
   std::atomic<uint64_t> leases_renewed_{0};
+  std::atomic<uint64_t> lease_renew_errors_{0};
+  std::atomic<uint64_t> persist_writes_{0};
+  std::atomic<uint64_t> persist_errors_{0};
 };
 
 }  // namespace OssFileSystem

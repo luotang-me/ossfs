@@ -52,6 +52,7 @@ namespace clouddrive {
 
 // Process-wide state shared across all per-vCPU CloudDriveStore instances.
 class CloudDriveStore;
+class SharedEndpointResolver;
 
 struct CloudDriveShared {
   ~CloudDriveShared();

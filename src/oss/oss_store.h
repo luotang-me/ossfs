@@ -30,11 +30,14 @@
 #include "common/fast_init_probe.h"
 #include "common/hazard_cred.h"
 #include "common/remote_fast_fail.h"
-#include "oss/clouddrive/cd_hardlink.h"
 #include "obj_store.h"
 #include "oss_patched.h"
 
 namespace OssFileSystem {
+
+namespace clouddrive {
+class HardlinkRegistry;
+}  // namespace clouddrive
 
 using namespace photon::objstore_from_photon;
 
@@ -53,15 +56,14 @@ struct OssStoreSharedState {
     std::map<int, std::string> part_etags;
   };
 
-  explicit OssStoreSharedState(uint64_t fast_fail_sec = 0) {
-    fast_fail.configure(fast_fail_sec * 1000ULL);
-  }
+  explicit OssStoreSharedState(uint64_t fast_fail_sec = 0);
+  ~OssStoreSharedState();
 
   std::mutex mpu_track_mu;
   std::unordered_map<void *, MpuTrackInfo> mpu_tracks;
   RemoteFastFail fast_fail;
   HazardCredentialStore hazard_creds;
-  clouddrive::HardlinkRegistry hardlink_reg;
+  std::unique_ptr<clouddrive::HardlinkRegistry> hardlink_reg;
   mutable std::shared_mutex xattr_mu;
   std::unordered_map<std::string, std::map<std::string, std::string>>
       object_xattrs;
@@ -225,7 +227,7 @@ class OssStore : public IObjStore {
   }
   std::string creds_fingerprint() const;
   clouddrive::HardlinkRegistry &hardlink_registry() {
-    return shared_->hardlink_reg;
+    return *shared_->hardlink_reg;
   }
   std::shared_ptr<OssStoreSharedState> shared_state() const { return shared_; }
 

@@ -346,6 +346,19 @@ void DoneOplogMap::evict_locked(uint64_t now) {
 // ---------------------------------------------------------------------------
 // MmapNodeTable
 // ---------------------------------------------------------------------------
+void MmapNodeTable::fsync_parent_dir(const std::string &path) {
+  size_t slash = path.rfind('/');
+  std::string dir = (slash == std::string::npos)
+                        ? std::string(".")
+                        : (slash == 0 ? std::string("/")
+                                      : path.substr(0, slash));
+  int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd >= 0) {
+    (void)::fsync(dfd);
+    ::close(dfd);
+  }
+}
+
 int MmapNodeTable::open_or_recover(const std::string &table_path,
                                    const std::string &wal_path,
                                    size_t initial_slots,
@@ -357,6 +370,11 @@ int MmapNodeTable::open_or_recover(const std::string &table_path,
   page_size_ = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
   if (page_size_ < 4096) page_size_ = 4096;
   header_region_bytes_ = align_up(kDualHeaderBytes, page_size_);
+  if (initial_slots >
+      (std::numeric_limits<size_t>::max() - header_region_bytes_ - page_size_) /
+          sizeof(NodeSlotAB)) {
+    return -EOVERFLOW;
+  }
   reserve_bytes_ = align_up(
       std::max<size_t>(max_reserve_bytes,
                        header_region_bytes_ + initial_slots * sizeof(NodeSlotAB)),
@@ -375,18 +393,75 @@ int MmapNodeTable::open_or_recover(const std::string &table_path,
     return err;
   }
 
-  size_t min_bytes = align_up(
+  const size_t cur_sz = static_cast<size_t>(std::max<off_t>(0, st.st_size));
+  const size_t min_bytes = align_up(
       header_region_bytes_ +
           std::max<size_t>(initial_slots, 32) * sizeof(NodeSlotAB),
       page_size_);
-  bool existing = (static_cast<size_t>(st.st_size) >= header_region_bytes_);
+
+  SuperHeader chosen{};
+  bool recovering_existing = false;
+  if (cur_sz > 0) {
+    // P47-2: Pre-read dual headers BEFORE modifying or mapping an existing
+    // non-empty file so incompatible v1 tables (`-EPROTONOSUPPORT`) or corrupt
+    // headers (`-EILSEQ`) fail closed without zeroing/clobbering existing data.
+    if (cur_sz < kDualHeaderBytes) {
+      close_locked();
+      return -EILSEQ;
+    }
+    auto pread_exact = [&](off_t off, void *dst, size_t len) -> bool {
+      auto *p = static_cast<uint8_t *>(dst);
+      size_t got = 0;
+      while (got < len) {
+        ssize_t rn = ::pread(fd_, p + got, len - got, off + static_cast<off_t>(got));
+        if (rn < 0 && errno == EINTR) continue;
+        if (rn <= 0) return false;
+        got += static_cast<size_t>(rn);
+      }
+      return true;
+    };
+    uint8_t raw_a[128] = {};
+    uint8_t raw_b[128] = {};
+    if (!pread_exact(0, raw_a, sizeof(raw_a)) ||
+        !pread_exact(static_cast<off_t>(kHeaderSlotBytes), raw_b, sizeof(raw_b))) {
+      close_locked();
+      return -EIO;
+    }
+    SuperHeader ha{}, hb{};
+    std::memcpy(&ha, raw_a, sizeof(ha));
+    std::memcpy(&hb, raw_b, sizeof(hb));
+    const bool va_ok = (ha.magic == kMagic && ha.version == kVersion &&
+                        ha.crc32 == ha.compute_crc());
+    const bool vb_ok = (hb.magic == kMagic && hb.version == kVersion &&
+                        hb.crc32 == hb.compute_crc());
+    if (!va_ok && !vb_ok) {
+      const bool incompatible_ver =
+          (ha.magic == kMagic && ha.version != kVersion) ||
+          (hb.magic == kMagic && hb.version != kVersion);
+      close_locked();
+      return incompatible_ver ? -EPROTONOSUPPORT : -EILSEQ;
+    }
+    const bool use_a = (va_ok && (!vb_ok || ha.seq >= hb.seq));
+    chosen = use_a ? ha : hb;
+    SuperHeaderExt ext{};
+    std::memcpy(&ext, (use_a ? raw_a : raw_b) + kSuperHeaderExtOffset, sizeof(ext));
+    if (ext.ext_magic == SuperHeaderExt::kExtMagic &&
+        ext.ext_version == SuperHeaderExt::kExtVersion &&
+        ext.crc32 == ext.compute_crc() && ext.reserved_va_bytes > 0) {
+      reserve_bytes_ = align_up(
+          std::max<size_t>(reserve_bytes_,
+                           static_cast<size_t>(ext.reserved_va_bytes)),
+          page_size_);
+    }
+    recovering_existing = true;
+  }
+
   size_t target_bytes =
-      existing ? align_up(static_cast<size_t>(st.st_size), page_size_)
-               : min_bytes;
+      recovering_existing ? align_up(cur_sz, page_size_) : min_bytes;
   if (target_bytes > reserve_bytes_) {
     reserve_bytes_ = align_up(target_bytes * 2, page_size_);
   }
-  if (static_cast<size_t>(st.st_size) < target_bytes) {
+  if (cur_sz < target_bytes) {
     if (::posix_fallocate(fd_, 0, static_cast<off_t>(target_bytes)) != 0) {
       if (::ftruncate(fd_, static_cast<off_t>(target_bytes)) != 0) {
         int err = -errno;
@@ -415,17 +490,7 @@ int MmapNodeTable::open_or_recover(const std::string &table_path,
   mapped_bytes_ = target_bytes;
   slot_capacity_ = (mapped_bytes_ - header_region_bytes_) / sizeof(NodeSlotAB);
 
-  SuperHeader ha{}, hb{};
-  std::memcpy(&ha, base_, sizeof(ha));
-  std::memcpy(&hb, base_ + kHeaderSlotBytes, sizeof(hb));
-  bool va_ok = (ha.magic == kMagic && ha.version == kVersion &&
-                ha.crc32 == ha.compute_crc());
-  bool vb_ok = (hb.magic == kMagic && hb.version == kVersion &&
-                hb.crc32 == hb.compute_crc());
-
-  if (va_ok || vb_ok) {
-    SuperHeader chosen =
-        (va_ok && (!vb_ok || ha.seq >= hb.seq)) ? ha : hb;
+  if (recovering_existing) {
     // P37-23: Respect persisted page_size when reopening a table created on
     // a host with different page size (e.g. 4K vs 64K ARM64)!
     if (chosen.page_size >= 4096 &&
@@ -450,7 +515,16 @@ int MmapNodeTable::open_or_recover(const std::string &table_path,
     current_lsn_ = 0;
     active_slots_ = 0;
     std::memset(base_, 0, mapped_bytes_);
-    commit_super_header_locked();
+    free_slots_.clear();
+    free_slots_.reserve(slot_capacity_);
+    for (size_t i = slot_capacity_; i > 0; --i) {
+      free_slots_.push_back(i - 1);
+    }
+    int cr = commit_super_header_locked();
+    if (cr != 0) {
+      close_locked();
+      return cr;
+    }
   }
 
   // Open WAL and deterministically replay committed records > checkpoint_lsn_
@@ -497,7 +571,17 @@ int MmapNodeTable::upsert_node(const NodeRecord &rec, bool sync_wal) {
   jr.open_ref_cnt = rec.open_ref_cnt;
   jr.mode = rec.mode;
   std::lock_guard<std::mutex> wlk(wal_io_mu_);
-  if (wal_fd_ < 0 && !base_) return -EBADF;
+  // P47-2: Grow table capacity BEFORE appending WAL record so out-of-space /
+  // VA-expansion errors never leave phantom WAL entries without backing slots.
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!base_ || fd_ < 0) return -EBADF;
+    if (nodeid_to_slot_.find(rec.nodeid) == nodeid_to_slot_.end() &&
+        free_slots_.empty()) {
+      int gr = grow_locked(slot_capacity_ + 64);
+      if (gr != 0) return gr;
+    }
+  }
   jr.lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel) + 1;
   int wr = append_wal_record_io_locked(
       jr, std::string_view(rec.name.data(), jr.name_len), sync_wal);
@@ -597,89 +681,257 @@ int MmapNodeTable::checkpoint() {
   std::lock_guard<std::mutex> wlk(wal_io_mu_);
   std::lock_guard<std::mutex> lk(mu_);
   if (!base_ || fd_ < 0) return -EBADF;
+
+  // P47-2: Crash-safe checkpoint ordering:
+  //   1. msync(MS_SYNC) all slot data pages first so live A/B slot copies are
+  //      durable before WAL compaction or SuperHeader advancement.
+  //   2. Write compacted tmp_wal containing live kLongName records + active
+  //      DoneOplog entries, fdatasync(tmp_wal), atomically rename(tmp_wal,
+  //      wal_path_) and fsync(parent_dir) BEFORE updating SuperHeader!
+  //   3. ONLY AFTER the compacted WAL is atomically durable on disk, advance
+  //      checkpoint_lsn_ and msync(MS_SYNC) the alternate SuperHeader.
+  // This guarantees a crash at ANY point can never advance checkpoint_lsn past
+  // uncompacted long filenames or lose active oplog entries.
+  if (mapped_bytes_ > header_region_bytes_) {
+    if (::msync(base_ + header_region_bytes_,
+                mapped_bytes_ - header_region_bytes_, MS_SYNC) != 0) {
+      return -errno;
+    }
+  }
+
   const uint64_t sync_lsn =
       std::max(current_lsn_, next_lsn_.load(std::memory_order_acquire));
-  current_lsn_ = sync_lsn;
-  checkpoint_lsn_ = sync_lsn;
-  commit_super_header_locked();
-  (void)::msync(base_, mapped_bytes_, MS_SYNC);
+
   if (wal_fd_ >= 0 && !wal_path_.empty()) {
     std::string tmp_wal = wal_path_ + ".ckpt.tmp";
     int nfd = ::open(tmp_wal.c_str(),
                      O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
                      0600);
-    if (nfd >= 0) {
-      bool ok = true;
-      auto write_rec = [&](JournalRecord &jr, std::string_view name) {
-        jr.magic = JournalRecord::kWalMagic;
-        jr.name_len = static_cast<uint16_t>(name.size());
-        jr.crc32 = jr.compute_crc(name);
-        std::string frame(sizeof(jr) + name.size(), '\0');
-        std::memcpy(&frame[0], &jr, sizeof(jr));
-        if (!name.empty()) {
-          std::memcpy(&frame[sizeof(jr)], name.data(), name.size());
+    if (nfd < 0) {
+      return -errno;
+    }
+    int io_err = 0;
+    uint64_t staged_lsn = sync_lsn;
+    auto write_rec = [&](JournalRecord &jr, std::string_view name) {
+      jr.magic = JournalRecord::kWalMagic;
+      jr.name_len = static_cast<uint16_t>(name.size());
+      jr.crc32 = jr.compute_crc(name);
+      std::string frame(sizeof(jr) + name.size(), '\0');
+      std::memcpy(&frame[0], &jr, sizeof(jr));
+      if (!name.empty()) {
+        std::memcpy(&frame[sizeof(jr)], name.data(), name.size());
+      }
+      const char *p = frame.data();
+      size_t rem = frame.size();
+      while (rem > 0) {
+        ssize_t wn = ::write(nfd, p, rem);
+        if (wn < 0) {
+          if (errno == EINTR) continue;
+          io_err = -errno;
+          return;
         }
-        const char *p = frame.data();
-        size_t rem = frame.size();
-        while (rem > 0) {
-          ssize_t wn = ::write(nfd, p, rem);
-          if (wn < 0) {
-            if (errno == EINTR) continue;
-            ok = false;
-            return;
-          }
-          if (wn == 0) {
-            ok = false;
-            return;
-          }
-          p += wn;
-          rem -= static_cast<size_t>(wn);
+        if (wn == 0) {
+          io_err = -EIO;
+          return;
         }
-      };
-      for (const auto &kv : nodeid_to_slot_) {
-        const NodeSlot s = read_active_slot_const_locked(kv.second);
-        ThreeTierNamePool::Handle h{s.name_tier, s.name_slot_idx, s.name_len};
-        std::string full_nm = name_pool_.read(h);
-        if (full_nm.size() > sizeof(s.inline_name) - 1) {
-          JournalRecord jr{};
-          jr.op = static_cast<uint8_t>(JournalOp::kLongName);
-          jr.lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel) + 1;
-          jr.nodeid = s.nodeid;
-          write_rec(jr, full_nm);
-          if (!ok) break;
+        p += wn;
+        rem -= static_cast<size_t>(wn);
+      }
+    };
+    for (const auto &kv : nodeid_to_slot_) {
+      const NodeSlot s = read_active_slot_const_locked(kv.second);
+      ThreeTierNamePool::Handle h{s.name_tier, s.name_slot_idx, s.name_len};
+      std::string full_nm = name_pool_.read(h);
+      if (full_nm.size() > sizeof(s.inline_name) - 1) {
+        JournalRecord jr{};
+        jr.op = static_cast<uint8_t>(JournalOp::kLongName);
+        jr.lsn = ++staged_lsn;
+        jr.nodeid = s.nodeid;
+        write_rec(jr, full_nm);
+        if (io_err != 0) break;
+      }
+    }
+    if (io_err == 0) {
+      for (const auto &e : done_oplog_.snapshot_active()) {
+        JournalRecord jr{};
+        jr.op = static_cast<uint8_t>(
+            e.state == OplogState::kReady ? JournalOp::kFuseReady
+                                          : JournalOp::kFuseDone);
+        jr.oplog_state = static_cast<uint8_t>(e.state);
+        jr.lsn = ++staged_lsn;
+        jr.fuse_unique = e.fuse_unique;
+        jr.fuse_opcode = e.opcode;
+        jr.fuse_err = e.err;
+        jr.nodeid = e.nodeid;
+        jr.generation = e.generation;
+        write_rec(jr, {});
+        if (io_err != 0) break;
+      }
+    }
+    if (io_err == 0) {
+      while (::fdatasync(nfd) != 0) {
+        if (errno == EINTR) continue;
+        if (errno == EINVAL) break;
+        io_err = -errno;
+        break;
+      }
+    }
+    if (::close(nfd) != 0 && io_err == 0) {
+      io_err = -errno;
+    }
+    if (io_err != 0) {
+      (void)::unlink(tmp_wal.c_str());
+      return io_err;
+    }
+    if (::rename(tmp_wal.c_str(), wal_path_.c_str()) != 0) {
+      int err = -errno;
+      (void)::unlink(tmp_wal.c_str());
+      return err;
+    }
+    fsync_parent_dir(wal_path_);
+    int reopened = ::open(wal_path_.c_str(),
+                          O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (reopened < 0) {
+      return -errno;
+    }
+    ::close(wal_fd_);
+    wal_fd_ = reopened;
+    next_lsn_.store(staged_lsn, std::memory_order_release);
+    current_lsn_ = staged_lsn;
+  } else {
+    current_lsn_ = sync_lsn;
+  }
+
+  checkpoint_lsn_ = sync_lsn;
+  int cr = commit_super_header_locked();
+  if (cr != 0) return cr;
+  checkpoints_++;
+  return 0;
+}
+
+size_t MmapNodeTable::reclaim_free_pages(size_t max_reclaim_bytes,
+                                         ReclaimStats *stats_out) {
+  if (stats_out) *stats_out = ReclaimStats{};
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!base_ || fd_ < 0 || slot_capacity_ == 0 || max_reclaim_bytes == 0 ||
+      pending_reclaim_slots_.empty()) {
+    return 0;
+  }
+  const size_t max_pages =
+      (max_reclaim_bytes == kUnlimitedReclaimBytes)
+          ? std::numeric_limits<size_t>::max()
+          : (max_reclaim_bytes / page_size_);
+  if (max_pages == 0) return 0;
+
+  const size_t slot_size = sizeof(NodeSlotAB);
+  const size_t data_offset = header_region_bytes_;
+  const size_t file_end = data_offset + slot_capacity_ * slot_size;
+  const size_t first_full_page = (data_offset + page_size_ - 1) / page_size_;
+  const size_t last_full_page = file_end / page_size_;
+  if (last_full_page <= first_full_page) {
+    pending_reclaim_slots_.clear();
+    pending_reclaim_set_.clear();
+    return 0;
+  }
+
+  std::unordered_set<size_t> checked_pages;
+  std::vector<size_t> free_pages;
+  size_t processed_slots = 0;
+
+  while (!pending_reclaim_slots_.empty() && free_pages.size() < max_pages) {
+    const size_t slot = pending_reclaim_slots_.front();
+    pending_reclaim_slots_.pop_front();
+    pending_reclaim_set_.erase(slot);
+    ++processed_slots;
+    if (slot >= slot_capacity_) continue;
+
+    const size_t slot_begin = data_offset + slot * slot_size;
+    const size_t slot_end = slot_begin + slot_size;
+    size_t first_page = std::max(slot_begin / page_size_, first_full_page);
+    if (first_page >= last_full_page) continue;
+    size_t last_page = std::min((slot_end - 1) / page_size_, last_full_page - 1);
+
+    for (size_t p = first_page; p <= last_page; ++p) {
+      if (!checked_pages.insert(p).second) continue;
+      const size_t page_begin = p * page_size_;
+      const size_t page_end = page_begin + page_size_;
+      const size_t first_slot = (page_begin - data_offset) / slot_size;
+      const size_t last_slot = std::min<size_t>(
+          slot_capacity_ - 1, (page_end - 1 - data_offset) / slot_size);
+      bool has_live = false;
+      for (size_t s = first_slot; s <= last_slot; ++s) {
+        NodeSlot active = read_active_slot_const_locked(s);
+        if ((active.flags & kFlagOccupied) != 0) {
+          has_live = true;
+          break;
         }
       }
-      if (ok) {
-        for (const auto &e : done_oplog_.snapshot_active()) {
-          JournalRecord jr{};
-          jr.op = static_cast<uint8_t>(
-              e.state == OplogState::kReady ? JournalOp::kFuseReady
-                                            : JournalOp::kFuseDone);
-          jr.oplog_state = static_cast<uint8_t>(e.state);
-          jr.lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel) + 1;
-          jr.fuse_unique = e.fuse_unique;
-          jr.fuse_opcode = e.opcode;
-          jr.fuse_err = e.err;
-          jr.nodeid = e.nodeid;
-          jr.generation = e.generation;
-          write_rec(jr, {});
-          if (!ok) break;
-        }
-      }
-      if (ok && ::fdatasync(nfd) == 0 &&
-          ::rename(tmp_wal.c_str(), wal_path_.c_str()) == 0) {
-        ::close(wal_fd_);
-        wal_fd_ = ::open(wal_path_.c_str(),
-                         O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
-        ::close(nfd);
-      } else {
-        ::close(nfd);
-        (void)::unlink(tmp_wal.c_str());
+      if (!has_live) {
+        free_pages.push_back(p);
+        if (free_pages.size() >= max_pages) break;
       }
     }
   }
-  checkpoints_++;
-  return 0;
+
+  if (stats_out) {
+    stats_out->processed_slots = processed_slots;
+    stats_out->candidate_pages = free_pages.size();
+  }
+  if (free_pages.empty()) return 0;
+
+  // P47-2: Persist SuperHeader BEFORE reclaiming empty data page spans.
+  if (commit_super_header_locked() != 0 ||
+      ::msync(base_, header_region_bytes_, MS_SYNC) != 0) {
+    if (stats_out) stats_out->failed_ranges++;
+    return 0;
+  }
+
+  std::sort(free_pages.begin(), free_pages.end());
+  size_t reclaimed_bytes = 0;
+  size_t reclaimed_pages = 0;
+  size_t failed_ranges = 0;
+  size_t range_begin = 0;
+  while (range_begin < free_pages.size()) {
+    size_t range_end = range_begin + 1;
+    while (range_end < free_pages.size() &&
+           free_pages[range_end] == free_pages[range_end - 1] + 1) {
+      ++range_end;
+    }
+    const size_t file_off = free_pages[range_begin] * page_size_;
+    const size_t span_pages = range_end - range_begin;
+    const size_t span_bytes = span_pages * page_size_;
+    uint8_t *span_addr = base_ + file_off;
+    bool ok = (::msync(span_addr, span_bytes, MS_SYNC) == 0);
+#ifdef MADV_PAGEOUT
+    if (ok && ::madvise(span_addr, span_bytes, MADV_PAGEOUT) != 0 &&
+        errno != EINVAL) {
+      ok = false;
+    }
+#endif
+    int mr = ok ? ::madvise(span_addr, span_bytes, MADV_DONTNEED) : -1;
+#ifdef POSIX_FADV_DONTNEED
+    int fr = ok ? ::posix_fadvise(fd_, static_cast<off_t>(file_off),
+                                  static_cast<off_t>(span_bytes),
+                                  POSIX_FADV_DONTNEED)
+                : -1;
+#else
+    int fr = -1;
+#endif
+    if (ok && (mr == 0 || fr == 0)) {
+      reclaimed_bytes += span_bytes;
+      reclaimed_pages += span_pages;
+    } else {
+      ++failed_ranges;
+    }
+    range_begin = range_end;
+  }
+  total_reclaimed_bytes_ += reclaimed_bytes;
+  if (stats_out) {
+    stats_out->reclaimed_pages = reclaimed_pages;
+    stats_out->reclaimed_bytes = reclaimed_bytes;
+    stats_out->failed_ranges = failed_ranges;
+  }
+  return reclaimed_bytes;
 }
 
 bool MmapNodeTable::get_node(uint64_t nodeid, NodeRecord *out) const {
@@ -797,28 +1049,79 @@ void MmapNodeTable::write_slot_ab_locked(size_t idx, const NodeSlot &in_next) {
 }
 
 int MmapNodeTable::grow_locked(size_t min_slots) {
+  if (!base_ || fd_ < 0) return -EBADF;
   size_t new_cap = std::max<size_t>(slot_capacity_ * 2, min_slots);
+  if (new_cap >
+      (std::numeric_limits<size_t>::max() - header_region_bytes_ - page_size_) /
+          sizeof(NodeSlotAB)) {
+    return -EOVERFLOW;
+  }
   size_t new_bytes =
       align_up(header_region_bytes_ + new_cap * sizeof(NodeSlotAB), page_size_);
-  if (new_bytes > reserve_bytes_) return -ENOMEM;
-  if (::posix_fallocate(fd_, static_cast<off_t>(mapped_bytes_),
-                        static_cast<off_t>(new_bytes - mapped_bytes_)) != 0) {
-    if (::ftruncate(fd_, static_cast<off_t>(new_bytes)) != 0) return -errno;
+  if (new_bytes <= mapped_bytes_) return 0;
+
+  const size_t old_mapped = mapped_bytes_;
+  if (::posix_fallocate(fd_, static_cast<off_t>(old_mapped),
+                        static_cast<off_t>(new_bytes - old_mapped)) != 0) {
+    if (::ftruncate(fd_, static_cast<off_t>(new_bytes)) != 0) {
+      int err = -errno;
+      (void)::ftruncate(fd_, static_cast<off_t>(old_mapped));
+      return err;
+    }
   }
-  void *m = ::mmap(base_ + mapped_bytes_, new_bytes - mapped_bytes_,
-                   PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd_,
-                   static_cast<off_t>(mapped_bytes_));
-  if (m == MAP_FAILED) return -errno;
+
+  if (new_bytes <= reserve_bytes_) {
+    void *m = ::mmap(base_ + old_mapped, new_bytes - old_mapped,
+                     PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd_,
+                     static_cast<off_t>(old_mapped));
+    if (m == MAP_FAILED) {
+      int err = -errno;
+      (void)::ftruncate(fd_, static_cast<off_t>(old_mapped));
+      return err;
+    }
+  } else {
+    // P47-2: Safe VA expansion when table grows beyond initial reserved VA
+    // window. Because MmapNodeTable never exposes raw slot pointers outside
+    // `mu_`, atomically remap into a larger contiguous PROT_NONE reservation
+    // (using mremap when single-VMA or fresh PROT_NONE + MAP_FIXED otherwise).
+    if (new_bytes > std::numeric_limits<size_t>::max() / 2) {
+      (void)::ftruncate(fd_, static_cast<off_t>(old_mapped));
+      return -EOVERFLOW;
+    }
+    const size_t new_reserve = align_up(
+        std::max<size_t>(reserve_bytes_ * 2, new_bytes * 2), page_size_);
+    void *new_va = ::mmap(nullptr, new_reserve, PROT_NONE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (new_va == MAP_FAILED) {
+      int err = -errno;
+      (void)::ftruncate(fd_, static_cast<off_t>(old_mapped));
+      return err;
+    }
+    void *m = ::mmap(new_va, new_bytes, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_FIXED, fd_, 0);
+    if (m == MAP_FAILED) {
+      int err = -errno;
+      (void)::munmap(new_va, new_reserve);
+      (void)::ftruncate(fd_, static_cast<off_t>(old_mapped));
+      return err;
+    }
+    (void)::munmap(base_, reserve_bytes_);
+    base_ = static_cast<uint8_t *>(new_va);
+    reserve_bytes_ = new_reserve;
+    va_expansions_++;
+  }
+
   size_t old_cap = slot_capacity_;
   mapped_bytes_ = new_bytes;
   slot_capacity_ = (mapped_bytes_ - header_region_bytes_) / sizeof(NodeSlotAB);
-  for (size_t i = old_cap; i < slot_capacity_; ++i) {
-    free_slots_.push_back(i);
+  for (size_t i = slot_capacity_; i > old_cap; --i) {
+    free_slots_.push_back(i - 1);
   }
+  (void)commit_super_header_locked();
   return 0;
 }
 
-void MmapNodeTable::commit_super_header_locked() {
+int MmapNodeTable::commit_super_header_locked() {
   header_seq_++;
   SuperHeader hdr{};
   hdr.magic = kMagic;
@@ -830,14 +1133,23 @@ void MmapNodeTable::commit_super_header_locked() {
   hdr.next_nodeid = next_nodeid_;
   hdr.checkpoint_lsn = checkpoint_lsn_;
   hdr.crc32 = hdr.compute_crc();
+  SuperHeaderExt ext{};
+  ext.reserved_va_bytes = static_cast<uint64_t>(reserve_bytes_);
+  ext.crc32 = ext.compute_crc();
   const size_t off = (header_seq_ & 1ULL) ? 0 : kHeaderSlotBytes;
   std::memcpy(base_ + off, &hdr, sizeof(hdr));
-  (void)::msync(base_ + off, kHeaderSlotBytes, MS_SYNC);
+  std::memcpy(base_ + off + kSuperHeaderExtOffset, &ext, sizeof(ext));
+  if (::msync(base_ + off, kHeaderSlotBytes, MS_SYNC) != 0) {
+    return -errno;
+  }
+  return 0;
 }
 
 void MmapNodeTable::rebuild_in_memory_index_locked() {
   nodeid_to_slot_.clear();
   free_slots_.clear();
+  pending_reclaim_slots_.clear();
+  pending_reclaim_set_.clear();
   name_pool_.clear();
   active_slots_ = 0;
   for (size_t i = 0; i < slot_capacity_; ++i) {
@@ -927,6 +1239,9 @@ void MmapNodeTable::apply_remove_locked(uint64_t nodeid) {
   write_slot_ab_locked(idx, tombstone);
   nodeid_to_slot_.erase(it);
   free_slots_.push_back(idx);
+  if (pending_reclaim_set_.insert(idx).second) {
+    pending_reclaim_slots_.push_back(idx);
+  }
   if (active_slots_ > 0) active_slots_--;
 }
 
@@ -1080,6 +1395,8 @@ void MmapNodeTable::close_locked() {
   active_slots_ = 0;
   nodeid_to_slot_.clear();
   free_slots_.clear();
+  pending_reclaim_slots_.clear();
+  pending_reclaim_set_.clear();
   name_pool_.clear();
 }
 

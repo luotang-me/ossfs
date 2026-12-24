@@ -15,6 +15,7 @@
  */
 
 #include "cd_authorize.h"
+#include "cd_photon_http.h"
 
 #include <errno.h>
 #include <fcntl.h>

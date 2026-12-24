@@ -16,6 +16,12 @@
 
 #include "fuse_upgrade.h"
 
+#include <atomic>
+#ifdef __linux__
+#include <linux/fs.h>
+#include <sys/syscall.h>
+#endif
+
 namespace OssFileSystem {
 
 bool check_upgrade_capability_compatibility(
@@ -381,123 +387,316 @@ bool DowngradeHandoffCoordinator::prepare_compact_tmpfs_inplace_upgrade(
     return true;
   }
 
-PeerCapabilityRegistry::PeerLease PeerCapabilityRegistry::advertise_self(const std::string &base_dir,
-                                  const PersistSchema &schema) {
-    const std::string dir = cap_dir_for(base_dir);
-    if (dir.empty()) return {};
-    (void)::mkdir(base_dir.c_str(), 0700);
-    (void)::mkdir(dir.c_str(), 0700);
-    std::string tmpl = dir + "/peer.XXXXXX";
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    int fd = ::mkstemp(buf.data());
-    if (fd < 0) return {};
-    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
-    (void)::fchmod(fd, 0600);
-    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
-      ::close(fd);
-      ::unlink(buf.data());
-      return {};
-    }
-    std::ostringstream oss;
-    oss << "fdcache=" << schema.fdcache << "\n"
-        << "objects=" << schema.objects << "\n"
-        << "parts=" << schema.parts << "\n"
-        << "nodetable=" << schema.nodetable << "\n"
-        << "hardlink=" << schema.hardlink << "\n"
-        << "manifest=" << schema.manifest << "\n"
-        << "mount_opts=" << schema.mount_opts << "\n"
-        << "journal=" << schema.journal << "\n"
-        << "format_ver=" << schema.format_ver << "\n"
-        << "supported_caps=" << schema.supported_caps << "\n"
-        << "pid=" << (schema.pid > 0 ? schema.pid : ::getpid()) << "\n";
-    std::string payload = oss.str();
-    size_t off = 0;
-    while (off < payload.size()) {
-      ssize_t wn = ::write(fd, payload.data() + off, payload.size() - off);
-      if (wn < 0 && errno == EINTR) continue;
-      if (wn <= 0) {
-        ::close(fd);
-        ::unlink(buf.data());
-        return {};
-      }
-      off += static_cast<size_t>(wn);
-    }
-    (void)::fdatasync(fd);
-    return PeerLease(fd, std::string(buf.data()));
+bool PeerCapabilityRegistry::resolve_mount_lock_identity(
+    const std::string &base_dir, const std::string &mount_key,
+    uint64_t *dev_out, uint64_t *ino_out) {
+  if (dev_out) *dev_out = 0;
+  if (ino_out) *ino_out = 0;
+  const std::string dir = cap_dir_for(base_dir);
+  if (dir.empty() || mount_key.empty()) return false;
+  (void)::mkdir(base_dir.c_str(), 0700);
+  if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return false;
+  struct stat dir_st {};
+  if (::lstat(dir.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+    return false;
+  }
+  uint64_t h = 14695981039346656037ULL;
+  for (unsigned char c : mount_key) {
+    h ^= static_cast<uint64_t>(c);
+    h *= 1099511628211ULL;
+  }
+  char hex[17];
+  std::snprintf(hex, sizeof(hex), "%016llx",
+                static_cast<unsigned long long>(h));
+  const std::string lock_path =
+      dir + "/.mount." + std::string(hex) + ".lock";
+  int fd = ::open(lock_path.c_str(),
+                  O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+  struct stat st {};
+  const bool ok = (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                   st.st_uid == ::geteuid());
+  ::close(fd);
+  if (!ok) return false;
+  if (dev_out) *dev_out = static_cast<uint64_t>(st.st_dev);
+  if (ino_out) *ino_out = static_cast<uint64_t>(st.st_ino);
+  return true;
+}
+
+PeerCapabilityRegistry::PeerLease PeerCapabilityRegistry::advertise_self(
+    const std::string &base_dir, const PersistSchema &schema) {
+  const std::string dir = cap_dir_for(base_dir);
+  if (dir.empty()) return {};
+  (void)::mkdir(base_dir.c_str(), 0700);
+  if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return {};
+  struct stat dir_st {};
+  if (::lstat(dir.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+    return {};
   }
 
-std::vector<PeerCapabilityRegistry::PersistSchema> PeerCapabilityRegistry::inspect_live_peers(
-      const std::string &base_dir, size_t *reaped_dead_out) {
-    std::vector<PersistSchema> peers;
-    size_t reaped = 0;
-    const std::string dir = cap_dir_for(base_dir);
-    if (dir.empty()) {
-      if (reaped_dead_out) *reaped_dead_out = 0;
-      return peers;
+  // P45-12a: Create a hidden draft `.pending.XXXXXX`, acquire LOCK_EX|LOCK_NB,
+  // write & fdatasync the serialized schema, and ONLY THEN atomically publish
+  // to `peer.<pid>.<seq>` via renameat2(RENAME_NOREPLACE) (or link+unlink
+  // fallback) so concurrent inspect_live_peers() never sees an unlocked draft.
+  std::string tmpl = dir + "/.pending.XXXXXX";
+  std::vector<char> buf(tmpl.begin(), tmpl.end());
+  buf.push_back('\0');
+  int fd = ::mkstemp(buf.data());
+  if (fd < 0) return {};
+  const std::string draft_path(buf.data());
+  (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+  (void)::fchmod(fd, 0600);
+  if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    (void)::unlink(draft_path.c_str());
+    ::close(fd);
+    return {};
+  }
+
+  const pid_t eff_pid = schema.pid > 0 ? schema.pid : ::getpid();
+  std::ostringstream oss;
+  oss << "fdcache=" << schema.fdcache << "\n"
+      << "objects=" << schema.objects << "\n"
+      << "parts=" << schema.parts << "\n"
+      << "nodetable=" << schema.nodetable << "\n"
+      << "hardlink=" << schema.hardlink << "\n"
+      << "manifest=" << schema.manifest << "\n"
+      << "mount_opts=" << schema.mount_opts << "\n"
+      << "journal=" << schema.journal << "\n"
+      << "format_ver=" << schema.format_ver << "\n"
+      << "supported_caps=" << schema.supported_caps << "\n"
+      << "pid=" << eff_pid << "\n"
+      << "lock_dev=" << schema.lock_dev << "\n"
+      << "lock_ino=" << schema.lock_ino << "\n";
+  const std::string payload = oss.str();
+  size_t off = 0;
+  while (off < payload.size()) {
+    ssize_t wn = ::write(fd, payload.data() + off, payload.size() - off);
+    if (wn < 0 && errno == EINTR) continue;
+    if (wn <= 0) {
+      (void)::unlink(draft_path.c_str());
+      ::close(fd);
+      return {};
     }
-    DIR *dp = ::opendir(dir.c_str());
-    if (!dp) {
-      if (reaped_dead_out) *reaped_dead_out = 0;
-      return peers;
+    off += static_cast<size_t>(wn);
+  }
+  while (::fdatasync(fd) != 0) {
+    if (errno == EINTR) continue;
+    if (errno == EINVAL) break;
+    (void)::unlink(draft_path.c_str());
+    ::close(fd);
+    return {};
+  }
+
+  auto atomic_publish_noreplace = [](const std::string &src,
+                                     const std::string &dst) -> int {
+#if defined(__linux__) && defined(SYS_renameat2)
+#ifndef RENAME_NOREPLACE
+    constexpr unsigned int kRenameNoReplace = 1u << 0;
+#else
+    constexpr unsigned int kRenameNoReplace = RENAME_NOREPLACE;
+#endif
+    if (::syscall(SYS_renameat2, AT_FDCWD, src.c_str(), AT_FDCWD, dst.c_str(),
+                  kRenameNoReplace) == 0) {
+      return 0;
     }
-    const uid_t my_uid = ::geteuid();
-    struct dirent *de = nullptr;
-    while ((de = ::readdir(dp)) != nullptr) {
-      std::string name(de->d_name);
-      if (name.compare(0, 5, "peer.") != 0) continue;
-      std::string full = dir + "/" + name;
-      int fd = ::open(full.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-      if (fd < 0) continue;
-      struct stat st {};
-      if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != my_uid ||
-          st.st_nlink != 1 || st.st_size <= 0 || st.st_size > 4096) {
-        ::close(fd);
-        continue;
-      }
-      // If we can acquire LOCK_EX|LOCK_NB AND the path still points to the
-      // same inode (anti-unlink-race verification), the peer is dead — reap!
+    int err = errno;
+    if (err != ENOSYS && err != EINVAL && err != EOPNOTSUPP) {
+      return err;
+    }
+#endif
+    if (::link(src.c_str(), dst.c_str()) != 0) {
+      return errno;
+    }
+    (void)::unlink(src.c_str());
+    return 0;
+  };
+
+  static std::atomic<uint64_t> publish_seq{0};
+  std::string published_path;
+  bool published = false;
+  for (int attempt = 0; attempt < 32; ++attempt) {
+    const uint64_t seq =
+        publish_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    std::string candidate = dir + "/peer." + std::to_string(eff_pid) + "." +
+                            std::to_string(seq);
+    int perr = atomic_publish_noreplace(draft_path, candidate);
+    if (perr == 0) {
+      published_path = std::move(candidate);
+      published = true;
+      break;
+    }
+    if (perr != EEXIST) {
+      break;
+    }
+  }
+  if (!published) {
+    (void)::unlink(draft_path.c_str());
+    ::close(fd);
+    return {};
+  }
+  return PeerLease(fd, std::move(published_path));
+}
+
+std::vector<PeerCapabilityRegistry::PersistSchema>
+PeerCapabilityRegistry::inspect_live_peers(const std::string &base_dir,
+                                           size_t *reaped_dead_out,
+                                           pid_t exclude_pid,
+                                           uint64_t filter_lock_dev,
+                                           uint64_t filter_lock_ino,
+                                           bool *ambiguous_out) {
+  std::vector<PersistSchema> peers;
+  size_t reaped = 0;
+  if (reaped_dead_out) *reaped_dead_out = 0;
+  if (ambiguous_out) *ambiguous_out = false;
+  const std::string dir = cap_dir_for(base_dir);
+  if (dir.empty()) {
+    return peers;
+  }
+  struct stat dir_st {};
+  if (::lstat(dir.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+    return peers;
+  }
+  DIR *dp = ::opendir(dir.c_str());
+  if (!dp) {
+    return peers;
+  }
+  const uid_t my_uid = ::geteuid();
+  struct dirent *de = nullptr;
+  while ((de = ::readdir(dp)) != nullptr) {
+    std::string name(de->d_name);
+    // P45-12a: Always skip dotfiles (`.pending.*`, `.mount.*.lock`, `.`, `..`).
+    if (name.empty() || name[0] == '.') continue;
+    if (name.compare(0, 5, "peer.") != 0) continue;
+    std::string full = dir + "/" + name;
+    int fd = ::open(full.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) continue;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != my_uid ||
+        st.st_nlink != 1) {
+      ::close(fd);
+      continue;
+    }
+
+    auto try_reap_dead = [&](const struct stat &orig_st) {
+      // Upgrade to LOCK_EX|LOCK_NB and verify path still refers to the same
+      // inode before unlinking so concurrent reapers/publishers never race.
       if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
         struct stat cur_st {};
         if (::lstat(full.c_str(), &cur_st) == 0 &&
-            cur_st.st_dev == st.st_dev && cur_st.st_ino == st.st_ino) {
+            cur_st.st_dev == orig_st.st_dev &&
+            cur_st.st_ino == orig_st.st_ino) {
           (void)::unlink(full.c_str());
           ++reaped;
         }
-        ::close(fd);
+      }
+    };
+
+    // P45-12a: Verify LOCK_SH|LOCK_NB BEFORE reading. A live peer holds
+    // LOCK_EX, so LOCK_SH|LOCK_NB must fail with EWOULDBLOCK; if it succeeds,
+    // the peer is dead and can be safely reaped.
+    if (::flock(fd, LOCK_SH | LOCK_NB) == 0) {
+      try_reap_dead(st);
+      ::close(fd);
+      continue;
+    }
+    if (errno != EWOULDBLOCK && errno != EAGAIN) {
+      ::close(fd);
+      continue;
+    }
+    if (st.st_size <= 0 || st.st_size > 4096) {
+      ::close(fd);
+      continue;
+    }
+
+    char content[4097];
+    size_t total = 0;
+    bool read_err = false;
+    while (total < sizeof(content) - 1) {
+      ssize_t rn = ::pread(fd, content + total, sizeof(content) - 1 - total,
+                           static_cast<off_t>(total));
+      if (rn < 0) {
+        if (errno == EINTR) continue;
+        read_err = true;
+        break;
+      }
+      if (rn == 0) break;
+      total += static_cast<size_t>(rn);
+    }
+    if (read_err || total == 0) {
+      ::close(fd);
+      continue;
+    }
+
+    // P45-12a: Re-verify flock AND fstat/lstat inode match AFTER reading to
+    // eliminate TOCTOU (peer exit/crash/unlink during read).
+    if (::flock(fd, LOCK_SH | LOCK_NB) == 0) {
+      try_reap_dead(st);
+      ::close(fd);
+      continue;
+    }
+    if (errno != EWOULDBLOCK && errno != EAGAIN) {
+      ::close(fd);
+      continue;
+    }
+    struct stat post_st {};
+    struct stat path_st {};
+    if (::fstat(fd, &post_st) != 0 ||
+        post_st.st_dev != st.st_dev || post_st.st_ino != st.st_ino ||
+        post_st.st_nlink != 1 ||
+        ::lstat(full.c_str(), &path_st) != 0 ||
+        path_st.st_dev != st.st_dev || path_st.st_ino != st.st_ino) {
+      ::close(fd);
+      continue;
+    }
+    ::close(fd);
+
+    content[total] = '\0';
+    PersistSchema sc;
+    std::istringstream iss(std::string(content, total));
+    std::string line;
+    while (std::getline(iss, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      size_t eq = line.find('=');
+      if (eq == std::string::npos) continue;
+      std::string k = line.substr(0, eq);
+      const char *val_str = line.c_str() + eq + 1;
+      char *endp = nullptr;
+      errno = 0;
+      unsigned long long v64 = std::strtoull(val_str, &endp, 10);
+      if (endp == val_str || (endp && *endp != '\0') || errno == ERANGE) {
         continue;
       }
-      char content[4096];
-      ssize_t rn = ::pread(fd, content, sizeof(content) - 1, 0);
-      ::close(fd);
-      if (rn <= 0) continue;
-      content[rn] = '\0';
-      PersistSchema sc;
-      std::istringstream iss(std::string(content, static_cast<size_t>(rn)));
-      std::string line;
-      while (std::getline(iss, line)) {
-        size_t eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        std::string k = line.substr(0, eq);
-        uint32_t v = static_cast<uint32_t>(std::strtoul(line.c_str() + eq + 1, nullptr, 10));
-        if (k == "fdcache") sc.fdcache = v;
-        else if (k == "objects") sc.objects = v;
-        else if (k == "parts") sc.parts = v;
-        else if (k == "nodetable") sc.nodetable = v;
-        else if (k == "hardlink") sc.hardlink = v;
-        else if (k == "manifest") sc.manifest = v;
-        else if (k == "mount_opts") sc.mount_opts = v;
-        else if (k == "journal") sc.journal = v;
-        else if (k == "format_ver") sc.format_ver = v;
-        else if (k == "supported_caps") sc.supported_caps = v;
-        else if (k == "pid") sc.pid = static_cast<pid_t>(v);
-      }
-      peers.push_back(sc);
+      const uint32_t v32 = static_cast<uint32_t>(v64);
+      if (k == "fdcache") sc.fdcache = v32;
+      else if (k == "objects") sc.objects = v32;
+      else if (k == "parts") sc.parts = v32;
+      else if (k == "nodetable") sc.nodetable = v32;
+      else if (k == "hardlink") sc.hardlink = v32;
+      else if (k == "manifest") sc.manifest = v32;
+      else if (k == "mount_opts") sc.mount_opts = v32;
+      else if (k == "journal") sc.journal = v32;
+      else if (k == "format_ver") sc.format_ver = v32;
+      else if (k == "supported_caps") sc.supported_caps = v32;
+      else if (k == "pid") sc.pid = static_cast<pid_t>(v64);
+      else if (k == "lock_dev") sc.lock_dev = static_cast<uint64_t>(v64);
+      else if (k == "lock_ino") sc.lock_ino = static_cast<uint64_t>(v64);
     }
-    ::closedir(dp);
-    if (reaped_dead_out) *reaped_dead_out = reaped;
-    return peers;
+
+    if (exclude_pid > 0 && sc.pid == exclude_pid) {
+      continue;
+    }
+    if (filter_lock_ino != 0 &&
+        (sc.lock_ino != filter_lock_ino ||
+         (filter_lock_dev != 0 && sc.lock_dev != filter_lock_dev))) {
+      continue;
+    }
+    peers.push_back(sc);
   }
+  ::closedir(dp);
+  if (reaped_dead_out) *reaped_dead_out = reaped;
+  if (ambiguous_out) *ambiguous_out = (peers.size() > 1);
+  return peers;
+}
 
 bool should_defer_init_failure(bool is_crash_recovery, int err_code) {
   if (!is_crash_recovery) return false;
@@ -1059,7 +1258,8 @@ bool save_upgrade_state_file(const std::string &path,
        << ", \"dead\": " << (dh.dead ? "true" : "false")
        << ", \"offset\": " << dh.offset << ", \"last_marker\": \""
        << upgrade_detail::json_escape_str(dh.last_marker)
-       << "\", \"is_eof\": " << (dh.is_eof ? "true" : "false") << "}"
+       << "\", \"is_eof\": " << (dh.is_eof ? "true" : "false")
+       << ", \"persistent_fh_id\": " << dh.persistent_fh_id << "}"
        << (i + 1 < st.open_dir_handles.size() ? "," : "") << "\n";
   }
   os << "  ],\n  \"passthrough_backings\": [\n";
@@ -1359,6 +1559,8 @@ bool load_upgrade_state_file(const std::string &path,
                   if (!jp.parse_string(&dh.last_marker)) return false;
                 } else if (dk == "is_eof") {
                   if (!jp.parse_bool(&dh.is_eof)) return false;
+                } else if (dk == "persistent_fh_id") {
+                  if (!jp.parse_uint64(&dh.persistent_fh_id)) return false;
                 } else if (!jp.skip_value()) {
                   return false;
                 }

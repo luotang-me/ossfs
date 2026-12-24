@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "cd_http.h"
+#include "cd_photon_http.h"
 #include "cd_zerocopy_net.h"
 
 #include <arpa/inet.h>

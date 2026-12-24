@@ -50,7 +50,7 @@
 #include "oss/clouddrive/cd_admin.h"
 #include "oss/clouddrive/cd_api.h"
 #include "oss/clouddrive/cd_crypt.h"
-#include "oss/clouddrive/cd_http.h"
+#include "oss/clouddrive/cd_photon_http.h"
 #include "oss/clouddrive/cd_id_cache.h"
 #include "oss/clouddrive/cd_lz4.h"
 #include "oss/clouddrive/cd_oauth.h"

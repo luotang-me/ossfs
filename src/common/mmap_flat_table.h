@@ -26,10 +26,12 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace OssFileSystem {
@@ -304,6 +306,9 @@ class MmapFlatTable {
     std::atomic_thread_fence(std::memory_order_release);
     nodeid_to_slot_.erase(it);
     free_slots_.push_back(idx);
+    if (pending_reclaim_set_.insert(idx).second) {
+      pending_reclaim_slots_.push_back(idx);
+    }
     if (active_slots_ > 0) active_slots_--;
     persist_dual_header_locked();
     return true;
@@ -323,23 +328,93 @@ class MmapFlatTable {
     return true;
   }
 
-  // P29 (P0-14 / P30): Coalesces contiguous 100%-free OS pages into spans and
-  // reclaims resident file-backed RAM cleanly via msync(MS_SYNC) +
-  // MADV_PAGEOUT + MADV_DONTNEED + posix_fadvise(POSIX_FADV_DONTNEED) WITHOUT
-  // FALLOC_FL_PUNCH_HOLE (avoiding sparse-hole SIGBUS hazards on ENOSPC).
-  size_t reclaim_free_pages() {
+  static constexpr size_t kUnlimitedReclaimBytes =
+      std::numeric_limits<size_t>::max();
+
+  // P29 (P0-14 / P30) + P47-2: Incremental, byte-budgeted free-page
+  // reclamation driven by recently freed slot indices (avoiding O(N) full-table
+  // scans on hot paths). Syncs the dual header region BEFORE advising empty
+  // data page spans via msync(MS_SYNC) + MADV_PAGEOUT + MADV_DONTNEED +
+  // posix_fadvise(POSIX_FADV_DONTNEED) without FALLOC_FL_PUNCH_HOLE.
+  size_t reclaim_free_pages(size_t max_reclaim_bytes = kUnlimitedReclaimBytes) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!base_ || slot_capacity_ == 0) return 0;
-    const size_t slots_per_page = page_size_ / sizeof(FlatTableSlot);
-    if (slots_per_page == 0) return 0;
-    const size_t num_pages = slot_capacity_ / slots_per_page;
-    size_t reclaimed_bytes = 0;
+    if (!base_ || fd_ < 0 || slot_capacity_ == 0 || max_reclaim_bytes == 0 ||
+        pending_reclaim_slots_.empty()) {
+      return 0;
+    }
+    const size_t max_pages =
+        (max_reclaim_bytes == kUnlimitedReclaimBytes)
+            ? std::numeric_limits<size_t>::max()
+            : (max_reclaim_bytes / page_size_);
+    if (max_pages == 0) return 0;
+
+    const size_t slot_size = sizeof(FlatTableSlot);
+    const size_t data_offset = header_region_bytes_;
+    const size_t file_end = data_offset + slot_capacity_ * slot_size;
+    const size_t first_full_page = (data_offset + page_size_ - 1) / page_size_;
+    const size_t last_full_page = file_end / page_size_;
+    if (last_full_page <= first_full_page) {
+      pending_reclaim_slots_.clear();
+      pending_reclaim_set_.clear();
+      return 0;
+    }
+
     FlatTableSlot *slots = slots_base_locked();
-    auto flush_span = [&](size_t span_start_page, size_t span_pages) {
-      if (span_pages == 0) return;
-      const size_t span_bytes = span_pages * page_size_;
-      const size_t file_off =
-          header_region_bytes_ + span_start_page * page_size_;
+    std::unordered_set<size_t> checked_pages;
+    std::vector<size_t> free_pages;
+
+    while (!pending_reclaim_slots_.empty() && free_pages.size() < max_pages) {
+      const size_t slot = pending_reclaim_slots_.front();
+      pending_reclaim_slots_.pop_front();
+      pending_reclaim_set_.erase(slot);
+      if (slot >= slot_capacity_) continue;
+
+      const size_t slot_begin = data_offset + slot * slot_size;
+      const size_t slot_end = slot_begin + slot_size;
+      size_t first_page = std::max(slot_begin / page_size_, first_full_page);
+      if (first_page >= last_full_page) continue;
+      size_t last_page = std::min((slot_end - 1) / page_size_, last_full_page - 1);
+
+      for (size_t p = first_page; p <= last_page; ++p) {
+        if (!checked_pages.insert(p).second) continue;
+        const size_t page_begin = p * page_size_;
+        const size_t page_end = page_begin + page_size_;
+        const size_t first_slot = (page_begin - data_offset) / slot_size;
+        const size_t last_slot = std::min<size_t>(
+            slot_capacity_ - 1, (page_end - 1 - data_offset) / slot_size);
+        bool all_free = true;
+        for (size_t s = first_slot; s <= last_slot; ++s) {
+          if ((slots[s].flags & FlatTableSlot::kFlagOccupied) != 0) {
+            all_free = false;
+            break;
+          }
+        }
+        if (all_free) {
+          free_pages.push_back(p);
+          if (free_pages.size() >= max_pages) break;
+        }
+      }
+    }
+
+    if (free_pages.empty()) return 0;
+
+    // P47-2: Persist dual metadata header BEFORE evicting empty data pages so
+    // crash recovery stays consistent with dropped resident page spans.
+    if (::msync(base_, header_region_bytes_, MS_SYNC) != 0) {
+      return 0;
+    }
+
+    std::sort(free_pages.begin(), free_pages.end());
+    size_t reclaimed_bytes = 0;
+    size_t range_begin = 0;
+    while (range_begin < free_pages.size()) {
+      size_t range_end = range_begin + 1;
+      while (range_end < free_pages.size() &&
+             free_pages[range_end] == free_pages[range_end - 1] + 1) {
+        ++range_end;
+      }
+      const size_t file_off = free_pages[range_begin] * page_size_;
+      const size_t span_bytes = (range_end - range_begin) * page_size_;
       uint8_t *span_addr = base_ + file_off;
       (void)::msync(span_addr, span_bytes, MS_SYNC);
 #ifdef MADV_PAGEOUT
@@ -356,31 +431,19 @@ class MmapFlatTable {
       if (mr == 0 || fr == 0) {
         reclaimed_bytes += span_bytes;
       }
-    };
-    size_t run_start = 0;
-    size_t run_len = 0;
-    for (size_t p = 0; p < num_pages; ++p) {
-      bool all_free = true;
-      size_t start_slot = p * slots_per_page;
-      for (size_t k = 0; k < slots_per_page; ++k) {
-        if ((slots[start_slot + k].flags & FlatTableSlot::kFlagOccupied) != 0) {
-          all_free = false;
-          break;
-        }
-      }
-      if (all_free) {
-        if (run_len == 0) run_start = p;
-        ++run_len;
-      } else if (run_len > 0) {
-        flush_span(run_start, run_len);
-        run_len = 0;
-      }
-    }
-    if (run_len > 0) {
-      flush_span(run_start, run_len);
+      range_begin = range_end;
     }
     total_reclaimed_bytes_ += reclaimed_bytes;
     return reclaimed_bytes;
+  }
+
+  size_t pending_reclaim_slots_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pending_reclaim_slots_.size();
+  }
+  size_t total_reclaimed_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return total_reclaimed_bytes_;
   }
 
   // Corrupts header A (page 0) or header B (page 1) for unit-testing dual-header
@@ -441,6 +504,8 @@ class MmapFlatTable {
   void rebuild_freelist_fresh_locked() {
     nodeid_to_slot_.clear();
     free_slots_.clear();
+    pending_reclaim_slots_.clear();
+    pending_reclaim_set_.clear();
     free_slots_.reserve(slot_capacity_);
     for (size_t i = slot_capacity_; i > 0; --i) {
       free_slots_.push_back(i - 1);
@@ -450,6 +515,8 @@ class MmapFlatTable {
   void rebuild_index_locked() {
     nodeid_to_slot_.clear();
     free_slots_.clear();
+    pending_reclaim_slots_.clear();
+    pending_reclaim_set_.clear();
     active_slots_ = 0;
     const FlatTableSlot *slots = slots_base_locked();
     for (size_t i = 0; i < slot_capacity_; ++i) {
@@ -549,6 +616,8 @@ class MmapFlatTable {
     active_slots_ = 0;
     nodeid_to_slot_.clear();
     free_slots_.clear();
+    pending_reclaim_slots_.clear();
+    pending_reclaim_set_.clear();
   }
 
   mutable std::mutex mu_;
@@ -568,6 +637,8 @@ class MmapFlatTable {
   size_t total_reclaimed_bytes_ = 0;
   std::unordered_map<uint64_t, size_t> nodeid_to_slot_;
   std::vector<size_t> free_slots_;
+  std::deque<size_t> pending_reclaim_slots_;
+  std::unordered_set<size_t> pending_reclaim_set_;
 };
 
 // Transactional Multi-Op Crash-Safe WAL (`CrashSafeOpLog`):

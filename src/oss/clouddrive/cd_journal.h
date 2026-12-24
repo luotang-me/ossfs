@@ -26,12 +26,14 @@
 #include <unordered_set>
 #include <vector>
 
-#include "cd_http.h"
+#include "cd_cancel_token.h"
 #include "cd_oauth.h"
 #include "cd_util.h"
 
 namespace OssFileSystem {
 namespace clouddrive {
+
+class UploadSource;
 
 enum class JournalState {
   kUploading = 0,

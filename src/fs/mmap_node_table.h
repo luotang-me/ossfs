@@ -23,10 +23,12 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace OssFileSystem {
@@ -122,17 +124,19 @@ enum class OplogState : uint8_t {
 // ---------------------------------------------------------------------------
 // DoneOplogMap: Bounded FUSE Request Idempotency Deduplication Table
 // ---------------------------------------------------------------------------
+struct DoneOplogResultEntry {
+  uint64_t fuse_unique = 0;
+  uint32_t opcode = 0;
+  int32_t err = 0;
+  uint64_t nodeid = 0;
+  uint64_t generation = 0;
+  uint64_t recorded_ns = 0;
+  OplogState state = OplogState::kDone;
+};
+
 class DoneOplogMap {
  public:
-  struct ResultEntry {
-    uint64_t fuse_unique = 0;
-    uint32_t opcode = 0;
-    int32_t err = 0;
-    uint64_t nodeid = 0;
-    uint64_t generation = 0;
-    uint64_t recorded_ns = 0;
-    OplogState state = OplogState::kDone;
-  };
+  using ResultEntry = DoneOplogResultEntry;
 
   explicit DoneOplogMap(size_t max_entries = 65536, uint64_t ttl_sec = 300);
 
@@ -204,6 +208,35 @@ class MmapNodeTable {
       return p32_crc::crc32_ieee(this, offsetof(SuperHeader, crc32));
     }
   };
+  static_assert(sizeof(SuperHeader) == 64, "SuperHeader must remain 64 bytes");
+
+  // P47-2: Backwards-compatible header extension placed at offset 64 inside
+  // each 4 KiB SuperHeader page (leaves SuperHeader[0..63] byte-identical for
+  // flatmap_tool.py & OfflineCacheInspector).
+  struct SuperHeaderExt {
+    static constexpr uint32_t kExtMagic = 0x4E544558u;  // "NTEX"
+    static constexpr uint32_t kExtVersion = 1;
+    uint32_t ext_magic = kExtMagic;
+    uint32_t ext_version = kExtVersion;
+    uint64_t reserved_va_bytes = 0;
+    uint32_t crc32 = 0;
+    uint32_t pad = 0;
+
+    uint32_t compute_crc() const {
+      return p32_crc::crc32_ieee(this, offsetof(SuperHeaderExt, crc32));
+    }
+  };
+  static constexpr size_t kSuperHeaderExtOffset = 64;
+
+  struct ReclaimStats {
+    size_t processed_slots = 0;
+    size_t candidate_pages = 0;
+    size_t reclaimed_pages = 0;
+    size_t reclaimed_bytes = 0;
+    size_t failed_ranges = 0;
+  };
+  static constexpr size_t kUnlimitedReclaimBytes =
+      std::numeric_limits<size_t>::max();
 
   struct alignas(64) NodeSlot {
     uint64_t nodeid = 0;
@@ -340,8 +373,31 @@ class MmapNodeTable {
   }
 
   int checkpoint();
+  size_t reclaim_free_pages(size_t max_reclaim_bytes = kUnlimitedReclaimBytes,
+                            ReclaimStats *stats_out = nullptr);
   bool get_node(uint64_t nodeid, NodeRecord *out) const;
   size_t compact_name_pool_tier(size_t tier_idx);
+
+  size_t reserved_va_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return reserve_bytes_;
+  }
+  size_t slot_capacity() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return slot_capacity_;
+  }
+  uint64_t va_expansions() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return va_expansions_;
+  }
+  size_t pending_reclaim_slots_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pending_reclaim_slots_.size();
+  }
+  size_t total_reclaimed_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return total_reclaimed_bytes_;
+  }
 
   uint64_t next_nodeid() const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -397,9 +453,10 @@ class MmapNodeTable {
   NodeSlot read_active_slot_locked(size_t idx) {
     return read_active_slot_const_locked(idx);
   }
+  static void fsync_parent_dir(const std::string &path);
   void write_slot_ab_locked(size_t idx, const NodeSlot &in_next);
   int grow_locked(size_t min_slots);
-  void commit_super_header_locked();
+  int commit_super_header_locked();
   void rebuild_in_memory_index_locked();
   int apply_upsert_locked(const NodeRecord &rec);
   void apply_remove_locked(uint64_t nodeid);
@@ -429,8 +486,12 @@ class MmapNodeTable {
   uint64_t replayed_wal_records_ = 0;
   uint64_t checkpoints_ = 0;
   uint64_t equal_seq_corruptions_ = 0;
+  uint64_t va_expansions_ = 0;
+  size_t total_reclaimed_bytes_ = 0;
   std::unordered_map<uint64_t, size_t> nodeid_to_slot_;
   std::vector<size_t> free_slots_;
+  std::deque<size_t> pending_reclaim_slots_;
+  std::unordered_set<size_t> pending_reclaim_set_;
   ThreeTierNamePool name_pool_;
   DoneOplogMap done_oplog_;
 };

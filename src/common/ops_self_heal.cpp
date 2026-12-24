@@ -33,9 +33,13 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
+#include <unordered_set>
 
+#include "common/oplog_persist_engine.h"
 #include "common/persist_slot_table.h"
+#include "common/persisted_dir_cursor.h"
 #include "fs/disk_cache.h"
 #include "fs/mmap_node_table.h"
 
@@ -509,6 +513,7 @@ OfflineCacheInspector::Report OfflineCacheInspector::run_mode(
     rep.repaired_bytes = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
     if (::unlink(path.c_str()) == 0) {
       rep.ok = true;
+      rep.healthy = true;
       rep.abandoned = true;
       rep.detail = "abandoned and removed " + path;
     } else {
@@ -521,11 +526,13 @@ OfflineCacheInspector::Report OfflineCacheInspector::run_mode(
   if (rep.ok && (!opts.expected_etag.empty() || opts.has_expected_crc64) &&
       (mode == Mode::kVerify || mode == Mode::kSeal)) {
     if (!verify_remote_reconcile(path, opts, &rep)) {
+      rep.healthy = rep.ok;
       return rep;
     }
   }
   if (mode == Mode::kSeal) {
     if (!rep.ok) {
+      rep.healthy = false;
       rep.detail += " (seal refused: corrupt records present)";
       return rep;
     }
@@ -553,6 +560,7 @@ OfflineCacheInspector::Report OfflineCacheInspector::run_mode(
       rep.detail += " (failed to write seal marker)";
     }
   }
+  rep.healthy = rep.ok;
   return rep;
 }
 
@@ -578,6 +586,13 @@ uint64_t OfflineCacheInspector::crc64_ecma(const void *data, size_t len,
   return ~crc;
 }
 
+OfflineCacheInspector::Report OfflineCacheInspector::inspect_dir(
+    const std::string &dir_path, bool repair) {
+  RunOptions opts;
+  return run_directory_mode(
+      dir_path, repair ? Mode::kRepair : Mode::kInspect, opts);
+}
+
 OfflineCacheInspector::Report OfflineCacheInspector::inspect_file(
     const std::string &path, bool repair) {
   Report rep;
@@ -590,13 +605,38 @@ OfflineCacheInspector::Report OfflineCacheInspector::inspect_file(
   std::string bytes((std::istreambuf_iterator<char>(ifs)),
                     std::istreambuf_iterator<char>());
   ifs.close();
+  const auto *raw = reinterpret_cast<const uint8_t *>(bytes.data());
   if (bytes.size() >= 8 && std::memcmp(bytes.data(), "OSSFSPS1", 8) == 0) {
     return inspect_slot_table(bytes);
   }
   if (bytes.size() >= 8) {
+    const uint64_t magic_le = oplog_le::get_u64(raw);
+    const uint64_t slot_b_meta_magic =
+        (bytes.size() >= GlobalMetaStore::kSlotBytes + 8)
+            ? oplog_le::get_u64(raw + GlobalMetaStore::kSlotBytes)
+            : 0ULL;
+    if (magic_le == GlobalMetaStore::kMagic ||
+        slot_b_meta_magic == GlobalMetaStore::kMagic ||
+        std::memcmp(bytes.data(), "OSGMETA1", 8) == 0) {
+      return inspect_global_meta(bytes);
+    }
+    if (magic_le == OpLogStore::kTableMagic ||
+        std::memcmp(bytes.data(), "OSOPLOG1", 8) == 0) {
+      return inspect_oplog_table(bytes);
+    }
+    if (magic_le == PersistedDirCursorStore::kFileMagic ||
+        std::memcmp(bytes.data(), "OSDIRCUR", 8) == 0) {
+      return inspect_dir_cursor_store(bytes);
+    }
     uint64_t magic64 = 0;
     std::memcpy(&magic64, bytes.data(), 8);
+    uint64_t magic64_b = 0;
+    if (bytes.size() >= MmapNodeTable::kHeaderSlotBytes + 8) {
+      std::memcpy(&magic64_b, bytes.data() + MmapNodeTable::kHeaderSlotBytes,
+                  8);
+    }
     if (magic64 == MmapNodeTable::kMagic ||
+        magic64_b == MmapNodeTable::kMagic ||
         std::memcmp(bytes.data(), "OSNDTBL1", 8) == 0) {
       return inspect_mmap_nodetable(bytes);
     }
@@ -640,47 +680,457 @@ std::string OfflineCacheInspector::format_report_json(const Report &r) {
   std::ostringstream oss;
   oss << "{\"kind\":\"" << r.kind << "\",\"mode\":\"" << r.mode
       << "\",\"ok\":" << (r.ok ? "true" : "false")
+      << ",\"healthy\":" << (r.healthy ? "true" : "false")
       << ",\"sealed\":" << (r.sealed ? "true" : "false")
       << ",\"abandoned\":" << (r.abandoned ? "true" : "false")
+      << ",\"format_magic\":\"" << r.format_magic
+      << "\",\"format_version\":" << r.format_version
       << ",\"total_records\":" << r.total_records
       << ",\"valid_records\":" << r.valid_records
       << ",\"corrupt_records\":" << r.corrupt_records
+      << ",\"valid_slots\":" << r.valid_slots
+      << ",\"corrupt_slots\":" << r.corrupt_slots
+      << ",\"dual_corrupt_slots\":" << r.dual_corrupt_slots
+      << ",\"torn_copies\":" << r.torn_copies
       << ",\"repaired_bytes\":" << r.repaired_bytes
       << ",\"detail\":\"" << r.detail << "\"}";
   return oss.str();
+}
+
+namespace {
+
+bool decode_oplog_record_bytes(const uint8_t in[OpLogStore::kRecordSize],
+                               OpLogStore::Record *rec_out,
+                               uint64_t *seq_out) {
+  if (oplog_le::get_u16(in + 0) != OpLogStore::kFormatVersion) return false;
+  const uint16_t raw_status = oplog_le::get_u16(in + 2);
+  if (raw_status > static_cast<uint16_t>(OpLogStore::OpStatus::kAborted)) {
+    return false;
+  }
+  const uint32_t plen = oplog_le::get_u32(in + 40);
+  if (plen > OpLogStore::kMaxPayloadSize) return false;
+  const uint32_t stored = oplog_le::get_u32(in + 44);
+  uint8_t tmp[OpLogStore::kRecordSize];
+  std::memcpy(tmp, in, OpLogStore::kRecordSize);
+  oplog_le::put_u32(tmp + 44, 0u);
+  if (oplog_le::crc32c_sw(tmp, OpLogStore::kRecordSize) != stored) return false;
+  const uint64_t seq = oplog_le::get_u64(in + 32);
+  if (seq == 0) return false;
+  if (seq_out) *seq_out = seq;
+  if (rec_out) {
+    rec_out->status = static_cast<OpLogStore::OpStatus>(raw_status);
+    rec_out->opcode = oplog_le::get_u32(in + 4);
+    rec_out->key.slot_id = static_cast<int32_t>(oplog_le::get_u32(in + 8));
+    rec_out->result_err = static_cast<int32_t>(oplog_le::get_u32(in + 12));
+    rec_out->key.unique = oplog_le::get_u64(in + 16);
+    rec_out->epoch = oplog_le::get_u64(in + 24);
+    rec_out->payload.assign(in + OpLogStore::kHeaderSize,
+                            in + OpLogStore::kHeaderSize + plen);
+  }
+  return true;
+}
+
+bool decode_dir_cursor_copy_bytes(
+    const uint8_t in[PersistedDirCursorStore::kCopyBytes],
+    PersistedDirCursorStore::CursorRecord *rec_out, uint64_t *seq_out,
+    bool *occupied_out) {
+  if (oplog_le::get_u32(in + 0) != PersistedDirCursorStore::kCopyMagic) {
+    return false;
+  }
+  const uint32_t mlen = oplog_le::get_u32(in + 40);
+  if (mlen > PersistedDirCursorStore::kMaxMarkerBytes) return false;
+  const uint32_t stored = oplog_le::get_u32(in + 44);
+  uint8_t tmp[PersistedDirCursorStore::kCopyBytes];
+  std::memcpy(tmp, in, PersistedDirCursorStore::kCopyBytes);
+  oplog_le::put_u32(tmp + 44, 0u);
+  if (oplog_le::crc32c_sw(tmp, PersistedDirCursorStore::kCopyBytes) != stored) {
+    return false;
+  }
+  const uint64_t seq = oplog_le::get_u64(in + 8);
+  if (seq == 0) return false;
+  const uint32_t flags = oplog_le::get_u32(in + 4);
+  if (seq_out) *seq_out = seq;
+  if (occupied_out) *occupied_out = (flags & 1u) != 0;
+  if (rec_out) {
+    rec_out->fh = oplog_le::get_u64(in + 16);
+    rec_out->dir_nodeid = oplog_le::get_u64(in + 24);
+    rec_out->offset = oplog_le::get_u64(in + 32);
+    rec_out->is_eof = (flags & 2u) != 0;
+    rec_out->last_marker_name.assign(reinterpret_cast<const char *>(in + 64),
+                                     mlen);
+  }
+  return true;
+}
+
+}  // namespace
+
+OfflineCacheInspector::Report OfflineCacheInspector::inspect_global_meta(
+    const std::string &bytes) {
+  Report rep;
+  rep.kind = "global_meta";
+  rep.format_magic = "OSGMETA1";
+  rep.format_version = GlobalMetaStore::kFormatVersion;
+  if (bytes.size() < GlobalMetaStore::kFileBytes) {
+    rep.corrupt_records = 1;
+    rep.corrupt_slots = 1;
+    rep.dual_corrupt_slots = 1;
+    rep.ok = false;
+    rep.healthy = false;
+    rep.detail = "truncated OSGMETA1 meta file (< 8192 bytes)";
+    return rep;
+  }
+  const auto *slot_a = reinterpret_cast<const uint8_t *>(bytes.data());
+  const auto *slot_b = slot_a + GlobalMetaStore::kSlotBytes;
+
+  GlobalMetaStore::MetaState sa{}, sb{};
+  uint64_t seq_a = 0, seq_b = 0;
+  const bool va = GlobalMetaStore::decode_meta(slot_a, &sa, &seq_a) && seq_a > 0;
+  const bool vb = GlobalMetaStore::decode_meta(slot_b, &sb, &seq_b) && seq_b > 0;
+  const bool a_zero = oplog_le::is_all_zero(slot_a, GlobalMetaStore::kSlotBytes);
+  const bool b_zero = oplog_le::is_all_zero(slot_b, GlobalMetaStore::kSlotBytes);
+
+  if (!va && !vb) {
+    if (oplog_le::get_u64(slot_a) == GlobalMetaStore::kMagic) {
+      rep.format_version = oplog_le::get_u32(slot_a + 8);
+    } else if (oplog_le::get_u64(slot_b) == GlobalMetaStore::kMagic) {
+      rep.format_version = oplog_le::get_u32(slot_b + 8);
+    }
+    uint64_t bad = (!a_zero ? 1u : 0u) + (!b_zero ? 1u : 0u);
+    if (bad == 0) bad = 2;
+    rep.total_records = bad;
+    rep.corrupt_records = bad;
+    rep.corrupt_slots = bad;
+    rep.dual_corrupt_slots = 1;
+    rep.ok = false;
+    rep.healthy = false;
+    rep.detail = "both OSGMETA1 A/B slots failed CRC32C/version verification";
+    return rep;
+  }
+  if (va && vb && seq_a == seq_b) {
+    rep.total_records = 2;
+    rep.corrupt_records = 2;
+    rep.corrupt_slots = 2;
+    rep.dual_corrupt_slots = 1;
+    rep.ok = false;
+    rep.healthy = false;
+    rep.detail = "equal-seq OSGMETA1 A/B corruption: seq=" +
+                 std::to_string(seq_a);
+    return rep;
+  }
+
+  if (va) {
+    rep.total_records++;
+    rep.valid_records++;
+    rep.valid_slots++;
+  } else if (!a_zero) {
+    rep.total_records++;
+    rep.corrupt_slots++;
+    rep.torn_copies++;
+  }
+  if (vb) {
+    rep.total_records++;
+    rep.valid_records++;
+    rep.valid_slots++;
+  } else if (!b_zero) {
+    rep.total_records++;
+    rep.corrupt_slots++;
+    rep.torn_copies++;
+  }
+
+  const bool a_wins = va && (!vb || seq_a > seq_b);
+  const GlobalMetaStore::MetaState &win = a_wins ? sa : sb;
+  const uint64_t win_seq = a_wins ? seq_a : seq_b;
+  rep.ok = true;
+  rep.healthy = true;
+  rep.detail = "mount_id=" + std::to_string(win.mount_id) +
+               " epoch=" + std::to_string(win.epoch) +
+               " max_nodeid=" + std::to_string(win.max_nodeid) +
+               " seq=" + std::to_string(win_seq) +
+               " valid_slots=" + std::to_string(rep.valid_slots) +
+               " torn_copies=" + std::to_string(rep.torn_copies);
+  return rep;
+}
+
+OfflineCacheInspector::Report OfflineCacheInspector::inspect_oplog_table(
+    const std::string &bytes) {
+  Report rep;
+  rep.kind = "oplog_table";
+  rep.format_magic = "OSOPLOG1";
+  if (bytes.size() < OpLogStore::kTableHeaderBytes) {
+    rep.corrupt_records = 1;
+    rep.corrupt_slots = 1;
+    rep.ok = false;
+    rep.healthy = false;
+    rep.detail = "truncated OSOPLOG1 table header (< 4096 bytes)";
+    return rep;
+  }
+
+  const auto *h = reinterpret_cast<const uint8_t *>(bytes.data());
+  const uint64_t magic = oplog_le::get_u64(h + 0);
+  const uint16_t ver = oplog_le::get_u16(h + 8);
+  const uint16_t slot_sz = oplog_le::get_u16(h + 10);
+  const uint32_t stored_crc = oplog_le::get_u32(h + 12);
+  const uint64_t mount_id = oplog_le::get_u64(h + 16);
+  const uint64_t capacity = oplog_le::get_u64(h + 24);
+  rep.format_version = ver;
+
+  uint8_t htmp[32];
+  std::memcpy(htmp, h, 32);
+  oplog_le::put_u32(htmp + 12, 0u);
+  if (magic != OpLogStore::kTableMagic || ver != OpLogStore::kFormatVersion ||
+      slot_sz != static_cast<uint16_t>(OpLogStore::kSlotSize) ||
+      oplog_le::crc32c_sw(htmp, 32) != stored_crc || capacity == 0) {
+    rep.corrupt_records = 1;
+    rep.corrupt_slots = 1;
+    rep.ok = false;
+    rep.healthy = false;
+    rep.detail = "invalid OSOPLOG1 table header magic/version/CRC32C";
+    return rep;
+  }
+
+  const size_t max_slots =
+      (bytes.size() - OpLogStore::kTableHeaderBytes) / OpLogStore::kSlotSize;
+  if (capacity > static_cast<uint64_t>(max_slots)) {
+    rep.corrupt_records = 1;
+    rep.corrupt_slots = 1;
+    rep.ok = false;
+    rep.healthy = false;
+    rep.detail = "truncated OSOPLOG1 slot payload: capacity=" +
+                 std::to_string(capacity) +
+                 " avail_slots=" + std::to_string(max_slots);
+    return rep;
+  }
+
+  std::unordered_set<OpLogStore::Key, OpLogStore::KeyHash> seen_active;
+  uint64_t ready_cnt = 0;
+  uint64_t done_cnt = 0;
+  for (uint64_t idx = 0; idx < capacity; ++idx) {
+    const size_t base_off = OpLogStore::kTableHeaderBytes +
+                            static_cast<size_t>(idx) * OpLogStore::kSlotSize;
+    const uint8_t *copy_a = h + base_off;
+    const uint8_t *copy_b = copy_a + OpLogStore::kRecordSize;
+    OpLogStore::Record ra{}, rb{};
+    uint64_t sa = 0, sb = 0;
+    const bool va = decode_oplog_record_bytes(copy_a, &ra, &sa);
+    const bool vb = decode_oplog_record_bytes(copy_b, &rb, &sb);
+    const bool za = oplog_le::is_all_zero(copy_a, OpLogStore::kRecordSize);
+    const bool zb = oplog_le::is_all_zero(copy_b, OpLogStore::kRecordSize);
+
+    if (!va && !vb) {
+      if (za && zb) continue;
+      rep.total_records++;
+      rep.corrupt_records++;
+      rep.corrupt_slots++;
+      rep.dual_corrupt_slots++;
+      continue;
+    }
+    if (va && vb && sa == sb) {
+      rep.total_records++;
+      rep.corrupt_records++;
+      rep.corrupt_slots++;
+      rep.dual_corrupt_slots++;
+      continue;
+    }
+    if ((!va && !za) || (!vb && !zb)) {
+      rep.torn_copies++;
+      rep.corrupt_slots++;
+    }
+    const OpLogStore::Record &win = (va && (!vb || sa > sb)) ? ra : rb;
+    rep.total_records++;
+    if (win.status == OpLogStore::OpStatus::kReady ||
+        win.status == OpLogStore::OpStatus::kDone) {
+      if (!seen_active.insert(win.key).second) {
+        rep.corrupt_records++;
+        rep.corrupt_slots++;
+        continue;
+      }
+      if (win.status == OpLogStore::OpStatus::kReady) {
+        ready_cnt++;
+      } else {
+        done_cnt++;
+      }
+    }
+    rep.valid_records++;
+    rep.valid_slots++;
+  }
+
+  rep.ok = (rep.corrupt_records == 0 && rep.dual_corrupt_slots == 0);
+  rep.healthy = rep.ok;
+  rep.detail = "mount_id=" + std::to_string(mount_id) +
+               " capacity=" + std::to_string(capacity) +
+               " valid_slots=" + std::to_string(rep.valid_slots) +
+               " ready=" + std::to_string(ready_cnt) +
+               " done=" + std::to_string(done_cnt) +
+               " torn_copies=" + std::to_string(rep.torn_copies) +
+               " dual_corrupt_slots=" +
+               std::to_string(rep.dual_corrupt_slots);
+  return rep;
+}
+
+OfflineCacheInspector::Report OfflineCacheInspector::inspect_dir_cursor_store(
+    const std::string &bytes) {
+  Report rep;
+  rep.kind = "dir_cursor_store";
+  rep.format_magic = "OSDIRCUR";
+  if (bytes.size() < PersistedDirCursorStore::kHeaderBytes) {
+    rep.corrupt_records = 1;
+    rep.corrupt_slots = 1;
+    rep.ok = false;
+    rep.healthy = false;
+    rep.detail = "truncated OSDIRCUR header (< 4096 bytes)";
+    return rep;
+  }
+
+  const auto *h = reinterpret_cast<const uint8_t *>(bytes.data());
+  const uint64_t magic = oplog_le::get_u64(h + 0);
+  const uint64_t raw_cap = oplog_le::get_u64(h + 8);
+  const uint32_t hdr_ver = oplog_le::get_u32(h + 16);
+  const uint32_t stored_crc = oplog_le::get_u32(h + 20);
+  rep.format_version = hdr_ver;
+
+  bool hdr_ok = (magic == PersistedDirCursorStore::kFileMagic && raw_cap > 0);
+  if (hdr_ok) {
+    if (hdr_ver == PersistedDirCursorStore::kHeaderVersion) {
+      hdr_ok = (oplog_le::crc32c_sw(h, 20) == stored_crc);
+    } else if (!(hdr_ver == 0 && stored_crc == 0)) {
+      hdr_ok = false;
+    }
+  }
+  if (!hdr_ok) {
+    rep.corrupt_records = 1;
+    rep.corrupt_slots = 1;
+    rep.ok = false;
+    rep.healthy = false;
+    rep.detail = "invalid OSDIRCUR header magic/version/CRC32C";
+    return rep;
+  }
+
+  const size_t max_slots =
+      (bytes.size() - PersistedDirCursorStore::kHeaderBytes) /
+      PersistedDirCursorStore::kSlotBytes;
+  if (raw_cap > static_cast<uint64_t>(max_slots)) {
+    rep.corrupt_records = 1;
+    rep.corrupt_slots = 1;
+    rep.ok = false;
+    rep.healthy = false;
+    rep.detail = "truncated OSDIRCUR slot payload: capacity=" +
+                 std::to_string(raw_cap) +
+                 " avail_slots=" + std::to_string(max_slots);
+    return rep;
+  }
+
+  std::unordered_set<uint64_t> seen_active_fhs;
+  uint64_t active_cursors = 0;
+  for (uint64_t idx = 0; idx < raw_cap; ++idx) {
+    const size_t base = PersistedDirCursorStore::kHeaderBytes +
+                        static_cast<size_t>(idx) *
+                            PersistedDirCursorStore::kSlotBytes;
+    const uint8_t *ca = h + base;
+    const uint8_t *cb = ca + PersistedDirCursorStore::kCopyBytes;
+    PersistedDirCursorStore::CursorRecord ra{}, rb{};
+    uint64_t sa = 0, sb = 0;
+    bool oa = false, ob = false;
+    const bool va = decode_dir_cursor_copy_bytes(ca, &ra, &sa, &oa);
+    const bool vb = decode_dir_cursor_copy_bytes(cb, &rb, &sb, &ob);
+    const bool za = oplog_le::is_all_zero(ca, PersistedDirCursorStore::kCopyBytes);
+    const bool zb = oplog_le::is_all_zero(cb, PersistedDirCursorStore::kCopyBytes);
+
+    if (!va && !vb) {
+      if (za && zb) continue;
+      rep.total_records++;
+      rep.corrupt_records++;
+      rep.corrupt_slots++;
+      rep.dual_corrupt_slots++;
+      continue;
+    }
+    if (va && vb && sa == sb) {
+      rep.total_records++;
+      rep.corrupt_records++;
+      rep.corrupt_slots++;
+      rep.dual_corrupt_slots++;
+      continue;
+    }
+    if ((!va && !za) || (!vb && !zb)) {
+      rep.torn_copies++;
+      rep.corrupt_slots++;
+    }
+    const bool a_wins = va && (!vb || sa > sb);
+    const PersistedDirCursorStore::CursorRecord &win = a_wins ? ra : rb;
+    const bool occ = a_wins ? oa : ob;
+    rep.total_records++;
+    if (occ) {
+      if (win.fh == 0 || !seen_active_fhs.insert(win.fh).second) {
+        rep.corrupt_records++;
+        rep.corrupt_slots++;
+        continue;
+      }
+      active_cursors++;
+    }
+    rep.valid_records++;
+    rep.valid_slots++;
+  }
+
+  rep.ok = (rep.corrupt_records == 0 && rep.dual_corrupt_slots == 0);
+  rep.healthy = rep.ok;
+  rep.detail = "header_v=" + std::to_string(hdr_ver) +
+               " capacity=" + std::to_string(raw_cap) +
+               " valid_slots=" + std::to_string(rep.valid_slots) +
+               " active_cursors=" + std::to_string(active_cursors) +
+               " torn_copies=" + std::to_string(rep.torn_copies) +
+               " dual_corrupt_slots=" +
+               std::to_string(rep.dual_corrupt_slots);
+  return rep;
 }
 
 OfflineCacheInspector::Report OfflineCacheInspector::inspect_mmap_nodetable(
     const std::string &bytes) {
   Report rep;
   rep.kind = "mmap_nodetable";
+  rep.format_magic = "OSNDTBL1";
   if (bytes.size() < MmapNodeTable::kDualHeaderBytes) {
     rep.corrupt_records = 1;
+    rep.corrupt_slots = 1;
+    rep.dual_corrupt_slots = 1;
+    rep.ok = false;
+    rep.healthy = false;
     rep.detail = "truncated OSNDTBL1 header";
     return rep;
   }
-  int valid_hdrs = 0;
-  uint64_t best_seq = 0;
-  uint64_t active_nodes = 0;
-  for (size_t off : {size_t{0}, MmapNodeTable::kHeaderSlotBytes}) {
-    if (bytes.size() < off + sizeof(MmapNodeTable::SuperHeader)) continue;
-    MmapNodeTable::SuperHeader hdr{};
-    std::memcpy(&hdr, bytes.data() + off, sizeof(hdr));
-    if (hdr.magic != MmapNodeTable::kMagic) continue;
-    rep.total_records++;
-    if (hdr.version == MmapNodeTable::kVersion &&
-        hdr.crc32 == hdr.compute_crc()) {
-      valid_hdrs++;
-      rep.valid_records++;
-      if (hdr.seq >= best_seq) {
-        best_seq = hdr.seq;
-        active_nodes = hdr.active_nodes;
-      }
-    } else {
-      rep.corrupt_records++;
+
+  MmapNodeTable::SuperHeader ha{}, hb{};
+  std::memcpy(&ha, bytes.data(), sizeof(ha));
+  std::memcpy(&hb, bytes.data() + MmapNodeTable::kHeaderSlotBytes, sizeof(hb));
+  const auto *raw_a = reinterpret_cast<const uint8_t *>(bytes.data());
+  const auto *raw_b = raw_a + MmapNodeTable::kHeaderSlotBytes;
+  const bool ha_zero = oplog_le::is_all_zero(raw_a, sizeof(ha));
+  const bool hb_zero = oplog_le::is_all_zero(raw_b, sizeof(hb));
+
+  const bool va_ok = (ha.magic == MmapNodeTable::kMagic &&
+                      ha.version == MmapNodeTable::kVersion && ha.seq > 0 &&
+                      ha.crc32 == ha.compute_crc());
+  const bool vb_ok = (hb.magic == MmapNodeTable::kMagic &&
+                      hb.version == MmapNodeTable::kVersion && hb.seq > 0 &&
+                      hb.crc32 == hb.compute_crc());
+
+  if (!va_ok && !vb_ok) {
+    const bool saw_magic =
+        (ha.magic == MmapNodeTable::kMagic || hb.magic == MmapNodeTable::kMagic);
+    if (saw_magic) {
+      rep.format_version =
+          (ha.magic == MmapNodeTable::kMagic) ? ha.version : hb.version;
+      rep.total_records =
+          (ha.magic == MmapNodeTable::kMagic ? 1u : 0u) +
+          (hb.magic == MmapNodeTable::kMagic ? 1u : 0u);
+      rep.corrupt_records = rep.total_records;
+      rep.corrupt_slots = rep.total_records;
+      rep.dual_corrupt_slots = 1;
+      rep.ok = false;
+      rep.healthy = false;
+      rep.detail = "both OSNDTBL1 SuperHeaders failed version/CRC32 verification";
+      return rep;
     }
-  }
-  if (rep.total_records == 0) {
+    // Legacy ASCII "OSNDTBL1" 64-byte header compatibility fallback.
+    int legacy_valid = 0;
     for (size_t off : {size_t{0}, size_t{2048}}) {
       if (bytes.size() < off + 64) continue;
       if (std::memcmp(bytes.data() + off, "OSNDTBL1", 8) != 0) continue;
@@ -689,17 +1139,144 @@ OfflineCacheInspector::Report OfflineCacheInspector::inspect_mmap_nodetable(
       uint32_t calc = DiskCachePageCrcVerifier::crc32c(bytes.data() + off, 60);
       rep.total_records++;
       if (stored_crc == calc) {
-        valid_hdrs++;
+        legacy_valid++;
         rep.valid_records++;
       } else {
         rep.corrupt_records++;
       }
     }
+    rep.format_version = 1;
+    rep.ok = (legacy_valid >= 1);
+    rep.healthy = rep.ok;
+    rep.detail = "valid_headers=" + std::to_string(legacy_valid) +
+                 " seq=0 active_nodes=0";
+    return rep;
   }
-  rep.ok = (valid_hdrs >= 1);
+
+  if (va_ok && vb_ok && ha.seq == hb.seq) {
+    rep.format_version = ha.version;
+    rep.total_records = 2;
+    rep.corrupt_records = 2;
+    rep.corrupt_slots = 2;
+    rep.dual_corrupt_slots = 1;
+    rep.ok = false;
+    rep.healthy = false;
+    rep.detail = "equal-seq OSNDTBL1 SuperHeader corruption: seq=" +
+                 std::to_string(ha.seq);
+    return rep;
+  }
+
+  int valid_hdrs = 0;
+  if (va_ok) {
+    valid_hdrs++;
+    rep.total_records++;
+    rep.valid_records++;
+  } else if (!ha_zero) {
+    rep.total_records++;
+    rep.torn_copies++;
+    rep.corrupt_slots++;
+  }
+  if (vb_ok) {
+    valid_hdrs++;
+    rep.total_records++;
+    rep.valid_records++;
+  } else if (!hb_zero) {
+    rep.total_records++;
+    rep.torn_copies++;
+    rep.corrupt_slots++;
+  }
+
+  const MmapNodeTable::SuperHeader &chosen =
+      (va_ok && (!vb_ok || ha.seq >= hb.seq)) ? ha : hb;
+  rep.format_version = chosen.version;
+
+  size_t page_sz = 4096;
+  if (chosen.page_size >= 4096 &&
+      (chosen.page_size & (chosen.page_size - 1u)) == 0) {
+    page_sz = static_cast<size_t>(chosen.page_size);
+  }
+  const size_t header_region_bytes =
+      ((MmapNodeTable::kDualHeaderBytes + page_sz - 1) / page_sz) * page_sz;
+  const size_t avail_slots =
+      (bytes.size() > header_region_bytes)
+          ? (bytes.size() - header_region_bytes) /
+                sizeof(MmapNodeTable::NodeSlotAB)
+          : 0;
+  if (chosen.slot_capacity > static_cast<uint64_t>(avail_slots)) {
+    rep.corrupt_records++;
+    rep.corrupt_slots++;
+    rep.ok = false;
+    rep.healthy = false;
+    rep.detail = "truncated OSNDTBL1 v2 NodeSlotAB payload: slot_capacity=" +
+                 std::to_string(chosen.slot_capacity) +
+                 " avail_slots=" + std::to_string(avail_slots);
+    return rep;
+  }
+
+  std::unordered_set<uint64_t> seen_live_nodeids;
+  uint64_t occupied_slots = 0;
+  for (uint64_t idx = 0; idx < chosen.slot_capacity; ++idx) {
+    const size_t off =
+        header_region_bytes +
+        static_cast<size_t>(idx) * sizeof(MmapNodeTable::NodeSlotAB);
+    MmapNodeTable::NodeSlotAB ab{};
+    std::memcpy(&ab, bytes.data() + off, sizeof(ab));
+    const auto *c0 = reinterpret_cast<const uint8_t *>(&ab.copies[0]);
+    const auto *c1 = reinterpret_cast<const uint8_t *>(&ab.copies[1]);
+    const bool z0 = oplog_le::is_all_zero(c0, sizeof(MmapNodeTable::NodeSlot));
+    const bool z1 = oplog_le::is_all_zero(c1, sizeof(MmapNodeTable::NodeSlot));
+    const bool v0 = (ab.copies[0].slot_seq > 0 &&
+                     ab.copies[0].crc32 == ab.copies[0].compute_crc());
+    const bool v1 = (ab.copies[1].slot_seq > 0 &&
+                     ab.copies[1].crc32 == ab.copies[1].compute_crc());
+
+    if (!v0 && !v1) {
+      if (z0 && z1) continue;
+      rep.total_records++;
+      rep.corrupt_records++;
+      rep.corrupt_slots++;
+      rep.dual_corrupt_slots++;
+      continue;
+    }
+    if (v0 && v1 && ab.copies[0].slot_seq == ab.copies[1].slot_seq) {
+      rep.total_records++;
+      rep.corrupt_records++;
+      rep.corrupt_slots++;
+      rep.dual_corrupt_slots++;
+      continue;
+    }
+    if ((!v0 && !z0) || (!v1 && !z1)) {
+      rep.torn_copies++;
+      rep.corrupt_slots++;
+    }
+    const MmapNodeTable::NodeSlot &win =
+        (v0 && (!v1 || ab.copies[0].slot_seq > ab.copies[1].slot_seq))
+            ? ab.copies[0]
+            : ab.copies[1];
+    rep.total_records++;
+    if ((win.flags & MmapNodeTable::kFlagOccupied) != 0) {
+      if (win.nodeid == 0 || !seen_live_nodeids.insert(win.nodeid).second) {
+        rep.corrupt_records++;
+        rep.corrupt_slots++;
+        continue;
+      }
+      occupied_slots++;
+    }
+    rep.valid_records++;
+    rep.valid_slots++;
+  }
+
+  rep.ok = (valid_hdrs >= 1 && rep.corrupt_records == 0 &&
+            rep.dual_corrupt_slots == 0);
+  rep.healthy = rep.ok;
   rep.detail = "valid_headers=" + std::to_string(valid_hdrs) +
-               " seq=" + std::to_string(best_seq) +
-               " active_nodes=" + std::to_string(active_nodes);
+               " seq=" + std::to_string(chosen.seq) +
+               " active_nodes=" + std::to_string(chosen.active_nodes) +
+               " occupied_slots=" + std::to_string(occupied_slots) +
+               " valid_slots=" + std::to_string(rep.valid_slots) +
+               " torn_copies=" + std::to_string(rep.torn_copies) +
+               " dual_corrupt_slots=" +
+               std::to_string(rep.dual_corrupt_slots);
   return rep;
 }
 
@@ -733,7 +1310,10 @@ OfflineCacheInspector::Report OfflineCacheInspector::inspect_nodetable_wal(
     }
     pos += rec_len;
   }
+  rep.format_magic = "NJWL";
+  rep.format_version = 1;
   rep.ok = (rep.corrupt_records == 0 && rep.valid_records > 0);
+  rep.healthy = rep.ok;
   rep.detail = "nodetable_wal_records=" + std::to_string(rep.valid_records) +
                " corrupt=" + std::to_string(rep.corrupt_records);
   return rep;
@@ -794,6 +1374,7 @@ OfflineCacheInspector::Report OfflineCacheInspector::inspect_cd_journal(
     }
   }
   rep.ok = (rep.corrupt_records == 0 && rep.total_records > 0);
+  rep.healthy = rep.ok;
   rep.detail = "cd_journal records=" + std::to_string(rep.valid_records);
   return rep;
 }
@@ -876,6 +1457,7 @@ OfflineCacheInspector::Report OfflineCacheInspector::export_verified_framed_page
   }
   rep.repaired_bytes = exported;
   rep.ok = true;
+  rep.healthy = true;
   rep.detail = "exported_bytes=" + std::to_string(exported) + " to " + dst_path;
   return rep;
 }
@@ -969,10 +1551,13 @@ OfflineCacheInspector::Report OfflineCacheInspector::run_directory_mode(
       } else if (S_ISREG(st.st_mode)) {
         std::string_view n(de->d_name);
         if (n == ".cache_sealed" || n == ".cache_abandoned") continue;
-        if ((n.size() >= 9 && n.substr(n.size() - 9) == ".odcp_crc") ||
+        if (n == "meta" ||
+            (n.size() >= 9 && n.substr(n.size() - 9) == ".odcp_crc") ||
             (n.size() >= 4 && n.substr(n.size() - 4) == ".wal") ||
             (n.size() >= 5 && n.substr(n.size() - 5) == ".slot") ||
             (n.size() >= 8 && n.substr(n.size() - 8) == ".journal") ||
+            (n.size() >= 6 && n.substr(n.size() - 6) == ".table") ||
+            (n.size() >= 5 && n.substr(n.size() - 5) == ".mmap") ||
             (n.size() >= 4 && n.substr(n.size() - 4) == ".bin")) {
           targets.push_back(full);
         }
@@ -983,6 +1568,7 @@ OfflineCacheInspector::Report OfflineCacheInspector::run_directory_mode(
   std::sort(targets.begin(), targets.end());
   size_t files_checked = 0;
   size_t files_abandoned = 0;
+  bool all_sub_ok = true;
   for (const auto &f : targets) {
     if (mode == Mode::kAbandon) {
       struct stat fst {};
@@ -998,10 +1584,15 @@ OfflineCacheInspector::Report OfflineCacheInspector::run_directory_mode(
       (void)verify_remote_reconcile(f, opts, &sub);
       if (!sub.ok) sub.corrupt_records++;
     }
+    if (!sub.ok) all_sub_ok = false;
     files_checked++;
     agg.total_records += sub.total_records;
     agg.valid_records += sub.valid_records;
     agg.corrupt_records += sub.corrupt_records;
+    agg.valid_slots += sub.valid_slots;
+    agg.corrupt_slots += sub.corrupt_slots;
+    agg.dual_corrupt_slots += sub.dual_corrupt_slots;
+    agg.torn_copies += sub.torn_copies;
     agg.repaired_bytes += sub.repaired_bytes;
   }
   if (mode == Mode::kAbandon) {
@@ -1011,12 +1602,19 @@ OfflineCacheInspector::Report OfflineCacheInspector::run_directory_mode(
       ofs << "abandoned_files=" << files_abandoned << "\n";
     }
     agg.ok = true;
+    agg.healthy = true;
     agg.abandoned = true;
     agg.detail = "abandoned_files=" + std::to_string(files_abandoned);
     return agg;
   }
-  agg.ok = (agg.corrupt_records == 0);
-  agg.detail = "files_checked=" + std::to_string(files_checked);
+  agg.ok = (agg.corrupt_records == 0 && agg.dual_corrupt_slots == 0 &&
+            all_sub_ok);
+  agg.healthy = agg.ok;
+  agg.detail = "files_checked=" + std::to_string(files_checked) +
+               " valid_slots=" + std::to_string(agg.valid_slots) +
+               " corrupt_slots=" + std::to_string(agg.corrupt_slots) +
+               " dual_corrupt_slots=" +
+               std::to_string(agg.dual_corrupt_slots);
   if (mode == Mode::kSeal) {
     if (!agg.ok) {
       agg.detail += " (seal refused: corrupt records present)";
@@ -1035,6 +1633,7 @@ OfflineCacheInspector::Report OfflineCacheInspector::run_directory_mode(
       agg.detail += "; sealed:" + mark;
     } else {
       agg.ok = false;
+      agg.healthy = false;
       agg.detail += " (failed to write dir seal marker)";
     }
   }
@@ -1085,7 +1684,10 @@ OfflineCacheInspector::Report OfflineCacheInspector::inspect_framed_pages(
       rep.detail += " (truncated to last valid offset)";
     }
   }
+  rep.format_magic = "ODCP";
+  rep.format_version = 1;
   rep.ok = (rep.corrupt_records == 0);
+  rep.healthy = rep.ok;
   return rep;
 }
 
@@ -1093,6 +1695,8 @@ OfflineCacheInspector::Report OfflineCacheInspector::inspect_crc_sidecar(
     const std::string &path, const std::string &bytes, bool repair) {
   Report rep;
   rep.kind = "disk_cache_crc_sidecar";
+  rep.format_magic = "ODCP";
+  rep.format_version = 1;
   size_t off = 0;
   size_t last_good_off = 0;
   while (off < bytes.size()) {
@@ -1123,6 +1727,7 @@ OfflineCacheInspector::Report OfflineCacheInspector::inspect_crc_sidecar(
     }
   }
   rep.ok = (rep.corrupt_records == 0);
+  rep.healthy = rep.ok;
   return rep;
 }
 
@@ -1227,7 +1832,14 @@ OfflineCacheInspector::Report OfflineCacheInspector::inspect_slot_table(
       if ((flags1 & 1u) != 0) rep.valid_records++;
     }
   }
+  rep.format_magic = "OSSFSPS1";
+  rep.format_version = format_version;
+  rep.valid_slots = rep.valid_records;
+  rep.corrupt_slots = rep.corrupt_records + torn_copies;
+  rep.dual_corrupt_slots = rep.corrupt_records;
+  rep.torn_copies = torn_copies;
   rep.ok = (rep.corrupt_records == 0);
+  rep.healthy = rep.ok;
   rep.detail = "slot table header & CRC32 records verified (v=" +
                std::to_string(format_version) +
                ", watermark=" + std::to_string(watermark) +
@@ -1256,6 +1868,7 @@ OfflineCacheInspector::Report OfflineCacheInspector::inspect_unlink_wal(
     }
   }
   rep.ok = (rep.corrupt_records == 0);
+  rep.healthy = rep.ok;
   rep.detail = "uncommitted_intents=" + std::to_string(uncommitted.size());
   return rep;
 }

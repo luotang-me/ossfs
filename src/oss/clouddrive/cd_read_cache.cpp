@@ -15,6 +15,7 @@
  */
 
 #include "cd_read_cache.h"
+#include "cd_cancel_token.h"
 
 #include <dirent.h>
 #include <errno.h>

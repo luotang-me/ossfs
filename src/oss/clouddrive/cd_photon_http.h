@@ -1,0 +1,261 @@
+/*
+ * Copyright 2025 The Ossfs Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "cd_http.h"
+
+namespace photon {
+namespace net {
+class TLSContext;
+namespace http {
+class Client;
+}
+}  // namespace net
+}  // namespace photon
+
+namespace OssFileSystem {
+namespace clouddrive {
+
+class SharedEndpointResolver;
+
+struct PhotonTransportOptions {
+  uint64_t timeout_us = 60ULL * 1000 * 1000;
+  // Stall detection thresholds applied to large/streaming transfers (>= 1 MiB
+  // upload bodies or ResponseSink downloads) when HttpRequest::timeout_us == 0,
+  // so healthy long transfers are not killed by a fixed 60s wall-clock ceiling.
+  uint64_t low_speed_limit_bps = 1024;
+  uint64_t low_speed_time_sec = 60;
+  // Optional GCSFuse-style dynamic read-stall timeout in seconds for bulk GET
+  // streams (0 = disabled; when > 0, aborts stalled downloads with -ETIMEDOUT
+  // so CloudApiBase retries on a fresh connection).
+  uint64_t read_stall_timeout_sec = 0;
+  uint64_t connection_idle_expiration_us = 0;
+  std::string user_agent;
+  std::string proxy;
+  // Verify the server certificate chain against ca_file (defaults to
+  // $SSL_CERT_FILE). Disable only for local testing.
+  bool verify_peer = true;
+  std::string ca_file;
+  // Allowed IP address families. When both are enabled, IPv4 is tried before
+  // IPv6 (with automatic fallback on connect failure) so dual-stack cloud APIs
+  // do not stall on hosts whose IPv6 route is blackholed.
+  bool enable_ipv4 = true;
+  bool enable_ipv6 = true;
+  // Error bodies larger than this are truncated.
+  size_t max_buffered_body = 16 * 1024 * 1024;
+  // Optional per-request socket speed ceilings in bytes/sec (0 = unlimited).
+  uint64_t max_send_speed = 0;
+  uint64_t max_recv_speed = 0;
+  // Opt-in HTTP/3 (QUIC) on libcurl transport with graceful HTTP/2 fallback.
+  bool enable_http3 = false;
+  // P1-3: Happy Eyeballs v2 (RFC 8305) 250ms staggered dual-stack racing and
+  // HTTP/3 0-RTT Early Data (CURLSSLOPT_EARLYDATA) on idempotent GET/HEAD.
+  bool happy_eyeballs = false;
+  bool http3_early_data = false;
+  // High-speed network tuning (P0/P1/P2):
+  // Reusable I/O buffer size in bytes (default 256 KiB; range 64 KiB..4 MiB).
+  size_t io_buffer_size = 256 * 1024;
+  // Per-host and total cached connection limits (used by libcurl multi).
+  uint32_t max_host_connections = 16;
+  uint32_t max_cached_connections = 64;
+  // Number of native-epoll CURLM shard threads per CurlHttpTransport (1..16).
+  uint32_t curl_multi_shards = 1;
+  // Set TCP_NODELAY on sockets (true by default).
+  bool tcp_nodelay = true;
+  // Optional SO_RCVBUF / SO_SNDBUF overrides in bytes (0 = OS auto-tune).
+  uint32_t sock_rcvbuf = 0;
+  uint32_t sock_sndbuf = 0;
+  // Optional comma-separated local source IPs for multi-NIC striping.
+  std::vector<std::string> bind_ips;
+  // When true (e.g. intranet high-bandwidth profile), large bulk transfers use
+  // parallel HTTP/1.1 TCP flows instead of multiplexing onto one HTTP/2 socket
+  // so traffic spreads across NIC RSS queues and TCP congestion windows.
+  bool bulk_use_http1 = false;
+  // Opt-in Linux kernel TLS (kTLS) offload when supported by kernel + TLS lib.
+  bool enable_ktls = false;
+  // Enable kernel zero-copy sendfile() (upload) & splice() (FdSink download)
+  // on plaintext HTTP transfers >= 256 KiB without speed caps or proxy.
+  bool enable_zero_copy = true;
+  // P2-1: Enable SO_ZEROCOPY / MSG_ZEROCOPY on bulk plaintext HTTP memory
+  // uploads (>= 256 KiB) with MSG_ERRQUEUE completion draining.
+  bool enable_net_zerocopy_tx = false;
+  // Enable client-side TLS session ticket resumption in PhotonHttpTransport.
+  bool tls_session_cache = true;
+  // Optional process-wide DNS cache + EWMA RTT EndpointSelector shared across
+  // all per-vCPU PhotonHttpTransport instances.
+  std::shared_ptr<SharedEndpointResolver> shared_resolver;
+  // P39-1: Configurable DNS cache TTL in seconds (passed to libcurl
+  // CURLOPT_DNS_CACHE_TIMEOUT; default 60s).
+  uint64_t dns_cache_timeout_sec = 60;
+};
+
+// Parses a comma/whitespace-separated list of local IPv4/IPv6 source addresses.
+std::vector<std::string> parse_bind_ips_csv(std::string_view csv);
+
+// Probes whether the running Linux kernel supports TCP_ULP "tls" (kTLS).
+bool kernel_tls_supported();
+
+// Returns true when this binary was compiled against an OpenSSL build with
+// SSL_OP_ENABLE_KTLS (e.g. OpenSSL 3.x with -DOSSFS_USE_SYSTEM_OPENSSL=ON).
+bool photon_ktls_compiled_in();
+
+// Releases idle slabs from the shared HTTP IoBufferPool down to target_bytes
+// (default 0 = release all idle slabs) under memory pressure. Returns bytes freed.
+size_t trim_io_buffer_pool(size_t target_bytes = 0);
+size_t io_buffer_pool_bytes();
+
+// P1-3 Happy Eyeballs v2 (RFC 8305) helpers:
+// Interleaves IPv6 and IPv4 address strings (preferring IPv6 first by default)
+// and races non-blocking TCP connects staggered by stagger_ms (default 250ms),
+// returning the first connected socket fd (with O_CLOEXEC) or negative errno.
+std::vector<std::string> interleave_happy_eyeballs_ips(
+    const std::vector<std::string> &ips, bool prefer_ipv6 = true);
+int happy_eyeballs_connect_tcp(const std::vector<std::string> &ordered_ips,
+                               uint16_t port, uint64_t timeout_us,
+                               uint64_t stagger_ms = 250,
+                               std::string *connected_ip_out = nullptr);
+
+// Latency- and failure-aware endpoint selector for multi-IP DNS records
+// (e.g. Baidu d.pcs.baidu.com / nd7.baidupcs.com, Graph/Google CDNs).
+class EndpointSelector {
+ public:
+  explicit EndpointSelector(uint64_t fail_cooldown_us = 30ULL * 1000 * 1000)
+      : fail_cooldown_us_(fail_cooldown_us) {}
+
+  size_t select(const std::vector<std::string> &keys, uint64_t now_us,
+                const std::function<bool(size_t)> &allow = nullptr);
+  void report_success(const std::string &key, uint64_t rtt_us);
+  void report_failure(const std::string &key, uint64_t now_us);
+  void clear();
+
+ private:
+  static constexpr size_t kMaxEntries = 1024;
+  struct Stats {
+    double ewma_rtt_us = 0.0;
+    uint64_t samples = 0;
+    uint64_t fail_until_us = 0;
+    uint64_t last_used_us = 0;
+  };
+  void prune_if_needed();
+  uint64_t fail_cooldown_us_;
+  uint64_t pick_count_ = 0;
+  std::unordered_map<std::string, Stats> stats_;
+};
+
+// Process-wide thread-safe DNS cache and latency-aware EndpointSelector shared
+// across all per-vCPU PhotonHttpTransport instances.
+class SharedEndpointResolver {
+ public:
+  explicit SharedEndpointResolver(
+      uint64_t dns_ttl_us = 300ULL * 1000 * 1000,
+      uint64_t fail_cooldown_us = 30ULL * 1000 * 1000);
+  ~SharedEndpointResolver();
+
+  uint64_t dns_fetch_count() const {
+    return dns_fetches_.load(std::memory_order_relaxed);
+  }
+  uint64_t event_wakeups() const {
+    return event_wakeups_.load(std::memory_order_relaxed);
+  }
+  bool lookup_cached_ip(std::string_view host, bool allow_ipv4,
+                        bool allow_ipv6, std::string *ip_out);
+  void seed_host_ips(const std::string &host,
+                     const std::vector<std::string> &ips,
+                     uint64_t custom_ttl_us = 0);
+  void observe_resolved_ip(const std::string &host, const std::string &ip,
+                           bool ok, uint64_t rtt_us = 0,
+                           uint64_t custom_ttl_us = 0);
+  bool resolve_host_async(const std::string &host, bool allow_ipv4,
+                          bool allow_ipv6, std::string *ip_out,
+                          uint64_t timeout_us = 10ULL * 1000 * 1000);
+  size_t cache_size();
+  void clear();
+
+ private:
+  friend class CloudDriveResolver;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+  std::atomic<uint64_t> dns_fetches_{0};
+  std::atomic<uint64_t> event_wakeups_{0};
+};
+
+class CloudDriveResolver;
+
+// IHttpTransport over the photon HTTP client. Must be created, used and
+// destroyed on one photon vCPU (photon shares connection pools per vCPU).
+class PhotonHttpTransport : public IHttpTransport {
+ public:
+  explicit PhotonHttpTransport(const PhotonTransportOptions &opts);
+  ~PhotonHttpTransport() override;
+
+  int send(HttpRequest &req, HttpResponse &resp) override;
+  HttpTransportStats transport_stats() const override;
+  bool is_thread_safe_for_hedging() const override {
+    return false;
+  }
+
+ private:
+  int send_once(HttpRequest &req, HttpResponse &resp, bool allow_zero_copy);
+  int send_zero_copy_http(HttpRequest &req, HttpResponse &resp,
+                          bool can_sendfile, bool can_splice,
+                          bool *handled);
+  PhotonTransportOptions opts_;
+  photon::net::TLSContext *tls_ = nullptr;
+  photon::net::http::Client *client_ = nullptr;
+  CloudDriveResolver *resolver_ = nullptr;  // owned by client_
+  std::atomic<uint64_t> total_requests_{0};
+  std::atomic<uint64_t> http1_requests_{0};
+  std::atomic<uint64_t> direct_iov_reads_{0};
+  std::atomic<uint64_t> direct_iov_bytes_{0};
+  std::atomic<uint64_t> pool_buf_hits_{0};
+  std::atomic<uint64_t> pool_buf_misses_{0};
+  std::atomic<uint64_t> zero_copy_sendfile_bytes_{0};
+  std::atomic<uint64_t> zero_copy_splice_bytes_{0};
+  std::atomic<uint64_t> zero_copy_msg_tx_bytes_{0};
+  std::atomic<uint64_t> ktls_connections_{0};
+  std::atomic<uint64_t> slow_warn_requests_{0};
+  std::atomic<uint64_t> slow_error_requests_{0};
+};
+
+bool curl_http_transport_supported();
+bool curl_async_dns_supported(std::string *ares_version_out = nullptr);
+bool curl_cares_dns_supported(std::string *ares_version_out = nullptr);
+
+std::unique_ptr<IHttpTransport> new_curl_http_transport(
+    const PhotonTransportOptions &opts, bool enable_http2 = true);
+
+using CustomHttpTransportFactory = std::function<std::unique_ptr<IHttpTransport>(
+    const PhotonTransportOptions &)>;
+void register_custom_http_transport_factory(const std::string &name,
+                                            CustomHttpTransportFactory factory);
+void unregister_custom_http_transport_factory(const std::string &name);
+bool has_custom_http_transport_factory(const std::string &name);
+std::unique_ptr<IHttpTransport> create_custom_http_transport(
+    const std::string &name, const PhotonTransportOptions &opts);
+
+}  // namespace clouddrive
+}  // namespace OssFileSystem

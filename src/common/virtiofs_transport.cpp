@@ -16,16 +16,61 @@
 
 #include "common/virtiofs_transport.h"
 
+#include "metric/metrics_server.h"
+
 namespace OssFileSystem {
 namespace virtiofs {
+
+namespace {
+constexpr size_t kMaxFuseRequestBytes = 16ULL * 1024 * 1024;
+
+// P45-5: Overflow-safe bounded iovec byte summation rejecting integer overflow,
+// exceeding `max_bytes`, or any non-zero-length iovec with null `iov_base`.
+bool sum_iovs_bounded(const struct iovec *iov, int iovcnt, size_t max_bytes,
+                      size_t *total_out) {
+  if (iovcnt < 0 || (iovcnt > 0 && !iov)) return false;
+  size_t total = 0;
+  for (int i = 0; i < iovcnt; ++i) {
+    if (iov[i].iov_len > 0 && iov[i].iov_base == nullptr) return false;
+    if (iov[i].iov_len > max_bytes || total > max_bytes - iov[i].iov_len) {
+      return false;
+    }
+    total += iov[i].iov_len;
+  }
+  if (total_out) *total_out = total;
+  return true;
+}
+
+thread_local VirtioRequestExecContext *g_tls_virtio_req_exec_ctx = nullptr;
+}  // namespace
+
+VirtioRequestExecContext *take_current_request_exec_ctx() {
+  VirtioRequestExecContext *ctx = g_tls_virtio_req_exec_ctx;
+  g_tls_virtio_req_exec_ctx = nullptr;
+  return ctx;
+}
+
+ScopedVirtioRequestExecContext::ScopedVirtioRequestExecContext(
+    VirtioRequestExecContext *ctx)
+    : prev_(g_tls_virtio_req_exec_ctx) {
+  g_tls_virtio_req_exec_ctx = ctx;
+}
+
+ScopedVirtioRequestExecContext::~ScopedVirtioRequestExecContext() {
+  g_tls_virtio_req_exec_ctx = prev_;
+}
 
 size_t write_notify_message_to_iovs(const struct iovec *iov, int iovcnt,
                                            int32_t notify_code,
                                            const void *payload,
                                            size_t payload_len) {
+  constexpr size_t kNotifyHdrSize = sizeof(uint32_t) * 2 + sizeof(uint64_t);
+  if (iovcnt <= 0 || !iov) return 0;
+  if (payload_len > 0 && !payload) return 0;
+  if (payload_len > kMaxFuseRequestBytes - kNotifyHdrSize) return 0;
   size_t cap = 0;
-  for (int i = 0; i < iovcnt; ++i) cap += iov[i].iov_len;
-  const size_t total = sizeof(uint32_t) * 2 + sizeof(uint64_t) + payload_len;
+  if (!sum_iovs_bounded(iov, iovcnt, kMaxFuseRequestBytes, &cap)) return 0;
+  const size_t total = kNotifyHdrSize + payload_len;
   if (cap < total) return 0;
   struct {
     uint32_t len;
@@ -80,38 +125,249 @@ FuseOpcodeClass classify_fuse_opcode(uint32_t opcode) {
   }
 }
 
-VhostInflightQos::AdmitResult VhostInflightQos::try_acquire(uint32_t opcode, bool *counted_out) {
-    if (counted_out) *counted_out = false;
-    FuseOpcodeClass cls = classify_fuse_opcode(opcode);
-    if (cls == FuseOpcodeClass::kControlBypass ||
-        cls == FuseOpcodeClass::kOrderedNonReject) {
-      bypass_admitted_.fetch_add(1, std::memory_order_relaxed);
-      return AdmitResult::kAdmitted;
+bool VhostQosWaitRegistry::register_waiter(uint64_t transport_id,
+                                           uint32_t vring_idx, WakeFn wake_fn,
+                                           bool mount_local_only) {
+  if (!wake_fn) return false;
+  std::lock_guard<std::mutex> lk(mu_);
+  for (auto &e : queue_) {
+    if (e.transport_id == transport_id && e.vring_idx == vring_idx) {
+      e.wake_fn = std::move(wake_fn);
+      e.mount_local_only = mount_local_only;
+      pending_count_.store(queue_.size(), std::memory_order_seq_cst);
+      return false;
     }
-    if (is_unmounting()) {
-      unmount_rejects_.fetch_add(1, std::memory_order_relaxed);
-      return AdmitResult::kUnmounting;
+  }
+  queue_.push_back(WaitEntry{transport_id, vring_idx, std::move(wake_fn),
+                             mount_local_only});
+  ++enqueued_total_;
+  pending_count_.store(queue_.size(), std::memory_order_seq_cst);
+  return true;
+}
+
+bool VhostQosWaitRegistry::unregister_waiter(uint64_t transport_id,
+                                             uint32_t vring_idx) {
+  if (pending_count_.load(std::memory_order_seq_cst) == 0) return false;
+  std::lock_guard<std::mutex> lk(mu_);
+  for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+    if (it->transport_id == transport_id && it->vring_idx == vring_idx) {
+      queue_.erase(it);
+      ++unregistered_total_;
+      pending_count_.store(queue_.size(), std::memory_order_seq_cst);
+      return true;
     }
-    uint64_t mlim = mount_limit_.load(std::memory_order_acquire);
-    uint64_t cur_m = mount_inflight_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (cur_m > mlim) {
-      mount_inflight_.fetch_sub(1, std::memory_order_release);
-      backpressure_events_.fetch_add(1, std::memory_order_relaxed);
-      return AdmitResult::kBackpressure;
+  }
+  return false;
+}
+
+size_t VhostQosWaitRegistry::unregister_queued_for_transport(
+    uint64_t transport_id) {
+  std::lock_guard<std::mutex> lk(mu_);
+  size_t removed = 0;
+  for (auto it = queue_.begin(); it != queue_.end();) {
+    if (it->transport_id == transport_id) {
+      it = queue_.erase(it);
+      ++removed;
+    } else {
+      ++it;
     }
-    uint64_t glim = global_limit_value().load(std::memory_order_acquire);
-    uint64_t cur_g =
-        global_inflight_counter().fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (cur_g > glim) {
-      global_inflight_counter().fetch_sub(1, std::memory_order_release);
-      mount_inflight_.fetch_sub(1, std::memory_order_release);
-      backpressure_events_.fetch_add(1, std::memory_order_relaxed);
-      return AdmitResult::kBackpressure;
+  }
+  unregistered_total_ += removed;
+  pending_count_.store(queue_.size(), std::memory_order_seq_cst);
+  return removed;
+}
+
+size_t VhostQosWaitRegistry::unregister_transport(uint64_t transport_id) {
+  const auto self_tid = std::this_thread::get_id();
+  std::unique_lock<std::mutex> lk(mu_);
+  size_t removed = 0;
+  for (auto it = queue_.begin(); it != queue_.end();) {
+    if (it->transport_id == transport_id) {
+      it = queue_.erase(it);
+      ++removed;
+    } else {
+      ++it;
     }
-    if (counted_out) *counted_out = true;
-    admitted_.fetch_add(1, std::memory_order_relaxed);
+  }
+  unregistered_total_ += removed;
+  pending_count_.store(queue_.size(), std::memory_order_seq_cst);
+  wake_done_cv_.wait(lk, [&]() {
+    for (const auto &aw : active_wakes_) {
+      if (aw.transport_id == transport_id && aw.tid != self_tid) {
+        return false;
+      }
+    }
+    return true;
+  });
+  return removed;
+}
+
+bool VhostQosWaitRegistry::wake_one(uint64_t releasing_transport_id) {
+  if (pending_count_.load(std::memory_order_seq_cst) == 0) return false;
+  WaitEntry chosen;
+  const auto self_tid = std::this_thread::get_id();
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (queue_.empty()) {
+      pending_count_.store(0, std::memory_order_seq_cst);
+      return false;
+    }
+    auto it = queue_.end();
+    for (auto cur = queue_.begin(); cur != queue_.end(); ++cur) {
+      if (!cur->mount_local_only ||
+          (releasing_transport_id != 0 &&
+           cur->transport_id == releasing_transport_id)) {
+        it = cur;
+        break;
+      }
+    }
+    if (it == queue_.end()) return false;
+    chosen = std::move(*it);
+    queue_.erase(it);
+    pending_count_.store(queue_.size(), std::memory_order_seq_cst);
+    ++woken_total_;
+    if (releasing_transport_id != 0 && chosen.transport_id != 0 &&
+        releasing_transport_id != chosen.transport_id) {
+      ++cross_mount_wakes_;
+    }
+    active_wakes_.push_back(ActiveWake{chosen.transport_id, self_tid});
+  }
+  struct ActiveWakeGuard {
+    VhostQosWaitRegistry *self;
+    uint64_t tid_key;
+    std::thread::id thr_id;
+    ~ActiveWakeGuard() {
+      {
+        std::lock_guard<std::mutex> lk(self->mu_);
+        for (auto it = self->active_wakes_.begin();
+             it != self->active_wakes_.end(); ++it) {
+          if (it->transport_id == tid_key && it->tid == thr_id) {
+            self->active_wakes_.erase(it);
+            break;
+          }
+        }
+      }
+      self->wake_done_cv_.notify_all();
+    }
+  } active_guard{this, chosen.transport_id, self_tid};
+
+  if (chosen.wake_fn) {
+    chosen.wake_fn();
+  }
+  return true;
+}
+
+size_t VhostQosWaitRegistry::wake_all_for_transport(uint64_t transport_id) {
+  if (pending_count_.load(std::memory_order_seq_cst) == 0) return 0;
+  std::vector<WaitEntry> to_wake;
+  const auto self_tid = std::this_thread::get_id();
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = queue_.begin(); it != queue_.end();) {
+      if (it->transport_id == transport_id) {
+        to_wake.push_back(std::move(*it));
+        it = queue_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    pending_count_.store(queue_.size(), std::memory_order_seq_cst);
+    if (to_wake.empty()) return 0;
+    woken_total_ += to_wake.size();
+    active_wakes_.push_back(ActiveWake{transport_id, self_tid});
+  }
+  struct ActiveWakeGuard {
+    VhostQosWaitRegistry *self;
+    uint64_t tid_key;
+    std::thread::id thr_id;
+    ~ActiveWakeGuard() {
+      {
+        std::lock_guard<std::mutex> lk(self->mu_);
+        for (auto it = self->active_wakes_.begin();
+             it != self->active_wakes_.end(); ++it) {
+          if (it->transport_id == tid_key && it->tid == thr_id) {
+            self->active_wakes_.erase(it);
+            break;
+          }
+        }
+      }
+      self->wake_done_cv_.notify_all();
+    }
+  } active_guard{this, transport_id, self_tid};
+
+  for (auto &e : to_wake) {
+    if (e.wake_fn) e.wake_fn();
+  }
+  return to_wake.size();
+}
+
+size_t VhostQosWaitRegistry::pending_count() const {
+  return pending_count_.load(std::memory_order_acquire);
+}
+
+VhostQosWaitRegistry::Stats VhostQosWaitRegistry::stats() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  Stats s;
+  s.pending_waiters = queue_.size();
+  s.enqueued_total = enqueued_total_;
+  s.woken_total = woken_total_;
+  s.cross_mount_wakes = cross_mount_wakes_;
+  s.unregistered_total = unregistered_total_;
+  return s;
+}
+
+void VhostQosWaitRegistry::clear_for_test() {
+  const auto self_tid = std::this_thread::get_id();
+  std::unique_lock<std::mutex> lk(mu_);
+  queue_.clear();
+  pending_count_.store(0, std::memory_order_seq_cst);
+  enqueued_total_ = 0;
+  woken_total_ = 0;
+  cross_mount_wakes_ = 0;
+  unregistered_total_ = 0;
+  wake_done_cv_.wait(lk, [&]() {
+    for (const auto &aw : active_wakes_) {
+      if (aw.tid != self_tid) return false;
+    }
+    return true;
+  });
+}
+
+VhostInflightQos::AdmitResult VhostInflightQos::try_acquire(
+    uint32_t opcode, bool *counted_out, bool *global_limit_hit_out) {
+  if (counted_out) *counted_out = false;
+  if (global_limit_hit_out) *global_limit_hit_out = false;
+  FuseOpcodeClass cls = classify_fuse_opcode(opcode);
+  if (cls == FuseOpcodeClass::kControlBypass ||
+      cls == FuseOpcodeClass::kOrderedNonReject) {
+    bypass_admitted_.fetch_add(1, std::memory_order_relaxed);
     return AdmitResult::kAdmitted;
   }
+  if (is_unmounting()) {
+    unmount_rejects_.fetch_add(1, std::memory_order_relaxed);
+    return AdmitResult::kUnmounting;
+  }
+  uint64_t mlim = mount_limit_.load(std::memory_order_acquire);
+  uint64_t cur_m = mount_inflight_.fetch_add(1, std::memory_order_seq_cst) + 1;
+  if (cur_m > mlim) {
+    mount_inflight_.fetch_sub(1, std::memory_order_seq_cst);
+    backpressure_events_.fetch_add(1, std::memory_order_relaxed);
+    return AdmitResult::kBackpressure;
+  }
+  uint64_t glim = global_limit_value().load(std::memory_order_acquire);
+  uint64_t cur_g =
+      global_inflight_counter().fetch_add(1, std::memory_order_seq_cst) + 1;
+  if (cur_g > glim) {
+    global_inflight_counter().fetch_sub(1, std::memory_order_seq_cst);
+    mount_inflight_.fetch_sub(1, std::memory_order_seq_cst);
+    backpressure_events_.fetch_add(1, std::memory_order_relaxed);
+    if (global_limit_hit_out) *global_limit_hit_out = true;
+    return AdmitResult::kBackpressure;
+  }
+  if (counted_out) *counted_out = true;
+  admitted_.fetch_add(1, std::memory_order_relaxed);
+  return AdmitResult::kAdmitted;
+}
 
 VhostInflightQos::Stats VhostInflightQos::stats() const {
     Stats s;
@@ -150,14 +406,20 @@ VduseProbeInfo probe_vduse_kernel() {
   return info;
 }
 
-size_t VirtioFsDispatcher::process_virtqueue_request(const struct iovec *in_iov, int in_cnt,
-                                   const struct iovec *out_iov, int out_cnt) {
-    size_t in_total = 0;
-    for (int i = 0; i < in_cnt; ++i) in_total += in_iov[i].iov_len;
+size_t VirtioFsDispatcher::process_virtqueue_request(
+    const struct iovec *in_iov, int in_cnt, const struct iovec *out_iov,
+    int out_cnt, uint32_t slot_id, PostReplyCallback *post_publish_cb_out) {
+    if (post_publish_cb_out) *post_publish_cb_out = nullptr;
+    // P45-5: Overflow-safe bounded iovec summation rejecting wraparound,
+    // >16 MiB frames, and any iov with iov_len > 0 && iov_base == nullptr.
     size_t out_total = 0;
-    for (int i = 0; i < out_cnt; ++i) out_total += out_iov[i].iov_len;
-
-    if (in_total < sizeof(FuseInHeader)) {
+    if (!sum_iovs_bounded(out_iov, out_cnt, kMaxFuseRequestBytes, &out_total)) {
+      errors_.fetch_add(1, std::memory_order_relaxed);
+      return 0;
+    }
+    size_t in_total = 0;
+    if (!sum_iovs_bounded(in_iov, in_cnt, kMaxFuseRequestBytes, &in_total) ||
+        in_total < sizeof(FuseInHeader)) {
       errors_.fetch_add(1, std::memory_order_relaxed);
       return 0;
     }
@@ -172,7 +434,6 @@ size_t VirtioFsDispatcher::process_virtqueue_request(const struct iovec *in_iov,
     }
     // P37-18: Validate in_hdr.len and enforce 16 MiB max request size BEFORE
     // allocating scratch buffers or dispatching into handlers!
-    constexpr size_t kMaxFuseRequestBytes = 16ULL * 1024 * 1024;
     if (in_hdr.len < sizeof(FuseInHeader) || in_hdr.len > in_total ||
         in_total > kMaxFuseRequestBytes) {
       errors_.fetch_add(1, std::memory_order_relaxed);
@@ -188,6 +449,16 @@ size_t VirtioFsDispatcher::process_virtqueue_request(const struct iovec *in_iov,
     }
     const size_t in_payload_len =
         static_cast<size_t>(in_hdr.len) - sizeof(FuseInHeader);
+    VirtioRequestExecContext exec_ctx{slot_id, nullptr};
+    auto finish_post_publish = [&]() {
+      if (exec_ctx.post_publish_cb) {
+        if (post_publish_cb_out) {
+          *post_publish_cb_out = std::move(exec_ctx.post_publish_cb);
+        } else {
+          exec_ctx.post_publish_cb();
+        }
+      }
+    };
 
     // P26 (P0-7) + P29 (NEW-P0-5) + P37-20: Enforce allow_other / allow_root /
     // mount_uid access policy BEFORE the zero-copy FUSE_READ/FUSE_WRITE path:
@@ -253,6 +524,7 @@ size_t VirtioFsDispatcher::process_virtqueue_request(const struct iovec *in_iov,
       size_t out_payload_len = 0;
       int rc = -EAGAIN;
       try {
+        ScopedVirtioRequestExecContext ctx_guard(&exec_ctx);
         rc = iov_handler_(in_hdr, in_pl, in_pl_cnt, in_payload_len, out_pl,
                           out_pl_cnt, out_payload_cap, &out_payload_len);
       } catch (const std::bad_alloc &) {
@@ -282,8 +554,10 @@ size_t VirtioFsDispatcher::process_virtqueue_request(const struct iovec *in_iov,
           scatter_zero_copy_ops_.fetch_add(1, std::memory_order_relaxed);
         }
         if (rc < 0) errors_.fetch_add(1, std::memory_order_relaxed);
+        finish_post_publish();
         return written;
       }
+      exec_ctx.post_publish_cb = nullptr;
     }
 
     // P23 (P0-3) + P26 (P0-7): Always snapshot non-zero-copy control/metadata
@@ -323,12 +597,14 @@ size_t VirtioFsDispatcher::process_virtqueue_request(const struct iovec *in_iov,
         (in_hdr.opcode == 2 || in_hdr.opcode == 36 || in_hdr.opcode == 42)) {
       if (handler_) {
         size_t ignored = 0;
+        ScopedVirtioRequestExecContext ctx_guard(&exec_ctx);
         (void)handler_(in_hdr, in_payload, in_payload_len, nullptr, 0, &ignored);
       }
       if (in_scratch.data) return_buf(std::move(in_scratch));
       requests_total_.fetch_add(1, std::memory_order_relaxed);
       global_virtiofs_requests_total().fetch_add(1, std::memory_order_relaxed);
       bytes_in_.fetch_add(in_total, std::memory_order_relaxed);
+      finish_post_publish();
       return 0;
     }
 
@@ -380,6 +656,7 @@ size_t VirtioFsDispatcher::process_virtqueue_request(const struct iovec *in_iov,
       constexpr uint32_t kFuseBigWrites = (1u << 5);
       constexpr uint32_t kFuseDontMask = (1u << 6);
       constexpr uint32_t kFuseFlockLocks = (1u << 10);
+      constexpr uint32_t kFuseHasIoctlDir = (1u << 11);
       constexpr uint32_t kFuseDoReaddirplus = (1u << 13);
       constexpr uint32_t kFuseReaddirplusAuto = (1u << 14);
       constexpr uint32_t kFuseAsyncDio = (1u << 15);
@@ -405,7 +682,8 @@ size_t VirtioFsDispatcher::process_virtqueue_request(const struct iovec *in_iov,
         uint32_t want_flags =
             kFuseAsyncRead | kFusePosixLocks | kFuseAtomicOTrunc |
             kFuseExportSupport | kFuseBigWrites | kFuseDontMask |
-            kFuseFlockLocks | kFuseDoReaddirplus | kFuseReaddirplusAuto |
+            kFuseFlockLocks | kFuseHasIoctlDir | kFuseDoReaddirplus |
+            kFuseReaddirplusAuto |
             kFuseAsyncDio | kFuseParallelDirops | kFuseHandleKillpriv |
             kFusePosixAcl | kFuseMaxPages | kFuseCacheSymlinks |
             kFuseExplicitInvalData | kFuseHandleKillprivV2 | kFuseSetxattrExt |
@@ -503,6 +781,7 @@ size_t VirtioFsDispatcher::process_virtqueue_request(const struct iovec *in_iov,
       out_payload_len = 0;
     } else if (handler_) {
       try {
+        ScopedVirtioRequestExecContext ctx_guard(&exec_ctx);
         rc = handler_(in_hdr, in_payload, in_payload_len, out_payload_ptr,
                       out_payload_cap, &out_payload_len);
       } catch (const std::bad_alloc &) {
@@ -542,6 +821,7 @@ size_t VirtioFsDispatcher::process_virtqueue_request(const struct iovec *in_iov,
     bytes_in_.fetch_add(in_total, std::memory_order_relaxed);
     bytes_out_.fetch_add(written, std::memory_order_relaxed);
     if (rc < 0) errors_.fetch_add(1, std::memory_order_relaxed);
+    finish_post_publish();
     return written;
   }
 
@@ -646,23 +926,82 @@ size_t VirtioFsDispatcher::write_to_iovs(const struct iovec *iov, int iovcnt,
     return total_written;
   }
 
+void VhostUserFsTransport::register_telemetry_provider() {
+  if (telemetry_provider_id_ != 0) return;
+  telemetry_provider_id_ = Metric::register_virtio_telemetry_provider([this]() {
+    Metric::VirtioTransportTelemetrySnapshot snap;
+    snap.transport = "vhost_user";
+    const char *tag = dispatcher_.config().tag;
+    const void *nul = std::memchr(tag, '\0', sizeof(dispatcher_.config().tag));
+    const size_t tlen =
+        nul ? static_cast<size_t>(static_cast<const char *>(nul) - tag)
+            : sizeof(dispatcher_.config().tag);
+    snap.device = (tlen > 0) ? std::string(tag, tlen)
+                             : ("vhost_" + std::to_string(transport_id_));
+    snap.requests_total = dispatcher_.requests_total();
+    snap.errors_total = dispatcher_.errors();
+    snap.irq_injects_total = call_signals_.load(std::memory_order_relaxed);
+    snap.irq_suppressed_total = call_suppressed_.load(std::memory_order_relaxed);
+    snap.notify_on_empty_irqs_total =
+        notify_on_empty_irqs_.load(std::memory_order_relaxed);
+    snap.inflight_replays_total =
+        inflight_replays_.load(std::memory_order_relaxed);
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    snap.notify_on_empty_enabled =
+        (negotiated_features_ & kVirtioFNotifyOnEmpty) != 0;
+    bool any_active = false;
+    snap.vqs.reserve(vrings_.size());
+    for (size_t i = 0; i < vrings_.size(); ++i) {
+      const auto &vr = *vrings_[i];
+      Metric::VirtioVqTelemetry vq{};
+      vq.vq_index = static_cast<uint32_t>(i);
+      vq.queue_size = vr.num;
+      vq.inflight = vr.inuse.load(std::memory_order_acquire);
+      vq.completed_total = vr.completed_total.load(std::memory_order_relaxed);
+      vq.ready = vr.enabled && vr.num > 0 && vr.desc_user_addr != 0;
+      vq.blocked = vr.backpressure_stalled.load(std::memory_order_acquire) ||
+                   vr.inuse_cap_stalled.load(std::memory_order_acquire) ||
+                   (vr.num > 0 && vq.inflight >= vr.num);
+      if (vq.ready) any_active = true;
+      snap.vqs.push_back(vq);
+    }
+    snap.running = owner_set_ || any_active;
+    return snap;
+  });
+}
+
+void VhostUserFsTransport::unregister_telemetry_provider() {
+  if (telemetry_provider_id_ != 0) {
+    Metric::unregister_virtio_telemetry_provider(telemetry_provider_id_);
+    telemetry_provider_id_ = 0;
+  }
+}
+
 void VhostUserFsTransport::cleanup() {
     join_device_state_transfer();
-    std::unique_lock<std::shared_mutex> lk(mu_);
-    for (auto &vr : vrings_) {
-      vr->enabled = false;
+    {
+      std::unique_lock<std::shared_mutex> lk(mu_);
+      for (auto &vr : vrings_) {
+        vr->enabled = false;
+      }
+      (void)drain_and_reacquire_locked(lk);
+      {
+        std::unique_lock<std::shared_mutex> init_wl(fuse_init_rwlock_);
+        reset_vrings_locked(/*reset_enable_default=*/true);
+        unmap_all_regions_locked();
+        unmap_inflight_shm_locked();
+        if (inflight_shm_fd_ >= 0) {
+          ::close(inflight_shm_fd_);
+          inflight_shm_fd_ = -1;
+          inflight_shm_size_ = 0;
+        }
+        owner_set_ = false;
+        device_status_ = 0;
+      }
     }
-    (void)drain_and_reacquire_locked(lk);
-    reset_vrings_locked(/*reset_enable_default=*/true);
-    unmap_all_regions_locked();
-    unmap_inflight_shm_locked();
-    if (inflight_shm_fd_ >= 0) {
-      ::close(inflight_shm_fd_);
-      inflight_shm_fd_ = -1;
-      inflight_shm_size_ = 0;
-    }
-    owner_set_ = false;
-    device_status_ = 0;
+    // P46-11c: Unregister and wait for any in-flight cross-mount QoS wake
+    // callbacks OUTSIDE `mu_` (zero UAF and zero AB-BA deadlock).
+    VhostQosWaitRegistry::global().unregister_transport(transport_id_);
   }
 
 int VhostUserFsTransport::dup_vring_kick_fd(uint32_t qidx) const {
@@ -756,6 +1095,7 @@ bool VhostUserFsTransport::handle_control_message(int sock_fd) {
           uint64_t feats = kVirtioFVersion1 | kVhostUserFProtocolFeatures |
                            kVirtioRingFIndirectDesc | kVirtioRingFEventIdx;
           if (advertise_notify_q_) feats |= kVirtioFsFNotification;
+          if (advertise_notify_on_empty_) feats |= kVirtioFNotifyOnEmpty;
           ok = send_reply(sock_fd, hdr.request, &feats, sizeof(feats));
           break;
         }
@@ -811,13 +1151,16 @@ bool VhostUserFsTransport::handle_control_message(int sock_fd) {
           close_unused_fds();
           for (auto &vr : vrings_) vr->enabled = false;
           (void)drain_and_reacquire_locked(lk);
-          reset_vrings_locked(/*reset_enable_default=*/true);
-          if (hdr.request == kVhostUserResetOwner) {
-            unmap_all_regions_locked();
-            owner_set_ = false;
+          {
+            std::unique_lock<std::shared_mutex> init_wl(fuse_init_rwlock_);
+            reset_vrings_locked(/*reset_enable_default=*/true);
+            if (hdr.request == kVhostUserResetOwner) {
+              unmap_all_regions_locked();
+              owner_set_ = false;
+            }
+            device_status_ = 0;
+            dispatcher_.reset_session_state();
           }
-          device_status_ = 0;
-          dispatcher_.reset_session_state();
           notify_all = true;
           ok = maybe_reply_ack(sock_fd, hdr, 0);
           break;
@@ -918,6 +1261,8 @@ bool VhostUserFsTransport::handle_control_message(int sock_fd) {
           if (st.index < vrings_.size()) {
             std::lock_guard<std::mutex> alk(vrings_[st.index]->avail_mu);
             vrings_[st.index]->last_avail_idx = static_cast<uint16_t>(st.num);
+            vrings_[st.index]->avail_idx_snapshot.store(
+                vrings_[st.index]->last_avail_idx, std::memory_order_release);
           }
           ok = maybe_reply_ack(sock_fd, hdr, 0);
           break;
@@ -929,6 +1274,10 @@ bool VhostUserFsTransport::handle_control_message(int sock_fd) {
           std::memcpy(&st, payload.data(), sizeof(st));
           if (st.index >= vrings_.size()) return false;
           vrings_[st.index]->enabled = false;
+          vrings_[st.index]->backpressure_stalled.store(
+              false, std::memory_order_release);
+          VhostQosWaitRegistry::global().unregister_waiter(transport_id_,
+                                                           st.index);
           (void)drain_and_reacquire_locked(lk);
           auto &vr = *vrings_[st.index];
           if (vr.kick_fd >= 0) {
@@ -1003,6 +1352,12 @@ bool VhostUserFsTransport::handle_control_message(int sock_fd) {
           if (st.index < vrings_.size()) {
             vrings_[st.index]->enable_explicitly_set = true;
             vrings_[st.index]->enabled = (st.num != 0);
+            if (st.num == 0) {
+              vrings_[st.index]->backpressure_stalled.store(
+                  false, std::memory_order_release);
+              VhostQosWaitRegistry::global().unregister_waiter(transport_id_,
+                                                               st.index);
+            }
             notify_qidx = st.index;
           }
           ok = maybe_reply_ack(sock_fd, hdr, 0);
@@ -1053,8 +1408,11 @@ bool VhostUserFsTransport::handle_control_message(int sock_fd) {
             if (device_status_ == 0) {
               for (auto &vr : vrings_) vr->enabled = false;
               (void)drain_and_reacquire_locked(lk);
-              reset_vrings_locked(/*reset_enable_default=*/true);
-              dispatcher_.reset_session_state();
+              {
+                std::unique_lock<std::shared_mutex> init_wl(fuse_init_rwlock_);
+                reset_vrings_locked(/*reset_enable_default=*/true);
+                dispatcher_.reset_session_state();
+              }
               notify_all = true;
             } else if ((device_status_ & 0x04u) != 0) {
               for (auto &vr : vrings_) {
@@ -1143,122 +1501,8 @@ bool VhostUserFsTransport::handle_control_message(int sock_fd) {
           break;
         }
         case kVhostUserSetDeviceStateFd: {
-          if (payload.size() < sizeof(VhostUserDeviceStateTransfer)) {
-            close_unused_fds();
-            return false;
-          }
-          VhostUserDeviceStateTransfer tr{};
-          std::memcpy(&tr, payload.data(), sizeof(tr));
-          int xfer_fd = -1;
-          if (!fds.empty()) {
-            xfer_fd = fds[0];
-            for (size_t i = 1; i < fds.size(); ++i) ::close(fds[i]);
-            fds.clear();
-          }
-          // P41-5: Per QEMU vhost-user spec, SET_DEVICE_STATE_FD MUST reply
-          // immediately with bit 8 (0x100 = invalid_fd / use frontend FD) and
-          // run the pipe SAVE/LOAD asynchronously so QEMU can start writing
-          // (LOAD) or draining (SAVE >64 KiB) without deadlocking!
-          constexpr uint64_t kVhostUserStateNoFdBit = 0x100ULL;
-          uint64_t reply_val = kVhostUserStateNoFdBit;
-          if (xfer_fd < 0 ||
-              (tr.direction != kVhostUserTransferDirectionSave &&
-               tr.direction != kVhostUserTransferDirectionLoad)) {
-            if (xfer_fd >= 0) ::close(xfer_fd);
-            reply_val = kVhostUserStateNoFdBit | 1ULL;
-            last_device_state_err_ = 1;
-            ok = send_reply(sock_fd, hdr.request, &reply_val, sizeof(reply_val));
-            break;
-          }
-          // Wait for any prior transfer before starting a new one.
-          lk.unlock();
-          join_device_state_transfer();
-          lk.lock();
-          last_device_state_err_ = 0;
-          if (tr.direction == kVhostUserTransferDirectionSave) {
-            draining_.store(true, std::memory_order_release);
-            struct SaveDrainReset {
-              std::atomic<bool> *flag;
-              ~SaveDrainReset() { flag->store(false, std::memory_order_release); }
-            } save_drain_guard{&draining_};
-            lk.unlock();
-            bool drained = drain_inflight(2000);
-            lk.lock();
-            if (!drained) {
-              ::close(xfer_fd);
-              reply_val = kVhostUserStateNoFdBit | 1ULL;
-              last_device_state_err_ = 1;
-              ok = send_reply(sock_fd, hdr.request, &reply_val,
-                              sizeof(reply_val));
-              break;
-            }
-            std::string app_blob =
-                save_state_cb_ ? save_state_cb_() : std::string();
-            std::string blob =
-                serialize_device_state_locked(app_blob, drained);
-            std::lock_guard<std::mutex> tlk(state_xfer_mu_);
-            state_xfer_future_ = std::async(
-                std::launch::async,
-                [this, xfer_fd, blob = std::move(blob)]() -> uint64_t {
-                  uint64_t err = 0;
-                  size_t off = 0;
-                  while (off < blob.size()) {
-                    ssize_t wn = ::write(xfer_fd, blob.data() + off,
-                                         blob.size() - off);
-                    if (wn < 0 && errno == EINTR) continue;
-                    if (wn <= 0) {
-                      err = 1;
-                      break;
-                    }
-                    off += static_cast<size_t>(wn);
-                  }
-                  ::close(xfer_fd);
-                  if (err == 0) {
-                    state_saves_.fetch_add(1, std::memory_order_relaxed);
-                  }
-                  return err;
-                });
-          } else {
-            std::lock_guard<std::mutex> tlk(state_xfer_mu_);
-            state_xfer_future_ = std::async(
-                std::launch::async, [this, xfer_fd]() -> uint64_t {
-                  std::string blob;
-                  char buf[4096];
-                  constexpr size_t kMaxStateBytes = 64ULL * 1024 * 1024;
-                  bool overflow = false;
-                  while (true) {
-                    ssize_t rn = ::read(xfer_fd, buf, sizeof(buf));
-                    if (rn < 0 && errno == EINTR) continue;
-                    if (rn <= 0) break;
-                    if (blob.size() + static_cast<size_t>(rn) >
-                        kMaxStateBytes) {
-                      overflow = true;
-                      break;
-                    }
-                    blob.append(buf, static_cast<size_t>(rn));
-                  }
-                  ::close(xfer_fd);
-                  ParsedDeviceState parsed;
-                  if (overflow || !parse_device_state(blob, &parsed)) {
-                    return 1ULL;
-                  }
-                  DeviceStateLoadFn load_cb;
-                  {
-                    std::shared_lock<std::shared_mutex> slk(mu_);
-                    load_cb = load_state_cb_;
-                  }
-                  if (load_cb && !parsed.app_blob.empty()) {
-                    if (!load_cb(parsed.app_blob)) return 1ULL;
-                  }
-                  {
-                    std::unique_lock<std::shared_mutex> wlk(mu_);
-                    commit_parsed_device_state_locked(parsed);
-                  }
-                  state_loads_.fetch_add(1, std::memory_order_relaxed);
-                  return 0ULL;
-                });
-          }
-          ok = send_reply(sock_fd, hdr.request, &reply_val, sizeof(reply_val));
+          ok = handle_set_device_state_fd_locked(sock_fd, hdr, payload, &fds,
+                                                 lk);
           break;
         }
         case kVhostUserCheckDeviceState: {
@@ -1310,10 +1554,15 @@ bool VhostUserFsTransport::arm_avail_event(uint32_t qidx) {
     } else {
       __atomic_store_n(&used_hdr->flags, 0, __ATOMIC_SEQ_CST);
     }
+    if (vr.inuse.load(std::memory_order_acquire) >= vr.num) {
+      return false;
+    }
+    const bool has_replay = !vr.pending_replay_heads.empty();
     uint16_t cur_avail = __atomic_load_n(&avail_hdr->idx, __ATOMIC_ACQUIRE);
-    // P37-19: Require delta <= vr.num so corrupted avail_idx never spins 100% CPU.
+    // P37-19 + P45-5: Require delta <= vr.num so corrupted avail_idx never spins
+    // 100% CPU, while also resuming if pending_replay_heads remain.
     uint16_t delta = static_cast<uint16_t>(cur_avail - vr.last_avail_idx);
-    return delta != 0 && delta <= vr.num;
+    return has_replay || (delta != 0 && delta <= vr.num);
   }
 
 bool VhostUserFsTransport::notify_inval_entry(uint64_t parent, std::string_view name) {
@@ -1330,13 +1579,19 @@ bool VhostUserFsTransport::notify_inval_entry(uint64_t parent, std::string_view 
   }
 
 void VhostUserFsTransport::reset_vrings_locked(bool reset_enable_default) {
+    // P46-11c: Remove all queued QoS waiters for this transport before
+    // resetting vring state (non-blocking under `mu_`).
+    VhostQosWaitRegistry::global().unregister_queued_for_transport(
+        transport_id_);
     for (auto &vr : vrings_) {
       if (vr->kick_fd >= 0) {
         ::close(vr->kick_fd);
         vr->kick_fd = -1;
       }
       vr->kick_gen.fetch_add(1, std::memory_order_acq_rel);
+      vr->inuse.store(0, std::memory_order_release);
       vr->backpressure_stalled.store(false, std::memory_order_release);
+      vr->inuse_cap_stalled.store(false, std::memory_order_release);
       {
         std::lock_guard<std::mutex> ulk(vr->used_mu);
         if (vr->call_fd >= 0) {
@@ -1357,6 +1612,7 @@ void VhostUserFsTransport::reset_vrings_locked(bool reset_enable_default) {
       {
         std::lock_guard<std::mutex> alk(vr->avail_mu);
         vr->last_avail_idx = 0;
+        vr->avail_idx_snapshot.store(0, std::memory_order_release);
       }
       if (reset_enable_default) {
         vr->enabled = true;
@@ -1485,6 +1741,7 @@ void VhostUserFsTransport::recover_inflight_heads_for_queue(VringState &vr, uint
     // re-fetched from avail_ring (eliminates crash-recovery double execution).
     vr.last_avail_idx =
         static_cast<uint16_t>(actual_used + surviving.size());
+    vr.avail_idx_snapshot.store(vr.last_avail_idx, std::memory_order_release);
   }
 
 bool VhostUserFsTransport::map_and_add_region_locked(const VhostUserMemoryRegion &mr, int mfd) {
@@ -1583,9 +1840,35 @@ bool VhostUserFsTransport::resolve_chain_locked(const VirtqDesc *descs, uint32_t
         }
         uint32_t sub_num = d.len / static_cast<uint32_t>(sizeof(VirtqDesc));
         if (sub_num == 0 || sub_num > 4096) return false;
-        const auto *sub = reinterpret_cast<const VirtqDesc *>(
-            translate_gpa_locked(d.addr, d.len));
-        if (!sub) return false;
+        // P45-5: Support indirect descriptor tables spanning multiple adjacent
+        // memslots via append_gpa_iovs_locked() + gather copy (fast-path single
+        // contiguous iov directly).
+        std::vector<struct iovec> tbl_iovs;
+        if (!append_gpa_iovs_locked(d.addr, d.len, &tbl_iovs) ||
+            tbl_iovs.empty()) {
+          return false;
+        }
+        const VirtqDesc *sub = nullptr;
+        std::vector<VirtqDesc> sub_copy;
+        if (tbl_iovs.size() == 1 && tbl_iovs[0].iov_len == d.len &&
+            tbl_iovs[0].iov_base != nullptr) {
+          sub = reinterpret_cast<const VirtqDesc *>(tbl_iovs[0].iov_base);
+        } else {
+          sub_copy.resize(sub_num);
+          uint8_t *dst = reinterpret_cast<uint8_t *>(sub_copy.data());
+          size_t off = 0;
+          for (const auto &s : tbl_iovs) {
+            if (s.iov_len > d.len - off || (s.iov_len > 0 && !s.iov_base)) {
+              return false;
+            }
+            if (s.iov_len > 0) {
+              std::memcpy(dst + off, s.iov_base, s.iov_len);
+              off += s.iov_len;
+            }
+          }
+          if (off != d.len) return false;
+          sub = sub_copy.data();
+        }
         indirect_descs_.fetch_add(1, std::memory_order_relaxed);
         uint16_t sidx = 0;
         uint32_t shops = 0;
@@ -1647,11 +1930,12 @@ void VhostUserFsTransport::maybe_signal_call_locked(VringState &vr,
                                 const VirtqAvailHeader *avail_hdr,
                                 const uint16_t *used_event_ptr,
                                 uint16_t old_used, uint16_t new_used,
-                                bool ev_idx) {
+                                bool ev_idx, bool notify_on_empty,
+                                bool queue_empty) {
     if (vr.call_fd < 0) return;
-    // P37-19: Track signalled_used (with first-IRQ guarantee & wraparound
-    // invalidation) matching Virtio spec / libvhost-user!
-    bool need_irq = true;
+    // P37-19 + P47-10: Track signalled_used (with first-IRQ guarantee &
+    // wraparound invalidation) and honor VIRTIO_F_NOTIFY_ON_EMPTY (bit 24)
+    // whenever negotiated and the virtqueue drains empty.
     uint16_t eff_old = old_used;
     bool force_first = !vr.signalled_used_valid;
     if (!force_first) {
@@ -1663,17 +1947,20 @@ void VhostUserFsTransport::maybe_signal_call_locked(VringState &vr,
         force_first = true;
       }
     }
-    if (force_first) {
-      need_irq = true;
-    } else if (ev_idx && used_event_ptr) {
+    uint16_t used_event = 0;
+    uint16_t aflags = 0;
+    if (!force_first) {
       std::atomic_thread_fence(std::memory_order_seq_cst);
-      uint16_t used_event = __atomic_load_n(used_event_ptr, __ATOMIC_ACQUIRE);
-      need_irq = vring_need_event(used_event, new_used, eff_old);
-    } else {
-      std::atomic_thread_fence(std::memory_order_seq_cst);
-      uint16_t aflags = __atomic_load_n(&avail_hdr->flags, __ATOMIC_ACQUIRE);
-      need_irq = (aflags & kVirtqAvailFNoInterrupt) == 0;
+      if (ev_idx && used_event_ptr) {
+        used_event = __atomic_load_n(used_event_ptr, __ATOMIC_ACQUIRE);
+      } else if (avail_hdr) {
+        aflags = __atomic_load_n(&avail_hdr->flags, __ATOMIC_ACQUIRE);
+      }
     }
+    bool triggered_by_empty = false;
+    const bool need_irq = vring_should_notify(
+        force_first, ev_idx && (used_event_ptr != nullptr), used_event, aflags,
+        new_used, eff_old, notify_on_empty, queue_empty, &triggered_by_empty);
     if (!need_irq) {
       call_suppressed_.fetch_add(1, std::memory_order_relaxed);
       return;
@@ -1684,6 +1971,9 @@ void VhostUserFsTransport::maybe_signal_call_locked(VringState &vr,
       vr.signalled_used = new_used;
       vr.signalled_used_valid = true;
       call_signals_.fetch_add(1, std::memory_order_relaxed);
+      if (triggered_by_empty) {
+        notify_on_empty_irqs_.fetch_add(1, std::memory_order_relaxed);
+      }
     }
   }
 
@@ -1700,6 +1990,8 @@ bool VhostUserFsTransport::send_notification_payload(int32_t notify_code, const 
     if (!vr.enabled || vr.num == 0) return false;
 
     const bool ev_idx = (negotiated_features_ & kVirtioRingFEventIdx) != 0;
+    const bool notify_on_empty =
+        (negotiated_features_ & kVirtioFNotifyOnEmpty) != 0;
     const size_t extra = ev_idx ? sizeof(uint16_t) : 0;
     const uint32_t num = vr.num;
 
@@ -1740,6 +2032,7 @@ bool VhostUserFsTransport::send_notification_payload(int32_t notify_code, const 
     if (written == 0) return false;
 
     vr.last_avail_idx++;
+    vr.avail_idx_snapshot.store(vr.last_avail_idx, std::memory_order_release);
     if (avail_event_ptr) {
       __atomic_store_n(avail_event_ptr, vr.last_avail_idx, __ATOMIC_RELEASE);
     }
@@ -1752,8 +2045,13 @@ bool VhostUserFsTransport::send_notification_payload(int32_t notify_code, const 
       ue.len = static_cast<uint32_t>(written);
       uint16_t new_u = static_cast<uint16_t>(old_u + 1);
       __atomic_store_n(&used_hdr->idx, new_u, __ATOMIC_RELEASE);
+      vr.completed_total.fetch_add(1, std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      const bool q_empty =
+          (__atomic_load_n(&avail_hdr->idx, __ATOMIC_ACQUIRE) ==
+           vr.last_avail_idx);
       maybe_signal_call_locked(vr, avail_hdr, used_event_ptr, old_u, new_u,
-                               ev_idx);
+                               ev_idx, notify_on_empty, q_empty);
     }
     notifications_sent_.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -1761,7 +2059,7 @@ bool VhostUserFsTransport::send_notification_payload(int32_t notify_code, const 
 
 size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmitFn *async_submit) {
     std::shared_lock<std::shared_mutex> lk(mu_);
-    if (draining_.load(std::memory_order_acquire)) return 0;
+    if (is_draining()) return 0;
     if (qidx >= vrings_.size()) return 0;
     // Notification queue (VQ 1) holds guest-posted empty buffers consumed only
     // by send_notification_payload(); never dispatch them as FUSE requests.
@@ -1775,6 +2073,8 @@ size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmit
     if (!mem_pin) return 0;
 
     const bool ev_idx = (negotiated_features_ & kVirtioRingFEventIdx) != 0;
+    const bool notify_on_empty =
+        (negotiated_features_ & kVirtioFNotifyOnEmpty) != 0;
     const size_t extra = ev_idx ? sizeof(uint16_t) : 0;
     const uint32_t num = vr.num;
 
@@ -1803,7 +2103,26 @@ size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmit
     uint16_t inline_old_used = 0;
     uint16_t inline_new_used = 0;
 
+    auto release_vring_inuse = [](VringState &v) {
+      uint32_t cur = v.inuse.load(std::memory_order_relaxed);
+      while (cur > 0 &&
+             !v.inuse.compare_exchange_weak(cur, cur - 1,
+                                            std::memory_order_seq_cst,
+                                            std::memory_order_relaxed)) {
+      }
+    };
+
     auto dispatch_one_head = [&](uint16_t head, bool is_replay) -> bool {
+      // P45-5: Hard per-vring inuse < num bound so a bursty/malicious guest
+      // can never overflow inflight_shm or overwrite used_ring slots.
+      if (vr.inuse.load(std::memory_order_acquire) >= num) {
+        vr.inuse_cap_stalled.store(true, std::memory_order_seq_cst);
+        if (vr.inuse.load(std::memory_order_acquire) >= num) {
+          return false;
+        }
+        vr.inuse_cap_stalled.store(false, std::memory_order_release);
+      }
+
       std::vector<struct iovec> in_iovs;
       std::vector<struct iovec> out_iovs;
       in_iovs.reserve(4);
@@ -1816,23 +2135,66 @@ size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmit
         gather_fuse_in_prefix(in_iovs, &peek_opcode, &peek_unique);
       }
 
-      // P18 (P1-4) + P23 (P0-3): Anti-deadlock opcode QoS + race-free vring
-      // backpressure (publish stalled=true with seq_cst, then re-try once so
-      // a concurrent release can never cause a lost-wakeup hang).
+      // P18 (P1-4) + P23 (P0-3) + P46-11c: Anti-deadlock opcode QoS + race-free
+      // cross-mount fair FIFO wakeup via VhostQosWaitRegistry (re-checks
+      // try_acquire() after registering so a concurrent release can never lose
+      // a wakeup).
       bool qos_counted = false;
-      auto admit = qos_.try_acquire(peek_opcode, &qos_counted);
+      bool hit_global_limit = false;
+      auto admit = qos_.try_acquire(peek_opcode, &qos_counted, &hit_global_limit);
       if (admit == VhostInflightQos::AdmitResult::kBackpressure) {
-        vr.backpressure_stalled.store(true, std::memory_order_seq_cst);
-        admit = qos_.try_acquire(peek_opcode, &qos_counted);
+        std::shared_ptr<WakeState> ws = wake_state_;
+        std::shared_ptr<VringState> vr_sp = vrings_[qidx];
+        auto make_wake_fn = [ws, vr_sp, qidx]() {
+          vr_sp->backpressure_stalled.store(false, std::memory_order_release);
+          VringUpdateCallback cb;
+          {
+            std::lock_guard<std::mutex> clk(ws->mu);
+            if (!ws->alive) return;
+            cb = ws->on_vring_wake ? ws->on_vring_wake : ws->on_vring_update;
+          }
+          if (cb) {
+            ws->wake_signals.fetch_add(1, std::memory_order_relaxed);
+            cb(qidx);
+          }
+        };
+        for (int attempt = 0; attempt < 2; ++attempt) {
+          vr.backpressure_stalled.store(true, std::memory_order_seq_cst);
+          VhostQosWaitRegistry::global().register_waiter(
+              transport_id_, qidx, make_wake_fn,
+              /*mount_local_only=*/!hit_global_limit);
+          bool retry_hit_global = false;
+          admit =
+              qos_.try_acquire(peek_opcode, &qos_counted, &retry_hit_global);
+          if (admit != VhostInflightQos::AdmitResult::kBackpressure) {
+            VhostQosWaitRegistry::global().unregister_waiter(transport_id_,
+                                                             qidx);
+            vr.backpressure_stalled.store(false, std::memory_order_release);
+            break;
+          }
+          hit_global_limit = retry_hit_global;
+          if (vr.backpressure_stalled.load(std::memory_order_acquire)) {
+            VhostQosWaitRegistry::global().register_waiter(
+                transport_id_, qidx, make_wake_fn,
+                /*mount_local_only=*/!hit_global_limit);
+            return false;
+          }
+        }
         if (admit == VhostInflightQos::AdmitResult::kBackpressure) {
+          vr.backpressure_stalled.store(true, std::memory_order_seq_cst);
+          VhostQosWaitRegistry::global().register_waiter(
+              transport_id_, qidx, std::move(make_wake_fn),
+              /*mount_local_only=*/!hit_global_limit);
           return false;
         }
-        vr.backpressure_stalled.store(false, std::memory_order_release);
       }
 
+      vr.inuse.fetch_add(1, std::memory_order_acq_rel);
       if (!is_replay) {
         inflight_mark_pop(qidx, head);
         vr.last_avail_idx++;
+        vr.avail_idx_snapshot.store(vr.last_avail_idx,
+                                    std::memory_order_release);
       }
 
       if (admit == VhostInflightQos::AdmitResult::kUnmounting) {
@@ -1860,12 +2222,15 @@ size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmit
           inflight_pre_commit_used(qidx, head, inline_new_used);
           __atomic_store_n(&used_hdr->idx, inline_new_used, __ATOMIC_RELEASE);
           inflight_post_commit_clear(qidx, head);
+          vr.completed_total.fetch_add(1, std::memory_order_relaxed);
         }
+        release_vring_inuse(vr);
         inline_processed++;
         processed++;
         return true;
       }
 
+      const uint32_t slot_id = qidx * num + head;
       const auto op_cls = classify_fuse_opcode(peek_opcode);
       // P23 (P0-3): Only kControlBypass (INIT/INTERRUPT/DESTROY) executes
       // inline on vq_event_loop; kOrderedNonReject (FLUSH/RELEASE/RELEASEDIR/
@@ -1878,6 +2243,7 @@ size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmit
 
       if (run_inline) {
         size_t written = 0;
+        PostReplyCallback post_publish_cb;
         if (peek_opcode == kFuseOpInit || peek_opcode == kFuseOpDestroy) {
           // P33-13 (ByteFuse raw_fuse_dispatch.cc:58-145): Serialize
           // FUSE_INIT/FUSE_DESTROY across all sibling VQs using a dedicated
@@ -1890,7 +2256,7 @@ size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmit
             written = dispatcher_.process_virtqueue_request(
                 in_iovs.data(), static_cast<int>(in_iovs.size()),
                 out_iovs.empty() ? nullptr : out_iovs.data(),
-                static_cast<int>(out_iovs.size()));
+                static_cast<int>(out_iovs.size()), slot_id, &post_publish_cb);
           }
           init_drain_depth_.fetch_sub(1, std::memory_order_acq_rel);
         } else {
@@ -1899,10 +2265,11 @@ size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmit
             written = dispatcher_.process_virtqueue_request(
                 in_iovs.data(), static_cast<int>(in_iovs.size()),
                 out_iovs.empty() ? nullptr : out_iovs.data(),
-                static_cast<int>(out_iovs.size()));
+                static_cast<int>(out_iovs.size()), slot_id, &post_publish_cb);
           }
         }
         qos_.release(qos_counted);
+        bool published = false;
         if (head < num) {
           std::lock_guard<std::mutex> ulk(vr.used_mu);
           uint16_t cur_used = __atomic_load_n(&used_hdr->idx, __ATOMIC_RELAXED);
@@ -1914,7 +2281,13 @@ size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmit
           inflight_pre_commit_used(qidx, head, inline_new_used);
           __atomic_store_n(&used_hdr->idx, inline_new_used, __ATOMIC_RELEASE);
           inflight_post_commit_clear(qidx, head);
+          vr.completed_total.fetch_add(1, std::memory_order_relaxed);
           inline_processed++;
+          published = true;
+        }
+        release_vring_inuse(vr);
+        if (published && post_publish_cb) {
+          post_publish_cb();
         }
       } else {
         // Pin `mem_pin` (MemTablePtr) AND `shm_pin` (InflightShmPtr) inside
@@ -1929,13 +2302,15 @@ size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmit
         auto out_copy = std::make_shared<std::vector<struct iovec>>(
             std::move(out_iovs));
         VringState *vr_ptr = &vr;
-        (*async_submit)([this, qidx, vr_ptr, num, head, used_hdr, used_ring,
-                         avail_hdr, used_event_ptr, ev_idx, qos_counted,
-                         in_copy, out_copy, mem_pin, shm_pin]() {
+        (*async_submit)([this, qidx, vr_ptr, num, head, slot_id, used_hdr,
+                         used_ring, avail_hdr, used_event_ptr, ev_idx,
+                         notify_on_empty, qos_counted, in_copy, out_copy,
+                         mem_pin, shm_pin]() {
+          PostReplyCallback post_publish_cb;
           size_t written = dispatcher_.process_virtqueue_request(
               in_copy->data(), static_cast<int>(in_copy->size()),
               out_copy->empty() ? nullptr : out_copy->data(),
-              static_cast<int>(out_copy->size()));
+              static_cast<int>(out_copy->size()), slot_id, &post_publish_cb);
           {
             std::lock_guard<std::mutex> ulk(vr_ptr->used_mu);
             uint16_t old_u = __atomic_load_n(&used_hdr->idx, __ATOMIC_RELAXED);
@@ -1946,37 +2321,51 @@ size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmit
             inflight_pre_commit_used_in(shm_pin, qidx, head, new_u);
             __atomic_store_n(&used_hdr->idx, new_u, __ATOMIC_RELEASE);
             inflight_post_commit_clear_in(shm_pin, qidx, head);
+            vr_ptr->completed_total.fetch_add(1, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            const bool q_empty =
+                (vr_ptr->inuse.load(std::memory_order_acquire) <= 1u) &&
+                (__atomic_load_n(&avail_hdr->idx, __ATOMIC_ACQUIRE) ==
+                 vr_ptr->avail_idx_snapshot.load(std::memory_order_acquire));
             maybe_signal_call_locked(*vr_ptr, avail_hdr, used_event_ptr, old_u,
-                                     new_u, ev_idx);
+                                     new_u, ev_idx, notify_on_empty, q_empty);
           }
+          // P45-11: Run post-publish hook (e.g. OpLog mark_reclaimable)
+          // strictly AFTER used_hdr->idx has been published to guest RAM!
+          if (post_publish_cb) {
+            post_publish_cb();
+          }
+          // P45-5: Release per-vring inuse slot with seq_cst before checking
+          // inuse_cap_stalled so paused vrings resume promptly.
+          uint32_t cur_inuse = vr_ptr->inuse.load(std::memory_order_relaxed);
+          while (cur_inuse > 0 &&
+                 !vr_ptr->inuse.compare_exchange_weak(
+                     cur_inuse, cur_inuse - 1, std::memory_order_seq_cst,
+                     std::memory_order_relaxed)) {
+          }
+          bool woke_inuse = false;
+          if (vr_ptr->inuse_cap_stalled.load(std::memory_order_acquire)) {
+            woke_inuse = vr_ptr->inuse_cap_stalled.exchange(
+                false, std::memory_order_acq_rel);
+          }
+          // P46-11c: qos_.release() wakes ONE fair FIFO waiting
+          // (transport, vring) across all mounts via VhostQosWaitRegistry.
           qos_.release(qos_counted);
-          // P33-13: Use try_to_lock on `mu_` (never block behind a concurrent
-          // control writer waiting on drain_in_flight()) before decrementing
-          // `in_flight_` — eliminates 3-way AB-BC-CA deadlock!
-          if (qos_counted && !draining_.load(std::memory_order_acquire) &&
-              init_drain_depth_.load(std::memory_order_acquire) == 0) {
+          if (woke_inuse && !is_draining() &&
+              init_drain_depth_.load(std::memory_order_acquire) == 0 &&
+              wake_state_) {
             VringUpdateCallback wake_cb;
-            std::vector<uint32_t> wake_cands;
             {
-              std::shared_lock<std::shared_mutex> wlk(mu_, std::try_to_lock);
-              if (wlk.owns_lock()) {
-                wake_cb = on_vring_wake_ ? on_vring_wake_ : on_vring_update_;
-                if (wake_cb && !vrings_.empty()) {
-                  const size_t nq = vrings_.size();
-                  for (size_t step = 1; step <= nq; ++step) {
-                    uint32_t cand = static_cast<uint32_t>((qidx + step) % nq);
-                    if (vrings_[cand]->backpressure_stalled.exchange(
-                            false, std::memory_order_acq_rel)) {
-                      wake_cands.push_back(cand);
-                    }
-                  }
-                }
+              std::lock_guard<std::mutex> clk(wake_state_->mu);
+              if (wake_state_->alive) {
+                wake_cb = wake_state_->on_vring_wake
+                              ? wake_state_->on_vring_wake
+                              : wake_state_->on_vring_update;
               }
             }
-            for (uint32_t cand : wake_cands) {
-              backpressure_wake_signals_.fetch_add(1,
-                                                   std::memory_order_relaxed);
-              wake_cb(cand);
+            if (wake_cb) {
+              wake_state_->wake_signals.fetch_add(1, std::memory_order_relaxed);
+              wake_cb(qidx);
             }
           }
           in_flight_.fetch_sub(1, std::memory_order_release);
@@ -1990,6 +2379,10 @@ size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmit
     // order before consuming new avail_ring entries.
     while (!vr.pending_replay_heads.empty()) {
       uint16_t rh = vr.pending_replay_heads.front();
+      if (rh >= num) {
+        vr.pending_replay_heads.erase(vr.pending_replay_heads.begin());
+        continue;
+      }
       if (!dispatch_one_head(rh, /*is_replay=*/true)) break;
       vr.pending_replay_heads.erase(vr.pending_replay_heads.begin());
       inflight_replays_.fetch_add(1, std::memory_order_relaxed);
@@ -2013,6 +2406,8 @@ size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmit
       uint16_t head = avail_ring[vr.last_avail_idx % num];
       if (head >= num) {
         vr.last_avail_idx++;
+        vr.avail_idx_snapshot.store(vr.last_avail_idx,
+                                    std::memory_order_release);
         continue;
       }
       if (!dispatch_one_head(head, /*is_replay=*/false)) break;
@@ -2034,8 +2429,14 @@ size_t VhostUserFsTransport::process_vring_impl(uint32_t qidx, const AsyncSubmit
 
     if (inline_processed > 0) {
       std::lock_guard<std::mutex> ulk(vr.used_mu);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      const bool q_empty =
+          (vr.inuse.load(std::memory_order_acquire) == 0) &&
+          (__atomic_load_n(&avail_hdr->idx, __ATOMIC_ACQUIRE) ==
+           vr.last_avail_idx);
       maybe_signal_call_locked(vr, avail_hdr, used_event_ptr, inline_old_used,
-                               inline_new_used, ev_idx);
+                               inline_new_used, ev_idx, notify_on_empty,
+                               q_empty);
     }
     return processed;
   }
@@ -2214,6 +2615,7 @@ bool VhostUserFsTransport::parse_device_state(std::string_view blob,
       std::memcpy(&out->fuse_flags, p + 44, 4);
       std::memcpy(&out->fuse_flags2, p + 48, 4);
       out->fuse_initialized = (finit != 0);
+      out->has_fuse_session_state = true;
     }
     const size_t hdr_and_qs = base_hdr + static_cast<size_t>(nq) * sizeof(uint16_t);
     if (blob.size() != hdr_and_qs + static_cast<size_t>(app_len)) {
@@ -2290,21 +2692,204 @@ std::string VhostUserFsTransport::serialize_device_state_locked(std::string_view
     return out;
   }
 
-void VhostUserFsTransport::commit_parsed_device_state_locked(const ParsedDeviceState &parsed) {
-    negotiated_features_ = parsed.negotiated_features;
-    protocol_features_ = parsed.protocol_features;
-    device_status_ = parsed.device_status;
-    const size_t nq = std::min(parsed.vring_avail_idxs.size(), vrings_.size());
-    for (size_t i = 0; i < nq; ++i) {
-      vrings_[i]->last_avail_idx = parsed.vring_avail_idxs[i];
+bool VhostUserFsTransport::handle_set_device_state_fd_locked(
+    int sock_fd, const VhostUserMsgHeader &hdr,
+    const std::vector<uint8_t> &payload, std::vector<int> *fds,
+    std::unique_lock<std::shared_mutex> &lk) {
+  auto close_fds = [&]() {
+    if (!fds) return;
+    for (int fd : *fds) {
+      if (fd >= 0) ::close(fd);
     }
-    if (parsed.fuse_initialized) {
-      dispatcher_.restore_session_state(parsed.fuse_flags, parsed.fuse_flags2);
+    fds->clear();
+  };
+  if (payload.size() < sizeof(VhostUserDeviceStateTransfer)) {
+    close_fds();
+    return false;
+  }
+  VhostUserDeviceStateTransfer tr{};
+  std::memcpy(&tr, payload.data(), sizeof(tr));
+  int xfer_fd = -1;
+  if (fds && !fds->empty()) {
+    xfer_fd = (*fds)[0];
+    for (size_t i = 1; i < fds->size(); ++i) {
+      if ((*fds)[i] >= 0) ::close((*fds)[i]);
     }
-    if (parsed.resend_notify) {
-      resend_notify_pending_.store(true, std::memory_order_release);
+    fds->clear();
+  }
+  // P41-5: Per QEMU vhost-user spec, SET_DEVICE_STATE_FD MUST reply
+  // immediately with bit 8 (0x100 = invalid_fd / use frontend FD) and run the
+  // pipe SAVE/LOAD asynchronously so QEMU can start writing (LOAD) or draining
+  // (SAVE >64 KiB) without deadlocking!
+  constexpr uint64_t kVhostUserStateNoFdBit = 0x100ULL;
+  uint64_t reply_val = kVhostUserStateNoFdBit;
+  if (xfer_fd < 0 ||
+      (tr.direction != kVhostUserTransferDirectionSave &&
+       tr.direction != kVhostUserTransferDirectionLoad)) {
+    if (xfer_fd >= 0) ::close(xfer_fd);
+    reply_val = kVhostUserStateNoFdBit | 1ULL;
+    last_device_state_err_ = static_cast<uint64_t>(EINVAL);
+    last_device_state_errno_.store(-EINVAL, std::memory_order_release);
+    return send_reply(sock_fd, hdr.request, &reply_val, sizeof(reply_val));
+  }
+  // Wait for any prior transfer before starting a new one.
+  lk.unlock();
+  join_device_state_transfer();
+  lk.lock();
+  last_device_state_err_ = 0;
+  last_device_state_errno_.store(0, std::memory_order_release);
+  if (tr.direction == kVhostUserTransferDirectionSave) {
+    ScopedDrainGuard save_drain_guard(&drain_depth_);
+    const uint64_t timeout_ms =
+        state_drain_timeout_ms_.load(std::memory_order_acquire);
+    bool drained = all_vrings_quiescent();
+    if (!drained) {
+      lk.unlock();
+      drained = drain_all_vrings(timeout_ms);
+      lk.lock();
+    }
+    if (!drained || !all_vrings_quiescent()) {
+      ::close(xfer_fd);
+      reply_val = kVhostUserStateNoFdBit | 1ULL;
+      last_device_state_err_ = static_cast<uint64_t>(EBUSY);
+      last_device_state_errno_.store(-EBUSY, std::memory_order_release);
+      return send_reply(sock_fd, hdr.request, &reply_val, sizeof(reply_val));
+    }
+    std::string blob;
+    {
+      std::unique_lock<std::shared_mutex> init_wl(fuse_init_rwlock_);
+      std::string app_blob =
+          save_state_cb_ ? save_state_cb_() : std::string();
+      blob = serialize_device_state_locked(app_blob, drained);
+    }
+    std::lock_guard<std::mutex> tlk(state_xfer_mu_);
+    state_xfer_future_ = std::async(
+        std::launch::async,
+        [this, xfer_fd, blob = std::move(blob)]() -> uint64_t {
+          uint64_t err = 0;
+          size_t off = 0;
+          while (off < blob.size()) {
+            ssize_t wn = ::write(xfer_fd, blob.data() + off, blob.size() - off);
+            if (wn < 0 && errno == EINTR) continue;
+            if (wn <= 0) {
+              err = 1;
+              break;
+            }
+            off += static_cast<size_t>(wn);
+          }
+          ::close(xfer_fd);
+          if (err == 0) {
+            state_saves_.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            last_device_state_errno_.store(-EIO, std::memory_order_release);
+          }
+          return err;
+        });
+  } else {
+    std::lock_guard<std::mutex> tlk(state_xfer_mu_);
+    state_xfer_future_ = std::async(
+        std::launch::async, [this, xfer_fd]() -> uint64_t {
+          std::string blob;
+          char buf[4096];
+          constexpr size_t kMaxStateBytes = 64ULL * 1024 * 1024;
+          bool overflow = false;
+          while (true) {
+            ssize_t rn = ::read(xfer_fd, buf, sizeof(buf));
+            if (rn < 0 && errno == EINTR) continue;
+            if (rn <= 0) break;
+            if (blob.size() + static_cast<size_t>(rn) > kMaxStateBytes) {
+              overflow = true;
+              break;
+            }
+            blob.append(buf, static_cast<size_t>(rn));
+          }
+          ::close(xfer_fd);
+          ParsedDeviceState parsed;
+          if (overflow || !parse_device_state(blob, &parsed)) {
+            last_device_state_errno_.store(-EINVAL, std::memory_order_release);
+            return static_cast<uint64_t>(EINVAL);
+          }
+          const int rc = apply_loaded_device_state(
+              parsed, state_drain_timeout_ms_.load(std::memory_order_acquire));
+          return (rc == 0) ? 0ULL : static_cast<uint64_t>(-rc);
+        });
+  }
+  return send_reply(sock_fd, hdr.request, &reply_val, sizeof(reply_val));
+}
+
+int VhostUserFsTransport::apply_loaded_device_state(
+    const ParsedDeviceState &parsed, uint64_t drain_timeout_ms) {
+  // P46-11c: Increment drain_depth_ and acquire exclusive `mu_` first so any
+  // concurrent process_vring_impl() that entered before drain_depth_++ finishes
+  // before we inspect or drain in-flight requests, and reject queue-count
+  // mismatches upfront with -EINVAL without touching app/device state.
+  ScopedDrainGuard drain_guard(&drain_depth_);
+  std::unique_lock<std::shared_mutex> wlk(mu_);
+  if (parsed.vring_avail_idxs.size() != vrings_.size()) {
+    last_device_state_errno_.store(-EINVAL, std::memory_order_release);
+    return -EINVAL;
+  }
+  if (!all_vrings_quiescent()) {
+    wlk.unlock();
+    const bool drained = drain_all_vrings(drain_timeout_ms);
+    wlk.lock();
+    if (!drained || !all_vrings_quiescent()) {
+      last_device_state_errno_.store(-EBUSY, std::memory_order_release);
+      return -EBUSY;
     }
   }
+  // Canonical lock order: mu_ (unique) -> fuse_init_rwlock_ (unique)
+  // matching process_vring_impl()'s mu_ (shared) -> fuse_init_rwlock_.
+  std::unique_lock<std::shared_mutex> init_wl(fuse_init_rwlock_);
+  if (parsed.vring_avail_idxs.size() != vrings_.size()) {
+    last_device_state_errno_.store(-EINVAL, std::memory_order_release);
+    return -EINVAL;
+  }
+  if (!all_vrings_quiescent()) {
+    last_device_state_errno_.store(-EBUSY, std::memory_order_release);
+    return -EBUSY;
+  }
+  if (load_state_cb_ && !parsed.app_blob.empty()) {
+    if (!load_state_cb_(parsed.app_blob)) {
+      last_device_state_errno_.store(-EINVAL, std::memory_order_release);
+      return -EINVAL;
+    }
+  }
+  const int rc = commit_parsed_device_state_locked(parsed);
+  last_device_state_errno_.store(rc, std::memory_order_release);
+  if (rc == 0) {
+    state_loads_.fetch_add(1, std::memory_order_relaxed);
+  }
+  return rc;
+}
+
+int VhostUserFsTransport::commit_parsed_device_state_locked(
+    const ParsedDeviceState &parsed) {
+  // P46-11c: Enforce strict queue-count equality (loaded_queues ==
+  // expected_queues) instead of silently truncating or leaving trailing vrings
+  // with stale indices.
+  if (parsed.vring_avail_idxs.size() != vrings_.size()) {
+    return -EINVAL;
+  }
+  negotiated_features_ = parsed.negotiated_features;
+  protocol_features_ = parsed.protocol_features;
+  device_status_ = parsed.device_status;
+  for (size_t i = 0; i < vrings_.size(); ++i) {
+    std::lock_guard<std::mutex> alk(vrings_[i]->avail_mu);
+    vrings_[i]->last_avail_idx = parsed.vring_avail_idxs[i];
+    vrings_[i]->avail_idx_snapshot.store(parsed.vring_avail_idxs[i],
+                                         std::memory_order_release);
+  }
+  if (parsed.fuse_initialized) {
+    dispatcher_.restore_session_state(parsed.fuse_flags, parsed.fuse_flags2);
+  } else if (parsed.has_fuse_session_state) {
+    dispatcher_.reset_session_state();
+  }
+  if (parsed.resend_notify) {
+    resend_notify_pending_.store(true, std::memory_order_release);
+  }
+  return 0;
+}
 
 }  // namespace virtiofs
 }  // namespace OssFileSystem

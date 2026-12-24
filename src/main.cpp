@@ -49,6 +49,7 @@
 #include "common/fast_init_probe.h"
 #include "common/fdstore_handoff.h"
 #include "common/fstab.h"
+#include "common/fuse_bdi.h"
 #include "common/fuse_bpf_filter.h"
 #include "common/fuse_sys_probe.h"
 #include "common/init_error.h"
@@ -63,7 +64,10 @@
 #include "common/mountpoint_qos.h"
 #include "common/multi_mount_control_plane.h"
 #include "common/numa_affinity.h"
+#include "common/oplog_persist_engine.h"
 #include "common/ops_self_heal.h"
+#include "common/persist_slot_table.h"
+#include "common/persisted_dir_cursor.h"
 #include "common/prctl_guard.h"
 #include "common/posix_lock_manager.h"
 #include "common/rdma_rc_transport.h"
@@ -74,6 +78,8 @@
 #include "credentials/creds_provider.h"
 #include "fs/disk_cache_env.h"
 #include "fs/fs.h"
+#include "fs/mmap_node_table.h"
+#include "fs/premount_guard.h"
 #include "fs/smart_prefetch.h"
 #include "fs/vduse_bridge.h"
 #include "fuse_adapter_ll.h"
@@ -1650,6 +1656,24 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       }
     }
 
+    // P46-11b: Schedule post-init Linux BDI auto-tuning for VDUSE virtiofs
+    // mounts (both fresh mount and reconnect) so virtiofs does not stay stuck
+    // at Linux's default 128 KiB read_ahead_kb / 1% max_ratio.
+    {
+      OssFileSystem::FuseBdiTuningConfig vduse_bdi_cfg;
+      vduse_bdi_cfg.read_ahead_kb = FLAGS_fuse_bdi_read_ahead_kb;
+      vduse_bdi_cfg.max_ratio = FLAGS_fuse_bdi_max_ratio;
+      vduse_bdi_cfg.strict_limit = FLAGS_fuse_bdi_strict_limit;
+      const uint32_t vduse_max_ra =
+          (FLAGS_fuse_max_readahead > 0)
+              ? std::min<uint32_t>(FLAGS_fuse_max_readahead,
+                                   4U * 1024U * 1024U)
+              : (4U * 1024U * 1024U);
+      const bool vduse_writeback = FLAGS_writeback_cache && !FLAGS_direct_io;
+      OssFileSystem::schedule_post_init_fuse_bdi_tuning(
+          mnt_path, vduse_bdi_cfg, vduse_max_ra, vduse_writeback);
+    }
+
     const std::string vduse_mount_id = "pid-" + std::to_string(::getpid());
     {
       OssFileSystem::MountInstanceDescriptor mdesc;
@@ -1735,6 +1759,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     }
 
     LOG_INFO("Unmounting VDUSE Virtio-FS mountpoint `...", mnt_path);
+    OssFileSystem::Metric::set_service_ready(false);
+    OssFileSystem::cancel_post_init_fuse_bdi_tuning();
     if (oss_fs_raw) {
       int fr = oss_fs_raw->flush_all_dirty_inodes();
       if (fr < 0) {
@@ -1916,6 +1942,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     }
 
     LOG_INFO("Stopping vhost-user-fs backend on `...", FLAGS_vhost_user_socket);
+    OssFileSystem::Metric::set_service_ready(false);
     vhost_srv.begin_unmount_drain();
     if (oss_fs_raw) {
       oss_fs_raw->set_shutdown_requests_drained(true);
@@ -2411,7 +2438,19 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           struct fuse_file_info dfi {};
           int drr = fs->opendir(dh.nodeid, &dfi);
           if (drr == 0 && dfi.fh != 0) {
-            remapped_dirs[dh.old_fh] = reinterpret_cast<void *>(dfi.fh);
+            void *new_dh = reinterpret_cast<void *>(dfi.fh);
+            if (oss_fs_raw &&
+                (dh.offset > 0 || !dh.last_marker.empty() || dh.is_eof ||
+                 dh.persistent_fh_id != 0)) {
+              OssFileSystem::PersistedDirCursorStore::CursorRecord cur;
+              cur.fh = dh.persistent_fh_id;
+              cur.dir_nodeid = dh.nodeid;
+              cur.offset = dh.offset;
+              cur.last_marker_name = dh.last_marker;
+              cur.is_eof = dh.is_eof;
+              (void)oss_fs_raw->restore_dir_cursor_for_handle(new_dh, cur);
+            }
+            remapped_dirs[dh.old_fh] = new_dh;
             live_dir_info.push_back(
                 FuseLiveDirHandleInfo{dh.old_fh, dh.nodeid, false});
             reopened_dir_fhs++;
@@ -2555,8 +2594,24 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   {
     const std::string peer_cap_dir =
         FLAGS_temp_dir.empty() ? "/tmp" : FLAGS_temp_dir;
+    const std::string peer_mount_key =
+        !g_mountpoint.empty()
+            ? g_mountpoint
+            : (!g_upgrade_mountpoint.empty()
+                   ? g_upgrade_mountpoint
+                   : (!g_fdstore_mountpoint.empty()
+                          ? g_fdstore_mountpoint
+                          : (fuse_opts.mountpoint
+                                 ? std::string(fuse_opts.mountpoint)
+                                 : std::string())));
+    uint64_t peer_lock_dev = 0;
+    uint64_t peer_lock_ino = 0;
+    (void)OssFileSystem::PeerCapabilityRegistry::resolve_mount_lock_identity(
+        peer_cap_dir, peer_mount_key, &peer_lock_dev, &peer_lock_ino);
     OssFileSystem::PeerCapabilityRegistry::PersistSchema self_schema;
     self_schema.pid = ::getpid();
+    self_schema.lock_dev = peer_lock_dev;
+    self_schema.lock_ino = peer_lock_ino;
     auto peer_cap_lease = OssFileSystem::PeerCapabilityRegistry::advertise_self(
         peer_cap_dir, self_schema);
     (void)peer_cap_lease;
@@ -2858,8 +2913,24 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           lh.fh, lh.nodeid, lh.flags, pt_fh_set.count(lh.fh) > 0, lh.dead});
     }
     for (const auto &ldh : snapshot_fuse_live_dir_handles()) {
-      st.open_dir_handles.push_back(OssFileSystem::FuseUpgradeOpenDirHandle{
-          ldh.fh, ldh.nodeid, ldh.dead});
+      OssFileSystem::FuseUpgradeOpenDirHandle uh;
+      uh.old_fh = ldh.fh;
+      uh.nodeid = ldh.nodeid;
+      uh.dead = ldh.dead;
+      if (!ldh.dead && oss_fs_raw) {
+        bool is_dead_dir = false;
+        void *live_dh =
+            resolve_upgraded_fuse_dir_fh_checked(ldh.fh, &is_dead_dir);
+        OssFileSystem::PersistedDirCursorStore::CursorRecord cur;
+        if (!is_dead_dir && live_dh &&
+            oss_fs_raw->export_dir_cursor_for_handle(live_dh, &cur)) {
+          uh.offset = cur.offset;
+          uh.last_marker = std::move(cur.last_marker_name);
+          uh.is_eof = cur.is_eof;
+          uh.persistent_fh_id = cur.fh;
+        }
+      }
+      st.open_dir_handles.push_back(std::move(uh));
     }
     // P29 (NEW-P0-18): Persist active fcntl/flock locks across native upgrade.
     st.posix_locks_blob =
@@ -2878,23 +2949,42 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       OssFileSystem::FuseUpgradeState dg_st;
       OssFileSystem::DowngradeHandoffCoordinator::PeerCapabilities peer{
           handoff_target_ver, handoff_target_caps};
-      // P27 (P1-9): Cross-check flock-locked peer capability files when
-      // present (reaping dead peers) and invoke a real pre-flush hook before
-      // sealing the downgrade transaction.
+      // P27 (P1-9) + P45-12a: Cross-check flock-locked peer capability files
+      // scoped to this mount's lockfile (st_dev, st_ino), excluding self PID,
+      // reaping dead peers, and failing closed when >1 concurrent live peer
+      // waiter is present.
+      bool ambiguous_peers = false;
+      size_t reaped_dead_peers = 0;
       auto live_peers =
-          OssFileSystem::PeerCapabilityRegistry::inspect_live_peers(dg_txn_dir);
-      for (const auto &lp : live_peers) {
-        peer.max_format_ver = std::min(peer.max_format_ver, lp.format_ver);
-        peer.supported_caps &= lp.supported_caps;
+          OssFileSystem::PeerCapabilityRegistry::inspect_live_peers(
+              dg_txn_dir, &reaped_dead_peers, ::getpid(), peer_lock_dev,
+              peer_lock_ino, &ambiguous_peers);
+      if (reaped_dead_peers > 0) {
+        LOG_INFO("Reaped ` stale peer capability file(s) from `",
+                 reaped_dead_peers, dg_txn_dir);
+      }
+      if (ambiguous_peers) {
+        save_err = "ambiguous downgrade handoff: " +
+                   std::to_string(live_peers.size()) +
+                   " concurrent live peer waiters registered for mount";
+        LOG_ERROR("Smooth downgrade handoff refused (fail-closed): `",
+                  OssFileSystem::log_escaped(save_err));
+      } else {
+        for (const auto &lp : live_peers) {
+          peer.max_format_ver = std::min(peer.max_format_ver, lp.format_ver);
+          peer.supported_caps &= lp.supported_caps;
+        }
       }
       // P35-12: Wire remaining DowngradeHandoffCoordinator primitives:
       // compact tmpfs headroom check, versioned FH ABA guard, and downgrade
       // MountRecord normalization.
       const uint64_t est_snap_bytes =
           static_cast<uint64_t>(st.inodes.size()) * 256ULL + 65536ULL;
-      bool headroom_ok = OssFileSystem::DowngradeHandoffCoordinator::
-          prepare_compact_tmpfs_inplace_upgrade(dg_txn_dir, est_snap_bytes,
-                                                &save_err);
+      bool headroom_ok =
+          !ambiguous_peers &&
+          OssFileSystem::DowngradeHandoffCoordinator::
+              prepare_compact_tmpfs_inplace_upgrade(dg_txn_dir, est_snap_bytes,
+                                                    &save_err);
       bool fh_ok = true;
       OssFileSystem::RollbackStop dg_rollback_stop;
       std::unordered_map<uint64_t, uint64_t> pre_flush_fh_gens;
@@ -3140,6 +3230,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   }  // end FDSTORE & smooth upgrade scope
 
   if (!did_upgrade_handoff) {
+    OssFileSystem::Metric::set_service_ready(false);
     // P23 (P0-6): FUSE worker loop has exited cleanly — caller requests are
     // drained, so ~OssFs() may safely purge mount-private hidden leftovers.
     if (oss_fs_raw != nullptr) {

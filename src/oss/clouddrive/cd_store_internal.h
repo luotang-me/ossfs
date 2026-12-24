@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 
+#include "cd_photon_http.h"
 #include "cd_store.h"
 
 namespace OssFileSystem {

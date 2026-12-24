@@ -8,10 +8,11 @@
 #     `--ulimit memlock=-1:-1`, eliminating per-command container startup overhead.
 #
 # Subcommands:
-#   ./scripts/dev_build.sh configure [--fast-dev|--release|--asan|--tsan] [--pch] [--shards N] [--docker|--native]
+#   ./scripts/dev_build.sh configure [--fast-dev|--ultra-fast|--release|--asan|--tsan] [--pch] [--shards N] [--docker|--native]
 #   ./scripts/dev_build.sh obj <src/path/file.cpp> [...]    # L1: 1-3s single-TU check
-#   ./scripts/dev_build.sh build [targets...]               # Default: ossfs2 ossfs2-test curl_dns_probe
+#   ./scripts/dev_build.sh build [--jobs N] [targets...]    # Default: ossfs2 ossfs2-test curl_dns_probe
 #   ./scripts/dev_build.sh test [gtest_filter]              # L2 filter or L3 parallel sharded CTest
+#   ./scripts/dev_build.sh deps-fanout [N]                  # Show top-N header fan-out from Ninja deps
 #   ./scripts/dev_build.sh ccache-stats                     # Print ccache hit rate & storage
 #   ./scripts/dev_build.sh shell                            # Open interactive shell in builder
 #   ./scripts/dev_build.sh stop-container                   # Stop & remove persistent dev container
@@ -31,9 +32,18 @@ BUILD_ROOT="${OSSFS_BUILD_ROOT:-${HOST_CACHE_ROOT}/ossfs-builds}"
 PREBUILT_DIR="${OSSFS_PREBUILT_DIR:-${DEPS_CACHE_DIR}/prebuilt}"
 
 MODE="auto"       # auto | native | docker
-PROFILE="fast-dev" # fast-dev | release | asan | tsan
+PROFILE="fast-dev" # fast-dev | ultra-fast | release | asan | tsan
 ENABLE_PCH="${OSSFS_ENABLE_PCH:-OFF}"
 NPROC="$(nproc 2>/dev/null || echo 8)"
+# P2-1: Cap default build concurrency at 32 on >=48-core hosts to avoid
+# 2-socket NUMA memory-bandwidth thrashing and shared-host CPU contention
+# (empirical: -j64 inflated per-TU median from ~25s to 112s at load 67.8).
+# Override anytime via `OSSFS_JOBS=N` or `--jobs N`.
+DEFAULT_JOBS="$NPROC"
+if [ "$NPROC" -ge 48 ]; then
+  DEFAULT_JOBS=32
+fi
+BUILD_JOBS="${OSSFS_JOBS:-${DEFAULT_JOBS}}"
 DEFAULT_SHARDS=4
 if [ "$NPROC" -ge 32 ]; then
   DEFAULT_SHARDS=8
@@ -144,18 +154,23 @@ while [ $# -gt 0 ]; do
     --docker) MODE="docker" ;;
     --native) MODE="native" ;;
     --fast-dev) PROFILE="fast-dev" ;;
+    --ultra-fast) PROFILE="ultra-fast" ;;
     --release) PROFILE="release" ;;
     --asan) PROFILE="asan" ;;
     --tsan) PROFILE="tsan" ;;
     --pch) ENABLE_PCH="ON" ;;
     --no-pch) ENABLE_PCH="OFF" ;;
+    --jobs|-j)
+      shift
+      BUILD_JOBS="${1:?--jobs requires integer}"
+      ;;
     --shards)
       shift
       TEST_SHARDS="${1:?--shards requires integer}"
       ;;
     --profile)
       shift
-      PROFILE="${1:?--profile requires fast-dev|release|asan|tsan}"
+      PROFILE="${1:?--profile requires fast-dev|ultra-fast|release|asan|tsan}"
       ;;
     -h|--help)
       usage
@@ -185,6 +200,9 @@ case "$SUBCMD" in
     case "$PROFILE" in
       fast-dev)
         CMAKE_FLAGS+=(-DCMAKE_BUILD_TYPE=RelWithDebInfo -DOSSFS_FAST_DEV_BUILD=ON)
+        ;;
+      ultra-fast)
+        CMAKE_FLAGS+=(-DCMAKE_BUILD_TYPE=RelWithDebInfo -DOSSFS_FAST_DEV_BUILD=ON -DOSSFS_ULTRA_FAST_BUILD=ON)
         ;;
       release)
         CMAKE_FLAGS+=(-DCMAKE_BUILD_TYPE=RelWithDebInfo -DOSSFS_FAST_DEV_BUILD=OFF)
@@ -238,16 +256,50 @@ case "$SUBCMD" in
           ;;
       esac
     done
-    echo "[dev_build] L1 single-TU compile (${EFF_MODE}/${PROFILE}): ${TARGETS[*]}"
-    run_in_env "$EFF_MODE" "set -e; cd '${BDIR}'; ninja -j${NPROC} ${TARGETS[*]}"
+    echo "[dev_build] L1 single-TU compile (${EFF_MODE}/${PROFILE}, -j${BUILD_JOBS}): ${TARGETS[*]}"
+    run_in_env "$EFF_MODE" "set -e; cd '${BDIR}'; ninja -j${BUILD_JOBS} ${TARGETS[*]}"
     ;;
 
   build)
     if [ "${#ARGS[@]}" -eq 0 ]; then
       ARGS=(ossfs2 ossfs2-test curl_dns_probe)
     fi
-    echo "[dev_build] Building (${EFF_MODE}/${PROFILE}, -j${NPROC}): ${ARGS[*]}"
-    run_in_env "$EFF_MODE" "set -e; cd '${BDIR}'; ninja -j${NPROC} ${ARGS[*]}"
+    echo "[dev_build] Building (${EFF_MODE}/${PROFILE}, -j${BUILD_JOBS}): ${ARGS[*]}"
+    run_in_env "$EFF_MODE" "set -e; cd '${BDIR}'; ninja -j${BUILD_JOBS} ${ARGS[*]}"
+    ;;
+
+  deps-fanout)
+    TOP_N="${ARGS[0]:-25}"
+    run_in_env "$EFF_MODE" "python3 - '${BDIR}' '${TOP_N}' <<'PY'
+import subprocess, sys
+from collections import Counter
+bdir, top_n = sys.argv[1], int(sys.argv[2])
+out = subprocess.check_output(['ninja', '-C', bdir, '-t', 'deps'], text=True, errors='replace')
+counts = Counter()
+cur = None
+seen = set()
+tus = 0
+for line in out.splitlines():
+    if not line.startswith(' '):
+        if cur:
+            for h in seen: counts[h] += 1
+        cur = line.split(':')[0].strip()
+        seen = set()
+        if cur.endswith('.o'): tus += 1
+        else: cur = None
+    elif cur:
+        p = line.strip()
+        for prefix in ('/src/src/', 'src/'):
+            idx = p.find(prefix)
+            if idx >= 0:
+                seen.add(p[idx + len(prefix) - 4:])
+                break
+if cur:
+    for h in seen: counts[h] += 1
+print(f'[dev_build] Total .o TUs in {bdir}: {tus}')
+for h, c in counts.most_common(top_n):
+    print(f'  {c:3d} TUs <- {h}')
+PY"
     ;;
 
   test)

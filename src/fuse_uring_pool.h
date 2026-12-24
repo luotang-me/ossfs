@@ -191,12 +191,6 @@ class FuseUringAsyncPool {
     offloaded_.fetch_add(1, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
-    if (routed_local) {
-      size_t pref = preferred_lane_for(affinity_key);
-      if (pref < lanes_.size()) {
-        (void)lanes_[pref]->signal.signal_if_sleeping();
-      }
-    }
     if (sleeping_workers_.load(std::memory_order_acquire) > 0) {
       std::lock_guard<std::mutex> lk(mu_);
       if (routed_local) {
@@ -298,7 +292,6 @@ class FuseUringAsyncPool {
 
   struct alignas(64) WorkerLane {
     IntrusiveMpscQueue<TaskNode> local_q;
-    PairedMpscSignal signal;
     std::atomic<bool> idle{false};
   };
 
@@ -391,7 +384,6 @@ class FuseUringAsyncPool {
           }
           if (worker_idx < lanes_.size()) {
             lanes_[worker_idx]->idle.store(true, std::memory_order_release);
-            lanes_[worker_idx]->signal.prepare_sleep();
           }
           sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
           std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -399,7 +391,6 @@ class FuseUringAsyncPool {
           if (ready_head_ != nullptr) {
             sleeping_workers_.fetch_sub(1, std::memory_order_acq_rel);
             if (worker_idx < lanes_.size()) {
-              (void)lanes_[worker_idx]->signal.cancel_sleep();
               lanes_[worker_idx]->idle.store(false, std::memory_order_release);
             }
             continue;
@@ -411,7 +402,6 @@ class FuseUringAsyncPool {
           });
           sleeping_workers_.fetch_sub(1, std::memory_order_acq_rel);
           if (worker_idx < lanes_.size()) {
-            (void)lanes_[worker_idx]->signal.cancel_sleep();
             lanes_[worker_idx]->idle.store(false, std::memory_order_release);
           }
         }

@@ -18,9 +18,11 @@
 
 #include <errno.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -45,22 +47,25 @@ namespace OssFileSystem {
 //   [44..48)  crc32c (over all 320 bytes with [44..48)=0)
 //   [48..64)  reserved (16 bytes)
 //   [64..320) last_marker_name[256]
+struct PersistedDirCursorRecord {
+  uint64_t fh = 0;
+  uint64_t dir_nodeid = 0;
+  uint64_t offset = 0;
+  std::string last_marker_name;
+  bool is_eof = false;
+};
+
 class PersistedDirCursorStore {
  public:
   static constexpr uint32_t kCopyMagic = 0x4F534443u;  // "OSDC"
   static constexpr uint64_t kFileMagic = 0x4F53444952435552ULL;  // "OSDIRCUR"
+  static constexpr uint32_t kHeaderVersion = 1;
   static constexpr size_t kHeaderBytes = 4096;
   static constexpr size_t kCopyBytes = 320;
   static constexpr size_t kSlotBytes = kCopyBytes * 2;
   static constexpr size_t kMaxMarkerBytes = 255;
 
-  struct CursorRecord {
-    uint64_t fh = 0;
-    uint64_t dir_nodeid = 0;
-    uint64_t offset = 0;
-    std::string last_marker_name;
-    bool is_eof = false;
-  };
+  using CursorRecord = PersistedDirCursorRecord;
 
   PersistedDirCursorStore() = default;
   ~PersistedDirCursorStore() { close(); }
@@ -68,56 +73,141 @@ class PersistedDirCursorStore {
   PersistedDirCursorStore(const PersistedDirCursorStore &) = delete;
   PersistedDirCursorStore &operator=(const PersistedDirCursorStore &) = delete;
 
-  int open_or_recover(const std::string &path, size_t initial_capacity = 256) {
-    if (path.empty() || initial_capacity == 0) return -EINVAL;
+  // P47-3: Process-wide mmap budget guard (0 = unlimited). When exceeded,
+  // open_or_recover() / grow_locked() degrade gracefully to in-memory cursor
+  // tracking instead of failing opendir().
+  static void set_global_mmap_budget_bytes(size_t max_bytes) {
+    global_mmap_budget_bytes_ref().store(max_bytes, std::memory_order_release);
+  }
+  static size_t global_mmap_budget_bytes() {
+    return global_mmap_budget_bytes_ref().load(std::memory_order_acquire);
+  }
+  static size_t global_mmap_used_bytes() {
+    return global_mmap_used_bytes_ref().load(std::memory_order_acquire);
+  }
+
+  void set_max_mmap_bytes(size_t max_bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    max_mmap_bytes_ = max_bytes;
+  }
+  size_t max_mmap_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return max_mmap_bytes_;
+  }
+  size_t charged_mmap_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return charged_mmap_bytes_;
+  }
+  bool is_memory_degraded() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return memory_only_degraded_;
+  }
+  bool is_persisted(uint64_t fh) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return fh_to_slot_.find(fh) != fh_to_slot_.end();
+  }
+  uint64_t max_fh_id() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return max_fh_id_;
+  }
+  void set_io_error_for_test(int err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    injected_io_err_ = err;
+  }
+
+  int open_or_recover(const std::string &path, size_t initial_capacity = 256,
+                      bool create_file = true, size_t max_mmap_bytes = 0) {
+    if (path.empty() || initial_capacity == 0 ||
+        initial_capacity >
+            (std::numeric_limits<size_t>::max() - kHeaderBytes) / kSlotBytes) {
+      return -EINVAL;
+    }
     std::lock_guard<std::mutex> lk(mu_);
     close_locked();
+    dual_corruptions_.store(0, std::memory_order_relaxed);
+    if (max_mmap_bytes > 0) {
+      max_mmap_bytes_ = max_mmap_bytes;
+    }
 
     const size_t min_bytes = kHeaderBytes + initial_capacity * kSlotBytes;
-    int rc = file_.open_file(path, /*create=*/true, min_bytes,
+    size_t est_bytes = oplog_le::page_align_up(min_bytes);
+    struct stat pre_st {};
+    if (::lstat(path.c_str(), &pre_st) == 0 && S_ISREG(pre_st.st_mode) &&
+        pre_st.st_size > 0) {
+      est_bytes =
+          oplog_le::page_align_up(static_cast<size_t>(pre_st.st_size));
+    }
+    if (!try_reserve_mmap_bytes_locked(est_bytes)) {
+      // P47-3: Exceeding per-mount or process-wide mmap budget degrades
+      // gracefully to in-memory cursor tracking instead of failing opendir().
+      memory_only_degraded_ = true;
+      return 0;
+    }
+
+    int rc = file_.open_file(path, create_file, min_bytes,
                              /*acquire_flock=*/false,
                              std::max<size_t>(min_bytes * 8, 32ULL * 1024 * 1024));
-    if (rc != 0) return rc;
+    if (rc != 0) {
+      close_locked();
+      return rc;
+    }
 
-    if (oplog_le::get_u64(file_.data()) != kFileMagic) {
+    // Reconcile reserved budget with actual mapped_bytes().
+    const size_t actual_mapped = file_.mapped_bytes();
+    if (actual_mapped > charged_mmap_bytes_) {
+      const size_t extra = actual_mapped - charged_mmap_bytes_;
+      if (!try_reserve_mmap_bytes_locked(extra)) {
+        close_locked();
+        memory_only_degraded_ = true;
+        return 0;
+      }
+    } else if (actual_mapped < charged_mmap_bytes_) {
+      release_mmap_bytes_locked(charged_mmap_bytes_ - actual_mapped);
+    }
+
+    // P45-11a: Only format a brand-new empty file (`cur_sz == 0 && create_file`).
+    // Never silently zero/format an existing non-empty file whose header failed
+    // validation — fail closed with `-EILSEQ` instead!
+    if (create_file && file_.initial_file_size() == 0) {
       std::memset(file_.data(), 0, min_bytes);
       capacity_ = initial_capacity;
-      oplog_le::put_u64(file_.data() + 0, kFileMagic);
-      oplog_le::put_u64(file_.data() + 8, capacity_);
-      (void)file_.sync_range(0, kHeaderBytes);
+      write_header_locked(capacity_);
+      int sr = file_.sync_range(0, kHeaderBytes);
+      if (sr != 0) {
+        close_locked();
+        return sr;
+      }
       slots_.assign(capacity_, SlotMeta{});
       for (size_t i = 0; i < capacity_; ++i) free_slots_.push_back(i);
       return 0;
     }
 
-    capacity_ = static_cast<size_t>(oplog_le::get_u64(file_.data() + 8));
-    if (capacity_ == 0 || kHeaderBytes + capacity_ * kSlotBytes > file_.mapped_bytes()) {
+    if (file_.initial_file_size() < kHeaderBytes) {
       close_locked();
-      return -EIO;
+      return -EILSEQ;
     }
-    slots_.assign(capacity_, SlotMeta{});
-    fh_to_slot_.clear();
-    free_slots_.clear();
 
-    for (size_t idx = 0; idx < capacity_; ++idx) {
-      CursorRecord rec;
-      uint64_t seq = 0;
-      unsigned active = 1;
-      bool occupied = false;
-      int rr = read_slot_ab_locked(idx, &rec, &seq, &active, &occupied);
-      if (rr == -EILSEQ) {
-        close_locked();
-        return -EILSEQ;
-      }
-      slots_[idx].seq = seq;
-      slots_[idx].active_copy = active;
-      if (rr == 0 && occupied) {
-        slots_[idx].occupied = true;
-        slots_[idx].record = rec;
-        fh_to_slot_[rec.fh] = idx;
-      } else {
-        free_slots_.push_back(idx);
-      }
+    size_t hdr_cap = 0;
+    if (!read_header_locked(&hdr_cap) || hdr_cap == 0) {
+      close_locked();
+      return -EILSEQ;
+    }
+    if (hdr_cap > (std::numeric_limits<size_t>::max() - kHeaderBytes) /
+                      kSlotBytes) {
+      close_locked();
+      return -EILSEQ;
+    }
+    const size_t required_bytes = kHeaderBytes + hdr_cap * kSlotBytes;
+    if (required_bytes > file_.initial_file_size() ||
+        required_bytes > file_.mapped_bytes()) {
+      close_locked();
+      return -EILSEQ;
+    }
+    capacity_ = hdr_cap;
+    int scan_rc = scan_slots_locked();
+    if (scan_rc != 0) {
+      close_locked();
+      return scan_rc;
     }
     return 0;
   }
@@ -125,44 +215,85 @@ class PersistedDirCursorStore {
   int upsert(const CursorRecord &rec) {
     if (rec.fh == 0 || rec.dir_nodeid == 0) return -EINVAL;
     std::lock_guard<std::mutex> lk(mu_);
-    if (!file_.is_open()) return -EBADF;
+    if (injected_io_err_ < 0) return injected_io_err_;
+    if (!file_.is_open() && !memory_only_degraded_) return -EBADF;
+
+    CursorRecord clamped = rec;
+    if (clamped.last_marker_name.size() > kMaxMarkerBytes) {
+      clamped.last_marker_name.resize(kMaxMarkerBytes);
+    }
+
+    if (!file_.is_open()) {
+      mem_cursors_[rec.fh] = std::move(clamped);
+      if (rec.fh > max_fh_id_) max_fh_id_ = rec.fh;
+      return 0;
+    }
+
+    auto mem_it = mem_cursors_.find(rec.fh);
+    if (mem_it != mem_cursors_.end()) {
+      mem_it->second = std::move(clamped);
+      if (rec.fh > max_fh_id_) max_fh_id_ = rec.fh;
+      return 0;
+    }
+
     size_t idx = 0;
     auto it = fh_to_slot_.find(rec.fh);
     if (it != fh_to_slot_.end()) {
       idx = it->second;
     } else {
       if (free_slots_.empty()) {
-        int gr = grow_locked(capacity_ * 2);
-        if (gr != 0) return gr;
+        bool budget_exceeded = false;
+        int gr = grow_locked(capacity_ * 2, &budget_exceeded);
+        if (gr != 0) {
+          if (budget_exceeded) {
+            memory_only_degraded_ = true;
+            mem_cursors_[rec.fh] = std::move(clamped);
+            if (rec.fh > max_fh_id_) max_fh_id_ = rec.fh;
+            return 0;
+          }
+          return gr;
+        }
       }
       idx = free_slots_.front();
       free_slots_.pop_front();
     }
-    int wr = write_slot_ab_locked(idx, rec, /*occupied=*/true);
+    int wr = write_slot_ab_locked(idx, clamped, /*occupied=*/true);
     if (wr != 0) {
       if (it == fh_to_slot_.end()) free_slots_.push_front(idx);
       return wr;
     }
     slots_[idx].occupied = true;
-    slots_[idx].record = rec;
-    if (slots_[idx].record.last_marker_name.size() > kMaxMarkerBytes) {
-      slots_[idx].record.last_marker_name.resize(kMaxMarkerBytes);
-    }
+    slots_[idx].record = std::move(clamped);
     fh_to_slot_[rec.fh] = idx;
+    if (rec.fh > max_fh_id_) max_fh_id_ = rec.fh;
     return 0;
   }
 
   bool get(uint64_t fh, CursorRecord *out) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = fh_to_slot_.find(fh);
-    if (it == fh_to_slot_.end()) return false;
-    if (out) *out = slots_[it->second].record;
-    return true;
+    if (it != fh_to_slot_.end()) {
+      if (out) *out = slots_[it->second].record;
+      return true;
+    }
+    auto mit = mem_cursors_.find(fh);
+    if (mit != mem_cursors_.end()) {
+      if (out) *out = mit->second;
+      return true;
+    }
+    return false;
   }
 
   int erase(uint64_t fh) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!file_.is_open()) return -EBADF;
+    auto mit = mem_cursors_.find(fh);
+    if (mit != mem_cursors_.end()) {
+      mem_cursors_.erase(mit);
+      return 0;
+    }
+    if (!file_.is_open()) {
+      return memory_only_degraded_ ? -ENOENT : -EBADF;
+    }
     auto it = fh_to_slot_.find(fh);
     if (it == fh_to_slot_.end()) return -ENOENT;
     const size_t idx = it->second;
@@ -179,16 +310,23 @@ class PersistedDirCursorStore {
   std::vector<CursorRecord> snapshot_all() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<CursorRecord> out;
-    out.reserve(fh_to_slot_.size());
+    out.reserve(fh_to_slot_.size() + mem_cursors_.size());
     for (const auto &kv : fh_to_slot_) {
       out.push_back(slots_[kv.second].record);
+    }
+    for (const auto &kv : mem_cursors_) {
+      out.push_back(kv.second);
     }
     return out;
   }
 
   size_t active_count() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return fh_to_slot_.size();
+    return fh_to_slot_.size() + mem_cursors_.size();
+  }
+
+  uint64_t dual_corruptions() const {
+    return dual_corruptions_.load(std::memory_order_acquire);
   }
 
   void close() {
@@ -204,24 +342,157 @@ class PersistedDirCursorStore {
     bool occupied = false;
   };
 
-  void close_locked() {
-    file_.close();
-    slots_.clear();
-    fh_to_slot_.clear();
-    free_slots_.clear();
-    capacity_ = 0;
+  static std::atomic<size_t> &global_mmap_budget_bytes_ref() {
+    static std::atomic<size_t> budget{0};
+    return budget;
+  }
+  static std::atomic<size_t> &global_mmap_used_bytes_ref() {
+    static std::atomic<size_t> used{0};
+    return used;
   }
 
-  int grow_locked(size_t new_cap) {
+  bool try_reserve_mmap_bytes_locked(size_t delta) {
+    if (delta == 0) return true;
+    if (max_mmap_bytes_ > 0 &&
+        (delta > max_mmap_bytes_ ||
+         charged_mmap_bytes_ > max_mmap_bytes_ - delta)) {
+      return false;
+    }
+    const size_t gbudget =
+        global_mmap_budget_bytes_ref().load(std::memory_order_acquire);
+    if (gbudget > 0) {
+      size_t cur = global_mmap_used_bytes_ref().load(std::memory_order_acquire);
+      while (true) {
+        if (delta > gbudget || cur > gbudget - delta) {
+          return false;
+        }
+        if (global_mmap_used_bytes_ref().compare_exchange_weak(
+                cur, cur + delta, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+          break;
+        }
+      }
+    } else {
+      global_mmap_used_bytes_ref().fetch_add(delta, std::memory_order_acq_rel);
+    }
+    charged_mmap_bytes_ += delta;
+    return true;
+  }
+
+  void release_mmap_bytes_locked(size_t bytes) {
+    if (bytes == 0) return;
+    const size_t rel = std::min(bytes, charged_mmap_bytes_);
+    charged_mmap_bytes_ -= rel;
+    size_t cur = global_mmap_used_bytes_ref().load(std::memory_order_acquire);
+    while (cur > 0) {
+      const size_t next = (cur >= rel) ? (cur - rel) : 0;
+      if (global_mmap_used_bytes_ref().compare_exchange_weak(
+              cur, next, std::memory_order_acq_rel,
+              std::memory_order_acquire)) {
+        break;
+      }
+    }
+  }
+
+  void close_locked() {
+    file_.close();
+    release_mmap_bytes_locked(charged_mmap_bytes_);
+    slots_.clear();
+    fh_to_slot_.clear();
+    mem_cursors_.clear();
+    free_slots_.clear();
+    capacity_ = 0;
+    max_fh_id_ = 0;
+    memory_only_degraded_ = false;
+  }
+
+  void write_header_locked(size_t cap) {
+    uint8_t *h = file_.data();
+    std::memset(h, 0, 32);
+    oplog_le::put_u64(h + 0, kFileMagic);
+    oplog_le::put_u64(h + 8, static_cast<uint64_t>(cap));
+    oplog_le::put_u32(h + 16, kHeaderVersion);
+    const uint32_t crc = oplog_le::crc32c_sw(h, 20);
+    oplog_le::put_u32(h + 20, crc);
+  }
+
+  bool read_header_locked(size_t *cap_out) const {
+    const uint8_t *h = file_.data();
+    if (oplog_le::get_u64(h + 0) != kFileMagic) return false;
+    const uint64_t raw_cap = oplog_le::get_u64(h + 8);
+    if (raw_cap == 0) return false;
+    const uint32_t hdr_ver = oplog_le::get_u32(h + 16);
+    const uint32_t stored_crc = oplog_le::get_u32(h + 20);
+    if (hdr_ver == kHeaderVersion) {
+      if (oplog_le::crc32c_sw(h, 20) != stored_crc) return false;
+    } else if (!(hdr_ver == 0 && stored_crc == 0)) {
+      return false;
+    }
+    if (cap_out) *cap_out = static_cast<size_t>(raw_cap);
+    return true;
+  }
+
+  int scan_slots_locked() {
+    slots_.assign(capacity_, SlotMeta{});
+    fh_to_slot_.clear();
+    free_slots_.clear();
+
+    bool saw_corruption = false;
+    for (size_t idx = 0; idx < capacity_; ++idx) {
+      CursorRecord rec;
+      uint64_t seq = 0;
+      unsigned active = 1;
+      bool occupied = false;
+      int rr = read_slot_ab_locked(idx, &rec, &seq, &active, &occupied);
+      if (rr == -EILSEQ) {
+        saw_corruption = true;
+        continue;
+      }
+      slots_[idx].seq = seq;
+      slots_[idx].active_copy = active;
+      if (rr == 0 && occupied) {
+        if (!fh_to_slot_.emplace(rec.fh, idx).second) {
+          saw_corruption = true;
+          continue;
+        }
+        if (rec.fh > max_fh_id_) max_fh_id_ = rec.fh;
+        slots_[idx].occupied = true;
+        slots_[idx].record = std::move(rec);
+      } else {
+        free_slots_.push_back(idx);
+      }
+    }
+    return saw_corruption ? -EILSEQ : 0;
+  }
+
+  int grow_locked(size_t new_cap, bool *budget_exceeded_out = nullptr) {
+    if (budget_exceeded_out) *budget_exceeded_out = false;
+    if (new_cap >
+        (std::numeric_limits<size_t>::max() - kHeaderBytes) / kSlotBytes) {
+      return -EOVERFLOW;
+    }
     const size_t new_bytes = kHeaderBytes + new_cap * kSlotBytes;
+    const size_t aligned_new_bytes = oplog_le::page_align_up(new_bytes);
+    size_t delta = 0;
+    if (aligned_new_bytes > charged_mmap_bytes_) {
+      delta = aligned_new_bytes - charged_mmap_bytes_;
+      if (!try_reserve_mmap_bytes_locked(delta)) {
+        if (budget_exceeded_out) *budget_exceeded_out = true;
+        return -ENOSPC;
+      }
+    }
     int gr = file_.grow(new_bytes);
-    if (gr != 0) return gr;
+    if (gr != 0) {
+      release_mmap_bytes_locked(delta);
+      return gr;
+    }
     const size_t old_bytes = kHeaderBytes + capacity_ * kSlotBytes;
     std::memset(file_.data() + old_bytes, 0, new_bytes - old_bytes);
     const size_t old_cap = capacity_;
     capacity_ = new_cap;
-    oplog_le::put_u64(file_.data() + 8, capacity_);
-    (void)file_.sync_range(0, kHeaderBytes);
+    write_header_locked(capacity_);
+    int sr = file_.sync_range(0, kHeaderBytes);
+    if (sr != 0) return sr;
     slots_.resize(capacity_);
     for (size_t i = old_cap; i < capacity_; ++i) free_slots_.push_back(i);
     return 0;
@@ -285,12 +556,22 @@ class PersistedDirCursorStore {
     const bool va = decode_copy(ca, &ra, &sa, &oa);
     const bool vb = decode_copy(cb, &rb, &sb, &ob);
     if (!va && !vb) {
+      // P45-11a: Only treat as untouched empty slot when BOTH copies are
+      // completely all-zero; any non-zero byte indicates dual-copy corruption!
+      if (!oplog_le::is_all_zero(ca, kCopyBytes) ||
+          !oplog_le::is_all_zero(cb, kCopyBytes)) {
+        dual_corruptions_.fetch_add(1, std::memory_order_relaxed);
+        return -EILSEQ;
+      }
       if (seq_out) *seq_out = 0;
       if (active_out) *active_out = 1;
       if (occupied_out) *occupied_out = false;
       return -ENOENT;
     }
-    if (va && vb && sa == sb) return -EILSEQ;
+    if (va && vb && sa == sb) {
+      dual_corruptions_.fetch_add(1, std::memory_order_relaxed);
+      return -EILSEQ;
+    }
     if (va && (!vb || sa > sb)) {
       if (rec_out) *rec_out = std::move(ra);
       if (seq_out) *seq_out = sa;
@@ -324,9 +605,16 @@ class PersistedDirCursorStore {
   mutable std::mutex mu_;
   OnlineGrowPersistFile file_;
   size_t capacity_ = 0;
+  size_t max_mmap_bytes_ = 0;
+  size_t charged_mmap_bytes_ = 0;
+  uint64_t max_fh_id_ = 0;
+  bool memory_only_degraded_ = false;
+  int injected_io_err_ = 0;
   std::vector<SlotMeta> slots_;
   std::unordered_map<uint64_t, size_t> fh_to_slot_;
+  std::unordered_map<uint64_t, CursorRecord> mem_cursors_;
   std::deque<size_t> free_slots_;
+  mutable std::atomic<uint64_t> dual_corruptions_{0};
 };
 
 }  // namespace OssFileSystem

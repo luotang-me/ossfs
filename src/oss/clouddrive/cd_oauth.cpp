@@ -15,6 +15,7 @@
  */
 
 #include "cd_oauth.h"
+#include "cd_http.h"
 #include "credentials/creds_provider.h"
 #include "cd_rdma_http.h"
 

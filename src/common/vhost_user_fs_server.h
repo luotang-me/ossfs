@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <sys/types.h>
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -54,6 +56,7 @@ class VhostUserFsServer : public IFuseTransport {
     uint64_t qos_unmount_rejects = 0;
     uint64_t rearm_kick_calls = 0;
     uint64_t backpressure_wake_signals = 0;
+    uint64_t qos_cross_mount_wakes = 0;
     uint64_t disconnect_resets = 0;
     uint64_t bytes_in = 0;
     uint64_t bytes_out = 0;
@@ -147,6 +150,11 @@ class VhostUserFsServer : public IFuseTransport {
 
   int listen_fd_ = -1;
   int stop_fd_ = -1;
+  // P45-12b: Companion `.lock` flock + bound socket (dev, ino) ownership
+  // guards preventing live vhost-user socket clobbering across restarts.
+  int bind_lock_fd_ = -1;
+  dev_t sock_dev_ = 0;
+  ino_t sock_ino_ = 0;
 
   std::unique_ptr<VhostUserFsTransport> transport_;
   bool allow_other_ = true;

@@ -66,7 +66,7 @@
 #include "fuse_upgrade.h"
 #include "metric/metrics_server.h"
 #include "oss/clouddrive/cd_api.h"
-#include "oss/clouddrive/cd_http.h"
+#include "oss/clouddrive/cd_photon_http.h"
 #include "oss/clouddrive/cd_s3.h"
 
 namespace OssFileSystem {

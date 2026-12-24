@@ -24,15 +24,18 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/bandwidth_governor.h"
@@ -53,7 +56,7 @@
 #include "fs/smart_prefetch.h"
 #include "metric/metric_tag_schema.h"
 #include "metric/metrics.h"
-#include "oss/clouddrive/cd_http.h"
+#include "oss/clouddrive/cd_curl_pool.h"
 
 DEFINE_uint64(metrics_interval, 60, "metrics collection interval in seconds");
 
@@ -72,6 +75,54 @@ struct ExtraProviderRegistry {
 ExtraProviderRegistry &extra_registry() {
   static ExtraProviderRegistry reg;
   return reg;
+}
+
+struct VirtioTelemetryRegistry {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::atomic<uint64_t> next_id{1};
+  std::unordered_map<uint64_t, VirtioTelemetryProvider> providers;
+  std::unordered_map<uint64_t, uint32_t> active_calls;
+};
+
+VirtioTelemetryRegistry &virtio_telemetry_registry() {
+  static VirtioTelemetryRegistry reg;
+  return reg;
+}
+
+std::vector<VirtioTransportTelemetrySnapshot>
+collect_virtio_telemetry_snapshots() {
+  auto &reg = virtio_telemetry_registry();
+  std::vector<std::pair<uint64_t, VirtioTelemetryProvider>> entries;
+  {
+    std::lock_guard<std::mutex> lk(reg.mu);
+    entries.reserve(reg.providers.size());
+    for (const auto &kv : reg.providers) {
+      if (kv.second) {
+        reg.active_calls[kv.first]++;
+        entries.emplace_back(kv.first, kv.second);
+      }
+    }
+  }
+  std::vector<VirtioTransportTelemetrySnapshot> out;
+  out.reserve(entries.size());
+  for (const auto &entry : entries) {
+    try {
+      out.push_back(entry.second());
+    } catch (...) {
+    }
+    std::lock_guard<std::mutex> lk(reg.mu);
+    auto it = reg.active_calls.find(entry.first);
+    if (it != reg.active_calls.end()) {
+      if (it->second <= 1) {
+        reg.active_calls.erase(it);
+      } else {
+        it->second--;
+      }
+    }
+    reg.cv.notify_all();
+  }
+  return out;
 }
 
 bool is_valid_prom_suffix(const std::string &k) {
@@ -735,21 +786,47 @@ void append_p17_p21_metrics(std::string &output) {
     output += "ossfs2_prefetch_wait_us{component=\"spill\"} " +
               std::to_string(stage_sum(RequestStage38::kDiskCacheRead)) + "\n";
   }
-  // 12. P31: Sparse-zero per-opcode inflight ops gauge (only emits active ops)
-  // and fuse_op_series_overflow counter.
+  // 12. P31 + P47-10: Per-opcode inflight ops gauge with zero-once emission
+  // (when an op transitions from >0 back to 0, emit 0 ONCE on the next scrape
+  // so Prometheus does not hold a stale non-zero gauge for its 5m staleness
+  // window, while remaining sparse during idle periods) + series overflow.
   {
+    struct InflightZeroOnceState {
+      std::mutex mu;
+      std::unordered_set<std::string> was_nonzero;
+    };
+    static InflightZeroOnceState inflight_state;
+
     std::vector<HungOpSnapshot> inflight_ops;
     InflightOpTracker::global().scan_hung_ops(0, &inflight_ops);
-    if (!inflight_ops.empty()) {
-      std::unordered_map<std::string, uint64_t> by_op;
-      for (const auto &h : inflight_ops) {
-        by_op[fuse_op_name(h.op)]++;
+    std::map<std::string, uint64_t> active_by_op;
+    for (const auto &h : inflight_ops) {
+      active_by_op[fuse_op_name(h.op)]++;
+    }
+    std::map<std::string, uint64_t> emit_by_op;
+    {
+      std::lock_guard<std::mutex> lk(inflight_state.mu);
+      for (const auto &kv : active_by_op) {
+        if (kv.second > 0) {
+          emit_by_op[kv.first] = kv.second;
+          inflight_state.was_nonzero.insert(kv.first);
+        }
       }
+      for (auto it = inflight_state.was_nonzero.begin();
+           it != inflight_state.was_nonzero.end();) {
+        if (active_by_op.find(*it) == active_by_op.end()) {
+          emit_by_op[*it] = 0;
+          it = inflight_state.was_nonzero.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    if (!emit_by_op.empty()) {
       output +=
-          "# HELP ossfs2_fuse_inflight_ops Current in-flight FUSE ops by opcode (sparse non-zero).\n"
+          "# HELP ossfs2_fuse_inflight_ops Current in-flight FUSE ops by opcode (emits 0 once on drain).\n"
           "# TYPE ossfs2_fuse_inflight_ops gauge\n";
-      for (const auto &kv : by_op) {
-        if (kv.second == 0) continue;
+      for (const auto &kv : emit_by_op) {
         output += "ossfs2_fuse_inflight_ops{op=\"" +
                   escape_prom_label_value(kv.first) + "\"} " +
                   std::to_string(kv.second) + "\n";
@@ -758,6 +835,156 @@ void append_p17_p21_metrics(std::string &output) {
     emit_u64("ossfs2_fuse_op_series_overflows_total", "counter",
              "Overflow events in lock-free FUSE op series hash table.",
              fuse_op_series_overflow_count());
+  }
+
+  // 12b. P47-10: Export VDUSE / VirtioFS per-VQ, blocked-vring, and
+  // VIRTIO_F_NOTIFY_ON_EMPTY telemetry counters into /metrics.
+  {
+    auto qos_wait = virtiofs::VhostQosWaitRegistry::global().stats();
+    auto v_snaps = collect_virtio_telemetry_snapshots();
+    uint64_t total_blocked_vrings = qos_wait.pending_waiters;
+    for (const auto &snap : v_snaps) {
+      for (const auto &vq : snap.vqs) {
+        if (vq.blocked) total_blocked_vrings++;
+      }
+    }
+    emit_u64("ossfs2_vduse_registered_transports", "gauge",
+             "Number of registered VDUSE/VirtioFS transports exporting live telemetry.",
+             v_snaps.size());
+    emit_u64("ossfs2_vduse_blocked_vrings", "gauge",
+             "Total blocked VDUSE/VirtioFS virtqueues (inuse cap or QoS backpressure).",
+             total_blocked_vrings);
+    emit_u64("ossfs2_virtio_qos_blocked_vrings", "gauge",
+             "Current vhost-user-fs vrings waiting on QoS inflight backpressure.",
+             qos_wait.pending_waiters);
+    emit_u64("ossfs2_virtio_qos_wait_enqueued_total", "counter",
+             "Total vhost-user-fs vring QoS backpressure waits enqueued.",
+             qos_wait.enqueued_total);
+    emit_u64("ossfs2_virtio_qos_wait_woken_total", "counter",
+             "Total vhost-user-fs vring QoS backpressure waits woken.",
+             qos_wait.woken_total);
+    emit_u64("ossfs2_virtio_qos_cross_mount_wakes_total", "counter",
+             "Cross-mount fair FIFO QoS wakeups delivered to stalled vrings.",
+             qos_wait.cross_mount_wakes);
+
+    if (!v_snaps.empty()) {
+      output +=
+          "# HELP ossfs2_vduse_transport_requests_total Total FUSE requests handled by a VDUSE/VirtioFS transport.\n"
+          "# TYPE ossfs2_vduse_transport_requests_total counter\n";
+      for (const auto &s : v_snaps) {
+        output += "ossfs2_vduse_transport_requests_total{transport=\"" +
+                  escape_prom_label_value(s.transport) + "\",device=\"" +
+                  escape_prom_label_value(s.device) + "\"} " +
+                  std::to_string(s.requests_total) + "\n";
+      }
+      output +=
+          "# HELP ossfs2_vduse_transport_errors_total Total FUSE error responses on a VDUSE/VirtioFS transport.\n"
+          "# TYPE ossfs2_vduse_transport_errors_total counter\n";
+      for (const auto &s : v_snaps) {
+        output += "ossfs2_vduse_transport_errors_total{transport=\"" +
+                  escape_prom_label_value(s.transport) + "\",device=\"" +
+                  escape_prom_label_value(s.device) + "\"} " +
+                  std::to_string(s.errors_total) + "\n";
+      }
+      output +=
+          "# HELP ossfs2_vduse_irq_injects_total Total guest completion IRQs/call signals delivered.\n"
+          "# TYPE ossfs2_vduse_irq_injects_total counter\n";
+      for (const auto &s : v_snaps) {
+        output += "ossfs2_vduse_irq_injects_total{transport=\"" +
+                  escape_prom_label_value(s.transport) + "\",device=\"" +
+                  escape_prom_label_value(s.device) + "\"} " +
+                  std::to_string(s.irq_injects_total) + "\n";
+      }
+      output +=
+          "# HELP ossfs2_vduse_irq_suppressed_total Total guest completion IRQs suppressed by EVENT_IDX/NO_INTERRUPT.\n"
+          "# TYPE ossfs2_vduse_irq_suppressed_total counter\n";
+      for (const auto &s : v_snaps) {
+        output += "ossfs2_vduse_irq_suppressed_total{transport=\"" +
+                  escape_prom_label_value(s.transport) + "\",device=\"" +
+                  escape_prom_label_value(s.device) + "\"} " +
+                  std::to_string(s.irq_suppressed_total) + "\n";
+      }
+      output +=
+          "# HELP ossfs2_vduse_notify_on_empty_irqs_total Completion IRQs triggered by VIRTIO_F_NOTIFY_ON_EMPTY.\n"
+          "# TYPE ossfs2_vduse_notify_on_empty_irqs_total counter\n";
+      for (const auto &s : v_snaps) {
+        output += "ossfs2_vduse_notify_on_empty_irqs_total{transport=\"" +
+                  escape_prom_label_value(s.transport) + "\",device=\"" +
+                  escape_prom_label_value(s.device) + "\"} " +
+                  std::to_string(s.notify_on_empty_irqs_total) + "\n";
+      }
+      output +=
+          "# HELP ossfs2_vduse_notify_on_empty_enabled Whether VIRTIO_F_NOTIFY_ON_EMPTY is negotiated on this transport.\n"
+          "# TYPE ossfs2_vduse_notify_on_empty_enabled gauge\n";
+      for (const auto &s : v_snaps) {
+        output += "ossfs2_vduse_notify_on_empty_enabled{transport=\"" +
+                  escape_prom_label_value(s.transport) + "\",device=\"" +
+                  escape_prom_label_value(s.device) + "\"} " +
+                  std::to_string(s.notify_on_empty_enabled ? 1 : 0) + "\n";
+      }
+
+      bool any_vq = false;
+      for (const auto &s : v_snaps) {
+        if (!s.vqs.empty()) {
+          any_vq = true;
+          break;
+        }
+      }
+      if (any_vq) {
+        output +=
+            "# HELP ossfs2_vduse_vq_inflight Current in-flight descriptor chains on each VDUSE/VirtioFS virtqueue.\n"
+            "# TYPE ossfs2_vduse_vq_inflight gauge\n";
+        for (const auto &s : v_snaps) {
+          const std::string tr = escape_prom_label_value(s.transport);
+          const std::string dev = escape_prom_label_value(s.device);
+          for (const auto &vq : s.vqs) {
+            output += "ossfs2_vduse_vq_inflight{transport=\"" + tr +
+                      "\",device=\"" + dev + "\",vq=\"" +
+                      std::to_string(vq.vq_index) + "\"} " +
+                      std::to_string(vq.inflight) + "\n";
+          }
+        }
+        output +=
+            "# HELP ossfs2_vduse_vq_completed_total Total completed descriptor chains committed to used_ring per virtqueue.\n"
+            "# TYPE ossfs2_vduse_vq_completed_total counter\n";
+        for (const auto &s : v_snaps) {
+          const std::string tr = escape_prom_label_value(s.transport);
+          const std::string dev = escape_prom_label_value(s.device);
+          for (const auto &vq : s.vqs) {
+            output += "ossfs2_vduse_vq_completed_total{transport=\"" + tr +
+                      "\",device=\"" + dev + "\",vq=\"" +
+                      std::to_string(vq.vq_index) + "\"} " +
+                      std::to_string(vq.completed_total) + "\n";
+          }
+        }
+        output +=
+            "# HELP ossfs2_vduse_vq_blocked Whether a VDUSE/VirtioFS virtqueue is currently blocked (1=blocked, 0=active).\n"
+            "# TYPE ossfs2_vduse_vq_blocked gauge\n";
+        for (const auto &s : v_snaps) {
+          const std::string tr = escape_prom_label_value(s.transport);
+          const std::string dev = escape_prom_label_value(s.device);
+          for (const auto &vq : s.vqs) {
+            output += "ossfs2_vduse_vq_blocked{transport=\"" + tr +
+                      "\",device=\"" + dev + "\",vq=\"" +
+                      std::to_string(vq.vq_index) + "\"} " +
+                      std::to_string(vq.blocked ? 1 : 0) + "\n";
+          }
+        }
+        output +=
+            "# HELP ossfs2_vduse_vq_dead_timeouts_total Total watchdog dead-timeout detections per virtqueue.\n"
+            "# TYPE ossfs2_vduse_vq_dead_timeouts_total counter\n";
+        for (const auto &s : v_snaps) {
+          const std::string tr = escape_prom_label_value(s.transport);
+          const std::string dev = escape_prom_label_value(s.device);
+          for (const auto &vq : s.vqs) {
+            output += "ossfs2_vduse_vq_dead_timeouts_total{transport=\"" + tr +
+                      "\",device=\"" + dev + "\",vq=\"" +
+                      std::to_string(vq.vq_index) + "\"} " +
+                      std::to_string(vq.dead_timeouts_total) + "\n";
+          }
+        }
+      }
+    }
   }
 
   // 13. P35-9 + P39-2: Export bounded per-series TTL registry snapshots via
@@ -820,6 +1047,41 @@ void append_p17_p21_metrics(std::string &output) {
     emit_u64("ossfs2_http_pool_wait_us_total", "counter",
              "SharedCurlPool cumulative blocking wait microseconds.",
              cp.wait_total_us);
+    emit_u64("ossfs2_http_pool_waiting_requests", "gauge",
+             "Current requests blocked waiting for a SharedCurlPool slot.",
+             cp.waiting_requests);
+    emit_u64("ossfs2_http_pool_acquire_timeouts_total", "counter",
+             "SharedCurlPool slot acquisition timeouts.",
+             cp.acquire_timeout_count);
+    emit_u64("ossfs2_http_pool_acquire_cancels_total", "counter",
+             "SharedCurlPool slot acquisitions cancelled via CancelToken.",
+             cp.acquire_cancel_count);
+    {
+      output +=
+          "# HELP ossfs2_http_pool_wait_latency_us SharedCurlPool slot wait latency in microseconds.\n"
+          "# TYPE ossfs2_http_pool_wait_latency_us histogram\n";
+      uint64_t cum = 0;
+      for (size_t i = 0;
+           i < clouddrive::ConnectionPoolStats::kWaitLatencyBoundsUs.size();
+           ++i) {
+        cum += cp.wait_latency_buckets[i];
+        output += "ossfs2_http_pool_wait_latency_us_bucket{le=\"";
+        output += std::to_string(
+            clouddrive::ConnectionPoolStats::kWaitLatencyBoundsUs[i]);
+        output += "\"} ";
+        output += std::to_string(cum);
+        output += "\n";
+      }
+      cum += cp.wait_latency_buckets
+                 [clouddrive::ConnectionPoolStats::kWaitLatencyBuckets - 1];
+      output += "ossfs2_http_pool_wait_latency_us_bucket{le=\"+Inf\"} ";
+      output += std::to_string(cum);
+      output += "\nossfs2_http_pool_wait_latency_us_sum ";
+      output += std::to_string(cp.wait_total_us);
+      output += "\nossfs2_http_pool_wait_latency_us_count ";
+      output += std::to_string(cum);
+      output += "\n";
+    }
     emit_u64("ossfs2_http_pool_partitions", "gauge",
              "Distinct (proto,host,port,tls,dns) partitions in SharedCurlPool.",
              cp.partition_count);
@@ -1047,6 +1309,23 @@ void unregister_extra_metrics_provider(uint64_t id) {
   reg.providers.erase(id);
 }
 
+uint64_t register_virtio_telemetry_provider(VirtioTelemetryProvider provider) {
+  if (!provider) return 0;
+  auto &reg = virtio_telemetry_registry();
+  uint64_t id = reg.next_id.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lk(reg.mu);
+  reg.providers[id] = std::move(provider);
+  return id;
+}
+
+void unregister_virtio_telemetry_provider(uint64_t id) {
+  if (id == 0) return;
+  auto &reg = virtio_telemetry_registry();
+  std::unique_lock<std::mutex> lk(reg.mu);
+  reg.providers.erase(id);
+  reg.cv.wait(lk, [&]() { return reg.active_calls.count(id) == 0; });
+}
+
 enum PrometheusMetrics {
   kReadSize = 0,
   kReadQps = 1,
@@ -1199,7 +1478,10 @@ std::string format_prometheus_metrics_cached(uint64_t ttl_ms) {
   return fresh;
 }
 
-static std::atomic<bool> g_service_ready{true};
+// P47-10: Readiness defaults to `false` until mount/initialization explicitly
+// promotes the service via `set_service_ready(true)` so /readyz never reports
+// HTTP 200 prematurely during cold boot.
+static std::atomic<bool> g_service_ready{false};
 
 void set_service_ready(bool ready) {
   g_service_ready.store(ready, std::memory_order_release);

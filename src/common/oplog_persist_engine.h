@@ -113,6 +113,13 @@ inline size_t page_align_up(size_t n) {
   return ((n + a - 1) / a) * a;
 }
 
+inline bool is_all_zero(const uint8_t *p, size_t len) noexcept {
+  for (size_t i = 0; i < len; ++i) {
+    if (p[i] != 0) return false;
+  }
+  return true;
+}
+
 }  // namespace oplog_le
 
 // ---------------------------------------------------------------------------
@@ -127,7 +134,9 @@ class OnlineGrowPersistFile {
   OnlineGrowPersistFile &operator=(const OnlineGrowPersistFile &) = delete;
 
   int open_file(const std::string &path, bool create, size_t initial_bytes,
-                bool acquire_flock, size_t max_reserve_bytes = 256ULL * 1024 * 1024) {
+                bool acquire_flock,
+                size_t max_reserve_bytes = 256ULL * 1024 * 1024,
+                bool allow_grow_existing = false) {
     close();
     int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW;
     if (create) flags |= O_CREAT;
@@ -153,12 +162,23 @@ class OnlineGrowPersistFile {
 
     const size_t min_sz = oplog_le::page_align_up(std::max<size_t>(initial_bytes, 4096));
     const size_t cur_sz = static_cast<size_t>(std::max<off_t>(0, st.st_size));
-    const size_t target_sz =
-        cur_sz >= min_sz ? oplog_le::page_align_up(cur_sz) : min_sz;
-    reserve_bytes_ = oplog_le::page_align_up(
-        std::max<size_t>(max_reserve_bytes, target_sz * 2));
+    initial_file_size_ = cur_sz;
 
-    if (cur_sz < target_sz) {
+    if (cur_sz == 0 && !create) {
+      close();
+      return -EILSEQ;
+    }
+
+    const bool should_grow = (cur_sz == 0) || allow_grow_existing;
+    const size_t target_sz =
+        should_grow
+            ? (cur_sz >= min_sz ? oplog_le::page_align_up(cur_sz) : min_sz)
+            : oplog_le::page_align_up(cur_sz);
+    reserve_bytes_ = oplog_le::page_align_up(
+        std::max<size_t>(max_reserve_bytes,
+                         std::max<size_t>(min_sz, target_sz) * 2));
+
+    if (should_grow && cur_sz < target_sz) {
       int ar = ::posix_fallocate(fd_, 0, static_cast<off_t>(target_sz));
       if (ar != 0) {
         if (::ftruncate(fd_, static_cast<off_t>(target_sz)) != 0) {
@@ -245,11 +265,13 @@ class OnlineGrowPersistFile {
     }
     mapped_bytes_ = 0;
     reserve_bytes_ = 0;
+    initial_file_size_ = 0;
   }
 
   uint8_t *data() { return base_; }
   const uint8_t *data() const { return base_; }
   size_t mapped_bytes() const { return mapped_bytes_; }
+  size_t initial_file_size() const { return initial_file_size_; }
   bool is_open() const { return fd_ >= 0 && base_ != nullptr; }
   const std::string &path() const { return path_; }
 
@@ -259,6 +281,7 @@ class OnlineGrowPersistFile {
   uint8_t *base_ = nullptr;
   size_t mapped_bytes_ = 0;
   size_t reserve_bytes_ = 0;
+  size_t initial_file_size_ = 0;
   std::string path_;
 };
 
@@ -292,7 +315,8 @@ class GlobalMetaStore {
     close_locked();
     const std::string meta_path = dir_path + "/meta";
     int rc = file_.open_file(meta_path, /*create=*/true, kFileBytes,
-                             /*acquire_flock=*/true, kFileBytes * 2);
+                             /*acquire_flock=*/true, kFileBytes * 2,
+                             /*allow_grow_existing=*/true);
     if (rc != 0) return rc;
     std::memset(file_.data(), 0, kFileBytes);
     MetaState init_st{mount_id, initial_epoch,
@@ -320,6 +344,11 @@ class GlobalMetaStore {
     int rc = file_.open_file(meta_path, /*create=*/false, kFileBytes,
                              /*acquire_flock=*/true, kFileBytes * 2);
     if (rc != 0) return rc;
+    if (file_.initial_file_size() < kFileBytes ||
+        file_.mapped_bytes() < kFileBytes) {
+      close_locked();
+      return -EILSEQ;
+    }
     MetaState recovered{};
     rc = read_meta_locked(expected_mount_id, &recovered);
     if (rc != 0) {
@@ -339,7 +368,7 @@ class GlobalMetaStore {
                      uint64_t initial_epoch = 1) {
     const std::string meta_path = dir_path + "/meta";
     struct stat st {};
-    if (::lstat(meta_path.c_str(), &st) == 0 && st.st_size >= static_cast<off_t>(kFileBytes)) {
+    if (::lstat(meta_path.c_str(), &st) == 0 && st.st_size > 0) {
       return open_existing(dir_path, mount_id);
     }
     return create(dir_path, mount_id, initial_max_nodeid, initial_epoch);
@@ -395,6 +424,10 @@ class GlobalMetaStore {
     return opened_;
   }
 
+  uint64_t commit_count() const {
+    return commit_count_.load(std::memory_order_acquire);
+  }
+
   void close() {
     std::lock_guard<std::mutex> op_lk(op_mu_);
     close_locked();
@@ -439,6 +472,7 @@ class GlobalMetaStore {
       std::lock_guard<std::mutex> slk(state_mu_);
       opened_ = false;
     }
+    commit_count_.store(0, std::memory_order_relaxed);
     file_.close();
   }
 
@@ -454,6 +488,7 @@ class GlobalMetaStore {
     if (sr != 0) return sr;
     seq_ = next_seq;
     current_ = next_slot;
+    commit_count_.fetch_add(1, std::memory_order_relaxed);
     return 0;
   }
 
@@ -494,6 +529,7 @@ class GlobalMetaStore {
   uint64_t seq_ = 0;
   unsigned current_ = 0;
   bool opened_ = false;
+  std::atomic<uint64_t> commit_count_{0};
 };
 
 // ---------------------------------------------------------------------------
@@ -520,6 +556,38 @@ class PersistentNodeIdManager {
   }
 
   uint64_t get_start_id() const { return start_id_; }
+  uint64_t peek_next_id() const {
+    return next_id_.load(std::memory_order_acquire);
+  }
+  uint64_t committed_upper_bound() const {
+    return committed_upper_.load(std::memory_order_acquire);
+  }
+  uint64_t batch_refills() const {
+    return batch_refills_.load(std::memory_order_acquire);
+  }
+
+  // P47-1: Monotonically advances the allocator to at least `min_next_id`,
+  // committing the new high-water mark to GlobalMetaStore only when
+  // `min_next_id` exceeds the currently committed batch bound.
+  int advance_to(uint64_t min_next_id) {
+    std::lock_guard<std::mutex> lk(refill_mu_);
+    uint64_t cur = next_id_.load(std::memory_order_acquire);
+    if (min_next_id <= cur) return 0;
+    uint64_t lim = committed_upper_.load(std::memory_order_acquire);
+    if (min_next_id > lim) {
+      if (meta_store_) {
+        int rc = meta_store_->commit_nodeid_upper_bound(min_next_id);
+        if (rc != 0) return rc;
+      }
+      committed_upper_.store(min_next_id, std::memory_order_release);
+    }
+    while (cur < min_next_id &&
+           !next_id_.compare_exchange_weak(cur, min_next_id,
+                                           std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+    }
+    return 0;
+  }
 
   uint64_t next_id(int *err_out = nullptr) {
     if (err_out) *err_out = 0;
@@ -552,6 +620,7 @@ class PersistentNodeIdManager {
         }
       }
       committed_upper_.store(new_upper, std::memory_order_release);
+      batch_refills_.fetch_add(1, std::memory_order_relaxed);
     }
   }
 
@@ -561,6 +630,7 @@ class PersistentNodeIdManager {
   uint64_t start_id_ = 2;
   std::atomic<uint64_t> next_id_{2};
   std::atomic<uint64_t> committed_upper_{2};
+  std::atomic<uint64_t> batch_refills_{0};
   std::mutex refill_mu_;
 };
 
@@ -621,6 +691,7 @@ class OpLogStore {
     uint64_t active_entries = 0;
     uint64_t free_slots = 0;
     uint64_t reclaimable_slots = 0;
+    uint64_t dual_corruptions = 0;
   };
 
   OpLogStore() = default;
@@ -631,9 +702,14 @@ class OpLogStore {
 
   int init(const std::string &dir_path, bool create_file, uint64_t mount_id,
            uint64_t current_epoch, uint64_t capacity = kDefaultCapacity) {
-    if (dir_path.empty() || mount_id == 0 || capacity == 0) return -EINVAL;
+    if (dir_path.empty() || mount_id == 0 || capacity == 0 ||
+        capacity > (std::numeric_limits<size_t>::max() - kTableHeaderBytes) /
+                       kSlotSize) {
+      return -EINVAL;
+    }
     std::lock_guard<std::mutex> lk(mu_);
     close_locked();
+    dual_corruptions_.store(0, std::memory_order_relaxed);
 
     const std::string tbl_path = dir_path + "/oplog.table";
     const size_t min_bytes = kTableHeaderBytes + static_cast<size_t>(capacity) * kSlotSize;
@@ -645,7 +721,10 @@ class OpLogStore {
     mount_id_ = mount_id;
     current_epoch_ = current_epoch;
 
-    if (create_file && !has_valid_table_header_locked(mount_id)) {
+    // P45-11a: Only format a brand-new empty file (`cur_sz == 0 && create_file`).
+    // Never silently zero/format an existing non-empty file whose super-header
+    // failed validation — fail closed with `-EILSEQ` instead!
+    if (create_file && file_.initial_file_size() == 0) {
       std::memset(file_.data(), 0, min_bytes);
       capacity_ = capacity;
       write_table_header_locked(mount_id, capacity_);
@@ -662,46 +741,38 @@ class OpLogStore {
       return 0;
     }
 
+    if (file_.initial_file_size() < kTableHeaderBytes) {
+      close_locked();
+      return -EILSEQ;
+    }
+
     // Recover existing table header + all A/B slots.
     uint64_t hdr_mount = 0, hdr_cap = 0;
-    if (!read_table_header_locked(&hdr_mount, &hdr_cap) ||
-        hdr_mount != mount_id || hdr_cap == 0) {
+    if (!read_table_header_locked(&hdr_mount, &hdr_cap) || hdr_cap == 0) {
+      close_locked();
+      return -EILSEQ;
+    }
+    if (hdr_mount != mount_id) {
       close_locked();
       return -ESTALE;
     }
-    if (kTableHeaderBytes + hdr_cap * kSlotSize > file_.mapped_bytes()) {
+    if (hdr_cap > (std::numeric_limits<size_t>::max() - kTableHeaderBytes) /
+                      kSlotSize) {
       close_locked();
-      return -EIO;
+      return -EILSEQ;
+    }
+    const size_t required_bytes =
+        kTableHeaderBytes + static_cast<size_t>(hdr_cap) * kSlotSize;
+    if (required_bytes > file_.initial_file_size() ||
+        required_bytes > file_.mapped_bytes()) {
+      close_locked();
+      return -EILSEQ;
     }
     capacity_ = hdr_cap;
-    slots_.assign(static_cast<size_t>(capacity_), SlotMeta{});
-    key_to_slot_.clear();
-    free_slots_.clear();
-    reclaim_fifo_.clear();
-
-    for (uint32_t idx = 0; idx < static_cast<uint32_t>(capacity_); ++idx) {
-      Record rec;
-      uint64_t seq = 0;
-      unsigned active_copy = 0;
-      int rr = read_slot_ab_locked(idx, &rec, &seq, &active_copy);
-      if (rr == -EILSEQ) {
-        close_locked();
-        return -EILSEQ;
-      }
-      slots_[idx].seq = seq;
-      slots_[idx].active_copy = active_copy;
-      if (rr == 0 && (rec.status == OpStatus::kReady ||
-                      rec.status == OpStatus::kDone)) {
-        slots_[idx].record = rec;
-        slots_[idx].occupied = true;
-        key_to_slot_[rec.key] = idx;
-        if (rec.status == OpStatus::kDone && rec.epoch < current_epoch_) {
-          slots_[idx].reclaimable = true;
-          reclaim_fifo_.push_back(idx);
-        }
-      } else {
-        free_slots_.push_back(idx);
-      }
+    int scan_rc = scan_slots_locked();
+    if (scan_rc != 0) {
+      close_locked();
+      return scan_rc;
     }
     return 0;
   }
@@ -725,18 +796,53 @@ class OpLogStore {
     }
     std::lock_guard<std::mutex> lk(mu_);
     if (!file_.is_open()) return -EBADF;
-    if (key_to_slot_.count(record.key) != 0) return -EEXIST;
+    auto existing_it = key_to_slot_.find(record.key);
+    if (existing_it != key_to_slot_.end()) {
+      const uint32_t existing_idx = existing_it->second;
+      auto &sm = slots_[existing_idx];
+      // P45-11a: Idempotent/reconcile update path when an existing active slot
+      // for `key` is already in `kReady` with the same opcode (e.g., replay
+      // after crash recovery before remote reconciliation commits `kDone`).
+      if (sm.occupied && sm.record.status == OpStatus::kReady &&
+          sm.record.opcode == record.opcode) {
+        Record updated = record;
+        updated.status = OpStatus::kReady;
+        if (updated.epoch == 0) updated.epoch = current_epoch_;
+        updated.result_err = 0;
+        if (updated.epoch != sm.record.epoch ||
+            updated.payload != sm.record.payload) {
+          int wr = write_slot_ab_locked(existing_idx, updated);
+          if (wr != 0) return wr;
+          sm.record = std::move(updated);
+        }
+        if (out_slot_index) *out_slot_index = existing_idx;
+        return 0;
+      }
+      return -EEXIST;
+    }
 
     uint32_t idx = 0;
     bool from_reclaim = false;
+    bool have_slot = false;
     if (!free_slots_.empty()) {
       idx = free_slots_.front();
       free_slots_.pop_front();
-    } else if (!reclaim_fifo_.empty()) {
-      idx = reclaim_fifo_.front();
-      reclaim_fifo_.pop_front();
-      from_reclaim = true;
+      have_slot = true;
     } else {
+      while (!reclaim_fifo_.empty()) {
+        const uint32_t cand = reclaim_fifo_.front();
+        reclaim_fifo_.pop_front();
+        if (cand < slots_.size() && slots_[cand].reclaimable &&
+            slots_[cand].occupied &&
+            slots_[cand].record.status == OpStatus::kDone) {
+          idx = cand;
+          from_reclaim = true;
+          have_slot = true;
+          break;
+        }
+      }
+    }
+    if (!have_slot) {
       // All slots are Ready or unreclaimed Done — never evict!
       return -EAGAIN;
     }
@@ -757,7 +863,10 @@ class OpLogStore {
     }
 
     if (from_reclaim && slots_[idx].occupied) {
-      key_to_slot_.erase(slots_[idx].record.key);
+      auto old_it = key_to_slot_.find(slots_[idx].record.key);
+      if (old_it != key_to_slot_.end() && old_it->second == idx) {
+        key_to_slot_.erase(old_it);
+      }
     }
     slots_[idx].record = std::move(ready);
     slots_[idx].occupied = true;
@@ -865,7 +974,12 @@ class OpLogStore {
     s.active_entries = key_to_slot_.size();
     s.free_slots = free_slots_.size();
     s.reclaimable_slots = reclaim_fifo_.size();
+    s.dual_corruptions = dual_corruptions_.load(std::memory_order_acquire);
     return s;
+  }
+
+  uint64_t dual_corruptions() const {
+    return dual_corruptions_.load(std::memory_order_acquire);
   }
 
   void close() {
@@ -925,11 +1039,6 @@ class OpLogStore {
     return true;
   }
 
-  bool has_valid_table_header_locked(uint64_t expected_mount_id) const {
-    uint64_t m = 0, c = 0;
-    return read_table_header_locked(&m, &c) && m == expected_mount_id && c > 0;
-  }
-
   // 56-byte explicit LE record header + up to 200-byte payload = 256 B.
   // Layout:
   //   [0..2)   version (u16)
@@ -970,6 +1079,8 @@ class OpLogStore {
   static bool decode_record(const uint8_t in[kRecordSize], Record *rec_out,
                             uint64_t *seq_out) {
     if (oplog_le::get_u16(in + 0) != kFormatVersion) return false;
+    const uint16_t raw_status = oplog_le::get_u16(in + 2);
+    if (raw_status > static_cast<uint16_t>(OpStatus::kAborted)) return false;
     const uint32_t plen = oplog_le::get_u32(in + 40);
     if (plen > kMaxPayloadSize) return false;
     const uint32_t stored = oplog_le::get_u32(in + 44);
@@ -981,7 +1092,7 @@ class OpLogStore {
     if (seq == 0) return false;
     if (seq_out) *seq_out = seq;
     if (rec_out) {
-      rec_out->status = static_cast<OpStatus>(oplog_le::get_u16(in + 2));
+      rec_out->status = static_cast<OpStatus>(raw_status);
       rec_out->opcode = oplog_le::get_u32(in + 4);
       rec_out->key.slot_id = static_cast<int32_t>(oplog_le::get_u32(in + 8));
       rec_out->result_err = static_cast<int32_t>(oplog_le::get_u32(in + 12));
@@ -990,6 +1101,44 @@ class OpLogStore {
       rec_out->payload.assign(in + kHeaderSize, in + kHeaderSize + plen);
     }
     return true;
+  }
+
+  int scan_slots_locked() {
+    slots_.assign(static_cast<size_t>(capacity_), SlotMeta{});
+    key_to_slot_.clear();
+    free_slots_.clear();
+    reclaim_fifo_.clear();
+
+    bool saw_corruption = false;
+    for (uint32_t idx = 0; idx < static_cast<uint32_t>(capacity_); ++idx) {
+      Record rec;
+      uint64_t seq = 0;
+      unsigned active_copy = 1;
+      int rr = read_slot_ab_locked(idx, &rec, &seq, &active_copy);
+      if (rr == -EILSEQ) {
+        saw_corruption = true;
+        continue;
+      }
+      slots_[idx].seq = seq;
+      slots_[idx].active_copy = active_copy;
+      if (rr == 0 && (rec.status == OpStatus::kReady ||
+                      rec.status == OpStatus::kDone)) {
+        if (!key_to_slot_.emplace(rec.key, idx).second) {
+          saw_corruption = true;
+          continue;
+        }
+        slots_[idx].record = std::move(rec);
+        slots_[idx].occupied = true;
+        if (slots_[idx].record.status == OpStatus::kDone &&
+            slots_[idx].record.epoch < current_epoch_) {
+          slots_[idx].reclaimable = true;
+          reclaim_fifo_.push_back(idx);
+        }
+      } else {
+        free_slots_.push_back(idx);
+      }
+    }
+    return saw_corruption ? -EILSEQ : 0;
   }
 
   int read_slot_ab_locked(uint32_t idx, Record *rec_out, uint64_t *seq_out,
@@ -1003,11 +1152,19 @@ class OpLogStore {
     const bool va = decode_record(copy_a, &ra, &sa);
     const bool vb = decode_record(copy_b, &rb, &sb);
     if (!va && !vb) {
+      // P45-11a: Only treat as untouched empty slot when BOTH copies are
+      // completely all-zero; any non-zero byte indicates dual-copy corruption!
+      if (!oplog_le::is_all_zero(copy_a, kRecordSize) ||
+          !oplog_le::is_all_zero(copy_b, kRecordSize)) {
+        dual_corruptions_.fetch_add(1, std::memory_order_relaxed);
+        return -EILSEQ;
+      }
       if (seq_out) *seq_out = 0;
       if (active_out) *active_out = 1;
       return -ENOENT;
     }
     if (va && vb && sa == sb) {
+      dual_corruptions_.fetch_add(1, std::memory_order_relaxed);
       return -EILSEQ;
     }
     if (va && (!vb || sa > sb)) {
@@ -1048,6 +1205,7 @@ class OpLogStore {
   std::unordered_map<Key, uint32_t, KeyHash> key_to_slot_;
   std::deque<uint32_t> free_slots_;
   std::deque<uint32_t> reclaim_fifo_;
+  mutable std::atomic<uint64_t> dual_corruptions_{0};
 };
 
 }  // namespace OssFileSystem

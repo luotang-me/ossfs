@@ -23,13 +23,19 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -49,6 +55,17 @@ enum class S3SseMode : uint8_t {
   kSseS3 = 1,
   kSseKms = 2,
   kSseC = 3,
+};
+
+// P46-2: Explicit per-operation SSE header scope so non-data operations
+// (DeleteObject, DeleteObjects, AbortMultipartUpload, CompleteMultipartUpload,
+// ListObjects*, HeadBucket, GetBucketVersioning, POST ?rename) NEVER carry
+// SSE-C customer keys or SSE-S3/KMS headers.
+enum class S3SseScope : uint8_t {
+  kNone = 0,            // Bucket/listing/delete/abort/complete/rename ops
+  kObjectData = 1,      // GetObject, HeadObject, UploadPart (SSE-C only)
+  kWriteOrInit = 2,     // PutObject, CreateMultipartUpload (SSE-S3/KMS or SSE-C)
+  kCopyWithSource = 3,  // CopyObject, UploadPartCopy (dest SSE + copy-source SSE-C)
 };
 
 inline void secure_zeroize_string(std::string &s) {
@@ -214,7 +231,50 @@ struct S3SseSnapshot {
     }
     return out;
   }
+
+  // P46-2: Builds exact SSE headers allowed for an explicit S3SseScope:
+  //  - kNone: no headers (Delete/Abort/Complete/List/HeadBucket/Versioning/Rename)
+  //  - kObjectData: SSE-C headers only (GetObject/HeadObject/UploadPart)
+  //  - kWriteOrInit: SSE-S3/KMS or SSE-C headers (PutObject/CreateMultipartUpload)
+  //  - kCopyWithSource: destination SSE headers + copy-source SSE-C headers
+  std::vector<std::pair<std::string, std::string>> build_headers_for_scope(
+      S3SseScope scope) const {
+    if (scope == S3SseScope::kNone || mode == S3SseMode::kNone) {
+      return {};
+    }
+    if (scope == S3SseScope::kObjectData) {
+      return build_headers(/*for_write_or_init=*/false,
+                           /*for_copy_source=*/false);
+    }
+    if (scope == S3SseScope::kWriteOrInit) {
+      return build_headers(/*for_write_or_init=*/true,
+                           /*for_copy_source=*/false);
+    }
+    // kCopyWithSource: destination SSE headers + SSE-C copy-source headers.
+    auto out = build_headers(/*for_write_or_init=*/true,
+                             /*for_copy_source=*/false);
+    auto src = build_headers(/*for_write_or_init=*/false,
+                             /*for_copy_source=*/true);
+    out.insert(out.end(), std::make_move_iterator(src.begin()),
+               std::make_move_iterator(src.end()));
+    return out;
+  }
 };
+
+// P46-2: Applies explicit-scope S3 SSE headers via caller-supplied callback.
+template <typename AppendHeaderFn>
+inline void apply_s3_sse_headers(const S3SseSnapshot &snap, S3SseScope scope,
+                                 AppendHeaderFn &&append_header) {
+  if (scope == S3SseScope::kNone || snap.mode == S3SseMode::kNone) return;
+  for (const auto &kv : snap.build_headers_for_scope(scope)) {
+    append_header(kv.first, kv.second);
+  }
+}
+
+inline std::vector<std::pair<std::string, std::string>> apply_s3_sse_headers(
+    const S3SseSnapshot &snap, S3SseScope scope) {
+  return snap.build_headers_for_scope(scope);
+}
 
 // Scrubs SSE-C customer keys from diagnostic header lists before logging/dump.
 inline std::vector<std::pair<std::string, std::string>>
@@ -232,12 +292,341 @@ scrub_sse_secret_headers(
   return out;
 }
 
+// P47-6 (TosFuse SsecRecovery): Asynchronous bounded SSE-C recovery probe with
+// 5-second backoff cooldown, 4-second bounded HeadBucket verification ceiling,
+// and weak-handle (`std::weak_ptr`) lifecycle so destructor/unmount NEVER
+// blocks waiting on a stuck network probe!
+//
+// Contract:
+//  - While recovery is in progress (`is_recovering() == true`), concurrent
+//    object data requests fail fast with `-EIO` (avoiding thundering herd on
+//    expired/bad SSE-C keys).
+//  - On probe success (`rc == 0`), transitions back to healthy (`is_healthy()
+//    == true`), clears backoff, and releases `recovering`.
+//  - On probe failure (`rc != 0`) or bounded 4s probe timeout, records a 5s
+//    backoff cooldown and releases `recovering` cleanly.
+//  - On `stop()` / destructor, marks state closed, signals cancellation, wakes
+//    and joins the fast coordinator thread immediately (< 1ms), and detaches
+//    any stuck probe whose `std::weak_ptr` safely discards late completions.
+class SsecRecovery {
+ public:
+  static constexpr uint64_t kDefaultRetryIntervalMs = 5000;  // 5s backoff
+  static constexpr uint64_t kDefaultProbeTimeoutMs = 4000;   // 4s bounded probe
+
+  using ProbeFn = std::function<int()>;
+  using CancelableProbeFn =
+      std::function<int(const std::shared_ptr<std::atomic<bool>> &cancelled,
+                        uint64_t probe_timeout_ms)>;
+
+  struct Stats {
+    uint64_t attempts = 0;
+    uint64_t successes = 0;
+    uint64_t failures = 0;
+    uint64_t probe_timeouts = 0;
+    bool recovering = false;
+    bool healthy = true;
+  };
+
+  explicit SsecRecovery(uint64_t probe_timeout_ms = kDefaultProbeTimeoutMs,
+                        uint64_t retry_interval_ms = kDefaultRetryIntervalMs)
+      : state_(std::make_shared<State>()) {
+    state_->probe_timeout_ms =
+        probe_timeout_ms > 0 ? probe_timeout_ms : kDefaultProbeTimeoutMs;
+    state_->retry_interval_ms = retry_interval_ms;
+  }
+
+  ~SsecRecovery() { stop(); }
+
+  SsecRecovery(const SsecRecovery &) = delete;
+  SsecRecovery &operator=(const SsecRecovery &) = delete;
+
+  void configure_timeouts(uint64_t probe_timeout_ms,
+                          uint64_t retry_interval_ms) {
+    std::lock_guard<std::mutex> lk(state_->mu);
+    state_->probe_timeout_ms =
+        probe_timeout_ms > 0 ? probe_timeout_ms : kDefaultProbeTimeoutMs;
+    state_->retry_interval_ms = retry_interval_ms;
+  }
+
+  void reset_backoff_for_test() {
+    std::lock_guard<std::mutex> lk(state_->mu);
+    state_->backoff_until_ms = 0;
+  }
+
+  bool is_recovering() const {
+    return state_->recovering_fast.load(std::memory_order_acquire);
+  }
+
+  bool is_healthy() const {
+    return state_->healthy_fast.load(std::memory_order_acquire);
+  }
+
+  bool in_backoff() const {
+    std::lock_guard<std::mutex> lk(state_->mu);
+    return state_->backoff_until_ms > 0 &&
+           steady_now_ms() < state_->backoff_until_ms;
+  }
+
+  bool start_async_recovery(ProbeFn probe_fn,
+                            std::function<void(int)> on_complete = nullptr) {
+    if (!probe_fn) return false;
+    return start_async_recovery_cancelable(
+        [fn = std::move(probe_fn)](
+            const std::shared_ptr<std::atomic<bool>> &cancelled,
+            uint64_t /*timeout_ms*/) -> int {
+          if (cancelled && cancelled->load(std::memory_order_acquire)) {
+            return -ECANCELED;
+          }
+          return fn();
+        },
+        std::move(on_complete));
+  }
+
+  bool start_async_recovery_cancelable(
+      CancelableProbeFn probe_fn,
+      std::function<void(int)> on_complete = nullptr) {
+    if (!probe_fn) return false;
+    std::thread prev_th;
+    uint64_t timeout_ms = kDefaultProbeTimeoutMs;
+    uint64_t retry_ms = kDefaultRetryIntervalMs;
+    uint64_t gen = 0;
+    std::shared_ptr<std::atomic<bool>> probe_cancel;
+    {
+      std::lock_guard<std::mutex> llk(lifecycle_mu_);
+      {
+        std::lock_guard<std::mutex> lk(state_->mu);
+        if (state_->closed || state_->recovering) return false;
+        const uint64_t now = steady_now_ms();
+        if (state_->backoff_until_ms > 0 && now < state_->backoff_until_ms) {
+          return false;
+        }
+        state_->recovering = true;
+        state_->recovering_fast.store(true, std::memory_order_release);
+        state_->healthy = false;
+        state_->healthy_fast.store(false, std::memory_order_release);
+        gen = ++state_->active_gen;
+        probe_cancel = std::make_shared<std::atomic<bool>>(false);
+        state_->active_cancel = probe_cancel;
+        timeout_ms = state_->probe_timeout_ms;
+        retry_ms = state_->retry_interval_ms;
+      }
+      prev_th = std::move(coord_thread_);
+      std::shared_ptr<State> state = state_;
+      coord_thread_ = std::thread([state, probe_cancel, gen, timeout_ms,
+                                   retry_ms, fn = std::move(probe_fn),
+                                   cb = std::move(on_complete)]() mutable {
+        auto attempt = std::make_shared<AttemptResult>();
+        // Run the actual HeadBucket/key probe on a detached worker holding
+        // ONLY a weak_ptr<State> so stop()/destructor never waits for a stuck
+        // 4s RPC and late completions are safely discarded.
+        std::thread([weak_state = std::weak_ptr<State>(state), attempt,
+                     probe_cancel, timeout_ms, fn = std::move(fn)]() mutable {
+          int rc = -EIO;
+          if (!probe_cancel->load(std::memory_order_acquire)) {
+            rc = fn(probe_cancel, timeout_ms);
+          } else {
+            rc = -ECANCELED;
+          }
+          {
+            std::lock_guard<std::mutex> alk(attempt->mu);
+            attempt->rc = rc;
+            attempt->done = true;
+          }
+          if (auto st = weak_state.lock()) {
+            {
+              std::lock_guard<std::mutex> slk(st->mu);
+              // Lock/unlock synchronizes with coord_thread_'s cv predicate.
+            }
+            st->cv.notify_all();
+          }
+        }).detach();
+
+        state->attempts.fetch_add(1, std::memory_order_relaxed);
+        int final_rc = -ETIMEDOUT;
+        bool aborted_by_close = false;
+        {
+          std::unique_lock<std::mutex> lk(state->mu);
+          state->cv.wait_for(
+              lk, std::chrono::milliseconds(timeout_ms), [&]() {
+                if (state->closed || state->active_gen != gen ||
+                    probe_cancel->load(std::memory_order_acquire)) {
+                  return true;
+                }
+                std::lock_guard<std::mutex> alk(attempt->mu);
+                return attempt->done;
+              });
+          if (state->closed || state->active_gen != gen ||
+              probe_cancel->load(std::memory_order_acquire)) {
+            probe_cancel->store(true, std::memory_order_release);
+            aborted_by_close = true;
+            if (state->active_gen == gen) {
+              state->recovering = false;
+              state->recovering_fast.store(false, std::memory_order_release);
+            }
+            final_rc = -ECANCELED;
+          } else {
+            bool done = false;
+            int rc = -ETIMEDOUT;
+            {
+              std::lock_guard<std::mutex> alk(attempt->mu);
+              done = attempt->done;
+              rc = attempt->rc;
+            }
+            if (!done) {
+              probe_cancel->store(true, std::memory_order_release);
+              state->probe_timeouts.fetch_add(1, std::memory_order_relaxed);
+              rc = -ETIMEDOUT;
+            }
+            final_rc = rc;
+            if (rc == 0) {
+              state->healthy = true;
+              state->healthy_fast.store(true, std::memory_order_release);
+              state->consecutive_failures = 0;
+              state->backoff_until_ms = 0;
+              state->successes.fetch_add(1, std::memory_order_relaxed);
+            } else {
+              state->healthy = false;
+              state->healthy_fast.store(false, std::memory_order_release);
+              state->consecutive_failures++;
+              state->backoff_until_ms = steady_now_ms() + retry_ms;
+              state->failures.fetch_add(1, std::memory_order_relaxed);
+            }
+            state->recovering = false;
+            state->recovering_fast.store(false, std::memory_order_release);
+          }
+        }
+        if (!aborted_by_close && cb) {
+          cb(final_rc);
+        }
+      });
+    }
+    if (prev_th.joinable()) {
+      if (prev_th.get_id() != std::this_thread::get_id()) {
+        prev_th.join();
+      } else {
+        prev_th.detach();
+      }
+    }
+    return true;
+  }
+
+  // Cancels any in-flight recovery attempt without permanently closing
+  // `SsecRecovery` (useful when one per-vCPU S3Api shuts down while peers
+  // sharing `S3SseManager` remain active). Never blocks on a stuck probe.
+  void cancel_current() {
+    std::thread th;
+    {
+      std::lock_guard<std::mutex> llk(lifecycle_mu_);
+      std::shared_ptr<std::atomic<bool>> cancel_to_trip;
+      {
+        std::lock_guard<std::mutex> lk(state_->mu);
+        cancel_to_trip = state_->active_cancel;
+        state_->active_gen++;
+        state_->recovering = false;
+        state_->recovering_fast.store(false, std::memory_order_release);
+      }
+      if (cancel_to_trip) {
+        cancel_to_trip->store(true, std::memory_order_release);
+      }
+      state_->cv.notify_all();
+      th = std::move(coord_thread_);
+    }
+    if (th.joinable()) {
+      if (th.get_id() != std::this_thread::get_id()) {
+        th.join();
+      } else {
+        th.detach();
+      }
+    }
+  }
+
+  // Permanently closes publication, signals cancellation, wakes and joins the
+  // fast coordinator immediately (< 1ms), and detaches any stuck probe.
+  void stop() {
+    std::thread th;
+    {
+      std::lock_guard<std::mutex> llk(lifecycle_mu_);
+      std::shared_ptr<std::atomic<bool>> cancel_to_trip;
+      {
+        std::lock_guard<std::mutex> lk(state_->mu);
+        state_->closed = true;
+        state_->active_gen++;
+        state_->recovering = false;
+        state_->recovering_fast.store(false, std::memory_order_release);
+        cancel_to_trip = state_->active_cancel;
+      }
+      if (cancel_to_trip) {
+        cancel_to_trip->store(true, std::memory_order_release);
+      }
+      state_->cv.notify_all();
+      th = std::move(coord_thread_);
+    }
+    if (th.joinable()) {
+      if (th.get_id() != std::this_thread::get_id()) {
+        th.join();
+      } else {
+        th.detach();
+      }
+    }
+  }
+
+  Stats stats() const {
+    Stats s;
+    s.attempts = state_->attempts.load(std::memory_order_relaxed);
+    s.successes = state_->successes.load(std::memory_order_relaxed);
+    s.failures = state_->failures.load(std::memory_order_relaxed);
+    s.probe_timeouts = state_->probe_timeouts.load(std::memory_order_relaxed);
+    s.recovering = state_->recovering_fast.load(std::memory_order_acquire);
+    s.healthy = state_->healthy_fast.load(std::memory_order_acquire);
+    return s;
+  }
+
+ private:
+  struct AttemptResult {
+    std::mutex mu;
+    bool done = false;
+    int rc = -ETIMEDOUT;
+  };
+
+  struct State {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool closed = false;
+    bool recovering = false;
+    bool healthy = true;
+    uint64_t active_gen = 0;
+    uint64_t backoff_until_ms = 0;
+    uint64_t probe_timeout_ms = kDefaultProbeTimeoutMs;
+    uint64_t retry_interval_ms = kDefaultRetryIntervalMs;
+    uint32_t consecutive_failures = 0;
+    std::shared_ptr<std::atomic<bool>> active_cancel;
+    std::atomic<bool> recovering_fast{false};
+    std::atomic<bool> healthy_fast{true};
+    std::atomic<uint64_t> attempts{0};
+    std::atomic<uint64_t> successes{0};
+    std::atomic<uint64_t> failures{0};
+    std::atomic<uint64_t> probe_timeouts{0};
+  };
+
+  static uint64_t steady_now_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+
+  std::shared_ptr<State> state_;
+  std::mutex lifecycle_mu_;
+  std::thread coord_thread_;
+};
+
 // Manages active S3 SSE configuration, SSE-C key MD5 validation, frozen
 // per-request snapshots, and file-backed SsecRecovery hot key reload.
 class S3SseManager {
  public:
   S3SseManager() = default;
   ~S3SseManager() {
+    recovery_.stop();
     std::lock_guard<std::mutex> lk(mu_);
     current_.reset();
   }
@@ -515,6 +904,23 @@ class S3SseManager {
     return reloads_failed_.load(std::memory_order_relaxed);
   }
 
+  // P47-6: Asynchronous bounded SSE-C recovery coordinator (non-blocking stop).
+  bool is_recovering() const { return recovery_.is_recovering(); }
+  bool start_async_recovery(SsecRecovery::ProbeFn probe_fn,
+                            std::function<void(int)> on_complete = nullptr) {
+    return recovery_.start_async_recovery(std::move(probe_fn),
+                                          std::move(on_complete));
+  }
+  bool start_async_recovery_cancelable(
+      SsecRecovery::CancelableProbeFn probe_fn,
+      std::function<void(int)> on_complete = nullptr) {
+    return recovery_.start_async_recovery_cancelable(std::move(probe_fn),
+                                                     std::move(on_complete));
+  }
+  void stop_async_recovery() { recovery_.stop(); }
+  SsecRecovery &recovery() { return recovery_; }
+  const SsecRecovery &recovery() const { return recovery_; }
+
  private:
   mutable std::mutex mu_;
   std::shared_ptr<S3SseSnapshot> current_;
@@ -531,6 +937,7 @@ class S3SseManager {
   std::atomic<uint64_t> reloads_ok_{0};
   std::atomic<uint64_t> reloads_failed_{0};
   std::atomic<uint64_t> last_fail_closed_probe_us_{0};
+  SsecRecovery recovery_;
 };
 
 }  // namespace OssFileSystem

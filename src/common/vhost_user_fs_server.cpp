@@ -30,6 +30,7 @@
 
 #include "common/logger.h"
 #include "common/numa_affinity.h"
+#include "common/utils.h"
 
 namespace OssFileSystem {
 namespace virtiofs {
@@ -60,26 +61,70 @@ int VhostUserFsServer::start(const std::string &socket_path,
   uint32_t req_qs = std::clamp<uint32_t>(num_request_queues, 1, 16);
   vq_num_ = (enable_notification_queue ? 2u : 1u) + req_qs;
 
+  // P45-12b (matching uds_server.cpp): Acquire companion `.lock` flock
+  // (LOCK_EX | LOCK_NB) for the server's entire lifetime and NEVER unlink
+  // `.lock` so concurrent restarts always synchronize on one inode.
+  const std::string lock_path = socket_path_ + ".lock";
+  bind_lock_fd_ = open_or_create_with_flock_verified(lock_path, 0600,
+                                                     /*timeout_ms=*/0);
+  if (bind_lock_fd_ < 0) {
+    int err = -errno;
+    if (err == 0) err = -EAGAIN;
+    if (err_out) {
+      *err_out = "acquire vhost-user bind lock(" + lock_path +
+                 "): " + strerror(-err);
+    }
+    stop();
+    return err;
+  }
+
   listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (listen_fd_ < 0) {
     int err = -errno;
     if (err_out) *err_out = std::string("socket(AF_UNIX): ") + strerror(-err);
+    stop();
     return err;
   }
 
-  ::unlink(socket_path_.c_str());
   addr.sun_family = AF_UNIX;
   std::strncpy(addr.sun_path, socket_path_.c_str(), sizeof(addr.sun_path) - 1);
   if (::bind(listen_fd_, reinterpret_cast<struct sockaddr *>(&addr),
              sizeof(addr)) < 0) {
     int err = -errno;
-    if (err_out) {
-      *err_out = "bind(" + socket_path_ + "): " + strerror(-err);
+    if (err == -EADDRINUSE) {
+      struct stat stale_st {};
+      if (::lstat(socket_path_.c_str(), &stale_st) == 0 &&
+          S_ISSOCK(stale_st.st_mode) && !probe_uds_socket_alive(socket_path_)) {
+        LOG_WARN("Removing stale dead vhost-user socket: `", socket_path_);
+        (void)unlink_uds_if_same_inode(socket_path_, stale_st.st_dev,
+                                       stale_st.st_ino);
+        if (::bind(listen_fd_, reinterpret_cast<struct sockaddr *>(&addr),
+                   sizeof(addr)) < 0) {
+          err = -errno;
+        } else {
+          err = 0;
+        }
+      } else {
+        LOG_ERROR("Refusing to clobber active/non-socket vhost-user path `",
+                  socket_path_);
+        err = -EADDRINUSE;
+      }
     }
-    stop();
-    return err;
+    if (err != 0) {
+      if (err_out) {
+        *err_out = "bind(" + socket_path_ + "): " + strerror(-err);
+      }
+      stop();
+      return err;
+    }
   }
   (void)::chmod(socket_path_.c_str(), 0600);
+  struct stat bound_st {};
+  if (::lstat(socket_path_.c_str(), &bound_st) == 0 &&
+      S_ISSOCK(bound_st.st_mode)) {
+    sock_dev_ = bound_st.st_dev;
+    sock_ino_ = bound_st.st_ino;
+  }
 
   if (::listen(listen_fd_, 8) < 0) {
     int err = -errno;
@@ -193,8 +238,16 @@ void VhostUserFsServer::stop() {
     ::close(listen_fd_);
     listen_fd_ = -1;
   }
-  if (!socket_path_.empty()) {
-    ::unlink(socket_path_.c_str());
+  if (!socket_path_.empty() && sock_ino_ != 0) {
+    (void)unlink_uds_if_same_inode(socket_path_, sock_dev_, sock_ino_);
+  }
+  sock_dev_ = 0;
+  sock_ino_ = 0;
+  // Release `.lock` flock AFTER unlinking our own socket, and NEVER unlink
+  // `.lock` so concurrent restarts synchronize on the same inode.
+  if (bind_lock_fd_ >= 0) {
+    ::close(bind_lock_fd_);
+    bind_lock_fd_ = -1;
   }
 }
 
@@ -332,11 +385,12 @@ void VhostUserFsServer::vq_event_loop(uint32_t qidx) {
       size_t n = async_submit_
                      ? transport_->process_vring_async(qidx, async_submit_)
                      : transport_->process_vring_once(qidx);
+      // P29 (NEW-P0-3) + P46-11c: Break immediately whenever this vring
+      // stalled on QoS backpressure or per-vring inuse cap; VhostQosWaitRegistry
+      // (or completion path) will wake `rearm_fd` once capacity frees, avoiding
+      // redundant try_acquire() retries or arm_avail_event() 100% CPU spins.
+      if (transport_->is_vring_backpressure_stalled(qidx)) break;
       if (n == 0) {
-        // P29 (NEW-P0-3): Break immediately when vring is QoS-backpressure
-        // stalled; calling arm_avail_event() would see cur_avail !=
-        // last_avail_idx and return true, spinning at 100% CPU until wakeup.
-        if (transport_->is_vring_backpressure_stalled(qidx)) break;
         if (!transport_->arm_avail_event(qidx)) break;
       }
     }
@@ -444,6 +498,8 @@ VhostUserFsServer::Stats VhostUserFsServer::stats() const {
     s.qos_backpressure_events = qst.backpressure_events;
     s.qos_unmount_rejects = qst.unmount_rejects;
     s.backpressure_wake_signals = transport_->backpressure_wake_signals();
+    s.qos_cross_mount_wakes =
+        VhostQosWaitRegistry::global().stats().cross_mount_wakes;
     s.disconnect_resets = transport_->disconnect_resets();
     s.active_queues = transport_->active_vring_count();
   }

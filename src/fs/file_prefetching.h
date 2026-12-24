@@ -25,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-#include "oss/clouddrive/cd_http.h"
+#include "oss/clouddrive/cd_cancel_token.h"
 
 namespace OssFileSystem {
 
@@ -48,7 +48,8 @@ class EnableFilePrefetching {
  public:
   struct PrefetchContext {
     EnableFilePrefetching *prefetcher;
-    std::vector<uint32_t> chunk_indices;
+    std::vector<uint64_t> chunk_indices;
+    off_t remote_size = 0;
     uint64_t generation = 0;
     clouddrive::CancelTokenPtr cancel;
   };
@@ -92,7 +93,9 @@ class EnableFilePrefetching {
   void schedule_prefetch(off_t remote_size);
 
   uint64_t estimate_tasks_by_window_size() const {
-    return prefetch_window_size_ / 2 / prefetch_chunk_size_;
+    return prefetch_chunk_size_ > 0
+               ? (prefetch_window_size_ / 2 / prefetch_chunk_size_)
+               : 0;
   }
 
   bool is_prefetch_too_far_ahead() const;
@@ -157,10 +160,10 @@ class EnableFilePrefetching {
 
   // Tracks chunk indices / byte ranges currently being downloaded.
   photon::spinlock in_flight_lock_;
-  std::unordered_set<uint32_t> in_flight_chunks_;
+  std::unordered_set<uint64_t> in_flight_chunks_;
   std::unordered_set<off_t> in_flight_small_offsets_;
   std::vector<std::pair<off_t, size_t>> in_flight_ranges_;
-  uint32_t last_reset_prefetch_chunk_idx_ = 0;
+  uint64_t last_reset_prefetch_chunk_idx_ = 0;
   // P16-B2: Cold-lookahead cancellation generation (bumped on seek or cold
   // prefetch error so superseded lookahead tasks abort without wasted GETs).
   std::atomic<uint64_t> prefetch_gen_{1};

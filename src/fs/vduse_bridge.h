@@ -167,6 +167,12 @@ class OssFsVirtioBridge {
   bool take_dir_release(uint64_t ext_fh, void **out_ptr, bool *is_dead);
 
   void worker_loop(Worker *w);
+  PreMountGuardFs *active_premount_guard() const;
+  int execute_premount_guard_op(PreMountGuardFs *pmg,
+                                const virtiofs::FuseInHeader &in_hdr,
+                                const void *in_payload, size_t in_len,
+                                void *out_payload, size_t out_cap,
+                                size_t *out_len);
   int execute_on_photon(const virtiofs::FuseInHeader &in_hdr,
                         const void *in_payload, size_t in_len,
                         void *out_payload, size_t out_cap, size_t *out_len);
@@ -176,8 +182,21 @@ class OssFsVirtioBridge {
                             const struct iovec *out_payload_iov,
                             int out_payload_cnt, size_t out_payload_cap,
                             size_t *out_len);
+  bool try_reconstruct_oplog_entry_reply(const virtiofs::FuseInHeader &in_hdr,
+                                         const void *in_payload, size_t in_len,
+                                         void *out_payload, size_t out_cap,
+                                         size_t *out_len,
+                                         uint64_t prior_nodeid,
+                                         uint64_t prior_gen, int *rc_out);
+  void try_reconcile_recovered_ready(const virtiofs::FuseInHeader &in_hdr,
+                                     const void *in_payload, size_t in_len,
+                                     void *out_payload, size_t out_cap,
+                                     size_t *out_len,
+                                     const DoneOplogResultEntry &prior,
+                                     int *rc_io);
 
   IFileSystemFuseLL *fs_ = nullptr;
+  OssFs *oss_fs_ = nullptr;
   std::vector<std::unique_ptr<Worker>> workers_;
   std::atomic<uint64_t> rr_idx_{0};
   std::atomic<bool> running_{false};

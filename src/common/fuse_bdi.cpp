@@ -93,6 +93,106 @@ bool read_sysfs_int_file(const std::string &path, int64_t *val_out) {
   return true;
 }
 
+bool is_dir_path(const std::string &path) {
+  struct stat st {};
+  return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool is_supported_bdi_fstype(const std::string &fstype) {
+  return fstype == "fuse" || fstype.rfind("fuse.", 0) == 0 ||
+         fstype == "virtiofs";
+}
+
+bool resolve_mount_dev_major_minor_impl(const std::string &mountpoint,
+                                        unsigned int *major_out,
+                                        unsigned int *minor_out,
+                                        const std::string &mountinfo_path,
+                                        bool allow_stat_fallback,
+                                        std::string *fstype_out) {
+  if (fstype_out) fstype_out->clear();
+  if (mountpoint.empty() || !major_out || !minor_out) return false;
+  const std::string target = normalize_mountpoint_for_match(mountpoint);
+
+  // Match the LAST matching FUSE/virtiofs mountinfo entry (in case of
+  // overmounts) so we inspect the active superblock without triggering any VFS
+  // upcall. Require both a supported fstype ("fuse", "fuse.*", or "virtiofs")
+  // and anonymous device major == 0 so a root daemon can never accidentally
+  // tune a host block disk under /sys/class/bdi/<maj>:<min>/ (M1 + P46-11b).
+  bool found = false;
+  unsigned int best_maj = 0;
+  unsigned int best_min = 0;
+  std::string best_fstype;
+  std::ifstream ifs(mountinfo_path);
+  if (ifs.is_open()) {
+    std::string line;
+    while (std::getline(ifs, line)) {
+      std::istringstream iss(line);
+      std::string id, parent_id, dev_str, root, mnt;
+      if (!(iss >> id >> parent_id >> dev_str >> root >> mnt)) continue;
+      if (normalize_mountpoint_for_match(unescape_mountinfo_field(mnt)) !=
+          target) {
+        continue;
+      }
+      size_t sep = line.find(" - ");
+      if (sep == std::string::npos) continue;
+      std::istringstream tail(line.substr(sep + 3));
+      std::string fstype;
+      if (!(tail >> fstype)) continue;
+      if (!is_supported_bdi_fstype(fstype)) continue;
+      unsigned int maj = 0, min = 0;
+      if (std::sscanf(dev_str.c_str(), "%u:%u", &maj, &min) == 2 && maj == 0) {
+        best_maj = maj;
+        best_min = min;
+        best_fstype = std::move(fstype);
+        found = true;
+      }
+    }
+  }
+  if (found) {
+    *major_out = best_maj;
+    *minor_out = best_min;
+    if (fstype_out) *fstype_out = std::move(best_fstype);
+    return true;
+  }
+
+  if (allow_stat_fallback) {
+    struct stat st {};
+    if (::stat(target.c_str(), &st) == 0 && major(st.st_dev) == 0) {
+      *major_out = major(st.st_dev);
+      *minor_out = minor(st.st_dev);
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string resolve_bdi_sysfs_dir(const std::string &sysfs_bdi_root,
+                                  unsigned int dev_major,
+                                  unsigned int dev_minor,
+                                  const std::string &fstype) {
+  const std::string primary = sysfs_bdi_root + "/" + std::to_string(dev_major) +
+                              ":" + std::to_string(dev_minor);
+  if (is_dir_path(primary)) {
+    return primary;
+  }
+  // Some Linux kernels register virtiofs BDIs under a virtiofs-prefixed name
+  // instead of /sys/class/bdi/0:<minor>.
+  if (fstype == "virtiofs" || fstype.empty()) {
+    const std::string candidates[] = {
+        sysfs_bdi_root + "/virtiofs-" + std::to_string(dev_minor),
+        sysfs_bdi_root + "/virtiofs:" + std::to_string(dev_minor),
+        sysfs_bdi_root + "/virtiofs-" + std::to_string(dev_major) + ":" +
+            std::to_string(dev_minor),
+    };
+    for (const auto &cand : candidates) {
+      if (is_dir_path(cand)) {
+        return cand;
+      }
+    }
+  }
+  return primary;
+}
+
 std::mutex g_bdi_thread_mu;
 std::condition_variable g_bdi_thread_cv;
 bool g_bdi_cancel = false;
@@ -125,57 +225,9 @@ bool resolve_mount_dev_major_minor(const std::string &mountpoint,
                                    unsigned int *minor_out,
                                    const std::string &mountinfo_path,
                                    bool allow_stat_fallback) {
-  if (mountpoint.empty() || !major_out || !minor_out) return false;
-  const std::string target = normalize_mountpoint_for_match(mountpoint);
-
-  // Match the LAST matching FUSE mountinfo entry (in case of overmounts) so we
-  // inspect the active FUSE superblock without triggering any VFS upcall.
-  // Require both a FUSE fstype ("fuse" or "fuse.*") and anonymous device
-  // major == 0 so a root daemon can never accidentally tune a host block disk
-  // under /sys/class/bdi/<maj>:<min>/ (M1).
-  bool found = false;
-  unsigned int best_maj = 0;
-  unsigned int best_min = 0;
-  std::ifstream ifs(mountinfo_path);
-  if (ifs.is_open()) {
-    std::string line;
-    while (std::getline(ifs, line)) {
-      std::istringstream iss(line);
-      std::string id, parent_id, dev_str, root, mnt;
-      if (!(iss >> id >> parent_id >> dev_str >> root >> mnt)) continue;
-      if (normalize_mountpoint_for_match(unescape_mountinfo_field(mnt)) !=
-          target) {
-        continue;
-      }
-      size_t sep = line.find(" - ");
-      if (sep == std::string::npos) continue;
-      std::istringstream tail(line.substr(sep + 3));
-      std::string fstype;
-      if (!(tail >> fstype)) continue;
-      if (fstype != "fuse" && fstype.rfind("fuse.", 0) != 0) continue;
-      unsigned int maj = 0, min = 0;
-      if (std::sscanf(dev_str.c_str(), "%u:%u", &maj, &min) == 2 && maj == 0) {
-        best_maj = maj;
-        best_min = min;
-        found = true;
-      }
-    }
-  }
-  if (found) {
-    *major_out = best_maj;
-    *minor_out = best_min;
-    return true;
-  }
-
-  if (allow_stat_fallback) {
-    struct stat st {};
-    if (::stat(target.c_str(), &st) == 0 && major(st.st_dev) == 0) {
-      *major_out = major(st.st_dev);
-      *minor_out = minor(st.st_dev);
-      return true;
-    }
-  }
-  return false;
+  return resolve_mount_dev_major_minor_impl(
+      mountpoint, major_out, minor_out, mountinfo_path, allow_stat_fallback,
+      /*fstype_out=*/nullptr);
 }
 
 FuseBdiTuningResult apply_fuse_bdi_tuning(const std::string &mountpoint,
@@ -186,18 +238,20 @@ FuseBdiTuningResult apply_fuse_bdi_tuning(const std::string &mountpoint,
                                           unsigned int override_minor,
                                           const std::string &mountinfo_path) {
   FuseBdiTuningResult res;
-  if (cfg.read_ahead_kb <= 0 && cfg.max_ratio < 0 && cfg.strict_limit < 0) {
+  if (cfg.read_ahead_kb <= 0 && cfg.max_ratio < 0 && cfg.min_ratio < 0 &&
+      cfg.strict_limit < 0) {
     return res;
   }
 
+  std::string resolved_fstype;
   if (has_override_dev) {
     res.resolved_dev = true;
     res.dev_major = override_major;
     res.dev_minor = override_minor;
   } else {
-    res.resolved_dev = resolve_mount_dev_major_minor(
+    res.resolved_dev = resolve_mount_dev_major_minor_impl(
         mountpoint, &res.dev_major, &res.dev_minor, mountinfo_path,
-        /*allow_stat_fallback=*/true);
+        /*allow_stat_fallback=*/true, &resolved_fstype);
   }
   if (!res.resolved_dev) {
     res.error = "failed to resolve device major:minor for mountpoint " +
@@ -211,8 +265,8 @@ FuseBdiTuningResult apply_fuse_bdi_tuning(const std::string &mountpoint,
     return res;
   }
 
-  res.bdi_dir = sysfs_bdi_root + "/" + std::to_string(res.dev_major) + ":" +
-                std::to_string(res.dev_minor);
+  res.bdi_dir = resolve_bdi_sysfs_dir(sysfs_bdi_root, res.dev_major,
+                                      res.dev_minor, resolved_fstype);
 
   if (cfg.read_ahead_kb > 0) {
     const std::string ra_path = res.bdi_dir + "/read_ahead_kb";
@@ -234,14 +288,43 @@ FuseBdiTuningResult apply_fuse_bdi_tuning(const std::string &mountpoint,
     }
   }
 
+  // Write max_ratio before min_ratio so raising both from kernel defaults
+  // (min_ratio=0, max_ratio=1) satisfies the kernel invariant
+  // min_ratio <= max_ratio; if lowering both causes max_ratio to fail first,
+  // retry max_ratio once after min_ratio succeeds.
+  std::string max_ratio_err;
   if (cfg.max_ratio >= 0 && cfg.max_ratio <= 100) {
     const std::string mr_path = res.bdi_dir + "/max_ratio";
-    if (write_sysfs_int_file(mr_path, cfg.max_ratio, &res.error)) {
+    if (write_sysfs_int_file(mr_path, cfg.max_ratio, &max_ratio_err)) {
       res.max_ratio_written = true;
       int64_t actual = cfg.max_ratio;
       (void)read_sysfs_int_file(mr_path, &actual);
       res.max_ratio_applied = static_cast<int32_t>(actual);
     }
+  }
+
+  if (cfg.min_ratio >= 0 && cfg.min_ratio <= 100) {
+    const std::string minr_path = res.bdi_dir + "/min_ratio";
+    if (write_sysfs_int_file(minr_path, cfg.min_ratio, &res.error)) {
+      res.min_ratio_written = true;
+      int64_t actual = cfg.min_ratio;
+      (void)read_sysfs_int_file(minr_path, &actual);
+      res.min_ratio_applied = static_cast<int32_t>(actual);
+    }
+    if (!res.max_ratio_written && res.min_ratio_written &&
+        cfg.max_ratio >= 0 && cfg.max_ratio <= 100) {
+      max_ratio_err.clear();
+      const std::string mr_path = res.bdi_dir + "/max_ratio";
+      if (write_sysfs_int_file(mr_path, cfg.max_ratio, &max_ratio_err)) {
+        res.max_ratio_written = true;
+        int64_t actual = cfg.max_ratio;
+        (void)read_sysfs_int_file(mr_path, &actual);
+        res.max_ratio_applied = static_cast<int32_t>(actual);
+      }
+    }
+  }
+  if (!max_ratio_err.empty() && res.error.empty()) {
+    res.error = std::move(max_ratio_err);
   }
 
   return res;
@@ -267,7 +350,8 @@ void schedule_post_init_fuse_bdi_tuning(std::string mountpoint,
                                         uint32_t initial_delay_ms) {
   resolve_fuse_bdi_defaults(&cfg, negotiated_max_readahead, writeback_cache);
   if (mountpoint.empty() ||
-      (cfg.read_ahead_kb <= 0 && cfg.max_ratio < 0 && cfg.strict_limit < 0)) {
+      (cfg.read_ahead_kb <= 0 && cfg.max_ratio < 0 && cfg.min_ratio < 0 &&
+       cfg.strict_limit < 0)) {
     return;
   }
 
@@ -289,7 +373,9 @@ void schedule_post_init_fuse_bdi_tuning(std::string mountpoint,
     // If mountinfo had not registered yet or kernel fuse_init_reply raced and
     // clamped ra_pages right after our first write, re-verify once after 200ms.
     if (!wait_cancelable(200)) {
-      bool need_retry = !r.resolved_dev;
+      bool need_retry = !r.resolved_dev ||
+                        (!r.read_ahead_written && !r.max_ratio_written &&
+                         !r.min_ratio_written && !r.strict_limit_written);
       if (!need_retry && cfg.read_ahead_kb > 0 && r.read_ahead_written) {
         int64_t cur_ra = -1;
         if (read_sysfs_int_file(r.bdi_dir + "/read_ahead_kb", &cur_ra) &&
@@ -303,13 +389,13 @@ void schedule_post_init_fuse_bdi_tuning(std::string mountpoint,
     }
 
     if (r.resolved_dev &&
-        (r.read_ahead_written || r.max_ratio_written ||
+        (r.read_ahead_written || r.max_ratio_written || r.min_ratio_written ||
          r.strict_limit_written)) {
       LOG_INFO(
           "FUSE BDI auto-tuned: mount=` bdi=`:` read_ahead_kb=` max_ratio=` "
-          "strict_limit=`",
+          "min_ratio=` strict_limit=`",
           mountpoint, r.dev_major, r.dev_minor, r.read_ahead_kb_applied,
-          r.max_ratio_applied, r.strict_limit_applied);
+          r.max_ratio_applied, r.min_ratio_applied, r.strict_limit_applied);
     } else if (!r.error.empty()) {
       LOG_WARN(
           "FUSE BDI auto-tuning skipped (best-effort, non-root or read-only "

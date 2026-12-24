@@ -306,7 +306,7 @@ bool OssFs::reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
   };
   auto ws = std::make_shared<WaitState>();
   uint64_t ticket = 0;
-  (void)node_admission_queue_.try_admit_or_enqueue(
+  (void)sub_->node_admission_queue_.try_admit_or_enqueue(
       1, est, cls,
       [ws](NodeBudgetReservation r) {
         {
@@ -324,7 +324,7 @@ bool OssFs::reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
   if (fuse_se_ != nullptr || has_virtio_notify_transport()) {
     enqueue_async_prune_kernel_inodes(64);
   }
-  (void)node_admission_queue_.on_capacity_released();
+  (void)sub_->node_admission_queue_.on_capacity_released();
   if (ticket != 0) {
     const auto wait_deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
@@ -335,7 +335,7 @@ bool OssFs::reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
           if (ws->admitted) break;
         }
         photon::thread_usleep(1000);
-        (void)node_admission_queue_.on_capacity_released();
+        (void)sub_->node_admission_queue_.on_capacity_released();
       }
     } else {
       std::unique_lock<std::mutex> lk(ws->mu);
@@ -347,11 +347,11 @@ bool OssFs::reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
           break;
         }
         lk.unlock();
-        (void)node_admission_queue_.on_capacity_released();
+        (void)sub_->node_admission_queue_.on_capacity_released();
         lk.lock();
       }
     }
-    (void)node_admission_queue_.cancel_waiter(ticket);
+    (void)sub_->node_admission_queue_.cancel_waiter(ticket);
   }
   {
     std::lock_guard<std::mutex> lk(ws->mu);
@@ -471,7 +471,7 @@ int OssFs::lookup_with_inode_ref(DirInode *parent_inode, std::string_view name,
   // Child inode does not exist, or is stale. When reaching here, the
   // child inode must be stale or not exist, and we need to create a new inode.
   uint64_t allocated_nodeid =
-      lookup_from_staged_cache ? stbuf->st_ino : id_manager_->next_id();
+      lookup_from_staged_cache ? stbuf->st_ino : allocate_nodeid();
   return lookup_create_new_inode(parent_inode, name, remote_etag,
                                  allocated_nodeid, stbuf, &attr_time);
 }
@@ -575,7 +575,7 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
       (type == InodeType::kFile || type == InodeType::kDir) &&
       !parent_inode->sys_xattrs_known_empty.load(std::memory_order_acquire)) {
     std::string cached_acl;
-    auto acl_res = xattr_cache_.get(parent, parent_inode->current_object_epoch(),
+    auto acl_res = sub_->xattr_cache_.get(parent, parent_inode->current_object_epoch(),
                                     "system.posix_acl_default", &cached_acl);
     bool have_acl = (acl_res == XAttrCache::LookupResult::kHitValue);
     if (acl_res == XAttrCache::LookupResult::kMiss) {
@@ -598,11 +598,11 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
         if (gr > 0) {
           cached_acl.assign(acl_buf, static_cast<size_t>(gr));
           have_acl = true;
-          xattr_cache_.put_value(parent, parent_inode->current_object_epoch(),
+          sub_->xattr_cache_.put_value(parent, parent_inode->current_object_epoch(),
                                  "system.posix_acl_default", cached_acl,
                                  xttl_ms);
         } else if (gr == -ENODATA || gr == -ENOENT) {
-          xattr_cache_.put_negative(parent,
+          sub_->xattr_cache_.put_negative(parent,
                                     parent_inode->current_object_epoch(),
                                     "system.posix_acl_default", xttl_ms);
         }
@@ -652,8 +652,8 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
     // P29 (P0-10): Bump symlink_split_epochs_ using the exact canonical
     // `full_path` read by `open()` so concurrent file->symlink replacements
     // always hit the same stripe!
-    (void)symlink_split_epochs_.begin_write(full_path);
-    symlink_split_epochs_.end_write(full_path);
+    (void)sub_->symlink_split_epochs_.begin_write(full_path);
+    sub_->symlink_split_epochs_.end_write(full_path);
   } else {
     // kFile
     if (fh == nullptr) {
@@ -671,7 +671,7 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
   }
 
   Inode *child_inode;
-  child_inode = create_new_inode(id_manager_->next_id(), name, file_size, now,
+  child_inode = create_new_inode(allocate_nodeid(), name, file_size, now,
                                  now, type, false, parent, parent_inode,
                                  CompactEtag{}, mode & kPermMask, uid, gid);
 
@@ -764,7 +764,7 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
   (void)VersionedAttrCacheCoordinator::global().try_update_parent_time_ordered(
       *parent_inode, now, /*is_local_mutation=*/true);
   if (!ref.inode_path.empty()) {
-    (void)parent_meta_coalescer_.record_dirty_parent(ref.inode_path, 0, &now);
+    (void)sub_->parent_meta_coalescer_.record_dirty_parent(ref.inode_path, 0, &now);
   }
   if (parent_was_future && is_cloud_drive_mode() && !ref.inode_path.empty()) {
     int64_t now_ms = static_cast<int64_t>(now.tv_sec) * 1000LL +
@@ -802,12 +802,12 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
     }
     const uint64_t xttl_ms =
         std::max<uint64_t>(options_.attr_timeout, 5ULL) * 1000ULL;
-    xattr_cache_.put_value(child_inode->nodeid,
+    sub_->xattr_cache_.put_value(child_inode->nodeid,
                            child_inode->current_object_epoch(),
                            "system.posix_acl_access", inherited_access_acl,
                            xttl_ms);
     if (!inherited_default_acl.empty()) {
-      xattr_cache_.put_value(child_inode->nodeid,
+      sub_->xattr_cache_.put_value(child_inode->nodeid,
                              child_inode->current_object_epoch(),
                              "system.posix_acl_default", inherited_default_acl,
                              xttl_ms);
@@ -839,6 +839,20 @@ int OssFs::get_one_list_results(std::string_view full_path,
 // Not increment lookup_cnt.
 void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
                                        OssDirHandle *dh) {
+  // P45-8: If the directory mutated since this LIST snapshot was captured,
+  // mark attributes invalid and do not install stale LIST attributes or
+  // resurrect ghost inodes (readdir_fill_plus degrades entries to name-only).
+  const uint64_t cur_dir_ep =
+      parent_inode->name_mutation_epoch.load(std::memory_order_acquire);
+  if (dh->snapshot_mutation_epoch() != 0 &&
+      dh->snapshot_mutation_epoch() != cur_dir_ep) {
+    dh->set_attributes_valid(false);
+  }
+  const bool allow_list_attr_update = dh->attributes_valid();
+  if (!allow_list_attr_update) {
+    return;
+  }
+
   std::vector<ObjDirent> ents;
   dh->get_cur_list_res(ents);
   for (size_t i = dh->get_list_pos(); i < ents.size(); i++) {
@@ -906,11 +920,25 @@ void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
           // P37-7: Preserve special-file rdev (41ca423 left st.st_rdev=0 which
           // wiped char/block device rdev on READDIRPLUS!).
           st.st_rdev = child_inode->get_rdev();
-          // P37-10: Never roll back st_size on an actively opened inode from a
-          // stale LIST snapshot (e.g. concurrent O_APPEND writer).
-          if (!(child_inode->open_ref_cnt > 0 &&
-                static_cast<uint64_t>(st.st_size) < child_inode->attr.size)) {
-            try_update_inode_attr_from_list(child_inode, &st, oss_ent.etag());
+          // P37-10 + P45-8: NEVER overwrite attributes of ANY open inode from a
+          // LIST snapshot (covers both appended AND truncated open files), and
+          // gate closed-child updates via VersionedAttrCacheCoordinator using
+          // the per-child AttrFetchToken captured BEFORE the remote LIST so
+          // stale LIST snapshots cannot roll back closed recently-mutated files.
+          if (child_inode->open_ref_cnt == 0) {
+            AttrFetchToken child_tok;
+            if (dh->has_captured_child_tokens()) {
+              if (dh->lookup_child_attr_token(child_inode->nodeid,
+                                              &child_tok)) {
+                (void)VersionedAttrCacheCoordinator::global().try_commit(
+                    *child_inode, child_tok, [&]() {
+                      try_update_inode_attr_from_list(child_inode, &st,
+                                                      oss_ent.etag());
+                    });
+              }
+            } else {
+              try_update_inode_attr_from_list(child_inode, &st, oss_ent.etag());
+            }
           }
         }
         // Add an extra lookup_cnt to prevent this child_inode from being
@@ -954,7 +982,7 @@ void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
     }
 
     if (allocated_nodeid == 0) {
-      allocated_nodeid = id_manager_->next_id();
+      allocated_nodeid = allocate_nodeid();
     }
 
     // P26 (P0-9) + P27 (P1-10): Enforce NodeTableBudget hard cap and catch
@@ -993,6 +1021,13 @@ void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
       increment_inode_lookupcnt(new_child_node, parent_inode->nodeid,
                                 oss_ent.name());
     }
+  }
+  // Re-anchor snapshot_mutation_epoch_ after inserting newly discovered
+  // children (add_child_node_directly increments name_mutation_epoch under the
+  // held parent_inode->inode_lock) so our own construction doesn't self-stale.
+  if (allow_list_attr_update) {
+    dh->record_snapshot_mutation_epoch(
+        parent_inode->name_mutation_epoch.load(std::memory_order_acquire));
   }
 }
 
@@ -1092,10 +1127,14 @@ int OssFs::refresh_dir_plus(DirInode *parent_inode, OssDirHandle *odh) {
   //    step 3.
   const uint64_t snap_ep =
       parent_inode->name_mutation_epoch.load(std::memory_order_acquire);
+  odh->capture_child_attr_tokens(parent_inode);
   if ((r = odh->refresh_dir(dirty_children)) != 0) {
     return r;
   }
   odh->record_snapshot_mutation_epoch(snap_ep);
+  odh->set_attributes_valid(
+      parent_inode->name_mutation_epoch.load(std::memory_order_acquire) ==
+      snap_ep);
 
   FAULT_INJECTION(FI_Readdir_Delay_Before_Construct, []() {
     std::this_thread::sleep_for(std::chrono::milliseconds(3000));
@@ -1150,10 +1189,25 @@ int OssFs::seek_dir_plus(DirInode *parent_inode, OssDirHandle *odh,
         auto ent = odh->get();
         while (ent && odh->telldir() < target_offset) {
           if (is_interrupted && is_interrupted(interrupted_ctx)) return -EINTR;
+          const bool fetching_page = odh->will_next_fetch_remote_page();
+          uint64_t next_snap_ep = 0;
+          if (fetching_page) {
+            next_snap_ep = parent_inode->name_mutation_epoch.load(
+                std::memory_order_acquire);
+            odh->capture_child_attr_tokens(parent_inode);
+          }
           bool need_construct = false;
           r = odh->next(&need_construct);
           if (r < 0) return r;
-          if (need_construct) construct_inodes_if_needed(parent_inode, odh);
+          if (need_construct) {
+            if (fetching_page) {
+              odh->record_snapshot_mutation_epoch(next_snap_ep);
+              odh->set_attributes_valid(
+                  parent_inode->name_mutation_epoch.load(
+                      std::memory_order_acquire) == next_snap_ep);
+            }
+            construct_inodes_if_needed(parent_inode, odh);
+          }
           odh->increment_fill_cnt();
           ent = odh->get();
         }
@@ -1186,6 +1240,13 @@ int OssFs::seek_dir_plus(DirInode *parent_inode, OssDirHandle *odh,
     }
 
     odh->increment_fill_cnt();
+    const bool fetching_page = odh->will_next_fetch_remote_page();
+    uint64_t next_snap_ep = 0;
+    if (fetching_page) {
+      next_snap_ep =
+          parent_inode->name_mutation_epoch.load(std::memory_order_acquire);
+      odh->capture_child_attr_tokens(parent_inode);
+    }
     bool need_construct_inodes = false;
     r = odh->next(&need_construct_inodes);
     if (r < 0) {
@@ -1195,6 +1256,12 @@ int OssFs::seek_dir_plus(DirInode *parent_inode, OssDirHandle *odh,
     }
 
     if (need_construct_inodes) {
+      if (fetching_page) {
+        odh->record_snapshot_mutation_epoch(next_snap_ep);
+        odh->set_attributes_valid(
+            parent_inode->name_mutation_epoch.load(std::memory_order_acquire) ==
+            next_snap_ep);
+      }
       construct_inodes_if_needed(parent_inode, odh);
     }
 
@@ -1265,23 +1332,37 @@ int OssFs::readdir_fill_plus(DirInode *parent_inode, OssDirHandle *odh,
                                            const struct stat *stbuf, off_t off),
                              void *filler_ctx,
                              std::unordered_set<std::string> *filled_names) {
+  if (odh->cursor_persist_failed()) return odh->cursor_persist_error();
   int r = 0;
+  // P45-8: Check snapshot_mutation_epoch against parent_inode's live
+  // name_mutation_epoch on normal forward pagination too, downgrading entries
+  // from a stale LIST snapshot to name-only (nodeid = 0, st_ino = TEMP_NODEID).
+  const uint64_t cur_dir_ep =
+      parent_inode->name_mutation_epoch.load(std::memory_order_acquire);
+  if (odh->snapshot_mutation_epoch() != 0 &&
+      odh->snapshot_mutation_epoch() != cur_dir_ep) {
+    odh->set_attributes_valid(false);
+  }
   auto dent = odh->get();
   while (dent) {
-    // Offset means the next one to fill, so +1 below is required!
-    // +3 here includes . and ..
-    r = remember_inode_if_needed_with_fill(parent_inode, dent->name_cstr(),
-                                           odh->telldir() + 3, odh, filler,
-                                           filler_ctx);
+    if (!odh->attributes_valid()) {
+      r = -ESTALE;
+    } else {
+      // Offset means the next one to fill, so +1 below is required!
+      // +3 here includes . and ..
+      r = remember_inode_if_needed_with_fill(parent_inode, dent->name_cstr(),
+                                             odh->telldir() + 3, odh, filler,
+                                             filler_ctx);
+    }
     if (r == 0) {
       // Filling succeeded.
       if (filled_names) filled_names->emplace(dent->name());
       odh->increment_fill_cnt();
     } else if (r == -ESTALE) {
       // P37-10 (TosFuse tos-readdir-visibility.md): Under NodeTableBudget
-      // exhaustion or transient stale child, degrade cleanly to a name-only
-      // READDIRPLUS entry (`nodeid = 0`, 0 entry/attr TTL) rather than silently
-      // dropping the file from `ls`!
+      // exhaustion, stale directory snapshot, or transient stale child,
+      // degrade cleanly to a name-only READDIRPLUS entry (`nodeid = 0`,
+      // 0 entry/attr TTL) rather than silently dropping the file from `ls`!
       struct stat name_only_st {};
       // P41-10 (ByteFuse kUnknownInode): Never leave dirent d_ino == 0 on
       // name-only READDIRPLUS fallback or libc readdir() silently skips the
@@ -1304,12 +1385,25 @@ int OssFs::readdir_fill_plus(DirInode *parent_inode, OssDirHandle *odh,
       return r;
     }
 
+    const bool fetching_page = odh->will_next_fetch_remote_page();
+    uint64_t next_snap_ep = 0;
+    if (fetching_page) {
+      next_snap_ep =
+          parent_inode->name_mutation_epoch.load(std::memory_order_acquire);
+      odh->capture_child_attr_tokens(parent_inode);
+    }
     bool need_construct_inodes = false;
     if ((r = odh->next(&need_construct_inodes)) != 1) {
       break;
     }
 
     if (need_construct_inodes) {
+      if (fetching_page) {
+        odh->record_snapshot_mutation_epoch(next_snap_ep);
+        odh->set_attributes_valid(
+            parent_inode->name_mutation_epoch.load(std::memory_order_acquire) ==
+            next_snap_ep);
+      }
       construct_inodes_if_needed(parent_inode, odh);
 
       FAULT_INJECTION(FI_Readdir_Delay_After_Construct_Inodes, []() {
@@ -1328,6 +1422,7 @@ int OssFs::readdir_fill(DirInode *parent_inode, OssDirHandle *odh,
                                       const char *name,
                                       const struct stat *stbuf, off_t off),
                         void *filler_ctx) {
+  if (odh->cursor_persist_failed()) return odh->cursor_persist_error();
   int r = 0;
   auto dent = odh->get();
   while (dent) {
@@ -1467,13 +1562,13 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
       if (need_delete_inode) {
         {
           RetainedReadEntry retained_ev;
-          if (overwrite_retention_.take(inode->nodeid, &retained_ev)) {
-            hidden_delete_queue_.enqueue(std::move(retained_ev.hidden_key));
+          if (sub_->overwrite_retention_.take(inode->nodeid, &retained_ev)) {
+            sub_->hidden_delete_queue_.enqueue(std::move(retained_ev.hidden_key));
           }
           if (inode->is_file()) {
             std::string hp =
                 static_cast<FileInode *>(inode)->take_promoted_hidden_path();
-            if (!hp.empty()) hidden_delete_queue_.enqueue(std::move(hp));
+            if (!hp.empty()) sub_->hidden_delete_queue_.enqueue(std::move(hp));
           }
         }
         if (mmap_node_table_) {
@@ -1554,13 +1649,13 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
     if (need_delete_inode) {
       {
         RetainedReadEntry retained_ev;
-        if (overwrite_retention_.take(inode->nodeid, &retained_ev)) {
-          hidden_delete_queue_.enqueue(std::move(retained_ev.hidden_key));
+        if (sub_->overwrite_retention_.take(inode->nodeid, &retained_ev)) {
+          sub_->hidden_delete_queue_.enqueue(std::move(retained_ev.hidden_key));
         }
         if (inode->is_file()) {
           std::string hp =
               static_cast<FileInode *>(inode)->take_promoted_hidden_path();
-          if (!hp.empty()) hidden_delete_queue_.enqueue(std::move(hp));
+          if (!hp.empty()) sub_->hidden_delete_queue_.enqueue(std::move(hp));
         }
       }
       if (mmap_node_table_) {
@@ -1729,9 +1824,9 @@ void OssFs::persist_mmap_inode(const Inode *inode, bool unlinked_override) {
   rec.unlinked = unlinked_override || inode->is_hidden.load(std::memory_order_acquire);
   rec.name = inode->name;
   (void)mmap_node_table_->upsert_node(rec, /*sync_wal=*/false);
-  if (global_meta_store_ && inode->nodeid + 1 > 2) {
-    (void)global_meta_store_->commit_nodeid_upper_bound(inode->nodeid + 1);
-  }
+  // P47-1: NodeID high-water persistence is handled in batches by
+  // PersistentNodeIdManager inside allocate_nodeid(), eliminating per-inode
+  // synchronous msync(MS_SYNC) on GlobalMetaStore.
 }
 
 void OssFs::persist_mmap_inode_refs(const Inode *inode) {
@@ -1858,6 +1953,7 @@ bool OssFs::exists_in_staged_cache(uint64_t parent_nodeid,
 
 int OssFs::init() {
   srand(time(nullptr));
+  configure_write_buffer_hard_limit();
 
   transmission_control_th_ =
       new std::thread(&OssFs::transmission_control, this);
@@ -2325,7 +2421,7 @@ int OssFs::rename_file(std::string_view old_path, std::string_view new_path,
     if (get_obj_store_direct()->consume_last_rename_etag(new_path,
                                                          &copied_etag) &&
         !copied_etag.empty()) {
-      rename_copy_etag_handoff_.publish(new_path, copied_etag);
+      sub_->rename_copy_etag_handoff_.publish(new_path, copied_etag);
     }
   }
   return r;

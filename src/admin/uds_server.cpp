@@ -26,14 +26,257 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <sstream>
+#include <vector>
 
 #include "common/logger.h"
 #include "common/utils.h"
 
 namespace OssFileSystem {
 namespace Admin {
+
+ControlAdmissionGate &ControlAdmissionGate::global() {
+  static ControlAdmissionGate gate;
+  return gate;
+}
+
+bool ControlAdmissionGate::is_exempt_endpoint(
+    std::string_view endpoint_or_action) {
+  auto q = endpoint_or_action.find('?');
+  if (q != std::string_view::npos) {
+    endpoint_or_action = endpoint_or_action.substr(0, q);
+  }
+  return endpoint_or_action == "/metrics" ||
+         endpoint_or_action == "/healthz" ||
+         endpoint_or_action == "/readyz" ||
+         endpoint_or_action == "cd-status" ||
+         endpoint_or_action == "ping";
+}
+
+int ControlAdmissionGate::errno_to_http_status(int rc) {
+  if (rc == 0) return 200;
+  if (rc == -EBUSY) return 409;
+  if (rc == -EAGAIN) return 429;
+  if (rc == -ESHUTDOWN) return 503;
+  return 500;
+}
+
+void ControlAdmissionGate::set_max_inflight(size_t max_inflight) {
+  std::lock_guard<std::mutex> lk(mu_);
+  max_inflight_ = (max_inflight > 0) ? max_inflight : 1;
+}
+
+size_t ControlAdmissionGate::max_inflight() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return max_inflight_;
+}
+
+int ControlAdmissionGate::try_acquire(std::string_view endpoint_or_action,
+                                      std::string_view mount_key, bool mutating,
+                                      Lease *lease_out) {
+  if (lease_out) lease_out->release();
+  std::lock_guard<std::mutex> lk(mu_);
+  if (is_exempt_endpoint(endpoint_or_action)) {
+    ++exempt_total_;
+    if (lease_out) {
+      *lease_out = Lease(this, std::string(), false, false);
+    }
+    return 0;
+  }
+  if (fenced_ && mutating) {
+    ++rejected_fenced_total_;
+    return -ESHUTDOWN;
+  }
+  if (active_inflight_ >= max_inflight_) {
+    ++rejected_inflight_total_;
+    return -EAGAIN;
+  }
+  std::string mkey(mount_key);
+  if (mutating && !mkey.empty()) {
+    if (inflight_mounts_.count(mkey) != 0) {
+      ++rejected_busy_total_;
+      return -EBUSY;
+    }
+    inflight_mounts_.insert(mkey);
+  }
+  ++active_inflight_;
+  if (mutating) ++active_mutating_;
+  ++admitted_total_;
+  if (lease_out) {
+    *lease_out = Lease(this, std::move(mkey), mutating, true);
+  }
+  return 0;
+}
+
+void ControlAdmissionGate::release_lease(const std::string &mount_key,
+                                         bool mutating, bool counted_inflight) {
+  if (!counted_inflight) return;
+  bool should_notify = false;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (active_inflight_ > 0) --active_inflight_;
+    if (mutating) {
+      if (active_mutating_ > 0) --active_mutating_;
+      if (!mount_key.empty()) inflight_mounts_.erase(mount_key);
+    }
+    should_notify = (active_inflight_ == 0 || active_mutating_ == 0);
+  }
+  if (should_notify) {
+    drain_cv_.notify_all();
+  }
+}
+
+void ControlAdmissionGate::fence() {
+  std::lock_guard<std::mutex> lk(mu_);
+  fenced_ = true;
+}
+
+void ControlAdmissionGate::unfence() {
+  std::lock_guard<std::mutex> lk(mu_);
+  fenced_ = false;
+}
+
+bool ControlAdmissionGate::is_fenced() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return fenced_;
+}
+
+bool ControlAdmissionGate::wait_drained(uint64_t timeout_ms) {
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeout_ms);
+  std::unique_lock<std::mutex> lk(mu_);
+  while (active_inflight_ > 0 || active_mutating_ > 0) {
+    if (timeout_ms == 0) return false;
+    auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return false;
+    if (photon::CURRENT != nullptr) {
+      uint64_t rem_us = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(deadline - now)
+              .count());
+      uint64_t sleep_us = std::min<uint64_t>(rem_us, 1000ULL);
+      lk.unlock();
+      photon::thread_usleep(std::max<uint64_t>(1ULL, sleep_us));
+      lk.lock();
+    } else {
+      drain_cv_.wait_until(lk, deadline, [this]() {
+        return active_inflight_ == 0 && active_mutating_ == 0;
+      });
+    }
+  }
+  return true;
+}
+
+ControlAdmissionGate::Stats ControlAdmissionGate::stats() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  Stats s;
+  s.active_inflight = active_inflight_;
+  s.active_mutating = active_mutating_;
+  s.max_inflight = max_inflight_;
+  s.fenced = fenced_;
+  s.admitted_total = admitted_total_;
+  s.exempt_total = exempt_total_;
+  s.rejected_busy_total = rejected_busy_total_;
+  s.rejected_inflight_total = rejected_inflight_total_;
+  s.rejected_fenced_total = rejected_fenced_total_;
+  return s;
+}
+
+void ControlAdmissionGate::reset_for_test() {
+  std::lock_guard<std::mutex> lk(mu_);
+  max_inflight_ = kDefaultMaxInflight;
+  active_inflight_ = 0;
+  active_mutating_ = 0;
+  fenced_ = false;
+  inflight_mounts_.clear();
+  admitted_total_ = 0;
+  exempt_total_ = 0;
+  rejected_busy_total_ = 0;
+  rejected_inflight_total_ = 0;
+  rejected_fenced_total_ = 0;
+}
+
+namespace {
+
+void classify_uds_control_op(std::string_view action, std::string_view param,
+                             bool *mutating_out, std::string *mount_key_out) {
+  *mutating_out = false;
+  mount_key_out->clear();
+  auto first_tokens = [](std::string_view sv, size_t limit) {
+    std::vector<std::string> toks;
+    std::istringstream iss{std::string(sv)};
+    std::string tok;
+    while (toks.size() < limit && (iss >> tok)) {
+      toks.push_back(std::move(tok));
+    }
+    return toks;
+  };
+  if (action == "cd-premount" || action == "cd-switch-backend" ||
+      action == "cd-recover-mounts") {
+    *mutating_out = true;
+    auto toks = first_tokens(param, 1);
+    *mount_key_out = toks.empty() ? std::string("__default__") : toks[0];
+    return;
+  }
+  if (action == "mountpoint") {
+    auto toks = first_tokens(param, 2);
+    if (!toks.empty() &&
+        (toks[0] == "preflush" || toks[0] == "update_opt")) {
+      *mutating_out = true;
+      *mount_key_out =
+          (toks.size() >= 2) ? toks[1] : std::string("__default__");
+    }
+    return;
+  }
+  if (action == "cd-qos") {
+    auto toks = first_tokens(param, 1);
+    if (!toks.empty() && (toks[0] == "set" || toks[0] == "reset")) {
+      *mutating_out = true;
+    }
+    return;
+  }
+  if (action == "cd-flags") {
+    auto toks = first_tokens(param, 1);
+    if (!toks.empty() && toks[0] == "set") {
+      *mutating_out = true;
+    }
+    return;
+  }
+  if (action == "cd-accesslog") {
+    auto toks = first_tokens(param, 1);
+    if (!toks.empty() &&
+        (toks[0] == "enable" || toks[0] == "on" || toks[0] == "disable" ||
+         toks[0] == "off" || toks[0] == "clear" || toks[0] == "file")) {
+      *mutating_out = true;
+    }
+    return;
+  }
+  if (action == "cd-failpoint") {
+    auto toks = first_tokens(param, 1);
+    if (!toks.empty() && (toks[0] == "set" || toks[0] == "clear")) {
+      *mutating_out = true;
+    }
+    return;
+  }
+  if (action == "cd-mem-prof") {
+    auto toks = first_tokens(param, 1);
+    if (!toks.empty() &&
+        (toks[0] == "start" || toks[0] == "on" || toks[0] == "stop" ||
+         toks[0] == "off" || toks[0] == "dump")) {
+      *mutating_out = true;
+    }
+    return;
+  }
+  if (action == "cd-mem-purge" || action == "set-log-level" ||
+      action == "set-metrics" || action == "lock-clear" || action == "warmup") {
+    *mutating_out = true;
+    return;
+  }
+}
+
+}  // namespace
 
 static const uint32_t kUdsRecvSize = 1024;
 static const uint32_t kUdsMessageLengthSize = 10;
@@ -292,7 +535,26 @@ static int uds_connection_handler(UdsHandlerContext *ctx,
   }
 
   sock->timeout(compute_uds_read_timeout_us(action));
-  std::string output = ctx->process(action, param);
+  bool is_mutating = false;
+  std::string mount_key;
+  classify_uds_control_op(action, param, &is_mutating, &mount_key);
+  ControlAdmissionGate::Lease admission_lease;
+  int admit_rc = ControlAdmissionGate::global().try_acquire(
+      action, mount_key, is_mutating, &admission_lease);
+  std::string output;
+  if (admit_rc != 0) {
+    const int http_st = ControlAdmissionGate::errno_to_http_status(admit_rc);
+    const char *reason = (admit_rc == -EBUSY)
+                             ? "mount busy"
+                             : ((admit_rc == -ESHUTDOWN)
+                                    ? "control plane fenced for upgrade"
+                                    : "control plane overloaded");
+    output = std::string("{\"ok\":false,\"error\":\"") + std::string(reason) +
+             "\",\"errno\":" + std::to_string(-admit_rc) +
+             ",\"http_status\":" + std::to_string(http_st) + "}";
+  } else {
+    output = ctx->process(action, param);
+  }
   if (line_protocol) {
     if (output.empty() || output.back() != '\n') output.push_back('\n');
     (void)send_exact(sock, output.data(), output.size());

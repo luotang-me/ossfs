@@ -17,6 +17,7 @@
 #pragma once
 
 #include <photon/thread/timer.h>
+#include <sys/stat.h>
 
 #include <condition_variable>
 #include <deque>
@@ -26,21 +27,14 @@
 #include <shared_mutex>
 #include <unordered_map>
 
-#include "async_continuation_path_lock.h"
 #include "async_task.h"
 #include "attr_cache.h"
 #include "bg_vcpu_env.h"
-#include "mmap_node_table.h"
 #include "common/access_log.h"
-#include "common/async_path_lock.h"
 #include "common/compact_etag.h"
 #include "common/fault_injector.h"
 #include "common/filesystem.h"
 #include "common/op_amplification.h"
-#include "common/oplog_persist_engine.h"
-#include "common/ops_self_heal.h"
-#include "common/persist_slot_table.h"
-#include "common/persisted_dir_cursor.h"
 #include "common/remote_fast_fail.h"
 #include "common/logger.h"
 #include "common/lru_map.h"
@@ -48,16 +42,8 @@
 #include "dir.h"
 #include "fs/id_manager.h"
 #include "dir_name_cache.h"
-#include "hidden_namespace.h"
 #include "inode.h"
-#include "node_table_budget.h"
-#include "premount_guard.h"
-#include "oss/clouddrive/cd_hardlink.h"
-#include "oss/clouddrive/cd_meta_writeback.h"
-#include "xattr_cache.h"
-#include "negative_cache.h"
 #include "shared_data_pool.h"
-#include "staged_inode_cache.h"
 #include "test/class_declarations.h"
 
 // Call obj_store's methods in background threads (OSS) or directly in the
@@ -149,8 +135,40 @@
 
 namespace OssFileSystem {
 
+namespace clouddrive {
+class SymlinkSplitEpochFence;
+class DirectoryNlinkTracker;
+}  // namespace clouddrive
+
 class HdfsFileHandle;
 class IFuseTransport;
+class StagedInodeCache;
+class NegativeCache;
+class MmapNodeTable;
+struct DoneOplogResultEntry;
+class GlobalMetaStore;
+class PersistentNodeIdManager;
+class OpLogStore;
+class PersistedDirCursorStore;
+struct PersistedDirCursorRecord;
+class MmapPersistSlotTable;
+class PreMountGuardFs;
+class AsyncContinuationPathLock;
+struct ContinuationLockTarget;
+class ContinuationScopedGrant;
+class AsyncPathLockTable;
+class XAttrCache;
+class MountHiddenNamespace;
+class OverwriteRetentionTable;
+struct RetainedReadEntry;
+class UnlinkIntentJournal;
+class HiddenDeleteQueue;
+class RenameCopyEtagHandoff;
+class ParentDirMetaCoalescer;
+enum class NodeAdmissionClass : uint8_t;
+struct NodeBudgetReservation;
+class NodeAdmissionQueue;
+class NodeTableReclaimer;
 
 enum class CacheType : uint8_t {
   // kFhCache mode binds memory cache data to file handles.
@@ -273,6 +291,9 @@ struct OssFsOptions {
   std::string mountpoint;
 
   uint64_t mempool_purge_interval_ms = 5000;
+  // P45-10: Optional hard cap (in bytes) for SharedDataBufferPool write buffers
+  // (0 = unlimited for backwards compatibility).
+  uint64_t write_buffer_hard_limit_bytes = 0;
   bool fuse_notify_store = false;
 };
 
@@ -318,12 +339,8 @@ class OssFs : public IFileSystemFuseLL {
 
   int open(uint64_t nodeid, int flags, void **fh,
            bool *keep_page_cache) override;
-  uint64_t snapshot_symlink_node_epoch(uint64_t nodeid) const override {
-    return symlink_split_epochs_.read_begin(nodeid);
-  }
-  uint64_t snapshot_symlink_global_epoch() const override {
-    return symlink_split_epochs_.read_begin_global();
-  }
+  uint64_t snapshot_symlink_node_epoch(uint64_t nodeid) const override;
+  uint64_t snapshot_symlink_global_epoch() const override;
   int open_with_symlink_epoch(uint64_t nodeid, int flags, void **fh,
                               bool *keep_page_cache,
                               uint64_t entry_node_sym_epoch,
@@ -445,30 +462,49 @@ class OssFs : public IFileSystemFuseLL {
                            size_t initial_slots = 256);
   MmapNodeTable *mmap_node_table() { return mmap_node_table_.get(); }
   GlobalMetaStore *global_meta_store() { return global_meta_store_.get(); }
+  PersistentNodeIdManager *persistent_nodeid_manager() {
+    return persistent_nodeid_mgr_.get();
+  }
   OpLogStore *oplog_store() { return oplog_store_.get(); }
   PersistedDirCursorStore *dir_cursor_store() { return dir_cursor_store_.get(); }
-  PreMountGuardFs &premount_guard() { return premount_guard_; }
-  AsyncContinuationPathLock &async_path_lock() { return async_path_lock_; }
+  // P47-3: Directory cursor persistence & hot-upgrade/crash restore hooks.
+  int persist_dir_cursor(const PersistedDirCursorRecord &rec);
+  bool export_dir_cursor_for_handle(
+      void *dh, PersistedDirCursorRecord *out) const;
+  bool restore_dir_cursor_for_handle(
+      void *dh, const PersistedDirCursorRecord &rec);
+  std::vector<PersistedDirCursorRecord> export_open_dir_cursors()
+      const;
+  size_t restore_open_dir_cursors(
+      const std::vector<PersistedDirCursorRecord> &cursors,
+      std::unordered_map<uint64_t, void *> *restored_handles_out = nullptr);
+  std::vector<PersistedDirCursorRecord> take_recovered_dir_cursors();
+  PreMountGuardFs &premount_guard();
+  AsyncContinuationPathLock &async_path_lock();
   bool dedup_fuse_oplog_lookup(uint64_t fuse_unique, uint32_t opcode,
-                               DoneOplogMap::ResultEntry *out);
+                               DoneOplogResultEntry *out,
+                               uint32_t slot_id = 0);
   int record_fuse_oplog_ready(uint64_t fuse_unique, uint32_t opcode,
                               uint64_t nodeid = 0, uint64_t generation = 0,
-                              uint32_t *slot_out = nullptr);
+                              uint32_t *slot_out = nullptr,
+                              uint32_t slot_id = 0);
   void record_fuse_oplog_done(uint64_t fuse_unique, uint32_t opcode,
                               int32_t err, uint64_t nodeid,
                               uint64_t generation = 0,
-                              uint32_t slot_hint = UINT32_MAX);
+                              uint32_t slot_hint = UINT32_MAX,
+                              uint32_t slot_id = 0);
   void mark_fuse_oplog_reclaimable(uint64_t fuse_unique, uint32_t opcode,
-                                   uint32_t slot_hint = UINT32_MAX);
+                                   uint32_t slot_hint = UINT32_MAX,
+                                   uint32_t slot_id = 0);
   void persist_mmap_inode(const Inode *inode, bool unlinked_override = false);
   void persist_mmap_inode_refs(const Inode *inode);
   void persist_mmap_remove_inode(uint64_t nodeid);
-  AsyncContinuationPathLock::ParentResolver make_continuation_parent_resolver();
-  AsyncContinuationPathLock::GenerationResolver
-  make_continuation_gen_resolver();
+  std::function<bool(uint64_t, uint64_t *, std::string *)>
+  make_continuation_parent_resolver();
+  std::function<bool(uint64_t, uint64_t *)> make_continuation_gen_resolver();
   int acquire_continuation_path_lock(
-      const std::vector<AsyncContinuationPathLock::LockTarget> &targets,
-      std::unique_ptr<AsyncContinuationPathLock::ScopedGrant> *grant_out);
+      const std::vector<ContinuationLockTarget> &targets,
+      std::unique_ptr<ContinuationScopedGrant> *grant_out);
 
   // 3FS-style background periodic flush of dirty open file handles.
   // Uses non-blocking try_to_lock per inode so active foreground writes are
@@ -522,39 +558,32 @@ class OssFs : public IFileSystemFuseLL {
   uint64_t xattr_empty_fastpath_hits() const {
     return xattr_empty_fastpath_hits_.load(std::memory_order_relaxed);
   }
-  XAttrCache::Stats xattr_cache_stats() const { return xattr_cache_.stats(); }
+  XAttrCache &xattr_cache();
+  const XAttrCache &xattr_cache() const;
   uint64_t dir_name_cache_negative_hits() const {
     return dir_name_cache_negative_hits_.load(std::memory_order_relaxed);
   }
-  const MountHiddenNamespace &hidden_namespace() const { return hidden_ns_; }
+  const MountHiddenNamespace &hidden_namespace() const;
   void set_shutdown_requests_drained(bool drained) {
     shutdown_caller_requests_drained_.store(drained, std::memory_order_release);
   }
   bool shutdown_requests_drained() const {
     return shutdown_caller_requests_drained_.load(std::memory_order_acquire);
   }
-  OverwriteRetentionTable &overwrite_retention() { return overwrite_retention_; }
-  UnlinkIntentJournal &unlink_intent_journal() { return unlink_intent_journal_; }
+  OverwriteRetentionTable &overwrite_retention();
+  UnlinkIntentJournal &unlink_intent_journal();
   uint64_t preupload_mount_id() const { return preupload_mount_id_; }
   int flush_pending_file_metadata_locked(FileInode *fi,
                                          const std::string &path);
 
-  clouddrive::SymlinkSplitEpochFence &symlink_split_epochs() {
-    return symlink_split_epochs_;
-  }
-  HiddenDeleteQueue &hidden_delete_queue() { return hidden_delete_queue_; }
-  RenameCopyEtagHandoff &rename_copy_etag_handoff() {
-    return rename_copy_etag_handoff_;
-  }
-  NodeAdmissionQueue &node_admission_queue() { return node_admission_queue_; }
-  AsyncPathLockTable &async_path_locks() { return async_path_locks_; }
-  NodeTableReclaimer &node_reclaimer() { return node_reclaimer_; }
-  ParentDirMetaCoalescer &parent_meta_coalescer() {
-    return parent_meta_coalescer_;
-  }
-  clouddrive::DirectoryNlinkTracker &dir_nlink_tracker() {
-    return dir_nlink_tracker_;
-  }
+  clouddrive::SymlinkSplitEpochFence &symlink_split_epochs();
+  HiddenDeleteQueue &hidden_delete_queue();
+  RenameCopyEtagHandoff &rename_copy_etag_handoff();
+  NodeAdmissionQueue &node_admission_queue();
+  AsyncPathLockTable &async_path_locks();
+  NodeTableReclaimer &node_reclaimer();
+  ParentDirMetaCoalescer &parent_meta_coalescer();
+  clouddrive::DirectoryNlinkTracker &dir_nlink_tracker();
 
   // P30 (P1): OOM-safe pre-allocated release cleanup plan
   // (`PrepareUnclaimedRelease`) reserving fixed storage before taking teardown
@@ -581,9 +610,7 @@ class OssFs : public IFileSystemFuseLL {
       return false;
     }
   }
-  bool init_unlink_intent_journal(const std::string &path) {
-    return unlink_intent_journal_.open(path);
-  }
+  bool init_unlink_intent_journal(const std::string &path);
   size_t drain_hidden_deletes_once();
   size_t replay_unlink_intent_journal_once();
   double consume_lookup_negative_ttl_clamp_sec() const override {
@@ -692,38 +719,14 @@ class OssFs : public IFileSystemFuseLL {
   }
 
  private:
+  uint64_t allocate_nodeid();
   bool reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
                             NodeBudgetReservation *res_out);
   bool ensure_hidden_namespace_dir_ready();
 
   void add_new_inode_to_global_map(Inode *inode,
-                                   NodeBudgetReservation *res = nullptr) {
-    bool inserted = global_inodes_map_.emplace(inode->nodeid, inode).second;
-    if (inserted) {
-      if (res && res->active) {
-        NodeTableBudget::global().commit_pending(res);
-      } else {
-        NodeTableBudget::global().account_added(
-            1, sizeof(FileInode) + inode->name.size() + 64);
-      }
-    } else {
-      if (res && res->active) {
-        NodeTableBudget::global().cancel_pending(res);
-      }
-      global_inodes_map_[inode->nodeid] = inode;
-    }
-  }
-
-  void remove_inode_from_global_map(uint64_t nodeid) {
-    auto it = global_inodes_map_.find(nodeid);
-    if (it != global_inodes_map_.end()) {
-      uint64_t est = sizeof(FileInode) +
-                     (it->second ? it->second->name.size() : 0) + 64;
-      global_inodes_map_.erase(it);
-      NodeTableBudget::global().release_active(1, est);
-      (void)node_admission_queue_.on_capacity_released();
-    }
-  }
+                                   NodeBudgetReservation *res = nullptr);
+  void remove_inode_from_global_map(uint64_t nodeid);
 
   void increment_inode_lookupcnt(Inode *inode, uint64_t parent_nodeid,
                                  std::string_view name);
@@ -915,6 +918,52 @@ class OssFs : public IFileSystemFuseLL {
   void prepare_retained_detached_meta(Inode *inode,
                                       const std::string &full_path,
                                       bool local_only = false);
+  // P45-9: Overlay live backing staging_fd stat onto `stbuf` while an
+  // exclusive write-passthrough handle owns staging_fd (including detached
+  // open-unlinked inodes). Caller holds at least shared inode_lock.
+  bool overlay_write_passthrough_stat(const Inode *inode,
+                                      struct stat *stbuf) const {
+    if (!inode || !stbuf || !inode->is_file() ||
+        write_mode() != WriteMode::Random) {
+      return false;
+    }
+    const auto *fi = static_cast<const FileInode *>(inode);
+    if (fi->rw_ctx == nullptr || !fi->rw_ctx->write_passthrough_active ||
+        fi->rw_ctx->staging_fd < 0) {
+      return false;
+    }
+    struct stat bst {};
+    if (::fstat(fi->rw_ctx->staging_fd, &bst) != 0) {
+      return false;
+    }
+    stbuf->st_size = bst.st_size;
+    stbuf->st_blocks = bst.st_blocks;
+    stbuf->st_mtim = bst.st_mtim;
+    if (bst.st_ctim.tv_sec > stbuf->st_ctim.tv_sec ||
+        (bst.st_ctim.tv_sec == stbuf->st_ctim.tv_sec &&
+         bst.st_ctim.tv_nsec > stbuf->st_ctim.tv_nsec)) {
+      stbuf->st_ctim = bst.st_ctim;
+    }
+    return true;
+  }
+  // P45-9: Pre-RPC slot reservation over OverwriteRetentionTable's 128-slot cap
+  // so bursty overwrites / lookup-pinned unlinks never waste remote rename +
+  // delete RPCs when the retention budget is full.
+  bool try_reserve_overwrite_retention_slot();
+  void release_overwrite_retention_slot();
+  bool commit_overwrite_retention_slot(RetainedReadEntry entry,
+                                       bool *reserved_flag);
+  // P45-10: Apply optional write_buffer_hard_limit_bytes to data_buffers_.
+  void configure_write_buffer_hard_limit() {
+    if (!data_buffers_ || options_.write_buffer_hard_limit_bytes == 0 ||
+        data_buffers_->block_size() == 0) {
+      return;
+    }
+    const size_t blk_sz = data_buffers_->block_size();
+    const size_t limit_blocks = std::max<size_t>(
+        1, (options_.write_buffer_hard_limit_bytes + blk_sz - 1) / blk_sz);
+    data_buffers_->set_write_hard_limit_blocks(limit_blocks);
+  }
   int rename_file(std::string_view oldpath, std::string_view newpath,
                   bool dst_exists);
   int rename_dir(std::string_view oldpath, std::string_view newpath,
@@ -1244,28 +1293,24 @@ class OssFs : public IFileSystemFuseLL {
     thread_local double clamp = -1.0;
     return clamp;
   }
-  XAttrCache xattr_cache_;
-  MountHiddenNamespace hidden_ns_;
+  struct Subsystems;
+  std::unique_ptr<Subsystems> sub_;
   std::atomic<bool> hidden_ns_dir_ready_{false};
   std::atomic<bool> unlink_journal_replayed_{false};
   std::atomic<bool> shutdown_caller_requests_drained_{true};
-  OverwriteRetentionTable overwrite_retention_;
-  UnlinkIntentJournal unlink_intent_journal_;
-  HiddenDeleteQueue hidden_delete_queue_;
+  std::mutex overwrite_retention_res_mu_;
+  size_t overwrite_retention_reserved_ = 0;
   uint64_t preupload_mount_id_ = IdlePreuploadScheduler::next_mount_id();
-  clouddrive::SymlinkSplitEpochFence symlink_split_epochs_;
-  RenameCopyEtagHandoff rename_copy_etag_handoff_;
-  NodeAdmissionQueue node_admission_queue_{&NodeTableBudget::global()};
-  AsyncPathLockTable async_path_locks_;
-  NodeTableReclaimer node_reclaimer_{&NodeTableBudget::global()};
-  ParentDirMetaCoalescer parent_meta_coalescer_;
-  clouddrive::DirectoryNlinkTracker dir_nlink_tracker_;
   std::unique_ptr<MmapNodeTable> mmap_node_table_;
   std::unique_ptr<GlobalMetaStore> global_meta_store_;
+  std::unique_ptr<PersistentNodeIdManager> persistent_nodeid_mgr_;
   std::unique_ptr<OpLogStore> oplog_store_;
   std::unique_ptr<PersistedDirCursorStore> dir_cursor_store_;
-  PreMountGuardFs premount_guard_;
-  AsyncContinuationPathLock async_path_lock_;
+  std::string posix_lock_persist_path_;
+  mutable std::mutex dir_handles_mu_;
+  std::atomic<uint64_t> next_dir_fh_id_{1};
+  std::unordered_map<uint64_t, OssDirHandle *> dir_handles_by_id_;
+  std::unordered_map<uint64_t, OssDirHandle *> dir_handles_by_raw_fh_;
   std::atomic<uint64_t> link_unsupported_log_count_{0};
   std::atomic<bool> mount_saw_security_capability_xattr_{false};
   std::atomic<uint64_t> staging_quota_charged_{0};

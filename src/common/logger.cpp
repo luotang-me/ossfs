@@ -100,7 +100,7 @@ class BaseLogOutput : public ILogOutput {
     }
   }
   virtual int get_log_file_fd() override {
-    return log_file_fd;
+    return __atomic_load_n(&log_file_fd, __ATOMIC_ACQUIRE);
   }
   virtual uint64_t set_throttle(uint64_t t = -1) override {
     throttle.store(t, std::memory_order_relaxed);
@@ -290,7 +290,7 @@ class LogOutputFile final : public BaseLogOutput {
   }
 
   void write(int level, const char *begin, const char *end) override {
-    if (log_file_fd < 0) return;
+    if (__atomic_load_n(&log_file_fd, __ATOMIC_ACQUIRE) < 0) return;
     if (!throttle_allow()) return;
     const size_t length = (end > begin) ? static_cast<size_t>(end - begin) : 0;
     if (length == 0) return;
@@ -329,12 +329,10 @@ class LogOutputFile final : public BaseLogOutput {
     }
   }
 
-  void log_output_file_setting(int fd) {
-    if (fd < 0) return;
-    stop_async_flusher();
+  void log_output_file_setting_locked(int fd) {
     if (log_file_fd > 2 && log_file_fd != fd) close(log_file_fd);
 
-    log_file_fd = fd;
+    __atomic_store_n(&log_file_fd, fd, __ATOMIC_RELEASE);
     off_t end_off = ::lseek(fd, 0, SEEK_END);
     log_file_size.store(end_off > 0 ? static_cast<uint64_t>(end_off) : 0ULL);
     free(log_file_name);
@@ -342,18 +340,31 @@ class LogOutputFile final : public BaseLogOutput {
     log_file_size_limit = 0;
   }
 
+  void log_output_file_setting(int fd) {
+    if (fd < 0) return;
+    // P47-9: Stop async flusher OUTSIDE io_mu_ (avoiding join deadlock), then
+    // hold io_mu_ across FD swap and log_file_name mutation so concurrent
+    // write_direct_batch() calls never race on closed FDs or freed pointers.
+    stop_async_flusher();
+    std::lock_guard<std::mutex> iolk(io_mu_);
+    log_output_file_setting_locked(fd);
+  }
+
   int log_output_file_setting(const char *fn, uint64_t rotate_limit,
                               int max_log_files, bool is_default) {
     int fd = fopen(fn);
     if (fd < 0) return -1;
 
-    log_output_file_setting(fd);
-    free(log_file_name);
-    log_file_name = strdup(fn);
-    log_file_size_limit = max(rotate_limit, (uint64_t)(1024 * 1024));
-    log_file_max_cnt = static_cast<unsigned int>(std::max(1, max_log_files));
-    reopen_backoff_until_ns.store(0, std::memory_order_relaxed);
-    is_default_log_dir = is_default;
+    stop_async_flusher();
+    {
+      std::lock_guard<std::mutex> iolk(io_mu_);
+      log_output_file_setting_locked(fd);
+      log_file_name = strdup(fn);
+      log_file_size_limit = max(rotate_limit, (uint64_t)(1024 * 1024));
+      log_file_max_cnt = static_cast<unsigned int>(std::max(1, max_log_files));
+      reopen_backoff_until_ns.store(0, std::memory_order_relaxed);
+      is_default_log_dir = is_default;
+    }
     start_async_flusher();
     return 0;
   }
@@ -427,15 +438,20 @@ class LogOutputFile final : public BaseLogOutput {
   }
 
   int log_output_file_close() {
+    // P47-9: Join async flusher before locking io_mu_ to avoid deadlock, then
+    // guard FD close + buffer free under io_mu_ against concurrent writers.
     stop_async_flusher();
+    std::lock_guard<std::mutex> iolk(io_mu_);
     if (log_file_fd < 0) {
       errno = EALREADY;
       return -1;
     }
-    close(log_file_fd);
-    log_file_fd = -1;
+    int fd_to_close = log_file_fd;
+    __atomic_store_n(&log_file_fd, -1, __ATOMIC_RELEASE);
+    close(fd_to_close);
     free(log_file_name);
     log_file_name = nullptr;
+    log_file_size_limit = 0;
     return 0;
   }
 };

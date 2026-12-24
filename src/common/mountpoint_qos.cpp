@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <thread>
+#include <unordered_map>
 
 #include "common/logger.h"
 #include "common/op_hang_monitor.h"
@@ -39,6 +40,51 @@ MountpointQosController::MountpointQosController() {
 MountpointQosController &MountpointQosController::global() {
   static MountpointQosController inst;
   return inst;
+}
+
+namespace {
+struct MountQosRegistry {
+  std::mutex mu;
+  std::unordered_map<std::string, std::shared_ptr<MountpointQosController>>
+      mounts;
+};
+
+MountQosRegistry &mount_qos_registry() {
+  static MountQosRegistry reg;
+  return reg;
+}
+}  // namespace
+
+std::shared_ptr<MountpointQosController> MountpointQosController::for_mount(
+    const std::string &mount_id) {
+  if (mount_id.empty()) {
+    return std::shared_ptr<MountpointQosController>(
+        &global(), [](MountpointQosController *) {});
+  }
+  auto &reg = mount_qos_registry();
+  std::lock_guard<std::mutex> lk(reg.mu);
+  auto &sp = reg.mounts[mount_id];
+  if (!sp) {
+    sp = std::make_shared<MountpointQosController>();
+  }
+  return sp;
+}
+
+void MountpointQosController::remove_mount(const std::string &mount_id) {
+  if (mount_id.empty()) return;
+  auto &reg = mount_qos_registry();
+  std::shared_ptr<MountpointQosController> victim;
+  {
+    std::lock_guard<std::mutex> lk(reg.mu);
+    auto it = reg.mounts.find(mount_id);
+    if (it != reg.mounts.end()) {
+      victim = std::move(it->second);
+      reg.mounts.erase(it);
+    }
+  }
+  if (victim) {
+    victim->stop();
+  }
 }
 
 const char *MountpointQosController::dim_name(Dim d) {
@@ -96,6 +142,7 @@ void MountpointQosController::configure(Dim d, uint64_t rate_per_sec,
   const size_t idx = static_cast<size_t>(d);
   if (idx >= kNumDims) return;
   auto &b = buckets_[idx];
+  std::lock_guard<std::mutex> lk(b.mu);
   const uint64_t prev_rate = b.rate_per_sec.load(std::memory_order_acquire);
   // P42-4: Enforce minimum 2 MiB auto-burst floor on data bandwidth buckets
   // (when burst==0) so 1-2 MiB reads/writes never hit oversized bypass or
@@ -116,12 +163,8 @@ void MountpointQosController::configure(Dim d, uint64_t rate_per_sec,
     // P38-6: When re-configuring an already-active QoS bucket, clamp existing
     // tokens to the new burst ceiling instead of gifting a fresh free burst.
     uint64_t cur = b.tokens.load(std::memory_order_relaxed);
-    while (cur > eff_burst) {
-      if (b.tokens.compare_exchange_weak(cur, eff_burst,
-                                         std::memory_order_release,
-                                         std::memory_order_relaxed)) {
-        break;
-      }
+    if (cur > eff_burst) {
+      b.tokens.store(eff_burst, std::memory_order_release);
     }
   } else {
     // Initial enable (or disable -> 0): seed bucket with initial burst (capped
@@ -144,6 +187,58 @@ void MountpointQosController::configure(Dim d, uint64_t rate_per_sec,
   } else {
     active_mask_.fetch_and(~bit, std::memory_order_release);
   }
+}
+
+void MountpointQosController::set_base_config(Dim d, uint64_t rate_per_sec,
+                                              uint64_t burst) {
+  const size_t idx = static_cast<size_t>(d);
+  if (idx >= kNumDims) return;
+  {
+    std::lock_guard<std::mutex> lk(base_cfg_mu_);
+    base_configs_[idx] = DimConfig{rate_per_sec, burst};
+  }
+  configure(d, rate_per_sec, burst);
+}
+
+void MountpointQosController::set_base_config(
+    const std::array<DimConfig, kNumDims> &configs) {
+  {
+    std::lock_guard<std::mutex> lk(base_cfg_mu_);
+    base_configs_ = configs;
+  }
+  for (size_t i = 0; i < kNumDims; ++i) {
+    configure(static_cast<Dim>(i), configs[i].rate_per_sec, configs[i].burst);
+  }
+}
+
+MountpointQosController::DimConfig MountpointQosController::get_base_config(
+    Dim d) const {
+  const size_t idx = static_cast<size_t>(d);
+  if (idx >= kNumDims) return {};
+  std::lock_guard<std::mutex> lk(base_cfg_mu_);
+  return base_configs_[idx];
+}
+
+void MountpointQosController::reset_to_base() {
+  std::array<DimConfig, kNumDims> snap;
+  {
+    std::lock_guard<std::mutex> lk(base_cfg_mu_);
+    snap = base_configs_;
+  }
+  for (size_t i = 0; i < kNumDims; ++i) {
+    configure(static_cast<Dim>(i), snap[i].rate_per_sec, snap[i].burst);
+  }
+}
+
+void MountpointQosController::reset_to_base(Dim d) {
+  const size_t idx = static_cast<size_t>(d);
+  if (idx >= kNumDims) return;
+  DimConfig cfg{};
+  {
+    std::lock_guard<std::mutex> lk(base_cfg_mu_);
+    cfg = base_configs_[idx];
+  }
+  configure(d, cfg.rate_per_sec, cfg.burst);
 }
 
 void MountpointQosController::reset_all() {
@@ -234,11 +329,11 @@ bool MountpointQosController::apply_spec(std::string_view spec,
   return applied_any;
 }
 
-void MountpointQosController::refill(Bucket &b, uint64_t now_ns) {
-  const uint64_t rate = b.rate_per_sec.load(std::memory_order_acquire);
+void MountpointQosController::refill_locked(Bucket &b, uint64_t now_ns) {
+  const uint64_t rate = b.rate_per_sec.load(std::memory_order_relaxed);
   if (rate == 0) return;
-  const uint64_t burst = b.burst.load(std::memory_order_acquire);
-  uint64_t prev_ns = b.last_refill_ns.load(std::memory_order_acquire);
+  const uint64_t burst = b.burst.load(std::memory_order_relaxed);
+  const uint64_t prev_ns = b.last_refill_ns.load(std::memory_order_relaxed);
   if (now_ns <= prev_ns) return;
   const uint64_t delta_ns = now_ns - prev_ns;
   // Exact 128-bit nanosecond refill math: added = delta_ns * rate / 1e9.
@@ -255,19 +350,111 @@ void MountpointQosController::refill(Bucket &b, uint64_t now_ns) {
       (consumed_ns > 0 && prev_ns + consumed_ns <= now_ns)
           ? (prev_ns + consumed_ns)
           : now_ns;
-  if (!b.last_refill_ns.compare_exchange_strong(prev_ns, next_ns,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_relaxed)) {
-    return;
+  b.last_refill_ns.store(next_ns, std::memory_order_release);
+  const uint64_t cur = b.tokens.load(std::memory_order_relaxed);
+  const uint64_t next = (cur > burst || added > burst - cur) ? burst : (cur + added);
+  b.tokens.store(next, std::memory_order_release);
+}
+
+void MountpointQosController::refill(Bucket &b, uint64_t now_ns) {
+  std::lock_guard<std::mutex> lk(b.mu);
+  refill_locked(b, now_ns);
+}
+
+void MountpointQosController::record_oversized_bypass(uint64_t cost,
+                                                      uint64_t burst) {
+  uint64_t n =
+      oversized_bypasses_.fetch_add(1, std::memory_order_relaxed) + 1;
+  if ((n & (n - 1)) == 0) {
+    LOG_WARN(
+        "qos oversized request bypassed safely (cost=` > burst=`, count=`)",
+        cost, burst, n);
   }
-  uint64_t cur = b.tokens.load(std::memory_order_relaxed);
-  while (true) {
-    uint64_t next = (cur + added > burst) ? burst : (cur + added);
-    if (b.tokens.compare_exchange_weak(cur, next, std::memory_order_release,
-                                       std::memory_order_relaxed)) {
-      break;
+}
+
+MountpointQosController::DualTryResult
+MountpointQosController::try_consume_dual_atomic(Dim iops_dim,
+                                                 uint64_t iops_cost,
+                                                 Dim bw_dim, uint64_t bytes,
+                                                 uint64_t now_ns,
+                                                 bool check_fifo) {
+  auto &bi = buckets_[static_cast<size_t>(iops_dim)];
+  auto &bb = buckets_[static_cast<size_t>(bw_dim)];
+  if (iops_dim == bw_dim) {
+    std::lock_guard<std::mutex> lk(bi.mu);
+    refill_locked(bi, now_ns);
+    const uint64_t rate = bi.rate_per_sec.load(std::memory_order_relaxed);
+    const uint64_t burst = bi.burst.load(std::memory_order_relaxed);
+    const uint64_t cost = std::max(iops_cost, bytes);
+    if (rate == 0 || cost == 0) return {true, 0, 0};
+    if (cost > burst) {
+      record_oversized_bypass(cost, burst);
+      return {true, 0, 0};
     }
+    if (check_fifo && bi.pending_waiters.load(std::memory_order_acquire) > 0) {
+      return {false, estimate_wait_us(bi, cost), 0};
+    }
+    const uint64_t cur = bi.tokens.load(std::memory_order_relaxed);
+    if (cur >= cost) {
+      bi.tokens.store(cur - cost, std::memory_order_release);
+      return {true, 0, 0};
+    }
+    return {false, estimate_wait_us(bi, cost - cur), 0};
   }
+
+  // P45-7: Atomically lock BOTH buckets, refill both, check BOTH budgets and
+  // FIFO gates, and commit BOTH together — eliminating consume-then-refund
+  // token loss at burst cap.
+  std::scoped_lock lk(bi.mu, bb.mu);
+  refill_locked(bi, now_ns);
+  refill_locked(bb, now_ns);
+
+  const uint64_t iops_rate = bi.rate_per_sec.load(std::memory_order_relaxed);
+  const uint64_t bw_rate = bb.rate_per_sec.load(std::memory_order_relaxed);
+  const uint64_t iops_burst = bi.burst.load(std::memory_order_relaxed);
+  const uint64_t bw_burst = bb.burst.load(std::memory_order_relaxed);
+  const bool iops_disabled = (iops_rate == 0 || iops_cost == 0);
+  const bool bw_disabled = (bw_rate == 0 || bytes == 0);
+  const bool iops_over = (!iops_disabled && iops_cost > iops_burst);
+  const bool bw_over = (!bw_disabled && bytes > bw_burst);
+
+  const bool iops_fifo_wait =
+      check_fifo && !iops_disabled && !iops_over &&
+      bi.pending_waiters.load(std::memory_order_acquire) > 0;
+  const bool bw_fifo_wait =
+      check_fifo && !bw_disabled && !bw_over &&
+      bb.pending_waiters.load(std::memory_order_acquire) > 0;
+
+  const uint64_t cur_i = bi.tokens.load(std::memory_order_relaxed);
+  const uint64_t cur_b = bb.tokens.load(std::memory_order_relaxed);
+  uint64_t wi = (!iops_disabled && !iops_over && iops_cost > cur_i)
+                    ? estimate_wait_us(bi, iops_cost - cur_i)
+                    : 0;
+  uint64_t wb = (!bw_disabled && !bw_over && bytes > cur_b)
+                    ? estimate_wait_us(bb, bytes - cur_b)
+                    : 0;
+
+  if (!iops_fifo_wait && !bw_fifo_wait && wi == 0 && wb == 0) {
+    if (iops_over) {
+      record_oversized_bypass(iops_cost, iops_burst);
+    } else if (!iops_disabled) {
+      bi.tokens.store(cur_i - iops_cost, std::memory_order_release);
+    }
+    if (bw_over) {
+      record_oversized_bypass(bytes, bw_burst);
+    } else if (!bw_disabled) {
+      bb.tokens.store(cur_b - bytes, std::memory_order_release);
+    }
+    return {true, 0, 0};
+  }
+
+  if (iops_fifo_wait && wi == 0) {
+    wi = estimate_wait_us(bi, iops_cost);
+  }
+  if (bw_fifo_wait && wb == 0) {
+    wb = estimate_wait_us(bb, bytes);
+  }
+  return {false, wi, wb};
 }
 
 uint64_t MountpointQosController::estimate_wait_us(const Bucket &b,
@@ -283,28 +470,21 @@ uint64_t MountpointQosController::estimate_wait_us(const Bucket &b,
 uint64_t MountpointQosController::try_consume_norefill(Bucket &b, uint64_t cost,
                                                        bool *bypassed) {
   if (bypassed) *bypassed = false;
-  const uint64_t rate = b.rate_per_sec.load(std::memory_order_acquire);
+  std::lock_guard<std::mutex> lk(b.mu);
+  const uint64_t rate = b.rate_per_sec.load(std::memory_order_relaxed);
   if (rate == 0 || cost == 0) return 0;
-  const uint64_t burst = b.burst.load(std::memory_order_acquire);
+  const uint64_t burst = b.burst.load(std::memory_order_relaxed);
   if (cost > burst) {
     // Oversized-request safe bypass: never deadlock when a single request
     // exceeds bucket burst capacity.
     if (bypassed) *bypassed = true;
-    uint64_t n =
-        oversized_bypasses_.fetch_add(1, std::memory_order_relaxed) + 1;
-    if ((n & (n - 1)) == 0) {
-      LOG_WARN("qos oversized request bypassed safely (cost=` > burst=`, count=`)",
-               cost, burst, n);
-    }
+    record_oversized_bypass(cost, burst);
     return 0;
   }
-  uint64_t cur = b.tokens.load(std::memory_order_acquire);
-  while (cur >= cost) {
-    if (b.tokens.compare_exchange_weak(cur, cur - cost,
-                                       std::memory_order_acq_rel,
-                                       std::memory_order_acquire)) {
-      return 0;
-    }
+  const uint64_t cur = b.tokens.load(std::memory_order_relaxed);
+  if (cur >= cost) {
+    b.tokens.store(cur - cost, std::memory_order_release);
+    return 0;
   }
   return estimate_wait_us(b, cost - cur);
 }
@@ -312,27 +492,20 @@ uint64_t MountpointQosController::try_consume_norefill(Bucket &b, uint64_t cost,
 uint64_t MountpointQosController::try_consume(Bucket &b, uint64_t cost,
                                               uint64_t now_ns, bool *bypassed) {
   if (bypassed) *bypassed = false;
-  const uint64_t rate = b.rate_per_sec.load(std::memory_order_acquire);
+  std::lock_guard<std::mutex> lk(b.mu);
+  const uint64_t rate = b.rate_per_sec.load(std::memory_order_relaxed);
   if (rate == 0 || cost == 0) return 0;
-  const uint64_t burst = b.burst.load(std::memory_order_acquire);
+  const uint64_t burst = b.burst.load(std::memory_order_relaxed);
   if (cost > burst) {
     if (bypassed) *bypassed = true;
-    uint64_t n =
-        oversized_bypasses_.fetch_add(1, std::memory_order_relaxed) + 1;
-    if ((n & (n - 1)) == 0) {
-      LOG_WARN("qos oversized request bypassed safely (cost=` > burst=`, count=`)",
-               cost, burst, n);
-    }
+    record_oversized_bypass(cost, burst);
     return 0;
   }
-  refill(b, now_ns);
-  uint64_t cur = b.tokens.load(std::memory_order_acquire);
-  while (cur >= cost) {
-    if (b.tokens.compare_exchange_weak(cur, cur - cost,
-                                       std::memory_order_acq_rel,
-                                       std::memory_order_acquire)) {
-      return 0;
-    }
+  refill_locked(b, now_ns);
+  const uint64_t cur = b.tokens.load(std::memory_order_relaxed);
+  if (cur >= cost) {
+    b.tokens.store(cur - cost, std::memory_order_release);
+    return 0;
   }
   return estimate_wait_us(b, cost - cur);
 }
@@ -426,57 +599,13 @@ void MountpointQosController::acquire_dual(Dim iops_dim, uint64_t iops_cost,
   } wg;
 
   while (!stopping_.load(std::memory_order_acquire)) {
-    const uint64_t now = steady_now_ns();
-    refill(bi, now);
-    refill(bb, now);
+    DualTryResult res = try_consume_dual_atomic(
+        iops_dim, iops_cost, bw_dim, bytes, steady_now_ns(),
+        /*check_fifo=*/!registered_waiter);
+    if (res.admitted) break;
 
-    // Check BOTH dimensions before consuming EITHER to prevent half-deducted
-    // token leakage when one dimension is saturated.
-    const uint64_t bw_burst = bb.burst.load(std::memory_order_acquire);
-    const uint64_t iops_burst = bi.burst.load(std::memory_order_acquire);
-    const bool bw_over = (bw_burst > 0 && bytes > bw_burst);
-    const bool iops_over = (iops_burst > 0 && iops_cost > iops_burst);
-
-    const bool fifo_blocked =
-        !registered_waiter &&
-        ((!iops_over && bi.pending_waiters.load(std::memory_order_acquire) > 0) ||
-         (!bw_over && bb.pending_waiters.load(std::memory_order_acquire) > 0));
-
-    uint64_t cur_i = bi.tokens.load(std::memory_order_acquire);
-    uint64_t cur_b = bb.tokens.load(std::memory_order_acquire);
-
-    uint64_t wi = (!iops_over && iops_cost > cur_i)
-                      ? estimate_wait_us(bi, iops_cost - cur_i)
-                      : 0;
-    uint64_t wb = (!bw_over && bytes > cur_b)
-                      ? estimate_wait_us(bb, bytes - cur_b)
-                      : 0;
-    if (!fifo_blocked && wi == 0 && wb == 0) {
-      bool bi_ok = true;
-      if (!iops_over) {
-        bool byp = false;
-        bi_ok = (try_consume_norefill(bi, iops_cost, &byp) == 0);
-      }
-      if (bi_ok) {
-        bool byp = false;
-        if (bw_over) {
-          (void)try_consume_norefill(bb, bytes, &byp);
-          break;
-        }
-        if (try_consume_norefill(bb, bytes, &byp) == 0) {
-          break;
-        }
-        // Refund iops_cost if bw raced concurrently!
-        if (!iops_over) {
-          uint64_t c = bi.tokens.load(std::memory_order_relaxed);
-          while (!bi.tokens.compare_exchange_weak(
-              c, std::min(c + iops_cost, iops_burst), std::memory_order_release,
-              std::memory_order_relaxed)) {
-          }
-        }
-      }
-    }
-
+    uint64_t wi = res.wi_us;
+    uint64_t wb = res.wb_us;
     uint64_t w_us = std::max<uint64_t>(100ULL, std::max(wi, wb));
     if (!registered_waiter) {
       registered_waiter = true;
@@ -532,41 +661,9 @@ bool MountpointQosController::try_acquire_dual_fast(Dim iops_dim,
     bool byp = false;
     return try_consume(bb, bytes, now, &byp) == 0;
   }
-  auto &bi = buckets_[static_cast<size_t>(iops_dim)];
-  auto &bb = buckets_[static_cast<size_t>(bw_dim)];
-  refill(bi, now);
-  refill(bb, now);
-  const uint64_t bw_burst = bb.burst.load(std::memory_order_acquire);
-  const uint64_t iops_burst = bi.burst.load(std::memory_order_acquire);
-  const bool bw_over = (bw_burst > 0 && bytes > bw_burst);
-  const bool iops_over = (iops_burst > 0 && iops_cost > iops_burst);
-  if ((!iops_over && bi.pending_waiters.load(std::memory_order_acquire) > 0) ||
-      (!bw_over && bb.pending_waiters.load(std::memory_order_acquire) > 0)) {
-    return false;
-  }
-  if ((!iops_over && iops_cost > bi.tokens.load(std::memory_order_acquire)) ||
-      (!bw_over && bytes > bb.tokens.load(std::memory_order_acquire))) {
-    return false;
-  }
-  bool byp = false;
-  if (!iops_over && try_consume_norefill(bi, iops_cost, &byp) != 0) {
-    return false;
-  }
-  if (bw_over) {
-    (void)try_consume_norefill(bb, bytes, &byp);
-    return true;
-  }
-  if (try_consume_norefill(bb, bytes, &byp) == 0) {
-    return true;
-  }
-  if (!iops_over) {
-    uint64_t c = bi.tokens.load(std::memory_order_relaxed);
-    while (!bi.tokens.compare_exchange_weak(
-        c, std::min(c + iops_cost, iops_burst), std::memory_order_release,
-        std::memory_order_relaxed)) {
-    }
-  }
-  return false;
+  return try_consume_dual_atomic(iops_dim, iops_cost, bw_dim, bytes, now,
+                                 /*check_fifo=*/true)
+      .admitted;
 }
 
 void MountpointQosController::acquire_single_async(
@@ -582,14 +679,24 @@ void MountpointQosController::acquire_single_async_impl(
     Dim d, uint64_t cost, const std::string &mount_key,
     std::function<void()> on_admitted, MountpointQosWorker *worker,
     std::function<void()> on_oom, bool already_counted_throttle) {
-  if (!on_admitted) return;
+  auto &b = buckets_[static_cast<size_t>(d)];
+  if (!on_admitted) {
+    if (already_counted_throttle) {
+      b.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    return;
+  }
   const uint32_t bit = 1u << static_cast<uint32_t>(d);
   if (stopping_.load(std::memory_order_acquire) ||
       (active_mask_.load(std::memory_order_relaxed) & bit) == 0) {
+    // P45-7: Always release pending_waiters on dynamic disable / shutdown so
+    // re-enabling QoS never gets permanently stuck in FIFO slow path.
+    if (already_counted_throttle) {
+      b.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    }
     on_admitted();
     return;
   }
-  auto &b = buckets_[static_cast<size_t>(d)];
   bool bypassed = false;
   uint64_t w_us = 0;
   // P42-4: Enforce FIFO admission when waiters are already queued on `d`.
@@ -611,7 +718,7 @@ void MountpointQosController::acquire_single_async_impl(
     on_admitted();
     return;
   }
-  // P26 (P0-8): Count each throttled operation at most once across CAS retry
+  // P26 (P0-8): Count each throttled operation at most once across retry
   // re-enqueues while still accumulating total wait_us accurately.
   if (!already_counted_throttle) {
     b.pending_waiters.fetch_add(1, std::memory_order_acq_rel);
@@ -624,7 +731,7 @@ void MountpointQosController::acquire_single_async_impl(
     auto cb_ptr =
         std::make_shared<std::function<void()>>(std::move(on_admitted));
     auto oom_ptr = std::make_shared<std::function<void()>>(std::move(on_oom));
-    uint64_t h = w->schedule_after_us_handle(
+    (void)w->schedule_after_us_handle(
         w_us, mount_key,
         [this, d, cost, mount_key, cb_ptr, oom_ptr, w]() {
           if (stopping_.load(std::memory_order_acquire)) {
@@ -637,15 +744,15 @@ void MountpointQosController::acquire_single_async_impl(
                                     std::move(*oom_ptr),
                                     /*already_counted_throttle=*/true);
         },
-        [this, d, oom_ptr]() {
+        [this, d, cb_ptr, oom_ptr]() {
           buckets_[static_cast<size_t>(d)].pending_waiters.fetch_sub(
               1, std::memory_order_acq_rel);
-          if (*oom_ptr) (*oom_ptr)();
+          if (*oom_ptr) {
+            (*oom_ptr)();
+          } else if (*cb_ptr) {
+            (*cb_ptr)();
+          }
         });
-    if (h == 0 && !*oom_ptr && *cb_ptr) {
-      b.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
-      (*cb_ptr)();
-    }
   } catch (const std::bad_alloc &) {
     b.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
     if (on_oom) {
@@ -668,84 +775,65 @@ void MountpointQosController::acquire_dual_async_impl(
     const std::string &mount_key, std::function<void()> on_admitted,
     MountpointQosWorker *worker, std::function<void()> on_oom,
     bool already_counted_throttle) {
-  if (!on_admitted) return;
-  const uint32_t mask = (1u << static_cast<uint32_t>(iops_dim)) |
-                        (1u << static_cast<uint32_t>(bw_dim));
+  auto &bi = buckets_[static_cast<size_t>(iops_dim)];
+  auto &bb = buckets_[static_cast<size_t>(bw_dim)];
+  if (!on_admitted) {
+    if (already_counted_throttle) {
+      bi.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+      bb.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    return;
+  }
+  const uint32_t iops_bit = 1u << static_cast<uint32_t>(iops_dim);
+  const uint32_t bw_bit = 1u << static_cast<uint32_t>(bw_dim);
+  const uint32_t mask = iops_bit | bw_bit;
   const uint32_t active = active_mask_.load(std::memory_order_relaxed) & mask;
   if (stopping_.load(std::memory_order_acquire) || active == 0) {
+    // P45-7: Release BOTH buckets' pending_waiters on full disable / stop!
+    if (already_counted_throttle) {
+      bi.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+      bb.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    }
     on_admitted();
     return;
   }
-  if (active == (1u << static_cast<uint32_t>(iops_dim))) {
+  if (active == iops_bit) {
+    // P45-7: Dual -> single downgrade (BW disabled): release BW's waiter count
+    // before forwarding IOPS's waiter ownership to acquire_single_async_impl.
+    if (already_counted_throttle) {
+      bb.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    }
     acquire_single_async_impl(iops_dim, iops_cost, mount_key,
                               std::move(on_admitted), worker, std::move(on_oom),
                               already_counted_throttle);
     return;
   }
-  if (active == (1u << static_cast<uint32_t>(bw_dim))) {
+  if (active == bw_bit) {
+    // P45-7: Dual -> single downgrade (IOPS disabled): release IOPS's waiter
+    // count before forwarding BW's waiter ownership to acquire_single_async_impl.
+    if (already_counted_throttle) {
+      bi.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    }
     acquire_single_async_impl(bw_dim, bytes, mount_key, std::move(on_admitted),
                               worker, std::move(on_oom),
                               already_counted_throttle);
     return;
   }
 
-  auto &bi = buckets_[static_cast<size_t>(iops_dim)];
-  auto &bb = buckets_[static_cast<size_t>(bw_dim)];
-  const uint64_t now = steady_now_ns();
-  refill(bi, now);
-  refill(bb, now);
-
-  const uint64_t bw_burst = bb.burst.load(std::memory_order_acquire);
-  const uint64_t iops_burst = bi.burst.load(std::memory_order_acquire);
-  const bool bw_over = (bw_burst > 0 && bytes > bw_burst);
-  const bool iops_over = (iops_burst > 0 && iops_cost > iops_burst);
-  const bool fifo_blocked =
-      !already_counted_throttle &&
-      ((!iops_over && bi.pending_waiters.load(std::memory_order_acquire) > 0) ||
-       (!bw_over && bb.pending_waiters.load(std::memory_order_acquire) > 0));
-
-  uint64_t cur_i = bi.tokens.load(std::memory_order_acquire);
-  uint64_t cur_b = bb.tokens.load(std::memory_order_acquire);
-  uint64_t wi = (!iops_over && iops_cost > cur_i)
-                    ? estimate_wait_us(bi, iops_cost - cur_i)
-                    : 0;
-  uint64_t wb =
-      (!bw_over && bytes > cur_b) ? estimate_wait_us(bb, bytes - cur_b) : 0;
-  if (!fifo_blocked && wi == 0 && wb == 0) {
-    bool bi_ok = true;
-    if (!iops_over) {
-      bool byp = false;
-      bi_ok = (try_consume_norefill(bi, iops_cost, &byp) == 0);
+  DualTryResult res = try_consume_dual_atomic(
+      iops_dim, iops_cost, bw_dim, bytes, steady_now_ns(),
+      /*check_fifo=*/!already_counted_throttle);
+  if (res.admitted) {
+    if (already_counted_throttle) {
+      bi.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+      bb.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
     }
-    if (bi_ok) {
-      bool byp = false;
-      if (bw_over) {
-        (void)try_consume_norefill(bb, bytes, &byp);
-        if (already_counted_throttle) {
-          bi.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
-          bb.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
-        }
-        on_admitted();
-        return;
-      }
-      if (try_consume_norefill(bb, bytes, &byp) == 0) {
-        if (already_counted_throttle) {
-          bi.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
-          bb.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
-        }
-        on_admitted();
-        return;
-      }
-      if (!iops_over) {
-        uint64_t c = bi.tokens.load(std::memory_order_relaxed);
-        while (!bi.tokens.compare_exchange_weak(
-            c, std::min(c + iops_cost, iops_burst), std::memory_order_release,
-            std::memory_order_relaxed)) {
-        }
-      }
-    }
+    on_admitted();
+    return;
   }
 
+  uint64_t wi = res.wi_us;
+  uint64_t wb = res.wb_us;
   uint64_t w_us = std::max<uint64_t>(100ULL, std::max(wi, wb));
   if (!already_counted_throttle) {
     bi.pending_waiters.fetch_add(1, std::memory_order_acq_rel);
@@ -763,7 +851,7 @@ void MountpointQosController::acquire_dual_async_impl(
     auto cb_ptr =
         std::make_shared<std::function<void()>>(std::move(on_admitted));
     auto oom_ptr = std::make_shared<std::function<void()>>(std::move(on_oom));
-    uint64_t h = w->schedule_after_us_handle(
+    (void)w->schedule_after_us_handle(
         w_us, mount_key,
         [this, iops_dim, iops_cost, bw_dim, bytes, mount_key, cb_ptr, oom_ptr,
          w]() {
@@ -779,18 +867,17 @@ void MountpointQosController::acquire_dual_async_impl(
                                   std::move(*cb_ptr), w, std::move(*oom_ptr),
                                   /*already_counted_throttle=*/true);
         },
-        [this, iops_dim, bw_dim, oom_ptr]() {
+        [this, iops_dim, bw_dim, cb_ptr, oom_ptr]() {
           buckets_[static_cast<size_t>(iops_dim)].pending_waiters.fetch_sub(
               1, std::memory_order_acq_rel);
           buckets_[static_cast<size_t>(bw_dim)].pending_waiters.fetch_sub(
               1, std::memory_order_acq_rel);
-          if (*oom_ptr) (*oom_ptr)();
+          if (*oom_ptr) {
+            (*oom_ptr)();
+          } else if (*cb_ptr) {
+            (*cb_ptr)();
+          }
         });
-    if (h == 0 && !*oom_ptr && *cb_ptr) {
-      bi.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
-      bb.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
-      (*cb_ptr)();
-    }
   } catch (const std::bad_alloc &) {
     bi.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
     bb.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);

@@ -22,7 +22,7 @@
 #include <string>
 #include <vector>
 
-#include "cd_http.h"
+#include "cd_photon_http.h"
 
 namespace OssFileSystem {
 namespace clouddrive {

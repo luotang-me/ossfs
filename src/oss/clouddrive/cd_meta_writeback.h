@@ -688,6 +688,15 @@ class MetadataWritebackCache {
   bool drain_all(uint64_t no_progress_escape_ms =
                      kDefaultDrainNoProgressEscapeMs);
 
+  // Stops the background writeback worker and joins it. If `drain_all()`
+  // previously hit its no-progress escape timeout (`abort_on_stop_ == true`),
+  // the worker exits immediately without issuing synchronous RPCs per
+  // remaining entry against an unreachable backend.
+  void stop();
+  bool abort_on_stop() const {
+    return abort_on_stop_.load(std::memory_order_acquire);
+  }
+
   DirectoryNlinkTracker &nlink_tracker() { return nlink_tracker_; }
   Stats stats() const;
 
@@ -738,6 +747,7 @@ class MetadataWritebackCache {
   uint64_t inflight_bytes_ = 0;
   uint64_t next_gen_ = 1;
   bool stopping_ = false;
+  std::atomic<bool> abort_on_stop_{false};
   std::thread worker_;
   DirectoryNlinkTracker nlink_tracker_;
 

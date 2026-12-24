@@ -18,12 +18,14 @@
 
 #include <errno.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <photon/thread/thread.h>
@@ -33,18 +35,24 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/logger.h"
+
 namespace OssFileSystem {
 
-// P21 (P1-8, TosFuse fast-init probe + 3h cache + PrefixPreparationDeadlineQueue):
+// P21 (P1-8, TosFuse fast-init probe + 3h cache + PrefixPreparationDeadlineQueue)
+// + P47-6 (length-prefixed collision-proof keys, true LRU eviction, bounded
+// doubling TTL 3h->6h->12h->24h, and 1/sec sampled InitSpan slow-start logging):
 // Isolates mount-startup backend probes with strict short timeouts (1s connect /
-// 4s request), caches validated bucket/prefix probes for 3 hours, and bounds
-// concurrent prefix-preparation waiters (1024/mount, 8192 global) with
-// deadline-driven expiration so slow mounts never exhaust worker threads.
+// 4s request), caches validated bucket/prefix probes with bounded doubling TTL
+// (3h base -> 24h max), and bounds concurrent prefix-preparation waiters
+// (1024/mount, 8192 global) with deadline-driven expiration so slow mounts
+// never exhaust worker threads.
 
 struct FastInitProbeConfig {
   uint64_t connect_timeout_ms = 1000;
   uint64_t request_timeout_ms = 4000;
-  uint64_t cache_ttl_sec = 3ULL * 3600;  // 3 hours
+  uint64_t cache_ttl_sec = 3ULL * 3600;       // 3 hours base TTL
+  uint64_t max_cache_ttl_sec = 24ULL * 3600;  // 24 hours max doubled TTL
   uint32_t max_retries = 1;
 };
 
@@ -54,44 +62,262 @@ struct InitProbeEntry {
   bool versioning_checked = false;
   int last_err = 0;
   uint64_t cached_at_ms = 0;
-  uint64_t ttl_ms = 3ULL * 3600 * 1000;
+  uint64_t ttl_ms = 0;  // 0 => cache assigns configured base/doubled TTL
+  uint32_t consecutive_successes = 0;
   std::string region;
+};
+
+// P47-6 (TosFuse InitSpan): RAII slow-start breakdown timer helper with 1/sec
+// process-wide rate-limited sampling (`log_if_slow`) recording per-stage
+// latencies (`dns_ms`, `head_bucket_ms`, `versioning_ms`, `total_ms`).
+class InitSpan {
+ public:
+  static constexpr uint64_t kDefaultSlowThresholdMs = 50;
+  static constexpr uint64_t kDefaultRateLimitMs = 1000;
+
+  struct Breakdown {
+    uint64_t dns_ms = 0;
+    uint64_t head_bucket_ms = 0;
+    uint64_t versioning_ms = 0;
+    uint64_t total_ms = 0;
+  };
+
+  class StageGuard {
+   public:
+    StageGuard(uint64_t *target_ms, uint64_t start_us)
+        : target_ms_(target_ms), start_us_(start_us) {}
+    StageGuard(const StageGuard &) = delete;
+    StageGuard &operator=(const StageGuard &) = delete;
+    StageGuard(StageGuard &&other) noexcept
+        : target_ms_(other.target_ms_), start_us_(other.start_us_) {
+      other.target_ms_ = nullptr;
+    }
+    StageGuard &operator=(StageGuard &&other) noexcept {
+      if (this != &other) {
+        finish();
+        target_ms_ = other.target_ms_;
+        start_us_ = other.start_us_;
+        other.target_ms_ = nullptr;
+      }
+      return *this;
+    }
+    ~StageGuard() { finish(); }
+
+    void finish() {
+      if (!target_ms_) return;
+      const uint64_t end_us = InitSpan::steady_now_us();
+      const uint64_t dt_us = (end_us >= start_us_) ? (end_us - start_us_) : 0;
+      *target_ms_ += dt_us / 1000ULL;
+      target_ms_ = nullptr;
+    }
+
+   private:
+    uint64_t *target_ms_ = nullptr;
+    uint64_t start_us_ = 0;
+  };
+
+  explicit InitSpan(std::string context = {},
+                    uint64_t slow_threshold_ms = kDefaultSlowThresholdMs,
+                    bool auto_log_on_destroy = false,
+                    uint64_t start_ms_override = 0)
+      : context_(std::move(context)),
+        slow_threshold_ms_(slow_threshold_ms),
+        auto_log_on_destroy_(auto_log_on_destroy),
+        start_us_(start_ms_override > 0 ? start_ms_override * 1000ULL
+                                        : steady_now_us()) {}
+
+  ~InitSpan() {
+    if (auto_log_on_destroy_ && !logged_) {
+      (void)log_if_slow();
+    }
+  }
+
+  InitSpan(const InitSpan &) = delete;
+  InitSpan &operator=(const InitSpan &) = delete;
+
+  StageGuard scope_dns() {
+    return StageGuard(&breakdown_.dns_ms, steady_now_us());
+  }
+  StageGuard scope_head_bucket() {
+    return StageGuard(&breakdown_.head_bucket_ms, steady_now_us());
+  }
+  StageGuard scope_versioning() {
+    return StageGuard(&breakdown_.versioning_ms, steady_now_us());
+  }
+
+  void set_dns_ms(uint64_t ms) { breakdown_.dns_ms = ms; }
+  void set_head_bucket_ms(uint64_t ms) { breakdown_.head_bucket_ms = ms; }
+  void set_versioning_ms(uint64_t ms) { breakdown_.versioning_ms = ms; }
+  void set_total_ms(uint64_t ms) {
+    breakdown_.total_ms = ms;
+    has_explicit_total_ = true;
+  }
+
+  void finish(uint64_t override_now_ms = 0) {
+    if (finished_) return;
+    finished_ = true;
+    if (!has_explicit_total_) {
+      const uint64_t now_us =
+          override_now_ms > 0 ? override_now_ms * 1000ULL : steady_now_us();
+      breakdown_.total_ms =
+          (now_us >= start_us_) ? ((now_us - start_us_) / 1000ULL) : 0;
+    }
+  }
+
+  Breakdown snapshot(uint64_t override_now_ms = 0) const {
+    Breakdown b = breakdown_;
+    if (!finished_ && !has_explicit_total_) {
+      const uint64_t now_us =
+          override_now_ms > 0 ? override_now_ms * 1000ULL : steady_now_us();
+      b.total_ms = (now_us >= start_us_) ? ((now_us - start_us_) / 1000ULL) : 0;
+    }
+    return b;
+  }
+
+  uint64_t dns_ms() const { return breakdown_.dns_ms; }
+  uint64_t head_bucket_ms() const { return breakdown_.head_bucket_ms; }
+  uint64_t versioning_ms() const { return breakdown_.versioning_ms; }
+  uint64_t total_ms() const { return snapshot().total_ms; }
+
+  // Emits a structured slow-start breakdown line when total_ms >= threshold
+  // and rate-limited to at most 1 log per `rate_limit_ms` (default 1000ms).
+  // Returns true if a log line was emitted, false if fast or rate-limited.
+  bool log_if_slow(uint64_t override_threshold_ms = 0,
+                   uint64_t override_now_ms = 0,
+                   std::string *formatted_out = nullptr,
+                   std::atomic<uint64_t> *custom_last_log_ms = nullptr,
+                   uint64_t rate_limit_ms = kDefaultRateLimitMs) {
+    logged_ = true;
+    const uint64_t now_ms =
+        override_now_ms > 0 ? override_now_ms : (steady_now_us() / 1000ULL);
+    finish(override_now_ms);
+    const uint64_t threshold =
+        override_threshold_ms > 0 ? override_threshold_ms : slow_threshold_ms_;
+    if (breakdown_.total_ms < threshold) return false;
+
+    std::atomic<uint64_t> &gate =
+        custom_last_log_ms ? *custom_last_log_ms : default_last_log_ms();
+    const uint64_t stamp = (now_ms == 0) ? 1ULL : now_ms;
+    uint64_t prev = gate.load(std::memory_order_relaxed);
+    while (true) {
+      if (prev != 0 && stamp >= prev && (stamp - prev) < rate_limit_ms) {
+        return false;
+      }
+      if (gate.compare_exchange_weak(prev, stamp, std::memory_order_acq_rel,
+                                     std::memory_order_relaxed)) {
+        break;
+      }
+    }
+
+    std::string line;
+    line.reserve(context_.size() + 112);
+    line += "slow_init context=";
+    line += log_escaped(context_);
+    line += " dns_ms=";
+    line += std::to_string(breakdown_.dns_ms);
+    line += " head_bucket_ms=";
+    line += std::to_string(breakdown_.head_bucket_ms);
+    line += " versioning_ms=";
+    line += std::to_string(breakdown_.versioning_ms);
+    line += " total_ms=";
+    line += std::to_string(breakdown_.total_ms);
+    if (formatted_out) *formatted_out = line;
+    LOG_WARN("`", line);
+    return true;
+  }
+
+  static void reset_rate_limit_for_test() {
+    default_last_log_ms().store(0, std::memory_order_release);
+  }
+
+ private:
+  static std::atomic<uint64_t> &default_last_log_ms() {
+    static std::atomic<uint64_t> last_ms{0};
+    return last_ms;
+  }
+
+  static uint64_t steady_now_us() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+
+  std::string context_;
+  uint64_t slow_threshold_ms_ = kDefaultSlowThresholdMs;
+  bool auto_log_on_destroy_ = false;
+  uint64_t start_us_ = 0;
+  bool finished_ = false;
+  bool has_explicit_total_ = false;
+  bool logged_ = false;
+  Breakdown breakdown_{};
 };
 
 class InitProbeCache {
  public:
+  static constexpr size_t kDefaultCapacity = 4096;
+  static constexpr uint64_t kDefaultBaseTtlMs = 3ULL * 3600 * 1000;  // 3h
+  static constexpr uint64_t kDefaultMaxTtlMs = 24ULL * 3600 * 1000;  // 24h
+
   struct Stats {
     uint64_t hits = 0;
     uint64_t misses = 0;
     uint64_t expirations = 0;
     uint64_t singleflight_coalesced = 0;
     size_t entries = 0;
+    uint64_t evictions = 0;
   };
+
+  explicit InitProbeCache(size_t max_entries = kDefaultCapacity,
+                          uint64_t base_ttl_ms = kDefaultBaseTtlMs,
+                          uint64_t max_ttl_ms = kDefaultMaxTtlMs)
+      : max_entries_(max_entries > 0 ? max_entries : kDefaultCapacity),
+        base_ttl_ms_(base_ttl_ms > 0 ? base_ttl_ms : kDefaultBaseTtlMs),
+        max_ttl_ms_(std::max(max_ttl_ms, base_ttl_ms_)) {}
 
   static InitProbeCache &global() {
     static InitProbeCache inst;
     return inst;
   }
 
-  // P29 (P0-13): Include optional credential/SSE fingerprint in the cache key
-  // so distinct credentials or encryption configs on the same bucket never
-  // share cached reachability probes!
+  void set_ttl_bounds(uint64_t base_ttl_ms, uint64_t max_ttl_ms) {
+    std::lock_guard<std::mutex> lk(mu_);
+    base_ttl_ms_ = base_ttl_ms > 0 ? base_ttl_ms : kDefaultBaseTtlMs;
+    max_ttl_ms_ = std::max(max_ttl_ms, base_ttl_ms_);
+  }
+
+  uint64_t base_ttl_ms() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return base_ttl_ms_;
+  }
+
+  uint64_t max_ttl_ms() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return max_ttl_ms_;
+  }
+
+  size_t max_entries() const { return max_entries_; }
+
+  // P29 (P0-13) + P47-6: Collision-proof length-prefixed key (`len:val|...`)
+  // across `(endpoint, bucket, prefix, auth_fingerprint)` so components
+  // containing `|` or `:` can never collide.
   static std::string make_key(std::string_view endpoint,
                               std::string_view bucket,
                               std::string_view prefix = {},
                               std::string_view auth_fingerprint = {}) {
     std::string k;
     k.reserve(endpoint.size() + bucket.size() + prefix.size() +
-              auth_fingerprint.size() + 6);
-    k.append(endpoint.data(), endpoint.size());
-    k.push_back('|');
-    k.append(bucket.data(), bucket.size());
-    k.push_back('|');
-    k.append(prefix.data(), prefix.size());
-    if (!auth_fingerprint.empty()) {
-      k.push_back('|');
-      k.append(auth_fingerprint.data(), auth_fingerprint.size());
-    }
+              auth_fingerprint.size() + 48);
+    auto append_part = [&k](std::string_view part) {
+      if (!k.empty()) k.push_back('|');
+      k += std::to_string(part.size());
+      k.push_back(':');
+      k.append(part.data(), part.size());
+    };
+    append_part(endpoint);
+    append_part(bucket);
+    append_part(prefix);
+    append_part(auth_fingerprint);
     return k;
   }
 
@@ -104,34 +330,42 @@ class InitProbeCache {
       misses_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-    if (now >= it->second.cached_at_ms &&
-        (now - it->second.cached_at_ms) >= it->second.ttl_ms) {
+    const auto &ent = it->second->entry;
+    if (now >= ent.cached_at_ms && (now - ent.cached_at_ms) >= ent.ttl_ms) {
+      // Preserve streak state across expiry so a matching re-validation
+      // doubles TTL (3h -> 6h -> 12h -> 24h), while erasing the expired entry.
+      lru_.erase(it->second);
       entries_.erase(it);
       expirations_.fetch_add(1, std::memory_order_relaxed);
       misses_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-    if (out) *out = it->second;
+    lru_.splice(lru_.begin(), lru_, it->second);
+    if (out) *out = it->second->entry;
     hits_.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
 
   void record(const std::string &key, InitProbeEntry entry,
               uint64_t override_now_ms = 0) {
-    const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
-    entry.cached_at_ms = now;
-    if (entry.ttl_ms == 0) entry.ttl_ms = 3ULL * 3600 * 1000;
-    std::lock_guard<std::mutex> lk(mu_);
-    if (entries_.size() >= 4096 && entries_.find(key) == entries_.end()) {
-      entries_.clear();
-    }
-    entries_[key] = std::move(entry);
+    (void)record_impl(key, &entry, override_now_ms);
   }
 
-  // P24 (P1-7): Cold-mount single-flight coalescing. Concurrent mounts targeting
-  // the same `(endpoint, bucket, prefix)` share one live backend probe instead
-  // of firing redundant HEAD storms, using cooperative Photon yield when inside
-  // a Photon fiber.
+  // P47-6: Records a probe failure, evicting any cached entry and resetting
+  // the bounded doubling TTL streak back to `base_ttl_ms_`.
+  void record_failure(const std::string &key) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(key);
+    if (it != entries_.end()) {
+      lru_.erase(it->second);
+      entries_.erase(it);
+    }
+    streaks_.erase(key);
+  }
+
+  // P24 (P1-7) + P47-6: Cold-mount single-flight coalescing with true LRU
+  // promotion and bounded doubling TTL on consecutive successful re-validations
+  // (resetting to base TTL on probe failure or metadata mismatch).
   int lookup_or_probe(const std::string &key,
                       const std::function<int(InitProbeEntry *)> &probe_fn,
                       InitProbeEntry *out, uint64_t override_now_ms = 0,
@@ -145,13 +379,15 @@ class InitProbeCache {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = entries_.find(key);
         if (it != entries_.end()) {
-          if (now >= it->second.cached_at_ms &&
-              (now - it->second.cached_at_ms) >= it->second.ttl_ms) {
+          const auto &ent = it->second->entry;
+          if (now >= ent.cached_at_ms &&
+              (now - ent.cached_at_ms) >= ent.ttl_ms) {
+            lru_.erase(it->second);
             entries_.erase(it);
             expirations_.fetch_add(1, std::memory_order_relaxed);
-          } else if (!require_versioning_checked ||
-                     it->second.versioning_checked) {
-            if (out) *out = it->second;
+          } else if (!require_versioning_checked || ent.versioning_checked) {
+            lru_.splice(lru_.begin(), lru_, it->second);
+            if (out) *out = it->second->entry;
             hits_.fetch_add(1, std::memory_order_relaxed);
             return 0;
           }
@@ -192,7 +428,9 @@ class InitProbeCache {
       InitProbeEntry probed;
       int rc = probe_fn(&probed);
       if (rc == 0) {
-        record(key, probed, override_now_ms);
+        (void)record_impl(key, &probed, override_now_ms);
+      } else {
+        record_failure(key);
       }
       {
         std::lock_guard<std::mutex> lk(mu_);
@@ -212,12 +450,19 @@ class InitProbeCache {
 
   void invalidate(const std::string &key) {
     std::lock_guard<std::mutex> lk(mu_);
-    entries_.erase(key);
+    auto it = entries_.find(key);
+    if (it != entries_.end()) {
+      lru_.erase(it->second);
+      entries_.erase(it);
+    }
+    streaks_.erase(key);
   }
 
   void clear() {
     std::lock_guard<std::mutex> lk(mu_);
+    lru_.clear();
     entries_.clear();
+    streaks_.clear();
   }
 
   Stats stats() const {
@@ -227,12 +472,25 @@ class InitProbeCache {
     s.expirations = expirations_.load(std::memory_order_relaxed);
     s.singleflight_coalesced =
         singleflight_coalesced_.load(std::memory_order_relaxed);
+    s.evictions = evictions_.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(mu_);
     s.entries = entries_.size();
     return s;
   }
 
  private:
+  struct LruNode {
+    std::string key;
+    InitProbeEntry entry;
+  };
+
+  struct StreakState {
+    bool bucket_versioned = false;
+    std::string region;
+    uint32_t consecutive_successes = 0;
+    uint64_t last_ttl_ms = 0;
+  };
+
   struct InflightFlight {
     std::mutex mu;
     std::condition_variable cv;
@@ -241,6 +499,68 @@ class InitProbeCache {
     InitProbeEntry entry;
   };
 
+  uint64_t record_impl(const std::string &key, InitProbeEntry *entry,
+                       uint64_t override_now_ms) {
+    const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+    std::lock_guard<std::mutex> lk(mu_);
+    const uint64_t entry_base =
+        (entry->ttl_ms > 0) ? entry->ttl_ms : base_ttl_ms_;
+    const uint64_t cap_ttl = std::max(max_ttl_ms_, entry_base);
+
+    if (!entry->reachable || entry->last_err != 0) {
+      // Failure entry: reset doubling TTL streak to base TTL.
+      streaks_.erase(key);
+      entry->ttl_ms = entry_base;
+      entry->consecutive_successes = 0;
+    } else {
+      auto sit = streaks_.find(key);
+      if (sit != streaks_.end() && sit->second.consecutive_successes > 0 &&
+          sit->second.bucket_versioned == entry->bucket_versioned &&
+          sit->second.region == entry->region) {
+        const uint64_t prev_ttl = sit->second.last_ttl_ms;
+        uint64_t doubled = (prev_ttl >= cap_ttl / 2)
+                               ? cap_ttl
+                               : std::min<uint64_t>(prev_ttl * 2ULL, cap_ttl);
+        doubled = std::max<uint64_t>(doubled, entry_base);
+        entry->ttl_ms = doubled;
+        entry->consecutive_successes = sit->second.consecutive_successes + 1;
+      } else {
+        // First successful probe or metadata mismatch -> reset to base TTL.
+        entry->ttl_ms = entry_base;
+        entry->consecutive_successes = 1;
+      }
+      streaks_[key] = StreakState{entry->bucket_versioned, entry->region,
+                                  entry->consecutive_successes, entry->ttl_ms};
+      if (streaks_.size() > max_entries_ * 2) {
+        for (auto it = streaks_.begin(); it != streaks_.end();) {
+          if (entries_.find(it->first) == entries_.end() && it->first != key) {
+            it = streaks_.erase(it);
+          } else {
+            ++it;
+          }
+        }
+      }
+    }
+    entry->cached_at_ms = now;
+
+    auto it = entries_.find(key);
+    if (it != entries_.end()) {
+      it->second->entry = *entry;
+      lru_.splice(lru_.begin(), lru_, it->second);
+      return entry->ttl_ms;
+    }
+    while (lru_.size() >= max_entries_) {
+      const std::string &victim = lru_.back().key;
+      entries_.erase(victim);
+      streaks_.erase(victim);
+      lru_.pop_back();
+      evictions_.fetch_add(1, std::memory_order_relaxed);
+    }
+    lru_.push_front(LruNode{key, *entry});
+    entries_[key] = lru_.begin();
+    return entry->ttl_ms;
+  }
+
   static uint64_t now_ms() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -248,13 +568,19 @@ class InitProbeCache {
             .count());
   }
 
+  size_t max_entries_;
+  uint64_t base_ttl_ms_;
+  uint64_t max_ttl_ms_;
   mutable std::mutex mu_;
-  std::unordered_map<std::string, InitProbeEntry> entries_;
+  std::list<LruNode> lru_;
+  std::unordered_map<std::string, std::list<LruNode>::iterator> entries_;
+  std::unordered_map<std::string, StreakState> streaks_;
   std::unordered_map<std::string, std::shared_ptr<InflightFlight>> inflight_;
   std::atomic<uint64_t> hits_{0};
   std::atomic<uint64_t> misses_{0};
   std::atomic<uint64_t> expirations_{0};
   std::atomic<uint64_t> singleflight_coalesced_{0};
+  std::atomic<uint64_t> evictions_{0};
 };
 
 // Bounded prefix-preparation waiter queue (1024/mount, 8192 global) matching
@@ -328,7 +654,7 @@ class PrefixPreparationDeadlineQueue {
     bool already_ready = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
-      const std::string pkey = mount_id + "|" + prefix;
+      const std::string pkey = make_prefix_key(mount_id, prefix);
       if (ready_prefixes_.count(pkey) > 0) {
         already_ready = true;
       } else {
@@ -363,7 +689,7 @@ class PrefixPreparationDeadlineQueue {
     std::deque<Waiter> woken;
     {
       std::lock_guard<std::mutex> lk(mu_);
-      const std::string pkey = mount_id + "|" + prefix;
+      const std::string pkey = make_prefix_key(mount_id, prefix);
       if (err == 0) {
         if (ready_prefixes_.size() >= kMaxReadyPrefixes &&
             ready_prefixes_.find(pkey) == ready_prefixes_.end()) {
@@ -433,7 +759,7 @@ class PrefixPreparationDeadlineQueue {
 
   void reset_prefix(const std::string &mount_id, const std::string &prefix) {
     std::lock_guard<std::mutex> lk(mu_);
-    ready_prefixes_.erase(mount_id + "|" + prefix);
+    ready_prefixes_.erase(make_prefix_key(mount_id, prefix));
   }
 
   Stats stats() const {
@@ -458,6 +784,20 @@ class PrefixPreparationDeadlineQueue {
     CompleteCb cb;
     CancelCb on_timeout_cancel;
   };
+
+  static std::string make_prefix_key(std::string_view mount_id,
+                                     std::string_view prefix) {
+    std::string k;
+    k.reserve(mount_id.size() + prefix.size() + 24);
+    k += std::to_string(mount_id.size());
+    k.push_back(':');
+    k.append(mount_id.data(), mount_id.size());
+    k.push_back('|');
+    k += std::to_string(prefix.size());
+    k.push_back(':');
+    k.append(prefix.data(), prefix.size());
+    return k;
+  }
 
   static uint64_t now_ms() {
     return static_cast<uint64_t>(

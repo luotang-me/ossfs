@@ -138,39 +138,92 @@ std::string quote_etag(std::string_view unquoted_or_quoted) {
   return "\"" + clean + "\"";
 }
 
-// Finds the inner text of the next <tag ...>...</tag> occurrence starting at
-// *cursor. Advances *cursor past </tag>. Zero heap allocations for standard
-// S3 XML tag names (<= 90 bytes).
-bool find_next_xml_element(std::string_view xml, std::string_view tag,
-                           size_t *cursor, std::string_view *inner_out) {
-  if (!cursor || !inner_out || tag.empty()) return false;
-  char close_stack[96];
-  std::string close_heap;
-  std::string_view close_tag;
-  if (tag.size() + 3 <= sizeof(close_stack)) {
-    close_stack[0] = '<';
-    close_stack[1] = '/';
-    std::memcpy(close_stack + 2, tag.data(), tag.size());
-    close_stack[2 + tag.size()] = '>';
-    close_tag = std::string_view(close_stack, tag.size() + 3);
-  } else {
-    close_heap = "</" + std::string(tag) + ">";
-    close_tag = close_heap;
+namespace {
+
+size_t find_xml_tag_end(std::string_view xml, size_t start) {
+  char quote = 0;
+  for (size_t i = start; i < xml.size(); ++i) {
+    char c = xml[i];
+    if (quote != 0) {
+      if (c == quote) quote = 0;
+    } else if (c == '"' || c == '\'') {
+      quote = c;
+    } else if (c == '>') {
+      return i;
+    }
   }
+  return std::string_view::npos;
+}
+
+bool find_next_xml_element_ex(std::string_view xml, std::string_view tag,
+                              size_t *cursor, std::string_view *inner_out,
+                              bool *malformed_out) {
+  if (malformed_out) *malformed_out = false;
+  if (!cursor || !inner_out || tag.empty()) return false;
 
   size_t pos = *cursor;
   while (pos < xml.size()) {
     size_t lt = xml.find('<', pos);
     if (lt == std::string_view::npos) return false;
     size_t name_start = lt + 1;
-    if (name_start >= xml.size()) return false;
-    if (xml[name_start] == '/' || xml[name_start] == '?' ||
-        xml[name_start] == '!') {
-      pos = name_start + 1;
+    if (name_start >= xml.size()) {
+      if (malformed_out) *malformed_out = true;
+      return false;
+    }
+    // P47-7: Properly skip XML comments (`<!-- ... -->`), CDATA sections
+    // (`<![CDATA[...]]>`), processing instructions (`<?...?>`), and `<!...>`
+    // declarations so fake tags inside comments or CDATA are never matched.
+    if (xml[name_start] == '!' || xml[name_start] == '?') {
+      if (xml.compare(lt, 4, "<!--") == 0) {
+        size_t end_c = xml.find("-->", lt + 4);
+        if (end_c == std::string_view::npos) {
+          if (malformed_out) *malformed_out = true;
+          return false;
+        }
+        pos = end_c + 3;
+        continue;
+      }
+      if (xml.compare(lt, 9, "<![CDATA[") == 0) {
+        size_t end_cd = xml.find("]]>", lt + 9);
+        if (end_cd == std::string_view::npos) {
+          if (malformed_out) *malformed_out = true;
+          return false;
+        }
+        pos = end_cd + 3;
+        continue;
+      }
+      if (xml[name_start] == '?') {
+        size_t end_pi = xml.find("?>", lt + 2);
+        if (end_pi == std::string_view::npos) {
+          if (malformed_out) *malformed_out = true;
+          return false;
+        }
+        pos = end_pi + 2;
+        continue;
+      }
+      size_t decl_gt = find_xml_tag_end(xml, lt + 2);
+      if (decl_gt == std::string_view::npos) {
+        if (malformed_out) *malformed_out = true;
+        return false;
+      }
+      pos = decl_gt + 1;
       continue;
     }
-    size_t gt = xml.find('>', name_start);
-    if (gt == std::string_view::npos) return false;
+    if (xml[name_start] == '/') {
+      size_t gt = xml.find('>', name_start + 1);
+      if (gt == std::string_view::npos) {
+        if (malformed_out) *malformed_out = true;
+        return false;
+      }
+      pos = gt + 1;
+      continue;
+    }
+
+    size_t gt = find_xml_tag_end(xml, name_start);
+    if (gt == std::string_view::npos) {
+      if (malformed_out) *malformed_out = true;
+      return false;
+    }
 
     // Extract tag name (strip optional XML namespace prefix "ns:").
     size_t name_end = name_start;
@@ -193,40 +246,193 @@ bool find_next_xml_element(std::string_view xml, std::string_view tag,
         *cursor = gt + 1;
         return true;
       }
-      // Match closing tag (with matching optional namespace prefix).
-      size_t close_pos = std::string_view::npos;
-      size_t close_len = close_tag.size();
-      if (full_name == tag) {
-        close_pos = xml.find(close_tag, gt + 1);
-      } else {
-        char exact_stack[96];
-        std::string exact_heap;
-        std::string_view exact_close;
-        if (full_name.size() + 3 <= sizeof(exact_stack)) {
-          exact_stack[0] = '<';
-          exact_stack[1] = '/';
-          std::memcpy(exact_stack + 2, full_name.data(), full_name.size());
-          exact_stack[2 + full_name.size()] = '>';
-          exact_close = std::string_view(exact_stack, full_name.size() + 3);
-        } else {
-          exact_heap = "</" + std::string(full_name) + ">";
-          exact_close = exact_heap;
+      // Scan forward for matching closing tag while skipping XML comments,
+      // CDATA sections, PIs, and nested same-name opening/closing tags.
+      size_t scan = gt + 1;
+      size_t depth = 0;
+      while (scan < xml.size()) {
+        size_t nlt = xml.find('<', scan);
+        if (nlt == std::string_view::npos) break;
+        if (nlt + 1 >= xml.size()) {
+          if (malformed_out) *malformed_out = true;
+          return false;
         }
-        close_pos = xml.find(exact_close, gt + 1);
-        close_len = exact_close.size();
-        if (close_pos == std::string_view::npos) {
-          close_pos = xml.find(close_tag, gt + 1);
-          close_len = close_tag.size();
+        if (xml[nlt + 1] == '!' || xml[nlt + 1] == '?') {
+          if (xml.compare(nlt, 4, "<!--") == 0) {
+            size_t end_c = xml.find("-->", nlt + 4);
+            if (end_c == std::string_view::npos) {
+              if (malformed_out) *malformed_out = true;
+              return false;
+            }
+            scan = end_c + 3;
+            continue;
+          }
+          if (xml.compare(nlt, 9, "<![CDATA[") == 0) {
+            size_t end_cd = xml.find("]]>", nlt + 9);
+            if (end_cd == std::string_view::npos) {
+              if (malformed_out) *malformed_out = true;
+              return false;
+            }
+            scan = end_cd + 3;
+            continue;
+          }
+          if (xml[nlt + 1] == '?') {
+            size_t end_pi = xml.find("?>", nlt + 2);
+            if (end_pi == std::string_view::npos) {
+              if (malformed_out) *malformed_out = true;
+              return false;
+            }
+            scan = end_pi + 2;
+            continue;
+          }
+          size_t decl_gt = find_xml_tag_end(xml, nlt + 2);
+          if (decl_gt == std::string_view::npos) {
+            if (malformed_out) *malformed_out = true;
+            return false;
+          }
+          scan = decl_gt + 1;
+          continue;
         }
+        if (xml[nlt + 1] == '/') {
+          size_t cgt = xml.find('>', nlt + 2);
+          if (cgt == std::string_view::npos) {
+            if (malformed_out) *malformed_out = true;
+            return false;
+          }
+          size_t cend = cgt;
+          while (cend > nlt + 2 &&
+                 (xml[cend - 1] == ' ' || xml[cend - 1] == '\t' ||
+                  xml[cend - 1] == '\r' || xml[cend - 1] == '\n')) {
+            cend--;
+          }
+          std::string_view cname = xml.substr(nlt + 2, cend - (nlt + 2));
+          const bool matches =
+              (cname == full_name) || (full_name != tag && cname == tag);
+          if (matches) {
+            if (depth == 0) {
+              *inner_out = xml.substr(gt + 1, nlt - (gt + 1));
+              *cursor = cgt + 1;
+              return true;
+            }
+            --depth;
+          }
+          scan = cgt + 1;
+          continue;
+        }
+        size_t ogt = find_xml_tag_end(xml, nlt + 1);
+        if (ogt == std::string_view::npos) {
+          if (malformed_out) *malformed_out = true;
+          return false;
+        }
+        if (!(ogt > nlt + 1 && xml[ogt - 1] == '/')) {
+          size_t onend = nlt + 1;
+          while (onend < ogt && xml[onend] != ' ' && xml[onend] != '\t' &&
+                 xml[onend] != '\r' && xml[onend] != '\n' &&
+                 xml[onend] != '/') {
+            onend++;
+          }
+          std::string_view ofull = xml.substr(nlt + 1, onend - (nlt + 1));
+          std::string_view olocal = ofull;
+          size_t ocol = ofull.rfind(':');
+          if (ocol != std::string_view::npos) {
+            olocal = ofull.substr(ocol + 1);
+          }
+          if (olocal == tag) {
+            ++depth;
+          }
+        }
+        scan = ogt + 1;
       }
-      if (close_pos == std::string_view::npos) return false;
-      *inner_out = xml.substr(gt + 1, close_pos - (gt + 1));
-      *cursor = close_pos + close_len;
-      return true;
+      if (malformed_out) *malformed_out = true;
+      return false;
     }
     pos = gt + 1;
   }
   return false;
+}
+
+}  // namespace
+
+// Finds the inner text of the next <tag ...>...</tag> occurrence starting at
+// *cursor. Advances *cursor past </tag>, skipping comments and CDATA cleanly.
+bool find_next_xml_element(std::string_view xml, std::string_view tag,
+                           size_t *cursor, std::string_view *inner_out) {
+  return find_next_xml_element_ex(xml, tag, cursor, inner_out, nullptr);
+}
+
+// Extracts logical text content from an element's inner XML: strips XML
+// comments (`<!-- ... -->`), preserves `<![CDATA[...]]>` payloads verbatim
+// without XML entity unescaping, and unescapes XML entities in normal text.
+bool s3_xml_extract_text(std::string_view inner, std::string *out) {
+  if (!out) return false;
+  out->clear();
+  if (inner.find('<') == std::string_view::npos) {
+    *out = s3_xml_unescape(inner);
+    return true;
+  }
+  out->reserve(inner.size());
+  size_t pos = 0;
+  while (pos < inner.size()) {
+    size_t lt = inner.find('<', pos);
+    if (lt == std::string_view::npos) {
+      *out += s3_xml_unescape(inner.substr(pos));
+      return true;
+    }
+    if (lt > pos) {
+      *out += s3_xml_unescape(inner.substr(pos, lt - pos));
+    }
+    if (inner.compare(lt, 4, "<!--") == 0) {
+      size_t end_c = inner.find("-->", lt + 4);
+      if (end_c == std::string_view::npos) {
+        out->clear();
+        return false;
+      }
+      pos = end_c + 3;
+      continue;
+    }
+    if (inner.compare(lt, 9, "<![CDATA[") == 0) {
+      size_t end_cd = inner.find("]]>", lt + 9);
+      if (end_cd == std::string_view::npos) {
+        out->clear();
+        return false;
+      }
+      out->append(inner.data() + lt + 9, end_cd - (lt + 9));
+      pos = end_cd + 3;
+      continue;
+    }
+    out->push_back('<');
+    pos = lt + 1;
+  }
+  return true;
+}
+
+// P47-7: Strict single-value XML tag extractor rejecting duplicate occurrences
+// and malformed XML (unclosed comments, CDATA, or tags).
+XmlSingletonStatus extract_singleton_xml_tag(std::string_view xml,
+                                             std::string_view tag,
+                                             std::string *out) {
+  if (out) out->clear();
+  size_t cur = 0;
+  std::string_view first_inner;
+  bool malformed1 = false;
+  if (!find_next_xml_element_ex(xml, tag, &cur, &first_inner, &malformed1)) {
+    return malformed1 ? XmlSingletonStatus::kMalformed
+                      : XmlSingletonStatus::kMissing;
+  }
+  std::string_view second_inner;
+  bool malformed2 = false;
+  if (find_next_xml_element_ex(xml, tag, &cur, &second_inner, &malformed2)) {
+    return XmlSingletonStatus::kDuplicate;
+  }
+  if (malformed2) {
+    return XmlSingletonStatus::kMalformed;
+  }
+  std::string decoded;
+  if (!s3_xml_extract_text(first_inner, &decoded)) {
+    return XmlSingletonStatus::kMalformed;
+  }
+  if (out) *out = std::move(decoded);
+  return XmlSingletonStatus::kOk;
 }
 
 uint64_t jitter_us(uint64_t us) {
@@ -284,14 +490,11 @@ bool has_header_ci(const std::vector<HttpHeader> &hdrs, std::string_view name) {
 }  // namespace s3_detail
 
 bool parse_s3_endpoint(std::string_view raw, S3ParsedEndpoint *out) {
-  if (!out) return false;
-  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front()))) {
-    raw.remove_prefix(1);
-  }
-  while (!raw.empty() &&
-         (std::isspace(static_cast<unsigned char>(raw.back())) ||
-          raw.back() == '/')) {
-    raw.remove_suffix(1);
+  if (!out || raw.empty()) return false;
+  // P47-7: Reject CRLF, NUL, ASCII control characters, whitespace, and
+  // non-ASCII bytes anywhere in the S3 endpoint URL.
+  for (unsigned char c : raw) {
+    if (c <= 0x20 || c >= 0x7F) return false;
   }
   S3ParsedEndpoint ep;
   uint16_t default_port = 80;
@@ -316,15 +519,35 @@ bool parse_s3_endpoint(std::string_view raw, S3ParsedEndpoint *out) {
     return false;
   }
   std::string_view rest = raw.substr(host_start);
-  size_t slash = rest.find_first_of("/?#");
-  std::string_view auth =
-      (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
-  if (auth.empty() || auth.find('@') != std::string_view::npos) return false;
+  // P47-7: Reject non-empty path (anything other than empty or a single
+  // trailing '/'), query ('?'), or fragment ('#').
+  size_t delim = rest.find_first_of("/?#");
+  std::string_view auth = rest;
+  if (delim != std::string_view::npos) {
+    std::string_view tail = rest.substr(delim);
+    if (tail != "/") return false;
+    auth = rest.substr(0, delim);
+  }
+  if (auth.empty() || auth.find('@') != std::string_view::npos ||
+      auth.find('\\') != std::string_view::npos) {
+    return false;
+  }
 
   if (auth.front() == '[') {
     size_t close = auth.find(']');
     if (close == std::string_view::npos || close <= 1) return false;
-    ep.host = to_lower_ascii(auth.substr(1, close - 1));
+    std::string_view ipv6 = auth.substr(1, close - 1);
+    if (ipv6.size() < 2 || ipv6.size() > 45 ||
+        ipv6.find(':') == std::string_view::npos ||
+        ipv6.find(":::") != std::string_view::npos) {
+      return false;
+    }
+    for (char c : ipv6) {
+      const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                      (c >= 'A' && c <= 'F') || c == ':' || c == '.';
+      if (!ok) return false;
+    }
+    ep.host = to_lower_ascii(ipv6);
     std::string_view after = auth.substr(close + 1);
     if (!after.empty()) {
       if (after.front() != ':' || after.size() < 2) return false;
@@ -341,19 +564,52 @@ bool parse_s3_endpoint(std::string_view raw, S3ParsedEndpoint *out) {
       ep.host_hdr += ":" + std::to_string(ep.port);
     }
   } else {
-    size_t colon = auth.rfind(':');
+    if (auth.find('[') != std::string_view::npos ||
+        auth.find(']') != std::string_view::npos) {
+      return false;
+    }
+    size_t colon = auth.find(':');
+    std::string_view host_sv;
     if (colon != std::string_view::npos) {
-      ep.host = to_lower_ascii(auth.substr(0, colon));
+      if (auth.find(':', colon + 1) != std::string_view::npos) return false;
+      host_sv = auth.substr(0, colon);
+      std::string_view port_sv = auth.substr(colon + 1);
       uint64_t p = 0;
-      if (!parse_u64_sv(auth.substr(colon + 1), &p) || p == 0 || p > 65535) {
+      if (port_sv.empty() || !parse_u64_sv(port_sv, &p) || p == 0 ||
+          p > 65535) {
         return false;
       }
       ep.port = static_cast<uint16_t>(p);
     } else {
-      ep.host = to_lower_ascii(auth);
+      host_sv = auth;
       ep.port = default_port;
     }
-    if (ep.host.empty()) return false;
+    // Validate RFC 1123 hostname / IPv4 literal bytes strictly.
+    if (host_sv.empty() || host_sv.size() > 253 || host_sv.front() == '.' ||
+        host_sv.back() == '.' || host_sv.front() == '-' ||
+        host_sv.back() == '-') {
+      return false;
+    }
+    size_t label_start = 0;
+    while (label_start <= host_sv.size()) {
+      size_t dot = host_sv.find('.', label_start);
+      std::string_view label =
+          (dot == std::string_view::npos)
+              ? host_sv.substr(label_start)
+              : host_sv.substr(label_start, dot - label_start);
+      if (label.empty() || label.size() > 63 || label.front() == '-' ||
+          label.back() == '-') {
+        return false;
+      }
+      for (char c : label) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-';
+        if (!ok) return false;
+      }
+      if (dot == std::string_view::npos) break;
+      label_start = dot + 1;
+    }
+    ep.host = to_lower_ascii(host_sv);
     ep.host_hdr = ep.host;
     if (ep.port != default_port) {
       ep.host_hdr += ":" + std::to_string(ep.port);
@@ -366,24 +622,33 @@ bool parse_s3_endpoint(std::string_view raw, S3ParsedEndpoint *out) {
 
 std::vector<S3ParsedEndpoint> parse_s3_endpoints(std::string_view csv) {
   std::vector<S3ParsedEndpoint> out;
+  // P47-7: Reject any ASCII control character (including CRLF/NUL/tab) or
+  // non-ASCII byte anywhere in the endpoint list.
+  for (unsigned char c : csv) {
+    if (c < 0x20 || c >= 0x7F) return {};
+  }
+  while (!csv.empty() && csv.front() == ' ') csv.remove_prefix(1);
+  while (!csv.empty() && csv.back() == ' ') csv.remove_suffix(1);
+  if (csv.empty()) return out;
+
+  // P47-7: Fail-fast if ANY comma/semicolon-separated entry is empty or
+  // malformed instead of silently skipping bad entries.
   size_t pos = 0;
-  while (pos < csv.size()) {
-    while (pos < csv.size() &&
-           (csv[pos] == ',' || csv[pos] == ';' ||
-            std::isspace(static_cast<unsigned char>(csv[pos])))) {
-      pos++;
+  while (pos <= csv.size()) {
+    size_t sep = csv.find_first_of(",;", pos);
+    std::string_view entry =
+        (sep == std::string_view::npos) ? csv.substr(pos)
+                                        : csv.substr(pos, sep - pos);
+    while (!entry.empty() && entry.front() == ' ') entry.remove_prefix(1);
+    while (!entry.empty() && entry.back() == ' ') entry.remove_suffix(1);
+    if (entry.empty()) return {};
+    S3ParsedEndpoint ep;
+    if (!parse_s3_endpoint(entry, &ep)) {
+      return {};
     }
-    size_t start = pos;
-    while (pos < csv.size() && csv[pos] != ',' && csv[pos] != ';' &&
-           !std::isspace(static_cast<unsigned char>(csv[pos]))) {
-      pos++;
-    }
-    if (pos > start) {
-      S3ParsedEndpoint ep;
-      if (parse_s3_endpoint(csv.substr(start, pos - start), &ep)) {
-        out.push_back(std::move(ep));
-      }
-    }
+    out.push_back(std::move(ep));
+    if (sep == std::string_view::npos) break;
+    pos = sep + 1;
   }
   return out;
 }
@@ -770,10 +1035,11 @@ bool s3_parse_http_date(std::string_view s, struct timespec *out) {
 }
 
 std::string s3_extract_xml_tag(std::string_view xml, std::string_view tag) {
-  size_t cur = 0;
-  std::string_view inner;
-  if (!find_next_xml_element(xml, tag, &cur, &inner)) return {};
-  return s3_xml_unescape(inner);
+  std::string val;
+  if (extract_singleton_xml_tag(xml, tag, &val) != XmlSingletonStatus::kOk) {
+    return {};
+  }
+  return val;
 }
 
 std::string s3_extract_error_code(std::string_view xml) {
@@ -789,57 +1055,128 @@ bool s3_parse_list_v2_xml(std::string_view xml, S3ListV2Result *out) {
 
   size_t root_cur = 0;
   std::string_view body;
-  if (!find_next_xml_element(xml, "ListBucketResult", &root_cur, &body)) {
+  bool root_malformed = false;
+  if (!find_next_xml_element_ex(xml, "ListBucketResult", &root_cur, &body,
+                                &root_malformed)) {
+    return false;
+  }
+  std::string_view dup_root;
+  bool dup_malformed = false;
+  if (find_next_xml_element_ex(xml, "ListBucketResult", &root_cur, &dup_root,
+                               &dup_malformed) ||
+      dup_malformed) {
     return false;
   }
 
-  const bool url_encoded =
-      ascii_equals_ignore_case(s3_extract_xml_tag(body, "EncodingType"), "url");
-  auto decode_key = [&](std::string_view raw) -> std::string {
-    std::string unesc = s3_xml_unescape(raw);
-    return url_encoded ? s3_url_decode(unesc, /*plus_as_space=*/true) : unesc;
-  };
+  std::string enc_type;
+  auto enc_st = extract_singleton_xml_tag(body, "EncodingType", &enc_type);
+  if (enc_st == XmlSingletonStatus::kDuplicate ||
+      enc_st == XmlSingletonStatus::kMalformed) {
+    return false;
+  }
+  const bool url_encoded = ascii_equals_ignore_case(enc_type, "url");
 
-  out->is_truncated =
-      ascii_equals_ignore_case(s3_extract_xml_tag(body, "IsTruncated"), "true");
-  out->next_continuation_token =
-      s3_extract_xml_tag(body, "NextContinuationToken");
-  uint64_t kc = 0;
-  if (parse_u64_sv(s3_extract_xml_tag(body, "KeyCount"), &kc)) {
+  std::string trunc_str;
+  auto trunc_st = extract_singleton_xml_tag(body, "IsTruncated", &trunc_str);
+  if (trunc_st == XmlSingletonStatus::kDuplicate ||
+      trunc_st == XmlSingletonStatus::kMalformed) {
+    return false;
+  }
+  out->is_truncated = ascii_equals_ignore_case(trunc_str, "true");
+
+  std::string next_tok;
+  auto tok_st =
+      extract_singleton_xml_tag(body, "NextContinuationToken", &next_tok);
+  if (tok_st == XmlSingletonStatus::kDuplicate ||
+      tok_st == XmlSingletonStatus::kMalformed) {
+    return false;
+  }
+  out->next_continuation_token = std::move(next_tok);
+
+  std::string kc_str;
+  auto kc_st = extract_singleton_xml_tag(body, "KeyCount", &kc_str);
+  if (kc_st == XmlSingletonStatus::kDuplicate ||
+      kc_st == XmlSingletonStatus::kMalformed) {
+    return false;
+  }
+  if (kc_st == XmlSingletonStatus::kOk && !kc_str.empty()) {
+    uint64_t kc = 0;
+    if (!parse_u64_sv(kc_str, &kc)) return false;
     out->key_count = kc;
   }
 
-  // Parse <Contents> entries.
+  // Parse <Contents> entries strictly (P47-7: fail closed on duplicate critical
+  // tags, malformed XML, or invalid/negative/non-decimal/overflowing <Size>).
   size_t c_cur = 0;
   std::string_view c_block;
-  while (find_next_xml_element(body, "Contents", &c_cur, &c_block)) {
-    size_t k_cur = 0;
-    std::string_view raw_key;
-    if (!find_next_xml_element(c_block, "Key", &k_cur, &raw_key)) continue;
-    S3ListObjectEntry entry;
-    entry.key = decode_key(raw_key);
-    uint64_t sz = 0;
-    if (parse_u64_sv(s3_extract_xml_tag(c_block, "Size"), &sz)) {
-      entry.size = sz;
+  bool c_malformed = false;
+  while (find_next_xml_element_ex(body, "Contents", &c_cur, &c_block,
+                                  &c_malformed)) {
+    std::string key_text;
+    auto key_st = extract_singleton_xml_tag(c_block, "Key", &key_text);
+    if (key_st == XmlSingletonStatus::kDuplicate ||
+        key_st == XmlSingletonStatus::kMalformed) {
+      return false;
     }
-    std::string lm = s3_extract_xml_tag(c_block, "LastModified");
-    if (!lm.empty()) {
+    if (key_st == XmlSingletonStatus::kMissing) continue;
+
+    S3ListObjectEntry entry;
+    entry.key = url_encoded ? s3_url_decode(key_text, /*plus_as_space=*/true)
+                            : std::move(key_text);
+
+    std::string size_str;
+    auto sz_st = extract_singleton_xml_tag(c_block, "Size", &size_str);
+    if (sz_st != XmlSingletonStatus::kOk) {
+      return false;
+    }
+    uint64_t sz = 0;
+    if (!parse_u64_sv(size_str, &sz) ||
+        sz > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return false;
+    }
+    entry.size = sz;
+
+    std::string lm;
+    auto lm_st = extract_singleton_xml_tag(c_block, "LastModified", &lm);
+    if (lm_st == XmlSingletonStatus::kDuplicate ||
+        lm_st == XmlSingletonStatus::kMalformed) {
+      return false;
+    }
+    if (lm_st == XmlSingletonStatus::kOk && !lm.empty()) {
       (void)parse_rfc3339(lm, &entry.mtime);
     }
-    entry.etag = strip_etag_quotes(s3_extract_xml_tag(c_block, "ETag"));
+
+    std::string etag_raw;
+    auto et_st = extract_singleton_xml_tag(c_block, "ETag", &etag_raw);
+    if (et_st == XmlSingletonStatus::kDuplicate ||
+        et_st == XmlSingletonStatus::kMalformed) {
+      return false;
+    }
+    entry.etag = strip_etag_quotes(etag_raw);
     out->objects.push_back(std::move(entry));
   }
+  if (c_malformed) return false;
 
   // Parse <CommonPrefixes> entries.
   size_t p_cur = 0;
   std::string_view p_block;
-  while (find_next_xml_element(body, "CommonPrefixes", &p_cur, &p_block)) {
+  bool p_malformed = false;
+  while (find_next_xml_element_ex(body, "CommonPrefixes", &p_cur, &p_block,
+                                  &p_malformed)) {
     size_t sub_cur = 0;
     std::string_view raw_pfx;
-    while (find_next_xml_element(p_block, "Prefix", &sub_cur, &raw_pfx)) {
-      out->common_prefixes.push_back(decode_key(raw_pfx));
+    bool sub_malformed = false;
+    while (find_next_xml_element_ex(p_block, "Prefix", &sub_cur, &raw_pfx,
+                                    &sub_malformed)) {
+      std::string pfx_text;
+      if (!s3_xml_extract_text(raw_pfx, &pfx_text)) return false;
+      out->common_prefixes.push_back(
+          url_encoded ? s3_url_decode(pfx_text, /*plus_as_space=*/true)
+                      : std::move(pfx_text));
     }
+    if (sub_malformed) return false;
   }
+  if (p_malformed) return false;
 
   if (out->key_count == 0) {
     out->key_count = out->objects.size() + out->common_prefixes.size();

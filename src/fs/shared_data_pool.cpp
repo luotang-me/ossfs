@@ -56,11 +56,19 @@ std::vector<char *> SharedDataBufferPool::allocate_write(size_t count) {
     bool over_hard_limit = false;
     {
       SCOPED_LOCK(lock_);
-      if (write_hard_limit_blocks_ != std::numeric_limits<size_t>::max() &&
-          count <= write_hard_limit_blocks_ &&
-          write_used_ + count > write_hard_limit_blocks_) {
-        over_hard_limit = true;
-      } else {
+      if (write_hard_limit_blocks_ != std::numeric_limits<size_t>::max()) {
+        if (count > write_hard_limit_blocks_) {
+          LOG_WARN(
+              "write buffer pool request ` blocks exceeds hard limit ` blocks",
+              count, write_hard_limit_blocks_);
+          return {};
+        }
+        if (write_used_ > write_hard_limit_blocks_ ||
+            count > write_hard_limit_blocks_ - write_used_) {
+          over_hard_limit = true;
+        }
+      }
+      if (!over_hard_limit) {
         addresses =
             take_blocks_locked(count, std::numeric_limits<size_t>::max());
         write_used_ += addresses.size();

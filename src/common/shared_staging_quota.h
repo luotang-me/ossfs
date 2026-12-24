@@ -98,6 +98,11 @@ class SharedStagingQuota {
     uint64_t fair_tier_defers = 0;
     uint64_t exhausted_failures = 0;
     uint64_t waiter_wakeups = 0;
+    // P47-8: Multi-mount contention, stride grant round & line-jump telemetry.
+    uint64_t grant_round = 0;
+    uint64_t sync_line_jump_defers = 0;
+    size_t competing_mounts = 0;
+    size_t async_waiting_callers = 0;
   };
 
   explicit SharedStagingQuota(uint64_t total_limit_bytes = 10ULL * 1024 * 1024 * 1024)
@@ -126,13 +131,15 @@ class SharedStagingQuota {
     return pressure_active_;
   }
 
-  bool join(const std::string &mount_id, EvictCallback cb = nullptr) {
+  bool join(const std::string &mount_id, EvictCallback cb = nullptr,
+            bool self_releasing = false) {
     if (mount_id.empty()) return false;
     std::lock_guard<std::mutex> lk(mu_);
     if (mounts_.count(mount_id) != 0) return false;
     MountEntry e;
     e.id = mount_id;
     e.evict_cb = std::move(cb);
+    e.callback_self_releases = self_releasing;
     mounts_[mount_id] = std::move(e);
     return true;
   }
@@ -209,15 +216,27 @@ class SharedStagingQuota {
         return false;
       }
       if (async_waiters_.empty() &&
-          total_used_bytes_ + bytes <= total_limit_bytes_) {
+          bytes <= total_limit_bytes_ &&
+          total_used_bytes_ <= total_limit_bytes_ - bytes) {
         it->second.used_bytes += bytes;
         total_used_bytes_ += bytes;
         update_hysteresis_locked();
         immediate = true;
         notif.add(std::move(on_granted), true);
       } else {
-        async_waiters_.push_back(
-            AsyncWaiter{mount_id, bytes, std::move(on_granted)});
+        // P47-8: Assign stride-scheduled target grant round (+1/+2/+3 by fair
+        // tier) so light mounts get priority under contention without ever
+        // starving heavy mounts indefinitely.
+        it->second.active_waiters++;
+        const uint32_t tier = compute_tier_locked(it->second.used_bytes);
+        const uint64_t stride = static_cast<uint64_t>(tier) + 1ULL;
+        const uint64_t base =
+            std::max<uint64_t>(grant_round_, it->second.next_grant_round);
+        const uint64_t target_round = base + stride;
+        it->second.next_grant_round = target_round;
+        async_waiters_.push_back(AsyncWaiter{mount_id, bytes,
+                                             std::move(on_granted),
+                                             target_round, ++enqueue_seq_});
       }
     }
     return immediate;
@@ -236,15 +255,23 @@ class SharedStagingQuota {
                    bool enforce_fairness = true) {
     if (bytes == 0) return true;
     for (uint32_t attempt = 0; attempt <= kMaxQuotaRetries; ++attempt) {
-      std::vector<std::pair<std::string, EvictCallback>> victims;
+      struct Victim {
+        std::string id;
+        EvictCallback cb;
+        bool self_releasing = false;
+      };
+      std::vector<Victim> victims;
       uint64_t deficit = 0;
       {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = mounts_.find(mount_id);
         if (it == mounts_.end()) return false;
 
-        if (enforce_fairness && attempt == 0 && mounts_.size() >= 2 &&
-            total_limit_bytes_ > 0 &&
+        // P47-8: Trigger Tier-2 fair throttling ONLY under real multi-mount
+        // contention (>= 2 active mounts with used_bytes > 0 or waiting
+        // callers), never merely because idle mounts joined.
+        if (enforce_fairness && attempt == 0 &&
+            competing_mounts_locked() >= 2 && total_limit_bytes_ > 0 &&
             (pressure_active_ || total_used_bytes_ * 4 >= total_limit_bytes_ * 3)) {
           uint32_t tier = compute_tier_locked(it->second.used_bytes);
           uint32_t interval = tier + 1;
@@ -255,7 +282,17 @@ class SharedStagingQuota {
           }
         }
 
-        if (total_used_bytes_ + bytes <= total_limit_bytes_) {
+        // P47-8: Forbid synchronous try_acquire() from line-jumping ahead of
+        // queued async waiters when granting `bytes` would starve the head
+        // async waiter of required headroom.
+        if (!async_waiters_.empty() &&
+            would_block_head_async_waiter_locked(bytes)) {
+          sync_line_jump_defers_++;
+          return false;
+        }
+
+        if (bytes <= total_limit_bytes_ &&
+            total_used_bytes_ <= total_limit_bytes_ - bytes) {
           it->second.used_bytes += bytes;
           total_used_bytes_ += bytes;
           update_hysteresis_locked();
@@ -285,7 +322,8 @@ class SharedStagingQuota {
                     return a.first > b.first;
                   });
         for (const auto &[_, id] : order) {
-          victims.emplace_back(id, mounts_[id].evict_cb);
+          const auto &me = mounts_[id];
+          victims.push_back(Victim{id, me.evict_cb, me.callback_self_releases});
         }
       }
 
@@ -295,15 +333,39 @@ class SharedStagingQuota {
         return false;
       }
 
+      auto invoke_evict_phase = [&](const Victim &v, EvictPhase phase,
+                                    uint64_t want) -> uint64_t {
+        uint64_t rel_before = 0;
+        {
+          std::lock_guard<std::mutex> lk(mu_);
+          auto mit = mounts_.find(v.id);
+          if (mit != mounts_.end()) rel_before = mit->second.total_released_bytes;
+        }
+        uint64_t f = v.cb(phase, want);
+        uint64_t rel_after = rel_before;
+        {
+          std::lock_guard<std::mutex> lk(mu_);
+          auto mit = mounts_.find(v.id);
+          if (mit != mounts_.end()) rel_after = mit->second.total_released_bytes;
+        }
+        const uint64_t self_released =
+            (rel_after >= rel_before) ? (rel_after - rel_before) : 0;
+        if (v.self_releasing) {
+          // P45-3: Quota-charged owner already released its exact charged bytes
+          // via release(); never double-release `f` or subtract uncharged bytes.
+          return self_released;
+        }
+        if (f > self_released) {
+          release(v.id, f - self_released);
+        }
+        return std::max(f, self_released);
+      };
+
       uint64_t freed_clean = 0;
-      for (const auto &[vid, cb] : victims) {
+      for (const auto &v : victims) {
         if (freed_clean >= deficit) break;
         uint64_t want = deficit - freed_clean;
-        uint64_t f = cb(EvictPhase::kClean, want);
-        if (f > 0) {
-          release(vid, f);
-          freed_clean += f;
-        }
+        freed_clean += invoke_evict_phase(v, EvictPhase::kClean, want);
       }
       if (freed_clean > 0) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -313,14 +375,10 @@ class SharedStagingQuota {
 
       uint64_t remaining = deficit - freed_clean;
       uint64_t freed_dirty = 0;
-      for (const auto &[vid, cb] : victims) {
+      for (const auto &v : victims) {
         if (freed_dirty >= remaining) break;
         uint64_t want = remaining - freed_dirty;
-        uint64_t f = cb(EvictPhase::kDirty, want);
-        if (f > 0) {
-          release(vid, f);
-          freed_dirty += f;
-        }
+        freed_dirty += invoke_evict_phase(v, EvictPhase::kDirty, want);
       }
       if (freed_dirty > 0) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -347,12 +405,18 @@ class SharedStagingQuota {
                           std::chrono::milliseconds(timeout_ms);
     uint64_t photon_backoff_us = 250;
     std::unique_lock<std::mutex> lk(mu_);
+    auto init_it = mounts_.find(mount_id);
+    if (init_it == mounts_.end()) return false;
+    init_it->second.active_waiters++;
     waiting_callers_++;
     bool acquired = false;
     while (!acquired) {
       auto it = mounts_.find(mount_id);
       if (it == mounts_.end()) break;
-      if (total_used_bytes_ + bytes <= total_limit_bytes_) {
+      const bool blocked_by_async =
+          !async_waiters_.empty() && would_block_head_async_waiter_locked(bytes);
+      if (!blocked_by_async && bytes <= total_limit_bytes_ &&
+          total_used_bytes_ <= total_limit_bytes_ - bytes) {
         it->second.used_bytes += bytes;
         total_used_bytes_ += bytes;
         update_hysteresis_locked();
@@ -377,8 +441,12 @@ class SharedStagingQuota {
       } else if (wait_cv_.wait_until(lk, deadline) == std::cv_status::timeout) {
         // One final check at deadline.
         auto it2 = mounts_.find(mount_id);
-        if (it2 != mounts_.end() &&
-            total_used_bytes_ + bytes <= total_limit_bytes_) {
+        const bool blocked2 =
+            !async_waiters_.empty() &&
+            would_block_head_async_waiter_locked(bytes);
+        if (it2 != mounts_.end() && !blocked2 &&
+            bytes <= total_limit_bytes_ &&
+            total_used_bytes_ <= total_limit_bytes_ - bytes) {
           it2->second.used_bytes += bytes;
           total_used_bytes_ += bytes;
           update_hysteresis_locked();
@@ -387,6 +455,10 @@ class SharedStagingQuota {
         }
         break;
       }
+    }
+    auto fin_it = mounts_.find(mount_id);
+    if (fin_it != mounts_.end() && fin_it->second.active_waiters > 0) {
+      fin_it->second.active_waiters--;
     }
     waiting_callers_--;
     return acquired;
@@ -402,6 +474,7 @@ class SharedStagingQuota {
       if (it == mounts_.end()) return;
       uint64_t dec = std::min(bytes, it->second.used_bytes);
       it->second.used_bytes -= dec;
+      it->second.total_released_bytes += dec;
       total_used_bytes_ =
           (total_used_bytes_ >= dec) ? (total_used_bytes_ - dec) : 0;
       update_hysteresis_locked();
@@ -431,6 +504,10 @@ class SharedStagingQuota {
     s.fair_tier_defers = fair_tier_defers_;
     s.exhausted_failures = exhausted_failures_;
     s.waiter_wakeups = waiter_wakeups_;
+    s.grant_round = grant_round_;
+    s.sync_line_jump_defers = sync_line_jump_defers_;
+    s.competing_mounts = competing_mounts_locked();
+    s.async_waiting_callers = async_waiters_.size();
     return s;
   }
 
@@ -438,7 +515,11 @@ class SharedStagingQuota {
   struct MountEntry {
     std::string id;
     uint64_t used_bytes = 0;
+    uint64_t total_released_bytes = 0;
     uint64_t round_counter = 0;
+    uint64_t next_grant_round = 0;
+    uint32_t active_waiters = 0;
+    bool callback_self_releases = false;
     EvictCallback evict_cb;
   };
 
@@ -458,15 +539,23 @@ class SharedStagingQuota {
     }
   }
 
-  uint32_t compute_tier_locked(uint64_t used) const {
-    if (mounts_.empty() || total_limit_bytes_ == 0) return 0;
-    // P27 (P1-5): Divide Q/M by active competing mounts (used_bytes > 0 or
-    // waiting) rather than counting idle zero-usage mounts.
+  size_t competing_mounts_locked() const {
     size_t active_m = 0;
     for (const auto &kv : mounts_) {
-      if (kv.second.used_bytes > 0) ++active_m;
+      if (kv.second.used_bytes > 0 || kv.second.active_waiters > 0) {
+        ++active_m;
+      }
     }
-    if (active_m == 0) active_m = 1;
+    return active_m;
+  }
+
+  uint32_t compute_tier_locked(uint64_t used) const {
+    if (mounts_.empty() || total_limit_bytes_ == 0) return 0;
+    // P27 (P1-5) + P47-8: Divide Q/M by actually contending mounts (used_bytes
+    // > 0 or waiting callers); never throttle a single active mount when all
+    // sibling mounts are idle.
+    const size_t active_m = competing_mounts_locked();
+    if (active_m < 2) return 0;
     uint64_t fair = total_limit_bytes_ / active_m;
     if (fair == 0) return 0;
     if (used <= fair) return 0;
@@ -478,13 +567,41 @@ class SharedStagingQuota {
     std::string mount_id;
     uint64_t bytes = 0;
     WakeCallback cb;
+    uint64_t target_round = 0;
+    uint64_t enqueue_seq = 0;
   };
 
+  std::deque<AsyncWaiter>::const_iterator pick_head_async_waiter_locked() const {
+    auto best_it = async_waiters_.end();
+    for (auto it = async_waiters_.begin(); it != async_waiters_.end(); ++it) {
+      if (mounts_.find(it->mount_id) == mounts_.end()) continue;
+      if (best_it == async_waiters_.end() ||
+          it->target_round < best_it->target_round ||
+          (it->target_round == best_it->target_round &&
+           it->enqueue_seq < best_it->enqueue_seq)) {
+        best_it = it;
+      }
+    }
+    return best_it;
+  }
+
+  bool would_block_head_async_waiter_locked(uint64_t sync_bytes) const {
+    auto head_it = pick_head_async_waiter_locked();
+    if (head_it == async_waiters_.end()) return false;
+    const uint64_t need = std::min<uint64_t>(head_it->bytes, total_limit_bytes_);
+    if (sync_bytes > total_limit_bytes_) return true;
+    if (need > total_limit_bytes_ - sync_bytes) return true;
+    return total_used_bytes_ > total_limit_bytes_ - sync_bytes - need;
+  }
+
   void satisfy_async_waiters_locked(NotificationScope *notif) {
-    // P23/P24 (Mode-2 fair async waiter selection): purge removed mounts, then
-    // select the eligible waiter belonging to the mount with the lowest current
-    // `used_bytes` (tie-breaking by arrival order) so a heavy mount cannot
-    // starve lighter co-located mounts in the async queue.
+    // P23/P24 + P47-8 (Mode-2 stride grant_round_ anti-starvation scheduler):
+    // Purge removed mounts, then always select the waiter with the lowest
+    // `(target_round, enqueue_seq)` where target_round advances by +1/+2/+3
+    // according to fair tier (Tier 0/1/2). Because target_round is monotonic
+    // and bounded, light mounts get priority under contention without ever
+    // starving heavy mounts indefinitely, and smaller later waiters cannot jump
+    // ahead of a larger head waiter.
     for (auto it = async_waiters_.begin(); it != async_waiters_.end();) {
       if (mounts_.find(it->mount_id) == mounts_.end()) {
         notif->add(std::move(it->cb), false);
@@ -495,20 +612,36 @@ class SharedStagingQuota {
     }
     while (!async_waiters_.empty()) {
       auto best_it = async_waiters_.end();
-      uint64_t best_used = UINT64_MAX;
       for (auto it = async_waiters_.begin(); it != async_waiters_.end(); ++it) {
-        auto mit = mounts_.find(it->mount_id);
-        if (mit == mounts_.end()) continue;
-        if (total_used_bytes_ + it->bytes > total_limit_bytes_) continue;
-        if (mit->second.used_bytes < best_used) {
-          best_used = mit->second.used_bytes;
+        if (mounts_.find(it->mount_id) == mounts_.end()) continue;
+        if (best_it == async_waiters_.end() ||
+            it->target_round < best_it->target_round ||
+            (it->target_round == best_it->target_round &&
+             it->enqueue_seq < best_it->enqueue_seq)) {
           best_it = it;
         }
       }
       if (best_it == async_waiters_.end()) break;
       auto mit = mounts_.find(best_it->mount_id);
+      if (best_it->bytes > total_limit_bytes_) {
+        if (mit != mounts_.end() && mit->second.active_waiters > 0) {
+          mit->second.active_waiters--;
+        }
+        notif->add(std::move(best_it->cb), false);
+        async_waiters_.erase(best_it);
+        continue;
+      }
+      if (total_used_bytes_ > total_limit_bytes_ - best_it->bytes) {
+        // Head waiter cannot fit yet; preserve headroom instead of letting
+        // later waiters jump ahead and starve it.
+        break;
+      }
       mit->second.used_bytes += best_it->bytes;
+      if (mit->second.active_waiters > 0) {
+        mit->second.active_waiters--;
+      }
       total_used_bytes_ += best_it->bytes;
+      grant_round_ = std::max<uint64_t>(grant_round_, best_it->target_round);
       update_hysteresis_locked();
       waiter_wakeups_++;
       notif->add(std::move(best_it->cb), true);
@@ -531,6 +664,9 @@ class SharedStagingQuota {
   uint64_t fair_tier_defers_ = 0;
   uint64_t exhausted_failures_ = 0;
   uint64_t waiter_wakeups_ = 0;
+  uint64_t grant_round_ = 0;
+  uint64_t enqueue_seq_ = 0;
+  uint64_t sync_line_jump_defers_ = 0;
   std::unordered_map<std::string, MountEntry> mounts_;
 };
 

@@ -46,6 +46,10 @@ static ssize_t read_range_from_oss(OssFs *fs, std::string_view path, void *buf,
   if (ret < 0) {
     LOG_ERROR("fail to read ` from oss, offset:`, size:`, ret: `", path, offset,
               count, ret);
+  } else if (ret > 0) {
+    const uint64_t mid = SharedPrefetchPool::mount_id_for_ptr(fs);
+    BandwidthGovernor::global().account_foreground_for_mount(
+        mid, static_cast<uint64_t>(ret));
   }
   return ret;
 }
@@ -326,6 +330,11 @@ again:
                                     static_cast<uint64_t>(offset));
     };
     r = GET_BACKGROUND_OBJ_STORE_AND_PERFORM(fs_, direct_get, 0);
+    if (r > 0) {
+      const uint64_t mid = SharedPrefetchPool::mount_id_for_ptr(fs_);
+      BandwidthGovernor::global().account_foreground_for_mount(
+          mid, static_cast<uint64_t>(r));
+    }
     if (r >= 0 && static_cast<size_t>(r) != count) {
       LOG_ERROR(
           "direct GET short read for file: `, nodeid: `, offset: `, expected: `, got: `",
@@ -586,7 +595,9 @@ ssize_t OssCachedReader::do_refill_range(IObjStore *obj_store,
       return -EIO;
     }
     if (!from_bg_prefetch && got > 0) {
-      BandwidthGovernor::global().account_foreground(static_cast<uint64_t>(got));
+      const uint64_t mid = SharedPrefetchPool::mount_id_for_ptr(fs_);
+      BandwidthGovernor::global().account_foreground_for_mount(
+          mid, static_cast<uint64_t>(got));
     }
 
     if (input) {
@@ -1074,15 +1085,39 @@ ssize_t OssDirectReader::read_range_from_oss(void *buf, size_t count,
   iovec iov{buf, count};
   ssize_t r = PERFORM_BACKGROUND_OBJ_REQUEST(
       fs_, get_object_range, get_path(), &iov, 1, offset, &response_etag);
+  // P46-10: Map -ENOENT / -ESTALE identically to OssCachedReader so
+  // OssFileHandle::pread()'s path/ETag auto-refresh retry works for O_DIRECT
+  // reads too (rename + external overwrite self-refresh).
+  if (r == -ENOENT) {
+    LOG_WARN("OssDirectReader got -ENOENT, anchored path may be stale, path `",
+             get_path());
+    return -E_REFILL_PATH_ENOENT;
+  }
+  if (r == -ESTALE) {
+    LOG_WARN(
+        "OssDirectReader got -ESTALE, triggering clean inode refresh, path `",
+        get_path());
+    return -E_REFILL_ETAG_MISMATCH;
+  }
   if (r < 0) return r;
+  // P46-10: Report foreground O_DIRECT read bytes into per-mount + global
+  // BandwidthGovernor so direct bursts properly pace concurrent background
+  // prefetch without sleeping foreground reads.
+  if (r > 0) {
+    const uint64_t mid = SharedPrefetchPool::mount_id_for_ptr(fs_);
+    BandwidthGovernor::global().account_foreground_for_mount(
+        mid, static_cast<uint64_t>(r));
+  }
+  if (!expected_etag.empty() && !response_etag.empty() &&
+      !expected_etag.equals(response_etag)) {
+    LOG_WARN("OssDirectReader etag mismatch, path `, expected `, got `",
+             get_path(), expected_etag.to_string(), response_etag);
+    return -E_REFILL_ETAG_MISMATCH;
+  }
   if (static_cast<size_t>(r) != count) {
     LOG_ERROR("OssDirectReader short read for `, off `, expected `, got `",
               get_path(), offset, count, r);
     return -EIO;
-  }
-  if (!expected_etag.empty() && !response_etag.empty() &&
-      !expected_etag.equals(response_etag)) {
-    return -E_REFILL_ETAG_MISMATCH;
   }
   return r;
 }

@@ -24,6 +24,7 @@
 
 #include <fcntl.h>
 #include <photon/common/range-lock.h>
+#include <photon/thread/thread.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -642,13 +643,31 @@ struct FileInode final : public Inode {
            has_pending_mtime || has_pending_atime ||
            !pending_xattr_ops.empty() || !pending_access_acl.empty();
   }
-  // P41-1: Inode-owned flush coalescing state (pinned by InodeRef for the
-  // entire duration of fdatasync(), eliminating raw rw_ctx pointer UAF).
+  // P41-1 + P45-1: Inode-owned flush coalescing & serialization state (pinned
+  // by InodeRef for the entire duration of fdatasync()/release(), eliminating
+  // raw rw_ctx pointer UAF and off-wlock flush_unlocked_upload TOCTOU).
   std::mutex flush_mu;
   std::condition_variable flush_cv;
   bool flush_in_progress = false;
+  std::atomic<bool> flush_in_progress_atomic{false};
   uint64_t flush_gen = 0;
   int last_flush_err = 0;
+
+  // Wait until any in-flight flush_unlocked_upload() or release flush completes.
+  // Caller MUST NOT hold `inode_lock` across this wait.
+  void wait_flush_idle_unlocked() {
+    if (!flush_in_progress_atomic.load(std::memory_order_acquire)) return;
+    std::unique_lock<std::mutex> fl(flush_mu);
+    while (flush_in_progress) {
+      if (photon::CURRENT != nullptr) {
+        fl.unlock();
+        photon::thread_usleep(1000);
+        fl.lock();
+      } else {
+        flush_cv.wait(fl, [&]() { return !flush_in_progress; });
+      }
+    }
+  }
   // P17 (P0-9): True once cold-open has hydrated full POSIX metadata via HEAD
   // (or the file was created locally).
   bool posix_meta_hydrated = false;

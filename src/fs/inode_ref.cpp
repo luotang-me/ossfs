@@ -23,6 +23,7 @@
 #include "common/async_path_lock.h"
 #include "common/utils.h"
 #include "fs.h"
+#include "hidden_namespace.h"
 
 DEFINE_bool(enable_locking_debug_logs, false, "enable locking debug logs");
 
@@ -56,7 +57,8 @@ static void unlock_path(Inode *parent, Inode *wnode, Inode *end) {
     wnode->ref_ctr--;
   }
 
-  for (auto inode = parent; inode->nodeid != kMountPointNodeId && inode != end;
+  for (auto inode = parent;
+       inode != nullptr && inode->nodeid != kMountPointNodeId && inode != end;
        inode = inode->parent) {
     RELEASE_ASSERT(inode->pathlock != 0);
     RELEASE_ASSERT(inode->pathlock != PATHLOCK_WRITE);
@@ -228,7 +230,10 @@ static int try_get_path2(Inode *parent1, std::string_view name1, Inode *parent2,
     err = try_get_path(parent2, name2, path2, wnode2);
     if (err) {
       Inode *wn1 = wnode1 ? *wnode1 : nullptr;
-      unlock_path(parent1, wn1, nullptr);
+      Inode *p1_unlock =
+          (name1.empty() && wn1 != nullptr && wn1 == parent1) ? parent1->parent
+                                                              : parent1;
+      unlock_path(p1_unlock, wn1, nullptr);
       if (path1) *path1 = "";
       if (wnode1) *wnode1 = nullptr;
     }
@@ -318,14 +323,24 @@ static int wait_path(LockQueueElement **head_ptr, LockQueueElement *qe,
   }
   if (interrupted && qe->err == 0) {
     // Lock was granted concurrently just as interrupt arrived; unwind cleanly.
+    // P45-2: For kPathTypeWrite (name.empty() && *wnode == parent), ancestors
+    // were read-locked starting at parent->parent (matching return_inode_ref);
+    // passing parent as both parent and wnode hits RELEASE_ASSERT(pathlock!=0).
+    auto unwind_one = [](Inode *parent, std::string_view name,
+                         Inode **wnode_ptr, std::string *path_ptr) {
+      Inode *wn = wnode_ptr ? *wnode_ptr : nullptr;
+      Inode *unlock_parent =
+          (name.empty() && wn != nullptr && wn == parent) ? parent->parent
+                                                          : parent;
+      unlock_path(unlock_parent, wn, nullptr);
+      if (wnode_ptr) *wnode_ptr = nullptr;
+      if (path_ptr) path_ptr->clear();
+    };
     if (!qe->path2) {
-      unlock_path(qe->parent1, qe->wnode1 ? *qe->wnode1 : nullptr, nullptr);
-      if (qe->wnode1) *qe->wnode1 = nullptr;
+      unwind_one(qe->parent1, qe->name1, qe->wnode1, qe->path1);
     } else {
-      unlock_path(qe->parent1, qe->wnode1 ? *qe->wnode1 : nullptr, nullptr);
-      unlock_path(qe->parent2, qe->wnode2 ? *qe->wnode2 : nullptr, nullptr);
-      if (qe->wnode1) *qe->wnode1 = nullptr;
-      if (qe->wnode2) *qe->wnode2 = nullptr;
+      unwind_one(qe->parent1, qe->name1, qe->wnode1, qe->path1);
+      unwind_one(qe->parent2, qe->name2, qe->wnode2, qe->path2);
     }
     wake_up_queued(*head_ptr);
     return -EINTR;
@@ -367,7 +382,7 @@ const InodeRef OssFs::get_inode_ref(uint64_t nodeid,
          (inode->has_retained_detached_meta_atomic() ||
           (inode->is_file() &&
            (static_cast<FileInode *>(inode)->has_promoted_hidden_path_atomic() ||
-            overwrite_retention_.find(nodeid, nullptr)))));
+            overwrite_retention().find(nodeid, nullptr)))));
     if (retain_stale_ref) {
       // Preserve the extra ref_ctr++ acquired at line 246 and leave
       // ref.inode_path empty so return_inode_ref() decrements ref_ctr-- without

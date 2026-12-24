@@ -20,6 +20,8 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -63,11 +65,27 @@ class MountpointQosController {
 
   static MountpointQosController &global();
 
+  // P45-7: Per-mount QoS controller registry isolating multi-mount quotas
+  // while keeping `global()` working for legacy single-mount callers & tests.
+  static std::shared_ptr<MountpointQosController> for_mount(
+      const std::string &mount_id);
+  static void remove_mount(const std::string &mount_id);
+
   static const char *dim_name(Dim d);
   static bool parse_dim_name(std::string_view name, Dim *out);
 
   // Dynamically updates rate and optional burst for one dimension (0 disables).
   void configure(Dim d, uint64_t rate_per_sec, uint64_t burst = 0);
+
+  // P45-7: Optional base vs effective config layering.
+  // `set_base_config` records the baseline config and applies it to the
+  // effective bucket; runtime overrides via `configure()`/`apply_spec()` alter
+  // only the effective config; `reset_to_base()` restores effective limits.
+  void set_base_config(Dim d, uint64_t rate_per_sec, uint64_t burst = 0);
+  void set_base_config(const std::array<DimConfig, kNumDims> &configs);
+  DimConfig get_base_config(Dim d) const;
+  void reset_to_base();
+  void reset_to_base(Dim d);
 
   // Disables all 7 QoS limits immediately.
   void reset_all();
@@ -147,11 +165,17 @@ class MountpointQosController {
   uint64_t oversized_bypasses() const {
     return oversized_bypasses_.load(std::memory_order_relaxed);
   }
+  uint32_t pending_waiters(Dim d) const {
+    const size_t idx = static_cast<size_t>(d);
+    if (idx >= kNumDims) return 0;
+    return buckets_[idx].pending_waiters.load(std::memory_order_acquire);
+  }
   DimConfig get_config(Dim d) const;
   std::string format_status_json() const;
 
  private:
   struct alignas(64) Bucket {
+    mutable std::mutex mu;
     std::atomic<uint64_t> rate_per_sec{0};
     std::atomic<uint64_t> burst{0};
     std::atomic<uint64_t> tokens{0};
@@ -160,6 +184,12 @@ class MountpointQosController {
     // P42-4: Active waiter count for FIFO anti-starvation gating so small IOs
     // cannot barge ahead and starve queued large IOs.
     std::atomic<uint32_t> pending_waiters{0};
+  };
+
+  struct DualTryResult {
+    bool admitted = false;
+    uint64_t wi_us = 0;
+    uint64_t wb_us = 0;
   };
 
   void acquire_single_async_impl(Dim d, uint64_t cost,
@@ -179,6 +209,11 @@ class MountpointQosController {
   static uint64_t steady_now_ns();
   static void wait_us(uint64_t us);
   void refill(Bucket &b, uint64_t now_ns);
+  void refill_locked(Bucket &b, uint64_t now_ns);
+  void record_oversized_bypass(uint64_t cost, uint64_t burst);
+  DualTryResult try_consume_dual_atomic(Dim iops_dim, uint64_t iops_cost,
+                                        Dim bw_dim, uint64_t bytes,
+                                        uint64_t now_ns, bool check_fifo);
   // Returns 0 if acquired, or recommended wait time in microseconds if
   // currently insufficient. Sets *bypassed = true if cost > burst.
   uint64_t try_consume(Bucket &b, uint64_t cost, uint64_t now_ns,
@@ -187,6 +222,8 @@ class MountpointQosController {
   uint64_t estimate_wait_us(const Bucket &b, uint64_t missing) const;
 
   std::array<Bucket, kNumDims> buckets_;
+  mutable std::mutex base_cfg_mu_;
+  std::array<DimConfig, kNumDims> base_configs_{};
   // Keep fast-path read-mostly bitmask and shutdown flag isolated from
   // write-heavy throttle counters to eliminate cross-core false sharing.
   alignas(64) std::atomic<uint32_t> active_mask_{0};

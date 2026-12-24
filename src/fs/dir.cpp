@@ -16,15 +16,109 @@
 
 #include "dir.h"
 
+#include "common/persisted_dir_cursor.h"
 #include "fs.h"
 
 namespace OssFileSystem {
 
+PersistedDirCursorStore::CursorRecord OssDirHandle::export_cursor_locked()
+    const {
+  PersistedDirCursorStore::CursorRecord rec;
+  rec.fh = persistent_fh_id_;
+  rec.dir_nodeid = inode_ ? inode_->nodeid : 0;
+  if (has_terminal_eof_) {
+    rec.offset = static_cast<uint64_t>(
+        terminal_eof_offset_ > 0 ? terminal_eof_offset_
+                                 : (fill_cnt_ > 0 ? fill_cnt_ : 0));
+    rec.last_marker_name.clear();
+    rec.is_eof = true;
+  } else {
+    rec.offset = static_cast<uint64_t>(
+        cur_page_start_offset_ > 0 ? cur_page_start_offset_ : 0);
+    rec.last_marker_name = cur_page_start_marker_;
+    rec.is_eof = false;
+  }
+  return rec;
+}
+
+PersistedDirCursorStore::CursorRecord OssDirHandle::export_cursor() const {
+  std::lock_guard<std::mutex> lk(const_cast<std::mutex &>(dir_lock_));
+  return export_cursor_locked();
+}
+
+bool OssDirHandle::restore_cursor(
+    const PersistedDirCursorStore::CursorRecord &rec) {
+  std::lock_guard<std::mutex> lk(dir_lock_);
+  if (rec.fh != 0) {
+    persistent_fh_id_ = rec.fh;
+  }
+  cur_list_res_.clear();
+  last_response_.clear();
+  dirty_children_.clear();
+  dirty_child_iter_ = dirty_children_.end();
+  pos_ = 0;
+  if (!page_evidence_spans_.empty()) page_evidence_spans_.clear();
+  cursor_persist_failed_ = false;
+  cursor_persist_err_ = 0;
+
+  if (rec.is_eof) {
+    fill_cnt_ = static_cast<off_t>(rec.offset);
+    has_tried_listing_ = true;
+    last_marker_.clear();
+    cur_page_start_marker_.clear();
+    cur_page_start_offset_ = fill_cnt_;
+    has_terminal_eof_ = true;
+    terminal_eof_offset_ = fill_cnt_;
+    next_cache_offset_ = rec.offset;
+    has_restored_cursor_ = true;
+    return true;
+  }
+
+  has_terminal_eof_ = false;
+  terminal_eof_offset_ = 0;
+  fill_cnt_ = static_cast<off_t>(rec.offset);
+  cur_page_start_offset_ = fill_cnt_;
+  cur_page_start_marker_ = rec.last_marker_name;
+  last_marker_ = rec.last_marker_name;
+  has_tried_listing_ = !rec.last_marker_name.empty() || rec.offset > 0;
+  next_cache_offset_ = rec.offset;
+  has_restored_cursor_ = (!rec.last_marker_name.empty() || rec.offset > 0);
+  if (session_cache_ && !rec.last_marker_name.empty()) {
+    session_cache_->record_page_token(rec.offset, rec.last_marker_name);
+  }
+  return true;
+}
+
+int OssDirHandle::commit_cursor_locked() {
+  if (persistent_fh_id_ == 0 || suppress_cursor_persist_ || !fs_) return 0;
+  if (cursor_persist_failed_) return cursor_persist_err_;
+  PersistedDirCursorStore::CursorRecord rec = export_cursor_locked();
+  if (rec.dir_nodeid == 0) return 0;
+  if (!rec.is_eof &&
+      rec.last_marker_name.size() > PersistedDirCursorStore::kMaxMarkerBytes) {
+    rec.offset = 0;
+    rec.last_marker_name.clear();
+  }
+  int rc = fs_->persist_dir_cursor(rec);
+  if (rc < 0) {
+    mark_cursor_persist_failed(rc);
+    return rc;
+  }
+  return 0;
+}
+
 void OssDirHandle::ingest_page_to_session_cache(
     const std::string &page_start_marker) {
-  // P42-8: Record PageEvidenceSpan interval [first_name, last_name] +
-  // directory mutation epoch for every fetched page.
-  if (inode_) {
+  cur_page_start_marker_ = page_start_marker;
+  cur_page_start_offset_ =
+      static_cast<off_t>(dirty_children_.size() + next_cache_offset_);
+  // P42-8 + P48-3: Only allocate/record PageEvidenceSpan intervals when
+  // explicitly enabled on this handle, avoiding unconditional per-page string
+  // and vector allocations on the directory listing hot path.
+  if (unlikely(track_page_evidence_) && inode_ && max_page_evidence_spans_ > 0) {
+    if (page_evidence_spans_.size() >= max_page_evidence_spans_) {
+      page_evidence_spans_.erase(page_evidence_spans_.begin());
+    }
     PageEvidenceSpan span;
     span.starts_at_beginning = page_start_marker.empty();
     span.reaches_eof = last_marker_.empty();
@@ -36,9 +130,7 @@ void OssDirHandle::ingest_page_to_session_cache(
       span.last_name.assign(cur_list_res_.back().name().data(),
                             cur_list_res_.back().name().size());
     }
-    if (page_evidence_spans_.size() < 256) {
-      page_evidence_spans_.push_back(std::move(span));
-    }
+    page_evidence_spans_.push_back(std::move(span));
   }
   if (!session_cache_ || cur_list_res_.empty()) return;
   const uint64_t page_start_off = next_cache_offset_;
@@ -62,7 +154,61 @@ void OssDirHandle::ingest_page_to_session_cache(
 bool OssDirHandle::out_of_order(off_t off, bool *is_offset_tuned) {
   if (is_offset_tuned) *is_offset_tuned = false;
 
-  if (off == fill_cnt_) return false;
+  if (!has_restored_cursor_ && off == fill_cnt_) return false;
+
+  // P47-3: Resume directly from a restored persisted cursor anchor without
+  // re-scanning earlier pages (handling both terminal EOF and page token).
+  if (has_restored_cursor_) {
+    if (is_at_terminal_eof(off)) {
+      fill_cnt_ = off;
+      cur_list_res_.clear();
+      pos_ = 0;
+      has_restored_cursor_ = false;
+      if (is_offset_tuned) *is_offset_tuned = true;
+      return false;
+    }
+    if (off >= cur_page_start_offset_ && !cur_page_start_marker_.empty()) {
+      const off_t anchor_off = cur_page_start_offset_;
+      const std::string anchor_marker = cur_page_start_marker_;
+      const bool prev_suppress = suppress_cursor_persist_;
+      suppress_cursor_persist_ = true;
+      DEFER({ suppress_cursor_persist_ = prev_suppress; });
+
+      dirty_child_iter_ = dirty_children_.end();
+      last_marker_ = anchor_marker;
+      cur_list_res_.clear();
+      last_response_.clear();
+      pos_ = 0;
+      has_tried_listing_ = true;
+      next_cache_offset_ = static_cast<uint64_t>(anchor_off);
+
+      int nr = next(nullptr);
+      bool positioned = (nr > 0);
+      off_t cur_off = anchor_off;
+      while (positioned && cur_off < off) {
+        nr = next(nullptr);
+        if (nr <= 0) {
+          positioned = false;
+          break;
+        }
+        cur_off++;
+      }
+      if (positioned && cur_off == off && get() != nullptr) {
+        fill_cnt_ = off;
+        has_restored_cursor_ = false;
+        if (is_offset_tuned) *is_offset_tuned = true;
+        return false;
+      }
+      if (nr == 0 && has_terminal_eof_ && is_at_terminal_eof(off)) {
+        fill_cnt_ = off;
+        has_restored_cursor_ = false;
+        if (is_offset_tuned) *is_offset_tuned = true;
+        return false;
+      }
+    }
+    has_restored_cursor_ = false;
+    return true;
+  }
 
   // P42-8: Abort any active ReaddirGuard immediately on non-sequential seekdir
   // jump so a partial or re-ordered directory scan can never publish a
@@ -154,6 +300,10 @@ bool OssDirHandle::out_of_order(off_t off, bool *is_offset_tuned) {
             "from page token at remote_off=`",
             off, target_remote_off, page_off);
         std::string saved_marker = last_marker_;
+        std::string saved_page_marker = cur_page_start_marker_;
+        off_t saved_page_off = cur_page_start_offset_;
+        bool saved_eof = has_terminal_eof_;
+        off_t saved_eof_off = terminal_eof_offset_;
         auto saved_cur = cur_list_res_;
         auto saved_last = last_response_;
         auto saved_dirty_it = dirty_child_iter_;
@@ -161,6 +311,9 @@ bool OssDirHandle::out_of_order(off_t off, bool *is_offset_tuned) {
         off_t saved_fill = fill_cnt_;
         uint64_t saved_next_cache = next_cache_offset_;
         bool saved_tried = has_tried_listing_;
+        const bool prev_suppress = suppress_cursor_persist_;
+        suppress_cursor_persist_ = true;
+        DEFER({ suppress_cursor_persist_ = prev_suppress; });
 
         dirty_child_iter_ = dirty_children_.end();
         last_marker_ = std::move(tok);
@@ -190,6 +343,10 @@ bool OssDirHandle::out_of_order(off_t off, bool *is_offset_tuned) {
         }
         // Roll back mutated cursor state cleanly before caller refreshes from 0.
         last_marker_ = std::move(saved_marker);
+        cur_page_start_marker_ = std::move(saved_page_marker);
+        cur_page_start_offset_ = saved_page_off;
+        has_terminal_eof_ = saved_eof;
+        terminal_eof_offset_ = saved_eof_off;
         cur_list_res_ = std::move(saved_cur);
         last_response_ = std::move(saved_last);
         dirty_child_iter_ = saved_dirty_it;
@@ -206,6 +363,7 @@ bool OssDirHandle::out_of_order(off_t off, bool *is_offset_tuned) {
 // If next() returns 0, the next get() will not return nullptr.
 int OssDirHandle::next(bool *need_construct_inodes) {
   if (need_construct_inodes) *need_construct_inodes = false;
+  if (cursor_persist_failed_) return cursor_persist_err_;
 
   // Case 1: there still are dirty children not loaded.
   if (dirty_child_iter_ != dirty_children_.end() &&
@@ -259,8 +417,11 @@ int OssDirHandle::next(bool *need_construct_inodes) {
       ingest_page_to_session_cache(page_start_marker);
       if (last_marker_.empty() && cur_list_res_.empty()) {
         has_terminal_eof_ = true;
-        terminal_eof_offset_ = fill_cnt_;
+        terminal_eof_offset_ =
+            static_cast<off_t>(dirty_children_.size() + next_cache_offset_);
       }
+      int pc = commit_cursor_locked();
+      if (pc < 0) return pc;
 
       if (!cur_list_res_.empty()) {
         if (need_construct_inodes) *need_construct_inodes = true;
@@ -270,6 +431,13 @@ int OssDirHandle::next(bool *need_construct_inodes) {
     }
 
     // Case 4: list is over, readdir is completed now.
+    has_terminal_eof_ = true;
+    terminal_eof_offset_ =
+        static_cast<off_t>(dirty_children_.size() + next_cache_offset_);
+    {
+      int pc = commit_cursor_locked();
+      if (pc < 0) return pc;
+    }
     return 0;
   } while (dirty_children_.count(entry_name));
   return 1;
@@ -279,21 +447,27 @@ int OssDirHandle::next(bool *need_construct_inodes) {
 // Make sure the next get() will not return nullptr if
 // dirty_children_ is not empty or the list result is not empty.
 int OssDirHandle::refresh_dir(std::map<estring, ObjDirent> &dirty_children) {
+  if (cursor_persist_failed_) return cursor_persist_err_;
   dirty_children_.swap(dirty_children);
   dirty_child_iter_ = dirty_children_.begin();
   fill_cnt_ = 0;
   pos_ = 0;
 
   last_marker_.clear();  // list from the beginning
+  cur_page_start_marker_.clear();
+  cur_page_start_offset_ = 0;
+  has_restored_cursor_ = false;
   last_response_.clear();
   cur_list_res_.clear();
   has_tried_listing_ = false;
   next_cache_offset_ = 0;
   has_terminal_eof_ = false;
   terminal_eof_offset_ = 0;
-  page_evidence_spans_.clear();
+  if (!page_evidence_spans_.empty()) page_evidence_spans_.clear();
 
-  if (!dirty_children_.empty()) return 0;
+  if (!dirty_children_.empty()) {
+    return commit_cursor_locked();
+  }
 
   // The order is seek_dir(refresh_dir) -> get() -> next(), so we should make
   // sure the next get() right after refresh_dir() can get a valid entry.
@@ -322,6 +496,10 @@ int OssDirHandle::refresh_dir(std::map<estring, ObjDirent> &dirty_children) {
   if (last_marker_.empty() && cur_list_res_.empty()) {
     has_terminal_eof_ = true;
     terminal_eof_offset_ = 0;
+  }
+  {
+    int pc = commit_cursor_locked();
+    if (pc < 0) return pc;
   }
 
   return r;

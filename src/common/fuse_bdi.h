@@ -21,11 +21,12 @@
 
 namespace OssFileSystem {
 
-// Linux kernel BDI (/sys/class/bdi/<maj>:<min>/) tuning configuration for
-// FUSE mounts. Linux initializes every FUSE superblock with ra_pages=32
-// (128 KiB), max_ratio=1 (~1% of dirty page budget), and strict_limit=1, and
-// fuse_init_reply() only clamps ra_pages downward — never raising it even when
-// FUSE_INIT negotiates a larger max_readahead.
+// Linux kernel BDI (/sys/class/bdi/<maj>:<min>/ or virtiofs BDI) tuning
+// configuration for FUSE and VDUSE virtiofs mounts. Linux initializes every
+// FUSE/virtiofs superblock with ra_pages=32 (128 KiB), max_ratio=1 (~1% of
+// dirty page budget), min_ratio=0, and strict_limit=1, and fuse_init_reply()
+// only clamps ra_pages downward — never raising it even when FUSE_INIT
+// negotiates a larger max_readahead.
 struct FuseBdiTuningConfig {
   // -1 = auto min(negotiated_max_readahead / 1024, 4096) KiB;
   //  0 = do not modify read_ahead_kb;
@@ -38,6 +39,10 @@ struct FuseBdiTuningConfig {
 
   // -1 = leave kernel default unchanged; 0 = disable strict_limit; 1 = enable.
   int32_t strict_limit = -1;
+
+  // -1 = leave kernel default unchanged;
+  // 0..100 = explicit minimum dirty-page budget share.
+  int32_t min_ratio = -1;
 };
 
 struct FuseBdiTuningResult {
@@ -51,6 +56,8 @@ struct FuseBdiTuningResult {
   int32_t max_ratio_applied = -1;
   bool strict_limit_written = false;
   int32_t strict_limit_applied = -1;
+  bool min_ratio_written = false;
+  int32_t min_ratio_applied = -1;
   std::string error;
 };
 
@@ -59,9 +66,9 @@ void resolve_fuse_bdi_defaults(FuseBdiTuningConfig *cfg,
                                uint32_t negotiated_max_readahead,
                                bool writeback_cache);
 
-// Resolves the FUSE device major:minor for mountpoint by inspecting mountinfo
-// (avoiding a blocking VFS stat() call on an initializing FUSE mount), falling
-// back to ::stat(mountpoint) only when allow_stat_fallback is true.
+// Resolves the FUSE / virtiofs device major:minor for mountpoint by inspecting
+// mountinfo (avoiding a blocking VFS stat() call on an initializing mount),
+// falling back to ::stat(mountpoint) only when allow_stat_fallback is true.
 bool resolve_mount_dev_major_minor(
     const std::string &mountpoint, unsigned int *major_out,
     unsigned int *minor_out,

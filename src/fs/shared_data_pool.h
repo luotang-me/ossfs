@@ -54,6 +54,11 @@ class SharedDataBufferPool : public FixedBlockMemoryPool {
     write_wait_timeout_ms_ = wait_timeout_ms;
   }
 
+  size_t write_hard_limit_blocks() {
+    SCOPED_LOCK(lock_);
+    return write_hard_limit_blocks_;
+  }
+
   std::vector<char *> allocate_write(size_t count);
 
   void deallocate_write(const std::vector<char *> &addresses);

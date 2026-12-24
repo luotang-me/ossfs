@@ -17,6 +17,7 @@
 #pragma once
 
 #include "fs.h"
+#include "fs_subsystems.h"
 
 #define GET_INODE_REF_ONLY_WITH_RET(id)                            \
   auto ref = get_inode_ref((id), InodeRefPathType::kPathTypeNone); \

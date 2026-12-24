@@ -1738,6 +1738,62 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
       mgr.update_ops_count(mid, ft.uring_ops + ft.dev_fuse_ops);
     }
     if (!rest.empty()) {
+      // P47-7: Sanitize mount registration / admin parameters against NUL
+      // bytes, ASCII control characters (< 0x20 or 0x7F), and path traversal
+      // (`..` segments), returning -EINVAL cleanly on any violation.
+      auto has_nul_or_ctrl = [](std::string_view s) -> bool {
+        for (unsigned char c : s) {
+          if (c < 0x20 || c == 0x7F) return true;
+        }
+        return false;
+      };
+      auto has_dotdot_segment = [](std::string_view s) -> bool {
+        size_t i = 0;
+        while (i <= s.size()) {
+          size_t sep = s.find_first_of("/\\", i);
+          std::string_view seg = (sep == std::string_view::npos)
+                                     ? s.substr(i)
+                                     : s.substr(i, sep - i);
+          if (seg == "..") return true;
+          if (sep == std::string_view::npos) break;
+          i = sep + 1;
+        }
+        return false;
+      };
+      auto is_safe_mount_ident = [&](std::string_view s) -> bool {
+        if (s.empty() || s.size() > 256) return false;
+        if (has_nul_or_ctrl(s)) return false;
+        if (s.find('/') != std::string_view::npos ||
+            s.find('\\') != std::string_view::npos) {
+          return false;
+        }
+        if (s == "." || s == ".." || s.find("..") != std::string_view::npos) {
+          return false;
+        }
+        return true;
+      };
+      auto is_safe_mount_path = [&](std::string_view s) -> bool {
+        if (s.empty() || s.size() > 4096) return false;
+        if (has_nul_or_ctrl(s)) return false;
+        if (s.front() != '/') return false;
+        if (s.find('\\') != std::string_view::npos) return false;
+        if (has_dotdot_segment(s)) return false;
+        return true;
+      };
+      auto einval_reply = [](const char *msg) -> std::string {
+        std::string out = "ERROR ";
+        out += std::to_string(-EINVAL);
+        out += " (EINVAL: ";
+        out += msg;
+        out += ")\n";
+        return out;
+      };
+      if (cmd_line.find('\0') != std::string_view::npos ||
+          has_nul_or_ctrl(rest)) {
+        return einval_reply(
+            "NUL byte or control character in cd-mounts arguments");
+      }
+
       std::vector<std::string> toks;
       size_t p = 0;
       while (p < rest.size()) {
@@ -1748,30 +1804,78 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
         p = q;
       }
       if (toks.size() >= 4 && toks[0] == "register") {
+        if (!is_safe_mount_ident(toks[1])) {
+          return einval_reply("unsafe mount_id");
+        }
+        if (!is_safe_mount_path(toks[2])) {
+          return einval_reply("unsafe mountpoint path");
+        }
+        if (!is_safe_mount_ident(toks[3])) {
+          return einval_reply("unsafe backend name");
+        }
         MountInstanceDescriptor d;
         d.mount_id = toks[1];
         d.mountpoint = toks[2];
         d.backend = toks[3];
-        if (toks.size() >= 5) {
-          if (toks[4] == "uring" || toks[4] == "fuse_io_uring") {
-            d.transport = FuseTransportKind::kFuseIoUring;
-          } else if (toks[4] == "vduse" || toks[4] == "vduse_virtiofs") {
-            d.transport = FuseTransportKind::kVduse;
-          } else if (toks[4] == "vhost" || toks[4] == "vhost_user_fs") {
-            d.transport = FuseTransportKind::kVhostUser;
+        for (size_t idx = 4; idx < toks.size(); ++idx) {
+          const std::string &arg = toks[idx];
+          if (has_nul_or_ctrl(arg) || has_dotdot_segment(arg)) {
+            return einval_reply("unsafe mount register parameter");
+          }
+          size_t eq = arg.find('=');
+          if (eq != std::string::npos) {
+            std::string_view k = std::string_view(arg).substr(0, eq);
+            std::string_view v = std::string_view(arg).substr(eq + 1);
+            if (!is_safe_mount_ident(k) || v.empty() || has_nul_or_ctrl(v) ||
+                has_dotdot_segment(v)) {
+              return einval_reply("unsafe mount config parameter");
+            }
+            if (k == "bucket") {
+              if (!is_safe_mount_ident(v)) {
+                return einval_reply("unsafe bucket name");
+              }
+              d.bucket.assign(v.data(), v.size());
+            } else if (k == "endpoint" || k == "transport_endpoint") {
+              d.transport_endpoint.assign(v.data(), v.size());
+            } else if (k == "readonly") {
+              if (v == "true" || v == "1") {
+                d.readonly = true;
+              } else if (v == "false" || v == "0") {
+                d.readonly = false;
+              } else {
+                return einval_reply("invalid readonly flag");
+              }
+            }
+          } else if (idx == 4) {
+            if (arg == "native" || arg == "native_dev_fuse") {
+              d.transport = FuseTransportKind::kNativeFuse;
+            } else if (arg == "uring" || arg == "fuse_io_uring") {
+              d.transport = FuseTransportKind::kFuseIoUring;
+            } else if (arg == "vduse" || arg == "vduse_virtiofs") {
+              d.transport = FuseTransportKind::kVduse;
+            } else if (arg == "vhost" || arg == "vhost_user_fs") {
+              d.transport = FuseTransportKind::kVhostUser;
+            } else if (!is_safe_mount_ident(arg)) {
+              return einval_reply("unsafe transport argument");
+            }
+          } else if (!is_safe_mount_ident(arg)) {
+            return einval_reply("unsafe mount register argument");
           }
         }
         if (!mgr.register_mount(std::move(d))) {
           return "ERROR mount_id already registered\n";
         }
       } else if (toks.size() >= 2 && toks[0] == "unregister") {
+        if (!is_safe_mount_ident(toks[1])) {
+          return einval_reply("unsafe mount_id");
+        }
         mgr.unregister_mount(toks[1]);
       } else if (toks.size() >= 2 && toks[0] == "quota") {
         uint64_t mb = std::strtoull(toks[1].c_str(), nullptr, 10);
         if (mb == 0) return "ERROR quota MB must be > 0\n";
         mgr.shared_quota().set_total_limit(mb * 1024ULL * 1024ULL);
       } else if (toks[0] != "status") {
-        return "ERROR usage: cd-mounts [status|register <id> <mnt> <backend> [transport]|unregister <id>|quota <mb>]\n";
+        return "ERROR usage: cd-mounts [status|register <id> <mnt> <backend> [transport] [bucket=<name>]|unregister <id>|quota <mb>]\n";
       }
     }
     return mgr.format_json();

@@ -24,6 +24,7 @@
 #include "common/macros.h"
 #include "error_codes.h"
 #include "fs.h"
+#include "xattr_cache.h"
 
 namespace OssFileSystem {
 
@@ -89,6 +90,8 @@ int OssFileHandle::fdatasync() {
       {
         std::lock_guard<std::mutex> fl(inode_->flush_mu);
         inode_->flush_in_progress = false;
+        inode_->flush_in_progress_atomic.store(false,
+                                               std::memory_order_release);
         inode_->last_flush_err = r;
         inode_->flush_gen++;
       }
@@ -104,14 +107,25 @@ int OssFileHandle::fdatasync() {
         std::unique_lock<std::mutex> fl(inode_->flush_mu);
         if (inode_->flush_in_progress) {
           const uint64_t target_gen = inode_->flush_gen;
-          inode_->flush_cv.wait(fl, [&]() {
-            return !inode_->flush_in_progress ||
-                   inode_->flush_gen != target_gen;
-          });
+          if (photon::CURRENT != nullptr) {
+            while (inode_->flush_in_progress &&
+                   inode_->flush_gen == target_gen) {
+              fl.unlock();
+              photon::thread_usleep(1000);
+              fl.lock();
+            }
+          } else {
+            inode_->flush_cv.wait(fl, [&]() {
+              return !inode_->flush_in_progress ||
+                     inode_->flush_gen != target_gen;
+            });
+          }
           coalesced_err = inode_->last_flush_err;
           waited = true;
         } else {
           inode_->flush_in_progress = true;
+          inode_->flush_in_progress_atomic.store(true,
+                                                 std::memory_order_release);
           owns_flush = true;
           break;
         }
@@ -130,9 +144,9 @@ int OssFileHandle::fdatasync() {
 
   // P38-5: Fence concurrent xattr mutations across the entire data writeback.
   const uint64_t wb_seq =
-      fs_->xattr_cache_.begin_writeback_flush(inode_->nodeid);
+      fs_->xattr_cache().begin_writeback_flush(inode_->nodeid);
   DEFER({
-    (void)fs_->xattr_cache_.end_writeback_flush_and_check_hazard(
+    (void)fs_->xattr_cache().end_writeback_flush_and_check_hazard(
         inode_->nodeid, wb_seq);
   });
 
@@ -204,6 +218,16 @@ retry_with_path_lock:
   DEFER(fs_->return_inode_ref(ref));
 
   std::unique_lock<std::shared_mutex> l(inode_->inode_lock);
+  // P45-1: Coordinate with in-flight off-wlock flush_unlocked_upload() without
+  // ever waiting on flush_cv while holding inode_lock.
+  if (fs_->write_mode() == WriteMode::Random) {
+    while (unlikely(inode_->flush_in_progress_atomic.load(
+               std::memory_order_acquire))) {
+      l.unlock();
+      inode_->wait_flush_idle_unlocked();
+      l.lock();
+    }
+  }
   ssize_t r = writer_->pwrite(count, offset, buf, bufv, wpath);
   if (r == -E_READ_PATH_NEEDED) {
     grab_path = true;

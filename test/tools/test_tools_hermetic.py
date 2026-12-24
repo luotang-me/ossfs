@@ -39,6 +39,7 @@ hardlink_meta = load_tool("check_hardlink_meta_patch", "check_hardlink_meta_patc
 nodetable_probe = load_tool("nodetable_probe", "nodetable_probe.py")
 capture_cov = load_tool("capture_coverage", "capture_coverage.py")
 observe_io = load_tool("observe_large_io", "observe_large_io.py")
+wal_staging_tool = load_tool("wal_staging_tool", "wal_staging_tool.py")
 
 
 def build_flatmap_image(page_size: int, slots_data) -> bytes:
@@ -613,6 +614,896 @@ class EvidenceHardlinkAndProbeTests(unittest.TestCase):
                     text=True,
                 )
                 self.assertNotEqual(rb.returncode, 0, f"expected reject for {bad_label!r}")
+
+
+def _encode_global_meta_slot(seq: int, mount_id: int, epoch: int, max_nodeid: int) -> bytes:
+    buf = bytearray(wal_staging_tool.GLOBAL_META_SLOT_BYTES)
+    struct.pack_into(
+        "<QIIQQQQ",
+        buf,
+        0,
+        wal_staging_tool.GLOBAL_META_MAGIC,
+        wal_staging_tool.GLOBAL_META_VERSION,
+        0,
+        seq,
+        mount_id,
+        epoch,
+        max_nodeid,
+    )
+    crc = wal_staging_tool.crc32c(bytes(buf[:48]))
+    struct.pack_into("<I", buf, 12, crc)
+    return bytes(buf)
+
+
+def _encode_oplog_record(
+    status: int,
+    opcode: int,
+    slot_id: int,
+    result_err: int,
+    unique: int,
+    epoch: int,
+    seq: int,
+    payload: bytes = b"",
+) -> bytes:
+    rec = bytearray(wal_staging_tool.OPLOG_RECORD_BYTES)
+    struct.pack_into(
+        "<HHIiiQQQIIQ",
+        rec,
+        0,
+        wal_staging_tool.OPLOG_VERSION,
+        status,
+        opcode,
+        slot_id,
+        result_err,
+        unique,
+        epoch,
+        seq,
+        len(payload),
+        0,
+        0,
+    )
+    rec[56 : 56 + len(payload)] = payload
+    crc = wal_staging_tool.crc32c(bytes(rec))
+    struct.pack_into("<I", rec, 44, crc)
+    return bytes(rec)
+
+
+def _build_oplog_table(mount_id: int, capacity: int, slot_copies) -> bytes:
+    buf = bytearray(
+        wal_staging_tool.OPLOG_HEADER_BYTES + capacity * wal_staging_tool.OPLOG_SLOT_BYTES
+    )
+    struct.pack_into(
+        "<QHHIQQ",
+        buf,
+        0,
+        wal_staging_tool.OPLOG_TABLE_MAGIC,
+        wal_staging_tool.OPLOG_VERSION,
+        wal_staging_tool.OPLOG_SLOT_BYTES,
+        0,
+        mount_id,
+        capacity,
+    )
+    hcrc = wal_staging_tool.crc32c(bytes(buf[:32]))
+    struct.pack_into("<I", buf, 12, hcrc)
+    for idx, copy_idx, raw_rec in slot_copies:
+        off = (
+            wal_staging_tool.OPLOG_HEADER_BYTES
+            + idx * wal_staging_tool.OPLOG_SLOT_BYTES
+            + copy_idx * wal_staging_tool.OPLOG_RECORD_BYTES
+        )
+        buf[off : off + len(raw_rec)] = raw_rec
+    return bytes(buf)
+
+
+def _encode_dir_cursor_copy(
+    seq: int, fh: int, dir_nodeid: int, offset: int, marker: str, occupied: bool = True, is_eof: bool = False
+) -> bytes:
+    raw = bytearray(wal_staging_tool.DIR_CURSOR_COPY_BYTES)
+    mbytes = marker.encode("utf-8")[:255]
+    flags = (1 if occupied else 0) | (2 if is_eof else 0)
+    struct.pack_into(
+        "<IIQQQQII",
+        raw,
+        0,
+        wal_staging_tool.DIR_CURSOR_COPY_MAGIC,
+        flags,
+        seq,
+        fh,
+        dir_nodeid,
+        offset,
+        len(mbytes),
+        0,
+    )
+    raw[64 : 64 + len(mbytes)] = mbytes
+    crc = wal_staging_tool.crc32c(bytes(raw))
+    struct.pack_into("<I", raw, 44, crc)
+    return bytes(raw)
+
+
+def _build_dir_cursor_file(capacity: int, slot_copies) -> bytes:
+    buf = bytearray(
+        wal_staging_tool.DIR_CURSOR_HEADER_BYTES + capacity * wal_staging_tool.DIR_CURSOR_SLOT_BYTES
+    )
+    struct.pack_into(
+        "<QQII",
+        buf,
+        0,
+        wal_staging_tool.DIR_CURSOR_FILE_MAGIC,
+        capacity,
+        wal_staging_tool.DIR_CURSOR_HEADER_VERSION,
+        0,
+    )
+    hcrc = wal_staging_tool.crc32c(bytes(buf[:20]))
+    struct.pack_into("<I", buf, 20, hcrc)
+    for idx, copy_idx, raw_copy in slot_copies:
+        off = (
+            wal_staging_tool.DIR_CURSOR_HEADER_BYTES
+            + idx * wal_staging_tool.DIR_CURSOR_SLOT_BYTES
+            + copy_idx * wal_staging_tool.DIR_CURSOR_COPY_BYTES
+        )
+        buf[off : off + len(raw_copy)] = raw_copy
+    return bytes(buf)
+
+
+def _encode_wal_record(op: int, lsn: int, nodeid: int, name: str = "", fuse_unique: int = 0) -> bytes:
+    nbytes = name.encode("utf-8")
+    hdr = bytearray(wal_staging_tool.WAL_RECORD_BYTES)
+    struct.pack_into(
+        wal_staging_tool.WAL_RECORD_FMT,
+        hdr,
+        0,
+        wal_staging_tool.WAL_MAGIC,
+        op,
+        0,
+        len(nbytes),
+        lsn,
+        nodeid,
+        1,
+        1,
+        1024,
+        1700000000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        fuse_unique,
+        0,
+        0,
+        1,
+        0,
+        0o100644,
+        0,
+    )
+    crc = wal_staging_tool.crc32_ieee(bytes(hdr[:100]))
+    if nbytes:
+        crc = (crc ^ ((wal_staging_tool.crc32_ieee(nbytes) * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    struct.pack_into("<I", hdr, 100, crc)
+    return bytes(hdr) + nbytes
+
+
+def _encode_odcp_page(page_idx: int, payload: bytes) -> bytes:
+    dcrc = wal_staging_tool.crc32c(payload) if payload else 0
+    hdr16 = struct.pack(
+        "<IIII",
+        wal_staging_tool.DISKCACHE_PAGE_MAGIC,
+        page_idx,
+        len(payload),
+        dcrc,
+    )
+    hcrc = wal_staging_tool.crc32c(hdr16)
+    return hdr16 + struct.pack("<I", hcrc) + payload
+
+
+class WalStagingToolTests(unittest.TestCase):
+    def setUp(self):
+        self.tool = os.path.join(TOOLS_DIR, "wal_staging_tool.py")
+
+    def test_crc32c_standard_vector(self):
+        self.assertEqual(wal_staging_tool.crc32c(b"123456789"), 0xE3069283)
+        self.assertEqual(wal_staging_tool.crc32c(b""), 0)
+
+    def test_osgmeta1_valid_and_dual_corrupt(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "meta")
+            valid_img = _encode_global_meta_slot(1, 77, 3, 1024) + _encode_global_meta_slot(
+                2, 77, 4, 2048
+            )
+            with open(p, "wb") as fp:
+                fp.write(valid_img)
+
+            r_ins = subprocess.run(
+                [sys.executable, self.tool, "inspect", p, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ins.returncode, 0, r_ins.stderr)
+            rep = json.loads(r_ins.stdout)
+            self.assertEqual(rep["format"], "GlobalMetaStore")
+            self.assertTrue(rep["healthy"])
+            self.assertEqual(rep["active_copy"], "B")
+            self.assertEqual(rep["seq"], 2)
+            self.assertEqual(rep["mount_id"], 77)
+            self.assertEqual(rep["epoch"], 4)
+            self.assertEqual(rep["max_nodeid"], 2048)
+
+            r_ver = subprocess.run(
+                [sys.executable, self.tool, "verify", p, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ver.returncode, 0, r_ver.stderr)
+
+            # Equal-seq corruption must fail verification with exit 2
+            eq_img = _encode_global_meta_slot(5, 77, 4, 2048) + _encode_global_meta_slot(
+                5, 77, 4, 2048
+            )
+            with open(p, "wb") as fp:
+                fp.write(eq_img)
+            r_eq = subprocess.run(
+                [sys.executable, self.tool, "verify", p, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_eq.returncode, 2)
+            eq_rep = json.loads(r_eq.stdout)
+            self.assertFalse(eq_rep["healthy"])
+            self.assertTrue(eq_rep["equal_seq_corruption"])
+
+            # Dual-copy corruption (flip bytes in both A and B) must exit 2
+            bad = bytearray(valid_img)
+            bad[20] ^= 0xFF
+            bad[4096 + 20] ^= 0xFF
+            with open(p, "wb") as fp:
+                fp.write(bad)
+            r_bad = subprocess.run(
+                [sys.executable, self.tool, "verify", p, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2)
+            bad_rep = json.loads(r_bad.stdout)
+            self.assertFalse(bad_rep["healthy"])
+            self.assertEqual(bad_rep["dual_corruptions"], 1)
+
+    def test_osoplog1_valid_and_dual_corrupt(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "oplog.table")
+            rec_a = _encode_oplog_record(1, 10, 3, 0, 9001, 2, 1, b"ready")
+            rec_b = _encode_oplog_record(2, 10, 3, 0, 9001, 2, 2, b"done_reply")
+            img = _build_oplog_table(mount_id=55, capacity=8, slot_copies=[(0, 0, rec_a), (0, 1, rec_b)])
+            with open(p, "wb") as fp:
+                fp.write(img)
+
+            r_ver = subprocess.run(
+                [sys.executable, self.tool, "verify", p, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ver.returncode, 0, r_ver.stderr)
+            rep = json.loads(r_ver.stdout)
+            self.assertEqual(rep["format"], "OpLogStore")
+            self.assertTrue(rep["healthy"])
+            self.assertEqual(rep["active_entries"], 1)
+            self.assertEqual(rep["entries"][0]["status_name"], "DONE")
+            self.assertEqual(rep["entries"][0]["active_copy"], "B")
+
+            # Dual-corrupt slot 1 (non-zero garbage in both copies) -> exit 2
+            corrupt = bytearray(img)
+            slot1_off = wal_staging_tool.OPLOG_HEADER_BYTES + wal_staging_tool.OPLOG_SLOT_BYTES
+            corrupt[slot1_off + 10] = 0xAA
+            corrupt[slot1_off + 256 + 10] = 0xBB
+            with open(p, "wb") as fp:
+                fp.write(corrupt)
+            r_bad = subprocess.run(
+                [sys.executable, self.tool, "verify", p, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2)
+            bad_rep = json.loads(r_bad.stdout)
+            self.assertFalse(bad_rep["healthy"])
+            self.assertEqual(bad_rep["dual_corruptions"], 1)
+
+    def test_osdircur_valid_and_dual_corrupt(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "dir_cursors.bin")
+            c_a = _encode_dir_cursor_copy(1, fh=101, dir_nodeid=5, offset=10, marker="a.txt")
+            c_b = _encode_dir_cursor_copy(2, fh=101, dir_nodeid=5, offset=42, marker="m.txt")
+            img = _build_dir_cursor_file(capacity=4, slot_copies=[(0, 0, c_a), (0, 1, c_b)])
+            with open(p, "wb") as fp:
+                fp.write(img)
+
+            r_ver = subprocess.run(
+                [sys.executable, self.tool, "verify", p, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ver.returncode, 0, r_ver.stderr)
+            rep = json.loads(r_ver.stdout)
+            self.assertEqual(rep["format"], "PersistedDirCursorStore")
+            self.assertTrue(rep["healthy"])
+            self.assertEqual(rep["occupied_slots"], 1)
+            self.assertEqual(rep["entries"][0]["offset"], 42)
+            self.assertEqual(rep["entries"][0]["last_marker_name"], "m.txt")
+
+            # Dual-corrupt slot 2 (non-zero garbage in both halves) -> exit 2
+            corrupt = bytearray(img)
+            slot2_off = (
+                wal_staging_tool.DIR_CURSOR_HEADER_BYTES
+                + 2 * wal_staging_tool.DIR_CURSOR_SLOT_BYTES
+            )
+            corrupt[slot2_off + 5] = 0xDE
+            corrupt[slot2_off + wal_staging_tool.DIR_CURSOR_COPY_BYTES + 5] = 0xAD
+            with open(p, "wb") as fp:
+                fp.write(corrupt)
+            r_bad = subprocess.run(
+                [sys.executable, self.tool, "verify", p, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2)
+            bad_rep = json.loads(r_bad.stdout)
+            self.assertFalse(bad_rep["healthy"])
+            self.assertEqual(bad_rep["dual_corruptions"], 1)
+
+    def test_nodes_wal_verify_and_torn_tail(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "nodes.wal")
+            w1 = _encode_wal_record(1, lsn=1, nodeid=2, name="alpha.bin")
+            w2 = _encode_wal_record(4, lsn=2, nodeid=2, fuse_unique=777)
+            with open(p, "wb") as fp:
+                fp.write(w1 + w2)
+            r_ok = subprocess.run(
+                [sys.executable, self.tool, "verify", p, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            rep = json.loads(r_ok.stdout)
+            self.assertEqual(rep["valid_records"], 2)
+            self.assertEqual(rep["max_lsn"], 2)
+
+            # Append truncated torn tail -> verify must exit 2
+            with open(p, "ab") as fp:
+                fp.write(w1[:20])
+            r_bad = subprocess.run(
+                [sys.executable, self.tool, "verify", p, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2)
+            bad_rep = json.loads(r_bad.stdout)
+            self.assertEqual(bad_rep["torn_tail_bytes"], 20)
+
+    def test_osndtbl1_v2_and_staging_dir_verify(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "nodes.tbl")
+            buf = bytearray(8192 + 4 * 256)
+            for idx, seq in ((0, 1), (1, 2)):
+                body = struct.pack(
+                    "<QIIQQQQQ",
+                    wal_staging_tool.NODETABLE_MAGIC,
+                    2,
+                    4096,
+                    seq,
+                    4,
+                    1,
+                    10,
+                    7,
+                )
+                crc = wal_staging_tool.crc32_ieee(body)
+                buf[idx * 4096 : idx * 4096 + 64] = body + struct.pack("<II", crc, 0)
+                # SuperHeaderExt ("NTEX") at +64
+                ext_body = struct.pack("<IIQ", wal_staging_tool.NODETABLE_EXT_MAGIC, 1, 134217728)
+                ext_crc = wal_staging_tool.crc32_ieee(ext_body)
+                buf[idx * 4096 + 64 : idx * 4096 + 88] = ext_body + struct.pack("<II", ext_crc, 0)
+
+            half = bytearray(128)
+            enc = b"hello.bin"
+            struct.pack_into(
+                "<QQQQqiIIIIIIBBHI",
+                half, 0,
+                2, 1, 1, 64, 1700000000, 0, 0o100644, 0, 0, 1, 0,
+                wal_staging_tool.NODETABLE_FLAG_OCCUPIED, 0, 0, len(enc), 0,
+            )
+            struct.pack_into("<Q", half, 80, 3)
+            half[88 : 88 + len(enc)] = enc
+            c1 = wal_staging_tool.crc32_ieee(bytes(half[:76]))
+            c2 = wal_staging_tool.crc32_ieee(bytes(half[80:128]))
+            struct.pack_into("<I", half, 76, (c1 ^ ((c2 * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF)
+            buf[8192 : 8192 + 128] = half
+
+            with open(p, "wb") as fp:
+                fp.write(buf)
+            r_ok = subprocess.run(
+                [sys.executable, self.tool, "verify", p, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            rep = json.loads(r_ok.stdout)
+            self.assertEqual(rep["format"], "MmapNodeTable")
+            self.assertEqual(rep["reserved_va_bytes"], 134217728)
+            self.assertEqual(rep["occupied_slots"], 1)
+
+            # Directory inspect across mixed persistence + staging file
+            with open(os.path.join(td, "dirty.staging"), "wb") as fp:
+                fp.write(b"dirty-bytes")
+            r_dir = subprocess.run(
+                [sys.executable, self.tool, "verify", td, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_dir.returncode, 0, r_dir.stderr)
+            drep = json.loads(r_dir.stdout)
+            self.assertEqual(drep["file_count"], 2)
+            self.assertEqual(drep["staging_file_count"], 1)
+
+            # Dual-corrupt slot 1 (non-zero garbage in both halves) -> exit 2
+            buf[8192 + 256 + 10] = 0xEE
+            buf[8192 + 256 + 128 + 10] = 0xDD
+            with open(p, "wb") as fp:
+                fp.write(buf)
+            r_bad = subprocess.run(
+                [sys.executable, self.tool, "verify", p, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2)
+            self.assertEqual(json.loads(r_bad.stdout)["dual_corruptions"], 1)
+
+    def test_export_with_sha256_manifest_and_security_guards(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = os.path.join(td, "staging")
+            os.makedirs(src_dir)
+            payload_a = b"dirty-staging-payload-alpha-0123456789" * 64
+            file_a = os.path.join(src_dir, "inode_42.staging")
+            with open(file_a, "wb") as fp:
+                fp.write(payload_a)
+            with open(file_a + ".meta.json", "w", encoding="utf-8") as fp:
+                json.dump(
+                    {
+                        "nodeid": 42,
+                        "object_key": "data/alpha.bin",
+                        "size": len(payload_a),
+                        "sha256": hashlib.sha256(payload_a).hexdigest(),
+                        "crc32c": hex(wal_staging_tool.crc32c(payload_a)),
+                    },
+                    fp,
+                )
+
+            payload_b = b"framed-odcp-page-zero" + b"framed-odcp-page-one"
+            file_b = os.path.join(src_dir, "chunk_01.staging")
+            with open(file_b, "wb") as fp:
+                fp.write(
+                    _encode_odcp_page(0, b"framed-odcp-page-zero")
+                    + _encode_odcp_page(1, b"framed-odcp-page-one")
+                )
+
+            out_dir = os.path.join(td, "exported")
+            r_exp = subprocess.run(
+                [sys.executable, self.tool, "export", src_dir, "--out", out_dir, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_exp.returncode, 0, r_exp.stderr)
+            eres = json.loads(r_exp.stdout)
+            self.assertTrue(eres["ok"])
+            self.assertEqual(eres["file_count"], 2)
+
+            manifest_p = os.path.join(out_dir, "manifest.json")
+            self.assertTrue(os.path.isfile(manifest_p))
+            with open(manifest_p, encoding="utf-8") as fp:
+                manifest = json.load(fp)
+            by_rel = {f["relative_path"]: f for f in manifest["files"]}
+            self.assertEqual(
+                by_rel["inode_42.staging"]["sha256"],
+                hashlib.sha256(payload_a).hexdigest(),
+            )
+            self.assertEqual(
+                by_rel["chunk_01.staging"]["sha256"],
+                hashlib.sha256(payload_b).hexdigest(),
+            )
+            with open(os.path.join(out_dir, "chunk_01.staging"), "rb") as fp:
+                self.assertEqual(fp.read(), payload_b)
+
+            # Refuses overwrite without --force, succeeds with --force
+            r_no_force = subprocess.run(
+                [sys.executable, self.tool, "export", src_dir, "--out", out_dir, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_no_force.returncode, 2)
+            r_force = subprocess.run(
+                [sys.executable, self.tool, "export", src_dir, "--out", out_dir, "--force", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_force.returncode, 0, r_force.stderr)
+
+            # Reject '..' traversal and symlink inside staging source
+            r_trav = subprocess.run(
+                [sys.executable, self.tool, "export", src_dir, "--out", os.path.join(td, "..", "escape"), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_trav.returncode, 2)
+
+            os.symlink("/etc/hosts", os.path.join(src_dir, "evil.staging"))
+            r_sym = subprocess.run(
+                [sys.executable, self.tool, "export", src_dir, "--out", os.path.join(td, "out2"), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_sym.returncode, 2)
+
+    def test_abandon_two_key_safety_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "corrupt_nodes.wal")
+            with open(target, "wb") as fp:
+                fp.write(b"corrupt-wal-bytes-for-abandon-test")
+
+            r_ins = subprocess.run(
+                [sys.executable, self.tool, "inspect", target, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ins.returncode, 0)
+            token = json.loads(r_ins.stdout)["abandon_token"]
+            self.assertEqual(len(token), 8)
+
+            # Missing both keys -> refused
+            r1 = subprocess.run(
+                [sys.executable, self.tool, "abandon", target, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 2)
+            self.assertTrue(os.path.exists(target))
+
+            # Only --confirm-abandon (no token) -> refused
+            r2 = subprocess.run(
+                [sys.executable, self.tool, "abandon", target, "--confirm-abandon", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r2.returncode, 2)
+            self.assertTrue(os.path.exists(target))
+
+            # Only --confirm-token (no --confirm-abandon) -> refused
+            r3 = subprocess.run(
+                [sys.executable, self.tool, "abandon", target, "--confirm-token", token, "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r3.returncode, 2)
+            self.assertTrue(os.path.exists(target))
+
+            # Wrong token with --confirm-abandon -> refused
+            wrong = "00000000" if token != "00000000" else "ffffffff"
+            r4 = subprocess.run(
+                [
+                    sys.executable, self.tool, "abandon", target,
+                    "--confirm-abandon", "--confirm-token", wrong, "--json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r4.returncode, 2)
+            self.assertTrue(os.path.exists(target))
+
+            # Quarantine with BOTH keys -> succeeds and moves target
+            qdir = os.path.join(td, "quarantine")
+            r5 = subprocess.run(
+                [
+                    sys.executable, self.tool, "abandon", target,
+                    "--confirm-abandon", "--confirm-token", token,
+                    "--quarantine-dir", qdir, "--json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r5.returncode, 0, r5.stderr)
+            qres = json.loads(r5.stdout)
+            self.assertTrue(qres["ok"])
+            self.assertEqual(qres["action"], "quarantined")
+            self.assertFalse(os.path.exists(target))
+            self.assertTrue(os.path.exists(qres["quarantine_path"]))
+
+            # Direct delete with BOTH keys -> succeeds and removes target
+            target2 = os.path.join(td, "abandoned.staging")
+            with open(target2, "wb") as fp:
+                fp.write(b"abandoned-dirty-chunk")
+            tok2 = wal_staging_tool.compute_abandon_token(target2)
+            r6 = subprocess.run(
+                [
+                    sys.executable, self.tool, "abandon", target2,
+                    "--confirm-abandon", "--confirm-token", tok2, "--json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r6.returncode, 0, r6.stderr)
+            self.assertFalse(os.path.exists(target2))
+
+
+class ArchiveLogsAndCmakeGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.archive_sh = os.path.join(TOOLS_DIR, "archive_ossfs2_logs.sh")
+
+    def test_archive_logs_5stage_happy_path_and_active_skip(self):
+        import gzip
+
+        with tempfile.TemporaryDirectory() as td:
+            log_dir = os.path.join(td, "logs")
+            arch_dir = os.path.join(td, "archive")
+            remote_dir = os.path.join(td, "remote")
+            os.makedirs(log_dir)
+            os.makedirs(arch_dir)
+            os.makedirs(remote_dir)
+
+            # Active log (must be skipped!) and two rotated logs
+            with open(os.path.join(log_dir, "ossfs2.log"), "w", encoding="utf-8") as fp:
+                fp.write("active log line\n")
+            with open(os.path.join(log_dir, "ossfs2.log.1"), "w", encoding="utf-8") as fp:
+                fp.write("rotated log one\n" * 20)
+            with open(os.path.join(log_dir, "ossfs2.log.2"), "w", encoding="utf-8") as fp:
+                fp.write("rotated log two\n" * 20)
+            # Leftover broken partial .gz.tmp residue from prior crash
+            with open(os.path.join(arch_dir, "crashed.log.9.gz.tmp"), "wb") as fp:
+                fp.write(b"partial-corrupt-gzip")
+
+            stub = os.path.join(td, "stub_upload.sh")
+            with open(stub, "w", encoding="utf-8") as fp:
+                fp.write(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    f"cp -- \"$1\" \"{remote_dir}/${{OSSFS_ARCHIVE_NAME}}\"\n"
+                )
+            os.chmod(stub, 0o755)
+
+            # Dry-run must not mutate anything
+            r_dry = subprocess.run(
+                [
+                    self.archive_sh,
+                    "--log-dir", log_dir,
+                    "--archive-dir", arch_dir,
+                    "--upload-cmd", stub,
+                    "--once", "--dry-run",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+            self.assertTrue(os.path.exists(os.path.join(arch_dir, "crashed.log.9.gz.tmp")))
+            self.assertTrue(os.path.exists(os.path.join(log_dir, "ossfs2.log.1")))
+
+            # Real run: 5-stage happy path
+            r_run = subprocess.run(
+                [
+                    self.archive_sh,
+                    "--log-dir", log_dir,
+                    "--archive-dir", arch_dir,
+                    "--upload-cmd", stub,
+                    "--once",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_run.returncode, 0, r_run.stderr + r_run.stdout)
+            self.assertFalse(os.path.exists(os.path.join(arch_dir, "crashed.log.9.gz.tmp")))
+            self.assertTrue(os.path.exists(os.path.join(log_dir, "ossfs2.log")))
+            self.assertFalse(os.path.exists(os.path.join(log_dir, "ossfs2.log.1")))
+            self.assertFalse(os.path.exists(os.path.join(log_dir, "ossfs2.log.2")))
+            self.assertEqual(os.listdir(arch_dir), [])
+
+            for name, expected_sub in (
+                ("ossfs2.log.1.gz", "rotated log one"),
+                ("ossfs2.log.2.gz", "rotated log two"),
+            ):
+                rp = os.path.join(remote_dir, name)
+                self.assertTrue(os.path.isfile(rp), f"missing uploaded {name}")
+                with gzip.open(rp, "rt", encoding="utf-8") as gz:
+                    self.assertIn(expected_sub, gz.read())
+
+    def test_archive_logs_upload_failure_retains_ready_and_resumes(self):
+        import gzip
+
+        with tempfile.TemporaryDirectory() as td:
+            log_dir = os.path.join(td, "logs")
+            arch_dir = os.path.join(td, "archive")
+            remote_dir = os.path.join(td, "remote")
+            fail_flag = os.path.join(td, "fail_upload")
+            os.makedirs(log_dir)
+            os.makedirs(arch_dir)
+            os.makedirs(remote_dir)
+            open(fail_flag, "w").close()
+
+            with open(os.path.join(log_dir, "ossfs2.log.1"), "w", encoding="utf-8") as fp:
+                fp.write("must survive upload failure\n")
+
+            stub = os.path.join(td, "flaky_upload.sh")
+            with open(stub, "w", encoding="utf-8") as fp:
+                fp.write(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    f"if [[ -f \"{fail_flag}\" ]]; then exit 1; fi\n"
+                    f"cp -- \"$1\" \"{remote_dir}/${{OSSFS_ARCHIVE_NAME}}\"\n"
+                )
+            os.chmod(stub, 0o755)
+
+            # Run 1: upload fails -> MUST retain .gz.ready AND original rotated log!
+            r1 = subprocess.run(
+                [
+                    self.archive_sh,
+                    "--log-dir", log_dir,
+                    "--archive-dir", arch_dir,
+                    "--upload-cmd", f"{stub} {{file}}",
+                    "--once",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r1.returncode, 0)
+            ready_p = os.path.join(arch_dir, "ossfs2.log.1.gz.ready")
+            self.assertTrue(os.path.isfile(ready_p), "failed upload must retain .gz.ready")
+            self.assertTrue(os.path.isfile(os.path.join(log_dir, "ossfs2.log.1")))
+
+            # Also simulate crash mid-upload (.gz.uploading leftover)
+            uploading_p = os.path.join(arch_dir, "ossfs2.log.2.gz.uploading")
+            with gzip.open(uploading_p, "wt", encoding="utf-8") as gz:
+                gz.write("interrupted upload recovered\n")
+
+            # Run 2: backend recovers -> Stage 1 resumes BOTH archives cleanly!
+            os.unlink(fail_flag)
+            r2 = subprocess.run(
+                [
+                    self.archive_sh,
+                    "--log-dir", log_dir,
+                    "--archive-dir", arch_dir,
+                    "--upload-cmd", f"{stub} {{file}}",
+                    "--once",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+            self.assertFalse(os.path.exists(ready_p))
+            self.assertFalse(os.path.exists(uploading_p))
+            self.assertFalse(os.path.exists(os.path.join(log_dir, "ossfs2.log.1")))
+            self.assertTrue(os.path.isfile(os.path.join(remote_dir, "ossfs2.log.1.gz")))
+            self.assertTrue(os.path.isfile(os.path.join(remote_dir, "ossfs2.log.2.gz")))
+
+    def test_archive_logs_rejects_symlinks_and_enforces_quota(self):
+        with tempfile.TemporaryDirectory() as td:
+            log_dir = os.path.join(td, "logs")
+            arch_dir = os.path.join(td, "archive")
+            remote_dir = os.path.join(td, "remote")
+            outside = os.path.join(td, "secret_outside.txt")
+            os.makedirs(log_dir)
+            os.makedirs(arch_dir)
+            os.makedirs(remote_dir)
+            with open(outside, "w", encoding="utf-8") as fp:
+                fp.write("do-not-archive-or-delete\n")
+
+            # Symlinked --log-dir must be rejected immediately
+            sym_dir = os.path.join(td, "sym_logs")
+            os.symlink(log_dir, sym_dir)
+            r_symdir = subprocess.run(
+                [self.archive_sh, "--log-dir", sym_dir, "--archive-dir", arch_dir, "--once"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_symdir.returncode, 0)
+
+            # Symlinked file inside --log-dir must never be compressed/uploaded/deleted
+            os.symlink(outside, os.path.join(log_dir, "ossfs2.log.9"))
+            stub = os.path.join(td, "stub.sh")
+            with open(stub, "w", encoding="utf-8") as fp:
+                fp.write(f"#!/usr/bin/env bash\ncp -- \"$1\" \"{remote_dir}/${{OSSFS_ARCHIVE_NAME}}\"\n")
+            os.chmod(stub, 0o755)
+
+            r_symf = subprocess.run(
+                [
+                    self.archive_sh,
+                    "--log-dir", log_dir,
+                    "--archive-dir", arch_dir,
+                    "--upload-cmd", stub,
+                    "--once",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_symf.returncode, 0, r_symf.stderr)
+            self.assertEqual(os.listdir(remote_dir), [])
+            self.assertTrue(os.path.isfile(outside))
+            self.assertTrue(os.path.islink(os.path.join(log_dir, "ossfs2.log.9")))
+
+            # Stage 5 bounded local quota prune (--max-bytes) trims oldest local archive
+            old_arc = os.path.join(arch_dir, "old.log.1.gz")
+            new_arc = os.path.join(arch_dir, "new.log.2.gz")
+            with open(old_arc, "wb") as fp:
+                fp.write(b"A" * 512)
+            with open(new_arc, "wb") as fp:
+                fp.write(b"B" * 512)
+            old_t = os.stat(old_arc).st_mtime - 600
+            os.utime(old_arc, (old_t, old_t))
+            r_prune = subprocess.run(
+                [
+                    self.archive_sh,
+                    "--log-dir", log_dir,
+                    "--archive-dir", arch_dir,
+                    "--max-bytes", "600",
+                    "--retention-hours", "0",
+                    "--once",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_prune.returncode, 0, r_prune.stderr)
+            self.assertFalse(os.path.exists(old_arc))
+            self.assertTrue(os.path.exists(new_arc))
+
+    def test_cmake_sha256_upgrade_and_symlink_overlap_guards(self):
+        import shutil
+
+        cmake_bin = shutil.which("cmake")
+        if not cmake_bin:
+            self.skipTest("cmake not available on PATH")
+
+        # Verify URL_MD5 is completely upgraded to URL_HASH SHA256=... in both CMake files
+        for rel in ("cmake/build-from-src.cmake", "CMakeLists.txt"):
+            with open(os.path.join(REPO_ROOT, rel), encoding="utf-8") as fp:
+                txt = fp.read()
+            self.assertNotIn("URL_MD5", txt, f"{rel} still contains legacy URL_MD5")
+            self.assertIn("URL_HASH SHA256=", txt, f"{rel} missing URL_HASH SHA256=")
+
+        # Verify cmake/build-from-src.cmake guards via `cmake -P`
+        bfs = os.path.join(REPO_ROOT, "cmake", "build-from-src.cmake")
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = os.path.join(td, "cache")
+            build_dir = os.path.join(td, "build")
+            outside = os.path.join(td, "outside.tar.gz")
+            os.makedirs(cache_dir)
+            os.makedirs(build_dir)
+            open(outside, "wb").close()
+            good_tar = os.path.join(cache_dir, "good.tar.gz")
+            open(good_tar, "wb").close()
+            sym_tar = os.path.join(cache_dir, "sym.tar.gz")
+            os.symlink(outside, sym_tar)
+
+            def run_guard(snippet: str):
+                sc = os.path.join(td, "test_guard.cmake")
+                with open(sc, "w", encoding="utf-8") as fp:
+                    fp.write(
+                        f'include("{bfs}")\n'
+                        f'set(OSSFS_DEPS_CACHE_DIR "{cache_dir}")\n'
+                        f'set(DEPS_SOURCE_DIR "{os.path.join(td, "deps_src")}")\n'
+                        + snippet
+                    )
+                return subprocess.run([cmake_bin, "-P", sc], capture_output=True, text=True)
+
+            # Valid local tarball & non-overlapping build dir -> pass
+            ok = run_guard(f'ossfs_guard_local_source_path("gflags" "file://{good_tar}" "{build_dir}")\n')
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            # Symlinked tarball -> reject
+            bad_sym = run_guard(f'ossfs_guard_local_source_path("gflags" "file://{sym_tar}" "{build_dir}")\n')
+            self.assertNotEqual(bad_sym.returncode, 0)
+
+            # Overlapping cache & build dir -> reject
+            bad_ovl = run_guard(f'ossfs_guard_cached_dir("cache" "{cache_dir}" "" "{os.path.join(cache_dir, "subbuild")}")\n')
+            self.assertNotEqual(bad_ovl.returncode, 0)
+
+            # Parent traversal '..' -> reject
+            bad_trav = run_guard(f'ossfs_guard_local_source_path("gflags" "file://{cache_dir}/../outside.tar.gz" "{build_dir}")\n')
+            self.assertNotEqual(bad_trav.returncode, 0)
+
+            # Intermediate symlink escaping OSSFS_DEPS_CACHE_DIR -> reject
+            esc_dir = os.path.join(td, "outside_dir")
+            os.makedirs(esc_dir)
+            open(os.path.join(esc_dir, "escaped.tar.gz"), "wb").close()
+            os.symlink(esc_dir, os.path.join(cache_dir, "sub_link"))
+            bad_esc = run_guard(f'ossfs_guard_local_source_path("gflags" "file://{cache_dir}/sub_link/escaped.tar.gz" "{build_dir}")\n')
+            self.assertNotEqual(bad_esc.returncode, 0)
+
+        # Verify P48-1 static c-ares + curl OpenSSL dependency & GNU ld link order
+        with open(os.path.join(REPO_ROOT, "cmake", "cares.cmake"), encoding="utf-8") as fp:
+            cares_txt = fp.read()
+        self.assertIn("list(APPEND _CURL_STATIC_DEPS openssl)", cares_txt)
+        self.assertIn("OPENSSL_ROOT_DIR", cares_txt)
+        self.assertIn("PKG_CONFIG_PATH=", cares_txt)
+        self.assertIn("BUILD_BYPRODUCTS", cares_txt)
+
+        with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), encoding="utf-8") as fp:
+            cm_txt = fp.read()
+        for target_anchor in (
+            "target_link_libraries(ossfs2 ",
+            "target_link_libraries(ossfs2-test ",
+            "target_link_libraries(curl_dns_probe ",
+        ):
+            idx = cm_txt.find(target_anchor)
+            self.assertGreater(idx, 0, f"missing {target_anchor}")
+            stmt = cm_txt[idx : cm_txt.find(")", idx) + 1]
+            curl_pos = stmt.find("${CURL_LIBRARIES}")
+            ssl_pos = stmt.find("${OPENSSL_LIBRARIES}")
+            if ssl_pos < 0:
+                ssl_pos = stmt.find("${_CURL_DNS_PROBE_SSL_LIBS}")
+            self.assertGreater(curl_pos, 0, f"missing CURL_LIBRARIES in {target_anchor}")
+            self.assertGreater(ssl_pos, curl_pos, f"OpenSSL must follow libcurl in {target_anchor}")
 
 
 if __name__ == "__main__":

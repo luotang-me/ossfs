@@ -25,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -625,6 +626,29 @@ struct RevalidateResult {
   DriveItem item;
 };
 
+// P46-7: Structured evidence recorded by S3 copy/move paths documenting
+// source/destination ETags, single-PUT vs multipart copy, conditional guard,
+// and partial-publish state (e.g. copy committed before source delete error).
+struct RenameCopyEvidence {
+  enum class Outcome : uint8_t {
+    kNotStarted = 0,
+    kNativeRename = 1,
+    kTargetExistsBeforeCopy = 2,
+    kCopyFailed = 3,
+    kPublishedAndDeleted = 4,
+    kPublishedBeforeDeleteError = 5,
+  };
+  Outcome outcome = Outcome::kNotStarted;
+  std::string src_key;
+  std::string dst_key;
+  std::string src_etag;
+  std::string dst_etag;
+  bool used_multipart = false;
+  bool conditional_guard = false;
+  int copy_err = 0;
+  int delete_err = 0;
+};
+
 // Incremental MD5 hasher for streaming uploads (avoids buffering the whole
 // file locally to verify post-upload content hashes).
 class StreamingMd5Hasher {
@@ -885,6 +909,24 @@ class ICloudDriveApi {
   // Renames and/or moves an item. An empty new_parent_id keeps the parent.
   virtual int move(const DriveItem &item, const std::string &new_parent_id,
                    std::string_view new_name, DriveItem *out) = 0;
+
+  // P46-7: Extended move returning structured RenameCopyEvidence and optional
+  // conditional no-replace guard (`If-None-Match: *`).
+  virtual int move_with_evidence(const DriveItem &item,
+                                 const std::string &new_parent_id,
+                                 std::string_view new_name, DriveItem *out,
+                                 RenameCopyEvidence *evidence_out,
+                                 bool no_replace = false) {
+    (void)evidence_out;
+    (void)no_replace;
+    return move(item, new_parent_id, new_name, out);
+  }
+
+  // P46-7: Retrieves the most recent RenameCopyEvidence recorded by move/copy.
+  virtual bool last_rename_copy_evidence(RenameCopyEvidence *out) const {
+    (void)out;
+    return false;
+  }
 
   // Deletes an item (to the trash / recycle bin where the provider has one).
   virtual int remove(const DriveItem &item) = 0;
@@ -1434,6 +1476,45 @@ struct CloudProviderShared {
   // P4-3: Shared lock-free 128-slot Hazard-Pointer S3/STS credential store.
   std::mutex s3_creds_init_mu;
   std::shared_ptr<HazardCredentialStore> s3_creds;
+  // P46-6: Single mount-wide S3 dynamic credential refresh coordinator +
+  // cancelable background refresher shared across all per-vCPU S3Api instances
+  // (eliminating N_vcpu duplicate OS threads hammering STS/IMDS).
+  struct S3DynamicCredState {
+    std::mutex refresh_mu;
+    std::condition_variable refresh_cv;
+    bool refresh_in_flight = false;
+    uint64_t refresh_gen = 0;
+    bool refresh_last_ok = false;
+    std::string refresh_last_err;
+    std::atomic<time_t> next_refresh_at{0};
+
+    std::mutex bg_mu;
+    std::condition_variable bg_cv;
+    bool bg_stop = false;
+    size_t active_apis = 0;
+    CancelTokenPtr bg_cancel;
+    std::thread bg_th;
+    std::atomic<uint64_t> bg_thread_starts{0};
+
+    ~S3DynamicCredState() { stop(); }
+
+    void stop() {
+      std::thread th;
+      CancelTokenPtr tok;
+      {
+        std::lock_guard<std::mutex> lk(bg_mu);
+        bg_stop = true;
+        tok = bg_cancel;
+        bg_cv.notify_all();
+        th = std::move(bg_th);
+      }
+      if (tok) tok->cancel();
+      if (th.joinable() && th.get_id() != std::this_thread::get_id()) {
+        th.join();
+      }
+    }
+  };
+  std::shared_ptr<S3DynamicCredState> s3_dyn_cred_state;
   // P37-13: Shared SSE-C/KMS manager across all per-vCPU S3Api instances so
   // `cd-reload-ssec` and automatic key-file recovery apply mount-wide.
   std::mutex s3_sse_init_mu;

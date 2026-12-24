@@ -34,14 +34,16 @@
 
 namespace OssFileSystem {
 
-// P19 (P2-5): Production Ops Self-Healing & Offline Diagnostics Suite:
+// P19 (P2-5) + P48-2a: Production Ops Self-Healing & Offline Diagnostics Suite:
 //   1. NodeTableReclaimer: periodic hysteresis eviction sweep over NodeTableBudget.
 //   2. LogCleaner: multi-dimensional log rotation (total bytes + max age +
 //      minimum preserved files per severity level).
 //   3. RestartEventCollector: parses kernel dmesg OOM / segfault / crash events.
 //   4. PrefixMountOptionsCodec: compact CRC16-verified mount-option audit tag.
 //   5. OfflineCacheInspector: offline validator & repair tool for DiskCache
-//      framed dual-CRC pages, UnlinkIntentJournal WAL, and MmapPersistSlotTable.
+//      framed dual-CRC pages, UnlinkIntentJournal WAL, MmapPersistSlotTable,
+//      GlobalMetaStore (OSGMETA1), OpLogStore (OSOPLOG1), PersistedDirCursorStore
+//      (OSDIRCUR), and MmapNodeTable v2 (OSNDTBL1 + NodeSlotAB).
 
 class NodeTableReclaimer {
  public:
@@ -156,11 +158,18 @@ class OfflineCacheInspector {
     std::string kind;
     std::string mode = "inspect";
     bool ok = false;
+    bool healthy = false;
     bool sealed = false;
     bool abandoned = false;
+    std::string format_magic;
+    uint32_t format_version = 0;
     uint64_t total_records = 0;
     uint64_t valid_records = 0;
     uint64_t corrupt_records = 0;
+    uint64_t valid_slots = 0;
+    uint64_t corrupt_slots = 0;
+    uint64_t dual_corrupt_slots = 0;
+    uint64_t torn_copies = 0;
     uint64_t repaired_bytes = 0;
     std::string detail;
   };
@@ -173,15 +182,19 @@ class OfflineCacheInspector {
                          const RunOptions &opts);
   static uint64_t crc64_ecma(const void *data, size_t len, uint64_t crc = 0);
   static Report inspect_file(const std::string &path, bool repair = false);
+  static Report inspect_dir(const std::string &dir_path, bool repair = false);
   static std::string format_report_json(const Report &r);
   static Report inspect_slot_table(const std::string &bytes);
   static Report inspect_unlink_wal(const std::string &bytes);
+  static Report inspect_global_meta(const std::string &bytes);
+  static Report inspect_oplog_table(const std::string &bytes);
+  static Report inspect_dir_cursor_store(const std::string &bytes);
+  static Report inspect_mmap_nodetable(const std::string &bytes);
+  static Report inspect_nodetable_wal(const std::string &bytes);
   static std::string dump_records_json(const std::string &path,
                                        size_t max_records = 1024);
 
  private:
-  static Report inspect_mmap_nodetable(const std::string &bytes);
-  static Report inspect_nodetable_wal(const std::string &bytes);
   static bool is_valid_json_object_line(const std::string &line);
   static Report inspect_cd_journal(const std::string &bytes);
   static Report export_verified_framed_pages(const std::string &src_path,

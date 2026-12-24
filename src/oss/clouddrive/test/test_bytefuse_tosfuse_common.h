@@ -119,7 +119,7 @@
 #include "metric/metrics_server.h"
 #include "oss/clouddrive/cd_cache_bypass.h"
 #include "oss/clouddrive/cd_hardlink.h"
-#include "oss/clouddrive/cd_http.h"
+#include "oss/clouddrive/cd_photon_http.h"
 #include "oss/clouddrive/cd_id_cache.h"
 #include "oss/clouddrive/cd_meta_writeback.h"
 #include "oss/clouddrive/cd_oauth.h"

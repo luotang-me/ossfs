@@ -23,11 +23,12 @@
 #include <string>
 #include <string_view>
 
-#include "cd_http.h"
 #include "cd_util.h"
 
 namespace OssFileSystem {
 namespace clouddrive {
+
+class IHttpTransport;
 
 // Mount configuration, read from the JSON file given by
 // --cloud_drive_config. The file holds secrets and should be mode 0600.

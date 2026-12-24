@@ -88,7 +88,8 @@
 #include "metric/metrics_server.h"
 #include "oss/clouddrive/cd_cache_bypass.h"
 #include "oss/clouddrive/cd_hardlink.h"
-#include "oss/clouddrive/cd_http.h"
+#include "oss/clouddrive/cd_curl_pool.h"
+#include "oss/clouddrive/cd_photon_http.h"
 #include "oss/clouddrive/cd_meta_writeback.h"
 #include "oss/clouddrive/cd_rename_cap.h"
 

@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string_view>
 
 #include "oss/obj_store.h"
 
@@ -35,6 +36,11 @@ class CredentialsParser {
   static inline constexpr char kExpiration[] = "Expiration";
 
   static int from_json(const std::string &body, Result &out);
+
+  // P47-7: Strict RFC 8259 JSON unique-key validator rejecting duplicate keys
+  // in any JSON object (including Unicode-escaped duplicate keys like \u004b).
+  static bool has_duplicate_json_keys(std::string_view body);
+  static int validate_json_unique_keys(std::string_view body);
 
   static time_t expiration_to_time(std::string_view expiration);
 

@@ -200,7 +200,13 @@ MetadataWritebackCache::MetadataWritebackCache(FlushFn flush_fn,
 }
 
 MetadataWritebackCache::~MetadataWritebackCache() {
-  (void)drain_all();
+  if (!abort_on_stop_.load(std::memory_order_acquire)) {
+    (void)drain_all();
+  }
+  stop();
+}
+
+void MetadataWritebackCache::stop() {
   {
     std::lock_guard<std::mutex> lk(mu_);
     stopping_ = true;
@@ -221,6 +227,7 @@ bool MetadataWritebackCache::enqueue_delta_locked(
     const std::string &path, const std::function<void(FullMetaDelta &)> &apply,
     uint64_t extra_bytes) {
   if (stopping_) return false;
+  abort_on_stop_.store(false, std::memory_order_release);
   const uint64_t now = steady_now_ms();
   const uint64_t cur_dep =
       data_epochs_.count(path) ? data_epochs_.at(path) : 0ULL;
@@ -776,8 +783,10 @@ bool MetadataWritebackCache::drain_all(uint64_t no_progress_escape_ms) {
     kv.second.due_ms = 0;
   }
   cv_.notify_all();
-  uint64_t last_done = flushed_.load(std::memory_order_relaxed) +
-                       flush_errors_.load(std::memory_order_relaxed);
+  auto remaining_locked = [&]() -> size_t {
+    return pending_.size() + inflight_gen_.size();
+  };
+  size_t min_remaining = remaining_locked();
   uint64_t last_progress_ms = steady_now_ms();
   while (!stopping_ && (!pending_.empty() || !inflight_gen_.empty())) {
     if (no_progress_escape_ms == 0) {
@@ -786,21 +795,29 @@ bool MetadataWritebackCache::drain_all(uint64_t no_progress_escape_ms) {
     }
     uint64_t step_ms = std::min<uint64_t>(no_progress_escape_ms, 50ULL);
     done_cv_.wait_for(lk, std::chrono::milliseconds(step_ms));
-    uint64_t cur_done = flushed_.load(std::memory_order_relaxed) +
-                        flush_errors_.load(std::memory_order_relaxed);
-    uint64_t now = steady_now_ms();
-    if (cur_done != last_done) {
-      last_done = cur_done;
+    const size_t cur_remaining = remaining_locked();
+    const uint64_t now = steady_now_ms();
+    // P46-10: Only a strict decrease in net remaining queue items counts as
+    // forward progress — never treat failed/re-queued RPCs (`flush_errors_++`)
+    // as progress that perpetually resets the 5s escape timer!
+    if (cur_remaining < min_remaining) {
+      min_remaining = cur_remaining;
       last_progress_ms = now;
     } else if (now >= last_progress_ms &&
                (now - last_progress_ms) >= no_progress_escape_ms) {
-      // 5s no-progress escape hatch: abort waiting on stuck backend during
-      // unmount so daemon exits cleanly instead of hanging indefinitely.
+      // 5s no-progress escape hatch: arm `abort_on_stop_` so subsequent
+      // `stop()` / destructor exits `worker_loop` immediately without issuing
+      // blocking synchronous RPCs per remaining entry against a dead backend.
       drain_escapes_.fetch_add(1, std::memory_order_relaxed);
+      abort_on_stop_.store(true, std::memory_order_release);
       return false;
     }
   }
-  return pending_.empty() && inflight_gen_.empty();
+  const bool drained = pending_.empty() && inflight_gen_.empty();
+  if (drained) {
+    abort_on_stop_.store(false, std::memory_order_release);
+  }
+  return drained;
 }
 
 MetadataWritebackCache::Stats MetadataWritebackCache::stats() const {
@@ -834,7 +851,11 @@ void MetadataWritebackCache::worker_loop() {
     {
       std::unique_lock<std::mutex> lk(mu_);
       while (true) {
-        if (stopping_ && pending_.empty()) return;
+        if (stopping_ &&
+            (pending_.empty() ||
+             abort_on_stop_.load(std::memory_order_acquire))) {
+          return;
+        }
         const uint64_t now = steady_now_ms();
         // P41-12: Flush early when entry_bytes_ reaches 80% of entry budget so
         // memory-pressure rejections drain promptly without stalling flush_delay_ms_.
@@ -887,6 +908,20 @@ void MetadataWritebackCache::worker_loop() {
     }
 
     for (const auto &job : batch) {
+      if (abort_on_stop_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stopping_) {
+          // P46-10: Backend was unreachable during drain_all() escape; drop
+          // remaining dequeued batch entries without issuing blocking RPCs.
+          inflight_gen_.erase(job.path);
+          inflight_meta_.erase(job.path);
+          inflight_bytes_ = (inflight_bytes_ >= job.est_bytes)
+                                ? (inflight_bytes_ - job.est_bytes)
+                                : 0;
+          done_cv_.notify_all();
+          continue;
+        }
+      }
       // P29 (NEW-P0-10) + P33-17: If a newer data write advanced data_epoch,
       // skip only superseded mtime/dir_marker updates — NEVER silently drop
       // explicit user chmod/chown/xattr edits unless already carried on PUT!

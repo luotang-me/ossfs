@@ -28,8 +28,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <future>
 #include <memory>
@@ -130,6 +133,87 @@ enum class FuseOpcodeClass : uint8_t {
 
 FuseOpcodeClass classify_fuse_opcode(uint32_t opcode);
 
+// P46-11c: Process-wide fair FIFO wakeup registry for vhost-user-fs vrings
+// stalled on QoS backpressure. When ANY mount releases a global QoS inflight
+// slot, exactly ONE fair FIFO waiting `(transport_id, vring_idx)` is woken
+// (preventing both local thundering herd and 200ms cross-mount starvation).
+class VhostQosWaitRegistry {
+ public:
+  using WakeFn = std::function<void()>;
+
+  struct Stats {
+    uint64_t pending_waiters = 0;
+    uint64_t enqueued_total = 0;
+    uint64_t woken_total = 0;
+    uint64_t cross_mount_wakes = 0;
+    uint64_t unregistered_total = 0;
+  };
+
+  static VhostQosWaitRegistry &global() {
+    static VhostQosWaitRegistry reg;
+    return reg;
+  }
+
+  static uint64_t allocate_transport_id() {
+    static std::atomic<uint64_t> next_id{1};
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // Enqueues `(transport_id, vring_idx)` at the FIFO tail if not already
+  // present; if already queued, updates wake_fn/scope in place while
+  // preserving FIFO position. Returns true if newly enqueued.
+  bool register_waiter(uint64_t transport_id, uint32_t vring_idx,
+                       WakeFn wake_fn, bool mount_local_only = false);
+
+  // Removes a single `(transport_id, vring_idx)` waiter if queued.
+  bool unregister_waiter(uint64_t transport_id, uint32_t vring_idx);
+
+  // Removes all queued waiters for `transport_id` without blocking (safe to
+  // call while holding transport locks such as `mu_`).
+  size_t unregister_queued_for_transport(uint64_t transport_id);
+
+  // Removes all queued waiters for `transport_id` AND waits until any
+  // currently-executing wake callback for `transport_id` on other threads has
+  // returned. Call outside transport locks (cleanup / destructor) for zero UAF.
+  size_t unregister_transport(uint64_t transport_id);
+
+  // Pops ONE eligible FIFO waiter and invokes its `wake_fn` outside the
+  // registry lock. Waiters with `mount_local_only == true` are eligible only
+  // when `releasing_transport_id == entry.transport_id`; global waiters
+  // (`mount_local_only == false`) are eligible for ANY releaser.
+  bool wake_one(uint64_t releasing_transport_id = 0);
+
+  // Wakes all queued waiters belonging to `transport_id` (e.g. unmount drain).
+  size_t wake_all_for_transport(uint64_t transport_id);
+
+  size_t pending_count() const;
+  Stats stats() const;
+  void clear_for_test();
+
+ private:
+  struct WaitEntry {
+    uint64_t transport_id = 0;
+    uint32_t vring_idx = 0;
+    WakeFn wake_fn;
+    bool mount_local_only = false;
+  };
+
+  struct ActiveWake {
+    uint64_t transport_id = 0;
+    std::thread::id tid;
+  };
+
+  mutable std::mutex mu_;
+  std::condition_variable wake_done_cv_;
+  std::deque<WaitEntry> queue_;
+  std::vector<ActiveWake> active_wakes_;
+  std::atomic<size_t> pending_count_{0};
+  uint64_t enqueued_total_ = 0;
+  uint64_t woken_total_ = 0;
+  uint64_t cross_mount_wakes_ = 0;
+  uint64_t unregistered_total_ = 0;
+};
+
 class VhostInflightQos {
  public:
   enum class AdmitResult : uint8_t {
@@ -170,16 +254,37 @@ class VhostInflightQos {
     return lim;
   }
   static void set_global_limit(uint64_t lim) {
-    global_limit_value().store(lim > 0 ? lim : default_global_limit(),
-                               std::memory_order_release);
+    const uint64_t eff = lim > 0 ? lim : default_global_limit();
+    const uint64_t prev =
+        global_limit_value().exchange(eff, std::memory_order_acq_rel);
+    if (eff > prev) {
+      const uint64_t extra = eff - prev;
+      for (uint64_t i = 0;
+           i < extra && VhostQosWaitRegistry::global().wake_one(0); ++i) {
+      }
+    }
   }
 
   explicit VhostInflightQos(uint64_t mount_limit = 0)
       : mount_limit_(mount_limit > 0 ? mount_limit : default_mount_limit()) {}
 
+  void set_owner_transport_id(uint64_t tid) {
+    owner_transport_id_.store(tid, std::memory_order_release);
+  }
+  uint64_t owner_transport_id() const {
+    return owner_transport_id_.load(std::memory_order_acquire);
+  }
+
   void set_mount_limit(uint64_t lim) {
-    mount_limit_.store(lim > 0 ? lim : default_mount_limit(),
-                       std::memory_order_release);
+    const uint64_t eff = lim > 0 ? lim : default_mount_limit();
+    const uint64_t prev = mount_limit_.exchange(eff, std::memory_order_acq_rel);
+    if (eff > prev) {
+      const uint64_t tid = owner_transport_id_.load(std::memory_order_acquire);
+      const uint64_t extra = eff - prev;
+      for (uint64_t i = 0;
+           i < extra && VhostQosWaitRegistry::global().wake_one(tid); ++i) {
+      }
+    }
   }
   void set_unmounting(bool v) {
     unmounting_.store(v, std::memory_order_release);
@@ -193,17 +298,21 @@ class VhostInflightQos {
            lifecycle_unmounting_.load(std::memory_order_acquire);
   }
 
-  AdmitResult try_acquire(uint32_t opcode, bool *counted_out = nullptr);
+  AdmitResult try_acquire(uint32_t opcode, bool *counted_out = nullptr,
+                          bool *global_limit_hit_out = nullptr);
 
   void release(bool was_counted) {
     if (!was_counted) return;
-    mount_inflight_.fetch_sub(1, std::memory_order_release);
-    global_inflight_counter().fetch_sub(1, std::memory_order_release);
+    mount_inflight_.fetch_sub(1, std::memory_order_seq_cst);
+    global_inflight_counter().fetch_sub(1, std::memory_order_seq_cst);
+    VhostQosWaitRegistry::global().wake_one(
+        owner_transport_id_.load(std::memory_order_acquire));
   }
 
   Stats stats() const;
 
  private:
+  std::atomic<uint64_t> owner_transport_id_{0};
   std::atomic<uint64_t> mount_limit_{128};
   std::atomic<uint64_t> mount_inflight_{0};
   std::atomic<uint64_t> admitted_{0};
@@ -340,6 +449,10 @@ struct VhostUserDeviceStateTransfer {
   uint32_t phase = 0;
 };
 
+// OASIS Virtio 1.2 feature bit 24: VIRTIO_F_NOTIFY_ON_EMPTY.
+// When negotiated, the device must notify the driver whenever a virtqueue
+// drains completely empty (even if EVENT_IDX / NO_INTERRUPT would suppress).
+constexpr uint64_t kVirtioFNotifyOnEmpty = 1ULL << 24;
 constexpr uint64_t kVirtioRingFIndirectDesc = 1ULL << 28;
 constexpr uint64_t kVirtioRingFEventIdx = 1ULL << 29;
 constexpr uint64_t kVhostUserFProtocolFeatures = 1ULL << 30;
@@ -409,6 +522,28 @@ inline bool vring_need_event(uint16_t event_idx, uint16_t new_idx,
          static_cast<uint16_t>(new_idx - old_idx);
 }
 
+// P47-10: Unified split-virtqueue completion notification predicate combining
+// first-IRQ guarantee, EVENT_IDX / VRING_AVAIL_F_NO_INTERRUPT, and
+// VIRTIO_F_NOTIFY_ON_EMPTY (bit 24). Sets `*triggered_by_empty_out = true` when
+// NOTIFY_ON_EMPTY overrides suppression on a drained queue.
+inline bool vring_should_notify(bool force_first_irq, bool ev_idx,
+                                uint16_t used_event, uint16_t avail_flags,
+                                uint16_t new_used, uint16_t eff_old,
+                                bool notify_on_empty, bool queue_empty,
+                                bool *triggered_by_empty_out = nullptr) {
+  if (triggered_by_empty_out) *triggered_by_empty_out = false;
+  if (force_first_irq) return true;
+  const bool normal_need =
+      ev_idx ? vring_need_event(used_event, new_used, eff_old)
+             : ((avail_flags & kVirtqAvailFNoInterrupt) == 0);
+  if (normal_need) return true;
+  if (notify_on_empty && queue_empty) {
+    if (triggered_by_empty_out) *triggered_by_empty_out = true;
+    return true;
+  }
+  return false;
+}
+
 struct VirtqDesc {
   uint64_t addr = 0;  // Guest physical address (GPA)
   uint32_t len = 0;
@@ -446,6 +581,34 @@ using FuseIovHandler = std::function<int(
     int in_payload_cnt, size_t in_payload_len,
     const struct iovec *out_payload_iov, int out_payload_cnt,
     size_t out_payload_cap, size_t *out_len)>;
+
+// P45-11: Post-used-ring-publish callback registered by handlers (e.g.
+// OssFsVirtioBridge OpLog mark_reclaimable) and invoked strictly AFTER the
+// transport publishes `used_hdr->idx` to guest memory.
+using PostReplyCallback = std::function<void()>;
+
+struct VirtioRequestExecContext {
+  uint32_t slot_id = 0;
+  PostReplyCallback post_publish_cb;
+};
+
+// Photon-coroutine-safe TLS handoff: handler calls this on entry (before any
+// Photon yield) to capture the stack-owned VirtioRequestExecContext from
+// VirtioFsDispatcher::process_virtqueue_request().
+VirtioRequestExecContext *take_current_request_exec_ctx();
+
+class ScopedVirtioRequestExecContext {
+ public:
+  explicit ScopedVirtioRequestExecContext(VirtioRequestExecContext *ctx);
+  ~ScopedVirtioRequestExecContext();
+  ScopedVirtioRequestExecContext(const ScopedVirtioRequestExecContext &) =
+      delete;
+  ScopedVirtioRequestExecContext &operator=(
+      const ScopedVirtioRequestExecContext &) = delete;
+
+ private:
+  VirtioRequestExecContext *prev_ = nullptr;
+};
 
 struct VduseProbeInfo {
   bool control_dev_present = false;
@@ -493,8 +656,13 @@ class VirtioFsDispatcher {
   // (device-readable `in_iov` -> device-writable `out_iov`).
   // Returns total bytes written into `out_iov` (including FuseOutHeader).
   // Thread-safe & Photon-coroutine-safe (zero per-request malloc/memset).
-  size_t process_virtqueue_request(const struct iovec *in_iov, int in_cnt,
-                                   const struct iovec *out_iov, int out_cnt);
+  // P45-11: Optional `slot_id` identifies the transport queue/descriptor slot
+  // and optional `post_publish_cb_out` receives any post-used-ring-publish
+  // completion hook registered by the handler.
+  size_t process_virtqueue_request(
+      const struct iovec *in_iov, int in_cnt, const struct iovec *out_iov,
+      int out_cnt, uint32_t slot_id = 0,
+      PostReplyCallback *post_publish_cb_out = nullptr);
 
   bool is_initialized() const {
     return initialized_.load(std::memory_order_acquire);
@@ -679,6 +847,7 @@ class VhostUserFsTransport {
     uint64_t avail_user_addr = 0;
     uint64_t used_user_addr = 0;
     uint16_t last_avail_idx = 0;
+    std::atomic<uint16_t> avail_idx_snapshot{0};
     uint16_t signalled_used = 0;
     bool signalled_used_valid = false;
     int kick_fd = -1;
@@ -688,30 +857,56 @@ class VhostUserFsTransport {
     bool enable_explicitly_set = false;
     bool inflight_recovery_pending = false;
     std::vector<uint16_t> pending_replay_heads;
+    std::atomic<uint32_t> inuse{0};
+    std::atomic<uint64_t> completed_total{0};
     std::atomic<uint64_t> kick_gen{1};
     std::atomic<bool> backpressure_stalled{false};
+    std::atomic<bool> inuse_cap_stalled{false};
     std::mutex avail_mu;
     std::mutex used_mu;
+  };
+
+  struct WakeState {
+    std::mutex mu;
+    bool alive = true;
+    VringUpdateCallback on_vring_update;
+    VringUpdateCallback on_vring_wake;
+    std::atomic<uint64_t> wake_signals{0};
   };
 
   VhostUserFsTransport(std::string fs_tag, uint32_t num_queues = 2,
                        FuseOpcodeHandler handler = nullptr,
                        bool enable_notification_queue = false)
-      : num_queues_(std::max<uint32_t>(1, num_queues)),
+      : transport_id_(VhostQosWaitRegistry::allocate_transport_id()),
+        wake_state_(std::make_shared<WakeState>()),
+        num_queues_(std::max<uint32_t>(1, num_queues)),
         advertise_notify_q_(enable_notification_queue),
         dispatcher_(std::move(fs_tag), num_queues_, std::move(handler)) {
+    qos_.set_owner_transport_id(transport_id_);
     const uint32_t total_vqs =
         num_queues_ + (enable_notification_queue ? 2u : 1u);
     vrings_.reserve(total_vqs);
     for (uint32_t i = 0; i < total_vqs; ++i) {
-      vrings_.push_back(std::make_unique<VringState>());
+      vrings_.push_back(std::make_shared<VringState>());
     }
+    register_telemetry_provider();
   }
 
-  ~VhostUserFsTransport() { cleanup(); }
+  ~VhostUserFsTransport() {
+    unregister_telemetry_provider();
+    if (wake_state_) {
+      std::lock_guard<std::mutex> clk(wake_state_->mu);
+      wake_state_->alive = false;
+      wake_state_->on_vring_wake = nullptr;
+      wake_state_->on_vring_update = nullptr;
+    }
+    cleanup();
+  }
 
   VhostUserFsTransport(const VhostUserFsTransport &) = delete;
   VhostUserFsTransport &operator=(const VhostUserFsTransport &) = delete;
+
+  uint64_t transport_id() const { return transport_id_; }
 
   FuseTransportKind transport_kind() const {
     return FuseTransportKind::kVhostUser;
@@ -722,7 +917,11 @@ class VhostUserFsTransport {
 
   void set_vring_update_callback(VringUpdateCallback cb) {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    on_vring_update_ = std::move(cb);
+    on_vring_update_ = cb;
+    if (wake_state_) {
+      std::lock_guard<std::mutex> clk(wake_state_->mu);
+      wake_state_->on_vring_update = std::move(cb);
+    }
   }
 
   // P21 (P1-1): Dedicated lightweight wake callback invoked ONLY when a vring
@@ -730,7 +929,11 @@ class VhostUserFsTransport {
   // triggers epoll_ctl/close/dup kick_fd re-arming on normal async completions).
   void set_vring_wake_callback(VringUpdateCallback cb) {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    on_vring_wake_ = std::move(cb);
+    on_vring_wake_ = cb;
+    if (wake_state_) {
+      std::lock_guard<std::mutex> clk(wake_state_->mu);
+      wake_state_->on_vring_wake = std::move(cb);
+    }
   }
 
   uint64_t vring_kick_gen(uint32_t qidx) const {
@@ -742,7 +945,8 @@ class VhostUserFsTransport {
   bool is_vring_backpressure_stalled(uint32_t qidx) const {
     std::shared_lock<std::shared_mutex> lk(mu_);
     if (qidx >= vrings_.size()) return false;
-    return vrings_[qidx]->backpressure_stalled.load(std::memory_order_acquire);
+    return vrings_[qidx]->backpressure_stalled.load(std::memory_order_acquire) ||
+           vrings_[qidx]->inuse_cap_stalled.load(std::memory_order_acquire);
   }
 
   uint64_t inflight_replays() const {
@@ -754,6 +958,26 @@ class VhostUserFsTransport {
     return inflight_shm_base_ != nullptr && inflight_shm_map_size_ > 0;
   }
 
+  bool all_vrings_quiescent() const {
+    if (in_flight_.load(std::memory_order_acquire) != 0) return false;
+    for (const auto &vr : vrings_) {
+      if (vr && vr->inuse.load(std::memory_order_acquire) != 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool drain_all_vrings(uint64_t timeout_ms = 2000) const {
+    auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!all_vrings_quiescent()) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      ::usleep(1000);
+    }
+    return true;
+  }
+
   void drain_in_flight() const {
     for (int i = 0; i < 5000 && in_flight_.load(std::memory_order_acquire) > 0;
          ++i) {
@@ -763,11 +987,11 @@ class VhostUserFsTransport {
 
   bool drain_and_reacquire_locked(std::unique_lock<std::shared_mutex> &lk,
                                   uint32_t timeout_ms = 5000) {
-    draining_.store(true, std::memory_order_release);
+    drain_depth_.fetch_add(1, std::memory_order_acq_rel);
     lk.unlock();
-    bool ok = drain_inflight(timeout_ms);
+    bool ok = drain_all_vrings(timeout_ms);
     lk.lock();
-    draining_.store(false, std::memory_order_release);
+    drain_depth_.fetch_sub(1, std::memory_order_acq_rel);
     return ok;
   }
 
@@ -777,9 +1001,11 @@ class VhostUserFsTransport {
   void reset_persistent_state_after_disconnect() {
     cleanup();
     std::unique_lock<std::shared_mutex> lk(mu_);
+    std::unique_lock<std::shared_mutex> init_wl(fuse_init_rwlock_);
     negotiated_features_ = 0;
     protocol_features_ = 0;
     last_device_state_err_ = 0;
+    last_device_state_errno_.store(0, std::memory_order_release);
     resend_notify_pending_.store(false, std::memory_order_release);
     dispatcher_.reset_session_state();
     disconnect_resets_.fetch_add(1, std::memory_order_relaxed);
@@ -870,6 +1096,14 @@ class VhostUserFsTransport {
     std::shared_lock<std::shared_mutex> lk(mu_);
     return (negotiated_features_ & kVirtioRingFEventIdx) != 0;
   }
+  bool notify_on_empty_enabled() const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return (negotiated_features_ & kVirtioFNotifyOnEmpty) != 0;
+  }
+  void set_advertise_notify_on_empty(bool enabled) {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    advertise_notify_on_empty_ = enabled;
+  }
   bool notification_queue_enabled() const {
     std::shared_lock<std::shared_mutex> lk(mu_);
     return advertise_notify_q_ &&
@@ -916,15 +1150,22 @@ class VhostUserFsTransport {
   uint64_t call_suppressed() const {
     return call_suppressed_.load(std::memory_order_relaxed);
   }
+  uint64_t notify_on_empty_irqs() const {
+    return notify_on_empty_irqs_.load(std::memory_order_relaxed);
+  }
   uint64_t backpressure_wake_signals() const {
-    return backpressure_wake_signals_.load(std::memory_order_relaxed);
+    return wake_state_ ? wake_state_->wake_signals.load(std::memory_order_relaxed)
+                       : 0ULL;
   }
   uint64_t disconnect_resets() const {
     return disconnect_resets_.load(std::memory_order_relaxed);
   }
   VhostInflightQos &qos() { return qos_; }
   const VhostInflightQos &qos() const { return qos_; }
-  void begin_unmount_drain() { qos_.set_unmounting(true); }
+  void begin_unmount_drain() {
+    qos_.set_unmounting(true);
+    VhostQosWaitRegistry::global().wake_all_for_transport(transport_id_);
+  }
 
  private:
   void reset_vrings_locked(bool reset_enable_default);
@@ -1068,7 +1309,11 @@ class VhostUserFsTransport {
                                 const VirtqAvailHeader *avail_hdr,
                                 const uint16_t *used_event_ptr,
                                 uint16_t old_used, uint16_t new_used,
-                                bool ev_idx);
+                                bool ev_idx, bool notify_on_empty,
+                                bool queue_empty);
+
+  void register_telemetry_provider();
+  void unregister_telemetry_provider();
 
   bool send_notification_payload(int32_t notify_code, const void *payload,
                                  size_t payload_len);
@@ -1150,12 +1395,45 @@ class VhostUserFsTransport {
     uint32_t fuse_flags2 = 0;
     std::vector<uint16_t> vring_avail_idxs;
     std::string app_blob;
+    bool has_fuse_session_state = false;
   };
 
   static bool parse_device_state(std::string_view blob,
                                  ParsedDeviceState *out);
 
+  // P46-11c: Hardened LOAD migration entry point enforcing strict queue-count
+  // equality (-EINVAL), bounded drain/verification of zero in-flight requests
+  // across all vrings (-EBUSY), and exclusive `fuse_init_rwlock_` serialization.
+  int apply_loaded_device_state(const ParsedDeviceState &parsed,
+                                uint64_t drain_timeout_ms = 2000);
+
+  int last_device_state_error() const {
+    return last_device_state_errno_.load(std::memory_order_acquire);
+  }
+  void set_state_drain_timeout_ms(uint64_t ms) {
+    state_drain_timeout_ms_.store(ms, std::memory_order_release);
+  }
+
  private:
+  struct ScopedDrainGuard {
+    std::atomic<uint32_t> *depth;
+    explicit ScopedDrainGuard(std::atomic<uint32_t> *d) : depth(d) {
+      depth->fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~ScopedDrainGuard() { depth->fetch_sub(1, std::memory_order_acq_rel); }
+    ScopedDrainGuard(const ScopedDrainGuard &) = delete;
+    ScopedDrainGuard &operator=(const ScopedDrainGuard &) = delete;
+  };
+
+  bool is_draining() const {
+    return drain_depth_.load(std::memory_order_acquire) > 0;
+  }
+
+  bool handle_set_device_state_fd_locked(
+      int sock_fd, const VhostUserMsgHeader &hdr,
+      const std::vector<uint8_t> &payload, std::vector<int> *fds,
+      std::unique_lock<std::shared_mutex> &lk);
+
   static uint32_t compute_ofds_crc32(const uint8_t *data, size_t len) {
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; ++i) {
@@ -1170,13 +1448,13 @@ class VhostUserFsTransport {
   std::string serialize_device_state_locked(std::string_view app_blob = {},
                                             bool inflight_drained = true) const;
 
-  void commit_parsed_device_state_locked(const ParsedDeviceState &parsed);
+  int commit_parsed_device_state_locked(const ParsedDeviceState &parsed);
 
   bool deserialize_device_state_locked(std::string_view blob,
                                        std::string *app_blob_out = nullptr) {
     ParsedDeviceState parsed;
     if (!parse_device_state(blob, &parsed)) return false;
-    commit_parsed_device_state_locked(parsed);
+    if (commit_parsed_device_state_locked(parsed) != 0) return false;
     if (app_blob_out) *app_blob_out = std::move(parsed.app_blob);
     return true;
   }
@@ -1190,11 +1468,15 @@ class VhostUserFsTransport {
   mutable std::shared_mutex mu_;
   mutable std::shared_mutex fuse_init_rwlock_;
   std::atomic<uint32_t> init_drain_depth_{0};
+  uint64_t transport_id_ = 0;
+  std::shared_ptr<WakeState> wake_state_;
   uint32_t num_queues_ = 2;
   bool advertise_notify_q_ = false;
+  bool advertise_notify_on_empty_ = false;
+  uint64_t telemetry_provider_id_ = 0;
   VirtioFsDispatcher dispatcher_;
   MemTablePtr mem_table_;
-  std::vector<std::unique_ptr<VringState>> vrings_;
+  std::vector<std::shared_ptr<VringState>> vrings_;
   VringUpdateCallback on_vring_update_;
   VringUpdateCallback on_vring_wake_;
   DeviceStateSaveFn save_state_cb_;
@@ -1212,7 +1494,7 @@ class VhostUserFsTransport {
   uint16_t inflight_queue_size_ = 0;
   std::atomic<uint64_t> inflight_seq_{0};
   std::atomic<uint64_t> inflight_replays_{0};
-  std::atomic<bool> draining_{false};
+  std::atomic<uint32_t> drain_depth_{0};
   uint64_t finish_device_state_transfer() {
     std::future<uint64_t> fut;
     {
@@ -1238,15 +1520,17 @@ class VhostUserFsTransport {
   std::mutex state_xfer_mu_;
   std::future<uint64_t> state_xfer_future_;
   uint64_t last_device_state_err_ = 0;
+  std::atomic<int> last_device_state_errno_{0};
+  std::atomic<uint64_t> state_drain_timeout_ms_{2000};
   mutable std::atomic<uint64_t> in_flight_{0};
   std::atomic<uint64_t> control_msgs_{0};
   std::atomic<uint64_t> indirect_descs_{0};
   std::atomic<uint64_t> call_signals_{0};
   std::atomic<uint64_t> call_suppressed_{0};
+  std::atomic<uint64_t> notify_on_empty_irqs_{0};
   std::atomic<uint64_t> notifications_sent_{0};
   std::atomic<uint64_t> state_saves_{0};
   std::atomic<uint64_t> state_loads_{0};
-  std::atomic<uint64_t> backpressure_wake_signals_{0};
   std::atomic<uint64_t> disconnect_resets_{0};
   std::atomic<bool> resend_notify_pending_{false};
   VhostInflightQos qos_;

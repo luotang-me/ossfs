@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "fs/staged_inode_cache.h"
 #include "test_suite.h"
 
 class Ossfs2StagedInodeCacheTest : public OssOnlyTestSuite {

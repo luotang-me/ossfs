@@ -90,6 +90,8 @@ class SharedPrefetchPool {
       const std::string &path, uint64_t offset, const std::string &data)>;
   using SpillReadCallback = std::function<bool(
       const std::string &path, uint64_t offset, std::string *data_out)>;
+  using SpillDeleteCallback =
+      std::function<void(const std::string &path, uint64_t offset)>;
   // P26 (P0-10): Scoped per-mount spill callbacks carrying `(mount_id, path,
   // offset, object_epoch)` so multi-mount setups never clobber callbacks or
   // cross-read stale epochs/paths.
@@ -99,6 +101,9 @@ class SharedPrefetchPool {
   using ScopedSpillReadCallback = std::function<bool(
       uint64_t mount_id, const std::string &path, uint64_t offset,
       uint64_t object_epoch, std::string *data_out)>;
+  using ScopedSpillDeleteCallback = std::function<void(
+      uint64_t mount_id, const std::string &path, uint64_t offset,
+      uint64_t object_epoch)>;
 
   struct Stats {
     uint64_t budget_bytes = 0;
@@ -117,6 +122,8 @@ class SharedPrefetchPool {
     uint64_t invalidations = 0;
     uint64_t spilled_metadata_evictions = 0;
     size_t active_capacity_leases = 0;
+    uint64_t orphan_spill_cleanups = 0;
+    uint64_t spill_failure_evictions = 0;
   };
 
   explicit SharedPrefetchPool(uint64_t budget_bytes = kDefaultBudgetBytes)
@@ -165,8 +172,14 @@ class SharedPrefetchPool {
     spill_read_cb_ = std::move(cb);
   }
 
+  void set_spill_delete_callback(SpillDeleteCallback cb) {
+    std::lock_guard<std::mutex> lk(mu_);
+    spill_delete_cb_ = std::move(cb);
+  }
+
   void set_mount_spill_callbacks(uint64_t mount_id, ScopedSpillCallback spill,
-                                 ScopedSpillReadCallback read) {
+                                 ScopedSpillReadCallback read,
+                                 ScopedSpillDeleteCallback del = {}) {
     std::lock_guard<std::mutex> lk(mu_);
     if (spill) {
       mount_spill_cbs_[mount_id] = std::move(spill);
@@ -178,19 +191,27 @@ class SharedPrefetchPool {
     } else {
       mount_spill_read_cbs_.erase(mount_id);
     }
+    if (del) {
+      mount_spill_delete_cbs_[mount_id] = std::move(del);
+    } else {
+      mount_spill_delete_cbs_.erase(mount_id);
+    }
   }
 
   void clear_mount_spill_callbacks(uint64_t mount_id) {
     std::lock_guard<std::mutex> lk(mu_);
     mount_spill_cbs_.erase(mount_id);
     mount_spill_read_cbs_.erase(mount_id);
+    mount_spill_delete_cbs_.erase(mount_id);
   }
 
-  void set_default_scoped_spill_callbacks(ScopedSpillCallback spill,
-                                          ScopedSpillReadCallback read) {
+  void set_default_scoped_spill_callbacks(
+      ScopedSpillCallback spill, ScopedSpillReadCallback read,
+      ScopedSpillDeleteCallback del = {}) {
     std::lock_guard<std::mutex> lk(mu_);
     default_scoped_spill_cb_ = std::move(spill);
     default_scoped_spill_read_cb_ = std::move(read);
+    default_scoped_spill_delete_cb_ = std::move(del);
   }
 
   void set_max_spilled_entries(size_t max_entries) {
@@ -256,6 +277,7 @@ class SharedPrefetchPool {
     ent.size = sz;
     ent.tier = tier;
     ent.last_access_ms = now;
+    ent.entry_version = next_entry_version_++;
     ent.spilled = false;
 
     auto &target_list =
@@ -529,6 +551,75 @@ class SharedPrefetchPool {
     return moved;
   }
 
+  // P46-8: Read-only existence probe for a single prefetched block (RAM or
+  // spilled index) without mutating LRU order, timestamps, or hit counters.
+  bool lookup(uint64_t mount_id, const std::string &path, uint64_t offset,
+              uint64_t object_epoch = 0) const {
+    PrefetchBlockKey key{mount_id, path, offset, object_epoch};
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = index_.find(key);
+    if (it != index_.end() && !it->second.it->spilled && it->second.it->data &&
+        !it->second.it->data->empty()) {
+      return true;
+    }
+    const bool has_spill_reader =
+        (mount_spill_read_cbs_.find(mount_id) != mount_spill_read_cbs_.end()) ||
+        static_cast<bool>(default_scoped_spill_read_cb_) ||
+        static_cast<bool>(spill_read_cb_);
+    return has_spill_reader && spilled_index_.find(key) != spilled_index_.end();
+  }
+
+  // P46-8: Read-only existence probe matching `write_range_direct()` coverage
+  // rules for `[offset, offset + count)` without mutating LRU or stats.
+  bool has_range(uint64_t mount_id, const std::string &path, uint64_t offset,
+                 size_t count, uint64_t aligned_block_offset,
+                 uint64_t object_epoch = 0) const {
+    if (count == 0) return true;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto check_ram_key = [&](uint64_t blk_off) -> bool {
+      PrefetchBlockKey key{mount_id, path, blk_off, object_epoch};
+      auto it = index_.find(key);
+      if (it == index_.end()) return false;
+      const auto &loc = it->second;
+      if (loc.it->spilled || !loc.it->data || offset < blk_off) return false;
+      uint64_t rel = offset - blk_off;
+      return rel + count <= loc.it->data->size();
+    };
+    if (check_ram_key(aligned_block_offset)) return true;
+    if (aligned_block_offset != offset && check_ram_key(offset)) return true;
+    {
+      uint64_t cur = offset;
+      const uint64_t end = offset + count;
+      size_t total_got = 0;
+      while (cur < end) {
+        PrefetchBlockKey k{mount_id, path, cur, object_epoch};
+        auto it = index_.find(k);
+        if (it == index_.end() || it->second.it->spilled ||
+            !it->second.it->data || it->second.it->data->empty()) {
+          break;
+        }
+        size_t take =
+            std::min<size_t>(it->second.it->data->size(), end - cur);
+        cur += take;
+        total_got += take;
+      }
+      if (total_got == count) return true;
+    }
+    const bool has_spill_reader =
+        (mount_spill_read_cbs_.find(mount_id) != mount_spill_read_cbs_.end()) ||
+        static_cast<bool>(default_scoped_spill_read_cb_) ||
+        static_cast<bool>(spill_read_cb_);
+    if (has_spill_reader) {
+      PrefetchBlockKey k1{mount_id, path, aligned_block_offset, object_epoch};
+      if (spilled_index_.find(k1) != spilled_index_.end()) return true;
+      if (aligned_block_offset != offset) {
+        PrefetchBlockKey k2{mount_id, path, offset, object_epoch};
+        if (spilled_index_.find(k2) != spilled_index_.end()) return true;
+      }
+    }
+    return false;
+  }
+
   // Demotes RAM blocks untouched for >= `idle_threshold_ms` (default 60s):
   //   - P26 (P0-10, TosFuse 049cbc71c): kRevisitOnly speculative blocks are
   //     NEVER spilled to disk (dropped cleanly in RAM to eliminate SSD wear).
@@ -536,16 +627,30 @@ class SharedPrefetchPool {
   //     copy while holding mu_) and honor per-mount scoped spill callbacks.
   //   - Set max_spill_blocks > 0 (e.g. 1 on periodic ticks) to bound per-cycle
   //     disk spill bursts; 0 = spill all eligible active blocks.
-  size_t demote_idle_ram_blocks(uint64_t idle_threshold_ms = kDefaultIdleDemoteMs,
-                                const SpillCallback &spill_fn = {},
-                                uint64_t override_now_ms = 0,
-                                size_t max_spill_blocks = 0) {
+  //   - P46-9 fixes:
+  //     (1) Reverse-iterate `active_lru_` (`rbegin()` -> `rend()`) so oldest
+  //         LRU idle blocks spill first instead of MRU blocks.
+  //     (2) Re-verify entry existence, `entry_version`, `last_access_ms`, AND
+  //         `tier == kActiveWindow` after out-of-lock spill I/O.
+  //     (3) Reclaim/delete any orphan disk spill block outside `mu_` when the
+  //         entry was concurrently accessed, demoted, replaced, or invalidated.
+  //     (4) Evict the idle RAM block directly if disk spill write fails so it
+  //         is never permanently pinned in RAM.
+  size_t demote_idle_ram_blocks(
+      uint64_t idle_threshold_ms = kDefaultIdleDemoteMs,
+      const SpillCallback &spill_fn = {}, uint64_t override_now_ms = 0,
+      size_t max_spill_blocks = 0,
+      const SpillDeleteCallback &spill_delete_fn = {}) {
     const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
     struct PendingSpill {
       PrefetchBlockKey key;
       std::shared_ptr<const std::string> data;
+      uint64_t entry_version = 0;
+      uint64_t snap_last_access_ms = 0;
       ScopedSpillCallback scoped_cb;
       SpillCallback legacy_cb;
+      ScopedSpillDeleteCallback scoped_del_cb;
+      SpillDeleteCallback legacy_del_cb;
     };
     std::vector<PendingSpill> candidates;
     size_t ram_dropped = 0;
@@ -562,41 +667,63 @@ class SharedPrefetchPool {
           ++it;
         }
       }
-      for (auto it = active_lru_.begin(); it != active_lru_.end();) {
+      // P46-9 (Bug 1): Iterate `active_lru_` in reverse (LRU -> MRU) so the
+      // oldest idle blocks are demoted/spilled first.
+      for (auto rit = active_lru_.rbegin(); rit != active_lru_.rend();) {
         if (max_spill_blocks > 0 && candidates.size() >= max_spill_blocks) {
           break;
         }
-        auto &ent = *it;
+        auto &ent = *rit;
         if (!ent.spilled && ent.data && !ent.data->empty() &&
             now >= ent.last_access_ms &&
             (now - ent.last_access_ms) >= idle_threshold_ms) {
           ScopedSpillCallback scb;
           SpillCallback lcb;
+          ScopedSpillDeleteCallback sdcb;
+          SpillDeleteCallback ldcb;
           if (spill_fn) {
             lcb = spill_fn;
+            ldcb = spill_delete_fn ? spill_delete_fn : spill_delete_cb_;
           } else {
             auto mit = mount_spill_cbs_.find(ent.key.mount_id);
             if (mit != mount_spill_cbs_.end()) {
               scb = mit->second;
+              auto mdit = mount_spill_delete_cbs_.find(ent.key.mount_id);
+              if (mdit != mount_spill_delete_cbs_.end()) {
+                sdcb = mdit->second;
+              } else if (default_scoped_spill_delete_cb_) {
+                sdcb = default_scoped_spill_delete_cb_;
+              } else {
+                ldcb = spill_delete_fn ? spill_delete_fn : spill_delete_cb_;
+              }
             } else if (default_scoped_spill_cb_) {
               scb = default_scoped_spill_cb_;
+              sdcb = default_scoped_spill_delete_cb_;
+              if (!sdcb) {
+                ldcb = spill_delete_fn ? spill_delete_fn : spill_delete_cb_;
+              }
             } else {
               lcb = spill_cb_;
+              ldcb = spill_delete_fn ? spill_delete_fn : spill_delete_cb_;
             }
           }
           if (!scb && !lcb) {
             // P38-3: When no disk spill callback is configured, drop idle
             // active blocks directly from RAM so idle mounts release memory.
-            auto cur = it++;
+            auto cur = std::prev(rit.base());
+            auto next_base = rit.base();
             remove_locked(Loc{PrefetchRetentionTier::kActiveWindow, cur});
+            rit = std::list<BlockEntry>::reverse_iterator(next_base);
             evictions_active_.fetch_add(1, std::memory_order_relaxed);
             ram_dropped++;
             continue;
           }
-          candidates.push_back(
-              PendingSpill{ent.key, ent.data, std::move(scb), std::move(lcb)});
+          candidates.push_back(PendingSpill{
+              ent.key, ent.data, ent.entry_version, ent.last_access_ms,
+              std::move(scb), std::move(lcb), std::move(sdcb),
+              std::move(ldcb)});
         }
-        ++it;
+        ++rit;
       }
     }
 
@@ -606,19 +733,54 @@ class SharedPrefetchPool {
                     ? c.scoped_cb(c.key.mount_id, c.key.path, c.key.offset,
                                   c.key.object_epoch, *c.data)
                     : c.legacy_cb(c.key.path, c.key.offset, *c.data);
-      if (!ok) continue;
-      std::lock_guard<std::mutex> lk(mu_);
-      auto it = index_.find(c.key);
-      if (it == index_.end() || it->second.it->spilled) continue;
-      auto &ent = *(it->second.it);
-      // Re-verify it wasn't accessed concurrently while spilling.
-      if (now >= ent.last_access_ms &&
-          (now - ent.last_access_ms) >= idle_threshold_ms) {
-        PrefetchBlockKey spilled_key = ent.key;
-        remove_locked(it->second);
-        record_spilled_key_locked(spilled_key);
-        idle_demotions_to_spill_.fetch_add(1, std::memory_order_relaxed);
-        demoted++;
+      bool cleanup_orphan = false;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = index_.find(c.key);
+        // P46-9 (Bug 2): Strictly verify entry still exists, has matching
+        // version and access timestamp, is NOT already spilled, AND is STILL
+        // in `kActiveWindow` (not demoted to `kRevisitOnly`, promoted/hit,
+        // replaced, or invalidated concurrently while spill I/O ran).
+        const bool still_eligible =
+            (it != index_.end() &&
+             it->second.tier == PrefetchRetentionTier::kActiveWindow &&
+             !it->second.it->spilled &&
+             it->second.it->entry_version == c.entry_version &&
+             it->second.it->last_access_ms == c.snap_last_access_ms &&
+             now >= it->second.it->last_access_ms &&
+             (now - it->second.it->last_access_ms) >= idle_threshold_ms);
+        if (!ok) {
+          // P46-9 (Bug 4): Disk spill failed -> evict the still-idle active
+          // RAM block directly so RAM is reclaimed instead of staying pinned.
+          if (still_eligible) {
+            remove_locked(it->second);
+            evictions_active_.fetch_add(1, std::memory_order_relaxed);
+            spill_failure_evictions_.fetch_add(1, std::memory_order_relaxed);
+            demoted++;
+          }
+          continue;
+        }
+        if (still_eligible) {
+          PrefetchBlockKey spilled_key = it->second.it->key;
+          remove_locked(it->second);
+          record_spilled_key_locked(spilled_key);
+          idle_demotions_to_spill_.fetch_add(1, std::memory_order_relaxed);
+          demoted++;
+        } else {
+          // P46-9 (Bug 3): Concurrent access/demotion/invalidation occurred
+          // while spilling; refuse to publish stale spill metadata and reclaim
+          // the newly written orphan disk block outside `mu_`.
+          cleanup_orphan = true;
+        }
+      }
+      if (cleanup_orphan) {
+        if (c.scoped_del_cb) {
+          c.scoped_del_cb(c.key.mount_id, c.key.path, c.key.offset,
+                          c.key.object_epoch);
+        } else if (c.legacy_del_cb) {
+          c.legacy_del_cb(c.key.path, c.key.offset);
+        }
+        orphan_spill_cleanups_.fetch_add(1, std::memory_order_relaxed);
       }
     }
     return demoted;
@@ -899,6 +1061,10 @@ class SharedPrefetchPool {
     s.spilled_metadata_evictions =
         spilled_metadata_evictions_.load(std::memory_order_relaxed);
     s.active_capacity_leases = capacity_leases_.size();
+    s.orphan_spill_cleanups =
+        orphan_spill_cleanups_.load(std::memory_order_relaxed);
+    s.spill_failure_evictions =
+        spill_failure_evictions_.load(std::memory_order_relaxed);
     return s;
   }
 
@@ -909,6 +1075,7 @@ class SharedPrefetchPool {
     uint64_t size = 0;
     PrefetchRetentionTier tier = PrefetchRetentionTier::kActiveWindow;
     uint64_t last_access_ms = 0;
+    uint64_t entry_version = 0;
     bool spilled = false;
   };
 
@@ -1063,6 +1230,7 @@ class SharedPrefetchPool {
   std::unordered_map<uint64_t, uint64_t> capacity_leases_;
   uint64_t active_ram_bytes_ = 0;
   uint64_t revisit_ram_bytes_ = 0;
+  uint64_t next_entry_version_ = 1;
   size_t max_spilled_entries_ = kDefaultMaxSpilledEntries;
   std::list<BlockEntry> active_lru_;
   std::list<BlockEntry> revisit_lru_;
@@ -1082,10 +1250,14 @@ class SharedPrefetchPool {
       spilled_path_index_;
   SpillCallback spill_cb_;
   SpillReadCallback spill_read_cb_;
+  SpillDeleteCallback spill_delete_cb_;
   ScopedSpillCallback default_scoped_spill_cb_;
   ScopedSpillReadCallback default_scoped_spill_read_cb_;
+  ScopedSpillDeleteCallback default_scoped_spill_delete_cb_;
   std::unordered_map<uint64_t, ScopedSpillCallback> mount_spill_cbs_;
   std::unordered_map<uint64_t, ScopedSpillReadCallback> mount_spill_read_cbs_;
+  std::unordered_map<uint64_t, ScopedSpillDeleteCallback>
+      mount_spill_delete_cbs_;
 
   std::atomic<uint64_t> hits_active_{0};
   std::atomic<uint64_t> hits_revisit_{0};
@@ -1096,6 +1268,8 @@ class SharedPrefetchPool {
   std::atomic<uint64_t> cold_lookahead_cancellations_{0};
   std::atomic<uint64_t> invalidations_{0};
   std::atomic<uint64_t> spilled_metadata_evictions_{0};
+  std::atomic<uint64_t> orphan_spill_cleanups_{0};
+  std::atomic<uint64_t> spill_failure_evictions_{0};
 };
 
 }  // namespace OssFileSystem

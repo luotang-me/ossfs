@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <vector>
 
 namespace OssFileSystem {
 namespace Metric {
@@ -33,6 +34,38 @@ namespace Metric {
 uint64_t register_extra_metrics_provider(
     std::function<void(std::string &)> provider);
 void unregister_extra_metrics_provider(uint64_t id);
+
+// P47-10: Lightweight snapshot structs + registration hooks for VDUSE and
+// vhost-user-fs per-VQ / blocked-vring / NOTIFY_ON_EMPTY telemetry export.
+struct VirtioVqTelemetry {
+  uint32_t vq_index = 0;
+  uint32_t queue_size = 0;
+  uint32_t inflight = 0;
+  uint64_t completed_total = 0;
+  uint64_t dead_timeouts_total = 0;
+  bool ready = false;
+  bool blocked = false;
+};
+
+struct VirtioTransportTelemetrySnapshot {
+  std::string transport;  // e.g. "vduse" or "vhost_user"
+  std::string device;     // device name or fs_tag
+  bool running = false;
+  bool notify_on_empty_enabled = false;
+  uint64_t requests_total = 0;
+  uint64_t errors_total = 0;
+  uint64_t irq_injects_total = 0;
+  uint64_t irq_suppressed_total = 0;
+  uint64_t notify_on_empty_irqs_total = 0;
+  uint64_t inflight_replays_total = 0;
+  uint64_t dead_timeout_warnings_total = 0;
+  std::vector<VirtioVqTelemetry> vqs;
+};
+
+using VirtioTelemetryProvider =
+    std::function<VirtioTransportTelemetrySnapshot()>;
+uint64_t register_virtio_telemetry_provider(VirtioTelemetryProvider provider);
+void unregister_virtio_telemetry_provider(uint64_t id);
 
 // Renders the Prometheus exposition text served at /metrics.
 std::string format_prometheus_metrics();

@@ -218,7 +218,10 @@ void EnableFilePrefetching<Derived>::reset_prefetch(off_t remote_size,
   fast_next_read_off_.store(0, std::memory_order_release);
   prefetch_gen_.fetch_add(1, std::memory_order_acq_rel);
   cancel_in_flight_prefetch(/*create_fresh=*/true);
-  last_reset_prefetch_chunk_idx_ = offset / prefetch_chunk_size_;
+  last_reset_prefetch_chunk_idx_ =
+      (offset > 0 && prefetch_chunk_size_ > 0)
+          ? (static_cast<uint64_t>(offset) / prefetch_chunk_size_)
+          : 0;
   last_reset_prefetch_off_ = offset;
   auto alignment = adaptive_enabled_
                        ? std::max<size_t>(1, fs_->options_.cache_refill_unit)
@@ -395,17 +398,20 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
       std::min(next_prefetch_size_, max_tsks * prefetch_chunk_size_);
   prefetch_size = std::min(prefetch_window_size_ / 2, prefetch_size);
   prefetch_size = std::min(prefetch_size, remain_prefetch_size);
+  if (prefetch_size == 0 || prefetch_chunk_size_ == 0) return;
   next_prefetch_off_ += prefetch_size;
-  uint32_t num = prefetch_size / prefetch_chunk_size_;
+  // P46-9: Ceiling division ensures the tail chunk of non-chunk-aligned files
+  // is never dropped; widen chunk indices to uint64_t to avoid 32-bit wrap.
+  const uint64_t num =
+      (prefetch_size + prefetch_chunk_size_ - 1) / prefetch_chunk_size_;
 
-  if (num == 0) return;
-
-  auto start_chunk = start / prefetch_chunk_size_;
-  std::vector<uint32_t> to_download;
+  const uint64_t start_chunk =
+      static_cast<uint64_t>(start) / prefetch_chunk_size_;
+  std::vector<uint64_t> to_download;
   to_download.reserve(num);
   {
     SCOPED_LOCK(in_flight_lock_);
-    for (uint32_t i = 0; i < num; i++) {
+    for (uint64_t i = 0; i < num; i++) {
       if (in_flight_chunks_.insert(start_chunk + i).second) {
         to_download.push_back(start_chunk + i);
       }
@@ -420,6 +426,7 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
   auto ctx = new PrefetchContext;
   ctx->prefetcher = this;
   ctx->chunk_indices = std::move(to_download);
+  ctx->remote_size = remote_size;
   ctx->generation = prefetch_gen_.load(std::memory_order_acquire);
   ctx->cancel = current_prefetch_cancel();
 
@@ -457,6 +464,7 @@ void *EnableFilePrefetching<Derived>::prefetch_tsk(void *args) {
     auto sub_ctx = new PrefetchContext;
     sub_ctx->prefetcher = ctx->prefetcher;
     sub_ctx->chunk_indices = {index};
+    sub_ctx->remote_size = ctx->remote_size;
     sub_ctx->generation = ctx->generation;
     sub_ctx->cancel = ctx->cancel;
 
@@ -475,20 +483,30 @@ template <typename Derived>
 void *EnableFilePrefetching<Derived>::do_prefetch_tsk(void *args) {
   auto ctx = (PrefetchContext *)args;
   auto prefetcher = ctx->prefetcher;
-  auto chunk_size = prefetcher->prefetch_chunk_size_;
-  auto chunk_index = ctx->chunk_indices.front();
+  const uint64_t chunk_size = prefetcher->prefetch_chunk_size_;
+  const uint64_t chunk_index = ctx->chunk_indices.front();
+  const uint64_t chunk_off = chunk_index * chunk_size;
+  uint64_t req_len = chunk_size;
+  if (ctx->remote_size > 0) {
+    const uint64_t file_size = static_cast<uint64_t>(ctx->remote_size);
+    if (chunk_off >= file_size) {
+      req_len = 0;
+    } else {
+      req_len = std::min<uint64_t>(chunk_size, file_size - chunk_off);
+    }
+  }
   uint64_t gen = ctx->generation;
   auto cancel = ctx->cancel;
   if ((gen != 0 &&
        gen != prefetcher->prefetch_gen_.load(std::memory_order_acquire)) ||
       (cancel && cancel->is_cancelled())) {
     SharedPrefetchPool::global().record_cold_lookahead_cancellation();
-  } else {
+  } else if (req_len > 0) {
     clouddrive::ScopedCancelToken cancel_scope(cancel);
     thread_local auto back_fs =
         prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
     ssize_t pr = prefetcher->do_prefetch_range(
-        back_fs, chunk_index * chunk_size, chunk_size);
+        back_fs, static_cast<off_t>(chunk_off), static_cast<size_t>(req_len));
     if (pr < 0) {
       if (pr != -ECANCELED && gen != 0) {
         // Cold-lookahead failure cancellation: abort remaining queued tasks in
@@ -706,7 +724,10 @@ void EnableFilePrefetching<Derived>::detect_eviction_on_cache_miss(
     return;
   }
 
-  uint32_t chunk_idx = offset / prefetch_chunk_size_;
+  const uint64_t chunk_idx =
+      (offset > 0 && prefetch_chunk_size_ > 0)
+          ? (static_cast<uint64_t>(offset) / prefetch_chunk_size_)
+          : 0;
   // Suppress redundant detections.
   if (chunk_idx == last_reset_prefetch_chunk_idx_) return;
   // Data should have been cached (offset < next_prefetch_off_) but is not

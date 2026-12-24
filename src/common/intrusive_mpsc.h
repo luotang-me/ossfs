@@ -125,26 +125,46 @@ class PairedMpscSignal {
 
   // Aborts an impending sleep (e.g. queue became non-empty on re-check).
   // Returns true if a producer already transitioned state to kNotified.
+  // P45-6: Strict 1:1 wakeup pairing — when a producer won kSleeping ->
+  // kNotified, wait until its paired notification + wake_gen_++ + notify_one()
+  // finishes under mu_ so destroying PairedMpscSignal or an associated
+  // wake_fd immediately after cancel_sleep() can never UAF.
   bool cancel_sleep() {
     uint8_t prev = state_.exchange(kAwake, std::memory_order_seq_cst);
-    return prev == kNotified;
+    if (prev != kNotified) return false;
+    const uint64_t expected = consumed_wake_gen_ + 1;
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&]() { return wake_gen_ >= expected; });
+      consumed_wake_gen_ = wake_gen_;
+    }
+    return true;
+  }
+
+  // Producer wakeup with an optional side-effect callback (e.g. writing an
+  // eventfd) executed strictly BEFORE publishing wake_gen_++ under mu_ so
+  // cancel_sleep() synchronizes-after both the callback and cv_.notify_one().
+  template <typename NotifyFn>
+  bool signal_if_sleeping_with(NotifyFn &&on_notify) {
+    uint8_t expected = kSleeping;
+    if (state_.compare_exchange_strong(expected, kNotified,
+                                       std::memory_order_seq_cst)) {
+      on_notify();
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        wakeups_.fetch_add(1, std::memory_order_relaxed);
+        wake_gen_++;
+        cv_.notify_one();
+      }
+      return true;
+    }
+    return false;
   }
 
   // Producer wakeup: only acquires mutex & notifies CV when consumer is sleeping.
   // Returns true iff this call transitioned state from kSleeping -> kNotified.
   bool signal_if_sleeping() {
-    uint8_t expected = kSleeping;
-    if (state_.compare_exchange_strong(expected, kNotified,
-                                       std::memory_order_seq_cst)) {
-      {
-        std::lock_guard<std::mutex> lk(mu_);
-        wake_gen_++;
-      }
-      wakeups_.fetch_add(1, std::memory_order_relaxed);
-      cv_.notify_one();
-      return true;
-    }
-    return false;
+    return signal_if_sleeping_with([]() {});
   }
 
   void signal() { (void)signal_if_sleeping(); }
@@ -152,15 +172,21 @@ class PairedMpscSignal {
   // Sleeps until signaled or `timeout_us` elapses (0 = wait indefinitely).
   void wait_if_sleeping(uint64_t timeout_us = 0) {
     std::unique_lock<std::mutex> lk(mu_);
+    const uint64_t target = consumed_wake_gen_ + 1;
     auto pred = [&]() {
-      return state_.load(std::memory_order_seq_cst) != kSleeping;
+      return wake_gen_ >= target ||
+             state_.load(std::memory_order_seq_cst) == kAwake;
     };
     if (timeout_us > 0) {
       cv_.wait_for(lk, std::chrono::microseconds(timeout_us), pred);
     } else {
       cv_.wait(lk, pred);
     }
-    state_.store(kAwake, std::memory_order_seq_cst);
+    uint8_t prev = state_.exchange(kAwake, std::memory_order_seq_cst);
+    if (prev == kNotified && wake_gen_ < target) {
+      cv_.wait(lk, [&]() { return wake_gen_ >= target; });
+    }
+    consumed_wake_gen_ = wake_gen_;
   }
 
   uint64_t wakeup_count() const {
@@ -172,29 +198,38 @@ class PairedMpscSignal {
   std::mutex mu_;
   std::condition_variable cv_;
   uint64_t wake_gen_ = 0;
+  uint64_t consumed_wake_gen_ = 0;
   std::atomic<uint64_t> wakeups_{0};
 };
 
-// P39-5 + P41-13 (ByteFuse ShardedRcuTable): Process-wide lock-free RCU reader
-// registry avoiding `PTHREAD_KEYS_MAX` exhaustion while guaranteeing strict
-// per-thread epoch isolation (no hash-slot collision UAF or writer starvation)
-// and seq_cst reader announcement before entering the read critical section.
+// P39-5 + P41-13 + P48-3 (ByteFuse ShardedRcuTable): Optional process-wide
+// lock-free RCU reader registry avoiding `PTHREAD_KEYS_MAX` exhaustion while
+// guaranteeing strict per-thread epoch isolation (no hash-slot collision UAF or
+// writer starvation) and seq_cst reader announcement before entering the read
+// critical section. Zero global memory or hot-path overhead when unused; when
+// active, ReadGuard caches the thread's ReaderRecord pointer directly and
+// local_record() uses a 1-entry inline fast-path cache to avoid TLS hash-map
+// lookups on steady-state read paths.
 class ShardedRcuTable {
+ private:
+  struct alignas(64) ReaderRecord {
+    std::atomic<uint64_t> epoch{0};
+    uint64_t nesting = 0;
+    ReaderRecord *next = nullptr;
+  };
+
  public:
   static constexpr size_t kSlots = 100;
 
   class ReadGuard {
    public:
-    explicit ReadGuard(ShardedRcuTable &tbl) : tbl_(tbl), slot_(thread_slot()) {
-      tbl_.enter(slot_);
-    }
-    ~ReadGuard() { tbl_.leave(slot_); }
+    explicit ReadGuard(ShardedRcuTable &tbl) : rec_(tbl.enter_fast()) {}
+    ~ReadGuard() { ShardedRcuTable::leave_fast(rec_); }
     ReadGuard(const ReadGuard &) = delete;
     ReadGuard &operator=(const ReadGuard &) = delete;
 
    private:
-    ShardedRcuTable &tbl_;
-    size_t slot_;
+    ReaderRecord *rec_;
   };
 
   static size_t thread_slot() {
@@ -216,24 +251,9 @@ class ShardedRcuTable {
   ShardedRcuTable(const ShardedRcuTable &) = delete;
   ShardedRcuTable &operator=(const ShardedRcuTable &) = delete;
 
-  void enter(size_t /*slot*/) {
-    ReaderRecord *rec = local_record();
-    if (rec->nesting++ == 0) {
-      // Publish active marker with seq_cst BEFORE loading global_epoch_, then
-      // stamp the observed epoch (and re-fence) so synchronize() cannot miss
-      // this reader even under preemptions between load and store.
-      rec->epoch.store(1ULL, std::memory_order_seq_cst);
-      uint64_t g = global_epoch_.load(std::memory_order_seq_cst);
-      rec->epoch.store(g | 1ULL, std::memory_order_seq_cst);
-    }
-  }
+  void enter(size_t /*slot*/) { (void)enter_fast(); }
 
-  void leave(size_t /*slot*/) {
-    ReaderRecord *rec = local_record();
-    if (rec->nesting > 0 && --rec->nesting == 0) {
-      rec->epoch.store(0ULL, std::memory_order_release);
-    }
-  }
+  void leave(size_t /*slot*/) { leave_fast(local_record()); }
 
   // Advances global epoch and waits until every active reader that started
   // before this call has exited its read-side critical section.
@@ -258,19 +278,39 @@ class ShardedRcuTable {
   }
 
  private:
-  struct alignas(64) ReaderRecord {
-    std::atomic<uint64_t> epoch{0};
-    uint64_t nesting = 0;
-    ReaderRecord *next = nullptr;
-  };
+  ReaderRecord *enter_fast() {
+    ReaderRecord *rec = local_record();
+    if (rec->nesting++ == 0) {
+      // Publish active marker with seq_cst BEFORE loading global_epoch_, then
+      // stamp the observed epoch (and re-fence) so synchronize() cannot miss
+      // this reader even under preemptions between load and store.
+      rec->epoch.store(1ULL, std::memory_order_seq_cst);
+      uint64_t g = global_epoch_.load(std::memory_order_seq_cst);
+      rec->epoch.store(g | 1ULL, std::memory_order_seq_cst);
+    }
+    return rec;
+  }
+
+  static void leave_fast(ReaderRecord *rec) {
+    if (rec->nesting > 0 && --rec->nesting == 0) {
+      rec->epoch.store(0ULL, std::memory_order_release);
+    }
+  }
 
   ReaderRecord *local_record() {
     struct ThreadCache {
+      uint64_t last_id = 0;
+      ReaderRecord *last_rec = nullptr;
       std::unordered_map<uint64_t, ReaderRecord *> recs;
     };
     thread_local ThreadCache cache;
+    if (cache.last_id == instance_id_) return cache.last_rec;
     auto it = cache.recs.find(instance_id_);
-    if (it != cache.recs.end()) return it->second;
+    if (it != cache.recs.end()) {
+      cache.last_id = instance_id_;
+      cache.last_rec = it->second;
+      return it->second;
+    }
     auto *rec = new ReaderRecord();
     ReaderRecord *old_head = head_.load(std::memory_order_relaxed);
     do {
@@ -279,6 +319,8 @@ class ShardedRcuTable {
                                           std::memory_order_release,
                                           std::memory_order_relaxed));
     cache.recs.emplace(instance_id_, rec);
+    cache.last_id = instance_id_;
+    cache.last_rec = rec;
     return rec;
   }
 

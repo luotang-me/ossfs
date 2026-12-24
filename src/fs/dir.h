@@ -18,12 +18,15 @@
 
 #include <fcntl.h>
 
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "attr_cache.h"
 #include "common/macros.h"
 #include "inode.h"
 #include "oss/clouddrive/cd_readdir_cache.h"
@@ -33,6 +36,7 @@
 namespace OssFileSystem {
 
 class OssFs;
+struct PersistedDirCursorRecord;
 
 // P30 (P1): Readdirplus PageEvidenceSpan — records the lexicographic key range
 // `[first_name, last_name]` and directory mutation epoch covered by one remote
@@ -186,16 +190,88 @@ class OssDirHandle {
   }
   void abort_name_cache_guard() { name_cache_guard_.reset(); }
 
-  // P41-10: Track parent DirInode::name_mutation_epoch at listing snapshot time
-  // so seek_dir_plus() never resurrects deleted children as ghost inodes.
+  // P41-10 + P45-8: Track parent DirInode::name_mutation_epoch and per-child
+  // AttrFetchTokens at listing snapshot time so both seek_dir_plus() and
+  // forward readdir_fill_plus() never resurrect deleted children or roll back
+  // recently mutated file attributes from stale LIST snapshots.
   void record_snapshot_mutation_epoch(uint64_t ep) {
     snapshot_mutation_epoch_ = ep;
   }
   uint64_t snapshot_mutation_epoch() const { return snapshot_mutation_epoch_; }
 
-  // P42-8: PageEvidenceSpan records for each remotely listed page.
+  bool attributes_valid() const { return attributes_valid_; }
+  void set_attributes_valid(bool v) { attributes_valid_ = v; }
+
+  bool will_next_fetch_remote_page() const {
+    if (dirty_child_iter_ != dirty_children_.end()) {
+      auto nxt = dirty_child_iter_;
+      ++nxt;
+      if (nxt != dirty_children_.end()) return false;
+    }
+    for (size_t i = pos_ + 1; i < cur_list_res_.size(); ++i) {
+      if (dirty_children_.count(cur_list_res_[i].name()) == 0) {
+        return false;
+      }
+    }
+    return !has_tried_listing_ || !last_marker_.empty();
+  }
+
+  void capture_child_attr_tokens(const DirInode *parent_inode) {
+    child_attr_tokens_.clear();
+    child_tokens_captured_ = true;
+    if (!parent_inode) return;
+    constexpr size_t kMaxCapturedChildTokens = 65536;
+    parent_inode->children.for_each([this](Inode *child) {
+      if (!child || child->is_stale.load(std::memory_order_acquire)) return;
+      if (child_attr_tokens_.size() >= kMaxCapturedChildTokens) return;
+      child_attr_tokens_.emplace(
+          child->nodeid, VersionedAttrCacheCoordinator::begin_fetch(*child));
+    });
+  }
+
+  bool has_captured_child_tokens() const { return child_tokens_captured_; }
+
+  bool lookup_child_attr_token(uint64_t nodeid,
+                               AttrFetchToken *tok_out) const {
+    auto it = child_attr_tokens_.find(nodeid);
+    if (it == child_attr_tokens_.end()) return false;
+    if (tok_out) *tok_out = it->second;
+    return true;
+  }
+
+  // P42-8 + P48-3: Opt-in bounded PageEvidenceSpan tracking for remotely listed
+  // pages. Disabled by default so hot-path directory listing incurs zero string
+  // or vector allocations when page evidence spans are not consumed.
+  static constexpr size_t kDefaultMaxPageEvidenceSpans = 64;
+
+  void set_track_page_evidence(bool enable,
+                               size_t max_spans = kDefaultMaxPageEvidenceSpans) {
+    track_page_evidence_ = enable;
+    max_page_evidence_spans_ = max_spans;
+    if (!enable) {
+      std::vector<PageEvidenceSpan>().swap(page_evidence_spans_);
+    } else if (max_spans > 0 && page_evidence_spans_.size() > max_spans) {
+      page_evidence_spans_.erase(
+          page_evidence_spans_.begin(),
+          page_evidence_spans_.begin() +
+              static_cast<std::ptrdiff_t>(page_evidence_spans_.size() -
+                                          max_spans));
+    }
+  }
+  bool track_page_evidence() const { return track_page_evidence_; }
+
   const std::vector<PageEvidenceSpan> &page_evidence_spans() const {
     return page_evidence_spans_;
+  }
+
+  bool is_name_covered_by_valid_evidence(std::string_view name,
+                                         uint64_t current_dir_epoch) const {
+    for (const auto &span : page_evidence_spans_) {
+      if (span.is_valid_at(current_dir_epoch) && span.covers_name(name)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // P30 (P1): Records empty-terminal EOF offset so repeated readdir() at or
@@ -204,10 +280,31 @@ class OssDirHandle {
     return has_terminal_eof_ && off >= terminal_eof_offset_;
   }
 
+  // P47-3: Stable monotonic persistent directory handle ID, fail-closed cursor
+  // poisoning on persistence I/O errors, and export/restore cursor state for
+  // crash recovery and zero-rescan smooth upgrades.
+  uint64_t persistent_fh_id() const { return persistent_fh_id_; }
+  void set_persistent_fh_id(uint64_t id) { persistent_fh_id_ = id; }
+
+  bool cursor_persist_failed() const { return cursor_persist_failed_; }
+  int cursor_persist_error() const { return cursor_persist_err_; }
+  void mark_cursor_persist_failed(int err) {
+    cursor_persist_failed_ = true;
+    cursor_persist_err_ = (err < 0) ? err : -EIO;
+  }
+
+  PersistedDirCursorRecord export_cursor() const;
+  PersistedDirCursorRecord export_cursor_locked() const;
+  bool restore_cursor(const PersistedDirCursorRecord &rec);
+  int commit_cursor_locked();
+
  private:
   OssFs *fs_ = nullptr;
   DirInode *inode_ = nullptr;
   const std::string full_path_;
+  uint64_t persistent_fh_id_ = 0;
+  bool cursor_persist_failed_ = false;
+  int cursor_persist_err_ = 0;
   bool has_terminal_eof_ = false;
   off_t terminal_eof_offset_ = 0;
 
@@ -215,6 +312,10 @@ class OssDirHandle {
   // and is cleared when readdir has filled all the entries.
   std::vector<ObjDirent> cur_list_res_;
   std::string last_marker_;
+  std::string cur_page_start_marker_;
+  off_t cur_page_start_offset_ = 0;
+  bool has_restored_cursor_ = false;
+  bool suppress_cursor_persist_ = false;
   bool has_tried_listing_ = false;
 
   size_t pos_ = 0;
@@ -234,6 +335,11 @@ class OssDirHandle {
   std::unordered_set<uint64_t> pending_fill_nodeids_;
   std::unique_ptr<DirectoryNameCache::ReaddirGuard> name_cache_guard_;
   uint64_t snapshot_mutation_epoch_ = 0;
+  bool attributes_valid_ = true;
+  bool child_tokens_captured_ = false;
+  std::unordered_map<uint64_t, AttrFetchToken> child_attr_tokens_;
+  bool track_page_evidence_ = false;
+  size_t max_page_evidence_spans_ = kDefaultMaxPageEvidenceSpans;
   std::vector<PageEvidenceSpan> page_evidence_spans_;
 
   DECLARE_TEST_FRIENDS_CLASSES;

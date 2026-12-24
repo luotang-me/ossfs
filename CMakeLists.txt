@@ -29,8 +29,10 @@ option(ENABLE_FUZZERS "Build libFuzzer targets (requires Clang)" OFF)
 option(SEPARATE_DEBUG_SYMBOLS "Separate debug symbols" OFF)
 option(OSSFS_FAST_DEV_BUILD
   "Fast local dev build (-O1 -g1 on ossfs2_common/ossfs2, shrinks static archive ~4x; disabled on packaging/SEPARATE_DEBUG_SYMBOLS)" OFF)
+option(OSSFS_ULTRA_FAST_BUILD
+  "Ultra-fast local dev build (-O0 -g0; disabled on packaging/SEPARATE_DEBUG_SYMBOLS/sanitizers)" OFF)
 option(ENABLE_PCH
-  "Enable CMake target_precompile_headers for ossfs2_common and ossfs2-test" OFF)
+  "Enable CMake target_precompile_headers for ossfs2_common, ossfs2, and ossfs2-test" OFF)
 set(OSSFS_LINKER "auto" CACHE STRING
   "Linker selection: auto (mold > lld > gold > bfd) | mold | lld | gold | bfd")
 set(OSSFS_DEPS_CACHE_DIR "$ENV{OSSFS_DEPS_CACHE_DIR}" CACHE PATH
@@ -208,6 +210,15 @@ add_subdirectory(dependencies)
 
 set(DEPS_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/src")
 
+# P48-4: Guard offline cache and vendored source roots against symlinks or
+# build-directory path overlap before resolving dependency URLs.
+if (OSSFS_DEPS_CACHE_DIR AND EXISTS "${OSSFS_DEPS_CACHE_DIR}")
+  ossfs_guard_cached_dir("OSSFS_DEPS_CACHE_DIR" "${OSSFS_DEPS_CACHE_DIR}" "" "${CMAKE_BINARY_DIR}")
+endif()
+if (EXISTS "${DEPS_SOURCE_DIR}")
+  ossfs_guard_cached_dir("DEPS_SOURCE_DIR" "${DEPS_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}")
+endif()
+
 # P0-2: Prefer pre-populated local tarballs in OSSFS_DEPS_CACHE_DIR, then
 # dependencies/src/ (air-gapped/offline builds), else fetch pinned upstream URL.
 function(ossfs_default_dep_url out_var local_name remote_url)
@@ -290,25 +301,24 @@ if (ENABLE_ASAN)
 endif()
 
 set(PHOTON_HTTP_ALIGN_PATCH "${CMAKE_SOURCE_DIR}/dependencies/patches/photon_http_server_align.patch")
+ossfs_guard_local_source_path("PhotonLibOS" "${PHOTON_SOURCE}" "${PHOTON_SRC_BUILD_DIR}")
 set(_PHOTON_FETCHCONTENT_ARGS)
 if (OSSFS_DEPS_CACHE_DIR)
-  if (EXISTS "${OSSFS_DEPS_CACHE_DIR}/photon_deps/rapidjson-src")
-    list(APPEND _PHOTON_FETCHCONTENT_ARGS
-      "-DFETCHCONTENT_SOURCE_DIR_RAPIDJSON=${OSSFS_DEPS_CACHE_DIR}/photon_deps/rapidjson-src")
-  endif()
-  if (EXISTS "${OSSFS_DEPS_CACHE_DIR}/photon_deps/rapidxml-src")
-    list(APPEND _PHOTON_FETCHCONTENT_ARGS
-      "-DFETCHCONTENT_SOURCE_DIR_RAPIDXML=${OSSFS_DEPS_CACHE_DIR}/photon_deps/rapidxml-src")
-  endif()
-  if (EXISTS "${OSSFS_DEPS_CACHE_DIR}/photon_deps/rapidyaml-src")
-    list(APPEND _PHOTON_FETCHCONTENT_ARGS
-      "-DFETCHCONTENT_SOURCE_DIR_RAPIDYAML=${OSSFS_DEPS_CACHE_DIR}/photon_deps/rapidyaml-src")
-  endif()
+  foreach(_pdep rapidjson rapidxml rapidyaml)
+    set(_pdep_dir "${OSSFS_DEPS_CACHE_DIR}/photon_deps/${_pdep}-src")
+    if (EXISTS "${_pdep_dir}")
+      ossfs_guard_cached_dir("photon_deps/${_pdep}-src" "${_pdep_dir}"
+        "${OSSFS_DEPS_CACHE_DIR}" "${PHOTON_SRC_BUILD_DIR}")
+      string(TOUPPER "${_pdep}" _PDEP_UPPER)
+      list(APPEND _PHOTON_FETCHCONTENT_ARGS
+        "-DFETCHCONTENT_SOURCE_DIR_${_PDEP_UPPER}=${_pdep_dir}")
+    endif()
+  endforeach()
 endif()
 ExternalProject_Add(PhotonLibOS
   PREFIX "${CMAKE_BINARY_DIR}/PhotonLibOS-prefix"
   URL "${PHOTON_SOURCE}"
-  URL_MD5 ec85b0125da00564a39e8d5a5e18c137
+  URL_HASH SHA256=7236024f866b782e60969504e142de32b349de87c2bde112e949be050747aa9b
   BINARY_DIR "${PHOTON_SRC_BUILD_DIR}"
   UPDATE_DISCONNECTED ON
   PATCH_COMMAND sh -c "patch --forward -p1 < '${PHOTON_HTTP_ALIGN_PATCH}' || true"
@@ -437,9 +447,11 @@ else()
   endif()
 endif()
 
+# P48-1: Keep ${OPENSSL_LIBRARIES} AFTER ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS}
+# on all executable link lines so GNU ld resolves static libcurl.a + libphoton.a
+# OpenSSL symbols strictly left-to-right when ENABLE_STATIC_CARES_CURL=ON.
 set(static_deps
   ${PHOTONLIBOS_LIBRARIES}
-  ${OPENSSL_LIBRARIES}
   ${GFLAGS_LIBRARIES}
   ${AIO_LIBRARIES}
   ${CITYHASH_LIBRARIES})
@@ -552,23 +564,34 @@ set_source_files_properties(
 )
 include_directories(${PHOTON_PATCHED_SRC_DIR}/ecosystem)
 
-# P0-4: Fast local dev build profile (-O1 -g1 on ossfs2_common/ossfs2, shrinking
-# static archive ~4x and link time ~3-4x; automatically disabled for packaging
-# or SEPARATE_DEBUG_SYMBOLS=ON).
+# P0-4 + P2-4: Fast local dev build profile (-O1 -g1, or -O0 -g0 when
+# OSSFS_ULTRA_FAST_BUILD=ON without sanitizers); automatically disabled for
+# packaging or SEPARATE_DEBUG_SYMBOLS=ON.
 set(_OSSFS_FAST_DEV_ACTIVE FALSE)
-if (OSSFS_FAST_DEV_BUILD AND NOT SEPARATE_DEBUG_SYMBOLS AND NOT CPACK_GENERATOR)
+set(_OSSFS_FAST_DEV_FLAGS "")
+if ((OSSFS_FAST_DEV_BUILD OR OSSFS_ULTRA_FAST_BUILD) AND NOT SEPARATE_DEBUG_SYMBOLS AND NOT CPACK_GENERATOR)
   set(_OSSFS_FAST_DEV_ACTIVE TRUE)
-  target_compile_options(ossfs2_common PRIVATE -O1 -g1)
-  message(STATUS "OSSFS_FAST_DEV_BUILD=ON: using -O1 -g1 for ossfs2_common and ossfs2")
+  if (OSSFS_ULTRA_FAST_BUILD AND NOT ENABLE_ASAN AND NOT ENABLE_UBSAN AND NOT ENABLE_TSAN)
+    set(_OSSFS_FAST_DEV_FLAGS -O0 -g0)
+    message(STATUS "OSSFS_ULTRA_FAST_BUILD=ON: using -O0 -g0 for ossfs2_common and ossfs2")
+  else()
+    set(_OSSFS_FAST_DEV_FLAGS -O1 -g1)
+    message(STATUS "OSSFS_FAST_DEV_BUILD=ON: using -O1 -g1 for ossfs2_common and ossfs2")
+  endif()
+  target_compile_options(ossfs2_common PRIVATE ${_OSSFS_FAST_DEV_FLAGS})
 endif()
 
-# P1-3: Optional Precompiled Headers (PCH) for ossfs2_common
+# P1-3 + P2-4: Optional Precompiled Headers (PCH) covering stable STL + heavy
+# conflict-free PhotonLibOS headers across ossfs2_common, ossfs2, and ossfs2-test.
+set(_OSSFS_PCH_HEADERS
+  <algorithm> <atomic> <chrono> <condition_variable> <cstdint> <cstring>
+  <deque> <functional> <list> <map> <memory> <mutex> <optional> <set>
+  <shared_mutex> <sstream> <string> <string_view> <thread>
+  <unordered_map> <unordered_set> <utility> <vector>
+  <photon/common/alog.h> <photon/thread/thread.h> <photon/thread/timer.h>)
 if (ENABLE_PCH AND NOT (CMAKE_VERSION VERSION_LESS 3.16))
-  target_precompile_headers(ossfs2_common PRIVATE
-    <algorithm> <atomic> <chrono> <cstdint> <cstring> <functional>
-    <map> <memory> <mutex> <optional> <shared_mutex> <sstream>
-    <string> <string_view> <thread> <unordered_map> <unordered_set> <vector>)
-  message(STATUS "ENABLE_PCH=ON: enabled precompiled headers on ossfs2_common")
+  target_precompile_headers(ossfs2_common PRIVATE ${_OSSFS_PCH_HEADERS})
+  message(STATUS "ENABLE_PCH=ON: enabled STL+PhotonLibOS precompiled headers on ossfs2_common")
 endif()
 
 if (OSSFS_CUSTOM_LIBFUSE)
@@ -584,9 +607,13 @@ file(GLOB ossfs2_srcs RELATIVE "${PROJECT_SOURCE_DIR}"
   src/*.cpp)
 
 add_executable(ossfs2 ${ossfs2_srcs})
-add_dependencies(ossfs2 CLI11)
+add_dependencies(ossfs2 CLI11 PhotonLibOS)
 if (_OSSFS_FAST_DEV_ACTIVE)
-  target_compile_options(ossfs2 PRIVATE -O1 -g1)
+  target_compile_options(ossfs2 PRIVATE ${_OSSFS_FAST_DEV_FLAGS})
+endif()
+if (ENABLE_PCH AND NOT (CMAKE_VERSION VERSION_LESS 3.16))
+  target_precompile_headers(ossfs2 PRIVATE ${_OSSFS_PCH_HEADERS})
+  message(STATUS "ENABLE_PCH=ON: enabled STL+PhotonLibOS precompiled headers on ossfs2")
 endif()
 
 # we will install libfuse to /usr/local/lib64/ossfs2, make sure ossfs2 
@@ -656,12 +683,14 @@ if (ENABLE_FUZZERS)
     target_compile_options(${_fuzzer} PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
     target_link_options(${_fuzzer} PRIVATE -fsanitize=fuzzer,address,undefined)
     target_link_libraries(${_fuzzer} PRIVATE ossfs2_common ${static_deps}
-      ${LIBFUSE_LIBRARIES} ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS} z rt dl pthread)
+      ${LIBFUSE_LIBRARIES} ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS}
+      ${OPENSSL_LIBRARIES} z rt dl pthread)
   endforeach()
 endif()
 
 target_link_libraries(ossfs2 ossfs2_common ${static_deps} ${LIBFUSE_LIBRARIES}
-  ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS} z rt dl pthread ${_OSSFS_STDLIB_LINK_FLAGS}
+  ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS} ${OPENSSL_LIBRARIES}
+  z rt dl pthread ${_OSSFS_STDLIB_LINK_FLAGS}
   -Wl,--exclude-libs,libssl.a:libcrypto.a)
 
 # DAOS libioil-style LD_PRELOAD transparent read-bypass library for older Linux
@@ -831,18 +860,20 @@ if (ENABLE_TESTING)
 
   add_executable(ossfs2-test ${ossfs2_test_srcs} src/options.cpp
                  src/fuse_adapter_ll.cpp)
+  add_dependencies(ossfs2-test PhotonLibOS)
 
-  # Compile unit test TUs at -O1 (-g1 under sanitizers, -g0 otherwise) so test
-  # builds complete in ~15-20s instead of ~4m while keeping full -O2 -g on
-  # production ossfs2 and preserving -Wall -Werror / sanitizer checks.
+  # P0-4 + P2-4: Compile ALL ossfs2-test TUs (including src/fuse_adapter_ll.cpp
+  # and src/options.cpp, previously missed by set_source_files_properties!) at
+  # -O1/-O0 (-g1 under sanitizers, -g0 otherwise) while keeping full -O2 -g on
+  # production Release ossfs2.
   if (ENABLE_ASAN OR ENABLE_UBSAN OR ENABLE_TSAN)
-    set(_OSSFS_TEST_OPT_FLAGS "-O1;-g1")
+    set(_OSSFS_TEST_OPT_FLAGS -O1 -g1)
+  elseif (OSSFS_ULTRA_FAST_BUILD AND NOT SEPARATE_DEBUG_SYMBOLS AND NOT CPACK_GENERATOR)
+    set(_OSSFS_TEST_OPT_FLAGS -O0 -g0)
   else()
-    set(_OSSFS_TEST_OPT_FLAGS "-O1;-g0")
+    set(_OSSFS_TEST_OPT_FLAGS -O1 -g0)
   endif()
-  set_source_files_properties(
-    ${ossfs2_test_srcs}
-    PROPERTIES COMPILE_OPTIONS "${_OSSFS_TEST_OPT_FLAGS}")
+  target_compile_options(ossfs2-test PRIVATE ${_OSSFS_TEST_OPT_FLAGS})
 
   set_target_properties(ossfs2-test PROPERTIES
     BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBURING_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib")
@@ -851,12 +882,13 @@ if (ENABLE_TESTING)
   target_link_options(ossfs2-test PRIVATE
     -Wl,--gc-sections -Wl,--as-needed)
   target_link_libraries(ossfs2-test ossfs2_common ${test_static_deps}
-    ${LIBFUSE_LIBRARIES} ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS} z rt dl pthread
+    ${LIBFUSE_LIBRARIES} ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS}
+    ${OPENSSL_LIBRARIES} z rt dl pthread
     ${_OSSFS_STDLIB_LINK_FLAGS}
     -Wl,--exclude-libs,libssl.a:libcrypto.a)
 
-  # P44-1: Optional 3-mode DNS timeout & curl_easy_cleanup probe linked against
-  # the exact same libcurl + c-ares libraries as ossfs2.
+  # P44-1 + P48-1: Optional 3-mode DNS timeout & curl_easy_cleanup probe linked
+  # against the exact same libcurl + c-ares (+ static OpenSSL when needed) as ossfs2.
   if (CURL_FOUND)
     add_executable(curl_dns_probe test/dns_timeout/curl_dns_probe.c)
     if (TARGET ossfs_curl_static)
@@ -865,20 +897,26 @@ if (ENABLE_TESTING)
     if (TARGET ossfs_cares_static)
       add_dependencies(curl_dns_probe ossfs_cares_static)
     endif()
+    set(_CURL_DNS_PROBE_SSL_LIBS "")
+    if (ENABLE_STATIC_CARES_CURL OR TARGET ossfs_curl_static OR CURL_LIBRARIES MATCHES "\\.a$")
+      if (TARGET openssl)
+        add_dependencies(curl_dns_probe openssl)
+      endif()
+      set(_CURL_DNS_PROBE_SSL_LIBS ${OPENSSL_LIBRARIES})
+    endif()
     set_target_properties(curl_dns_probe PROPERTIES
       INCLUDE_DIRECTORIES "${CURL_INCLUDE_DIRS}"
       BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBURING_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib")
     target_link_libraries(curl_dns_probe PRIVATE
-      ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS} z rt dl pthread)
+      ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS} ${_CURL_DNS_PROBE_SSL_LIBS}
+      z rt dl pthread)
   endif()
 
   if (ENABLE_PCH AND NOT (CMAKE_VERSION VERSION_LESS 3.16))
     target_precompile_headers(ossfs2-test PRIVATE
       <gtest/gtest.h>
-      <algorithm> <atomic> <chrono> <cstdint> <cstring> <functional>
-      <map> <memory> <mutex> <optional> <shared_mutex> <sstream>
-      <string> <string_view> <thread> <unordered_map> <unordered_set> <vector>)
-    message(STATUS "ENABLE_PCH=ON: enabled precompiled headers on ossfs2-test")
+      ${_OSSFS_PCH_HEADERS})
+    message(STATUS "ENABLE_PCH=ON: enabled STL+PhotonLibOS+GTest precompiled headers on ossfs2-test")
   endif()
 
   # P44-5 + P0-5: Configurable parallel sharded CTest execution (`-DOSSFS_TEST_SHARDS=8`).

@@ -379,7 +379,7 @@ void OssFs::run_notify_store_worker() {
       async_prune_pending_.store(false, std::memory_order_release);
       if (!is_stopping_.load(std::memory_order_acquire)) {
         (void)prune_kernel_inodes(task.len);
-        (void)node_admission_queue_.on_capacity_released();
+        (void)sub_->node_admission_queue_.on_capacity_released();
       }
       continue;
     }
@@ -699,7 +699,7 @@ void OssFs::invalidate_cloud_drive_paths(
         // P29 (P0-17): Clear xattr empty fast-path hints AND per-node xattr
         // cache across ALL invalidated targets (including directories/symlinks)!
         ref.inode->clear_xattr_empty_hints();
-        xattr_cache_.invalidate_node(t.nodeid);
+        sub_->xattr_cache_.invalidate_node(t.nodeid);
         if (ref.inode->is_dir()) {
           is_dir = true;
           auto *di = static_cast<DirInode *>(ref.inode);
@@ -822,17 +822,104 @@ void OssFs::run_health_check() {
         [this]() { flush_parent_meta_coalescer(/*force_all=*/false); },
         0ULL, start_now_ms);
   }
+  // P47-5: Wire real backend lock lease renewal callback (invoking backend
+  // set_lock() when supported, or probing clean remote object liveness) and
+  // unregister on health-check exit so no dangling `this` outlives OssFs.
+  PosixLockManager::global().set_lease_renew_fn(
+      [this](const std::vector<uint64_t> &inodes) -> bool {
+        if (is_stopping_.load(std::memory_order_acquire)) return false;
+        bool all_ok = true;
+        size_t renewed_locks = 0;
+        size_t failed_locks = 0;
+        for (uint64_t ino : inodes) {
+          std::string path;
+          bool is_dirty_or_hidden = false;
+          {
+            InodeRef ref = get_inode_ref(ino, InodeRefPathType::kPathTypeRead);
+            DEFER(return_inode_ref(ref));
+            if (!ref.inode) continue;
+            std::shared_lock<std::shared_mutex> rl(ref.inode->inode_lock);
+            if (ref.inode->is_stale) continue;
+            path = ref.inode_path;
+            is_dirty_or_hidden =
+                ref.inode->is_hidden.load(std::memory_order_acquire) ||
+                (ref.inode->is_file() &&
+                 static_cast<FileInode *>(ref.inode)->is_dirty);
+          }
+          if (path.empty()) continue;
+          auto active_locks = PosixLockManager::global().locks_for_inode(ino);
+          if (active_locks.empty()) continue;
+
+          bool store_supports_lock = true;
+          for (const auto &lrec : active_locks) {
+            const int16_t store_ltype =
+                (lrec.type == F_WRLCK)
+                    ? static_cast<int16_t>(LockType::WrLock)
+                    : static_cast<int16_t>(LockType::RdLock);
+            const int64_t lock_len =
+                (lrec.end == PosixLockManager::kEndOfFile)
+                    ? 0
+                    : static_cast<int64_t>(lrec.end - lrec.start + 1ULL);
+            int lr = PERFORM_BACKGROUND_OBJ_REQUEST(
+                this, set_lock, path, static_cast<int64_t>(lrec.start),
+                lock_len, store_ltype, static_cast<int64_t>(lrec.pid),
+                lrec.owner);
+            if (lr == -ENOSYS || lr == -EOPNOTSUPP) {
+              store_supports_lock = false;
+              break;
+            }
+            if (lr < 0) {
+              all_ok = false;
+              ++failed_locks;
+              LOG_WARN(
+                  "POSIX lock lease renewal failed for nodeid=` path=` "
+                  "owner=` err=`",
+                  ino, path, lrec.owner, lr);
+            } else {
+              ++renewed_locks;
+            }
+          }
+          if (!store_supports_lock && !is_dirty_or_hidden) {
+            ObjHeaderMeta meta;
+            int hr = PERFORM_BACKGROUND_OBJ_REQUEST(this, head_object, path,
+                                                    meta);
+            if (hr == 0) {
+              renewed_locks += active_locks.size();
+            } else if (hr == -ENOENT) {
+              LOG_WARN(
+                  "POSIX lock lease probe: backing object missing for "
+                  "nodeid=` path=`",
+                  ino, path);
+            } else if (hr != -ENOSYS && hr != -EOPNOTSUPP) {
+              all_ok = false;
+              ++failed_locks;
+              LOG_WARN(
+                  "POSIX lock lease backend probe failed for nodeid=` path=` "
+                  "err=`",
+                  ino, path, hr);
+            }
+          }
+        }
+        if (renewed_locks > 0 || failed_locks > 0) {
+          LOG_DEBUG(
+              "Coalesced POSIX lock lease renewal: inodes=` renewed=` "
+              "failed=`",
+              inodes.size(), renewed_locks, failed_locks);
+        }
+        return all_ok;
+      });
+  DEFER({ PosixLockManager::global().set_lease_renew_fn(nullptr); });
+
   maintenance_sched.add_task(
       "posix_lock_lease_renew", PosixLockManager::kDefaultLeaseMs / 2,
       []() {
-        (void)PosixLockManager::global().renew_coalesced_leases(
-            PosixLockManager::kDefaultLeaseMs / 2,
-            [](const std::vector<uint64_t> &inodes) {
-              LOG_DEBUG(
-                  "Coalesced POSIX lock lease renewal for ` active inode(s)",
-                  inodes.size());
-              return true;
-            });
+        size_t renewed = PosixLockManager::global().renew_coalesced_leases(
+            PosixLockManager::kDefaultLeaseMs / 2);
+        if (renewed > 0) {
+          LOG_DEBUG(
+              "Coalesced POSIX lock lease tick renewed ` active inode(s)",
+              renewed);
+        }
       },
       0ULL, start_now_ms);
   if (!options_.log_dir.empty() && options_.log_dir != "/dev/stdout" &&
@@ -874,6 +961,8 @@ void OssFs::run_health_check() {
         for (size_t tier = 0; tier < ThreeTierNamePool::kNumTiers; ++tier) {
           (void)mmap_node_table_->compact_name_pool_tier(tier);
         }
+        // P47-2: Incremental budgeted reclamation of freed MmapNodeTable pages.
+        (void)mmap_node_table_->reclaim_free_pages(4ULL * 1024 * 1024);
       },
       stable_report_phase_sec(phase_key + ":mmap", 60ULL) * 1000ULL,
       start_now_ms);
@@ -919,7 +1008,7 @@ void OssFs::run_health_check() {
       }
       // P21 (P1-3) + P24 (P1-4): Wire NodeTableReclaimer hysteresis sweep
       // across both native FUSE and VirtioFS/VDUSE notification transports.
-      (void)node_reclaimer_.maybe_sweep(
+      (void)sub_->node_reclaimer_.maybe_sweep(
           [this, can_prune](uint64_t target_nodes,
                             uint64_t /*target_bytes*/)
               -> std::pair<uint64_t, uint64_t> {
@@ -1077,12 +1166,12 @@ size_t OssFs::run_periodic_sync_dirty_inodes() {
 
 void OssFs::flush_parent_meta_coalescer(bool force_all) {
   if (options_.readonly || !is_cloud_drive_mode()) return;
-  auto due_paths = parent_meta_coalescer_.drain_due_parents(force_all);
+  auto due_paths = sub_->parent_meta_coalescer_.drain_due_parents(force_all);
   for (const auto &dir_path : due_paths) {
     if (dir_path.empty()) continue;
     struct timespec mt {};
     bool is_explicit = false;
-    if (!parent_meta_coalescer_.peek_ryow_mtime(dir_path, &mt, &is_explicit)) {
+    if (!sub_->parent_meta_coalescer_.peek_ryow_mtime(dir_path, &mt, &is_explicit)) {
       continue;
     }
     if (is_explicit || mt.tv_sec <= 0) continue;
@@ -1092,7 +1181,7 @@ void OssFs::flush_parent_meta_coalescer(bool force_all) {
       int sr = PERFORM_BACKGROUND_OBJ_REQUEST(this, set_times, dir_path,
                                               mtime_ms, 0);
       if (sr == 0) {
-        parent_meta_coalescer_.clear_ryow_overlay(dir_path);
+        sub_->parent_meta_coalescer_.clear_ryow_overlay(dir_path);
       }
     }
   }
@@ -1206,7 +1295,11 @@ void OssFs::export_upgrade_inodes(
   if (out_inodes) out_inodes->clear();
   std::lock_guard<std::mutex> lk(inodes_map_lck_);
   if (out_next_nodeid) {
-    *out_next_nodeid = id_manager_ ? id_manager_->peek_next_id() : 2;
+    uint64_t next_nid = id_manager_ ? id_manager_->peek_next_id() : 2;
+    if (persistent_nodeid_mgr_) {
+      next_nid = std::max(next_nid, persistent_nodeid_mgr_->peek_next_id());
+    }
+    *out_next_nodeid = next_nid;
   }
   if (!out_inodes || !mp_inode_) return;
 
@@ -1351,6 +1444,9 @@ size_t OssFs::import_upgrade_inodes(
   }
   if (id_manager_) {
     id_manager_->advance_to(max_next);
+  }
+  if (persistent_nodeid_mgr_) {
+    (void)persistent_nodeid_mgr_->advance_to(max_next);
   }
   LOG_INFO("Smooth upgrade restored ` inodes (next_nodeid=`)", restored,
            max_next);

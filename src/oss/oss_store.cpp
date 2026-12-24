@@ -34,9 +34,17 @@
 #include "common/op_amplification.h"
 #include "common/utils.h"
 #include "metric/metrics.h"
+#include "oss/clouddrive/cd_hardlink.h"
 #include "oss/clouddrive/cd_s3.h"
 
 namespace OssFileSystem {
+
+OssStoreSharedState::OssStoreSharedState(uint64_t fast_fail_sec)
+    : hardlink_reg(std::make_unique<clouddrive::HardlinkRegistry>()) {
+  fast_fail.configure(fast_fail_sec * 1000ULL);
+}
+
+OssStoreSharedState::~OssStoreSharedState() = default;
 
 #define DO_OSS_CALL(func, ...)                                       \
   ({                                                                 \
@@ -251,9 +259,10 @@ ssize_t OssStore::get_object_range(std::string_view path,
     r = DO_OSS_CALL(get_object_range, obj_path, iov, iovcnt, offset, meta_ptr);
   }
 
-  // Got partial data means oss object has been truncated to smaller size
-  // after file open, return error to caller and let it to reopen it.
-  if (r > 0 && r != static_cast<ssize_t>(cnt)) {
+  // Got partial data (including r == 0 when cnt > 0) means oss object has been
+  // truncated to smaller size after file open, return error to caller so it
+  // refreshes/reopens instead of returning bogus 0-byte EOF mid-file (P46-5).
+  if (r >= 0 && r != static_cast<ssize_t>(cnt)) {
     LOG_ERROR("Got unexpected size of object `, offset `, expected `, got `",
               path, offset, cnt, r);
     return -EINVAL;
@@ -334,7 +343,7 @@ ssize_t OssStore::put_object(std::string_view path, const struct iovec *iov,
   if (r >= 0) {
     // P33-9: Propagate writes to registered hardlink peers in shared state.
     std::string sp(path);
-    for (const auto &peer : shared_->hardlink_reg.peer_paths(sp)) {
+    for (const auto &peer : shared_->hardlink_reg->peer_paths(sp)) {
       if (peer != sp) {
         (void)copy_object(sp, peer, /*overwrite=*/true, /*set_mime=*/false);
       }
@@ -369,7 +378,7 @@ ssize_t OssStore::put_object_from_fd(std::string_view path, int fd,
   }
   if (r >= 0) {
     std::string sp(path);
-    for (const auto &peer : shared_->hardlink_reg.peer_paths(sp)) {
+    for (const auto &peer : shared_->hardlink_reg->peer_paths(sp)) {
       if (peer != sp) {
         (void)copy_object(sp, peer, /*overwrite=*/true, /*set_mime=*/false);
       }
@@ -402,7 +411,7 @@ ssize_t OssStore::append_object(std::string_view path, const struct iovec *iov,
   if (r >= 0) {
     // P33-9: Propagate writes to registered hardlink peers in shared state.
     std::string sp(path);
-    for (const auto &peer : shared_->hardlink_reg.peer_paths(sp)) {
+    for (const auto &peer : shared_->hardlink_reg->peer_paths(sp)) {
       if (peer != sp) {
         (void)copy_object(sp, peer, /*overwrite=*/true, /*set_mime=*/false);
       }
@@ -651,7 +660,7 @@ int OssStore::complete_multipart_upload(void *context, uint64_t *expected_crc64,
     }
   }
   if (r == 0 && have_track && !track.path.empty()) {
-    for (const auto &peer : shared_->hardlink_reg.peer_paths(track.path)) {
+    for (const auto &peer : shared_->hardlink_reg->peer_paths(track.path)) {
       if (peer != track.path) {
         (void)copy_object(track.path, peer, /*overwrite=*/true,
                           /*set_mime=*/false);
@@ -684,7 +693,7 @@ int OssStore::rename_object(std::string_view src_path,
   }
   if (r == 0) {
     std::string sp(src_path), dp(dst_path);
-    (void)shared_->hardlink_reg.rename_path(sp, dp);
+    (void)shared_->hardlink_reg->rename_path(sp, dp);
     std::unique_lock<std::shared_mutex> xlk(shared_->xattr_mu);
     auto xit = shared_->object_xattrs.find(sp);
     if (xit != shared_->object_xattrs.end()) {
@@ -716,7 +725,7 @@ int OssStore::delete_objects_under_dir(
       full.append(obj.data(), obj.size());
       while (full.size() > 1 && full.back() == '/') full.pop_back();
       shared_->object_xattrs.erase(full);
-      (void)shared_->hardlink_reg.unregister_path_with_promotion(full);
+      (void)shared_->hardlink_reg->unregister_path_with_promotion(full);
     }
   }
   return r;
@@ -733,7 +742,7 @@ int OssStore::delete_object(std::string_view path) {
   }
   if (r == 0 || r == -ENOENT) {
     std::string p(path);
-    (void)shared_->hardlink_reg.unregister_path_with_promotion(p);
+    (void)shared_->hardlink_reg->unregister_path_with_promotion(p);
     std::unique_lock<std::shared_mutex> xlk(shared_->xattr_mu);
     shared_->object_xattrs.erase(p);
   }
@@ -1202,7 +1211,7 @@ int OssStore::create_hardlink(std::string_view src_path,
 
   std::string gid;
   std::vector<std::string> refs;
-  int rr = shared_->hardlink_reg.register_link(
+  int rr = shared_->hardlink_reg->register_link(
       std::string(src_path), std::string(dst_path), &gid, &refs);
   if (rr < 0) {
     (void)delete_object(dst_path);
@@ -1263,7 +1272,7 @@ int OssStore::set_xattr(std::string_view path, const char *name,
     return -ENOSPC;
   }
   xm[xname] = std::string(value ? value : "", size);
-  for (const auto &peer : shared_->hardlink_reg.peer_paths(key)) {
+  for (const auto &peer : shared_->hardlink_reg->peer_paths(key)) {
     if (peer != key) shared_->object_xattrs[peer][xname] = xm[xname];
   }
   return 0;
@@ -1326,7 +1335,7 @@ int OssStore::remove_xattr(std::string_view path, const char *name) {
   if (it == oit->second.end()) return -ENODATA;
   oit->second.erase(it);
   if (oit->second.empty()) shared_->object_xattrs.erase(oit);
-  for (const auto &peer : shared_->hardlink_reg.peer_paths(key)) {
+  for (const auto &peer : shared_->hardlink_reg->peer_paths(key)) {
     if (peer != key) {
       auto pit = shared_->object_xattrs.find(peer);
       if (pit != shared_->object_xattrs.end()) {

@@ -27,14 +27,564 @@
 #include <chrono>
 #include <cstring>
 #include <random>
+#include <string_view>
+#include <unordered_set>
 
 #include "common/logger.h"
 #include "common/utils.h"
-#include "oss/clouddrive/cd_http.h"
+#include "oss/clouddrive/cd_photon_http.h"
 #include "process_creds.h"
 #include "ram_role_creds.h"
 
 namespace OssFileSystem {
+
+namespace {
+
+// P47-7: Strict RFC 8259 recursive-descent JSON validator that rejects
+// duplicate keys within any JSON object (including \uXXXX-escaped duplicates),
+// embedded NUL bytes, malformed syntax, and trailing garbage.
+class StrictJsonUniqueKeyValidator {
+ public:
+  static constexpr int kMaxDepth = 128;
+
+  explicit StrictJsonUniqueKeyValidator(std::string_view src) : s_(src) {}
+
+  enum class Status : uint8_t {
+    kOk = 0,
+    kDuplicateKey = 1,
+    kMalformed = 2,
+  };
+
+  Status validate(bool require_root_object) {
+    if (s_.empty() || s_.find('\0') != std::string_view::npos) {
+      return Status::kMalformed;
+    }
+    skip_ws();
+    if (pos_ >= s_.size()) return Status::kMalformed;
+    if (require_root_object && s_[pos_] != '{') return Status::kMalformed;
+    Status st = parse_value(0);
+    if (st != Status::kOk) return st;
+    skip_ws();
+    return (pos_ == s_.size()) ? Status::kOk : Status::kMalformed;
+  }
+
+ private:
+  void skip_ws() {
+    while (pos_ < s_.size() &&
+           (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\r' ||
+            s_[pos_] == '\n')) {
+      ++pos_;
+    }
+  }
+
+  static bool parse_hex4(std::string_view sv, size_t off, uint32_t *out) {
+    if (off + 4 > sv.size()) return false;
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4; ++i) {
+      char c = sv[off + i];
+      uint32_t d = 0;
+      if (c >= '0' && c <= '9') {
+        d = static_cast<uint32_t>(c - '0');
+      } else if (c >= 'a' && c <= 'f') {
+        d = static_cast<uint32_t>(c - 'a' + 10);
+      } else if (c >= 'A' && c <= 'F') {
+        d = static_cast<uint32_t>(c - 'A' + 10);
+      } else {
+        return false;
+      }
+      v = (v << 4) | d;
+    }
+    *out = v;
+    return true;
+  }
+
+  static void append_utf8(std::string *out, uint32_t cp) {
+    if (cp < 0x80) {
+      out->push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+      out->push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+      out->push_back(static_cast<char>(0xE0 | (cp >> 12)));
+      out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+      out->push_back(static_cast<char>(0xF0 | (cp >> 18)));
+      out->push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+      out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+  }
+
+  bool parse_string(std::string *decoded_out) {
+    if (pos_ >= s_.size() || s_[pos_] != '"') return false;
+    ++pos_;
+    if (decoded_out) decoded_out->clear();
+    while (pos_ < s_.size()) {
+      unsigned char c = static_cast<unsigned char>(s_[pos_++]);
+      if (c == '"') return true;
+      if (c < 0x20) return false;
+      if (c != '\\') {
+        if (decoded_out) decoded_out->push_back(static_cast<char>(c));
+        continue;
+      }
+      if (pos_ >= s_.size()) return false;
+      char esc = s_[pos_++];
+      switch (esc) {
+        case '"':
+        case '\\':
+        case '/':
+          if (decoded_out) decoded_out->push_back(esc);
+          break;
+        case 'b':
+          if (decoded_out) decoded_out->push_back('\b');
+          break;
+        case 'f':
+          if (decoded_out) decoded_out->push_back('\f');
+          break;
+        case 'n':
+          if (decoded_out) decoded_out->push_back('\n');
+          break;
+        case 'r':
+          if (decoded_out) decoded_out->push_back('\r');
+          break;
+        case 't':
+          if (decoded_out) decoded_out->push_back('\t');
+          break;
+        case 'u': {
+          uint32_t u1 = 0;
+          if (!parse_hex4(s_, pos_, &u1)) return false;
+          pos_ += 4;
+          uint32_t cp = u1;
+          if (u1 >= 0xD800 && u1 <= 0xDBFF) {
+            if (pos_ + 6 > s_.size() || s_[pos_] != '\\' ||
+                s_[pos_ + 1] != 'u') {
+              return false;
+            }
+            uint32_t u2 = 0;
+            if (!parse_hex4(s_, pos_ + 2, &u2) || u2 < 0xDC00 || u2 > 0xDFFF) {
+              return false;
+            }
+            pos_ += 6;
+            cp = 0x10000U + (((u1 - 0xD800U) << 10) | (u2 - 0xDC00U));
+          } else if (u1 >= 0xDC00 && u1 <= 0xDFFF) {
+            return false;
+          }
+          if (decoded_out) append_utf8(decoded_out, cp);
+          break;
+        }
+        default:
+          return false;
+      }
+    }
+    return false;
+  }
+
+  bool parse_number() {
+    if (pos_ < s_.size() && s_[pos_] == '-') ++pos_;
+    if (pos_ >= s_.size()) return false;
+    if (s_[pos_] == '0') {
+      ++pos_;
+    } else if (s_[pos_] >= '1' && s_[pos_] <= '9') {
+      while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+    } else {
+      return false;
+    }
+    if (pos_ < s_.size() && s_[pos_] == '.') {
+      ++pos_;
+      if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') return false;
+      while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+    }
+    if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
+      ++pos_;
+      if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
+      if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') return false;
+      while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+    }
+    return true;
+  }
+
+  Status parse_object(int depth) {
+    if (depth >= kMaxDepth) return Status::kMalformed;
+    ++pos_;  // consume '{'
+    skip_ws();
+    if (pos_ < s_.size() && s_[pos_] == '}') {
+      ++pos_;
+      return Status::kOk;
+    }
+    std::unordered_set<std::string> seen_keys;
+    while (true) {
+      skip_ws();
+      std::string key;
+      if (!parse_string(&key)) return Status::kMalformed;
+      if (!seen_keys.insert(std::move(key)).second) {
+        return Status::kDuplicateKey;
+      }
+      skip_ws();
+      if (pos_ >= s_.size() || s_[pos_] != ':') return Status::kMalformed;
+      ++pos_;
+      skip_ws();
+      Status vst = parse_value(depth + 1);
+      if (vst != Status::kOk) return vst;
+      skip_ws();
+      if (pos_ >= s_.size()) return Status::kMalformed;
+      if (s_[pos_] == '}') {
+        ++pos_;
+        return Status::kOk;
+      }
+      if (s_[pos_] != ',') return Status::kMalformed;
+      ++pos_;
+    }
+  }
+
+  Status parse_array(int depth) {
+    if (depth >= kMaxDepth) return Status::kMalformed;
+    ++pos_;  // consume '['
+    skip_ws();
+    if (pos_ < s_.size() && s_[pos_] == ']') {
+      ++pos_;
+      return Status::kOk;
+    }
+    while (true) {
+      skip_ws();
+      Status vst = parse_value(depth + 1);
+      if (vst != Status::kOk) return vst;
+      skip_ws();
+      if (pos_ >= s_.size()) return Status::kMalformed;
+      if (s_[pos_] == ']') {
+        ++pos_;
+        return Status::kOk;
+      }
+      if (s_[pos_] != ',') return Status::kMalformed;
+      ++pos_;
+    }
+  }
+
+  Status parse_value(int depth) {
+    if (pos_ >= s_.size()) return Status::kMalformed;
+    char c = s_[pos_];
+    if (c == '{') return parse_object(depth);
+    if (c == '[') return parse_array(depth);
+    if (c == '"') return parse_string(nullptr) ? Status::kOk : Status::kMalformed;
+    if (c == '-' || (c >= '0' && c <= '9')) {
+      return parse_number() ? Status::kOk : Status::kMalformed;
+    }
+    if (s_.compare(pos_, 4, "true") == 0) {
+      pos_ += 4;
+      return Status::kOk;
+    }
+    if (s_.compare(pos_, 5, "false") == 0) {
+      pos_ += 5;
+      return Status::kOk;
+    }
+    if (s_.compare(pos_, 4, "null") == 0) {
+      pos_ += 4;
+      return Status::kOk;
+    }
+    return Status::kMalformed;
+  }
+
+  std::string_view s_;
+  size_t pos_ = 0;
+};
+
+// P47-7: Comment- & CDATA-aware strict single-value XML tag extractor for OIDC
+// STS responses, rejecting duplicate or malformed tags fail-closed.
+enum class StsXmlStatus : uint8_t {
+  kOk = 0,
+  kMissing = 1,
+  kDuplicate = 2,
+  kMalformed = 3,
+};
+
+size_t find_sts_xml_tag_end(std::string_view xml, size_t start) {
+  char quote = 0;
+  for (size_t i = start; i < xml.size(); ++i) {
+    char c = xml[i];
+    if (quote != 0) {
+      if (c == quote) quote = 0;
+    } else if (c == '"' || c == '\'') {
+      quote = c;
+    } else if (c == '>') {
+      return i;
+    }
+  }
+  return std::string_view::npos;
+}
+
+bool find_next_sts_xml_elem(std::string_view xml, std::string_view tag,
+                            size_t *cursor, std::string_view *inner_out,
+                            bool *malformed_out) {
+  if (malformed_out) *malformed_out = false;
+  size_t pos = *cursor;
+  while (pos < xml.size()) {
+    size_t lt = xml.find('<', pos);
+    if (lt == std::string_view::npos) return false;
+    if (lt + 1 >= xml.size()) {
+      if (malformed_out) *malformed_out = true;
+      return false;
+    }
+    char next_c = xml[lt + 1];
+    if (next_c == '!' || next_c == '?') {
+      if (xml.compare(lt, 4, "<!--") == 0) {
+        size_t ec = xml.find("-->", lt + 4);
+        if (ec == std::string_view::npos) {
+          if (malformed_out) *malformed_out = true;
+          return false;
+        }
+        pos = ec + 3;
+        continue;
+      }
+      if (xml.compare(lt, 9, "<![CDATA[") == 0) {
+        size_t ecd = xml.find("]]>", lt + 9);
+        if (ecd == std::string_view::npos) {
+          if (malformed_out) *malformed_out = true;
+          return false;
+        }
+        pos = ecd + 3;
+        continue;
+      }
+      if (next_c == '?') {
+        size_t epi = xml.find("?>", lt + 2);
+        if (epi == std::string_view::npos) {
+          if (malformed_out) *malformed_out = true;
+          return false;
+        }
+        pos = epi + 2;
+        continue;
+      }
+      size_t dgt = find_sts_xml_tag_end(xml, lt + 2);
+      if (dgt == std::string_view::npos) {
+        if (malformed_out) *malformed_out = true;
+        return false;
+      }
+      pos = dgt + 1;
+      continue;
+    }
+    if (next_c == '/') {
+      size_t gt = xml.find('>', lt + 2);
+      if (gt == std::string_view::npos) {
+        if (malformed_out) *malformed_out = true;
+        return false;
+      }
+      pos = gt + 1;
+      continue;
+    }
+    size_t gt = find_sts_xml_tag_end(xml, lt + 1);
+    if (gt == std::string_view::npos) {
+      if (malformed_out) *malformed_out = true;
+      return false;
+    }
+    size_t nend = lt + 1;
+    while (nend < gt && xml[nend] != ' ' && xml[nend] != '\t' &&
+           xml[nend] != '\r' && xml[nend] != '\n' && xml[nend] != '/') {
+      ++nend;
+    }
+    std::string_view full = xml.substr(lt + 1, nend - (lt + 1));
+    std::string_view local = full;
+    size_t colon = full.rfind(':');
+    if (colon != std::string_view::npos) local = full.substr(colon + 1);
+    if (local == tag) {
+      if (gt > lt + 1 && xml[gt - 1] == '/') {
+        *inner_out = std::string_view{};
+        *cursor = gt + 1;
+        return true;
+      }
+      size_t scan = gt + 1;
+      size_t depth = 0;
+      while (scan < xml.size()) {
+        size_t nlt = xml.find('<', scan);
+        if (nlt == std::string_view::npos) break;
+        if (nlt + 1 >= xml.size()) {
+          if (malformed_out) *malformed_out = true;
+          return false;
+        }
+        if (xml[nlt + 1] == '!' || xml[nlt + 1] == '?') {
+          if (xml.compare(nlt, 4, "<!--") == 0) {
+            size_t ec = xml.find("-->", nlt + 4);
+            if (ec == std::string_view::npos) {
+              if (malformed_out) *malformed_out = true;
+              return false;
+            }
+            scan = ec + 3;
+            continue;
+          }
+          if (xml.compare(nlt, 9, "<![CDATA[") == 0) {
+            size_t ecd = xml.find("]]>", nlt + 9);
+            if (ecd == std::string_view::npos) {
+              if (malformed_out) *malformed_out = true;
+              return false;
+            }
+            scan = ecd + 3;
+            continue;
+          }
+          if (xml[nlt + 1] == '?') {
+            size_t epi = xml.find("?>", nlt + 2);
+            if (epi == std::string_view::npos) {
+              if (malformed_out) *malformed_out = true;
+              return false;
+            }
+            scan = epi + 2;
+            continue;
+          }
+          size_t dgt = find_sts_xml_tag_end(xml, nlt + 2);
+          if (dgt == std::string_view::npos) {
+            if (malformed_out) *malformed_out = true;
+            return false;
+          }
+          scan = dgt + 1;
+          continue;
+        }
+        if (xml[nlt + 1] == '/') {
+          size_t cgt = xml.find('>', nlt + 2);
+          if (cgt == std::string_view::npos) {
+            if (malformed_out) *malformed_out = true;
+            return false;
+          }
+          size_t cend = cgt;
+          while (cend > nlt + 2 &&
+                 (xml[cend - 1] == ' ' || xml[cend - 1] == '\t' ||
+                  xml[cend - 1] == '\r' || xml[cend - 1] == '\n')) {
+            --cend;
+          }
+          std::string_view cname = xml.substr(nlt + 2, cend - (nlt + 2));
+          if (cname == full || (full != tag && cname == tag)) {
+            if (depth == 0) {
+              *inner_out = xml.substr(gt + 1, nlt - (gt + 1));
+              *cursor = cgt + 1;
+              return true;
+            }
+            --depth;
+          }
+          scan = cgt + 1;
+          continue;
+        }
+        size_t ogt = find_sts_xml_tag_end(xml, nlt + 1);
+        if (ogt == std::string_view::npos) {
+          if (malformed_out) *malformed_out = true;
+          return false;
+        }
+        if (!(ogt > nlt + 1 && xml[ogt - 1] == '/')) {
+          size_t onend = nlt + 1;
+          while (onend < ogt && xml[onend] != ' ' && xml[onend] != '\t' &&
+                 xml[onend] != '\r' && xml[onend] != '\n' &&
+                 xml[onend] != '/') {
+            ++onend;
+          }
+          std::string_view ofull = xml.substr(nlt + 1, onend - (nlt + 1));
+          std::string_view olocal = ofull;
+          size_t ocol = ofull.rfind(':');
+          if (ocol != std::string_view::npos) olocal = ofull.substr(ocol + 1);
+          if (olocal == tag) ++depth;
+        }
+        scan = ogt + 1;
+      }
+      if (malformed_out) *malformed_out = true;
+      return false;
+    }
+    pos = gt + 1;
+  }
+  return false;
+}
+
+bool decode_sts_xml_text(std::string_view inner, std::string *out) {
+  out->clear();
+  size_t pos = 0;
+  auto append_unesc = [out](std::string_view s) {
+    for (size_t i = 0; i < s.size();) {
+      if (s[i] == '&') {
+        if (s.compare(i, 5, "&amp;") == 0) {
+          out->push_back('&');
+          i += 5;
+          continue;
+        }
+        if (s.compare(i, 4, "&lt;") == 0) {
+          out->push_back('<');
+          i += 4;
+          continue;
+        }
+        if (s.compare(i, 4, "&gt;") == 0) {
+          out->push_back('>');
+          i += 4;
+          continue;
+        }
+        if (s.compare(i, 6, "&quot;") == 0) {
+          out->push_back('"');
+          i += 6;
+          continue;
+        }
+        if (s.compare(i, 6, "&apos;") == 0) {
+          out->push_back('\'');
+          i += 6;
+          continue;
+        }
+      }
+      out->push_back(s[i++]);
+    }
+  };
+  while (pos < inner.size()) {
+    size_t lt = inner.find('<', pos);
+    if (lt == std::string_view::npos) {
+      append_unesc(inner.substr(pos));
+      return true;
+    }
+    if (lt > pos) append_unesc(inner.substr(pos, lt - pos));
+    if (inner.compare(lt, 4, "<!--") == 0) {
+      size_t ec = inner.find("-->", lt + 4);
+      if (ec == std::string_view::npos) return false;
+      pos = ec + 3;
+      continue;
+    }
+    if (inner.compare(lt, 9, "<![CDATA[") == 0) {
+      size_t ecd = inner.find("]]>", lt + 9);
+      if (ecd == std::string_view::npos) return false;
+      out->append(inner.data() + lt + 9, ecd - (lt + 9));
+      pos = ecd + 3;
+      continue;
+    }
+    out->push_back('<');
+    pos = lt + 1;
+  }
+  return true;
+}
+
+StsXmlStatus extract_singleton_sts_xml_tag(std::string_view xml,
+                                           std::string_view tag,
+                                           std::string *out) {
+  if (out) out->clear();
+  size_t cur = 0;
+  std::string_view inner1;
+  bool m1 = false;
+  if (!find_next_sts_xml_elem(xml, tag, &cur, &inner1, &m1)) {
+    return m1 ? StsXmlStatus::kMalformed : StsXmlStatus::kMissing;
+  }
+  std::string_view inner2;
+  bool m2 = false;
+  if (find_next_sts_xml_elem(xml, tag, &cur, &inner2, &m2)) {
+    return StsXmlStatus::kDuplicate;
+  }
+  if (m2) return StsXmlStatus::kMalformed;
+  std::string decoded;
+  if (!decode_sts_xml_text(inner1, &decoded)) return StsXmlStatus::kMalformed;
+  if (out) *out = std::move(decoded);
+  return StsXmlStatus::kOk;
+}
+
+}  // namespace
+
+bool CredentialsParser::has_duplicate_json_keys(std::string_view body) {
+  StrictJsonUniqueKeyValidator v(body);
+  return v.validate(/*require_root_object=*/false) ==
+         StrictJsonUniqueKeyValidator::Status::kDuplicateKey;
+}
+
+int CredentialsParser::validate_json_unique_keys(std::string_view body) {
+  StrictJsonUniqueKeyValidator v(body);
+  return v.validate(/*require_root_object=*/true) ==
+                 StrictJsonUniqueKeyValidator::Status::kOk
+             ? 0
+             : -EINVAL;
+}
 
 int CredentialsParser::from_json(const std::string &body, Result &out) {
   if (body.empty()) return -EINVAL;
@@ -42,6 +592,12 @@ int CredentialsParser::from_json(const std::string &body, Result &out) {
   // still passes the original length to the parser, causing a heap
   // out-of-bounds read (CWE-125). Reject such bodies before parsing.
   if (body.find('\0') != std::string::npos) return -EINVAL;
+  // P47-7: Reject duplicate JSON keys (e.g. two "AccessKeyId" or
+  // "SecurityToken" keys in the same JSON object) instead of silently taking
+  // first/last!
+  if (validate_json_unique_keys(body) != 0) {
+    return -EINVAL;
+  }
   auto root = photon::SimpleDOM::parse_copy(body.c_str(), body.size(),
                                             photon::SimpleDOM::DOC_JSON);
   if (!root[kAccessKeyId] || !root[kAccessKeySecret]) {
@@ -421,6 +977,10 @@ int OidcIrsaCredentialsProvider::parse_sts_response(const std::string &body,
   if (first_non_ws == std::string::npos) return -EINVAL;
 
   if (trimmed[first_non_ws] == '{') {
+    // P47-7: Reject duplicate JSON keys fail-closed in STS JSON responses.
+    if (CredentialsParser::validate_json_unique_keys(body) != 0) {
+      return -EINVAL;
+    }
     auto root = photon::SimpleDOM::parse_copy(body.c_str(), body.size(),
                                               photon::SimpleDOM::DOC_JSON);
     auto node = root;
@@ -437,6 +997,10 @@ int OidcIrsaCredentialsProvider::parse_sts_response(const std::string &body,
     } else if (root["Credentials"]) {
       node = root["Credentials"];
     }
+    // Reject ambiguous alias collisions when both AWS and Alibaba secret/token
+    // keys are simultaneously present in the same Credentials object.
+    if (node["AccessKeySecret"] && node["SecretAccessKey"]) return -EINVAL;
+    if (node["SecurityToken"] && node["SessionToken"]) return -EINVAL;
     auto ak = node["AccessKeyId"] ? node["AccessKeyId"].to_string_view()
                                   : std::string_view{};
     auto sk = node["AccessKeySecret"]
@@ -459,23 +1023,34 @@ int OidcIrsaCredentialsProvider::parse_sts_response(const std::string &body,
     return 0;
   }
 
-  auto extract_xml_tag = [&](std::string_view tag) -> std::string {
-    std::string open = "<" + std::string(tag) + ">";
-    std::string close = "</" + std::string(tag) + ">";
-    size_t p = body.find(open);
-    if (p == std::string::npos) return {};
-    p += open.size();
-    size_t e = body.find(close, p);
-    if (e == std::string::npos) return {};
-    return body.substr(p, e - p);
+  // P47-7: Strict comment/CDATA-aware singleton XML tag extraction rejecting
+  // duplicate or malformed STS credential tags.
+  std::string ak, sk_aws, sk_ali, tok_aws, tok_ali, exp;
+  auto ak_st = extract_singleton_sts_xml_tag(body, "AccessKeyId", &ak);
+  auto sk1_st = extract_singleton_sts_xml_tag(body, "SecretAccessKey", &sk_aws);
+  auto sk2_st = extract_singleton_sts_xml_tag(body, "AccessKeySecret", &sk_ali);
+  auto t1_st = extract_singleton_sts_xml_tag(body, "SessionToken", &tok_aws);
+  auto t2_st = extract_singleton_sts_xml_tag(body, "SecurityToken", &tok_ali);
+  auto exp_st = extract_singleton_sts_xml_tag(body, "Expiration", &exp);
+
+  auto is_bad = [](StsXmlStatus s) {
+    return s == StsXmlStatus::kDuplicate || s == StsXmlStatus::kMalformed;
   };
-  std::string ak = extract_xml_tag("AccessKeyId");
-  std::string sk = extract_xml_tag("SecretAccessKey");
-  if (sk.empty()) sk = extract_xml_tag("AccessKeySecret");
-  std::string tok = extract_xml_tag("SessionToken");
-  if (tok.empty()) tok = extract_xml_tag("SecurityToken");
-  std::string exp = extract_xml_tag("Expiration");
-  if (ak.empty() || sk.empty()) return -EINVAL;
+  if (is_bad(ak_st) || is_bad(sk1_st) || is_bad(sk2_st) || is_bad(t1_st) ||
+      is_bad(t2_st) || is_bad(exp_st)) {
+    return -EINVAL;
+  }
+  if (sk1_st == StsXmlStatus::kOk && sk2_st == StsXmlStatus::kOk) {
+    return -EINVAL;
+  }
+  if (t1_st == StsXmlStatus::kOk && t2_st == StsXmlStatus::kOk) {
+    return -EINVAL;
+  }
+  std::string sk = (sk1_st == StsXmlStatus::kOk) ? std::move(sk_aws)
+                                                 : std::move(sk_ali);
+  std::string tok = (t1_st == StsXmlStatus::kOk) ? std::move(tok_aws)
+                                                 : std::move(tok_ali);
+  if (ak_st != StsXmlStatus::kOk || ak.empty() || sk.empty()) return -EINVAL;
   out_creds->accessKeyId = std::move(ak);
   out_creds->accessKeySecret = std::move(sk);
   out_creds->securityToken = std::move(tok);
