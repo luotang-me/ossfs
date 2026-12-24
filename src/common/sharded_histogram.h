@@ -174,6 +174,20 @@ class ShardedLatencyHistogram {
     sh->sum_us.fetch_add(latency_us, std::memory_order_relaxed);
   }
 
+  // P39-2: Batch-accurate recording preserving exact total_count and sum_us
+  // (never collapsing `count` ops into a single mean sample!).
+  void record_batch_direct(uint64_t count, uint64_t sum_us,
+                           uint64_t representative_us) {
+    if (count == 0) return;
+    thread_local size_t shard_idx =
+        std::hash<std::thread::id>{}(std::this_thread::get_id()) % kNumShards;
+    Shard *sh = state_->get_or_alloc_shard(shard_idx);
+    sh->buckets[bucket_index(representative_us)].fetch_add(
+        count, std::memory_order_relaxed);
+    sh->total.fetch_add(count, std::memory_order_relaxed);
+    sh->sum_us.fetch_add(sum_us, std::memory_order_relaxed);
+  }
+
   Snapshot snapshot() const {
     Snapshot snap;
     for (size_t s = 0; s < kNumShards; ++s) {
@@ -421,13 +435,41 @@ class MetricSeriesTtlRegistry {
     ent->hist.record_direct(latency_us);
   }
 
-  size_t reclaim_idle(uint64_t override_now_ms = 0) {
+  // P39-2: Preserves exact batch op count and total latency sum.
+  void record_batch(const std::string &series_key, uint64_t count,
+                    uint64_t sum_us, uint64_t max_us = 0,
+                    uint64_t override_now_ms = 0) {
+    if (count == 0) return;
+    const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
+    std::shared_ptr<Entry> ent;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto &sp = series_[series_key];
+      if (!sp) sp = std::make_shared<Entry>();
+      ent = sp;
+    }
+    ent->last_touch_ms.store(now, std::memory_order_release);
+    const uint64_t avg_us = sum_us / count;
+    if (count == 1) {
+      ent->hist.record_direct(sum_us);
+    } else if (max_us > avg_us) {
+      // Preserve both exact total count/sum AND tail peak visibility.
+      ent->hist.record_batch_direct(count - 1, sum_us - max_us, avg_us);
+      ent->hist.record_direct(max_us);
+    } else {
+      ent->hist.record_batch_direct(count, sum_us, avg_us);
+    }
+  }
+
+  size_t reclaim_idle(uint64_t override_now_ms = 0,
+                      std::vector<std::string> *reclaimed_keys_out = nullptr) {
     const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
     size_t reclaimed = 0;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto it = series_.begin(); it != series_.end();) {
       uint64_t last = it->second->last_touch_ms.load(std::memory_order_acquire);
       if (now >= last && (now - last) >= idle_ttl_ms_) {
+        if (reclaimed_keys_out) reclaimed_keys_out->push_back(it->first);
         it = series_.erase(it);
         reclaimed++;
       } else {

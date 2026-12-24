@@ -401,7 +401,15 @@ class CloudDriveStore : public IObjStore {
     return static_cast<size_t>(bs);
   }
 
-  void set_credentials(ObjCredentials &&, const CredsMeta &) override {}
+  void set_credentials(ObjCredentials &&creds, const CredsMeta &) override {
+    if (shared_ && shared_->provider_shared &&
+        shared_->provider_shared->s3_creds && !creds.accessKeyId.empty() &&
+        !creds.accessKeySecret.empty()) {
+      shared_->provider_shared->s3_creds->publish(
+          std::move(creds.accessKeyId), std::move(creds.accessKeySecret),
+          std::move(creds.securityToken));
+    }
+  }
 
   const ObjStoreOptions &get_options() const override {
     return opts_;

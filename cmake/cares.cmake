@@ -41,6 +41,43 @@ if(ENABLE_STATIC_CARES_CURL AND NOT CARES_LIBRARY)
   endif()
 endif()
 
+# P39-1 (TosFuse cmake/cares.cmake): Optional static libcurl ExternalProject
+# built strictly against c-ares with ENABLE_THREADED_RESOLVER=OFF to eliminate
+# curl#4852 blocking DNS teardown stalls.
+if(ENABLE_STATIC_CARES_CURL)
+  set(CURL_SOURCE "" CACHE STRING "Optional curl source tarball/URL for static c-ares libcurl build")
+  if(CURL_SOURCE AND CARES_INCLUDE_DIR AND CARES_LIBRARY)
+    set(_CURL_STATIC_PREFIX "${CMAKE_BINARY_DIR}/curl-static-prefix")
+    set(_CURL_STATIC_DEPS "")
+    if(TARGET ossfs_cares_static)
+      list(APPEND _CURL_STATIC_DEPS ossfs_cares_static)
+    endif()
+    ExternalProject_Add(ossfs_curl_static
+      PREFIX "${_CURL_STATIC_PREFIX}"
+      URL "${CURL_SOURCE}"
+      DEPENDS ${_CURL_STATIC_DEPS}
+      CMAKE_ARGS
+        ${_OSSFS_CCACHE_CMAKE_ARGS}
+        -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+        -DBUILD_SHARED_LIBS=OFF
+        -DBUILD_CURL_EXE=OFF
+        -DBUILD_TESTING=OFF
+        -DENABLE_ARES=ON
+        -DENABLE_THREADED_RESOLVER=OFF
+        -DCARES_INCLUDE_DIR=${CARES_INCLUDE_DIR}
+        -DCARES_LIBRARY=${CARES_LIBRARY}
+        -DCURL_USE_OPENSSL=ON
+        -DCURL_DISABLE_LDAP=ON
+        -DCURL_DISABLE_LDAPS=ON
+        -DCMAKE_INSTALL_PREFIX=${_CURL_STATIC_PREFIX}/install
+      BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> -- -j${_OSSFS_EXTPROJ_JOBS}
+    )
+    set(OSSFS_STATIC_CURL_INCLUDE_DIR "${_CURL_STATIC_PREFIX}/install/include")
+    set(OSSFS_STATIC_CURL_LIBRARY "${_CURL_STATIC_PREFIX}/install/lib/libcurl.a")
+  endif()
+endif()
+
 include(FindPackageHandleStandardArgs)
 find_package_handle_standard_args(CAres
   REQUIRED_VARS CARES_LIBRARY CARES_INCLUDE_DIR
@@ -60,4 +97,5 @@ endif()
 set(OSSFS_CARES_LINK_LIBS "")
 if(CAres_FOUND AND (OSSFS_USE_STATIC_CARES OR ENABLE_STATIC_CARES_CURL))
   set(OSSFS_CARES_LINK_LIBS CAres::cares)
+  add_compile_definitions(OSSFS_HAVE_CARES=1)
 endif()

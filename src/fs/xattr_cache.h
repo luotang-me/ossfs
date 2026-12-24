@@ -104,6 +104,7 @@ class XAttrCache {
         invalidations_.fetch_add(1, std::memory_order_relaxed);
       }
     }
+    prune_mutation_barriers_locked(sh);
     return hazard;
   }
 
@@ -223,28 +224,18 @@ class XAttrCache {
     if (it->second.barrier_seq == kMutatingEpochSentinel) {
       it->second.barrier_seq = 1;
     }
-    if (sh.mutation_barriers.size() > max_nodes_per_shard_ * 2) {
-      for (auto mit = sh.mutation_barriers.begin();
-           mit != sh.mutation_barriers.end() &&
-           sh.mutation_barriers.size() > max_nodes_per_shard_;) {
-        if (mit->second.active_writers == 0 && sh.index.count(mit->first) == 0) {
-          mit = sh.mutation_barriers.erase(mit);
-        } else {
-          ++mit;
-        }
-      }
-    }
+    prune_mutation_barriers_locked(sh);
   }
 
-  // P26 (P0-15): Advance per-node refill epoch on ERANGE / listxattr refresh /
-  // conflict invalidation so racing in-flight getxattr calls cannot backfill
-  // stale values even when no local setxattr/removexattr writer was active.
+  // P26 (P0-15) + P38-5: Advance per-node refill epoch on ERANGE / listxattr
+  // refresh / conflict invalidation and bound `mutation_barriers` map growth.
   void bump_refill_epoch(uint64_t nodeid) {
     auto &sh = shard_for(nodeid);
     std::lock_guard<std::mutex> lk(sh.mu);
     auto &mb = sh.mutation_barriers[nodeid];
     mb.barrier_seq++;
     if (mb.barrier_seq == kMutatingEpochSentinel) mb.barrier_seq = 1;
+    prune_mutation_barriers_locked(sh);
   }
 
   uint64_t read_mutation_epoch(uint64_t nodeid) const {
@@ -633,6 +624,21 @@ class XAttrCache {
       Shard &sh, std::unordered_map<uint64_t, LruList::iterator>::iterator it) {
     sh.lru.erase(it->second);
     sh.index.erase(it);
+  }
+
+  void prune_mutation_barriers_locked(Shard &sh) {
+    if (sh.mutation_barriers.size() <= max_nodes_per_shard_ * 2) return;
+    for (auto mit = sh.mutation_barriers.begin();
+         mit != sh.mutation_barriers.end() &&
+         sh.mutation_barriers.size() > max_nodes_per_shard_;) {
+      if (mit->second.active_writers == 0 &&
+          mit->second.writeback_active == 0 &&
+          sh.index.count(mit->first) == 0) {
+        mit = sh.mutation_barriers.erase(mit);
+      } else {
+        ++mit;
+      }
+    }
   }
 
   NodeEntry *get_or_reset_locked(Shard &sh, uint64_t nodeid,

@@ -170,6 +170,7 @@ inline FuseOpcodeClass classify_fuse_opcode(uint32_t opcode) {
     case kFuseOpInit:
     case kFuseOpInterrupt:
     case kFuseOpDestroy:
+    case 41:  // FUSE_NOTIFY_REPLY (P37-19: control response, never throttled)
       return FuseOpcodeClass::kControlBypass;
     case kFuseOpForget:
     case kFuseOpBatchForget:
@@ -629,30 +630,51 @@ class VirtioFsDispatcher {
     } else {
       copy_from_iovs(in_iov, in_cnt, 0, &in_hdr, sizeof(FuseInHeader));
     }
-    const size_t in_payload_len = in_total - sizeof(FuseInHeader);
+    // P37-18: Validate in_hdr.len and enforce 16 MiB max request size BEFORE
+    // allocating scratch buffers or dispatching into handlers!
+    constexpr size_t kMaxFuseRequestBytes = 16ULL * 1024 * 1024;
+    if (in_hdr.len < sizeof(FuseInHeader) || in_hdr.len > in_total ||
+        in_total > kMaxFuseRequestBytes) {
+      errors_.fetch_add(1, std::memory_order_relaxed);
+      if (out_total >= sizeof(FuseOutHeader)) {
+        FuseOutHeader out_hdr{};
+        out_hdr.unique = in_hdr.unique;
+        out_hdr.error = -EINVAL;
+        out_hdr.len = static_cast<uint32_t>(sizeof(FuseOutHeader));
+        return write_to_iovs(out_iov, out_cnt, &out_hdr, sizeof(FuseOutHeader),
+                             nullptr, 0);
+      }
+      return 0;
+    }
+    const size_t in_payload_len =
+        static_cast<size_t>(in_hdr.len) - sizeof(FuseInHeader);
 
-    // P26 (P0-7) + P29 (NEW-P0-5): Enforce allow_other / allow_root / mount_uid
-    // access policy BEFORE the zero-copy FUSE_READ/FUSE_WRITE fast path.
-    // Under `-o allow_root`, exempt kernel-originated writeback/flush/release/
-    // readdir ops (matching bytefuse CheckAllowRoot); when neither allow_other
-    // nor allow_root is enabled, strictly enforce mount_uid on READ/WRITE too.
+    // P26 (P0-7) + P29 (NEW-P0-5) + P37-20: Enforce allow_other / allow_root /
+    // mount_uid access policy BEFORE the zero-copy FUSE_READ/FUSE_WRITE path:
+    //  1) Control & FD-teardown ops (INIT/DESTROY/INTERRUPT/FORGET/BATCH_FORGET/
+    //     NOTIFY_REPLY/RELEASE/RELEASEDIR) are always exempt.
+    //  2) Kernel writeback/flush/fsync (`uid == 0` on WRITE/FLUSH/FSYNC/FSYNCDIR)
+    //     is ALWAYS exempt even when `!allow_root` so non-root mounts never
+    //     reject kernel dirty-page writeback with -EACCES!
+    //  3) When `allow_root=true`, ONLY `mount_uid` and `uid == 0` are permitted
+    //     (never allowing arbitrary third-party non-root UIDs on READ/WRITE!).
     const bool allow_other = allow_other_.load(std::memory_order_acquire);
     const bool allow_root = allow_root_.load(std::memory_order_acquire);
     auto is_always_exempt_op = [](uint32_t op) -> bool {
       return op == kFuseOpInit || op == kFuseOpDestroy ||
              op == kFuseOpInterrupt || op == kFuseOpForget ||
-             op == kFuseOpBatchForget || op == 41 /* FUSE_NOTIFY_REPLY */;
+             op == kFuseOpBatchForget || op == 41 /* FUSE_NOTIFY_REPLY */ ||
+             op == 18 /* FUSE_RELEASE */ || op == 29 /* FUSE_RELEASEDIR */;
     };
-    auto is_allow_root_exempt_op = [](uint32_t op) -> bool {
-      return op == kFuseOpRead || op == kFuseOpWrite ||
-             op == 18 /* FUSE_RELEASE */ || op == 20 /* FUSE_FSYNC */ ||
-             op == 25 /* FUSE_FLUSH */ || op == 28 /* FUSE_READDIR */ ||
-             op == 29 /* FUSE_RELEASEDIR */ || op == 30 /* FUSE_FSYNCDIR */ ||
-             op == 44 /* FUSE_READDIRPLUS */;
+    auto is_kernel_writeback_op = [](uint32_t op) -> bool {
+      return op == kFuseOpWrite || op == 25 /* FUSE_FLUSH */ ||
+             op == 20 /* FUSE_FSYNC */ || op == 30 /* FUSE_FSYNCDIR */;
     };
+    const bool kernel_wb_exempt =
+        (in_hdr.uid == 0 && is_kernel_writeback_op(in_hdr.opcode));
     const bool access_denied =
         !allow_other && !is_always_exempt_op(in_hdr.opcode) &&
-        !(allow_root && is_allow_root_exempt_op(in_hdr.opcode)) &&
+        !kernel_wb_exempt &&
         in_hdr.uid != mount_uid_.load(std::memory_order_acquire) &&
         !(allow_root && in_hdr.uid == 0);
     if (access_denied && out_total >= sizeof(FuseOutHeader)) {
@@ -1253,6 +1275,8 @@ class VhostUserFsTransport {
     uint64_t avail_user_addr = 0;
     uint64_t used_user_addr = 0;
     uint16_t last_avail_idx = 0;
+    uint16_t signalled_used = 0;
+    bool signalled_used_valid = false;
     int kick_fd = -1;
     int call_fd = -1;
     int err_fd = -1;
@@ -1644,7 +1668,13 @@ class VhostUserFsTransport {
           if (payload.size() < sizeof(VhostUserVringState)) return false;
           VhostUserVringState st{};
           std::memcpy(&st, payload.data(), sizeof(st));
-          if (st.index < vrings_.size()) vrings_[st.index]->num = st.num;
+          // P37-19: Virtio split virtqueue size MUST be a power of two in
+          // [1, 32768] and queue index must be in range.
+          if (st.index >= vrings_.size() || st.num == 0 || st.num > 32768u ||
+              (st.num & (st.num - 1u)) != 0) {
+            return false;
+          }
+          vrings_[st.index]->num = st.num;
           ok = maybe_reply_ack(sock_fd, hdr, 0);
           break;
         }
@@ -1819,9 +1849,12 @@ class VhostUserFsTransport {
                   : static_cast<uint16_t>(vrings_.size());
           const uint16_t qsz = desc.queue_size > 0 ? desc.queue_size : 256;
           // Standard vhost-user split-ring inflight region size per queue:
-          // header(64) + qsz * 16 bytes, page-aligned.
+          // header(64) + qsz * 16 bytes, aligned to host page size (64K ARM64).
+          const long host_ps = ::sysconf(_SC_PAGESIZE);
+          const uint64_t ps =
+              static_cast<uint64_t>(host_ps >= 4096 ? host_ps : 4096);
           const uint64_t per_q = 64ULL + static_cast<uint64_t>(qsz) * 16ULL;
-          const uint64_t total = ((per_q * nq + 4095ULL) / 4096ULL) * 4096ULL;
+          const uint64_t total = ((per_q * nq + ps - 1ULL) / ps) * ps;
           if (inflight_shm_fd_ < 0 || inflight_shm_size_ < total) {
             (void)drain_and_reacquire_locked(lk);
             unmap_inflight_shm_locked();
@@ -1891,8 +1924,14 @@ class VhostUserFsTransport {
           uint64_t reply_val = 0;  // 0 = success, non-zero = error
           if (xfer_fd >= 0) {
             if (tr.direction == kVhostUserTransferDirectionSave) {
-              // P17 (P0-6) + P29 (P1-3): Fail closed if in-flight async
-              // requests do not drain before live-migration snapshot save.
+              // P17 (P0-6) + P29 (P1-3) + P37-19: Hold `draining_ = true`
+              // across drain + snapshot serialization so new requests cannot
+              // race into save_state_cb_() during live-migration SAVE!
+              draining_.store(true, std::memory_order_release);
+              struct SaveDrainReset {
+                std::atomic<bool> *flag;
+                ~SaveDrainReset() { flag->store(false, std::memory_order_release); }
+              } save_drain_guard{&draining_};
               lk.unlock();
               bool drained = drain_inflight(2000);
               lk.lock();
@@ -2006,9 +2045,13 @@ class VhostUserFsTransport {
           reinterpret_cast<uint8_t *>(used_hdr) + sizeof(VirtqUsedHeader) +
           vr.num * sizeof(VirtqUsedElem));
       __atomic_store_n(avail_event, vr.last_avail_idx, __ATOMIC_SEQ_CST);
+    } else {
+      __atomic_store_n(&used_hdr->flags, 0, __ATOMIC_SEQ_CST);
     }
     uint16_t cur_avail = __atomic_load_n(&avail_hdr->idx, __ATOMIC_ACQUIRE);
-    return cur_avail != vr.last_avail_idx;
+    // P37-19: Require delta <= vr.num so corrupted avail_idx never spins 100% CPU.
+    uint16_t delta = static_cast<uint16_t>(cur_avail - vr.last_avail_idx);
+    return delta != 0 && delta <= vr.num;
   }
 
   // Processes all available split-virtqueue descriptor chains on `qidx`
@@ -2131,6 +2174,8 @@ class VhostUserFsTransport {
           ::close(vr->call_fd);
           vr->call_fd = -1;
         }
+        vr->signalled_used = 0;
+        vr->signalled_used_valid = false;
       }
       if (vr->err_fd >= 0) {
         ::close(vr->err_fd);
@@ -2363,11 +2408,25 @@ class VhostUserFsTransport {
       if (mfd >= 0) ::close(mfd);
       return false;
     }
+    // P37-19: Enforce advertised slot limit and reject GPA/size wraparound.
+    if (mem_table_ && mem_table_->size() >= kVhostUserMaxMemSlots) {
+      ::close(mfd);
+      return false;
+    }
+    if (mr.guest_phys_addr > UINT64_MAX - mr.memory_size ||
+        mr.userspace_addr > UINT64_MAX - mr.memory_size) {
+      ::close(mfd);
+      return false;
+    }
     long ps = ::sysconf(_SC_PAGESIZE);
     if (ps <= 0) ps = 4096;
     const uint64_t page_sz = static_cast<uint64_t>(ps);
     const uint64_t aligned_off = (mr.mmap_offset / page_sz) * page_sz;
     const uint64_t delta = mr.mmap_offset - aligned_off;
+    if (mr.memory_size > static_cast<uint64_t>(SIZE_MAX) - delta) {
+      ::close(mfd);
+      return false;
+    }
     size_t mlen = static_cast<size_t>(mr.memory_size + delta);
     void *va = ::mmap(nullptr, mlen, PROT_READ | PROT_WRITE, MAP_SHARED, mfd,
                       static_cast<off_t>(aligned_off));
@@ -2403,6 +2462,37 @@ class VhostUserFsTransport {
       }
     }
     return nullptr;
+  }
+
+  // P37-19: Translates a guest physical buffer that may span multiple adjacent
+  // vhost-user memory slots into one or more host iovecs.
+  bool append_gpa_iovs_locked(uint64_t gpa, size_t len,
+                              std::vector<struct iovec> *out) const {
+    if (!mem_table_ || !out || len == 0) return false;
+    uint64_t cur = gpa;
+    size_t rem = len;
+    uint32_t hops = 0;
+    while (rem > 0 && hops++ < kVhostUserMaxMemSlots + 1) {
+      bool found = false;
+      for (const auto &r : *mem_table_) {
+        if (cur >= r->guest_phys_addr &&
+            cur - r->guest_phys_addr < r->memory_size) {
+          uint64_t off = cur - r->guest_phys_addr;
+          size_t avail = static_cast<size_t>(
+              std::min<uint64_t>(rem, r->memory_size - off));
+          struct iovec iv {
+            r->host_va + r->mmap_offset + off, avail
+          };
+          out->push_back(iv);
+          cur += avail;
+          rem -= avail;
+          found = true;
+          break;
+        }
+      }
+      if (!found) return false;
+    }
+    return rem == 0;
   }
 
   uint8_t *translate_uva_locked(uint64_t uva, size_t len) const {
@@ -2448,15 +2538,9 @@ class VhostUserFsTransport {
           bool is_write = (sd.flags & kVirtqDescFWrite) != 0;
           if (!is_write && seen_write) return false;
           if (is_write) seen_write = true;
-          uint8_t *hva = translate_gpa_locked(sd.addr, sd.len);
-          if (!hva) return false;
-          struct iovec iv {
-            hva, sd.len
-          };
-          if (is_write) {
-            out_iovs->push_back(iv);
-          } else {
-            in_iovs->push_back(iv);
+          if (!append_gpa_iovs_locked(sd.addr, sd.len,
+                                      is_write ? out_iovs : in_iovs)) {
+            return false;
           }
           if ((sd.flags & kVirtqDescFNext) == 0) break;
           if (shops >= sub_num) return false;  // Cycle in indirect table!
@@ -2467,15 +2551,9 @@ class VhostUserFsTransport {
         bool is_write = (d.flags & kVirtqDescFWrite) != 0;
         if (!is_write && seen_write) return false;
         if (is_write) seen_write = true;
-        uint8_t *hva = translate_gpa_locked(d.addr, d.len);
-        if (!hva) return false;
-        struct iovec iv {
-          hva, d.len
-        };
-        if (is_write) {
-          out_iovs->push_back(iv);
-        } else {
-          in_iovs->push_back(iv);
+        if (!append_gpa_iovs_locked(d.addr, d.len,
+                                    is_write ? out_iovs : in_iovs)) {
+          return false;
         }
       }
       if ((d.flags & kVirtqDescFNext) == 0) return true;
@@ -2512,11 +2590,26 @@ class VhostUserFsTransport {
                                 uint16_t old_used, uint16_t new_used,
                                 bool ev_idx) {
     if (vr.call_fd < 0) return;
+    // P37-19: Track signalled_used (with first-IRQ guarantee & wraparound
+    // invalidation) matching Virtio spec / libvhost-user!
     bool need_irq = true;
-    if (ev_idx && used_event_ptr) {
+    uint16_t eff_old = old_used;
+    bool force_first = !vr.signalled_used_valid;
+    if (!force_first) {
+      if (static_cast<uint16_t>(new_used - vr.signalled_used) <
+          static_cast<uint16_t>(0x8000u)) {
+        eff_old = vr.signalled_used;
+      } else {
+        vr.signalled_used_valid = false;
+        force_first = true;
+      }
+    }
+    if (force_first) {
+      need_irq = true;
+    } else if (ev_idx && used_event_ptr) {
       std::atomic_thread_fence(std::memory_order_seq_cst);
       uint16_t used_event = __atomic_load_n(used_event_ptr, __ATOMIC_ACQUIRE);
-      need_irq = vring_need_event(used_event, new_used, old_used);
+      need_irq = vring_need_event(used_event, new_used, eff_old);
     } else {
       std::atomic_thread_fence(std::memory_order_seq_cst);
       uint16_t aflags = __atomic_load_n(&avail_hdr->flags, __ATOMIC_ACQUIRE);
@@ -2529,6 +2622,8 @@ class VhostUserFsTransport {
     uint64_t one = 1;
     ssize_t wn = ::write(vr.call_fd, &one, sizeof(one));
     if (wn == static_cast<ssize_t>(sizeof(one))) {
+      vr.signalled_used = new_used;
+      vr.signalled_used_valid = true;
       call_signals_.fetch_add(1, std::memory_order_relaxed);
     }
   }
@@ -3016,7 +3111,16 @@ class VhostUserFsTransport {
     do {
       n = ::sendmsg(sock_fd, &msg, MSG_NOSIGNAL);
     } while (n < 0 && errno == EINTR);
-    return n == static_cast<ssize_t>(buf.size());
+    if (n <= 0) return false;
+    size_t sent = static_cast<size_t>(n);
+    while (sent < buf.size()) {
+      ssize_t rem = ::send(sock_fd, buf.data() + sent, buf.size() - sent,
+                           MSG_NOSIGNAL);
+      if (rem < 0 && errno == EINTR) continue;
+      if (rem <= 0) return false;
+      sent += static_cast<size_t>(rem);
+    }
+    return true;
   }
 
  public:

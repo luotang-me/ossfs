@@ -280,7 +280,8 @@ class OssWriter : public IWriter {
   void drop_post_write_caches(bool data_lost, std::string_view path);
   bool flush_pending_access_acl(const std::string &path,
                                 bool apply_mtime = false,
-                                int64_t pending_mtime_ms = -1);
+                                int64_t pending_mtime_ms = -1,
+                                int *err_out = nullptr);
 
   OssFs *fs_ = nullptr;
   FileInode *inode_ = nullptr;
@@ -558,25 +559,29 @@ void OssWriter::drop_post_write_caches(bool data_lost, std::string_view path) {
 
 bool OssWriter::flush_pending_access_acl(const std::string &path,
                                          bool apply_mtime,
-                                         int64_t pending_mtime_ms) {
+                                         int64_t pending_mtime_ms,
+                                         int *err_out) {
+  if (err_out) *err_out = 0;
   if (!fs_->is_cloud_drive_mode()) return false;
   inode_->pending_create = false;
-  // P23 (P0-8) + P34-2: Coalesce all deferred chmod/chown/mtime/xattr/ACL
-  // mutations into ONE single `batch_set_meta()` RPC (eliminating up to 5x
-  // serial S3 CopyObject self-copies and duplicate set_permission calls!).
+  // P23 (P0-8) + P34-2 + P37-2: Snapshot deferred chmod/chown/mtime/atime/
+  // xattr/ACL mutations WITHOUT clearing flags before RPC succeeds so transient
+  // errors never permanently drop POSIX attributes.
   const bool need_mode = inode_->has_pending_mode;
-  inode_->has_pending_mode = false;
   const int oflags = inode_->has_pending_owner ? inode_->pending_owner_flags : 0;
-  inode_->has_pending_owner = false;
-  inode_->pending_owner_flags = 0;
-  auto xattr_ops = std::move(inode_->pending_xattr_ops);
-  inode_->pending_xattr_ops.clear();
-  std::string acl = std::move(inode_->pending_access_acl);
-  inode_->pending_access_acl.clear();
+  const bool need_atime = inode_->has_pending_atime;
+  const int64_t pending_atime_ms = inode_->pending_atime_ms;
+  const auto xattr_ops = inode_->pending_xattr_ops;
+  const std::string acl = inode_->pending_access_acl;
 
   const bool has_any_non_mtime =
-      need_mode || oflags != 0 || !xattr_ops.empty() || !acl.empty();
+      need_mode || oflags != 0 || need_atime || !xattr_ops.empty() ||
+      !acl.empty();
   if (!has_any_non_mtime && !apply_mtime) return false;
+
+  auto is_benign_unsupported = [](int rc) {
+    return rc == -ENOSYS || rc == -ENOTSUP || rc == -EOPNOTSUPP;
+  };
 
   IObjStore::BatchMetaUpdate upd;
   if (need_mode || (!acl.empty() &&
@@ -591,16 +596,24 @@ bool OssWriter::flush_pending_access_acl(const std::string &path,
     upd.gid = inode_->get_gid();
     upd.owner_flags = oflags;
   }
-  if (apply_mtime) {
+  if (apply_mtime || need_atime) {
     upd.has_times = true;
-    upd.mtime_ms = pending_mtime_ms;
-    upd.atime_ms = pending_mtime_ms;
+    upd.mtime_ms = apply_mtime ? pending_mtime_ms : -1;
+    upd.atime_ms = need_atime ? pending_atime_ms : (apply_mtime ? pending_mtime_ms : 0);
   }
+  std::map<std::string, std::pair<bool, std::string>> coalesced_xattrs;
   for (const auto &op : xattr_ops) {
     if (op.is_remove) {
-      upd.xattr_removes.push_back(op.name);
+      coalesced_xattrs[op.name] = {true, std::string()};
     } else {
-      upd.xattr_sets.emplace_back(op.name, op.value);
+      coalesced_xattrs[op.name] = {false, op.value};
+    }
+  }
+  for (const auto &[k, vr] : coalesced_xattrs) {
+    if (vr.first) {
+      upd.xattr_removes.push_back(k);
+    } else {
+      upd.xattr_sets.emplace_back(k, vr.second);
     }
   }
   if (!acl.empty()) {
@@ -616,6 +629,12 @@ bool OssWriter::flush_pending_access_acl(const std::string &path,
 
   int br = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, batch_set_meta, path, upd);
   if (br == 0) {
+    inode_->has_pending_mode = false;
+    inode_->has_pending_owner = false;
+    inode_->pending_owner_flags = 0;
+    inode_->has_pending_atime = false;
+    inode_->pending_xattr_ops.clear();
+    inode_->pending_access_acl.clear();
     if (!xattr_ops.empty()) {
       fs_->xattr_cache_.invalidate_node(inode_->nodeid);
     }
@@ -627,74 +646,114 @@ bool OssWriter::flush_pending_access_acl(const std::string &path,
                                   "system.posix_acl_access", acl, xttl_ms);
     }
     if (apply_mtime) {
-      struct timespec ts {
-        static_cast<time_t>(pending_mtime_ms / 1000),
-            static_cast<long>((pending_mtime_ms % 1000) * 1000000LL)
-      };
+      struct timespec ts = (inode_->pending_mtime_ts.tv_sec > 0)
+                               ? inode_->pending_mtime_ts
+                               : timespec{
+                                     static_cast<time_t>(pending_mtime_ms / 1000),
+                                     static_cast<long>((pending_mtime_ms % 1000) *
+                                                       1000000LL)};
       inode_->set_mtime(ts);
+    }
+    if (need_atime) {
+      struct timespec ats =
+          (inode_->pending_atime_ts.tv_sec > 0)
+              ? inode_->pending_atime_ts
+              : timespec{static_cast<time_t>(pending_atime_ms / 1000),
+                         static_cast<long>((pending_atime_ms % 1000) * 1000000LL)};
+      inode_->ensure_posix_ext();
+      inode_->set_atime(ats);
     }
     return apply_mtime;
   }
-  if (br != -ENOSYS && br != -ENOTSUP && br != -EOPNOTSUPP) {
-    LOG_WARN("batch_set_meta failed after flush: `, err ` (falling back)",
-             path, br);
+  if (!is_benign_unsupported(br)) {
+    LOG_WARN("batch_set_meta failed after flush: `, err `", path, br);
+    if (err_out) *err_out = br;
+    return false;
   }
 
   // Fallback for non-S3 CloudDrive backends without batch_set_meta:
+  int first_err = 0;
   if (need_mode) {
     mode_t eff_mode = inode_->get_mode() & 07777;
     int pr = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, set_permission, path, eff_mode);
-    if (pr < 0 && pr != -ENOSYS && pr != -ENOTSUP && pr != -EOPNOTSUPP) {
+    if (pr == 0 || is_benign_unsupported(pr)) {
+      inode_->has_pending_mode = false;
+    } else {
       LOG_WARN("deferred set_permission failed after flush: `, err `", path, pr);
+      if (first_err == 0) first_err = pr;
     }
   }
   if (oflags != 0) {
     int orr = PERFORM_BACKGROUND_OBJ_REQUEST(
         fs_, set_owner, path, inode_->get_uid(), inode_->get_gid(), oflags);
-    if (orr < 0 && orr != -ENOSYS && orr != -ENOTSUP && orr != -EOPNOTSUPP) {
+    if (orr == 0 || is_benign_unsupported(orr)) {
+      inode_->has_pending_owner = false;
+      inode_->pending_owner_flags = 0;
+    } else {
       LOG_WARN("deferred set_owner failed after flush: `, err `", path, orr);
+      if (first_err == 0) first_err = orr;
     }
   }
   if (!xattr_ops.empty()) {
+    std::vector<FileInode::PendingXattrOp> remaining_xattrs;
     for (const auto &op : xattr_ops) {
       if (op.is_remove) {
         int rr = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, remove_xattr, path,
                                                 op.name.c_str());
-        if (rr < 0 && rr != -ENODATA && rr != -ENOSYS && rr != -ENOTSUP) {
+        if (rr < 0 && rr != -ENODATA && !is_benign_unsupported(rr)) {
           LOG_WARN("deferred remove_xattr(`) failed after flush: `, err `",
                    op.name, path, rr);
+          remaining_xattrs.push_back(op);
+          if (first_err == 0) first_err = rr;
         }
       } else {
         int sr = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, set_xattr, path,
                                                 op.name.c_str(), op.value.data(),
                                                 op.value.size(), 0);
-        if (sr < 0 && sr != -ENOSYS && sr != -ENOTSUP) {
+        if (sr < 0 && !is_benign_unsupported(sr)) {
           LOG_WARN("deferred set_xattr(`) failed after flush: `, err `",
                    op.name, path, sr);
+          remaining_xattrs.push_back(op);
+          if (first_err == 0) first_err = sr;
         }
       }
     }
+    inode_->pending_xattr_ops = std::move(remaining_xattrs);
     fs_->xattr_cache_.invalidate_node(inode_->nodeid);
   }
   if (!acl.empty()) {
     int ar = PERFORM_BACKGROUND_OBJ_REQUEST(
         fs_, set_xattr, path, "system.posix_acl_access", acl.data(), acl.size(),
         0);
-    if (ar < 0 && ar != -ENOSYS && ar != -ENOTSUP) {
+    if (ar < 0 && !is_benign_unsupported(ar)) {
       LOG_WARN("deferred set_xattr(posix_acl_access) failed after flush: `, err `",
                path, ar);
-    } else if (ar == 0) {
-      mode_t eff_mode = inode_->get_mode() & 07777;
-      if (!need_mode && (inode_->has_explicit_mode() || eff_mode != 0)) {
-        (void)PERFORM_BACKGROUND_OBJ_REQUEST(fs_, set_permission, path, eff_mode);
+      if (first_err == 0) first_err = ar;
+    } else {
+      inode_->pending_access_acl.clear();
+      if (ar == 0) {
+        mode_t eff_mode = inode_->get_mode() & 07777;
+        if (!need_mode && (inode_->has_explicit_mode() || eff_mode != 0)) {
+          (void)PERFORM_BACKGROUND_OBJ_REQUEST(fs_, set_permission, path, eff_mode);
+        }
+        inode_->clear_xattr_empty_hints();
+        const uint64_t xttl_ms =
+            std::max<uint64_t>(fs_->options_.attr_timeout, 5ULL) * 1000ULL;
+        fs_->xattr_cache_.put_value(inode_->nodeid, inode_->current_object_epoch(),
+                                    "system.posix_acl_access", acl, xttl_ms);
       }
-      inode_->clear_xattr_empty_hints();
-      const uint64_t xttl_ms =
-          std::max<uint64_t>(fs_->options_.attr_timeout, 5ULL) * 1000ULL;
-      fs_->xattr_cache_.put_value(inode_->nodeid, inode_->current_object_epoch(),
-                                  "system.posix_acl_access", acl, xttl_ms);
     }
   }
+  if (need_atime && !apply_mtime) {
+    int atr = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, set_times, path, -1,
+                                             pending_atime_ms);
+    if (atr == 0 || is_benign_unsupported(atr)) {
+      inode_->has_pending_atime = false;
+    } else if (first_err == 0) {
+      first_err = atr;
+    }
+  }
+  if (err_out) *err_out = first_err;
   return false;
 }
 
@@ -713,25 +772,36 @@ int OssSeqWriter::flush() {
   bool apply_mtime =
       (r == 0 && fs_->is_cloud_drive_mode() && inode_->has_pending_mtime);
   int64_t pending_ms = inode_->pending_mtime_ms;
-  inode_->has_pending_mtime = false;
+  struct timespec pending_ts = inode_->pending_mtime_ts;
   mark_clean(/*data_lost=*/r < 0);
   bool mtime_applied = false;
+  int meta_err = 0;
   if (r == 0) {
-    mtime_applied =
-        flush_pending_access_acl(upload_path_, apply_mtime, pending_ms);
+    mtime_applied = flush_pending_access_acl(upload_path_, apply_mtime,
+                                             pending_ms, &meta_err);
+    if (mtime_applied) {
+      inode_->has_pending_mtime = false;
+    }
   }
-  if (apply_mtime && !mtime_applied) {
-    int tr = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, set_times, upload_path_,
-                                            pending_ms, pending_ms);
-    if (tr < 0 && tr != -ENOSYS && tr != -ENOTSUP) {
-      LOG_WARN("deferred set_times failed after seq flush: `, err `",
-               upload_path_, tr);
-    } else if (tr == 0) {
-      struct timespec ts {
-        static_cast<time_t>(pending_ms / 1000),
-            static_cast<long>((pending_ms % 1000) * 1000000LL)
-      };
-      inode_->set_mtime(ts);
+  if (apply_mtime) {
+    if (!mtime_applied && meta_err == 0) {
+      int tr = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, set_times, upload_path_,
+                                              pending_ms, pending_ms);
+      if (tr < 0 && tr != -ENOSYS && tr != -ENOTSUP && tr != -EOPNOTSUPP) {
+        LOG_WARN("deferred set_times failed after seq flush: `, err `",
+                 upload_path_, tr);
+        meta_err = tr;
+      } else {
+        inode_->has_pending_mtime = false;
+        if (tr == 0) {
+          struct timespec ts =
+              (pending_ts.tv_sec > 0)
+                  ? pending_ts
+                  : timespec{static_cast<time_t>(pending_ms / 1000),
+                             static_cast<long>((pending_ms % 1000) * 1000000LL)};
+          inode_->set_mtime(ts);
+        }
+      }
     }
   } else if (r == 0) {
     // P17 (P0-8): Ensure post-write flush updates mtime to now rather than
@@ -740,7 +810,7 @@ int OssSeqWriter::flush() {
     clock_gettime(CLOCK_REALTIME, &now);
     inode_->set_mtime(now);
   }
-  return r;
+  return r != 0 ? r : meta_err;
 }
 
 int OssSeqWriter::check_writing_permission() {
@@ -1682,6 +1752,14 @@ int OssRandomWriter::open() {
 
     if (open_flags_ & O_TRUNC) {
       abort_active_stream();
+      // P37-1: Cancel & drain any active background pre-upload session and bump
+      // part_versions BEFORE truncating staging_fd so pre-truncate ETags can
+      // never be resurrected by a subsequent sparse write or flush_multipart().
+      if (!inode_->rw_ctx->reset_preupload_session(30000)) {
+        LOG_ERROR("O_TRUNC timed out draining preupload_session: nodeid `",
+                  inode_->nodeid);
+        return -EBUSY;
+      }
       inode_->rw_ctx->stream_buf.clear();
       inode_->rw_ctx->stream_written = 0;
       inode_->rw_ctx->stream_known_total = 0;
@@ -1697,6 +1775,8 @@ int OssRandomWriter::open() {
         return r;
       }
       inode_->rw_ctx->chunks.clear();
+      inode_->has_pending_mtime = false;
+      inode_->has_pending_atime = false;
     } else if (open_flags_ != 0 && inode_->rw_ctx->stream_eligible &&
                inode_->rw_ctx->stream_ctx == nullptr) {
       // A second real writer opened this inode (open_flags_ == 0 is reserved
@@ -2115,8 +2195,12 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
                 mpu_ptr, static_cast<int>(p));
           }
         }
-        (void)inode_->rw_ctx->preupload_session->wait_parts_range_inflight(
-            first_p, last_p, 5000);
+        if (!inode_->rw_ctx->preupload_session->wait_parts_range_inflight(
+                first_p, last_p, 30000)) {
+          LOG_WARN("pwrite rewrite barrier timed out waiting on parts `..`",
+                   first_p, last_p);
+          return -EBUSY;
+        }
       }
     }
   }
@@ -2204,12 +2288,13 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
       if (total_full_parts > kMaxS3MultipartParts ||
           last_p > kMaxS3MultipartParts) {
         if (inode_->rw_ctx->preupload_session) {
-          // P29 (NEW-P0-11): Wait for in-flight pre-upload tasks using the
-          // shared staging FD to exit before resetting the session.
-          (void)inode_->rw_ctx->preupload_session->cancel_and_wait_inflight(
-              5000);
-          inode_->rw_ctx->preupload_session.reset();
-          inode_->rw_ctx->preupload_submitted_parts.clear();
+          // P29 (NEW-P0-11) + P37-1: Wait for in-flight pre-upload tasks using
+          // the shared staging FD to exit before resetting the session.
+          if (inode_->rw_ctx->preupload_session->cancel_and_wait_inflight(
+                  30000)) {
+            inode_->rw_ctx->preupload_session.reset();
+            inode_->rw_ctx->preupload_submitted_parts.clear();
+          }
         }
       } else if (total_full_parts >= 3 &&
                  inode_->rw_ctx->chunks.is_range_fully_dirty(0, 3 * part_sz) &&
@@ -2225,6 +2310,9 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
             fs_->is_cloud_drive_mode() && probe_store &&
             probe_store->supports_multipart_upload_copy() &&
             !fs_->options_.enable_crc64;
+        const bool newly_activated_preupload =
+            (inode_->rw_ctx->preupload_session == nullptr &&
+             inode_->rw_ctx->preupload_submitted_parts.empty());
         if (can_real_preupload && !inode_->rw_ctx->preupload_session) {
           int sfd = ::fcntl(staging_fd, F_DUPFD_CLOEXEC, 0);
           if (sfd >= 0) {
@@ -2258,7 +2346,13 @@ ssize_t OssRandomWriter::pwrite(size_t count, off_t offset, const void *buf,
           }
         }
 
-        for (uint32_t p = first_p; p <= last_p && p <= total_full_parts; ++p) {
+        // P38-2 (TosFuse part.cc:7797): When crossing the 3-full-part threshold
+        // for the first time, enqueue parts 1..last_p (not just last_p) so
+        // parts 1 and 2 are pre-uploaded immediately rather than deferred to flush.
+        const uint32_t submit_begin =
+            newly_activated_preupload ? 1u : first_p;
+        for (uint32_t p = submit_begin; p <= last_p && p <= total_full_parts;
+             ++p) {
           uint64_t pb = static_cast<uint64_t>(p - 1) * part_sz;
           uint64_t pe = pb + part_sz;
           if (inode_->rw_ctx->preupload_submitted_parts.count(p) == 0 &&
@@ -2550,29 +2644,40 @@ int OssRandomWriter::flush() {
     bool apply_mtime =
         (fs_->is_cloud_drive_mode() && inode_->has_pending_mtime);
     int64_t pending_ms = inode_->pending_mtime_ms;
-    inode_->has_pending_mtime = false;
+    struct timespec pending_ts = inode_->pending_mtime_ts;
     mark_clean();
-    bool mtime_applied =
-        flush_pending_access_acl(ctx->upload_path, apply_mtime, pending_ms);
-    if (apply_mtime && !mtime_applied) {
-      int tr = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, set_times, ctx->upload_path,
-                                              pending_ms, pending_ms);
-      if (tr < 0 && tr != -ENOSYS && tr != -ENOTSUP) {
-        LOG_WARN("deferred set_times failed after streaming flush: `, err `",
-                 ctx->upload_path, tr);
-      } else if (tr == 0) {
-        struct timespec ts {
-          static_cast<time_t>(pending_ms / 1000),
-              static_cast<long>((pending_ms % 1000) * 1000000LL)
-        };
-        inode_->set_mtime(ts);
+    int meta_err = 0;
+    bool mtime_applied = flush_pending_access_acl(ctx->upload_path, apply_mtime,
+                                                  pending_ms, &meta_err);
+    if (mtime_applied) {
+      inode_->has_pending_mtime = false;
+    }
+    if (apply_mtime) {
+      if (!mtime_applied && meta_err == 0) {
+        int tr = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, set_times, ctx->upload_path,
+                                                pending_ms, pending_ms);
+        if (tr < 0 && tr != -ENOSYS && tr != -ENOTSUP && tr != -EOPNOTSUPP) {
+          LOG_WARN("deferred set_times failed after streaming flush: `, err `",
+                   ctx->upload_path, tr);
+          meta_err = tr;
+        } else {
+          inode_->has_pending_mtime = false;
+          if (tr == 0) {
+            struct timespec ts =
+                (pending_ts.tv_sec > 0)
+                    ? pending_ts
+                    : timespec{static_cast<time_t>(pending_ms / 1000),
+                               static_cast<long>((pending_ms % 1000) * 1000000LL)};
+            inode_->set_mtime(ts);
+          }
+        }
       }
     } else {
       struct timespec now {};
       clock_gettime(CLOCK_REALTIME, &now);
       inode_->set_mtime(now);
     }
-    return 0;
+    return meta_err;
   }
   const bool can_multipart =
       !fs_->is_cloud_drive_mode() ||
@@ -2598,6 +2703,12 @@ int OssRandomWriter::flush() {
 
   inode_->rw_ctx->chunks.clear();
   inode_->rw_ctx->remote_size = file_size;
+  // P38-2: Clear submitted pre-upload tracking & advance upload generation
+  // after flush so subsequent writes on this open file can pre-upload again.
+  inode_->rw_ctx->preupload_submitted_parts.clear();
+  if (inode_->rw_ctx->part_versions) {
+    inode_->rw_ctx->part_versions->bump_upload_generation();
+  }
 
   // Data is durable in OSS now, so the staging blocks are dead: reads route to
   // OSS once chunks are clean, and a later partial write re-fetches via
@@ -2623,29 +2734,41 @@ int OssRandomWriter::flush() {
 
   bool apply_mtime = (fs_->is_cloud_drive_mode() && inode_->has_pending_mtime);
   int64_t pending_ms = inode_->pending_mtime_ms;
-  inode_->has_pending_mtime = false;
+  struct timespec pending_ts = inode_->pending_mtime_ts;
   mark_clean();
+  int meta_err = 0;
   bool mtime_applied = flush_pending_access_acl(inode_->rw_ctx->upload_path,
-                                                apply_mtime, pending_ms);
-  if (apply_mtime && !mtime_applied) {
-    int tr = PERFORM_BACKGROUND_OBJ_REQUEST(
-        fs_, set_times, inode_->rw_ctx->upload_path, pending_ms, pending_ms);
-    if (tr < 0 && tr != -ENOSYS && tr != -ENOTSUP) {
-      LOG_WARN("deferred set_times failed after random flush: `, err `",
-               inode_->rw_ctx->upload_path, tr);
-    } else if (tr == 0) {
-      struct timespec ts {
-        static_cast<time_t>(pending_ms / 1000),
-            static_cast<long>((pending_ms % 1000) * 1000000LL)
-      };
-      inode_->set_mtime(ts);
+                                                apply_mtime, pending_ms,
+                                                &meta_err);
+  if (mtime_applied) {
+    inode_->has_pending_mtime = false;
+  }
+  if (apply_mtime) {
+    if (!mtime_applied && meta_err == 0) {
+      int tr = PERFORM_BACKGROUND_OBJ_REQUEST(
+          fs_, set_times, inode_->rw_ctx->upload_path, pending_ms, pending_ms);
+      if (tr < 0 && tr != -ENOSYS && tr != -ENOTSUP && tr != -EOPNOTSUPP) {
+        LOG_WARN("deferred set_times failed after random flush: `, err `",
+                 inode_->rw_ctx->upload_path, tr);
+        meta_err = tr;
+      } else {
+        inode_->has_pending_mtime = false;
+        if (tr == 0) {
+          struct timespec ts =
+              (pending_ts.tv_sec > 0)
+                  ? pending_ts
+                  : timespec{static_cast<time_t>(pending_ms / 1000),
+                             static_cast<long>((pending_ms % 1000) * 1000000LL)};
+          inode_->set_mtime(ts);
+        }
+      }
     }
   } else {
     struct timespec now {};
     clock_gettime(CLOCK_REALTIME, &now);
     inode_->set_mtime(now);
   }
-  return 0;
+  return meta_err;
 }
 
 bool OssRandomWriter::get_is_dirty() {
@@ -2862,16 +2985,13 @@ int OssRandomWriter::truncate(uint64_t new_size) {
     }
   }
 
-  // P29 (NEW-P0-11): Cancel & drain in-flight background pre-upload tasks
-  // BEFORE calling `::ftruncate(ctx->staging_fd, ...)` so no background
-  // `upload_part_from_fd` reads truncated/zeroed bytes from the shared staging FD!
-  if (ctx->part_versions) {
-    ctx->part_versions->bump_upload_generation();
-  }
-  ctx->preupload_submitted_parts.clear();
-  if (ctx->preupload_session) {
-    (void)ctx->preupload_session->cancel_and_wait_inflight(5000);
-    ctx->preupload_session.reset();
+  // P29 (NEW-P0-11) + P37-1: Cancel & drain in-flight background pre-upload
+  // tasks BEFORE calling `::ftruncate(ctx->staging_fd, ...)`; never ignore
+  // barrier timeout!
+  if (!ctx->reset_preupload_session(30000)) {
+    LOG_ERROR("truncate timed out draining preupload_session: nodeid `",
+              inode_->nodeid);
+    return -EBUSY;
   }
 
   int64_t old_bytes = ctx->staging_disk_bytes;
@@ -2895,6 +3015,8 @@ int OssRandomWriter::truncate(uint64_t new_size) {
 
   struct timespec now;
   clock_gettime(CLOCK_REALTIME, &now);
+  // P37-2: Truncate supersedes any earlier deferred utimensat mtime.
+  inode_->has_pending_mtime = false;
   // The etag stays valid until flush lands the deferred truncate.
   inode_->update_attr(new_size, now);
 
@@ -3042,10 +3164,11 @@ int OssRandomWriter::fallocate_mode(int mode, off_t offset, off_t length) {
     const uint64_t new_sz = (!keep_size && end > old_size) ? end : old_size;
     if (zero_or_punch ||
         (pre_part_sz > 0 && (new_sz / pre_part_sz) > kMaxS3MultipartParts)) {
-      if (ctx->part_versions) ctx->part_versions->bump_upload_generation();
-      (void)ctx->preupload_session->cancel_and_wait_inflight(5000);
-      ctx->preupload_session.reset();
-      ctx->preupload_submitted_parts.clear();
+      if (!ctx->reset_preupload_session(30000)) {
+        LOG_ERROR("fallocate timed out draining preupload_session: nodeid `",
+                  inode_->nodeid);
+        return -EBUSY;
+      }
     }
   }
 
@@ -3109,9 +3232,11 @@ int OssRandomWriter::fallocate_mode(int mode, off_t offset, off_t length) {
       const uint64_t new_sz = (!keep_size && end > old_size) ? end : old_size;
       if (zero_or_punch || (new_sz / part_sz) > kMaxS3MultipartParts ||
           last_p > kMaxS3MultipartParts) {
-        (void)ctx->preupload_session->cancel_and_wait_inflight(5000);
-        ctx->preupload_session.reset();
-        ctx->preupload_submitted_parts.clear();
+        if (!ctx->reset_preupload_session(30000)) {
+          LOG_ERROR("fallocate post-op timed out draining preupload_session: `",
+                    inode_->nodeid);
+          return -EBUSY;
+        }
       }
     }
   }

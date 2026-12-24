@@ -23,6 +23,9 @@ option(ENABLE_ASAN "Build with address sanitizer" OFF)
 option(ENABLE_TSAN "Build with thread sanitizer" OFF)
 option(ENABLE_UBSAN "Build with undefined behavior sanitizer" OFF)
 option(ENABLE_CCACHE "Use ccache compiler launcher when available" OFF)
+option(ENABLE_HARDENING "Enable security hardening compiler/linker flags" ON)
+option(ENABLE_LTO "Enable Link-Time Optimization (LTO)" OFF)
+option(ENABLE_FUZZERS "Build libFuzzer targets (requires Clang)" OFF)
 option(SEPARATE_DEBUG_SYMBOLS "Separate debug symbols" OFF)
 
 # P31: Optional ccache launcher + bounded ExternalProject build parallelism (-j16)
@@ -139,7 +142,9 @@ if (ENABLE_UBSAN)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer")
   set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=undefined")
   set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fsanitize=undefined")
-  set(_PHOTON_EXTRA_CXX_FLAGS "${_PHOTON_EXTRA_CXX_FLAGS} -fsanitize=undefined -fno-sanitize-recover=all")
+  # Third-party PhotonLibOS crc.cpp (ARM64 load_small) & headers.h perform
+  # intentional unaligned loads; keep full alignment UBSan on all ossfs2 TUs.
+  set(_PHOTON_EXTRA_CXX_FLAGS "${_PHOTON_EXTRA_CXX_FLAGS} -fsanitize=undefined -fno-sanitize=alignment -fno-sanitize-recover=all")
 endif ()
 
 set(_OSSFS_STDLIB_LINK_FLAGS -static-libgcc -static-libstdc++)
@@ -505,6 +510,46 @@ target_compile_definitions(ossfs2 PRIVATE
   OSSFS_VERSION_ID=${OSSFS_VERSION_ID})
 target_link_options(ossfs2 PRIVATE
   -Wl,--gc-sections -Wl,--as-needed)
+
+# P40-2: Security hardening flags (`ENABLE_HARDENING=ON`) and optional LTO
+# (`ENABLE_LTO=ON`). `_FORTIFY_SOURCE=2` is applied strictly to optimized
+# non-sanitizer production targets (and explicitly excluded from `ossfs2_bypass`).
+if (ENABLE_HARDENING)
+  set(_OSSFS_HARDEN_COMPILE -fstack-protector-strong)
+  if (NOT (CMAKE_BUILD_TYPE STREQUAL "Debug") AND NOT ENABLE_ASAN AND NOT ENABLE_UBSAN AND NOT ENABLE_TSAN)
+    list(APPEND _OSSFS_HARDEN_COMPILE -D_FORTIFY_SOURCE=2)
+  endif()
+  target_compile_options(ossfs2_common PRIVATE ${_OSSFS_HARDEN_COMPILE})
+  target_compile_options(ossfs2 PRIVATE ${_OSSFS_HARDEN_COMPILE} -fPIE)
+  target_link_options(ossfs2 PRIVATE
+    -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
+endif()
+if (ENABLE_LTO)
+  target_compile_options(ossfs2_common PRIVATE -flto)
+  target_compile_options(ossfs2 PRIVATE -flto)
+  target_link_options(ossfs2 PRIVATE -flto)
+endif()
+
+# P39-5: Pre-exec THP-disable launcher (`ossfs2-prctl-exec`)
+add_executable(ossfs2-prctl-exec tools/ossfs2_prctl_exec.c)
+target_compile_options(ossfs2-prctl-exec PRIVATE -Wall -Wextra -Werror)
+if (ENABLE_HARDENING)
+  target_compile_options(ossfs2-prctl-exec PRIVATE -fstack-protector-strong -fPIE)
+  target_link_options(ossfs2-prctl-exec PRIVATE
+    -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
+endif()
+install(TARGETS ossfs2-prctl-exec RUNTIME DESTINATION /usr/local/bin COMPONENT main)
+
+# P40-3: Optional libFuzzer targets (`-DENABLE_FUZZERS=ON`, Clang)
+if (ENABLE_FUZZERS)
+  foreach(_fuzzer fuzz_s3_xml fuzz_cred_json fuzz_uds_frame fuzz_http_date)
+    add_executable(${_fuzzer} test/fuzz/${_fuzzer}.cpp)
+    target_compile_options(${_fuzzer} PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+    target_link_options(${_fuzzer} PRIVATE -fsanitize=fuzzer,address,undefined)
+    target_link_libraries(${_fuzzer} PRIVATE ossfs2_common ${static_deps}
+      ${LIBFUSE_LIBRARIES} ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS} z rt dl pthread)
+  endforeach()
+endif()
 
 target_link_libraries(ossfs2 ossfs2_common ${static_deps} ${LIBFUSE_LIBRARIES}
   ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS} z rt dl pthread ${_OSSFS_STDLIB_LINK_FLAGS}

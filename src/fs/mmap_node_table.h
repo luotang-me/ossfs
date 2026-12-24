@@ -226,7 +226,21 @@ class ThreeTierNamePool {
     size_t new_slots = tier.live_slots;
     tier.owners.resize(new_slots);
     tier.lengths.resize(new_slots);
-    tier.storage.resize(new_slots * tier.slot_bytes);
+    const size_t new_byte_len = new_slots * tier.slot_bytes;
+    // P39-5: Advise kernel to release dead anonymous pages via MADV_DONTNEED
+    // on page-aligned freed tails before shrinking container capacity.
+    if (tier.storage.capacity() > new_byte_len) {
+      const long psz_raw = ::sysconf(_SC_PAGESIZE);
+      const size_t psz = (psz_raw > 0) ? static_cast<size_t>(psz_raw) : 4096ULL;
+      uintptr_t base_addr = reinterpret_cast<uintptr_t>(tier.storage.data());
+      uintptr_t tail_start = (base_addr + new_byte_len + psz - 1) & ~(psz - 1);
+      uintptr_t tail_end = (base_addr + tier.storage.capacity()) & ~(psz - 1);
+      if (tail_end > tail_start) {
+        (void)::madvise(reinterpret_cast<void *>(tail_start),
+                        tail_end - tail_start, MADV_DONTNEED);
+      }
+    }
+    tier.storage.resize(new_byte_len);
     tier.owners.shrink_to_fit();
     tier.lengths.shrink_to_fit();
     tier.storage.shrink_to_fit();
@@ -463,9 +477,9 @@ class MmapNodeTable {
     uint64_t slot_capacity = 0;
     uint64_t active_nodes = 0;
     uint64_t next_nodeid = 2;
+    uint64_t checkpoint_lsn = 0;
     uint32_t crc32 = 0;
     uint32_t pad = 0;
-    uint64_t checkpoint_lsn = 0;
 
     uint32_t compute_crc() const {
       return p32_crc::crc32_ieee(this, offsetof(SuperHeader, crc32));
@@ -572,6 +586,7 @@ class MmapNodeTable {
                       const std::string &wal_path,
                       size_t initial_slots = 256,
                       size_t max_reserve_bytes = kDefaultReserveBytes) {
+    std::lock_guard<std::mutex> wlk(wal_io_mu_);
     std::lock_guard<std::mutex> lk(mu_);
     close_locked();
 
@@ -646,6 +661,18 @@ class MmapNodeTable {
     if (va_ok || vb_ok) {
       SuperHeader chosen =
           (va_ok && (!vb_ok || ha.seq >= hb.seq)) ? ha : hb;
+      // P37-23: Respect persisted page_size when reopening a table created on
+      // a host with different page size (e.g. 4K vs 64K ARM64)!
+      if (chosen.page_size >= 4096 &&
+          (chosen.page_size & (chosen.page_size - 1u)) == 0) {
+        size_t persisted_hdr =
+            align_up(kDualHeaderBytes, static_cast<size_t>(chosen.page_size));
+        if (persisted_hdr <= mapped_bytes_) {
+          header_region_bytes_ = persisted_hdr;
+          slot_capacity_ =
+              (mapped_bytes_ - header_region_bytes_) / sizeof(NodeSlot);
+        }
+      }
       header_seq_ = chosen.seq;
       next_nodeid_ = std::max<uint64_t>(2, chosen.next_nodeid);
       checkpoint_lsn_ = chosen.checkpoint_lsn;
@@ -674,6 +701,9 @@ class MmapNodeTable {
   }
 
   void close() {
+    // P37-25: Acquire wal_io_mu_ BEFORE mu_ consistently across close/upsert/
+    // remove/checkpoint so WAL fd close never races concurrent WAL writes.
+    std::lock_guard<std::mutex> wlk(wal_io_mu_);
     std::lock_guard<std::mutex> lk(mu_);
     close_locked();
   }
@@ -683,8 +713,9 @@ class MmapNodeTable {
     return fd_ >= 0 && base_ != nullptr;
   }
 
-  // P33-15: Write WAL under `wal_io_mu_` WITHOUT holding `mu_` across blocking
-  // `::write()`/`::fdatasync()`, then apply slot under `mu_`.
+  // P33-15 + P37-25: Hold `wal_io_mu_` through both WAL append AND `mu_` slot
+  // update (without holding `mu_` across WAL I/O!) so concurrent upsert/remove
+  // on the same nodeid ALWAYS commit to mmap in exact WAL LSN order!
   int upsert_node(const NodeRecord &rec, bool sync_wal = false) {
     JournalRecord jr{};
     jr.op = static_cast<uint8_t>(JournalOp::kUpsertNode);
@@ -702,14 +733,12 @@ class MmapNodeTable {
     jr.lookup_cnt = rec.lookup_cnt;
     jr.open_ref_cnt = rec.open_ref_cnt;
     jr.mode = rec.mode;
-    {
-      std::lock_guard<std::mutex> wlk(wal_io_mu_);
-      if (wal_fd_ < 0 && !base_) return -EBADF;
-      jr.lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel) + 1;
-      int wr = append_wal_record_io_locked(
-          jr, std::string_view(rec.name.data(), jr.name_len), sync_wal);
-      if (wr != 0) return wr;
-    }
+    std::lock_guard<std::mutex> wlk(wal_io_mu_);
+    if (wal_fd_ < 0 && !base_) return -EBADF;
+    jr.lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    int wr = append_wal_record_io_locked(
+        jr, std::string_view(rec.name.data(), jr.name_len), sync_wal);
+    if (wr != 0) return wr;
     std::lock_guard<std::mutex> lk(mu_);
     if (!base_ || fd_ < 0) return -EBADF;
     if (jr.lsn > current_lsn_) current_lsn_ = jr.lsn;
@@ -726,12 +755,11 @@ class MmapNodeTable {
     jr.nodeid = nodeid;
     jr.lookup_cnt = lookup_cnt;
     jr.open_ref_cnt = open_ref_cnt;
-    {
-      std::lock_guard<std::mutex> wlk(wal_io_mu_);
-      jr.lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel) + 1;
-      int wr = append_wal_record_io_locked(jr, {}, sync_wal);
-      if (wr != 0) return wr;
-    }
+    std::lock_guard<std::mutex> wlk(wal_io_mu_);
+    if (wal_fd_ < 0 && !base_) return -EBADF;
+    jr.lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    int wr = append_wal_record_io_locked(jr, {}, sync_wal);
+    if (wr != 0) return wr;
     std::lock_guard<std::mutex> lk(mu_);
     if (!base_ || fd_ < 0) return -EBADF;
     if (jr.lsn > current_lsn_) current_lsn_ = jr.lsn;
@@ -748,12 +776,11 @@ class MmapNodeTable {
     JournalRecord jr{};
     jr.op = static_cast<uint8_t>(JournalOp::kRemoveNode);
     jr.nodeid = nodeid;
-    {
-      std::lock_guard<std::mutex> wlk(wal_io_mu_);
-      jr.lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel) + 1;
-      int wr = append_wal_record_io_locked(jr, {}, sync_wal);
-      if (wr != 0) return wr;
-    }
+    std::lock_guard<std::mutex> wlk(wal_io_mu_);
+    if (wal_fd_ < 0 && !base_) return -EBADF;
+    jr.lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    int wr = append_wal_record_io_locked(jr, {}, sync_wal);
+    if (wr != 0) return wr;
     std::lock_guard<std::mutex> lk(mu_);
     if (!base_ || fd_ < 0) return -EBADF;
     if (jr.lsn > current_lsn_) current_lsn_ = jr.lsn;
@@ -947,6 +974,49 @@ class MmapNodeTable {
       s->crc32 = s->compute_crc();
     }
     return moved;
+  }
+
+  uint64_t next_nodeid() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return next_nodeid_;
+  }
+
+  // P38-5: Snapshot & iterate all occupied persisted NodeRecords so startup
+  // recovery can hydrate `global_inodes_map_` without holding `mu_` across
+  // callbacks.
+  template <typename Fn>
+  size_t for_each_node(Fn &&fn) const {
+    std::vector<NodeRecord> snap;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!base_) return 0;
+      snap.reserve(nodeid_to_slot_.size());
+      for (const auto &kv : nodeid_to_slot_) {
+        const NodeSlot *s = slot_ptr_const_locked(kv.second);
+        if ((s->flags & kFlagOccupied) == 0) continue;
+        NodeRecord rec;
+        rec.nodeid = s->nodeid;
+        rec.parent_nodeid = s->parent_nodeid;
+        rec.generation = s->generation;
+        rec.size = s->size;
+        rec.mtime_sec = s->mtime_sec;
+        rec.mtime_nsec = s->mtime_nsec;
+        rec.mode = s->mode;
+        rec.uid = s->uid;
+        rec.gid = s->gid;
+        rec.lookup_cnt = s->lookup_cnt;
+        rec.open_ref_cnt = s->open_ref_cnt;
+        rec.is_dir = (s->flags & kFlagIsDir) != 0;
+        rec.unlinked = (s->flags & kFlagUnlinked) != 0;
+        ThreeTierNamePool::Handle h{s->name_tier, s->name_slot_idx, s->name_len};
+        rec.name = h.valid() ? name_pool_.read(h) : std::string(s->inline_name);
+        snap.push_back(std::move(rec));
+      }
+    }
+    for (const auto &rec : snap) {
+      fn(rec);
+    }
+    return snap.size();
   }
 
   size_t active_nodes() const {

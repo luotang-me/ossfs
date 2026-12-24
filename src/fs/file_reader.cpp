@@ -128,7 +128,20 @@ static ssize_t read_chunks_randwrite(OssFs *fs, FileInode *inode, char *buf,
                     inode->nodeid, pos, r);
           return r;
         }
+        // P37-9: Guard against remote truncation (r == 0 or short read) to
+        // prevent infinite loop while holding inode_lock!
+        if (r == 0) {
+          LOG_WARN("read clean chunk hit unexpected EOF (remote truncated), "
+                   "nodeid `, off `, want `",
+                   inode->nodeid, pos, remote_len);
+          return -ESTALE;
+        }
         advance_read_off(static_cast<size_t>(r));
+        if (static_cast<size_t>(r) < remote_len) {
+          // Short remote read before expected remote_end: treat as remote
+          // size shrinkage / stale metadata instead of silent zero-fill.
+          return -ESTALE;
+        }
       }
       // HOLE: beyond remote_size, zero-fill. e.g. remote_size == 10 MB, and
       // attr.size == 25 MB due to random_write (range 20-25 MB is dirty). Hole
@@ -318,6 +331,11 @@ again:
                 get_path(), inode_->nodeid, offset, count, r);
     }
   } else if (r < 0) {
+    // P38-3: Cancel speculative cold offset-0 prefetch when the foreground
+    // offset-0 read itself fails so background workers don't waste bandwidth.
+    if (offset == 0) {
+      cancel_in_flight_prefetch(/*create_fresh=*/true);
+    }
     LOG_ERROR("fail to read file: `, nodeid: `, offset: `, count: `, r: `",
               get_path(), inode_->nodeid, offset, count, r);
   }
@@ -525,7 +543,6 @@ ssize_t OssCachedReader::do_refill_range(IObjStore *obj_store,
         const uint64_t anchor = gov.begin_transfer_anchor_us();
         uint64_t delay_us = gov.throttle_background_for_mount_us(
             mid, refill_size, live_hit_ratio, anchor);
-        (void)gov.concurrency_limiter().on_sample(delay_us, live_hit_ratio);
         if (delay_us > 0) {
           auto ctok = clouddrive::current_scoped_cancel_token();
           if (!BandwidthGovernor::wait_throttle_cancellable_us(
@@ -576,7 +593,12 @@ ssize_t OssCachedReader::do_refill_range(IObjStore *obj_store,
         (!from_bg_prefetch &&
          static_cast<off_t>(refill_off) >
              read_prefix_end_.load(std::memory_order_acquire));
-    if (got > 0 && static_cast<size_t>(got) <= 4ULL * 1024 * 1024 &&
+    // P37-9 + P38-3: Never poison SharedPrefetchPool with a short/truncated
+    // GET, and gate chunk insertion purely by live pool budget_bytes() (no
+    // artificial 8 MiB hard cap blocking 16-32 MiB sequential refill units).
+    const bool complete_refill =
+        (got > 0 && static_cast<size_t>(got) == refill_size);
+    if (complete_refill &&
         (from_bg_prefetch || nonseq_retain || fs_->is_cloud_drive_mode()) &&
         static_cast<uint64_t>(got) <= SharedPrefetchPool::global().budget_bytes() &&
         inode_->object_epoch.load(std::memory_order_acquire) == pre_get_epoch) {

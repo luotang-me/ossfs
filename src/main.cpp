@@ -53,6 +53,7 @@
 #include "common/fuse_sys_probe.h"
 #include "common/init_error.h"
 #include "common/jemalloc_helper.h"
+#include "common/live_config.h"
 #include "common/build_version.h"
 #include "common/logger.h"
 #include "common/macros.h"
@@ -73,6 +74,7 @@
 #include "credentials/creds_provider.h"
 #include "fs/disk_cache_env.h"
 #include "fs/fs.h"
+#include "fs/smart_prefetch.h"
 #include "fs/vduse_bridge.h"
 #include "fuse_adapter_ll.h"
 #include "fuse_passthrough.h"
@@ -780,11 +782,27 @@ static int init_fs_options(OssFileSystem::OssFsOptions *fs_options) {
   fs_options->enable_admin_server = FLAGS_enable_admin_server;
   fs_options->periodic_sync_interval_sec = FLAGS_periodic_sync_interval_sec;
   fs_options->fuse_notify_store = FLAGS_fuse_notify_store;
+  // P38-5: Wire previously-unused CLI flags `--allow_mark_dir_stale_recursively`
+  // and `--cache_type` (`standard`/`fh` vs `disk`).
+  fs_options->allow_mark_dir_stale_recursively =
+      FLAGS_allow_mark_dir_stale_recursively;
+  if (FLAGS_cache_type == "disk") {
+    if (FLAGS_disk_data_cache_dir.empty()) {
+      LOG_ERROR("--cache_type=disk requires --disk_data_cache_dir");
+      return -EINVAL;
+    }
+    fs_options->cache_type = OssFileSystem::CacheType::kDiskCache;
+  } else {
+    fs_options->cache_type = OssFileSystem::CacheType::kFhCache;
+  }
+  if (fs_options->prefetch_concurrency_per_file > 0) {
+    OssFileSystem::BandwidthGovernor::global()
+        .concurrency_limiter()
+        .set_max_concurrency(fs_options->prefetch_concurrency_per_file);
+  }
   if (FLAGS_bandwidth_limit_mb > 0) {
     const uint64_t bw_bps = FLAGS_bandwidth_limit_mb * 1024ULL * 1024ULL;
     OssFileSystem::BandwidthGovernor::global().set_limit_bps(bw_bps);
-    OssFileSystem::BandwidthGovernor::global().set_mount_limit_bps(
-        static_cast<uint64_t>(::getpid()), bw_bps);
     LOG_INFO("BandwidthGovernor enabled: limit=` MiB/s",
              FLAGS_bandwidth_limit_mb);
   }
@@ -1299,7 +1317,19 @@ make_control_plane_preflush_cb(OssFileSystem::OssFs **oss_fs_ptr) {
     }
     uint64_t flushed = 0, remaining = 0;
     auto run_flush = [&]() {
+      // P38-5: Drain dirty file buffers, coalesced parent-dir mtimes, and
+      // CloudDrive background metadata/upload writeback queues cleanly.
       (void)raw->sync_dirty_inodes_bounded(budget_ms, &flushed, &remaining);
+      raw->flush_parent_meta_coalescer(/*force_all=*/true);
+      if (raw->is_cloud_drive_mode()) {
+        auto bg = raw->bg_vcpu_env().bg_obj_store_env->get_obj_store_env_next();
+        if (bg.executor && bg.obj_store) {
+          (void)bg.executor->perform([&]() {
+            bg.obj_store->flush_background_work(/*wait=*/true);
+            return 0;
+          });
+        }
+      }
     };
     if (photon::CURRENT != nullptr) {
       run_flush();
@@ -1416,6 +1446,47 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     }
     oss_fs_raw = oss_fs.get();
     fs = std::move(oss_fs);
+  }
+
+  // P38-5: Align BandwidthGovernor per-mount key with `file_reader.cpp`
+  // (`SharedPrefetchPool::mount_id_for_ptr(oss_fs_raw)`) and wire live
+  // `MultiMountControlPlane::update_mount_options()` updates into
+  // LiveConfigRegistry, BandwidthGovernor, and MountpointQosController.
+  if (oss_fs_raw != nullptr) {
+    const uint64_t mount_key =
+        OssFileSystem::SharedPrefetchPool::mount_id_for_ptr(oss_fs_raw);
+    if (FLAGS_bandwidth_limit_mb > 0) {
+      OssFileSystem::BandwidthGovernor::global().set_mount_limit_bps(
+          mount_key, FLAGS_bandwidth_limit_mb * 1024ULL * 1024ULL);
+    }
+    OssFileSystem::MultiMountControlPlane::global().set_option_update_callback(
+        [mount_key](const std::string & /*slot_id*/,
+                    const std::map<std::string, std::string> &updates) {
+          for (const auto &kv : updates) {
+            if (kv.first == "bandwidth_limit_mb") {
+              char *ep = nullptr;
+              unsigned long long mb =
+                  std::strtoull(kv.second.c_str(), &ep, 10);
+              if (ep && *ep == '\0') {
+                uint64_t bps = static_cast<uint64_t>(mb) * 1024ULL * 1024ULL;
+                OssFileSystem::BandwidthGovernor::global().set_limit_bps(bps);
+                OssFileSystem::BandwidthGovernor::global().set_mount_limit_bps(
+                    mount_key, bps);
+              }
+            } else if (kv.first.rfind("qos.", 0) == 0) {
+              std::string qspec = kv.first.substr(4) + "=" + kv.second;
+              (void)OssFileSystem::MountpointQosController::global().apply_spec(
+                  qspec);
+            } else {
+              char *ep = nullptr;
+              long long v = std::strtoll(kv.second.c_str(), &ep, 10);
+              if (ep && *ep == '\0') {
+                (void)OssFileSystem::LiveConfigRegistry::global().set(
+                    kv.first, static_cast<int64_t>(v));
+              }
+            }
+          }
+        });
   }
 
   // P35-1: Open crash-consistent MmapNodeTable (+ WAL) when configured so live
@@ -2795,20 +2866,37 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           prepare_compact_tmpfs_inplace_upgrade(dg_txn_dir, est_snap_bytes,
                                                 &save_err);
       bool fh_ok = true;
+      std::unordered_map<uint64_t, uint64_t> pre_flush_fh_gens;
       if (headroom_ok) {
+        auto live_snap_before = snapshot_fuse_live_handles();
+        for (const auto &lh : live_snap_before) {
+          pre_flush_fh_gens[lh.fh] = lh.dead ? 0ULL : 1ULL;
+        }
         for (const auto &oh : st.open_handles) {
-          OssFileSystem::DowngradeHandoffCoordinator::VersionedFhRef fh_ref{
+          auto git = pre_flush_fh_gens.find(oh.old_fh);
+          uint64_t cur_gen = (git != pre_flush_fh_gens.end()) ? git->second : 0ULL;
+          OssFileSystem::DowngradeHandoffCoordinator::VersionedFhRef expected{
               oh.old_fh, /*generation=*/1, oh.nodeid};
+          OssFileSystem::DowngradeHandoffCoordinator::VersionedFhRef actual{
+              oh.old_fh, cur_gen, oh.nodeid};
           if (!OssFileSystem::DowngradeHandoffCoordinator::
-                  verify_versioned_fh_pre_flush(fh_ref, fh_ref)) {
+                  verify_versioned_fh_pre_flush(expected, actual)) {
             fh_ok = false;
-            save_err = "invalid open handle fh=0 during downgrade pre-flush";
+            save_err = "open handle generation mismatch/closed during downgrade pre-flush";
             break;
           }
         }
       }
+      // P37-22: Execute flush_all_dirty_inodes() inside a Photon executor
+      // thread when called from the non-Photon main handoff thread!
       auto pre_flush_fn = [&oss_fs_raw]() -> int {
-        return oss_fs_raw ? oss_fs_raw->flush_all_dirty_inodes() : 0;
+        if (!oss_fs_raw) return 0;
+        if (photon::CURRENT != nullptr) {
+          return oss_fs_raw->flush_all_dirty_inodes();
+        }
+        photon::Executor ex(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE, {},
+                            EXECUTOR_QUEUE_OPTION);
+        return ex.perform([&]() { return oss_fs_raw->flush_all_dirty_inodes(); });
       };
       if (!headroom_ok || !fh_ok ||
           !dg_coord.prepare(st, peer, pre_flush_fn, {}, &dg_st, &save_err) ||
@@ -2907,7 +2995,12 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       // Stop metrics HTTP server and clear telemetry callback BEFORE fs.reset()
       // so /metrics requests cannot race with teardown during smooth upgrade
       // handoff (H22).
+      OssFileSystem::MultiMountControlPlane::global().remove_slot(
+          "pid-" + std::to_string(::getpid()));
+      OssFileSystem::MountInstanceManager::global().unregister_mount(
+          "pid-" + std::to_string(::getpid()));
       OssFileSystem::clouddrive::set_fuse_telemetry_provider(nullptr);
+      set_fuse_ll_fs(nullptr);
       is_stopping.store(true, std::memory_order_release);
       http_server_thread.reset();
       oss_fs_raw = nullptr;
@@ -3052,6 +3145,7 @@ exit:
       "pid-" + std::to_string(::getpid()));
   native_transport_view.reset();
   OssFileSystem::clouddrive::set_fuse_telemetry_provider(nullptr);
+  set_fuse_ll_fs(nullptr);
   oss_fs_raw = nullptr;
   is_stopping.store(true, std::memory_order_release);
   http_server_thread.reset();
@@ -4009,10 +4103,19 @@ int main(int argc, char *argv[]) {
 
   if (is_fstab_args(argc, argv)) {
     printf("Using 'fstab' style options.\n");
-    printf("Command: ");
-    for (int i = 0; i < argc; i++) printf("%s ", argv[i]);
-    printf("\n");
+    std::string joined_argv;
+    for (int i = 0; i < argc; i++) {
+      if (i > 0) joined_argv.push_back(' ');
+      if (argv[i]) joined_argv.append(argv[i]);
+    }
+    printf("Command: %s\n",
+           redact_mount_options(joined_argv).c_str());
     auto args = parse_fstab(argc, argv);
+    if (args.empty()) {
+      fprintf(stderr,
+              "ERROR: invalid or contradictory fstab mount options (e.g. ro,rw)\n");
+      return -1;
+    }
     // We need to reverse the args for CLI11 parse std::vector<std::string>.
     std::reverse(args.begin(), args.end());
     CLI11_PARSE(app, args);
@@ -4071,7 +4174,8 @@ int main(int argc, char *argv[]) {
           if (tok[0] != '-') {
             fprintf(stderr,
                     "ERROR: invalid option at %s:%zu (expected --flag): %s\n",
-                    cfg_path.c_str(), lineno, tok.c_str());
+                    cfg_path.c_str(), lineno,
+                    redact_mount_options(tok).c_str());
             return false;
           }
           if (tok.rfind("--flagfile=", 0) == 0) {
@@ -4121,6 +4225,39 @@ int main(int argc, char *argv[]) {
     }
 
     gflags::ParseCommandLineFlags(&fuse_argc, &fuse_args, true);
+    // P37-15: Scrub sensitive CLI argument values in-place so `/proc/<pid>/cmdline`
+    // and `ps` never expose plaintext credentials, tokens, or proxy passwords.
+    {
+      bool scrub_next = false;
+      for (int i = 1; i < argc; ++i) {
+        if (!argv[i]) continue;
+        std::string_view sv(argv[i]);
+        if (scrub_next) {
+          if (sv.rfind("--", 0) != 0) {
+            std::memset(argv[i], 'x', sv.size());
+            scrub_next = false;
+            continue;
+          }
+          scrub_next = false;
+        }
+        size_t eq = sv.find('=');
+        if (eq != std::string_view::npos) {
+          std::string_view k = sv.substr(0, eq);
+          while (!k.empty() && k.front() == '-') k.remove_prefix(1);
+          std::string red = redact_mount_options(sv);
+          if (red != sv) {
+            std::memset(argv[i] + eq + 1, 'x', sv.size() - eq - 1);
+          }
+        } else if (sv.size() > 1 && sv[0] == '-') {
+          std::string_view k = sv;
+          while (!k.empty() && k.front() == '-') k.remove_prefix(1);
+          std::string probe = std::string(k) + "=dummy";
+          if (redact_mount_options(probe) != probe) {
+            scrub_next = true;
+          }
+        }
+      }
+    }
     trim_mount_options();
     if (FLAGS_profile != "general" && !FLAGS_profile.empty()) {
       auto applied_presets = OssFileSystem::apply_workload_profile(

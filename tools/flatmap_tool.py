@@ -212,9 +212,10 @@ def inspect_persist_slot_table(data: bytes) -> Dict[str, Any]:
 
 
 def _parse_nodetable_header(buf: bytes) -> Dict[str, Any]:
-    # Matches `MmapNodeTable::SuperHeader`:
+    # Matches `MmapNodeTable::SuperHeader` (P37-25: checkpoint_lsn precedes crc32
+    # so it is covered by IEEE CRC32 over bytes [0..56)).
     # magic(Q), version(I), page_size(I), seq(Q), slot_capacity(Q),
-    # active_nodes(Q), next_nodeid(Q), crc32(I), pad(I), checkpoint_lsn(Q).
+    # active_nodes(Q), next_nodeid(Q), checkpoint_lsn(Q), crc32(I), pad(I).
     (
         magic,
         version,
@@ -223,12 +224,21 @@ def _parse_nodetable_header(buf: bytes) -> Dict[str, Any]:
         cap,
         active,
         next_nid,
+        ckpt_lsn,
         crc,
         _pad,
-        ckpt_lsn,
-    ) = struct.unpack_from("<QIIQQQQIIQ", buf, 0)
-    calc_crc = crc32_ieee(buf[:48])
+    ) = struct.unpack_from("<QIIQQQQQII", buf, 0)
+    calc_crc = crc32_ieee(buf[:56])
     valid = (magic == NODETABLE_MAGIC) and (version == 1) and (crc == calc_crc)
+    if not valid and magic == NODETABLE_MAGIC and version == 1:
+        # Backward compatibility fallback for pre-P37 test fixtures whose crc32
+        # sat at offset 48 covering buf[:48].
+        _, _, _, _, _, _, _, old_crc, _, old_ckpt = struct.unpack_from(
+            "<QIIQQQQIIQ", buf, 0
+        )
+        old_calc = crc32_ieee(buf[:48])
+        if old_crc == old_calc:
+            crc, calc_crc, ckpt_lsn, valid = old_crc, old_calc, old_ckpt, True
     return {
         "valid": valid,
         "magic": hex(magic),
@@ -366,7 +376,92 @@ def inspect_bytes(
     return {"error": f"unrecognized magic: {hex(magic)}", "healthy": False}
 
 
+def alter_file(
+    path: str,
+    corrupt_header: str = "",
+    corrupt_slot: int = -1,
+    set_slot_size: str = "",
+    forced_page_size: int = 0,
+) -> Dict[str, Any]:
+    """P40-1: Deterministic fault-injection helper (`flatmap_tool.py alter`)."""
+    with open(path, "rb") as fp:
+        raw = bytearray(fp.read())
+    report = inspect_bytes(bytes(raw), forced_page_size=forced_page_size)
+    fmt = report.get("format", "")
+    if fmt not in ("MmapFlatTable", "MmapNodeTable"):
+        return {"ok": False, "error": f"alter unsupported for format: {fmt}"}
+    mutations: List[str] = []
+    if corrupt_header in ("A", "B"):
+        off = 0 if corrupt_header == "A" else FLAT_HEADER_BYTES
+        if off + 64 > len(raw):
+            return {"ok": False, "error": f"header {corrupt_header} out of range"}
+        raw[off + 24] ^= 0xFF
+        mutations.append(f"corrupt_header:{corrupt_header}")
+    hdr_region = report.get("header_region_bytes") or align_up(
+        FLAT_DUAL_HEADER_BYTES, report.get("page_size", 4096) or 4096
+    )
+    slot_stride = FLAT_SLOT_BYTES if fmt == "MmapFlatTable" else NODETABLE_SLOT_BYTES
+    if corrupt_slot >= 0:
+        soff = hdr_region + corrupt_slot * slot_stride
+        if soff + slot_stride > len(raw):
+            return {"ok": False, "error": f"slot {corrupt_slot} out of range"}
+        raw[soff + 8] ^= 0x5A
+        mutations.append(f"corrupt_slot:{corrupt_slot}")
+    if set_slot_size:
+        parts = set_slot_size.split(":", 1)
+        if len(parts) != 2:
+            return {"ok": False, "error": "expected <slot>:<size_bytes>"}
+        sidx, new_sz = int(parts[0]), int(parts[1])
+        soff = hdr_region + sidx * slot_stride
+        if soff + slot_stride > len(raw):
+            return {"ok": False, "error": f"slot {sidx} out of range"}
+        if fmt == "MmapFlatTable":
+            struct.pack_into("<Q", raw, soff + 16, new_sz)
+            new_crc = flat_slot_crc(bytes(raw[soff : soff + slot_stride]))
+            struct.pack_into("<I", raw, soff + 36, new_crc)
+        else:
+            struct.pack_into("<Q", raw, soff + 24, new_sz)
+            slot_b = bytes(raw[soff : soff + slot_stride])
+            c1 = crc32_ieee(slot_b[:76])
+            c2 = crc32_ieee(slot_b[80:128])
+            new_crc = (c1 ^ ((c2 * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
+            struct.pack_into("<I", raw, soff + 76, new_crc)
+        mutations.append(f"set_slot_size:{sidx}={new_sz}")
+    with open(path, "wb") as fp:
+        fp.write(raw)
+    after = inspect_bytes(bytes(raw), forced_page_size=forced_page_size)
+    return {"ok": True, "format": fmt, "mutations": mutations, "after": after}
+
+
 def main() -> int:
+    # Support `flatmap_tool.py alter <path> ...` fault-injection subcommand while
+    # keeping legacy `flatmap_tool.py <path> [--json] ...` 100% compatible.
+    if len(sys.argv) >= 2 and sys.argv[1] == "alter":
+        aap = argparse.ArgumentParser(description="Inject controlled faults into ossfs2 flatmap/nodetable files")
+        aap.add_argument("path", help="Target binary state file")
+        aap.add_argument("--corrupt-header", choices=["", "A", "B"], default="",
+                         help="Flip bits in SuperHeader A or B to test dual-header failover")
+        aap.add_argument("--corrupt-slot", type=int, default=-1,
+                         help="Flip payload bits in slot index to trigger CRC mismatch")
+        aap.add_argument("--set-size", default="",
+                         help="Rewrite slot size with recomputed CRC (<slot>:<bytes>)")
+        aap.add_argument("--page-size", default="auto", help="Override page size alignment")
+        aap.add_argument("--json", action="store_true", help="Emit JSON output")
+        aargs = aap.parse_args(sys.argv[2:])
+        forced_ps = 0 if aargs.page_size == "auto" else int(aargs.page_size)
+        res = alter_file(
+            aargs.path,
+            corrupt_header=aargs.corrupt_header,
+            corrupt_slot=aargs.corrupt_slot,
+            set_slot_size=aargs.set_size,
+            forced_page_size=forced_ps,
+        )
+        if aargs.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"alter ok={res.get('ok')} mutations={res.get('mutations')}")
+        return 0 if res.get("ok") else 2
+
     ap = argparse.ArgumentParser(description="Inspect & verify ossfs2 mmap flatmap state files")
     ap.add_argument("path", help="Path to MmapFlatTable / MmapPersistSlotTable / MmapNodeTable file")
     ap.add_argument("--json", action="store_true", help="Emit JSON summary")

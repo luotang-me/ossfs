@@ -59,9 +59,10 @@ int OssFileHandle::fsync() {
 int OssFileHandle::fdatasync() {
   if (writer_ == nullptr) return 0;
 
-  // P34-3: Fast-path clean fdatasync under shared inode_lock (zero writer
-  // exclusion on clean reads), and coalesce concurrent fdatasync() calls
-  // sharing a RandomWriteContext so redundant serial WAN flushes are skipped.
+  // P34-3 + P38-1: Fast-path clean fdatasync under shared inode_lock (zero
+  // writer exclusion on clean reads), and claim `flush_in_progress` under
+  // `flush_mu` BEFORE acquiring `inode_lock` so concurrent fdatasync() calls
+  // genuinely coalesce on `flush_cv` without piling up behind `inode_lock`.
   RandomWriteContext *coalesce_ctx = nullptr;
   {
     std::shared_lock<std::shared_mutex> sl(inode_->inode_lock);
@@ -81,6 +82,20 @@ int OssFileHandle::fdatasync() {
                                 OssFs::InodeRefPathType::kPathTypeRead);
   DEFER(fs_->return_inode_ref(ref));
 
+  RandomWriteContext *claimed_ctx = nullptr;
+  int r = 0;
+  DEFER({
+    if (claimed_ctx != nullptr) {
+      {
+        std::lock_guard<std::mutex> fl(claimed_ctx->flush_mu);
+        claimed_ctx->flush_in_progress = false;
+        claimed_ctx->last_flush_err = r;
+        claimed_ctx->flush_gen++;
+      }
+      claimed_ctx->flush_cv.notify_all();
+    }
+  });
+
   if (coalesce_ctx != nullptr) {
     bool waited = false;
     int coalesced_err = 0;
@@ -95,6 +110,10 @@ int OssFileHandle::fdatasync() {
         coalesced_err = coalesce_ctx->last_flush_err;
         waited = true;
       }
+      if (!waited) {
+        coalesce_ctx->flush_in_progress = true;
+        claimed_ctx = coalesce_ctx;
+      }
     }
     if (waited) {
       std::shared_lock<std::shared_mutex> sl(inode_->inode_lock);
@@ -104,8 +123,25 @@ int OssFileHandle::fdatasync() {
           !writer_->get_is_dirty()) {
         return coalesced_err;
       }
+      // Still dirty after the coalesced flush: claim the next flush turn.
+      if (inode_->rw_ctx != nullptr) {
+        std::unique_lock<std::mutex> fl(inode_->rw_ctx->flush_mu);
+        while (inode_->rw_ctx->flush_in_progress) {
+          inode_->rw_ctx->flush_cv.wait(fl);
+        }
+        inode_->rw_ctx->flush_in_progress = true;
+        claimed_ctx = inode_->rw_ctx;
+      }
     }
   }
+
+  // P38-5: Fence concurrent xattr mutations across the entire data writeback.
+  const uint64_t wb_seq =
+      fs_->xattr_cache_.begin_writeback_flush(inode_->nodeid);
+  DEFER({
+    (void)fs_->xattr_cache_.end_writeback_flush_and_check_hazard(
+        inode_->nodeid, wb_seq);
+  });
 
   // We don't care whether the inode is stale or not here as if
   // the inode is stale, we will not flush any data anyway.
@@ -116,20 +152,12 @@ int OssFileHandle::fdatasync() {
       active_ctx->upload_path != ref.inode_path) {
     active_ctx->upload_path = ref.inode_path;
   }
-  if (active_ctx != nullptr) {
+  if (active_ctx != nullptr && claimed_ctx == nullptr) {
     std::lock_guard<std::mutex> fl(active_ctx->flush_mu);
     active_ctx->flush_in_progress = true;
+    claimed_ctx = active_ctx;
   }
-  int r = fdatasync_lock_held();
-  if (active_ctx != nullptr) {
-    {
-      std::lock_guard<std::mutex> fl(active_ctx->flush_mu);
-      active_ctx->flush_in_progress = false;
-      active_ctx->last_flush_err = r;
-      active_ctx->flush_gen++;
-    }
-    active_ctx->flush_cv.notify_all();
-  }
+  r = fdatasync_lock_held();
   return r;
 }
 

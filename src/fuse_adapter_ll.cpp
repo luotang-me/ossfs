@@ -635,22 +635,29 @@ static std::atomic<int> g_fuse_loop_threads{32};
 static OssFileSystem::FuseUringAsyncPool g_uring_async_pool;
 static OssFileSystem::FuseUringAsyncPool g_uring_meta_pool;
 
+static void drain_async_forget_queue_for_handoff();
+
 static void drain_fuse_uring_async_pools_for_handoff() {
-  // P29 (P0-1): Drain delayed QoS callbacks BEFORE stopping io_uring pools so
-  // no timerfd continuation can submit or access a freed fuse_req_t.
+  // P29 (P0-1) + P37-21: Drain delayed QoS callbacks, io_uring pools, AND
+  // AsyncForgetQueue BEFORE exporting upgrade inodes or tearing down OssFs so
+  // no stale forget inflates lookup_cnt or UAFs a destroyed OssFs*!
   OssFileSystem::MountpointQosController::global().stop();
   flush_fuse_qos_worker_and_drain();
   g_uring_meta_pool.stop_and_drain();
   g_uring_async_pool.stop_and_drain();
+  drain_async_forget_queue_for_handoff();
 }
 
 void set_fuse_loop_threads_hint(int threads) {
   g_fuse_loop_threads.store(threads, std::memory_order_relaxed);
 }
 #else
+static void drain_async_forget_queue_for_handoff();
+
 static void drain_fuse_uring_async_pools_for_handoff() {
   OssFileSystem::MountpointQosController::global().stop();
   flush_fuse_qos_worker_and_drain();
+  drain_async_forget_queue_for_handoff();
 }
 void set_fuse_loop_threads_hint(int /*threads*/) {}
 #endif
@@ -953,6 +960,9 @@ static void dispatch_meta_op(fuse_req_t req, ScopedFuseCallbackGuard &guard,
   const bool use_uring = false;
 #endif
   if (qos_on) {
+    // P38-5: Suppress outer synchronous guard metrics before offloading so
+    // access logs never emit bogus `0 us` entries alongside the async completion.
+    guard.suppress_metrics();
     int detached = guard.detach_slot();
     auto oom_cb = [req, detached]() {
       OssFileSystem::ScopedSlotAttach attach(detached,
@@ -1077,6 +1087,9 @@ static void dispatch_data_op(
   (void)affinity_key;
 #endif
   if (qos_on) {
+    // P38-5: Suppress outer synchronous guard metrics before offloading so
+    // access logs never emit bogus `0 us` entries alongside the async completion.
+    guard.suppress_metrics();
     int detached = guard.detach_slot();
     auto oom_cb = [req, detached]() {
       OssFileSystem::ScopedSlotAttach attach(detached, /*take_ownership=*/true);
@@ -1168,6 +1181,7 @@ static void dispatch_data_op(
     };
     if (submit_uring_with_slot(g_uring_async_pool, guard, std::move(wrapped_fn),
                                req, affinity_key)) {
+      guard.suppress_metrics();
       return;
     }
   }
@@ -1302,6 +1316,10 @@ class AsyncForgetQueue {
 };
 
 static AsyncForgetQueue g_async_forget_queue;
+
+static void drain_async_forget_queue_for_handoff() {
+  g_async_forget_queue.stop_and_drain(/*permanent=*/false);
+}
 
 void set_fuse_ll_fs(IFileSystemFuseLL *fs) {
   if (fs == nullptr) {
@@ -3496,6 +3514,19 @@ static void ossfs2_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
     rc.size = size;
     rc.pos = 0;
     rc.plus = plus;
+    // P37-10: Pre-reserve plus_nodeids before readdir() and guard rollback via
+    // RAII DEFER so mid-buffer std::bad_alloc can NEVER leak lookup_cnt!
+    if (plus) {
+      rc.plus_nodeids.reserve(size / 96U + 16U);
+    }
+    bool reply_committed = false;
+    DEFER({
+      if (plus && !reply_committed && !rc.plus_nodeids.empty() && fuse_ll_fs) {
+        for (uint64_t child_id : rc.plus_nodeids) {
+          fuse_ll_fs->forget(child_id, 1);
+        }
+      }
+    });
 
     struct interrupted_ctx ic;
     ic.req = req;
@@ -3505,19 +3536,10 @@ static void ossfs2_do_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
     cb_guard.set_outcome(ino, rc.pos, (r == -ENOSPC) ? 0 : r);
     if (r == 0 || r == -ENOSPC) {
       int rr = fuse_reply_buf(req, rc.buf, rc.pos);
-      if (plus && rr != 0 && !rc.plus_nodeids.empty()) {
-        // M4 + P29 (NEW-P0-6): Roll back child lookup_cnt on ANY failed
-        // READDIRPLUS reply so inodes never leak permanently.
-        for (uint64_t child_id : rc.plus_nodeids) {
-          fuse_ll_fs->forget(child_id, 1);
-        }
+      if (rr == 0) {
+        reply_committed = true;
       }
     } else {
-      if (plus && !rc.plus_nodeids.empty()) {
-        for (uint64_t child_id : rc.plus_nodeids) {
-          fuse_ll_fs->forget(child_id, 1);
-        }
-      }
       fuse_reply_err(req, -r);
     }
     if (tl_readdir_buf.capacity() > 1024U * 1024U) {

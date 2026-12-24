@@ -524,8 +524,11 @@ struct Inode {
                                     bool remote_has_gid = true) {
     ensure_posix_ext();
     if (remote_has_mode) {
-      posix_ext->mode = (remote_st.st_mode & 07777) |
-                        Attribute::get_file_type_bits(type);
+      const mode_t ft = (remote_st.st_mode & S_IFMT) != 0
+                            ? (remote_st.st_mode & S_IFMT)
+                            : Attribute::get_file_type_bits(type);
+      posix_ext->mode = (remote_st.st_mode & 07777) | ft;
+      posix_ext->mode_set = true;
       has_suid_sgid.store((posix_ext->mode & (S_ISUID | S_ISGID)) != 0,
                           std::memory_order_release);
     }
@@ -590,6 +593,10 @@ struct FileInode final : public Inode {
   // CloudDrive mode and applied right after upload commit.
   bool has_pending_mtime = false;
   int64_t pending_mtime_ms = 0;
+  struct timespec pending_mtime_ts = {0, 0};
+  bool has_pending_atime = false;
+  int64_t pending_atime_ms = 0;
+  struct timespec pending_atime_ts = {0, 0};
   // P23 (P0-8): Deferred chmod/chown/xattr mutations recorded while the file
   // is dirty or pending_create and persisted immediately after upload flush.
   bool has_pending_mode = false;
@@ -848,6 +855,10 @@ struct DirInode final : public Inode {
     return alias_children.empty();
   }
   DirectoryNameCache name_cache;
+  // P38-4 (ByteFuse ObserveName negative-cache fence): Monotonically bumped on
+  // every local child add/erase/alias mutation so a racing remote -ENOENT
+  // cannot poison NegativeCache after a concurrent create/mkdir/rename landed.
+  std::atomic<uint64_t> name_mutation_epoch{0};
   std::chrono::steady_clock::time_point kernel_readdir_cache_time = {};
   // Fast-path EOF offset cache for stateless FUSE_NO_OPENDIR_SUPPORT reads.
   std::atomic<int64_t> stateless_eof_off{-1};

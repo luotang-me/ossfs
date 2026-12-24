@@ -89,7 +89,7 @@ int RamRoleCredentialsProvider::get_ecs_meta(std::string_view url,
 
   // Get ECS metadata token.
   {
-    auto op = client->new_operation(Verb::PUT, kECSMetadataTokenUrl);
+    auto op = client->new_operation(Verb::PUT, kECSMetadataTokenUrl, 65528);
     DEFER(op->destroy());
 
     op->req.headers.insert(kECSMetadataTokenHeaderTTL,
@@ -117,7 +117,7 @@ int RamRoleCredentialsProvider::get_ecs_meta(std::string_view url,
 
   // Get ECS metadata.
   {
-    auto op = client->new_operation(Verb::GET, url);
+    auto op = client->new_operation(Verb::GET, url, 65528);
     DEFER(op->destroy());
 
     if (!token.empty()) {

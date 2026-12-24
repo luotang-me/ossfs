@@ -60,9 +60,16 @@ void Inode::fill_statbuf(struct stat *stbuf) const {
   stbuf->st_gid = get_gid();
   stbuf->st_rdev = get_rdev();
 
-  const nlink_t def_nlink = S_ISDIR(stbuf->st_mode) ? 2 : 1;
-  stbuf->st_nlink =
-      (cached_nlink > 0) ? static_cast<nlink_t>(cached_nlink) : def_nlink;
+  const bool unlinked_zero_link =
+      is_hidden.load(std::memory_order_acquire) ||
+      (is_file() && static_cast<const FileInode *>(this)->is_unlinked_tmpfile);
+  if (unlinked_zero_link) {
+    stbuf->st_nlink = 0;
+  } else {
+    const nlink_t def_nlink = S_ISDIR(stbuf->st_mode) ? 2 : 1;
+    stbuf->st_nlink =
+        (cached_nlink > 0) ? static_cast<nlink_t>(cached_nlink) : def_nlink;
+  }
   stbuf->st_size = S_ISDIR(stbuf->st_mode) ? kDefaultDirSize : attr.size;
   stbuf->st_mtim = attr.mtime;
   stbuf->st_atim = get_atime();
@@ -302,10 +309,12 @@ void DirChildren::merge_buckets() {
 
 void DirInode::add_child_node(Inode *inode) {
   children.insert_replace(inode);
+  name_mutation_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void DirInode::add_child_node_directly(Inode *inode) {
   children.insert_unique(inode);
+  name_mutation_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool DirInode::can_be_invalidated() const {
@@ -351,6 +360,7 @@ Inode *DirInode::find_child_node(std::string_view name) const {
 // never holds an inode whose name no longer matches its list/bucket position.
 void DirInode::erase_child_node(std::string_view name, const uint64_t nodeid) {
   children.erase(name, nodeid);
+  name_mutation_epoch.fetch_add(1, std::memory_order_acq_rel);
   std::lock_guard<std::mutex> lk(alias_mu);
   if (!alias_children.empty()) {
     auto it = alias_children.find(std::string(name));

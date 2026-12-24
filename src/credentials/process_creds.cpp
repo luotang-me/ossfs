@@ -16,6 +16,7 @@
 
 #include "process_creds.h"
 
+#include "common/diagnostic_log.h"
 #include "common/logger.h"
 #include "common/utils.h"
 
@@ -26,7 +27,8 @@ ProcessCredentialsProvider::ProcessCredentialsProvider(
     : CredentialsProvider(refresh_interval_sec, backoff_enabled), cmd_(cmd) {
   int r = split_command_tokens(cmd_, args_);
   if (r != 0) {
-    LOG_ERROR("Failed to split command ` with r `", cmd_, r);
+    LOG_ERROR("Failed to split command ` with r `",
+              diagnostic_log::sanitize(redact_mount_options(cmd_), 256), r);
   }
 }
 
@@ -37,15 +39,17 @@ int ProcessCredentialsProvider::get_credentials(ObjCredentials &out_creds,
   std::string stdout_output, stderr_output;
   int r = run_process_safe(args_, stdout_output, stderr_output, 1048576, 10);
   if (r != 0) {
-    LOG_ERROR("Failed to run command '`' with r `, stderr is `", cmd_, r,
-              stderr_output);
+    LOG_ERROR("Failed to run command '`' with r `, stderr is `",
+              diagnostic_log::sanitize(redact_mount_options(cmd_), 256), r,
+              diagnostic_log::sanitize(stderr_output, 512));
     return r;
   }
 
   CredentialsParser::Result creds_map;
   r = CredentialsParser::from_json(stdout_output, creds_map);
   if (r != 0) {
-    LOG_ERROR("failed to parse credential from cmd: '`', error: `", cmd_, r);
+    LOG_ERROR("failed to parse credential from cmd: '`', error: `",
+              diagnostic_log::sanitize(redact_mount_options(cmd_), 256), r);
     return r;
   }
 

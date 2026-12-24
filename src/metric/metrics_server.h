@@ -52,6 +52,8 @@ class DynamicCardinalityGuard {
       : max_cardinality_(max_cardinality > 0 ? max_cardinality : 64) {}
 
   std::string fold(std::string_view value);
+  // P39-2: Remove evicted TTL series keys so cardinality never locks up.
+  void erase(std::string_view value);
   size_t active_cardinality() const;
   uint64_t folded_overflow_count() const;
 
@@ -62,11 +64,13 @@ class DynamicCardinalityGuard {
   uint64_t folded_count_ = 0;
 };
 
-// P25 (P2-1): Records real FUSE/VirtioFS/S3 op latency into the lock-free
-// TlsSampleRing32 -> ShardedLatencyHistogram and MetricSeriesTtlRegistry
-// (using compile-time MetricTagSchemaFor sanitization).
+// P25 (P2-1) + P39-2: Records real FUSE/VirtioFS/S3 op latency into the
+// lock-free TlsSampleRing32 -> ShardedLatencyHistogram, Prometheus native
+// histogram buckets, and MetricSeriesTtlRegistry.
 void record_fuse_op_latency_us(const char *op, const char *transport,
                                uint64_t latency_us, int err = 0);
+// P39-2: Records IO-size-segmented latency (`<=4K`, `<=64K`, `<=1M`, `>1M`).
+void record_io_size_latency_us(uint64_t io_bytes, uint64_t latency_us);
 uint64_t fuse_op_series_overflow_count();
 
 class MetricHandler : public photon::net::http::HTTPHandler {

@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "common/bandwidth_governor.h"
+#include "common/build_version.h"
 #include "common/cgroup_mem.h"
 #include "common/jemalloc_helper.h"
 #include "common/logger.h"
@@ -334,6 +335,11 @@ ShardedLatencyHistogram &metrics_scrape_histogram() {
   return *hist;
 }
 
+std::array<ShardedLatencyHistogram, 4> &metrics_io_size_histograms() {
+  static auto *hists = new std::array<ShardedLatencyHistogram, 4>();
+  return *hists;
+}
+
 void append_p17_p21_metrics(std::string &output) {
   auto emit_u64 = [&](const char *name, const char *type, const char *help,
                       uint64_t v) {
@@ -562,10 +568,11 @@ void append_p17_p21_metrics(std::string &output) {
            dm.inode_alerts);
 
   // 10. MetricSeriesTtlRegistry + lock-free per-(op,transport,result) rollup +
-  // cgroup oom_kill
+  // cgroup oom_kill + Prometheus native histograms
   auto &ttl_reg = global_metrics_ttl_registry();
   flush_fuse_op_series_to_ttl_registry(ttl_reg);
-  (void)ttl_reg.reclaim_idle();
+  std::vector<std::string> reclaimed_series_keys;
+  (void)ttl_reg.reclaim_idle(0, &reclaimed_series_keys);
   auto fuse_hist_snap = metrics_fuse_op_histogram().snapshot();
   // P34-8: Compute windowed delta P99 since previous scrape (falling back to
   // cumulative P99 when 0 new samples arrived in the interval).
@@ -586,6 +593,57 @@ void append_p17_p21_metrics(std::string &output) {
   emit_u64("ossfs2_fuse_op_tls_p99_us", "gauge",
            "Windowed P99 FUSE/VirtioFS op latency in microseconds from ShardedLatencyHistogram.",
            windowed_fuse_p99);
+  // P39-2: Emit Prometheus native histogram (_bucket, _sum, _count) for
+  // overall FUSE op latency AND IO-size-segmented latency buckets.
+  {
+    static constexpr std::array<uint64_t, 10> kPromBoundsUs = {
+        100, 500, 1000, 5000, 10000, 50000, 100000, 500000, 1000000, 5000000};
+    auto emit_native_hist = [&](const char *metric_name, const char *help,
+                                const char *extra_label_prefix,
+                                const ShardedLatencyHistogram::Snapshot &snap,
+                                bool emit_header) {
+      if (emit_header) {
+        output += std::string("# HELP ") + metric_name + " " + help + "\n";
+        output += std::string("# TYPE ") + metric_name + " histogram\n";
+      }
+      for (uint64_t le : kPromBoundsUs) {
+        uint64_t cum = 0;
+        for (size_t b = 0; b < ShardedLatencyHistogram::kNumBuckets; ++b) {
+          if (ShardedLatencyHistogram::bucket_lower_us(b) <= le) {
+            cum += snap.buckets[b];
+          }
+        }
+        output += std::string(metric_name) + "_bucket{" + extra_label_prefix +
+                  "le=\"" + std::to_string(le) + "\"} " + std::to_string(cum) +
+                  "\n";
+      }
+      output += std::string(metric_name) + "_bucket{" + extra_label_prefix +
+                "le=\"+Inf\"} " + std::to_string(snap.total_count) + "\n";
+      std::string lbl_trim(extra_label_prefix);
+      if (!lbl_trim.empty() && lbl_trim.back() == ',') lbl_trim.pop_back();
+      std::string lbl_wrap =
+          lbl_trim.empty() ? std::string() : ("{" + lbl_trim + "}");
+      output += std::string(metric_name) + "_sum" + lbl_wrap + " " +
+                std::to_string(snap.sum_us) + "\n";
+      output += std::string(metric_name) + "_count" + lbl_wrap + " " +
+                std::to_string(snap.total_count) + "\n";
+    };
+    emit_native_hist("ossfs2_fuse_op_latency_us",
+                     "Native Prometheus histogram of FUSE/VirtioFS op latency in microseconds.",
+                     "", fuse_hist_snap, /*emit_header=*/true);
+    static constexpr std::array<const char *, 4> kSizeLabels = {
+        "<=4K", "<=64K", "<=1M", ">1M"};
+    bool emitted_io_hdr = false;
+    for (size_t si = 0; si < 4; ++si) {
+      auto io_snap = metrics_io_size_histograms()[si].snapshot();
+      if (io_snap.total_count == 0) continue;
+      std::string pfx = std::string("io_size=\"") + kSizeLabels[si] + "\",";
+      emit_native_hist("ossfs2_io_latency_by_size_us",
+                       "IO-size-segmented latency histogram in microseconds.",
+                       pfx.c_str(), io_snap, !emitted_io_hdr);
+      emitted_io_hdr = true;
+    }
+  }
   auto hist_snap = metrics_scrape_histogram().snapshot();
   emit_u64("ossfs2_metrics_scrape_samples_total", "counter",
            "Total /metrics scrape latency samples recorded via TlsSampleRing32.",
@@ -614,9 +672,15 @@ void append_p17_p21_metrics(std::string &output) {
 #endif
   output += "# HELP ossfs2_build_info Build and architecture info.\n";
   output += "# TYPE ossfs2_build_info gauge\n";
-  output += "ossfs2_build_info{version=\"ossfs2-p28\",arch=\"";
-  output += kBuildArch;
-  output += "\"} 1\n";
+  {
+    std::string_view ver_sv = ossfs2_version_id() ? ossfs2_version_id() : "unknown";
+    std::string_view com_sv = ossfs2_commit_id() ? ossfs2_commit_id() : "unknown";
+    if (com_sv.size() > 12) com_sv = com_sv.substr(0, 12);
+    output += "ossfs2_build_info{version=\"" + escape_prom_label_value(ver_sv) +
+              "\",commit=\"" + escape_prom_label_value(com_sv) + "\",arch=\"";
+    output += kBuildArch;
+    output += "\"} 1\n";
+  }
 
   {
     auto sqs = MountInstanceManager::global().shared_quota().snapshot();
@@ -687,10 +751,14 @@ void append_p17_p21_metrics(std::string &output) {
              fuse_op_series_overflow_count());
   }
 
-  // 13. P35-9: Export bounded per-series TTL registry snapshots via
-  // DynamicCardinalityGuard AND SharedCurlPool connection-pool statistics.
+  // 13. P35-9 + P39-2: Export bounded per-series TTL registry snapshots via
+  // DynamicCardinalityGuard (releasing TTL-evicted keys to prevent lockup!),
+  // SharedCurlPool wait statistics, and logger health counters.
   {
     static DynamicCardinalityGuard series_guard(128);
+    for (const auto &rk : reclaimed_series_keys) {
+      series_guard.erase(rk);
+    }
     auto all_series = ttl_reg.snapshot_all_series(256);
     if (!all_series.empty()) {
       std::unordered_map<std::string, uint64_t> folded_counts;
@@ -738,15 +806,24 @@ void append_p17_p21_metrics(std::string &output) {
     emit_u64("ossfs2_http_pool_saturation_events_total", "counter",
              "SharedCurlPool per-partition saturation events.",
              cp.saturation_events);
+    emit_u64("ossfs2_http_pool_wait_events_total", "counter",
+             "SharedCurlPool blocking wait events.", cp.wait_events);
+    emit_u64("ossfs2_http_pool_wait_us_total", "counter",
+             "SharedCurlPool cumulative blocking wait microseconds.",
+             cp.wait_total_us);
     emit_u64("ossfs2_http_pool_partitions", "gauge",
              "Distinct (proto,host,port,tls,dns) partitions in SharedCurlPool.",
              cp.partition_count);
+    emit_u64("ossfs2_log_dropped_total", "counter",
+             "Log lines dropped by non-blocking logger rate throttling.",
+             ossfs_log_dropped_total());
+    emit_u64("ossfs2_log_write_errors_total", "counter",
+             "Log writev errors (e.g. ENOSPC/EDQUOT/EIO) handled without blocking.",
+             ossfs_log_write_errors_total());
   }
 }
-// P27 (P1-1) + P31: Lock-free, zero-allocation hot-path FUSE/VirtioFS op
-// latency recorder. Raised from 64 -> 256 slots with a 3-state atomic publish
-// barrier (0=empty, 1=initializing, 2=ready) fixing the publish race so
-// flush_fuse_op_series_to_ttl_registry never observes half-initialized pointers.
+// P27 (P1-1) + P31 + P39-2: Lock-free, zero-allocation hot-path FUSE/VirtioFS
+// op latency recorder preserving exact count, sum, and max latency per slot.
 struct FuseOpSeriesSlot {
   std::atomic<uint64_t> hash{0};
   std::atomic<uint8_t> state{0};  // 0=empty, 1=init, 2=ready
@@ -755,7 +832,16 @@ struct FuseOpSeriesSlot {
   std::atomic<uint8_t> is_err{0};
   std::atomic<uint64_t> pending_count{0};
   std::atomic<uint64_t> pending_sum_us{0};
+  std::atomic<uint64_t> pending_max_us{0};
 };
+
+inline void atomic_update_max(std::atomic<uint64_t> &target, uint64_t val) {
+  uint64_t cur = target.load(std::memory_order_relaxed);
+  while (val > cur &&
+         !target.compare_exchange_weak(cur, val, std::memory_order_relaxed,
+                                       std::memory_order_relaxed)) {
+  }
+}
 
 constexpr size_t kFuseOpSeriesSlots = 256;
 std::array<FuseOpSeriesSlot, kFuseOpSeriesSlots> &fuse_op_series_slots() {
@@ -794,6 +880,7 @@ void flush_fuse_op_series_to_ttl_registry(MetricSeriesTtlRegistry &ttl_reg) {
     uint64_t cnt = slot.pending_count.exchange(0, std::memory_order_acq_rel);
     if (cnt == 0) continue;
     uint64_t sum = slot.pending_sum_us.exchange(0, std::memory_order_acq_rel);
+    uint64_t mx = slot.pending_max_us.exchange(0, std::memory_order_acq_rel);
     const char *op = slot.op.load(std::memory_order_acquire);
     const char *tr = slot.transport.load(std::memory_order_acquire);
     bool is_err = slot.is_err.load(std::memory_order_acquire) != 0;
@@ -807,7 +894,9 @@ void flush_fuse_op_series_to_ttl_registry(MetricSeriesTtlRegistry &ttl_reg) {
       if (!series_key.empty()) series_key.push_back(',');
       series_key += kv.first + "=" + escape_prom_label_value(kv.second);
     }
-    ttl_reg.record(series_key, sum / cnt);
+    // P39-2: Record exact batch count, sum, and peak latency (never collapse
+    // `cnt` operations into 1 synthetic average sample!).
+    ttl_reg.record_batch(series_key, cnt, sum, mx);
   }
 }
 }  // namespace
@@ -843,6 +932,11 @@ std::string DynamicCardinalityGuard::fold(std::string_view value) {
   return "__other__";
 }
 
+void DynamicCardinalityGuard::erase(std::string_view value) {
+  std::lock_guard<std::mutex> lk(mu_);
+  seen_.erase(std::string(value));
+}
+
 size_t DynamicCardinalityGuard::active_cardinality() const {
   std::lock_guard<std::mutex> lk(mu_);
   return seen_.size();
@@ -855,6 +949,18 @@ uint64_t DynamicCardinalityGuard::folded_overflow_count() const {
 
 uint64_t fuse_op_series_overflow_count() {
   return fuse_op_series_overflows().load(std::memory_order_relaxed);
+}
+
+void record_io_size_latency_us(uint64_t io_bytes, uint64_t latency_us) {
+  size_t idx = 3;
+  if (io_bytes <= 4096ULL) {
+    idx = 0;
+  } else if (io_bytes <= 65536ULL) {
+    idx = 1;
+  } else if (io_bytes <= 1048576ULL) {
+    idx = 2;
+  }
+  metrics_io_size_histograms()[idx].record(latency_us);
 }
 
 void record_fuse_op_latency_us(const char *op, const char *transport,
@@ -881,6 +987,7 @@ void record_fuse_op_latency_us(const char *op, const char *transport,
       if (slot.hash.load(std::memory_order_acquire) == h) {
         slot.pending_count.fetch_add(1, std::memory_order_relaxed);
         slot.pending_sum_us.fetch_add(latency_us, std::memory_order_relaxed);
+        atomic_update_max(slot.pending_max_us, latency_us);
         return;
       }
       continue;
@@ -896,6 +1003,7 @@ void record_fuse_op_latency_us(const char *op, const char *transport,
         slot.state.store(2u, std::memory_order_release);
         slot.pending_count.fetch_add(1, std::memory_order_relaxed);
         slot.pending_sum_us.fetch_add(latency_us, std::memory_order_relaxed);
+        atomic_update_max(slot.pending_max_us, latency_us);
         return;
       }
       for (int spin = 0;
@@ -906,6 +1014,7 @@ void record_fuse_op_latency_us(const char *op, const char *transport,
           slot.hash.load(std::memory_order_acquire) == h) {
         slot.pending_count.fetch_add(1, std::memory_order_relaxed);
         slot.pending_sum_us.fetch_add(latency_us, std::memory_order_relaxed);
+        atomic_update_max(slot.pending_max_us, latency_us);
         return;
       }
     }

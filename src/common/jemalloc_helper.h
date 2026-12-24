@@ -339,6 +339,12 @@ class JemallocHelper {
           break;
         }
       }
+      // P39-2: When jemalloc allocated > active consistency check fails (e.g.
+      // cross-thread signed wraparound yielding ~18 EB), clamp exported
+      // allocated_bytes to 0 while keeping allocated_bytes_raw for diagnostics.
+      if (!st.allocated_bytes_valid) {
+        st.allocated_bytes = 0;
+      }
       return st;
     }
 

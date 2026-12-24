@@ -36,12 +36,17 @@
 #include "common/staging_fs_guard.h"
 
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -865,6 +870,25 @@ class LocalRuntimeDirectory {
         return false;
       }
     } else if (errno == ENOENT) {
+      // P37-26: Probe the deepest existing ancestor's backing filesystem
+      // BEFORE calling ::mkdir() so we NEVER create directories inside a FUSE
+      // mountpoint or unbounded tmpfs!
+      std::filesystem::path ancestor =
+          std::filesystem::path(dir_path).parent_path();
+      while (!ancestor.empty()) {
+        struct stat ast {};
+        if (::lstat(ancestor.c_str(), &ast) == 0) {
+          if (!StagingFsGuard::validate_directory(
+                  ancestor.string(), mountpoint, eff_install_dir,
+                  reject_unbounded_tmpfs, err_out)) {
+            return false;
+          }
+          break;
+        }
+        auto next = ancestor.parent_path();
+        if (next == ancestor) break;
+        ancestor = std::move(next);
+      }
       if (::mkdir(dir_path.c_str(), 0700) != 0 && errno != EEXIST) {
         if (err_out) {
           *err_out = "mkdir(" + dir_path + ") failed: " +
@@ -2069,21 +2093,51 @@ class StreamingSnapshotArchive {
     return true;
   }
 
+  // P39-4: First-entry manifest validator hook invoked after parsing the
+  // manifest header and BEFORE extracting any files.
+  using FirstEntryValidator =
+      std::function<bool(const Manifest &mf, const std::string &first_rel_path,
+                         std::string *err_out)>;
+
   static bool extract_to_dir(const std::string &gz_path,
                              const std::string &dst_dir,
                              Manifest *manifest_out = nullptr,
                              std::string *err_out = nullptr,
                              uint64_t override_avail_bytes = UINT64_MAX,
-                             uint64_t override_avail_inodes = UINT64_MAX) {
+                             uint64_t override_avail_inodes = UINT64_MAX,
+                             FirstEntryValidator first_entry_validator = nullptr) {
     if (gz_path.empty() || dst_dir.empty()) return false;
     int in_fd = ::open(gz_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (in_fd < 0) {
       if (err_out) *err_out = "failed to open archive file";
       return false;
     }
-    gzFile gzf = ::gzdopen(in_fd, "rb");
+    bool ok = extract_from_fd(in_fd, dst_dir, manifest_out, err_out,
+                              override_avail_bytes, override_avail_inodes,
+                              std::move(first_entry_validator));
+    ::close(in_fd);
+    return ok;
+  }
+
+  // P39-4 (ByteFuse tos_snapshot.cc): Streaming extraction directly from an
+  // already-open file descriptor (e.g. SCM_RIGHTS / pipe / memfd) with atomic
+  // staging directory rollback on ANY error, FirstEntryValidator pre-check,
+  // and O_EXCL | O_NOFOLLOW protection.
+  static bool extract_from_fd(int raw_in_fd, const std::string &dst_dir,
+                              Manifest *manifest_out = nullptr,
+                              std::string *err_out = nullptr,
+                              uint64_t override_avail_bytes = UINT64_MAX,
+                              uint64_t override_avail_inodes = UINT64_MAX,
+                              FirstEntryValidator first_entry_validator = nullptr) {
+    if (raw_in_fd < 0 || dst_dir.empty()) return false;
+    int dup_fd = ::fcntl(raw_in_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) {
+      if (err_out) *err_out = "failed to dup archive fd";
+      return false;
+    }
+    gzFile gzf = ::gzdopen(dup_fd, "rb");
     if (!gzf) {
-      ::close(in_fd);
+      ::close(dup_fd);
       if (err_out) *err_out = "gzdopen read failed";
       return false;
     }
@@ -2144,11 +2198,24 @@ class StreamingSnapshotArchive {
       return false;
     }
 
+    // Track extracted files & created dirs for atomic rollback on failure.
+    std::vector<std::string> created_files;
+    std::vector<std::string> created_dirs;
+    auto rollback_created = [&]() {
+      for (auto it = created_files.rbegin(); it != created_files.rend(); ++it) {
+        (void)::unlink(it->c_str());
+      }
+      for (auto it = created_dirs.rbegin(); it != created_dirs.rend(); ++it) {
+        (void)::rmdir(it->c_str());
+      }
+    };
+
     char buf[65536];
     for (uint64_t i = 0; i < mf.file_count; ++i) {
       std::string ehdr;
       if (!read_line(&ehdr)) {
         (void)::gzclose(gzf);
+        rollback_created();
         if (err_out) *err_out = "truncated entry header";
         return false;
       }
@@ -2159,6 +2226,7 @@ class StreamingSnapshotArchive {
       if (!(ess >> etag >> path_len >> payload_sz >> crc_hex) ||
           etag != "ENTRY" || path_len == 0 || path_len > 1024) {
         (void)::gzclose(gzf);
+        rollback_created();
         if (err_out) *err_out = "malformed entry header";
         return false;
       }
@@ -2166,6 +2234,7 @@ class StreamingSnapshotArchive {
       if (::gzread(gzf, rel_path.data(), static_cast<unsigned int>(path_len)) !=
           static_cast<int>(path_len)) {
         (void)::gzclose(gzf);
+        rollback_created();
         if (err_out) *err_out = "truncated entry path";
         return false;
       }
@@ -2173,8 +2242,20 @@ class StreamingSnapshotArchive {
       if (::gzread(gzf, &nl, 1) != 1 || nl != '\n' ||
           !is_safe_relative_path(rel_path)) {
         (void)::gzclose(gzf);
+        rollback_created();
         if (err_out) *err_out = "unsafe or malformed entry path";
         return false;
+      }
+      if (i == 0 && first_entry_validator) {
+        std::string verr;
+        if (!first_entry_validator(mf, rel_path, &verr)) {
+          (void)::gzclose(gzf);
+          rollback_created();
+          if (err_out) {
+            *err_out = verr.empty() ? "first entry validation failed" : verr;
+          }
+          return false;
+        }
       }
       uint32_t expected_crc =
           static_cast<uint32_t>(std::strtoul(crc_hex.c_str(), nullptr, 16));
@@ -2189,6 +2270,7 @@ class StreamingSnapshotArchive {
           if (::lstat(sub.c_str(), &dst_st) == 0) {
             if (!S_ISDIR(dst_st.st_mode)) {
               (void)::gzclose(gzf);
+              rollback_created();
               if (err_out) {
                 *err_out = "refusing symlink/non-dir intermediate path: " + sub;
               }
@@ -2197,11 +2279,14 @@ class StreamingSnapshotArchive {
           } else {
             if (::mkdir(sub.c_str(), 0700) != 0 && errno != EEXIST) {
               (void)::gzclose(gzf);
+              rollback_created();
               if (err_out) *err_out = "failed to create dir: " + sub;
               return false;
             }
+            created_dirs.push_back(sub);
             if (::lstat(sub.c_str(), &dst_st) != 0 || !S_ISDIR(dst_st.st_mode)) {
               (void)::gzclose(gzf);
+              rollback_created();
               if (err_out) *err_out = "intermediate path is not a dir: " + sub;
               return false;
             }
@@ -2213,9 +2298,11 @@ class StreamingSnapshotArchive {
                        0600);
       if (ofd < 0) {
         (void)::gzclose(gzf);
+        rollback_created();
         if (err_out) *err_out = "O_EXCL|O_NOFOLLOW open failed for " + rel_path;
         return false;
       }
+      created_files.push_back(full_out);
       uLong calc_crc = ::crc32(0L, Z_NULL, 0);
       uint64_t rem = payload_sz;
       bool ok = true;
@@ -2244,13 +2331,106 @@ class StreamingSnapshotArchive {
       }
       ::close(ofd);
       if (!ok || static_cast<uint32_t>(calc_crc & 0xFFFFFFFFUL) != expected_crc) {
-        ::unlink(full_out.c_str());
         (void)::gzclose(gzf);
+        rollback_created();
         if (err_out) *err_out = "entry payload CRC32 mismatch for " + rel_path;
         return false;
       }
     }
-    return ::gzclose(gzf) == Z_OK;
+    if (::gzclose(gzf) != Z_OK) {
+      rollback_created();
+      if (err_out) *err_out = "gzip stream trailer/CRC error";
+      return false;
+    }
+    return true;
+  }
+};
+
+// P39-4 (ByteFuse RollbackStop): Atomic cross-host migration lease termination
+// coordinator. Ensures rollback stops all active staging/handoff leases exactly
+// once and fences late writers from mutating the rolled-back target.
+class RollbackStop {
+ public:
+  void request_stop() { stopped_.store(true, std::memory_order_release); }
+  bool is_stopped() const { return stopped_.load(std::memory_order_acquire); }
+
+  bool acquire_lease() {
+    if (stopped_.load(std::memory_order_acquire)) return false;
+    active_leases_.fetch_add(1, std::memory_order_acq_rel);
+    if (stopped_.load(std::memory_order_acquire)) {
+      release_lease();
+      return false;
+    }
+    return true;
+  }
+
+  void release_lease() {
+    if (active_leases_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      std::lock_guard<std::mutex> lk(mu_);
+      cv_.notify_all();
+    }
+  }
+
+  // Stops new leases and waits up to `timeout_ms` for active leases to drain.
+  bool stop_and_drain(uint64_t timeout_ms = 5000) {
+    request_stop();
+    std::unique_lock<std::mutex> lk(mu_);
+    return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() {
+      return active_leases_.load(std::memory_order_acquire) == 0;
+    });
+  }
+
+  uint64_t active_leases() const {
+    return active_leases_.load(std::memory_order_acquire);
+  }
+
+ private:
+  std::atomic<bool> stopped_{false};
+  std::atomic<uint64_t> active_leases_{0};
+  std::mutex mu_;
+  std::condition_variable cv_;
+};
+
+// P39-4 (ByteFuse SnapshotOptionFilter): Strips source-host credentials,
+// secrets, and host-local device/socket/cache paths before exporting mount
+// options into a portable cross-host snapshot manifest.
+class SnapshotOptionFilter {
+ public:
+  static bool should_strip_key(std::string_view key) {
+    std::string low;
+    low.reserve(key.size());
+    for (unsigned char c : key) {
+      low.push_back(static_cast<char>(std::tolower(c)));
+    }
+    if (low.find("secret") != std::string::npos ||
+        low.find("token") != std::string::npos ||
+        low.find("password") != std::string::npos ||
+        low.find("passwd") != std::string::npos ||
+        low.find("credential") != std::string::npos ||
+        low.find("sse_c_key") != std::string::npos ||
+        low.find("access_key") != std::string::npos ||
+        low.find("auth") != std::string::npos) {
+      return true;
+    }
+    if (low == "temp_dir" || low == "log_dir" || low == "disk_data_cache_dir" ||
+        low == "vduse_dev" || low == "vhost_user_sock" ||
+        low == "node_table_mmap_path" || low == "uds_path" ||
+        low == "upgrade_sock" || low == "fdstore_state_path" ||
+        low == "mountpoint" || low == "pidfile" || low == "bind_ips") {
+      return true;
+    }
+    return false;
+  }
+
+  static std::map<std::string, std::string> filter(
+      const std::map<std::string, std::string> &opts) {
+    std::map<std::string, std::string> out;
+    for (const auto &kv : opts) {
+      if (!should_strip_key(kv.first)) {
+        out[kv.first] = kv.second;
+      }
+    }
+    return out;
   }
 };
 

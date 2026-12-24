@@ -52,6 +52,7 @@ struct ReadDirSparseAnchor {
   uint64_t offset = 0;
   std::string name;
   std::string page_token;
+  uint64_t page_start_offset = 0;
 };
 
 enum class ReadDirCacheMode : uint8_t {
@@ -159,7 +160,8 @@ class ReadDirSessionCache {
 
   // Appends a directory entry discovered during pagination.
   void append_entry(const ReadDirCachedEntry &entry,
-                    const std::string &current_page_token = "") {
+                    const std::string &current_page_token = "",
+                    uint64_t page_start_offset = 0) {
     std::lock_guard<std::mutex> lk(mu_);
     total_ingested_++;
     if (mode_ == ReadDirCacheMode::kLatestEntryOnly) {
@@ -180,8 +182,8 @@ class ReadDirSessionCache {
     // Tier 2: Strided sparse checkpoint every sparse_stride_ entries.
     if (entry.offset % sparse_stride_ == 0) {
       if (sparse_cache_.empty() || sparse_cache_.back().offset < entry.offset) {
-        sparse_cache_.push_back(
-            ReadDirSparseAnchor{entry.offset, entry.name, current_page_token});
+        sparse_cache_.push_back(ReadDirSparseAnchor{
+            entry.offset, entry.name, current_page_token, page_start_offset});
       }
     }
   }

@@ -16,6 +16,10 @@
 
 #include "cd_json.h"
 
+#include <climits>
+#include <cstdint>
+#include <strings.h>
+
 namespace OssFileSystem {
 namespace clouddrive {
 
@@ -35,8 +39,9 @@ int64_t json_int(const JsonNode &n, int64_t def) {
   if (!n) return def;
   auto v = n.value();
   if (v.empty()) return def;
-  // Some APIs (Google "size") send integers as JSON strings.
-  int64_t out = 0;
+  // P37-15: Overflow-safe unsigned accumulation (avoids signed overflow UB and
+  // properly parses INT64_MIN).
+  uint64_t acc = 0;
   bool neg = false;
   size_t i = 0;
   if (v[0] == '-') {
@@ -44,11 +49,20 @@ int64_t json_int(const JsonNode &n, int64_t def) {
     i = 1;
   }
   if (i >= v.size()) return def;
+  const uint64_t limit =
+      neg ? (static_cast<uint64_t>(INT64_MAX) + 1ULL)
+          : static_cast<uint64_t>(INT64_MAX);
   for (; i < v.size(); i++) {
     if (v[i] < '0' || v[i] > '9') return def;
-    out = out * 10 + (v[i] - '0');
+    const uint64_t digit = static_cast<uint64_t>(v[i] - '0');
+    if (acc > (limit - digit) / 10ULL) return def;
+    acc = acc * 10ULL + digit;
   }
-  return neg ? -out : out;
+  if (neg) {
+    if (acc == static_cast<uint64_t>(INT64_MAX) + 1ULL) return INT64_MIN;
+    return -static_cast<int64_t>(acc);
+  }
+  return static_cast<int64_t>(acc);
 }
 
 double json_double(const JsonNode &n, double def) {
@@ -66,7 +80,17 @@ bool json_bool(const JsonNode &n, bool def) {
   if (!n) return def;
   auto v = n.value();
   if (v.empty()) return def;
-  return v[0] == 't' || v[0] == 'T';
+  // P37-15: Strict boolean matching (never treat arbitrary "t..." strings like
+  // "turbo" as true!).
+  if ((v.size() == 4 && strncasecmp(v.data(), "true", 4) == 0) ||
+      (v.size() == 1 && v[0] == '1')) {
+    return true;
+  }
+  if ((v.size() == 5 && strncasecmp(v.data(), "false", 5) == 0) ||
+      (v.size() == 1 && v[0] == '0')) {
+    return false;
+  }
+  return def;
 }
 
 }  // namespace clouddrive

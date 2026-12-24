@@ -258,7 +258,7 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
            "cd-accesslog <sec|status|file <path|off> [max_q]|dump|jsonl|off>, cd-inode-peek <path>, "
            "cd-mem-purge [fraction], cd-mem-prof <status|start|stop|dump [path]>, "
            "cd-qos <status|reset|set k=v...>, "
-           "cd-persist-state, cd-reload-creds [path], "
+           "cd-persist-state, cd-reload-creds [path], cd-reload-ssec, "
            "cd-pool-health [stall_ms], cd-flags <list|get k|set k v>, "
            "cd-mem-stats, cd-failpoint <status|clear|set name errno|delay_ms val [times]>, "
            "cd-mounts [status|register|unregister|quota], cd-kernel-trace, cd-transport-probe\n";
@@ -1620,6 +1620,23 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
            std::to_string(provider_shared->s3_creds->reloads_ok()) +
            ",\"reloads_failed\":" +
            std::to_string(provider_shared->s3_creds->reloads_failed()) +
+           "}\n";
+  }
+
+  if (cmd == "cd-reload-ssec") {
+    if (!provider_shared || !provider_shared->s3_sse_mgr) {
+      return "ERROR s3 SSE manager not active\n";
+    }
+    std::string err;
+    if (!provider_shared->s3_sse_mgr->reload_key_file(&err)) {
+      return "ERROR " + err + "\n";
+    }
+    return "{\"ok\":true,\"reloads_ok\":" +
+           std::to_string(provider_shared->s3_sse_mgr->reloads_ok()) +
+           ",\"reloads_failed\":" +
+           std::to_string(provider_shared->s3_sse_mgr->reloads_failed()) +
+           ",\"fail_closed\":" +
+           (provider_shared->s3_sse_mgr->is_failed_closed() ? "true" : "false") +
            "}\n";
   }
 

@@ -379,19 +379,56 @@ class ShardedLruMap {
         }
       }
     }
-    // Pass 2: trim oldest entries per shard down to fair share of `left_cnt`.
-    const size_t per_shard_left = static_cast<size_t>(left_cnt / kNumShards);
-    size_t rem = static_cast<size_t>(left_cnt % kNumShards);
+    // Pass 2 (P38-8): Compute global total across shards first so skewed hash
+    // distributions with empty shards never over-evict populated shards.
+    std::array<size_t, kNumShards> sz{};
+    size_t total = 0;
     for (size_t i = 0; i < kNumShards; ++i) {
-      const size_t cap_i = per_shard_left + (i < rem ? 1 : 0);
+      std::lock_guard<std::mutex> lk(shards_[i].mu);
+      sz[i] = shards_[i].list.size();
+      total += sz[i];
+    }
+    if (total <= left_cnt) {
+      return evicted;
+    }
+    size_t excess = total - static_cast<size_t>(left_cnt);
+    // Distribute `excess` proportionally across populated shards (largest first
+    // for any integer remainder) so global remaining count == `left_cnt`.
+    std::array<size_t, kNumShards> evict_plan{};
+    size_t planned = 0;
+    for (size_t i = 0; i < kNumShards; ++i) {
+      if (sz[i] == 0) continue;
+      size_t drop = static_cast<size_t>(
+          (static_cast<uint64_t>(sz[i]) * excess) / total);
+      evict_plan[i] = std::min(drop, sz[i]);
+      planned += evict_plan[i];
+    }
+    while (planned < excess) {
+      size_t best_idx = kNumShards;
+      size_t best_rem = 0;
+      for (size_t i = 0; i < kNumShards; ++i) {
+        size_t rem_i = sz[i] - evict_plan[i];
+        if (rem_i > best_rem) {
+          best_rem = rem_i;
+          best_idx = i;
+        }
+      }
+      if (best_idx == kNumShards) break;
+      evict_plan[best_idx]++;
+      planned++;
+    }
+    for (size_t i = 0; i < kNumShards; ++i) {
+      size_t to_drop = evict_plan[i];
+      if (to_drop == 0) continue;
       auto &sh = shards_[i];
       std::lock_guard<std::mutex> lk(sh.mu);
-      while (sh.list.size() > cap_i) {
+      while (to_drop > 0 && !sh.list.empty()) {
         auto &back = sh.list.back();
         to_destroy.push_back(std::move(back.second));
         sh.map.erase(back.first);
         sh.list.pop_back();
         ++evicted;
+        --to_drop;
       }
     }
     return evicted;

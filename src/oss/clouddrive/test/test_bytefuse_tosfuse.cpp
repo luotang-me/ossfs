@@ -6799,6 +6799,7 @@ TEST(ByteFuseTosFuseP16Test, S3SseRecoveryAndWritableUserXattrs) {
   cfg.s3_secret_key = "sk";
   cfg.s3_sse_mode = "sse-c";
   cfg.s3_sse_c_key_file = key_file;
+  cfg.s3_allow_insecure_ssec_http = true;
   ASSERT_EQ(cfg.finalize(&err), 0) << err;
   // Raw inline secret must never appear in to_json().
   cfg.s3_sse_c_key = k1_b64;

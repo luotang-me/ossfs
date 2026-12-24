@@ -96,21 +96,36 @@ void MountpointQosController::configure(Dim d, uint64_t rate_per_sec,
   const size_t idx = static_cast<size_t>(d);
   if (idx >= kNumDims) return;
   auto &b = buckets_[idx];
+  const uint64_t prev_rate = b.rate_per_sec.load(std::memory_order_acquire);
   const uint64_t eff_burst =
       (rate_per_sec == 0) ? 0 : (burst > 0 ? burst : rate_per_sec);
   b.rate_per_sec.store(rate_per_sec, std::memory_order_release);
   b.burst.store(eff_burst, std::memory_order_release);
-  // Seed bucket with initial burst (capped to 200ms worth for smooth ramp-in if
-  // burst is large, minimum 1 token / 64 KiB for immediate startup).
-  uint64_t init_tok = eff_burst;
-  if (d == Dim::kReadBw || d == Dim::kWriteBw) {
-    init_tok = std::min<uint64_t>(
-        eff_burst, std::max<uint64_t>(eff_burst / 5, 65536ULL));
-  } else if (eff_burst > 10) {
-    init_tok = std::max<uint64_t>(1, eff_burst / 5);
+  if (prev_rate > 0 && rate_per_sec > 0) {
+    // P38-6: When re-configuring an already-active QoS bucket, clamp existing
+    // tokens to the new burst ceiling instead of gifting a fresh free burst.
+    uint64_t cur = b.tokens.load(std::memory_order_relaxed);
+    while (cur > eff_burst) {
+      if (b.tokens.compare_exchange_weak(cur, eff_burst,
+                                         std::memory_order_release,
+                                         std::memory_order_relaxed)) {
+        break;
+      }
+    }
+  } else {
+    // Initial enable (or disable -> 0): seed bucket with initial burst (capped
+    // to 200ms worth for smooth ramp-in if burst is large, minimum 1 token /
+    // 64 KiB for immediate startup).
+    uint64_t init_tok = eff_burst;
+    if (d == Dim::kReadBw || d == Dim::kWriteBw) {
+      init_tok = std::min<uint64_t>(
+          eff_burst, std::max<uint64_t>(eff_burst / 5, 65536ULL));
+    } else if (eff_burst > 10) {
+      init_tok = std::max<uint64_t>(1, eff_burst / 5);
+    }
+    b.tokens.store(init_tok, std::memory_order_release);
+    b.last_refill_ns.store(steady_now_ns(), std::memory_order_release);
   }
-  b.tokens.store(init_tok, std::memory_order_release);
-  b.last_refill_ns.store(steady_now_ns(), std::memory_order_release);
 
   const uint32_t bit = 1u << static_cast<uint32_t>(idx);
   if (rate_per_sec > 0) {

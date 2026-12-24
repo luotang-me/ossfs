@@ -250,11 +250,13 @@ class RemoteFastFail {
     if (http_status == 401) return true;
     if (http_status != 403) return false;
     if (err_code.empty()) return !is_head;
+    // P37-12: RequestTimeTooSkewed is a recoverable clock-skew condition (auto-
+    // calibrated from server Date/<ServerTime>), NOT a terminal auth failure.
     return err_code == "InvalidAccessKeyId" ||
            err_code == "SignatureDoesNotMatch" ||
            err_code == "AccessDenied" || err_code == "ExpiredToken" ||
            err_code == "InvalidToken" || err_code == "AccountProblem" ||
-           err_code == "InvalidSecurity" || err_code == "RequestTimeTooSkewed";
+           err_code == "InvalidSecurity";
   }
 
  private:
@@ -398,6 +400,17 @@ class ParentDirMetaCoalescer {
     remap_map(last_flushed_ms_);
     remap_map(dirty_since_ms_);
     remap_map(ryow_overlay_);
+  }
+
+  // P38-5: Remove deleted directories from coalescer state on rmdir().
+  void erase(std::string_view dir_path) {
+    if (dir_path.empty()) return;
+    std::string key(dir_path);
+    while (key.size() > 1 && key.back() == '/') key.pop_back();
+    std::lock_guard<std::mutex> lk(mu_);
+    last_flushed_ms_.erase(key);
+    dirty_since_ms_.erase(key);
+    ryow_overlay_.erase(key);
   }
 
   // Backward-compatible alias for record_dirty_parent().

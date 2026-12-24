@@ -612,6 +612,10 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
         auto *dfi = static_cast<FileInode *>(inode);
         if (write_mode() == WriteMode::Random && dfi->rw_ctx != nullptr &&
             dfi->rw_ctx->staging_fd >= 0) {
+          // P37-1: Drain & cancel preupload_session before mutating detached staging_fd.
+          if (!dfi->rw_ctx->reset_preupload_session(30000)) {
+            return -EBUSY;
+          }
           if (::ftruncate(dfi->rw_ctx->staging_fd, stbuf->st_size) < 0) {
             return -errno;
           }
@@ -743,15 +747,13 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
   if ((to_set & FUSE_SET_ATTR_SIZE) && !inode->is_dir()) {
     kill_suidgid = true;
   }
+  bool need_clear_sec_cap = false;
   if (kill_suidgid && !inode->is_dir()) {
     if (inode->clear_suid_sgid_bits_locked()) {
       mode_changed = true;
     }
-    if (inode->saw_security_capability_xattr.exchange(
-            false, std::memory_order_acq_rel)) {
-      (void)PERFORM_BACKGROUND_OBJ_REQUEST(this, remove_xattr, ref.inode_path,
-                                           "security.capability");
-      xattr_cache_.invalidate_key(nodeid, "security.capability");
+    if (inode->saw_security_capability_xattr.load(std::memory_order_acquire)) {
+      need_clear_sec_cap = true;
     }
   }
   // P29 (P0-6): Unflushed `pending_create` files do not exist remotely yet;
@@ -790,7 +792,8 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
     if (!defer_remote_meta) {
       const int meta_domains = (mode_changed ? 1 : 0) +
                                (owner_to_set != 0 ? 1 : 0) +
-                               ((set_mtime || set_atime) ? 1 : 0);
+                               ((set_mtime || set_atime) ? 1 : 0) +
+                               (need_clear_sec_cap ? 1 : 0);
       bool batched_ok = false;
       if (meta_domains >= 2) {
         IObjStore::BatchMetaUpdate bupd;
@@ -809,12 +812,22 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
           bupd.mtime_ms = mtime_ms;
           bupd.atime_ms = atime_ms;
         }
+        if (need_clear_sec_cap) {
+          bupd.xattr_removes.push_back("security.capability");
+        }
         int br = PERFORM_BACKGROUND_OBJ_REQUEST(this, batch_set_meta,
                                                 ref.inode_path, bupd);
         if (br == 0) {
           batched_ok = true;
-        } else if (br != -ENOSYS && br != -ENOTSUP && br != -EOPNOTSUPP &&
-                   br != -ENOENT) {
+          if (need_clear_sec_cap) {
+            inode->saw_security_capability_xattr.store(
+                false, std::memory_order_release);
+            xattr_cache_.invalidate_key(nodeid, "security.capability");
+            need_clear_sec_cap = false;
+          }
+        } else if (br != -ENOSYS && br != -ENOTSUP && br != -EOPNOTSUPP) {
+          // P37-11: Propagate -ENOENT too rather than silently returning 0 on a
+          // remotely deleted file.
           LOG_WARN("setattr batch_set_meta failed for `: `", ref.inode_path, br);
           rollback_attrs();
           return br;
@@ -824,8 +837,7 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
         if (mode_changed) {
           int pr = PERFORM_BACKGROUND_OBJ_REQUEST(
               this, set_permission, ref.inode_path, inode->get_mode() & 07777);
-          if (pr < 0 && pr != -ENOSYS && pr != -ENOTSUP && pr != -EOPNOTSUPP &&
-              pr != -ENOENT) {
+          if (pr < 0 && pr != -ENOSYS && pr != -ENOTSUP && pr != -EOPNOTSUPP) {
             LOG_WARN("setattr set_permission failed for `: `", ref.inode_path,
                      pr);
             rollback_attrs();
@@ -837,7 +849,7 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
               this, set_owner, ref.inode_path, inode->get_uid(),
               inode->get_gid(), owner_to_set);
           if (orr < 0 && orr != -ENOSYS && orr != -ENOTSUP &&
-              orr != -EOPNOTSUPP && orr != -ENOENT) {
+              orr != -EOPNOTSUPP) {
             LOG_WARN("setattr set_owner failed for `: `", ref.inode_path, orr);
             rollback_attrs();
             return orr;
@@ -846,16 +858,26 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
         if (set_mtime || set_atime) {
           int tr = PERFORM_BACKGROUND_OBJ_REQUEST(
               this, set_times, ref.inode_path, mtime_ms, atime_ms);
-          if (tr < 0 && tr != -ENOSYS && tr != -ENOTSUP) {
+          if (tr < 0 && tr != -ENOSYS && tr != -ENOTSUP && tr != -EOPNOTSUPP) {
             rollback_attrs();
             return tr;
           }
         }
+        if (need_clear_sec_cap) {
+          // P37-11: Remove security.capability AFTER primary setattr succeeds.
+          inode->saw_security_capability_xattr.store(false,
+                                                     std::memory_order_release);
+          (void)PERFORM_BACKGROUND_OBJ_REQUEST(this, remove_xattr,
+                                               ref.inode_path,
+                                               "security.capability");
+          xattr_cache_.invalidate_key(nodeid, "security.capability");
+          need_clear_sec_cap = false;
+        }
       }
     } else {
-      // P23 (P0-8): Record deferred chmod/chown/mtime on dirty/pending_create
-      // files so writer flush() persists POSIX metadata onto S3 right after
-      // upload!
+      // P23 (P0-8) + P37-2: Record deferred chmod/chown/mtime/atime/cap-clear on
+      // dirty/pending_create files so writer flush() persists POSIX metadata
+      // onto S3 right after upload!
       auto *dfi = static_cast<FileInode *>(inode);
       if (mode_changed) dfi->has_pending_mode = true;
       if (owner_to_set != 0) {
@@ -865,8 +887,35 @@ int OssFs::setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
       if (set_mtime) {
         dfi->has_pending_mtime = true;
         dfi->pending_mtime_ms = mtime_ms;
+        dfi->pending_mtime_ts = new_mtime;
+      }
+      if (set_atime) {
+        dfi->has_pending_atime = true;
+        dfi->pending_atime_ms = atime_ms;
+        dfi->pending_atime_ts = new_atime;
+      }
+      if (need_clear_sec_cap) {
+        dfi->saw_security_capability_xattr.store(false,
+                                                 std::memory_order_release);
+        dfi->pending_xattr_ops.push_back(FileInode::PendingXattrOp{
+            "security.capability", {}, 0, /*is_remove=*/true});
+        xattr_cache_.invalidate_key(nodeid, "security.capability");
+        need_clear_sec_cap = false;
       }
     }
+  } else if (need_clear_sec_cap) {
+    inode->saw_security_capability_xattr.store(false,
+                                               std::memory_order_release);
+    (void)PERFORM_BACKGROUND_OBJ_REQUEST(this, remove_xattr, ref.inode_path,
+                                         "security.capability");
+    xattr_cache_.invalidate_key(nodeid, "security.capability");
+    need_clear_sec_cap = false;
+  }
+  if (inode->is_dir() && (set_mtime || set_atime)) {
+    // P37-8 / P38-5: Explicit utimensat() on a directory supersedes any
+    // earlier coalesced child-mutation mtime in OssFs::parent_meta_coalescer_.
+    parent_meta_coalescer_.record_explicit_utimens(
+        ref.inode_path, set_mtime ? new_mtime : inode->attr.mtime);
   }
   if (to_set & FUSE_SET_ATTR_CTIME) {
     inode->touch_ctime();
@@ -948,6 +997,10 @@ int OssFs::hdfs_setattr(uint64_t nodeid, struct stat *stbuf, int to_set,
         auto *dfi = static_cast<FileInode *>(inode);
         if (write_mode() == WriteMode::Random && dfi->rw_ctx != nullptr &&
             dfi->rw_ctx->staging_fd >= 0) {
+          // P37-1: Drain & cancel preupload_session before mutating detached staging_fd.
+          if (!dfi->rw_ctx->reset_preupload_session(30000)) {
+            return -EBUSY;
+          }
           if (::ftruncate(dfi->rw_ctx->staging_fd, stbuf->st_size) < 0) {
             return -errno;
           }
@@ -1732,6 +1785,23 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
     // If we are here, we'll be sure that no dst_path(file or dir) exists on the
     // cloud.
   } else if (src_node->is_dir() || (dst_node && dst_node->is_dir())) {
+    // P37-8: Enforce POSIX -ENOTDIR / -EISDIR against cold remote destination
+    // when dst_node is not cached locally.
+    if (dst_node == nullptr) {
+      struct stat cold_st {};
+      CompactEtag cold_etag;
+      int sr = stat_remote(dst_path, &cold_st, &cold_etag);
+      if (sr == 0) {
+        if (src_node->is_dir() && !S_ISDIR(cold_st.st_mode)) {
+          return -ENOTDIR;
+        }
+        if (!src_node->is_dir() && S_ISDIR(cold_st.st_mode)) {
+          return -EISDIR;
+        }
+      } else if (sr != -ENOENT) {
+        return sr;
+      }
+    }
     bool is_empty = false;
     int r =
         PERFORM_BACKGROUND_OBJ_REQUEST(this, is_dir_empty, dst_path, is_empty);
@@ -1742,6 +1812,15 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
     if (!is_empty) {
       LOG_ERROR("dir ` is not empty in cloud, cannot rename", dst_path);
       return -ENOTEMPTY;
+    }
+  } else if (dst_node == nullptr && !src_node->is_dir()) {
+    // Cold remote check when renaming a file onto an uncached path: reject
+    // overwriting a remote directory with -EISDIR.
+    struct stat cold_st {};
+    CompactEtag cold_etag;
+    int sr = stat_remote(dst_path, &cold_st, &cold_etag);
+    if (sr == 0 && S_ISDIR(cold_st.st_mode)) {
+      return -EISDIR;
     }
   }
 
@@ -1774,9 +1853,10 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
                             enable_hide_inode() && !need_hide && dst_node &&
                             !dst_node->is_stale && dst_node->is_file() &&
                             dst_node->open_ref_cnt == 0 &&
-                            dst_node->lookup_cnt > 0 && is_cloud_drive_mode();
+                            dst_node->lookup_cnt > 0;
   bool did_retain_lookup = false;
   std::string retained_hpath;
+  RetainedReadEntry pending_retain_entry;
   std::string hidden_orig_name;
   uint64_t hidden_orig_parent_id = 0;
   Inode *hidden_orig_parent = nullptr;
@@ -1805,22 +1885,19 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
     (void)unlink_intent_journal_.record_prepare(hpath);
     int hr = rename_file(dst_path, hpath, /*dst_exists=*/false);
     if (hr == 0) {
+      // P37-8: Two-phase Lookup-to-Open retention — stage entry locally and
+      // publish into OverwriteRetentionTable ONLY after rename_file(src, dst)
+      // commits and dst_node is detached so a concurrent open(O_RDONLY) can
+      // never race with a failing rename rollback!
       did_retain_lookup = true;
       retained_hpath = hpath;
-      RetainedReadEntry ent;
-      ent.nodeid = dst_node->nodeid;
-      ent.original_path = dst_path;
-      ent.hidden_key = hpath;
-      ent.etag = get_inode_etag(dst_node).to_string();
-      ent.size = dst_node->attr.size;
-      RetainedReadEntry evicted;
-      bool did_evict = false;
-      overwrite_retention_.retain(std::move(ent), &evicted, &did_evict);
-      if (did_evict && !evicted.hidden_key.empty()) {
-        std::string evk = std::move(evicted.hidden_key);
-        if (evk[0] != '/') evk.insert(evk.begin(), '/');
-        hidden_delete_queue_.enqueue(std::move(evk));
-      }
+      pending_retain_entry.nodeid = dst_node->nodeid;
+      pending_retain_entry.binding_epoch =
+          dst_node->binding_epoch.load(std::memory_order_acquire);
+      pending_retain_entry.original_path = dst_path;
+      pending_retain_entry.hidden_key = hpath;
+      pending_retain_entry.etag = get_inode_etag(dst_node).to_string();
+      pending_retain_entry.size = dst_node->attr.size;
     } else {
       (void)unlink_intent_journal_.record_commit(hpath);
     }
@@ -1876,10 +1953,9 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
     if (did_prepare_dst_retained && dst_node) {
       dst_node->clear_retained_meta();
     }
-    // P23 (P0-6): Roll back preemptively moved `dst_path` so a failed rename
-    // NEVER destroys the pre-existing destination file!
+    // P23 (P0-6) + P37-8: Roll back preemptively moved `dst_path` cleanly (it
+    // was not published to overwrite_retention_ yet, so zero concurrent opens).
     if (did_retain_lookup && !retained_hpath.empty()) {
-      (void)overwrite_retention_.take(dst_node->nodeid, nullptr);
       int rb = rename_file(retained_hpath, dst_path, /*dst_exists=*/false);
       if (rb == 0) {
         (void)unlink_intent_journal_.record_commit(retained_hpath);
@@ -1929,6 +2005,15 @@ int OssFs::do_rename_locked(DirInode *o_parent, DirInode *n_parent,
     // has surviving hardlinks, in which case only the overwritten link is
     // detached and a surviving alias is promoted if primary was overwritten).
     if (dst_node && !need_hide) {
+      if (did_retain_lookup && !dst_has_surviving_hardlink) {
+        // P37-8: Publish retained entry ONLY after rename committed; refuse to
+        // evict an existing active pinned slot when at 128-slot cap (fall back
+        // to deferred deletion of the newly replaced hidden key instead).
+        if (!overwrite_retention_.try_retain_no_evict(
+                std::move(pending_retain_entry))) {
+          hidden_delete_queue_.enqueue(retained_hpath);
+        }
+      }
       if (dst_has_surviving_hardlink && dst_node->is_file()) {
         auto *dfi = static_cast<FileInode *>(dst_node);
         if (dst_is_secondary_alias) {
@@ -2653,7 +2738,21 @@ int OssFs::unlink(uint64_t parent, std::string_view name, uid_t caller_uid,
 
   if (!has_surviving_hardlink && enable_hide_inode() && child->is_file() &&
       child->open_ref_cnt > 0) {
-    return hide_inode(parent_inode, child, ref.parent_path);
+    int hr = hide_inode(parent_inode, child, ref.parent_path);
+    if (hr == 0) {
+      // P38-4: Run uniform parent timestamp/coalescer/prefetch/stateless-dir
+      // invalidation on the hide_inode() fast path too!
+      struct timespec now {};
+      clock_gettime(CLOCK_REALTIME, &now);
+      (void)VersionedAttrCacheCoordinator::global().try_update_parent_time_ordered(
+          *parent_inode, now, /*is_local_mutation=*/true);
+      (void)parent_meta_coalescer_.record_dirty_parent(ref.parent_path, 0, &now);
+      parent_inode->stateless_eof_off.store(-1, std::memory_order_release);
+      parent_inode->stateless_eof_ms.store(0, std::memory_order_release);
+      SharedPrefetchPool::global().invalidate_path(
+          SharedPrefetchPool::mount_id_for_ptr(this), full_path);
+    }
+    return hr;
   }
 
   // P20 (P0-10) / P23 (P0-10) / P36-3: Snapshot RetainedDetachedMeta for open
@@ -2726,6 +2825,8 @@ int OssFs::unlink(uint64_t parent, std::string_view name, uid_t caller_uid,
     }
   }
   parent_inode->name_cache.record_remove(name);
+  parent_inode->stateless_eof_off.store(-1, std::memory_order_release);
+  parent_inode->stateless_eof_ms.store(0, std::memory_order_release);
   {
     struct timespec now {};
     clock_gettime(CLOCK_REALTIME, &now);
@@ -2917,7 +3018,7 @@ std::string OssFs::inspect_nodetable_paginated(uint64_t start_inode,
     bool is_stale = false;
     bool lock_contended = false;
   };
-  std::vector<Row> all;
+  std::vector<uint64_t> keys;
   size_t total_nodes = 0;
   {
     std::unique_lock<std::mutex> map_lk(inodes_map_lck_, std::try_to_lock);
@@ -2926,10 +3027,29 @@ std::string OssFs::inspect_nodetable_paginated(uint64_t start_inode,
              std::to_string(runtime_id_) + ",\"total\":0,\"count\":0,\"nodes\":[]}";
     }
     total_nodes = global_inodes_map_.size();
-    all.reserve(total_nodes);
+    keys.reserve(total_nodes);
     for (const auto &kv : global_inodes_map_) {
-      if (kv.first < start_inode || !kv.second) continue;
-      Inode *in = kv.second;
+      if (kv.first >= start_inode && kv.second) {
+        keys.push_back(kv.first);
+      }
+    }
+  }
+  std::sort(keys.begin(), keys.end());
+  const size_t want_n = std::min(limit, keys.size());
+  const uint64_t next_cursor =
+      (want_n < keys.size()) ? keys[want_n] : 0ULL;
+  // P38-6: Time-slice `inodes_map_lck_` in ~500 us windows so diagnostic scans
+  // over large inode tables never cause multi-millisecond tail latency spikes.
+  std::vector<Row> all;
+  all.reserve(want_n);
+  size_t idx = 0;
+  while (idx < want_n) {
+    std::unique_lock<std::mutex> map_lk(inodes_map_lck_);
+    const auto slice_start = std::chrono::steady_clock::now();
+    for (; idx < want_n; ++idx) {
+      auto it = global_inodes_map_.find(keys[idx]);
+      if (it == global_inodes_map_.end() || !it->second) continue;
+      Inode *in = it->second;
       Row row;
       row.nodeid = in->nodeid;
       row.parent_nodeid = in->parent_nodeid;
@@ -2945,13 +3065,22 @@ std::string OssFs::inspect_nodetable_paginated(uint64_t start_inode,
         row.lock_contended = true;
       }
       all.push_back(row);
+      if (((idx + 1) & 31u) == 0) {
+        auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - slice_start)
+                              .count();
+        if (elapsed_us >= 500) {
+          ++idx;
+          break;
+        }
+      }
+    }
+    map_lk.unlock();
+    if (idx < want_n && photon::CURRENT != nullptr) {
+      photon::thread_yield();
     }
   }
-  std::sort(all.begin(), all.end(),
-            [](const Row &a, const Row &b) { return a.nodeid < b.nodeid; });
-  const size_t emit_n = std::min(limit, all.size());
-  const uint64_t next_cursor =
-      (emit_n < all.size()) ? all[emit_n].nodeid : 0ULL;
+  const size_t emit_n = all.size();
   std::string out = "{\"runtime_id\":" + std::to_string(runtime_id_) +
                     ",\"total\":" + std::to_string(total_nodes) +
                     ",\"start_inode\":" + std::to_string(start_inode) +
@@ -2982,6 +3111,42 @@ int OssFs::open_mmap_node_table(const std::string &table_path,
   auto tbl = std::make_unique<MmapNodeTable>();
   int rc = tbl->open_or_recover(table_path, wal_path, initial_slots);
   if (rc != 0) return rc;
+  // P38-5: Hydrate persisted nodes from MmapNodeTable into global_inodes_map_
+  // and advance id_manager_ past next_nodeid so restarts preserve NodeIDs.
+  std::vector<UpgradeInodeSnapshot> snaps;
+  tbl->for_each_node([&](const MmapNodeTable::NodeRecord &rec) {
+    if (rec.nodeid <= kMountPointNodeId || rec.unlinked || rec.name.empty()) {
+      return;
+    }
+    UpgradeInodeSnapshot s;
+    s.nodeid = rec.nodeid;
+    s.parent_nodeid = rec.parent_nodeid;
+    s.name = rec.name;
+    s.type = static_cast<uint8_t>(rec.is_dir ? InodeType::kDir : InodeType::kFile);
+    s.size = rec.size;
+    s.mtime_sec = rec.mtime_sec;
+    s.mtime_nsec = rec.mtime_nsec;
+    s.mode = rec.mode;
+    s.uid = rec.uid;
+    s.gid = rec.gid;
+    s.lookup_cnt = rec.lookup_cnt > 0 ? rec.lookup_cnt : 1;
+    snaps.push_back(std::move(s));
+  });
+  if (!snaps.empty()) {
+    // Topological sort by parent_nodeid ascending (root=1 first) so parents
+    // exist before children during import_upgrade_inodes().
+    std::sort(snaps.begin(), snaps.end(),
+              [](const UpgradeInodeSnapshot &a, const UpgradeInodeSnapshot &b) {
+                if (a.parent_nodeid != b.parent_nodeid) {
+                  return a.parent_nodeid < b.parent_nodeid;
+                }
+                return a.nodeid < b.nodeid;
+              });
+    (void)import_upgrade_inodes(snaps,
+                                std::max<uint64_t>(2, tbl->next_nodeid()));
+  } else if (id_manager_ && tbl->next_nodeid() > 2) {
+    id_manager_->advance_to(tbl->next_nodeid());
+  }
   mmap_node_table_ = std::move(tbl);
   return 0;
 }
@@ -3037,6 +3202,7 @@ int OssFs::acquire_continuation_path_lock(
   struct WaitState {
     std::mutex mu;
     std::condition_variable cv;
+    photon::condition_variable pcv;
     std::atomic<bool> done{false};
     int err = 0;
     AsyncContinuationPathLock::Grant grant;
@@ -3053,6 +3219,9 @@ int OssFs::acquire_continuation_path_lock(
           st->done.store(true, std::memory_order_release);
         }
         st->cv.notify_all();
+        if (photon::CURRENT != nullptr) {
+          st->pcv.notify_all();
+        }
       },
       &queued, make_continuation_gen_resolver());
 
@@ -3063,7 +3232,11 @@ int OssFs::acquire_continuation_path_lock(
         (void)async_path_lock_.cancel_waiter(wid);
       }
       if (photon::CURRENT != nullptr) {
-        photon::thread_usleep(200);
+        // P38-5: Event-driven Photon CV wait (bounded 5ms for interrupt check)
+        // instead of 200 us busy polling.
+        if (!st->done.load(std::memory_order_acquire)) {
+          st->pcv.wait_no_lock(5000);
+        }
       } else {
         std::unique_lock<std::mutex> lk(st->mu);
         st->cv.wait_for(lk, std::chrono::milliseconds(5), [&]() {

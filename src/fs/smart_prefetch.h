@@ -504,6 +504,16 @@ class SharedPrefetchPool {
           active_ram_bytes_ -= sz;
           revisit_ram_bytes_ += sz;
         }
+        // P38-3: Decrement active_stream_counts_ when demoting a block out of
+        // kActiveWindow so per-stream active-window protection never leaks.
+        auto scit = active_stream_counts_.find(StreamKey{mount_id, path});
+        if (scit != active_stream_counts_.end()) {
+          if (scit->second <= 1) {
+            active_stream_counts_.erase(scit);
+          } else {
+            scit->second--;
+          }
+        }
         moved++;
       } else {
         ++it;
@@ -531,6 +541,7 @@ class SharedPrefetchPool {
       SpillCallback legacy_cb;
     };
     std::vector<PendingSpill> candidates;
+    size_t ram_dropped = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
       // Drop idle kRevisitOnly blocks in RAM only (never spill to disk!).
@@ -544,10 +555,11 @@ class SharedPrefetchPool {
           ++it;
         }
       }
-      for (auto &ent : active_lru_) {
+      for (auto it = active_lru_.begin(); it != active_lru_.end();) {
         if (max_spill_blocks > 0 && candidates.size() >= max_spill_blocks) {
           break;
         }
+        auto &ent = *it;
         if (!ent.spilled && ent.data && !ent.data->empty() &&
             now >= ent.last_access_ms &&
             (now - ent.last_access_ms) >= idle_threshold_ms) {
@@ -565,14 +577,23 @@ class SharedPrefetchPool {
               lcb = spill_cb_;
             }
           }
-          if (!scb && !lcb) continue;
+          if (!scb && !lcb) {
+            // P38-3: When no disk spill callback is configured, drop idle
+            // active blocks directly from RAM so idle mounts release memory.
+            auto cur = it++;
+            remove_locked(Loc{PrefetchRetentionTier::kActiveWindow, cur});
+            evictions_active_.fetch_add(1, std::memory_order_relaxed);
+            ram_dropped++;
+            continue;
+          }
           candidates.push_back(
               PendingSpill{ent.key, ent.data, std::move(scb), std::move(lcb)});
         }
+        ++it;
       }
     }
 
-    size_t demoted = 0;
+    size_t demoted = ram_dropped;
     for (const auto &c : candidates) {
       bool ok = c.scoped_cb
                     ? c.scoped_cb(c.key.mount_id, c.key.path, c.key.offset,

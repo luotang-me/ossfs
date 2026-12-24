@@ -11,6 +11,7 @@ import io
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -36,6 +37,8 @@ decode_opts = load_tool("decode_prefix_mount_options", "decode_prefix_mount_opti
 gtest_evidence = load_tool("run_gtest_evidence", "run_gtest_evidence.py")
 hardlink_meta = load_tool("check_hardlink_meta_patch", "check_hardlink_meta_patch.py")
 nodetable_probe = load_tool("nodetable_probe", "nodetable_probe.py")
+capture_cov = load_tool("capture_coverage", "capture_coverage.py")
+observe_io = load_tool("observe_large_io", "observe_large_io.py")
 
 
 def build_flatmap_image(page_size: int, slots_data) -> bytes:
@@ -378,6 +381,98 @@ class EvidenceHardlinkAndProbeTests(unittest.TestCase):
             finally:
                 stop_ev.set()
                 th.join(timeout=2)
+
+    def test_vduse_doctor_exact_device_matching_and_auto_clean(self):
+        """P40-1: Verify fs1 NEVER collides with fs10 in mounts or proc argv."""
+        mounts = [
+            {"mountpoint": "/mnt/fs10", "tag": "fs10", "fstype": "fuse.virtiofs"},
+            {"mountpoint": "/mnt/fs1", "tag": "fs1", "fstype": "fuse.virtiofs"},
+            {"mountpoint": "/mnt/prefix_fs1_other", "tag": "other", "fstype": "fuse.virtiofs"},
+        ]
+        acts = vduse_doctor.plan_cleanup_actions("fs1", mounts)
+        umount_targets = [cmd[-1] for cmd in acts if cmd[0] == "umount"]
+        self.assertEqual(umount_targets, ["/mnt/fs1"])
+
+        p_fs10 = {"pid": 100, "cmdline": "ossfs2 mount /mnt/fs10 --vduse_dev=fs10", "argv": ["ossfs2", "mount", "/mnt/fs10", "--vduse_dev=fs10"]}
+        p_fs1_eq = {"pid": 101, "cmdline": "ossfs2 mount /mnt/fs1 --vduse_dev=fs1", "argv": ["ossfs2", "mount", "/mnt/fs1", "--vduse_dev=fs1"]}
+        p_fs1_sep = {"pid": 102, "cmdline": "ossfs2 mount /mnt/x --vduse_tag fs1", "argv": ["ossfs2", "mount", "/mnt/x", "--vduse_tag", "fs1"]}
+        self.assertFalse(vduse_doctor.proc_references_device(p_fs10, "fs1"))
+        self.assertTrue(vduse_doctor.proc_references_device(p_fs1_eq, "fs1"))
+        self.assertTrue(vduse_doctor.proc_references_device(p_fs1_sep, "fs1"))
+        # CLI dry-run auto-clean must not crash even when host has no /dev/vduse
+        rc = subprocess.run(
+            [sys.executable, os.path.join(TOOLS_DIR, "vduse_doctor.py"), "--auto-clean", "--dry-run"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(rc.returncode, 0, rc.stderr)
+
+    def test_flatmap_tool_alter_and_p37_nodetable_crc(self):
+        """P40-1 + P37-25: Verify MmapNodeTable SuperHeader 56-byte CRC & `alter`."""
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "nodetable.bin")
+            buf = bytearray(8192 + 4 * 128)
+            # Pack SuperHeader A with checkpoint_lsn BEFORE crc32 (P37-25)
+            body = struct.pack("<QIIQQQQQ", flatmap_tool.NODETABLE_MAGIC, 1, 4096, 5, 4, 0, 10, 42)
+            crc = flatmap_tool.crc32_ieee(body)
+            hdr = body + struct.pack("<II", crc, 0)
+            buf[0:64] = hdr
+            buf[4096:4096 + 64] = hdr
+            with open(p, "wb") as fp:
+                fp.write(buf)
+
+            rep = flatmap_tool.inspect_bytes(bytes(buf))
+            self.assertTrue(rep["healthy"], rep)
+            self.assertEqual(rep["checkpoint_lsn"], 42)
+
+            # Corrupt header A via `alter` subcommand; B must stay valid for failover!
+            res = subprocess.run(
+                [sys.executable, os.path.join(TOOLS_DIR, "flatmap_tool.py"),
+                 "alter", p, "--corrupt-header", "A", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            out = json.loads(res.stdout)
+            self.assertTrue(out["ok"])
+            self.assertFalse(out["after"]["header_a"]["valid"])
+            self.assertTrue(out["after"]["header_b"]["valid"])
+            self.assertEqual(out["after"]["active_header"], "B")
+
+    def test_capture_coverage_and_observe_large_io_hermetic(self):
+        """P40-3: Verify capture_coverage.py dry-run & observe_large_io.py PID guard."""
+        with tempfile.TemporaryDirectory() as td:
+            # Create synthetic .gcno marker and run capture_coverage --dry-run
+            sub = os.path.join(td, "obj")
+            os.makedirs(sub)
+            open(os.path.join(sub, "foo.gcno"), "wb").close()
+            rc = subprocess.run(
+                [sys.executable, os.path.join(TOOLS_DIR, "capture_coverage.py"),
+                 "--build-dir", td, "--dry-run", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            plan = json.loads(rc.stdout)
+            self.assertEqual(plan["gcno_dirs"], [sub])
+            # Parse synthetic lcov info summary
+            info_p = os.path.join(td, "test.info")
+            with open(info_p, "w") as fp:
+                fp.write("SF:/src/a.cpp\nLF:100\nLH:85\nend_of_record\n")
+            s = capture_cov.parse_lcov_summary(info_p)
+            self.assertEqual(s["lines_found"], 100)
+            self.assertEqual(s["lines_hit"], 85)
+            self.assertEqual(s["line_pct"], 85.0)
+
+        # Verify observe_large_io.py start_ticks parsing (with spaces/parens in comm!)
+        line = "1234 (my (proc) name) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654321 100"
+        self.assertEqual(observe_io.parse_proc_stat_start_ticks(line), 987654321)
+        gdb_cmd = observe_io.build_privacy_safe_gdb_cmd(os.getpid())
+        self.assertIn("set print frame-arguments none", gdb_cmd)
+        # Verify real PID-reuse mismatch rejection
+        live = observe_io.observe_pid(os.getpid(), expected_start_ticks=1, dry_run=True)
+        self.assertFalse(live["ok"])
+        self.assertEqual(live["error"], "pid_reused")
+        ok_res = observe_io.observe_pid(os.getpid(), dry_run=True)
+        self.assertTrue(ok_res["ok"])
+        self.assertGreater(ok_res["start_ticks"], 0)
 
 
 if __name__ == "__main__":

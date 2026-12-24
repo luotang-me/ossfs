@@ -1015,14 +1015,33 @@ bool is_sensitive_option_key(std::string_view key) {
     low.push_back(static_cast<char>(std::tolower(c)));
   }
   static constexpr std::string_view kPatterns[] = {
-      "key",      "secret",     "token",   "password", "passwd", "auth",
-      "sig",      "cred",       "cookie",  "sas",      "kms",    "sse_c",
-      "sse-c",    "passphrase", "private", "bearer",
+      "key",       "secret",     "token",   "password", "passwd", "auth",
+      "sig",       "cred",       "cookie",  "sas",      "kms",    "sse_c",
+      "sse-c",     "passphrase", "private", "bearer",   "proxy",
+      "additional_headers",      "headers",
   };
   for (std::string_view p : kPatterns) {
     if (low.find(p) != std::string::npos) return true;
   }
   return false;
+}
+
+static std::string redact_url_userinfo(std::string_view val) {
+  size_t scheme = val.find("://");
+  if (scheme == std::string_view::npos) return std::string(val);
+  size_t auth_start = scheme + 3;
+  size_t path_start = val.find('/', auth_start);
+  size_t at = val.find('@', auth_start);
+  if (at == std::string_view::npos ||
+      (path_start != std::string_view::npos && at > path_start)) {
+    return std::string(val);
+  }
+  std::string out;
+  out.reserve(val.size());
+  out.append(val.data(), auth_start);
+  out.append("<REDACTED>");
+  out.append(val.data() + at, val.size() - at);
+  return out;
 }
 
 std::string redact_mount_options(std::string_view raw_opts) {
@@ -1067,11 +1086,12 @@ std::string redact_mount_options(std::string_view raw_opts) {
           out.append(tok.data(), eq + 1);
           out.append("<REDACTED>");
         } else {
-          out.append(tok.data(), tok.size());
+          out.append(tok.data(), eq + 1);
+          out.append(redact_url_userinfo(tok.substr(eq + 1)));
         }
         redact_next_ws_value = false;
       } else {
-        out.append(tok.data(), tok.size());
+        out.append(redact_url_userinfo(tok));
         if (!tok.empty() && tok.front() == '-' && sep < raw_opts.size() &&
             (raw_opts[sep] == ' ' || raw_opts[sep] == '\t')) {
           std::string_view k = tok;

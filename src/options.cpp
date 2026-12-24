@@ -606,11 +606,11 @@ DEFINE_OPTION(oss_negative_cache_size, uint64, 10000,
               kCachingOptions, false, false, kModeAll);
 
 DEFINE_OPTION(cache_type, string, "standard",
-              "Cache type. Valid values: standard", kCachingOptions, true, true,
-              kModeAll);
+              "Cache type. Valid values: standard, fh, disk", kCachingOptions,
+              true, true, kModeAll);
 static bool validate_cache_type(const char *flagname,
                                 const std::string &value) {
-  return value == "standard";
+  return value == "standard" || value == "fh" || value == "disk";
 }
 DEFINE_validator(cache_type, &validate_cache_type);
 
@@ -927,8 +927,9 @@ static bool validate_oss_hdfs_client_options(const char *flagname,
     if (token.empty()) continue;
     auto eq = token.find('=');
     if (eq == std::string_view::npos || eq == 0) {
-      fprintf(stderr, "invalid %s token: '%.*s', expected key=value format\n",
-              flagname, (int)token.size(), token.data());
+      std::string safe_tok = redact_mount_options(token);
+      fprintf(stderr, "invalid %s token: '%s', expected key=value format\n",
+              flagname, safe_tok.c_str());
       return false;
     }
   }

@@ -425,6 +425,15 @@ bool MetadataWritebackCache::peek_pending(const std::string &path,
   return true;
 }
 
+bool MetadataWritebackCache::peek_queued_only(const std::string &path,
+                                              FullMetaDelta *out) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto pit = pending_.find(path);
+  if (pit == pending_.end()) return false;
+  if (out) *out = pit->second.meta;
+  return true;
+}
+
 static void wait_done_cooperative(std::condition_variable &cv,
                                   std::unique_lock<std::mutex> &lk,
                                   const std::function<bool()> &pred) {

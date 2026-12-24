@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 
 #include "oss/obj_store.h"
 
@@ -219,6 +220,10 @@ CredentialsProvider *new_process_creds_provider(
 // P30 (P1): Native OIDC / Kubernetes IRSA / RRSA web-identity credentials
 // provider (reads projected JWT token file safely via O_NONBLOCK + S_ISREG,
 // exchanges via pluggable STS transport callback, and caches token/creds).
+namespace clouddrive {
+class IHttpTransport;
+}
+
 struct OidcIrsaConfig {
   std::string token_file;         // e.g. $AWS_WEB_IDENTITY_TOKEN_FILE
   std::string role_arn;           // e.g. $AWS_ROLE_ARN / $ALIBABA_CLOUD_ROLE_ARN
@@ -235,6 +240,7 @@ class OidcIrsaCredentialsProvider : public CredentialsProvider {
  public:
   OidcIrsaCredentialsProvider(OidcIrsaConfig cfg,
                               bool backoff_enabled = false);
+  ~OidcIrsaCredentialsProvider() override;
 
   static OidcIrsaConfig from_environment();
   static int parse_sts_response(const std::string &body,
@@ -246,6 +252,9 @@ class OidcIrsaCredentialsProvider : public CredentialsProvider {
 
  private:
   OidcIrsaConfig cfg_;
+  std::mutex transport_mu_;
+  std::unique_ptr<clouddrive::IHttpTransport> transport_;
+  std::string transport_endpoint_;
 };
 
 CredentialsProvider *new_oidc_irsa_creds_provider(

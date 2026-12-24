@@ -16,9 +16,16 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 namespace OssFileSystem {
 
@@ -93,6 +100,146 @@ class IntrusiveMpscQueue {
  private:
   alignas(64) std::atomic<T *> head_{nullptr};
   alignas(64) T *consumer_head_{nullptr};
+};
+
+// P39-5 (ByteFuse PairedMpscSignal with CancelSleep):
+// Binary edge-triggered wakeup primitive for single-consumer MPSC queues that
+// prevents unbounded semaphore counter accumulation across bursts.
+//   - Consumer calls `prepare_sleep()` before re-checking `queue.empty()`.
+//   - If work arrived during re-check, consumer calls `cancel_sleep()` (which
+//     clears the sleeping flag atomically without accumulating wakeups).
+//   - Producers call `signal()` after pushing; wakes the consumer ONLY when it
+//     actually committed to sleeping (state transition kSleeping -> kNotified).
+class PairedMpscSignal {
+ public:
+  enum State : uint8_t {
+    kAwake = 0,
+    kSleeping = 1,
+    kNotified = 2,
+  };
+
+  void prepare_sleep() {
+    state_.store(kSleeping, std::memory_order_seq_cst);
+  }
+
+  // Aborts an impending sleep (e.g. queue became non-empty on re-check).
+  // Returns true if a producer already transitioned state to kNotified.
+  bool cancel_sleep() {
+    uint8_t prev = state_.exchange(kAwake, std::memory_order_seq_cst);
+    return prev == kNotified;
+  }
+
+  // Producer wakeup: only acquires mutex & notifies CV when consumer is sleeping.
+  void signal() {
+    uint8_t expected = kSleeping;
+    if (state_.compare_exchange_strong(expected, kNotified,
+                                       std::memory_order_seq_cst)) {
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        wake_gen_++;
+      }
+      wakeups_.fetch_add(1, std::memory_order_relaxed);
+      cv_.notify_one();
+    }
+  }
+
+  // Sleeps until signaled or `timeout_us` elapses (0 = wait indefinitely).
+  void wait_if_sleeping(uint64_t timeout_us = 0) {
+    std::unique_lock<std::mutex> lk(mu_);
+    auto pred = [&]() {
+      return state_.load(std::memory_order_seq_cst) != kSleeping;
+    };
+    if (timeout_us > 0) {
+      cv_.wait_for(lk, std::chrono::microseconds(timeout_us), pred);
+    } else {
+      cv_.wait(lk, pred);
+    }
+    state_.store(kAwake, std::memory_order_seq_cst);
+  }
+
+  uint64_t wakeup_count() const {
+    return wakeups_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  alignas(64) std::atomic<uint8_t> state_{kAwake};
+  std::mutex mu_;
+  std::condition_variable cv_;
+  uint64_t wake_gen_ = 0;
+  std::atomic<uint64_t> wakeups_{0};
+};
+
+// P39-5 (ByteFuse ShardedRcuTable): 100-slot process-wide atomic RCU reader
+// table avoiding `PTHREAD_KEYS_MAX` exhaustion when a single daemon hosts
+// hundreds of co-located mounts. Readers bind to a deterministic hash slot
+// (`hash(tid) % kSlots`) with zero pthread_key_create() allocations.
+class ShardedRcuTable {
+ public:
+  static constexpr size_t kSlots = 100;
+
+  class ReadGuard {
+   public:
+    explicit ReadGuard(ShardedRcuTable &tbl) : tbl_(tbl), slot_(thread_slot()) {
+      tbl_.enter(slot_);
+    }
+    ~ReadGuard() { tbl_.leave(slot_); }
+    ReadGuard(const ReadGuard &) = delete;
+    ReadGuard &operator=(const ReadGuard &) = delete;
+
+   private:
+    ShardedRcuTable &tbl_;
+    size_t slot_;
+  };
+
+  static size_t thread_slot() {
+    thread_local size_t idx =
+        std::hash<std::thread::id>{}(std::this_thread::get_id()) % kSlots;
+    return idx;
+  }
+
+  void enter(size_t slot) {
+    auto &s = slots_[slot % kSlots];
+    uint64_t depth = s.nesting.fetch_add(1, std::memory_order_relaxed);
+    if (depth == 0) {
+      uint64_t g = global_epoch_.load(std::memory_order_acquire);
+      s.epoch.store(g | 1ULL, std::memory_order_seq_cst);
+    }
+  }
+
+  void leave(size_t slot) {
+    auto &s = slots_[slot % kSlots];
+    uint64_t prev = s.nesting.fetch_sub(1, std::memory_order_release);
+    if (prev == 1) {
+      s.epoch.store(0ULL, std::memory_order_release);
+    }
+  }
+
+  // Advances global epoch and waits until every active reader that started
+  // before this call has exited its read-side critical section.
+  void synchronize() {
+    uint64_t target = global_epoch_.fetch_add(2, std::memory_order_seq_cst);
+    for (size_t i = 0; i < kSlots; ++i) {
+      while (true) {
+        uint64_t e = slots_[i].epoch.load(std::memory_order_acquire);
+        if ((e & 1ULL) == 0 || (e & ~1ULL) > target) break;
+        std::this_thread::yield();
+      }
+    }
+    sync_count_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  uint64_t sync_count() const {
+    return sync_count_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  struct alignas(64) Slot {
+    std::atomic<uint64_t> epoch{0};
+    std::atomic<uint64_t> nesting{0};
+  };
+  alignas(64) std::atomic<uint64_t> global_epoch_{2};
+  std::array<Slot, kSlots> slots_{};
+  std::atomic<uint64_t> sync_count_{0};
 };
 
 }  // namespace OssFileSystem

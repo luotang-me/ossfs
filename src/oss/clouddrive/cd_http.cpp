@@ -29,6 +29,7 @@
 #include <photon/net/socket.h>
 #include <photon/net/utils.h>
 #include <photon/thread/thread.h>
+#include <photon/thread/timer.h>
 #include <poll.h>
 #include <strings.h>
 #include <sys/sendfile.h>
@@ -36,6 +37,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
+#ifdef OSSFS_HAVE_CARES
+#include <ares.h>
+#include <netdb.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -997,7 +1002,70 @@ struct SharedEndpointResolver::Impl {
       }
       if (fetches) fetches->fetch_add(1, std::memory_order_relaxed);
       std::vector<photon::net::IPAddr> all;
+#ifdef OSSFS_HAVE_CARES
+      // P39-1: Use non-blocking c-ares `ares_getaddrinfo` when compiled with
+      // c-ares (avoiding libc blocking getaddrinfo/gethostbyname stalls).
+      {
+        struct CaresCtx {
+          std::vector<photon::net::IPAddr> *addrs = nullptr;
+          bool done = false;
+        } cctx{&all, false};
+        ares_channel ch = nullptr;
+        struct ares_options aopts {};
+        aopts.timeout = 2000;
+        aopts.tries = 2;
+        if (ares_init_options(&ch, &aopts,
+                              ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES) == ARES_SUCCESS) {
+          struct ares_addrinfo_hints hints {};
+          hints.ai_family = AF_UNSPEC;
+          hints.ai_socktype = SOCK_STREAM;
+          auto cb = [](void *arg, int status, int /*timeouts*/,
+                       struct ares_addrinfo *result) {
+            auto *ctx = static_cast<CaresCtx *>(arg);
+            if (status == ARES_SUCCESS && result != nullptr) {
+              for (auto *n = result->nodes; n != nullptr; n = n->ai_next) {
+                char ipbuf[INET6_ADDRSTRLEN] = {};
+                if (n->ai_family == AF_INET && n->ai_addr) {
+                  auto *sin = reinterpret_cast<struct sockaddr_in *>(n->ai_addr);
+                  if (::inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf))) {
+                    photon::net::IPAddr a(ipbuf);
+                    if (!a.undefined()) ctx->addrs->push_back(a);
+                  }
+                } else if (n->ai_family == AF_INET6 && n->ai_addr) {
+                  auto *sin6 = reinterpret_cast<struct sockaddr_in6 *>(n->ai_addr);
+                  if (::inet_ntop(AF_INET6, &sin6->sin6_addr, ipbuf, sizeof(ipbuf))) {
+                    photon::net::IPAddr a(ipbuf);
+                    if (!a.undefined()) ctx->addrs->push_back(a);
+                  }
+                }
+              }
+            }
+            if (result) ares_freeaddrinfo(result);
+            ctx->done = true;
+          };
+          ares_getaddrinfo(ch, req->host.c_str(), nullptr, &hints, cb, &cctx);
+          const uint64_t deadline = steady_now_us() + 5000000ULL;
+          while (!cctx.done && steady_now_us() < deadline) {
+            fd_set rfds, wfds;
+            FD_ZERO(&rfds);
+            FD_ZERO(&wfds);
+            int nfds = ares_fds(ch, &rfds, &wfds);
+            if (nfds <= 0) break;
+            struct timeval tv { 0, 200000 };
+            struct timeval *tvp = ares_timeout(ch, &tv, &tv);
+            if (::select(nfds, &rfds, &wfds, nullptr, tvp) >= 0) {
+              ares_process(ch, &rfds, &wfds);
+            }
+          }
+          ares_destroy(ch);
+        }
+      }
+      if (all.empty()) {
+        photon::net::gethostbyname(req->host, all);
+      }
+#else
       photon::net::gethostbyname(req->host, all);
+#endif
 
       CacheEntry fresh;
       auto append_unique = [](std::vector<photon::net::IPAddr> &dst,
@@ -1104,6 +1172,30 @@ void SharedEndpointResolver::seed_host_ips(const std::string &host,
   entry.expire_at_us = steady_now_us() + ttl;
   std::lock_guard<std::mutex> lk(impl_->mu);
   impl_->cache[host] = std::move(entry);
+}
+
+void SharedEndpointResolver::observe_resolved_ip(const std::string &host,
+                                                 const std::string &ip,
+                                                 bool ok, uint64_t rtt_us,
+                                                 uint64_t custom_ttl_us) {
+  if (!impl_ || host.empty() || ip.empty()) return;
+  photon::net::IPAddr addr(ip.c_str());
+  if (addr.undefined()) return;
+  const uint64_t now = steady_now_us();
+  const uint64_t ttl = custom_ttl_us > 0 ? custom_ttl_us : impl_->dns_ttl_us;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  auto &ent = impl_->cache[host];
+  auto &vec = addr.is_ipv4() ? ent.ipv4 : ent.ipv6;
+  if (std::find(vec.begin(), vec.end(), addr) == vec.end()) {
+    vec.push_back(addr);
+  }
+  ent.prefer_v6 = ent.ipv4.empty() && !ent.ipv6.empty();
+  ent.expire_at_us = now + ttl;
+  if (ok) {
+    impl_->selector.report_success(ip, rtt_us > 0 ? rtt_us : 1000ULL);
+  } else {
+    impl_->selector.report_failure(ip, now);
+  }
 }
 
 bool SharedEndpointResolver::lookup_cached_ip(std::string_view host,
@@ -1395,6 +1487,7 @@ struct BodyWriterCtx {
   std::atomic<uint64_t> *pool_hits = nullptr;
   std::atomic<uint64_t> *pool_misses = nullptr;
   bool cancelled = false;
+  std::atomic<uint64_t> *last_progress_us = nullptr;
 };
 
 // Streams the request body. photon re-invokes this on a connection-level
@@ -1428,6 +1521,9 @@ ssize_t body_writer_cb(void *ctx_ptr, photon::net::http::Request *req) {
     if (!slice.empty()) {
       ssize_t w = req->writev(slice.data(), static_cast<int>(slice.size()));
       if (w != static_cast<ssize_t>(ctx->size)) return -1;
+      if (ctx->last_progress_us) {
+        ctx->last_progress_us->store(steady_now_us(), std::memory_order_release);
+      }
     }
     return static_cast<ssize_t>(ctx->size);
   }
@@ -1445,6 +1541,9 @@ ssize_t body_writer_cb(void *ctx_ptr, photon::net::http::Request *req) {
     ssize_t r = ctx->src->pread(buf.data(), n, ctx->offset + done);
     if (r != static_cast<ssize_t>(n)) return -1;
     if (req->write(buf.data(), n) != static_cast<ssize_t>(n)) return -1;
+    if (ctx->last_progress_us) {
+      ctx->last_progress_us->store(steady_now_us(), std::memory_order_release);
+    }
     done += n;
   }
   return static_cast<ssize_t>(done);
@@ -2937,7 +3036,12 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
     }
   }
 
-  auto *op = client_->new_operation(to_verb(req.method), req.url);
+  // Pass an 8-byte aligned buffer size (< UINT16_MAX) so Photon's
+  // HeadersBase::kv_end() = (KV*)(m_buf + m_buf_capacity) stays strictly
+  // aligned under UBSan (-fno-sanitize-recover=all).
+  constexpr uint16_t kAlignedPhotonHttpBufSize = 65528;
+  auto *op = client_->new_operation(to_verb(req.method), req.url,
+                                    kAlignedPhotonHttpBufSize);
   if (!op) return -ENOMEM;
   std::unique_ptr<photon::net::http::Client::Operation, void (*)(
                                                             photon::net::http::Client::Operation *)>
@@ -3004,8 +3108,61 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
 
   std::string host = extract_url_host(req.url);
   uint64_t start_us = steady_now_us();
+  // P37-16: Enforce zero-byte stall timeout via lightweight Photon watchdog
+  // timer so a half-open server that stalls with 0 bytes aborts in
+  // read_stall_timeout_sec instead of hanging for 600s!
+  const uint64_t eff_ls_bps = req.low_speed_limit_bps > 0
+                                  ? req.low_speed_limit_bps
+                                  : opts_.low_speed_limit_bps;
+  const uint64_t eff_ls_sec = req.low_speed_time_sec > 0
+                                  ? req.low_speed_time_sec
+                                  : opts_.low_speed_time_sec;
+  const uint64_t stall_window_us =
+      opts_.read_stall_timeout_sec > 0
+          ? (opts_.read_stall_timeout_sec * 1000000ULL)
+          : ((is_bulk && eff_ls_sec > 0) ? (eff_ls_sec * 1000000ULL) : 0ULL);
+  std::atomic<uint64_t> last_io_progress_us{start_us};
+  std::atomic<bool> stall_tripped{false};
+  body_ctx.last_progress_us = &last_io_progress_us;
+
+  photon::thread *caller_th = photon::CURRENT;
+  struct StallWatchdogCtx {
+    photon::thread *target = nullptr;
+    std::atomic<uint64_t> *last_progress_us = nullptr;
+    std::atomic<bool> *tripped = nullptr;
+    uint64_t window_us = 0;
+  } wd_ctx{caller_th, &last_io_progress_us, &stall_tripped, stall_window_us};
+  auto wd_tick = [](void *arg) -> uint64_t {
+    auto *c = static_cast<StallWatchdogCtx *>(arg);
+    const uint64_t now = steady_now_us();
+    const uint64_t prev = c->last_progress_us->load(std::memory_order_acquire);
+    if (now >= prev && (now - prev) >= c->window_us) {
+      if (!c->tripped->exchange(true, std::memory_order_acq_rel) && c->target) {
+        photon::thread_interrupt(c->target, ETIMEDOUT);
+      }
+      return 0;
+    }
+    const uint64_t rem = (prev + c->window_us > now) ? (prev + c->window_us - now)
+                                                     : 100000ULL;
+    return std::max<uint64_t>(rem, 50000ULL);
+  };
+  std::unique_ptr<photon::Timer> stall_timer;
+  if (stall_window_us > 0 && caller_th != nullptr) {
+    const uint64_t tick_us = std::min<uint64_t>(stall_window_us, 500000ULL);
+    stall_timer = std::make_unique<photon::Timer>(
+        std::max<uint64_t>(tick_us, 50000ULL),
+        photon::Timer::Entry{&wd_ctx, wd_tick}, /*repeating=*/true);
+  }
+  DEFER({ stall_timer.reset(); });
+
   int r = op->call();
   uint64_t rtt_us = steady_now_us() - start_us;
+  if (stall_tripped.load(std::memory_order_acquire)) {
+    LOG_WARN("HTTP ` ` stalled during header/send (> ` us)",
+             http_method_name(req.method), redact_http_url(req.url),
+             stall_window_us);
+    return -ETIMEDOUT;
+  }
   if (body_ctx.cancelled ||
       (req.cancel_token && req.cancel_token->is_cancelled())) {
     return -ECANCELED;
@@ -3032,22 +3189,16 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
 
   bool to_sink = req.sink != nullptr && resp.ok();
   if (to_sink) req.sink->reset();
-  const uint64_t eff_ls_bps = req.low_speed_limit_bps > 0
-                                  ? req.low_speed_limit_bps
-                                  : opts_.low_speed_limit_bps;
-  const uint64_t eff_ls_sec = req.low_speed_time_sec > 0
-                                  ? req.low_speed_time_sec
-                                  : opts_.low_speed_time_sec;
-  const uint64_t stall_window_us =
-      opts_.read_stall_timeout_sec > 0
-          ? (opts_.read_stall_timeout_sec * 1000000ULL)
-          : ((is_bulk && eff_ls_sec > 0) ? (eff_ls_sec * 1000000ULL) : 0ULL);
   uint64_t ls_window_start_us = steady_now_us();
+  last_io_progress_us.store(ls_window_start_us, std::memory_order_release);
   uint64_t ls_window_bytes = 0;
   auto check_stall_or_low_speed = [&](uint64_t got_bytes) -> bool {
     if (stall_window_us == 0) return true;
-    ls_window_bytes += got_bytes;
     uint64_t now = steady_now_us();
+    if (got_bytes > 0) {
+      last_io_progress_us.store(now, std::memory_order_release);
+    }
+    ls_window_bytes += got_bytes;
     if (now <= ls_window_start_us) return true;
     uint64_t dt_us = now - ls_window_start_us;
     if (dt_us < stall_window_us) return true;
@@ -3079,6 +3230,10 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
           // sink overflow (-EMSGSIZE, non-retryable).
           char extra = 0;
           ssize_t probe = op->resp.read(&extra, 1);
+          if (stall_tripped.load(std::memory_order_acquire)) {
+            op->resp.keep_alive(false);
+            return -ETIMEDOUT;
+          }
           if (probe < 0) {
             int e = errno ? errno : EIO;
             return -e;
@@ -3087,12 +3242,19 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
           break;
         }
         ssize_t n = op->resp.read(direct_buf, direct_len);
+        if (stall_tripped.load(std::memory_order_acquire)) {
+          op->resp.keep_alive(false);
+          LOG_WARN("HTTP download zero-byte stalled (> ` us): `",
+                   stall_window_us, redact_http_url(req.url));
+          return -ETIMEDOUT;
+        }
         if (n < 0) {
           int e = errno ? errno : EIO;
           return -e;
         }
         if (n == 0) break;
         if (!check_stall_or_low_speed(static_cast<uint64_t>(n))) {
+          op->resp.keep_alive(false);
           LOG_WARN("HTTP download stalled/below low_speed (` B/s): `",
                    eff_ls_bps, redact_http_url(req.url));
           return -ETIMEDOUT;
@@ -3113,12 +3275,19 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
           return -ECANCELED;
         }
         ssize_t n = op->resp.read(buf.data(), buf.size());
+        if (stall_tripped.load(std::memory_order_acquire)) {
+          op->resp.keep_alive(false);
+          LOG_WARN("HTTP response zero-byte stalled (> ` us): `",
+                   stall_window_us, redact_http_url(req.url));
+          return -ETIMEDOUT;
+        }
         if (n < 0) {
           int e = errno ? errno : EIO;
           return -e;
         }
         if (n == 0) break;
         if (!check_stall_or_low_speed(static_cast<uint64_t>(n))) {
+          op->resp.keep_alive(false);
           LOG_WARN("HTTP response stalled/below low_speed (` B/s): `",
                    eff_ls_bps, redact_http_url(req.url));
           return -ETIMEDOUT;

@@ -241,6 +241,27 @@ class MountRecordStore {
     return removed;
   }
 
+  // P39-4: Non-destructive archival of stale mount records (`<id>.json` ->
+  // `<id>.json.stale.<boot_id>`) so post-mortem diagnostics retain dead mount
+  // state while removing stale entries from active discovery (`list_all()`).
+  size_t archive_dead_pids(std::vector<std::string> *archived_paths_out = nullptr) const {
+    size_t archived = 0;
+    const std::string boot = current_boot_id();
+    const std::string boot_tag =
+        boot.empty() ? std::string("unknown") : sanitize_id(boot.substr(0, 12));
+    for (const auto &r : list_all()) {
+      if (r.pid > 1 && !is_record_alive(r, boot)) {
+        const std::string src = record_path(r.mount_id);
+        const std::string dst = src + ".stale." + boot_tag;
+        if (::rename(src.c_str(), dst.c_str()) == 0) {
+          if (archived_paths_out) archived_paths_out->push_back(dst);
+          archived++;
+        }
+      }
+    }
+    return archived;
+  }
+
   static std::string serialize_json(const MountRecord &r) {
     auto esc = [](std::string_view s) {
       std::string out;

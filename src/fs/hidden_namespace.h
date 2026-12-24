@@ -140,6 +140,7 @@ struct RetainedReadEntry {
   std::string etag;
   uint64_t size = 0;
   uint64_t retained_ms = 0;
+  uint64_t binding_epoch = 0;
 };
 
 class OverwriteRetentionTable {
@@ -175,6 +176,28 @@ class OverwriteRetentionTable {
     lru_.push_front(std::move(entry));
     index_[nid] = lru_.begin();
     retained_total_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // P37-8: Non-evicting retain (TosFuse lookup-overwrite-read.md:77) — when at
+  // the 128-slot cap, refuses new retention instead of evicting an active
+  // pinned lookup->open object!
+  bool try_retain_no_evict(RetainedReadEntry entry) {
+    entry.retained_ms = now_ms();
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = index_.find(entry.nodeid);
+    if (it != index_.end()) {
+      *(it->second) = std::move(entry);
+      lru_.splice(lru_.begin(), lru_, it->second);
+      return true;
+    }
+    if (lru_.size() >= max_slots_) {
+      return false;
+    }
+    uint64_t nid = entry.nodeid;
+    lru_.push_front(std::move(entry));
+    index_[nid] = lru_.begin();
+    retained_total_.fetch_add(1, std::memory_order_relaxed);
+    return true;
   }
 
   bool find(uint64_t nodeid, RetainedReadEntry *out) const {

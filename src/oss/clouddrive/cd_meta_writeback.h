@@ -77,6 +77,22 @@ class DirectoryNlinkTracker {
     e.touch_seq = ++touch_seq_;
   }
 
+  // P38-4: Initialize directory baseline only when no entry/delta exists yet
+  // so delayed directory-marker materialization never wipes pre-marker mkdir
+  // subdir deltas!
+  void set_baseline_if_absent(const std::string &dir_path, uint64_t subdirs) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(dir_path);
+    if (it != entries_.end()) return;
+    evict_if_over_cap_locked();
+    auto &e = entries_[dir_path];
+    e.remote_subdirs = subdirs;
+    e.local_delta = 0;
+    e.reconciled = true;
+    e.mutation_epoch++;
+    e.touch_seq = ++touch_seq_;
+  }
+
   void adjust_subdir_delta(const std::string &dir_path, int64_t delta) {
     std::lock_guard<std::mutex> lk(mu_);
     evict_if_over_cap_locked();
@@ -645,6 +661,10 @@ class MetadataWritebackCache {
 
   // Returns latest merged pending/in-flight delta for `path` (RYOW).
   bool peek_pending(const std::string &path, FullMetaDelta *out) const;
+
+  // P37-11: Returns ONLY newer queued (not yet in-flight) mutations for `path`
+  // so a late async flush Ack never clobbers edits queued during its HTTP RTT.
+  bool peek_queued_only(const std::string &path, FullMetaDelta *out) const;
 
   // P29 (NEW-P0-10): Monotonic data-write epoch fence so concurrent PutObject
   // writes invalidate/fence older metadata-only writeback flushes.

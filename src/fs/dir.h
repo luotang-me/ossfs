@@ -159,6 +159,33 @@ class OssDirHandle {
     return pos_;
   }
 
+  // P38-4: Attach a DirectoryNameCache::ReaddirGuard to the dir handle so both
+  // plain readdir() and multi-page readdirplus() accumulate entries across all
+  // pages and publish on EOF without losing snapshots across page boundaries.
+  void begin_name_cache_guard(DirectoryNameCache *cache) {
+    if (!cache) {
+      name_cache_guard_.reset();
+      return;
+    }
+    name_cache_guard_ = std::make_unique<DirectoryNameCache::ReaddirGuard>(cache);
+  }
+  void observe_name_cache_entry(std::string_view name) {
+    if (name_cache_guard_ && !name.empty()) {
+      if (!name_cache_guard_->add_entry(name)) {
+        name_cache_guard_.reset();
+      }
+    }
+  }
+  void commit_name_cache_guard(uint64_t ttl_ms) {
+    if (name_cache_guard_) {
+      if (ttl_ms > 0) {
+        name_cache_guard_->commit(ttl_ms);
+      }
+      name_cache_guard_.reset();
+    }
+  }
+  void abort_name_cache_guard() { name_cache_guard_.reset(); }
+
   // P30 (P1): Records empty-terminal EOF offset so repeated readdir() at or
   // beyond terminal EOF skips redundant remote ListObjects RPCs.
   bool is_at_terminal_eof(off_t off) const {
@@ -193,6 +220,7 @@ class OssDirHandle {
   std::map<estring, ObjDirent>::iterator dirty_child_iter_;
 
   std::unordered_set<uint64_t> pending_fill_nodeids_;
+  std::unique_ptr<DirectoryNameCache::ReaddirGuard> name_cache_guard_;
 
   DECLARE_TEST_FRIENDS_CLASSES;
 };

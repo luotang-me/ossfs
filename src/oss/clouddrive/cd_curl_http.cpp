@@ -1247,7 +1247,11 @@ class CurlHttpTransport final : public IHttpTransport {
 
     curl_easy_setopt(easy, CURLOPT_URL, req.url.c_str());
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(easy, CURLOPT_DNS_CACHE_TIMEOUT, 120L);
+    const long dns_ttl_s =
+        opts_.dns_cache_timeout_sec > 0
+            ? static_cast<long>(opts_.dns_cache_timeout_sec)
+            : 60L;
+    curl_easy_setopt(easy, CURLOPT_DNS_CACHE_TIMEOUT, dns_ttl_s);
     curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, job->errbuf);
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(easy, CURLOPT_PRIVATE, job);
@@ -1899,6 +1903,19 @@ class CurlHttpTransport final : public IHttpTransport {
         return e;
       }
       record_stats(job->http_version, job->early_data_sent);
+      if (opts_.shared_resolver && opts_.proxy.empty()) {
+        char *pip = nullptr;
+        if (curl_easy_getinfo(job->easy, CURLINFO_PRIMARY_IP, &pip) == CURLE_OK &&
+            pip && pip[0] != '\0') {
+          std::string h;
+          uint16_t p = 0;
+          if (extract_host_port(req.url, &h, &p)) {
+            opts_.shared_resolver->observe_resolved_ip(
+                h, pip, /*ok=*/true, 0,
+                opts_.dns_cache_timeout_sec * 1000000ULL);
+          }
+        }
+      }
       return 0;
     }
 
@@ -1906,6 +1923,9 @@ class CurlHttpTransport final : public IHttpTransport {
         (req.sink != nullptr || req.body_size >= 1024ULL * 1024);
     uint64_t eff_timeout_us =
         req.timeout_us > 0 ? req.timeout_us : opts_.timeout_us;
+    if (req.method == HttpMethod::kDelete) {
+      eff_timeout_us = clamp_delete_deadline_us(eff_timeout_us, req.timeout_us);
+    }
     uint64_t low_speed_bps =
         req.low_speed_limit_bps > 0
             ? req.low_speed_limit_bps

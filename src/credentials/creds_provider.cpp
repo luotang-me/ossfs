@@ -352,6 +352,8 @@ OidcIrsaCredentialsProvider::OidcIrsaCredentialsProvider(OidcIrsaConfig cfg,
                                                          bool backoff_enabled)
     : CredentialsProvider(backoff_enabled), cfg_(std::move(cfg)) {}
 
+OidcIrsaCredentialsProvider::~OidcIrsaCredentialsProvider() = default;
+
 OidcIrsaConfig OidcIrsaCredentialsProvider::from_environment() {
   OidcIrsaConfig cfg;
   auto env_str = [](const char *k) -> std::string {
@@ -368,8 +370,15 @@ OidcIrsaConfig OidcIrsaCredentialsProvider::from_environment() {
   }
   cfg.oidc_provider_arn = env_str("ALIBABA_CLOUD_OIDC_PROVIDER_ARN");
   std::string sess = env_str("AWS_ROLE_SESSION_NAME");
+  if (sess.empty()) sess = env_str("ALIBABA_CLOUD_ROLE_SESSION_NAME");
   if (!sess.empty()) cfg.role_session_name = std::move(sess);
   cfg.sts_endpoint = env_str("AWS_STS_ENDPOINT");
+  if (cfg.sts_endpoint.empty()) {
+    cfg.sts_endpoint = env_str("ALIBABA_CLOUD_STS_ENDPOINT");
+  }
+  if (cfg.sts_endpoint.empty() && !cfg.oidc_provider_arn.empty()) {
+    cfg.sts_endpoint = "https://sts.aliyuncs.com/";
+  }
   return cfg;
 }
 
@@ -379,8 +388,32 @@ int OidcIrsaCredentialsProvider::parse_sts_response(const std::string &body,
   if (!out_creds || !out_expiration || body.empty()) return -EINVAL;
   if (body.find('\0') != std::string::npos) return -EINVAL;
 
-  // Support standard JSON (Alibaba STS / custom JSON STS) AND XML
-  // (AWS AssumeRoleWithWebIdentityResponse).
+  auto parse_exp_sv = [](std::string_view exp) -> time_t {
+    if (exp.empty()) return -1;
+    // P37-14: Support numeric epoch seconds/milliseconds (AWS JSON STS) as well
+    // as RFC3339 / ISO-8601 strings!
+    bool all_digits = true;
+    for (char c : exp) {
+      if (c < '0' || c > '9') {
+        all_digits = false;
+        break;
+      }
+    }
+    if (all_digits) {
+      uint64_t v = 0;
+      for (char c : exp) {
+        if (v > (UINT64_MAX - 9ULL) / 10ULL) return -1;
+        v = v * 10ULL + static_cast<uint64_t>(c - '0');
+      }
+      // Convert millisecond epochs (>= year 5138 in sec) to seconds.
+      if (v > 100000000000ULL) v /= 1000ULL;
+      return static_cast<time_t>(v);
+    }
+    return CredentialsParser::expiration_to_time(exp);
+  };
+
+  // Support standard JSON (Alibaba STS, AWS nested AssumeRoleWithWebIdentityResponse,
+  // or custom JSON STS) AND XML (AWS AssumeRoleWithWebIdentityResponse).
   auto trimmed = body;
   size_t first_non_ws = trimmed.find_first_not_of(" \t\r\n");
   if (first_non_ws == std::string::npos) return -EINVAL;
@@ -388,7 +421,20 @@ int OidcIrsaCredentialsProvider::parse_sts_response(const std::string &body,
   if (trimmed[first_non_ws] == '{') {
     auto root = photon::SimpleDOM::parse_copy(body.c_str(), body.size(),
                                               photon::SimpleDOM::DOC_JSON);
-    auto node = root["Credentials"] ? root["Credentials"] : root;
+    auto node = root;
+    if (root["AssumeRoleWithWebIdentityResponse"] &&
+        root["AssumeRoleWithWebIdentityResponse"]
+            ["AssumeRoleWithWebIdentityResult"] &&
+        root["AssumeRoleWithWebIdentityResponse"]
+            ["AssumeRoleWithWebIdentityResult"]["Credentials"]) {
+      node = root["AssumeRoleWithWebIdentityResponse"]
+                 ["AssumeRoleWithWebIdentityResult"]["Credentials"];
+    } else if (root["AssumeRoleWithOIDCResponse"] &&
+               root["AssumeRoleWithOIDCResponse"]["Credentials"]) {
+      node = root["AssumeRoleWithOIDCResponse"]["Credentials"];
+    } else if (root["Credentials"]) {
+      node = root["Credentials"];
+    }
     auto ak = node["AccessKeyId"] ? node["AccessKeyId"].to_string_view()
                                   : std::string_view{};
     auto sk = node["AccessKeySecret"]
@@ -407,7 +453,7 @@ int OidcIrsaCredentialsProvider::parse_sts_response(const std::string &body,
     out_creds->accessKeyId.assign(ak.data(), ak.size());
     out_creds->accessKeySecret.assign(sk.data(), sk.size());
     out_creds->securityToken.assign(tok.data(), tok.size());
-    *out_expiration = exp.empty() ? -1 : CredentialsParser::expiration_to_time(exp);
+    *out_expiration = parse_exp_sv(exp);
     return 0;
   }
 
@@ -431,7 +477,7 @@ int OidcIrsaCredentialsProvider::parse_sts_response(const std::string &body,
   out_creds->accessKeyId = std::move(ak);
   out_creds->accessKeySecret = std::move(sk);
   out_creds->securityToken = std::move(tok);
-  *out_expiration = exp.empty() ? -1 : CredentialsParser::expiration_to_time(exp);
+  *out_expiration = parse_exp_sv(exp);
   return 0;
 }
 
@@ -462,8 +508,10 @@ int OidcIrsaCredentialsProvider::get_credentials(ObjCredentials &out_creds,
     if (!jwt.empty() && (jwt.front() == '{' || jwt.front() == '<')) {
       return parse_sts_response(jwt, &out_creds, &expiration);
     }
-    // P35-11: Built-in HTTP POST AssumeRoleWithWebIdentity STS exchange when
-    // role_arn + sts_endpoint (or default https://sts.amazonaws.com) are set.
+    // P35-11 + P37-14: Built-in HTTP POST STS exchange supporting BOTH:
+    //   - Alibaba Cloud RRSA (Action=AssumeRoleWithOIDC, Version=2015-04-01)
+    //   - AWS EKS IRSA (Action=AssumeRoleWithWebIdentity, Version=2011-06-15)
+    // with a persistent reusable HTTP transport and 5xx/429 retry.
     if (cfg_.role_arn.empty()) {
       return -ENOTSUP;
     }
@@ -484,47 +532,95 @@ int OidcIrsaCredentialsProvider::get_credentials(ObjCredentials &out_creds,
       }
       return out;
     };
+    const bool is_alibaba_rrsa =
+        !cfg_.oidc_provider_arn.empty() ||
+        cfg_.sts_endpoint.find("aliyuncs.com") != std::string::npos;
     const std::string endpoint =
-        cfg_.sts_endpoint.empty() ? "https://sts.amazonaws.com/"
-                                  : cfg_.sts_endpoint;
+        cfg_.sts_endpoint.empty()
+            ? (is_alibaba_rrsa ? "https://sts.aliyuncs.com/"
+                               : "https://sts.amazonaws.com/")
+            : cfg_.sts_endpoint;
     const std::string session_name =
         cfg_.role_session_name.empty() ? "ossfs2-oidc" : cfg_.role_session_name;
-    std::string form = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15";
-    form += "&RoleArn=" + url_enc(cfg_.role_arn);
-    form += "&RoleSessionName=" + url_enc(session_name);
-    form += "&WebIdentityToken=" + url_enc(jwt);
-    if (!cfg_.oidc_provider_arn.empty()) {
-      form += "&OIDCProviderArn=" + url_enc(cfg_.oidc_provider_arn);
+    std::string form;
+    if (is_alibaba_rrsa) {
+      form = "Action=AssumeRoleWithOIDC&Version=2015-04-01&Format=JSON";
+      form += "&RoleArn=" + url_enc(cfg_.role_arn);
+      form += "&RoleSessionName=" + url_enc(session_name);
+      form += "&OIDCToken=" + url_enc(jwt);
+      if (!cfg_.oidc_provider_arn.empty()) {
+        form += "&OIDCProviderArn=" + url_enc(cfg_.oidc_provider_arn);
+      }
+    } else {
+      form = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15";
+      form += "&RoleArn=" + url_enc(cfg_.role_arn);
+      form += "&RoleSessionName=" + url_enc(session_name);
+      form += "&WebIdentityToken=" + url_enc(jwt);
     }
-    clouddrive::PhotonTransportOptions topts;
-    topts.timeout_us = 10ULL * 1000 * 1000;
-    topts.verify_peer = (endpoint.rfind("https://", 0) == 0);
-    auto transport = clouddrive::new_curl_http_transport(topts, true);
-    if (!transport) {
-      transport = std::make_unique<clouddrive::PhotonHttpTransport>(topts);
+
+    std::lock_guard<std::mutex> tlk(transport_mu_);
+    if (!transport_ || transport_endpoint_ != endpoint) {
+      clouddrive::PhotonTransportOptions topts;
+      topts.timeout_us = 10ULL * 1000 * 1000;
+      topts.verify_peer = (endpoint.rfind("https://", 0) == 0);
+      transport_ = clouddrive::new_curl_http_transport(topts, true);
+      if (!transport_) {
+        transport_ = std::make_unique<clouddrive::PhotonHttpTransport>(topts);
+      }
+      transport_endpoint_ = endpoint;
     }
-    clouddrive::HttpRequest hreq;
-    hreq.method = clouddrive::HttpMethod::kPost;
-    hreq.url = endpoint;
-    hreq.headers.push_back(
-        {"Content-Type", "application/x-www-form-urlencoded; charset=utf-8"});
-    hreq.headers.push_back({"Accept", "application/json, application/xml"});
-    hreq.body = form.data();
-    hreq.body_size = form.size();
-    hreq.timeout_us = 10ULL * 1000 * 1000;
-    clouddrive::HttpResponse hresp;
-    int hr = transport->send(hreq, hresp);
-    if (hr < 0) {
-      LOG_WARN("OIDC/IRSA STS HTTP exchange to ` failed: err=`",
-               clouddrive::redact_http_url(endpoint), hr);
-      return hr;
+
+    int last_err = -EIO;
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+      clouddrive::HttpRequest hreq;
+      hreq.method = clouddrive::HttpMethod::kPost;
+      hreq.url = endpoint;
+      hreq.headers.push_back(
+          {"Content-Type", "application/x-www-form-urlencoded; charset=utf-8"});
+      hreq.headers.push_back({"Accept", "application/json, application/xml"});
+      hreq.body = form;
+      hreq.body_size = form.size();
+      hreq.timeout_us = 10ULL * 1000 * 1000;
+      clouddrive::HttpResponse hresp;
+      int hr = transport_->send(hreq, hresp);
+      if (hr == 0 && hresp.ok()) {
+        return parse_sts_response(hresp.body, &out_creds, &expiration);
+      }
+      const bool retryable_http =
+          (hr == 0 && (hresp.status == 429 || hresp.status >= 500));
+      if (hr == 0 && !hresp.ok()) {
+        auto ra = hresp.header("Retry-After");
+        if (!ra.empty()) {
+          uint64_t ra_sec = 0;
+          for (char c : ra) {
+            if (c >= '0' && c <= '9') {
+              ra_sec = ra_sec * 10 + static_cast<uint64_t>(c - '0');
+            } else {
+              ra_sec = 0;
+              break;
+            }
+          }
+          if (ra_sec > 0) set_retry_after(ra_sec);
+        }
+        LOG_WARN("OIDC/IRSA STS HTTP exchange to ` returned status=` (attempt `/3)",
+                 clouddrive::redact_http_url(endpoint), hresp.status, attempt);
+        last_err = (hresp.status == 401 || hresp.status == 403) ? -EACCES : -EIO;
+        if (!retryable_http) return last_err;
+      } else {
+        LOG_WARN("OIDC/IRSA STS HTTP exchange to ` failed: err=` (attempt `/3)",
+                 clouddrive::redact_http_url(endpoint), hr, attempt);
+        last_err = hr;
+      }
+      if (attempt < 3) {
+        const uint64_t backoff_us = static_cast<uint64_t>(attempt) * 200000ULL;
+        if (photon::CURRENT != nullptr) {
+          photon::thread_usleep(backoff_us);
+        } else {
+          ::usleep(static_cast<useconds_t>(backoff_us));
+        }
+      }
     }
-    if (!hresp.ok()) {
-      LOG_WARN("OIDC/IRSA STS HTTP exchange to ` returned status=`",
-               clouddrive::redact_http_url(endpoint), hresp.status);
-      return (hresp.status == 401 || hresp.status == 403) ? -EACCES : -EIO;
-    }
-    return parse_sts_response(hresp.body, &out_creds, &expiration);
+    return last_err;
   }
   std::string resp_body;
   int er = cfg_.sts_exchange_fn(jwt, cfg_, &resp_body);

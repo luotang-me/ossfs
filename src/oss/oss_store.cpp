@@ -34,6 +34,7 @@
 #include "common/op_amplification.h"
 #include "common/utils.h"
 #include "metric/metrics.h"
+#include "oss/clouddrive/cd_s3.h"
 
 namespace OssFileSystem {
 
@@ -423,8 +424,9 @@ int OssStore::init_multipart_upload(std::string_view path, void **context) {
   }
   if (r == 0 && context && *context != nullptr) {
     std::lock_guard<std::mutex> lk(shared_->mpu_track_mu);
-    shared_->mpu_tracks[*context] =
-        OssStoreSharedState::MpuTrackInfo{std::string(path), {}, {}};
+    OssStoreSharedState::MpuTrackInfo info;
+    info.path = std::string(path);
+    shared_->mpu_tracks[*context] = std::move(info);
   }
   return r;
 }
@@ -432,15 +434,21 @@ int OssStore::init_multipart_upload(std::string_view path, void **context) {
 ssize_t OssStore::upload_part(void *context, const struct iovec *iov,
                               int iovcnt, int part_number,
                               uint64_t *expected_crc64) {
+  std::string part_etag;
+  ObjectUploadOptions opts;
+  opts.expected_crc64 = expected_crc64;
+  opts.etag = &part_etag;
   auto time_before_req = std::chrono::steady_clock::now();
-  ssize_t r = DO_OSS_CALL(upload_part, context, iov, iovcnt, part_number,
-                          expected_crc64);
+  ssize_t r = DO_OSS_CALL(upload_part, context, iov, iovcnt, part_number, opts);
   if (r > 0) {
     {
       std::lock_guard<std::mutex> lk(shared_->mpu_track_mu);
       auto it = shared_->mpu_tracks.find(context);
       if (it != shared_->mpu_tracks.end()) {
         it->second.part_sizes[part_number] = static_cast<uint64_t>(r);
+        if (!part_etag.empty()) {
+          it->second.part_etags[part_number] = std::move(part_etag);
+        }
       }
     }
     REPORT_ALL_METRIC_SUCCESSFUL(oss_write, Metric::kOssMetrics,
@@ -454,8 +462,10 @@ ssize_t OssStore::upload_part_from_fd(void *context, int fd, off_t offset,
                                       uint64_t *expected_crc64) {
   FdWriterCtx ctx{fd, offset, count, expected_crc64};
   BodyWriter writer{&ctx, &fd_body_writer_cb};
+  std::string part_etag;
   ObjectUploadOptions opts;
   opts.expected_crc64 = expected_crc64;
+  opts.etag = &part_etag;
   auto time_before_req = std::chrono::steady_clock::now();
   ssize_t r =
       DO_OSS_CALL(upload_part, context, count, part_number, writer, opts);
@@ -465,6 +475,9 @@ ssize_t OssStore::upload_part_from_fd(void *context, int fd, off_t offset,
       auto it = shared_->mpu_tracks.find(context);
       if (it != shared_->mpu_tracks.end()) {
         it->second.part_sizes[part_number] = static_cast<uint64_t>(r);
+        if (!part_etag.empty()) {
+          it->second.part_etags[part_number] = std::move(part_etag);
+        }
       }
     }
     REPORT_ALL_METRIC_SUCCESSFUL(oss_write_from_disk, Metric::kOssMetrics,
@@ -478,6 +491,7 @@ void OssStore::set_mpu_copy_source_etag(void *context,
   std::lock_guard<std::mutex> lk(shared_->mpu_track_mu);
   auto it = shared_->mpu_tracks.find(context);
   if (it != shared_->mpu_tracks.end()) {
+    it->second.previous_etag = expected_etag;
     it->second.copy_source_if_match_etag = std::move(expected_etag);
   }
 }
@@ -520,6 +534,18 @@ int OssStore::upload_part_copy(void *context, off_t offset, size_t count,
   ObjectPartCopyOptions copy_opts;
   int r = DO_OSS_CALL(upload_part_copy, context, offset, count, part_number,
                       std::string_view{}, copy_opts);
+  if (r == 0 && !expected_src_etag.empty() && !track_path.empty()) {
+    // P37-11: Post-copy ETag fence catches concurrent overwrite during the
+    // UploadPartCopy RTT when Photon's OSS client lacks CopySourceIfMatch.
+    ObjHeaderMeta hm_post;
+    int hr2 = head_object(track_path, hm_post);
+    if (hr2 < 0) return hr2;
+    if (hm_post.etag != expected_src_etag) {
+      LOG_WARN("upload_part_copy post-copy ETag changed on `: expected=` actual=`",
+               track_path, expected_src_etag, hm_post.etag);
+      return -ESTALE;
+    }
+  }
   if (r == 0) {
     {
       std::lock_guard<std::mutex> lk(shared_->mpu_track_mu);
@@ -565,15 +591,45 @@ int OssStore::complete_multipart_upload(void *context, uint64_t *expected_crc64,
     ObjHeaderMeta hm;
     if (head_object(track.path, hm) == 0 &&
         static_cast<uint64_t>(hm.size) == expected_size && !hm.etag.empty()) {
-      const std::string suffix = "-" + std::to_string(track.part_sizes.size());
-      const bool suffix_ok =
-          (hm.etag.size() > suffix.size() &&
-           hm.etag.compare(hm.etag.size() - suffix.size(), suffix.size(),
-                           suffix) == 0);
-      const bool crc_ok =
-          (expected_crc64 == nullptr || hm.crc64 == 0 ||
-           hm.crc64 == *expected_crc64);
-      if (suffix_ok && crc_ok) {
+      auto strip_quotes = [](const std::string &s) -> std::string {
+        if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
+          return s.substr(1, s.size() - 2);
+        }
+        return s;
+      };
+      const std::string norm_hm_etag = strip_quotes(hm.etag);
+      const std::string norm_prev_etag = strip_quotes(track.previous_etag);
+      const bool prev_conflict =
+          (!norm_prev_etag.empty() && norm_hm_etag == norm_prev_etag);
+      bool verified = false;
+      if (!prev_conflict) {
+        if (track.part_etags.size() == track.part_sizes.size()) {
+          std::vector<std::string> ordered_etags;
+          ordered_etags.reserve(track.part_etags.size());
+          for (const auto &kv : track.part_etags) {
+            ordered_etags.push_back(strip_quotes(kv.second));
+          }
+          const std::string expected_mp_etag =
+              clouddrive::s3_compute_multipart_etag(ordered_etags);
+          if (!expected_mp_etag.empty() &&
+              strcasecmp(norm_hm_etag.c_str(), expected_mp_etag.c_str()) == 0) {
+            verified = true;
+          }
+        }
+        // Fallback when part ETags were unavailable (e.g. UploadPartCopy):
+        // require an exact non-zero CRC64 match + part-count ETag suffix!
+        if (!verified && expected_crc64 != nullptr && hm.crc64 != 0 &&
+            hm.crc64 == *expected_crc64) {
+          const std::string suffix =
+              "-" + std::to_string(track.part_sizes.size());
+          if (norm_hm_etag.size() > suffix.size() &&
+              norm_hm_etag.compare(norm_hm_etag.size() - suffix.size(),
+                                   suffix.size(), suffix) == 0) {
+            verified = true;
+          }
+        }
+      }
+      if (verified) {
         LOG_WARN(
             "OssStore complete_multipart_upload ambiguous err ` verified "
             "committed via HEAD: path=` size=` etag=`",
@@ -636,7 +692,23 @@ int OssStore::delete_objects_under_dir(
   dir_prefix.appends(MAKE_CCL(!opts_.prefix.empty(), opts_.prefix, "/"),
                      path.substr(1), MAKE_CCL(path.back() != '/', "/"));
 
-  return DO_OSS_CALL(delete_objects, objects, dir_prefix);
+  int r = DO_OSS_CALL(delete_objects, objects, dir_prefix);
+  if (r == 0) {
+    // P38-8: Clean up xattr & hardlink registry state for bulk-deleted objects
+    // so repeated rmdir/rm -rf cycles never leak entries in OssStoreSharedState.
+    std::string norm_dir(path);
+    if (norm_dir.empty() || norm_dir.front() != '/') norm_dir.insert(0, "/");
+    if (norm_dir.back() != '/') norm_dir.push_back('/');
+    std::unique_lock<std::shared_mutex> xlk(shared_->xattr_mu);
+    for (const auto &obj : objects) {
+      std::string full = norm_dir;
+      full.append(obj.data(), obj.size());
+      while (full.size() > 1 && full.back() == '/') full.pop_back();
+      shared_->object_xattrs.erase(full);
+      (void)shared_->hardlink_reg.unregister_path_with_promotion(full);
+    }
+  }
+  return r;
 }
 
 int OssStore::delete_object(std::string_view path) {

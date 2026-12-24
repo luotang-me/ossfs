@@ -139,7 +139,7 @@ void fill_stat_from_item(const DriveItem &item, const CloudDriveConfig &cfg,
                     : item.size);
   buf->st_mtim = item.mtime;
   buf->st_atim = item.has_posix_atime ? item.posix_atime : item.mtime;
-  buf->st_ctim = item.mtime;
+  buf->st_ctim = item.has_posix_ctime ? item.posix_ctime : item.mtime;
 }
 
 bool is_network_error(int err) {
@@ -1331,6 +1331,24 @@ int CloudDriveStore::stat(std::string_view path, struct stat *buf,
       shared_->id_cache->put(norm, item);
     }
   }
+  if (!item.is_dir && api_->provider() == Provider::kS3 &&
+      item.hardlink_role == "alias" && !item.hardlink_anchor.empty()) {
+    std::string anchor_norm = anchor_key_to_norm_path(item.hardlink_anchor);
+    if (!anchor_norm.empty() && anchor_norm != norm) {
+      DriveItem anchor_it;
+      if (shared_->id_cache->get(anchor_norm, &anchor_it) && !anchor_it.is_dir) {
+        item.size = anchor_it.size;
+        item.mtime = anchor_it.mtime;
+        if (!anchor_it.version.empty()) item.version = anchor_it.version;
+      } else if (item.version == "d41d8cd98f00b204e9800998ecf8427e" &&
+                 resolve_path(anchor_norm, &anchor_it) == 0 &&
+                 !anchor_it.is_dir) {
+        item.size = anchor_it.size;
+        item.mtime = anchor_it.mtime;
+        if (!anchor_it.version.empty()) item.version = anchor_it.version;
+      }
+    }
+  }
   fill_stat_from_item(item, shared_->config, buf);
   if (buf) {
     if (item.is_dir) {
@@ -1430,6 +1448,24 @@ int CloudDriveStore::stat_for_open(std::string_view path, struct stat *buf,
       (!item.export_mime.empty() || !item.shortcut_target_id.empty())) {
     if (api_->resolve_item_size(&item) == 0) {
       shared_->id_cache->put(norm, item);
+    }
+  }
+  if (!item.is_dir && api_->provider() == Provider::kS3 &&
+      item.hardlink_role == "alias" && !item.hardlink_anchor.empty()) {
+    std::string anchor_norm = anchor_key_to_norm_path(item.hardlink_anchor);
+    if (!anchor_norm.empty() && anchor_norm != norm) {
+      DriveItem anchor_it;
+      if (shared_->id_cache->get(anchor_norm, &anchor_it) && !anchor_it.is_dir) {
+        item.size = anchor_it.size;
+        item.mtime = anchor_it.mtime;
+        if (!anchor_it.version.empty()) item.version = anchor_it.version;
+      } else if (item.version == "d41d8cd98f00b204e9800998ecf8427e" &&
+                 resolve_path(anchor_norm, &anchor_it) == 0 &&
+                 !anchor_it.is_dir) {
+        item.size = anchor_it.size;
+        item.mtime = anchor_it.mtime;
+        if (!anchor_it.version.empty()) item.version = anchor_it.version;
+      }
     }
   }
   fill_stat_from_item(item, shared_->config, buf);
@@ -3651,8 +3687,7 @@ uint64_t CloudDriveStore::get_multipart_part_generation(
 int CloudDriveStore::drain_metadata_writeback(std::string_view path) {
   if (!shared_ || !shared_->meta_writeback) return 0;
   std::string norm = canonicalize_path(path);
-  shared_->meta_writeback->drain_path(norm);
-  return 0;
+  return shared_->meta_writeback->drain_path(norm);
 }
 
 int CloudDriveStore::upload_part_copy(void *context, off_t offset, size_t count,
@@ -3886,6 +3921,16 @@ int CloudDriveStore::rename_object(std::string_view src_path,
   int r = resolve_path(src_norm, &src);
   if (r < 0) return r;
   if (src.is_dir) return -EISDIR;
+  // P37-3: Hydrate cold S3 item so hardlink group/anchor metadata is restored
+  // before deciding whether `src` is an anchor requiring safe peer relocation.
+  if (api_->provider() == Provider::kS3 && !src.user_xattrs_loaded) {
+    DriveItem fresh_src;
+    if (api_->get_item(src.id, &fresh_src) == 0 && !fresh_src.is_dir) {
+      src = std::move(fresh_src);
+      shared_->id_cache->put(src_norm, src);
+      maybe_restore_hardlink_meta(src_norm, src);
+    }
+  }
 
   std::string_view dst_parent_sv, dst_name;
   split_path(dst_norm, &dst_parent_sv, &dst_name);
@@ -3930,12 +3975,25 @@ int CloudDriveStore::rename_object(std::string_view src_path,
   r = resolve_path(dst_norm, &dst_existing);
   if (r == 0) {
     if (dst_existing.is_dir) return -EISDIR;
+    if (api_->provider() == Provider::kS3 && !dst_existing.user_xattrs_loaded) {
+      DriveItem fresh_dst;
+      if (api_->get_item(dst_existing.id, &fresh_dst) == 0 && !fresh_dst.is_dir) {
+        dst_existing = std::move(fresh_dst);
+        shared_->id_cache->put(dst_norm, dst_existing);
+        maybe_restore_hardlink_meta(dst_norm, dst_existing);
+      }
+    }
+    const std::string eff_dst_hl_gid =
+        dst_hl_gid.empty() ? shared_->hardlinks.group_id_for(dst_norm) : dst_hl_gid;
+    if (!src_hl_gid.empty() && src_hl_gid == eff_dst_hl_gid) {
+      return 0;
+    }
     if (dst_existing.id != src.id) {
       has_dst_existing = true;
       // mv_keep_target: preserve dst_existing's File ID, permissions, and
       // revision history by streaming src content into upload_replace(dst),
       // then deleting src (never overwrite a shared hardlink group in-place).
-      if (dst_hl_gid.empty() && shared_->config.mv_keep_target &&
+      if (eff_dst_hl_gid.empty() && shared_->config.mv_keep_target &&
           src.export_mime.empty() && dst_existing.export_mime.empty()) {
         std::string tmp_dir =
             shared_->journal ? shared_->journal->dir() : std::string("/tmp");
@@ -3976,8 +4034,8 @@ int CloudDriveStore::rename_object(std::string_view src_path,
       // P28 live-matrix fix: If overwriting an S3 hardlink anchor via rename,
       // promote a surviving peer to anchor BEFORE removing/replacing dst_norm
       // so surviving aliases never lose data or read the replacing src object!
-      if (shared_->config.s3_hardlink_anchor_alias && !dst_hl_gid.empty() &&
-          shared_->hardlinks.anchor_for_group(dst_hl_gid) == dst_norm) {
+      if (shared_->config.s3_hardlink_anchor_alias && !eff_dst_hl_gid.empty() &&
+          shared_->hardlinks.anchor_for_group(eff_dst_hl_gid) == dst_norm) {
         auto peers = shared_->hardlinks.peer_paths(dst_norm);
         std::string candidate;
         for (const auto &p : peers) {
@@ -4027,11 +4085,23 @@ int CloudDriveStore::rename_object(std::string_view src_path,
                                        src_norm, dst_norm);
   }
   DriveItem moved;
-  {
+  // P37-3: When renaming an S3 hardlink ANCHOR with surviving aliases, copy to
+  // `dst_norm` and update all aliases' anchor pointers BEFORE removing `src`!
+  // Otherwise `api_->move()` deletes the old anchor first, creating an -ENOENT
+  // / crash-induced broken-link window for every surviving alias.
+  bool anchor_safe_moved = false;
+  if (shared_->config.s3_hardlink_anchor_alias && !src_hl_gid.empty() &&
+      shared_->hardlinks.anchor_for_group(src_hl_gid) == src_norm &&
+      shared_->hardlinks.link_count(src_norm) >= 2) {
+    RequestStageTraceGuard rn_st(RequestStage38::kDirRenameMoveChild);
+    r = api_->copy(src, dst_parent.effective_id(), dst_name, &moved);
+    if (r < 0) return r;
+    anchor_safe_moved = true;
+  } else {
     RequestStageTraceGuard rn_st(RequestStage38::kDirRenameMoveChild);
     r = api_->move(src, dst_parent.effective_id(), dst_name, &moved);
+    if (r < 0) return r;
   }
-  if (r < 0) return r;
   if (defer_dst_delete && has_dst_existing) {
     // On duplicate-name drives (Google Drive), delete replaced destination
     // AFTER move succeeds so a failed move never loses dst_existing.
@@ -4053,15 +4123,14 @@ int CloudDriveStore::rename_object(std::string_view src_path,
   if (shared_->meta_writeback) {
     shared_->meta_writeback->relocate_prefix(src_norm, dst_norm);
   }
-  shared_->id_cache->erase(src_norm);
   shared_->id_cache->put(dst_norm, moved);
   if (!moved.version.empty()) {
     std::lock_guard<std::mutex> rlk(shared_->rename_etag_mu);
     if (shared_->rename_etags.size() >= 1024) shared_->rename_etags.clear();
     shared_->rename_etags[dst_norm] = moved.version;
   }
-  // P9-5: If a hardlink alias was renamed, update the group's refs in-memory
-  // and refresh remote hardlink metadata across all surviving peers.
+  // P9-5 / P37-3: Update hardlink group refs and refresh remote metadata BEFORE
+  // removing old anchor in `anchor_safe_moved` mode so aliases never dangle!
   {
     std::string hl_gid;
     std::vector<std::string> hl_refs;
@@ -4069,6 +4138,14 @@ int CloudDriveStore::rename_object(std::string_view src_path,
       refresh_hardlink_group_metadata(hl_gid, hl_refs);
     }
   }
+  if (anchor_safe_moved) {
+    int sr_rm = api_->remove(src);
+    if (sr_rm < 0 && sr_rm != -ENOENT) {
+      LOG_WARN("anchor rename: failed to remove old anchor ` after peer update: `",
+               src_norm, sr_rm);
+    }
+  }
+  shared_->id_cache->erase(src_norm);
   if (wal_tx > 0 && shared_->op_log) {
     if (shared_->op_log->commit_op(wal_tx)) {
       shared_->oplog_committed_total.fetch_add(1, std::memory_order_relaxed);
@@ -4168,6 +4245,14 @@ int CloudDriveStore::rename_dir(std::string_view src_path,
   if (shared_->meta_writeback) {
     shared_->meta_writeback->relocate_prefix(src_norm, dst_norm);
   }
+  // P37-3: Update hardlink registry mappings and remote peer metadata for any
+  // hardlink descendants relocated under `src_norm -> dst_norm`.
+  {
+    auto moved_hl = shared_->hardlinks.rename_prefix(src_norm, dst_norm);
+    for (const auto &kv : moved_hl) {
+      refresh_hardlink_group_metadata(kv.first, kv.second);
+    }
+  }
   shared_->dir_nlink_tracker.rename_prefix(src_norm, dst_norm);
   {
     std::string_view sp_sv, sn_sv;
@@ -4225,9 +4310,10 @@ int CloudDriveStore::delete_object(std::string_view path) {
   shared_->create_baseline.invalidate(norm);
   int r = 0;
   // P16-B1 (Zero-HEAD SingleLinkEvidence): on S3/RustFS, if this file has
-  // authoritative single-link evidence and no hardlink group, delete directly
-  // by key without paying an extra pre-delete HEAD RPC.
+  // authoritative single-link evidence, no hardlink group, and no sticky
+  // cross-mount relation conflict, delete directly without pre-delete HEAD.
   if (shared_->config.provider == Provider::kS3 && !trailing_slash &&
+      !shared_->hardlinks.remote_validation_required() &&
       shared_->hardlinks.link_count(norm) <= 1 &&
       shared_->single_link_evidence.is_known_single_link(norm)) {
     item.id = norm;
@@ -4237,11 +4323,24 @@ int CloudDriveStore::delete_object(std::string_view path) {
     if (r == -ENOENT) return 0;
     if (r < 0) return r;
     if (trailing_slash && !item.is_dir) return -ENOTDIR;
+    // P37-3: Hydrate cold S3 non-directory objects so hardlink group/anchor
+    // headers are restored before unlinking a cold anchor!
+    if (api_->provider() == Provider::kS3 && !item.is_dir &&
+        !item.user_xattrs_loaded &&
+        shared_->config.s3_hardlink_anchor_alias) {
+      DriveItem fresh;
+      if (api_->get_item(item.id, &fresh) == 0 && !fresh.is_dir) {
+        item = std::move(fresh);
+        shared_->id_cache->put(norm, item);
+        maybe_restore_hardlink_meta(norm, item);
+      }
+    }
   }
   shared_->single_link_evidence.invalidate(norm);
 
-  // P16-C1: Anchor/Alias promotion BEFORE deleting an unlinked anchor so
-  // surviving zero-copy pointer aliases never lose their backing data!
+  // P16-C1 / P37-3: Anchor/Alias promotion BEFORE deleting an unlinked anchor.
+  // MUST fail closed if promotion copy fails — NEVER delete the sole backing
+  // data object when a surviving alias failed to receive its copy!
   std::string pre_hl_gid = shared_->hardlinks.group_id_for(norm);
   auto hl_guard = pre_hl_gid.empty()
                       ? GroupLockManager::ScopedGroupLocks{}
@@ -4260,16 +4359,24 @@ int CloudDriveStore::delete_object(std::string_view path) {
       std::string_view cp_sv, cn_sv;
       split_path(candidate, &cp_sv, &cn_sv);
       DriveItem cp_item;
-      if (resolve_path(std::string(cp_sv), &cp_item) == 0 && cp_item.is_dir) {
-        DriveItem promoted;
-        int pr = api_->copy(item, cp_item.effective_id(), cn_sv, &promoted);
-        if (pr == 0) {
-          promoted.hardlink_role = "anchor";
-          promoted.hardlink_anchor.clear();
-          promoted.size = item.size;
-          shared_->id_cache->put(candidate, promoted);
-        }
+      int cpr = resolve_path(std::string(cp_sv), &cp_item);
+      if (cpr < 0) return cpr;
+      if (!cp_item.is_dir) return -ENOTDIR;
+      DriveItem promoted;
+      int pr = api_->copy(item, cp_item.effective_id(), cn_sv, &promoted);
+      if (pr < 0) {
+        LOG_ERROR("hardlink anchor promotion copy failed (` -> `): ` (failing closed)",
+                  norm, candidate, pr);
+        return pr;
       }
+      promoted.hardlink_role = "anchor";
+      promoted.hardlink_anchor.clear();
+      promoted.size = item.size;
+      if (shared_->read_cache) {
+        shared_->read_cache->invalidate_item(candidate);
+        shared_->read_cache->invalidate_item(promoted.effective_id());
+      }
+      shared_->id_cache->put(candidate, promoted);
     }
   }
 

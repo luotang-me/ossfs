@@ -311,6 +311,9 @@ struct CloudDriveConfig {
   std::string s3_sse_c_key;       // Inline 32B raw or Base64(32B) (redacted in to_json)
   std::string s3_sse_c_key_file;  // File-backed SSE-C key with hot reload
   std::string s3_sse_c_key_md5;   // Optional expected Base64(MD5(raw_key))
+  // P37-13: SSE-C refuses plaintext http:// endpoints by default so raw AES-256
+  // customer keys are never transmitted unencrypted; opt-in for local testing.
+  bool s3_allow_insecure_ssec_http = false;
   // P18 (P1-1 / P1-9 / P1-10): S3 storage class, bucket versioning guard,
   // symlink encoding ("compat"|"native"), and RemoteFastFail window (seconds).
   std::string s3_storage_class;

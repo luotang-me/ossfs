@@ -583,6 +583,58 @@ class HardlinkRegistry {
     return true;
   }
 
+  // P37-3: Relocates all hardlink paths under a renamed directory prefix so
+  // `rename_dir()` never strands hardlink groups or aliases on stale prefixes.
+  std::vector<std::pair<std::string, std::vector<std::string>>> rename_prefix(
+      const std::string &old_prefix, const std::string &new_prefix) {
+    std::vector<std::pair<std::string, std::vector<std::string>>> affected;
+    if (old_prefix.empty() || new_prefix.empty() || old_prefix == new_prefix) {
+      return affected;
+    }
+    const std::string old_slash =
+        (old_prefix.back() == '/') ? old_prefix : (old_prefix + "/");
+    const std::string new_slash =
+        (new_prefix.back() == '/') ? new_prefix : (new_prefix + "/");
+    auto rewrite = [&](const std::string &p) -> std::pair<bool, std::string> {
+      if (p.size() > old_slash.size() &&
+          p.compare(0, old_slash.size(), old_slash) == 0) {
+        return {true, new_slash + p.substr(old_slash.size())};
+      }
+      return {false, p};
+    };
+    std::lock_guard<std::mutex> lk(mu_);
+    std::unordered_set<std::string> touched_groups;
+    std::vector<std::pair<std::string, std::string>> moved_keys;
+    for (auto it = path_to_group_.begin(); it != path_to_group_.end();) {
+      auto [matched, np] = rewrite(it->first);
+      if (matched) {
+        touched_groups.insert(it->second);
+        moved_keys.emplace_back(std::move(np), it->second);
+        it = path_to_group_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto &kv : moved_keys) {
+      path_to_group_[kv.first] = kv.second;
+    }
+    for (const auto &gid : touched_groups) {
+      auto git = groups_.find(gid);
+      if (git == groups_.end()) continue;
+      auto &gs = git->second;
+      auto [am, na] = rewrite(gs.anchor_path);
+      if (am) gs.anchor_path = std::move(na);
+      for (auto &ref : gs.refs) {
+        auto [rm, nr] = rewrite(ref);
+        if (rm) ref = std::move(nr);
+      }
+      std::sort(gs.refs.begin(), gs.refs.end());
+      gs.refs.erase(std::unique(gs.refs.begin(), gs.refs.end()), gs.refs.end());
+      affected.emplace_back(gid, gs.refs);
+    }
+    return affected;
+  }
+
   std::string group_id_for(const std::string &path) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto git = path_to_group_.find(path);

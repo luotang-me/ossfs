@@ -158,7 +158,7 @@ int OssFs::lookup_update_local_cache(
     Inode *wlocked_inode, const std::string &full_path,
     const struct Attribute &old_attr, const CompactEtag &old_etag,
     int req_status, struct stat *stbuf, const CompactEtag &remote_etag,
-    const AttrFetchToken *fetch_tok) {
+    const AttrFetchToken *fetch_tok, uint64_t pre_name_epoch) {
   Inode *child_inode = parent_inode->find_child_node(name);
   int r = req_status;
   if (r == -E_LOOKUP_FROM_STAGED_CACHE) {
@@ -219,7 +219,15 @@ int OssFs::lookup_update_local_cache(
             }
           }
 
-          if (negative_cache_) negative_cache_->insert(full_path);
+          const bool dir_mutated =
+              (pre_name_epoch != 0 &&
+               parent_inode->name_mutation_epoch.load(
+                   std::memory_order_acquire) != pre_name_epoch);
+          if (dir_mutated) {
+            tls_lookup_neg_ttl_clamp_sec() = 0.0;
+          } else if (negative_cache_) {
+            negative_cache_->insert(full_path);
+          }
         }
 
         LOG_ERROR("[lookup] fail to stat from cloud. path ` with error `",
@@ -256,12 +264,20 @@ int OssFs::lookup_update_local_cache(
       LOG_ERROR("[lookup] fail to stat from cloud. path ` with error `",
                 full_path, r);
     } else {
-      // P18 (P1-5): Positive-conflict eviction — if DirectoryNameCache claimed
-      // `name` was present yet remote returned -ENOENT, invalidate dir cache
-      // immediately and clamp negative entry TTL to 0.
+      // P18 (P1-5) + P38-4: Positive-conflict eviction AND ObserveName
+      // mutation-epoch fence — if DirectoryNameCache claimed `name` was present
+      // OR a concurrent local create/mkdir/rename bumped `name_mutation_epoch`
+      // while remote stat was in flight, do NOT poison NegativeCache and clamp
+      // kernel negative dentry TTL to 0.
+      const bool dir_mutated =
+          (pre_name_epoch != 0 &&
+           parent_inode->name_mutation_epoch.load(std::memory_order_acquire) !=
+               pre_name_epoch);
       if (parent_inode->name_cache.query(name) ==
           DirectoryNameCache::QueryResult::kPresent) {
         parent_inode->name_cache.record_positive_conflict(name);
+        tls_lookup_neg_ttl_clamp_sec() = 0.0;
+      } else if (dir_mutated) {
         tls_lookup_neg_ttl_clamp_sec() = 0.0;
       } else if (negative_cache_) {
         negative_cache_->insert(full_path);
@@ -279,10 +295,11 @@ bool OssFs::reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
   if (NodeTableBudget::global().reserve_pending(1, est, cls, res_out)) {
     return true;
   }
-  // P21 (P1-3): Wire NodeAdmissionQueue non-blocking backpressure queue on
-  // budget pressure before pruning kernel inodes and retrying admission.
+  // P21 (P1-3) + P38-6: Event-driven CV wakeup on NodeAdmissionQueue (replaces
+  // busy 2ms polling loops) with async kernel inode pruning.
   struct WaitState {
     std::mutex mu;
+    std::condition_variable cv;
     bool caller_done = false;
     bool admitted = false;
     NodeBudgetReservation res;
@@ -292,18 +309,18 @@ bool OssFs::reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
   (void)node_admission_queue_.try_admit_or_enqueue(
       1, est, cls,
       [ws](NodeBudgetReservation r) {
-        std::lock_guard<std::mutex> lk(ws->mu);
-        if (ws->caller_done) {
-          NodeTableBudget::global().cancel_pending(&r);
-          return;
+        {
+          std::lock_guard<std::mutex> lk(ws->mu);
+          if (ws->caller_done) {
+            NodeTableBudget::global().cancel_pending(&r);
+            return;
+          }
+          ws->res = r;
+          ws->admitted = true;
         }
-        ws->res = r;
-        ws->admitted = true;
+        ws->cv.notify_all();
       },
       &ticket);
-  // P26 (P0-9) + P30 (P1): Trigger async kernel prune on the dedicated worker
-  // and wait cooperatively up to 50ms (2ms Photon slices) for capacity wakeup
-  // from NodeAdmissionQueue before cancelling and returning -ENOMEM.
   if (fuse_se_ != nullptr || has_virtio_notify_transport()) {
     enqueue_async_prune_kernel_inodes(64);
   }
@@ -311,17 +328,28 @@ bool OssFs::reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
   if (ticket != 0) {
     const auto wait_deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-    while (std::chrono::steady_clock::now() < wait_deadline) {
-      {
-        std::lock_guard<std::mutex> lk(ws->mu);
-        if (ws->admitted) break;
+    if (photon::CURRENT != nullptr) {
+      while (std::chrono::steady_clock::now() < wait_deadline) {
+        {
+          std::lock_guard<std::mutex> lk(ws->mu);
+          if (ws->admitted) break;
+        }
+        photon::thread_usleep(1000);
+        (void)node_admission_queue_.on_capacity_released();
       }
-      if (photon::CURRENT != nullptr) {
-        photon::thread_usleep(2000);
-      } else {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } else {
+      std::unique_lock<std::mutex> lk(ws->mu);
+      while (!ws->admitted) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= wait_deadline) break;
+        auto step_end = std::min(wait_deadline, now + std::chrono::milliseconds(10));
+        if (ws->cv.wait_until(lk, step_end, [&]() { return ws->admitted; })) {
+          break;
+        }
+        lk.unlock();
+        (void)node_admission_queue_.on_capacity_released();
+        lk.lock();
       }
-      (void)node_admission_queue_.on_capacity_released();
     }
     (void)node_admission_queue_.cancel_waiter(ticket);
   }
@@ -406,9 +434,12 @@ int OssFs::lookup_with_inode_ref(DirInode *parent_inode, std::string_view name,
 
   int r = 0;
   AttrFetchToken fetch_tok;
+  uint64_t pre_name_epoch = 0;
   {
     std::shared_lock<std::shared_mutex> pl(parent_inode->inode_lock);
     if (parent_inode->is_stale) return -ESTALE;
+    pre_name_epoch =
+        parent_inode->name_mutation_epoch.load(std::memory_order_acquire);
     r = lookup_try_local_attr_cache(parent_inode, name, full_path, stbuf,
                                     &old_attr, &old_etag);
     if (r != -E_CONTINUE_LOOKUP) return r;
@@ -434,7 +465,7 @@ int OssFs::lookup_with_inode_ref(DirInode *parent_inode, std::string_view name,
   r = lookup_update_local_cache(
       parent_inode, name, with_write_path_lock, wlocked_inode, full_path,
       old_attr, old_etag, r, stbuf, remote_etag,
-      fetch_tok.pub_version > 0 ? &fetch_tok : nullptr);
+      fetch_tok.pub_version > 0 ? &fetch_tok : nullptr, pre_name_epoch);
   if (r != -E_CONTINUE_LOOKUP) return r;
 
   // Child inode does not exist, or is stale. When reaching here, the
@@ -554,6 +585,26 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
       if (cr > 0) {
         cached_acl.assign(acl_buf, static_cast<size_t>(cr));
         have_acl = true;
+      } else {
+        // P37-11: Cold-remount fallback — fetch system.posix_acl_default once
+        // from S3 when local cache missed so default ACL inheritance survives
+        // remounts, and cache negative result so subsequent creates cost 0 RPC.
+        ssize_t gr = PERFORM_BACKGROUND_OBJ_REQUEST(
+            this, get_xattr, ref.inode_path, "system.posix_acl_default",
+            acl_buf, sizeof(acl_buf));
+        const uint64_t xttl_ms =
+            std::max<uint64_t>(options_.attr_timeout, 5ULL) * 1000ULL;
+        if (gr > 0) {
+          cached_acl.assign(acl_buf, static_cast<size_t>(gr));
+          have_acl = true;
+          xattr_cache_.put_value(parent, parent_inode->current_object_epoch(),
+                                 "system.posix_acl_default", cached_acl,
+                                 xttl_ms);
+        } else if (gr == -ENODATA || gr == -ENOENT) {
+          xattr_cache_.put_negative(parent,
+                                    parent_inode->current_object_epoch(),
+                                    "system.posix_acl_default", xttl_ms);
+        }
       }
     }
     if (have_acl && !cached_acl.empty()) {
@@ -848,7 +899,15 @@ void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
             st.st_uid = child_inode->get_uid();
             st.st_gid = child_inode->get_gid();
           }
-          try_update_inode_attr_from_list(child_inode, &st, oss_ent.etag());
+          // P37-7: Preserve special-file rdev (41ca423 left st.st_rdev=0 which
+          // wiped char/block device rdev on READDIRPLUS!).
+          st.st_rdev = child_inode->get_rdev();
+          // P37-10: Never roll back st_size on an actively opened inode from a
+          // stale LIST snapshot (e.g. concurrent O_APPEND writer).
+          if (!(child_inode->open_ref_cnt > 0 &&
+                static_cast<uint64_t>(st.st_size) < child_inode->attr.size)) {
+            try_update_inode_attr_from_list(child_inode, &st, oss_ent.etag());
+          }
         }
         // Add an extra lookup_cnt to prevent this child_inode from being
         // forgot. Make sure inodes with extra lookup_cnt are all in the
@@ -1183,10 +1242,27 @@ int OssFs::readdir_fill_plus(DirInode *parent_inode, OssDirHandle *odh,
       // Filling succeeded.
       if (filled_names) filled_names->emplace(dent->name());
       odh->increment_fill_cnt();
-    } else if (r != -ESTALE) {
+    } else if (r == -ESTALE) {
+      // P37-10 (TosFuse tos-readdir-visibility.md): Under NodeTableBudget
+      // exhaustion or transient stale child, degrade cleanly to a name-only
+      // READDIRPLUS entry (`nodeid = 0`, 0 entry/attr TTL) rather than silently
+      // dropping the file from `ls`!
+      struct stat name_only_st {};
+      name_only_st.st_mode = Attribute::get_default_full_mode(
+          Inode::dirent_type_to_inode_type(dent->type()));
+      name_only_st.st_size = dent->size();
+      name_only_st.st_mtim = dent->mtime();
+      int nr = filler(filler_ctx, /*nodeid=*/0, dent->name_cstr(),
+                      &name_only_st, odh->telldir() + 3);
+      if (nr == 0) {
+        if (filled_names) filled_names->emplace(dent->name());
+        odh->increment_fill_cnt();
+      } else {
+        return nr;
+      }
+    } else {
       return r;
     }
-    // If filler returns -ESTALE, just continue to try to fill the next one.
 
     bool need_construct_inodes = false;
     if ((r = odh->next(&need_construct_inodes)) != 1) {
@@ -1228,6 +1304,7 @@ int OssFs::readdir_fill(DirInode *parent_inode, OssDirHandle *odh,
                odh->telldir() + 3);
 
     if (r == 0) {
+      odh->observe_name_cache_entry(dent->name());
       odh->increment_fill_cnt();
     } else {
       return r;
@@ -1290,20 +1367,14 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
     }
   }
 
-  // P33-4 (TosFuse 6d2c96789): Release Lookup-to-Open overwrite retention ONLY
-  // after verifying lookup_cnt has actually reached 0 (never on partial forget).
-  {
-    RetainedReadEntry retained_ev;
-    if (overwrite_retention_.take(nodeid, &retained_ev)) {
-      hidden_delete_queue_.enqueue(std::move(retained_ev.hidden_key));
-    }
-  }
-
   // During the lock-released period,
   // 1. both the parent and the inode could become stale;
   // 2. the parent inode could be destroyed;
   // 3. a concurrent cross-directory rename could move `inode` to a different
   //    parent directory (re-verify inode->parent_nodeid after re-locking).
+  // P37-8: Defer OverwriteRetentionTable & promoted_hidden_path cleanup until
+  // `inode->can_be_invalidated()` is confirmed true under locks below so an
+  // in-flight open(O_RDONLY) holding an InodeRef never loses its backing key!
   for (;;) {
     Inode *parent_inode = nullptr;
     {
@@ -1351,6 +1422,17 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
       cl.unlock();
       // [WARNING] DO NOT delete inode inside inode->lock
       if (need_delete_inode) {
+        {
+          RetainedReadEntry retained_ev;
+          if (overwrite_retention_.take(inode->nodeid, &retained_ev)) {
+            hidden_delete_queue_.enqueue(std::move(retained_ev.hidden_key));
+          }
+          if (inode->is_file()) {
+            std::string hp =
+                static_cast<FileInode *>(inode)->take_promoted_hidden_path();
+            if (!hp.empty()) hidden_delete_queue_.enqueue(std::move(hp));
+          }
+        }
         if (mmap_node_table_) {
           (void)mmap_node_table_->remove_node(inode->nodeid);
         }
@@ -1427,6 +1509,17 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
     pl.unlock();
     // [WARNING] DO NOT delete inode inside inode->lock
     if (need_delete_inode) {
+      {
+        RetainedReadEntry retained_ev;
+        if (overwrite_retention_.take(inode->nodeid, &retained_ev)) {
+          hidden_delete_queue_.enqueue(std::move(retained_ev.hidden_key));
+        }
+        if (inode->is_file()) {
+          std::string hp =
+              static_cast<FileInode *>(inode)->take_promoted_hidden_path();
+          if (!hp.empty()) hidden_delete_queue_.enqueue(std::move(hp));
+        }
+      }
       if (mmap_node_table_) {
         (void)mmap_node_table_->remove_node(inode->nodeid);
       }
@@ -1555,7 +1648,12 @@ int OssFs::forget_and_insert_to_staged_cache(uint64_t nodeid,
       (static_cast<FileInode *>(inode)->pending_create ||
        static_cast<FileInode *>(inode)->is_dirty ||
        inode->open_ref_cnt > 0);
-  if (!is_referenced && !pinned_file) {
+  // P37-7: Never stage inodes carrying custom PosixExtAttr (mode/uid/gid/rdev)
+  // or in CloudDrive POSIX mode so staged-cache eviction/re-lookup can never
+  // wipe explicit 0000/custom modes or corrupt ownership to root:root (0:0)!
+  const bool has_custom_posix =
+      (inode->posix_ext != nullptr) || is_cloud_drive_mode();
+  if (!is_referenced && !pinned_file && !has_custom_posix) {
     // Only unpinned inodes with lookup_cnt == 0 are inserted.
     staged_inodes_cache_->insert(
         inode->parent_nodeid, inode->name, inode->attr.size, inode->attr.mtime,
@@ -1594,6 +1692,8 @@ bool OssFs::lookup_from_staged_cache_if_enabled(uint64_t parent_nodeid,
       stbuf->st_size = entry->size;
       stbuf->st_mtim = entry->mtime;
       stbuf->st_mode = Attribute::get_default_full_mode(entry->type);
+      stbuf->st_uid = Attribute::DEFAULT_UID;
+      stbuf->st_gid = Attribute::DEFAULT_GID;
       stbuf->st_ino = entry->nodeid;
     }
 
@@ -1744,12 +1844,13 @@ int OssFs::access(uint64_t nodeid, int mask, uid_t caller_uid,
   if (options_.escape_permission) {
     return 0;
   }
-  // OSS mode: no per-object POSIX metadata to check against.
-  if (!is_hdfs_mode()) {
+  // Native OSS mode: no per-object POSIX metadata to check against.
+  if (!is_hdfs_mode() && !is_cloud_drive_mode()) {
     return 0;
   }
 
-  // HDFS mode: perform custom permission check.
+  // HDFS & CloudDrive S3 POSIX mode: perform real POSIX permission check
+  // (honoring explicit 0000 mode, chmod/chown, etc.).
   struct stat stbuf;
   int r = getattr(nodeid, &stbuf);
   if (r < 0) return r;

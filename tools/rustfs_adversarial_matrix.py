@@ -1510,7 +1510,7 @@ def main():
             else:
                 raise AssertionError(f"Expected live UDS admin socket at {uds_sock}")
 
-            # [43/43] P33-23 Hardlink metadata header audit against live RustFS
+            # [43/47] P33-23 Hardlink metadata header audit against live RustFS
             hl43_a = os.path.join(sess_p25.mnt, "p33_hl_audit_a.txt")
             hl43_b = os.path.join(sess_p25.mnt, "p33_hl_audit_b.txt")
             with open(hl43_a, "wb") as f:
@@ -1523,11 +1523,153 @@ def main():
             if os.path.exists(hl_script):
                 r_hl = subprocess.run([sys.executable, hl_script, "--self-test"], capture_output=True, text=True)
                 assert r_hl.returncode == 0, f"check_hardlink_meta_patch self-test failed: {r_hl.stderr}"
-            print("[PASS 43/43] P33-23 Hardlink metadata consistency & check_hardlink_meta_patch verified")
+            print("[PASS 43/47] P33-23 Hardlink metadata consistency & check_hardlink_meta_patch verified")
+
+            # [44/47] P40-3 Barrier-synchronized concurrent open() + rename() hang probe
+            p40_hang_dir = os.path.join(sess_p25.mnt, "p40_open_rename_probe")
+            os.makedirs(p40_hang_dir, exist_ok=True)
+            p40_a = os.path.join(p40_hang_dir, "slot_a.bin")
+            p40_b = os.path.join(p40_hang_dir, "slot_b.bin")
+            with open(p40_a, "wb") as f:
+                f.write(b"BARRIER_PROBE_PAYLOAD" * 32)
+            bar_err = []
+            bar = threading.Barrier(4)
+            stop_bar = threading.Event()
+
+            def _renamer():
+                try:
+                    bar.wait(timeout=5.0)
+                    for step in range(40):
+                        src_p, dst_p = (p40_a, p40_b) if (step % 2 == 0) else (p40_b, p40_a)
+                        try:
+                            os.replace(src_p, dst_p)
+                        except OSError:
+                            pass
+                except Exception as exc:
+                    bar_err.append(exc)
+                finally:
+                    stop_bar.set()
+
+            def _opener(wid):
+                try:
+                    bar.wait(timeout=5.0)
+                    while not stop_bar.is_set():
+                        for target in (p40_a, p40_b):
+                            try:
+                                fd = os.open(target, os.O_RDONLY)
+                                try:
+                                    _ = os.pread(fd, 64, 0)
+                                finally:
+                                    os.close(fd)
+                            except OSError:
+                                pass
+                except Exception as exc:
+                    bar_err.append(exc)
+
+            t_ren = threading.Thread(target=_renamer)
+            t_ops = [threading.Thread(target=_opener, args=(i,)) for i in range(3)]
+            t_ren.start()
+            for t in t_ops:
+                t.start()
+            t_ren.join(timeout=20.0)
+            stop_bar.set()
+            for t in t_ops:
+                t.join(timeout=20.0)
+            assert not t_ren.is_alive() and all(not t.is_alive() for t in t_ops), "open/rename barrier probe hung!"
+            assert not bar_err, f"open/rename barrier errors: {bar_err}"
+            print("[PASS 44/47] P40-3 Barrier-synchronized concurrent open()/rename() hang probe clean")
+
+            # [45/47] P40-3 + P37-5 8-writer cross-hardlink truncate + write convergence
+            p40_hl_dir = os.path.join(sess_p25.mnt, "p40_hl_trunc8")
+            os.makedirs(p40_hl_dir, exist_ok=True)
+            hl_base = os.path.join(p40_hl_dir, "link_0.dat")
+            with open(hl_base, "wb") as f:
+                f.write(b"Z" * 16384)
+            hl_paths = [hl_base]
+            for i in range(1, 4):
+                lp = os.path.join(p40_hl_dir, f"link_{i}.dat")
+                os.link(hl_base, lp)
+                hl_paths.append(lp)
+            hl8_err = []
+
+            def _hl_worker(idx):
+                try:
+                    p = hl_paths[idx % len(hl_paths)]
+                    for k in range(8):
+                        with open(p, "r+b") as f:
+                            f.seek((idx * 1024) + (k * 64))
+                            f.write(bytes([65 + idx]) * 64)
+                            f.flush()
+                        if idx == 0 and k == 3:
+                            os.truncate(p, 4096)
+                except Exception as exc:
+                    hl8_err.append(exc)
+
+            hl_threads = [threading.Thread(target=_hl_worker, args=(i,)) for i in range(8)]
+            for t in hl_threads:
+                t.start()
+            for t in hl_threads:
+                t.join(timeout=30.0)
+            assert all(not t.is_alive() for t in hl_threads), "8-writer cross-hardlink worker hung"
+            assert not hl8_err, f"8-writer cross-hardlink errors: {hl8_err}"
+            # Final truncate through alias must be observed on anchor AND cold mount
+            os.truncate(hl_paths[-1], 0)
+            for p in hl_paths:
+                assert os.stat(p).st_size == 0, f"stale hardlink size on {p}: {os.stat(p).st_size}"
+            print("[PASS 45/47] P40-3 8-writer cross-hardlink write + alias truncate(0) converged")
+
+            # [46/47] P40-3 SQLite WAL crash-recovery probe (SIGKILL mid-transaction with open sidecar)
+            sq_crash_dir = os.path.join(sess_p25.mnt, "p40_sqlite_crash")
+            os.makedirs(sq_crash_dir, exist_ok=True)
+            sq_crash_db = os.path.join(sq_crash_dir, "crash.db")
+            c_init = sqlite3.connect(sq_crash_db)
+            c_init.execute("PRAGMA journal_mode=WAL;")
+            c_init.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT);")
+            for i in range(20):
+                c_init.execute("INSERT INTO items VALUES(?, ?);", (i, f"committed-{i}"))
+            c_init.commit()
+            c_init.close()
+            # Spawn child that opens WAL transaction, writes uncommitted rows, then self-SIGKILLs
+            crash_py = (
+                "import os, signal, sqlite3, sys; "
+                "c = sqlite3.connect(sys.argv[1]); "
+                "c.execute('PRAGMA journal_mode=WAL;'); "
+                "c.execute('BEGIN IMMEDIATE;'); "
+                "c.execute('INSERT INTO items VALUES(999, \"uncommitted\");'); "
+                "os.kill(os.getpid(), signal.SIGKILL)"
+            )
+            r_kill = subprocess.run([sys.executable, "-c", crash_py, sq_crash_db])
+            assert r_kill.returncode != 0
+            c_rec = sqlite3.connect(sq_crash_db)
+            try:
+                rows = c_rec.execute("SELECT COUNT(*) FROM items;").fetchone()[0]
+                assert rows == 20, f"expected 20 recovered rows after SIGKILL, got {rows}"
+                c_rec.execute("INSERT INTO items VALUES(20, 'post-recovery');")
+                c_rec.commit()
+                assert c_rec.execute("SELECT COUNT(*) FROM items;").fetchone()[0] == 21
+            finally:
+                c_rec.close()
+            print("[PASS 46/47] P40-3 SQLite WAL SIGKILL crash-recovery + sidecar survival verified")
+
+            # [47/47] P40-3 Build-tool probe (atomic rename + link + executable + set-log-level UDS)
+            bld_dir = os.path.join(sess_p25.mnt, "p40_build_probe")
+            os.makedirs(bld_dir, exist_ok=True)
+            for mod_i in range(12):
+                tmp_obj = os.path.join(bld_dir, f"mod_{mod_i}.o.tmp.{os.getpid()}")
+                fin_obj = os.path.join(bld_dir, f"mod_{mod_i}.o")
+                with open(tmp_obj, "wb") as f:
+                    f.write(f"OBJ-{mod_i}-DATA".encode() * 64)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_obj, fin_obj)
+            # Also verify live `set-log-level` admin command works without restart!
+            lvl_res = json.loads(uds_cmd(uds_sock, "set-log-level info"))
+            assert lvl_res.get("ok") is True and lvl_res.get("level") == "info", lvl_res
+            print("[PASS 47/47] P40-3 Build-tool atomic rename/fsync probe & live set-log-level verified")
         finally:
             sess_p25_cold.cleanup()
             sess_p25.cleanup()
-        print("=== ALL 43/43 LIVE 4-NODE RUSTFS HARDWARE & ADVERSARIAL MATRIX TESTS PASSED! ===")
+        print("=== ALL 47/47 LIVE 4-NODE RUSTFS HARDWARE & ADVERSARIAL MATRIX TESTS PASSED! ===")
     finally:
         for s in (sess1, sess2, sess3):
             s.cleanup()

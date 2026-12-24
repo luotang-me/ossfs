@@ -48,7 +48,9 @@ struct OssStoreSharedState {
   struct MpuTrackInfo {
     std::string path;
     std::string copy_source_if_match_etag;
+    std::string previous_etag;
     std::map<int, uint64_t> part_sizes;
+    std::map<int, std::string> part_etags;
   };
 
   explicit OssStoreSharedState(uint64_t fast_fail_sec = 0) {

@@ -228,12 +228,20 @@ ssize_t DiskCacheStore::pread(char *buf, off_t offset, size_t count) {
     photon::scoped_rwlock l(store_lock_, photon::RLOCK);
     if (unlikely(local_store_ == nullptr)) return -ENOENT;
     const std::string store_key(local_store_->get_store_key());
-    // P35-4: Consult 10-level LayeredCacheBypass (Read lane) before touching
-    // local SSD so degraded cache disks never stall foreground P99 latency.
+    // P35-4 + P37-6: Consult 10-level LayeredCacheBypass (Read lane) before
+    // touching local SSD. When cooldown expires (`should_run_canary`), allow a
+    // single opportunistic canary probe and report outcome via
+    // `record_canary_result()` so level-10 bypass recovers automatically!
+    bool is_read_canary = false;
     if (cache_ &&
         cache_->cache_bypass_.should_bypass(
             clouddrive::LayeredCacheBypass::Lane::kRead, store_key)) {
-      return -ENOENT;
+      if (cache_->cache_bypass_.should_run_canary(
+              clouddrive::LayeredCacheBypass::Lane::kRead)) {
+        is_read_canary = true;
+      } else {
+        return -ENOENT;
+      }
     }
 
     const auto io_t0 = std::chrono::steady_clock::now();
@@ -246,33 +254,58 @@ ssize_t DiskCacheStore::pread(char *buf, off_t offset, size_t count) {
             .count());
     if (ret.refill_size != 0) {
       if (cache_) {
-        cache_->cache_bypass_.record(
-            clouddrive::LayeredCacheBypass::Lane::kRead, true, io_us);
+        if (is_read_canary) {
+          cache_->cache_bypass_.record_canary_result(
+              clouddrive::LayeredCacheBypass::Lane::kRead, true, io_us);
+        } else {
+          cache_->cache_bypass_.record(
+              clouddrive::LayeredCacheBypass::Lane::kRead, true, io_us);
+        }
       }
       return -ENOENT;
     }
     if (cache_) {
-      cache_->cache_bypass_.record(
-          clouddrive::LayeredCacheBypass::Lane::kRead, ret.size >= 0, io_us);
+      if (is_read_canary) {
+        cache_->cache_bypass_.record_canary_result(
+            clouddrive::LayeredCacheBypass::Lane::kRead, ret.size >= 0, io_us);
+      } else {
+        cache_->cache_bypass_.record(
+            clouddrive::LayeredCacheBypass::Lane::kRead, ret.size >= 0, io_us);
+      }
     }
     result_size = ret.size;
     if (ret.size > 0 && count > 0) {
       constexpr size_t kPg = DiskCachePageCrcVerifier::kDefaultPageSize;
       const uint64_t start = static_cast<uint64_t>(offset);
       const uint64_t end = start + static_cast<uint64_t>(ret.size);
-      const uint64_t first_aligned = ((start + kPg - 1) / kPg) * kPg;
-      for (uint64_t pos = first_aligned; pos < end; pos += kPg) {
-        const size_t page_len =
-            static_cast<size_t>(std::min<uint64_t>(kPg, end - pos));
-        const bool is_full_page = (page_len == kPg);
-        const bool is_eof_tail = (actual_size_ > 0 && pos + page_len == actual_size_);
-        if (!is_full_page && !is_eof_tail) break;
-        const uint32_t pidx = static_cast<uint32_t>(pos / kPg);
+      const uint64_t first_pg = start / kPg;
+      const uint64_t last_pg = (end - 1) / kPg;
+      // P37-6: Verify EVERY touched 4 KiB page (including sub-4KiB and
+      // unaligned reads!) using direct buffer slice for full in-buffer pages
+      // and a bounded stack 4 KiB read for straddling boundary pages.
+      char page_scratch[kPg];
+      for (uint64_t pidx64 = first_pg; pidx64 <= last_pg; ++pidx64) {
+        const uint32_t pidx = static_cast<uint32_t>(pidx64);
         DiskCachePageHeader hdr{};
         if (!page_crcs_.get(pidx, &hdr)) continue;
-        if (hdr.data_len != static_cast<uint32_t>(page_len)) continue;
-        auto vr = DiskCachePageCrcVerifier::verify_page(
-            hdr, pidx, buf + (pos - start), static_cast<uint32_t>(page_len));
+        const uint64_t pg_off = pidx64 * kPg;
+        const char *verify_ptr = nullptr;
+        uint32_t verify_len = hdr.data_len;
+        if (pg_off >= start && pg_off + hdr.data_len <= end) {
+          verify_ptr = buf + (pg_off - start);
+        } else if (hdr.data_len > 0 && hdr.data_len <= kPg) {
+          iovec piov{page_scratch, hdr.data_len};
+          auto pret = DO_DISKCACHE_REQUEST(
+              this, local_store_->try_preadv2, &piov, 1,
+              static_cast<off_t>(pg_off), RW_V2_CACHE_ONLY);
+          if (pret.refill_size == 0 &&
+              pret.size == static_cast<ssize_t>(hdr.data_len)) {
+            verify_ptr = page_scratch;
+          }
+        }
+        if (!verify_ptr) continue;
+        auto vr = DiskCachePageCrcVerifier::verify_page(hdr, pidx, verify_ptr,
+                                                        verify_len);
         if (vr != DiskCachePageCrcVerifier::VerifyResult::kOk) {
           DiskCachePageCrcVerifier::global_corruptions_detected().fetch_add(
               1, std::memory_order_relaxed);
@@ -281,7 +314,7 @@ ssize_t DiskCacheStore::pread(char *buf, off_t offset, size_t count) {
           LOG_ERROR(
               "DiskCacheStore dual-CRC32C corruption detected on page ` "
               "(len=`, err=`); evicting corrupt cache file for clean remote refetch",
-              pidx, page_len, static_cast<int>(vr));
+              pidx, verify_len, static_cast<int>(vr));
           break;
         }
         DiskCachePageCrcVerifier::global_pages_verified().fetch_add(
@@ -397,10 +430,18 @@ void DiskCacheStore::release_write_buffer(const RangeBuffer &range_buffer,
   });
 
   if (evict) return;
+  bool is_write_canary = false;
   if (cache_ &&
       cache_->cache_bypass_.should_bypass(
           clouddrive::LayeredCacheBypass::Lane::kWrite, range_buffer.token)) {
-    return;
+    // P37-6: Opportunistic write canary probe so level-10 bypass recovers
+    // cleanly once local NVMe/SSD health returns.
+    if (cache_->cache_bypass_.should_run_canary(
+            clouddrive::LayeredCacheBypass::Lane::kWrite)) {
+      is_write_canary = true;
+    } else {
+      return;
+    }
   }
 
   if (serialize_writes_) write_mutex_.lock();
@@ -423,9 +464,14 @@ void DiskCacheStore::release_write_buffer(const RangeBuffer &range_buffer,
           std::chrono::steady_clock::now() - wr_t0)
           .count());
   if (cache_) {
-    cache_->cache_bypass_.record(
-        clouddrive::LayeredCacheBypass::Lane::kWrite,
-        ret == static_cast<ssize_t>(buffer.sum()), wr_us);
+    const bool wr_ok = (ret == static_cast<ssize_t>(buffer.sum()));
+    if (is_write_canary) {
+      cache_->cache_bypass_.record_canary_result(
+          clouddrive::LayeredCacheBypass::Lane::kWrite, wr_ok, wr_us);
+    } else {
+      cache_->cache_bypass_.record(
+          clouddrive::LayeredCacheBypass::Lane::kWrite, wr_ok, wr_us);
+    }
   }
   if (ret != static_cast<ssize_t>(buffer.sum())) {
     LOG_WARN("Failed to write buffer, offset: `, count: `, ret: `, errno: `",

@@ -436,6 +436,10 @@ class S3SseManager {
       std::lock_guard<std::mutex> lk(mu_);
       current_ = std::move(snap);
       last_file_mtime_ = st.st_mtim;
+      // P37-13: Clear fail-closed state on successful key reload so a
+      // recovered/restored key file unblocks requests without restart!
+      fail_closed_ = false;
+      config_error_.clear();
     }
     reloads_ok_.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -446,11 +450,32 @@ class S3SseManager {
   bool maybe_reload_if_changed(std::string *err_out = nullptr) {
     std::string path;
     struct timespec prev_mt {};
+    bool was_fail_closed = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (key_file_.empty()) return false;
       path = key_file_;
       prev_mt = last_file_mtime_;
+      was_fail_closed = fail_closed_;
+    }
+    if (was_fail_closed) {
+      // P37-13: Throttled recovery probe while fail-closed (at most 1/sec) so
+      // a restored key file automatically heals the mount without restart.
+      const uint64_t now_us = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count());
+      uint64_t prev_us =
+          last_fail_closed_probe_us_.load(std::memory_order_relaxed);
+      if (prev_us != 0 && now_us >= prev_us &&
+          (now_us - prev_us) < 1000000ULL) {
+        return false;
+      }
+      if (!last_fail_closed_probe_us_.compare_exchange_strong(
+              prev_us, now_us, std::memory_order_acq_rel)) {
+        return false;
+      }
+      return reload_key_file(err_out);
     }
     struct stat st {};
     if (::stat(path.c_str(), &st) != 0) return false;
@@ -485,6 +510,7 @@ class S3SseManager {
   std::atomic<uint64_t> next_version_{1};
   std::atomic<uint64_t> reloads_ok_{0};
   std::atomic<uint64_t> reloads_failed_{0};
+  std::atomic<uint64_t> last_fail_closed_probe_us_{0};
 };
 
 }  // namespace OssFileSystem

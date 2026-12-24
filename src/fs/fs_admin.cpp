@@ -67,11 +67,23 @@ std::string OssFs::process_uds_request(std::string_view action,
   };
 
   if (action == "help") {
-    return "{\"commands\":[\"stats\",\"set-metrics\",\"warmup\",\"dump-status\","
+    return "{\"commands\":[\"stats\",\"set-metrics\",\"set-log-level\",\"warmup\",\"dump-status\","
            "\"nodetable-exact\",\"debug-nodetable\",\"cd-mem-stats\","
            "\"cd-mem-purge\",\"cd-mem-prof\",\"cd-qos\",\"cd-flags\","
            "\"cd-accesslog\",\"cd-inflight\",\"cd-failpoint\",\"lock-list\","
            "\"lock-clear\",\"mountpoint\",\"debug-bundle\"]}";
+  } else if (action == "set-log-level") {
+    std::string lvl = trim(param);
+    if (lvl.empty()) {
+      return "{\"ok\":true,\"level\":\"" +
+             std::string(get_ossfs_log_level_name()) + "\"}";
+    }
+    const char *prev = get_ossfs_log_level_name();
+    if (!set_ossfs_log_level(lvl)) {
+      return "{\"ok\":false,\"error\":\"usage: set-log-level <debug|info|warn|error|fatal>\"}";
+    }
+    return "{\"ok\":true,\"previous\":\"" + std::string(prev) +
+           "\",\"level\":\"" + std::string(get_ossfs_log_level_name()) + "\"}";
   } else if (action == "stats") {
     return Metric::get_metrics_string(std::atoll(param.data()));
   } else if (action == "set-metrics") {

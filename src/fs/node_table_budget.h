@@ -225,6 +225,86 @@ class NodeTableBudget {
     }
   }
 
+  // P38-6: Per-mount lightweight Account view (ByteFuse NodeTableBudget::Account)
+  // that tracks a single mount's active nodes/bytes alongside the global budget
+  // and supports two-step `reserve_pending_after_reclaim()` admission.
+  class Account {
+   public:
+    explicit Account(NodeTableBudget *parent = nullptr, uint64_t mount_id = 0)
+        : parent_(parent), mount_id_(mount_id) {}
+
+    bool reserve_pending(uint64_t count, uint64_t bytes,
+                         NodeAdmissionClass cls,
+                         NodeBudgetReservation *res_out) {
+      if (!parent_) return true;
+      return parent_->reserve_pending(count, bytes, cls, res_out);
+    }
+
+    template <typename ReclaimFn>
+    bool reserve_pending_after_reclaim(uint64_t count, uint64_t bytes,
+                                       NodeAdmissionClass cls,
+                                       NodeBudgetReservation *res_out,
+                                       ReclaimFn &&reclaim_fn) {
+      if (!parent_) return true;
+      return parent_->reserve_pending_after_reclaim(
+          count, bytes, cls, res_out, std::forward<ReclaimFn>(reclaim_fn));
+    }
+
+    void commit_pending(NodeBudgetReservation *res) {
+      if (!res || !res->active) return;
+      const uint64_t c = res->count;
+      const uint64_t b = res->bytes;
+      if (parent_) parent_->commit_pending(res);
+      active_nodes_.fetch_add(c, std::memory_order_relaxed);
+      active_bytes_.fetch_add(b, std::memory_order_relaxed);
+    }
+
+    void cancel_pending(NodeBudgetReservation *res) {
+      if (parent_) parent_->cancel_pending(res);
+    }
+
+    void release_active(uint64_t count, uint64_t bytes) {
+      if (parent_) parent_->release_active(count, bytes);
+      sub_clamped(active_nodes_, count);
+      sub_clamped(active_bytes_, bytes);
+    }
+
+    uint64_t mount_id() const { return mount_id_; }
+    uint64_t active_nodes() const {
+      return active_nodes_.load(std::memory_order_acquire);
+    }
+    uint64_t active_bytes() const {
+      return active_bytes_.load(std::memory_order_acquire);
+    }
+
+   private:
+    static void sub_clamped(std::atomic<uint64_t> &a, uint64_t delta) {
+      uint64_t cur = a.load(std::memory_order_relaxed);
+      while (cur > 0) {
+        uint64_t next = (cur > delta) ? (cur - delta) : 0;
+        if (a.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                    std::memory_order_relaxed)) {
+          break;
+        }
+      }
+    }
+
+    NodeTableBudget *parent_ = nullptr;
+    uint64_t mount_id_ = 0;
+    std::atomic<uint64_t> active_nodes_{0};
+    std::atomic<uint64_t> active_bytes_{0};
+  };
+
+  template <typename ReclaimFn>
+  bool reserve_pending_after_reclaim(uint64_t count, uint64_t bytes,
+                                     NodeAdmissionClass cls,
+                                     NodeBudgetReservation *res_out,
+                                     ReclaimFn &&reclaim_fn) {
+    if (reserve_pending(count, bytes, cls, res_out)) return true;
+    reclaim_fn();
+    return reserve_pending(count, bytes, cls, res_out);
+  }
+
   Snapshot snapshot() const {
     return Snapshot{
         max_nodes_.load(std::memory_order_acquire),

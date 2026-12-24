@@ -418,22 +418,27 @@ void destroy_uds_server(photon::net::ISocketServer *server) {
     }
     server->terminate();
     if (g_uds_context) {
-      // Wait for any in-flight UDS handler coroutines to finish before
-      // freeing UdsHandlerContext (bounded up to 31s to match adaptive 30s IO
+      // P38-5: Wait for any in-flight UDS handler coroutines to finish before
+      // freeing UdsHandlerContext (bounded up to 61s to match 60s slow-command
       // timeout while keeping idle teardown instantaneous).
       for (int i = 0;
-           i < 3100 &&
+           i < 6100 &&
            g_uds_context->active_conns.load(std::memory_order_acquire) > 0;
            ++i) {
         photon::thread_usleep(10 * 1000);
       }
       if (!g_uds_context->socket_path.empty()) {
+        bool removed_sock = false;
         if (g_uds_context->sock_ino != 0) {
-          (void)unlink_uds_if_same_inode(g_uds_context->socket_path,
-                                         g_uds_context->sock_dev,
-                                         g_uds_context->sock_ino);
+          removed_sock = unlink_uds_if_same_inode(g_uds_context->socket_path,
+                                                  g_uds_context->sock_dev,
+                                                  g_uds_context->sock_ino);
         }
-        (void)::unlink((g_uds_context->socket_path + ".lock").c_str());
+        // Only unlink companion .lock when this server still owned the socket
+        // inode so we never remove a freshly restarted daemon's bind lock.
+        if (removed_sock) {
+          (void)::unlink((g_uds_context->socket_path + ".lock").c_str());
+        }
       }
       if (g_uds_context->active_conns.load(std::memory_order_acquire) == 0) {
         delete g_uds_context;

@@ -35,6 +35,7 @@
 #include "cd_rename_cap.h"
 #include "common/hazard_cred.h"
 #include "common/remote_fast_fail.h"
+#include "common/s3_sse.h"
 #include "cd_util.h"
 
 namespace OssFileSystem {
@@ -588,6 +589,11 @@ struct DriveMetadataPatch {
   std::string posix_acl_access;  // raw binary ACL v2; empty => remove
   bool has_posix_acl_default = false;
   std::string posix_acl_default;  // raw binary ACL v2; empty => remove
+  // P37-2: For coalesced deferred/writeback metadata flushes (batch_set_meta /
+  // flush_full_meta_sync), removing an xattr that does not exist remotely (e.g.
+  // set-then-remove on a pending_create file before first flush) is a benign
+  // no-op instead of failing fsync/close with -ENODATA.
+  bool ignore_missing_xattr_removes = false;
 };
 
 // A single remote change event returned by provider delta / changes APIs
@@ -1211,7 +1217,8 @@ class ICloudDriveApi {
                               std::string_view /*dst_name*/,
                               const std::string & /*group_id*/,
                               const std::vector<std::string> & /*refs*/,
-                              DriveItem * /*out*/) {
+                              DriveItem * /*out*/,
+                              bool /*fail_if_exists*/ = false) {
     return -ENOSYS;
   }
 
@@ -1427,6 +1434,13 @@ struct CloudProviderShared {
   // P4-3: Shared lock-free 128-slot Hazard-Pointer S3/STS credential store.
   std::mutex s3_creds_init_mu;
   std::shared_ptr<HazardCredentialStore> s3_creds;
+  // P37-13: Shared SSE-C/KMS manager across all per-vCPU S3Api instances so
+  // `cd-reload-ssec` and automatic key-file recovery apply mount-wide.
+  std::mutex s3_sse_init_mu;
+  std::shared_ptr<S3SseManager> s3_sse_mgr;
+  // P37-12: Process-shared S3 server clock skew (seconds, server - local)
+  // calibrated automatically on RequestTimeTooSkewed / RequestExpired.
+  std::atomic<int64_t> s3_clock_skew_sec{0};
   // P18 (P1-10): Shared 60s RemoteFastFail circuit breaker + request-id tracker.
   RemoteFastFail s3_fast_fail;
 };

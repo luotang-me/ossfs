@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -59,28 +60,55 @@ class StagingFsGuard {
     uint64_t host_mem_total_bytes = 0;
   };
 
-  static std::string canonicalize_for_overlap(std::string_view raw) {
-    if (raw.empty()) return {};
+  // P37-26: Fail-closed physical canonicalization (returns std::nullopt on
+  // permission/symlink-loop error instead of silently falling back to lexical).
+  static std::optional<std::string> canonicalize_for_overlap_checked(
+      std::string_view raw) {
+    if (raw.empty()) return std::nullopt;
     std::error_code ec;
     std::filesystem::path p(raw);
     std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
-    std::string out = ec ? p.lexically_normal().string() : canon.string();
+    if (ec) return std::nullopt;
+    std::string out = canon.string();
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return out;
+  }
+
+  static std::string canonicalize_for_overlap(std::string_view raw) {
+    auto checked = canonicalize_for_overlap_checked(raw);
+    if (checked.has_value()) return *checked;
+    if (raw.empty()) return {};
+    std::string out = std::filesystem::path(raw).lexically_normal().string();
     while (out.size() > 1 && out.back() == '/') out.pop_back();
     return out;
   }
 
   static bool paths_overlap(std::string_view a_raw, std::string_view b_raw) {
     if (a_raw.empty() || b_raw.empty()) return false;
-    std::string a = canonicalize_for_overlap(a_raw);
-    std::string b = canonicalize_for_overlap(b_raw);
-    if (a.empty() || b.empty()) return false;
-    if (a == "/" || b == "/") return true;
-    auto is_prefix = [](std::string_view p, std::string_view child) {
-      return child == p || (child.size() > p.size() &&
-                            child.compare(0, p.size(), p) == 0 &&
-                            child[p.size()] == '/');
+    auto normalize_lex = [](std::string_view s) {
+      std::string out = std::filesystem::path(s).lexically_normal().string();
+      while (out.size() > 1 && out.back() == '/') out.pop_back();
+      return out;
     };
-    return is_prefix(a, b) || is_prefix(b, a);
+    auto is_overlap = [](std::string_view a, std::string_view b) {
+      if (a.empty() || b.empty()) return false;
+      if (a == "/" || b == "/") return true;
+      auto is_prefix = [](std::string_view p, std::string_view child) {
+        return child == p || (child.size() > p.size() &&
+                              child.compare(0, p.size(), p) == 0 &&
+                              child[p.size()] == '/');
+      };
+      return is_prefix(a, b) || is_prefix(b, a);
+    };
+    // Check BOTH lexical containment and physical (weakly_canonical)
+    // containment; fail closed (treat as overlapping) if canonicalization fails.
+    const std::string a_lex = normalize_lex(a_raw);
+    const std::string b_lex = normalize_lex(b_raw);
+    if (is_overlap(a_lex, b_lex)) return true;
+    auto a_phys = canonicalize_for_overlap_checked(a_raw);
+    auto b_phys = canonicalize_for_overlap_checked(b_raw);
+    if (!a_phys.has_value() || !b_phys.has_value()) return true;
+    return is_overlap(*a_phys, *b_phys);
   }
 
   static uint64_t read_host_mem_total_bytes() {

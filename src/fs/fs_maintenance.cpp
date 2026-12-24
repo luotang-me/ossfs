@@ -805,9 +805,22 @@ void OssFs::run_health_check() {
           .count());
   maintenance_sched.add_task(
       "prefetch_idle_demote", 30000ULL,
-      []() { (void)SharedPrefetchPool::global().demote_idle_ram_blocks(); },
+      []() {
+        // P38-3: Bound per-tick disk spill bursts to 1 block per tick.
+        (void)SharedPrefetchPool::global().demote_idle_ram_blocks(
+            SharedPrefetchPool::kDefaultIdleDemoteMs, {}, 0,
+            /*max_spill_blocks=*/1);
+      },
       stable_report_phase_sec(phase_key + ":prefetch", 30ULL) * 1000ULL,
       start_now_ms);
+  if (!options_.readonly && is_cloud_drive_mode()) {
+    // P38-5: Periodically flush coalesced dirty parent-directory mtimes without
+    // overriding explicit `utimensat()` timestamps.
+    maintenance_sched.add_task(
+        "parent_meta_coalescer_flush", 2000ULL,
+        [this]() { flush_parent_meta_coalescer(/*force_all=*/false); },
+        0ULL, start_now_ms);
+  }
   maintenance_sched.add_task(
       "posix_lock_lease_renew", PosixLockManager::kDefaultLeaseMs / 2,
       []() {
@@ -1030,7 +1043,28 @@ size_t OssFs::run_periodic_sync_dirty_inodes() {
   return flushed;
 }
 
+void OssFs::flush_parent_meta_coalescer(bool force_all) {
+  if (options_.readonly || !is_cloud_drive_mode()) return;
+  auto due_paths = parent_meta_coalescer_.drain_due_parents(force_all);
+  for (const auto &dir_path : due_paths) {
+    if (dir_path.empty()) continue;
+    struct timespec mt {};
+    bool is_explicit = false;
+    if (!parent_meta_coalescer_.peek_ryow_mtime(dir_path, &mt, &is_explicit)) {
+      continue;
+    }
+    if (is_explicit || mt.tv_sec <= 0) continue;
+    int64_t mtime_ms = static_cast<int64_t>(mt.tv_sec) * 1000LL +
+                       static_cast<int64_t>(mt.tv_nsec) / 1000000LL;
+    if (mtime_ms > 0) {
+      (void)PERFORM_BACKGROUND_OBJ_REQUEST(this, set_times, dir_path, mtime_ms,
+                                           0);
+    }
+  }
+}
+
 int OssFs::flush_all_dirty_inodes() {
+  flush_parent_meta_coalescer(/*force_all=*/true);
   if (is_hdfs_mode() || options_.readonly) return 0;
   auto dirty_ids = get_dirty_and_write_pt_nodeids();
   if (dirty_ids.empty()) return 0;

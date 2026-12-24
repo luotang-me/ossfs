@@ -149,6 +149,21 @@ class MultiMountControlPlane {
   };
 
   using PreflushCallback = std::function<PreflushResult(uint64_t budget_ms)>;
+  // P38-5: Live option-update hook invoked when `update_mount_options()` runs
+  // so `mountpoint update_opt` propagates into LiveConfigRegistry,
+  // BandwidthGovernor, and MountpointQosController immediately.
+  using OptionUpdateCallback =
+      std::function<void(const std::string &slot_id,
+                         const std::map<std::string, std::string> &updates)>;
+
+  // P39-4: Permanent vs transient mount-recovery error classifier so permanent
+  // configuration / auth / permission errors fail fast instead of triggering
+  // infinite retry storms.
+  static bool is_permanent_recovery_error(int rc) {
+    return rc == -EINVAL || rc == -EACCES || rc == -EPERM || rc == -ENOENT ||
+           rc == -ENOTDIR || rc == -EOPNOTSUPP || rc == -ENOSYS ||
+           rc == -ENODEV;
+  }
 
   struct SlotInfo {
     std::string slot_id;
@@ -304,6 +319,15 @@ class MultiMountControlPlane {
         info.backend_epoch = 1;
         slots_[sp.mount_id] = std::move(info);
         sum.recovered_now.push_back(sp.mount_id);
+      } else if (is_permanent_recovery_error(rc)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        SlotInfo info;
+        info.slot_id = sp.mount_id;
+        info.spec = sp;
+        info.state = SlotState::kFailed;
+        info.recovery_attempts = 1;
+        info.last_error = err.empty() ? "permanent mount error" : err;
+        slots_[sp.mount_id] = std::move(info);
       } else {
         schedule_background_recovery(sp, mount_fn, max_bg_attempts, err);
         sum.scheduled_background.push_back(sp.mount_id);
@@ -408,15 +432,25 @@ class MultiMountControlPlane {
     return res;
   }
 
+  void set_option_update_callback(OptionUpdateCallback cb) {
+    std::lock_guard<std::mutex> lk(mu_);
+    option_update_cb_ = std::move(cb);
+  }
+
   // Updates runtime options for a managed mountpoint (`mountpoint update_opt`).
   bool update_mount_options(const std::string &slot_id,
                             const std::map<std::string, std::string> &updates) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = slots_.find(slot_id);
-    if (it == slots_.end() || it->second.unmounting) return false;
-    for (const auto &kv : updates) {
-      it->second.spec.options[kv.first] = kv.second;
+    OptionUpdateCallback cb;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = slots_.find(slot_id);
+      if (it == slots_.end() || it->second.unmounting) return false;
+      for (const auto &kv : updates) {
+        it->second.spec.options[kv.first] = kv.second;
+      }
+      cb = option_update_cb_;
     }
+    if (cb) cb(slot_id, updates);
     return true;
   }
 
@@ -583,7 +617,8 @@ class MultiMountControlPlane {
             it->second.recovery_attempts = task.attempts;
             it->second.last_error.clear();
           }
-        } else if (task.attempts >= task.max_attempts) {
+        } else if (task.attempts >= task.max_attempts ||
+                   is_permanent_recovery_error(rc)) {
           std::lock_guard<std::mutex> lk(mu_);
           auto it = slots_.find(task.spec.mount_id);
           if (it != slots_.end()) {
@@ -616,6 +651,7 @@ class MultiMountControlPlane {
   std::condition_variable control_cv_;
   std::map<std::string, SlotInfo> slots_;
   std::unordered_map<std::string, PreflushCallback> preflush_cbs_;
+  OptionUpdateCallback option_update_cb_;
 
   std::mutex bg_mu_;
   std::condition_variable bg_cv_;

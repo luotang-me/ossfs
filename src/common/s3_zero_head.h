@@ -349,7 +349,7 @@ class EarlyHttpPropertiesCache {
       index_.erase(it);
       return false;
     }
-    if (!expected_etag.empty() && it->second->etag != expected_etag) {
+    if (expected_etag.empty() || it->second->etag != expected_etag) {
       return false;
     }
     lru_.splice(lru_.begin(), lru_, it->second);
@@ -454,8 +454,15 @@ struct TruncateRewriteContext {
       const std::vector<EarlyHttpPropertiesCache::HeaderPair> &hdrs) {
     TruncateRewriteContext ctx;
     for (const auto &kv : hdrs) {
-      if (kv.second.empty()) continue;
       std::string low = to_lower_ascii(kv.first);
+      if (low.compare(0, 11, "x-amz-meta-") == 0 &&
+          low != "x-amz-meta-ossfs-upload-token") {
+        // P37-11: Preserve empty-valued user xattrs (x-amz-meta-*) across
+        // truncate/replace rewrites.
+        ctx.user_meta.push_back(kv);
+        continue;
+      }
+      if (kv.second.empty()) continue;
       if (low == "content-type") {
         ctx.content_type = kv.second;
       } else if (low == "cache-control") {
@@ -472,9 +479,6 @@ struct TruncateRewriteContext {
         ctx.website_redirect_location = kv.second;
       } else if (low == "x-amz-storage-class") {
         ctx.storage_class = kv.second;
-      } else if (low.compare(0, 11, "x-amz-meta-") == 0 &&
-                 low != "x-amz-meta-ossfs-upload-token") {
-        ctx.user_meta.push_back(kv);
       }
     }
     return ctx;

@@ -91,7 +91,8 @@ class BandwidthGovernor {
                                             uint64_t anchor_us = 0) {
     const uint64_t now = anchor_us > 0 ? anchor_us : now_us();
     uint64_t global_delay =
-        throttle_background_delay_us(bytes, hit_ratio, now);
+        throttle_background_delay_us_impl(bytes, hit_ratio, now,
+                                          /*record_sample=*/false);
     uint64_t mount_delay = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -111,7 +112,11 @@ class BandwidthGovernor {
             now + 2000000ULL);
       }
     }
-    return std::max(global_delay, mount_delay);
+    const uint64_t delay = std::max(global_delay, mount_delay);
+    // P38-5: Sample PrefetchConcurrencyLimiter strictly ONCE per transfer with
+    // the combined global+mount delay (no double-sampling!).
+    (void)conc_limiter_.on_sample(delay, hit_ratio);
+    return delay;
   }
 
   uint64_t pace_sequential_fallback_us(uint64_t mount_id, uint64_t bytes,
@@ -155,6 +160,21 @@ class BandwidthGovernor {
       return cur_conc_.load(std::memory_order_acquire);
     }
 
+    // P38-5: Allow runtime wiring of `--prefetch_concurrency_per_file` so
+    // PrefetchConcurrencyLimiter never imposes a hard 16 ceiling when higher
+    // per-file concurrency is explicitly configured.
+    void set_max_concurrency(uint32_t max_conc) {
+      std::lock_guard<std::mutex> lk(mu_);
+      max_conc_ = std::max<uint32_t>(min_conc_, std::max<uint32_t>(1, max_conc));
+      cur_conc_.store(max_conc_, std::memory_order_release);
+      healthy_streak_ = 0;
+    }
+
+    uint32_t max_concurrency() const {
+      std::lock_guard<std::mutex> lk(mu_);
+      return max_conc_;
+    }
+
     uint32_t on_sample(uint64_t delay_us, double hit_ratio) {
       std::lock_guard<std::mutex> lk(mu_);
       uint32_t cur = cur_conc_.load(std::memory_order_relaxed);
@@ -182,7 +202,7 @@ class BandwidthGovernor {
     uint32_t min_conc_;
     std::atomic<uint32_t> cur_conc_;
     uint32_t healthy_streak_ = 0;
-    std::mutex mu_;
+    mutable std::mutex mu_;
   };
 
   // Process-wide closed-loop PrefetchConcurrencyLimiter shared across readers.
@@ -230,6 +250,13 @@ class BandwidthGovernor {
   // applying hit-ratio feedback (0.0..1.0) and advancing the virtual timeline.
   uint64_t throttle_background_delay_us(uint64_t bytes, double hit_ratio = 1.0,
                                         uint64_t override_now_us = 0) {
+    return throttle_background_delay_us_impl(bytes, hit_ratio, override_now_us,
+                                             /*record_sample=*/true);
+  }
+
+  uint64_t throttle_background_delay_us_impl(uint64_t bytes, double hit_ratio,
+                                             uint64_t override_now_us,
+                                             bool record_sample) {
     if (bytes == 0) return 0;
     bg_bytes_.fetch_add(bytes, std::memory_order_relaxed);
     const uint64_t bps = limit_bps_.load(std::memory_order_acquire);
@@ -265,9 +292,11 @@ class BandwidthGovernor {
       bg_throttled_ops_.fetch_add(1, std::memory_order_relaxed);
       bg_throttled_us_.fetch_add(delay, std::memory_order_relaxed);
     }
-    // P35-5: Close the feedback loop into PrefetchConcurrencyLimiter so
-    // background throttling & low hit ratios step down active concurrency.
-    (void)conc_limiter_.on_sample(delay, hit_ratio);
+    // P35-5 / P38-5: Close the feedback loop into PrefetchConcurrencyLimiter
+    // strictly once per transfer.
+    if (record_sample) {
+      (void)conc_limiter_.on_sample(delay, hit_ratio);
+    }
     return delay;
   }
 

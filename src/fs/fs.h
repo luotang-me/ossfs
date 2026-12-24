@@ -459,6 +459,8 @@ class OssFs : public IFileSystemFuseLL {
   size_t run_periodic_sync_dirty_inodes();
   // Blocking flush of all dirty inodes (used before smooth upgrade handoff).
   int flush_all_dirty_inodes();
+  // P38-5: Flush coalesced dirty parent-directory mtimes (skips explicit utimens).
+  void flush_parent_meta_coalescer(bool force_all = false);
   // P35-3 / P34-6: Bounded single-mount preflush for `mountpoint preflush`.
   int sync_dirty_inodes_bounded(uint64_t budget_ms,
                                 uint64_t *flushed_out = nullptr,
@@ -517,8 +519,8 @@ class OssFs : public IFileSystemFuseLL {
   OverwriteRetentionTable &overwrite_retention() { return overwrite_retention_; }
   UnlinkIntentJournal &unlink_intent_journal() { return unlink_intent_journal_; }
   uint64_t preupload_mount_id() const { return preupload_mount_id_; }
-  void flush_pending_file_metadata_locked(FileInode *fi,
-                                          const std::string &path);
+  int flush_pending_file_metadata_locked(FileInode *fi,
+                                         const std::string &path);
 
   clouddrive::SymlinkSplitEpochFence &symlink_split_epochs() {
     return symlink_split_epochs_;
@@ -745,7 +747,8 @@ class OssFs : public IFileSystemFuseLL {
                                 const CompactEtag &old_etag, int req_status,
                                 struct stat *stbuf,
                                 const CompactEtag &remote_etag,
-                                const AttrFetchToken *fetch_tok = nullptr);
+                                const AttrFetchToken *fetch_tok = nullptr,
+                                uint64_t pre_name_epoch = 0);
   int lookup_create_new_inode(DirInode *parent_inode, std::string_view name,
                               const CompactEtag &etag,
                               const uint64_t allocated_nodeid,

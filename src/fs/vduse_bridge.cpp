@@ -2971,8 +2971,12 @@ int OssFsVirtioBridge::execute_on_photon(
       }
       return 0;
     }
-    case kFuseOpSyncfs:
+    case kFuseOpSyncfs: {
+      if (auto *oss_fs = dynamic_cast<OssFs *>(fs_)) {
+        return oss_fs->flush_all_dirty_inodes();
+      }
       return 0;
+    }
     case kFuseOpTmpfile: {
       if (in_len < sizeof(struct fuse_create_in)) return -EINVAL;
       if (out_cap <
@@ -3002,11 +3006,28 @@ int OssFsVirtioBridge::execute_on_photon(
       if (out_cap < sizeof(VirtioFuseStatxOut)) return -ERANGE;
       VirtioFuseStatxIn si {};
       std::memcpy(&si, in_payload, sizeof(si));
+      // P37-19: Honor FUSE_GETATTR_FH on FUSE_STATX (matching FUSE_GETATTR) so
+      // tombstoned handles return -ESTALE and open unlinked handles resolve!
+      uint64_t target_nodeid = in_hdr.nodeid;
+      if ((si.getattr_flags & FUSE_GETATTR_FH) != 0 && si.fh != 0) {
+        std::shared_lock<std::shared_mutex> hlk(handles_mu_);
+        auto hit = live_files_.find(si.fh);
+        if (hit != live_files_.end()) {
+          if (hit->second.dead) return -ESTALE;
+          if (hit->second.nodeid != 0) target_nodeid = hit->second.nodeid;
+        } else {
+          auto dit = live_dirs_.find(si.fh);
+          if (dit != live_dirs_.end()) {
+            if (dit->second.dead) return -ESTALE;
+            if (dit->second.nodeid != 0) target_nodeid = dit->second.nodeid;
+          }
+        }
+      }
       const bool dont_sync = (si.sx_flags & kStatxDontSync) != 0;
       struct stat st {};
       struct timespec btime {};
       bool has_btime = false;
-      int r = fs_->getattr_statx(in_hdr.nodeid, &st, dont_sync, &btime,
+      int r = fs_->getattr_statx(target_nodeid, &st, dont_sync, &btime,
                                  &has_btime);
       if (r < 0) return r;
       VirtioFuseStatxOut so {};

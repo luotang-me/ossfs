@@ -23,17 +23,21 @@ namespace OssFileSystem {
 void OssDirHandle::ingest_page_to_session_cache(
     const std::string &page_start_marker) {
   if (!session_cache_ || cur_list_res_.empty()) return;
+  const uint64_t page_start_off = next_cache_offset_;
   if (!page_start_marker.empty()) {
-    session_cache_->record_page_token(next_cache_offset_, page_start_marker);
+    session_cache_->record_page_token(page_start_off, page_start_marker);
   }
   for (const auto &ent : cur_list_res_) {
+    // P37-10: Skip entries shadowed by dirty_children_ so remote cache offsets
+    // stay 1:1 aligned with `off - dirty_cnt` in out_of_order().
+    if (dirty_children_.count(ent.name()) > 0) continue;
     clouddrive::ReadDirCachedEntry ce;
     ce.offset = next_cache_offset_++;
     ce.name.assign(ent.name().data(), ent.name().size());
     ce.size = ent.size();
     ce.mtime_sec = static_cast<int64_t>(ent.mtime().tv_sec);
     ce.is_dir = (ent.type() == DT_DIR);
-    session_cache_->append_entry(ce, page_start_marker);
+    session_cache_->append_entry(ce, page_start_marker, page_start_off);
   }
 }
 
@@ -70,7 +74,10 @@ bool OssDirHandle::out_of_order(off_t off, bool *is_offset_tuned) {
         cur_list_res_.insert(cur_list_res_.begin(),
                              last_response_.begin() + index,
                              last_response_.end());
-        last_response_.erase(last_response_.begin() + index);
+        // P37-10: Erase the entire moved suffix [index, end()), not just a
+        // single element, to avoid duplicating entries on repeated backward seeks.
+        last_response_.erase(last_response_.begin() + index,
+                             last_response_.end());
         index = 0;
         break;
       }
@@ -103,8 +110,10 @@ bool OssDirHandle::out_of_order(off_t off, bool *is_offset_tuned) {
       clouddrive::ReadDirSparseAnchor sparse_anchor;
       if (session_cache_->find_sparse_anchor(target_remote_off, &sparse_anchor) &&
           !sparse_anchor.page_token.empty() &&
-          sparse_anchor.offset <= target_remote_off) {
-        page_off = sparse_anchor.offset;
+          sparse_anchor.page_start_offset <= target_remote_off) {
+        // P37-10: Start advancing from page_start_offset (matching page_token),
+        // NOT mid-page sparse_anchor.offset!
+        page_off = sparse_anchor.page_start_offset;
         tok = sparse_anchor.page_token;
         have_anchor = true;
       } else if (session_cache_->find_page_token(target_remote_off, &page_off,

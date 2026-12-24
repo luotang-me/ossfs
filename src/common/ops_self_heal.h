@@ -44,6 +44,7 @@
 
 #include "common/persist_slot_table.h"
 #include "fs/disk_cache.h"
+#include "fs/mmap_node_table.h"
 #include "fs/node_table_budget.h"
 
 extern "C" {
@@ -143,6 +144,10 @@ class LogCleaner {
     uint64_t max_total_bytes = 512ULL * 1024 * 1024;
     uint64_t max_age_sec = 72ULL * 3600;
     size_t min_files_per_severity = 2;
+    // P39-5: Inode quota cap on total log files (0 = unlimited) and optional
+    // severity-flood prioritization (prune DEBUG/INFO before WARN/ERROR/FATAL).
+    size_t max_file_count = 0;
+    bool prefer_prune_low_severity = true;
   };
 
   struct Report {
@@ -157,7 +162,19 @@ class LogCleaner {
     if (fname.find("ERROR") != std::string_view::npos) return "ERROR";
     if (fname.find("WARN") != std::string_view::npos) return "WARN";
     if (fname.find("INFO") != std::string_view::npos) return "INFO";
+    if (fname.find("DEBUG") != std::string_view::npos) return "DEBUG";
     return "OTHER";
+  }
+
+  static int severity_prune_priority(const std::string &sev) {
+    // Lower number => pruned earlier under byte/inode pressure.
+    if (sev == "DEBUG") return 0;
+    if (sev == "OTHER") return 1;
+    if (sev == "INFO") return 2;
+    if (sev == "WARN") return 3;
+    if (sev == "ERROR") return 4;
+    if (sev == "FATAL") return 5;
+    return 1;
   }
 
   static Report clean_directory(const std::string &dir_path,
@@ -197,6 +214,7 @@ class LogCleaner {
     // Count files per severity so we never drop below min_files_per_severity.
     std::map<std::string, size_t> sev_counts;
     for (const auto &f : files) sev_counts[f.severity]++;
+    size_t remaining_files = files.size();
 
     // Sort oldest-first by mtime (tie-break by path for determinism).
     std::sort(files.begin(), files.end(), [](const FileEntry &a,
@@ -214,6 +232,7 @@ class LogCleaner {
       if (::unlink(f.full_path.c_str()) == 0) {
         f.deleted = true;
         sev_counts[f.severity]--;
+        if (remaining_files > 0) remaining_files--;
         total_bytes = (total_bytes >= f.size) ? (total_bytes - f.size) : 0;
         rep.files_deleted++;
         rep.bytes_freed += f.size;
@@ -229,10 +248,29 @@ class LogCleaner {
         }
       }
     }
-    // Pass 2: total-bytes cap cleanup (oldest first).
+    // P39-5: For quota passes (bytes & file count), order low-severity flood
+    // files (DEBUG/INFO) before critical WARN/ERROR/FATAL logs when enabled.
+    if (policy.prefer_prune_low_severity) {
+      std::stable_sort(files.begin(), files.end(),
+                       [](const FileEntry &a, const FileEntry &b) {
+                         int pa = severity_prune_priority(a.severity);
+                         int pb = severity_prune_priority(b.severity);
+                         if (pa != pb) return pa < pb;
+                         if (a.mtime != b.mtime) return a.mtime < b.mtime;
+                         return a.full_path < b.full_path;
+                       });
+    }
+    // Pass 2: total-bytes cap cleanup.
     if (policy.max_total_bytes > 0 && total_bytes > policy.max_total_bytes) {
       for (auto &f : files) {
         if (total_bytes <= policy.max_total_bytes) break;
+        try_delete(f);
+      }
+    }
+    // Pass 3 (P39-5): total file-count (inode) cap cleanup.
+    if (policy.max_file_count > 0 && remaining_files > policy.max_file_count) {
+      for (auto &f : files) {
+        if (remaining_files <= policy.max_file_count) break;
         try_delete(f);
       }
     }
@@ -688,11 +726,21 @@ class OfflineCacheInspector {
     if (bytes.size() >= 8 && std::memcmp(bytes.data(), "OSSFSPS1", 8) == 0) {
       return inspect_slot_table(bytes);
     }
-    if (bytes.size() >= 8 && std::memcmp(bytes.data(), "OSNDTBL1", 8) == 0) {
-      return inspect_mmap_nodetable(bytes);
+    if (bytes.size() >= 8) {
+      uint64_t magic64 = 0;
+      std::memcpy(&magic64, bytes.data(), 8);
+      if (magic64 == MmapNodeTable::kMagic ||
+          std::memcmp(bytes.data(), "OSNDTBL1", 8) == 0) {
+        return inspect_mmap_nodetable(bytes);
+      }
     }
-    if (bytes.size() >= 4 && std::memcmp(bytes.data(), "NJWL", 4) == 0) {
-      return inspect_nodetable_wal(bytes);
+    if (bytes.size() >= 4) {
+      uint32_t magic32 = 0;
+      std::memcpy(&magic32, bytes.data(), 4);
+      if (magic32 == MmapNodeTable::JournalRecord::kWalMagic ||
+          std::memcmp(bytes.data(), "NJWL", 4) == 0) {
+        return inspect_nodetable_wal(bytes);
+      }
     }
     if (bytes.size() >= 4) {
       uint32_t magic = 0;
@@ -742,53 +790,92 @@ class OfflineCacheInspector {
   static Report inspect_mmap_nodetable(const std::string &bytes) {
     Report rep;
     rep.kind = "mmap_nodetable";
-    if (bytes.size() < 4096) {
+    if (bytes.size() < MmapNodeTable::kDualHeaderBytes) {
       rep.corrupt_records = 1;
       rep.detail = "truncated OSNDTBL1 header";
       return rep;
     }
+    // P37-24: Validate REAL MmapNodeTable::SuperHeader (little-endian kMagic,
+    // offsets 0 & 4096, IEEE CRC32 via SuperHeader::compute_crc()), with
+    // fallback for legacy ASCII headers.
     int valid_hdrs = 0;
-    for (size_t off : {size_t{0}, size_t{2048}}) {
-      if (bytes.size() < off + 64) continue;
-      if (std::memcmp(bytes.data() + off, "OSNDTBL1", 8) != 0) continue;
-      uint32_t stored_crc = 0;
-      std::memcpy(&stored_crc, bytes.data() + off + 60, 4);
-      uint32_t calc = DiskCachePageCrcVerifier::crc32c(bytes.data() + off, 60);
+    uint64_t best_seq = 0;
+    uint64_t active_nodes = 0;
+    for (size_t off : {size_t{0}, MmapNodeTable::kHeaderSlotBytes}) {
+      if (bytes.size() < off + sizeof(MmapNodeTable::SuperHeader)) continue;
+      MmapNodeTable::SuperHeader hdr{};
+      std::memcpy(&hdr, bytes.data() + off, sizeof(hdr));
+      if (hdr.magic != MmapNodeTable::kMagic) continue;
       rep.total_records++;
-      if (stored_crc == calc) {
+      if (hdr.version == MmapNodeTable::kVersion &&
+          hdr.crc32 == hdr.compute_crc()) {
         valid_hdrs++;
         rep.valid_records++;
+        if (hdr.seq >= best_seq) {
+          best_seq = hdr.seq;
+          active_nodes = hdr.active_nodes;
+        }
       } else {
         rep.corrupt_records++;
       }
     }
+    if (rep.total_records == 0) {
+      for (size_t off : {size_t{0}, size_t{2048}}) {
+        if (bytes.size() < off + 64) continue;
+        if (std::memcmp(bytes.data() + off, "OSNDTBL1", 8) != 0) continue;
+        uint32_t stored_crc = 0;
+        std::memcpy(&stored_crc, bytes.data() + off + 60, 4);
+        uint32_t calc = DiskCachePageCrcVerifier::crc32c(bytes.data() + off, 60);
+        rep.total_records++;
+        if (stored_crc == calc) {
+          valid_hdrs++;
+          rep.valid_records++;
+        } else {
+          rep.corrupt_records++;
+        }
+      }
+    }
     rep.ok = (valid_hdrs >= 1);
-    rep.detail = "valid_headers=" + std::to_string(valid_hdrs);
+    rep.detail = "valid_headers=" + std::to_string(valid_hdrs) +
+                 " seq=" + std::to_string(best_seq) +
+                 " active_nodes=" + std::to_string(active_nodes);
     return rep;
   }
 
   static Report inspect_nodetable_wal(const std::string &bytes) {
     Report rep;
     rep.kind = "nodetable_wal";
+    // P37-24: Full sequential scan over EVERY JournalRecord frame in the WAL,
+    // verifying kWalMagic, name_len bounds, and IEEE CRC32 (header + name).
     size_t pos = 0;
     while (pos < bytes.size()) {
-      if (bytes.size() - pos < 4 ||
-          std::memcmp(bytes.data() + pos, "NJWL", 4) != 0) {
+      if (bytes.size() - pos < sizeof(MmapNodeTable::JournalRecord)) {
         rep.corrupt_records++;
         break;
       }
-      if (bytes.size() - pos < 96) {
+      MmapNodeTable::JournalRecord jr{};
+      std::memcpy(&jr, bytes.data() + pos, sizeof(jr));
+      if (jr.magic != MmapNodeTable::JournalRecord::kWalMagic) {
         rep.corrupt_records++;
         break;
       }
+      const size_t rec_len = sizeof(jr) + static_cast<size_t>(jr.name_len);
+      if (bytes.size() - pos < rec_len) {
+        rep.corrupt_records++;
+        break;
+      }
+      std::string_view name(bytes.data() + pos + sizeof(jr), jr.name_len);
       rep.total_records++;
-      rep.valid_records++;
-      // Minimal valid record scan (fixed header + name/long-name tail checked
-      // by MmapNodeTable::recover).
-      break;
+      if (jr.crc32 == jr.compute_crc(name)) {
+        rep.valid_records++;
+      } else {
+        rep.corrupt_records++;
+      }
+      pos += rec_len;
     }
     rep.ok = (rep.corrupt_records == 0 && rep.valid_records > 0);
-    rep.detail = "nodetable_wal_records=" + std::to_string(rep.valid_records);
+    rep.detail = "nodetable_wal_records=" + std::to_string(rep.valid_records) +
+                 " corrupt=" + std::to_string(rep.corrupt_records);
     return rep;
   }
 
@@ -1499,6 +1586,7 @@ class PeriodicTaskScheduler {
     uint64_t runs = 0;
     bool cancelled = false;
     uint32_t running_count = 0;
+    std::thread::id running_tid{};
     std::mutex state_mu;
     std::condition_variable state_cv;
   };
@@ -1538,7 +1626,12 @@ class PeriodicTaskScheduler {
       {
         std::unique_lock<std::mutex> lk(st_->state_mu);
         st_->cancelled = true;
-        st_->state_cv.wait(lk, [&]() { return st_->running_count == 0; });
+        // P37-22: Prevent self-deadlock when a periodic callback cancels its
+        // own Handle from inside the callback thread!
+        if (!(st_->running_count > 0 &&
+              st_->running_tid == std::this_thread::get_id())) {
+          st_->state_cv.wait(lk, [&]() { return st_->running_count == 0; });
+        }
       }
       st_.reset();
     }
@@ -1620,6 +1713,7 @@ class PeriodicTaskScheduler {
         std::lock_guard<std::mutex> slk(st->state_mu);
         if (!st->cancelled && st->fn) {
           fn_copy = st->fn;
+          st->running_tid = std::this_thread::get_id();
           run_it = true;
         }
       }
@@ -1627,7 +1721,10 @@ class PeriodicTaskScheduler {
       {
         std::lock_guard<std::mutex> slk(st->state_mu);
         if (st->running_count > 0) st->running_count--;
-        if (st->running_count == 0) st->state_cv.notify_all();
+        if (st->running_count == 0) {
+          st->running_tid = std::thread::id{};
+          st->state_cv.notify_all();
+        }
       }
     }
     return snap.size();

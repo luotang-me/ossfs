@@ -389,6 +389,7 @@ class VduseVirtioFsServer : public IFuseTransport {
     uint16_t last_avail_idx = 0;
     uint16_t signalled_used = 0;
     bool signalled_used_valid = false;
+    std::atomic<uint32_t> inuse{0};
     std::atomic<bool> ready{false};
     int kick_fd = -1;
     int complete_fd = -1;
@@ -404,6 +405,10 @@ class VduseVirtioFsServer : public IFuseTransport {
   void handle_control_request();
   void handle_vq_kick(uint32_t qidx);
   void flush_shadow_completions(uint32_t qidx);
+  void maybe_inject_irq_for_vq(VqRuntime &vq, uint32_t qidx,
+                               const VirtqAvailHeader *avail_hdr,
+                               const uint16_t *used_event_ptr, bool ev_idx,
+                               uint16_t old_used, uint16_t new_used);
   void arm_vq_avail_event(uint32_t qidx);
   void refresh_all_vq_info(bool preserve_avail_idx = false);
   void refresh_negotiated_features();

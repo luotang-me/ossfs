@@ -146,6 +146,31 @@ def list_virtiofs_mounts() -> List[Dict[str, str]]:
     return mounts
 
 
+def proc_references_device(proc: Dict[str, Any], device: str) -> bool:
+    """P40-1: Exact argv token matching so device 'fs1' NEVER collides with 'fs10'."""
+    if not device:
+        return False
+    args = proc.get("argv")
+    if args is None:
+        args = str(proc.get("cmdline", "")).split()
+    target_dev_path = f"/dev/vduse/{device}"
+    for i, tok in enumerate(args):
+        if tok == target_dev_path:
+            return True
+        for flag in ("--vduse_dev=", "--vduse_tag=", "-vduse_dev=", "-vduse_tag="):
+            if tok.startswith(flag) and tok[len(flag):] == device:
+                return True
+        if tok in ("--vduse_dev", "--vduse_tag", "-vduse_dev", "-vduse_tag"):
+            if i + 1 < len(args) and args[i + 1] == device:
+                return True
+    return False
+
+
+def mount_matches_device(mount: Dict[str, Any], device: str) -> bool:
+    """P40-1: Match virtiofs mounts strictly by exact tag == device (never substring)."""
+    return bool(device) and mount.get("tag") == device
+
+
 def list_ossfs_vduse_procs() -> List[Dict[str, Any]]:
     procs = []
     for pid_dir in glob.glob("/proc/[0-9]*"):
@@ -161,7 +186,7 @@ def list_ossfs_vduse_procs() -> List[Dict[str, Any]]:
                 if os.getpid() == int(pid_str):
                     continue
                 if "ossfs2" in joined:
-                    procs.append({"pid": int(pid_str), "cmdline": joined})
+                    procs.append({"pid": int(pid_str), "cmdline": joined, "argv": args})
         except OSError:
             continue
     return procs
@@ -175,6 +200,7 @@ def diagnose() -> Dict[str, Any]:
     procs = list_ossfs_vduse_procs()
 
     issues: List[str] = []
+    orphaned_devices: List[str] = []
     if not os.path.exists("/dev/vduse/control"):
         issues.append("/dev/vduse/control missing (try: modprobe vduse)")
     for mod_name, present in mods.items():
@@ -183,8 +209,9 @@ def diagnose() -> Dict[str, Any]:
 
     vdpa_names = {d.get("name") for d in vdpa_devs}
     for dev in devnodes:
-        owned = any(dev in p["cmdline"] for p in procs)
+        owned = any(proc_references_device(p, dev) for p in procs)
         if not owned:
+            orphaned_devices.append(dev)
             issues.append(f"orphaned VDUSE device /dev/vduse/{dev} (no matching ossfs2 process)")
         if dev not in vdpa_names:
             issues.append(f"VDUSE device '{dev}' has no active vdpa binding")
@@ -194,6 +221,7 @@ def diagnose() -> Dict[str, Any]:
         "control_present": os.path.exists("/dev/vduse/control"),
         "modules": mods,
         "vduse_devices": devnodes,
+        "orphaned_devices": orphaned_devices,
         "vdpa_devices": vdpa_devs,
         "virtiofs_mounts": mounts,
         "ossfs_processes": procs,
@@ -201,13 +229,18 @@ def diagnose() -> Dict[str, Any]:
     }
 
 
-def cleanup_device(device: str, yes: bool, force: bool = False) -> int:
-    mounts = list_virtiofs_mounts()
+def plan_cleanup_actions(device: str, mounts: List[Dict[str, Any]]) -> List[List[str]]:
     actions: List[List[str]] = []
     for m in mounts:
-        if m["tag"] == device or device in m["mountpoint"]:
+        if mount_matches_device(m, device):
             actions.append(["umount", "-i", "-c", "-l", m["mountpoint"]])
     actions.append(["vdpa", "dev", "del", device])
+    return actions
+
+
+def cleanup_device(device: str, yes: bool, force: bool = False) -> int:
+    mounts = list_virtiofs_mounts()
+    actions = plan_cleanup_actions(device, mounts)
 
     if not yes:
         print(f"[DRY-RUN] Planned cleanup for VDUSE device '{device}':")
@@ -217,10 +250,10 @@ def cleanup_device(device: str, yes: bool, force: bool = False) -> int:
         print("Re-run with --yes to execute.")
         return 0
 
-    # P29 (NEW-P0-15): Pre-delete TOCTOU recheck — refuse to destroy a device
-    # currently owned by a live ossfs2 process unless --force is explicitly passed.
+    # P29 (NEW-P0-15) + P40-1: Pre-delete TOCTOU recheck using exact token
+    # matching so cleaning 'fs1' never collides with live 'fs10'.
     if not force:
-        live_owners = [p for p in list_ossfs_vduse_procs() if device in p["cmdline"]]
+        live_owners = [p for p in list_ossfs_vduse_procs() if proc_references_device(p, device)]
         if live_owners:
             pids = [p["pid"] for p in live_owners]
             print(
@@ -242,6 +275,13 @@ def cleanup_device(device: str, yes: bool, force: bool = False) -> int:
     # Invoke mainline VDUSE_DESTROY_DEV ioctl directly to tear down orphaned
     # /dev/vduse/<device> nodes even when vdpa binding was already removed.
     if os.path.exists(f"/dev/vduse/{device}") and os.path.exists("/dev/vduse/control"):
+        # Final pre-ioctl TOCTOU recheck right before destructive ioctl.
+        if not force and any(proc_references_device(p, device) for p in list_ossfs_vduse_procs()):
+            print(
+                f"ERROR: aborting VDUSE_DESTROY_DEV('{device}'): live owner appeared before ioctl",
+                file=sys.stderr,
+            )
+            return 3
         ok, msg = destroy_vduse_device_ioctl(device)
         print(f"  VDUSE_DESTROY_DEV({device}) -> {'OK' if ok else 'ERR'}: {msg}")
         if not ok:
@@ -257,20 +297,42 @@ def cleanup_device(device: str, yes: bool, force: bool = False) -> int:
     return rc
 
 
+def auto_clean_orphans(dry_run: bool, force: bool = False) -> int:
+    """P40-1: Discover all orphaned VDUSE devices and clean them safely."""
+    report = diagnose()
+    orphans = report.get("orphaned_devices", [])
+    if not orphans:
+        print("No orphaned VDUSE devices found.")
+        return 0
+    rc = 0
+    for dev in orphans:
+        r = cleanup_device(dev, yes=not dry_run, force=force)
+        if r != 0:
+            rc = r
+    return rc
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ossfs2 VDUSE / VirtioFS Day-2 doctor")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     ap.add_argument("--cleanup", action="store_true", help="Clean up a specific VDUSE device")
+    ap.add_argument("--auto-clean", action="store_true",
+                    help="Automatically clean all orphaned VDUSE devices (safe with --dry-run)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Preview --auto-clean / --cleanup actions without mutating host state")
     ap.add_argument("--device", default="", help="Target VDUSE device name for --cleanup")
     ap.add_argument("--yes", action="store_true", help="Execute destructive --cleanup actions")
     ap.add_argument("--force", action="store_true",
                     help="Allow --cleanup even if a live ossfs2 process references the device")
     args = ap.parse_args()
 
+    if args.auto_clean:
+        return auto_clean_orphans(dry_run=args.dry_run or (not args.yes), force=args.force)
+
     if args.cleanup:
         if not args.device:
             ap.error("--cleanup requires --device <name>")
-        return cleanup_device(args.device, args.yes, args.force)
+        return cleanup_device(args.device, yes=(args.yes and not args.dry_run), force=args.force)
 
     report = diagnose()
     if args.json:

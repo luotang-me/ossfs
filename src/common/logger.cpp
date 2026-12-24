@@ -40,39 +40,71 @@ using namespace std;
 
 ALogLogger *ossfs_logger_ptr = &default_logger;
 
-// copied from photon alog.cpp
+static std::atomic<uint64_t> g_log_dropped_total{0};
+static std::atomic<uint64_t> g_log_write_errors_total{0};
+
+uint64_t ossfs_log_dropped_total() {
+  return g_log_dropped_total.load(std::memory_order_relaxed);
+}
+
+uint64_t ossfs_log_write_errors_total() {
+  return g_log_write_errors_total.load(std::memory_order_relaxed);
+}
+
+int set_ossfs_log_level(int log_level) {
+  if (log_level < ALOG_DEBUG || log_level > ALOG_FATAL) return -EINVAL;
+  if (ossfs_logger_ptr) ossfs_logger_ptr->log_level = log_level;
+  default_logger.log_level = log_level;
+  return 0;
+}
+
+int get_ossfs_log_level() {
+  return ossfs_logger_ptr ? ossfs_logger_ptr->log_level : default_logger.log_level;
+}
+
+// copied from photon alog.cpp, hardened for non-blocking Photon safety (P37-17)
 class BaseLogOutput : public ILogOutput {
  public:
-  uint64_t throttle = -1UL;
-  uint64_t count = 0;
-  time_t ts = 0;
+  std::atomic<uint64_t> throttle{static_cast<uint64_t>(-1UL)};
+  std::atomic<uint64_t> count{0};
+  std::atomic<time_t> ts{0};
   int log_file_fd;
 
-  constexpr BaseLogOutput(int fd = 0) : log_file_fd(fd) {}
+  BaseLogOutput(int fd = 0) : log_file_fd(fd) {}
+
+  // P37-17: Drop-and-count rate limiting instead of blocking sleep_for(1s) on
+  // Photon vCPU threads! Returns true if message may be written.
+  bool throttle_allow() {
+    const uint64_t lim = throttle.load(std::memory_order_relaxed);
+    if (lim == static_cast<uint64_t>(-1UL)) return true;
+    const time_t t = time(nullptr);
+    time_t prev = ts.load(std::memory_order_relaxed);
+    if (t > prev && ts.compare_exchange_strong(prev, t, std::memory_order_relaxed)) {
+      count.store(0, std::memory_order_relaxed);
+    }
+    if (count.fetch_add(1, std::memory_order_relaxed) + 1 > lim) {
+      g_log_dropped_total.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    return true;
+  }
 
   void write(int, const char *begin, const char *end) override {
-    std::ignore = ::write(log_file_fd, begin, end - begin);
-    throttle_block();
-  }
-  void throttle_block() {
-    if (throttle == -1UL) return;
-    time_t t = time(0);
-    if (t > ts) {
-      ts = t;
-      count = 0;
-    }
-    if (++count > throttle) {
-      std::this_thread::sleep_for(std::chrono::seconds(1));
+    if (!throttle_allow()) return;
+    ssize_t wn = ::write(log_file_fd, begin, end - begin);
+    if (wn < 0) {
+      g_log_write_errors_total.fetch_add(1, std::memory_order_relaxed);
     }
   }
   virtual int get_log_file_fd() override {
     return log_file_fd;
   }
   virtual uint64_t set_throttle(uint64_t t = -1) override {
-    return throttle = t;
+    throttle.store(t, std::memory_order_relaxed);
+    return t;
   }
   virtual uint64_t get_throttle() override {
-    return throttle;
+    return throttle.load(std::memory_order_relaxed);
   }
   virtual void destruct() override {}
 };
@@ -86,6 +118,7 @@ class LogOutputFile final : public BaseLogOutput {
   unsigned int log_file_max_cnt = 10;
   bool is_default_log_dir = false;
   atomic<int64_t> reopen_backoff_until_ns{0};
+  atomic<int64_t> write_err_backoff_until_ns{0};
 
   void destruct() override {
     log_output_file_close();
@@ -109,13 +142,41 @@ class LogOutputFile final : public BaseLogOutput {
 
   void write(int, const char *begin, const char *end) override {
     if (log_file_fd < 0) return;
+    if (!throttle_allow()) return;
+    const int64_t err_until =
+        write_err_backoff_until_ns.load(std::memory_order_relaxed);
+    if (err_until > 0) {
+      const int64_t now_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count();
+      if (now_ns < err_until) {
+        g_log_dropped_total.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      write_err_backoff_until_ns.store(0, std::memory_order_relaxed);
+    }
     uint64_t length = end - begin;
     iovec iov{(void *)begin, length};
-    std::ignore = ::writev(log_file_fd, &iov,
-                           1);  // writev() is atomic, whereas write() is not
-    throttle_block();
-    if (log_file_name && log_file_size_limit) {
-      log_file_size += length;
+    // P37-17: Check ::writev() return value; advance log_file_size ONLY by
+    // bytes actually written and back off on ENOSPC/EDQUOT/EIO instead of
+    // spinning into a rotation storm!
+    ssize_t written = ::writev(log_file_fd, &iov, 1);
+    if (written < 0) {
+      const int werr = errno;
+      g_log_write_errors_total.fetch_add(1, std::memory_order_relaxed);
+      if (werr == ENOSPC || werr == EDQUOT || werr == EIO || werr == EPIPE) {
+        const int64_t now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        write_err_backoff_until_ns.store(now_ns + 1000000000LL,
+                                         std::memory_order_relaxed);
+      }
+      return;
+    }
+    if (log_file_name && log_file_size_limit && written > 0) {
+      log_file_size += static_cast<uint64_t>(written);
       if (log_file_size > log_file_size_limit) {
         int64_t backoff_until =
             reopen_backoff_until_ns.load(std::memory_order_relaxed);
@@ -349,6 +410,47 @@ void set_default_logger_output_to_syslog(int log_level) {
 void set_default_logger_output_to_ossfs_log_file(int log_level) {
   default_logger.log_output = &ossfs_log_output_file;
   default_logger.log_level = log_level;
+}
+
+bool set_ossfs_log_level(std::string_view level_name) {
+  std::string low;
+  low.reserve(level_name.size());
+  for (unsigned char c : level_name) {
+    low.push_back(static_cast<char>(std::tolower(c)));
+  }
+  int lvl = -1;
+  if (low == "debug") {
+    lvl = ALOG_DEBUG;
+  } else if (low == "info") {
+    lvl = ALOG_INFO;
+  } else if (low == "warn" || low == "warning") {
+    lvl = ALOG_WARN;
+  } else if (low == "error") {
+    lvl = ALOG_ERROR;
+  } else if (low == "fatal") {
+    lvl = ALOG_FATAL;
+  } else {
+    return false;
+  }
+  set_ossfs_log_level(lvl);
+  return true;
+}
+
+const char *get_ossfs_log_level_name() {
+  switch (get_ossfs_log_level()) {
+    case ALOG_DEBUG:
+      return "debug";
+    case ALOG_INFO:
+      return "info";
+    case ALOG_WARN:
+      return "warn";
+    case ALOG_ERROR:
+      return "error";
+    case ALOG_FATAL:
+      return "fatal";
+    default:
+      return "info";
+  }
 }
 
 __attribute__((constructor)) static void __initial_timezone() {

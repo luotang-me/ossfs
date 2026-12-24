@@ -165,6 +165,8 @@ struct DriveItem {
   std::string symlink_target;
   bool has_posix_atime = false;
   struct timespec posix_atime = {};
+  bool has_posix_ctime = false;
+  struct timespec posix_ctime = {};
   bool has_posix_rdev = false;
   uint64_t posix_rdev = 0;
   std::string storage_class;

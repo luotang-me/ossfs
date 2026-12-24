@@ -165,10 +165,11 @@ struct PreuploadSession {
       }
       return false;
     };
+    const bool unbounded = (max_wait_ms == 0);
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(max_wait_ms);
     if (photon::CURRENT != nullptr) {
-      while (std::chrono::steady_clock::now() < deadline) {
+      while (unbounded || std::chrono::steady_clock::now() < deadline) {
         {
           std::lock_guard<std::mutex> lk(mu);
           if (!has_overlap()) return true;
@@ -179,6 +180,10 @@ struct PreuploadSession {
       return !has_overlap();
     }
     std::unique_lock<std::mutex> lk(mu);
+    if (unbounded) {
+      part_cv.wait(lk, [&]() { return !has_overlap(); });
+      return true;
+    }
     return part_cv.wait_until(lk, deadline, [&]() { return !has_overlap(); });
   }
 
@@ -193,22 +198,30 @@ struct PreuploadSession {
     }
   }
 
-  // P29 (NEW-P0-11): Cancel session and wait for all in-flight pre-upload
-  // readers using `shared_dup_fd` to exit BEFORE truncating/mutating/closing
-  // the underlying staging FD.
+  // P29 (NEW-P0-11) + P37-1: Cancel session and wait for all in-flight
+  // pre-upload readers using `shared_dup_fd` to exit BEFORE truncating/mutating/
+  // closing the underlying staging FD. `max_wait_ms == 0` waits cooperatively
+  // until all active readers finish.
   bool cancel_and_wait_inflight(uint64_t max_wait_ms = 5000) {
     cancelled.store(true, std::memory_order_release);
     if (inflight.load(std::memory_order_acquire) == 0) return true;
+    const bool unbounded = (max_wait_ms == 0);
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(max_wait_ms);
     if (photon::CURRENT != nullptr) {
       while (inflight.load(std::memory_order_acquire) > 0 &&
-             std::chrono::steady_clock::now() < deadline) {
+             (unbounded || std::chrono::steady_clock::now() < deadline)) {
         photon::thread_usleep(2000);
       }
       return inflight.load(std::memory_order_acquire) == 0;
     }
     std::unique_lock<std::mutex> lk(mu);
+    if (unbounded) {
+      inflight_cv.wait(lk, [this]() {
+        return inflight.load(std::memory_order_acquire) == 0;
+      });
+      return true;
+    }
     return inflight_cv.wait_until(lk, deadline, [this]() {
       return inflight.load(std::memory_order_acquire) == 0;
     });
@@ -248,10 +261,26 @@ struct RandomWriteContext {
   RandomWriteContext &operator=(const RandomWriteContext &) = delete;
   ~RandomWriteContext() {
     if (preupload_session) {
-      (void)preupload_session->cancel_and_wait_inflight(5000);
+      (void)preupload_session->cancel_and_wait_inflight(/*max_wait_ms=*/0);
       preupload_session.reset();
     }
     if (staging_fd >= 0) ::close(staging_fd);
+  }
+
+  // P37-1: Unified pre-upload cancellation & drain barrier. Returns true iff
+  // all in-flight staging_fd readers exited cleanly; never mutates staging_fd
+  // underneath active readers on timeout!
+  bool reset_preupload_session(uint64_t max_wait_ms = 30000) {
+    if (part_versions) {
+      part_versions->bump_upload_generation();
+    }
+    preupload_submitted_parts.clear();
+    if (!preupload_session) return true;
+    if (!preupload_session->cancel_and_wait_inflight(max_wait_ms)) {
+      return false;
+    }
+    preupload_session.reset();
+    return true;
   }
 
   int staging_fd = -1;

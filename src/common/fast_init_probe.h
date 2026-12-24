@@ -265,6 +265,7 @@ class PrefixPreparationDeadlineQueue {
   static constexpr size_t kDefaultGlobalCap = 8192;
 
   using CompleteCb = std::function<void(int status)>;
+  using CancelCb = std::function<void()>;
 
   struct Stats {
     size_t pending_global = 0;
@@ -321,7 +322,8 @@ class PrefixPreparationDeadlineQueue {
   // Returns 0 on admission, -EAGAIN when per-mount or global cap is reached,
   // or immediately calls `cb(0)` if the prefix is already marked ready.
   int enqueue(const std::string &mount_id, const std::string &prefix,
-              uint64_t deadline_ms, CompleteCb cb) {
+              uint64_t deadline_ms, CompleteCb cb,
+              CancelCb on_timeout_cancel = nullptr) {
     if (!cb) return -EINVAL;
     bool already_ready = false;
     {
@@ -339,7 +341,8 @@ class PrefixPreparationDeadlineQueue {
           rejected_mount_cap_.fetch_add(1, std::memory_order_relaxed);
           return -EAGAIN;
         }
-        waiters_[pkey].push_back(Waiter{mount_id, deadline_ms, std::move(cb)});
+        waiters_[pkey].push_back(Waiter{mount_id, deadline_ms, std::move(cb),
+                                        std::move(on_timeout_cancel)});
         m_cnt++;
         total_pending_++;
         admitted_.fetch_add(1, std::memory_order_relaxed);
@@ -389,10 +392,11 @@ class PrefixPreparationDeadlineQueue {
     return woken.size();
   }
 
-  // Expires all waiters whose `deadline_ms <= now_ms` with `-ETIMEDOUT`.
+  // Expires all waiters whose `deadline_ms <= now_ms` with `-ETIMEDOUT`,
+  // invoking any attached `on_timeout_cancel` to abort the in-flight probe.
   size_t expire_overdue(uint64_t override_now_ms = 0) {
     const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
-    std::vector<CompleteCb> expired;
+    std::vector<std::pair<CompleteCb, CancelCb>> expired;
     {
       std::lock_guard<std::mutex> lk(mu_);
       for (auto it = waiters_.begin(); it != waiters_.end();) {
@@ -405,7 +409,8 @@ class PrefixPreparationDeadlineQueue {
               if (mit->second == 0) per_mount_pending_.erase(mit);
             }
             if (total_pending_ > 0) total_pending_--;
-            expired.push_back(std::move(wit->cb));
+            expired.emplace_back(std::move(wit->cb),
+                                 std::move(wit->on_timeout_cancel));
             wit = dq.erase(wit);
           } else {
             ++wit;
@@ -418,9 +423,10 @@ class PrefixPreparationDeadlineQueue {
         }
       }
     }
-    for (auto &cb : expired) {
+    for (auto &pair : expired) {
       expired_timeouts_.fetch_add(1, std::memory_order_relaxed);
-      cb(-ETIMEDOUT);
+      if (pair.second) pair.second();
+      pair.first(-ETIMEDOUT);
     }
     return expired.size();
   }
@@ -450,6 +456,7 @@ class PrefixPreparationDeadlineQueue {
     std::string mount_id;
     uint64_t deadline_ms = 0;
     CompleteCb cb;
+    CancelCb on_timeout_cancel;
   };
 
   static uint64_t now_ms() {

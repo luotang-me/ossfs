@@ -255,3 +255,10 @@ void set_ossfs_log_to_stdout(int log_level);
 void set_ossfs_log_to_syslog(int log_level);
 void set_default_logger_output_to_syslog(int log_level);
 void set_default_logger_output_to_ossfs_log_file(int log_level);
+// P37-17 / P38-5: Non-blocking log drop/write-error counters & dynamic level.
+uint64_t ossfs_log_dropped_total();
+uint64_t ossfs_log_write_errors_total();
+int set_ossfs_log_level(int log_level);
+bool set_ossfs_log_level(std::string_view level_name);
+int get_ossfs_log_level();
+const char *get_ossfs_log_level_name();

@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -191,13 +192,18 @@ class SharedKeyedExecutor {
         });
         if (stopping_ && !has_runnable_locked()) return;
 
-        // Fair round-robin scan across active mount keys.
+        // P37-22: Fair round-robin scan across active mount keys using
+        // zero-allocation noexcept std::list::splice() so OOM can NEVER strand
+        // queued tasks or hang drain_all().
         const size_t n = rr_ring_.size();
-        for (size_t i = 0; i < n; ++i) {
-          std::string k = std::move(rr_ring_.front());
-          rr_ring_.pop_front();
+        for (size_t i = 0; i < n && !rr_ring_.empty(); ++i) {
+          auto front_it = rr_ring_.begin();
+          const std::string &k = *front_it;
           auto it = queues_.find(k);
-          if (it == queues_.end()) continue;
+          if (it == queues_.end()) {
+            rr_ring_.erase(front_it);
+            continue;
+          }
           auto &q = it->second;
           if (!q.tasks.empty() && q.inflight < max_inflight_per_key_) {
             task = std::move(q.tasks.front());
@@ -207,23 +213,17 @@ class SharedKeyedExecutor {
             pending_tasks_--;
             chosen_key = k;
             if (!q.tasks.empty()) {
-              try {
-                rr_ring_.push_back(std::move(k));
-              } catch (const std::bad_alloc &) {
-                q.in_ring = false;
-              }
+              rr_ring_.splice(rr_ring_.end(), rr_ring_, front_it);
             } else {
+              rr_ring_.erase(front_it);
               q.in_ring = false;
             }
             break;
           }
           if (!q.tasks.empty()) {
-            try {
-              rr_ring_.push_back(std::move(k));
-            } catch (const std::bad_alloc &) {
-              q.in_ring = false;
-            }
+            rr_ring_.splice(rr_ring_.end(), rr_ring_, front_it);
           } else {
+            rr_ring_.erase(front_it);
             q.in_ring = false;
           }
         }
@@ -280,7 +280,7 @@ class SharedKeyedExecutor {
   std::condition_variable drain_cv_;
   std::unordered_map<std::string, KeyQueue> queues_;
   std::unordered_set<std::string> closed_keys_;
-  std::deque<std::string> rr_ring_;
+  std::list<std::string> rr_ring_;
   size_t pending_tasks_ = 0;
   size_t total_inflight_ = 0;
   bool stopping_ = false;

@@ -1111,6 +1111,30 @@ int CloudDriveConfig::finalize(std::string *error) {
         secure_zeroize_string(norm_b64);
         secure_zeroize_string(norm_md5);
       }
+      // P37-13: Reject plaintext http:// endpoints for SSE-C unless explicitly
+      // opted in via s3_allow_insecure_ssec_http=true (never leak raw AES key).
+      if (!s3_allow_insecure_ssec_http && !s3_endpoint.empty()) {
+        size_t pos = 0;
+        while (pos <= s3_endpoint.size()) {
+          size_t comma = s3_endpoint.find(',', pos);
+          std::string tok = (comma == std::string::npos)
+                                ? s3_endpoint.substr(pos)
+                                : s3_endpoint.substr(pos, comma - pos);
+          while (!tok.empty() &&
+                 (tok.front() == ' ' || tok.front() == '\t')) {
+            tok.erase(tok.begin());
+          }
+          std::string low = to_lower_ascii(tok);
+          if (!low.empty() && low.rfind("https://", 0) != 0) {
+            *error =
+                "SSE-C requires https:// endpoint (set "
+                "\"s3_allow_insecure_ssec_http\": true only for local testing)";
+            return -EINVAL;
+          }
+          if (comma == std::string::npos) break;
+          pos = comma + 1;
+        }
+      }
     }
   }
   if (streaming_upload_chunk_size > 0) {
@@ -1309,6 +1333,9 @@ std::string CloudDriveConfig::to_json() const {
     }
     if (!s3_sse_c_key_md5.empty()) {
       lines.push_back(field("s3_sse_c_key_md5", s3_sse_c_key_md5));
+    }
+    if (s3_allow_insecure_ssec_http) {
+      lines.push_back(boolean("s3_allow_insecure_ssec_http", true));
     }
     if (!s3_storage_class.empty()) {
       lines.push_back(field("s3_storage_class", s3_storage_class));
@@ -2259,6 +2286,8 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
     c.s3_sse_c_key = json_str(doc["s3_sse_c_key"]);
     c.s3_sse_c_key_file = json_str(doc["s3_sse_c_key_file"]);
     c.s3_sse_c_key_md5 = json_str(doc["s3_sse_c_key_md5"]);
+    c.s3_allow_insecure_ssec_http =
+        json_bool(doc["s3_allow_insecure_ssec_http"], false);
     c.s3_storage_class = json_str(doc["s3_storage_class"]);
     c.s3_reject_versioned_bucket =
         json_bool(doc["s3_reject_versioned_bucket"], false);

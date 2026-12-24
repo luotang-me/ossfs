@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -621,21 +623,75 @@ class SharedCurlPool {
     return true;
   }
 
+  // P38-5: Blocking partition-aware acquisition with bounded timeout; waits on
+  // `cv_` until a slot frees up and records real wait_events / wait_total_us.
+  bool acquire_slot_blocking(const SharedCurlPoolKey &key, uint64_t timeout_ms,
+                             uint64_t *handle_id_out,
+                             bool *reused_out = nullptr) {
+    if (reused_out) *reused_out = false;
+    const std::string pkey = key.canonical_key();
+    std::unique_lock<std::mutex> lk(mu_);
+    auto try_take_locked = [&]() -> bool {
+      auto &part = partitions_[pkey];
+      if (!part.idle_ids.empty()) {
+        uint64_t id = part.idle_ids.back();
+        part.idle_ids.pop_back();
+        part.active++;
+        active_leases_++;
+        idle_handles_--;
+        reuse_hits_++;
+        if (handle_id_out) *handle_id_out = id;
+        if (reused_out) *reused_out = true;
+        return true;
+      }
+      if (part.active < max_per_partition_) {
+        uint64_t id = next_handle_id_++;
+        part.active++;
+        active_leases_++;
+        new_creations_++;
+        if (handle_id_out) *handle_id_out = id;
+        return true;
+      }
+      return false;
+    };
+    if (try_take_locked()) return true;
+    if (timeout_ms == 0) {
+      saturation_events_++;
+      return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto deadline = t0 + std::chrono::milliseconds(timeout_ms);
+    bool got = cv_.wait_until(lk, deadline, [&]() { return try_take_locked(); });
+    const uint64_t waited_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count());
+    wait_events_++;
+    wait_total_us_ += waited_us;
+    if (!got) {
+      saturation_events_++;
+    }
+    return got;
+  }
+
   void release_slot(const SharedCurlPoolKey &key, uint64_t handle_id,
                     bool keep_reusable = true) {
     const std::string pkey = key.canonical_key();
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = partitions_.find(pkey);
-    if (it == partitions_.end()) return;
-    if (it->second.active > 0) {
-      it->second.active--;
-      if (active_leases_ > 0) active_leases_--;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = partitions_.find(pkey);
+      if (it == partitions_.end()) return;
+      if (it->second.active > 0) {
+        it->second.active--;
+        if (active_leases_ > 0) active_leases_--;
+      }
+      if (keep_reusable && handle_id != 0 &&
+          it->second.idle_ids.size() < max_per_partition_) {
+        it->second.idle_ids.push_back(handle_id);
+        idle_handles_++;
+      }
     }
-    if (keep_reusable && handle_id != 0 &&
-        it->second.idle_ids.size() < max_per_partition_) {
-      it->second.idle_ids.push_back(handle_id);
-      idle_handles_++;
-    }
+    cv_.notify_all();
   }
 
   ConnectionPoolStats stats() const {
@@ -665,6 +721,7 @@ class SharedCurlPool {
   };
   size_t max_per_partition_;
   mutable std::mutex mu_;
+  std::condition_variable cv_;
   std::unordered_map<std::string, Partition> partitions_;
   uint64_t next_handle_id_ = 1;
   uint64_t active_leases_ = 0;
@@ -789,6 +846,9 @@ struct PhotonTransportOptions {
   // Optional process-wide DNS cache + EWMA RTT EndpointSelector shared across
   // all per-vCPU PhotonHttpTransport instances.
   std::shared_ptr<SharedEndpointResolver> shared_resolver;
+  // P39-1: Configurable DNS cache TTL in seconds (passed to libcurl
+  // CURLOPT_DNS_CACHE_TIMEOUT; default 60s).
+  uint64_t dns_cache_timeout_sec = 60;
 };
 
 // Parses a comma/whitespace-separated list of local IPv4/IPv6 source addresses.
@@ -873,6 +933,11 @@ class SharedEndpointResolver {
   void seed_host_ips(const std::string &host,
                      const std::vector<std::string> &ips,
                      uint64_t custom_ttl_us = 0);
+  // P39-1: Records an observed resolved IP + RTT from Curl-only transfers so
+  // SharedEndpointResolver stays warm and populated even without Photon HTTP.
+  void observe_resolved_ip(const std::string &host, const std::string &ip,
+                           bool ok, uint64_t rtt_us = 0,
+                           uint64_t custom_ttl_us = 0);
   // Event-driven single-flight async resolve (zero 5ms polling sleep).
   bool resolve_host_async(const std::string &host, bool allow_ipv4,
                           bool allow_ipv6, std::string *ip_out,
