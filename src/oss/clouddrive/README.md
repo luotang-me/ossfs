@@ -98,7 +98,7 @@ authorize` automatically probes system CA bundles (`SSLProbe::setup_ssl_env()`).
 | `use_trash` | Google: trash instead of permanent delete (default `true`) |
 | `export_google_docs`, `export_formats`, `show_all_gdocs`, `import_formats`, `allow_import_name_change` | Google: expose native Google Docs/Sheets/Slides/Drawings as exported files (default `.docx`/`.xlsx`/`.pptx`/`.png`; customizable via e.g. `document:pdf,spreadsheet:csv,presentation:pdf,drawing:svg`, or link files `.url`/`.desktop`/`.webloc`/`.link.html`; `show_all_gdocs=true` exposes non-exportable Docs as `.link.html`; supports async `files.download` LRO + authenticated `exportLinks` fallback up to `64 MiB` when `/export` hits `10 MiB`), and convert uploaded office/text extensions via `import_formats` (e.g. `docx,xlsx,pptx,csv,md:document`) into native Google Workspace files (stripping the source extension when `allow_import_name_change=true` and updating existing matching Google Docs in-place via `PATCH` to preserve file ID, comments, and sharing permissions) |
 | `metadata_owner`, `metadata_permissions`, `metadata_labels`, `include_labels` | Extended metadata opt-ins (all default `false`/`""`): Google Drive requests `owners`, `permissions`, `labelInfo` (with optional Workspace `includeLabels=<id,...>`) alongside `webViewLink`; OneDrive lazily queries `GET /items/{id}/permissions` alongside `webUrl`, exposed via `xattr`s `user.clouddrive.{owner,permissions,labels,web_url}` |
-| `expose_shortcuts`, `skip_dangling_shortcuts`, `use_generate_ids`, `expose_lost_and_found` | Google: transparently resolve `application/vnd.google-apps.shortcut` entries (with cycle/hop-limit `-ELOOP` guard; with `--enable_symlink=true`, POSIX `symlink()` creates native Drive shortcuts via `put_symlink`), optionally hide dangling shortcuts (`404`/`403`), pre-allocate file IDs via `files.generateIds` for idempotent retries (`use_generate_ids`), and expose orphaned no-parent items under virtual `/lost+found` (`expose_lost_and_found`) |
+| `expose_shortcuts`, `skip_dangling_shortcuts`, `use_generate_ids`, `expose_lost_and_found` | Google: transparently resolve `application/vnd.google-apps.shortcut` entries (with cycle/hop-limit `-ELOOP` guard; with `--enable_symlink=true`, POSIX `symlink()` creates native Drive shortcuts via `put_symlink`), optionally hide dangling shortcuts (`404`/`403`), pre-allocate batches of 1,000 file IDs via `files.generateIds` for protocol-level idempotent retries + `409 Conflict` recovery on My Drive / `appDataFolder` (`use_generate_ids`, default `false` because Shared Drives do not support pre-generated IDs), and expose orphaned no-parent items under virtual `/lost+found` (`expose_lost_and_found`) |
 | `acknowledge_abuse`, `stop_on_upload_limit`, `stop_on_download_limit` | Google: pass `acknowledgeAbuse=true` on downloads; fast-fail upload 403 `userRateLimitExceeded` (750 GiB/day) with `-ENOSPC` and GET 403 `downloadQuotaExceeded` with `-EDQUOT` immediately instead of retrying (all default `false`) |
 | `keep_revision_forever`, `starred_only`, `resource_key`, `quota_user` | Google: pin uploaded revisions (`keepRevisionForever=true`), filter listings/lookups to `starred = true`, send `X-Goog-Drive-Resource-Keys` (both static config and dynamically tracked per-item `resourceKey` / `targetResourceKey`), and pass per-user `?quotaUser=...` attribution |
 | `copy_shortcut_content`, `skip_checksum_gphotos`, `auth_owner_only`, `use_created_date`, `use_shared_date`, `size_as_quota`, `fast_list_bug_fix` | Google Drive protocol & edge options: copy shortcut target content on `copy_object` (default `false`), skip MD5 verification for Google Photos space items (default `false`), filter listings to `'me' in owners` (default `false`), expose `createdTime` / `sharedWithMeTime` instead of `modifiedTime` (default `false`), report `quotaBytesUsed` as file size (default `false`), and guard `fast_list` multi-parent OR queries against Google Drive `#149522397` empty-batch bug by retrying empty batches individually and shrinking grouping to `1` (default `true`) |
@@ -146,7 +146,7 @@ authorize` automatically probes system CA bundles (`SSLProbe::setup_ssl_env()`).
 | `cd_socketio` | Zero-dependency RFC 6455 WebSocket + Engine.IO v4 / Socket.IO v4 push notification client (TLS SNI + strict hostname verification, stop-pipe instant shutdown, exponential backoff reconnect) driving Microsoft Graph `/root/subscriptions/socketIo` delta wakeups |
 | `cd_unicode_nfc.h` | Auto-generated Unicode 14.0 UAX #15 CCC / canonical decomposition / primary composition tables paired with algorithmic Hangul Jamo L+V+T composition in `cd_util.cpp` |
 | `cd_authorize` | `ossfs2 authorize` (PKCE loopback, manual, device code, plus `--list_drives` / `--discover_only` / `--site_url` / `--use_domain_admin_access` discovery across OneDrive, Google Shared Drives, and Baidu Netdisk) |
-| `MetricsCollector` (`ossfs2 stats`) | CloudDrive observability integrated into `ossfs2 stats set -p <pid> -f oss\|internal\|all` / `ossfs2 stats show`: backend `cd_api_request`, `cd_{onedrive,gdrive,baidu}_api`, `cd_api_{retry,rate_limit,locked_retry,auth_refresh,error}`, `oss_{read,read_to_disk,write,write_from_disk}`, `cd_{stat,list_dir,batch_revalidate,rename,delete,copy,stream_write}`, `cd_http{1,2}_request`, `cd_id_cache_{hit,neg_hit,miss}`, `cd_read_cache_{hit,miss}`, and `cd_journal_{enqueue,complete,retry,conflict,failed,pending,conflicts}` |
+| `MetricsCollector` (`ossfs2 stats`) | CloudDrive observability integrated into `ossfs2 stats set -p <pid> -f oss\|internal\|all` / `ossfs2 stats show`: backend `cd_api_request`, `cd_{onedrive,gdrive,baidu}_api`, `cd_api_{retry,rate_limit,locked_retry,auth_refresh,error}`, `oss_{read,read_to_disk,write,write_from_disk}`, `cd_{stat,list_dir,batch_revalidate,rename,delete,copy,stream_write}`, `cd_http{1,2,3}_request`, `cd_http_stale_conn_retry`, `cd_id_cache_{hit,neg_hit,miss}`, `cd_read_cache_{hit,miss}`, and `cd_journal_{enqueue,complete,retry,conflict,failed,pending,conflicts}` |
 
 Points worth knowing before changing this code:
 
@@ -419,6 +419,90 @@ Points worth knowing before changing this code:
   `export_google_docs` / `expose_shortcuts`; OneDrive shared `remoteItem`
   entries are hidden unless `expose_remote_items` is enabled; OneNote packages
   remain hidden.
+
+### HTTP/3 QUIC `ERR_DRAINING` & Stale-Connection Zero-Duplicate Retry
+
+Under sustained HTTP/3 (QUIC) upload traffic to Google Drive, Google's edge
+(GFE) periodically closes long-lived QUIC connections (~240 s lifetime or ~30 s
+idle) via `CONNECTION_CLOSE`, placing `ngtcp2` in RFC 9000 `DRAINING` state.
+Subsequent multiplexed requests reusing that pooled connection fail locally in
+`ngtcp2_conn_writev_stream` with `ERR_DRAINING` (`CURLE_SEND_ERROR` →
+`-ECONNRESET` / `-104`). Because Google Drive permits duplicate same-named
+siblings (`provider_allows_dups`), blindly retrying non-idempotent `POST`
+uploads in `OssRandomWriter::flush_no_multipart` would risk duplicate files if
+a reset occurred after remote commit.
+
+Instead, ossfs2 enforces a four-layer zero-duplicate architecture across
+`cd_http.h`, `cd_curl_http.cpp`, `cd_api.cpp`, `cd_gdrive.cpp`, and
+`cd_gdrive_extra.cpp`:
+
+1. **Proactive QUIC connection hygiene (`CurlHttpTransport::build_easy`)**:
+   wires `connection_idle_expiration_us` into `CURLOPT_MAXAGE_CONN`, caps HTTP/3
+   idle age at `25 s` (below typical `30 s` QUIC idle timeouts), and sets
+   `CURLOPT_MAXLIFETIME_CONN = 180 s` (below GFE's ~240 s drain window) so
+   `libcurl` gracefully stops attaching new streams to aging QUIC connections
+   while allowing in-flight streams to complete cleanly.
+2. **Stale reused-connection classification, fresh-connect retry, & anti-rewind
+   guard (`cd_http.h`, `cd_curl_http.cpp`)**:
+   - Captures `CURLINFO_NUM_CONNECTS`, `CURLINFO_REQUEST_SIZE`,
+     `CURLINFO_SIZE_UPLOAD_T`, and `CURLINFO_SIZE_DOWNLOAD_T` on `CURLMSG_DONE`
+     in both `ShardRunner` and fallback paths into `TransportErrorDisposition`.
+   - Idempotent requests (`GET`/`HEAD`/`PUT`/`PATCH`/`DELETE` and `POST` with
+     `idempotent_post=true`) hitting a reset/draining reused connection before
+     any HTTP response (`is_retryable_stale_reused_conn_error`) immediately
+     retry once with `CURLOPT_FRESH_CONNECT = 1` (zero backoff sleep; tracked
+     via `HttpTransportStats::stale_conn_retries` and metric
+     `cd_http_stale_conn_retry`).
+   - Non-idempotent `POST` requests retry directly in the transport **only**
+     when `is_unambiguous_pre_send_stale_conn_error` proves zero remote commit
+     (reused connection, `http_status == 0`, `download_bytes_recv == 0`, and
+     either zero request/body bytes sent or `ngtcp2_conn_writev_stream`
+     `ERR_DRAINING`/`ERR_CLOSING`/`ERR_IDLE_CLOSE` before the full body was
+     read).
+   - `curl_seek_cb` refuses `libcurl`'s internal stream rewind
+     (`CURL_SEEKFUNC_CANTSEEK`, mapped from `CURLE_SEND_FAIL_REWIND` to
+     `-ECONNRESET`) on non-idempotent `POST` once `body_read_pos > 0`, closing
+     a subtle `libcurl` hazard where an HTTP/1.1 connection reset after body
+     transmission could otherwise silently duplicate a committed `POST`.
+3. **API-layer pre-send retry & idempotent Google Drive `POST` flags
+   (`cd_api.cpp`, `cd_gdrive.cpp`, `cd_gdrive_extra.cpp`)**:
+   - `CloudApiBase::execute` treats `HttpResponse::transport_pre_send_error`
+     symmetrically with HTTP `429` rate-limit rejections (zero server-side
+     effect proven), allowing safe retry while preserving H20 non-duplication on
+     ambiguous `POST` resets.
+   - Marks inherently idempotent Google Drive `POST` endpoints with
+     `idempotent_post = true`: `revalidate_batch`, `resolve_shortcuts_batch`,
+     `remove_batch`, and resumable session initiation (`POST ?uploadType=resumable`).
+4. **Google Drive `multipart_upload` remote disambiguation & `use_generate_ids`
+   (`cd_gdrive.cpp`)**:
+   - When `use_generate_ids` is enabled (recommended for personal My Drive and
+     `appDataFolder`; not supported on Google Shared Drives), `acquire_generated_id()`
+     pre-fetches 1,000 IDs per `files.generateIds` RPC, embeds `"id"` in
+     `multipart_upload` / resumable uploads, sets `idempotent_post = true`, and
+     recovers already-committed uploads on `409 Conflict` (`-EEXIST`) via
+     `get_item(gen_id)` with zero duplicates and zero extra directory queries.
+   - When `use_generate_ids` is disabled and `multipart_upload` encounters an
+     ambiguous transient network error (`-ECONNRESET`, `-EPIPE`, `-ECONNABORTED`,
+     `-ETIMEDOUT`, `-ECONNREFUSED`), `GoogleDriveApi::upload_new` queries
+     `find_children()` before retrying (up to 2 attempts): retries only if the
+     file is confirmed absent; adopts the committed object directly if one file
+     matches exact size and MD5/SHA1/SHA256; or replaces in-place via idempotent
+     `PATCH` (`upload_replace`) if partial/mismatched.
+
+### FUSE Remote-Change Invalidation & `READDIRPLUS` Mode Safety
+
+- **No `S_DEAD` (`IS_DEADDIR`) directory bricking on remote change eviction
+  (`src/fs/fs_maintenance.cpp`)**: `invalidate_cloud_drive_paths()` emits
+  `FUSE_NOTIFY_INVAL_ENTRY` (`inval_entry`) instead of `FUSE_NOTIFY_DELETE`
+  (`notify_kernel_delete`) when evicting cached paths from `IdPathCache`.
+  `FUSE_NOTIFY_DELETE` unconditionally marks a live directory inode `S_DEAD` in
+  the Linux VFS dcache, causing subsequent `mkdir`/`create` inside existing
+  directories to fail with `-ENOENT` until unmount.
+- **Preserve POSIX mode bits during `READDIRPLUS` (`src/fs/fs_internal.cpp`)**:
+  `construct_inodes_if_needed()` initializes directory/file permissions from
+  `options_.dir_mode` / `options_.file_mode` rather than leaving `st_mode`
+  permission bits zeroed (`0000` / `d---------`) when CloudDrive entries are
+  hydrated through `READDIRPLUS`.
 
 ## Tests
 
