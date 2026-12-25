@@ -1109,11 +1109,11 @@ void IdPathCache::list_stale_dir_children(
   }
 }
 
-void IdPathCache::apply_remote_change(
+bool IdPathCache::apply_remote_change(
     const DriveChange &ch, bool provider_allows_dups,
     std::vector<std::string> *invalidated_paths,
     const std::function<bool(const std::string &)> &is_protected_path) {
-  if (ch.item_id.empty()) return;
+  if (ch.item_id.empty()) return false;
   uint64_t now = now_us();
   std::unique_lock<std::shared_mutex> l(mu_);
 
@@ -1125,6 +1125,65 @@ void IdPathCache::apply_remote_change(
       invalidated_paths->push_back(p);
     }
   };
+
+  std::string old_path;
+  auto old_it = id_to_path_.find(ch.item_id);
+  if (old_it != id_to_path_.end()) {
+    old_path = old_it->second;
+  }
+
+  std::string new_parent_path;
+  if (!ch.parent_id.empty()) {
+    auto pit = id_to_path_.find(ch.parent_id);
+    if (pit != id_to_path_.end()) {
+      new_parent_path = pit->second;
+    }
+  }
+
+  // Self-echo suppression: cloud change feeds (notably Google Drive `/changes`)
+  // echo back every file and folder we just uploaded/created within seconds.
+  // When the cached entry at `old_path` already matches `ch.item` identically
+  // at the same parent and non-disambiguated name with a non-empty matching
+  // version/hash/mtime, refresh its TTL in-place without evicting IdPathCache,
+  // dropping complete-dir snapshots, flushing kernel page cache, or wiping
+  // SparseReadCache.
+  if (!ch.deleted && ch.has_item && !old_path.empty() && old_path != "/" &&
+      !is_protected(old_path)) {
+    std::string_view old_parent_sv, old_name_sv;
+    split_path(old_path, &old_parent_sv, &old_name_sv);
+    auto old_mit = map_.find(old_path);
+    if (old_mit != map_.end() && !old_mit->second.is_negative) {
+      const DriveItem &cached = old_mit->second.item;
+      const bool same_location =
+          !new_parent_path.empty() && new_parent_path == old_parent_sv &&
+          is_valid_posix_name(ch.item.name) && old_name_sv == ch.item.name &&
+          cached.name == ch.item.name;
+      const bool same_parents =
+          (cached.parent_id.empty() || ch.item.parent_id.empty() ||
+           cached.parent_id == ch.item.parent_id) &&
+          cached.all_parents == ch.item.all_parents;
+      const bool same_item =
+          cached.id == ch.item.id && cached.is_dir == ch.item.is_dir &&
+          cached.size == ch.item.size && !cached.version.empty() &&
+          cached.version == ch.item.version &&
+          cached.content_hash == ch.item.content_hash &&
+          cached.mtime.tv_sec == ch.item.mtime.tv_sec &&
+          cached.mtime.tv_nsec == ch.item.mtime.tv_nsec &&
+          cached.export_mime == ch.item.export_mime &&
+          cached.shortcut_target_id == ch.item.shortcut_target_id &&
+          cached.read_only == ch.item.read_only &&
+          cached.starred == ch.item.starred &&
+          cached.description == ch.item.description &&
+          cached.resource_key == ch.item.resource_key;
+      if (same_location && same_parents && same_item) {
+        uint64_t ttl = cached.is_dir ? dir_ttl_us_ : file_ttl_us_;
+        if (ttl > 0) {
+          old_mit->second.expire_at_us = now + ttl;
+        }
+        return false;
+      }
+    }
+  }
 
   // Invalidate any cached shortcuts whose shortcut_target_id matches ch.item_id
   // so edits or deletions of a shortcut's target refresh the shortcut's cached
@@ -1139,20 +1198,6 @@ void IdPathCache::apply_remote_change(
         drop_complete_dir_for_parent_locked(sp);
         erase_subtree_locked(sp);
       }
-    }
-  }
-
-  std::string old_path;
-  auto old_it = id_to_path_.find(ch.item_id);
-  if (old_it != id_to_path_.end()) {
-    old_path = old_it->second;
-  }
-
-  std::string new_parent_path;
-  if (!ch.parent_id.empty()) {
-    auto pit = id_to_path_.find(ch.parent_id);
-    if (pit != id_to_path_.end()) {
-      new_parent_path = pit->second;
     }
   }
 
@@ -1172,15 +1217,15 @@ void IdPathCache::apply_remote_change(
       erase_new_dir_set_locked(new_parent_path);
       bump_dir_gen_locked(new_parent_path);
     }
-    return;
+    return true;
   }
 
-  if (!ch.has_item) return;
+  if (!ch.has_item) return false;
 
   if (!old_path.empty()) {
     if (old_path == "/") {
       put_locked("/", ch.item, now);
-      return;
+      return true;
     }
     std::string_view old_parent_sv, old_name_sv;
     split_path(old_path, &old_parent_sv, &old_name_sv);
@@ -1222,6 +1267,34 @@ void IdPathCache::apply_remote_change(
           record(new_path);
         }
       }
+    } else if (provider_allows_dups && !new_parent_path.empty() &&
+               new_parent_path == old_parent_path && ch.item.is_dir &&
+               is_valid_posix_name(ch.item.name) &&
+               old_name_sv == ch.item.name && !ch.item.version.empty()) {
+      auto old_mit = map_.find(old_path);
+      if (old_mit != map_.end() && !old_mit->second.is_negative &&
+          old_mit->second.item.is_dir) {
+        // Directory stayed at the same path on Google Drive and only its own
+        // metadata (e.g. version/mtime) updated. Update the directory entry in
+        // place instead of calling erase_subtree_locked(), which would wipe all
+        // cached descendants underneath it.
+        complete_dirs_.erase(old_path);
+        erase_new_dir_set_locked(old_path);
+        bump_dir_gen_locked(old_path);
+        bump_dir_gen_locked(old_parent_path);
+        if (!is_protected(old_path)) {
+          put_locked(old_path, ch.item, now);
+          record(old_path);
+        }
+      } else {
+        complete_dirs_.erase(old_parent_path);
+        erase_new_dir_set_locked(old_parent_path);
+        bump_dir_gen_locked(old_parent_path);
+        if (!is_protected(old_path)) {
+          record(old_path);
+          erase_subtree_locked(old_path);
+        }
+      }
     } else {
       // Moved out of cached tree, or Google Drive (disambiguation may change).
       complete_dirs_.erase(old_parent_path);
@@ -1237,7 +1310,7 @@ void IdPathCache::apply_remote_change(
         erase_subtree_locked(old_path);
       }
     }
-    return;
+    return true;
   }
 
   // Item not currently in cache: if its parent folder is cached, invalidate
@@ -1261,6 +1334,7 @@ void IdPathCache::apply_remote_change(
       }
     }
   }
+  return true;
 }
 
 void IdPathCache::clear_keeping_root() {

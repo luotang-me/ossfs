@@ -186,7 +186,11 @@ class IdPathCache {
   // When is_protected_path returns true for a path (e.g. dirty/uploading in
   // UploadJournal), that path's local RYOW entry is preserved and not
   // invalidated by stale remote change events.
-  void apply_remote_change(
+  // Returns false when the event is a verified unchanged self-echo of an
+  // already-cached item at the same path (TTL refreshed in-place with zero
+  // eviction/invalidation), or true when cache state changed or callers should
+  // invalidate auxiliary caches (download URLs / read cache).
+  bool apply_remote_change(
       const DriveChange &ch, bool provider_allows_dups,
       std::vector<std::string> *invalidated_paths = nullptr,
       const std::function<bool(const std::string &)> &is_protected_path =

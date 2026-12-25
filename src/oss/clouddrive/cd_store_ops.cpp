@@ -2486,9 +2486,14 @@ int CloudDriveStore::sync_remote_changes(
         return j->has_active_for_path(p);
       };
     }
+    size_t unchanged_skipped = 0;
     for (const auto &ch : feed.changes) {
-      shared_->id_cache->apply_remote_change(ch, allow_dups, invalidated_paths,
-                                             is_protected);
+      bool changed = shared_->id_cache->apply_remote_change(
+          ch, allow_dups, invalidated_paths, is_protected);
+      if (!changed) {
+        unchanged_skipped++;
+        continue;
+      }
       if (!ch.item_id.empty() && (ch.deleted || ch.has_item)) {
         std::string fresh_url;
         bool has_fresh_url =
@@ -2507,6 +2512,10 @@ int CloudDriveStore::sync_remote_changes(
           shared_->read_cache->invalidate_item(ch.item_id);
         }
       }
+    }
+    if (unchanged_skipped > 0) {
+      LOG_INFO("cloud drive remote changes suppressed ` unchanged self-echo(s)",
+               unchanged_skipped);
     }
   }
 

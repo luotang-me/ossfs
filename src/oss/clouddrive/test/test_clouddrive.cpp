@@ -3735,6 +3735,225 @@ TEST(CloudDriveApiTest, SetTimesAndCopyObjectAllThreeProviders) {
 }
 
 
+TEST(CloudDriveApiTest, GoogleDriveSelfEchoSuppressesCacheStormAndPreservesReadCache) {
+  // 1. Unit tests for IdPathCache::apply_remote_change self-echo suppression
+  //    and same-path directory subtree preservation on provider_allows_dups.
+  IdPathCache cache(300ULL * 1000000, 60ULL * 1000000);
+  DriveItem root{"root-id", "", "", true, 0, {1700000000, 0}, "1"};
+  DriveItem dir{"dir-id", "dir", "root-id", true, 0, {1700000001, 0}, "1"};
+  dir.all_parents = {"root-id"};
+  DriveItem keep{"f1-id", "keep.txt", "dir-id", false, 128, {1700000002, 500000000},
+                 "md5-v1"};
+  keep.content_hash = "md5-v1";
+  keep.all_parents = {"dir-id"};
+  DriveItem dup{"f2-id", "dup~f2-id.txt", "dir-id", false, 64, {1700000003, 0},
+                "md5-dup"};
+  dup.content_hash = "md5-dup";
+  dup.all_parents = {"dir-id"};
+
+  cache.put("/", root);
+  cache.put("/dir", dir);
+  cache.sync_dir_children("/dir", {keep, dup});
+
+  // 1a. Exact file self-echo on Google Drive: returns false, zero eviction,
+  //     complete_dirs_ preserved, invalidated_paths empty.
+  {
+    DriveChange ch;
+    ch.item_id = keep.id;
+    ch.parent_id = dir.id;
+    ch.has_item = true;
+    ch.item = keep;
+    std::vector<std::string> inval;
+    EXPECT_FALSE(cache.apply_remote_change(ch, /*provider_allows_dups=*/true, &inval));
+    EXPECT_TRUE(inval.empty());
+    DriveItem got;
+    ASSERT_TRUE(cache.get("/dir/keep.txt", &got));
+    EXPECT_EQ(got.version, "md5-v1");
+    std::vector<DriveItem> listed;
+    EXPECT_TRUE(cache.list_complete_dir("/dir", &listed));
+    EXPECT_EQ(listed.size(), 2u);
+  }
+
+  // 1b. Exact directory self-echo on Google Drive: returns false, preserves
+  //     complete_dirs_ and all cached children.
+  {
+    DriveChange ch;
+    ch.item_id = dir.id;
+    ch.parent_id = root.id;
+    ch.has_item = true;
+    ch.item = dir;
+    std::vector<std::string> inval;
+    EXPECT_FALSE(cache.apply_remote_change(ch, /*provider_allows_dups=*/true, &inval));
+    EXPECT_TRUE(inval.empty());
+    std::vector<DriveItem> listed;
+    EXPECT_TRUE(cache.list_complete_dir("/dir", &listed));
+    EXPECT_EQ(listed.size(), 2u);
+  }
+
+  // 1c. Same-path directory metadata update (version "1" -> "2"): updates dir
+  //     in-place WITHOUT wiping cached child `/dir/keep.txt`.
+  {
+    DriveChange ch;
+    ch.item_id = dir.id;
+    ch.parent_id = root.id;
+    ch.has_item = true;
+    ch.item = dir;
+    ch.item.version = "2";
+    ch.item.mtime = {1700000010, 0};
+    std::vector<std::string> inval;
+    EXPECT_TRUE(cache.apply_remote_change(ch, /*provider_allows_dups=*/true, &inval));
+    EXPECT_NE(std::find(inval.begin(), inval.end(), "/dir"), inval.end());
+    DriveItem got_dir, got_child;
+    ASSERT_TRUE(cache.get("/dir", &got_dir));
+    EXPECT_EQ(got_dir.version, "2");
+    ASSERT_TRUE(cache.get("/dir/keep.txt", &got_child));
+    EXPECT_EQ(got_child.id, "f1-id");
+  }
+
+  // 1d. Disambiguated duplicate file MUST NOT match self-echo (remote name
+  //     "dup.txt" != local disambiguated name "dup~f2-id.txt").
+  {
+    DriveChange ch;
+    ch.item_id = dup.id;
+    ch.parent_id = dir.id;
+    ch.has_item = true;
+    ch.item = dup;
+    ch.item.name = "dup.txt";
+    std::vector<std::string> inval;
+    EXPECT_TRUE(cache.apply_remote_change(ch, /*provider_allows_dups=*/true, &inval));
+    DriveItem got;
+    EXPECT_FALSE(cache.get("/dir/dup~f2-id.txt", &got));
+    EXPECT_NE(std::find(inval.begin(), inval.end(), "/dir/dup~f2-id.txt"), inval.end());
+  }
+
+  // 1e. Genuine remote modification (different version/md5): evicts file and
+  //     reports invalidation path.
+  {
+    DriveChange ch;
+    ch.item_id = keep.id;
+    ch.parent_id = dir.id;
+    ch.has_item = true;
+    ch.item = keep;
+    ch.item.version = "md5-v2";
+    ch.item.content_hash = "md5-v2";
+    ch.item.size = 256;
+    std::vector<std::string> inval;
+    EXPECT_TRUE(cache.apply_remote_change(ch, /*provider_allows_dups=*/true, &inval));
+    DriveItem got;
+    EXPECT_FALSE(cache.get("/dir/keep.txt", &got));
+    EXPECT_NE(std::find(inval.begin(), inval.end(), "/dir/keep.txt"), inval.end());
+  }
+
+  // 2. CloudDriveStore::sync_remote_changes keeps SparseReadCache warm on
+  //    Google Drive self-echo, and invalidates it on real remote edits.
+  {
+    TempDirGuard tmp("cd_gd_self_echo");
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "at";
+    cfg.access_token_expiry = time(nullptr) + 3600;
+    cfg.change_poll_interval_sec = 30;
+    cfg.read_cache = true;
+    cfg.read_cache_dir = tmp.path() + "/rc";
+    cfg.read_cache_max_bytes = 16ULL * 1024 * 1024;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    auto shared = make_cloud_drive_shared(cfg);
+    ASSERT_NE(shared->read_cache, nullptr);
+    int poll_step = 0;
+    int download_calls = 0;
+    auto transport = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.url.find("/changes/startPageToken") != std::string::npos) {
+            resp.status = 200;
+            resp.body = R"({"startPageToken":"100"})";
+            return 0;
+          }
+          if (req.url.find("/changes?pageToken=100") != std::string::npos) {
+            poll_step = 1;
+            resp.status = 200;
+            resp.body =
+                R"({"newStartPageToken":"101","changes":[{"fileId":"gd-f1","removed":false,"file":{"id":"gd-f1","name":"warm.bin","mimeType":"application/octet-stream","size":"11","modifiedTime":"2026-12-26T02:00:00.000Z","md5Checksum":"abc123","version":"1","parents":["gd-dir"],"trashed":false}}]})";
+            return 0;
+          }
+          if (req.url.find("/changes?pageToken=101") != std::string::npos) {
+            poll_step = 2;
+            resp.status = 200;
+            resp.body =
+                R"({"newStartPageToken":"102","changes":[{"fileId":"gd-f1","removed":false,"file":{"id":"gd-f1","name":"warm.bin","mimeType":"application/octet-stream","size":"11","modifiedTime":"2026-12-26T02:01:00.000Z","md5Checksum":"def456","version":"2","parents":["gd-dir"],"trashed":false}}]})";
+            return 0;
+          }
+          if (req.url.find("alt=media") != std::string::npos) {
+            download_calls++;
+            resp.status = 200;
+            resp.body = (poll_step < 2) ? "hello-world" : "updated-val";
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+
+    auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport),
+                                    shared->provider_shared);
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+
+    DriveItem gd_root{"gd-root", "", "", true, 0, {}, "1"};
+    DriveItem gd_dir{"gd-dir", "dir", "gd-root", true, 0, {}, "1"};
+    gd_dir.all_parents = {"gd-root"};
+    DriveItem gd_file{"gd-f1", "warm.bin", "gd-dir", false, 11, {}, "abc123"};
+    gd_file.content_hash = "abc123";
+    gd_file.all_parents = {"gd-dir"};
+    parse_rfc3339("2026-12-26T02:00:00.000Z", &gd_file.mtime);
+    shared->id_cache->put("/", gd_root);
+    shared->id_cache->put("/dir", gd_dir);
+    shared->id_cache->put("/dir/warm.bin", gd_file);
+
+    // Seed SparseReadCache via initial read.
+    char buf[16] = {};
+    struct iovec iov {
+      buf, 11
+    };
+    ASSERT_EQ(store.get_object_range("/dir/warm.bin", &iov, 1, 0), 11);
+    EXPECT_EQ(std::string(buf, 11), "hello-world");
+    EXPECT_EQ(download_calls, 1);
+    const std::string rc_key =
+        SparseReadCache::make_key(Provider::kGoogleDrive, "gd-f1", "abc123");
+    EXPECT_TRUE(shared->read_cache->has_range(rc_key, 11, 0, 11));
+
+    // First sync initializes startPageToken=100; second sync polls self-echo.
+    std::vector<std::string> inval;
+    ASSERT_EQ(store.sync_remote_changes(&inval, true), 0);
+    inval.clear();
+    ASSERT_EQ(store.sync_remote_changes(&inval, true), 0);
+    EXPECT_EQ(poll_step, 1);
+    EXPECT_TRUE(inval.empty());
+    DriveItem cached_after_echo;
+    ASSERT_TRUE(shared->id_cache->get("/dir/warm.bin", &cached_after_echo));
+    EXPECT_EQ(cached_after_echo.version, "abc123");
+    EXPECT_TRUE(shared->read_cache->has_range(rc_key, 11, 0, 11));
+
+    // Re-read MUST hit warm SparseReadCache (zero extra remote downloads).
+    memset(buf, 0, sizeof(buf));
+    ASSERT_EQ(store.get_object_range("/dir/warm.bin", &iov, 1, 0), 11);
+    EXPECT_EQ(std::string(buf, 11), "hello-world");
+    EXPECT_EQ(download_calls, 1);
+
+    // Third sync polls a genuine remote content change -> evicts IdPathCache
+    // and invalidates SparseReadCache.
+    inval.clear();
+    ASSERT_EQ(store.sync_remote_changes(&inval, true), 0);
+    EXPECT_EQ(poll_step, 2);
+    EXPECT_NE(std::find(inval.begin(), inval.end(), "/dir/warm.bin"), inval.end());
+    EXPECT_FALSE(shared->id_cache->get("/dir/warm.bin", &cached_after_echo));
+    EXPECT_FALSE(shared->read_cache->has_range(rc_key, 11, 0, 11));
+  }
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem
