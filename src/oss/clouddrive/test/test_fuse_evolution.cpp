@@ -3188,6 +3188,29 @@ TEST(FuseEvolutionTest,
       }
       EXPECT_TRUE(saw_inval_entry);
     }
+
+    // 3. Regression test: remote invalidation of an uncached/deleted child
+    // under `/luotang.me` MUST only refresh `/luotang.me`'s inode/readdir
+    // cache and MUST NOT emit `notify_inval_entry(1, "luotang.me")` (which
+    // calls `d_drop()` on live parent directories and breaks `getcwd()` with
+    // `-ENOENT` for shells sitting inside `/luotang.me`).
+    {
+      std::lock_guard<std::mutex> lk(tr.mu);
+      tr.inval_entries.clear();
+      tr.inval_inodes.clear();
+      tr.deleted_entries.clear();
+    }
+    ossfs.invalidate_cloud_drive_paths({"/luotang.me/deleted-repo"});
+    {
+      std::lock_guard<std::mutex> lk(tr.mu);
+      EXPECT_TRUE(tr.deleted_entries.empty());
+      for (const auto &pr : tr.inval_entries) {
+        EXPECT_FALSE(pr.first == 1u && pr.second == "luotang.me")
+            << "child-only remote change must not unhash live parent directory";
+      }
+      EXPECT_FALSE(tr.inval_inodes.empty())
+          << "parent directory must still refresh inode/readdir cache";
+    }
     ossfs.detach_fuse_transport();
   }
 

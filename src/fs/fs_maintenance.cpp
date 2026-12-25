@@ -565,6 +565,7 @@ void OssFs::invalidate_cloud_drive_paths(
     uint64_t nodeid = 0;
     std::string name;
     std::string full_path;
+    bool parent_refresh_only = false;
   };
   std::vector<InvalTarget> targets;
   std::unordered_set<uint64_t> seen_nodeids;
@@ -629,10 +630,13 @@ void OssFs::invalidate_cloud_drive_paths(
           if (!child) {
             // Even when the leaf isn't cached yet, expire the parent dir's
             // attr/readdir cache (including root '/') so new remote files
-            // become visible immediately.
+            // become visible immediately. Mark `parent_refresh_only = true` so
+            // we only invalidate the parent's inode/readdir cache and NEVER
+            // unhash the parent's own dentry (which would turn active shells'
+            // cwd into `(deleted)` and break `getcwd()` with `-ENOENT`).
             if (seen_nodeids.insert(cur->nodeid).second) {
               targets.push_back(
-                  {cur->parent_nodeid, cur->nodeid, cur->name, ""});
+                  {cur->parent_nodeid, cur->nodeid, cur->name, "", true});
             }
             cur = nullptr;
             break;
@@ -642,12 +646,12 @@ void OssFs::invalidate_cloud_drive_paths(
         }
         if (cur && seen_nodeids.insert(cur->nodeid).second) {
           targets.push_back(
-              {cur->parent_nodeid, cur->nodeid, cur->name, raw_path});
+              {cur->parent_nodeid, cur->nodeid, cur->name, raw_path, false});
         }
         if (cur && cur->parent &&
             seen_nodeids.insert(cur->parent->nodeid).second) {
           targets.push_back({cur->parent->parent_nodeid, cur->parent->nodeid,
-                             cur->parent->name, ""});
+                             cur->parent->name, "", true});
         }
       }
     }
@@ -744,8 +748,9 @@ void OssFs::invalidate_cloud_drive_paths(
           enqueue_async_notify_inval_inode(t.nodeid, 0, 0);
         }
       }
-      if (!epoch_bumped && t.nodeid != kMountPointNodeId &&
-          t.parent_nodeid != 0 && !t.name.empty()) {
+      if (!epoch_bumped && !t.parent_refresh_only &&
+          t.nodeid != kMountPointNodeId && t.parent_nodeid != 0 &&
+          !t.name.empty()) {
         // Never emit FUSE_NOTIFY_DELETE while `t.nodeid` remains live
         // (non-stale) in OssFs's inode table, or when deletion is merely
         // inferred from an IdPathCache miss (`try_is_cached_present() == 0`).
@@ -753,19 +758,22 @@ void OssFs::invalidate_cloud_drive_paths(
         // `IdPathCache::apply_remote_change()` evicts modified/newly-created
         // entries on every change event; sending `fuse_lowlevel_notify_delete`
         // marks the kernel's `struct inode` with `S_DEAD` (`IS_DEADDIR`), and
-        // reusing `t.nodeid` on a subsequent LOOKUP/READDIRPLUS permanently
-        // bricks the directory (empty readdir + ENOENT on mkdir/create).
-        // Use entry invalidation/expiration instead so the next LOOKUP
-        // revalidates remotely and cleanly retires truly deleted inodes.
+        // even `fuse_lowlevel_notify_inval_entry` calls `d_drop()` on live
+        // directories, turning active shells' `cwd` into `(deleted)` and
+        // breaking `getcwd(2)` (e.g. `git clone`) with `-ENOENT`.
+        // For directories (`is_dir`), ALWAYS prefer `expire_only = true`
+        // (`FUSE_NOTIFY_EXPIRE_ENTRY`) so the next LOOKUP revalidates remotely
+        // without unhashing live working directories.
         bool cache_missing = false;
-        if (!full_reset && is_cloud_drive_mode() && !t.full_path.empty()) {
+        if (!full_reset && !is_dir && is_cloud_drive_mode() &&
+            !t.full_path.empty()) {
           if (get_obj_store_direct()->try_is_cached_present(t.full_path) == 0) {
             cache_missing = true;
           }
         }
+        const bool expire_only = is_dir || (!full_reset && !cache_missing);
         reverse_invalidate_kernel_entry(
-            DentryView{t.parent_nodeid, t.nodeid, t.name},
-            /*expire_only=*/!full_reset && !cache_missing);
+            DentryView{t.parent_nodeid, t.nodeid, t.name}, expire_only);
       }
     }
   }
