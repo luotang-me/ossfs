@@ -28,7 +28,14 @@ echo "[2/9] Collecting vmstat / iostat / kernel FUSE-VDUSE-RDMA capabilities..."
   echo "=== vmstat ==="; vmstat 1 2 2>/dev/null || true
   echo "=== iostat ==="; iostat -xz 1 2 2>/dev/null || true
   echo "=== fuse mounts ==="; mount | grep -E "fuse|virtiofs" || true
-  echo "=== /dev/vduse ==="; ls -la /dev/vduse* 2>/dev/null || true
+  echo "=== /sys/fs/fuse/connections ==="
+  for cdir in /sys/fs/fuse/connections/*; do
+    [ -d "$cdir" ] || continue
+    echo "conn $(basename "$cdir"): waiting=$(cat "$cdir/waiting" 2>/dev/null || echo ?) max_bg=$(cat "$cdir/max_background" 2>/dev/null || echo ?)"
+  done
+  echo "=== coredumps ==="
+  ls -lh /var/lib/systemd/coredump/*ossfs* /var/crash/*ossfs* /tmp/core*ossfs* 2>/dev/null | head -n 40 || true
+  echo "=== /dev/vduse ==="; ls -la /dev/vduse* /dev/hpvs_vduse* 2>/dev/null || true
   echo "=== vdpa dev ==="; vdpa dev show 2>/dev/null || true
   echo "=== rdma link ==="; rdma link show 2>/dev/null || true
 } > "$OUT_DIR/fuse_vduse_rdma.txt"
@@ -110,6 +117,14 @@ avail_bytes="$(df -PB1 "$OUT_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0
 if [ "${avail_bytes:-0}" -lt "$MIN_FREE_BYTES" ]; then
   echo "SKIP log copy: available space ${avail_bytes}B < guard ${MIN_FREE_BYTES}B" > "$LOG_OUT/SKIPPED_LOW_SPACE.txt"
 else
+  LOG_SEARCH_DIRS=("/var/log/ossfs2" "/tmp")
+  # P55 (P1-40): Dynamically discover --log_dir paths from running ossfs2 cmdlines.
+  for pid in $(pgrep -x ossfs2 2>/dev/null || true); do
+    ld="$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | sed -n 's/^--log_dir=//p' | head -n1 || true)"
+    if [ -n "$ld" ] && [ -d "$ld" ]; then
+      LOG_SEARCH_DIRS+=("$ld")
+    fi
+  done
   while IFS= read -r lfile; do
     [ -f "$lfile" ] || continue
     fsize="$(stat -c %s "$lfile" 2>/dev/null || echo 0)"
@@ -129,7 +144,7 @@ else
       fi
       break
     fi
-  done < <(find /var/log/ossfs2 /tmp -maxdepth 2 -type f -name 'ossfs2*.log*' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk '{$1=""; sub(/^ /,""); print}')
+  done < <(find "${LOG_SEARCH_DIRS[@]}" -maxdepth 2 -type f -name 'ossfs2*.log*' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk '{$1=""; sub(/^ /,""); print}' | awk '!seen[$0]++')
 fi
 {
   echo "=== /dev/shm/ossfs* ==="
@@ -142,4 +157,9 @@ for mf in /tmp/ossfs2_mounts/*.json /tmp/ossfs2_mounts_*/*.json /tmp/ossfs2_fdst
   cp -p "$mf" "$STATE_OUT/" 2>/dev/null || true
 done
 
+if [ "${OSSFS2_SYSINFO_TAR:-0}" = "1" ]; then
+  TAR_OUT="${OUT_DIR}.tar.gz"
+  tar -czf "$TAR_OUT" -C "$(dirname "$OUT_DIR")" "$(basename "$OUT_DIR")" 2>/dev/null && \
+    echo "Archive created: $TAR_OUT"
+fi
 echo "Done! Diagnostics saved to: $OUT_DIR (logs_collected_bytes=$copied_bytes)"

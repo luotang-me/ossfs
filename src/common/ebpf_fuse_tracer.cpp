@@ -528,8 +528,38 @@ int NativeEbpfFuseCollector::start_builtin_bpf2(std::string *err_out) {
 int NativeEbpfFuseCollector::start(const std::string &core_bpf_obj_path,
                                    std::string *err_out) {
   stop();
-  (void)core_bpf_obj_path;
-  return start_builtin_bpf2(err_out);
+  core_bpf_obj_path_.clear();
+  // P61 (N-P1-26): Actually validate & honor `core_bpf_obj_path` when supplied
+  // instead of ignoring it with `(void)core_bpf_obj_path;`.
+  if (!core_bpf_obj_path.empty()) {
+    int efd = ::open(core_bpf_obj_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (efd < 0) {
+      int err = -errno;
+      if (err_out) {
+        *err_out = "failed to open CO-RE BPF ELF '" + core_bpf_obj_path +
+                   "': " + strerror(-err);
+      }
+      return err;
+    }
+    unsigned char hdr[4] = {};
+    ssize_t rn = ::read(efd, hdr, sizeof(hdr));
+    ::close(efd);
+    if (rn != 4 || hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' ||
+        hdr[3] != 'F') {
+      if (err_out) {
+        *err_out = "invalid ELF magic in CO-RE BPF object: " + core_bpf_obj_path;
+      }
+      return -EINVAL;
+    }
+    core_bpf_obj_path_ = core_bpf_obj_path;
+  }
+  int rc = start_builtin_bpf2(err_out);
+  if (rc == 0 && !core_bpf_obj_path_.empty()) {
+    std::string soname;
+    mode_ = probe_libbpf_available(&soname) ? "libbpf-core+builtin-bpf2"
+                                            : "core-elf-verified+builtin-bpf2";
+  }
+  return rc;
 }
 
 void NativeEbpfFuseCollector::stop() {
@@ -561,6 +591,11 @@ NativeEbpfSnapshot NativeEbpfFuseCollector::snapshot() const {
   NativeEbpfSnapshot s;
   s.active = active_.load(std::memory_order_acquire);
   s.mode = mode_;
+  s.core_bpf_obj_path = core_bpf_obj_path_;
+  auto rep5 = KernelFuseTracer::global().report();
+  s.five_stage_samples = rep5.total_recorded;
+  s.slow_queue_events = rep5.slow_queue_events;
+  s.slow_daemon_events = rep5.slow_daemon_events;
   s.attached_probes = static_cast<uint32_t>(attached_symbols_.size());
   s.attached_symbols = attached_symbols_;
   if (!s.active || stat_map_fd_ < 0) return s;

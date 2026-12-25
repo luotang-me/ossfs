@@ -146,5 +146,14 @@ std::string set_enabled_metrics(std::string_view filter);
 std::string get_metrics_string(size_t interval_sec = 60);
 std::map<std::string, uint64_t> get_metrics_map(size_t interval_sec = 60);
 
+// P78 (G71-P2-11): Hot-upgrade recovered-metrics baseline seeding & first-diff
+// spike guard (arms `skip_next_diff_` on `MetricsCollector` so recovered
+// cumulative counters never produce a synthetic QPS/bandwidth spike).
+void seed_recovered_metrics_baseline(
+    const std::map<std::string, uint64_t> &recovered_counts,
+    const std::map<std::string, uint64_t> &recovered_bytes = {});
+void mark_metrics_recovered();
+bool metrics_recovered_spike_guard_armed();
+
 }  // namespace Metric
 }  // namespace OssFileSystem

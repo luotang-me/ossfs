@@ -16,11 +16,14 @@
 
 #pragma once
 
+#include <fcntl.h>
+#include <limits.h>
 #include <malloc.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -28,7 +31,9 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <random>
 #include <string>
+#include <vector>
 
 #include "common/prctl_guard.h"
 
@@ -67,6 +72,7 @@ class JemallocHelper {
     bool purge_ok = false;
     int malloc_trim_ret = 0;
     uint64_t duration_us = 0;
+    std::string failed_key;
   };
 
   struct MemStats {
@@ -93,8 +99,10 @@ class JemallocHelper {
   // `prof.dump`, `opt.prof`) exposed over UDS `cd-mem-prof`.
   struct ProfStatus {
     bool is_jemalloc = false;
+    bool config_prof = false;
     bool opt_prof = false;
     bool prof_active = false;
+    ssize_t opt_lg_prof_sample = -1;
     uint64_t dumps_completed = 0;
     std::string last_dump_path;
   };
@@ -117,54 +125,236 @@ class JemallocHelper {
     return true;
   }
 
+  // P74 (G71-P0-34): Configure or query the confined 0700 heap profile dump
+  // directory (defaults to `/var/run/ossfs2/heap_prof`, falling back to a
+  // private 0700 subdir under `TMPDIR`/`/tmp` only when unprivileged).
+  static void set_allowed_dump_dir(const std::string &dir) {
+    std::lock_guard<std::mutex> lk(prof_meta_mutex());
+    configured_dump_dir() = dir;
+  }
+
+  static std::string default_dump_dir(std::string *err_out = nullptr) {
+    std::string cfg;
+    {
+      std::lock_guard<std::mutex> lk(prof_meta_mutex());
+      cfg = configured_dump_dir();
+    }
+    if (!cfg.empty()) {
+      if (ensure_private_0700_dir(cfg, err_out)) return cfg;
+      return {};
+    }
+    std::string primary = "/var/run/ossfs2/heap_prof";
+    if (ensure_private_0700_dir(primary, nullptr)) {
+      return primary;
+    }
+    const char *tmpdir = ::getenv("TMPDIR");
+    std::string base = (tmpdir && tmpdir[0] == '/') ? std::string(tmpdir)
+                                                    : std::string("/tmp");
+    while (base.size() > 1 && base.back() == '/') base.pop_back();
+    std::string fallback =
+        base + "/ossfs2_heap_prof_" +
+        std::to_string(static_cast<unsigned long>(::geteuid()));
+    if (ensure_private_0700_dir(fallback, err_out)) {
+      return fallback;
+    }
+    return {};
+  }
+
   static bool dump_heap_profile(const std::string &path = {},
                                 std::string *actual_path_out = nullptr,
-                                std::string *err_out = nullptr) {
-    // P25 (P2-5) + P28 (P2-1): Non-reentrant process-wide profile dump guard +
-    // absolute-path validation + automatic parent directory creation.
+                                std::string *err_out = nullptr,
+                                const std::string &allowed_dir = {}) {
+    // P25 (P2-5) + P28 (P2-1) + P74 (G71-P0-34): Non-reentrant process-wide
+    // profile dump guard, private 0700 directory confinement, symlink/traversal
+    // rejection (`lstat`/`O_NOFOLLOW`), and unpredictable CSPRNG filenames.
     std::unique_lock<std::mutex> plk(process_wide_profile_mutex(),
                                      std::try_to_lock);
     if (!plk.owns_lock()) {
       if (err_out) *err_out = "heap profile dump already in progress";
       return false;
     }
-    std::string target = path;
-    if (target.empty()) {
-      auto now_s = static_cast<long long>(
-          std::chrono::duration_cast<std::chrono::seconds>(
-              std::chrono::system_clock::now().time_since_epoch())
-              .count());
-      target = "/tmp/ossfs2_heap_" + std::to_string(::getpid()) + "_" +
-               std::to_string(now_s) + ".heap";
-    } else if (target[0] != '/' || target.find("..") != std::string::npos) {
-      if (err_out) {
-        *err_out = "heap profile dump path must be an absolute path without '..'";
+
+    if (!path.empty()) {
+      if (path[0] != '/' || has_dotdot_component(path) ||
+          path.find("..") != std::string::npos) {
+        if (err_out) {
+          *err_out =
+              "heap profile dump path must be an absolute path without '..'";
+        }
+        return false;
       }
-      return false;
+      if (path.back() == '/') {
+        if (err_out) *err_out = "heap profile dump path must name a file";
+        return false;
+      }
+      for (unsigned char c : path) {
+        if (c < 0x20u || c == 0x7Fu) {
+          if (err_out) *err_out = "heap profile dump path contains control chars";
+          return false;
+        }
+      }
     }
+
     MallctlFn fn = active_mallctl();
     if (!fn) {
       if (err_out) *err_out = "jemalloc not active";
       return false;
     }
-    {
-      size_t sl = target.rfind('/');
-      if (sl != std::string::npos && sl > 0) {
-        std::string pdir = target.substr(0, sl);
-        size_t pos = 1;
-        while (pos < pdir.size()) {
-          size_t next = pdir.find('/', pos);
-          std::string sub =
-              (next == std::string::npos) ? pdir : pdir.substr(0, next);
-          (void)::mkdir(sub.c_str(), 0755);
-          if (next == std::string::npos) break;
-          pos = next + 1;
+
+    std::string base_dir;
+    if (!allowed_dir.empty()) {
+      if (allowed_dir[0] != '/' || has_dotdot_component(allowed_dir) ||
+          !ensure_private_0700_dir(allowed_dir, err_out)) {
+        if (err_out && err_out->empty()) {
+          *err_out = "invalid allowed_dir for heap profile dump";
         }
+        return false;
+      }
+      base_dir = strip_trailing_slashes(allowed_dir);
+    } else {
+      base_dir = default_dump_dir(err_out);
+      if (base_dir.empty()) {
+        if (err_out && err_out->empty()) {
+          *err_out = "failed to prepare private 0700 heap profile directory";
+        }
+        return false;
       }
     }
+
+    std::string canon_base = realpath_str(base_dir);
+    if (canon_base.empty()) canon_base = base_dir;
+
+    std::string target;
+    bool auto_generated = false;
+    std::string rel_under_base;
+    if (path.empty()) {
+      auto_generated = true;
+      rel_under_base = "ossfs2_heap_" + std::to_string(::getpid()) + "_" +
+                       random_hex_16bytes() + ".heap";
+      target = base_dir + "/" + rel_under_base;
+    } else {
+      if (path.size() > base_dir.size() + 1 &&
+          path.compare(0, base_dir.size(), base_dir) == 0 &&
+          path[base_dir.size()] == '/') {
+        rel_under_base = path.substr(base_dir.size() + 1);
+        target = path;
+      } else if (path.size() > canon_base.size() + 1 &&
+                 path.compare(0, canon_base.size(), canon_base) == 0 &&
+                 path[canon_base.size()] == '/') {
+        rel_under_base = path.substr(canon_base.size() + 1);
+        target = path;
+      } else {
+        if (err_out) {
+          *err_out = "heap profile dump path must reside inside confined 0700 "
+                     "directory: " +
+                     base_dir;
+        }
+        return false;
+      }
+    }
+
+    // Walk intermediate subdirectories strictly under `base_dir` via openat +
+    // O_NOFOLLOW (rejecting any symlink component), then verify leaf is not a
+    // symlink/directory.
+    int cur_fd = ::open(base_dir.c_str(),
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (cur_fd < 0) {
+      if (err_out) {
+        *err_out = "failed to open confined heap profile directory safely";
+      }
+      return false;
+    }
+    struct stat base_st {};
+    if (::fstat(cur_fd, &base_st) != 0 || !S_ISDIR(base_st.st_mode) ||
+        base_st.st_uid != ::geteuid() || (base_st.st_mode & 0077) != 0) {
+      ::close(cur_fd);
+      if (err_out) {
+        *err_out = "confined heap profile directory failed ownership/0700 check";
+      }
+      return false;
+    }
+
+    std::vector<std::string> segs;
+    size_t pos = 0;
+    while (pos < rel_under_base.size()) {
+      size_t sl = rel_under_base.find('/', pos);
+      std::string seg = (sl == std::string::npos)
+                            ? rel_under_base.substr(pos)
+                            : rel_under_base.substr(pos, sl - pos);
+      if (seg.empty() || seg == "." || seg == "..") {
+        ::close(cur_fd);
+        if (err_out) *err_out = "invalid path segment in heap profile path";
+        return false;
+      }
+      segs.push_back(std::move(seg));
+      if (sl == std::string::npos) break;
+      pos = sl + 1;
+    }
+    if (segs.empty()) {
+      ::close(cur_fd);
+      if (err_out) *err_out = "empty heap profile filename";
+      return false;
+    }
+
+    for (size_t i = 0; i + 1 < segs.size(); ++i) {
+      const std::string &seg = segs[i];
+      if (::mkdirat(cur_fd, seg.c_str(), 0700) != 0 && errno != EEXIST) {
+        ::close(cur_fd);
+        if (err_out) *err_out = "failed to create confined heap profile subdir";
+        return false;
+      }
+      int next_fd = ::openat(cur_fd, seg.c_str(),
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      ::close(cur_fd);
+      if (next_fd < 0) {
+        if (err_out) {
+          *err_out = "refusing symlink or non-directory in heap profile path";
+        }
+        return false;
+      }
+      struct stat sst {};
+      if (::fstat(next_fd, &sst) != 0 || !S_ISDIR(sst.st_mode) ||
+          sst.st_uid != ::geteuid()) {
+        ::close(next_fd);
+        if (err_out) *err_out = "heap profile subdir failed ownership check";
+        return false;
+      }
+      cur_fd = next_fd;
+    }
+
+    const std::string &leaf = segs.back();
+    struct stat leaf_st {};
+    if (::fstatat(cur_fd, leaf.c_str(), &leaf_st, AT_SYMLINK_NOFOLLOW) == 0) {
+      if (auto_generated || S_ISLNK(leaf_st.st_mode) ||
+          !S_ISREG(leaf_st.st_mode) || leaf_st.st_uid != ::geteuid()) {
+        ::close(cur_fd);
+        if (err_out) {
+          *err_out = "refusing symlink, non-regular, or unowned target file";
+        }
+        return false;
+      }
+    }
+    bool created_placeholder = false;
+    if (fn == mallctl) {
+      int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC;
+      if (auto_generated) flags |= O_EXCL;
+      int tfd = ::openat(cur_fd, leaf.c_str(), flags, 0600);
+      if (tfd < 0) {
+        ::close(cur_fd);
+        if (err_out) {
+          *err_out = "refusing unsafe heap profile target (O_NOFOLLOW failed)";
+        }
+        return false;
+      }
+      ::close(tfd);
+      created_placeholder = auto_generated;
+    }
+    ::close(cur_fd);
+
     const char *cpath = target.c_str();
     int rc = fn("prof.dump", nullptr, nullptr, &cpath, sizeof(cpath));
     if (rc != 0) {
+      if (created_placeholder) (void)::unlink(target.c_str());
       if (err_out) {
         *err_out = "mallctl(prof.dump) failed rc=" + std::to_string(rc);
       }
@@ -191,9 +381,13 @@ class JemallocHelper {
     if (!fn) return st;
     st.is_jemalloc = true;
     size_t sz = sizeof(bool);
+    (void)fn("config.prof", &st.config_prof, &sz, nullptr, 0);
+    sz = sizeof(bool);
     (void)fn("opt.prof", &st.opt_prof, &sz, nullptr, 0);
     sz = sizeof(bool);
     (void)fn("prof.active", &st.prof_active, &sz, nullptr, 0);
+    sz = sizeof(ssize_t);
+    (void)fn("opt.lg_prof_sample", &st.opt_lg_prof_sample, &sz, nullptr, 0);
     return st;
   }
 
@@ -245,9 +439,12 @@ class JemallocHelper {
     ProfStatus st = read_prof_status();
     return "{\"is_jemalloc\":" +
            std::string(st.is_jemalloc ? "true" : "false") +
+           ",\"config_prof\":" +
+           std::string(st.config_prof ? "true" : "false") +
            ",\"opt_prof\":" + std::string(st.opt_prof ? "true" : "false") +
            ",\"prof_active\":" +
            std::string(st.prof_active ? "true" : "false") +
+           ",\"opt_lg_prof_sample\":" + std::to_string(st.opt_lg_prof_sample) +
            ",\"dumps_completed\":" + std::to_string(st.dumps_completed) +
            ",\"last_dump_path\":\"" + escape_json_bounded(st.last_dump_path) +
            "\"}";
@@ -489,6 +686,125 @@ class JemallocHelper {
   static std::string &last_prof_dump_path() {
     static std::string s;
     return s;
+  }
+  static std::string &configured_dump_dir() {
+    static std::string s;
+    return s;
+  }
+
+  static std::string strip_trailing_slashes(std::string p) {
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    return p;
+  }
+
+  static bool has_dotdot_component(std::string_view p) {
+    size_t i = 0;
+    while (i < p.size()) {
+      size_t sl = p.find('/', i);
+      if (sl == std::string_view::npos) sl = p.size();
+      if (p.substr(i, sl - i) == "..") return true;
+      i = sl + 1;
+    }
+    return false;
+  }
+
+  static std::string realpath_str(const std::string &p) {
+    char buf[PATH_MAX] = {};
+    if (::realpath(p.c_str(), buf) != nullptr) {
+      return strip_trailing_slashes(std::string(buf));
+    }
+    return {};
+  }
+
+  static std::string random_hex_16bytes() {
+    uint8_t bytes[16] = {};
+    bool got_urandom = false;
+    int ufd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (ufd >= 0) {
+      size_t got = 0;
+      while (got < sizeof(bytes)) {
+        ssize_t r = ::read(ufd, bytes + got, sizeof(bytes) - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += static_cast<size_t>(r);
+      }
+      ::close(ufd);
+      got_urandom = (got == sizeof(bytes));
+    }
+    if (!got_urandom) {
+      std::random_device rd;
+      for (size_t i = 0; i < sizeof(bytes); i += 4) {
+        uint32_t v = rd();
+        std::memcpy(bytes + i, &v, 4);
+      }
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(32);
+    for (uint8_t b : bytes) {
+      out.push_back(kHex[(b >> 4) & 0x0Fu]);
+      out.push_back(kHex[b & 0x0Fu]);
+    }
+    return out;
+  }
+
+  static bool ensure_private_0700_dir(const std::string &dir_raw,
+                                      std::string *err_out) {
+    std::string dir = strip_trailing_slashes(dir_raw);
+    if (dir.empty() || dir[0] != '/' || dir == "/" ||
+        has_dotdot_component(dir)) {
+      if (err_out) *err_out = "invalid heap profile base directory";
+      return false;
+    }
+    // Create parent directory chain if missing, then strictly enforce 0700 +
+    // non-symlink + current-euid ownership on the leaf directory.
+    size_t sl = dir.rfind('/');
+    if (sl != std::string::npos && sl > 0) {
+      std::string parent = dir.substr(0, sl);
+      size_t pos = 1;
+      while (pos < parent.size()) {
+        size_t next = parent.find('/', pos);
+        std::string sub =
+            (next == std::string::npos) ? parent : parent.substr(0, next);
+        struct stat st {};
+        if (::stat(sub.c_str(), &st) != 0) {
+          if (::mkdir(sub.c_str(), 0700) != 0 && errno != EEXIST) {
+            if (err_out) {
+              *err_out = "mkdir(" + sub + ") failed: " +
+                         std::string(std::strerror(errno));
+            }
+            return false;
+          }
+        }
+        if (next == std::string::npos) break;
+        pos = next + 1;
+      }
+    }
+    if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
+      if (err_out) {
+        *err_out =
+            "mkdir(" + dir + ") failed: " + std::string(std::strerror(errno));
+      }
+      return false;
+    }
+    struct stat lst {};
+    if (::lstat(dir.c_str(), &lst) != 0 || S_ISLNK(lst.st_mode) ||
+        !S_ISDIR(lst.st_mode) || lst.st_uid != ::geteuid()) {
+      if (err_out) {
+        *err_out = "heap profile directory is symlink, non-dir, or unowned: " +
+                   dir;
+      }
+      return false;
+    }
+    if ((lst.st_mode & 0077) != 0) {
+      if (::chmod(dir.c_str(), 0700) != 0) {
+        if (err_out) {
+          *err_out = "chmod(0700) failed on heap profile directory: " + dir;
+        }
+        return false;
+      }
+    }
+    return true;
   }
 };
 

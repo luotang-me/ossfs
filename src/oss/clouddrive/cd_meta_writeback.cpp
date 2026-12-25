@@ -239,12 +239,23 @@ bool MetadataWritebackCache::enqueue_delta_locked(
       cv_.notify_all();
       return false;
     }
+    const uint64_t old_est = it->second.est_bytes;
     apply(it->second.meta);
     it->second.generation = next_gen_++;
     it->second.data_epoch = cur_dep;
     it->second.due_ms = now + flush_delay_ms_;
-    it->second.est_bytes += extra_bytes;
-    entry_bytes_ += extra_bytes;
+    // P57 (N-P1-16): Recompute exact entry byte footprint so repeated
+    // overwrites of the same xattr key never leak entry_bytes_!
+    uint64_t new_est = path.size() + sizeof(PendingDelta) + 64;
+    for (const auto &kv : it->second.meta.xattr_sets) {
+      new_est += kv.first.size() + kv.second.size() + 32;
+    }
+    for (const auto &k : it->second.meta.xattr_removes) {
+      new_est += k.size() + 16;
+    }
+    entry_bytes_ = (entry_bytes_ >= old_est) ? (entry_bytes_ - old_est) : 0;
+    it->second.est_bytes = new_est;
+    entry_bytes_ += new_est;
     coalesced_.fetch_add(1, std::memory_order_relaxed);
     cv_.notify_one();
     return true;
@@ -276,10 +287,21 @@ bool MetadataWritebackCache::enqueue_times(const std::string &path,
   return enqueue_delta_locked(
       path,
       [mtime_ms, atime_ms, g](FullMetaDelta &d) {
+        const bool had_times = d.has_times;
         d.has_times = true;
-        d.mtime_ms = mtime_ms;
-        d.atime_ms = atime_ms;
+        if (!had_times || mtime_ms >= 0) {
+          d.mtime_ms = mtime_ms;
+        }
+        if (!had_times || atime_ms > 0) {
+          d.atime_ms = atime_ms;
+        }
         d.times_gen = g;
+        struct timespec cnow {};
+        clock_gettime(CLOCK_REALTIME, &cnow);
+        d.has_ctime = true;
+        d.ctime_ms = static_cast<int64_t>(cnow.tv_sec) * 1000LL +
+                     cnow.tv_nsec / 1000000LL;
+        d.ctime_gen = g;
       },
       0);
 }
@@ -295,6 +317,12 @@ bool MetadataWritebackCache::enqueue_mode(const std::string &path,
         d.has_mode = true;
         d.mode = mode;
         d.mode_gen = g;
+        struct timespec cnow {};
+        clock_gettime(CLOCK_REALTIME, &cnow);
+        d.has_ctime = true;
+        d.ctime_ms = static_cast<int64_t>(cnow.tv_sec) * 1000LL +
+                     cnow.tv_nsec / 1000000LL;
+        d.ctime_gen = g;
       },
       0);
 }
@@ -311,6 +339,12 @@ bool MetadataWritebackCache::enqueue_owner(const std::string &path, uid_t uid,
         d.uid = uid;
         d.gid = gid;
         d.owner_gen = g;
+        struct timespec cnow {};
+        clock_gettime(CLOCK_REALTIME, &cnow);
+        d.has_ctime = true;
+        d.ctime_ms = static_cast<int64_t>(cnow.tv_sec) * 1000LL +
+                     cnow.tv_nsec / 1000000LL;
+        d.ctime_gen = g;
       },
       0);
 }
@@ -319,7 +353,20 @@ bool MetadataWritebackCache::enqueue_xattr_set(const std::string &path,
                                                const std::string &key,
                                                const std::string &value) {
   if (path.empty() || key.empty()) return false;
+  // P64 (G63-P0-13): Pre-check 8 KiB wire-header budget before queuing so
+  // oversized xattr sets fail fast instead of failing asynchronously later.
+  constexpr size_t kMaxXattrWireBudget = 8192ULL;
+  if (key.size() + value.size() > kMaxXattrWireBudget) return false;
   std::lock_guard<std::mutex> lk(mu_);
+  auto pit = pending_.find(path);
+  if (pit != pending_.end()) {
+    size_t est = key.size() + value.size();
+    for (const auto &kv : pit->second.meta.xattr_sets) {
+      if (kv.first == key) continue;
+      est += kv.first.size() + kv.second.size();
+    }
+    if (est > kMaxXattrWireBudget) return false;
+  }
   uint64_t g = next_gen_;
   return enqueue_delta_locked(
       path,
@@ -327,6 +374,12 @@ bool MetadataWritebackCache::enqueue_xattr_set(const std::string &path,
         d.xattr_removes.erase(key);
         d.xattr_sets[key] = value;
         d.xattr_gen = g;
+        struct timespec cnow {};
+        clock_gettime(CLOCK_REALTIME, &cnow);
+        d.has_ctime = true;
+        d.ctime_ms = static_cast<int64_t>(cnow.tv_sec) * 1000LL +
+                     cnow.tv_nsec / 1000000LL;
+        d.ctime_gen = g;
       },
       key.size() + value.size() + 32);
 }
@@ -342,6 +395,12 @@ bool MetadataWritebackCache::enqueue_xattr_remove(const std::string &path,
         d.xattr_sets.erase(key);
         d.xattr_removes.insert(key);
         d.xattr_gen = g;
+        struct timespec cnow {};
+        clock_gettime(CLOCK_REALTIME, &cnow);
+        d.has_ctime = true;
+        d.ctime_ms = static_cast<int64_t>(cnow.tv_sec) * 1000LL +
+                     cnow.tv_nsec / 1000000LL;
+        d.ctime_gen = g;
       },
       key.size() + 16);
 }
@@ -403,10 +462,20 @@ bool MetadataWritebackCache::peek_pending(const std::string &path,
   FullMetaDelta merged = iit->second;
   const FullMetaDelta &p = pit->second.meta;
   if (p.has_times && (!merged.has_times || p.times_gen >= merged.times_gen)) {
+    const bool had_times = merged.has_times;
     merged.has_times = true;
-    merged.mtime_ms = p.mtime_ms;
-    merged.atime_ms = p.atime_ms;
+    if (!had_times || p.mtime_ms >= 0) {
+      merged.mtime_ms = p.mtime_ms;
+    }
+    if (!had_times || p.atime_ms > 0) {
+      merged.atime_ms = p.atime_ms;
+    }
     merged.times_gen = p.times_gen;
+  }
+  if (p.has_ctime && (!merged.has_ctime || p.ctime_gen >= merged.ctime_gen)) {
+    merged.has_ctime = true;
+    merged.ctime_ms = p.ctime_ms;
+    merged.ctime_gen = p.ctime_gen;
   }
   if (p.has_mode && (!merged.has_mode || p.mode_gen >= merged.mode_gen)) {
     merged.has_mode = true;
@@ -492,19 +561,198 @@ static uint64_t estimate_delta_bytes(const std::string &path,
   return est;
 }
 
-int MetadataWritebackCache::drain_path(const std::string &path) {
+bool MetadataWritebackCache::freeze_for_put(const std::string &path,
+                                            FullMetaDelta *frozen_out,
+                                            uint64_t *new_data_epoch_out,
+                                            uint64_t timeout_ms) {
+  if (frozen_out) *frozen_out = FullMetaDelta{};
+  if (path.empty()) return false;
+  std::unique_lock<std::mutex> lk(mu_);
+  // Fence any in-flight metadata-only flush first so an older CopyObject
+  // REPLACE cannot race with the upcoming PutObject/MPU.
+  const uint64_t new_epoch = ++data_epochs_[path];
+  if (new_data_epoch_out) *new_data_epoch_out = new_epoch;
+  (void)wait_done_cooperative_for(done_cv_, lk, timeout_ms, [&]() {
+    return stopping_ || inflight_gen_.find(path) == inflight_gen_.end();
+  });
+  auto pit = pending_.find(path);
+  if (pit == pending_.end()) return false;
+  if (frozen_out) *frozen_out = std::move(pit->second.meta);
+  entry_bytes_ = (entry_bytes_ >= pit->second.est_bytes)
+                     ? (entry_bytes_ - pit->second.est_bytes)
+                     : 0;
+  pending_.erase(pit);
+  return true;
+}
+
+void MetadataWritebackCache::mark_data_dirty(const std::string &path) {
+  if (path.empty()) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  data_dirty_paths_[path]++;
+}
+
+void MetadataWritebackCache::mark_data_clean(const std::string &path) {
+  if (path.empty()) return;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = data_dirty_paths_.find(path);
+    if (it != data_dirty_paths_.end()) {
+      if (it->second <= 1) {
+        data_dirty_paths_.erase(it);
+      } else {
+        it->second--;
+      }
+    }
+  }
+  cv_.notify_all();
+}
+
+void MetadataWritebackCache::restore_frozen_delta(const std::string &path,
+                                                  const FullMetaDelta &frozen,
+                                                  bool include_times) {
+  if (path.empty()) return;
+  const bool any_field =
+      (include_times && (frozen.has_times || frozen.has_ctime)) ||
+      frozen.has_mode || frozen.has_owner || !frozen.xattr_sets.empty() ||
+      !frozen.xattr_removes.empty();
+  if (!any_field) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  if (stopping_) return;
+  const uint64_t now = steady_now_ms();
+  const uint64_t cur_dep =
+      data_epochs_.count(path) ? data_epochs_.at(path) : 0ULL;
+  auto it = pending_.find(path);
+  if (it == pending_.end()) {
+    FullMetaDelta filtered;
+    if (include_times && frozen.has_times) {
+      filtered.has_times = true;
+      filtered.mtime_ms = frozen.mtime_ms;
+      filtered.atime_ms = frozen.atime_ms;
+      filtered.times_gen = frozen.times_gen;
+    }
+    if (include_times && frozen.has_ctime) {
+      filtered.has_ctime = true;
+      filtered.ctime_ms = frozen.ctime_ms;
+      filtered.ctime_gen = frozen.ctime_gen;
+    }
+    if (frozen.has_mode) {
+      filtered.has_mode = true;
+      filtered.mode = frozen.mode;
+      filtered.mode_gen = frozen.mode_gen;
+    }
+    if (frozen.has_owner) {
+      filtered.has_owner = true;
+      filtered.uid = frozen.uid;
+      filtered.gid = frozen.gid;
+      filtered.owner_gen = frozen.owner_gen;
+    }
+    filtered.xattr_sets = frozen.xattr_sets;
+    filtered.xattr_removes = frozen.xattr_removes;
+    filtered.xattr_gen = frozen.xattr_gen;
+    PendingDelta pd;
+    pd.est_bytes = estimate_delta_bytes(path, filtered);
+    pd.meta = std::move(filtered);
+    pd.generation = next_gen_++;
+    pd.data_epoch = cur_dep;
+    pd.due_ms = now;
+    entry_bytes_ += pd.est_bytes;
+    pending_.emplace(path, std::move(pd));
+  } else {
+    auto &dst = it->second.meta;
+    if (include_times && frozen.has_times) {
+      if (!dst.has_times || frozen.times_gen > dst.times_gen) {
+        const bool had_times = dst.has_times;
+        dst.has_times = true;
+        if (!had_times || frozen.mtime_ms >= 0) {
+          dst.mtime_ms = frozen.mtime_ms;
+        }
+        if (!had_times || frozen.atime_ms > 0) {
+          dst.atime_ms = frozen.atime_ms;
+        }
+        dst.times_gen = frozen.times_gen;
+      } else {
+        if (dst.mtime_ms < 0 && frozen.mtime_ms >= 0) {
+          dst.mtime_ms = frozen.mtime_ms;
+        }
+        if (dst.atime_ms <= 0 && frozen.atime_ms > 0) {
+          dst.atime_ms = frozen.atime_ms;
+        }
+      }
+    }
+    if (include_times && frozen.has_ctime &&
+        (!dst.has_ctime || frozen.ctime_gen > dst.ctime_gen)) {
+      dst.has_ctime = true;
+      dst.ctime_ms = frozen.ctime_ms;
+      dst.ctime_gen = frozen.ctime_gen;
+    }
+    if (frozen.has_mode && (!dst.has_mode || frozen.mode_gen > dst.mode_gen)) {
+      dst.has_mode = true;
+      dst.mode = frozen.mode;
+      dst.mode_gen = frozen.mode_gen;
+    }
+    if (frozen.has_owner &&
+        (!dst.has_owner || frozen.owner_gen > dst.owner_gen)) {
+      dst.has_owner = true;
+      dst.uid = frozen.uid;
+      dst.gid = frozen.gid;
+      dst.owner_gen = frozen.owner_gen;
+    }
+    for (const auto &kv : frozen.xattr_sets) {
+      if (dst.xattr_sets.find(kv.first) == dst.xattr_sets.end() &&
+          dst.xattr_removes.find(kv.first) == dst.xattr_removes.end()) {
+        dst.xattr_sets[kv.first] = kv.second;
+      }
+    }
+    for (const auto &rk : frozen.xattr_removes) {
+      if (dst.xattr_sets.find(rk) == dst.xattr_sets.end()) {
+        dst.xattr_removes.insert(rk);
+      }
+    }
+    const uint64_t old_est = it->second.est_bytes;
+    const uint64_t new_est = estimate_delta_bytes(path, dst);
+    entry_bytes_ = (entry_bytes_ >= old_est) ? (entry_bytes_ - old_est) : 0;
+    it->second.est_bytes = new_est;
+    entry_bytes_ += new_est;
+    it->second.data_epoch = cur_dep;
+    it->second.due_ms = std::min(it->second.due_ms, now);
+  }
+  cv_.notify_one();
+}
+
+bool MetadataWritebackCache::is_path_blocked_by_rename_locked(
+    const std::string &path) const {
+  auto matches_target = [&](const std::string &t, bool is_dir) -> bool {
+    if (t.empty()) return false;
+    if (path == t) return true;
+    if (!is_dir) return false;
+    std::string pfx = t;
+    while (pfx.size() > 1 && pfx.back() == '/') pfx.pop_back();
+    if (path == pfx) return true;
+    return path.size() > pfx.size() && path.compare(0, pfx.size(), pfx) == 0 &&
+           path[pfx.size()] == '/';
+  };
+  for (const auto &rb : active_renames_) {
+    if (matches_target(rb.src, rb.is_dir) || matches_target(rb.dst, rb.is_dir)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+int MetadataWritebackCache::drain_path(const std::string &path,
+                                       uint64_t timeout_ms) {
   std::unique_lock<std::mutex> lk(mu_);
   auto pit = pending_.find(path);
   if (pit != pending_.end()) {
     pit->second.due_ms = 0;
     cv_.notify_all();
   }
-  // P33-17: Bounded drain timeout (30s) prevents sustained network blips from
-  // hanging FUSE rename/unlink/fsync threads indefinitely while keeping the
-  // pending dirty delta safely queued for retry!
-  constexpr uint64_t kDrainPathTimeoutMs = 30000;
+  // P33-17: Bounded drain timeout (default 30s) prevents sustained network
+  // blips from hanging FUSE rename/unlink/fsync threads indefinitely while
+  // keeping the pending dirty delta safely queued for retry!
+  const uint64_t eff_timeout = (timeout_ms > 0) ? timeout_ms : 30000ULL;
   const bool drained = wait_done_cooperative_for(
-      done_cv_, lk, kDrainPathTimeoutMs, [&]() {
+      done_cv_, lk, eff_timeout, [&]() {
         return stopping_ ||
                (pending_.find(path) == pending_.end() &&
                 inflight_gen_.find(path) == inflight_gen_.end());
@@ -523,7 +771,8 @@ int MetadataWritebackCache::drain_path(const std::string &path) {
   return 0;
 }
 
-int MetadataWritebackCache::drain_prefix(const std::string &prefix) {
+int MetadataWritebackCache::drain_prefix(const std::string &prefix,
+                                         uint64_t timeout_ms) {
   if (prefix.empty()) return 0;
   std::string norm_p = prefix;
   while (norm_p.size() > 1 && norm_p.back() == '/') norm_p.pop_back();
@@ -546,8 +795,12 @@ int MetadataWritebackCache::drain_prefix(const std::string &prefix) {
     }
     return false;
   };
-  wait_done_cooperative(done_cv_, lk,
-                        [&]() { return stopping_ || !has_any_locked(); });
+  // P49 (P0-A10): Strictly bound drain_prefix() so a backend outage during
+  // rename_dir() can NEVER hold exclusive directory locks indefinitely!
+  const uint64_t eff_timeout = (timeout_ms > 0) ? timeout_ms : 30000ULL;
+  const bool drained = wait_done_cooperative_for(
+      done_cv_, lk, eff_timeout,
+      [&]() { return stopping_ || !has_any_locked(); });
   int first_err = 0;
   for (auto it = last_error_.begin(); it != last_error_.end();) {
     if (matches(it->first)) {
@@ -557,7 +810,111 @@ int MetadataWritebackCache::drain_prefix(const std::string &prefix) {
       ++it;
     }
   }
+  if (!drained) {
+    return (first_err < 0) ? first_err : -ETIMEDOUT;
+  }
   return first_err;
+}
+
+int MetadataWritebackCache::begin_rename(const std::string &src_path,
+                                         const std::string &dst_path,
+                                         bool is_dir, uint64_t timeout_ms) {
+  // P57 (N-P0-05): Drain BOTH src and dst (bounded) before installing the
+  // dual-path RenameBlock barrier so worker_loop never races remote rename!
+  int sr = is_dir ? drain_prefix(src_path, timeout_ms)
+                  : drain_path(src_path, timeout_ms);
+  if (sr < 0 && sr != -ENOENT) return sr;
+  if (!dst_path.empty() && dst_path != src_path) {
+    int dr = is_dir ? drain_prefix(dst_path, timeout_ms)
+                    : drain_path(dst_path, timeout_ms);
+    if (dr < 0 && dr != -ENOENT) return dr;
+  }
+  std::unique_lock<std::mutex> lk(mu_);
+  active_renames_.push_back(RenameBlock{src_path, dst_path, is_dir});
+  // Wait cooperatively for any newly started in-flight flush on src/dst.
+  const uint64_t eff_timeout = (timeout_ms > 0) ? timeout_ms : 30000ULL;
+  auto has_inflight = [&]() -> bool {
+    for (const auto &kv : inflight_gen_) {
+      if (is_path_blocked_by_rename_locked(kv.first)) return true;
+    }
+    return false;
+  };
+  (void)wait_done_cooperative_for(done_cv_, lk, eff_timeout, [&]() {
+    return stopping_ || !has_inflight();
+  });
+  return 0;
+}
+
+void MetadataWritebackCache::end_rename(const std::string &src_path,
+                                        const std::string &dst_path,
+                                        bool is_dir, bool succeeded,
+                                        bool uncertain) {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = active_renames_.begin(); it != active_renames_.end(); ++it) {
+      if (it->src == src_path && it->dst == dst_path && it->is_dir == is_dir) {
+        active_renames_.erase(it);
+        break;
+      }
+    }
+    if (!succeeded && uncertain) {
+      // Seal ALL fields (times/mode/owner/xattrs/dir_marker) for uncertain
+      // rename targets so stale pre-rename deltas cannot resurrect over either
+      // endpoint!
+      const uint64_t seal_gen = next_gen_++;
+      if (!src_path.empty()) uncertain_seal_gen_[src_path] = seal_gen;
+      if (!dst_path.empty()) uncertain_seal_gen_[dst_path] = seal_gen;
+    }
+  }
+  if (succeeded) {
+    if (is_dir) {
+      retire_prefix(dst_path);
+      relocate_prefix(src_path, dst_path);
+    } else {
+      retire_path(dst_path);
+      relocate_path(src_path, dst_path);
+    }
+  } else if (uncertain) {
+    if (is_dir) {
+      retire_prefix(src_path);
+      retire_prefix(dst_path);
+    } else {
+      (void)advance_data_epoch(src_path);
+      (void)advance_data_epoch(dst_path);
+    }
+  }
+  cv_.notify_all();
+}
+
+void MetadataWritebackCache::retire_prefix(const std::string &prefix) {
+  if (prefix.empty()) return;
+  std::string norm_p = prefix;
+  while (norm_p.size() > 1 && norm_p.back() == '/') norm_p.pop_back();
+  const std::string slash = norm_p + "/";
+  auto matches = [&](const std::string &p) -> bool {
+    return p == norm_p ||
+           (p.size() > slash.size() && p.compare(0, slash.size(), slash) == 0);
+  };
+  std::vector<std::string> targets;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto &kv : pending_) {
+      if (matches(kv.first)) targets.push_back(kv.first);
+    }
+    for (const auto &kv : inflight_gen_) {
+      if (matches(kv.first) &&
+          std::find(targets.begin(), targets.end(), kv.first) == targets.end()) {
+        targets.push_back(kv.first);
+      }
+    }
+  }
+  if (targets.empty()) {
+    retire_path(norm_p);
+    return;
+  }
+  for (const auto &t : targets) {
+    retire_path(t);
+  }
 }
 
 void MetadataWritebackCache::retire_path(const std::string &path) {
@@ -585,10 +942,18 @@ void MetadataWritebackCache::relocate_path(const std::string &old_path,
                                            const std::string &new_path) {
   if (old_path.empty() || new_path.empty() || old_path == new_path) return;
   std::unique_lock<std::mutex> lk(mu_);
-  // Wait cooperatively for any in-flight flush on old_path before relocating.
-  wait_done_cooperative(done_cv_, lk, [&]() {
+  // Wait cooperatively (bounded) for any in-flight flush on old_path.
+  (void)wait_done_cooperative_for(done_cv_, lk, 30000ULL, [&]() {
     return stopping_ || inflight_gen_.find(old_path) == inflight_gen_.end();
   });
+  // P49 (P0-A10): Preserve and advance data_epochs_ across path relocation!
+  auto de_it = data_epochs_.find(old_path);
+  if (de_it != data_epochs_.end()) {
+    uint64_t moved_ep = de_it->second;
+    data_epochs_.erase(de_it);
+    auto &dst_ep = data_epochs_[new_path];
+    dst_ep = std::max(dst_ep, moved_ep) + 1;
+  }
   auto pit = pending_.find(old_path);
   if (pit == pending_.end()) return;
   PendingDelta moved = std::move(pit->second);
@@ -600,6 +965,7 @@ void MetadataWritebackCache::relocate_path(const std::string &old_path,
                        ? (entry_bytes_ - moved.est_bytes)
                        : 0;
     moved.est_bytes = new_est;
+    moved.data_epoch = data_epochs_[new_path];
     entry_bytes_ += new_est;
     pending_.emplace(new_path, std::move(moved));
   } else {
@@ -611,6 +977,12 @@ void MetadataWritebackCache::relocate_path(const std::string &old_path,
       dm.mtime_ms = moved.meta.mtime_ms;
       dm.atime_ms = moved.meta.atime_ms;
       dm.times_gen = moved.meta.times_gen;
+    }
+    if (moved.meta.has_ctime &&
+        (!dm.has_ctime || moved.meta.ctime_gen > dm.ctime_gen)) {
+      dm.has_ctime = true;
+      dm.ctime_ms = moved.meta.ctime_ms;
+      dm.ctime_gen = moved.meta.ctime_gen;
     }
     if (moved.meta.has_mode &&
         (!dm.has_mode || moved.meta.mode_gen > dm.mode_gen)) {
@@ -727,12 +1099,31 @@ void MetadataWritebackCache::restore_after_failure_locked(
     // Selective field restore: restore ONLY fields not superseded by newer
     // pending mutations that arrived while the failed RPC was in flight.
     auto &dst = it->second.meta;
-    if (failed_meta.has_times &&
-        (!dst.has_times || failed_meta.times_gen > dst.times_gen)) {
-      dst.has_times = true;
-      dst.mtime_ms = failed_meta.mtime_ms;
-      dst.atime_ms = failed_meta.atime_ms;
-      dst.times_gen = failed_meta.times_gen;
+    if (failed_meta.has_times) {
+      if (!dst.has_times || failed_meta.times_gen > dst.times_gen) {
+        const bool had_times = dst.has_times;
+        dst.has_times = true;
+        if (!had_times || failed_meta.mtime_ms >= 0) {
+          dst.mtime_ms = failed_meta.mtime_ms;
+        }
+        if (!had_times || failed_meta.atime_ms > 0) {
+          dst.atime_ms = failed_meta.atime_ms;
+        }
+        dst.times_gen = failed_meta.times_gen;
+      } else {
+        if (dst.mtime_ms < 0 && failed_meta.mtime_ms >= 0) {
+          dst.mtime_ms = failed_meta.mtime_ms;
+        }
+        if (dst.atime_ms <= 0 && failed_meta.atime_ms > 0) {
+          dst.atime_ms = failed_meta.atime_ms;
+        }
+      }
+    }
+    if (failed_meta.has_ctime &&
+        (!dst.has_ctime || failed_meta.ctime_gen > dst.ctime_gen)) {
+      dst.has_ctime = true;
+      dst.ctime_ms = failed_meta.ctime_ms;
+      dst.ctime_gen = failed_meta.ctime_gen;
     }
     if (failed_meta.has_mode &&
         (!dst.has_mode || failed_meta.mode_gen > dst.mode_gen)) {
@@ -850,6 +1241,7 @@ void MetadataWritebackCache::worker_loop() {
     FullFlushFn full_cb;
     {
       std::unique_lock<std::mutex> lk(mu_);
+      uint64_t stop_blocked_since_ms = 0;
       while (true) {
         if (stopping_ &&
             (pending_.empty() ||
@@ -863,12 +1255,21 @@ void MetadataWritebackCache::worker_loop() {
             (entry_budget_bytes_ > 0 &&
              entry_bytes_ * 10ULL >= entry_budget_bytes_ * 8ULL);
         uint64_t earliest_due = UINT64_MAX;
+        bool any_blocked = false;
         for (auto it = pending_.begin(); it != pending_.end();) {
-          if (inflight_gen_.find(it->first) != inflight_gen_.end()) {
+          if (inflight_gen_.find(it->first) != inflight_gen_.end() ||
+              data_dirty_paths_.find(it->first) != data_dirty_paths_.end() ||
+              is_path_blocked_by_rename_locked(it->first)) {
+            any_blocked = true;
             ++it;
             continue;
           }
-          if (it->second.due_ms <= now || stopping_ || under_pressure) {
+          // P57 (N-P1-16): Under >=80% pressure, only flush fresh entries
+          // (retries == 0) early — never bypass exponential retry backoff on
+          // failing entries and spin-loop!
+          const bool pressure_eligible =
+              under_pressure && (it->second.retries == 0);
+          if (it->second.due_ms <= now || stopping_ || pressure_eligible) {
             if (!batch.empty() && !stopping_ &&
                 inflight_bytes_ + it->second.est_bytes >
                     inflight_budget_bytes_) {
@@ -898,8 +1299,25 @@ void MetadataWritebackCache::worker_loop() {
           full_cb = full_flush_fn_;
           break;
         }
-        if (earliest_due == UINT64_MAX) {
-          cv_.wait(lk, [&]() { return stopping_ || !pending_.empty(); });
+        // P63 (G63-P0-02): Avoid 100%-CPU busy-spin when pending_ contains
+        // entries blocked by data_dirty_paths_/active_renames_/inflight_gen_,
+        // and bound shutdown wait so stop()/destructor never hangs forever!
+        if (stopping_) {
+          if (inflight_gen_.empty()) {
+            if (stop_blocked_since_ms == 0) {
+              stop_blocked_since_ms = now;
+            } else if (now >= stop_blocked_since_ms &&
+                       (now - stop_blocked_since_ms) >= 1000ULL) {
+              return;
+            }
+          }
+          cv_.wait_for(lk, std::chrono::milliseconds(20));
+        } else if (earliest_due == UINT64_MAX) {
+          if (any_blocked) {
+            cv_.wait_for(lk, std::chrono::milliseconds(50));
+          } else {
+            cv_.wait(lk, [&]() { return stopping_ || !pending_.empty(); });
+          }
         } else {
           uint64_t wait_ms = (earliest_due > now) ? (earliest_due - now) : 1;
           cv_.wait_for(lk, std::chrono::milliseconds(wait_ms));
@@ -929,8 +1347,15 @@ void MetadataWritebackCache::worker_loop() {
       bool skip_entirely = false;
       {
         std::lock_guard<std::mutex> lk(mu_);
+        auto sit = uncertain_seal_gen_.find(job.path);
+        if (sit != uncertain_seal_gen_.end() && job.gen < sit->second) {
+          // P57 (N-P0-05): Uncertain rename barrier seals ALL pre-rename
+          // fields (times, mode, owner, xattrs, dir_marker) cleanly.
+          skip_entirely = true;
+        }
         auto dit = data_epochs_.find(job.path);
-        if (dit != data_epochs_.end() && dit->second != job.data_epoch) {
+        if (!skip_entirely && dit != data_epochs_.end() &&
+            dit->second != job.data_epoch) {
           eff_meta.has_times = false;
           eff_meta.has_dir_marker = false;
           if (!eff_meta.has_mode && !eff_meta.has_owner &&

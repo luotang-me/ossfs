@@ -48,6 +48,9 @@ struct RangeBuffer {
   PrefetchIOVector buffer;
   // Store token captured at acquire time to reject stale write cache.
   std::string token;
+  // P64 (G63-P0-12): Monotonic DiskCacheStore generation captured at acquire
+  // time so reopen_after_evict() with the same store_key rejects stale writes.
+  uint64_t store_generation = 0;
   // P35-4: Optional MemfdAlignedPool fallback metadata when FixedBlockMemoryPool
   // is temporarily saturated.
   bool from_memfd_pool = false;

@@ -26,6 +26,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "common/fast_init_probe.h"
 #include "common/hazard_cred.h"
@@ -67,6 +68,9 @@ struct OssStoreSharedState {
   mutable std::shared_mutex xattr_mu;
   std::unordered_map<std::string, std::map<std::string, std::string>>
       object_xattrs;
+  // P60 (N-P0-12): Tracks keys hydrated from persistent OSS xattr sidecars so
+  // native OssStore xattrs survive remounts without redundant remote GETs.
+  std::unordered_set<std::string> xattr_hydrated_keys;
   PrefixPreparationDeadlineQueue prefix_deadline_queue;
 };
 
@@ -102,6 +106,9 @@ class OssStore : public IObjStore {
 
   const ObjStoreOptions &get_options() const override {
     return opts_;
+  }
+  bool has_bucket_prefix() const override {
+    return !opts_.prefix.empty();
   }
 
   int head_object(std::string_view path, ObjHeaderMeta &meta) override;
@@ -248,6 +255,7 @@ class OssStore : public IObjStore {
                                    bool validate_components);
 
   void refresh_creds_if_expired();
+  int hydrate_xattrs_if_needed(const std::string &key);
 
   ObjStoreOptions opts_;
   std::unique_ptr<Client> oss_client_;

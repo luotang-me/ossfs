@@ -1333,7 +1333,8 @@ ssize_t OneDriveApi::ranged_get(const DriveItem &item, std::string url,
     uint64_t drift_total = 0;
     std::string bad_reason;
     int vr = validate_range_response(resp, offset, size, item.size,
-                                     &drift_total, &bad_reason);
+                                     &drift_total, &bad_reason,
+                                     /*require_content_range_on_206=*/false);
     if (vr < 0) {
       LOG_ERROR("onedrive invalid Range response for `: ` (status=`, off=`, len=`)",
                 item.id, bad_reason, resp.status, offset, size);
@@ -1393,7 +1394,8 @@ int OneDriveApi::resolve_download_url(const DriveItem &item, uint64_t offset,
     uint64_t bdrift = 0;
     std::string breason;
     int bvr = validate_range_response(bresp, offset, size, item.size, &bdrift,
-                                      &breason);
+                                      &breason,
+                                      /*require_content_range_on_206=*/false);
     if (bvr < 0) {
       LOG_ERROR("onedrive contentStream invalid Range response for `: `",
                 item.id, breason);
@@ -1449,7 +1451,8 @@ int OneDriveApi::resolve_download_url(const DriveItem &item, uint64_t offset,
   uint64_t ddrift = 0;
   std::string dreason;
   int dvr = validate_range_response(resp, offset, size, item.size, &ddrift,
-                                    &dreason);
+                                    &dreason,
+                                    /*require_content_range_on_206=*/false);
   if (dvr < 0) {
     LOG_ERROR("onedrive direct content invalid Range response for `: `",
               item.id, dreason);

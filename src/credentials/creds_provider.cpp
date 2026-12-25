@@ -31,6 +31,7 @@
 #include <unordered_set>
 
 #include "common/logger.h"
+#include "metric/metrics_server.h"
 #include "common/utils.h"
 #include "oss/clouddrive/cd_photon_http.h"
 #include "process_creds.h"
@@ -797,6 +798,7 @@ CredentialsProvider::CredentialsInfo CredentialsProvider::refresh_credentials(
   ObjCredentials new_creds;
   time_t new_expiration = 0;
   if (!fetch_creds_with_retry(new_creds, new_expiration)) {
+    Metric::record_cred_refresh_fail("credentials_provider");
     if (log_dedup_.should_log_failure("fetch_failed")) {
       LOG_WARN("credentials refresh failed to fetch credentials");
     }
@@ -807,6 +809,7 @@ CredentialsProvider::CredentialsInfo CredentialsProvider::refresh_credentials(
 
   if ((force || changed || current_expiration_ != new_expiration) &&
       !validator(new_creds)) {
+    Metric::record_cred_refresh_fail("credentials_validation");
     if (log_dedup_.should_log_failure("validation_failed")) {
       LOG_WARN("credentials refresh failed validation");
     }
@@ -846,10 +849,24 @@ CredentialsProvider::refresh_with_fixed_interval(CredentialsValidator validator,
   ObjCredentials new_creds;
   time_t new_expiration = 0;
   if (!fetch_creds_with_retry(new_creds, new_expiration)) {
+    Metric::record_cred_refresh_fail("credentials_fixed_interval");
+    if (log_dedup_.should_log_failure("fixed_fetch_failed")) {
+      LOG_WARN("credentials fixed-interval refresh failed to fetch credentials");
+    }
     return {nullptr, retry_strategy_->next_failure_interval_usec()};
   }
 
   const bool changed = creds_differ(current_creds_, new_creds);
+
+  // P53 (P2-22): Unchanged-credential short-circuit — skip redundant validator
+  // and generation publish churn when fetched credentials are identical.
+  if (!force && !changed && last_refresh_time_ > 0) {
+    last_refresh_time_ = time(nullptr);
+    retry_strategy_->on_success();
+    return {nullptr,
+            std::chrono::seconds(refresh_interval_sec_).count() * 1000000,
+            {new_expiration, generation_}};
+  }
 
   if ((force || changed) && !validator(new_creds)) {
     last_refresh_time_ = 0;
@@ -922,20 +939,42 @@ OidcIrsaConfig OidcIrsaCredentialsProvider::from_environment() {
   if (cfg.token_file.empty()) {
     cfg.token_file = env_str("ALIBABA_CLOUD_OIDC_TOKEN_FILE");
   }
+  if (cfg.token_file.empty()) {
+    cfg.token_file = env_str("VOLCENGINE_OIDC_TOKEN_FILE");
+  }
+  if (cfg.token_file.empty()) {
+    cfg.token_file = env_str("VOLC_OIDC_TOKEN_FILE");
+  }
   cfg.role_arn = env_str("AWS_ROLE_ARN");
   if (cfg.role_arn.empty()) {
     cfg.role_arn = env_str("ALIBABA_CLOUD_ROLE_ARN");
   }
+  if (cfg.role_arn.empty()) {
+    cfg.role_arn = env_str("VOLCENGINE_ROLE_TRN");
+  }
+  if (cfg.role_arn.empty()) {
+    cfg.role_arn = env_str("VOLC_ROLE_TRN");
+  }
   cfg.oidc_provider_arn = env_str("ALIBABA_CLOUD_OIDC_PROVIDER_ARN");
   std::string sess = env_str("AWS_ROLE_SESSION_NAME");
   if (sess.empty()) sess = env_str("ALIBABA_CLOUD_ROLE_SESSION_NAME");
+  if (sess.empty()) sess = env_str("VOLCENGINE_ROLE_SESSION_NAME");
   if (!sess.empty()) cfg.role_session_name = std::move(sess);
   cfg.sts_endpoint = env_str("AWS_STS_ENDPOINT");
   if (cfg.sts_endpoint.empty()) {
     cfg.sts_endpoint = env_str("ALIBABA_CLOUD_STS_ENDPOINT");
   }
-  if (cfg.sts_endpoint.empty() && !cfg.oidc_provider_arn.empty()) {
-    cfg.sts_endpoint = "https://sts.aliyuncs.com/";
+  if (cfg.sts_endpoint.empty()) {
+    cfg.sts_endpoint = env_str("VOLCENGINE_STS_ENDPOINT");
+  }
+  if (cfg.sts_endpoint.empty()) {
+    const bool is_volc_trn =
+        (!cfg.role_arn.empty() && cfg.role_arn.compare(0, 4, "trn:") == 0);
+    if (is_volc_trn) {
+      cfg.sts_endpoint = "https://sts.volcengineapi.com";
+    } else if (!cfg.oidc_provider_arn.empty()) {
+      cfg.sts_endpoint = "https://sts.aliyuncs.com/";
+    }
   }
   return cfg;
 }
@@ -984,11 +1023,14 @@ int OidcIrsaCredentialsProvider::parse_sts_response(const std::string &body,
     auto root = photon::SimpleDOM::parse_copy(body.c_str(), body.size(),
                                               photon::SimpleDOM::DOC_JSON);
     auto node = root;
-    if (root["AssumeRoleWithWebIdentityResponse"] &&
-        root["AssumeRoleWithWebIdentityResponse"]
-            ["AssumeRoleWithWebIdentityResult"] &&
-        root["AssumeRoleWithWebIdentityResponse"]
-            ["AssumeRoleWithWebIdentityResult"]["Credentials"]) {
+    if (root["Result"] && root["Result"]["Credentials"]) {
+      // P75 (G71-P1-05): Volcengine VKE/ECS AssumeRoleWithOIDC JSON envelope.
+      node = root["Result"]["Credentials"];
+    } else if (root["AssumeRoleWithWebIdentityResponse"] &&
+               root["AssumeRoleWithWebIdentityResponse"]
+                   ["AssumeRoleWithWebIdentityResult"] &&
+               root["AssumeRoleWithWebIdentityResponse"]
+                   ["AssumeRoleWithWebIdentityResult"]["Credentials"]) {
       node = root["AssumeRoleWithWebIdentityResponse"]
                  ["AssumeRoleWithWebIdentityResult"]["Credentials"];
     } else if (root["AssumeRoleWithOIDCResponse"] &&
@@ -997,10 +1039,14 @@ int OidcIrsaCredentialsProvider::parse_sts_response(const std::string &body,
     } else if (root["Credentials"]) {
       node = root["Credentials"];
     }
-    // Reject ambiguous alias collisions when both AWS and Alibaba secret/token
-    // keys are simultaneously present in the same Credentials object.
+    // Reject ambiguous alias collisions when multiple secret/token/expiration
+    // alias keys are simultaneously present in the same Credentials object.
     if (node["AccessKeySecret"] && node["SecretAccessKey"]) return -EINVAL;
-    if (node["SecurityToken"] && node["SessionToken"]) return -EINVAL;
+    int tok_aliases = (node["SecurityToken"] ? 1 : 0) +
+                      (node["SessionToken"] ? 1 : 0) +
+                      (node["Token"] ? 1 : 0);
+    if (tok_aliases > 1) return -EINVAL;
+    if (node["Expiration"] && node["ExpiredTime"]) return -EINVAL;
     auto ak = node["AccessKeyId"] ? node["AccessKeyId"].to_string_view()
                                   : std::string_view{};
     auto sk = node["AccessKeySecret"]
@@ -1012,9 +1058,12 @@ int OidcIrsaCredentialsProvider::parse_sts_response(const std::string &body,
                    ? node["SecurityToken"].to_string_view()
                    : (node["SessionToken"]
                           ? node["SessionToken"].to_string_view()
-                          : std::string_view{});
-    auto exp = node["Expiration"] ? node["Expiration"].to_string_view()
-                                  : std::string_view{};
+                          : (node["Token"] ? node["Token"].to_string_view()
+                                           : std::string_view{}));
+    auto exp = node["Expiration"]
+                   ? node["Expiration"].to_string_view()
+                   : (node["ExpiredTime"] ? node["ExpiredTime"].to_string_view()
+                                          : std::string_view{});
     if (ak.empty() || sk.empty()) return -EINVAL;
     out_creds->accessKeyId.assign(ak.data(), ak.size());
     out_creds->accessKeySecret.assign(sk.data(), sk.size());
@@ -1115,13 +1164,19 @@ int OidcIrsaCredentialsProvider::get_credentials(ObjCredentials &out_creds,
       }
       return out;
     };
+    const bool is_volc_trn =
+        (cfg_.role_arn.compare(0, 4, "trn:") == 0) ||
+        cfg_.sts_endpoint.find("volcengineapi.com") != std::string::npos;
     const bool is_alibaba_rrsa =
-        !cfg_.oidc_provider_arn.empty() ||
-        cfg_.sts_endpoint.find("aliyuncs.com") != std::string::npos;
+        !is_volc_trn &&
+        (!cfg_.oidc_provider_arn.empty() ||
+         cfg_.sts_endpoint.find("aliyuncs.com") != std::string::npos);
     const std::string endpoint =
         cfg_.sts_endpoint.empty()
-            ? (is_alibaba_rrsa ? "https://sts.aliyuncs.com/"
-                               : "https://sts.amazonaws.com/")
+            ? (is_volc_trn
+                   ? "https://sts.volcengineapi.com"
+                   : (is_alibaba_rrsa ? "https://sts.aliyuncs.com/"
+                                      : "https://sts.amazonaws.com/"))
             : cfg_.sts_endpoint;
     const std::string session_name =
         cfg_.role_session_name.empty() ? "ossfs2-oidc" : cfg_.role_session_name;
@@ -1132,7 +1187,12 @@ int OidcIrsaCredentialsProvider::get_credentials(ObjCredentials &out_creds,
         form.clear();
       }
     });
-    if (is_alibaba_rrsa) {
+    if (is_volc_trn) {
+      form = "Action=AssumeRoleWithOIDC&Version=2018-01-01";
+      form += "&RoleTrn=" + url_enc(cfg_.role_arn);
+      form += "&RoleSessionName=" + url_enc(session_name);
+      form += "&OIDCToken=" + url_enc(jwt);
+    } else if (is_alibaba_rrsa) {
       form = "Action=AssumeRoleWithOIDC&Version=2015-04-01&Format=JSON";
       form += "&RoleArn=" + url_enc(cfg_.role_arn);
       form += "&RoleSessionName=" + url_enc(session_name);
@@ -1188,6 +1248,12 @@ int OidcIrsaCredentialsProvider::get_credentials(ObjCredentials &out_creds,
         }
       });
       clouddrive::HttpResponse hresp;
+      DEFER({
+        if (!hresp.body.empty()) {
+          OPENSSL_cleanse(hresp.body.data(), hresp.body.size());
+          hresp.body.clear();
+        }
+      });
       int hr = transport->send(hreq, hresp);
       if (hr == 0 && hresp.ok()) {
         return parse_sts_response(hresp.body, &out_creds, &expiration);

@@ -614,8 +614,9 @@ TEST(ByteFuseTosFuseP24Test, P1_3_VirtioBridgeQosAndAsyncWorkerAdmission) {
   hdr.nodeid = 1;
   struct fuse_entry_out eout {};
   size_t olen = 0;
+  // P65 (G63-P0-27): MountpointQosController write-disable returns -ENOSPC.
   EXPECT_EQ(handler(hdr, mk_in.data(), mk_in.size(), &eout, sizeof(eout), &olen),
-            -EROFS);
+            -ENOSPC);
   qos.reset_all();
 
   // Verify acquire_single_async invokes callback via MountpointQosWorker.
@@ -1376,7 +1377,7 @@ TEST(ByteFuseTosFuseP26Test, P0_9_DirectBufferSinkOverflowReturnsEmsgsize) {
   clouddrive::DirectBufferSink sink(buf, sizeof(buf));
   EXPECT_EQ(sink.write("1234", 4), 4);
   EXPECT_EQ(sink.write("56789", 5), -EMSGSIZE);
-  EXPECT_EQ(sink.written(), 8u);
+  EXPECT_EQ(sink.written(), 4u);
 }
 
 TEST(ByteFuseTosFuseP26Test, P0_10_DiskCacheCrcSerializedConcurrentCompaction) {

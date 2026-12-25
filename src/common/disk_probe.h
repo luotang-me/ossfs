@@ -32,12 +32,15 @@ namespace OssFileSystem {
 struct DiskProbeResult {
   uint64_t total_bytes = 0;
   uint64_t avail_bytes = 0;
+  uint64_t total_inodes = 0;
+  uint64_t avail_inodes = 0;
   uint64_t dev_id = 0;
   unsigned long fs_magic = 0;
   bool is_fuse_fs = false;
   bool is_tmpfs = false;
   bool abnormal = false;
   bool from_cache = false;
+  bool mount_drifted = false;
 };
 
 // Isolated single-thread local disk space probe service (inspired by TosFuse
@@ -47,8 +50,9 @@ struct DiskProbeResult {
 // local filesystem can never freeze FUSE workers or unmount teardown.
 class DiskQuotaProbeService {
  public:
-  static constexpr uint64_t kConservativeFallbackAvailBytes =
-      10ULL * 1024 * 1024 * 1024;
+  // P49 (P0-A19, TosFuse utils/disk_quota.h:33): Fail CLOSED (0 bytes) when
+  // probing fails or times out so missing samples NEVER bypass headroom checks!
+  static constexpr uint64_t kConservativeFallbackAvailBytes = 0ULL;
 
   using ProbeFn = std::function<bool(const std::string &path, uint64_t *total,
                                      uint64_t *avail)>;
@@ -69,6 +73,15 @@ class DiskQuotaProbeService {
   DiskProbeResult probe(const std::string &dir_path,
                         bool force_refresh = false);
 
+  // P49 (P0-A19): Optional container/cgroup storage ceiling clamped onto both
+  // normal and fallback DiskProbeResult budgets (0 = unlimited).
+  void set_storage_limit_bytes(uint64_t limit_bytes) {
+    state_->storage_limit_bytes.store(limit_bytes, std::memory_order_release);
+  }
+  uint64_t storage_limit_bytes() const {
+    return state_->storage_limit_bytes.load(std::memory_order_acquire);
+  }
+
   // P30 (P1): Closes pinned O_DIRECTORY fds that have been idle longer than
   // `max_idle_ms` (off-lock) so long-running daemons don't pin unmounted dirs.
   size_t release_idle_fds(uint64_t max_idle_ms = 60000);
@@ -87,12 +100,15 @@ class DiskQuotaProbeService {
   struct CachedEntry {
     uint64_t total_bytes = 0;
     uint64_t avail_bytes = 0;
+    uint64_t total_inodes = 0;
+    uint64_t avail_inodes = 0;
     uint64_t updated_ms = 0;
     uint64_t io_started_ms = 0;
     uint64_t generation = 0;
     bool valid = false;
     bool last_ok = false;
     bool inflight = false;
+    bool mount_drifted = false;
     uint64_t dev_id = 0;
     unsigned long fs_magic = 0;
     int dir_fd = -1;
@@ -116,15 +132,19 @@ class DiskQuotaProbeService {
     std::unordered_map<std::string, CachedEntry> cache;
     std::unordered_map<uint64_t, std::string> dev_to_primary_key;
     std::deque<PendingReq> pending_queue;
+    std::vector<int> pending_close_fds;
     bool worker_busy = false;
     uint64_t worker_busy_since_ms = 0;
     std::string worker_busy_key;
     bool stopping = false;
     bool worker_exited = false;
 
+    static constexpr uint32_t kMaxEscapeThreads = 2;
+    std::atomic<uint32_t> active_escape_threads{0};
     std::atomic<uint64_t> abnormal_count{0};
     std::atomic<uint64_t> cache_hits{0};
     std::atomic<uint64_t> probe_runs{0};
+    std::atomic<uint64_t> storage_limit_bytes{0};
   };
 
   static bool is_abnormal_locked(const CachedEntry &e, uint64_t now_ms,
@@ -133,7 +153,10 @@ class DiskQuotaProbeService {
   static bool probe_with_pinned_fd(const std::string &path, int *pinned_fd,
                                    uint64_t *dev_id_out,
                                    unsigned long *fs_magic_out, uint64_t *total,
-                                   uint64_t *avail);
+                                   uint64_t *avail,
+                                   uint64_t *total_inodes_out = nullptr,
+                                   uint64_t *avail_inodes_out = nullptr,
+                                   bool *mount_drifted_out = nullptr);
   static void run_single_probe(const std::shared_ptr<State> &st,
                                const PendingReq &target, bool on_main_worker);
   static void worker_loop(std::shared_ptr<State> st);

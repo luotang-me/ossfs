@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <linux/futex.h>
+#include <pthread.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -33,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -224,8 +226,14 @@ class IdlePreuploadScheduler {
         num_threads > 0 ? num_threads : max_idle_workers_.load(std::memory_order_relaxed);
     n = std::clamp<uint32_t>(n, 1u, 16u);
     workers_.reserve(n);
-    for (uint32_t i = 0; i < n; ++i) {
-      workers_.emplace_back([this]() { worker_loop(); });
+    try {
+      for (uint32_t i = 0; i < n; ++i) {
+        workers_.emplace_back([this]() { worker_loop(); });
+      }
+    } catch (const std::system_error &) {
+      if (workers_.empty()) {
+        running_.store(false, std::memory_order_release);
+      }
     }
   }
 
@@ -268,8 +276,16 @@ class IdlePreuploadScheduler {
         uint32_t n = std::clamp<uint32_t>(
             max_idle_workers_.load(std::memory_order_relaxed), 1u, 16u);
         workers_.reserve(n);
-        for (uint32_t i = 0; i < n; ++i) {
-          workers_.emplace_back([this]() { worker_loop(); });
+        try {
+          for (uint32_t i = 0; i < n; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+          }
+        } catch (const std::system_error &) {
+          if (workers_.empty()) {
+            running_.store(false, std::memory_order_release);
+            skipped_before_io_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+          }
         }
       }
       // P26 (P0-11): Coalesce duplicate queued tasks for the same
@@ -370,6 +386,9 @@ class IdlePreuploadScheduler {
   }
 
   void worker_loop() {
+#ifdef __linux__
+    (void)::pthread_setname_np(::pthread_self(), "ossfs2-preupl");
+#endif
     ScopedIdleWorker idle_scope;
     while (running_.load(std::memory_order_acquire)) {
       uint32_t seq = signal_seq_.load(std::memory_order_acquire);

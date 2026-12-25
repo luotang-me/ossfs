@@ -17,6 +17,7 @@
 #pragma once
 
 #include <errno.h>
+#include <sys/types.h>
 
 #include <algorithm>
 #include <chrono>
@@ -97,6 +98,7 @@ class DaemonPool {
     std::string uds_path;
     bool hit_home = false;
     bool over_soft_limit = false;
+    bool already_existed = false;
   };
 
   struct Stats {
@@ -119,10 +121,8 @@ class DaemonPool {
     for (size_t i = 0; i < cfg_.pool_size; ++i) {
       DaemonSlot s;
       s.slot_id = i;
-      s.name = make_slot_name(i);
-      if (!cfg_.socket_dir.empty()) {
-        s.uds_path = cfg_.socket_dir + "/" + s.name + ".sock";
-      }
+      s.name = canonical_slot_name(i);
+      s.uds_path = canonical_slot_uds_path(cfg_.socket_dir, i);
       s.state = SlotState::kStopped;
       s.soft_mount_limit = cfg_.soft_mount_limit;
       s.hard_mount_limit = cfg_.hard_mount_limit;
@@ -160,6 +160,26 @@ class DaemonPool {
     return "unknown";
   }
 
+  // P74 (G71-P0-27): Canonical slot name and UDS path shared across monitor,
+  // controller, and daemon startup scripts (`<socket_dir>/ossfs2-slot-<id>.sock`).
+  static std::string canonical_slot_name(size_t slot_id) {
+    return "ossfs2-slot-" + std::to_string(slot_id);
+  }
+
+  static std::string canonical_slot_uds_path(const std::string &socket_dir,
+                                             size_t slot_id) {
+    if (socket_dir.empty()) return {};
+    std::string dir = socket_dir;
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    return dir + "/" + canonical_slot_name(slot_id) + ".sock";
+  }
+
+  std::string slot_uds_path(size_t slot_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot_id >= slots_.size()) return {};
+    return slots_[slot_id].uds_path;
+  }
+
   size_t pool_size() const {
     std::lock_guard<std::mutex> lk(mu_);
     return slots_.size();
@@ -186,6 +206,52 @@ class DaemonPool {
     slot.last_heartbeat_ms = ts;
     slot.excluded = false;
     if (generation_out) *generation_out = slot.generation;
+    return 0;
+  }
+
+  // P74 (G71-P0-27): Non-clobbering live-slot reconciliation for monitor poll
+  // loops. Updates `pid` and bumps `generation` ONLY when the slot is newly
+  // discovered or its daemon PID genuinely changed; NEVER bumps generation or
+  // overwrites `kFrozen` / `kDraining` / `excluded` on steady-state polls!
+  int reconcile_live_slot(uint32_t slot_id, pid_t real_pid, bool is_alive,
+                          uint64_t now_ms = 0) {
+    const uint64_t ts = (now_ms > 0) ? now_ms : steady_now_ms();
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot_id >= slots_.size()) return -EINVAL;
+    auto &slot = slots_[slot_id];
+    if (!is_alive) {
+      if (slot.state == SlotState::kRunning ||
+          slot.state == SlotState::kDraining) {
+        slot.state = SlotState::kUnhealthy;
+      }
+      return 0;
+    }
+    const int64_t pid_val = static_cast<int64_t>(real_pid);
+    const bool newly_discovered =
+        (slot.state == SlotState::kStopped || slot.generation == 0);
+    const bool pid_changed = (pid_val > 0 && slot.pid != pid_val);
+    if (newly_discovered || pid_changed) {
+      slot.generation = ++next_generation_;
+      if (pid_val > 0) slot.pid = pid_val;
+      if (slot.state == SlotState::kStopped ||
+          slot.state == SlotState::kUnhealthy) {
+        slot.state = SlotState::kRunning;
+      }
+    } else if (slot.state == SlotState::kUnhealthy) {
+      slot.state = SlotState::kRunning;
+    }
+    if (ts >= slot.last_heartbeat_ms) {
+      slot.last_heartbeat_ms = ts;
+    }
+    return 0;
+  }
+
+  // Reconciles observed active mount count for a slot (e.g. from
+  // MountRecordStore) without disturbing routing table entries.
+  int sync_slot_active_mounts(size_t slot_id, uint32_t observed_mounts) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot_id >= slots_.size()) return -EINVAL;
+    slots_[slot_id].active_mounts = observed_mounts;
     return 0;
   }
 
@@ -271,6 +337,26 @@ class DaemonPool {
     return newly_stale;
   }
 
+  bool is_mount_assigned(std::string_view mount_id) const {
+    if (mount_id.empty()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    return routes_.find(std::string(mount_id)) != routes_.end();
+  }
+
+  bool find_mount_slot(std::string_view mount_id, size_t *slot_id_out,
+                       std::string *uds_path_out = nullptr) const {
+    if (mount_id.empty()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = routes_.find(std::string(mount_id));
+    if (it == routes_.end()) return false;
+    const size_t sid = it->second.slot_id;
+    if (slot_id_out) *slot_id_out = sid;
+    if (uds_path_out && sid < slots_.size()) {
+      *uds_path_out = slots_[sid].uds_path;
+    }
+    return true;
+  }
+
   // Places `mount_id` for `client_id` using consistent-hash client-home
   // affinity + linear soft-limit failover.
   //   - Idempotent for an already-assigned `mount_id`.
@@ -302,6 +388,7 @@ class DaemonPool {
         out->uds_path = slot.uds_path;
         out->hit_home = (slot.slot_id == home);
         out->over_soft_limit = (slot.active_mounts > slot.soft_mount_limit);
+        out->already_existed = true;
       }
       return 0;
     }
@@ -357,6 +444,7 @@ class DaemonPool {
       out->uds_path = selected->uds_path;
       out->hit_home = hit_home;
       out->over_soft_limit = over_soft;
+      out->already_existed = false;
     }
     return 0;
   }
@@ -484,9 +572,7 @@ class DaemonPool {
   };
 
   static std::string make_slot_name(size_t index) {
-    std::string num = std::to_string(index);
-    if (num.size() < 2) num.insert(0, 1, '0');
-    return "daemon-" + num;
+    return canonical_slot_name(index);
   }
 
   static uint64_t steady_now_ms() {

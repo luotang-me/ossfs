@@ -41,7 +41,9 @@ inline std::string log_escaped(std::string_view raw) {
       out.append("\\r");
     } else if (c == '\t') {
       out.append("\\t");
-    } else if (c < 0x20 || c >= 0x7F) {
+    } else if (c < 0x20 || c == 0x7F) {
+      // P70 (G63-P2-04): Escape ASCII control bytes & DEL while preserving
+      // valid UTF-8 multibyte (e.g. CJK) paths intact in logs.
       char buf[8];
       int n = std::snprintf(buf, sizeof(buf), "\\x%02x",
                             static_cast<unsigned int>(c));

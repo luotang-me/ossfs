@@ -72,6 +72,10 @@ struct CloudDriveShared {
   std::shared_ptr<SparseReadCache> read_cache;
   std::shared_ptr<CloudProviderShared> provider_shared;
   std::shared_ptr<CloudDriveCrypt> crypt;
+  // P76 (G71-P1-28): Per-file envelope encryption fence & logical AccessPoint
+  // CIDR / UID-GID squash / readonly policy shared across per-vCPU stores.
+  std::shared_ptr<EnvelopeCryptManager> envelope_crypt;
+  std::shared_ptr<AccessPointAuth> access_point_auth;
   std::atomic<bool> fast_list_running{false};
   std::atomic<bool> offline_mode{false};
   std::atomic<bool> force_poll_requested{false};
@@ -416,6 +420,10 @@ class CloudDriveStore : public IObjStore {
     return opts_;
   }
   void set_prefetch_mount_id(uint64_t mount_id) override;
+  bool is_ssec_encrypted() const override {
+    return shared_ && shared_->config.provider == Provider::kS3 &&
+           shared_->config.s3_sse_mode == "sse-c";
+  }
 
   int head_object(std::string_view path, ObjHeaderMeta &meta) override;
 
@@ -430,6 +438,10 @@ class CloudDriveStore : public IObjStore {
   ssize_t put_object(std::string_view path, const struct iovec *iov, int iovcnt,
                      uint64_t *expected_crc64 = nullptr, mode_t mode = 0755,
                      std::string *etag = nullptr) override;
+  ssize_t put_object_excl(std::string_view path, const struct iovec *iov,
+                          int iovcnt, uint64_t *expected_crc64 = nullptr,
+                          mode_t mode = 0755,
+                          std::string *etag = nullptr) override;
 
   ssize_t put_object_from_fd(std::string_view path, int fd, off_t offset,
                              size_t count, uint64_t *expected_crc64 = nullptr,
@@ -573,13 +585,17 @@ class CloudDriveStore : public IObjStore {
   int create_hardlink(std::string_view src_path, std::string_view dst_path,
                       uint32_t *nlink_out = nullptr) override;
 
-  ssize_t append_object(std::string_view, const struct iovec *, int, off_t,
-                        uint64_t *, std::string *) override {
-    return -ENOTSUP;
-  }
+  ssize_t append_object(std::string_view path, const struct iovec *iov,
+                        int iovcnt, off_t position,
+                        uint64_t *expected_crc64 = nullptr,
+                        std::string *etag = nullptr) override;
 
   bool supports_multipart_upload_copy() const override {
     return shared_ && shared_->config.provider == Provider::kS3;
+  }
+  bool has_bucket_prefix() const override {
+    return shared_ && shared_->config.provider == Provider::kS3 &&
+           !shared_->config.s3_prefix.empty();
   }
   int init_multipart_upload(std::string_view path, void **context) override;
   ssize_t upload_part(void *context, const struct iovec *iov, int iovcnt,
@@ -687,12 +703,44 @@ class CloudDriveStore : public IObjStore {
   bool get_multipart_part_etag(void *context, int part_number,
                                std::string *etag_out) override;
 
+  // P76 (G71-P1-28): Accessors & policy hooks for EnvelopeCryptManager and
+  // AccessPointAuth.
+  std::shared_ptr<EnvelopeCryptManager> envelope_crypt_manager() const {
+    return shared_ ? shared_->envelope_crypt : nullptr;
+  }
+  std::shared_ptr<AccessPointAuth> access_point_auth() const {
+    return shared_ ? shared_->access_point_auth : nullptr;
+  }
+  void configure_access_point_policy(AccessPointAuth::Policy policy) {
+    if (!shared_) return;
+    if (!shared_->access_point_auth) {
+      shared_->access_point_auth = std::make_shared<AccessPointAuth>();
+    }
+    shared_->access_point_auth->reload_policy(std::move(policy));
+  }
+  AccessPointAuth::EffectiveIdentity authorize_access_point(
+      std::string_view client_ip, uint32_t uid, uint32_t gid) const {
+    if (shared_ && shared_->access_point_auth) {
+      return shared_->access_point_auth->authorize(client_ip, uid, gid);
+    }
+    AccessPointAuth::EffectiveIdentity d;
+    d.uid = uid;
+    d.gid = gid;
+    d.allowed = true;
+    d.readonly = false;
+    return d;
+  }
+
  private:
   std::string canonicalize_path(std::string_view path,
                                 bool *had_trailing_slash = nullptr) const;
   bool is_offline() const {
     return shared_->config.offline_fallback &&
            shared_->offline_mode.load(std::memory_order_acquire);
+  }
+  bool is_policy_readonly() const {
+    return shared_ && shared_->access_point_auth &&
+           shared_->access_point_auth->is_readonly_policy();
   }
   void note_network_result(int r) const;
   int resolve_lost_and_found_child(std::string_view name, DriveItem *out);
@@ -763,7 +811,7 @@ class CloudDriveStore : public IObjStore {
                                    const DriveItem &item);
   void sync_hardlink_peers_after_write(const std::string &written_norm,
                                        const DriveItem &written_item);
-  void refresh_hardlink_group_metadata(const std::string &group_id,
+  bool refresh_hardlink_group_metadata(const std::string &group_id,
                                        const std::vector<std::string> &peers);
   // Verifies a 100%-cached SparseReadCache entry against the remote file hash
   // (ModelScope Hub verify-before-publish pattern) before exposing it via

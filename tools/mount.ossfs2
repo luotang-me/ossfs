@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# P74 (G71-P0-33): Standard /usr/sbin/mount.ossfs2 helper for `mount -t ossfs2`
+# and /etc/fstab invocation. Cleanly normalizes standard mount(8) flags
+# (-n, -v, -f, -s, -r, -w, -i, -t <type>, multiple or missing -o) into
+# ossfs2's fstab invocation `<spec> <dir> -o <opts>`.
+set -euo pipefail
+
+BIN="${OSSFS2_BIN:-/usr/local/bin/ossfs2}"
+
+case "${1:-}" in
+  mount|upgrade|admin|kctl|monitor|controller|control-worker|-h|--help|-V|--version)
+    exec "$BIN" "$@"
+    ;;
+esac
+
+VERBOSE=0
+FAKE=0
+OPTS=""
+POSITIONAL=()
+
+append_opt() {
+  local val="$1"
+  [ -z "$val" ] && return 0
+  if [ -n "$OPTS" ]; then
+    # Guard against a lone trailing backslash escaping the separator comma.
+    local tmp="$OPTS" bs=0
+    while [ "${tmp%\\}" != "$tmp" ]; do
+      bs=$((bs + 1))
+      tmp="${tmp%\\}"
+    done
+    if [ $((bs % 2)) -eq 1 ]; then
+      OPTS="${OPTS}\\"
+    fi
+    OPTS="${OPTS},${val}"
+  else
+    OPTS="$val"
+  fi
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --)
+      shift
+      while [ $# -gt 0 ]; do
+        POSITIONAL+=("$1")
+        shift
+      done
+      break
+      ;;
+    -o)
+      if [ $# -lt 2 ]; then
+        echo "ERROR: mount.ossfs2: -o requires an argument" >&2
+        exit 2
+      fi
+      append_opt "$2"
+      shift 2
+      ;;
+    -o*)
+      append_opt "${1#-o}"
+      shift
+      ;;
+    -t)
+      if [ $# -lt 2 ]; then
+        echo "ERROR: mount.ossfs2: -t requires an argument" >&2
+        exit 2
+      fi
+      shift 2
+      ;;
+    -t*)
+      shift
+      ;;
+    -n|-s|-i)
+      shift
+      ;;
+    -v)
+      VERBOSE=1
+      shift
+      ;;
+    -f)
+      FAKE=1
+      shift
+      ;;
+    -r)
+      append_opt "ro"
+      shift
+      ;;
+    -w)
+      append_opt "rw"
+      shift
+      ;;
+    -[sfnvrwi]*)
+      # Bundled short mount(8) flags such as -nv or -fnv.
+      flags="${1#-}"
+      if [[ "$flags" =~ ^[sfnvrwi]+$ ]]; then
+        for ((i = 0; i < ${#flags}; i++)); do
+          ch="${flags:$i:1}"
+          case "$ch" in
+            v) VERBOSE=1 ;;
+            f) FAKE=1 ;;
+            r) append_opt "ro" ;;
+            w) append_opt "rw" ;;
+            s|n|i) ;;
+          esac
+        done
+        shift
+      else
+        echo "ERROR: mount.ossfs2: unsupported option '$1'" >&2
+        exit 2
+      fi
+      ;;
+    -*)
+      echo "ERROR: mount.ossfs2: unsupported option '$1'" >&2
+      exit 2
+      ;;
+    *)
+      POSITIONAL+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ "${#POSITIONAL[@]}" -ne 2 ]; then
+  echo "Usage: mount.ossfs2 <source> <mountpoint> [-sfnvrw] [-o <options>]" >&2
+  exit 2
+fi
+
+SPEC="${POSITIONAL[0]}"
+DIR="${POSITIONAL[1]}"
+
+if [ "$VERBOSE" = "1" ]; then
+  echo "mount.ossfs2: exec ${BIN} ${SPEC} ${DIR} -o <options>" >&2
+fi
+
+if [ "$FAKE" = "1" ] || [ "${OSSFS2_DRY_RUN:-0}" = "1" ]; then
+  echo "DRY_RUN mount.ossfs2 bin=${BIN} spec=${SPEC} dir=${DIR} opts=${OPTS} verbose=${VERBOSE}"
+  exit 0
+fi
+
+exec "$BIN" "$SPEC" "$DIR" -o "$OPTS"

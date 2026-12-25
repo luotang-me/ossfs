@@ -56,6 +56,14 @@ struct PhotonTransportOptions {
   uint64_t connection_idle_expiration_us = 0;
   std::string user_agent;
   std::string proxy;
+  // P67 (G63-P1-05): Comma-separated host/CIDR bypass list for CURLOPT_NOPROXY
+  // (always merges IMDS/loopback defaults `169.254.169.254,localhost,127.0.0.1`).
+  std::string no_proxy;
+  // P67 (G63-P1-05): Configurable TCP keepalive timings (seconds) & metadata
+  // low-speed stall enforcement.
+  long tcp_keepidle_sec = 30;
+  long tcp_keepintvl_sec = 15;
+  bool apply_low_speed_to_metadata = true;
   // Verify the server certificate chain against ca_file (defaults to
   // $SSL_CERT_FILE). Disable only for local testing.
   bool verify_peer = true;
@@ -111,6 +119,11 @@ struct PhotonTransportOptions {
   // P39-1: Configurable DNS cache TTL in seconds (passed to libcurl
   // CURLOPT_DNS_CACHE_TIMEOUT; default 60s).
   uint64_t dns_cache_timeout_sec = 60;
+  // P78 (G71-P2-02): Mount context for slow-request logs and optional
+  // server-side latency warning threshold (x-tos/x-oss-server-time, in us;
+  // 0 = disabled).
+  std::string mount_id;
+  uint64_t server_slow_warn_us = 0;
 };
 
 // Parses a comma/whitespace-separated list of local IPv4/IPv6 source addresses.

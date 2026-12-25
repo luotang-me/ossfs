@@ -18,7 +18,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -27,21 +29,84 @@
 #include <cstring>
 #include <limits>
 
+#include "common/crc32_lut.h"
+#include "common/logger.h"
+
 namespace OssFileSystem {
 
 namespace p32_crc {
 uint32_t crc32_ieee(const void *data, size_t len) {
-  const auto *p = static_cast<const uint8_t *>(data);
-  uint32_t crc = 0xFFFFFFFFu;
-  for (size_t i = 0; i < len; ++i) {
-    crc ^= p[i];
-    for (int b = 0; b < 8; ++b) {
-      crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-  }
-  return ~crc;
+  return crc32_lut::crc32_ieee(data, len);
 }
 }  // namespace p32_crc
+
+namespace {
+// P71 (G71-P0-12): Materialize dense physical backing blocks via fallocate /
+// posix_fallocate before MAP_SHARED access so full tmpfs/disk fails cleanly
+// with -ENOSPC/-EDQUOT instead of raising SIGBUS on page faults. Never falls
+// back to sparse ftruncate(); only uses dense pwrite() when fallocate returns
+// EOPNOTSUPP/EINVAL/ENOSYS (preserving existing bytes in [0, preserve_upto)).
+int materialize_node_table_range(int fd, size_t offset, size_t len,
+                                 size_t preserve_upto) {
+  if (fd < 0 || len == 0) return 0;
+#ifdef __linux__
+  int r = 0;
+  do {
+    r = ::fallocate(fd, 0, static_cast<off_t>(offset),
+                    static_cast<off_t>(len));
+  } while (r < 0 && errno == EINTR);
+  if (r == 0) return 0;
+  int ferr = errno;
+  if (ferr == ENOSPC || ferr == EDQUOT) return -ferr;
+  if (ferr != EOPNOTSUPP && ferr != ENOSYS && ferr != EINVAL) return -ferr;
+#endif
+  int pr = ::posix_fallocate(fd, static_cast<off_t>(offset),
+                             static_cast<off_t>(len));
+  if (pr == 0) return 0;
+  if (pr == ENOSPC || pr == EDQUOT) return -pr;
+  if (pr != EOPNOTSUPP && pr != EINVAL && pr != ENOSYS) return -pr;
+
+  // Dense write materialization fallback strictly for filesystems without
+  // fallocate support.
+  static constexpr size_t kChunk = 65536;
+  uint8_t buf[kChunk];
+  size_t pos = offset;
+  const size_t end = offset + len;
+  while (pos < end) {
+    const size_t step = std::min(kChunk, end - pos);
+    if (pos < preserve_upto) {
+      const size_t exist_n = std::min(step, preserve_upto - pos);
+      std::memset(buf, 0, step);
+      size_t got = 0;
+      while (got < exist_n) {
+        ssize_t rn = ::pread(fd, buf + got, exist_n - got,
+                             static_cast<off_t>(pos + got));
+        if (rn < 0) {
+          if (errno == EINTR) continue;
+          return -errno;
+        }
+        if (rn == 0) break;
+        got += static_cast<size_t>(rn);
+      }
+    } else {
+      std::memset(buf, 0, step);
+    }
+    size_t written = 0;
+    while (written < step) {
+      ssize_t wn = ::pwrite(fd, buf + written, step - written,
+                            static_cast<off_t>(pos + written));
+      if (wn < 0) {
+        if (errno == EINTR) continue;
+        return -errno;
+      }
+      if (wn == 0) return -ENOSPC;
+      written += static_cast<size_t>(wn);
+    }
+    pos += step;
+  }
+  return 0;
+}
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // ThreeTierNamePool
@@ -375,9 +440,22 @@ int MmapNodeTable::open_or_recover(const std::string &table_path,
           sizeof(NodeSlotAB)) {
     return -EOVERFLOW;
   }
+  // P71 (G71-P0-12): Cap VA reservation against RLIMIT_DATA / 2 (matching
+  // MmapFlatTable) so strict container RLIMIT_DATA does not fail mmap startup.
+  struct rlimit rlim {};
+  size_t rlimit_cap = std::numeric_limits<size_t>::max();
+  if (::getrlimit(RLIMIT_DATA, &rlim) == 0 &&
+      rlim.rlim_cur != RLIM_INFINITY && rlim.rlim_cur > 0) {
+    rlimit_cap = std::max<size_t>(
+        header_region_bytes_ + initial_slots * sizeof(NodeSlotAB),
+        static_cast<size_t>(rlim.rlim_cur / 2ULL));
+  }
   reserve_bytes_ = align_up(
-      std::max<size_t>(max_reserve_bytes,
-                       header_region_bytes_ + initial_slots * sizeof(NodeSlotAB)),
+      std::min<size_t>(
+          rlimit_cap,
+          std::max<size_t>(max_reserve_bytes,
+                           header_region_bytes_ +
+                               initial_slots * sizeof(NodeSlotAB))),
       page_size_);
 
   fd_ = ::open(table_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
@@ -393,6 +471,14 @@ int MmapNodeTable::open_or_recover(const std::string &table_path,
     return err;
   }
 
+  // P71 (G71-P0-12): Single-writer flock fence preventing concurrent daemons
+  // from corrupting the same table_path.
+  if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+    int err = (errno == EWOULDBLOCK) ? -EAGAIN : -errno;
+    close_locked();
+    return err;
+  }
+
   const size_t cur_sz = static_cast<size_t>(std::max<off_t>(0, st.st_size));
   const size_t min_bytes = align_up(
       header_region_bytes_ +
@@ -400,6 +486,10 @@ int MmapNodeTable::open_or_recover(const std::string &table_path,
       page_size_);
 
   SuperHeader chosen{};
+  SuperHeaderExt chosen_ext{};
+  bool has_persisted_va = false;
+  bool need_repair_backup_hdr = false;
+  bool chosen_was_a = true;
   bool recovering_existing = false;
   if (cur_sz > 0) {
     // P47-2: Pre-read dual headers BEFORE modifying or mapping an existing
@@ -443,31 +533,43 @@ int MmapNodeTable::open_or_recover(const std::string &table_path,
     }
     const bool use_a = (va_ok && (!vb_ok || ha.seq >= hb.seq));
     chosen = use_a ? ha : hb;
+    chosen_was_a = use_a;
+    need_repair_backup_hdr = (va_ok != vb_ok);
     SuperHeaderExt ext{};
     std::memcpy(&ext, (use_a ? raw_a : raw_b) + kSuperHeaderExtOffset, sizeof(ext));
     if (ext.ext_magic == SuperHeaderExt::kExtMagic &&
         ext.ext_version == SuperHeaderExt::kExtVersion &&
         ext.crc32 == ext.compute_crc() && ext.reserved_va_bytes > 0) {
-      reserve_bytes_ = align_up(
-          std::max<size_t>(reserve_bytes_,
-                           static_cast<size_t>(ext.reserved_va_bytes)),
-          page_size_);
+      chosen_ext = ext;
+      has_persisted_va = true;
     }
     recovering_existing = true;
   }
 
   size_t target_bytes =
       recovering_existing ? align_up(cur_sz, page_size_) : min_bytes;
-  if (target_bytes > reserve_bytes_) {
-    reserve_bytes_ = align_up(target_bytes * 2, page_size_);
+  if (has_persisted_va) {
+    const size_t persisted_va = align_up(
+        std::min<size_t>(rlimit_cap,
+                         static_cast<size_t>(chosen_ext.reserved_va_bytes)),
+        page_size_);
+    if (persisted_va >= target_bytes) {
+      reserve_bytes_ = persisted_va;
+    }
   }
-  if (cur_sz < target_bytes) {
-    if (::posix_fallocate(fd_, 0, static_cast<off_t>(target_bytes)) != 0) {
-      if (::ftruncate(fd_, static_cast<off_t>(target_bytes)) != 0) {
-        int err = -errno;
-        close_locked();
-        return err;
-      }
+  if (target_bytes > reserve_bytes_) {
+    reserve_bytes_ =
+        align_up(std::min<size_t>(rlimit_cap, target_bytes * 2), page_size_);
+    if (reserve_bytes_ < target_bytes) reserve_bytes_ = target_bytes;
+  }
+  // P71 (G71-P0-12): ALWAYS materialize the full mapped extent (even when
+  // cur_sz >= target_bytes) so pre-existing sparse holes can never SIGBUS, and
+  // NEVER fall back to sparse ftruncate() on ENOSPC/EDQUOT!
+  {
+    int mr = materialize_node_table_range(fd_, 0, target_bytes, cur_sz);
+    if (mr != 0) {
+      close_locked();
+      return mr;
     }
   }
 
@@ -507,7 +609,35 @@ int MmapNodeTable::open_or_recover(const std::string &table_path,
     next_nodeid_ = std::max<uint64_t>(2, chosen.next_nodeid);
     checkpoint_lsn_ = chosen.checkpoint_lsn;
     current_lsn_ = checkpoint_lsn_;
+    if (need_repair_backup_hdr) {
+      // P71 (G71-P0-12): Immediately repair torn/corrupt backup super-header
+      // slot + msync so both A and B slots are durable and valid.
+      const size_t bad_off = chosen_was_a ? kHeaderSlotBytes : 0u;
+      SuperHeaderExt rep_ext{};
+      if (has_persisted_va) {
+        rep_ext = chosen_ext;
+      } else {
+        rep_ext.reserved_va_bytes = static_cast<uint64_t>(reserve_bytes_);
+        rep_ext.crc32 = rep_ext.compute_crc();
+      }
+      auto *dst_hdr = reinterpret_cast<SuperHeader *>(base_ + bad_off);
+      __atomic_store_n(&dst_hdr->seq, 0ULL, __ATOMIC_SEQ_CST);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      SuperHeader staged = chosen;
+      staged.seq = 0;
+      std::memcpy(base_ + bad_off, &staged, sizeof(staged));
+      std::memcpy(base_ + bad_off + kSuperHeaderExtOffset, &rep_ext,
+                  sizeof(rep_ext));
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      __atomic_store_n(&dst_hdr->seq, chosen.seq, __ATOMIC_RELEASE);
+      (void)::msync(base_ + bad_off, kHeaderSlotBytes, MS_SYNC);
+    }
     rebuild_in_memory_index_locked();
+    LOG_DEBUG(
+        "MmapNodeTable reloaded ` (slots=`, active=`, reserve_bytes=`, "
+        "checkpoint_lsn=`, repaired_backup=`)",
+        table_path_, slot_capacity_, active_slots_, reserve_bytes_,
+        checkpoint_lsn_, need_repair_backup_hdr ? 1 : 0);
   } else {
     header_seq_ = 0;
     next_nodeid_ = 2;
@@ -576,6 +706,10 @@ int MmapNodeTable::upsert_node(const NodeRecord &rec, bool sync_wal) {
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (!base_ || fd_ < 0) return -EBADF;
+    // P55 (P3-09): Prevent resurrecting permanently deleted nodeids.
+    if (deleted_nodeids_.count(rec.nodeid) > 0) {
+      return -ESTALE;
+    }
     if (nodeid_to_slot_.find(rec.nodeid) == nodeid_to_slot_.end() &&
         free_slots_.empty()) {
       int gr = grow_locked(slot_capacity_ + 64);
@@ -677,10 +811,22 @@ int MmapNodeTable::record_fuse_done(uint64_t fuse_unique, uint32_t opcode,
   return wr;
 }
 
-int MmapNodeTable::checkpoint() {
+int MmapNodeTable::checkpoint(uint64_t deadline_ms) {
+  const auto steady_now_ms = []() -> uint64_t {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  };
+  const uint64_t deadline_at_ms =
+      (deadline_ms > 0) ? (steady_now_ms() + deadline_ms) : 0;
+  auto deadline_exceeded = [&]() -> bool {
+    return deadline_at_ms > 0 && steady_now_ms() >= deadline_at_ms;
+  };
   std::lock_guard<std::mutex> wlk(wal_io_mu_);
   std::lock_guard<std::mutex> lk(mu_);
   if (!base_ || fd_ < 0) return -EBADF;
+  if (deadline_exceeded()) return -ETIMEDOUT;
 
   // P47-2: Crash-safe checkpoint ordering:
   //   1. msync(MS_SYNC) all slot data pages first so live A/B slot copies are
@@ -693,10 +839,21 @@ int MmapNodeTable::checkpoint() {
   // This guarantees a crash at ANY point can never advance checkpoint_lsn past
   // uncompacted long filenames or lose active oplog entries.
   if (mapped_bytes_ > header_region_bytes_) {
+    const auto t0 = std::chrono::steady_clock::now();
     if (::msync(base_ + header_region_bytes_,
                 mapped_bytes_ - header_region_bytes_, MS_SYNC) != 0) {
       return -errno;
     }
+    const uint64_t ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count());
+    if (ms >= 100) {
+      slow_sync_warnings_.fetch_add(1, std::memory_order_relaxed);
+      LOG_WARN("MmapNodeTable checkpoint msync took `ms (` bytes)", ms,
+               mapped_bytes_ - header_region_bytes_);
+    }
+    if (deadline_exceeded()) return -ETIMEDOUT;
   }
 
   const uint64_t sync_lsn =
@@ -805,6 +962,13 @@ int MmapNodeTable::checkpoint() {
   checkpoint_lsn_ = sync_lsn;
   int cr = commit_super_header_locked();
   if (cr != 0) return cr;
+  // P68 (G63-P1-18): Only recycle tombstoned slots back to free_slots_ AFTER
+  // msync + compacted WAL + SuperHeader checkpoint durability completes!
+  if (!unflushed_tombstone_slots_.empty()) {
+    free_slots_.insert(free_slots_.end(), unflushed_tombstone_slots_.begin(),
+                       unflushed_tombstone_slots_.end());
+    unflushed_tombstone_slots_.clear();
+  }
   checkpoints_++;
   return 0;
 }
@@ -915,9 +1079,9 @@ size_t MmapNodeTable::reclaim_free_pages(size_t max_reclaim_bytes,
                                   POSIX_FADV_DONTNEED)
                 : -1;
 #else
-    int fr = -1;
+    int fr = ok ? 0 : -1;
 #endif
-    if (ok && (mr == 0 || fr == 0)) {
+    if (ok && mr == 0 && fr == 0) {
       reclaimed_bytes += span_bytes;
       reclaimed_pages += span_pages;
     } else {
@@ -1042,10 +1206,21 @@ void MmapNodeTable::write_slot_ab_locked(size_t idx, const NodeSlot &in_next) {
     target = w ^ 1;
   }
   NodeSlot next = in_next;
-  next.slot_seq = cur_seq + 1;
+  const uint64_t final_seq = cur_seq + 1;
+  next.slot_seq = final_seq;
   next.crc32 = next.compute_crc();
-  ab->copies[target] = next;
+  // P50 (P0-A17): Tear-safe A/B slot publish (ARM64 + SIGKILL safe):
+  // 1. Invalidate target copy's `slot_seq = 0` with seq_cst barrier first.
+  // 2. Write payload bytes with `slot_seq = 0`.
+  // 3. Publish `final_seq` last with release ordering so a torn write is
+  //    guaranteed to fail validation and fall back to the intact sibling copy.
+  NodeSlot *dst = &ab->copies[target];
+  __atomic_store_n(&dst->slot_seq, 0ULL, __ATOMIC_SEQ_CST);
+  NodeSlot staged = next;
+  staged.slot_seq = 0;
+  std::memcpy(dst, &staged, sizeof(NodeSlot));
   std::atomic_thread_fence(std::memory_order_release);
+  __atomic_store_n(&dst->slot_seq, final_seq, __ATOMIC_RELEASE);
 }
 
 int MmapNodeTable::grow_locked(size_t min_slots) {
@@ -1060,13 +1235,29 @@ int MmapNodeTable::grow_locked(size_t min_slots) {
       align_up(header_region_bytes_ + new_cap * sizeof(NodeSlotAB), page_size_);
   if (new_bytes <= mapped_bytes_) return 0;
 
+  // P50 (P0-A17): Pre-reserve free_slots_ BEFORE mutating file/mmap so an OOM
+  // during vector growth can never desynchronize `slot_capacity_` & `free_slots_`.
+  const size_t target_slot_cap =
+      (new_bytes - header_region_bytes_) / sizeof(NodeSlotAB);
+  if (target_slot_cap > slot_capacity_) {
+    try {
+      free_slots_.reserve(free_slots_.size() +
+                          (target_slot_cap - slot_capacity_));
+    } catch (const std::bad_alloc &) {
+      return -ENOMEM;
+    }
+  }
+
   const size_t old_mapped = mapped_bytes_;
-  if (::posix_fallocate(fd_, static_cast<off_t>(old_mapped),
-                        static_cast<off_t>(new_bytes - old_mapped)) != 0) {
-    if (::ftruncate(fd_, static_cast<off_t>(new_bytes)) != 0) {
-      int err = -errno;
+  {
+    // P71 (G71-P0-12): Materialize new extent densely (never sparse ftruncate
+    // fallback on ENOSPC/EDQUOT) and roll back fd_ size on any failure.
+    int mr = materialize_node_table_range(fd_, old_mapped,
+                                          new_bytes - old_mapped,
+                                          /*preserve_upto=*/0);
+    if (mr != 0) {
       (void)::ftruncate(fd_, static_cast<off_t>(old_mapped));
-      return err;
+      return mr;
     }
   }
 
@@ -1137,8 +1328,17 @@ int MmapNodeTable::commit_super_header_locked() {
   ext.reserved_va_bytes = static_cast<uint64_t>(reserve_bytes_);
   ext.crc32 = ext.compute_crc();
   const size_t off = (header_seq_ & 1ULL) ? 0 : kHeaderSlotBytes;
-  std::memcpy(base_ + off, &hdr, sizeof(hdr));
+  // P71 (G71-P0-12): Tear-safe dual-header publish — pre-zero seq=0 with
+  // seq_cst fence, write payload with seq=0, seq_cst fence, publish seq last.
+  auto *dst_hdr = reinterpret_cast<SuperHeader *>(base_ + off);
+  __atomic_store_n(&dst_hdr->seq, 0ULL, __ATOMIC_SEQ_CST);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  SuperHeader staged = hdr;
+  staged.seq = 0;
+  std::memcpy(base_ + off, &staged, sizeof(staged));
   std::memcpy(base_ + off + kSuperHeaderExtOffset, &ext, sizeof(ext));
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  __atomic_store_n(&dst_hdr->seq, hdr.seq, __ATOMIC_RELEASE);
   if (::msync(base_ + off, kHeaderSlotBytes, MS_SYNC) != 0) {
     return -errno;
   }
@@ -1173,6 +1373,14 @@ void MmapNodeTable::rebuild_in_memory_index_locked() {
         active_slots_++;
         if (s.nodeid >= next_nodeid_) next_nodeid_ = s.nodeid + 1;
         continue;
+      }
+      // P57 (N-P0-11) + P71 (G71-P0-12): Recover persisted Deleted tombstones
+      // across restart with unified 524,288 cap matching runtime apply_remove.
+      if ((s.flags & kFlagDeleted) != 0 && s.nodeid != 0) {
+        if (deleted_nodeids_.size() < 524288u) {
+          deleted_nodeids_.insert(s.nodeid);
+        }
+        if (s.nodeid >= next_nodeid_) next_nodeid_ = s.nodeid + 1;
       }
     }
     free_slots_.push_back(i);
@@ -1235,10 +1443,16 @@ void MmapNodeTable::apply_remove_locked(uint64_t nodeid) {
                                   existing.name_len};
   if (old_h.valid()) name_pool_.free(old_h);
   NodeSlot tombstone{};
-  tombstone.flags = 0;
+  tombstone.nodeid = nodeid;
+  tombstone.flags = kFlagDeleted;
   write_slot_ab_locked(idx, tombstone);
   nodeid_to_slot_.erase(it);
-  free_slots_.push_back(idx);
+  // P55 (P3-09) + P68 (G63-P1-18): Allow tombstoned nodeid set to grow beyond
+  // 65k (up to 524,288) and defer slot reuse until sync_and_checkpoint()!
+  if (deleted_nodeids_.size() < 524288u) {
+    deleted_nodeids_.insert(nodeid);
+  }
+  unflushed_tombstone_slots_.push_back(idx);
   if (pending_reclaim_set_.insert(idx).second) {
     pending_reclaim_slots_.push_back(idx);
   }
@@ -1378,11 +1592,18 @@ void MmapNodeTable::replay_wal_locked() {
 }
 
 void MmapNodeTable::close_locked() {
+  if (base_ != nullptr || fd_ >= 0) {
+    LOG_DEBUG(
+        "MmapNodeTable destroy/close ` (mapped_bytes=`, reserve_bytes=`, "
+        "active_slots=`)",
+        table_path_, mapped_bytes_, reserve_bytes_, active_slots_);
+  }
   if (base_ != nullptr) {
     ::munmap(base_, reserve_bytes_);
     base_ = nullptr;
   }
   if (fd_ >= 0) {
+    (void)::flock(fd_, LOCK_UN);
     ::close(fd_);
     fd_ = -1;
   }

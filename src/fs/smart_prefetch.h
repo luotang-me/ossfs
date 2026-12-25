@@ -22,10 +22,12 @@
 #include <cstring>
 #include <functional>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace OssFileSystem {
@@ -215,9 +217,13 @@ class SharedPrefetchPool {
   }
 
   void set_max_spilled_entries(size_t max_entries) {
-    std::lock_guard<std::mutex> lk(mu_);
-    max_spilled_entries_ = max_entries;
-    trim_spilled_locked();
+    std::vector<SpillDel> trimmed_dels;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      max_spilled_entries_ = max_entries;
+      trim_spilled_locked(&trimmed_dels);
+    }
+    run_spill_deletes_unlocked(trimmed_dels);
   }
 
   uint64_t budget_bytes() const {
@@ -734,6 +740,7 @@ class SharedPrefetchPool {
                                   c.key.object_epoch, *c.data)
                     : c.legacy_cb(c.key.path, c.key.offset, *c.data);
       bool cleanup_orphan = false;
+      std::vector<SpillDel> trimmed_dels;
       {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = index_.find(c.key);
@@ -763,7 +770,8 @@ class SharedPrefetchPool {
         if (still_eligible) {
           PrefetchBlockKey spilled_key = it->second.it->key;
           remove_locked(it->second);
-          record_spilled_key_locked(spilled_key);
+          record_spilled_key_locked(spilled_key, &trimmed_dels,
+                                    c.legacy_del_cb);
           idle_demotions_to_spill_.fetch_add(1, std::memory_order_relaxed);
           demoted++;
         } else {
@@ -773,6 +781,7 @@ class SharedPrefetchPool {
           cleanup_orphan = true;
         }
       }
+      run_spill_deletes_unlocked(trimmed_dels);
       if (cleanup_orphan) {
         if (c.scoped_del_cb) {
           c.scoped_del_cb(c.key.mount_id, c.key.path, c.key.offset,
@@ -787,28 +796,56 @@ class SharedPrefetchPool {
   }
 
   size_t invalidate_path(uint64_t mount_id, const std::string &path) {
-    std::lock_guard<std::mutex> lk(mu_);
+    struct SpillDel {
+      PrefetchBlockKey key;
+      ScopedSpillDeleteCallback scoped_cb;
+      SpillDeleteCallback legacy_cb;
+    };
+    std::vector<SpillDel> spill_dels;
     size_t removed = 0;
-    // P42-5: O(blocks_in_file) invalidation via secondary (mount_id, path) index.
-    StreamKey sk{mount_id, path};
-    auto pit = path_index_.find(sk);
-    if (pit != path_index_.end()) {
-      std::vector<PrefetchBlockKey> keys(pit->second.begin(), pit->second.end());
-      for (const auto &k : keys) {
-        auto iit = index_.find(k);
-        if (iit != index_.end()) {
-          remove_locked(iit->second);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      // P42-5: O(blocks_in_file) invalidation via secondary (mount_id, path) index.
+      StreamKey sk{mount_id, path};
+      auto pit = path_index_.find(sk);
+      if (pit != path_index_.end()) {
+        std::vector<PrefetchBlockKey> keys(pit->second.begin(),
+                                           pit->second.end());
+        for (const auto &k : keys) {
+          auto iit = index_.find(k);
+          if (iit != index_.end()) {
+            remove_locked(iit->second);
+            ++removed;
+          }
+        }
+      }
+      auto spit = spilled_path_index_.find(sk);
+      if (spit != spilled_path_index_.end()) {
+        ScopedSpillDeleteCallback sdcb;
+        auto mdit = mount_spill_delete_cbs_.find(mount_id);
+        if (mdit != mount_spill_delete_cbs_.end()) {
+          sdcb = mdit->second;
+        } else if (default_scoped_spill_delete_cb_) {
+          sdcb = default_scoped_spill_delete_cb_;
+        }
+        std::vector<PrefetchBlockKey> skeys(spit->second.begin(),
+                                            spit->second.end());
+        for (const auto &k : skeys) {
+          erase_spilled_key_locked(k);
+          if (sdcb || spill_delete_cb_) {
+            spill_dels.push_back(SpillDel{k, sdcb, spill_delete_cb_});
+          }
           ++removed;
         }
       }
     }
-    auto spit = spilled_path_index_.find(sk);
-    if (spit != spilled_path_index_.end()) {
-      std::vector<PrefetchBlockKey> skeys(spit->second.begin(),
-                                          spit->second.end());
-      for (const auto &k : skeys) {
-        erase_spilled_key_locked(k);
-        ++removed;
+    // P64 (G63-P0-11): Purge underlying O_TMPFILE spill blocks outside mu_.
+    for (const auto &d : spill_dels) {
+      if (d.scoped_cb) {
+        d.scoped_cb(d.key.mount_id, d.key.path, d.key.offset,
+                    d.key.object_epoch);
+      } else if (d.legacy_cb) {
+        d.legacy_cb(d.key.path, d.key.offset);
       }
     }
     if (removed > 0) {
@@ -819,37 +856,63 @@ class SharedPrefetchPool {
 
   size_t invalidate_prefix(uint64_t mount_id, std::string_view prefix) {
     if (prefix.empty()) return 0;
-    std::lock_guard<std::mutex> lk(mu_);
-    auto matches_prefix = [prefix](const std::string &p) {
-      if (p.size() < prefix.size()) return false;
-      if (p.compare(0, prefix.size(), prefix.data(), prefix.size()) != 0) {
-        return false;
-      }
-      return p.size() == prefix.size() || prefix.back() == '/' ||
-             p[prefix.size()] == '/';
+    struct SpillDel {
+      PrefetchBlockKey key;
+      ScopedSpillDeleteCallback scoped_cb;
+      SpillDeleteCallback legacy_cb;
     };
+    std::vector<SpillDel> spill_dels;
     size_t removed = 0;
-    auto sweep = [&](std::list<BlockEntry> &lst) {
-      for (auto it = lst.begin(); it != lst.end();) {
-        if (it->key.mount_id == mount_id && matches_prefix(it->key.path)) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto matches_prefix = [prefix](const std::string &p) {
+        if (p.size() < prefix.size()) return false;
+        if (p.compare(0, prefix.size(), prefix.data(), prefix.size()) != 0) {
+          return false;
+        }
+        return p.size() == prefix.size() || prefix.back() == '/' ||
+               p[prefix.size()] == '/';
+      };
+      auto sweep = [&](std::list<BlockEntry> &lst) {
+        for (auto it = lst.begin(); it != lst.end();) {
+          if (it->key.mount_id == mount_id && matches_prefix(it->key.path)) {
+            auto cur = it++;
+            remove_locked(Loc{cur->tier, cur});
+            ++removed;
+          } else {
+            ++it;
+          }
+        }
+      };
+      sweep(active_lru_);
+      sweep(revisit_lru_);
+      ScopedSpillDeleteCallback sdcb;
+      auto mdit = mount_spill_delete_cbs_.find(mount_id);
+      if (mdit != mount_spill_delete_cbs_.end()) {
+        sdcb = mdit->second;
+      } else if (default_scoped_spill_delete_cb_) {
+        sdcb = default_scoped_spill_delete_cb_;
+      }
+      for (auto it = spilled_lru_.begin(); it != spilled_lru_.end();) {
+        if (it->mount_id == mount_id && matches_prefix(it->path)) {
           auto cur = it++;
-          remove_locked(Loc{cur->tier, cur});
+          PrefetchBlockKey victim = *cur;
+          erase_spilled_key_locked(victim);
+          if (sdcb || spill_delete_cb_) {
+            spill_dels.push_back(SpillDel{victim, sdcb, spill_delete_cb_});
+          }
           ++removed;
         } else {
           ++it;
         }
       }
-    };
-    sweep(active_lru_);
-    sweep(revisit_lru_);
-    for (auto it = spilled_lru_.begin(); it != spilled_lru_.end();) {
-      if (it->mount_id == mount_id && matches_prefix(it->path)) {
-        auto cur = it++;
-        PrefetchBlockKey victim = *cur;
-        erase_spilled_key_locked(victim);
-        ++removed;
-      } else {
-        ++it;
+    }
+    for (const auto &d : spill_dels) {
+      if (d.scoped_cb) {
+        d.scoped_cb(d.key.mount_id, d.key.path, d.key.offset,
+                    d.key.object_epoch);
+      } else if (d.legacy_cb) {
+        d.legacy_cb(d.key.path, d.key.offset);
       }
     }
     if (removed > 0) {
@@ -859,29 +922,55 @@ class SharedPrefetchPool {
   }
 
   size_t invalidate_mount(uint64_t mount_id) {
-    std::lock_guard<std::mutex> lk(mu_);
+    struct SpillDel {
+      PrefetchBlockKey key;
+      ScopedSpillDeleteCallback scoped_cb;
+      SpillDeleteCallback legacy_cb;
+    };
+    std::vector<SpillDel> spill_dels;
     size_t removed = 0;
-    auto sweep = [&](std::list<BlockEntry> &lst) {
-      for (auto it = lst.begin(); it != lst.end();) {
-        if (it->key.mount_id == mount_id) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto sweep = [&](std::list<BlockEntry> &lst) {
+        for (auto it = lst.begin(); it != lst.end();) {
+          if (it->key.mount_id == mount_id) {
+            auto cur = it++;
+            remove_locked(Loc{cur->tier, cur});
+            ++removed;
+          } else {
+            ++it;
+          }
+        }
+      };
+      sweep(active_lru_);
+      sweep(revisit_lru_);
+      ScopedSpillDeleteCallback sdcb;
+      auto mdit = mount_spill_delete_cbs_.find(mount_id);
+      if (mdit != mount_spill_delete_cbs_.end()) {
+        sdcb = mdit->second;
+      } else if (default_scoped_spill_delete_cb_) {
+        sdcb = default_scoped_spill_delete_cb_;
+      }
+      for (auto it = spilled_lru_.begin(); it != spilled_lru_.end();) {
+        if (it->mount_id == mount_id) {
           auto cur = it++;
-          remove_locked(Loc{cur->tier, cur});
+          PrefetchBlockKey victim = *cur;
+          erase_spilled_key_locked(victim);
+          if (sdcb || spill_delete_cb_) {
+            spill_dels.push_back(SpillDel{victim, sdcb, spill_delete_cb_});
+          }
           ++removed;
         } else {
           ++it;
         }
       }
-    };
-    sweep(active_lru_);
-    sweep(revisit_lru_);
-    for (auto it = spilled_lru_.begin(); it != spilled_lru_.end();) {
-      if (it->mount_id == mount_id) {
-        auto cur = it++;
-        PrefetchBlockKey victim = *cur;
-        erase_spilled_key_locked(victim);
-        ++removed;
-      } else {
-        ++it;
+    }
+    for (const auto &d : spill_dels) {
+      if (d.scoped_cb) {
+        d.scoped_cb(d.key.mount_id, d.key.path, d.key.offset,
+                    d.key.object_epoch);
+      } else if (d.legacy_cb) {
+        d.legacy_cb(d.key.path, d.key.offset);
       }
     }
     if (removed > 0) {
@@ -1157,20 +1246,65 @@ class SharedPrefetchPool {
     }
   }
 
-  void record_spilled_key_locked(const PrefetchBlockKey &key) {
+  struct SpillDel {
+    PrefetchBlockKey key;
+    ScopedSpillDeleteCallback scoped_cb;
+    SpillDeleteCallback legacy_cb;
+  };
+
+  void collect_spill_delete_locked(
+      const PrefetchBlockKey &victim, std::vector<SpillDel> *out,
+      const SpillDeleteCallback &fallback_legacy_cb = {}) const {
+    if (!out) return;
+    ScopedSpillDeleteCallback sdcb;
+    auto mdit = mount_spill_delete_cbs_.find(victim.mount_id);
+    if (mdit != mount_spill_delete_cbs_.end()) {
+      sdcb = mdit->second;
+    } else if (default_scoped_spill_delete_cb_) {
+      sdcb = default_scoped_spill_delete_cb_;
+    }
+    SpillDeleteCallback ldcb =
+        spill_delete_cb_ ? spill_delete_cb_ : fallback_legacy_cb;
+    if (sdcb || ldcb) {
+      out->push_back(SpillDel{victim, std::move(sdcb), std::move(ldcb)});
+    }
+  }
+
+  static void run_spill_deletes_unlocked(const std::vector<SpillDel> &dels) {
+    for (const auto &d : dels) {
+      if (d.scoped_cb) {
+        d.scoped_cb(d.key.mount_id, d.key.path, d.key.offset,
+                    d.key.object_epoch);
+      } else if (d.legacy_cb) {
+        d.legacy_cb(d.key.path, d.key.offset);
+      }
+    }
+  }
+
+  void record_spilled_key_locked(
+      const PrefetchBlockKey &key, std::vector<SpillDel> *trimmed_dels = nullptr,
+      const SpillDeleteCallback &fallback_legacy_cb = {}) {
     erase_spilled_key_locked(key);
-    if (max_spilled_entries_ == 0) return;
+    if (max_spilled_entries_ == 0) {
+      collect_spill_delete_locked(key, trimmed_dels, fallback_legacy_cb);
+      return;
+    }
     spilled_lru_.push_front(key);
     spilled_index_[key] = spilled_lru_.begin();
     spilled_path_index_[StreamKey{key.mount_id, key.path}].insert(key);
-    trim_spilled_locked();
+    trim_spilled_locked(trimmed_dels, fallback_legacy_cb);
   }
 
-  void trim_spilled_locked() {
+  // G71-P2-06: Collect trimmed spilled entries and return their delete
+  // callbacks so callers purge orphaned spill blocks outside `mu_`.
+  void trim_spilled_locked(
+      std::vector<SpillDel> *trimmed_dels = nullptr,
+      const SpillDeleteCallback &fallback_legacy_cb = {}) {
     while (spilled_lru_.size() > max_spilled_entries_) {
       auto last = std::prev(spilled_lru_.end());
       PrefetchBlockKey victim = *last;
       erase_spilled_key_locked(victim);
+      collect_spill_delete_locked(victim, trimmed_dels, fallback_legacy_cb);
       spilled_metadata_evictions_.fetch_add(1, std::memory_order_relaxed);
     }
   }

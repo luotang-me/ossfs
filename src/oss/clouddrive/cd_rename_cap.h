@@ -97,17 +97,27 @@ class RenameCapabilityCache {
   // Decides whether caller should attempt native rename or jump straight to
   // Copy+Delete fallback. Sets *is_probe_out = true if this caller holds the
   // single-flight revalidation slot (must call record_* afterwards).
+  // P49 (P0-A25, TosFuse tos_handler.cc:94-97): On cold cache (`kUnknown`),
+  // never block concurrent initial renames behind `revalidation_in_flight`
+  // (which caused a false Copy+Delete storm on buckets supporting native
+  // rename!). `revalidation_in_flight` is strictly reserved for expired
+  // `kUnsupported`/`kDeniedBackoff` single-flight revalidation.
   Decision decide(const std::string &bucket, bool *is_probe_out,
                   uint64_t now_override_ms = 0,
-                  uint64_t *probe_gen_out = nullptr) {
+                  uint64_t *probe_gen_out = nullptr,
+                  bool allow_denied_backoff = true) {
     if (is_probe_out) *is_probe_out = false;
     if (probe_gen_out) *probe_gen_out = 0;
     const uint64_t now = now_override_ms ? now_override_ms : now_ms();
     std::lock_guard<std::mutex> lk(mu_);
     auto it = buckets_.find(bucket);
     if (it == buckets_.end()) {
+      if (!allow_denied_backoff) {
+        return Decision::kTryNative;
+      }
       auto &e = buckets_[bucket];
-      e.revalidation_in_flight = true;
+      e.state = State::kUnknown;
+      e.revalidation_in_flight = false;
       e.probe_generation++;
       if (is_probe_out) *is_probe_out = true;
       if (probe_gen_out) *probe_gen_out = e.probe_generation;
@@ -115,6 +125,22 @@ class RenameCapabilityCache {
     }
     auto &e = it->second;
     if (e.state == State::kSupported) {
+      return Decision::kTryNative;
+    }
+    if (e.state == State::kDeniedBackoff && !allow_denied_backoff) {
+      // Hidden/rollback moves must not inherit or poison AccessDenied backoff.
+      return Decision::kTryNative;
+    }
+    if (e.state == State::kUnknown) {
+      if (!allow_denied_backoff) {
+        return Decision::kTryNative;
+      }
+      // Cold bucket whose first probe hasn't settled yet: allow concurrent
+      // callers to try native rename with the SAME probe_generation so they
+      // cannot double-extend denied_streak on settlement.
+      if (e.probe_generation == 0) e.probe_generation = 1;
+      if (is_probe_out) *is_probe_out = true;
+      if (probe_gen_out) *probe_gen_out = e.probe_generation;
       return Decision::kTryNative;
     }
     if (now < e.retry_after_ms) {
@@ -125,6 +151,11 @@ class RenameCapabilityCache {
     if (e.revalidation_in_flight) {
       skipped_probes_.fetch_add(1, std::memory_order_relaxed);
       return Decision::kFallbackCopyDelete;
+    }
+    if (!allow_denied_backoff) {
+      // Expired kUnsupported for hidden move: allow trying native without
+      // mutating revalidation_in_flight/denied_streak.
+      return Decision::kTryNative;
     }
     e.revalidation_in_flight = true;
     e.probe_generation++;
@@ -141,6 +172,7 @@ class RenameCapabilityCache {
     e.retry_after_ms = 0;
     e.denied_streak = 0;
     e.revalidation_in_flight = false;
+    e.probe_generation++;
   }
 
   void record_unsupported(const std::string &bucket,
@@ -154,6 +186,7 @@ class RenameCapabilityCache {
     e.retry_after_ms = now + cfg_.unsupported_ttl_ms;
     e.denied_streak = 0;
     e.revalidation_in_flight = false;
+    e.probe_generation++;
   }
 
   void record_denied(const std::string &bucket, uint64_t now_override_ms = 0,
@@ -169,6 +202,7 @@ class RenameCapabilityCache {
     e.denied_streak = std::min<uint32_t>(e.denied_streak + 1, 20U);
     e.retry_after_ms = now + delay;
     e.revalidation_in_flight = false;
+    e.probe_generation++;
   }
 
   void release_probe_without_update(const std::string &bucket,
@@ -229,6 +263,15 @@ class RenameCapabilityCache {
 
   uint64_t skipped_probes() const {
     return skipped_probes_.load(std::memory_order_relaxed);
+  }
+
+  bool is_unsupported(const std::string &bucket,
+                      uint64_t now_override_ms = 0) const {
+    const uint64_t now = now_override_ms ? now_override_ms : now_ms();
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = buckets_.find(bucket);
+    return it != buckets_.end() && it->second.state == State::kUnsupported &&
+           now < it->second.retry_after_ms;
   }
 
  private:

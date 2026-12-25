@@ -124,6 +124,10 @@ struct PreuploadSession {
   bool init_attempted = false;
   uint64_t part_size = 0;
   std::string upload_path;
+  // P60 (N-P1-13): Snapshot metadata/hardlink version when preupload begins so
+  // concurrent chmod/chown/setxattr/link invalidates adoption before Complete.
+  uint64_t snapshot_attr_pub_version = 0;
+  uint32_t snapshot_nlink = 1;
   std::atomic<bool> cancelled{false};
   std::atomic<uint32_t> inflight{0};
   std::condition_variable inflight_cv;
@@ -333,6 +337,14 @@ struct RandomWriteContext {
   uint64_t wt_unflushed_bytes = 0;
   off_t wt_window_start = 0;
   uint64_t wt_flushes = 0;
+  // P68 (G63-P1-10 / G63-P1-12): Per-4 KiB staging page CRC64 anti-bitrot map,
+  // 4 KiB dirty page bitmap count, and sparse hole tracking for SEEK_HOLE/DATA.
+  bool has_punched_holes = false;
+  std::unordered_map<uint64_t, uint64_t> staging_page_crc64;
+  std::unordered_set<uint64_t> dirty_4k_pages;
+  uint64_t dirty_4k_bytes() const {
+    return static_cast<uint64_t>(dirty_4k_pages.size()) * 4096ULL;
+  }
 
   // Coordination for out-of-order concurrent pwrite() threads waiting up to
   // stream_write_wait_ms for preceding sequential chunks to advance

@@ -34,6 +34,22 @@ namespace JindoSDK {
 // Must be called once before any jdo_* function is used.
 // Returns true on success, false on failure.
 bool load();
+bool is_loaded();
+
+// P67 (G63-P1-23): In-flight call gate preventing teardown/drain races.
+class ScopedCallGate {
+ public:
+  ScopedCallGate();
+  ~ScopedCallGate();
+  ScopedCallGate(const ScopedCallGate &) = delete;
+  ScopedCallGate &operator=(const ScopedCallGate &) = delete;
+  bool active() const { return active_; }
+
+ private:
+  bool active_ = false;
+};
+bool drain_inflight(uint64_t timeout_ms = 5000);
+uint64_t inflight_count();
 
 // --- Store lifecycle ---
 extern JdoStore_t (*createStore)(JdoOptions_t options, const char *uri);

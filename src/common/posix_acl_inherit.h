@@ -130,6 +130,89 @@ class PosixAclHelper {
     return true;
   }
 
+  // P68 (G63-P1-13): POSIX.1e access(2) evaluation against `system.posix_acl_access`
+  // (Linux kernel `posix_acl_permission` semantics: owner -> named user & mask ->
+  // group/named groups & mask -> other). Returns 0 if allowed, -EACCES if denied,
+  // or -EINVAL if raw ACL blob cannot be parsed (caller falls back to st_mode).
+  template <typename InGroupFn>
+  static int check_access(std::string_view access_acl_raw, uid_t file_uid,
+                          gid_t file_gid, mode_t file_mode, int want_mask,
+                          uid_t caller_uid, gid_t caller_gid,
+                          InGroupFn &&is_in_group) {
+    if (want_mask == 0) return 0;
+    std::vector<PosixAclEntry> entries;
+    if (!parse_xattr(access_acl_raw, &entries)) return -EINVAL;
+    if (caller_uid == 0) {
+      if ((want_mask & 1) && !S_ISDIR(file_mode)) {
+        // Root X_OK on non-dir requires at least one execute bit in mode or ACL.
+        bool any_exec = (file_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0;
+        if (!any_exec) {
+          for (const auto &e : entries) {
+            if (e.tag != kAclMask && (e.perm & 1u)) {
+              any_exec = true;
+              break;
+            }
+          }
+        }
+        if (!any_exec) return -EACCES;
+      }
+      return 0;
+    }
+    uint16_t mask_perm = 07u;
+    bool has_mask = false;
+    uint16_t user_obj_perm = static_cast<uint16_t>((file_mode >> 6) & 07u);
+    uint16_t group_obj_perm = static_cast<uint16_t>((file_mode >> 3) & 07u);
+    uint16_t other_perm = static_cast<uint16_t>(file_mode & 07u);
+    for (const auto &e : entries) {
+      if (e.tag == kAclMask) {
+        mask_perm = e.perm & 07u;
+        has_mask = true;
+      } else if (e.tag == kAclUserObj) {
+        user_obj_perm = e.perm & 07u;
+      } else if (e.tag == kAclGroupObj) {
+        group_obj_perm = e.perm & 07u;
+      } else if (e.tag == kAclOther) {
+        other_perm = e.perm & 07u;
+      }
+    }
+    auto satisfies = [&](uint16_t p) -> bool {
+      if ((want_mask & 4) && !(p & 4u)) return false;
+      if ((want_mask & 2) && !(p & 2u)) return false;
+      if ((want_mask & 1) && !(p & 1u)) return false;
+      return true;
+    };
+    if (caller_uid == file_uid) {
+      return satisfies(user_obj_perm) ? 0 : -EACCES;
+    }
+    for (const auto &e : entries) {
+      if (e.tag == kAclUser && e.id == static_cast<uint32_t>(caller_uid)) {
+        uint16_t eff = has_mask ? (e.perm & mask_perm) : (e.perm & 07u);
+        return satisfies(eff) ? 0 : -EACCES;
+      }
+    }
+    bool matched_any_group = false;
+    bool group_granted = false;
+    if (caller_gid == file_gid || is_in_group(file_gid)) {
+      matched_any_group = true;
+      uint16_t eff = has_mask ? (group_obj_perm & mask_perm) : group_obj_perm;
+      if (satisfies(eff)) group_granted = true;
+    }
+    for (const auto &e : entries) {
+      if (e.tag == kAclGroup) {
+        gid_t egid = static_cast<gid_t>(e.id);
+        if (caller_gid == egid || is_in_group(egid)) {
+          matched_any_group = true;
+          uint16_t eff = has_mask ? (e.perm & mask_perm) : (e.perm & 07u);
+          if (satisfies(eff)) group_granted = true;
+        }
+      }
+    }
+    if (matched_any_group) {
+      return group_granted ? 0 : -EACCES;
+    }
+    return satisfies(other_perm) ? 0 : -EACCES;
+  }
+
   static std::string base64_encode(std::string_view raw) {
     static constexpr char kTab[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

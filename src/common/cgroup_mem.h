@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace OssFileSystem {
@@ -30,7 +31,34 @@ struct CgroupMemoryInfo {
   uint64_t oom_kill_count = 0;  // P25 (P2-3): memory.events(.local) / oom_control
   int cgroup_version = 0;       // 0 = none, 1 = cgroup v1, 2 = cgroup v2
   std::string cgroup_dir;       // Resolved directory containing memory.current / usage
+  // P55 (P3-01) + P58 (N-P1-28): Optional fields distinguish "unreadable"
+  // (nullopt) from "unlimited" (`is_unlimited = true`, `limit_opt = 0`) and
+  // zero OOM kills (populated ONLY when memory.events/oom_control was readable).
+  bool is_unlimited = false;
+  std::optional<uint64_t> limit_opt;
+  std::optional<uint64_t> current_opt;
+  std::optional<uint64_t> oom_kill_opt;
 };
+
+struct SliceMemoryAggregate {
+  size_t units_scanned = 0;
+  uint64_t total_current_bytes = 0;
+  uint64_t total_oom_kills = 0;
+  std::optional<uint64_t> slice_limit_bytes;
+};
+
+// P55 (P3-01): Aggregates memory.current and oom_kill across all child service
+// cgroup directories under a systemd slice directory (e.g. ossfs2-pool.slice).
+SliceMemoryAggregate aggregate_systemd_slice_memory(
+    const std::string &slice_cgroup_dir);
+
+// P76 (G71-P1-26): Fast d_type-filtered pool cgroup memory aggregator scanning
+// only `<slice_prefix>*.service` / `<slice_prefix>*.slice` /
+// `system-<slice_prefix>*.slice` cgroups under `cgroup_root` without issuing
+// `lstat()` storms on regular cgroup files.
+SliceMemoryAggregate aggregate_ossfs2_pool_cgroup_memory(
+    const std::string &cgroup_root = "/sys/fs/cgroup",
+    const std::string &slice_prefix = "ossfs2");
 
 // Reads cgroup v2 (`memory.events.local` / `memory.events`) or cgroup v1
 // (`memory.oom_control`) `oom_kill` counter without requiring CAP_SYSLOG.

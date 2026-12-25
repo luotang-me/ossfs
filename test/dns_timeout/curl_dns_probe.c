@@ -46,14 +46,31 @@ static size_t discard_write_cb(void *ptr, size_t size, size_t nmemb,
 
 int main(int argc, char **argv) {
   const char *mode = (argc > 1) ? argv[1] : "ok";
-  const char *url = (argc > 2) ? argv[2] : "http://tc1-stall-probe.invalid:9000/";
-  long timeout_ms = (argc > 3) ? strtol(argv[3], NULL, 10) : 2000L;
-  if (timeout_ms <= 0) timeout_ms = 2000L;
-
   curl_global_init(CURL_GLOBAL_DEFAULT);
   const curl_version_info_data *vi = curl_version_info(CURLVERSION_NOW);
   const char *ares_ver = (vi && vi->ares) ? vi->ares : NULL;
   int async_dns = (vi && (vi->features & CURL_VERSION_ASYNCHDNS)) ? 1 : 0;
+
+  /* P62 (N-P1-32): Actually implement `--info` instead of falling through to
+   * a vacuous NXDOMAIN lookup! */
+  if (strcmp(mode, "--info") == 0 || strcmp(mode, "info") == 0) {
+    if (!vi) {
+      fprintf(stderr, "curl_version_info returned NULL\n");
+      curl_global_cleanup();
+      return 2;
+    }
+    printf("{\"mode\":\"info\",\"curl_version\":\"%s\","
+           "\"ares_version\":%s%s%s,\"async_dns\":%d,\"features\":%d}\n",
+           vi->version ? vi->version : "unknown",
+           ares_ver ? "\"" : "", ares_ver ? ares_ver : "null",
+           ares_ver ? "\"" : "", async_dns, vi->features);
+    curl_global_cleanup();
+    return 0;
+  }
+
+  const char *url = (argc > 2) ? argv[2] : "http://tc1-stall-probe.invalid:9000/";
+  long timeout_ms = (argc > 3) ? strtol(argv[3], NULL, 10) : 2000L;
+  if (timeout_ms <= 0) timeout_ms = 2000L;
 
   CURL *easy = curl_easy_init();
   if (!easy) {
@@ -62,6 +79,9 @@ int main(int argc, char **argv) {
     return 2;
   }
 
+  /* Disable ambient proxies so env HTTP_PROXY/HTTPS_PROXY never skews DNS probes. */
+  curl_easy_setopt(easy, CURLOPT_PROXY, "");
+  curl_easy_setopt(easy, CURLOPT_NOPROXY, "*");
   curl_easy_setopt(easy, CURLOPT_URL, url);
   curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, timeout_ms);
@@ -93,6 +113,15 @@ int main(int argc, char **argv) {
   if (strcmp(mode, "ok") == 0) {
     return (cc == CURLE_OK) ? 0 : 1;
   }
-  /* For udp-drop / tcp-hang modes, require bounded cleanup <= 2000ms. */
-  return (cleanup_ms <= 2000ULL) ? 0 : 3;
+  /* For udp-drop / tcp-hang modes, require real timeout/resolve failure AND
+   * bounded cleanup <= 2000ms. */
+  if (cc != CURLE_OPERATION_TIMEDOUT && cc != CURLE_COULDNT_RESOLVE_HOST &&
+      cc != CURLE_COULDNT_CONNECT) {
+    return 4;
+  }
+  /* P70 (G63-P1-30): Enforce BOTH bounded cleanup_ms <= 2000 AND total_ms <=
+   * max(2000, timeout_ms + 2000) so DNS timeout stalls fail loudly! */
+  uint64_t max_total_ms = (timeout_ms <= 2000L) ? 2000ULL
+                                                : ((uint64_t)timeout_ms + 2000ULL);
+  return (cleanup_ms <= 2000ULL && total_ms <= max_total_ms) ? 0 : 3;
 }

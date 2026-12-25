@@ -700,20 +700,70 @@ int CloudDriveConfig::finalize(std::string *error) {
     if (s3_prefix.empty() && !root_folder_id.empty()) {
       s3_prefix = root_folder_id;
     }
+    if (s3_prefix_url_encoded && !s3_prefix_decoded_ && !s3_prefix.empty()) {
+      // P78 (G71-P2-17): Strict single-pass %HH decode preserving '+' literally
+      // and rejecting malformed escapes or embedded NUL (%00).
+      auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+      };
+      std::string decoded;
+      decoded.reserve(s3_prefix.size());
+      for (size_t i = 0; i < s3_prefix.size();) {
+        if (s3_prefix[i] == '%') {
+          if (i + 2 >= s3_prefix.size()) {
+            *error = "\"s3_prefix\" contains truncated percent-escape";
+            return -EINVAL;
+          }
+          int hi = hex_val(s3_prefix[i + 1]);
+          int lo = hex_val(s3_prefix[i + 2]);
+          if (hi < 0 || lo < 0) {
+            *error = "\"s3_prefix\" contains malformed percent-escape";
+            return -EINVAL;
+          }
+          unsigned char ch = static_cast<unsigned char>((hi << 4) | lo);
+          if (ch == 0) {
+            *error = "\"s3_prefix\" contains disallowed %00 escape";
+            return -EINVAL;
+          }
+          decoded.push_back(static_cast<char>(ch));
+          i += 3;
+        } else {
+          decoded.push_back(s3_prefix[i++]);
+        }
+      }
+      s3_prefix = std::move(decoded);
+      s3_prefix_decoded_ = true;
+    }
     s3_prefix = strip_leading_slash(strip_trailing_slash(s3_prefix));
     if (s3_region.empty()) {
       s3_region = region.empty() ? "us-east-1" : region;
     }
-    // P17 (P0-7): Adopt IRSA/OIDC environment variables when no static or
-    // explicit dynamic credential source was specified.
+    // P17 (P0-7) + P75 (G71-P1-05): Adopt IRSA/OIDC environment variables
+    // (AWS EKS or Volcengine VKE/TRN) when no static or explicit dynamic
+    // credential source was specified.
     if (s3_access_key.empty() && s3_credentials_file.empty() &&
         s3_web_identity_token_file.empty() && s3_role_arn.empty() &&
         !s3_use_imdsv2) {
       const char *env_tok = std::getenv("AWS_WEB_IDENTITY_TOKEN_FILE");
       const char *env_arn = std::getenv("AWS_ROLE_ARN");
+      if ((!env_tok || env_tok[0] == '\0') && (!env_arn || env_arn[0] == '\0')) {
+        env_tok = std::getenv("VOLCENGINE_OIDC_TOKEN_FILE");
+        env_arn = std::getenv("VOLCENGINE_ROLE_TRN");
+      }
       if (env_tok && env_tok[0] != '\0' && env_arn && env_arn[0] != '\0') {
         s3_web_identity_token_file = env_tok;
         s3_role_arn = env_arn;
+        if (s3_sts_endpoint.empty()) {
+          const char *env_sts = std::getenv("VOLCENGINE_STS_ENDPOINT");
+          if (env_sts && env_sts[0] != '\0') s3_sts_endpoint = env_sts;
+        }
+        if (s3_role_session_name.empty()) {
+          const char *env_sess = std::getenv("VOLCENGINE_ROLE_SESSION_NAME");
+          if (env_sess && env_sess[0] != '\0') s3_role_session_name = env_sess;
+        }
       }
     }
     if (!s3_web_identity_token_file.empty() != !s3_role_arn.empty()) {
@@ -728,7 +778,10 @@ int CloudDriveConfig::finalize(std::string *error) {
         s3_role_session_name = "ossfs2-session";
       }
       if (s3_sts_endpoint.empty()) {
-        s3_sts_endpoint = "https://sts." + s3_region + ".amazonaws.com";
+        const bool is_volc_trn = (s3_role_arn.compare(0, 4, "trn:") == 0);
+        s3_sts_endpoint = is_volc_trn
+                              ? "https://sts.volcengineapi.com"
+                              : ("https://sts." + s3_region + ".amazonaws.com");
       } else {
         s3_sts_endpoint = strip_trailing_slash(s3_sts_endpoint);
       }
@@ -1248,7 +1301,24 @@ std::string CloudDriveConfig::to_json() const {
   if (provider == Provider::kS3) {
     if (!s3_endpoint.empty()) lines.push_back(field("s3_endpoint", s3_endpoint));
     if (!s3_bucket.empty()) lines.push_back(field("s3_bucket", s3_bucket));
-    if (!s3_prefix.empty()) lines.push_back(field("s3_prefix", s3_prefix));
+    if (!s3_prefix.empty()) {
+      lines.push_back(field(
+          "s3_prefix",
+          s3_prefix_url_encoded ? url_encode(s3_prefix, /*keep_slash=*/true)
+                                : s3_prefix));
+    }
+    if (s3_prefix_url_encoded) {
+      lines.push_back(boolean("s3_prefix_url_encoded", true));
+    }
+    if (s3_part_update_enabled) {
+      lines.push_back(boolean("s3_part_update_enabled", true));
+    }
+    if (has_default_uid) {
+      lines.push_back(num("default_uid", default_uid));
+    }
+    if (has_default_gid) {
+      lines.push_back(num("default_gid", default_gid));
+    }
     if (!s3_region.empty()) lines.push_back(field("s3_region", s3_region));
     if (!s3_access_key.empty()) {
       lines.push_back(field("s3_access_key", s3_access_key));
@@ -2248,6 +2318,24 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
     c.s3_endpoint = json_str(doc["s3_endpoint"], json_str(doc["endpoint"]));
     c.s3_bucket = json_str(doc["s3_bucket"], json_str(doc["bucket"]));
     c.s3_prefix = json_str(doc["s3_prefix"], json_str(doc["prefix"]));
+    c.s3_prefix_url_encoded =
+        json_bool(doc["s3_prefix_url_encoded"], false);
+    c.s3_part_update_enabled =
+        json_bool(doc["s3_part_update_enabled"], false);
+    if (doc["default_uid"]) {
+      int64_t du = json_int(doc["default_uid"], -1);
+      if (du >= 0 && du <= static_cast<int64_t>(UINT32_MAX)) {
+        c.has_default_uid = true;
+        c.default_uid = static_cast<uint32_t>(du);
+      }
+    }
+    if (doc["default_gid"]) {
+      int64_t dg = json_int(doc["default_gid"], -1);
+      if (dg >= 0 && dg <= static_cast<int64_t>(UINT32_MAX)) {
+        c.has_default_gid = true;
+        c.default_gid = static_cast<uint32_t>(dg);
+      }
+    }
     c.s3_region = json_str(doc["s3_region"], c.region);
     c.s3_access_key = json_str(
         doc["s3_access_key"],
@@ -2303,6 +2391,17 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
       5, json_int(doc["peer_cache_bypass_slow_ms"], 80)));
   c.prefetch_otmpfile_spill = json_bool(doc["prefetch_otmpfile_spill"], false);
   c.persist_node_state_path = json_str(doc["persist_node_state_path"]);
+  c.crypt_envelope_cleanup_only =
+      json_bool(doc["crypt_envelope_cleanup_only"], false);
+  c.access_point_allowed_cidrs = json_str(doc["access_point_allowed_cidrs"]);
+  c.access_point_root_squash =
+      json_bool(doc["access_point_root_squash"], false);
+  c.access_point_all_squash = json_bool(doc["access_point_all_squash"], false);
+  c.access_point_anon_uid = static_cast<uint32_t>(std::clamp<int64_t>(
+      json_int(doc["access_point_anon_uid"], 65534), 0, UINT32_MAX));
+  c.access_point_anon_gid = static_cast<uint32_t>(std::clamp<int64_t>(
+      json_int(doc["access_point_anon_gid"], 65534), 0, UINT32_MAX));
+  c.access_point_readonly = json_bool(doc["access_point_readonly"], false);
 
   int r = c.finalize(error);
   if (r < 0) return r;

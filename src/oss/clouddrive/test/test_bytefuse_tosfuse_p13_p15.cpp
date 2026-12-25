@@ -2047,8 +2047,9 @@ TEST(ByteFuseTosFuseP15Test, VirtioFsNotificationQueueInvalInodeAndEntryE2E) {
   ASSERT_TRUE(srv.notify_inval_entry(1, "stale.txt"));
   *used1_event = 2;
   ASSERT_TRUE(srv.notify_delete(1, 88, "gone.bin"));
-  // Queue now exhausted -> 4th push cleanly returns false.
-  EXPECT_FALSE(srv.notify_inval_inode(77, 0, -1));
+  // G71-P1-15: VQ 1 currently has no free descriptors -> 4th push is buffered
+  // in pending_notifies_ (returning true) while used1->idx stays at 3 until VQ 1 replenishes.
+  EXPECT_TRUE(srv.notify_inval_inode(77, 0, -1));
 
   EXPECT_EQ(__atomic_load_n(&used1->idx, __ATOMIC_ACQUIRE), 3u);
   uint64_t cv = 0;

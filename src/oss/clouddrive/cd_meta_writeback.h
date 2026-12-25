@@ -42,6 +42,10 @@ struct FullMetaDelta {
   int64_t atime_ms = 0;
   uint64_t times_gen = 0;
 
+  bool has_ctime = false;
+  int64_t ctime_ms = 0;
+  uint64_t ctime_gen = 0;
+
   bool has_mode = false;
   mode_t mode = 0;
   uint64_t mode_gen = 0;
@@ -131,8 +135,27 @@ class DirectoryNlinkTracker {
     e.local_delta = 0;
     e.reconciled = true;
     e.touch_seq = ++touch_seq_;
+    uncertain_parents_.erase(dir_path);
     reconciliations_.fetch_add(1, std::memory_order_relaxed);
     return 2 + remote_subdirs;
+  }
+
+  // P49/P52 (P1-11, TosFuse directory-metadata-writeback-20261107): Mark a
+  // parent directory's cached nlink uncertain after an ambiguous mkdir/rmdir
+  // error so the next full readdir forces reconciliation.
+  void mark_parent_uncertain(const std::string &dir_path) {
+    if (dir_path.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (uncertain_parents_.size() >= 16384 &&
+        uncertain_parents_.find(dir_path) == uncertain_parents_.end()) {
+      uncertain_parents_.erase(uncertain_parents_.begin());
+    }
+    uncertain_parents_.insert(dir_path);
+  }
+
+  bool is_parent_uncertain(const std::string &dir_path) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return uncertain_parents_.count(dir_path) != 0;
   }
 
   // Reconciles against a fresh remote listing count and clears pending deltas.
@@ -264,6 +287,7 @@ class DirectoryNlinkTracker {
 
   mutable std::mutex mu_;
   std::unordered_map<std::string, Entry> entries_;
+  std::unordered_set<std::string> uncertain_parents_;
   uint64_t touch_seq_ = 0;
   std::atomic<uint64_t> reconciliations_{0};
   std::atomic<uint64_t> stale_skips_{0};
@@ -437,14 +461,81 @@ class DirectoryRenamePool {
     barrier_cv_.notify_all();
   }
 
+  void enter_pipeline_barriers(const std::string &p1, const std::string &p2) {
+    if (p1.empty() && p2.empty()) return;
+    if (p2.empty()) {
+      enter_pipeline_barrier(p1);
+      return;
+    }
+    if (p1.empty()) {
+      enter_pipeline_barrier(p2);
+      return;
+    }
+    std::unique_lock<std::mutex> lk(barrier_mu_);
+    auto has_conflict = [&]() {
+      for (const auto &act : active_barriers_) {
+        if (prefixes_overlap(act, p1) || prefixes_overlap(act, p2)) return true;
+      }
+      return false;
+    };
+    uint64_t backoff_us = 250;
+    while (has_conflict()) {
+      barrier_waits_.fetch_add(1, std::memory_order_relaxed);
+      if (photon::CURRENT != nullptr) {
+        lk.unlock();
+        photon::thread_usleep(backoff_us);
+        backoff_us = std::min<uint64_t>(backoff_us * 2ULL, 4000ULL);
+        lk.lock();
+      } else {
+        barrier_cv_.wait(lk, [&]() { return !has_conflict(); });
+      }
+    }
+    active_barriers_.push_back(p1);
+    if (p2 != p1) active_barriers_.push_back(p2);
+  }
+
+  void leave_pipeline_barriers(const std::string &p1, const std::string &p2) {
+    if (p1.empty() && p2.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(barrier_mu_);
+      auto erase_one = [&](const std::string &p) {
+        if (p.empty()) return;
+        for (auto it = active_barriers_.begin(); it != active_barriers_.end();
+             ++it) {
+          if (*it == p) {
+            active_barriers_.erase(it);
+            break;
+          }
+        }
+      };
+      erase_one(p1);
+      if (p2 != p1) erase_one(p2);
+    }
+    barrier_cv_.notify_all();
+  }
+
   class ScopedPipelineBarrier {
    public:
     ScopedPipelineBarrier(DirectoryRenamePool *pool, std::string prefix)
         : pool_(pool), prefix_(std::move(prefix)) {
       if (pool_ && !prefix_.empty()) pool_->enter_pipeline_barrier(prefix_);
     }
+    ScopedPipelineBarrier(DirectoryRenamePool *pool, std::string prefix1,
+                          std::string prefix2)
+        : pool_(pool),
+          prefix_(std::move(prefix1)),
+          prefix2_(std::move(prefix2)) {
+      if (pool_ && (!prefix_.empty() || !prefix2_.empty())) {
+        pool_->enter_pipeline_barriers(prefix_, prefix2_);
+      }
+    }
     ~ScopedPipelineBarrier() {
-      if (pool_ && !prefix_.empty()) pool_->leave_pipeline_barrier(prefix_);
+      if (!pool_) return;
+      if (!prefix2_.empty()) {
+        pool_->leave_pipeline_barriers(prefix_, prefix2_);
+      } else if (!prefix_.empty()) {
+        pool_->leave_pipeline_barrier(prefix_);
+      }
     }
     ScopedPipelineBarrier(const ScopedPipelineBarrier &) = delete;
     ScopedPipelineBarrier &operator=(const ScopedPipelineBarrier &) = delete;
@@ -452,6 +543,7 @@ class DirectoryRenamePool {
    private:
     DirectoryRenamePool *pool_ = nullptr;
     std::string prefix_;
+    std::string prefix2_;
   };
 
   size_t readdir_peak_active() const {
@@ -670,17 +762,39 @@ class MetadataWritebackCache {
   // so a late async flush Ack never clobbers edits queued during its HTTP RTT.
   bool peek_queued_only(const std::string &path, FullMetaDelta *out) const;
 
+  // P29 (NEW-P0-10) + P49 (P0-A10) + P57 (N-P0-04): Atomically wait (bounded)
+  // for any in-flight flush on `path`, advance data epoch, and freeze & extract
+  // queued metadata delta so data upload can merge/re-apply it without racing
+  // a concurrent CopyObject REPLACE. Use mark_data_dirty / mark_data_clean to
+  // hold off background flushes while PutObject/MPU is in flight, and
+  // restore_frozen_delta ONLY after upload completes/fails!
+  bool freeze_for_put(const std::string &path, FullMetaDelta *frozen_out,
+                      uint64_t *new_data_epoch_out = nullptr,
+                      uint64_t timeout_ms = 30000);
+  void mark_data_dirty(const std::string &path);
+  void mark_data_clean(const std::string &path);
+  void restore_frozen_delta(const std::string &path,
+                            const FullMetaDelta &frozen,
+                            bool include_times = true);
+
   // P29 (NEW-P0-10): Monotonic data-write epoch fence so concurrent PutObject
   // writes invalidate/fence older metadata-only writeback flushes.
   uint64_t advance_data_epoch(const std::string &path);
   uint64_t current_data_epoch(const std::string &path) const;
 
-  int drain_path(const std::string &path);
-  int drain_prefix(const std::string &prefix);
+  int drain_path(const std::string &path, uint64_t timeout_ms = 30000);
+  int drain_prefix(const std::string &prefix, uint64_t timeout_ms = 30000);
   void retire_path(const std::string &path);
+  void retire_prefix(const std::string &prefix);
   void relocate_path(const std::string &old_path, const std::string &new_path);
   void relocate_prefix(const std::string &old_prefix,
                        const std::string &new_prefix);
+  // P49 (P0-A10): Two-phase rename barrier so dst metadata is NEVER retired
+  // before remote rename commits.
+  int begin_rename(const std::string &src_path, const std::string &dst_path,
+                   bool is_dir, uint64_t timeout_ms = 30000);
+  void end_rename(const std::string &src_path, const std::string &dst_path,
+                  bool is_dir, bool succeeded, bool uncertain = false);
 
   // Drains all pending entries with a bounded no-progress escape hatch
   // (default 5s) so unreachable backends cannot wedge unmount forever.
@@ -743,6 +857,17 @@ class MetadataWritebackCache {
   // P41-12: Active retirement tombstones so in-flight jobs that fail
   // transiently while retire_path() is waiting NEVER resurrect deleted paths!
   std::unordered_map<std::string, uint64_t> retired_gen_;
+  // P57 (N-P0-04 / N-P0-05): Active data-upload fences (MarkDataDirty) and
+  // two-phase rename barriers blocking worker flushes on src/dst during rename.
+  std::unordered_map<std::string, uint32_t> data_dirty_paths_;
+  struct RenameBlock {
+    std::string src;
+    std::string dst;
+    bool is_dir = false;
+  };
+  std::vector<RenameBlock> active_renames_;
+  std::unordered_map<std::string, uint64_t> uncertain_seal_gen_;
+  bool is_path_blocked_by_rename_locked(const std::string &path) const;
   uint64_t entry_bytes_ = 0;
   uint64_t inflight_bytes_ = 0;
   uint64_t next_gen_ = 1;

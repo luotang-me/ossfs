@@ -21,3 +21,8 @@ OSSFS2_1.0 {
   local:
     *;
 };
+
+OSSFS2_1.1 {
+  global:
+    ossfs2_v2_*;
+} OSSFS2_1.0;

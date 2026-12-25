@@ -61,6 +61,10 @@ class HdfsFileHandle : public IFileHandleFuseLL {
     return inode_;
   }
 
+  bool is_writable() const {
+    return (flags_ & O_ACCMODE) != O_RDONLY;
+  }
+
   // flock state tracking for release-on-close.
   void set_flock_held(uint64_t owner) {
     holds_flock_ = true;

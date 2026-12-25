@@ -20,6 +20,7 @@
 #include <photon/common/iovector.h>
 
 #include <cstring>
+#include <limits>
 
 #include "common/io_priority.h"
 #include "error_codes.h"
@@ -62,6 +63,14 @@ static ssize_t read_range_from_oss(OssFs *fs, std::string_view path, void *buf,
 static ssize_t read_chunks_randwrite(OssFs *fs, FileInode *inode, char *buf,
                                      size_t count, off_t offset,
                                      const std::string &upload_path) {
+  // G71-P1-13: Guard negative offset and offset + count overflow.
+  if (unlikely(offset < 0)) return -EINVAL;
+  if (unlikely(count == 0)) return 0;
+  if (unlikely(static_cast<uint64_t>(offset) >
+               static_cast<uint64_t>(std::numeric_limits<off_t>::max()) -
+                   count)) {
+    return -EINVAL;
+  }
   const uint64_t file_size = inode->attr.size;
   if (unlikely(offset >= static_cast<off_t>(file_size))) return 0;
   count = std::min(count, static_cast<size_t>(file_size - offset));
@@ -215,28 +224,85 @@ off_t OssCachedReader::get_remote_size() {
 }
 
 bool OssCachedReader::refresh_attr_if_needed_and_drop_cache(off_t clean_size) {
-  SCOPED_LOCK(attr_lock_);
+  bool dropped = false;
+  off_t new_remote_size = 0;
+  {
+    SCOPED_LOCK(attr_lock_);
+    if (clean_size == -1) clean_size = inode_->attr.size;
 
-  if (clean_size == -1) clean_size = inode_->attr.size;
-
-  // The appendable clean boundary advances in lockstep with the ETag, so a
-  // size advance implies a moved identity.
-  if (unlikely(clean_size != remote_size_ ||
-               inode_->attr.mtime.tv_sec != mtime_.tv_sec ||
-               inode_->attr.mtime.tv_nsec != mtime_.tv_nsec ||
-               !inode_->etag.equals(etag_))) {
-    remote_size_ = clean_size;
-    mtime_ = inode_->attr.mtime;
-    etag_ = inode_->etag;
-    drop_cache();
-    return true;
+    // The appendable clean boundary advances in lockstep with the ETag, so a
+    // size advance implies a moved identity.
+    if (unlikely(clean_size != remote_size_ ||
+                 inode_->attr.mtime.tv_sec != mtime_.tv_sec ||
+                 inode_->attr.mtime.tv_nsec != mtime_.tv_nsec ||
+                 !inode_->etag.equals(etag_))) {
+      remote_size_ = clean_size;
+      mtime_ = inode_->attr.mtime;
+      etag_ = inode_->etag;
+      has_prev_pread_ = false;
+      last_pread_end_ = 0;
+      seq_pread_streak_ = 0;
+      read_prefix_end_.store(0, std::memory_order_release);
+      drop_cache();
+      dropped = true;
+      new_remote_size = clean_size;
+    }
   }
-  return false;
+  if (dropped) {
+    // P64 (G63-P0-12): Cancel stale in-flight prefetch, bump prefetch_gen_,
+    // and reset next_prefetch_off_ OUTSIDE attr_lock_ (reset_prefetch calls
+    // get_path() which acquires attr_lock_) so concurrent pre-overwrite
+    // prefetch cannot poison the refreshed cache!
+    SCOPED_LOCK(prefetch_mutex_);
+    seq_read_cnt_ = 0;
+    next_read_off_ = 0;
+    reset_prefetch(new_remote_size, 0);
+    prefetch_feedback_.reset();
+  }
+  return dropped;
 }
 
 ssize_t OssCachedReader::do_pread(void *buf, size_t count, off_t offset,
                                   size_t refill_unit) {
+  // G71-P0-18 + G71-P1-14: Capture feedback epoch once and record at most ONE
+  // prefetch outcome per logical do_pread() call. Waiting on an in-flight
+  // background fill (-EAGAIN) that resolves into a cache hit counts as a hit,
+  // never polluting BandwidthGovernor with spurious misses!
+  const uint64_t fb_epoch = prefetch_feedback_.current_epoch();
+  bool outcome_recorded = false;
   uint64_t eagain_sleep_us = 100;
+  const uint64_t fg_start_us = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+  auto record_once = [&](bool hit) {
+    if (!outcome_recorded) {
+      outcome_recorded = true;
+      (void)prefetch_feedback_.record_outcome_if_epoch(fb_epoch, hit);
+      BandwidthGovernor::global().record_prefetch_outcome(hit);
+    }
+  };
+  auto sleep_on_eagain = [&]() {
+    const uint64_t wait_start_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    {
+      RequestStageTraceGuard qos_st(RequestStage38::kQosAdmission);
+      AUTO_USLEEP(eagain_sleep_us);
+    }
+    const uint64_t wait_end_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    if (AccessLogStageAccumulator::is_active()) {
+      const uint64_t overlap_us = compute_interval_overlap_us(
+          fg_start_us, wait_end_us, wait_start_us, wait_end_us);
+      AccessLogStageAccumulator::add(AccessLogStageAccumulator::Stage::kPrefetch,
+                                     overlap_us);
+    }
+    eagain_sleep_us = std::min<uint64_t>(eagain_sleep_us * 2, 2000);
+  };
 again:
   ssize_t r = 0;
   {
@@ -249,15 +315,20 @@ again:
 
   if (r > 0) {
     RELEASE_ASSERT((size_t)r == count);
-    BandwidthGovernor::global().record_prefetch_outcome(true);
+    record_once(true);
     return r;
   }
+  if (r == -EAGAIN) {
+    // Block write-lock held by an in-flight prefetch/refill: wait without
+    // recording a miss or triggering eviction reset.
+    sleep_on_eagain();
+    goto again;
+  }
 
-  // P24 (P1-1): Probe cross-mount SharedPrefetchPool (RAM + O_TMPFILE spill)
-  // on cache miss BEFORE issuing a remote GET so revisit/shuffled reads hit
-  // prefetched blocks with zero extra S3 RPCs.
+  // P49 (P0-A18): Never read decrypted plaintext from cross-mount
+  // SharedPrefetchPool when SSE-C encryption is active.
   const auto refill_offset = align_down(offset, refill_unit);
-  {
+  if (!fs_->is_ssec_encrypted()) {
     AccessLogStageAccumulator::ScopedTimer pf_t(
         AccessLogStageAccumulator::Stage::kPrefetch);
     RequestStageTraceGuard pf_st(RequestStage38::kPrefetchPoolRead);
@@ -267,55 +338,30 @@ again:
     if (SharedPrefetchPool::global().read_range(
             mid, get_path(), static_cast<uint64_t>(offset), buf, count,
             static_cast<uint64_t>(refill_offset), epoch)) {
-      BandwidthGovernor::global().record_prefetch_outcome(true);
+      record_once(true);
       return static_cast<ssize_t>(count);
     }
   }
 
-  // Cache miss: record live miss feedback for BandwidthGovernor, lazily
-  // reserve initial per-file cache blocks if eligible, then check eviction.
-  BandwidthGovernor::global().record_prefetch_outcome(false);
   ensure_initial_cache_blocks();
-  detect_eviction_on_cache_miss(get_remote_size(), offset);
 
   auto refill_end = align_up(offset + count, refill_unit);
   auto refill_size =
       std::min(get_remote_size() - refill_offset, refill_end - refill_offset);
   ensure_cache_blocks_for_refill(refill_offset, refill_size);
-  const uint64_t fg_start_us =
-      AccessLogStageAccumulator::is_active()
-          ? static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch())
-                    .count())
-          : 0;
   r = GET_BACKGROUND_OBJ_STORE_AND_PERFORM(
       fs_, do_refill_range, refill_offset, refill_size, count,
       static_cast<char *>(buf), offset, false);
   if (r == -EAGAIN) {
-    // P34-4: Attribute foreground wait-on-in-flight-prefetch overlap cleanly via
-    // compute_interval_overlap_us() into AccessLog `prefetch_us`.
-    const uint64_t wait_start_us =
-        AccessLogStageAccumulator::is_active()
-            ? static_cast<uint64_t>(
-                  std::chrono::duration_cast<std::chrono::microseconds>(
-                      std::chrono::steady_clock::now().time_since_epoch())
-                      .count())
-            : 0;
-    AUTO_USLEEP(eagain_sleep_us);
-    if (wait_start_us > 0) {
-      const uint64_t wait_end_us = static_cast<uint64_t>(
-          std::chrono::duration_cast<std::chrono::microseconds>(
-              std::chrono::steady_clock::now().time_since_epoch())
-              .count());
-      const uint64_t overlap_us = compute_interval_overlap_us(
-          fg_start_us, wait_end_us, wait_start_us, wait_end_us);
-      AccessLogStageAccumulator::add(AccessLogStageAccumulator::Stage::kPrefetch,
-                                     overlap_us);
-    }
-    eagain_sleep_us = std::min<uint64_t>(eagain_sleep_us * 2, 5000);
+    // P34-4 + P58 (N-P1-05) + G71-P0-18: Wait on in-flight background fill
+    // without polluting prefetch hit ratio or triggering eviction reset.
+    sleep_on_eagain();
     goto again;
-  } else if (is_refill_verify_error(r)) {
+  }
+  // True cache miss (foreground refill or fallback required): record once.
+  record_once(false);
+  detect_eviction_on_cache_miss(get_remote_size(), offset);
+  if (is_refill_verify_error(r)) {
     // Verified GET found a stale path or a replaced object version.
     // Propagate as-is to OssFileHandle::pread, which owns the
     // path-refresh retry.
@@ -418,18 +464,33 @@ size_t OssCachedReader::select_refill_unit(off_t offset, size_t count) {
 }
 
 ssize_t OssCachedReader::pread(void *buf, size_t count, off_t offset) {
+  // G71-P1-13: Guard negative offset and offset + count overflow.
+  if (unlikely(offset < 0)) return -EINVAL;
+  if (unlikely(count == 0)) return 0;
+  if (unlikely(static_cast<uint64_t>(offset) >
+               static_cast<uint64_t>(std::numeric_limits<off_t>::max()) -
+                   count)) {
+    return -EINVAL;
+  }
   off_t remote_size = get_remote_size();
   if (unlikely(offset >= (int64_t)remote_size)) {
     return 0;
   }
 
   count = std::min(count, (size_t)remote_size - offset);
-  do_prefetch(remote_size, offset, count);
+  // P64 (G63-P1-08): Consult per-handle CompatiblePrefetchFeedback gate.
+  if (prefetch_feedback_.prefetch_enabled()) {
+    do_prefetch(remote_size, offset, count);
+  }
 
   const size_t refill_unit = select_refill_unit(offset, count);
   const bool non_seq = advance_read_prefix_and_is_nonseq(offset, count);
   auto ret = do_pread(buf, count, offset, refill_unit);
   if (ret > 0) {
+    // G71-P1-14: Track sequential read pattern ONLY after the read succeeds so
+    // failed reads never pollute seek/sequential detection.
+    (void)prefetch_feedback_.track_configured_read(
+        static_cast<uint64_t>(offset), static_cast<uint64_t>(ret));
     const double pool_use =
         fs_->data_buffers_ ? fs_->data_buffers_->get_usage_ratio() : 1.0;
     const bool retain_nonseq = non_seq && (pool_use < 0.85);
@@ -449,22 +510,46 @@ ssize_t OssCachedReader::pin_rlocked(off_t offset, size_t count, void **buf) {
 }
 
 ssize_t OssCachedReader::pin(off_t offset, size_t count, void **buf) {
+  // G71-P1-13: Guard negative offset, null output pointer, and overflow.
+  if (unlikely(offset < 0 || !buf)) return -EINVAL;
+  if (unlikely(count == 0)) {
+    *buf = nullptr;
+    return 0;
+  }
+  if (unlikely(static_cast<uint64_t>(offset) >
+               static_cast<uint64_t>(std::numeric_limits<off_t>::max()) -
+                   count)) {
+    return -EINVAL;
+  }
   off_t remote_size = get_remote_size();
   if (unlikely(offset >= remote_size)) {
     return 0;
   }
 
   count = std::min(count, (size_t)remote_size - offset);
-  do_prefetch(remote_size, offset, count);
+  // P64 (G63-P1-08): Consult per-handle CompatiblePrefetchFeedback gate.
+  if (prefetch_feedback_.prefetch_enabled()) {
+    do_prefetch(remote_size, offset, count);
+  }
 
+  const uint64_t fb_epoch = prefetch_feedback_.current_epoch();
   const bool non_seq = advance_read_prefix_and_is_nonseq(offset, count);
   ssize_t ret = cache_handle_->pin(offset, count, buf);
   if (ret > 0) {
+    // G71-P1-14: Track sequential reads and hit outcomes on zero-copy pin()
+    // hits too so sequential pin() traffic recovers/maintains prefetching.
+    (void)prefetch_feedback_.record_outcome_if_epoch(fb_epoch, true);
+    BandwidthGovernor::global().record_prefetch_outcome(true);
+    (void)prefetch_feedback_.track_configured_read(
+        static_cast<uint64_t>(offset), static_cast<uint64_t>(ret));
     const double pool_use =
         fs_->data_buffers_ ? fs_->data_buffers_->get_usage_ratio() : 1.0;
     const bool retain_nonseq = non_seq && (pool_use < 0.85);
     cache_handle_->on_read_success(
         offset, get_prefetch_buffer_size(prefetch_window_size_), retain_nonseq);
+  } else if (ret == -EAGAIN) {
+    // In-flight write lock: fall back cleanly to pread() without counting miss.
+    return -ENOENT;
   }
 
   return ret;
@@ -485,12 +570,21 @@ ssize_t OssCachedReader::bg_try_refill_range(IObjStore *obj_store, off_t offset,
 
   uint64_t bg_eagain_sleep_us = 100;
 again:
+  // G71-P0-19: Respect cancellation token inside the -EAGAIN retry loop.
+  if (auto ctok = clouddrive::current_scoped_cancel_token();
+      ctok && ctok->is_cancelled()) {
+    return -ECANCELED;
+  }
   auto res = cache_handle_->query_refill_range(offset, count);
   if (0 == res.second) return count;
 
   ssize_t ret = do_refill_range(obj_store, res.first, res.second, count,
                                 nullptr, 0, true);
   if (ret == -EAGAIN) {
+    if (auto ctok = clouddrive::current_scoped_cancel_token();
+        ctok && ctok->is_cancelled()) {
+      return -ECANCELED;
+    }
     AUTO_USLEEP(bg_eagain_sleep_us);
     bg_eagain_sleep_us = std::min<uint64_t>(bg_eagain_sleep_us * 2, 5000);
     goto again;
@@ -550,18 +644,21 @@ ssize_t OssCachedReader::do_refill_range(IObjStore *obj_store,
   // requested tail while the buffer is still populated.
   auto filler = [&](RangeBuffer &rb) -> ssize_t {
     filler_invoked = true;
-    // P18 (P1-11) + P30 (P1): Virtual-timeline BandwidthGovernor throttles ONLY
-    // background prefetch with per-mount + global caps, cancellable 10ms slice
-    // wait, and closed-loop PrefetchConcurrencyLimiter feedback.
+    // P18 (P1-11) + P30 (P1) + G71-P0-19: Debit virtual bandwidth timeline ONCE
+    // per background prefetch chunk, and ONLY sleep when the per-mount
+    // PrefetchConcurrencyLimiter has stepped down to min concurrency (`== 1`).
     if (from_bg_prefetch) {
       const uint64_t mid = SharedPrefetchPool::mount_id_for_ptr(fs_);
       auto &gov = BandwidthGovernor::global();
       if (gov.limit_bps() > 0 || gov.mount_limit_bps(mid) > 0) {
+        auto lim = gov.concurrency_limiter_for_mount(
+            mid, static_cast<uint32_t>(std::max<int>(
+                     1, fs_->options_.prefetch_concurrency_per_file)));
         const double live_hit_ratio = gov.current_prefetch_hit_ratio();
         const uint64_t anchor = gov.begin_transfer_anchor_us();
         uint64_t delay_us = gov.throttle_background_for_mount_us(
             mid, refill_size, live_hit_ratio, anchor);
-        if (delay_us > 0) {
+        if (delay_us > 0 && (!lim || lim->should_sleep_on_throttle())) {
           auto ctok = clouddrive::current_scoped_cancel_token();
           if (!BandwidthGovernor::wait_throttle_cancellable_us(
                   delay_us,
@@ -619,47 +716,56 @@ ssize_t OssCachedReader::do_refill_range(IObjStore *obj_store,
         (!from_bg_prefetch &&
          static_cast<off_t>(refill_off) >
              read_prefix_end_.load(std::memory_order_acquire));
-    // P37-9 + P38-3: Never poison SharedPrefetchPool with a short/truncated
-    // GET, and gate chunk insertion purely by live pool budget_bytes() (no
-    // artificial 8 MiB hard cap blocking 16-32 MiB sequential refill units).
+    // P37-9 + P38-3 + G71-P1-14: Never poison SharedPrefetchPool with a short
+    // GET, and skip redundant full-chunk heap std::string copies when the pool
+    // budget is 0, when the block is already present in SharedPrefetchPool, or
+    // for sequential non-CloudDrive non-Random prefetch already held in local
+    // BlockCache.
     const bool complete_refill =
         (got > 0 && static_cast<size_t>(got) == refill_size);
-    if (complete_refill &&
-        (from_bg_prefetch || nonseq_retain || fs_->is_cloud_drive_mode()) &&
-        static_cast<uint64_t>(got) <= SharedPrefetchPool::global().budget_bytes() &&
+    const uint64_t pool_budget = SharedPrefetchPool::global().budget_bytes();
+    const bool want_shared_pool =
+        nonseq_retain || fs_->is_cloud_drive_mode() ||
+        (from_bg_prefetch && fs_->write_mode() == WriteMode::Random);
+    if (complete_refill && !fs_->is_ssec_encrypted() && want_shared_pool &&
+        pool_budget > 0 && static_cast<uint64_t>(got) <= pool_budget &&
         inode_->object_epoch.load(std::memory_order_acquire) == pre_get_epoch) {
-      // P34-1: Build a single shared_ptr<std::string> directly (avoiding extra
-      // std::string -> make_shared move/copy) and protect active sequential
-      // streams when inserting speculative non-sequential revisit blocks.
-      const struct iovec *vi = buffer.iovec();
-      int vc = buffer.iovcnt();
-      std::shared_ptr<std::string> pf_shared;
-      if (vc == 1 && vi[0].iov_len >= static_cast<size_t>(got)) {
-        pf_shared = std::make_shared<std::string>(
-            static_cast<const char *>(vi[0].iov_base),
-            static_cast<size_t>(got));
-      } else {
-        pf_shared = std::make_shared<std::string>();
-        pf_shared->reserve(static_cast<size_t>(got));
-        for (int idx = 0;
-             idx < vc && pf_shared->size() < static_cast<size_t>(got); ++idx) {
-          size_t take = std::min(vi[idx].iov_len,
-                                 static_cast<size_t>(got) - pf_shared->size());
-          if (take > 0) {
-            pf_shared->append(static_cast<const char *>(vi[idx].iov_base), take);
+      const uint64_t mid = SharedPrefetchPool::mount_id_for_ptr(fs_);
+      const std::string cur_path = get_path();
+      if (!SharedPrefetchPool::global().lookup(mid, cur_path, refill_off,
+                                               pre_get_epoch)) {
+        const struct iovec *vi = buffer.iovec();
+        int vc = buffer.iovcnt();
+        std::shared_ptr<std::string> pf_shared;
+        if (vc == 1 && vi[0].iov_len >= static_cast<size_t>(got)) {
+          pf_shared = std::make_shared<std::string>(
+              static_cast<const char *>(vi[0].iov_base),
+              static_cast<size_t>(got));
+        } else {
+          pf_shared = std::make_shared<std::string>();
+          pf_shared->reserve(static_cast<size_t>(got));
+          for (int idx = 0;
+               idx < vc && pf_shared->size() < static_cast<size_t>(got);
+               ++idx) {
+            size_t take = std::min(
+                vi[idx].iov_len, static_cast<size_t>(got) - pf_shared->size());
+            if (take > 0) {
+              pf_shared->append(static_cast<const char *>(vi[idx].iov_base),
+                                take);
+            }
           }
         }
-      }
-      if (pf_shared && pf_shared->size() == static_cast<size_t>(got) &&
-          inode_->object_epoch.load(std::memory_order_acquire) ==
-              pre_get_epoch) {
-        const uint64_t mid = SharedPrefetchPool::mount_id_for_ptr(fs_);
-        const auto tier = (nonseq_retain && !from_bg_prefetch)
-                              ? PrefetchRetentionTier::kRevisitOnly
-                              : PrefetchRetentionTier::kActiveWindow;
-        SharedPrefetchPool::global().insert_shared(
-            mid, get_path(), refill_off, std::move(pf_shared), tier, 0,
-            pre_get_epoch, /*protect_active=*/(tier == PrefetchRetentionTier::kRevisitOnly));
+        if (pf_shared && pf_shared->size() == static_cast<size_t>(got) &&
+            inode_->object_epoch.load(std::memory_order_acquire) ==
+                pre_get_epoch) {
+          const auto tier = (nonseq_retain && !from_bg_prefetch)
+                                ? PrefetchRetentionTier::kRevisitOnly
+                                : PrefetchRetentionTier::kActiveWindow;
+          SharedPrefetchPool::global().insert_shared(
+              mid, cur_path, refill_off, std::move(pf_shared), tier, 0,
+              pre_get_epoch,
+              /*protect_active=*/(tier == PrefetchRetentionTier::kRevisitOnly));
+        }
       }
     }
 
@@ -748,16 +854,26 @@ ssize_t OssCachedReader::do_verified_refill_get(IObjStore *obj_store,
              path_snap);
     return -E_REFILL_ETAG_MISMATCH;
   }
-  if (ret >= 0 && !expected_etag.empty() && !response_etag.empty()) {
-    CompactEtag got_etag;
-    got_etag.assign(response_etag);
-    if (got_etag.to_string() != expected_etag.to_string()) {
-      // P29 (P0-11): Return -E_REFILL_ETAG_MISMATCH (not -ESTALE) so
-      // OssFileHandle::pread()'s `is_refill_verify_error()` self-refresh &
-      // retry path engages cleanly instead of propagating raw -ESTALE!
-      LOG_WARN("verified refill etag mismatch, path `, expected `, got `",
-               path_snap, expected_etag.to_string(), response_etag);
-      return -E_REFILL_ETAG_MISMATCH;
+  if (ret >= 0 && !expected_etag.empty()) {
+    if (response_etag.empty()) {
+      // P64 (G63-P0-12): Fail closed when an ETag-capable backend omits ETag
+      // on a verified range GET instead of silently bypassing verification.
+      if (obj_store->get_backend_type() != IObjStore::StorageBackend::kHDFS) {
+        LOG_WARN("verified refill missing response etag, path `, expected `",
+                 path_snap, expected_etag.to_string());
+        return -E_REFILL_ETAG_MISMATCH;
+      }
+    } else {
+      CompactEtag got_etag;
+      got_etag.assign(response_etag);
+      if (got_etag.to_string() != expected_etag.to_string()) {
+        // P29 (P0-11): Return -E_REFILL_ETAG_MISMATCH (not -ESTALE) so
+        // OssFileHandle::pread()'s `is_refill_verify_error()` self-refresh &
+        // retry path engages cleanly instead of propagating raw -ESTALE!
+        LOG_WARN("verified refill etag mismatch, path `, expected `, got `",
+                 path_snap, expected_etag.to_string(), response_etag);
+        return -E_REFILL_ETAG_MISMATCH;
+      }
     }
   }
   return ret;
@@ -792,13 +908,20 @@ ssize_t OssRandWriterCachedReader::do_verified_refill_get(
   }
   if (ret < 0) return ret;
 
-  if (!expected_etag.empty() && !response_etag.empty() &&
-      !expected_etag.equals(response_etag)) {
-    // clang-format off
-    LOG_WARN("verified refill etag mismatch, path `, expected etag `, response etag `",
-             path_snap, expected_etag.to_string(), response_etag);
-    // clang-format on
-    return -E_REFILL_ETAG_MISMATCH;
+  if (!expected_etag.empty()) {
+    if (response_etag.empty()) {
+      if (obj_store->get_backend_type() != IObjStore::StorageBackend::kHDFS) {
+        LOG_WARN("verified refill missing response etag, path `, nodeid `, expected `",
+                 path_snap, inode_->nodeid, expected_etag.to_string());
+        return -E_REFILL_ETAG_MISMATCH;
+      }
+    } else if (!expected_etag.equals(response_etag)) {
+      // clang-format off
+      LOG_WARN("verified refill etag mismatch, path `, expected etag `, response etag `",
+               path_snap, expected_etag.to_string(), response_etag);
+      // clang-format on
+      return -E_REFILL_ETAG_MISMATCH;
+    }
   }
   return ret;
 }
@@ -954,6 +1077,13 @@ ssize_t serve_appendable_dirty_read(
     OssFs *fs, FileInode *inode, std::string_view path, void *buf, size_t count,
     off_t offset, Delegate<void, off_t> note_clean_size,
     Delegate<ssize_t, void *, size_t, off_t> read_clean) {
+  if (unlikely(offset < 0)) return -EINVAL;
+  if (unlikely(count == 0)) return 0;
+  if (unlikely(static_cast<uint64_t>(offset) >
+               static_cast<uint64_t>(std::numeric_limits<off_t>::max()) -
+                   count)) {
+    return -EINVAL;
+  }
   const size_t buffer_size = fs->get_options().upload_buffer_size;
 
   auto dirty_fh = inode->dirty_fh;
@@ -1081,22 +1211,33 @@ ssize_t OssDirectReader::read_range_from_oss(void *buf, size_t count,
     std::lock_guard<std::mutex> lk(direct_etag_mu_);
     expected_etag = direct_expected_etag_;
   }
+  const uint64_t mid = SharedPrefetchPool::mount_id_for_ptr(fs_);
+  // P58 (N-P1-03): Foreground direct reads MUST NEVER sleep on
+  // BandwidthGovernor (zero-sleep foreground guarantee); they only account
+  // bytes after completion to pace background prefetch.
   std::string response_etag;
   iovec iov{buf, count};
-  ssize_t r = PERFORM_BACKGROUND_OBJ_REQUEST(
-      fs_, get_object_range, get_path(), &iov, 1, offset, &response_etag);
+  bool is_hdfs = false;
+  std::string path_snap = get_path();
+  auto do_direct_get = [&](IObjStore *store, int) -> ssize_t {
+    is_hdfs = (store->get_backend_type() == IObjStore::StorageBackend::kHDFS);
+    return store->get_object_range(
+        path_snap, &iov, 1, offset,
+        expected_etag.empty() ? nullptr : &response_etag);
+  };
+  ssize_t r = GET_BACKGROUND_OBJ_STORE_AND_PERFORM(fs_, do_direct_get, 0);
   // P46-10: Map -ENOENT / -ESTALE identically to OssCachedReader so
   // OssFileHandle::pread()'s path/ETag auto-refresh retry works for O_DIRECT
   // reads too (rename + external overwrite self-refresh).
   if (r == -ENOENT) {
     LOG_WARN("OssDirectReader got -ENOENT, anchored path may be stale, path `",
-             get_path());
+             path_snap);
     return -E_REFILL_PATH_ENOENT;
   }
   if (r == -ESTALE) {
     LOG_WARN(
         "OssDirectReader got -ESTALE, triggering clean inode refresh, path `",
-        get_path());
+        path_snap);
     return -E_REFILL_ETAG_MISMATCH;
   }
   if (r < 0) return r;
@@ -1104,25 +1245,41 @@ ssize_t OssDirectReader::read_range_from_oss(void *buf, size_t count,
   // BandwidthGovernor so direct bursts properly pace concurrent background
   // prefetch without sleeping foreground reads.
   if (r > 0) {
-    const uint64_t mid = SharedPrefetchPool::mount_id_for_ptr(fs_);
     BandwidthGovernor::global().account_foreground_for_mount(
         mid, static_cast<uint64_t>(r));
   }
-  if (!expected_etag.empty() && !response_etag.empty() &&
-      !expected_etag.equals(response_etag)) {
-    LOG_WARN("OssDirectReader etag mismatch, path `, expected `, got `",
-             get_path(), expected_etag.to_string(), response_etag);
-    return -E_REFILL_ETAG_MISMATCH;
+  // G71-P1-13: Mirror fail-closed empty-ETag verification on ETag-capable
+  // backends (matching OssCachedReader::do_verified_refill_get).
+  if (!expected_etag.empty()) {
+    if (response_etag.empty()) {
+      if (!is_hdfs) {
+        LOG_WARN("OssDirectReader missing response etag, path `, expected `",
+                 path_snap, expected_etag.to_string());
+        return -E_REFILL_ETAG_MISMATCH;
+      }
+    } else if (!expected_etag.equals(response_etag)) {
+      LOG_WARN("OssDirectReader etag mismatch, path `, expected `, got `",
+               path_snap, expected_etag.to_string(), response_etag);
+      return -E_REFILL_ETAG_MISMATCH;
+    }
   }
   if (static_cast<size_t>(r) != count) {
     LOG_ERROR("OssDirectReader short read for `, off `, expected `, got `",
-              get_path(), offset, count, r);
+              path_snap, offset, count, r);
     return -EIO;
   }
   return r;
 }
 
 ssize_t OssDirectReader::pread(void *buf, size_t count, off_t offset) {
+  // G71-P1-13: Guard negative offset and offset + count overflow.
+  if (unlikely(offset < 0)) return -EINVAL;
+  if (unlikely(count == 0)) return 0;
+  if (unlikely(static_cast<uint64_t>(offset) >
+               static_cast<uint64_t>(std::numeric_limits<off_t>::max()) -
+                   count)) {
+    return -EINVAL;
+  }
   auto file_size = file_size_.load();
   if (unlikely(offset >= file_size)) {
     return 0;

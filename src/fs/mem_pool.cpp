@@ -83,6 +83,7 @@ std::vector<char *> FixedBlockMemoryPool::take_blocks_locked(size_t count,
     addresses.push_back(cached_block_list_.back());
     cached_block_list_.pop_back();
   }
+  note_used_peak_locked();
   return addresses;
 }
 

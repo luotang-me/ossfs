@@ -1836,6 +1836,17 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
               }
               d.bucket.assign(v.data(), v.size());
             } else if (k == "endpoint" || k == "transport_endpoint") {
+              // P55 (P2-08): Reject control chars, spaces, or commas in endpoint.
+              bool bad_ep = false;
+              for (unsigned char ch : v) {
+                if (ch <= 0x20u || ch == ',' || ch == ';' || ch == '\\') {
+                  bad_ep = true;
+                  break;
+                }
+              }
+              if (bad_ep) {
+                return einval_reply("unsafe endpoint delimiter");
+              }
               d.transport_endpoint.assign(v.data(), v.size());
             } else if (k == "readonly") {
               if (v == "true" || v == "1") {
@@ -1871,9 +1882,19 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
         }
         mgr.unregister_mount(toks[1]);
       } else if (toks.size() >= 2 && toks[0] == "quota") {
-        uint64_t mb = std::strtoull(toks[1].c_str(), nullptr, 10);
-        if (mb == 0) return "ERROR quota MB must be > 0\n";
-        mgr.shared_quota().set_total_limit(mb * 1024ULL * 1024ULL);
+        // P55 (P2-08): Strict unsigned integer parsing (reject negatives & tail).
+        const std::string &qs = toks[1];
+        if (qs.empty() || qs[0] == '-' || qs[0] == '+') {
+          return einval_reply("invalid quota MB");
+        }
+        errno = 0;
+        char *ep = nullptr;
+        unsigned long long mb = std::strtoull(qs.c_str(), &ep, 10);
+        if (errno != 0 || ep != qs.c_str() + qs.size() || mb == 0) {
+          return einval_reply("quota MB must be positive integer");
+        }
+        mgr.shared_quota().set_total_limit(static_cast<uint64_t>(mb) * 1024ULL *
+                                           1024ULL);
       } else if (toks[0] != "status") {
         return "ERROR usage: cd-mounts [status|register <id> <mnt> <backend> [transport] [bucket=<name>]|unregister <id>|quota <mb>]\n";
       }
@@ -1937,10 +1958,22 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
   }
 
   if (cmd == "lock-clear") {
+    auto parse_strict_u64 = [](const std::string &s, uint64_t *out) -> bool {
+      if (s.empty() || s[0] == '-' || s[0] == '+') return false;
+      errno = 0;
+      char *ep = nullptr;
+      unsigned long long v = std::strtoull(s.c_str(), &ep, 10);
+      if (errno != 0 || ep != s.c_str() + s.size()) return false;
+      *out = static_cast<uint64_t>(v);
+      return true;
+    };
     auto toks = split_ws_tokens(rest);
     if (toks.size() >= 2) {
-      uint64_t ino = std::strtoull(toks[0].c_str(), nullptr, 10);
-      uint64_t owner = std::strtoull(toks[1].c_str(), nullptr, 10);
+      uint64_t ino = 0, owner = 0;
+      if (!parse_strict_u64(toks[0], &ino) ||
+          !parse_strict_u64(toks[1], &owner)) {
+        return "{\"ok\":false,\"error\":\"invalid ino or owner\"}\n";
+      }
       size_t n1 = PosixLockManager::global().release_owner(ino, owner);
       size_t n2 = PosixLockManager::global().release_flock_owner(ino, owner);
       return "{\"ok\":true,\"cleared\":" + std::to_string(n1 + n2) + "}\n";

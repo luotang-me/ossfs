@@ -51,7 +51,8 @@ int split_command_tokens(const std::string &command,
 
 int run_process_safe(const std::vector<std::string> &args,
                      std::string &stdout_output, std::string &stderr_output,
-                     size_t max_output_size, int timeout_sec = -1);
+                     size_t max_output_size, int timeout_sec = -1,
+                     bool fail_on_truncate = true);
 
 time_t parse_iso8601_time(std::string_view s);
 
@@ -110,6 +111,13 @@ bool uds_peer_closed(int fd);
 // (key/secret/token/password/auth/sig/cred/cookie/sas/kms/sse-c/passphrase).
 bool is_sensitive_option_key(std::string_view key);
 std::string redact_mount_options(std::string_view raw_opts);
+
+// P49 (P0-A26, TosFuse utils/config_loader.cc): Safe non-blocking regular-file
+// loader defending against readerless FIFO hangs and `/dev/zero`/oversized OOM.
+// Uses O_RDONLY|O_NONBLOCK|O_CLOEXEC + fstat(S_ISREG) + bounded streaming read.
+bool read_regular_file_bounded(const std::string &path, std::string *out,
+                               size_t max_bytes = 1024ULL * 1024ULL,
+                               int *err_out = nullptr);
 
 // Blocks every blockable signal for the dynamic scope and restores the
 // previous mask on exit. A new thread inherits its creator's mask, so wrap a

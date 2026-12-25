@@ -32,6 +32,7 @@
 
 #include "common/io_priority.h"
 #include "common/logger.h"
+#include "metric/metrics_server.h"
 #include "common/utils.h"
 #include "metric/metrics.h"
 
@@ -624,7 +625,8 @@ bool parse_content_range(std::string_view hdr, ContentRangeSpec *out) {
 int validate_range_response(const HttpResponse &resp, uint64_t offset,
                             uint64_t size, uint64_t expected_item_size,
                             uint64_t *size_drift_total_out,
-                            std::string *reason_out) {
+                            std::string *reason_out,
+                            bool require_content_range_on_206) {
   if (size_drift_total_out) *size_drift_total_out = 0;
   auto fail = [&](const char *msg) -> int {
     if (reason_out) *reason_out = msg;
@@ -671,7 +673,14 @@ int validate_range_response(const HttpResponse &resp, uint64_t offset,
     if (has_cl && !parse_u64_strict(cl_hdr, &cl)) {
       return fail("malformed HTTP 206 Content-Length header");
     }
-    if (!cr.empty()) {
+    if (cr.empty()) {
+      if (require_content_range_on_206) {
+        return fail("missing HTTP 206 Content-Range header");
+      }
+      if (has_cl && resp.sink_bytes != cl) {
+        return fail("HTTP 206 payload truncated relative to Content-Length");
+      }
+    } else {
       ContentRangeSpec spec;
       if (!parse_content_range(cr, &spec)) {
         return fail("malformed HTTP 206 Content-Range header");
@@ -699,8 +708,6 @@ int validate_range_response(const HttpResponse &resp, uint64_t offset,
           spec.total != expected_item_size) {
         if (size_drift_total_out) *size_drift_total_out = spec.total;
       }
-    } else if (has_cl && resp.sink_bytes != cl) {
-      return fail("HTTP 206 payload truncated relative to Content-Length");
     }
     if (resp.sink_bytes > size) {
       return fail("HTTP 206 payload exceeds requested size");
@@ -1376,6 +1383,8 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       {
         DECLARE_METRIC_VALUE(cd_api_error, Metric::kOssMetrics, elapsed_us, 0,
                              1);
+        Metric::record_cd_api_error(http_method_name(req.method), 0,
+                                    "transport_errno");
       }
       return r;
     }
@@ -1423,6 +1432,8 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       if (resp.status >= 400) {
         DECLARE_METRIC_VALUE(cd_api_error, Metric::kOssMetrics, elapsed_us, 0,
                              1);
+        Metric::record_cd_api_error(http_method_name(req.method), resp.status,
+                                    "http_error");
       }
       return 0;
     }

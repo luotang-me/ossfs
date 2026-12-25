@@ -53,6 +53,19 @@ class FixedBlockMemoryPool {
 
   double get_usage_ratio();
 
+  // P53 (P1-19): Window-resettable peak used blocks / bytes for Prometheus
+  // scrape-interval high-water visibility.
+  size_t take_peak_used_blocks() {
+    SCOPED_LOCK(lock_);
+    size_t peak = std::max(peak_used_, used_);
+    peak_used_ = used_;
+    return peak;
+  }
+  size_t take_peak_used_memory() { return take_peak_used_blocks() * block_size_; }
+  void note_used_peak_locked() {
+    if (used_ > peak_used_) peak_used_ = used_;
+  }
+
   FixedBlockMemoryPool(const FixedBlockMemoryPool &) = delete;
   FixedBlockMemoryPool &operator=(const FixedBlockMemoryPool &) = delete;
   FixedBlockMemoryPool(FixedBlockMemoryPool &&) = delete;
@@ -89,6 +102,7 @@ class FixedBlockMemoryPool {
   photon::spinlock lock_;
   std::vector<char *> cached_block_list_;
   size_t used_ = 0;
+  size_t peak_used_ = 0;
 
  private:
   std::mutex purger_lock_;

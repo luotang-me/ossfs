@@ -308,7 +308,8 @@ int split_command_tokens(const std::string &command,
 
 int run_process_safe(const std::vector<std::string> &args,
                      std::string &stdout_output, std::string &stderr_output,
-                     size_t max_output_size, int timeout_sec) {
+                     size_t max_output_size, int timeout_sec,
+                     bool fail_on_truncate) {
   if (args.empty()) return -EINVAL;
 
   stdout_output.clear();
@@ -340,42 +341,66 @@ int run_process_safe(const std::vector<std::string> &args,
     return -1;
   }
 
+  auto cleanup_pipes = [&]() {
+    close(stdout_pipe[0]);
+    close(stdout_pipe[1]);
+    close(stderr_pipe[0]);
+    close(stderr_pipe[1]);
+  };
   posix_spawn_file_actions_t actions;
   posix_spawnattr_t attr;
-  if (::posix_spawn_file_actions_init(&actions) != 0) {
-    close(stdout_pipe[0]);
-    close(stdout_pipe[1]);
-    close(stderr_pipe[0]);
-    close(stderr_pipe[1]);
+  int fa_rc = ::posix_spawn_file_actions_init(&actions);
+  if (fa_rc != 0) {
+    cleanup_pipes();
+    errno = fa_rc;
     return -1;
   }
-  if (::posix_spawnattr_init(&attr) != 0) {
+  int at_rc = ::posix_spawnattr_init(&attr);
+  if (at_rc != 0) {
     ::posix_spawn_file_actions_destroy(&actions);
-    close(stdout_pipe[0]);
-    close(stdout_pipe[1]);
-    close(stderr_pipe[0]);
-    close(stderr_pipe[1]);
+    cleanup_pipes();
+    errno = at_rc;
     return -1;
   }
-  (void)::posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1],
-                                           STDOUT_FILENO);
-  (void)::posix_spawn_file_actions_adddup2(&actions, stderr_pipe[1],
-                                           STDERR_FILENO);
-  (void)::posix_spawn_file_actions_addclose(&actions, stdout_pipe[0]);
-  (void)::posix_spawn_file_actions_addclose(&actions, stdout_pipe[1]);
-  (void)::posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]);
-  (void)::posix_spawn_file_actions_addclose(&actions, stderr_pipe[1]);
-
-  sigset_t empty_mask;
-  sigemptyset(&empty_mask);
-  sigset_t sigdef_set;
-  sigemptyset(&sigdef_set);
-  sigaddset(&sigdef_set, SIGPIPE);
-  (void)::posix_spawnattr_setsigmask(&attr, &empty_mask);
-  (void)::posix_spawnattr_setsigdefault(&attr, &sigdef_set);
-  (void)::posix_spawnattr_setflags(&attr,
-                                   POSIX_SPAWN_SETSIGMASK |
-                                       POSIX_SPAWN_SETSIGDEF);
+  // P76 (G71-P1-24): Redirect STDIN to /dev/null and check EVERY posix_spawn_*
+  // return code with clean resource rollback on failure.
+  int prep_rc = 0;
+  if ((prep_rc = ::posix_spawn_file_actions_addopen(
+           &actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) == 0 &&
+      (prep_rc = ::posix_spawn_file_actions_adddup2(
+           &actions, stdout_pipe[1], STDOUT_FILENO)) == 0 &&
+      (prep_rc = ::posix_spawn_file_actions_adddup2(
+           &actions, stderr_pipe[1], STDERR_FILENO)) == 0 &&
+      (prep_rc = ::posix_spawn_file_actions_addclose(&actions, stdout_pipe[0])) ==
+          0 &&
+      (prep_rc = ::posix_spawn_file_actions_addclose(&actions, stdout_pipe[1])) ==
+          0 &&
+      (prep_rc = ::posix_spawn_file_actions_addclose(&actions, stderr_pipe[0])) ==
+          0 &&
+      (prep_rc = ::posix_spawn_file_actions_addclose(&actions, stderr_pipe[1])) ==
+          0) {
+    sigset_t empty_mask;
+    sigemptyset(&empty_mask);
+    sigset_t sigdef_set;
+    sigemptyset(&sigdef_set);
+    sigaddset(&sigdef_set, SIGPIPE);
+    // P67 (G63-P1-19): Place child in its own process group so timeout kills
+    // grandchildren cleanly without leaking zombie helpers or hanging pipes.
+    if ((prep_rc = ::posix_spawnattr_setsigmask(&attr, &empty_mask)) == 0 &&
+        (prep_rc = ::posix_spawnattr_setsigdefault(&attr, &sigdef_set)) == 0 &&
+        (prep_rc = ::posix_spawnattr_setpgroup(&attr, 0)) == 0) {
+      prep_rc = ::posix_spawnattr_setflags(
+          &attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF |
+                     POSIX_SPAWN_SETPGROUP);
+    }
+  }
+  if (prep_rc != 0) {
+    ::posix_spawn_file_actions_destroy(&actions);
+    ::posix_spawnattr_destroy(&attr);
+    cleanup_pipes();
+    errno = prep_rc;
+    return -1;
+  }
 
   pid_t pid = -1;
   int sp_rc = ::posix_spawn(&pid, cargs[0], &actions, &attr, cargs.data(),
@@ -383,10 +408,7 @@ int run_process_safe(const std::vector<std::string> &args,
   ::posix_spawn_file_actions_destroy(&actions);
   ::posix_spawnattr_destroy(&attr);
   if (sp_rc != 0 || pid <= 0) {
-    close(stdout_pipe[0]);
-    close(stdout_pipe[1]);
-    close(stderr_pipe[0]);
-    close(stderr_pipe[1]);
+    cleanup_pipes();
     errno = sp_rc ? sp_rc : errno;
     return -1;
   }
@@ -434,10 +456,17 @@ int run_process_safe(const std::vector<std::string> &args,
         ssize_t n = read(read_fd[i], buf, sizeof(buf));
         if (n > 0) {
           made_progress = true;
-          output[i]->append(buf, n);
-          if (output[i]->size() > max_output_size) {
+          if (output[i]->size() < max_output_size) {
+            size_t take = std::min<size_t>(
+                static_cast<size_t>(n), max_output_size - output[i]->size());
+            output[i]->append(buf, take);
+            if (static_cast<size_t>(n) > take) {
+              truncated = true;
+              if (fail_on_truncate) goto exit;
+            }
+          } else {
             truncated = true;
-            goto exit;
+            if (fail_on_truncate) goto exit;
           }
         } else if (n == -1) {
           if (errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -473,38 +502,57 @@ int run_process_safe(const std::vector<std::string> &args,
   }
 
 exit:
-  if (timed_out || truncated) {
-    kill(pid, SIGTERM);
+  if (timed_out || (truncated && fail_on_truncate)) {
+    (void)::kill(-pid, SIGTERM);
+    (void)::kill(pid, SIGTERM);
     yield_us(10000);  // 10ms
-    kill(pid, SIGKILL);
+    (void)::kill(-pid, SIGKILL);
+    (void)::kill(pid, SIGKILL);
   }
 
   close(stdout_pipe[0]);
   close(stderr_pipe[0]);
 
+  // P76 (G71-P1-24): After pipe EOF (including children that close stdout/stderr
+  // early and keep running), poll waitpid(WNOHANG) against `timeout_sec` and
+  // escalate SIGTERM -> SIGKILL to `-pid` instead of unbounded blocking waitpid!
   int status = 0;
-  if (photon::CURRENT != nullptr) {
-    while (true) {
-      pid_t wr = ::waitpid(pid, &status, WNOHANG);
-      if (wr == pid) break;
-      if (wr < 0) {
-        if (errno == EINTR) continue;
-        return -1;
-      }
-      photon::thread_usleep(2000);
-    }
-  } else {
-    while (::waitpid(pid, &status, 0) == -1) {
+  bool killed_after_eof = timed_out || (truncated && fail_on_truncate);
+  const auto wait_deadline =
+      (timeout_sec > 0)
+          ? (start_time + std::chrono::seconds(timeout_sec))
+          : std::chrono::steady_clock::time_point::max();
+  while (true) {
+    pid_t wr = ::waitpid(pid, &status, WNOHANG);
+    if (wr == pid) break;
+    if (wr < 0) {
       if (errno == EINTR) continue;
       return -1;
     }
+    if (!killed_after_eof && timeout_sec > 0 &&
+        std::chrono::steady_clock::now() >= wait_deadline) {
+      timed_out = true;
+      killed_after_eof = true;
+      (void)::kill(-pid, SIGTERM);
+      (void)::kill(pid, SIGTERM);
+      for (int k = 0; k < 25; ++k) {
+        yield_us(2000);
+        pid_t r2 = ::waitpid(pid, &status, WNOHANG);
+        if (r2 == pid) goto reaped;
+        if (r2 < 0 && errno != EINTR) return -1;
+      }
+      (void)::kill(-pid, SIGKILL);
+      (void)::kill(pid, SIGKILL);
+    }
+    yield_us(2000);
   }
+reaped:
 
   if (timed_out) {
     return -ETIMEDOUT;
   }
 
-  if (truncated) {
+  if (truncated && fail_on_truncate) {
     return -ENOMEM;
   }
 
@@ -1020,6 +1068,7 @@ bool is_sensitive_option_key(std::string_view key) {
       "sse-c",     "passphrase", "private", "bearer",   "proxy",
       "additional_headers",      "headers",
   };
+  if (low == "sk" || low == "ak") return true;
   for (std::string_view p : kPatterns) {
     if (low.find(p) != std::string::npos) return true;
   }
@@ -1046,22 +1095,73 @@ static std::string redact_url_userinfo(std::string_view val) {
 
 std::string redact_mount_options(std::string_view raw_opts) {
   if (raw_opts.empty()) return {};
+  auto decode_opt_escapes = [](std::string_view s) -> std::string {
+    std::string dec;
+    dec.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (s[i] == '\\' && i + 1 < s.size()) {
+        if (i + 3 < s.size() && s[i + 1] >= '0' && s[i + 1] <= '3' &&
+            s[i + 2] >= '0' && s[i + 2] <= '7' && s[i + 3] >= '0' &&
+            s[i + 3] <= '7') {
+          unsigned v = static_cast<unsigned>(s[i + 1] - '0') * 64U +
+                       static_cast<unsigned>(s[i + 2] - '0') * 8U +
+                       static_cast<unsigned>(s[i + 3] - '0');
+          dec.push_back(static_cast<char>(v));
+          i += 3;
+          continue;
+        }
+        dec.push_back(s[i + 1]);
+        ++i;
+        continue;
+      }
+      dec.push_back(s[i]);
+    }
+    return dec;
+  };
+  // Check whether a value fragment embeds a hidden `,sensitive_key=...`
+  // smuggled via `\,` or `\054` / `\075` (ByteFuse MountInfoForLog defense).
+  auto has_embedded_sensitive_kv = [&](const std::string &decoded) -> bool {
+    size_t p = 0;
+    while (p < decoded.size()) {
+      size_t c = decoded.find(',', p);
+      std::string_view part = (c == std::string::npos)
+                                  ? std::string_view(decoded).substr(p)
+                                  : std::string_view(decoded).substr(p, c - p);
+      size_t eq = part.find('=');
+      if (eq != std::string_view::npos) {
+        std::string_view k = part.substr(0, eq);
+        while (!k.empty() && (k.front() == '-' || k.front() == ' ')) {
+          k.remove_prefix(1);
+        }
+        if (is_sensitive_option_key(k)) return true;
+      }
+      if (c == std::string::npos) break;
+      p = c + 1;
+    }
+    return false;
+  };
+
   std::string out;
   out.reserve(raw_opts.size());
   size_t pos = 0;
   bool redact_next_ws_value = false;
   while (pos < raw_opts.size()) {
     // Support both comma-separated (-o a=1,b=2) and whitespace-separated CLI
-    // opts, respecting `\,` and `\ ` backslash escapes so secrets containing
-    // escaped commas never leak trailing fragments.
+    // opts, tracking backslash parity so escaped commas/spaces never split
+    // secrets while decoded embedded secrets are still detected and masked.
     size_t sep = pos;
+    size_t backslashes = 0;
     while (sep < raw_opts.size()) {
       char ch = raw_opts[sep];
-      if (ch == '\\' && sep + 1 < raw_opts.size()) {
-        sep += 2;
-        continue;
+      if ((ch == ',' || ch == ' ' || ch == '\t' || ch == '\n') &&
+          (backslashes % 2 == 0)) {
+        break;
       }
-      if (ch == ',' || ch == ' ' || ch == '\t' || ch == '\n') break;
+      if (ch == '\\') {
+        ++backslashes;
+      } else {
+        backslashes = 0;
+      }
       ++sep;
     }
     std::string_view tok = raw_opts.substr(pos, sep - pos);
@@ -1073,28 +1173,50 @@ std::string redact_mount_options(std::string_view raw_opts) {
         redact_next_ws_value = false;
       } else {
         redact_next_ws_value = false;
-        // Re-evaluate this token as a flag below.
         goto handle_tok;
       }
     } else {
     handle_tok:
-      size_t eq = tok.find('=');
-      if (eq != std::string_view::npos) {
-        std::string_view k = tok.substr(0, eq);
+      const std::string decoded_tok = decode_opt_escapes(tok);
+      size_t raw_eq = tok.find('=');
+      size_t dec_eq = decoded_tok.find('=');
+      // Fail-closed if an octal/backslash escape hid `=` (e.g. `sk\075secret`)
+      // or smuggled a sensitive `k=v` inside a value via `\,` / `\054`.
+      if (dec_eq != std::string::npos && raw_eq == std::string_view::npos) {
+        std::string_view dk = std::string_view(decoded_tok).substr(0, dec_eq);
+        while (!dk.empty() && dk.front() == '-') dk.remove_prefix(1);
+        if (is_sensitive_option_key(dk) ||
+            has_embedded_sensitive_kv(decoded_tok)) {
+          out.append(dk.data(), dk.size());
+          out.append("=<REDACTED>");
+        } else {
+          out.append(redact_url_userinfo(tok));
+        }
+        redact_next_ws_value = false;
+      } else if (raw_eq != std::string_view::npos) {
+        std::string_view raw_k = tok.substr(0, raw_eq);
+        std::string dec_k_str = decode_opt_escapes(raw_k);
+        std::string_view k = dec_k_str;
         while (!k.empty() && k.front() == '-') k.remove_prefix(1);
-        if (is_sensitive_option_key(k)) {
-          out.append(tok.data(), eq + 1);
+        const bool backslash_before_eq =
+            (raw_k.find('\\') != std::string_view::npos);
+        if (is_sensitive_option_key(k) || backslash_before_eq ||
+            has_embedded_sensitive_kv(decoded_tok)) {
+          out.append(tok.data(), raw_eq + 1);
           out.append("<REDACTED>");
         } else {
-          out.append(tok.data(), eq + 1);
-          out.append(redact_url_userinfo(tok.substr(eq + 1)));
+          out.append(tok.data(), raw_eq + 1);
+          out.append(redact_url_userinfo(tok.substr(raw_eq + 1)));
         }
+        redact_next_ws_value = false;
+      } else if (has_embedded_sensitive_kv(decoded_tok)) {
+        out.append("<REDACTED>");
         redact_next_ws_value = false;
       } else {
         out.append(redact_url_userinfo(tok));
         if (!tok.empty() && tok.front() == '-' && sep < raw_opts.size() &&
             (raw_opts[sep] == ' ' || raw_opts[sep] == '\t')) {
-          std::string_view k = tok;
+          std::string_view k = decoded_tok;
           while (!k.empty() && k.front() == '-') k.remove_prefix(1);
           redact_next_ws_value = is_sensitive_option_key(k);
         } else {
@@ -1113,4 +1235,64 @@ std::string redact_mount_options(std::string_view raw_opts) {
     }
   }
   return out;
+}
+
+bool read_regular_file_bounded(const std::string &path, std::string *out,
+                               size_t max_bytes, int *err_out) {
+  if (out) out->clear();
+  if (err_out) *err_out = 0;
+  if (!out || path.empty()) {
+    if (err_out) *err_out = EINVAL;
+    return false;
+  }
+  int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    if (err_out) *err_out = errno;
+    return false;
+  }
+  struct stat st {};
+  if (::fstat(fd, &st) != 0) {
+    int e = errno;
+    ::close(fd);
+    if (err_out) *err_out = e;
+    return false;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    ::close(fd);
+    if (err_out) *err_out = EINVAL;
+    return false;
+  }
+  if (max_bytes > 0 && st.st_size > 0 &&
+      static_cast<uint64_t>(st.st_size) > max_bytes) {
+    ::close(fd);
+    if (err_out) *err_out = EFBIG;
+    return false;
+  }
+  if (st.st_size > 0) {
+    out->reserve(static_cast<size_t>(
+        std::min<uint64_t>(static_cast<uint64_t>(st.st_size),
+                           max_bytes > 0 ? max_bytes : 1024ULL * 1024ULL)));
+  }
+  char buf[8192];
+  for (;;) {
+    ssize_t rn = ::read(fd, buf, sizeof(buf));
+    if (rn < 0) {
+      if (errno == EINTR) continue;
+      int e = errno;
+      ::close(fd);
+      out->clear();
+      if (err_out) *err_out = e;
+      return false;
+    }
+    if (rn == 0) break;
+    if (max_bytes > 0 && out->size() + static_cast<size_t>(rn) > max_bytes) {
+      ::close(fd);
+      out->clear();
+      if (err_out) *err_out = EFBIG;
+      return false;
+    }
+    out->append(buf, static_cast<size_t>(rn));
+  }
+  ::close(fd);
+  return true;
 }

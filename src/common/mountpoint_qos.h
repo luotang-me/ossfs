@@ -41,7 +41,8 @@ class MountpointQosWorker;
 //   - Oversized-request safe bypass: a single request exceeding burst capacity
 //     is admitted with a sampled warning instead of deadlocking forever.
 //   - Dynamic runtime reconfiguration via admin UDS (`cd-qos ...`).
-class MountpointQosController {
+class MountpointQosController
+    : public std::enable_shared_from_this<MountpointQosController> {
  public:
   enum class Dim : size_t {
     kReadIops = 0,

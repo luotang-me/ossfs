@@ -178,6 +178,21 @@ struct RetainedDetachedMeta {
     }
   }
 
+  void release_xattr_bytes(size_t bytes) {
+    if (bytes == 0 || accounted_xattr_bytes == 0) return;
+    size_t delta = std::min(bytes, accounted_xattr_bytes);
+    size_t cur = global_xattr_bytes().load(std::memory_order_relaxed);
+    while (cur > 0) {
+      size_t next = (cur > delta) ? (cur - delta) : 0;
+      if (global_xattr_bytes().compare_exchange_weak(
+              cur, next, std::memory_order_acq_rel,
+              std::memory_order_relaxed)) {
+        break;
+      }
+    }
+    accounted_xattr_bytes -= delta;
+  }
+
   bool try_charge_xattr_budget(size_t bytes) {
     if (bytes == 0) return true;
     const size_t cap =
@@ -209,6 +224,10 @@ struct Inode {
   // Atomic so OssFileHandle::pread() can check lock-free without double-locking
   // inode_lock on every read (P4-1).
   std::atomic<bool> is_hidden{false};
+  // P64 (G63-P0-17): IsolateUncertainUnlink fence set when a hidden-move or
+  // post-retention rename fails with an uncertain network/I/O error so no
+  // subsequent mutation/read can proceed against an ambiguous remote object.
+  std::atomic<bool> uncertain_unlink{false};
 
   // Monotonic ByteFuse-style epochs (P4-1): object_epoch bumps on remote
   // content/overwrite/truncate mutations; binding_epoch bumps on rename/unlink
@@ -353,6 +372,21 @@ struct Inode {
 
   std::unique_ptr<PosixExtAttr> posix_ext;
   std::unique_ptr<RetainedDetachedMeta> retained_meta;
+  // P23 (P0-9) + G71-P0-09: Extra hardlink `(parent_nodeid, name)` bindings
+  // sharing this exact Inode / st_ino for BOTH regular files and symlinks
+  // (primary link remains in parent_nodeid/name).
+  std::vector<std::pair<uint64_t, std::string>> hardlink_aliases;
+  // P30 (P1) + G71-P0-09: `KnownLinkCountAt` single-link fast-path helper
+  // available on both files and symlinks.
+  uint32_t known_link_count_at(uint64_t observed_binding_epoch) const {
+    if (binding_epoch.load(std::memory_order_acquire) !=
+        observed_binding_epoch) {
+      return 0;  // Epoch moved; caller must re-check.
+    }
+    uint32_t local_links =
+        1u + static_cast<uint32_t>(hardlink_aliases.size());
+    return std::max<uint32_t>(local_links, cached_nlink > 0 ? cached_nlink : 1u);
+  }
   // P29 (P0-4): Atomic publication flag so lock-free / map-lock callers (such
   // as get_inode_ref() and write()/write_buf() hot path) never dereference
   // `retained_meta` without holding `inode_lock`.
@@ -408,9 +442,20 @@ struct Inode {
   }
 
   void decrement_lookupcnt(uint64_t n) {
-    RELEASE_ASSERT_WITH_MSG(lookup_cnt >= n,
-                            "nodeid: `, lookup_cnt: `, which should be >= `",
-                            nodeid, lookup_cnt, n);
+    // P49 (P0-A07, ByteFuse tos_filesystem.cc:9675-9710): Guard malformed
+    // FORGET/BATCH_FORGET counts (0, UINT64_MAX, or > lookup_cnt) safely
+    // without aborting the daemon via RELEASE_ASSERT.
+    if (n == 0 || n == std::numeric_limits<uint64_t>::max()) {
+      LOG_WARN("ignore malformed forget nlookup=` for nodeid=` (lookup_cnt=`)",
+               n, nodeid, lookup_cnt);
+      return;
+    }
+    if (n > lookup_cnt) {
+      LOG_ERROR("forget nlookup=` exceeds lookup_cnt=` for nodeid=`; clamping to 0",
+                n, lookup_cnt, nodeid);
+      lookup_cnt = 0;
+      return;
+    }
     lookup_cnt -= n;
   }
 
@@ -631,9 +676,6 @@ struct FileInode final : public Inode {
   bool has_promoted_hidden_path_atomic() const {
     return has_promoted_hidden_.load(std::memory_order_acquire);
   }
-  // P23 (P0-9): Extra hardlink `(parent_nodeid, name)` bindings sharing this
-  // exact FileInode / st_ino (primary link remains in parent_nodeid/name).
-  std::vector<std::pair<uint64_t, std::string>> hardlink_aliases;
   // P18 (P1-1): Deferred inherited POSIX.1e access ACL for files created via
   // creat() whose remote object does not exist until first writer flush().
   std::string pending_access_acl;
@@ -702,7 +744,9 @@ struct FileInode final : public Inode {
         etag(std::move(etag)) {}
 
   bool is_attr_valid(uint64_t timeout) const override {
-    if (is_dirty) return true;
+    // G71-P0-08: Deferred pending_create / pending-meta files remain
+    // locally authoritative even when attr_timeout expires or is 0.
+    if (is_dirty || pending_create || has_pending_meta()) return true;
 
     return Inode::is_attr_valid(timeout);
   }
@@ -730,19 +774,6 @@ struct FileInode final : public Inode {
   // chmod/chown/utimens/xattr metadata can be committed.
   bool requires_data_commit_before_metadata() const {
     return is_dirty || pending_create;
-  }
-
-  // P30 (P1): `KnownLinkCountAt` single-link fast-path helper: returns the
-  // known link count at `observed_binding_epoch` (1 when no aliases exist and
-  // cached_nlink <= 1), allowing callers to skip remote hardlink group HEADs.
-  uint32_t known_link_count_at(uint64_t observed_binding_epoch) const {
-    if (binding_epoch.load(std::memory_order_acquire) !=
-        observed_binding_epoch) {
-      return 0;  // Epoch moved; caller must re-check.
-    }
-    uint32_t local_links =
-        1u + static_cast<uint32_t>(hardlink_aliases.size());
-    return std::max<uint32_t>(local_links, cached_nlink > 0 ? cached_nlink : 1u);
   }
 
   // P18 (P1-11): Active writable open count (guarded by inode_lock) for
@@ -898,6 +929,10 @@ struct DirInode final : public Inode {
   // Fast-path EOF offset cache for stateless FUSE_NO_OPENDIR_SUPPORT reads.
   std::atomic<int64_t> stateless_eof_off{-1};
   std::atomic<uint64_t> stateless_eof_ms{0};
+  // G71-P1-08: True once DirectoryNlinkTracker holds an authoritative baseline
+  // (from mkdir or full readdir reconciliation) so getattr() can honor nlink
+  // decrements as well as increments.
+  std::atomic<bool> nlink_tracker_authoritative{false};
 
   DirInode(uint64_t file_ino, std::string_view file_name,
            struct timespec file_mtime, uint64_t parent_id, Inode *parent_node)

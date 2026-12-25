@@ -63,7 +63,9 @@ inline std::string sanitize(std::string_view input, size_t max_len = 512) {
     return std::isalnum(uc) != 0 || c == '_' || c == '-';
   };
   auto is_kv_sep_ahead = [&](size_t pos) -> bool {
-    while (pos < lower.size() && (lower[pos] == ' ' || lower[pos] == '\t')) {
+    while (pos < lower.size() &&
+           (lower[pos] == ' ' || lower[pos] == '\t' || lower[pos] == '"' ||
+            lower[pos] == '\'')) {
       ++pos;
     }
     return pos < lower.size() && (lower[pos] == '=' || lower[pos] == ':');
@@ -71,8 +73,9 @@ inline std::string sanitize(std::string_view input, size_t max_len = 512) {
   // Terms that are always sensitive when matched at token boundaries (e.g.
   // "bearer <tok>", "x-amz-security-token", "secretaccesskey", "signature=").
   static constexpr std::string_view kAlwaysSensitive[] = {
-      "secret_key",      "secretaccesskey", "access_key",
-      "security_token",  "session_token",   "x-amz-security-token",
+      "secret_key",      "secretkey",       "secretaccesskey",
+      "access_key",      "accesskey",       "security_token",
+      "session_token",   "x-amz-security-token",
       "x-amz-signature", "signature=",      "credential=",
       "bearer ",         "refresh_token",   "aws4-hmac-sha256",
       "sse-c-key",       "customer-key",

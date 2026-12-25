@@ -129,6 +129,77 @@ class AsyncContinuationPathLock {
     return closed_;
   }
 
+  // G71-P2-05: Owning RAII barrier acquired by `try_acquire_idle()` /
+  // `try_acquire_idle_guard()`. Prevents TOCTOU races by blocking new grants
+  // (queuing them cleanly) until the guard is released.
+  class IdleGuard {
+   public:
+    IdleGuard() = default;
+    IdleGuard(AsyncContinuationPathLock *owner, bool acquired)
+        : owner_(owner), acquired_(acquired) {}
+    ~IdleGuard() { reset(); }
+    IdleGuard(const IdleGuard &) = delete;
+    IdleGuard &operator=(const IdleGuard &) = delete;
+    IdleGuard(IdleGuard &&o) noexcept
+        : owner_(o.owner_), acquired_(o.acquired_) {
+      o.owner_ = nullptr;
+      o.acquired_ = false;
+    }
+    IdleGuard &operator=(IdleGuard &&o) noexcept {
+      if (this != &o) {
+        reset();
+        owner_ = o.owner_;
+        acquired_ = o.acquired_;
+        o.owner_ = nullptr;
+        o.acquired_ = false;
+      }
+      return *this;
+    }
+    explicit operator bool() const { return acquired_; }
+    bool acquired() const { return acquired_; }
+    void reset() {
+      if (acquired_ && owner_) {
+        acquired_ = false;
+        AsyncContinuationPathLock *own = owner_;
+        owner_ = nullptr;
+        own->release_idle_barrier();
+      }
+    }
+
+   private:
+    AsyncContinuationPathLock *owner_ = nullptr;
+    bool acquired_ = false;
+  };
+
+  // Read-only snapshot check for diagnostics.
+  bool is_idle() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return active_grants_.empty() && waiter_index_.empty() &&
+           !idle_barrier_held_;
+  }
+
+  // P53 (P2-19) + G71-P2-05: Atomically acquires an exclusive idle barrier
+  // iff the table has zero active grants, zero queued waiters, and no existing
+  // idle barrier. Returns a bool-convertible owning `IdleGuard`.
+  IdleGuard try_acquire_idle() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!active_grants_.empty() || !waiter_index_.empty() ||
+        idle_barrier_held_) {
+      return IdleGuard{};
+    }
+    idle_barrier_held_ = true;
+    return IdleGuard(this, true);
+  }
+
+  IdleGuard try_acquire_idle_guard() { return try_acquire_idle(); }
+
+  // G71-P2-05: Register an optional callback executed atomically under `mu_`
+  // immediately before transitioning from active to completely idle.
+  void set_before_idle_callback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(mu_);
+    before_idle_cb_ = std::move(cb);
+  }
+
   // Submits a non-blocking path lock acquisition for one or two target nodes
   // (e.g. `rename(src, dst)`). Resolvers are ALWAYS invoked strictly OUTSIDE
   // `mu_` (eliminating lock inversion with `inodes_map_lck_`), and queued
@@ -199,6 +270,10 @@ class AsyncContinuationPathLock {
       cb = std::move(w->continuation);
       waiter_index_.erase(it);
       interrupted_waiters_++;
+      if (active_grants_.empty() && waiter_index_.empty() &&
+          !idle_barrier_held_ && before_idle_cb_) {
+        before_idle_cb_();
+      }
     }
     if (cb) {
       call_without_node_context(std::move(cb), -EINTR, Grant{});
@@ -209,14 +284,11 @@ class AsyncContinuationPathLock {
   // Releases a previously granted lock set and wakes any newly unblocked
   // continuations strictly outside mu_ via an iterative off-stack trampoline
   // (preventing stack overflow under deep release-chain cascades!).
-  void release(const Grant &grant) {
+  // Optional `before_idle` (and any registered `before_idle_cb_`) executes
+  // atomically under `mu_` right as the lock transitions to idle.
+  void release(const Grant &grant,
+               std::function<void()> before_idle = nullptr) {
     if (grant.grant_id == 0) return;
-    struct ReadyDispatch {
-      Continuation cb;
-      int err = 0;
-      Grant grant;
-    };
-    std::vector<ReadyDispatch> ready;
     std::vector<std::shared_ptr<Waiter>> candidates;
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -249,87 +321,17 @@ class AsyncContinuationPathLock {
       for (auto &w : waiters_) {
         if (w && !w->completed) candidates.push_back(w);
       }
-    }
-
-    // Resolve each queued waiter OUTSIDE mu_ to avoid lock-order inversion.
-    struct ResolvedCandidate {
-      std::shared_ptr<Waiter> w;
-      int resolve_err = 0;
-      ResolvedPlan plan;
-    };
-    std::vector<ResolvedCandidate> resolved;
-    resolved.reserve(candidates.size());
-    for (auto &w : candidates) {
-      ResolvedCandidate rc;
-      rc.w = w;
-      rc.resolve_err =
-          resolve_targets_unlocked(w->targets, w->resolver, w->gen_resolver,
-                                   &rc.plan);
-      resolved.push_back(std::move(rc));
-    }
-
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      for (auto &rc : resolved) {
-        auto &w = rc.w;
-        if (w->completed) continue;
-        if (closed_) {
-          w->completed = true;
-          waiter_index_.erase(w->waiter_id);
-          ready.push_back(ReadyDispatch{std::move(w->continuation), -ESHUTDOWN,
-                                        Grant{}});
-          continue;
+      if (candidates.empty()) {
+        if (active_grants_.empty() && waiter_index_.empty() &&
+            !idle_barrier_held_) {
+          if (before_idle) before_idle();
+          if (before_idle_cb_) before_idle_cb_();
         }
-        Grant g;
-        int err = rc.resolve_err;
-        if (err == 0) {
-          err = try_commit_plan_locked(rc.plan, &g);
-        }
-        if (err == -EAGAIN) continue;
-        w->completed = true;
-        waiter_index_.erase(w->waiter_id);
-        if (err == 0) {
-          queued_grants_++;
-        } else if (err == -ELOOP) {
-          eloop_rejections_++;
-        }
-        ready.push_back(
-            ReadyDispatch{std::move(w->continuation), err, std::move(g)});
-      }
-      // Compact completed waiters from deque head/body.
-      while (!waiters_.empty() &&
-             (!waiters_.front() || waiters_.front()->completed)) {
-        waiters_.pop_front();
-      }
-      if (waiters_.size() > waiter_index_.size() * 2 + 64) {
-        std::deque<std::shared_ptr<Waiter>> compact;
-        for (auto &w : waiters_) {
-          if (w && !w->completed) compact.push_back(std::move(w));
-        }
-        waiters_ = std::move(compact);
+        return;
       }
     }
 
-    // P42-8: Iterative off-stack trampoline prevents stack overflow if a
-    // continuation calls release() re-entrantly on the same thread!
-    thread_local std::deque<ReadyDispatch> tl_trampoline;
-    thread_local bool tl_draining = false;
-    for (auto &d : ready) {
-      if (d.cb) tl_trampoline.push_back(std::move(d));
-    }
-    if (tl_draining) return;
-    tl_draining = true;
-    struct DrainReset {
-      bool *flag;
-      ~DrainReset() { *flag = false; }
-    } dr{&tl_draining};
-    while (!tl_trampoline.empty()) {
-      auto d = std::move(tl_trampoline.front());
-      tl_trampoline.pop_front();
-      if (d.cb) {
-        call_without_node_context(std::move(d.cb), d.err, std::move(d.grant));
-      }
-    }
+    drain_candidates_unlocked(candidates, std::move(before_idle));
   }
 
   // Verifies whether the current thread is inside CallWithoutNodeContext
@@ -467,6 +469,9 @@ class AsyncContinuationPathLock {
   }
 
   int try_commit_plan_locked(const ResolvedPlan &plan, Grant *out) {
+    if (idle_barrier_held_) {
+      return -EAGAIN;
+    }
     // Conflict check (all-or-nothing, zero partial lock leaks).
     for (const auto &lk_key : plan.want_leaf_writes) {
       if (leaf_writers_.count(lk_key) != 0) {
@@ -509,9 +514,125 @@ class AsyncContinuationPathLock {
     return 0;
   }
 
+  void release_idle_barrier() {
+    std::vector<std::shared_ptr<Waiter>> candidates;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!idle_barrier_held_) return;
+      idle_barrier_held_ = false;
+      candidates.reserve(waiters_.size());
+      for (auto &w : waiters_) {
+        if (w && !w->completed) candidates.push_back(w);
+      }
+      if (candidates.empty()) {
+        if (active_grants_.empty() && waiter_index_.empty() &&
+            before_idle_cb_) {
+          before_idle_cb_();
+        }
+        return;
+      }
+    }
+    drain_candidates_unlocked(candidates, nullptr);
+  }
+
+  void drain_candidates_unlocked(
+      const std::vector<std::shared_ptr<Waiter>> &candidates,
+      std::function<void()> before_idle) {
+    struct ReadyDispatch {
+      Continuation cb;
+      int err = 0;
+      Grant grant;
+    };
+    struct ResolvedCandidate {
+      std::shared_ptr<Waiter> w;
+      int resolve_err = 0;
+      ResolvedPlan plan;
+    };
+    std::vector<ResolvedCandidate> resolved;
+    resolved.reserve(candidates.size());
+    for (auto &w : candidates) {
+      ResolvedCandidate rc;
+      rc.w = w;
+      rc.resolve_err =
+          resolve_targets_unlocked(w->targets, w->resolver, w->gen_resolver,
+                                   &rc.plan);
+      resolved.push_back(std::move(rc));
+    }
+
+    std::vector<ReadyDispatch> ready;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (auto &rc : resolved) {
+        auto &w = rc.w;
+        if (w->completed) continue;
+        if (closed_) {
+          w->completed = true;
+          waiter_index_.erase(w->waiter_id);
+          ready.push_back(ReadyDispatch{std::move(w->continuation), -ESHUTDOWN,
+                                        Grant{}});
+          continue;
+        }
+        Grant g;
+        int err = rc.resolve_err;
+        if (err == 0) {
+          err = try_commit_plan_locked(rc.plan, &g);
+        }
+        if (err == -EAGAIN) continue;
+        w->completed = true;
+        waiter_index_.erase(w->waiter_id);
+        if (err == 0) {
+          queued_grants_++;
+        } else if (err == -ELOOP) {
+          eloop_rejections_++;
+        }
+        ready.push_back(
+            ReadyDispatch{std::move(w->continuation), err, std::move(g)});
+      }
+      while (!waiters_.empty() &&
+             (!waiters_.front() || waiters_.front()->completed)) {
+        waiters_.pop_front();
+      }
+      if (waiters_.size() > waiter_index_.size() * 2 + 64) {
+        std::deque<std::shared_ptr<Waiter>> compact;
+        for (auto &w : waiters_) {
+          if (w && !w->completed) compact.push_back(std::move(w));
+        }
+        waiters_ = std::move(compact);
+      }
+      if (active_grants_.empty() && waiter_index_.empty() &&
+          !idle_barrier_held_) {
+        if (before_idle) before_idle();
+        if (before_idle_cb_) before_idle_cb_();
+      }
+    }
+
+    // P42-8: Iterative off-stack trampoline prevents stack overflow if a
+    // continuation calls release() re-entrantly on the same thread!
+    thread_local std::deque<ReadyDispatch> tl_trampoline;
+    thread_local bool tl_draining = false;
+    for (auto &d : ready) {
+      if (d.cb) tl_trampoline.push_back(std::move(d));
+    }
+    if (tl_draining) return;
+    tl_draining = true;
+    struct DrainReset {
+      bool *flag;
+      ~DrainReset() { *flag = false; }
+    } dr{&tl_draining};
+    while (!tl_trampoline.empty()) {
+      auto d = std::move(tl_trampoline.front());
+      tl_trampoline.pop_front();
+      if (d.cb) {
+        call_without_node_context(std::move(d.cb), d.err, std::move(d.grant));
+      }
+    }
+  }
+
   mutable std::mutex mu_;
   size_t max_waiters_ = 8192;
   bool closed_ = false;
+  bool idle_barrier_held_ = false;
+  std::function<void()> before_idle_cb_;
   std::unordered_map<uint64_t, NodeLockState> states_;
   std::unordered_set<std::string> leaf_writers_;
   std::deque<std::shared_ptr<Waiter>> waiters_;

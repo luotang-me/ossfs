@@ -162,7 +162,7 @@ class MultiMountControlPlane {
   static bool is_permanent_recovery_error(int rc) {
     return rc == -EINVAL || rc == -EACCES || rc == -EPERM || rc == -ENOENT ||
            rc == -ENOTDIR || rc == -EOPNOTSUPP || rc == -ENOSYS ||
-           rc == -ENODEV;
+           rc == -ENODEV || rc == -EILSEQ || rc == -EPROTONOSUPPORT;
   }
 
   struct SlotInfo {
@@ -437,21 +437,58 @@ class MultiMountControlPlane {
     option_update_cb_ = std::move(cb);
   }
 
+  // P76 (G71-P1-16): Expose option-update mutex so vhost-user snapshot LOAD
+  // can mutually exclude concurrent live mount option updates via try_to_lock.
+  std::mutex &option_update_mutex() { return option_update_mu_; }
+
   // Updates runtime options for a managed mountpoint (`mountpoint update_opt`).
-  bool update_mount_options(const std::string &slot_id,
-                            const std::map<std::string, std::string> &updates) {
+  // P54 (P2-28): Non-blocking option-update gate (`try_lock -> -EBUSY`) with
+  // two-phase validation & rollback if validator/callback fails.
+  int update_mount_options_ex(
+      const std::string &slot_id,
+      const std::map<std::string, std::string> &updates,
+      const std::function<int(const std::string &,
+                              const std::map<std::string, std::string> &)>
+          &validator = nullptr) {
+    std::unique_lock<std::mutex> opt_lk(option_update_mu_, std::try_to_lock);
+    if (!opt_lk.owns_lock()) return -EBUSY;
+    std::map<std::string, std::string> prev_opts;
     OptionUpdateCallback cb;
     {
       std::lock_guard<std::mutex> lk(mu_);
       auto it = slots_.find(slot_id);
-      if (it == slots_.end() || it->second.unmounting) return false;
+      if (it == slots_.end() || it->second.unmounting) return -ENOENT;
+      prev_opts = it->second.spec.options;
+      cb = option_update_cb_;
+    }
+    if (validator) {
+      int vr = validator(slot_id, updates);
+      if (vr < 0) return vr;
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = slots_.find(slot_id);
+      if (it == slots_.end() || it->second.unmounting) return -ENOENT;
       for (const auto &kv : updates) {
         it->second.spec.options[kv.first] = kv.second;
       }
-      cb = option_update_cb_;
     }
-    if (cb) cb(slot_id, updates);
-    return true;
+    if (cb) {
+      try {
+        cb(slot_id, updates);
+      } catch (...) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = slots_.find(slot_id);
+        if (it != slots_.end()) it->second.spec.options = std::move(prev_opts);
+        return -EIO;
+      }
+    }
+    return 0;
+  }
+
+  bool update_mount_options(const std::string &slot_id,
+                            const std::map<std::string, std::string> &updates) {
+    return update_mount_options_ex(slot_id, updates) == 0;
   }
 
   bool remove_slot(const std::string &slot_id,
@@ -648,6 +685,7 @@ class MultiMountControlPlane {
   uint64_t initial_backoff_ms_;
   uint64_t max_backoff_ms_;
   mutable std::mutex mu_;
+  std::mutex option_update_mu_;
   std::condition_variable control_cv_;
   std::map<std::string, SlotInfo> slots_;
   std::unordered_map<std::string, PreflushCallback> preflush_cbs_;

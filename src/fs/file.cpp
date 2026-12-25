@@ -19,6 +19,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <limits>
+
 #include "common/fuse.h"
 #include "common/fuse_buf_utils.h"
 #include "common/macros.h"
@@ -255,6 +257,14 @@ int OssFileHandle::open() {
 }
 
 ssize_t OssFileHandle::pread(void *buf, size_t count, off_t offset) {
+  // G71-P1-13: Guard negative offset and offset + count overflow.
+  if (unlikely(offset < 0)) return -EINVAL;
+  if (unlikely(count == 0)) return 0;
+  if (unlikely(static_cast<uint64_t>(offset) >
+               static_cast<uint64_t>(std::numeric_limits<off_t>::max()) -
+                   count)) {
+    return -EINVAL;
+  }
   bool path_refreshed = false;
   bool etag_refreshed = false;
 
@@ -323,6 +333,17 @@ retry_with_path_lock:
 }
 
 ssize_t OssFileHandle::pin(off_t offset, size_t count, void **buf) {
+  // G71-P1-13: Guard negative offset, null output pointer, and overflow.
+  if (unlikely(offset < 0 || !buf)) return -EINVAL;
+  if (unlikely(count == 0)) {
+    *buf = nullptr;
+    return 0;
+  }
+  if (unlikely(static_cast<uint64_t>(offset) >
+               static_cast<uint64_t>(std::numeric_limits<off_t>::max()) -
+                   count)) {
+    return -EINVAL;
+  }
   ssize_t r = 0;
   DEFER({
     if (r > 0) ref_cnt_.fetch_add(1);
@@ -341,7 +362,7 @@ IFileHandleFuseLL *create_oss_file_handle(OssFs *fs, const std::string &path,
                                           FileInode *inode, int flags) {
   std::unique_ptr<IWriter> writer;
   if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC) ||
-      ((flags & O_CREAT) && fs->is_cloud_drive_mode())) {
+      (flags & O_CREAT)) {
     writer = create_oss_writer(fs, path, inode, flags);
   }
   auto reader = create_oss_reader(fs, path, inode, fs->enable_prefetching());

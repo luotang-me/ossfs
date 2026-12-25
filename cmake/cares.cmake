@@ -15,14 +15,20 @@ endif()
 
 if(ENABLE_STATIC_CARES_CURL AND NOT CARES_LIBRARY)
   set(CARES_SOURCE "" CACHE STRING "Optional c-ares source tarball/URL for static build")
+  set(CARES_URL_HASH "" CACHE STRING "Optional SHA256=... hash for c-ares source tarball")
   if(CARES_SOURCE)
     set(_CARES_PREFIX "${CMAKE_BINARY_DIR}/cares-static-prefix")
     if(COMMAND ossfs_guard_local_source_path)
       ossfs_guard_local_source_path("c-ares" "${CARES_SOURCE}" "${_CARES_PREFIX}")
     endif()
+    set(_CARES_URL_HASH_ARGS "")
+    if(CARES_URL_HASH)
+      set(_CARES_URL_HASH_ARGS URL_HASH "${CARES_URL_HASH}")
+    endif()
     ExternalProject_Add(ossfs_cares_static
       PREFIX "${_CARES_PREFIX}"
       URL "${CARES_SOURCE}"
+      ${_CARES_URL_HASH_ARGS}
       CMAKE_ARGS
         ${_OSSFS_CCACHE_CMAKE_ARGS}
         -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
@@ -54,7 +60,12 @@ endif()
 # the bundled static OpenSSL build when `TARGET openssl` is present.
 if(ENABLE_STATIC_CARES_CURL)
   set(CURL_SOURCE "" CACHE STRING "Optional curl source tarball/URL for static c-ares libcurl build")
+  set(CURL_URL_HASH "" CACHE STRING "Optional SHA256=... hash for curl source tarball")
   if(CURL_SOURCE AND CARES_INCLUDE_DIR AND CARES_LIBRARY)
+    set(_CURL_URL_HASH_ARGS "")
+    if(CURL_URL_HASH)
+      set(_CURL_URL_HASH_ARGS URL_HASH "${CURL_URL_HASH}")
+    endif()
     set(_CURL_STATIC_PREFIX "${CMAKE_BINARY_DIR}/curl-static-prefix")
     if(COMMAND ossfs_guard_local_source_path)
       ossfs_guard_local_source_path("curl" "${CURL_SOURCE}" "${_CURL_STATIC_PREFIX}")
@@ -129,6 +140,7 @@ if(ENABLE_STATIC_CARES_CURL)
     ExternalProject_Add(ossfs_curl_static
       PREFIX "${_CURL_STATIC_PREFIX}"
       URL "${CURL_SOURCE}"
+      ${_CURL_URL_HASH_ARGS}
       DEPENDS ${_CURL_STATIC_DEPS}
       ${_CURL_STATIC_CONFIGURE_ARGS}
       BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> -- -j${_OSSFS_EXTPROJ_JOBS}
@@ -161,4 +173,9 @@ set(OSSFS_CARES_LINK_LIBS "")
 if(CAres_FOUND AND (OSSFS_USE_STATIC_CARES OR ENABLE_STATIC_CARES_CURL))
   set(OSSFS_CARES_LINK_LIBS CAres::cares)
   add_compile_definitions(OSSFS_HAVE_CARES=1)
+elseif(ENABLE_STATIC_CARES_CURL AND NOT TARGET ossfs_cares_static)
+  # P70 (G63-P1-30): Fail loudly instead of silently falling back to threaded
+  # resolver when ENABLE_STATIC_CARES_CURL=ON is explicitly requested.
+  message(FATAL_ERROR
+    "ENABLE_STATIC_CARES_CURL=ON requested, but neither libcares.a nor CARES_SOURCE was provided")
 endif()

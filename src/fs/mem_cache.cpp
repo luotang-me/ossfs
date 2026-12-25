@@ -20,6 +20,7 @@
 #include <photon/thread/thread.h>
 
 #include <bitset>
+#include <limits>
 
 #include "common/macros.h"
 
@@ -455,15 +456,26 @@ int BlockCacheStore::alloc_block(BlockInfo **info) {
 }
 
 ssize_t BlockCacheStore::pread(char *buf, off_t offset, size_t count) {
+  // G71-P1-13: Guard negative offset and offset + count overflow.
+  if (unlikely(offset < 0)) return -EINVAL;
+  if (unlikely(count == 0)) return 0;
+  if (unlikely(static_cast<uint64_t>(offset) >
+               static_cast<uint64_t>(std::numeric_limits<off_t>::max()) -
+                   count)) {
+    return -EINVAL;
+  }
   size_t read = 0;
-  uint64_t block_id = offset / block_size_;
-  uint64_t block_off = offset % block_size_;
+  uint64_t block_id = static_cast<uint64_t>(offset) / block_size_;
+  uint64_t block_off = static_cast<uint64_t>(offset) % block_size_;
 
   BlockInfo *block_info = nullptr;
   while (read < count) {
-    if (meta_store_->get_and_lock_block(block_id, &block_info,
-                                        BlockLockType::READ) != 0) {
-      return -ENOENT;
+    // G71-P0-18: Preserve -EAGAIN when a background prefetch/refill holds the
+    // write lock on this block so callers wait cleanly without counting a miss.
+    int gr = meta_store_->get_and_lock_block(block_id, &block_info,
+                                             BlockLockType::READ);
+    if (gr != 0) {
+      return (gr == -EAGAIN) ? -EAGAIN : -ENOENT;
     }
 
     ssize_t read_size = std::min(count - read, block_size_ - block_off);
@@ -489,13 +501,28 @@ ssize_t BlockCacheStore::pread(char *buf, off_t offset, size_t count) {
 }
 
 ssize_t BlockCacheStore::pin(off_t offset, size_t count, void **buf) {
-  uint64_t block_id = offset / block_size_;
-  uint64_t block_off = offset % block_size_;
+  // G71-P1-13: Guard negative offset, null output pointer, and overflow.
+  if (unlikely(offset < 0 || !buf)) return -EINVAL;
+  if (unlikely(count == 0)) {
+    *buf = nullptr;
+    return 0;
+  }
+  if (unlikely(static_cast<uint64_t>(offset) >
+               static_cast<uint64_t>(std::numeric_limits<off_t>::max()) -
+                   count)) {
+    return -EINVAL;
+  }
+  uint64_t block_id = static_cast<uint64_t>(offset) / block_size_;
+  uint64_t block_off = static_cast<uint64_t>(offset) % block_size_;
+  if (unlikely(count > block_size_ - block_off)) {
+    return -ENOENT;
+  }
   BlockInfo *block_info = nullptr;
 
-  if (meta_store_->get_and_lock_block(block_id, &block_info,
-                                      BlockLockType::READ) != 0) {
-    return -ENOENT;
+  int gr = meta_store_->get_and_lock_block(block_id, &block_info,
+                                           BlockLockType::READ);
+  if (gr != 0) {
+    return (gr == -EAGAIN) ? -EAGAIN : -ENOENT;
   }
 
   if (block_info->valid_off > block_off ||

@@ -96,6 +96,59 @@ class VhostUserFsServer : public IFuseTransport {
     }
   }
 
+  void set_writeback_cache(bool enable) {
+    writeback_cache_ = enable;
+    if (transport_) {
+      transport_->dispatcher().set_writeback_cache(enable);
+    }
+  }
+
+  void set_posix_acl_enabled(bool enable) {
+    posix_acl_enabled_ = enable;
+    if (transport_) {
+      transport_->dispatcher().set_posix_acl_enabled(enable);
+    }
+  }
+
+  void set_handle_killpriv(bool enable) {
+    handle_killpriv_ = enable;
+    if (transport_) {
+      transport_->dispatcher().set_handle_killpriv(enable);
+    }
+  }
+
+  void set_on_init_negotiated(std::function<void(uint32_t, uint32_t)> cb) {
+    on_init_negotiated_ = std::move(cb);
+    if (transport_) {
+      transport_->dispatcher().set_on_init_negotiated(on_init_negotiated_);
+    }
+  }
+
+  void set_snapshot_mount_options_mutex(std::mutex *mu) {
+    snapshot_mount_options_mu_ = mu;
+    if (transport_) {
+      transport_->set_snapshot_mount_options_mutex(mu);
+    }
+  }
+
+  void set_fuse_init_params(const VirtioFsDispatcher::FuseInitParams &params) {
+    fuse_init_params_ = params;
+    if (transport_) {
+      transport_->dispatcher().set_fuse_init_params(params);
+    }
+  }
+
+  void set_advertise_notify_on_empty(bool enable) {
+    advertise_notify_on_empty_ = enable;
+    if (transport_) {
+      transport_->set_advertise_notify_on_empty(enable);
+    }
+  }
+
+  bool drain_all_vrings(uint64_t timeout_ms = 5000) const {
+    return transport_ ? transport_->drain_all_vrings(timeout_ms) : true;
+  }
+
   void stop() override;
 
   bool notify_inval_inode(uint64_t nodeid, int64_t off, int64_t len) override;
@@ -131,6 +184,10 @@ class VhostUserFsServer : public IFuseTransport {
   bool client_connected() const {
     return client_connected_.load(std::memory_order_acquire);
   }
+  static constexpr size_t kMaxVhostUserClients = 1;
+  uint64_t rejected_extra_clients() const {
+    return rejected_extra_clients_.load(std::memory_order_relaxed);
+  }
   Stats stats() const;
 
  private:
@@ -160,6 +217,13 @@ class VhostUserFsServer : public IFuseTransport {
   bool allow_other_ = true;
   bool allow_root_ = false;
   bool default_permissions_ = false;
+  bool writeback_cache_ = false;
+  bool posix_acl_enabled_ = false;
+  bool handle_killpriv_ = false;
+  bool advertise_notify_on_empty_ = false;
+  std::function<void(uint32_t, uint32_t)> on_init_negotiated_;
+  std::mutex *snapshot_mount_options_mu_ = nullptr;
+  VirtioFsDispatcher::FuseInitParams fuse_init_params_;
   uint32_t mount_uid_ = 0;
   AsyncSubmitFn async_submit_;
   VhostUserFsTransport::DeviceStateSaveFn save_state_cb_;
@@ -169,8 +233,10 @@ class VhostUserFsServer : public IFuseTransport {
   std::atomic<bool> running_{false};
   std::atomic<bool> client_connected_{false};
   std::atomic<uint64_t> client_sessions_{0};
+  std::atomic<uint64_t> rejected_extra_clients_{0};
   std::atomic<uint64_t> rearm_kick_calls_{0};
   std::thread ctrl_thread_;
+  std::thread vnotify_drain_thread_;
 };
 
 }  // namespace virtiofs

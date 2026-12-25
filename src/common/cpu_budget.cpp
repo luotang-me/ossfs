@@ -25,9 +25,12 @@
 #include <cmath>
 #include <condition_variable>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -54,12 +57,26 @@ bool read_entire_file(const std::string &path, std::string *out) {
 bool read_int64_file(const std::string &path, int64_t *out) {
   std::string line;
   if (!read_first_line(path, &line)) return false;
-  try {
-    *out = std::stoll(line);
-    return true;
-  } catch (...) {
-    return false;
+  // P70 (G63-P2-04): Strict whole-line integer parse rejecting decimals /
+  // trailing garbage (std::stoll previously accepted "12.5" and "12abc").
+  size_t s = 0;
+  while (s < line.size() &&
+         (line[s] == ' ' || line[s] == '\t' || line[s] == '\r')) {
+    ++s;
   }
+  size_t e = line.size();
+  while (e > s &&
+         (line[e - 1] == ' ' || line[e - 1] == '\t' || line[e - 1] == '\r')) {
+    --e;
+  }
+  if (s >= e) return false;
+  std::string trimmed = line.substr(s, e - s);
+  char *endptr = nullptr;
+  errno = 0;
+  long long v = std::strtoll(trimmed.c_str(), &endptr, 10);
+  if (errno != 0 || endptr != trimmed.c_str() + trimmed.size()) return false;
+  *out = static_cast<int64_t>(v);
+  return true;
 }
 
 bool deadline_exceeded(std::chrono::steady_clock::time_point deadline) {
@@ -99,8 +116,9 @@ std::string unescape_mountinfo_path(std::string_view raw) {
 
 }  // namespace
 
-// P30 (P1): Resolve cgroup directory respecting mountinfo column 4 (`root`),
-// fixing containerized cgroup-ns mounts where root != "/".
+// P30 (P1) + P76 (G71-P1-26): Resolve cgroup directory respecting mountinfo
+// column 4 (`root`) with strict prefix matching (returns empty string for
+// unrelated bind-mounts instead of fabricating nonexistent paths!).
 std::string resolve_cgroup_dir_from_mountinfo_root(
     const std::string &mount_root, const std::string &mountpoint,
     const std::string &proc_cgroup_rel) {
@@ -108,10 +126,14 @@ std::string resolve_cgroup_dir_from_mountinfo_root(
     while (s.size() > 1 && s.back() == '/') s.pop_back();
     return s;
   };
+  if (mountpoint.empty()) return {};
   std::string mp = trim_slash(mountpoint);
   std::string mroot = mount_root.empty() ? std::string("/") : trim_slash(mount_root);
   std::string rel = proc_cgroup_rel.empty() ? std::string("/") : trim_slash(proc_cgroup_rel);
-  if (has_dotdot_segment(rel) || has_dotdot_segment(mroot)) return mp;
+  if (has_dotdot_segment(rel) || has_dotdot_segment(mroot) ||
+      has_dotdot_segment(mp)) {
+    return {};
+  }
   if (rel.front() != '/') rel.insert(rel.begin(), '/');
   if (mroot.front() != '/') mroot.insert(mroot.begin(), '/');
 
@@ -120,14 +142,17 @@ std::string resolve_cgroup_dir_from_mountinfo_root(
     sub = (rel == "/") ? "" : rel;
   } else if (rel == mroot) {
     sub = "";
+  } else if (rel == "/") {
+    // Container cgroup-ns root: /proc/self/cgroup reports "/" while mount_root
+    // reflects the host-side subtree path mounted at `mp`.
+    sub = "";
   } else if (rel.size() > mroot.size() &&
              rel.compare(0, mroot.size(), mroot) == 0 &&
              rel[mroot.size()] == '/') {
     sub = rel.substr(mroot.size());
   } else {
-    // Container cgroup-ns where /proc/self/cgroup already reports namespace-local
-    // path (e.g. "/") while mount_root reflects host-side subtree path.
-    sub = (rel == "/") ? "" : rel;
+    // Unrelated bind-mount whose mount_root is NOT an ancestor of `rel`.
+    return {};
   }
   return sub.empty() ? mp : (mp + sub);
 }
@@ -169,8 +194,9 @@ std::vector<CgroupMountEntry> find_all_cgroup_mounts_from_mountinfo(
   return out;
 }
 
-std::string read_proc_cgroup_rel(bool cgroup_v2) {
+std::optional<std::string> read_proc_cgroup_rel(bool cgroup_v2) {
   std::ifstream ifs("/proc/self/cgroup");
+  if (!ifs.is_open()) return std::nullopt;
   std::string line;
   while (std::getline(ifs, line)) {
     if (cgroup_v2) {
@@ -189,23 +215,25 @@ std::string read_proc_cgroup_rel(bool cgroup_v2) {
       return rel.empty() ? std::string("/") : rel;
     }
   }
-  return "/";
+  return std::nullopt;
 }
 
 double probe_cgroup_v2_quota_cpus(
     const std::vector<CgroupMountEntry> &mounts,
     std::chrono::steady_clock::time_point deadline) {
   if (deadline_exceeded(deadline)) return 0.0;
+  auto proc_rel = read_proc_cgroup_rel(/*cgroup_v2=*/true);
+  if (!proc_rel.has_value()) return 0.0;
   std::vector<CgroupMountEntry> candidates = mounts;
   if (candidates.empty()) {
     candidates.push_back(CgroupMountEntry{"/", "/sys/fs/cgroup"});
   }
-  const std::string proc_rel = read_proc_cgroup_rel(/*cgroup_v2=*/true);
   double min_quota = 0.0;
   for (const auto &m : candidates) {
     if (deadline_exceeded(deadline)) break;
     std::string mp = m.mountpoint.empty() ? std::string("/sys/fs/cgroup") : m.mountpoint;
-    std::string cur = resolve_cgroup_dir_from_mountinfo_root(m.root, mp, proc_rel);
+    std::string cur = resolve_cgroup_dir_from_mountinfo_root(m.root, mp, *proc_rel);
+    if (cur.empty()) continue;
     // P30 (P1): Walk all ancestor slices up to mountpoint without 16-level cap.
     while (!cur.empty()) {
       if (deadline_exceeded(deadline)) break;
@@ -229,15 +257,21 @@ double probe_cgroup_v1_quota_cpus(
     const std::vector<CgroupMountEntry> &mounts,
     std::chrono::steady_clock::time_point deadline) {
   if (deadline_exceeded(deadline)) return 0.0;
+  // P76 (G71-P1-26): Do NOT invent fake v1 paths when the `cpu` controller is
+  // absent from `/proc/self/cgroup` (e.g. pure cgroup v2 hosts).
+  auto proc_rel = read_proc_cgroup_rel(/*cgroup_v2=*/false);
+  if (!proc_rel.has_value()) return 0.0;
   std::vector<CgroupMountEntry> candidates = mounts;
-  candidates.push_back(CgroupMountEntry{"/", "/sys/fs/cgroup/cpu"});
-  candidates.push_back(CgroupMountEntry{"/", "/sys/fs/cgroup/cpu,cpuacct"});
-  const std::string proc_rel = read_proc_cgroup_rel(/*cgroup_v2=*/false);
+  if (candidates.empty()) {
+    candidates.push_back(CgroupMountEntry{"/", "/sys/fs/cgroup/cpu"});
+    candidates.push_back(CgroupMountEntry{"/", "/sys/fs/cgroup/cpu,cpuacct"});
+  }
   double min_quota = 0.0;
   for (const auto &m : candidates) {
     if (deadline_exceeded(deadline)) break;
     std::string mp = m.mountpoint;
-    std::string cur = resolve_cgroup_dir_from_mountinfo_root(m.root, mp, proc_rel);
+    std::string cur = resolve_cgroup_dir_from_mountinfo_root(m.root, mp, *proc_rel);
+    if (cur.empty()) continue;
     while (!cur.empty()) {
       if (deadline_exceeded(deadline)) break;
       int64_t quota = -1;
@@ -288,18 +322,32 @@ uint32_t probe_affinity_cpu_count() {
 }
 
 double parse_cgroup_v2_cpu_max(const std::string &content) {
+  // P76 (G71-P1-26): Strict full-token parsing — reject trailing junk tokens
+  // (e.g. `"100000 100000 extra"`) or non-digit suffixes (`"100abc 100000"`).
   std::istringstream iss(content);
   std::string quota_tok;
-  int64_t period_us = 0;
-  if (!(iss >> quota_tok >> period_us)) return 0.0;
-  if (quota_tok == "max" || period_us <= 0) return 0.0;
-  try {
-    int64_t quota_us = std::stoll(quota_tok);
-    if (quota_us <= 0) return 0.0;
-    return static_cast<double>(quota_us) / static_cast<double>(period_us);
-  } catch (...) {
-    return 0.0;
-  }
+  std::string period_tok;
+  std::string extra_tok;
+  if (!(iss >> quota_tok >> period_tok) || (iss >> extra_tok)) return 0.0;
+  auto parse_pos_u64 = [](const std::string &tok, uint64_t *out) -> bool {
+    if (tok.empty()) return false;
+    uint64_t v = 0;
+    for (char c : tok) {
+      if (c < '0' || c > '9') return false;
+      uint64_t d = static_cast<uint64_t>(c - '0');
+      if (v > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) return false;
+      v = v * 10ULL + d;
+    }
+    if (v == 0) return false;
+    *out = v;
+    return true;
+  };
+  uint64_t period_us = 0;
+  if (!parse_pos_u64(period_tok, &period_us)) return 0.0;
+  if (quota_tok == "max") return 0.0;
+  uint64_t quota_us = 0;
+  if (!parse_pos_u64(quota_tok, &quota_us)) return 0.0;
+  return static_cast<double>(quota_us) / static_cast<double>(period_us);
 }
 
 double compute_cgroup_v1_quota_cpus(int64_t quota_us, int64_t period_us) {
@@ -338,40 +386,71 @@ EffectiveCpuInfo probe_effective_cpus(uint64_t timeout_ms) {
     const char *cg_src = "cgroup_v2";
   };
   auto pstate = std::make_shared<AsyncProbeState>();
-  std::thread([pstate, deadline]() {
-    std::string mountinfo;
-    std::vector<CgroupMountEntry> cg2_mounts;
-    std::vector<CgroupMountEntry> cg1_mounts;
-    if (!deadline_exceeded(deadline) &&
-        read_entire_file("/proc/self/mountinfo", &mountinfo)) {
-      cg2_mounts = find_all_cgroup_mounts_from_mountinfo(mountinfo, true);
-      cg1_mounts = find_all_cgroup_mounts_from_mountinfo(mountinfo, false);
-    }
-    double cg = probe_cgroup_v2_quota_cpus(cg2_mounts, deadline);
-    const char *cg_src = "cgroup_v2";
-    if (cg <= 0.0) {
-      cg = probe_cgroup_v1_quota_cpus(cg1_mounts, deadline);
-      cg_src = "cgroup_v1";
-    }
-    {
-      std::lock_guard<std::mutex> lk(pstate->mu);
-      pstate->cg = cg;
-      pstate->cg_src = cg_src;
-      pstate->done = true;
-    }
-    pstate->cv.notify_one();
-  }).detach();
+  try {
+    std::thread([pstate, deadline]() {
+      std::string mountinfo;
+      std::vector<CgroupMountEntry> cg2_mounts;
+      std::vector<CgroupMountEntry> cg1_mounts;
+      if (!deadline_exceeded(deadline) &&
+          read_entire_file("/proc/self/mountinfo", &mountinfo)) {
+        cg2_mounts = find_all_cgroup_mounts_from_mountinfo(mountinfo, true);
+        cg1_mounts = find_all_cgroup_mounts_from_mountinfo(mountinfo, false);
+      }
+      // P53 (P2-20): On hybrid cgroup v1+v2 hosts, probe BOTH hierarchies and
+      // take the stricter positive minimum so a tighter v1 cpu.cfs_quota_us is
+      // never ignored when a v2 mount exists with `cpu.max = max`.
+      double cg2 = probe_cgroup_v2_quota_cpus(cg2_mounts, deadline);
+      double cg1 = probe_cgroup_v1_quota_cpus(cg1_mounts, deadline);
+      double cg = 0.0;
+      const char *cg_src = "cgroup_v2";
+      if (cg2 > 0.0 && cg1 > 0.0) {
+        if (cg1 < cg2) {
+          cg = cg1;
+          cg_src = "cgroup_v1";
+        } else {
+          cg = cg2;
+          cg_src = "cgroup_v2";
+        }
+      } else if (cg2 > 0.0) {
+        cg = cg2;
+        cg_src = "cgroup_v2";
+      } else if (cg1 > 0.0) {
+        cg = cg1;
+        cg_src = "cgroup_v1";
+      }
+      {
+        std::lock_guard<std::mutex> lk(pstate->mu);
+        pstate->cg = cg;
+        pstate->cg_src = cg_src;
+        pstate->done = true;
+      }
+      pstate->cv.notify_one();
+    }).detach();
+  } catch (const std::system_error &) {
+    std::lock_guard<std::mutex> lk(pstate->mu);
+    pstate->done = true;
+  } catch (...) {
+    std::lock_guard<std::mutex> lk(pstate->mu);
+    pstate->done = true;
+  }
 
   double cg = 0.0;
   const char *cg_src = "cgroup_v2";
+  bool probe_completed = false;
   {
     std::unique_lock<std::mutex> lk(pstate->mu);
     if (pstate->cv.wait_until(lk, deadline, [&]() { return pstate->done; })) {
       cg = pstate->cg;
       cg_src = pstate->cg_src;
+      probe_completed = true;
     }
   }
-  if (cg > 0.0) {
+  if (!probe_completed && info.effective_cpus > 16.0) {
+    // P70 (G63-P2-04): On cgroup probe timeout, cap effective_cpus to safe
+    // 16-core default instead of blindly trusting a 256-core host count!
+    info.effective_cpus = 16.0;
+    info.source = "timeout_fallback_16";
+  } else if (cg > 0.0) {
     info.cgroup_quota_cpus = cg;
     if (cg < info.effective_cpus) {
       info.effective_cpus = std::max(0.25, cg);
@@ -412,6 +491,8 @@ AutoResourceBudget AutoResourceBudget::from_effective_cpus(double cpus,
   uint32_t io_par = static_cast<uint32_t>(std::ceil(eff / 4.0));
   b.upload_concurrency = std::clamp<uint32_t>(io_par, 2U, 16U);
   b.parallel_download_concurrency = std::clamp<uint32_t>(io_par, 2U, 16U);
+  b.worker_threads =
+      std::max<uint32_t>(16U, static_cast<uint32_t>(std::ceil(eff * 1.2)));
   return b;
 }
 

@@ -243,6 +243,10 @@ class IObjStore {
   // Get storage backend type
   virtual StorageBackend get_backend_type() const = 0;
 
+  // P60 (N-P1-11): True when this mount is scoped to a non-empty bucket prefix
+  // (allowing POSIX setattr on mount root `<prefix>/`).
+  virtual bool has_bucket_prefix() const { return false; }
+
   // Preferred number of concurrent Range GET streams when prefetching a small
   // file (<= prefetch_chunk_size) from offset 0. Backends with per-stream rate
   // throttling (e.g. OneDrive CDN) override this > 1 to reduce TTFB and raise
@@ -280,6 +284,10 @@ class IObjStore {
   // concurrent mounts never clobber a single global callback slot.
   virtual void set_prefetch_mount_id(uint64_t /*mount_id*/) {}
 
+  // P49 (P0-A18): Returns true when customer-provided client-side encryption
+  // (SSE-C) is active so local plaintext read/prefetch caches are bypassed.
+  virtual bool is_ssec_encrypted() const { return false; }
+
   virtual const ObjStoreOptions &get_options() const = 0;
 
   virtual int head_object(std::string_view path, ObjHeaderMeta &meta) = 0;
@@ -299,6 +307,16 @@ class IObjStore {
                              int iovcnt, uint64_t *expected_crc64 = nullptr,
                              mode_t mode = 0755,
                              std::string *etag = nullptr) = 0;
+
+  // P64 (G63-P0-20): Exclusive creation (POSIX O_CREAT|O_EXCL) sending
+  // server-side If-None-Match: * where supported by the backend.
+  virtual ssize_t put_object_excl(std::string_view path,
+                                  const struct iovec *iov, int iovcnt,
+                                  uint64_t *expected_crc64 = nullptr,
+                                  mode_t mode = 0755,
+                                  std::string *etag = nullptr) {
+    return put_object(path, iov, iovcnt, expected_crc64, mode, etag);
+  }
 
   virtual ssize_t put_object_from_fd(
       std::string_view path, int fd, off_t offset, size_t count,

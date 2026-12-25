@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# P55 (P1-37): Production fusedaemon startup wrapper:
+#   - Clamps open-file limit safely against /proc/sys/fs/nr_open
+#   - Appends jemalloc background_thread / decay defaults to MALLOC_CONF
+#   - Emits a structured JSON startup event line to stderr/log
+#   - Execs through ossfs2-prctl-exec when present so PR_SET_THP_DISABLE and
+#     PR_SET_IO_FLUSHER apply before glibc/jemalloc arena initialization
+set -euo pipefail
+
+NR_OPEN_FILE="${OSSFS2_NR_OPEN_FILE:-/proc/sys/fs/nr_open}"
+DESIRED_NOFILE="${OSSFS2_LIMIT_NOFILE:-1048576}"
+if [ -r "$NR_OPEN_FILE" ]; then
+  SYS_NR_OPEN="$(cat "$NR_OPEN_FILE" 2>/dev/null || echo 1048576)"
+  if [[ "$SYS_NR_OPEN" =~ ^[0-9]+$ ]] && [ "$DESIRED_NOFILE" -gt "$SYS_NR_OPEN" ]; then
+    DESIRED_NOFILE="$SYS_NR_OPEN"
+  fi
+fi
+ulimit -n "$DESIRED_NOFILE" 2>/dev/null || true
+if [ "${OSSFS2_ENABLE_COREDUMP:-0}" = "1" ]; then
+  ulimit -c unlimited 2>/dev/null || true
+else
+  ulimit -c 0 2>/dev/null || true
+fi
+
+DEFAULT_MALLOC_CONF="background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000"
+if [ "${OSSFS2_JEMALLOC_PROF:-0}" = "1" ]; then
+  DEFAULT_MALLOC_CONF="${DEFAULT_MALLOC_CONF},prof:true,prof_active:false,lg_prof_sample:19"
+fi
+if [ -n "${MALLOC_CONF:-}" ]; then
+  # P74 (G71-P0-37): jemalloc MALLOC_CONF is last-wins; prepend defaults so
+  # operator-supplied MALLOC_CONF overrides default tuning cleanly.
+  export MALLOC_CONF="${DEFAULT_MALLOC_CONF},${MALLOC_CONF}"
+else
+  export MALLOC_CONF="${DEFAULT_MALLOC_CONF}"
+fi
+export RES_OPTIONS="${RES_OPTIONS:-timeout:1 attempts:1}"
+if [ -z "${OSSFS2_IPV6_AVAILABLE:-}" ]; then
+  if [ -r /proc/net/if_inet6 ] && grep -qv '^00000000000000000000000000000001 ' /proc/net/if_inet6 2>/dev/null; then
+    export OSSFS2_IPV6_AVAILABLE=1
+  else
+    export OSSFS2_IPV6_AVAILABLE=0
+  fi
+fi
+
+CAP_FILE="${OSSFS2_CAPABILITY_FILE:-/usr/local/share/ossfs2/ossfs2.capability}"
+CAP_HEADER="unknown"
+if [ -r "$CAP_FILE" ]; then
+  CAP_HEADER="$(tr '\n' ' ' < "$CAP_FILE" | head -c 128)"
+fi
+
+if [ -n "${OSSFS2_RESTART_LOG:-}" ]; then
+  printf '{"event":"daemon_start","ts":"%s","pid":%d,"nofile":%s,"ipv6":%s,"malloc_conf":"%s","cap":"%s"}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$" "$DESIRED_NOFILE" "$OSSFS2_IPV6_AVAILABLE" "$MALLOC_CONF" "$CAP_HEADER" \
+    >> "$OSSFS2_RESTART_LOG" 2>/dev/null || true
+fi
+
+OSSFS2_BIN="${OSSFS2_BIN:-/usr/local/bin/ossfs2}"
+PRCTL_BIN="${OSSFS2_PRCTL_EXEC:-/usr/local/bin/ossfs2-prctl-exec}"
+
+if [ "${OSSFS2_DRY_RUN:-0}" = "1" ]; then
+  echo "DRY_RUN nofile=${DESIRED_NOFILE} MALLOC_CONF=${MALLOC_CONF} RES_OPTIONS=${RES_OPTIONS} bin=${OSSFS2_BIN} args=$*"
+  exit 0
+fi
+
+if [ -x "$PRCTL_BIN" ]; then
+  exec "$PRCTL_BIN" "$OSSFS2_BIN" "$@"
+fi
+exec "$OSSFS2_BIN" "$@"

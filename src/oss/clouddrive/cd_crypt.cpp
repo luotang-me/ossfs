@@ -629,8 +629,11 @@ class DecryptingResponseSink : public ResponseSink {
 class CryptCloudDriveApi : public ICloudDriveApi {
  public:
   CryptCloudDriveApi(std::unique_ptr<ICloudDriveApi> inner,
-                     std::shared_ptr<CloudDriveCrypt> crypt)
-      : inner_(std::move(inner)), crypt_(std::move(crypt)) {}
+                     std::shared_ptr<CloudDriveCrypt> crypt,
+                     std::shared_ptr<EnvelopeCryptManager> envelope_mgr = nullptr)
+      : inner_(std::move(inner)),
+        crypt_(std::move(crypt)),
+        envelope_mgr_(std::move(envelope_mgr)) {}
 
   Provider provider() const override {
     return inner_->provider();
@@ -810,6 +813,11 @@ class CryptCloudDriveApi : public ICloudDriveApi {
 
   ssize_t download(const DriveItem &item, uint64_t offset, uint64_t size,
                    ResponseSink *sink) override {
+    if (envelope_mgr_ && !item.id.empty()) {
+      int er = envelope_mgr_->bind_or_verify_state(
+          item.id, EnvelopeCryptManager::FileState::kEncrypted);
+      if (er < 0) return er;
+    }
     if (item.size == 0 || size == 0 || offset >= item.size) return 0;
     const uint64_t want = std::min<uint64_t>(size, item.size - offset);
     DriveItem rem = make_remote_item(item);
@@ -944,6 +952,15 @@ class CryptCloudDriveApi : public ICloudDriveApi {
   int upload_new(const std::string &parent_id, std::string_view name,
                  UploadSource *src, DriveItem *out,
                  UploadSessionState *state = nullptr) override {
+    if (envelope_mgr_) {
+      std::string logical_key =
+          parent_id.empty() || parent_id == "/"
+              ? ("/" + std::string(name))
+              : (parent_id + "/" + std::string(name));
+      int er = envelope_mgr_->bind_or_verify_state(
+          logical_key, EnvelopeCryptManager::FileState::kEncrypted);
+      if (er < 0) return er;
+    }
     const int ver = crypt_->format_version();
     std::string enc_name;
     if (!crypt_->encrypt_filename(name, &enc_name, ver)) return -EINVAL;
@@ -970,6 +987,11 @@ class CryptCloudDriveApi : public ICloudDriveApi {
   int upload_replace(const DriveItem &item, UploadSource *src, DriveItem *out,
                      UploadSessionState *state = nullptr,
                      const std::string *expected_version = nullptr) override {
+    if (envelope_mgr_ && !item.id.empty()) {
+      int er = envelope_mgr_->bind_or_verify_state(
+          item.id, EnvelopeCryptManager::FileState::kEncrypted);
+      if (er < 0) return er;
+    }
     // Keep format consistent with an existing legacy v1 item's remote name
     // prefix ("enc." vs "en2.") when replacing in place.
     const int ver = lookup_item_ver(item);
@@ -1006,14 +1028,24 @@ class CryptCloudDriveApi : public ICloudDriveApi {
   }
 
   int remove(const DriveItem &item) override {
-    return inner_->remove(make_remote_item(item));
+    int r = inner_->remove(make_remote_item(item));
+    if (r == 0 && envelope_mgr_ && !item.id.empty()) {
+      envelope_mgr_->erase_state(item.id);
+    }
+    return r;
   }
 
   int remove_batch(const std::vector<DriveItem> &items) override {
     std::vector<DriveItem> rem;
     rem.reserve(items.size());
     for (const auto &it : items) rem.push_back(make_remote_item(it));
-    return inner_->remove_batch(rem);
+    int r = inner_->remove_batch(rem);
+    if (r == 0 && envelope_mgr_) {
+      for (const auto &it : items) {
+        if (!it.id.empty()) envelope_mgr_->erase_state(it.id);
+      }
+    }
+    return r;
   }
 
   int get_quota(DriveQuota *out) override {
@@ -1359,6 +1391,7 @@ class CryptCloudDriveApi : public ICloudDriveApi {
 
   std::unique_ptr<ICloudDriveApi> inner_;
   std::shared_ptr<CloudDriveCrypt> crypt_;
+  std::shared_ptr<EnvelopeCryptManager> envelope_mgr_;
   mutable std::mutex iv_mu_;
   std::unordered_map<std::string, CachedHdr> hdr_cache_;
   mutable std::unordered_map<std::string, int> item_ver_cache_;
@@ -1660,10 +1693,11 @@ bool CloudDriveCrypt::v2_decrypt_chunk(const uint8_t file_key[32],
 
 std::unique_ptr<ICloudDriveApi> new_crypt_cloud_drive_api(
     std::unique_ptr<ICloudDriveApi> inner,
-    std::shared_ptr<CloudDriveCrypt> crypt) {
+    std::shared_ptr<CloudDriveCrypt> crypt,
+    std::shared_ptr<EnvelopeCryptManager> envelope_mgr) {
   if (!inner || !crypt || !crypt->valid()) return inner;
-  return std::make_unique<CryptCloudDriveApi>(std::move(inner),
-                                              std::move(crypt));
+  return std::make_unique<CryptCloudDriveApi>(
+      std::move(inner), std::move(crypt), std::move(envelope_mgr));
 }
 
 }  // namespace clouddrive

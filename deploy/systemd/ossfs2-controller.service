@@ -1,0 +1,22 @@
+# P56 (P0-B02 / P0-B03): HTTP-over-UDS control plane service (`ossfs2 controller`).
+# Uses KillMode=mixed so child mount/umount helper scripts are never left orphaned.
+[Unit]
+Description=OSSFS2 HTTP-over-UDS Control Plane Controller
+After=network-online.target ossfs2-monitor.service
+Wants=network-online.target
+PartOf=ossfs2.target
+
+[Service]
+Type=simple
+Slice=ossfs2-pool.slice
+Environment="RES_OPTIONS=timeout:1 attempts:1"
+ExecStart=/usr/local/bin/ossfs2-prctl-exec /usr/local/bin/ossfs2 controller --socket /run/ossfs2/controller.socket --max-inflight 32
+ExecStartPost=/bin/sh -c 'if [ -x /usr/local/bin/check_uds_ready.sh ]; then /usr/local/bin/check_uds_ready.sh --http /run/ossfs2/controller.socket 15; fi'
+Restart=on-failure
+RestartSec=1s
+KillMode=mixed
+TimeoutStopSec=30s
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target

@@ -41,6 +41,7 @@
 
 #include "cd_rdma_http.h"
 #include "cd_readdir_cache.h"
+#include "common/bandwidth_governor.h"
 #include "common/ebpf_fuse_tracer.h"
 #include "common/failpoint.h"
 #include "common/idle_preupload.h"
@@ -100,6 +101,15 @@ bool CloudDriveStore::maybe_trigger_parallel_download(
   if (shared_->adaptive_conc) {
     conc = std::clamp<size_t>(
         std::min(conc, shared_->adaptive_conc->current_limit()), 1, 16);
+  }
+  // P53 (P1-18): Respect per-mount BandwidthGovernor concurrency cap on
+  // CloudDrive parallel prefetch streams.
+  const uint64_t bg_mid =
+      shared_->prefetch_mount_id.load(std::memory_order_acquire);
+  if (bg_mid != 0) {
+    auto lim = BandwidthGovernor::global().concurrency_limiter_for_mount(
+        bg_mid, static_cast<uint32_t>(conc));
+    conc = std::clamp<size_t>(std::min<size_t>(conc, lim->current()), 1, 16);
   }
   if (api_->provider() == Provider::kOneDrive) {
     uint64_t active =
@@ -248,6 +258,39 @@ bool CloudDriveStore::maybe_trigger_parallel_download(
                   &dwh, static_cast<uint64_t>(got)) == 0) {
             st->bytes_committed.fetch_add(run_len, std::memory_order_relaxed);
           }
+          // P58 (N-P1-03) + P68 (G63-P1-07): Close the BandwidthGovernor per-mount
+          // throughput feedback loop, throttle with per-mount limit, and pass
+          // shutdown cancellation predicate to wait_throttle_cancellable_us().
+          const uint64_t pmid =
+              shared_->prefetch_mount_id.load(std::memory_order_acquire);
+          const uint64_t mount_bps =
+              (pmid != 0) ? BandwidthGovernor::global().mount_limit_bps(pmid) : 0;
+          const uint64_t global_bps = BandwidthGovernor::global().limit_bps();
+          const uint64_t target_bps =
+              (mount_bps > 0 && global_bps > 0)
+                  ? std::min(mount_bps, global_bps)
+                  : std::max(mount_bps, global_bps);
+          if (pmid != 0 && got > 0) {
+            auto lim = BandwidthGovernor::global().concurrency_limiter_for_mount(
+                pmid, static_cast<uint32_t>(
+                          std::clamp<size_t>(
+                              shared_->config.parallel_download_concurrency, 2,
+                              16)));
+            (void)lim->on_throughput_sample(static_cast<uint64_t>(got),
+                                            target_bps);
+            if (target_bps > 0 && lim->should_sleep_on_throttle()) {
+              uint64_t delay_us =
+                  BandwidthGovernor::global().throttle_background_for_mount_us(
+                      pmid, static_cast<uint64_t>(got),
+                      BandwidthGovernor::global().current_prefetch_hit_ratio());
+              if (delay_us > 0) {
+                (void)BandwidthGovernor::wait_throttle_cancellable_us(
+                    delay_us, [this]() {
+                      return shutting_down_.load(std::memory_order_acquire);
+                    });
+              }
+            }
+          }
         } else {
           shared_->read_cache->abort_direct_write(&dwh);
           if (got < 0) return;  // Stop this worker on network/rate error.
@@ -344,6 +387,15 @@ bool CloudDriveStore::maybe_trigger_small_file_prefetch(
   if (shared_->adaptive_conc) {
     conc = std::clamp<size_t>(
         std::min(conc, shared_->adaptive_conc->current_limit()), 1, 16);
+  }
+  // P53 (P1-18): Respect per-mount BandwidthGovernor concurrency cap on
+  // CloudDrive parallel prefetch streams.
+  const uint64_t bg_mid =
+      shared_->prefetch_mount_id.load(std::memory_order_acquire);
+  if (bg_mid != 0) {
+    auto lim = BandwidthGovernor::global().concurrency_limiter_for_mount(
+        bg_mid, static_cast<uint32_t>(conc));
+    conc = std::clamp<size_t>(std::min<size_t>(conc, lim->current()), 1, 16);
   }
   if (mem_lvl == MemoryPressureMonitor::Level::kElevated && conc > 1) {
     conc = std::max<size_t>(1, conc / 2);

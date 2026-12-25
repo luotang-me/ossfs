@@ -16,6 +16,7 @@
 
 #include "cd_store.h"
 #include "cd_zerocopy_net.h"
+#include "common/bandwidth_governor.h"
 #include "common/io_priority.h"
 #include "common/numa_affinity.h"
 #include "fs/smart_prefetch.h"
@@ -148,6 +149,17 @@ PhotonTransportOptions build_transport_options(
   topts.happy_eyeballs = cfg.happy_eyeballs;
   topts.http3_early_data = cfg.http3_early_data;
   topts.shared_resolver = resolver;
+  // P78 (G71-P2-02): Populate mount_id & server-time slow threshold for logs.
+  if (cfg.provider == Provider::kS3 && !cfg.s3_bucket.empty()) {
+    topts.mount_id = cfg.s3_prefix.empty()
+                         ? cfg.s3_bucket
+                         : (cfg.s3_bucket + "/" + cfg.s3_prefix);
+  } else {
+    topts.mount_id = provider_name(cfg.provider);
+  }
+  if (cfg.slow_op_threshold_ms > 0) {
+    topts.server_slow_warn_us = cfg.slow_op_threshold_ms * 1000ULL;
+  }
   return topts;
 }
 
@@ -209,7 +221,8 @@ std::unique_ptr<CloudDriveStore> create_worker_store(
                            raw_shared->provider_shared);
   }
   if (raw_shared->crypt && raw_shared->crypt->valid()) {
-    api = new_crypt_cloud_drive_api(std::move(api), raw_shared->crypt);
+    api = new_crypt_cloud_drive_api(std::move(api), raw_shared->crypt,
+                                    raw_shared->envelope_crypt);
   }
   return std::make_unique<CloudDriveStore>(std::move(non_owning),
                                            std::move(api), opts);
@@ -243,6 +256,12 @@ std::vector<std::string> parse_ignore_patterns(std::string_view raw) {
 }  // namespace
 
 CloudDriveShared::~CloudDriveShared() {
+  // P68 (G63-P1-11): Drain pending MetadataWritebackCache entries BEFORE
+  // triggering shutdown_cancel so unmount flushes dirty metadata cleanly!
+  if (meta_writeback) {
+    meta_writeback->drain_all(5000);
+    meta_writeback.reset();
+  }
   shutting_down.store(true, std::memory_order_release);
   if (shutdown_cancel) {
     shutdown_cancel->cancel();
@@ -262,9 +281,6 @@ CloudDriveShared::~CloudDriveShared() {
     peer_cache.reset();
   }
   disk_probe.reset();
-  if (meta_writeback) {
-    meta_writeback.reset();
-  }
   if (!quota_mount_id.empty()) {
     MountInstanceManager::global().shared_quota().leave(quota_mount_id);
     quota_mount_id.clear();
@@ -272,6 +288,8 @@ CloudDriveShared::~CloudDriveShared() {
   uint64_t pmid = prefetch_mount_id.exchange(0, std::memory_order_acq_rel);
   if (pmid != 0) {
     SharedPrefetchPool::global().clear_mount_spill_callbacks(pmid);
+    // P58 (N-P1-03): Clean up per-mount BandwidthGovernor limiter on unmount.
+    BandwidthGovernor::global().remove_mount_limiter(pmid);
   }
   if (op_log) {
     op_log->close();
@@ -644,7 +662,7 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
   register_rdma_http_transport_factories();
   auto shared = std::make_shared<CloudDriveShared>();
   shared->config = config;
-  shared->effective_cpu_info = probe_effective_cpus();
+  shared->effective_cpu_info = probe_effective_cpus_cached();
   shared->auto_budget = AutoResourceBudget::from_effective_cpus(
       shared->effective_cpu_info.effective_cpus, false);
   if (shared->config.auto_resource_budget) {
@@ -793,10 +811,44 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
         config.crypt_filename_encryption, config.crypt_format);
     if (crypt->valid()) {
       shared->crypt = std::move(crypt);
-      LOG_INFO("cloud drive transparent client-side encryption enabled (format=v`, filenames=`)",
+      // P76 (G71-P1-28): Wire EnvelopeCryptManager per-file encryption state
+      // fence whenever client-side encryption is enabled.
+      auto env_mgr = std::make_shared<EnvelopeCryptManager>(
+          config.crypt_envelope_cleanup_only);
+      std::string root_key_id =
+          "crypt-v" + std::to_string(shared->crypt->format_version()) + ":" +
+          config.crypt_filename_encryption;
+      (void)env_mgr->init_root_xattr_atomic(std::move(root_key_id));
+      shared->envelope_crypt = std::move(env_mgr);
+      LOG_INFO("cloud drive transparent client-side encryption enabled (format=v`, filenames=`, cleanup_only=`)",
                shared->crypt->format_version(),
-               config.crypt_filename_encryption);
+               config.crypt_filename_encryption,
+               config.crypt_envelope_cleanup_only ? 1 : 0);
     }
+  } else if (config.crypt_envelope_cleanup_only) {
+    // Cleanup-only recovery mode when master/KMS key is absent.
+    shared->envelope_crypt = std::make_shared<EnvelopeCryptManager>(true);
+  }
+  // P76 (G71-P1-28): Wire AccessPointAuth policy when any access-point option
+  // is configured (CIDR allowlist, root_squash, all_squash, or readonly).
+  {
+    const bool has_ap_policy = !config.access_point_allowed_cidrs.empty() ||
+                               config.access_point_root_squash ||
+                               config.access_point_all_squash ||
+                               config.access_point_readonly;
+    auto ap = std::make_shared<AccessPointAuth>();
+    if (has_ap_policy) {
+      AccessPointAuth::Policy pol;
+      pol.allowed_cidrs =
+          parse_ignore_patterns(config.access_point_allowed_cidrs);
+      pol.root_squash = config.access_point_root_squash;
+      pol.all_squash = config.access_point_all_squash;
+      pol.anon_uid = config.access_point_anon_uid;
+      pol.anon_gid = config.access_point_anon_gid;
+      pol.readonly = config.access_point_readonly;
+      ap->reload_policy(std::move(pol));
+    }
+    shared->access_point_auth = std::move(ap);
   }
   std::string jdir = derive_journal_dir(config, base_temp_dir);
   if (!jdir.empty()) {
@@ -809,7 +861,14 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
       LOG_WARN("cloud drive journal disabled: failed to initialize `", jdir);
     }
   }
-  if (config.read_cache) {
+  // P49 (P0-A18, TosFuse prefetch.cc:872): Never persist decrypted SSE-C
+  // plaintext onto unencrypted local disk cache.
+  const bool ssec_active =
+      (config.provider == Provider::kS3 && config.s3_sse_mode == "sse-c");
+  if (config.read_cache && ssec_active) {
+    LOG_INFO("cloud drive local read cache bypassed: SSE-C encryption is active");
+  }
+  if (config.read_cache && !ssec_active) {
     std::string rc_dir = derive_read_cache_dir(config, base_temp_dir);
     if (!rc_dir.empty()) {
       auto rc = std::make_shared<SparseReadCache>(
@@ -1580,7 +1639,8 @@ IObjStore *new_cloud_drive_store(const ObjStoreOptions &opts) {
                            shared->provider_shared);
   }
   if (shared->crypt && shared->crypt->valid()) {
-    api = new_crypt_cloud_drive_api(std::move(api), shared->crypt);
+    api = new_crypt_cloud_drive_api(std::move(api), shared->crypt,
+                                    shared->envelope_crypt);
   }
   return new CloudDriveStore(shared, std::move(api), opts);
 }

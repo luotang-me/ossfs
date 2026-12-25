@@ -414,10 +414,11 @@ class AsyncPathLockTable {
                 Guard *guard_out,
                 const FuseInterruptTokenPtr &cancel = nullptr,
                 uint64_t timeout_ms = 0) {
+    if (!guard_out) return -EINVAL;
     auto lk = get_or_create(path);
     int r = lk->lock(mode, cancel, timeout_ms);
     if (r != 0) return r;
-    if (guard_out) *guard_out = Guard(std::move(lk), mode);
+    *guard_out = Guard(std::move(lk), mode);
     return 0;
   }
 
@@ -426,6 +427,7 @@ class AsyncPathLockTable {
                 Guard *guard_out,
                 const FuseInterruptTokenPtr &cancel = nullptr,
                 uint64_t timeout_ms = 0) {
+    if (!guard_out) return -EINVAL;
     if (p1 == p2) {
       auto eff_m = (m1 == CancellableAsyncLock::Mode::kExclusive ||
                     m2 == CancellableAsyncLock::Mode::kExclusive)

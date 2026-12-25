@@ -19,11 +19,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -33,6 +35,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include "common/crc32_lut.h"
+#include "common/logger.h"
 
 namespace OssFileSystem {
 
@@ -54,15 +59,7 @@ namespace OssFileSystem {
 
 namespace flat_detail {
 inline uint32_t crc32_ieee(const void *data, size_t len) {
-  const auto *p = static_cast<const uint8_t *>(data);
-  uint32_t crc = 0xFFFFFFFFu;
-  for (size_t i = 0; i < len; ++i) {
-    crc ^= p[i];
-    for (int b = 0; b < 8; ++b) {
-      crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-  }
-  return ~crc;
+  return crc32_lut::crc32_ieee(data, len);
 }
 }  // namespace flat_detail
 
@@ -103,12 +100,32 @@ class MmapFlatTable {
     uint64_t active_slots = 0;
     uint64_t next_nodeid = 2;
     uint32_t crc32 = 0;
-    uint32_t pad = 0;
+    // P64 (G63-P0-21): CRC32 protecting reserved_va_size (stored in former pad
+    // slot while preserving 64-byte layout and v1 frozen fixture compatibility:
+    // ext_crc32 == 0 accepts legacy v1 fixtures; non-zero must match).
+    uint32_t ext_crc32 = 0;
+    // P61 (N-P0-16): Persist reserved VA span in header (kept inside 64B
+    // alignment without shifting any existing offsets!) so reopen pre-reads it
+    // and reserves fixed VA once without ever calling mremap(MREMAP_MAYMOVE).
+    uint64_t reserved_va_size = 0;
 
     uint32_t compute_crc() const {
       return flat_detail::crc32_ieee(this, offsetof(DualHeader, crc32));
     }
+    uint32_t compute_ext_crc() const {
+      const uint64_t payload[2] = {static_cast<uint64_t>(crc32),
+                                   reserved_va_size};
+      uint32_t c = flat_detail::crc32_ieee(payload, sizeof(payload));
+      return c == 0 ? 1u : c;
+    }
+    bool is_valid(uint64_t expected_magic, uint32_t expected_ver) const {
+      if (magic != expected_magic || version != expected_ver) return false;
+      if (crc32 != compute_crc()) return false;
+      if (ext_crc32 != 0 && ext_crc32 != compute_ext_crc()) return false;
+      return true;
+    }
   };
+  static_assert(sizeof(DualHeader) == 64, "DualHeader must remain 64 bytes");
 
   MmapFlatTable() = default;
   ~MmapFlatTable() { close(); }
@@ -131,9 +148,23 @@ class MmapFlatTable {
             sizeof(FlatTableSlot)) {
       return -EOVERFLOW;
     }
+    // P54 (P2-30, ByteFuse flatmap.cc): Clamp virtual address reservation
+    // against RLIMIT_DATA / 2 so strict container RLIMIT_DATA limits do not
+    // cause `mmap(PROT_NONE)` failure on startup.
+    struct rlimit rlim {};
+    size_t rlimit_cap = std::numeric_limits<size_t>::max();
+    if (::getrlimit(RLIMIT_DATA, &rlim) == 0 &&
+        rlim.rlim_cur != RLIM_INFINITY && rlim.rlim_cur > 0) {
+      rlimit_cap = std::max<size_t>(
+          header_region_bytes_ + initial_slots * sizeof(FlatTableSlot),
+          static_cast<size_t>(rlim.rlim_cur / 2ULL));
+    }
     reserve_bytes_ = align_up(
-        std::max<size_t>(max_reserve_bytes,
-                         header_region_bytes_ + initial_slots * sizeof(FlatTableSlot)),
+        std::min<size_t>(
+            rlimit_cap,
+            std::max<size_t>(max_reserve_bytes,
+                             header_region_bytes_ +
+                                 initial_slots * sizeof(FlatTableSlot))),
         page_size_);
 
     // P29 (P0-14): Open with O_NOFOLLOW and verify regular file.
@@ -156,8 +187,35 @@ class MmapFlatTable {
     size_t target_bytes =
         existing ? align_up(static_cast<size_t>(st.st_size), page_size_)
                  : min_bytes;
+    // P61 (N-P0-16) + P71 (G71-P0-12): Pre-read existing dual header BEFORE
+    // reserving fixed VA and honor a valid non-zero persisted reserved_va_size
+    // (even when smaller than default, provided >= target_bytes) up to RLIMIT_DATA/2.
+    if (existing) {
+      DualHeader pre_a{}, pre_b{};
+      bool p_ok_a = (::pread(fd_, &pre_a, sizeof(pre_a), 0) == sizeof(pre_a)) &&
+                    pre_a.is_valid(kMagic, kVersion);
+      bool p_ok_b = (::pread(fd_, &pre_b, sizeof(pre_b),
+                             static_cast<off_t>(kHeaderSlotBytes)) ==
+                     sizeof(pre_b)) &&
+                    pre_b.is_valid(kMagic, kVersion);
+      if (p_ok_a || p_ok_b) {
+        const DualHeader &best =
+            (p_ok_a && (!p_ok_b || pre_a.seq >= pre_b.seq)) ? pre_a : pre_b;
+        if (best.reserved_va_size > 0) {
+          const size_t persisted_va = align_up(
+              std::min<size_t>(rlimit_cap,
+                               static_cast<size_t>(best.reserved_va_size)),
+              page_size_);
+          if (persisted_va >= target_bytes) {
+            reserve_bytes_ = persisted_va;
+          }
+        }
+      }
+    }
     if (target_bytes > reserve_bytes_) {
-      reserve_bytes_ = align_up(target_bytes * 2, page_size_);
+      reserve_bytes_ = align_up(std::min<size_t>(rlimit_cap, target_bytes * 2),
+                                page_size_);
+      if (reserve_bytes_ < target_bytes) reserve_bytes_ = target_bytes;
     }
     if (static_cast<size_t>(st.st_size) < target_bytes) {
       // P29 (P0-14): Preallocate backing blocks via fallocate() before mmap so
@@ -201,18 +259,31 @@ class MmapFlatTable {
     DualHeader hdr_a{}, hdr_b{};
     std::memcpy(&hdr_a, base_, sizeof(DualHeader));
     std::memcpy(&hdr_b, base_ + kHeaderSlotBytes, sizeof(DualHeader));
-    bool ok_a = existing && hdr_a.magic == kMagic && hdr_a.version == kVersion &&
-                hdr_a.crc32 == hdr_a.compute_crc();
-    bool ok_b = existing && hdr_b.magic == kMagic && hdr_b.version == kVersion &&
-                hdr_b.crc32 == hdr_b.compute_crc();
+    bool ok_a = existing && hdr_a.is_valid(kMagic, kVersion);
+    bool ok_b = existing && hdr_b.is_valid(kMagic, kVersion);
 
     if (ok_a || ok_b) {
       const DualHeader &best =
           (ok_a && (!ok_b || hdr_a.seq >= hdr_b.seq)) ? hdr_a : hdr_b;
       header_seq_ = best.seq;
       next_nodeid_ = std::max<uint64_t>(2, best.next_nodeid);
-      if (ok_a != ok_b) torn_header_recoveries_++;
       rebuild_index_locked();
+      if (ok_a != ok_b) {
+        torn_header_recoveries_++;
+        // P64 (G63-P0-21): Immediately repair the exact corrupted backup slot
+        // (and upgrade ext_crc32 if legacy v1) so both header slots are valid!
+        DualHeader repaired = best;
+        if (repaired.ext_crc32 == 0) {
+          repaired.ext_crc32 = repaired.compute_ext_crc();
+        }
+        const size_t bad_off = ok_a ? kHeaderSlotBytes : 0u;
+        std::memcpy(base_ + bad_off, &repaired, sizeof(DualHeader));
+        std::atomic_thread_fence(std::memory_order_release);
+      }
+      LOG_DEBUG(
+          "MmapFlatTable reloaded ` (slots=`, active=`, reserve_bytes=`, seq=`)",
+          file_path_, slot_capacity_, active_slots_, reserve_bytes_,
+          header_seq_);
     } else {
       header_seq_ = 0;
       next_nodeid_ = 2;
@@ -400,8 +471,16 @@ class MmapFlatTable {
 
     // P47-2: Persist dual metadata header BEFORE evicting empty data pages so
     // crash recovery stays consistent with dropped resident page spans.
+    const auto msync_t0 = std::chrono::steady_clock::now();
     if (::msync(base_, header_region_bytes_, MS_SYNC) != 0) {
       return 0;
+    }
+    const uint64_t msync_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - msync_t0)
+            .count());
+    if (msync_ms >= 100) {
+      slow_msync_warnings_.fetch_add(1, std::memory_order_relaxed);
     }
 
     std::sort(free_pages.begin(), free_pages.end());
@@ -416,19 +495,23 @@ class MmapFlatTable {
       const size_t file_off = free_pages[range_begin] * page_size_;
       const size_t span_bytes = (range_end - range_begin) * page_size_;
       uint8_t *span_addr = base_ + file_off;
-      (void)::msync(span_addr, span_bytes, MS_SYNC);
+      bool ok = (::msync(span_addr, span_bytes, MS_SYNC) == 0);
 #ifdef MADV_PAGEOUT
-      (void)::madvise(span_addr, span_bytes, MADV_PAGEOUT);
+      if (ok && ::madvise(span_addr, span_bytes, MADV_PAGEOUT) != 0 &&
+          errno != EINVAL) {
+        ok = false;
+      }
 #endif
-      int mr = ::madvise(span_addr, span_bytes, MADV_DONTNEED);
+      int mr = ok ? ::madvise(span_addr, span_bytes, MADV_DONTNEED) : -1;
 #ifdef POSIX_FADV_DONTNEED
-      int fr = ::posix_fadvise(fd_, static_cast<off_t>(file_off),
-                               static_cast<off_t>(span_bytes),
-                               POSIX_FADV_DONTNEED);
+      int fr = ok ? ::posix_fadvise(fd_, static_cast<off_t>(file_off),
+                                    static_cast<off_t>(span_bytes),
+                                    POSIX_FADV_DONTNEED)
+                  : -1;
 #else
-      int fr = -1;
+      int fr = ok ? 0 : -1;
 #endif
-      if (mr == 0 || fr == 0) {
+      if (ok && mr == 0 && fr == 0) {
         reclaimed_bytes += span_bytes;
       }
       range_begin = range_end;
@@ -495,7 +578,9 @@ class MmapFlatTable {
     h.slot_capacity = slot_capacity_;
     h.active_slots = active_slots_;
     h.next_nodeid = next_nodeid_;
+    h.reserved_va_size = static_cast<uint64_t>(reserve_bytes_);
     h.crc32 = h.compute_crc();
+    h.ext_crc32 = h.compute_ext_crc();
     size_t off = (header_seq_ & 1u) ? kHeaderSlotBytes : 0u;
     std::memcpy(base_ + off, &h, sizeof(DualHeader));
     std::atomic_thread_fence(std::memory_order_release);
@@ -578,7 +663,12 @@ class MmapFlatTable {
     size_t new_bytes = align_up(
         header_region_bytes_ + min_new_capacity * sizeof(FlatTableSlot),
         page_size_);
-    if (new_bytes > reserve_bytes_) return -ENOSPC;
+    if (new_bytes > reserve_bytes_) {
+      // P61 (N-P0-16): NEVER call mremap(MREMAP_MAYMOVE) — relocating `base_`
+      // invalidates published fixed-VA `FlatTableSlot*` pointers and leaks the
+      // trailing PROT_NONE VMA. Fail cleanly with -ENOSPC when reserved VA ends.
+      return -ENOSPC;
+    }
     int pa = preallocate_range_locked(committed_bytes_,
                                       new_bytes - committed_bytes_);
     if (pa < 0) return pa;
@@ -603,6 +693,12 @@ class MmapFlatTable {
   }
 
   void close_locked() {
+    if (base_ != nullptr || fd_ >= 0) {
+      LOG_DEBUG(
+          "MmapFlatTable destroy/close ` (committed_bytes=`, reserve_bytes=`, "
+          "active_slots=`)",
+          file_path_, committed_bytes_, reserve_bytes_, active_slots_);
+    }
     if (base_) {
       ::munmap(base_, reserve_bytes_);
       base_ = nullptr;
@@ -637,6 +733,7 @@ class MmapFlatTable {
   size_t total_reclaimed_bytes_ = 0;
   std::unordered_map<uint64_t, size_t> nodeid_to_slot_;
   std::vector<size_t> free_slots_;
+  std::atomic<uint64_t> slow_msync_warnings_{0};
   std::deque<size_t> pending_reclaim_slots_;
   std::unordered_set<size_t> pending_reclaim_set_;
 };
@@ -754,8 +851,19 @@ class CrashSafeOpLog {
         buf.data() + offsetof(RecordHdr, tx_id),
         buf.size() - offsetof(RecordHdr, tx_id));
     std::memcpy(buf.data() + offsetof(RecordHdr, crc32), &crc, sizeof(crc));
-    ssize_t wn = ::write(fd_, buf.data(), buf.size());
-    return wn == static_cast<ssize_t>(buf.size());
+    // P64 (G63-P0-21): Full write loop handling EINTR/short writes + fdatasync
+    // durability barrier so prepared WAL transactions survive power loss.
+    size_t written = 0;
+    while (written < buf.size()) {
+      ssize_t wn = ::write(fd_, buf.data() + written, buf.size() - written);
+      if (wn < 0 && errno == EINTR) continue;
+      if (wn <= 0) return false;
+      written += static_cast<size_t>(wn);
+    }
+    if (::fdatasync(fd_) != 0 && errno != EINVAL && errno != EROFS) {
+      return false;
+    }
+    return true;
   }
 
   std::vector<PendingOp> scan_locked(uint64_t *max_tx_out) {
@@ -764,9 +872,16 @@ class CrashSafeOpLog {
     struct stat st {};
     if (::fstat(fd_, &st) != 0 || st.st_size <= 0) return result;
     std::vector<uint8_t> raw(static_cast<size_t>(st.st_size));
-    ssize_t rn = ::pread(fd_, raw.data(), raw.size(), 0);
-    if (rn <= 0) return result;
-    raw.resize(static_cast<size_t>(rn));
+    size_t got = 0;
+    while (got < raw.size()) {
+      ssize_t rn =
+          ::pread(fd_, raw.data() + got, raw.size() - got, static_cast<off_t>(got));
+      if (rn < 0 && errno == EINTR) continue;
+      if (rn <= 0) break;
+      got += static_cast<size_t>(rn);
+    }
+    if (got == 0) return result;
+    raw.resize(got);
 
     std::unordered_map<uint64_t, PendingOp> prepared;
     std::vector<uint64_t> order;

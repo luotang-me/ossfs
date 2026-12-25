@@ -57,6 +57,32 @@ class SlidingCacheBypass {
 
   bool should_bypass(std::string_view key, uint64_t now_override_ms = 0) {
     const uint64_t now = now_override_ms ? now_override_ms : now_ms();
+    // P55 (P2-03): Check manual admin TTL override first.
+    if (manual_override_active_.load(std::memory_order_acquire)) {
+      const uint64_t exp =
+          manual_override_expire_ms_.load(std::memory_order_acquire);
+      if (exp > 0 && now >= exp) {
+        clear_override();
+      } else {
+        const State ov = manual_override_state_.load(std::memory_order_acquire);
+        if (ov == State::kNone) return false;
+        if (ov == State::kAll) {
+          skips_.fetch_add(1, std::memory_order_relaxed);
+          return true;
+        }
+        // kPartial override: fall through to hash bucket below.
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : key) {
+          h ^= c;
+          h *= 1099511628211ULL;
+        }
+        if ((h % 100ULL) >= cfg_.partial_probe_percent) {
+          skips_.fetch_add(1, std::memory_order_relaxed);
+          return true;
+        }
+        return false;
+      }
+    }
     State st = state_.load(std::memory_order_acquire);
     if (st == State::kNone) return false;
 
@@ -129,6 +155,42 @@ class SlidingCacheBypass {
     return transitions_.load(std::memory_order_relaxed);
   }
 
+  // P55 (P2-03): Runtime UDS manual bypass override with optional TTL expiry.
+  void force_override(State mode, uint64_t keep_sec = 0,
+                      uint64_t now_override_ms = 0) {
+    const uint64_t now = now_override_ms ? now_override_ms : now_ms();
+    const uint64_t exp = (keep_sec > 0) ? (now + keep_sec * 1000ULL) : 0ULL;
+    manual_override_state_.store(mode, std::memory_order_release);
+    manual_override_expire_ms_.store(exp, std::memory_order_release);
+    manual_override_active_.store(true, std::memory_order_release);
+  }
+
+  void clear_override() {
+    manual_override_active_.store(false, std::memory_order_release);
+    manual_override_expire_ms_.store(0, std::memory_order_release);
+  }
+
+  bool is_override_active(uint64_t now_override_ms = 0) const {
+    if (!manual_override_active_.load(std::memory_order_acquire)) return false;
+    const uint64_t exp =
+        manual_override_expire_ms_.load(std::memory_order_acquire);
+    if (exp == 0) return true;
+    const uint64_t now = now_override_ms ? now_override_ms : now_ms();
+    return now < exp;
+  }
+
+  State effective_state(uint64_t now_override_ms = 0) const {
+    if (is_override_active(now_override_ms)) {
+      return manual_override_state_.load(std::memory_order_acquire);
+    }
+    return state_.load(std::memory_order_acquire);
+  }
+
+  static SlidingCacheBypass &global_control() {
+    static SlidingCacheBypass inst;
+    return inst;
+  }
+
  private:
   static uint64_t now_ms() {
     return static_cast<uint64_t>(
@@ -187,6 +249,9 @@ class SlidingCacheBypass {
   uint64_t win_slow_ = 0;
 
   std::atomic<State> state_{State::kNone};
+  std::atomic<bool> manual_override_active_{false};
+  std::atomic<State> manual_override_state_{State::kNone};
+  std::atomic<uint64_t> manual_override_expire_ms_{0};
   std::atomic<uint64_t> skips_{0};
   std::atomic<uint64_t> transitions_{0};
   std::atomic<uint64_t> probe_epoch_{0};

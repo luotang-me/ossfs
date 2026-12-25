@@ -152,6 +152,12 @@ function(build_from_src [dep])
   elseif (dep STREQUAL "openssl")
     set(BINARY_DIR ${PROJECT_BINARY_DIR}/openssl-build)
     ossfs_guard_local_source_path("openssl" "${OPENSSL_SOURCE}" "${BINARY_DIR}")
+    # P78 (G71-P2-16): Propagate ccache compiler wrapper into OpenSSL ./config
+    # when ENABLE_CCACHE=ON so non-CMake ExternalProjects also share ccache.
+    set(_OPENSSL_ENV_CMD)
+    if (ENABLE_CCACHE AND _CCACHE_PROG)
+      set(_OPENSSL_ENV_CMD ${CMAKE_COMMAND} -E env "CC=${_CCACHE_PROG} ${CMAKE_C_COMPILER}")
+    endif()
     # Only libssl.a/libcrypto.a and the public headers are consumed by the
     # project (statically linked, no openssl app/engines). Trim the build so we
     # skip compiling/linking the test, apps and fuzz programs, and skip the
@@ -167,7 +173,7 @@ function(build_from_src [dep])
             URL_HASH SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
             UPDATE_DISCONNECTED ON
             BUILD_IN_SOURCE ON
-            CONFIGURE_COMMAND ./config -fPIC --prefix=${BINARY_DIR} --openssldir=${BINARY_DIR} --libdir=lib enable-ktls no-shared no-tests
+            CONFIGURE_COMMAND ${_OPENSSL_ENV_CMD} ./config -fPIC --prefix=${BINARY_DIR} --openssldir=${BINARY_DIR} --libdir=lib enable-ktls no-shared no-tests
             BUILD_COMMAND make -j${_OSSFS_EXTPROJ_JOBS} build_libs
             INSTALL_COMMAND sh -c "${install_cmd}"
             BUILD_BYPRODUCTS "${BINARY_DIR}/lib/libssl.a" "${BINARY_DIR}/lib/libcrypto.a"
@@ -184,6 +190,10 @@ function(build_from_src [dep])
   elseif (dep STREQUAL "aio")
     set(BINARY_DIR ${PROJECT_BINARY_DIR}/aio-build)
     ossfs_guard_local_source_path("aio" "${AIO_SOURCE}" "${BINARY_DIR}")
+    set(_AIO_CC_ARG)
+    if (ENABLE_CCACHE AND _CCACHE_PROG)
+      set(_AIO_CC_ARG "CC=${_CCACHE_PROG} ${CMAKE_C_COMPILER}")
+    endif()
     ExternalProject_Add(
             aio
             URL ${AIO_SOURCE}
@@ -191,7 +201,7 @@ function(build_from_src [dep])
             UPDATE_DISCONNECTED ON
             BUILD_IN_SOURCE ON
             CONFIGURE_COMMAND ""
-            BUILD_COMMAND make prefix=${BINARY_DIR} install
+            BUILD_COMMAND make ${_AIO_CC_ARG} prefix=${BINARY_DIR} install
             INSTALL_COMMAND ""
             BUILD_BYPRODUCTS "${BINARY_DIR}/lib/libaio.a"
     )
@@ -201,6 +211,12 @@ function(build_from_src [dep])
   elseif (dep STREQUAL "cityhash")
     set(BINARY_DIR ${PROJECT_BINARY_DIR}/cityhash-build)
     ossfs_guard_local_source_path("cityhash" "${CITYHASH_SOURCE}" "${BINARY_DIR}")
+    set(_CITYHASH_ENV_CMD)
+    if (ENABLE_CCACHE AND _CCACHE_PROG)
+      set(_CITYHASH_ENV_CMD ${CMAKE_COMMAND} -E env
+        "CC=${_CCACHE_PROG} ${CMAKE_C_COMPILER}"
+        "CXX=${_CCACHE_PROG} ${CMAKE_CXX_COMPILER}")
+    endif()
     ExternalProject_Add(
             cityhash
             URL ${CITYHASH_SOURCE}
@@ -208,7 +224,7 @@ function(build_from_src [dep])
             UPDATE_DISCONNECTED ON
             BUILD_IN_SOURCE ON
             PATCH_COMMAND touch aclocal.m4 configure Makefile.in src/Makefile.in config.h.in
-            CONFIGURE_COMMAND ./configure --build=${ARCH}-unknown-linux-gnu --prefix=${BINARY_DIR} --disable-shared
+            CONFIGURE_COMMAND ${_CITYHASH_ENV_CMD} ./configure --build=${ARCH}-unknown-linux-gnu --prefix=${BINARY_DIR} --disable-shared
             BUILD_COMMAND make -j${_OSSFS_EXTPROJ_JOBS} all CXXFLAGS=-g\ -O3\ -fPIC
             INSTALL_COMMAND make install
             BUILD_BYPRODUCTS "${BINARY_DIR}/lib/libcityhash.a"

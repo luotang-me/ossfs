@@ -17,10 +17,13 @@
 #pragma once
 
 #include <sys/prctl.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -82,8 +85,25 @@ inline ProcessRuntimeGuardStatus &process_guard_state() {
 // Applies PR_SET_IO_FLUSHER and PR_SET_THP_DISABLE to the calling process.
 // Best-effort: EPERM/EINVAL on unprivileged or older kernels is recorded cleanly
 // without aborting startup.
+// P74 (G71-P0-36): Respects operator opt-outs (`OSSFS2_KEEP_THP=1`,
+// `OSSFS2_THP_OPT_OUT_FILE` / `/etc/ossfs2/disable_thp_prctl`, and
+// `OSSFS2_DISABLE_IO_FLUSHER=1`) so `main()` never overrides `ossfs2-prctl-exec`.
 inline ProcessRuntimeGuardStatus apply_process_runtime_guards(
     bool enable_io_flusher = true, bool disable_thp = true) {
+  const char *no_iof = ::getenv("OSSFS2_DISABLE_IO_FLUSHER");
+  if (no_iof && std::strcmp(no_iof, "1") == 0) {
+    enable_io_flusher = false;
+  }
+  const char *keep_thp = ::getenv("OSSFS2_KEEP_THP");
+  const char *thp_opt_out_file = ::getenv("OSSFS2_THP_OPT_OUT_FILE");
+  if (!thp_opt_out_file || thp_opt_out_file[0] == '\0') {
+    thp_opt_out_file = "/etc/ossfs2/disable_thp_prctl";
+  }
+  if ((keep_thp && std::strcmp(keep_thp, "1") == 0) ||
+      ::access(thp_opt_out_file, F_OK) == 0) {
+    disable_thp = false;
+  }
+
   ProcessRuntimeGuardStatus st;
   if (enable_io_flusher) {
     st.io_flusher_attempted = true;

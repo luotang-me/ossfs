@@ -76,6 +76,11 @@ int check_hdfs_access(const struct stat *stbuf, int mask, uid_t current_uid,
 int check_posix_access(const struct stat *stbuf, int mask, uid_t current_uid,
                        gid_t current_gid, pid_t caller_pid = 0);
 
+// Checks whether caller (primary gid, /proc/<pid>/status supplementary groups,
+// or NSS gr_mem fallback) belongs to target_gid.
+bool is_caller_in_group(uid_t current_uid, gid_t current_gid, pid_t caller_pid,
+                        gid_t target_gid);
+
 // Permission check operation types.
 // Covers all operations that VFS default_permissions would check.
 // The actual permission enforcement strategy is backend-specific:
@@ -182,6 +187,7 @@ class IFileSystemFuseLL {
   // when the last lookup on this thread answered -ENOENT from CompleteNameSet.
   // Returns < 0.0 when no clamp applies.
   virtual double consume_lookup_negative_ttl_clamp_sec() const { return -1.0; }
+  virtual void set_shutdown_requests_drained(bool drained) { (void)drained; }
   virtual int forget(uint64_t nodeid, uint64_t nlookup) = 0;
   virtual int getattr(uint64_t nodeid, struct stat *stbuf) = 0;
   // Extended attribute lookup for FUSE_STATX (libfuse 3.18+ / Linux 6.14+).
@@ -316,8 +322,9 @@ class IFileSystemFuseLL {
                         off_t off) = 0;
   virtual ssize_t write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,
                             off_t off) = 0;
-  // P34-5 (FUSE_WRITE_KILL_PRIV / KILLPRIV_V2): Respect kernel `fi->kill_priv`
-  // so root / CAP_FSETID writes (`kill_priv == false`) preserve SUID/SGID/caps.
+  // P34-5 + P61 (N-P1-21): True when write_with_kill_priv() already clears
+  // SUID/SGID/security.capability internally (avoiding double kill_priv).
+  virtual bool handles_write_kill_priv() const { return false; }
   virtual ssize_t write_with_kill_priv(uint64_t nodeid, void *fh,
                                        const char *buf, size_t size, off_t off,
                                        bool kill_priv) {
@@ -395,6 +402,27 @@ class IFileSystemFuseLL {
   }
 
   virtual int flock(uint64_t nodeid, void *fh, int op, uint64_t lock_owner) {
+    return -ENOSYS;
+  }
+
+  // P60 (N-P0-21): Route POSIX fcntl byte-range locks (GETLK/SETLK/SETLKW)
+  // through the filesystem so distributed backends (e.g. OssHdfsStore) handle
+  // locks remotely while OSS/CloudDrive fall back to PosixLockManager.
+  virtual int getlk(uint64_t nodeid, void *fh, struct flock *lock,
+                    uint64_t lock_owner) {
+    (void)nodeid;
+    (void)fh;
+    (void)lock;
+    (void)lock_owner;
+    return -ENOSYS;
+  }
+  virtual int setlk(uint64_t nodeid, void *fh, const struct flock *lock,
+                    bool sleep, uint64_t lock_owner) {
+    (void)nodeid;
+    (void)fh;
+    (void)lock;
+    (void)sleep;
+    (void)lock_owner;
     return -ENOSYS;
   }
 

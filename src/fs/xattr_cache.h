@@ -83,6 +83,9 @@ class XAttrCache {
     auto &sh = shard_for(nodeid);
     std::lock_guard<std::mutex> lk(sh.mu);
     auto &mb = sh.mutation_barriers[nodeid];
+    if (mb.barrier_seq < sh.evicted_barrier_floor) {
+      mb.barrier_seq = sh.evicted_barrier_floor;
+    }
     mb.writeback_active++;
     return mb.barrier_seq;
   }
@@ -206,6 +209,9 @@ class XAttrCache {
       invalidations_.fetch_add(1, std::memory_order_relaxed);
     }
     auto &mb = sh.mutation_barriers[nodeid];
+    if (mb.barrier_seq < sh.evicted_barrier_floor) {
+      mb.barrier_seq = sh.evicted_barrier_floor;
+    }
     mb.active_writers++;
     mb.barrier_seq++;
     if (mb.barrier_seq == kMutatingEpochSentinel) mb.barrier_seq = 1;
@@ -233,6 +239,9 @@ class XAttrCache {
     auto &sh = shard_for(nodeid);
     std::lock_guard<std::mutex> lk(sh.mu);
     auto &mb = sh.mutation_barriers[nodeid];
+    if (mb.barrier_seq < sh.evicted_barrier_floor) {
+      mb.barrier_seq = sh.evicted_barrier_floor;
+    }
     mb.barrier_seq++;
     if (mb.barrier_seq == kMutatingEpochSentinel) mb.barrier_seq = 1;
     prune_mutation_barriers_locked(sh);
@@ -242,9 +251,9 @@ class XAttrCache {
     const auto &sh = shard_for(nodeid);
     std::lock_guard<std::mutex> lk(sh.mu);
     auto it = sh.mutation_barriers.find(nodeid);
-    if (it == sh.mutation_barriers.end()) return 0ULL;
+    if (it == sh.mutation_barriers.end()) return sh.evicted_barrier_floor;
     if (it->second.active_writers > 0) return kMutatingEpochSentinel;
-    return it->second.barrier_seq;
+    return std::max(it->second.barrier_seq, sh.evicted_barrier_floor);
   }
 
   bool put_value_if_epoch(uint64_t nodeid, uint64_t object_epoch,
@@ -261,11 +270,12 @@ class XAttrCache {
     std::lock_guard<std::mutex> lk(sh.mu);
     auto mit = sh.mutation_barriers.find(nodeid);
     if (mit != sh.mutation_barriers.end()) {
-      if (mit->second.active_writers > 0 ||
-          mit->second.barrier_seq != expected_mut_epoch) {
+      const uint64_t eff_seq =
+          std::max(mit->second.barrier_seq, sh.evicted_barrier_floor);
+      if (mit->second.active_writers > 0 || eff_seq != expected_mut_epoch) {
         return false;
       }
-    } else if (expected_mut_epoch != 0ULL) {
+    } else if (expected_mut_epoch != sh.evicted_barrier_floor) {
       return false;
     }
     NodeEntry *ent = get_or_reset_locked(sh, nodeid, object_epoch, exp,
@@ -291,11 +301,12 @@ class XAttrCache {
     std::lock_guard<std::mutex> lk(sh.mu);
     auto mit = sh.mutation_barriers.find(nodeid);
     if (mit != sh.mutation_barriers.end()) {
-      if (mit->second.active_writers > 0 ||
-          mit->second.barrier_seq != expected_mut_epoch) {
+      const uint64_t eff_seq =
+          std::max(mit->second.barrier_seq, sh.evicted_barrier_floor);
+      if (mit->second.active_writers > 0 || eff_seq != expected_mut_epoch) {
         return false;
       }
-    } else if (expected_mut_epoch != 0ULL) {
+    } else if (expected_mut_epoch != sh.evicted_barrier_floor) {
       return false;
     }
     NodeEntry *ent = get_or_reset_locked(sh, nodeid, object_epoch, exp,
@@ -322,11 +333,12 @@ class XAttrCache {
     std::lock_guard<std::mutex> lk(sh.mu);
     auto mit = sh.mutation_barriers.find(nodeid);
     if (mit != sh.mutation_barriers.end()) {
-      if (mit->second.active_writers > 0 ||
-          mit->second.barrier_seq != expected_mut_epoch) {
+      const uint64_t eff_seq =
+          std::max(mit->second.barrier_seq, sh.evicted_barrier_floor);
+      if (mit->second.active_writers > 0 || eff_seq != expected_mut_epoch) {
         return false;
       }
-    } else if (expected_mut_epoch != 0ULL) {
+    } else if (expected_mut_epoch != sh.evicted_barrier_floor) {
       return false;
     }
     NodeEntry *ent = get_or_reset_locked(sh, nodeid, object_epoch, exp,
@@ -605,6 +617,10 @@ class XAttrCache {
     LruList lru;
     std::unordered_map<uint64_t, LruList::iterator> index;
     std::unordered_map<uint64_t, MutationBarrier> mutation_barriers;
+    // P57 (N-P0-12): Monotonic floor preserved across idle barrier pruning so
+    // an evicted node's effective barrier epoch NEVER regresses to 0 and an
+    // in-flight stale getxattr can never resurrect outdated values.
+    uint64_t evicted_barrier_floor = 0;
   };
 
   Shard &shard_for(uint64_t nodeid) {
@@ -634,6 +650,9 @@ class XAttrCache {
       if (mit->second.active_writers == 0 &&
           mit->second.writeback_active == 0 &&
           sh.index.count(mit->first) == 0) {
+        if (mit->second.barrier_seq > sh.evicted_barrier_floor) {
+          sh.evicted_barrier_floor = mit->second.barrier_seq;
+        }
         mit = sh.mutation_barriers.erase(mit);
       } else {
         ++mit;

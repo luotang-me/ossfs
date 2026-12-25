@@ -62,8 +62,62 @@ enum class ReadDirCacheMode : uint8_t {
 
 class ReadDirSessionLimiter {
  public:
-  explicit ReadDirSessionLimiter(size_t max_full_sessions = 64)
-      : max_full_sessions_(max_full_sessions) {}
+  static constexpr size_t kHighWaterGlobalEntries = 800000;
+  static constexpr size_t kLowWaterGlobalEntries = 700000;
+
+  explicit ReadDirSessionLimiter(size_t max_full_sessions = 64,
+                                 size_t high_water_entries = kHighWaterGlobalEntries,
+                                 size_t low_water_entries = kLowWaterGlobalEntries)
+      : max_full_sessions_(max_full_sessions),
+        high_water_entries_(high_water_entries),
+        low_water_entries_(std::min(low_water_entries, high_water_entries)) {}
+
+  // P70 (G63-P2-02) + P71 (G71-P0-04): Lock-free CAS global entry hysteresis
+  // budget (800k high / 700k low) preventing overflow, over-reservation, or
+  // unsigned underflow wrap to SIZE_MAX under concurrent releases.
+  bool try_reserve_entries(size_t n = 1) {
+    if (n == 0) return true;
+    size_t cur = global_entries_.load(std::memory_order_acquire);
+    while (true) {
+      if (pressure_active_.load(std::memory_order_acquire) &&
+          cur >= low_water_entries_) {
+        return false;
+      }
+      if (cur >= high_water_entries_ || n > high_water_entries_ - cur) {
+        pressure_active_.store(true, std::memory_order_release);
+        return false;
+      }
+      const size_t next = cur + n;
+      if (global_entries_.compare_exchange_weak(
+              cur, next, std::memory_order_acq_rel,
+              std::memory_order_acquire)) {
+        return true;
+      }
+    }
+  }
+
+  void release_entries(size_t n) {
+    if (n == 0) return;
+    size_t cur = global_entries_.load(std::memory_order_acquire);
+    while (true) {
+      const size_t next = (cur > n) ? (cur - n) : 0;
+      if (global_entries_.compare_exchange_weak(
+              cur, next, std::memory_order_acq_rel,
+              std::memory_order_acquire)) {
+        if (next <= low_water_entries_) {
+          pressure_active_.store(false, std::memory_order_release);
+        }
+        return;
+      }
+    }
+  }
+
+  size_t global_entries() const {
+    return global_entries_.load(std::memory_order_acquire);
+  }
+  bool global_pressure_active() const {
+    return pressure_active_.load(std::memory_order_acquire);
+  }
 
   static ReadDirSessionLimiter &global() {
     static ReadDirSessionLimiter inst(64);
@@ -107,9 +161,13 @@ class ReadDirSessionLimiter {
 
  private:
   const size_t max_full_sessions_;
+  const size_t high_water_entries_;
+  const size_t low_water_entries_;
   std::atomic<size_t> active_sessions_{0};
   std::atomic<size_t> full_sessions_{0};
   std::atomic<uint64_t> degraded_total_{0};
+  std::atomic<size_t> global_entries_{0};
+  std::atomic<bool> pressure_active_{false};
 };
 
 class ReadDirSessionCache {
@@ -130,7 +188,21 @@ class ReadDirSessionCache {
   }
 
   ~ReadDirSessionCache() {
+    // P70 (G63-P2-02): Swap containers out under lock so heap deallocation
+    // runs strictly lock-free outside `mu_` and releases global entry budget!
+    std::deque<ReadDirCachedEntry> drop_thicky;
+    std::vector<ReadDirSparseAnchor> drop_sparse;
+    std::unordered_map<uint64_t, std::string> drop_tokens;
+    size_t held_entries = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      held_entries = thicky_cache_.size() + sparse_cache_.size();
+      drop_thicky.swap(thicky_cache_);
+      drop_sparse.swap(sparse_cache_);
+      drop_tokens.swap(token_cache_);
+    }
     if (limiter_) {
+      limiter_->release_entries(held_entries);
       limiter_->release_session(mode_);
     }
   }
@@ -173,17 +245,27 @@ class ReadDirSessionCache {
       return;
     }
 
-    // Tier 1: Bounded rolling window of full entries.
-    thicky_cache_.push_back(entry);
-    if (thicky_cache_.size() > thicky_cap_) {
+    // Tier 1: Bounded rolling window of full entries (respecting global budget).
+    // P71 (G71-P0-04): At local capacity or under global pressure, evict the
+    // oldest cached entry in-place (zero net budget delta) so active directory
+    // scans keep a live sliding window without stalling.
+    if (thicky_cache_.size() >= thicky_cap_) {
       thicky_cache_.pop_front();
+      thicky_cache_.push_back(entry);
+    } else if (!limiter_ || limiter_->try_reserve_entries(1)) {
+      thicky_cache_.push_back(entry);
+    } else if (!thicky_cache_.empty()) {
+      thicky_cache_.pop_front();
+      thicky_cache_.push_back(entry);
     }
 
     // Tier 2: Strided sparse checkpoint every sparse_stride_ entries.
     if (entry.offset % sparse_stride_ == 0) {
       if (sparse_cache_.empty() || sparse_cache_.back().offset < entry.offset) {
-        sparse_cache_.push_back(ReadDirSparseAnchor{
-            entry.offset, entry.name, current_page_token, page_start_offset});
+        if (!limiter_ || limiter_->try_reserve_entries(1)) {
+          sparse_cache_.push_back(ReadDirSparseAnchor{
+              entry.offset, entry.name, current_page_token, page_start_offset});
+        }
       }
     }
   }

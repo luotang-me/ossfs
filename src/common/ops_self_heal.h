@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <ctime>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -127,7 +128,16 @@ class PrefixMountOptionsCodec {
   static constexpr size_t kMaxKvPairs = 64;
 
   static uint16_t crc16_ccitt(std::string_view s);
+  static bool is_secret_option_key(std::string_view key);
   static std::string encode(const std::map<std::string, std::string> &opts);
+  // P68 (G63-P1-29): Compressed remote prefix mount-options format
+  // `2.<12hex>.<b64url>` (<= 512 B, filters secrets, sets
+  // `HasDirectoryAttrMetadata=1`) suitable for remote prefix object metadata.
+  static std::string encode_v2_compressed(
+      const std::map<std::string, std::string> &opts,
+      bool has_dir_attr_metadata = true);
+  static bool decode_v2_compressed(std::string_view tag,
+                                   std::map<std::string, std::string> *out);
   static bool persist_to_file(const std::string &path,
                               const std::string &encoded_tag);
   static bool decode(std::string_view tag,
@@ -257,6 +267,16 @@ class RangeValidatedFlag {
 
 class PeriodicTaskScheduler {
  public:
+  struct TaskState;
+
+  struct AsyncPoolState {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::shared_ptr<TaskState>> queue;
+    std::vector<std::thread::id> worker_tids;
+    bool stopping = false;
+  };
+
   struct TaskState {
     std::string name;
     uint64_t interval_ms = 1000;
@@ -266,6 +286,7 @@ class PeriodicTaskScheduler {
     bool cancelled = false;
     uint32_t running_count = 0;
     std::thread::id running_tid{};
+    std::weak_ptr<AsyncPoolState> async_pool;
     std::mutex state_mu;
     std::condition_variable state_cv;
   };
@@ -296,13 +317,23 @@ class PeriodicTaskScheduler {
 
     void cancel();
     void cancel_and_wait();
-    void update_interval(uint64_t new_interval_ms, uint64_t now_ms = 0);
+    void update_interval(uint64_t new_interval_ms, uint64_t now_ms = 0,
+                         bool run_soon = false);
     bool valid() const { return st_ != nullptr; }
 
    private:
     std::shared_ptr<TaskState> st_;
     bool auto_cancel_ = false;
   };
+
+  PeriodicTaskScheduler() : async_pool_(std::make_shared<AsyncPoolState>()) {}
+  ~PeriodicTaskScheduler();
+
+  // P49 (P0-A28): Optional bounded background worker pool so slow periodic
+  // tasks (remote lock lease renew, log scans, mmap checkpoint) run off the
+  // maintenance timer thread without starving sibling tasks.
+  void enable_async_workers(size_t num_workers = 2);
+  void stop_async_workers();
 
   Handle add_scoped_task(std::string name, uint64_t interval_ms,
                          std::function<void()> fn, uint64_t phase_offset_ms = 0,
@@ -311,11 +342,16 @@ class PeriodicTaskScheduler {
                   std::function<void()> fn, uint64_t phase_offset_ms = 0,
                   uint64_t start_now_ms = 0);
   size_t tick(uint64_t now_ms);
+  size_t tick_async(uint64_t now_ms);
   size_t task_count() const;
 
  private:
+  void async_worker_loop();
+
   mutable std::mutex mu_;
   std::vector<std::shared_ptr<TaskState>> tasks_;
+  std::shared_ptr<AsyncPoolState> async_pool_;
+  std::vector<std::thread> async_workers_;
 };
 
 class SubprocessRunner {
@@ -334,6 +370,82 @@ class SubprocessRunner {
   static Result run(const std::vector<std::string> &argv,
                     uint64_t timeout_ms = 5000,
                     size_t max_output_bytes = 65536);
+};
+
+// P55 (P1-36): Four resident host self-healing / observability watchdogs:
+//   1. AsyncRestartEventCollector: bounded async ring queue for crash/OOM scan.
+//   2. KmodMonitor: scans `/dev/vduse/*` (`remaining_vduse_num`) & kmod version drift.
+//   3. RuntimeMonitor: bounded host log directory total disk usage bytes.
+//   4. HeartBeat: redacted host/daemon asset summary JSON.
+class AsyncRestartEventCollector {
+ public:
+  explicit AsyncRestartEventCollector(size_t max_queue = 64,
+                                      std::string proc_name = "ossfs2");
+  ~AsyncRestartEventCollector();
+
+  void start();
+  void stop();
+  bool enqueue_dmesg_sample(std::string dmesg_text);
+  std::vector<RestartEventCollector::Event> recent_events() const;
+  uint64_t dropped_samples() const {
+    return dropped_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  void worker_loop();
+
+  size_t max_queue_;
+  std::string proc_name_;
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::string> queue_;
+  std::vector<RestartEventCollector::Event> events_;
+  std::atomic<uint64_t> dropped_{0};
+  double last_seen_dmesg_ts_ = -1.0;
+  bool running_ = false;
+  std::thread worker_;
+};
+
+class KmodMonitor {
+ public:
+  struct Snapshot {
+    size_t remaining_vduse_num = 0;
+    std::vector<std::string> vduse_devices;
+    std::string loaded_kmod_version;
+    bool version_drift = false;
+    uint64_t sysfs_errors = 0;
+  };
+
+  static Snapshot sample(const std::string &vduse_dev_dir = "/dev/vduse",
+                         const std::string &kmod_version_file =
+                             "/sys/module/fuse/version",
+                         const std::string &expected_version = "");
+};
+
+class RuntimeMonitor {
+ public:
+  struct Snapshot {
+    uint64_t total_log_bytes = 0;
+    size_t log_files_counted = 0;
+  };
+
+  static Snapshot scan_log_dirs(const std::vector<std::string> &dirs,
+                                size_t max_files = 4096);
+};
+
+class HeartBeat {
+ public:
+  struct Payload {
+    std::string hostname;
+    std::string version;
+    int64_t pid = 0;
+    size_t active_mounts = 0;
+    size_t remaining_vduse = 0;
+    uint64_t log_bytes = 0;
+    uint64_t uptime_sec = 0;
+  };
+
+  static std::string format_redacted_json(const Payload &p);
 };
 
 }  // namespace OssFileSystem

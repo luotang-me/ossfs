@@ -36,6 +36,7 @@
 #include <thread>
 
 #include "common/cgroup_mem.h"
+#include "common/disk_probe.h"
 #include "common/fuse.h"
 #include "common/macros.h"
 #include "common/mount_manager.h"
@@ -312,7 +313,8 @@ void OssFs::enqueue_notify_store_task(uint64_t nodeid, int cfd, off_t coff,
     notify_store_th_ = new std::thread(&OssFs::run_notify_store_worker, this);
   }
   notify_store_queue_.push_back(
-      NotifyStoreTask{nodeid, cfd, coff, len, expected_object_epoch, false});
+      NotifyStoreTask{nodeid, cfd, coff, len, 0, expected_object_epoch, false,
+                      false});
   notify_store_cv_.notify_one();
 }
 
@@ -321,15 +323,42 @@ void OssFs::enqueue_async_notify_inval_inode(uint64_t nodeid, off_t off,
   if (nodeid == 0) return;
   if (fuse_se_ == nullptr && !has_virtio_notify_transport()) return;
   std::lock_guard<std::mutex> lk(notify_store_mu_);
-  if (notify_store_stop_ || is_stopping_.load(std::memory_order_acquire) ||
-      notify_store_queue_.size() >= kMaxNotifyStoreQueue * 4) {
+  if (notify_store_stop_ || is_stopping_.load(std::memory_order_acquire)) {
+    return;
+  }
+  // P68 (G63-P1-17) + G71-P1-11: Coalesce pending kernel invalidations into a
+  // dedicated non-droppable high-priority map separate from speculative
+  // notify_store tasks so remote-overwrite page-cache invalidation is NEVER
+  // silently dropped on queue saturation! Preserves signed `len` (`len == -1`
+  // attr-only inval vs `len == 0` full data inval).
+  auto it = pending_inval_inodes_.find(nodeid);
+  if (it != pending_inval_inodes_.end()) {
+    auto &st = it->second;
+    if (len == 0 && off == 0) {
+      st.off = 0;
+      st.len = 0;
+    } else if (len >= 0 && st.len < 0) {
+      st.off = off;
+      st.len = len;
+    } else if (len >= 0 && st.len >= 0 && (st.off != off || st.len != len)) {
+      // Conservative union of distinct data ranges: invalidate entire page cache.
+      st.off = 0;
+      st.len = 0;
+    }
+    st.retries = 0;
     return;
   }
   if (notify_store_th_ == nullptr) {
-    notify_store_th_ = new std::thread(&OssFs::run_notify_store_worker, this);
+    try {
+      notify_store_th_ = new std::thread(&OssFs::run_notify_store_worker, this);
+    } catch (const std::exception &e) {
+      LOG_ERROR("Failed to start notify_store_worker for inval ino=`: `",
+                nodeid, e.what());
+      return;
+    }
   }
-  notify_store_queue_.push_back(NotifyStoreTask{
-      nodeid, -1, off, static_cast<size_t>(len > 0 ? len : 0), 0, true, false});
+  pending_inval_inodes_.emplace(nodeid, PendingInvalState{off, len, 0});
+  pending_inval_order_.push_back(nodeid);
   notify_store_cv_.notify_one();
 }
 
@@ -341,7 +370,7 @@ void OssFs::enqueue_async_prune_kernel_inodes(size_t max_count) {
   }
   std::lock_guard<std::mutex> lk(notify_store_mu_);
   if (notify_store_stop_ || is_stopping_.load(std::memory_order_acquire) ||
-      notify_store_queue_.size() >= kMaxNotifyStoreQueue * 4) {
+      notify_store_queue_.size() >= kMaxNotifyStoreQueue * 64) {
     async_prune_pending_.store(false, std::memory_order_release);
     return;
   }
@@ -349,7 +378,7 @@ void OssFs::enqueue_async_prune_kernel_inodes(size_t max_count) {
     notify_store_th_ = new std::thread(&OssFs::run_notify_store_worker, this);
   }
   notify_store_queue_.push_back(
-      NotifyStoreTask{0, -1, 0, max_count, 0, false, true});
+      NotifyStoreTask{0, -1, 0, max_count, 0, 0, false, true});
   notify_store_cv_.notify_one();
 }
 
@@ -364,15 +393,67 @@ void OssFs::run_notify_store_worker() {
   (void)pthread_sigmask(SIG_BLOCK, &mask, nullptr);
 
   while (true) {
+    bool is_coalesced_inval = false;
+    uint64_t inval_nodeid = 0;
+    PendingInvalState inval_st{};
     NotifyStoreTask task;
     {
       std::unique_lock<std::mutex> lk(notify_store_mu_);
       notify_store_cv_.wait(lk, [&]() {
-        return notify_store_stop_ || !notify_store_queue_.empty();
+        return notify_store_stop_ || !pending_inval_order_.empty() ||
+               !notify_store_queue_.empty();
       });
       if (notify_store_stop_) break;
-      task = notify_store_queue_.front();
-      notify_store_queue_.pop_front();
+      // G71-P1-11: Always prioritize non-droppable kernel invalidations ahead
+      // of speculative notify_store cache injections.
+      while (!pending_inval_order_.empty()) {
+        uint64_t nid = pending_inval_order_.front();
+        pending_inval_order_.pop_front();
+        auto pit = pending_inval_inodes_.find(nid);
+        if (pit != pending_inval_inodes_.end()) {
+          is_coalesced_inval = true;
+          inval_nodeid = nid;
+          inval_st = pit->second;
+          pending_inval_inodes_.erase(pit);
+          break;
+        }
+      }
+      if (!is_coalesced_inval) {
+        if (notify_store_queue_.empty()) continue;
+        task = notify_store_queue_.front();
+        notify_store_queue_.pop_front();
+      }
+    }
+
+    if (is_coalesced_inval) {
+      if (!is_stopping_.load(std::memory_order_acquire)) {
+        int ir = notify_kernel_inval_inode(inval_nodeid, inval_st.off,
+                                           inval_st.len);
+        if ((ir == -EAGAIN || ir == -EBUSY || ir == -ENOMEM) &&
+            inval_st.retries < 8 &&
+            !is_stopping_.load(std::memory_order_acquire)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          std::lock_guard<std::mutex> lk(notify_store_mu_);
+          if (!notify_store_stop_) {
+            auto it = pending_inval_inodes_.find(inval_nodeid);
+            if (it == pending_inval_inodes_.end()) {
+              inval_st.retries++;
+              pending_inval_inodes_.emplace(inval_nodeid, inval_st);
+              pending_inval_order_.push_back(inval_nodeid);
+            } else {
+              // Merge with any newer concurrent invalidation.
+              if (inval_st.len == 0 && inval_st.off == 0) {
+                it->second.off = 0;
+                it->second.len = 0;
+              } else if (inval_st.len >= 0 && it->second.len < 0) {
+                it->second.off = inval_st.off;
+                it->second.len = inval_st.len;
+              }
+            }
+          }
+        }
+      }
+      continue;
     }
 
     if (task.is_prune) {
@@ -386,8 +467,7 @@ void OssFs::run_notify_store_worker() {
 
     if (task.is_inval) {
       if (!is_stopping_.load(std::memory_order_acquire)) {
-        (void)notify_kernel_inval_inode(task.nodeid, task.coff,
-                                        static_cast<off_t>(task.len));
+        (void)notify_kernel_inval_inode(task.nodeid, task.coff, task.inval_len);
       }
       continue;
     }
@@ -439,6 +519,8 @@ void OssFs::stop_notify_store_worker() {
       }
       notify_store_queue_.pop_front();
     }
+    pending_inval_inodes_.clear();
+    pending_inval_order_.clear();
     th = notify_store_th_;
     notify_store_th_ = nullptr;
   }
@@ -879,11 +961,13 @@ void OssFs::run_health_check() {
             if (lr < 0) {
               all_ok = false;
               ++failed_locks;
+              PosixLockManager::global().mark_lease_lost(ino, lrec.owner);
               LOG_WARN(
                   "POSIX lock lease renewal failed for nodeid=` path=` "
-                  "owner=` err=`",
+                  "owner=` err=`; fencing I/O with -EIO",
                   ino, path, lrec.owner, lr);
             } else {
+              PosixLockManager::global().clear_lease_lost(ino, lrec.owner);
               ++renewed_locks;
             }
           }
@@ -974,6 +1058,17 @@ void OssFs::run_health_check() {
       },
       stable_report_phase_sec(phase_key + ":mmap", 60ULL) * 1000ULL,
       start_now_ms);
+  // P49 (P0-A19 / W09): Periodically release idle O_DIRECTORY probe FDs so
+  // cache/staging volumes can be unmounted cleanly without -EBUSY.
+  maintenance_sched.add_task(
+      "disk_probe_release_idle_fds", 60ULL * 1000ULL,
+      []() { (void)DiskQuotaProbeService::global().release_idle_fds(60000); },
+      stable_report_phase_sec(phase_key + ":diskfd", 60ULL) * 1000ULL,
+      start_now_ms);
+  // P49 (P0-A28): Offload periodic maintenance callbacks onto a bounded async
+  // worker pool so slow RPC/checkpoint/log tasks never starve peer tasks.
+  maintenance_sched.enable_async_workers(2);
+  DEFER(maintenance_sched.stop_async_workers());
 
   auto thread_func = [&]() {
     uint64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1060,9 +1155,8 @@ void OssFs::run_health_check() {
       }
       (void)drain_hidden_deletes_once();
     }
-    // P28 (P2-5): Drive PeriodicTaskScheduler (idle prefetch demotion,
-    // coalesced POSIX lock lease renewal, and staggered LogCleaner).
-    (void)maintenance_sched.tick(now_us / 1000ULL);
+    // P28 (P2-5) + P49 (P0-A28): Drive PeriodicTaskScheduler asynchronously.
+    (void)maintenance_sched.tick_async(now_us / 1000ULL);
     if (is_cloud_drive_mode()) {
       std::vector<std::string> pending_inval;
       if (PERFORM_BACKGROUND_OBJ_REQUEST(this, drain_pending_invalidations,
@@ -1130,23 +1224,30 @@ size_t OssFs::run_periodic_sync_dirty_inodes() {
         LOG_WARN("periodic_sync: fdatasync failed for nodeid `, err `", nodeid,
                  r);
       }
-    } else if (random_mode && finode->rw_ctx &&
-               (finode->is_dirty ||
-                finode->rw_ctx->write_passthrough_active)) {
+    } else if (random_mode &&
+               ((finode->rw_ctx &&
+                 (finode->is_dirty ||
+                  finode->rw_ctx->write_passthrough_active)) ||
+                (is_cloud_drive_mode() && finode->has_pending_meta()))) {
       // Skip streaming-eligible uploads so periodic_sync neither interferes
       // with active chunk streaming nor prematurely disables zero-disk
       // streaming by flushing a partial initial buffer as a full put_object.
-      if (finode->rw_ctx->stream_eligible) continue;
-      if (!ref.inode_path.empty() &&
-          finode->rw_ctx->upload_path != ref.inode_path) {
-        finode->rw_ctx->upload_path = ref.inode_path;
+      if (finode->rw_ctx && finode->rw_ctx->stream_eligible) continue;
+      std::string target_path = ref.inode_path;
+      if (finode->rw_ctx) {
+        if (!ref.inode_path.empty() &&
+            finode->rw_ctx->upload_path != ref.inode_path) {
+          finode->rw_ctx->upload_path = ref.inode_path;
+        }
+        target_path = finode->rw_ctx->upload_path;
+        if (finode->rw_ctx->staging_fd >= 0) {
+          (void)::fdatasync(finode->rw_ctx->staging_fd);
+        }
       }
-      if (finode->rw_ctx->staging_fd >= 0) {
-        (void)::fdatasync(finode->rw_ctx->staging_fd);
-      }
+      if (target_path.empty()) continue;
       const uint64_t epoch_before = finode->current_object_epoch();
-      auto writer = create_oss_writer(this, finode->rw_ctx->upload_path, finode,
-                                      /*flags=*/0);
+      const bool had_pending_meta = finode->has_pending_meta();
+      auto writer = create_oss_writer(this, target_path, finode, /*flags=*/0);
       int r = writer->open();
       if (r < 0) {
         LOG_WARN("periodic_sync: writer open failed for nodeid `, err `",
@@ -1156,7 +1257,8 @@ size_t OssFs::run_periodic_sync_dirty_inodes() {
       DEFER(writer->close());
       r = writer->flush();
       if (r == 0) {
-        if (finode->current_object_epoch() != epoch_before) {
+        if (finode->current_object_epoch() != epoch_before ||
+            (had_pending_meta && !finode->has_pending_meta())) {
           flushed++;
         }
       } else {
@@ -1190,6 +1292,11 @@ void OssFs::flush_parent_meta_coalescer(bool force_all) {
                                               mtime_ms, 0);
       if (sr == 0) {
         sub_->parent_meta_coalescer_.clear_ryow_overlay(dir_path);
+      } else if (!force_all && sr != -ENOENT && sr != -ENOTSUP &&
+                 sr != -EOPNOTSUPP) {
+        // P68 (G63-P1-11): Re-enqueue transient failure so parent directory
+        // mtime is retried on the next coalescer tick instead of silently lost.
+        (void)sub_->parent_meta_coalescer_.record_dirty_parent(dir_path, 0, &mt);
       }
     }
   }
@@ -1214,19 +1321,26 @@ int OssFs::flush_all_dirty_inodes() {
     int r = 0;
     if (!random_mode && finode->dirty_fh) {
       r = finode->dirty_fh->fdatasync_lock_held();
-    } else if (random_mode && finode->rw_ctx &&
-               (finode->is_dirty ||
-                finode->rw_ctx->write_passthrough_active)) {
-      if (!ref.inode_path.empty() &&
-          finode->rw_ctx->upload_path != ref.inode_path) {
-        finode->rw_ctx->upload_path = ref.inode_path;
+    } else if (random_mode &&
+               ((finode->rw_ctx &&
+                 (finode->is_dirty ||
+                  finode->rw_ctx->write_passthrough_active)) ||
+                (is_cloud_drive_mode() && finode->has_pending_meta()))) {
+      std::string target_path = ref.inode_path;
+      if (finode->rw_ctx) {
+        if (!ref.inode_path.empty() &&
+            finode->rw_ctx->upload_path != ref.inode_path) {
+          finode->rw_ctx->upload_path = ref.inode_path;
+        }
+        target_path = finode->rw_ctx->upload_path;
       }
-      auto writer = create_oss_writer(this, finode->rw_ctx->upload_path, finode,
-                                      /*flags=*/0);
-      r = writer->open();
-      if (r == 0) {
-        DEFER(writer->close());
-        r = writer->flush();
+      if (!target_path.empty()) {
+        auto writer = create_oss_writer(this, target_path, finode, /*flags=*/0);
+        r = writer->open();
+        if (r == 0) {
+          DEFER(writer->close());
+          r = writer->flush();
+        }
       }
     }
     if (r < 0 && first_err == 0) {
@@ -1270,21 +1384,28 @@ int OssFs::sync_dirty_inodes_bounded(uint64_t budget_ms,
     if (!random_mode && finode->dirty_fh) {
       r = finode->dirty_fh->fdatasync_lock_held();
       did_flush = true;
-    } else if (random_mode && finode->rw_ctx &&
-               (finode->is_dirty ||
-                finode->rw_ctx->write_passthrough_active)) {
-      if (!ref.inode_path.empty() &&
-          finode->rw_ctx->upload_path != ref.inode_path) {
-        finode->rw_ctx->upload_path = ref.inode_path;
+    } else if (random_mode &&
+               ((finode->rw_ctx &&
+                 (finode->is_dirty ||
+                  finode->rw_ctx->write_passthrough_active)) ||
+                (is_cloud_drive_mode() && finode->has_pending_meta()))) {
+      std::string target_path = ref.inode_path;
+      if (finode->rw_ctx) {
+        if (!ref.inode_path.empty() &&
+            finode->rw_ctx->upload_path != ref.inode_path) {
+          finode->rw_ctx->upload_path = ref.inode_path;
+        }
+        target_path = finode->rw_ctx->upload_path;
       }
-      auto writer = create_oss_writer(this, finode->rw_ctx->upload_path, finode,
-                                      /*flags=*/0);
-      r = writer->open();
-      if (r == 0) {
-        DEFER(writer->close());
-        r = writer->flush();
+      if (!target_path.empty()) {
+        auto writer = create_oss_writer(this, target_path, finode, /*flags=*/0);
+        r = writer->open();
+        if (r == 0) {
+          DEFER(writer->close());
+          r = writer->flush();
+        }
+        did_flush = true;
       }
-      did_flush = true;
     }
     if (r < 0 && first_err == 0) {
       first_err = r;
@@ -1326,10 +1447,21 @@ void OssFs::export_upgrade_inodes(
     snap->is_hidden = child->is_hidden.load(std::memory_order_acquire);
     snap->object_epoch = child->current_object_epoch();
     snap->binding_epoch = child->current_binding_epoch();
+    snap->nlink = child->cached_nlink;
+    if (child->posix_ext) {
+      snap->rdev = static_cast<uint64_t>(child->posix_ext->rdev);
+      snap->atime_sec = static_cast<int64_t>(child->posix_ext->atime.tv_sec);
+      snap->atime_nsec = static_cast<int64_t>(child->posix_ext->atime.tv_nsec);
+      if (child->posix_ext->has_ctime) {
+        snap->ctime_sec = static_cast<int64_t>(child->posix_ext->ctime.tv_sec);
+        snap->ctime_nsec = static_cast<int64_t>(child->posix_ext->ctime.tv_nsec);
+      }
+    }
     if (child->is_file()) {
       auto *fi = static_cast<FileInode *>(child);
       snap->etag = fi->etag.to_string();
       snap->is_unlinked_tmpfile = fi->is_unlinked_tmpfile;
+      snap->promoted_hidden_path = fi->promoted_hidden_path;
     }
     if (child->has_retained_detached_meta()) {
       snap->has_retained_meta = true;
@@ -1426,9 +1558,26 @@ size_t OssFs::import_upgrade_inodes(
     if (s.binding_epoch > 0) {
       inode->binding_epoch.store(s.binding_epoch, std::memory_order_release);
     }
+    if (s.nlink > 0) inode->cached_nlink = s.nlink;
+    if (s.rdev != 0 || s.atime_sec != 0 || s.ctime_sec != 0) {
+      auto *ext = inode->ensure_posix_ext();
+      if (s.rdev != 0) ext->rdev = static_cast<dev_t>(s.rdev);
+      if (s.atime_sec != 0 || s.atime_nsec != 0) {
+        ext->atime = timespec{static_cast<time_t>(s.atime_sec),
+                              static_cast<long>(s.atime_nsec)};
+      }
+      if (s.ctime_sec != 0 || s.ctime_nsec != 0) {
+        ext->ctime = timespec{static_cast<time_t>(s.ctime_sec),
+                              static_cast<long>(s.ctime_nsec)};
+        ext->has_ctime = true;
+      }
+    }
     if (inode->is_file()) {
-      static_cast<FileInode *>(inode)->is_unlinked_tmpfile =
-          s.is_unlinked_tmpfile;
+      auto *fi = static_cast<FileInode *>(inode);
+      fi->is_unlinked_tmpfile = s.is_unlinked_tmpfile;
+      if (!s.promoted_hidden_path.empty()) {
+        fi->promoted_hidden_path = s.promoted_hidden_path;
+      }
     }
     if (s.has_retained_meta) {
       auto rm = std::make_unique<RetainedDetachedMeta>();

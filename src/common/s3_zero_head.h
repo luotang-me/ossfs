@@ -358,6 +358,20 @@ class EarlyHttpPropertiesCache {
     return true;
   }
 
+  // P60 (N-P1-12): Lookup the last known confirmed ETag for `key` so
+  // ambiguous CompleteMultipartUpload verification rejects pre-existing ETags.
+  bool try_get_etag(std::string_view key, std::string *etag_out) {
+    const uint64_t now = now_ms();
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = index_.find(std::string(key));
+    if (it == index_.end()) return false;
+    if (now > it->second->expire_ms || it->second->etag.empty()) {
+      return false;
+    }
+    if (etag_out) *etag_out = it->second->etag;
+    return true;
+  }
+
   void invalidate(std::string_view key) {
     std::lock_guard<std::mutex> lk(mu_);
     invalidate_locked(key);

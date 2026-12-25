@@ -30,6 +30,7 @@
 #include <photon/thread/timer.h>
 #include <pwd.h>
 #include <sys/xattr.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstdlib>
@@ -140,9 +141,24 @@ static gid_t groupname_to_gid(std::string_view groupname) {
 #define GET_HDFS_PATH(path) estring().appends(uri_, path)
 
 #define CHECK_SDK_INIT()                                       \
-  if (!sdk_initialized_) {                                     \
+  if (!sdk_initialized_.load(std::memory_order_acquire)) {     \
     LOG_ERROR("Jindo SDK not initialized, operation aborted"); \
     return -EIO;                                               \
+  }
+
+// G71-P0-10: Pin the immutable JdoStoreHolder and enter JindoSDK::ScopedCallGate
+// for the duration of every RPC so STS credential rotation & teardown cannot UAF.
+#define PIN_HDFS_STORE(holder_var)                                \
+  CHECK_SDK_INIT();                                               \
+  JindoSDK::ScopedCallGate _jdo_call_gate_;                       \
+  if (!_jdo_call_gate_.active()) {                                \
+    LOG_ERROR("Jindo SDK is draining, operation aborted");        \
+    return -EIO;                                                  \
+  }                                                               \
+  auto holder_var = acquire_store_holder();                       \
+  if (!holder_var || !holder_var->store) {                        \
+    LOG_ERROR("Jindo SDK store unavailable, operation aborted");  \
+    return -EIO;                                                  \
   }
 
 static unsigned char hdfs_type_to_dirent_type(uint8_t type) {
@@ -423,6 +439,46 @@ int jdo_error_code_to_posix(int jdo_error_code) {
   }
 }
 
+static bool is_valid_hdfs_endpoint(const std::string &ep) {
+  if (ep.empty() || ep.size() > 255) return false;
+  for (unsigned char c : ep) {
+    if (c <= 0x20 || c >= 0x7F || c == '/' || c == '?' || c == '#' ||
+        c == '@') {
+      return false;
+    }
+  }
+  size_t colon = ep.rfind(':');
+  if (colon != std::string::npos && ep.find(']') == std::string::npos) {
+    std::string port_s = ep.substr(colon + 1);
+    if (port_s.empty() || port_s.size() > 5) return false;
+    unsigned long port = 0;
+    for (char ch : port_s) {
+      if (ch < '0' || ch > '9') return false;
+      port = port * 10 + static_cast<unsigned long>(ch - '0');
+    }
+    if (port == 0 || port > 65535) return false;
+  }
+  return true;
+}
+
+OssHdfsStore::JdoStoreHolder::~JdoStoreHolder() {
+  if (store) {
+    JindoSDK::destroyStore(store);
+    JindoSDK::freeStore(store);
+    store = nullptr;
+  }
+  if (opts) {
+    JindoSDK::freeOptions(opts);
+    opts = nullptr;
+  }
+}
+
+std::shared_ptr<OssHdfsStore::JdoStoreHolder>
+OssHdfsStore::acquire_store_holder() const {
+  std::lock_guard<std::mutex> lk(cred_mu_);
+  return jdo_holder_;
+}
+
 OssHdfsStore::OssHdfsStore(const char *key, const char *key_secret,
                            const ObjStoreOptions &options)
     : opts_(options) {
@@ -430,44 +486,62 @@ OssHdfsStore::OssHdfsStore(const char *key, const char *key_secret,
     LOG_ERROR("Failed to load JindoSDK");
     return;
   }
-  jdo_opts_ = JindoSDK::createOptions();
 
-  // TODO: fix endpoint start with http/https
-  JindoSDK::setOption(jdo_opts_, kHdfsSdkOptEndpoint, options.endpoint.c_str());
-  JindoSDK::setOption(jdo_opts_, kHdfsSdkOptAccessKeyId, key);
-  JindoSDK::setOption(jdo_opts_, kHdfsSdkOptAccessKeySecret, key_secret);
+  // P60 (N-P1-19) + P67 (G63-P1-23): Strict HDFS endpoint/VIP validation and
+  // retain `clean_endpoint_` so `build_store_holder()` never passes uncleaned URLs.
+  std::string clean_ep = options.endpoint;
+  auto scheme_pos = clean_ep.find("://");
+  if (scheme_pos != std::string::npos) {
+    clean_ep = clean_ep.substr(scheme_pos + 3);
+  }
+  while (!clean_ep.empty() && clean_ep.back() == '/') clean_ep.pop_back();
+  if (!is_valid_hdfs_endpoint(clean_ep)) {
+    LOG_ERROR("Invalid HDFS endpoint/VIP: '`'", options.endpoint);
+    return;
+  }
+  clean_endpoint_ = clean_ep;
 
-  apply_sdk_options();
-
-  uri_ = "oss://" + options.bucket + "." + options.endpoint;
+  uri_ = "oss://" + options.bucket + "." + clean_ep;
   if (!options.prefix.empty()) {
     uri_ += "/" + options.prefix;
   }
 
-  jdo_store_ = JindoSDK::createStore(jdo_opts_, uri_.c_str());
+  auto holder = build_store_holder(key, key_secret, nullptr);
+  if (!holder || !holder->store) {
+    LOG_ERROR("Failed to create Jindo SDK store in constructor");
+    return;
+  }
 
-  int r = init_jindosdk();
-  sdk_initialized_ = (r == 0);
-  if (!sdk_initialized_) {
+  int r = init_jindosdk(holder->store);
+  if (r == 0) {
+    std::lock_guard<std::mutex> lk(cred_mu_);
+    jdo_holder_ = std::move(holder);
+    sdk_initialized_.store(true, std::memory_order_release);
+  } else {
     LOG_ERROR("Jindo SDK init failed in constructor");
   }
 }
 
 OssHdfsStore::~OssHdfsStore() {
-  if (jdo_store_) {
-    JindoSDK::destroyStore(jdo_store_);
-    JindoSDK::freeStore(jdo_store_);
+  sdk_initialized_.store(false, std::memory_order_release);
+  std::shared_ptr<JdoStoreHolder> old_holder;
+  {
+    std::lock_guard<std::mutex> lk(cred_mu_);
+    old_holder = std::move(jdo_holder_);
   }
-  if (jdo_opts_) JindoSDK::freeOptions(jdo_opts_);
+  if (JindoSDK::is_loaded()) {
+    (void)JindoSDK::drain_inflight(5000);
+  }
+  old_holder.reset();
 }
 
 int OssHdfsStore::stat(std::string_view path, struct stat *buf,
                        std::string *etag) {
-  CHECK_SDK_INIT();
+  PIN_HDFS_STORE(holder);
   bool fi_err = false;
   FAULT_INJECTION(FI_OssError_Failed_Without_Call, [&] { fi_err = true; });
   if (fi_err) return -EIO;
-  START_CALL(jdo_store_, "stat", path);
+  START_CALL(holder->store, "stat", path);
   estring hdfs_path = GET_HDFS_PATH(path);
   auto file_status =
       opts_.enable_symlink
@@ -520,8 +594,8 @@ int OssHdfsStore::list_dir(std::string_view path, ObjectList &results,
 }
 
 int OssHdfsStore::is_dir_empty(std::string_view path, bool &is_empty) {
-  CHECK_SDK_INIT();
-  START_CALL(jdo_store_, "is_dir_empty", path);
+  PIN_HDFS_STORE(holder);
+  START_CALL(holder->store, "is_dir_empty", path);
   estring hdfs_path = GET_HDFS_PATH(path);
   auto list_options = JindoSDK::createOptions();
   DEFER(JindoSDK::freeOptions(list_options));
@@ -554,16 +628,25 @@ int OssHdfsStore::check_bucket(bool allow_auto_create) {
   return do_list_dir(hdfs_path, results, false, 1);
 }
 
-int OssHdfsStore::init_jindosdk() {
-  START_CALL(jdo_store_, "init", "");
+int OssHdfsStore::init_jindosdk(JdoStore_t store) {
+  if (!store) return -EIO;
+  START_CALL(store, "init", "");
   // The user identity passed to JindoSDK::init() determines the owner of
   // newly created files/directories on the HDFS server.
   std::string login_user;
   FAULT_INJECTION(FI_Hdfs_LoginUser_Override,
                   [&] { login_user = g_test_hdfs_login_user; });
   if (login_user.empty()) {
-    char *login_name = getlogin();
-    login_user = login_name ? login_name : "root";
+    // G71-P2-12: Replace non-thread-safe getlogin() with getpwuid_r(geteuid()).
+    struct passwd pwd {};
+    struct passwd *res = nullptr;
+    char pwbuf[4096];
+    if (::getpwuid_r(::geteuid(), &pwd, pwbuf, sizeof(pwbuf), &res) == 0 &&
+        res != nullptr && res->pw_name != nullptr && res->pw_name[0] != '\0') {
+      login_user.assign(res->pw_name);
+    } else {
+      login_user = "root";
+    }
   }
   LOG_INFO("JindoSDK init with login user: `", login_user);
   JindoSDK::init(ctx, login_user.c_str());
@@ -579,22 +662,28 @@ static const std::unordered_set<std::string> kReservedSdkKeys = {
     "fs.oss.accessKeySecret",
 };
 
-void OssHdfsStore::set_sdk_option(const std::string &key,
+void OssHdfsStore::set_sdk_option(JdoOptions_t target_opts,
+                                  const std::string &key,
                                   const std::string &val) {
   if (kReservedSdkKeys.count(key)) {
     LOG_WARN("ignored reserved JindoSDK option ` (managed internally)", key);
     return;
   }
-  JindoSDK::setOption(jdo_opts_, key.c_str(), val.c_str());
+  JindoSDK::setOption(target_opts, key.c_str(), val.c_str());
   LOG_INFO("applied JindoSDK option: ` = `", key, val);
 }
 
-void OssHdfsStore::load_sdk_config_file(const std::string &path) {
-  std::ifstream file(path);
-  if (!file.is_open()) {
-    LOG_WARN("failed to open JindoSDK config file: `", path);
+void OssHdfsStore::load_sdk_config_file(JdoOptions_t target_opts,
+                                        const std::string &path) {
+  std::string content;
+  int read_err = 0;
+  if (!read_regular_file_bounded(path, &content, 1024ULL * 1024ULL,
+                                 &read_err)) {
+    LOG_WARN("failed to read JindoSDK config file: ` (errno=`)", path,
+             read_err);
     return;
   }
+  std::istringstream file(content);
   LOG_INFO("loading JindoSDK config from: `", path);
 
   // INI parser: only apply key=value from [jindosdk] section,
@@ -633,11 +722,11 @@ void OssHdfsStore::load_sdk_config_file(const std::string &path) {
       key.pop_back();
     auto vstart = val.find_first_not_of(" \t");
     if (vstart != std::string::npos) val = val.substr(vstart);
-    set_sdk_option(key, val);
+    set_sdk_option(target_opts, key, val);
   }
 }
 
-void OssHdfsStore::apply_sdk_options() {
+void OssHdfsStore::apply_sdk_options(JdoOptions_t target_opts) {
   const std::string &opts_str = opts_.hdfs_client_options;
   if (opts_str.empty()) return;
 
@@ -646,7 +735,7 @@ void OssHdfsStore::apply_sdk_options() {
     auto eq = token.find('=');
     if (eq == std::string_view::npos || eq == 0) continue;
     if (token.substr(0, eq) == kConfigFileKey) {
-      load_sdk_config_file(std::string(token.substr(eq + 1)));
+      load_sdk_config_file(target_opts, std::string(token.substr(eq + 1)));
     }
   }
 
@@ -660,52 +749,75 @@ void OssHdfsStore::apply_sdk_options() {
     std::string key(token.substr(0, eq));
     std::string val(token.substr(eq + 1));
     if (key == kConfigFileKey) continue;  // already handled
-    set_sdk_option(key, val);
+    set_sdk_option(target_opts, key, val);
   }
 }
 
-void OssHdfsStore::rebuild_store(const char *key, const char *key_secret) {
-  if (jdo_store_) {
-    JindoSDK::destroyStore(jdo_store_);
-    JindoSDK::freeStore(jdo_store_);
-    jdo_store_ = nullptr;
+std::shared_ptr<OssHdfsStore::JdoStoreHolder> OssHdfsStore::build_store_holder(
+    const char *key, const char *key_secret, const char *security_token) {
+  JdoOptions_t opts = JindoSDK::createOptions();
+  if (!opts) return nullptr;
+  const std::string &eff_ep =
+      clean_endpoint_.empty() ? opts_.endpoint : clean_endpoint_;
+  JindoSDK::setOption(opts, kHdfsSdkOptEndpoint, eff_ep.c_str());
+  JindoSDK::setOption(opts, kHdfsSdkOptAccessKeyId, key ? key : "");
+  JindoSDK::setOption(opts, kHdfsSdkOptAccessKeySecret,
+                      key_secret ? key_secret : "");
+  if (security_token && security_token[0] != '\0') {
+    JindoSDK::setOption(opts, "fs.oss.accessKeyToken", security_token);
   }
-  if (jdo_opts_) {
-    JindoSDK::freeOptions(jdo_opts_);
-    jdo_opts_ = nullptr;
-  }
+  apply_sdk_options(opts);
 
-  jdo_opts_ = JindoSDK::createOptions();
-  JindoSDK::setOption(jdo_opts_, kHdfsSdkOptEndpoint, opts_.endpoint.c_str());
-  JindoSDK::setOption(jdo_opts_, kHdfsSdkOptAccessKeyId, key);
-  JindoSDK::setOption(jdo_opts_, kHdfsSdkOptAccessKeySecret, key_secret);
-  apply_sdk_options();
-
-  jdo_store_ = JindoSDK::createStore(jdo_opts_, uri_.c_str());
+  JdoStore_t store = JindoSDK::createStore(opts, uri_.c_str());
+  return std::make_shared<JdoStoreHolder>(opts, store);
 }
 
 void OssHdfsStore::set_credentials(ObjCredentials &&creds, const CredsMeta &) {
-  if (sdk_initialized_) return;
-
-  // TODO: support sts token.
-  LOG_INFO("Retrying Jindo SDK init with new credentials");
-  rebuild_store(creds.accessKeyId.c_str(), creds.accessKeySecret.c_str());
-
-  int r = init_jindosdk();
-  sdk_initialized_ = (r == 0);
-  if (!sdk_initialized_) {
-    LOG_ERROR("Jindo SDK init failed after set_credentials");
+  // P67 (G63-P1-23 + G63-P1-04) + G71-P0-10: Build & initialize the new
+  // immutable JdoStoreHolder FIRST and swap atomically so live RPCs and open
+  // handles never UAF and transient re-init failures never brick the live store.
+  if (!JindoSDK::is_loaded()) return;
+  const bool has_sts = !creds.securityToken.empty();
+  if (sdk_initialized_.load(std::memory_order_acquire) && !has_sts) {
+    if (creds.accessKeyId.empty() || creds.accessKeySecret.empty()) return;
   }
+  LOG_INFO("Refreshing Jindo SDK store credentials (sts=`)", has_sts ? 1 : 0);
+  auto next_holder =
+      build_store_holder(creds.accessKeyId.c_str(),
+                         creds.accessKeySecret.c_str(),
+                         has_sts ? creds.securityToken.c_str() : nullptr);
+  if (!next_holder || !next_holder->store) {
+    LOG_ERROR("Failed to create replacement Jindo SDK store; keeping live store");
+    return;
+  }
+
+  int r = init_jindosdk(next_holder->store);
+  if (r != 0) {
+    LOG_ERROR("Jindo SDK init failed after set_credentials (err=`); keeping live store",
+              r);
+    return;
+  }
+
+  std::shared_ptr<JdoStoreHolder> old_holder;
+  {
+    std::lock_guard<std::mutex> lk(cred_mu_);
+    old_holder = std::move(jdo_holder_);
+    jdo_holder_ = std::move(next_holder);
+    sdk_initialized_.store(true, std::memory_order_release);
+  }
+  // Drop old_holder outside cred_mu_; any in-flight RPC or open handle keeps it
+  // alive until completion.
+  old_holder.reset();
 }
 
 int OssHdfsStore::do_list_dir(std::string_view path, ObjectList &results,
                               bool recursive, int max_keys,
                               std::string *marker) {
-  CHECK_SDK_INIT();
+  PIN_HDFS_STORE(holder);
   bool fi_err = false;
   FAULT_INJECTION(FI_OssError_Failed_Without_Call, [&] { fi_err = true; });
   if (fi_err) return -EIO;
-  START_CALL(jdo_store_, "listDir", path);
+  START_CALL(holder->store, "listDir", path);
   auto list_options = JindoSDK::createOptions();
   DEFER(JindoSDK::freeOptions(list_options));
   JindoSDK::setOption(list_options, JDO_LIST_OPTS_IS_ITERATIVE, "true");
@@ -777,8 +889,8 @@ int OssHdfsStore::do_list_dir(std::string_view path, ObjectList &results,
 
 int OssHdfsStore::do_mkdir(std::string_view path, mode_t mode) {
   estring hdfs_path = GET_HDFS_PATH(path);
-  CHECK_SDK_INIT();
-  START_CALL(jdo_store_, "mkdir", path);
+  PIN_HDFS_STORE(holder);
+  START_CALL(holder->store, "mkdir", path);
   JindoSDK::mkdir(ctx, hdfs_path.c_str(), true, mode & kPermMask, nullptr);
   END_CALL();
 
@@ -831,11 +943,11 @@ ssize_t OssHdfsStore::put_object(std::string_view path, const struct iovec *iov,
 }
 
 int OssHdfsStore::delete_object(std::string_view path) {
-  CHECK_SDK_INIT();
+  PIN_HDFS_STORE(holder);
   bool fi_err = false;
   FAULT_INJECTION(FI_OssError_Failed_Without_Call, [&] { fi_err = true; });
   if (fi_err) return -EIO;
-  START_CALL(jdo_store_, "remove", path);
+  START_CALL(holder->store, "remove", path);
   estring hdfs_path = GET_HDFS_PATH(path);
   auto remove_options = JindoSDK::createOptions();
   DEFER(JindoSDK::freeOptions(remove_options));
@@ -856,7 +968,7 @@ int OssHdfsStore::delete_object(std::string_view path) {
 int OssHdfsStore::rename_object(std::string_view src_path,
                                 std::string_view dst_path, bool set_mime,
                                 bool dst_exists) {
-  CHECK_SDK_INIT();
+  PIN_HDFS_STORE(holder);
   estring hdfs_src = GET_HDFS_PATH(src_path);
   estring hdfs_dst = GET_HDFS_PATH(dst_path);
 
@@ -867,7 +979,7 @@ int OssHdfsStore::rename_object(std::string_view src_path,
     bool fi_err = false;
     FAULT_INJECTION(FI_HdfsRename_PreDeleteFail, [&] { fi_err = true; });
     if (fi_err) return -EIO;
-    START_CALL(jdo_store_, "pre_remove", dst_path);
+    START_CALL(holder->store, "pre_remove", dst_path);
     auto remove_options = JindoSDK::createOptions();
     DEFER(JindoSDK::freeOptions(remove_options));
     JindoSDK::remove(ctx, hdfs_dst.c_str(), false, remove_options);
@@ -879,7 +991,7 @@ int OssHdfsStore::rename_object(std::string_view src_path,
     }
   }
 
-  START_CALL(jdo_store_, "rename", src_path);
+  START_CALL(holder->store, "rename", src_path);
   auto rename_options = JindoSDK::createOptions();
   DEFER(JindoSDK::freeOptions(rename_options));
 
@@ -896,14 +1008,14 @@ int OssHdfsStore::rename_object(std::string_view src_path,
 
 int OssHdfsStore::rename_dir(std::string_view src_path,
                              std::string_view dst_path, bool dst_exists) {
-  CHECK_SDK_INIT();
+  PIN_HDFS_STORE(holder);
   estring hdfs_src = GET_HDFS_PATH(src_path);
   estring hdfs_dst = GET_HDFS_PATH(dst_path);
 
   // Same pre-delete logic as rename_object: avoid HDFS overwrite-mode
   // metadata residue.
   if (dst_exists) {
-    START_CALL(jdo_store_, "pre_remove", dst_path);
+    START_CALL(holder->store, "pre_remove", dst_path);
     auto remove_options = JindoSDK::createOptions();
     DEFER(JindoSDK::freeOptions(remove_options));
     JindoSDK::remove(ctx, hdfs_dst.c_str(), false, remove_options);
@@ -915,7 +1027,7 @@ int OssHdfsStore::rename_dir(std::string_view src_path,
     }
   }
 
-  START_CALL(jdo_store_, "rename_dir", src_path);
+  START_CALL(holder->store, "rename_dir", src_path);
   auto rename_options = JindoSDK::createOptions();
   DEFER(JindoSDK::freeOptions(rename_options));
 
@@ -935,10 +1047,12 @@ IObjStore *new_oss_hdfs_store(const char *key, const char *key_secret,
   return new OssHdfsStore(key, key_secret, options);
 }
 
-OssHdfsStore::OssHdfsRawObjHandle::OssHdfsRawObjHandle(JdoStore_t store,
-                                                       JdoIOContext_t io_ctx,
-                                                       std::string uri)
-    : store_(store), io_ctx_(io_ctx), uri_(std::move(uri)) {}
+OssHdfsStore::OssHdfsRawObjHandle::OssHdfsRawObjHandle(
+    std::shared_ptr<JdoStoreHolder> store_holder, JdoIOContext_t io_ctx,
+    std::string uri)
+    : store_holder_(std::move(store_holder)),
+      io_ctx_(io_ctx),
+      uri_(std::move(uri)) {}
 
 OssHdfsStore::OssHdfsRawObjHandle::~OssHdfsRawObjHandle() {
   if (io_ctx_) {
@@ -948,61 +1062,124 @@ OssHdfsStore::OssHdfsRawObjHandle::~OssHdfsRawObjHandle() {
 
 ssize_t OssHdfsStore::OssHdfsRawObjHandle::read(std::string_view path,
                                                 void *buffer, size_t length) {
-  if (!io_ctx_) return -EINVAL;
-
-  START_CALL2(store_, io_ctx_, "read", path);
-  int64_t ret = JindoSDK::read(ctx, (char *)buffer, length, nullptr);
-  END_CALL_NO_LOGS();
-
-  if (error_code != 0) {
-    LOG_ERROR("Failed to read HDFS stream: `, ec: `, msg: `", path, error_code,
-              error_msg);
-    return jdo_error_code_to_posix(error_code);
+  if (!io_ctx_ || !store_holder_ || !store_holder_->store ||
+      (length > 0 && !buffer)) {
+    return -EINVAL;
   }
-  if (ret < 0) return 0;
-  return ret;
+  if (length == 0) return 0;
+  JindoSDK::ScopedCallGate gate;
+  if (!gate.active()) return -EIO;
+  // P67 (G63-P1-23): Clamp/chunk > INT_MAX requests and verify ret <= chunk.
+  size_t total = 0;
+  char *dst = static_cast<char *>(buffer);
+  while (total < length) {
+    const size_t chunk = std::min<size_t>(
+        length - total, static_cast<size_t>(std::numeric_limits<int>::max()));
+    START_CALL2(store_holder_->store, io_ctx_, "read", path);
+    int64_t ret =
+        JindoSDK::read(ctx, dst + total, static_cast<int64_t>(chunk), nullptr);
+    END_CALL_NO_LOGS();
+    if (error_code != 0) {
+      LOG_ERROR("Failed to read HDFS stream: `, ec: `, msg: `", path, error_code,
+                error_msg);
+      return total > 0 ? static_cast<ssize_t>(total)
+                       : jdo_error_code_to_posix(error_code);
+    }
+    if (ret < 0) break;
+    if (static_cast<uint64_t>(ret) > chunk) {
+      LOG_ERROR("HDFS read returned out-of-bounds length ` > ` for `", ret,
+                chunk, path);
+      return -EIO;
+    }
+    total += static_cast<size_t>(ret);
+    if (static_cast<size_t>(ret) < chunk) break;
+  }
+  return static_cast<ssize_t>(total);
 }
 
 ssize_t OssHdfsStore::OssHdfsRawObjHandle::pread(std::string_view path,
                                                  void *buffer, size_t length,
                                                  off_t offset) {
-  if (!io_ctx_) return -EINVAL;
-
-  START_CALL2(store_, io_ctx_, "pread", path);
-  int64_t ret = JindoSDK::pread(ctx, (char *)buffer, length, offset, nullptr);
-  END_CALL_NO_LOGS();
-
-  if (error_code != 0) {
-    LOG_ERROR("Failed to pread HDFS stream: `, offset: `, ec: `, msg: `", path,
-              offset, error_code, error_msg);
-    return jdo_error_code_to_posix(error_code);
+  if (!io_ctx_ || !store_holder_ || !store_holder_->store || offset < 0 ||
+      (length > 0 && !buffer)) {
+    return -EINVAL;
   }
-
-  if (ret < 0) return 0;
-  return ret;
+  if (length == 0) return 0;
+  if (static_cast<uint64_t>(offset) >
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - length) {
+    return -EOVERFLOW;
+  }
+  JindoSDK::ScopedCallGate gate;
+  if (!gate.active()) return -EIO;
+  size_t total = 0;
+  char *dst = static_cast<char *>(buffer);
+  while (total < length) {
+    const size_t chunk = std::min<size_t>(
+        length - total, static_cast<size_t>(std::numeric_limits<int>::max()));
+    START_CALL2(store_holder_->store, io_ctx_, "pread", path);
+    int64_t ret = JindoSDK::pread(
+        ctx, dst + total, static_cast<int64_t>(chunk),
+        static_cast<int64_t>(offset) + static_cast<int64_t>(total), nullptr);
+    END_CALL_NO_LOGS();
+    if (error_code != 0) {
+      LOG_ERROR("Failed to pread HDFS stream: `, offset: `, ec: `, msg: `", path,
+                offset, error_code, error_msg);
+      return total > 0 ? static_cast<ssize_t>(total)
+                       : jdo_error_code_to_posix(error_code);
+    }
+    if (ret < 0) break;
+    if (static_cast<uint64_t>(ret) > chunk) {
+      LOG_ERROR("HDFS pread returned out-of-bounds length ` > ` for `", ret,
+                chunk, path);
+      return -EIO;
+    }
+    total += static_cast<size_t>(ret);
+    if (static_cast<size_t>(ret) < chunk) break;
+  }
+  return static_cast<ssize_t>(total);
 }
 
 ssize_t OssHdfsStore::OssHdfsRawObjHandle::write(std::string_view path,
                                                  const void *buffer,
                                                  size_t length) {
-  if (!io_ctx_) return -EINVAL;
-
-  START_CALL2(store_, io_ctx_, "write", path);
-  int64_t ret = JindoSDK::write(ctx, (const char *)buffer, length, nullptr);
-  END_CALL_NO_LOGS();
-
-  if (error_code != 0) {
-    LOG_ERROR("Failed to write HDFS stream: `, ec: `, msg: `", path, error_code,
-              error_msg);
-    return jdo_error_code_to_posix(error_code);
+  if (!io_ctx_ || !store_holder_ || !store_holder_->store ||
+      (length > 0 && !buffer)) {
+    return -EINVAL;
   }
-  return ret;
+  if (length == 0) return 0;
+  JindoSDK::ScopedCallGate gate;
+  if (!gate.active()) return -EIO;
+  size_t total = 0;
+  const char *src = static_cast<const char *>(buffer);
+  while (total < length) {
+    const size_t chunk = std::min<size_t>(
+        length - total, static_cast<size_t>(std::numeric_limits<int>::max()));
+    START_CALL2(store_holder_->store, io_ctx_, "write", path);
+    int64_t ret =
+        JindoSDK::write(ctx, src + total, static_cast<int64_t>(chunk), nullptr);
+    END_CALL_NO_LOGS();
+    if (error_code != 0) {
+      LOG_ERROR("Failed to write HDFS stream: `, ec: `, msg: `", path, error_code,
+                error_msg);
+      return jdo_error_code_to_posix(error_code);
+    }
+    if (ret < 0 || static_cast<uint64_t>(ret) > chunk) {
+      LOG_ERROR("HDFS write returned out-of-bounds length ` (chunk=`) for `",
+                ret, chunk, path);
+      return -EIO;
+    }
+    total += static_cast<size_t>(ret);
+    if (ret == 0) break;
+  }
+  return static_cast<ssize_t>(total);
 }
 
 int OssHdfsStore::OssHdfsRawObjHandle::flush(std::string_view path) {
-  if (!io_ctx_) return -EINVAL;
+  if (!io_ctx_ || !store_holder_ || !store_holder_->store) return -EINVAL;
+  JindoSDK::ScopedCallGate gate;
+  if (!gate.active()) return -EIO;
 
-  START_CALL2(store_, io_ctx_, "flush", path);
+  START_CALL2(store_holder_->store, io_ctx_, "flush", path);
   JindoSDK::flush(ctx, nullptr);
   END_CALL();
 
@@ -1016,8 +1193,14 @@ int OssHdfsStore::OssHdfsRawObjHandle::flush(std::string_view path) {
 
 int OssHdfsStore::OssHdfsRawObjHandle::close(std::string_view path) {
   if (closed_ || !io_ctx_) return 0;
+  if (!store_holder_ || !store_holder_->store) {
+    closed_ = true;
+    JindoSDK::freeIOContext(io_ctx_);
+    io_ctx_ = nullptr;
+    return -EIO;
+  }
 
-  START_CALL2(store_, io_ctx_, "close", path);
+  START_CALL2(store_holder_->store, io_ctx_, "close", path);
   JindoSDK::close(ctx, nullptr);
   END_CALL();
 
@@ -1038,9 +1221,11 @@ int OssHdfsStore::OssHdfsRawObjHandle::close(std::string_view path) {
 }
 
 ssize_t OssHdfsStore::OssHdfsRawObjHandle::get_length(std::string_view path) {
-  if (!io_ctx_) return -EINVAL;
+  if (!io_ctx_ || !store_holder_ || !store_holder_->store) return -EINVAL;
+  JindoSDK::ScopedCallGate gate;
+  if (!gate.active()) return -EIO;
 
-  START_CALL2(store_, io_ctx_, "getFileLength", path);
+  START_CALL2(store_holder_->store, io_ctx_, "getFileLength", path);
   int64_t ret = JindoSDK::getFileLength(ctx, nullptr);
   END_CALL();
 
@@ -1053,9 +1238,11 @@ ssize_t OssHdfsStore::OssHdfsRawObjHandle::get_length(std::string_view path) {
 }
 
 ssize_t OssHdfsStore::OssHdfsRawObjHandle::tell(std::string_view path) {
-  if (!io_ctx_) return -EINVAL;
+  if (!io_ctx_ || !store_holder_ || !store_holder_->store) return -EINVAL;
+  JindoSDK::ScopedCallGate gate;
+  if (!gate.active()) return -EIO;
 
-  START_CALL2(store_, io_ctx_, "tell", path);
+  START_CALL2(store_holder_->store, io_ctx_, "tell", path);
   int64_t ret = JindoSDK::tell(ctx, nullptr);
   END_CALL();
 
@@ -1069,9 +1256,11 @@ ssize_t OssHdfsStore::OssHdfsRawObjHandle::tell(std::string_view path) {
 
 ssize_t OssHdfsStore::OssHdfsRawObjHandle::seek(std::string_view path,
                                                 off_t offset) {
-  if (!io_ctx_) return -EINVAL;
+  if (!io_ctx_ || !store_holder_ || !store_holder_->store) return -EINVAL;
+  JindoSDK::ScopedCallGate gate;
+  if (!gate.active()) return -EIO;
 
-  START_CALL2(store_, io_ctx_, "seek", path);
+  START_CALL2(store_holder_->store, io_ctx_, "seek", path);
   JindoSDK::seek(ctx, offset, nullptr);
   END_CALL();
 
@@ -1085,9 +1274,11 @@ ssize_t OssHdfsStore::OssHdfsRawObjHandle::seek(std::string_view path,
 
 int OssHdfsStore::OssHdfsRawObjHandle::fallocate(std::string_view path,
                                                  off_t offset, off_t length) {
-  if (!io_ctx_) return -EINVAL;
+  if (!io_ctx_ || !store_holder_ || !store_holder_->store) return -EINVAL;
+  JindoSDK::ScopedCallGate gate;
+  if (!gate.active()) return -EIO;
 
-  START_CALL(store_, "fallocate", path);
+  START_CALL(store_holder_->store, "fallocate", path);
   estring hdfs_path = GET_HDFS_PATH(path);
 
   JindoSDK::fallocate(ctx, hdfs_path.c_str(), static_cast<int64_t>(offset),
@@ -1106,10 +1297,7 @@ int OssHdfsStore::OssHdfsRawObjHandle::fallocate(std::string_view path,
 int OssHdfsStore::open_object(std::string_view path, int flags, mode_t mode,
                               RawObjHandle **out_handle) {
   *out_handle = nullptr;
-  if (!sdk_initialized_) {
-    LOG_ERROR("Jindo SDK not initialized, open_object aborted");
-    return -EIO;
-  }
+  PIN_HDFS_STORE(holder);
   estring hdfs_path = GET_HDFS_PATH(path);
 
   // Filter out flags that Jindo SDK doesn't recognize.
@@ -1142,7 +1330,7 @@ int OssHdfsStore::open_object(std::string_view path, int flags, mode_t mode,
   // Delete the existing file first, then open with OVERWRITE.
   if (posix_flags & O_TRUNC) {
     if (!(posix_flags & O_CREAT)) {
-      START_CALL(jdo_store_, "trunc_remove", path);
+      START_CALL(holder->store, "trunc_remove", path);
       JindoSDK::remove(ctx, hdfs_path.c_str(), false, nullptr);
       END_CALL();
       if (error_code != 0 && error_code != JDO_FILE_NOT_FOUND_ERROR) {
@@ -1156,7 +1344,7 @@ int OssHdfsStore::open_object(std::string_view path, int flags, mode_t mode,
     }
   }
 
-  START_CALL(jdo_store_, "open", path);
+  START_CALL(holder->store, "open", path);
   int16_t perm = static_cast<int16_t>(mode & kPermMask);
   auto io_ctx =
       JindoSDK::open(ctx, hdfs_path.c_str(), jdo_flags, perm, nullptr);
@@ -1168,13 +1356,13 @@ int OssHdfsStore::open_object(std::string_view path, int flags, mode_t mode,
     return jdo_error_code_to_posix(error_code);
   }
 
-  *out_handle = new OssHdfsRawObjHandle(jdo_store_, io_ctx, uri_);
+  *out_handle = new OssHdfsRawObjHandle(std::move(holder), io_ctx, uri_);
   return 0;
 }
 
 int OssHdfsStore::truncate_object(std::string_view path, size_t to_size) {
-  CHECK_SDK_INIT();
-  START_CALL(jdo_store_, "truncate", path);
+  PIN_HDFS_STORE(holder);
+  START_CALL(holder->store, "truncate", path);
   estring hdfs_path = GET_HDFS_PATH(path);
 
   JindoSDK::truncate(ctx, hdfs_path.c_str(), static_cast<int64_t>(to_size),
@@ -1191,8 +1379,8 @@ int OssHdfsStore::truncate_object(std::string_view path, size_t to_size) {
 }
 
 int OssHdfsStore::set_permission(std::string_view path, mode_t mode) {
-  CHECK_SDK_INIT();
-  START_CALL(jdo_store_, "setPermission", path);
+  PIN_HDFS_STORE(holder);
+  START_CALL(holder->store, "setPermission", path);
   estring hdfs_path = GET_HDFS_PATH(path);
 
   int16_t perm = static_cast<int16_t>(mode & kPermMask);
@@ -1210,7 +1398,7 @@ int OssHdfsStore::set_permission(std::string_view path, mode_t mode) {
 
 int OssHdfsStore::set_owner(std::string_view path, uid_t uid, gid_t gid,
                             int to_set) {
-  CHECK_SDK_INIT();
+  PIN_HDFS_STORE(holder);
   estring hdfs_path = GET_HDFS_PATH(path);
 
   std::string user, group;
@@ -1228,7 +1416,7 @@ int OssHdfsStore::set_owner(std::string_view path, uid_t uid, gid_t gid,
   const char *user_ptr = user.empty() ? nullptr : user.c_str();
   const char *group_ptr = group.empty() ? nullptr : group.c_str();
 
-  START_CALL(jdo_store_, "setOwner", path);
+  START_CALL(holder->store, "setOwner", path);
   JindoSDK::setOwner(ctx, hdfs_path.c_str(), user_ptr, group_ptr, nullptr);
   END_CALL();
 
@@ -1244,8 +1432,8 @@ int OssHdfsStore::set_owner(std::string_view path, uid_t uid, gid_t gid,
 int OssHdfsStore::set_lock(std::string_view path, int64_t offset,
                            int64_t length, int16_t type, int64_t pid,
                            uint64_t owner) {
-  CHECK_SDK_INIT();
-  START_CALL(jdo_store_, "setLock", path);
+  PIN_HDFS_STORE(holder);
+  START_CALL(holder->store, "setLock", path);
   estring hdfs_path = GET_HDFS_PATH(path);
 
   JdoLockInfo_t lock_info = JindoSDK::createLockInfo();
@@ -1265,7 +1453,9 @@ int OssHdfsStore::set_lock(std::string_view path, int64_t offset,
         "jdo_setLock failed, path: `, offset: `, len: `, type: `, ec: `, msg: `",
         path, offset, length, type, error_code, error_msg);
     // clang-format on
-    return -EIO;
+    // P60 (N-P1-19): Map real Jindo error codes (EAGAIN/EACCES/ENOENT/ENOLCK)
+    // instead of collapsing every lock failure to -EIO.
+    return jdo_error_code_to_posix(error_code);
   }
 
   return 0;
@@ -1274,8 +1464,8 @@ int OssHdfsStore::set_lock(std::string_view path, int64_t offset,
 int OssHdfsStore::get_lock(std::string_view path, int64_t &offset,
                            int64_t &length, int16_t &type, int64_t &pid,
                            uint64_t owner) {
-  CHECK_SDK_INIT();
-  START_CALL(jdo_store_, "getLock", path);
+  PIN_HDFS_STORE(holder);
+  START_CALL(holder->store, "getLock", path);
   estring hdfs_path = GET_HDFS_PATH(path);
 
   JdoLockInfo_t lock_info = JindoSDK::createLockInfo();
@@ -1294,7 +1484,7 @@ int OssHdfsStore::get_lock(std::string_view path, int64_t &offset,
     LOG_ERROR("jdo_getLock failed, path: `, ec: `, msg: `", path, error_code,
               error_msg);
     if (result) JindoSDK::freeLockInfo(result);
-    return -EIO;
+    return jdo_error_code_to_posix(error_code);
   }
 
   if (result) {
@@ -1303,6 +1493,10 @@ int OssHdfsStore::get_lock(std::string_view path, int64_t &offset,
     type = JindoSDK::getLockInfoType(result);
     pid = JindoSDK::getLockInfoPid(result);
     JindoSDK::freeLockInfo(result);
+  } else {
+    // P63 (G63-P0-07): No conflicting lock -> explicitly return F_UNLCK
+    // instead of echoing the caller's requested lock type back as a conflict!
+    type = static_cast<int16_t>(LockType::UnLock);
   }
 
   return 0;
@@ -1358,7 +1552,7 @@ static bool xattr_exists(JdoXAttrList_t list, std::string_view name) {
 
 int OssHdfsStore::set_xattr(std::string_view path, const char *name,
                             const char *value, size_t size, int flags) {
-  CHECK_SDK_INIT();
+  PIN_HDFS_STORE(holder);
   // Valid flags: 0 (default), XATTR_CREATE(1), XATTR_REPLACE(2).
   // CREATE|REPLACE(3) is semantically contradictory — reject with EINVAL.
   // See https://man7.org/linux/man-pages/man2/setxattr.2.html
@@ -1371,11 +1565,16 @@ int OssHdfsStore::set_xattr(std::string_view path, const char *name,
   }
 
   if (value == nullptr && size != 0) return -EINVAL;
+  // P67 (G63-P1-23): JindoSDK C API `jdo_setXAttrValue` takes NUL-terminated
+  // C strings; reject embedded NUL bytes instead of silently truncating binary xattrs!
+  if (value != nullptr && size > 0 && std::memchr(value, '\0', size) != nullptr) {
+    return -EINVAL;
+  }
 
   estring hdfs_path = GET_HDFS_PATH(path);
 
   JdoXAttrList_t existing = nullptr;
-  int ret = get_all_xattrs(jdo_store_, hdfs_path, &existing);
+  int ret = get_all_xattrs(holder->store, hdfs_path, &existing);
   if (ret < 0) {
     LOG_ERROR("set_xattr: getXAttrs failed, path: `, ret: `", path, ret);
     return ret;
@@ -1401,7 +1600,7 @@ int OssHdfsStore::set_xattr(std::string_view path, const char *name,
   std::string val_copy = value ? std::string(value, size) : std::string();
   JindoSDK::setXAttrValue(xattr, val_copy.c_str());
 
-  START_CALL(jdo_store_, "setXAttr", path);
+  START_CALL(holder->store, "setXAttr", path);
   JindoSDK::setXAttr(ctx, hdfs_path.c_str(), xattr, sdk_flag, nullptr);
   JindoSDK::freeXAttr(xattr);
   END_CALL();
@@ -1417,11 +1616,11 @@ int OssHdfsStore::set_xattr(std::string_view path, const char *name,
 
 int OssHdfsStore::get_xattr(std::string_view path, const char *name,
                             char *value, size_t size) {
-  CHECK_SDK_INIT();
+  PIN_HDFS_STORE(holder);
   estring hdfs_path = GET_HDFS_PATH(path);
 
   JdoXAttrList_t list = nullptr;
-  int ret = get_all_xattrs(jdo_store_, hdfs_path, &list);
+  int ret = get_all_xattrs(holder->store, hdfs_path, &list);
   if (ret < 0) {
     LOG_ERROR("get_xattr: getXAttrs failed, path: `, ret: `", path, ret);
     return ret;
@@ -1466,11 +1665,11 @@ int OssHdfsStore::get_xattr(std::string_view path, const char *name,
 }
 
 int OssHdfsStore::list_xattr(std::string_view path, char *list, size_t size) {
-  CHECK_SDK_INIT();
+  PIN_HDFS_STORE(holder);
   estring hdfs_path = GET_HDFS_PATH(path);
 
   JdoXAttrList_t xattr_list = nullptr;
-  int ret = get_all_xattrs(jdo_store_, hdfs_path, &xattr_list);
+  int ret = get_all_xattrs(holder->store, hdfs_path, &xattr_list);
   if (ret < 0) {
     LOG_ERROR("list_xattr: getXAttrs failed, path: `, ret: `", path, ret);
     return ret;
@@ -1483,6 +1682,8 @@ int OssHdfsStore::list_xattr(std::string_view path, char *list, size_t size) {
     for (int64_t i = 0; i < count; i++) {
       JdoXAttr_t xa = JindoSDK::getXAttrsListIterator(xattr_list, i);
       if (xa == nullptr) continue;
+      // P67 (G63-P1-23): Match get_xattr/set_xattr/remove_xattr namespace filter.
+      if (JindoSDK::getXAttrNamespace(xa) != JDO_XATTR_NAMESPACE_USER) continue;
       XAttrStr xa_name(JindoSDK::getXAttrName(xa));
       if (!xa_name) continue;
       result_size += strlen(xa_name.get()) + 1;
@@ -1494,6 +1695,7 @@ int OssHdfsStore::list_xattr(std::string_view path, char *list, size_t size) {
   for (int64_t i = 0; i < count; i++) {
     JdoXAttr_t xa = JindoSDK::getXAttrsListIterator(xattr_list, i);
     if (xa == nullptr) continue;
+    if (JindoSDK::getXAttrNamespace(xa) != JDO_XATTR_NAMESPACE_USER) continue;
     XAttrStr xa_name(JindoSDK::getXAttrName(xa));
     if (!xa_name) continue;
     size_t name_len = strlen(xa_name.get()) + 1;
@@ -1510,11 +1712,11 @@ int OssHdfsStore::list_xattr(std::string_view path, char *list, size_t size) {
 }
 
 int OssHdfsStore::remove_xattr(std::string_view path, const char *name) {
-  CHECK_SDK_INIT();
+  PIN_HDFS_STORE(holder);
   estring hdfs_path = GET_HDFS_PATH(path);
 
   JdoXAttrList_t existing = nullptr;
-  int ret = get_all_xattrs(jdo_store_, hdfs_path, &existing);
+  int ret = get_all_xattrs(holder->store, hdfs_path, &existing);
   if (ret < 0) {
     LOG_ERROR("remove_xattr: getXAttrs failed, path: `, ret: `", path, ret);
     return ret;
@@ -1530,7 +1732,7 @@ int OssHdfsStore::remove_xattr(std::string_view path, const char *name) {
   JindoSDK::setXAttrNamespace(xattr, JDO_XATTR_NAMESPACE_USER);
   JindoSDK::setXAttrName(xattr, name);
 
-  START_CALL(jdo_store_, "removeXAttr", path);
+  START_CALL(holder->store, "removeXAttr", path);
   JindoSDK::removeXAttr(ctx, hdfs_path.c_str(), xattr, nullptr);
   JindoSDK::freeXAttr(xattr);
   END_CALL();
@@ -1580,8 +1782,8 @@ int OssHdfsStore::check_permission(PermOp op, const struct stat *st,
 
 int OssHdfsStore::set_times(std::string_view path, int64_t mtime_ms,
                             int64_t atime_ms) {
-  CHECK_SDK_INIT();
-  START_CALL(jdo_store_, "setTimes", path);
+  PIN_HDFS_STORE(holder);
+  START_CALL(holder->store, "setTimes", path);
   estring hdfs_path = GET_HDFS_PATH(path);
   JindoSDK::setTimes(ctx, hdfs_path.c_str(), mtime_ms, atime_ms, nullptr);
   END_CALL();
@@ -1596,7 +1798,7 @@ int OssHdfsStore::set_times(std::string_view path, int64_t mtime_ms,
 ssize_t OssHdfsStore::put_symlink(std::string_view path,
                                   std::string_view target) {
   if (!opts_.enable_symlink) return -EOPNOTSUPP;
-  CHECK_SDK_INIT();
+  PIN_HDFS_STORE(holder);
 
   // Normalize target relative to symlink's parent directory.
   // e.g. path="/a/b/link", target="../other/file"
@@ -1616,7 +1818,7 @@ ssize_t OssHdfsStore::put_symlink(std::string_view path,
     return -EINVAL;
   }
 
-  START_CALL(jdo_store_, "createSymlink", path);
+  START_CALL(holder->store, "createSymlink", path);
   estring link_uri = GET_HDFS_PATH(path);
   estring target_uri = GET_HDFS_PATH("/" + hdfs_target);
   JindoSDK::createSymlink(ctx, target_uri.c_str(), link_uri.c_str(), false,
@@ -1635,9 +1837,9 @@ ssize_t OssHdfsStore::put_symlink(std::string_view path,
 
 int OssHdfsStore::get_symlink(std::string_view path, std::string &target) {
   if (!opts_.enable_symlink) return -EOPNOTSUPP;
-  CHECK_SDK_INIT();
+  PIN_HDFS_STORE(holder);
 
-  START_CALL(jdo_store_, "getLinkTarget", path);
+  START_CALL(holder->store, "getLinkTarget", path);
   estring hdfs_path = GET_HDFS_PATH(path);
   char *raw_target = JindoSDK::getLinkTarget(ctx, hdfs_path.c_str(), nullptr);
   END_CALL();

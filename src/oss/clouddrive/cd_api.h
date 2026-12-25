@@ -33,6 +33,7 @@
 #include "cd_http.h"
 #include "cd_journal.h"
 #include "cd_oauth.h"
+#include "cd_part_update.h"
 #include "cd_rename_cap.h"
 #include "common/hazard_cred.h"
 #include "common/remote_fast_fail.h"
@@ -637,6 +638,7 @@ struct RenameCopyEvidence {
     kCopyFailed = 3,
     kPublishedAndDeleted = 4,
     kPublishedBeforeDeleteError = 5,
+    kConditionalPublishDenied = 6,
   };
   Outcome outcome = Outcome::kNotStarted;
   std::string src_key;
@@ -882,6 +884,66 @@ class ICloudDriveApi {
   }
   virtual int check_bucket_versioning(std::string *status_out) {
     (void)status_out;
+    return -EOPNOTSUPP;
+  }
+  // P67 (G63-P0-19 / G63-P1-02): Native TOS/S3 AppendObject, native ?symlink
+  // target query, HNS bucket detection, atomic recursive DeleteDirectory, and
+  // GetFileStatus (?stat).
+  virtual ssize_t append_object(const std::string &id, uint64_t position,
+                                UploadSource *src,
+                                uint64_t *next_position_out = nullptr,
+                                uint64_t *crc64_out = nullptr,
+                                std::string *etag_out = nullptr) {
+    (void)id;
+    (void)position;
+    (void)src;
+    (void)next_position_out;
+    (void)crc64_out;
+    (void)etag_out;
+    return -ENOTSUP;
+  }
+  virtual int get_symlink_target_native(const std::string &id,
+                                        std::string *target_out) {
+    (void)id;
+    (void)target_out;
+    return -EOPNOTSUPP;
+  }
+  virtual bool is_hns_bucket() const { return false; }
+  virtual int delete_directory_native(const std::string &dir_id,
+                                      bool recursive) {
+    (void)dir_id;
+    (void)recursive;
+    return -EOPNOTSUPP;
+  }
+  virtual int get_file_status_native(const std::string &id, DriveItem *out) {
+    (void)id;
+    (void)out;
+    return -EOPNOTSUPP;
+  }
+  // P72 (G71-P0-13): Virtual TOS FNS in-place PartUpdateProtocol hooks.
+  virtual int modify_object_tail(
+      const PartUpdateSpec &spec, const void *data, size_t len,
+      PartUpdateResponse *resp_out = nullptr,
+      PartUpdateFailureClass *fail_class_out = nullptr) {
+    (void)spec;
+    (void)data;
+    (void)len;
+    (void)resp_out;
+    (void)fail_class_out;
+    return -EOPNOTSUPP;
+  }
+  virtual int complete_multipart_conditional(
+      const std::string &key, const std::string &upload_id,
+      const std::vector<ConditionalCompletePart> &parts,
+      std::string_view expected_if_match_etag,
+      const CancelTokenPtr &cancel_token = nullptr,
+      std::string *final_etag_out = nullptr) {
+    (void)key;
+    (void)upload_id;
+    (void)parts;
+    (void)expected_if_match_etag;
+    (void)cancel_token;
+    (void)final_etag_out;
     return -EOPNOTSUPP;
   }
 
@@ -1291,7 +1353,8 @@ bool parse_content_range(std::string_view hdr, ContentRangeSpec *out);
 int validate_range_response(const HttpResponse &resp, uint64_t offset,
                             uint64_t size, uint64_t expected_item_size,
                             uint64_t *size_drift_total_out = nullptr,
-                            std::string *reason_out = nullptr);
+                            std::string *reason_out = nullptr,
+                            bool require_content_range_on_206 = true);
 
 // Shared request policy: bearer token, one forced refresh on 401, and retry
 // with backoff (honouring Retry-After) for throttling and 5xx.

@@ -22,8 +22,11 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "common/diagnostic_log.h"
 #include "common/fault_injector.h"
 #include "common/macros.h"
+#include "common/op_amplification.h"
+#include "common/op_hang_monitor.h"
 #include "common/utils.h"
 #include "error_codes.h"
 #include "inode.h"
@@ -117,10 +120,25 @@ class DiskCacheStore : public ICacheStore {
   struct timespec saved_mtime_ = {};
   CompactEtag saved_etag_;
   bool has_saved_key_ = false;
+  // P64 (G63-P0-12): Monotonic generation bumped on every drop/evict-reopen so
+  // in-flight writes cannot commit into a reopened store sharing store_key.
+  uint64_t store_generation_ = 1;
+  // P64 (G63-P0-10): Track concurrent in-flight libaio write ranges so
+  // overlapping writers never commit a stale CRC over newer data.
+  struct ActiveWriteRange {
+    uint64_t id = 0;
+    uint64_t start = 0;
+    uint64_t end = 0;
+    bool overlapped = false;
+  };
+  std::mutex active_writes_mu_;
+  uint64_t next_active_write_id_ = 1;
+  std::vector<ActiveWriteRange> active_writes_;
   bool reopen_after_evict_locked();
 };
 
 bool DiskCacheStore::reopen_after_evict_locked() {
+  ++store_generation_;
   if (!has_saved_key_) return false;
   CacheKey k{saved_object_key_,
              saved_etag_.empty() ? nullptr : &saved_etag_,
@@ -270,6 +288,7 @@ ssize_t DiskCacheStore::pread(char *buf, off_t offset, size_t count) {
     }
 
     const auto io_t0 = std::chrono::steady_clock::now();
+    RequestStageTraceGuard dc_st(RequestStage38::kDiskCacheRead);
     iovec iov{buf, count};
     auto ret = DO_DISKCACHE_REQUEST(this, local_store_->try_preadv2, &iov, 1,
                                     offset, RW_V2_CACHE_ONLY);
@@ -310,9 +329,18 @@ ssize_t DiskCacheStore::pread(char *buf, off_t offset, size_t count) {
       // and a bounded stack 4 KiB read for straddling boundary pages.
       char page_scratch[kPg];
       for (uint64_t pidx64 = first_pg; pidx64 <= last_pg; ++pidx64) {
+        // P64 (G63-P0-10): Guard against 32-bit page index wrap above 16 TiB.
+        if (pidx64 > std::numeric_limits<uint32_t>::max()) {
+          return -ENOENT;
+        }
         const uint32_t pidx = static_cast<uint32_t>(pidx64);
         DiskCachePageHeader hdr{};
-        if (!page_crcs_.get(pidx, &hdr)) continue;
+        if (!page_crcs_.get(pidx, &hdr)) {
+          // P60 (N-P0-09) + G71-P1-12: Always fail closed on missing CRC entry
+          // (treat as cache miss -> clean remote refetch) instead of serving
+          // unverified local disk bytes.
+          return -ENOENT;
+        }
         const uint64_t pg_off = pidx64 * kPg;
         const char *verify_ptr = nullptr;
         uint32_t verify_len = hdr.data_len;
@@ -328,7 +356,10 @@ ssize_t DiskCacheStore::pread(char *buf, off_t offset, size_t count) {
             verify_ptr = page_scratch;
           }
         }
-        if (!verify_ptr) continue;
+        // P64 (G63-P0-10): Fail closed (cache miss -> clean remote refetch)
+        // when a straddling boundary page cannot be read for CRC verification
+        // instead of silently returning unverified disk bytes!
+        if (!verify_ptr) return -ENOENT;
         auto vr = DiskCachePageCrcVerifier::verify_page(hdr, pidx, verify_ptr,
                                                         verify_len);
         if (vr != DiskCachePageCrcVerifier::VerifyResult::kOk) {
@@ -378,6 +409,7 @@ std::pair<off_t, size_t> DiskCacheStore::query_refill_range(off_t offset,
 
 void DiskCacheStore::drop(const CacheKey &key, bool /* force */) {
   photon::scoped_rwlock l(store_lock_, photon::WLOCK);
+  ++store_generation_;
   page_crcs_.clear_and_unlink_sidecar();
   if (likely(local_store_ != nullptr)) {
     auto cache_pool = get_env()->get_disk_cache_pool();
@@ -400,6 +432,7 @@ int DiskCacheStore::acquire_write_buffer(RangeBuffer &range_buffer) {
     photon::scoped_rwlock l(store_lock_, photon::RLOCK);
     if (likely(local_store_ != nullptr)) {
       range_buffer.token = local_store_->get_store_key();
+      range_buffer.store_generation = store_generation_;
     } else {
       need_reopen = true;
     }
@@ -410,6 +443,7 @@ int DiskCacheStore::acquire_write_buffer(RangeBuffer &range_buffer) {
       return -ENOSPC;
     }
     range_buffer.token = local_store_->get_store_key();
+    range_buffer.store_generation = store_generation_;
   }
   auto pool = cache_->memory_pool_;
   auto block_size = cache_->block_size();
@@ -485,34 +519,77 @@ void DiskCacheStore::release_write_buffer(const RangeBuffer &range_buffer,
 
   photon::scoped_rwlock l(store_lock_, photon::RLOCK);
   if (unlikely(local_store_ == nullptr) ||
-      range_buffer.token != local_store_->get_store_key()) {
+      range_buffer.token != local_store_->get_store_key() ||
+      range_buffer.store_generation != store_generation_) {
     LOG_DEBUG("Skip stale disk cache write, offset: `, count: `",
               range_buffer.offset, range_buffer.count);
     return;
   }
 
-  // P41-14: Always invalidate touched page_crcs_ BEFORE issuing do_pwritev2()
-  // (critical under libaio where serialize_writes_ == false and pread() runs
-  // concurrently under RLOCK!) so a concurrent reader never checks newly
-  // written bytes against a stale prior CRC and triggers false corruption.
-  {
-    constexpr size_t kPg = DiskCachePageCrcVerifier::kDefaultPageSize;
-    const uint64_t start_off = static_cast<uint64_t>(range_buffer.offset);
-    const size_t total_len = buffer.sum();
-    if (total_len > 0) {
-      const uint32_t first_pg = static_cast<uint32_t>(start_off / kPg);
-      const uint32_t last_pg =
-          static_cast<uint32_t>((start_off + total_len - 1) / kPg);
-      for (uint32_t pg = first_pg; pg <= last_pg; ++pg) {
-        page_crcs_.erase(pg);
+  // P41-14 + P64 (G63-P0-10): Batch-invalidate touched page_crcs_ in ONE
+  // sidecar append BEFORE issuing do_pwritev2() and track concurrent libaio
+  // write ranges so overlapping writers cannot commit stale CRCs over newer
+  // bytes.
+  const uint64_t start_off = static_cast<uint64_t>(range_buffer.offset);
+  const size_t total_len = buffer.sum();
+  uint64_t my_write_id = 0;
+  if (total_len > 0) {
+    constexpr uint64_t kPg = DiskCachePageCrcVerifier::kDefaultPageSize;
+    const uint64_t first_pg = start_off / kPg;
+    const uint64_t last_pg = (start_off + total_len - 1ULL) / kPg;
+    const uint64_t end_off = start_off + total_len;
+    {
+      std::lock_guard<std::mutex> awk(active_writes_mu_);
+      my_write_id = next_active_write_id_++;
+      bool ov = false;
+      for (auto &aw : active_writes_) {
+        if (aw.start < end_off && start_off < aw.end) {
+          aw.overlapped = true;
+          ov = true;
+        }
       }
+      active_writes_.push_back(ActiveWriteRange{my_write_id, start_off, end_off,
+                                                ov});
+    }
+    if (first_pg <= std::numeric_limits<uint32_t>::max()) {
+      const uint32_t capped_last = static_cast<uint32_t>(
+          std::min<uint64_t>(last_pg, std::numeric_limits<uint32_t>::max()));
+      page_crcs_.erase_range(static_cast<uint32_t>(first_pg), capped_last);
     }
   }
+  auto finish_active_write = [&]() -> bool {
+    if (my_write_id == 0) return false;
+    std::lock_guard<std::mutex> awk(active_writes_mu_);
+    bool ov = false;
+    for (auto it = active_writes_.begin(); it != active_writes_.end(); ++it) {
+      if (it->id == my_write_id) {
+        ov = it->overlapped;
+        active_writes_.erase(it);
+        break;
+      }
+    }
+    return ov;
+  };
+  bool write_finished = false;
+  DEFER({
+    if (!write_finished) (void)finish_active_write();
+  });
 
   const auto wr_t0 = std::chrono::steady_clock::now();
-  auto ret =
-      DO_DISKCACHE_REQUEST(this, local_store_->do_pwritev2, buffer.iovec(),
-                           buffer.iovcnt(), range_buffer.offset, 0);
+  // P64 (G63-P0-10): Capture errno on the exact executing vCPU thread inside
+  // DO_DISKCACHE_REQUEST (previously read caller thread's stale errno under libaio).
+  int saved_errno = 0;
+  auto do_wr_fn = [&]() {
+    auto r = local_store_->do_pwritev2(buffer.iovec(), buffer.iovcnt(),
+                                       range_buffer.offset, 0);
+    if (r != static_cast<ssize_t>(total_len)) {
+      saved_errno = errno;
+    }
+    return r;
+  };
+  auto ret = DO_DISKCACHE_REQUEST(this, do_wr_fn);
+  const bool had_overlap = finish_active_write();
+  write_finished = true;
   const uint64_t wr_us = static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::microseconds>(
           std::chrono::steady_clock::now() - wr_t0)
@@ -528,12 +605,26 @@ void DiskCacheStore::release_write_buffer(const RangeBuffer &range_buffer,
     }
   }
   if (ret != static_cast<ssize_t>(buffer.sum())) {
-    LOG_WARN("Failed to write buffer, offset: `, count: `, ret: `, errno: `",
-             range_buffer.offset, range_buffer.count, ret, errno);
+    static diagnostic_log::ThrottledErrorGate s_disk_wr_gate(10000, 256);
+    uint64_t occ = 0;
+    if (s_disk_wr_gate.should_log(&occ)) {
+      LOG_WARN("Failed to write buffer, offset: `, count: `, ret: `, errno: `, occ: `",
+               range_buffer.offset, range_buffer.count, ret, saved_errno, occ);
+    }
+  } else if (ret > 0 && had_overlap) {
+    // Concurrent overlapping libaio writer raced with this write: re-erase the
+    // touched range rather than risking publishing a stale CRC over newer data.
+    constexpr uint64_t kPg = DiskCachePageCrcVerifier::kDefaultPageSize;
+    const uint64_t first_pg = start_off / kPg;
+    const uint64_t last_pg = (start_off + total_len - 1ULL) / kPg;
+    if (first_pg <= std::numeric_limits<uint32_t>::max()) {
+      const uint32_t capped_last = static_cast<uint32_t>(
+          std::min<uint64_t>(last_pg, std::numeric_limits<uint32_t>::max()));
+      page_crcs_.erase_range(static_cast<uint32_t>(first_pg), capped_last);
+    }
   } else if (ret > 0) {
-    // P19 (P2-1) / P20 (P0-6): Record & persist dual-CRC32C headers for every
-    // full 4 KiB page AND final EOF tail page (< 4 KiB), while invalidating any
-    // partially overwritten unaligned boundary pages so stale CRCs never fire.
+    // P19 (P2-1) / P20 (P0-6) / P55 (P3-13): Guard 64-bit page index against
+    // uint32_t wrap on >16 TiB sparse files.
     constexpr size_t kPg = DiskCachePageCrcVerifier::kDefaultPageSize;
     uint64_t cur_off = static_cast<uint64_t>(range_buffer.offset);
     std::vector<DiskCachePageHeader> batch;
@@ -542,7 +633,10 @@ void DiskCacheStore::release_write_buffer(const RangeBuffer &range_buffer,
       size_t len = buffer[i].iov_len;
       size_t p = 0;
       if ((cur_off % kPg) != 0) {
-        page_crcs_.erase(static_cast<uint32_t>(cur_off / kPg));
+        uint64_t pg64 = cur_off / kPg;
+        if (pg64 <= std::numeric_limits<uint32_t>::max()) {
+          page_crcs_.erase(static_cast<uint32_t>(pg64));
+        }
         size_t skip = kPg - (cur_off % kPg);
         if (skip >= len) {
           cur_off += len;
@@ -552,24 +646,30 @@ void DiskCacheStore::release_write_buffer(const RangeBuffer &range_buffer,
         cur_off += skip;
       }
       while (p + kPg <= len) {
-        uint32_t pidx = static_cast<uint32_t>(cur_off / kPg);
-        batch.push_back(DiskCachePageCrcVerifier::build_header(
-            pidx, base + p, static_cast<uint32_t>(kPg)));
-        DiskCachePageCrcVerifier::global_pages_hashed().fetch_add(
-            1, std::memory_order_relaxed);
+        uint64_t pg64 = cur_off / kPg;
+        if (pg64 <= std::numeric_limits<uint32_t>::max()) {
+          uint32_t pidx = static_cast<uint32_t>(pg64);
+          batch.push_back(DiskCachePageCrcVerifier::build_header(
+              pidx, base + p, static_cast<uint32_t>(kPg)));
+          DiskCachePageCrcVerifier::global_pages_hashed().fetch_add(
+              1, std::memory_order_relaxed);
+        }
         p += kPg;
         cur_off += kPg;
       }
       if (p < len) {
         const size_t tail_len = len - p;
-        const uint32_t pidx = static_cast<uint32_t>(cur_off / kPg);
-        if (actual_size_ > 0 && cur_off + tail_len == actual_size_) {
-          batch.push_back(DiskCachePageCrcVerifier::build_header(
-              pidx, base + p, static_cast<uint32_t>(tail_len)));
-          DiskCachePageCrcVerifier::global_pages_hashed().fetch_add(
-              1, std::memory_order_relaxed);
-        } else {
-          page_crcs_.erase(pidx);
+        const uint64_t pg64 = cur_off / kPg;
+        if (pg64 <= std::numeric_limits<uint32_t>::max()) {
+          const uint32_t pidx = static_cast<uint32_t>(pg64);
+          if (actual_size_ > 0 && cur_off + tail_len == actual_size_) {
+            batch.push_back(DiskCachePageCrcVerifier::build_header(
+                pidx, base + p, static_cast<uint32_t>(tail_len)));
+            DiskCachePageCrcVerifier::global_pages_hashed().fetch_add(
+                1, std::memory_order_relaxed);
+          } else {
+            page_crcs_.erase(pidx);
+          }
         }
         cur_off += tail_len;
       }

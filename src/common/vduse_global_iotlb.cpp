@@ -275,7 +275,21 @@ IotlbRegionPtr GlobalIotlb::fetch_via_kernel_fd(int dev_fd, uint64_t start,
              errno);
     return nullptr;
   }
-  size_t mlen = static_cast<size_t>(ent.last - ent.start + 1);
+  if (ent.last < ent.start) {
+    ::close(mfd);
+    LOG_WARN("VDUSE_IOTLB_GET_FD returned invalid range [`, `]", ent.start,
+             ent.last);
+    return nullptr;
+  }
+  const uint64_t span_m1 = ent.last - ent.start;
+  if (span_m1 == std::numeric_limits<uint64_t>::max() ||
+      span_m1 + 1 > (1ULL << 34)) {
+    ::close(mfd);
+    LOG_WARN("VDUSE_IOTLB_GET_FD returned oversized range [`, `]", ent.start,
+             ent.last);
+    return nullptr;
+  }
+  size_t mlen = static_cast<size_t>(span_m1 + 1);
   int prot = 0;
   if (ent.perm & kVdusePermRo) prot |= PROT_READ;
   if (ent.perm & kVdusePermWo) prot |= PROT_WRITE;
@@ -402,10 +416,14 @@ void GlobalIotlb::deregister_umem(uint64_t dev_id, int dev_fd) {
   for (const auto &r : umems) {
     if (dev_fd >= 0) {
       VduseIovaUmemUapi umem{};
-      umem.uaddr = reinterpret_cast<uint64_t>(r->host_va);
+      // Linux kernel vduse_dev_dereg_umem() mandates umem.uaddr == 0 (otherwise -EINVAL).
+      umem.uaddr = 0;
       umem.iova = r->start;
       umem.size = r->len;
-      (void)::ioctl(dev_fd, kIoctlVduseIotlbDeregUmem, &umem);
+      if (::ioctl(dev_fd, kIoctlVduseIotlbDeregUmem, &umem) < 0) {
+        LOG_WARN("VDUSE_IOTLB_DEREG_UMEM failed iova=` size=`: errno=`",
+                 umem.iova, umem.size, errno);
+      }
     }
     umem_bytes_.fetch_sub(r->len, std::memory_order_relaxed);
   }
@@ -609,6 +627,43 @@ size_t GlobalIotlb::device_region_count(uint64_t dev_id) const {
   std::lock_guard<std::mutex> lk(tbl->write_mu);
   const auto *cur = tbl->active_snap.load(std::memory_order_relaxed);
   return cur ? cur->regions.size() : 0;
+}
+
+std::vector<GlobalIotlb::ExportedMmapRegion> GlobalIotlb::export_mmap(
+    uint64_t dev_id) const {
+  std::vector<ExportedMmapRegion> out;
+  std::shared_ptr<DeviceTable> pin;
+  DeviceTable *tbl = find_table_fast(dev_id, &pin);
+  if (!tbl) return out;
+  const uint64_t ver = snapshot_swaps_.load(std::memory_order_acquire);
+  auto collect = [&](const RegionSnapshot *snap) {
+    if (!snap) return;
+    out.reserve(snap->regions.size());
+    for (const auto &r : snap->regions) {
+      if (!r || !r->host_va) continue;
+      ExportedMmapRegion desc;
+      desc.iova_start = r->start;
+      desc.iova_last = r->last;
+      desc.host_addr = r->host_va;
+      // Export the exact accessible IOVA span starting at host_va (not mmap_len,
+      // which includes the leading sub-page alignment delta and would overrun).
+      desc.len = (r->last >= r->start)
+                     ? static_cast<size_t>(r->last - r->start + 1)
+                     : r->len;
+      desc.perm = r->perm;
+      desc.is_umem = r->is_umem;
+      desc.version = ver;
+      out.push_back(desc);
+    }
+  };
+  EbrReadGuard ebr;
+  if (ebr.is_lockless()) {
+    collect(tbl->active_snap.load(std::memory_order_acquire));
+    return out;
+  }
+  std::lock_guard<std::mutex> lk(tbl->write_mu);
+  collect(tbl->active_snap.load(std::memory_order_relaxed));
+  return out;
 }
 
 }  // namespace virtiofs

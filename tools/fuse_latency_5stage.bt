@@ -1,9 +1,12 @@
 #!/usr/bin/env bpftrace
 /*
- * P8-3: ByteFuse-style 5-Stage Linux 7.3+ FUSE Kernel Latency & Hang Tracer
+ * P8-3 + P77 (G71-P1-35): ByteFuse-style 5-Stage Linux 6.x / 7.3+ FUSE Kernel
+ * Latency & Hang Tracer.
  *
- * Traces kernel FUSE request lifecycle stages:
- *   1. start  -> init   : VFS enters FUSE & initializes fuse_req
+ * Traces kernel FUSE request lifecycle stages keyed by `struct fuse_req *`
+ * pointer (NOT caller TID, so daemon worker threads handling `/dev/fuse` and
+ * `io_uring` completions always correlate back to the originating request):
+ *   1. start  -> init   : VFS enters FUSE & allocates `struct fuse_req *`
  *   2. init   -> issue  : Request queued waiting for daemon (/dev/fuse or io_uring)
  *   3. issue  -> finish : Daemon userspace + S3/RustFS RPC execution
  *   4. finish -> end    : Kernel wake-up & reply completion back to caller
@@ -13,53 +16,154 @@
  */
 
 BEGIN {
-    printf("Tracing 5-stage FUSE kernel latency (Ctrl-C to dump histograms)...\n");
+    printf("Tracing 5-stage FUSE kernel latency keyed by struct fuse_req* (Ctrl-C to dump histograms)...\n");
 }
 
 kprobe:fuse_get_req {
-    @t_start[tid] = nsecs;
+    @t_alloc[tid] = nsecs;
 }
 
-kprobe:fuse_dev_do_read,
-kprobe:fuse_uring_queue_fuse_req,
-kprobe:fuse_uring_queue_bq_req {
-    @t_issue[tid] = nsecs;
-    if (@t_start[tid]) {
-        @queue_wait_us = hist((nsecs - @t_start[tid]) / 1000);
+kretprobe:fuse_get_req {
+    $req = (uint64)retval;
+    $now = nsecs;
+    /* Filter out NULL / ERR_PTR(-errno) returns. */
+    if ($req != 0 && $req < 0xfffffffffffff000) {
+        if (@t_alloc[tid]) {
+            @t_start[$req] = @t_alloc[tid];
+            if ($now >= @t_alloc[tid]) {
+                @alloc_init_us = hist(($now - @t_alloc[tid]) / 1000);
+            }
+            delete(@t_alloc[tid]);
+        } else {
+            @t_start[$req] = $now;
+        }
+        @t_init[$req] = $now;
+    } else {
+        delete(@t_alloc[tid]);
     }
 }
 
+/* Stage 2: Request dispatched to daemon via /dev/fuse send or io_uring queue. */
+kprobe:__fuse_request_send {
+    $req = (uint64)arg0;
+    $now = nsecs;
+    if ($req != 0) {
+        if (@t_start[$req] == 0) {
+            @t_start[$req] = $now;
+        }
+        @t_issue[$req] = $now;
+        if (@t_init[$req] && $now >= @t_init[$req]) {
+            @queue_wait_us = hist(($now - @t_init[$req]) / 1000);
+        }
+    }
+}
+
+kprobe:fuse_uring_queue_fuse_req {
+    $req = (uint64)arg1;
+    $now = nsecs;
+    if ($req != 0) {
+        if (@t_start[$req] == 0) {
+            @t_start[$req] = $now;
+        }
+        @t_issue[$req] = $now;
+        if (@t_init[$req] && $now >= @t_init[$req]) {
+            @queue_wait_us = hist(($now - @t_init[$req]) / 1000);
+        }
+    }
+}
+
+kprobe:fuse_uring_queue_bq_req {
+    $req = (uint64)arg0;
+    $now = nsecs;
+    if ($req != 0) {
+        if (@t_start[$req] == 0) {
+            @t_start[$req] = $now;
+        }
+        @t_issue[$req] = $now;
+        if (@t_init[$req] && $now >= @t_init[$req]) {
+            @queue_wait_us = hist(($now - @t_init[$req]) / 1000);
+        }
+    }
+}
+
+kprobe:fuse_dev_do_read {
+    @dev_read_cnt = count();
+    @t_dev_read[tid] = nsecs;
+}
+
+/* Stage 3 -> 4 bridge: daemon writes reply on `/dev/fuse`, which synchronously
+ * invokes `fuse_request_end(req)` on the same daemon thread. */
 kprobe:fuse_dev_do_write {
-    @t_finish[tid] = nsecs;
+    @t_write_tid[tid] = nsecs;
 }
 
 kprobe:fuse_request_end {
-    $req = arg0;
+    $req = (uint64)arg0;
+    $now = nsecs;
     @req_end_cnt = count();
-    if (@t_issue[tid]) {
-        @daemon_exec_us = hist((nsecs - @t_issue[tid]) / 1000);
-        delete(@t_issue[tid]);
+
+    if (@t_write_tid[tid]) {
+        @t_finish[$req] = @t_write_tid[tid];
+        delete(@t_write_tid[tid]);
     }
-    if (@t_finish[tid]) {
-        @kernel_reply_us = hist((nsecs - @t_finish[tid]) / 1000);
-        delete(@t_finish[tid]);
+
+    if (@t_issue[$req]) {
+        $fin = @t_finish[$req] ? @t_finish[$req] : $now;
+        if ($fin >= @t_issue[$req]) {
+            @daemon_exec_us = hist(($fin - @t_issue[$req]) / 1000);
+        }
+        delete(@t_issue[$req]);
     }
-    if (@t_start[tid]) {
-        @total_fuse_us = hist((nsecs - @t_start[tid]) / 1000);
-        delete(@t_start[tid]);
+    if (@t_finish[$req]) {
+        if ($now >= @t_finish[$req]) {
+            @kernel_reply_us = hist(($now - @t_finish[$req]) / 1000);
+        }
+        delete(@t_finish[$req]);
+    }
+    if (@t_start[$req]) {
+        if ($now >= @t_start[$req]) {
+            @total_fuse_us = hist(($now - @t_start[$req]) / 1000);
+        }
+        delete(@t_start[$req]);
+    }
+    if (@t_init[$req]) {
+        delete(@t_init[$req]);
     }
 }
 
 interval:s:5 {
     printf("--- 5-Stage FUSE Kernel Latency (us) ---\n");
     print(@req_end_cnt);
+    print(@dev_read_cnt);
+    print(@alloc_init_us);
     print(@queue_wait_us);
     print(@daemon_exec_us);
+    print(@kernel_reply_us);
     print(@total_fuse_us);
 }
 
 END {
+    printf("=== Final 5-Stage FUSE Kernel Latency Summary (us) ===\n");
+    print(@req_end_cnt);
+    print(@dev_read_cnt);
+    print(@alloc_init_us);
+    print(@queue_wait_us);
+    print(@daemon_exec_us);
+    print(@kernel_reply_us);
+    print(@total_fuse_us);
+    clear(@t_alloc);
     clear(@t_start);
+    clear(@t_init);
     clear(@t_issue);
+    clear(@t_finish);
+    clear(@t_dev_read);
+    clear(@t_write_tid);
+    clear(@alloc_init_us);
+    clear(@queue_wait_us);
+    clear(@daemon_exec_us);
+    clear(@kernel_reply_us);
+    clear(@total_fuse_us);
+    clear(@req_end_cnt);
+    clear(@dev_read_cnt);
 }
 

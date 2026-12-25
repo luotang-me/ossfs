@@ -22,6 +22,8 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include "disk_probe.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -49,6 +51,7 @@ class StagingFsGuard {
  public:
   static constexpr unsigned long kFuseSuperMagic = 0x65735546UL;
   static constexpr unsigned long kTmpfsSuperMagic = 0x01021994UL;
+  static constexpr unsigned long kRamfsSuperMagic = 0x858458f6UL;
   static constexpr double kDefaultReserveRatio = 0.10;
 
   struct BackingFsProbe {
@@ -132,7 +135,41 @@ class StagingFsGuard {
     std::string exe(buf, static_cast<size_t>(n));
     size_t slash = exe.rfind('/');
     if (slash == std::string::npos || slash == 0) return {};
-    return exe.substr(0, slash);
+    std::string bin_dir = exe.substr(0, slash);
+    // P66 (G63-P0-33): When installed under a dedicated deploy tree such as
+    // `<deploy_root>/bin/ossfs2`, protect the entire `<deploy_root>` (not just
+    // `/bin`), while avoiding over-broadly protecting `/` or `/usr`.
+    size_t pslash = bin_dir.rfind('/');
+    if (pslash != std::string::npos && pslash > 0) {
+      std::string leaf = bin_dir.substr(pslash + 1);
+      std::string parent = bin_dir.substr(0, pslash);
+      if ((leaf == "bin" || leaf == "sbin") && parent != "/usr" &&
+          parent != "/usr/local" && parent != "/") {
+        return parent;
+      }
+    }
+    return bin_dir;
+  }
+
+  static bool is_forbidden_system_dir(std::string_view dir_path) {
+    auto phys = canonicalize_for_overlap_checked(dir_path);
+    if (!phys.has_value()) return true;
+    const std::string &p = *phys;
+    static const char *const kBlacklist[] = {
+        "/",     "/bin",  "/sbin", "/lib",  "/lib64",
+        "/usr",  "/etc",  "/proc", "/sys",  "/dev",
+        "/boot", "/root", "/run/systemd",
+    };
+    for (const char *blk : kBlacklist) {
+      std::string_view b(blk);
+      if (p == b) return true;
+      if (b != "/" && p.size() > b.size() &&
+          p.compare(0, b.size(), b) == 0 && p[b.size()] == '/') {
+        // Allow `/usr/local/var` or `/usr/tmp`? Reject all of /etc,/proc,/sys,/dev,/boot,/bin,/sbin,/lib,/lib64,/root,/run/systemd and bare /usr.
+        if (b != "/usr") return true;
+      }
+    }
+    return false;
   }
 
   static bool validate_probe(const BackingFsProbe &probe,
@@ -141,6 +178,13 @@ class StagingFsGuard {
                              std::string_view install_dir,
                              bool reject_unbounded_tmpfs,
                              std::string *err_out = nullptr) {
+    if (is_forbidden_system_dir(dir_path)) {
+      if (err_out) {
+        *err_out = "staging directory " + std::string(dir_path) +
+                   " resides in a forbidden system directory";
+      }
+      return false;
+    }
     if (!mountpoint.empty() && paths_overlap(dir_path, mountpoint)) {
       if (err_out) {
         *err_out = "staging directory " + std::string(dir_path) +
@@ -160,6 +204,15 @@ class StagingFsGuard {
       if (err_out) {
         *err_out = "staging directory " + std::string(dir_path) +
                    " must not reside on a FUSE filesystem (FUSE_SUPER_MAGIC)";
+      }
+      return false;
+    }
+    if (reject_unbounded_tmpfs && probe.fs_magic == kRamfsSuperMagic) {
+      // P76 (G71-P1-25): ramfs has no size cap and cannot be bounded with
+      // `size=`; always reject when unbounded memory filesystems are disallowed.
+      if (err_out) {
+        *err_out = "staging directory " + std::string(dir_path) +
+                   " resides on unbounded ramfs (RAMFS_MAGIC); use local disk";
       }
       return false;
     }
@@ -206,9 +259,11 @@ class StagingFsGuard {
       if (err_out) *err_out = "empty staging directory path";
       return false;
     }
-    std::string canon = canonicalize_for_overlap(dir_path);
-    if (canon.empty() || canon == "/") {
-      if (err_out) *err_out = "staging directory cannot be root '/' or invalid";
+    auto canon_opt = canonicalize_for_overlap_checked(dir_path);
+    if (!canon_opt.has_value() || canon_opt->empty() || *canon_opt == "/") {
+      if (err_out) {
+        *err_out = "staging directory canonicalization failed or is root '/'";
+      }
       return false;
     }
     int fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -235,6 +290,65 @@ class StagingFsGuard {
         install_dir.empty() ? detect_install_dir() : install_dir;
     return validate_probe(p, dir_path, mountpoint, eff_install,
                           reject_unbounded_tmpfs, err_out);
+  }
+
+  // P77 (G71-P1-34): Local runtime directory installation-root admission guard
+  // (inspired by ByteFuse local-runtime-directory-guard.md). Resolves symlinked
+  // ancestor components even for non-existent leaf directories and rejects
+  // runtime paths under `/usr/local/bin`, `/usr/local/lib/ossfs2`,
+  // `/usr/local/share/ossfs2`, auto-detected install dir, or explicit
+  // `install_root`.
+  static bool validate_runtime_dir_not_under_install_root(
+      const std::string &runtime_dir, const std::string &install_root = "",
+      std::string *err_out = nullptr) {
+    if (runtime_dir.empty()) {
+      if (err_out) *err_out = "empty runtime directory path";
+      return false;
+    }
+    auto resolved = canonicalize_for_overlap_checked(runtime_dir);
+    if (!resolved.has_value() || resolved->empty() || *resolved == "/") {
+      if (err_out) {
+        *err_out = "runtime directory canonicalization failed or is root '/': " +
+                   runtime_dir;
+      }
+      return false;
+    }
+    static const char *const kDefaultInstallPrefixes[] = {
+        "/usr/local/bin",
+        "/usr/local/lib/ossfs2",
+        "/usr/local/share/ossfs2",
+    };
+    for (const char *pfx : kDefaultInstallPrefixes) {
+      if (paths_overlap(*resolved, pfx) || paths_overlap(runtime_dir, pfx)) {
+        if (err_out) {
+          *err_out = "runtime directory " + runtime_dir +
+                     " resolves under protected install prefix " + pfx;
+        }
+        return false;
+      }
+    }
+    if (!install_root.empty()) {
+      if (paths_overlap(*resolved, install_root) ||
+          paths_overlap(runtime_dir, install_root)) {
+        if (err_out) {
+          *err_out = "runtime directory " + runtime_dir +
+                     " resolves under install_root " + install_root;
+        }
+        return false;
+      }
+    } else {
+      const std::string detected = detect_install_dir();
+      if (!detected.empty() &&
+          (paths_overlap(*resolved, detected) ||
+           paths_overlap(runtime_dir, detected))) {
+        if (err_out) {
+          *err_out = "runtime directory " + runtime_dir +
+                     " resolves under detected install directory " + detected;
+        }
+        return false;
+      }
+    }
+    return true;
   }
 
   // P30 (P1): Detect `(st_dev, domain)` budget conflicts when multiple mounts
@@ -272,10 +386,21 @@ class StagingFsGuard {
     const uint64_t eff_part =
         std::max<uint64_t>(part_size, 4ULL * 1024 * 1024);
     const double clamped_res = std::clamp(reserve_ratio, 0.0, 0.90);
+    // P58 (N-P1-06): Unknown-topology fallback ceiling (10 GiB) when
+    // total_bytes == 0, and 50% capacity ceiling (`total_bytes / 2`) per host
+    // so auto-staging never crowds out host OS / container disk headroom.
+    constexpr uint64_t kUnknownTopologyCeilingBytes = 10ULL * 1024 * 1024 * 1024;
+    if (total_bytes == 0) {
+      const uint64_t capped_avail =
+          std::min<uint64_t>(avail_bytes, kUnknownTopologyCeilingBytes);
+      const uint64_t per_m = capped_avail / eff_mounts;
+      return (per_m / eff_part) * eff_part;
+    }
     const uint64_t reserve =
         static_cast<uint64_t>(static_cast<double>(total_bytes) * clamped_res);
     if (avail_bytes <= reserve) return 0;
-    const uint64_t usable = avail_bytes - reserve;
+    const uint64_t usable = std::min<uint64_t>(avail_bytes - reserve,
+                                               total_bytes / 2ULL);
     uint64_t per_mount = usable / eff_mounts;
     if (eff_mounts > 2) {
       unsigned __int128 boosted =
@@ -289,15 +414,37 @@ class StagingFsGuard {
   static uint64_t reconfigure_auto_quota_shares(
       const std::string &dir_path, uint32_t active_mount_count,
       uint64_t part_size, double reserve_ratio = kDefaultReserveRatio) {
-    struct statvfs sv {};
-    if (dir_path.empty() || ::statvfs(dir_path.c_str(), &sv) != 0) return 0;
-    const uint64_t fr = sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize;
-    return compute_auto_staging_quota(
-        saturating_mul_u64(static_cast<uint64_t>(sv.f_blocks), fr),
-        saturating_mul_u64(static_cast<uint64_t>(sv.f_bavail), fr),
-        active_mount_count, part_size, reserve_ratio);
+    if (dir_path.empty()) return 0;
+    const uint64_t eff_mounts = std::max<uint64_t>(1, active_mount_count);
+    const uint64_t eff_part =
+        std::max<uint64_t>(part_size, 4ULL * 1024 * 1024);
+    // P68 (G63-P1-06): Never return 0 (which callers treat as UNBOUNDED!) on
+    // probe timeout/failure or `avail <= reserve`; return a conservative
+    // bounded fallback (10 GiB / mounts, floor 1 part) so staging stays bounded.
+    constexpr uint64_t kConservativeFallbackPoolBytes =
+        10ULL * 1024 * 1024 * 1024;
+    auto fallback_share = [&]() -> uint64_t {
+      uint64_t per_m = kConservativeFallbackPoolBytes / eff_mounts;
+      uint64_t aligned = (per_m / eff_part) * eff_part;
+      return std::max<uint64_t>(eff_part, aligned);
+    };
+    // P57 (N-P0-10): Probe via isolated DiskQuotaProbeService instead of
+    // blocking the caller thread on synchronous ::statvfs().
+    auto pr = DiskQuotaProbeService::global().probe(dir_path);
+    if (pr.abnormal && pr.total_bytes == 0) return fallback_share();
+    uint64_t q = compute_auto_staging_quota(pr.total_bytes, pr.avail_bytes,
+                                            active_mount_count, part_size,
+                                            reserve_ratio);
+    return (q > 0) ? q : eff_part;
   }
 };
+
+inline bool validate_runtime_dir_not_under_install_root(
+    const std::string &runtime_dir, const std::string &install_root = "",
+    std::string *err_out = nullptr) {
+  return StagingFsGuard::validate_runtime_dir_not_under_install_root(
+      runtime_dir, install_root, err_out);
+}
 
 class DiskMonitor {
  public:
@@ -360,13 +507,15 @@ class DiskMonitor {
   }
 
   bool sample_path(const std::string &dir_path, Snapshot *out = nullptr) {
-    struct statvfs sv {};
-    if (dir_path.empty() || ::statvfs(dir_path.c_str(), &sv) != 0) return false;
-    const uint64_t fr = sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize;
-    Snapshot s = update_from_values(
-        dir_path, static_cast<uint64_t>(sv.f_blocks) * fr,
-        static_cast<uint64_t>(sv.f_bavail) * fr,
-        static_cast<uint64_t>(sv.f_files), static_cast<uint64_t>(sv.f_favail));
+    if (dir_path.empty()) return false;
+    // P57 (N-P0-10): Route disk monitoring through isolated probe worker so a
+    // hung mount cannot freeze maintenance or FUSE threads.
+    auto pr = DiskQuotaProbeService::global().probe(dir_path);
+    if (pr.abnormal && pr.total_bytes == 0) return false;
+    // P68 (G63-P1-06): Pass real probed `pr.total_inodes` so inode-exhaustion
+    // alerts actually fire instead of silently dividing by 0!
+    Snapshot s = update_from_values(dir_path, pr.total_bytes, pr.avail_bytes,
+                                    pr.total_inodes, pr.avail_inodes);
     if (out) *out = s;
     return true;
   }

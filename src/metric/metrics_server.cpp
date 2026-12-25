@@ -41,11 +41,14 @@
 #include "common/bandwidth_governor.h"
 #include "common/build_version.h"
 #include "common/cgroup_mem.h"
+#include "common/ebpf_fuse_tracer.h"
 #include "common/jemalloc_helper.h"
 #include "common/logger.h"
 #include "common/mount_manager.h"
+#include "common/mountpoint_qos.h"
 #include "common/op_amplification.h"
 #include "common/op_hang_monitor.h"
+#include "common/ops_self_heal.h"
 #include "common/pool_monitor.h"
 #include "common/request_cpu_scope.h"
 #include "common/sharded_histogram.h"
@@ -68,13 +71,29 @@ void flush_fuse_op_series_to_ttl_registry(MetricSeriesTtlRegistry &ttl_reg);
 
 struct ExtraProviderRegistry {
   std::mutex mu;
+  std::condition_variable cv;
   std::atomic<uint64_t> next_id{1};
   std::unordered_map<uint64_t, std::function<void(std::string &)>> providers;
+  std::unordered_map<uint64_t, uint32_t> active_calls;
 };
 
 ExtraProviderRegistry &extra_registry() {
   static ExtraProviderRegistry reg;
   return reg;
+}
+
+struct MetricsScrapeCacheState {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool collecting = false;
+  uint64_t cache_gen = 0;
+  std::string cached_body;
+  uint64_t cached_at_ms = 0;
+};
+
+MetricsScrapeCacheState &metrics_scrape_cache() {
+  static MetricsScrapeCacheState st;
+  return st;
 }
 
 struct VirtioTelemetryRegistry {
@@ -619,6 +638,121 @@ void append_p17_p21_metrics(std::string &output) {
            "Disk inode low-water alerts triggered by DiskMonitor.",
            dm.inode_alerts);
 
+  // 10. P51 (W14 / P1-34) + P69 (G63-P1-20): SharedStagingQuota telemetry
+  // export validated against compile-time `kStagingQuotaTags` schema.
+  {
+    auto sq = MountInstanceManager::global().shared_quota().snapshot();
+    const auto q_schema =
+        MetricTagSchemaFor("ossfs2_shared_staging_quota_bytes");
+    auto q_used_tags = q_schema.format_prometheus_tags(
+        {{"mount_id", "all"}, {"tier", "used"}});
+    auto q_limit_tags = q_schema.format_prometheus_tags(
+        {{"mount_id", "all"}, {"tier", "limit"}});
+    output +=
+        "# HELP ossfs2_shared_staging_quota_bytes Schema-validated shared staging quota bytes.\n"
+        "# TYPE ossfs2_shared_staging_quota_bytes gauge\n";
+    output += "ossfs2_shared_staging_quota_bytes" + q_used_tags + " " +
+              std::to_string(sq.total_used_bytes) + "\n";
+    output += "ossfs2_shared_staging_quota_bytes" + q_limit_tags + " " +
+              std::to_string(sq.total_limit_bytes) + "\n";
+    emit_u64("ossfs2_shared_staging_quota_limit_bytes", "gauge",
+             "Configured SharedStagingQuota total limit bytes.",
+             sq.total_limit_bytes);
+    emit_u64("ossfs2_shared_staging_quota_used_bytes", "gauge",
+             "Used bytes in SharedStagingQuota.", sq.total_used_bytes);
+    emit_u64("ossfs2_shared_staging_quota_orphan_bytes", "gauge",
+             "Orphaned bytes pending cleanup in SharedStagingQuota.",
+             sq.orphan_bytes);
+    emit_u64("ossfs2_shared_staging_quota_active_mounts", "gauge",
+             "Active mounts participating in SharedStagingQuota.",
+             sq.active_mounts);
+    emit_u64("ossfs2_shared_staging_quota_waiting_callers", "gauge",
+             "Synchronous callers waiting on SharedStagingQuota.",
+             sq.waiting_callers);
+    emit_u64("ossfs2_shared_staging_quota_pressure_active", "gauge",
+             "1 when SharedStagingQuota high-watermark hysteresis is active.",
+             sq.pressure_active ? 1ULL : 0ULL);
+    emit_u64("ossfs2_shared_staging_quota_clean_evicted_bytes_total", "counter",
+             "Total clean staging bytes evicted under quota pressure.",
+             sq.clean_evicted_bytes);
+    emit_u64("ossfs2_shared_staging_quota_dirty_evicted_bytes_total", "counter",
+             "Total dirty staging bytes flushed/evicted under quota pressure.",
+             sq.dirty_evicted_bytes);
+    emit_u64("ossfs2_shared_staging_quota_fair_tier_defers_total", "counter",
+             "Fair-share tier deferrals in SharedStagingQuota.",
+             sq.fair_tier_defers);
+    emit_u64("ossfs2_shared_staging_quota_exhausted_failures_total", "counter",
+             "Total ENOSPC quota-exhausted failures in SharedStagingQuota.",
+             sq.exhausted_failures);
+    emit_u64("ossfs2_shared_staging_quota_waiter_wakeups_total", "counter",
+             "Total waiter wakeups delivered by SharedStagingQuota.",
+             sq.waiter_wakeups);
+    emit_u64("ossfs2_shared_staging_quota_grant_round", "counter",
+             "Monotonic fair-stride grant round in SharedStagingQuota.",
+             sq.grant_round);
+    emit_u64("ossfs2_shared_staging_quota_sync_line_jump_defers_total",
+             "counter",
+             "Sync line-jump deferrals protecting queued async waiters.",
+             sq.sync_line_jump_defers);
+    emit_u64("ossfs2_shared_staging_quota_competing_mounts", "gauge",
+             "Number of actively competing mounts in SharedStagingQuota.",
+             sq.competing_mounts);
+    emit_u64("ossfs2_shared_staging_quota_async_waiting_callers", "gauge",
+             "Async callers currently queued on SharedStagingQuota.",
+             sq.async_waiting_callers);
+  }
+
+  // 11. P51 (W15 / P1-33): Schema-validated QoS & S3 RPC dimension summary
+  // using compile-time `kQosDimTags` and `kS3RpcTags`.
+  {
+    const auto qos_schema = MetricTagSchemaFor("ossfs2_qos_events");
+    const auto s3_schema = MetricTagSchemaFor("ossfs2_s3_rpc_requests");
+    auto qos_tags = qos_schema.format_prometheus_tags(
+        {{"dim", "all"}, {"action", "throttle"}});
+    auto s3_tags = s3_schema.format_prometheus_tags(
+        {{"method", "all"}, {"status", "200"}, {"provider", "s3"}});
+    output +=
+        "# HELP ossfs2_qos_events Schema-validated QoS admission/delay summary\n"
+        "# TYPE ossfs2_qos_events counter\n";
+    output += "ossfs2_qos_events" + qos_tags + " " +
+              std::to_string(
+                  MountpointQosController::global().throttled_ops()) +
+              "\n";
+    output +=
+        "# HELP ossfs2_s3_rpc_requests Schema-validated S3/object RPC request summary by op\n"
+        "# TYPE ossfs2_s3_rpc_requests counter\n";
+    static constexpr const char *kAmpOpNames[] = {
+        "lookup", "getattr", "open", "read", "write", "flush",
+        "create", "unlink", "rename", "readdir", "mkdir", "rmdir"};
+    for (size_t i = 0; i < static_cast<size_t>(AmplifiedOpKind::kCount); ++i) {
+      const auto amp_snap = WindowedOpAmplificationRecorder::global().snapshot(
+          static_cast<AmplifiedOpKind>(i));
+      const char *op_nm = (i < (sizeof(kAmpOpNames) / sizeof(kAmpOpNames[0])))
+                              ? kAmpOpNames[i]
+                              : "other";
+      auto per_op_tags = s3_schema.format_prometheus_tags(
+          {{"method", op_nm}, {"status", "ok"}, {"provider", "s3"}});
+      output += "ossfs2_s3_rpc_requests" + per_op_tags + " " +
+                std::to_string(amp_snap.samples) + "\n";
+    }
+    (void)s3_tags;
+  }
+
+  // 12. P51 (W16 / P1-36): Continuous daemon-mode NativeEbpfFuseCollector
+  // telemetry export so Prometheus alerts in ossfs2-alert-rules.yml fire live.
+  {
+    auto &ebpf = NativeEbpfFuseCollector::global();
+    if (ebpf.active()) {
+      output += ebpf.format_prometheus();
+    } else {
+      NativeEbpfSnapshot idle_snap{};
+      idle_snap.active = false;
+      idle_snap.mode = "inactive";
+      output += NativeEbpfFuseCollector::format_prometheus_from_snapshot(
+          idle_snap);
+    }
+  }
+
   // 10. MetricSeriesTtlRegistry + lock-free per-(op,transport,result) rollup +
   // cgroup oom_kill + Prometheus native histograms
   auto &ttl_reg = global_metrics_ttl_registry();
@@ -626,18 +760,35 @@ void append_p17_p21_metrics(std::string &output) {
   std::vector<std::string> reclaimed_series_keys;
   (void)ttl_reg.reclaim_idle(0, &reclaimed_series_keys);
   auto fuse_hist_snap = metrics_fuse_op_histogram().snapshot();
-  // P34-8: Compute windowed delta P99 since previous scrape (falling back to
-  // cumulative P99 when 0 new samples arrived in the interval).
+  // P34-8 + P58 (N-P1-28): Compute windowed delta P99 on a fixed 5s tumble
+  // cadence so concurrent/multiple Prometheus scrapers NEVER steal each other's
+  // delta window!
   static std::mutex prev_hist_mu;
   static ShardedLatencyHistogram::Snapshot prev_fuse_snap;
+  static uint64_t prev_fuse_window_ms = 0;
+  static uint64_t cached_windowed_fuse_p99 = 0;
   uint64_t windowed_fuse_p99 = fuse_hist_snap.p99_us();
   {
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
     std::lock_guard<std::mutex> hlk(prev_hist_mu);
-    auto delta = fuse_hist_snap.delta_since(prev_fuse_snap);
-    if (delta.total_count > 0) {
-      windowed_fuse_p99 = delta.p99_us();
-      prev_fuse_snap = fuse_hist_snap;
+    if (prev_fuse_window_ms == 0 ||
+        (now_ms >= prev_fuse_window_ms &&
+         (now_ms - prev_fuse_window_ms) >= 5000ULL)) {
+      auto delta = fuse_hist_snap.delta_since(prev_fuse_snap);
+      if (delta.total_count > 0) {
+        cached_windowed_fuse_p99 = delta.p99_us();
+        prev_fuse_snap = fuse_hist_snap;
+      } else {
+        // P76 (G71-P1-27): Idle window with zero new ops exports 0, NOT stale
+        // lifetime p99!
+        cached_windowed_fuse_p99 = 0;
+      }
+      prev_fuse_window_ms = now_ms;
     }
+    windowed_fuse_p99 = cached_windowed_fuse_p99;
   }
   emit_u64("ossfs2_fuse_op_tls_samples_total", "counter",
            "Total real FUSE/VirtioFS op latency samples recorded via TlsSampleRing32.",
@@ -748,6 +899,8 @@ void append_p17_p21_metrics(std::string &output) {
                      ? (static_cast<double>(sqs.total_used_bytes) * 100.0 /
                         static_cast<double>(sqs.total_limit_bytes))
                      : 0.0;
+    // P69 (G63-P1-20): Clamp capacity percentage strictly to [0.0, 100.0].
+    pct = std::clamp(pct, 0.0, 100.0);
     emit_f64("ossfs2_local_part_capacity_usage_percent", "gauge",
              "Shared local staging/part capacity usage percentage.", pct);
   }
@@ -921,6 +1074,15 @@ void append_p17_p21_metrics(std::string &output) {
                   escape_prom_label_value(s.transport) + "\",device=\"" +
                   escape_prom_label_value(s.device) + "\"} " +
                   std::to_string(s.notify_on_empty_enabled ? 1 : 0) + "\n";
+      }
+      output +=
+          "# HELP ossfs2_virtio_snapshot_restored 1 when this virtio transport has restored live-migration snapshot state.\n"
+          "# TYPE ossfs2_virtio_snapshot_restored gauge\n";
+      for (const auto &s : v_snaps) {
+        output += "ossfs2_virtio_snapshot_restored{transport=\"" +
+                  escape_prom_label_value(s.transport) + "\",device=\"" +
+                  escape_prom_label_value(s.device) + "\"} " +
+                  std::to_string(s.snapshot_restored ? 1 : 0) + "\n";
       }
 
       bool any_vq = false;
@@ -1172,6 +1334,33 @@ void flush_fuse_op_series_to_ttl_registry(MetricSeriesTtlRegistry &ttl_reg) {
 }
 }  // namespace
 
+std::atomic<bool> &suppress_low_priority_hist_flag() {
+  static std::atomic<bool> flag{false};
+  return flag;
+}
+std::atomic<bool> &detail_metrics_enabled_flag() {
+  static std::atomic<bool> flag{false};
+  return flag;
+}
+ShardedLatencyHistogram &qos_queue_wait_histogram() {
+  static ShardedLatencyHistogram h;
+  return h;
+}
+ShardedLatencyHistogram &qos_exec_latency_histogram() {
+  static ShardedLatencyHistogram h;
+  return h;
+}
+struct StructuredCounterRegistry {
+  std::mutex mu;
+  std::map<std::string, uint64_t> cd_api_errors;
+  std::map<std::string, uint64_t> cred_refresh_fails;
+  std::map<std::string, uint64_t> pool_alerts;
+};
+StructuredCounterRegistry &structured_counters() {
+  static StructuredCounterRegistry reg;
+  return reg;
+}
+
 std::string escape_prom_label_value(std::string_view raw) {
   std::string out;
   out.reserve(raw.size() + 8);
@@ -1189,6 +1378,204 @@ std::string escape_prom_label_value(std::string_view raw) {
     }
   }
   return out;
+}
+
+std::string sanitize_prom_label_value(std::string_view raw, size_t max_len) {
+  std::string s(raw);
+  for (std::string_view tok : {"request_id=", "req_id=", "trace_id="}) {
+    size_t pos = 0;
+    while ((pos = s.find(tok, pos)) != std::string::npos) {
+      size_t end = pos + tok.size();
+      while (end < s.size() && s[end] != ' ' && s[end] != ',' &&
+             s[end] != ';' && s[end] != '&' && s[end] != ')' &&
+             s[end] != ']' && s[end] != '"') {
+        ++end;
+      }
+      s.replace(pos, end - pos, std::string(tok) + "<redacted>");
+      pos += tok.size() + 10;
+    }
+  }
+  if (max_len > 0 && s.size() > max_len) {
+    s.resize(max_len);
+  }
+  return escape_prom_label_value(s);
+}
+
+std::string strip_url_query_params(std::string_view url) {
+  size_t q = url.find('?');
+  size_t frag = url.find('#');
+  size_t cut = std::min(q, frag);
+  if (cut == std::string_view::npos) return std::string(url);
+  return std::string(url.substr(0, cut));
+}
+
+static std::atomic<uint64_t> g_alias_policy_id_seq{1};
+
+BoundedAliasTagPolicy::BoundedAliasTagPolicy(size_t max_slots)
+    : max_slots_(max_slots > 0 ? max_slots : 1),
+      policy_id_(g_alias_policy_id_seq.fetch_add(1, std::memory_order_relaxed)),
+      slot_in_use_(max_slots_, false) {
+  auto init = std::make_shared<Snapshot>();
+  init->gen = 1;
+  std::atomic_store_explicit(&snap_, std::shared_ptr<const Snapshot>(init),
+                             std::memory_order_release);
+}
+
+void BoundedAliasTagPolicy::publish_snapshot_locked() {
+  auto next = std::make_shared<Snapshot>();
+  next->gen = gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  next->static_override = static_override_;
+  for (const auto &kv : active_) {
+    next->raw_to_alias.emplace(kv.first, kv.second.alias);
+  }
+  std::atomic_store_explicit(&snap_, std::shared_ptr<const Snapshot>(next),
+                             std::memory_order_release);
+}
+
+void BoundedAliasTagPolicy::set_static_override(std::string constant_val) {
+  std::lock_guard<std::mutex> lk(mu_);
+  static_override_ = std::move(constant_val);
+  publish_snapshot_locked();
+}
+
+void BoundedAliasTagPolicy::clear_static_override() {
+  std::lock_guard<std::mutex> lk(mu_);
+  static_override_.clear();
+  publish_snapshot_locked();
+}
+
+std::string BoundedAliasTagPolicy::acquire(std::string_view raw_key) {
+  std::lock_guard<std::mutex> lk(mu_);
+  // P76 (G71-P1-27): Always maintain slot mapping even while `static_override_`
+  // is active so clearing the override later reveals valid slot aliases instead
+  // of dropping every acquired key into `"__other__"`!
+  auto it = active_.find(raw_key);
+  if (it != active_.end()) {
+    it->second.ref_count++;
+    return !static_override_.empty() ? static_override_ : it->second.alias;
+  }
+  for (size_t i = 0; i < slot_in_use_.size(); ++i) {
+    if (!slot_in_use_[i]) {
+      slot_in_use_[i] = true;
+      SlotEntry ent;
+      ent.alias = std::to_string(i);
+      ent.slot_idx = i;
+      ent.ref_count = 1;
+      std::string alias = ent.alias;
+      active_.emplace(std::string(raw_key), std::move(ent));
+      publish_snapshot_locked();
+      return !static_override_.empty() ? static_override_ : alias;
+    }
+  }
+  overflow_count_.fetch_add(1, std::memory_order_relaxed);
+  return !static_override_.empty() ? static_override_ : std::string("__other__");
+}
+
+void BoundedAliasTagPolicy::release(std::string_view raw_key) {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = active_.find(raw_key);
+  if (it == active_.end()) return;
+  if (it->second.ref_count > 1) {
+    it->second.ref_count--;
+    return;
+  }
+  if (it->second.slot_idx < slot_in_use_.size()) {
+    slot_in_use_[it->second.slot_idx] = false;
+  }
+  active_.erase(it);
+  publish_snapshot_locked();
+}
+
+std::string BoundedAliasTagPolicy::resolve(std::string_view raw_key) const {
+  struct TlsCache {
+    uint64_t policy_id = 0;
+    uint64_t gen = 0;
+    std::shared_ptr<const Snapshot> snap;
+  };
+  thread_local TlsCache tls;
+  const uint64_t cur_gen = gen_.load(std::memory_order_acquire);
+  if (tls.policy_id != policy_id_ || tls.gen != cur_gen || !tls.snap) {
+    tls.snap = std::atomic_load_explicit(&snap_, std::memory_order_acquire);
+    tls.policy_id = policy_id_;
+    tls.gen = tls.snap ? tls.snap->gen : cur_gen;
+  }
+  if (!tls.snap) return "__other__";
+  if (!tls.snap->static_override.empty()) return tls.snap->static_override;
+  auto it = tls.snap->raw_to_alias.find(raw_key);
+  if (it != tls.snap->raw_to_alias.end()) return it->second;
+  return "__other__";
+}
+
+size_t BoundedAliasTagPolicy::active_slots() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return active_.size();
+}
+
+uint64_t BoundedAliasTagPolicy::overflow_count() const {
+  return overflow_count_.load(std::memory_order_relaxed);
+}
+
+void set_suppress_low_priority_histograms(bool suppress) {
+  suppress_low_priority_hist_flag().store(suppress, std::memory_order_release);
+}
+
+bool suppress_low_priority_histograms() {
+  return suppress_low_priority_hist_flag().load(std::memory_order_acquire);
+}
+
+void set_detail_metrics_enabled(bool enabled) {
+  detail_metrics_enabled_flag().store(enabled, std::memory_order_release);
+}
+
+bool detail_metrics_enabled() {
+  return detail_metrics_enabled_flag().load(std::memory_order_acquire);
+}
+
+void record_qos_queue_wait_us(uint64_t wait_us) {
+  qos_queue_wait_histogram().record(wait_us);
+}
+
+void record_qos_exec_latency_us(uint64_t exec_us) {
+  qos_exec_latency_histogram().record(exec_us);
+}
+
+void record_cd_api_error(const char *op, int http_status,
+                         const char *inner_code, const char *mount_ctx) {
+  auto &reg = structured_counters();
+  std::string key = "op=\"" + sanitize_prom_label_value(op ? op : "unknown", 64) +
+                    "\",http_status=\"" + std::to_string(http_status) +
+                    "\",inner_code=\"" +
+                    sanitize_prom_label_value(
+                        (inner_code && *inner_code) ? inner_code : "none", 64) +
+                    "\"";
+  if (detail_metrics_enabled() && mount_ctx && *mount_ctx) {
+    key += ",__mount_context=\"" + sanitize_prom_label_value(mount_ctx, 64) +
+           "\"";
+  }
+  std::lock_guard<std::mutex> lk(reg.mu);
+  if (reg.cd_api_errors.size() < 256 || reg.cd_api_errors.count(key)) {
+    reg.cd_api_errors[key]++;
+  }
+}
+
+void record_cred_refresh_fail(const char *provider) {
+  auto &reg = structured_counters();
+  std::string k = sanitize_prom_label_value(
+      (provider && *provider) ? provider : "unknown", 64);
+  std::lock_guard<std::mutex> lk(reg.mu);
+  if (reg.cred_refresh_fails.size() < 64 || reg.cred_refresh_fails.count(k)) {
+    reg.cred_refresh_fails[k]++;
+  }
+}
+
+void record_pool_alert(const char *reason) {
+  auto &reg = structured_counters();
+  std::string k = sanitize_prom_label_value(
+      (reason && *reason) ? reason : "unknown", 64);
+  std::lock_guard<std::mutex> lk(reg.mu);
+  if (reg.pool_alerts.size() < 64 || reg.pool_alerts.count(k)) {
+    reg.pool_alerts[k]++;
+  }
 }
 
 std::string DynamicCardinalityGuard::fold(std::string_view value) {
@@ -1297,33 +1684,50 @@ uint64_t register_extra_metrics_provider(
     std::function<void(std::string &)> provider) {
   auto &reg = extra_registry();
   uint64_t id = reg.next_id.fetch_add(1, std::memory_order_relaxed);
-  std::lock_guard<std::mutex> lk(reg.mu);
-  reg.providers[id] = std::move(provider);
+  {
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.providers[id] = std::move(provider);
+  }
+  // P69 (G63-P1-20): Immediately invalidate cached scrape text so newly
+  // registered providers are visible on the very next /metrics request.
+  invalidate_prometheus_metrics_cache();
   return id;
 }
 
 void unregister_extra_metrics_provider(uint64_t id) {
   if (id == 0) return;
   auto &reg = extra_registry();
-  std::lock_guard<std::mutex> lk(reg.mu);
-  reg.providers.erase(id);
+  {
+    std::unique_lock<std::mutex> lk(reg.mu);
+    reg.providers.erase(id);
+    // P49 (P0-A28): Drain in-flight collect_metrics() callbacks for `id`
+    // before returning so callers destroying `this` cannot hit UAF.
+    reg.cv.wait(lk, [&]() { return reg.active_calls.count(id) == 0; });
+  }
+  invalidate_prometheus_metrics_cache();
 }
 
 uint64_t register_virtio_telemetry_provider(VirtioTelemetryProvider provider) {
   if (!provider) return 0;
   auto &reg = virtio_telemetry_registry();
   uint64_t id = reg.next_id.fetch_add(1, std::memory_order_relaxed);
-  std::lock_guard<std::mutex> lk(reg.mu);
-  reg.providers[id] = std::move(provider);
+  {
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.providers[id] = std::move(provider);
+  }
+  invalidate_prometheus_metrics_cache();
   return id;
 }
 
 void unregister_virtio_telemetry_provider(uint64_t id) {
   if (id == 0) return;
   auto &reg = virtio_telemetry_registry();
-  std::unique_lock<std::mutex> lk(reg.mu);
-  reg.providers.erase(id);
-  reg.cv.wait(lk, [&]() { return reg.active_calls.count(id) == 0; });
+  {
+    std::unique_lock<std::mutex> lk(reg.mu);
+    reg.providers.erase(id);
+    reg.cv.wait(lk, [&]() { return reg.active_calls.count(id) == 0; });
+  }
+  invalidate_prometheus_metrics_cache();
 }
 
 enum PrometheusMetrics {
@@ -1380,18 +1784,145 @@ static int collect_metrics(std::string &output) {
   // P22 (P2-1): Export full P17-P21 subsystem counters & gauges.
   append_p17_p21_metrics(output);
 
-  // Append live runtime gauges from registered extra providers (e.g. CloudDrive).
-  std::vector<std::function<void(std::string &)>> snapshot;
+  // Append live runtime gauges from registered extra providers (e.g. CloudDrive)
+  // while pinning active_calls[id] so concurrent unregister drains safely.
+  std::vector<std::pair<uint64_t, std::function<void(std::string &)>>> snapshot;
   {
     auto &reg = extra_registry();
     std::lock_guard<std::mutex> lk(reg.mu);
     snapshot.reserve(reg.providers.size());
     for (const auto &kv : reg.providers) {
-      if (kv.second) snapshot.push_back(kv.second);
+      if (kv.second) {
+        reg.active_calls[kv.first]++;
+        snapshot.emplace_back(kv.first, kv.second);
+      }
     }
   }
-  for (const auto &fn : snapshot) {
-    fn(output);
+  for (const auto &entry : snapshot) {
+    try {
+      entry.second(output);
+    } catch (...) {
+    }
+    auto &reg = extra_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    auto it = reg.active_calls.find(entry.first);
+    if (it != reg.active_calls.end()) {
+      if (it->second <= 1) {
+        reg.active_calls.erase(it);
+      } else {
+        it->second--;
+      }
+    }
+    reg.cv.notify_all();
+  }
+
+  // P55 (P1-32 / P1-33) + P69 (G63-P1-20): Always-on QoS queue vs exec latency
+  // summary (suppress_low_priority_histograms only suppresses extra tail quantiles,
+  // NEVER deleting the core QoS summary!).
+  {
+    const bool suppress_extra = suppress_low_priority_histograms();
+    auto emit_simple_hist = [&](const char *name, const char *help,
+                                const ShardedLatencyHistogram::Snapshot &s) {
+      output += "# HELP ";
+      output += name;
+      output += " ";
+      output += help;
+      output += "\n# TYPE ";
+      output += name;
+      output += " summary\n";
+      output += name;
+      output += "{quantile=\"0.5\"} " + std::to_string(s.p50_us()) + "\n";
+      if (!suppress_extra) {
+        output += name;
+        output += "{quantile=\"0.95\"} " +
+                  std::to_string(s.percentile_us(0.95)) + "\n";
+      }
+      output += name;
+      output += "{quantile=\"0.99\"} " + std::to_string(s.p99_us()) + "\n";
+      if (!suppress_extra) {
+        output += name;
+        output += "{quantile=\"0.999\"} " + std::to_string(s.p999_us()) + "\n";
+      }
+      output += name;
+      output += "_sum " + std::to_string(s.sum_us) + "\n";
+      output += name;
+      output += "_count " + std::to_string(s.total_count) + "\n";
+    };
+    emit_simple_hist("ossfs2_qos_queue_wait_us",
+                     "Always-on QoS queue wait latency in microseconds.",
+                     qos_queue_wait_histogram().snapshot());
+    emit_simple_hist("ossfs2_qos_exec_latency_us",
+                     "Always-on QoS backend execution latency in microseconds.",
+                     qos_exec_latency_histogram().snapshot());
+  }
+  // P69 (G63-P1-20): Export process thread-pool accounting gap (OS threads from
+  // /proc/self/status minus active tracked mounts/pools baseline).
+  {
+    uint64_t os_threads = 0;
+    std::ifstream sfs("/proc/self/status");
+    std::string sline;
+    while (std::getline(sfs, sline)) {
+      if (sline.compare(0, 8, "Threads:") == 0) {
+        std::istringstream iss(sline.substr(8));
+        iss >> os_threads;
+        break;
+      }
+    }
+    const uint64_t tracked =
+        1ULL + MountInstanceManager::global().active_mount_count();
+    const uint64_t gap = (os_threads > tracked) ? (os_threads - tracked) : 0ULL;
+    output += "# HELP ossfs2_thread_pool_accounting_gap Difference between OS thread count and tracked mount baseline.\n"
+              "# TYPE ossfs2_thread_pool_accounting_gap gauge\n"
+              "ossfs2_thread_pool_accounting_gap " +
+              std::to_string(gap) + "\n";
+  }
+  {
+    auto &reg = structured_counters();
+    std::map<std::string, uint64_t> api_errs, cred_fails, alerts;
+    {
+      std::lock_guard<std::mutex> lk(reg.mu);
+      api_errs = reg.cd_api_errors;
+      cred_fails = reg.cred_refresh_fails;
+      alerts = reg.pool_alerts;
+    }
+    if (!api_errs.empty()) {
+      output += "# HELP ossfs2_cd_api_errors_total Structured CloudDrive/S3 API errors by op, HTTP status, and inner_code.\n"
+                "# TYPE ossfs2_cd_api_errors_total counter\n";
+      for (const auto &kv : api_errs) {
+        output += "ossfs2_cd_api_errors_total{" + kv.first + "} " +
+                  std::to_string(kv.second) + "\n";
+      }
+    }
+    if (!cred_fails.empty()) {
+      output += "# HELP ossfs2_cred_refresh_fail_total Credential refresh failures by provider.\n"
+                "# TYPE ossfs2_cred_refresh_fail_total counter\n";
+      for (const auto &kv : cred_fails) {
+        output += "ossfs2_cred_refresh_fail_total{provider=\"" + kv.first +
+                  "\"} " + std::to_string(kv.second) + "\n";
+      }
+    }
+    if (!alerts.empty()) {
+      output += "# HELP ossfs2_pool_alert_total Bounded host/pool operational alert events by reason.\n"
+                "# TYPE ossfs2_pool_alert_total counter\n";
+      for (const auto &kv : alerts) {
+        output += "ossfs2_pool_alert_total{reason=\"" + kv.first + "\"} " +
+                  std::to_string(kv.second) + "\n";
+      }
+    }
+  }
+  // P58 (N-P1-02 / N-P1-28): Export SharedCurlPool unavailable counter and
+  // KmodMonitor orphan VDUSE count (excluding active /proc/mounts devices).
+  {
+    auto curl_st = clouddrive::SharedCurlPool::global().stats();
+    output += "# HELP ossfs2_curl_pool_acquire_unavailable_total Total CURL/CURLM acquisition failures in SharedCurlPool.\n"
+              "# TYPE ossfs2_curl_pool_acquire_unavailable_total counter\n"
+              "ossfs2_curl_pool_acquire_unavailable_total " +
+              std::to_string(curl_st.acquire_unavailable_count) + "\n";
+    auto kmod_snap = KmodMonitor::sample();
+    output += "# HELP ossfs2_kmod_orphan_vduse_devices Orphaned /dev/vduse/* devices not backed by active /proc/mounts entries.\n"
+              "# TYPE ossfs2_kmod_orphan_vduse_devices gauge\n"
+              "ossfs2_kmod_orphan_vduse_devices " +
+              std::to_string(kmod_snap.remaining_vduse_num) + "\n";
   }
 
   const uint64_t scrape_us = static_cast<uint64_t>(
@@ -1420,31 +1951,38 @@ std::string format_prometheus_metrics() {
   return out;
 }
 
+void invalidate_prometheus_metrics_cache() {
+  auto &cs = metrics_scrape_cache();
+  std::lock_guard<std::mutex> lk(cs.mu);
+  cs.cache_gen++;
+  cs.cached_body.clear();
+  cs.cached_at_ms = 0;
+}
+
 std::string format_prometheus_metrics_cached(uint64_t ttl_ms) {
   if (ttl_ms == 0) return format_prometheus_metrics();
-  static std::mutex cache_mu;
-  static std::condition_variable cache_cv;
-  static bool collecting = false;
-  static std::string cached_body;
-  static uint64_t cached_at_ms = 0;
+  auto &cs = metrics_scrape_cache();
   auto steady_now_ms = []() -> uint64_t {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
   };
+  uint64_t obs_gen = 0;
   {
-    std::unique_lock<std::mutex> lk(cache_mu);
-    // P34-8: Single-flight scrape guard so concurrent /metrics scrapes wait
-    // for ONE collector instead of triggering N thundering-herd /proc scans.
+    std::unique_lock<std::mutex> lk(cs.mu);
+    // P34-8 + P76 (G71-P1-27): Single-flight scrape guard with generation
+    // fencing so mid-scrape invalidation can NEVER be overwritten by a stale
+    // pre-invalidation snapshot!
     while (true) {
       const uint64_t now_ms = steady_now_ms();
-      if (!cached_body.empty() && now_ms >= cached_at_ms &&
-          (now_ms - cached_at_ms) < ttl_ms) {
-        return cached_body;
+      if (!cs.cached_body.empty() && now_ms >= cs.cached_at_ms &&
+          (now_ms - cs.cached_at_ms) < ttl_ms) {
+        return cs.cached_body;
       }
-      if (!collecting) {
-        collecting = true;
+      if (!cs.collecting) {
+        cs.collecting = true;
+        obs_gen = cs.cache_gen;
         break;
       }
       if (photon::CURRENT != nullptr) {
@@ -1452,7 +1990,7 @@ std::string format_prometheus_metrics_cached(uint64_t ttl_ms) {
         photon::thread_usleep(1000);
         lk.lock();
       } else {
-        cache_cv.wait(lk, [&]() { return !collecting; });
+        cs.cv.wait(lk, [&]() { return !cs.collecting; });
       }
     }
   }
@@ -1461,20 +1999,22 @@ std::string format_prometheus_metrics_cached(uint64_t ttl_ms) {
     collect_metrics(fresh);
   } catch (...) {
     {
-      std::lock_guard<std::mutex> lk(cache_mu);
-      collecting = false;
+      std::lock_guard<std::mutex> lk(cs.mu);
+      cs.collecting = false;
     }
-    cache_cv.notify_all();
+    cs.cv.notify_all();
     throw;
   }
   const uint64_t done_ms = steady_now_ms();
   {
-    std::lock_guard<std::mutex> lk(cache_mu);
-    cached_body = fresh;
-    cached_at_ms = done_ms;
-    collecting = false;
+    std::lock_guard<std::mutex> lk(cs.mu);
+    if (cs.cache_gen == obs_gen) {
+      cs.cached_body = fresh;
+      cs.cached_at_ms = done_ms;
+    }
+    cs.collecting = false;
   }
-  cache_cv.notify_all();
+  cs.cv.notify_all();
   return fresh;
 }
 

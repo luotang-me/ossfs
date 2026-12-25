@@ -230,6 +230,16 @@ class OverwriteRetentionTable {
     return out;
   }
 
+  std::unordered_set<std::string> snapshot_hidden_keys() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::unordered_set<std::string> out;
+    out.reserve(lru_.size());
+    for (const auto &e : lru_) {
+      if (!e.hidden_key.empty()) out.insert(e.hidden_key);
+    }
+    return out;
+  }
+
   size_t size() const {
     std::lock_guard<std::mutex> lk(mu_);
     return lru_.size();
@@ -352,7 +362,27 @@ class UnlinkIntentJournal {
         cols.emplace_back(payload.substr(start, tab - start));
         start = tab + 1;
       }
-      if (cols.size() < 2 || cols[1].empty()) continue;
+      if (cols.size() < 2 || cols[1].empty()) {
+        // P62: Backward-compatible v1 space-delimited PREPARE/COMMIT format
+        // (verified against frozen test/fixtures/recovery/unlink_wal_v1.wal).
+        // Strictly reject lines with trailing garbage/corrupt tokens (e.g.
+        // `crc=deadbeef` without valid `\tCRC=` trailer).
+        if (payload.compare(0, 8, "PREPARE ") == 0 && payload.size() > 8) {
+          std::string_view key_sv = payload.substr(8);
+          if (key_sv.find_first_of(" \t") == std::string_view::npos) {
+            std::string key(key_sv);
+            auto &r = table[key];
+            r.hidden_key = key;
+            r.state = UnlinkIntentState::kPrepared;
+          }
+        } else if (payload.compare(0, 7, "COMMIT ") == 0 && payload.size() > 7) {
+          std::string_view key_sv = payload.substr(7);
+          if (key_sv.find_first_of(" \t") == std::string_view::npos) {
+            table.erase(std::string(key_sv));
+          }
+        }
+        continue;
+      }
       const std::string &op = cols[0];
       const std::string &key = cols[1];
       if (op == "P") {
@@ -421,12 +451,20 @@ class UnlinkIntentJournal {
 
   // Replays the journal and returns all PREPAREd keys that were never COMMITted
   // (excluding quarantined records which require explicit operator/ETag verify).
-  std::vector<std::string> recover_uncommitted() const {
+  // P49 (P0-A04): When `mount_id_filter` is non-empty, returns ONLY records
+  // owned by `mount_id_filter` (or legacy v1 records with empty mount_id) so a
+  // sibling mount sharing `--temp_dir` NEVER deletes another mount's live
+  // hidden objects!
+  std::vector<std::string> recover_uncommitted(
+      std::string_view mount_id_filter = {}) const {
     std::vector<std::string> out;
     for (const auto &r : recover_records()) {
-      if (r.state != UnlinkIntentState::kQuarantined) {
-        out.push_back(r.hidden_key);
+      if (r.state == UnlinkIntentState::kQuarantined) continue;
+      if (!mount_id_filter.empty() && !r.mount_id.empty() &&
+          r.mount_id != mount_id_filter) {
+        continue;
       }
+      out.push_back(r.hidden_key);
     }
     return out;
   }
@@ -590,19 +628,33 @@ class HiddenDeleteQueue {
   // Replays all uncommitted PREPAREd hidden keys from the attached
   // UnlinkIntentJournal (without duplicating PREPARE records) and runs one
   // immediate delete pass.
+  // P49 (P0-A04): Filters strictly by `mount_id_filter` AND excludes any key
+  // currently pinned by a live open or hot-upgraded hidden inode!
   size_t replay_from_journal(
       const std::function<int(const std::string &)> &delete_fn,
-      uint64_t override_now_ms = 0) {
+      uint64_t override_now_ms = 0, std::string_view mount_id_filter = {},
+      const std::unordered_set<std::string> *live_hidden_keys = nullptr) {
     std::vector<std::string> uncommitted;
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (!journal_ || !journal_->is_open()) return 0;
-      uncommitted = journal_->recover_uncommitted();
+      uncommitted = journal_->recover_uncommitted(mount_id_filter);
       if (uncommitted.empty()) return 0;
       const uint64_t now = override_now_ms > 0 ? override_now_ms : now_ms();
       std::unordered_set<std::string> already_queued;
       for (const auto &it : queue_) already_queued.insert(it.hidden_key);
       for (auto &k : uncommitted) {
+        if (live_hidden_keys) {
+          std::string with_slash =
+              (!k.empty() && k.front() == '/') ? k : ("/" + k);
+          std::string no_slash =
+              (!k.empty() && k.front() == '/') ? k.substr(1) : k;
+          if (live_hidden_keys->count(k) != 0 ||
+              live_hidden_keys->count(with_slash) != 0 ||
+              live_hidden_keys->count(no_slash) != 0) {
+            continue;
+          }
+        }
         if (already_queued.insert(k).second) {
           queue_.push_back(Item{std::move(k), 0, now});
           enqueued_.fetch_add(1, std::memory_order_relaxed);

@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -116,6 +117,7 @@ class BandwidthGovernor {
         throttle_background_delay_us_impl(bytes, hit_ratio, now,
                                           /*record_sample=*/false);
     uint64_t mount_delay = 0;
+    std::shared_ptr<PrefetchConcurrencyLimiter> mount_lim;
     {
       std::lock_guard<std::mutex> lk(mu_);
       auto it = mount_budgets_.find(mount_id);
@@ -129,15 +131,33 @@ class BandwidthGovernor {
         if (it->second.virtual_next_us > now) {
           mount_delay = it->second.virtual_next_us - now;
         }
+        // G71-P0-19: Clamp per-mount virtual clock at 30s (matching global)
+        // so low per-mount bandwidth caps retain accurate pacing precision.
         it->second.virtual_next_us = std::min<uint64_t>(
             std::max(now, it->second.virtual_next_us) + cost_us,
-            now + 2000000ULL);
+            now + 30000000ULL);
+      }
+      auto lit = mount_conc_limiters_.find(mount_id);
+      if (lit != mount_conc_limiters_.end()) {
+        mount_lim = lit->second;
       }
     }
     const uint64_t delay = std::max(global_delay, mount_delay);
-    // P38-5: Sample PrefetchConcurrencyLimiter strictly ONCE per transfer with
-    // the combined global+mount delay (no double-sampling!).
-    (void)conc_limiter_.on_sample(delay, hit_ratio);
+    if (mount_delay > global_delay) {
+      if (global_delay == 0) {
+        bg_throttled_ops_.fetch_add(1, std::memory_order_relaxed);
+      }
+      bg_throttled_us_.fetch_add(mount_delay - global_delay,
+                                 std::memory_order_relaxed);
+    }
+    // P38-5 + G71-P0-19: Sample the per-mount PrefetchConcurrencyLimiter when
+    // registered (isolating sibling mounts), falling back to global limiter
+    // only for callers without per-mount limiters.
+    if (mount_lim) {
+      (void)mount_lim->on_sample(delay, hit_ratio);
+    } else {
+      (void)conc_limiter_.on_sample(delay, hit_ratio);
+    }
     return delay;
   }
 
@@ -184,13 +204,13 @@ class BandwidthGovernor {
                                        anchor_us);
   }
 
-  // P30 (P1): Cancellable cooperative throttle wait (10ms slices checking
-  // `is_cancelled()` so seeks/closes never block 250ms inside prefetch pacing!).
-  // Returns true if full wait elapsed, false if aborted early by cancellation.
+  // P30 (P1) + P68 (G63-P1-07): Cancellable cooperative throttle wait (10ms
+  // slices checking `is_cancelled()` without the old 250ms hard cap that
+  // defeated low-bandwidth 1 MiB/s throttles by 16x).
   static bool wait_throttle_cancellable_us(
       uint64_t delay_us, const std::function<bool()> &is_cancelled = nullptr) {
     if (delay_us == 0) return true;
-    constexpr uint64_t kMaxSingleCapUs = 250000ULL;
+    constexpr uint64_t kMaxSingleCapUs = 10000000ULL;
     constexpr uint64_t kSliceUs = 10000ULL;
     uint64_t remaining = std::min<uint64_t>(delay_us, kMaxSingleCapUs);
     while (remaining > 0) {
@@ -257,11 +277,74 @@ class BandwidthGovernor {
       return cur;
     }
 
+    // P53 (P1-18, TosFuse PrefetchConcurrencyLimiter): Real measured-throughput
+    // proportional control with >1.10x / <0.90x deadband over 500ms / budget
+    // windows. Callers should only sleep worker threads when concurrency == 1!
+    uint32_t on_throughput_sample(uint64_t bytes, uint64_t target_bps,
+                                  uint64_t now_override_us = 0) {
+      std::lock_guard<std::mutex> lk(mu_);
+      const uint64_t now = now_override_us > 0
+                               ? now_override_us
+                               : static_cast<uint64_t>(
+                                     std::chrono::duration_cast<
+                                         std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now()
+                                             .time_since_epoch())
+                                         .count());
+      if (window_start_us_ == 0) {
+        window_start_us_ = now;
+        window_bytes_ = bytes;
+        return cur_conc_.load(std::memory_order_relaxed);
+      }
+      window_bytes_ += bytes;
+      const uint64_t elapsed_us =
+          (now > window_start_us_) ? (now - window_start_us_) : 0;
+      const uint64_t budget_bytes =
+          (target_bps > 0) ? std::max<uint64_t>(target_bps / 2ULL, 1ULL << 20)
+                           : (64ULL << 20);
+      if (elapsed_us < 500000ULL && window_bytes_ < budget_bytes) {
+        return cur_conc_.load(std::memory_order_relaxed);
+      }
+      const uint64_t eff_us = std::max<uint64_t>(elapsed_us, 1000ULL);
+      const double measured_bps =
+          (static_cast<double>(window_bytes_) * 1000000.0) /
+          static_cast<double>(eff_us);
+      window_start_us_ = now;
+      window_bytes_ = 0;
+
+      uint32_t cur = cur_conc_.load(std::memory_order_relaxed);
+      if (target_bps == 0) return cur;
+      const double ratio = measured_bps / static_cast<double>(target_bps);
+      uint32_t next = cur;
+      if (ratio > 1.10) {
+        healthy_streak_ = 0;
+        uint32_t scaled =
+            static_cast<uint32_t>(static_cast<double>(cur) / ratio);
+        next = std::clamp<uint32_t>(scaled, min_conc_,
+                                    cur > min_conc_ ? cur - 1 : min_conc_);
+      } else if (ratio < 0.90) {
+        if (++healthy_streak_ >= 2 && cur < max_conc_) {
+          healthy_streak_ = 0;
+          next = std::min<uint32_t>(max_conc_, cur + 1);
+        }
+      } else {
+        healthy_streak_ = 0;
+      }
+      cur_conc_.store(next, std::memory_order_release);
+      return next;
+    }
+
+    bool should_sleep_on_throttle() const {
+      return cur_conc_.load(std::memory_order_acquire) <= min_conc_;
+    }
+
    private:
     uint32_t max_conc_;
     uint32_t min_conc_;
     std::atomic<uint32_t> cur_conc_;
     uint32_t healthy_streak_ = 0;
+    uint64_t window_start_us_ = 0;
+    uint64_t window_bytes_ = 0;
     mutable std::mutex mu_;
   };
 
@@ -269,6 +352,23 @@ class BandwidthGovernor {
   PrefetchConcurrencyLimiter &concurrency_limiter() { return conc_limiter_; }
   const PrefetchConcurrencyLimiter &concurrency_limiter() const {
     return conc_limiter_;
+  }
+
+  // P53 (P1-18): Per-mount isolated PrefetchConcurrencyLimiter so one random-
+  // read mount never collapses sequential prefetch concurrency on sibling mounts.
+  std::shared_ptr<PrefetchConcurrencyLimiter> concurrency_limiter_for_mount(
+      uint64_t mount_id, uint32_t default_max_conc = 16) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto &ptr = mount_conc_limiters_[mount_id];
+    if (!ptr) {
+      ptr = std::make_shared<PrefetchConcurrencyLimiter>(default_max_conc, 1);
+    }
+    return ptr;
+  }
+
+  void remove_mount_limiter(uint64_t mount_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    mount_conc_limiters_.erase(mount_id);
   }
 
   // P21 (P1-3): Live EWMA prefetch hit-ratio tracker so background throttling
@@ -301,9 +401,9 @@ class BandwidthGovernor {
     const uint64_t cost_us = bytes_to_us(bytes, bps);
     std::lock_guard<std::mutex> lk(mu_);
     uint64_t base = std::max(now, virtual_next_us_);
-    // Cap virtual debt window at 2s so bursty foreground reads never stall bg
-    // indefinitely after foreground traffic stops.
-    virtual_next_us_ = std::min<uint64_t>(base + cost_us, now + 2000000ULL);
+    // P58 (N-P1-03): Raise virtual debt window ceiling to 30s so low bandwidth
+    // limits (<1 MiB/s) retain exact pacing precision without premature clamping.
+    virtual_next_us_ = std::min<uint64_t>(base + cost_us, now + 30000000ULL);
   }
 
   // P46-10: Per-mount + global zero-sleep foreground bandwidth accounting.
@@ -323,7 +423,7 @@ class BandwidthGovernor {
     if (global_bps > 0) {
       const uint64_t cost_us = bytes_to_us(bytes, global_bps);
       uint64_t base = std::max(now, virtual_next_us_);
-      virtual_next_us_ = std::min<uint64_t>(base + cost_us, now + 2000000ULL);
+      virtual_next_us_ = std::min<uint64_t>(base + cost_us, now + 30000000ULL);
     }
     if (check_mounts) {
       auto it = mount_budgets_.find(mount_id);
@@ -331,7 +431,7 @@ class BandwidthGovernor {
         const uint64_t m_cost_us = bytes_to_us(bytes, it->second.limit_bps);
         uint64_t m_base = std::max(now, it->second.virtual_next_us);
         it->second.virtual_next_us =
-            std::min<uint64_t>(m_base + m_cost_us, now + 2000000ULL);
+            std::min<uint64_t>(m_base + m_cost_us, now + 30000000ULL);
       }
     }
   }
@@ -380,8 +480,8 @@ class BandwidthGovernor {
         delay = virtual_next_us_ - now;
       }
       virtual_next_us_ = std::max(now, virtual_next_us_) + cost_us;
-      if (virtual_next_us_ > now + 2000000ULL) {
-        virtual_next_us_ = now + 2000000ULL;
+      if (virtual_next_us_ > now + 30000000ULL) {
+        virtual_next_us_ = now + 30000000ULL;
       }
     }
     if (delay > 0) {
@@ -448,6 +548,8 @@ class BandwidthGovernor {
   mutable std::mutex mu_;
   uint64_t virtual_next_us_ = 0;
   std::unordered_map<uint64_t, MountBudget> mount_budgets_;
+  std::unordered_map<uint64_t, std::shared_ptr<PrefetchConcurrencyLimiter>>
+      mount_conc_limiters_;
   std::atomic<uint64_t> fg_bytes_{0};
   std::atomic<uint64_t> bg_bytes_{0};
   std::atomic<uint64_t> bg_throttled_ops_{0};

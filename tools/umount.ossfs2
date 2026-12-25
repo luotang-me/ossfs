@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# P55 (P1-40) + P74 (G71-P0-35): Standard `/usr/sbin/umount.ossfs2` helper with
+# cross-mount-namespace residue detection (inspired by ByteFuse tools/umount.fsx).
+# CRITICAL: ALWAYS pass `-i` to `umount` so `/usr/sbin/umount.ossfs2` never
+# recursively invokes itself in an infinite fork loop!
+set -euo pipefail
+
+LAZY=0
+FORCE=0
+MNT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --)
+      shift
+      if [ $# -gt 0 ]; then MNT="$1"; shift; fi
+      ;;
+    -l) LAZY=1; shift ;;
+    -f) FORCE=1; shift ;;
+    -n|-v|-r|-i) shift ;;
+    -*) shift ;;
+    *) MNT="$1"; shift ;;
+  esac
+done
+
+if [ -z "$MNT" ]; then
+  echo "Usage: umount.ossfs2 [-l] [-f] <mountpoint>" >&2
+  exit 2
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ "${OSSFS2_DRY_RUN:-0}" = "1" ]; then
+  echo "DRY_RUN umount.ossfs2 target=$MNT lazy=$LAZY force=$FORCE internal=1"
+  exit 0
+fi
+
+# Always invoke `umount -i` (never strip -i) to prevent self-recursion via
+# /usr/sbin/umount.ossfs2.
+if [ -n "${OSSFS2_UMOUNT_BIN:-}" ]; then
+  if [ "$LAZY" = "1" ] && [ "$FORCE" = "1" ]; then
+    "$OSSFS2_UMOUNT_BIN" -i -f -l "$MNT"
+  elif [ "$LAZY" = "1" ]; then
+    "$OSSFS2_UMOUNT_BIN" -i -l "$MNT"
+  elif [ "$FORCE" = "1" ]; then
+    "$OSSFS2_UMOUNT_BIN" -i -f "$MNT"
+  else
+    "$OSSFS2_UMOUNT_BIN" -i "$MNT"
+  fi
+else
+  if [ "$LAZY" = "1" ] && [ "$FORCE" = "1" ]; then
+    umount -i -f -l "$MNT"
+  elif [ "$LAZY" = "1" ]; then
+    umount -i -l "$MNT"
+  elif [ "$FORCE" = "1" ]; then
+    umount -i -f "$MNT"
+  else
+    umount -i "$MNT"
+  fi
+fi
+
+# Warn (do not fail unmount) if other mount namespaces still reference this target.
+# Search installed path `/usr/local/share/ossfs2/tools/force_umount.py` FIRST,
+# falling back to `$SCRIPT_DIR/force_umount.py`.
+FORCE_UMOUNT_PY=""
+if [ -n "${OSSFS2_FORCE_UMOUNT_PY:-}" ] && [ -r "${OSSFS2_FORCE_UMOUNT_PY}" ]; then
+  FORCE_UMOUNT_PY="${OSSFS2_FORCE_UMOUNT_PY}"
+elif [ -r "/usr/local/share/ossfs2/tools/force_umount.py" ]; then
+  FORCE_UMOUNT_PY="/usr/local/share/ossfs2/tools/force_umount.py"
+elif [ -r "$SCRIPT_DIR/force_umount.py" ]; then
+  FORCE_UMOUNT_PY="$SCRIPT_DIR/force_umount.py"
+fi
+
+if [ -n "$FORCE_UMOUNT_PY" ] && command -v python3 >/dev/null 2>&1; then
+  RES="$(python3 "$FORCE_UMOUNT_PY" --scan-namespaces --json 2>/dev/null || true)"
+  if printf '%s' "$RES" | grep -Fq "\"mountpoint\": \"${MNT}\""; then
+    echo "WARN: mountpoint ${MNT} still visible in another mount namespace" >&2
+  fi
+fi
+exit 0

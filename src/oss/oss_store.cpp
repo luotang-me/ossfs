@@ -15,6 +15,7 @@
  */
 
 #include "oss_store.h"
+#include "common/init_error.h"
 
 #include <photon/common/checksum/crc64ecma.h>
 #include <photon/common/iovector.h>
@@ -28,6 +29,7 @@
 #include <filesystem>
 #include <memory>
 
+#include "common/async_path_lock.h"
 #include "common/fast_init_probe.h"
 #include "common/fault_injector.h"
 #include "common/logger.h"
@@ -38,6 +40,42 @@
 #include "oss/clouddrive/cd_s3.h"
 
 namespace OssFileSystem {
+
+namespace {
+std::string oss_xattr_sidecar_path(std::string_view key);
+std::string serialize_oss_xattr_map(
+    const std::map<std::string, std::string> &xm);
+
+// G71-P2-03: Strict strong-ETag parser rejecting weak `W/"..."` ETags and
+// empty/malformed values.
+bool parse_strong_etag(std::string_view raw, std::string *norm_out = nullptr) {
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
+    raw.remove_prefix(1);
+  }
+  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) {
+    raw.remove_suffix(1);
+  }
+  if (raw.empty()) return false;
+  if (raw.size() >= 2 && (raw[0] == 'W' || raw[0] == 'w') && raw[1] == '/') {
+    return false;
+  }
+  if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+    raw = raw.substr(1, raw.size() - 2);
+  }
+  if (raw.empty()) return false;
+  for (unsigned char c : raw) {
+    if (c <= 0x20 || c >= 0x7F || c == '"') return false;
+  }
+  if (norm_out) norm_out->assign(raw.data(), raw.size());
+  return true;
+}
+
+// G71-P0-15: Coroutine-safe per-key/hardlink-group sidecar I/O serializer.
+AsyncPathLockTable &oss_xattr_io_locks() {
+  static AsyncPathLockTable tbl;
+  return tbl;
+}
+}  // namespace
 
 OssStoreSharedState::OssStoreSharedState(uint64_t fast_fail_sec)
     : hardlink_reg(std::make_unique<clouddrive::HardlinkRegistry>()) {
@@ -260,19 +298,25 @@ ssize_t OssStore::get_object_range(std::string_view path,
   }
 
   // Got partial data (including r == 0 when cnt > 0) means oss object has been
-  // truncated to smaller size after file open, return error to caller so it
-  // refreshes/reopens instead of returning bogus 0-byte EOF mid-file (P46-5).
+  // truncated to smaller size after file open, return -ESTALE (P64 G63-P0-12)
+  // so verified refill triggers clean inode refresh instead of bogus -EINVAL.
   if (r >= 0 && r != static_cast<ssize_t>(cnt)) {
     LOG_ERROR("Got unexpected size of object `, offset `, expected `, got `",
               path, offset, cnt, r);
-    return -EINVAL;
+    return -ESTALE;
   }
 
   if (r > 0) {
     REPORT_ALL_METRIC_SUCCESSFUL(oss_read, Metric::kOssMetrics, time_before_req,
                                  r);
     if (response_etag && meta.has_etag()) {
-      *response_etag = meta.etag;
+      if (parse_strong_etag(meta.etag)) {
+        *response_etag = meta.etag;
+      } else {
+        LOG_WARN("get_object_range rejected weak/invalid ETag for `: `", path,
+                 meta.etag);
+        response_etag->clear();
+      }
     }
   }
   return r;
@@ -284,6 +328,9 @@ ssize_t OssStore::get_object_range_to_fd(std::string_view path, int fd,
                                          const std::string *expected_etag) {
   auto time_before_req = std::chrono::steady_clock::now();
 
+  // G71-P2-03: Always stream directly via fd_body_reader_cb (eliminating the
+  // 16 MiB heap staging buffer) and punch out [fd_offset, fd_offset + count)
+  // on any error, short read, or weak/mismatched ETag.
   FdReaderCtx ctx{fd, fd_offset, count};
   BodyReader reader{&ctx, &fd_body_reader_cb};
   ObjectHeaderMeta meta;
@@ -301,16 +348,38 @@ ssize_t OssStore::get_object_range_to_fd(std::string_view path, int fd,
                     meta_ptr);
   }
 
-  // P41-11: Check r >= 0 (including r == 0 when count > 0!) and ETag match.
-  if (r >= 0 && r != static_cast<ssize_t>(count)) {
+  // P41-11 + P64 (G63-P0-12) + G71-P2-03: Check r >= 0 and strong ETag match,
+  // returning -ESTALE on mismatch/short read and punching invalid bytes out of
+  // fd on any failure.
+  auto rollback_fd_range = [&]() {
+#ifdef FALLOC_FL_PUNCH_HOLE
+    if (fd >= 0 && count > 0) {
+      (void)::fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                        fd_offset, static_cast<off_t>(count));
+    }
+#endif
+  };
+  if (r < 0) {
+    rollback_fd_range();
+    return r;
+  }
+  if (r != static_cast<ssize_t>(count)) {
     LOG_ERROR("Got unexpected size of object `, offset `, expected `, got `",
               path, obj_offset, count, r);
-    return -EINVAL;
-  }
-  if (r >= 0 && meta_ptr && meta.has_etag() && meta.etag != *expected_etag) {
-    LOG_WARN("ETag mismatch on get_object_range_to_fd for `: expected=` got=`",
-             path, *expected_etag, meta.etag);
+    rollback_fd_range();
     return -ESTALE;
+  }
+  if (meta_ptr) {
+    std::string norm_got;
+    std::string norm_exp;
+    if (!meta.has_etag() || !parse_strong_etag(meta.etag, &norm_got) ||
+        !parse_strong_etag(*expected_etag, &norm_exp) ||
+        norm_got != norm_exp) {
+      LOG_WARN("Strong ETag mismatch on get_object_range_to_fd for `: expected=` got=`",
+               path, *expected_etag, meta.has_etag() ? meta.etag : "<missing>");
+      rollback_fd_range();
+      return -ESTALE;
+    }
   }
 
   if (r > 0) {
@@ -341,11 +410,17 @@ ssize_t OssStore::put_object(std::string_view path, const struct iovec *iov,
                                  time_before_req, r);
   }
   if (r >= 0) {
-    // P33-9: Propagate writes to registered hardlink peers in shared state.
+    // P33-9 + G71-P1-10: Propagate writes to registered hardlink peers and
+    // surface copy_object failures instead of silently ignoring them.
     std::string sp(path);
     for (const auto &peer : shared_->hardlink_reg->peer_paths(sp)) {
       if (peer != sp) {
-        (void)copy_object(sp, peer, /*overwrite=*/true, /*set_mime=*/false);
+        int cpr = copy_object(sp, peer, /*overwrite=*/true, /*set_mime=*/false);
+        if (cpr < 0) {
+          LOG_ERROR("Failed to propagate put_object from ` to hardlink peer `: `",
+                    sp, peer, cpr);
+          return cpr;
+        }
       }
     }
   }
@@ -380,7 +455,12 @@ ssize_t OssStore::put_object_from_fd(std::string_view path, int fd,
     std::string sp(path);
     for (const auto &peer : shared_->hardlink_reg->peer_paths(sp)) {
       if (peer != sp) {
-        (void)copy_object(sp, peer, /*overwrite=*/true, /*set_mime=*/false);
+        int cpr = copy_object(sp, peer, /*overwrite=*/true, /*set_mime=*/false);
+        if (cpr < 0) {
+          LOG_ERROR("Failed to propagate put_object_from_fd from ` to hardlink peer `: `",
+                    sp, peer, cpr);
+          return cpr;
+        }
       }
     }
   }
@@ -409,11 +489,16 @@ ssize_t OssStore::append_object(std::string_view path, const struct iovec *iov,
                                  time_before_req, r);
   }
   if (r >= 0) {
-    // P33-9: Propagate writes to registered hardlink peers in shared state.
+    // P33-9 + G71-P1-10: Propagate writes to registered hardlink peers.
     std::string sp(path);
     for (const auto &peer : shared_->hardlink_reg->peer_paths(sp)) {
       if (peer != sp) {
-        (void)copy_object(sp, peer, /*overwrite=*/true, /*set_mime=*/false);
+        int cpr = copy_object(sp, peer, /*overwrite=*/true, /*set_mime=*/false);
+        if (cpr < 0) {
+          LOG_ERROR("Failed to propagate append_object from ` to hardlink peer `: `",
+                    sp, peer, cpr);
+          return cpr;
+        }
       }
     }
   }
@@ -611,14 +696,23 @@ int OssStore::complete_multipart_upload(void *context, uint64_t *expected_crc64,
     ObjHeaderMeta hm;
     if (head_object(track.path, hm) == 0 &&
         static_cast<uint64_t>(hm.size) == expected_size && !hm.etag.empty()) {
-      auto strip_quotes = [](const std::string &s) -> std::string {
-        if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
-          return s.substr(1, s.size() - 2);
-        }
-        return s;
-      };
-      const std::string norm_hm_etag = strip_quotes(hm.etag);
-      const std::string norm_prev_etag = strip_quotes(track.previous_etag);
+      // P52 (P1-12): Verify regular object type (reject Symlink/directory
+      // replacement when verifying ambiguous CompleteMultipartUpload).
+      if ((!hm.type.empty() && hm.type == "Symlink") ||
+          (!track.path.empty() && track.path.back() == '/')) {
+        LOG_WARN("OssStore complete_multipart_upload verify rejected non-reg object ` (type=`)",
+                 track.path, hm.type);
+        return r;
+      }
+      std::string norm_hm_etag;
+      // G71-P2-03: Enforce strong ETag (reject weak W/"..." or malformed ETags).
+      if (!parse_strong_etag(hm.etag, &norm_hm_etag)) {
+        LOG_WARN("OssStore complete_multipart_upload verify rejected weak/invalid ETag on `: `",
+                 track.path, hm.etag);
+        return r;
+      }
+      std::string norm_prev_etag;
+      (void)parse_strong_etag(track.previous_etag, &norm_prev_etag);
       const bool prev_conflict =
           (!norm_prev_etag.empty() && norm_hm_etag == norm_prev_etag);
       bool verified = false;
@@ -626,14 +720,23 @@ int OssStore::complete_multipart_upload(void *context, uint64_t *expected_crc64,
         if (track.part_etags.size() == track.part_sizes.size()) {
           std::vector<std::string> ordered_etags;
           ordered_etags.reserve(track.part_etags.size());
+          bool all_parts_strong = true;
           for (const auto &kv : track.part_etags) {
-            ordered_etags.push_back(strip_quotes(kv.second));
+            std::string part_norm;
+            if (!parse_strong_etag(kv.second, &part_norm)) {
+              all_parts_strong = false;
+              break;
+            }
+            ordered_etags.push_back(std::move(part_norm));
           }
-          const std::string expected_mp_etag =
-              clouddrive::s3_compute_multipart_etag(ordered_etags);
-          if (!expected_mp_etag.empty() &&
-              strcasecmp(norm_hm_etag.c_str(), expected_mp_etag.c_str()) == 0) {
-            verified = true;
+          if (all_parts_strong) {
+            const std::string expected_mp_etag =
+                clouddrive::s3_compute_multipart_etag(ordered_etags);
+            if (!expected_mp_etag.empty() &&
+                strcasecmp(norm_hm_etag.c_str(), expected_mp_etag.c_str()) ==
+                    0) {
+              verified = true;
+            }
           }
         }
         // Fallback when part ETags were unavailable (e.g. UploadPartCopy):
@@ -659,11 +762,22 @@ int OssStore::complete_multipart_upload(void *context, uint64_t *expected_crc64,
       }
     }
   }
+  if (r == 0 && etag && !etag->empty() && !parse_strong_etag(*etag)) {
+    LOG_ERROR("OssStore complete_multipart_upload returned weak/invalid ETag: `",
+              *etag);
+    etag->clear();
+    return -EIO;
+  }
   if (r == 0 && have_track && !track.path.empty()) {
     for (const auto &peer : shared_->hardlink_reg->peer_paths(track.path)) {
       if (peer != track.path) {
-        (void)copy_object(track.path, peer, /*overwrite=*/true,
-                          /*set_mime=*/false);
+        int cpr = copy_object(track.path, peer, /*overwrite=*/true,
+                              /*set_mime=*/false);
+        if (cpr < 0) {
+          LOG_ERROR("Failed to propagate complete_multipart_upload from ` to hardlink peer `: `",
+                    track.path, peer, cpr);
+          return cpr;
+        }
       }
     }
   }
@@ -693,14 +807,58 @@ int OssStore::rename_object(std::string_view src_path,
   }
   if (r == 0) {
     std::string sp(src_path), dp(dst_path);
+    while (sp.size() > 1 && sp.back() == '/') sp.pop_back();
+    while (dp.size() > 1 && dp.back() == '/') dp.pop_back();
     (void)shared_->hardlink_reg->rename_path(sp, dp);
-    std::unique_lock<std::shared_mutex> xlk(shared_->xattr_mu);
-    auto xit = shared_->object_xattrs.find(sp);
-    if (xit != shared_->object_xattrs.end()) {
-      shared_->object_xattrs[dp] = std::move(xit->second);
-      shared_->object_xattrs.erase(xit);
-    } else {
-      shared_->object_xattrs.erase(dp);
+    // P64 (G63-P0-14): Migrate or delete remote .ossfs2-xattr/ sidecar on
+    // rename so xattrs follow the renamed object and dst never inherits stale
+    // sidecars from a deleted earlier object.
+    bool had_cached_xattrs = false;
+    std::string encoded_sidecar;
+    {
+      std::unique_lock<std::shared_mutex> xlk(shared_->xattr_mu);
+      auto xit = shared_->object_xattrs.find(sp);
+      if (xit != shared_->object_xattrs.end()) {
+        had_cached_xattrs = true;
+        shared_->object_xattrs[dp] = std::move(xit->second);
+        shared_->object_xattrs.erase(xit);
+        encoded_sidecar = serialize_oss_xattr_map(shared_->object_xattrs[dp]);
+        shared_->xattr_hydrated_keys.insert(dp);
+      } else {
+        shared_->object_xattrs.erase(dp);
+        shared_->xattr_hydrated_keys.erase(dp);
+      }
+      shared_->xattr_hydrated_keys.erase(sp);
+    }
+    if (oss_client_ && sp.find("/.ossfs2-xattr/") == std::string::npos &&
+        dp.find("/.ossfs2-xattr/") == std::string::npos) {
+      std::string src_sc = oss_xattr_sidecar_path(sp);
+      std::string dst_sc = oss_xattr_sidecar_path(dp);
+      if (had_cached_xattrs && !encoded_sidecar.empty()) {
+        struct iovec iov {
+          encoded_sidecar.data(), encoded_sidecar.size()
+        };
+        (void)put_object(dst_sc, &iov, 1, nullptr, 0600, nullptr);
+        (void)delete_object(src_sc);
+      } else {
+        // Check if a cold remote sidecar exists at src_sc; move it or remove
+        // any stale dst_sc.
+        ObjHeaderMeta hmeta{};
+        if (head_object(src_sc, hmeta) == 0 && hmeta.size > 0 &&
+            hmeta.size <= kMaxObjectXattrBudgetBytes + 4096) {
+          std::string buf(hmeta.size, '\0');
+          struct iovec riov {
+            buf.data(), buf.size()
+          };
+          if (get_object_range(src_sc, &riov, 1, 0) ==
+              static_cast<ssize_t>(hmeta.size)) {
+            (void)put_object(dst_sc, &riov, 1, nullptr, 0600, nullptr);
+          }
+          (void)delete_object(src_sc);
+        } else {
+          (void)delete_object(dst_sc);
+        }
+      }
     }
   }
   return r;
@@ -714,18 +872,33 @@ int OssStore::delete_objects_under_dir(
 
   int r = DO_OSS_CALL(delete_objects, objects, dir_prefix);
   if (r == 0) {
-    // P38-8: Clean up xattr & hardlink registry state for bulk-deleted objects
-    // so repeated rmdir/rm -rf cycles never leak entries in OssStoreSharedState.
+    // P38-8 + P64 (G63-P0-14): Clean up xattr, hydration cache, remote sidecar
+    // objects, & hardlink registry state for bulk-deleted objects.
     std::string norm_dir(path);
     if (norm_dir.empty() || norm_dir.front() != '/') norm_dir.insert(0, "/");
     if (norm_dir.back() != '/') norm_dir.push_back('/');
-    std::unique_lock<std::shared_mutex> xlk(shared_->xattr_mu);
-    for (const auto &obj : objects) {
-      std::string full = norm_dir;
-      full.append(obj.data(), obj.size());
-      while (full.size() > 1 && full.back() == '/') full.pop_back();
-      shared_->object_xattrs.erase(full);
-      (void)shared_->hardlink_reg->unregister_path_with_promotion(full);
+    std::vector<std::string> sidecars_to_delete;
+    {
+      std::unique_lock<std::shared_mutex> xlk(shared_->xattr_mu);
+      for (const auto &obj : objects) {
+        std::string full = norm_dir;
+        full.append(obj.data(), obj.size());
+        while (full.size() > 1 && full.back() == '/') full.pop_back();
+        if (full.find("/.ossfs2-xattr/") == std::string::npos) {
+          if (shared_->object_xattrs.count(full) != 0 ||
+              shared_->xattr_hydrated_keys.count(full) == 0) {
+            sidecars_to_delete.push_back(oss_xattr_sidecar_path(full));
+          }
+        }
+        shared_->object_xattrs.erase(full);
+        shared_->xattr_hydrated_keys.erase(full);
+        (void)shared_->hardlink_reg->unregister_path_with_promotion(full);
+      }
+    }
+    if (oss_client_ && !sidecars_to_delete.empty()) {
+      for (const auto &sc : sidecars_to_delete) {
+        (void)delete_object(sc);
+      }
     }
   }
   return r;
@@ -742,9 +915,23 @@ int OssStore::delete_object(std::string_view path) {
   }
   if (r == 0 || r == -ENOENT) {
     std::string p(path);
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
     (void)shared_->hardlink_reg->unregister_path_with_promotion(p);
-    std::unique_lock<std::shared_mutex> xlk(shared_->xattr_mu);
-    shared_->object_xattrs.erase(p);
+    {
+      std::unique_lock<std::shared_mutex> xlk(shared_->xattr_mu);
+      shared_->object_xattrs.erase(p);
+      shared_->xattr_hydrated_keys.erase(p);
+    }
+    if (oss_client_ && p.find("/.ossfs2-xattr/") == std::string::npos) {
+      std::string sc = oss_xattr_sidecar_path(p);
+      if (opts_.prefix.empty()) {
+        (void)DO_OSS_CALL(delete_object, sc.substr(1));
+      } else {
+        estring sc_obj;
+        sc_obj.appends(opts_.prefix, sc);
+        (void)DO_OSS_CALL(delete_object, sc_obj);
+      }
+    }
   }
   return r;
 }
@@ -768,6 +955,7 @@ int OssStore::list_dir(std::string_view path, ObjectList &results,
     auto name = params.key.substr(dir_prefix.size());
     if (params.is_com_prefix) {
       if (name.size() > 0 && name.back() == '/') name.remove_suffix(1);
+      if (name == ".ossfs2-xattr") return 0;
       if (is_obj_name_valid(name)) {
         results.emplace_back(name, 0, timespec{}, DT_DIR, CompactEtag{});
       } else {
@@ -846,15 +1034,34 @@ int OssStore::check_bucket(bool allow_auto_create) {
     }
   });
 
-  auto noop = [](const ListObjectsCBParameters &) { return 0; };
+  auto noop = [prep_timed_out](const ListObjectsCBParameters &) {
+    if (prep_timed_out->load(std::memory_order_acquire)) {
+      errno = ETIMEDOUT;
+      return -1;
+    }
+    return 0;
+  };
   std::string marker;  // provide marker to do one time list only
   estring obj_path;
   if (!opts_.prefix.empty()) obj_path.appends(opts_.prefix, "/");
 
   int r = oss_list_objects(obj_path, noop, false, 1, &marker);
-  if (r < 0 && prep_timed_out->load(std::memory_order_acquire)) {
+  // G71-P1-06: Honor prep_timed_out even if oss_list_objects returned 0 after
+  // exceeding the prefix preparation deadline.
+  if (prep_timed_out->load(std::memory_order_acquire)) {
     final_rc = -ETIMEDOUT;
+    LOG_ERROR("oss check_bucket timed out: `",
+              format_init_error_json(InitErrorCode::kRequestTimeout,
+                                     "OSS check_bucket prefix deadline",
+                                     ETIMEDOUT));
     return -ETIMEDOUT;
+  }
+  if (r < 0 && r != -ENOENT) {
+    InitErrorCode ic = classify_errno_init_error(r);
+    LOG_ERROR("oss check_bucket failed: ` (deferrable=`)",
+              format_init_error_json(ic, "OSS ListObjects bucket probe", -r),
+              is_deferrable_init_error(ic, InitStage::kHeadBucket, false) ? 1
+                                                                          : 0);
   }
   FAULT_INJECTION(FI_Check_Bucket_List_Not_Found, [&]() { r = -ENOENT; });
   if (r == -ENOENT && opts_.auto_create_bucket && allow_auto_create) {
@@ -1217,12 +1424,34 @@ int OssStore::create_hardlink(std::string_view src_path,
     (void)delete_object(dst_path);
     return rr;
   }
-  // Share existing xattrs onto the linked peer.
+  // Share existing xattrs onto the linked peer (in-memory & durable sidecar).
+  std::string peer_encoded_sidecar;
   {
+    std::string norm_src(src_path);
+    std::string norm_dst(dst_path);
+    while (norm_src.size() > 1 && norm_src.back() == '/') norm_src.pop_back();
+    while (norm_dst.size() > 1 && norm_dst.back() == '/') norm_dst.pop_back();
+    (void)hydrate_xattrs_if_needed(norm_src);
     std::unique_lock<std::shared_mutex> xlk(shared_->xattr_mu);
-    auto xit = shared_->object_xattrs.find(std::string(src_path));
-    if (xit != shared_->object_xattrs.end()) {
-      shared_->object_xattrs[std::string(dst_path)] = xit->second;
+    auto xit = shared_->object_xattrs.find(norm_src);
+    if (xit != shared_->object_xattrs.end() && !xit->second.empty()) {
+      shared_->object_xattrs[norm_dst] = xit->second;
+      shared_->xattr_hydrated_keys.insert(norm_dst);
+      peer_encoded_sidecar = serialize_oss_xattr_map(xit->second);
+    }
+  }
+  if (oss_client_ && !peer_encoded_sidecar.empty()) {
+    std::string norm_dst(dst_path);
+    while (norm_dst.size() > 1 && norm_dst.back() == '/') norm_dst.pop_back();
+    struct iovec iov {
+      peer_encoded_sidecar.data(), peer_encoded_sidecar.size()
+    };
+    ssize_t pr =
+        put_object(oss_xattr_sidecar_path(norm_dst), &iov, 1, nullptr, 0600,
+                   nullptr);
+    if (pr < 0) {
+      LOG_WARN("create_hardlink failed to persist peer xattr sidecar for `: `",
+               norm_dst, pr);
     }
   }
   if (nlink_out) {
@@ -1231,8 +1460,116 @@ int OssStore::create_hardlink(std::string_view src_path,
   return 0;
 }
 
-// P30 (P1) + P33-9: Native OssStore xattr parity with 8 KiB budget shared
-// across all per-vCPU OssStore instances.
+// P30 (P1) + P33-9 + P60 (N-P0-12): Native OssStore xattr parity with durable
+// OSS sidecar persistence (`.ossfs2-xattr/<hex-key>`) so xattrs survive
+// remounts while preserving fast in-memory shared cache coherency.
+namespace {
+std::string oss_xattr_sidecar_path(std::string_view key) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out = "/.ossfs2-xattr/";
+  out.reserve(out.size() + key.size() * 2);
+  for (unsigned char c : key) {
+    out.push_back(kHex[c >> 4]);
+    out.push_back(kHex[c & 0x0F]);
+  }
+  return out;
+}
+
+std::string serialize_oss_xattr_map(
+    const std::map<std::string, std::string> &xm) {
+  std::string buf;
+  uint32_t count = static_cast<uint32_t>(xm.size());
+  buf.append(reinterpret_cast<const char *>(&count), sizeof(count));
+  for (const auto &[k, v] : xm) {
+    uint32_t kl = static_cast<uint32_t>(k.size());
+    uint32_t vl = static_cast<uint32_t>(v.size());
+    buf.append(reinterpret_cast<const char *>(&kl), sizeof(kl));
+    buf.append(reinterpret_cast<const char *>(&vl), sizeof(vl));
+    buf.append(k);
+    buf.append(v);
+  }
+  return buf;
+}
+
+bool deserialize_oss_xattr_map(std::string_view data,
+                               std::map<std::string, std::string> *out) {
+  if (!out || data.size() < sizeof(uint32_t)) return false;
+  uint32_t count = 0;
+  std::memcpy(&count, data.data(), sizeof(count));
+  if (count > 256) return false;
+  size_t off = sizeof(uint32_t);
+  std::map<std::string, std::string> parsed;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (off + 8 > data.size()) return false;
+    uint32_t kl = 0, vl = 0;
+    std::memcpy(&kl, data.data() + off, 4);
+    std::memcpy(&vl, data.data() + off + 4, 4);
+    off += 8;
+    if (kl > 256 || vl > 65536 || off + kl + vl > data.size()) return false;
+    std::string k(data.data() + off, kl);
+    off += kl;
+    std::string v(data.data() + off, vl);
+    off += vl;
+    parsed[std::move(k)] = std::move(v);
+  }
+  *out = std::move(parsed);
+  return true;
+}
+}  // namespace
+
+int OssStore::hydrate_xattrs_if_needed(const std::string &key) {
+  if (!oss_client_) return 0;
+  {
+    std::shared_lock<std::shared_mutex> rlk(shared_->xattr_mu);
+    if (shared_->xattr_hydrated_keys.count(key) != 0) return 0;
+  }
+  // P64 (G63-P0-14): HEAD the sidecar first to obtain its exact byte size so
+  // get_object_range() never fails with short-read rejection on remount!
+  const std::string sp = oss_xattr_sidecar_path(key);
+  ObjHeaderMeta hmeta{};
+  int hr = head_object(sp, hmeta);
+  if (hr == -ENOENT) {
+    std::unique_lock<std::shared_mutex> wlk(shared_->xattr_mu);
+    shared_->xattr_hydrated_keys.insert(key);
+    return 0;
+  }
+  if (hr < 0) {
+    // Transient network/auth error: do NOT poison xattr_hydrated_keys!
+    return hr;
+  }
+  if (hmeta.size == 0 || hmeta.size > kMaxObjectXattrBudgetBytes + 4096) {
+    std::unique_lock<std::shared_mutex> wlk(shared_->xattr_mu);
+    shared_->xattr_hydrated_keys.insert(key);
+    return 0;
+  }
+  std::string buf(hmeta.size, '\0');
+  struct iovec iov {
+    buf.data(), buf.size()
+  };
+  ssize_t rn = get_object_range(sp, &iov, 1, 0);
+  if (rn == -ENOENT) {
+    std::unique_lock<std::shared_mutex> wlk(shared_->xattr_mu);
+    shared_->xattr_hydrated_keys.insert(key);
+    return 0;
+  }
+  if (rn < 0) {
+    return static_cast<int>(rn);
+  }
+  std::map<std::string, std::string> loaded;
+  const bool parsed = deserialize_oss_xattr_map(
+      std::string_view(buf.data(), static_cast<size_t>(rn)), &loaded);
+  std::unique_lock<std::shared_mutex> wlk(shared_->xattr_mu);
+  // Re-check under unique_lock: if a concurrent set_xattr/remove_xattr already
+  // mutated and marked this key hydrated, never clobber its newer state!
+  if (shared_->xattr_hydrated_keys.count(key) == 0) {
+    shared_->xattr_hydrated_keys.insert(key);
+    if (parsed) {
+      shared_->object_xattrs[key] = std::move(loaded);
+    }
+  }
+  return 0;
+}
+
 int OssStore::set_xattr(std::string_view path, const char *name,
                         const char *value, size_t size, int flags) {
   if (!name || name[0] == '\0') return -EINVAL;
@@ -1244,6 +1581,20 @@ int OssStore::set_xattr(std::string_view path, const char *name,
   std::string xname(name);
   if (xname.size() > 255) return -ERANGE;
 
+  // G71-P0-15: Serialize concurrent sidecar mutations per key/hardlink group
+  // so concurrent set_xattr/remove_xattr RPCs cannot reorder on OSS.
+  std::vector<std::string> targets;
+  targets.push_back(key);
+  for (const auto &peer : shared_->hardlink_reg->peer_paths(key)) {
+    if (peer != key) targets.push_back(peer);
+  }
+  std::sort(targets.begin(), targets.end());
+  targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+  AsyncPathLockTable::Guard xio_guard;
+  int lrc = oss_xattr_io_locks().lock_path(
+      targets.front(), CancellableAsyncLock::Mode::kExclusive, &xio_guard);
+  if (lrc < 0) return lrc;
+
   {
     std::shared_lock<std::shared_mutex> rlk(shared_->xattr_mu);
     if (shared_->object_xattrs.find(key) == shared_->object_xattrs.end() &&
@@ -1254,26 +1605,94 @@ int OssStore::set_xattr(std::string_view path, const char *name,
       if (sr < 0) return sr;
     }
   }
+  // P64 (G63-P0-14): Hydrate existing persisted sidecar before mutating so
+  // setting a second key after remount never wipes previously stored xattrs!
+  int hyd = hydrate_xattrs_if_needed(key);
+  if (hyd < 0) return hyd;
 
-  std::unique_lock<std::shared_mutex> wlk(shared_->xattr_mu);
-  auto &xm = shared_->object_xattrs[key];
-  auto it = xm.find(xname);
-  const bool exists = (it != xm.end());
-  if ((flags & 0x1 /*XATTR_CREATE*/) && exists) return -EEXIST;
-  if ((flags & 0x2 /*XATTR_REPLACE*/) && !exists) return -ENODATA;
+  struct RollbackEntry {
+    std::string target;
+    bool had_map = false;
+    std::map<std::string, std::string> prev_map;
+  };
+  std::vector<RollbackEntry> rollbacks;
+  std::string encoded_sidecar;
+  {
+    std::unique_lock<std::shared_mutex> wlk(shared_->xattr_mu);
+    auto &xm = shared_->object_xattrs[key];
+    auto it = xm.find(xname);
+    const bool exists = (it != xm.end());
+    if ((flags & 0x1 /*XATTR_CREATE*/) && exists) return -EEXIST;
+    if ((flags & 0x2 /*XATTR_REPLACE*/) && !exists) return -ENODATA;
 
-  size_t total_bytes = 0;
-  for (const auto &kv : xm) {
-    if (kv.first == xname) continue;
-    total_bytes += kv.first.size() + kv.second.size();
+    size_t total_bytes = 0;
+    for (const auto &kv : xm) {
+      if (kv.first == xname) continue;
+      total_bytes += kv.first.size() + kv.second.size();
+    }
+    total_bytes += xname.size() + size;
+    if (total_bytes > kMaxObjectXattrBudgetBytes) {
+      // P64 (G63-P0-13): Oversized xattr payload maps to -E2BIG (not -ENOSPC).
+      return -E2BIG;
+    }
+
+    rollbacks.reserve(targets.size());
+    for (const auto &t : targets) {
+      RollbackEntry rb;
+      rb.target = t;
+      auto tit = shared_->object_xattrs.find(t);
+      if (tit != shared_->object_xattrs.end()) {
+        rb.had_map = true;
+        rb.prev_map = tit->second;
+      }
+      rollbacks.push_back(std::move(rb));
+    }
+
+    const std::string new_val(value ? value : "", size);
+    xm[xname] = new_val;
+    shared_->xattr_hydrated_keys.insert(key);
+    for (const auto &t : targets) {
+      if (t != key) {
+        shared_->object_xattrs[t][xname] = new_val;
+        shared_->xattr_hydrated_keys.insert(t);
+      }
+    }
+    encoded_sidecar = serialize_oss_xattr_map(xm);
   }
-  total_bytes += xname.size() + size;
-  if (total_bytes > kMaxObjectXattrBudgetBytes) {
-    return -ENOSPC;
-  }
-  xm[xname] = std::string(value ? value : "", size);
-  for (const auto &peer : shared_->hardlink_reg->peer_paths(key)) {
-    if (peer != key) shared_->object_xattrs[peer][xname] = xm[xname];
+  if (oss_client_ && !encoded_sidecar.empty()) {
+    int persist_err = 0;
+    for (const auto &t : targets) {
+      std::string peer_encoded = encoded_sidecar;
+      if (t != key) {
+        std::shared_lock<std::shared_mutex> rlk(shared_->xattr_mu);
+        auto tit = shared_->object_xattrs.find(t);
+        if (tit != shared_->object_xattrs.end()) {
+          peer_encoded = serialize_oss_xattr_map(tit->second);
+        }
+      }
+      struct iovec iov {
+        peer_encoded.data(), peer_encoded.size()
+      };
+      ssize_t pr = put_object(oss_xattr_sidecar_path(t), &iov, 1, nullptr, 0600,
+                              nullptr);
+      if (pr < 0) {
+        persist_err = static_cast<int>(pr);
+        LOG_ERROR("OssStore set_xattr sidecar persist failed for `: `", t,
+                  persist_err);
+        break;
+      }
+    }
+    if (persist_err < 0) {
+      std::unique_lock<std::shared_mutex> wlk(shared_->xattr_mu);
+      for (auto &rb : rollbacks) {
+        if (rb.had_map) {
+          shared_->object_xattrs[rb.target] = std::move(rb.prev_map);
+        } else {
+          shared_->object_xattrs.erase(rb.target);
+        }
+      }
+      return persist_err;
+    }
   }
   return 0;
 }
@@ -1284,6 +1703,9 @@ int OssStore::get_xattr(std::string_view path, const char *name, char *value,
   if (path.empty()) return -ENOENT;
   std::string key(path);
   while (key.size() > 1 && key.back() == '/') key.pop_back();
+
+  int hyd = hydrate_xattrs_if_needed(key);
+  if (hyd < 0) return hyd;
 
   std::shared_lock<std::shared_mutex> rlk(shared_->xattr_mu);
   auto oit = shared_->object_xattrs.find(key);
@@ -1303,6 +1725,9 @@ int OssStore::list_xattr(std::string_view path, char *list, size_t size) {
   if (path.empty()) return -ENOENT;
   std::string key(path);
   while (key.size() > 1 && key.back() == '/') key.pop_back();
+
+  int hyd = hydrate_xattrs_if_needed(key);
+  if (hyd < 0) return hyd;
 
   std::shared_lock<std::shared_mutex> rlk(shared_->xattr_mu);
   auto oit = shared_->object_xattrs.find(key);
@@ -1328,20 +1753,99 @@ int OssStore::remove_xattr(std::string_view path, const char *name) {
   std::string key(path);
   while (key.size() > 1 && key.back() == '/') key.pop_back();
 
-  std::unique_lock<std::shared_mutex> wlk(shared_->xattr_mu);
-  auto oit = shared_->object_xattrs.find(key);
-  if (oit == shared_->object_xattrs.end()) return -ENODATA;
-  auto it = oit->second.find(name);
-  if (it == oit->second.end()) return -ENODATA;
-  oit->second.erase(it);
-  if (oit->second.empty()) shared_->object_xattrs.erase(oit);
+  // G71-P0-15: Serialize concurrent sidecar mutations per key/hardlink group.
+  std::vector<std::string> targets;
+  targets.push_back(key);
   for (const auto &peer : shared_->hardlink_reg->peer_paths(key)) {
-    if (peer != key) {
-      auto pit = shared_->object_xattrs.find(peer);
-      if (pit != shared_->object_xattrs.end()) {
-        pit->second.erase(name);
-        if (pit->second.empty()) shared_->object_xattrs.erase(pit);
+    if (peer != key) targets.push_back(peer);
+  }
+  std::sort(targets.begin(), targets.end());
+  targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+  AsyncPathLockTable::Guard xio_guard;
+  int lrc = oss_xattr_io_locks().lock_path(
+      targets.front(), CancellableAsyncLock::Mode::kExclusive, &xio_guard);
+  if (lrc < 0) return lrc;
+
+  int hyd = hydrate_xattrs_if_needed(key);
+  if (hyd < 0) return hyd;
+
+  struct RollbackEntry {
+    std::string target;
+    bool had_map = false;
+    std::map<std::string, std::string> prev_map;
+    bool now_empty = false;
+    std::string encoded_after;
+  };
+  std::vector<RollbackEntry> updates;
+  {
+    std::unique_lock<std::shared_mutex> wlk(shared_->xattr_mu);
+    auto oit = shared_->object_xattrs.find(key);
+    if (oit == shared_->object_xattrs.end()) return -ENODATA;
+    auto it = oit->second.find(name);
+    if (it == oit->second.end()) return -ENODATA;
+
+    updates.reserve(targets.size());
+    for (const auto &t : targets) {
+      RollbackEntry rb;
+      rb.target = t;
+      auto tit = shared_->object_xattrs.find(t);
+      if (tit != shared_->object_xattrs.end()) {
+        rb.had_map = true;
+        rb.prev_map = tit->second;
       }
+      updates.push_back(std::move(rb));
+    }
+
+    for (auto &u : updates) {
+      auto tit = shared_->object_xattrs.find(u.target);
+      if (tit != shared_->object_xattrs.end()) {
+        tit->second.erase(name);
+        if (tit->second.empty()) {
+          shared_->object_xattrs.erase(tit);
+          u.now_empty = true;
+        } else {
+          u.encoded_after = serialize_oss_xattr_map(tit->second);
+        }
+      } else {
+        u.now_empty = true;
+      }
+    }
+  }
+  if (oss_client_) {
+    int persist_err = 0;
+    for (auto &u : updates) {
+      std::string sp = oss_xattr_sidecar_path(u.target);
+      if (u.now_empty) {
+        int dr = delete_object(sp);
+        if (dr < 0 && dr != -ENOENT) {
+          persist_err = dr;
+          LOG_ERROR("OssStore remove_xattr sidecar delete failed for `: `",
+                    u.target, persist_err);
+          break;
+        }
+      } else if (!u.encoded_after.empty()) {
+        struct iovec iov {
+          u.encoded_after.data(), u.encoded_after.size()
+        };
+        ssize_t pr = put_object(sp, &iov, 1, nullptr, 0600, nullptr);
+        if (pr < 0) {
+          persist_err = static_cast<int>(pr);
+          LOG_ERROR("OssStore remove_xattr sidecar put failed for `: `",
+                    u.target, persist_err);
+          break;
+        }
+      }
+    }
+    if (persist_err < 0) {
+      std::unique_lock<std::shared_mutex> wlk(shared_->xattr_mu);
+      for (auto &u : updates) {
+        if (u.had_map) {
+          shared_->object_xattrs[u.target] = std::move(u.prev_map);
+        } else {
+          shared_->object_xattrs.erase(u.target);
+        }
+      }
+      return persist_err;
     }
   }
   return 0;

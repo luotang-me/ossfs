@@ -16,8 +16,10 @@
 
 #include "options.h"
 
+#include <algorithm>
 #include <limits>
 
+#include "common/control_error.h"
 #include "common/utils.h"
 #include "workload_profile.h"
 
@@ -286,6 +288,16 @@ static bool validate_fuse_bdi_max_ratio(const char *flagname, int32_t value) {
 }
 DEFINE_validator(fuse_bdi_max_ratio, &validate_fuse_bdi_max_ratio);
 
+DEFINE_OPTION(fuse_bdi_min_ratio, int32, -1,
+              "Linux kernel BDI /sys/class/bdi/<maj>:<min>/min_ratio dirty "
+              "page budget floor percentage (-1 = keep kernel default, "
+              "0..100 = explicit percentage)",
+              kFileSystemOptions, false, true, kModeAll);
+static bool validate_fuse_bdi_min_ratio(const char *flagname, int32_t value) {
+  return value >= -1 && value <= 100;
+}
+DEFINE_validator(fuse_bdi_min_ratio, &validate_fuse_bdi_min_ratio);
+
 DEFINE_OPTION(fuse_bdi_strict_limit, int32, -1,
               "Linux kernel BDI /sys/class/bdi/<maj>:<min>/strict_limit "
               "(-1 = keep kernel default, 0 = disable, 1 = enable)",
@@ -490,13 +502,22 @@ DEFINE_OPTION(skip_check_bucket, bool, false,
               kOssBucketOptions, false, false, kModeAll);
 
 // ==================== Oss Credential Options ====================
+static bool validate_optional_safe_key_option(const char * /*flagname*/,
+                                              const std::string &value) {
+  return value.empty() ||
+         OssFileSystem::is_safe_sse_or_key_option_value(value);
+}
+
 DEFINE_OPTION(oss_access_key_id, string, "", "OSS access key ID",
               kOssCredentialsOptions, false, false, kModeAll);
+DEFINE_validator(oss_access_key_id, &validate_optional_safe_key_option);
 DEFINE_OPTION(oss_access_key_secret, string, "", "OSS access key secret",
               kOssCredentialsOptions, false, false, kModeAll);
+DEFINE_validator(oss_access_key_secret, &validate_optional_safe_key_option);
 
 DEFINE_OPTION(ram_role, string, "", "RAM role name", kOssCredentialsOptions,
               false, false, kModeOss);
+DEFINE_validator(ram_role, &validate_optional_safe_key_option);
 
 DEFINE_OPTION(credential_process, string, "",
               "External credential process command", kOssCredentialsOptions,
@@ -545,6 +566,7 @@ DEFINE_OPTION(
     cloud_drive_config, string, "",
     "Path to cloud drive JSON config (OneDrive / Google Drive / Baidu Netdisk)",
     kOssCredentialsOptions, false, false, kModeAll);
+DEFINE_validator(cloud_drive_config, &validate_optional_safe_key_option);
 
 // ==================== Caching options ====================
 DEFINE_OPTION(attr_timeout, uint64, 60, "Attribute cache timeout in seconds",
@@ -1019,6 +1041,24 @@ DEFINE_OPTION(
     metrics_filter, string, "oss,internal",
     "Comma-separated metric categories to enable at startup (io,fs,oss,internal,all)",
     kAdvancedOptions, true, true, kModeAll);
+DEFINE_OPTION(
+    metrics_override_tags, string, "",
+    "Optional static override tag value for BoundedAliasTagPolicy metric "
+    "labels (bounds per-mount metric label cardinality)",
+    kAdvancedOptions, false, true, kModeAll);
+DEFINE_OPTION(
+    metrics_disable_low_priority_histograms, bool, false,
+    "Suppress low-priority metric histograms to reduce Prometheus scrape "
+    "and hot-path overhead",
+    kAdvancedOptions, false, true, kModeAll);
+DEFINE_OPTION(
+    metrics_detail_enabled, bool, true,
+    "Enable white-box detail Prometheus metrics (set false for minimal scrapes)",
+    kAdvancedOptions, false, true, kModeAll);
+DEFINE_OPTION(
+    quota_config, string, "/usr/local/share/ossfs2/profiles/quota.json",
+    "Path to ResourceGuard multi-tier QuotaTable JSON configuration file",
+    kAdvancedOptions, false, true, kModeAll);
 
 DEFINE_OPTION(enable_test_signal_handler, bool, false,
               "Enable test signal handler for SIGUSR1", kAdvancedOptions, true,
@@ -1117,15 +1157,32 @@ DEFINE_OPTION(vhost_user_notify_queue, bool, false,
               "(requires VMM with VIRTIO_FS_F_NOTIFICATION support)",
               kFileSystemOptions, false, true, kModeAll);
 
+DEFINE_OPTION(vhost_user_notify_on_empty, bool, true,
+              "Advertise VIRTIO_F_NOTIFY_ON_EMPTY on --vhost_user_socket to "
+              "reduce spurious IRQ signals while preserving low tail latency",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(vhost_user_enable_qos, bool, true,
+              "Enable vhost-user-fs in-flight request QoS limits (when true, "
+              "0 auto-derives container-aware limits; set false for unlimited)",
+              kFileSystemOptions, false, true, kModeAll);
+
+DEFINE_OPTION(enable_ebpf_fuse_metrics, bool, false,
+              "Enable continuous daemon-mode NativeEbpfFuseCollector kprobe "
+              "latency telemetry export on /metrics (requires CAP_BPF/root)",
+              kFileSystemOptions, false, true, kModeAll);
+
 DEFINE_OPTION(vhost_user_mount_inflight_limit, uint64, 0,
               "Per-mount in-flight request QoS limit for --vhost_user_socket "
-              "(0 = unlimited; backpressures avail ring without starving "
+              "(0 = auto-derive when QoS enabled; set --vhost_user_enable_qos=false "
+              "for unlimited; backpressures avail ring without starving "
               "control/flush opcodes)",
               kFileSystemOptions, false, true, kModeAll);
 
 DEFINE_OPTION(vhost_user_global_inflight_limit, uint64, 0,
               "Process-wide in-flight request QoS limit shared across all "
-              "vhost-user-fs mounts (0 = unlimited)",
+              "vhost-user-fs mounts (0 = auto-derive when QoS enabled; set "
+              "--vhost_user_enable_qos=false for unlimited)",
               kFileSystemOptions, false, true, kModeAll);
 
 DEFINE_OPTION(bandwidth_limit_mb, uint64, 0,

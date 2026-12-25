@@ -20,12 +20,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <array>
@@ -35,6 +37,7 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <system_error>
 #include <unordered_set>
 
 #include "common/oplog_persist_engine.h"
@@ -145,6 +148,19 @@ LogCleaner::Report LogCleaner::clean_directory(const std::string &dir_path,
   std::vector<FileEntry> files;
   uint64_t total_bytes = 0;
   struct dirent *de = nullptr;
+  // P70 (G63-P2-06): Resolve active log inode (following symlink if active log
+  // is a symlink) so rotated hardlink/target of the currently open log is
+  // never unlinked!
+  ino_t active_ino = 0;
+  dev_t active_dev = 0;
+  if (!policy.active_log_basename.empty()) {
+    struct stat ast {};
+    std::string ap = dir_path + "/" + policy.active_log_basename;
+    if (::stat(ap.c_str(), &ast) == 0 && S_ISREG(ast.st_mode)) {
+      active_ino = ast.st_ino;
+      active_dev = ast.st_dev;
+    }
+  }
   while ((de = ::readdir(dp)) != nullptr) {
     if (de->d_name[0] == '.') continue;
     std::string name(de->d_name);
@@ -152,8 +168,10 @@ LogCleaner::Report LogCleaner::clean_directory(const std::string &dir_path,
     std::string full = dir_path + "/" + name;
     struct stat st {};
     if (::lstat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
-    const bool active = (!policy.active_log_basename.empty() &&
-                         name == policy.active_log_basename);
+    const bool active =
+        (!policy.active_log_basename.empty() &&
+         name == policy.active_log_basename) ||
+        (active_ino != 0 && st.st_ino == active_ino && st.st_dev == active_dev);
     files.push_back(FileEntry{full, classify_severity(name),
                               static_cast<uint64_t>(st.st_size),
                               st.st_mtim.tv_sec, false, active});
@@ -320,6 +338,154 @@ uint16_t PrefixMountOptionsCodec::crc16_ccitt(std::string_view s) {
     }
   }
   return crc;
+}
+
+bool PrefixMountOptionsCodec::is_secret_option_key(std::string_view key) {
+  std::string low;
+  low.reserve(key.size());
+  for (unsigned char c : key) {
+    low.push_back(static_cast<char>(std::tolower(c)));
+  }
+  return low.find("secret") != std::string::npos ||
+         low.find("token") != std::string::npos ||
+         low.find("password") != std::string::npos ||
+         low.find("passwd") != std::string::npos ||
+         low.find("access_key") != std::string::npos ||
+         low.find("sse_c_key") != std::string::npos ||
+         low.find("credential") != std::string::npos;
+}
+
+static std::string b64url_encode_bytes(const uint8_t *data, size_t len) {
+  static constexpr char kTab[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  std::string out;
+  out.reserve(((len + 2) / 3) * 4);
+  size_t i = 0;
+  while (i + 3 <= len) {
+    uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                 (static_cast<uint32_t>(data[i + 1]) << 8) |
+                 static_cast<uint32_t>(data[i + 2]);
+    out.push_back(kTab[(v >> 18) & 63]);
+    out.push_back(kTab[(v >> 12) & 63]);
+    out.push_back(kTab[(v >> 6) & 63]);
+    out.push_back(kTab[v & 63]);
+    i += 3;
+  }
+  if (i < len) {
+    uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+    if (i + 1 < len) v |= static_cast<uint32_t>(data[i + 1]) << 8;
+    out.push_back(kTab[(v >> 18) & 63]);
+    out.push_back(kTab[(v >> 12) & 63]);
+    if (i + 1 < len) out.push_back(kTab[(v >> 6) & 63]);
+  }
+  return out;
+}
+
+static bool b64url_decode_bytes(std::string_view in, std::string *out) {
+  if (!out) return false;
+  out->clear();
+  auto dec = [](char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '-' || c == '+') return 62;
+    if (c == '_' || c == '/') return 63;
+    return -1;
+  };
+  uint32_t buf = 0;
+  int bits = 0;
+  for (char c : in) {
+    if (c == '=') break;
+    int v = dec(c);
+    if (v < 0) return false;
+    buf = (buf << 6) | static_cast<uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out->push_back(static_cast<char>((buf >> bits) & 0xFFu));
+    }
+  }
+  return true;
+}
+
+std::string PrefixMountOptionsCodec::encode_v2_compressed(
+    const std::map<std::string, std::string> &opts,
+    bool has_dir_attr_metadata) {
+  std::map<std::string, std::string> filtered;
+  for (const auto &[k, v] : opts) {
+    if (k.empty() || is_secret_option_key(k)) continue;
+    filtered[k] = v;
+  }
+  if (has_dir_attr_metadata) {
+    filtered["HasDirectoryAttrMetadata"] = "1";
+  }
+  std::string plain;
+  for (const auto &[k, v] : filtered) {
+    if (!plain.empty()) plain.push_back(';');
+    plain += k;
+    plain.push_back('=');
+    plain += v;
+  }
+  uint64_t h = OfflineCacheInspector::crc64_ecma(plain.data(), plain.size());
+  char hash12[16];
+  std::snprintf(hash12, sizeof(hash12), "%012llx",
+                static_cast<unsigned long long>(h & 0xFFFFFFFFFFFFULL));
+  uLongf comp_bound = ::compressBound(static_cast<uLong>(plain.size()));
+  std::vector<uint8_t> comp(comp_bound);
+  uLongf comp_len = comp_bound;
+  if (::compress2(comp.data(), &comp_len,
+                  reinterpret_cast<const Bytef *>(plain.data()),
+                  static_cast<uLong>(plain.size()), Z_BEST_COMPRESSION) != Z_OK) {
+    return {};
+  }
+  std::string tag = "2.";
+  tag += hash12;
+  tag.push_back('.');
+  tag += b64url_encode_bytes(comp.data(), static_cast<size_t>(comp_len));
+  if (tag.size() > kMaxEncodedTagBytes) return {};
+  return tag;
+}
+
+bool PrefixMountOptionsCodec::decode_v2_compressed(
+    std::string_view tag, std::map<std::string, std::string> *out) {
+  if (!out) return false;
+  out->clear();
+  if (tag.size() < 16 || tag.size() > kMaxEncodedTagBytes) return false;
+  if (tag.compare(0, 2, "2.") != 0 || tag[14] != '.') return false;
+  std::string_view hash12 = tag.substr(2, 12);
+  for (char c : hash12) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  }
+  std::string comp_bytes;
+  if (!b64url_decode_bytes(tag.substr(15), &comp_bytes) || comp_bytes.empty()) {
+    return false;
+  }
+  std::string plain(8192, '\0');
+  uLongf out_len = static_cast<uLongf>(plain.size());
+  int zr = ::uncompress(reinterpret_cast<Bytef *>(plain.data()), &out_len,
+                        reinterpret_cast<const Bytef *>(comp_bytes.data()),
+                        static_cast<uLong>(comp_bytes.size()));
+  if (zr != Z_OK) return false;
+  plain.resize(static_cast<size_t>(out_len));
+  uint64_t h = OfflineCacheInspector::crc64_ecma(plain.data(), plain.size());
+  char expect12[16];
+  std::snprintf(expect12, sizeof(expect12), "%012llx",
+                static_cast<unsigned long long>(h & 0xFFFFFFFFFFFFULL));
+  if (hash12 != expect12) return false;
+  size_t pos = 0;
+  size_t kv_count = 0;
+  while (pos < plain.size()) {
+    if (++kv_count > kMaxKvPairs) return false;
+    size_t sep = plain.find(';', pos);
+    std::string_view item = (sep == std::string::npos)
+                                ? std::string_view(plain).substr(pos)
+                                : std::string_view(plain).substr(pos, sep - pos);
+    pos = (sep == std::string::npos) ? plain.size() : (sep + 1);
+    size_t eq = item.find('=');
+    if (eq == std::string_view::npos || eq == 0) return false;
+    (*out)[std::string(item.substr(0, eq))] = std::string(item.substr(eq + 1));
+  }
+  return true;
 }
 
 std::string PrefixMountOptionsCodec::encode(
@@ -593,84 +759,851 @@ OfflineCacheInspector::Report OfflineCacheInspector::inspect_dir(
       dir_path, repair ? Mode::kRepair : Mode::kInspect, opts);
 }
 
+namespace {
+
+constexpr size_t kStreamChunkBytes = 65536;
+constexpr uint32_t kMaxFramedPageBytes = 64u << 20;
+
+bool read_exact_stream(std::ifstream &ifs, void *dst, size_t len) {
+  if (len == 0) return true;
+  ifs.read(static_cast<char *>(dst), static_cast<std::streamsize>(len));
+  return static_cast<size_t>(ifs.gcount()) == len;
+}
+
+bool read_file_size(const std::string &path, uint64_t *size_out) {
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    return false;
+  }
+  if (size_out) *size_out = static_cast<uint64_t>(st.st_size);
+  return true;
+}
+
+}  // namespace
+
 OfflineCacheInspector::Report OfflineCacheInspector::inspect_file(
     const std::string &path, bool repair) {
+  // P78 (G71-P2-07): Streaming bounded 64 KiB inspection (never loads entire
+  // gigabyte cache/table/journal files into RAM!).
   Report rep;
+  uint64_t file_size = 0;
+  if (!read_file_size(path, &file_size)) {
+    rep.kind = "missing";
+    rep.detail = "cannot open file: " + path;
+    return rep;
+  }
   std::ifstream ifs(path, std::ios::binary);
   if (!ifs.is_open()) {
     rep.kind = "missing";
     rep.detail = "cannot open file: " + path;
     return rep;
   }
-  std::string bytes((std::istreambuf_iterator<char>(ifs)),
-                    std::istreambuf_iterator<char>());
-  ifs.close();
-  const auto *raw = reinterpret_cast<const uint8_t *>(bytes.data());
-  if (bytes.size() >= 8 && std::memcmp(bytes.data(), "OSSFSPS1", 8) == 0) {
-    return inspect_slot_table(bytes);
+
+  // Read only the leading probe prefix (8208 bytes covers A/B headers).
+  const size_t probe_want =
+      static_cast<size_t>(std::min<uint64_t>(file_size, 8208ULL));
+  std::string probe(probe_want, '\0');
+  if (probe_want > 0) {
+    ifs.read(probe.data(), static_cast<std::streamsize>(probe_want));
+    probe.resize(static_cast<size_t>(ifs.gcount()));
   }
-  if (bytes.size() >= 8) {
+  const auto *raw = reinterpret_cast<const uint8_t *>(probe.data());
+
+  // 1. MmapPersistSlotTable ("OSSFSPS1") — streaming 64 KiB slot batches.
+  if (probe.size() >= 8 && std::memcmp(probe.data(), "OSSFSPS1", 8) == 0) {
+    rep.kind = "slot_table";
+    if (file_size < MmapPersistSlotTable::kHeaderBytes ||
+        probe.size() < MmapPersistSlotTable::kHeaderBytes) {
+      rep.corrupt_records = 1;
+      rep.detail = "slot table smaller than 4KiB header";
+      return rep;
+    }
+    uint32_t format_version = 0;
+    uint32_t slot_stride = 0;
+    uint64_t slot_count = 0;
+    uint64_t watermark = 0;
+    std::memcpy(&format_version, probe.data() + 8, 4);
+    std::memcpy(&slot_stride, probe.data() + 12, 4);
+    std::memcpy(&slot_count, probe.data() + 16, 8);
+    std::memcpy(&watermark, probe.data() + 24, 8);
+    if (format_version == 0 ||
+        slot_stride != MmapPersistSlotTable::kSlotPairBytes) {
+      rep.corrupt_records = 1;
+      rep.detail = "invalid slot table header magic/version/stride";
+      return rep;
+    }
+    const uint64_t max_possible_slots =
+        (file_size - MmapPersistSlotTable::kHeaderBytes) /
+        MmapPersistSlotTable::kSlotPairBytes;
+    if (slot_count > max_possible_slots) {
+      rep.corrupt_records = 1;
+      rep.detail = "truncated or overflowing slot table payload";
+      return rep;
+    }
+    ifs.clear();
+    ifs.seekg(static_cast<std::streamoff>(MmapPersistSlotTable::kHeaderBytes),
+              std::ios::beg);
+    const size_t slots_per_chunk =
+        std::max<size_t>(1, kStreamChunkBytes / MmapPersistSlotTable::kSlotPairBytes);
+    std::vector<uint8_t> buf(slots_per_chunk * MmapPersistSlotTable::kSlotPairBytes);
+    rep.total_records = slot_count;
+    uint64_t torn_copies = 0;
+    uint64_t done = 0;
+    while (done < slot_count) {
+      size_t batch =
+          static_cast<size_t>(std::min<uint64_t>(slots_per_chunk, slot_count - done));
+      if (!read_exact_stream(ifs, buf.data(),
+                             batch * MmapPersistSlotTable::kSlotPairBytes)) {
+        rep.corrupt_records++;
+        break;
+      }
+      for (size_t j = 0; j < batch; ++j) {
+        const uint8_t *c0 = buf.data() + j * MmapPersistSlotTable::kSlotPairBytes;
+        const uint8_t *c1 = c0 + MmapPersistSlotTable::kSlotCopyBytes;
+        uint64_t seq0 = 0, seq1 = 0;
+        uint32_t flags0 = 0, flags1 = 0;
+        bool ok0 = validate_slot_copy_crc(c0, &seq0, &flags0);
+        bool ok1 = validate_slot_copy_crc(c1, &seq1, &flags1);
+        if (seq0 > 0 && !ok0) ++torn_copies;
+        if (seq1 > 0 && !ok1) ++torn_copies;
+        if ((seq0 > 0 || seq1 > 0) && !ok0 && !ok1) {
+          rep.corrupt_records++;
+          continue;
+        }
+        if (ok0 && ok1) {
+          uint32_t best_flags = (seq1 > seq0) ? flags1 : flags0;
+          if ((best_flags & 1u) != 0) rep.valid_records++;
+        } else if (ok0) {
+          if ((flags0 & 1u) != 0) rep.valid_records++;
+        } else if (ok1) {
+          if ((flags1 & 1u) != 0) rep.valid_records++;
+        }
+      }
+      done += batch;
+    }
+    rep.format_magic = "OSSFSPS1";
+    rep.format_version = format_version;
+    rep.valid_slots = rep.valid_records;
+    rep.corrupt_slots = rep.corrupt_records + torn_copies;
+    rep.dual_corrupt_slots = rep.corrupt_records;
+    rep.torn_copies = torn_copies;
+    rep.ok = (rep.corrupt_records == 0);
+    rep.healthy = rep.ok;
+    rep.detail = "slot table header & CRC32 records verified (v=" +
+                 std::to_string(format_version) +
+                 ", watermark=" + std::to_string(watermark) +
+                 ", torn_copies=" + std::to_string(torn_copies) + ")";
+    return rep;
+  }
+
+  // 2. GlobalMetaStore / OpLogStore / PersistedDirCursorStore / MmapNodeTable.
+  if (probe.size() >= 8) {
     const uint64_t magic_le = oplog_le::get_u64(raw);
     const uint64_t slot_b_meta_magic =
-        (bytes.size() >= GlobalMetaStore::kSlotBytes + 8)
+        (probe.size() >= GlobalMetaStore::kSlotBytes + 8)
             ? oplog_le::get_u64(raw + GlobalMetaStore::kSlotBytes)
             : 0ULL;
     if (magic_le == GlobalMetaStore::kMagic ||
         slot_b_meta_magic == GlobalMetaStore::kMagic ||
-        std::memcmp(bytes.data(), "OSGMETA1", 8) == 0) {
-      return inspect_global_meta(bytes);
+        std::memcmp(probe.data(), "OSGMETA1", 8) == 0) {
+      // GlobalMetaStore is fixed 8 KiB already captured in `probe`.
+      return inspect_global_meta(probe);
     }
     if (magic_le == OpLogStore::kTableMagic ||
-        std::memcmp(bytes.data(), "OSOPLOG1", 8) == 0) {
-      return inspect_oplog_table(bytes);
+        std::memcmp(probe.data(), "OSOPLOG1", 8) == 0) {
+      if (file_size <= kStreamChunkBytes) {
+        std::string small(static_cast<size_t>(file_size), '\0');
+        ifs.clear();
+        ifs.seekg(0, std::ios::beg);
+        if (read_exact_stream(ifs, small.data(), small.size())) {
+          return inspect_oplog_table(small);
+        }
+      }
+      // Streaming OpLogStore scan for large tables.
+      rep.kind = "oplog_table";
+      rep.format_magic = "OSOPLOG1";
+      if (probe.size() < OpLogStore::kTableHeaderBytes) {
+        rep.corrupt_records = 1;
+        rep.corrupt_slots = 1;
+        rep.detail = "truncated OSOPLOG1 table header (< 4096 bytes)";
+        return rep;
+      }
+      const uint16_t ver = oplog_le::get_u16(raw + 8);
+      const uint16_t slot_sz = oplog_le::get_u16(raw + 10);
+      const uint32_t stored_crc = oplog_le::get_u32(raw + 12);
+      const uint64_t mount_id = oplog_le::get_u64(raw + 16);
+      const uint64_t capacity = oplog_le::get_u64(raw + 24);
+      rep.format_version = ver;
+      uint8_t htmp[32];
+      std::memcpy(htmp, raw, 32);
+      oplog_le::put_u32(htmp + 12, 0u);
+      if (magic_le != OpLogStore::kTableMagic ||
+          ver != OpLogStore::kFormatVersion ||
+          slot_sz != static_cast<uint16_t>(OpLogStore::kSlotSize) ||
+          oplog_le::crc32c_sw(htmp, 32) != stored_crc || capacity == 0) {
+        rep.corrupt_records = 1;
+        rep.corrupt_slots = 1;
+        rep.detail = "invalid OSOPLOG1 table header magic/version/CRC32C";
+        return rep;
+      }
+      const uint64_t max_slots =
+          (file_size - OpLogStore::kTableHeaderBytes) / OpLogStore::kSlotSize;
+      if (capacity > max_slots) {
+        rep.corrupt_records = 1;
+        rep.corrupt_slots = 1;
+        rep.detail = "truncated OSOPLOG1 slot payload: capacity=" +
+                     std::to_string(capacity) +
+                     " avail_slots=" + std::to_string(max_slots);
+        return rep;
+      }
+      ifs.clear();
+      ifs.seekg(static_cast<std::streamoff>(OpLogStore::kTableHeaderBytes),
+                std::ios::beg);
+      const size_t slots_per_chunk =
+          std::max<size_t>(1, kStreamChunkBytes / OpLogStore::kSlotSize);
+      std::vector<uint8_t> buf(slots_per_chunk * OpLogStore::kSlotSize);
+      std::unordered_set<OpLogStore::Key, OpLogStore::KeyHash> seen_active;
+      uint64_t ready_cnt = 0, done_cnt = 0, scanned = 0;
+      while (scanned < capacity) {
+        size_t batch = static_cast<size_t>(
+            std::min<uint64_t>(slots_per_chunk, capacity - scanned));
+        if (!read_exact_stream(ifs, buf.data(), batch * OpLogStore::kSlotSize)) {
+          rep.corrupt_records++;
+          rep.corrupt_slots++;
+          break;
+        }
+        for (size_t j = 0; j < batch; ++j) {
+          const uint8_t *ca = buf.data() + j * OpLogStore::kSlotSize;
+          const uint8_t *cb = ca + OpLogStore::kRecordSize;
+          // Reuse inline decode logic via single-slot buffer validation:
+          auto decode_rec = [](const uint8_t in[OpLogStore::kRecordSize],
+                               OpLogStore::Record *rec_out, uint64_t *seq_out) {
+            if (oplog_le::get_u16(in + 0) != OpLogStore::kFormatVersion) return false;
+            const uint16_t raw_status = oplog_le::get_u16(in + 2);
+            if (raw_status > static_cast<uint16_t>(OpLogStore::OpStatus::kAborted))
+              return false;
+            const uint32_t plen = oplog_le::get_u32(in + 40);
+            if (plen > OpLogStore::kMaxPayloadSize) return false;
+            const uint32_t sc = oplog_le::get_u32(in + 44);
+            uint8_t tmp[OpLogStore::kRecordSize];
+            std::memcpy(tmp, in, OpLogStore::kRecordSize);
+            oplog_le::put_u32(tmp + 44, 0u);
+            if (oplog_le::crc32c_sw(tmp, OpLogStore::kRecordSize) != sc) return false;
+            const uint64_t seq = oplog_le::get_u64(in + 32);
+            if (seq == 0) return false;
+            if (seq_out) *seq_out = seq;
+            if (rec_out) {
+              rec_out->status = static_cast<OpLogStore::OpStatus>(raw_status);
+              rec_out->key.slot_id = static_cast<int32_t>(oplog_le::get_u32(in + 8));
+              rec_out->key.unique = oplog_le::get_u64(in + 16);
+            }
+            return true;
+          };
+          OpLogStore::Record ra{}, rb{};
+          uint64_t sa = 0, sb = 0;
+          const bool va = decode_rec(ca, &ra, &sa);
+          const bool vb = decode_rec(cb, &rb, &sb);
+          const bool za = oplog_le::is_all_zero(ca, OpLogStore::kRecordSize);
+          const bool zb = oplog_le::is_all_zero(cb, OpLogStore::kRecordSize);
+          if (!va && !vb) {
+            if (za && zb) continue;
+            rep.total_records++;
+            rep.corrupt_records++;
+            rep.corrupt_slots++;
+            rep.dual_corrupt_slots++;
+            continue;
+          }
+          if (va && vb && sa == sb) {
+            rep.total_records++;
+            rep.corrupt_records++;
+            rep.corrupt_slots++;
+            rep.dual_corrupt_slots++;
+            continue;
+          }
+          if ((!va && !za) || (!vb && !zb)) {
+            rep.torn_copies++;
+            rep.corrupt_slots++;
+          }
+          const OpLogStore::Record &win = (va && (!vb || sa > sb)) ? ra : rb;
+          rep.total_records++;
+          if (win.status == OpLogStore::OpStatus::kReady ||
+              win.status == OpLogStore::OpStatus::kDone) {
+            if (!seen_active.insert(win.key).second) {
+              rep.corrupt_records++;
+              rep.corrupt_slots++;
+              continue;
+            }
+            if (win.status == OpLogStore::OpStatus::kReady) ready_cnt++;
+            else done_cnt++;
+          }
+          rep.valid_records++;
+          rep.valid_slots++;
+        }
+        scanned += batch;
+      }
+      rep.ok = (rep.corrupt_records == 0 && rep.dual_corrupt_slots == 0);
+      rep.healthy = rep.ok;
+      rep.detail = "mount_id=" + std::to_string(mount_id) +
+                   " capacity=" + std::to_string(capacity) +
+                   " valid_slots=" + std::to_string(rep.valid_slots) +
+                   " ready=" + std::to_string(ready_cnt) +
+                   " done=" + std::to_string(done_cnt) +
+                   " torn_copies=" + std::to_string(rep.torn_copies) +
+                   " dual_corrupt_slots=" +
+                   std::to_string(rep.dual_corrupt_slots);
+      return rep;
     }
     if (magic_le == PersistedDirCursorStore::kFileMagic ||
-        std::memcmp(bytes.data(), "OSDIRCUR", 8) == 0) {
-      return inspect_dir_cursor_store(bytes);
+        std::memcmp(probe.data(), "OSDIRCUR", 8) == 0) {
+      if (file_size <= kStreamChunkBytes) {
+        std::string small(static_cast<size_t>(file_size), '\0');
+        ifs.clear();
+        ifs.seekg(0, std::ios::beg);
+        if (read_exact_stream(ifs, small.data(), small.size())) {
+          return inspect_dir_cursor_store(small);
+        }
+      }
+      rep.kind = "dir_cursor_store";
+      rep.format_magic = "OSDIRCUR";
+      if (probe.size() < PersistedDirCursorStore::kHeaderBytes) {
+        rep.corrupt_records = 1;
+        rep.corrupt_slots = 1;
+        rep.detail = "truncated OSDIRCUR header (< 4096 bytes)";
+        return rep;
+      }
+      const uint64_t raw_cap = oplog_le::get_u64(raw + 8);
+      const uint32_t hdr_ver = oplog_le::get_u32(raw + 16);
+      const uint32_t stored_crc = oplog_le::get_u32(raw + 20);
+      rep.format_version = hdr_ver;
+      bool hdr_ok =
+          (magic_le == PersistedDirCursorStore::kFileMagic && raw_cap > 0);
+      if (hdr_ok) {
+        if (hdr_ver == PersistedDirCursorStore::kHeaderVersion) {
+          hdr_ok = (oplog_le::crc32c_sw(raw, 20) == stored_crc);
+        } else if (!(hdr_ver == 0 && stored_crc == 0)) {
+          hdr_ok = false;
+        }
+      }
+      if (!hdr_ok) {
+        rep.corrupt_records = 1;
+        rep.corrupt_slots = 1;
+        rep.detail = "invalid OSDIRCUR header magic/version/CRC32C";
+        return rep;
+      }
+      const uint64_t max_slots =
+          (file_size - PersistedDirCursorStore::kHeaderBytes) /
+          PersistedDirCursorStore::kSlotBytes;
+      if (raw_cap > max_slots) {
+        rep.corrupt_records = 1;
+        rep.corrupt_slots = 1;
+        rep.detail = "truncated OSDIRCUR slot payload: capacity=" +
+                     std::to_string(raw_cap) +
+                     " avail_slots=" + std::to_string(max_slots);
+        return rep;
+      }
+      ifs.clear();
+      ifs.seekg(static_cast<std::streamoff>(PersistedDirCursorStore::kHeaderBytes),
+                std::ios::beg);
+      const size_t slots_per_chunk =
+          std::max<size_t>(1, kStreamChunkBytes / PersistedDirCursorStore::kSlotBytes);
+      std::vector<uint8_t> buf(slots_per_chunk * PersistedDirCursorStore::kSlotBytes);
+      std::unordered_set<uint64_t> seen_active_fhs;
+      uint64_t active_cursors = 0, scanned = 0;
+      auto decode_cur = [](const uint8_t in[PersistedDirCursorStore::kCopyBytes],
+                           uint64_t *fh_out, uint64_t *seq_out, bool *occ_out) {
+        if (oplog_le::get_u32(in + 0) != PersistedDirCursorStore::kCopyMagic)
+          return false;
+        const uint32_t mlen = oplog_le::get_u32(in + 40);
+        if (mlen > PersistedDirCursorStore::kMaxMarkerBytes) return false;
+        const uint32_t sc = oplog_le::get_u32(in + 44);
+        uint8_t tmp[PersistedDirCursorStore::kCopyBytes];
+        std::memcpy(tmp, in, PersistedDirCursorStore::kCopyBytes);
+        oplog_le::put_u32(tmp + 44, 0u);
+        if (oplog_le::crc32c_sw(tmp, PersistedDirCursorStore::kCopyBytes) != sc)
+          return false;
+        const uint64_t seq = oplog_le::get_u64(in + 8);
+        if (seq == 0) return false;
+        const uint32_t flags = oplog_le::get_u32(in + 4);
+        if (seq_out) *seq_out = seq;
+        if (occ_out) *occ_out = (flags & 1u) != 0;
+        if (fh_out) *fh_out = oplog_le::get_u64(in + 16);
+        return true;
+      };
+      while (scanned < raw_cap) {
+        size_t batch = static_cast<size_t>(
+            std::min<uint64_t>(slots_per_chunk, raw_cap - scanned));
+        if (!read_exact_stream(ifs, buf.data(),
+                               batch * PersistedDirCursorStore::kSlotBytes)) {
+          rep.corrupt_records++;
+          rep.corrupt_slots++;
+          break;
+        }
+        for (size_t j = 0; j < batch; ++j) {
+          const uint8_t *ca = buf.data() + j * PersistedDirCursorStore::kSlotBytes;
+          const uint8_t *cb = ca + PersistedDirCursorStore::kCopyBytes;
+          uint64_t fha = 0, fhb = 0, sa = 0, sb = 0;
+          bool oa = false, ob = false;
+          const bool va = decode_cur(ca, &fha, &sa, &oa);
+          const bool vb = decode_cur(cb, &fhb, &sb, &ob);
+          const bool za = oplog_le::is_all_zero(ca, PersistedDirCursorStore::kCopyBytes);
+          const bool zb = oplog_le::is_all_zero(cb, PersistedDirCursorStore::kCopyBytes);
+          if (!va && !vb) {
+            if (za && zb) continue;
+            rep.total_records++;
+            rep.corrupt_records++;
+            rep.corrupt_slots++;
+            rep.dual_corrupt_slots++;
+            continue;
+          }
+          if (va && vb && sa == sb) {
+            rep.total_records++;
+            rep.corrupt_records++;
+            rep.corrupt_slots++;
+            rep.dual_corrupt_slots++;
+            continue;
+          }
+          if ((!va && !za) || (!vb && !zb)) {
+            rep.torn_copies++;
+            rep.corrupt_slots++;
+          }
+          const bool a_wins = va && (!vb || sa > sb);
+          const uint64_t fh = a_wins ? fha : fhb;
+          const bool occ = a_wins ? oa : ob;
+          rep.total_records++;
+          if (occ) {
+            if (fh == 0 || !seen_active_fhs.insert(fh).second) {
+              rep.corrupt_records++;
+              rep.corrupt_slots++;
+              continue;
+            }
+            active_cursors++;
+          }
+          rep.valid_records++;
+          rep.valid_slots++;
+        }
+        scanned += batch;
+      }
+      rep.ok = (rep.corrupt_records == 0 && rep.dual_corrupt_slots == 0);
+      rep.healthy = rep.ok;
+      rep.detail = "header_v=" + std::to_string(hdr_ver) +
+                   " capacity=" + std::to_string(raw_cap) +
+                   " valid_slots=" + std::to_string(rep.valid_slots) +
+                   " active_cursors=" + std::to_string(active_cursors) +
+                   " torn_copies=" + std::to_string(rep.torn_copies) +
+                   " dual_corrupt_slots=" +
+                   std::to_string(rep.dual_corrupt_slots);
+      return rep;
     }
+
     uint64_t magic64 = 0;
-    std::memcpy(&magic64, bytes.data(), 8);
+    std::memcpy(&magic64, probe.data(), 8);
     uint64_t magic64_b = 0;
-    if (bytes.size() >= MmapNodeTable::kHeaderSlotBytes + 8) {
-      std::memcpy(&magic64_b, bytes.data() + MmapNodeTable::kHeaderSlotBytes,
+    if (probe.size() >= MmapNodeTable::kHeaderSlotBytes + 8) {
+      std::memcpy(&magic64_b, probe.data() + MmapNodeTable::kHeaderSlotBytes,
                   8);
     }
     if (magic64 == MmapNodeTable::kMagic ||
         magic64_b == MmapNodeTable::kMagic ||
-        std::memcmp(bytes.data(), "OSNDTBL1", 8) == 0) {
-      return inspect_mmap_nodetable(bytes);
+        std::memcmp(probe.data(), "OSNDTBL1", 8) == 0) {
+      if (file_size <= kStreamChunkBytes) {
+        std::string small(static_cast<size_t>(file_size), '\0');
+        ifs.clear();
+        ifs.seekg(0, std::ios::beg);
+        if (read_exact_stream(ifs, small.data(), small.size())) {
+          return inspect_mmap_nodetable(small);
+        }
+      }
+      rep.kind = "mmap_nodetable";
+      rep.format_magic = "OSNDTBL1";
+      if (probe.size() < MmapNodeTable::kDualHeaderBytes) {
+        rep.corrupt_records = 1;
+        rep.corrupt_slots = 1;
+        rep.dual_corrupt_slots = 1;
+        rep.detail = "truncated OSNDTBL1 header";
+        return rep;
+      }
+      MmapNodeTable::SuperHeader ha{}, hb{};
+      std::memcpy(&ha, probe.data(), sizeof(ha));
+      std::memcpy(&hb, probe.data() + MmapNodeTable::kHeaderSlotBytes,
+                  sizeof(hb));
+      const bool ha_zero = oplog_le::is_all_zero(raw, sizeof(ha));
+      const bool hb_zero =
+          oplog_le::is_all_zero(raw + MmapNodeTable::kHeaderSlotBytes, sizeof(hb));
+      const bool va_ok = (ha.magic == MmapNodeTable::kMagic &&
+                          ha.version == MmapNodeTable::kVersion && ha.seq > 0 &&
+                          ha.crc32 == ha.compute_crc());
+      const bool vb_ok = (hb.magic == MmapNodeTable::kMagic &&
+                          hb.version == MmapNodeTable::kVersion && hb.seq > 0 &&
+                          hb.crc32 == hb.compute_crc());
+      if (!va_ok && !vb_ok) {
+        return inspect_mmap_nodetable(probe);
+      }
+      if (va_ok && vb_ok && ha.seq == hb.seq) {
+        rep.format_version = ha.version;
+        rep.total_records = 2;
+        rep.corrupt_records = 2;
+        rep.corrupt_slots = 2;
+        rep.dual_corrupt_slots = 1;
+        rep.detail = "equal-seq OSNDTBL1 SuperHeader corruption: seq=" +
+                     std::to_string(ha.seq);
+        return rep;
+      }
+      int valid_hdrs = 0;
+      if (va_ok) {
+        valid_hdrs++;
+        rep.total_records++;
+        rep.valid_records++;
+      } else if (!ha_zero) {
+        rep.total_records++;
+        rep.torn_copies++;
+        rep.corrupt_slots++;
+      }
+      if (vb_ok) {
+        valid_hdrs++;
+        rep.total_records++;
+        rep.valid_records++;
+      } else if (!hb_zero) {
+        rep.total_records++;
+        rep.torn_copies++;
+        rep.corrupt_slots++;
+      }
+      const MmapNodeTable::SuperHeader &chosen =
+          (va_ok && (!vb_ok || ha.seq >= hb.seq)) ? ha : hb;
+      rep.format_version = chosen.version;
+      size_t page_sz = 4096;
+      if (chosen.page_size >= 4096 &&
+          (chosen.page_size & (chosen.page_size - 1u)) == 0) {
+        page_sz = static_cast<size_t>(chosen.page_size);
+      }
+      const size_t header_region_bytes =
+          ((MmapNodeTable::kDualHeaderBytes + page_sz - 1) / page_sz) * page_sz;
+      const uint64_t avail_slots =
+          (file_size > header_region_bytes)
+              ? (file_size - header_region_bytes) /
+                    sizeof(MmapNodeTable::NodeSlotAB)
+              : 0;
+      if (chosen.slot_capacity > avail_slots) {
+        rep.corrupt_records++;
+        rep.corrupt_slots++;
+        rep.detail = "truncated OSNDTBL1 v2 NodeSlotAB payload: slot_capacity=" +
+                     std::to_string(chosen.slot_capacity) +
+                     " avail_slots=" + std::to_string(avail_slots);
+        return rep;
+      }
+      ifs.clear();
+      ifs.seekg(static_cast<std::streamoff>(header_region_bytes), std::ios::beg);
+      const size_t slots_per_chunk =
+          std::max<size_t>(1, kStreamChunkBytes / sizeof(MmapNodeTable::NodeSlotAB));
+      std::vector<MmapNodeTable::NodeSlotAB> buf(slots_per_chunk);
+      std::unordered_set<uint64_t> seen_live_nodeids;
+      uint64_t occupied_slots = 0, scanned = 0;
+      while (scanned < chosen.slot_capacity) {
+        size_t batch = static_cast<size_t>(
+            std::min<uint64_t>(slots_per_chunk, chosen.slot_capacity - scanned));
+        if (!read_exact_stream(ifs, buf.data(),
+                               batch * sizeof(MmapNodeTable::NodeSlotAB))) {
+          rep.corrupt_records++;
+          rep.corrupt_slots++;
+          break;
+        }
+        for (size_t j = 0; j < batch; ++j) {
+          const auto &ab = buf[j];
+          const auto *c0 = reinterpret_cast<const uint8_t *>(&ab.copies[0]);
+          const auto *c1 = reinterpret_cast<const uint8_t *>(&ab.copies[1]);
+          const bool z0 = oplog_le::is_all_zero(c0, sizeof(MmapNodeTable::NodeSlot));
+          const bool z1 = oplog_le::is_all_zero(c1, sizeof(MmapNodeTable::NodeSlot));
+          const bool v0 = (ab.copies[0].slot_seq > 0 &&
+                           ab.copies[0].crc32 == ab.copies[0].compute_crc());
+          const bool v1 = (ab.copies[1].slot_seq > 0 &&
+                           ab.copies[1].crc32 == ab.copies[1].compute_crc());
+          if (!v0 && !v1) {
+            if (z0 && z1) continue;
+            rep.total_records++;
+            rep.corrupt_records++;
+            rep.corrupt_slots++;
+            rep.dual_corrupt_slots++;
+            continue;
+          }
+          if (v0 && v1 && ab.copies[0].slot_seq == ab.copies[1].slot_seq) {
+            rep.total_records++;
+            rep.corrupt_records++;
+            rep.corrupt_slots++;
+            rep.dual_corrupt_slots++;
+            continue;
+          }
+          if ((!v0 && !z0) || (!v1 && !z1)) {
+            rep.torn_copies++;
+            rep.corrupt_slots++;
+          }
+          const MmapNodeTable::NodeSlot &win =
+              (v0 && (!v1 || ab.copies[0].slot_seq > ab.copies[1].slot_seq))
+                  ? ab.copies[0]
+                  : ab.copies[1];
+          rep.total_records++;
+          if ((win.flags & MmapNodeTable::kFlagOccupied) != 0) {
+            if (win.nodeid == 0 || !seen_live_nodeids.insert(win.nodeid).second) {
+              rep.corrupt_records++;
+              rep.corrupt_slots++;
+              continue;
+            }
+            occupied_slots++;
+          }
+          rep.valid_records++;
+          rep.valid_slots++;
+        }
+        scanned += batch;
+      }
+      rep.ok = (valid_hdrs >= 1 && rep.corrupt_records == 0 &&
+                rep.dual_corrupt_slots == 0);
+      rep.healthy = rep.ok;
+      rep.detail = "valid_headers=" + std::to_string(valid_hdrs) +
+                   " seq=" + std::to_string(chosen.seq) +
+                   " active_nodes=" + std::to_string(chosen.active_nodes) +
+                   " occupied_slots=" + std::to_string(occupied_slots) +
+                   " valid_slots=" + std::to_string(rep.valid_slots) +
+                   " torn_copies=" + std::to_string(rep.torn_copies) +
+                   " dual_corrupt_slots=" +
+                   std::to_string(rep.dual_corrupt_slots);
+      return rep;
     }
   }
-  if (bytes.size() >= 4) {
+
+  // 3. MmapNodeTable WAL ("NJWL") — streaming record-by-record.
+  if (probe.size() >= 4) {
     uint32_t magic32 = 0;
-    std::memcpy(&magic32, bytes.data(), 4);
+    std::memcpy(&magic32, probe.data(), 4);
     if (magic32 == MmapNodeTable::JournalRecord::kWalMagic ||
-        std::memcmp(bytes.data(), "NJWL", 4) == 0) {
-      return inspect_nodetable_wal(bytes);
+        std::memcmp(probe.data(), "NJWL", 4) == 0) {
+      rep.kind = "nodetable_wal";
+      rep.format_magic = "NJWL";
+      rep.format_version = 1;
+      ifs.clear();
+      ifs.seekg(0, std::ios::beg);
+      uint64_t pos = 0;
+      std::string name_buf;
+      while (pos < file_size) {
+        if (file_size - pos < sizeof(MmapNodeTable::JournalRecord)) {
+          rep.corrupt_records++;
+          break;
+        }
+        MmapNodeTable::JournalRecord jr{};
+        if (!read_exact_stream(ifs, &jr, sizeof(jr))) {
+          rep.corrupt_records++;
+          break;
+        }
+        if (jr.magic != MmapNodeTable::JournalRecord::kWalMagic) {
+          rep.corrupt_records++;
+          break;
+        }
+        const uint64_t rec_len = sizeof(jr) + static_cast<uint64_t>(jr.name_len);
+        if (file_size - pos < rec_len || jr.name_len > kStreamChunkBytes) {
+          rep.corrupt_records++;
+          break;
+        }
+        name_buf.resize(jr.name_len);
+        if (jr.name_len > 0 && !read_exact_stream(ifs, name_buf.data(), jr.name_len)) {
+          rep.corrupt_records++;
+          break;
+        }
+        rep.total_records++;
+        if (jr.crc32 == jr.compute_crc(name_buf)) {
+          rep.valid_records++;
+        } else {
+          rep.corrupt_records++;
+        }
+        pos += rec_len;
+      }
+      rep.ok = (rep.corrupt_records == 0 && rep.valid_records > 0);
+      rep.healthy = rep.ok;
+      rep.detail = "nodetable_wal_records=" + std::to_string(rep.valid_records) +
+                   " corrupt=" + std::to_string(rep.corrupt_records);
+      return rep;
     }
   }
-  if (bytes.size() >= 4) {
+
+  // 4. ODCP framed pages / `.odcp_crc` sidecar — 64 KiB streaming CRC32C.
+  if (probe.size() >= 4) {
     uint32_t magic = 0;
-    std::memcpy(&magic, bytes.data(), 4);
+    std::memcpy(&magic, probe.data(), 4);
     if (magic == DiskCachePageHeader::kMagic) {
       const bool is_sidecar =
           path.size() >= 9 && path.compare(path.size() - 9, 9, ".odcp_crc") == 0;
+      ifs.clear();
+      ifs.seekg(0, std::ios::beg);
       if (is_sidecar) {
-        return inspect_crc_sidecar(path, bytes, repair);
+        rep.kind = "disk_cache_crc_sidecar";
+        rep.format_magic = "ODCP";
+        rep.format_version = 1;
+        uint64_t off = 0, last_good_off = 0;
+        const size_t hdrs_per_chunk =
+            std::max<size_t>(1, kStreamChunkBytes / sizeof(DiskCachePageHeader));
+        std::vector<DiskCachePageHeader> hbuf(hdrs_per_chunk);
+        while (off < file_size) {
+          if (file_size - off < sizeof(DiskCachePageHeader)) {
+            rep.corrupt_records++;
+            rep.detail = "truncated trailing sidecar header";
+            break;
+          }
+          size_t batch = static_cast<size_t>(std::min<uint64_t>(
+              hdrs_per_chunk, (file_size - off) / sizeof(DiskCachePageHeader)));
+          if (!read_exact_stream(ifs, hbuf.data(),
+                                 batch * sizeof(DiskCachePageHeader))) {
+            rep.corrupt_records++;
+            rep.detail = "short read on sidecar header";
+            break;
+          }
+          bool bad = false;
+          for (size_t j = 0; j < batch; ++j) {
+            const auto &hdr = hbuf[j];
+            rep.total_records++;
+            if (hdr.magic != DiskCachePageHeader::kMagic ||
+                DiskCachePageCrcVerifier::compute_header_crc(hdr) !=
+                    hdr.header_crc32c) {
+              rep.corrupt_records++;
+              rep.detail = "sidecar header CRC32C mismatch at offset " +
+                           std::to_string(off);
+              bad = true;
+              break;
+            }
+            rep.valid_records++;
+            off += sizeof(hdr);
+            last_good_off = off;
+          }
+          if (bad) break;
+        }
+        ifs.close();
+        if (rep.corrupt_records > 0 && repair) {
+          if (::truncate(path.c_str(), static_cast<off_t>(last_good_off)) == 0) {
+            rep.repaired_bytes = file_size - last_good_off;
+            rep.detail += " (truncated to last valid record)";
+          }
+        }
+        rep.ok = (rep.corrupt_records == 0);
+        rep.healthy = rep.ok;
+        return rep;
       }
-      return inspect_framed_pages(path, bytes, repair);
+
+      // Framed disk cache pages — stream payload in 64 KiB chunks.
+      rep.kind = "framed_disk_cache";
+      rep.format_magic = "ODCP";
+      rep.format_version = 1;
+      uint64_t off = 0, last_good_off = 0;
+      std::vector<char> chunk(kStreamChunkBytes);
+      while (off < file_size) {
+        if (file_size - off < sizeof(DiskCachePageHeader)) {
+          rep.corrupt_records++;
+          rep.detail = "truncated trailing page header";
+          break;
+        }
+        DiskCachePageHeader hdr{};
+        if (!read_exact_stream(ifs, &hdr, sizeof(hdr))) {
+          rep.corrupt_records++;
+          rep.detail = "short read on page header";
+          break;
+        }
+        if (hdr.magic != DiskCachePageHeader::kMagic ||
+            DiskCachePageCrcVerifier::compute_header_crc(hdr) !=
+                hdr.header_crc32c) {
+          rep.corrupt_records++;
+          rep.detail = "header CRC32C mismatch";
+          break;
+        }
+        if (hdr.data_len > kMaxFramedPageBytes ||
+            file_size - off - sizeof(hdr) < hdr.data_len) {
+          rep.corrupt_records++;
+          rep.detail = "truncated page payload";
+          break;
+        }
+        rep.total_records++;
+        uint32_t data_crc = 0;
+        uint32_t rem = hdr.data_len;
+        bool io_err = false;
+        while (rem > 0) {
+          size_t want = std::min<size_t>(rem, chunk.size());
+          if (!read_exact_stream(ifs, chunk.data(), want)) {
+            io_err = true;
+            break;
+          }
+          data_crc = DiskCachePageCrcVerifier::crc32c(chunk.data(), want, data_crc);
+          rem -= static_cast<uint32_t>(want);
+        }
+        if (io_err || data_crc != hdr.data_crc32c) {
+          rep.corrupt_records++;
+          rep.detail =
+              "data CRC32C mismatch on page " + std::to_string(hdr.page_idx);
+          break;
+        }
+        rep.valid_records++;
+        off += sizeof(hdr) + hdr.data_len;
+        last_good_off = off;
+      }
+      ifs.close();
+      if (rep.corrupt_records > 0 && repair) {
+        if (::truncate(path.c_str(), static_cast<off_t>(last_good_off)) == 0) {
+          rep.repaired_bytes = file_size - last_good_off;
+          rep.detail += " (truncated to last valid offset)";
+        }
+      }
+      rep.ok = (rep.corrupt_records == 0);
+      rep.healthy = rep.ok;
+      return rep;
     }
   }
-  if (bytes.rfind("PREPARE ", 0) == 0 || bytes.rfind("COMMIT ", 0) == 0 ||
-      bytes.empty()) {
-    return inspect_unlink_wal(bytes);
+
+  // 5. Unlink intent WAL — line-by-line streaming.
+  if (probe.rfind("PREPARE ", 0) == 0 || probe.rfind("COMMIT ", 0) == 0 ||
+      probe.empty()) {
+    rep.kind = "unlink_wal";
+    ifs.clear();
+    ifs.seekg(0, std::ios::beg);
+    std::string line;
+    std::map<std::string, bool> uncommitted;
+    while (std::getline(ifs, line)) {
+      if (line.empty()) continue;
+      rep.total_records++;
+      if (line.rfind("PREPARE ", 0) == 0) {
+        uncommitted[line.substr(8)] = true;
+        rep.valid_records++;
+      } else if (line.rfind("COMMIT ", 0) == 0) {
+        uncommitted.erase(line.substr(7));
+        rep.valid_records++;
+      } else {
+        rep.corrupt_records++;
+      }
+    }
+    rep.ok = (rep.corrupt_records == 0);
+    rep.healthy = rep.ok;
+    rep.detail = "uncommitted_intents=" + std::to_string(uncommitted.size());
+    return rep;
   }
-  if (!bytes.empty() && bytes.front() == '{' &&
-      (bytes.find("\"entry_id\"") != std::string::npos ||
-       bytes.find("\"content_sha256\"") != std::string::npos ||
+
+  // 6. CloudDrive JSONL journal — line-by-line streaming.
+  if (!probe.empty() && probe.front() == '{' &&
+      (probe.find("\"entry_id\"") != std::string::npos ||
+       probe.find("\"content_sha256\"") != std::string::npos ||
        path.find("journal") != std::string::npos)) {
-    return inspect_cd_journal(bytes);
+    rep.kind = "cd_journal";
+    ifs.clear();
+    ifs.seekg(0, std::ios::beg);
+    std::string line;
+    while (std::getline(ifs, line)) {
+      while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+        line.pop_back();
+      }
+      if (line.empty()) continue;
+      rep.total_records++;
+      if (is_valid_json_object_line(line)) {
+        rep.valid_records++;
+      } else {
+        rep.corrupt_records++;
+      }
+    }
+    rep.ok = (rep.corrupt_records == 0 && rep.total_records > 0);
+    rep.healthy = rep.ok;
+    rep.detail = "cd_journal records=" + std::to_string(rep.valid_records);
+    return rep;
   }
+
   rep.kind = "unknown";
   rep.detail = "unrecognized cache/journal file magic";
   return rep;
@@ -1381,6 +2314,7 @@ OfflineCacheInspector::Report OfflineCacheInspector::inspect_cd_journal(
 
 OfflineCacheInspector::Report OfflineCacheInspector::export_verified_framed_pages(
     const std::string &src_path, const std::string &dst_path) {
+  // P78 (G71-P2-07): Streaming 64 KiB verified page export (zero whole-file RAM).
   Report rep;
   rep.kind = "framed_disk_cache";
   rep.mode = "export";
@@ -1388,13 +2322,16 @@ OfflineCacheInspector::Report OfflineCacheInspector::export_verified_framed_page
     rep.detail = "export requires --export-to <output_path>";
     return rep;
   }
+  uint64_t file_size = 0;
+  if (!read_file_size(src_path, &file_size)) {
+    rep.detail = "cannot open source file: " + src_path;
+    return rep;
+  }
   std::ifstream ifs(src_path, std::ios::binary);
   if (!ifs.is_open()) {
     rep.detail = "cannot open source file: " + src_path;
     return rep;
   }
-  std::string bytes((std::istreambuf_iterator<char>(ifs)),
-                    std::istreambuf_iterator<char>());
   int out_fd = ::open(dst_path.c_str(),
                       O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                       0600);
@@ -1403,43 +2340,55 @@ OfflineCacheInspector::Report OfflineCacheInspector::export_verified_framed_page
                  dst_path;
     return rep;
   }
-  size_t off = 0;
+  std::vector<char> chunk(kStreamChunkBytes);
+  uint64_t off = 0;
   uint64_t exported = 0;
   bool write_failed = false;
-  while (off < bytes.size()) {
-    if (bytes.size() - off < sizeof(DiskCachePageHeader)) {
+  while (off < file_size) {
+    if (file_size - off < sizeof(DiskCachePageHeader)) {
       rep.corrupt_records++;
       break;
     }
     DiskCachePageHeader hdr{};
-    std::memcpy(&hdr, bytes.data() + off, sizeof(hdr));
+    if (!read_exact_stream(ifs, &hdr, sizeof(hdr))) {
+      rep.corrupt_records++;
+      break;
+    }
     if (hdr.magic != DiskCachePageHeader::kMagic ||
         DiskCachePageCrcVerifier::compute_header_crc(hdr) !=
             hdr.header_crc32c ||
-        bytes.size() - off - sizeof(hdr) < hdr.data_len) {
+        hdr.data_len > kMaxFramedPageBytes ||
+        file_size - off - sizeof(hdr) < hdr.data_len) {
       rep.corrupt_records++;
       break;
     }
     rep.total_records++;
-    auto vr = DiskCachePageCrcVerifier::verify_page(
-        hdr, hdr.page_idx, bytes.data() + off + sizeof(hdr), hdr.data_len);
-    if (vr != DiskCachePageCrcVerifier::VerifyResult::kOk) {
-      rep.corrupt_records++;
-      break;
-    }
-    const char *p = bytes.data() + off + sizeof(hdr);
-    size_t rem = hdr.data_len;
+    uint32_t data_crc = 0;
+    uint32_t rem = hdr.data_len;
+    bool io_err = false;
     while (rem > 0) {
-      ssize_t w = ::write(out_fd, p, rem);
-      if (w < 0 && errno == EINTR) continue;
-      if (w <= 0) {
-        write_failed = true;
+      size_t want = std::min<size_t>(rem, chunk.size());
+      if (!read_exact_stream(ifs, chunk.data(), want)) {
+        io_err = true;
         break;
       }
-      p += w;
-      rem -= static_cast<size_t>(w);
+      data_crc = DiskCachePageCrcVerifier::crc32c(chunk.data(), want, data_crc);
+      const char *p = chunk.data();
+      size_t wrem = want;
+      while (wrem > 0) {
+        ssize_t w = ::write(out_fd, p, wrem);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+          write_failed = true;
+          break;
+        }
+        p += w;
+        wrem -= static_cast<size_t>(w);
+      }
+      if (write_failed) break;
+      rem -= static_cast<uint32_t>(want);
     }
-    if (write_failed) {
+    if (io_err || write_failed || data_crc != hdr.data_crc32c) {
       rep.corrupt_records++;
       break;
     }
@@ -1447,9 +2396,10 @@ OfflineCacheInspector::Report OfflineCacheInspector::export_verified_framed_page
     rep.valid_records++;
     off += sizeof(hdr) + hdr.data_len;
   }
-  (void)::fdatasync(out_fd);
-  ::close(out_fd);
-  if (rep.corrupt_records > 0 || rep.valid_records == 0 || write_failed) {
+  bool sync_ok = (::fdatasync(out_fd) == 0);
+  bool close_ok = (::close(out_fd) == 0);
+  if (rep.corrupt_records > 0 || rep.valid_records == 0 || write_failed ||
+      !sync_ok || !close_ok) {
     (void)::unlink(dst_path.c_str());
     rep.ok = false;
     rep.detail = "export aborted and unlinked partial target: " + dst_path;
@@ -1465,23 +2415,57 @@ OfflineCacheInspector::Report OfflineCacheInspector::export_verified_framed_page
 bool OfflineCacheInspector::verify_remote_reconcile(const std::string &path,
                                                     const RunOptions &opts,
                                                     Report *rep) {
+  // P70 (G63-P1-28): Streaming bounded verification (zero whole-file RAM OOM!)
+  // and exact ETag sidecar / structured header key match (no raw payload
+  // `bytes.find(etag)` false positives!).
   if (!opts.expected_etag.empty()) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open()) {
-      rep->ok = false;
-      rep->detail += " (reconcile open failed)";
-      return false;
+    auto trim_etag = [](std::string s) {
+      while (!s.empty() && (s.back() == '\r' || s.back() == '\n' ||
+                            s.back() == ' ' || s.back() == '\t' ||
+                            s.back() == '"')) {
+        s.pop_back();
+      }
+      size_t start = 0;
+      while (start < s.size() &&
+             (s[start] == ' ' || s[start] == '\t' || s[start] == '"')) {
+        ++start;
+      }
+      return s.substr(start);
+    };
+    const std::string want_etag = trim_etag(opts.expected_etag);
+    bool etag_matched = false;
+    {
+      std::ifstream efs(path + ".etag");
+      if (efs.is_open()) {
+        std::string sidecar_etag;
+        std::getline(efs, sidecar_etag);
+        etag_matched = (trim_etag(sidecar_etag) == want_etag);
+      }
     }
-    std::string bytes((std::istreambuf_iterator<char>(ifs)),
-                      std::istreambuf_iterator<char>());
-    if (bytes.find(opts.expected_etag) == std::string::npos &&
-        rep->kind != "framed_disk_cache") {
+    if (!etag_matched && rep->kind == "cd_journal") {
+      // Only check structured JSON ETag fields line-by-line (bounded stream).
+      std::ifstream ifs(path, std::ios::binary);
+      std::string line;
+      size_t lines_checked = 0;
+      const std::string p1 = "\"etag\":\"" + want_etag + "\"";
+      const std::string p2 = "\"remote_version\":\"" + want_etag + "\"";
+      const std::string p3 = "\"expected_version\":\"" + want_etag + "\"";
+      while (std::getline(ifs, line) && lines_checked++ < 100000) {
+        if (line.find(p1) != std::string::npos ||
+            line.find(p2) != std::string::npos ||
+            line.find(p3) != std::string::npos) {
+          etag_matched = true;
+          break;
+        }
+      }
+    }
+    if (!etag_matched) {
       rep->ok = false;
       rep->detail +=
           " (remote ETag mismatch: expected " + opts.expected_etag + ")";
       return false;
     }
-    rep->detail += "; etag_reconciled=" + opts.expected_etag;
+    rep->detail += "; etag_reconciled=" + want_etag;
   }
   if (opts.has_expected_crc64) {
     std::ifstream ifs(path, std::ios::binary);
@@ -1489,23 +2473,33 @@ bool OfflineCacheInspector::verify_remote_reconcile(const std::string &path,
       rep->ok = false;
       return false;
     }
-    std::string bytes((std::istreambuf_iterator<char>(ifs)),
-                      std::istreambuf_iterator<char>());
     uint64_t calc = 0;
+    std::vector<char> chunk(65536);
     if (rep->kind == "framed_disk_cache") {
-      size_t off = 0;
-      while (off + sizeof(DiskCachePageHeader) <= bytes.size()) {
+      while (true) {
         DiskCachePageHeader hdr{};
-        std::memcpy(&hdr, bytes.data() + off, sizeof(hdr));
+        if (!ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr))) break;
         if (hdr.magic != DiskCachePageHeader::kMagic ||
-            bytes.size() - off - sizeof(hdr) < hdr.data_len) {
+            hdr.data_len > (16ULL << 20)) {
           break;
         }
-        calc = crc64_ecma(bytes.data() + off + sizeof(hdr), hdr.data_len, calc);
-        off += sizeof(hdr) + hdr.data_len;
+        uint32_t rem = hdr.data_len;
+        while (rem > 0) {
+          size_t to_read = std::min<size_t>(rem, chunk.size());
+          if (!ifs.read(chunk.data(), static_cast<std::streamsize>(to_read))) {
+            rem = 0;
+            break;
+          }
+          calc = crc64_ecma(chunk.data(), to_read, calc);
+          rem -= static_cast<uint32_t>(to_read);
+        }
       }
     } else {
-      calc = crc64_ecma(bytes.data(), bytes.size(), 0);
+      while (ifs.read(chunk.data(), static_cast<std::streamsize>(chunk.size())) ||
+             ifs.gcount() > 0) {
+        calc = crc64_ecma(chunk.data(), static_cast<size_t>(ifs.gcount()), calc);
+        if (ifs.eof()) break;
+      }
     }
     if (calc != opts.expected_crc64) {
       rep->ok = false;
@@ -1875,14 +2869,22 @@ OfflineCacheInspector::Report OfflineCacheInspector::inspect_unlink_wal(
 
 std::string OfflineCacheInspector::dump_records_json(const std::string &path,
                                                      size_t max_records) {
-  std::string bytes;
+  // P78 (G71-P2-07): Streaming bounded 64 KiB record dump (no whole-file RAM).
+  uint64_t file_size = 0;
+  if (!read_file_size(path, &file_size)) {
+    return "{\"ok\":false,\"error\":\"cannot open file\",\"records\":[]}";
+  }
   std::ifstream ifs(path, std::ios::binary);
   if (!ifs.is_open()) {
     return "{\"ok\":false,\"error\":\"cannot open file\",\"records\":[]}";
   }
-  std::ostringstream ss;
-  ss << ifs.rdbuf();
-  bytes = ss.str();
+  const size_t probe_want =
+      static_cast<size_t>(std::min<uint64_t>(file_size, 4096ULL));
+  std::string probe(probe_want, '\0');
+  if (probe_want > 0) {
+    ifs.read(probe.data(), static_cast<std::streamsize>(probe_want));
+    probe.resize(static_cast<size_t>(ifs.gcount()));
+  }
 
   std::ostringstream out;
   out << "{\"path\":\"";
@@ -1893,21 +2895,23 @@ std::string OfflineCacheInspector::dump_records_json(const std::string &path,
   out << "\",\"records\":[";
   size_t emitted = 0;
 
-  if (bytes.size() >= MmapPersistSlotTable::kHeaderBytes &&
-      std::memcmp(bytes.data(), "OSSFSPS1", 8) == 0) {
+  if (file_size >= MmapPersistSlotTable::kHeaderBytes &&
+      probe.size() >= MmapPersistSlotTable::kHeaderBytes &&
+      std::memcmp(probe.data(), "OSSFSPS1", 8) == 0) {
     uint64_t slot_count = 0;
-    std::memcpy(&slot_count, bytes.data() + 16, 8);
-    const size_t max_slots =
-        (bytes.size() - MmapPersistSlotTable::kHeaderBytes) /
+    std::memcpy(&slot_count, probe.data() + 16, 8);
+    const uint64_t max_slots =
+        (file_size - MmapPersistSlotTable::kHeaderBytes) /
         MmapPersistSlotTable::kSlotPairBytes;
-    const size_t limit =
-        static_cast<size_t>(std::min<uint64_t>(slot_count, max_slots));
-    for (size_t i = 0; i < limit && emitted < max_records; ++i) {
-      const size_t off = MmapPersistSlotTable::kHeaderBytes +
-                         i * MmapPersistSlotTable::kSlotPairBytes;
-      const auto *c0 = reinterpret_cast<const uint8_t *>(bytes.data() + off);
-      const auto *c1 = reinterpret_cast<const uint8_t *>(
-          bytes.data() + off + MmapPersistSlotTable::kSlotCopyBytes);
+    const uint64_t limit = std::min<uint64_t>(slot_count, max_slots);
+    ifs.clear();
+    ifs.seekg(static_cast<std::streamoff>(MmapPersistSlotTable::kHeaderBytes),
+              std::ios::beg);
+    std::vector<uint8_t> pair_buf(MmapPersistSlotTable::kSlotPairBytes);
+    for (uint64_t i = 0; i < limit && emitted < max_records; ++i) {
+      if (!read_exact_stream(ifs, pair_buf.data(), pair_buf.size())) break;
+      const uint8_t *c0 = pair_buf.data();
+      const uint8_t *c1 = pair_buf.data() + MmapPersistSlotTable::kSlotCopyBytes;
       uint64_t s0 = 0, s1 = 0;
       uint32_t f0 = 0, f1 = 0;
       bool ok0 = validate_slot_copy_crc(c0, &s0, &f0);
@@ -1949,10 +2953,11 @@ std::string OfflineCacheInspector::dump_records_json(const std::string &path,
     return out.str();
   }
 
-  if (bytes.rfind("PREPARE ", 0) == 0 || bytes.rfind("COMMIT ", 0) == 0) {
-    std::istringstream iss(bytes);
+  if (probe.rfind("PREPARE ", 0) == 0 || probe.rfind("COMMIT ", 0) == 0) {
+    ifs.clear();
+    ifs.seekg(0, std::ios::beg);
     std::string line;
-    while (std::getline(iss, line) && emitted < max_records) {
+    while (std::getline(ifs, line) && emitted < max_records) {
       if (line.empty()) continue;
       if (emitted > 0) out << ',';
       out << "{\"line\":\"";
@@ -1967,24 +2972,39 @@ std::string OfflineCacheInspector::dump_records_json(const std::string &path,
     return out.str();
   }
 
-  size_t pos = 0;
-  while (pos + sizeof(DiskCachePageHeader) <= bytes.size() &&
+  ifs.clear();
+  ifs.seekg(0, std::ios::beg);
+  std::vector<char> chunk(kStreamChunkBytes);
+  uint64_t pos = 0;
+  while (pos + sizeof(DiskCachePageHeader) <= file_size &&
          emitted < max_records) {
     DiskCachePageHeader hdr{};
-    std::memcpy(&hdr, bytes.data() + pos, sizeof(hdr));
+    if (!read_exact_stream(ifs, &hdr, sizeof(hdr))) break;
     if (hdr.magic != DiskCachePageHeader::kMagic) break;
-    size_t rec_len = sizeof(hdr) + hdr.data_len;
-    bool intact = (pos + rec_len <= bytes.size()) &&
-                  (DiskCachePageCrcVerifier::verify_page(
-                       hdr, hdr.page_idx, bytes.data() + pos + sizeof(hdr),
-                       hdr.data_len) ==
-                   DiskCachePageCrcVerifier::VerifyResult::kOk);
+    uint64_t rec_len = sizeof(hdr) + static_cast<uint64_t>(hdr.data_len);
+    bool intact = false;
+    if (hdr.data_len <= kMaxFramedPageBytes && pos + rec_len <= file_size &&
+        DiskCachePageCrcVerifier::compute_header_crc(hdr) == hdr.header_crc32c) {
+      uint32_t data_crc = 0;
+      uint32_t rem = hdr.data_len;
+      bool io_err = false;
+      while (rem > 0) {
+        size_t want = std::min<size_t>(rem, chunk.size());
+        if (!read_exact_stream(ifs, chunk.data(), want)) {
+          io_err = true;
+          break;
+        }
+        data_crc = DiskCachePageCrcVerifier::crc32c(chunk.data(), want, data_crc);
+        rem -= static_cast<uint32_t>(want);
+      }
+      intact = (!io_err && data_crc == hdr.data_crc32c);
+    }
     if (emitted > 0) out << ',';
     out << "{\"offset\":" << pos << ",\"page_index\":" << hdr.page_idx
         << ",\"data_len\":" << hdr.data_len << ",\"valid\":"
         << (intact ? "true" : "false") << "}";
     ++emitted;
-    if (pos + rec_len > bytes.size()) break;
+    if (pos + rec_len > file_size || hdr.data_len > kMaxFramedPageBytes) break;
     pos += rec_len;
   }
   out << "],\"kind\":\"disk_cache_pages\",\"emitted\":" << emitted
@@ -2003,11 +3023,47 @@ void PeriodicTaskScheduler::Handle::cancel() {
 
 void PeriodicTaskScheduler::Handle::cancel_and_wait() {
   if (!st_) return;
+  // P76 (G71-P1-23): First mark cancelled, then purge any queued copies from
+  // `async_queue_` (decrementing `running_count`) AND check whether the caller
+  // is an async worker thread so worker self-wait can NEVER deadlock!
+  {
+    std::lock_guard<std::mutex> lk(st_->state_mu);
+    st_->cancelled = true;
+  }
+  bool caller_is_async_worker = false;
+  uint32_t purged = 0;
+  if (auto pool = st_->async_pool.lock()) {
+    std::lock_guard<std::mutex> plk(pool->mu);
+    const auto self_tid = std::this_thread::get_id();
+    for (const auto &wtid : pool->worker_tids) {
+      if (wtid == self_tid) {
+        caller_is_async_worker = true;
+        break;
+      }
+    }
+    for (auto it = pool->queue.begin(); it != pool->queue.end();) {
+      if (it->get() == st_.get()) {
+        it = pool->queue.erase(it);
+        ++purged;
+      } else {
+        ++it;
+      }
+    }
+  }
   {
     std::unique_lock<std::mutex> lk(st_->state_mu);
-    st_->cancelled = true;
-    if (!(st_->running_count > 0 &&
-          st_->running_tid == std::this_thread::get_id())) {
+    if (purged > 0) {
+      st_->running_count =
+          (st_->running_count > purged) ? (st_->running_count - purged) : 0u;
+      if (st_->running_count == 0) {
+        st_->running_tid = std::thread::id{};
+        st_->state_cv.notify_all();
+      }
+    }
+    const bool same_running_thread =
+        (st_->running_count > 0 &&
+         st_->running_tid == std::this_thread::get_id());
+    if (!same_running_thread && !caller_is_async_worker) {
       st_->state_cv.wait(lk, [&]() { return st_->running_count == 0; });
     }
   }
@@ -2015,13 +3071,173 @@ void PeriodicTaskScheduler::Handle::cancel_and_wait() {
 }
 
 void PeriodicTaskScheduler::Handle::update_interval(uint64_t new_interval_ms,
-                                                    uint64_t now_ms) {
+                                                    uint64_t now_ms,
+                                                    bool run_soon) {
   if (!st_ || new_interval_ms == 0) return;
   std::lock_guard<std::mutex> lk(st_->state_mu);
   st_->interval_ms = new_interval_ms;
-  if (now_ms > 0) {
+  if (run_soon) {
+    st_->next_run_ms = now_ms;
+  } else if (now_ms > 0) {
     st_->next_run_ms = now_ms + new_interval_ms;
   }
+}
+
+PeriodicTaskScheduler::~PeriodicTaskScheduler() {
+  stop_async_workers();
+}
+
+void PeriodicTaskScheduler::enable_async_workers(size_t num_workers) {
+  std::vector<std::thread> to_rollback;
+  {
+    std::lock_guard<std::mutex> lk(async_pool_->mu);
+    if (!async_workers_.empty()) return;
+    async_pool_->stopping = false;
+    async_pool_->worker_tids.clear();
+    const size_t nw = std::clamp<size_t>(num_workers, 1, 8);
+    async_workers_.reserve(nw);
+    try {
+      for (size_t i = 0; i < nw; ++i) {
+        async_workers_.emplace_back([this]() { async_worker_loop(); });
+        async_pool_->worker_tids.push_back(async_workers_.back().get_id());
+      }
+      return;
+    } catch (const std::system_error &) {
+      // P76 (G71-P1-23): Roll back partially spawned workers cleanly on EAGAIN.
+      async_pool_->stopping = true;
+      async_pool_->worker_tids.clear();
+      to_rollback.swap(async_workers_);
+    }
+  }
+  async_pool_->cv.notify_all();
+  for (auto &t : to_rollback) {
+    if (t.joinable()) t.join();
+  }
+}
+
+void PeriodicTaskScheduler::stop_async_workers() {
+  std::vector<std::thread> to_join;
+  {
+    std::lock_guard<std::mutex> lk(async_pool_->mu);
+    async_pool_->stopping = true;
+    // Release running_count for any queued-but-unstarted tasks so
+    // Handle::cancel_and_wait() never hangs on shutdown.
+    while (!async_pool_->queue.empty()) {
+      auto st = std::move(async_pool_->queue.front());
+      async_pool_->queue.pop_front();
+      if (st) {
+        std::lock_guard<std::mutex> slk(st->state_mu);
+        if (st->running_count > 0) st->running_count--;
+        if (st->running_count == 0) {
+          st->running_tid = std::thread::id{};
+          st->state_cv.notify_all();
+        }
+      }
+    }
+    async_pool_->worker_tids.clear();
+    to_join.swap(async_workers_);
+  }
+  async_pool_->cv.notify_all();
+  for (auto &t : to_join) {
+    if (t.joinable()) {
+      if (t.get_id() == std::this_thread::get_id()) {
+        t.detach();
+      } else {
+        t.join();
+      }
+    }
+  }
+}
+
+void PeriodicTaskScheduler::async_worker_loop() {
+#ifdef __linux__
+  (void)::pthread_setname_np(::pthread_self(), "ossfs2-ptask");
+#endif
+  while (true) {
+    std::shared_ptr<TaskState> st;
+    {
+      std::unique_lock<std::mutex> lk(async_pool_->mu);
+      async_pool_->cv.wait(lk, [&]() {
+        return async_pool_->stopping || !async_pool_->queue.empty();
+      });
+      if (async_pool_->stopping && async_pool_->queue.empty()) return;
+      st = std::move(async_pool_->queue.front());
+      async_pool_->queue.pop_front();
+    }
+    if (!st) continue;
+    std::function<void()> fn_copy;
+    bool run_it = false;
+    {
+      std::lock_guard<std::mutex> slk(st->state_mu);
+      if (!st->cancelled && st->fn) {
+        fn_copy = st->fn;
+        st->running_tid = std::this_thread::get_id();
+        run_it = true;
+      }
+    }
+    if (run_it) {
+      try {
+        fn_copy();
+      } catch (...) {
+      }
+    }
+    {
+      std::lock_guard<std::mutex> slk(st->state_mu);
+      if (st->running_count > 0) st->running_count--;
+      if (st->running_count == 0) {
+        st->running_tid = std::thread::id{};
+        st->state_cv.notify_all();
+      }
+    }
+  }
+}
+
+size_t PeriodicTaskScheduler::tick_async(uint64_t now_ms) {
+  {
+    std::lock_guard<std::mutex> lk(async_pool_->mu);
+    if (async_workers_.empty()) {
+      // Fallback to synchronous tick when async pool isn't enabled.
+      return tick(now_ms);
+    }
+  }
+  std::vector<std::shared_ptr<TaskState>> due;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    due.reserve(tasks_.size());
+    for (auto it = tasks_.begin(); it != tasks_.end();) {
+      auto &st = *it;
+      std::lock_guard<std::mutex> slk(st->state_mu);
+      if (st->cancelled) {
+        it = tasks_.erase(it);
+        continue;
+      }
+      // Non-overlapping guard: skip re-dispatching a task already in flight.
+      if (now_ms >= st->next_run_ms && st->running_count == 0) {
+        st->running_count++;
+        st->runs++;
+        st->next_run_ms = now_ms + st->interval_ms;
+        due.push_back(st);
+      }
+      ++it;
+    }
+  }
+  if (!due.empty()) {
+    std::lock_guard<std::mutex> lk(async_pool_->mu);
+    if (!async_pool_->stopping) {
+      for (auto &st : due) {
+        async_pool_->queue.push_back(std::move(st));
+      }
+      async_pool_->cv.notify_all();
+    } else {
+      for (auto &st : due) {
+        std::lock_guard<std::mutex> slk(st->state_mu);
+        if (st->running_count > 0) st->running_count--;
+        if (st->running_count == 0) st->state_cv.notify_all();
+      }
+      return 0;
+    }
+  }
+  return due.size();
 }
 
 PeriodicTaskScheduler::Handle PeriodicTaskScheduler::add_scoped_task(
@@ -2033,6 +3249,7 @@ PeriodicTaskScheduler::Handle PeriodicTaskScheduler::add_scoped_task(
   st->interval_ms = interval_ms;
   st->next_run_ms = start_now_ms + (phase_offset_ms % interval_ms);
   st->fn = std::move(fn);
+  st->async_pool = async_pool_;
   {
     std::lock_guard<std::mutex> lk(mu_);
     tasks_.push_back(st);
@@ -2049,6 +3266,7 @@ PeriodicTaskScheduler::Handle PeriodicTaskScheduler::add_task(
   st->interval_ms = interval_ms;
   st->next_run_ms = start_now_ms + (phase_offset_ms % interval_ms);
   st->fn = std::move(fn);
+  st->async_pool = async_pool_;
   {
     std::lock_guard<std::mutex> lk(mu_);
     tasks_.push_back(st);
@@ -2057,6 +3275,9 @@ PeriodicTaskScheduler::Handle PeriodicTaskScheduler::add_task(
 }
 
 size_t PeriodicTaskScheduler::tick(uint64_t now_ms) {
+  // P63 (G63-P0-05): Do NOT pre-increment `running_count` for all due tasks
+  // before running any of them — otherwise task A calling `B.cancel_and_wait()`
+  // on the same thread deadlocks waiting for B's unstarted `running_count == 1`.
   std::vector<std::shared_ptr<TaskState>> snap;
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -2069,14 +3290,13 @@ size_t PeriodicTaskScheduler::tick(uint64_t now_ms) {
         continue;
       }
       if (now_ms >= st->next_run_ms) {
-        st->running_count++;
-        st->runs++;
         st->next_run_ms = now_ms + st->interval_ms;
         snap.push_back(st);
       }
       ++it;
     }
   }
+  size_t ran = 0;
   for (auto &st : snap) {
     std::function<void()> fn_copy;
     bool run_it = false;
@@ -2084,21 +3304,34 @@ size_t PeriodicTaskScheduler::tick(uint64_t now_ms) {
       std::lock_guard<std::mutex> slk(st->state_mu);
       if (!st->cancelled && st->fn) {
         fn_copy = st->fn;
+        st->running_count++;
+        st->runs++;
         st->running_tid = std::this_thread::get_id();
         run_it = true;
       }
     }
-    if (run_it) fn_copy();
-    {
-      std::lock_guard<std::mutex> slk(st->state_mu);
-      if (st->running_count > 0) st->running_count--;
-      if (st->running_count == 0) {
-        st->running_tid = std::thread::id{};
-        st->state_cv.notify_all();
+    if (!run_it) continue;
+    ++ran;
+    // P76 (G71-P1-23): RAII finish guard + exception isolation so a throwing
+    // synchronous callback NEVER leaves `running_count > 0` and deadlocks
+    // `Handle::cancel_and_wait()`!
+    struct FinishGuard {
+      TaskState *state;
+      ~FinishGuard() {
+        std::lock_guard<std::mutex> slk(state->state_mu);
+        if (state->running_count > 0) state->running_count--;
+        if (state->running_count == 0) {
+          state->running_tid = std::thread::id{};
+          state->state_cv.notify_all();
+        }
       }
+    } finish_guard{st.get()};
+    try {
+      fn_copy();
+    } catch (...) {
     }
   }
-  return snap.size();
+  return ran;
 }
 
 size_t PeriodicTaskScheduler::task_count() const {
@@ -2147,22 +3380,49 @@ SubprocessRunner::Result SubprocessRunner::run(
   (void)::fcntl(pipefd[0], F_SETFL,
                 ::fcntl(pipefd[0], F_GETFL, 0) | O_NONBLOCK);
 
+  // P76 (G71-P1-24): Redirect STDIN to /dev/null and check EVERY posix_spawn_*
+  // return code with full resource cleanup on failure.
   posix_spawn_file_actions_t fa;
-  posix_spawn_file_actions_init(&fa);
-  posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
-  posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDERR_FILENO);
-  posix_spawn_file_actions_addclose(&fa, pipefd[0]);
-  posix_spawn_file_actions_addclose(&fa, pipefd[1]);
-
+  int rc = ::posix_spawn_file_actions_init(&fa);
+  if (rc != 0) {
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    res.spawn_errno = rc;
+    return res;
+  }
   posix_spawnattr_t attr;
-  posix_spawnattr_init(&attr);
+  rc = ::posix_spawnattr_init(&attr);
+  if (rc != 0) {
+    ::posix_spawn_file_actions_destroy(&fa);
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    res.spawn_errno = rc;
+    return res;
+  }
   sigset_t empty_mask, default_sigs;
   sigemptyset(&empty_mask);
   sigfillset(&default_sigs);
-  posix_spawnattr_setsigmask(&attr, &empty_mask);
-  posix_spawnattr_setsigdefault(&attr, &default_sigs);
-  posix_spawnattr_setflags(&attr,
-                           POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+  if ((rc = ::posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null",
+                                               O_RDONLY, 0)) != 0 ||
+      (rc = ::posix_spawn_file_actions_adddup2(&fa, pipefd[1],
+                                               STDOUT_FILENO)) != 0 ||
+      (rc = ::posix_spawn_file_actions_adddup2(&fa, pipefd[1],
+                                               STDERR_FILENO)) != 0 ||
+      (rc = ::posix_spawn_file_actions_addclose(&fa, pipefd[0])) != 0 ||
+      (rc = ::posix_spawn_file_actions_addclose(&fa, pipefd[1])) != 0 ||
+      (rc = ::posix_spawnattr_setsigmask(&attr, &empty_mask)) != 0 ||
+      (rc = ::posix_spawnattr_setsigdefault(&attr, &default_sigs)) != 0 ||
+      (rc = ::posix_spawnattr_setpgroup(&attr, 0)) != 0 ||
+      (rc = ::posix_spawnattr_setflags(
+           &attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF |
+                      POSIX_SPAWN_SETPGROUP)) != 0) {
+    ::posix_spawn_file_actions_destroy(&fa);
+    ::posix_spawnattr_destroy(&attr);
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    res.spawn_errno = rc;
+    return res;
+  }
 
   std::vector<char *> cargv;
   cargv.reserve(argv.size() + 1);
@@ -2171,8 +3431,8 @@ SubprocessRunner::Result SubprocessRunner::run(
 
   pid_t pid = -1;
   int sret = ::posix_spawnp(&pid, cargv[0], &fa, &attr, cargv.data(), ::environ);
-  posix_spawn_file_actions_destroy(&fa);
-  posix_spawnattr_destroy(&attr);
+  ::posix_spawn_file_actions_destroy(&fa);
+  ::posix_spawnattr_destroy(&attr);
   ::close(pipefd[1]);
   if (sret != 0) {
     ::close(pipefd[0]);
@@ -2183,17 +3443,47 @@ SubprocessRunner::Result SubprocessRunner::run(
   auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   std::string raw;
-  const size_t raw_cap =
-      (max_output_bytes > 0) ? (max_output_bytes * 2 + 4096) : 65536;
+  // Guard against `max_output_bytes * 2 + 4096` unsigned overflow.
+  constexpr size_t kMaxRawCapBytes = 64ULL << 20;
+  size_t raw_cap = 65536;
+  if (max_output_bytes > 0) {
+    if (max_output_bytes >= (kMaxRawCapBytes - 4096) / 2) {
+      raw_cap = kMaxRawCapBytes;
+    } else {
+      raw_cap = max_output_bytes * 2 + 4096;
+    }
+  }
   char buf[4096];
   bool eof = false;
+  bool killed_pg = false;
+  int status = 0;
+  bool reaped = false;
+  auto kill_pg_escalated = [&]() {
+    if (killed_pg) return;
+    killed_pg = true;
+    (void)::kill(-pid, SIGTERM);
+    (void)::kill(pid, SIGTERM);
+    for (int k = 0; k < 20; ++k) {
+      pid_t w = ::waitpid(pid, &status, WNOHANG);
+      if (w == pid) {
+        reaped = true;
+        return;
+      }
+      if (w < 0 && errno != EINTR) return;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    (void)::kill(-pid, SIGKILL);
+    (void)::kill(pid, SIGKILL);
+  };
   while (!eof) {
     auto now = std::chrono::steady_clock::now();
     int wait_ms = 0;
     if (timeout_ms > 0) {
       if (now >= deadline) {
         res.timed_out = true;
-        (void)::kill(pid, SIGKILL);
+        // P59 (P2-8) + P76 (G71-P1-24): Kill ENTIRE child process group (-pid)
+        // with SIGTERM -> SIGKILL escalation so grandchildren cannot hang wait!
+        kill_pg_escalated();
         break;
       }
       wait_ms = static_cast<int>(
@@ -2207,6 +3497,13 @@ SubprocessRunner::Result SubprocessRunner::run(
     pfd.fd = pipefd[0];
     pfd.events = POLLIN;
     int pr = ::poll(&pfd, 1, std::max(1, wait_ms));
+    if (pr > 0 && (pfd.revents & (POLLERR | POLLNVAL)) &&
+        !(pfd.revents & POLLIN)) {
+      // P67 (G63-P1-19): Exit immediately on broken/invalid pipe revents
+      // instead of busy-looping until timeout.
+      eof = true;
+      break;
+    }
     if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
       while (true) {
         ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
@@ -2232,18 +3529,279 @@ SubprocessRunner::Result SubprocessRunner::run(
   }
   ::close(pipefd[0]);
 
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  // P76 (G71-P1-24): Poll waitpid(WNOHANG) until deadline expires (in case the
+  // child closed stdout/stderr early and kept running), escalating SIGTERM ->
+  // SIGKILL to `-pid` on timeout instead of unbounded blocking waitpid(..., 0)!
+  while (!reaped) {
+    pid_t wr = ::waitpid(pid, &status, timeout_ms > 0 ? WNOHANG : 0);
+    if (wr == pid) {
+      reaped = true;
+      break;
+    }
+    if (wr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (timeout_ms > 0 && std::chrono::steady_clock::now() >= deadline) {
+      res.timed_out = true;
+      if (!killed_pg) {
+        kill_pg_escalated();
+      } else {
+        (void)::kill(-pid, SIGKILL);
+        (void)::kill(pid, SIGKILL);
+      }
+      // Final blocking wait after SIGKILL to avoid leaving a zombie.
+      while (true) {
+        pid_t w2 = ::waitpid(pid, &status, 0);
+        if (w2 == pid) {
+          reaped = true;
+          break;
+        }
+        if (w2 < 0 && errno == EINTR) continue;
+        break;
+      }
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
-  if (WIFEXITED(status)) {
-    res.exit_code = WEXITSTATUS(status);
-  } else if (WIFSIGNALED(status)) {
-    res.exit_code = 128 + WTERMSIG(status);
+  if (reaped) {
+    if (WIFEXITED(status)) {
+      res.exit_code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+      res.exit_code = 128 + WTERMSIG(status);
+    }
   }
   bool tail_trunc = false;
   res.output = utf8_safe_tail_truncate(raw, max_output_bytes, &tail_trunc);
   if (tail_trunc) res.truncated = true;
   return res;
+}
+
+AsyncRestartEventCollector::AsyncRestartEventCollector(size_t max_queue,
+                                                       std::string proc_name)
+    : max_queue_(max_queue > 0 ? max_queue : 16),
+      proc_name_(std::move(proc_name)) {}
+
+AsyncRestartEventCollector::~AsyncRestartEventCollector() { stop(); }
+
+void AsyncRestartEventCollector::start() {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (running_) return;
+  running_ = true;
+  try {
+    worker_ = std::thread(&AsyncRestartEventCollector::worker_loop, this);
+  } catch (const std::system_error &) {
+    // P78 (G71-P2-08): Roll back running_ on thread spawn failure.
+    running_ = false;
+  }
+}
+
+void AsyncRestartEventCollector::stop() {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!running_) return;
+    running_ = false;
+  }
+  cv_.notify_all();
+  if (worker_.joinable()) {
+    if (worker_.get_id() == std::this_thread::get_id()) {
+      worker_.detach();
+    } else {
+      worker_.join();
+    }
+  }
+}
+
+bool AsyncRestartEventCollector::enqueue_dmesg_sample(std::string dmesg_text) {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!running_) return false;
+  if (queue_.size() >= max_queue_) {
+    dropped_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  queue_.push_back(std::move(dmesg_text));
+  cv_.notify_one();
+  return true;
+}
+
+std::vector<RestartEventCollector::Event>
+AsyncRestartEventCollector::recent_events() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return events_;
+}
+
+void AsyncRestartEventCollector::worker_loop() {
+#ifdef __linux__
+  (void)::pthread_setname_np(::pthread_self(), "ossfs2-dmesg");
+#endif
+  while (true) {
+    std::string sample;
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&]() { return !running_ || !queue_.empty(); });
+      if (!running_ && queue_.empty()) break;
+      sample = std::move(queue_.front());
+      queue_.pop_front();
+    }
+    auto parsed = RestartEventCollector::parse_dmesg(sample, proc_name_);
+    if (!parsed.empty()) {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (auto &ev : parsed) {
+        // P69 (G63-P1-21): Parse optional leading dmesg `[  1234.567890]`
+        // monotonic timestamp from `raw_line` to deduplicate repeated polls.
+        double ev_ts = -1.0;
+        if (!ev.raw_line.empty() && ev.raw_line.front() == '[') {
+          size_t rb = ev.raw_line.find(']');
+          if (rb != std::string::npos && rb > 1) {
+            std::string ts_s = ev.raw_line.substr(1, rb - 1);
+            char *ep = nullptr;
+            double v = std::strtod(ts_s.c_str(), &ep);
+            if (ep != ts_s.c_str() && v >= 0.0) ev_ts = v;
+          }
+        }
+        if (ev_ts >= 0.0 && last_seen_dmesg_ts_ >= 0.0 &&
+            ev_ts <= last_seen_dmesg_ts_) {
+          continue;
+        }
+        if (ev_ts > last_seen_dmesg_ts_) last_seen_dmesg_ts_ = ev_ts;
+        events_.push_back(std::move(ev));
+        if (events_.size() > 256) {
+          events_.erase(events_.begin());
+        }
+      }
+    }
+  }
+}
+
+KmodMonitor::Snapshot KmodMonitor::sample(
+    const std::string &vduse_dev_dir, const std::string &kmod_version_file,
+    const std::string &expected_version) {
+  Snapshot s;
+  // P58 (N-P1-28) + P69 (G63-P1-22): Exclude actively mounted virtiofs/vduse
+  // tags AND `devname=` options from /proc/mounts, and scan both `/dev/vduse`
+  // and `/dev/hpvs_vduse*` when using the default path.
+  std::unordered_set<std::string> active_mounts;
+  {
+    std::ifstream mfs("/proc/mounts");
+    std::string line;
+    while (std::getline(mfs, line)) {
+      std::istringstream iss(line);
+      std::string src, dst, fstype, opts;
+      if (iss >> src >> dst >> fstype >> opts) {
+        if (fstype == "virtiofs" || fstype.find("fuse") != std::string::npos) {
+          active_mounts.insert(src);
+          size_t dp = opts.find("devname=");
+          if (dp != std::string::npos) {
+            size_t vs = dp + 8;
+            size_t ve = opts.find(',', vs);
+            std::string dn = opts.substr(
+                vs, ve == std::string::npos ? std::string::npos : ve - vs);
+            if (!dn.empty()) active_mounts.insert(dn);
+          }
+        }
+      }
+    }
+  }
+  auto scan_dev_dir = [&](const std::string &dir_path, bool hpvs_prefix_only) {
+    if (DIR *dp = ::opendir(dir_path.c_str())) {
+      while (struct dirent *de = ::readdir(dp)) {
+        std::string name(de->d_name);
+        if (name == "." || name == ".." || name == "control") continue;
+        if (hpvs_prefix_only && name.rfind("hpvs_vduse", 0) != 0) continue;
+        if (active_mounts.count(name) > 0) continue;
+        s.vduse_devices.push_back(name);
+      }
+      ::closedir(dp);
+    }
+  };
+  scan_dev_dir(vduse_dev_dir, /*hpvs_prefix_only=*/false);
+  if (vduse_dev_dir == "/dev/vduse") {
+    scan_dev_dir("/dev", /*hpvs_prefix_only=*/true);
+  }
+  std::sort(s.vduse_devices.begin(), s.vduse_devices.end());
+  s.vduse_devices.erase(
+      std::unique(s.vduse_devices.begin(), s.vduse_devices.end()),
+      s.vduse_devices.end());
+  s.remaining_vduse_num = s.vduse_devices.size();
+  if (!kmod_version_file.empty()) {
+    int fd = ::open(kmod_version_file.c_str(),
+                    O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd >= 0) {
+      char buf[256] = {};
+      ssize_t rn = ::read(fd, buf, sizeof(buf) - 1);
+      ::close(fd);
+      if (rn > 0) {
+        std::string v(buf, static_cast<size_t>(rn));
+        while (!v.empty() &&
+               (v.back() == '\n' || v.back() == '\r' || v.back() == ' ')) {
+          v.pop_back();
+        }
+        s.loaded_kmod_version = std::move(v);
+      }
+    } else if (errno != ENOENT) {
+      s.sysfs_errors++;
+    }
+  }
+  if (!expected_version.empty() && !s.loaded_kmod_version.empty() &&
+      s.loaded_kmod_version != expected_version) {
+    s.version_drift = true;
+  }
+  return s;
+}
+
+RuntimeMonitor::Snapshot RuntimeMonitor::scan_log_dirs(
+    const std::vector<std::string> &dirs, size_t max_files) {
+  Snapshot s;
+  // P69 (G63-P1-22): Bounded recursive scan (depth <= 3, lstat, never follows
+  // symlinks) so per-mount nested log directories are accurately accounted.
+  std::function<void(const std::string &, int)> walk =
+      [&](const std::string &d, int depth) {
+        if (depth > 3 || s.log_files_counted >= max_files) return;
+        DIR *dp = ::opendir(d.c_str());
+        if (!dp) return;
+        while (struct dirent *de = ::readdir(dp)) {
+          if (s.log_files_counted >= max_files) break;
+          std::string name(de->d_name);
+          if (name == "." || name == "..") continue;
+          struct stat st {};
+          std::string full = d + "/" + name;
+          if (::lstat(full.c_str(), &st) != 0) continue;
+          if (S_ISLNK(st.st_mode)) continue;
+          if (S_ISREG(st.st_mode)) {
+            s.total_log_bytes +=
+                static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
+            s.log_files_counted++;
+          } else if (S_ISDIR(st.st_mode) && depth < 3) {
+            walk(full, depth + 1);
+          }
+        }
+        ::closedir(dp);
+      };
+  for (const auto &d : dirs) {
+    if (s.log_files_counted >= max_files) break;
+    walk(d, 0);
+  }
+  return s;
+}
+
+std::string HeartBeat::format_redacted_json(const Payload &p) {
+  auto esc = [](std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size() + 4);
+    for (char c : sv) {
+      if (c == '"' || c == '\\') out.push_back('\\');
+      if (static_cast<unsigned char>(c) >= 0x20) out.push_back(c);
+    }
+    return out;
+  };
+  std::ostringstream oss;
+  oss << "{\"hostname\":\"" << esc(p.hostname) << "\",\"version\":\""
+      << esc(p.version) << "\",\"pid\":" << p.pid
+      << ",\"active_mounts\":" << p.active_mounts
+      << ",\"remaining_vduse\":" << p.remaining_vduse
+      << ",\"log_bytes\":" << p.log_bytes
+      << ",\"uptime_sec\":" << p.uptime_sec << "}";
+  return oss.str();
 }
 
 }  // namespace OssFileSystem

@@ -31,6 +31,8 @@ SCRUB_ENV_KEYS = (
     "https_proxy",
     "HTTP_PROXY",
     "HTTPS_PROXY",
+    "no_proxy",
+    "NO_PROXY",
     "all_proxy",
     "ALL_PROXY",
     "ftp_proxy",
@@ -38,6 +40,11 @@ SCRUB_ENV_KEYS = (
     "GTEST_SHARD_INDEX",
     "GTEST_TOTAL_SHARDS",
     "GTEST_SHARD_STATUS_FILE",
+    "GTEST_FILTER",
+    "GTEST_OUTPUT",
+    "GTEST_ALSO_RUN_DISABLED_TESTS",
+    "GTEST_REPEAT",
+    "GTEST_SHUFFLE",
 )
 
 _SECRET_RE = re.compile(
@@ -63,8 +70,9 @@ def redact_secrets(text: str) -> str:
 
 def build_clean_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env = dict(os.environ if base_env is None else base_env)
-    for k in SCRUB_ENV_KEYS:
-        env.pop(k, None)
+    for k in list(env.keys()):
+        if k in SCRUB_ENV_KEYS or k.startswith("GTEST_"):
+            env.pop(k, None)
     return env
 
 
@@ -85,14 +93,22 @@ def run_in_pgid(
         rc = proc.returncode
     except subprocess.TimeoutExpired:
         timed_out = True
+        # P70 (G63-P1-28): Graceful SIGTERM with 2s grace period before SIGKILL.
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(proc.pid, signal.SIGTERM)
         except OSError:
+            pass
+        try:
+            out_b, err_b = proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
             try:
-                proc.kill()
+                os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
-                pass
-        out_b, err_b = proc.communicate()
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            out_b, err_b = proc.communicate()
         rc = 124
     elapsed = round(time.monotonic() - t0, 3)
     return (
@@ -140,7 +156,7 @@ def parse_junit_xml(xml_path: str) -> Tuple[Set[str], List[str], List[str]]:
         full = f"{cls}.{name}" if cls else name
         status = tc.attrib.get("status", "")
         result = tc.attrib.get("result", "")
-        if status == "notrun":
+        if status == "notrun" or result == "suppressed":
             skipped.append(full)
             continue
         executed.add(full)
@@ -208,9 +224,13 @@ def run_evidence(
         else:
             xml_error = "JUnit XML not produced"
 
+        post_sha = sha256_file(binary) if os.path.isfile(binary) else ""
+        sha_drift = (post_sha != actual_sha)
         missing = sorted(expected_tests - executed)
         allowed = allow_skipped or set()
         unexpected_skipped = sorted(s for s in skipped if s not in allowed)
+        # P59 (N-P1-33): Never pass vacuously when 0 tests matched/executed or
+        # if the test binary mutated on disk mid-run!
         ok = (
             rc == 0
             and not timed_out
@@ -218,6 +238,9 @@ def run_evidence(
             and not failed
             and not missing
             and not unexpected_skipped
+            and len(expected_tests) > 0
+            and len(executed) > 0
+            and not sha_drift
         )
         return {
             "ok": ok,
@@ -226,6 +249,8 @@ def run_evidence(
             "elapsed_sec": elapsed,
             "binary": os.path.abspath(binary),
             "binary_sha256": actual_sha,
+            "post_binary_sha256": post_sha,
+            "binary_sha256_drift": sha_drift,
             "expected_count": len(expected_tests),
             "executed_count": len(executed),
             "failed": sorted(failed),

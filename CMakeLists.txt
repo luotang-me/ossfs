@@ -1,4 +1,7 @@
 cmake_minimum_required(VERSION 3.8)
+if(POLICY CMP0097)
+  cmake_policy(SET CMP0097 NEW)
+endif()
 
 project(ossfs2 VERSION 2.0.11)
 
@@ -384,8 +387,8 @@ if (OSSFS_LIBFUSE_PREFIX)
   message(STATUS "Using custom libfuse3 from OSSFS_LIBFUSE_PREFIX=${OSSFS_LIBFUSE_PREFIX}: ${LIBFUSE_LIBRARIES}")
 endif()
 
-include_directories(
-  src/
+include_directories(src/)
+include_directories(SYSTEM
   ${LIBFUSE_INCLUDE_DIRS}
   ${PHOTONLIBOS_INCLUDE_DIRS}
   ${OPENSSL_INCLUDE_DIRS}
@@ -414,6 +417,7 @@ list(REMOVE_ITEM ossfs2_common_srcs ${ossfs2_test_srcs})
 option(OSSFS_REQUIRE_CURL_CARES
   "Fail CMake configure if libcurl lacks genuine c-ares async DNS resolver (anti-curl#4852; rejects threaded libc resolver)" OFF)
 include(cmake/cares.cmake)
+include(cmake/coverage_crc64.cmake)
 
 set(OSSFS_CURL_PREFIX "" CACHE PATH
   "Optional custom libcurl installation prefix (e.g. HTTP/3-enabled /opt/curl-h3)")
@@ -523,6 +527,7 @@ if (CURL_FOUND AND NOT TARGET ossfs_curl_static)
 endif()
 
 add_library(ossfs2_common STATIC ${ossfs2_common_srcs} ${_OSSFS_BUILD_VERSION_CPP})
+target_compile_options(ossfs2_common PRIVATE -Wnon-virtual-dtor -Wno-error=non-virtual-dtor)
 add_dependencies(ossfs2_common ossfs_build_version_gen)
 if (TARGET ossfs_cares_static)
   add_dependencies(ossfs2_common ossfs_cares_static)
@@ -534,12 +539,11 @@ if (OSSFS_CARES_LINK_LIBS AND CARES_INCLUDE_DIR)
   target_include_directories(ossfs2_common PRIVATE ${CARES_INCLUDE_DIR})
 endif()
 if (ENABLE_TESTING AND ENABLE_COVERAGE)
-  # P31 + P34-9: Keep CRC/checksum/crypto-heavy TUs at -O2 in coverage builds.
-  set_source_files_properties(
+  # P31 + P34-9 + P55 (P3-15): Keep CRC/checksum/crypto-heavy TUs at -O2 in coverage builds.
+  ossfs_apply_coverage_crc64_opt(
     src/fs/disk_cache.cpp
     src/oss/oss_store.cpp
-    src/oss/clouddrive/cd_s3.cpp
-    PROPERTIES COMPILE_OPTIONS "-O2")
+    src/oss/clouddrive/cd_s3.cpp)
 endif()
 if (CURL_FOUND)
   target_include_directories(ossfs2_common PRIVATE ${CURL_INCLUDE_DIRS})
@@ -559,10 +563,14 @@ set_source_files_properties(
   PROPERTIES SKIP_PRECOMPILE_HEADERS ON
 )
 set_source_files_properties(
-  ${PHOTON_PATCHED_SRC_DIR}/net/security-context/tls-stream.cpp
-  PROPERTIES COMPILE_OPTIONS "-Wno-unused-value"
+  ${PHOTON_PATCHED_SRC_DIR}/ecosystem/oss_patched.cpp
+  PROPERTIES COMPILE_OPTIONS "-Wno-non-virtual-dtor"
 )
-include_directories(${PHOTON_PATCHED_SRC_DIR}/ecosystem)
+set_source_files_properties(
+  ${PHOTON_PATCHED_SRC_DIR}/net/security-context/tls-stream.cpp
+  PROPERTIES COMPILE_OPTIONS "-Wno-unused-value;-Wno-non-virtual-dtor"
+)
+include_directories(SYSTEM ${PHOTON_PATCHED_SRC_DIR}/ecosystem)
 
 # P0-4 + P2-4: Fast local dev build profile (-O1 -g1, or -O0 -g0 when
 # OSSFS_ULTRA_FAST_BUILD=ON without sanitizers); automatically disabled for
@@ -607,6 +615,7 @@ file(GLOB ossfs2_srcs RELATIVE "${PROJECT_SOURCE_DIR}"
   src/*.cpp)
 
 add_executable(ossfs2 ${ossfs2_srcs})
+target_compile_options(ossfs2 PRIVATE -Wnon-virtual-dtor -Wno-error=non-virtual-dtor)
 add_dependencies(ossfs2 CLI11 PhotonLibOS)
 if (_OSSFS_FAST_DEV_ACTIVE)
   target_compile_options(ossfs2 PRIVATE ${_OSSFS_FAST_DEV_FLAGS})
@@ -673,6 +682,44 @@ if (ENABLE_HARDENING)
     -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
 endif()
 install(TARGETS ossfs2-prctl-exec RUNTIME DESTINATION /usr/local/bin COMPONENT main)
+
+# P77 (G71-P1-39): Standalone FSX_IOC_GET_DIR_STATE diagnostic CLI (`ossfs2-get-dir-state`)
+add_executable(ossfs2-get-dir-state tools/fsx_get_dir_state.c)
+target_compile_options(ossfs2-get-dir-state PRIVATE -Wall -Wextra -Werror)
+if (ENABLE_HARDENING)
+  target_compile_options(ossfs2-get-dir-state PRIVATE -fstack-protector-strong -fPIE)
+  target_link_options(ossfs2-get-dir-state PRIVATE
+    -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
+endif()
+install(TARGETS ossfs2-get-dir-state RUNTIME DESTINATION /usr/local/bin COMPONENT main)
+
+# P55 (P2-33) + P74 (G71-P0-37): Standalone offline C++ cache/WAL/staging parser (`ossfs2-cache-parser`)
+add_executable(ossfs2-cache-parser tools/ossfs2_cache_parser.cpp)
+target_compile_options(ossfs2-cache-parser PRIVATE -Wnon-virtual-dtor -Wno-error=non-virtual-dtor)
+if (CURL_FOUND)
+  target_include_directories(ossfs2-cache-parser PRIVATE ${CURL_INCLUDE_DIRS})
+endif()
+if (ENABLE_HARDENING)
+  target_compile_options(ossfs2-cache-parser PRIVATE ${_OSSFS_HARDEN_COMPILE} -fPIE)
+  target_link_options(ossfs2-cache-parser PRIVATE
+    -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
+endif()
+target_link_options(ossfs2-cache-parser PRIVATE -Wl,--gc-sections -Wl,--as-needed)
+target_link_libraries(ossfs2-cache-parser PRIVATE ossfs2_common ${static_deps}
+  ${LIBFUSE_LIBRARIES} ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS}
+  ${OPENSSL_LIBRARIES} z rt dl pthread ${_OSSFS_STDLIB_LINK_FLAGS}
+  -Wl,--exclude-libs,libssl.a:libcrypto.a)
+set_target_properties(ossfs2-cache-parser PROPERTIES
+  BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBFUSE_RPATH_PREFIX}${OSSFS_LIBURING_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib:${OSSFS2_RPATH}:${COMMON_RPATH}"
+  INSTALL_RPATH "$ORIGIN/../lib64/ossfs2:${OSSFS2_RPATH}:${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBFUSE_RPATH_PREFIX}$ORIGIN:${COMMON_RPATH}")
+install(TARGETS ossfs2-cache-parser RUNTIME DESTINATION /usr/local/bin COMPONENT main)
+
+# P56 (P0-B04) + P78 (G71-P2-16): Build-time schema capability stamp extracted from src/fuse_upgrade.h
+add_custom_command(TARGET ossfs2 POST_BUILD
+  COMMAND bash "${CMAKE_SOURCE_DIR}/cmake/stamp_capability.sh"
+    "${CMAKE_BINARY_DIR}/ossfs2.capability" "${OSSFS_VERSION_ID}" "auto" "${CMAKE_SOURCE_DIR}/src/fuse_upgrade.h"
+  COMMENT "Stamping ossfs2 schema capability manifest"
+  VERBATIM)
 
 # P40-3 + P44-4: Optional libFuzzer targets (`-DENABLE_FUZZERS=ON`, Clang)
 if (ENABLE_FUZZERS)
@@ -819,15 +866,31 @@ if (OSSFS_CURL_RPATH)
   " COMPONENT main)
 endif()
 
-add_custom_command(
-  OUTPUT ${CMAKE_BINARY_DIR}/mount.ossfs2
-  COMMAND ${CMAKE_COMMAND} -E create_symlink /usr/local/bin/ossfs2 ${CMAKE_BINARY_DIR}/mount.ossfs2
-  DEPENDS ossfs2
-  COMMENT "Creating symlink: mount.ossfs2 -> ossfs2"
-)
-add_custom_target(generate_ossfs2_symlink ALL DEPENDS ${CMAKE_BINARY_DIR}/mount.ossfs2)
-install(FILES ${CMAKE_BINARY_DIR}/mount.ossfs2 DESTINATION /usr/sbin
+# P59 (N-P0-25) + P66 (G63-P0-31): Install mount/umount helpers, runtime scripts,
+# schema capability manifest, systemd units, and upgrade hooks cleanly.
+install(PROGRAMS
+        ${CMAKE_SOURCE_DIR}/tools/mount.ossfs2
+        ${CMAKE_SOURCE_DIR}/tools/umount.ossfs2
+        DESTINATION /usr/sbin
         COMPONENT main)
+install(PROGRAMS
+        ${CMAKE_SOURCE_DIR}/tools/ossfs2_prepare.sh
+        ${CMAKE_SOURCE_DIR}/tools/check_uds_ready.sh
+        ${CMAKE_SOURCE_DIR}/tools/umount.ossfs2
+        ${CMAKE_SOURCE_DIR}/tools/ossfs2_rollback.sh
+        ${CMAKE_SOURCE_DIR}/tools/start_ossfs2_daemon.sh
+        ${CMAKE_SOURCE_DIR}/tools/reload_ossfs2_daemon.sh
+        DESTINATION /usr/local/bin
+        COMPONENT main)
+install(PROGRAMS
+        ${CMAKE_SOURCE_DIR}/deploy/bin/fusedaemon_run
+        ${CMAKE_SOURCE_DIR}/deploy/bin/fusemonitor_run
+        DESTINATION /usr/local/lib/ossfs2
+        COMPONENT main)
+install(FILES ${CMAKE_BINARY_DIR}/ossfs2.capability
+        DESTINATION /usr/local/share/ossfs2
+        COMPONENT main
+        OPTIONAL)
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/tools/
         DESTINATION /usr/local/share/ossfs2/tools
         COMPONENT main
@@ -835,8 +898,17 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/tools/
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/deploy/systemd/
         DESTINATION /usr/local/share/ossfs2/systemd
         COMPONENT main)
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/deploy/systemd/
+        DESTINATION /usr/lib/systemd/system
+        COMPONENT main
+        FILES_MATCHING PATTERN "*.service" PATTERN "*.slice" PATTERN "*.target")
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/deploy/profiles/
         DESTINATION /usr/local/share/ossfs2/profiles
+        COMPONENT main)
+install(PROGRAMS
+        ${CMAKE_SOURCE_DIR}/deploy/packaging/pre_upgrade.sh
+        ${CMAKE_SOURCE_DIR}/deploy/packaging/post_upgrade.sh
+        DESTINATION /usr/local/share/ossfs2/packaging
         COMPONENT main)
 
 if (SEPARATE_DEBUG_SYMBOLS OR CPACK_GENERATOR)
@@ -927,18 +999,44 @@ if (ENABLE_TESTING)
   math(EXPR _OSSFS_GTEST_LAST_SHARD "${_OSSFS_GTEST_SHARDS} - 1")
   foreach(_shard RANGE 0 ${_OSSFS_GTEST_LAST_SHARD})
     add_test(NAME ossfs2_unit_tests_shard_${_shard}
-      COMMAND ossfs2-test --gtest_brief=1 --gtest_filter=-*Ossfs2*Test.*:*Hdfs*Test.*)
+      COMMAND ossfs2-test --config_file=/dev/null --gtest_brief=1 --gtest_filter=-*Ossfs2*Test.*:*Hdfs*Test.*)
     set_tests_properties(ossfs2_unit_tests_shard_${_shard} PROPERTIES
       COST 25
+      TIMEOUT 120
+      LABELS "unit;cpp"
       ENVIRONMENT "GTEST_TOTAL_SHARDS=${_OSSFS_GTEST_SHARDS};GTEST_SHARD_INDEX=${_shard}")
   endforeach()
+
+  if (TARGET curl_dns_probe)
+    add_test(NAME ossfs2_curl_dns_probe_info
+      COMMAND curl_dns_probe --info)
+    set_tests_properties(ossfs2_curl_dns_probe_info PROPERTIES
+      COST 5
+      TIMEOUT 15
+      LABELS "dns;probe")
+  endif()
 
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if (Python3_FOUND)
     add_test(NAME ossfs2_tools_unit_tests
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/tools/test_tools_hermetic.py -v)
     set_tests_properties(ossfs2_tools_unit_tests PROPERTIES
-      COST 10)
+      COST 10
+      TIMEOUT 60
+      LABELS "tools;hermetic")
+    add_test(NAME ossfs2_cmake_contracts
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/tools/test_cmake_contracts.py -v)
+    set_tests_properties(ossfs2_cmake_contracts PROPERTIES
+      COST 5
+      TIMEOUT 30
+      LABELS "contracts;cmake")
+    add_test(NAME ossfs2_ops_scripts_hermetic
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/tools/test_ops_scripts_hermetic.py -v)
+    set_tests_properties(ossfs2_ops_scripts_hermetic PROPERTIES
+      COST 10
+      TIMEOUT 60
+      LABELS "ops;hermetic"
+      ENVIRONMENT "OSSFS2_BUILD_DIR=$<TARGET_FILE_DIR:ossfs2>")
   endif()
 endif()
 
@@ -978,9 +1076,13 @@ if(CPACK_GENERATOR MATCHES "RPM")
       "/usr"
       "/usr/local"
       "/usr/local/bin"
+      "/usr/local/lib"
       "/usr/local/lib64"
+      "/usr/local/share"
       "/usr/sbin"
       "/usr/lib"
+      "/usr/lib/systemd"
+      "/usr/lib/systemd/system"
       "/usr/lib/debug"
       "/usr/lib/debug/usr"
       "/usr/lib/debug/usr/local"
@@ -988,6 +1090,10 @@ if(CPACK_GENERATOR MATCHES "RPM")
 
   set(CPACK_RPM_MAIN_PACKAGE_NAME "${CPACK_PACKAGE_NAME}")
   set(CPACK_RPM_MAIN_FILE_NAME "${CPACK_FILE_NAME}.rpm")
+  set(CPACK_RPM_MAIN_PRE_INSTALL_SCRIPT_FILE "${CMAKE_SOURCE_DIR}/deploy/packaging/pre_install.sh")
+  set(CPACK_RPM_MAIN_POST_INSTALL_SCRIPT_FILE "${CMAKE_SOURCE_DIR}/deploy/packaging/post_install.sh")
+  set(CPACK_RPM_MAIN_PRE_UNINSTALL_SCRIPT_FILE "${CMAKE_SOURCE_DIR}/deploy/packaging/pre_uninstall.sh")
+  set(CPACK_RPM_MAIN_POST_UNINSTALL_SCRIPT_FILE "${CMAKE_SOURCE_DIR}/deploy/packaging/post_uninstall.sh")
 
   set(CPACK_RPM_DEBUGINFO_PACKAGE_NAME "${CPACK_PACKAGE_NAME}-debuginfo")
   set(CPACK_RPM_DEBUGINFO_FILE_NAME "${CPACK_DEBUGINFO_FILE_NAME}.rpm")
@@ -1008,6 +1114,28 @@ if(CPACK_GENERATOR MATCHES "DEB")
 
   set(CPACK_DEBIAN_MAIN_PACKAGE_NAME "${CPACK_PACKAGE_NAME}")
   set(CPACK_DEBIAN_MAIN_FILE_NAME "${CPACK_FILE_NAME}.deb")
+  # P59 (N-P0-25): Debian dpkg ONLY executes maintainer scripts named literally
+  # `preinst`, `postinst`, `prerm`, `postrm` (NOT `pre_install.sh`!). Stage
+  # executable copies under standard Debian names so install/uninstall guards fire!
+  file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/deb_ctrl")
+  configure_file("${CMAKE_SOURCE_DIR}/deploy/packaging/pre_install.sh"
+                 "${CMAKE_BINARY_DIR}/deb_ctrl/preinst" COPYONLY)
+  configure_file("${CMAKE_SOURCE_DIR}/deploy/packaging/post_install.sh"
+                 "${CMAKE_BINARY_DIR}/deb_ctrl/postinst" COPYONLY)
+  configure_file("${CMAKE_SOURCE_DIR}/deploy/packaging/pre_uninstall.sh"
+                 "${CMAKE_BINARY_DIR}/deb_ctrl/prerm" COPYONLY)
+  configure_file("${CMAKE_SOURCE_DIR}/deploy/packaging/post_uninstall.sh"
+                 "${CMAKE_BINARY_DIR}/deb_ctrl/postrm" COPYONLY)
+  file(CHMOD
+       "${CMAKE_BINARY_DIR}/deb_ctrl/preinst"
+       "${CMAKE_BINARY_DIR}/deb_ctrl/postinst"
+       "${CMAKE_BINARY_DIR}/deb_ctrl/prerm"
+       "${CMAKE_BINARY_DIR}/deb_ctrl/postrm"
+       PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                   GROUP_READ GROUP_EXECUTE
+                   WORLD_READ WORLD_EXECUTE)
+  set(CPACK_DEBIAN_MAIN_PACKAGE_CONTROL_EXTRA
+    "${CMAKE_BINARY_DIR}/deb_ctrl/preinst;${CMAKE_BINARY_DIR}/deb_ctrl/postinst;${CMAKE_BINARY_DIR}/deb_ctrl/prerm;${CMAKE_BINARY_DIR}/deb_ctrl/postrm")
 
   set(CPACK_DEBIAN_DEBUGINFO_PACKAGE_NAME "${CPACK_PACKAGE_NAME}-dbg")
   set(CPACK_DEBIAN_DEBUGINFO_FILE_NAME "${CPACK_DEBUGINFO_FILE_NAME}.deb")

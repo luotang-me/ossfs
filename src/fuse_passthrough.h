@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -650,7 +651,10 @@ class FusePassthroughTracker {
   // disabled pool, or LRU eviction.
   void on_release(uint64_t fh, const CloseBackingFn &close_backing_fn,
                   bool allow_pool = true) {
-    int32_t bid_to_close = 0;
+    // P65 (G63-P0-24): Collect ALL evicted/replaced backing_ids in a vector so
+    // replacing an existing idle entry AND evicting the LRU tail never leaks a
+    // second kernel backing_id.
+    std::vector<int32_t> bids_to_close;
     bool drained_passthrough = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -678,7 +682,9 @@ class FusePassthroughTracker {
                   st.pending_non_pt_opens == 0) {
                 auto old_pit = idle_index_.find(he.ino);
                 if (old_pit != idle_index_.end()) {
-                  bid_to_close = old_pit->second->backing_id;
+                  if (old_pit->second->backing_id > 0) {
+                    bids_to_close.push_back(old_pit->second->backing_id);
+                  }
                   idle_lru_.erase(old_pit->second);
                   idle_index_.erase(old_pit);
                 }
@@ -686,17 +692,17 @@ class FusePassthroughTracker {
                                                  std::move(st.version),
                                                  st.from_fdstore});
                 idle_index_[he.ino] = idle_lru_.begin();
-                if (idle_lru_.size() > idle_pool_capacity_) {
+                while (idle_lru_.size() > idle_pool_capacity_) {
                   auto &evicted = idle_lru_.back();
-                  if (bid_to_close == 0) {
-                    bid_to_close = evicted.backing_id;
+                  if (evicted.backing_id > 0) {
+                    bids_to_close.push_back(evicted.backing_id);
                   }
                   idle_index_.erase(evicted.ino);
                   idle_lru_.pop_back();
                   pool_evictions_.fetch_add(1, std::memory_order_relaxed);
                 }
               } else {
-                bid_to_close = st.backing_id;
+                bids_to_close.push_back(st.backing_id);
               }
               set_inode_backing_id_locked(st, 0);
               st.version.clear();
@@ -712,8 +718,10 @@ class FusePassthroughTracker {
         }
       }
     }
-    if (bid_to_close > 0 && close_backing_fn) {
-      close_backing_fn(bid_to_close);
+    if (close_backing_fn) {
+      for (int32_t bid : bids_to_close) {
+        if (bid > 0) close_backing_fn(bid);
+      }
     }
     if (drained_passthrough) {
       release_cv_.notify_all();
@@ -774,47 +782,62 @@ class FusePassthroughTracker {
   // Restores kernel-owned backing_ids and handle refcounts in the new process
   // immediately after replay_fuse_init_for_upgrade().
   void restore_from_upgrade(const std::vector<UpgradeBackingSnapshot> &backings,
-                            const std::vector<UpgradeHandleSnapshot> &handles) {
-    std::lock_guard<std::mutex> lk(mu_);
-    inodes_.clear();
-    handles_.clear();
-    total_write_passthrough_opens_ = 0;
-    write_pt_frozen_ = false;
-    for (const auto &b : backings) {
-      if (b.backing_id <= 0) continue;
-      auto &st = inodes_[b.nodeid];
-      st.backing_id = b.backing_id;
-      st.version = b.version;
-      st.invalidated = b.invalidated;
-      st.passthrough_opens = 0;
-      st.non_passthrough_opens = 0;
-      st.is_write_passthrough = false;
-    }
-    for (const auto &h : handles) {
-      if (handles_.count(h.fh) > 0) continue;
-      auto &st = inodes_[h.nodeid];
-      if (h.is_passthrough && st.backing_id > 0) {
-        st.passthrough_opens++;
-        if (h.is_write_passthrough) {
-          st.is_write_passthrough = true;
-          total_write_passthrough_opens_++;
+                            const std::vector<UpgradeHandleSnapshot> &handles,
+                            const CloseBackingFn &close_backing_fn = {}) {
+    std::vector<int32_t> orphan_bids;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      inodes_.clear();
+      handles_.clear();
+      total_write_passthrough_opens_ = 0;
+      write_pt_frozen_ = false;
+      for (const auto &b : backings) {
+        if (b.backing_id <= 0) continue;
+        auto &st = inodes_[b.nodeid];
+        if (st.backing_id > 0 && st.backing_id != b.backing_id) {
+          orphan_bids.push_back(st.backing_id);
         }
-        handles_[h.fh] =
-            HandleEntry{h.nodeid, true, h.is_write_passthrough};
-      } else {
-        st.non_passthrough_opens++;
-        handles_[h.fh] = HandleEntry{h.nodeid, false, false};
+        st.backing_id = b.backing_id;
+        st.version = b.version;
+        st.invalidated = b.invalidated;
+        st.passthrough_opens = 0;
+        st.non_passthrough_opens = 0;
+        st.is_write_passthrough = false;
+      }
+      for (const auto &h : handles) {
+        if (handles_.count(h.fh) > 0) continue;
+        auto &st = inodes_[h.nodeid];
+        if (h.is_passthrough && st.backing_id > 0) {
+          st.passthrough_opens++;
+          if (h.is_write_passthrough) {
+            st.is_write_passthrough = true;
+            total_write_passthrough_opens_++;
+          }
+          handles_[h.fh] =
+              HandleEntry{h.nodeid, true, h.is_write_passthrough};
+        } else {
+          st.non_passthrough_opens++;
+          handles_[h.fh] = HandleEntry{h.nodeid, false, false};
+        }
+      }
+      for (auto it = inodes_.begin(); it != inodes_.end();) {
+        if (it->second.passthrough_opens == 0 &&
+            it->second.non_passthrough_opens == 0) {
+          if (it->second.backing_id > 0) {
+            orphan_bids.push_back(it->second.backing_id);
+          }
+          it = inodes_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      recount_active_backing_ids_locked();
+    }
+    if (close_backing_fn) {
+      for (int32_t bid : orphan_bids) {
+        if (bid > 0) close_backing_fn(bid);
       }
     }
-    for (auto it = inodes_.begin(); it != inodes_.end();) {
-      if (it->second.passthrough_opens == 0 &&
-          it->second.non_passthrough_opens == 0) {
-        it = inodes_.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    recount_active_backing_ids_locked();
   }
 
   // Persists active + idle pooled backing_ids and handle bindings atomically
@@ -847,12 +870,22 @@ class FusePassthroughTracker {
       }
     }
     const std::string data = oss.str();
+    static std::atomic<uint64_t> tmp_seq{0};
     const std::string tmp =
-        path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+        path + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." +
+        std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
     std::lock_guard<std::mutex> plk(persist_io_mu_);
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
-                    0600);
+    // P73 (G71-P0-21): O_EXCL | O_NOFOLLOW + fstat(S_ISREG) prevents /tmp
+    // symlink clobber attacks on fdstore state files.
+    int fd = ::open(tmp.c_str(),
+                    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return false;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+      ::close(fd);
+      ::unlink(tmp.c_str());
+      return false;
+    }
     size_t off = 0;
     while (off < data.size()) {
       ssize_t n = ::write(fd, data.data() + off, data.size() - off);
@@ -864,7 +897,15 @@ class FusePassthroughTracker {
       }
       off += static_cast<size_t>(n);
     }
-    ::close(fd);
+    if (::fdatasync(fd) != 0) {
+      ::close(fd);
+      ::unlink(tmp.c_str());
+      return false;
+    }
+    if (::close(fd) != 0) {
+      ::unlink(tmp.c_str());
+      return false;
+    }
     if (::rename(tmp.c_str(), path.c_str()) != 0) {
       ::unlink(tmp.c_str());
       return false;
@@ -874,12 +915,43 @@ class FusePassthroughTracker {
 
   bool load_fdstore_state_file(const std::string &path,
                                size_t *backings_restored = nullptr,
-                               size_t *handles_restored = nullptr) {
+                               size_t *handles_restored = nullptr,
+                               const CloseBackingFn &close_backing_fn = {}) {
     if (backings_restored) *backings_restored = 0;
     if (handles_restored) *handles_restored = 0;
     if (path.empty()) return false;
-    std::ifstream in(path);
-    if (!in.is_open()) return false;
+    // P73 (G71-P0-21): Reject symlinks/FIFOs via O_NOFOLLOW + fstat(S_ISREG).
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+      ::close(fd);
+      return false;
+    }
+    static constexpr size_t kMaxStateBytes = 16ULL * 1024 * 1024;
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxStateBytes) {
+      ::close(fd);
+      return false;
+    }
+    std::string raw;
+    raw.reserve(static_cast<size_t>(st.st_size));
+    char buf[4096];
+    while (true) {
+      ssize_t rn = ::read(fd, buf, sizeof(buf));
+      if (rn < 0) {
+        if (errno == EINTR) continue;
+        ::close(fd);
+        return false;
+      }
+      if (rn == 0) break;
+      if (raw.size() + static_cast<size_t>(rn) > kMaxStateBytes) {
+        ::close(fd);
+        return false;
+      }
+      raw.append(buf, static_cast<size_t>(rn));
+    }
+    ::close(fd);
+    std::istringstream in(raw);
     std::string header;
     if (!std::getline(in, header) || header != "OSSFS2_PT_FDSTORE_V1") {
       return false;
@@ -925,63 +997,86 @@ class FusePassthroughTracker {
       }
     }
 
-    std::lock_guard<std::mutex> lk(mu_);
-    inodes_.clear();
-    handles_.clear();
-    idle_lru_.clear();
-    idle_index_.clear();
-    total_write_passthrough_opens_ = 0;
-    write_pt_frozen_ = false;
-    size_t b_cnt = 0;
-    size_t h_cnt = 0;
-    for (const auto &b : active_backings) {
-      auto &st = inodes_[b.nodeid];
-      st.backing_id = b.backing_id;
-      st.version = b.version;
-      st.invalidated = b.invalidated;
-      st.from_fdstore = true;
-      st.passthrough_opens = 0;
-      st.non_passthrough_opens = 0;
-      st.is_write_passthrough = false;
-      ++b_cnt;
-    }
-    for (const auto &h : handles) {
-      if (handles_.count(h.fh) > 0) continue;
-      auto &st = inodes_[h.nodeid];
-      if (h.is_passthrough && st.backing_id > 0) {
-        st.passthrough_opens++;
-        if (h.is_write_passthrough) {
-          st.is_write_passthrough = true;
-          total_write_passthrough_opens_++;
+    std::vector<int32_t> orphan_bids;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      inodes_.clear();
+      handles_.clear();
+      idle_lru_.clear();
+      idle_index_.clear();
+      total_write_passthrough_opens_ = 0;
+      write_pt_frozen_ = false;
+      size_t b_cnt = 0;
+      size_t h_cnt = 0;
+      for (const auto &b : active_backings) {
+        auto &st = inodes_[b.nodeid];
+        if (st.backing_id > 0 && st.backing_id != b.backing_id) {
+          orphan_bids.push_back(st.backing_id);
         }
-        handles_[h.fh] =
-            HandleEntry{h.nodeid, true, h.is_write_passthrough};
-        ++h_cnt;
-      } else {
-        st.non_passthrough_opens++;
-        handles_[h.fh] = HandleEntry{h.nodeid, false, false};
-        ++h_cnt;
+        st.backing_id = b.backing_id;
+        st.version = b.version;
+        st.invalidated = b.invalidated;
+        st.from_fdstore = true;
+        st.passthrough_opens = 0;
+        st.non_passthrough_opens = 0;
+        st.is_write_passthrough = false;
+        ++b_cnt;
+      }
+      for (const auto &h : handles) {
+        if (handles_.count(h.fh) > 0) continue;
+        auto &st = inodes_[h.nodeid];
+        if (h.is_passthrough && st.backing_id > 0) {
+          st.passthrough_opens++;
+          if (h.is_write_passthrough) {
+            st.is_write_passthrough = true;
+            total_write_passthrough_opens_++;
+          }
+          handles_[h.fh] =
+              HandleEntry{h.nodeid, true, h.is_write_passthrough};
+          ++h_cnt;
+        } else {
+          st.non_passthrough_opens++;
+          handles_[h.fh] = HandleEntry{h.nodeid, false, false};
+          ++h_cnt;
+        }
+      }
+      for (auto it = inodes_.begin(); it != inodes_.end();) {
+        if (it->second.passthrough_opens == 0 &&
+            it->second.non_passthrough_opens == 0) {
+          if (it->second.backing_id > 0) {
+            orphan_bids.push_back(it->second.backing_id);
+          }
+          if (b_cnt > 0) --b_cnt;
+          it = inodes_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      for (const auto &ib : idle_backings) {
+        if (inodes_.count(ib.ino) > 0 || idle_index_.count(ib.ino) > 0) {
+          if (ib.backing_id > 0) orphan_bids.push_back(ib.backing_id);
+          continue;
+        }
+        if (idle_pool_capacity_ == 0 ||
+            idle_lru_.size() >= idle_pool_capacity_) {
+          if (ib.backing_id > 0) orphan_bids.push_back(ib.backing_id);
+          continue;
+        }
+        idle_lru_.push_back(ib);
+        auto last = std::prev(idle_lru_.end());
+        idle_index_[ib.ino] = last;
+        ++b_cnt;
+      }
+      recount_active_backing_ids_locked();
+      record_peaks_locked();
+      if (backings_restored) *backings_restored = b_cnt;
+      if (handles_restored) *handles_restored = h_cnt;
+    }
+    if (close_backing_fn) {
+      for (int32_t bid : orphan_bids) {
+        if (bid > 0) close_backing_fn(bid);
       }
     }
-    for (auto it = inodes_.begin(); it != inodes_.end();) {
-      if (it->second.passthrough_opens == 0 &&
-          it->second.non_passthrough_opens == 0) {
-        it = inodes_.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    for (const auto &ib : idle_backings) {
-      if (inodes_.count(ib.ino) > 0 || idle_index_.count(ib.ino) > 0) continue;
-      idle_lru_.push_back(ib);
-      auto last = std::prev(idle_lru_.end());
-      idle_index_[ib.ino] = last;
-      ++b_cnt;
-    }
-    recount_active_backing_ids_locked();
-    record_peaks_locked();
-    if (backings_restored) *backings_restored = b_cnt;
-    if (handles_restored) *handles_restored = h_cnt;
     return true;
   }
 

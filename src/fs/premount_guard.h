@@ -23,10 +23,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -40,16 +42,91 @@ namespace OssFileSystem {
 
 namespace premount_detail {
 
+// G71-P2-09: Compile-time constexpr 256-entry CRC32C lookup table (Castagnoli
+// polynomial 0x82F63B78u) — ~8x faster than bit-by-bit and zero init races.
+constexpr std::array<uint32_t, 256> make_crc32c_table() {
+  std::array<uint32_t, 256> tbl{};
+  for (uint32_t i = 0; i < 256; ++i) {
+    uint32_t c = i;
+    for (int b = 0; b < 8; ++b) {
+      c = (c >> 1) ^ (0x82F63B78u & (0u - (c & 1u)));
+    }
+    tbl[i] = c;
+  }
+  return tbl;
+}
+
+inline constexpr std::array<uint32_t, 256> kCrc32cTable = make_crc32c_table();
+
 inline uint32_t crc32c(const void *data, size_t len) {
   const auto *p = static_cast<const uint8_t *>(data);
   uint32_t crc = 0xFFFFFFFFu;
   for (size_t i = 0; i < len; ++i) {
-    crc ^= p[i];
-    for (int b = 0; b < 8; ++b) {
-      crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1u)));
-    }
+    crc = (crc >> 8) ^ kCrc32cTable[(crc ^ p[i]) & 0xFFu];
   }
   return ~crc;
+}
+
+inline void fsync_parent_dir(const std::string &path) {
+  size_t slash = path.rfind('/');
+  std::string dir =
+      (slash == std::string::npos)
+          ? std::string(".")
+          : (slash == 0 ? std::string("/") : path.substr(0, slash));
+  int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd >= 0) {
+    (void)::fsync(dfd);
+    ::close(dfd);
+  }
+}
+
+inline int write_file_atomic(const std::string &target_path, const void *data,
+                             size_t len) {
+  if (target_path.empty()) return -EINVAL;
+  static std::atomic<uint64_t> tmp_seq{1};
+  const std::string tmp =
+      target_path + ".tmp." + std::to_string(static_cast<long>(::getpid())) +
+      "." + std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
+  int fd = ::open(tmp.c_str(),
+                  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) return -errno;
+  const auto *bytes = static_cast<const uint8_t *>(data);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t wn = ::write(fd, bytes + off, len - off);
+    if (wn < 0) {
+      if (errno == EINTR) continue;
+      int err = -errno;
+      ::close(fd);
+      (void)::unlink(tmp.c_str());
+      return err;
+    }
+    if (wn == 0) {
+      ::close(fd);
+      (void)::unlink(tmp.c_str());
+      return -EIO;
+    }
+    off += static_cast<size_t>(wn);
+  }
+  while (::fdatasync(fd) != 0) {
+    if (errno == EINTR) continue;
+    int err = -errno;
+    ::close(fd);
+    (void)::unlink(tmp.c_str());
+    return err;
+  }
+  if (::close(fd) != 0) {
+    int err = -errno;
+    (void)::unlink(tmp.c_str());
+    return err;
+  }
+  if (::rename(tmp.c_str(), target_path.c_str()) != 0) {
+    int err = -errno;
+    (void)::unlink(tmp.c_str());
+    return err;
+  }
+  fsync_parent_dir(target_path);
+  return 0;
 }
 
 inline void put_le32(uint8_t *dst, uint32_t v) {
@@ -316,39 +393,7 @@ class PremountNodeIdProxy {
     }
     const uint32_t crc = premount_detail::crc32c(buf.data(), buf.size());
     premount_detail::put_le32(buf.data() + 28, crc);
-
-    static std::atomic<uint64_t> tmp_seq{1};
-    const std::string tmp =
-        path + ".tmp." + std::to_string(::getpid()) + "." +
-        std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
-    int fd = ::open(tmp.c_str(),
-                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return -errno;
-    size_t pos = 0;
-    while (pos < buf.size()) {
-      ssize_t wn = ::write(fd, buf.data() + pos, buf.size() - pos);
-      if (wn < 0) {
-        if (errno == EINTR) continue;
-        int err = -errno;
-        ::close(fd);
-        ::unlink(tmp.c_str());
-        return err;
-      }
-      pos += static_cast<size_t>(wn);
-    }
-    if (::fsync(fd) != 0) {
-      int err = -errno;
-      ::close(fd);
-      ::unlink(tmp.c_str());
-      return err;
-    }
-    ::close(fd);
-    if (::rename(tmp.c_str(), path.c_str()) != 0) {
-      int err = -errno;
-      ::unlink(tmp.c_str());
-      return err;
-    }
-    return 0;
+    return premount_detail::write_file_atomic(path, buf.data(), buf.size());
   }
 
   int load_from_file(const std::string &path) {
@@ -450,6 +495,18 @@ class PremountNodeIdProxy {
     synth_wire_seq_ = std::max<uint64_t>(1ULL, max_synth + 1ULL);
     update_has_mappings_locked();
     return 0;
+  }
+
+  bool is_retired_wire_id(uint64_t wire_ino) const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return retired_wire_ids_.count(wire_ino) != 0;
+  }
+
+  // G71-P1-25: Rollback helper for transactional rmdir persistence failures.
+  void unretire_wire_id_for_rollback(uint64_t wire_ino) {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    retired_wire_ids_.erase(wire_ino);
+    update_has_mappings_locked();
   }
 
  private:
@@ -560,6 +617,22 @@ class PreMountGuardFs {
 
   Phase phase() const { return phase_.load(std::memory_order_acquire); }
 
+  // P61 (N-P0-20): Placeholder read-only ops (LOOKUP/GETATTR/OPENDIR/READDIR)
+  // MUST stay allowed during BOTH kGuardActive AND kFreezing (only mkdir/rmdir
+  // mutations are blocked during kFreezing!).
+  bool is_placeholder_readable_phase() const {
+    const Phase p = phase_.load(std::memory_order_acquire);
+    return p == Phase::kGuardActive || p == Phase::kFreezing;
+  }
+
+  // P61 (N-P0-20): Returns true for pinned placeholder wire nodeids so
+  // FUSE_FORGET / FUSE_BATCH_FORGET never decrement backend nlookup!
+  bool is_pinned_placeholder(uint64_t wire_ino) const {
+    if (wire_ino <= PremountNodeIdProxy::kRootNodeId) return false;
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return nodes_.find(wire_ino) != nodes_.end();
+  }
+
   // Fast-path check for live FUSE / VDUSE ingress & egress: ordinary mounts
   // without a premount guard stay in `kInactive` with an empty proxy and pay a
   // single predicted-not-taken relaxed atomic load.
@@ -604,6 +677,19 @@ class PreMountGuardFs {
     return proxy_.to_wire(backend_ino);
   }
 
+  // G71-P1-25: Optional state persistence path. When configured, placeholder
+  // mutations (`mkdir_placeholder`/`rmdir_placeholder`) persist transactionally
+  // and roll back in-memory state if disk persistence fails.
+  void set_persist_path(const std::string &path) {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    persist_path_ = path;
+  }
+
+  std::string persist_path() const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return persist_path_;
+  }
+
   // Creates (or returns existing) placeholder directory under `parent_wire_ino`.
   // Automatically transitions `kInactive -> kGuardActive` on first placeholder.
   int mkdir_placeholder(uint64_t parent_wire_ino, std::string_view name,
@@ -613,10 +699,11 @@ class PreMountGuardFs {
       return -EINVAL;
     }
     std::unique_lock<std::shared_mutex> lk(mu_);
-    Phase cur = phase_.load(std::memory_order_acquire);
-    if (cur == Phase::kInactive) {
-      phase_.store(Phase::kGuardActive, std::memory_order_release);
-    } else if (cur != Phase::kGuardActive) {
+    const Phase prev_phase = phase_.load(std::memory_order_acquire);
+    if (prev_phase == Phase::kFreezing) {
+      return -EAGAIN;
+    }
+    if (prev_phase != Phase::kInactive && prev_phase != Phase::kGuardActive) {
       return -EBUSY;
     }
     auto pit = nodes_.find(parent_wire_ino);
@@ -628,6 +715,7 @@ class PreMountGuardFs {
       if (wire_ino_out) *wire_ino_out = cit->second;
       return -EEXIST;
     }
+    const uint64_t prev_next_ino = next_wire_ino_;
     const uint64_t nid = next_wire_ino_++;
     PlaceholderDir d;
     d.wire_nodeid = nid;
@@ -640,6 +728,18 @@ class PreMountGuardFs {
     d.lookup_cnt = 1;
     nodes_[nid] = std::move(d);
     children[nm] = nid;
+    if (!persist_path_.empty()) {
+      int prc = save_state_locked(persist_path_);
+      if (prc != 0) {
+        children.erase(nm);
+        nodes_.erase(nid);
+        next_wire_ino_ = prev_next_ino;
+        return prc;
+      }
+    }
+    if (prev_phase == Phase::kInactive) {
+      phase_.store(Phase::kGuardActive, std::memory_order_release);
+    }
     if (wire_ino_out) *wire_ino_out = nid;
     return 0;
   }
@@ -652,7 +752,11 @@ class PreMountGuardFs {
       return -EINVAL;
     }
     std::unique_lock<std::shared_mutex> lk(mu_);
-    if (phase_.load(std::memory_order_acquire) != Phase::kGuardActive) {
+    const Phase cur = phase_.load(std::memory_order_acquire);
+    if (cur == Phase::kFreezing) {
+      return -EAGAIN;
+    }
+    if (cur != Phase::kGuardActive) {
       return -EBUSY;
     }
     auto pit = children_.find(parent_wire_ino);
@@ -665,10 +769,25 @@ class PreMountGuardFs {
     if (gcit != children_.end() && !gcit->second.empty()) {
       return -ENOTEMPTY;
     }
+    auto nit = nodes_.find(child_id);
+    if (nit == nodes_.end()) return -ENOENT;
+    PlaceholderDir saved_node = nit->second;
+    const bool was_retired = proxy_.is_retired_wire_id(child_id);
     pit->second.erase(cit);
     children_.erase(child_id);
-    nodes_.erase(child_id);
+    nodes_.erase(nit);
     (void)proxy_.retire_wire_id(child_id);
+    if (!persist_path_.empty()) {
+      int prc = save_state_locked(persist_path_);
+      if (prc != 0) {
+        nodes_[child_id] = std::move(saved_node);
+        children_[parent_wire_ino][nm] = child_id;
+        if (!was_retired) {
+          proxy_.unretire_wire_id_for_rollback(child_id);
+        }
+        return prc;
+      }
+    }
     return 0;
   }
 
@@ -748,7 +867,11 @@ class PreMountGuardFs {
   // all persisted placeholder directories (excluding root=1).
   int begin_freeze(std::vector<PlaceholderDir> *persisted_out = nullptr) {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    if (phase_.load(std::memory_order_acquire) != Phase::kGuardActive) {
+    const Phase cur = phase_.load(std::memory_order_acquire);
+    if (cur == Phase::kFreezing) {
+      return -EAGAIN;
+    }
+    if (cur != Phase::kGuardActive) {
       return -EBUSY;
     }
     phase_.store(Phase::kFreezing, std::memory_order_release);
@@ -843,6 +966,117 @@ class PreMountGuardFs {
     return proxy_.save_to_file(path);
   }
 
+  static constexpr char kPlaceholderMagic[8] = {'O', 'S', 'P', 'M',
+                                                'D', 'I', 'R', '2'};
+  static constexpr uint32_t kPlaceholderVersion = 2;
+  static constexpr size_t kPlaceholderHeaderBytes = 24;
+  static constexpr size_t kMaxPlaceholderPersistBytes = 16ULL * 1024 * 1024;
+
+  // P61 (N-P0-20) + G71-P1-25: Persist BOTH placeholder directory tree (binary
+  // length-prefixed + CRC32C, immune to tabs/newlines/control chars in names)
+  // and node-id proxy bindings atomically with O_EXCL|O_NOFOLLOW + fdatasync +
+  // rename + parent-dir fsync.
+  int save_state_to_file(const std::string &path) const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    return save_state_locked(path);
+  }
+
+  int load_state_from_file(const std::string &path) {
+    int rc = load_proxy_from_file(path);
+    const std::string tree_path = path + ".placeholders";
+    int fd = ::open(tree_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+      if (errno == ENOENT) return rc;
+      return -errno;
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+      int err = -errno;
+      ::close(fd);
+      return err;
+    }
+    if (!S_ISREG(st.st_mode)) {
+      ::close(fd);
+      return -EINVAL;
+    }
+    if (st.st_size < static_cast<off_t>(kPlaceholderHeaderBytes) ||
+        static_cast<size_t>(st.st_size) > kMaxPlaceholderPersistBytes) {
+      ::close(fd);
+      return -EILSEQ;
+    }
+    const size_t fsize = static_cast<size_t>(st.st_size);
+    std::vector<uint8_t> buf(fsize, 0);
+    size_t got = 0;
+    while (got < buf.size()) {
+      ssize_t rn = ::read(fd, buf.data() + got, buf.size() - got);
+      if (rn < 0) {
+        if (errno == EINTR) continue;
+        int err = -errno;
+        ::close(fd);
+        return err;
+      }
+      if (rn == 0) break;
+      got += static_cast<size_t>(rn);
+    }
+    ::close(fd);
+    if (got != buf.size()) return -EILSEQ;
+    if (std::memcmp(buf.data(), kPlaceholderMagic, 8) != 0) return -EILSEQ;
+    const uint32_t ver = premount_detail::get_le32(buf.data() + 8);
+    if (ver != kPlaceholderVersion) return -EILSEQ;
+    const uint32_t count = premount_detail::get_le32(buf.data() + 12);
+    const uint32_t stored_crc = premount_detail::get_le32(buf.data() + 20);
+    premount_detail::put_le32(buf.data() + 20, 0u);
+    if (premount_detail::crc32c(buf.data(), buf.size()) != stored_crc) {
+      return -EILSEQ;
+    }
+
+    std::vector<PlaceholderDir> parsed;
+    parsed.reserve(std::min<size_t>(count, fsize / 28));
+    size_t off = kPlaceholderHeaderBytes;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (buf.size() - off < 28) return -EILSEQ;
+      PlaceholderDir d;
+      d.wire_nodeid = premount_detail::get_le64(buf.data() + off);
+      d.parent_wire_nodeid = premount_detail::get_le64(buf.data() + off + 8);
+      d.mode = static_cast<mode_t>(
+          premount_detail::get_le32(buf.data() + off + 16));
+      const uint32_t name_len =
+          premount_detail::get_le32(buf.data() + off + 20);
+      const uint32_t rel_len = premount_detail::get_le32(buf.data() + off + 24);
+      off += 28;
+      if (name_len == 0 || name_len > buf.size() - off) return -EILSEQ;
+      d.name.assign(reinterpret_cast<const char *>(buf.data() + off), name_len);
+      off += name_len;
+      if (rel_len > buf.size() - off) return -EILSEQ;
+      d.rel_path.assign(reinterpret_cast<const char *>(buf.data() + off),
+                        rel_len);
+      off += rel_len;
+      if (d.wire_nodeid <= PremountNodeIdProxy::kRootNodeId ||
+          d.name == "." || d.name == ".." ||
+          d.name.find('/') != std::string::npos) {
+        return -EILSEQ;
+      }
+      d.lookup_cnt = 1;
+      parsed.push_back(std::move(d));
+    }
+    if (off != buf.size()) return -EILSEQ;
+
+    {
+      std::unique_lock<std::shared_mutex> lk(mu_);
+      for (auto &d : parsed) {
+        const uint64_t wid = d.wire_nodeid;
+        const uint64_t pwid = d.parent_wire_nodeid;
+        std::string nm = d.name;
+        nodes_[wid] = std::move(d);
+        children_[pwid][std::move(nm)] = wid;
+        if (wid >= next_wire_ino_) {
+          next_wire_ino_ = wid + 1;
+        }
+      }
+    }
+    return rc;
+  }
+
   int load_proxy_from_file(const std::string &path) {
     int rc = proxy_.load_from_file(path);
     if (rc == 0 && proxy_.has_mappings()) {
@@ -858,8 +1092,70 @@ class PreMountGuardFs {
   PremountNodeIdProxy &node_id_proxy() { return proxy_; }
 
  private:
+  int save_state_locked(const std::string &path) const {
+    if (path.empty()) return -EINVAL;
+    std::vector<const PlaceholderDir *> entries;
+    entries.reserve(nodes_.size());
+    size_t total_bytes = kPlaceholderHeaderBytes;
+    for (const auto &kv : nodes_) {
+      if (kv.second.wire_nodeid == PremountNodeIdProxy::kRootNodeId) continue;
+      if (kv.second.name.size() > std::numeric_limits<uint32_t>::max() ||
+          kv.second.rel_path.size() > std::numeric_limits<uint32_t>::max()) {
+        return -EOVERFLOW;
+      }
+      const size_t entry_bytes =
+          28 + kv.second.name.size() + kv.second.rel_path.size();
+      if (entry_bytes > kMaxPlaceholderPersistBytes - total_bytes) {
+        return -EFBIG;
+      }
+      total_bytes += entry_bytes;
+      entries.push_back(&kv.second);
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const PlaceholderDir *a, const PlaceholderDir *b) {
+                return a->wire_nodeid < b->wire_nodeid;
+              });
+
+    std::vector<uint8_t> buf(total_bytes, 0);
+    std::memcpy(buf.data(), kPlaceholderMagic, 8);
+    premount_detail::put_le32(buf.data() + 8, kPlaceholderVersion);
+    premount_detail::put_le32(buf.data() + 12,
+                              static_cast<uint32_t>(entries.size()));
+    premount_detail::put_le32(buf.data() + 16, 0u);
+    premount_detail::put_le32(buf.data() + 20, 0u);
+
+    size_t off = kPlaceholderHeaderBytes;
+    for (const PlaceholderDir *d : entries) {
+      premount_detail::put_le64(buf.data() + off, d->wire_nodeid);
+      premount_detail::put_le64(buf.data() + off + 8, d->parent_wire_nodeid);
+      premount_detail::put_le32(buf.data() + off + 16,
+                                static_cast<uint32_t>(d->mode));
+      premount_detail::put_le32(buf.data() + off + 20,
+                                static_cast<uint32_t>(d->name.size()));
+      premount_detail::put_le32(buf.data() + off + 24,
+                                static_cast<uint32_t>(d->rel_path.size()));
+      off += 28;
+      if (!d->name.empty()) {
+        std::memcpy(buf.data() + off, d->name.data(), d->name.size());
+        off += d->name.size();
+      }
+      if (!d->rel_path.empty()) {
+        std::memcpy(buf.data() + off, d->rel_path.data(), d->rel_path.size());
+        off += d->rel_path.size();
+      }
+    }
+    const uint32_t crc = premount_detail::crc32c(buf.data(), buf.size());
+    premount_detail::put_le32(buf.data() + 20, crc);
+
+    int rc = proxy_.save_to_file(path);
+    if (rc != 0) return rc;
+    return premount_detail::write_file_atomic(path + ".placeholders",
+                                              buf.data(), buf.size());
+  }
+
   std::atomic<Phase> phase_{Phase::kInactive};
   mutable std::shared_mutex mu_;
+  std::string persist_path_;
   uint64_t next_wire_ino_ = 2;
   std::unordered_map<uint64_t, PlaceholderDir> nodes_;
   std::unordered_map<uint64_t, std::unordered_map<std::string, uint64_t>>

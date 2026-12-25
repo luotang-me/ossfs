@@ -1,0 +1,23 @@
+# P56 (P0-B01 / P0-B03) + P77 (G71-P1-33): Host-level ossfs2 multi-daemon pool monitor unit.
+[Unit]
+Description=OSSFS2 Multi-Daemon Pool Monitor
+After=network-online.target
+Wants=network-online.target
+PartOf=ossfs2.target
+
+[Service]
+Type=simple
+Slice=ossfs2-pool.slice
+Environment="RES_OPTIONS=timeout:1 attempts:1"
+Environment="OSSFS2_PRCTL_EXEC=/usr/local/bin/ossfs2-prctl-exec"
+ExecStartPre=/usr/local/bin/ossfs2_prepare.sh
+ExecStart=/usr/local/lib/ossfs2/fusemonitor_run --lock /run/ossfs2/monitor.lock --metrics-socket /run/ossfs2/monitor.sock
+ExecStartPost=/bin/sh -c 'if [ -x /usr/local/bin/check_uds_ready.sh ]; then /usr/local/bin/check_uds_ready.sh --http /run/ossfs2/monitor.sock 15; fi'
+Restart=on-failure
+RestartSec=2s
+KillMode=mixed
+TimeoutStopSec=30s
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target

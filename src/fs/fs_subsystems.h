@@ -52,6 +52,9 @@ struct OssFs::Subsystems {
   HiddenDeleteQueue hidden_delete_queue_;
   clouddrive::SymlinkSplitEpochFence symlink_split_epochs_;
   RenameCopyEtagHandoff rename_copy_etag_handoff_;
+  NodeTableBudget::Account node_budget_account_{
+      &NodeTableBudget::global(),
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this))};
   NodeAdmissionQueue node_admission_queue_{&NodeTableBudget::global()};
   AsyncPathLockTable async_path_locks_;
   NodeTableReclaimer node_reclaimer_{&NodeTableBudget::global()};

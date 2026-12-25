@@ -600,17 +600,22 @@ TEST(ByteFuseTosFuseP19Test, P2_2_JemallocLiveHeapProfilingControls) {
   EXPECT_TRUE(JemallocHelper::read_prof_status().prof_active);
 
   std::string actual;
+  const std::string confined_path =
+      JemallocHelper::default_dump_dir() + "/p19_test.heap";
   ASSERT_TRUE(
-      JemallocHelper::dump_heap_profile("/tmp/p19_test.heap", &actual, &err))
+      JemallocHelper::dump_heap_profile(confined_path, &actual, &err))
       << err;
-  EXPECT_EQ(actual, "/tmp/p19_test.heap");
-  EXPECT_EQ(g_p19_prof_state.dumped_path, "/tmp/p19_test.heap");
+  EXPECT_EQ(actual, confined_path);
+  EXPECT_EQ(g_p19_prof_state.dumped_path, confined_path);
+  // G71-P0-34: World-writable /tmp paths outside allowed_dir must be rejected.
+  EXPECT_FALSE(
+      JemallocHelper::dump_heap_profile("/tmp/p19_test.heap", &actual, &err));
 
   ASSERT_TRUE(JemallocHelper::set_prof_active(false, &err)) << err;
   EXPECT_FALSE(JemallocHelper::read_prof_status().prof_active);
   std::string js = JemallocHelper::format_prof_status_json();
   EXPECT_NE(js.find("\"opt_prof\":true"), std::string::npos);
-  EXPECT_NE(js.find("/tmp/p19_test.heap"), std::string::npos);
+  EXPECT_NE(js.find("p19_test.heap"), std::string::npos);
 }
 
 TEST(ByteFuseTosFuseP19Test, P2_3_TlsSampleRing32AndMetricSeriesTtlReclaim) {
@@ -1073,6 +1078,10 @@ TEST(ByteFuseTosFuseP20Test, P0_5_VirtioFsInitFlagsAndReplyOverflowErange) {
         return 0;
       });
   disp.set_writeback_cache(true);
+  // G71-P0-24: FUSE_POSIX_ACL and FUSE_HANDLE_KILLPRIV_V2 require explicit opt-in.
+  disp.set_default_permissions(true);
+  disp.set_posix_acl_enabled(true);
+  disp.set_handle_killpriv(true);
 
   FuseInHeader ih{};
   ih.len = sizeof(FuseInHeader) + sizeof(FuseInitIn);
@@ -1555,9 +1564,10 @@ TEST(ByteFuseTosFuseP21Test, P1_2_StagingSyncDropAndDirectBufferSink) {
   char dst[16] = {};
   clouddrive::DirectBufferSink sink(dst, sizeof(dst));
   EXPECT_EQ(sink.write("hello-", 6), 6);
-  // P26 (P0-13): Overflow returns non-retryable -EMSGSIZE after filling cap.
+  // P26 (P0-13) & G71-P2-01: Overflow returns non-retryable -EMSGSIZE with zero partial copy.
   EXPECT_EQ(sink.write("world-extra-long", 16), -EMSGSIZE);
-  EXPECT_EQ(std::string(dst, 16), "hello-world-extr");
+  EXPECT_EQ(sink.written(), 6u);
+  EXPECT_EQ(std::string(dst, 6), "hello-");
 }
 
 // P21 (P1-3): BandwidthGovernor live EWMA prefetch hit ratio +

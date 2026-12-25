@@ -13,6 +13,7 @@
 Description=OSSFS2 High-Performance CloudDrive/RustFS Mount (%i)
 After=network-online.target
 Wants=network-online.target
+PartOf=ossfs2.target
 StartLimitIntervalSec=0
 
 [Service]
@@ -21,12 +22,21 @@ NotifyAccess=main
 # P7: Preserve /dev/fuse fd across daemon restarts (zero-downtime FDSTORE=1).
 FileDescriptorStoreMax=1
 
+# Optional per-instance overrides (e.g. OSSFS2_EXTRA_ARGS="--metrics_port=9109"
+# or MALLOC_CONF=... in /etc/ossfs2/%i.env) so multi-instance hosts never collide.
+Environment="OSSFS2_EXTRA_ARGS="
 EnvironmentFile=-/etc/ossfs2/%i.env
+# P51 (W17 / P0-B03) + P77 (G71-P1-33): Bound libc DNS resolver retries and
+# route ExecStart through fusedaemon_run (which clamps nr_open, applies
+# operator-overridable MALLOC_CONF, and execs through ossfs2-prctl-exec so
+# PR_SET_THP_DISABLE + PR_SET_IO_FLUSHER take effect before arena init).
+Environment="RES_OPTIONS=timeout:1 attempts:1"
+Environment="OSSFS2_PRCTL_EXEC=/usr/local/bin/ossfs2-prctl-exec"
 # Guard /mnt/%i creation via /proc/self/mountinfo (never stat a surviving FUSE
 # mountpoint during FDSTORE=1 crash restart, which would deadlock before daemon
 # reads /dev/fuse).
 ExecStartPre=/bin/sh -c '/usr/bin/mkdir -p /var/log/ossfs2/%i /var/cache/ossfs2/%i /var/lib/ossfs2/%i && (grep -q " /mnt/%i " /proc/self/mountinfo || /usr/bin/mkdir -p /mnt/%i)'
-ExecStart=/usr/local/bin/ossfs2 mount /mnt/%i \
+ExecStart=/usr/local/lib/ossfs2/fusedaemon_run mount /mnt/%i \
   --cloud_drive_config=/etc/ossfs2/%i.json \
   --log_dir=/var/log/ossfs2/%i \
   --log_level=info \
@@ -34,8 +44,8 @@ ExecStart=/usr/local/bin/ossfs2 mount /mnt/%i \
   --fuse_io_uring_bufpool=off \
   --fuse_passthrough=true \
   --fuse_threads=16 \
-  --metrics_port=9108 \
-  -f
+  -f $OSSFS2_EXTRA_ARGS
+ExecStartPost=/bin/sh -c 'if [ -x /usr/local/bin/check_uds_ready.sh ] && [ -n "${OSSFS2_ADMIN_SOCK:-}" ]; then /usr/local/bin/check_uds_ready.sh "$OSSFS2_ADMIN_SOCK" 15; fi'
 # Note: Classic /dev/fuse + passthrough gives zero-downtime FDSTORE=1 crash
 # survival and live `ossfs2 upgrade`. For static max-throughput mounts or
 # io_uring hot upgrades (with per-CPU drain kick), set --fuse_io_uring=on
@@ -46,6 +56,7 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=1s
 RestartPreventExitStatus=2 5 78 128
+KillMode=mixed
 TimeoutStartSec=30s
 TimeoutStopSec=30s
 

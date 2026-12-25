@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -37,6 +38,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/async_path_lock.h"
@@ -247,9 +249,16 @@ class PosixLockManager {
     fl->l_type = conflict->type;
     fl->l_whence = SEEK_SET;
     fl->l_start = static_cast<off_t>(conflict->start);
-    fl->l_len = (conflict->end == kEndOfFile)
-                    ? 0
-                    : static_cast<off_t>(conflict->end - conflict->start + 1ULL);
+    if (conflict->end == kEndOfFile) {
+      fl->l_len = 0;
+    } else {
+      const uint64_t span = conflict->end - conflict->start;
+      constexpr uint64_t kMaxOffLen =
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+      fl->l_len = (span >= kMaxOffLen)
+                      ? static_cast<off_t>(kMaxOffLen)
+                      : static_cast<off_t>(span + 1ULL);
+    }
     fl->l_pid = conflict->pid;
     return 0;
   }
@@ -285,7 +294,22 @@ class PosixLockManager {
                      : std::chrono::steady_clock::time_point::max();
     uint64_t backoff_us = 500;
 
-    while (find_conflict_locked(ino, owner, fl.l_type, s, e) != nullptr) {
+    // G71-P2-15: Track active wait-for edges so blocking F_SETLKW detects
+    // AB-BA / multi-hop deadlocks and returns -EDEADLK before parking.
+    struct WaitEdgeGuard {
+      PosixLockManager *mgr;
+      std::unique_lock<std::mutex> *lk_ptr;
+      uint64_t wait_id = 0;
+      ~WaitEdgeGuard() {
+        if (wait_id != 0) {
+          if (!lk_ptr->owns_lock()) lk_ptr->lock();
+          mgr->active_waits_.erase(wait_id);
+        }
+      }
+    } wait_guard{this, &lk, 0};
+
+    std::vector<uint64_t> blockers;
+    while (collect_conflicts_locked(ino, owner, fl.l_type, s, e, &blockers)) {
       conflicts_.fetch_add(1, std::memory_order_relaxed);
       if (!sleep) return -EAGAIN;
       if (cancel && cancel->is_cancelled()) {
@@ -295,9 +319,21 @@ class PosixLockManager {
       if (has_deadline && std::chrono::steady_clock::now() >= deadline) {
         return -EAGAIN;
       }
+      if (would_deadlock_locked(owner, blockers, wait_guard.wait_id)) {
+        return -EDEADLK;
+      }
+      if (wait_guard.wait_id == 0) {
+        wait_guard.wait_id = next_wait_id_++;
+        if (wait_guard.wait_id == 0) wait_guard.wait_id = next_wait_id_++;
+      }
+      active_waits_[wait_guard.wait_id] = WaitEdge{owner, blockers};
       blocking_waits_.fetch_add(1, std::memory_order_relaxed);
       int wr = wait_slice_locked(lk, has_deadline, deadline, &backoff_us, cancel);
       if (wr < 0) return wr;
+    }
+    if (wait_guard.wait_id != 0) {
+      active_waits_.erase(wait_guard.wait_id);
+      wait_guard.wait_id = 0;
     }
 
     std::vector<LockRange> saved_ino_locks;
@@ -329,9 +365,53 @@ class PosixLockManager {
 
   void notify_interrupt() { cv_.notify_all(); }
 
+  // P63 (G63-P0-07): Distributed lock lease-loss I/O fencing (`CheckLockIo`
+  // aligned with ByteFuse nas_filesystem.cc:2512). When lease renewal fails
+  // for `(ino, owner)`, I/O on that fenced inode/owner fails closed with -EIO
+  // until the lock is explicitly released or successfully re-acquired/renewed.
+  void mark_lease_lost(uint64_t ino, uint64_t owner = 0) {
+    std::lock_guard<std::mutex> lk(mu_);
+    lease_lost_inodes_[ino].insert(owner);
+    active_fenced_inodes_.store(lease_lost_inodes_.size(),
+                                std::memory_order_release);
+    lease_loss_fences_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void clear_lease_lost(uint64_t ino, uint64_t owner = 0) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = lease_lost_inodes_.find(ino);
+    if (it == lease_lost_inodes_.end()) return;
+    if (owner == 0) {
+      lease_lost_inodes_.erase(it);
+    } else {
+      it->second.erase(owner);
+      if (it->second.empty()) lease_lost_inodes_.erase(it);
+    }
+    active_fenced_inodes_.store(lease_lost_inodes_.size(),
+                                std::memory_order_release);
+  }
+  int check_lock_io(uint64_t ino, uint64_t owner = 0) const {
+    // G71-P1-22: Fast-path on live fenced inode count instead of monotonic
+    // historical fence counter so cleared fences restore lock-free I/O.
+    if (active_fenced_inodes_.load(std::memory_order_acquire) == 0) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = lease_lost_inodes_.find(ino);
+    if (it == lease_lost_inodes_.end() || it->second.empty()) return 0;
+    if (owner == 0 || it->second.count(owner) > 0 || it->second.count(0) > 0) {
+      return -EIO;
+    }
+    return 0;
+  }
+
   // Releases all locks held by `owner` on `ino` (POSIX close/flush semantics).
   size_t release_owner(uint64_t ino, uint64_t owner) {
     std::lock_guard<std::mutex> lk(mu_);
+    auto lit = lease_lost_inodes_.find(ino);
+    if (lit != lease_lost_inodes_.end()) {
+      lit->second.erase(owner);
+      if (lit->second.empty()) lease_lost_inodes_.erase(lit);
+      active_fenced_inodes_.store(lease_lost_inodes_.size(),
+                                  std::memory_order_release);
+    }
     auto it = locks_.find(ino);
     if (it == locks_.end()) return 0;
     auto &vec = it->second;
@@ -468,10 +548,71 @@ class PosixLockManager {
     return 0;
   }
 
+  // P52 (P2-14) + G71-P0-23: Photon coroutine-safe caller PID scope.
+  // When running on a Photon coroutine (`photon::CURRENT != nullptr`), binds
+  // the caller PID to `photon::CURRENT` in a sharded map so coroutine yields
+  // never leak caller PIDs across concurrent requests sharing an OS thread.
+  // Falls back to OS `thread_local` when invoked outside Photon.
+  static pid_t tls_caller_pid() {
+    if (void *cur = static_cast<void *>(photon::CURRENT); cur != nullptr) {
+      auto &store = coro_pid_store();
+      if (store.active_count.load(std::memory_order_acquire) == 0) return 0;
+      auto &sh = store.shard_for(cur);
+      std::lock_guard<std::mutex> lk(sh.mu);
+      auto it = sh.pids.find(cur);
+      return (it != sh.pids.end()) ? it->second : 0;
+    }
+    return os_tls_caller_pid();
+  }
+  struct ScopedCallerPid {
+    void *coro_key = nullptr;
+    pid_t prev = 0;
+    bool had_prev = false;
+
+    explicit ScopedCallerPid(pid_t p)
+        : coro_key(static_cast<void *>(photon::CURRENT)) {
+      if (coro_key != nullptr) {
+        auto &store = coro_pid_store();
+        auto &sh = store.shard_for(coro_key);
+        std::lock_guard<std::mutex> lk(sh.mu);
+        auto it = sh.pids.find(coro_key);
+        if (it != sh.pids.end()) {
+          had_prev = true;
+          prev = it->second;
+          it->second = p;
+        } else {
+          sh.pids.emplace(coro_key, p);
+          store.active_count.fetch_add(1, std::memory_order_release);
+        }
+      } else {
+        prev = os_tls_caller_pid();
+        os_tls_caller_pid() = p;
+      }
+    }
+    ~ScopedCallerPid() {
+      if (coro_key != nullptr) {
+        auto &store = coro_pid_store();
+        auto &sh = store.shard_for(coro_key);
+        std::lock_guard<std::mutex> lk(sh.mu);
+        if (had_prev) {
+          sh.pids[coro_key] = prev;
+        } else {
+          if (sh.pids.erase(coro_key) > 0) {
+            store.active_count.fetch_sub(1, std::memory_order_release);
+          }
+        }
+      } else {
+        os_tls_caller_pid() = prev;
+      }
+    }
+    ScopedCallerPid(const ScopedCallerPid &) = delete;
+    ScopedCallerPid &operator=(const ScopedCallerPid &) = delete;
+  };
+
   // Convenience overload accepting BSD flock(2) bitmask (`LOCK_SH|LOCK_EX|LOCK_UN|LOCK_NB`).
   int flock_op(uint64_t ino, uint64_t owner, int flock_flags,
                const FuseInterruptTokenPtr &cancel = nullptr,
-               uint64_t wait_timeout_ms = 0) {
+               uint64_t wait_timeout_ms = 0, pid_t caller_pid = 0) {
     const int real_op = flock_flags & ~LOCK_NB;
     const bool sleep = ((flock_flags & LOCK_NB) == 0) && (real_op != LOCK_UN);
     int16_t type = F_UNLCK;
@@ -490,7 +631,11 @@ class PosixLockManager {
         !sleep ? 0ULL
                : (wait_timeout_ms > 0 ? wait_timeout_ms
                                       : (cancel ? 0ULL : 30000ULL));
-    return flock_op(ino, owner, ::getpid(), type, sleep, eff_timeout, cancel);
+    const pid_t eff_pid =
+        (caller_pid > 0)
+            ? caller_pid
+            : (tls_caller_pid() > 0 ? tls_caller_pid() : ::getpid());
+    return flock_op(ino, owner, eff_pid, type, sleep, eff_timeout, cancel);
   }
 
   size_t release_flock_owner(uint64_t ino, uint64_t owner) {
@@ -600,6 +745,8 @@ class PosixLockManager {
     locks_.clear();
     flocks_.clear();
     lease_renewed_ms_.clear();
+    lease_lost_inodes_.clear();
+    active_fenced_inodes_.store(0, std::memory_order_release);
     (void)persist_locked();
     cv_.notify_all();
   }
@@ -633,6 +780,80 @@ class PosixLockManager {
   }
 
  private:
+  struct CoroPidShard {
+    std::mutex mu;
+    std::unordered_map<void *, pid_t> pids;
+  };
+  struct CoroPidStore {
+    static constexpr size_t kShards = 32;
+    std::array<CoroPidShard, kShards> shards;
+    std::atomic<size_t> active_count{0};
+    CoroPidShard &shard_for(void *key) {
+      uintptr_t h = reinterpret_cast<uintptr_t>(key);
+      h ^= (h >> 16);
+      h *= 0x45d9f3bU;
+      h ^= (h >> 16);
+      return shards[h % kShards];
+    }
+  };
+  static CoroPidStore &coro_pid_store() {
+    static CoroPidStore store;
+    return store;
+  }
+  static pid_t &os_tls_caller_pid() {
+    static thread_local pid_t pid = 0;
+    return pid;
+  }
+
+  struct WaitEdge {
+    uint64_t waiter_owner = 0;
+    std::vector<uint64_t> blocking_owners;
+  };
+
+  bool collect_conflicts_locked(uint64_t ino, uint64_t owner, int16_t type,
+                                uint64_t s, uint64_t e,
+                                std::vector<uint64_t> *blockers_out) const {
+    blockers_out->clear();
+    auto it = locks_.find(ino);
+    if (it == locks_.end()) return false;
+    for (const auto &r : it->second) {
+      if (r.owner == owner) continue;
+      if (!ranges_overlap(r.start, r.end, s, e)) continue;
+      if (type == F_WRLCK || r.type == F_WRLCK) {
+        if (std::find(blockers_out->begin(), blockers_out->end(), r.owner) ==
+            blockers_out->end()) {
+          blockers_out->push_back(r.owner);
+        }
+      }
+    }
+    return !blockers_out->empty();
+  }
+
+  bool would_deadlock_locked(uint64_t waiter_owner,
+                             const std::vector<uint64_t> &direct_blockers,
+                             uint64_t self_wait_id) const {
+    if (direct_blockers.empty() || active_waits_.empty()) return false;
+    std::unordered_set<uint64_t> visited;
+    std::vector<uint64_t> stack = direct_blockers;
+    while (!stack.empty()) {
+      uint64_t cur = stack.back();
+      stack.pop_back();
+      if (cur == waiter_owner) return true;
+      if (!visited.insert(cur).second) continue;
+      for (const auto &[wid, edge] : active_waits_) {
+        if (wid == self_wait_id) continue;
+        if (edge.waiter_owner != cur) continue;
+        for (uint64_t next : edge.blocking_owners) {
+          if (next == waiter_owner) return true;
+          if (visited.find(next) == visited.end()) {
+            stack.push_back(next);
+          }
+        }
+      }
+    }
+    return false;
+  }
+
   static void fsync_parent_dir(const std::string &path) {
     size_t slash = path.rfind('/');
     std::string dir = (slash == std::string::npos)
@@ -1011,6 +1232,11 @@ class PosixLockManager {
   std::unordered_map<uint64_t, std::vector<LockRange>> locks_;
   std::unordered_map<uint64_t, std::vector<LockRange>> flocks_;
   std::unordered_map<uint64_t, uint64_t> lease_renewed_ms_;
+  std::unordered_map<uint64_t, std::unordered_set<uint64_t>> lease_lost_inodes_;
+  std::atomic<size_t> active_fenced_inodes_{0};
+  std::atomic<uint64_t> lease_loss_fences_{0};
+  uint64_t next_wait_id_ = 1;
+  std::unordered_map<uint64_t, WaitEdge> active_waits_;
   LeaseRenewFn lease_renew_fn_;
   std::string persist_path_;
   bool persist_enabled_ = false;

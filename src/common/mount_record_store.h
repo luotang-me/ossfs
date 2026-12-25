@@ -31,6 +31,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -156,12 +157,22 @@ class MountRecordStore {
     const std::string dst = record_path(rec.mount_id);
     static std::atomic<uint64_t> tmp_seq{1};
     const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
-    const std::string tmp = dst + ".tmp." +
-                            std::to_string(static_cast<long long>(::getpid())) +
-                            "." + std::to_string(seq);
 
     std::string json = serialize_json(rec);
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    // P76 (G71-P1-25): Use unique O_CREAT|O_EXCL|O_NOFOLLOW temp files so
+    // concurrent writers or symlink traps can never clobber an existing file.
+    int fd = -1;
+    std::string tmp_path;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+      const uint64_t attempt_seq =
+          (attempt == 0) ? seq : tmp_seq.fetch_add(1, std::memory_order_relaxed);
+      tmp_path = dst + ".tmp." +
+                 std::to_string(static_cast<long long>(::getpid())) + "." +
+                 std::to_string(attempt_seq);
+      fd = ::open(tmp_path.c_str(),
+                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+      if (fd >= 0 || errno != EEXIST) break;
+    }
     if (fd < 0) {
       if (err_out) {
         *err_out = std::string("open tmp failed: ") + std::string(strerror(errno));
@@ -175,7 +186,7 @@ class MountRecordStore {
       if (w <= 0) {
         int e = errno;
         ::close(fd);
-        ::unlink(tmp.c_str());
+        ::unlink(tmp_path.c_str());
         if (err_out) {
           *err_out = std::string("write failed: ") + std::string(strerror(e));
         }
@@ -183,11 +194,26 @@ class MountRecordStore {
       }
       off += static_cast<size_t>(w);
     }
-    (void)::fdatasync(fd);
-    ::close(fd);
-    if (::rename(tmp.c_str(), dst.c_str()) != 0) {
+    if (::fdatasync(fd) != 0) {
       int e = errno;
-      ::unlink(tmp.c_str());
+      ::close(fd);
+      ::unlink(tmp_path.c_str());
+      if (err_out) {
+        *err_out = std::string("fdatasync failed: ") + std::string(strerror(e));
+      }
+      return false;
+    }
+    if (::close(fd) != 0) {
+      int e = errno;
+      ::unlink(tmp_path.c_str());
+      if (err_out) {
+        *err_out = std::string("close failed: ") + std::string(strerror(e));
+      }
+      return false;
+    }
+    if (::rename(tmp_path.c_str(), dst.c_str()) != 0) {
+      int e = errno;
+      ::unlink(tmp_path.c_str());
       if (err_out) {
         *err_out = std::string("rename failed: ") + std::string(strerror(e));
       }
@@ -211,22 +237,82 @@ class MountRecordStore {
     return ::unlink(record_path(mount_id).c_str()) == 0 || errno == ENOENT;
   }
 
-  std::vector<MountRecord> list_all() const {
-    std::vector<MountRecord> res;
-    if (dir_.empty()) return res;
+  // P55 (P3-02) + P76 (G71-P1-25 / G71-P2-13): Checked listing verifying
+  // filename-to-mount_id binding, readdir() errno checking, damaged JSON count,
+  // and deduplicating by (mountpoint, mount_id) keeping the most recent update.
+  struct ListResult {
+    std::vector<MountRecord> records;
+    std::vector<std::string> invalid_files;
+    size_t damaged = 0;
+    size_t duplicates_removed = 0;
+    size_t mountpoint_conflicts = 0;
+    bool scan_failed = false;
+  };
+
+  ListResult list_all_checked() const {
+    ListResult out;
+    if (dir_.empty()) return out;
     DIR *dp = ::opendir(dir_.c_str());
-    if (!dp) return res;
-    struct dirent *de = nullptr;
-    while ((de = ::readdir(dp)) != nullptr) {
+    if (!dp) {
+      out.scan_failed = (errno != ENOENT);
+      return out;
+    }
+    std::map<std::pair<std::string, std::string>, MountRecord> dedup;
+    std::map<std::string, std::string> mp_owner;
+    while (true) {
+      errno = 0;
+      struct dirent *de = ::readdir(dp);
+      if (de == nullptr) {
+        if (errno != 0) out.scan_failed = true;
+        break;
+      }
       std::string_view name(de->d_name);
       if (name.size() <= 5 || name.substr(name.size() - 5) != ".json") continue;
+      std::string full_path = dir_ + "/" + std::string(name);
       MountRecord rec;
-      if (load_file(dir_ + "/" + std::string(name), &rec)) {
-        res.push_back(std::move(rec));
+      if (!load_file(full_path, &rec)) {
+        out.damaged++;
+        out.invalid_files.push_back(std::move(full_path));
+        continue;
+      }
+      // P76 (G71-P1-25): Bind filename strictly to `record_path(rec.mount_id)`
+      // so renamed/spoofed JSON files cannot impersonate another mount_id.
+      if (record_path(rec.mount_id) != full_path) {
+        out.damaged++;
+        out.invalid_files.push_back(std::move(full_path));
+        continue;
+      }
+      // P66 (G63-P1-24): Detect duplicate mountpoint claimed by two distinct
+      // live mount_ids.
+      if (!rec.mountpoint.empty()) {
+        auto mit = mp_owner.find(rec.mountpoint);
+        if (mit != mp_owner.end() && mit->second != rec.mount_id) {
+          out.mountpoint_conflicts++;
+        } else {
+          mp_owner[rec.mountpoint] = rec.mount_id;
+        }
+      }
+      auto key = std::make_pair(rec.mountpoint, rec.mount_id);
+      auto it = dedup.find(key);
+      if (it == dedup.end()) {
+        dedup.emplace(std::move(key), std::move(rec));
+      } else {
+        out.duplicates_removed++;
+        if (rec.updated_at_sec >= it->second.updated_at_sec) {
+          it->second = std::move(rec);
+        }
       }
     }
     ::closedir(dp);
-    return res;
+    out.records.reserve(dedup.size());
+    for (auto &kv : dedup) {
+      out.records.push_back(std::move(kv.second));
+    }
+    return out;
+  }
+
+  std::vector<MountRecord> list_all() const {
+    return list_all_checked().records;
   }
 
   // Removes records owned by dead PIDs, recycled PIDs (mismatched start_ticks),
@@ -315,52 +401,207 @@ class MountRecordStore {
   }
 
  private:
+  // P76 (G71-P1-25): Strict top-level JSON key-value tokenizer (skips string
+  // literal contents and nested blocks so embedded `"pid":1` inside string
+  // fields can NEVER shadow real top-level keys!).
+  static void skip_json_ws(std::string_view s, size_t *pos) {
+    while (*pos < s.size() && (s[*pos] == ' ' || s[*pos] == '\t' ||
+                               s[*pos] == '\r' || s[*pos] == '\n')) {
+      ++(*pos);
+    }
+  }
+
+  static bool parse_json_string(std::string_view s, size_t *pos,
+                                std::string *out) {
+    if (*pos >= s.size() || s[*pos] != '"') return false;
+    ++(*pos);
+    std::string val;
+    while (*pos < s.size()) {
+      char c = s[(*pos)++];
+      if (c == '"') {
+        if (out) *out = std::move(val);
+        return true;
+      }
+      if (c == '\\') {
+        if (*pos >= s.size()) return false;
+        char e = s[(*pos)++];
+        switch (e) {
+          case '"': val.push_back('"'); break;
+          case '\\': val.push_back('\\'); break;
+          case '/': val.push_back('/'); break;
+          case 'b': val.push_back('\b'); break;
+          case 'f': val.push_back('\f'); break;
+          case 'n': val.push_back('\n'); break;
+          case 'r': val.push_back('\r'); break;
+          case 't': val.push_back('\t'); break;
+          default: val.push_back(e); break;
+        }
+      } else {
+        val.push_back(c);
+      }
+    }
+    return false;
+  }
+
+  static bool skip_json_value(std::string_view s, size_t *pos) {
+    skip_json_ws(s, pos);
+    if (*pos >= s.size()) return false;
+    char c = s[*pos];
+    if (c == '"') return parse_json_string(s, pos, nullptr);
+    if (c == '{' || c == '[') {
+      int depth = 0;
+      while (*pos < s.size()) {
+        char ch = s[*pos];
+        if (ch == '"') {
+          if (!parse_json_string(s, pos, nullptr)) return false;
+          continue;
+        }
+        if (ch == '{' || ch == '[') {
+          ++depth;
+        } else if (ch == '}' || ch == ']') {
+          if (--depth == 0) {
+            ++(*pos);
+            return true;
+          }
+        }
+        ++(*pos);
+      }
+      return false;
+    }
+    size_t start = *pos;
+    while (*pos < s.size() && s[*pos] != ',' && s[*pos] != '}' &&
+           s[*pos] != ']' && s[*pos] != ' ' && s[*pos] != '\t' &&
+           s[*pos] != '\r' && s[*pos] != '\n') {
+      ++(*pos);
+    }
+    return *pos > start;
+  }
+
+  static bool parse_top_level_object(
+      std::string_view s, std::map<std::string, std::string> *str_fields,
+      std::map<std::string, int64_t> *i64_fields) {
+    size_t p = 0;
+    skip_json_ws(s, &p);
+    if (p >= s.size() || s[p] != '{') return false;
+    ++p;
+    bool expect_entry_or_close = true;
+    while (p < s.size()) {
+      skip_json_ws(s, &p);
+      if (p >= s.size()) return false;
+      if (s[p] == '}') {
+        ++p;
+        skip_json_ws(s, &p);
+        return p == s.size();
+      }
+      if (!expect_entry_or_close) {
+        if (s[p] != ',') return false;
+        ++p;
+        skip_json_ws(s, &p);
+      }
+      expect_entry_or_close = false;
+      std::string key;
+      if (!parse_json_string(s, &p, &key)) return false;
+      skip_json_ws(s, &p);
+      if (p >= s.size() || s[p] != ':') return false;
+      ++p;
+      skip_json_ws(s, &p);
+      if (p >= s.size()) return false;
+      if (s[p] == '"') {
+        std::string val;
+        if (!parse_json_string(s, &p, &val)) return false;
+        if (str_fields) (*str_fields)[key] = std::move(val);
+      } else if (s[p] == '-' || (s[p] >= '0' && s[p] <= '9')) {
+        size_t vs = p;
+        while (p < s.size() && s[p] != ',' && s[p] != '}' && s[p] != ' ' &&
+               s[p] != '\t' && s[p] != '\r' && s[p] != '\n') {
+          ++p;
+        }
+        std::string num_s(s.substr(vs, p - vs));
+        char *ep = nullptr;
+        errno = 0;
+        long long v = std::strtoll(num_s.c_str(), &ep, 10);
+        if (errno == 0 && ep == num_s.c_str() + num_s.size()) {
+          if (i64_fields) (*i64_fields)[key] = static_cast<int64_t>(v);
+        }
+      } else {
+        if (!skip_json_value(s, &p)) return false;
+      }
+    }
+    return false;
+  }
+
   static std::string extract_json_str(std::string_view s,
                                       std::string_view key) {
-    std::string pat = "\"" + std::string(key) + "\":\"";
-    size_t p = s.find(pat);
-    if (p == std::string_view::npos) return {};
-    p += pat.size();
-    std::string out;
-    while (p < s.size() && s[p] != '"') {
-      if (s[p] == '\\' && p + 1 < s.size()) ++p;
-      out.push_back(s[p++]);
-    }
-    return out;
+    std::map<std::string, std::string> strs;
+    if (!parse_top_level_object(s, &strs, nullptr)) return {};
+    auto it = strs.find(std::string(key));
+    return (it != strs.end()) ? it->second : std::string{};
   }
 
   static int64_t extract_json_i64(std::string_view s, std::string_view key) {
-    std::string pat = "\"" + std::string(key) + "\":";
-    size_t p = s.find(pat);
-    if (p == std::string_view::npos) return 0;
-    p += pat.size();
-    char *ep = nullptr;
-    std::string tail(s.substr(p, 32));
-    return std::strtoll(tail.c_str(), &ep, 10);
+    std::map<std::string, int64_t> ints;
+    if (!parse_top_level_object(s, nullptr, &ints)) return 0;
+    auto it = ints.find(std::string(key));
+    return (it != ints.end()) ? it->second : 0;
   }
 
   static bool load_file(const std::string &path, MountRecord *out) {
-    std::ifstream ifs(path);
-    if (!ifs.is_open()) return false;
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    std::string body = ss.str();
-    if (body.empty() || body.front() != '{') return false;
-    out->mount_id = extract_json_str(body, "mount_id");
-    if (out->mount_id.empty()) return false;
-    out->pid = extract_json_i64(body, "pid");
-    out->boot_id = extract_json_str(body, "boot_id");
+    // P49 (P0-A26): Non-blocking bounded regular-file read (1 MiB cap) prevents
+    // FIFO hangs and OOM when scanning mount records.
+    int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || st.st_size > 1024LL * 1024LL) {
+      ::close(fd);
+      return false;
+    }
+    std::string body;
+    body.reserve(static_cast<size_t>(st.st_size));
+    char buf[4096];
+    for (;;) {
+      ssize_t rn = ::read(fd, buf, sizeof(buf));
+      if (rn < 0) {
+        if (errno == EINTR) continue;
+        ::close(fd);
+        return false;
+      }
+      if (rn == 0) break;
+      if (body.size() + static_cast<size_t>(rn) > 1024ULL * 1024ULL) {
+        ::close(fd);
+        return false;
+      }
+      body.append(buf, static_cast<size_t>(rn));
+    }
+    ::close(fd);
+    std::map<std::string, std::string> strs;
+    std::map<std::string, int64_t> ints;
+    if (!parse_top_level_object(body, &strs, &ints)) {
+      return false;
+    }
+    auto get_s = [&](const char *k) -> std::string {
+      auto it = strs.find(k);
+      return (it != strs.end()) ? it->second : std::string{};
+    };
+    auto get_i = [&](const char *k) -> int64_t {
+      auto it = ints.find(k);
+      return (it != ints.end()) ? it->second : 0;
+    };
+    out->mount_id = get_s("mount_id");
+    out->mountpoint = get_s("mountpoint");
+    if (out->mount_id.empty() || out->mountpoint.empty()) return false;
+    out->pid = get_i("pid");
+    out->boot_id = get_s("boot_id");
     out->proc_start_ticks =
-        static_cast<uint64_t>(std::max<int64_t>(0, extract_json_i64(body, "proc_start_ticks")));
-    out->mountpoint = extract_json_str(body, "mountpoint");
-    out->bucket = extract_json_str(body, "bucket");
-    out->prefix = extract_json_str(body, "prefix");
-    out->backend = extract_json_str(body, "backend");
-    out->transport = extract_json_str(body, "transport");
-    out->state = extract_json_str(body, "state");
-    out->started_at_sec = extract_json_i64(body, "started_at_sec");
-    out->updated_at_sec = extract_json_i64(body, "updated_at_sec");
-    out->options_tag = extract_json_str(body, "options_tag");
+        static_cast<uint64_t>(std::max<int64_t>(0, get_i("proc_start_ticks")));
+    out->bucket = get_s("bucket");
+    out->prefix = get_s("prefix");
+    out->backend = get_s("backend");
+    out->transport = get_s("transport");
+    out->state = get_s("state");
+    out->started_at_sec = get_i("started_at_sec");
+    out->updated_at_sec = get_i("updated_at_sec");
+    out->options_tag = get_s("options_tag");
     return true;
   }
 

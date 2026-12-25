@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "tiers": {
+    "default": {
+      "host_memory_budget_bytes": 8589934592,
+      "mem_shared_bytes": 536870912,
+      "mem_exclusive_bytes": 268435456,
+      "host_cpu_budget": 8,
+      "max_mounts": 32
+    },
+    "faas": {
+      "host_memory_budget_bytes": 17179869184,
+      "mem_shared_bytes": 268435456,
+      "mem_exclusive_bytes": 134217728,
+      "host_cpu_budget": 16,
+      "max_mounts": 128
+    },
+    "vke": {
+      "host_memory_budget_bytes": 34359738368,
+      "mem_shared_bytes": 536870912,
+      "mem_exclusive_bytes": 268435456,
+      "host_cpu_budget": 32,
+      "max_mounts": 64
+    },
+    "vci": {
+      "host_memory_budget_bytes": 8589934592,
+      "mem_shared_bytes": 268435456,
+      "mem_exclusive_bytes": 134217728,
+      "host_cpu_budget": 8,
+      "max_mounts": 16
+    },
+    "sandbox": {
+      "host_memory_budget_bytes": 4294967296,
+      "mem_shared_bytes": 134217728,
+      "mem_exclusive_bytes": 67108864,
+      "host_cpu_budget": 4,
+      "max_mounts": 16
+    }
+  }
+}

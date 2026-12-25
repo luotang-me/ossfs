@@ -1174,7 +1174,10 @@ bool PeerCacheCluster::try_fetch_block(const std::string &rc_key,
   std::string peer = select_peer(rc_key, blk_idx);
   if (peer.empty()) return false;
   SdkStageGuard stage_chk(SdkRequestStage::kPeerCacheBypassCheck);
-  if (bypass_.should_bypass(rc_key)) {
+  // P58 (N-P1-30): Honor BOTH local adaptive SlidingCacheBypass AND process-wide
+  // admin `cd-bypass-cache` override (`SlidingCacheBypass::global_control()`).
+  if (SlidingCacheBypass::global_control().should_bypass(rc_key) ||
+      bypass_.should_bypass(rc_key)) {
     misses_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }

@@ -18,14 +18,17 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <limits>
 
+#include "common/crc32_lut.h"
 #include "common/logger.h"
 
 namespace OssFileSystem {
@@ -87,8 +90,24 @@ struct MmapPersistSlotTable::Header {
   uint64_t slot_count;
   uint64_t next_nodeid_watermark;
   uint64_t generation;
-  uint8_t reserved[kHeaderBytes - 40];
+  // P71 (G71-P0-12): Optional backwards-compatible structural CRC32 stored in
+  // the first 4 bytes of former `reserved` (0 accepts frozen v1 fixtures;
+  // non-zero must match CRC32 over immutable structural fields).
+  uint32_t header_crc32;
+  uint8_t reserved[kHeaderBytes - 44];
 };
+
+namespace {
+uint32_t compute_persist_header_crc32(const char magic[8], uint32_t slot_stride,
+                                      uint64_t slot_count) {
+  uint8_t buf[20];
+  std::memcpy(buf, magic, 8);
+  std::memcpy(buf + 8, &slot_stride, 4);
+  std::memcpy(buf + 12, &slot_count, 8);
+  uint32_t c = crc32_lut::crc32_ieee(buf, sizeof(buf));
+  return c == 0 ? 1u : c;
+}
+}  // namespace
 
 struct MmapPersistSlotTable::SlotCopy {
   uint64_t seq;
@@ -115,23 +134,7 @@ MmapPersistSlotTable::~MmapPersistSlotTable() {
 }
 
 uint32_t MmapPersistSlotTable::compute_crc32(const uint8_t *data, size_t len) {
-  static uint32_t table[256];
-  static bool inited = []() {
-    for (uint32_t i = 0; i < 256; ++i) {
-      uint32_t c = i;
-      for (int k = 0; k < 8; ++k) {
-        c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-      }
-      table[i] = c;
-    }
-    return true;
-  }();
-  (void)inited;
-  uint32_t crc = 0xFFFFFFFFu;
-  for (size_t i = 0; i < len; ++i) {
-    crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
-  }
-  return crc ^ 0xFFFFFFFFu;
+  return crc32_lut::crc32_ieee(data, len);
 }
 
 bool MmapPersistSlotTable::validate_copy(const SlotCopy &c) {
@@ -228,31 +231,69 @@ int MmapPersistSlotTable::open_or_create(const std::string &file_path,
     return e;
   }
 
+  // P71 (G71-P0-12): Single-writer flock fence preventing concurrent daemons
+  // from racing on the same slot-table file.
+  if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    int e = (errno == EWOULDBLOCK) ? -EAGAIN : -errno;
+    ::close(fd);
+    return e;
+  }
+
   bool existing_valid = false;
   bool needs_layout_upgrade = false;
   uint32_t prior_version = 0;
   size_t eff_slots = slot_count;
-  if (static_cast<size_t>(st.st_size) >= kHeaderBytes + kSlotPairBytes) {
+  if (st.st_size > 0) {
+    // P71 (G71-P0-12): Fail closed on ANY existing non-empty file with invalid
+    // size, magic, header CRC, or newer format_version (never silently wipe!).
+    if (static_cast<size_t>(st.st_size) < kHeaderBytes + kSlotPairBytes) {
+      (void)::flock(fd, LOCK_UN);
+      ::close(fd);
+      return -EILSEQ;
+    }
     Header tmp{};
+    if (::pread(fd, &tmp, sizeof(tmp), 0) != static_cast<ssize_t>(sizeof(tmp))) {
+      int e = (errno != 0) ? -errno : -EIO;
+      (void)::flock(fd, LOCK_UN);
+      ::close(fd);
+      return e;
+    }
+    if (std::memcmp(tmp.magic, kMagic, 8) != 0) {
+      (void)::flock(fd, LOCK_UN);
+      ::close(fd);
+      return -EILSEQ;
+    }
+    if (tmp.format_version > kFormatVersion) {
+      (void)::flock(fd, LOCK_UN);
+      ::close(fd);
+      return -EPROTONOSUPPORT;
+    }
     const uint64_t max_slots_in_file =
         (static_cast<uint64_t>(st.st_size) - kHeaderBytes) / kSlotPairBytes;
-    if (::pread(fd, &tmp, sizeof(tmp), 0) == static_cast<ssize_t>(sizeof(tmp)) &&
-        std::memcmp(tmp.magic, kMagic, 8) == 0 &&
-        tmp.slot_stride == kSlotPairBytes && tmp.slot_count > 0 &&
-        tmp.slot_count <= max_slots_in_file) {
-      if (tmp.format_version == kFormatVersion) {
-        existing_valid = true;
-        eff_slots = static_cast<size_t>(tmp.slot_count);
-      } else if (tmp.format_version == 0 ||
-                 tmp.format_version < kFormatVersion) {
-        // P24 (P1-5): Compatible prior layout or crash-interrupted in-place
-        // rewrite (format_version == 0). Preserve valid CRC32 A/B slots and
-        // complete crash-safe 4-phase migration instead of wiping with memset(0).
-        existing_valid = true;
-        needs_layout_upgrade = true;
-        prior_version = tmp.format_version;
-        eff_slots = static_cast<size_t>(tmp.slot_count);
-      }
+    if (tmp.slot_stride != kSlotPairBytes || tmp.slot_count == 0 ||
+        tmp.slot_count > max_slots_in_file) {
+      (void)::flock(fd, LOCK_UN);
+      ::close(fd);
+      return -EILSEQ;
+    }
+    if (tmp.header_crc32 != 0 &&
+        tmp.header_crc32 != compute_persist_header_crc32(
+                                tmp.magic, tmp.slot_stride, tmp.slot_count)) {
+      (void)::flock(fd, LOCK_UN);
+      ::close(fd);
+      return -EILSEQ;
+    }
+    if (tmp.format_version == kFormatVersion) {
+      existing_valid = true;
+      eff_slots = static_cast<size_t>(tmp.slot_count);
+    } else {
+      // P24 (P1-5): Compatible prior layout or crash-interrupted in-place
+      // rewrite (format_version == 0). Preserve valid CRC32 A/B slots and
+      // complete crash-safe 4-phase migration instead of wiping with memset(0).
+      existing_valid = true;
+      needs_layout_upgrade = true;
+      prior_version = tmp.format_version;
+      eff_slots = static_cast<size_t>(tmp.slot_count);
     }
   }
 
@@ -302,6 +343,8 @@ int MmapPersistSlotTable::open_or_create(const std::string &file_path,
     hdr->format_version = kFormatVersion;
     hdr->slot_stride = kSlotPairBytes;
     hdr->slot_count = eff_slots;
+    hdr->header_crc32 = compute_persist_header_crc32(hdr->magic, hdr->slot_stride,
+                                                     hdr->slot_count);
     __atomic_store_n(&hdr->next_nodeid_watermark, 2 + kNodeIdReserveBlock,
                      __ATOMIC_RELEASE);
     __atomic_store_n(&hdr->generation, 1ULL, __ATOMIC_RELEASE);
@@ -311,8 +354,17 @@ int MmapPersistSlotTable::open_or_create(const std::string &file_path,
     for (size_t i = eff_slots; i > 0; --i) {
       free_slots_.push_back(i - 1);
     }
+    const auto sync_t0 = std::chrono::steady_clock::now();
     (void)::msync(base_, mapped_bytes_, MS_SYNC);
     (void)::fsync(fd_);
+    const uint64_t sync_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - sync_t0)
+            .count());
+    if (sync_ms >= 100) {
+      LOG_WARN("persist_slot_table slow init msync/fsync: `ms (` bytes)",
+               sync_ms, mapped_bytes_);
+    }
     LOG_INFO("persist_slot_table initialized fresh at ` (slots=`)", file_path_,
              eff_slots);
     return 0;
@@ -347,6 +399,8 @@ int MmapPersistSlotTable::open_or_create(const std::string &file_path,
     }
     (void)::msync(base_, mapped_bytes_, MS_SYNC);
     (void)::fdatasync(fd_);
+    hdr->header_crc32 = compute_persist_header_crc32(hdr->magic, hdr->slot_stride,
+                                                     hdr->slot_count);
     __atomic_fetch_add(&hdr->generation, 1ULL, __ATOMIC_ACQ_REL);
     __atomic_store_n(&hdr->format_version, kFormatVersion, __ATOMIC_RELEASE);
     (void)::msync(base_, kHeaderBytes, MS_SYNC);
@@ -428,6 +482,7 @@ void MmapPersistSlotTable::close() {
     mapped_bytes_ = 0;
   }
   if (fd_ >= 0) {
+    (void)::flock(fd_, LOCK_UN);
     ::close(fd_);
     fd_ = -1;
   }
@@ -622,25 +677,38 @@ bool MmapPersistSlotTable::rewrite_layout_in_place(
     }
     return false;
   }
-  // P17 (P0-6): Guarantee physical backing blocks (anti-SIGBUS) before 2-phase
-  // in-place rewrite:
-  //   Phase 1: mark header format_version=0 + fdatasync (in-transition barrier)
-  //   Body:    mirror winning CRC-valid copy into both A/B halves + fdatasync
-  //   Phase 2: publish target format_version + generation++ + fsync
+  // P17 (P0-6) + P57 (N-P0-11): Stage the rewritten body in an anonymous mmap
+  // buffer BEFORE touching on-disk state, preallocate physical blocks with
+  // FALLOC_FL_KEEP_SIZE (anti-SIGBUS), then commit via 2-phase pwrite + sync:
+  //   Phase 1: pwrite header format_version=0 + fdatasync (transition barrier)
+  //   Body:    pwrite staged cleaned slot array + fdatasync
+  //   Phase 2: pwrite header target_format_version + generation++ + fsync
   int pa = preallocate_file_blocks(fd_, mapped_bytes_, /*keep_size=*/true);
   if (pa < 0) {
     if (err_out) *err_out = "preallocate failed before rewrite (-ENOSPC)";
     return false;
   }
-  Header *hdr = header();
-  __atomic_store_n(&hdr->format_version, 0u, __ATOMIC_RELEASE);
-  (void)::msync(base_, kHeaderBytes, MS_SYNC);
-  (void)::fdatasync(fd_);
 
+  void *staging = ::mmap(nullptr, mapped_bytes_, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (staging == MAP_FAILED) {
+    if (err_out) *err_out = "anonymous mmap staging failed before rewrite";
+    return false;
+  }
+  auto unmap_staging = [&]() {
+    if (staging != MAP_FAILED && staging != nullptr) {
+      (void)::munmap(staging, mapped_bytes_);
+      staging = nullptr;
+    }
+  };
+  std::memcpy(staging, base_, mapped_bytes_);
+
+  auto *staged_slots = reinterpret_cast<SlotPair *>(
+      static_cast<char *>(staging) + kHeaderBytes);
   for (const auto &[path, idx] : path_to_slot_) {
     (void)path;
     if (idx >= slot_count_) continue;
-    SlotPair *sp = slot_at(idx);
+    SlotPair *sp = &staged_slots[idx];
     bool v0 = validate_copy(sp->copies[0]);
     bool v1 = validate_copy(sp->copies[1]);
     if (!v0 && !v1) continue;
@@ -649,18 +717,54 @@ bool MmapPersistSlotTable::rewrite_layout_in_place(
     // equal-seq conflict detector on crash). Zero the loser half cleanly so
     // the winner remains the sole authoritative copy.
     SlotCopy &loser = sp->copies[winner ^ 1];
-    __atomic_store_n(&loser.seq, 0ULL, __ATOMIC_SEQ_CST);
-    std::memset(reinterpret_cast<char *>(&loser) + sizeof(loser.seq), 0,
-                sizeof(SlotCopy) - sizeof(loser.seq));
+    std::memset(&loser, 0, sizeof(SlotCopy));
+  }
+
+  auto pwrite_all = [&](const void *buf, size_t len, off_t off) -> bool {
+    const char *p = static_cast<const char *>(buf);
+    size_t done = 0;
+    while (done < len) {
+      ssize_t wn = ::pwrite(fd_, p + done, len - done, off + static_cast<off_t>(done));
+      if (wn < 0) {
+        if (errno == EINTR) continue;
+        return false;
+      }
+      if (wn == 0) return false;
+      done += static_cast<size_t>(wn);
+    }
+    return true;
+  };
+
+  Header phase1_hdr = *header();
+  phase1_hdr.format_version = 0u;
+  if (!pwrite_all(&phase1_hdr, sizeof(phase1_hdr), 0) || ::fdatasync(fd_) != 0) {
+    unmap_staging();
+    if (err_out) *err_out = "phase-1 header pwrite/fdatasync failed";
+    return false;
+  }
+
+  if (mapped_bytes_ > kHeaderBytes) {
+    if (!pwrite_all(static_cast<const char *>(staging) + kHeaderBytes,
+                    mapped_bytes_ - kHeaderBytes,
+                    static_cast<off_t>(kHeaderBytes)) ||
+        ::fdatasync(fd_) != 0) {
+      unmap_staging();
+      if (err_out) *err_out = "staged slot-table body pwrite/fdatasync failed";
+      return false;
+    }
+  }
+  unmap_staging();
+
+  Header phase2_hdr = phase1_hdr;
+  phase2_hdr.generation += 1ULL;
+  phase2_hdr.format_version = target_format_version;
+  phase2_hdr.header_crc32 = compute_persist_header_crc32(
+      phase2_hdr.magic, phase2_hdr.slot_stride, phase2_hdr.slot_count);
+  if (!pwrite_all(&phase2_hdr, sizeof(phase2_hdr), 0) || ::fsync(fd_) != 0) {
+    if (err_out) *err_out = "phase-2 header pwrite/fsync failed";
+    return false;
   }
   (void)::msync(base_, mapped_bytes_, MS_SYNC);
-  (void)::fdatasync(fd_);
-
-  __atomic_fetch_add(&hdr->generation, 1ULL, __ATOMIC_ACQ_REL);
-  __atomic_store_n(&hdr->format_version, target_format_version,
-                   __ATOMIC_RELEASE);
-  (void)::msync(base_, kHeaderBytes, MS_SYNC);
-  (void)::fsync(fd_);
   return true;
 }
 

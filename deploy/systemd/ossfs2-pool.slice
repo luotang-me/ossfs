@@ -1,0 +1,14 @@
+# P56 (P0-B03) + P55 (P3-14): Dedicated slice for multi-daemon ossfs2 pool.
+# MemoryMax=infinity delegates budget gating to predictive ResourceGuard &
+# per-slice accounting rather than sudden single-slot kernel OOM kills.
+[Unit]
+Description=OSSFS2 Multi-Daemon Pool Slice
+Before=slices.target
+PartOf=ossfs2.target
+
+[Slice]
+MemoryAccounting=yes
+CPUAccounting=yes
+TasksAccounting=yes
+MemoryMax=infinity
+TasksMax=infinity

@@ -1,0 +1,4 @@
+# P78 (G71-P2-19): Bundled glibc dlopen bookkeeping suppression (LLVM D32303).
+# Keeps all ossfs2 application allocations strictly leak-checked under ASan/LSan
+# while suppressing glibc's one-time dynamic-loader dependency list allocation.
+leak:_dl_map_object_deps

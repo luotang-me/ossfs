@@ -20,7 +20,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -93,17 +96,42 @@ class ShardedLatencyHistogram {
     std::array<uint64_t, kNumBuckets> buckets{};
     uint64_t total_count = 0;
     uint64_t sum_us = 0;
+    uint64_t min_us = 0;
+    uint64_t max_us = 0;
+    double sum_sq_us = 0.0;
 
-    // P34-8: Compute windowed delta between two snapshots (`this - prev`) for
-    // fresh scrape-interval P99 instead of stale cumulative all-time P99.
+    // P34-8 + P69 (G63-P1-20) + P76 (G71-P1-27): Compute windowed delta between
+    // two snapshots (`this - prev`) for fresh scrape-interval P99/P999/stddev,
+    // deriving windowed `min_us`/`max_us` strictly from delta buckets (never
+    // leaking stale lifetime `max_us`!).
     Snapshot delta_since(const Snapshot &prev) const {
       Snapshot d;
+      size_t first_b = kNumBuckets;
+      size_t last_b = 0;
       for (size_t i = 0; i < kNumBuckets; ++i) {
         d.buckets[i] =
             (buckets[i] >= prev.buckets[i]) ? (buckets[i] - prev.buckets[i]) : 0;
+        if (d.buckets[i] > 0) {
+          if (first_b == kNumBuckets) first_b = i;
+          last_b = i;
+        }
         d.total_count += d.buckets[i];
       }
       d.sum_us = (sum_us >= prev.sum_us) ? (sum_us - prev.sum_us) : 0;
+      d.sum_sq_us =
+          (sum_sq_us >= prev.sum_sq_us) ? (sum_sq_us - prev.sum_sq_us) : 0.0;
+      if (d.total_count > 0 && first_b < kNumBuckets) {
+        d.min_us = bucket_lower_us(first_b);
+        uint64_t hi = bucket_upper_us(last_b);
+        if (hi == UINT64_MAX) {
+          d.max_us = (max_us > bucket_lower_us(last_b))
+                         ? max_us
+                         : bucket_lower_us(last_b);
+        } else {
+          uint64_t upper_est = (hi > 0) ? (hi - 1ULL) : 0ULL;
+          d.max_us = (max_us > 0 && upper_est > max_us) ? max_us : upper_est;
+        }
+      }
       return d;
     }
 
@@ -126,8 +154,11 @@ class ShardedLatencyHistogram {
               std::clamp((target - static_cast<double>(prev_acc)) /
                              static_cast<double>(cnt),
                          0.0, 1.0);
-          return lo + static_cast<uint64_t>(
-                          frac * static_cast<double>(hi - lo));
+          uint64_t est =
+              lo + static_cast<uint64_t>(frac * static_cast<double>(hi - lo));
+          if (max_us > 0 && est > max_us) est = max_us;
+          if (min_us > 0 && est < min_us) est = min_us;
+          return est;
         }
         prev_acc = acc;
       }
@@ -137,6 +168,20 @@ class ShardedLatencyHistogram {
     uint64_t p50_us() const { return percentile_us(0.50); }
     uint64_t p90_us() const { return percentile_us(0.90); }
     uint64_t p99_us() const { return percentile_us(0.99); }
+    uint64_t p999_us() const { return percentile_us(0.999); }
+    double mean_us() const {
+      return total_count > 0
+                 ? (static_cast<double>(sum_us) /
+                    static_cast<double>(total_count))
+                 : 0.0;
+    }
+    double stddev_us() const {
+      if (total_count <= 1) return 0.0;
+      double m = mean_us();
+      double mean_sq = sum_sq_us / static_cast<double>(total_count);
+      double var = mean_sq - m * m;
+      return (var > 0.0) ? std::sqrt(var) : 0.0;
+    }
   };
 
   ShardedLatencyHistogram() : state_(std::make_shared<State>()) {}
@@ -144,18 +189,29 @@ class ShardedLatencyHistogram {
   // Returns how many of the 8 shards have been lazily allocated so far.
   size_t allocated_shards() const { return state_->allocated_shard_count(); }
 
-  // Hot-path recording: accumulates up to kTlsBatchSize samples in thread-local
-  // storage before flushing touched buckets in one relaxed atomic batch.
+  // Hot-path recording: accumulates up to kTlsBatchSize samples in a
+  // State-tracked thread-local buffer before flushing in one relaxed batch.
+  // P76 (G71-P1-27): Because each active TLS buffer is registered with `State`,
+  // `snapshot()` drains ALL worker threads' buffered samples (zero stranding!).
   void record(uint64_t latency_us) {
     auto &slot = tls_cache().find_or_bind(state_);
-    size_t b = bucket_index(latency_us);
-    slot.counts[b]++;
-    slot.mark_dirty(b);
-    slot.pending++;
-    slot.pending_sum += latency_us;
-    if (slot.pending >= kTlsBatchSize ||
-        state_->shard_total_relaxed(slot.shard_idx) < kTlsBatchSize) {
-      slot.flush();
+    std::array<uint64_t, kTlsBatchSize> to_flush{};
+    size_t flush_n = 0;
+    size_t shard_idx = 0;
+    {
+      auto &buf = *slot.buf;
+      std::lock_guard<std::mutex> lk(buf.mu);
+      shard_idx = buf.shard_idx;
+      buf.samples[buf.count++] = latency_us;
+      if (buf.count >= kTlsBatchSize ||
+          state_->shard_total_relaxed(shard_idx) < kTlsBatchSize) {
+        flush_n = buf.count;
+        for (size_t i = 0; i < flush_n; ++i) to_flush[i] = buf.samples[i];
+        buf.count = 0;
+      }
+    }
+    if (flush_n > 0) {
+      state_->flush_samples(shard_idx, to_flush.data(), flush_n);
     }
   }
 
@@ -172,6 +228,9 @@ class ShardedLatencyHistogram {
                                                     std::memory_order_relaxed);
     sh->total.fetch_add(1, std::memory_order_relaxed);
     sh->sum_us.fetch_add(latency_us, std::memory_order_relaxed);
+    sh->update_extrema_and_sq(
+        latency_us, latency_us,
+        static_cast<double>(latency_us) * static_cast<double>(latency_us));
   }
 
   // P39-2: Batch-accurate recording preserving exact total_count and sum_us
@@ -186,10 +245,20 @@ class ShardedLatencyHistogram {
         count, std::memory_order_relaxed);
     sh->total.fetch_add(count, std::memory_order_relaxed);
     sh->sum_us.fetch_add(sum_us, std::memory_order_relaxed);
+    sh->update_extrema_and_sq(
+        representative_us, representative_us,
+        static_cast<double>(count) * static_cast<double>(representative_us) *
+            static_cast<double>(representative_us));
   }
 
   Snapshot snapshot() const {
+    // P69 (G63-P1-20) + P76 (G71-P1-27): Drain ALL registered worker threads'
+    // buffered TLS samples (not just the calling scraper thread!) before
+    // aggregating shards.
+    state_->drain_all_tls_buffers();
     Snapshot snap;
+    uint64_t global_min = std::numeric_limits<uint64_t>::max();
+    uint64_t global_max = 0;
     for (size_t s = 0; s < kNumShards; ++s) {
       const Shard *sh = state_->shards[s].load(std::memory_order_acquire);
       if (!sh) continue;
@@ -199,6 +268,16 @@ class ShardedLatencyHistogram {
       }
       snap.total_count += sh->total.load(std::memory_order_relaxed);
       snap.sum_us += sh->sum_us.load(std::memory_order_relaxed);
+      uint64_t smin = sh->min_us.load(std::memory_order_relaxed);
+      uint64_t smax = sh->max_us.load(std::memory_order_relaxed);
+      if (smin < global_min) global_min = smin;
+      if (smax > global_max) global_max = smax;
+      snap.sum_sq_us += sh->load_sum_sq();
+    }
+    if (snap.total_count > 0) {
+      snap.min_us =
+          (global_min == std::numeric_limits<uint64_t>::max()) ? 0 : global_min;
+      snap.max_us = global_max;
     }
     return snap;
   }
@@ -208,6 +287,58 @@ class ShardedLatencyHistogram {
     std::array<std::atomic<uint64_t>, kNumBuckets> buckets{};
     std::atomic<uint64_t> total{0};
     std::atomic<uint64_t> sum_us{0};
+    std::atomic<uint64_t> min_us{std::numeric_limits<uint64_t>::max()};
+    std::atomic<uint64_t> max_us{0};
+    std::atomic<uint64_t> sum_sq_bits{0};
+
+    void update_extrema_and_sq(uint64_t mn, uint64_t mx, double sq_add) {
+      if (mn != std::numeric_limits<uint64_t>::max()) {
+        uint64_t cur = min_us.load(std::memory_order_relaxed);
+        while (mn < cur &&
+               !min_us.compare_exchange_weak(cur, mn, std::memory_order_relaxed,
+                                             std::memory_order_relaxed)) {
+        }
+      }
+      {
+        uint64_t cur = max_us.load(std::memory_order_relaxed);
+        while (mx > cur &&
+               !max_us.compare_exchange_weak(cur, mx, std::memory_order_relaxed,
+                                             std::memory_order_relaxed)) {
+        }
+      }
+      if (sq_add > 0.0) {
+        uint64_t cur_bits = sum_sq_bits.load(std::memory_order_relaxed);
+        while (true) {
+          double cur_val = 0.0;
+          std::memcpy(&cur_val, &cur_bits, sizeof(cur_val));
+          double next_val = cur_val + sq_add;
+          uint64_t next_bits = 0;
+          std::memcpy(&next_bits, &next_val, sizeof(next_bits));
+          if (sum_sq_bits.compare_exchange_weak(
+                  cur_bits, next_bits, std::memory_order_relaxed,
+                  std::memory_order_relaxed)) {
+            break;
+          }
+        }
+      }
+    }
+
+    double load_sum_sq() const {
+      uint64_t bits = sum_sq_bits.load(std::memory_order_relaxed);
+      double v = 0.0;
+      std::memcpy(&v, &bits, sizeof(v));
+      return v;
+    }
+  };
+
+  struct State;
+
+  struct TlsBuffer {
+    std::weak_ptr<State> owner;
+    size_t shard_idx = 0;
+    std::mutex mu;
+    std::array<uint64_t, kTlsBatchSize> samples{};
+    size_t count = 0;
   };
 
   struct State {
@@ -217,6 +348,8 @@ class ShardedLatencyHistogram {
     }
     const uint64_t id = next_state_id();
     std::array<std::atomic<Shard *>, kNumShards> shards{};
+    mutable std::mutex tls_mu;
+    std::vector<std::weak_ptr<TlsBuffer>> tls_buffers;
 
     State() {
       for (auto &p : shards) p.store(nullptr, std::memory_order_relaxed);
@@ -224,6 +357,52 @@ class ShardedLatencyHistogram {
     ~State() {
       for (auto &p : shards) {
         delete p.load(std::memory_order_relaxed);
+      }
+    }
+
+    void register_tls_buffer(const std::shared_ptr<TlsBuffer> &buf) {
+      std::lock_guard<std::mutex> lk(tls_mu);
+      // Opportunistically prune expired weak_ptrs from exited threads.
+      for (auto it = tls_buffers.begin(); it != tls_buffers.end();) {
+        if (it->expired()) {
+          it = tls_buffers.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      tls_buffers.emplace_back(buf);
+    }
+
+    void drain_all_tls_buffers() {
+      std::vector<std::shared_ptr<TlsBuffer>> live;
+      {
+        std::lock_guard<std::mutex> lk(tls_mu);
+        live.reserve(tls_buffers.size());
+        for (auto it = tls_buffers.begin(); it != tls_buffers.end();) {
+          if (auto sp = it->lock()) {
+            live.push_back(std::move(sp));
+            ++it;
+          } else {
+            it = tls_buffers.erase(it);
+          }
+        }
+      }
+      std::array<uint64_t, kTlsBatchSize> local{};
+      for (auto &buf : live) {
+        size_t n = 0;
+        size_t sidx = 0;
+        {
+          std::lock_guard<std::mutex> lk(buf->mu);
+          n = buf->count;
+          if (n > 0) {
+            sidx = buf->shard_idx;
+            for (size_t i = 0; i < n; ++i) local[i] = buf->samples[i];
+            buf->count = 0;
+          }
+        }
+        if (n > 0) {
+          flush_samples(sidx, local.data(), n);
+        }
       }
     }
 
@@ -254,57 +433,54 @@ class ShardedLatencyHistogram {
       return n;
     }
 
-    void flush_batch(size_t shard_idx,
-                     const std::array<uint32_t, kNumBuckets> &counts,
-                     const std::array<uint64_t, 3> &dirty_mask,
-                     uint32_t pending, uint64_t pending_sum) {
+    void flush_samples(size_t shard_idx, const uint64_t *samples, size_t n) {
+      if (n == 0 || !samples) return;
       Shard *sh = get_or_alloc_shard(shard_idx);
-      for (size_t w = 0; w < 3; ++w) {
-        uint64_t m = dirty_mask[w];
-        while (m != 0) {
-          unsigned bit = static_cast<unsigned>(__builtin_ctzll(m));
-          size_t b = w * 64u + bit;
-          if (b < kNumBuckets && counts[b] > 0) {
-            sh->buckets[b].fetch_add(counts[b], std::memory_order_relaxed);
-          }
-          m &= (m - 1);
-        }
+      uint64_t sum = 0;
+      uint64_t mn = std::numeric_limits<uint64_t>::max();
+      uint64_t mx = 0;
+      double sum_sq = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        uint64_t v = samples[i];
+        sh->buckets[bucket_index(v)].fetch_add(1, std::memory_order_relaxed);
+        sum += v;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+        sum_sq += static_cast<double>(v) * static_cast<double>(v);
       }
-      sh->total.fetch_add(pending, std::memory_order_relaxed);
-      sh->sum_us.fetch_add(pending_sum, std::memory_order_relaxed);
+      sh->total.fetch_add(n, std::memory_order_relaxed);
+      sh->sum_us.fetch_add(sum, std::memory_order_relaxed);
+      sh->update_extrema_and_sq(mn, mx, sum_sq);
     }
   };
 
-  static constexpr size_t kMaxTlsSlots = 8;
+  // P69 (G63-P1-20): Widen TLS slot cache from 8 to 32 to eliminate thrashing
+  // when a thread records into multiple per-op / per-stage histograms.
+  static constexpr size_t kMaxTlsSlots = 32;
 
   struct TlsSlot {
-    std::weak_ptr<State> owner;
     uint64_t owner_id = 0;
-    size_t shard_idx = 0;
-    uint32_t pending = 0;
-    uint64_t pending_sum = 0;
-    std::array<uint64_t, 3> dirty_mask{};
-    std::array<uint32_t, kNumBuckets> counts{};
-
-    void mark_dirty(size_t b) { dirty_mask[b >> 6] |= (1ULL << (b & 63u)); }
+    std::shared_ptr<TlsBuffer> buf;
 
     void flush() {
-      if (pending == 0) return;
-      if (auto st = owner.lock()) {
-        st->flush_batch(shard_idx, counts, dirty_mask, pending, pending_sum);
-      }
-      for (size_t w = 0; w < 3; ++w) {
-        uint64_t m = dirty_mask[w];
-        while (m != 0) {
-          unsigned bit = static_cast<unsigned>(__builtin_ctzll(m));
-          size_t b = w * 64u + bit;
-          if (b < kNumBuckets) counts[b] = 0;
-          m &= (m - 1);
+      if (!buf) return;
+      std::array<uint64_t, kTlsBatchSize> local{};
+      size_t n = 0;
+      size_t sidx = 0;
+      std::shared_ptr<State> st;
+      {
+        std::lock_guard<std::mutex> lk(buf->mu);
+        n = buf->count;
+        if (n > 0) {
+          st = buf->owner.lock();
+          sidx = buf->shard_idx;
+          for (size_t i = 0; i < n; ++i) local[i] = buf->samples[i];
+          buf->count = 0;
         }
-        dirty_mask[w] = 0;
       }
-      pending = 0;
-      pending_sum = 0;
+      if (n > 0 && st) {
+        st->flush_samples(sidx, local.data(), n);
+      }
     }
   };
 
@@ -317,24 +493,23 @@ class ShardedLatencyHistogram {
     ~TlsCache() {
       for (auto &s : slots) {
         s.flush();
+        s.buf.reset();
+        s.owner_id = 0;
       }
     }
 
     TlsSlot &find_or_bind(const std::shared_ptr<State> &st) {
       const uint64_t sid = st->id;
-      // Fast path: pure thread-local check against monotonic 64-bit State::id.
-      // Prevents raw-pointer ABA on address reuse with ZERO shared-atomic
-      // weak_ptr control-block traffic on the hot record() path.
       for (auto &s : slots) {
-        if (s.owner_id == sid) {
+        if (s.owner_id == sid && s.buf) {
           return s;
         }
       }
       TlsSlot *empty_slot = nullptr;
       for (auto &s : slots) {
-        if (s.owner_id != 0 && s.owner.expired()) {
+        if (s.owner_id != 0 && (!s.buf || s.buf->owner.expired())) {
           s.flush();
-          s.owner.reset();
+          s.buf.reset();
           s.owner_id = 0;
         }
         if (!empty_slot && s.owner_id == 0) empty_slot = &s;
@@ -344,10 +519,14 @@ class ShardedLatencyHistogram {
         target = &slots[evict_cursor % kMaxTlsSlots];
         evict_cursor++;
         target->flush();
+        target->buf.reset();
       }
-      target->owner = st;
+      auto fresh_buf = std::make_shared<TlsBuffer>();
+      fresh_buf->owner = st;
+      fresh_buf->shard_idx = shard_idx;
+      st->register_tls_buffer(fresh_buf);
+      target->buf = std::move(fresh_buf);
       target->owner_id = sid;
-      target->shard_idx = shard_idx;
       return *target;
     }
 
@@ -475,6 +654,12 @@ class MetricSeriesTtlRegistry {
       } else {
         ++it;
       }
+    }
+    if (series_.empty()) {
+      // P55 (P1-32): Swap-shrink empty hash table so peak bucket array RAM is
+      // returned to the allocator after high-cardinality series expire.
+      std::unordered_map<std::string, std::shared_ptr<Entry>> empty_map;
+      series_.swap(empty_map);
     }
     reclaimed_total_.fetch_add(reclaimed, std::memory_order_relaxed);
     return reclaimed;

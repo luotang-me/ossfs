@@ -37,6 +37,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/crc32_lut.h"
+
 namespace OssFileSystem {
 
 // P43-2 (ByteFuse 856d07d69): Three-file A/B double-buffered persistence and
@@ -96,15 +98,7 @@ inline uint64_t get_u64(const uint8_t *p) {
 }
 
 inline uint32_t crc32c_sw(const void *data, size_t len) {
-  const auto *p = static_cast<const uint8_t *>(data);
-  uint32_t crc = 0xFFFFFFFFu;
-  for (size_t i = 0; i < len; ++i) {
-    crc ^= p[i];
-    for (int b = 0; b < 8; ++b) {
-      crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1u)));
-    }
-  }
-  return ~crc;
+  return crc32_lut::crc32c(data, len);
 }
 
 inline size_t page_align_up(size_t n) {
@@ -178,14 +172,15 @@ class OnlineGrowPersistFile {
         std::max<size_t>(max_reserve_bytes,
                          std::max<size_t>(min_sz, target_sz) * 2));
 
-    if (should_grow && cur_sz < target_sz) {
-      int ar = ::posix_fallocate(fd_, 0, static_cast<off_t>(target_sz));
-      if (ar != 0) {
-        if (::ftruncate(fd_, static_cast<off_t>(target_sz)) != 0) {
-          int err = -errno;
-          close();
-          return err;
-        }
+    if (target_sz > 0) {
+      // P57 (N-P0-11) + P71 (G71-P0-12): Always materialize physical backing
+      // blocks for the entire mapped extent (including existing extents) and
+      // NEVER fall back to sparse ftruncate() on ENOSPC/EDQUOT/EIO. Only use
+      // dense pwrite() when fallocate/posix_fallocate returns EOPNOTSUPP/EINVAL.
+      int mat_rc = materialize_range_locked(0, target_sz, cur_sz);
+      if (mat_rc != 0) {
+        close();
+        return mat_rc;
       }
     }
 
@@ -218,14 +213,10 @@ class OnlineGrowPersistFile {
 
     const size_t old_sz = mapped_bytes_;
     const size_t delta = target_sz - old_sz;
-    int ar = ::posix_fallocate(fd_, static_cast<off_t>(old_sz),
-                               static_cast<off_t>(delta));
+    int ar = materialize_range_locked(old_sz, delta, /*preserve_upto=*/0);
     if (ar != 0) {
-      if (::ftruncate(fd_, static_cast<off_t>(target_sz)) != 0) {
-        int err = -errno;
-        (void)::ftruncate(fd_, static_cast<off_t>(old_sz));
-        return err;
-      }
+      (void)::ftruncate(fd_, static_cast<off_t>(old_sz));
+      return ar;
     }
     void *m = ::mmap(base_ + old_sz, delta, PROT_READ | PROT_WRITE,
                      MAP_SHARED | MAP_FIXED, fd_, static_cast<off_t>(old_sz));
@@ -276,6 +267,64 @@ class OnlineGrowPersistFile {
   const std::string &path() const { return path_; }
 
  private:
+  int materialize_range_locked(size_t offset, size_t len,
+                               size_t preserve_upto) {
+    if (fd_ < 0 || len == 0) return 0;
+#ifdef __linux__
+    int r = 0;
+    do {
+      r = ::fallocate(fd_, 0, static_cast<off_t>(offset),
+                      static_cast<off_t>(len));
+    } while (r < 0 && errno == EINTR);
+    if (r == 0) return 0;
+    int ferr = errno;
+    if (ferr == ENOSPC || ferr == EDQUOT) return -ferr;
+    if (ferr != EOPNOTSUPP && ferr != ENOSYS && ferr != EINVAL) return -ferr;
+#endif
+    int pr = ::posix_fallocate(fd_, static_cast<off_t>(offset),
+                               static_cast<off_t>(len));
+    if (pr == 0) return 0;
+    if (pr == ENOSPC || pr == EDQUOT) return -pr;
+    if (pr != EOPNOTSUPP && pr != EINVAL && pr != ENOSYS) return -pr;
+    static constexpr size_t kChunk = 65536;
+    uint8_t buf[kChunk];
+    size_t pos = offset;
+    const size_t end = offset + len;
+    while (pos < end) {
+      const size_t step = std::min(kChunk, end - pos);
+      if (pos < preserve_upto) {
+        const size_t exist_n = std::min(step, preserve_upto - pos);
+        std::memset(buf, 0, step);
+        size_t got = 0;
+        while (got < exist_n) {
+          ssize_t rn = ::pread(fd_, buf + got, exist_n - got,
+                               static_cast<off_t>(pos + got));
+          if (rn < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+          }
+          if (rn == 0) break;
+          got += static_cast<size_t>(rn);
+        }
+      } else {
+        std::memset(buf, 0, step);
+      }
+      size_t written = 0;
+      while (written < step) {
+        ssize_t wn = ::pwrite(fd_, buf + written, step - written,
+                              static_cast<off_t>(pos + written));
+        if (wn < 0) {
+          if (errno == EINTR) continue;
+          return -errno;
+        }
+        if (wn == 0) return -ENOSPC;
+        written += static_cast<size_t>(wn);
+      }
+      pos += step;
+    }
+    return 0;
+  }
+
   int fd_ = -1;
   bool locked_ = false;
   uint8_t *base_ = nullptr;
@@ -314,20 +363,62 @@ class GlobalMetaStore {
     std::lock_guard<std::mutex> op_lk(op_mu_);
     close_locked();
     const std::string meta_path = dir_path + "/meta";
-    int rc = file_.open_file(meta_path, /*create=*/true, kFileBytes,
-                             /*acquire_flock=*/true, kFileBytes * 2,
-                             /*allow_grow_existing=*/true);
-    if (rc != 0) return rc;
-    std::memset(file_.data(), 0, kFileBytes);
+    // P50 (P0-A17): Atomic O_CREAT|O_EXCL temp file + fdatasync + linkat()
+    // publish so a crash mid-create NEVER leaves a half-written `meta` file
+    // and concurrent creators never clobber an existing `meta` file!
+    static std::atomic<uint64_t> tmp_seq{0};
+    const std::string tmp_path =
+        dir_path + "/.meta.tmp." + std::to_string(::getpid()) + "." +
+        std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
+    int tfd = ::open(tmp_path.c_str(),
+                     O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (tfd < 0) return -errno;
     MetaState init_st{mount_id, initial_epoch,
                       std::max<uint64_t>(2, initial_max_nodeid)};
-    seq_ = 0;
-    current_ = 1;  // first write goes to slot 0 with seq=1
-    rc = write_next_record_locked(init_st);
-    if (rc != 0) {
-      close_locked();
-      return rc;
+    std::vector<uint8_t> init_buf(kFileBytes, 0);
+    encode_meta(init_st, /*seq=*/1ULL, init_buf.data());
+    size_t off = 0;
+    while (off < init_buf.size()) {
+      ssize_t wn = ::pwrite(tfd, init_buf.data() + off, init_buf.size() - off,
+                            static_cast<off_t>(off));
+      if (wn < 0) {
+        if (errno == EINTR) continue;
+        int err = -errno;
+        ::close(tfd);
+        ::unlink(tmp_path.c_str());
+        return err;
+      }
+      off += static_cast<size_t>(wn);
     }
+    if (::fdatasync(tfd) != 0) {
+      int err = -errno;
+      ::close(tfd);
+      ::unlink(tmp_path.c_str());
+      return err;
+    }
+    if (::close(tfd) != 0) {
+      int err = -errno;
+      ::unlink(tmp_path.c_str());
+      return err;
+    }
+    if (::linkat(AT_FDCWD, tmp_path.c_str(), AT_FDCWD, meta_path.c_str(), 0) !=
+        0) {
+      int err = -errno;
+      ::unlink(tmp_path.c_str());
+      return err;
+    }
+    (void)::unlink(tmp_path.c_str());
+    int dfd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+      (void)::fsync(dfd);
+      ::close(dfd);
+    }
+    int rc = file_.open_file(meta_path, /*create=*/false, kFileBytes,
+                             /*acquire_flock=*/true, kFileBytes * 2);
+    if (rc != 0) return rc;
+    seq_ = 1;
+    current_ = 0;
+    commit_count_.store(1, std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> slk(state_mu_);
       state_ = init_st;
@@ -477,13 +568,25 @@ class GlobalMetaStore {
   }
 
   int write_next_record_locked(const MetaState &next_st) {
-    if (seq_ == UINT64_MAX) return -EOVERFLOW;
+    if (seq_ > UINT64_MAX - 2) return -EOVERFLOW;
     const uint64_t next_seq = seq_ + 1;
     const unsigned next_slot = current_ ^ 1u;
     uint8_t encoded[kPayloadBytes];
     encode_meta(next_st, next_seq, encoded);
     const size_t off = static_cast<size_t>(next_slot) * kSlotBytes;
-    std::memcpy(file_.data() + off, encoded, sizeof(encoded));
+    uint8_t *slot_ptr = file_.data() + off;
+    // P50 (P0-A17): Tear-safe A/B publish — pre-zero seq[16..24) with seq_cst,
+    // copy body with seq=0, release fence, then publish seq last with release!
+    auto *seq_ptr = reinterpret_cast<uint64_t *>(slot_ptr + 16);
+    __atomic_store_n(seq_ptr, 0ULL, __ATOMIC_SEQ_CST);
+    uint8_t staged[kPayloadBytes];
+    std::memcpy(staged, encoded, sizeof(staged));
+    oplog_le::put_u64(staged + 16, 0ULL);
+    std::memcpy(slot_ptr, staged, sizeof(staged));
+    std::atomic_thread_fence(std::memory_order_release);
+    uint64_t seq_wire = 0;
+    std::memcpy(&seq_wire, encoded + 16, sizeof(seq_wire));
+    __atomic_store_n(seq_ptr, seq_wire, __ATOMIC_RELEASE);
     int sr = file_.sync_range(off, kSlotBytes);
     if (sr != 0) return sr;
     seq_ = next_seq;
@@ -505,15 +608,27 @@ class GlobalMetaStore {
     }
     unsigned winner = 0;
     MetaState chosen{};
+    MetaState older{};
     uint64_t chosen_seq = 0;
     if (va && (!vb || seq_a > seq_b)) {
       winner = 0;
       chosen = sa;
+      older = sb;
       chosen_seq = seq_a;
     } else {
       winner = 1;
       chosen = sb;
+      older = sa;
       chosen_seq = seq_b;
+    }
+    // P50 (P0-A17): Cross-slot monotonicity invariant check when both A & B
+    // slots are valid: newer seq MUST NOT regress epoch or max_nodeid or
+    // disagree on mount_id!
+    if (va && vb) {
+      if (chosen.mount_id != older.mount_id || chosen.epoch < older.epoch ||
+          chosen.max_nodeid < older.max_nodeid) {
+        return -EILSEQ;
+      }
     }
     if (chosen.mount_id != expected_mount_id) return -ESTALE;
     current_ = winner;
@@ -909,8 +1024,11 @@ class OpLogStore {
     if (!file_.is_open()) return -EBADF;
     if (slot_index >= slots_.size()) return -ESTALE;
     auto &sm = slots_[slot_index];
+    // P50 (P0-A17): Permit both Ready -> Aborted and Done -> Aborted (e.g.
+    // reconciliation rollback) cleanly.
     if (!sm.occupied || !(sm.record.key == expected_key) ||
-        sm.record.status != OpStatus::kReady) {
+        (sm.record.status != OpStatus::kReady &&
+         sm.record.status != OpStatus::kDone)) {
       return -ESTALE;
     }
     Record ab = sm.record;
@@ -948,6 +1066,13 @@ class OpLogStore {
     std::lock_guard<std::mutex> lk(mu_);
     if (!file_.is_open()) return -EBADF;
     if (new_capacity <= capacity_) return 0;
+    // P50 (P0-A17): Pre-reserve slots_ BEFORE growing the mmap file so OOM
+    // cannot desynchronize on-disk capacity and in-memory slot vectors.
+    try {
+      slots_.reserve(static_cast<size_t>(new_capacity));
+    } catch (const std::bad_alloc &) {
+      return -ENOMEM;
+    }
     const size_t new_bytes =
         kTableHeaderBytes + static_cast<size_t>(new_capacity) * kSlotSize;
     int gr = file_.grow(new_bytes);
@@ -1181,14 +1306,28 @@ class OpLogStore {
 
   int write_slot_ab_locked(uint32_t idx, const Record &rec) {
     auto &sm = slots_[idx];
-    if (sm.seq == UINT64_MAX) return -EOVERFLOW;
+    // P50 (P0-A17): Require +2 seq headroom so a follow-up mark_done/aborted
+    // transition never hits UINT64_MAX wrap after write_ready.
+    if (sm.seq > UINT64_MAX - 2) return -EOVERFLOW;
     const uint64_t next_seq = sm.seq + 1;
     const unsigned target_copy = sm.active_copy ^ 1u;
     uint8_t buf[kRecordSize];
     encode_record(rec, next_seq, buf);
     const size_t off = kTableHeaderBytes + static_cast<size_t>(idx) * kSlotSize +
                        static_cast<size_t>(target_copy) * kRecordSize;
-    std::memcpy(file_.data() + off, buf, kRecordSize);
+    uint8_t *slot_ptr = file_.data() + off;
+    // P50 (P0-A17): Tear-safe A/B publish — pre-zero seq[32..40) with seq_cst,
+    // copy body with seq=0, release fence, then publish seq last with release!
+    auto *seq_ptr = reinterpret_cast<uint64_t *>(slot_ptr + 32);
+    __atomic_store_n(seq_ptr, 0ULL, __ATOMIC_SEQ_CST);
+    uint8_t staged[kRecordSize];
+    std::memcpy(staged, buf, kRecordSize);
+    oplog_le::put_u64(staged + 32, 0ULL);
+    std::memcpy(slot_ptr, staged, kRecordSize);
+    std::atomic_thread_fence(std::memory_order_release);
+    uint64_t seq_wire = 0;
+    std::memcpy(&seq_wire, buf + 32, sizeof(seq_wire));
+    __atomic_store_n(seq_ptr, seq_wire, __ATOMIC_RELEASE);
     int sr = file_.sync_range(off, kRecordSize);
     if (sr != 0) return sr;
     sm.seq = next_seq;

@@ -592,6 +592,19 @@ main() {
   parse_args "$@"
   trap on_signal INT TERM
 
+  # P70 (G63-P2-11): Serialize concurrent archival runs on the same log dir via
+  # flock outside ARCHIVE_DIR so ARCHIVE_DIR stays clean for callers/tests.
+  if command -v flock >/dev/null 2>&1 && [[ -n "${ARCHIVE_DIR:-}" ]]; then
+    local lock_hash
+    lock_hash="$(printf '%s' "$ARCHIVE_DIR" | sha256sum | awk '{print substr($1,1,16)}')"
+    local lock_file="${TMPDIR:-/tmp}/ossfs2_archive_logs_${lock_hash}.lock"
+    exec 8>"$lock_file"
+    if ! flock -n 8; then
+      warn_msg "another archive_ossfs2_logs.sh instance holds ${lock_file}; exiting"
+      exit 0
+    fi
+  fi
+
   if [[ "$ONCE" -eq 1 ]]; then
     run_cycle
     if [[ "$UPLOADED_FAIL" -gt 0 || "$COMPRESSED_FAIL" -gt 0 ]]; then

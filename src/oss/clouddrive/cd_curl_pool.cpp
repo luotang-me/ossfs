@@ -91,7 +91,40 @@ SharedCurlPool &SharedCurlPool::global() {
 }
 
 SharedCurlPool::SharedCurlPool(size_t max_per_partition)
-    : max_per_partition_(std::max<size_t>(1, max_per_partition)) {}
+    : max_per_partition_(std::clamp<size_t>(max_per_partition, 1, 65536)) {}
+
+size_t SharedCurlPool::ensure_min_per_partition(size_t min_cap) {
+  const size_t clamped = std::clamp<size_t>(min_cap, 1, 65536);
+  bool grew = false;
+  size_t cur = 0;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (clamped > max_per_partition_) {
+      max_per_partition_ = clamped;
+      grew = true;
+    }
+    cur = max_per_partition_;
+  }
+  if (grew) cv_.notify_all();
+  return cur;
+}
+
+size_t SharedCurlPool::max_per_partition() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return max_per_partition_;
+}
+
+void SharedCurlPool::register_client() {
+  client_count_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void SharedCurlPool::unregister_client() {
+  uint64_t prev = client_count_.load(std::memory_order_relaxed);
+  while (prev > 0 &&
+         !client_count_.compare_exchange_weak(prev, prev - 1,
+                                              std::memory_order_relaxed)) {
+  }
+}
 
 bool SharedCurlPool::acquire_slot(const SharedCurlPoolKey &key,
                                   uint64_t *handle_id_out, bool *reused_out,
@@ -116,6 +149,7 @@ bool SharedCurlPool::acquire_slot(const SharedCurlPoolKey &key,
   }
   if (part.active >= max_per_partition_) {
     saturation_events_++;
+    acquire_unavailable_count_++;
     return false;
   }
   uint64_t id = next_handle_id_++;
@@ -276,6 +310,105 @@ void SharedCurlPool::release_slot(const SharedCurlPoolKey &key,
   cv_.notify_all();
 }
 
+void *SharedCurlPool::acquire_shared_easy(const std::string &partition_key,
+                                          bool *reused_out) {
+  if (reused_out) *reused_out = false;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = shared_easy_pools_.find(partition_key);
+  if (it != shared_easy_pools_.end() && !it->second.empty()) {
+    void *h = it->second.back();
+    it->second.pop_back();
+    if (shared_easy_total_ > 0) shared_easy_total_--;
+    if (it->second.empty()) shared_easy_pools_.erase(it);
+    shared_easy_reuse_hits_++;
+    if (reused_out) *reused_out = true;
+    return h;
+  }
+  shared_easy_creations_++;
+  return nullptr;
+}
+
+bool SharedCurlPool::release_shared_easy(const std::string &partition_key,
+                                         void *handle, size_t max_per_part,
+                                         size_t max_total) {
+  if (!handle) return true;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto &vec = shared_easy_pools_[partition_key];
+  if (vec.size() < max_per_part && shared_easy_total_ < max_total) {
+    vec.push_back(handle);
+    shared_easy_total_++;
+    return true;
+  }
+  return false;
+}
+
+void SharedCurlPool::drain_shared_easy(void (*cleanup_fn)(void *)) {
+  std::vector<void *> to_free;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto &kv : shared_easy_pools_) {
+      for (void *h : kv.second) to_free.push_back(h);
+    }
+    shared_easy_pools_.clear();
+    shared_easy_total_ = 0;
+  }
+  if (cleanup_fn) {
+    for (void *h : to_free) cleanup_fn(h);
+  }
+}
+
+void *SharedCurlPool::acquire_shared_multi(const std::string &partition_key,
+                                           bool *reused_out) {
+  if (reused_out) *reused_out = false;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = shared_multi_pools_.find(partition_key);
+  if (it != shared_multi_pools_.end() && !it->second.empty()) {
+    void *h = it->second.back();
+    it->second.pop_back();
+    if (shared_multi_total_ > 0) shared_multi_total_--;
+    if (it->second.empty()) shared_multi_pools_.erase(it);
+    reuse_hits_++;
+    if (reused_out) *reused_out = true;
+    return h;
+  }
+  new_creations_++;
+  return nullptr;
+}
+
+bool SharedCurlPool::release_shared_multi(const std::string &partition_key,
+                                          void *handle, size_t max_per_part,
+                                          size_t max_total) {
+  if (!handle) return true;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto &vec = shared_multi_pools_[partition_key];
+  if (vec.size() < max_per_part && shared_multi_total_ < max_total) {
+    vec.push_back(handle);
+    shared_multi_total_++;
+    return true;
+  }
+  return false;
+}
+
+void SharedCurlPool::drain_shared_multi(void (*cleanup_fn)(void *)) {
+  std::vector<void *> to_free;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto &kv : shared_multi_pools_) {
+      for (void *h : kv.second) to_free.push_back(h);
+    }
+    shared_multi_pools_.clear();
+    shared_multi_total_ = 0;
+  }
+  if (cleanup_fn) {
+    for (void *h : to_free) cleanup_fn(h);
+  }
+}
+
+void SharedCurlPool::record_acquire_unavailable() {
+  std::lock_guard<std::mutex> lk(mu_);
+  acquire_unavailable_count_++;
+}
+
 ConnectionPoolStats SharedCurlPool::stats() const {
   std::lock_guard<std::mutex> lk(mu_);
   ConnectionPoolStats st;
@@ -290,6 +423,11 @@ ConnectionPoolStats SharedCurlPool::stats() const {
   st.waiting_requests = waiting_requests_.load(std::memory_order_relaxed);
   st.acquire_timeout_count = acquire_timeout_count_;
   st.acquire_cancel_count = acquire_cancel_count_;
+  st.acquire_unavailable_count = acquire_unavailable_count_;
+  st.client_count = client_count_.load(std::memory_order_relaxed);
+  st.max_connections = max_per_partition_;
+  st.shared_easy_reuse_hits = shared_easy_reuse_hits_;
+  st.shared_easy_creations = shared_easy_creations_;
   st.wait_latency_buckets = wait_latency_buckets_;
   return st;
 }

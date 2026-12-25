@@ -84,10 +84,22 @@ class OssDirHandle {
         session_cache_(std::make_unique<clouddrive::ReadDirSessionCache>(
             &clouddrive::ReadDirSessionLimiter::global())) {
     if (session_cache_->mode() ==
-        clouddrive::ReadDirCacheMode::kLatestEntryOnly) {
+            clouddrive::ReadDirCacheMode::kLatestEntryOnly ||
+        GlobalReplyNamesBudget::global().over_soft_limit()) {
       effective_last_response_cap_ = 1;
     } else {
       effective_last_response_cap_ = last_resp_cap;
+    }
+  }
+
+  ~OssDirHandle() {
+    if (charged_name_guard_bytes_ > 0) {
+      GlobalReplyNamesBudget::global().release(charged_name_guard_bytes_);
+      charged_name_guard_bytes_ = 0;
+    }
+    if (charged_reply_bytes_ > 0) {
+      GlobalReplyNamesBudget::global().release(charged_reply_bytes_);
+      charged_reply_bytes_ = 0;
     }
   }
 
@@ -167,16 +179,22 @@ class OssDirHandle {
   // plain readdir() and multi-page readdirplus() accumulate entries across all
   // pages and publish on EOF without losing snapshots across page boundaries.
   void begin_name_cache_guard(DirectoryNameCache *cache) {
-    if (!cache) {
-      name_cache_guard_.reset();
+    abort_name_cache_guard();
+    if (!cache || GlobalReplyNamesBudget::global().over_soft_limit()) {
       return;
     }
     name_cache_guard_ = std::make_unique<DirectoryNameCache::ReaddirGuard>(cache);
   }
   void observe_name_cache_entry(std::string_view name) {
     if (name_cache_guard_ && !name.empty()) {
+      const size_t cost = name.size() + sizeof(std::string);
+      if (!GlobalReplyNamesBudget::global().try_charge(cost)) {
+        abort_name_cache_guard();
+        return;
+      }
+      charged_name_guard_bytes_ += cost;
       if (!name_cache_guard_->add_entry(name)) {
-        name_cache_guard_.reset();
+        abort_name_cache_guard();
       }
     }
   }
@@ -187,8 +205,100 @@ class OssDirHandle {
       }
       name_cache_guard_.reset();
     }
+    if (charged_name_guard_bytes_ > 0) {
+      GlobalReplyNamesBudget::global().release(charged_name_guard_bytes_);
+      charged_name_guard_bytes_ = 0;
+    }
   }
-  void abort_name_cache_guard() { name_cache_guard_.reset(); }
+  void abort_name_cache_guard() {
+    name_cache_guard_.reset();
+    if (charged_name_guard_bytes_ > 0) {
+      GlobalReplyNamesBudget::global().release(charged_name_guard_bytes_);
+      charged_name_guard_bytes_ = 0;
+    }
+  }
+
+  // G71-P1-08: Track subdirectory count across full readdir/readdirplus scans
+  // along with the starting DirectoryNlinkTracker mutation epoch so we can
+  // reconcile directory st_nlink accurately at terminal EOF.
+  void begin_nlink_scan(uint64_t start_epoch) {
+    nlink_scan_active_ = true;
+    nlink_start_epoch_ = start_epoch;
+    nlink_seen_subdirs_.clear();
+  }
+  void observe_nlink_entry(std::string_view name, uint8_t d_type) {
+    if (!nlink_scan_active_ || d_type != DT_DIR || name.empty()) return;
+    if (name == "." || name == "..") return;
+    if (nlink_seen_subdirs_.size() >= 262144ULL) {
+      nlink_scan_active_ = false;
+      nlink_seen_subdirs_.clear();
+      return;
+    }
+    nlink_seen_subdirs_.emplace(name);
+  }
+  void abort_nlink_scan() {
+    nlink_scan_active_ = false;
+    nlink_seen_subdirs_.clear();
+  }
+  bool finish_nlink_scan(uint64_t *subdir_count_out,
+                         uint64_t *start_epoch_out) {
+    if (!nlink_scan_active_) return false;
+    if (subdir_count_out) *subdir_count_out = nlink_seen_subdirs_.size();
+    if (start_epoch_out) *start_epoch_out = nlink_start_epoch_;
+    nlink_scan_active_ = false;
+    nlink_seen_subdirs_.clear();
+    return true;
+  }
+
+  // G71-P1-28: Synchronize buffered directory reply entry bytes on this handle
+  // with GlobalReplyNamesBudget, shedding optional lookback cache under budget
+  // pressure. Caller must hold `dir_lock_`.
+  void sync_reply_names_budget_locked() {
+    size_t cur_bytes = 0;
+    for (const auto &e : cur_list_res_) {
+      cur_bytes += e.name().size() + sizeof(ObjDirent);
+    }
+    for (const auto &e : last_response_) {
+      cur_bytes += e.name().size() + sizeof(ObjDirent);
+    }
+    for (const auto &kv : dirty_children_) {
+      cur_bytes += kv.first.size() + sizeof(ObjDirent);
+    }
+    auto &budget = GlobalReplyNamesBudget::global();
+    if (cur_bytes > charged_reply_bytes_) {
+      const size_t delta = cur_bytes - charged_reply_bytes_;
+      if (budget.try_charge(delta)) {
+        charged_reply_bytes_ = cur_bytes;
+      } else {
+        effective_last_response_cap_ = 1;
+        abort_name_cache_guard();
+        size_t freed = 0;
+        for (const auto &e : last_response_) {
+          freed += e.name().size() + sizeof(ObjDirent);
+        }
+        last_response_.clear();
+        const size_t trimmed_bytes = (cur_bytes > freed) ? (cur_bytes - freed) : 0;
+        if (trimmed_bytes > charged_reply_bytes_) {
+          if (budget.try_charge(trimmed_bytes - charged_reply_bytes_)) {
+            charged_reply_bytes_ = trimmed_bytes;
+          }
+        } else if (trimmed_bytes < charged_reply_bytes_) {
+          budget.release(charged_reply_bytes_ - trimmed_bytes);
+          charged_reply_bytes_ = trimmed_bytes;
+        }
+      }
+    } else if (cur_bytes < charged_reply_bytes_) {
+      budget.release(charged_reply_bytes_ - cur_bytes);
+      charged_reply_bytes_ = cur_bytes;
+    }
+    if (budget.over_soft_limit() ||
+        (session_cache_ && session_cache_->mode() ==
+                               clouddrive::ReadDirCacheMode::kLatestEntryOnly)) {
+      effective_last_response_cap_ = 1;
+    } else {
+      effective_last_response_cap_ = last_response_cap_;
+    }
+  }
 
   // P41-10 + P45-8: Track parent DirInode::name_mutation_epoch and per-child
   // AttrFetchTokens at listing snapshot time so both seek_dir_plus() and
@@ -280,6 +390,66 @@ class OssDirHandle {
     return has_terminal_eof_ && off >= terminal_eof_offset_;
   }
 
+  // P52 (P2-15, ByteFuse DirectoryReplyNames): Global byte hysteresis budget
+  // bounding total cached directory reply entry bytes across all open handles.
+  class GlobalReplyNamesBudget {
+   public:
+    static GlobalReplyNamesBudget &global() {
+      static GlobalReplyNamesBudget inst;
+      return inst;
+    }
+    void set_limits(size_t soft_bytes, size_t hard_bytes) {
+      soft_bytes_.store(soft_bytes, std::memory_order_release);
+      hard_bytes_.store(std::max(soft_bytes, hard_bytes),
+                        std::memory_order_release);
+    }
+    bool try_charge(size_t bytes) {
+      if (bytes == 0) return true;
+      const size_t hard = hard_bytes_.load(std::memory_order_acquire);
+      size_t cur = used_bytes_.load(std::memory_order_relaxed);
+      while (true) {
+        if (cur > std::numeric_limits<size_t>::max() - bytes ||
+            (hard > 0 && cur + bytes > hard)) {
+          rejects_.fetch_add(1, std::memory_order_relaxed);
+          return false;
+        }
+        if (used_bytes_.compare_exchange_weak(cur, cur + bytes,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_relaxed)) {
+          return true;
+        }
+      }
+    }
+    void release(size_t bytes) {
+      if (bytes == 0) return;
+      size_t cur = used_bytes_.load(std::memory_order_relaxed);
+      while (cur > 0) {
+        size_t next = (cur > bytes) ? (cur - bytes) : 0;
+        if (used_bytes_.compare_exchange_weak(cur, next,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_relaxed)) {
+          break;
+        }
+      }
+    }
+    bool over_soft_limit() const {
+      const size_t soft = soft_bytes_.load(std::memory_order_acquire);
+      return soft > 0 && used_bytes_.load(std::memory_order_acquire) >= soft;
+    }
+    size_t used_bytes() const {
+      return used_bytes_.load(std::memory_order_acquire);
+    }
+    uint64_t rejects() const {
+      return rejects_.load(std::memory_order_relaxed);
+    }
+
+   private:
+    std::atomic<size_t> used_bytes_{0};
+    std::atomic<size_t> soft_bytes_{64ULL * 1024 * 1024};
+    std::atomic<size_t> hard_bytes_{96ULL * 1024 * 1024};
+    std::atomic<uint64_t> rejects_{0};
+  };
+
   // P47-3: Stable monotonic persistent directory handle ID, fail-closed cursor
   // poisoning on persistence I/O errors, and export/restore cursor state for
   // crash recovery and zero-rescan smooth upgrades.
@@ -334,11 +504,16 @@ class OssDirHandle {
 
   std::unordered_set<uint64_t> pending_fill_nodeids_;
   std::unique_ptr<DirectoryNameCache::ReaddirGuard> name_cache_guard_;
+  size_t charged_name_guard_bytes_ = 0;
+  size_t charged_reply_bytes_ = 0;
+  bool nlink_scan_active_ = false;
+  uint64_t nlink_start_epoch_ = 0;
+  std::unordered_set<std::string> nlink_seen_subdirs_;
   uint64_t snapshot_mutation_epoch_ = 0;
   bool attributes_valid_ = true;
   bool child_tokens_captured_ = false;
   std::unordered_map<uint64_t, AttrFetchToken> child_attr_tokens_;
-  bool track_page_evidence_ = false;
+  bool track_page_evidence_ = true;
   size_t max_page_evidence_spans_ = kDefaultMaxPageEvidenceSpans;
   std::vector<PageEvidenceSpan> page_evidence_spans_;
 

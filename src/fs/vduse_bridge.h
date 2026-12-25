@@ -90,6 +90,8 @@ class OssFsVirtioBridge {
     snapshot_bucket_ = std::move(bucket);
     snapshot_prefix_ = std::move(prefix);
   }
+  void set_mount_id(std::string mount_id) { mount_id_ = std::move(mount_id); }
+  const std::string &mount_id() const { return mount_id_; }
   // P21 (P1-7): Configure entry/attr/negative FUSE cache timeouts (seconds)
   // instead of hardcoding 1s in virtio-fs replies.
   void set_cache_timeouts(uint64_t entry_sec, uint64_t attr_sec,
@@ -122,16 +124,162 @@ class OssFsVirtioBridge {
   void set_negotiated_init_flags(uint32_t flags, uint32_t flags2) {
     init_flags_.store(flags, std::memory_order_release);
     init_flags2_.store(flags2, std::memory_order_release);
+    init_flags_set_.store(true, std::memory_order_release);
   }
   std::pair<uint32_t, uint32_t> negotiated_init_flags() const {
     return {init_flags_.load(std::memory_order_acquire),
             init_flags2_.load(std::memory_order_acquire)};
+  }
+  void set_dispatcher(const virtiofs::VirtioFsDispatcher *disp) {
+    dispatcher_.store(disp, std::memory_order_release);
+  }
+  // P76 (G71-P1-18) + P78 (G71-P2-18): Propagate mount-wide --direct_io into
+  // FUSE_OPEN / FUSE_CREATE / FUSE_TMPFILE / replay_open replies.
+  void set_direct_io(bool enabled) {
+    direct_io_.store(enabled, std::memory_order_release);
+  }
+  bool direct_io() const {
+    return direct_io_.load(std::memory_order_acquire);
+  }
+  // P73 (G71-P0-24 / G71-P0-25): Query negotiated FUSE_HANDLE_KILLPRIV[_V2]
+  // and FUSE_CAP_IOCTL_DIR capabilities (defaults to true only when no
+  // dispatcher or init flags have been attached, e.g. standalone unit tests).
+  bool is_killpriv_negotiated() const {
+    if (const auto *d = dispatcher_.load(std::memory_order_acquire)) {
+      if (d->is_initialized()) return d->killpriv_negotiated();
+    }
+    if (!init_flags_set_.load(std::memory_order_acquire)) return true;
+    const uint32_t f = init_flags_.load(std::memory_order_acquire);
+    return (f & (virtiofs::VirtioFsDispatcher::kFuseHandleKillpriv |
+                 virtiofs::VirtioFsDispatcher::kFuseHandleKillprivV2)) != 0;
+  }
+  bool is_ioctl_dir_negotiated() const {
+    if (const auto *d = dispatcher_.load(std::memory_order_acquire)) {
+      if (d->is_initialized()) return d->ioctl_dir_negotiated();
+    }
+    if (!init_flags_set_.load(std::memory_order_acquire)) return true;
+    const uint32_t f = init_flags_.load(std::memory_order_acquire);
+    return (f & virtiofs::VirtioFsDispatcher::kFuseHasIoctlDir) != 0;
   }
 
   size_t tracked_file_handle_count() const;
   size_t tracked_dir_handle_count() const;
   bool handle_remapping_active() const {
     return remapping_active_.load(std::memory_order_acquire);
+  }
+
+  // P61 (N-P0-19): VDUSE / vhost-user ForgetQueue with safe downgrade teardown
+  // (`close_forget_queue(reply_on_close=false)` preserves unapplied FORGET
+  // entries across live downgrade handoff instead of silently dropping them).
+  struct ForgetEntry {
+    uint64_t nodeid = 0;
+    uint64_t nlookup = 0;
+  };
+  class VirtioForgetQueue {
+   public:
+    static constexpr size_t kMaxPreservedEntries = 262144;
+
+    bool enqueue(uint64_t nodeid, uint64_t nlookup) {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (closed_) return false;
+      q_.push_back(ForgetEntry{nodeid, nlookup});
+      return true;
+    }
+    // P76 (G71-P1-20): Called on FUSE_FORGET / FUSE_BATCH_FORGET ingress.
+    // Returns false when the queue is open (caller should invoke fs_->forget);
+    // returns true when closed (recording into preserved_ if !reply_on_close_
+    // instead of silently dropping forgets during snapshot/handoff quiescing).
+    bool try_preserve_if_closed(uint64_t nodeid, uint64_t nlookup) {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!closed_) return false;
+      if (!reply_on_close_) {
+        if (preserved_.size() < kMaxPreservedEntries) {
+          preserved_.push_back(ForgetEntry{nodeid, nlookup});
+        }
+        preserved_on_close_++;
+      } else {
+        dropped_on_close_++;
+      }
+      return true;
+    }
+    size_t drain_into(std::vector<ForgetEntry> *out, size_t max_n = 256) {
+      std::lock_guard<std::mutex> lk(mu_);
+      size_t n = 0;
+      while (!q_.empty() && n < max_n) {
+        if (out) out->push_back(q_.front());
+        q_.pop_front();
+        n++;
+      }
+      return n;
+    }
+    size_t close_forget_queue(bool reply_on_close = false,
+                              std::vector<ForgetEntry> *preserved_out = nullptr) {
+      std::lock_guard<std::mutex> lk(mu_);
+      closed_ = true;
+      reply_on_close_ = reply_on_close;
+      size_t pending = q_.size();
+      if (!reply_on_close) {
+        if (preserved_out) {
+          preserved_out->insert(preserved_out->end(), q_.begin(), q_.end());
+        } else {
+          for (const auto &e : q_) {
+            if (preserved_.size() >= kMaxPreservedEntries) break;
+            preserved_.push_back(e);
+          }
+        }
+        preserved_on_close_ += pending;
+      } else {
+        dropped_on_close_ += pending;
+      }
+      q_.clear();
+      return pending;
+    }
+    std::vector<ForgetEntry> take_preserved() {
+      std::lock_guard<std::mutex> lk(mu_);
+      std::vector<ForgetEntry> out;
+      out.swap(preserved_);
+      return out;
+    }
+    size_t preserved_list_size() const {
+      std::lock_guard<std::mutex> lk(mu_);
+      return preserved_.size();
+    }
+    void reopen(std::vector<ForgetEntry> *preserved_out = nullptr) {
+      std::lock_guard<std::mutex> lk(mu_);
+      closed_ = false;
+      reply_on_close_ = false;
+      if (preserved_out && !preserved_.empty()) {
+        preserved_out->insert(preserved_out->end(), preserved_.begin(),
+                              preserved_.end());
+        preserved_.clear();
+      }
+    }
+    size_t pending_count() const {
+      std::lock_guard<std::mutex> lk(mu_);
+      return q_.size();
+    }
+    size_t preserved_on_close() const {
+      std::lock_guard<std::mutex> lk(mu_);
+      return preserved_on_close_;
+    }
+    bool is_closed() const {
+      std::lock_guard<std::mutex> lk(mu_);
+      return closed_;
+    }
+
+   private:
+    mutable std::mutex mu_;
+    std::deque<ForgetEntry> q_;
+    std::vector<ForgetEntry> preserved_;
+    bool closed_ = false;
+    bool reply_on_close_ = false;
+    size_t preserved_on_close_ = 0;
+    size_t dropped_on_close_ = 0;
+  };
+  VirtioForgetQueue &forget_queue() { return forget_queue_; }
+  size_t close_forget_queue(bool reply_on_close = false,
+                            std::vector<ForgetEntry> *preserved_out = nullptr) {
+    return forget_queue_.close_forget_queue(reply_on_close, preserved_out);
   }
 
  private:
@@ -208,11 +356,16 @@ class OssFsVirtioBridge {
   std::atomic<uint64_t> next_synth_fh_{(1ULL << 62) | 1ULL};
   std::string snapshot_bucket_;
   std::string snapshot_prefix_;
+  std::string mount_id_;
   std::atomic<uint64_t> entry_timeout_sec_{1};
   std::atomic<uint64_t> attr_timeout_sec_{1};
   std::atomic<uint64_t> negative_timeout_sec_{0};
   std::atomic<uint32_t> init_flags_{0};
   std::atomic<uint32_t> init_flags2_{0};
+  std::atomic<bool> init_flags_set_{false};
+  std::atomic<bool> direct_io_{false};
+  std::atomic<const virtiofs::VirtioFsDispatcher *> dispatcher_{nullptr};
+  VirtioForgetQueue forget_queue_;
 };
 
 }  // namespace OssFileSystem

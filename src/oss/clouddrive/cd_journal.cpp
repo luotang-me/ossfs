@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -133,15 +134,34 @@ int write_all_fd(int fd, const void *buf, size_t len) {
   return 0;
 }
 
+int open_exclusive_temp_file(const std::string &base_prefix, int extra_flags,
+                             std::string *chosen_path_out) {
+  static std::atomic<uint64_t> s_nonce{0};
+  const int flags = extra_flags | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    uint64_t n = s_nonce.fetch_add(1, std::memory_order_relaxed);
+    std::string candidate = base_prefix + "." + std::to_string(n);
+    int fd = ::open(candidate.c_str(), flags, 0600);
+    if (fd >= 0) {
+      if (chosen_path_out) *chosen_path_out = std::move(candidate);
+      return fd;
+    }
+    if (errno == EEXIST) continue;
+    return -errno;
+  }
+  return -EEXIST;
+}
+
 int write_file_atomic(const std::string &dir, const std::string &target_path,
                       const std::string &content, uint64_t tmp_seq) {
-  std::string tmp = target_path + ".tmp." + std::to_string(getpid()) + "." +
-                    std::to_string(tmp_seq);
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (fd < 0) return -errno;
+  std::string tmp_base = target_path + ".tmp." + std::to_string(getpid()) + "." +
+                         std::to_string(tmp_seq);
+  std::string tmp;
+  int fd = open_exclusive_temp_file(tmp_base, O_WRONLY, &tmp);
+  if (fd < 0) return fd;
   int r = write_all_fd(fd, content.data(), content.size());
   if (r == 0 && ::fsync(fd) != 0) r = -errno;
-  ::close(fd);
+  if (::close(fd) != 0 && r == 0) r = -errno;
   if (r < 0) {
     ::unlink(tmp.c_str());
     return r;
@@ -195,12 +215,42 @@ int try_zero_copy_fd(int src_fd, off_t src_off, int dst_fd, uint64_t total) {
 #endif
 }
 
+int publish_staged_file_exclusive(const std::string &stage_path,
+                                  const std::string &dst_path) {
+  if (::link(stage_path.c_str(), dst_path.c_str()) == 0) {
+    ::unlink(stage_path.c_str());
+    return 0;
+  }
+  int le = errno;
+  if (le == EOPNOTSUPP || le == EPERM || le == EXDEV) {
+    struct stat st {};
+    if (::lstat(dst_path.c_str(), &st) == 0) {
+      ::unlink(stage_path.c_str());
+      return -EEXIST;
+    }
+    if (errno != ENOENT) {
+      int se = -errno;
+      ::unlink(stage_path.c_str());
+      return se;
+    }
+    if (::rename(stage_path.c_str(), dst_path.c_str()) != 0) {
+      int re = -errno;
+      ::unlink(stage_path.c_str());
+      return re;
+    }
+    return 0;
+  }
+  ::unlink(stage_path.c_str());
+  return -le;
+}
+
 int copy_source_to_file_and_hash(UploadSource *src, const std::string &dst_path,
                                  std::string *sha256_hex,
                                  bool fast_fingerprint = false) {
-  int fd =
-      ::open(dst_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (fd < 0) return -errno;
+  std::string stage_path;
+  int fd = open_exclusive_temp_file(
+      dst_path + ".stage." + std::to_string(getpid()), O_RDWR, &stage_path);
+  if (fd < 0) return fd;
 
   const uint64_t total = src->size();
   // Fast zero-copy path for FdUploadSource (FICLONE reflink or in-kernel
@@ -218,11 +268,13 @@ int copy_source_to_file_and_hash(UploadSource *src, const std::string &dst_path,
         hr = compute_fd_sha256(fd, total, &hex);
       }
       if (hr == 0 && ::fsync(fd) != 0) hr = -errno;
-      ::close(fd);
+      if (::close(fd) != 0 && hr == 0) hr = -errno;
       if (hr < 0) {
-        ::unlink(dst_path.c_str());
+        ::unlink(stage_path.c_str());
         return hr;
       }
+      int pr = publish_staged_file_exclusive(stage_path, dst_path);
+      if (pr < 0) return pr;
       *sha256_hex = std::move(hex);
       return 0;
     }
@@ -230,7 +282,7 @@ int copy_source_to_file_and_hash(UploadSource *src, const std::string &dst_path,
     if (::ftruncate(fd, 0) != 0 || ::lseek(fd, 0, SEEK_SET) < 0) {
       int e = -errno;
       ::close(fd);
-      ::unlink(dst_path.c_str());
+      ::unlink(stage_path.c_str());
       return e;
     }
   }
@@ -240,13 +292,13 @@ int copy_source_to_file_and_hash(UploadSource *src, const std::string &dst_path,
     ctx = EVP_MD_CTX_new();
     if (!ctx) {
       ::close(fd);
-      ::unlink(dst_path.c_str());
+      ::unlink(stage_path.c_str());
       return -ENOMEM;
     }
     if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
       EVP_MD_CTX_free(ctx);
       ::close(fd);
-      ::unlink(dst_path.c_str());
+      ::unlink(stage_path.c_str());
       return -EIO;
     }
   }
@@ -280,11 +332,13 @@ int copy_source_to_file_and_hash(UploadSource *src, const std::string &dst_path,
     }
   }
   if (ctx) EVP_MD_CTX_free(ctx);
-  ::close(fd);
+  if (::close(fd) != 0 && r == 0) r = -errno;
   if (r < 0) {
-    ::unlink(dst_path.c_str());
+    ::unlink(stage_path.c_str());
     return r;
   }
+  int pr = publish_staged_file_exclusive(stage_path, dst_path);
+  if (pr < 0) return pr;
   *sha256_hex =
       fast_fingerprint ? ("fast:" + std::to_string(total)) : to_hex(digest, dlen);
   return 0;

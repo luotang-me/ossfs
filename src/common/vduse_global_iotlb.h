@@ -195,6 +195,24 @@ class GlobalIotlb {
   // Drops all mappings (including UMEM) for `dev_id`.
   void clear_device(uint64_t dev_id);
 
+  // P54 (P2-27, ByteFuse ExportMmap / GetRegionInfoWithFd): RDMA zero-copy
+  // export descriptors for pinning VDUSE UMEM/bounce regions directly as MR.
+  struct ExportedMmapRegion {
+    uint64_t iova_start = 0;
+    uint64_t iova_last = 0;
+    void *host_addr = nullptr;
+    size_t len = 0;
+    uint8_t perm = 0;
+    bool is_umem = false;
+    uint64_t version = 0;
+  };
+  // P54 (P2-27) + P61 (N-P0-19): Real RDMA zero-copy export descriptors for
+  // pinning active VDUSE UMEM/bounce regions directly as MR.
+  std::vector<ExportedMmapRegion> export_mmap(uint64_t dev_id) const;
+  uint64_t snapshot_version() const {
+    return stats().snapshot_swaps;
+  }
+
   Stats stats() const;
   size_t device_region_count(uint64_t dev_id) const;
 

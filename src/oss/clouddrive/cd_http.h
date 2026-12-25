@@ -131,6 +131,12 @@ class ResponseSink {
   virtual uint64_t remaining_capacity() const {
     return 0;
   }
+  // Optional total byte capacity limit (0 = unbounded). Transports may abort
+  // upfront on HTTP 2xx Content-Length > capacity_limit() with -EMSGSIZE before
+  // copying any response body bytes into the target buffer.
+  virtual size_t capacity_limit() const {
+    return 0;
+  }
 };
 
 class IovecSink : public ResponseSink {
@@ -217,12 +223,8 @@ class DirectBufferSink : public ResponseSink {
     if (!buf_ && n > 0) return -EINVAL;
     size_t avail = (written_ < capacity_) ? (capacity_ - written_) : 0;
     if (n > avail) {
-      if (avail > 0) {
-        std::memcpy(buf_ + written_, src, avail);
-        written_ += avail;
-      }
-      // P26 (P0-13): Return non-retryable -EMSGSIZE on buffer overflow so HTTP
-      // layers never waste retry attempts & backoff on deterministic overflow.
+      // P26 (P0-13) + P78 (G71-P2-01): Return non-retryable -EMSGSIZE on buffer
+      // overflow WITHOUT partially copying overflowing bytes into buf_.
       return -EMSGSIZE;
     }
     if (n > 0) {
@@ -231,6 +233,7 @@ class DirectBufferSink : public ResponseSink {
     }
     return static_cast<ssize_t>(n);
   }
+  size_t capacity_limit() const override { return capacity_; }
   bool next_writable_span(void **buf, size_t *len) override {
     if (!buf_ || written_ >= capacity_) return false;
     *buf = buf_ + written_;
@@ -337,6 +340,9 @@ struct HttpResponse {
   // a stale/draining pooled connection before the remote server could have
   // committed the request, making retry safe even on non-idempotent POSTs.
   bool transport_pre_send_error = false;
+  // P51 (W11 / P1-14): Underlying libcurl CURLcode (0 == CURLE_OK) propagated
+  // for exact InitErrorCode classification on startup failures.
+  int curl_code = 0;
 
   // Case-insensitive header lookup. Returns an empty view when absent.
   std::string_view header(std::string_view name) const;
@@ -354,6 +360,7 @@ struct HttpResponse {
     sink_bytes = 0;
     redirects_followed = 0;
     transport_pre_send_error = false;
+    curl_code = 0;
   }
 };
 
@@ -438,16 +445,29 @@ inline bool is_retryable_stale_reused_conn_error(
          d.http_status == 0 && d.download_bytes_recv == 0;
 }
 
-// P30 (P1): Tiered HTTP slow-request thresholds & DeleteObject deadline clamp.
+// P30 (P1) + P55 (P1-35): Runtime-configurable tiered HTTP slow-request
+// thresholds & DeleteObject deadline clamp.
 inline constexpr uint64_t kHttpSlowWarnUs = 500ULL * 1000;
 inline constexpr uint64_t kHttpSlowErrorUs = 2000ULL * 1000;
-// P42-3: Bulk-transfer and TTFB slow-request thresholds so healthy 32-64 MiB
-// uploads/downloads never trigger false LOG_ERROR storms.
 inline constexpr uint64_t kHttpBulkSlowWarnUs = 10ULL * 1000 * 1000;
 inline constexpr uint64_t kHttpBulkSlowErrorUs = 60ULL * 1000 * 1000;
 inline constexpr uint64_t kHttpTtfbSlowWarnUs = 2ULL * 1000 * 1000;
 inline constexpr uint64_t kHttpTtfbSlowErrorUs = 10ULL * 1000 * 1000;
 inline constexpr uint64_t kDefaultDeleteDeadlineCapUs = 10ULL * 1000 * 1000;
+
+struct HttpSlowThresholds {
+  std::atomic<uint64_t> slow_warn_us{kHttpSlowWarnUs};
+  std::atomic<uint64_t> slow_error_us{kHttpSlowErrorUs};
+  std::atomic<uint64_t> bulk_slow_warn_us{kHttpBulkSlowWarnUs};
+  std::atomic<uint64_t> bulk_slow_error_us{kHttpBulkSlowErrorUs};
+  std::atomic<uint64_t> ttfb_slow_warn_us{kHttpTtfbSlowWarnUs};
+  std::atomic<uint64_t> ttfb_slow_error_us{kHttpTtfbSlowErrorUs};
+
+  static HttpSlowThresholds &global() {
+    static HttpSlowThresholds inst;
+    return inst;
+  }
+};
 
 inline uint64_t clamp_delete_deadline_us(uint64_t requested_timeout_us,
                                          uint64_t remaining_budget_us) {

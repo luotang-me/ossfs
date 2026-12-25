@@ -16,12 +16,14 @@
 
 #include "ram_role_creds.h"
 
+#include <openssl/crypto.h>
 #include <photon/common/estring.h>
 #include <photon/net/http/client.h>
 #include <photon/thread/thread.h>
 
 #include <sstream>
 
+#include "common/diagnostic_log.h"
 #include "common/logger.h"
 #include "common/macros.h"
 #include "common/utils.h"
@@ -168,15 +170,29 @@ RamRoleCredentialsProvider::RamRoleCredentialsProvider(
 int RamRoleCredentialsProvider::get_credentials(ObjCredentials &out_creds,
                                                 time_t &expiration) {
   std::string response;
+  DEFER({
+    if (!response.empty()) {
+      OPENSSL_cleanse(&response[0], response.size());
+      response.clear();
+    }
+  });
   int r = get_ecs_meta(url_, response);
   if (r != 0) {
     return r;
   }
 
   RamCredMap creds_map;
+  DEFER({
+    for (auto &kv : creds_map) {
+      if (!kv.second.empty()) {
+        OPENSSL_cleanse(&kv.second[0], kv.second.size());
+      }
+    }
+  });
   r = CredentialsParser::from_json(response, creds_map);
   if (r != 0) {
-    LOG_ERROR("failed to parse ram role: `, error: `", url_, r);
+    LOG_ERROR("failed to parse ram role: `, error: `",
+              diagnostic_log::sanitize(url_, 256), r);
     return r;
   }
 

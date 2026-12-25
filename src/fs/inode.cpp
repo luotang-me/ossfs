@@ -75,7 +75,14 @@ void Inode::fill_statbuf(struct stat *stbuf) const {
   stbuf->st_atim = get_atime();
   stbuf->st_ctim = get_ctime();
   stbuf->st_blksize = Attribute::DEFAULT_BLKSIZE;
-  stbuf->st_blocks = stbuf->st_size >> 9;
+  // P49 (P0-A05, ByteFuse tos_attr.h): Ceiling division (size + 511) / 512 so
+  // non-empty 1..511 byte files never report st_blocks == 0 (breaking du/tar).
+  stbuf->st_blocks =
+      (stbuf->st_size > 0)
+          ? static_cast<blkcnt_t>((static_cast<uint64_t>(stbuf->st_size) +
+                                   511ULL) >>
+                                  9)
+          : 0;
 }
 
 InodeType Inode::dirent_type_to_inode_type(unsigned char dtype) {

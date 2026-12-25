@@ -69,18 +69,36 @@ struct ConnectionPoolStats {
   uint64_t wait_events = 0;
   uint64_t wait_total_us = 0;
   size_t partition_count = 0;
-  // P46-1: Live waiter gauge, timeout/cancel counters, and wait latency buckets.
+  // P46-1 + P49 (P0-A20 / P1-13): Live waiter gauge, timeout/cancel counters,
+  // client count, max_connections high-water mark, and wait latency buckets.
   uint64_t waiting_requests = 0;
   uint64_t acquire_timeout_count = 0;
   uint64_t acquire_cancel_count = 0;
+  uint64_t acquire_unavailable_count = 0;
+  uint64_t client_count = 0;
+  uint64_t max_connections = 0;
+  uint64_t shared_easy_reuse_hits = 0;
+  uint64_t shared_easy_creations = 0;
   std::array<uint64_t, kWaitLatencyBuckets> wait_latency_buckets{};
 };
 
 class SharedCurlPool {
  public:
+  // P49 (P0-A20, TosFuse types.h:86-87): Default 512 per partition (instead of
+  // hardcoded 64) with monotonic high-water-mark growth for high-concurrency
+  // intranet / multi-mount deployments.
+  static constexpr size_t kDefaultMaxPerPartition = 512;
+
   static SharedCurlPool &global();
 
-  explicit SharedCurlPool(size_t max_per_partition = 64);
+  explicit SharedCurlPool(size_t max_per_partition = kDefaultMaxPerPartition);
+
+  // High-water-mark resize: raises max_per_partition_ to at least `min_cap`
+  // (clamped to [1, 65536]) and wakes blocked waiters immediately.
+  size_t ensure_min_per_partition(size_t min_cap);
+  size_t max_per_partition() const;
+  void register_client();
+  void unregister_client();
 
   bool acquire_slot(const SharedCurlPoolKey &key, uint64_t *handle_id_out,
                     bool *reused_out = nullptr,
@@ -98,6 +116,23 @@ class SharedCurlPool {
 
   void release_slot(const SharedCurlPoolKey &key, uint64_t handle_id,
                     bool keep_reusable = true);
+
+  // P53 (P1-13) + P58 (N-P1-02): Real process-wide cross-mount CURL* easy and
+  // CURLM* multi-handle sharing pools partitioned by canonical key, eliminating
+  // per-mount TLS/TCP/H2 handshake storms and tracking unavailable acquisitions.
+  void *acquire_shared_easy(const std::string &partition_key,
+                            bool *reused_out = nullptr);
+  bool release_shared_easy(const std::string &partition_key, void *handle,
+                           size_t max_per_part = 64,
+                           size_t max_total = 512);
+  void drain_shared_easy(void (*cleanup_fn)(void *));
+  void *acquire_shared_multi(const std::string &partition_key,
+                             bool *reused_out = nullptr);
+  bool release_shared_multi(const std::string &partition_key, void *handle,
+                            size_t max_per_part = 16,
+                            size_t max_total = 64);
+  void drain_shared_multi(void (*cleanup_fn)(void *));
+  void record_acquire_unavailable();
 
   uint64_t waiting_requests() const {
     return waiting_requests_.load(std::memory_order_relaxed);
@@ -127,9 +162,17 @@ class SharedCurlPool {
   uint64_t wait_total_us_ = 0;
   uint64_t acquire_timeout_count_ = 0;
   uint64_t acquire_cancel_count_ = 0;
+  uint64_t acquire_unavailable_count_ = 0;
+  uint64_t shared_easy_reuse_hits_ = 0;
+  uint64_t shared_easy_creations_ = 0;
+  std::unordered_map<std::string, std::vector<void *>> shared_easy_pools_;
+  size_t shared_easy_total_ = 0;
+  std::unordered_map<std::string, std::vector<void *>> shared_multi_pools_;
+  size_t shared_multi_total_ = 0;
   std::array<uint64_t, ConnectionPoolStats::kWaitLatencyBuckets>
       wait_latency_buckets_{};
   std::atomic<uint64_t> waiting_requests_{0};
+  std::atomic<uint64_t> client_count_{0};
 };
 
 }  // namespace clouddrive

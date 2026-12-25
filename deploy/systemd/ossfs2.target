@@ -1,0 +1,9 @@
+# P70 (G63-P2-12): Top-level systemd target cascading ossfs2 control-plane
+# (controller + monitor + pool slice + pre-shutdown unmount barrier).
+[Unit]
+Description=OSSFS2 Unified FUSE/VirtioFS Service Target
+Wants=ossfs2-pool.slice ossfs2-controller.service ossfs2-monitor.service ossfs2-umount.service
+After=network-online.target ossfs2-pool.slice
+
+[Install]
+WantedBy=multi-user.target

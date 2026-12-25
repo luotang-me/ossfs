@@ -32,6 +32,7 @@
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -309,8 +310,11 @@ class DiskCacheCrcIndex {
         spath = sidecar_path_;
         sidecar_appends_++;
         sidecar_epoch_++;
-        if (sidecar_appends_ >= kSidecarCompactThreshold) {
-          sidecar_appends_ = 0;
+        if (compact_in_progress_) {
+          compact_delta_journal_.push_back(hdr);
+        }
+        if (sidecar_appends_ >= kSidecarCompactThreshold &&
+            !compact_in_progress_) {
           schedule_compact = true;
         }
       }
@@ -340,8 +344,12 @@ class DiskCacheCrcIndex {
         spath = sidecar_path_;
         sidecar_appends_ += hdrs.size();
         sidecar_epoch_++;
-        if (sidecar_appends_ >= kSidecarCompactThreshold) {
-          sidecar_appends_ = 0;
+        if (compact_in_progress_) {
+          compact_delta_journal_.insert(compact_delta_journal_.end(),
+                                        hdrs.begin(), hdrs.end());
+        }
+        if (sidecar_appends_ >= kSidecarCompactThreshold &&
+            !compact_in_progress_) {
           schedule_compact = true;
         }
       }
@@ -357,32 +365,95 @@ class DiskCacheCrcIndex {
   bool get(uint32_t page_idx, DiskCachePageHeader *out) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = map_.find(page_idx);
-    if (it == map_.end()) return false;
-    lru_.splice(lru_.begin(), lru_, it->second);
-    if (out) *out = it->second->second;
-    return true;
+    if (it != map_.end()) {
+      lru_.splice(lru_.begin(), lru_, it->second);
+      if (out) *out = it->second->second;
+      return true;
+    }
+    // P60 (N-P0-09): Consult compact overflow CRC index (>256 MiB files) so
+    // hot-LRU evictions NEVER silently bypass data-integrity verification!
+    auto oit = overflow_crcs_.find(page_idx);
+    if (oit != overflow_crcs_.end()) {
+      overflow_hits_++;
+      if (out) {
+        DiskCachePageHeader h{};
+        h.magic = DiskCachePageHeader::kMagic;
+        h.page_idx = page_idx;
+        h.data_len = oit->second.first;
+        h.data_crc32c = oit->second.second;
+        h.header_crc32c = DiskCachePageCrcVerifier::compute_header_crc(h);
+        *out = h;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  bool has_untracked_evictions() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return untracked_evictions_ > 0;
+  }
+
+  uint64_t overflow_hits() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return overflow_hits_;
+  }
+
+  size_t total_tracked_pages() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return map_.size() + overflow_crcs_.size();
   }
 
   void erase(uint32_t page_idx, bool persist_tombstone = true) {
+    erase_range(page_idx, page_idx, persist_tombstone);
+  }
+
+  // P64 (G63-P0-10): Batch range invalidation into a single sidecar append and
+  // count tombstone appends toward kSidecarCompactThreshold so repeated writes
+  // never trigger 4 KiB open/write/close storms or unbounded sidecar growth.
+  void erase_range(uint32_t first_pg, uint32_t last_pg,
+                   bool persist_tombstone = true) {
+    if (first_pg > last_pg) return;
     std::lock_guard<std::mutex> io_lk(sidecar_io_mu_);
     std::string spath;
+    bool schedule_compact = false;
+    std::vector<DiskCachePageHeader> tombs;
     {
       std::lock_guard<std::mutex> lk(mu_);
-      erase_locked(page_idx);
-      sidecar_epoch_++;
-      if (persist_tombstone) spath = sidecar_path_;
+      for (uint64_t pg = first_pg; pg <= last_pg; ++pg) {
+        const uint32_t pidx = static_cast<uint32_t>(pg);
+        if (erase_locked(pidx) && persist_tombstone && !sidecar_path_.empty()) {
+          DiskCachePageHeader tomb{};
+          tomb.magic = DiskCachePageHeader::kMagic;
+          tomb.page_idx = pidx;
+          tomb.data_len = 0;
+          tomb.data_crc32c = 0;
+          tomb.header_crc32c =
+              DiskCachePageCrcVerifier::compute_header_crc(tomb);
+          tombs.push_back(tomb);
+        }
+      }
+      if (!tombs.empty()) {
+        spath = sidecar_path_;
+        sidecar_appends_ += tombs.size();
+        sidecar_epoch_++;
+        if (compact_in_progress_) {
+          compact_delta_journal_.insert(compact_delta_journal_.end(),
+                                        tombs.begin(), tombs.end());
+        }
+        if (sidecar_appends_ >= kSidecarCompactThreshold &&
+            !compact_in_progress_) {
+          schedule_compact = true;
+        }
+      } else {
+        sidecar_epoch_++;
+      }
     }
-    if (!spath.empty()) {
-      // Persist an explicit tombstone record (len == 0, valid CRC) so a
-      // partially overwritten page never replays its stale pre-overwrite CRC
-      // after daemon restart.
-      DiskCachePageHeader tomb{};
-      tomb.magic = DiskCachePageHeader::kMagic;
-      tomb.page_idx = page_idx;
-      tomb.data_len = 0;
-      tomb.data_crc32c = 0;
-      tomb.header_crc32c = DiskCachePageCrcVerifier::compute_header_crc(tomb);
-      append_headers_to_sidecar(spath, &tomb, 1);
+    if (!spath.empty() && !tombs.empty()) {
+      append_headers_to_sidecar(spath, tombs.data(), tombs.size());
+      if (schedule_compact) {
+        trigger_async_compact();
+      }
     }
   }
 
@@ -394,8 +465,13 @@ class DiskCacheCrcIndex {
       std::lock_guard<std::mutex> lk(mu_);
       lru_.clear();
       map_.clear();
+      overflow_crcs_.clear();
+      untracked_evictions_ = 0;
       sidecar_appends_ = 0;
       sidecar_epoch_++;
+      clear_gen_++;
+      compact_in_progress_ = false;
+      compact_delta_journal_.clear();
       spath = sidecar_path_;
     }
     if (!spath.empty()) {
@@ -420,18 +496,36 @@ class DiskCacheCrcIndex {
  private:
   static constexpr size_t kSidecarCompactThreshold = 32768;
 
-  void erase_locked(uint32_t page_idx) {
+  bool erase_locked(uint32_t page_idx) {
+    bool erased = false;
     auto it = map_.find(page_idx);
     if (it != map_.end()) {
       lru_.erase(it->second);
       map_.erase(it);
+      erased = true;
     }
+    if (overflow_crcs_.erase(page_idx) > 0) {
+      erased = true;
+    }
+    return erased;
   }
 
   std::vector<DiskCachePageHeader> snapshot_locked() const {
     std::vector<DiskCachePageHeader> out;
-    out.reserve(lru_.size());
+    out.reserve(lru_.size() + overflow_crcs_.size());
     for (const auto &kv : lru_) out.push_back(kv.second);
+    // P64 (G63-P0-10): Include overflow_crcs_ (>256 MiB files) in sidecar
+    // compaction snapshots so compacting never permanently discards CRC
+    // tracking for older pages!
+    for (const auto &okv : overflow_crcs_) {
+      DiskCachePageHeader h{};
+      h.magic = DiskCachePageHeader::kMagic;
+      h.page_idx = okv.first;
+      h.data_len = okv.second.first;
+      h.data_crc32c = okv.second.second;
+      h.header_crc32c = DiskCachePageCrcVerifier::compute_header_crc(h);
+      out.push_back(h);
+    }
     return out;
   }
 
@@ -470,6 +564,7 @@ class DiskCacheCrcIndex {
   }
 
   void put_locked(uint32_t page_idx, const DiskCachePageHeader &hdr) {
+    overflow_crcs_.erase(page_idx);
     auto it = map_.find(page_idx);
     if (it != map_.end()) {
       it->second->second = hdr;
@@ -478,6 +573,15 @@ class DiskCacheCrcIndex {
     }
     while (map_.size() >= max_entries_ && !lru_.empty()) {
       auto last = std::prev(lru_.end());
+      // P60 (N-P0-09): Demote evicted hot-LRU page header into compact
+      // overflow map (up to kMaxOverflowEntries = 2M pages = 8 GiB/file)
+      // instead of dropping CRC tracking at 256 MiB!
+      if (overflow_crcs_.size() < kMaxOverflowEntries) {
+        overflow_crcs_[last->first] = {last->second.data_len,
+                                       last->second.data_crc32c};
+      } else {
+        untracked_evictions_++;
+      }
       map_.erase(last->first);
       lru_.erase(last);
     }
@@ -485,10 +589,10 @@ class DiskCacheCrcIndex {
     map_[page_idx] = lru_.begin();
   }
 
-  static void append_headers_to_sidecar(const std::string &path,
+  static bool append_headers_to_sidecar(const std::string &path,
                                         const DiskCachePageHeader *hdrs,
                                         size_t count) {
-    if (path.empty() || !hdrs || count == 0) return;
+    if (path.empty() || !hdrs || count == 0) return true;
     int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC,
                     0644);
     if (fd < 0 && errno == ENOENT) {
@@ -500,20 +604,26 @@ class DiskCacheCrcIndex {
       fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC,
                   0644);
     }
-    if (fd < 0) return;
+    if (fd < 0) return false;
     const char *p = reinterpret_cast<const char *>(hdrs);
     size_t rem = count * sizeof(DiskCachePageHeader);
+    bool ok = true;
     while (rem > 0) {
       ssize_t wn = ::write(fd, p, rem);
       if (wn < 0) {
         if (errno == EINTR) continue;
+        ok = false;
         break;
       }
-      if (wn == 0) break;
+      if (wn == 0) {
+        ok = false;
+        break;
+      }
       p += wn;
       rem -= static_cast<size_t>(wn);
     }
-    ::close(fd);
+    if (::close(fd) != 0) ok = false;
+    return ok;
   }
 
   void trigger_async_compact() {
@@ -521,7 +631,12 @@ class DiskCacheCrcIndex {
     if (compact_stop_) return;
     compact_requested_ = true;
     if (!compact_thread_.joinable()) {
-      compact_thread_ = std::thread([this]() { compactor_loop(); });
+      try {
+        compact_thread_ = std::thread([this]() { compactor_loop(); });
+      } catch (const std::system_error &) {
+        compact_requested_ = false;
+        return;
+      }
     }
     compact_cv_.notify_one();
   }
@@ -548,16 +663,22 @@ class DiskCacheCrcIndex {
         compact_requested_ = false;
         compact_running_ = true;
       }
-      // Snapshot under mu_, write tmp file OFF both locks (never blocking
-      // Photon callers), then publish atomically only if epoch is unchanged.
+      // G71-P1-12: Snapshot under mu_ and enable the in-flight delta journal so
+      // concurrent puts/erases during compaction are merged into the compacted
+      // temp file before atomic rename, resetting sidecar_appends_ ONLY on
+      // commit (zero starvation under continuous writes!).
       std::string spath;
       std::vector<DiskCachePageHeader> snap;
-      uint64_t snap_epoch = 0;
+      uint64_t snap_clear_gen = 0;
       {
         std::lock_guard<std::mutex> lk(mu_);
         spath = sidecar_path_;
-        snap_epoch = sidecar_epoch_;
-        snap = snapshot_locked();
+        snap_clear_gen = clear_gen_;
+        compact_delta_journal_.clear();
+        if (!spath.empty()) {
+          compact_in_progress_ = true;
+          snap = snapshot_locked();
+        }
       }
       if (!spath.empty()) {
         static std::atomic<uint64_t> compact_seq{1};
@@ -567,20 +688,42 @@ class DiskCacheCrcIndex {
         bool ok = write_headers_to_new_file(tmp, snap);
         if (ok) {
           std::lock_guard<std::mutex> io_lk(sidecar_io_mu_);
-          uint64_t cur_epoch = 0;
+          std::vector<DiskCachePageHeader> delta;
+          bool valid_to_commit = false;
           {
             std::lock_guard<std::mutex> lk(mu_);
-            cur_epoch = sidecar_epoch_;
+            if (clear_gen_ == snap_clear_gen && sidecar_path_ == spath) {
+              valid_to_commit = true;
+              delta.swap(compact_delta_journal_);
+            } else {
+              compact_in_progress_ = false;
+              compact_delta_journal_.clear();
+            }
           }
-          if (cur_epoch == snap_epoch) {
-            if (::rename(tmp.c_str(), spath.c_str()) != 0) {
+          if (valid_to_commit) {
+            bool delta_ok = delta.empty() ||
+                            append_headers_to_sidecar(tmp, delta.data(),
+                                                      delta.size());
+            bool committed =
+                delta_ok && (::rename(tmp.c_str(), spath.c_str()) == 0);
+            if (!committed) {
               (void)::unlink(tmp.c_str());
             }
+            {
+              std::lock_guard<std::mutex> lk(mu_);
+              compact_in_progress_ = false;
+              compact_delta_journal_.clear();
+              if (committed && clear_gen_ == snap_clear_gen) {
+                sidecar_appends_ = 0;
+              }
+            }
           } else {
-            // Concurrent append/erase landed while writing tmp; discard tmp
-            // so we never clobber newer records/tombstones!
             (void)::unlink(tmp.c_str());
           }
+        } else {
+          std::lock_guard<std::mutex> lk(mu_);
+          compact_in_progress_ = false;
+          compact_delta_journal_.clear();
         }
       }
       {
@@ -617,16 +760,23 @@ class DiskCacheCrcIndex {
     return ok;
   }
 
+  static constexpr size_t kMaxOverflowEntries = 2ULL * 1024 * 1024;
   const size_t max_entries_;
   mutable std::mutex sidecar_io_mu_;
   mutable std::mutex mu_;
   std::string sidecar_path_;
   size_t sidecar_appends_ = 0;
   uint64_t sidecar_epoch_ = 0;
+  uint64_t clear_gen_ = 0;
+  bool compact_in_progress_ = false;
+  std::vector<DiskCachePageHeader> compact_delta_journal_;
+  uint64_t overflow_hits_ = 0;
+  uint64_t untracked_evictions_ = 0;
   std::list<std::pair<uint32_t, DiskCachePageHeader>> lru_;
   std::unordered_map<uint32_t,
                      std::list<std::pair<uint32_t, DiskCachePageHeader>>::iterator>
       map_;
+  std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> overflow_crcs_;
 
   std::mutex compact_mu_;
   std::condition_variable compact_cv_;

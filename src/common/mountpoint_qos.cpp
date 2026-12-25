@@ -157,6 +157,11 @@ void MountpointQosController::configure(Dim d, uint64_t rate_per_sec,
       eff_burst = rate_per_sec;
     }
   }
+  // P63 (G63-P0-04): Refill accumulated tokens at the OLD rate BEFORE writing
+  // the new rate so rate increases never grant retroactive burst credit.
+  if (prev_rate > 0 && rate_per_sec > 0) {
+    refill_locked(b, steady_now_ns());
+  }
   b.rate_per_sec.store(rate_per_sec, std::memory_order_release);
   b.burst.store(eff_burst, std::memory_order_release);
   if (prev_rate > 0 && rate_per_sec > 0) {
@@ -259,8 +264,31 @@ void MountpointQosController::resume() {
 
 bool MountpointQosController::apply_spec(std::string_view spec,
                                          std::string *err_out) {
+  // P63 (G63-P0-04): Strict unsigned integer parsing (rejects negative `-1`,
+  // `+`, whitespace, and uint64 overflow) + atomic validate-before-mutate!
+  auto parse_strict_u64 = [](std::string_view s, uint64_t *out) -> bool {
+    if (s.empty()) return false;
+    uint64_t val = 0;
+    for (char c : s) {
+      if (c < '0' || c > '9') return false;
+      uint64_t d = static_cast<uint64_t>(c - '0');
+      if (val > (UINT64_MAX - d) / 10ULL) return false;
+      val = val * 10ULL + d;
+    }
+    *out = val;
+    return true;
+  };
+  struct PendingDim {
+    Dim dim;
+    uint64_t rate = 0;
+    uint64_t burst = 0;
+  };
+  std::vector<PendingDim> pending_dims;
+  bool set_dw = false, dw_val = false;
+  bool set_mw = false, mw_val = false;
+
   size_t pos = 0;
-  bool applied_any = false;
+  bool parsed_any = false;
   while (pos < spec.size()) {
     while (pos < spec.size() &&
            (spec[pos] == ' ' || spec[pos] == '\t' || spec[pos] == ',')) {
@@ -291,11 +319,13 @@ bool MountpointQosController::apply_spec(std::string_view spec,
         return false;
       }
       if (k == "disable_data_write") {
-        set_disable_data_write(bval);
+        set_dw = true;
+        dw_val = bval;
       } else {
-        set_disable_metadata_write(bval);
+        set_mw = true;
+        mw_val = bval;
       }
-      applied_any = true;
+      parsed_any = true;
       continue;
     }
     Dim dim{};
@@ -303,30 +333,31 @@ bool MountpointQosController::apply_spec(std::string_view spec,
       if (err_out) *err_out = "unknown qos dimension: " + std::string(k);
       return false;
     }
-    // Optional "rate:burst" syntax.
     size_t colon = v.find(':');
-    std::string rate_s(colon == std::string_view::npos ? v : v.substr(0, colon));
-    std::string burst_s(
-        colon == std::string_view::npos ? std::string_view{} : v.substr(colon + 1));
-    char *ep1 = nullptr;
-    unsigned long long rate = std::strtoull(rate_s.c_str(), &ep1, 10);
-    if (!ep1 || *ep1 != '\0') {
-      if (err_out) *err_out = "invalid qos rate: " + rate_s;
+    std::string_view rate_sv =
+        (colon == std::string_view::npos) ? v : v.substr(0, colon);
+    std::string_view burst_sv =
+        (colon == std::string_view::npos) ? std::string_view{} : v.substr(colon + 1);
+    uint64_t rate = 0;
+    if (!parse_strict_u64(rate_sv, &rate)) {
+      if (err_out) *err_out = "invalid qos rate: " + std::string(rate_sv);
       return false;
     }
-    unsigned long long burst = 0;
-    if (!burst_s.empty()) {
-      char *ep2 = nullptr;
-      burst = std::strtoull(burst_s.c_str(), &ep2, 10);
-      if (!ep2 || *ep2 != '\0') {
-        if (err_out) *err_out = "invalid qos burst: " + burst_s;
-        return false;
-      }
+    uint64_t burst = 0;
+    if (colon != std::string_view::npos && !parse_strict_u64(burst_sv, &burst)) {
+      if (err_out) *err_out = "invalid qos burst: " + std::string(burst_sv);
+      return false;
     }
-    configure(dim, static_cast<uint64_t>(rate), static_cast<uint64_t>(burst));
-    applied_any = true;
+    pending_dims.push_back(PendingDim{dim, rate, burst});
+    parsed_any = true;
   }
-  return applied_any;
+  if (!parsed_any) return false;
+  if (set_dw) set_disable_data_write(dw_val);
+  if (set_mw) set_disable_metadata_write(mw_val);
+  for (const auto &pd : pending_dims) {
+    configure(pd.dim, pd.rate, pd.burst);
+  }
+  return true;
 }
 
 void MountpointQosController::refill_locked(Bucket &b, uint64_t now_ns) {
@@ -727,26 +758,52 @@ void MountpointQosController::acquire_single_async_impl(
   }
   throttle_wait_us_.fetch_add(w_us, std::memory_order_relaxed);
   MountpointQosWorker *w = worker ? worker : &MountpointQosWorker::global();
+  // P63 (G63-P0-04): Allocate shared_ptrs BEFORE moving on_admitted/on_oom so
+  // bad_alloc never drops on_oom, AND pin via weak_from_this() to prevent UAF
+  // after remove_mount().
+  std::weak_ptr<MountpointQosController> self_wp = weak_from_this();
+  const bool is_owned_sp = !self_wp.expired();
   try {
-    auto cb_ptr =
-        std::make_shared<std::function<void()>>(std::move(on_admitted));
-    auto oom_ptr = std::make_shared<std::function<void()>>(std::move(on_oom));
+    auto cb_ptr = std::make_shared<std::function<void()>>();
+    auto oom_ptr = std::make_shared<std::function<void()>>();
+    *cb_ptr = std::move(on_admitted);
+    *oom_ptr = std::move(on_oom);
     (void)w->schedule_after_us_handle(
         w_us, mount_key,
-        [this, d, cost, mount_key, cb_ptr, oom_ptr, w]() {
-          if (stopping_.load(std::memory_order_acquire)) {
-            buckets_[static_cast<size_t>(d)].pending_waiters.fetch_sub(
+        [this, self_wp, is_owned_sp, d, cost, mount_key, cb_ptr, oom_ptr, w]() {
+          std::shared_ptr<MountpointQosController> pinned;
+          MountpointQosController *self = this;
+          if (is_owned_sp) {
+            pinned = self_wp.lock();
+            if (!pinned) {
+              if (*cb_ptr) (*cb_ptr)();
+              return;
+            }
+            self = pinned.get();
+          }
+          if (self->stopping_.load(std::memory_order_acquire)) {
+            self->buckets_[static_cast<size_t>(d)].pending_waiters.fetch_sub(
                 1, std::memory_order_acq_rel);
             (*cb_ptr)();
             return;
           }
-          acquire_single_async_impl(d, cost, mount_key, std::move(*cb_ptr), w,
-                                    std::move(*oom_ptr),
-                                    /*already_counted_throttle=*/true);
+          self->acquire_single_async_impl(d, cost, mount_key, std::move(*cb_ptr),
+                                          w, std::move(*oom_ptr),
+                                          /*already_counted_throttle=*/true);
         },
-        [this, d, cb_ptr, oom_ptr]() {
-          buckets_[static_cast<size_t>(d)].pending_waiters.fetch_sub(
-              1, std::memory_order_acq_rel);
+        [this, self_wp, is_owned_sp, d, cb_ptr, oom_ptr]() {
+          std::shared_ptr<MountpointQosController> pinned;
+          MountpointQosController *self = this;
+          if (is_owned_sp) {
+            pinned = self_wp.lock();
+            if (pinned) {
+              pinned->buckets_[static_cast<size_t>(d)].pending_waiters.fetch_sub(
+                  1, std::memory_order_acq_rel);
+            }
+          } else {
+            self->buckets_[static_cast<size_t>(d)].pending_waiters.fetch_sub(
+                1, std::memory_order_acq_rel);
+          }
           if (*oom_ptr) {
             (*oom_ptr)();
           } else if (*cb_ptr) {
@@ -757,6 +814,8 @@ void MountpointQosController::acquire_single_async_impl(
     b.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
     if (on_oom) {
       on_oom();
+    } else if (on_admitted) {
+      on_admitted();
     }
   }
 }
@@ -847,31 +906,57 @@ void MountpointQosController::acquire_dual_async_impl(
   }
   throttle_wait_us_.fetch_add(w_us, std::memory_order_relaxed);
   MountpointQosWorker *w = worker ? worker : &MountpointQosWorker::global();
+  std::weak_ptr<MountpointQosController> self_wp = weak_from_this();
+  const bool is_owned_sp = !self_wp.expired();
   try {
-    auto cb_ptr =
-        std::make_shared<std::function<void()>>(std::move(on_admitted));
-    auto oom_ptr = std::make_shared<std::function<void()>>(std::move(on_oom));
+    auto cb_ptr = std::make_shared<std::function<void()>>();
+    auto oom_ptr = std::make_shared<std::function<void()>>();
+    *cb_ptr = std::move(on_admitted);
+    *oom_ptr = std::move(on_oom);
     (void)w->schedule_after_us_handle(
         w_us, mount_key,
-        [this, iops_dim, iops_cost, bw_dim, bytes, mount_key, cb_ptr, oom_ptr,
-         w]() {
-          if (stopping_.load(std::memory_order_acquire)) {
-            buckets_[static_cast<size_t>(iops_dim)].pending_waiters.fetch_sub(
-                1, std::memory_order_acq_rel);
-            buckets_[static_cast<size_t>(bw_dim)].pending_waiters.fetch_sub(
-                1, std::memory_order_acq_rel);
+        [this, self_wp, is_owned_sp, iops_dim, iops_cost, bw_dim, bytes,
+         mount_key, cb_ptr, oom_ptr, w]() {
+          std::shared_ptr<MountpointQosController> pinned;
+          MountpointQosController *self = this;
+          if (is_owned_sp) {
+            pinned = self_wp.lock();
+            if (!pinned) {
+              if (*cb_ptr) (*cb_ptr)();
+              return;
+            }
+            self = pinned.get();
+          }
+          if (self->stopping_.load(std::memory_order_acquire)) {
+            self->buckets_[static_cast<size_t>(iops_dim)]
+                .pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+            self->buckets_[static_cast<size_t>(bw_dim)]
+                .pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
             (*cb_ptr)();
             return;
           }
-          acquire_dual_async_impl(iops_dim, iops_cost, bw_dim, bytes, mount_key,
-                                  std::move(*cb_ptr), w, std::move(*oom_ptr),
-                                  /*already_counted_throttle=*/true);
+          self->acquire_dual_async_impl(iops_dim, iops_cost, bw_dim, bytes,
+                                        mount_key, std::move(*cb_ptr), w,
+                                        std::move(*oom_ptr),
+                                        /*already_counted_throttle=*/true);
         },
-        [this, iops_dim, bw_dim, cb_ptr, oom_ptr]() {
-          buckets_[static_cast<size_t>(iops_dim)].pending_waiters.fetch_sub(
-              1, std::memory_order_acq_rel);
-          buckets_[static_cast<size_t>(bw_dim)].pending_waiters.fetch_sub(
-              1, std::memory_order_acq_rel);
+        [this, self_wp, is_owned_sp, iops_dim, bw_dim, cb_ptr, oom_ptr]() {
+          std::shared_ptr<MountpointQosController> pinned;
+          MountpointQosController *self = this;
+          if (is_owned_sp) {
+            pinned = self_wp.lock();
+            if (pinned) {
+              pinned->buckets_[static_cast<size_t>(iops_dim)]
+                  .pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+              pinned->buckets_[static_cast<size_t>(bw_dim)]
+                  .pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+            }
+          } else {
+            self->buckets_[static_cast<size_t>(iops_dim)]
+                .pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+            self->buckets_[static_cast<size_t>(bw_dim)]
+                .pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
+          }
           if (*oom_ptr) {
             (*oom_ptr)();
           } else if (*cb_ptr) {
@@ -883,6 +968,8 @@ void MountpointQosController::acquire_dual_async_impl(
     bb.pending_waiters.fetch_sub(1, std::memory_order_acq_rel);
     if (on_oom) {
       on_oom();
+    } else if (on_admitted) {
+      on_admitted();
     }
   }
 }

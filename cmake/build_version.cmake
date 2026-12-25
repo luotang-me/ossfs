@@ -6,8 +6,16 @@
 if (NOT DEFINED SOURCE_DIR)
   set(SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/..")
 endif()
-if (NOT DEFINED VERSION_ID)
+# P70 (G63-P1-30): Honor OSSFS2_VERSION_ID / OSSFS2_COMMIT_ID environment
+# overrides first and reject CMake boolean-string accidents ("ON"/"OFF"/"TRUE").
+if (DEFINED ENV{OSSFS2_VERSION_ID} AND NOT "$ENV{OSSFS2_VERSION_ID}" STREQUAL "")
+  set(VERSION_ID "$ENV{OSSFS2_VERSION_ID}")
+elseif (NOT DEFINED VERSION_ID OR "${VERSION_ID}" STREQUAL "")
   set(VERSION_ID "2.0.11")
+endif()
+string(TOUPPER "${VERSION_ID}" _ver_upper)
+if (_ver_upper MATCHES "^(ON|OFF|TRUE|FALSE|YES|NO)$")
+  message(FATAL_ERROR "VERSION_ID must not be a boolean string: '${VERSION_ID}'")
 endif()
 if (NOT DEFINED OUTPUT_CPP)
   message(FATAL_ERROR "OUTPUT_CPP must be specified")
@@ -19,7 +27,10 @@ endif()
 
 set(_commit "unknown")
 set(_build_time "unknown")
-if (EXISTS "${SOURCE_DIR}/.git")
+if (DEFINED ENV{OSSFS2_COMMIT_ID} AND "$ENV{OSSFS2_COMMIT_ID}" MATCHES "^[0-9a-fA-F]{7,64}$")
+  set(_commit "$ENV{OSSFS2_COMMIT_ID}")
+endif()
+if ("${_commit}" STREQUAL "unknown" AND EXISTS "${SOURCE_DIR}/.git")
   execute_process(
     COMMAND git -c safe.directory=${SOURCE_DIR} log --format=%H -n1
     WORKING_DIRECTORY "${SOURCE_DIR}"

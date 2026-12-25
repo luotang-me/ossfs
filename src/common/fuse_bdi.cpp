@@ -27,9 +27,12 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <vector>
 
 #include "common/logger.h"
 
@@ -53,6 +56,8 @@ std::string unescape_mountinfo_field(const std::string &in) {
         in[i + 3] >= '0' && in[i + 3] <= '7') {
       int val = ((in[i + 1] - '0') << 6) | ((in[i + 2] - '0') << 3) |
                 (in[i + 3] - '0');
+      // P55 (P3-07): Reject embedded NUL (`\000`) escapes in mountinfo paths.
+      if (val == 0) return {};
       out.push_back(static_cast<char>(val));
       i += 3;
     } else {
@@ -193,10 +198,14 @@ std::string resolve_bdi_sysfs_dir(const std::string &sysfs_bdi_root,
   return primary;
 }
 
-std::mutex g_bdi_thread_mu;
-std::condition_variable g_bdi_thread_cv;
-bool g_bdi_cancel = false;
-std::thread g_bdi_thread;
+struct BdiTimerEntry {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool cancel = false;
+  std::thread th;
+};
+std::mutex g_bdi_map_mu;
+std::map<std::string, std::shared_ptr<BdiTimerEntry>> g_bdi_timers;
 
 }  // namespace
 
@@ -249,9 +258,11 @@ FuseBdiTuningResult apply_fuse_bdi_tuning(const std::string &mountpoint,
     res.dev_major = override_major;
     res.dev_minor = override_minor;
   } else {
+    // P63 (G63-P0-08): NEVER allow ::stat() fallback on a live/hung FUSE
+    // mountpoint (risks AA self-deadlock or tuning host tmpfs/overlayfs BDI!).
     res.resolved_dev = resolve_mount_dev_major_minor_impl(
         mountpoint, &res.dev_major, &res.dev_minor, mountinfo_path,
-        /*allow_stat_fallback=*/true, &resolved_fstype);
+        /*allow_stat_fallback=*/false, &resolved_fstype);
   }
   if (!res.resolved_dev) {
     res.error = "failed to resolve device major:minor for mountpoint " +
@@ -331,15 +342,24 @@ FuseBdiTuningResult apply_fuse_bdi_tuning(const std::string &mountpoint,
 }
 
 void cancel_post_init_fuse_bdi_tuning() {
-  std::thread to_join;
+  std::vector<std::shared_ptr<BdiTimerEntry>> entries;
   {
-    std::lock_guard<std::mutex> lk(g_bdi_thread_mu);
-    g_bdi_cancel = true;
-    to_join = std::move(g_bdi_thread);
+    std::lock_guard<std::mutex> lk(g_bdi_map_mu);
+    for (auto &kv : g_bdi_timers) {
+      entries.push_back(std::move(kv.second));
+    }
+    g_bdi_timers.clear();
   }
-  g_bdi_thread_cv.notify_all();
-  if (to_join.joinable()) {
-    to_join.join();
+  for (auto &e : entries) {
+    if (!e) continue;
+    {
+      std::lock_guard<std::mutex> elk(e->mu);
+      e->cancel = true;
+    }
+    e->cv.notify_all();
+    if (e->th.joinable() && e->th.get_id() != std::this_thread::get_id()) {
+      e->th.join();
+    }
   }
 }
 
@@ -355,16 +375,35 @@ void schedule_post_init_fuse_bdi_tuning(std::string mountpoint,
     return;
   }
 
-  cancel_post_init_fuse_bdi_tuning();
+  // P54 (P1-27): Per-mountpoint BDI timer entry so mounting B within 250ms of
+  // mounting A NEVER cancels A's pending sysfs BDI tuning!
+  std::shared_ptr<BdiTimerEntry> prev;
+  auto entry = std::make_shared<BdiTimerEntry>();
+  {
+    std::lock_guard<std::mutex> lk(g_bdi_map_mu);
+    auto it = g_bdi_timers.find(mountpoint);
+    if (it != g_bdi_timers.end()) {
+      prev = std::move(it->second);
+    }
+    g_bdi_timers[mountpoint] = entry;
+  }
+  if (prev) {
+    {
+      std::lock_guard<std::mutex> plk(prev->mu);
+      prev->cancel = true;
+    }
+    prev->cv.notify_all();
+    if (prev->th.joinable() && prev->th.get_id() != std::this_thread::get_id()) {
+      prev->th.join();
+    }
+  }
 
-  std::lock_guard<std::mutex> lk(g_bdi_thread_mu);
-  g_bdi_cancel = false;
-  g_bdi_thread = std::thread([mountpoint = std::move(mountpoint), cfg,
-                              initial_delay_ms]() {
-    auto wait_cancelable = [](uint32_t ms) -> bool {
-      std::unique_lock<std::mutex> ul(g_bdi_thread_mu);
-      return g_bdi_thread_cv.wait_for(ul, std::chrono::milliseconds(ms),
-                                      [] { return g_bdi_cancel; });
+  entry->th = std::thread([entry, mountpoint = std::move(mountpoint), cfg,
+                           initial_delay_ms]() {
+    auto wait_cancelable = [&](uint32_t ms) -> bool {
+      std::unique_lock<std::mutex> ul(entry->mu);
+      return entry->cv.wait_for(ul, std::chrono::milliseconds(ms),
+                                [&] { return entry->cancel; });
     };
 
     if (wait_cancelable(initial_delay_ms)) return;

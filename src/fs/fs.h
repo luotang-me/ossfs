@@ -133,6 +133,8 @@
     }                                                             \
   } while (0)
 
+struct fsx_dir_state_info;
+
 namespace OssFileSystem {
 
 namespace clouddrive {
@@ -370,6 +372,7 @@ class OssFs : public IFileSystemFuseLL {
                 off_t off) override;
   ssize_t write_buf(uint64_t nodeid, void *fh, struct fuse_bufvec *bufv,
                     off_t off) override;
+  bool handles_write_kill_priv() const override { return true; }
   ssize_t write_with_kill_priv(uint64_t nodeid, void *fh, const char *buf,
                                size_t size, off_t off,
                                bool kill_priv) override;
@@ -407,8 +410,20 @@ class OssFs : public IFileSystemFuseLL {
   int mknod(uint64_t parent, std::string_view name, mode_t mode, uid_t uid,
             gid_t gid, uint64_t *nodeid, struct stat *stbuf,
             dev_t rdev = 0) override;
+  // G71-P1-07: Overload accepting raw FUSE mode + caller umask so default ACL
+  // inheritance and conditional umask masking follow POSIX.1e semantics.
+  int mknod(uint64_t parent, std::string_view name, mode_t mode, uid_t uid,
+            gid_t gid, uint64_t *nodeid, struct stat *stbuf, dev_t rdev,
+            mode_t umask, bool apply_umask = true);
+
+  // G71-P0-25: Populate FSX_IOC_GET_DIR_STATE info from live directory inode.
+  int get_dir_state(uint64_t nodeid, struct ::fsx_dir_state_info *out);
 
   int flock(uint64_t nodeid, void *fh, int op, uint64_t lock_owner) override;
+  int getlk(uint64_t nodeid, void *fh, struct flock *lock,
+            uint64_t lock_owner) override;
+  int setlk(uint64_t nodeid, void *fh, const struct flock *lock, bool sleep,
+            uint64_t lock_owner) override;
 
   int setxattr(uint64_t nodeid, const char *name, const char *value,
                size_t size, int flags) override;
@@ -438,6 +453,15 @@ class OssFs : public IFileSystemFuseLL {
 
   bool is_cloud_drive_mode() const {
     return get_backend_type() == IObjStore::StorageBackend::kCloudDrive;
+  }
+
+  bool is_ssec_encrypted() const {
+    if (!bg_vcpu_env_.bg_obj_store_env ||
+        bg_vcpu_env_.bg_obj_store_env->obj_stores.empty() ||
+        bg_vcpu_env_.bg_obj_store_env->obj_stores[0] == nullptr) {
+      return false;
+    }
+    return bg_vcpu_env_.bg_obj_store_env->obj_stores[0]->is_ssec_encrypted();
   }
 
   bool bypass_executor() const {
@@ -546,6 +570,14 @@ class OssFs : public IFileSystemFuseLL {
     bool has_retained_meta = false;
     std::string retained_symlink_target;
     std::vector<std::pair<std::string, std::string>> retained_xattrs;
+    // P68 (G63-P1-18): Full inode fidelity across live upgrade/migration.
+    uint32_t nlink = 0;
+    uint64_t rdev = 0;
+    int64_t atime_sec = 0;
+    int64_t atime_nsec = 0;
+    int64_t ctime_sec = 0;
+    int64_t ctime_nsec = 0;
+    std::string promoted_hidden_path;
   };
   void export_upgrade_inodes(std::vector<UpgradeInodeSnapshot> *out_inodes,
                              uint64_t *out_next_nodeid);
@@ -564,7 +596,7 @@ class OssFs : public IFileSystemFuseLL {
     return dir_name_cache_negative_hits_.load(std::memory_order_relaxed);
   }
   const MountHiddenNamespace &hidden_namespace() const;
-  void set_shutdown_requests_drained(bool drained) {
+  void set_shutdown_requests_drained(bool drained) override {
     shutdown_caller_requests_drained_.store(drained, std::memory_order_release);
   }
   bool shutdown_requests_drained() const {
@@ -720,8 +752,10 @@ class OssFs : public IFileSystemFuseLL {
 
  private:
   uint64_t allocate_nodeid();
-  bool reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
-                            NodeBudgetReservation *res_out);
+  bool reserve_inode_budget(
+      NodeAdmissionClass cls, size_t name_len, NodeBudgetReservation *res_out,
+      std::unique_lock<std::shared_mutex> *held_parent_lock = nullptr,
+      bool *parent_relocked_out = nullptr, bool allow_wait = true);
   bool ensure_hidden_namespace_dir_ready();
 
   void add_new_inode_to_global_map(Inode *inode,
@@ -779,10 +813,10 @@ class OssFs : public IFileSystemFuseLL {
                                 const CompactEtag &remote_etag,
                                 const AttrFetchToken *fetch_tok = nullptr,
                                 uint64_t pre_name_epoch = 0);
-  int lookup_create_new_inode(DirInode *parent_inode, std::string_view name,
-                              const CompactEtag &etag,
-                              const uint64_t allocated_nodeid,
-                              struct stat *stbuf, time_t *attr_time);
+  int lookup_create_new_inode(
+      DirInode *parent_inode, std::string_view name, const CompactEtag &etag,
+      const uint64_t allocated_nodeid, struct stat *stbuf, time_t *attr_time,
+      std::unique_lock<std::shared_mutex> *held_parent_lock = nullptr);
   int lookup_with_inode_ref(DirInode *parent_inode, std::string_view name,
                             const std::string &full_path,
                             bool with_write_path_lock, Inode *wlocked_inode,
@@ -791,7 +825,8 @@ class OssFs : public IFileSystemFuseLL {
   int create_internal(uint64_t parent, std::string_view name, int flags,
                       uint64_t *nodeid, struct stat *stbuf, void **fh,
                       InodeType type, std::string_view link, mode_t mode,
-                      uid_t uid, gid_t gid);
+                      uid_t uid, gid_t gid, mode_t umask = 0,
+                      bool apply_umask_if_no_acl = false);
 
   // readdir related
   void construct_inodes_if_needed(DirInode *parent_inode, OssDirHandle *dh);
@@ -1022,6 +1057,7 @@ class OssFs : public IFileSystemFuseLL {
     int cfd = -1;
     off_t coff = 0;
     size_t len = 0;
+    off_t inval_len = 0;
     uint64_t expected_object_epoch = 0;
     bool is_inval = false;
     bool is_prune = false;
@@ -1214,6 +1250,16 @@ class OssFs : public IFileSystemFuseLL {
   std::mutex notify_store_mu_;
   std::condition_variable notify_store_cv_;
   std::deque<NotifyStoreTask> notify_store_queue_;
+  // G71-P1-11: High-priority coalescing non-droppable kernel invalidation queue
+  // (separate from speculative notify_store queue so remote-overwrite page
+  // cache invalidations are never dropped under saturation).
+  struct PendingInvalState {
+    off_t off = 0;
+    off_t len = 0;
+    uint8_t retries = 0;
+  };
+  std::unordered_map<uint64_t, PendingInvalState> pending_inval_inodes_;
+  std::deque<uint64_t> pending_inval_order_;
   bool notify_store_stop_ = false;
   std::atomic<bool> async_prune_pending_{false};
   std::thread *notify_store_th_ = nullptr;
@@ -1297,7 +1343,9 @@ class OssFs : public IFileSystemFuseLL {
   std::unique_ptr<Subsystems> sub_;
   std::atomic<bool> hidden_ns_dir_ready_{false};
   std::atomic<bool> unlink_journal_replayed_{false};
-  std::atomic<bool> shutdown_caller_requests_drained_{true};
+  // G71-P0-07: Fail-closed default so ungraceful exits or smooth-upgrade
+  // handoffs never sweep live hidden objects until caller drains explicitly.
+  std::atomic<bool> shutdown_caller_requests_drained_{false};
   std::mutex overwrite_retention_res_mu_;
   size_t overwrite_retention_reserved_ = 0;
   uint64_t preupload_mount_id_ = IdlePreuploadScheduler::next_mount_id();

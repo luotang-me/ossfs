@@ -88,7 +88,9 @@ int main(int argc, char **arg) {
   ::testing::InitGoogleTest(&argc, arg);
 
   std::string config_file = extract_config_file(argc, arg);
-  gflags::SetCommandLineOption("flagfile", config_file.c_str());
+  if (!config_file.empty() && ::access(config_file.c_str(), R_OK) == 0) {
+    gflags::SetCommandLineOption("flagfile", config_file.c_str());
+  }
   gflags::ParseCommandLineFlags(&argc, &arg, true);
 
   std::atomic<bool> stopped = {false};

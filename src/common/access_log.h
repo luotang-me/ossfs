@@ -202,6 +202,17 @@ class FuseAccessLog {
     int32_t err = 0;
     std::string name;  // Optional entry/path name (sanitized for non-UTF8)
     AccessLogStageBreakdown stages;
+    // P70 (G63-P2-03): Extended v2 telemetry fields.
+    uint64_t req_id = 0;
+    uint32_t pid = 0;
+    uint32_t uid = 0;
+    uint64_t fh = 0;
+    uint64_t offset = 0;
+    uint64_t cache_hit_bytes = 0;
+    uint64_t qos_queue_us = 0;
+    int32_t http_status = 0;
+    std::string sdk_sub_stage;
+    std::string request_id;
   };
 
   ~FuseAccessLog() { disable_async_file_sink(); }
@@ -443,11 +454,32 @@ class FuseAccessLog {
                     to_hex_lower(r.name) + "\"";
       }
     }
+    std::string ext;
+    if (r.req_id != 0) ext += ",\"req_id\":" + std::to_string(r.req_id);
+    if (r.pid != 0) ext += ",\"pid\":" + std::to_string(r.pid);
+    if (r.uid != 0) ext += ",\"uid\":" + std::to_string(r.uid);
+    if (r.fh != 0) ext += ",\"fh\":" + std::to_string(r.fh);
+    if (r.offset != 0) ext += ",\"offset\":" + std::to_string(r.offset);
+    if (r.cache_hit_bytes != 0) {
+      ext += ",\"cache_hit_bytes\":" + std::to_string(r.cache_hit_bytes);
+    }
+    if (r.qos_queue_us != 0) {
+      ext += ",\"qos_queue_us\":" + std::to_string(r.qos_queue_us);
+    }
+    if (r.http_status != 0) {
+      ext += ",\"http_status\":" + std::to_string(r.http_status);
+    }
+    if (!r.sdk_sub_stage.empty()) {
+      ext += ",\"sdk_sub_stage\":\"" + r.sdk_sub_stage + "\"";
+    }
+    if (!r.request_id.empty()) {
+      ext += ",\"request_id\":\"" + r.request_id + "\"";
+    }
     return "{\"v\":2,\"ts_us\":" + std::to_string(r.ts_us) + ",\"op\":\"" +
            fuse_op_name(r.op) + "\",\"ino\":" + std::to_string(r.ino) +
            name_part + ",\"size\":" + std::to_string(r.size) +
            ",\"latency_us\":" + std::to_string(r.latency_us) + ",\"err\":" +
-           std::to_string(r.err) + ",\"stages\":{\"queue_us\":" +
+           std::to_string(r.err) + ext + ",\"stages\":{\"queue_us\":" +
            std::to_string(r.stages.queue_us) + ",\"cache_us\":" +
            std::to_string(r.stages.cache_us) + ",\"prefetch_us\":" +
            std::to_string(r.stages.prefetch_us) + ",\"rpc_us\":" +

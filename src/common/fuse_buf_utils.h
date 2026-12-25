@@ -25,9 +25,18 @@
 #include "common/macros.h"
 
 inline size_t fuse_bufv_size(const struct fuse_bufvec *bufv) {
+  if (bufv == nullptr || bufv->idx >= bufv->count) return 0;
   size_t size = 0;
-  for (size_t i = 0; i < bufv->count; i++) {
-    size += bufv->buf[i].size;
+  for (size_t i = bufv->idx; i < bufv->count; i++) {
+    size_t seg = bufv->buf[i].size;
+    if (i == bufv->idx) {
+      if (bufv->off >= seg) continue;
+      seg -= bufv->off;
+    }
+    if (seg > static_cast<size_t>(-1) - size) {
+      return static_cast<size_t>(-1);
+    }
+    size += seg;
   }
   return size;
 }

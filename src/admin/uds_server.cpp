@@ -17,7 +17,9 @@
 #include "uds_server.h"
 
 #include <dirent.h>
+#include <photon/io/fd-events.h>
 #include <photon/net/http/client.h>
+#include <photon/photon.h>
 #include <photon/thread/thread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -34,168 +36,66 @@
 
 #include "common/logger.h"
 #include "common/utils.h"
+#include "metric/metrics_server.h"
 
 namespace OssFileSystem {
 namespace Admin {
 
-ControlAdmissionGate &ControlAdmissionGate::global() {
-  static ControlAdmissionGate gate;
-  return gate;
+namespace {
+
+bool photon_cooperative_sleep_us(uint64_t us) {
+  if (photon::CURRENT != nullptr) {
+    photon::thread_usleep(us);
+    return true;
+  }
+  return false;
 }
 
-bool ControlAdmissionGate::is_exempt_endpoint(
-    std::string_view endpoint_or_action) {
-  auto q = endpoint_or_action.find('?');
-  if (q != std::string_view::npos) {
-    endpoint_or_action = endpoint_or_action.substr(0, q);
+struct PhotonAdmissionHookRegistrar {
+  PhotonAdmissionHookRegistrar() {
+    ControlAdmissionGate::register_cooperative_sleep_hook(
+        &photon_cooperative_sleep_us);
   }
-  return endpoint_or_action == "/metrics" ||
-         endpoint_or_action == "/healthz" ||
-         endpoint_or_action == "/readyz" ||
-         endpoint_or_action == "cd-status" ||
-         endpoint_or_action == "ping";
+};
+static PhotonAdmissionHookRegistrar g_photon_admission_hook_registrar;
+
+std::mutex &uds_metrics_cb_mu() {
+  static std::mutex mu;
+  return mu;
 }
 
-int ControlAdmissionGate::errno_to_http_status(int rc) {
-  if (rc == 0) return 200;
-  if (rc == -EBUSY) return 409;
-  if (rc == -EAGAIN) return 429;
-  if (rc == -ESHUTDOWN) return 503;
-  return 500;
+std::function<std::string()> &uds_metrics_cb_storage() {
+  static std::function<std::string()> cb;
+  return cb;
 }
 
-void ControlAdmissionGate::set_max_inflight(size_t max_inflight) {
-  std::lock_guard<std::mutex> lk(mu_);
-  max_inflight_ = (max_inflight > 0) ? max_inflight : 1;
-}
-
-size_t ControlAdmissionGate::max_inflight() const {
-  std::lock_guard<std::mutex> lk(mu_);
-  return max_inflight_;
-}
-
-int ControlAdmissionGate::try_acquire(std::string_view endpoint_or_action,
-                                      std::string_view mount_key, bool mutating,
-                                      Lease *lease_out) {
-  if (lease_out) lease_out->release();
-  std::lock_guard<std::mutex> lk(mu_);
-  if (is_exempt_endpoint(endpoint_or_action)) {
-    ++exempt_total_;
-    if (lease_out) {
-      *lease_out = Lease(this, std::string(), false, false);
-    }
-    return 0;
-  }
-  if (fenced_ && mutating) {
-    ++rejected_fenced_total_;
-    return -ESHUTDOWN;
-  }
-  if (active_inflight_ >= max_inflight_) {
-    ++rejected_inflight_total_;
-    return -EAGAIN;
-  }
-  std::string mkey(mount_key);
-  if (mutating && !mkey.empty()) {
-    if (inflight_mounts_.count(mkey) != 0) {
-      ++rejected_busy_total_;
-      return -EBUSY;
-    }
-    inflight_mounts_.insert(mkey);
-  }
-  ++active_inflight_;
-  if (mutating) ++active_mutating_;
-  ++admitted_total_;
-  if (lease_out) {
-    *lease_out = Lease(this, std::move(mkey), mutating, true);
-  }
-  return 0;
-}
-
-void ControlAdmissionGate::release_lease(const std::string &mount_key,
-                                         bool mutating, bool counted_inflight) {
-  if (!counted_inflight) return;
-  bool should_notify = false;
+std::string collect_uds_metrics_body(
+    const std::function<std::string(std::string_view, std::string_view)>
+        &process) {
+  std::function<std::string()> cb;
   {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (active_inflight_ > 0) --active_inflight_;
-    if (mutating) {
-      if (active_mutating_ > 0) --active_mutating_;
-      if (!mount_key.empty()) inflight_mounts_.erase(mount_key);
-    }
-    should_notify = (active_inflight_ == 0 || active_mutating_ == 0);
+    std::lock_guard<std::mutex> lk(uds_metrics_cb_mu());
+    cb = uds_metrics_cb_storage();
   }
-  if (should_notify) {
-    drain_cv_.notify_all();
+  if (cb) {
+    return cb();
   }
-}
-
-void ControlAdmissionGate::fence() {
-  std::lock_guard<std::mutex> lk(mu_);
-  fenced_ = true;
-}
-
-void ControlAdmissionGate::unfence() {
-  std::lock_guard<std::mutex> lk(mu_);
-  fenced_ = false;
-}
-
-bool ControlAdmissionGate::is_fenced() const {
-  std::lock_guard<std::mutex> lk(mu_);
-  return fenced_;
-}
-
-bool ControlAdmissionGate::wait_drained(uint64_t timeout_ms) {
-  const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(timeout_ms);
-  std::unique_lock<std::mutex> lk(mu_);
-  while (active_inflight_ > 0 || active_mutating_ > 0) {
-    if (timeout_ms == 0) return false;
-    auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) return false;
-    if (photon::CURRENT != nullptr) {
-      uint64_t rem_us = static_cast<uint64_t>(
-          std::chrono::duration_cast<std::chrono::microseconds>(deadline - now)
-              .count());
-      uint64_t sleep_us = std::min<uint64_t>(rem_us, 1000ULL);
-      lk.unlock();
-      photon::thread_usleep(std::max<uint64_t>(1ULL, sleep_us));
-      lk.lock();
-    } else {
-      drain_cv_.wait_until(lk, deadline, [this]() {
-        return active_inflight_ == 0 && active_mutating_ == 0;
-      });
+  if (process) {
+    std::string body = process("metrics", "");
+    if (!body.empty() && body.rfind("Invalid", 0) != 0 &&
+        body.rfind("Unknown", 0) != 0 && body.rfind("ERROR", 0) != 0 &&
+        body.find("\"error\":\"unknown") == std::string::npos) {
+      return body;
     }
   }
-  return true;
+  return Metric::format_prometheus_metrics_cached(1000);
 }
 
-ControlAdmissionGate::Stats ControlAdmissionGate::stats() const {
-  std::lock_guard<std::mutex> lk(mu_);
-  Stats s;
-  s.active_inflight = active_inflight_;
-  s.active_mutating = active_mutating_;
-  s.max_inflight = max_inflight_;
-  s.fenced = fenced_;
-  s.admitted_total = admitted_total_;
-  s.exempt_total = exempt_total_;
-  s.rejected_busy_total = rejected_busy_total_;
-  s.rejected_inflight_total = rejected_inflight_total_;
-  s.rejected_fenced_total = rejected_fenced_total_;
-  return s;
-}
+}  // namespace
 
-void ControlAdmissionGate::reset_for_test() {
-  std::lock_guard<std::mutex> lk(mu_);
-  max_inflight_ = kDefaultMaxInflight;
-  active_inflight_ = 0;
-  active_mutating_ = 0;
-  fenced_ = false;
-  inflight_mounts_.clear();
-  admitted_total_ = 0;
-  exempt_total_ = 0;
-  rejected_busy_total_ = 0;
-  rejected_inflight_total_ = 0;
-  rejected_fenced_total_ = 0;
+void set_uds_metrics_callback(std::function<std::string()> cb) {
+  std::lock_guard<std::mutex> lk(uds_metrics_cb_mu());
+  uds_metrics_cb_storage() = std::move(cb);
 }
 
 namespace {
@@ -440,156 +340,369 @@ static int uds_connection_handler(UdsHandlerContext *ctx,
   }
 #endif
 
-  // P33-21: Dual-protocol UDS framing auto-detection!
-  //   - If first byte is ASCII digit ('0'..'9'): 10-byte NUL-padded length
-  //     prefix + `action,param` (legacy `ossfs2 stats/warmup/dump-status`).
-  //   - If first byte is ASCII letter ('A'..'Z'|'a'..'z'): strictly printable
-  //     newline-terminated `action [param...]\n` (unified with `ossfs2 admin`,
-  //     `sysinfo_collector.sh`, `inject_ctl_fault.sh`). Any embedded NUL,
-  //     control byte, non-alpha prefix (e.g. `-5`), or EOF without `\n` fails
-  //     closed!
-  char first = 0;
-  if (!recv_exact(sock, &first, 1)) return -1;
+  // P33-21 + P58 (N-P0-26): Persistent keep-alive multi-frame UDS loop (up to
+  // 64 sequential framed requests per connection with bounded idle timeout) so
+  // PersistentUdsConn genuinely reuses live UDS sockets across rapid RPCs!
+  constexpr int kMaxRequestsPerUdsConn = 64;
+  constexpr uint64_t kUdsKeepAliveIdleUs = 5ULL * 1000 * 1000;
+  for (int req_idx = 0; req_idx < kMaxRequestsPerUdsConn; ++req_idx) {
+    if (ctx->stopping.load(std::memory_order_acquire)) break;
+    sock->timeout(req_idx == 0 ? kUdsIoTimeoutUs : kUdsKeepAliveIdleUs);
 
-  const bool is_digit_prefix = (first >= '0' && first <= '9');
-  const bool is_alpha_prefix =
-      (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z');
-  if (!is_digit_prefix && !is_alpha_prefix) return -1;
-  bool line_protocol = is_alpha_prefix;
-  std::string input;
-  if (!line_protocol) {
-    char length_buf[kUdsMessageLengthSize + 1] = {0};
-    length_buf[0] = first;
-    if (!recv_exact(sock, length_buf + 1, kUdsMessageLengthSize - 1)) {
-      return -1;
+    char first = 0;
+    if (!recv_exact(sock, &first, 1)) {
+      return (req_idx == 0) ? -1 : 0;
     }
-    size_t digits = 0;
-    while (digits < kUdsMessageLengthSize && length_buf[digits] != '\0') {
-      if (length_buf[digits] < '0' || length_buf[digits] > '9') return -1;
-      ++digits;
-    }
-    if (digits == 0) return -1;
-    char *endp = nullptr;
-    errno = 0;
-    unsigned long long parsed = std::strtoull(length_buf, &endp, 10);
-    if (errno != 0 || endp != length_buf + digits ||
-        parsed == 0 || parsed > kMaxUdsRequestBytes) {
-      return -1;
-    }
-    size_t remaining = static_cast<size_t>(parsed);
-    input.reserve(remaining);
-    char buf[kUdsRecvSize];
-    while (remaining > 0) {
-      size_t want = std::min<size_t>(kUdsRecvSize, remaining);
-      ssize_t recv_size = sock->recv(buf, want);
-      if (recv_size <= 0) return -1;
-      input.append(buf, static_cast<size_t>(recv_size));
-      remaining -= static_cast<size_t>(recv_size);
-    }
-  } else {
-    input.push_back(first);
-    bool got_newline = false;
-    while (input.size() < kMaxUdsRequestBytes) {
-      char ch = 0;
-      ssize_t n = sock->recv(&ch, 1);
-      if (n <= 0) return -1;  // Reject truncated / non-newline-terminated probe
-      if (ch == '\n') {
-        got_newline = true;
-        break;
-      }
-      if (ch == '\r') continue;
-      const unsigned char uc = static_cast<unsigned char>(ch);
-      if (uc == 0 || (uc < 0x20 && uc != '\t') || uc == 0x7f) {
-        return -1;  // Reject NUL / binary / control injection
-      }
-      input.push_back(ch);
-    }
-    if (!got_newline) return -1;
-    while (!input.empty() && (input.back() == ' ' || input.back() == '\t')) {
-      input.pop_back();
-    }
-    if (input.empty()) return -1;
-  }
 
-  std::string_view input_view = input;
-  std::string_view action, param;
-  if (!line_protocol) {
-    auto pos = input.find(',');
-    if (pos == std::string::npos) {
-      action = input_view;
+    const bool is_digit_prefix = (first >= '0' && first <= '9');
+    const bool is_alpha_prefix =
+        (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z');
+    if (!is_digit_prefix && !is_alpha_prefix) return -1;
+    bool line_protocol = is_alpha_prefix;
+    std::string input;
+    if (!line_protocol) {
+      char length_buf[kUdsMessageLengthSize + 1] = {0};
+      length_buf[0] = first;
+      if (!recv_exact(sock, length_buf + 1, kUdsMessageLengthSize - 1)) {
+        return -1;
+      }
+      size_t digits = 0;
+      while (digits < kUdsMessageLengthSize && length_buf[digits] != '\0') {
+        if (length_buf[digits] < '0' || length_buf[digits] > '9') return -1;
+        ++digits;
+      }
+      if (digits == 0) return -1;
+      char *endp = nullptr;
+      errno = 0;
+      unsigned long long parsed = std::strtoull(length_buf, &endp, 10);
+      if (errno != 0 || endp != length_buf + digits ||
+          parsed == 0 || parsed > kMaxUdsRequestBytes) {
+        return -1;
+      }
+      size_t remaining = static_cast<size_t>(parsed);
+      input.reserve(remaining);
+      char buf[kUdsRecvSize];
+      while (remaining > 0) {
+        size_t want = std::min<size_t>(kUdsRecvSize, remaining);
+        ssize_t recv_size = sock->recv(buf, want);
+        if (recv_size <= 0) return -1;
+        input.append(buf, static_cast<size_t>(recv_size));
+        remaining -= static_cast<size_t>(recv_size);
+      }
     } else {
-      action = input_view.substr(0, pos);
-      param = input_view.substr(pos + 1, input.size() - pos - 1);
-    }
-  } else {
-    auto pos = input.find_first_of(" \t,");
-    if (pos == std::string::npos) {
-      action = input_view;
-    } else {
-      action = input_view.substr(0, pos);
-      size_t pstart = input.find_first_not_of(" \t", pos + 1);
-      if (pstart != std::string::npos) {
-        param = input_view.substr(pstart);
+      input.push_back(first);
+      bool got_newline = false;
+      while (input.size() < kMaxUdsRequestBytes) {
+        char ch = 0;
+        ssize_t n = sock->recv(&ch, 1);
+        if (n <= 0) return -1;
+        if (ch == '\n') {
+          got_newline = true;
+          break;
+        }
+        if (ch == '\r') continue;
+        const unsigned char uc = static_cast<unsigned char>(ch);
+        if (uc == 0 || (uc < 0x20 && uc != '\t') || uc == 0x7f) {
+          return -1;
+        }
+        input.push_back(ch);
+      }
+      if (!got_newline) return -1;
+      while (!input.empty() && (input.back() == ' ' || input.back() == '\t')) {
+        input.pop_back();
+      }
+      if (input.empty()) return -1;
+
+      // P74 (G71-P0-27): Native HTTP/1.1 GET detection on Admin::UdsServer so
+      // `DaemonMonitor::aggregate_prometheus_scrapes()` (`GET /metrics`) works
+      // seamlessly over standard daemon UDS sockets alongside line-protocol!
+      if (input.rfind("GET /metrics", 0) == 0 ||
+          input.rfind("GET /healthz", 0) == 0 ||
+          input.rfind("GET /readyz", 0) == 0) {
+        // Drain remaining HTTP request headers until blank line (bounded 16 KiB).
+        size_t hdr_bytes = 0;
+        std::string hdr_line;
+        while (hdr_bytes < 16384) {
+          char ch = 0;
+          ssize_t n = sock->recv(&ch, 1);
+          if (n <= 0) break;
+          ++hdr_bytes;
+          if (ch == '\r') continue;
+          if (ch == '\n') {
+            if (hdr_line.empty()) break;
+            hdr_line.clear();
+          } else {
+            hdr_line.push_back(ch);
+          }
+        }
+        int status = 200;
+        const char *reason = "OK";
+        std::string content_type = "text/plain; version=0.0.4; charset=utf-8";
+        std::string body;
+        if (input.rfind("GET /metrics", 0) == 0) {
+          body = collect_uds_metrics_body(ctx->process);
+        } else if (input.rfind("GET /healthz", 0) == 0) {
+          content_type = "application/json";
+          body = "{\"status\":\"ok\"}\n";
+        } else {
+          content_type = "application/json";
+          if (Metric::is_service_ready()) {
+            body = "{\"status\":\"ready\"}\n";
+          } else {
+            status = 503;
+            reason = "Service Unavailable";
+            body = "{\"status\":\"not_ready\"}\n";
+          }
+        }
+        std::ostringstream hss;
+        hss << "HTTP/1.1 " << status << " " << reason
+            << "\r\nContent-Type: " << content_type
+            << "\r\nContent-Length: " << body.size()
+            << "\r\nConnection: close\r\n\r\n"
+            << body;
+        std::string wire = hss.str();
+        return send_exact(sock, wire.data(), wire.size()) ? 0 : -1;
       }
     }
-  }
 
-  sock->timeout(compute_uds_read_timeout_us(action));
-  bool is_mutating = false;
-  std::string mount_key;
-  classify_uds_control_op(action, param, &is_mutating, &mount_key);
-  ControlAdmissionGate::Lease admission_lease;
-  int admit_rc = ControlAdmissionGate::global().try_acquire(
-      action, mount_key, is_mutating, &admission_lease);
-  std::string output;
-  if (admit_rc != 0) {
-    const int http_st = ControlAdmissionGate::errno_to_http_status(admit_rc);
-    const char *reason = (admit_rc == -EBUSY)
-                             ? "mount busy"
-                             : ((admit_rc == -ESHUTDOWN)
-                                    ? "control plane fenced for upgrade"
-                                    : "control plane overloaded");
-    output = std::string("{\"ok\":false,\"error\":\"") + std::string(reason) +
-             "\",\"errno\":" + std::to_string(-admit_rc) +
-             ",\"http_status\":" + std::to_string(http_st) + "}";
-  } else {
-    output = ctx->process(action, param);
-  }
-  if (line_protocol) {
-    if (output.empty() || output.back() != '\n') output.push_back('\n');
-    (void)send_exact(sock, output.data(), output.size());
-  } else {
-    (void)send_message(sock, output);
+    std::string_view input_view = input;
+    std::string_view action, param;
+    if (!line_protocol) {
+      auto pos = input.find(',');
+      if (pos == std::string::npos) {
+        action = input_view;
+      } else {
+        action = input_view.substr(0, pos);
+        param = input_view.substr(pos + 1, input.size() - pos - 1);
+      }
+    } else {
+      auto pos = input.find_first_of(" \t,");
+      if (pos == std::string::npos) {
+        action = input_view;
+      } else {
+        action = input_view.substr(0, pos);
+        size_t pstart = input.find_first_not_of(" \t", pos + 1);
+        if (pstart != std::string::npos) {
+          param = input_view.substr(pstart);
+        }
+      }
+    }
+
+    sock->timeout(compute_uds_read_timeout_us(action));
+    bool is_mutating = false;
+    std::string mount_key;
+    classify_uds_control_op(action, param, &is_mutating, &mount_key);
+    ControlAdmissionGate::Lease admission_lease;
+    int admit_rc = ControlAdmissionGate::global().try_acquire(
+        action, mount_key, is_mutating, &admission_lease);
+    std::string output;
+    if (admit_rc != 0) {
+      const int http_st = ControlAdmissionGate::errno_to_http_status(admit_rc);
+      const char *reason = (admit_rc == -EBUSY)
+                               ? "mount busy"
+                               : ((admit_rc == -ESHUTDOWN)
+                                      ? "control plane fenced for upgrade"
+                                      : "control plane overloaded");
+      output = std::string("{\"ok\":false,\"error\":\"") + std::string(reason) +
+               "\",\"errno\":" + std::to_string(-admit_rc) +
+               ",\"http_status\":" + std::to_string(http_st) + "}";
+    } else if (line_protocol && action == "metrics") {
+      output = collect_uds_metrics_body(ctx->process);
+    } else {
+      output = ctx->process(action, param);
+    }
+    if (line_protocol) {
+      if (output.empty() || output.back() != '\n') output.push_back('\n');
+      if (!send_exact(sock, output.data(), output.size())) return -1;
+      // Line-protocol clients (nc/socat/python scripts) expect EOF after 1 reply.
+      return 0;
+    } else {
+      if (!send_message(sock, output)) return -1;
+    }
   }
   return 0;
 }
 
+// P53 (P1-17, ByteFuse utility.cc:683-799): Thread-local persistent UDS client
+// pool with `(st_dev, st_ino, st_ctim)` socket-inode generation verification.
+// Reuses live connections across rapid control RPCs, reconnects transparently
+// if the daemon restarted, and drops the connection (without blindly retrying
+// non-idempotent commands) if an I/O error occurs mid-RPC.
+struct PersistentUdsConn {
+  std::string path;
+  dev_t dev = 0;
+  ino_t ino = 0;
+  time_t ctime_sec = 0;
+  long ctime_nsec = 0;
+  photon::net::ISocketClient *client = nullptr;
+  photon::net::ISocketStream *stream = nullptr;
+  photon::vcpu_base *owner_vcpu = nullptr;
+
+  void reset() {
+    const bool photon_alive =
+        (photon::CURRENT != nullptr && photon::get_vcpu() != nullptr &&
+         photon::get_vcpu() == owner_vcpu &&
+         photon::get_vcpu()->master_event_engine != nullptr);
+    if (stream) {
+      if (photon_alive) {
+        delete stream;
+      }
+      stream = nullptr;
+    }
+    if (client) {
+      if (photon_alive) {
+        delete client;
+      }
+      client = nullptr;
+    }
+    owner_vcpu = nullptr;
+    path.clear();
+    dev = 0;
+    ino = 0;
+    ctime_sec = 0;
+    ctime_nsec = 0;
+  }
+  ~PersistentUdsConn() { reset(); }
+};
+
+// P63 (G63-P0-06): Checkout-based per-vCPU idle UDS connection pool so
+// concurrent Photon coroutines on the same OS thread NEVER interleave reads,
+// writes, or reset() on a shared ISocketStream* across cooperative yields.
+struct PersistentUdsPool {
+  static constexpr size_t kMaxIdleConns = 8;
+  std::vector<std::unique_ptr<PersistentUdsConn>> idle;
+  bool fini_hook_registered = false;
+
+  void on_photon_fini() {
+    fini_hook_registered = false;
+    idle.clear();
+  }
+
+  void ensure_fini_hook() {
+    if (!fini_hook_registered && photon::CURRENT != nullptr) {
+      fini_hook_registered = true;
+      photon::fini_hook({this, &PersistentUdsPool::on_photon_fini});
+    }
+  }
+
+  std::unique_ptr<PersistentUdsConn> checkout(const std::string &uds_path,
+                                              bool have_st,
+                                              const struct stat &st) {
+    photon::vcpu_base *cur_vcpu =
+        photon::CURRENT ? photon::get_vcpu() : nullptr;
+    for (auto it = idle.begin(); it != idle.end();) {
+      auto &c = *it;
+      const bool valid_vcpu =
+          c && c->stream != nullptr && c->owner_vcpu != nullptr &&
+          cur_vcpu != nullptr && c->owner_vcpu == cur_vcpu;
+      if (!valid_vcpu) {
+        it = idle.erase(it);
+        continue;
+      }
+      if (c->path == uds_path && have_st && c->dev == st.st_dev &&
+          c->ino == st.st_ino && c->ctime_sec == st.st_ctim.tv_sec &&
+          c->ctime_nsec == st.st_ctim.tv_nsec) {
+        auto out = std::move(c);
+        idle.erase(it);
+        return out;
+      }
+      ++it;
+    }
+    return nullptr;
+  }
+
+  void checkin(std::unique_ptr<PersistentUdsConn> conn) {
+    if (!conn || !conn->stream) return;
+    const bool photon_alive =
+        (photon::CURRENT != nullptr && photon::get_vcpu() != nullptr &&
+         photon::get_vcpu() == conn->owner_vcpu &&
+         photon::get_vcpu()->master_event_engine != nullptr);
+    if (!photon_alive) return;
+    ensure_fini_hook();
+    if (idle.size() >= kMaxIdleConns) {
+      idle.erase(idle.begin());
+    }
+    idle.push_back(std::move(conn));
+  }
+
+  ~PersistentUdsPool() { idle.clear(); }
+};
+
 void send_uds_request(const std::string &uds_path, const std::string &action,
                       const std::string &additional_param,
                       std::string &output) {
-  auto client = photon::net::new_uds_client();
-  if (client == nullptr) {
-    std::cerr << "Failed to new_uds_client" << std::endl;
+  // P55 (P2-08): Reject comma/newline smuggling in action token.
+  if (action.empty() || action.find(',') != std::string::npos ||
+      action.find('\n') != std::string::npos ||
+      action.find('\r') != std::string::npos) {
     return;
   }
-  DEFER(delete client);
   const uint64_t io_timeout_us = compute_uds_read_timeout_us(action);
-  client->timeout(kUdsIoTimeoutUs);
-  auto stream = client->connect(uds_path.c_str(), uds_path.size());
-  if (stream == nullptr) {
-    std::cerr << "Failed to connect to " << uds_path << std::endl;
-    return;
-  }
-  DEFER(delete stream);
-  stream->timeout(io_timeout_us);
+  thread_local PersistentUdsPool tl_pool;
 
+  auto open_fresh_conn = [&]() -> std::unique_ptr<PersistentUdsConn> {
+    struct stat cur_st {};
+    const bool cur_have_st = (::lstat(uds_path.c_str(), &cur_st) == 0);
+    auto *client = photon::net::new_uds_client();
+    if (client == nullptr) {
+      std::cerr << "Failed to new_uds_client" << std::endl;
+      return nullptr;
+    }
+    client->timeout(kUdsIoTimeoutUs);
+    auto *stream = client->connect(uds_path.c_str(), uds_path.size());
+    if (stream == nullptr) {
+      delete client;
+      std::cerr << "Failed to connect to " << uds_path << std::endl;
+      return nullptr;
+    }
+    auto c = std::make_unique<PersistentUdsConn>();
+    c->client = client;
+    c->stream = stream;
+    c->owner_vcpu = photon::CURRENT ? photon::get_vcpu() : nullptr;
+    c->path = uds_path;
+    if (cur_have_st) {
+      c->dev = cur_st.st_dev;
+      c->ino = cur_st.st_ino;
+      c->ctime_sec = cur_st.st_ctim.tv_sec;
+      c->ctime_nsec = cur_st.st_ctim.tv_nsec;
+    }
+    return c;
+  };
+
+  struct stat st {};
+  const bool have_st = (::lstat(uds_path.c_str(), &st) == 0);
+  auto conn = tl_pool.checkout(uds_path, have_st, st);
+  const bool reused = (conn != nullptr);
+  if (!conn) {
+    conn = open_fresh_conn();
+    if (!conn) return;
+  }
+  bool is_mut = false;
+  std::string mk;
+  classify_uds_control_op(action, additional_param, &is_mut, &mk);
+  const int max_attempts = (!is_mut && reused) ? 2 : 1;
   std::string sent_content = action + "," + additional_param;
-  if (!send_message(stream, sent_content)) {
+  for (int attempt = 0; attempt < max_attempts; ++attempt) {
+    if (attempt > 0) {
+      conn.reset();
+      conn = open_fresh_conn();
+      if (!conn) return;
+    }
+    conn->stream->timeout(io_timeout_us);
+    if (!send_message(conn->stream, sent_content)) {
+      conn.reset();
+      continue;
+    }
+    if (!recv_message(conn->stream, output, kMaxUdsResponseBytes,
+                      /*allow_empty=*/true)) {
+      conn.reset();
+      continue;
+    }
+    // P58 (N-P0-26) + P63 (G63-P0-06): Return exclusively owned connection to
+    // per-vCPU idle pool only after RPC completes cleanly.
+    tl_pool.checkin(std::move(conn));
     return;
   }
-
-  (void)recv_message(stream, output, kMaxUdsResponseBytes,
-                     /*allow_empty=*/true);
 }
 
 photon::net::ISocketServer *create_uds_server(

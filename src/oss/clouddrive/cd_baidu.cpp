@@ -2007,7 +2007,8 @@ ssize_t BaiduDriveApi::ranged_get(const DriveItem &item, std::string url,
     uint64_t drift_total = 0;
     std::string bad_reason;
     int vr = validate_range_response(resp, offset, size, item.size,
-                                     &drift_total, &bad_reason);
+                                     &drift_total, &bad_reason,
+                                     /*require_content_range_on_206=*/false);
     if (vr < 0) {
       LOG_ERROR("baidu invalid Range response for `: ` (status=`, off=`, len=`)",
                 redact_url(url), bad_reason, resp.status, offset, size);
@@ -2062,7 +2063,8 @@ int BaiduDriveApi::resolve_download_url(const DriveItem &item,
   uint64_t ddrift = 0;
   std::string dreason;
   int dvr = validate_range_response(resp, offset, size, item.size, &ddrift,
-                                    &dreason);
+                                    &dreason,
+                                    /*require_content_range_on_206=*/false);
   if (dvr < 0) {
     LOG_ERROR("baidu direct dlink invalid Range response for `: `",
               redact_url(dlink_url), dreason);

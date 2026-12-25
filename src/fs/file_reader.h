@@ -22,6 +22,7 @@
 #include "cache.h"
 #include "common/compact_etag.h"
 #include "common/filesystem.h"
+#include "common/p53_scaling_helpers.h"
 #include "file_prefetching.h"
 #include "test/class_declarations.h"
 
@@ -61,6 +62,10 @@ class OssReader : public IReader {
   void set_path(std::string_view path) override {
     path_ = path;
   }
+
+  // P58 (N-P1-04): Per-handle CAS-epoch isolated prefetch feedback so random
+  // seeks on one handle never poison sequential prefetch on sibling handles.
+  CompatiblePrefetchFeedback prefetch_feedback_;
 
  protected:
   FileInode *inode_ = nullptr;

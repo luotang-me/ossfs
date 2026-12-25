@@ -260,7 +260,15 @@ class FuseUringAsyncPool {
       return false;
     }
     for (auto &th : to_join) {
-      if (th.joinable()) th.join();
+      if (th.joinable()) {
+        // P55 (P3-07): Self-join guard prevents EDEADLK if stop_and_drain is
+        // invoked from inside a pool worker callback.
+        if (th.get_id() == std::this_thread::get_id()) {
+          th.detach();
+        } else {
+          th.join();
+        }
+      }
     }
     {
       std::lock_guard<std::mutex> lk(mu_);

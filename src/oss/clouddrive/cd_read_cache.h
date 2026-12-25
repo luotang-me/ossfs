@@ -225,7 +225,9 @@ class SparseReadCache {
   }
   bool write_prefetch_spill_block(const std::string &raw_key,
                                   uint64_t file_size, uint64_t block_idx,
-                                  const void *data, size_t len);
+                                  const void *data, size_t len,
+                                  const std::string &item_id = "");
+  void invalidate_spill_block(const std::string &raw_key, uint64_t block_idx);
   // P16-B2: Convenience adapter binding SharedPrefetchPool 60s idle RAM
   // demotion directly into this SparseReadCache's anonymous O_TMPFILE ring.
   bool spill_idle_prefetch_block(const std::string &path, uint64_t offset,
@@ -239,6 +241,11 @@ class SparseReadCache {
   }
   bool read_idle_prefetch_block(const std::string &path, uint64_t offset,
                                 std::string *data_out);
+  void invalidate_idle_prefetch_block(const std::string &path,
+                                      uint64_t offset) {
+    if (block_size_ == 0) return;
+    invalidate_spill_block(path, offset / block_size_);
+  }
   uint64_t otmpfile_spill_writes() const {
     return otmpfile_spill_writes_.load(std::memory_order_relaxed);
   }
@@ -300,6 +307,8 @@ class SparseReadCache {
     // Maps compressed block_idx -> on-disk compressed file size (header + payload).
     // Empty when entry is uncompressed (eligible for FUSE_PASSTHROUGH / bypass).
     std::unordered_map<uint64_t, uint32_t> comp_blocks;
+    // P64 (G63-P1-09): Per-block CRC32 checksums for cached blocks.
+    std::unordered_map<uint64_t, uint32_t> block_crcs;
     bool footer_pinned = false;
     bool verified = false;
     bool in_lru = false;
@@ -369,6 +378,11 @@ class SparseReadCache {
     auto it = invalidate_gen_.find(item_id);
     return it == invalidate_gen_.end() ? 0 : it->second;
   }
+  uint64_t get_key_invalidate_gen_locked(const std::string &key) const {
+    if (key.empty()) return 0;
+    auto it = key_invalidate_gen_.find(key);
+    return it == key_invalidate_gen_.end() ? 0 : it->second;
+  }
   void unpin_locked(const std::string &key, const std::string &item_id);
   void touch_entry_lru_locked(EntryMeta &e);
   void erase_entry_lru_locked(EntryMeta &e);
@@ -415,6 +429,7 @@ class SparseReadCache {
   std::unordered_map<std::string, uint32_t> pinned_;
   std::unordered_map<std::string, uint32_t> pinned_items_;
   std::unordered_map<std::string, uint64_t> invalidate_gen_;
+  std::unordered_map<std::string, uint64_t> key_invalidate_gen_;
   std::unordered_set<std::string> prefetching_;
   std::atomic<uint64_t> hits_{0};
   std::atomic<uint64_t> misses_{0};
@@ -424,8 +439,10 @@ class SparseReadCache {
   struct SpillSlot {
     std::string tag;
     std::string key;
+    std::string item_id;
     uint64_t file_size = 0;
     uint32_t valid_len = 0;
+    uint32_t crc32 = 0;
     uint64_t gen = 0;
   };
   struct SpillLoc {
@@ -433,17 +450,20 @@ class SparseReadCache {
     uint64_t gen = 0;
     uint64_t file_size = 0;
     uint32_t valid_len = 0;
+    uint32_t crc32 = 0;
   };
   ssize_t read_from_spill_to_iov(const std::string &scoped_key,
                                  uint64_t file_size, uint64_t offset,
                                  const struct iovec *iov, int iovcnt);
   void invalidate_spill_key(const std::string &scoped_key);
+  void invalidate_spill_item(const std::string &item_id);
   void clear_spill();
 
   int spill_fd_ = -1;
   uint32_t spill_slots_ = 0;
   std::mutex spill_mu_;
   uint64_t spill_cursor_ = 0;
+  uint64_t spill_inval_gen_ = 0;
   std::vector<SpillSlot> spill_ring_;
   std::unordered_map<std::string, SpillLoc> spill_map_;
   std::atomic<uint64_t> otmpfile_spill_writes_{0};

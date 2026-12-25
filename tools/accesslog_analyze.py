@@ -50,26 +50,46 @@ def percentile(sorted_vals: List[int], p: float) -> int:
     return sorted_vals[idx]
 
 
-def load_records(fp) -> List[Dict[str, Any]]:
-    raw = fp.read().strip()
-    if not raw:
-        return []
-    if raw.startswith("{") and "\n" not in raw:
-        obj = json.loads(raw)
-        if "records" in obj and isinstance(obj["records"], list):
-            return obj["records"]
-        return [obj]
-    records: List[Dict[str, Any]] = []
-    for line in raw.splitlines():
-        line = line.strip()
+def iter_records(fp):
+    """P78 (G71-P2-17): Stream AccessLogTrace JSONL v2 records line-by-line
+    without materializing the entire file string in RAM, while still handling
+    pretty-printed single-JSON dump objects."""
+    multiline_buf: List[str] = []
+    for raw_line in fp:
+        line = raw_line.strip()
         if not line:
             continue
-        obj = json.loads(line)
-        if "records" in obj and isinstance(obj["records"], list):
-            records.extend(obj["records"])
+        if multiline_buf:
+            multiline_buf.append(raw_line)
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            # Fall back to accumulating a multi-line JSON object (e.g. pretty-printed dump).
+            multiline_buf.append(raw_line)
+            continue
+        if isinstance(obj, dict) and "records" in obj and isinstance(obj["records"], list):
+            for rec in obj["records"]:
+                yield rec
+        elif isinstance(obj, list):
+            for rec in obj:
+                yield rec
         else:
-            records.append(obj)
-    return records
+            yield obj
+    if multiline_buf:
+        obj = json.loads("".join(multiline_buf))
+        if isinstance(obj, dict) and "records" in obj and isinstance(obj["records"], list):
+            for rec in obj["records"]:
+                yield rec
+        elif isinstance(obj, list):
+            for rec in obj:
+                yield rec
+        else:
+            yield obj
+
+
+def load_records(fp) -> List[Dict[str, Any]]:
+    return list(iter_records(fp))
 
 
 def _is_sequential_stream(items: List[Dict[str, Any]]) -> bool:
@@ -103,12 +123,32 @@ def _is_sequential_stream(items: List[Dict[str, Any]]) -> bool:
     return avg_sz >= 65536
 
 
-def classify_workload(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _is_expected_miss(rec: Dict[str, Any]) -> bool:
+    """P70 (G63-P1-28): Exclude expected negative lookup/xattr misses (ENOENT/ENODATA)
+    from error-rate & error-storm classification."""
+    err = abs(int(rec.get("err", 0)))
+    op = str(rec.get("op", "")).lower()
+    if err == 2 and op in ("lookup", "getattr", "getxattr", "open", "statx"):
+        return True
+    if err == 61 and op == "getxattr":
+        return True
+    return False
+
+
+def _is_counted_error(rec: Dict[str, Any], include_enoent: bool = False) -> bool:
+    if int(rec.get("err", 0)) == 0:
+        return False
+    if include_enoent:
+        return True
+    return not _is_expected_miss(rec)
+
+
+def classify_workload(records: List[Dict[str, Any]], include_enoent: bool = False) -> Dict[str, Any]:
     total = len(records)
     if total == 0:
         return {"class": "idle", "confidence": 1.0, "reason": "no records"}
 
-    errs = sum(1 for r in records if int(r.get("err", 0)) != 0)
+    errs = sum(1 for r in records if _is_counted_error(r, include_enoent=include_enoent))
     if (errs / total) >= 0.25:
         return {
             "class": "error_storm",
@@ -249,8 +289,11 @@ def reconstruct_paths(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def classify_io_kinds(records: List[Dict[str, Any]]) -> Dict[str, Dict[str, int]]:
-    """P36-1: Per-IO-kind operation & byte breakdown."""
+def classify_io_kinds(
+    records: List[Dict[str, Any]], include_enoent: bool = False
+) -> Dict[str, Dict[str, int]]:
+    """P36-1 + P78 (G71-P2-17): Per-IO-kind operation & byte breakdown with
+    consistent `_is_expected_miss()` error filtering."""
     kinds: Dict[str, Dict[str, int]] = {
         "read_data": {"ops": 0, "bytes": 0, "errors": 0},
         "write_data": {"ops": 0, "bytes": 0, "errors": 0},
@@ -261,7 +304,7 @@ def classify_io_kinds(records: List[Dict[str, Any]]) -> Dict[str, Dict[str, int]
     for r in records:
         op = str(r.get("op", "")).lower()
         sz = int(r.get("size", 0))
-        err = 1 if int(r.get("err", 0)) != 0 else 0
+        err = 1 if _is_counted_error(r, include_enoent=include_enoent) else 0
         if op in ("read", "pread", "copy_file_range"):
             bucket = "read_data"
         elif op in ("write", "pwrite", "flush", "fsync", "fdatasync"):
@@ -341,7 +384,9 @@ def export_report_dir(report: Dict[str, Any], report_dir: str) -> List[str]:
     return written
 
 
-def analyze(records: List[Dict[str, Any]], top_n: int) -> Dict[str, Any]:
+def analyze(
+    records: List[Dict[str, Any]], top_n: int, include_enoent: bool = False
+) -> Dict[str, Any]:
     by_op: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     global_stage_sums = {sn: 0 for sn in STAGE_NAMES}
     for r in records:
@@ -353,7 +398,7 @@ def analyze(records: List[Dict[str, Any]], top_n: int) -> Dict[str, Any]:
     op_summary: Dict[str, Any] = {}
     for op, items in sorted(by_op.items()):
         lats = sorted(int(x.get("latency_us", 0)) for x in items)
-        errs = sum(1 for x in items if int(x.get("err", 0)) != 0)
+        errs = sum(1 for x in items if _is_counted_error(x, include_enoent=include_enoent))
         total_bytes = sum(int(x.get("size", 0)) for x in items)
         stage_sums = {sn: 0 for sn in STAGE_NAMES}
         for x in items:
@@ -395,9 +440,10 @@ def analyze(records: List[Dict[str, Any]], top_n: int) -> Dict[str, Any]:
     return {
         "total_records": len(records),
         "non_utf8_names": non_utf8_count,
-        "workload": classify_workload(records),
+        "include_enoent": include_enoent,
+        "workload": classify_workload(records, include_enoent=include_enoent),
         "lifecycle": replay_lifecycle(records),
-        "io_kinds": classify_io_kinds(records),
+        "io_kinds": classify_io_kinds(records, include_enoent=include_enoent),
         "paths": reconstruct_paths(records),
         "stage_attribution": {
             "total_us": total_global_stage,
@@ -407,6 +453,58 @@ def analyze(records: List[Dict[str, Any]], top_n: int) -> Dict[str, Any]:
         "ops": op_summary,
         "top_slowest": slowest,
     }
+
+
+def build_io_model_recommendations(report: Dict[str, Any]) -> Dict[str, Any]:
+    """P55 (P1-40) + P70 (G63-P1-28): Emit concrete tuning recommendations
+    matching the exact `classify_workload()` labels (`seq_read`, `rand_read`,
+    `seq_write`, `rand_write`, `dir_scan`, `small_file_meta`, `mixed_rw`,
+    `error_storm`)."""
+    wl = report.get("workload", {}).get("class", "idle")
+    dom = report.get("stage_attribution", {}).get("dominant_stage", "none")
+    recs: List[str] = []
+    if wl in ("seq_read", "sequential_read"):
+        recs.append("Enable/widen prefetch (--prefetch_chunks>=4) and FUSE readahead (--fuse_max_readahead=4194304)")
+    elif wl in ("rand_read", "random_read"):
+        recs.append("Reduce prefetch waste (--prefetch_chunks=1) and enable local NVMe disk cache")
+    elif wl in ("seq_write", "rand_write"):
+        recs.append("Tune --upload_concurrency / --upload_buffer_size and ensure local staging quota headroom")
+    elif wl in ("dir_scan", "small_file_meta", "metadata_heavy"):
+        recs.append("Increase --attr_timeout / --negative_timeout and enable readdirplus")
+    elif wl == "mixed_rw":
+        recs.append("Separate read prefetch and writeback budgets via MountpointQosController")
+    elif wl == "error_storm":
+        recs.append("Inspect ossfs2_cd_api_errors_total & backend health before tuning throughput")
+    if dom == "queue_us":
+        recs.append("Queue wait dominates: raise --fuse_threads or relax QoS limits")
+    elif dom == "rpc_us":
+        recs.append("Backend RPC dominates: check SharedCurlPool max_per_partition & VIP RTT")
+    return {"workload_class": wl, "dominant_stage": dom, "recommendations": recs}
+
+
+def export_by_path_csv(
+    records: List[Dict[str, Any]], csv_path: str, include_enoent: bool = False
+) -> str:
+    """P55 (P1-40) + P78 (G71-P2-17): Write per-path op/bytes/latency breakdown CSV
+    with consistent `_is_expected_miss()` error filtering."""
+    paths_info = reconstruct_paths(records)
+    ino_paths = paths_info.get("inode_paths", {})
+    by_path: Dict[str, Dict[str, int]] = {}
+    for r in records:
+        ino = str(int(r.get("ino", 0)))
+        p = str(r.get("path") or ino_paths.get(ino) or f"<ino:{ino}>")
+        ent = by_path.setdefault(p, {"ops": 0, "bytes": 0, "latency_us": 0, "errors": 0})
+        ent["ops"] += 1
+        ent["bytes"] += int(r.get("size", 0))
+        ent["latency_us"] += int(r.get("latency_us", 0))
+        if _is_counted_error(r, include_enoent=include_enoent):
+            ent["errors"] += 1
+    with open(csv_path, "w", encoding="utf-8") as fp:
+        fp.write("path,ops,bytes,total_latency_us,errors\n")
+        for p, st in sorted(by_path.items(), key=lambda kv: -kv[1]["latency_us"]):
+            safe_p = p.replace('"', '""')
+            fp.write(f'"{safe_p}",{st["ops"]},{st["bytes"]},{st["latency_us"]},{st["errors"]}\n')
+    return csv_path
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -434,19 +532,41 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     ap = argparse.ArgumentParser(description="Analyze ossfs2 AccessLogTrace JSONL v2 logs")
-    ap.add_argument("path", help="Path to JSONL/JSON access log, or '-' for stdin")
+    ap.add_argument("paths", nargs="+", help="One or more JSONL/JSON access log paths, or '-' for stdin")
     ap.add_argument("--json", action="store_true", help="Emit JSON report")
     ap.add_argument("--top", type=int, default=10, help="Show top N slowest ops (default 10)")
+    ap.add_argument("--slow-ms", type=float, default=0.0, help="Filter to records with latency_us >= slow_ms*1000")
+    ap.add_argument("--include-enoent", action="store_true",
+                    help="Count expected negative ENOENT/ENODATA misses as errors")
+    ap.add_argument("--io-model", action="store_true", help="Include IO-model tuning recommendations")
+    ap.add_argument("--by-path-csv", default="", help="Write per-path latency/bytes CSV")
     ap.add_argument("--report-dir", default="", help="Write multi-artifact report directory")
     args = ap.parse_args(raw_argv)
 
-    if args.path == "-":
-        records = load_records(sys.stdin)
-    else:
-        with open(args.path, "r", encoding="utf-8") as fp:
-            records = load_records(fp)
+    thresh_us = int(args.slow_ms * 1000.0) if args.slow_ms > 0.0 else 0
+    records: List[Dict[str, Any]] = []
+    for p in args.paths:
+        if p == "-":
+            stream = iter_records(sys.stdin)
+            if thresh_us > 0:
+                records.extend(r for r in stream if int(r.get("latency_us", 0)) >= thresh_us)
+            else:
+                records.extend(stream)
+        else:
+            with open(p, "r", encoding="utf-8") as fp:
+                stream = iter_records(fp)
+                if thresh_us > 0:
+                    records.extend(r for r in stream if int(r.get("latency_us", 0)) >= thresh_us)
+                else:
+                    records.extend(stream)
 
-    report = analyze(records, max(1, args.top))
+    report = analyze(records, max(1, args.top), include_enoent=args.include_enoent)
+    if args.io_model:
+        report["io_model"] = build_io_model_recommendations(report)
+    if args.by_path_csv:
+        report["by_path_csv"] = export_by_path_csv(
+            records, args.by_path_csv, include_enoent=args.include_enoent
+        )
     if args.report_dir:
         report["artifacts"] = export_report_dir(report, args.report_dir)
     if args.json:

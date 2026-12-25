@@ -2570,21 +2570,62 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
         return -saved_err;
       }
     } else if (req.body_source && req.body_size > 0) {
-      PooledIoBuf tmp(opts_.io_buffer_size, &pool_buf_hits_, &pool_buf_misses_);
-      uint64_t sent = 0;
-      while (sent < req.body_size) {
-        size_t chunk = std::min<uint64_t>(tmp.size(), req.body_size - sent);
-        ssize_t rd =
-            req.body_source->pread(tmp.data(), chunk, req.body_offset + sent);
-        if (rd <= 0) {
-          *handled = true;
-          return rd < 0 ? static_cast<int>(rd) : -EIO;
+      // P58 (N-P1-01): True zero-copy MSG_ZEROCOPY TX directly from
+      // UploadSource::raw_iov() slices without allocating or copying inline_buf!
+      int raw_iovcnt = 0;
+      const struct iovec *raw_iov = req.body_source->raw_iov(&raw_iovcnt);
+      if (opts_.enable_net_zerocopy_tx && !parsed.is_https && sock_fd >= 0 &&
+          raw_iov != nullptr && raw_iovcnt > 0 &&
+          req.body_size >= kZeroCopyMinBytes) {
+        uint64_t skip = req.body_offset;
+        uint64_t rem = req.body_size;
+        for (int idx = 0; idx < raw_iovcnt && rem > 0; ++idx) {
+          const uint64_t seg_len = static_cast<uint64_t>(raw_iov[idx].iov_len);
+          if (skip >= seg_len) {
+            skip -= seg_len;
+            continue;
+          }
+          const char *seg_ptr =
+              static_cast<const char *>(raw_iov[idx].iov_base) + skip;
+          const size_t send_n =
+              static_cast<size_t>(std::min<uint64_t>(seg_len - skip, rem));
+          skip = 0;
+          uint64_t zc_bytes = 0;
+          uint64_t zc_comps = 0;
+          ssize_t sent_zc = send_buffer_msg_zerocopy(
+              sock_fd, seg_ptr, send_n, eff_timeout_us, &zc_bytes, &zc_comps);
+          if (sent_zc != static_cast<ssize_t>(send_n)) {
+            *handled = true;
+            return sent_zc < 0 ? static_cast<int>(sent_zc) : -EIO;
+          }
+          if (zc_bytes > 0) {
+            zero_copy_msg_tx_bytes_.fetch_add(zc_bytes,
+                                              std::memory_order_relaxed);
+          }
+          rem -= static_cast<uint64_t>(send_n);
         }
-        if (sock->write(tmp.data(), static_cast<size_t>(rd)) != rd) {
+        if (rem != 0) {
           *handled = true;
-          return -(errno ? errno : EIO);
+          return -EIO;
         }
-        sent += static_cast<uint64_t>(rd);
+      } else {
+        PooledIoBuf tmp(opts_.io_buffer_size, &pool_buf_hits_,
+                        &pool_buf_misses_);
+        uint64_t sent = 0;
+        while (sent < req.body_size) {
+          size_t chunk = std::min<uint64_t>(tmp.size(), req.body_size - sent);
+          ssize_t rd =
+              req.body_source->pread(tmp.data(), chunk, req.body_offset + sent);
+          if (rd <= 0) {
+            *handled = true;
+            return rd < 0 ? static_cast<int>(rd) : -EIO;
+          }
+          if (sock->write(tmp.data(), static_cast<size_t>(rd)) != rd) {
+            *handled = true;
+            return -(errno ? errno : EIO);
+          }
+          sent += static_cast<uint64_t>(rd);
+        }
       }
     } else if (!req.body.empty()) {
       if (opts_.enable_net_zerocopy_tx && !parsed.is_https && sock_fd >= 0 &&
@@ -2775,9 +2816,17 @@ int PhotonHttpTransport::send_zero_copy_http(HttpRequest &req,
           return w < 0 ? static_cast<int>(w) : -EMSGSIZE;
         }
         resp.sink_bytes += n;
-      } else if (resp.body.size() < opts_.max_buffered_body) {
-        size_t room = opts_.max_buffered_body - resp.body.size();
-        resp.body.append(data, std::min<size_t>(n, room));
+      } else if (resp.body.size() + n > opts_.max_buffered_body) {
+        if (resp.ok()) {
+          // P67 (G63-P1-05): Never silently truncate 2xx responses!
+          return -EFBIG;
+        }
+        if (resp.body.size() < opts_.max_buffered_body) {
+          size_t room = opts_.max_buffered_body - resp.body.size();
+          resp.body.append(data, std::min<size_t>(n, room));
+        }
+      } else {
+        resp.body.append(data, n);
       }
       return 0;
     };
@@ -3184,9 +3233,13 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
     const bool can_sendfile =
         (req.body_source != nullptr && req.body_source->raw_fd() >= 0 &&
          req.body_size >= kZeroCopyMinBytes);
+    const bool has_zc_body =
+        (!req.body.empty() && req.body.size() >= kZeroCopyMinBytes) ||
+        (req.body_source != nullptr && req.body_source->raw_fd() < 0 &&
+         req.body_source->raw_iov(nullptr) != nullptr &&
+         req.body_size >= kZeroCopyMinBytes);
     const bool can_msg_zc =
-        (is_plain_http && opts_.enable_net_zerocopy_tx && !req.body.empty() &&
-         req.body.size() >= kZeroCopyMinBytes);
+        (is_plain_http && opts_.enable_net_zerocopy_tx && has_zc_body);
     const bool can_splice =
         (req.method == HttpMethod::kGet && req.sink != nullptr &&
          req.sink->raw_fd() >= 0 &&
@@ -3459,10 +3512,21 @@ int PhotonHttpTransport::send_once(HttpRequest &req, HttpResponse &resp,
           ssize_t w = req.sink->write(buf.data(), static_cast<size_t>(n));
           if (w != n) return w < 0 ? static_cast<int>(w) : -EMSGSIZE;
           resp.sink_bytes += static_cast<uint64_t>(n);
-        } else if (resp.body.size() < opts_.max_buffered_body) {
-          size_t room = opts_.max_buffered_body - resp.body.size();
-          resp.body.append(buf.data(),
-                           std::min<size_t>(static_cast<size_t>(n), room));
+        } else if (resp.body.size() + static_cast<size_t>(n) >
+                   opts_.max_buffered_body) {
+          if (resp.ok()) {
+            // P67 (G63-P1-05): Fail closed with -EFBIG instead of silently
+            // truncating oversized 2xx buffered bodies.
+            op->resp.keep_alive(false);
+            return -EFBIG;
+          }
+          if (resp.body.size() < opts_.max_buffered_body) {
+            size_t room = opts_.max_buffered_body - resp.body.size();
+            resp.body.append(buf.data(),
+                             std::min<size_t>(static_cast<size_t>(n), room));
+          }
+        } else {
+          resp.body.append(buf.data(), static_cast<size_t>(n));
         }
       }
     }

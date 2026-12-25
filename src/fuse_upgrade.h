@@ -136,6 +136,11 @@ struct FuseUpgradeState {
   bool no_open = false;
   bool no_opendir = false;
   bool handle_killpriv = false;
+  bool handle_killpriv_v1 = false;
+  bool handle_killpriv_v2 = false;
+  bool posix_locks = false;
+  bool flock_locks = false;
+  bool ioctl_dir = false;
   bool allow_idmap = false;
   bool dont_mask = false;
   uint64_t next_nodeid = 2;
@@ -470,7 +475,8 @@ class StreamingSnapshotArchive {
 
   static bool create_archive(const std::string &gz_path,
                              const std::vector<EntrySpec> &entries,
-                             std::string *err_out = nullptr);
+                             std::string *err_out = nullptr,
+                             uint64_t deadline_ms = 0);
 
   // P39-4: First-entry manifest validator hook invoked after parsing the
   // manifest header and BEFORE extracting any files.

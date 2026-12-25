@@ -189,6 +189,34 @@ static bool is_pid_in_supplementary_group(pid_t pid, gid_t target_gid,
   return false;
 }
 
+bool is_caller_in_group(uid_t current_uid, gid_t current_gid, pid_t caller_pid,
+                        gid_t target_gid) {
+  if (current_gid == target_gid) return true;
+  bool in_group = false;
+  FAULT_INJECTION(FI_Hdfs_UserGroup_Mapping, [&] {
+    auto name_it = g_test_user_mapping.uid_to_name.find(current_uid);
+    auto mem_it = g_test_user_mapping.group_members.find(target_gid);
+    if (name_it != g_test_user_mapping.uid_to_name.end() &&
+        mem_it != g_test_user_mapping.group_members.end()) {
+      for (const auto &member : mem_it->second) {
+        if (member == name_it->second) {
+          in_group = true;
+          break;
+        }
+      }
+    }
+  });
+  if (in_group) return true;
+  bool proc_ok = false;
+  if (is_pid_in_supplementary_group(caller_pid, target_gid, &proc_ok)) {
+    return true;
+  }
+  if (!proc_ok) {
+    return is_uid_include_group(current_uid, target_gid);
+  }
+  return false;
+}
+
 int check_posix_access(const struct stat *stbuf, int mask, uid_t current_uid,
                        gid_t current_gid, pid_t caller_pid) {
   if (!stbuf) return -EINVAL;
@@ -210,30 +238,8 @@ int check_posix_access(const struct stat *stbuf, int mask, uid_t current_uid,
   if (current_uid == stbuf->st_uid) {
     perms = (mode >> 6) & 7u;
   } else {
-    bool in_group = (current_gid == stbuf->st_gid);
-    if (!in_group) {
-      FAULT_INJECTION(FI_Hdfs_UserGroup_Mapping, [&] {
-        auto name_it = g_test_user_mapping.uid_to_name.find(current_uid);
-        auto mem_it = g_test_user_mapping.group_members.find(stbuf->st_gid);
-        if (name_it != g_test_user_mapping.uid_to_name.end() &&
-            mem_it != g_test_user_mapping.group_members.end()) {
-          for (const auto &member : mem_it->second) {
-            if (member == name_it->second) {
-              in_group = true;
-              break;
-            }
-          }
-        }
-      });
-    }
-    if (!in_group) {
-      bool proc_ok = false;
-      in_group =
-          is_pid_in_supplementary_group(caller_pid, stbuf->st_gid, &proc_ok);
-      if (!in_group && !proc_ok) {
-        in_group = is_uid_include_group(current_uid, stbuf->st_gid);
-      }
-    }
+    bool in_group =
+        is_caller_in_group(current_uid, current_gid, caller_pid, stbuf->st_gid);
     perms = in_group ? ((mode >> 3) & 7u) : (mode & 7u);
   }
 

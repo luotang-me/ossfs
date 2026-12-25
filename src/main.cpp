@@ -15,6 +15,7 @@
  */
 
 #include <CLI11.h>
+#include <dlfcn.h>
 #include <execinfo.h>
 #include <malloc.h>
 #include <photon/common/executor/executor.h>
@@ -28,6 +29,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
@@ -41,9 +43,19 @@
 
 #include "admin/cli_handler.h"
 #include "admin/http_server.h"
+#include "admin/uds_server.h"
 #include "common/bandwidth_governor.h"
 #include "common/cgroup_mem.h"
+#include "common/control_admission.h"
+#include "common/control_error.h"
+#include "common/control_worker.h"
 #include "common/cpu_budget.h"
+#include "common/daemon_monitor.h"
+#include "common/fuse_client_proxy.h"
+#include "common/op_hang_monitor.h"
+#include "common/resource_guard.h"
+#include "common/staging_fs_guard.h"
+#include "common/uds_path_util.h"
 #include "common/erofs_export.h"
 #include "common/ebpf_fuse_tracer.h"
 #include "common/fast_init_probe.h"
@@ -63,14 +75,17 @@
 #include "common/mount_tracer.h"
 #include "common/mountpoint_qos.h"
 #include "common/multi_mount_control_plane.h"
+#include "common/net_address.h"
 #include "common/numa_affinity.h"
 #include "common/oplog_persist_engine.h"
 #include "common/ops_self_heal.h"
+#include "common/p53_scaling_helpers.h"
 #include "common/persist_slot_table.h"
 #include "common/persisted_dir_cursor.h"
 #include "common/prctl_guard.h"
 #include "common/posix_lock_manager.h"
 #include "common/rdma_rc_transport.h"
+#include "common/sharded_doubly_buffered_data.h"
 #include "common/ssl_probe.h"
 #include "common/utils.h"
 #include "common/vduse_virtiofs_server.h"
@@ -109,6 +124,349 @@ static std::string g_fdstore_mountpoint;
 static bool g_log_to_stdout = false;
 static bool g_log_to_syslog = false;
 static bool g_use_default_permissions = false;
+
+namespace OssFileSystem {
+void set_daemon_heartbeat_json(std::string json);
+std::string get_daemon_heartbeat_json();
+void register_startup_readonly_live_config_denylist();
+}  // namespace OssFileSystem
+
+static OssFileSystem::Metric::BoundedAliasTagPolicy &g_mount_alias_policy() {
+  static OssFileSystem::Metric::BoundedAliasTagPolicy policy(32);
+  return policy;
+}
+
+static bool has_control_chars(std::string_view sv) {
+  for (unsigned char c : sv) {
+    if (c < 0x20u || c == 0x7fu) return true;
+  }
+  return false;
+}
+
+static bool is_safe_ctl_token(std::string_view sv) {
+  if (sv.empty()) return false;
+  for (unsigned char c : sv) {
+    if (c <= 0x20u || c == 0x7fu) return false;
+  }
+  return true;
+}
+
+static bool is_safe_ctl_path(std::string_view sv) {
+  if (sv.empty() || sv[0] != '/') return false;
+  return !has_control_chars(sv);
+}
+
+static bool parse_u32_caps_auto_base(const std::string &tok, uint32_t *out) {
+  if (!out || tok.empty()) return false;
+  char *ep = nullptr;
+  errno = 0;
+  unsigned long v = 0;
+  if (tok.size() >= 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
+    v = std::strtoul(tok.c_str(), &ep, 16);
+  } else {
+    bool has_hex_alpha = false;
+    for (char c : tok) {
+      if ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+        has_hex_alpha = true;
+        break;
+      }
+    }
+    v = std::strtoul(tok.c_str(), &ep, has_hex_alpha ? 16 : 10);
+  }
+  if (errno != 0 || ep != tok.c_str() + tok.size() ||
+      v > std::numeric_limits<uint32_t>::max()) {
+    return false;
+  }
+  *out = static_cast<uint32_t>(v);
+  return true;
+}
+
+static bool is_upgrade_tempfail_reply(std::string_view resp) {
+  return resp.find("BUSY") != std::string_view::npos ||
+         resp.find("EAGAIN") != std::string_view::npos ||
+         resp.find("PENDING") != std::string_view::npos ||
+         resp.find("RETRY") != std::string_view::npos;
+}
+
+static std::string extract_top_level_json_string(std::string_view body,
+                                                 std::string_view key) {
+  auto skip_ws = [&](size_t *p) {
+    while (*p < body.size() &&
+           (body[*p] == ' ' || body[*p] == '\t' || body[*p] == '\r' ||
+            body[*p] == '\n')) {
+      ++(*p);
+    }
+  };
+  auto parse_str = [&](size_t *p, std::string *out) -> bool {
+    if (*p >= body.size() || body[*p] != '"') return false;
+    ++(*p);
+    std::string val;
+    while (*p < body.size()) {
+      char c = body[(*p)++];
+      if (c == '"') {
+        if (out) *out = std::move(val);
+        return true;
+      }
+      if (c == '\\') {
+        if (*p >= body.size()) return false;
+        char e = body[(*p)++];
+        switch (e) {
+          case '"': val.push_back('"'); break;
+          case '\\': val.push_back('\\'); break;
+          case '/': val.push_back('/'); break;
+          case 'b': val.push_back('\b'); break;
+          case 'f': val.push_back('\f'); break;
+          case 'n': val.push_back('\n'); break;
+          case 'r': val.push_back('\r'); break;
+          case 't': val.push_back('\t'); break;
+          default: val.push_back(e); break;
+        }
+      } else {
+        val.push_back(c);
+      }
+    }
+    return false;
+  };
+  auto skip_val = [&](size_t *p) -> bool {
+    skip_ws(p);
+    if (*p >= body.size()) return false;
+    if (body[*p] == '"') return parse_str(p, nullptr);
+    if (body[*p] == '{' || body[*p] == '[') {
+      int depth = 0;
+      while (*p < body.size()) {
+        char ch = body[*p];
+        if (ch == '"') {
+          if (!parse_str(p, nullptr)) return false;
+          continue;
+        }
+        if (ch == '{' || ch == '[') {
+          ++depth;
+        } else if (ch == '}' || ch == ']') {
+          if (--depth == 0) {
+            ++(*p);
+            return true;
+          }
+        }
+        ++(*p);
+      }
+      return false;
+    }
+    while (*p < body.size() && body[*p] != ',' && body[*p] != '}' &&
+           body[*p] != ']' && body[*p] != ' ' && body[*p] != '\t' &&
+           body[*p] != '\r' && body[*p] != '\n') {
+      ++(*p);
+    }
+    return true;
+  };
+
+  size_t i = 0;
+  skip_ws(&i);
+  if (i >= body.size() || body[i] != '{') return {};
+  ++i;
+  while (i < body.size()) {
+    skip_ws(&i);
+    if (i >= body.size() || body[i] == '}') return {};
+    if (body[i] == ',') {
+      ++i;
+      continue;
+    }
+    std::string fk;
+    if (!parse_str(&i, &fk)) return {};
+    skip_ws(&i);
+    if (i >= body.size() || body[i] != ':') return {};
+    ++i;
+    skip_ws(&i);
+    if (fk == key) {
+      std::string val;
+      if (i < body.size() && body[i] == '"' && parse_str(&i, &val)) {
+        return val;
+      }
+      return {};
+    }
+    if (!skip_val(&i)) return {};
+  }
+  return {};
+}
+
+static bool probe_uds_peer_pid(const std::string &uds_path, pid_t *pid_out) {
+  if (pid_out) *pid_out = 0;
+  if (uds_path.empty()) return false;
+  int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0) return false;
+  int cr = OssFileSystem::connect_uds_socket_long_path(fd, uds_path);
+  bool alive = false;
+  if (cr == 0) {
+    alive = true;
+  } else if (cr == -EINPROGRESS || cr == -EAGAIN) {
+    struct pollfd pfd { fd, POLLOUT, 0 };
+    if (::poll(&pfd, 1, 200) > 0) {
+      int so_err = 0;
+      socklen_t slen = sizeof(so_err);
+      if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 &&
+          so_err == 0) {
+        alive = true;
+      }
+    }
+  }
+  if (alive && pid_out) {
+#ifdef SO_PEERCRED
+    struct ucred cred {};
+    socklen_t clen = sizeof(cred);
+    if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0 &&
+        clen == sizeof(cred) && cred.pid > 0) {
+      *pid_out = cred.pid;
+    }
+#endif
+  }
+  ::close(fd);
+  return alive;
+}
+
+static int send_posix_uds_line_cmd_long(const std::string &uds_path,
+                                        const std::string &cmd_line,
+                                        std::string *resp_out,
+                                        uint64_t timeout_ms) {
+  if (resp_out) resp_out->clear();
+  if (uds_path.empty()) return -EINVAL;
+  int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return -errno;
+  struct timeval tv {};
+  tv.tv_sec = static_cast<time_t>(timeout_ms / 1000ULL);
+  tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000ULL) * 1000ULL);
+  (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  int cr = OssFileSystem::connect_uds_socket_long_path(fd, uds_path);
+  if (cr < 0) {
+    ::close(fd);
+    return cr;
+  }
+  std::string payload = cmd_line;
+  if (payload.empty() || payload.back() != '\n') payload.push_back('\n');
+  size_t off = 0;
+  while (off < payload.size()) {
+    ssize_t n =
+        ::send(fd, payload.data() + off, payload.size() - off, MSG_NOSIGNAL);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      int err = -errno;
+      ::close(fd);
+      return err;
+    }
+    off += static_cast<size_t>(n);
+  }
+  (void)::shutdown(fd, SHUT_WR);
+  char buf[4096];
+  std::string acc;
+  while (acc.size() < 4 * 1024 * 1024) {
+    ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      if (errno == ECONNRESET && !acc.empty()) break;
+      int err = -errno;
+      ::close(fd);
+      return err;
+    }
+    if (n == 0) break;
+    acc.append(buf, static_cast<size_t>(n));
+  }
+  ::close(fd);
+  if (resp_out) *resp_out = std::move(acc);
+  return 0;
+}
+
+static std::string format_pool_instance_state_json(
+    const OssFileSystem::DaemonPool &pool) {
+  auto slots = pool.snapshot_slots();
+  size_t idle = 0, busy = 0, dead = 0, frozen = 0, stopped = 0, draining = 0;
+  uint64_t total_mounts = 0;
+  for (const auto &s : slots) {
+    total_mounts += s.active_mounts;
+    switch (s.state) {
+      case OssFileSystem::DaemonPool::SlotState::kStopped:
+        ++stopped;
+        break;
+      case OssFileSystem::DaemonPool::SlotState::kRunning:
+        if (s.active_mounts == 0) {
+          ++idle;
+        } else {
+          ++busy;
+        }
+        break;
+      case OssFileSystem::DaemonPool::SlotState::kFrozen:
+        ++frozen;
+        break;
+      case OssFileSystem::DaemonPool::SlotState::kDraining:
+        ++draining;
+        ++busy;
+        break;
+      case OssFileSystem::DaemonPool::SlotState::kUnhealthy:
+        ++dead;
+        break;
+    }
+  }
+  std::ostringstream oss;
+  oss << "{\"service_ready\":"
+      << (OssFileSystem::Metric::is_service_ready() ? "true" : "false")
+      << ",\"pid\":" << static_cast<long long>(::getpid())
+      << ",\"total_slots\":" << slots.size()
+      << ",\"idle\":" << idle
+      << ",\"busy\":" << busy
+      << ",\"dead\":" << dead
+      << ",\"frozen\":" << frozen
+      << ",\"stopped\":" << stopped
+      << ",\"draining\":" << draining
+      << ",\"total_active_mounts\":" << total_mounts << "}";
+  return oss.str();
+}
+
+static std::string read_kmsg_rolling_tail(size_t tail_window_bytes = 65536) {
+  int kmsg_fd = ::open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (kmsg_fd < 0) return {};
+  std::string kbuf;
+  kbuf.reserve(tail_window_bytes * 2);
+  char chunk[4096];
+  for (int iter = 0; iter < 4096; ++iter) {
+    ssize_t n = ::read(kmsg_fd, chunk, sizeof(chunk));
+    if (n < 0) {
+      if (errno == EPIPE) continue;
+      break;
+    }
+    if (n == 0) break;
+    kbuf.append(chunk, static_cast<size_t>(n));
+    if (kbuf.size() > tail_window_bytes * 2) {
+      kbuf.erase(0, kbuf.size() - tail_window_bytes);
+    }
+  }
+  ::close(kmsg_fd);
+  return kbuf;
+}
+
+static std::string make_control_error_json(
+    const OssFileSystem::ControlError &ce, uint64_t queue_wait_us,
+    uint64_t execution_us) {
+  std::ostringstream oss;
+  oss << "{\"ok\":" << (ce.ok() ? "true" : "false")
+      << ",\"code\":" << ce.code
+      << ",\"errno\":" << ce.code
+      << ",\"error_domain\":\""
+      << OssFileSystem::MultiMountControlPlane::escape_json_bounded(
+             ce.error_domain)
+      << "\",\"detail_code\":\""
+      << OssFileSystem::MultiMountControlPlane::escape_json_bounded(
+             ce.detail_code)
+      << "\",\"detail\":\""
+      << OssFileSystem::MultiMountControlPlane::escape_json_bounded(ce.message)
+      << "\",\"error\":\""
+      << OssFileSystem::MultiMountControlPlane::escape_json_bounded(ce.message)
+      << "\",\"request_id\":\""
+      << OssFileSystem::MultiMountControlPlane::escape_json_bounded(
+             ce.request_id)
+      << "\",\"static_mount_auth_failure\":"
+      << (ce.static_mount_auth_failure ? "true" : "false")
+      << ",\"queue_wait_us\":" << queue_wait_us
+      << ",\"execution_us\":" << execution_us << "}";
+  return oss.str();
+}
 
 std::tuple<std::string, std::string> get_oss_credentials() {
   // Use env vars if they are not specified in the command line or the config
@@ -246,6 +604,22 @@ int create_background_obj_stores() {
     LOG_INFO("HTTP proxy is enabled");
   }
 
+  if (!access_key_id.empty() &&
+      !OssFileSystem::is_safe_sse_or_key_option_value(access_key_id)) {
+    LOG_ERROR("invalid characters in oss_access_key_id");
+    return -EINVAL;
+  }
+  if (!access_key_secret.empty() &&
+      !OssFileSystem::is_safe_sse_or_key_option_value(access_key_secret)) {
+    LOG_ERROR("invalid characters in oss_access_key_secret");
+    return -EINVAL;
+  }
+  if (!FLAGS_ram_role.empty() &&
+      !OssFileSystem::is_safe_sse_or_key_option_value(FLAGS_ram_role)) {
+    LOG_ERROR("invalid characters in ram_role");
+    return -EINVAL;
+  }
+
   if (is_cloud_drive) {
     options.cloud_drive_config_path = FLAGS_cloud_drive_config;
     if (!FLAGS_ro && !FLAGS_temp_dir.empty()) {
@@ -266,6 +640,42 @@ int create_background_obj_stores() {
       LOG_ERROR("failed to load cloud drive config `: `",
                 FLAGS_cloud_drive_config, err);
       return cr;
+    }
+    if (options.cloud_drive_shared) {
+      // P78 (G71-P2-18): Validate SSE and key-file options against control
+      // characters, commas, and backslashes before serving requests.
+      const auto &cd_cfg = options.cloud_drive_shared->config;
+      auto check_sse_opt = [](const char *name, const std::string &val) -> bool {
+        if (val.empty()) return true;
+        if (!OssFileSystem::is_safe_sse_or_key_option_value(val)) {
+          LOG_ERROR("invalid SSE/key option `: `", name,
+                    OssFileSystem::format_init_error_json(
+                        OssFileSystem::InitErrorCode::kInvalidSseConfig,
+                        std::string("unsafe character in ") + name, EINVAL));
+          return false;
+        }
+        return true;
+      };
+      if (!check_sse_opt("s3_sse_mode", cd_cfg.s3_sse_mode) ||
+          !check_sse_opt("s3_sse_kms_key_id", cd_cfg.s3_sse_kms_key_id) ||
+          !check_sse_opt("s3_sse_c_key", cd_cfg.s3_sse_c_key) ||
+          !check_sse_opt("s3_sse_c_key_file", cd_cfg.s3_sse_c_key_file) ||
+          !check_sse_opt("s3_sse_c_key_md5", cd_cfg.s3_sse_c_key_md5)) {
+        return -EINVAL;
+      }
+      // P75 (G71-P1-03): Propagate explicit --uid / --gid mount flags into
+      // CloudDriveConfig so chown/chgrp fallback uses mount defaults instead
+      // of raw ::geteuid()/::getegid().
+      if (!gflags::GetCommandLineFlagInfoOrDie("uid").is_default) {
+        options.cloud_drive_shared->config.has_default_uid = true;
+        options.cloud_drive_shared->config.default_uid =
+            static_cast<uint32_t>(FLAGS_uid);
+      }
+      if (!gflags::GetCommandLineFlagInfoOrDie("gid").is_default) {
+        options.cloud_drive_shared->config.has_default_gid = true;
+        options.cloud_drive_shared->config.default_gid =
+            static_cast<uint32_t>(FLAGS_gid);
+      }
     }
     if (FLAGS_s3_fast_fail_sec > 0 && options.cloud_drive_shared) {
       options.cloud_drive_shared->config.s3_fast_fail_sec =
@@ -896,7 +1306,7 @@ static void parse_fuse_options() {
     }
   }
   if (FLAGS_fuse_auto_resource_budget) {
-    auto cpu_info = OssFileSystem::probe_effective_cpus();
+    auto cpu_info = OssFileSystem::probe_effective_cpus_cached();
     auto budget = OssFileSystem::AutoResourceBudget::from_effective_cpus(
         cpu_info.effective_cpus, false);
     if (FLAGS_fuse_max_background == 256) {
@@ -967,6 +1377,7 @@ static void parse_fuse_options() {
                                    : g_fdstore_mountpoint);
   fuse_opt.bdi_read_ahead_kb = FLAGS_fuse_bdi_read_ahead_kb;
   fuse_opt.bdi_max_ratio = FLAGS_fuse_bdi_max_ratio;
+  fuse_opt.bdi_min_ratio = FLAGS_fuse_bdi_min_ratio;
   fuse_opt.bdi_strict_limit = FLAGS_fuse_bdi_strict_limit;
   fuse_opt.atomic_o_trunc = FLAGS_fuse_atomic_o_trunc;
   fuse_opt.allow_idmap = g_use_default_permissions;
@@ -1389,6 +1800,48 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   auto mount_start = std::chrono::steady_clock::now();
 
   raise_nofile_rlimit();
+  OssFileSystem::register_startup_readonly_live_config_denylist();
+  OssFileSystem::Admin::set_uds_metrics_callback([]() {
+    return OssFileSystem::Metric::format_prometheus_metrics_cached();
+  });
+  OssFileSystem::Metric::set_suppress_low_priority_histograms(
+      FLAGS_metrics_disable_low_priority_histograms);
+  OssFileSystem::Metric::set_detail_metrics_enabled(
+      FLAGS_metrics_detail_enabled);
+  if (!FLAGS_metrics_override_tags.empty()) {
+    g_mount_alias_policy().set_static_override(FLAGS_metrics_override_tags);
+  } else {
+    g_mount_alias_policy().clear_static_override();
+  }
+  {
+    auto &lcr = OssFileSystem::LiveConfigRegistry::global();
+    lcr.register_bool(
+        "metrics_detail_enabled",
+        []() { return OssFileSystem::Metric::detail_metrics_enabled(); },
+        [](bool v) { OssFileSystem::Metric::set_detail_metrics_enabled(v); });
+    lcr.register_bool(
+        "metrics_disable_low_priority_histograms",
+        []() {
+          return OssFileSystem::Metric::suppress_low_priority_histograms();
+        },
+        [](bool v) {
+          OssFileSystem::Metric::set_suppress_low_priority_histograms(v);
+        });
+  }
+  const std::string mount_alias_key =
+      !g_mountpoint.empty()
+          ? g_mountpoint
+          : (!FLAGS_vhost_user_socket.empty()
+                 ? FLAGS_vhost_user_socket
+                 : ("pid-" + std::to_string(::getpid())));
+  const std::string acquired_mount_alias =
+      g_mount_alias_policy().acquire(mount_alias_key);
+  DEFER(g_mount_alias_policy().release(mount_alias_key));
+  LOG_INFO(
+      "Metrics startup config: alias=` override_tags=` suppress_low_pri_hist=` detail_enabled=`",
+      acquired_mount_alias, FLAGS_metrics_override_tags,
+      FLAGS_metrics_disable_low_priority_histograms ? 1 : 0,
+      FLAGS_metrics_detail_enabled ? 1 : 0);
   if (!FLAGS_metrics_filter.empty()) {
     std::string mf_msg =
         OssFileSystem::Metric::set_enabled_metrics(FLAGS_metrics_filter);
@@ -1506,6 +1959,118 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         });
   }
 
+  // P63 (G63-P0-01 / G63-P1-22): Run DiskQuotaProbeService & SharedLoopRegistry
+  // host watchdogs STRICTLY AFTER daemonize() (fork) so child daemon retains
+  // live worker threads, and ungate watchdogs from --temp_dir!
+  if (!FLAGS_temp_dir.empty()) {
+    if (const char *sl_env = ::getenv("OSSFS2_STORAGE_LIMIT_BYTES");
+        sl_env && sl_env[0] != '\0') {
+      uint64_t sl_bytes = std::strtoull(sl_env, nullptr, 10);
+      if (sl_bytes > 0) {
+        OssFileSystem::DiskQuotaProbeService::global().set_storage_limit_bytes(
+            sl_bytes);
+      }
+    }
+    OssFileSystem::MountInstanceManager::global()
+        .configure_auto_staging_rebalance(FLAGS_temp_dir, 8ULL * 1024 * 1024);
+    size_t active_mounts = std::max<size_t>(
+        1, OssFileSystem::MountInstanceManager::global().active_mount_count() + 1);
+    uint64_t auto_quota =
+        OssFileSystem::StagingFsGuard::reconfigure_auto_quota_shares(
+            FLAGS_temp_dir, static_cast<uint32_t>(active_mounts),
+            8ULL * 1024 * 1024);
+    if (auto_quota > 0) {
+      struct stat td_st {};
+      if (::stat(FLAGS_temp_dir.c_str(), &td_st) == 0) {
+        std::string conflict_detail;
+        if (!OssFileSystem::StagingFsGuard::register_or_check_dev_domain_budget(
+                static_cast<uint64_t>(td_st.st_dev), "staging", auto_quota,
+                &conflict_detail)) {
+          OssFileSystem::Metric::record_pool_alert("staging_quota_conflict");
+          LOG_WARN(
+              "StagingFsGuard detected (st_dev, domain) budget mismatch: `",
+              conflict_detail);
+        }
+      }
+      const uint64_t total_quota =
+          (auto_quota <= UINT64_MAX / active_mounts)
+              ? (auto_quota * active_mounts)
+              : UINT64_MAX;
+      OssFileSystem::MountInstanceManager::global()
+          .shared_quota()
+          .set_total_limit(total_quota);
+      LOG_INFO(
+          "StagingFsGuard applied auto staging quota for ` (shares=`): per_mount=` MiB total=` MiB",
+          FLAGS_temp_dir, active_mounts, auto_quota >> 20, total_quota >> 20);
+    }
+  }
+  {
+    static std::atomic<uint64_t> g_last_watchdog_log_bytes{0};
+    static std::once_flag g_watchdog_once;
+    std::call_once(g_watchdog_once, [mount_alias_key]() {
+      const std::string host_ip =
+          OssFileSystem::discover_routable_host_ip(/*prefer_ipv6=*/false);
+      const uint64_t start_sec = static_cast<uint64_t>(::time(nullptr));
+      OssFileSystem::Metric::register_extra_metrics_provider(
+          [mount_alias_key](std::string &out) {
+            out += "# TYPE ossfs2_runtime_log_dir_bytes gauge\n";
+            out += "ossfs2_runtime_log_dir_bytes " +
+                   std::to_string(
+                       g_last_watchdog_log_bytes.load(std::memory_order_relaxed)) +
+                   "\n";
+            if (!OssFileSystem::get_daemon_heartbeat_json().empty()) {
+              out += "# TYPE ossfs2_host_heartbeat_ready gauge\n";
+              out += "ossfs2_host_heartbeat_ready 1\n";
+            }
+            const std::string resolved_alias =
+                OssFileSystem::Metric::sanitize_prom_label_value(
+                    g_mount_alias_policy().resolve(mount_alias_key), 64);
+            out += "# TYPE ossfs2_metric_mount_alias_info gauge\n";
+            out += "ossfs2_metric_mount_alias_info{alias=\"" + resolved_alias +
+                   "\"} 1\n";
+            out += "# TYPE ossfs2_metric_alias_active_slots gauge\n";
+            out += "ossfs2_metric_alias_active_slots " +
+                   std::to_string(g_mount_alias_policy().active_slots()) + "\n";
+            out += "# TYPE ossfs2_metric_alias_overflow_total counter\n";
+            out += "ossfs2_metric_alias_overflow_total " +
+                   std::to_string(g_mount_alias_policy().overflow_count()) +
+                   "\n";
+          });
+      (void)OssFileSystem::SharedLoopRegistry::global().register_task(
+          "host_watchdogs", 60000ULL, [host_ip, start_sec]() {
+            auto km = OssFileSystem::KmodMonitor::sample();
+            if (km.version_drift) {
+              OssFileSystem::Metric::record_pool_alert("kmod_version_drift");
+            }
+            if (km.remaining_vduse_num > 0) {
+              OssFileSystem::Metric::record_pool_alert("orphan_vduse_dev");
+            }
+            auto rm = OssFileSystem::RuntimeMonitor::scan_log_dirs(
+                {FLAGS_log_dir.empty() ? std::string("/var/log/ossfs2")
+                                       : FLAGS_log_dir},
+                256);
+            g_last_watchdog_log_bytes.store(rm.total_log_bytes,
+                                            std::memory_order_relaxed);
+            OssFileSystem::HeartBeat::Payload hb;
+            hb.hostname = host_ip.empty() ? std::string("localhost") : host_ip;
+            hb.version = OssFileSystem::ossfs2_version_id()
+                             ? OssFileSystem::ossfs2_version_id()
+                             : "unknown";
+            hb.pid = static_cast<int64_t>(::getpid());
+            hb.active_mounts =
+                OssFileSystem::MountInstanceManager::global()
+                    .active_mount_count();
+            hb.remaining_vduse = km.remaining_vduse_num;
+            hb.log_bytes = rm.total_log_bytes;
+            const uint64_t now_s = static_cast<uint64_t>(::time(nullptr));
+            hb.uptime_sec = (now_s >= start_sec) ? (now_s - start_sec) : 0;
+            std::string json =
+                OssFileSystem::HeartBeat::format_redacted_json(hb);
+            OssFileSystem::set_daemon_heartbeat_json(std::move(json));
+          });
+    });
+  }
+
   // P35-1: Open crash-consistent MmapNodeTable (+ WAL) when configured so live
   // inode mutations and FUSE oplog dedup persist cleanly across restarts.
   if (oss_fs_raw && !FLAGS_node_table_mmap_path.empty()) {
@@ -1521,11 +2086,48 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   }
 
   if (FLAGS_metrics_port > 0) {
+    if (FLAGS_enable_ebpf_fuse_metrics) {
+      std::string ebpf_err;
+      int erc = OssFileSystem::NativeEbpfFuseCollector::global().start(
+          "", &ebpf_err);
+      if (erc == 0) {
+        LOG_INFO("Started continuous daemon NativeEbpfFuseCollector for /metrics");
+      } else {
+        LOG_WARN("NativeEbpfFuseCollector unavailable (rc=`, `); /metrics will "
+                 "export idle eBPF gauges",
+                 erc, ebpf_err);
+      }
+    }
     ScopedBlockAllSignal block_http_signals;
     http_server_thread.reset(
         new std::thread([&]() { start_http_server(is_stopping); }));
     LOG_INFO("http server started");
   }
+
+  // P65 (G63-P0-26): Restore persisted PreMountGuardFs placeholder/proxy state
+  // if present in temp_dir before accepting requests.
+  if (oss_fs_raw && !FLAGS_temp_dir.empty()) {
+    DIR *pdir = ::opendir(FLAGS_temp_dir.c_str());
+    if (pdir) {
+      while (struct dirent *de = ::readdir(pdir)) {
+        std::string nm(de->d_name);
+        if (nm.rfind("premount_proxy_", 0) == 0 &&
+            nm.size() > 6 && nm.compare(nm.size() - 6, 6, ".state") == 0) {
+          std::string spath = FLAGS_temp_dir + "/" + nm;
+          if (oss_fs_raw->premount_guard().load_state_from_file(spath) == 0) {
+            LOG_INFO("Restored PreMountGuardFs state from `", spath);
+            break;
+          }
+        }
+      }
+      ::closedir(pdir);
+    }
+  }
+
+  // P65 (G63-P0-23): Parse FUSE options (timeouts, QoS, deny filters, direct_io,
+  // ignore_fsync/ignore_flush) BEFORE dispatching VDUSE or vhost-user so
+  // non-/dev/fuse transports honor the full option surface!
+  parse_fuse_options();
 
   // P11-1: Real Linux 7.3+ kernel VDUSE Virtio-FS transport (zero /dev/fuse).
   if (!FLAGS_vduse_dev.empty()) {
@@ -1567,9 +2169,38 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       LOG_WARN("Failed to open VDUSE persist slot table `", vduse_slot_path);
     }
 
+    uint32_t eff_vduse_queues = FLAGS_vduse_queues;
+    {
+      auto topo = OssFileSystem::NumaAffinityScheduler::instance().topology();
+      if (!topo.nodes.empty() && !topo.nodes[0].cpus.empty() &&
+          gflags::GetCommandLineFlagInfoOrDie("vduse_queues").is_default) {
+        // P54 (P2-26): Divide total target queues by NUMA node count BEFORE
+        // computing per-NUMA nearest divisor so multi-NUMA hosts do not double
+        // over-provision VQs!
+        size_t target_per_numa = std::max<size_t>(
+            1u, (eff_vduse_queues + topo.nodes.size() - 1u) / topo.nodes.size());
+        size_t per_numa = OssFileSystem::NumaAffinityScheduler::
+            compute_nearest_divisor_vq_per_numa(topo.nodes[0].cpus.size(),
+                                                target_per_numa);
+        eff_vduse_queues = static_cast<uint32_t>(
+            std::clamp<size_t>(per_numa * topo.nodes.size(), 1, 16));
+      }
+    }
     OssFileSystem::OssFsVirtioBridge bridge(oss_fs_raw);
+    bridge.set_mount_id(mnt_path);
+    bridge.set_direct_io(FLAGS_direct_io);
+    const int64_t eff_vduse_entry_ttl = (FLAGS_fuse_entry_timeout == -1)
+                                            ? FLAGS_attr_timeout
+                                            : FLAGS_fuse_entry_timeout;
+    const int64_t eff_vduse_attr_ttl = (FLAGS_fuse_attr_timeout == -1)
+                                           ? FLAGS_attr_timeout
+                                           : FLAGS_fuse_attr_timeout;
+    bridge.set_cache_timeouts(
+        static_cast<uint64_t>(std::max<int64_t>(0, eff_vduse_entry_ttl)),
+        static_cast<uint64_t>(std::max<int64_t>(0, eff_vduse_attr_ttl)),
+        static_cast<uint64_t>(std::max<int64_t>(0, FLAGS_negative_timeout)));
     uint32_t bridge_workers =
-        std::clamp<uint32_t>(FLAGS_vduse_queues * 2, 4, 32);
+        std::clamp<uint32_t>(eff_vduse_queues * 2, 4, 32);
     bridge.start(bridge_workers);
 
     size_t vduse_reopened_fhs = 0;
@@ -1584,22 +2215,39 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     }
 
     OssFileSystem::virtiofs::VduseVirtioFsServer vduse_srv;
-    // P24 (P1-4): Enforce -o allow_other / -o allow_root user-space access
-    // policy and NUMA nearest-divisor VQ sizing on VDUSE Virtio-FS.
+    // P24 (P1-4) + P73 (G71-P0-24): Enforce -o allow_other / -o allow_root,
+    // default_permissions, POSIX ACL / HANDLE_KILLPRIV gating, and negotiated
+    // FUSE_INIT flag forwarding onto OssFsVirtioBridge.
+    const bool vduse_is_hdfs =
+        FLAGS_cloud_drive_config.empty() &&
+        OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint);
     vduse_srv.set_access_policy(FLAGS_allow_other, FLAGS_allow_root,
                                 static_cast<uint32_t>(::geteuid()));
     vduse_srv.set_default_permissions(g_use_default_permissions);
-    uint32_t eff_vduse_queues = FLAGS_vduse_queues;
+    vduse_srv.set_posix_acl_enabled(g_use_default_permissions &&
+                                    FLAGS_enable_xattr);
+    vduse_srv.set_handle_killpriv(!vduse_is_hdfs);
+    vduse_srv.set_on_init_negotiated([&bridge](uint32_t f1, uint32_t f2) {
+      bridge.set_negotiated_init_flags(f1, f2);
+    });
+    vduse_srv.set_writeback_cache(FLAGS_writeback_cache && !FLAGS_direct_io);
     {
-      auto topo = OssFileSystem::NumaAffinityScheduler::instance().topology();
-      if (!topo.nodes.empty() && !topo.nodes[0].cpus.empty() &&
-          gflags::GetCommandLineFlagInfoOrDie("vduse_queues").is_default) {
-        size_t per_numa = OssFileSystem::NumaAffinityScheduler::
-            compute_nearest_divisor_vq_per_numa(topo.nodes[0].cpus.size(),
-                                                eff_vduse_queues);
-        eff_vduse_queues = static_cast<uint32_t>(
-            std::clamp<size_t>(per_numa * topo.nodes.size(), 1, 16));
+      OssFileSystem::virtiofs::VirtioFsDispatcher::FuseInitParams ip{};
+      if (FLAGS_fuse_max_readahead > 0) ip.max_readahead = FLAGS_fuse_max_readahead;
+      if (FLAGS_fuse_max_write > 0) ip.max_write = FLAGS_fuse_max_write;
+      if (FLAGS_fuse_max_background > 0) {
+        ip.max_background = static_cast<uint16_t>(
+            std::min<uint32_t>(FLAGS_fuse_max_background, 65535u));
       }
+      if (FLAGS_fuse_congestion_threshold > 0) {
+        ip.congestion_threshold = static_cast<uint16_t>(
+            std::min<uint32_t>(FLAGS_fuse_congestion_threshold, ip.max_background));
+      } else {
+        ip.congestion_threshold =
+            static_cast<uint16_t>(std::max<uint32_t>(1u, (ip.max_background * 3u) / 4u));
+      }
+      ip.time_gran = 1;
+      vduse_srv.set_fuse_init_params(ip);
     }
     std::string verr;
     int vr = vduse_srv.start(
@@ -1622,6 +2270,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     }
 
     if (vduse_srv.reconnected()) {
+      OssFileSystem::Metric::mark_metrics_recovered();
       LOG_INFO(
           "VDUSE reconnected to live virtiofs mount (skipping ::mount): dev=/dev/vduse/` tag=` mnt=` recovered_inodes=` reopened_fhs=` tombstoned_fhs=`",
           FLAGS_vduse_dev, tag, mnt_path, vduse_recovered_inodes,
@@ -1663,6 +2312,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       OssFileSystem::FuseBdiTuningConfig vduse_bdi_cfg;
       vduse_bdi_cfg.read_ahead_kb = FLAGS_fuse_bdi_read_ahead_kb;
       vduse_bdi_cfg.max_ratio = FLAGS_fuse_bdi_max_ratio;
+      vduse_bdi_cfg.min_ratio = FLAGS_fuse_bdi_min_ratio;
       vduse_bdi_cfg.strict_limit = FLAGS_fuse_bdi_strict_limit;
       const uint32_t vduse_max_ra =
           (FLAGS_fuse_max_readahead > 0)
@@ -1747,7 +2397,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     }
 
     uint64_t vduse_ticks = 0;
-    while (!g_vduse_stop_requested) {
+    while (!g_vduse_stop_requested && !vduse_srv.destroy_requested()) {
       ::usleep(50000);
       if (++vduse_ticks % 10 == 0) {
         if (vduse_slot_table.is_open() && oss_fs_raw) {
@@ -1761,16 +2411,14 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     LOG_INFO("Unmounting VDUSE Virtio-FS mountpoint `...", mnt_path);
     OssFileSystem::Metric::set_service_ready(false);
     OssFileSystem::cancel_post_init_fuse_bdi_tuning();
-    if (oss_fs_raw) {
-      int fr = oss_fs_raw->flush_all_dirty_inodes();
-      if (fr < 0) {
-        LOG_WARN("VDUSE pre-unmount flush_all_dirty_inodes returned `", fr);
-      }
-    }
+    bool clean_umount = true;
     if (::umount2(mnt_path.c_str(), 0) != 0) {
-      LOG_WARN("umount2(`) returned errno=`, falling back to MNT_DETACH",
-               mnt_path, errno);
-      (void)::umount2(mnt_path.c_str(), MNT_DETACH);
+      if (errno != EINVAL && errno != ENOENT) {
+        clean_umount = false;
+        LOG_WARN("umount2(`) returned errno=`, falling back to MNT_DETACH",
+                 mnt_path, errno);
+        (void)::umount2(mnt_path.c_str(), MNT_DETACH);
+      }
     }
     auto vstats = vduse_srv.stats();
     LOG_INFO(
@@ -1781,18 +2429,34 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         vstats.scatter_zero_copy_ops, vstats.inflight_replays,
         vstats.notifications_sent, vstats.bytes_in, vstats.bytes_out,
         vstats.errors);
-    if (oss_fs_raw) {
-      oss_fs_raw->set_shutdown_requests_drained(true);
-      oss_fs_raw->detach_fuse_transport();
-    }
     OssFileSystem::MultiMountControlPlane::global().remove_slot(vduse_mount_id);
     OssFileSystem::MountInstanceManager::global().unregister_mount(
         vduse_mount_id);
     vduse_srv.stop();
+    // P65 (G63-P0-22): Flush dirty inodes inside a dedicated Photon thread
+    // (NEVER directly on the non-Photon main thread, which SIGSEGVs/deadlocks
+    // on Photon sync primitives!).
+    if (oss_fs_raw) {
+      std::thread vduse_flush_th([&]() {
+        photon::block_all_signal();
+        photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
+        DEFER(photon::fini());
+        int fr = oss_fs_raw->flush_all_dirty_inodes();
+        if (fr < 0) {
+          LOG_WARN("VDUSE post-umount flush_all_dirty_inodes returned `", fr);
+        }
+      });
+      vduse_flush_th.join();
+      oss_fs_raw->set_shutdown_requests_drained(clean_umount &&
+                                                vduse_srv.last_drain_clean());
+      oss_fs_raw->detach_fuse_transport();
+    }
     bridge.stop();
     vduse_slot_table.close();
-    ::unlink(vduse_slot_path.c_str());
-    ::unlink(vduse_handles_path.c_str());
+    if (clean_umount && vduse_srv.last_drain_clean()) {
+      ::unlink(vduse_slot_path.c_str());
+      ::unlink(vduse_handles_path.c_str());
+    }
     err = 0;
     goto exit;
   }
@@ -1802,38 +2466,84 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   if (!FLAGS_vhost_user_socket.empty()) {
     std::string tag =
         FLAGS_vhost_user_tag.empty() ? "ossfs2" : FLAGS_vhost_user_tag;
-    OssFileSystem::OssFsVirtioBridge bridge(oss_fs_raw);
-    bridge.set_snapshot_identity(FLAGS_oss_bucket, FLAGS_oss_bucket_prefix);
-    uint32_t bridge_workers =
-        std::clamp<uint32_t>(FLAGS_vhost_user_queues * 2, 4, 16);
-    bridge.start(bridge_workers);
-
-    OssFileSystem::virtiofs::VhostUserFsServer vhost_srv;
-    vhost_srv.set_access_policy(FLAGS_allow_other, FLAGS_allow_root,
-                                static_cast<uint32_t>(::geteuid()));
-    vhost_srv.set_default_permissions(g_use_default_permissions);
     uint32_t eff_vhost_queues = FLAGS_vhost_user_queues;
     {
       auto topo = OssFileSystem::NumaAffinityScheduler::instance().topology();
       if (!topo.nodes.empty() && !topo.nodes[0].cpus.empty() &&
           gflags::GetCommandLineFlagInfoOrDie("vhost_user_queues").is_default) {
+        // P54 (P2-26): Compute target_per_numa before nearest-divisor sizing.
+        size_t target_per_numa = std::max<size_t>(
+            1u, (eff_vhost_queues + topo.nodes.size() - 1u) / topo.nodes.size());
         size_t per_numa = OssFileSystem::NumaAffinityScheduler::
             compute_nearest_divisor_vq_per_numa(topo.nodes[0].cpus.size(),
-                                                eff_vhost_queues);
+                                                target_per_numa);
         eff_vhost_queues = static_cast<uint32_t>(
             std::clamp<size_t>(per_numa * topo.nodes.size(), 1, 16));
       }
     }
-    // P27 (P1-8, ByteFuse tos_vhost_resources.h): Derive container-aware
-    // effective-CPU defaults when inflight limits are unset (0), preventing
-    // unbounded vhost-user queue growth in containers without manual flags.
+    OssFileSystem::OssFsVirtioBridge bridge(oss_fs_raw);
+    bridge.set_mount_id(!g_mountpoint.empty() ? g_mountpoint
+                                              : ("virtiofs:" + tag));
+    bridge.set_direct_io(FLAGS_direct_io);
+    const int64_t eff_vhost_entry_ttl = (FLAGS_fuse_entry_timeout == -1)
+                                            ? FLAGS_attr_timeout
+                                            : FLAGS_fuse_entry_timeout;
+    const int64_t eff_vhost_attr_ttl = (FLAGS_fuse_attr_timeout == -1)
+                                           ? FLAGS_attr_timeout
+                                           : FLAGS_fuse_attr_timeout;
+    bridge.set_cache_timeouts(
+        static_cast<uint64_t>(std::max<int64_t>(0, eff_vhost_entry_ttl)),
+        static_cast<uint64_t>(std::max<int64_t>(0, eff_vhost_attr_ttl)),
+        static_cast<uint64_t>(std::max<int64_t>(0, FLAGS_negative_timeout)));
+    bridge.set_snapshot_identity(FLAGS_oss_bucket, FLAGS_oss_bucket_prefix);
+    uint32_t bridge_workers =
+        std::clamp<uint32_t>(eff_vhost_queues * 2, 4, 16);
+    bridge.start(bridge_workers);
+
+    OssFileSystem::virtiofs::VhostUserFsServer vhost_srv;
+    const bool vhost_is_hdfs =
+        FLAGS_cloud_drive_config.empty() &&
+        OssFileSystem::is_hdfs_endpoint(FLAGS_oss_endpoint);
+    vhost_srv.set_access_policy(FLAGS_allow_other, FLAGS_allow_root,
+                                static_cast<uint32_t>(::geteuid()));
+    vhost_srv.set_default_permissions(g_use_default_permissions);
+    vhost_srv.set_posix_acl_enabled(g_use_default_permissions &&
+                                    FLAGS_enable_xattr);
+    vhost_srv.set_handle_killpriv(!vhost_is_hdfs);
+    vhost_srv.set_on_init_negotiated([&bridge](uint32_t f1, uint32_t f2) {
+      bridge.set_negotiated_init_flags(f1, f2);
+    });
+    vhost_srv.set_snapshot_mount_options_mutex(
+        &OssFileSystem::MultiMountControlPlane::global().option_update_mutex());
+    // P27 (P1-8) + P76 (G71-P1-17): Derive container-aware effective-CPU QoS
+    // limits when --vhost_user_enable_qos=true (0 = auto-derive; set
+    // --vhost_user_enable_qos=false for unlimited) and reject invalid
+    // mount_inflight_limit > global_inflight_limit upfront with -EINVAL.
     const uint32_t eff_cpus_vhost = std::max<uint32_t>(
         1u, static_cast<uint32_t>(
-                OssFileSystem::probe_effective_cpus(250).effective_cpus));
-    const uint32_t eff_global_inflight =
-        (FLAGS_vhost_user_global_inflight_limit > 0)
+                OssFileSystem::probe_effective_cpus_cached(250).effective_cpus));
+    const uint64_t eff_global_inflight =
+        !FLAGS_vhost_user_enable_qos
             ? FLAGS_vhost_user_global_inflight_limit
-            : std::max<uint32_t>(256u, eff_cpus_vhost * 2u);
+            : ((FLAGS_vhost_user_global_inflight_limit > 0)
+                   ? FLAGS_vhost_user_global_inflight_limit
+                   : std::max<uint64_t>(
+                         256ULL, static_cast<uint64_t>(eff_cpus_vhost) * 2ULL));
+    const uint64_t eff_mount_inflight =
+        !FLAGS_vhost_user_enable_qos
+            ? FLAGS_vhost_user_mount_inflight_limit
+            : ((FLAGS_vhost_user_mount_inflight_limit > 0)
+                   ? FLAGS_vhost_user_mount_inflight_limit
+                   : std::max<uint64_t>(64ULL, eff_global_inflight / 4ULL));
+    if (eff_global_inflight > 0 && eff_mount_inflight > eff_global_inflight) {
+      LOG_ERROR(
+          "Invalid vhost-user QoS limits: mount_inflight_limit (`) > "
+          "global_inflight_limit (`)",
+          eff_mount_inflight, eff_global_inflight);
+      bridge.stop();
+      err = -EINVAL;
+      goto exit;
+    }
     OssFileSystem::virtiofs::VhostUserFsServer::set_global_inflight_limit(
         eff_global_inflight);
     vhost_srv.set_device_state_callbacks(
@@ -1841,6 +2551,26 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
         [&bridge](std::string_view payload) {
           return bridge.restore_full_state_archive(payload);
         });
+    vhost_srv.set_writeback_cache(FLAGS_writeback_cache && !FLAGS_direct_io);
+    vhost_srv.set_advertise_notify_on_empty(FLAGS_vhost_user_notify_on_empty);
+    {
+      OssFileSystem::virtiofs::VirtioFsDispatcher::FuseInitParams ip{};
+      if (FLAGS_fuse_max_readahead > 0) ip.max_readahead = FLAGS_fuse_max_readahead;
+      if (FLAGS_fuse_max_write > 0) ip.max_write = FLAGS_fuse_max_write;
+      if (FLAGS_fuse_max_background > 0) {
+        ip.max_background = static_cast<uint16_t>(
+            std::min<uint32_t>(FLAGS_fuse_max_background, 65535u));
+      }
+      if (FLAGS_fuse_congestion_threshold > 0) {
+        ip.congestion_threshold = static_cast<uint16_t>(
+            std::min<uint32_t>(FLAGS_fuse_congestion_threshold, ip.max_background));
+      } else {
+        ip.congestion_threshold =
+            static_cast<uint16_t>(std::max<uint32_t>(1u, (ip.max_background * 3u) / 4u));
+      }
+      ip.time_gran = 1;
+      vhost_srv.set_fuse_init_params(ip);
+    }
     std::string verr;
     int vr = vhost_srv.start(
         FLAGS_vhost_user_socket, tag, eff_vhost_queues,
@@ -1855,10 +2585,6 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       err = vr;
       goto exit;
     }
-    const uint32_t eff_mount_inflight =
-        (FLAGS_vhost_user_mount_inflight_limit > 0)
-            ? FLAGS_vhost_user_mount_inflight_limit
-            : std::max<uint32_t>(64u, eff_global_inflight / 4u);
     vhost_srv.set_mount_inflight_limit(eff_mount_inflight);
 
     const std::string vhost_mount_id = "pid-" + std::to_string(::getpid());
@@ -1928,7 +2654,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
 
     LOG_INFO(
         "Listening vhost-user-fs backend (zero /dev/fuse): socket=` tag=` queues=` notify_q=`",
-        FLAGS_vhost_user_socket, tag, FLAGS_vhost_user_queues,
+        FLAGS_vhost_user_socket, tag, eff_vhost_queues,
         FLAGS_vhost_user_notify_queue ? 1 : 0);
 
     completed = 0;
@@ -1944,8 +2670,9 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     LOG_INFO("Stopping vhost-user-fs backend on `...", FLAGS_vhost_user_socket);
     OssFileSystem::Metric::set_service_ready(false);
     vhost_srv.begin_unmount_drain();
+    const bool vhost_drained = vhost_srv.drain_all_vrings(5000);
     if (oss_fs_raw) {
-      oss_fs_raw->set_shutdown_requests_drained(true);
+      oss_fs_raw->set_shutdown_requests_drained(vhost_drained);
       oss_fs_raw->detach_fuse_transport();
     }
     OssFileSystem::MultiMountControlPlane::global().remove_slot(vhost_mount_id);
@@ -1977,7 +2704,6 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     goto exit;
   }
 
-  parse_fuse_options();
   set_fuse_ll_fs(fs.get());
   fs_ops_ll = get_fuse_ll_oper();
 
@@ -2283,6 +3009,11 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           st.no_open = caps.no_open;
           st.no_opendir = caps.no_opendir;
           st.handle_killpriv = caps.handle_killpriv;
+          st.handle_killpriv_v1 = caps.handle_killpriv_v1;
+          st.handle_killpriv_v2 = caps.handle_killpriv_v2;
+          st.posix_locks = caps.posix_locks;
+          st.flock_locks = caps.flock_locks;
+          st.ioctl_dir = caps.ioctl_dir;
           st.allow_idmap = caps.allow_idmap;
           st.dont_mask = caps.dont_mask;
           std::string save_err;
@@ -2495,6 +3226,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       restore_fuse_passthrough_from_upgrade(pt_backings, pt_handles);
     }
     OssFileSystem::replay_fuse_init_for_upgrade(session, up_state);
+    OssFileSystem::Metric::mark_metrics_recovered();
     if (up_state.io_uring && !get_fuse_negotiated_caps().io_uring) {
       LOG_ERROR(
           "Smooth upgrade FUSE_IO_URING restoration failed after synthetic "
@@ -2570,6 +3302,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           fdstore_pt_path, restored_pt_backings, restored_pt_handles);
     }
     OssFileSystem::replay_fuse_init_for_upgrade(session, fdstore_st);
+    OssFileSystem::Metric::mark_metrics_recovered();
     if (fdstore_st.io_uring && !g_fdstore_mountpoint.empty()) {
       need_uring_drain_kick = true;
       uring_kick_mountpoint = g_fdstore_mountpoint;
@@ -2661,7 +3394,7 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
             ::chmod(upgrade_sock_path.c_str(), 0600) == 0 &&
             ::listen(listen_fd, 4) == 0) {
           LOG_INFO("Smooth upgrade UDS listening on `", upgrade_sock_path);
-          upgrade_listener_th = std::thread([session, listen_fd,
+          upgrade_listener_th = std::thread([session, oss_fs_raw, listen_fd,
                                              stop_fd = upgrade_stop_pipe[0],
                                              &handoff_mu, &handoff_client_fd,
                                              &handoff_state_path,
@@ -2711,6 +3444,128 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                        (cmd_str.back() == '\n' || cmd_str.back() == '\r')) {
                   cmd_str.pop_back();
                 }
+                // P56 (P0-B04): Read-only GETVERSION capability probe before
+                // upgrade/downgrade handoff (does not freeze or alter state).
+                if (cmd_str == "GETVERSION") {
+                  std::string vresp =
+                      "OK version=" +
+                      std::string(OssFileSystem::ossfs2_version_id()) +
+                      " schema=2 caps=0x1f\n";
+                  (void)::write(cfd, vresp.data(), vresp.size());
+                  ::close(cfd);
+                  continue;
+                }
+                // P66 (G63-P0-28) + P74 (G71-P0-30): Real daemon-side rollback
+                // seal protocol (`PREPARE_ROLLBACK`, `SEAL_ROLLBACK`, `THAW`).
+                // `PREPARE_ROLLBACK` validates peer capabilities and executes
+                // online preflush ONLY (keeping writes admitted); ONLY
+                // `SEAL_ROLLBACK` activates `ShardedRollbackSealGate`!
+                if (cmd_str.rfind("PREPARE_ROLLBACK", 0) == 0 ||
+                    cmd_str.rfind("SEAL_ROLLBACK", 0) == 0) {
+                  const bool is_seal =
+                      (cmd_str.rfind("SEAL_ROLLBACK", 0) == 0);
+                  uint32_t req_ver = 1;
+                  uint32_t req_caps = 0;
+                  uint64_t ttl_ms = is_seal ? 60000ULL : 3000ULL;
+                  std::istringstream rss(cmd_str);
+                  std::string verb, ver_tok, caps_tok;
+                  if (!(rss >> verb >> ver_tok >> caps_tok) ||
+                      !parse_u32_caps_auto_base(ver_tok, &req_ver) ||
+                      !parse_u32_caps_auto_base(caps_tok, &req_caps)) {
+                    const char bad[] =
+                        "ERROR: expected PREPARE_ROLLBACK|SEAL_ROLLBACK <ver> <caps> [ttl_ms]\n";
+                    (void)::write(cfd, bad, sizeof(bad) - 1);
+                    ::close(cfd);
+                    continue;
+                  }
+                  uint64_t parsed_ttl = 0;
+                  if (rss >> parsed_ttl && parsed_ttl > 0 &&
+                      parsed_ttl <= 300000ULL) {
+                    ttl_ms = parsed_ttl;
+                  }
+                  const auto cur_caps =
+                      OssFileSystem::UpgradeCapabilityVector::current();
+                  if (req_ver == 0 || req_ver > cur_caps.state_format_ver) {
+                    std::string eresp =
+                        "ERROR: incompatible target_ver=" +
+                        std::to_string(req_ver) + " active_ver=" +
+                        std::to_string(cur_caps.state_format_ver) + "\n";
+                    (void)::write(cfd, eresp.data(), eresp.size());
+                    ::close(cfd);
+                    continue;
+                  }
+                  auto active_vec = cur_caps;
+                  active_vec.state_format_ver = req_ver;
+                  const auto neg_caps = get_fuse_negotiated_caps();
+                  if (req_ver >= 2) {
+                    if (neg_caps.io_uring) {
+                      active_vec.required_caps |=
+                          OssFileSystem::UpgradeCapabilityVector::kCapIoUring;
+                    }
+                    if (neg_caps.passthrough) {
+                      active_vec.required_caps |=
+                          OssFileSystem::UpgradeCapabilityVector::kCapPassthrough;
+                    }
+                  }
+                  auto target_vec = cur_caps;
+                  target_vec.state_format_ver = req_ver;
+                  target_vec.supported_caps = req_caps;
+                  std::string cap_err;
+                  if (!OssFileSystem::check_upgrade_capability_compatibility(
+                          active_vec, target_vec, &cap_err) ||
+                      (req_ver >= 2 && req_caps == 0)) {
+                    if (cap_err.empty()) {
+                      cap_err = "target binary advertises zero capabilities";
+                    }
+                    std::string eresp =
+                        "ERROR: incompatible target capabilities: " + cap_err +
+                        "\n";
+                    (void)::write(cfd, eresp.data(), eresp.size());
+                    ::close(cfd);
+                    continue;
+                  }
+                  if (is_seal) {
+                    OssFileSystem::ShardedRollbackSealGate::global().seal_for_ms(
+                        ttl_ms);
+                  }
+                  int flush_rc = 0;
+                  if (oss_fs_raw != nullptr) {
+                    std::thread flush_th([&]() {
+                      photon::block_all_signal();
+                      photon::init(OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE);
+                      DEFER(photon::fini());
+                      flush_rc = oss_fs_raw->flush_all_dirty_inodes();
+                    });
+                    flush_th.join();
+                  }
+                  if (flush_rc < 0) {
+                    if (is_seal) {
+                      OssFileSystem::ShardedRollbackSealGate::global().unseal();
+                    }
+                    const bool is_transient =
+                        (flush_rc == -EAGAIN || flush_rc == -EBUSY);
+                    std::string eresp =
+                        std::string(is_transient ? "BUSY preflush_busy rc="
+                                                 : "ERROR preflush_failed rc=") +
+                        std::to_string(flush_rc) + "\n";
+                    (void)::write(cfd, eresp.data(), eresp.size());
+                  } else {
+                    std::string okresp =
+                        std::string(is_seal ? "OK SEALED " : "OK PREPARED ") +
+                        "target_ver=" + std::to_string(req_ver) +
+                        " ttl_ms=" + std::to_string(ttl_ms) + "\n";
+                    (void)::write(cfd, okresp.data(), okresp.size());
+                  }
+                  ::close(cfd);
+                  continue;
+                }
+                if (cmd_str == "THAW") {
+                  OssFileSystem::ShardedRollbackSealGate::global().unseal();
+                  const char thawed[] = "OK THAWED\n";
+                  (void)::write(cfd, thawed, sizeof(thawed) - 1);
+                  ::close(cfd);
+                  continue;
+                }
                 const std::string kPrefix = "HANDOFF ";
                 const std::string kDgPrefix = "HANDOFF_DOWNGRADE ";
                 bool is_dg = false;
@@ -2720,7 +3575,10 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                 if (cmd_str.rfind(kDgPrefix, 0) == 0 &&
                     cmd_str.size() > kDgPrefix.size()) {
                   std::istringstream dss(cmd_str.substr(kDgPrefix.size()));
-                  if (!(dss >> dg_ver >> dg_caps >> parsed_state_path) ||
+                  std::string dg_ver_tok, dg_caps_tok;
+                  if (!(dss >> dg_ver_tok >> dg_caps_tok >> parsed_state_path) ||
+                      !parse_u32_caps_auto_base(dg_ver_tok, &dg_ver) ||
+                      !parse_u32_caps_auto_base(dg_caps_tok, &dg_caps) ||
                       parsed_state_path.empty()) {
                     const char bad[] =
                         "ERROR: expected HANDOFF_DOWNGRADE <ver> <caps> <state_path>\n";
@@ -2888,6 +3746,11 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     st.no_open = caps.no_open;
     st.no_opendir = caps.no_opendir;
     st.handle_killpriv = caps.handle_killpriv;
+    st.handle_killpriv_v1 = caps.handle_killpriv_v1;
+    st.handle_killpriv_v2 = caps.handle_killpriv_v2;
+    st.posix_locks = caps.posix_locks;
+    st.flock_locks = caps.flock_locks;
+    st.ioctl_dir = caps.ioctl_dir;
     st.allow_idmap = caps.allow_idmap;
     st.dont_mask = caps.dont_mask;
     oss_fs_raw->export_upgrade_inodes(&st.inodes, &st.next_nodeid);
@@ -3161,6 +4024,11 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
       set_fuse_ll_fs(nullptr);
       is_stopping.store(true, std::memory_order_release);
       http_server_thread.reset();
+      // P72 (G71-P0-07): Never purge hidden/open-unlinked objects during smooth
+      // upgrade handoff — the successor process is taking over the live mount.
+      if (oss_fs_raw != nullptr) {
+        oss_fs_raw->set_shutdown_requests_drained(false);
+      }
       oss_fs_raw = nullptr;
       fs.reset();
       fdstore_slot_table.close();
@@ -3231,10 +4099,16 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
 
   if (!did_upgrade_handoff) {
     OssFileSystem::Metric::set_service_ready(false);
-    // P23 (P0-6): FUSE worker loop has exited cleanly — caller requests are
-    // drained, so ~OssFs() may safely purge mount-private hidden leftovers.
-    if (oss_fs_raw != nullptr) {
-      oss_fs_raw->set_shutdown_requests_drained(true);
+    // P72 (G71-P0-07): Do NOT unconditionally force shutdown_requests_drained
+    // to true! Preserve ossfs2_destroy()'s `!g_fuse_forced_abort &&
+    // InflightOpTracker::global().active_count() == 0` verdict (evaluated on
+    // kernel FUSE_DESTROY or during fuse_session_destroy() below), and fail
+    // closed to false whenever the loop exited with an error or active ops
+    // remain in flight.
+    if (oss_fs_raw != nullptr &&
+        (err != 0 ||
+         OssFileSystem::InflightOpTracker::global().active_count() != 0)) {
+      oss_fs_raw->set_shutdown_requests_drained(false);
     }
     // On normal shutdown (SIGTERM/SIGINT/umount), flush any still-dirty or
     // active write-passthrough inodes before tearing down the FUSE session so
@@ -3286,6 +4160,10 @@ sighandler_error:
   }
 
 exit:
+  OssFileSystem::SharedLoopRegistry::global().stop();
+  if (FLAGS_enable_ebpf_fuse_metrics) {
+    OssFileSystem::NativeEbpfFuseCollector::global().stop();
+  }
   OssFileSystem::Metric::set_service_ready(false);
   OssFileSystem::MountTracer::global().mark_phase(
       OssFileSystem::MountPhase::kStopped, err, "exit");
@@ -3742,22 +4620,26 @@ int main(int argc, char *argv[]) {
                        "Invite a user email address to access REMOTE_PATH");
 
   std::string cd_admin_socket;
+  pid_t cd_admin_pid = 0;
   std::vector<std::string> cd_admin_args;
   CLI::App *sub_cd_admin = app.add_subcommand(
       "admin",
-      "Send live control commands to a running CloudDrive mount over its UDS "
-      "admin socket (run `help` for full list: cd-status, cd-forget, "
+      "Send live control commands to a running ossfs2 / CloudDrive mount over "
+      "its UDS admin socket (run `help` for full list: cd-status, cd-forget, "
       "cd-refresh, cd-poll-now, cd-queue, cd-resolve-conflict, "
       "cd-read-cache-purge, cd-versions, cd-restore-version, "
       "cd-delete-version, cd-keep-version, cd-modify-label, cd-update-perm, "
       "cd-checkout, cd-checkin, cd-rapid-upload, cd-cloud-dl, cd-search, "
       "cd-thumbnails, cd-export-pdf, cd-transfer-share, cd-streaming-url, "
       "cd-category-list, cd-shared-drives, cd-empty-trash, cd-untrash, "
-      "cd-warmup).");
-  sub_cd_admin
-      ->add_option("-s,--socket", cd_admin_socket,
-                   "Path to CloudDrive admin_socket_path UDS socket")
-      ->required();
+      "cd-warmup, heartbeat, metrics).");
+  sub_cd_admin->add_option(
+      "-s,--socket", cd_admin_socket,
+      "Path to daemon/CloudDrive UDS admin socket (optional: auto-discovers "
+      "single live daemon under /run/ossfs2 when omitted)");
+  sub_cd_admin->add_option(
+      "-p,--pid", cd_admin_pid,
+      "Target ossfs2 daemon PID (resolves /run/ossfs2/ossfs2_uds_<pid>.sock)");
   sub_cd_admin
       ->add_option("CMD", cd_admin_args,
                    "Admin command and arguments (e.g. cd-status)")
@@ -4033,17 +4915,1359 @@ int main(int argc, char *argv[]) {
     return (rep.ok || (do_repair && rep.repaired_bytes > 0)) ? 0 : 1;
   }
 
+  // P55 (P3-07) + P59 (N-P0-28): Fast dlopen backend library preflight check
+  // with RTLD_NODELETE (never dlclose() Go/atexit plugin runtimes) and ELF
+  // (st_dev, st_ino) identity verification via /proc/self/maps.
+  if (argc >= 3 && strcmp(argv[1], "--check-backend-library") == 0) {
+    struct stat req_st {};
+    const bool have_req_st = (::stat(argv[2], &req_st) == 0);
+    void *h = ::dlopen(argv[2], RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+    if (!h) {
+      fprintf(stderr, "ERROR: dlopen(%s) failed: %s\n", argv[2],
+              ::dlerror() ? ::dlerror() : "unknown");
+      return 1;
+    }
+    if (have_req_st) {
+      bool inode_matched = false;
+      std::ifstream mfs("/proc/self/maps");
+      std::string line;
+      while (std::getline(mfs, line)) {
+        // Format: addr perms offset dev inode pathname
+        std::istringstream iss(line);
+        std::string addr, perms, off, dev_hex;
+        unsigned long long ino = 0;
+        if (iss >> addr >> perms >> off >> dev_hex >> ino) {
+          if (ino == static_cast<unsigned long long>(req_st.st_ino)) {
+            inode_matched = true;
+            break;
+          }
+        }
+      }
+      if (!inode_matched) {
+        fprintf(stderr, "ERROR: loaded library inode mismatch for %s\n", argv[2]);
+        return 1;
+      }
+    }
+    printf("OK backend library loadable: %s\n", argv[2]);
+    return 0;
+  }
+
+  // P55 (P1-40) + P59 (N-P1-30) + P76 (G71-P1-30): Native C++ `kctl` emergency
+  // VDUSE/FUSE control helper supporting `--mountpoint <mp>` resolution on BOTH
+  // `abort_vduse` and `del_vduse`, returning ENOENT (2) if unresolvable, and
+  // issuing `VDUSE_DESTROY_DEV` ioctl alongside `vdpa dev del`.
+  if (argc >= 2 && strcmp(argv[1], "kctl") == 0) {
+    if (argc < 4) {
+      fprintf(stderr,
+              "Usage: ossfs2 kctl <del_vduse|abort_vduse> "
+              "(<dev_name> | --mountpoint <mp>)\n");
+      return 2;
+    }
+    std::string sub(argv[2]);
+    if (sub != "abort_vduse" && sub != "del_vduse") {
+      fprintf(stderr, "ERROR: unknown kctl subcommand: %s\n", sub.c_str());
+      return 2;
+    }
+    std::string dev;
+    std::string match_mp;
+    std::string arg3(argv[3]);
+    if (arg3 == "--mountpoint") {
+      if (argc < 5 || argv[4][0] == '\0') {
+        fprintf(stderr, "ERROR: --mountpoint requires a non-empty path\n");
+        return 2;
+      }
+      match_mp = argv[4];
+    } else if (arg3.rfind("--mountpoint=", 0) == 0) {
+      match_mp = arg3.substr(13);
+      if (match_mp.empty()) {
+        fprintf(stderr, "ERROR: --mountpoint requires a non-empty path\n");
+        return 2;
+      }
+    } else {
+      dev = arg3;
+      if (dev.empty() || dev.find('/') != std::string::npos ||
+          dev.find("..") != std::string::npos || has_control_chars(dev) ||
+          dev.size() >= 256) {
+        fprintf(stderr, "ERROR: invalid device name\n");
+        return 2;
+      }
+    }
+    while (match_mp.size() > 1 && match_mp.back() == '/') {
+      match_mp.pop_back();
+    }
+
+    // P63 (G63-P0-08): Resolve virtiofs device & major:minor ONLY from
+    // /proc/self/mountinfo — NEVER call ::stat() on a hung mountpoint!
+    std::unordered_set<unsigned int> target_minors;
+    if (!match_mp.empty() || sub == "abort_vduse") {
+      std::ifstream mfs("/proc/self/mountinfo");
+      std::string line;
+      while (std::getline(mfs, line)) {
+        size_t sep = line.find(" - ");
+        if (sep == std::string::npos) continue;
+        std::istringstream pre(line.substr(0, sep));
+        std::string mnt_id, parent_id, majmin, root, mnt_point;
+        if (!(pre >> mnt_id >> parent_id >> majmin >> root >> mnt_point)) {
+          continue;
+        }
+        while (mnt_point.size() > 1 && mnt_point.back() == '/') {
+          mnt_point.pop_back();
+        }
+        std::istringstream post(line.substr(sep + 3));
+        std::string fstype, src;
+        if (!(post >> fstype >> src)) continue;
+        if (fstype != "virtiofs") continue;
+        bool matched = false;
+        if (!match_mp.empty()) {
+          if (mnt_point == match_mp) {
+            matched = true;
+            if (dev.empty()) dev = src;
+          }
+        } else if (src == dev) {
+          matched = true;
+        }
+        if (matched) {
+          unsigned int maj = 0, min = 0;
+          if (std::sscanf(majmin.c_str(), "%u:%u", &maj, &min) == 2 &&
+              maj == 0) {
+            target_minors.insert(min);
+          }
+        }
+      }
+    }
+    if (dev.empty()) {
+      fprintf(stderr,
+              "ERROR: %s failed: no virtiofs device found in /proc/self/mountinfo "
+              "for mountpoint %s\n",
+              sub.c_str(), match_mp.c_str());
+      return 2;  // ENOENT: never invoke ioctl or vdpa with empty device name!
+    }
+    if (dev.find('/') != std::string::npos ||
+        dev.find("..") != std::string::npos || has_control_chars(dev) ||
+        dev.size() >= 256) {
+      fprintf(stderr, "ERROR: resolved invalid virtiofs device name: %s\n",
+              dev.c_str());
+      return 2;
+    }
+
+    constexpr unsigned long kIoctlVduseDestroyDev = 0x41008103UL;
+    auto try_vduse_destroy_ioctl = [&](int *ioctl_errno_out) -> bool {
+      if (ioctl_errno_out) *ioctl_errno_out = 0;
+      int cfd = ::open("/dev/vduse/control", O_RDWR | O_CLOEXEC);
+      if (cfd < 0) {
+        if (ioctl_errno_out) *ioctl_errno_out = errno;
+        return false;
+      }
+      char name_buf[256] = {};
+      std::strncpy(name_buf, dev.c_str(), sizeof(name_buf) - 1);
+      int irc = ::ioctl(cfd, kIoctlVduseDestroyDev, name_buf);
+      int saved_err = (irc == 0) ? 0 : errno;
+      ::close(cfd);
+      if (ioctl_errno_out) *ioctl_errno_out = saved_err;
+      return irc == 0;
+    };
+
+    if (sub == "abort_vduse") {
+      for (unsigned int min : target_minors) {
+        std::string ab_path = "/sys/fs/fuse/connections/" +
+                              std::to_string(min) + "/abort";
+        int afd = ::open(ab_path.c_str(), O_WRONLY | O_CLOEXEC);
+        if (afd >= 0) {
+          const char one = '1';
+          (void)::write(afd, &one, 1);
+          ::close(afd);
+        }
+      }
+      int ioctl_err = 0;
+      if (try_vduse_destroy_ioctl(&ioctl_err)) {
+        printf("OK abort_vduse %s (ioctl)\n", dev.c_str());
+        return 0;
+      }
+      auto res = OssFileSystem::SubprocessRunner::run(
+          {"vdpa", "dev", "del", dev}, 5000);
+      if (res.exit_code == 0) {
+        (void)try_vduse_destroy_ioctl(nullptr);
+        printf("OK abort_vduse %s\n", dev.c_str());
+        return 0;
+      }
+      fprintf(stderr, "ERROR: abort_vduse %s failed (ioctl=%d vdpa=%d): %s\n",
+              dev.c_str(), ioctl_err, res.exit_code, res.output.c_str());
+      return (res.exit_code == EAGAIN || ioctl_err == EAGAIN ||
+              ioctl_err == EBUSY)
+                 ? 75
+                 : 1;
+    }
+
+    // del_vduse: detach vdpa bus device AND issue VDUSE_DESTROY_DEV ioctl.
+    auto vdpa_res =
+        OssFileSystem::SubprocessRunner::run({"vdpa", "dev", "del", dev}, 5000);
+    int ioctl_err = 0;
+    bool ioctl_ok = try_vduse_destroy_ioctl(&ioctl_err);
+    if (vdpa_res.exit_code == 0 || ioctl_ok) {
+      printf("OK del_vduse %s (vdpa=%d ioctl=%s)\n", dev.c_str(),
+             vdpa_res.exit_code, ioctl_ok ? "ok" : strerror(ioctl_err));
+      return 0;
+    }
+    fprintf(stderr, "ERROR: del_vduse %s failed (vdpa=%d ioctl=%d): %s\n",
+            dev.c_str(), vdpa_res.exit_code, ioctl_err,
+            vdpa_res.output.c_str());
+    return (vdpa_res.exit_code == EAGAIN || ioctl_err == EAGAIN ||
+            ioctl_err == EBUSY)
+               ? 75
+               : 1;
+  }
+
+  // P56 (P0-B01) + P59 (N-P0-22) + P66 (G63-P0-29) + P74 (G71-P0-27/P0-38/P1-28):
+  // Host multi-daemon pool monitor (`ossfs2 monitor`) with canonical UDS paths,
+  // non-clobbering live-slot reconciliation, verified idle-slot reaping with
+  // real stop_hook, QuotaTable loading, and resident host watchdogs + optional
+  // eBPF collector exported on `/metrics`.
+  if (argc >= 2 && strcmp(argv[1], "monitor") == 0) {
+    OssFileSystem::DaemonMonitor::Config mcfg;
+    mcfg.pool_cfg.socket_dir = "/run/ossfs2";
+    std::string metrics_sock = "/run/ossfs2/monitor.sock";
+    std::string quota_cfg_path = FLAGS_quota_config;
+    std::string mon_log_dir =
+        FLAGS_log_dir.empty() ? std::string("/var/log/ossfs2") : FLAGS_log_dir;
+    bool enable_ebpf = FLAGS_enable_ebpf_fuse_metrics;
+    bool once = false;
+    for (int i = 2; i < argc; ++i) {
+      std::string a(argv[i]);
+      if (a == "--lock" && i + 1 < argc) {
+        mcfg.lock_path = argv[++i];
+      } else if (a == "--metrics-socket" && i + 1 < argc) {
+        metrics_sock = argv[++i];
+      } else if (a == "--socket-dir" && i + 1 < argc) {
+        mcfg.pool_cfg.socket_dir = argv[++i];
+      } else if (a == "--pool-size" && i + 1 < argc) {
+        mcfg.pool_cfg.pool_size =
+            std::max<size_t>(1, std::strtoull(argv[++i], nullptr, 10));
+      } else if (a == "--quota-config" && i + 1 < argc) {
+        quota_cfg_path = argv[++i];
+      } else if (a == "--log-dir" && i + 1 < argc) {
+        mon_log_dir = argv[++i];
+      } else if (a == "--enable-ebpf") {
+        enable_ebpf = true;
+      } else if (a == "--once") {
+        once = true;
+      }
+    }
+
+    OssFileSystem::ResourceGuard::QuotaTable mon_quota_table;
+    {
+      std::string qerr;
+      if (!quota_cfg_path.empty()) {
+        (void)mon_quota_table.load_from_file(quota_cfg_path, &qerr);
+      }
+      mon_quota_table.load_from_env();
+      mcfg.budget_cfg = mon_quota_table.config_for("default");
+    }
+
+    OssFileSystem::DaemonMonitor mon(mcfg);
+    std::string lerr;
+    if (!mon.try_acquire_leader_lock(&lerr)) {
+      fprintf(stderr, "ERROR: monitor leader lock failed: %s\n", lerr.c_str());
+      return 75;
+    }
+
+    // Reconcile live canonical slot sockets (`ossfs2-slot-<sid>.sock`) and
+    // persisted MountRecordStore records without clobbering slot generations,
+    // Frozen/Draining states, or excluded flags!
+    auto reconcile_live_slots = [&]() {
+      const size_t nslots = mon.pool().pool_size();
+      std::vector<pid_t> slot_pids(nslots, 0);
+      std::vector<uint32_t> slot_active_counts(nslots, 0);
+      for (size_t sid = 0; sid < nslots; ++sid) {
+        const std::string sp =
+            OssFileSystem::DaemonPool::canonical_slot_uds_path(
+                mcfg.pool_cfg.socket_dir, sid);
+        pid_t real_pid = 0;
+        const bool alive = probe_uds_peer_pid(sp, &real_pid);
+        slot_pids[sid] = real_pid;
+        (void)mon.pool().reconcile_live_slot(static_cast<uint32_t>(sid),
+                                             real_pid, alive);
+      }
+      OssFileSystem::MountRecordStore mrs(mcfg.pool_cfg.socket_dir + "/mounts");
+      (void)mrs.archive_dead_pids();
+      auto recs = mrs.list_all_checked();
+      if (recs.damaged > 0) {
+        OssFileSystem::Metric::record_pool_alert("corrupt_record");
+      }
+      if (recs.scan_failed) {
+        OssFileSystem::Metric::record_pool_alert("record_scan_failed");
+      }
+      for (const auto &r : recs.records) {
+        if (!OssFileSystem::MountRecordStore::is_record_alive(r)) continue;
+        size_t matched_sid = nslots;
+        if (r.pid > 1) {
+          for (size_t sid = 0; sid < nslots; ++sid) {
+            if (slot_pids[sid] > 0 &&
+                static_cast<int64_t>(slot_pids[sid]) == r.pid) {
+              matched_sid = sid;
+              break;
+            }
+          }
+        }
+        if (matched_sid == nslots) {
+          size_t existing_sid = 0;
+          if (mon.pool().find_mount_slot(r.mountpoint, &existing_sid) &&
+              existing_sid < nslots) {
+            matched_sid = existing_sid;
+          } else {
+            OssFileSystem::DaemonPool::Assignment asgn;
+            if (mon.pool().assign_mount(
+                    r.mount_id.empty() ? r.mountpoint : r.mount_id,
+                    r.mountpoint, &asgn) == 0 &&
+                asgn.slot_id < nslots) {
+              matched_sid = asgn.slot_id;
+            }
+          }
+        } else if (!mon.pool().is_mount_assigned(r.mountpoint)) {
+          OssFileSystem::DaemonPool::Assignment asgn;
+          (void)mon.pool().assign_mount(
+              r.mount_id.empty() ? r.mountpoint : r.mount_id, r.mountpoint,
+              &asgn);
+        }
+        if (matched_sid < nslots) {
+          slot_active_counts[matched_sid]++;
+        }
+      }
+      for (size_t sid = 0; sid < nslots; ++sid) {
+        (void)mon.pool().sync_slot_active_mounts(sid, slot_active_counts[sid]);
+      }
+    };
+
+    OssFileSystem::AsyncRestartEventCollector restart_collector(64, "ossfs2");
+    restart_collector.start();
+    DEFER(restart_collector.stop());
+
+    bool mon_ebpf_started = false;
+    if (enable_ebpf) {
+      std::string ebpf_err;
+      if (OssFileSystem::NativeEbpfFuseCollector::global().start("",
+                                                                 &ebpf_err) ==
+          0) {
+        mon_ebpf_started = true;
+      }
+    }
+    DEFER({
+      if (mon_ebpf_started) {
+        OssFileSystem::NativeEbpfFuseCollector::global().stop();
+      }
+    });
+
+    std::atomic<uint64_t> mon_vduse_remaining{0};
+    std::atomic<uint64_t> mon_kmod_drift{0};
+    std::atomic<uint64_t> mon_kmod_sysfs_errs{0};
+    std::atomic<uint64_t> mon_log_bytes{0};
+    std::atomic<uint64_t> mon_log_files{0};
+    auto run_monitor_watchdogs = [&]() {
+      std::string kmsg_tail = read_kmsg_rolling_tail(65536);
+      if (!kmsg_tail.empty()) {
+        (void)restart_collector.enqueue_dmesg_sample(std::move(kmsg_tail));
+      }
+      auto km = OssFileSystem::KmodMonitor::sample();
+      mon_vduse_remaining.store(km.remaining_vduse_num,
+                                std::memory_order_relaxed);
+      mon_kmod_drift.store(km.version_drift ? 1ULL : 0ULL,
+                           std::memory_order_relaxed);
+      mon_kmod_sysfs_errs.store(km.sysfs_errors, std::memory_order_relaxed);
+      if (km.version_drift) {
+        OssFileSystem::Metric::record_pool_alert("kmod_version_drift");
+      }
+      if (km.remaining_vduse_num > 0) {
+        OssFileSystem::Metric::record_pool_alert("orphan_vduse_dev");
+      }
+      auto rm = OssFileSystem::RuntimeMonitor::scan_log_dirs({mon_log_dir},
+                                                             1024);
+      mon_log_bytes.store(rm.total_log_bytes, std::memory_order_relaxed);
+      mon_log_files.store(rm.log_files_counted, std::memory_order_relaxed);
+    };
+
+    reconcile_live_slots();
+    run_monitor_watchdogs();
+    auto plan = mon.plan_resize();
+    for (size_t sid : plan.slots_to_start) {
+      const std::string sp = OssFileSystem::DaemonPool::canonical_slot_uds_path(
+          mcfg.pool_cfg.socket_dir, sid);
+      pid_t real_pid = 0;
+      if (probe_uds_peer_pid(sp, &real_pid)) {
+        (void)mon.pool().reconcile_live_slot(static_cast<uint32_t>(sid),
+                                             real_pid, true);
+      }
+    }
+    printf("MONITOR_READY leader=true desired_running=%zu start=%zu shrink=%zu\n",
+           plan.desired_running, plan.slots_to_start.size(),
+           plan.slots_to_shrink.size());
+    fflush(stdout);
+    if (once) return 0;
+
+    static std::atomic<bool> g_mon_stop{false};
+    auto sig_fn = [](int) { g_mon_stop.store(true, std::memory_order_release); };
+    std::signal(SIGINT, sig_fn);
+    std::signal(SIGTERM, sig_fn);
+    OssFileSystem::Metric::set_service_ready(true);
+
+    OssFileSystem::Admin::HttpUdsServerOptions mon_srv_opts;
+    mon_srv_opts.pool_slice_name = "ossfs2";
+    mon_srv_opts.cgroup_root = "/sys/fs/cgroup";
+    mon_srv_opts.instance_state_cb = [&mon]() {
+      return format_pool_instance_state_json(mon.pool());
+    };
+
+    std::thread mon_http_th([&]() {
+      (void)OssFileSystem::Admin::start_http_uds_server(
+          g_mon_stop, metrics_sock, nullptr,
+          [&](const OssFileSystem::Admin::HttpUdsRequest &req) {
+            OssFileSystem::Admin::HttpUdsResponse r;
+            const size_t qpos = req.target.find('?');
+            const std::string_view route =
+                (qpos == std::string::npos)
+                    ? std::string_view(req.target)
+                    : std::string_view(req.target).substr(0, qpos);
+            if (route == "/metrics") {
+              r.status = 200;
+              r.content_type = "text/plain; version=0.0.4; charset=utf-8";
+              r.body = mon.aggregate_prometheus_scrapes();
+              if (r.body.empty()) {
+                r.body = OssFileSystem::Metric::format_prometheus_metrics_cached(
+                    1000);
+              }
+              auto revents = restart_collector.recent_events();
+              uint64_t oom_cnt = 0, segv_cnt = 0, sig_cnt = 0;
+              for (const auto &ev : revents) {
+                if (ev.kind == "oom_kill") {
+                  ++oom_cnt;
+                } else if (ev.kind == "segfault") {
+                  ++segv_cnt;
+                } else if (ev.kind == "signal") {
+                  ++sig_cnt;
+                }
+              }
+              const auto pool_cg =
+                  OssFileSystem::aggregate_ossfs2_pool_cgroup_memory(
+                      "/sys/fs/cgroup", "ossfs2");
+              std::ostringstream mss;
+              mss << "# TYPE ossfs2_monitor_restart_events_total gauge\n"
+                  << "ossfs2_monitor_restart_events_total{kind=\"oom_kill\"} "
+                  << oom_cnt << "\n"
+                  << "ossfs2_monitor_restart_events_total{kind=\"segfault\"} "
+                  << segv_cnt << "\n"
+                  << "ossfs2_monitor_restart_events_total{kind=\"signal\"} "
+                  << sig_cnt << "\n"
+                  << "# TYPE ossfs2_monitor_restart_samples_dropped_total counter\n"
+                  << "ossfs2_monitor_restart_samples_dropped_total "
+                  << restart_collector.dropped_samples() << "\n"
+                  << "# TYPE ossfs2_monitor_remaining_vduse_devices gauge\n"
+                  << "ossfs2_monitor_remaining_vduse_devices "
+                  << mon_vduse_remaining.load(std::memory_order_relaxed) << "\n"
+                  << "# TYPE ossfs2_monitor_kmod_version_drift gauge\n"
+                  << "ossfs2_monitor_kmod_version_drift "
+                  << mon_kmod_drift.load(std::memory_order_relaxed) << "\n"
+                  << "# TYPE ossfs2_monitor_kmod_sysfs_errors_total gauge\n"
+                  << "ossfs2_monitor_kmod_sysfs_errors_total "
+                  << mon_kmod_sysfs_errs.load(std::memory_order_relaxed) << "\n"
+                  << "# TYPE ossfs2_monitor_runtime_log_bytes gauge\n"
+                  << "ossfs2_monitor_runtime_log_bytes "
+                  << mon_log_bytes.load(std::memory_order_relaxed) << "\n"
+                  << "# TYPE ossfs2_monitor_runtime_log_files gauge\n"
+                  << "ossfs2_monitor_runtime_log_files "
+                  << mon_log_files.load(std::memory_order_relaxed) << "\n"
+                  << "# TYPE ossfs2_monitor_pool_cgroup_memory_bytes gauge\n"
+                  << "ossfs2_monitor_pool_cgroup_memory_bytes "
+                  << pool_cg.total_current_bytes << "\n";
+              r.body += mss.str();
+              if (OssFileSystem::NativeEbpfFuseCollector::global().active() &&
+                  r.body.find("ossfs2_ebpf_fuse_") == std::string::npos) {
+                r.body +=
+                    OssFileSystem::NativeEbpfFuseCollector::global()
+                        .format_prometheus();
+              }
+              return r;
+            }
+            if (route == "/v1/slots") {
+              std::ostringstream oss;
+              oss << "{\"ok\":true,\"slots\":[";
+              auto slots = mon.pool().snapshot_slots();
+              for (size_t i = 0; i < slots.size(); ++i) {
+                if (i > 0) oss << ',';
+                oss << "{\"slot_id\":" << slots[i].slot_id
+                    << ",\"pid\":" << slots[i].pid
+                    << ",\"generation\":" << slots[i].generation
+                    << ",\"state\":\""
+                    << OssFileSystem::DaemonPool::state_name(slots[i].state)
+                    << "\",\"active_mounts\":" << slots[i].active_mounts
+                    << ",\"uds_path\":\""
+                    << OssFileSystem::MultiMountControlPlane::escape_json_bounded(
+                           slots[i].uds_path)
+                    << "\"}";
+              }
+              oss << "]}\n";
+              r.status = 200;
+              r.body = oss.str();
+              return r;
+            }
+            if (route == "/v1/status") {
+              const auto pool_cg =
+                  OssFileSystem::aggregate_ossfs2_pool_cgroup_memory(
+                      "/sys/fs/cgroup", "ossfs2");
+              auto dec =
+                  mon.check_host_mount_admission(pool_cg.total_current_bytes);
+              std::ostringstream oss;
+              oss << "{\"ok\":true,\"leader\":true,\"slots\":"
+                  << mon.pool().pool_size()
+                  << ",\"socket_dir\":\""
+                  << OssFileSystem::MultiMountControlPlane::escape_json_bounded(
+                         mcfg.pool_cfg.socket_dir)
+                  << "\",\"quota_tiers\":" << mon_quota_table.tier_count()
+                  << ",\"pool_cgroup_mem_bytes\":"
+                  << pool_cg.total_current_bytes
+                  << ",\"admit_new_mount\":"
+                  << (dec.status ==
+                              OssFileSystem::ResourceGuard::AdmitStatus::kOk
+                          ? "true"
+                          : "false")
+                  << "}\n";
+              r.status = 200;
+              r.body = oss.str();
+              return r;
+            }
+            r.status = 404;
+            r.body = "{\"ok\":false,\"error\":\"not_found\"}\n";
+            return r;
+          },
+          &mon_srv_opts);
+    });
+
+    uint64_t mon_ticks = 0;
+    while (!g_mon_stop.load(std::memory_order_acquire)) {
+      reconcile_live_slots();
+      if (++mon_ticks % 20 == 0) {
+        run_monitor_watchdogs();
+      }
+      auto p = mon.plan_resize();
+      (void)mon.reap_idle_slots(
+          p.slots_to_shrink,
+          [&](size_t sid) -> bool {
+            // Confirm active_mounts == 0 via MountRecordStore AND live UDS!
+            auto snap = mon.pool().get_slot(sid);
+            if (snap.active_mounts > 0) return false;
+            OssFileSystem::MountRecordStore mrs(mcfg.pool_cfg.socket_dir +
+                                                "/mounts");
+            for (const auto &rec : mrs.list_all()) {
+              if (!OssFileSystem::MountRecordStore::is_record_alive(rec)) {
+                continue;
+              }
+              if (snap.pid > 1 && rec.pid == snap.pid) return false;
+            }
+            const std::string sp =
+                OssFileSystem::DaemonPool::canonical_slot_uds_path(
+                    mcfg.pool_cfg.socket_dir, sid);
+            if (!::probe_uds_socket_alive(sp)) {
+              return true;
+            }
+            std::string resp;
+            if (send_posix_uds_line_cmd_long(sp, "mountpoint status", &resp,
+                                             2000) != 0) {
+              return false;
+            }
+            return resp.find("\"slot_count\":0") != std::string::npos ||
+                   resp.find("\"slot_count\": 0") != std::string::npos ||
+                   resp.find("\"active_mounts\":0") != std::string::npos;
+          },
+          [&](const OssFileSystem::DaemonPool::DaemonSlot &slot) -> int {
+            // Real stop_hook: never signal monitor's own PID or PID <= 1.
+            if (slot.pid > 1 && slot.pid != static_cast<int64_t>(::getpid())) {
+              if (::kill(static_cast<pid_t>(slot.pid), SIGTERM) == 0 ||
+                  errno == ESRCH) {
+                return 0;
+              }
+              return -errno;
+            }
+            if (!::probe_uds_socket_alive(slot.uds_path)) {
+              return 0;
+            }
+            auto sr = OssFileSystem::SubprocessRunner::run(
+                {"systemctl", "stop", slot.name + ".service"}, 5000);
+            return (sr.exit_code == 0) ? 0 : -EIO;
+          });
+      ::usleep(500 * 1000);
+    }
+    OssFileSystem::Metric::set_service_ready(false);
+    if (mon_http_th.joinable()) mon_http_th.join();
+    return 0;
+  }
+
+  // P56 (P0-B02) + P59 (N-P0-22) + P66 (G63-P0-29) + P74 (G71-P0-28/P1-26):
+  // Real HTTP-over-UDS controller wired with MountRecordStore reconciliation,
+  // QuotaTable + pool-wide cgroup memory, query_params support, HttpUdsServerOptions,
+  // canonical UDS long-path routing, control-char injection guards, and
+  // owning-daemon preflush before umount2().
+  if (argc >= 2 && strcmp(argv[1], "controller") == 0) {
+    std::string sock = "/run/ossfs2/controller.socket";
+    std::string socket_dir = "/run/ossfs2";
+    std::string quota_cfg_path = FLAGS_quota_config;
+    std::string pool_slice_prefix = "ossfs2";
+    size_t max_inflight = 32;
+    size_t pool_size = 4;
+    for (int i = 2; i < argc; ++i) {
+      std::string a(argv[i]);
+      if (a == "--socket" && i + 1 < argc) {
+        sock = argv[++i];
+      } else if (a == "--socket-dir" && i + 1 < argc) {
+        socket_dir = argv[++i];
+      } else if (a == "--max-inflight" && i + 1 < argc) {
+        max_inflight =
+            std::max<size_t>(1, std::strtoull(argv[++i], nullptr, 10));
+      } else if (a == "--pool-size" && i + 1 < argc) {
+        pool_size = std::max<size_t>(1, std::strtoull(argv[++i], nullptr, 10));
+      } else if (a == "--quota-config" && i + 1 < argc) {
+        quota_cfg_path = argv[++i];
+      } else if (a == "--slice-prefix" && i + 1 < argc) {
+        pool_slice_prefix = argv[++i];
+      }
+    }
+    static std::atomic<bool> g_ctrl_stop{false};
+    auto sig_fn = [](int) { g_ctrl_stop.store(true, std::memory_order_release); };
+    std::signal(SIGINT, sig_fn);
+    std::signal(SIGTERM, sig_fn);
+
+    OssFileSystem::ControlAdmissionGate gate(max_inflight, 10000);
+    OssFileSystem::DaemonPool::Config pcfg;
+    pcfg.pool_size = pool_size;
+    pcfg.socket_dir = socket_dir;
+    OssFileSystem::DaemonPool ctrl_pool(pcfg);
+
+    auto reconcile_ctrl_pool = [&]() {
+      const size_t nslots = ctrl_pool.pool_size();
+      std::vector<pid_t> slot_pids(nslots, 0);
+      for (size_t s = 0; s < nslots; ++s) {
+        const std::string sp =
+            OssFileSystem::DaemonPool::canonical_slot_uds_path(socket_dir, s);
+        pid_t real_pid = 0;
+        const bool alive = probe_uds_peer_pid(sp, &real_pid);
+        slot_pids[s] = real_pid;
+        if (alive) {
+          (void)ctrl_pool.reconcile_live_slot(static_cast<uint32_t>(s),
+                                              real_pid, true);
+        }
+      }
+      OssFileSystem::MountRecordStore ctrl_mrs(socket_dir + "/mounts");
+      (void)ctrl_mrs.archive_dead_pids();
+      auto recs = ctrl_mrs.list_all_checked();
+      for (const auto &r : recs.records) {
+        if (!OssFileSystem::MountRecordStore::is_record_alive(r)) continue;
+        size_t matched_sid = nslots;
+        if (r.pid > 1) {
+          for (size_t s = 0; s < nslots; ++s) {
+            if (slot_pids[s] > 0 &&
+                static_cast<int64_t>(slot_pids[s]) == r.pid) {
+              matched_sid = s;
+              break;
+            }
+          }
+          if (matched_sid == nslots) {
+            size_t home = ctrl_pool.home_slot_for(
+                r.mount_id.empty() ? r.mountpoint : r.mount_id);
+            if (home < nslots) {
+              (void)ctrl_pool.reconcile_live_slot(
+                  static_cast<uint32_t>(home), static_cast<pid_t>(r.pid), true);
+              slot_pids[home] = static_cast<pid_t>(r.pid);
+              matched_sid = home;
+            }
+          }
+        }
+        OssFileSystem::DaemonPool::Assignment asgn;
+        (void)ctrl_pool.assign_mount(
+            r.mount_id.empty() ? r.mountpoint : r.mount_id, r.mountpoint,
+            &asgn);
+      }
+    };
+    reconcile_ctrl_pool();
+
+    OssFileSystem::ResourceGuard::QuotaTable qt;
+    {
+      std::string qerr;
+      if (!quota_cfg_path.empty()) {
+        (void)qt.load_from_file(quota_cfg_path, &qerr);
+      }
+      qt.load_from_env();
+    }
+
+    OssFileSystem::FuseClientProxy proxy(&ctrl_pool, /*max_retries=*/2);
+
+    auto extract_param = [](const OssFileSystem::Admin::HttpUdsRequest &req,
+                            const std::string &key) -> std::string {
+      std::string val = extract_top_level_json_string(req.body, key);
+      if (!val.empty()) return val;
+      auto it = req.query_params.find(key);
+      if (it != req.query_params.end()) return it->second;
+      return {};
+    };
+
+    auto lookup_owner_mount_uds =
+        [&](const std::string &mp, size_t *owner_slot_out, bool *mapped_out,
+            std::string *owner_uds_out) {
+          if (owner_slot_out) *owner_slot_out = 0;
+          if (mapped_out) *mapped_out = false;
+          if (owner_uds_out) owner_uds_out->clear();
+          size_t sid = 0;
+          std::string uds;
+          if (ctrl_pool.find_mount_slot(mp, &sid, &uds)) {
+            if (owner_slot_out) *owner_slot_out = sid;
+            if (mapped_out) *mapped_out = true;
+            if (owner_uds_out) {
+              *owner_uds_out =
+                  uds.empty()
+                      ? OssFileSystem::DaemonPool::canonical_slot_uds_path(
+                            socket_dir, sid)
+                      : uds;
+            }
+            return;
+          }
+          const std::vector<std::string> rec_dirs = {
+              socket_dir + "/mounts",
+              OssFileSystem::MountRecordStore::default_mount_records_dir()};
+          for (const auto &rdir : rec_dirs) {
+            OssFileSystem::MountRecordStore mrs(rdir);
+            for (const auto &rec : mrs.list_all()) {
+              if (rec.mountpoint != mp ||
+                  !OssFileSystem::MountRecordStore::is_record_alive(rec)) {
+                continue;
+              }
+              auto slots = ctrl_pool.snapshot_slots();
+              for (const auto &sl : slots) {
+                if (rec.pid > 1 && sl.pid == rec.pid) {
+                  if (owner_slot_out) *owner_slot_out = sl.slot_id;
+                  if (mapped_out) *mapped_out = true;
+                  if (owner_uds_out) {
+                    *owner_uds_out =
+                        OssFileSystem::DaemonPool::canonical_slot_uds_path(
+                            socket_dir, sl.slot_id);
+                  }
+                  return;
+                }
+              }
+              if (rec.pid > 1 && owner_uds_out) {
+                *owner_uds_out =
+                    OssFileSystem::Admin::generate_uds_path_from_pid(
+                        static_cast<pid_t>(rec.pid));
+              }
+              return;
+            }
+          }
+        };
+
+    OssFileSystem::Metric::set_service_ready(true);
+    OssFileSystem::Admin::HttpUdsRouteHandler ctrl_handler =
+        [&](const OssFileSystem::Admin::HttpUdsRequest &req) {
+          OssFileSystem::Admin::HttpUdsResponse resp;
+          const size_t qpos = req.target.find('?');
+          const std::string_view route =
+              (qpos == std::string::npos)
+                  ? std::string_view(req.target)
+                  : std::string_view(req.target).substr(0, qpos);
+          const std::string mp = extract_param(req, "mountpoint");
+          if (!is_safe_ctl_path(mp)) {
+            resp.status = 400;
+            resp.body =
+                "{\"ok\":false,\"error\":\"invalid_mountpoint\",\"request_id\":\"" +
+                req.request_id + "\"}\n";
+            return resp;
+          }
+          if (route == "/v1/mount") {
+            const std::string backend = extract_param(req, "backend");
+            const std::string profile = extract_param(req, "profile");
+            const std::string opts_str = extract_param(req, "options");
+            if (has_control_chars(opts_str)) {
+              resp.status = 400;
+              resp.body =
+                  "{\"ok\":false,\"error\":\"invalid_options\",\"request_id\":\"" +
+                  req.request_id + "\"}\n";
+              return resp;
+            }
+            size_t total_active = 0;
+            size_t running_slots = 0;
+            for (const auto &sl : ctrl_pool.snapshot_slots()) {
+              total_active += sl.active_mounts;
+              if (sl.state == OssFileSystem::DaemonPool::SlotState::kRunning) {
+                ++running_slots;
+              }
+            }
+            if (running_slots == 0) {
+              reconcile_ctrl_pool();
+              for (const auto &sl : ctrl_pool.snapshot_slots()) {
+                if (sl.state ==
+                    OssFileSystem::DaemonPool::SlotState::kRunning) {
+                  ++running_slots;
+                }
+              }
+              if (running_slots == 0) {
+                // Standalone controller mode (spawning ossfs2 mount directly).
+                (void)ctrl_pool.spawn_slot(0, static_cast<int64_t>(::getpid()));
+              }
+            }
+            const auto pool_cg =
+                OssFileSystem::aggregate_ossfs2_pool_cgroup_memory(
+                    "/sys/fs/cgroup", pool_slice_prefix);
+            const std::string qtag = qt.pick_tag(backend, profile);
+            auto rdec = qt.admit_for_tag(qtag, total_active,
+                                         pool_cg.total_current_bytes);
+            if (rdec.status != OssFileSystem::ResourceGuard::AdmitStatus::kOk) {
+              resp.status = 503;
+              resp.body =
+                  "{\"ok\":false,\"error\":\"resource_limited\",\"quota_tag\":\"" +
+                  OssFileSystem::MultiMountControlPlane::escape_json_bounded(
+                      qtag) +
+                  "\",\"detail\":\"" +
+                  OssFileSystem::MultiMountControlPlane::escape_json_bounded(
+                      rdec.reason) +
+                  "\",\"request_id\":\"" + req.request_id + "\"}\n";
+              return resp;
+            }
+            OssFileSystem::FuseClientProxy::MountRequest mreq;
+            mreq.client_id = extract_param(req, "client_id");
+            if (mreq.client_id.empty()) mreq.client_id = "ctrl";
+            mreq.mountpoint = mp;
+            mreq.options = opts_str;
+            auto mres = proxy.mount(
+                mreq,
+                [&](const OssFileSystem::DaemonPool::Assignment &,
+                    const OssFileSystem::FuseClientProxy::MountRequest &r) {
+                  OssFileSystem::ControlError ce;
+                  if (r.options.find("dry_run=1") != std::string::npos) {
+                    return ce;
+                  }
+                  std::vector<std::string> cmd = {"/proc/self/exe", "mount",
+                                                  r.mountpoint};
+                  if (!r.options.empty()) {
+                    auto opt_toks =
+                        split_mount_options(r.options, /*decode=*/true);
+                    if (opt_toks.empty()) {
+                      ce.code = EINVAL;
+                      ce.error_domain = "mount";
+                      ce.detail_code = "INVALID_ARG";
+                      return ce;
+                    }
+                    for (const auto &tok : opt_toks) {
+                      if (tok.rfind("--", 0) == 0) {
+                        cmd.push_back(tok);
+                      } else {
+                        cmd.push_back("--" + tok);
+                      }
+                    }
+                  }
+                  auto sr = OssFileSystem::SubprocessRunner::run(cmd, 15000);
+                  if (sr.exit_code != 0) {
+                    ce.code = sr.timed_out ? ETIMEDOUT : EIO;
+                    ce.error_domain = "mount";
+                    ce.detail_code = sr.timed_out ? "TIMEOUT" : "MOUNT_FAILED";
+                  }
+                  return ce;
+                });
+            resp.status = mres.ok ? 200
+                                  : (mres.posix_errno == EEXIST
+                                         ? 409
+                                         : (mres.posix_errno == EINVAL ? 400
+                                                                       : 500));
+            resp.body = std::string("{\"ok\":") + (mres.ok ? "true" : "false") +
+                        ",\"slot_id\":" + std::to_string(mres.slot_id) +
+                        ",\"errno\":" + std::to_string(mres.posix_errno) +
+                        ",\"request_id\":\"" + req.request_id + "\"}\n";
+            return resp;
+          }
+          if (route == "/v1/umount") {
+            size_t owner_slot = 0;
+            bool owner_mapped = false;
+            std::string owner_uds;
+            lookup_owner_mount_uds(mp, &owner_slot, &owner_mapped, &owner_uds);
+            auto do_umount =
+                [&](size_t, const std::string &target_mp)
+                    -> OssFileSystem::ControlError {
+                  OssFileSystem::ControlError ce;
+                  if (!owner_uds.empty() &&
+                      ::probe_uds_socket_alive(owner_uds) &&
+                      is_safe_ctl_token(target_mp)) {
+                    std::string pf_resp;
+                    (void)send_posix_uds_line_cmd_long(
+                        owner_uds, "mountpoint preflush " + target_mp + " 5000",
+                        &pf_resp, 5000);
+                  }
+                  if (::umount2(target_mp.c_str(), 0) != 0) {
+                    int uerr = errno;
+                    if (uerr != EINVAL && uerr != ENOENT) {
+                      auto sr = OssFileSystem::SubprocessRunner::run(
+                          {"umount", target_mp}, 10000);
+                      if (sr.exit_code != 0) {
+                        ce.code =
+                            sr.timed_out ? ETIMEDOUT : (uerr ? uerr : EBUSY);
+                        ce.error_domain = "umount";
+                        ce.detail_code = "UMOUNT_FAILED";
+                      }
+                    }
+                  }
+                  return ce;
+                };
+            if (owner_mapped) {
+              auto ures = proxy.umount(owner_slot, mp, do_umount);
+              resp.status =
+                  ures.ok ? 200 : (ures.posix_errno == EBUSY ? 409 : 500);
+              resp.body =
+                  std::string("{\"ok\":") + (ures.ok ? "true" : "false") +
+                  ",\"owner_mapped\":true,\"slot_id\":" +
+                  std::to_string(owner_slot) + ",\"slot_released\":" +
+                  (ures.slot_released ? "true" : "false") +
+                  ",\"request_id\":\"" + req.request_id + "\"}\n";
+              return resp;
+            }
+            auto ce = do_umount(0, mp);
+            resp.status = ce.ok() ? 200 : (ce.code == EBUSY ? 409 : 500);
+            resp.body =
+                std::string("{\"ok\":") + (ce.ok() ? "true" : "false") +
+                ",\"owner_mapped\":false,\"slot_released\":false,\"errno\":" +
+                std::to_string(ce.code) + ",\"request_id\":\"" +
+                req.request_id + "\"}\n";
+            return resp;
+          }
+          if (route == "/v1/switchbackend") {
+            const std::string target_backend = extract_param(req, "backend");
+            const std::string target_cfg = extract_param(req, "config");
+            const std::string target_bucket = extract_param(req, "bucket");
+            const std::string eff_backend =
+                !target_backend.empty() ? target_backend : target_cfg;
+            if (eff_backend.empty()) {
+              resp.status = 400;
+              resp.body =
+                  "{\"ok\":false,\"error\":\"missing_backend\",\"request_id\":\"" +
+                  req.request_id + "\"}\n";
+              return resp;
+            }
+            size_t owner_slot = 0;
+            bool owner_mapped = false;
+            std::string slot_sock = extract_param(req, "socket");
+            std::string slot_id = extract_param(req, "slot_id");
+            if (slot_sock.empty()) {
+              lookup_owner_mount_uds(mp, &owner_slot, &owner_mapped, &slot_sock);
+            }
+            if (slot_id.empty()) {
+              slot_id = "slot-" + std::to_string(owner_slot);
+            }
+            if (!is_safe_ctl_token(slot_id) ||
+                !is_safe_ctl_token(eff_backend) ||
+                (!target_bucket.empty() && !is_safe_ctl_token(target_bucket)) ||
+                (!slot_sock.empty() && has_control_chars(slot_sock))) {
+              resp.status = 400;
+              resp.body =
+                  "{\"ok\":false,\"error\":\"invalid_argument\",\"detail\":"
+                  "\"control characters or whitespace not permitted\","
+                  "\"request_id\":\"" +
+                  req.request_id + "\"}\n";
+              return resp;
+            }
+            if (slot_sock.empty()) {
+              slot_sock = OssFileSystem::DaemonPool::canonical_slot_uds_path(
+                  socket_dir, owner_slot);
+            }
+            std::string rpc_cmd =
+                "cd-switch-backend " + slot_id + " " + eff_backend;
+            if (!target_bucket.empty()) rpc_cmd += " " + target_bucket;
+            std::string rpc_resp;
+            int rrc = send_posix_uds_line_cmd_long(slot_sock, rpc_cmd,
+                                                   &rpc_resp, 10000);
+            const bool ok =
+                (rrc == 0 && rpc_resp.find("\"ok\":true") != std::string::npos);
+            resp.status = ok ? 200 : (rrc == -ENOENT ? 404 : 500);
+            resp.body =
+                std::string("{\"ok\":") + (ok ? "true" : "false") +
+                ",\"slot_id\":\"" +
+                OssFileSystem::MultiMountControlPlane::escape_json_bounded(
+                    slot_id) +
+                "\",\"request_id\":\"" + req.request_id + "\"}\n";
+            return resp;
+          }
+          resp.status = 404;
+          resp.body = "{\"ok\":false,\"error\":\"not_found\"}\n";
+          return resp;
+        };
+
+    OssFileSystem::Admin::HttpUdsServerOptions ctrl_srv_opts;
+    ctrl_srv_opts.pool_slice_name = pool_slice_prefix;
+    ctrl_srv_opts.cgroup_root = "/sys/fs/cgroup";
+    ctrl_srv_opts.instance_state_cb = [&ctrl_pool]() {
+      return format_pool_instance_state_json(ctrl_pool);
+    };
+
+    int rc = OssFileSystem::Admin::start_http_uds_server(
+        g_ctrl_stop, sock, &gate, std::move(ctrl_handler), &ctrl_srv_opts);
+    OssFileSystem::Metric::set_service_ready(false);
+    if (rc < 0) {
+      fprintf(stderr, "ERROR: controller failed on %s: %s\n", sock.c_str(),
+              strerror(-rc));
+      return 1;
+    }
+    return 0;
+  }
+
+  // P56 (P0-B05) + P59 (N-P0-22) + P66 (G63-P0-30) + P74 (G71-P0-29):
+  // Persistent multi-threaded control worker supporting mount, umount (with
+  // owning-daemon preflush), switch_backend, status, and ping in both JSON and
+  // line protocols with control-char injection guards, structured ControlError
+  // payloads, and queue_wait_us/execution_us timing stats.
+  if (argc >= 2 && strcmp(argv[1], "control-worker") == 0) {
+    std::string sock = "/run/ossfs2/control_worker.sock";
+    std::string socket_dir = "/run/ossfs2";
+    size_t nworkers = 4;
+    for (int i = 2; i < argc; ++i) {
+      std::string a(argv[i]);
+      if (a == "--socket" && i + 1 < argc) {
+        sock = argv[++i];
+      } else if (a == "--socket-dir" && i + 1 < argc) {
+        socket_dir = argv[++i];
+      } else if (a == "--workers" && i + 1 < argc) {
+        nworkers = std::max<size_t>(1, std::strtoull(argv[++i], nullptr, 10));
+      }
+    }
+    static std::atomic<bool> g_cw_stop{false};
+    auto sig_fn = [](int) { g_cw_stop.store(true, std::memory_order_release); };
+    std::signal(SIGINT, sig_fn);
+    std::signal(SIGTERM, sig_fn);
+
+    auto cw_find_owner_uds = [&](const std::string &mp,
+                                 const std::string &explicit_sock) -> std::string {
+      if (!explicit_sock.empty()) return explicit_sock;
+      const std::vector<std::string> rec_dirs = {
+          socket_dir + "/mounts",
+          OssFileSystem::MountRecordStore::default_mount_records_dir()};
+      for (const auto &rdir : rec_dirs) {
+        OssFileSystem::MountRecordStore mrs(rdir);
+        for (const auto &rec : mrs.list_all()) {
+          if (rec.mountpoint == mp &&
+              OssFileSystem::MountRecordStore::is_record_alive(rec) &&
+              rec.pid > 1) {
+            return OssFileSystem::Admin::generate_uds_path_from_pid(
+                static_cast<pid_t>(rec.pid));
+          }
+        }
+      }
+      return {};
+    };
+
+    OssFileSystem::ControlWorker *worker_ptr = nullptr;
+    OssFileSystem::ControlWorker worker(
+        sock, nworkers,
+        [&cw_find_owner_uds, &worker_ptr](
+            const std::string &line,
+            const OssFileSystem::ControlWorker::CancelCheckFn &cancelled) {
+          const auto req_t0 = std::chrono::steady_clock::now();
+          auto cur_qwait_us = [&]() -> uint64_t {
+            return worker_ptr ? worker_ptr->timing_stats().last_queue_wait_us
+                              : 0ULL;
+          };
+          auto cur_exec_us = [&]() -> uint64_t {
+            return static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - req_t0)
+                    .count());
+          };
+          auto make_err = [&](int code, const char *domain,
+                              const char *detail_code, const std::string &msg,
+                              const std::string &req_id = {}) {
+            OssFileSystem::ControlError ce;
+            ce.code = code;
+            ce.error_domain = domain;
+            ce.detail_code = detail_code;
+            ce.request_id = req_id;
+            ce.message = msg;
+            return make_control_error_json(ce, cur_qwait_us(), cur_exec_us());
+          };
+
+          if (cancelled()) {
+            if (!line.empty() && line.front() == '{') {
+              return make_err(ECANCELED, "control", "CANCELLED", "cancelled");
+            }
+            return std::string("ERROR cancelled");
+          }
+
+          if (!line.empty() && line.front() == '{') {
+            const std::string cmd = extract_top_level_json_string(line, "cmd");
+            const std::string req_id =
+                extract_top_level_json_string(line, "request_id");
+            if (cmd == "ping") {
+              return std::string("{\"ok\":true,\"reply\":\"PONG\",\"queue_wait_us\":") +
+                     std::to_string(cur_qwait_us()) + ",\"execution_us\":" +
+                     std::to_string(cur_exec_us()) + "}";
+            }
+            if (cmd == "status") {
+              auto ts = worker_ptr
+                            ? worker_ptr->timing_stats()
+                            : OssFileSystem::ControlWorker::TimingStats{};
+              std::ostringstream oss;
+              oss << "{\"ok\":true,\"pid\":" << static_cast<long long>(::getpid())
+                  << ",\"version\":\""
+                  << (OssFileSystem::ossfs2_version_id()
+                          ? OssFileSystem::ossfs2_version_id()
+                          : "unknown")
+                  << "\",\"requests\":" << ts.requests
+                  << ",\"queue_wait_us\":" << ts.last_queue_wait_us
+                  << ",\"max_queue_wait_us\":" << ts.max_queue_wait_us
+                  << ",\"execution_us\":" << ts.last_execution_us
+                  << ",\"max_execution_us\":" << ts.max_execution_us << "}";
+              return oss.str();
+            }
+            if (cmd == "mount") {
+              const std::string mp =
+                  extract_top_level_json_string(line, "mountpoint");
+              const std::string opts =
+                  extract_top_level_json_string(line, "options");
+              if (!is_safe_ctl_path(mp)) {
+                return make_err(EINVAL, "mount", "INVALID_ARG",
+                                "invalid_mountpoint", req_id);
+              }
+              if (has_control_chars(opts)) {
+                return make_err(EINVAL, "mount", "INVALID_ARG",
+                                "invalid_options", req_id);
+              }
+              if (cancelled()) {
+                return make_err(ECANCELED, "mount", "CANCELLED", "cancelled",
+                                req_id);
+              }
+              if (opts.find("dry_run=1") != std::string::npos) {
+                return std::string("{\"ok\":true,\"mountpoint\":\"") +
+                       OssFileSystem::MultiMountControlPlane::escape_json_bounded(
+                           mp) +
+                       "\",\"queue_wait_us\":" + std::to_string(cur_qwait_us()) +
+                       ",\"execution_us\":" + std::to_string(cur_exec_us()) +
+                       "}";
+              }
+              std::vector<std::string> argv_cmd = {"/proc/self/exe", "mount",
+                                                   mp};
+              if (!opts.empty()) {
+                auto opt_toks = split_mount_options(opts, /*decode=*/true);
+                if (opt_toks.empty()) {
+                  return make_err(EINVAL, "mount", "INVALID_ARG",
+                                  "invalid_mount_options", req_id);
+                }
+                for (const auto &tok : opt_toks) {
+                  if (tok.rfind("--", 0) == 0) {
+                    argv_cmd.push_back(tok);
+                  } else {
+                    argv_cmd.push_back("--" + tok);
+                  }
+                }
+              }
+              auto sr = OssFileSystem::SubprocessRunner::run(argv_cmd, 15000);
+              if (sr.exit_code != 0) {
+                return make_err(sr.timed_out ? ETIMEDOUT : EIO, "mount",
+                                sr.timed_out ? "TIMEOUT" : "MOUNT_FAILED",
+                                sr.output.empty() ? "mount failed" : sr.output,
+                                req_id);
+              }
+              return std::string("{\"ok\":true,\"mountpoint\":\"") +
+                     OssFileSystem::MultiMountControlPlane::escape_json_bounded(
+                         mp) +
+                     "\",\"queue_wait_us\":" + std::to_string(cur_qwait_us()) +
+                     ",\"execution_us\":" + std::to_string(cur_exec_us()) + "}";
+            }
+            if (cmd == "umount") {
+              const std::string mp =
+                  extract_top_level_json_string(line, "mountpoint");
+              const std::string explicit_sock =
+                  extract_top_level_json_string(line, "socket");
+              if (!is_safe_ctl_path(mp) ||
+                  (!explicit_sock.empty() && has_control_chars(explicit_sock))) {
+                return make_err(EINVAL, "umount", "INVALID_ARG",
+                                "invalid_mountpoint", req_id);
+              }
+              if (cancelled()) {
+                return make_err(ECANCELED, "umount", "CANCELLED", "cancelled",
+                                req_id);
+              }
+              const std::string owner_uds =
+                  cw_find_owner_uds(mp, explicit_sock);
+              if (!owner_uds.empty() && ::probe_uds_socket_alive(owner_uds) &&
+                  is_safe_ctl_token(mp)) {
+                std::string pf_resp;
+                (void)send_posix_uds_line_cmd_long(
+                    owner_uds, "mountpoint preflush " + mp + " 5000", &pf_resp,
+                    5000);
+              }
+              if (::umount2(mp.c_str(), 0) == 0) {
+                return std::string("{\"ok\":true,\"mountpoint\":\"") +
+                       OssFileSystem::MultiMountControlPlane::escape_json_bounded(
+                           mp) +
+                       "\",\"queue_wait_us\":" + std::to_string(cur_qwait_us()) +
+                       ",\"execution_us\":" + std::to_string(cur_exec_us()) +
+                       "}";
+              }
+              int uerr = errno;
+              return make_err(uerr, "umount", "UMOUNT_FAILED", strerror(uerr),
+                              req_id);
+            }
+            if (cmd == "switch_backend") {
+              const std::string target_sock =
+                  extract_top_level_json_string(line, "socket");
+              const std::string slot_id =
+                  extract_top_level_json_string(line, "slot_id");
+              const std::string backend =
+                  extract_top_level_json_string(line, "backend");
+              const std::string bucket =
+                  extract_top_level_json_string(line, "bucket");
+              if (target_sock.empty() || slot_id.empty() || backend.empty()) {
+                return make_err(EINVAL, "control", "INVALID_ARG",
+                                "missing_fields", req_id);
+              }
+              if (has_control_chars(target_sock) ||
+                  !is_safe_ctl_token(slot_id) || !is_safe_ctl_token(backend) ||
+                  (!bucket.empty() && !is_safe_ctl_token(bucket))) {
+                return make_err(EINVAL, "control", "INVALID_ARG",
+                                "control_char_or_whitespace_rejected", req_id);
+              }
+              std::string rpc = "cd-switch-backend " + slot_id + " " + backend;
+              if (!bucket.empty()) rpc += " " + bucket;
+              std::string resp;
+              int rrc =
+                  send_posix_uds_line_cmd_long(target_sock, rpc, &resp, 10000);
+              if (rrc == 0) return resp;
+              return make_err(-rrc, "control", "UDS_RPC_FAILED", strerror(-rrc),
+                              req_id);
+            }
+            return make_err(ENOTSUP, "control", "UNSUPPORTED_CMD",
+                            "unsupported_cmd", req_id);
+          }
+
+          if (has_control_chars(line)) {
+            return std::string("ERROR invalid_control_chars");
+          }
+          std::istringstream iss(line);
+          std::vector<std::string> toks;
+          std::string tok;
+          while (iss >> tok) toks.push_back(std::move(tok));
+          if (toks.empty()) return std::string("ERROR empty");
+          if (toks[0] == "ping") return std::string("PONG");
+          if (toks[0] == "status") {
+            auto ts = worker_ptr ? worker_ptr->timing_stats()
+                                 : OssFileSystem::ControlWorker::TimingStats{};
+            return std::string("OK pid=") + std::to_string(::getpid()) +
+                   " version=" +
+                   (OssFileSystem::ossfs2_version_id()
+                        ? OssFileSystem::ossfs2_version_id()
+                        : "unknown") +
+                   " queue_wait_us=" + std::to_string(ts.last_queue_wait_us) +
+                   " execution_us=" + std::to_string(ts.last_execution_us);
+          }
+          if (toks[0] == "mount" && toks.size() >= 2) {
+            if (!is_safe_ctl_path(toks[1])) {
+              return std::string("ERROR mount domain=mount errno=") +
+                     std::to_string(EINVAL) + " detail=invalid_mountpoint";
+            }
+            if (cancelled()) return std::string("ERROR cancelled");
+            const std::string opts = (toks.size() >= 3) ? toks[2] : std::string();
+            if (opts.find("dry_run=1") != std::string::npos) {
+              return std::string("OK mount ") + toks[1] +
+                     " queue_wait_us=" + std::to_string(cur_qwait_us()) +
+                     " execution_us=" + std::to_string(cur_exec_us());
+            }
+            std::vector<std::string> argv_cmd = {"/proc/self/exe", "mount",
+                                                 toks[1]};
+            if (!opts.empty()) {
+              auto opt_toks = split_mount_options(opts, /*decode=*/true);
+              if (opt_toks.empty()) {
+                return std::string("ERROR mount domain=mount errno=") +
+                       std::to_string(EINVAL) + " detail=invalid_options";
+              }
+              for (const auto &ot : opt_toks) {
+                if (ot.rfind("--", 0) == 0) {
+                  argv_cmd.push_back(ot);
+                } else {
+                  argv_cmd.push_back("--" + ot);
+                }
+              }
+            }
+            auto sr = OssFileSystem::SubprocessRunner::run(argv_cmd, 15000);
+            if (sr.exit_code != 0) {
+              int merrno = sr.timed_out ? ETIMEDOUT : EIO;
+              return std::string("ERROR mount domain=mount errno=") +
+                     std::to_string(merrno) +
+                     " detail=" + (sr.timed_out ? "TIMEOUT" : "MOUNT_FAILED");
+            }
+            return std::string("OK mount ") + toks[1] +
+                   " queue_wait_us=" + std::to_string(cur_qwait_us()) +
+                   " execution_us=" + std::to_string(cur_exec_us());
+          }
+          if (toks[0] == "umount" && toks.size() >= 2 &&
+              is_safe_ctl_path(toks[1])) {
+            if (cancelled()) return std::string("ERROR cancelled");
+            const std::string explicit_sock =
+                (toks.size() >= 3) ? toks[2] : std::string();
+            const std::string owner_uds =
+                cw_find_owner_uds(toks[1], explicit_sock);
+            if (!owner_uds.empty() && ::probe_uds_socket_alive(owner_uds) &&
+                is_safe_ctl_token(toks[1])) {
+              std::string pf_resp;
+              (void)send_posix_uds_line_cmd_long(
+                  owner_uds, "mountpoint preflush " + toks[1] + " 5000",
+                  &pf_resp, 5000);
+            }
+            if (::umount2(toks[1].c_str(), 0) == 0) {
+              return std::string("OK umount ") + toks[1] +
+                     " queue_wait_us=" + std::to_string(cur_qwait_us()) +
+                     " execution_us=" + std::to_string(cur_exec_us());
+            }
+            int uerr = errno;
+            return std::string("ERROR umount domain=umount errno=") +
+                   std::to_string(uerr) + " detail=UMOUNT_FAILED";
+          }
+          if (toks[0] == "switch_backend" && toks.size() >= 4) {
+            if (cancelled()) return std::string("ERROR cancelled");
+            if (!is_safe_ctl_token(toks[2]) || !is_safe_ctl_token(toks[3]) ||
+                (toks.size() >= 5 && !is_safe_ctl_token(toks[4]))) {
+              return std::string("ERROR switch_backend domain=control errno=") +
+                     std::to_string(EINVAL) + " detail=INVALID_ARG";
+            }
+            std::string rpc = "cd-switch-backend " + toks[2] + " " + toks[3];
+            if (toks.size() >= 5) rpc += " " + toks[4];
+            std::string resp;
+            int rrc = send_posix_uds_line_cmd_long(toks[1], rpc, &resp, 10000);
+            return (rrc == 0)
+                       ? resp
+                       : (std::string("ERROR switch_backend domain=control errno=") +
+                          std::to_string(-rrc) + " detail=UDS_RPC_FAILED");
+          }
+          return std::string("ERROR unsupported_command ") + toks[0];
+        });
+    worker_ptr = &worker;
+    int rc = worker.start();
+    if (rc < 0) {
+      fprintf(stderr, "ERROR: control-worker failed on %s: %s\n", sock.c_str(),
+              strerror(-rc));
+      return 1;
+    }
+    while (!g_cw_stop.load(std::memory_order_acquire)) {
+      ::usleep(100 * 1000);
+    }
+    worker.stop();
+    return 0;
+  }
+
   if (argc >= 2 && strcmp(argv[1], "upgrade") == 0) {
     pid_t up_pid = 0;
     std::string up_sock;
     std::string up_bin;
+    bool up_downgrade = false;
+    bool up_seal_only = false;
+    bool up_prepare_rollback = false;
+    bool up_thaw = false;
+    bool up_probe_version = false;
+    uint32_t up_target_ver = 1;
+    uint32_t up_target_caps = 0x1f;
     std::vector<std::string> mount_extras;
     for (int i = 2; i < argc; ++i) {
       std::string a(argv[i]);
       if (a == "-h" || a == "--help") {
         printf(
             "Usage: ossfs2 upgrade [--pid <old_pid> | --socket <path>] "
-            "[--binary <path>] [--] <MOUNTPOINT> [mount options...]\n");
+            "[--probe-version] [--downgrade [--seal-only] --target-ver <v> "
+            "--target-caps <hex>] [--binary <path>] [--] <MOUNTPOINT> [mount options...]\n");
         return 0;
       }
       if (a == "--") {
@@ -4062,6 +6286,22 @@ int main(int argc, char *argv[]) {
         up_bin = argv[++i];
       } else if (a.rfind("--binary=", 0) == 0) {
         up_bin = a.substr(9);
+      } else if (a == "--probe-version") {
+        up_probe_version = true;
+      } else if (a == "--downgrade") {
+        up_downgrade = true;
+      } else if (a == "--seal-only") {
+        up_seal_only = true;
+      } else if (a == "--prepare-rollback") {
+        up_prepare_rollback = true;
+      } else if (a == "--thaw") {
+        up_thaw = true;
+      } else if (a == "--target-ver" && i + 1 < argc) {
+        up_target_ver =
+            static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      } else if (a == "--target-caps" && i + 1 < argc) {
+        up_target_caps =
+            static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       } else {
         for (int j = i; j < argc; ++j) mount_extras.emplace_back(argv[j]);
         break;
@@ -4075,6 +6315,88 @@ int main(int argc, char *argv[]) {
         return 1;
       }
       up_sock = OssFileSystem::default_upgrade_socket_path(up_pid);
+    }
+    if (up_probe_version || up_prepare_rollback || up_thaw ||
+        (up_downgrade && up_seal_only)) {
+      int pfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      if (pfd < 0) return 1;
+      DEFER(::close(pfd));
+      // P74 (G71-P0-30): Enforce 10s socket send/recv timeouts so stalled
+      // daemons never hang rollback/upgrade orchestration indefinitely.
+      struct timeval tv {10, 0};
+      (void)::setsockopt(pfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      (void)::setsockopt(pfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+      int cr = OssFileSystem::connect_uds_socket_long_path(pfd, up_sock);
+      if (cr < 0) {
+        fprintf(stderr, "ERROR: connect to %s failed: %s\n", up_sock.c_str(),
+                strerror(-cr));
+        return (-cr == EAGAIN || -cr == EWOULDBLOCK || -cr == ETIMEDOUT) ? 75
+                                                                         : 1;
+      }
+      // P66 (G63-P0-28) + P74 (G71-P0-30): Send real daemon-side
+      // PREPARE_ROLLBACK / SEAL_ROLLBACK / THAW / GETVERSION RPCs.
+      std::string cmd;
+      if (up_thaw) {
+        cmd = "THAW\n";
+      } else if (up_prepare_rollback) {
+        char buf_cmd[128];
+        std::snprintf(buf_cmd, sizeof(buf_cmd),
+                      "PREPARE_ROLLBACK %u 0x%x 3000\n", up_target_ver,
+                      up_target_caps);
+        cmd = buf_cmd;
+      } else if (up_downgrade && up_seal_only) {
+        char buf_cmd[128];
+        std::snprintf(buf_cmd, sizeof(buf_cmd),
+                      "SEAL_ROLLBACK %u 0x%x 60000\n", up_target_ver,
+                      up_target_caps);
+        cmd = buf_cmd;
+      } else {
+        cmd = "GETVERSION\n";
+      }
+      const auto rpc_start = std::chrono::steady_clock::now();
+      ssize_t wn = ::send(pfd, cmd.data(), cmd.size(), MSG_NOSIGNAL);
+      if (wn != static_cast<ssize_t>(cmd.size())) {
+        int serr = errno;
+        fprintf(stderr, "ERROR: send to %s failed: %s\n", up_sock.c_str(),
+                strerror(serr));
+        return (serr == EAGAIN || serr == EWOULDBLOCK || serr == ETIMEDOUT) ? 75
+                                                                            : 1;
+      }
+      char buf[512] = {};
+      ssize_t rn = ::read(pfd, buf, sizeof(buf) - 1);
+      const uint64_t rtt_ms = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - rpc_start)
+              .count());
+      if (rn <= 0) {
+        int rerr = (rn < 0) ? errno : ECONNRESET;
+        fprintf(stderr, "ERROR: read from %s failed: %s\n", up_sock.c_str(),
+                strerror(rerr));
+        return (rerr == EAGAIN || rerr == EWOULDBLOCK || rerr == ETIMEDOUT) ? 75
+                                                                            : 1;
+      }
+      std::string resp_s(buf, static_cast<size_t>(rn));
+      if (up_downgrade && up_seal_only) {
+        if (resp_s.rfind("OK SEALED", 0) == 0) {
+          if (rtt_ms > 2000ULL) {
+            fprintf(stderr,
+                    "ERROR: SEAL_ROLLBACK round-trip %" PRIu64
+                    " ms exceeded 2000 ms freshness window\n",
+                    rtt_ms);
+            return 75;
+          }
+          printf("SEALED target_ver=%u target_caps=0x%x rtt_ms=%" PRIu64
+                 " socket=%s\n",
+                 up_target_ver, up_target_caps, rtt_ms, up_sock.c_str());
+          return 0;
+        }
+        fprintf(stderr, "ERROR: daemon rejected SEAL_ROLLBACK: %s",
+                resp_s.c_str());
+        return is_upgrade_tempfail_reply(resp_s) ? 75 : 1;
+      }
+      printf("%.*s", static_cast<int>(rn), buf);
+      if (resp_s.rfind("OK ", 0) == 0) return 0;
+      return is_upgrade_tempfail_reply(resp_s) ? 75 : 1;
     }
     if (up_bin.empty()) {
       char exe_buf[PATH_MAX] = {};
@@ -4100,29 +6422,27 @@ int main(int argc, char *argv[]) {
     }
     DEFER(if (sfd >= 0) ::close(sfd));
 
-    struct sockaddr_un addr {};
-    addr.sun_family = AF_UNIX;
-    if (up_sock.size() >= sizeof(addr.sun_path)) {
-      fprintf(stderr, "ERROR: upgrade socket path too long: %s\n",
-              up_sock.c_str());
-      return 1;
-    }
-    strncpy(addr.sun_path, up_sock.c_str(), sizeof(addr.sun_path) - 1);
-    if (::connect(sfd, reinterpret_cast<struct sockaddr *>(&addr),
-                  sizeof(addr)) != 0) {
+    int cr = OssFileSystem::connect_uds_socket_long_path(sfd, up_sock);
+    if (cr != 0) {
       fprintf(stderr, "ERROR: connect to %s failed: %s\n", up_sock.c_str(),
-              strerror(errno));
-      return 1;
+              strerror(-cr));
+      return (-cr == EAGAIN || -cr == EWOULDBLOCK || -cr == ETIMEDOUT) ? 75 : 1;
     }
 
     std::string state_path =
         "/tmp/ossfs2_upgrade_state_" + std::to_string(::getpid()) + ".json";
-    std::string handoff_cmd = "HANDOFF " + state_path + "\n";
+    std::string handoff_cmd =
+        up_downgrade
+            ? ("HANDOFF_DOWNGRADE " + std::to_string(up_target_ver) + " " +
+               std::to_string(up_target_caps) + " " + state_path + "\n")
+            : ("HANDOFF " + state_path + "\n");
     if (::write(sfd, handoff_cmd.data(), handoff_cmd.size()) !=
         static_cast<ssize_t>(handoff_cmd.size())) {
+      int werr = errno;
       fprintf(stderr, "ERROR: failed to send HANDOFF command: %s\n",
-              strerror(errno));
-      return 1;
+              strerror(werr));
+      return (werr == EAGAIN || werr == EWOULDBLOCK || werr == ETIMEDOUT) ? 75
+                                                                          : 1;
     }
 
     const int up_timeout_ms = static_cast<int>(
@@ -4133,13 +6453,13 @@ int main(int argc, char *argv[]) {
     if (!OssFileSystem::recv_fd_over_uds(sfd, &fuse_fd, &resp, &recv_err,
                                          up_timeout_ms)) {
       fprintf(stderr, "ERROR: %s\n", recv_err.c_str());
-      return 1;
+      return is_upgrade_tempfail_reply(recv_err) ? 75 : 1;
     }
     if (resp.rfind("OK", 0) != 0 || fuse_fd < 0) {
       fprintf(stderr, "ERROR: handoff rejected by old process: %s\n",
               resp.c_str());
       if (fuse_fd >= 0) ::close(fuse_fd);
-      return 1;
+      return is_upgrade_tempfail_reply(resp) ? 75 : 1;
     }
     if (::fcntl(fuse_fd, F_SETFD, 0) != 0) {
       fprintf(stderr, "ERROR: failed to clear FD_CLOEXEC on fuse fd: %s\n",
@@ -4309,12 +6629,17 @@ int main(int argc, char *argv[]) {
                   cfg_path.c_str());
           return false;
         }
-        std::ifstream ifs(cfg_path);
-        if (!ifs.is_open()) {
-          fprintf(stderr, "ERROR: cannot open config file %s: %s\n",
-                  cfg_path.c_str(), strerror(errno));
+        // P49 (P0-A26): Non-blocking bounded regular-file read prevents hangs
+        // on FIFOs/pipes and OOM on `/dev/zero` or oversized config files.
+        std::string cfg_content;
+        int cfg_err = 0;
+        if (!read_regular_file_bounded(cfg_path, &cfg_content,
+                                       1024ULL * 1024ULL, &cfg_err)) {
+          fprintf(stderr, "ERROR: cannot read config file %s: %s\n",
+                  cfg_path.c_str(), strerror(cfg_err ? cfg_err : EINVAL));
           return false;
         }
+        std::istringstream ifs(cfg_content);
         std::string line;
         size_t lineno = 0;
         while (std::getline(ifs, line)) {
@@ -4401,12 +6726,19 @@ int main(int argc, char *argv[]) {
           scrub_next = false;
         }
         size_t eq = sv.find('=');
+        size_t esc_eq = sv.find("\\075");
         if (eq != std::string_view::npos) {
-          std::string_view k = sv.substr(0, eq);
-          while (!k.empty() && k.front() == '-') k.remove_prefix(1);
           std::string red = redact_mount_options(sv);
           if (red != sv) {
             std::memset(argv[i] + eq + 1, 'x', sv.size() - eq - 1);
+          }
+        } else if (esc_eq != std::string_view::npos) {
+          // P66 (G63-P0-33): Decode octal-escaped `\075` (`=`) before checking
+          // sensitive keys so `-o access_key_secret\075SECRET` is scrubbed too!
+          std::string decoded_arg;
+          if (!decode_mount_option(sv, &decoded_arg) ||
+              redact_mount_options(decoded_arg) != decoded_arg) {
+            std::memset(argv[i] + esc_eq + 4, 'x', sv.size() - esc_eq - 4);
           }
         } else if (sv.size() > 1 && sv[0] == '-') {
           std::string_view k = sv;
@@ -4656,6 +6988,58 @@ int main(int argc, char *argv[]) {
       if (!validate_dir_params(FLAGS_log_dir, FLAGS_disk_data_cache_dir,
                                FLAGS_temp_dir, g_mountpoint))
         return -1;
+      // P77 (G71-P1-34): Validate all configured local runtime directories
+      // against the binary installation root & protected install prefixes
+      // BEFORE creating directories, persisting mount records, or initializing
+      // backends!
+      auto parent_of = [](const std::string &p) -> std::string {
+        size_t sl = p.rfind('/');
+        return (sl != std::string::npos && sl > 0) ? p.substr(0, sl)
+                                                   : std::string();
+      };
+      auto check_not_under_install_root = [&](const std::string &dir_p,
+                                              const char *label) -> bool {
+        if (dir_p.empty()) return true;
+        std::string rt_err;
+        if (!OssFileSystem::validate_runtime_dir_not_under_install_root(
+                dir_p, "", &rt_err)) {
+          std::string ejson = OssFileSystem::format_init_error_json(
+              OssFileSystem::InitErrorCode::kRuntimeDirInvalid, rt_err, EINVAL);
+          fprintf(stderr, "ERROR: %s (%s): %s\n", label, dir_p.c_str(),
+                  ejson.c_str());
+          LOG_ERROR("Runtime directory install-root guard rejected ` `: `",
+                    label, dir_p, ejson);
+          return false;
+        }
+        return true;
+      };
+      if (!check_not_under_install_root(FLAGS_temp_dir, "temp_dir")) return -1;
+      if (!check_not_under_install_root(FLAGS_disk_data_cache_dir,
+                                        "disk_data_cache_dir")) {
+        return -1;
+      }
+      if (!FLAGS_node_table_mmap_path.empty()) {
+        const std::string nt_dir = parent_of(FLAGS_node_table_mmap_path);
+        if (!check_not_under_install_root(
+                nt_dir.empty() ? FLAGS_node_table_mmap_path : nt_dir,
+                "node_table_mmap_dir")) {
+          return -1;
+        }
+      }
+      if (!check_not_under_install_root(FLAGS_upgrade_archive_dir,
+                                        "upgrade_archive_dir")) {
+        return -1;
+      }
+      if (!FLAGS_upgrade_socket.empty()) {
+        const std::string us_dir = parent_of(FLAGS_upgrade_socket);
+        if (!check_not_under_install_root(
+                us_dir.empty() ? FLAGS_upgrade_socket : us_dir,
+                "upgrade_socket_dir")) {
+          return -1;
+        }
+      }
+      if (!check_not_under_install_root(FLAGS_log_dir, "log_dir")) return -1;
+
       // P17 (P0-3) / P24 (P1-8): Enforce LocalRuntimeDirectory guard on both
       // temp_dir and disk_data_cache_dir (reject symlinks, FUSE mountpoint
       // recursion, FUSE_SUPER_MAGIC, and unbounded TMPFS_MAGIC) with structured
@@ -4683,45 +7067,26 @@ int main(int argc, char *argv[]) {
       if (!check_runtime_dir(FLAGS_disk_data_cache_dir, "disk_data_cache_dir")) {
         return -1;
       }
+      // P63 (G63-P0-33): Also guard parent directories of node_table_mmap_path,
+      // upgrade_archive_dir, and upgrade_socket before daemonize().
+      if (!FLAGS_node_table_mmap_path.empty() &&
+          !check_runtime_dir(parent_of(FLAGS_node_table_mmap_path),
+                             "node_table_mmap_dir")) {
+        return -1;
+      }
+      if (!FLAGS_upgrade_archive_dir.empty() &&
+          !check_runtime_dir(FLAGS_upgrade_archive_dir, "upgrade_archive_dir")) {
+        return -1;
+      }
+      if (!FLAGS_upgrade_socket.empty() &&
+          !check_runtime_dir(parent_of(FLAGS_upgrade_socket),
+                             "upgrade_socket_dir")) {
+        return -1;
+      }
       if (!FLAGS_temp_dir.empty()) {
-        // P35-10: Wire automatic staging quota rebalancing + (st_dev, domain)
-        // budget conflict detection across co-located mounts.
-        OssFileSystem::MountInstanceManager::global()
-            .configure_auto_staging_rebalance(FLAGS_temp_dir,
-                                              8ULL * 1024 * 1024);
-        size_t active_mounts = std::max<size_t>(
-            1, OssFileSystem::MountInstanceManager::global().active_mount_count() + 1);
-        uint64_t auto_quota =
-            OssFileSystem::StagingFsGuard::reconfigure_auto_quota_shares(
-                FLAGS_temp_dir, static_cast<uint32_t>(active_mounts),
-                8ULL * 1024 * 1024);
-        if (auto_quota > 0) {
-          struct stat td_st {};
-          if (::stat(FLAGS_temp_dir.c_str(), &td_st) == 0) {
-            std::string conflict_detail;
-            if (!OssFileSystem::StagingFsGuard::
-                    register_or_check_dev_domain_budget(
-                        static_cast<uint64_t>(td_st.st_dev), "staging",
-                        auto_quota, &conflict_detail)) {
-              LOG_WARN(
-                  "StagingFsGuard detected (st_dev, domain) budget mismatch: `",
-                  conflict_detail);
-            }
-          }
-          // P34-7: auto_quota is the per-mount fair share; total shared quota
-          // limit across `active_mounts` must be `auto_quota * active_mounts`.
-          const uint64_t total_quota =
-              (auto_quota <= UINT64_MAX / active_mounts)
-                  ? (auto_quota * active_mounts)
-                  : UINT64_MAX;
-          OssFileSystem::MountInstanceManager::global()
-              .shared_quota()
-              .set_total_limit(total_quota);
-          LOG_INFO(
-              "StagingFsGuard applied auto staging quota for ` (shares=`): per_mount=` MiB total=` MiB",
-              FLAGS_temp_dir, active_mounts, auto_quota >> 20,
-              total_quota >> 20);
-        }
+        // P63 (G63-P0-01): DiskQuotaProbeService & SharedLoopRegistry watchdogs
+        // spawn OS threads and MUST run post-daemonize() in create_ossfs_and_run_fuse().
+        // Only purely synchronous downgrade txn cleanup runs pre-fork here.
         // P35-12: Recover and clean up any interrupted downgrade transaction
         // left behind in FLAGS_temp_dir from an earlier daemon crash.
         OssFileSystem::DowngradeHandoffCoordinator::InterruptedDowngradeRecovery
@@ -4786,6 +7151,10 @@ int main(int argc, char *argv[]) {
 
     if (FLAGS_allow_other) {
       fuse_opt_add_arg(&args, "-oallow_other");
+    } else if (FLAGS_allow_root) {
+      // P57 (N-P0-17): Wire --allow_root on native /dev/fuse mounts
+      // (mutually exclusive with allow_other in libfuse3).
+      fuse_opt_add_arg(&args, "-oallow_root");
     }
 
     g_use_default_permissions = resolve_default_permissions(
@@ -4838,6 +7207,16 @@ int main(int argc, char *argv[]) {
     fuse_opt_free_args(&args);
 
     if (FLAGS_f) log_exit_error(r);
+    // P76 (G71-P1-23): On failed daemon mount mode, flush logs and exit via
+    // std::quick_exit(EXIT_FAILURE) to avoid static-destructor / Photon
+    // teardown hangs while keeping normal return 0 on clean unmount.
+    if (r != 0) {
+      LOG_FATAL("Daemon mount mode failed (rc=`); flushing logs and exiting",
+                r);
+      std::fflush(stdout);
+      std::fflush(stderr);
+      std::quick_exit(EXIT_FAILURE);
+    }
   } else if (sub_stats->parsed()) {
     log_output_level = ALOG_FATAL;
 
@@ -5016,6 +7395,21 @@ int main(int argc, char *argv[]) {
     printf("%s\n", url.c_str());
     return 0;
   } else if (sub_cd_admin->parsed()) {
+    if (cd_admin_socket.empty()) {
+      if (cd_admin_pid > 0) {
+        cd_admin_socket =
+            OssFileSystem::Admin::generate_uds_path_from_pid(cd_admin_pid);
+      } else {
+        cd_admin_socket =
+            OssFileSystem::Admin::discover_single_daemon_uds_path("/run/ossfs2");
+        if (cd_admin_socket.empty()) {
+          fprintf(stderr,
+                  "ERROR: unable to auto-discover a single running ossfs2 "
+                  "socket under /run/ossfs2; specify -s/--socket or -p/--pid\n");
+          return 1;
+        }
+      }
+    }
     std::string cmd_line;
     for (size_t i = 0; i < cd_admin_args.size(); i++) {
       if (i > 0) cmd_line += ' ';
@@ -5046,7 +7440,35 @@ int main(int argc, char *argv[]) {
       return 1;
     }
     printf("%s", resp.c_str());
-    if (resp.compare(0, 5, "ERROR") == 0) return 1;
+    // P76 (G71-P1-29): Propagate structured JSON errors & EX_TEMPFAIL (75).
+    if (resp.find("\"ex_tempfail\":true") != std::string::npos ||
+        resp.find("\"ex_tempfail\": true") != std::string::npos) {
+      return 75;
+    }
+    if (resp.compare(0, 5, "ERROR") == 0 ||
+        resp.find("\"ok\":false") != std::string::npos ||
+        resp.find("\"ok\": false") != std::string::npos ||
+        resp.find("Not supported") != std::string::npos) {
+      return 1;
+    }
+    // Check `"error":` only when the error value is non-empty (so successful
+    // replies like `{"ok":true,"error":""}` remain exit 0).
+    {
+      size_t epos = 0;
+      while ((epos = resp.find("\"error\"", epos)) != std::string::npos) {
+        size_t p = epos + 7;
+        while (p < resp.size() && (resp[p] == ' ' || resp[p] == '\t')) ++p;
+        if (p < resp.size() && resp[p] == ':') {
+          ++p;
+          while (p < resp.size() && (resp[p] == ' ' || resp[p] == '\t')) ++p;
+          bool empty_err =
+              (p + 1 < resp.size() && resp[p] == '"' && resp[p + 1] == '"') ||
+              (resp.compare(p, 4, "null") == 0);
+          if (!empty_err) return 1;
+        }
+        epos += 7;
+      }
+    }
     return 0;
   } else if (sub_versions->parsed()) {
     log_output_level = ALOG_ERROR;

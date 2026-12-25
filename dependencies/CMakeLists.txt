@@ -12,32 +12,68 @@ set(OSSFS_LIBURING_GIT_REPO "https://github.com/axboe/liburing.git" CACHE STRING
 set(OSSFS_LIBURING_GIT_TAG "liburing-2.15" CACHE STRING
   "Git tag or commit for liburing")
 
-# libfuse: track upstream libfuse/libfuse master directly by default (can be
-# overridden via OSSFS_LIBFUSE_PREFIX or pinned via OSSFS_LIBFUSE_GIT_TAG).
+# P70 (G63-P1-30): Pin libfuse to a reproducible release tag by default
+# instead of floating `master` (overridable via OSSFS_LIBFUSE_PREFIX or
+# OSSFS_LIBFUSE_GIT_TAG).
 set(OSSFS_LIBFUSE_GIT_REPO "https://github.com/libfuse/libfuse.git" CACHE STRING
   "Git repository for building libfuse from source")
-set(OSSFS_LIBFUSE_GIT_TAG "master" CACHE STRING
-  "Git branch, tag, or commit for libfuse (defaults to master)")
+set(OSSFS_LIBFUSE_GIT_TAG "fuse-3.17.1" CACHE STRING
+  "Pinned git tag or commit for libfuse (defaults to fuse-3.17.1)")
 option(OSSFS_LIBFUSE_UPDATE
   "Pull latest OSSFS_LIBFUSE_GIT_TAG on incremental rebuilds" OFF)
 
 if (NOT OSSFS_LIBFUSE_PREFIX)
   find_program(MESON_EXECUTABLE meson REQUIRED)
   find_program(NINJA_EXECUTABLE ninja REQUIRED)
+  include(ProcessorCount)
+  ProcessorCount(_OSSFS_LIBURING_JOBS)
+  if (NOT _OSSFS_LIBURING_JOBS OR _OSSFS_LIBURING_JOBS EQUAL 0)
+    set(_OSSFS_LIBURING_JOBS 4)
+  endif()
 
   set(LIBURING_INSTALL_DIR "${CMAKE_BINARY_DIR}/liburing-install")
+  # P78 (G71-P2-16): Support optional offline OSSFS_DEPS_CACHE_DIR tarballs or
+  # local mirrors for liburing & libfuse, and pass GIT_SUBMODULES "" so CMP0097
+  # NEW skips unnecessary submodule fetches.
+  set(_LIBURING_SOURCE_ARGS)
+  if (OSSFS_DEPS_CACHE_DIR AND EXISTS "${OSSFS_DEPS_CACHE_DIR}/${OSSFS_LIBURING_GIT_TAG}.tar.gz")
+    set(_LIBURING_LOCAL_URL "file://${OSSFS_DEPS_CACHE_DIR}/${OSSFS_LIBURING_GIT_TAG}.tar.gz")
+    ossfs_guard_local_source_path("liburing" "${_LIBURING_LOCAL_URL}" "${CMAKE_BINARY_DIR}/liburing-prefix")
+    set(_LIBURING_SOURCE_ARGS URL "${_LIBURING_LOCAL_URL}" UPDATE_DISCONNECTED ON)
+  elseif (OSSFS_DEPS_CACHE_DIR AND EXISTS "${OSSFS_DEPS_CACHE_DIR}/liburing-${OSSFS_LIBURING_GIT_TAG}.tar.gz")
+    set(_LIBURING_LOCAL_URL "file://${OSSFS_DEPS_CACHE_DIR}/liburing-${OSSFS_LIBURING_GIT_TAG}.tar.gz")
+    ossfs_guard_local_source_path("liburing" "${_LIBURING_LOCAL_URL}" "${CMAKE_BINARY_DIR}/liburing-prefix")
+    set(_LIBURING_SOURCE_ARGS URL "${_LIBURING_LOCAL_URL}" UPDATE_DISCONNECTED ON)
+  elseif (OSSFS_DEPS_CACHE_DIR AND IS_DIRECTORY "${OSSFS_DEPS_CACHE_DIR}/liburing")
+    ossfs_guard_cached_dir("liburing" "${OSSFS_DEPS_CACHE_DIR}/liburing"
+      "${OSSFS_DEPS_CACHE_DIR}" "${CMAKE_BINARY_DIR}/liburing-prefix")
+    set(_LIBURING_SOURCE_ARGS
+      GIT_REPOSITORY "${OSSFS_DEPS_CACHE_DIR}/liburing"
+      GIT_TAG "${OSSFS_LIBURING_GIT_TAG}"
+      GIT_SHALLOW TRUE
+      GIT_SUBMODULES "")
+  else()
+    set(_LIBURING_SOURCE_ARGS
+      GIT_REPOSITORY "${OSSFS_LIBURING_GIT_REPO}"
+      GIT_TAG "${OSSFS_LIBURING_GIT_TAG}"
+      GIT_SHALLOW TRUE
+      GIT_SUBMODULES "")
+  endif()
+
+  set(_LIBURING_ENV_CMD)
+  if (ENABLE_CCACHE AND _CCACHE_PROG)
+    set(_LIBURING_ENV_CMD ${CMAKE_COMMAND} -E env "CC=${_CCACHE_PROG} ${CMAKE_C_COMPILER}")
+  endif()
+
   ExternalProject_Add(liburing
     PREFIX "${CMAKE_BINARY_DIR}/liburing-prefix"
-    GIT_REPOSITORY "${OSSFS_LIBURING_GIT_REPO}"
-    GIT_TAG "${OSSFS_LIBURING_GIT_TAG}"
-    GIT_SHALLOW TRUE
+    ${_LIBURING_SOURCE_ARGS}
     BUILD_IN_SOURCE 1
-    CONFIGURE_COMMAND ./configure
+    CONFIGURE_COMMAND ${_LIBURING_ENV_CMD} ./configure
       "--prefix=${LIBURING_INSTALL_DIR}"
       "--libdir=${LIBURING_INSTALL_DIR}/lib"
       "--libdevdir=${LIBURING_INSTALL_DIR}/lib"
-    BUILD_COMMAND sh -c
-      "make -C src -j$(nproc) ENABLE_SHARED=1"
+    BUILD_COMMAND make -C src -j${_OSSFS_LIBURING_JOBS} ENABLE_SHARED=1
     INSTALL_COMMAND sh -c
       "rm -rf '${LIBURING_INSTALL_DIR}' && make install ENABLE_SHARED=1"
     UPDATE_COMMAND ""
@@ -52,12 +88,37 @@ if (NOT OSSFS_LIBFUSE_PREFIX)
     set(_LIBFUSE_UPDATE_CMD "")
   endif()
 
+  set(_LIBFUSE_SOURCE_ARGS)
+  if (OSSFS_DEPS_CACHE_DIR AND EXISTS "${OSSFS_DEPS_CACHE_DIR}/${OSSFS_LIBFUSE_GIT_TAG}.tar.gz")
+    set(_LIBFUSE_LOCAL_URL "file://${OSSFS_DEPS_CACHE_DIR}/${OSSFS_LIBFUSE_GIT_TAG}.tar.gz")
+    ossfs_guard_local_source_path("libfuse" "${_LIBFUSE_LOCAL_URL}" "${CMAKE_BINARY_DIR}/libfuse-prefix")
+    set(_LIBFUSE_SOURCE_ARGS URL "${_LIBFUSE_LOCAL_URL}" UPDATE_DISCONNECTED ON)
+    set(_LIBFUSE_UPDATE_CMD "")
+  elseif (OSSFS_DEPS_CACHE_DIR AND EXISTS "${OSSFS_DEPS_CACHE_DIR}/libfuse-${OSSFS_LIBFUSE_GIT_TAG}.tar.gz")
+    set(_LIBFUSE_LOCAL_URL "file://${OSSFS_DEPS_CACHE_DIR}/libfuse-${OSSFS_LIBFUSE_GIT_TAG}.tar.gz")
+    ossfs_guard_local_source_path("libfuse" "${_LIBFUSE_LOCAL_URL}" "${CMAKE_BINARY_DIR}/libfuse-prefix")
+    set(_LIBFUSE_SOURCE_ARGS URL "${_LIBFUSE_LOCAL_URL}" UPDATE_DISCONNECTED ON)
+    set(_LIBFUSE_UPDATE_CMD "")
+  elseif (OSSFS_DEPS_CACHE_DIR AND IS_DIRECTORY "${OSSFS_DEPS_CACHE_DIR}/libfuse")
+    ossfs_guard_cached_dir("libfuse" "${OSSFS_DEPS_CACHE_DIR}/libfuse"
+      "${OSSFS_DEPS_CACHE_DIR}" "${CMAKE_BINARY_DIR}/libfuse-prefix")
+    set(_LIBFUSE_SOURCE_ARGS
+      GIT_REPOSITORY "${OSSFS_DEPS_CACHE_DIR}/libfuse"
+      GIT_TAG "${OSSFS_LIBFUSE_GIT_TAG}"
+      GIT_SHALLOW TRUE
+      GIT_SUBMODULES "")
+  else()
+    set(_LIBFUSE_SOURCE_ARGS
+      GIT_REPOSITORY "${OSSFS_LIBFUSE_GIT_REPO}"
+      GIT_TAG "${OSSFS_LIBFUSE_GIT_TAG}"
+      GIT_SHALLOW TRUE
+      GIT_SUBMODULES "")
+  endif()
+
   ExternalProject_Add(libfuse
     DEPENDS liburing
     PREFIX "${CMAKE_BINARY_DIR}/libfuse-prefix"
-    GIT_REPOSITORY "${OSSFS_LIBFUSE_GIT_REPO}"
-    GIT_TAG "${OSSFS_LIBFUSE_GIT_TAG}"
-    GIT_SHALLOW TRUE
+    ${_LIBFUSE_SOURCE_ARGS}
     CONFIGURE_COMMAND sh -c
       "rm -rf '${LIBFUSE_BUILD_DIR}' && PKG_CONFIG_PATH='${LIBURING_INSTALL_DIR}/lib/pkgconfig' '${MESON_EXECUTABLE}' setup '${LIBFUSE_BUILD_DIR}' '<SOURCE_DIR>' --prefix='${LIBFUSE_INSTALL_DIR}' --libdir=lib --buildtype=release -Dexamples=false -Dtests=false -Dutils=false -Duseroot=false -Dinitscriptdir= -Denable-io-uring=true '-Dc_link_args=-Wl,-rpath,\$ORIGIN:${LIBURING_INSTALL_DIR}/lib'"
     BUILD_COMMAND "${NINJA_EXECUTABLE}" -C "${LIBFUSE_BUILD_DIR}"

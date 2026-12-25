@@ -93,11 +93,20 @@ std::string s3_xml_unescape(std::string_view s);
 std::string s3_url_decode(std::string_view s, bool plus_as_space = true);
 bool s3_parse_http_date(std::string_view s, struct timespec *out);
 
+enum class S3BucketType : uint8_t {
+  kUnknown = 0,
+  kFns = 1,
+  kHns = 2,
+};
+
 struct S3ListObjectEntry {
   std::string key;
   uint64_t size = 0;
   struct timespec mtime = {};
   std::string etag;  // Unquoted ETag value
+  // P67 (G63-P1-03): Optional inline user metadata returned when
+  // ListObjectsV2 is requested with `fetch-meta=true`.
+  std::vector<std::pair<std::string, std::string>> user_meta;
 };
 
 struct S3ListV2Result {
@@ -111,6 +120,7 @@ struct S3ListV2Result {
 bool s3_parse_list_v2_xml(std::string_view xml, S3ListV2Result *out);
 std::string s3_extract_xml_tag(std::string_view xml, std::string_view tag);
 std::string s3_extract_error_code(std::string_view xml);
+std::string s3_extract_error_ec(std::string_view body);
 
 struct S3DeleteError {
   std::string key;

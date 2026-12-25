@@ -290,6 +290,11 @@ struct NativeEbpfSnapshot {
   uint64_t p99_us = 0;
   uint64_t avg_us = 0;
   uint64_t buckets[24] = {};
+  // P61 (N-P1-26): 5-stage FUSE latency & hang/CO-RE metadata.
+  std::string core_bpf_obj_path;
+  uint64_t five_stage_samples = 0;
+  uint64_t slow_queue_events = 0;
+  uint64_t slow_daemon_events = 0;
 };
 
 class NativeEbpfFuseCollector {
@@ -299,6 +304,14 @@ class NativeEbpfFuseCollector {
 
   NativeEbpfFuseCollector(const NativeEbpfFuseCollector &) = delete;
   NativeEbpfFuseCollector &operator=(const NativeEbpfFuseCollector &) = delete;
+
+  // P51 (W16 / P1-36): Process-wide continuous daemon eBPF collector so
+  // Prometheus `/metrics` continuously populates `ossfs2_ebpf_fuse_*` series
+  // required by `deploy/prometheus/ossfs2-alert-rules.yml`.
+  static NativeEbpfFuseCollector &global() {
+    static NativeEbpfFuseCollector inst;
+    return inst;
+  }
 
   // Starts built-in bpf(2) kprobe/kretprobe FUSE collector. Optionally loads
   // a compiled CO-RE `.bpf.o` ELF via `dlopen("libbpf.so.1")` if
@@ -325,6 +338,7 @@ class NativeEbpfFuseCollector {
 
   std::atomic<bool> active_{false};
   std::string mode_ = "unavailable";
+  std::string core_bpf_obj_path_;
   int ts_map_fd_ = -1;
   int stat_map_fd_ = -1;
   std::vector<int> prog_fds_;

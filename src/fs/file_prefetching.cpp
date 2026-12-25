@@ -25,6 +25,40 @@
 
 namespace OssFileSystem {
 
+namespace {
+// G71-P2-04: Generation-tagged in-flight deduplication keys so cancelled old
+// waves still count toward wait_prefetch_done() drain without blocking new
+// waves on overlapping chunks/ranges.
+inline uint64_t encode_inflight_chunk_key(uint64_t gen, uint64_t chunk_idx) {
+  return ((gen & 0xFFFFFFULL) << 40) | (chunk_idx & 0xFFFFFFFFFFULL);
+}
+
+inline off_t encode_inflight_small_key(uint64_t gen, off_t off) {
+  return static_cast<off_t>(
+      ((gen & 0xFFFFULL) << 47) |
+      (static_cast<uint64_t>(off) & ((1ULL << 47) - 1ULL)));
+}
+
+// G71-P0-19: Single throughput feedback reporter shared by all background
+// prefetch task types (do_prefetch_tsk, do_range_prefetch_tsk,
+// do_adaptive_prefetch_tsk). BandwidthGovernor virtual-timeline debit and
+// conditional sleep already occur ONCE inside do_refill_range().
+inline void report_bg_prefetch_throughput(OssFs *fs, ssize_t pr) {
+  if (!fs || pr <= 0) return;
+  const uint64_t mid = SharedPrefetchPool::mount_id_for_ptr(fs);
+  auto &gov = BandwidthGovernor::global();
+  auto lim = gov.concurrency_limiter_for_mount(
+      mid, static_cast<uint32_t>(std::max<int>(
+               1, fs->get_options().prefetch_concurrency_per_file)));
+  if (!lim) return;
+  const uint64_t mbps = gov.mount_limit_bps(mid);
+  const uint64_t gbps = gov.limit_bps();
+  const uint64_t tbps =
+      (mbps > 0 && gbps > 0) ? std::min(mbps, gbps) : std::max(mbps, gbps);
+  (void)lim->on_throughput_sample(static_cast<uint64_t>(pr), tbps);
+}
+}  // namespace
+
 template <typename Derived>
 EnableFilePrefetching<Derived>::EnableFilePrefetching(OssFs *fs)
     : fs_(fs),
@@ -129,19 +163,21 @@ void EnableFilePrefetching<Derived>::do_prefetch(size_t remote_size,
           size_t bg_tasks = std::min(max_bg, units);
           size_t stride_units = (units + bg_tasks - 1) / bg_tasks;
           size_t stride = stride_units * refill_unit;
+          const uint64_t gen = prefetch_gen_.load(std::memory_order_acquire);
           for (size_t off = refill_unit; off < remote_size; off += stride) {
             size_t len = std::min(stride, remote_size - off);
             bool inserted = false;
             {
               SCOPED_LOCK(in_flight_lock_);
               inserted =
-                  in_flight_small_offsets_.insert(static_cast<off_t>(off))
+                  in_flight_small_offsets_
+                      .insert(
+                          encode_inflight_small_key(gen, static_cast<off_t>(off)))
                       .second;
             }
             if (!inserted) continue;
             auto ctx = new RangePrefetchContext{
-                this, static_cast<off_t>(off), len,
-                prefetch_gen_.load(std::memory_order_acquire),
+                this, static_cast<off_t>(off), len, gen,
                 current_prefetch_cancel()};
             auto th = photon::thread_create(do_range_prefetch_tsk, ctx);
             photon::thread_migrate(th, env->get_vcpu_next());
@@ -218,6 +254,15 @@ void EnableFilePrefetching<Derived>::reset_prefetch(off_t remote_size,
   fast_next_read_off_.store(0, std::memory_order_release);
   prefetch_gen_.fetch_add(1, std::memory_order_acq_rel);
   cancel_in_flight_prefetch(/*create_fresh=*/true);
+  // G71-P2-04: Detach cancelled adaptive ranges from overlap deduplication
+  // while preserving in_flight_ranges_.size() so wait_prefetch_done() drains
+  // all unwinding tasks cleanly.
+  {
+    SCOPED_LOCK(in_flight_lock_);
+    for (auto &rg : in_flight_ranges_) {
+      rg.second = 0;
+    }
+  }
   last_reset_prefetch_chunk_idx_ =
       (offset > 0 && prefetch_chunk_size_ > 0)
           ? (static_cast<uint64_t>(offset) / prefetch_chunk_size_)
@@ -315,12 +360,18 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
     }
 
     auto running_tsks = in_flight_count();
-    // P35-5: Dynamically cap per-file prefetch concurrency via closed-loop
-    // BandwidthGovernor::PrefetchConcurrencyLimiter::current().
+    // P35-5 + P68 (G63-P1-07): Dynamically cap per-file prefetch concurrency
+    // via per-mount BandwidthGovernor::concurrency_limiter_for_mount().
+    const uint64_t pf_mid = SharedPrefetchPool::mount_id_for_ptr(fs_);
+    auto mount_lim = BandwidthGovernor::global().concurrency_limiter_for_mount(
+        pf_mid, static_cast<uint32_t>(std::max<int>(
+                    1, fs_->options_.prefetch_concurrency_per_file)));
     const size_t dyn_conc = std::min<size_t>(
         static_cast<size_t>(fs_->options_.prefetch_concurrency_per_file),
-        std::max<size_t>(
-            1, BandwidthGovernor::global().concurrency_limiter().current()));
+        std::max<size_t>(1, mount_lim ? mount_lim->current()
+                                      : BandwidthGovernor::global()
+                                            .concurrency_limiter()
+                                            .current()));
     if (running_tsks >= dyn_conc) {
       return;
     }
@@ -335,10 +386,12 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
     if (target == 0) return;
 
     off_t start = next_prefetch_off_;
+    const uint64_t gen = prefetch_gen_.load(std::memory_order_acquire);
     bool overlaps = false;
     {
       SCOPED_LOCK(in_flight_lock_);
       for (const auto &rg : in_flight_ranges_) {
+        if (rg.second == 0) continue;  // detached cancelled wave
         if (start < rg.first + static_cast<off_t>(rg.second) &&
             rg.first < start + static_cast<off_t>(target)) {
           overlaps = true;
@@ -361,9 +414,8 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
     LOG_DEBUG("adaptive prefetch scheduled file: `, off: `, size: `",
               static_cast<Derived *>(this)->get_path(), start, target);
 
-    auto ctx = new RangePrefetchContext{
-        this, start, target, prefetch_gen_.load(std::memory_order_acquire),
-        current_prefetch_cancel()};
+    auto ctx = new RangePrefetchContext{this, start, target, gen,
+                                        current_prefetch_cancel()};
     auto th = photon::thread_create(do_adaptive_prefetch_tsk, ctx);
     photon::thread_migrate(
         th, fs_->bg_vcpu_env_.bg_obj_store_env->get_vcpu_next());
@@ -385,10 +437,16 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
   auto start = next_prefetch_off_;
 
   auto running_tsks = in_flight_count();
+  const uint64_t pf_mid2 = SharedPrefetchPool::mount_id_for_ptr(fs_);
+  auto mount_lim2 = BandwidthGovernor::global().concurrency_limiter_for_mount(
+      pf_mid2, static_cast<uint32_t>(std::max<int>(
+                   1, fs_->options_.prefetch_concurrency_per_file)));
   const uint64_t dyn_conc = std::min<uint64_t>(
       static_cast<uint64_t>(fs_->options_.prefetch_concurrency_per_file),
-      std::max<uint64_t>(
-          1, BandwidthGovernor::global().concurrency_limiter().current()));
+      std::max<uint64_t>(1, mount_lim2 ? mount_lim2->current()
+                                       : BandwidthGovernor::global()
+                                             .concurrency_limiter()
+                                             .current()));
   uint64_t max_tsks = std::min(dyn_conc, expected_task_count);
   if (max_tsks <= running_tsks) return;
 
@@ -407,12 +465,14 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
 
   const uint64_t start_chunk =
       static_cast<uint64_t>(start) / prefetch_chunk_size_;
+  const uint64_t gen = prefetch_gen_.load(std::memory_order_acquire);
   std::vector<uint64_t> to_download;
   to_download.reserve(num);
   {
     SCOPED_LOCK(in_flight_lock_);
     for (uint64_t i = 0; i < num; i++) {
-      if (in_flight_chunks_.insert(start_chunk + i).second) {
+      if (in_flight_chunks_.insert(encode_inflight_chunk_key(gen, start_chunk + i))
+              .second) {
         to_download.push_back(start_chunk + i);
       }
     }
@@ -427,7 +487,7 @@ void EnableFilePrefetching<Derived>::schedule_prefetch(off_t remote_size) {
   ctx->prefetcher = this;
   ctx->chunk_indices = std::move(to_download);
   ctx->remote_size = remote_size;
-  ctx->generation = prefetch_gen_.load(std::memory_order_acquire);
+  ctx->generation = gen;
   ctx->cancel = current_prefetch_cancel();
 
   auto th = photon::thread_create(prefetch_tsk, ctx);
@@ -448,7 +508,8 @@ void *EnableFilePrefetching<Derived>::prefetch_tsk(void *args) {
         (ctx->cancel && ctx->cancel->is_cancelled())) {
       SharedPrefetchPool::global().record_cold_lookahead_cancellation();
       SCOPED_LOCK(ctx->prefetcher->in_flight_lock_);
-      ctx->prefetcher->in_flight_chunks_.erase(index);
+      ctx->prefetcher->in_flight_chunks_.erase(
+          encode_inflight_chunk_key(ctx->generation, index));
       continue;
     }
     ctx->prefetcher->fs_->prefetch_sem_->wait(1);
@@ -458,7 +519,8 @@ void *EnableFilePrefetching<Derived>::prefetch_tsk(void *args) {
       ctx->prefetcher->fs_->prefetch_sem_->signal(1);
       SharedPrefetchPool::global().record_cold_lookahead_cancellation();
       SCOPED_LOCK(ctx->prefetcher->in_flight_lock_);
-      ctx->prefetcher->in_flight_chunks_.erase(index);
+      ctx->prefetcher->in_flight_chunks_.erase(
+          encode_inflight_chunk_key(ctx->generation, index));
       continue;
     }
     auto sub_ctx = new PrefetchContext;
@@ -503,10 +565,17 @@ void *EnableFilePrefetching<Derived>::do_prefetch_tsk(void *args) {
     SharedPrefetchPool::global().record_cold_lookahead_cancellation();
   } else if (req_len > 0) {
     clouddrive::ScopedCancelToken cancel_scope(cancel);
-    thread_local auto back_fs =
+    // P63 (G63-P0-03): Never cache per-mount IObjStore* in thread_local on
+    // shared Photon vCPU threads (prevents UAF & cross-mount data leakage).
+    auto back_fs =
         prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
     ssize_t pr = prefetcher->do_prefetch_range(
         back_fs, static_cast<off_t>(chunk_off), static_cast<size_t>(req_len));
+    if (pr > 0) {
+      // G71-P0-19: Feed per-mount measured throughput sample without double
+      // debiting or double sleeping (do_refill_range already throttled once).
+      report_bg_prefetch_throughput(prefetcher->fs_, pr);
+    }
     if (pr < 0) {
       if (pr != -ECANCELED && gen != 0) {
         // Cold-lookahead failure cancellation: abort remaining queued tasks in
@@ -523,7 +592,8 @@ void *EnableFilePrefetching<Derived>::do_prefetch_tsk(void *args) {
 
   {
     SCOPED_LOCK(prefetcher->in_flight_lock_);
-    prefetcher->in_flight_chunks_.erase(chunk_index);
+    prefetcher->in_flight_chunks_.erase(
+        encode_inflight_chunk_key(gen, chunk_index));
   }
 
   delete ctx;
@@ -557,6 +627,9 @@ void *EnableFilePrefetching<Derived>::do_range_prefetch_tsk(void *args) {
           prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
       ssize_t pr = prefetcher->do_prefetch_range(back_fs, off, sz);
       prefetcher->fs_->prefetch_sem_->signal(1);
+      if (pr > 0) {
+        report_bg_prefetch_throughput(prefetcher->fs_, pr);
+      }
       if (pr < 0) {
         if (pr != -ECANCELED && gen != 0) {
           uint64_t expected = gen;
@@ -570,7 +643,8 @@ void *EnableFilePrefetching<Derived>::do_range_prefetch_tsk(void *args) {
 
   {
     SCOPED_LOCK(prefetcher->in_flight_lock_);
-    prefetcher->in_flight_small_offsets_.erase(off);
+    prefetcher->in_flight_small_offsets_.erase(
+        encode_inflight_small_key(gen, off));
   }
   return nullptr;
 }
@@ -602,6 +676,9 @@ void *EnableFilePrefetching<Derived>::do_adaptive_prefetch_tsk(void *args) {
           prefetcher->fs_->bg_vcpu_env_.bg_obj_store_env->get_obj_store();
       ssize_t pr = prefetcher->do_prefetch_range(back_fs, off, sz);
       prefetcher->fs_->prefetch_sem_->signal(1);
+      if (pr > 0) {
+        report_bg_prefetch_throughput(prefetcher->fs_, pr);
+      }
       if (pr < 0) {
         if (pr != -ECANCELED && gen != 0) {
           uint64_t expected = gen;
@@ -615,12 +692,22 @@ void *EnableFilePrefetching<Derived>::do_adaptive_prefetch_tsk(void *args) {
 
   {
     SCOPED_LOCK(prefetcher->in_flight_lock_);
-    for (auto it = prefetcher->in_flight_ranges_.begin();
-         it != prefetcher->in_flight_ranges_.end(); ++it) {
-      if (it->first == off && it->second == sz) {
-        prefetcher->in_flight_ranges_.erase(it);
-        break;
+    const bool is_stale_gen =
+        (gen != prefetcher->prefetch_gen_.load(std::memory_order_acquire));
+    auto erase_match = [&](size_t target_sz) -> bool {
+      for (auto it = prefetcher->in_flight_ranges_.begin();
+           it != prefetcher->in_flight_ranges_.end(); ++it) {
+        if (it->first == off && it->second == target_sz) {
+          prefetcher->in_flight_ranges_.erase(it);
+          return true;
+        }
       }
+      return false;
+    };
+    if (is_stale_gen) {
+      if (!erase_match(0)) (void)erase_match(sz);
+    } else {
+      if (!erase_match(sz)) (void)erase_match(0);
     }
   }
   return nullptr;
@@ -687,8 +774,21 @@ ssize_t EnableFilePrefetching<Derived>::do_prefetch_range(IObjStore *obj_store,
 
 template <typename Derived>
 void EnableFilePrefetching<Derived>::wait_prefetch_done() {
+  // P53 (P1-20): Emit periodic 60s stuck-drain diagnostic warning instead of
+  // spinning silently forever if a prefetch coroutine hangs.
+  const auto start_tp = std::chrono::steady_clock::now();
+  uint64_t next_warn_sec = 60;
   while (in_flight_count() > 0) {
     AUTO_USLEEP(3000);
+    auto elapsed_sec = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - start_tp)
+            .count());
+    if (elapsed_sec >= next_warn_sec) {
+      LOG_WARN("wait_prefetch_done stuck for `s (in_flight=`)", elapsed_sec,
+               in_flight_count());
+      next_warn_sec += 60;
+    }
   }
 }
 
@@ -734,8 +834,11 @@ void EnableFilePrefetching<Derived>::detect_eviction_on_cache_miss(
   // currently being downloaded (not in-flight) -> eviction detected.
   bool in_flight = false;
   {
+    const uint64_t cur_gen = prefetch_gen_.load(std::memory_order_acquire);
     SCOPED_LOCK(in_flight_lock_);
-    in_flight = in_flight_chunks_.find(chunk_idx) != in_flight_chunks_.end();
+    in_flight =
+        in_flight_chunks_.find(encode_inflight_chunk_key(cur_gen, chunk_idx)) !=
+        in_flight_chunks_.end();
   }
   if (!in_flight) {
     LOG_DEBUG("eviction detected at offset `, next_prefetch_off: `", offset,

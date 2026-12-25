@@ -16,6 +16,7 @@
 
 #include "cd_curl_pool.h"
 #include "cd_photon_http.h"
+#include "common/diagnostic_log.h"
 #include "common/numa_affinity.h"
 
 #ifdef OSSFS_HAVE_LIBCURL
@@ -448,6 +449,21 @@ size_t curl_header_cb(char *buffer, size_t size, size_t nitems, void *userp) {
     job->resp->headers.clear();
     job->status_checked = false;
     job->cached_status = 0;
+    size_t sp = line.find(' ');
+    if (sp != std::string_view::npos) {
+      while (sp < line.size() && line[sp] == ' ') ++sp;
+      long code = 0;
+      size_t digits = 0;
+      while (sp + digits < line.size() && line[sp + digits] >= '0' &&
+             line[sp + digits] <= '9' && digits < 3) {
+        code = code * 10 + (line[sp + digits] - '0');
+        ++digits;
+      }
+      if (digits == 3) {
+        job->cached_status = code;
+        job->status_checked = true;
+      }
+    }
     return total;
   }
   size_t colon = line.find(':');
@@ -457,7 +473,37 @@ size_t curl_header_cb(char *buffer, size_t size, size_t nitems, void *userp) {
     while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) {
       val.remove_prefix(1);
     }
+    while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) {
+      val.remove_suffix(1);
+    }
     job->resp->headers.push_back({std::string(name), std::string(val)});
+    // P78 (G71-P2-01): Abort upfront on HTTP 2xx Content-Length exceeding
+    // ResponseSink::capacity_limit() before any body bytes touch caller buffer.
+    if (name.size() == 14 && strncasecmp(name.data(), "Content-Length", 14) == 0 &&
+        job->req && job->req->sink != nullptr && job->status_checked &&
+        job->cached_status >= 200 && job->cached_status < 300) {
+      const size_t cap = job->req->sink->capacity_limit();
+      if (cap > 0 && !val.empty()) {
+        uint64_t cl = 0;
+        bool valid_cl = true;
+        for (char c : val) {
+          if (c < '0' || c > '9') {
+            valid_cl = false;
+            break;
+          }
+          uint64_t d = static_cast<uint64_t>(c - '0');
+          if (cl > (UINT64_MAX - d) / 10ULL) {
+            cl = UINT64_MAX;
+            break;
+          }
+          cl = cl * 10ULL + d;
+        }
+        if (valid_cl && cl > static_cast<uint64_t>(cap)) {
+          job->body_err = -EMSGSIZE;
+          return 0;
+        }
+      }
+    }
   }
   return total;
 }
@@ -490,8 +536,10 @@ size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userp) {
     return total;
   }
 
-  if (ok && job->accept_gzip_active &&
-      job->resp->body.size() + total > job->max_buffered_body) {
+  // P49 (P0-A24, ByteFuse http_client.cc:370-386): Never silently truncate
+  // HTTP 2xx response bodies (gzip OR non-gzip) exceeding max_buffered_body!
+  // Only HTTP >= 400 error bodies are capped with silent truncation.
+  if (ok && job->resp->body.size() + total > job->max_buffered_body) {
     job->body_err = -EFBIG;
     return 0;
   }
@@ -574,6 +622,9 @@ class CurlHttpTransport final : public IHttpTransport {
       share_handle_ = SharedCurlCache::handle_for_fingerprint(opts_.verify_peer,
                                                               ca_file_hash_);
     }
+    // P58 (N-P1-02): Register this CurlHttpTransport client with process-wide
+    // SharedCurlPool so refcounted teardown cleanly drains pooled CURL*/CURLM*.
+    SharedCurlPool::global().register_client();
   }
 
   ~CurlHttpTransport() override {
@@ -591,6 +642,13 @@ class CurlHttpTransport final : public IHttpTransport {
       }
       easy_pools_.clear();
       easy_pool_total_ = 0;
+    }
+    SharedCurlPool::global().unregister_client();
+    if (SharedCurlPool::global().stats().client_count == 0) {
+      SharedCurlPool::global().drain_shared_easy(
+          [](void *p) { curl_easy_cleanup(static_cast<CURL *>(p)); });
+      SharedCurlPool::global().drain_shared_multi(
+          [](void *p) { curl_multi_cleanup(static_cast<CURLM *>(p)); });
     }
   }
 
@@ -817,6 +875,7 @@ class CurlHttpTransport final : public IHttpTransport {
     std::mutex queue_mu;
     std::vector<std::shared_ptr<RequestJob>> pending_cancel;
     std::unordered_map<CURL *, std::shared_ptr<RequestJob>> active_jobs;
+    std::string multi_pool_key;
     bool stopping = false;
 
     void wake() {
@@ -912,6 +971,7 @@ class CurlHttpTransport final : public IHttpTransport {
           }
 #endif
           job->resp->status = static_cast<int>(code);
+          job->resp->curl_code = static_cast<int>(res);
           if (redir_cnt > 0) {
             job->resp->redirects_followed = static_cast<uint32_t>(redir_cnt);
           }
@@ -1124,8 +1184,22 @@ class CurlHttpTransport final : public IHttpTransport {
       }
 
       if (multi) {
-        curl_multi_cleanup(multi);
-        multi = nullptr;
+        // P58 (N-P1-02): Return clean CURLM* connection cache to SharedCurlPool
+        // when other mounts/clients remain active so warm TCP/H2 sockets are
+        // reused across mount churn!
+        curl_multi_setopt(multi, CURLMOPT_SOCKETFUNCTION, nullptr);
+        curl_multi_setopt(multi, CURLMOPT_SOCKETDATA, nullptr);
+        curl_multi_setopt(multi, CURLMOPT_TIMERFUNCTION, nullptr);
+        curl_multi_setopt(multi, CURLMOPT_TIMERDATA, nullptr);
+        if (!multi_pool_key.empty() &&
+            SharedCurlPool::global().stats().client_count > 1 &&
+            SharedCurlPool::global().release_shared_multi(multi_pool_key,
+                                                          multi)) {
+          multi = nullptr;
+        } else {
+          curl_multi_cleanup(multi);
+          multi = nullptr;
+        }
       }
       ep.epoll_mask.clear();
       if (ep.epoll_fd >= 0) {
@@ -1158,6 +1232,10 @@ class CurlHttpTransport final : public IHttpTransport {
     long max_host = std::clamp<long>(opts_.max_host_connections, 1L, 512L);
     long max_cached =
         std::clamp<long>(opts_.max_cached_connections, max_host, 1024L);
+    // P49 (P0-A20): Grow global SharedCurlPool high-water mark so configured
+    // high-concurrency mounts (>64 connections) are never silently capped.
+    SharedCurlPool::global().ensure_min_per_partition(
+        static_cast<size_t>(max_host));
     curl_multi_setopt(m, CURLMOPT_MAX_HOST_CONNECTIONS, max_host);
     curl_multi_setopt(m, CURLMOPT_MAXCONNECTS, max_cached);
 #ifdef CURLMOPT_MAX_CONCURRENT_STREAMS
@@ -1200,8 +1278,17 @@ class CurlHttpTransport final : public IHttpTransport {
         r->ep.epoll_fd = -1;
         break;
       }
-      r->multi = curl_multi_init();
+      r->multi_pool_key =
+          std::string(enable_http2_ ? "h2|" : "h1|") +
+          (opts_.verify_peer ? "v1|" : "v0|") + ca_file_hash_;
+      if (void *pooled_m =
+              SharedCurlPool::global().acquire_shared_multi(r->multi_pool_key)) {
+        r->multi = static_cast<CURLM *>(pooled_m);
+      } else {
+        r->multi = curl_multi_init();
+      }
       if (!r->multi) {
+        SharedCurlPool::global().record_acquire_unavailable();
         LOG_ERROR("CurlHttpTransport: curl_multi_init() failed");
         ::close(r->wake_fd);
         ::close(r->ep.epoll_fd);
@@ -1299,6 +1386,14 @@ class CurlHttpTransport final : public IHttpTransport {
   }
 
   CURL *acquire_easy(const std::string &partition_key) {
+    // P53 (P1-13): Try process-wide cross-mount SharedCurlPool easy handles first
+    // so multi-mount daemons reuse live TLS/TCP connections across mounts.
+    if (void *shared_e = SharedCurlPool::global().acquire_shared_easy(
+            partition_key)) {
+      CURL *e = static_cast<CURL *>(shared_e);
+      curl_easy_reset(e);
+      return e;
+    }
     {
       std::lock_guard<std::mutex> lk(easy_pool_mu_);
       auto it = easy_pools_.find(partition_key);
@@ -1311,11 +1406,18 @@ class CurlHttpTransport final : public IHttpTransport {
         return e;
       }
     }
-    return curl_easy_init();
+    CURL *e = curl_easy_init();
+    if (!e) {
+      SharedCurlPool::global().record_acquire_unavailable();
+    }
+    return e;
   }
 
   void release_easy(const std::string &partition_key, CURL *easy) {
     if (!easy) return;
+    if (SharedCurlPool::global().release_shared_easy(partition_key, easy)) {
+      return;
+    }
     {
       std::lock_guard<std::mutex> lk(easy_pool_mu_);
       auto &vec = easy_pools_[partition_key];
@@ -1395,6 +1497,8 @@ class CurlHttpTransport final : public IHttpTransport {
 
     curl_easy_setopt(easy, CURLOPT_URL, req.url.c_str());
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
+    // P53 (P1-16): Never read ambient ~/.netrc credentials!
+    curl_easy_setopt(easy, CURLOPT_NETRC, static_cast<long>(CURL_NETRC_IGNORED));
     const long dns_ttl_s =
         opts_.dns_cache_timeout_sec > 0
             ? static_cast<long>(opts_.dns_cache_timeout_sec)
@@ -1455,10 +1559,22 @@ class CurlHttpTransport final : public IHttpTransport {
       std::string iface = "host!" + opts_.bind_ips[bi];
       curl_easy_setopt(easy, CURLOPT_INTERFACE, iface.c_str());
     }
+  // P67 (G63-P1-05): Always bypass proxies for IMDS/loopback metadata endpoints
+  // plus any user-configured `opts_.no_proxy` entries via CURLOPT_NOPROXY.
+  {
+    std::string noproxy = "169.254.169.254,localhost,127.0.0.1";
+    if (!opts_.no_proxy.empty()) {
+      noproxy += ",";
+      noproxy += opts_.no_proxy;
+    }
+    curl_easy_setopt(easy, CURLOPT_NOPROXY, noproxy.c_str());
+  }
     // TCP keepalive detects half-open idle CDN/API sockets proactively.
     curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
-    curl_easy_setopt(easy, CURLOPT_TCP_KEEPIDLE, 30L);
-    curl_easy_setopt(easy, CURLOPT_TCP_KEEPINTVL, 15L);
+    curl_easy_setopt(easy, CURLOPT_TCP_KEEPIDLE,
+                     opts_.tcp_keepidle_sec > 0 ? opts_.tcp_keepidle_sec : 30L);
+    curl_easy_setopt(easy, CURLOPT_TCP_KEEPINTVL,
+                     opts_.tcp_keepintvl_sec > 0 ? opts_.tcp_keepintvl_sec : 15L);
     if (share_handle_) {
       curl_easy_setopt(easy, CURLOPT_SHARE, share_handle_);
     }
@@ -1531,6 +1647,14 @@ class CurlHttpTransport final : public IHttpTransport {
       constexpr long kHttp3MaxLifetimeSec = 180L;
       curl_easy_setopt(easy, CURLOPT_MAXLIFETIME_CONN, kHttp3MaxLifetimeSec);
 #endif
+    } else {
+      // P53 (P1-16): Rotate active H1/H2 connections periodically (aligned with
+      // DNS TTL floor) so long-lived keepalive sockets do not stay pinned on
+      // draining/imbalanced VIPs.
+#ifdef CURLOPT_MAXLIFETIME_CONN
+      const long h12_max_lifetime_sec = std::clamp<long>(dns_ttl_s * 5L, 120L, 600L);
+      curl_easy_setopt(easy, CURLOPT_MAXLIFETIME_CONN, h12_max_lifetime_sec);
+#endif
     }
 #ifdef CURLOPT_MAXAGE_CONN
     if (max_age_sec > 0) {
@@ -1547,7 +1671,9 @@ class CurlHttpTransport final : public IHttpTransport {
     uint64_t low_speed_bps =
         req.low_speed_limit_bps > 0
             ? req.low_speed_limit_bps
-            : (is_bulk ? opts_.low_speed_limit_bps : 0);
+            : ((is_bulk || opts_.apply_low_speed_to_metadata)
+                   ? opts_.low_speed_limit_bps
+                   : 0);
     uint64_t low_speed_sec =
         req.low_speed_time_sec > 0
             ? req.low_speed_time_sec
@@ -1789,27 +1915,79 @@ class CurlHttpTransport final : public IHttpTransport {
             opts_.dns_cache_timeout_sec * 1000000ULL);
       }
     }
-    // P42-3 + P46-1: Separate metadata vs bulk-transfer vs TTFB slow-request
-    // tiers across both shard and FallbackMulti paths.
-    const uint64_t warn_us = is_bulk ? kHttpBulkSlowWarnUs : kHttpSlowWarnUs;
-    const uint64_t err_us = is_bulk ? kHttpBulkSlowErrorUs : kHttpSlowErrorUs;
+    // P42-3 + P46-1 + P55 (P1-35): Runtime-configurable slow thresholds +
+    // throttled slow logging with mount_id context.
+    auto &thr = HttpSlowThresholds::global();
+    const uint64_t warn_us =
+        is_bulk ? thr.bulk_slow_warn_us.load(std::memory_order_relaxed)
+                : thr.slow_warn_us.load(std::memory_order_relaxed);
+    const uint64_t err_us =
+        is_bulk ? thr.bulk_slow_error_us.load(std::memory_order_relaxed)
+                : thr.slow_error_us.load(std::memory_order_relaxed);
+    const uint64_t ttfb_warn_us =
+        thr.ttfb_slow_warn_us.load(std::memory_order_relaxed);
+    const uint64_t ttfb_err_us =
+        thr.ttfb_slow_error_us.load(std::memory_order_relaxed);
     const uint64_t ttfb_us =
         job.starttransfer_time_us > 0
             ? static_cast<uint64_t>(job.starttransfer_time_us)
             : 0ULL;
-    if (total_lat_us >= err_us || (is_bulk && ttfb_us >= kHttpTtfbSlowErrorUs)) {
+    // P78 (G71-P2-02): Parse x-tos-server-time / x-oss-server-time (ms) and
+    // include mount_id context in slow-request diagnostics.
+    uint64_t server_time_ms = 0;
+    {
+      std::string_view st_sv = resp.header("x-tos-server-time");
+      if (st_sv.empty()) st_sv = resp.header("x-oss-server-time");
+      if (!st_sv.empty()) {
+        uint64_t parsed_ms = 0;
+        bool ok_ms = true;
+        for (char c : st_sv) {
+          if (c < '0' || c > '9') {
+            ok_ms = false;
+            break;
+          }
+          uint64_t d = static_cast<uint64_t>(c - '0');
+          if (parsed_ms > (UINT64_MAX - d) / 10ULL) {
+            ok_ms = false;
+            break;
+          }
+          parsed_ms = parsed_ms * 10ULL + d;
+        }
+        if (ok_ms) server_time_ms = parsed_ms;
+      }
+    }
+    const uint64_t server_time_us =
+        (server_time_ms <= UINT64_MAX / 1000ULL) ? (server_time_ms * 1000ULL)
+                                                 : UINT64_MAX;
+    const bool server_slow =
+        (opts_.server_slow_warn_us > 0 &&
+         server_time_us >= opts_.server_slow_warn_us);
+    const std::string_view mount_tag =
+        opts_.mount_id.empty() ? std::string_view("-")
+                               : std::string_view(opts_.mount_id);
+    static diagnostic_log::ThrottledErrorGate s_slow_err_gate(5000, 64);
+    static diagnostic_log::ThrottledErrorGate s_slow_warn_gate(5000, 128);
+    if (total_lat_us >= err_us || (is_bulk && ttfb_us >= ttfb_err_us)) {
       slow_error_requests_.fetch_add(1, std::memory_order_relaxed);
-      LOG_ERROR("curl HTTP slow error (`ms, ttfb=`ms, bulk=`): ` ` status=`",
-                total_lat_us / 1000ULL, ttfb_us / 1000ULL, is_bulk ? 1 : 0,
-                http_method_name(req.method), redact_http_url(req.url),
-                resp.status);
+      uint64_t occ = 0;
+      if (s_slow_err_gate.should_log(&occ)) {
+        LOG_ERROR("curl HTTP slow error (mount_id=`, `ms, ttfb=`ms, server_ms=`, bulk=`, occ=`): ` ` status=`",
+                  mount_tag, total_lat_us / 1000ULL, ttfb_us / 1000ULL,
+                  server_time_ms, is_bulk ? 1 : 0, occ,
+                  http_method_name(req.method), redact_http_url(req.url),
+                  resp.status);
+      }
     } else if (total_lat_us >= warn_us ||
-               (is_bulk && ttfb_us >= kHttpTtfbSlowWarnUs)) {
+               (is_bulk && ttfb_us >= ttfb_warn_us) || server_slow) {
       slow_warn_requests_.fetch_add(1, std::memory_order_relaxed);
-      LOG_WARN("curl HTTP slow warn (`ms, ttfb=`ms, bulk=`): ` ` status=`",
-               total_lat_us / 1000ULL, ttfb_us / 1000ULL, is_bulk ? 1 : 0,
-               http_method_name(req.method), redact_http_url(req.url),
-               resp.status);
+      uint64_t occ = 0;
+      if (s_slow_warn_gate.should_log(&occ)) {
+        LOG_WARN("curl HTTP slow warn (mount_id=`, `ms, ttfb=`ms, server_ms=`, bulk=`, occ=`): ` ` status=`",
+                 mount_tag, total_lat_us / 1000ULL, ttfb_us / 1000ULL,
+                 server_time_ms, is_bulk ? 1 : 0, occ,
+                 http_method_name(req.method), redact_http_url(req.url),
+                 resp.status);
+      }
     }
   }
 
@@ -1841,17 +2019,22 @@ class CurlHttpTransport final : public IHttpTransport {
             DECLARE_METRIC_VALUE(cd_http_stale_conn_retry,
                                  Metric::kInternalMetrics, 0, 0, 1);
           }
+          std::string safe_err =
+              errbuf_str.empty()
+                  ? std::string(curl_easy_strerror(curl_res))
+                  : diagnostic_log::sanitize(errbuf_str);
           LOG_INFO("curl http ` ` hit stale/draining pooled connection (`); retrying immediately with fresh connection",
                    http_method_name(req.method), redact_http_url(req.url),
-                   errbuf_str.empty() ? curl_easy_strerror(curl_res)
-                                      : errbuf_str.c_str());
+                   safe_err);
           continue;
         }
       }
       if (curl_res != CURLE_OK) {
+        resp.curl_code = static_cast<int>(curl_res);
+        std::string safe_err = diagnostic_log::sanitize(errbuf_str);
         LOG_WARN("curl http ` ` failed: ` (`) (errno `)",
                  http_method_name(req.method), redact_http_url(req.url),
-                 curl_easy_strerror(curl_res), errbuf_str.c_str(), -r);
+                 curl_easy_strerror(curl_res), safe_err, -r);
       }
       if (pre_send) {
         resp.transport_pre_send_error = true;
@@ -1950,7 +2133,9 @@ class CurlHttpTransport final : public IHttpTransport {
     uint64_t low_speed_bps =
         req.low_speed_limit_bps > 0
             ? req.low_speed_limit_bps
-            : (is_bulk ? opts_.low_speed_limit_bps : 0);
+            : ((is_bulk || opts_.apply_low_speed_to_metadata)
+                   ? opts_.low_speed_limit_bps
+                   : 0);
     uint64_t low_speed_sec =
         req.low_speed_time_sec > 0
             ? req.low_speed_time_sec

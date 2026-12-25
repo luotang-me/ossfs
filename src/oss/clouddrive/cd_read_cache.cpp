@@ -253,6 +253,24 @@ std::string derive_read_cache_account_scope(const CloudDriveConfig &cfg) {
   if (cfg.provider == Provider::kS3) {
     scope += "|s3ep:" + cfg.s3_endpoint + "|bkt:" + cfg.s3_bucket +
              "|pfx:" + cfg.s3_prefix + "|ak:" + cfg.s3_access_key;
+    // P49 (P0-A18): Include SSE-C/SSE mode and key identity in cache scope so
+    // rotating or changing SSE-C keys can never hit plaintext cached under a
+    // different customer key!
+    if (!cfg.s3_sse_mode.empty()) {
+      scope += "|sse:" + cfg.s3_sse_mode;
+      if (!cfg.s3_sse_c_key_md5.empty()) {
+        scope += "|ssec_md5:" + cfg.s3_sse_c_key_md5;
+      } else if (!cfg.s3_sse_c_key_file.empty()) {
+        scope += "|ssec_f:" + sha256_hex(cfg.s3_sse_c_key_file).substr(0, 12);
+      } else if (!cfg.s3_sse_c_key.empty()) {
+        std::string smat = "ossfs2-rc-ssec|" + cfg.s3_sse_c_key;
+        scope += "|ssec_k:" + sha256_hex(smat).substr(0, 12);
+        OPENSSL_cleanse(&smat[0], smat.size());
+      }
+      if (!cfg.s3_sse_kms_key_id.empty()) {
+        scope += "|kms:" + cfg.s3_sse_kms_key_id;
+      }
+    }
   }
   if (cfg.shared_with_me) scope += "|swm:1";
   if (cfg.trashed_only) scope += "|trash:1";
@@ -754,7 +772,9 @@ void SparseReadCache::unpin_locked(const std::string &key,
 bool SparseReadCache::query_avail_space(uint64_t *avail_out) const {
   if (!avail_out) return false;
   auto res = DiskQuotaProbeService::global().probe(dir_);
-  if (res.avail_bytes == 0 && res.total_bytes == 0) return false;
+  if (res.abnormal || (res.avail_bytes == 0 && res.total_bytes == 0)) {
+    return false;
+  }
   *avail_out = res.avail_bytes;
   return true;
 }
@@ -762,7 +782,9 @@ bool SparseReadCache::query_avail_space(uint64_t *avail_out) const {
 bool SparseReadCache::has_sufficient_free_space(uint64_t needed_bytes) const {
   if (min_free_bytes_ == 0) return true;
   uint64_t avail = 0;
-  if (!query_avail_space(&avail)) return true;
+  // P49 (P0-A19, TosFuse disk_quota.h:33): Fail CLOSED when disk probe fails
+  // or times out so degraded/hung disks never bypass headroom protection!
+  if (!query_avail_space(&avail)) return false;
   if (avail < min_free_bytes_ || avail - min_free_bytes_ < needed_bytes) {
     return false;
   }
@@ -1814,9 +1836,9 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
                                          uint64_t bytes_written) {
   if (!h || h->fd < 0 || h->key.empty()) return -EINVAL;
   int fd = h->fd;
-  h->fd = -1;
   if (bytes_written == 0 || bytes_written > h->expected_len) {
-    ::close(fd);
+    // P64 (G63-P1-09): Keep h->fd open for abort_direct_write() so it punches
+    // uncommitted sparse holes before closing the descriptor.
     abort_direct_write(h);
     return -EINVAL;
   }
@@ -1867,14 +1889,17 @@ int SparseReadCache::commit_direct_write(DirectWriteHandle *h,
   if (fsync_writes_ && commit_len > 0 && ::fdatasync(fd) != 0) {
     sync_err = -errno;
   }
-  ::close(fd);
   if (sync_err < 0 || commit_len == 0) {
     for (const auto &[blk, _] : newly_compressed) {
       (void)::unlink(lz4_block_path(h->key, blk).c_str());
     }
+    // P64 (G63-P1-09): Pass live h->fd to abort_direct_write() so uncommitted
+    // sparse disk blocks are hole-punched before fd is closed!
     abort_direct_write(h);
     return sync_err < 0 ? sync_err : 0;
   }
+  h->fd = -1;
+  ::close(fd);
 
   EntryMeta meta_snapshot;
   uint64_t tmp_seq = 0;
@@ -2162,17 +2187,36 @@ int SparseReadCache::write_aligned_blocks(const std::string &raw_key,
   if (fsync_writes_ && wr == 0 && ::fdatasync(fd) != 0) {
     wr = -errno;
   }
-  ::close(fd);
   if (wr < 0) {
     std::vector<std::string> fail_tombstones;
+    std::vector<std::pair<uint64_t, uint64_t>> punch_ranges;
     {
       std::lock_guard<std::mutex> lk(mu_);
       unpin_locked(key, item_id);
-      if (entries_.count(key) == 0 && pinned_.count(key) == 0) {
+      const bool still_pinned = (pinned_.count(key) != 0);
+      auto it = entries_.find(key);
+      if (it == entries_.end() && !still_pinned) {
         tombstone_entry_files_locked(key, "", &fail_tombstones,
                                      &newly_compressed);
       } else {
-        auto it = entries_.find(key);
+        // P64 (G63-P1-09): Hole-punch partially written uncommitted blocks so
+        // failed write_aligned_blocks() never leaks uncounted disk space!
+        if (it != entries_.end() && !still_pinned && block_size_ > 0) {
+          const uint64_t range_end =
+              std::min<uint64_t>(file_size, aligned_offset + len);
+          if (aligned_offset < range_end) {
+            const uint64_t fb = aligned_offset / block_size_;
+            const uint64_t lb = (range_end - 1) / block_size_;
+            for (uint64_t b = fb; b <= lb; ++b) {
+              if (!test_bit(it->second.bitmap, b)) {
+                uint64_t b_off = b * block_size_;
+                uint64_t b_len =
+                    std::min<uint64_t>(block_size_, file_size - b_off);
+                punch_ranges.emplace_back(b_off, b_len);
+              }
+            }
+          }
+        }
         for (const auto &[blk, _] : newly_compressed) {
           if (it == entries_.end() ||
               it->second.comp_blocks.find(blk) ==
@@ -2182,9 +2226,18 @@ int SparseReadCache::write_aligned_blocks(const std::string &raw_key,
         }
       }
     }
+#ifdef FALLOC_FL_PUNCH_HOLE
+    for (const auto &rg : punch_ranges) {
+      (void)::fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                        static_cast<off_t>(rg.first),
+                        static_cast<off_t>(rg.second));
+    }
+#endif
+    ::close(fd);
     unlink_tombstones(fail_tombstones);
     return wr;
   }
+  ::close(fd);
 
   EntryMeta meta_snapshot;
   uint64_t tmp_seq = 0;
@@ -2292,12 +2345,15 @@ void SparseReadCache::invalidate_key(const std::string &raw_key) {
   std::vector<std::string> tombstones;
   {
     std::lock_guard<std::mutex> lk(mu_);
+    // P64 (G63-P0-11): Always bump key_invalidate_gen_ even before an entry
+    // is created so in-flight writers/spills cannot commit stale blocks!
+    key_invalidate_gen_[key]++;
     auto eit = entries_.find(key);
     if (eit == entries_.end()) return;
     std::string item_id = eit->second.item_id;
     // M6: Bump invalidate_gen_ for pinned writers so an in-flight download
     // cannot commit stale/corrupted blocks right after invalidate_key().
-    if (!item_id.empty() && pinned_items_.count(item_id) != 0) {
+    if (!item_id.empty()) {
       invalidate_gen_[item_id]++;
     }
     std::string full_link = std::move(eit->second.full_link_path);
@@ -2363,36 +2419,47 @@ void SparseReadCache::mark_entry_verified(const std::string &raw_key) {
 void SparseReadCache::invalidate_item(const std::string &item_id) {
   if (item_id.empty()) return;
   std::vector<std::string> tombstones;
+  std::vector<std::string> keys_to_unspill;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    if (pinned_items_.count(item_id) != 0) {
-      invalidate_gen_[item_id]++;
-    }
+    // P64 (G63-P0-11): Always bump invalidate_gen_[item_id] (even when no
+    // entry/pin is currently tracked) so concurrent downloads or spills for
+    // this item_id are fenced!
+    invalidate_gen_[item_id]++;
     auto iit = item_to_keys_.find(item_id);
-    if (iit == item_to_keys_.end()) return;
-    for (const auto &k : iit->second) {
-      std::string full_link;
-      std::unordered_map<uint64_t, uint32_t> comp_copy;
-      auto eit = entries_.find(k);
-      if (eit != entries_.end()) {
-        full_link = std::move(eit->second.full_link_path);
-        comp_copy = std::move(eit->second.comp_blocks);
-        if (total_present_bytes_ >= eit->second.present_bytes) {
-          total_present_bytes_ -= eit->second.present_bytes;
-        } else {
-          total_present_bytes_ = 0;
+    if (iit != item_to_keys_.end()) {
+      for (const auto &k : iit->second) {
+        key_invalidate_gen_[k]++;
+        keys_to_unspill.push_back(k);
+        std::string full_link;
+        std::unordered_map<uint64_t, uint32_t> comp_copy;
+        auto eit = entries_.find(k);
+        if (eit != entries_.end()) {
+          full_link = std::move(eit->second.full_link_path);
+          comp_copy = std::move(eit->second.comp_blocks);
+          if (total_present_bytes_ >= eit->second.present_bytes) {
+            total_present_bytes_ -= eit->second.present_bytes;
+          } else {
+            total_present_bytes_ = 0;
+          }
+          erase_entry_lru_locked(eit->second);
+          entries_.erase(eit);
+          persisted_gen_.erase(k);
+          data_synced_gen_.erase(k);
+          dirty_meta_keys_.erase(k);
+          erase_pooled_fd_locked(k);
         }
-        erase_entry_lru_locked(eit->second);
-        entries_.erase(eit);
-        persisted_gen_.erase(k);
-        data_synced_gen_.erase(k);
-        dirty_meta_keys_.erase(k);
-        erase_pooled_fd_locked(k);
+        tombstone_entry_files_locked(k, full_link, &tombstones, &comp_copy);
       }
-      tombstone_entry_files_locked(k, full_link, &tombstones, &comp_copy);
+      item_to_keys_.erase(iit);
     }
-    item_to_keys_.erase(iit);
   }
+  // P64 (G63-P0-11): Evict all matching O_TMPFILE spill blocks so overwritten
+  // files never serve stale pre-overwrite bytes out of spill_ring_!
+  for (const auto &k : keys_to_unspill) {
+    invalidate_spill_key(k);
+  }
+  invalidate_spill_item(item_id);
   unlink_tombstones(tombstones);
 }
 
@@ -2597,18 +2664,36 @@ bool SparseReadCache::enable_otmpfile_spill(uint64_t max_spill_bytes) {
 bool SparseReadCache::write_prefetch_spill_block(const std::string &raw_key,
                                                  uint64_t file_size,
                                                  uint64_t block_idx,
-                                                 const void *data, size_t len) {
+                                                 const void *data, size_t len,
+                                                 const std::string &item_id) {
   if (spill_fd_ < 0 || !data || len == 0 || len > block_size_) return false;
   const std::string key = scope_key(raw_key);
   const std::string tag = key + "#" + std::to_string(block_idx);
 
+  // P64 (G63-P0-11): Capture clear/key/item invalidation generations before
+  // spilling so concurrent invalidate_key/invalidate_item/clear cannot be
+  // overwritten with stale pre-overwrite bytes.
+  uint64_t start_clear_gen = 0;
+  uint64_t start_key_gen = 0;
+  uint64_t start_item_gen = 0;
+  {
+    std::lock_guard<std::mutex> mlk(mu_);
+    start_clear_gen = clear_gen_;
+    start_key_gen = get_key_invalidate_gen_locked(key);
+    start_item_gen = get_invalidate_gen_locked(item_id);
+  }
+  const uint32_t block_crc = static_cast<uint32_t>(
+      ::crc32(0L, static_cast<const Bytef *>(data), static_cast<uInt>(len)));
+
   uint32_t slot_idx = 0;
   uint64_t my_gen = 0;
+  uint64_t start_spill_inval_gen = 0;
   int fd = -1;
   {
     std::lock_guard<std::mutex> lk(spill_mu_);
     if (spill_fd_ < 0 || spill_slots_ == 0) return false;
     fd = spill_fd_;
+    start_spill_inval_gen = spill_inval_gen_;
     auto existing = spill_map_.find(tag);
     if (existing != spill_map_.end()) {
       slot_idx = existing->second.slot;
@@ -2627,8 +2712,10 @@ bool SparseReadCache::write_prefetch_spill_block(const std::string &raw_key,
     my_gen = slot.gen;
     slot.tag.clear();
     slot.key.clear();
+    slot.item_id.clear();
     slot.file_size = 0;
     slot.valid_len = 0;
+    slot.crc32 = 0;
   }
 
   const off_t file_off =
@@ -2644,16 +2731,30 @@ bool SparseReadCache::write_prefetch_spill_block(const std::string &raw_key,
   }
 
   {
+    std::lock_guard<std::mutex> mlk(mu_);
+    if (clear_gen_ != start_clear_gen ||
+        get_key_invalidate_gen_locked(key) != start_key_gen ||
+        get_invalidate_gen_locked(item_id) != start_item_gen) {
+      return false;
+    }
+  }
+
+  {
     std::lock_guard<std::mutex> lk(spill_mu_);
-    if (spill_fd_ != fd || slot_idx >= spill_ring_.size()) return false;
+    if (spill_fd_ != fd || slot_idx >= spill_ring_.size() ||
+        spill_inval_gen_ != start_spill_inval_gen) {
+      return false;
+    }
     auto &slot = spill_ring_[slot_idx];
     if (slot.gen != my_gen) return false;
     slot.tag = tag;
     slot.key = key;
+    slot.item_id = item_id;
     slot.file_size = file_size;
     slot.valid_len = static_cast<uint32_t>(len);
-    spill_map_[tag] =
-        SpillLoc{slot_idx, my_gen, file_size, static_cast<uint32_t>(len)};
+    slot.crc32 = block_crc;
+    spill_map_[tag] = SpillLoc{slot_idx, my_gen, file_size,
+                               static_cast<uint32_t>(len), block_crc};
   }
   otmpfile_spill_writes_.fetch_add(1, std::memory_order_relaxed);
   return true;
@@ -2759,6 +2860,7 @@ bool SparseReadCache::read_idle_prefetch_block(const std::string &path,
   uint32_t slot_idx = 0;
   uint64_t my_gen = 0;
   uint32_t valid_len = 0;
+  uint32_t expected_crc = 0;
   int fd = -1;
   {
     std::lock_guard<std::mutex> lk(spill_mu_);
@@ -2769,6 +2871,7 @@ bool SparseReadCache::read_idle_prefetch_block(const std::string &path,
     slot_idx = it->second.slot;
     my_gen = it->second.gen;
     valid_len = it->second.valid_len;
+    expected_crc = it->second.crc32;
   }
   std::string buf(valid_len, '\0');
   const off_t foff =
@@ -2787,13 +2890,43 @@ bool SparseReadCache::read_idle_prefetch_block(const std::string &path,
       return false;
     }
   }
+  // P64 (G63-P1-09): Verify block-level CRC32 integrity on spill read.
+  const uint32_t actual_crc = static_cast<uint32_t>(::crc32(
+      0L, reinterpret_cast<const Bytef *>(buf.data()),
+      static_cast<uInt>(valid_len)));
+  if (actual_crc != expected_crc) {
+    invalidate_spill_block(path, offset / block_size_);
+    return false;
+  }
   otmpfile_spill_hits_.fetch_add(1, std::memory_order_relaxed);
   *data_out = std::move(buf);
   return true;
 }
 
+void SparseReadCache::invalidate_spill_block(const std::string &raw_key,
+                                             uint64_t block_idx) {
+  const std::string key = scope_key(raw_key);
+  const std::string tag = key + "#" + std::to_string(block_idx);
+  std::lock_guard<std::mutex> lk(spill_mu_);
+  spill_inval_gen_++;
+  auto it = spill_map_.find(tag);
+  if (it == spill_map_.end()) return;
+  const uint32_t sidx = it->second.slot;
+  spill_map_.erase(it);
+  if (sidx < spill_ring_.size() && spill_ring_[sidx].tag == tag) {
+    auto &slot = spill_ring_[sidx];
+    slot.gen++;
+    slot.tag.clear();
+    slot.key.clear();
+    slot.item_id.clear();
+    slot.valid_len = 0;
+    slot.crc32 = 0;
+  }
+}
+
 void SparseReadCache::invalidate_spill_key(const std::string &scoped_key) {
   std::lock_guard<std::mutex> lk(spill_mu_);
+  spill_inval_gen_++;
   if (spill_map_.empty()) return;
   for (auto &slot : spill_ring_) {
     if (slot.key == scoped_key) {
@@ -2801,18 +2934,41 @@ void SparseReadCache::invalidate_spill_key(const std::string &scoped_key) {
       slot.gen++;
       slot.tag.clear();
       slot.key.clear();
+      slot.item_id.clear();
       slot.valid_len = 0;
+      slot.crc32 = 0;
+    }
+  }
+}
+
+void SparseReadCache::invalidate_spill_item(const std::string &item_id) {
+  if (item_id.empty()) return;
+  std::lock_guard<std::mutex> lk(spill_mu_);
+  spill_inval_gen_++;
+  if (spill_map_.empty()) return;
+  for (auto &slot : spill_ring_) {
+    if (slot.item_id == item_id) {
+      spill_map_.erase(slot.tag);
+      slot.gen++;
+      slot.tag.clear();
+      slot.key.clear();
+      slot.item_id.clear();
+      slot.valid_len = 0;
+      slot.crc32 = 0;
     }
   }
 }
 
 void SparseReadCache::clear_spill() {
   std::lock_guard<std::mutex> lk(spill_mu_);
+  spill_inval_gen_++;
   for (auto &slot : spill_ring_) {
     slot.gen++;
     slot.tag.clear();
     slot.key.clear();
+    slot.item_id.clear();
     slot.valid_len = 0;
+    slot.crc32 = 0;
   }
   spill_map_.clear();
 }

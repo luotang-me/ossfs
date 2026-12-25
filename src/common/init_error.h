@@ -328,6 +328,42 @@ inline InitErrorCode classify_head_http_init_error(
   return InitErrorCode::kInternalInitError;
 }
 
+inline InitErrorCode classify_errno_init_error(int err) {
+  int e = (err < 0) ? -err : err;
+  switch (e) {
+    case 0:
+      return InitErrorCode::kOk;
+    case EACCES:
+    case EPERM:
+      return InitErrorCode::kAuthDenied;
+    case ENOENT:
+      return InitErrorCode::kBucketNotFound;
+    case ETIMEDOUT:
+      return InitErrorCode::kRequestTimeout;
+    case EPROTO:
+    case EKEYREJECTED:
+      return InitErrorCode::kTlsHandshakeFailed;
+    case EAGAIN:
+#if defined(EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+    case EWOULDBLOCK:
+#endif
+      return InitErrorCode::kRateLimited;
+    case ENOSPC:
+    case EDQUOT:
+      return InitErrorCode::kQuotaExceeded;
+    case EINVAL:
+      return InitErrorCode::kInvalidConfig;
+    case EHOSTUNREACH:
+    case ENETUNREACH:
+    case ECONNREFUSED:
+    case ECONNRESET:
+    case EPIPE:
+      return InitErrorCode::kBackendUnreachable;
+    default:
+      return InitErrorCode::kBackendUnreachable;
+  }
+}
+
 inline std::string format_init_error_json(InitErrorCode code,
                                           std::string_view detail,
                                           int sys_errno = 0) {
@@ -377,6 +413,111 @@ inline std::string format_init_error_json(InitErrorCode code,
          std::string(is_deferrable_init_error(code) ? "true" : "false") +
          ",\"detail\":\"" + esc(detail) + "\",\"remediation\":\"" +
          esc(init_error_remediation(code)) + "\"}";
+}
+
+// P70 (G63-P2-10) + P72 (G71-P0-13): Runtime TOS/S3 inner-code taxonomy +
+// fixed-template sanitized `FSXERR_V1` error envelope (never leaks raw backend
+// secrets/URLs).
+enum class TosInnerCode : uint16_t {
+  kOk = 0,
+  kAccessDenied = 4030,
+  kExpiredToken = 4031,
+  kNoSuchKey = 4040,
+  kNoSuchBucket = 4041,
+  kUnsupported = 4050,
+  kConflict = 4090,
+  kPreconditionFailed = 4120,
+  kEntityTooLarge = 4130,
+  kRateLimited = 4290,
+  kInternalError = 5000,
+  kOutcomeUnknown = 5001,        // 0005-00000217 AppendOutcomeUnknown
+  kAmbiguousOutcome = kOutcomeUnknown,
+  kServiceUnavailable = 5030,    // 0001-00000002 ServiceUnavailable
+  kTransientNotCommitted = 5031, // 0005-00000218 AppendNotCommitted
+  kNetworkTimeout = 5040,
+  kUnknown = 9999,
+};
+
+inline TosInnerCode classify_tos_inner_code(int http_status,
+                                            std::string_view err_code,
+                                            std::string_view ec = {}) {
+  // Exact Volcengine TOS FNS PartUpdate EC classification (TosFuse
+  // part_update_transport.cc):
+  //   - 0005-00000217: AppendOutcomeUnknown -> ambiguous outcome (readback)
+  //   - 0005-00000218: AppendNotCommitted (503) -> transient not committed
+  //   - 0001-00000002: ServiceUnavailable (503) -> service unavailable
+  //   - 0005-00000028: ConditionNotMet (412) -> precondition failed
+  //   - 0017-00000208: OffsetNotMatched (409) -> conflict
+  //   - 0005-00000005: UpdateConflict (409) -> conflict
+  //   - 0005-00000215: ObjectSizeLimitExceeded (409) -> entity too large
+  //   - 0005-00000214 / 0017-00000209 / 0005-00000207 / 0005-00000041 -> unsupported
+  if (ec == "0005-00000217" || err_code == "AppendOutcomeUnknown") {
+    return TosInnerCode::kOutcomeUnknown;
+  }
+  if (ec == "0005-00000218" || err_code == "AppendNotCommitted") {
+    return TosInnerCode::kTransientNotCommitted;
+  }
+  if (ec == "0001-00000002") {
+    return TosInnerCode::kServiceUnavailable;
+  }
+  if (ec == "0005-00000028" || err_code == "ConditionNotMet") {
+    return TosInnerCode::kPreconditionFailed;
+  }
+  if (ec == "0017-00000208" || ec == "0005-00000005" ||
+      err_code == "OffsetNotMatched") {
+    return TosInnerCode::kConflict;
+  }
+  if (ec == "0005-00000214" || ec == "0017-00000209" ||
+      ec == "0005-00000207" || ec == "0005-00000041" ||
+      err_code == "AppendNotSupported" || err_code == "NotAppendable" ||
+      err_code == "FNSPartUpdateNotCommitted" ||
+      err_code == "MethodNotAllowed") {
+    return TosInnerCode::kUnsupported;
+  }
+  if (ec == "0005-00000215" || err_code == "ObjectSizeLimitExceeded") {
+    return TosInnerCode::kEntityTooLarge;
+  }
+  if (err_code == "ExpiredToken" || err_code == "InvalidToken") {
+    return TosInnerCode::kExpiredToken;
+  }
+  if (err_code == "AccessDenied" || err_code == "SignatureDoesNotMatch") {
+    return TosInnerCode::kAccessDenied;
+  }
+  if (err_code == "NoSuchKey") return TosInnerCode::kNoSuchKey;
+  if (err_code == "NoSuchBucket") return TosInnerCode::kNoSuchBucket;
+  if (err_code == "PreconditionFailed" || err_code == "MismatchObject") {
+    return TosInnerCode::kPreconditionFailed;
+  }
+  if (err_code == "UpdateConflict" ||
+      err_code == "ConditionalRequestConflict") {
+    return TosInnerCode::kConflict;
+  }
+  if (err_code == "SlowDown" || err_code == "Throttling" ||
+      http_status == 429) {
+    return TosInnerCode::kRateLimited;
+  }
+  if (http_status == 503) return TosInnerCode::kServiceUnavailable;
+  if (http_status == 504) return TosInnerCode::kNetworkTimeout;
+  if (http_status == 405 || http_status == 501) {
+    return TosInnerCode::kUnsupported;
+  }
+  if (http_status >= 500) return TosInnerCode::kInternalError;
+  if (http_status == 413) return TosInnerCode::kEntityTooLarge;
+  if (http_status == 409) return TosInnerCode::kConflict;
+  if (http_status == 412) return TosInnerCode::kPreconditionFailed;
+  if (http_status == 404) return TosInnerCode::kNoSuchKey;
+  if (http_status == 403) return TosInnerCode::kAccessDenied;
+  return (http_status >= 200 && http_status < 300) ? TosInnerCode::kOk
+                                                   : TosInnerCode::kUnknown;
+}
+
+inline std::string format_fsxerr_v1(InitErrorCode code, int sys_errno = 0,
+                                    TosInnerCode inner = TosInnerCode::kOk) {
+  return "FSXERR_V1 code=" + init_error_code_id(code) +
+         " category=" + init_error_category(code) +
+         " errno=" + std::to_string(sys_errno) +
+         " inner=" + std::to_string(static_cast<uint16_t>(inner)) +
+         " deferrable=" + (is_deferrable_init_error(code) ? "1" : "0");
 }
 
 }  // namespace OssFileSystem

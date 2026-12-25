@@ -229,6 +229,12 @@ case "$SUBCMD" in
       fi
     else
       CMAKE_FLAGS+=(-DOSSFS_DEPS_CACHE_DIR="${DEPS_CACHE_DIR}")
+      if [ -d "$PREBUILT_DIR/libfuse-master" ]; then
+        CMAKE_FLAGS+=(-DOSSFS_LIBFUSE_PREFIX="${PREBUILT_DIR}/libfuse-master")
+      fi
+      if [ -d "$PREBUILT_DIR/curl_pfx" ]; then
+        CMAKE_FLAGS+=(-DOSSFS_CURL_PREFIX="${PREBUILT_DIR}/curl_pfx")
+      fi
     fi
 
     echo "[dev_build] mode=${EFF_MODE} profile=${PROFILE} shards=${TEST_SHARDS} pch=${ENABLE_PCH} bdir=${BDIR}"

@@ -22,6 +22,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -81,6 +82,56 @@ static_assert(offsetof(VduseReconnectLog, last_avail_idx) == 40,
 
 // P18 (P1-3): Lock-free ShadowVirtq completion bitmap + active_call_id fence +
 // inflight dead-timeout watchdog (inspired by ByteFuse VDUSE ShadowVirtq).
+// P54 (P1-30) + P61 (N-P0-13): Exact Linux / ByteFuse VDUSE/VirtioFS/FUSE UAPI
+// constants and struct layouts (verified via static_assert against UAPI).
+constexpr uint64_t kVirtioFRingPacked = 1ULL << 34;
+constexpr uint32_t kFuseFopenInvalAttr = 1u << 31;
+constexpr uint32_t kFuseWritebackPerFile = 1u << 26;
+constexpr uint32_t kVduseSetVqReady = 4;  // Upstream Linux <linux/vduse.h> VDUSE_SET_VQ_READY = 4
+constexpr uint32_t kVduseDevSuspend = 5;
+constexpr uint32_t kVduseVdpaDisconnect = 256;
+// WARNING (G63-P0-22): ByteFuse out-of-tree kernel custom ioctl number (0x1b)
+// collides with upstream Linux 6.14+ VDUSE_IOTLB_GET_FD2; never issue against
+// stock upstream kernels.
+constexpr unsigned long kIoctlVduseDevGetStatus = 0xc001811bUL;  // _IOWR(0x81, 0x1b, uint8_t)
+
+struct __attribute__((packed)) VirtioFsConfig2Uapi {
+  uint32_t version = 2;
+  uint8_t tag[256] = {};
+  uint32_t num_request_queues = 1;
+  uint32_t notify_buf_size = 4096;
+  uint32_t reserve0[28] = {};
+  uint8_t irq_use_wq : 1;
+  uint8_t reserved1 : 7;
+  uint8_t reserved2 = 0;
+  uint16_t reserved3 = 0;
+};
+static_assert(sizeof(VirtioFsConfig2Uapi) == 384,
+              "VirtioFsConfig2Uapi must match Linux/ByteFuse UAPI (384 bytes)");
+
+struct VduseVqInflightShmUapi {
+  uint64_t features = 0;
+  uint16_t version = 1;
+  uint16_t desc_num = 0;
+  uint16_t last_batch_head = 0;
+  uint16_t used_idx = 0;
+};
+static_assert(sizeof(VduseVqInflightShmUapi) == 16,
+              "VduseVqInflightShmUapi header must match UAPI (16 bytes)");
+
+struct VduseGiovadUapi {
+  uint64_t size = 0;
+  uint16_t iovad_cache_log_size = 0;
+  uint16_t iovad_cpu_cache_pfns = 0;
+  uint32_t iovad_num = 0;
+  uint8_t iova_isolation : 1;
+  uint8_t reserved2 : 7;
+  uint8_t reserved3[7] = {};
+  uint64_t reserved[2] = {};
+};
+static_assert(sizeof(VduseGiovadUapi) == 40,
+              "VduseGiovadUapi must match vduse_giovad_init_cfg (40 bytes)");
+
 class ShadowVirtq {
  public:
   static constexpr uint32_t kMaxSlots = VduseReconnectLog::kMaxInflightHeads;
@@ -103,6 +154,11 @@ class ShadowVirtq {
     {
       std::lock_guard<std::mutex> lk(post_cb_mu_);
       for (auto &cb : post_publish_cbs_) cb = nullptr;
+    }
+    {
+      std::lock_guard<std::mutex> alk(active_id_mu_);
+      active_call_ids_.clear();
+      cached_min_call_id_.store(0, std::memory_order_release);
     }
     next_call_id_.store(0, std::memory_order_release);
   }
@@ -170,29 +226,51 @@ class ShadowVirtq {
     if (head < kMaxSlots) {
       inflight_start_ms_[head].store(now_ms, std::memory_order_relaxed);
       dead_reported_[head].store(0, std::memory_order_relaxed);
-      active_call_id_[head].store(cid, std::memory_order_release);
+      // P61 (N-P0-14): Atomically maintain ordered active_call_ids_ under
+      // active_id_mu_ and publish the authoritative lowest ID into
+      // cached_min_call_id_ (eliminating stale-ID pinning race!).
+      std::lock_guard<std::mutex> alk(active_id_mu_);
+      uint64_t old = active_call_id_[head].exchange(cid, std::memory_order_acq_rel);
+      if (old != 0) active_call_ids_.erase(old);
+      active_call_ids_.insert(cid);
+      cached_min_call_id_.store(*active_call_ids_.begin(),
+                                std::memory_order_release);
     }
     return cid;
   }
 
   void clear_inflight(uint16_t head) {
     if (head < kMaxSlots) {
-      active_call_id_[head].store(0, std::memory_order_release);
       inflight_start_ms_[head].store(0, std::memory_order_relaxed);
       dead_reported_[head].store(0, std::memory_order_relaxed);
+      std::lock_guard<std::mutex> alk(active_id_mu_);
+      uint64_t prev =
+          active_call_id_[head].exchange(0, std::memory_order_acq_rel);
+      if (prev != 0) {
+        active_call_ids_.erase(prev);
+        uint64_t next_min =
+            active_call_ids_.empty() ? 0ULL : *active_call_ids_.begin();
+        cached_min_call_id_.store(next_min, std::memory_order_release);
+      }
     }
   }
 
   // Lock-free worker completion: stores written byte length and atomically sets
-  // the slot bit in `done_bitmap_`. Returns true if this completion was the
-  // first pending item in its 64-slot word.
+  // the slot bit in `done_bitmap_`. Returns true if the caller should wake
+  // `complete_fd` (either first bit in its 64-slot word OR notify flag cleared).
   bool mark_complete(uint16_t head, uint32_t written_len) {
     if (head >= kMaxSlots) return false;
     written_len_[head].store(written_len, std::memory_order_relaxed);
     uint64_t bit = 1ULL << (head & 63u);
     uint64_t prev =
         done_bitmap_[head >> 6].fetch_or(bit, std::memory_order_release);
-    return prev == 0;
+    bool was_notified =
+        complete_notified_.exchange(true, std::memory_order_acq_rel);
+    return prev == 0 || !was_notified;
+  }
+
+  void clear_complete_notified() {
+    complete_notified_.store(false, std::memory_order_release);
   }
 
   // Drains all pending completions across the bitmap into `out` in one batch so
@@ -241,15 +319,12 @@ class ShadowVirtq {
 
   // Returns the lowest currently active call_id (conservative recovery fence),
   // or `next_call_id_` if no requests are currently in flight.
+  // P61 (N-P0-14): Lock-free O(1) read of monotonically published minimum from
+  // `active_call_ids_` (never races with clear_inflight!).
   uint64_t min_active_call_id() const {
-    uint64_t min_id = UINT64_MAX;
-    for (uint32_t i = 0; i < kMaxSlots; ++i) {
-      uint64_t cid = active_call_id_[i].load(std::memory_order_acquire);
-      if (cid > 0 && cid < min_id) min_id = cid;
-    }
-    return (min_id == UINT64_MAX)
-               ? next_call_id_.load(std::memory_order_acquire)
-               : min_id;
+    uint64_t cached = cached_min_call_id_.load(std::memory_order_acquire);
+    if (cached != 0) return cached;
+    return next_call_id_.load(std::memory_order_acquire);
   }
 
   // Watchdog scan: detects in-flight heads exceeding `dead_timeout_ms`.
@@ -306,8 +381,12 @@ class ShadowVirtq {
   std::mutex post_cb_mu_;
   std::array<PostReplyCallback, kMaxSlots> post_publish_cbs_{};
   std::atomic<uint64_t> next_call_id_{0};
+  mutable std::mutex active_id_mu_;
+  std::set<uint64_t> active_call_ids_;
+  mutable std::atomic<uint64_t> cached_min_call_id_{0};
   std::atomic<uint64_t> batched_completions_{0};
   std::atomic<uint64_t> dead_timeouts_{0};
+  std::atomic<bool> complete_notified_{false};
 };
 
 // P18 (P1-3): R/W VQ separation selector (isolates read/meta queues from
@@ -435,8 +514,51 @@ class VduseVirtioFsServer : public IFuseTransport {
       dispatcher_->set_default_permissions(enabled);
     }
   }
+  void set_writeback_cache(bool enabled) {
+    writeback_cache_ = enabled;
+    if (dispatcher_) {
+      dispatcher_->set_writeback_cache(enabled);
+    }
+  }
+  void set_posix_acl_enabled(bool enabled) {
+    posix_acl_enabled_ = enabled;
+    if (dispatcher_) {
+      dispatcher_->set_posix_acl_enabled(enabled);
+    }
+  }
+  void set_handle_killpriv(bool enabled) {
+    handle_killpriv_ = enabled;
+    if (dispatcher_) {
+      dispatcher_->set_handle_killpriv(enabled);
+    }
+  }
+  void set_on_init_negotiated(std::function<void(uint32_t, uint32_t)> cb) {
+    on_init_negotiated_ = std::move(cb);
+    if (dispatcher_) {
+      dispatcher_->set_on_init_negotiated(on_init_negotiated_);
+    }
+  }
+  void set_fuse_init_params(const VirtioFsDispatcher::FuseInitParams &params) {
+    fuse_init_params_ = params;
+    if (dispatcher_) {
+      dispatcher_->set_fuse_init_params(params);
+    }
+  }
 
   void stop() override;
+  // P50 (P0-A14): Non-destructive detach mode (`preserve_device=true`) leaves
+  // `/dev/vduse/<dev>` and `vdpa` intact for zero-downtime restart/reconnect.
+  void stop(bool preserve_device);
+  bool last_drain_clean() const {
+    return last_drain_clean_.load(std::memory_order_acquire);
+  }
+  bool destroy_requested() const {
+    return destroy_requested_.load(std::memory_order_acquire);
+  }
+  void set_on_destroy_callback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(destroy_cb_mu_);
+    on_destroy_cb_ = std::move(cb);
+  }
 
   FuseTransportKind transport_kind() const override {
     return FuseTransportKind::kVduse;
@@ -515,6 +637,7 @@ class VduseVirtioFsServer : public IFuseTransport {
     std::atomic<uint64_t> completed_total{0};
     std::atomic<bool> inuse_cap_blocked{false};
     std::atomic<bool> ready{false};
+    std::atomic<bool> quiescing{false};
     int kick_fd = -1;
     int complete_fd = -1;
     mutable std::mutex info_mu;
@@ -542,9 +665,32 @@ class VduseVirtioFsServer : public IFuseTransport {
   void arm_vq_avail_event(uint32_t qidx);
   void refresh_all_vq_info(bool preserve_avail_idx = false);
   void refresh_negotiated_features();
-  void drain_in_flight();
+  void drain_in_flight(int32_t self_qidx = -1);
+
+  // P50 (P0-A15): Independent shared lifetime state so async Photon workers
+  // that outlive a 5-second drain timeout NEVER UAF a destroyed server.
+  struct AsyncLifecycle {
+    std::atomic<bool> alive{true};
+    std::atomic<uint64_t> in_flight{0};
+    std::mutex cv_mu;
+    std::condition_variable cv;
+    std::shared_mutex post_mu;
+    void dec_inflight(uint64_t n = 1) {
+      uint64_t prev = in_flight.fetch_sub(n, std::memory_order_acq_rel);
+      if (prev <= n) {
+        std::lock_guard<std::mutex> lk(cv_mu);
+        cv.notify_all();
+      }
+    }
+  };
   bool send_notification_payload(int32_t notify_code, const void *payload,
-                                 size_t payload_len);
+                                 size_t payload_len, bool allow_queue = true);
+  void drain_pending_notifications();
+  struct PendingNotify {
+    int32_t code = 0;
+    std::string payload;
+  };
+  static constexpr size_t kMaxPendingNotifies = 256;
   bool resolve_vduse_desc_chain(const VirtqDesc *descs, uint32_t num,
                                 uint16_t head,
                                 std::vector<struct iovec> *in_iovs,
@@ -570,10 +716,18 @@ class VduseVirtioFsServer : public IFuseTransport {
   int dev_fd_ = -1;
   int stop_fd_ = -1;
 
-  std::unique_ptr<VirtioFsDispatcher> dispatcher_;
+  std::shared_ptr<VirtioFsDispatcher> dispatcher_;
+  std::shared_ptr<AsyncLifecycle> async_life_ =
+      std::make_shared<AsyncLifecycle>();
+  std::atomic<bool> last_drain_clean_{true};
   bool allow_other_ = true;
   bool allow_root_ = false;
   bool default_permissions_ = false;
+  bool writeback_cache_ = false;
+  bool posix_acl_enabled_ = false;
+  bool handle_killpriv_ = false;
+  std::function<void(uint32_t, uint32_t)> on_init_negotiated_;
+  VirtioFsDispatcher::FuseInitParams fuse_init_params_;
   uint32_t mount_uid_ = 0;
   mutable std::shared_mutex fuse_init_rwlock_;
   AsyncSubmitFn async_submit_;
@@ -601,9 +755,17 @@ class VduseVirtioFsServer : public IFuseTransport {
   std::atomic<uint64_t> dead_timeout_warnings_{0};
   std::atomic<uint64_t> rw_vq_aligned_ops_{0};
   std::atomic<uint64_t> rw_vq_cross_ops_{0};
+  std::mutex pending_notify_mu_;
+  std::deque<PendingNotify> pending_notifies_;
+  std::atomic<uint64_t> notify_queued_total_{0};
+  std::atomic<uint64_t> notify_dropped_total_{0};
+  std::atomic<bool> reconnect_state_open_failed_{false};
   std::atomic<uint64_t> suspend_events_{0};
   std::atomic<uint64_t> set_vq_ready_events_{0};
   std::atomic<bool> suspended_{false};
+  std::atomic<bool> destroy_requested_{false};
+  std::mutex destroy_cb_mu_;
+  std::function<void()> on_destroy_cb_;
 };
 
 }  // namespace virtiofs

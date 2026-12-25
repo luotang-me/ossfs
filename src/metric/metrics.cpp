@@ -124,6 +124,9 @@ class MetricsCollector {
 
   // For metrics aggregation.
   MetricsValMap old_metrics_;
+  // P78 (G71-P2-11): Hot-upgrade recovered-baseline spike guard.
+  bool skip_next_diff_ = false;
+  std::vector<std::unique_ptr<std::string>> recovered_keys_;
   std::atomic<bool> is_stopping_{false};
   std::thread *aggregate_th_ = nullptr;
 
@@ -142,6 +145,11 @@ class MetricsCollector {
 
   void add(MetricsNode *p);
   void remove(MetricsNode *p);
+  void seed_recovered_baseline(const MetricsValMap &baseline);
+  void seed_recovered_baseline_owned(
+      const std::map<std::string, MetricsVal> &baseline);
+  void mark_recovered();
+  bool is_skip_next_diff_armed() const;
   double get_history_and_elapsed_sec(size_t interval_sec, MetricsValMap &res);
 };
 
@@ -171,6 +179,13 @@ void MetricsCollector::aggregate() {
     for (auto &[k, v] : metrics_map_) {
       MetricsVal &val = sum_metrics[k];
       for (auto &p : v) val += *p;
+    }
+    // P78 (G71-P2-11): Suppress the first diff sample right after hot-upgrade
+    // recovery so recovered cumulative counters never create a false spike!
+    if (skip_next_diff_) {
+      skip_next_diff_ = false;
+      old_metrics_.swap(sum_metrics);
+      return kIntervalUsec;
     }
     // 2. Calculate diff metrics (strictly monotonic with retired_metrics_).
     MetricsValMap diff_metrics;
@@ -221,6 +236,38 @@ void MetricsCollector::remove(MetricsNode *p) {
   }
   auto &vec = metrics_map_[p->name_];
   vec.erase(std::remove(vec.begin(), vec.end(), p->val_ptr_), vec.end());
+}
+
+void MetricsCollector::seed_recovered_baseline(const MetricsValMap &baseline) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  for (const auto &[k, v] : baseline) {
+    retired_metrics_[k] += v;
+    old_metrics_[k] += v;
+  }
+  skip_next_diff_ = true;
+}
+
+void MetricsCollector::seed_recovered_baseline_owned(
+    const std::map<std::string, MetricsVal> &baseline) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  for (const auto &[k, v] : baseline) {
+    auto stored = std::make_unique<std::string>(k);
+    std::string_view sv(*stored);
+    recovered_keys_.push_back(std::move(stored));
+    retired_metrics_[sv] += v;
+    old_metrics_[sv] += v;
+  }
+  skip_next_diff_ = true;
+}
+
+void MetricsCollector::mark_recovered() {
+  std::lock_guard<std::mutex> lock(mtx_);
+  skip_next_diff_ = true;
+}
+
+bool MetricsCollector::is_skip_next_diff_armed() const {
+  std::lock_guard<std::mutex> lock(const_cast<std::mutex &>(mtx_));
+  return skip_next_diff_;
 }
 
 double MetricsCollector::get_history_and_elapsed_sec(size_t interval_sec,
@@ -367,6 +414,32 @@ std::map<std::string, uint64_t> get_metrics_map(size_t interval_sec) {
     res.emplace(name + "_bytes", v.size);
   }
   return res;
+}
+
+void seed_recovered_metrics_baseline(
+    const std::map<std::string, uint64_t> &recovered_counts,
+    const std::map<std::string, uint64_t> &recovered_bytes) {
+  auto collector = MetricsCollector::instance();
+  if (!collector) return;
+  std::map<std::string, MetricsVal> baseline;
+  for (const auto &[k, cnt] : recovered_counts) {
+    baseline[k].cnt += cnt;
+  }
+  for (const auto &[k, sz] : recovered_bytes) {
+    baseline[k].size += sz;
+  }
+  collector->seed_recovered_baseline_owned(baseline);
+}
+
+void mark_metrics_recovered() {
+  if (auto collector = MetricsCollector::instance()) {
+    collector->mark_recovered();
+  }
+}
+
+bool metrics_recovered_spike_guard_armed() {
+  auto collector = MetricsCollector::instance();
+  return collector ? collector->is_skip_next_diff_armed() : false;
 }
 
 }  // namespace Metric

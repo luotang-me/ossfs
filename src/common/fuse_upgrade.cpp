@@ -16,6 +16,7 @@
 
 #include "fuse_upgrade.h"
 
+#include "common/control_error.h"
 #include <atomic>
 #ifdef __linux__
 #include <linux/fs.h>
@@ -287,32 +288,84 @@ bool DowngradeHandoffCoordinator::backup_dirty_part_exdev_safe(const std::string
       if (err_out) *err_out = "failed to create EXDEV backup temp file";
       return false;
     }
+    struct stat src_st {};
+    if (::fstat(sfd, &src_st) != 0) {
+      ::close(sfd);
+      ::close(dfd);
+      ::unlink(tmp.c_str());
+      if (err_out) *err_out = "failed to stat dirty part source";
+      return false;
+    }
+    const uint64_t total_bytes =
+        src_st.st_size > 0 ? static_cast<uint64_t>(src_st.st_size) : 0ULL;
+    // P52 (P2-12): Sparse-aware SEEK_DATA/SEEK_HOLE backup so sparse dirty
+    // staging parts do not materialize dense zero holes on tmpfs during EXDEV
+    // downgrade backup!
     uLong src_crc = ::crc32(0L, Z_NULL, 0);
-    uint64_t total_bytes = 0;
-    char buf[65536];
     bool ok = true;
-    while (true) {
-      ssize_t rn = ::read(sfd, buf, sizeof(buf));
-      if (rn < 0 && errno == EINTR) continue;
-      if (rn < 0) {
-        ok = false;
-        break;
+    if (::ftruncate(dfd, static_cast<off_t>(total_bytes)) != 0) {
+      ok = false;
+    }
+    char buf[65536];
+    uint64_t cur_off = 0;
+    while (ok && cur_off < total_bytes) {
+      off_t data_off = ::lseek(sfd, static_cast<off_t>(cur_off), SEEK_DATA);
+      if (data_off < 0) {
+        if (errno == ENXIO) {
+          // Trailing hole up to total_bytes: fold zero CRC without allocating blocks.
+          uint64_t hole_rem = total_bytes - cur_off;
+          std::memset(buf, 0, sizeof(buf));
+          while (hole_rem > 0) {
+            size_t zstep = static_cast<size_t>(std::min<uint64_t>(hole_rem, sizeof(buf)));
+            src_crc = ::crc32(src_crc, reinterpret_cast<const Bytef *>(buf),
+                              static_cast<uInt>(zstep));
+            hole_rem -= zstep;
+          }
+          break;
+        }
+        // Fallback for filesystems without SEEK_DATA support: treat rest as data.
+        data_off = static_cast<off_t>(cur_off);
       }
-      if (rn == 0) break;
-      src_crc = ::crc32(src_crc, reinterpret_cast<const Bytef *>(buf),
-                        static_cast<uInt>(rn));
-      size_t off = 0;
-      while (off < static_cast<size_t>(rn)) {
-        ssize_t wn = ::write(dfd, buf + off, static_cast<size_t>(rn) - off);
-        if (wn < 0 && errno == EINTR) continue;
-        if (wn <= 0) {
+      if (static_cast<uint64_t>(data_off) > cur_off) {
+        uint64_t hole_rem = static_cast<uint64_t>(data_off) - cur_off;
+        std::memset(buf, 0, sizeof(buf));
+        while (hole_rem > 0) {
+          size_t zstep = static_cast<size_t>(std::min<uint64_t>(hole_rem, sizeof(buf)));
+          src_crc = ::crc32(src_crc, reinterpret_cast<const Bytef *>(buf),
+                            static_cast<uInt>(zstep));
+          hole_rem -= zstep;
+        }
+        cur_off = static_cast<uint64_t>(data_off);
+      }
+      off_t hole_off = ::lseek(sfd, static_cast<off_t>(cur_off), SEEK_HOLE);
+      uint64_t data_end =
+          (hole_off > static_cast<off_t>(cur_off))
+              ? std::min<uint64_t>(static_cast<uint64_t>(hole_off), total_bytes)
+              : total_bytes;
+      while (ok && cur_off < data_end) {
+        size_t want = static_cast<size_t>(
+            std::min<uint64_t>(sizeof(buf), data_end - cur_off));
+        ssize_t rn = ::pread(sfd, buf, want, static_cast<off_t>(cur_off));
+        if (rn < 0 && errno == EINTR) continue;
+        if (rn <= 0) {
           ok = false;
           break;
         }
-        off += static_cast<size_t>(wn);
+        src_crc = ::crc32(src_crc, reinterpret_cast<const Bytef *>(buf),
+                          static_cast<uInt>(rn));
+        size_t off = 0;
+        while (off < static_cast<size_t>(rn)) {
+          ssize_t wn = ::pwrite(dfd, buf + off, static_cast<size_t>(rn) - off,
+                                static_cast<off_t>(cur_off + off));
+          if (wn < 0 && errno == EINTR) continue;
+          if (wn <= 0) {
+            ok = false;
+            break;
+          }
+          off += static_cast<size_t>(wn);
+        }
+        cur_off += static_cast<uint64_t>(rn);
       }
-      if (!ok) break;
-      total_bytes += static_cast<uint64_t>(rn);
     }
     if (ok && ::fdatasync(dfd) != 0) ok = false;
     // Byte-for-byte readback verification against source.
@@ -651,36 +704,62 @@ PeerCapabilityRegistry::inspect_live_peers(const std::string &base_dir,
     ::close(fd);
 
     content[total] = '\0';
-    PersistSchema sc;
-    std::istringstream iss(std::string(content, total));
-    std::string line;
-    while (std::getline(iss, line)) {
-      if (!line.empty() && line.back() == '\r') line.pop_back();
-      size_t eq = line.find('=');
-      if (eq == std::string::npos) continue;
-      std::string k = line.substr(0, eq);
-      const char *val_str = line.c_str() + eq + 1;
-      char *endp = nullptr;
-      errno = 0;
-      unsigned long long v64 = std::strtoull(val_str, &endp, 10);
-      if (endp == val_str || (endp && *endp != '\0') || errno == ERANGE) {
-        continue;
-      }
-      const uint32_t v32 = static_cast<uint32_t>(v64);
-      if (k == "fdcache") sc.fdcache = v32;
-      else if (k == "objects") sc.objects = v32;
-      else if (k == "parts") sc.parts = v32;
-      else if (k == "nodetable") sc.nodetable = v32;
-      else if (k == "hardlink") sc.hardlink = v32;
-      else if (k == "manifest") sc.manifest = v32;
-      else if (k == "mount_opts") sc.mount_opts = v32;
-      else if (k == "journal") sc.journal = v32;
-      else if (k == "format_ver") sc.format_ver = v32;
-      else if (k == "supported_caps") sc.supported_caps = v32;
-      else if (k == "pid") sc.pid = static_cast<pid_t>(v64);
-      else if (k == "lock_dev") sc.lock_dev = static_cast<uint64_t>(v64);
-      else if (k == "lock_ino") sc.lock_ino = static_cast<uint64_t>(v64);
+    // P66 (G63-P0-32): Use strict capability parser (rejecting malformed lines,
+    // control characters, duplicate keys, negative/non-digit numbers, and >u32
+    // values so `format_ver=-1` can NEVER bypass downgrade checks!).
+    std::map<std::string, std::string> kv;
+    if (!parse_strict_capability_kv(std::string_view(content, total), &kv)) {
+      continue;
     }
+    auto parse_strict_u64 = [](const std::string &s, uint64_t *out) -> bool {
+      if (s.empty() || s.size() > 20) return false;
+      uint64_t v = 0;
+      for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        uint64_t d = static_cast<uint64_t>(c - '0');
+        if (v > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) return false;
+        v = v * 10ULL + d;
+      }
+      *out = v;
+      return true;
+    };
+    PersistSchema sc;
+    bool valid_file = true;
+    for (const auto &[k, val] : kv) {
+      uint64_t v64 = 0;
+      if (!parse_strict_u64(val, &v64)) {
+        valid_file = false;
+        break;
+      }
+      if (k == "lock_dev") {
+        sc.lock_dev = v64;
+      } else if (k == "lock_ino") {
+        sc.lock_ino = v64;
+      } else if (k == "pid") {
+        if (v64 == 0 || v64 > static_cast<uint64_t>(std::numeric_limits<pid_t>::max())) {
+          valid_file = false;
+          break;
+        }
+        sc.pid = static_cast<pid_t>(v64);
+      } else {
+        if (v64 > std::numeric_limits<uint32_t>::max()) {
+          valid_file = false;
+          break;
+        }
+        const uint32_t v32 = static_cast<uint32_t>(v64);
+        if (k == "fdcache") sc.fdcache = v32;
+        else if (k == "objects") sc.objects = v32;
+        else if (k == "parts") sc.parts = v32;
+        else if (k == "nodetable") sc.nodetable = v32;
+        else if (k == "hardlink") sc.hardlink = v32;
+        else if (k == "manifest") sc.manifest = v32;
+        else if (k == "mount_opts") sc.mount_opts = v32;
+        else if (k == "journal") sc.journal = v32;
+        else if (k == "format_ver") sc.format_ver = v32;
+        else if (k == "supported_caps") sc.supported_caps = v32;
+      }
+    }
+    if (!valid_file) continue;
 
     if (exclude_pid > 0 && sc.pid == exclude_pid) {
       continue;
@@ -1232,6 +1311,13 @@ bool save_upgrade_state_file(const std::string &path,
      << "  \"no_opendir\": " << (st.no_opendir ? "true" : "false") << ",\n"
      << "  \"handle_killpriv\": " << (st.handle_killpriv ? "true" : "false")
      << ",\n"
+     << "  \"handle_killpriv_v1\": " << (st.handle_killpriv_v1 ? "true" : "false")
+     << ",\n"
+     << "  \"handle_killpriv_v2\": " << (st.handle_killpriv_v2 ? "true" : "false")
+     << ",\n"
+     << "  \"posix_locks\": " << (st.posix_locks ? "true" : "false") << ",\n"
+     << "  \"flock_locks\": " << (st.flock_locks ? "true" : "false") << ",\n"
+     << "  \"ioctl_dir\": " << (st.ioctl_dir ? "true" : "false") << ",\n"
      << "  \"allow_idmap\": " << (st.allow_idmap ? "true" : "false") << ",\n"
      << "  \"dont_mask\": " << (st.dont_mask ? "true" : "false") << ",\n"
      << "  \"next_nodeid\": " << st.next_nodeid << ",\n"
@@ -1365,14 +1451,18 @@ bool save_upgrade_state_file(const std::string &path,
 
 bool load_upgrade_state_file(const std::string &path,
                                     FuseUpgradeState *out, std::string *err) {
-  std::ifstream ifs(path);
-  if (!ifs.is_open()) {
-    if (err) *err = "failed to open upgrade state file: " + path;
+  std::string content;
+  int read_err = 0;
+  // P49 (P0-A26): Non-blocking bounded regular-file read (64 MiB cap) defends
+  // against FIFO hangs and unbounded heap growth.
+  if (!read_regular_file_bounded(path, &content, 64ULL * 1024ULL * 1024ULL,
+                                 &read_err)) {
+    if (err) {
+      *err = "failed to read upgrade state file: " + path + " (" +
+             std::string(strerror(read_err ? read_err : EINVAL)) + ")";
+    }
     return false;
   }
-  std::ostringstream ss;
-  ss << ifs.rdbuf();
-  std::string content = ss.str();
 
   FuseUpgradeState st;
   upgrade_detail::MiniJson jp(content);
@@ -1458,6 +1548,21 @@ bool load_upgrade_state_file(const std::string &path,
       } else if (key == "handle_killpriv") {
         if (!jp.parse_bool(&bval)) return false;
         st.handle_killpriv = bval;
+      } else if (key == "handle_killpriv_v1") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.handle_killpriv_v1 = bval;
+      } else if (key == "handle_killpriv_v2") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.handle_killpriv_v2 = bval;
+      } else if (key == "posix_locks") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.posix_locks = bval;
+      } else if (key == "flock_locks") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.flock_locks = bval;
+      } else if (key == "ioctl_dir") {
+        if (!jp.parse_bool(&bval)) return false;
+        st.ioctl_dir = bval;
       } else if (key == "allow_idmap") {
         if (!jp.parse_bool(&bval)) return false;
         st.allow_idmap = bval;
@@ -1761,12 +1866,24 @@ void replay_fuse_init_for_upgrade(struct fuse_session *se,
   if (st.dont_mask) flags |= FUSE_DONT_MASK;
   if (st.no_open) flags |= FUSE_NO_OPEN_SUPPORT;
   if (st.no_opendir) flags |= FUSE_NO_OPENDIR_SUPPORT;
-  if (st.handle_killpriv) {
+  // P65 (G63-P0-24): Replay exact V1 vs V2 killpriv and lock/ioctl-dir flags
+  // so upgrading on a V1-only kernel never sets FUSE_HANDLE_KILLPRIV_V2!
+  const bool replay_kv2 = st.handle_killpriv_v2;
+  const bool replay_kv1 =
+      st.handle_killpriv_v1 || (st.handle_killpriv && !st.handle_killpriv_v2);
+  if (replay_kv1) {
     flags |= FUSE_HANDLE_KILLPRIV;
-#ifdef FUSE_HANDLE_KILLPRIV_V2
-    flags |= FUSE_HANDLE_KILLPRIV_V2;
-#endif
   }
+#ifdef FUSE_HANDLE_KILLPRIV_V2
+  if (replay_kv2) {
+    flags |= FUSE_HANDLE_KILLPRIV_V2;
+  }
+#endif
+  if (st.posix_locks) flags |= FUSE_POSIX_LOCKS;
+  if (st.flock_locks) flags |= FUSE_FLOCK_LOCKS;
+#ifdef FUSE_HAS_IOCTL_DIR
+  if (st.ioctl_dir) flags |= FUSE_HAS_IOCTL_DIR;
+#endif
   if (st.splice_read) flags |= FUSE_SPLICE_READ;
   if (st.splice_write) flags |= FUSE_SPLICE_WRITE;
   if (st.async_dio) flags |= FUSE_ASYNC_DIO;
@@ -1826,12 +1943,29 @@ bool StreamingSnapshotArchive::is_safe_relative_path(std::string_view p) {
 
 bool StreamingSnapshotArchive::create_archive(const std::string &gz_path,
                              const std::vector<EntrySpec> &entries,
-                             std::string *err_out) {
+                             std::string *err_out,
+                             uint64_t deadline_ms) {
     if (gz_path.empty()) return false;
+    const auto steady_now_ms = []() -> uint64_t {
+      return static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count());
+    };
+    const uint64_t deadline_at_ms =
+        (deadline_ms > 0) ? (steady_now_ms() + deadline_ms) : 0;
+    auto check_deadline = [&]() -> bool {
+      if (deadline_at_ms > 0 && steady_now_ms() >= deadline_at_ms) {
+        if (err_out) *err_out = "snapshot archive export exceeded deadline (-ETIMEDOUT)";
+        return false;
+      }
+      return true;
+    };
     uint64_t total_bytes = 0;
     std::vector<uint64_t> sizes;
     sizes.reserve(entries.size());
     for (const auto &e : entries) {
+      if (!check_deadline()) return false;
       if (!is_safe_relative_path(e.rel_path)) {
         if (err_out) *err_out = "unsafe archive entry path: " + e.rel_path;
         return false;
@@ -1867,6 +2001,7 @@ bool StreamingSnapshotArchive::create_archive(const std::string &gz_path,
       const char *p = static_cast<const char *>(data);
       size_t rem = len;
       while (rem > 0) {
+        if (!check_deadline()) return false;
         int chunk = static_cast<int>(std::min<size_t>(rem, 65536ULL));
         int wn = ::gzwrite(gzf, p, static_cast<unsigned int>(chunk));
         if (wn <= 0) return false;
@@ -2078,6 +2213,7 @@ bool StreamingSnapshotArchive::extract_from_fd(int raw_in_fd, const std::string 
     };
 
     char buf[65536];
+    uint64_t total_decompressed_bytes = 0;
     for (uint64_t i = 0; i < mf.file_count; ++i) {
       std::string ehdr;
       if (!read_line(&ehdr)) {
@@ -2124,6 +2260,20 @@ bool StreamingSnapshotArchive::extract_from_fd(int raw_in_fd, const std::string 
           return false;
         }
       }
+      // P65 (G63-P0-25): Enforce exact decompressed byte budget against BOTH
+      // manifest declaration and available filesystem space (blocks deceptive
+      // manifests bypassing the statvfs ENOSPC pre-check).
+      if (payload_sz > mf.total_uncompressed_bytes ||
+          total_decompressed_bytes > mf.total_uncompressed_bytes - payload_sz ||
+          total_decompressed_bytes + payload_sz > avail_bytes) {
+        (void)::gzclose(gzf);
+        rollback_staged();
+        if (err_out) {
+          *err_out = "snapshot decompressed byte budget exceeded (-ENOSPC)";
+        }
+        return false;
+      }
+      total_decompressed_bytes += payload_sz;
       uint32_t expected_crc =
           static_cast<uint32_t>(std::strtoul(crc_hex.c_str(), nullptr, 16));
 
@@ -2188,7 +2338,12 @@ bool StreamingSnapshotArchive::extract_from_fd(int raw_in_fd, const std::string 
         if (!ok) break;
         rem -= static_cast<uint64_t>(rn);
       }
-      ::close(ofd);
+      if (ok && ::fdatasync(ofd) != 0) {
+        ok = false;
+      }
+      if (::close(ofd) != 0) {
+        ok = false;
+      }
       if (!ok || static_cast<uint32_t>(calc_crc & 0xFFFFFFFFUL) != expected_crc) {
         (void)::gzclose(gzf);
         rollback_staged();
@@ -2248,14 +2403,66 @@ bool StreamingSnapshotArchive::extract_from_fd(int raw_in_fd, const std::string 
       }
     }
 
+    // P65 (G63-P0-25): Back up existing destination files before overwriting so
+    // any mid-commit rename failure atomically restores the prior state.
+    const std::string bak_root =
+        dst_dir + "/.ossfs_snap_bak_" + std::to_string(::getpid()) + "_" +
+        std::to_string(s_stage_seq.fetch_add(1, std::memory_order_relaxed));
+    bool bak_dir_created = false;
+    std::vector<std::pair<std::string, std::string>> backed_up;
+    std::vector<std::string> committed_dsts;
+    auto rollback_commit = [&]() {
+      for (auto it = committed_dsts.rbegin(); it != committed_dsts.rend(); ++it) {
+        (void)::unlink(it->c_str());
+      }
+      for (auto it = backed_up.rbegin(); it != backed_up.rend(); ++it) {
+        (void)::rename(it->second.c_str(), it->first.c_str());
+      }
+      if (bak_dir_created) {
+        (void)::rmdir(bak_root.c_str());
+      }
+      rollback_staged();
+    };
+    size_t bak_idx = 0;
     for (const auto &rel_path : staged_rel_paths) {
       std::string src = stage_root + "/" + rel_path;
       std::string dst = dst_dir + "/" + rel_path;
+      struct stat existing_st {};
+      if (allow_overwrite && ::lstat(dst.c_str(), &existing_st) == 0 &&
+          S_ISREG(existing_st.st_mode)) {
+        if (!bak_dir_created) {
+          if (::mkdir(bak_root.c_str(), 0700) != 0) {
+            rollback_commit();
+            if (err_out) *err_out = "failed to create backup dir for overwrite";
+            return false;
+          }
+          bak_dir_created = true;
+        }
+        std::string bak_file = bak_root + "/f_" + std::to_string(bak_idx++);
+        if (::rename(dst.c_str(), bak_file.c_str()) != 0) {
+          rollback_commit();
+          if (err_out) *err_out = "failed to back up existing target: " + rel_path;
+          return false;
+        }
+        backed_up.emplace_back(dst, std::move(bak_file));
+      }
       if (::rename(src.c_str(), dst.c_str()) != 0) {
-        rollback_staged();
+        rollback_commit();
         if (err_out) *err_out = "atomic rename failed for " + rel_path;
         return false;
       }
+      committed_dsts.push_back(dst);
+    }
+    int dir_fd = ::open(dst_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd >= 0) {
+      (void)::fsync(dir_fd);
+      ::close(dir_fd);
+    }
+    for (const auto &kv : backed_up) {
+      (void)::unlink(kv.second.c_str());
+    }
+    if (bak_dir_created) {
+      (void)::rmdir(bak_root.c_str());
     }
     for (auto it = created_dirs.rbegin(); it != created_dirs.rend(); ++it) {
       (void)::rmdir(it->c_str());

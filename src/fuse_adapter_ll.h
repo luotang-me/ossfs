@@ -76,6 +76,7 @@ struct FuseLLOptions {
   std::string mountpoint;
   int64_t bdi_read_ahead_kb = -1;
   int32_t bdi_max_ratio = -1;
+  int32_t bdi_min_ratio = -1;
   int32_t bdi_strict_limit = -1;
   bool atomic_o_trunc = true;
   bool allow_idmap = false;
@@ -114,6 +115,11 @@ struct FuseNegotiatedCaps {
   bool no_open = false;
   bool no_opendir = false;
   bool handle_killpriv = false;
+  bool handle_killpriv_v1 = false;
+  bool handle_killpriv_v2 = false;
+  bool posix_locks = false;
+  bool flock_locks = false;
+  bool ioctl_dir = false;
   bool io_uring = false;
   bool io_uring_bufpool = false;
   bool io_uring_single_issuer = false;
@@ -244,6 +250,11 @@ void reset_fuse_loop_handoff_state();
 void set_fuse_loop_threads_hint(int threads);
 
 void set_fuse_ll_fs(IFileSystemFuseLL *fs);
+
+// G71-P1-20: Drain and shut down the asynchronous FORGET/FORGET_MULTI queue.
+// Pass reply_on_close=false during recoverable takeover when pending fuse_req_t
+// replies must be skipped rather than sent on a handed-over session.
+void fuse_adapter_ll_shutdown_forgets(bool reply_on_close = true);
 
 void set_fuse_ll_options(const FuseLLOptions &opts);
 

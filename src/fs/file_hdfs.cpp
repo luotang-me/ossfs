@@ -90,8 +90,17 @@ int HdfsFileHandle::open_with_flags(std::string_view cur_path, int flags) {
     if (fi_err) return -EIO;
 
     RawObjHandle *raw_handle = nullptr;
-    int ret = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, open_object, cur_path,
-                                             writer_flags, mode_, &raw_handle);
+    int ret = 0;
+    // P60 (N-P1-19): Bounded backoff retry on transient HDFS DUP_WOPEN / EBUSY
+    // writer-lease contention before returning failure.
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      ret = PERFORM_BACKGROUND_OBJ_REQUEST(fs_, open_object, cur_path,
+                                           writer_flags, mode_, &raw_handle);
+      if (ret != -EBUSY && ret != -EAGAIN) break;
+      if (attempt < 3) {
+        photon::thread_usleep((10000ULL << attempt));
+      }
+    }
     if (ret < 0) {
       LOG_ERROR("Failed to open HDFS WRITER: `, flags: `, ret: `", cur_path,
                 writer_flags, ret);
@@ -340,6 +349,9 @@ int HdfsFileHandle::fallocate(off_t, off_t) {
 
 int HdfsFileHandle::fallocate_with_path(std::string_view cur_path, off_t offset,
                                         off_t length) {
+  // P60 (N-P1-19): Guard against negative or signed-overflow offset+length.
+  if (offset < 0 || length < 0) return -EINVAL;
+  if (offset > std::numeric_limits<off_t>::max() - length) return -EFBIG;
   off_t current_size =
       std::max(static_cast<off_t>(inode_->attr.size), max_write_end_);
   off_t new_end = offset + length;
@@ -460,6 +472,11 @@ void HdfsFileHandle::finalize_write(ssize_t total_written) {
   // Track the high-water mark; the cursor retreats on random writes.
   if (write_offset_ > max_write_end_) {
     max_write_end_ = write_offset_;
+    // P60 (N-P1-19): WriteTracker live high-water visibility so concurrent
+    // getattr() never lags behind active buffered HDFS writes.
+    if (static_cast<uint64_t>(max_write_end_) > inode_->attr.size) {
+      inode_->set_size(static_cast<uint64_t>(max_write_end_));
+    }
   }
   if (!is_writing_) {
     is_writing_ = true;

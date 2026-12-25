@@ -49,8 +49,15 @@ static int send_uds_request_common(pid_t pid, const std::string &command,
     return 1;
   }
   std::string output;
+  // P55 (P2-08): Propagate empty/error UDS responses as non-zero CLI exit codes
+  // instead of masking failures with exit 0.
   send_uds_request(uds_path, command, params, output);
   std::cout << output << std::endl;
+  if (output.empty() || output.rfind("ERROR", 0) == 0 ||
+      output.find("\"ok\":false") != std::string::npos ||
+      output.find("\"error\":\"") != std::string::npos) {
+    return 1;
+  }
   return 0;
 }
 

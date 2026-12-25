@@ -186,202 +186,306 @@ static std::vector<std::pair<std::string, std::string>> build_cloud_xattrs(
 int CloudDriveStore::set_xattr(std::string_view path, const char *name,
                                const char *value, size_t size, int flags) {
   if (!name || name[0] == '\0') return -EINVAL;
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) {
+    return -EROFS;
+  }
   std::string norm = canonicalize_path(path);
-  DriveItem item;
-  int r = resolve_path(norm, &item);
-  if (r < 0) return r;
-
-  std::string target_norm;
-  DriveItem target_item;
-  std::string hl_gid;
-  r = resolve_hardlink_meta_target(norm, &item, &target_norm, &target_item,
-                                   &hl_gid);
-  if (r < 0) return r;
-  auto hl_guard = hl_gid.empty()
-                      ? GroupLockManager::ScopedGroupLocks{}
-                      : shared_->hardlinks.group_locks().acquire({hl_gid});
-
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   std::string_view nsv(name);
   std::string_view vsv(value ? value : "", size);
-  DriveMetadataPatch patch;
-  if (nsv == "user.clouddrive.description") {
-    patch.has_description = true;
-    patch.description = std::string(vsv);
-  } else if (nsv == "user.clouddrive.starred") {
-    bool b = false;
-    if (!parse_bool_xattr(vsv, &b)) return -EINVAL;
-    patch.has_starred = true;
-    patch.starred = b;
-  } else if (nsv == "user.clouddrive.folder_color") {
-    patch.has_folder_color = true;
-    patch.folder_color_rgb = std::string(vsv);
-  } else if (nsv == "user.clouddrive.copy_requires_writer") {
-    bool b = false;
-    if (!parse_bool_xattr(vsv, &b)) return -EINVAL;
-    patch.has_copy_requires_writer = true;
-    patch.copy_requires_writer = b;
-  } else if (nsv == "user.clouddrive.writers_can_share") {
-    bool b = false;
-    if (!parse_bool_xattr(vsv, &b)) return -EINVAL;
-    patch.has_writers_can_share = true;
-    patch.writers_can_share = b;
-  } else if (nsv == "user.clouddrive.locked") {
-    bool b = false;
-    if (!parse_bool_xattr(vsv, &b)) return -EINVAL;
-    patch.has_content_restriction = true;
-    patch.content_restriction_read_only = b;
-    patch.content_restriction_reason = b ? "Locked via ossfs2 xattr" : "";
-  } else if (nsv.size() > 21 &&
-             nsv.compare(0, 21, "user.clouddrive.prop.") == 0) {
-    patch.properties[std::string(nsv.substr(21))] = std::string(vsv);
-  } else if (nsv.size() > 25 &&
-             nsv.compare(0, 25, "user.clouddrive.app_prop.") == 0) {
-    patch.app_properties[std::string(nsv.substr(25))] = std::string(vsv);
-  } else if (api_->provider() == Provider::kS3 &&
-             (nsv == "system.posix_acl_access" ||
-              nsv == "system.posix_acl_default")) {
-    // P18 (P1-1): POSIX.1e binary ACL persistence on S3/RustFS.
-    if (nsv == "system.posix_acl_default" && !target_item.is_dir) {
-      return -EACCES;
-    }
-    std::vector<PosixAclEntry> parsed;
-    if (!PosixAclHelper::parse_xattr(vsv, &parsed)) {
-      return -EINVAL;
-    }
-    if (!target_item.user_xattrs_loaded) {
-      DriveItem fresh;
-      int fr = target_item.is_dir ? api_->get_dir_metadata(target_item.id, &fresh)
-                                  : api_->get_item(target_item.id, &fresh);
-      if (fr == 0) target_item = std::move(fresh);
-    }
-    std::string acl_key(nsv);
-    const bool exists = (target_item.user_xattrs.count(acl_key) != 0);
-    if ((flags & 0x1) && exists) return -EEXIST;
-    if ((flags & 0x2) && !exists) return -ENODATA;
-    if (nsv == "system.posix_acl_access") {
-      patch.has_posix_acl_access = true;
-      patch.posix_acl_access = std::string(vsv);
-    } else {
-      patch.has_posix_acl_default = true;
-      patch.posix_acl_default = std::string(vsv);
-    }
-  } else if (api_->provider() == Provider::kS3 && nsv.size() > 5 &&
-             nsv.compare(0, 5, "user.") == 0 &&
-             nsv.compare(0, 16, "user.clouddrive.") != 0) {
-    // P16-D / P17 (P0-9) / P20 (P0-11): Always read-before-modify via a fresh
-    // HEAD on S3 (for BOTH files and directories) so cross-mount xattr keys
-    // written by peer clients are never silently dropped on CopyObject REPLACE.
-    {
-      DriveItem fresh;
-      int fr = target_item.is_dir ? api_->get_dir_metadata(target_item.id, &fresh)
-                                  : api_->get_item(target_item.id, &fresh);
-      if (fr == 0) {
-        target_item = std::move(fresh);
-      } else if (target_item.is_dir && fr == -ENOENT) {
-        // Implicit S3 directory (no `/` marker yet): start with empty xattrs;
-        // S3Api::update_metadata() will materialize the `/` marker on PUT.
-        target_item.user_xattrs.clear();
-        target_item.user_xattrs_loaded = true;
-      }
-    }
-    std::string canon_key = "user." + to_lower_ascii(nsv.substr(5));
-    const bool exists = (target_item.user_xattrs.count(canon_key) != 0);
-    // XATTR_CREATE == 0x1, XATTR_REPLACE == 0x2 on Linux.
-    if ((flags & 0x1) && exists) return -EEXIST;
-    if ((flags & 0x2) && !exists) return -ENODATA;
-    patch.set_user_xattrs[std::move(canon_key)] = std::string(vsv);
-  } else {
-    return -EOPNOTSUPP;
-  }
 
-  DriveItem updated;
-  r = api_->update_metadata(target_item, patch, &updated);
-  if (r < 0) return r;
-  propagate_hardlink_meta_cache(target_norm, norm, updated);
-  return 0;
+  for (int stale_try = 0; stale_try < 2; ++stale_try) {
+    DriveItem item;
+    int r = -ENOENT;
+    if (prefer_dir && api_->provider() == Provider::kS3) {
+      r = api_->get_dir_metadata(norm, &item);
+      if (r == 0) {
+        item.is_dir = true;
+      } else if (r == -ENOENT) {
+        // P72 (G71-P0-15): Never fall back to a coexisting regular file `p`
+        // when caller explicitly targeted directory `p/`; target/materialize
+        // directory marker `p/`.
+        std::string_view p_sv, n_sv;
+        split_path(norm, &p_sv, &n_sv);
+        item = DriveItem{};
+        item.id = norm;
+        item.parent_id = std::string(p_sv);
+        item.name = std::string(n_sv);
+        item.is_dir = true;
+        item.user_xattrs_loaded = true;
+        r = 0;
+      } else {
+        return r;
+      }
+    } else {
+      r = resolve_path(norm, &item, /*bypass_cache=*/stale_try > 0);
+      if (r < 0) return r;
+      if (prefer_dir && !item.is_dir) return -ENOTDIR;
+    }
+
+    std::string target_norm;
+    DriveItem target_item;
+    std::string hl_gid;
+    r = resolve_hardlink_meta_target(norm, &item, &target_norm, &target_item,
+                                     &hl_gid);
+    if (r < 0) return r;
+    auto hl_guard = hl_gid.empty()
+                        ? GroupLockManager::ScopedGroupLocks{}
+                        : shared_->hardlinks.group_locks().acquire({hl_gid});
+    // P57 (N-P0-04): Drain any queued metadata writeback before reading/patching
+    // xattrs so direct CopyObject REPLACE never clobbers pending chmod/chown/times!
+    if (shared_->meta_writeback) {
+      int dr = shared_->meta_writeback->drain_path(target_norm);
+      if (dr < 0 && dr != -ENOENT) return dr;
+    }
+
+    DriveMetadataPatch patch;
+    if (nsv == "user.clouddrive.description") {
+      patch.has_description = true;
+      patch.description = std::string(vsv);
+    } else if (nsv == "user.clouddrive.starred") {
+      bool b = false;
+      if (!parse_bool_xattr(vsv, &b)) return -EINVAL;
+      patch.has_starred = true;
+      patch.starred = b;
+    } else if (nsv == "user.clouddrive.folder_color") {
+      patch.has_folder_color = true;
+      patch.folder_color_rgb = std::string(vsv);
+    } else if (nsv == "user.clouddrive.copy_requires_writer") {
+      bool b = false;
+      if (!parse_bool_xattr(vsv, &b)) return -EINVAL;
+      patch.has_copy_requires_writer = true;
+      patch.copy_requires_writer = b;
+    } else if (nsv == "user.clouddrive.writers_can_share") {
+      bool b = false;
+      if (!parse_bool_xattr(vsv, &b)) return -EINVAL;
+      patch.has_writers_can_share = true;
+      patch.writers_can_share = b;
+    } else if (nsv == "user.clouddrive.locked") {
+      bool b = false;
+      if (!parse_bool_xattr(vsv, &b)) return -EINVAL;
+      patch.has_content_restriction = true;
+      patch.content_restriction_read_only = b;
+      patch.content_restriction_reason = b ? "Locked via ossfs2 xattr" : "";
+    } else if (nsv.size() > 21 &&
+               nsv.compare(0, 21, "user.clouddrive.prop.") == 0) {
+      patch.properties[std::string(nsv.substr(21))] = std::string(vsv);
+    } else if (nsv.size() > 25 &&
+               nsv.compare(0, 25, "user.clouddrive.app_prop.") == 0) {
+      patch.app_properties[std::string(nsv.substr(25))] = std::string(vsv);
+    } else if (api_->provider() == Provider::kS3 &&
+               (nsv == "system.posix_acl_access" ||
+                nsv == "system.posix_acl_default")) {
+      // P18 (P1-1): POSIX.1e binary ACL persistence on S3/RustFS.
+      if (nsv == "system.posix_acl_default" && !target_item.is_dir) {
+        return -EACCES;
+      }
+      std::vector<PosixAclEntry> parsed;
+      if (!PosixAclHelper::parse_xattr(vsv, &parsed)) {
+        return -EINVAL;
+      }
+      if (!target_item.user_xattrs_loaded) {
+        DriveItem fresh;
+        int fr = target_item.is_dir
+                     ? api_->get_dir_metadata(target_item.id, &fresh)
+                     : api_->get_item(target_item.id, &fresh);
+        if (fr == 0) {
+          target_item = std::move(fresh);
+        } else if (target_item.is_dir && fr == -ENOENT) {
+          target_item.user_xattrs.clear();
+          target_item.user_xattrs_loaded = true;
+        } else {
+          return fr;
+        }
+      }
+      std::string acl_key(nsv);
+      const bool exists = (target_item.user_xattrs.count(acl_key) != 0);
+      if ((flags & 0x1) && exists) return -EEXIST;
+      if ((flags & 0x2) && !exists) return -ENODATA;
+      if (nsv == "system.posix_acl_access") {
+        patch.has_posix_acl_access = true;
+        patch.posix_acl_access = std::string(vsv);
+      } else {
+        patch.has_posix_acl_default = true;
+        patch.posix_acl_default = std::string(vsv);
+      }
+    } else if (api_->provider() == Provider::kS3 &&
+               nsv.compare(0, 16, "user.clouddrive.") != 0 &&
+               ((nsv.size() > 5 && nsv.compare(0, 5, "user.") == 0) ||
+                (nsv.size() > 8 && nsv.compare(0, 8, "trusted.") == 0) ||
+                (nsv.size() > 9 && nsv.compare(0, 9, "security.") == 0))) {
+      // P16-D / P17 (P0-9) / P20 (P0-11) / P60 (N-P1-10 / N-P1-15):
+      // Always read-before-modify via a fresh HEAD on S3 (for BOTH files and
+      // directories) and never swallow non-ENOENT transient HEAD failures.
+      {
+        DriveItem fresh;
+        int fr = target_item.is_dir
+                     ? api_->get_dir_metadata(target_item.id, &fresh)
+                     : api_->get_item(target_item.id, &fresh);
+        if (fr == 0) {
+          target_item = std::move(fresh);
+        } else if (target_item.is_dir && fr == -ENOENT) {
+          // Implicit S3 directory (no `/` marker yet): start with empty xattrs;
+          // S3Api::update_metadata() will materialize the `/` marker on PUT.
+          target_item.user_xattrs.clear();
+          target_item.user_xattrs_loaded = true;
+        } else {
+          return fr;
+        }
+      }
+      std::string exact_key(nsv);
+      std::string legacy_key =
+          (nsv.compare(0, 5, "user.") == 0)
+              ? ("user." + to_lower_ascii(nsv.substr(5)))
+              : exact_key;
+      const bool exists = (target_item.user_xattrs.count(exact_key) != 0) ||
+                          (target_item.user_xattrs.count(legacy_key) != 0);
+      // XATTR_CREATE == 0x1, XATTR_REPLACE == 0x2 on Linux.
+      if ((flags & 0x1) && exists) return -EEXIST;
+      if ((flags & 0x2) && !exists) return -ENODATA;
+      patch.set_user_xattrs[std::move(exact_key)] = std::string(vsv);
+    } else {
+      return -EOPNOTSUPP;
+    }
+
+    DriveItem updated;
+    r = api_->update_metadata(target_item, patch, &updated);
+    if (r == -ESTALE && stale_try == 0) {
+      shared_->id_cache->erase(norm);
+      if (target_norm != norm) shared_->id_cache->erase(target_norm);
+      continue;
+    }
+    if (r < 0) return r;
+    propagate_hardlink_meta_cache(target_norm, norm, updated);
+    return 0;
+  }
+  return -ESTALE;
 }
 
 int CloudDriveStore::remove_xattr(std::string_view path, const char *name) {
   if (!name || name[0] == '\0') return -EINVAL;
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) {
+    return -EROFS;
+  }
   std::string norm = canonicalize_path(path);
-  DriveItem item;
-  int r = resolve_path(norm, &item);
-  if (r < 0) return r;
-
-  std::string target_norm;
-  DriveItem target_item;
-  std::string hl_gid;
-  r = resolve_hardlink_meta_target(norm, &item, &target_norm, &target_item,
-                                   &hl_gid);
-  if (r < 0) return r;
-  auto hl_guard = hl_gid.empty()
-                      ? GroupLockManager::ScopedGroupLocks{}
-                      : shared_->hardlinks.group_locks().acquire({hl_gid});
-
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   std::string_view nsv(name);
-  DriveMetadataPatch patch;
-  if (nsv == "user.clouddrive.description") {
-    patch.has_description = true;
-    patch.description.clear();
-  } else if (nsv == "user.clouddrive.starred") {
-    patch.has_starred = true;
-    patch.starred = false;
-  } else if (nsv == "user.clouddrive.locked") {
-    patch.has_content_restriction = true;
-    patch.content_restriction_read_only = false;
-  } else if (nsv.size() > 21 &&
-             nsv.compare(0, 21, "user.clouddrive.prop.") == 0) {
-    patch.delete_properties.emplace_back(nsv.substr(21));
-  } else if (nsv.size() > 25 &&
-             nsv.compare(0, 25, "user.clouddrive.app_prop.") == 0) {
-    patch.delete_app_properties.emplace_back(nsv.substr(25));
-  } else if (api_->provider() == Provider::kS3 &&
-             (nsv == "system.posix_acl_access" ||
-              nsv == "system.posix_acl_default")) {
-    if (!target_item.user_xattrs_loaded) {
-      DriveItem fresh;
-      int fr = target_item.is_dir ? api_->get_dir_metadata(target_item.id, &fresh)
-                                  : api_->get_item(target_item.id, &fresh);
-      if (fr == 0) target_item = std::move(fresh);
-    }
-    if (target_item.user_xattrs.count(std::string(nsv)) == 0) {
-      return -ENODATA;
-    }
-    if (nsv == "system.posix_acl_access") {
-      patch.has_posix_acl_access = true;
-      patch.posix_acl_access.clear();
+
+  for (int stale_try = 0; stale_try < 2; ++stale_try) {
+    DriveItem item;
+    int r = -ENOENT;
+    if (prefer_dir && api_->provider() == Provider::kS3) {
+      r = api_->get_dir_metadata(norm, &item);
+      if (r == 0) {
+        item.is_dir = true;
+      } else if (r == -ENOENT) {
+        // P72 (G71-P0-15): Never fall back to a coexisting regular file `p`
+        // when caller explicitly targeted directory `p/`.
+        return -ENODATA;
+      } else {
+        return r;
+      }
     } else {
-      patch.has_posix_acl_default = true;
-      patch.posix_acl_default.clear();
+      r = resolve_path(norm, &item, /*bypass_cache=*/stale_try > 0);
+      if (r < 0) return r;
+      if (prefer_dir && !item.is_dir) return -ENOTDIR;
     }
-  } else if (api_->provider() == Provider::kS3 && nsv.size() > 5 &&
-             nsv.compare(0, 5, "user.") == 0 &&
-             nsv.compare(0, 16, "user.clouddrive.") != 0) {
-    // P20 (P0-11): Always refresh from remote before removing a user.* xattr
-    // (supporting both files and implicit/explicit S3 directories).
-    {
-      DriveItem fresh;
-      int fr = target_item.is_dir ? api_->get_dir_metadata(target_item.id, &fresh)
-                                  : api_->get_item(target_item.id, &fresh);
-      if (fr == 0) {
-        target_item = std::move(fresh);
-      } else if (target_item.is_dir && fr == -ENOENT) {
+
+    std::string target_norm;
+    DriveItem target_item;
+    std::string hl_gid;
+    r = resolve_hardlink_meta_target(norm, &item, &target_norm, &target_item,
+                                     &hl_gid);
+    if (r < 0) return r;
+    auto hl_guard = hl_gid.empty()
+                        ? GroupLockManager::ScopedGroupLocks{}
+                        : shared_->hardlinks.group_locks().acquire({hl_gid});
+    // P57 (N-P0-04): Drain any queued metadata writeback before reading/patching
+    // xattrs so direct CopyObject REPLACE never clobbers pending chmod/chown/times!
+    if (shared_->meta_writeback) {
+      int dr = shared_->meta_writeback->drain_path(target_norm);
+      if (dr < 0 && dr != -ENOENT) return dr;
+    }
+
+    DriveMetadataPatch patch;
+    if (nsv == "user.clouddrive.description") {
+      patch.has_description = true;
+      patch.description.clear();
+    } else if (nsv == "user.clouddrive.starred") {
+      patch.has_starred = true;
+      patch.starred = false;
+    } else if (nsv == "user.clouddrive.locked") {
+      patch.has_content_restriction = true;
+      patch.content_restriction_read_only = false;
+    } else if (nsv.size() > 21 &&
+               nsv.compare(0, 21, "user.clouddrive.prop.") == 0) {
+      patch.delete_properties.emplace_back(nsv.substr(21));
+    } else if (nsv.size() > 25 &&
+               nsv.compare(0, 25, "user.clouddrive.app_prop.") == 0) {
+      patch.delete_app_properties.emplace_back(nsv.substr(25));
+    } else if (api_->provider() == Provider::kS3 &&
+               (nsv == "system.posix_acl_access" ||
+                nsv == "system.posix_acl_default")) {
+      if (!target_item.user_xattrs_loaded) {
+        DriveItem fresh;
+        int fr = target_item.is_dir
+                     ? api_->get_dir_metadata(target_item.id, &fresh)
+                     : api_->get_item(target_item.id, &fresh);
+        if (fr == 0) {
+          target_item = std::move(fresh);
+        } else if (target_item.is_dir && fr == -ENOENT) {
+          return -ENODATA;
+        } else {
+          return fr;
+        }
+      }
+      if (target_item.user_xattrs.count(std::string(nsv)) == 0) {
         return -ENODATA;
       }
+      if (nsv == "system.posix_acl_access") {
+        patch.has_posix_acl_access = true;
+        patch.posix_acl_access.clear();
+      } else {
+        patch.has_posix_acl_default = true;
+        patch.posix_acl_default.clear();
+      }
+    } else if (api_->provider() == Provider::kS3 &&
+               nsv.compare(0, 16, "user.clouddrive.") != 0 &&
+               ((nsv.size() > 5 && nsv.compare(0, 5, "user.") == 0) ||
+                (nsv.size() > 8 && nsv.compare(0, 8, "trusted.") == 0) ||
+                (nsv.size() > 9 && nsv.compare(0, 9, "security.") == 0))) {
+      // P20 (P0-11) / P60 (N-P1-10 / N-P1-15): Always refresh from remote before
+      // removing an xattr, propagating non-ENOENT HEAD errors.
+      {
+        DriveItem fresh;
+        int fr = target_item.is_dir
+                     ? api_->get_dir_metadata(target_item.id, &fresh)
+                     : api_->get_item(target_item.id, &fresh);
+        if (fr == 0) {
+          target_item = std::move(fresh);
+        } else if (target_item.is_dir && fr == -ENOENT) {
+          return -ENODATA;
+        } else {
+          return fr;
+        }
+      }
+      patch.remove_user_xattrs.emplace_back(nsv);
+    } else {
+      return -EOPNOTSUPP;
     }
-    patch.remove_user_xattrs.emplace_back("user." +
-                                          to_lower_ascii(nsv.substr(5)));
-  } else {
-    return -EOPNOTSUPP;
-  }
 
-  DriveItem updated;
-  r = api_->update_metadata(target_item, patch, &updated);
-  if (r < 0) return r;
-  propagate_hardlink_meta_cache(target_norm, norm, updated);
-  return 0;
+    DriveItem updated;
+    r = api_->update_metadata(target_item, patch, &updated);
+    if (r == -ESTALE && stale_try == 0) {
+      shared_->id_cache->erase(norm);
+      if (target_norm != norm) shared_->id_cache->erase(target_norm);
+      continue;
+    }
+    if (r < 0) return r;
+    propagate_hardlink_meta_cache(target_norm, norm, updated);
+    return 0;
+  }
+  return -ESTALE;
 }
 
 bool CloudDriveStore::drain_pending_invalidations(
@@ -433,19 +537,35 @@ int CloudDriveStore::get_xattr(std::string_view path, const char *name,
                                char *value, size_t size) {
   if (!name || name[0] == '\0') return -EINVAL;
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
-  if (r == -ENOENT && shared_->journal) {
-    UploadJournalEntry pending;
-    if (shared_->journal->find_active_for_path(norm, &pending)) {
-      item.id = pending.target_id;
-      item.name = pending.name;
-      item.version =
-          UploadJournal::synthetic_etag_for_sha(pending.content_sha256);
-      r = 0;
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) {
+      item.is_dir = true;
+    } else if (r == -ENOENT) {
+      // P72 (G71-P0-15): Implicit directory without marker has no xattrs;
+      // never fall back to a coexisting regular file `p`.
+      return -ENODATA;
+    } else {
+      return r;
     }
+  } else {
+    r = resolve_path(norm, &item);
+    if (r == -ENOENT && !prefer_dir && shared_->journal) {
+      UploadJournalEntry pending;
+      if (shared_->journal->find_active_for_path(norm, &pending)) {
+        item.id = pending.target_id;
+        item.name = pending.name;
+        item.version =
+            UploadJournal::synthetic_etag_for_sha(pending.content_sha256);
+        r = 0;
+      }
+    }
+    if (r < 0) return r;
+    if (prefer_dir && !item.is_dir) return -ENOTDIR;
   }
-  if (r < 0) return r;
 
   if (std::string_view(name) == "user.clouddrive.permissions" &&
       item.permissions.empty() && shared_->config.metadata_permissions) {
@@ -457,23 +577,17 @@ int CloudDriveStore::get_xattr(std::string_view path, const char *name,
   }
 
   std::string_view nsv(name);
+  std::string wb_norm = norm;
   const bool is_posix_acl_xattr =
       (nsv == "system.posix_acl_access" || nsv == "system.posix_acl_default");
-  if (api_->provider() == Provider::kS3 && is_posix_acl_xattr) {
-    if (!item.user_xattrs_loaded) {
-      DriveItem fresh;
-      int fr = item.is_dir ? api_->get_dir_metadata(item.id, &fresh)
-                           : api_->get_item(item.id, &fresh);
-      if (fr == 0) {
-        item = std::move(fresh);
-        if (!item.is_dir) maybe_restore_hardlink_meta(norm, item);
-        shared_->id_cache->put(norm, item);
-      }
-    }
-  }
+  const bool is_s3_hydratable_xattr =
+      (api_->provider() == Provider::kS3 &&
+       ((nsv.size() > 5 && nsv.compare(0, 5, "user.") == 0 &&
+         nsv.compare(0, 16, "user.clouddrive.") != 0) ||
+        (nsv.size() > 8 && nsv.compare(0, 8, "trusted.") == 0) ||
+        (nsv.size() > 9 && nsv.compare(0, 9, "security.") == 0)));
   if (api_->provider() == Provider::kS3 &&
-      nsv.size() > 5 && nsv.compare(0, 5, "user.") == 0 &&
-      nsv.compare(0, 16, "user.clouddrive.") != 0) {
+      (is_posix_acl_xattr || is_s3_hydratable_xattr)) {
     if (!item.user_xattrs_loaded) {
       DriveItem fresh;
       int fr = item.is_dir ? api_->get_dir_metadata(item.id, &fresh)
@@ -483,8 +597,13 @@ int CloudDriveStore::get_xattr(std::string_view path, const char *name,
         if (!item.is_dir) maybe_restore_hardlink_meta(norm, item);
         shared_->id_cache->put(norm, item);
       } else if (item.is_dir && fr == -ENOENT) {
-        // Implicit S3 directory has no marker object -> no user.* xattrs.
-        return -ENODATA;
+        // Implicit S3 directory has no marker object yet -> empty remote xattrs.
+        item.user_xattrs.clear();
+        item.user_xattrs_loaded = true;
+      } else {
+        // P72 (G71-P0-15): Propagate non-ENOENT hydration errors instead of
+        // swallowing them into -ENODATA.
+        return fr;
       }
     }
     if (!item.is_dir) {
@@ -496,20 +615,37 @@ int CloudDriveStore::get_xattr(std::string_view path, const char *name,
           target_norm != norm) {
         item.user_xattrs = target_item.user_xattrs;
         item.user_xattrs_loaded = target_item.user_xattrs_loaded;
+        wb_norm = std::move(target_norm);
       }
     }
   }
-  std::string lookup_name =
+  const std::string exact_name(nsv);
+  const std::string lower_fallback =
       (api_->provider() == Provider::kS3 && nsv.size() > 5 &&
        nsv.compare(0, 5, "user.") == 0 &&
        nsv.compare(0, 16, "user.clouddrive.") != 0)
           ? ("user." + to_lower_ascii(nsv.substr(5)))
-          : std::string(nsv);
+          : std::string();
 
+  // P49 (P0-A10) + P72 (G71-P0-15): Apply RYOW pending xattr sets/removes from
+  // MetadataWritebackCache using resolved hardlink anchor `wb_norm`.
+  if (shared_->meta_writeback) {
+    FullMetaDelta wb;
+    if (shared_->meta_writeback->peek_pending(wb_norm, &wb)) {
+      for (const auto &rk : wb.xattr_removes) {
+        item.user_xattrs.erase(rk);
+      }
+      for (const auto &kv : wb.xattr_sets) {
+        item.user_xattrs[kv.first] = kv.second;
+      }
+    }
+  }
   auto attrs = build_cloud_xattrs(api_->provider(), item, shared_->journal.get(),
                                   norm);
+  // P64 (G63-P0-13): Exact-match mixed-case user.* names FIRST before falling
+  // back to legacy lowercased S3 metadata names!
   for (const auto &kv : attrs) {
-    if (kv.first == lookup_name) {
+    if (kv.first == exact_name) {
       if (size == 0) return static_cast<int>(kv.second.size());
       if (size < kv.second.size()) return -ERANGE;
       if (!kv.second.empty()) {
@@ -518,25 +654,53 @@ int CloudDriveStore::get_xattr(std::string_view path, const char *name,
       return static_cast<int>(kv.second.size());
     }
   }
+  if (!lower_fallback.empty() && lower_fallback != exact_name) {
+    for (const auto &kv : attrs) {
+      if (kv.first == lower_fallback) {
+        if (size == 0) return static_cast<int>(kv.second.size());
+        if (size < kv.second.size()) return -ERANGE;
+        if (!kv.second.empty()) {
+          memcpy(value, kv.second.data(), kv.second.size());
+        }
+        return static_cast<int>(kv.second.size());
+      }
+    }
+  }
   return -ENODATA;
 }
 
 int CloudDriveStore::list_xattr(std::string_view path, char *list,
                                 size_t size) {
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
-  if (r == -ENOENT && shared_->journal) {
-    UploadJournalEntry pending;
-    if (shared_->journal->find_active_for_path(norm, &pending)) {
-      item.id = pending.target_id;
-      item.name = pending.name;
-      item.version =
-          UploadJournal::synthetic_etag_for_sha(pending.content_sha256);
-      r = 0;
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) {
+      item.is_dir = true;
+    } else if (r == -ENOENT) {
+      // P72 (G71-P0-15): Implicit directory without marker has no xattrs;
+      // never fall back to a coexisting regular file `p`.
+      return 0;
+    } else {
+      return r;
     }
+  } else {
+    r = resolve_path(norm, &item);
+    if (r == -ENOENT && !prefer_dir && shared_->journal) {
+      UploadJournalEntry pending;
+      if (shared_->journal->find_active_for_path(norm, &pending)) {
+        item.id = pending.target_id;
+        item.name = pending.name;
+        item.version =
+            UploadJournal::synthetic_etag_for_sha(pending.content_sha256);
+        r = 0;
+      }
+    }
+    if (r < 0) return r;
+    if (prefer_dir && !item.is_dir) return -ENOTDIR;
   }
-  if (r < 0) return r;
 
   if (item.permissions.empty() && shared_->config.metadata_permissions &&
       api_->provider() == Provider::kOneDrive) {
@@ -547,6 +711,7 @@ int CloudDriveStore::list_xattr(std::string_view path, char *list,
     }
   }
 
+  std::string wb_norm = norm;
   if (api_->provider() == Provider::kS3) {
     if (!item.user_xattrs_loaded) {
       DriveItem fresh;
@@ -556,6 +721,13 @@ int CloudDriveStore::list_xattr(std::string_view path, char *list,
         item = std::move(fresh);
         if (!item.is_dir) maybe_restore_hardlink_meta(norm, item);
         shared_->id_cache->put(norm, item);
+      } else if (item.is_dir && fr == -ENOENT) {
+        item.user_xattrs.clear();
+        item.user_xattrs_loaded = true;
+      } else {
+        // P72 (G71-P0-15): Propagate non-ENOENT hydration errors instead of
+        // returning a silently truncated/empty list.
+        return fr;
       }
     }
     if (!item.is_dir) {
@@ -567,6 +739,18 @@ int CloudDriveStore::list_xattr(std::string_view path, char *list,
           target_norm != norm) {
         item.user_xattrs = target_item.user_xattrs;
         item.user_xattrs_loaded = target_item.user_xattrs_loaded;
+        wb_norm = std::move(target_norm);
+      }
+    }
+  }
+  if (shared_->meta_writeback) {
+    FullMetaDelta wb;
+    if (shared_->meta_writeback->peek_pending(wb_norm, &wb)) {
+      for (const auto &rk : wb.xattr_removes) {
+        item.user_xattrs.erase(rk);
+      }
+      for (const auto &kv : wb.xattr_sets) {
+        item.user_xattrs[kv.first] = kv.second;
       }
     }
   }
@@ -598,9 +782,18 @@ int CloudDriveStore::create_public_link(std::string_view path,
   if (!url_out) return -EINVAL;
   url_out->clear();
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
-  if (r < 0) return r;
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) item.is_dir = true;
+    if (r < 0) return r;
+  } else {
+    r = resolve_path(norm, &item);
+    if (r < 0) return r;
+    if (prefer_dir && !item.is_dir) return -ENOTDIR;
+  }
   if (!item.remote_drive_id.empty() || !item.resource_key.empty()) {
     api_->register_item_context(item);
   }
@@ -610,9 +803,18 @@ int CloudDriveStore::create_public_link(std::string_view path,
 int CloudDriveStore::revoke_permission(std::string_view path,
                                        const std::string &permission_id) {
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
-  if (r < 0) return r;
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) item.is_dir = true;
+    if (r < 0) return r;
+  } else {
+    r = resolve_path(norm, &item);
+    if (r < 0) return r;
+    if (prefer_dir && !item.is_dir) return -ENOTDIR;
+  }
   if (!item.remote_drive_id.empty() || !item.resource_key.empty()) {
     api_->register_item_context(item);
   }
@@ -623,9 +825,18 @@ int CloudDriveStore::invite_permission(std::string_view path,
                                        const ShareLinkOptions &opts,
                                        std::string *permission_id_out) {
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
-  if (r < 0) return r;
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) item.is_dir = true;
+    if (r < 0) return r;
+  } else {
+    r = resolve_path(norm, &item);
+    if (r < 0) return r;
+    if (prefer_dir && !item.is_dir) return -ENOTDIR;
+  }
   if (!item.remote_drive_id.empty() || !item.resource_key.empty()) {
     api_->register_item_context(item);
   }
@@ -636,7 +847,7 @@ int CloudDriveStore::invite_permission(std::string_view path,
 int CloudDriveStore::create_folders_batch(
     std::string_view parent_path, const std::vector<std::string> &names) {
   if (names.empty()) return 0;
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string norm_parent = canonicalize_path(parent_path);
   DriveItem parent;
   int r = resolve_path(norm_parent, &parent);
@@ -661,7 +872,7 @@ int CloudDriveStore::set_times_batch(
     const std::vector<std::pair<std::string, int64_t>> &path_mtime_ms) {
   if (path_mtime_ms.empty()) return 0;
   if (shared_->config.no_modtime) return 0;
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::vector<std::pair<DriveItem, struct timespec>> updates;
   std::vector<std::string> resolved_paths;
   updates.reserve(path_mtime_ms.size());
@@ -725,8 +936,14 @@ int CloudDriveStore::list_versions(std::string_view path,
   if (!out) return -EINVAL;
   out->clear();
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) item.is_dir = true;
+  }
+  if (r < 0) r = resolve_path(norm, &item);
   if (r < 0) return r;
   if (item.is_dir) return -EISDIR;
   if (!item.remote_drive_id.empty() || !item.resource_key.empty()) {
@@ -740,7 +957,7 @@ int CloudDriveStore::list_versions(std::string_view path,
 int CloudDriveStore::restore_version(std::string_view path,
                                      const std::string &version_id) {
   if (version_id.empty()) return -EINVAL;
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string norm = canonicalize_path(path);
   if (shared_->journal) {
     wait_or_drain_path(norm);
@@ -805,10 +1022,16 @@ int CloudDriveStore::untrash_item(const std::string &item_id, DriveItem *out) {
 int CloudDriveStore::delete_version(std::string_view path,
                                     const std::string &version_id) {
   if (version_id.empty()) return -EINVAL;
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) item.is_dir = true;
+  }
+  if (r < 0) r = resolve_path(norm, &item);
   if (r < 0) return r;
   if (item.is_dir) return -EISDIR;
   r = api_->delete_version(item, version_id);
@@ -820,10 +1043,16 @@ int CloudDriveStore::update_version_keep_forever(std::string_view path,
                                                  const std::string &version_id,
                                                  bool keep_forever) {
   if (version_id.empty()) return -EINVAL;
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) item.is_dir = true;
+  }
+  if (r < 0) r = resolve_path(norm, &item);
   if (r < 0) return r;
   if (item.is_dir) return -EISDIR;
   r = api_->update_version_keep_forever(item, version_id, keep_forever);
@@ -836,10 +1065,16 @@ int CloudDriveStore::update_permission(std::string_view path,
                                        const std::string &role,
                                        const std::string &expiration_iso) {
   if (permission_id.empty()) return -EINVAL;
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) item.is_dir = true;
+  }
+  if (r < 0) r = resolve_path(norm, &item);
   if (r < 0) return r;
   r = api_->update_permission(item, permission_id, role, expiration_iso);
   note_network_result(r);
@@ -850,10 +1085,16 @@ int CloudDriveStore::modify_labels(std::string_view path,
                                    const std::string &label_id,
                                    bool remove_label) {
   if (label_id.empty()) return -EINVAL;
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) item.is_dir = true;
+  }
+  if (r < 0) r = resolve_path(norm, &item);
   if (r < 0) return r;
   r = api_->modify_labels(item, label_id, remove_label);
   note_network_result(r);
@@ -862,10 +1103,16 @@ int CloudDriveStore::modify_labels(std::string_view path,
 }
 
 int CloudDriveStore::checkout_item(std::string_view path) {
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) item.is_dir = true;
+  }
+  if (r < 0) r = resolve_path(norm, &item);
   if (r < 0) return r;
   r = api_->checkout_item(item);
   note_network_result(r);
@@ -874,10 +1121,16 @@ int CloudDriveStore::checkout_item(std::string_view path) {
 
 int CloudDriveStore::checkin_item(std::string_view path,
                                   const std::string &comment) {
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) item.is_dir = true;
+  }
+  if (r < 0) r = resolve_path(norm, &item);
   if (r < 0) return r;
   r = api_->checkin_item(item, comment);
   note_network_result(r);
@@ -898,7 +1151,7 @@ int CloudDriveStore::rapid_upload(std::string_view path,
                                   const std::string &content_md5,
                                   const std::string &slice_md5, uint64_t size,
                                   DriveItem *out) {
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string norm = canonicalize_path(path);
   if (norm == "/") return -EISDIR;
   std::string_view psv, nsv;
@@ -934,8 +1187,14 @@ int CloudDriveStore::get_thumbnails(std::string_view path,
   if (!json_out) return -EINVAL;
   if (is_offline()) return -EHOSTUNREACH;
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) item.is_dir = true;
+  }
+  if (r < 0) r = resolve_path(norm, &item);
   if (r < 0) return r;
   r = api_->get_thumbnails(item, json_out);
   note_network_result(r);
@@ -946,8 +1205,14 @@ int CloudDriveStore::export_pdf(std::string_view path, std::string *bytes_out) {
   if (!bytes_out) return -EINVAL;
   if (is_offline()) return -EHOSTUNREACH;
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) item.is_dir = true;
+  }
+  if (r < 0) r = resolve_path(norm, &item);
   if (r < 0) return r;
   r = api_->export_pdf(item, bytes_out);
   note_network_result(r);
@@ -959,7 +1224,7 @@ int CloudDriveStore::transfer_share(const std::string &share_id,
                                     const std::string &randsk,
                                     const std::vector<uint64_t> &fs_ids,
                                     const std::string &dst_dir) {
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   if (share_id.empty() || from_uk.empty() || fs_ids.empty()) return -EINVAL;
   int r = api_->transfer_share(share_id, from_uk, randsk, fs_ids, dst_dir);
   note_network_result(r);
@@ -978,8 +1243,14 @@ int CloudDriveStore::get_streaming_url(std::string_view path,
   if (!m3u8_out) return -EINVAL;
   if (is_offline()) return -EHOSTUNREACH;
   std::string norm = canonicalize_path(path);
+  const bool prefer_dir = (path.size() > 1 && path.back() == '/');
   DriveItem item;
-  int r = resolve_path(norm, &item);
+  int r = -ENOENT;
+  if (prefer_dir && api_->provider() == Provider::kS3) {
+    r = api_->get_dir_metadata(norm, &item);
+    if (r == 0) item.is_dir = true;
+  }
+  if (r < 0) r = resolve_path(norm, &item);
   if (r < 0) return r;
   r = api_->get_streaming_url(item, transcode_type, m3u8_out);
   note_network_result(r);
@@ -1125,27 +1396,55 @@ int CloudDriveStore::try_get_cached_xattr(std::string_view path,
   std::string_view nsv(name);
   if (api_->provider() == Provider::kS3 && !item.user_xattrs_loaded &&
       ((nsv == "system.posix_acl_access" || nsv == "system.posix_acl_default") ||
+       (nsv.size() > 8 && nsv.compare(0, 8, "trusted.") == 0) ||
+       (nsv.size() > 9 && nsv.compare(0, 9, "security.") == 0) ||
        (!item.is_dir && nsv.size() > 5 && nsv.compare(0, 5, "user.") == 0 &&
         nsv.compare(0, 16, "user.clouddrive.") != 0))) {
     return -EAGAIN;
   }
-  std::string lookup_name =
+  const std::string exact_name(nsv);
+  const std::string lower_fallback =
       (api_->provider() == Provider::kS3 && nsv.size() > 5 &&
        nsv.compare(0, 5, "user.") == 0 &&
        nsv.compare(0, 16, "user.clouddrive.") != 0)
           ? ("user." + to_lower_ascii(nsv.substr(5)))
-          : std::string(nsv);
+          : std::string();
 
+  // P49 (P0-A10): Apply RYOW pending xattr sets/removes from
+  // MetadataWritebackCache so get_xattr observes queued writes immediately.
+  if (shared_->meta_writeback) {
+    FullMetaDelta wb;
+    if (shared_->meta_writeback->peek_pending(norm, &wb)) {
+      for (const auto &rk : wb.xattr_removes) {
+        item.user_xattrs.erase(rk);
+      }
+      for (const auto &kv : wb.xattr_sets) {
+        item.user_xattrs[kv.first] = kv.second;
+      }
+    }
+  }
   auto attrs = build_cloud_xattrs(api_->provider(), item, shared_->journal.get(),
                                   norm);
   for (const auto &kv : attrs) {
-    if (kv.first == lookup_name) {
+    if (kv.first == exact_name) {
       if (size == 0) return static_cast<int>(kv.second.size());
       if (size < kv.second.size()) return -ERANGE;
       if (!kv.second.empty()) {
         memcpy(value, kv.second.data(), kv.second.size());
       }
       return static_cast<int>(kv.second.size());
+    }
+  }
+  if (!lower_fallback.empty() && lower_fallback != exact_name) {
+    for (const auto &kv : attrs) {
+      if (kv.first == lower_fallback) {
+        if (size == 0) return static_cast<int>(kv.second.size());
+        if (size < kv.second.size()) return -ERANGE;
+        if (!kv.second.empty()) {
+          memcpy(value, kv.second.data(), kv.second.size());
+        }
+        return static_cast<int>(kv.second.size());
+      }
     }
   }
   return -ENODATA;
@@ -1177,6 +1476,17 @@ int CloudDriveStore::try_list_cached_xattr(std::string_view path, char *list,
   }
   if (api_->provider() == Provider::kS3 && !item.user_xattrs_loaded) {
     return -EAGAIN;
+  }
+  if (shared_->meta_writeback) {
+    FullMetaDelta wb;
+    if (shared_->meta_writeback->peek_pending(norm, &wb)) {
+      for (const auto &rk : wb.xattr_removes) {
+        item.user_xattrs.erase(rk);
+      }
+      for (const auto &kv : wb.xattr_sets) {
+        item.user_xattrs[kv.first] = kv.second;
+      }
+    }
   }
   auto attrs = build_cloud_xattrs(api_->provider(), item, shared_->journal.get(),
                                   norm);
@@ -1301,7 +1611,7 @@ int CloudDriveStore::list_dir_descendants(std::string_view path,
 }
 
 int CloudDriveStore::truncate_object(std::string_view path, size_t to_size) {
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string orig_norm = canonicalize_path(path);
   if (shared_->is_ignored_path(orig_norm)) return -EACCES;
   if (orig_norm == "/") return -EISDIR;
@@ -1482,7 +1792,7 @@ int CloudDriveStore::copy_object(std::string_view src_path,
                                  std::string_view dst_path,
                                  bool /*set_mime*/, bool /*dst_exists*/) {
   DECLARE_METRIC_LATENCY(cd_copy, Metric::kOssMetrics);
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string src_norm = canonicalize_path(src_path);
   std::string dst_norm = canonicalize_path(dst_path);
   if (src_norm == "/" || dst_norm == "/") return -EISDIR;
@@ -1566,9 +1876,9 @@ int CloudDriveStore::copy_object(std::string_view src_path,
 
 int CloudDriveStore::set_times(std::string_view path, int64_t mtime_ms,
                                int64_t atime_ms) {
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string norm = canonicalize_path(path);
-  if (norm == "/") return 0;
+  if (norm == "/" && !has_bucket_prefix()) return -EOPNOTSUPP;
   auto ms_to_ts = [](int64_t ms) -> struct timespec {
     struct timespec ts {};
     ts.tv_sec = static_cast<time_t>(ms / 1000);
@@ -1604,15 +1914,17 @@ int CloudDriveStore::set_times(std::string_view path, int64_t mtime_ms,
       return 0;
     }
   }
-  if (shared_->config.async_meta_writeback && has_mtime) {
+  // P75 (G71-P1-03): Allow atime-only utimensat (`has_mtime || has_atime`) to
+  // coalesce through MetadataWritebackCache without clobbering existing mtime.
+  if (shared_->config.async_meta_writeback && (has_mtime || has_atime)) {
     shared_->create_baseline.invalidate(norm);
     shared_->ensure_meta_writeback_started();
     if (shared_->meta_writeback &&
-        shared_->meta_writeback->enqueue_times(norm, mtime_ms,
-                                               has_atime ? atime_ms : 0)) {
+        shared_->meta_writeback->enqueue_times(
+            norm, has_mtime ? mtime_ms : -1, has_atime ? atime_ms : 0)) {
       DriveItem cached;
       if (shared_->id_cache->get(norm, &cached)) {
-        cached.mtime = mt;
+        if (has_mtime) cached.mtime = mt;
         if (has_atime) {
           cached.has_posix_atime = true;
           cached.posix_atime = at;
@@ -1642,23 +1954,37 @@ int CloudDriveStore::flush_times_sync(const std::string &norm,
     mt.tv_sec -= 1;
     mt.tv_nsec += 1000000000L;
   }
-  DriveItem item;
-  int r = resolve_path(norm, &item);
-  if (r < 0) return r;
-  std::string target_norm;
-  DriveItem target_item;
-  std::string hl_gid;
-  r = resolve_hardlink_meta_target(norm, &item, &target_norm, &target_item,
-                                   &hl_gid);
-  if (r < 0) return r;
-  auto hl_guard = hl_gid.empty()
-                      ? GroupLockManager::ScopedGroupLocks{}
-                      : shared_->hardlinks.group_locks().acquire({hl_gid});
-  DriveItem updated;
-  r = api_->set_mtime(target_item, mt, &updated);
-  if (r < 0) return r;
-  propagate_hardlink_meta_cache(target_norm, norm, updated);
-  return 0;
+  for (int stale_try = 0; stale_try < 2; ++stale_try) {
+    DriveItem item;
+    int r = resolve_path(norm, &item, /*bypass_cache=*/stale_try > 0);
+    if (r < 0) return r;
+    std::string target_norm;
+    DriveItem target_item;
+    std::string hl_gid;
+    r = resolve_hardlink_meta_target(norm, &item, &target_norm, &target_item,
+                                     &hl_gid);
+    if (r < 0) return r;
+    auto hl_guard = hl_gid.empty()
+                        ? GroupLockManager::ScopedGroupLocks{}
+                        : shared_->hardlinks.group_locks().acquire({hl_gid});
+    // P57 (N-P0-04): Drain any queued metadata writeback before reading/patching
+    // xattrs so direct CopyObject REPLACE never clobbers pending chmod/chown/times!
+    if (shared_->meta_writeback) {
+      int dr = shared_->meta_writeback->drain_path(target_norm);
+      if (dr < 0 && dr != -ENOENT) return dr;
+    }
+    DriveItem updated;
+    r = api_->set_mtime(target_item, mt, &updated);
+    if (r == -ESTALE && stale_try == 0) {
+      shared_->id_cache->erase(norm);
+      if (target_norm != norm) shared_->id_cache->erase(target_norm);
+      continue;
+    }
+    if (r < 0) return r;
+    propagate_hardlink_meta_cache(target_norm, norm, updated);
+    return 0;
+  }
+  return -ESTALE;
 }
 
 int CloudDriveStore::flush_full_meta_sync(const std::string &norm,
@@ -1691,91 +2017,108 @@ int CloudDriveStore::flush_full_meta_sync(const std::string &norm,
     return 0;
   }
 
-  DriveItem item;
-  int r = resolve_path(norm, &item);
-  if (r < 0) return r;
-  std::string target_norm;
-  DriveItem target_item;
-  std::string hl_gid;
-  r = resolve_hardlink_meta_target(norm, &item, &target_norm, &target_item,
-                                   &hl_gid);
-  if (r < 0) return r;
-  auto hl_guard = hl_gid.empty()
-                      ? GroupLockManager::ScopedGroupLocks{}
-                      : shared_->hardlinks.group_locks().acquire({hl_gid});
+  for (int stale_try = 0; stale_try < 2; ++stale_try) {
+    DriveItem item;
+    int r = resolve_path(norm, &item, /*bypass_cache=*/stale_try > 0);
+    if (r < 0) return r;
+    std::string target_norm;
+    DriveItem target_item;
+    std::string hl_gid;
+    r = resolve_hardlink_meta_target(norm, &item, &target_norm, &target_item,
+                                     &hl_gid);
+    if (r < 0) return r;
+    auto hl_guard = hl_gid.empty()
+                        ? GroupLockManager::ScopedGroupLocks{}
+                        : shared_->hardlinks.group_locks().acquire({hl_gid});
+    // P57 (N-P0-04): Drain any queued metadata writeback before reading/patching
+    // xattrs so direct CopyObject REPLACE never clobbers pending chmod/chown/times!
+    if (shared_->meta_writeback) {
+      int dr = shared_->meta_writeback->drain_path(target_norm);
+      if (dr < 0 && dr != -ENOENT) return dr;
+    }
 
-  DriveMetadataPatch patch;
-  patch.ignore_missing_xattr_removes = true;
-  if (delta.has_times && delta.mtime_ms >= 0) {
-    patch.has_mtime = true;
-    patch.mtime.tv_sec = static_cast<time_t>(delta.mtime_ms / 1000);
-    patch.mtime.tv_nsec = static_cast<long>((delta.mtime_ms % 1000) * 1000000);
-    if (patch.mtime.tv_nsec < 0) {
-      patch.mtime.tv_sec -= 1;
-      patch.mtime.tv_nsec += 1000000000L;
+    DriveMetadataPatch patch;
+    patch.ignore_missing_xattr_removes = true;
+    if (delta.has_times && delta.mtime_ms >= 0) {
+      patch.has_mtime = true;
+      patch.mtime.tv_sec = static_cast<time_t>(delta.mtime_ms / 1000);
+      patch.mtime.tv_nsec =
+          static_cast<long>((delta.mtime_ms % 1000) * 1000000);
+      if (patch.mtime.tv_nsec < 0) {
+        patch.mtime.tv_sec -= 1;
+        patch.mtime.tv_nsec += 1000000000L;
+      }
     }
-  }
-  if (delta.has_times && delta.atime_ms > 0) {
-    patch.has_atime = true;
-    patch.atime.tv_sec = static_cast<time_t>(delta.atime_ms / 1000);
-    patch.atime.tv_nsec = static_cast<long>((delta.atime_ms % 1000) * 1000000);
-    if (patch.atime.tv_nsec < 0) {
-      patch.atime.tv_sec -= 1;
-      patch.atime.tv_nsec += 1000000000L;
+    if (delta.has_times && delta.atime_ms > 0) {
+      patch.has_atime = true;
+      patch.atime.tv_sec = static_cast<time_t>(delta.atime_ms / 1000);
+      patch.atime.tv_nsec =
+          static_cast<long>((delta.atime_ms % 1000) * 1000000);
+      if (patch.atime.tv_nsec < 0) {
+        patch.atime.tv_sec -= 1;
+        patch.atime.tv_nsec += 1000000000L;
+      }
     }
-  }
-  if (delta.has_mode) {
-    patch.has_posix_mode = true;
-    patch.posix_mode = static_cast<uint32_t>(delta.mode & 07777U);
-  }
-  if (delta.has_owner) {
-    patch.has_posix_owner = true;
-    patch.posix_uid = static_cast<uint32_t>(delta.uid);
-    patch.posix_gid = static_cast<uint32_t>(delta.gid);
-  }
-  for (const auto &[k, v] : delta.xattr_sets) {
-    if (k == "system.posix_acl_access") {
-      patch.has_posix_acl_access = true;
-      patch.posix_acl_access = v;
-    } else if (k == "system.posix_acl_default") {
-      patch.has_posix_acl_default = true;
-      patch.posix_acl_default = v;
-    } else {
-      patch.set_user_xattrs[k] = v;
+    if (delta.has_mode) {
+      patch.has_posix_mode = true;
+      patch.posix_mode = static_cast<uint32_t>(delta.mode & 07777U);
     }
-  }
-  for (const auto &rm : delta.xattr_removes) {
-    if (rm == "system.posix_acl_access") {
-      patch.has_posix_acl_access = true;
-      patch.posix_acl_access.clear();
-    } else if (rm == "system.posix_acl_default") {
-      patch.has_posix_acl_default = true;
-      patch.posix_acl_default.clear();
-    } else if (rm == "security.capability" && api_->provider() == Provider::kS3) {
-      // P41-8: S3 does not store Linux security.* xattrs; skip benign
-      // capability clears instead of failing update_metadata() with -EINVAL.
+    if (delta.has_owner) {
+      patch.has_posix_owner = true;
+      patch.posix_uid = static_cast<uint32_t>(delta.uid);
+      patch.posix_gid = static_cast<uint32_t>(delta.gid);
+    }
+    for (const auto &[k, v] : delta.xattr_sets) {
+      if (k == "system.posix_acl_access") {
+        patch.has_posix_acl_access = true;
+        patch.posix_acl_access = v;
+      } else if (k == "system.posix_acl_default") {
+        patch.has_posix_acl_default = true;
+        patch.posix_acl_default = v;
+      } else {
+        patch.set_user_xattrs[k] = v;
+      }
+    }
+    for (const auto &rm : delta.xattr_removes) {
+      if (rm == "system.posix_acl_access") {
+        patch.has_posix_acl_access = true;
+        patch.posix_acl_access.clear();
+      } else if (rm == "system.posix_acl_default") {
+        patch.has_posix_acl_default = true;
+        patch.posix_acl_default.clear();
+      } else {
+        // P64 (G63-P0-13): Forward security.capability removals cleanly to S3
+        // update_metadata() (with ignore_missing_xattr_removes = true) so write/
+        // chown/truncate reliably clear persisted Linux file capabilities!
+        patch.remove_user_xattrs.push_back(rm);
+      }
+    }
+
+    DriveItem updated;
+    r = api_->update_metadata(target_item, patch, &updated);
+    if (r == -ESTALE && stale_try == 0) {
+      shared_->id_cache->erase(norm);
+      if (target_norm != norm) shared_->id_cache->erase(target_norm);
       continue;
-    } else {
-      patch.remove_user_xattrs.push_back(rm);
     }
+    if (r == -EOPNOTSUPP && delta.has_times && delta.mtime_ms >= 0) {
+      return flush_times_sync(norm, delta.mtime_ms);
+    }
+    if (r < 0) return r;
+    propagate_hardlink_meta_cache(target_norm, norm, updated);
+    return 0;
   }
-
-  DriveItem updated;
-  r = api_->update_metadata(target_item, patch, &updated);
-  if (r == -EOPNOTSUPP && delta.has_times) {
-    return flush_times_sync(norm, delta.mtime_ms);
-  }
-  if (r < 0) return r;
-  propagate_hardlink_meta_cache(target_norm, norm, updated);
-  return 0;
+  return -ESTALE;
 }
 
 int CloudDriveStore::batch_set_meta(std::string_view path,
                                     const BatchMetaUpdate &upd) {
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) {
+    return -EROFS;
+  }
   if (api_->provider() != Provider::kS3) return -ENOSYS;
   std::string norm = canonicalize_path(path);
-  if (norm == "/") return 0;
+  if (norm == "/" && !has_bucket_prefix()) return -EOPNOTSUPP;
   shared_->create_baseline.invalidate(norm);
 
   FullMetaDelta delta;
@@ -1787,8 +2130,16 @@ int CloudDriveStore::batch_set_meta(std::string_view path,
     DriveItem existing;
     int r = resolve_path(norm, &existing);
     if (r < 0) return r;
-    const uid_t fallback_uid = ::geteuid();
-    const gid_t fallback_gid = ::getegid();
+    // P75 (G71-P1-03): Honor configured mount default_uid/default_gid instead
+    // of raw geteuid()/getegid().
+    const uid_t fallback_uid =
+        shared_->config.has_default_uid
+            ? static_cast<uid_t>(shared_->config.default_uid)
+            : ::geteuid();
+    const gid_t fallback_gid =
+        shared_->config.has_default_gid
+            ? static_cast<gid_t>(shared_->config.default_gid)
+            : ::getegid();
     delta.has_owner = true;
     delta.uid = (upd.owner_flags & kSetUid)
                     ? upd.uid
@@ -1818,10 +2169,12 @@ int CloudDriveStore::batch_set_meta(std::string_view path,
 }
 
 int CloudDriveStore::set_permission(std::string_view path, mode_t mode) {
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) {
+    return -EROFS;
+  }
   if (api_->provider() != Provider::kS3) return -ENOSYS;
   std::string norm = canonicalize_path(path);
-  if (norm == "/") return 0;
+  if (norm == "/" && !has_bucket_prefix()) return -EOPNOTSUPP;
   shared_->create_baseline.invalidate(norm);
   if (shared_->config.async_meta_writeback) {
     shared_->ensure_meta_writeback_started();
@@ -1853,18 +2206,26 @@ int CloudDriveStore::set_permission(std::string_view path, mode_t mode) {
 
 int CloudDriveStore::set_owner(std::string_view path, uid_t uid, gid_t gid,
                                int to_set) {
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) {
+    return -EROFS;
+  }
   if (api_->provider() != Provider::kS3) return -ENOSYS;
   std::string norm = canonicalize_path(path);
-  if (norm == "/") return 0;
+  if (norm == "/" && !has_bucket_prefix()) return -EOPNOTSUPP;
   shared_->create_baseline.invalidate(norm);
   DriveItem existing;
   int r = resolve_path(norm, &existing);
   if (r < 0) return r;
-  // P33-3: Never fabricate uid=0 (root) on chgrp-only when has_posix_uid is
-  // false; preserve mount default uid/gid for any unset component.
-  const uid_t fallback_uid = ::geteuid();
-  const gid_t fallback_gid = ::getegid();
+  // P33-3 + P75 (G71-P1-03): Never fabricate uid=0 (root) on chgrp-only when
+  // has_posix_uid is false; honor configured mount default_uid/default_gid.
+  const uid_t fallback_uid =
+      shared_->config.has_default_uid
+          ? static_cast<uid_t>(shared_->config.default_uid)
+          : ::geteuid();
+  const gid_t fallback_gid =
+      shared_->config.has_default_gid
+          ? static_cast<gid_t>(shared_->config.default_gid)
+          : ::getegid();
   uid_t eff_uid = (to_set & kSetUid)
                       ? uid
                       : (existing.has_posix_uid ? existing.posix_uid
@@ -2013,7 +2374,8 @@ void CloudDriveStore::propagate_hardlink_meta_cache(
     }
     if (newer.has_mode) {
       dst->has_posix_mode = true;
-      dst->posix_mode = static_cast<uint32_t>(newer.mode & 07777U);
+      dst->posix_mode =
+          (dst->posix_mode & S_IFMT) | static_cast<uint32_t>(newer.mode & 07777U);
     }
     if (newer.has_owner) {
       dst->has_posix_uid = true;
@@ -2130,9 +2492,9 @@ void CloudDriveStore::sync_hardlink_peers_after_write(
   }
 }
 
-void CloudDriveStore::refresh_hardlink_group_metadata(
+bool CloudDriveStore::refresh_hardlink_group_metadata(
     const std::string &group_id, const std::vector<std::string> &peers) {
-  if (!api_ || peers.empty()) return;
+  if (!api_ || peers.empty()) return true;
   // Empty group_id signals stripping hardlink headers on a lone survivor.
   const std::vector<std::string> eff_refs =
       group_id.empty() ? std::vector<std::string>{} : peers;
@@ -2145,12 +2507,14 @@ void CloudDriveStore::refresh_hardlink_group_metadata(
   bool have_anchor_item =
       use_anchor_alias && !anchor_path.empty() &&
       resolve_path(anchor_path, &anchor_item) == 0 && !anchor_item.is_dir;
+  bool all_ok = true;
   for (const auto &peer : peers) {
     std::string_view p_sv, n_sv;
     split_path(peer, &p_sv, &n_sv);
     if (n_sv.empty()) continue;
     DriveItem dp_item;
     if (resolve_path(std::string(p_sv), &dp_item) != 0 || !dp_item.is_dir) {
+      all_ok = false;
       continue;
     }
     DriveItem src_for_retag;
@@ -2161,6 +2525,7 @@ void CloudDriveStore::refresh_hardlink_group_metadata(
       src_for_retag = anchor_item;
     } else {
       if (resolve_path(peer, &src_for_retag) != 0 || src_for_retag.is_dir) {
+        all_ok = false;
         continue;
       }
       if (peer == anchor_path || group_id.empty()) {
@@ -2175,14 +2540,17 @@ void CloudDriveStore::refresh_hardlink_group_metadata(
                               group_id, eff_refs, &retagged) == 0) {
       shared_->create_baseline.invalidate(peer);
       shared_->id_cache->put(peer, retagged);
+    } else {
+      all_ok = false;
     }
   }
+  return all_ok;
 }
 
 int CloudDriveStore::create_hardlink(std::string_view src_path,
                                      std::string_view dst_path,
                                      uint32_t *nlink_out) {
-  if (shared_->config.trashed_only || is_offline()) return -EROFS;
+  if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string src_norm = canonicalize_path(src_path);
   std::string dst_norm = canonicalize_path(dst_path);
   if (src_norm == "/" || dst_norm == "/") return -EPERM;
@@ -2225,22 +2593,59 @@ int CloudDriveStore::create_hardlink(std::string_view src_path,
   if (r < 0) return r;
   if (!dp_item.is_dir) return -ENOTDIR;
 
+  // P57 (N-P0-07) + P64 (G63-P0-15): Avoid nested GroupLockManager lock-order
+  // inversion ("path:..." -> "hl-...") by registering under pre_lock_key and
+  // releasing pre_lock_key before acquiring a newly minted group_id lock (or
+  // reusing pre_hl_guard when already in that group), passing real
+  // existing_xattr_wire_bytes, and always closing hl_wal_tx on rollback!
+  size_t existing_xattr_wire_bytes = 0;
+  for (const auto &[xk, xv] : anchor_src_item.user_xattrs) {
+    existing_xattr_wire_bytes += xk.size() + xv.size() + 32;
+  }
   std::string group_id;
   std::vector<std::string> refs;
-  r = shared_->hardlinks.register_link(link_src_norm, dst_norm, &group_id, &refs);
-  shared_->single_link_evidence.invalidate(src_norm);
-  shared_->single_link_evidence.invalidate(link_src_norm);
-  shared_->single_link_evidence.invalidate(dst_norm);
-  shared_->create_baseline.invalidate(src_norm);
-  shared_->create_baseline.invalidate(dst_norm);
-  if (r < 0) return r;
+  GroupLockManager::ScopedGroupLocks hl_guard;
+  bool have_hl_guard = false;
+  {
+    std::string existing_gid = shared_->hardlinks.group_id_for(link_src_norm);
+    std::string pre_lock_key =
+        existing_gid.empty() ? ("path:" + link_src_norm) : existing_gid;
+    auto pre_hl_guard = shared_->hardlinks.group_locks().acquire({pre_lock_key});
+    r = shared_->hardlinks.register_link(link_src_norm, dst_norm, &group_id,
+                                         &refs, nullptr,
+                                         existing_xattr_wire_bytes);
+    shared_->single_link_evidence.invalidate(src_norm);
+    shared_->single_link_evidence.invalidate(link_src_norm);
+    shared_->single_link_evidence.invalidate(dst_norm);
+    shared_->create_baseline.invalidate(src_norm);
+    shared_->create_baseline.invalidate(dst_norm);
+    if (r < 0) return r;
+    if (group_id == pre_lock_key) {
+      hl_guard = std::move(pre_hl_guard);
+      have_hl_guard = true;
+    }
+  }
+  if (!have_hl_guard) {
+    hl_guard = shared_->hardlinks.group_locks().acquire({group_id});
+  }
+  const uint64_t hl_upload_gen =
+      shared_->hardlinks.upload_meta_mutex().begin_upload(link_src_norm);
+  DEFER({
+    shared_->hardlinks.upload_meta_mutex().end_upload(link_src_norm);
+  });
+  (void)hl_upload_gen;
 
-  auto hl_guard = shared_->hardlinks.group_locks().acquire({group_id});
   uint64_t hl_wal_tx = 0;
+  bool hl_wal_committed = false;
   if (shared_->op_log) {
     hl_wal_tx = shared_->op_log->begin_op(
         CrashSafeOpLog::OpKind::kHardlinkSync, link_src_norm, dst_norm);
   }
+  DEFER({
+    if (hl_wal_tx > 0 && !hl_wal_committed && shared_->op_log) {
+      (void)shared_->op_log->commit_op(hl_wal_tx);
+    }
+  });
   DriveItem dst_item;
   r = api_->create_hardlink(anchor_src_item, dp_item.effective_id(), dn_sv,
                             group_id, refs, &dst_item,
@@ -2251,15 +2656,12 @@ int CloudDriveStore::create_hardlink(std::string_view src_path,
     return r;
   }
   shared_->id_cache->put(dst_norm, dst_item);
-  if (hl_wal_tx > 0 && shared_->op_log) {
-    if (shared_->op_log->commit_op(hl_wal_tx)) {
-      shared_->oplog_committed_total.fetch_add(1, std::memory_order_relaxed);
-    }
-  }
 
-  // Best-effort re-tag existing peers (including src anchor) with updated
-  // hardlink_group & refs so a cold restart followed by stat() on ANY alias
-  // lazily restores the complete hardlink group.
+  // Re-tag existing peers (including src anchor) with updated hardlink_group &
+  // refs so cold restart followed by stat() on ANY alias restores the full
+  // hardlink group. P57 (N-P0-07): In anchor-alias mode, if re-tagging the
+  // anchor itself fails, rollback the newly created alias so no orphan alias
+  // can exist without anchor group metadata!
   const bool use_anchor_alias = shared_->config.s3_hardlink_anchor_alias;
   std::string anchor_path =
       use_anchor_alias ? shared_->hardlinks.anchor_for_group(group_id)
@@ -2268,6 +2670,7 @@ int CloudDriveStore::create_hardlink(std::string_view src_path,
   bool have_anchor_item =
       use_anchor_alias && !anchor_path.empty() &&
       resolve_path(anchor_path, &anchor_item) == 0 && !anchor_item.is_dir;
+  int anchor_retag_err = 0;
   for (const auto &peer : refs) {
     if (peer == dst_norm) continue;
     std::string_view pp_sv, pn_sv;
@@ -2275,6 +2678,7 @@ int CloudDriveStore::create_hardlink(std::string_view src_path,
     if (pn_sv.empty()) continue;
     DriveItem pp_item;
     if (resolve_path(std::string(pp_sv), &pp_item) != 0 || !pp_item.is_dir) {
+      if (use_anchor_alias && peer == anchor_path) anchor_retag_err = -EIO;
       continue;
     }
     DriveItem src_for_retag;
@@ -2282,6 +2686,7 @@ int CloudDriveStore::create_hardlink(std::string_view src_path,
       src_for_retag = anchor_item;
     } else {
       if (resolve_path(peer, &src_for_retag) != 0 || src_for_retag.is_dir) {
+        if (use_anchor_alias && peer == anchor_path) anchor_retag_err = -EIO;
         continue;
       }
       if (peer == anchor_path) {
@@ -2290,10 +2695,28 @@ int CloudDriveStore::create_hardlink(std::string_view src_path,
       }
     }
     DriveItem retagged;
-    if (api_->create_hardlink(src_for_retag, pp_item.effective_id(), pn_sv,
-                              group_id, refs, &retagged) == 0) {
+    int rtr = api_->create_hardlink(src_for_retag, pp_item.effective_id(), pn_sv,
+                                    group_id, refs, &retagged);
+    if (rtr == 0) {
       shared_->create_baseline.invalidate(peer);
       shared_->id_cache->put(peer, retagged);
+    } else if (use_anchor_alias && peer == anchor_path) {
+      anchor_retag_err = rtr;
+    }
+  }
+  if (anchor_retag_err < 0) {
+    LOG_ERROR("create_hardlink: anchor re-tag failed for ` (err=`); rolling "
+              "back alias `",
+              anchor_path, anchor_retag_err, dst_norm);
+    (void)api_->remove(dst_item);
+    shared_->id_cache->erase(dst_norm);
+    (void)shared_->hardlinks.unregister_path(dst_norm);
+    return anchor_retag_err;
+  }
+  if (hl_wal_tx > 0 && shared_->op_log) {
+    if (shared_->op_log->commit_op(hl_wal_tx)) {
+      hl_wal_committed = true;
+      shared_->oplog_committed_total.fetch_add(1, std::memory_order_relaxed);
     }
   }
 

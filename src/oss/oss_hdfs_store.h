@@ -18,6 +18,9 @@
 
 #include <fcntl.h>
 
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -48,6 +51,9 @@ class OssHdfsStore : public IObjStore {
 
   const ObjStoreOptions &get_options() const override {
     return opts_;
+  }
+  bool has_bucket_prefix() const override {
+    return !opts_.prefix.empty();
   }
 
   int head_object(std::string_view path, ObjHeaderMeta &meta) override {
@@ -167,10 +173,23 @@ class OssHdfsStore : public IObjStore {
   int do_mkdir(std::string_view path, mode_t mode);
   int do_create_file(std::string_view path, mode_t mode);
 
+  // G71-P0-10: Immutable ref-counted owner of `(JdoOptions_t, JdoStore_t)` so
+  // concurrent RPCs and open `OssHdfsRawObjHandle`s stay safe across live STS
+  // credential rotations without UAF.
+  struct JdoStoreHolder {
+    JdoOptions_t opts = nullptr;
+    JdoStore_t store = nullptr;
+    JdoStoreHolder() = default;
+    JdoStoreHolder(JdoOptions_t o, JdoStore_t s) : opts(o), store(s) {}
+    ~JdoStoreHolder();
+    JdoStoreHolder(const JdoStoreHolder &) = delete;
+    JdoStoreHolder &operator=(const JdoStoreHolder &) = delete;
+  };
+
   class OssHdfsRawObjHandle : public RawObjHandle {
    public:
-    OssHdfsRawObjHandle(JdoStore_t store, JdoIOContext_t io_ctx,
-                        std::string uri);
+    OssHdfsRawObjHandle(std::shared_ptr<JdoStoreHolder> store_holder,
+                        JdoIOContext_t io_ctx, std::string uri);
     ~OssHdfsRawObjHandle() override;
 
     ssize_t read(std::string_view path, void *buffer, size_t length) override;
@@ -186,26 +205,31 @@ class OssHdfsStore : public IObjStore {
     int fallocate(std::string_view path, off_t offset, off_t length) override;
 
    private:
-    JdoStore_t store_;
+    std::shared_ptr<JdoStoreHolder> store_holder_;
     JdoIOContext_t io_ctx_ = nullptr;
     std::string uri_;
     bool closed_ = false;
   };
 
-  int init_jindosdk();
-  void rebuild_store(const char *key, const char *key_secret);
-  void apply_sdk_options();
-  void set_sdk_option(const std::string &key, const std::string &val);
-  void load_sdk_config_file(const std::string &path);
+  int init_jindosdk(JdoStore_t store);
+  std::shared_ptr<JdoStoreHolder> build_store_holder(
+      const char *key, const char *key_secret,
+      const char *security_token = nullptr);
+  std::shared_ptr<JdoStoreHolder> acquire_store_holder() const;
+  void apply_sdk_options(JdoOptions_t target_opts);
+  void set_sdk_option(JdoOptions_t target_opts, const std::string &key,
+                      const std::string &val);
+  void load_sdk_config_file(JdoOptions_t target_opts, const std::string &path);
 
   int do_list_dir(std::string_view path, ObjectList &results, bool recursive,
                   int max_keys = 0, std::string *marker = nullptr);
 
   ObjStoreOptions opts_;
-  JdoOptions_t jdo_opts_ = nullptr;
-  JdoStore_t jdo_store_ = nullptr;
+  std::string clean_endpoint_;
+  std::shared_ptr<JdoStoreHolder> jdo_holder_;
   std::string uri_;
-  bool sdk_initialized_ = false;
+  std::atomic<bool> sdk_initialized_{false};
+  mutable std::mutex cred_mu_;
 };
 
 IObjStore *new_oss_hdfs_store(const char *key, const char *key_secret,

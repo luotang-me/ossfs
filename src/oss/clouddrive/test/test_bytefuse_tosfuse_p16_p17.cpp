@@ -875,10 +875,10 @@ TEST(ByteFuseTosFuseP16Test, S3SseRecoveryAndWritableUserXattrs) {
   EXPECT_EQ(updated.user_xattrs["user.owner_team"], "storage/core");
   EXPECT_EQ(updated.user_xattrs["user.tag"], "hello world");
 
-  // Exceeding 8 KiB wire-header budget must fail cleanly with -ENOSPC.
+  // Exceeding 8 KiB wire-header budget must fail cleanly with -E2BIG (P64 G63-P0-13).
   clouddrive::DriveMetadataPatch huge;
   huge.set_user_xattrs["user.oversize"] = std::string(9000, 'x');
-  EXPECT_EQ(api->update_metadata(updated, huge, &updated), -ENOSPC);
+  EXPECT_EQ(api->update_metadata(updated, huge, &updated), -E2BIG);
 
   ::unlink(key_file.c_str());
 }

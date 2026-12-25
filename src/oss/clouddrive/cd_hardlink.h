@@ -434,7 +434,8 @@ class HardlinkRegistry {
   int register_link(const std::string &src_path, const std::string &dst_path,
                     std::string *group_id_out,
                     std::vector<std::string> *refs_out,
-                    std::string *anchor_path_out = nullptr) {
+                    std::string *anchor_path_out = nullptr,
+                    size_t existing_xattr_wire_bytes = 0) {
     std::lock_guard<std::mutex> lk(mu_);
     std::string gid;
     auto git = path_to_group_.find(src_path);
@@ -451,7 +452,8 @@ class HardlinkRegistry {
     auto &gs = groups_[gid];
     if (gs.anchor_path.empty()) gs.anchor_path = src_path;
     if (std::find(gs.refs.begin(), gs.refs.end(), dst_path) == gs.refs.end()) {
-      if (!validate_metadata_growth(gs.refs, dst_path)) {
+      if (!validate_metadata_growth(gs.refs, dst_path,
+                                    existing_xattr_wire_bytes)) {
         return -EMLINK;
       }
       gs.refs.push_back(dst_path);

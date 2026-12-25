@@ -2004,7 +2004,8 @@ ssize_t GoogleDriveApi::download(const DriveItem &item, uint64_t offset,
   uint64_t drift_total = 0;
   std::string bad_reason;
   int vr = validate_range_response(resp, offset, size, item.size, &drift_total,
-                                   &bad_reason);
+                                   &bad_reason,
+                                   /*require_content_range_on_206=*/false);
   if (vr < 0) {
     LOG_ERROR("gdrive invalid Range response for `: ` (status=`, off=`, len=`)",
               item.effective_id(), bad_reason, resp.status, offset, size);

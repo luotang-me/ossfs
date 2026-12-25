@@ -35,9 +35,11 @@
 #include <thread>
 
 #include "common/cgroup_mem.h"
+#include "common/disk_probe.h"
 #include "common/fuse.h"
 #include "common/macros.h"
 #include "common/posix_acl_inherit.h"
+#include "common/posix_lock_manager.h"
 #include "common/utils.h"
 #include "disk_cache.h"
 #include "error_codes.h"
@@ -97,6 +99,19 @@ int OssFs::lookup_try_local_attr_cache(
         // staged_inodes_cache_->insert()).
         increment_inode_lookupcnt(child_inode, parent_inode->nodeid, name);
         child_inode->fill_statbuf(stbuf);
+        if (child_inode->is_dir()) {
+          struct timespec ryow_mt {};
+          bool ryow_explicit = false;
+          if (sub_->parent_meta_coalescer_.peek_ryow_mtime(
+                  full_path, &ryow_mt, &ryow_explicit)) {
+            stbuf->st_mtim = ryow_mt;
+            if (!ryow_explicit &&
+                VersionedAttrCacheCoordinator::compare_timespec(
+                    ryow_mt, stbuf->st_ctim) > 0) {
+              stbuf->st_ctim = ryow_mt;
+            }
+          }
+        }
         return 0;
       }
 
@@ -195,27 +210,66 @@ int OssFs::lookup_update_local_cache(
         if (r == -ENOENT) {
           if (old_attr == child_inode->attr &&
               old_etag.equals(get_inode_etag(child_inode))) {
-            if (child_inode->is_dir() && options_.allow_rename_dir &&
-                options_.allow_mark_dir_stale_recursively &&
-                !static_cast<DirInode *>(child_inode)->is_dir_empty()) {
-              if (!acquire_write_path_lock) {
-                return -E_WRITE_PATH_NEEDED;
+            // P64 (G63-P0-15) / G71-P0-09: For a shared hardlink Inode (file
+            // or symlink) whose alias got confirmed -ENOENT, detach ONLY the
+            // dead alias binding (or promote a surviving alias if primary
+            // vanished) instead of marking the shared Inode stale for all
+            // surviving hardlinks!
+            bool handled_hardlink_detach = false;
+            if (child_inode->is_file() || child_inode->is_symlink()) {
+              std::lock_guard<std::mutex> ml(inodes_map_lck_);
+              if (parent_inode->has_alias_child(name, child_inode)) {
+                parent_inode->erase_alias_child(name, child_inode);
+                auto &als = child_inode->hardlink_aliases;
+                als.erase(std::remove_if(als.begin(), als.end(),
+                                         [&](const auto &p) {
+                                           return p.first ==
+                                                      parent_inode->nodeid &&
+                                                  p.second == name;
+                                         }),
+                          als.end());
+                if (child_inode->cached_nlink > 1) child_inode->cached_nlink--;
+                handled_hardlink_detach = true;
+              } else if (!child_inode->hardlink_aliases.empty()) {
+                parent_inode->erase_child_node(name, child_inode->nodeid);
+                bool promoted = false;
+                while (!child_inode->hardlink_aliases.empty() && !promoted) {
+                  auto next_al = child_inode->hardlink_aliases.front();
+                  child_inode->hardlink_aliases.erase(
+                      child_inode->hardlink_aliases.begin());
+                  auto pit = global_inodes_map_.find(next_al.first);
+                  if (pit != global_inodes_map_.end() && pit->second &&
+                      pit->second->is_dir()) {
+                    auto *alt_dir = static_cast<DirInode *>(pit->second);
+                    alt_dir->erase_alias_child(next_al.second, child_inode);
+                    child_inode->parent_nodeid = next_al.first;
+                    child_inode->parent = alt_dir;
+                    child_inode->name = next_al.second;
+                    child_inode->attr_time = 0;
+                    alt_dir->add_child_node_directly(child_inode);
+                    promoted = true;
+                  }
+                }
+                if (child_inode->cached_nlink > 1) child_inode->cached_nlink--;
+                handled_hardlink_detach = promoted;
               }
-              // acquire_write_path_lock == true
-              // We need to make sure the write path lock is held in the case of
-              // dir.
-              if (wlocked_inode) {
-                RELEASE_ASSERT(wlocked_inode == child_inode);
-                mark_inode_stale_if_needed(child_inode, true);
-                LOG_DEBUG("mark inode stale recursively for dir `:` `",
-                          parent_inode->nodeid, name, full_path);
+            }
+            if (!handled_hardlink_detach) {
+              if (child_inode->is_dir() && options_.allow_rename_dir &&
+                  options_.allow_mark_dir_stale_recursively &&
+                  !static_cast<DirInode *>(child_inode)->is_dir_empty()) {
+                if (!acquire_write_path_lock) {
+                  return -E_WRITE_PATH_NEEDED;
+                }
+                if (wlocked_inode) {
+                  RELEASE_ASSERT(wlocked_inode == child_inode);
+                  mark_inode_stale_if_needed(child_inode, true);
+                  LOG_DEBUG("mark inode stale recursively for dir `:` `",
+                            parent_inode->nodeid, name, full_path);
+                }
               } else {
-                // Do nothing. This means that the child inode is newly
-                // created after we get the path lock, so we can just ignore
-                // this new inode!!!
+                mark_inode_stale_if_needed(child_inode, false /*no effect*/);
               }
-            } else {
-              mark_inode_stale_if_needed(child_inode, false /*no effect*/);
             }
           }
 
@@ -289,12 +343,44 @@ int OssFs::lookup_update_local_cache(
   return -E_CONTINUE_LOOKUP;
 }
 
-bool OssFs::reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
-                                 NodeBudgetReservation *res_out) {
+bool OssFs::reserve_inode_budget(
+    NodeAdmissionClass cls, size_t name_len, NodeBudgetReservation *res_out,
+    std::unique_lock<std::shared_mutex> *held_parent_lock,
+    bool *parent_relocked_out, bool allow_wait) {
+  if (parent_relocked_out) *parent_relocked_out = false;
   const uint64_t est = sizeof(FileInode) + name_len + 64;
-  if (NodeTableBudget::global().reserve_pending(1, est, cls, res_out)) {
+  // P65 (G63-P0-27): Route per-mount admission through NodeTableBudget::Account
+  // for >=90% soft fair-share isolation and lock-free unmount drain gate.
+  if (sub_->node_budget_account_.reserve_pending(1, est, cls, res_out)) {
     return true;
   }
+  if (!allow_wait) {
+    if (fuse_se_ != nullptr || has_virtio_notify_transport()) {
+      enqueue_async_prune_kernel_inodes(64);
+    }
+    (void)sub_->node_admission_queue_.on_capacity_released();
+    return sub_->node_budget_account_.reserve_pending(1, est, cls, res_out);
+  }
+  // P49 (P0-A02) + P65 (G63-P0-27): Only drop & park when caller supplied
+  // `held_parent_lock` (never block indefinitely while holding opaque outer
+  // path locks). If no lock was supplied, perform a single non-blocking prune
+  // + immediate retry instead of spinning 50ms under an outer path lock.
+  const bool dropped_lock =
+      (held_parent_lock != nullptr && held_parent_lock->owns_lock());
+  if (!dropped_lock) {
+    if (fuse_se_ != nullptr || has_virtio_notify_transport()) {
+      enqueue_async_prune_kernel_inodes(64);
+    }
+    (void)sub_->node_admission_queue_.on_capacity_released();
+    return sub_->node_budget_account_.reserve_pending(1, est, cls, res_out);
+  }
+  held_parent_lock->unlock();
+  if (parent_relocked_out) *parent_relocked_out = true;
+  DEFER({
+    if (dropped_lock && !held_parent_lock->owns_lock()) {
+      held_parent_lock->lock();
+    }
+  });
   // P21 (P1-3) + P38-6: Event-driven CV wakeup on NodeAdmissionQueue (replaces
   // busy 2ms polling loops) with async kernel inode pruning.
   struct WaitState {
@@ -369,14 +455,15 @@ bool OssFs::reserve_inode_budget(NodeAdmissionClass cls, size_t name_len,
 }
 
 // With parent's wlock held outside.
-int OssFs::lookup_create_new_inode(DirInode *parent_inode,
-                                   std::string_view name,
-                                   const CompactEtag &remote_etag,
-                                   const uint64_t allocated_nodeid,
-                                   struct stat *stbuf, time_t *attr_time) {
+int OssFs::lookup_create_new_inode(
+    DirInode *parent_inode, std::string_view name,
+    const CompactEtag &remote_etag, const uint64_t allocated_nodeid,
+    struct stat *stbuf, time_t *attr_time,
+    std::unique_lock<std::shared_mutex> *held_parent_lock) {
   NodeBudgetReservation budget_res;
+  bool parent_relocked = false;
   if (!reserve_inode_budget(NodeAdmissionClass::kOrdinary, name.size(),
-                            &budget_res)) {
+                            &budget_res, held_parent_lock, &parent_relocked)) {
     LOG_WARN("NodeTableBudget exhausted on lookup ` (ordinary ceiling)", name);
     return -ENOMEM;
   }
@@ -385,6 +472,19 @@ int OssFs::lookup_create_new_inode(DirInode *parent_inode,
       NodeTableBudget::global().cancel_pending(&budget_res);
     }
   });
+  if (parent_relocked) {
+    if (parent_inode->is_stale) return -ESTALE;
+    if (Inode *race_child = parent_inode->find_child_node(name)) {
+      std::unique_lock<std::shared_mutex> cl(race_child->inode_lock);
+      if (!race_child->is_stale) {
+        increment_inode_lookupcnt(race_child, parent_inode->nodeid, name);
+        race_child->fill_statbuf(stbuf);
+        return 0;
+      }
+      std::lock_guard<std::mutex> l(inodes_map_lck_);
+      parent_inode->erase_child_node(name, race_child->nodeid);
+    }
+  }
   bool is_dir = S_ISDIR(stbuf->st_mode);
   if (is_dir && get_backend_type() == IObjStore::StorageBackend::kOSS) {
     // OSS SDK returns epoch 0 for dir mtime. Use current time instead.
@@ -473,7 +573,7 @@ int OssFs::lookup_with_inode_ref(DirInode *parent_inode, std::string_view name,
   uint64_t allocated_nodeid =
       lookup_from_staged_cache ? stbuf->st_ino : allocate_nodeid();
   return lookup_create_new_inode(parent_inode, name, remote_etag,
-                                 allocated_nodeid, stbuf, &attr_time);
+                                 allocated_nodeid, stbuf, &attr_time, &pl);
 }
 
 // With inode's wlock held outside.
@@ -491,7 +591,8 @@ void OssFs::increment_inode_lookupcnt(Inode *inode, uint64_t parent_nodeid,
 int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
                            uint64_t *nodeid, struct stat *stbuf, void **fh,
                            InodeType type, std::string_view link, mode_t mode,
-                           uid_t uid, gid_t gid) {
+                           uid_t uid, gid_t gid, mode_t umask,
+                           bool apply_umask_if_no_acl) {
   GET_INODE_REF_AND_LOCK_PATH_IF_NEEDED_WITH_RET(parent);
   if (name.size() > kOssfsMaxFileNameLength) return -ENAMETOOLONG;
 
@@ -503,10 +604,56 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
   std::unique_lock<std::shared_mutex> pwl(parent_inode->inode_lock);
   if (parent_inode->is_stale) return -ESTALE;
 
+  // P49 (P0-A08): POSIX open(O_CREAT) without O_EXCL on an already-existing
+  // regular file MUST open the existing file rather than failing with -EEXIST.
+  auto fallback_open_existing = [&]() -> int {
+    if ((flags & O_EXCL) != 0 || type != InodeType::kFile || fh == nullptr) {
+      return -EEXIST;
+    }
+    if (pwl.owns_lock()) pwl.unlock();
+    uint64_t existing_nid = 0;
+    struct stat existing_st {};
+    int lr = lookup(parent, name, &existing_nid, &existing_st);
+    if (lr < 0) return lr;
+    if (S_ISDIR(existing_st.st_mode)) {
+      forget(existing_nid, 1);
+      return -EISDIR;
+    }
+    if (S_ISLNK(existing_st.st_mode)) {
+      forget(existing_nid, 1);
+      return -ELOOP;
+    }
+    const int open_flags = flags & ~(O_CREAT | O_EXCL);
+    bool dummy_keep_page_cache = false;
+    int orr = open(existing_nid, open_flags, fh, &dummy_keep_page_cache);
+    if (orr < 0) {
+      forget(existing_nid, 1);
+      return orr;
+    }
+    // P64 (G63-P0-20): Refresh *stbuf AFTER open() so O_TRUNC reports size=0
+    // instead of the stale pre-open st_size!
+    if ((open_flags & O_TRUNC) != 0) {
+      struct stat post_st {};
+      if (getattr(existing_nid, &post_st) == 0) {
+        existing_st = post_st;
+      } else {
+        existing_st.st_size = 0;
+        existing_st.st_blocks = 0;
+      }
+    }
+    if (nodeid) *nodeid = existing_nid;
+    if (stbuf) *stbuf = existing_st;
+    return 0;
+  };
+
   Inode *child = parent_inode->find_child_node(name);
   if (child != nullptr) {
     std::shared_lock<std::shared_mutex> crl(child->inode_lock);
     if (!(child->is_stale)) {
+      crl.unlock();
+      if ((flags & O_EXCL) == 0 && type == InodeType::kFile && fh != nullptr) {
+        return fallback_open_existing();
+      }
       LOG_ERROR("fail to create a new inode. nodeid `, ` already exists",
                 child->nodeid, name);
       return -EEXIST;
@@ -533,13 +680,13 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
                full_path);
     }
 
-    if (exists_in_staged_cache(parent, name)) return -EEXIST;
+    if (exists_in_staged_cache(parent, name)) return fallback_open_existing();
 
     // Not exists at local, or is expired.
     struct stat st;
     r = stat_remote(full_path, &st, nullptr);
     if (r == 0) {
-      return -EEXIST;
+      return fallback_open_existing();
     } else if (r != -ENOENT) {
       LOG_ERROR("fail to stat from cloud, path ` with error `", full_path, r);
       return r;
@@ -553,11 +700,12 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
               total_create_cnt_.load(),
               NegativeCache::create_cache_hit_cnt_.load());
 
-  // P17 (P0-3): Enforce two-phase NodeTableBudget admission before allocating
-  // remote objects and inodes (90% ordinary ceiling; 10% reserved for readdir).
+  // P17 (P0-3) + P49 (P0-A02): Enforce two-phase NodeTableBudget admission
+  // without parking while holding `parent_inode->inode_lock` exclusively.
   NodeBudgetReservation budget_res;
+  bool parent_relocked = false;
   if (!reserve_inode_budget(NodeAdmissionClass::kOrdinary, name.size(),
-                            &budget_res)) {
+                            &budget_res, &pwl, &parent_relocked)) {
     LOG_WARN("NodeTableBudget exhausted on create ` (ordinary ceiling)", name);
     return -ENOMEM;
   }
@@ -566,6 +714,18 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
       NodeTableBudget::global().cancel_pending(&budget_res);
     }
   });
+  if (parent_relocked) {
+    if (parent_inode->is_stale) return -ESTALE;
+    if (Inode *race_child = parent_inode->find_child_node(name)) {
+      std::shared_lock<std::shared_mutex> crl(race_child->inode_lock);
+      if (!race_child->is_stale) {
+        crl.unlock();
+        return fallback_open_existing();
+      }
+      std::lock_guard<std::mutex> l(inodes_map_lck_);
+      parent_inode->erase_child_node(name, race_child->nodeid);
+    }
+  }
 
   // P18 (P1-1): POSIX.1e default ACL inheritance from parent directory on
   // CloudDrive S3 mode (system.posix_acl_default -> child access + dir default).
@@ -580,8 +740,10 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
     bool have_acl = (acl_res == XAttrCache::LookupResult::kHitValue);
     if (acl_res == XAttrCache::LookupResult::kMiss) {
       char acl_buf[2048];
+      // G71-P0-15: Always pass trailing slash on directory xattr lookups.
+      const std::string parent_xattr_path = add_backslash(ref.inode_path);
       int cr = PERFORM_BACKGROUND_OBJ_REQUEST(
-          this, try_get_cached_xattr, ref.inode_path,
+          this, try_get_cached_xattr, parent_xattr_path,
           "system.posix_acl_default", acl_buf, sizeof(acl_buf));
       if (cr > 0) {
         cached_acl.assign(acl_buf, static_cast<size_t>(cr));
@@ -591,7 +753,7 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
         // from S3 when local cache missed so default ACL inheritance survives
         // remounts, and cache negative result so subsequent creates cost 0 RPC.
         ssize_t gr = PERFORM_BACKGROUND_OBJ_REQUEST(
-            this, get_xattr, ref.inode_path, "system.posix_acl_default",
+            this, get_xattr, parent_xattr_path, "system.posix_acl_default",
             acl_buf, sizeof(acl_buf));
         const uint64_t xttl_ms =
             std::max<uint64_t>(options_.attr_timeout, 5ULL) * 1000ULL;
@@ -619,6 +781,20 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
       }
     }
   }
+  // P64 (G63-P0-20): POSIX.1e — apply ~umask ONLY when parent has NO default
+  // ACL! (When parent has a default ACL, POSIX forbids masking with umask.)
+  if (apply_umask_if_no_acl && inherited_access_acl.empty()) {
+    mode_t mask_to_apply = options_.has_umask ? options_.umask : umask;
+    mode = (mode & ~kPermMask) | ((mode & ~mask_to_apply) & kPermMask);
+  }
+  // P60 (N-P1-15): POSIX parent S_ISGID inheritance — children inherit parent's
+  // gid, and subdirectories also inherit the S_ISGID bit.
+  if (parent_inode && (parent_inode->get_mode() & S_ISGID)) {
+    gid = parent_inode->get_gid();
+    if (type == InodeType::kDir) {
+      mode |= S_ISGID;
+    }
+  }
 
   // P26 (P0-15): Sample creation timestamp BEFORE remote PUT (clamping
   // sub-second nsec to 0 on S3/CloudDrive integer-second mtime backends) so
@@ -631,6 +807,7 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
   }
 
   size_t file_size = 0;
+  bool immediate_file_created = false;
   if (type == InodeType::kDir) {
     iovec iov{nullptr, 0};
     uint64_t expected_crc64 = 0;
@@ -656,18 +833,34 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
     sub_->symlink_split_epochs_.end_write(full_path);
   } else {
     // kFile
-    if (fh == nullptr) {
-      // mknod: create empty file on backend immediately.
+    // P52 (P1-01): Immediately persist empty file on mknod (fh == nullptr) OR
+    // CloudDrive S3 open(O_CREAT|O_EXCL) / open(O_CREAT|O_RDONLY) so atomic
+    // creation visibility & O_RDONLY empty files never vanish without a write!
+    const bool need_immediate_put =
+        (fh == nullptr) ||
+        (is_cloud_drive_mode() &&
+         (((flags & O_EXCL) != 0) || ((flags & O_ACCMODE) == O_RDONLY)));
+    if (need_immediate_put) {
       iovec iov{nullptr, 0};
       uint64_t expected_crc64 = 0;
-      r = PERFORM_BACKGROUND_OBJ_REQUEST(this, put_object, full_path, &iov, 1,
-                                         &expected_crc64, mode & kPermMask);
+      // P64 (G63-P0-20): Send server-side If-None-Match: * via put_object_excl
+      // on O_CREAT|O_EXCL so concurrent creators cannot silently overwrite!
+      if ((flags & O_EXCL) != 0) {
+        r = PERFORM_BACKGROUND_OBJ_REQUEST(this, put_object_excl, full_path,
+                                           &iov, 1, &expected_crc64,
+                                           mode & kPermMask);
+      } else {
+        r = PERFORM_BACKGROUND_OBJ_REQUEST(this, put_object, full_path, &iov, 1,
+                                           &expected_crc64, mode & kPermMask);
+      }
       if (r < 0) {
-        LOG_ERROR("mknod: put_object failed, path `, r: `", full_path, r);
+        LOG_ERROR("create_internal: put_object failed, path `, r: `", full_path,
+                  r);
         return r;
       }
+      immediate_file_created = true;
     }
-    // creat (fh != nullptr): empty body, upload delayed to flush().
+    // Deferred creat (fh != nullptr, writable, non-O_EXCL): upload on flush().
   }
 
   Inode *child_inode;
@@ -675,25 +868,42 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
                                  now, type, false, parent, parent_inode,
                                  CompactEtag{}, mode & kPermMask, uid, gid);
 
-  // P26/P28 + P33-3 (TosFuse 79b946d43): Honor caller's umask-masked creation
-  // mode in CloudDrive mode — including explicit 0000 permissions!
+  // P26/P28 + P33-3 + P52 (P1-01): Honor caller's umask-masked creation mode
+  // AND persist caller uid/gid in CloudDrive mode.
   if (is_cloud_drive_mode() && !options_.escape_permission &&
       (type == InodeType::kFile || type == InodeType::kDir)) {
     const mode_t created_perm = mode & kPermMask;
     child_inode->ensure_posix_ext();
     child_inode->set_mode(Attribute::build_mode(type, created_perm));
-    if (type == InodeType::kFile && fh != nullptr) {
+    child_inode->set_uid(uid);
+    child_inode->set_gid(gid);
+    if (type == InodeType::kFile && fh != nullptr && !immediate_file_created) {
+      auto *cfi = static_cast<FileInode *>(child_inode);
       if (created_perm != 0644) {
-        static_cast<FileInode *>(child_inode)->has_pending_mode = true;
+        cfi->has_pending_mode = true;
       }
-    } else if ((type == InodeType::kDir && created_perm != 0755) ||
-               (type == InodeType::kFile && fh == nullptr &&
-                created_perm != 0644)) {
-      int pr = PERFORM_BACKGROUND_OBJ_REQUEST(this, set_permission, full_path,
-                                              created_perm);
-      if (pr < 0 && pr != -ENOSYS && pr != -ENOTSUP && pr != -EOPNOTSUPP) {
-        LOG_WARN("create_internal set_permission failed for `: `", full_path,
-                 pr);
+      if (uid != options_.uid || gid != options_.gid) {
+        cfi->has_pending_owner = true;
+        cfi->pending_owner_flags = IObjStore::kSetUid | IObjStore::kSetGid;
+      }
+    } else {
+      if ((type == InodeType::kDir && created_perm != 0755) ||
+          (type == InodeType::kFile && created_perm != 0644)) {
+        int pr = PERFORM_BACKGROUND_OBJ_REQUEST(this, set_permission, full_path,
+                                                created_perm);
+        if (pr < 0 && pr != -ENOSYS && pr != -ENOTSUP && pr != -EOPNOTSUPP) {
+          LOG_WARN("create_internal set_permission failed for `: `", full_path,
+                   pr);
+        }
+      }
+      if (uid != options_.uid || gid != options_.gid) {
+        int orr = PERFORM_BACKGROUND_OBJ_REQUEST(
+            this, set_owner, full_path, uid, gid,
+            IObjStore::kSetUid | IObjStore::kSetGid);
+        if (orr < 0 && orr != -ENOSYS && orr != -ENOTSUP &&
+            orr != -EOPNOTSUPP) {
+          LOG_WARN("create_internal set_owner failed for `: `", full_path, orr);
+        }
       }
     }
   }
@@ -703,9 +913,9 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
   if (type == InodeType::kFile) {
     FileInode *child_file_inode = static_cast<FileInode *>(child_inode);
     child_file_inode->posix_meta_hydrated = true;
-    // P24 (P1-11): Mark delayed-upload creat() files as pending_create until
-    // their first flush/commit persists the remote object.
-    if (fh != nullptr) {
+    // P24 (P1-11) + P52 (P1-01): Mark delayed-upload creat() files as
+    // pending_create only when remote PUT was deferred.
+    if (fh != nullptr && !immediate_file_created) {
       child_file_inode->pending_create = true;
     }
     // Attach shared inode BlockCache on creation so newly created files do not
@@ -776,6 +986,14 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
     uint64_t new_dir_ttl_ms =
         std::max<uint64_t>(options_.attr_timeout, 5ULL) * 1000ULL;
     static_cast<DirInode *>(child_inode)->name_cache.mark_empty(new_dir_ttl_ms);
+    // P52 (W20 / P1-11) / G71-P1-08: Track directory nlink deltas on native
+    // OSS & CloudDrive, marking fresh dirs authoritative (0 subdirs).
+    if (!ref.inode_path.empty()) {
+      sub_->dir_nlink_tracker_.adjust_subdir_delta(ref.inode_path, +1);
+    }
+    sub_->dir_nlink_tracker_.set_baseline_if_absent(full_path, 0);
+    static_cast<DirInode *>(child_inode)
+        ->nlink_tracker_authoritative.store(true, std::memory_order_release);
   }
 
   if (negative_cache_) negative_cache_->erase(full_path);
@@ -784,16 +1002,18 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
     child_inode->ensure_posix_ext();
     child_inode->set_mode(Attribute::build_mode(type, mode & kPermMask));
     if (stbuf) stbuf->st_mode = child_inode->get_mode();
-    // For regular files opened via creat(), the object may not exist remotely
-    // until flush; persist immediately for directories and mknod'd files, and
-    // always populate xattr_cache_ so immediate getxattr() observes inheritance.
-    if (type == InodeType::kDir || fh == nullptr) {
+    // P64 (G63-P0-20) / G71-P0-15: Persist inherited ACL immediately whenever
+    // the remote object already exists (directories with trailing `/`, mknod,
+    // OR immediate_file_created for O_CREAT|O_RDONLY / O_CREAT|O_EXCL).
+    if (type == InodeType::kDir || fh == nullptr || immediate_file_created) {
+      const std::string acl_path =
+          (type == InodeType::kDir) ? add_backslash(full_path) : full_path;
       (void)PERFORM_BACKGROUND_OBJ_REQUEST(
-          this, set_xattr, full_path, "system.posix_acl_access",
+          this, set_xattr, acl_path, "system.posix_acl_access",
           inherited_access_acl.data(), inherited_access_acl.size(), 0);
       if (!inherited_default_acl.empty()) {
         (void)PERFORM_BACKGROUND_OBJ_REQUEST(
-            this, set_xattr, full_path, "system.posix_acl_default",
+            this, set_xattr, acl_path, "system.posix_acl_default",
             inherited_default_acl.data(), inherited_default_acl.size(), 0);
       }
     } else if (type == InodeType::kFile) {
@@ -831,6 +1051,12 @@ int OssFs::get_one_list_results(std::string_view full_path,
                                 std::vector<ObjDirent> &results,
                                 std::string &marker) {
   results.clear();
+  // G71-P1-09: Isolate native OSS/HDFS directory listings via
+  // DirectoryRenamePool::ScopedReaddirSlot (CloudDrive S3 acquires its own
+  // slot inside S3Api::list_children to avoid nested slot self-deadlock).
+  clouddrive::DirectoryRenamePool::ScopedReaddirSlot rd_slot(
+      is_cloud_drive_mode() ? nullptr
+                            : &clouddrive::DirectoryRenamePool::global());
   return PERFORM_BACKGROUND_OBJ_REQUEST(this, list_dir, full_path, results,
                                         &marker);
 }
@@ -872,6 +1098,17 @@ void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
     if (child_inode != nullptr) {
       std::unique_lock<std::shared_mutex> cl(child_inode->inode_lock);
       if (child_inode->type != inode_type) {
+        // P52 (P1-11): FNS dir-over-file shadowing invariant — in flat S3/OSS
+        // namespaces where both `foo` and `foo/` coexist, NEVER let a file
+        // entry replace or mark stale an existing live directory!
+        if (!is_hdfs_mode() && child_inode->is_dir() &&
+            inode_type == InodeType::kFile && !child_inode->is_stale) {
+          if (dh->insert_pending_fill_nodeids(child_inode->nodeid)) {
+            increment_inode_lookupcnt(child_inode, parent_inode->nodeid,
+                                      oss_ent.name());
+          }
+          continue;
+        }
         LOG_ERROR("inode type changed for `:` from ` to `",
                   parent_inode->nodeid, oss_ent.name(),
                   Inode::inode_type_to_string(child_inode->type),
@@ -894,6 +1131,10 @@ void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
                !fi->hardlink_aliases.empty())) {
             suppress_list_attr = true;
           }
+        } else if (child_inode->is_symlink() && st.st_size == 0 &&
+                   child_inode->attr.size > 0 &&
+                   !child_inode->hardlink_aliases.empty()) {
+          suppress_list_attr = true;
         }
         if (!suppress_list_attr) {
           // Only HDFS listings populate authoritative POSIX mode/uid/gid on
@@ -985,12 +1226,13 @@ void OssFs::construct_inodes_if_needed(DirInode *parent_inode,
       allocated_nodeid = allocate_nodeid();
     }
 
-    // P26 (P0-9) + P27 (P1-10): Enforce NodeTableBudget hard cap and catch
-    // per-entry OOM so readdirplus degrades cleanly to name-only entries
-    // instead of leaking over budget or failing the whole readdir with -ENOMEM.
+    // P26 (P0-9) + P27 (P1-10) + P49 (P0-A02): Enforce NodeTableBudget hard cap
+    // non-blockingly under `parent_inode->inode_lock` so readdirplus NEVER
+    // deadlocks FORGET eviction and cleanly degrades to name-only entries.
     NodeBudgetReservation rd_budget_res;
     if (!reserve_inode_budget(NodeAdmissionClass::kReaddir,
-                              oss_ent.name().size(), &rd_budget_res)) {
+                              oss_ent.name().size(), &rd_budget_res, nullptr,
+                              nullptr, /*allow_wait=*/false)) {
       continue;
     }
     Inode *new_child_node = nullptr;
@@ -1089,8 +1331,17 @@ int OssFs::get_dirty_children(DirInode *parent_inode,
   dirty_children_.clear();
   parent_inode->children.for_each([&](Inode *child) {
     std::shared_lock<std::shared_mutex> cl(child->inode_lock);
-    if (child->is_stale || child->is_dir() ||
-        !static_cast<FileInode *>(child)->is_dirty) {
+    if (child->is_stale || !child->is_file()) {
+      return;
+    }
+    const auto *fi = static_cast<const FileInode *>(child);
+    // G71-P0-08: Include pending_create and Random-mode write-passthrough
+    // children so un-flushed creates / passthrough writes stay visible in
+    // readdir/readdirplus alongside dirty staged files.
+    const bool write_pt =
+        (write_mode() == WriteMode::Random && fi->rw_ctx != nullptr &&
+         fi->rw_ctx->write_passthrough_active);
+    if (!fi->is_dirty && !fi->pending_create && !write_pt) {
       return;
     }
 
@@ -1357,6 +1608,7 @@ int OssFs::readdir_fill_plus(DirInode *parent_inode, OssDirHandle *odh,
     if (r == 0) {
       // Filling succeeded.
       if (filled_names) filled_names->emplace(dent->name());
+      odh->observe_nlink_entry(dent->name(), dent->type());
       odh->increment_fill_cnt();
     } else if (r == -ESTALE) {
       // P37-10 (TosFuse tos-readdir-visibility.md): Under NodeTableBudget
@@ -1377,6 +1629,7 @@ int OssFs::readdir_fill_plus(DirInode *parent_inode, OssDirHandle *odh,
                       &name_only_st, odh->telldir() + 3);
       if (nr == 0) {
         if (filled_names) filled_names->emplace(dent->name());
+        odh->observe_nlink_entry(dent->name(), dent->type());
         odh->increment_fill_cnt();
       } else {
         return nr;
@@ -1440,6 +1693,7 @@ int OssFs::readdir_fill(DirInode *parent_inode, OssDirHandle *odh,
 
     if (r == 0) {
       odh->observe_name_cache_entry(dent->name());
+      odh->observe_nlink_entry(dent->name(), dent->type());
       odh->increment_fill_cnt();
     } else {
       return r;
@@ -1536,20 +1790,19 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
         std::lock_guard<std::mutex> l(inodes_map_lck_);
         inode->ref_ctr--;  // restore the ref incremented above
         if (inode->can_be_invalidated()) {
-          // P26 (P0-1): Unbind all secondary hardlink alias entries from their
-          // parent DirInode::alias_children BEFORE deleting `inode` so no
-          // dangling FileInode* remains in any directory!
-          if (inode->is_file()) {
-            auto *fi = static_cast<FileInode *>(inode);
-            for (const auto &al : fi->hardlink_aliases) {
+          // P26 (P0-1) / G71-P0-09: Unbind all secondary hardlink alias entries
+          // (files and symlinks) from their parent DirInode::alias_children
+          // BEFORE deleting `inode` so no dangling Inode* remains in any dir!
+          if (inode->is_file() || inode->is_symlink()) {
+            for (const auto &al : inode->hardlink_aliases) {
               auto pit = global_inodes_map_.find(al.first);
               if (pit != global_inodes_map_.end() && pit->second &&
                   pit->second->is_dir()) {
                 auto *ad = static_cast<DirInode *>(pit->second);
-                ad->erase_alias_child(al.second, fi);
+                ad->erase_alias_child(al.second, inode);
               }
             }
-            fi->hardlink_aliases.clear();
+            inode->hardlink_aliases.clear();
           }
           // wait tree lock here?
           remove_inode_from_global_map(inode->nodeid);
@@ -1611,18 +1864,18 @@ int OssFs::try_invalidate_inode(uint64_t nodeid, uint64_t nlookup,
       std::lock_guard<std::mutex> l(inodes_map_lck_);
       inode->ref_ctr--;  // restore the ref incremented above
       if (inode->can_be_invalidated()) {
-        // P26 (P0-1): Unbind all secondary hardlink aliases before delete.
-        if (inode->is_file()) {
-          auto *fi = static_cast<FileInode *>(inode);
-          for (const auto &al : fi->hardlink_aliases) {
+        // P26 (P0-1) / G71-P0-09: Unbind all secondary hardlink aliases
+        // (files and symlinks) before delete.
+        if (inode->is_file() || inode->is_symlink()) {
+          for (const auto &al : inode->hardlink_aliases) {
             auto pit = global_inodes_map_.find(al.first);
             if (pit != global_inodes_map_.end() && pit->second &&
                 pit->second->is_dir()) {
               auto *ad = static_cast<DirInode *>(pit->second);
-              ad->erase_alias_child(al.second, fi);
+              ad->erase_alias_child(al.second, inode);
             }
           }
-          fi->hardlink_aliases.clear();
+          inode->hardlink_aliases.clear();
         }
         remove_inode_from_global_map(inode->nodeid);
 
@@ -1850,9 +2103,13 @@ int OssFs::forget_and_insert_to_staged_cache(uint64_t nodeid,
   if (!inode) return -ESTALE;
 
   std::unique_lock<std::shared_mutex> l(inode->inode_lock);
-  RELEASE_ASSERT_WITH_MSG(inode->lookup_cnt >= nlookup,
-                          "nodeid: `, lookup_cnt: `, which should be >= `",
-                          nodeid, inode->lookup_cnt, nlookup);
+  // P49 (P0-A07): Never abort daemon via RELEASE_ASSERT on malformed/replayed
+  // FORGET with nlookup > lookup_cnt; log warning and clamp safely to 0.
+  if (inode->lookup_cnt < nlookup) {
+    LOG_WARN("forget_and_insert_to_staged_cache: clamping nlookup ` > "
+             "lookup_cnt ` for nodeid `",
+             nlookup, inode->lookup_cnt, nodeid);
+  }
   inode->decrement_lookupcnt(nlookup);
   if (inode->lookup_cnt > 0) {
     persist_mmap_inode_refs(inode);
@@ -1955,6 +2212,18 @@ int OssFs::init() {
   srand(time(nullptr));
   configure_write_buffer_hard_limit();
 
+  // P49 (P0-A04 / W02): Fail-closed startup guard when the per-temp-dir
+  // UnlinkIntentJournal contains quarantined or foreign-mount submitted intents.
+  if (!options_.readonly && sub_->unlink_intent_journal_.is_open()) {
+    std::string reject_reason;
+    if (sub_->unlink_intent_journal_.should_reject_new_mount(
+            sub_->hidden_ns_.mount_id(), &reject_reason)) {
+      LOG_ERROR("Rejecting mount startup due to UnlinkIntentJournal guard: `",
+                reject_reason);
+      return -EBUSY;
+    }
+  }
+
   transmission_control_th_ =
       new std::thread(&OssFs::transmission_control, this);
   health_check_th_ = new std::thread(&OssFs::run_health_check, this);
@@ -2016,10 +2285,28 @@ int OssFs::init() {
   }
 
   if (is_cloud_drive_mode() && !options_.readonly && options_.has_mp_umask) {
-    // P21 (P1-6): Persist mountpoint prefix directory mode metadata when
-    // --mp_umask is explicitly specified on a writable CloudDrive/S3 mount.
-    mode_t mp_mode = S_IFDIR | (0777 & ~options_.mp_umask);
-    (void)PERFORM_BACKGROUND_OBJ_REQUEST(this, set_permission, "/", mp_mode);
+    // P21 (P1-6) + P60 (N-P1-11) + P64 (G63-P0-20): Distinguish an explicitly
+    // persisted remote root POSIX mode from fill_stat_from_item()'s default
+    // 0755 using stat_remote_for_open(..., &has_existing_mode), and sync the
+    // persisted remote root mode back onto mp_inode_ so remount never reverts
+    // a prior chmod(/)!
+    struct stat root_st {};
+    bool has_existing_mode = false;
+    int sr = stat_remote_for_open("/", &root_st, nullptr, &has_existing_mode,
+                                  nullptr);
+    if (sr == 0 && has_existing_mode) {
+      if (mp_inode_) {
+        mp_inode_->ensure_posix_ext();
+        mp_inode_->set_mode(S_IFDIR | (root_st.st_mode & 07777));
+      }
+    } else {
+      mode_t mp_mode = S_IFDIR | (0777 & ~options_.mp_umask);
+      (void)PERFORM_BACKGROUND_OBJ_REQUEST(this, set_permission, "/", mp_mode);
+      if (mp_inode_) {
+        mp_inode_->ensure_posix_ext();
+        mp_inode_->set_mode(mp_mode);
+      }
+    }
   }
   if (is_cloud_drive_mode() && !options_.readonly) {
     int rr = PERFORM_BACKGROUND_OBJ_REQUEST(this, recover_pending_uploads);
@@ -2080,21 +2367,41 @@ int OssFs::access(uint64_t nodeid, int mask, uid_t caller_uid,
   if (options_.escape_permission) {
     return 0;
   }
-  // Native OSS mode: no per-object POSIX metadata to check against.
-  if (!is_hdfs_mode() && !is_cloud_drive_mode()) {
-    return 0;
+  // P68 (G63-P1-13): Enforce --readonly W_OK rejection on ALL backends (including
+  // native OSS!) and pass caller_pid for supplementary group resolution.
+  if (options_.readonly && (mask & W_OK)) {
+    return -EROFS;
   }
 
-  // HDFS & CloudDrive S3 POSIX mode: perform real POSIX permission check
-  // (honoring explicit 0000 mode, chmod/chown, etc.).
   struct stat stbuf;
   int r = getattr(nodeid, &stbuf);
   if (r < 0) return r;
+  if (mask == F_OK) return 0;
+
+  const pid_t caller_pid = PosixLockManager::tls_caller_pid();
   resolve_unresolved_uid_gid(&stbuf, caller_uid, caller_gid);
-  if (is_cloud_drive_mode()) {
-    return check_posix_access(&stbuf, mask, caller_uid, caller_gid);
+
+  // P68 (G63-P1-13): Evaluate `system.posix_acl_access` when present on
+  // CloudDrive / xattr-enabled mounts before falling back to st_mode.
+  if (is_cloud_drive_mode() || options_.enable_xattr) {
+    char acl_buf[2048];
+    int acl_r = getxattr(nodeid, "system.posix_acl_access", acl_buf,
+                         sizeof(acl_buf));
+    if (acl_r > 0 && static_cast<size_t>(acl_r) <= sizeof(acl_buf)) {
+      int ares = PosixAclHelper::check_access(
+          std::string_view(acl_buf, static_cast<size_t>(acl_r)), stbuf.st_uid,
+          stbuf.st_gid, stbuf.st_mode, mask, caller_uid, caller_gid,
+          [caller_uid, caller_gid, caller_pid](gid_t target_gid) -> bool {
+            return is_caller_in_group(caller_uid, caller_gid, caller_pid,
+                                      target_gid);
+          });
+      if (ares != -EINVAL) return ares;
+    }
   }
-  return check_hdfs_access(&stbuf, mask, caller_uid, caller_gid);
+  if (is_hdfs_mode()) {
+    return check_hdfs_access(&stbuf, mask, caller_uid, caller_gid);
+  }
+  return check_posix_access(&stbuf, mask, caller_uid, caller_gid, caller_pid);
 }
 
 std::shared_ptr<ICache> OssFs::create_inode_cache(uint64_t file_size) {
@@ -2264,12 +2571,26 @@ int OssFs::random_write_truncate(FileInode *inode, std::string_view full_path,
 }
 
 int OssFs::staging_disk_avail(int staging_fd, uint64_t *avail_out) {
-  // Free bytes of the staging filesystem from one fstatvfs call.
-  auto query_avail = [](int fd, uint64_t *out) -> int {
+  // P49 (P0-A19): Route staging free-space queries through the bounded,
+  // non-blocking DiskQuotaProbeService whenever temp_dir is configured so FUSE
+  // write threads never block indefinitely on raw fstatvfs() over a stalled FS.
+  auto query_avail = [this](int fd, uint64_t *out) -> int {
+    if (!options_.temp_dir.empty()) {
+      auto pr = DiskQuotaProbeService::global().probe(options_.temp_dir);
+      if (!pr.abnormal) {
+        *out = pr.avail_bytes;
+        return 0;
+      }
+      LOG_WARN("DiskQuotaProbeService abnormal/timeout for staging dir `",
+               options_.temp_dir);
+      *out = 0;
+      return -EIO;
+    }
     struct statvfs vfs;
     if (::fstatvfs(fd, &vfs) < 0) {
       int r = -errno;
       LOG_ERROR("fstatvfs failed for staging file fd `: `", fd, r);
+      *out = 0;
       return r;
     }
     *out = static_cast<uint64_t>(vfs.f_bavail) *
@@ -2472,6 +2793,43 @@ int OssFs::do_rename_dir(std::string_view old_path, std::string_view new_path,
 
 int OssFs::rename_dir_copy_delete(std::string_view old_path,
                                   std::string_view new_path) {
+  // G71-P1-09: Serialize overlapping ancestor/descendant directory renames
+  // using DirectoryRenamePool::ScopedPipelineBarrier on both old_path and
+  // new_path in canonical component-wise order (collapsing to the shorter
+  // ancestor when overlapping to prevent self-deadlock and AB-BA deadlock).
+  auto norm_prefix = [](std::string_view p) {
+    std::string s(p);
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    return s;
+  };
+  auto comp_less = [](const std::string &a, const std::string &b) {
+    size_t ia = 0, ib = 0;
+    while (ia < a.size() && ib < b.size()) {
+      size_t ea = a.find('/', ia);
+      size_t eb = b.find('/', ib);
+      if (ea == std::string::npos) ea = a.size();
+      if (eb == std::string::npos) eb = b.size();
+      int cmp = std::string_view(a.data() + ia, ea - ia)
+                    .compare(std::string_view(b.data() + ib, eb - ib));
+      if (cmp != 0) return cmp < 0;
+      ia = (ea < a.size()) ? ea + 1 : a.size();
+      ib = (eb < b.size()) ? eb + 1 : b.size();
+    }
+    return a.size() < b.size();
+  };
+  std::string barrier_a = norm_prefix(old_path);
+  std::string barrier_b = norm_prefix(new_path);
+  if (clouddrive::DirectoryRenamePool::prefixes_overlap(barrier_a, barrier_b)) {
+    if (barrier_b.size() < barrier_a.size()) barrier_a = barrier_b;
+    barrier_b.clear();
+  } else if (comp_less(barrier_b, barrier_a)) {
+    std::swap(barrier_a, barrier_b);
+  }
+  clouddrive::DirectoryRenamePool::ScopedPipelineBarrier dir_barrier_1(
+      &clouddrive::DirectoryRenamePool::global(), barrier_a);
+  clouddrive::DirectoryRenamePool::ScopedPipelineBarrier dir_barrier_2(
+      barrier_b.empty() ? nullptr : &clouddrive::DirectoryRenamePool::global(),
+      barrier_b);
   std::vector<std::string> list_results;
   auto checker = [&]() -> bool {
     // TODO: check if the file length is valid after copying.
@@ -2713,16 +3071,18 @@ int OssFs::for_each_evictable_inodes(
     uint64_t threshold, std::function<int(const DentryView &)> cb) {
   struct SortableDentry {
     SortableDentry(uint64_t parent, uint64_t nodeid, bool is_dir, bool is_empty,
-                   const std::string &name)
+                   time_t attr_time, const std::string &name)
         : parent(parent),
           nodeid(nodeid),
           is_dir(is_dir),
           is_empty(is_empty),
+          attr_time(attr_time),
           name(name) {}
     uint64_t parent;
     uint64_t nodeid;
     bool is_dir;
     bool is_empty;
+    time_t attr_time;
     std::string name;
   };
 
@@ -2739,7 +3099,10 @@ int OssFs::for_each_evictable_inodes(
           return lhs.nodeid > rhs.nodeid;
         }
       }
-
+      // P68 (G63-P1-18): Prefer evicting oldest-accessed (LRU) inodes first.
+      if (lhs.attr_time != rhs.attr_time) {
+        return lhs.attr_time < rhs.attr_time;
+      }
       return lhs.nodeid < rhs.nodeid;
     }
   };
@@ -2800,16 +3163,27 @@ int OssFs::for_each_evictable_inodes(
     if (is_stopping_) break;
     auto inode = it.second;
     if (inode->nodeid == kMountPointNodeId) continue;
+    // P68 (G63-P1-18): Never select hidden/open/dirty/pending_create/active-write
+    // inodes for eviction (protects active files and unflushed buffers!).
+    if (inode->is_hidden.load(std::memory_order_acquire)) continue;
 
     if (inode->is_dir()) {
       DirInode *dir_inode = static_cast<DirInode *>(inode);
       bool is_empty = dir_inode->children.empty();
       sorted_dentries.emplace(dir_inode->parent_nodeid, dir_inode->nodeid, true,
-                              is_empty, dir_inode->name);
+                              is_empty, dir_inode->attr_time, dir_inode->name);
       if (!is_empty) non_empty_dir_cnt++;
     } else {
+      if (inode->is_file()) {
+        const auto *fi = static_cast<const FileInode *>(inode);
+        if (fi->open_ref_cnt > 0 || fi->is_dirty || fi->pending_create ||
+            fi->dirty_fh != nullptr || fi->rw_ctx != nullptr ||
+            fi->is_unlinked_tmpfile) {
+          continue;
+        }
+      }
       sorted_dentries.emplace(inode->parent_nodeid, inode->nodeid, false, false,
-                              inode->name);
+                              inode->attr_time, inode->name);
     }
 
     if (sorted_dentries.size() > reclaim_count) {

@@ -5,8 +5,9 @@
 [Unit]
 Description=OSSFS2 Graceful Pre-Shutdown Unmount Barrier
 DefaultDependencies=no
-After=network-online.target ossfs2.slice
+After=network-online.target ossfs2.slice ossfs2-pool.slice
 Before=shutdown.target reboot.target halt.target umount.target
+PartOf=ossfs2.target
 
 [Service]
 Type=oneshot

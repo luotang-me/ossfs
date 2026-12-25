@@ -16,6 +16,9 @@
 
 #include "common/cgroup_mem.h"
 
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -100,14 +103,20 @@ std::string join_cgroup_path(const std::string &root,
 }
 
 // Walks from start_dir up to stop_dir (inclusive), collecting the tightest
-// finite limit from `limit_file` and the deepest readable `usage_file`.
+// finite limit from `limit_file` and the deepest readable `usage_file`, while
+// separately tracking `saw_limit_file` and `saw_unlimited` so unreadable limit
+// files are NEVER misclassified as unlimited (G71-P1-26).
 bool walk_cgroup_hierarchy(const std::string &start_dir,
                            const std::string &stop_dir,
                            const std::string &limit_file,
                            const std::string &usage_file,
                            uint64_t *min_limit_out, uint64_t *usage_out,
-                           std::string *usage_dir_out) {
+                           std::string *usage_dir_out,
+                           bool *saw_limit_file_out = nullptr,
+                           bool *saw_unlimited_out = nullptr) {
   bool saw_any_file = false;
+  bool saw_limit_file = false;
+  bool saw_unlimited = false;
   uint64_t min_limit = 0;
   uint64_t usage = 0;
   std::string usage_dir;
@@ -122,11 +131,16 @@ bool walk_cgroup_hierarchy(const std::string &start_dir,
     bool is_max = false;
     if (read_uint64_file(cur + "/" + limit_file, &lim, &is_max)) {
       saw_any_file = true;
+      saw_limit_file = true;
       if (lim > 0 && lim < kUnlimitedSentinel) {
         if (min_limit == 0 || lim < min_limit) min_limit = lim;
+      } else if (lim >= kUnlimitedSentinel) {
+        saw_unlimited = true;
       }
     } else if (is_max) {
       saw_any_file = true;
+      saw_limit_file = true;
+      saw_unlimited = true;
     }
 
     if (usage_dir.empty()) {
@@ -148,14 +162,45 @@ bool walk_cgroup_hierarchy(const std::string &start_dir,
   if (min_limit_out) *min_limit_out = min_limit;
   if (usage_out) *usage_out = usage;
   if (usage_dir_out) *usage_dir_out = std::move(usage_dir);
+  if (saw_limit_file_out) *saw_limit_file_out = saw_limit_file;
+  if (saw_unlimited_out) *saw_unlimited_out = saw_unlimited;
   return saw_any_file;
+}
+
+void populate_limit_fields(CgroupMemoryInfo *info, uint64_t lim,
+                           bool saw_limit_file, bool saw_unlimited) {
+  if (lim > 0) {
+    info->limit_opt = lim;
+    info->is_unlimited = false;
+  } else if (saw_limit_file && saw_unlimited) {
+    info->limit_opt = 0;
+    info->is_unlimited = true;
+  } else {
+    info->limit_opt = std::nullopt;
+    info->is_unlimited = false;
+  }
+}
+
+bool is_entry_directory(const std::string &dir, const struct dirent *de) {
+#ifdef DT_DIR
+  if (de->d_type == DT_DIR) return true;
+  if (de->d_type != DT_UNKNOWN) return false;
+#endif
+  struct stat st {};
+  std::string full = dir + "/" + std::string(de->d_name);
+  return ::lstat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool has_suffix_sv(std::string_view s, std::string_view sfx) {
+  return s.size() >= sfx.size() &&
+         s.compare(s.size() - sfx.size(), sfx.size(), sfx) == 0;
 }
 
 }  // namespace
 
-uint64_t read_cgroup_oom_kill_count(const std::string &cgroup_dir,
-                                    int cgroup_version) {
-  if (cgroup_dir.empty()) return 0;
+std::optional<uint64_t> read_cgroup_oom_kill_opt(
+    const std::string &cgroup_dir, int cgroup_version) {
+  if (cgroup_dir.empty()) return std::nullopt;
   uint64_t v = 0;
   if (cgroup_version == 2) {
     if (read_cgroup_stat_field(cgroup_dir + "/memory.events.local", "oom_kill",
@@ -165,7 +210,7 @@ uint64_t read_cgroup_oom_kill_count(const std::string &cgroup_dir,
     if (read_cgroup_stat_field(cgroup_dir + "/memory.events", "oom_kill", &v)) {
       return v;
     }
-    return 0;
+    return std::nullopt;
   }
   if (cgroup_version == 1) {
     if (read_cgroup_stat_field(cgroup_dir + "/memory.oom_control", "oom_kill",
@@ -173,7 +218,12 @@ uint64_t read_cgroup_oom_kill_count(const std::string &cgroup_dir,
       return v;
     }
   }
-  return 0;
+  return std::nullopt;
+}
+
+uint64_t read_cgroup_oom_kill_count(const std::string &cgroup_dir,
+                                    int cgroup_version) {
+  return read_cgroup_oom_kill_opt(cgroup_dir, cgroup_version).value_or(0ULL);
 }
 
 CgroupMemoryInfo detect_cgroup_memory(const std::string &cgroup_root,
@@ -225,21 +275,30 @@ CgroupMemoryInfo detect_cgroup_memory(const std::string &cgroup_root,
     uint64_t lim = 0;
     uint64_t cur = 0;
     std::string udir;
+    bool saw_lim = false;
+    bool saw_unlim = false;
     std::string start_dir = join_cgroup_path(cgroup_root, v2_rel);
     bool found = walk_cgroup_hierarchy(start_dir, cgroup_root, "memory.max",
-                                       "memory.current", &lim, &cur, &udir);
+                                       "memory.current", &lim, &cur, &udir,
+                                       &saw_lim, &saw_unlim);
     if (!found && start_dir != cgroup_root) {
       // Container cgroup namespace may mount the container's cgroup at root.
       found = walk_cgroup_hierarchy(cgroup_root, cgroup_root, "memory.max",
-                                    "memory.current", &lim, &cur, &udir);
+                                    "memory.current", &lim, &cur, &udir,
+                                    &saw_lim, &saw_unlim);
     }
     if (found) {
       info.cgroup_version = 2;
       info.limit_bytes = lim;
       info.current_bytes = cur;
       info.cgroup_dir = std::move(udir);
-      info.oom_kill_count =
-          read_cgroup_oom_kill_count(info.cgroup_dir, info.cgroup_version);
+      info.oom_kill_opt =
+          read_cgroup_oom_kill_opt(info.cgroup_dir, info.cgroup_version);
+      info.oom_kill_count = info.oom_kill_opt.value_or(0ULL);
+      populate_limit_fields(&info, lim, saw_lim, saw_unlim);
+      if (!info.cgroup_dir.empty()) {
+        info.current_opt = cur;
+      }
       return info;
     }
   }
@@ -250,22 +309,30 @@ CgroupMemoryInfo detect_cgroup_memory(const std::string &cgroup_root,
     uint64_t lim = 0;
     uint64_t cur = 0;
     std::string udir;
+    bool saw_lim = false;
+    bool saw_unlim = false;
     std::string start_dir = join_cgroup_path(v1_root, v1_mem_rel);
     bool found = walk_cgroup_hierarchy(start_dir, v1_root,
                                        "memory.limit_in_bytes",
                                        "memory.usage_in_bytes", &lim, &cur,
-                                       &udir);
+                                       &udir, &saw_lim, &saw_unlim);
     if (!found && start_dir != v1_root) {
       found = walk_cgroup_hierarchy(v1_root, v1_root, "memory.limit_in_bytes",
-                                    "memory.usage_in_bytes", &lim, &cur, &udir);
+                                    "memory.usage_in_bytes", &lim, &cur, &udir,
+                                    &saw_lim, &saw_unlim);
     }
     if (found) {
       info.cgroup_version = 1;
       info.limit_bytes = lim;
       info.current_bytes = cur;
       info.cgroup_dir = std::move(udir);
-      info.oom_kill_count =
-          read_cgroup_oom_kill_count(info.cgroup_dir, info.cgroup_version);
+      info.oom_kill_opt =
+          read_cgroup_oom_kill_opt(info.cgroup_dir, info.cgroup_version);
+      info.oom_kill_count = info.oom_kill_opt.value_or(0ULL);
+      populate_limit_fields(&info, lim, saw_lim, saw_unlim);
+      if (!info.cgroup_dir.empty()) {
+        info.current_opt = cur;
+      }
       return info;
     }
   }
@@ -274,27 +341,202 @@ CgroupMemoryInfo detect_cgroup_memory(const std::string &cgroup_root,
   uint64_t lim = 0;
   uint64_t cur = 0;
   std::string udir;
+  bool saw_lim = false;
+  bool saw_unlim = false;
   if (walk_cgroup_hierarchy(cgroup_root, cgroup_root, "memory.max",
-                            "memory.current", &lim, &cur, &udir)) {
+                            "memory.current", &lim, &cur, &udir, &saw_lim,
+                            &saw_unlim)) {
     info.cgroup_version = 2;
     info.limit_bytes = lim;
     info.current_bytes = cur;
     info.cgroup_dir = std::move(udir);
-    info.oom_kill_count =
-        read_cgroup_oom_kill_count(info.cgroup_dir, info.cgroup_version);
+    // P66 (G63-P0-33) + P76 (G71-P1-26): Separate unreadable vs unlimited.
+    info.oom_kill_opt =
+        read_cgroup_oom_kill_opt(info.cgroup_dir, info.cgroup_version);
+    info.oom_kill_count = info.oom_kill_opt.value_or(0ULL);
+    populate_limit_fields(&info, lim, saw_lim, saw_unlim);
+    if (!info.cgroup_dir.empty()) {
+      info.current_opt = cur;
+    }
   } else if (walk_cgroup_hierarchy(cgroup_root + "/memory",
                                    cgroup_root + "/memory",
                                    "memory.limit_in_bytes",
                                    "memory.usage_in_bytes", &lim, &cur,
-                                   &udir)) {
+                                   &udir, &saw_lim, &saw_unlim)) {
     info.cgroup_version = 1;
     info.limit_bytes = lim;
     info.current_bytes = cur;
     info.cgroup_dir = std::move(udir);
-    info.oom_kill_count =
-        read_cgroup_oom_kill_count(info.cgroup_dir, info.cgroup_version);
+    info.oom_kill_opt =
+        read_cgroup_oom_kill_opt(info.cgroup_dir, info.cgroup_version);
+    info.oom_kill_count = info.oom_kill_opt.value_or(0ULL);
+    populate_limit_fields(&info, lim, saw_lim, saw_unlim);
+    if (!info.cgroup_dir.empty()) {
+      info.current_opt = cur;
+    }
   }
   return info;
+}
+
+SliceMemoryAggregate aggregate_systemd_slice_memory(
+    const std::string &slice_cgroup_dir) {
+  SliceMemoryAggregate agg;
+  if (slice_cgroup_dir.empty()) return agg;
+  uint64_t slim = 0;
+  bool is_max = false;
+  if (read_uint64_file(slice_cgroup_dir + "/memory.max", &slim, &is_max) &&
+      slim > 0 && slim < kUnlimitedSentinel) {
+    agg.slice_limit_bytes = slim;
+  } else if (read_uint64_file(slice_cgroup_dir + "/memory.limit_in_bytes",
+                              &slim) &&
+             slim > 0 && slim < kUnlimitedSentinel) {
+    agg.slice_limit_bytes = slim;
+  }
+  // P69 (G63-P1-21) + P76 (G71-P1-26): Walk systemd slice subdirectories
+  // recursively (bounded depth <= 4) using d_type fast path (no lstat on
+  // regular cgroup files) and resetting errno=0 before every readdir().
+  std::function<bool(const std::string &, int)> walk =
+      [&](const std::string &dir, int depth) -> bool {
+        if (depth > 4) return false;
+        DIR *dp = ::opendir(dir.c_str());
+        if (!dp) return false;
+        std::vector<std::string> child_dirs;
+        while (true) {
+          errno = 0;
+          struct dirent *de = ::readdir(dp);
+          if (!de) break;
+          std::string_view name(de->d_name);
+          if (name == "." || name == "..") continue;
+          if (!is_entry_directory(dir, de)) continue;
+          child_dirs.push_back(dir + "/" + std::string(name));
+        }
+        ::closedir(dp);
+
+        if (depth > 0 && child_dirs.empty()) {
+          uint64_t cur = 0;
+          if (read_uint64_file(dir + "/memory.current", &cur)) {
+            agg.units_scanned++;
+            agg.total_current_bytes += cur;
+            agg.total_oom_kills += read_cgroup_oom_kill_count(dir, 2);
+          } else if (read_uint64_file(dir + "/memory.usage_in_bytes", &cur)) {
+            agg.units_scanned++;
+            agg.total_current_bytes += cur;
+            agg.total_oom_kills += read_cgroup_oom_kill_count(dir, 1);
+          }
+          return true;
+        }
+        for (const auto &child : child_dirs) {
+          if (depth == 4) {
+            uint64_t cur = 0;
+            if (read_uint64_file(child + "/memory.current", &cur)) {
+              agg.units_scanned++;
+              agg.total_current_bytes += cur;
+              agg.total_oom_kills += read_cgroup_oom_kill_count(child, 2);
+            } else if (read_uint64_file(child + "/memory.usage_in_bytes",
+                                        &cur)) {
+              agg.units_scanned++;
+              agg.total_current_bytes += cur;
+              agg.total_oom_kills += read_cgroup_oom_kill_count(child, 1);
+            }
+          } else {
+            (void)walk(child, depth + 1);
+          }
+        }
+        return !child_dirs.empty();
+      };
+  (void)walk(slice_cgroup_dir, 0);
+  return agg;
+}
+
+SliceMemoryAggregate aggregate_ossfs2_pool_cgroup_memory(
+    const std::string &cgroup_root, const std::string &slice_prefix) {
+  SliceMemoryAggregate agg;
+  if (cgroup_root.empty()) return agg;
+  const std::string pfx = slice_prefix.empty() ? std::string("ossfs2") : slice_prefix;
+  const std::string sys_slice_pfx = "system-" + pfx;
+
+  auto is_pool_slice = [&](std::string_view name) -> bool {
+    if (!has_suffix_sv(name, ".slice")) return false;
+    return name.rfind(pfx, 0) == 0 || name.rfind(sys_slice_pfx, 0) == 0;
+  };
+  auto is_pool_service = [&](std::string_view name) -> bool {
+    return name.rfind(pfx, 0) == 0 && has_suffix_sv(name, ".service");
+  };
+
+  auto scan_root = [&](const std::string &root, int cg_ver) {
+    const char *usage_name =
+        (cg_ver == 2) ? "memory.current" : "memory.usage_in_bytes";
+    const char *limit_name =
+        (cg_ver == 2) ? "memory.max" : "memory.limit_in_bytes";
+
+    struct Frame {
+      std::string path;
+      int depth;
+      bool inside_pool_slice;
+    };
+    std::vector<Frame> stack;
+    stack.push_back(Frame{root, 0, false});
+
+    while (!stack.empty()) {
+      Frame cur = std::move(stack.back());
+      stack.pop_back();
+      if (cur.depth > 4) continue;
+      DIR *dp = ::opendir(cur.path.c_str());
+      if (!dp) continue;
+      while (true) {
+        errno = 0;
+        struct dirent *de = ::readdir(dp);
+        if (!de) break;
+        std::string_view name(de->d_name);
+        if (name == "." || name == "..") continue;
+        if (!is_entry_directory(cur.path, de)) continue;
+        std::string child = cur.path + "/" + std::string(name);
+        if (is_pool_slice(name)) {
+          uint64_t slim = 0;
+          bool is_max = false;
+          if (!agg.slice_limit_bytes.has_value() &&
+              read_uint64_file(child + "/" + limit_name, &slim, &is_max) &&
+              slim > 0 && slim < kUnlimitedSentinel) {
+            agg.slice_limit_bytes = slim;
+          }
+          stack.push_back(Frame{std::move(child), cur.depth + 1, true});
+        } else if (is_pool_service(name) ||
+                   (cur.inside_pool_slice &&
+                    (has_suffix_sv(name, ".service") ||
+                     has_suffix_sv(name, ".scope")))) {
+          uint64_t usage = 0;
+          if (read_uint64_file(child + "/" + usage_name, &usage)) {
+            agg.units_scanned++;
+            agg.total_current_bytes += usage;
+            agg.total_oom_kills += read_cgroup_oom_kill_count(child, cg_ver);
+          }
+        }
+      }
+      ::closedir(dp);
+    }
+  };
+
+  std::string root_trim = cgroup_root;
+  while (root_trim.size() > 1 && root_trim.back() == '/') root_trim.pop_back();
+
+  struct stat st {};
+  const std::string v2_sys = root_trim + "/system.slice";
+  const std::string v1_sys = root_trim + "/memory/system.slice";
+  if (::stat(v2_sys.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+    scan_root(v2_sys, 2);
+    // Also check direct pool slices mounted at cgroup_root (e.g. ossfs2.slice).
+    scan_root(root_trim, 2);
+  } else if (::stat(v1_sys.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+    scan_root(v1_sys, 1);
+    scan_root(root_trim + "/memory", 1);
+  } else {
+    // Custom test/slice directory passed directly: probe v2 then v1.
+    scan_root(root_trim, 2);
+    if (agg.units_scanned == 0) {
+      scan_root(root_trim, 1);
+    }
+  }
+  return agg;
 }
 
 uint64_t read_process_rss_bytes(const std::string &statm_path) {

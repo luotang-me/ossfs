@@ -244,7 +244,7 @@ size_t NumaAffinityScheduler::compute_nearest_divisor_vq_per_numa(
   if (cpus_per_numa % target == 0) return target;
   size_t best = 1;
   size_t best_dist = cpus_per_numa;
-  for (size_t d = 1; d * d <= cpus_per_numa; ++d) {
+  for (size_t d = 1; d <= cpus_per_numa / d; ++d) {
     if (cpus_per_numa % d != 0) continue;
     auto consider = [&](size_t cand) {
       size_t dist = (cand >= target) ? (cand - target) : (target - cand);

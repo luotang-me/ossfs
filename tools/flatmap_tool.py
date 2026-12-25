@@ -427,12 +427,39 @@ def alter_file(
     hdr_region = report.get("header_region_bytes") or align_up(
         FLAT_DUAL_HEADER_BYTES, report.get("page_size", 4096) or 4096
     )
-    slot_stride = FLAT_SLOT_BYTES if fmt == "MmapFlatTable" else NODETABLE_SLOT_BYTES
+    # P78 (G71-P2-17): MmapNodeTable v2 uses A/B double-buffered 256 B slot pairs
+    # (2 * NODETABLE_SLOT_BYTES), while v1 uses single 128 B slots.
+    is_v2_nt = (fmt == "MmapNodeTable" and report.get("version") == 2)
+    if fmt == "MmapFlatTable":
+        slot_stride = FLAT_SLOT_BYTES
+    elif is_v2_nt:
+        slot_stride = NODETABLE_SLOT_BYTES * 2
+    else:
+        slot_stride = NODETABLE_SLOT_BYTES
+
+    def _active_v2_half_offset(slot_base: int) -> int:
+        best_half = 0
+        best_seq = -1
+        for half in (0, 1):
+            hoff = slot_base + half * NODETABLE_SLOT_BYTES
+            hraw = bytes(raw[hoff : hoff + NODETABLE_SLOT_BYTES])
+            stored_crc, slot_seq = struct.unpack_from("<IQ", hraw, 76)
+            if slot_seq == 0:
+                continue
+            c1 = crc32_ieee(hraw[:76])
+            c2 = crc32_ieee(hraw[80:128])
+            calc_crc = (c1 ^ ((c2 * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
+            if calc_crc == stored_crc and slot_seq > best_seq:
+                best_seq = slot_seq
+                best_half = half
+        return slot_base + best_half * NODETABLE_SLOT_BYTES
+
     if corrupt_slot >= 0:
         soff = hdr_region + corrupt_slot * slot_stride
         if soff + slot_stride > len(raw):
             return {"ok": False, "error": f"slot {corrupt_slot} out of range"}
-        raw[soff + 8] ^= 0x5A
+        target_off = _active_v2_half_offset(soff) if is_v2_nt else soff
+        raw[target_off + 8] ^= 0x5A
         mutations.append(f"corrupt_slot:{corrupt_slot}")
     if set_slot_size:
         parts = set_slot_size.split(":", 1)
@@ -447,12 +474,13 @@ def alter_file(
             new_crc = flat_slot_crc(bytes(raw[soff : soff + slot_stride]))
             struct.pack_into("<I", raw, soff + 36, new_crc)
         else:
-            struct.pack_into("<Q", raw, soff + 24, new_sz)
-            slot_b = bytes(raw[soff : soff + slot_stride])
+            half_off = _active_v2_half_offset(soff) if is_v2_nt else soff
+            struct.pack_into("<Q", raw, half_off + 24, new_sz)
+            slot_b = bytes(raw[half_off : half_off + NODETABLE_SLOT_BYTES])
             c1 = crc32_ieee(slot_b[:76])
             c2 = crc32_ieee(slot_b[80:128])
             new_crc = (c1 ^ ((c2 * 2654435761) & 0xFFFFFFFF)) & 0xFFFFFFFF
-            struct.pack_into("<I", raw, soff + 76, new_crc)
+            struct.pack_into("<I", raw, half_off + 76, new_crc)
         mutations.append(f"set_slot_size:{sidx}={new_sz}")
     with open(path, "wb") as fp:
         fp.write(raw)

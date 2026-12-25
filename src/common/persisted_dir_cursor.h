@@ -594,7 +594,20 @@ class PersistedDirCursorStore {
     uint8_t buf[kCopyBytes];
     encode_copy(rec, next_seq, occupied, buf);
     const size_t off = kHeaderBytes + idx * kSlotBytes + target * kCopyBytes;
-    std::memcpy(file_.data() + off, buf, kCopyBytes);
+    uint8_t *dst = file_.data() + off;
+    // P57 (N-P0-11): Tear-safe A/B publish sequence:
+    //   1) Invalidate target copy seq = 0 with seq_cst before mutating bytes
+    //   2) Write non-seq payload bytes ([0..7] and [16..kCopyBytes-1])
+    //   3) Release-publish new seq at offset +8 so crash mid-write never
+    //      leaves a valid-looking seq with torn payload/CRC.
+    uint64_t *seq_ptr = reinterpret_cast<uint64_t *>(dst + 8);
+    __atomic_store_n(seq_ptr, 0ULL, __ATOMIC_SEQ_CST);
+    std::memcpy(dst, buf, 8);
+    std::memcpy(dst + 16, buf + 16, kCopyBytes - 16);
+    uint64_t encoded_seq = 0;
+    std::memcpy(&encoded_seq, buf + 8, sizeof(encoded_seq));
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(seq_ptr, encoded_seq, __ATOMIC_RELEASE);
     int sr = file_.sync_range(off, kCopyBytes);
     if (sr != 0) return sr;
     sm.seq = next_seq;

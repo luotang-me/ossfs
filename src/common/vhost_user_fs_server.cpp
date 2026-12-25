@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -146,6 +147,18 @@ int VhostUserFsServer::start(const std::string &socket_path,
   transport_->dispatcher().set_access_policy(allow_other_, allow_root_,
                                              mount_uid_);
   transport_->dispatcher().set_default_permissions(default_permissions_);
+  transport_->dispatcher().set_writeback_cache(writeback_cache_);
+  transport_->dispatcher().set_posix_acl_enabled(posix_acl_enabled_);
+  transport_->dispatcher().set_handle_killpriv(handle_killpriv_);
+  if (on_init_negotiated_) {
+    transport_->dispatcher().set_on_init_negotiated(on_init_negotiated_);
+  }
+  if (snapshot_mount_options_mu_) {
+    transport_->set_snapshot_mount_options_mutex(snapshot_mount_options_mu_);
+  }
+  transport_->dispatcher().set_fuse_init_params(fuse_init_params_);
+  transport_->dispatcher().set_require_init_before_ops(true);
+  transport_->set_advertise_notify_on_empty(advertise_notify_on_empty_);
   if (iov_handler) {
     transport_->dispatcher().set_iov_handler(std::move(iov_handler));
   }
@@ -175,6 +188,23 @@ int VhostUserFsServer::start(const std::string &socket_path,
 
   running_.store(true, std::memory_order_release);
   ctrl_thread_ = std::thread([this]() { ctrl_event_loop(); });
+  if (enable_notification_queue) {
+    // P76 (G71-P1-15): Dedicated vnotify drain/ownership thread woken on VQ 1
+    // kicks/rearms and drained cleanly on disconnect and stop().
+    vnotify_drain_thread_ = std::thread([this]() {
+#ifdef __linux__
+      (void)::pthread_setname_np(::pthread_self(), "ossfs-vnotify");
+#endif
+      uint64_t seen_epoch = 0;
+      while (running_.load(std::memory_order_acquire)) {
+        if (!transport_ ||
+            !transport_->wait_for_vnotify_flush_event(&seen_epoch, running_)) {
+          break;
+        }
+        (void)transport_->flush_pending_notifications();
+      }
+    });
+  }
   for (uint32_t i = 0; i < vq_num_; ++i) {
     workers_[i]->th = std::thread([this, i]() { vq_event_loop(i); });
   }
@@ -186,23 +216,32 @@ int VhostUserFsServer::start(const std::string &socket_path,
 }
 
 void VhostUserFsServer::stop() {
+  LOG_DEBUG("VhostUserFsServer::stop begin socket=` running=`", socket_path_,
+            running_.load(std::memory_order_acquire) ? 1 : 0);
   if (running_.exchange(false, std::memory_order_acq_rel)) {
-    // P30 (P1): 5-second shutdown diagnostic watchdog reporting stuck vring/
-    // control threads cleanly without killing the host process.
+    if (transport_) {
+      transport_->close_and_drain_vnotify_queue(2000);
+    }
+    // P30 (P1) + P54 (P2-29): Periodic 5-second shutdown diagnostic watchdog
+    // emitting per-vring diagnostics JSON if stop() stalls.
     std::atomic<bool> shutdown_done{false};
     std::thread wd([this, &shutdown_done]() {
-      for (int i = 0; i < 50 && !shutdown_done.load(std::memory_order_acquire);
-           ++i) {
-        ::usleep(100000);  // 100ms slices = 5s total
-      }
-      if (!shutdown_done.load(std::memory_order_acquire)) {
+      uint64_t elapsed_sec = 0;
+      while (!shutdown_done.load(std::memory_order_acquire)) {
+        for (int i = 0; i < 50 && !shutdown_done.load(std::memory_order_acquire);
+             ++i) {
+          ::usleep(100000);  // 100ms slices = 5s interval
+        }
+        if (shutdown_done.load(std::memory_order_acquire)) break;
+        elapsed_sec += 5;
         uint64_t inflight =
             transport_ ? transport_->in_flight_count() : 0ULL;
         LOG_ERROR(
-            "vhost-user-fs shutdown watchdog (>5s) on `: in_flight=` "
-            "workers=` client_connected=`",
-            socket_path_, inflight, workers_.size(),
-            client_connected_.load(std::memory_order_acquire));
+            "vhost-user-fs shutdown watchdog (`s) on `: in_flight=` "
+            "workers=` client_connected=` vrings=`",
+            elapsed_sec, socket_path_, inflight, workers_.size(),
+            client_connected_.load(std::memory_order_acquire),
+            format_vring_diagnostics_json());
       }
     });
     if (stop_fd_ >= 0) {
@@ -210,15 +249,36 @@ void VhostUserFsServer::stop() {
       ssize_t wn = ::write(stop_fd_, &one, sizeof(one));
       (void)wn;
     }
-    if (ctrl_thread_.joinable()) ctrl_thread_.join();
+    if (ctrl_thread_.joinable()) {
+      if (ctrl_thread_.get_id() != std::this_thread::get_id()) {
+        ctrl_thread_.join();
+      } else {
+        ctrl_thread_.detach();
+      }
+    }
+    if (vnotify_drain_thread_.joinable()) {
+      if (vnotify_drain_thread_.get_id() != std::this_thread::get_id()) {
+        vnotify_drain_thread_.join();
+      } else {
+        vnotify_drain_thread_.detach();
+      }
+    }
     for (auto &w : workers_) {
-      if (w && w->th.joinable()) w->th.join();
+      if (w && w->th.joinable()) {
+        if (w->th.get_id() != std::this_thread::get_id()) {
+          w->th.join();
+        } else {
+          w->th.detach();
+        }
+      }
     }
     shutdown_done.store(true, std::memory_order_release);
     if (wd.joinable()) wd.join();
   }
   client_connected_.store(false, std::memory_order_release);
   if (transport_) {
+    transport_->close_and_drain_vnotify_queue(2000);
+    (void)transport_->wait_for_vnotify_drain(2000);
     transport_->set_vring_update_callback(nullptr);
     transport_->set_vring_wake_callback(nullptr);
     transport_->cleanup();
@@ -249,6 +309,7 @@ void VhostUserFsServer::stop() {
     ::close(bind_lock_fd_);
     bind_lock_fd_ = -1;
   }
+  LOG_DEBUG("VhostUserFsServer::stop complete socket=`", socket_path_);
 }
 
 void VhostUserFsServer::notify_vring_rearm(uint32_t qidx) {
@@ -276,18 +337,31 @@ void VhostUserFsServer::ctrl_event_loop() {
 
   int client_fd = -1;
   auto close_client = [&]() {
+    // P54 (P1-26) + P76 (G71-P1-15): Two-phase PreDisconnect — flip
+    // client_connected=false, close & drain vnotify queue, and wake vring
+    // workers BEFORE tearing down persistent state so notification emitters
+    // and vring loops exit cleanly without ctrl_thread deadlock.
+    LOG_DEBUG("vhost-user-fs close_client begin socket=`", socket_path_);
+    client_connected_.store(false, std::memory_order_release);
     if (client_fd >= 0) {
       (void)::epoll_ctl(epfd, EPOLL_CTL_DEL, client_fd, nullptr);
       ::close(client_fd);
       client_fd = -1;
     }
-    client_connected_.store(false, std::memory_order_release);
+    if (transport_) {
+      transport_->close_and_drain_vnotify_queue(2000);
+      (void)transport_->wait_for_vnotify_drain(2000);
+    }
+    for (uint32_t i = 0; i < workers_.size(); ++i) {
+      notify_vring_rearm(i);
+    }
     if (transport_) {
       transport_->reset_persistent_state_after_disconnect();
     }
     for (uint32_t i = 0; i < workers_.size(); ++i) {
       notify_vring_rearm(i);
     }
+    LOG_DEBUG("vhost-user-fs close_client complete socket=`", socket_path_);
   };
 
   struct epoll_event events[8];
@@ -305,11 +379,18 @@ void VhostUserFsServer::ctrl_event_loop() {
         int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
         if (cfd < 0) continue;
         if (client_fd >= 0) {
-          LOG_INFO("vhost-user-fs replacing previous client session on `",
+          // P61 (N-P1-23): Enforce kMaxVhostUserClients=1 — reject secondary
+          // VMM client connections instead of kicking a live active VMM!
+          rejected_extra_clients_.fetch_add(1, std::memory_order_relaxed);
+          LOG_WARN("vhost-user-fs rejecting extra client while session active on `",
                    socket_path_);
-          close_client();
+          ::close(cfd);
+          continue;
         }
         client_fd = cfd;
+        if (transport_) {
+          transport_->open_vnotify_queue();
+        }
         client_connected_.store(true, std::memory_order_release);
         client_sessions_.fetch_add(1, std::memory_order_relaxed);
         struct epoll_event cev {};
@@ -332,6 +413,13 @@ void VhostUserFsServer::ctrl_event_loop() {
           LOG_INFO("vhost-user-fs VMM control channel closed on `",
                    socket_path_);
           close_client();
+        } else if (workers_.size() > 1 && transport_->is_vring_ready(1) &&
+                   transport_->consume_resend_notify_pending()) {
+          // P61 (N-P1-23) + P69 (G63-P1-16): Rearm VQ 1 avail_event directly
+          // (process_vring_impl(1) intentionally returns 0 on the notify queue)
+          // AND wake the VQ 1 worker so pending notifications flush cleanly.
+          (void)transport_->rearm_notify_vring();
+          notify_vring_rearm(1);
         }
       }
     }

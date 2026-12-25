@@ -96,12 +96,8 @@ int64_t civil_days_since_epoch(int64_t y, unsigned m, unsigned d) {
 }
 
 bool parse_u64_sv(std::string_view sv, uint64_t *out) {
-  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
-    sv.remove_suffix(1);
-  }
+  // P67 (G63-P1-05): Strict unsigned decimal integer parser rejecting leading/
+  // trailing whitespace, signs, non-digits, and uint64_t overflow.
   if (sv.empty() || !out) return false;
   uint64_t v = 0;
   for (char c : sv) {
@@ -130,6 +126,29 @@ std::string strip_etag_quotes(std::string_view raw) {
     raw = raw.substr(1, raw.size() - 2);
   }
   return std::string(raw);
+}
+
+bool parse_strong_etag(std::string_view raw, std::string *unquoted_out) {
+  if (unquoted_out) unquoted_out->clear();
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
+    raw.remove_prefix(1);
+  }
+  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) {
+    raw.remove_suffix(1);
+  }
+  if (raw.empty()) return false;
+  if (raw.size() >= 2 && (raw[0] == 'W' || raw[0] == 'w') && raw[1] == '/') {
+    return false;
+  }
+  if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+    raw = raw.substr(1, raw.size() - 2);
+  }
+  if (raw.empty()) return false;
+  for (unsigned char c : raw) {
+    if (c <= 0x20 || c >= 0x7F || c == '"') return false;
+  }
+  if (unquoted_out) unquoted_out->assign(raw.data(), raw.size());
+  return true;
 }
 
 std::string quote_etag(std::string_view unquoted_or_quoted) {
@@ -769,7 +788,10 @@ bool s3_sign_v4(const S3SigV4Input &in, S3SigV4Output *out,
         lname == "x-amz-content-sha256" || lname == "x-amz-security-token") {
       continue;
     }
-    if (lname == "content-md5" || lname.compare(0, 6, "x-amz-") == 0) {
+    // P67 (G63-P1-01): Include Volcengine TOS `x-tos-*` headers alongside
+    // `content-md5` and `x-amz-*` in AWS4-HMAC-SHA256 canonical signed headers.
+    if (lname == "content-md5" || lname.compare(0, 6, "x-amz-") == 0 ||
+        lname.compare(0, 6, "x-tos-") == 0) {
       auto it = canon_hdrs.find(lname);
       std::string v = trim_and_collapse_ws(h.value);
       if (it == canon_hdrs.end()) {
@@ -1042,11 +1064,93 @@ std::string s3_extract_xml_tag(std::string_view xml, std::string_view tag) {
   return val;
 }
 
-std::string s3_extract_error_code(std::string_view xml) {
+bool s3_detail::s3_extract_error_code_strict(std::string_view xml,
+                                             std::string *code_out,
+                                             bool *malformed_out) {
+  if (code_out) code_out->clear();
+  if (malformed_out) *malformed_out = false;
   size_t cur = 0;
   std::string_view err_block;
-  if (!find_next_xml_element(xml, "Error", &cur, &err_block)) return {};
-  return s3_extract_xml_tag(err_block, "Code");
+  if (!find_next_xml_element(xml, "Error", &cur, &err_block)) {
+    return false;
+  }
+  // Check for duplicate <Error> elements.
+  std::string_view dup_block;
+  if (find_next_xml_element(xml, "Error", &cur, &dup_block)) {
+    if (malformed_out) *malformed_out = true;
+    return true;
+  }
+  std::string code;
+  auto st = extract_singleton_xml_tag(err_block, "Code", &code);
+  if (st != XmlSingletonStatus::kOk || code.empty()) {
+    if (malformed_out) *malformed_out = true;
+    return true;
+  }
+  if (code_out) *code_out = std::move(code);
+  return true;
+}
+
+static std::string extract_json_string_field(std::string_view json,
+                                             std::string_view key) {
+  std::string pat;
+  pat.reserve(key.size() + 2);
+  pat.push_back('"');
+  pat.append(key.data(), key.size());
+  pat.push_back('"');
+  size_t pos = 0;
+  while ((pos = json.find(pat, pos)) != std::string_view::npos) {
+    size_t p = pos + pat.size();
+    while (p < json.size() &&
+           (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' ||
+            json[p] == '\n')) {
+      ++p;
+    }
+    if (p < json.size() && json[p] == ':') {
+      ++p;
+      while (p < json.size() &&
+             (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' ||
+              json[p] == '\n')) {
+        ++p;
+      }
+      if (p < json.size() && json[p] == '"') {
+        ++p;
+        std::string out;
+        while (p < json.size() && json[p] != '"') {
+          if (json[p] == '\\' && p + 1 < json.size()) ++p;
+          out.push_back(json[p++]);
+        }
+        if (p < json.size() && json[p] == '"') return out;
+      }
+    }
+    pos += pat.size();
+  }
+  return {};
+}
+
+std::string s3_extract_error_code(std::string_view xml) {
+  std::string code;
+  bool malformed = false;
+  if (s3_detail::s3_extract_error_code_strict(xml, &code, &malformed)) {
+    return malformed ? std::string("MalformedXML") : code;
+  }
+  // P67 (G63-P1-02): Fallback for TOS / S3 JSON error responses
+  // (`{"Code":"...","EC":"...","RequestId":"..."}`).
+  size_t first = xml.find_first_not_of(" \t\r\n");
+  if (first != std::string_view::npos && xml[first] == '{') {
+    std::string jcode = extract_json_string_field(xml, "Code");
+    if (!jcode.empty()) return jcode;
+  }
+  return {};
+}
+
+std::string s3_extract_error_ec(std::string_view body) {
+  std::string ec = s3_extract_xml_tag(body, "EC");
+  if (!ec.empty()) return ec;
+  size_t first = body.find_first_not_of(" \t\r\n");
+  if (first != std::string_view::npos && body[first] == '{') {
+    return extract_json_string_field(body, "EC");
+  }
+  return {};
 }
 
 bool s3_parse_list_v2_xml(std::string_view xml, S3ListV2Result *out) {
@@ -1153,6 +1257,26 @@ bool s3_parse_list_v2_xml(std::string_view xml, S3ListV2Result *out) {
       return false;
     }
     entry.etag = strip_etag_quotes(etag_raw);
+    // P67 (G63-P1-03) + P75 (G71-P1-04): Parse and URL-decode optional inline
+    // <UserMeta><Key>...</Key><Value>...</Value></UserMeta> returned by TOS/S3
+    // ListObjectsV2 when `fetch-meta=true`.
+    size_t um_cur = 0;
+    std::string_view um_block;
+    bool um_malformed = false;
+    while (find_next_xml_element_ex(c_block, "UserMeta", &um_cur, &um_block,
+                                    &um_malformed)) {
+      std::string mk, mv;
+      if (extract_singleton_xml_tag(um_block, "Key", &mk) ==
+              XmlSingletonStatus::kOk &&
+          !mk.empty()) {
+        (void)extract_singleton_xml_tag(um_block, "Value", &mv);
+        if (url_encoded) {
+          mk = s3_url_decode(mk, /*plus_as_space=*/false);
+        }
+        mv = s3_url_decode(mv, /*plus_as_space=*/false);
+        entry.user_meta.emplace_back(std::move(mk), std::move(mv));
+      }
+    }
     out->objects.push_back(std::move(entry));
   }
   if (c_malformed) return false;

@@ -173,11 +173,19 @@ class VersionedAttrCacheCoordinator {
     return 0;
   }
 
+  template <typename T, typename = void>
+  struct HasPosixCtimeUpdate : std::false_type {};
+  template <typename T>
+  struct HasPosixCtimeUpdate<
+      T, std::void_t<decltype(std::declval<T &>().ensure_posix_ext()),
+                     decltype(std::declval<T &>().set_ctime(
+                         std::declval<struct timespec>()))>> : std::true_type {};
+
   // Orders asynchronous parent directory mtime updates by monotonic timestamp
   // so out-of-order background refreshes never regress parent directory mtime,
   // while authoritative local mutating ops (`is_local_mutation = true`)
-  // unconditionally apply current wall-clock mtime even after an explicit
-  // future utime(now+86400s).
+  // unconditionally apply current wall-clock mtime & ctime even after an
+  // explicit future utime(now+86400s) or prior chown/chmod setting posix_ext.
   template <typename InodeT>
   bool try_update_parent_time_ordered(InodeT &parent_inode,
                                       const struct timespec &candidate_mtime,
@@ -192,6 +200,12 @@ class VersionedAttrCacheCoordinator {
       return false;
     }
     parent_inode.update_attr(parent_inode.attr.size, candidate_mtime);
+    if constexpr (HasPosixCtimeUpdate<InodeT>::value) {
+      if (is_local_mutation) {
+        parent_inode.ensure_posix_ext();
+        parent_inode.set_ctime(candidate_mtime);
+      }
+    }
     parent_time_updates_.fetch_add(1, std::memory_order_relaxed);
     return true;
   }

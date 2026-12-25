@@ -259,6 +259,10 @@ struct CloudDriveConfig {
   std::string s3_endpoint;
   std::string s3_bucket;
   std::string s3_prefix;
+  // P78 (G71-P2-17): When true, s3_prefix is strictly single-pass %HH decoded
+  // in finalize() (preserving '+' literally and rejecting %00 / malformed escapes).
+  bool s3_prefix_url_encoded = false;
+  bool s3_prefix_decoded_ = false;
   std::string s3_region;
   std::string s3_access_key;
   std::string s3_secret_key;
@@ -321,6 +325,15 @@ struct CloudDriveConfig {
   bool s3_reject_versioned_bucket = false;
   std::string s3_symlink_mode = "compat";
   uint64_t s3_fast_fail_sec = 0;
+  // P72 (G71-P0-13): Enable TOS FNS in-place PartUpdateProtocol on EOF appends.
+  bool s3_part_update_enabled = false;
+  // P75 (G71-P1-03): Optional mount default uid/gid used as fallback in
+  // chown/chgrp instead of raw ::geteuid()/::getegid() (preventing accidental
+  // root ownership escalation on chgrp-only calls).
+  bool has_default_uid = false;
+  uint32_t default_uid = 0;
+  bool has_default_gid = false;
+  uint32_t default_gid = 0;
 
   bool tls_verify = true;
   std::string ca_file;
@@ -522,6 +535,15 @@ struct CloudDriveConfig {
   // "v2" (default: scrypt KDF + per-file key + 64 KiB chunked AES-256-GCM AEAD,
   // transparently reads legacy v1 files) or "v1" (legacy AES-256-CTR).
   std::string crypt_format = "v2";
+  // P76 (G71-P1-28): EnvelopeCryptManager cleanup-only mode & logical
+  // AccessPointAuth CIDR / UID-GID squash policy configuration.
+  bool crypt_envelope_cleanup_only = false;
+  std::string access_point_allowed_cidrs;
+  bool access_point_root_squash = false;
+  bool access_point_all_squash = false;
+  uint32_t access_point_anon_uid = 65534;
+  uint32_t access_point_anon_gid = 65534;
+  bool access_point_readonly = false;
   uint64_t large_file_read_only = 0;
   std::string ignore_patterns;
   uint64_t disk_space_total_size = 0;

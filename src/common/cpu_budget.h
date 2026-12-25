@@ -41,6 +41,8 @@ struct AutoResourceBudget {
   uint32_t http_max_host_connections = 256;
   uint32_t upload_concurrency = 4;
   uint32_t parallel_download_concurrency = 4;
+  // P69 (G63-P1-21): Recommended worker thread budget = max(16, ceil(eff * 1.2)).
+  uint32_t worker_threads = 16;
 
   static AutoResourceBudget from_effective_cpus(double cpus,
                                                 bool managed_pool = false);

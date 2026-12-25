@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# P70 (G63-P1-27): Dedicated fusemonitor startup wrapper (aligned with
+# ByteFuse fusemonitor_run) setting bounded nofile, RES_OPTIONS, and prctl
+# THP disable before launching `ossfs2 monitor`.
+set -euo pipefail
+
+ulimit -n "${OSSFS2_MONITOR_NOFILE:-65536}" 2>/dev/null || true
+export RES_OPTIONS="${RES_OPTIONS:-timeout:1 attempts:1}"
+OSSFS2_BIN="${OSSFS2_BIN:-/usr/local/bin/ossfs2}"
+PRCTL_BIN="${OSSFS2_PRCTL_EXEC:-/usr/local/bin/ossfs2-prctl-exec}"
+
+if [ "${OSSFS2_DRY_RUN:-0}" = "1" ]; then
+  echo "DRY_RUN monitor bin=${OSSFS2_BIN} RES_OPTIONS=${RES_OPTIONS} args=$*"
+  exit 0
+fi
+
+if [ -x "$PRCTL_BIN" ]; then
+  exec "$PRCTL_BIN" "$OSSFS2_BIN" monitor "$@"
+fi
+exec "$OSSFS2_BIN" monitor "$@"

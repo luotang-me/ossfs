@@ -82,6 +82,34 @@ struct MetricTagSchema {
     merged.insert(merged.end(), local_tags.begin(), local_tags.end());
     return sanitize_tags(merged);
   }
+
+  std::string format_prometheus_tags(
+      const std::vector<std::pair<std::string, std::string>> &tags) const {
+    std::vector<std::pair<std::string_view, std::string_view>> sv_tags;
+    sv_tags.reserve(tags.size());
+    for (const auto &kv : tags) {
+      sv_tags.emplace_back(kv.first, kv.second);
+    }
+    auto clean = sanitize_tags(sv_tags);
+    if (clean.empty()) return {};
+    std::string out = "{";
+    for (size_t i = 0; i < clean.size(); ++i) {
+      if (i > 0) out.push_back(',');
+      out += clean[i].first;
+      out += "=\"";
+      for (char c : clean[i].second) {
+        if (c == '\\' || c == '"') out.push_back('\\');
+        if (c == '\n') {
+          out += "\\n";
+        } else {
+          out.push_back(c);
+        }
+      }
+      out.push_back('"');
+    }
+    out.push_back('}');
+    return out;
+  }
 };
 
 inline constexpr std::array<TagSchemaEntry, 3> kFuseOpTags = {{
@@ -101,6 +129,13 @@ inline constexpr std::array<TagSchemaEntry, 2> kQosDimTags = {{
     {"action", "admit"},
 }};
 
+// P51 (W14 / P1-34): Compile-time tag schema guard for SharedStagingQuota
+// metrics — intentionally forbids unbounded per-mount/per-path labels!
+inline constexpr std::array<TagSchemaEntry, 2> kStagingQuotaTags = {{
+    {"scope", "shared"},
+    {"tier", "all"},
+}};
+
 inline constexpr bool sv_equal(std::string_view a, std::string_view b) {
   return a.size() == b.size() && a.compare(b) == 0;
 }
@@ -116,6 +151,11 @@ inline constexpr MetricTagSchema MetricTagSchemaFor(std::string_view metric) {
   }
   if (sv_equal(metric, "ossfs2_qos_events")) {
     return MetricTagSchema{metric, kQosDimTags.data(), kQosDimTags.size()};
+  }
+  if (sv_equal(metric, "ossfs2_shared_staging_quota_bytes") ||
+      sv_equal(metric, "ossfs2_shared_staging_quota_events")) {
+    return MetricTagSchema{metric, kStagingQuotaTags.data(),
+                           kStagingQuotaTags.size()};
   }
   return MetricTagSchema{metric, nullptr, 0};
 }

@@ -17,7 +17,14 @@
 #include "jdo_sdk_loader.h"
 
 #include <dlfcn.h>
+#include <sys/stat.h>
+#ifdef __linux__
+#include <link.h>
+#endif
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 
 #include "common/logger.h"
@@ -25,6 +32,12 @@
 namespace JindoSDK {
 
 static void *g_sdk_handle = nullptr;
+static std::mutex g_load_mu;
+static std::atomic<bool> g_loaded{false};
+static std::atomic<bool> g_draining{false};
+static std::atomic<uint64_t> g_inflight{0};
+static std::mutex g_drain_mu;
+static std::condition_variable g_drain_cv;
 
 // --- Function pointer definitions (all initialized to nullptr) ---
 
@@ -146,146 +159,357 @@ bool (*removeXAttr)(JdoHandleCtx_t, const char *, JdoXAttr_t,
 
 // --- Loader ---
 
-#define LOAD_SYM(name)                                             \
-  do {                                                             \
-    name = reinterpret_cast<decltype(name)>(dlsym(handle, #name)); \
-    if (!name) {                                                   \
-      LOG_ERROR("dlsym failed for `", #name);                      \
-      return false;                                                \
-    }                                                              \
-  } while (0)
+bool is_loaded() { return g_loaded.load(std::memory_order_acquire); }
 
-// For functions whose C name has jdo_ prefix but our pointer drops it.
-#define LOAD_JDO(ptr_name, c_name)                                           \
+ScopedCallGate::ScopedCallGate() {
+  if (!g_draining.load(std::memory_order_acquire) &&
+      g_loaded.load(std::memory_order_acquire)) {
+    g_inflight.fetch_add(1, std::memory_order_acq_rel);
+    if (g_draining.load(std::memory_order_acquire)) {
+      if (g_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        std::lock_guard<std::mutex> lk(g_drain_mu);
+        g_drain_cv.notify_all();
+      }
+      active_ = false;
+    } else {
+      active_ = true;
+    }
+  }
+}
+
+ScopedCallGate::~ScopedCallGate() {
+  if (active_) {
+    if (g_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      std::lock_guard<std::mutex> lk(g_drain_mu);
+      g_drain_cv.notify_all();
+    }
+  }
+}
+
+uint64_t inflight_count() {
+  return g_inflight.load(std::memory_order_acquire);
+}
+
+bool drain_inflight(uint64_t timeout_ms) {
+  g_draining.store(true, std::memory_order_release);
+  std::unique_lock<std::mutex> lk(g_drain_mu);
+  bool drained = g_drain_cv.wait_for(
+      lk, std::chrono::milliseconds(timeout_ms),
+      []() { return g_inflight.load(std::memory_order_acquire) == 0; });
+  g_draining.store(false, std::memory_order_release);
+  return drained;
+}
+
+bool load() {
+  // P67 (G63-P1-23): Retryable mutex-guarded loader (no permanent call_once
+  // lock-in on transient dlopen failure), RTLD_LOCAL symbol isolation, and
+  // dlinfo(RTLD_DI_LINKMAP) resident ELF verification.
+  if (g_loaded.load(std::memory_order_acquire)) return true;
+  std::lock_guard<std::mutex> lk(g_load_mu);
+  if (g_loaded.load(std::memory_order_acquire)) return true;
+
+  void *handle =
+      dlopen("libjindosdk_c.so.6", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+  if (!handle) {
+    LOG_ERROR("dlopen libjindosdk_c.so.6 failed: `", dlerror());
+    return false;
+  }
+#ifdef __linux__
+  struct link_map *lmap = nullptr;
+  if (dlinfo(handle, RTLD_DI_LINKMAP, &lmap) != 0 || lmap == nullptr ||
+      lmap->l_addr == 0) {
+    LOG_ERROR("dlinfo resident ELF verification failed for libjindosdk_c.so.6");
+    return false;
+  }
+  // G71-P2-12: Verify loaded .so file identity via lmap->l_name stat.
+  if (lmap->l_name == nullptr || lmap->l_name[0] == '\0') {
+    LOG_ERROR("dlinfo returned empty l_name for libjindosdk_c.so.6");
+    return false;
+  }
+  struct stat so_st {};
+  if (::stat(lmap->l_name, &so_st) != 0 || !S_ISREG(so_st.st_mode) ||
+      so_st.st_size <= 0) {
+    LOG_ERROR("Loaded JindoSDK .so identity stat failed for `", lmap->l_name);
+    return false;
+  }
+#endif
+
+  // G71-P2-12: Resolve all symbols into a local staging struct first so global
+  // function pointers are never left half-populated on partial dlsym failure.
+  struct ResolvedSyms {
+    decltype(createStore) s_createStore = nullptr;
+    decltype(destroyStore) s_destroyStore = nullptr;
+    decltype(freeStore) s_freeStore = nullptr;
+    decltype(init) s_init = nullptr;
+    decltype(createHandleCtx1) s_createHandleCtx1 = nullptr;
+    decltype(createHandleCtx2) s_createHandleCtx2 = nullptr;
+    decltype(freeHandleCtx) s_freeHandleCtx = nullptr;
+    decltype(getHandleCtxErrorCode) s_getHandleCtxErrorCode = nullptr;
+    decltype(getHandleCtxErrorMsg) s_getHandleCtxErrorMsg = nullptr;
+    decltype(createOptions) s_createOptions = nullptr;
+    decltype(freeOptions) s_freeOptions = nullptr;
+    decltype(setOption) s_setOption = nullptr;
+    decltype(getFileStatus) s_getFileStatus = nullptr;
+    decltype(getFileLinkStatus) s_getFileLinkStatus = nullptr;
+    decltype(freeFileStatus) s_freeFileStatus = nullptr;
+    decltype(getFileStatusPath) s_getFileStatusPath = nullptr;
+    decltype(getFileStatusUser) s_getFileStatusUser = nullptr;
+    decltype(getFileStatusGroup) s_getFileStatusGroup = nullptr;
+    decltype(getFileStatusType) s_getFileStatusType = nullptr;
+    decltype(getFileStatusPerm) s_getFileStatusPerm = nullptr;
+    decltype(getFileStatusSize) s_getFileStatusSize = nullptr;
+    decltype(getFileStatusMtime) s_getFileStatusMtime = nullptr;
+    decltype(getFileStatusAtime) s_getFileStatusAtime = nullptr;
+    decltype(listDir) s_listDir = nullptr;
+    decltype(freeListDirResult) s_freeListDirResult = nullptr;
+    decltype(getListDirResultSize) s_getListDirResultSize = nullptr;
+    decltype(isListDirResultTruncated) s_isListDirResultTruncated = nullptr;
+    decltype(getListDirResultNextMarker) s_getListDirResultNextMarker = nullptr;
+    decltype(getListDirFileStatus) s_getListDirFileStatus = nullptr;
+    decltype(mkdir) s_mkdir = nullptr;
+    decltype(rename) s_rename = nullptr;
+    decltype(remove) s_remove = nullptr;
+    decltype(truncate) s_truncate = nullptr;
+    decltype(fallocate) s_fallocate = nullptr;
+    decltype(setPermission) s_setPermission = nullptr;
+    decltype(setOwner) s_setOwner = nullptr;
+    decltype(setTimes) s_setTimes = nullptr;
+    decltype(open) s_open = nullptr;
+    decltype(close) s_close = nullptr;
+    decltype(freeIOContext) s_freeIOContext = nullptr;
+    decltype(read) s_read = nullptr;
+    decltype(pread) s_pread = nullptr;
+    decltype(write) s_write = nullptr;
+    decltype(seek) s_seek = nullptr;
+    decltype(tell) s_tell = nullptr;
+    decltype(getFileLength) s_getFileLength = nullptr;
+    decltype(flush) s_flush = nullptr;
+    decltype(createLockInfo) s_createLockInfo = nullptr;
+    decltype(freeLockInfo) s_freeLockInfo = nullptr;
+    decltype(setLockInfoOffset) s_setLockInfoOffset = nullptr;
+    decltype(getLockInfoOffset) s_getLockInfoOffset = nullptr;
+    decltype(setLockInfoLength) s_setLockInfoLength = nullptr;
+    decltype(getLockInfoLength) s_getLockInfoLength = nullptr;
+    decltype(setLockInfoType) s_setLockInfoType = nullptr;
+    decltype(getLockInfoType) s_getLockInfoType = nullptr;
+    decltype(setLockInfoPid) s_setLockInfoPid = nullptr;
+    decltype(getLockInfoPid) s_getLockInfoPid = nullptr;
+    decltype(setLockInfoOwner) s_setLockInfoOwner = nullptr;
+    decltype(getLockInfoOwner) s_getLockInfoOwner = nullptr;
+    decltype(setLock) s_setLock = nullptr;
+    decltype(getLock) s_getLock = nullptr;
+    decltype(createSymlink) s_createSymlink = nullptr;
+    decltype(getLinkTarget) s_getLinkTarget = nullptr;
+    decltype(createXAttr) s_createXAttr = nullptr;
+    decltype(freeXAttr) s_freeXAttr = nullptr;
+    decltype(setXAttrNamespace) s_setXAttrNamespace = nullptr;
+    decltype(getXAttrNamespace) s_getXAttrNamespace = nullptr;
+    decltype(setXAttrName) s_setXAttrName = nullptr;
+    decltype(getXAttrName) s_getXAttrName = nullptr;
+    decltype(setXAttrValue) s_setXAttrValue = nullptr;
+    decltype(getXAttrValue) s_getXAttrValue = nullptr;
+    decltype(getXAttrs) s_getXAttrs = nullptr;
+    decltype(freeXAttrList) s_freeXAttrList = nullptr;
+    decltype(getXAttrListSize) s_getXAttrListSize = nullptr;
+    decltype(getXAttrsListIterator) s_getXAttrsListIterator = nullptr;
+    decltype(setXAttr) s_setXAttr = nullptr;
+    decltype(removeXAttr) s_removeXAttr = nullptr;
+  } syms;
+
+#define LOAD_JDO_LOCAL(ptr_name, c_name)                                     \
   do {                                                                       \
-    ptr_name = reinterpret_cast<decltype(ptr_name)>(dlsym(handle, #c_name)); \
-    if (!ptr_name) {                                                         \
+    syms.s_##ptr_name =                                                      \
+        reinterpret_cast<decltype(ptr_name)>(dlsym(handle, #c_name));        \
+    if (!syms.s_##ptr_name) {                                                \
       LOG_ERROR("dlsym failed for `", #c_name);                              \
-      result = false;                                                        \
-      return;                                                                \
+      return false;                                                          \
     }                                                                        \
   } while (0)
 
-bool load() {
-  static std::once_flag once;
-  static bool result = false;
+  // Store lifecycle
+  LOAD_JDO_LOCAL(createStore, jdo_createStore);
+  LOAD_JDO_LOCAL(destroyStore, jdo_destroyStore);
+  LOAD_JDO_LOCAL(freeStore, jdo_freeStore);
 
-  std::call_once(once, []() {
-    void *handle = dlopen("libjindosdk_c.so.6", RTLD_NOW | RTLD_GLOBAL);
-    if (!handle) {
-      LOG_ERROR("dlopen libjindosdk_c.so.6 failed: `", dlerror());
-      result = false;
-      return;
-    }
-    g_sdk_handle = handle;
+  // Handle context
+  LOAD_JDO_LOCAL(init, jdo_init);
+  LOAD_JDO_LOCAL(createHandleCtx1, jdo_createHandleCtx1);
+  LOAD_JDO_LOCAL(createHandleCtx2, jdo_createHandleCtx2);
+  LOAD_JDO_LOCAL(freeHandleCtx, jdo_freeHandleCtx);
+  LOAD_JDO_LOCAL(getHandleCtxErrorCode, jdo_getHandleCtxErrorCode);
+  LOAD_JDO_LOCAL(getHandleCtxErrorMsg, jdo_getHandleCtxErrorMsg);
 
-    // Store lifecycle
-    LOAD_JDO(createStore, jdo_createStore);
-    LOAD_JDO(destroyStore, jdo_destroyStore);
-    LOAD_JDO(freeStore, jdo_freeStore);
+  // Options
+  LOAD_JDO_LOCAL(createOptions, jdo_createOptions);
+  LOAD_JDO_LOCAL(freeOptions, jdo_freeOptions);
+  LOAD_JDO_LOCAL(setOption, jdo_setOption);
 
-    // Handle context
-    LOAD_JDO(init, jdo_init);
-    LOAD_JDO(createHandleCtx1, jdo_createHandleCtx1);
-    LOAD_JDO(createHandleCtx2, jdo_createHandleCtx2);
-    LOAD_JDO(freeHandleCtx, jdo_freeHandleCtx);
-    LOAD_JDO(getHandleCtxErrorCode, jdo_getHandleCtxErrorCode);
-    LOAD_JDO(getHandleCtxErrorMsg, jdo_getHandleCtxErrorMsg);
+  // File status
+  LOAD_JDO_LOCAL(getFileStatus, jdo_getFileStatus);
+  LOAD_JDO_LOCAL(getFileLinkStatus, jdo_getFileLinkStatus);
+  LOAD_JDO_LOCAL(freeFileStatus, jdo_freeFileStatus);
+  LOAD_JDO_LOCAL(getFileStatusPath, jdo_getFileStatusPath);
+  LOAD_JDO_LOCAL(getFileStatusUser, jdo_getFileStatusUser);
+  LOAD_JDO_LOCAL(getFileStatusGroup, jdo_getFileStatusGroup);
+  LOAD_JDO_LOCAL(getFileStatusType, jdo_getFileStatusType);
+  LOAD_JDO_LOCAL(getFileStatusPerm, jdo_getFileStatusPerm);
+  LOAD_JDO_LOCAL(getFileStatusSize, jdo_getFileStatusSize);
+  LOAD_JDO_LOCAL(getFileStatusMtime, jdo_getFileStatusMtime);
+  LOAD_JDO_LOCAL(getFileStatusAtime, jdo_getFileStatusAtime);
 
-    // Options
-    LOAD_JDO(createOptions, jdo_createOptions);
-    LOAD_JDO(freeOptions, jdo_freeOptions);
-    LOAD_JDO(setOption, jdo_setOption);
+  // List dir
+  LOAD_JDO_LOCAL(listDir, jdo_listDir);
+  LOAD_JDO_LOCAL(freeListDirResult, jdo_freeListDirResult);
+  LOAD_JDO_LOCAL(getListDirResultSize, jdo_getListDirResultSize);
+  LOAD_JDO_LOCAL(isListDirResultTruncated, jdo_isListDirResultTruncated);
+  LOAD_JDO_LOCAL(getListDirResultNextMarker, jdo_getListDirResultNextMarker);
+  LOAD_JDO_LOCAL(getListDirFileStatus, jdo_getListDirFileStatus);
 
-    // File status
-    LOAD_JDO(getFileStatus, jdo_getFileStatus);
-    LOAD_JDO(getFileLinkStatus, jdo_getFileLinkStatus);
-    LOAD_JDO(freeFileStatus, jdo_freeFileStatus);
-    LOAD_JDO(getFileStatusPath, jdo_getFileStatusPath);
-    LOAD_JDO(getFileStatusUser, jdo_getFileStatusUser);
-    LOAD_JDO(getFileStatusGroup, jdo_getFileStatusGroup);
-    LOAD_JDO(getFileStatusType, jdo_getFileStatusType);
-    LOAD_JDO(getFileStatusPerm, jdo_getFileStatusPerm);
-    LOAD_JDO(getFileStatusSize, jdo_getFileStatusSize);
-    LOAD_JDO(getFileStatusMtime, jdo_getFileStatusMtime);
-    LOAD_JDO(getFileStatusAtime, jdo_getFileStatusAtime);
+  // File operations
+  LOAD_JDO_LOCAL(mkdir, jdo_mkdir);
+  LOAD_JDO_LOCAL(rename, jdo_rename);
+  LOAD_JDO_LOCAL(remove, jdo_remove);
+  LOAD_JDO_LOCAL(truncate, jdo_truncate);
+  LOAD_JDO_LOCAL(fallocate, jdo_fallocate);
 
-    // List dir
-    LOAD_JDO(listDir, jdo_listDir);
-    LOAD_JDO(freeListDirResult, jdo_freeListDirResult);
-    LOAD_JDO(getListDirResultSize, jdo_getListDirResultSize);
-    LOAD_JDO(isListDirResultTruncated, jdo_isListDirResultTruncated);
-    LOAD_JDO(getListDirResultNextMarker, jdo_getListDirResultNextMarker);
-    LOAD_JDO(getListDirFileStatus, jdo_getListDirFileStatus);
+  // Permission / ownership / times
+  LOAD_JDO_LOCAL(setPermission, jdo_setPermission);
+  LOAD_JDO_LOCAL(setOwner, jdo_setOwner);
+  LOAD_JDO_LOCAL(setTimes, jdo_setTimes);
 
-    // File operations
-    LOAD_JDO(mkdir, jdo_mkdir);
-    LOAD_JDO(rename, jdo_rename);
-    LOAD_JDO(remove, jdo_remove);
-    LOAD_JDO(truncate, jdo_truncate);
-    LOAD_JDO(fallocate, jdo_fallocate);
+  // IO context
+  LOAD_JDO_LOCAL(open, jdo_open);
+  LOAD_JDO_LOCAL(close, jdo_close);
+  LOAD_JDO_LOCAL(freeIOContext, jdo_freeIOContext);
+  LOAD_JDO_LOCAL(read, jdo_read);
+  LOAD_JDO_LOCAL(pread, jdo_pread);
+  LOAD_JDO_LOCAL(write, jdo_write);
+  LOAD_JDO_LOCAL(seek, jdo_seek);
+  LOAD_JDO_LOCAL(tell, jdo_tell);
+  LOAD_JDO_LOCAL(getFileLength, jdo_getFileLength);
+  LOAD_JDO_LOCAL(flush, jdo_flush);
 
-    // Permission / ownership / times
-    LOAD_JDO(setPermission, jdo_setPermission);
-    LOAD_JDO(setOwner, jdo_setOwner);
-    LOAD_JDO(setTimes, jdo_setTimes);
+  // Lock
+  LOAD_JDO_LOCAL(createLockInfo, jdo_createLockInfo);
+  LOAD_JDO_LOCAL(freeLockInfo, jdo_freeLockInfo);
+  LOAD_JDO_LOCAL(setLockInfoOffset, jdo_setLockInfoOffset);
+  LOAD_JDO_LOCAL(getLockInfoOffset, jdo_getLockInfoOffset);
+  LOAD_JDO_LOCAL(setLockInfoLength, jdo_setLockInfoLength);
+  LOAD_JDO_LOCAL(getLockInfoLength, jdo_getLockInfoLength);
+  LOAD_JDO_LOCAL(setLockInfoType, jdo_setLockInfoType);
+  LOAD_JDO_LOCAL(getLockInfoType, jdo_getLockInfoType);
+  LOAD_JDO_LOCAL(setLockInfoPid, jdo_setLockInfoPid);
+  LOAD_JDO_LOCAL(getLockInfoPid, jdo_getLockInfoPid);
+  LOAD_JDO_LOCAL(setLockInfoOwner, jdo_setLockInfoOwner);
+  LOAD_JDO_LOCAL(getLockInfoOwner, jdo_getLockInfoOwner);
+  LOAD_JDO_LOCAL(setLock, jdo_setLock);
+  LOAD_JDO_LOCAL(getLock, jdo_getLock);
 
-    // IO context
-    LOAD_JDO(open, jdo_open);
-    LOAD_JDO(close, jdo_close);
-    LOAD_JDO(freeIOContext, jdo_freeIOContext);
-    LOAD_JDO(read, jdo_read);
-    LOAD_JDO(pread, jdo_pread);
-    LOAD_JDO(write, jdo_write);
-    LOAD_JDO(seek, jdo_seek);
-    LOAD_JDO(tell, jdo_tell);
-    LOAD_JDO(getFileLength, jdo_getFileLength);
-    LOAD_JDO(flush, jdo_flush);
+  // Symlink
+  LOAD_JDO_LOCAL(createSymlink, jdo_createSymlink);
+  LOAD_JDO_LOCAL(getLinkTarget, jdo_getLinkTarget);
 
-    // Lock
-    LOAD_JDO(createLockInfo, jdo_createLockInfo);
-    LOAD_JDO(freeLockInfo, jdo_freeLockInfo);
-    LOAD_JDO(setLockInfoOffset, jdo_setLockInfoOffset);
-    LOAD_JDO(getLockInfoOffset, jdo_getLockInfoOffset);
-    LOAD_JDO(setLockInfoLength, jdo_setLockInfoLength);
-    LOAD_JDO(getLockInfoLength, jdo_getLockInfoLength);
-    LOAD_JDO(setLockInfoType, jdo_setLockInfoType);
-    LOAD_JDO(getLockInfoType, jdo_getLockInfoType);
-    LOAD_JDO(setLockInfoPid, jdo_setLockInfoPid);
-    LOAD_JDO(getLockInfoPid, jdo_getLockInfoPid);
-    LOAD_JDO(setLockInfoOwner, jdo_setLockInfoOwner);
-    LOAD_JDO(getLockInfoOwner, jdo_getLockInfoOwner);
-    LOAD_JDO(setLock, jdo_setLock);
-    LOAD_JDO(getLock, jdo_getLock);
+  // XAttr
+  LOAD_JDO_LOCAL(createXAttr, jdo_createXAttr);
+  LOAD_JDO_LOCAL(freeXAttr, jdo_freeXAttr);
+  LOAD_JDO_LOCAL(setXAttrNamespace, jdo_setXAttrNamespace);
+  LOAD_JDO_LOCAL(getXAttrNamespace, jdo_getXAttrNamespace);
+  LOAD_JDO_LOCAL(setXAttrName, jdo_setXAttrName);
+  LOAD_JDO_LOCAL(getXAttrName, jdo_getXAttrName);
+  LOAD_JDO_LOCAL(setXAttrValue, jdo_setXAttrValue);
+  LOAD_JDO_LOCAL(getXAttrValue, jdo_getXAttrValue);
+  LOAD_JDO_LOCAL(getXAttrs, jdo_getXAttrs);
+  LOAD_JDO_LOCAL(freeXAttrList, jdo_freeXAttrList);
+  LOAD_JDO_LOCAL(getXAttrListSize, jdo_getXAttrListSize);
+  LOAD_JDO_LOCAL(getXAttrsListIterator, jdo_getXAttrsListIterator);
+  LOAD_JDO_LOCAL(setXAttr, jdo_setXAttr);
+  LOAD_JDO_LOCAL(removeXAttr, jdo_removeXAttr);
 
-    // Symlink
-    LOAD_JDO(createSymlink, jdo_createSymlink);
-    LOAD_JDO(getLinkTarget, jdo_getLinkTarget);
+#undef LOAD_JDO_LOCAL
 
-    // XAttr
-    LOAD_JDO(createXAttr, jdo_createXAttr);
-    LOAD_JDO(freeXAttr, jdo_freeXAttr);
-    LOAD_JDO(setXAttrNamespace, jdo_setXAttrNamespace);
-    LOAD_JDO(getXAttrNamespace, jdo_getXAttrNamespace);
-    LOAD_JDO(setXAttrName, jdo_setXAttrName);
-    LOAD_JDO(getXAttrName, jdo_getXAttrName);
-    LOAD_JDO(setXAttrValue, jdo_setXAttrValue);
-    LOAD_JDO(getXAttrValue, jdo_getXAttrValue);
-    LOAD_JDO(getXAttrs, jdo_getXAttrs);
-    LOAD_JDO(freeXAttrList, jdo_freeXAttrList);
-    LOAD_JDO(getXAttrListSize, jdo_getXAttrListSize);
-    LOAD_JDO(getXAttrsListIterator, jdo_getXAttrsListIterator);
-    LOAD_JDO(setXAttr, jdo_setXAttr);
-    LOAD_JDO(removeXAttr, jdo_removeXAttr);
+  // Commit all resolved symbols together before publishing g_loaded=true.
+  createStore = syms.s_createStore;
+  destroyStore = syms.s_destroyStore;
+  freeStore = syms.s_freeStore;
+  init = syms.s_init;
+  createHandleCtx1 = syms.s_createHandleCtx1;
+  createHandleCtx2 = syms.s_createHandleCtx2;
+  freeHandleCtx = syms.s_freeHandleCtx;
+  getHandleCtxErrorCode = syms.s_getHandleCtxErrorCode;
+  getHandleCtxErrorMsg = syms.s_getHandleCtxErrorMsg;
+  createOptions = syms.s_createOptions;
+  freeOptions = syms.s_freeOptions;
+  setOption = syms.s_setOption;
+  getFileStatus = syms.s_getFileStatus;
+  getFileLinkStatus = syms.s_getFileLinkStatus;
+  freeFileStatus = syms.s_freeFileStatus;
+  getFileStatusPath = syms.s_getFileStatusPath;
+  getFileStatusUser = syms.s_getFileStatusUser;
+  getFileStatusGroup = syms.s_getFileStatusGroup;
+  getFileStatusType = syms.s_getFileStatusType;
+  getFileStatusPerm = syms.s_getFileStatusPerm;
+  getFileStatusSize = syms.s_getFileStatusSize;
+  getFileStatusMtime = syms.s_getFileStatusMtime;
+  getFileStatusAtime = syms.s_getFileStatusAtime;
+  listDir = syms.s_listDir;
+  freeListDirResult = syms.s_freeListDirResult;
+  getListDirResultSize = syms.s_getListDirResultSize;
+  isListDirResultTruncated = syms.s_isListDirResultTruncated;
+  getListDirResultNextMarker = syms.s_getListDirResultNextMarker;
+  getListDirFileStatus = syms.s_getListDirFileStatus;
+  mkdir = syms.s_mkdir;
+  rename = syms.s_rename;
+  remove = syms.s_remove;
+  truncate = syms.s_truncate;
+  fallocate = syms.s_fallocate;
+  setPermission = syms.s_setPermission;
+  setOwner = syms.s_setOwner;
+  setTimes = syms.s_setTimes;
+  open = syms.s_open;
+  close = syms.s_close;
+  freeIOContext = syms.s_freeIOContext;
+  read = syms.s_read;
+  pread = syms.s_pread;
+  write = syms.s_write;
+  seek = syms.s_seek;
+  tell = syms.s_tell;
+  getFileLength = syms.s_getFileLength;
+  flush = syms.s_flush;
+  createLockInfo = syms.s_createLockInfo;
+  freeLockInfo = syms.s_freeLockInfo;
+  setLockInfoOffset = syms.s_setLockInfoOffset;
+  getLockInfoOffset = syms.s_getLockInfoOffset;
+  setLockInfoLength = syms.s_setLockInfoLength;
+  getLockInfoLength = syms.s_getLockInfoLength;
+  setLockInfoType = syms.s_setLockInfoType;
+  getLockInfoType = syms.s_getLockInfoType;
+  setLockInfoPid = syms.s_setLockInfoPid;
+  getLockInfoPid = syms.s_getLockInfoPid;
+  setLockInfoOwner = syms.s_setLockInfoOwner;
+  getLockInfoOwner = syms.s_getLockInfoOwner;
+  setLock = syms.s_setLock;
+  getLock = syms.s_getLock;
+  createSymlink = syms.s_createSymlink;
+  getLinkTarget = syms.s_getLinkTarget;
+  createXAttr = syms.s_createXAttr;
+  freeXAttr = syms.s_freeXAttr;
+  setXAttrNamespace = syms.s_setXAttrNamespace;
+  getXAttrNamespace = syms.s_getXAttrNamespace;
+  setXAttrName = syms.s_setXAttrName;
+  getXAttrName = syms.s_getXAttrName;
+  setXAttrValue = syms.s_setXAttrValue;
+  getXAttrValue = syms.s_getXAttrValue;
+  getXAttrs = syms.s_getXAttrs;
+  freeXAttrList = syms.s_freeXAttrList;
+  getXAttrListSize = syms.s_getXAttrListSize;
+  getXAttrsListIterator = syms.s_getXAttrsListIterator;
+  setXAttr = syms.s_setXAttr;
+  removeXAttr = syms.s_removeXAttr;
 
-    result = true;
-    LOG_INFO("JindoSDK loaded successfully via dlopen");
-  });
-
-  return result;
+  g_sdk_handle = handle;
+  g_loaded.store(true, std::memory_order_release);
+  LOG_INFO("JindoSDK loaded successfully via dlopen (RTLD_LOCAL|RTLD_NODELETE)");
+  return true;
 }
-
-#undef LOAD_SYM
-#undef LOAD_JDO
 
 }  // namespace JindoSDK

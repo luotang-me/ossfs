@@ -191,6 +191,7 @@ class MmapNodeTable {
   static constexpr uint32_t kFlagIsDir = 1u << 1;
   static constexpr uint32_t kFlagUnlinked = 1u << 2;
   static constexpr uint32_t kFlagIsSymlink = 1u << 3;
+  static constexpr uint32_t kFlagDeleted = 1u << 4;
 
   struct alignas(64) SuperHeader {
     uint64_t magic = 0;
@@ -372,7 +373,7 @@ class MmapNodeTable {
     return done_oplog_.lookup(fuse_unique, opcode, out);
   }
 
-  int checkpoint();
+  int checkpoint(uint64_t deadline_ms = 0);
   size_t reclaim_free_pages(size_t max_reclaim_bytes = kUnlimitedReclaimBytes,
                             ReclaimStats *stats_out = nullptr);
   bool get_node(uint64_t nodeid, NodeRecord *out) const;
@@ -432,6 +433,15 @@ class MmapNodeTable {
     std::lock_guard<std::mutex> lk(mu_);
     return checkpoints_;
   }
+  // P55 (P3-09): Check whether `nodeid` has been permanently tombstoned via
+  // remove_node() so stale re-upserts cannot resurrect deleted nodeids.
+  bool is_deleted_nodeid(uint64_t nodeid) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return deleted_nodeids_.count(nodeid) > 0;
+  }
+  uint64_t slow_sync_warnings() const {
+    return slow_sync_warnings_.load(std::memory_order_relaxed);
+  }
   ThreeTierNamePool &name_pool() { return name_pool_; }
   DoneOplogMap &done_oplog() { return done_oplog_; }
 
@@ -489,7 +499,12 @@ class MmapNodeTable {
   uint64_t va_expansions_ = 0;
   size_t total_reclaimed_bytes_ = 0;
   std::unordered_map<uint64_t, size_t> nodeid_to_slot_;
+  std::unordered_set<uint64_t> deleted_nodeids_;
+  std::atomic<uint64_t> slow_sync_warnings_{0};
   std::vector<size_t> free_slots_;
+  // P68 (G63-P1-18): Hold tombstoned slots until synced/checkpointed so an
+  // immediate reuse cannot overwrite an unflushed kFlagDeleted tombstone!
+  std::vector<size_t> unflushed_tombstone_slots_;
   std::deque<size_t> pending_reclaim_slots_;
   std::unordered_set<size_t> pending_reclaim_set_;
   ThreeTierNamePool name_pool_;

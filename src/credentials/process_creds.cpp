@@ -16,8 +16,11 @@
 
 #include "process_creds.h"
 
+#include <openssl/crypto.h>
+
 #include "common/diagnostic_log.h"
 #include "common/logger.h"
+#include "common/macros.h"
 #include "common/utils.h"
 
 namespace OssFileSystem {
@@ -37,6 +40,16 @@ int ProcessCredentialsProvider::get_credentials(ObjCredentials &out_creds,
   if (args_.empty()) return -EINVAL;
 
   std::string stdout_output, stderr_output;
+  DEFER({
+    if (!stdout_output.empty()) {
+      OPENSSL_cleanse(&stdout_output[0], stdout_output.size());
+      stdout_output.clear();
+    }
+    if (!stderr_output.empty()) {
+      OPENSSL_cleanse(&stderr_output[0], stderr_output.size());
+      stderr_output.clear();
+    }
+  });
   int r = run_process_safe(args_, stdout_output, stderr_output, 1048576, 10);
   if (r != 0) {
     LOG_ERROR("Failed to run command '`' with r `, stderr is `",
@@ -46,6 +59,13 @@ int ProcessCredentialsProvider::get_credentials(ObjCredentials &out_creds,
   }
 
   CredentialsParser::Result creds_map;
+  DEFER({
+    for (auto &kv : creds_map) {
+      if (!kv.second.empty()) {
+        OPENSSL_cleanse(&kv.second[0], kv.second.size());
+      }
+    }
+  });
   r = CredentialsParser::from_json(stdout_output, creds_map);
   if (r != 0) {
     LOG_ERROR("failed to parse credential from cmd: '`', error: `",
