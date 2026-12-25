@@ -3954,6 +3954,194 @@ TEST(CloudDriveApiTest, GoogleDriveSelfEchoSuppressesCacheStormAndPreservesReadC
   }
 }
 
+TEST(CloudDriveApiTest,
+     UnlinkPreservesCompleteDirTwoLevelEnoentPreservesSubtreeAndAsyncUploadSeedsReadCache) {
+  // 1. IdPathCache: erase_subtree(..., preserve_parent_complete=true) keeps
+  //    parent complete_dirs_ while still clearing target's own complete_dirs_.
+  {
+    IdPathCache cache(300ULL * 1000000, 60ULL * 1000000);
+    DriveItem root{"root-id", "", "", true, 0, {}, "1"};
+    DriveItem gitdir{"git-id", ".git", "root-id", true, 0, {}, "1"};
+    DriveItem head{"head-id", "HEAD", "git-id", false, 21, {}, "v-head"};
+    DriveItem lock{"lock-id", "index.lock", "git-id", false, 0, {}, "v-lock"};
+    DriveItem sub{"sub-id", "sub", "git-id", true, 0, {}, "1"};
+    cache.put("/", root);
+    cache.put("/.git", gitdir);
+    cache.sync_dir_children("/.git", {head, lock, sub});
+    cache.mark_dir_complete("/.git/sub");
+
+    cache.erase_subtree("/.git/index.lock", /*preserve_parent_complete=*/true);
+    DriveItem got;
+    EXPECT_EQ(cache.lookup("/.git/index.lock", &got),
+              IdPathCache::LookupStatus::kNegative);
+    EXPECT_EQ(cache.lookup("/.git/rebase-merge", &got),
+              IdPathCache::LookupStatus::kNegative);
+    std::vector<DriveItem> listed;
+    ASSERT_TRUE(cache.list_complete_dir("/.git", &listed));
+    EXPECT_EQ(listed.size(), 2u);
+
+    // Removing a subdirectory still clears that subdirectory's own
+    // complete_dirs_ while keeping its parent complete.
+    cache.erase_subtree("/.git/sub", /*preserve_parent_complete=*/true);
+    EXPECT_EQ(cache.lookup("/.git/sub/child", &got),
+              IdPathCache::LookupStatus::kMiss);
+    EXPECT_EQ(cache.lookup("/.git/shallow", &got),
+              IdPathCache::LookupStatus::kNegative);
+  }
+
+  // 2. Store-level on Google Drive:
+  //    (a) Local unlink of non-disambiguated `.git/index.lock` preserves
+  //        parent `complete_dirs_[".git"]` (0 remote RPCs on subsequent probes),
+  //        whereas unlinking a disambiguated `dup~id.txt` still drops it.
+  //    (b) Two-level missing probe `/.git/rebase-merge/interactive` on a
+  //        non-complete dir does NOT wipe `/.git` subtree or re-walk from root.
+  //    (c) Async writeback completion seeds SparseReadCache directly from the
+  //        local journal fd so post-upload reads take 0 remote HTTP downloads.
+  {
+    TempDirGuard tmp("cd_three_bottlenecks");
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "at";
+    cfg.access_token_expiry = time(nullptr) + 3600;
+    cfg.journal_dir = tmp.path() + "/jrn";
+    cfg.read_cache = true;
+    cfg.read_cache_dir = tmp.path() + "/rc";
+    cfg.read_cache_max_bytes = 16ULL * 1024 * 1024;
+    cfg.read_cache_block_size = 64ULL * 1024;
+    cfg.async_writeback = true;
+    cfg.async_writeback_delay_sec = 0;
+    cfg.async_writeback_concurrency = 1;
+    cfg.async_writeback_flush_on_unmount_sec = 10;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    auto shared = make_cloud_drive_shared(cfg, "", tmp.path());
+    ASSERT_NE(shared->read_cache, nullptr);
+
+    const std::string payload(80000, 'S');
+    const std::string payload_md5 = "f14270625ae498864d9544218ba23b44";
+    int list_calls = 0;
+    int upload_calls = 0;
+    int download_calls = 0;
+    int delete_calls = 0;
+
+    auto transport = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.method == HttpMethod::kPost &&
+              req.url.find("/upload/drive/v3/files") != std::string::npos) {
+            upload_calls++;
+            resp.status = 200;
+            resp.body =
+                R"({"id":"gd-seeded","name":"seeded.bin","mimeType":"application/octet-stream","size":")" +
+                std::to_string(payload.size()) +
+                R"(","modifiedTime":"2026-12-26T03:00:00.000Z","md5Checksum":")" +
+                payload_md5 +
+                R"(","version":"1","parents":["gd-dir"],"trashed":false})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPatch &&
+              req.body.find("\"trashed\":true") != std::string::npos) {
+            delete_calls++;
+            resp.status = 200;
+            resp.body = R"({"id":"ok"})";
+            return 0;
+          }
+          if (req.url.find("alt=media") != std::string::npos) {
+            download_calls++;
+            resp.status = 200;
+            resp.body = payload;
+            return 0;
+          }
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("/files?") != std::string::npos) {
+            list_calls++;
+            resp.status = 200;
+            resp.body = R"({"files":[]})";
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+
+    auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport),
+                                    shared->provider_shared);
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+
+    DriveItem gd_root{"gd-root", "", "", true, 0, {}, "1"};
+    DriveItem gd_dir{"gd-dir", "dir", "gd-root", true, 0, {}, "1"};
+    DriveItem gd_git{"gd-git", ".git", "gd-dir", true, 0, {}, "1"};
+    DriveItem gd_head{"gd-head", "HEAD", "gd-git", false, 21, {}, "v-head"};
+    DriveItem gd_dup{"gd-dup", "dup~gd-dup.txt", "gd-git", false, 4, {}, "v-dup"};
+    shared->id_cache->put("/", gd_root);
+    shared->id_cache->put("/dir", gd_dir);
+    shared->id_cache->put("/dir/.git", gd_git);
+    shared->id_cache->sync_dir_children("/dir/.git", {gd_head, gd_dup});
+
+    // (a1) Create & immediately unlink unsynced `.git/index.lock`: 0 remote
+    //      calls and `.git` stays complete!
+    const std::string lock_body = "lock";
+    struct iovec liov {
+      const_cast<char *>(lock_body.data()), lock_body.size()
+    };
+    ASSERT_EQ(store.put_object("/dir/.git/index.lock", &liov, 1),
+              static_cast<ssize_t>(lock_body.size()));
+    ASSERT_EQ(store.delete_object("/dir/.git/index.lock"), 0);
+    EXPECT_EQ(delete_calls, 0);
+    struct stat st {};
+    EXPECT_EQ(store.stat("/dir/.git/shallow", &st, nullptr), -ENOENT);
+    EXPECT_EQ(store.stat("/dir/.git/rebase-merge", &st, nullptr), -ENOENT);
+    EXPECT_EQ(list_calls, 0);
+
+    // (a2) Unlinking a disambiguated duplicate on Google Drive MUST still drop
+    //      parent complete_dirs_ so sibling disambiguation can refresh.
+    ASSERT_EQ(store.delete_object("/dir/.git/dup~gd-dup.txt"), 0);
+    EXPECT_EQ(delete_calls, 1);
+    std::vector<DriveItem> listed;
+    EXPECT_FALSE(shared->id_cache->list_complete_dir("/dir/.git", &listed));
+
+    // (b) Now `/dir/.git` is NOT complete_dir. Probing 2-level missing path
+    //     `/dir/.git/rebase-merge/interactive` MUST issue only 1 child lookup
+    //     and MUST NOT wipe `/dir/.git` or `/dir/.git/HEAD`!
+    list_calls = 0;
+    EXPECT_EQ(store.stat("/dir/.git/rebase-merge/interactive", &st, nullptr),
+              -ENOENT);
+    EXPECT_EQ(list_calls, 1);
+    DriveItem still_git, still_head;
+    EXPECT_TRUE(shared->id_cache->get("/dir/.git", &still_git));
+    EXPECT_TRUE(shared->id_cache->get("/dir/.git/HEAD", &still_head));
+
+    // (c) Async upload completion seeds SparseReadCache directly from local
+    //     journal fd (verified), so reading immediately after upload takes 0
+    //     remote HTTP downloads!
+    struct iovec piov {
+      const_cast<char *>(payload.data()), payload.size()
+    };
+    ASSERT_EQ(store.put_object("/dir/seeded.bin", &piov, 1),
+              static_cast<ssize_t>(payload.size()));
+    ASSERT_EQ(store.flush_background_work(true), 0);
+    EXPECT_EQ(upload_calls, 1);
+    EXPECT_EQ(shared->journal->active_count(), 0u);
+
+    const std::string rc_key = SparseReadCache::make_key(
+        Provider::kGoogleDrive, "gd-seeded", payload_md5);
+    EXPECT_TRUE(shared->read_cache->is_fully_cached(rc_key, payload.size()));
+    EXPECT_TRUE(shared->read_cache->is_entry_verified(rc_key));
+
+    std::string rbuf(payload.size(), '\0');
+    struct iovec riov {
+      rbuf.data(), rbuf.size()
+    };
+    ASSERT_EQ(store.get_object_range("/dir/seeded.bin", &riov, 1, 0),
+              static_cast<ssize_t>(payload.size()));
+    EXPECT_EQ(rbuf, payload);
+    EXPECT_EQ(download_calls, 0);
+  }
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

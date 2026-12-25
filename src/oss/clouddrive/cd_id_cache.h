@@ -95,11 +95,16 @@ class IdPathCache {
   // pass to sync_dir_children()/put_negative()/put_if_gen() on commit.
   uint64_t dir_generation(const std::string &dir_path);
 
-  // Removes only path, drops its parent's complete-dir snapshot (and path's
-  // own complete-dir snapshot if path is a directory), and bumps generations.
-  void erase(const std::string &path);
-  // Removes path and all of its descendants.
-  void erase_subtree(const std::string &path);
+  // Removes only path, drops its parent's complete-dir snapshot unless
+  // preserve_parent_complete is true (safe for local single-item unlinks and
+  // renames of non-disambiguated names), drops path's own complete-dir
+  // snapshot if path is a directory, and bumps generations.
+  void erase(const std::string &path, bool preserve_parent_complete = false);
+  // Removes path and all of its descendants. When preserve_parent_complete is
+  // true, keeps the parent directory's complete-dir snapshot intact while
+  // still clearing path's own complete-dir subtree and parent new_dir_set.
+  void erase_subtree(const std::string &path,
+                     bool preserve_parent_complete = false);
   // Re-keys path and its descendants under a new path, replacing anything
   // cached under the destination.
   void move_subtree(const std::string &from, const std::string &to);
@@ -249,7 +254,8 @@ class IdPathCache {
   void put_locked(const std::string &path, const DriveItem &item, uint64_t now,
                   bool is_readdir = false);
   void erase_entry_locked(std::map<std::string, Entry>::iterator it);
-  void erase_subtree_locked(const std::string &path);
+  void erase_subtree_locked(const std::string &path,
+                            bool preserve_parent_complete = false);
   void move_subtree_locked(const std::string &from, const std::string &to);
   void erase_complete_dirs_subtree_locked(const std::string &path);
   void drop_complete_dir_for_parent_locked(const std::string &path);

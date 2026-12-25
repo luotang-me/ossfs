@@ -647,9 +647,18 @@ bool IdPathCache::put_negative(const std::string &path,
   return true;
 }
 
-void IdPathCache::erase(const std::string &path) {
+void IdPathCache::erase(const std::string &path,
+                        bool preserve_parent_complete) {
   std::unique_lock<std::shared_mutex> l(mu_);
-  drop_complete_dir_for_parent_locked(path);
+  if (preserve_parent_complete) {
+    if (path != "/") {
+      std::string_view parent_sv, name_sv;
+      split_path(path, &parent_sv, &name_sv);
+      erase_new_dir_set_locked(parent_sv);
+    }
+  } else {
+    drop_complete_dir_for_parent_locked(path);
+  }
   complete_dirs_.erase(path);
   erase_new_dir_set_locked(path);
   bump_parent_dir_gen_locked(path);
@@ -674,8 +683,17 @@ void IdPathCache::erase_complete_dirs_subtree_locked(const std::string &path) {
   erase_new_dir_sets_subtree_locked(path);
 }
 
-void IdPathCache::erase_subtree_locked(const std::string &path) {
-  drop_complete_dir_for_parent_locked(path);
+void IdPathCache::erase_subtree_locked(const std::string &path,
+                                       bool preserve_parent_complete) {
+  if (preserve_parent_complete) {
+    if (path != "/") {
+      std::string_view parent_sv, name_sv;
+      split_path(path, &parent_sv, &name_sv);
+      erase_new_dir_set_locked(parent_sv);
+    }
+  } else {
+    drop_complete_dir_for_parent_locked(path);
+  }
   erase_complete_dirs_subtree_locked(path);
   bump_subtree_dir_gen_locked(path);
   if (path == "/") {
@@ -705,9 +723,10 @@ void IdPathCache::erase_subtree_locked(const std::string &path) {
   if (changed) mutation_version_.fetch_add(1, std::memory_order_relaxed);
 }
 
-void IdPathCache::erase_subtree(const std::string &path) {
+void IdPathCache::erase_subtree(const std::string &path,
+                                bool preserve_parent_complete) {
   std::unique_lock<std::shared_mutex> l(mu_);
-  erase_subtree_locked(path);
+  erase_subtree_locked(path, preserve_parent_complete);
 }
 
 void IdPathCache::move_subtree_locked(const std::string &from,

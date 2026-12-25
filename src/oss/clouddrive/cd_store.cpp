@@ -1144,16 +1144,13 @@ int CloudDriveStore::resolve_path(const std::string &norm_path, DriveItem *out,
     std::string parent_path = (i == 0) ? "/" : prefixes[i - 1];
     DriveItem next;
     int r = resolve_child(parent_path, cur, names[i], &next, bypass_cache);
-    // Only invalidate and retry from root when an *intermediate* directory
-    // component misses under a cached non-root ancestor. A missing leaf file
-    // (e.g. open(O_CREAT) probing a new path) must NOT evict the parent folder
-    // cache or trigger a full root re-walk; stale parent IDs are already healed
-    // on list_dir / upload_new / create_folder -ENOENT and bounded by dir TTL.
-    if (r == -ENOENT && i == start_idx && i + 1 < names.size() &&
-        !bypass_cache && parent_path != "/") {
-      shared_->id_cache->erase_subtree(parent_path);
-      return resolve_path(norm_path, out, true);
-    }
+    // Do NOT evict `parent_path`'s cached subtree or re-walk from root on
+    // child `-ENOENT` (even for multi-level negative probes such as
+    // `.git/rebase-merge/interactive` or `.git/sequencer/todo`): wiping a
+    // healthy parent subtree (e.g. `.git`) destroys all cached siblings and
+    // triggers cascading root-to-leaf cloud API storms. Stale parent folder
+    // IDs are already healed by change polling, list_dir/upload_new/
+    // create_folder -ENOENT recovery, and dir_cache_ttl.
     if (r < 0) {
       if (try_offline_stale(r)) return 0;
       return r;
@@ -3217,6 +3214,57 @@ void CloudDriveStore::process_claimed_journal_entry(
     }
     bool is_latest = shared_->journal->is_latest_for_path(entry.entry_id);
     if (is_latest) {
+      // Seed SparseReadCache directly from the verified local journal fd BEFORE
+      // publishing the new remote version to IdPathCache and removing the
+      // journal file, so subsequent reads after async_writeback completes hit
+      // local cache (and FUSE_PASSTHROUGH) with zero remote re-downloads.
+      if (shared_->read_cache && fd >= 0 && !result.is_dir &&
+          result.export_mime.empty() && result.size > 0 &&
+          result.size == entry.file_size && !result.effective_id().empty() &&
+          !result.version.empty()) {
+        const uint64_t rc_max = shared_->read_cache->max_bytes();
+        const uint64_t rc_bs = shared_->read_cache->block_size();
+        const uint64_t max_seed =
+            std::min<uint64_t>(16ULL * 1024 * 1024, rc_max / 4);
+        if (rc_max > 0 && rc_bs > 0 && result.size <= max_seed) {
+          const std::string rc_key = SparseReadCache::make_key(
+              api_->provider(), result.effective_id(), result.version);
+          if (!shared_->read_cache->is_fully_cached(rc_key, result.size)) {
+            std::vector<char> seed_buf(
+                static_cast<size_t>(std::min<uint64_t>(rc_bs, result.size)));
+            bool all_ok = true;
+            for (uint64_t off = 0; off < result.size; off += rc_bs) {
+              const size_t want = static_cast<size_t>(
+                  std::min<uint64_t>(rc_bs, result.size - off));
+              size_t got = 0;
+              while (got < want) {
+                ssize_t n = ::pread(fd, seed_buf.data() + got, want - got,
+                                    static_cast<off_t>(off + got));
+                if (n < 0) {
+                  if (errno == EINTR) continue;
+                  all_ok = false;
+                  break;
+                }
+                if (n == 0) {
+                  all_ok = false;
+                  break;
+                }
+                got += static_cast<size_t>(n);
+              }
+              if (!all_ok ||
+                  shared_->read_cache->write_aligned_blocks(
+                      rc_key, result.effective_id(), result.size, off,
+                      seed_buf.data(), want) != 0) {
+                all_ok = false;
+                break;
+              }
+            }
+            if (all_ok) {
+              shared_->read_cache->mark_entry_verified(rc_key);
+            }
+          }
+        }
+      }
       shared_->id_cache->put(entry.path, result);
       shared_->create_baseline.record(ImmediateCreateReceipt{
           entry.path, result.version, result.size, result.mtime, 0,
@@ -3997,7 +4045,12 @@ int CloudDriveStore::rename_object(std::string_view src_path,
         if (shared_->read_cache && !dst_target_id.empty()) {
           shared_->read_cache->invalidate_item(dst_target_id);
         }
-        shared_->id_cache->erase(src_norm);
+        std::string_view src_p_sv, src_n_sv;
+        split_path(src_norm, &src_p_sv, &src_n_sv);
+        const bool preserve_src_parent =
+            !(provider_allows_duplicate_names(api_->provider()) &&
+              looks_disambiguated(src_n_sv));
+        shared_->id_cache->erase(src_norm, preserve_src_parent);
         shared_->id_cache->put_negative(src_norm);
         DriveItem synth;
         synth.id = dst_target_id;
@@ -4133,7 +4186,14 @@ int CloudDriveStore::rename_object(std::string_view src_path,
           shared_->journal->discard_pending_for_path(src_norm);
           shared_->journal->discard_pending_for_path(dst_norm);
         }
-        shared_->id_cache->erase(src_norm);
+        {
+          std::string_view src_p_sv, src_n_sv;
+          split_path(src_norm, &src_p_sv, &src_n_sv);
+          const bool preserve_src_parent =
+              !(provider_allows_duplicate_names(api_->provider()) &&
+                looks_disambiguated(src_n_sv));
+          shared_->id_cache->erase(src_norm, preserve_src_parent);
+        }
         shared_->id_cache->put(dst_norm, replaced);
         return 0;
       }
@@ -4251,7 +4311,14 @@ int CloudDriveStore::rename_object(std::string_view src_path,
                src_norm, sr_rm);
     }
   }
-  shared_->id_cache->erase(src_norm);
+  {
+    std::string_view src_p_sv, src_n_sv;
+    split_path(src_norm, &src_p_sv, &src_n_sv);
+    const bool preserve_src_parent =
+        !(provider_allows_duplicate_names(api_->provider()) &&
+          looks_disambiguated(src_n_sv));
+    shared_->id_cache->erase(src_norm, preserve_src_parent);
+  }
   if (wal_tx > 0 && shared_->op_log) {
     if (shared_->op_log->commit_op(wal_tx)) {
       shared_->oplog_committed_total.fetch_add(1, std::memory_order_relaxed);
@@ -4416,7 +4483,12 @@ int CloudDriveStore::delete_object(std::string_view path) {
     } else if (removed_unsynced_new) {
       DriveItem cached;
       if (!shared_->id_cache->get(norm, &cached) || cached.id.empty()) {
-        shared_->id_cache->erase_subtree(norm);
+        std::string_view p_sv, n_sv;
+        split_path(norm, &p_sv, &n_sv);
+        const bool preserve_parent =
+            !(provider_allows_duplicate_names(api_->provider()) &&
+              looks_disambiguated(n_sv));
+        shared_->id_cache->erase_subtree(norm, preserve_parent);
         shared_->id_cache->put_negative(norm);
         return 0;
       }
@@ -4520,7 +4592,14 @@ int CloudDriveStore::delete_object(std::string_view path) {
     if (shared_->read_cache) {
       shared_->read_cache->invalidate_item(item.effective_id());
     }
-    shared_->id_cache->erase_subtree(norm);
+    {
+      std::string_view p_sv, n_sv;
+      split_path(norm, &p_sv, &n_sv);
+      const bool preserve_parent =
+          !(provider_allows_duplicate_names(api_->provider()) &&
+            looks_disambiguated(n_sv));
+      shared_->id_cache->erase_subtree(norm, preserve_parent);
+    }
     shared_->id_cache->put_negative(norm);
     if (shared_->persist_table && shared_->persist_table->is_open()) {
       shared_->persist_table->remove_by_path(norm);
