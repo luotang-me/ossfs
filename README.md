@@ -135,28 +135,32 @@ make install
 
 ### Fast Development Build & Testing
 
-For rapid local iteration and parallel unit testing, use [`scripts/dev_build.sh`](scripts/dev_build.sh). It automatically detects whether the host has a supported native toolchain (`g++ >= 9` and libcurl headers) or falls back to a persistent background Docker builder container (`ossfs-dev-builder`) with Ninja, `ccache`, `lld`/`mold`, offline dependency cache, and sharded CTest enabled:
+For rapid local iteration and parallel unit testing, use [`scripts/fast_build.sh`](scripts/fast_build.sh). It automatically detects whether the host has a supported native toolchain (`g++ >= 9` and libcurl headers) or falls back to a persistent background Docker builder container (`ossfs-dev-builder`) with Ninja, `ccache`, `lld`/`mold`, offline dependency cache, and sharded CTest enabled:
 
 ```bash
 # 1. Configure (Ninja + ccache + fast linker + fast-dev symbols + STL/Photon PCH + 8 CTest shards)
-./scripts/dev_build.sh configure --fast-dev --pch --shards 8
+./scripts/fast_build.sh configure --fast-dev --pch --shards 8
 
 # 2. L1 single-TU syntax/type check (~1s warm)
-./scripts/dev_build.sh obj src/oss/clouddrive/cd_s3.cpp
+./scripts/fast_build.sh obj src/oss/clouddrive/cd_s3.cpp
 
 # 3. L2 incremental build & link (default -j capped at 32 on >=48-core hosts; override with --jobs N)
-./scripts/dev_build.sh build ossfs2-test
+./scripts/fast_build.sh build ossfs2-test
 
 # 4. Run targeted unit tests (GTest filter) or full parallel sharded CTest (~13s on 64 cores)
-./scripts/dev_build.sh test "CloudDriveMockServerTest.EndToEndBaidu"
-./scripts/dev_build.sh test
+./scripts/fast_build.sh test "CloudDriveMockServerTest.EndToEndBaidu"
+./scripts/fast_build.sh test
 
-# 5. Inspect header fan-out, ccache statistics, open builder shell, or stop the persistent container
-./scripts/dev_build.sh deps-fanout 25
-./scripts/dev_build.sh ccache-stats
-./scripts/dev_build.sh shell
-./scripts/dev_build.sh stop-container
+# 5. Inspect header fan-out, ccache statistics, swap status, open builder shell, or stop the persistent container
+./scripts/fast_build.sh deps-fanout 25
+./scripts/fast_build.sh ccache-stats
+./scripts/fast_build.sh swap status
+./scripts/fast_build.sh shell
+./scripts/fast_build.sh stop-container
 ```
+
+> [!NOTE]
+> `scripts/fast_build.sh` enables automatic host swap management by default for `build`, `obj`, and `test` via [`scripts/build_swap.sh`](scripts/build_swap.sh) (reading [`scripts/build_swap.conf`](scripts/build_swap.conf) when present). Preexisting persistent/external swap is reused and preserved untouched on exit; auto-created temporary swap expires after idle TTL (`--swap-ttl`, default `2h`) or immediately with `--swap-auto-release`. Pass `--no-swap` (or `OSSFS_FAST_BUILD_SWAP=0`) to disable. See [`scripts/build_swap.md`](scripts/build_swap.md) for details.
 
 #### Build Profiles & Flags
 

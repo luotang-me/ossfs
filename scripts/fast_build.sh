@@ -8,18 +8,34 @@
 #     `--ulimit memlock=-1:-1`, eliminating per-command container startup overhead.
 #
 # Subcommands:
-#   ./scripts/dev_build.sh configure [--fast-dev|--ultra-fast|--release|--asan|--tsan] [--pch] [--shards N] [--docker|--native]
-#   ./scripts/dev_build.sh obj <src/path/file.cpp> [...]    # L1: 1-3s single-TU check
-#   ./scripts/dev_build.sh build [--jobs N] [targets...]    # Default: ossfs2 ossfs2-test curl_dns_probe
-#   ./scripts/dev_build.sh test [gtest_filter]              # L2 filter or L3 parallel sharded CTest
-#   ./scripts/dev_build.sh deps-fanout [N]                  # Show top-N header fan-out from Ninja deps
-#   ./scripts/dev_build.sh ccache-stats                     # Print ccache hit rate & storage
-#   ./scripts/dev_build.sh shell                            # Open interactive shell in builder
-#   ./scripts/dev_build.sh stop-container                   # Stop & remove persistent dev container
+#   ./scripts/fast_build.sh configure [--fast-dev|--ultra-fast|--release|--asan|--tsan] [--pch] [--shards N] [--docker|--native]
+#   ./scripts/fast_build.sh obj <src/path/file.cpp> [...]    # L1: 1-3s single-TU check (auto swap)
+#   ./scripts/fast_build.sh build [--jobs N] [targets...]    # Default: ossfs2 ossfs2-test curl_dns_probe (auto swap)
+#   ./scripts/fast_build.sh test [gtest_filter]              # L2 filter or L3 parallel sharded CTest (auto swap)
+#   ./scripts/fast_build.sh deps-fanout [N]                  # Show top-N header fan-out from Ninja deps
+#   ./scripts/fast_build.sh ccache-stats                     # Print ccache hit rate & storage
+#   ./scripts/fast_build.sh swap <create|release|status|...> # Direct pass-through to scripts/build_swap.sh
+#   ./scripts/fast_build.sh shell                            # Open interactive shell in builder
+#   ./scripts/fast_build.sh stop-container                   # Stop & remove persistent dev container
+#
+# Automatic Swap Management (enabled by default for build / obj / test):
+#   Uses scripts/build_swap.sh with scripts/build_swap.conf (if present) and
+#   --preserve-preexisting so existing persistent/external swap is reused
+#   without being deleted, while auto-created temporary swap expires via TTL
+#   or --swap-auto-release. Disable via --no-swap or OSSFS_FAST_BUILD_SWAP=0.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SWAP_SCRIPT="${SCRIPT_DIR}/build_swap.sh"
+
+SWAP_ENABLED="${OSSFS_FAST_BUILD_SWAP:-1}"
+SWAP_CONFIG="${OSSFS_SWAP_CONFIG:-}"
+if [ -z "$SWAP_CONFIG" ] && [ -f "${SCRIPT_DIR}/build_swap.conf" ]; then
+  SWAP_CONFIG="${SCRIPT_DIR}/build_swap.conf"
+fi
+SWAP_CLI_ARGS=()
+SWAP_DRY_RUN=0
 
 DEV_IMAGE="${OSSFS_DEV_IMAGE:-local/ossfs-dev-debian11:ccache-lld}"
 FALLBACK_IMAGE="local/unified-io-debian11-manylinux:complete-builddeps-20260903"
@@ -51,7 +67,39 @@ fi
 TEST_SHARDS="${OSSFS_TEST_SHARDS:-${DEFAULT_SHARDS}}"
 
 usage() {
-  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  cat <<'EOF'
+P0-1: Dual-mode fast development build & test driver for ossfs2.
+
+Auto-detects the fastest execution mode:
+  - Native mode: when host g++ >= 9 and libcurl headers exist (unless --docker).
+  - Persistent Docker mode: reuses a long-lived background container
+    (`ossfs-dev-builder`) with Ninja + ccache + lld + offline deps cache +
+    `--ulimit memlock=-1:-1`, eliminating per-command container startup overhead.
+
+Subcommands:
+  ./scripts/fast_build.sh configure [--fast-dev|--ultra-fast|--release|--asan|--tsan] [--pch] [--shards N] [--docker|--native]
+  ./scripts/fast_build.sh obj <src/path/file.cpp> [...]    # L1: 1-3s single-TU check (auto swap)
+  ./scripts/fast_build.sh build [--jobs N] [targets...]    # Default: ossfs2 ossfs2-test curl_dns_probe (auto swap)
+  ./scripts/fast_build.sh test [gtest_filter]              # L2 filter or L3 parallel sharded CTest (auto swap)
+  ./scripts/fast_build.sh deps-fanout [N]                  # Show top-N header fan-out from Ninja deps
+  ./scripts/fast_build.sh ccache-stats                     # Print ccache hit rate & storage
+  ./scripts/fast_build.sh swap <create|release|status|...> # Direct pass-through to scripts/build_swap.sh
+  ./scripts/fast_build.sh shell                            # Open interactive shell in builder
+  ./scripts/fast_build.sh stop-container                   # Stop & remove persistent dev container
+
+Swap Options (enabled by default for build / obj / test; preserves preexisting persistent swap):
+  --swap / --no-swap         Enable or disable automatic swap management (env: OSSFS_FAST_BUILD_SWAP=1|0)
+  --swap-config FILE         Config file for build_swap.sh (default: scripts/build_swap.conf if present)
+  --swap-size SIZE           Swap size, e.g. 8G, 4G (env: OSSFS_SWAP_SIZE)
+  --swap-path PATH           Swap file path (env: OSSFS_SWAP_FILE)
+  --swap-ttl DURATION        Idle auto-release TTL, e.g. 2h, 30m, 0 (env: OSSFS_SWAP_TTL)
+  --swap-swappiness N|keep   Set vm.swappiness during build (env: OSSFS_SWAPPINESS)
+  --swap-auto-release        Release auto-created swap immediately when build exits
+  --swap-persistent          Persist auto-created swap in /etc/fstab + sysctl.d
+  --swap-keep                Keep auto-created swap active without TTL/auto-release
+  --swap-force               Pass --force to build_swap.sh
+  --swap-dry-run             Pass --dry-run to build_swap.sh (shows planned swap & exec)
+EOF
 }
 
 detect_mode() {
@@ -82,7 +130,7 @@ ensure_container() {
   if docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
   fi
-  echo "[dev_build] Starting persistent builder container '${CONTAINER_NAME}' (image=${img})..."
+  echo "[fast_build] Starting persistent builder container '${CONTAINER_NAME}' (image=${img})..."
   local extra_mounts=()
   if [ -d "$PREBUILT_DIR/libfuse-master" ]; then
     extra_mounts+=(-v "${PREBUILT_DIR}/libfuse-master:/prebuilt/libfuse-master:ro")
@@ -109,6 +157,29 @@ ensure_container() {
   docker exec "$CONTAINER_NAME" bash -c 'touch /etc/ossfs2-gtest.conf'
 }
 
+run_with_optional_swap() {
+  if [ "${SWAP_ENABLED}" != "1" ] || [ ! -x "${SWAP_SCRIPT}" ]; then
+    "$@"
+    return $?
+  fi
+
+  if [ "$(id -u)" -ne 0 ] && [ "${SWAP_DRY_RUN}" -ne 1 ]; then
+    echo "[fast_build] WARN: non-root user cannot manage host swap automatically; continuing without swap (run 'sudo ./scripts/build_swap.sh create' beforehand or pass --no-swap to silence)." >&2
+    "$@"
+    return $?
+  fi
+
+  local swap_args=(run --preserve-preexisting)
+  if [ -n "${SWAP_CONFIG}" ] && [ -f "${SWAP_CONFIG}" ]; then
+    swap_args+=(--config "${SWAP_CONFIG}")
+  fi
+  if [ "${#SWAP_CLI_ARGS[@]}" -gt 0 ]; then
+    swap_args+=("${SWAP_CLI_ARGS[@]}")
+  fi
+
+  "${SWAP_SCRIPT}" "${swap_args[@]}" -- "$@"
+}
+
 run_in_env() {
   local eff_mode="$1"
   shift
@@ -122,6 +193,24 @@ run_in_env() {
   else
     ensure_container
     docker exec -i "$CONTAINER_NAME" bash -c "$*"
+  fi
+}
+
+run_in_env_with_swap() {
+  local eff_mode="$1"
+  shift
+  if [ "$eff_mode" = "native" ]; then
+    export CCACHE_DIR
+    export CCACHE_MAXSIZE=30G
+    export CCACHE_COMPRESS=1
+    export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime
+    export OSSFS_DEPS_CACHE_DIR="$DEPS_CACHE_DIR"
+    run_with_optional_swap bash -c "$*"
+  else
+    if [ "${SWAP_DRY_RUN}" -ne 1 ]; then
+      ensure_container
+    fi
+    run_with_optional_swap docker exec -i "$CONTAINER_NAME" bash -c "$*"
   fi
 }
 
@@ -148,6 +237,14 @@ src_dir_for() {
 SUBCMD="${1:-help}"
 if [ $# -gt 0 ]; then shift; fi
 
+if [ "$SUBCMD" = "swap" ]; then
+  if [ ! -x "${SWAP_SCRIPT}" ]; then
+    echo "ERROR: swap helper not found or not executable: ${SWAP_SCRIPT}" >&2
+    exit 1
+  fi
+  exec "${SWAP_SCRIPT}" "$@"
+fi
+
 ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -160,6 +257,44 @@ while [ $# -gt 0 ]; do
     --tsan) PROFILE="tsan" ;;
     --pch) ENABLE_PCH="ON" ;;
     --no-pch) ENABLE_PCH="OFF" ;;
+    --swap) SWAP_ENABLED=1 ;;
+    --no-swap) SWAP_ENABLED=0 ;;
+    --swap-config)
+      shift
+      SWAP_CONFIG="${1:?--swap-config requires a file path}"
+      ;;
+    --swap-size)
+      shift
+      SWAP_CLI_ARGS+=(--size "${1:?--swap-size requires a size}")
+      ;;
+    --swap-path)
+      shift
+      SWAP_CLI_ARGS+=(--path "${1:?--swap-path requires a path}")
+      ;;
+    --swap-ttl)
+      shift
+      SWAP_CLI_ARGS+=(--ttl "${1:?--swap-ttl requires a duration}")
+      ;;
+    --swap-swappiness)
+      shift
+      SWAP_CLI_ARGS+=(--swappiness "${1:?--swap-swappiness requires a value}")
+      ;;
+    --swap-auto-release)
+      SWAP_CLI_ARGS+=(--auto-release)
+      ;;
+    --swap-persistent)
+      SWAP_CLI_ARGS+=(--persistent)
+      ;;
+    --swap-keep)
+      SWAP_CLI_ARGS+=(--keep)
+      ;;
+    --swap-force)
+      SWAP_CLI_ARGS+=(--force)
+      ;;
+    --swap-dry-run)
+      SWAP_DRY_RUN=1
+      SWAP_CLI_ARGS+=(--dry-run)
+      ;;
     --jobs|-j)
       shift
       BUILD_JOBS="${1:?--jobs requires integer}"
@@ -237,7 +372,7 @@ case "$SUBCMD" in
       fi
     fi
 
-    echo "[dev_build] mode=${EFF_MODE} profile=${PROFILE} shards=${TEST_SHARDS} pch=${ENABLE_PCH} bdir=${BDIR}"
+    echo "[fast_build] mode=${EFF_MODE} profile=${PROFILE} shards=${TEST_SHARDS} pch=${ENABLE_PCH} bdir=${BDIR}"
     run_in_env "$EFF_MODE" "set -e; mkdir -p '${BDIR}'; cd '${BDIR}'; cmake ${CMAKE_FLAGS[*]} ${ARGS[*]:-} '${SDIR}'"
     ;;
 
@@ -262,16 +397,16 @@ case "$SUBCMD" in
           ;;
       esac
     done
-    echo "[dev_build] L1 single-TU compile (${EFF_MODE}/${PROFILE}, -j${BUILD_JOBS}): ${TARGETS[*]}"
-    run_in_env "$EFF_MODE" "set -e; cd '${BDIR}'; ninja -j${BUILD_JOBS} ${TARGETS[*]}"
+    echo "[fast_build] L1 single-TU compile (${EFF_MODE}/${PROFILE}, -j${BUILD_JOBS}, swap=${SWAP_ENABLED}): ${TARGETS[*]}"
+    run_in_env_with_swap "$EFF_MODE" "set -e; cd '${BDIR}'; ninja -j${BUILD_JOBS} ${TARGETS[*]}"
     ;;
 
   build)
     if [ "${#ARGS[@]}" -eq 0 ]; then
       ARGS=(ossfs2 ossfs2-test curl_dns_probe)
     fi
-    echo "[dev_build] Building (${EFF_MODE}/${PROFILE}, -j${BUILD_JOBS}): ${ARGS[*]}"
-    run_in_env "$EFF_MODE" "set -e; cd '${BDIR}'; ninja -j${BUILD_JOBS} ${ARGS[*]}"
+    echo "[fast_build] Building (${EFF_MODE}/${PROFILE}, -j${BUILD_JOBS}, swap=${SWAP_ENABLED}): ${ARGS[*]}"
+    run_in_env_with_swap "$EFF_MODE" "set -e; cd '${BDIR}'; ninja -j${BUILD_JOBS} ${ARGS[*]}"
     ;;
 
   deps-fanout)
@@ -302,7 +437,7 @@ for line in out.splitlines():
                 break
 if cur:
     for h in seen: counts[h] += 1
-print(f'[dev_build] Total .o TUs in {bdir}: {tus}')
+print(f'[fast_build] Total .o TUs in {bdir}: {tus}')
 for h, c in counts.most_common(top_n):
     print(f'  {c:3d} TUs <- {h}')
 PY"
@@ -311,11 +446,11 @@ PY"
   test)
     if [ "${#ARGS[@]}" -gt 0 ]; then
       FILTER="${ARGS[0]}"
-      echo "[dev_build] L2 targeted GTest (${EFF_MODE}/${PROFILE}): --gtest_filter=${FILTER}"
-      run_in_env "$EFF_MODE" "set -e; cd '${BDIR}'; ./ossfs2-test --gtest_brief=1 --gtest_filter='${FILTER}'"
+      echo "[fast_build] L2 targeted GTest (${EFF_MODE}/${PROFILE}, swap=${SWAP_ENABLED}): --gtest_filter=${FILTER}"
+      run_in_env_with_swap "$EFF_MODE" "set -e; cd '${BDIR}'; ./ossfs2-test --gtest_brief=1 --gtest_filter='${FILTER}'"
     else
-      echo "[dev_build] L3 parallel sharded CTest (${EFF_MODE}/${PROFILE}, -j${TEST_SHARDS})"
-      run_in_env "$EFF_MODE" "set -e; cd '${BDIR}'; ctest --output-on-failure -j${TEST_SHARDS}"
+      echo "[fast_build] L3 parallel sharded CTest (${EFF_MODE}/${PROFILE}, -j${TEST_SHARDS}, swap=${SWAP_ENABLED})"
+      run_in_env_with_swap "$EFF_MODE" "set -e; cd '${BDIR}'; ctest --output-on-failure -j${TEST_SHARDS}"
     fi
     ;;
 
@@ -330,7 +465,7 @@ PY"
 
   stop-container)
     docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
-    echo "[dev_build] Stopped container '${CONTAINER_NAME}'."
+    echo "[fast_build] Stopped container '${CONTAINER_NAME}'."
     ;;
 
   *)
