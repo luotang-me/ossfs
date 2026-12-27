@@ -332,7 +332,7 @@ class Ossfs2AppendableObjectTest : public OssOnlyTestSuite {
     std::string filepath3 = "testfile_appendable_auto_switch_3";
     std::string local_file3 = join_paths(test_path_, filepath3);
     std::string cmd = "touch " + local_file3;
-    system(cmd.c_str());
+    ASSERT_EQ(system(cmd.c_str()), 0);
 
     r = upload_file(local_file3, join_paths(parent_path, filepath3),
                     FLAGS_oss_bucket_prefix);

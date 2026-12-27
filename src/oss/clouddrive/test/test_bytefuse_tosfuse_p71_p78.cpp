@@ -200,8 +200,8 @@ TEST(ByteFuseTosFuseP71P78Test,
   {
     PosixLockManager lm;
     {
-      PosixLockManager::ScopedCallerPid guard(424242u);
-      EXPECT_EQ(PosixLockManager::tls_caller_pid(), 424242u);
+      PosixLockManager::ScopedCallerPid guard(static_cast<pid_t>(424242));
+      EXPECT_EQ(PosixLockManager::tls_caller_pid(), static_cast<pid_t>(424242));
     }
     lm.mark_lease_lost(1001, 55);
     EXPECT_EQ(lm.check_lock_io(1001, 55), -EIO);
@@ -494,7 +494,10 @@ TEST(ByteFuseTosFuseP71P78Test,
         if (::read(sv[0], &rhdr, sizeof(rhdr)) ==
                 static_cast<ssize_t>(sizeof(rhdr)) &&
             rhdr.size == sizeof(ack)) {
-          (void)::read(sv[0], &ack, sizeof(ack));
+          if (::read(sv[0], &ack, sizeof(ack)) !=
+              static_cast<ssize_t>(sizeof(ack))) {
+            ack = 0;
+          }
         }
       }
       ::close(sv[0]);

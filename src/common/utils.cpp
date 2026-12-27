@@ -101,7 +101,10 @@ int daemonize(int foreground, int pipefd[2], void (*log_exit_error)(char)) {
   char c;
 
   if (foreground) {
-    chdir("/");
+    if (chdir("/") != 0) {
+      fprintf(stderr, "WARN: daemonize chdir(\"/\") failed: errno=%d (%s)\n",
+              errno, strerror(errno));
+    }
     return 0;
   }
 
@@ -153,7 +156,10 @@ int daemonize(int foreground, int pipefd[2], void (*log_exit_error)(char)) {
     return -1;
   }
 
-  chdir("/");
+  if (chdir("/") != 0) {
+    fprintf(stderr, "WARN: daemonize chdir(\"/\") failed: errno=%d (%s)\n",
+            errno, strerror(errno));
+  }
   if ((fd = open("/dev/null", O_RDWR, 0)) != -1) {
     dup2(fd, 0);
     dup2(fd, 1);

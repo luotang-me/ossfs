@@ -188,6 +188,34 @@ static bool is_upgrade_tempfail_reply(std::string_view resp) {
          resp.find("RETRY") != std::string_view::npos;
 }
 
+// Writes the complete buffer to fd, retrying on EINTR and short writes.
+// Logs unexpected write errors (ignoring peer-closed EPIPE/ECONNRESET on
+// control sockets unless caller checks the bool return).
+static bool write_all_fd(int fd, const void *buf, size_t len,
+                         const char *ctx) {
+  const char *p = static_cast<const char *>(buf);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t wn = ::write(fd, p + off, len - off);
+    if (wn < 0) {
+      if (errno == EINTR) continue;
+      const int saved_err = errno;
+      if (saved_err != EPIPE && saved_err != ECONNRESET) {
+        LOG_WARN("` write failed (fd=`, written=`/`): errno=`", ctx, fd, off,
+                 len, saved_err);
+      }
+      errno = saved_err;
+      return false;
+    }
+    if (wn == 0) {
+      LOG_WARN("` short write EOF (fd=`, written=`/`)", ctx, fd, off, len);
+      return false;
+    }
+    off += static_cast<size_t>(wn);
+  }
+  return true;
+}
+
 static std::string extract_top_level_json_string(std::string_view body,
                                                  std::string_view key) {
   auto skip_ws = [&](size_t *p) {
@@ -2943,7 +2971,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
   completed = 0;
 
   if (!FLAGS_f) {
-    write(pipefd, &completed, sizeof(completed));
+    (void)write_all_fd(pipefd, &completed, sizeof(completed),
+                       "daemon_ready_pipe");
   }
 
   fs->set_fuse_session(session);
@@ -3422,7 +3451,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                 if (cfd < 0) continue;
                 if (!OssFileSystem::verify_uds_peer_uid(cfd)) {
                   const char denied[] = "ERROR: permission denied\n";
-                  (void)::write(cfd, denied, sizeof(denied) - 1);
+                  (void)write_all_fd(cfd, denied, sizeof(denied) - 1,
+                                     "handoff_uds_denied");
                   ::close(cfd);
                   continue;
                 }
@@ -3451,7 +3481,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                       "OK version=" +
                       std::string(OssFileSystem::ossfs2_version_id()) +
                       " schema=2 caps=0x1f\n";
-                  (void)::write(cfd, vresp.data(), vresp.size());
+                  (void)write_all_fd(cfd, vresp.data(), vresp.size(),
+                                     "handoff_uds_getversion");
                   ::close(cfd);
                   continue;
                 }
@@ -3474,7 +3505,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                       !parse_u32_caps_auto_base(caps_tok, &req_caps)) {
                     const char bad[] =
                         "ERROR: expected PREPARE_ROLLBACK|SEAL_ROLLBACK <ver> <caps> [ttl_ms]\n";
-                    (void)::write(cfd, bad, sizeof(bad) - 1);
+                    (void)write_all_fd(cfd, bad, sizeof(bad) - 1,
+                                       "handoff_uds_bad_rollback");
                     ::close(cfd);
                     continue;
                   }
@@ -3490,7 +3522,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                         "ERROR: incompatible target_ver=" +
                         std::to_string(req_ver) + " active_ver=" +
                         std::to_string(cur_caps.state_format_ver) + "\n";
-                    (void)::write(cfd, eresp.data(), eresp.size());
+                    (void)write_all_fd(cfd, eresp.data(), eresp.size(),
+                                       "handoff_uds_incompat_ver");
                     ::close(cfd);
                     continue;
                   }
@@ -3520,7 +3553,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                     std::string eresp =
                         "ERROR: incompatible target capabilities: " + cap_err +
                         "\n";
-                    (void)::write(cfd, eresp.data(), eresp.size());
+                    (void)write_all_fd(cfd, eresp.data(), eresp.size(),
+                                       "handoff_uds_incompat_caps");
                     ::close(cfd);
                     continue;
                   }
@@ -3548,13 +3582,15 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                         std::string(is_transient ? "BUSY preflush_busy rc="
                                                  : "ERROR preflush_failed rc=") +
                         std::to_string(flush_rc) + "\n";
-                    (void)::write(cfd, eresp.data(), eresp.size());
+                    (void)write_all_fd(cfd, eresp.data(), eresp.size(),
+                                       "handoff_uds_preflush_err");
                   } else {
                     std::string okresp =
                         std::string(is_seal ? "OK SEALED " : "OK PREPARED ") +
                         "target_ver=" + std::to_string(req_ver) +
                         " ttl_ms=" + std::to_string(ttl_ms) + "\n";
-                    (void)::write(cfd, okresp.data(), okresp.size());
+                    (void)write_all_fd(cfd, okresp.data(), okresp.size(),
+                                       "handoff_uds_preflush_ok");
                   }
                   ::close(cfd);
                   continue;
@@ -3562,7 +3598,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                 if (cmd_str == "THAW") {
                   OssFileSystem::ShardedRollbackSealGate::global().unseal();
                   const char thawed[] = "OK THAWED\n";
-                  (void)::write(cfd, thawed, sizeof(thawed) - 1);
+                  (void)write_all_fd(cfd, thawed, sizeof(thawed) - 1,
+                                     "handoff_uds_thawed");
                   ::close(cfd);
                   continue;
                 }
@@ -3582,7 +3619,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                       parsed_state_path.empty()) {
                     const char bad[] =
                         "ERROR: expected HANDOFF_DOWNGRADE <ver> <caps> <state_path>\n";
-                    (void)::write(cfd, bad, sizeof(bad) - 1);
+                    (void)write_all_fd(cfd, bad, sizeof(bad) - 1,
+                                       "handoff_uds_bad_dg");
                     ::close(cfd);
                     continue;
                   }
@@ -3592,7 +3630,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                   parsed_state_path = cmd_str.substr(kPrefix.size());
                 } else {
                   const char bad[] = "ERROR: expected HANDOFF <state_path>\n";
-                  (void)::write(cfd, bad, sizeof(bad) - 1);
+                  (void)write_all_fd(cfd, bad, sizeof(bad) - 1,
+                                     "handoff_uds_bad_cmd");
                   ::close(cfd);
                   continue;
                 }
@@ -3601,7 +3640,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                 if (caps.io_uring) {
                   const char no_uring[] =
                       "ERROR: smooth upgrade with FUSE_IO_URING requires libfuse >= 3.18\n";
-                  (void)::write(cfd, no_uring, sizeof(no_uring) - 1);
+                  (void)write_all_fd(cfd, no_uring, sizeof(no_uring) - 1,
+                                     "handoff_uds_no_uring");
                   ::close(cfd);
                   continue;
                 }
@@ -3609,7 +3649,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
                 if (!begin_smooth_upgrade_write_pt_freeze()) {
                   const char busy_wpt[] =
                       "ERROR: active write-passthrough handle(s) open; retry upgrade after writers close\n";
-                  (void)::write(cfd, busy_wpt, sizeof(busy_wpt) - 1);
+                  (void)write_all_fd(cfd, busy_wpt, sizeof(busy_wpt) - 1,
+                                     "handoff_uds_busy_wpt");
                   ::close(cfd);
                   continue;
                 }
@@ -3906,7 +3947,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
           !dg_coord.seal(&save_err)) {
         (void)dg_rollback_stop.stop_and_drain(5000);
         std::string emsg = "ERROR: downgrade negotiation failed: " + save_err + "\n";
-        (void)::write(handoff_client_fd, emsg.data(), emsg.size());
+        (void)write_all_fd(handoff_client_fd, emsg.data(), emsg.size(),
+                           "handoff_dg_failed");
         LOG_ERROR("Smooth downgrade handoff aborted: `",
                   OssFileSystem::log_escaped(save_err));
         dg_coord.abort_and_rollback();
@@ -4087,7 +4129,8 @@ static int create_ossfs_and_run_fuse(struct fuse_args &args,
     } else {
       if (dg_prepared) dg_coord.abort_and_rollback();
       std::string emsg = "ERROR: export state failed: " + save_err + "\n";
-      (void)::write(handoff_client_fd, emsg.data(), emsg.size());
+      (void)write_all_fd(handoff_client_fd, emsg.data(), emsg.size(),
+                         "handoff_export_failed");
       LOG_ERROR("Smooth upgrade save state failed: `", save_err);
     }
     ::close(handoff_client_fd);
@@ -4199,7 +4242,8 @@ exit:
   }
 
   if (!FLAGS_f) {
-    write(pipefd, &completed, sizeof(completed));
+    (void)write_all_fd(pipefd, &completed, sizeof(completed),
+                       "daemon_ready_pipe");
   }
 
   return err;
@@ -5074,7 +5118,10 @@ int main(int argc, char *argv[]) {
         int afd = ::open(ab_path.c_str(), O_WRONLY | O_CLOEXEC);
         if (afd >= 0) {
           const char one = '1';
-          (void)::write(afd, &one, 1);
+          if (!write_all_fd(afd, &one, 1, "fuse_conn_abort")) {
+            fprintf(stderr, "WARN: failed to write abort to %s: errno=%d\n",
+                    ab_path.c_str(), errno);
+          }
           ::close(afd);
         }
       }
@@ -6570,7 +6617,12 @@ int main(int argc, char *argv[]) {
     }
 
     const char commit_msg[] = "COMMIT\n";
-    (void)::write(sfd, commit_msg, sizeof(commit_msg) - 1);
+    if (!write_all_fd(sfd, commit_msg, sizeof(commit_msg) - 1,
+                      "smooth_upgrade_commit")) {
+      fprintf(stderr,
+              "ERROR: failed to send COMMIT to old daemon (errno=%d)\n", errno);
+      return 1;
+    }
     struct pollfd wpfd {};
     wpfd.fd = sfd;
     wpfd.events = POLLIN;

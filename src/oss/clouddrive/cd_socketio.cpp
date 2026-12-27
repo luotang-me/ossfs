@@ -663,7 +663,13 @@ void SocketIoPushClient::stop() {
   stopping_.store(true, std::memory_order_release);
   if (stop_pipe_[1] >= 0) {
     char b = 1;
-    (void)::write(stop_pipe_[1], &b, 1);
+    ssize_t wn = 0;
+    do {
+      wn = ::write(stop_pipe_[1], &b, 1);
+    } while (wn < 0 && errno == EINTR);
+    if (wn < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+      LOG_WARN("socketio stop wakeup pipe write failed: errno=`", errno);
+    }
   }
   if (worker_.joinable()) worker_.join();
   connected_.store(false, std::memory_order_release);

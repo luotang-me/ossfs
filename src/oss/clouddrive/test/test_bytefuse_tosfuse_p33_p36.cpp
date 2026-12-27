@@ -511,7 +511,17 @@ TEST(ByteFuseTosFuseP33Test, DualProtocolUdsServerSupportsFramedAndNewline) {
       ::close(fd);
       return {};
     }
-    (void)::write(fd, payload.data(), payload.size());
+    size_t sent = 0;
+    while (sent < payload.size()) {
+      ssize_t wn = ::write(fd, payload.data() + sent, payload.size() - sent);
+      if (wn < 0) {
+        if (errno == EINTR) continue;
+        ::close(fd);
+        return {};
+      }
+      if (wn == 0) break;
+      sent += static_cast<size_t>(wn);
+    }
     std::string out;
     char rbuf[512];
     ssize_t n;

@@ -1249,6 +1249,16 @@ int MmapNodeTable::grow_locked(size_t min_slots) {
   }
 
   const size_t old_mapped = mapped_bytes_;
+  auto rollback_truncate = [&]() {
+    int tr = 0;
+    do {
+      tr = ::ftruncate(fd_, static_cast<off_t>(old_mapped));
+    } while (tr < 0 && errno == EINTR);
+    if (tr != 0) {
+      LOG_WARN("MmapNodeTable::grow rollback ftruncate to ` failed: errno=`",
+               old_mapped, errno);
+    }
+  };
   {
     // P71 (G71-P0-12): Materialize new extent densely (never sparse ftruncate
     // fallback on ENOSPC/EDQUOT) and roll back fd_ size on any failure.
@@ -1256,7 +1266,7 @@ int MmapNodeTable::grow_locked(size_t min_slots) {
                                           new_bytes - old_mapped,
                                           /*preserve_upto=*/0);
     if (mr != 0) {
-      (void)::ftruncate(fd_, static_cast<off_t>(old_mapped));
+      rollback_truncate();
       return mr;
     }
   }
@@ -1267,7 +1277,7 @@ int MmapNodeTable::grow_locked(size_t min_slots) {
                      static_cast<off_t>(old_mapped));
     if (m == MAP_FAILED) {
       int err = -errno;
-      (void)::ftruncate(fd_, static_cast<off_t>(old_mapped));
+      rollback_truncate();
       return err;
     }
   } else {
@@ -1276,7 +1286,7 @@ int MmapNodeTable::grow_locked(size_t min_slots) {
     // `mu_`, atomically remap into a larger contiguous PROT_NONE reservation
     // (using mremap when single-VMA or fresh PROT_NONE + MAP_FIXED otherwise).
     if (new_bytes > std::numeric_limits<size_t>::max() / 2) {
-      (void)::ftruncate(fd_, static_cast<off_t>(old_mapped));
+      rollback_truncate();
       return -EOVERFLOW;
     }
     const size_t new_reserve = align_up(
@@ -1285,7 +1295,7 @@ int MmapNodeTable::grow_locked(size_t min_slots) {
                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (new_va == MAP_FAILED) {
       int err = -errno;
-      (void)::ftruncate(fd_, static_cast<off_t>(old_mapped));
+      rollback_truncate();
       return err;
     }
     void *m = ::mmap(new_va, new_bytes, PROT_READ | PROT_WRITE,
@@ -1293,7 +1303,7 @@ int MmapNodeTable::grow_locked(size_t min_slots) {
     if (m == MAP_FAILED) {
       int err = -errno;
       (void)::munmap(new_va, new_reserve);
-      (void)::ftruncate(fd_, static_cast<off_t>(old_mapped));
+      rollback_truncate();
       return err;
     }
     (void)::munmap(base_, reserve_bytes_);

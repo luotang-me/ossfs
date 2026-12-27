@@ -109,7 +109,12 @@ int DiskCacheEnv::acquire_dir_exclusive_lock(const std::string &dir) {
       char buf[32] = {0};
       int rfd = ::open(lock_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
       if (rfd >= 0) {
-        (void)::pread(rfd, buf, sizeof(buf) - 1, 0);
+        ssize_t rn = ::pread(rfd, buf, sizeof(buf) - 1, 0);
+        if (rn > 0) {
+          buf[rn] = '\0';
+        } else {
+          buf[0] = '\0';
+        }
         ::close(rfd);
       }
       errno = err;
@@ -132,7 +137,10 @@ int DiskCacheEnv::acquire_dir_exclusive_lock(const std::string &dir) {
   // Record our pid for diagnostics.
   char pid_buf[32];
   int len = snprintf(pid_buf, sizeof(pid_buf), "%d\n", getpid());
-  ::ftruncate(dir_lock_fd, 0);
+  if (::ftruncate(dir_lock_fd, 0) != 0) {
+    LOG_WARN("Failed to truncate disk cache lock file `, errno `", lock_path,
+             errno);
+  }
   if (::pwrite(dir_lock_fd, pid_buf, len, 0) != len) {
     LOG_WARN("Failed to write pid into disk cache lock file");
   }

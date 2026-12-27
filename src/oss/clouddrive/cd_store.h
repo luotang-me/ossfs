@@ -762,6 +762,7 @@ class CloudDriveStore : public IObjStore {
   ssize_t upload_from_source(std::string_view path, UploadSource *src,
                              std::string *etag,
                              const std::string *expected_etag = nullptr);
+  void seed_read_cache_from_source(const DriveItem &item, UploadSource *src);
   void wait_or_drain_path(const std::string &norm_path);
   void drain_prefix(const std::string &dir_prefix);
   void maybe_trigger_read_ahead(const std::string &norm_path,

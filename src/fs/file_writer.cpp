@@ -887,9 +887,9 @@ int OssSeqWriter::flush() {
         }
       }
     }
-  } else if (r == 0) {
-    // P17 (P0-8): Ensure post-write flush updates mtime to now rather than
-    // retaining a stale explicit future mtime from a pre-write utimensat().
+  } else if (r == 0 && inode_->attr.mtime.tv_sec == 0) {
+    // Fallback only when no mutation timestamp was recorded yet; create(),
+    // pwrite(), and O_TRUNC already stamp the true POSIX mtime at mutation time.
     struct timespec now {};
     clock_gettime(CLOCK_REALTIME, &now);
     inode_->set_mtime(now);
@@ -952,7 +952,7 @@ bool OssSeqWriter::verify_crc64() {
 }
 
 int OssSeqWriter::open() {
-  if (open_flags_ & O_CREAT) {
+  if ((open_flags_ & O_CREAT) && inode_->pending_create) {
     mark_dirty();
   } else if (open_flags_ & O_TRUNC) {
     int r = truncate_internal();
@@ -1930,8 +1930,11 @@ int OssRandomWriter::open() {
   if (open_flags_ & O_TRUNC) {
     inode_->rw_ctx->remote_size = 0;
     inode_->attr.size = 0;
+    struct timespec now {};
+    clock_gettime(CLOCK_REALTIME, &now);
+    inode_->set_mtime(now);
     mark_dirty();
-  } else if (open_flags_ & O_CREAT) {
+  } else if ((open_flags_ & O_CREAT) && inode_->pending_create) {
     mark_dirty();
   }
 
@@ -3051,7 +3054,7 @@ int OssRandomWriter::flush() {
           }
         }
       }
-    } else {
+    } else if (inode_->attr.mtime.tv_sec == 0) {
       struct timespec now {};
       clock_gettime(CLOCK_REALTIME, &now);
       inode_->set_mtime(now);
@@ -3159,7 +3162,10 @@ int OssRandomWriter::finish_random_flush_commit_locked(
         }
       }
     }
-  } else {
+  } else if (inode_->attr.mtime.tv_sec == 0) {
+    // Preserve the exact POSIX create/write/truncate/passthrough mtime rather
+    // than drifting st_mtime forward to upload-completion wall-clock time
+    // (fixes pjdfstest utimensat/02.t UTIME_OMIT mtime drift).
     struct timespec now {};
     clock_gettime(CLOCK_REALTIME, &now);
     inode_->set_mtime(now);

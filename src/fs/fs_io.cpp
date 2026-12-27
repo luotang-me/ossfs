@@ -538,7 +538,7 @@ int OssFs::tmpfile(uint64_t parent, int flags, mode_t mode, uid_t uid,
     }
   }
   if (inherited_access_acl.empty()) {
-    mode_t eff_umask = options_.has_umask ? options_.umask : umask;
+    mode_t eff_umask = options_.has_umask ? (options_.umask | umask) : umask;
     eff_perm = (eff_perm & ~eff_umask) & kPermMask;
   }
   if (parent_mode & S_ISGID) {
@@ -2343,7 +2343,8 @@ int OssFs::mknod(uint64_t parent, std::string_view name, mode_t mode, uid_t uid,
     }
   }
   if (apply_umask && inherited_access_acl.empty()) {
-    mode_t mask_to_apply = options_.has_umask ? options_.umask : umask;
+    mode_t mask_to_apply =
+        options_.has_umask ? (options_.umask | umask) : umask;
     eff_mode =
         (eff_mode & ~kPermMask) | ((eff_mode & ~mask_to_apply) & kPermMask);
   }
@@ -3668,7 +3669,11 @@ int OssFs::try_open_write_passthrough_backing_fd(uint64_t nodeid, void *fh,
           ssize_t rn = ::pread(cache_fd, buf.data(), chunk, in_off);
           if (rn <= 0) {
             if (rn < 0 && errno == EINTR) continue;
-            ::ftruncate(ctx->staging_fd, 0);
+            if (::ftruncate(ctx->staging_fd, 0) != 0) {
+              LOG_WARN("write_passthrough seed read failed and rollback "
+                       "ftruncate(0) failed: nodeid=`, errno=`",
+                       nodeid, errno);
+            }
             return -EIO;
           }
           size_t off_in_buf = 0;
@@ -3678,8 +3683,13 @@ int OssFs::try_open_write_passthrough_backing_fd(uint64_t nodeid, void *fh,
                                   out_off);
             if (wn < 0) {
               if (errno == EINTR) continue;
-              ::ftruncate(ctx->staging_fd, 0);
-              return -errno;
+              const int saved_err = errno;
+              if (::ftruncate(ctx->staging_fd, 0) != 0) {
+                LOG_WARN("write_passthrough seed pwrite failed and rollback "
+                         "ftruncate(0) failed: nodeid=`, errno=`",
+                         nodeid, errno);
+              }
+              return -saved_err;
             }
             off_in_buf += static_cast<size_t>(wn);
             out_off += wn;
@@ -3694,8 +3704,13 @@ int OssFs::try_open_write_passthrough_backing_fd(uint64_t nodeid, void *fh,
     struct timespec ts[2] = {{0, UTIME_OMIT}, inode->attr.mtime};
     (void)::futimens(ctx->staging_fd, ts);
     if (::fstat(ctx->staging_fd, &seeded_st) != 0) {
-      ::ftruncate(ctx->staging_fd, 0);
-      return -errno;
+      const int saved_err = errno;
+      if (::ftruncate(ctx->staging_fd, 0) != 0) {
+        LOG_WARN("write_passthrough fstat failed and rollback ftruncate(0) "
+                 "failed: nodeid=`, errno=`",
+                 nodeid, errno);
+      }
+      return -saved_err;
     }
     int64_t new_disk_bytes = static_cast<int64_t>(seeded_st.st_blocks) * 512;
     staging_disk_usage_update(ctx->staging_disk_bytes, new_disk_bytes);
@@ -3772,10 +3787,15 @@ void OssFs::disable_write_passthrough(uint64_t nodeid, void *fh) {
       ctx->write_pt_marked_dirty = false;
     }
     if (ctx->write_pt_seeded_existing && ctx->staging_fd >= 0) {
-      (void)::ftruncate(ctx->staging_fd, 0);
-      if (ctx->staging_disk_bytes > 0) {
-        staging_disk_usage_update(ctx->staging_disk_bytes, 0);
-        ctx->staging_disk_bytes = 0;
+      if (::ftruncate(ctx->staging_fd, 0) == 0) {
+        if (ctx->staging_disk_bytes > 0) {
+          staging_disk_usage_update(ctx->staging_disk_bytes, 0);
+          ctx->staging_disk_bytes = 0;
+        }
+      } else {
+        LOG_WARN("disable_write_passthrough: ftruncate(0) failed: nodeid=`, "
+                 "errno=`",
+                 nodeid, errno);
       }
       ctx->write_pt_seeded_existing = false;
     }

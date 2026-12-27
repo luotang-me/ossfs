@@ -1279,12 +1279,37 @@ ssize_t CloudDriveStore::try_get_cached_read_fd(std::string_view path,
                                                 off_t offset, size_t size,
                                                 int *fd_out,
                                                 off_t *fd_off_out) {
-  if (!shared_ || !shared_->read_cache || offset < 0 || size == 0 || !fd_out ||
-      !fd_off_out) {
+  if (!shared_ || offset < 0 || size == 0 || !fd_out || !fd_off_out) {
     return -ENOENT;
   }
   std::string norm = canonicalize_path(path);
-  if (shared_->journal && shared_->journal->has_active_for_path(norm)) {
+  if (shared_->journal) {
+    UploadJournalEntry pending;
+    if (shared_->journal->find_active_for_path(norm, &pending)) {
+      if (pending.file_size == 0 ||
+          static_cast<uint64_t>(offset) >= pending.file_size) {
+        return -ENOENT;
+      }
+      std::string dpath = shared_->journal->data_path(pending.entry_id);
+      int jfd = ::open(dpath.c_str(), O_RDONLY | O_CLOEXEC);
+      if (jfd < 0) return -ENOENT;
+      struct stat jst {};
+      if (::fstat(jfd, &jst) != 0 ||
+          static_cast<uint64_t>(jst.st_size) != pending.file_size) {
+        ::close(jfd);
+        return -ENOENT;
+      }
+      size_t clamped = static_cast<size_t>(std::min<uint64_t>(
+          size, pending.file_size - static_cast<uint64_t>(offset)));
+      *fd_out = jfd;
+      *fd_off_out = offset;
+      shared_->app_read_bytes.fetch_add(static_cast<uint64_t>(clamped),
+                                        std::memory_order_relaxed);
+      shared_->app_read_requests.fetch_add(1, std::memory_order_relaxed);
+      return static_cast<ssize_t>(clamped);
+    }
+  }
+  if (!shared_->read_cache) {
     return -ENOENT;
   }
   DriveItem item;
@@ -1308,13 +1333,36 @@ ssize_t CloudDriveStore::try_get_cached_read_fd(std::string_view path,
 int CloudDriveStore::try_open_full_read_cache_fd(std::string_view path,
                                                  int *fd_out,
                                                  std::string *version_out) {
-  if (!shared_ || !shared_->read_cache || !fd_out || !version_out) {
+  if (!shared_ || !fd_out || !version_out) {
     return -ENOENT;
   }
   *fd_out = -1;
   version_out->clear();
   std::string norm = canonicalize_path(path);
-  if (shared_->journal && shared_->journal->has_active_for_path(norm)) {
+  // Active async_writeback journal entries are immutable per entry_id on local
+  // ext4; expose their backing FD directly to FUSE_PASSTHROUGH so immediate
+  // post-write reads achieve native kernel speed instead of stalling until
+  // background upload completes.
+  if (shared_->journal) {
+    UploadJournalEntry pending;
+    if (shared_->journal->find_active_for_path(norm, &pending)) {
+      if (pending.file_size == 0) return -ENOENT;
+      std::string dpath = shared_->journal->data_path(pending.entry_id);
+      int jfd = ::open(dpath.c_str(), O_RDONLY | O_CLOEXEC);
+      if (jfd < 0) return -ENOENT;
+      struct stat jst {};
+      if (::fstat(jfd, &jst) != 0 ||
+          static_cast<uint64_t>(jst.st_size) != pending.file_size) {
+        ::close(jfd);
+        return -ENOENT;
+      }
+      *fd_out = jfd;
+      *version_out =
+          UploadJournal::synthetic_etag_for_sha(pending.content_sha256);
+      return 0;
+    }
+  }
+  if (!shared_->read_cache) {
     return -ENOENT;
   }
   DriveItem item;

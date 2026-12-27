@@ -784,7 +784,8 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
   // P64 (G63-P0-20): POSIX.1e — apply ~umask ONLY when parent has NO default
   // ACL! (When parent has a default ACL, POSIX forbids masking with umask.)
   if (apply_umask_if_no_acl && inherited_access_acl.empty()) {
-    mode_t mask_to_apply = options_.has_umask ? options_.umask : umask;
+    mode_t mask_to_apply =
+        options_.has_umask ? (options_.umask | umask) : umask;
     mode = (mode & ~kPermMask) | ((mode & ~mask_to_apply) & kPermMask);
   }
   // P60 (N-P1-15): POSIX parent S_ISGID inheritance — children inherit parent's

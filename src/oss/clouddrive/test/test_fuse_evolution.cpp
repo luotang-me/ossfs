@@ -2724,7 +2724,17 @@ TEST(FuseEvolutionTest,
                         sizeof(addr)),
               0);
     if (len > 0) {
-      (void)::write(fd, bytes, len);
+      size_t off = 0;
+      while (off < len) {
+        ssize_t wn = ::write(fd, bytes + off, len - off);
+        if (wn < 0) {
+          if (errno == EINTR) continue;
+          EXPECT_TRUE(errno == EPIPE || errno == ECONNRESET) << errno;
+          break;
+        }
+        if (wn == 0) break;
+        off += static_cast<size_t>(wn);
+      }
     }
     ::close(fd);
   };
@@ -3215,6 +3225,367 @@ TEST(FuseEvolutionTest,
   }
 
   delete bg_env.bg_obj_store_env;
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
+TEST(FuseEvolutionTest,
+     PosixCreateUtimensatOmitPreservesMtimeAndUmaskCombinesWithMountFloor) {
+  namespace fs = std::filesystem;
+  std::string tmp = make_temp_dir("posix_utimens_umask");
+
+  class CreateTrackingApi : public FuseEvoMockApi {
+   public:
+    clouddrive::Provider provider() const override {
+      return clouddrive::Provider::kOneDrive;
+    }
+    int find_children(const std::string & /*parent_id*/, std::string_view name,
+                      std::vector<clouddrive::DriveItem> *out) override {
+      out->clear();
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = items_.find(std::string(name));
+      if (it != items_.end()) out->push_back(it->second);
+      return 0;
+    }
+    int create_folder(const std::string &parent_id, std::string_view name,
+                      clouddrive::DriveItem *out) override {
+      out->id = "dir-" + std::string(name);
+      out->parent_id = parent_id;
+      out->name = std::string(name);
+      out->is_dir = true;
+      out->mtime = {::time(nullptr), 0};
+      out->version = "dv1";
+      std::lock_guard<std::mutex> lk(mu_);
+      items_[out->name] = *out;
+      return 0;
+    }
+    int upload_new(const std::string &parent_id, std::string_view name,
+                   clouddrive::UploadSource *src, clouddrive::DriveItem *out,
+                   clouddrive::UploadSessionState * = nullptr) override {
+      upload_new_calls.fetch_add(1, std::memory_order_relaxed);
+      out->id = "file-" + std::string(name);
+      out->parent_id = parent_id;
+      out->name = std::string(name);
+      out->is_dir = false;
+      out->size = src ? src->size() : 0;
+      out->mtime = {::time(nullptr), 0};
+      out->version = "v1";
+      std::lock_guard<std::mutex> lk(mu_);
+      items_[out->name] = *out;
+      return 0;
+    }
+    int upload_replace(const clouddrive::DriveItem &existing,
+                       clouddrive::UploadSource *src,
+                       clouddrive::DriveItem *out,
+                       clouddrive::UploadSessionState * = nullptr,
+                       const std::string * = nullptr) override {
+      upload_replace_calls.fetch_add(1, std::memory_order_relaxed);
+      *out = existing;
+      out->size = src ? src->size() : 0;
+      out->version = "v2";
+      return 0;
+    }
+    std::mutex mu_;
+    std::unordered_map<std::string, clouddrive::DriveItem> items_;
+    std::atomic<int> upload_new_calls{0};
+    std::atomic<int> upload_replace_calls{0};
+  };
+
+  auto api_owned = std::make_unique<CreateTrackingApi>();
+  auto *api_raw = api_owned.get();
+
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kOneDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = ::time(nullptr) + 3600;
+  cfg.root_folder_id = "root";
+  cfg.fast_list = false;
+  cfg.read_cache = false;
+  cfg.async_writeback = false;
+  cfg.journal_dir = tmp + "/jrn";
+  cfg.meta_cache_path = tmp + "/meta.bin";
+  auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp);
+  ObjStoreOptions sopts;
+  sopts.cloud_drive_shared = shared;
+  auto *cd_store =
+      new clouddrive::CloudDriveStore(shared, std::move(api_owned), sopts);
+  auto *executor =
+      new photon::Executor(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+  BackgroundVCpuEnv bg_env;
+  bg_env.bg_obj_store_env = new BGVCpuObjStoreEnv();
+  bg_env.bg_obj_store_env->add_obj_store_env(executor, cd_store);
+
+  OssFsOptions fs_opts;
+  fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+  fs_opts.has_umask = true;
+  fs_opts.umask = 0077;
+  fs_opts.temp_dir = tmp + "/stg";
+  fs::create_directories(fs_opts.temp_dir);
+  fs_opts.temp_dir_free_bytes = 0;
+  fs_opts.enable_admin_server = false;
+
+  {
+    OssFs ossfs(fs_opts, bg_env);
+    ASSERT_EQ(ossfs.init(), 0);
+
+    // 1. O_CREAT|O_EXCL|O_RDONLY immediately materializes the empty object;
+    //    flush/release must NOT re-dirty or drift st_mtime, so utimensat with
+    //    UTIME_OMIT on mtime keeps the exact creation mtime (pjdfstest utimensat/02.t).
+    uint64_t nid1 = 0;
+    struct stat st1 {};
+    void *fh1 = nullptr;
+    ASSERT_EQ(ossfs.creat(1, "excl_empty.txt", O_CREAT | O_EXCL | O_RDONLY,
+                          0644, 0, 0, /*caller_umask=*/0022, &nid1, &st1, &fh1),
+              0);
+    const struct timespec orig_mtime = st1.st_mtim;
+    EXPECT_EQ(api_raw->upload_new_calls.load(), 1);
+    ::usleep(50 * 1000);
+    ASSERT_EQ(ossfs.flush(nid1, fh1), 0);
+    ASSERT_EQ(ossfs.release(nid1, fh1), 0);
+    EXPECT_EQ(api_raw->upload_replace_calls.load(), 0)
+        << "immediate O_CREAT|O_EXCL must not re-dirty/re-upload on close";
+
+    struct stat set_st {};
+    set_st.st_atim = timespec{1900000000, 0};
+    set_st.st_mtim = timespec{0, UTIME_OMIT};
+    ASSERT_EQ(ossfs.setattr(nid1, &set_st, FUSE_SET_ATTR_ATIME, nullptr, 0, 0),
+              0);
+    EXPECT_EQ(set_st.st_atim.tv_sec, 1900000000);
+    EXPECT_EQ(set_st.st_mtim.tv_sec, orig_mtime.tv_sec);
+    EXPECT_EQ(set_st.st_mtim.tv_nsec, orig_mtime.tv_nsec);
+
+    // 2. Deferred O_CREAT|O_WRONLY closed without writes also preserves exact
+    //    creation mtime rather than drifting to upload-completion wall clock.
+    uint64_t nid2 = 0;
+    struct stat st2 {};
+    void *fh2 = nullptr;
+    ASSERT_EQ(ossfs.creat(1, "deferred_empty.txt", O_CREAT | O_WRONLY, 0644, 0,
+                          0, /*caller_umask=*/0022, &nid2, &st2, &fh2),
+              0);
+    const struct timespec orig_mtime2 = st2.st_mtim;
+    ::usleep(50 * 1000);
+    ASSERT_EQ(ossfs.flush(nid2, fh2), 0);
+    ASSERT_EQ(ossfs.release(nid2, fh2), 0);
+    struct stat set_st2 {};
+    set_st2.st_atim = timespec{1900000000, 0};
+    ASSERT_EQ(ossfs.setattr(nid2, &set_st2, FUSE_SET_ATTR_ATIME, nullptr, 0, 0),
+              0);
+    EXPECT_EQ(set_st2.st_mtim.tv_sec, orig_mtime2.tv_sec);
+    EXPECT_EQ(set_st2.st_mtim.tv_nsec, orig_mtime2.tv_nsec);
+
+    // 3. Mount --umask=0077 combines with stricter caller umask (0501):
+    //    0345 & ~(0077 | 0501) = 0200 (never weakens caller umask to 0300).
+    uint64_t dnid = 0;
+    struct stat dst {};
+    ASSERT_EQ(ossfs.mkdir(1, "strict_umask_dir", 0345, 0, 0,
+                          /*caller_umask=*/0501, &dnid, &dst),
+              0);
+    EXPECT_EQ(dst.st_mode & 0777, 0200u);
+  }
+
+  delete bg_env.bg_obj_store_env;
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
+TEST(FuseEvolutionTest,
+     CloudDriveSyncUploadSeedsReadCacheJournalPassthroughAndHiddenRenameNo404) {
+  namespace fs = std::filesystem;
+  std::string tmp = make_temp_dir("cd_perf_fixes");
+
+  class PerfMockApi : public FuseEvoMockApi {
+   public:
+    clouddrive::Provider provider() const override {
+      return clouddrive::Provider::kOneDrive;
+    }
+    int find_children(const std::string &parent_id, std::string_view name,
+                      std::vector<clouddrive::DriveItem> *out) override {
+      find_children_calls.fetch_add(1, std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        queried_names.push_back(parent_id + "/" + std::string(name));
+      }
+      out->clear();
+      return 0;
+    }
+    int upload_new(const std::string &parent_id, std::string_view name,
+                   clouddrive::UploadSource *src, clouddrive::DriveItem *out,
+                   clouddrive::UploadSessionState * = nullptr) override {
+      out->id = "od-item-1";
+      out->parent_id = parent_id;
+      out->name = std::string(name);
+      out->is_dir = false;
+      out->size = src ? src->size() : 0;
+      out->mtime = {1700000000, 0};
+      out->version = "etag-v1";
+      return 0;
+    }
+    int upload_replace(const clouddrive::DriveItem &existing,
+                       clouddrive::UploadSource *src,
+                       clouddrive::DriveItem *out,
+                       clouddrive::UploadSessionState * = nullptr,
+                       const std::string * = nullptr) override {
+      *out = existing;
+      out->size = src ? src->size() : 0;
+      out->version = "etag-v2";
+      return 0;
+    }
+    int move(const clouddrive::DriveItem &item, const std::string &new_parent,
+             std::string_view new_name, clouddrive::DriveItem *out) override {
+      *out = item;
+      out->parent_id = new_parent;
+      out->name = std::string(new_name);
+      return 0;
+    }
+    ssize_t download(const clouddrive::DriveItem &, uint64_t, uint64_t,
+                     clouddrive::ResponseSink *) override {
+      download_calls.fetch_add(1, std::memory_order_relaxed);
+      return -EIO;
+    }
+    std::mutex mu_;
+    std::vector<std::string> queried_names;
+    std::atomic<int> find_children_calls{0};
+    std::atomic<int> download_calls{0};
+  };
+
+  // Part A: Sync upload seeds SparseReadCache & mount-hidden rename skips 404 probe.
+  {
+    auto api_owned = std::make_unique<PerfMockApi>();
+    auto *api_raw = api_owned.get();
+
+    clouddrive::CloudDriveConfig cfg;
+    cfg.provider = clouddrive::Provider::kOneDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "tok";
+    cfg.access_token_expiry = ::time(nullptr) + 3600;
+    cfg.root_folder_id = "root";
+    cfg.fast_list = false;
+    cfg.async_writeback = false;
+    cfg.read_cache = true;
+    cfg.read_cache_dir = tmp + "/rc_sync";
+    cfg.read_cache_max_bytes = 64ULL * 1024 * 1024;
+    cfg.read_cache_block_size = 64ULL * 1024;
+    cfg.journal_dir = tmp + "/jrn_sync";
+    cfg.meta_cache_path = tmp + "/meta_sync.bin";
+    auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp + "/s1");
+    ObjStoreOptions sopts;
+    sopts.cloud_drive_shared = shared;
+    clouddrive::CloudDriveStore store(shared, std::move(api_owned), sopts);
+
+    std::string payload(200 * 1024, 'A');
+    for (size_t i = 0; i < payload.size(); ++i) {
+      payload[i] = static_cast<char>('A' + (i % 26));
+    }
+    struct iovec iov {
+      payload.data(), payload.size()
+    };
+    std::string etag;
+    ASSERT_EQ(store.put_object("/seeded.bin", &iov, 1, nullptr, 0600, &etag),
+              static_cast<ssize_t>(payload.size()));
+    EXPECT_EQ(etag, "etag-v1");
+
+    // Immediately eligible for FUSE_PASSTHROUGH with ZERO remote downloads!
+    int pt_fd = -1;
+    std::string pt_ver;
+    ASSERT_EQ(store.try_open_full_read_cache_fd("/seeded.bin", &pt_fd, &pt_ver),
+              0);
+    ASSERT_GE(pt_fd, 0);
+    EXPECT_EQ(pt_ver, "etag-v1");
+    std::string readback(payload.size(), '\0');
+    ASSERT_EQ(::pread(pt_fd, readback.data(), readback.size(), 0),
+              static_cast<ssize_t>(payload.size()));
+    ::close(pt_fd);
+    EXPECT_EQ(readback, payload);
+    EXPECT_EQ(api_raw->download_calls.load(), 0);
+
+    // Seed hidden parent dirs in IdPathCache (NOT complete_dirs_ -> expired TTL),
+    // then rename to /.ossfs2-hidden/mnt-1/n0001-0001 with dst_exists=false.
+    clouddrive::DriveItem hroot;
+    hroot.id = "od-hroot";
+    hroot.parent_id = "root";
+    hroot.name = ".ossfs2-hidden";
+    hroot.is_dir = true;
+    shared->id_cache->put("/.ossfs2-hidden", hroot);
+    clouddrive::DriveItem hmnt;
+    hmnt.id = "od-hmnt";
+    hmnt.parent_id = "od-hroot";
+    hmnt.name = "mnt-1";
+    hmnt.is_dir = true;
+    shared->id_cache->put("/.ossfs2-hidden/mnt-1", hmnt);
+
+    const int before_fc = api_raw->find_children_calls.load();
+    ASSERT_EQ(store.rename_object("/seeded.bin",
+                                  "/.ossfs2-hidden/mnt-1/n0001-0001", false,
+                                  /*dst_exists=*/false),
+              0);
+    EXPECT_EQ(api_raw->find_children_calls.load(), before_fc)
+        << "mount-scoped hidden leaf rename must skip redundant 404 probe";
+  }
+
+  // Part B: Active async_writeback journal exposes immutable local backing FD
+  // directly to FUSE_PASSTHROUGH and splice before background upload finishes.
+  {
+    auto api_owned = std::make_unique<PerfMockApi>();
+    clouddrive::CloudDriveConfig cfg;
+    cfg.provider = clouddrive::Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "tok";
+    cfg.access_token_expiry = ::time(nullptr) + 3600;
+    cfg.root_folder_id = "root";
+    cfg.fast_list = false;
+    cfg.async_writeback = true;
+    cfg.async_writeback_delay_sec = 60;  // keep active in journal
+    cfg.read_cache = true;
+    cfg.read_cache_dir = tmp + "/rc_async";
+    cfg.read_cache_max_bytes = 64ULL * 1024 * 1024;
+    cfg.journal_dir = tmp + "/jrn_async";
+    cfg.meta_cache_path = tmp + "/meta_async.bin";
+    auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp + "/s2");
+    ObjStoreOptions sopts;
+    sopts.cloud_drive_shared = shared;
+    clouddrive::CloudDriveStore store(shared, std::move(api_owned), sopts);
+
+    std::string payload(131072, 'Z');
+    payload[0] = 'H';
+    payload.back() = 'T';
+    struct iovec iov {
+      payload.data(), payload.size()
+    };
+    std::string etag;
+    ASSERT_EQ(store.put_object("/async_hot.bin", &iov, 1, nullptr, 0600, &etag),
+              static_cast<ssize_t>(payload.size()));
+    ASSERT_FALSE(etag.empty());
+
+    int pt_fd = -1;
+    std::string pt_ver;
+    ASSERT_EQ(
+        store.try_open_full_read_cache_fd("/async_hot.bin", &pt_fd, &pt_ver),
+        0);
+    ASSERT_GE(pt_fd, 0);
+    EXPECT_EQ(pt_ver, etag);
+    std::string got(payload.size(), '\0');
+    ASSERT_EQ(::pread(pt_fd, got.data(), got.size(), 0),
+              static_cast<ssize_t>(payload.size()));
+    ::close(pt_fd);
+    EXPECT_EQ(got, payload);
+
+    int sp_fd = -1;
+    off_t sp_off = -1;
+    ASSERT_EQ(store.try_get_cached_read_fd("/async_hot.bin", 4096, 8192,
+                                           &sp_fd, &sp_off),
+              8192);
+    ASSERT_GE(sp_fd, 0);
+    EXPECT_EQ(sp_off, 4096);
+    ::close(sp_fd);
+  }
+
   std::error_code ec;
   fs::remove_all(tmp, ec);
 }

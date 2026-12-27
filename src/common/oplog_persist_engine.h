@@ -213,16 +213,25 @@ class OnlineGrowPersistFile {
 
     const size_t old_sz = mapped_bytes_;
     const size_t delta = target_sz - old_sz;
+    auto rollback_truncate = [&]() {
+      int tr = 0;
+      do {
+        tr = ::ftruncate(fd_, static_cast<off_t>(old_sz));
+      } while (tr < 0 && errno == EINTR);
+      if (tr != 0) {
+        last_rollback_errno_ = errno;
+      }
+    };
     int ar = materialize_range_locked(old_sz, delta, /*preserve_upto=*/0);
     if (ar != 0) {
-      (void)::ftruncate(fd_, static_cast<off_t>(old_sz));
+      rollback_truncate();
       return ar;
     }
     void *m = ::mmap(base_ + old_sz, delta, PROT_READ | PROT_WRITE,
                      MAP_SHARED | MAP_FIXED, fd_, static_cast<off_t>(old_sz));
     if (m == MAP_FAILED) {
       int err = -errno;
-      (void)::ftruncate(fd_, static_cast<off_t>(old_sz));
+      rollback_truncate();
       return err;
     }
     mapped_bytes_ = target_sz;
@@ -257,12 +266,14 @@ class OnlineGrowPersistFile {
     mapped_bytes_ = 0;
     reserve_bytes_ = 0;
     initial_file_size_ = 0;
+    last_rollback_errno_ = 0;
   }
 
   uint8_t *data() { return base_; }
   const uint8_t *data() const { return base_; }
   size_t mapped_bytes() const { return mapped_bytes_; }
   size_t initial_file_size() const { return initial_file_size_; }
+  int last_rollback_errno() const { return last_rollback_errno_; }
   bool is_open() const { return fd_ >= 0 && base_ != nullptr; }
   const std::string &path() const { return path_; }
 
@@ -331,6 +342,7 @@ class OnlineGrowPersistFile {
   size_t mapped_bytes_ = 0;
   size_t reserve_bytes_ = 0;
   size_t initial_file_size_ = 0;
+  int last_rollback_errno_ = 0;
   std::string path_;
 };
 

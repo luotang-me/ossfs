@@ -3133,6 +3133,7 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
           updated.hardlink_anchor = existing.hardlink_anchor;
           updated.hardlink_refs = existing.hardlink_refs;
         }
+        seed_read_cache_from_source(updated, src);
         shared_->id_cache->put(norm, updated);
         const bool is_single = shared_->hardlinks.group_id_for(norm).empty();
         ImmediateCreateReceipt rec;
@@ -3243,6 +3244,7 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
   if (journaled) shared_->journal->complete(jentry.entry_id);
   if (shared_->hardlinks.upload_meta_mutex().can_commit(norm,
                                                         upload_meta_gen)) {
+    seed_read_cache_from_source(created, src);
     shared_->id_cache->put(norm, created);
     shared_->create_baseline.record(ImmediateCreateReceipt{
         norm, created.version, created.size, created.mtime, 0, true});
@@ -3267,6 +3269,46 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
   if (etag) *etag = created.version;
   put_succeeded = true;
   return static_cast<ssize_t>(src->size());
+}
+
+void CloudDriveStore::seed_read_cache_from_source(const DriveItem &item,
+                                                  UploadSource *src) {
+  if (!shared_ || !shared_->read_cache || !src || item.is_dir ||
+      !item.export_mime.empty() || item.size == 0 ||
+      item.size != src->size() || item.effective_id().empty() ||
+      item.version.empty()) {
+    return;
+  }
+  const uint64_t rc_max = shared_->read_cache->max_bytes();
+  const uint64_t rc_bs = shared_->read_cache->block_size();
+  const uint64_t max_seed =
+      std::min<uint64_t>(32ULL * 1024 * 1024, rc_max / 4);
+  if (rc_max == 0 || rc_bs == 0 || item.size > max_seed) {
+    return;
+  }
+  const std::string rc_key = SparseReadCache::make_key(
+      api_->provider(), item.effective_id(), item.version);
+  if (shared_->read_cache->is_fully_cached(rc_key, item.size)) {
+    return;
+  }
+  std::vector<char> seed_buf(
+      static_cast<size_t>(std::min<uint64_t>(rc_bs, item.size)));
+  bool all_ok = true;
+  for (uint64_t off = 0; off < item.size; off += rc_bs) {
+    const size_t want = static_cast<size_t>(
+        std::min<uint64_t>(rc_bs, item.size - off));
+    ssize_t n = src->pread(seed_buf.data(), want, off);
+    if (n != static_cast<ssize_t>(want) ||
+        shared_->read_cache->write_aligned_blocks(
+            rc_key, item.effective_id(), item.size, off, seed_buf.data(),
+            want) != 0) {
+      all_ok = false;
+      break;
+    }
+  }
+  if (all_ok) {
+    shared_->read_cache->mark_entry_verified(rc_key);
+  }
 }
 
 void CloudDriveStore::process_claimed_journal_entry(
@@ -3468,52 +3510,8 @@ void CloudDriveStore::process_claimed_journal_entry(
       // publishing the new remote version to IdPathCache and removing the
       // journal file, so subsequent reads after async_writeback completes hit
       // local cache (and FUSE_PASSTHROUGH) with zero remote re-downloads.
-      if (shared_->read_cache && fd >= 0 && !result.is_dir &&
-          result.export_mime.empty() && result.size > 0 &&
-          result.size == entry.file_size && !result.effective_id().empty() &&
-          !result.version.empty()) {
-        const uint64_t rc_max = shared_->read_cache->max_bytes();
-        const uint64_t rc_bs = shared_->read_cache->block_size();
-        const uint64_t max_seed =
-            std::min<uint64_t>(16ULL * 1024 * 1024, rc_max / 4);
-        if (rc_max > 0 && rc_bs > 0 && result.size <= max_seed) {
-          const std::string rc_key = SparseReadCache::make_key(
-              api_->provider(), result.effective_id(), result.version);
-          if (!shared_->read_cache->is_fully_cached(rc_key, result.size)) {
-            std::vector<char> seed_buf(
-                static_cast<size_t>(std::min<uint64_t>(rc_bs, result.size)));
-            bool all_ok = true;
-            for (uint64_t off = 0; off < result.size; off += rc_bs) {
-              const size_t want = static_cast<size_t>(
-                  std::min<uint64_t>(rc_bs, result.size - off));
-              size_t got = 0;
-              while (got < want) {
-                ssize_t n = ::pread(fd, seed_buf.data() + got, want - got,
-                                    static_cast<off_t>(off + got));
-                if (n < 0) {
-                  if (errno == EINTR) continue;
-                  all_ok = false;
-                  break;
-                }
-                if (n == 0) {
-                  all_ok = false;
-                  break;
-                }
-                got += static_cast<size_t>(n);
-              }
-              if (!all_ok ||
-                  shared_->read_cache->write_aligned_blocks(
-                      rc_key, result.effective_id(), result.size, off,
-                      seed_buf.data(), want) != 0) {
-                all_ok = false;
-                break;
-              }
-            }
-            if (all_ok) {
-              shared_->read_cache->mark_entry_verified(rc_key);
-            }
-          }
-        }
+      if (fd >= 0 && result.size == entry.file_size) {
+        seed_read_cache_from_source(result, &src);
       }
       shared_->id_cache->put(entry.path, result);
       shared_->create_baseline.record(ImmediateCreateReceipt{
@@ -4318,7 +4316,7 @@ bool CloudDriveStore::consume_last_rename_etag(std::string_view dst_path,
 
 int CloudDriveStore::rename_object(std::string_view src_path,
                                    std::string_view dst_path,
-                                   bool /*set_mime*/, bool /*dst_exists*/) {
+                                   bool /*set_mime*/, bool dst_exists) {
   DECLARE_METRIC_LATENCY(cd_rename, Metric::kOssMetrics);
   if (shared_->config.trashed_only || is_offline() || is_policy_readonly()) return -EROFS;
   std::string src_norm = canonicalize_path(src_path);
@@ -4471,7 +4469,23 @@ int CloudDriveStore::rename_object(std::string_view src_path,
   const bool defer_dst_delete = provider_allows_duplicate_names(api_->provider());
   // P57 (N-P0-07): Hydrate cold dst BEFORE querying hardlink group & locking
   // so renaming onto a cold hardlink alias/anchor locks the true dst group!
-  r = resolve_path(dst_norm, &dst_existing);
+  // Fast path: mount-scoped hidden leaf keys (`/.ossfs2-hidden/<mount_id>/<leaf>`)
+  // with dst_exists==false are monotonic per-mount unique names that never
+  // pre-exist remotely; skip the redundant 404 destination lookup RTT.
+  auto is_mount_hidden_leaf = [](const std::string &p) -> bool {
+    constexpr std::string_view kPrefix = "/.ossfs2-hidden/";
+    if (p.size() <= kPrefix.size() ||
+        p.compare(0, kPrefix.size(), kPrefix) != 0) {
+      return false;
+    }
+    size_t slash = p.find('/', kPrefix.size());
+    return slash != std::string::npos && slash + 1 < p.size();
+  };
+  if (!dst_exists && is_mount_hidden_leaf(dst_norm)) {
+    r = -ENOENT;
+  } else {
+    r = resolve_path(dst_norm, &dst_existing);
+  }
   if (r == 0) {
     if (dst_existing.is_dir) return -EISDIR;
     if (api_->provider() == Provider::kS3 && !dst_existing.user_xattrs_loaded) {

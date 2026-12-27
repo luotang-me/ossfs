@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#include "fs/negative_cache.h"
 #include "test_suite.h"
+#include "fs/negative_cache.h"
 
 class Ossfs2NegativeCacheTest : public Ossfs2TestSuite {
  protected:
