@@ -2852,6 +2852,442 @@ TEST(CloudDriveRoadmapP2Test, VegasExcludesSlowMutatingWriteRpcsFromRttBackoff) 
   EXPECT_GE(shared->adaptive_conc->current_limit(), limit_before);
 }
 
+TEST(CloudDriveRoadmapP2Test, GdriveAsyncUploadSingleHopDedupNoRootRewalk) {
+  auto read_req_body = [](const HttpRequest &req) -> std::string {
+    if (!req.body.empty()) return req.body;
+    if (!req.body_source || req.body_size == 0) return {};
+    std::string out(static_cast<size_t>(req.body_size), '\0');
+    ssize_t n = req.body_source->pread(out.data(), out.size(), req.body_offset);
+    if (n > 0) out.resize(static_cast<size_t>(n));
+    else out.clear();
+    return out;
+  };
+
+  // Sub-case 1: Deep path queued without known_new (e.g. cache miss or legacy
+  // journal entry on disk) must probe ONLY parent_id ("dir_e") in 1 hop —
+  // never re-walk / -> a -> b -> c -> d -> e from root!
+  {
+    TempDirGuard tmp("ossfs2-gd-1hop-new");
+    auto cfg = make_test_gdrive_cfg();
+    cfg.async_writeback = true;
+    cfg.async_writeback_delay_sec = 0;
+    cfg.journal_dir = tmp.path + "/journal";
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    int root_gets = 0;
+    int find_calls = 0;
+    int wrong_parent_finds = 0;
+    int post_uploads = 0;
+    auto transport = std::make_unique<CallbackHttpTransport>(
+        [&](HttpRequest &req, HttpResponse &resp) -> int {
+          if (req.url.find("/files/root?") != std::string::npos) {
+            root_gets++;
+            resp.status = 200;
+            resp.body =
+                R"({"id":"root","name":"My Drive","mimeType":"application/vnd.google-apps.folder"})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("/files?q=") != std::string::npos) {
+            find_calls++;
+            if (req.url.find("dir_e") == std::string::npos ||
+                req.url.find("deep.txt") == std::string::npos) {
+              wrong_parent_finds++;
+            }
+            resp.status = 200;
+            resp.body = R"({"files":[]})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPost &&
+              req.url.find("/upload/drive/v3/files") != std::string::npos) {
+            post_uploads++;
+            std::string body = read_req_body(req);
+            EXPECT_NE(body.find("\"dir_e\""), std::string::npos);
+            resp.status = 200;
+            resp.body =
+                R"({"id":"gd-deep-1","name":"deep.txt","mimeType":"text/plain","size":"5","version":"v1","parents":["dir_e"]})";
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+
+    auto shared = make_cloud_drive_shared(cfg);
+    auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport),
+                                    shared->provider_shared);
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+    ASSERT_EQ(store.check_bucket(false), 0);
+    root_gets = 0;
+
+    const char *data = "hello";
+    struct iovec iov {
+      const_cast<char *>(data), 5
+    };
+    IovecUploadSource src(&iov, 1);
+    UploadJournalEntry je;
+    ASSERT_EQ(shared->journal->enqueue_async_upload(
+                  "/a/b/c/d/e/deep.txt", "", "dir_e", "deep.txt", "", &src, &je,
+                  0, /*known_new=*/false),
+              0);
+
+    RecoveryReport rep;
+    ASSERT_EQ(store.recover_pending_uploads(&rep), 0);
+    EXPECT_EQ(rep.recovered, 1u);
+    EXPECT_EQ(root_gets, 0);
+    EXPECT_EQ(wrong_parent_finds, 0);
+    EXPECT_EQ(find_calls, 1);
+    EXPECT_EQ(post_uploads, 1);
+  }
+
+  // Sub-case 2: Existing remote file under parent_id is still discovered in
+  // 1 hop and replaced in-place (zero duplicates, zero root re-walks).
+  {
+    TempDirGuard tmp("ossfs2-gd-1hop-rep");
+    auto cfg = make_test_gdrive_cfg();
+    cfg.async_writeback = true;
+    cfg.async_writeback_delay_sec = 0;
+    cfg.journal_dir = tmp.path + "/journal";
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    int root_gets = 0;
+    int find_calls = 0;
+    int post_uploads = 0;
+    int patch_replaces = 0;
+    auto transport = std::make_unique<CallbackHttpTransport>(
+        [&](HttpRequest &req, HttpResponse &resp) -> int {
+          if (req.url.find("/files/root?") != std::string::npos) {
+            root_gets++;
+            resp.status = 200;
+            resp.body =
+                R"({"id":"root","name":"My Drive","mimeType":"application/vnd.google-apps.folder"})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("/files?q=") != std::string::npos) {
+            find_calls++;
+            resp.status = 200;
+            resp.body =
+                R"({"files":[{"id":"gd-existing","name":"deep.txt","mimeType":"text/plain","size":"3","version":"v1","parents":["dir_e"]}]})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPost &&
+              req.url.find("/upload/drive/v3/files") != std::string::npos) {
+            post_uploads++;
+            resp.status = 200;
+            return 0;
+          }
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/upload/drive/v3/files/gd-existing") !=
+                  std::string::npos) {
+            patch_replaces++;
+            resp.status = 200;
+            resp.body =
+                R"({"id":"gd-existing","name":"deep.txt","mimeType":"text/plain","size":"5","version":"v2","parents":["dir_e"]})";
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+
+    auto shared = make_cloud_drive_shared(cfg);
+    auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport),
+                                    shared->provider_shared);
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+    ASSERT_EQ(store.check_bucket(false), 0);
+    root_gets = 0;
+
+    const char *data = "hello";
+    struct iovec iov {
+      const_cast<char *>(data), 5
+    };
+    IovecUploadSource src(&iov, 1);
+    UploadJournalEntry je;
+    ASSERT_EQ(shared->journal->enqueue_async_upload(
+                  "/a/b/c/d/e/deep.txt", "", "dir_e", "deep.txt", "", &src, &je,
+                  0, /*known_new=*/false),
+              0);
+
+    RecoveryReport rep;
+    ASSERT_EQ(store.recover_pending_uploads(&rep), 0);
+    EXPECT_EQ(rep.recovered, 1u);
+    EXPECT_EQ(root_gets, 0);
+    EXPECT_EQ(find_calls, 1);
+    EXPECT_EQ(post_uploads, 0);
+    EXPECT_EQ(patch_replaces, 1);
+  }
+}
+
+TEST(CloudDriveRoadmapP2Test, GdriveAsyncUploadKnownNewZeroPrecheckAndRetryDedup) {
+  TempDirGuard tmp("ossfs2-gd-known-new");
+  auto cfg = make_test_gdrive_cfg();
+  cfg.async_writeback = true;
+  cfg.async_writeback_delay_sec = 60;
+  cfg.journal_dir = tmp.path + "/journal";
+  cfg.use_generate_ids = false;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  int find_calls = 0;
+  int post_uploads = 0;
+  int patch_replaces = 0;
+  bool fail_next_post = false;
+  bool remote_has_retry_file = false;
+  auto transport = std::make_unique<CallbackHttpTransport>(
+      [&](HttpRequest &req, HttpResponse &resp) -> int {
+        if (req.url.find("/files/root?") != std::string::npos) {
+          resp.status = 200;
+          resp.body =
+              R"({"id":"root","name":"My Drive","mimeType":"application/vnd.google-apps.folder"})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kPost &&
+            req.url.find("/upload/") == std::string::npos &&
+            req.url.find("/drive/v3/files?") != std::string::npos) {
+          resp.status = 200;
+          resp.body =
+              R"({"id":"dir-fresh","name":"freshdir","mimeType":"application/vnd.google-apps.folder","parents":["root"]})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kGet &&
+            req.url.find("/files?q=") != std::string::npos) {
+          find_calls++;
+          resp.status = 200;
+          if (remote_has_retry_file &&
+              req.url.find("retry.txt") != std::string::npos) {
+            resp.body =
+                R"({"files":[{"id":"gd-retry-1","name":"retry.txt","mimeType":"text/plain","size":"5","version":"v1","parents":["dir-fresh"]}]})";
+          } else {
+            resp.body = R"({"files":[]})";
+          }
+          return 0;
+        }
+        if (req.method == HttpMethod::kPost &&
+            req.url.find("/upload/drive/v3/files") != std::string::npos) {
+          post_uploads++;
+          if (fail_next_post) {
+            fail_next_post = false;
+            remote_has_retry_file = true;
+            resp.status = 503;
+            resp.body = R"({"error":{"code":503,"message":"unavailable"}})";
+            return 0;
+          }
+          resp.status = 200;
+          resp.body =
+              R"({"id":"gd-fresh-1","name":"item.txt","mimeType":"text/plain","size":"5","version":"v1","parents":["dir-fresh"]})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kPatch &&
+            req.url.find("/upload/drive/v3/files/gd-retry-1") !=
+                std::string::npos) {
+          patch_replaces++;
+          resp.status = 200;
+          resp.body =
+              R"({"id":"gd-retry-1","name":"retry.txt","mimeType":"text/plain","size":"5","version":"v2","parents":["dir-fresh"]})";
+          return 0;
+        }
+        resp.status = 404;
+        return 0;
+      });
+
+  auto shared = make_cloud_drive_shared(cfg);
+  auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport),
+                                  shared->provider_shared);
+  CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+  ASSERT_EQ(store.check_bucket(false), 0);
+
+  // mkdir("/freshdir") marks /freshdir complete in id_cache.
+  ASSERT_EQ(store.put_object("/freshdir/", nullptr, 0), 0);
+  find_calls = 0;
+
+  // 1) Brand-new file inside /freshdir -> known_new=true -> ZERO find_children!
+  const char *payload = "hello";
+  struct iovec iov {
+    const_cast<char *>(payload), 5
+  };
+  ASSERT_EQ(store.put_object("/freshdir/item.txt", &iov, 1), 5);
+  UploadJournalEntry active;
+  ASSERT_TRUE(shared->journal->find_active_for_path("/freshdir/item.txt", &active));
+  EXPECT_TRUE(active.known_new);
+
+  shared->journal->promote_all_delayed_entries();
+  RecoveryReport rep1;
+  ASSERT_EQ(store.recover_pending_uploads(&rep1), 0);
+  EXPECT_EQ(rep1.recovered, 1u);
+  EXPECT_EQ(find_calls, 0);
+  EXPECT_EQ(post_uploads, 1);
+
+  // 2) Failed attempt 1 clears known_new; attempt 2 runs 1-hop find_children
+  //    and replaces in-place instead of creating a duplicate!
+  fail_next_post = true;
+  ASSERT_EQ(store.put_object("/freshdir/retry.txt", &iov, 1), 5);
+  shared->journal->promote_all_delayed_entries();
+  RecoveryReport rep2;
+  ASSERT_EQ(store.recover_pending_uploads(&rep2), 0);
+  EXPECT_EQ(rep2.retry_pending, 1u);
+  EXPECT_EQ(find_calls, 0);
+  EXPECT_EQ(post_uploads, 2);
+
+  UploadJournalEntry retried;
+  ASSERT_TRUE(shared->journal->find_active_for_path("/freshdir/retry.txt", &retried));
+  EXPECT_FALSE(retried.known_new);
+
+  shared->journal->promote_all_delayed_entries();
+  RecoveryReport rep3;
+  ASSERT_EQ(store.recover_pending_uploads(&rep3), 0);
+  EXPECT_EQ(rep3.recovered, 1u);
+  EXPECT_EQ(find_calls, 1);
+  EXPECT_EQ(post_uploads, 2);
+  EXPECT_EQ(patch_replaces, 1);
+}
+
+TEST(CloudDriveRoadmapP2Test, GdriveAsyncUploadInlineModifiedTimeSkipsPostPatch) {
+  auto read_req_body = [](const HttpRequest &req) -> std::string {
+    if (!req.body.empty()) return req.body;
+    if (!req.body_source || req.body_size == 0) return {};
+    std::string out(static_cast<size_t>(req.body_size), '\0');
+    ssize_t n = req.body_source->pread(out.data(), out.size(), req.body_offset);
+    if (n > 0) out.resize(static_cast<size_t>(n));
+    else out.clear();
+    return out;
+  };
+
+  TempDirGuard tmp("ossfs2-gd-inline-mtime");
+  auto cfg = make_test_gdrive_cfg();
+  cfg.async_writeback = true;
+  cfg.async_writeback_delay_sec = 60;
+  cfg.journal_dir = tmp.path + "/journal";
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  const time_t want_t1 = 1700001111;
+  const time_t want_t2 = 1700003333;
+  const std::string want_iso1 = format_rfc3339_utc(want_t1);
+  const std::string want_iso2 = format_rfc3339_utc(want_t2);
+
+  int meta_patch_calls = 0;
+  int post_uploads = 0;
+  int multipart_replaces = 0;
+  std::string last_post_body;
+  std::string last_replace_body;
+
+  auto transport = std::make_unique<CallbackHttpTransport>(
+      [&](HttpRequest &req, HttpResponse &resp) -> int {
+        if (req.url.find("/files/root?") != std::string::npos) {
+          resp.status = 200;
+          resp.body =
+              R"({"id":"root","name":"My Drive","mimeType":"application/vnd.google-apps.folder"})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kPost &&
+            req.url.find("/upload/") == std::string::npos &&
+            req.url.find("/drive/v3/files?") != std::string::npos) {
+          resp.status = 200;
+          resp.body =
+              R"({"id":"dir-mt","name":"mtdir","mimeType":"application/vnd.google-apps.folder","parents":["root"]})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kGet &&
+            req.url.find("/files/gd-mt-1?") != std::string::npos) {
+          resp.status = 200;
+          resp.body =
+              std::string(R"({"id":"gd-mt-1","name":"f.txt","mimeType":"text/plain","size":"5","version":"v1","modifiedTime":")") +
+              want_iso1 + R"(","parents":["dir-mt"]})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kGet &&
+            req.url.find("/files?q=") != std::string::npos) {
+          resp.status = 200;
+          resp.body = R"({"files":[]})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kPost &&
+            req.url.find("/upload/drive/v3/files") != std::string::npos) {
+          post_uploads++;
+          last_post_body = read_req_body(req);
+          resp.status = 200;
+          resp.body =
+              std::string(R"({"id":"gd-mt-1","name":"f.txt","mimeType":"text/plain","size":"5","version":"v1","modifiedTime":")") +
+              want_iso1 + R"(","parents":["dir-mt"]})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kPatch &&
+            req.url.find("/upload/drive/v3/files/gd-mt-1?uploadType=multipart") !=
+                std::string::npos) {
+          multipart_replaces++;
+          last_replace_body = read_req_body(req);
+          resp.status = 200;
+          resp.body =
+              std::string(R"({"id":"gd-mt-1","name":"f.txt","mimeType":"text/plain","size":"6","version":"v2","modifiedTime":")") +
+              want_iso2 + R"(","parents":["dir-mt"]})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kPatch &&
+            req.url.find("/drive/v3/files/") != std::string::npos) {
+          meta_patch_calls++;
+          resp.status = 200;
+          resp.body =
+              R"({"id":"gd-mt-1","name":"f.txt","mimeType":"text/plain","size":"5","version":"v3","parents":["dir-mt"]})";
+          return 0;
+        }
+        resp.status = 404;
+        return 0;
+      });
+
+  auto shared = make_cloud_drive_shared(cfg);
+  auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport),
+                                  shared->provider_shared);
+  CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+  ASSERT_EQ(store.check_bucket(false), 0);
+  ASSERT_EQ(store.put_object("/mtdir/", nullptr, 0), 0);
+
+  // 1) New file upload + deferred set_times: modifiedTime embedded in POST
+  //    multipart metadata, skipping separate PATCH /drive/v3/files/{id}.
+  const char *p1 = "hello";
+  struct iovec iov1 {
+    const_cast<char *>(p1), 5
+  };
+  ASSERT_EQ(store.put_object("/mtdir/f.txt", &iov1, 1), 5);
+  ASSERT_EQ(store.set_times("/mtdir/f.txt", want_t1 * 1000LL, want_t1 * 1000LL),
+            0);
+
+  shared->journal->promote_all_delayed_entries();
+  RecoveryReport rep1;
+  ASSERT_EQ(store.recover_pending_uploads(&rep1), 0);
+  EXPECT_EQ(rep1.recovered, 1u);
+  EXPECT_EQ(post_uploads, 1);
+  EXPECT_EQ(meta_patch_calls, 0);
+  EXPECT_NE(last_post_body.find("\"modifiedTime\":\"" + want_iso1 + "\""),
+            std::string::npos);
+
+  struct stat st {};
+  ASSERT_EQ(store.stat("/mtdir/f.txt", &st, nullptr), 0);
+  EXPECT_EQ(st.st_mtim.tv_sec, want_t1);
+
+  // 2) Replace upload + deferred set_times: modifiedTime embedded in PATCH
+  //    ?uploadType=multipart, again skipping separate metadata PATCH.
+  const char *p2 = "world!";
+  struct iovec iov2 {
+    const_cast<char *>(p2), 6
+  };
+  ASSERT_EQ(store.put_object("/mtdir/f.txt", &iov2, 1), 6);
+  ASSERT_EQ(store.set_times("/mtdir/f.txt", want_t2 * 1000LL, want_t2 * 1000LL),
+            0);
+
+  shared->journal->promote_all_delayed_entries();
+  RecoveryReport rep2;
+  ASSERT_EQ(store.recover_pending_uploads(&rep2), 0);
+  EXPECT_EQ(rep2.recovered, 1u);
+  EXPECT_EQ(multipart_replaces, 1);
+  EXPECT_EQ(meta_patch_calls, 0);
+  EXPECT_NE(last_replace_body.find("\"modifiedTime\":\"" + want_iso2 + "\""),
+            std::string::npos);
+
+  ASSERT_EQ(store.stat("/mtdir/f.txt", &st, nullptr), 0);
+  EXPECT_EQ(st.st_mtim.tv_sec, want_t2);
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

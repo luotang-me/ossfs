@@ -89,6 +89,10 @@ struct UploadJournalEntry {
   // Optional deferred futimens/utimensat timestamp applied immediately after
   // the queued upload commits on the cloud provider (0 = unset).
   time_t desired_mtime_sec = 0;
+  // True when enqueued as a brand-new file into a known-absent path
+  // (IdPathCache::kNegative with no prior active journal entry), allowing
+  // attempt 1 on duplicate-name drives to skip the remote existence pre-check.
+  bool known_new = false;
 };
 
 struct RecoveryReport {
@@ -162,7 +166,7 @@ class UploadJournal {
                            const std::string &name,
                            const std::string &expected_version,
                            UploadSource *src, UploadJournalEntry *out_entry,
-                           uint64_t delay_sec = 0);
+                           uint64_t delay_sec = 0, bool known_new = false);
 
   // Immediately makes all delayed kRetryPending entries due (used on clean
   // unmount so debounced writes flush without waiting for delay timers).

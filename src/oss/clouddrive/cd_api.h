@@ -56,6 +56,12 @@ struct UploadSessionState {
   std::vector<uint64_t> uploaded_parts;
   std::string upload_base;
   std::string crypt_header;
+  // Optional desired modification time (epoch seconds, 0 = unset) to embed
+  // directly in the provider's upload metadata request (avoiding a separate
+  // post-upload set_mtime RPC). Providers that persist and observe the exact
+  // timestamp in the upload response set applied_mtime_sec = desired_mtime_sec.
+  time_t desired_mtime_sec = 0;
+  time_t applied_mtime_sec = 0;
   CancelTokenPtr cancel_token;
   std::function<void(const UploadCheckpoint &)> on_checkpoint;
 

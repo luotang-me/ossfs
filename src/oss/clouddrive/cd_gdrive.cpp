@@ -2419,17 +2419,21 @@ int GoogleDriveApi::multipart_upload(const std::string &parent_id,
                                      std::string_view import_mime,
                                      const CancelTokenPtr &cancel,
                                      std::string_view mime_name,
-                                     bool *used_idempotent_id_out) {
+                                     bool *used_idempotent_id_out,
+                                     time_t desired_mtime_sec) {
   std::string rname = to_remote_name(name);
   std::string boundary = random_boundary();
   std::string inferred =
       infer_mime_type(mime_name.empty() ? name : mime_name);
   std::string now_iso = format_rfc3339_utc(time(nullptr));
+  std::string mtime_iso = (desired_mtime_sec > 0)
+                              ? format_rfc3339_utc(desired_mtime_sec)
+                              : now_iso;
   std::string gen_id = acquire_generated_id();
   if (used_idempotent_id_out) *used_idempotent_id_out = !gen_id.empty();
   std::string meta = "{\"name\":\"" + json_escape(rname) + "\",\"parents\":[\"" +
                      json_escape(parent_id) + "\"],\"modifiedTime\":\"" +
-                     now_iso + "\",\"createdTime\":\"" + now_iso + "\"";
+                     mtime_iso + "\",\"createdTime\":\"" + now_iso + "\"";
   if (!gen_id.empty()) {
     meta += ",\"id\":\"" + json_escape(gen_id) + "\"";
   }
@@ -2500,6 +2504,8 @@ int GoogleDriveApi::upload_new(const std::string &parent_id,
                                              : std::string_view(remote_name);
 
   const bool had_session = state && !state->session_url.empty();
+  const time_t desired_mtime_sec = state ? state->desired_mtime_sec : 0;
+  bool sent_desired_mtime = false;
   bool handled = false;
   int rr = try_resume_session(state, src, out, &handled, is_import);
   if (!handled) {
@@ -2536,8 +2542,10 @@ int GoogleDriveApi::upload_new(const std::string &parent_id,
                e == -ETIMEDOUT || e == -ECONNREFUSED;
       };
       bool used_idempotent_id = false;
+      sent_desired_mtime = (desired_mtime_sec > 0);
       rr = multipart_upload(parent_id, remote_name, src, out, import_mime,
-                            cancel, name, &used_idempotent_id);
+                            cancel, name, &used_idempotent_id,
+                            desired_mtime_sec);
       if (!used_idempotent_id && is_transient_upload_net_error(rr)) {
         // Non-idempotent POST multipart_upload (when use_generate_ids is false)
         // cannot be blindly retried inside CloudApiBase without risking
@@ -2581,13 +2589,13 @@ int GoogleDriveApi::upload_new(const std::string &parent_id,
               LOG_INFO("gdrive multipart_upload recovered already-committed file ` (id=`) after transient net error `",
                        name, existing.id, -rr);
               *out = existing;
+              sent_desired_mtime = false;
               rr = 0;
               break;
             }
             LOG_WARN("gdrive multipart_upload found existing/partial file ` (id=`) after transient net error `; replacing in-place",
                      name, existing.id, -rr);
-            rr = upload_replace(existing, src, out, state);
-            break;
+            return upload_replace(existing, src, out, state);
           }
           if (!file_matches.empty()) {
             // Multiple pre-existing duplicates in parent folder: do not guess.
@@ -2595,8 +2603,10 @@ int GoogleDriveApi::upload_new(const std::string &parent_id,
           }
           LOG_WARN("gdrive multipart_upload for ` failed with errno ` and remote check confirmed absent; retrying (attempt `)",
                    name, -rr, retry + 1);
+          sent_desired_mtime = (desired_mtime_sec > 0);
           rr = multipart_upload(parent_id, remote_name, src, out, import_mime,
-                                cancel, name, &used_idempotent_id);
+                                cancel, name, &used_idempotent_id,
+                                desired_mtime_sec);
         }
       }
     } else {
@@ -2611,10 +2621,13 @@ int GoogleDriveApi::upload_new(const std::string &parent_id,
         attach_resource_keys(req, {parent_id});
         std::string encoded_name = to_remote_name(remote_name);
         std::string now_iso = format_rfc3339_utc(time(nullptr));
+        std::string mtime_iso = (desired_mtime_sec > 0)
+                                    ? format_rfc3339_utc(desired_mtime_sec)
+                                    : now_iso;
         std::string gen_id = (session_try == 0) ? acquire_generated_id() : "";
         req.body = "{\"name\":\"" + json_escape(encoded_name) +
                    "\",\"parents\":[\"" + json_escape(parent_id) +
-                   "\"],\"modifiedTime\":\"" + now_iso +
+                   "\"],\"modifiedTime\":\"" + mtime_iso +
                    "\",\"createdTime\":\"" + now_iso + "\"";
         if (!gen_id.empty()) {
           req.body += ",\"id\":\"" + json_escape(gen_id) + "\"";
@@ -2626,6 +2639,7 @@ int GoogleDriveApi::upload_new(const std::string &parent_id,
         req.add_header("X-Upload-Content-Type", infer_mime_type(name));
         req.cancel_token = cancel;
         bool session_expired = false;
+        sent_desired_mtime = (desired_mtime_sec > 0);
         rr = start_session(req, src, out, state, is_import, &session_expired);
         if (rr == -EEXIST && !gen_id.empty()) {
           DriveItem existing;
@@ -2648,6 +2662,11 @@ int GoogleDriveApi::upload_new(const std::string &parent_id,
   if (rr == 0 && !is_import) {
     int vr = verify_upload_hash(name, src, *out);
     if (vr < 0) return vr;
+  }
+  if (rr == 0 && sent_desired_mtime && state && !cfg_.use_created_date &&
+      !cfg_.use_shared_date && out &&
+      out->mtime.tv_sec == state->desired_mtime_sec) {
+    state->applied_mtime_sec = state->desired_mtime_sec;
   }
   return rr;
 }
@@ -2680,24 +2699,32 @@ int GoogleDriveApi::upload_replace(const DriveItem &item, UploadSource *src,
   const bool is_import =
       resolve_import_upload(item.name, &dummy_rname, &import_mime);
   const CancelTokenPtr cancel = state ? state->cancel_token : nullptr;
+  const time_t desired_mtime_sec = state ? state->desired_mtime_sec : 0;
+  bool sent_desired_mtime = false;
   bool handled = false;
   int rr = try_resume_session(state, src, out, &handled, is_import);
   if (!handled) {
     const uint64_t simple_limit = std::min<uint64_t>(
         std::min<uint64_t>(kSimpleUploadLimit, cfg_.upload_cutoff),
         cfg_.upload_chunk_size);
-    if (src->size() <= simple_limit && !is_import) {
+    if (src->size() <= simple_limit && !is_import && desired_mtime_sec <= 0) {
       rr = media_upload(item.id, item.name, src, out, cancel);
-    } else if (src->size() <= simple_limit && is_import) {
+    } else if (src->size() <= simple_limit) {
       std::string boundary = random_boundary();
-      std::string now_iso = format_rfc3339_utc(time(nullptr));
-      std::string meta = "{\"mimeType\":\"" + json_escape(import_mime) +
-                         "\",\"modifiedTime\":\"" + now_iso + "\"}";
+      std::string mtime_iso = format_rfc3339_utc(
+          desired_mtime_sec > 0 ? desired_mtime_sec : time(nullptr));
+      std::string meta = "{";
+      if (is_import) {
+        meta += "\"mimeType\":\"" + json_escape(import_mime) + "\",";
+      }
+      meta += "\"modifiedTime\":\"" + mtime_iso + "\"}";
       std::string prefix =
           "--" + boundary +
           "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + meta +
           "\r\n--" + boundary + "\r\nContent-Type: " +
-          infer_mime_type(item.name) + "\r\n\r\n";
+          (item.name.empty() ? std::string("application/octet-stream")
+                             : infer_mime_type(item.name)) +
+          "\r\n\r\n";
       std::string suffix = "\r\n--" + boundary + "--";
       MultipartRelatedSource multi(std::move(prefix), src, std::move(suffix));
       HttpRequest req;
@@ -2711,7 +2738,8 @@ int GoogleDriveApi::upload_replace(const DriveItem &item, UploadSource *src,
       req.body_offset = 0;
       req.body_size = multi.size();
       req.cancel_token = cancel;
-      rr = fetch_item(req, out, true);
+      sent_desired_mtime = (desired_mtime_sec > 0);
+      rr = fetch_item(req, out, is_import);
     } else {
       for (int session_try = 0; session_try < 2; session_try++) {
         HttpRequest req;
@@ -2720,8 +2748,9 @@ int GoogleDriveApi::upload_replace(const DriveItem &item, UploadSource *src,
                   "?uploadType=resumable&fields=" + url_encode(fields_) + "&" +
                   kAllDrives + upload_extra_params();
         attach_resource_keys(req, {item.id});
-        std::string now_iso = format_rfc3339_utc(time(nullptr));
-        req.body = "{\"modifiedTime\":\"" + now_iso + "\"";
+        std::string mtime_iso = format_rfc3339_utc(
+            desired_mtime_sec > 0 ? desired_mtime_sec : time(nullptr));
+        req.body = "{\"modifiedTime\":\"" + mtime_iso + "\"";
         if (is_import) {
           req.body += ",\"mimeType\":\"" + json_escape(import_mime) + "\"";
         }
@@ -2729,6 +2758,7 @@ int GoogleDriveApi::upload_replace(const DriveItem &item, UploadSource *src,
         req.add_header("X-Upload-Content-Type", infer_mime_type(item.name));
         req.cancel_token = cancel;
         bool session_expired = false;
+        sent_desired_mtime = (desired_mtime_sec > 0);
         rr = start_session(req, src, out, state, is_import, &session_expired);
         if (!session_expired) break;
         LOG_WARN("gdrive replace session expired mid-upload for `; restarting once",
@@ -2744,6 +2774,11 @@ int GoogleDriveApi::upload_replace(const DriveItem &item, UploadSource *src,
     } else if (!is_import) {
       int vr = verify_upload_hash(item.id, src, *out);
       if (vr < 0) return vr;
+    }
+    if (sent_desired_mtime && state && !cfg_.use_created_date &&
+        !cfg_.use_shared_date && out &&
+        out->mtime.tv_sec == state->desired_mtime_sec) {
+      state->applied_mtime_sec = state->desired_mtime_sec;
     }
   }
   return rr;

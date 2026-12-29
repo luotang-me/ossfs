@@ -650,6 +650,9 @@ std::string UploadJournal::serialize_entry(const UploadJournalEntry &e) {
       num_kv("next_retry_at", static_cast<int64_t>(e.next_retry_at)),
       num_kv("desired_mtime_sec", static_cast<int64_t>(e.desired_mtime_sec)),
   };
+  if (e.known_new) {
+    lines.push_back("  \"known_new\": true");
+  }
 
   std::string out = "{\n";
   for (size_t i = 0; i < lines.size(); i++) {
@@ -700,6 +703,7 @@ bool UploadJournal::parse_entry(std::string_view text,
   e.next_retry_at = static_cast<time_t>(json_int(doc["next_retry_at"], 0));
   e.desired_mtime_sec =
       static_cast<time_t>(json_int(doc["desired_mtime_sec"], 0));
+  e.known_new = json_bool(doc["known_new"], false);
 
   *out = std::move(e);
   return true;
@@ -813,6 +817,9 @@ int UploadJournal::init() {
       // Previous process exited mid-upload or while waiting for retry backoff:
       // make immediately eligible for startup recovery on remount. Defer
       // persisting until after same-path deduplication below.
+      if (entry.state == JournalState::kUploading) {
+        entry.known_new = false;
+      }
       entry.state = JournalState::kRetryPending;
       entry.next_retry_at = 0;
       entry.updated_at = time(nullptr);
@@ -999,7 +1006,7 @@ int UploadJournal::enqueue_async_upload(const std::string &norm_path,
                                         const std::string &expected_version,
                                         UploadSource *src,
                                         UploadJournalEntry *out_entry,
-                                        uint64_t delay_sec) {
+                                        uint64_t delay_sec, bool known_new) {
   const uint64_t total = src->size();
   int fsr = check_free_space(total);
   if (fsr < 0) return fsr;
@@ -1036,6 +1043,7 @@ int UploadJournal::enqueue_async_upload(const std::string &norm_path,
   entry.updated_at = now;
   entry.next_retry_at =
       delay_sec > 0 ? (now + static_cast<time_t>(delay_sec)) : 0;
+  entry.known_new = known_new && target_id.empty();
 
   // Persist the brand-new entry metadata OUTSIDE mu_ so fsync never blocks
   // unrelated hot reads/stats (H5).
@@ -1202,6 +1210,7 @@ void UploadJournal::mark_retry_pending(const std::string &entry_id, int err,
     } else {
       time_t now = time(nullptr);
       it->second.state = JournalState::kRetryPending;
+      it->second.known_new = false;
       it->second.last_error = err;
       it->second.updated_at = now;
       uint64_t delay = retry_delay_sec > 0
@@ -1633,6 +1642,7 @@ int UploadJournal::resolve_conflict(const std::string &entry_id, bool retry) {
       }
       it->second.state = JournalState::kRetryPending;
       it->second.attempts = 0;
+      it->second.known_new = false;
       it->second.last_error = 0;
       it->second.next_retry_at = 0;
       it->second.updated_at = time(nullptr);
@@ -1948,6 +1958,7 @@ bool UploadJournal::rekey_queued_new_entry(
     updated.name = new_name;
     updated.target_id = dst_target_id;
     updated.expected_version = dst_expected_version;
+    updated.known_new = false;
     updated.updated_at = time(nullptr);
     if (persist_entry_locked(updated) < 0) return false;
 

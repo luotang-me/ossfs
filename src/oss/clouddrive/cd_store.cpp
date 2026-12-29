@@ -2904,6 +2904,7 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
       }
       std::string target_id;
       std::string parent_id;
+      bool had_active_journal = false;
       if (st == IdPathCache::LookupStatus::kHit) {
         if (check_conflict && !cached_item.version.empty() &&
             cached_item.version.compare(0, 6, "local:") != 0 &&
@@ -2917,6 +2918,7 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
       } else {
         UploadJournalEntry prev_pending;
         if (shared_->journal->find_active_for_path(norm, &prev_pending)) {
+          had_active_journal = true;
           target_id = prev_pending.target_id;
           parent_id = prev_pending.parent_id;
         }
@@ -2929,11 +2931,17 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
         }
       }
 
+      const bool known_new = (st == IdPathCache::LookupStatus::kNegative) &&
+                             target_id.empty() && !parent_id.empty() &&
+                             !had_active_journal &&
+                             !looks_disambiguated(name) &&
+                             !shared_->config.case_insensitive;
+
       UploadJournalEntry jentry;
       int jr = shared_->journal->enqueue_async_upload(
           norm, target_id, parent_id, std::string(name),
           check_conflict ? *expected_etag : std::string(), src, &jentry,
-          shared_->config.async_writeback_delay_sec);
+          shared_->config.async_writeback_delay_sec, known_new);
       if (jr < 0) return jr;
       if (shared_->read_cache && !target_id.empty()) {
         shared_->read_cache->invalidate_item(target_id);
@@ -3383,6 +3391,16 @@ void CloudDriveStore::process_claimed_journal_entry(
   state.uploaded_parts = entry.uploaded_parts;
   state.upload_base = entry.upload_base;
   state.crypt_header = entry.crypt_header;
+  if (!shared_->config.no_modtime) {
+    time_t init_mtime = entry.desired_mtime_sec;
+    UploadJournalEntry latest_entry;
+    if (shared_->journal->find_active_for_path(entry.path, &latest_entry) &&
+        latest_entry.entry_id == entry.entry_id &&
+        latest_entry.desired_mtime_sec > 0) {
+      init_mtime = latest_entry.desired_mtime_sec;
+    }
+    state.desired_mtime_sec = init_mtime;
+  }
   state.cancel_token = std::make_shared<CancelToken>();
   shared_->journal->register_cancel_token(entry.entry_id, state.cancel_token);
   state.on_checkpoint = [this, id = entry.entry_id](
@@ -3462,10 +3480,19 @@ void CloudDriveStore::process_claimed_journal_entry(
     std::string parent_path(parent_sv);
     std::string fname = entry.name.empty() ? std::string(name_sv) : entry.name;
 
+    DriveItem parent;
+    bool have_parent = false;
     std::string parent_id = entry.parent_id;
-    if (parent_id.empty()) {
-      DriveItem parent;
-      r = resolve_path(parent_path, &parent, true);
+    if (!parent_id.empty()) {
+      if (shared_->id_cache->get(parent_path, &parent) && parent.is_dir &&
+          parent.effective_id() == parent_id) {
+        have_parent = true;
+      }
+    } else {
+      r = resolve_path(parent_path, &parent, /*bypass_cache=*/false);
+      if (r == -ENOENT) {
+        r = resolve_path(parent_path, &parent, /*bypass_cache=*/true);
+      }
       if (r < 0) {
         shared_->journal->mark_retry_pending(entry.entry_id, r);
         if (rep) rep->retry_pending++;
@@ -3477,17 +3504,52 @@ void CloudDriveStore::process_claimed_journal_entry(
         return;
       }
       parent_id = parent.effective_id();
+      have_parent = true;
+    }
+    if (have_parent &&
+        (!parent.remote_drive_id.empty() || !parent.resource_key.empty())) {
+      api_->register_item_context(parent);
     }
 
     // If no resumable session is saved, check whether a file already exists
     // at the target path on duplicate-name drives or retries so we replace
     // in place instead of creating a duplicate.
+    //
+    // Avoid O(depth) root-to-leaf re-walks: when parent_id is already known,
+    // probe the single direct child via find_children(parent_id, fname) (1 RTT
+    // without polluting id_cache with a negative entry for the in-flight file).
+    // On attempt 1 of a file provably created into a known-absent path
+    // (entry.known_new, captured from IdPathCache::kNegative at enqueue time),
+    // skip the pre-check altogether (0 RTTs), matching sync upload semantics.
     bool uploaded = false;
-    if (state.session_url.empty() &&
+    const bool skip_dup_probe =
+        entry.known_new && entry.attempts <= 1 && !parent_id.empty() &&
+        !looks_disambiguated(fname) && !shared_->config.case_insensitive;
+    if (state.session_url.empty() && !skip_dup_probe &&
         (provider_allows_duplicate_names(api_->provider()) ||
          entry.attempts > 1)) {
       DriveItem existing;
-      int er = resolve_path(entry.path, &existing, true);
+      int er = -ENOENT;
+      if (!parent_id.empty() && !looks_disambiguated(fname) &&
+          !shared_->config.case_insensitive &&
+          !(api_->provider() == Provider::kBaidu &&
+            !shared_->config.baidu_search_lookup)) {
+        std::vector<DriveItem> matches;
+        int fr = api_->find_children(parent_id, fname, &matches);
+        note_network_result(fr);
+        if (fr == 0) {
+          if (matches.size() == 1) {
+            existing = std::move(matches[0]);
+            er = 0;
+          } else {
+            er = -ENOENT;
+          }
+        } else {
+          er = fr;
+        }
+      } else {
+        er = resolve_path(entry.path, &existing, true);
+      }
       if (er == 0 && !existing.is_dir) {
         r = api_->upload_replace(existing, &src, &result, &state);
         uploaded = true;
@@ -3513,7 +3575,7 @@ void CloudDriveStore::process_claimed_journal_entry(
     if (shared_->read_cache && !entry.target_id.empty()) {
       shared_->read_cache->invalidate_item(entry.target_id);
     }
-    time_t applied_mtime = 0;
+    time_t applied_mtime = state.applied_mtime_sec;
     for (int mpass = 0; mpass < 4; ++mpass) {
       time_t want_mtime = (mpass == 0) ? entry.desired_mtime_sec : 0;
       UploadJournalEntry cur_entry;
