@@ -79,6 +79,30 @@ std::string gd_to_lower_hex(std::string s) {
   return s;
 }
 
+std::string gd_percent_decode(std::string_view s) {
+  auto hex_val = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '%' && i + 2 < s.size()) {
+      int hi = hex_val(s[i + 1]);
+      int lo = hex_val(s[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(s[i]);
+  }
+  return out;
+}
+
 bool resolve_export_ext_mime(std::string_view doc_type, std::string_view ext,
                              std::string *mime_out) {
   std::string e(ext);
@@ -646,6 +670,10 @@ bool GoogleDriveApi::parse_item(const JsonNode &n, DriveItem *out,
   out->export_mime.clear();
   out->shortcut_target_id.clear();
   out->target_resource_key.clear();
+  out->is_symlink = false;
+  out->symlink_target.clear();
+  out->properties.clear();
+  out->app_properties.clear();
   out->all_parents.clear();
   out->owner.clear();
   out->permissions.clear();
@@ -823,6 +851,35 @@ bool GoogleDriveApi::parse_item(const JsonNode &n, DriveItem *out,
     if (qsz >= 0) parsed_size = qsz;
   }
   out->size = out->is_dir ? 0 : static_cast<uint64_t>(std::max<int64_t>(0, parsed_size));
+  if (!out->is_dir && out->shortcut_target_id.empty()) {
+    bool is_posix_symlink = (mime == kSymlinkMime);
+    if (!is_posix_symlink) {
+      auto pit = out->properties.find(kSymlinkPropKey);
+      if (pit != out->properties.end() && pit->second == "1") {
+        is_posix_symlink = true;
+      } else {
+        auto ait = out->app_properties.find(kSymlinkPropKey);
+        if (ait != out->app_properties.end() && ait->second == "1") {
+          is_posix_symlink = true;
+        }
+      }
+    }
+    if (is_posix_symlink) {
+      out->is_symlink = true;
+      auto tit = out->properties.find(kSymlinkTargetPropKey);
+      if (tit != out->properties.end() && !tit->second.empty()) {
+        out->symlink_target = gd_percent_decode(tit->second);
+      } else {
+        auto atit = out->app_properties.find(kSymlinkTargetPropKey);
+        if (atit != out->app_properties.end() && !atit->second.empty()) {
+          out->symlink_target = gd_percent_decode(atit->second);
+        }
+      }
+      if (out->size == 0 && !out->symlink_target.empty()) {
+        out->size = out->symlink_target.size();
+      }
+    }
+  }
   out->mtime = {};
   std::string ts_str;
   if (cfg_.use_created_date) {
@@ -2168,6 +2225,80 @@ int GoogleDriveApi::create_shortcut(const std::string &parent_id,
              "\"],\"shortcutDetails\":{\"targetId\":\"" +
              json_escape(target_id) + "\"}}";
   return fetch_item(req, out);
+}
+
+int GoogleDriveApi::create_symlink(const std::string &parent_id,
+                                   std::string_view name,
+                                   std::string_view target, DriveItem *out) {
+  if (name.empty() || target.empty()) return -EINVAL;
+  if (target.size() > 4096) return -ENAMETOOLONG;
+
+  std::string rname = to_remote_name(name);
+  std::string boundary = random_boundary();
+  std::string now_iso = format_rfc3339_utc(time(nullptr));
+  std::string gen_id = acquire_generated_id();
+  std::string encoded_target = url_encode(target, /*keep_slash=*/true);
+  const bool target_in_prop =
+      (std::strlen(kSymlinkTargetPropKey) + encoded_target.size() <=
+       kGdrivePropMaxBytes);
+
+  std::string meta = "{\"name\":\"" + json_escape(rname) + "\",\"mimeType\":\"" +
+                     kSymlinkMime + "\",\"parents\":[\"" +
+                     json_escape(parent_id) + "\"],\"modifiedTime\":\"" +
+                     now_iso + "\",\"createdTime\":\"" + now_iso +
+                     "\",\"properties\":{\"" + kSymlinkPropKey + "\":\"1\"";
+  if (target_in_prop) {
+    meta += ",\"";
+    meta += kSymlinkTargetPropKey;
+    meta += "\":\"";
+    meta += json_escape(encoded_target);
+    meta += "\"";
+  }
+  meta += "}";
+  if (!gen_id.empty()) {
+    meta += ",\"id\":\"" + json_escape(gen_id) + "\"";
+  }
+  meta += "}";
+
+  std::string prefix = "--" + boundary +
+                       "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" +
+                       meta + "\r\n--" + boundary + "\r\nContent-Type: " +
+                       kSymlinkMime + "\r\n\r\n";
+  std::string suffix = "\r\n--" + boundary + "--";
+
+  struct iovec iov {
+    const_cast<char *>(target.data()), target.size()
+  };
+  IovecUploadSource body_src(&iov, 1);
+  MultipartRelatedSource multi(std::move(prefix), &body_src, std::move(suffix));
+
+  HttpRequest req;
+  req.method = HttpMethod::kPost;
+  req.idempotent_post = !gen_id.empty();
+  req.url = cfg_.upload_base_url + "/files?uploadType=multipart&fields=" +
+            url_encode(fields_) + "&" + kAllDrives + upload_extra_params();
+  req.add_header("Content-Type", "multipart/related; boundary=" + boundary);
+  attach_resource_keys(req, {parent_id});
+  req.body_source = &multi;
+  req.body_offset = 0;
+  req.body_size = multi.size();
+
+  DriveItem local_out;
+  DriveItem *dst = out ? out : &local_out;
+  int r = fetch_item(req, dst, /*allow_imported_doc=*/false, !gen_id.empty());
+  if (r == -EEXIST && !gen_id.empty()) {
+    DriveItem existing;
+    if (get_item(gen_id, &existing) == 0 && !existing.is_dir) {
+      *dst = std::move(existing);
+      r = 0;
+    }
+  }
+  if (r == 0) {
+    dst->is_symlink = true;
+    dst->symlink_target.assign(target.data(), target.size());
+    dst->size = target.size();
+  }
+  return r;
 }
 
 int GoogleDriveApi::try_resume_session(UploadSessionState *state,

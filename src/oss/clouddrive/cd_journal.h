@@ -175,6 +175,14 @@ class UploadJournal {
   // Removes a committed entry (both .json and .data) from disk and memory.
   void complete(const std::string &entry_id);
 
+  // Atomically checks whether a newer deferred desired_mtime_sec was recorded
+  // on entry_id after applied_mtime_sec while the upload/set_mtime was in
+  // flight. If so, leaves the entry active, sets *newer_mtime_sec_out, and
+  // returns false; otherwise completes and removes entry_id and returns true.
+  bool complete_or_take_newer_mtime(const std::string &entry_id,
+                                    time_t applied_mtime_sec,
+                                    time_t *newer_mtime_sec_out);
+
   // Marks an entry for retry after a transient failure, preserving .data and
   // any resumable session checkpoint.
   void mark_retry_pending(const std::string &entry_id, int err,

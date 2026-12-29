@@ -153,6 +153,14 @@ struct CloudDriveConfig {
   // Google Drive: expose shortcut items (application/vnd.google-apps.shortcut)
   // transparently resolving to their target files/folders.
   bool expose_shortcuts = false;
+  // Google Drive: symlink creation mode ("auto"|"posix"|"shortcut"):
+  //   - "auto" (default): create native Drive shortcut when expose_shortcuts is
+  //     true and a relative in-mount target resolves to an existing item, else
+  //     store an arbitrary POSIX symlink file (application/x-symlink + properties).
+  //   - "posix": always create POSIX symlink files (except explicit gdrive-id://
+  //     targets) so symlinks remain S_IFLNK/DT_LNK across refreshes and remounts.
+  //   - "shortcut": legacy native-shortcut-only mode.
+  std::string gdrive_symlink_mode = "auto";
   // Google Drive: Shared Drive (Team Drive) ID. Routes root, listing, and
   // changes polling with corpora=drive&driveId=<team_drive_id>.
   std::string team_drive_id;

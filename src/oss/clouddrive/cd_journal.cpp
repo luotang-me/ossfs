@@ -1129,6 +1129,46 @@ void UploadJournal::complete(const std::string &entry_id) {
   }
 }
 
+bool UploadJournal::complete_or_take_newer_mtime(const std::string &entry_id,
+                                                 time_t applied_mtime_sec,
+                                                 time_t *newer_mtime_sec_out) {
+  if (newer_mtime_sec_out) *newer_mtime_sec_out = 0;
+  uint64_t completed_size = 0;
+  bool found = false;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    auto it = entries_.find(entry_id);
+    if (it != entries_.end() && it->second.desired_mtime_sec > 0 &&
+        it->second.desired_mtime_sec != applied_mtime_sec) {
+      if (newer_mtime_sec_out) {
+        *newer_mtime_sec_out = it->second.desired_mtime_sec;
+      }
+      return false;
+    }
+    const bool was_in_flight = (in_flight_.erase(entry_id) > 0);
+    cancel_tokens_.erase(entry_id);
+    if (it != entries_.end()) {
+      completed_size = it->second.file_size;
+      found = true;
+      if (was_in_flight) remove_in_flight_path_locked(it->second.path);
+      auto pit = path_to_id_.find(it->second.path);
+      if (pit != path_to_id_.end() && pit->second == entry_id) {
+        path_to_id_.erase(pit);
+      }
+      entries_.erase(it);
+      sync_fast_counts_locked();
+    }
+  }
+  remove_files(entry_id);
+  if (found) {
+    confirmed_count_.fetch_add(1, std::memory_order_relaxed);
+    confirmed_bytes_.fetch_add(completed_size, std::memory_order_relaxed);
+    DECLARE_METRIC_VALUE(cd_journal_complete, Metric::kInternalMetrics, 0,
+                         completed_size, 1);
+  }
+  return true;
+}
+
 void UploadJournal::mark_retry_pending(const std::string &entry_id, int err,
                                        uint64_t retry_delay_sec) {
   std::string superseded_to_remove;

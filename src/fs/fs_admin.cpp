@@ -185,7 +185,10 @@ std::string OssFs::process_uds_request(std::string_view action,
     return "{\"ok\":true,\"previous\":\"" + std::string(prev) +
            "\",\"level\":\"" + std::string(get_ossfs_log_level_name()) + "\"}";
   } else if (action == "stats") {
-    return Metric::get_metrics_string(std::atoll(param.data()));
+    long long interval =
+        param.empty() ? 0 : std::atoll(std::string(param).c_str());
+    return Metric::get_metrics_string(
+        interval > 0 ? static_cast<size_t>(interval) : static_cast<size_t>(0));
   } else if (action == "set-metrics") {
     return Metric::set_enabled_metrics(param);
   } else if (action == "warmup") {

@@ -1497,6 +1497,9 @@ std::string CloudDriveConfig::to_json() const {
   if (expose_shortcuts) {
     lines.push_back(boolean("expose_shortcuts", true));
   }
+  if (!gdrive_symlink_mode.empty() && gdrive_symlink_mode != "auto") {
+    lines.push_back(field("gdrive_symlink_mode", gdrive_symlink_mode));
+  }
   if (!team_drive_id.empty()) {
     lines.push_back(field("team_drive_id", team_drive_id));
   }
@@ -2068,6 +2071,12 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.allow_import_name_change =
       json_bool(doc["allow_import_name_change"], false);
   c.expose_shortcuts = json_bool(doc["expose_shortcuts"], false);
+  c.gdrive_symlink_mode =
+      to_lower_ascii(json_str(doc["gdrive_symlink_mode"], "auto"));
+  if (c.gdrive_symlink_mode != "auto" && c.gdrive_symlink_mode != "posix" &&
+      c.gdrive_symlink_mode != "shortcut") {
+    c.gdrive_symlink_mode = "auto";
+  }
   c.team_drive_id = json_str(doc["team_drive_id"]);
   c.acknowledge_abuse = json_bool(doc["acknowledge_abuse"], false);
   c.stop_on_upload_limit = json_bool(doc["stop_on_upload_limit"], false);

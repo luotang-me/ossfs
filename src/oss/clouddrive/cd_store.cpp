@@ -66,6 +66,32 @@ using namespace store_detail;
 
 namespace {
 
+bool relative_target_escapes_mount_root(std::string_view base_dir,
+                                        std::string_view target) {
+  int depth = 0;
+  auto step = [&](std::string_view p) -> bool {
+    size_t i = 0;
+    while (i < p.size()) {
+      while (i < p.size() && p[i] == '/') i++;
+      if (i >= p.size()) break;
+      size_t s = p.find('/', i);
+      if (s == std::string_view::npos) s = p.size();
+      std::string_view comp = p.substr(i, s - i);
+      if (comp == ".") {
+      } else if (comp == "..") {
+        if (depth == 0) return true;
+        depth--;
+      } else if (!comp.empty()) {
+        depth++;
+      }
+      i = s + 1;
+    }
+    return false;
+  };
+  (void)step(base_dir);
+  return step(target);
+}
+
 std::string resolve_relative_mount_path(std::string_view base_dir,
                                         std::string_view target) {
   std::vector<std::string_view> parts;
@@ -1715,7 +1741,7 @@ int CloudDriveStore::list_dir(std::string_view path, ObjectList &results,
       split_path(p.path, &parent_sv, &name_sv);
       std::string fname = p.name.empty() ? std::string(name_sv) : p.name;
       struct timespec mt {
-        p.updated_at, 0
+        p.desired_mtime_sec > 0 ? p.desired_mtime_sec : p.updated_at, 0
       };
       ObjDirent fresh(
           fname, p.file_size, mt, DT_REG,
@@ -3487,45 +3513,61 @@ void CloudDriveStore::process_claimed_journal_entry(
     if (shared_->read_cache && !entry.target_id.empty()) {
       shared_->read_cache->invalidate_item(entry.target_id);
     }
-    time_t want_mtime = entry.desired_mtime_sec;
-    UploadJournalEntry cur_entry;
-    if (shared_->journal->find_active_for_path(entry.path, &cur_entry) &&
-        cur_entry.entry_id == entry.entry_id &&
-        cur_entry.desired_mtime_sec > 0) {
-      want_mtime = cur_entry.desired_mtime_sec;
-    }
-    if (want_mtime > 0 && !shared_->config.no_modtime) {
-      DriveItem mt_updated;
-      int mr = api_->set_mtime(result, timespec{want_mtime, 0}, &mt_updated);
-      if (mr == 0) {
-        result = std::move(mt_updated);
-      } else if (mr != -ENOSYS && mr != -ENOTSUP) {
-        LOG_WARN("deferred journal set_mtime failed for `: err `", entry.path,
-                 mr);
+    time_t applied_mtime = 0;
+    for (int mpass = 0; mpass < 4; ++mpass) {
+      time_t want_mtime = (mpass == 0) ? entry.desired_mtime_sec : 0;
+      UploadJournalEntry cur_entry;
+      if (shared_->journal->find_active_for_path(entry.path, &cur_entry) &&
+          cur_entry.entry_id == entry.entry_id &&
+          cur_entry.desired_mtime_sec > 0) {
+        want_mtime = cur_entry.desired_mtime_sec;
+      }
+      if (want_mtime > 0 && want_mtime != applied_mtime &&
+          !shared_->config.no_modtime) {
+        DriveItem mt_updated;
+        int mr = api_->set_mtime(result, timespec{want_mtime, 0}, &mt_updated);
+        if (mr == 0) {
+          result = std::move(mt_updated);
+        } else if (mr != -ENOSYS && mr != -ENOTSUP) {
+          LOG_WARN("deferred journal set_mtime failed for `: err `", entry.path,
+                   mr);
+        }
+        applied_mtime = want_mtime;
+      }
+      bool is_latest = shared_->journal->is_latest_for_path(entry.entry_id);
+      if (is_latest) {
+        // Seed SparseReadCache directly from the verified local journal fd BEFORE
+        // publishing the new remote version to IdPathCache and removing the
+        // journal file, so subsequent reads after async_writeback completes hit
+        // local cache (and FUSE_PASSTHROUGH) with zero remote re-downloads.
+        if (mpass == 0 && fd >= 0 && result.size == entry.file_size) {
+          seed_read_cache_from_source(result, &src);
+        }
+        shared_->id_cache->put(entry.path, result);
+        shared_->create_baseline.record(ImmediateCreateReceipt{
+            entry.path, result.version, result.size, result.mtime, 0,
+            shared_->hardlinks.group_id_for(entry.path).empty()});
+        sync_hardlink_peers_after_write(entry.path, result);
+      } else if (mpass == 0) {
+        shared_->create_baseline.invalidate(entry.path);
+        // A newer async write superseded this entry while it was uploading;
+        // propagate the newly created remote ID so the newer write replaces
+        // in place without creating a duplicate.
+        shared_->journal->update_target_id_for_path(entry.path, result.id);
+      }
+      time_t newer_mtime = 0;
+      if (shared_->config.no_modtime) {
+        shared_->journal->complete(entry.entry_id);
+        break;
+      }
+      if (shared_->journal->complete_or_take_newer_mtime(
+              entry.entry_id, applied_mtime, &newer_mtime)) {
+        break;
+      }
+      if (mpass == 3) {
+        shared_->journal->complete(entry.entry_id);
       }
     }
-    bool is_latest = shared_->journal->is_latest_for_path(entry.entry_id);
-    if (is_latest) {
-      // Seed SparseReadCache directly from the verified local journal fd BEFORE
-      // publishing the new remote version to IdPathCache and removing the
-      // journal file, so subsequent reads after async_writeback completes hit
-      // local cache (and FUSE_PASSTHROUGH) with zero remote re-downloads.
-      if (fd >= 0 && result.size == entry.file_size) {
-        seed_read_cache_from_source(result, &src);
-      }
-      shared_->id_cache->put(entry.path, result);
-      shared_->create_baseline.record(ImmediateCreateReceipt{
-          entry.path, result.version, result.size, result.mtime, 0,
-          shared_->hardlinks.group_id_for(entry.path).empty()});
-      sync_hardlink_peers_after_write(entry.path, result);
-    } else {
-      shared_->create_baseline.invalidate(entry.path);
-      // A newer async write superseded this entry while it was uploading;
-      // propagate the newly created remote ID so the newer write replaces
-      // in place without creating a duplicate.
-      shared_->journal->update_target_id_for_path(entry.path, result.id);
-    }
-    shared_->journal->complete(entry.entry_id);
     if (rep) rep->recovered++;
     LOG_INFO("recovery: committed pending upload for ` (id=`, size=`)",
              entry.path, result.id, result.size);
@@ -3547,6 +3589,26 @@ int CloudDriveStore::recover_pending_uploads(RecoveryReport *report) {
   if (!shared_->journal || !shared_->journal->has_due_pending()) {
     if (report) *report = rep;
     return 0;
+  }
+
+  // When async_writeback is enabled and the concurrent async worker pool is
+  // configured and active (not stopping or shutting down), periodic/startup
+  // calls with report == nullptr should wake the worker pool instead of
+  // claiming every due entry onto the single maintenance thread.
+  if (report == nullptr && shared_->config.async_writeback &&
+      !shared_->shutting_down.load(std::memory_order_acquire)) {
+    bool use_async_pool = false;
+    {
+      std::lock_guard<std::mutex> lk(shared_->async_mu);
+      use_async_pool =
+          shared_->has_async_worker_opts && !shared_->async_stopping;
+    }
+    if (use_async_pool) {
+      shared_->start_async_workers_if_needed();
+      shared_->notify_async_workers();
+      report_journal_backlog_metrics(shared_->journal.get());
+      return 0;
+    }
   }
 
   auto due = shared_->journal->claim_due_entries();
@@ -5212,8 +5274,9 @@ int CloudDriveStore::get_symlink(std::string_view path, std::string &target) {
     DriveItem item;
     int r = resolve_path(norm, &item, /*bypass_cache=*/attempt > 0);
     if (r < 0) return r;
-    if (api_->provider() == Provider::kS3) {
-      if (!item.is_symlink && !item.user_xattrs_loaded && !item.is_dir) {
+    if (api_->provider() == Provider::kS3 || item.is_symlink) {
+      if (api_->provider() == Provider::kS3 && !item.is_symlink &&
+          !item.user_xattrs_loaded && !item.is_dir) {
         DriveItem fresh;
         if (api_->get_item(item.id, &fresh) == 0) {
           item = std::move(fresh);
@@ -5222,7 +5285,7 @@ int CloudDriveStore::get_symlink(std::string_view path, std::string &target) {
       }
       if (!item.is_symlink) return -EINVAL;
       std::string cand = item.symlink_target;
-      if (cand.empty()) {
+      if (cand.empty() && api_->provider() == Provider::kS3) {
         std::string nat_tgt;
         if (api_->get_symlink_target_native(item.id, &nat_tgt) == 0 &&
             !nat_tgt.empty()) {
@@ -5240,6 +5303,10 @@ int CloudDriveStore::get_symlink(std::string_view path, std::string &target) {
         if (dr > 0) {
           body_buf.resize(static_cast<size_t>(dr));
           cand = std::move(body_buf);
+          if (fence.read_validate(norm, ep)) {
+            item.symlink_target = cand;
+            shared_->id_cache->put(norm, item, /*bump_dir_gen=*/false);
+          }
         }
       }
       if (cand.empty()) return -EINVAL;
@@ -5301,13 +5368,67 @@ ssize_t CloudDriveStore::put_symlink(std::string_view path,
     return static_cast<ssize_t>(target.size());
   }
 
+  auto create_posix_symlink = [&]() -> ssize_t {
+    if (!parent.remote_drive_id.empty() || !parent.resource_key.empty()) {
+      api_->register_item_context(parent);
+    }
+    DriveItem created;
+    int cr = api_->create_symlink(parent.effective_id(), name, target, &created);
+    if (cr == -ENOENT) {
+      shared_->id_cache->erase_subtree(parent_path);
+      int rr = resolve_path(parent_path, &parent, true);
+      if (rr < 0) return rr;
+      if (!parent.is_dir) return -ENOTDIR;
+      if (!parent.remote_drive_id.empty() || !parent.resource_key.empty()) {
+        api_->register_item_context(parent);
+      }
+      cr = api_->create_symlink(parent.effective_id(), name, target, &created);
+    }
+    if (cr < 0) return cr;
+    shared_->create_baseline.invalidate(norm);
+    shared_->id_cache->put(norm, created);
+    (void)shared_->parent_dir_coalescer.record_dirty_parent(parent_path);
+    return static_cast<ssize_t>(target.size());
+  };
+
   std::string target_id;
   DriveItem resolved_target;
   bool have_resolved_target = false;
   static constexpr std::string_view kGdriveIdScheme = "gdrive-id://";
-  if (target.size() > kGdriveIdScheme.size() &&
-      target.compare(0, kGdriveIdScheme.size(), kGdriveIdScheme) == 0) {
+  const bool explicit_gdrive_id =
+      target.size() > kGdriveIdScheme.size() &&
+      target.compare(0, kGdriveIdScheme.size(), kGdriveIdScheme) == 0;
+  if (explicit_gdrive_id) {
     target_id = std::string(target.substr(kGdriveIdScheme.size()));
+  } else if (api_->provider() == Provider::kGoogleDrive) {
+    const std::string &mode = shared_->config.gdrive_symlink_mode;
+    if (mode == "posix") {
+      return create_posix_symlink();
+    }
+    if (mode != "shortcut") {
+      // "auto" mode: preserve native Drive shortcuts when expose_shortcuts is
+      // enabled and a relative in-mount target currently exists; otherwise
+      // store a full POSIX symlink object (dangling, absolute/external,
+      // mount-escaping, or expose_shortcuts=false).
+      if (!shared_->config.expose_shortcuts || target.front() == '/' ||
+          relative_target_escapes_mount_root(parent_path, target)) {
+        return create_posix_symlink();
+      }
+      std::string target_norm = resolve_relative_mount_path(parent_path, target);
+      int tr = resolve_path(target_norm, &resolved_target);
+      if (tr == -ENOENT) {
+        return create_posix_symlink();
+      }
+      if (tr < 0) return tr;
+      target_id = resolved_target.effective_id();
+      have_resolved_target = true;
+    } else {
+      std::string target_norm = resolve_relative_mount_path(parent_path, target);
+      int tr = resolve_path(target_norm, &resolved_target);
+      if (tr < 0) return tr;
+      target_id = resolved_target.effective_id();
+      have_resolved_target = true;
+    }
   } else {
     std::string target_norm = resolve_relative_mount_path(parent_path, target);
     int tr = resolve_path(target_norm, &resolved_target);

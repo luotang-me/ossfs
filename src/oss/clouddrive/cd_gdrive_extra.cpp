@@ -276,6 +276,7 @@ int GoogleDriveApi::set_mtime(const DriveItem &item, struct timespec mtime,
                               DriveItem *out) {
   register_item_context(item);
   const std::string &target_id = item.effective_id();
+  if (target_id.empty()) return -ESTALE;
   HttpRequest req;
   req.method = HttpMethod::kPatch;
   req.url = files_url(target_id) + "?fields=" + url_encode(fields_) + "&" +

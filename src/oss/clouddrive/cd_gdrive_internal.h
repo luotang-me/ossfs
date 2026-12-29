@@ -48,6 +48,10 @@ constexpr const char kBaseFields[] =
 constexpr const char kLinkExportMimePrefix[] = "application/x-ossfs-link+";
 constexpr const char kFolderMime[] = "application/vnd.google-apps.folder";
 constexpr const char kShortcutMime[] = "application/vnd.google-apps.shortcut";
+constexpr const char kSymlinkMime[] = "application/x-symlink";
+constexpr const char kSymlinkPropKey[] = "ossfs_symlink";
+constexpr const char kSymlinkTargetPropKey[] = "ossfs_symlink_target";
+constexpr size_t kGdrivePropMaxBytes = 124;
 constexpr const char kGoogleAppsPrefix[] = "application/vnd.google-apps.";
 constexpr const char kAllDrives[] = "supportsAllDrives=true";
 constexpr const char kSharedWithMeRootId[] = "__shared_with_me__";
@@ -184,6 +188,8 @@ class GoogleDriveApi : public CloudApiBase {
   }
   int create_shortcut(const std::string &parent_id, std::string_view name,
                       const std::string &target_id, DriveItem *out) override;
+  int create_symlink(const std::string &parent_id, std::string_view name,
+                     std::string_view target, DriveItem *out) override;
   int upload_new(const std::string &parent_id, std::string_view name,
                  UploadSource *src, DriveItem *out,
                  UploadSessionState *state = nullptr) override;

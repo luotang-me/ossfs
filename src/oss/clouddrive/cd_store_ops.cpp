@@ -1939,9 +1939,11 @@ int CloudDriveStore::set_times(std::string_view path, int64_t mtime_ms,
   };
   const bool has_mtime = (mtime_ms >= 0);
   const bool has_atime = (atime_ms > 0);
+  const bool supports_remote_atime = (api_->provider() == Provider::kS3);
+  const bool need_remote_atime = has_atime && supports_remote_atime;
   struct timespec mt = has_mtime ? ms_to_ts(mtime_ms) : timespec{};
   struct timespec at = has_atime ? ms_to_ts(atime_ms) : timespec{};
-  if (shared_->config.no_modtime && !has_atime) {
+  if (shared_->config.no_modtime && !need_remote_atime) {
     shared_->create_baseline.invalidate(norm);
     DriveItem cached;
     if (shared_->id_cache->get(norm, &cached)) {
@@ -1950,7 +1952,7 @@ int CloudDriveStore::set_times(std::string_view path, int64_t mtime_ms,
     }
     return 0;
   }
-  if (has_mtime && !has_atime && shared_->journal &&
+  if (has_mtime && !need_remote_atime && mt.tv_sec > 0 && shared_->journal &&
       shared_->journal->has_active_for_path(norm)) {
     shared_->create_baseline.invalidate(norm);
     if (shared_->journal->set_desired_mtime_for_path(norm, mt.tv_sec)) {
@@ -1982,7 +1984,10 @@ int CloudDriveStore::set_times(std::string_view path, int64_t mtime_ms,
       return 0;
     }
   }
-  if (api_->provider() == Provider::kS3 && has_atime) {
+  if (need_remote_atime) {
+    if (shared_->journal && shared_->journal->has_active_for_path(norm)) {
+      wait_or_drain_path(norm);
+    }
     FullMetaDelta delta;
     delta.has_times = true;
     delta.mtime_ms = mtime_ms;
@@ -2002,10 +2007,23 @@ int CloudDriveStore::flush_times_sync(const std::string &norm,
     mt.tv_sec -= 1;
     mt.tv_nsec += 1000000000L;
   }
+  if (shared_->journal && shared_->journal->has_active_for_path(norm)) {
+    wait_or_drain_path(norm);
+  }
   for (int stale_try = 0; stale_try < 2; ++stale_try) {
     DriveItem item;
     int r = resolve_path(norm, &item, /*bypass_cache=*/stale_try > 0);
     if (r < 0) return r;
+    if (item.effective_id().empty()) {
+      if (stale_try == 0) {
+        if (shared_->journal && shared_->journal->has_active_for_path(norm)) {
+          wait_or_drain_path(norm);
+        }
+        shared_->id_cache->erase(norm);
+        continue;
+      }
+      return -ESTALE;
+    }
     std::string target_norm;
     DriveItem target_item;
     std::string hl_gid;
@@ -2029,6 +2047,10 @@ int CloudDriveStore::flush_times_sync(const std::string &norm,
       continue;
     }
     if (r < 0) return r;
+    if (updated.is_symlink && updated.symlink_target.empty() &&
+        !target_item.symlink_target.empty()) {
+      updated.symlink_target = target_item.symlink_target;
+    }
     propagate_hardlink_meta_cache(target_norm, norm, updated);
     return 0;
   }

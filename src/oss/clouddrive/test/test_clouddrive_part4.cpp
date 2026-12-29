@@ -3696,6 +3696,614 @@ TEST(CloudDriveTransportTest, Category1OneDriveSocketIoWebSocketPushClient) {
   server_thread.join();
 }
 
+TEST(CloudDriveStoreTest, GdriveAsyncWritebackSetTimesWithAtimeAndRace) {
+  // 1. Reproduce rsync -t: stat(ENOENT) -> put_object (async_writeback) ->
+  //    utimensat setting BOTH mtime and atime -> upload + deferred set_mtime.
+  {
+    TempDirGuard dir("cd_gd_rsync_mtime");
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "gd-tok";
+    cfg.access_token_expiry = ::time(nullptr) + 3600;
+    cfg.async_writeback = true;
+    cfg.async_writeback_delay_sec = 2;
+    cfg.journal_dir = dir.path() + "/journal";
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    int bad_empty_id_patches = 0;
+    int good_mtime_patches = 0;
+    std::string patched_mtime_body;
+    bool uploaded = false;
+
+    auto transport = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.url.find("/files/root?") != std::string::npos) {
+            resp.status = 200;
+            resp.body =
+                R"({"id":"root","name":"My Drive","mimeType":"application/vnd.google-apps.folder"})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("/files?q=") != std::string::npos) {
+            resp.status = 200;
+            resp.body = uploaded
+                            ? R"({"files":[{"id":"gd-file-1","name":"new_rsync.txt","mimeType":"text/plain","size":"5","version":"v1","parents":["root"]}]})"
+                            : R"({"files":[]})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPost &&
+              req.url.find("/upload/drive/v3/files") != std::string::npos) {
+            uploaded = true;
+            resp.status = 200;
+            resp.body =
+                R"({"id":"gd-file-1","name":"new_rsync.txt","mimeType":"text/plain","size":"5","version":"v1","parents":["root"]})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/files/?") != std::string::npos) {
+            bad_empty_id_patches++;
+            resp.status = 404;
+            resp.body = "<!DOCTYPE html><html>404</html>";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/files/gd-file-1?") != std::string::npos) {
+            good_mtime_patches++;
+            patched_mtime_body = req.body;
+            auto doc = parse_json(req.body);
+            std::string mt = doc ? json_str(doc["modifiedTime"]) : "";
+            resp.status = 200;
+            resp.body =
+                std::string(R"({"id":"gd-file-1","name":"new_rsync.txt","mimeType":"text/plain","size":"5","version":"v2","modifiedTime":")") +
+                mt + R"(","parents":["root"]})";
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+
+    auto shared = make_cloud_drive_shared(cfg);
+    auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport),
+                                    shared->provider_shared);
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+    ASSERT_EQ(store.check_bucket(false), 0);
+
+    // Negative stat before create (what rsync does first).
+    struct stat st {};
+    EXPECT_EQ(store.stat("/new_rsync.txt", &st, nullptr), -ENOENT);
+
+    // Write new file under async_writeback -> queued in journal with empty id.
+    const char *payload = "hello";
+    struct iovec wiov {
+      const_cast<char *>(payload), 5
+    };
+    ASSERT_EQ(store.put_object("/new_rsync.txt", &wiov, 1), 5);
+    EXPECT_TRUE(shared->journal->has_active_for_path("/new_rsync.txt"));
+
+    // Call set_times with BOTH mtime AND atime (exact POSIX utimensat from rsync -t).
+    ASSERT_EQ(
+        store.set_times("/new_rsync.txt", 1700001111000LL, 1700002222000LL), 0);
+    EXPECT_EQ(bad_empty_id_patches, 0);
+
+    // Both stat() and list_dir() must reflect desired mtime before flush.
+    ASSERT_EQ(store.stat("/new_rsync.txt", &st, nullptr), 0);
+    EXPECT_EQ(st.st_mtim.tv_sec, 1700001111);
+    ObjectList entries;
+    ASSERT_EQ(store.list_dir("/", entries), 0);
+    bool found_entry = false;
+    for (const auto &e : entries) {
+      if (e.name() == "new_rsync.txt") {
+        found_entry = true;
+        EXPECT_EQ(e.mtime().tv_sec, 1700001111);
+      }
+    }
+    EXPECT_TRUE(found_entry);
+
+    // Flush queued upload -> uploads file and applies deferred modifiedTime.
+    shared->journal->promote_all_delayed_entries();
+    RecoveryReport rep;
+    ASSERT_EQ(store.recover_pending_uploads(&rep), 0);
+    EXPECT_EQ(rep.recovered, 1u);
+    EXPECT_EQ(bad_empty_id_patches, 0);
+    EXPECT_EQ(good_mtime_patches, 1);
+    EXPECT_NE(patched_mtime_body.find(format_rfc3339_utc(1700001111)),
+              std::string::npos);
+
+    // Subsequent synchronous set_times with both mtime & atime succeeds too.
+    ASSERT_EQ(
+        store.set_times("/new_rsync.txt", 1700003333000LL, 1700004444000LL), 0);
+    EXPECT_EQ(good_mtime_patches, 2);
+    EXPECT_NE(patched_mtime_body.find(format_rfc3339_utc(1700003333)),
+              std::string::npos);
+  }
+
+  // 2. UploadJournal::complete_or_take_newer_mtime closes in-flight race.
+  {
+    TempDirGuard dir("cd_gd_mtime_race");
+    UploadJournal j(dir.path(), Provider::kGoogleDrive);
+    ASSERT_EQ(j.init(), 0);
+    const char *d = "abc";
+    struct iovec iov {
+      const_cast<char *>(d), 3
+    };
+    IovecUploadSource src(&iov, 1);
+    UploadJournalEntry ent;
+    ASSERT_EQ(j.enqueue_async_upload("/race.txt", "", "root", "race.txt", "",
+                                     &src, &ent, 0),
+              0);
+    auto claimed = j.claim_due_entries();
+    ASSERT_EQ(claimed.size(), 1u);
+    // Simulate utimensat arriving while upload is in-flight after initial check.
+    ASSERT_TRUE(j.set_desired_mtime_for_path("/race.txt", 1700005555));
+    time_t newer = 0;
+    EXPECT_FALSE(j.complete_or_take_newer_mtime(claimed[0].entry_id, 0, &newer));
+    EXPECT_EQ(newer, 1700005555);
+    EXPECT_TRUE(j.has_active_for_path("/race.txt"));
+    // Once applied_mtime matches desired_mtime_sec, completion succeeds.
+    EXPECT_TRUE(
+        j.complete_or_take_newer_mtime(claimed[0].entry_id, 1700005555, &newer));
+    EXPECT_FALSE(j.has_active_for_path("/race.txt"));
+  }
+
+  // 3. no_modtime=true with atime_ms > 0 on Google Drive skips remote PATCH,
+  //    and GoogleDriveApi::set_mtime rejects empty item ID with -ESTALE.
+  {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "gd-tok";
+    cfg.access_token_expiry = ::time(nullptr) + 3600;
+    cfg.no_modtime = true;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+    auto shared = make_cloud_drive_shared(cfg);
+    shared->id_cache->put(
+        "/nm.txt", DriveItem{"id-nm", "nm.txt", "root", false, 3, {}, "v1"});
+    int patch_calls = 0;
+    auto transport = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.method == HttpMethod::kPatch) patch_calls++;
+          resp.status = 500;
+          return 0;
+        });
+    auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport));
+    DriveItem empty_item;
+    DriveItem dummy_out;
+    EXPECT_EQ(api->set_mtime(empty_item, timespec{1700001234, 0}, &dummy_out),
+              -ESTALE);
+    EXPECT_EQ(patch_calls, 0);
+
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+    ASSERT_EQ(store.set_times("/nm.txt", 1700009999000LL, 1700008888000LL), 0);
+    EXPECT_EQ(patch_calls, 0);
+  }
+}
+
+TEST(CloudDriveStoreTest, GdrivePosixSymlinksAutoPosixAndLongTargets) {
+  // 1. Config JSON round-trip for gdrive_symlink_mode.
+  {
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "gd-tok";
+    cfg.access_token_expiry = ::time(nullptr) + 3600;
+    cfg.expose_shortcuts = true;
+    cfg.gdrive_symlink_mode = "posix";
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+    CloudDriveConfig reloaded;
+    ASSERT_EQ(parse_cloud_drive_config(cfg.to_json(), &reloaded, &err), 0)
+        << err;
+    EXPECT_EQ(reloaded.gdrive_symlink_mode, "posix");
+  }
+
+  // Shared mock Google Drive server storing shortcuts & multipart symlink files.
+  struct MockGdriveFile {
+    std::string id;
+    std::string name;
+    std::string mime;
+    std::string parent_id;
+    std::string body;
+    std::string target_id;
+    std::map<std::string, std::string> props;
+    std::string modified_time = "2025-01-01T00:00:00Z";
+  };
+
+  auto build_file_json = [](const MockGdriveFile &f) {
+    std::string j = "{\"id\":\"" + f.id + "\",\"name\":\"" +
+                    json_escape(f.name) + "\",\"mimeType\":\"" +
+                    json_escape(f.mime) + "\",\"size\":\"" +
+                    std::to_string(f.body.size()) + "\",\"version\":\"v1\"" +
+                    ",\"modifiedTime\":\"" + f.modified_time +
+                    "\",\"parents\":[\"" + f.parent_id + "\"]";
+    if (!f.target_id.empty()) {
+      j += ",\"shortcutDetails\":{\"targetId\":\"" + f.target_id +
+           "\",\"targetMimeType\":\"text/plain\"}";
+    }
+    if (!f.props.empty()) {
+      j += ",\"properties\":{";
+      bool first = true;
+      for (const auto &[k, v] : f.props) {
+        if (!first) j += ',';
+        first = false;
+        j += "\"" + json_escape(k) + "\":\"" + json_escape(v) + "\"";
+      }
+      j += "}";
+    }
+    j += "}";
+    return j;
+  };
+
+  auto run_scenario = [&](const std::string &mode) {
+    std::vector<MockGdriveFile> files = {
+        {"f-real", "real.txt", "text/plain", "root", "hello", "", {}},
+    };
+    int next_id = 1;
+    int shortcut_creates = 0;
+    int posix_symlink_creates = 0;
+    int media_downloads = 0;
+
+    auto transport = std::make_unique<FakeHttpTransport>(
+        [&](const FakeHttpTransport::RecordedRequest &req,
+            HttpResponse &resp) -> int {
+          if (req.url.find("/files/root?") != std::string::npos) {
+            resp.status = 200;
+            resp.body =
+                R"({"id":"root","name":"My Drive","mimeType":"application/vnd.google-apps.folder"})";
+            return 0;
+          }
+          if (req.method == HttpMethod::kPost &&
+              req.url.find("/upload/") == std::string::npos &&
+              req.url.find("/drive/v3/files?") != std::string::npos) {
+            auto doc = parse_json(req.body);
+            MockGdriveFile f;
+            f.id = "sc-" + std::to_string(next_id++);
+            f.name = json_str(doc["name"]);
+            f.mime = json_str(doc["mimeType"]);
+            f.parent_id = json_str(doc["parents"][(size_t)0]);
+            f.target_id = json_str(doc["shortcutDetails"]["targetId"]);
+            shortcut_creates++;
+            files.push_back(f);
+            resp.status = 200;
+            resp.body = build_file_json(f);
+            return 0;
+          }
+          if (req.method == HttpMethod::kPost &&
+              req.url.find("/upload/drive/v3/files?uploadType=multipart") !=
+                  std::string::npos) {
+            // Parse multipart/related parts: metadata JSON + raw media body.
+            std::string ct;
+            for (const auto &h : req.headers) {
+              if (ascii_equals_ignore_case(h.name, "Content-Type")) ct = h.value;
+            }
+            size_t bpos = ct.find("boundary=");
+            EXPECT_NE(bpos, std::string::npos);
+            std::string delim = "--" + ct.substr(bpos + 9);
+            size_t p1 = req.body.find(delim);
+            size_t jstart = req.body.find("\r\n\r\n", p1) + 4;
+            size_t p2 = req.body.find("\r\n" + delim, jstart);
+            std::string meta_json = req.body.substr(jstart, p2 - jstart);
+            size_t mstart = req.body.find("\r\n\r\n", p2 + 2) + 4;
+            size_t pend = req.body.find("\r\n" + delim + "--", mstart);
+            std::string media_body = req.body.substr(mstart, pend - mstart);
+
+            auto doc = parse_json(meta_json);
+            EXPECT_TRUE(static_cast<bool>(doc));
+            MockGdriveFile f;
+            f.id = "sym-" + std::to_string(next_id++);
+            f.name = json_str(doc["name"]);
+            f.mime = json_str(doc["mimeType"]);
+            f.parent_id = json_str(doc["parents"][(size_t)0]);
+            f.body = media_body;
+            auto props = doc["properties"];
+            for (size_t i = 0; props && i < props.num_children(); ++i) {
+              auto ch = props[i];
+              std::string k(ch.key().data(), ch.key().size());
+              std::string v = json_str(ch);
+              // Enforce Google Drive's real 124-byte property limit!
+              EXPECT_LE(k.size() + v.size(), 124u);
+              f.props[k] = v;
+            }
+            posix_symlink_creates++;
+            files.push_back(f);
+            resp.status = 200;
+            resp.body = build_file_json(f);
+            return 0;
+          }
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("alt=media") != std::string::npos) {
+            media_downloads++;
+            for (const auto &f : files) {
+              if (req.url.find("/files/" + f.id + "?") != std::string::npos) {
+                resp.status = 200;
+                resp.body = f.body;
+                return 0;
+              }
+            }
+            resp.status = 404;
+            return 0;
+          }
+          if (req.method == HttpMethod::kPatch &&
+              req.url.find("/drive/v3/files/") != std::string::npos) {
+            auto doc = parse_json(req.body);
+            std::string mt = doc ? json_str(doc["modifiedTime"]) : "";
+            for (auto &f : files) {
+              if (req.url.find("/files/" + f.id + "?") != std::string::npos) {
+                if (!mt.empty()) f.modified_time = mt;
+                resp.status = 200;
+                resp.body = build_file_json(f);
+                return 0;
+              }
+            }
+            resp.status = 404;
+            return 0;
+          }
+          if (req.method == HttpMethod::kGet &&
+              req.url.find("/files?q=") != std::string::npos) {
+            std::string qdec = url_decode(req.url);
+            resp.status = 200;
+            std::string out = "{\"files\":[";
+            bool first = true;
+            for (const auto &f : files) {
+              if (qdec.find("name = '") != std::string::npos) {
+                std::string needle = "name = '" + f.name + "'";
+                if (qdec.find(needle) == std::string::npos) continue;
+              }
+              if (!first) out += ',';
+              first = false;
+              out += build_file_json(f);
+            }
+            out += "]}";
+            resp.body = std::move(out);
+            return 0;
+          }
+          resp.status = 404;
+          return 0;
+        });
+
+    CloudDriveConfig cfg;
+    cfg.provider = Provider::kGoogleDrive;
+    cfg.client_id = "cid";
+    cfg.client_secret = "csec";
+    cfg.refresh_token = "rt";
+    cfg.access_token = "gd-tok";
+    cfg.access_token_expiry = ::time(nullptr) + 3600;
+    cfg.expose_shortcuts = true;
+    cfg.gdrive_symlink_mode = mode;
+    std::string err;
+    ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+    auto shared = make_cloud_drive_shared(cfg);
+    auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport),
+                                    shared->provider_shared);
+    CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+    ASSERT_EQ(store.check_bucket(false), 0);
+
+    // A. Target that already exists ("real.txt")
+    ASSERT_EQ(store.put_symlink("/to_real", "real.txt"), 8);
+    if (mode == "auto") {
+      EXPECT_EQ(shortcut_creates, 1);
+      EXPECT_EQ(posix_symlink_creates, 0);
+    } else {
+      EXPECT_EQ(shortcut_creates, 0);
+      EXPECT_EQ(posix_symlink_creates, 1);
+    }
+
+    // B. Dangling relative target
+    ASSERT_EQ(store.put_symlink("/dangling", "not_yet/file.txt"), 16);
+    // C. External absolute target
+    ASSERT_EQ(store.put_symlink("/abs_ext", "/usr/bin/python3"), 16);
+    // D. Mount-escaping relative target
+    ASSERT_EQ(store.put_symlink("/escape", "../../etc/hosts"), 15);
+    // E. Special chars (spaces, +, %20, UTF-8)
+    const std::string special_target = "dir/a b+c%20测试.txt";
+    ASSERT_EQ(store.put_symlink("/special", special_target),
+              static_cast<ssize_t>(special_target.size()));
+    // F. Long target (> 124 bytes, exceeds Google Drive property limit)
+    std::string long_target = "../" + std::string(200, 'x') + "/leaf.bin";
+    ASSERT_EQ(store.put_symlink("/long_link", long_target),
+              static_cast<ssize_t>(long_target.size()));
+
+    // Clear id_cache to verify cold remote reload from Drive files.list!
+    shared->id_cache->clear_keeping_root();
+    ObjectList entries;
+    ASSERT_EQ(store.list_dir("/", entries), 0);
+
+    auto find_dtype = [&](std::string_view name) -> int {
+      for (const auto &e : entries) {
+        if (e.name() == name) return e.type();
+      }
+      return -1;
+    };
+    EXPECT_EQ(find_dtype("dangling"), DT_LNK);
+    EXPECT_EQ(find_dtype("abs_ext"), DT_LNK);
+    EXPECT_EQ(find_dtype("escape"), DT_LNK);
+    EXPECT_EQ(find_dtype("special"), DT_LNK);
+    EXPECT_EQ(find_dtype("long_link"), DT_LNK);
+    if (mode == "posix") {
+      EXPECT_EQ(find_dtype("to_real"), DT_LNK);
+    }
+
+    struct stat st {};
+    std::string got;
+    ASSERT_EQ(store.stat("/dangling", &st, nullptr), 0);
+    EXPECT_TRUE(S_ISLNK(st.st_mode));
+    EXPECT_EQ(st.st_size, 16);
+    ASSERT_EQ(store.get_symlink("/dangling", got), 0);
+    EXPECT_EQ(got, "not_yet/file.txt");
+
+    ASSERT_EQ(store.get_symlink("/abs_ext", got), 0);
+    EXPECT_EQ(got, "/usr/bin/python3");
+
+    ASSERT_EQ(store.get_symlink("/escape", got), 0);
+    EXPECT_EQ(got, "../../etc/hosts");
+
+    ASSERT_EQ(store.get_symlink("/special", got), 0);
+    EXPECT_EQ(got, special_target);
+    // Short symlinks resolve from properties with ZERO media downloads!
+    EXPECT_EQ(media_downloads, 0);
+
+    // Long symlink downloads body once, caches target in id_cache, 0 RTT after.
+    ASSERT_EQ(store.stat("/long_link", &st, nullptr), 0);
+    EXPECT_TRUE(S_ISLNK(st.st_mode));
+    EXPECT_EQ(static_cast<size_t>(st.st_size), long_target.size());
+    ASSERT_EQ(store.get_symlink("/long_link", got), 0);
+    EXPECT_EQ(got, long_target);
+    EXPECT_EQ(media_downloads, 1);
+    ASSERT_EQ(store.get_symlink("/long_link", got), 0);
+    EXPECT_EQ(got, long_target);
+    EXPECT_EQ(media_downloads, 1);
+
+    // set_times on a long POSIX symlink preserves S_IFLNK and cached target!
+    ASSERT_EQ(store.set_times("/long_link", 1700007777000LL, 1700008888000LL),
+              0);
+    ASSERT_EQ(store.stat("/long_link", &st, nullptr), 0);
+    EXPECT_TRUE(S_ISLNK(st.st_mode));
+    EXPECT_EQ(st.st_mtim.tv_sec, 1700007777);
+    ASSERT_EQ(store.get_symlink("/long_link", got), 0);
+    EXPECT_EQ(got, long_target);
+    EXPECT_EQ(media_downloads, 1);
+
+    // Verify IdPathCache v7 snapshot persists is_symlink + symlink_target!
+    TempDirGuard snap_dir("cd_gd_sym_snap");
+    std::string snap_path = snap_dir.path() + "/meta.bin";
+    ASSERT_EQ(shared->id_cache->save_snapshot(snap_path, Provider::kGoogleDrive,
+                                              "scope-sym", "tok-1"),
+              0);
+    IdPathCache reloaded(60ULL * 1000 * 1000, 60ULL * 1000 * 1000, 1000);
+    std::string tok;
+    ASSERT_GT(reloaded.load_snapshot(snap_path, Provider::kGoogleDrive,
+                                     "scope-sym", 3600, true, &tok),
+              0);
+    DriveItem snap_sym;
+    ASSERT_TRUE(reloaded.get("/special", &snap_sym));
+    EXPECT_TRUE(snap_sym.is_symlink);
+    EXPECT_EQ(snap_sym.symlink_target, special_target);
+  };
+
+  run_scenario("auto");
+  run_scenario("posix");
+}
+
+TEST(CloudDriveStoreTest, AsyncWritebackRecoverPendingDelegatesToWorkers) {
+  TempDirGuard dir("cd_async_recover_delegate");
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "gd-tok";
+  cfg.access_token_expiry = ::time(nullptr) + 3600;
+  cfg.async_writeback = true;
+  cfg.async_writeback_concurrency = 4;
+  cfg.async_writeback_delay_sec = 0;
+  cfg.journal_dir = dir.path() + "/journal";
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  int upload_calls = 0;
+  auto transport = std::make_unique<FakeHttpTransport>(
+      [&](const FakeHttpTransport::RecordedRequest &req,
+          HttpResponse &resp) -> int {
+        if (req.url.find("/files/root?") != std::string::npos) {
+          resp.status = 200;
+          resp.body =
+              R"({"id":"root","name":"My Drive","mimeType":"application/vnd.google-apps.folder"})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kGet &&
+            req.url.find("/files?q=") != std::string::npos) {
+          resp.status = 200;
+          resp.body = R"({"files":[]})";
+          return 0;
+        }
+        if (req.method == HttpMethod::kPost &&
+            req.url.find("/upload/drive/v3/files") != std::string::npos) {
+          upload_calls++;
+          resp.status = 200;
+          resp.body = "{\"id\":\"gd-" + std::to_string(upload_calls) +
+                      "\",\"name\":\"f.bin\",\"mimeType\":\"application/octet-stream\","
+                      "\"size\":\"4\",\"version\":\"v1\",\"parents\":[\"root\"]}";
+          return 0;
+        }
+        resp.status = 404;
+        return 0;
+      });
+
+  auto shared = make_cloud_drive_shared(cfg);
+  // Configure async worker opts and mark workers started (without spawning real
+  // threads) so we deterministically verify that recover_pending_uploads(nullptr)
+  // delegates to the worker pool instead of claiming entries single-threaded.
+  shared->set_async_worker_opts(ObjStoreOptions{});
+  {
+    std::lock_guard<std::mutex> lk(shared->async_mu);
+    shared->async_started = true;
+  }
+
+  auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport),
+                                  shared->provider_shared);
+  CloudDriveStore store(shared, std::move(api), ObjStoreOptions{});
+  ASSERT_EQ(store.check_bucket(false), 0);
+
+  const char *data = "abcd";
+  struct iovec iov {
+    const_cast<char *>(data), 4
+  };
+  ASSERT_EQ(store.put_object("/f1.bin", &iov, 1), 4);
+  ASSERT_EQ(store.put_object("/f2.bin", &iov, 1), 4);
+  ASSERT_EQ(store.put_object("/f3.bin", &iov, 1), 4);
+  ASSERT_EQ(shared->journal->active_count(), 3u);
+
+  // 1. Periodic maintenance call (report == nullptr) MUST NOT claim entries
+  //    onto the single caller thread when async workers are configured & active.
+  ASSERT_EQ(store.recover_pending_uploads(nullptr), 0);
+  EXPECT_EQ(upload_calls, 0);
+  EXPECT_EQ(shared->journal->active_count(), 3u);
+  auto entries = shared->journal->list_entries();
+  ASSERT_EQ(entries.size(), 3u);
+  for (const auto &e : entries) {
+    EXPECT_EQ(e.state, JournalState::kRetryPending);
+  }
+
+  // 2. Explicit report != nullptr still runs synchronous recovery for tests.
+  RecoveryReport rep;
+  ASSERT_EQ(store.recover_pending_uploads(&rep), 0);
+  EXPECT_EQ(rep.recovered, 3u);
+  EXPECT_EQ(upload_calls, 3);
+  EXPECT_EQ(shared->journal->active_count(), 0u);
+
+  // 3. Unmount fallback (shutting_down == true) with report == nullptr still
+  //    drains synchronously so unmount never spawns new workers or drops data.
+  ASSERT_EQ(store.put_object("/f4.bin", &iov, 1), 4);
+  ASSERT_EQ(shared->journal->active_count(), 1u);
+  shared->shutting_down.store(true, std::memory_order_release);
+  ASSERT_EQ(store.recover_pending_uploads(nullptr), 0);
+  EXPECT_EQ(upload_calls, 4);
+  EXPECT_EQ(shared->journal->active_count(), 0u);
+
+  // 4. Stopping workers (async_stopping == true, shutting_down == false) also
+  //    falls back to synchronous recovery.
+  shared->shutting_down.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(shared->async_mu);
+    shared->async_stopping = true;
+  }
+  ASSERT_EQ(store.put_object("/f5.bin", &iov, 1), 4);
+  ASSERT_EQ(shared->journal->active_count(), 1u);
+  ASSERT_EQ(store.recover_pending_uploads(nullptr), 0);
+  EXPECT_EQ(upload_calls, 5);
+  EXPECT_EQ(shared->journal->active_count(), 0u);
+}
 
 }  // namespace
 }  // namespace clouddrive

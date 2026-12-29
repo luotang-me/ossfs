@@ -69,7 +69,8 @@ uint64_t IdPathCache::estimate_entry_bytes(const std::string &path,
           e.item.content_hash.size() + e.item.local_content_md5.size() +
           e.item.remote_drive_id.size() + e.item.sha1_hash.size() +
           e.item.sha256_hash.size() + e.item.export_mime.size() +
-          e.item.shortcut_target_id.size() + e.item.resource_key.size() +
+          e.item.shortcut_target_id.size() + e.item.symlink_target.size() +
+          e.item.resource_key.size() +
           e.item.owner.size() + e.item.permissions.size() +
           e.item.labels.size() + e.item.web_url.size();
   }
@@ -1190,6 +1191,8 @@ bool IdPathCache::apply_remote_change(
           cached.mtime.tv_nsec == ch.item.mtime.tv_nsec &&
           cached.export_mime == ch.item.export_mime &&
           cached.shortcut_target_id == ch.item.shortcut_target_id &&
+          cached.is_symlink == ch.item.is_symlink &&
+          cached.symlink_target == ch.item.symlink_target &&
           cached.read_only == ch.item.read_only &&
           cached.starred == ch.item.starred &&
           cached.description == ch.item.description &&
@@ -1422,7 +1425,7 @@ size_t IdPathCache::size() {
 namespace {
 
 constexpr uint8_t kSnapMagic[4] = {'C', 'D', 'M', 'C'};
-constexpr uint32_t kSnapVersion = 6;
+constexpr uint32_t kSnapVersion = 7;
 constexpr size_t kMaxSnapBytes = 256ULL * 1024 * 1024;
 
 uint32_t compute_crc32(const uint8_t *data, size_t len) {
@@ -1554,7 +1557,8 @@ int IdPathCache::save_snapshot(const std::string &file_path, Provider provider,
     append_str(buf, item.parent_id);
     append_str(buf, item.version);
     uint8_t flags = (item.is_dir ? 1u : 0u) | (item.read_only ? 2u : 0u) |
-                    (item.skip_checksum ? 4u : 0u);
+                    (item.skip_checksum ? 4u : 0u) |
+                    (item.is_symlink ? 8u : 0u);
     append_le<uint8_t>(buf, flags);
     append_le<uint64_t>(buf, item.size);
     append_le<int64_t>(buf, static_cast<int64_t>(item.mtime.tv_sec));
@@ -1582,6 +1586,8 @@ int IdPathCache::save_snapshot(const std::string &file_path, Provider provider,
     for (uint32_t pi = 0; pi < parent_cnt; ++pi) {
       append_str(buf, item.all_parents[pi]);
     }
+    // v7: POSIX symlink target string (paired with flags bit 3 is_symlink).
+    append_str(buf, item.symlink_target);
   }
   append_le<uint32_t>(buf, static_cast<uint32_t>(snap_complete.size()));
   for (const auto &d : snap_complete) {
@@ -1764,9 +1770,13 @@ int IdPathCache::load_snapshot(const std::string &file_path, Provider provider,
         item.all_parents.push_back(std::move(pid));
       }
     }
+    if (version >= 7) {
+      if (!r.read_str(&item.symlink_target)) return -EIO;
+    }
     item.is_dir = (flags & 1u) != 0;
     item.read_only = (flags & 2u) != 0;
     item.skip_checksum = (flags & 4u) != 0;
+    item.is_symlink = (flags & 8u) != 0;
     item.mtime.tv_sec = static_cast<time_t>(mt_sec);
     item.mtime.tv_nsec = static_cast<long>(mt_nsec);
     // Pre-v6 snapshots omitted local_shortcut_id: never restore OneDrive

@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+#include <sys/un.h>
+
+#include "admin/uds_server.h"
 #include "test_clouddrive_harness.h"
 
 namespace OssFileSystem {
@@ -4140,6 +4143,114 @@ TEST(CloudDriveApiTest,
     EXPECT_EQ(rbuf, payload);
     EXPECT_EQ(download_calls, 0);
   }
+}
+
+TEST(CloudDriveMockServerTest, DaemonUdsLineProtocolStatsEmptyParamNoCrash) {
+  INIT_PHOTON();
+  MockCloudHttpServer server(Provider::kGoogleDrive);
+  uint16_t port = server.start();
+  ASSERT_NE(port, 0);
+
+  TempDirGuard staging("cd_uds_stats_empty");
+  CloudDriveConfig cfg;
+  cfg.provider = Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.token_url = "http://127.0.0.1:" + std::to_string(port) + "/token";
+  cfg.api_base_url = "http://127.0.0.1:" + std::to_string(port) + "/drive/v3";
+  cfg.upload_base_url =
+      "http://127.0.0.1:" + std::to_string(port) + "/upload/drive/v3";
+  cfg.tls_verify = false;
+  std::string err;
+  ASSERT_EQ(cfg.finalize(&err), 0) << err;
+
+  ObjStoreOptions store_opts;
+  store_opts.request_timeout_us = 10ULL * 1000 * 1000;
+  store_opts.cloud_drive_shared =
+      make_cloud_drive_shared(cfg, "", staging.path());
+
+  auto mounted = std::make_unique<MountedCloudFs>();
+  mounted->bg_env = std::make_unique<BGVCpuObjStoreEnv>();
+  auto *executor = new photon::Executor(OSSFS_EVENT_ENGINE,
+                                        photon::INIT_IO_NONE, {},
+                                        EXECUTOR_QUEUE_OPTION);
+  IObjStore *store = executor->perform(
+      [&]() { return new_obj_store("", "", store_opts); });
+  mounted->executor = executor;
+  mounted->store = static_cast<CloudDriveStore *>(store);
+  mounted->bg_env->add_obj_store_env(executor, store);
+
+  OssFsOptions fs_opts;
+  fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+  fs_opts.temp_dir = staging.path();
+  fs_opts.temp_dir_free_bytes = 64ULL * 1024 * 1024;
+  fs_opts.attr_timeout = 1;
+  fs_opts.enable_admin_server = true;
+  fs_opts.prefetch_concurrency = 0;
+
+  BackgroundVCpuEnv bg{};
+  bg.bg_obj_store_env = mounted->bg_env.get();
+  mounted->fs = std::make_unique<OssFs>(fs_opts, bg);
+  ASSERT_EQ(mounted->fs->init(), 0);
+
+  std::string uds_path = Admin::generate_uds_path_from_pid(::getpid());
+  ASSERT_EQ(::access(uds_path.c_str(), F_OK), 0);
+
+  auto send_line = [&](const std::string &line, bool *ok_out) -> std::string {
+    if (ok_out) *ok_out = false;
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return {};
+    DEFER(::close(fd));
+    struct timeval tv {
+      5, 0
+    };
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, uds_path.c_str(), sizeof(addr.sun_path) - 1);
+    if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr),
+                  sizeof(addr)) != 0) {
+      return {};
+    }
+    size_t sent = 0;
+    while (sent < line.size()) {
+      ssize_t wn = ::write(fd, line.data() + sent, line.size() - sent);
+      if (wn < 0 && errno == EINTR) continue;
+      if (wn <= 0) return {};
+      sent += static_cast<size_t>(wn);
+    }
+    ::shutdown(fd, SHUT_WR);
+    std::string out;
+    char buf[1024];
+    while (true) {
+      ssize_t rn = ::read(fd, buf, sizeof(buf));
+      if (rn < 0 && errno == EINTR) continue;
+      if (rn < 0) return {};
+      if (rn == 0) break;
+      out.append(buf, static_cast<size_t>(rn));
+    }
+    if (ok_out) *ok_out = true;
+    return out;
+  };
+
+  // Exact repro of daemon UDS line protocol crash: "stats\n" passes default-
+  // constructed std::string_view{} (data() == nullptr) as param!
+  bool ok = false;
+  (void)send_line("stats\n", &ok);
+  EXPECT_TRUE(ok);
+
+  // Negative and valid numeric intervals over line protocol must also succeed.
+  (void)send_line("stats -5\n", &ok);
+  EXPECT_TRUE(ok);
+  (void)send_line("stats 5\n", &ok);
+  EXPECT_TRUE(ok);
+
+  // Daemon UDS server must still be alive and responsive.
+  std::string help_resp = send_line("help\n", &ok);
+  EXPECT_TRUE(ok);
+  EXPECT_NE(help_resp.find("\"stats\""), std::string::npos);
 }
 
 }  // namespace
