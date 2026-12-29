@@ -8,17 +8,20 @@
 #     `--ulimit memlock=-1:-1`, eliminating per-command container startup overhead.
 #
 # Subcommands:
-#   ./scripts/fast_build.sh configure [--fast-dev|--ultra-fast|--release|--asan|--tsan] [--pch] [--shards N] [--docker|--native]
-#   ./scripts/fast_build.sh obj <src/path/file.cpp> [...]    # L1: 1-3s single-TU check (auto swap)
-#   ./scripts/fast_build.sh build [--jobs N] [targets...]    # Default: ossfs2 ossfs2-test curl_dns_probe (auto swap)
-#   ./scripts/fast_build.sh test [gtest_filter]              # L2 filter or L3 parallel sharded CTest (auto swap)
-#   ./scripts/fast_build.sh deps-fanout [N]                  # Show top-N header fan-out from Ninja deps
-#   ./scripts/fast_build.sh ccache-stats                     # Print ccache hit rate & storage
-#   ./scripts/fast_build.sh swap <create|release|status|...> # Direct pass-through to scripts/build_swap.sh
-#   ./scripts/fast_build.sh shell                            # Open interactive shell in builder
-#   ./scripts/fast_build.sh stop-container                   # Stop & remove persistent dev container
+#   ./scripts/fast_build.sh configure [--fast-dev|--ultra-fast|--release|--asan|--tsan] [--pch] [--full-debug|--compact-debug] [--glibc236] [--no-prebuilt] [--shards N] [--docker|--native]
+#   ./scripts/fast_build.sh seed-prebuilt [--from-profile release|fast-dev]  # Populate shared prebuilt third-party dep cache
+#   ./scripts/fast_build.sh obj <src/path/file.cpp> [...]                    # L1: 1-3s single-TU check (auto swap)
+#   ./scripts/fast_build.sh build [--jobs N] [targets...]                    # Default: ossfs2 ossfs2-test curl_dns_probe (auto swap)
+#   ./scripts/fast_build.sh test-clouddrive [gtest_filter]                   # Build & run fast modular CloudDrive test target
+#   ./scripts/fast_build.sh test [gtest_filter]                              # L2 filter or L3 parallel sharded CTest (auto swap)
+#   ./scripts/fast_build.sh deploy [deploy_ossfs2.sh args...]                # Strip + RPATH + zstd fast deploy helper
+#   ./scripts/fast_build.sh deps-fanout [N]                                  # Show top-N header fan-out from Ninja deps
+#   ./scripts/fast_build.sh ccache-stats                                     # Print ccache hit rate & storage
+#   ./scripts/fast_build.sh swap <create|release|status|...>                 # Direct pass-through to scripts/build_swap.sh
+#   ./scripts/fast_build.sh shell                                            # Open interactive shell in builder
+#   ./scripts/fast_build.sh stop-container                                   # Stop & remove persistent dev container
 #
-# Automatic Swap Management (enabled by default for build / obj / test):
+# Automatic Swap Management (enabled by default for build / obj / test / test-clouddrive):
 #   Uses scripts/build_swap.sh with scripts/build_swap.conf (if present) and
 #   --preserve-preexisting so existing persistent/external swap is reused
 #   without being deleted, while auto-created temporary swap expires via TTL
@@ -28,6 +31,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SWAP_SCRIPT="${SCRIPT_DIR}/build_swap.sh"
+DEPLOY_SCRIPT="${SCRIPT_DIR}/deploy_ossfs2.sh"
 
 SWAP_ENABLED="${OSSFS_FAST_BUILD_SWAP:-1}"
 SWAP_CONFIG="${OSSFS_SWAP_CONFIG:-}"
@@ -49,20 +53,47 @@ PREBUILT_DIR="${OSSFS_PREBUILT_DIR:-${DEPS_CACHE_DIR}/prebuilt}"
 
 MODE="auto"       # auto | native | docker
 PROFILE="fast-dev" # fast-dev | ultra-fast | release | asan | tsan
-ENABLE_PCH="${OSSFS_ENABLE_PCH:-OFF}"
+ENABLE_PCH="${OSSFS_ENABLE_PCH:-ON}"
+USE_PREBUILT="${OSSFS_USE_PREBUILT:-1}"
+COMPACT_DEBUG="${OSSFS_COMPACT_DEBUG:-auto}" # auto (ON for release) | ON | OFF
+GLIBC_COMPAT_236="${OSSFS_GLIBC_COMPAT_236:-OFF}"
+SEED_FROM_PROFILE=""
+
+detect_mem_mib() {
+  if [ -r /proc/meminfo ]; then
+    awk '/^MemTotal:/ { printf "%d\n", $2 / 1024; exit }' /proc/meminfo 2>/dev/null || echo 32768
+  else
+    echo 32768
+  fi
+}
+
 NPROC="$(nproc 2>/dev/null || echo 8)"
-# P2-1: Cap default build concurrency at 32 on >=48-core hosts to avoid
-# 2-socket NUMA memory-bandwidth thrashing and shared-host CPU contention
-# (empirical: -j64 inflated per-TU median from ~25s to 112s at load 67.8).
+MEM_MIB="$(detect_mem_mib)"
+# P2-1 + Low-RAM guard:
+#   - Cap default concurrency at 32 on >=48-core hosts (NUMA contention).
+#   - Combined with CMake Ninja `heavy_compile=1` & `link_pool=1` pools (which
+#     serialize multi-GiB TUs and links), allow up to 3 jobs on 6-10 GiB hosts
+#     (1 heavy TU + 2 light TUs -> ~2.5 GiB peak, zero swap thrash) and 2 jobs
+#     on <=6 GiB hosts.
 # Override anytime via `OSSFS_JOBS=N` or `--jobs N`.
 DEFAULT_JOBS="$NPROC"
-if [ "$NPROC" -ge 48 ]; then
+if [ "$DEFAULT_JOBS" -ge 48 ]; then
   DEFAULT_JOBS=32
 fi
+if [ "${MEM_MIB:-32768}" -le 6144 ] && [ "$DEFAULT_JOBS" -gt 2 ]; then
+  DEFAULT_JOBS=2
+elif [ "${MEM_MIB:-32768}" -le 10240 ] && [ "$DEFAULT_JOBS" -gt 3 ]; then
+  DEFAULT_JOBS=3
+elif [ "${MEM_MIB:-32768}" -le 16384 ] && [ "$DEFAULT_JOBS" -gt 4 ]; then
+  DEFAULT_JOBS=4
+fi
 BUILD_JOBS="${OSSFS_JOBS:-${DEFAULT_JOBS}}"
+
 DEFAULT_SHARDS=4
 if [ "$NPROC" -ge 32 ]; then
   DEFAULT_SHARDS=8
+elif [ "${MEM_MIB:-32768}" -le 10240 ] && [ "$NPROC" -le 4 ]; then
+  DEFAULT_SHARDS=2
 fi
 TEST_SHARDS="${OSSFS_TEST_SHARDS:-${DEFAULT_SHARDS}}"
 
@@ -77,17 +108,26 @@ Auto-detects the fastest execution mode:
     `--ulimit memlock=-1:-1`, eliminating per-command container startup overhead.
 
 Subcommands:
-  ./scripts/fast_build.sh configure [--fast-dev|--ultra-fast|--release|--asan|--tsan] [--pch] [--shards N] [--docker|--native]
+  ./scripts/fast_build.sh configure [--fast-dev|--ultra-fast|--release|--asan|--tsan] [--pch] [--compact-debug|--full-debug] [--glibc236] [--no-prebuilt] [--shards N] [--docker|--native]
+  ./scripts/fast_build.sh seed-prebuilt [--from-profile release|fast-dev]
   ./scripts/fast_build.sh obj <src/path/file.cpp> [...]    # L1: 1-3s single-TU check (auto swap)
   ./scripts/fast_build.sh build [--jobs N] [targets...]    # Default: ossfs2 ossfs2-test curl_dns_probe (auto swap)
+  ./scripts/fast_build.sh test-clouddrive [gtest_filter]   # Fast modular CloudDrive build & GTest run (auto swap)
   ./scripts/fast_build.sh test [gtest_filter]              # L2 filter or L3 parallel sharded CTest (auto swap)
+  ./scripts/fast_build.sh deploy [args...]                 # Pass-through to scripts/deploy_ossfs2.sh
   ./scripts/fast_build.sh deps-fanout [N]                  # Show top-N header fan-out from Ninja deps
   ./scripts/fast_build.sh ccache-stats                     # Print ccache hit rate & storage
   ./scripts/fast_build.sh swap <create|release|status|...> # Direct pass-through to scripts/build_swap.sh
   ./scripts/fast_build.sh shell                            # Open interactive shell in builder
   ./scripts/fast_build.sh stop-container                   # Stop & remove persistent dev container
 
-Swap Options (enabled by default for build / obj / test; preserves preexisting persistent swap):
+Build Options:
+  --compact-debug / --full-debug  Release profile debug level: -g1 (default for --release) vs full -g
+  --glibc236                      Link glibc 2.36 compat shim (--wrap=__isoc23_*) for Debian 12 targets
+  --no-prebuilt                   Ignore prebuilt third-party dep cache and build deps from source
+  --jobs N / -j N                 Override Ninja parallelism (default auto-capped by CPU & host RAM)
+
+Swap Options (enabled by default for build / obj / test / test-clouddrive):
   --swap / --no-swap         Enable or disable automatic swap management (env: OSSFS_FAST_BUILD_SWAP=1|0)
   --swap-config FILE         Config file for build_swap.sh (default: scripts/build_swap.conf if present)
   --swap-size SIZE           Swap size, e.g. 8G, 4G (env: OSSFS_SWAP_SIZE)
@@ -132,11 +172,8 @@ ensure_container() {
   fi
   echo "[fast_build] Starting persistent builder container '${CONTAINER_NAME}' (image=${img})..."
   local extra_mounts=()
-  if [ -d "$PREBUILT_DIR/libfuse-master" ]; then
-    extra_mounts+=(-v "${PREBUILT_DIR}/libfuse-master:/prebuilt/libfuse-master:ro")
-  fi
-  if [ -d "$PREBUILT_DIR/curl_pfx" ]; then
-    extra_mounts+=(-v "${PREBUILT_DIR}/curl_pfx:/prebuilt/curl_pfx:ro")
+  if [ -d "$PREBUILT_DIR" ]; then
+    extra_mounts+=(-v "${PREBUILT_DIR}:/prebuilt:ro")
   fi
   docker run -d --name "$CONTAINER_NAME" \
     --ulimit memlock=-1:-1 \
@@ -145,6 +182,8 @@ ensure_container() {
     -e CCACHE_MAXSIZE=30G \
     -e CCACHE_COMPRESS=1 \
     -e CCACHE_COMPRESSLEVEL=1 \
+    -e CCACHE_NOHASHDIR=1 \
+    -e CCACHE_BASEDIR=/src \
     -e CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime \
     -e OSSFS_DEPS_CACHE_DIR=/deps_cache \
     -v "${REPO_ROOT}:/src" \
@@ -187,6 +226,8 @@ run_in_env() {
     export CCACHE_DIR
     export CCACHE_MAXSIZE=30G
     export CCACHE_COMPRESS=1
+    export CCACHE_NOHASHDIR=1
+    export CCACHE_BASEDIR="${REPO_ROOT}"
     export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime
     export OSSFS_DEPS_CACHE_DIR="$DEPS_CACHE_DIR"
     bash -c "$*"
@@ -203,6 +244,8 @@ run_in_env_with_swap() {
     export CCACHE_DIR
     export CCACHE_MAXSIZE=30G
     export CCACHE_COMPRESS=1
+    export CCACHE_NOHASHDIR=1
+    export CCACHE_BASEDIR="${REPO_ROOT}"
     export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime
     export OSSFS_DEPS_CACHE_DIR="$DEPS_CACHE_DIR"
     run_with_optional_swap bash -c "$*"
@@ -233,6 +276,173 @@ src_dir_for() {
   fi
 }
 
+seed_prebuilt_cache() {
+  mkdir -p "${PREBUILT_DIR}" "${DEPS_CACHE_DIR}"
+  local candidates=()
+  if [ -n "${SEED_FROM_PROFILE}" ]; then
+    candidates+=("${BUILD_ROOT}/${SEED_FROM_PROFILE}")
+  fi
+  for p in release fast-dev ultra-fast; do
+    local cand="${BUILD_ROOT}/${p}"
+    if [ -d "$cand" ] && [[ " ${candidates[*]} " != *" ${cand} "* ]]; then
+      candidates+=("$cand")
+    fi
+  done
+
+  if [ "${#candidates[@]}" -eq 0 ]; then
+    echo "ERROR: no existing build directories found under ${BUILD_ROOT}" >&2
+    exit 1
+  fi
+
+  local seeded=()
+  local d
+
+  # 1. openssl
+  for d in "${candidates[@]}"; do
+    if [ -f "${d}/openssl-build/lib/libssl.a" ] && [ -f "${d}/openssl-build/lib/libcrypto.a" ] && [ -d "${d}/openssl-build/include/openssl" ]; then
+      rm -rf "${PREBUILT_DIR}/openssl"
+      mkdir -p "${PREBUILT_DIR}/openssl/include" "${PREBUILT_DIR}/openssl/lib"
+      cp -a "${d}/openssl-build/include/openssl" "${PREBUILT_DIR}/openssl/include/"
+      cp -a "${d}/openssl-build/lib/libssl.a" "${d}/openssl-build/lib/libcrypto.a" "${PREBUILT_DIR}/openssl/lib/"
+      seeded+=("openssl(${d##*/})")
+      break
+    fi
+  done
+
+  # 2. gflags
+  for d in "${candidates[@]}"; do
+    if [ -f "${d}/gflags-prefix/src/gflags-build/lib/libgflags.a" ] && [ -d "${d}/gflags-prefix/src/gflags-build/include/gflags" ]; then
+      rm -rf "${PREBUILT_DIR}/gflags"
+      mkdir -p "${PREBUILT_DIR}/gflags/include" "${PREBUILT_DIR}/gflags/lib"
+      cp -a "${d}/gflags-prefix/src/gflags-build/include/gflags" "${PREBUILT_DIR}/gflags/include/"
+      cp -a "${d}/gflags-prefix/src/gflags-build/lib/libgflags.a" "${PREBUILT_DIR}/gflags/lib/"
+      seeded+=("gflags(${d##*/})")
+      break
+    fi
+  done
+
+  # 3. aio
+  for d in "${candidates[@]}"; do
+    if [ -f "${d}/aio-build/lib/libaio.a" ] && [ -f "${d}/aio-build/include/libaio.h" ]; then
+      rm -rf "${PREBUILT_DIR}/aio"
+      mkdir -p "${PREBUILT_DIR}/aio/include" "${PREBUILT_DIR}/aio/lib"
+      cp -a "${d}/aio-build/include/libaio.h" "${PREBUILT_DIR}/aio/include/"
+      cp -a "${d}/aio-build/lib/libaio.a" "${PREBUILT_DIR}/aio/lib/"
+      seeded+=("aio(${d##*/})")
+      break
+    fi
+  done
+
+  # 4. cityhash
+  for d in "${candidates[@]}"; do
+    if [ -f "${d}/cityhash-build/lib/libcityhash.a" ] && [ -f "${d}/cityhash-build/include/city.h" ]; then
+      rm -rf "${PREBUILT_DIR}/cityhash"
+      mkdir -p "${PREBUILT_DIR}/cityhash/include" "${PREBUILT_DIR}/cityhash/lib"
+      cp -a "${d}/cityhash-build/include/"* "${PREBUILT_DIR}/cityhash/include/"
+      cp -a "${d}/cityhash-build/lib/libcityhash.a" "${PREBUILT_DIR}/cityhash/lib/"
+      seeded+=("cityhash(${d##*/})")
+      break
+    fi
+  done
+
+  # 5. googletest
+  for d in "${candidates[@]}"; do
+    local gt_bld="${d}/googletest-prefix/src/googletest-build"
+    local gt_src="${d}/googletest-prefix/src/googletest"
+    if [ -f "${gt_bld}/lib/libgtest.a" ] && [ -f "${gt_bld}/lib/libgmock.a" ] \
+       && [ -d "${gt_src}/googletest/include/gtest" ] && [ -d "${gt_src}/googlemock/include/gmock" ]; then
+      rm -rf "${PREBUILT_DIR}/googletest"
+      mkdir -p "${PREBUILT_DIR}/googletest/include" "${PREBUILT_DIR}/googletest/lib"
+      cp -a "${gt_src}/googletest/include/gtest" "${PREBUILT_DIR}/googletest/include/"
+      cp -a "${gt_src}/googlemock/include/gmock" "${PREBUILT_DIR}/googletest/include/"
+      cp -a "${gt_bld}/lib/libgtest.a" "${gt_bld}/lib/libgmock.a" "${PREBUILT_DIR}/googletest/lib/"
+      seeded+=("googletest(${d##*/})")
+      break
+    fi
+  done
+
+  # 6. PhotonLibOS
+  local photon_ref
+  photon_ref="$(sed -n 's/^set(PHOTONLIBOS_REF[[:space:]]\+\([^[:space:]]\+\).*/\1/p' "${REPO_ROOT}/dependencies/CMakeLists.txt" | head -n1)"
+  photon_ref="${photon_ref:-v0.10.0}"
+  local align_patch="${REPO_ROOT}/dependencies/patches/photon_http_server_align.patch"
+  for d in "${candidates[@]}"; do
+    local ph_bld="${d}/PhotonLibOS-${photon_ref}-build"
+    local ph_src="${d}/PhotonLibOS-prefix/src/PhotonLibOS"
+    if [ -f "${ph_bld}/output/libphoton.a" ] && [ -f "${ph_bld}/include/photon/photon.h" ] && [ -f "${ph_src}/ecosystem/oss.cpp" ]; then
+      rm -rf "${PREBUILT_DIR}/photon"
+      mkdir -p "${PREBUILT_DIR}/photon/lib"
+      cp -a "${ph_bld}/include" "${PREBUILT_DIR}/photon/include"
+      cp -a "${ph_bld}/output/libphoton.a" "${PREBUILT_DIR}/photon/lib/libphoton.a"
+      cp -a "${ph_src}" "${PREBUILT_DIR}/photon/src"
+      printf '%s\n' "${photon_ref}" > "${PREBUILT_DIR}/photon/version.txt"
+      if [ -f "${align_patch}" ]; then
+        sha256sum "${align_patch}" | awk '{print $1}' > "${PREBUILT_DIR}/photon/http_align_patch.sha256"
+      fi
+      seeded+=("photon:${photon_ref}(${d##*/})")
+      break
+    fi
+  done
+
+  # 7. liburing-install & libfuse-master (co-locate liburing.so* into libfuse-master/lib for $ORIGIN RUNPATH)
+  for d in "${candidates[@]}"; do
+    if [ -d "${d}/liburing-install/lib" ] && ls "${d}/liburing-install/lib"/liburing.so* >/dev/null 2>&1; then
+      rm -rf "${PREBUILT_DIR}/liburing-install"
+      cp -a "${d}/liburing-install" "${PREBUILT_DIR}/liburing-install"
+      seeded+=("liburing(${d##*/})")
+      break
+    fi
+  done
+
+  for d in "${candidates[@]}"; do
+    if [ -f "${d}/libfuse-master/include/fuse3/fuse_lowlevel.h" ] && ls "${d}/libfuse-master/lib"/libfuse3.so* >/dev/null 2>&1; then
+      rm -rf "${PREBUILT_DIR}/libfuse-master"
+      cp -a "${d}/libfuse-master" "${PREBUILT_DIR}/libfuse-master"
+      seeded+=("libfuse(${d##*/})")
+      break
+    fi
+  done
+
+  if [ -d "${PREBUILT_DIR}/libfuse-master/lib" ] && [ -d "${PREBUILT_DIR}/liburing-install/lib" ]; then
+    cp -a "${PREBUILT_DIR}/liburing-install/lib"/liburing.so* "${PREBUILT_DIR}/libfuse-master/lib/" 2>/dev/null || true
+  fi
+
+  # Write ABI stamp using the actual compiler recorded in the seeded build's
+  # CMakeCache.txt (falling back to host g++) so CMake accurately validates ABI.
+  local host_arch cxx_bin cxx_major
+  host_arch="$(uname -m)"
+  cxx_bin=""
+  for d in "${candidates[@]}"; do
+    if [ -f "${d}/CMakeCache.txt" ]; then
+      cxx_bin="$(sed -n 's/^CMAKE_CXX_COMPILER:FILEPATH=//p' "${d}/CMakeCache.txt" | head -n1)"
+      if [ -n "${cxx_bin}" ] && [ -x "${cxx_bin}" ]; then
+        break
+      fi
+      cxx_bin=""
+    fi
+  done
+  if [ -n "${cxx_bin}" ]; then
+    cxx_major="$("${cxx_bin}" -dumpversion 2>/dev/null | cut -d. -f1 || true)"
+  else
+    cxx_major="$(g++ -dumpversion 2>/dev/null | cut -d. -f1 || true)"
+  fi
+  {
+    printf 'arch=%s\n' "${host_arch}"
+    if [ -n "${cxx_major}" ]; then
+      printf 'cxx_major=%s\n' "${cxx_major}"
+    fi
+    printf 'seeded_at=%s\n' "$(date -Is)"
+  } > "${PREBUILT_DIR}/.abi_stamp"
+
+  echo "[fast_build] Seeded prebuilt cache in ${PREBUILT_DIR}:"
+  if [ "${#seeded[@]}" -gt 0 ]; then
+    printf '  - %s\n' "${seeded[@]}"
+  else
+    echo "  (nothing found to seed from: ${candidates[*]})"
+  fi
+  du -sh "${PREBUILT_DIR}"/* 2>/dev/null || true
+}
+
 # Parse global leading flags (optional) before or after subcommand.
 SUBCMD="${1:-help}"
 if [ $# -gt 0 ]; then shift; fi
@@ -243,6 +453,14 @@ if [ "$SUBCMD" = "swap" ]; then
     exit 1
   fi
   exec "${SWAP_SCRIPT}" "$@"
+fi
+
+if [ "$SUBCMD" = "deploy" ]; then
+  if [ ! -x "${DEPLOY_SCRIPT}" ]; then
+    echo "ERROR: deploy helper not found or not executable: ${DEPLOY_SCRIPT}" >&2
+    exit 1
+  fi
+  exec "${DEPLOY_SCRIPT}" "$@"
 fi
 
 ARGS=()
@@ -257,6 +475,16 @@ while [ $# -gt 0 ]; do
     --tsan) PROFILE="tsan" ;;
     --pch) ENABLE_PCH="ON" ;;
     --no-pch) ENABLE_PCH="OFF" ;;
+    --prebuilt) USE_PREBUILT=1 ;;
+    --no-prebuilt) USE_PREBUILT=0 ;;
+    --compact-debug) COMPACT_DEBUG="ON" ;;
+    --full-debug) COMPACT_DEBUG="OFF" ;;
+    --glibc236) GLIBC_COMPAT_236="ON" ;;
+    --no-glibc236) GLIBC_COMPAT_236="OFF" ;;
+    --from-profile)
+      shift
+      SEED_FROM_PROFILE="${1:?--from-profile requires a profile name}"
+      ;;
     --swap) SWAP_ENABLED=1 ;;
     --no-swap) SWAP_ENABLED=0 ;;
     --swap-config)
@@ -318,18 +546,34 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+if [ "$SUBCMD" = "seed-prebuilt" ]; then
+  seed_prebuilt_cache
+  exit 0
+fi
+
 EFF_MODE="$(detect_mode)"
 BDIR="$(build_dir_for "$EFF_MODE" "$PROFILE")"
 SDIR="$(src_dir_for "$EFF_MODE")"
 
 case "$SUBCMD" in
   configure)
+    EFF_COMPACT_DEBUG="$COMPACT_DEBUG"
+    if [ "$EFF_COMPACT_DEBUG" = "auto" ]; then
+      if [ "$PROFILE" = "release" ]; then
+        EFF_COMPACT_DEBUG="ON"
+      else
+        EFF_COMPACT_DEBUG="OFF"
+      fi
+    fi
+
     CMAKE_FLAGS=(
       -G Ninja
       -DENABLE_TESTING=ON
       -DENABLE_CCACHE=ON
       -DOSSFS_LINKER=auto
       -DENABLE_PCH="${ENABLE_PCH}"
+      -DOSSFS_COMPACT_DEBUG="${EFF_COMPACT_DEBUG}"
+      -DOSSFS_GLIBC_COMPAT_236="${GLIBC_COMPAT_236}"
       -DOSSFS_TEST_SHARDS="${TEST_SHARDS}"
     )
     case "$PROFILE" in
@@ -356,23 +600,36 @@ case "$SUBCMD" in
 
     if [ "$EFF_MODE" = "docker" ]; then
       CMAKE_FLAGS+=(-DOSSFS_DEPS_CACHE_DIR=/deps_cache)
-      if [ -d "$PREBUILT_DIR/libfuse-master" ]; then
-        CMAKE_FLAGS+=(-DOSSFS_LIBFUSE_PREFIX=/prebuilt/libfuse-master)
-      fi
-      if [ -d "$PREBUILT_DIR/curl_pfx" ]; then
-        CMAKE_FLAGS+=(-DOSSFS_CURL_PREFIX=/prebuilt/curl_pfx)
+      if [ "$USE_PREBUILT" = "1" ] && [ -d "$PREBUILT_DIR" ]; then
+        CMAKE_FLAGS+=(-DOSSFS_PREBUILT_DEPS_DIR=/prebuilt)
+      else
+        CMAKE_FLAGS+=(-DOSSFS_PREBUILT_DEPS_DIR="")
       fi
     else
       CMAKE_FLAGS+=(-DOSSFS_DEPS_CACHE_DIR="${DEPS_CACHE_DIR}")
-      if [ -d "$PREBUILT_DIR/libfuse-master" ]; then
-        CMAKE_FLAGS+=(-DOSSFS_LIBFUSE_PREFIX="${PREBUILT_DIR}/libfuse-master")
+      if [ "$USE_PREBUILT" = "1" ] && [ -d "$PREBUILT_DIR" ]; then
+        CMAKE_FLAGS+=(-DOSSFS_PREBUILT_DEPS_DIR="${PREBUILT_DIR}")
+      else
+        CMAKE_FLAGS+=(-DOSSFS_PREBUILT_DEPS_DIR="")
       fi
-      if [ -d "$PREBUILT_DIR/curl_pfx" ]; then
-        CMAKE_FLAGS+=(-DOSSFS_CURL_PREFIX="${PREBUILT_DIR}/curl_pfx")
+      # Match prebuilt archive compiler major version (e.g. gcc-13/g++-13 on
+      # Debian 13 where default g++ is 14) unless caller explicitly set CC/CXX
+      # or passed -DCMAKE_CXX_COMPILER=... in extra args.
+      if [ -z "${CC:-}" ] && [ -z "${CXX:-}" ] && [[ " ${ARGS[*]:-} " != *"CMAKE_CXX_COMPILER"* ]]; then
+        WANT_GCC_MAJOR=""
+        if [ "$USE_PREBUILT" = "1" ] && [ -f "${PREBUILT_DIR}/.abi_stamp" ]; then
+          WANT_GCC_MAJOR="$(sed -n 's/^cxx_major=//p' "${PREBUILT_DIR}/.abi_stamp" | head -n1 || true)"
+        fi
+        if [ -n "${WANT_GCC_MAJOR}" ] && command -v "gcc-${WANT_GCC_MAJOR}" >/dev/null 2>&1 && command -v "g++-${WANT_GCC_MAJOR}" >/dev/null 2>&1; then
+          CMAKE_FLAGS+=(
+            "-DCMAKE_C_COMPILER=$(command -v "gcc-${WANT_GCC_MAJOR}")"
+            "-DCMAKE_CXX_COMPILER=$(command -v "g++-${WANT_GCC_MAJOR}")"
+          )
+        fi
       fi
     fi
 
-    echo "[fast_build] mode=${EFF_MODE} profile=${PROFILE} shards=${TEST_SHARDS} pch=${ENABLE_PCH} bdir=${BDIR}"
+    echo "[fast_build] mode=${EFF_MODE} profile=${PROFILE} jobs=${BUILD_JOBS} ram=${MEM_MIB}MiB shards=${TEST_SHARDS} pch=${ENABLE_PCH} compact_debug=${EFF_COMPACT_DEBUG} glibc236=${GLIBC_COMPAT_236} prebuilt=${USE_PREBUILT} bdir=${BDIR}"
     run_in_env "$EFF_MODE" "set -e; mkdir -p '${BDIR}'; cd '${BDIR}'; cmake ${CMAKE_FLAGS[*]} ${ARGS[*]:-} '${SDIR}'"
     ;;
 
@@ -385,17 +642,25 @@ case "$SUBCMD" in
     for f in "${ARGS[@]}"; do
       rel="${f#${REPO_ROOT}/}"
       rel="${rel#./}"
-      case "$rel" in
-        src/main.cpp|src/options.cpp|src/fuse_adapter_ll.cpp)
-          TARGETS+=("CMakeFiles/ossfs2.dir/${rel}.o")
-          ;;
-        src/*/test/*.cpp|src/oss/clouddrive/test/*.cpp|src/test/*.cpp)
-          TARGETS+=("CMakeFiles/ossfs2-test.dir/${rel}.o")
-          ;;
-        *)
-          TARGETS+=("CMakeFiles/ossfs2_common.dir/${rel}.o")
-          ;;
-      esac
+      matched=""
+      if [ "$EFF_MODE" = "native" ] && [ -f "${BDIR}/build.ninja" ]; then
+        matched="$(grep -oE "CMakeFiles/[^[:space:]:]+\\.dir/${rel}\\.o" "${BDIR}/build.ninja" | head -n1 || true)"
+      fi
+      if [ -n "$matched" ]; then
+        TARGETS+=("$matched")
+      else
+        case "$rel" in
+          src/main.cpp|src/options.cpp|src/fuse_adapter_ll.cpp)
+            TARGETS+=("CMakeFiles/ossfs2.dir/${rel}.o")
+            ;;
+          src/*/test/*.cpp|src/oss/clouddrive/test/*.cpp|src/test/*.cpp)
+            TARGETS+=("CMakeFiles/ossfs2-test.dir/${rel}.o")
+            ;;
+          *)
+            TARGETS+=("CMakeFiles/ossfs2_common.dir/${rel}.o")
+            ;;
+        esac
+      fi
     done
     echo "[fast_build] L1 single-TU compile (${EFF_MODE}/${PROFILE}, -j${BUILD_JOBS}, swap=${SWAP_ENABLED}): ${TARGETS[*]}"
     run_in_env_with_swap "$EFF_MODE" "set -e; cd '${BDIR}'; ninja -j${BUILD_JOBS} ${TARGETS[*]}"
@@ -405,8 +670,18 @@ case "$SUBCMD" in
     if [ "${#ARGS[@]}" -eq 0 ]; then
       ARGS=(ossfs2 ossfs2-test curl_dns_probe)
     fi
-    echo "[fast_build] Building (${EFF_MODE}/${PROFILE}, -j${BUILD_JOBS}, swap=${SWAP_ENABLED}): ${ARGS[*]}"
+    echo "[fast_build] Building (${EFF_MODE}/${PROFILE}, -j${BUILD_JOBS}, ram=${MEM_MIB}MiB, swap=${SWAP_ENABLED}): ${ARGS[*]}"
     run_in_env_with_swap "$EFF_MODE" "set -e; cd '${BDIR}'; ninja -j${BUILD_JOBS} ${ARGS[*]}"
+    ;;
+
+  test-clouddrive)
+    FILTER="${ARGS[0]:-}"
+    echo "[fast_build] Building & running modular CloudDrive tests (${EFF_MODE}/${PROFILE}, -j${BUILD_JOBS}, swap=${SWAP_ENABLED})"
+    if [ -n "$FILTER" ]; then
+      run_in_env_with_swap "$EFF_MODE" "set -e; cd '${BDIR}'; ninja -j${BUILD_JOBS} ossfs2-test-clouddrive && ./ossfs2-test-clouddrive --config_file=/dev/null --gtest_brief=1 --gtest_filter='${FILTER}'"
+    else
+      run_in_env_with_swap "$EFF_MODE" "set -e; cd '${BDIR}'; ninja -j${BUILD_JOBS} ossfs2-test-clouddrive && ./ossfs2-test-clouddrive --config_file=/dev/null --gtest_brief=1"
+    fi
     ;;
 
   deps-fanout)
@@ -447,7 +722,7 @@ PY"
     if [ "${#ARGS[@]}" -gt 0 ]; then
       FILTER="${ARGS[0]}"
       echo "[fast_build] L2 targeted GTest (${EFF_MODE}/${PROFILE}, swap=${SWAP_ENABLED}): --gtest_filter=${FILTER}"
-      run_in_env_with_swap "$EFF_MODE" "set -e; cd '${BDIR}'; ./ossfs2-test --gtest_brief=1 --gtest_filter='${FILTER}'"
+      run_in_env_with_swap "$EFF_MODE" "set -e; cd '${BDIR}'; cfg=''; [ -r /etc/ossfs2-gtest.conf ] || cfg='--config_file=/dev/null'; ./ossfs2-test \${cfg} --gtest_brief=1 --gtest_filter='${FILTER}'"
     else
       echo "[fast_build] L3 parallel sharded CTest (${EFF_MODE}/${PROFILE}, -j${TEST_SHARDS}, swap=${SWAP_ENABLED})"
       run_in_env_with_swap "$EFF_MODE" "set -e; cd '${BDIR}'; ctest --output-on-failure -j${TEST_SHARDS}"

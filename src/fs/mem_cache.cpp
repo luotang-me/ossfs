@@ -19,6 +19,7 @@
 #include <photon/common/alog-stdstring.h>
 #include <photon/thread/thread.h>
 
+#include <algorithm>
 #include <bitset>
 #include <limits>
 

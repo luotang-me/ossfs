@@ -34,12 +34,38 @@ option(OSSFS_FAST_DEV_BUILD
   "Fast local dev build (-O1 -g1 on ossfs2_common/ossfs2, shrinks static archive ~4x; disabled on packaging/SEPARATE_DEBUG_SYMBOLS)" OFF)
 option(OSSFS_ULTRA_FAST_BUILD
   "Ultra-fast local dev build (-O0 -g0; disabled on packaging/SEPARATE_DEBUG_SYMBOLS/sanitizers)" OFF)
+option(OSSFS_COMPACT_DEBUG
+  "Use -g1 line-table debug info on RelWithDebInfo release builds (lower compile RAM and binary size; keeps stack trace file:line; disabled on packaging/SEPARATE_DEBUG_SYMBOLS)" OFF)
+option(OSSFS_GLIBC_COMPAT_236
+  "Wrap glibc 2.38+ __isoc23_* symbols so binaries built on glibc 2.38+ run on glibc 2.36 hosts" OFF)
 option(ENABLE_PCH
   "Enable CMake target_precompile_headers for ossfs2_common, ossfs2, and ossfs2-test" OFF)
 set(OSSFS_LINKER "auto" CACHE STRING
   "Linker selection: auto (mold > lld > gold > bfd) | mold | lld | gold | bfd")
 set(OSSFS_DEPS_CACHE_DIR "$ENV{OSSFS_DEPS_CACHE_DIR}" CACHE PATH
   "Optional local cache directory containing pinned dependency tarballs for offline builds")
+set(OSSFS_PREBUILT_DEPS_DIR "" CACHE PATH
+  "Optional local directory containing prebuilt third-party dependency prefixes (openssl, photon, gflags, aio, cityhash, googletest, libfuse-master, liburing-install, curl_pfx)")
+set(OSSFS_OPENSSL_PREFIX "" CACHE PATH
+  "Optional prebuilt static OpenSSL prefix containing include/openssl and lib/lib{ssl,crypto}.a")
+set(OSSFS_GFLAGS_PREFIX "" CACHE PATH
+  "Optional prebuilt static gflags prefix containing include/gflags and lib/libgflags.a")
+set(OSSFS_AIO_PREFIX "" CACHE PATH
+  "Optional prebuilt static libaio prefix containing include/libaio.h and lib/libaio.a")
+set(OSSFS_CITYHASH_PREFIX "" CACHE PATH
+  "Optional prebuilt static cityhash prefix containing include/city.h and lib/libcityhash.a")
+set(OSSFS_GTEST_PREFIX "" CACHE PATH
+  "Optional prebuilt static GoogleTest prefix containing include/{gtest,gmock} and lib/lib{gtest,gmock}.a")
+set(OSSFS_PHOTON_PREFIX "" CACHE PATH
+  "Optional prebuilt PhotonLibOS prefix containing include/, lib/libphoton.a, and src/")
+set(OSSFS_LIBURING_PREFIX "" CACHE PATH
+  "Optional prebuilt liburing prefix paired with OSSFS_LIBFUSE_PREFIX")
+set(OSSFS_EXTPROJ_JOBS "0" CACHE STRING
+  "Max parallel jobs for ExternalProject sub-builds (0 = auto based on CPU count and host RAM)")
+set(OSSFS_HEAVY_COMPILE_JOBS "auto" CACHE STRING
+  "Ninja job pool depth for memory-heavy C++ translation units (auto | 0=unlimited | N)")
+set(OSSFS_LINK_JOBS "auto" CACHE STRING
+  "Ninja job pool depth for heavy executable links (auto | 0=unlimited | N)")
 set(OSSFS_TEST_SHARDS "4" CACHE STRING
   "Number of parallel CTest GTest shards (e.g. 4 or 8)")
 
@@ -95,11 +121,74 @@ ProcessorCount(_OSSFS_NPROC)
 if (NOT _OSSFS_NPROC OR _OSSFS_NPROC LESS 1)
   set(_OSSFS_NPROC 4)
 endif()
-if (_OSSFS_NPROC GREATER 32)
-  set(_OSSFS_EXTPROJ_JOBS 32)
-else()
-  set(_OSSFS_EXTPROJ_JOBS ${_OSSFS_NPROC})
+
+# Detect host physical RAM (MiB) from /proc/meminfo so low-RAM hosts (<=10 GiB)
+# do not thrash swap by compiling multiple multi-GiB translation units or
+# linking multiple large binaries concurrently.
+set(_OSSFS_MEM_MIB 32768)
+if (EXISTS "/proc/meminfo")
+  file(STRINGS "/proc/meminfo" _ossfs_meminfo_lines REGEX "^MemTotal:[ \t]+[0-9]+[ \t]+kB$")
+  if (_ossfs_meminfo_lines)
+    list(GET _ossfs_meminfo_lines 0 _ossfs_memtotal_line)
+    if (_ossfs_memtotal_line MATCHES "^MemTotal:[ \t]+([0-9]+)[ \t]+kB$")
+      math(EXPR _OSSFS_MEM_MIB "${CMAKE_MATCH_1} / 1024")
+    endif()
+  endif()
 endif()
+
+if (OSSFS_EXTPROJ_JOBS AND NOT OSSFS_EXTPROJ_JOBS STREQUAL "0")
+  set(_OSSFS_EXTPROJ_JOBS "${OSSFS_EXTPROJ_JOBS}")
+else()
+  if (_OSSFS_NPROC GREATER 32)
+    set(_OSSFS_EXTPROJ_JOBS 32)
+  else()
+    set(_OSSFS_EXTPROJ_JOBS ${_OSSFS_NPROC})
+  endif()
+  if (_OSSFS_MEM_MIB LESS_EQUAL 10240 AND _OSSFS_EXTPROJ_JOBS GREATER 2)
+    set(_OSSFS_EXTPROJ_JOBS 2)
+  elseif (_OSSFS_MEM_MIB LESS_EQUAL 16384 AND _OSSFS_EXTPROJ_JOBS GREATER 4)
+    set(_OSSFS_EXTPROJ_JOBS 4)
+  endif()
+endif()
+
+set(_OSSFS_HEAVY_POOL_DEPTH 0)
+if (OSSFS_HEAVY_COMPILE_JOBS STREQUAL "auto")
+  if (_OSSFS_MEM_MIB LESS_EQUAL 10240)
+    set(_OSSFS_HEAVY_POOL_DEPTH 1)
+  elseif (_OSSFS_MEM_MIB LESS_EQUAL 20480)
+    set(_OSSFS_HEAVY_POOL_DEPTH 2)
+  elseif (_OSSFS_MEM_MIB LESS_EQUAL 32768)
+    set(_OSSFS_HEAVY_POOL_DEPTH 4)
+  endif()
+elseif (OSSFS_HEAVY_COMPILE_JOBS MATCHES "^[0-9]+$")
+  set(_OSSFS_HEAVY_POOL_DEPTH "${OSSFS_HEAVY_COMPILE_JOBS}")
+endif()
+
+set(_OSSFS_LINK_POOL_DEPTH 0)
+if (OSSFS_LINK_JOBS STREQUAL "auto")
+  if (_OSSFS_MEM_MIB LESS_EQUAL 16384)
+    set(_OSSFS_LINK_POOL_DEPTH 1)
+  elseif (_OSSFS_MEM_MIB LESS_EQUAL 32768)
+    set(_OSSFS_LINK_POOL_DEPTH 2)
+  endif()
+elseif (OSSFS_LINK_JOBS MATCHES "^[0-9]+$")
+  set(_OSSFS_LINK_POOL_DEPTH "${OSSFS_LINK_JOBS}")
+endif()
+
+set(_OSSFS_USE_HEAVY_POOL FALSE)
+set(_OSSFS_USE_LINK_POOL FALSE)
+if (CMAKE_GENERATOR STREQUAL "Ninja")
+  if (_OSSFS_HEAVY_POOL_DEPTH GREATER 0)
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS "heavy_compile=${_OSSFS_HEAVY_POOL_DEPTH}")
+    set(_OSSFS_USE_HEAVY_POOL TRUE)
+  endif()
+  if (_OSSFS_LINK_POOL_DEPTH GREATER 0)
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS "link_pool=${_OSSFS_LINK_POOL_DEPTH}")
+    set(_OSSFS_USE_LINK_POOL TRUE)
+  endif()
+endif()
+message(STATUS
+  "Host resources: ${_OSSFS_NPROC} CPUs, ~${_OSSFS_MEM_MIB} MiB RAM -> extproj_jobs=${_OSSFS_EXTPROJ_JOBS}, heavy_compile_pool=${_OSSFS_HEAVY_POOL_DEPTH}, link_pool=${_OSSFS_LINK_POOL_DEPTH}")
 
 if (NOT CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 9)
   message(FATAL_ERROR "need gcc version >= 9.0" )
@@ -206,8 +295,94 @@ if (NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif ()
 
+option(OSSFS_USE_SYSTEM_OPENSSL
+  "Use system shared OpenSSL instead of bundled OpenSSL 3.5.10 LTS (with kTLS)" OFF)
 set(OSSFS_LIBFUSE_PREFIX "" CACHE PATH
   "Optional custom libfuse3 installation prefix (overrides default libfuse master build)")
+set(OSSFS_CURL_PREFIX "" CACHE PATH
+  "Optional custom libcurl installation prefix (e.g. HTTP/3-enabled /opt/curl-h3)")
+
+# Resolve optional prebuilt dependency prefixes from OSSFS_PREBUILT_DEPS_DIR
+# before add_subdirectory(dependencies) so libfuse/liburing can also be skipped.
+set(_OSSFS_PREBUILT_STATIC_SAFE TRUE)
+if (ENABLE_ASAN OR ENABLE_TSAN OR ENABLE_UBSAN OR ENABLE_COVERAGE OR ENABLE_LTO OR CMAKE_BUILD_TYPE STREQUAL "Debug")
+  set(_OSSFS_PREBUILT_STATIC_SAFE FALSE)
+endif()
+
+if (OSSFS_PREBUILT_DEPS_DIR AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}")
+  ossfs_guard_cached_dir("OSSFS_PREBUILT_DEPS_DIR" "${OSSFS_PREBUILT_DEPS_DIR}" "" "${CMAKE_BINARY_DIR}")
+  # Optional ABI stamp guard: avoid reusing static archives across arch or GCC major upgrades.
+  set(_OSSFS_PREBUILT_ABI_OK TRUE)
+  set(_OSSFS_PREBUILT_STAMP "${OSSFS_PREBUILT_DEPS_DIR}/.abi_stamp")
+  if (EXISTS "${_OSSFS_PREBUILT_STAMP}")
+    file(STRINGS "${_OSSFS_PREBUILT_STAMP}" _ossfs_stamp_lines)
+    set(_stamp_arch "")
+    set(_stamp_cxx_major "")
+    foreach(_sline IN LISTS _ossfs_stamp_lines)
+      if (_sline MATCHES "^arch=(.+)$")
+        set(_stamp_arch "${CMAKE_MATCH_1}")
+      elseif (_sline MATCHES "^cxx_major=([0-9]+)$")
+        set(_stamp_cxx_major "${CMAKE_MATCH_1}")
+      endif()
+    endforeach()
+    string(REGEX MATCH "^[0-9]+" _ossfs_cxx_major "${CMAKE_CXX_COMPILER_VERSION}")
+    if (_stamp_arch AND NOT _stamp_arch STREQUAL "${ARCH}")
+      message(WARNING
+        "Ignoring static prebuilt deps in ${OSSFS_PREBUILT_DEPS_DIR}: arch mismatch (${_stamp_arch} vs ${ARCH})")
+      set(_OSSFS_PREBUILT_ABI_OK FALSE)
+    elseif (_stamp_cxx_major AND _ossfs_cxx_major AND NOT _stamp_cxx_major STREQUAL "${_ossfs_cxx_major}")
+      message(WARNING
+        "Ignoring static prebuilt deps in ${OSSFS_PREBUILT_DEPS_DIR}: compiler major mismatch (gcc ${_stamp_cxx_major} vs ${_ossfs_cxx_major})")
+      set(_OSSFS_PREBUILT_ABI_OK FALSE)
+    endif()
+  endif()
+
+  if (NOT OSSFS_LIBFUSE_PREFIX AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/libfuse-master/include/fuse3/fuse_lowlevel.h")
+    set(OSSFS_LIBFUSE_PREFIX "${OSSFS_PREBUILT_DEPS_DIR}/libfuse-master")
+  endif()
+  if (NOT OSSFS_LIBURING_PREFIX AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/liburing-install/lib")
+    set(OSSFS_LIBURING_PREFIX "${OSSFS_PREBUILT_DEPS_DIR}/liburing-install")
+  endif()
+  if (NOT OSSFS_CURL_PREFIX AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/curl_pfx/include/curl/curl.h")
+    set(OSSFS_CURL_PREFIX "${OSSFS_PREBUILT_DEPS_DIR}/curl_pfx")
+  endif()
+
+  if (_OSSFS_PREBUILT_STATIC_SAFE AND _OSSFS_PREBUILT_ABI_OK)
+    if (NOT OSSFS_OPENSSL_PREFIX AND NOT OSSFS_USE_SYSTEM_OPENSSL
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/openssl/lib/libssl.a"
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/openssl/lib/libcrypto.a"
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/openssl/include/openssl/ssl.h")
+      set(OSSFS_OPENSSL_PREFIX "${OSSFS_PREBUILT_DEPS_DIR}/openssl")
+    endif()
+    if (NOT OSSFS_GFLAGS_PREFIX
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/gflags/lib/libgflags.a"
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/gflags/include/gflags/gflags.h")
+      set(OSSFS_GFLAGS_PREFIX "${OSSFS_PREBUILT_DEPS_DIR}/gflags")
+    endif()
+    if (NOT OSSFS_AIO_PREFIX
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/aio/lib/libaio.a"
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/aio/include/libaio.h")
+      set(OSSFS_AIO_PREFIX "${OSSFS_PREBUILT_DEPS_DIR}/aio")
+    endif()
+    if (NOT OSSFS_CITYHASH_PREFIX
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/cityhash/lib/libcityhash.a"
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/cityhash/include/city.h")
+      set(OSSFS_CITYHASH_PREFIX "${OSSFS_PREBUILT_DEPS_DIR}/cityhash")
+    endif()
+    if (ENABLE_TESTING AND NOT OSSFS_GTEST_PREFIX
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/googletest/lib/libgtest.a"
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/googletest/lib/libgmock.a"
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/googletest/include/gtest/gtest.h")
+      set(OSSFS_GTEST_PREFIX "${OSSFS_PREBUILT_DEPS_DIR}/googletest")
+    endif()
+    if (NOT OSSFS_PHOTON_PREFIX
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/photon/lib/libphoton.a"
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/photon/include/photon/photon.h"
+        AND EXISTS "${OSSFS_PREBUILT_DEPS_DIR}/photon/src/ecosystem/oss.cpp")
+      set(OSSFS_PHOTON_PREFIX "${OSSFS_PREBUILT_DEPS_DIR}/photon")
+    endif()
+  endif()
+endif()
 
 add_subdirectory(dependencies)
 
@@ -258,15 +433,76 @@ if (ENABLE_TESTING)
   list(APPEND deps googletest)
 endif ()
 
-option(OSSFS_USE_SYSTEM_OPENSSL
-  "Use system shared OpenSSL instead of bundled OpenSSL 3.5.10 LTS (with kTLS)" OFF)
-
 if (OSSFS_USE_SYSTEM_OPENSSL)
   set(OPENSSL_SOURCE "")
 endif ()
 
 FOREACH (dep ${deps})
   string(TOUPPER ${dep} DEP)
+  set(_prebuilt_handled FALSE)
+  if (dep STREQUAL "openssl" AND OSSFS_OPENSSL_PREFIX AND NOT OSSFS_USE_SYSTEM_OPENSSL)
+    ossfs_guard_cached_dir("OSSFS_OPENSSL_PREFIX" "${OSSFS_OPENSSL_PREFIX}" "" "${CMAKE_BINARY_DIR}")
+    if (NOT EXISTS "${OSSFS_OPENSSL_PREFIX}/include/openssl/ssl.h"
+        OR NOT EXISTS "${OSSFS_OPENSSL_PREFIX}/lib/libssl.a"
+        OR NOT EXISTS "${OSSFS_OPENSSL_PREFIX}/lib/libcrypto.a")
+      message(FATAL_ERROR "OSSFS_OPENSSL_PREFIX=${OSSFS_OPENSSL_PREFIX} is missing include/openssl/ssl.h or lib/lib{ssl,crypto}.a")
+    endif()
+    set(OPENSSL_ROOT_DIR "${OSSFS_OPENSSL_PREFIX}")
+    set(OPENSSL_INCLUDE_DIRS "${OSSFS_OPENSSL_PREFIX}/include")
+    set(OPENSSL_SSL_LIBRARY "${OSSFS_OPENSSL_PREFIX}/lib/libssl.a")
+    set(OPENSSL_CRYPTO_LIBRARY "${OSSFS_OPENSSL_PREFIX}/lib/libcrypto.a")
+    set(OPENSSL_LIBRARIES "${OPENSSL_SSL_LIBRARY}" "${OPENSSL_CRYPTO_LIBRARY}")
+    message(STATUS "Using prebuilt openssl from OSSFS_OPENSSL_PREFIX=${OSSFS_OPENSSL_PREFIX}")
+    set(_prebuilt_handled TRUE)
+  elseif (dep STREQUAL "gflags" AND OSSFS_GFLAGS_PREFIX)
+    ossfs_guard_cached_dir("OSSFS_GFLAGS_PREFIX" "${OSSFS_GFLAGS_PREFIX}" "" "${CMAKE_BINARY_DIR}")
+    set(_gflags_lib "${OSSFS_GFLAGS_PREFIX}/lib/libgflags.a")
+    if (CMAKE_BUILD_TYPE STREQUAL "Debug" AND EXISTS "${OSSFS_GFLAGS_PREFIX}/lib/libgflags_debug.a")
+      set(_gflags_lib "${OSSFS_GFLAGS_PREFIX}/lib/libgflags_debug.a")
+    endif()
+    if (NOT EXISTS "${OSSFS_GFLAGS_PREFIX}/include/gflags/gflags.h" OR NOT EXISTS "${_gflags_lib}")
+      message(FATAL_ERROR "OSSFS_GFLAGS_PREFIX=${OSSFS_GFLAGS_PREFIX} is missing include/gflags/gflags.h or ${_gflags_lib}")
+    endif()
+    set(GFLAGS_INCLUDE_DIRS "${OSSFS_GFLAGS_PREFIX}/include")
+    set(GFLAGS_LIBRARIES "${_gflags_lib}")
+    message(STATUS "Using prebuilt gflags from OSSFS_GFLAGS_PREFIX=${OSSFS_GFLAGS_PREFIX}")
+    set(_prebuilt_handled TRUE)
+  elseif (dep STREQUAL "aio" AND OSSFS_AIO_PREFIX)
+    ossfs_guard_cached_dir("OSSFS_AIO_PREFIX" "${OSSFS_AIO_PREFIX}" "" "${CMAKE_BINARY_DIR}")
+    if (NOT EXISTS "${OSSFS_AIO_PREFIX}/include/libaio.h" OR NOT EXISTS "${OSSFS_AIO_PREFIX}/lib/libaio.a")
+      message(FATAL_ERROR "OSSFS_AIO_PREFIX=${OSSFS_AIO_PREFIX} is missing include/libaio.h or lib/libaio.a")
+    endif()
+    set(AIO_INCLUDE_DIRS "${OSSFS_AIO_PREFIX}/include")
+    set(AIO_LIBRARIES "${OSSFS_AIO_PREFIX}/lib/libaio.a")
+    message(STATUS "Using prebuilt aio from OSSFS_AIO_PREFIX=${OSSFS_AIO_PREFIX}")
+    set(_prebuilt_handled TRUE)
+  elseif (dep STREQUAL "cityhash" AND OSSFS_CITYHASH_PREFIX)
+    ossfs_guard_cached_dir("OSSFS_CITYHASH_PREFIX" "${OSSFS_CITYHASH_PREFIX}" "" "${CMAKE_BINARY_DIR}")
+    if (NOT EXISTS "${OSSFS_CITYHASH_PREFIX}/include/city.h" OR NOT EXISTS "${OSSFS_CITYHASH_PREFIX}/lib/libcityhash.a")
+      message(FATAL_ERROR "OSSFS_CITYHASH_PREFIX=${OSSFS_CITYHASH_PREFIX} is missing include/city.h or lib/libcityhash.a")
+    endif()
+    set(CITYHASH_INCLUDE_DIRS "${OSSFS_CITYHASH_PREFIX}/include")
+    set(CITYHASH_LIBRARIES "${OSSFS_CITYHASH_PREFIX}/lib/libcityhash.a")
+    message(STATUS "Using prebuilt cityhash from OSSFS_CITYHASH_PREFIX=${OSSFS_CITYHASH_PREFIX}")
+    set(_prebuilt_handled TRUE)
+  elseif (dep STREQUAL "googletest" AND OSSFS_GTEST_PREFIX)
+    ossfs_guard_cached_dir("OSSFS_GTEST_PREFIX" "${OSSFS_GTEST_PREFIX}" "" "${CMAKE_BINARY_DIR}")
+    if (NOT EXISTS "${OSSFS_GTEST_PREFIX}/include/gtest/gtest.h"
+        OR NOT EXISTS "${OSSFS_GTEST_PREFIX}/include/gmock/gmock.h"
+        OR NOT EXISTS "${OSSFS_GTEST_PREFIX}/lib/libgtest.a"
+        OR NOT EXISTS "${OSSFS_GTEST_PREFIX}/lib/libgmock.a")
+      message(FATAL_ERROR "OSSFS_GTEST_PREFIX=${OSSFS_GTEST_PREFIX} is missing include/{gtest,gmock} or lib/lib{gtest,gmock}.a")
+    endif()
+    set(GOOGLETEST_INCLUDE_DIRS "${OSSFS_GTEST_PREFIX}/include")
+    set(GOOGLETEST_LIBRARIES "${OSSFS_GTEST_PREFIX}/lib/libgmock.a" "${OSSFS_GTEST_PREFIX}/lib/libgtest.a")
+    message(STATUS "Using prebuilt googletest from OSSFS_GTEST_PREFIX=${OSSFS_GTEST_PREFIX}")
+    set(_prebuilt_handled TRUE)
+  endif()
+
+  if (_prebuilt_handled)
+    continue()
+  endif()
+
   set(source_url "${${DEP}_SOURCE}")
   if (NOT source_url STREQUAL "")
     message(STATUS "Will build ${dep} from source")
@@ -278,99 +514,155 @@ FOREACH (dep ${deps})
   endif ()
 endforeach ()
 
-# Build PhotonLibOS v0.10.0 from source against the exact resolved OpenSSL and
+# Build or reuse PhotonLibOS v0.10.0 against the exact resolved OpenSSL and
 # libaio so both x86_64 and aarch64 share a consistent OpenSSL 3.5+ ABI.
-if (DEFINED OPENSSL_SSL_LIBRARY AND DEFINED OPENSSL_CRYPTO_LIBRARY)
-  set(_PHOTON_OPENSSL_SSL_LIB "${OPENSSL_SSL_LIBRARY}")
-  set(_PHOTON_OPENSSL_CRYPTO_LIB "${OPENSSL_CRYPTO_LIBRARY}")
-else()
-  list(GET OPENSSL_LIBRARIES 0 _PHOTON_OPENSSL_SSL_LIB)
-  list(GET OPENSSL_LIBRARIES 1 _PHOTON_OPENSSL_CRYPTO_LIB)
-endif()
-
-set(PHOTON_SRC_BUILD_DIR "${CMAKE_BINARY_DIR}/PhotonLibOS-${PHOTONLIBOS_REF}-build")
-set(_PHOTON_DEPS)
-if (TARGET openssl)
-  list(APPEND _PHOTON_DEPS openssl)
-endif()
-if (TARGET aio)
-  list(APPEND _PHOTON_DEPS aio)
-endif()
-
-set(_PHOTON_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
-if (ENABLE_ASAN)
-  # PhotonLibOS v0.10.0 enforces CMAKE_BUILD_TYPE=Debug when PHOTON_BUILD_WITH_ASAN=ON.
-  set(_PHOTON_BUILD_TYPE "Debug")
-endif()
-
 set(PHOTON_HTTP_ALIGN_PATCH "${CMAKE_SOURCE_DIR}/dependencies/patches/photon_http_server_align.patch")
-ossfs_guard_local_source_path("PhotonLibOS" "${PHOTON_SOURCE}" "${PHOTON_SRC_BUILD_DIR}")
-set(_PHOTON_FETCHCONTENT_ARGS)
-if (OSSFS_DEPS_CACHE_DIR)
-  foreach(_pdep rapidjson rapidxml rapidyaml)
-    set(_pdep_dir "${OSSFS_DEPS_CACHE_DIR}/photon_deps/${_pdep}-src")
-    if (EXISTS "${_pdep_dir}")
-      ossfs_guard_cached_dir("photon_deps/${_pdep}-src" "${_pdep_dir}"
-        "${OSSFS_DEPS_CACHE_DIR}" "${PHOTON_SRC_BUILD_DIR}")
-      string(TOUPPER "${_pdep}" _PDEP_UPPER)
-      list(APPEND _PHOTON_FETCHCONTENT_ARGS
-        "-DFETCHCONTENT_SOURCE_DIR_${_PDEP_UPPER}=${_pdep_dir}")
+set(_OSSFS_USE_PREBUILT_PHOTON FALSE)
+if (OSSFS_PHOTON_PREFIX)
+  ossfs_guard_cached_dir("OSSFS_PHOTON_PREFIX" "${OSSFS_PHOTON_PREFIX}" "" "${CMAKE_BINARY_DIR}")
+  set(_photon_prebuilt_ok TRUE)
+  if (NOT EXISTS "${OSSFS_PHOTON_PREFIX}/include/photon/photon.h"
+      OR NOT EXISTS "${OSSFS_PHOTON_PREFIX}/lib/libphoton.a"
+      OR NOT EXISTS "${OSSFS_PHOTON_PREFIX}/src/ecosystem/oss.cpp")
+    message(WARNING "OSSFS_PHOTON_PREFIX=${OSSFS_PHOTON_PREFIX} is incomplete; falling back to building PhotonLibOS from source")
+    set(_photon_prebuilt_ok FALSE)
+  endif()
+  if (_photon_prebuilt_ok AND EXISTS "${OSSFS_PHOTON_PREFIX}/version.txt")
+    file(STRINGS "${OSSFS_PHOTON_PREFIX}/version.txt" _photon_ver_lines LIMIT_COUNT 1)
+    list(GET _photon_ver_lines 0 _photon_ver)
+    string(STRIP "${_photon_ver}" _photon_ver)
+    if (NOT _photon_ver STREQUAL "${PHOTONLIBOS_REF}")
+      message(WARNING "Prebuilt PhotonLibOS version (${_photon_ver}) != ${PHOTONLIBOS_REF}; rebuilding from source")
+      set(_photon_prebuilt_ok FALSE)
     endif()
-  endforeach()
+  endif()
+  if (_photon_prebuilt_ok AND EXISTS "${OSSFS_PHOTON_PREFIX}/http_align_patch.sha256" AND EXISTS "${PHOTON_HTTP_ALIGN_PATCH}")
+    file(STRINGS "${OSSFS_PHOTON_PREFIX}/http_align_patch.sha256" _photon_patch_lines LIMIT_COUNT 1)
+    list(GET _photon_patch_lines 0 _photon_saved_sha)
+    string(STRIP "${_photon_saved_sha}" _photon_saved_sha)
+    file(SHA256 "${PHOTON_HTTP_ALIGN_PATCH}" _photon_cur_sha)
+    if (NOT _photon_saved_sha STREQUAL "${_photon_cur_sha}")
+      message(WARNING "photon_http_server_align.patch changed since prebuilt PhotonLibOS was seeded; rebuilding from source")
+      set(_photon_prebuilt_ok FALSE)
+    endif()
+  endif()
+  if (_photon_prebuilt_ok)
+    set(_OSSFS_USE_PREBUILT_PHOTON TRUE)
+  endif()
 endif()
-ExternalProject_Add(PhotonLibOS
-  PREFIX "${CMAKE_BINARY_DIR}/PhotonLibOS-prefix"
-  URL "${PHOTON_SOURCE}"
-  URL_HASH SHA256=7236024f866b782e60969504e142de32b349de87c2bde112e949be050747aa9b
-  BINARY_DIR "${PHOTON_SRC_BUILD_DIR}"
-  UPDATE_DISCONNECTED ON
-  PATCH_COMMAND sh -c "patch --forward -p1 < '${PHOTON_HTTP_ALIGN_PATCH}' || true"
-  DEPENDS ${_PHOTON_DEPS}
-  CMAKE_ARGS
-    ${_OSSFS_CCACHE_CMAKE_ARGS}
-    ${_PHOTON_FETCHCONTENT_ARGS}
-    -DCMAKE_BUILD_TYPE=${_PHOTON_BUILD_TYPE}
-    -DCMAKE_CXX_FLAGS=${_PHOTON_EXTRA_CXX_FLAGS}
-    -DPHOTON_CXX_STANDARD=17
-    -DPHOTON_BUILD_TESTING=OFF
-    -DPHOTON_BUILD_WITH_ASAN=${ENABLE_ASAN}
-    -DPHOTON_ENABLE_ECOSYSTEM=ON
-    -DPHOTON_ENABLE_LIBCURL=OFF
-    -DPHOTON_ENABLE_BLK=OFF
-    -DPHOTON_ENABLE_FUSE=OFF
-    -DOPENSSL_INCLUDE_DIRS=${OPENSSL_INCLUDE_DIRS}
-    -DOPENSSL_SSL_LIBRARIES=${_PHOTON_OPENSSL_SSL_LIB}
-    -DOPENSSL_CRYPTO_LIBRARIES=${_PHOTON_OPENSSL_CRYPTO_LIB}
-    -DAIO_INCLUDE_DIRS=${AIO_INCLUDE_DIRS}
-    -DAIO_LIBRARIES=${AIO_LIBRARIES}
-  BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target _photon_static_archive copy_includes -- -j${_OSSFS_EXTPROJ_JOBS}
-  INSTALL_COMMAND ""
-  BUILD_BYPRODUCTS "${PHOTON_SRC_BUILD_DIR}/output/libphoton.a"
-)
 
-ExternalProject_Get_Property(PhotonLibOS SOURCE_DIR)
-message("patching PhotonLibOS with fault injections")
-add_custom_command(
-  OUTPUT ${PHOTON_PATCHED_SRC_DIR}/ecosystem/oss_patched.cpp
-         ${PHOTON_PATCHED_SRC_DIR}/net/security-context/tls-stream.cpp
-         ${PHOTON_PATCHED_SRC_DIR}/.patched
-  COMMAND ${CMAKE_COMMAND} -E remove_directory ${PHOTON_PATCHED_SRC_DIR}
-  COMMAND cp -a ${SOURCE_DIR} ${PHOTON_PATCHED_SRC_DIR}
-  COMMAND patch -p1 -d ${PHOTON_PATCHED_SRC_DIR} < ${PATCH_FILE}
-  COMMAND ${CMAKE_COMMAND} -E touch ${PHOTON_PATCHED_SRC_DIR}/.patched
-  DEPENDS PhotonLibOS ${PATCH_FILE}
-  COMMENT "Copying PhotonLibOS source and applying photon_injections.patch..."
-)
+if (_OSSFS_USE_PREBUILT_PHOTON)
+  add_custom_target(PhotonLibOS)
+  add_custom_command(
+    OUTPUT ${PHOTON_PATCHED_SRC_DIR}/ecosystem/oss_patched.cpp
+           ${PHOTON_PATCHED_SRC_DIR}/net/security-context/tls-stream.cpp
+           ${PHOTON_PATCHED_SRC_DIR}/.patched
+    COMMAND ${CMAKE_COMMAND} -E remove_directory ${PHOTON_PATCHED_SRC_DIR}
+    COMMAND cp -a ${OSSFS_PHOTON_PREFIX}/src ${PHOTON_PATCHED_SRC_DIR}
+    COMMAND patch -p1 -d ${PHOTON_PATCHED_SRC_DIR} < ${PATCH_FILE}
+    COMMAND ${CMAKE_COMMAND} -E touch ${PHOTON_PATCHED_SRC_DIR}/.patched
+    DEPENDS ${PATCH_FILE}
+    COMMENT "Copying prebuilt PhotonLibOS source and applying photon_injections.patch..."
+  )
+  add_custom_target(photon_patched
+    DEPENDS ${PHOTON_PATCHED_SRC_DIR}/.patched
+  )
+  set(PHOTONLIBOS_INCLUDE_DIRS "${OSSFS_PHOTON_PREFIX}/include")
+  set(PHOTONLIBOS_LIBRARIES "${OSSFS_PHOTON_PREFIX}/lib/libphoton.a")
+  message(STATUS "Using prebuilt PhotonLibOS (${PHOTONLIBOS_REF}) from OSSFS_PHOTON_PREFIX=${OSSFS_PHOTON_PREFIX}")
+else()
+  if (DEFINED OPENSSL_SSL_LIBRARY AND DEFINED OPENSSL_CRYPTO_LIBRARY)
+    set(_PHOTON_OPENSSL_SSL_LIB "${OPENSSL_SSL_LIBRARY}")
+    set(_PHOTON_OPENSSL_CRYPTO_LIB "${OPENSSL_CRYPTO_LIBRARY}")
+  else()
+    list(GET OPENSSL_LIBRARIES 0 _PHOTON_OPENSSL_SSL_LIB)
+    list(GET OPENSSL_LIBRARIES 1 _PHOTON_OPENSSL_CRYPTO_LIB)
+  endif()
 
-add_custom_target(photon_patched
-  DEPENDS ${PHOTON_PATCHED_SRC_DIR}/.patched
-)
+  set(PHOTON_SRC_BUILD_DIR "${CMAKE_BINARY_DIR}/PhotonLibOS-${PHOTONLIBOS_REF}-build")
+  set(_PHOTON_DEPS)
+  if (TARGET openssl)
+    list(APPEND _PHOTON_DEPS openssl)
+  endif()
+  if (TARGET aio)
+    list(APPEND _PHOTON_DEPS aio)
+  endif()
 
-set(PHOTONLIBOS_INCLUDE_DIRS "${PHOTON_SRC_BUILD_DIR}/include")
-set(PHOTONLIBOS_LIBRARIES "${PHOTON_SRC_BUILD_DIR}/output/libphoton.a")
+  set(_PHOTON_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
+  if (ENABLE_ASAN)
+    # PhotonLibOS v0.10.0 enforces CMAKE_BUILD_TYPE=Debug when PHOTON_BUILD_WITH_ASAN=ON.
+    set(_PHOTON_BUILD_TYPE "Debug")
+  endif()
+
+  ossfs_guard_local_source_path("PhotonLibOS" "${PHOTON_SOURCE}" "${PHOTON_SRC_BUILD_DIR}")
+  set(_PHOTON_FETCHCONTENT_ARGS)
+  if (OSSFS_DEPS_CACHE_DIR)
+    foreach(_pdep rapidjson rapidxml rapidyaml)
+      set(_pdep_dir "${OSSFS_DEPS_CACHE_DIR}/photon_deps/${_pdep}-src")
+      if (EXISTS "${_pdep_dir}")
+        ossfs_guard_cached_dir("photon_deps/${_pdep}-src" "${_pdep_dir}"
+          "${OSSFS_DEPS_CACHE_DIR}" "${PHOTON_SRC_BUILD_DIR}")
+        string(TOUPPER "${_pdep}" _PDEP_UPPER)
+        list(APPEND _PHOTON_FETCHCONTENT_ARGS
+          "-DFETCHCONTENT_SOURCE_DIR_${_PDEP_UPPER}=${_pdep_dir}")
+      endif()
+    endforeach()
+  endif()
+  ExternalProject_Add(PhotonLibOS
+    PREFIX "${CMAKE_BINARY_DIR}/PhotonLibOS-prefix"
+    URL "${PHOTON_SOURCE}"
+    URL_HASH SHA256=7236024f866b782e60969504e142de32b349de87c2bde112e949be050747aa9b
+    BINARY_DIR "${PHOTON_SRC_BUILD_DIR}"
+    UPDATE_DISCONNECTED ON
+    PATCH_COMMAND sh -c "patch --forward -p1 < '${PHOTON_HTTP_ALIGN_PATCH}' || true"
+    DEPENDS ${_PHOTON_DEPS}
+    CMAKE_ARGS
+      ${_OSSFS_CCACHE_CMAKE_ARGS}
+      ${_PHOTON_FETCHCONTENT_ARGS}
+      -DCMAKE_BUILD_TYPE=${_PHOTON_BUILD_TYPE}
+      -DCMAKE_CXX_FLAGS=${_PHOTON_EXTRA_CXX_FLAGS}
+      -DPHOTON_CXX_STANDARD=17
+      -DPHOTON_BUILD_TESTING=OFF
+      -DPHOTON_BUILD_WITH_ASAN=${ENABLE_ASAN}
+      -DPHOTON_ENABLE_ECOSYSTEM=ON
+      -DPHOTON_ENABLE_LIBCURL=OFF
+      -DPHOTON_ENABLE_BLK=OFF
+      -DPHOTON_ENABLE_FUSE=OFF
+      -DOPENSSL_INCLUDE_DIRS=${OPENSSL_INCLUDE_DIRS}
+      -DOPENSSL_SSL_LIBRARIES=${_PHOTON_OPENSSL_SSL_LIB}
+      -DOPENSSL_CRYPTO_LIBRARIES=${_PHOTON_OPENSSL_CRYPTO_LIB}
+      -DAIO_INCLUDE_DIRS=${AIO_INCLUDE_DIRS}
+      -DAIO_LIBRARIES=${AIO_LIBRARIES}
+    BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target _photon_static_archive copy_includes -- -j${_OSSFS_EXTPROJ_JOBS}
+    INSTALL_COMMAND ""
+    BUILD_BYPRODUCTS "${PHOTON_SRC_BUILD_DIR}/output/libphoton.a"
+  )
+
+  ExternalProject_Get_Property(PhotonLibOS SOURCE_DIR)
+  message("patching PhotonLibOS with fault injections")
+  add_custom_command(
+    OUTPUT ${PHOTON_PATCHED_SRC_DIR}/ecosystem/oss_patched.cpp
+           ${PHOTON_PATCHED_SRC_DIR}/net/security-context/tls-stream.cpp
+           ${PHOTON_PATCHED_SRC_DIR}/.patched
+    COMMAND ${CMAKE_COMMAND} -E remove_directory ${PHOTON_PATCHED_SRC_DIR}
+    COMMAND cp -a ${SOURCE_DIR} ${PHOTON_PATCHED_SRC_DIR}
+    COMMAND patch -p1 -d ${PHOTON_PATCHED_SRC_DIR} < ${PATCH_FILE}
+    COMMAND ${CMAKE_COMMAND} -E touch ${PHOTON_PATCHED_SRC_DIR}/.patched
+    DEPENDS PhotonLibOS ${PATCH_FILE}
+    COMMENT "Copying PhotonLibOS source and applying photon_injections.patch..."
+  )
+
+  add_custom_target(photon_patched
+    DEPENDS ${PHOTON_PATCHED_SRC_DIR}/.patched
+  )
+
+  set(PHOTONLIBOS_INCLUDE_DIRS "${PHOTON_SRC_BUILD_DIR}/include")
+  set(PHOTONLIBOS_LIBRARIES "${PHOTON_SRC_BUILD_DIR}/output/libphoton.a")
+endif()
 
 set(OSSFS_CUSTOM_LIBFUSE FALSE)
 if (OSSFS_LIBFUSE_PREFIX)
+  ossfs_guard_cached_dir("OSSFS_LIBFUSE_PREFIX" "${OSSFS_LIBFUSE_PREFIX}" "" "${CMAKE_BINARY_DIR}")
   unset(OSSFS_CUSTOM_LIBFUSE_INCLUDE_DIR CACHE)
   unset(OSSFS_CUSTOM_LIBFUSE_LIBRARY CACHE)
   find_path(OSSFS_CUSTOM_LIBFUSE_INCLUDE_DIR fuse3/fuse_lowlevel.h
@@ -385,6 +677,17 @@ if (OSSFS_LIBFUSE_PREFIX)
   set(LIBFUSE_LIBRARIES "${OSSFS_CUSTOM_LIBFUSE_LIBRARY}")
   set(OSSFS_CUSTOM_LIBFUSE TRUE)
   message(STATUS "Using custom libfuse3 from OSSFS_LIBFUSE_PREFIX=${OSSFS_LIBFUSE_PREFIX}: ${LIBFUSE_LIBRARIES}")
+  if (OSSFS_LIBURING_PREFIX)
+    ossfs_guard_cached_dir("OSSFS_LIBURING_PREFIX" "${OSSFS_LIBURING_PREFIX}" "" "${CMAKE_BINARY_DIR}")
+    if (EXISTS "${OSSFS_LIBURING_PREFIX}/lib")
+      set(LIBURING_LIB_DIR "${OSSFS_LIBURING_PREFIX}/lib")
+    elseif (EXISTS "${OSSFS_LIBURING_PREFIX}/lib64")
+      set(LIBURING_LIB_DIR "${OSSFS_LIBURING_PREFIX}/lib64")
+    endif()
+    if (LIBURING_LIB_DIR)
+      message(STATUS "Using custom liburing from OSSFS_LIBURING_PREFIX=${OSSFS_LIBURING_PREFIX}: ${LIBURING_LIB_DIR}")
+    endif()
+  endif()
 endif()
 
 include_directories(src/)
@@ -419,8 +722,6 @@ option(OSSFS_REQUIRE_CURL_CARES
 include(cmake/cares.cmake)
 include(cmake/coverage_crc64.cmake)
 
-set(OSSFS_CURL_PREFIX "" CACHE PATH
-  "Optional custom libcurl installation prefix (e.g. HTTP/3-enabled /opt/curl-h3)")
 set(OSSFS_CURL_RPATH "")
 if (TARGET ossfs_curl_static)
   # P41-9: Wire ENABLE_STATIC_CARES_CURL ExternalProject directly into CURL_*.
@@ -431,6 +732,7 @@ if (TARGET ossfs_curl_static)
   set(OSSFS_CURL_HAS_CARES 1)
   message(STATUS "Using static c-ares libcurl ExternalProject: ${CURL_LIBRARIES}")
 elseif (OSSFS_CURL_PREFIX)
+  ossfs_guard_cached_dir("OSSFS_CURL_PREFIX" "${OSSFS_CURL_PREFIX}" "" "${CMAKE_BINARY_DIR}")
   find_path(OSSFS_CUSTOM_CURL_INCLUDE_DIR curl/curl.h
     PATHS "${OSSFS_CURL_PREFIX}/include" NO_DEFAULT_PATH)
   find_library(OSSFS_CUSTOM_CURL_LIBRARY NAMES curl
@@ -526,18 +828,52 @@ if (CURL_FOUND AND NOT TARGET ossfs_curl_static)
   endif()
 endif()
 
-add_library(ossfs2_common STATIC ${ossfs2_common_srcs} ${_OSSFS_BUILD_VERSION_CPP})
-target_compile_options(ossfs2_common PRIVATE -Wnon-virtual-dtor -Wno-error=non-virtual-dtor)
-add_dependencies(ossfs2_common ossfs_build_version_gen)
-if (TARGET ossfs_cares_static)
-  add_dependencies(ossfs2_common ossfs_cares_static)
+# Place the heaviest multi-GiB C++ translation units in a dedicated OBJECT
+# library bound to Ninja's `heavy_compile` job pool so low-RAM hosts never
+# compile multiple multi-GiB TUs simultaneously and thrash swap, while letting
+# medium/light TUs utilize remaining CPU cores concurrently.
+set(_OSSFS_HEAVY_COMMON_CANDIDATES
+  src/fs/fs.cpp
+  src/fs/file_writer.cpp
+  src/oss/clouddrive/cd_onedrive.cpp
+  src/oss/clouddrive/cd_s3.cpp)
+set(_OSSFS_HEAVY_COMMON_SRCS)
+foreach(_hsrc IN LISTS _OSSFS_HEAVY_COMMON_CANDIDATES)
+  list(FIND ossfs2_common_srcs "${_hsrc}" _hidx)
+  if (NOT _hidx EQUAL -1)
+    list(APPEND _OSSFS_HEAVY_COMMON_SRCS "${_hsrc}")
+    list(REMOVE_ITEM ossfs2_common_srcs "${_hsrc}")
+  endif()
+endforeach()
+
+set(_OSSFS_COMMON_TARGETS ossfs2_common)
+set(_OSSFS_COMMON_EXTRA_OBJS)
+if (_OSSFS_HEAVY_COMMON_SRCS)
+  add_library(ossfs2_common_heavy OBJECT ${_OSSFS_HEAVY_COMMON_SRCS})
+  if (_OSSFS_USE_HEAVY_POOL)
+    set_target_properties(ossfs2_common_heavy PROPERTIES JOB_POOL_COMPILE heavy_compile)
+  endif()
+  list(APPEND _OSSFS_COMMON_TARGETS ossfs2_common_heavy)
+  list(APPEND _OSSFS_COMMON_EXTRA_OBJS $<TARGET_OBJECTS:ossfs2_common_heavy>)
 endif()
-if (TARGET ossfs_curl_static)
-  add_dependencies(ossfs2_common ossfs_curl_static)
-endif()
-if (OSSFS_CARES_LINK_LIBS AND CARES_INCLUDE_DIR)
-  target_include_directories(ossfs2_common PRIVATE ${CARES_INCLUDE_DIR})
-endif()
+
+# List $<TARGET_OBJECTS:ossfs2_common_heavy> first so Ninja starts the
+# heavy_compile pool immediately at t=0 in parallel with light TUs rather than
+# leaving a serial heavy-TU tail after light TUs complete.
+add_library(ossfs2_common STATIC ${_OSSFS_COMMON_EXTRA_OBJS} ${ossfs2_common_srcs} ${_OSSFS_BUILD_VERSION_CPP})
+foreach(_ctgt IN LISTS _OSSFS_COMMON_TARGETS)
+  target_compile_options(${_ctgt} PRIVATE -Wnon-virtual-dtor -Wno-error=non-virtual-dtor)
+  add_dependencies(${_ctgt} ossfs_build_version_gen)
+  if (TARGET ossfs_cares_static)
+    add_dependencies(${_ctgt} ossfs_cares_static)
+  endif()
+  if (TARGET ossfs_curl_static)
+    add_dependencies(${_ctgt} ossfs_curl_static)
+  endif()
+  if (OSSFS_CARES_LINK_LIBS AND CARES_INCLUDE_DIR)
+    target_include_directories(${_ctgt} PRIVATE ${CARES_INCLUDE_DIR})
+  endif()
+endforeach()
 if (ENABLE_TESTING AND ENABLE_COVERAGE)
   # P31 + P34-9 + P55 (P3-15): Keep CRC/checksum/crypto-heavy TUs at -O2 in coverage builds.
   ossfs_apply_coverage_crc64_opt(
@@ -551,6 +887,13 @@ if (CURL_FOUND)
     OSSFS_HAVE_LIBCURL=1
     OSSFS_CURL_HAS_ASYNCH_DNS=${OSSFS_CURL_HAS_ASYNCH_DNS}
     OSSFS_CURL_HAS_CARES=${OSSFS_CURL_HAS_CARES})
+  if (TARGET ossfs2_common_heavy)
+    target_include_directories(ossfs2_common_heavy PRIVATE ${CURL_INCLUDE_DIRS})
+    target_compile_definitions(ossfs2_common_heavy PRIVATE
+      OSSFS_HAVE_LIBCURL=1
+      OSSFS_CURL_HAS_ASYNCH_DNS=${OSSFS_CURL_HAS_ASYNCH_DNS}
+      OSSFS_CURL_HAS_CARES=${OSSFS_CURL_HAS_CARES})
+  endif()
 endif()
 
 target_sources(ossfs2_common PRIVATE
@@ -586,7 +929,22 @@ if ((OSSFS_FAST_DEV_BUILD OR OSSFS_ULTRA_FAST_BUILD) AND NOT SEPARATE_DEBUG_SYMB
     set(_OSSFS_FAST_DEV_FLAGS -O1 -g1)
     message(STATUS "OSSFS_FAST_DEV_BUILD=ON: using -O1 -g1 for ossfs2_common and ossfs2")
   endif()
-  target_compile_options(ossfs2_common PRIVATE ${_OSSFS_FAST_DEV_FLAGS})
+  foreach(_ctgt IN LISTS _OSSFS_COMMON_TARGETS)
+    target_compile_options(${_ctgt} PRIVATE ${_OSSFS_FAST_DEV_FLAGS})
+  endforeach()
+endif()
+
+# Compact debug info (-g1) for release RelWithDebInfo builds: preserves full
+# -O2 optimization and file:line backtraces while cutting DWARF compile RAM
+# (~40%) and unstripped binary size (~3x). Disabled for packaging/debuginfo.
+set(_OSSFS_COMPACT_DEBUG_ACTIVE FALSE)
+if (OSSFS_COMPACT_DEBUG AND NOT _OSSFS_FAST_DEV_ACTIVE AND NOT SEPARATE_DEBUG_SYMBOLS AND NOT CPACK_GENERATOR
+    AND CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+  set(_OSSFS_COMPACT_DEBUG_ACTIVE TRUE)
+  message(STATUS "OSSFS_COMPACT_DEBUG=ON: using -g1 line-table debug info on RelWithDebInfo targets")
+  foreach(_ctgt IN LISTS _OSSFS_COMMON_TARGETS)
+    target_compile_options(${_ctgt} PRIVATE -g1)
+  endforeach()
 endif()
 
 # P1-3 + P2-4: Optional Precompiled Headers (PCH) covering stable STL + heavy
@@ -599,17 +957,42 @@ set(_OSSFS_PCH_HEADERS
   <photon/common/alog.h> <photon/thread/thread.h> <photon/thread/timer.h>)
 if (ENABLE_PCH AND NOT (CMAKE_VERSION VERSION_LESS 3.16))
   target_precompile_headers(ossfs2_common PRIVATE ${_OSSFS_PCH_HEADERS})
+  if (TARGET ossfs2_common_heavy)
+    target_precompile_headers(ossfs2_common_heavy PRIVATE ${_OSSFS_PCH_HEADERS})
+  endif()
   message(STATUS "ENABLE_PCH=ON: enabled STL+PhotonLibOS precompiled headers on ossfs2_common")
 endif()
 
-if (OSSFS_CUSTOM_LIBFUSE)
-  add_dependencies(ossfs2_common PhotonLibOS photon_patched JindoSDK)
-else()
-  add_dependencies(ossfs2_common libfuse PhotonLibOS photon_patched JindoSDK)
+foreach(_ctgt IN LISTS _OSSFS_COMMON_TARGETS)
+  if (OSSFS_CUSTOM_LIBFUSE)
+    add_dependencies(${_ctgt} PhotonLibOS photon_patched JindoSDK)
+  else()
+    add_dependencies(${_ctgt} libfuse PhotonLibOS photon_patched JindoSDK)
+  endif()
+  if (actually_built)
+    add_dependencies(${_ctgt} ${actually_built})
+  endif ()
+endforeach()
+
+# Optional glibc 2.36 compatibility shim (wraps glibc 2.38+ __isoc23_* symbols).
+set(_OSSFS_GLIBC236_LINK_LIBS)
+set(_OSSFS_GLIBC236_LINK_OPTS)
+if (OSSFS_GLIBC_COMPAT_236)
+  add_library(ossfs2_glibc236_compat STATIC cmake/glibc236_compat.c)
+  target_compile_options(ossfs2_glibc236_compat PRIVATE -O2 -Wall -Wextra -Werror)
+  set(_OSSFS_GLIBC236_LINK_LIBS ossfs2_glibc236_compat)
+  set(_OSSFS_GLIBC236_LINK_OPTS
+    -Wl,--wrap=__isoc23_sscanf
+    -Wl,--wrap=__isoc23_vsscanf
+    -Wl,--wrap=__isoc23_fscanf
+    -Wl,--wrap=__isoc23_strtol
+    -Wl,--wrap=__isoc23_strtoul
+    -Wl,--wrap=__isoc23_strtoll
+    -Wl,--wrap=__isoc23_strtoull
+    -Wl,--wrap=__isoc23_strtoimax
+    -Wl,--wrap=__isoc23_strtoumax)
+  message(STATUS "OSSFS_GLIBC_COMPAT_236=ON: wrapping glibc 2.38+ __isoc23_* symbols for glibc 2.36 hosts")
 endif()
-if (actually_built)
-  add_dependencies(ossfs2_common ${actually_built})
-endif ()
 
 file(GLOB ossfs2_srcs RELATIVE "${PROJECT_SOURCE_DIR}" 
   src/*.cpp)
@@ -617,8 +1000,16 @@ file(GLOB ossfs2_srcs RELATIVE "${PROJECT_SOURCE_DIR}"
 add_executable(ossfs2 ${ossfs2_srcs})
 target_compile_options(ossfs2 PRIVATE -Wnon-virtual-dtor -Wno-error=non-virtual-dtor)
 add_dependencies(ossfs2 CLI11 PhotonLibOS)
+if (_OSSFS_USE_HEAVY_POOL)
+  set_target_properties(ossfs2 PROPERTIES JOB_POOL_COMPILE heavy_compile)
+endif()
+if (_OSSFS_USE_LINK_POOL)
+  set_target_properties(ossfs2 PROPERTIES JOB_POOL_LINK link_pool)
+endif()
 if (_OSSFS_FAST_DEV_ACTIVE)
   target_compile_options(ossfs2 PRIVATE ${_OSSFS_FAST_DEV_FLAGS})
+elseif (_OSSFS_COMPACT_DEBUG_ACTIVE)
+  target_compile_options(ossfs2 PRIVATE -g1)
 endif()
 if (ENABLE_PCH AND NOT (CMAKE_VERSION VERSION_LESS 3.16))
   target_precompile_headers(ossfs2 PRIVATE ${_OSSFS_PCH_HEADERS})
@@ -652,7 +1043,7 @@ set_target_properties(ossfs2 PROPERTIES
 target_compile_definitions(ossfs2 PRIVATE
   OSSFS_VERSION_ID=${OSSFS_VERSION_ID})
 target_link_options(ossfs2 PRIVATE
-  -Wl,--gc-sections -Wl,--as-needed)
+  -Wl,--gc-sections -Wl,--as-needed ${_OSSFS_GLIBC236_LINK_OPTS})
 
 # P40-2: Security hardening flags (`ENABLE_HARDENING=ON`) and optional LTO
 # (`ENABLE_LTO=ON`). `_FORTIFY_SOURCE=2` is applied strictly to optimized
@@ -662,13 +1053,17 @@ if (ENABLE_HARDENING)
   if (NOT (CMAKE_BUILD_TYPE STREQUAL "Debug") AND NOT ENABLE_ASAN AND NOT ENABLE_UBSAN AND NOT ENABLE_TSAN)
     list(APPEND _OSSFS_HARDEN_COMPILE -D_FORTIFY_SOURCE=2)
   endif()
-  target_compile_options(ossfs2_common PRIVATE ${_OSSFS_HARDEN_COMPILE})
+  foreach(_ctgt IN LISTS _OSSFS_COMMON_TARGETS)
+    target_compile_options(${_ctgt} PRIVATE ${_OSSFS_HARDEN_COMPILE})
+  endforeach()
   target_compile_options(ossfs2 PRIVATE ${_OSSFS_HARDEN_COMPILE} -fPIE)
   target_link_options(ossfs2 PRIVATE
     -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
 endif()
 if (ENABLE_LTO)
-  target_compile_options(ossfs2_common PRIVATE -flto)
+  foreach(_ctgt IN LISTS _OSSFS_COMMON_TARGETS)
+    target_compile_options(${_ctgt} PRIVATE -flto)
+  endforeach()
   target_compile_options(ossfs2 PRIVATE -flto)
   target_link_options(ossfs2 PRIVATE -flto)
 endif()
@@ -681,6 +1076,10 @@ if (ENABLE_HARDENING)
   target_link_options(ossfs2-prctl-exec PRIVATE
     -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
 endif()
+if (OSSFS_GLIBC_COMPAT_236)
+  target_link_options(ossfs2-prctl-exec PRIVATE ${_OSSFS_GLIBC236_LINK_OPTS})
+  target_link_libraries(ossfs2-prctl-exec PRIVATE ${_OSSFS_GLIBC236_LINK_LIBS})
+endif()
 install(TARGETS ossfs2-prctl-exec RUNTIME DESTINATION /usr/local/bin COMPONENT main)
 
 # P77 (G71-P1-39): Standalone FSX_IOC_GET_DIR_STATE diagnostic CLI (`ossfs2-get-dir-state`)
@@ -691,11 +1090,21 @@ if (ENABLE_HARDENING)
   target_link_options(ossfs2-get-dir-state PRIVATE
     -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
 endif()
+if (OSSFS_GLIBC_COMPAT_236)
+  target_link_options(ossfs2-get-dir-state PRIVATE ${_OSSFS_GLIBC236_LINK_OPTS})
+  target_link_libraries(ossfs2-get-dir-state PRIVATE ${_OSSFS_GLIBC236_LINK_LIBS})
+endif()
 install(TARGETS ossfs2-get-dir-state RUNTIME DESTINATION /usr/local/bin COMPONENT main)
 
 # P55 (P2-33) + P74 (G71-P0-37): Standalone offline C++ cache/WAL/staging parser (`ossfs2-cache-parser`)
 add_executable(ossfs2-cache-parser tools/ossfs2_cache_parser.cpp)
 target_compile_options(ossfs2-cache-parser PRIVATE -Wnon-virtual-dtor -Wno-error=non-virtual-dtor)
+if (_OSSFS_COMPACT_DEBUG_ACTIVE)
+  target_compile_options(ossfs2-cache-parser PRIVATE -g1)
+endif()
+if (_OSSFS_USE_LINK_POOL)
+  set_target_properties(ossfs2-cache-parser PROPERTIES JOB_POOL_LINK link_pool)
+endif()
 if (CURL_FOUND)
   target_include_directories(ossfs2-cache-parser PRIVATE ${CURL_INCLUDE_DIRS})
 endif()
@@ -704,10 +1113,10 @@ if (ENABLE_HARDENING)
   target_link_options(ossfs2-cache-parser PRIVATE
     -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
 endif()
-target_link_options(ossfs2-cache-parser PRIVATE -Wl,--gc-sections -Wl,--as-needed)
+target_link_options(ossfs2-cache-parser PRIVATE -Wl,--gc-sections -Wl,--as-needed ${_OSSFS_GLIBC236_LINK_OPTS})
 target_link_libraries(ossfs2-cache-parser PRIVATE ossfs2_common ${static_deps}
   ${LIBFUSE_LIBRARIES} ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS}
-  ${OPENSSL_LIBRARIES} z rt dl pthread ${_OSSFS_STDLIB_LINK_FLAGS}
+  ${OPENSSL_LIBRARIES} ${_OSSFS_GLIBC236_LINK_LIBS} z rt dl pthread ${_OSSFS_STDLIB_LINK_FLAGS}
   -Wl,--exclude-libs,libssl.a:libcrypto.a)
 set_target_properties(ossfs2-cache-parser PROPERTIES
   BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBFUSE_RPATH_PREFIX}${OSSFS_LIBURING_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib:${OSSFS2_RPATH}:${COMMON_RPATH}"
@@ -737,7 +1146,7 @@ endif()
 
 target_link_libraries(ossfs2 ossfs2_common ${static_deps} ${LIBFUSE_LIBRARIES}
   ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS} ${OPENSSL_LIBRARIES}
-  z rt dl pthread ${_OSSFS_STDLIB_LINK_FLAGS}
+  ${_OSSFS_GLIBC236_LINK_LIBS} z rt dl pthread ${_OSSFS_STDLIB_LINK_FLAGS}
   -Wl,--exclude-libs,libssl.a:libcrypto.a)
 
 # DAOS libioil-style LD_PRELOAD transparent read-bypass library for older Linux
@@ -930,14 +1339,17 @@ if (ENABLE_TESTING)
     src/common/test/*.cpp
     src/test/*.cpp)
 
-  add_executable(ossfs2-test ${ossfs2_test_srcs} src/options.cpp
-                 src/fuse_adapter_ll.cpp)
-  add_dependencies(ossfs2-test PhotonLibOS)
+  file(GLOB ossfs2_clouddrive_test_srcs RELATIVE "${PROJECT_SOURCE_DIR}"
+    src/oss/clouddrive/test/test_clouddrive*.cpp
+    src/oss/clouddrive/test/test_s3_provider.cpp)
 
-  # P0-4 + P2-4: Compile ALL ossfs2-test TUs (including src/fuse_adapter_ll.cpp
-  # and src/options.cpp, previously missed by set_source_files_properties!) at
-  # -O1/-O0 (-g1 under sanitizers, -g0 otherwise) while keeping full -O2 -g on
-  # production Release ossfs2.
+  list(REMOVE_ITEM ossfs2_test_srcs
+    src/test/test_main.cpp
+    ${ossfs2_clouddrive_test_srcs})
+
+  # P0-4 + P2-4: Compile ALL test TUs (including src/fuse_adapter_ll.cpp and
+  # src/options.cpp) at -O1/-O0 (-g1 under sanitizers, -g0 otherwise) while
+  # keeping full -O2 on production Release ossfs2.
   if (ENABLE_ASAN OR ENABLE_UBSAN OR ENABLE_TSAN)
     set(_OSSFS_TEST_OPT_FLAGS -O1 -g1)
   elseif (OSSFS_ULTRA_FAST_BUILD AND NOT SEPARATE_DEBUG_SYMBOLS AND NOT CPACK_GENERATOR)
@@ -945,10 +1357,89 @@ if (ENABLE_TESTING)
   else()
     set(_OSSFS_TEST_OPT_FLAGS -O1 -g0)
   endif()
-  target_compile_options(ossfs2-test PRIVATE ${_OSSFS_TEST_OPT_FLAGS})
 
+  # External header dependencies needed before compiling test TUs (without
+  # serializing test TU compilation behind libossfs2_common.a archiving).
+  set(_OSSFS_TEST_EXT_DEPS CLI11 PhotonLibOS photon_patched JindoSDK)
+  if (NOT OSSFS_CUSTOM_LIBFUSE)
+    list(APPEND _OSSFS_TEST_EXT_DEPS libfuse)
+  endif()
+  if (TARGET ossfs_cares_static)
+    list(APPEND _OSSFS_TEST_EXT_DEPS ossfs_cares_static)
+  endif()
+  if (TARGET ossfs_curl_static)
+    list(APPEND _OSSFS_TEST_EXT_DEPS ossfs_curl_static)
+  endif()
+  if (actually_built)
+    list(APPEND _OSSFS_TEST_EXT_DEPS ${actually_built})
+  endif()
+
+  # Shared object libraries so building the fast modular `ossfs2-test-clouddrive`
+  # target and the full `ossfs2-test` suite never compiles CloudDrive or runtime
+  # test TUs twice.
+  add_library(ossfs2_test_runtime OBJECT
+    src/test/test_main.cpp
+    src/options.cpp
+    src/fuse_adapter_ll.cpp)
+  add_dependencies(ossfs2_test_runtime ${_OSSFS_TEST_EXT_DEPS})
+  target_compile_options(ossfs2_test_runtime PRIVATE ${_OSSFS_TEST_OPT_FLAGS})
+  target_compile_definitions(ossfs2_test_runtime PRIVATE
+    OSSFS_VERSION_ID=${OSSFS_VERSION_ID})
+  if (CURL_FOUND)
+    target_include_directories(ossfs2_test_runtime PRIVATE ${CURL_INCLUDE_DIRS})
+    target_compile_definitions(ossfs2_test_runtime PRIVATE
+      OSSFS_HAVE_LIBCURL=1
+      OSSFS_CURL_HAS_ASYNCH_DNS=${OSSFS_CURL_HAS_ASYNCH_DNS}
+      OSSFS_CURL_HAS_CARES=${OSSFS_CURL_HAS_CARES})
+  endif()
+  if (_OSSFS_USE_HEAVY_POOL)
+    set_target_properties(ossfs2_test_runtime PROPERTIES JOB_POOL_COMPILE heavy_compile)
+  endif()
+
+  add_library(ossfs2_test_clouddrive_objs OBJECT ${ossfs2_clouddrive_test_srcs})
+  add_dependencies(ossfs2_test_clouddrive_objs ${_OSSFS_TEST_EXT_DEPS})
+  target_compile_options(ossfs2_test_clouddrive_objs PRIVATE ${_OSSFS_TEST_OPT_FLAGS})
+  target_compile_definitions(ossfs2_test_clouddrive_objs PRIVATE
+    OSSFS_VERSION_ID=${OSSFS_VERSION_ID})
+  if (CURL_FOUND)
+    target_include_directories(ossfs2_test_clouddrive_objs PRIVATE ${CURL_INCLUDE_DIRS})
+    target_compile_definitions(ossfs2_test_clouddrive_objs PRIVATE
+      OSSFS_HAVE_LIBCURL=1
+      OSSFS_CURL_HAS_ASYNCH_DNS=${OSSFS_CURL_HAS_ASYNCH_DNS}
+      OSSFS_CURL_HAS_CARES=${OSSFS_CURL_HAS_CARES})
+  endif()
+
+  set(_OSSFS_TEST_BUILD_RPATH
+    "${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBFUSE_RPATH_PREFIX}${OSSFS_LIBURING_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib")
+
+  # Fast modular CloudDrive test binary (skips ByteFuse/TosFuse & HDFS test TUs).
+  add_executable(ossfs2-test-clouddrive EXCLUDE_FROM_ALL
+    $<TARGET_OBJECTS:ossfs2_test_runtime>
+    $<TARGET_OBJECTS:ossfs2_test_clouddrive_objs>)
+  add_dependencies(ossfs2-test-clouddrive PhotonLibOS)
+  if (_OSSFS_USE_LINK_POOL)
+    set_target_properties(ossfs2-test-clouddrive PROPERTIES JOB_POOL_LINK link_pool)
+  endif()
+  set_target_properties(ossfs2-test-clouddrive PROPERTIES
+    BUILD_RPATH "${_OSSFS_TEST_BUILD_RPATH}")
+  target_link_options(ossfs2-test-clouddrive PRIVATE
+    -Wl,--gc-sections -Wl,--as-needed)
+  target_link_libraries(ossfs2-test-clouddrive ossfs2_common ${test_static_deps}
+    ${LIBFUSE_LIBRARIES} ${CURL_LIBRARIES} ${OSSFS_CARES_LINK_LIBS}
+    ${OPENSSL_LIBRARIES} z rt dl pthread
+    ${_OSSFS_STDLIB_LINK_FLAGS}
+    -Wl,--exclude-libs,libssl.a:libcrypto.a)
+
+  add_executable(ossfs2-test ${ossfs2_test_srcs}
+    $<TARGET_OBJECTS:ossfs2_test_runtime>
+    $<TARGET_OBJECTS:ossfs2_test_clouddrive_objs>)
+  add_dependencies(ossfs2-test ${_OSSFS_TEST_EXT_DEPS})
+  target_compile_options(ossfs2-test PRIVATE ${_OSSFS_TEST_OPT_FLAGS})
+  if (_OSSFS_USE_LINK_POOL)
+    set_target_properties(ossfs2-test PROPERTIES JOB_POOL_LINK link_pool)
+  endif()
   set_target_properties(ossfs2-test PROPERTIES
-    BUILD_RPATH "${OSSFS_CURL_RPATH_PREFIX}${OSSFS_LIBURING_RPATH_PREFIX}$ORIGIN:${LIBFUSE_LIB_DIR}:${JINDOSDK_LIB_DIR}:$ORIGIN/${JINDOSDK_DIR_NAME}/lib")
+    BUILD_RPATH "${_OSSFS_TEST_BUILD_RPATH}")
   target_compile_definitions(ossfs2-test PRIVATE
     OSSFS_VERSION_ID=${OSSFS_VERSION_ID})
   target_link_options(ossfs2-test PRIVATE
@@ -985,6 +1476,9 @@ if (ENABLE_TESTING)
   endif()
 
   if (ENABLE_PCH AND NOT (CMAKE_VERSION VERSION_LESS 3.16))
+    target_precompile_headers(ossfs2_test_clouddrive_objs PRIVATE
+      <gtest/gtest.h>
+      ${_OSSFS_PCH_HEADERS})
     target_precompile_headers(ossfs2-test PRIVATE
       <gtest/gtest.h>
       ${_OSSFS_PCH_HEADERS})
