@@ -1458,15 +1458,20 @@ int CloudApiBase::execute(HttpRequest &req, HttpResponse &resp,
       if (broadcast_throttle) {
         adaptive_conc_->on_throttle();
       } else if (resp.ok()) {
-        // Only feed small metadata RPCs into Vegas RTT delay throttling so
-        // healthy multi-MiB downloads/uploads don't falsely shrink cwnd
-        // against 30ms metadata min_rtt (H9).
+        // Only feed small read-only metadata RPCs (GET/HEAD) into Vegas RTT
+        // delay throttling so healthy multi-MiB downloads/uploads and
+        // inherently slower mutating/commit endpoints (POST/PUT/PATCH/DELETE,
+        // e.g. Google Drive upload/mkdir at 500-1100ms vs 80ms GET) do not
+        // falsely shrink cwnd when there are zero 403/429/5xx throttles (H9).
         const bool is_bulk_transfer =
             (req.sink != nullptr) || (req.body_source != nullptr) ||
             (req.body.size() >= 64U * 1024U) ||
             (resp.body.size() >= 64U * 1024U);
-        adaptive_conc_->on_success(elapsed_us,
-                                   /*sample_vegas_rtt=*/!is_bulk_transfer);
+        const bool is_mutating_rpc =
+            (req.method != HttpMethod::kGet && req.method != HttpMethod::kHead);
+        adaptive_conc_->on_success(
+            elapsed_us,
+            /*sample_vegas_rtt=*/!is_bulk_transfer && !is_mutating_rpc);
       }
     }
     uint64_t throttle_delay_us = 0;

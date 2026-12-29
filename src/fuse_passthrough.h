@@ -191,6 +191,7 @@ class FusePassthroughTracker {
       handles_.clear();
       idle_lru_.clear();
       idle_index_.clear();
+      conflict_cooldown_until_.clear();
       active_backing_ids_ = 0;
       total_write_passthrough_opens_ = 0;
       write_pt_frozen_ = false;
@@ -208,8 +209,51 @@ class FusePassthroughTracker {
     release_cv_.notify_all();
   }
 
-  void record_conflict_ebusy() {
+  static constexpr uint64_t kDefaultConflictCooldownMs = 120000;
+
+  // Records a passthrough/non-passthrough open conflict (-EBUSY). When ino != 0,
+  // places that inode in a bounded read-only passthrough cooldown so POSIX
+  // reader+writer patterns (e.g. `rsync --inplace` opening O_RDONLY then
+  // O_WRONLY on the same inode) succeed cleanly on retry instead of looping on
+  // EBUSY forever.
+  void record_conflict_ebusy(uint64_t ino = 0,
+                             uint64_t cooldown_ms_override = 0) {
     conflict_ebusy_.fetch_add(1, std::memory_order_relaxed);
+    if (ino == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    const uint64_t cd_ms = (cooldown_ms_override > 0) ? cooldown_ms_override
+                                                      : conflict_cooldown_ms_;
+    if (cd_ms > 0) {
+      const auto now = std::chrono::steady_clock::now();
+      if (conflict_cooldown_until_.size() >= 4096) {
+        for (auto it = conflict_cooldown_until_.begin();
+             it != conflict_cooldown_until_.end();) {
+          if (now >= it->second) {
+            it = conflict_cooldown_until_.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        if (conflict_cooldown_until_.size() >= 4096) {
+          conflict_cooldown_until_.erase(conflict_cooldown_until_.begin());
+        }
+      }
+      conflict_cooldown_until_[ino] = now + std::chrono::milliseconds(cd_ms);
+    }
+    auto it = inodes_.find(ino);
+    if (it != inodes_.end()) {
+      it->second.invalidated = true;
+    }
+  }
+
+  void set_conflict_cooldown_ms(uint64_t cooldown_ms) {
+    std::lock_guard<std::mutex> lk(mu_);
+    conflict_cooldown_ms_ = cooldown_ms;
+  }
+
+  bool is_in_conflict_cooldown(uint64_t ino) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return is_in_conflict_cooldown_locked(ino);
   }
 
   void set_fdstore_persist_path(const std::string &path) {
@@ -334,6 +378,7 @@ class FusePassthroughTracker {
     bool reused = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
+      if (is_in_conflict_cooldown_locked(ino)) return false;
       auto it = inodes_.find(ino);
       if (it == inodes_.end()) return false;
       auto &st = it->second;
@@ -439,7 +484,8 @@ class FusePassthroughTracker {
     bool reused_fastpath = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
-      if (is_write_pt && is_write_pt_frozen_locked()) {
+      if ((is_write_pt && is_write_pt_frozen_locked()) ||
+          (!is_write_pt && is_in_conflict_cooldown_locked(ino))) {
         auto it = inodes_.find(ino);
         if (strict_conflict && it != inodes_.end() &&
             it->second.passthrough_opens > 0) {
@@ -565,7 +611,8 @@ class FusePassthroughTracker {
     {
       std::lock_guard<std::mutex> lk(mu_);
       auto &st = inodes_[ino];
-      if (is_write_pt && is_write_pt_frozen_locked()) {
+      if ((is_write_pt && is_write_pt_frozen_locked()) ||
+          (!is_write_pt && is_in_conflict_cooldown_locked(ino))) {
         redundant_bid_to_close = new_bid;
         if (strict_conflict && st.passthrough_opens > 0) {
           *conflict_with_active_pt_out = true;
@@ -1180,6 +1227,19 @@ class FusePassthroughTracker {
     }
     return true;
   }
+  bool is_in_conflict_cooldown_locked(uint64_t ino) const {
+    auto it = conflict_cooldown_until_.find(ino);
+    if (it == conflict_cooldown_until_.end()) return false;
+    if (std::chrono::steady_clock::now() >= it->second) {
+      conflict_cooldown_until_.erase(it);
+      return false;
+    }
+    return true;
+  }
+
+  mutable std::unordered_map<uint64_t, std::chrono::steady_clock::time_point>
+      conflict_cooldown_until_;
+  uint64_t conflict_cooldown_ms_ = kDefaultConflictCooldownMs;
 
   uint32_t total_write_passthrough_opens_ = 0;
   uint64_t active_backing_ids_ = 0;

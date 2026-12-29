@@ -3471,7 +3471,7 @@ static void ossfs2_create(fuse_req_t req, fuse_ino_t parent, const char *name,
                 !g_passthrough_tracker.try_register_non_passthrough(
                     fe.ino, fi->fh, close_backing)) {
               unregister_live_fh(fi->fh);
-              g_passthrough_tracker.record_conflict_ebusy();
+              g_passthrough_tracker.record_conflict_ebusy(fe.ino);
               fuse_ll_fs->release(fe.ino, fh);
               fuse_ll_fs->forget(fe.ino, 1);
               oplog.record_done(-EBUSY, parent, 0);
@@ -3709,7 +3709,7 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
         if (!g_passthrough_tracker.wait_for_passthrough_drain(ino, 50) ||
             !g_passthrough_tracker.try_reserve_mutating_open(
                 ino, close_backing_pre_reply)) {
-          g_passthrough_tracker.record_conflict_ebusy();
+          g_passthrough_tracker.record_conflict_ebusy(ino);
           LOG_WARN(
               "FUSE_PASSTHROUGH conflict: rejecting writable open (flags=`) on "
               "ino=` with EBUSY while passthrough handle(s) remain active",
@@ -3754,7 +3754,7 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
       bool attached_write_pt = false;
       if (pt_active) {
         auto reject_pt_conflict = [&]() {
-          g_passthrough_tracker.record_conflict_ebusy();
+          g_passthrough_tracker.record_conflict_ebusy(ino);
           LOG_WARN(
               "FUSE_PASSTHROUGH conflict: rejecting open (flags=`) on ino=` "
               "with EBUSY while incompatible passthrough handle(s) remain active",
@@ -3782,7 +3782,8 @@ static void ossfs2_open(fuse_req_t req, fuse_ino_t ino,
         };
 
         if (is_ro_passthrough_eligible &&
-            !g_passthrough_tracker.is_disabled()) {
+            !g_passthrough_tracker.is_disabled() &&
+            !g_passthrough_tracker.is_in_conflict_cooldown(ino)) {
           int backing_fd = -1;
           std::string content_version;
           if (fuse_ll_fs->try_open_passthrough_backing_fd(

@@ -2741,6 +2741,117 @@ TEST(CloudDriveRoadmapP2Test,
   EXPECT_EQ(post_received.load(), 1);
 }
 
+TEST(CloudDriveRoadmapP2Test,
+     FusePassthroughConflictCooldownUnblocksInplaceRetry) {
+  FusePassthroughTracker tracker;
+  tracker.set_idle_pool_capacity(8);
+  std::vector<int32_t> closed_bids;
+  auto close_cb = [&](int32_t bid) { closed_bids.push_back(bid); };
+
+  // 1) Initial O_RDONLY open attaches RO passthrough (e.g. rsync --inplace).
+  int32_t bid1 = 0;
+  bool conflict = false;
+  ASSERT_TRUE(tracker.try_attach(
+      224, 1001, "v1",
+      [](int32_t *out, int *) {
+        *out = 55;
+        return true;
+      },
+      close_cb, &bid1, /*is_write_pt=*/false, &conflict));
+  EXPECT_EQ(bid1, 55);
+  EXPECT_FALSE(conflict);
+
+  // 2) Concurrent O_WRONLY open hits conflict -> EBUSY + 80ms per-inode cooldown.
+  EXPECT_FALSE(tracker.try_reserve_mutating_open(224, close_cb));
+  tracker.record_conflict_ebusy(224, /*cooldown_ms_override=*/80);
+  EXPECT_TRUE(tracker.is_in_conflict_cooldown(224));
+  EXPECT_EQ(tracker.stats().conflict_ebusy, 1u);
+
+  // Releasing the RO handle must close backing_id=55 instead of re-pooling it.
+  tracker.on_release(1001, close_cb, /*allow_pool=*/true);
+  ASSERT_EQ(closed_bids.size(), 1u);
+  EXPECT_EQ(closed_bids[0], 55);
+  EXPECT_EQ(tracker.stats().pooled_backing_ids, 0u);
+
+  // 3) Retry during cooldown: O_RDONLY skips passthrough cleanly -> concurrent
+  //    O_WRONLY succeeds without EBUSY!
+  int32_t bid2 = 0;
+  conflict = false;
+  EXPECT_FALSE(tracker.try_attach(
+      224, 1002, "v1",
+      [](int32_t *out, int *) {
+        *out = 66;
+        return true;
+      },
+      close_cb, &bid2, /*is_write_pt=*/false, &conflict));
+  EXPECT_FALSE(conflict);
+  EXPECT_EQ(bid2, 0);
+  ASSERT_TRUE(tracker.try_register_non_passthrough(224, 1002, close_cb));
+  ASSERT_TRUE(tracker.try_reserve_mutating_open(224, close_cb));
+  ASSERT_TRUE(tracker.try_register_non_passthrough(224, 1003, close_cb));
+  tracker.release_mutating_open_reservation(224);
+  tracker.on_release(1003, close_cb, /*allow_pool=*/false);
+  tracker.on_release(1002, close_cb, /*allow_pool=*/false);
+
+  // 4) After cooldown expires, RO passthrough attaches normally again.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_FALSE(tracker.is_in_conflict_cooldown(224));
+  int32_t bid3 = 0;
+  ASSERT_TRUE(tracker.try_attach(
+      224, 1004, "v2",
+      [](int32_t *out, int *) {
+        *out = 77;
+        return true;
+      },
+      close_cb, &bid3, /*is_write_pt=*/false, &conflict));
+  EXPECT_EQ(bid3, 77);
+  tracker.on_release(1004, close_cb, /*allow_pool=*/false);
+}
+
+TEST(CloudDriveRoadmapP2Test, VegasExcludesSlowMutatingWriteRpcsFromRttBackoff) {
+  auto cfg = make_test_gdrive_cfg();
+  cfg.adaptive_concurrency = true;
+  cfg.adaptive_concurrency_min = 2;
+  cfg.adaptive_concurrency_max = 16;
+
+  // Simulate realistic Google Drive latency: fast GET (~2ms) vs slower POST
+  // upload/mkdir (~25ms, >10x GET min_rtt).
+  auto transport = std::make_unique<CallbackHttpTransport>(
+      [](HttpRequest &req, HttpResponse &resp) -> int {
+        if (req.method == HttpMethod::kGet) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        } else {
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        resp.status = 200;
+        resp.body = R"({"id":"f1","name":"ok.bin","size":"5"})";
+        return 0;
+      });
+  auto shared = make_cloud_drive_shared(cfg);
+  ASSERT_NE(shared->adaptive_conc, nullptr);
+  shared->adaptive_conc->set_decrease_debounce_us_for_test(0);
+
+  auto api = new_google_drive_api(cfg, shared->tokens, std::move(transport));
+  api->set_adaptive_concurrency(shared->adaptive_conc);
+
+  // Seed fast GET min_rtt baseline (~2ms).
+  DriveItem item;
+  for (int i = 0; i < 6; ++i) {
+    ASSERT_EQ(api->get_item("f1", &item), 0);
+  }
+  const size_t limit_before = shared->adaptive_conc->current_limit();
+  EXPECT_EQ(shared->adaptive_conc->vegas_decreases(), 0ULL);
+
+  // Execute 8 slower POST mkdirs (~25ms, >10x GET min_rtt): must NOT trigger
+  // spurious Vegas cwnd decreases!
+  for (int i = 0; i < 8; ++i) {
+    DriveItem dir;
+    ASSERT_EQ(api->create_folder("root", "dir_" + std::to_string(i), &dir), 0);
+  }
+  EXPECT_EQ(shared->adaptive_conc->vegas_decreases(), 0ULL);
+  EXPECT_GE(shared->adaptive_conc->current_limit(), limit_before);
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem
