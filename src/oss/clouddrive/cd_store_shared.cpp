@@ -474,9 +474,14 @@ void CloudDriveShared::start_async_workers_if_needed() {
       while (true) {
         UploadJournalEntry entry;
         {
+          const uint64_t pressure_threshold =
+              (config.async_writeback_max_pending_bytes > 0)
+                  ? (config.async_writeback_max_pending_bytes * 4ULL) / 5ULL
+                  : 0;
           std::unique_lock<std::mutex> ulock(async_mu);
           while (!async_stopping &&
-                 !journal->claim_one_due_entry_fair(&entry, n)) {
+                 !journal->claim_one_due_entry_fair(&entry, n, 0,
+                                                    pressure_threshold)) {
             async_cv.wait_for(ulock, std::chrono::milliseconds(500));
           }
           if (entry.entry_id.empty() && async_stopping) break;

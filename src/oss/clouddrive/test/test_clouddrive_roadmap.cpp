@@ -3288,6 +3288,77 @@ TEST(CloudDriveRoadmapP2Test, GdriveAsyncUploadInlineModifiedTimeSkipsPostPatch)
   EXPECT_EQ(st.st_mtim.tv_sec, want_t2);
 }
 
+TEST(CloudDriveRoadmapP2Test,
+     UploadJournalFairSchedulerBytePressurePreemptsLargestWithoutStarvingSmall) {
+  TempDirGuard tmp("ossfs2-journal-pressure");
+  UploadJournal j(tmp.path, Provider::kGoogleDrive);
+  ASSERT_EQ(j.init(), 0);
+
+  std::string small_buf(4096, 's');
+  std::string med_buf(512 * 1024, 'm');
+  std::string big1_buf(6 * 1024 * 1024, 'A');
+  std::string big2_buf(5 * 1024 * 1024, 'B');
+  std::string big3_buf(4 * 1024 * 1024 + 4096, 'C');
+
+  auto enqueue_buf = [&](const std::string &path, const std::string &buf) {
+    struct iovec iov {
+      const_cast<char *>(buf.data()), buf.size()
+    };
+    IovecUploadSource src(&iov, 1);
+    UploadJournalEntry ent;
+    ASSERT_EQ(j.enqueue_async_upload(path, "", "root", path.substr(1), "", &src,
+                                     &ent, 0),
+              0);
+  };
+
+  // Enqueue tiny files FIRST (oldest FIFO), then medium & large packfiles last.
+  enqueue_buf("/s1.txt", small_buf);
+  enqueue_buf("/s2.txt", small_buf);
+  enqueue_buf("/s3.txt", small_buf);
+  enqueue_buf("/med.bin", med_buf);
+  enqueue_buf("/big3.pack", big3_buf);
+  enqueue_buf("/big1.pack", big1_buf);
+  enqueue_buf("/big2.pack", big2_buf);
+
+  // Total staged = ~15.5 MiB.
+  // 1) Below threshold (100 MiB): strict FIFO picks oldest tiny file /s1.txt.
+  UploadJournalEntry c0;
+  ASSERT_TRUE(
+      j.claim_one_due_entry_fair(&c0, /*total_workers=*/8, 0,
+                                 /*byte_pressure_threshold=*/100ULL * 1024 * 1024));
+  EXPECT_EQ(c0.path, "/s1.txt");
+  j.complete(c0.entry_id);
+
+  // 2) Under byte pressure (threshold = 8 MiB, 8 workers -> pressure_large_cap = 2):
+  //    Worker 1 preempts largest file (/big1.pack, 6 MiB). Remaining staged ~9.5 MiB >= 8 MiB.
+  UploadJournalEntry c1;
+  ASSERT_TRUE(j.claim_one_due_entry_fair(&c1, 8, 0, 8ULL * 1024 * 1024));
+  EXPECT_EQ(c1.path, "/big1.pack");
+
+  //    Worker 2 still sees staged ~9.5 MiB >= 8 MiB and heavy_in_flight=1 < 2 ->
+  //    preempts second largest (/big2.pack, 5 MiB).
+  UploadJournalEntry c2;
+  ASSERT_TRUE(j.claim_one_due_entry_fair(&c2, 8, 0, 8ULL * 1024 * 1024));
+  EXPECT_EQ(c2.path, "/big2.pack");
+
+  //    Worker 3: heavy_in_flight == 2 (cap reached) AND staged ~4.5 MiB < 8 MiB ->
+  //    MUST serve oldest small file (/s2.txt), never starving small-file lanes!
+  UploadJournalEntry c3;
+  ASSERT_TRUE(j.claim_one_due_entry_fair(&c3, 8, 0, 8ULL * 1024 * 1024));
+  EXPECT_EQ(c3.path, "/s2.txt");
+
+  //    Even with an ultra-low threshold (1 MiB), heavy_in_flight == 2 STILL
+  //    caps preemption so remaining workers keep draining small files (/s3.txt).
+  UploadJournalEntry c4;
+  ASSERT_TRUE(j.claim_one_due_entry_fair(&c4, 8, 0, 1ULL * 1024 * 1024));
+  EXPECT_EQ(c4.path, "/s3.txt");
+
+  j.complete(c1.entry_id);
+  j.complete(c2.entry_id);
+  j.complete(c3.entry_id);
+  j.complete(c4.entry_id);
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

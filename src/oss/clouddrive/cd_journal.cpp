@@ -1802,7 +1802,8 @@ bool UploadJournal::claim_one_due_entry(UploadJournalEntry *out, time_t now,
 }
 
 bool UploadJournal::claim_one_due_entry_fair(UploadJournalEntry *out,
-                                             size_t total_workers, time_t now) {
+                                             size_t total_workers, time_t now,
+                                             uint64_t byte_pressure_threshold) {
   if (active_path_count_.load(std::memory_order_acquire) == 0) return false;
   if (now == 0) now = time(nullptr);
   UploadJournalEntry snap;
@@ -1812,18 +1813,31 @@ bool UploadJournal::claim_one_due_entry_fair(UploadJournalEntry *out,
     std::lock_guard<std::mutex> l(mu_);
 
     size_t large_in_flight = 0;
+    size_t heavy_in_flight = 0;
     for (const auto &id : in_flight_) {
       auto it = entries_.find(id);
-      if (it != entries_.end() &&
-          it->second.file_size > kSmallFileThresholdBytes) {
-        large_in_flight++;
+      if (it != entries_.end()) {
+        if (it->second.file_size > kSmallFileThresholdBytes) {
+          large_in_flight++;
+        }
+        if (it->second.file_size >= kBytePressureLargeMinBytes) {
+          heavy_in_flight++;
+        }
       }
     }
     const bool restrict_to_small =
         total_workers >= 2 && large_in_flight >= total_workers - 1;
+    const size_t pressure_large_cap =
+        (total_workers >= 2)
+            ? std::min<size_t>(
+                  total_workers - 1,
+                  std::max<size_t>(1, std::min<size_t>(2, total_workers / 4)))
+            : 1;
 
     UploadJournalEntry *best_small = nullptr;
     UploadJournalEntry *best_any = nullptr;
+    UploadJournalEntry *best_largest = nullptr;
+    uint64_t staged_bytes = 0;
     auto is_older = [](const UploadJournalEntry &a,
                        const UploadJournalEntry &b) {
       return a.created_at < b.created_at ||
@@ -1831,8 +1845,12 @@ bool UploadJournal::claim_one_due_entry_fair(UploadJournalEntry *out,
     };
 
     for (auto &[id, entry] : entries_) {
-      if (entry.state != JournalState::kRetryPending ||
-          in_flight_.count(id) != 0 ||
+      if (entry.state == JournalState::kRetryPending) {
+        staged_bytes += entry.file_size;
+      } else {
+        continue;
+      }
+      if (in_flight_.count(id) != 0 ||
           in_flight_paths_.count(entry.path) != 0 ||
           entry.next_retry_at > now) {
         continue;
@@ -1843,15 +1861,35 @@ bool UploadJournal::claim_one_due_entry_fair(UploadJournalEntry *out,
       if (!restrict_to_small) {
         if (!best_any || is_older(entry, *best_any)) best_any = &entry;
       }
+      if (byte_pressure_threshold > 0 &&
+          entry.file_size >= kBytePressureLargeMinBytes &&
+          (!restrict_to_small || entry.file_size <= kSmallFileThresholdBytes)) {
+        if (!best_largest || entry.file_size > best_largest->file_size ||
+            (entry.file_size == best_largest->file_size &&
+             is_older(entry, *best_largest))) {
+          best_largest = &entry;
+        }
+      }
     }
 
-    // Always prefer due small files when any large upload is already in flight
-    // (or when large slots are saturated) so multi-GB uploads cannot starve
-    // small interactive writes.
-    UploadJournalEntry *best =
-        (best_small && (restrict_to_small || large_in_flight > 0)) ? best_small
-                                                                   : best_any;
-    if (!best) best = best_small;
+    // Under journal byte backpressure (unclaimed staged bytes >= threshold),
+    // dedicate up to pressure_large_cap (1-2) worker slots to largest-first
+    // uploads so giant packfiles behind thousands of tiny files drain quickly
+    // and clear foreground FLUSH backpressure without starving small-file lanes.
+    UploadJournalEntry *best = nullptr;
+    if (byte_pressure_threshold > 0 &&
+        staged_bytes >= byte_pressure_threshold &&
+        heavy_in_flight < pressure_large_cap && best_largest != nullptr) {
+      best = best_largest;
+    } else {
+      // Always prefer due small files when any large upload is already in
+      // flight (or when large slots are saturated) so multi-GB uploads cannot
+      // starve small interactive writes.
+      best = (best_small && (restrict_to_small || large_in_flight > 0))
+                 ? best_small
+                 : best_any;
+      if (!best) best = best_small;
+    }
     if (!best) return false;
 
     best->state = JournalState::kUploading;

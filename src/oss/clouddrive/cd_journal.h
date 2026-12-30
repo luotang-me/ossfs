@@ -300,8 +300,16 @@ class UploadJournal {
   // (total_workers - 1) large (> 4 MiB) uploads run concurrently so at least
   // one worker slot stays immediately available for small files.
   static constexpr uint64_t kSmallFileThresholdBytes = 4ULL * 1024 * 1024;
+  // Minimum file size eligible for largest-first preemption under journal byte
+  // backpressure (avoids breaking FIFO order when all queued files are tiny).
+  static constexpr uint64_t kBytePressureLargeMinBytes = 256ULL * 1024;
+  // When byte_pressure_threshold > 0 and unclaimed staged bytes reach or exceed
+  // byte_pressure_threshold, dedicates up to 1-2 worker slots (never starving
+  // small-file lanes) to largest-first uploads so giant queued files drain
+  // immediately and relieve foreground FLUSH backpressure.
   bool claim_one_due_entry_fair(UploadJournalEntry *out, size_t total_workers,
-                                time_t now = 0);
+                                time_t now = 0,
+                                uint64_t byte_pressure_threshold = 0);
 
   // Claims the latest queued kRetryPending entry for norm_path if its path is
   // not currently in flight (used to flush before rename/delete).
