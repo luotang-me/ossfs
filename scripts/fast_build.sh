@@ -22,7 +22,8 @@
 #   ./scripts/fast_build.sh stop-container                                   # Stop & remove persistent dev container
 #
 # Automatic Swap Management (enabled by default for build / obj / test / test-clouddrive):
-#   Uses scripts/build_swap.sh with scripts/build_swap.conf (if present) and
+#   Uses scripts/build_swap.sh with scripts/build_swap.conf (default backend:
+#   hybrid = high-priority zram + low-priority disk swapfile fallback) and
 #   --preserve-preexisting so existing persistent/external swap is reused
 #   without being deleted, while auto-created temporary swap expires via TTL
 #   or --swap-auto-release. Disable via --no-swap or OSSFS_FAST_BUILD_SWAP=0.
@@ -130,12 +131,18 @@ Build Options:
 Swap Options (enabled by default for build / obj / test / test-clouddrive):
   --swap / --no-swap         Enable or disable automatic swap management (env: OSSFS_FAST_BUILD_SWAP=1|0)
   --swap-config FILE         Config file for build_swap.sh (default: scripts/build_swap.conf if present)
-  --swap-size SIZE           Swap size, e.g. 8G, 4G (env: OSSFS_SWAP_SIZE)
-  --swap-path PATH           Swap file path (env: OSSFS_SWAP_FILE)
+  --swap-backend MODE        Swap backend: hybrid (default) | zram | file (env: OSSFS_SWAP_BACKEND)
+  --zram-size SIZE|PCT|auto  ZRAM size in hybrid/zram mode, e.g. 4G, 50%, auto (env: OSSFS_ZRAM_SIZE)
+  --zram-algo ALGO           ZRAM compression algorithm: zstd, lz4, lzo-rle, lzo (env: OSSFS_ZRAM_ALGO)
+  --zram-priority N          ZRAM swapon priority, default 100 (env: OSSFS_ZRAM_PRIORITY)
+  --zram-device DEV|auto     ZRAM device path, e.g. /dev/zram0 or auto (env: OSSFS_ZRAM_DEVICE)
+  --swap-size SIZE           Disk swapfile size, e.g. 8G, 4G (env: OSSFS_SWAP_SIZE)
+  --swap-path PATH           Disk swapfile path (env: OSSFS_SWAP_FILE)
+  --swap-priority N          Disk swapfile swapon priority (env: OSSFS_SWAP_PRIORITY)
   --swap-ttl DURATION        Idle auto-release TTL, e.g. 2h, 30m, 0 (env: OSSFS_SWAP_TTL)
-  --swap-swappiness N|keep   Set vm.swappiness during build (env: OSSFS_SWAPPINESS)
+  --swap-swappiness N|auto|keep  Set vm.swappiness during build (env: OSSFS_SWAPPINESS)
   --swap-auto-release        Release auto-created swap immediately when build exits
-  --swap-persistent          Persist auto-created swap in /etc/fstab + sysctl.d
+  --swap-persistent          Persist auto-created swap across reboots
   --swap-keep                Keep auto-created swap active without TTL/auto-release
   --swap-force               Pass --force to build_swap.sh
   --swap-dry-run             Pass --dry-run to build_swap.sh (shows planned swap & exec)
@@ -491,6 +498,26 @@ while [ $# -gt 0 ]; do
       shift
       SWAP_CONFIG="${1:?--swap-config requires a file path}"
       ;;
+    --swap-backend)
+      shift
+      SWAP_CLI_ARGS+=(--backend "${1:?--swap-backend requires hybrid|zram|file}")
+      ;;
+    --zram-size)
+      shift
+      SWAP_CLI_ARGS+=(--zram-size "${1:?--zram-size requires a size, percentage, or auto}")
+      ;;
+    --zram-algo)
+      shift
+      SWAP_CLI_ARGS+=(--zram-algo "${1:?--zram-algo requires an algorithm name}")
+      ;;
+    --zram-priority)
+      shift
+      SWAP_CLI_ARGS+=(--zram-priority "${1:?--zram-priority requires an integer}")
+      ;;
+    --zram-device)
+      shift
+      SWAP_CLI_ARGS+=(--zram-device "${1:?--zram-device requires auto or /dev/zramN}")
+      ;;
     --swap-size)
       shift
       SWAP_CLI_ARGS+=(--size "${1:?--swap-size requires a size}")
@@ -498,6 +525,10 @@ while [ $# -gt 0 ]; do
     --swap-path)
       shift
       SWAP_CLI_ARGS+=(--path "${1:?--swap-path requires a path}")
+      ;;
+    --swap-priority)
+      shift
+      SWAP_CLI_ARGS+=(--priority "${1:?--swap-priority requires an integer}")
       ;;
     --swap-ttl)
       shift
