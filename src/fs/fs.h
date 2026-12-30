@@ -464,6 +464,30 @@ class OssFs : public IFileSystemFuseLL {
     return bg_vcpu_env_.bg_obj_store_env->obj_stores[0]->is_ssec_encrypted();
   }
 
+  bool supports_atomic_excl_create() const {
+    if (!bg_vcpu_env_.bg_obj_store_env ||
+        bg_vcpu_env_.bg_obj_store_env->obj_stores.empty() ||
+        bg_vcpu_env_.bg_obj_store_env->obj_stores[0] == nullptr) {
+      return true;
+    }
+    return bg_vcpu_env_.bg_obj_store_env->obj_stores[0]
+        ->supports_atomic_excl_create();
+  }
+
+  bool is_parent_mtime_future(const struct timespec &now,
+                              const struct timespec &parent_mtime) const {
+    if (is_cloud_drive_mode()) {
+      // CloudDrive backends persist integer-second (or ms with slight server
+      // skew) mtimes, and create_internal() clamps now.tv_nsec = 0. Compare
+      // whole seconds so same-second rename/unlink/rmdir/link mutations or
+      // remote sub-second timestamps never falsely trigger synchronous remote
+      // set_times() RPCs on subsequent parent-mutating operations.
+      return now.tv_sec < parent_mtime.tv_sec;
+    }
+    return VersionedAttrCacheCoordinator::compare_timespec(now, parent_mtime) <
+           0;
+  }
+
   bool bypass_executor() const {
     return is_hdfs_mode();
   }

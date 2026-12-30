@@ -2253,14 +2253,12 @@ int OssFs::rename(uint64_t old_parent, std::string_view old_name,
     struct timespec now {};
     clock_gettime(CLOCK_REALTIME, &now);
     const bool op_was_future =
-        VersionedAttrCacheCoordinator::compare_timespec(
-            now, o_parent->attr.mtime) < 0;
+        is_parent_mtime_future(now, o_parent->attr.mtime);
     (void)VersionedAttrCacheCoordinator::global().try_update_parent_time_ordered(
         *o_parent, now, /*is_local_mutation=*/true);
     bool np_was_future = false;
     if (n_parent != o_parent) {
-      np_was_future = VersionedAttrCacheCoordinator::compare_timespec(
-                          now, n_parent->attr.mtime) < 0;
+      np_was_future = is_parent_mtime_future(now, n_parent->attr.mtime);
       (void)VersionedAttrCacheCoordinator::global()
           .try_update_parent_time_ordered(*n_parent, now,
                                           /*is_local_mutation=*/true);
@@ -3736,8 +3734,7 @@ int OssFs::unlink(uint64_t parent, std::string_view name, uid_t caller_uid,
     struct timespec now {};
     clock_gettime(CLOCK_REALTIME, &now);
     const bool parent_was_future =
-        VersionedAttrCacheCoordinator::compare_timespec(
-            now, parent_inode->attr.mtime) < 0;
+        is_parent_mtime_future(now, parent_inode->attr.mtime);
     (void)VersionedAttrCacheCoordinator::global().try_update_parent_time_ordered(
         *parent_inode, now, /*is_local_mutation=*/true);
     (void)sub_->parent_meta_coalescer_.record_dirty_parent(ref.parent_path, 0, &now);

@@ -318,6 +318,17 @@ class IObjStore {
     return put_object(path, iov, iovcnt, expected_crc64, mode, etag);
   }
 
+  // Returns true when O_CREAT|O_EXCL requires an immediate synchronous
+  // put_object_excl() during create_internal() (e.g. S3 If-None-Match: *
+  // cross-mount locking, or synchronous CloudDrive mounts without
+  // async_writeback). Non-S3 CloudDrives with async_writeback enabled return
+  // false so writable O_CREAT|O_EXCL defers upload to flush(), allowing
+  // short-lived lock/temp files (git *.lock, tmp_pack_*) to coalesce via
+  // 0-RTT journal rekey/discard instead of creating remote 0-byte stubs.
+  virtual bool supports_atomic_excl_create() const {
+    return true;
+  }
+
   virtual ssize_t put_object_from_fd(
       std::string_view path, int fd, off_t offset, size_t count,
       uint64_t *expected_crc64 = nullptr, std::string *etag = nullptr,

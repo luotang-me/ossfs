@@ -3359,6 +3359,53 @@ TEST(CloudDriveRoadmapP2Test,
   j.complete(c4.entry_id);
 }
 
+TEST(CloudDriveRoadmapP2Test, CloudDriveSupportsAtomicExclCreateMatrix) {
+  auto make_store = [](Provider prov, bool async_wb, const std::string &dir) {
+    CloudDriveConfig cfg;
+    cfg.provider = prov;
+    if (prov == Provider::kS3) {
+      cfg.s3_endpoint = "http://127.0.0.1:9000";
+      cfg.s3_bucket = "bkt";
+      cfg.s3_access_key = "ak";
+      cfg.s3_secret_key = "sk";
+    } else {
+      cfg.client_id = "cid";
+      cfg.client_secret = "csec";
+      cfg.refresh_token = "rt";
+      cfg.access_token = "tok";
+      cfg.access_token_expiry = time(nullptr) + 3600;
+    }
+    cfg.async_writeback = async_wb;
+    cfg.journal_dir = dir;
+    std::string err;
+    EXPECT_EQ(cfg.finalize(&err), 0) << err;
+    auto shared = make_cloud_drive_shared(cfg);
+    auto transport = std::make_unique<CallbackHttpTransport>(
+        [](HttpRequest &, HttpResponse &resp) -> int {
+          resp.status = 200;
+          resp.body = "{}";
+          return 0;
+        });
+    std::unique_ptr<ICloudDriveApi> api =
+        (prov == Provider::kS3)
+            ? new_s3_api(cfg, shared->tokens, std::move(transport),
+                         shared->provider_shared)
+            : new_google_drive_api(cfg, shared->tokens, std::move(transport),
+                                   shared->provider_shared);
+    return std::make_unique<CloudDriveStore>(shared, std::move(api),
+                                             ObjStoreOptions{});
+  };
+
+  TempDirGuard tmp("ossfs2-excl-matrix");
+  auto gd_async = make_store(Provider::kGoogleDrive, true, tmp.path + "/gda");
+  auto gd_sync = make_store(Provider::kGoogleDrive, false, tmp.path + "/gds");
+  auto s3_async = make_store(Provider::kS3, true, tmp.path + "/s3a");
+
+  EXPECT_FALSE(gd_async->supports_atomic_excl_create());
+  EXPECT_TRUE(gd_sync->supports_atomic_excl_create());
+  EXPECT_TRUE(s3_async->supports_atomic_excl_create());
+}
+
 }  // namespace
 }  // namespace clouddrive
 }  // namespace OssFileSystem

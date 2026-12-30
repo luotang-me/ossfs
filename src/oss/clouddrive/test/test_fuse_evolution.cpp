@@ -3590,5 +3590,290 @@ TEST(FuseEvolutionTest,
   fs::remove_all(tmp, ec);
 }
 
+TEST(FuseEvolutionTest, AsyncCloudDriveWritableOExclZeroRttCreateRenameUnlink) {
+  namespace fs = std::filesystem;
+  std::string tmp = make_temp_dir("async_oexcl_zero_rtt");
+
+  class GitFlowMockApi : public FuseEvoMockApi {
+   public:
+    clouddrive::Provider provider() const override {
+      return clouddrive::Provider::kGoogleDrive;
+    }
+    int create_folder(const std::string &parent_id, std::string_view name,
+                      clouddrive::DriveItem *out) override {
+      out->id = "dir-" + std::string(name);
+      out->parent_id = parent_id;
+      out->name = std::string(name);
+      out->is_dir = true;
+      out->size = 0;
+      out->mtime = {::time(nullptr), 0};
+      out->version = "v1";
+      std::lock_guard<std::mutex> lk(mu_);
+      items_[parent_id + "/" + out->name] = *out;
+      return 0;
+    }
+    int find_children(const std::string &parent_id, std::string_view name,
+                      std::vector<clouddrive::DriveItem> *out) override {
+      out->clear();
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = items_.find(parent_id + "/" + std::string(name));
+      if (it != items_.end()) out->push_back(it->second);
+      return 0;
+    }
+    int upload_new(const std::string &parent_id, std::string_view name,
+                   clouddrive::UploadSource *src, clouddrive::DriveItem *out,
+                   clouddrive::UploadSessionState * = nullptr) override {
+      upload_new_calls.fetch_add(1, std::memory_order_relaxed);
+      out->id = "file-" + std::string(name);
+      out->parent_id = parent_id;
+      out->name = std::string(name);
+      out->is_dir = false;
+      out->size = src ? src->size() : 0;
+      out->mtime = {::time(nullptr), 0};
+      out->version = "v1";
+      std::lock_guard<std::mutex> lk(mu_);
+      last_uploaded_name = std::string(name);
+      items_[parent_id + "/" + out->name] = *out;
+      return 0;
+    }
+    int upload_replace(const clouddrive::DriveItem &existing,
+                       clouddrive::UploadSource *src,
+                       clouddrive::DriveItem *out,
+                       clouddrive::UploadSessionState * = nullptr,
+                       const std::string * = nullptr) override {
+      upload_replace_calls.fetch_add(1, std::memory_order_relaxed);
+      *out = existing;
+      out->size = src ? src->size() : 0;
+      out->version = "v2";
+      return 0;
+    }
+    int move(const clouddrive::DriveItem &item,
+             const std::string &new_parent_id,
+             std::string_view new_name,
+             clouddrive::DriveItem *out) override {
+      rename_calls.fetch_add(1, std::memory_order_relaxed);
+      *out = item;
+      out->parent_id = new_parent_id;
+      out->name = std::string(new_name);
+      return 0;
+    }
+    int remove(const clouddrive::DriveItem &item) override {
+      remove_calls.fetch_add(1, std::memory_order_relaxed);
+      std::lock_guard<std::mutex> lk(mu_);
+      items_.erase(item.parent_id + "/" + item.name);
+      return 0;
+    }
+    int set_mtime(const clouddrive::DriveItem &item, struct timespec mtime,
+                  clouddrive::DriveItem *out) override {
+      set_mtime_calls.fetch_add(1, std::memory_order_relaxed);
+      *out = item;
+      out->mtime = mtime;
+      std::lock_guard<std::mutex> lk(mu_);
+      items_[item.parent_id + "/" + item.name] = *out;
+      return 0;
+    }
+    std::mutex mu_;
+    std::unordered_map<std::string, clouddrive::DriveItem> items_;
+    std::string last_uploaded_name;
+    std::atomic<int> upload_new_calls{0};
+    std::atomic<int> upload_replace_calls{0};
+    std::atomic<int> rename_calls{0};
+    std::atomic<int> remove_calls{0};
+    std::atomic<int> set_mtime_calls{0};
+  };
+
+  auto api_owned = std::make_unique<GitFlowMockApi>();
+  auto *api_raw = api_owned.get();
+
+  clouddrive::CloudDriveConfig cfg;
+  cfg.provider = clouddrive::Provider::kGoogleDrive;
+  cfg.client_id = "cid";
+  cfg.client_secret = "csec";
+  cfg.refresh_token = "rt";
+  cfg.access_token = "tok";
+  cfg.access_token_expiry = ::time(nullptr) + 3600;
+  cfg.root_folder_id = "root";
+  cfg.fast_list = false;
+  cfg.read_cache = false;
+  cfg.async_writeback = true;
+  cfg.async_writeback_delay_sec = 60;  // keep queued for 0-RTT rekey/discard
+  cfg.journal_dir = tmp + "/jrn";
+  cfg.meta_cache_path = tmp + "/meta.bin";
+  auto shared = clouddrive::make_cloud_drive_shared(cfg, {}, tmp);
+  ObjStoreOptions sopts;
+  sopts.cloud_drive_shared = shared;
+  auto *cd_store =
+      new clouddrive::CloudDriveStore(shared, std::move(api_owned), sopts);
+  EXPECT_FALSE(cd_store->supports_atomic_excl_create());
+  auto *executor =
+      new photon::Executor(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_NONE);
+  BackgroundVCpuEnv bg_env;
+  bg_env.bg_obj_store_env = new BGVCpuObjStoreEnv();
+  bg_env.bg_obj_store_env->add_obj_store_env(executor, cd_store);
+
+  OssFsOptions fs_opts;
+  fs_opts.storage_backend = IObjStore::StorageBackend::kCloudDrive;
+  fs_opts.temp_dir = tmp + "/stg";
+  fs::create_directories(fs_opts.temp_dir);
+  fs_opts.temp_dir_free_bytes = 0;
+  fs_opts.enable_admin_server = false;
+
+  {
+    OssFs ossfs(fs_opts, bg_env);
+    ASSERT_EQ(ossfs.init(), 0);
+
+    // 1. git lockfile flow: O_CREAT|O_EXCL|O_RDWR -> duplicate returns -EEXIST
+    //    -> write -> flush/release -> rename("index.lock" -> "index") in 0 RTT!
+    uint64_t nid1 = 0;
+    struct stat st1 {};
+    void *fh1 = nullptr;
+    ASSERT_EQ(ossfs.creat(1, "index.lock", O_CREAT | O_EXCL | O_RDWR, 0644, 0,
+                          0, 0022, &nid1, &st1, &fh1),
+              0);
+    EXPECT_EQ(api_raw->upload_new_calls.load(), 0)
+        << "writable O_CREAT|O_EXCL on async Google Drive must not upload 0-byte stub";
+
+    uint64_t dup_nid = 0;
+    struct stat dup_st {};
+    void *dup_fh = nullptr;
+    EXPECT_EQ(ossfs.creat(1, "index.lock", O_CREAT | O_EXCL | O_RDWR, 0644, 0,
+                          0, 0022, &dup_nid, &dup_st, &dup_fh),
+              -EEXIST);
+
+    const char *data = "git-index-bytes";
+    ASSERT_EQ(ossfs.write(nid1, fh1, data, strlen(data), 0),
+              static_cast<ssize_t>(strlen(data)));
+    ASSERT_EQ(ossfs.flush(nid1, fh1), 0);
+    ASSERT_EQ(ossfs.release(nid1, fh1), 0);
+    ASSERT_EQ(ossfs.rename(1, "index.lock", 1, "index", 0), 0);
+    EXPECT_EQ(api_raw->upload_new_calls.load(), 0);
+    EXPECT_EQ(api_raw->upload_replace_calls.load(), 0);
+    EXPECT_EQ(api_raw->rename_calls.load(), 0);
+    EXPECT_EQ(api_raw->remove_calls.load(), 0);
+
+    // Flushing journal commits ONLY "/index" once (zero remote traffic for ".lock").
+    shared->journal->promote_all_delayed_entries();
+    clouddrive::RecoveryReport rep;
+    ASSERT_EQ(cd_store->recover_pending_uploads(&rep), 0);
+    EXPECT_EQ(rep.recovered, 1u);
+    EXPECT_EQ(api_raw->upload_new_calls.load(), 1);
+    EXPECT_EQ(api_raw->last_uploaded_name, "index");
+
+    // 2. Short-lived lockfile created with O_CREAT|O_EXCL and unlinked after close
+    //    is discarded locally in 0 RTT (zero remote upload, zero remote trash).
+    uint64_t nid2 = 0;
+    struct stat st2 {};
+    void *fh2 = nullptr;
+    ASSERT_EQ(ossfs.creat(1, "temp.lock", O_CREAT | O_EXCL | O_RDWR, 0644, 0, 0,
+                          0022, &nid2, &st2, &fh2),
+              0);
+    ASSERT_EQ(ossfs.write(nid2, fh2, "tmp", 3, 0), 3);
+    ASSERT_EQ(ossfs.flush(nid2, fh2), 0);
+    ASSERT_EQ(ossfs.release(nid2, fh2), 0);
+    ASSERT_EQ(ossfs.unlink(1, "temp.lock"), 0);
+    EXPECT_EQ(api_raw->upload_new_calls.load(), 1);
+    EXPECT_EQ(api_raw->remove_calls.load(), 0);
+    EXPECT_FALSE(shared->journal->has_active_for_path("/temp.lock"));
+
+    // 3. Open-then-unlink temp file (git tmp_pack_*) uses zero-RPC detached
+    //    pending_create path (0 remote uploads, 0 remote deletes).
+    uint64_t nid3 = 0;
+    struct stat st3 {};
+    void *fh3 = nullptr;
+    ASSERT_EQ(ossfs.creat(1, "tmp_pack_abc", O_CREAT | O_EXCL | O_RDWR, 0644, 0,
+                          0, 0022, &nid3, &st3, &fh3),
+              0);
+    ASSERT_EQ(ossfs.unlink(1, "tmp_pack_abc"), 0);
+    ASSERT_EQ(ossfs.write(nid3, fh3, "pack", 4, 0), 4);
+    ASSERT_EQ(ossfs.flush(nid3, fh3), 0);
+    ASSERT_EQ(ossfs.release(nid3, fh3), 0);
+    EXPECT_EQ(api_raw->upload_new_calls.load(), 1);
+    EXPECT_EQ(api_raw->remove_calls.load(), 0);
+
+    // 4. Writable O_CREAT|O_EXCL closed empty still persists 0-byte file via journal.
+    uint64_t nid4 = 0;
+    struct stat st4 {};
+    void *fh4 = nullptr;
+    ASSERT_EQ(ossfs.creat(1, "empty_excl.txt", O_CREAT | O_EXCL | O_RDWR, 0644,
+                          0, 0, 0022, &nid4, &st4, &fh4),
+              0);
+    ASSERT_EQ(ossfs.flush(nid4, fh4), 0);
+    ASSERT_EQ(ossfs.release(nid4, fh4), 0);
+    EXPECT_TRUE(shared->journal->has_active_for_path("/empty_excl.txt"));
+
+    // 5. Same-second create -> rename -> create -> unlink -> create inside a
+    //    subdirectory must NOT falsely trigger synchronous remote set_mtime()
+    //    due to sub-second tv_nsec mismatch between rename/unlink and create.
+    uint64_t sub_nid = 0;
+    struct stat sub_st {};
+    ASSERT_EQ(ossfs.mkdir(1, "sub", 0755, 0, 0, 0022, &sub_nid, &sub_st), 0);
+
+    uint64_t sn1 = 0, sn2 = 0, sn3 = 0, sn4 = 0;
+    struct stat sst {};
+    void *sfh1 = nullptr, *sfh2 = nullptr, *sfh3 = nullptr, *sfh4 = nullptr;
+    ASSERT_EQ(ossfs.creat(sub_nid, "a.lock", O_CREAT | O_EXCL | O_RDWR, 0644, 0,
+                          0, 0022, &sn1, &sst, &sfh1),
+              0);
+    ASSERT_EQ(ossfs.write(sn1, sfh1, "aaa", 3, 0), 3);
+    ASSERT_EQ(ossfs.flush(sn1, sfh1), 0);
+    ASSERT_EQ(ossfs.release(sn1, sfh1), 0);
+    ASSERT_EQ(ossfs.rename(sub_nid, "a.lock", sub_nid, "a", 0), 0);
+
+    ASSERT_EQ(ossfs.creat(sub_nid, "b.lock", O_CREAT | O_EXCL | O_RDWR, 0644, 0,
+                          0, 0022, &sn2, &sst, &sfh2),
+              0);
+    ASSERT_EQ(ossfs.write(sn2, sfh2, "bbb", 3, 0), 3);
+    ASSERT_EQ(ossfs.flush(sn2, sfh2), 0);
+    ASSERT_EQ(ossfs.release(sn2, sfh2), 0);
+    ASSERT_EQ(ossfs.unlink(sub_nid, "b.lock"), 0);
+
+    ASSERT_EQ(ossfs.creat(sub_nid, "c.lock", O_CREAT | O_EXCL | O_RDWR, 0644, 0,
+                          0, 0022, &sn3, &sst, &sfh3),
+              0);
+    ASSERT_EQ(ossfs.unlink(sub_nid, "c.lock"), 0);
+    ASSERT_EQ(ossfs.write(sn3, sfh3, "ccc", 3, 0), 3);
+    ASSERT_EQ(ossfs.flush(sn3, sfh3), 0);
+    ASSERT_EQ(ossfs.release(sn3, sfh3), 0);
+
+    ASSERT_EQ(ossfs.creat(sub_nid, "d.lock", O_CREAT | O_EXCL | O_RDWR, 0644, 0,
+                          0, 0022, &sn4, &sst, &sfh4),
+              0);
+    ASSERT_EQ(ossfs.flush(sn4, sfh4), 0);
+    ASSERT_EQ(ossfs.release(sn4, sfh4), 0);
+
+    EXPECT_EQ(api_raw->set_mtime_calls.load(), 0)
+        << "same-second create after rename/unlink must not fire spurious "
+           "remote set_times() on parent directory";
+
+    // Explicit future parent mtime (+1 day) MUST still trigger remote set_times
+    // reset when a subsequent child is created.
+    const time_t future_sec = ::time(nullptr) + 86400;
+    struct stat future_st {};
+    future_st.st_mtim = timespec{future_sec, 0};
+    ASSERT_EQ(ossfs.setattr(sub_nid, &future_st, FUSE_SET_ATTR_MTIME, nullptr,
+                            0, 0),
+              0);
+    const int calls_after_setattr = api_raw->set_mtime_calls.load();
+    EXPECT_EQ(calls_after_setattr, 1);
+
+    uint64_t sn5 = 0;
+    void *sfh5 = nullptr;
+    ASSERT_EQ(ossfs.creat(sub_nid, "after_future.lock",
+                          O_CREAT | O_EXCL | O_RDWR, 0644, 0, 0, 0022, &sn5,
+                          &sst, &sfh5),
+              0);
+    ASSERT_EQ(ossfs.flush(sn5, sfh5), 0);
+    ASSERT_EQ(ossfs.release(sn5, sfh5), 0);
+    EXPECT_EQ(api_raw->set_mtime_calls.load(), calls_after_setattr + 1);
+    struct stat sub_after {};
+    ASSERT_EQ(ossfs.getattr(sub_nid, &sub_after), 0);
+    EXPECT_LT(sub_after.st_mtim.tv_sec, future_sec - 1000);
+  }
+
+  delete bg_env.bg_obj_store_env;
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 }  // namespace OssFileSystem

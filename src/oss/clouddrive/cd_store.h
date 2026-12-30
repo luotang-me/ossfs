@@ -443,6 +443,11 @@ class CloudDriveStore : public IObjStore {
                           mode_t mode = 0755,
                           std::string *etag = nullptr) override;
 
+  bool supports_atomic_excl_create() const override {
+    return !shared_->config.async_writeback ||
+           api_->provider() == Provider::kS3;
+  }
+
   ssize_t put_object_from_fd(std::string_view path, int fd, off_t offset,
                              size_t count, uint64_t *expected_crc64 = nullptr,
                              std::string *etag = nullptr,

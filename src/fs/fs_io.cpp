@@ -1673,8 +1673,7 @@ int OssFs::rmdir(uint64_t parent, std::string_view name) {
   {
     clock_gettime(CLOCK_REALTIME, &rmdir_now);
     parent_was_future =
-        VersionedAttrCacheCoordinator::compare_timespec(
-            rmdir_now, parent_inode->attr.mtime) < 0;
+        is_parent_mtime_future(rmdir_now, parent_inode->attr.mtime);
     (void)VersionedAttrCacheCoordinator::global().try_update_parent_time_ordered(
         *parent_inode, rmdir_now, /*is_local_mutation=*/true);
     (void)sub_->parent_meta_coalescer_.record_dirty_parent(ref.parent_path, 0,
@@ -2087,8 +2086,7 @@ int OssFs::link(uint64_t ino, uint64_t newparent, std::string_view newname,
       struct timespec link_now {};
       clock_gettime(CLOCK_REALTIME, &link_now);
       const bool parent_was_future =
-          VersionedAttrCacheCoordinator::compare_timespec(
-              link_now, parent_dir->attr.mtime) < 0;
+          is_parent_mtime_future(link_now, parent_dir->attr.mtime);
       (void)VersionedAttrCacheCoordinator::global()
           .try_update_parent_time_ordered(*parent_dir, link_now,
                                           /*is_local_mutation=*/true);
@@ -2167,8 +2165,7 @@ int OssFs::link(uint64_t ino, uint64_t newparent, std::string_view newname,
     struct timespec link_now {};
     clock_gettime(CLOCK_REALTIME, &link_now);
     const bool parent_was_future =
-        VersionedAttrCacheCoordinator::compare_timespec(
-            link_now, parent_dir->attr.mtime) < 0;
+        is_parent_mtime_future(link_now, parent_dir->attr.mtime);
     (void)VersionedAttrCacheCoordinator::global()
         .try_update_parent_time_ordered(*parent_dir, link_now,
                                         /*is_local_mutation=*/true);

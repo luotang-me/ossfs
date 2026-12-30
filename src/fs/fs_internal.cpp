@@ -834,13 +834,20 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
     sub_->symlink_split_epochs_.end_write(full_path);
   } else {
     // kFile
-    // P52 (P1-01): Immediately persist empty file on mknod (fh == nullptr) OR
-    // CloudDrive S3 open(O_CREAT|O_EXCL) / open(O_CREAT|O_RDONLY) so atomic
-    // creation visibility & O_RDONLY empty files never vanish without a write!
+    // P52 (P1-01): Immediately persist empty file on mknod (fh == nullptr),
+    // CloudDrive O_CREAT|O_RDONLY (never flushed with data), OR O_CREAT|O_EXCL
+    // when the backend requires immediate atomic exclusive creation (e.g. S3
+    // If-None-Match: * or sync CloudDrive without async_writeback). On non-S3
+    // CloudDrives with async_writeback enabled, writable O_CREAT|O_EXCL defers
+    // upload to flush(): single-mount uniqueness is already enforced above via
+    // parent inode_lock + lookup/stat_remote, avoiding synchronous 0-byte POSTs
+    // and preserving 0-RTT journal rekey/discard for short-lived lock/temp
+    // files (git *.lock, tmp_pack_*, editor atomic saves).
     const bool need_immediate_put =
         (fh == nullptr) ||
         (is_cloud_drive_mode() &&
-         (((flags & O_EXCL) != 0) || ((flags & O_ACCMODE) == O_RDONLY)));
+         (((flags & O_ACCMODE) == O_RDONLY) ||
+          (((flags & O_EXCL) != 0) && supports_atomic_excl_create())));
     if (need_immediate_put) {
       iovec iov{nullptr, 0};
       uint64_t expected_crc64 = 0;
@@ -969,13 +976,20 @@ int OssFs::create_internal(uint64_t parent, std::string_view name, int flags,
   }
   parent_inode->name_cache.record_add(name);
   const bool parent_was_future =
-      VersionedAttrCacheCoordinator::compare_timespec(now,
-                                                      parent_inode->attr.mtime) <
-      0;
+      is_parent_mtime_future(now, parent_inode->attr.mtime);
+  // Preserve same-second sub-second monotonicity on parent_inode when
+  // create_internal() clamped now.tv_nsec = 0 in CloudDrive mode.
+  const struct timespec parent_now =
+      (is_cloud_drive_mode() && !parent_was_future &&
+       parent_inode->attr.mtime.tv_sec == now.tv_sec &&
+       parent_inode->attr.mtime.tv_nsec > now.tv_nsec)
+          ? parent_inode->attr.mtime
+          : now;
   (void)VersionedAttrCacheCoordinator::global().try_update_parent_time_ordered(
-      *parent_inode, now, /*is_local_mutation=*/true);
+      *parent_inode, parent_now, /*is_local_mutation=*/true);
   if (!ref.inode_path.empty()) {
-    (void)sub_->parent_meta_coalescer_.record_dirty_parent(ref.inode_path, 0, &now);
+    (void)sub_->parent_meta_coalescer_.record_dirty_parent(ref.inode_path, 0,
+                                                           &parent_now);
   }
   if (parent_was_future && is_cloud_drive_mode() && !ref.inode_path.empty()) {
     int64_t now_ms = static_cast<int64_t>(now.tv_sec) * 1000LL +
