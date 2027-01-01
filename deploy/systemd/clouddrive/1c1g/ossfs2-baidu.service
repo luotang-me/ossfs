@@ -1,0 +1,65 @@
+[Unit]
+Description=Mount Baidu Netdisk at /root/baidu via ossfs2
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+LimitNOFILE=65536
+RuntimeDirectory=ossfs2
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0700
+ExecStartPre=/bin/mkdir -p -m 0700 /root/baidu /var/cache/ossfs2/rc/baidu /var/cache/ossfs2/stg/baidu /var/cache/ossfs2/journal/baidu /var/log/ossfs2/baidu
+ExecStart=/root/web/ossfs/bin/ossfs2 mount /root/baidu \
+    --f \
+    --cloud_drive_config=/root/web/ossfs/conf/baidu.json \
+    --log_dir=/var/log/ossfs2/baidu \
+    --log_level=info \
+    --temp_dir=/var/cache/ossfs2/stg/baidu \
+    --allow_other=false \
+    --enable_ipv6=false \
+    --ro=false \
+    --umask=0077 \
+    --memory_target=128MiB \
+    --total_mem_limit=128MiB \
+    --fuse_threads=1 \
+    --fuse_clone_fd=true \
+    --fuse_splice_write=true \
+    --readdirplus=true \
+    --fuse_io_uring=auto \
+    --fuse_io_uring_q_depth=16 \
+    --fuse_io_uring_async_workers=1 \
+    --fuse_io_uring_bufpool=auto \
+    --fuse_max_background=64 \
+    --fuse_congestion_threshold=0 \
+    --fuse_max_readahead=8388608 \
+    --fuse_bdi_read_ahead_kb=4096 \
+    --fuse_max_write=1048576 \
+    --direct_io=false \
+    --fuse_parallel_direct_writes=true \
+    --fuse_passthrough=true \
+    --fuse_passthrough_write=false \
+    --fuse_passthrough_backing_pool_size=128 \
+    --fuse_atomic_o_trunc=true \
+    --fuse_skip_access=true \
+    --fuse_notify_store=true \
+    --fuse_deny_names=.DS_Store,._*,Thumbs.db \
+    --fuse_explicit_inval_data=true \
+    --writeback_cache=false \
+    --sync_upload=true \
+    --open_cache_sec=15 \
+    --fuse_attr_timeout=15 \
+    --fuse_entry_timeout=15 \
+    --negative_timeout=3 \
+    --metrics_ip=127.0.0.1 \
+    --metrics_port=19103 \
+    --metrics_filter=io,oss,internal
+ExecStartPost=/bin/bash -c 'for i in $(seq 1 60); do findmnt -rn /root/baidu >/dev/null 2>&1 && exit 0; sleep 0.5; done; exit 1'
+ExecStopPost=-/bin/fusermount3 -u -z /root/baidu
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target
