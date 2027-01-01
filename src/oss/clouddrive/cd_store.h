@@ -45,6 +45,13 @@
 #include "common/persist_slot_table.h"
 #include "common/s3_zero_head.h"
 #include "common/sharded_histogram.h"
+#include "fs/tiered_cache/chain_builder.h"
+#include "fs/tiered_cache/local_fs_tier.h"
+#include "fs/tiered_cache/local_ssd_tier.h"
+#include "fs/tiered_cache/p2p_agent_tier.h"
+#include "fs/tiered_cache/p2p_root_fs.h"
+#include "fs/tiered_cache/shm_file_cache.h"
+#include "fs/tiered_cache/tiered_cache_pipeline.h"
 #include "oss/obj_store.h"
 
 namespace OssFileSystem {
@@ -58,6 +65,7 @@ struct CloudDriveShared {
   ~CloudDriveShared();
 
   CloudDriveConfig config;
+  std::string config_file_path;
   std::shared_ptr<OAuthTokenManager> tokens;
   std::shared_ptr<IdPathCache> id_cache;
   std::shared_ptr<DownloadUrlCache> download_urls;
@@ -84,6 +92,17 @@ struct CloudDriveShared {
   std::unique_ptr<CloudDriveAdminServer> admin_server;
   std::unique_ptr<ShmRingServer> shm_ring_server;
   std::unique_ptr<PeerCacheCluster> peer_cache;
+  // Unified composable file cache pipeline:
+  //   Local FS (mem [SHM] & ssd/file) -> P2P FS (Agent)
+  //   -> Root FS (Root mem & ssd/file) -> Remote FS (S3/OneDrive/GDrive/Baidu).
+  std::shared_ptr<tiered_cache::LocalFsTier> local_fs;
+  std::shared_ptr<tiered_cache::ShmFileCache> shm_cache;
+  std::shared_ptr<tiered_cache::LocalSsdTier> ssd_tier;
+  std::shared_ptr<tiered_cache::P2pAgentTier> p2p_agent;
+  std::shared_ptr<tiered_cache::RootFsClientTier> root_client;
+  std::shared_ptr<tiered_cache::TieredCachePipeline> tiered_cache;
+  std::string tiered_cache_scope;
+  std::string tiered_cache_chain_desc;
   std::mutex swr_mu;
   std::unordered_set<std::string> swr_refreshing;
   std::unordered_set<std::string> meta_prefetch_inflight;
@@ -579,6 +598,14 @@ class CloudDriveStore : public IObjStore {
 
   // Remote trash management (e.g. Google Drive emptyTrash / untrash).
   int empty_trash();
+
+  std::string handle_tiered_cache_admin(std::string_view action,
+                                        std::string_view param) override {
+    if (shared_ && shared_->tiered_cache) {
+      return shared_->tiered_cache->handle_admin_command(action, param);
+    }
+    return {};
+  }
   int untrash_item(const std::string &item_id, DriveItem *out = nullptr);
 
   int is_dir_empty(std::string_view path, bool &is_empty) override;

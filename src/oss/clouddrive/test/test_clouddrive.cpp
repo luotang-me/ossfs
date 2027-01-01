@@ -4195,6 +4195,10 @@ TEST(CloudDriveMockServerTest, DaemonUdsLineProtocolStatsEmptyParamNoCrash) {
   ASSERT_EQ(mounted->fs->init(), 0);
 
   std::string uds_path = Admin::generate_uds_path_from_pid(::getpid());
+  if (::geteuid() != 0 && ::access(uds_path.c_str(), F_OK) != 0) {
+    GTEST_SKIP() << "Daemon UDS dir /run/ossfs2 is not writable for non-root UID "
+                 << ::geteuid();
+  }
   ASSERT_EQ(::access(uds_path.c_str(), F_OK), 0);
 
   auto send_line = [&](const std::string &line, bool *ok_out) -> std::string {

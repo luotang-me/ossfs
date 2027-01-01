@@ -280,6 +280,17 @@ CloudDriveShared::~CloudDriveShared() {
     peer_cache->stop();
     peer_cache.reset();
   }
+  if (p2p_agent) {
+    p2p_agent->stop_server();
+    p2p_agent.reset();
+  }
+  tiered_cache.reset();
+  root_client.reset();
+  ssd_tier.reset();
+  if (shm_cache) {
+    shm_cache->close(/*keep_shm_files=*/config.shm_cache_reattach);
+    shm_cache.reset();
+  }
   disk_probe.reset();
   if (!quota_mount_id.empty()) {
     MountInstanceManager::global().shared_quota().leave(quota_mount_id);
@@ -603,6 +614,7 @@ void CloudDriveShared::save_meta_cache_if_dirty(bool force) {
 void CloudDriveShared::forget_all_caches() {
   if (id_cache) id_cache->clear_keeping_root();
   if (download_urls) download_urls->clear();
+  if (tiered_cache) tiered_cache->clear();
   create_baseline.clear();
   single_link_evidence.clear();
   {
@@ -627,6 +639,26 @@ void CloudDriveShared::check_sighup_forget() {
                                                 std::memory_order_acq_rel)) {
     LOG_INFO("cloud drive received SIGHUP cache-forget signal (epoch=`)", cur);
     forget_all_caches();
+    // Live hot-reload of tiered_cache_chain & p2p_root_addrs from config_file_path.
+    if (tiered_cache && !config_file_path.empty()) {
+      CloudDriveConfig fresh_cfg;
+      std::string err;
+      if (load_cloud_drive_config(config_file_path, &fresh_cfg, &err) == 0) {
+        std::string cerr;
+        if (tiered_cache->apply_runtime_chain_spec(
+                fresh_cfg.tiered_cache_chain, &cerr) == 0) {
+          LOG_INFO("SIGHUP hot-reloaded tiered_cache_chain=`",
+                   fresh_cfg.tiered_cache_chain);
+        }
+        auto fresh_roots =
+            tiered_cache::parse_addr_list(fresh_cfg.p2p_root_addrs);
+        if (!fresh_roots.empty()) {
+          (void)tiered_cache->update_p2p_roots(fresh_roots);
+          LOG_INFO("SIGHUP hot-reloaded p2p_root_addrs=`",
+                   fresh_cfg.p2p_root_addrs);
+        }
+      }
+    }
   }
 }
 
@@ -667,6 +699,7 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
   register_rdma_http_transport_factories();
   auto shared = std::make_shared<CloudDriveShared>();
   shared->config = config;
+  shared->config_file_path = config_path;
   shared->effective_cpu_info = probe_effective_cpus_cached();
   shared->auto_budget = AutoResourceBudget::from_effective_cpus(
       shared->effective_cpu_info.effective_cpus, false);
@@ -1084,7 +1117,24 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
       if (len == 0) return 0;
       std::string norm = normalize_path(req_path);
       if (raw->is_ignored_path(norm)) return -ENOENT;
-      // Fast path: zero-copy read directly from SparseReadCache into memfd arena.
+      // Fast path 1: serve hot blocks directly from Unified TieredCache
+      // (L1 SHM Mem -> L2 Local SSD) into the USRBIO memfd arena.
+      if (raw->tiered_cache && raw->id_cache) {
+        DriveItem item;
+        if (raw->id_cache->get(norm, &item) && !item.is_dir &&
+            !item.version.empty() && item.export_mime.empty()) {
+          if (offset >= item.size) return 0;
+          size_t clamped = std::min<uint64_t>(len, item.size - offset);
+          tiered_cache::TierReadContext tctx;
+          tctx.bypass_p2p = true;
+          tctx.bypass_root = true;
+          ssize_t thit = raw->tiered_cache->read_range(
+              raw->tiered_cache_scope, norm, item.version, item.size, offset,
+              dst, clamped, &tctx, nullptr);
+          if (thit >= 0) return thit;
+        }
+      }
+      // Fast path 2: zero-copy read directly from SparseReadCache into memfd arena.
       if (raw->read_cache && raw->id_cache) {
         DriveItem item;
         if (raw->id_cache->get(norm, &item) && !item.is_dir &&
@@ -1157,6 +1207,205 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
     } else {
       LOG_WARN("cloud drive LAN peer cache failed to start on `",
                config.peer_cache_listen_addr);
+    }
+  }
+  // Unified Composable Multi-Tier File Cache Pipeline:
+  //   Local FS (independently toggleable SHM mem & SSD/file)
+  //   -> P2P FS (Agent) -> Root FS (Root mem & ssd/file) -> Remote FS.
+  // Supports arbitrary topologies via `config.tiered_cache_chain`, e.g.
+  //   "local(mem,ssd)->p2p->root->remote", "local(mem,ssd)->remote",
+  //   "local(ssd)->remote", "local->root->remote", "p2p->root->remote".
+  const auto ssd_eng_kind =
+      tiered_cache::engine::parse_disk_cache_engine_kind(
+          config.ssd_cache_engine);
+  const auto ssd_io_kind =
+      tiered_cache::storage::parse_storage_io_engine_kind(
+          config.ssd_io_engine);
+  const bool use_custom_ssd_engine =
+      (ssd_eng_kind == tiered_cache::engine::DiskCacheEngineKind::kChunkBlock) ||
+      (ssd_io_kind !=
+       tiered_cache::storage::StorageIoEngineKind::kPosixBuffered) ||
+      !config.ssd_device_path.empty();
+  const bool explicit_chain =
+      (!config.tiered_cache_chain.empty() &&
+       config.tiered_cache_chain != "auto");
+  const bool want_tiered =
+      config.tiered_cache_enabled || explicit_chain ||
+      config.shm_cache_enabled || config.p2p_enabled ||
+      config.root_fs_enabled || !config.p2p_root_addrs.empty() ||
+      !config.p2p_listen_addr.empty() || use_custom_ssd_engine;
+  if (want_tiered) {
+    shared->tiered_cache_scope =
+        std::string(provider_name(config.provider)) + ":" +
+        derive_read_cache_account_scope(config);
+    const uint64_t tc_bs =
+        shared->read_cache ? shared->read_cache->block_size()
+                           : config.tiered_cache_block_size;
+    auto root_addrs = tiered_cache::parse_addr_list(config.p2p_root_addrs);
+
+    tiered_cache::ChainBuildOptions copts;
+    copts.chain_spec = config.tiered_cache_chain;
+    copts.block_size = tc_bs;
+    copts.enable_singleflight = true;
+    copts.promote_on_hit = true;
+    copts.demote_mem_to_ssd_on_evict = config.shm_cache_demote_to_ssd;
+    copts.async_ssd_writeback = config.ssd_async_writeback;
+    copts.parallel_fetch_concurrency = config.tiered_cache_parallel_fetch;
+    copts.prefetch_blocks_ahead = config.tiered_cache_prefetch_ahead;
+    copts.adaptive_batch_prefetch = config.tiered_cache_adaptive_batch_prefetch;
+
+    const bool ssd_avail =
+        !ssec_active &&
+        (shared->read_cache != nullptr ||
+         (use_custom_ssd_engine &&
+          (!config.ssd_device_path.empty() || !config.read_cache_dir.empty() ||
+           ssd_io_kind ==
+               tiered_cache::storage::StorageIoEngineKind::kMemory)));
+    copts.enable_local_mem =
+        config.shm_cache_enabled ||
+        (config.tiered_cache_enabled && !ssd_avail && !config.p2p_enabled &&
+         !config.root_fs_enabled && root_addrs.empty() && !explicit_chain);
+    copts.enable_local_ssd = ssd_avail;
+
+    copts.mem_opts.backend =
+        (config.shm_cache_backend == "dram")
+            ? tiered_cache::ShmFileCache::BackendKind::kDramAnon
+            : tiered_cache::ShmFileCache::BackendKind::kPosixShm;
+    copts.mem_opts.evict_policy =
+        (config.shm_cache_evict_policy == "lru")
+            ? tiered_cache::ShmFileCache::EvictPolicy::kLRU
+        : (config.shm_cache_evict_policy == "fifo")
+            ? tiered_cache::ShmFileCache::EvictPolicy::kFIFO
+            : tiered_cache::ShmFileCache::EvictPolicy::k2Q;
+    copts.mem_opts.shm_dir = config.shm_cache_dir;
+    copts.mem_opts.instance_name =
+        config.shm_cache_name.empty()
+            ? ("cd_" + derive_read_cache_account_scope(config))
+            : config.shm_cache_name;
+    copts.mem_opts.max_bytes = config.shm_cache_max_bytes;
+    copts.mem_opts.segment_bytes = config.shm_cache_segment_bytes;
+    copts.mem_opts.slab_bytes = config.shm_cache_slab_bytes;
+    copts.mem_opts.block_size = tc_bs;
+    copts.mem_opts.num_shards = config.shm_cache_shards;
+    copts.mem_opts.reattach_if_exists = config.shm_cache_reattach;
+    copts.mem_opts.read_only_attach = config.shm_cache_read_only;
+    copts.mem_opts.reattach_wait_timeout_ms = config.shm_cache_reattach_wait_ms;
+    copts.mem_opts.enable_crc32c = config.shm_cache_crc32c;
+    copts.mem_opts.enable_hugepages = config.shm_cache_hugepages;
+    copts.mem_opts.enable_mlock = config.shm_cache_mlock;
+    copts.mem_opts.async_mlock = config.shm_cache_async_mlock;
+    copts.mem_opts.async_page_scanner = config.shm_cache_async_page_scanner;
+    copts.mem_opts.default_ttl_sec = config.shm_cache_ttl_sec;
+    copts.mem_opts.default_idle_ttl_sec = config.shm_cache_idle_ttl_sec;
+    copts.mem_opts.default_scope_quota_bytes =
+        config.shm_cache_scope_quota_bytes;
+    copts.mem_opts.min_free_shm_bytes = config.shm_cache_min_free_bytes;
+    copts.mem_opts.enable_cgroup_auto_shrink = config.shm_cgroup_auto_shrink;
+    copts.mem_opts.cgroup_high_watermark_pct =
+        config.shm_cgroup_high_watermark_pct;
+
+    if (ssd_avail) {
+      const auto adm = tiered_cache::engine::parse_admission_policy_kind(
+          config.ssd_admission_policy);
+      if (use_custom_ssd_engine) {
+        copts.ssd_opts.dir = !config.read_cache_dir.empty()
+                                 ? config.read_cache_dir
+                                 : (shared->read_cache
+                                        ? shared->read_cache->dir()
+                                        : std::string{});
+        copts.ssd_opts.max_bytes = config.read_cache_max_bytes;
+        copts.ssd_opts.block_size = tc_bs;
+        copts.ssd_opts.verify_crc32c = config.ssd_cache_crc32c;
+        copts.ssd_opts.cache_engine =
+            tiered_cache::engine::DiskCacheEngineKind::kChunkBlock;
+        copts.ssd_opts.io_engine = ssd_io_kind;
+        copts.ssd_opts.device_path = config.ssd_device_path;
+        copts.ssd_opts.io_depth = config.ssd_io_depth;
+        copts.ssd_opts.io_queues = config.ssd_io_queues;
+        copts.ssd_opts.io_uring_sqpoll = config.ssd_io_uring_sqpoll;
+        copts.ssd_opts.io_uring_iopoll = config.ssd_io_uring_iopoll;
+        copts.ssd_opts.admission_policy = adm;
+        copts.ssd_opts.watermark_l1_pct = config.ssd_watermark_l1_pct;
+        copts.ssd_opts.watermark_l2_pct = config.ssd_watermark_l2_pct;
+        copts.ssd_opts.qos_fg_read_mbps = config.ssd_qos_fg_read_mbps;
+        copts.ssd_opts.qos_bg_write_mbps = config.ssd_qos_bg_write_mbps;
+        copts.ssd_opts.enable_discard = config.ssd_enable_discard;
+      } else {
+        copts.existing_ssd = std::make_shared<tiered_cache::LocalSsdTier>(
+            shared->read_cache, config.ssd_cache_crc32c, 131072, 250, adm);
+      }
+    }
+
+    tiered_cache::P2pTlsOptions tls_opts;
+    tls_opts.enabled = config.p2p_tls_enabled;
+    tls_opts.cert_file = config.p2p_tls_cert;
+    tls_opts.key_file = config.p2p_tls_key;
+    tls_opts.ca_file = config.p2p_tls_ca;
+    tls_opts.require_client_cert = config.p2p_tls_require_client_cert;
+    tls_opts.insecure_skip_verify = config.p2p_tls_insecure_skip_verify;
+    const auto wire_comp =
+        tiered_cache::parse_p2p_wire_compress(config.p2p_wire_compress);
+
+    const bool has_roots_cfg =
+        !root_addrs.empty() || !config.p2p_root_discovery_dns.empty();
+    copts.enable_p2p = config.p2p_enabled || !config.p2p_listen_addr.empty() ||
+                       (has_roots_cfg && !config.root_fs_enabled);
+    copts.p2p_opts.root_addrs = root_addrs;
+    copts.p2p_opts.root_discovery_dns = config.p2p_root_discovery_dns;
+    copts.p2p_opts.root_discovery_interval_sec =
+        config.p2p_root_discovery_interval_sec;
+    copts.p2p_opts.listen_addr = config.p2p_listen_addr;
+    copts.p2p_opts.advertise_addr = config.p2p_advertise_addr;
+    copts.p2p_opts.auth_secret = config.p2p_auth_secret;
+    copts.p2p_opts.auth_require_hmac = config.p2p_auth_require_hmac;
+    copts.p2p_opts.tls = tls_opts;
+    copts.p2p_opts.wire_compress = wire_comp;
+    copts.p2p_opts.timeout_ms = config.p2p_timeout_ms;
+    copts.p2p_opts.default_ttl = config.p2p_ttl;
+    copts.p2p_opts.max_redirects = config.p2p_max_redirects;
+    copts.p2p_opts.blacklist_ttl_sec = config.p2p_blacklist_ttl_sec;
+    copts.p2p_opts.bypass_slow_ms = config.p2p_bypass_slow_ms;
+    copts.p2p_opts.max_downstream_children = config.p2p_agent_max_children;
+    copts.p2p_opts.rdma_dev = config.p2p_rdma_dev;
+    copts.p2p_opts.rdma_mr_mb = config.p2p_rdma_mr_mb;
+    copts.p2p_opts.rdma_tos = config.p2p_rdma_tos;
+    copts.p2p_opts.rdma_qps = config.p2p_rdma_qps;
+    copts.p2p_opts.heartbeat_interval_sec = config.p2p_heartbeat_interval_sec;
+    copts.p2p_opts.async_root_invalidate =
+        config.p2p_async_root_invalidate && has_roots_cfg;
+
+    copts.enable_root_fs = config.root_fs_enabled || has_roots_cfg;
+    copts.root_opts.root_addrs = root_addrs;
+    copts.root_opts.root_discovery_dns = config.p2p_root_discovery_dns;
+    copts.root_opts.auth_secret = config.p2p_auth_secret;
+    copts.root_opts.tls = tls_opts;
+    copts.root_opts.tls.require_client_cert = false;
+    copts.root_opts.wire_compress = wire_comp;
+    copts.root_opts.rdma_dev = config.p2p_rdma_dev;
+    copts.root_opts.rdma_mr_mb = config.p2p_rdma_mr_mb;
+    copts.root_opts.rdma_tos = config.p2p_rdma_tos;
+    copts.root_opts.rdma_qps = config.p2p_rdma_qps;
+    copts.root_opts.timeout_ms = std::max<uint64_t>(config.p2p_timeout_ms, 1000);
+    copts.root_opts.blacklist_ttl_sec = config.p2p_blacklist_ttl_sec;
+    copts.root_opts.bypass_slow_ms = config.p2p_bypass_slow_ms * 2;
+    copts.allow_remote_fallback = config.p2p_fallback_to_remote;
+
+    tiered_cache::BuiltChain built;
+    std::string build_err;
+    if (tiered_cache::build_tiered_cache_chain(copts, &built, &build_err) ==
+        0) {
+      shared->local_fs = std::move(built.local_fs);
+      shared->shm_cache = std::move(built.shm_cache);
+      shared->ssd_tier = std::move(built.ssd_tier);
+      shared->p2p_agent = std::move(built.p2p_agent);
+      shared->root_client = std::move(built.root_client);
+      shared->tiered_cache = std::move(built.pipeline);
+      shared->tiered_cache_chain_desc = std::move(built.chain_description);
+      LOG_INFO("cloud drive tiered cache chain active: `",
+               shared->tiered_cache_chain_desc);
+    } else {
+      LOG_WARN("cloud drive tiered cache chain build failed (`): `",
+               config.tiered_cache_chain, build_err);
     }
   }
   {
@@ -1590,6 +1839,9 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
                  raw->adaptive_conc->throttles());
             emit("ossfs2_cd_adaptive_concurrency_vegas_decreases_total",
                  raw->adaptive_conc->vegas_decreases());
+          }
+          if (raw->tiered_cache) {
+            raw->tiered_cache->append_prometheus_metrics(out);
           }
         });
   }

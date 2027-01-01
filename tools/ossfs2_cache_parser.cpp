@@ -37,6 +37,8 @@
 #endif
 
 #include "common/ops_self_heal.h"
+#include "fs/tiered_cache/engine/chunk_block_cache_engine.h"
+#include "fs/tiered_cache/shm_cache_engine.h"
 
 namespace {
 std::string trim_header_value(std::string v) {
@@ -318,7 +320,8 @@ static void print_usage() {
       stderr,
       "Usage: ossfs2-cache-parser "
       "[--mode=inspect|verify|repair|seal|abandon|export] "
-      "[--offline] [--authorize-abandon] [--export=<path>] "
+      "[--shm-cache] [--chunk-block] [--verify-data] [--offline] "
+      "[--authorize-abandon] [--export=<path>] "
       "[--remote-url=http(s)://host:port/key] "
       "[--expected-etag=<etag>] [--expected-crc64=<u64>] [--dump-records] "
       "<path>\n");
@@ -329,6 +332,9 @@ int main(int argc, char **argv) {
   Inspector::Mode mode = Inspector::Mode::kInspect;
   Inspector::RunOptions opts;
   bool dump_records = false;
+  bool shm_cache_mode = false;
+  bool chunk_block_mode = false;
+  bool chunk_block_verify_data = false;
   std::string target_path;
   std::string remote_url;
 
@@ -337,6 +343,12 @@ int main(int argc, char **argv) {
     if (a == "-h" || a == "--help") {
       print_usage();
       return 0;
+    } else if (a == "--shm-cache") {
+      shm_cache_mode = true;
+    } else if (a == "--chunk-block") {
+      chunk_block_mode = true;
+    } else if (a == "--verify-data") {
+      chunk_block_verify_data = true;
     } else if (a == "--offline") {
       opts.offline = true;
     } else if (a == "--authorize-abandon") {
@@ -376,6 +388,33 @@ int main(int argc, char **argv) {
   if (target_path.empty()) {
     print_usage();
     return 2;
+  }
+
+  if (shm_cache_mode) {
+    std::string json_out, err_out;
+    int rc = OssFileSystem::tiered_cache::shm_engine::CacheInstance::
+        inspect_offline_json(target_path, &json_out, &err_out);
+    if (!json_out.empty()) {
+      printf("%s\n", json_out.c_str());
+    } else {
+      fprintf(stderr, "ERROR: SHM cache inspection failed (%d): %s\n", rc,
+              err_out.c_str());
+    }
+    return rc == 0 ? 0 : 1;
+  }
+
+  if (chunk_block_mode) {
+    std::string json_out, err_out;
+    int rc = OssFileSystem::tiered_cache::engine::ChunkBlockCacheEngine::
+        inspect_offline_json(target_path, chunk_block_verify_data, &json_out,
+                             &err_out);
+    if (!json_out.empty()) {
+      printf("%s\n", json_out.c_str());
+    } else {
+      fprintf(stderr, "ERROR: ChunkBlock inspection failed (%d): %s\n", rc,
+              err_out.c_str());
+    }
+    return rc == 0 ? 0 : 1;
   }
 
   if (!remote_url.empty() && !opts.offline) {

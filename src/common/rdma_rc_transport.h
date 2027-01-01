@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 
 #include "common/rdma_verbs_abi.h"
 
@@ -117,10 +118,23 @@ class RdmaRcEndpoint {
   int rdma_read(size_t local_off, size_t remote_off, size_t len,
                 int timeout_ms = 5000, std::string *err_out = nullptr);
 
+  // One-sided hardware RDMA_READ directly from an explicit remote virtual
+  // address and rkey (e.g., server's registered SHM Data Segment MR for
+  // true zero-copy NIC-to-NIC transfer bypassing server staging copies).
+  int rdma_read_remote(size_t local_off, uint64_t remote_addr,
+                       uint32_t remote_rkey, size_t len, int timeout_ms = 5000,
+                       std::string *err_out = nullptr);
+
   // One-sided hardware RDMA_WRITE (pushes local MR bytes into remote MR with
   // zero remote CPU involvement).
   int rdma_write(size_t local_off, size_t remote_off, size_t len,
                  int timeout_ms = 5000, std::string *err_out = nullptr);
+
+  // Lazily registers an external memory region (e.g., SHM mmap segment) on
+  // this endpoint's Protection Domain for zero-copy remote RDMA_READ, caching
+  // the MR handle until close().
+  int register_external_mr(void *addr, size_t len, uint32_t *rkey_out);
+  void deregister_all_external_mrs();
 
   // Pipelined hardware RDMA_READ or RDMA_WRITE throughput benchmark.
   int benchmark_pipelined(bool is_write, size_t chunk_bytes, uint32_t iters,
@@ -146,6 +160,10 @@ class RdmaRcEndpoint {
  private:
   int post_one_sided_sync(uint32_t opcode, size_t local_off, size_t remote_off,
                           size_t len, int timeout_ms, std::string *err_out);
+  int post_one_sided_sync_addr(uint32_t opcode, size_t local_off,
+                               uint64_t remote_addr, uint32_t remote_rkey,
+                               size_t len, int timeout_ms,
+                               std::string *err_out);
 
   std::string dev_name_;
   uint8_t port_ = 1;
@@ -158,6 +176,11 @@ class RdmaRcEndpoint {
   IbvCq *cq_ = nullptr;
   IbvQp *qp_ = nullptr;
   IbvMr *mr_ = nullptr;
+  struct ExtMrEntry {
+    IbvMr *mr = nullptr;
+    size_t len = 0;
+  };
+  std::unordered_map<void *, ExtMrEntry> ext_mrs_;
 
   uint8_t *buf_ = nullptr;
   size_t mr_bytes_ = 0;

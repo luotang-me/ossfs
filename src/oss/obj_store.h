@@ -36,6 +36,9 @@ namespace OssFileSystem {
 namespace clouddrive {
 struct CloudDriveShared;
 }
+namespace tiered_cache {
+class TieredCachePipeline;
+}
 
 static constexpr int kOssfsMaxFileNameLength = 255;
 static constexpr int kOssMaxObjectKeyLength = 1023;
@@ -204,6 +207,8 @@ struct ObjStoreOptions : public photon::objstore_from_photon::ClientOptions {
   uint64_t fast_fail_sec = 0;
   std::shared_ptr<clouddrive::CloudDriveShared> cloud_drive_shared;
   std::shared_ptr<OssStoreSharedState> oss_shared_state;
+  std::shared_ptr<tiered_cache::TieredCachePipeline> tiered_cache_pipeline;
+  std::string tiered_cache_scope;
 
   // Append a key=value to hdfs_client_options (comma-separated).
   // If overwrite is false (default) and the key already exists, skip.
@@ -771,6 +776,16 @@ class IObjStore {
     (void)part_number;
     (void)etag_out;
     return false;
+  }
+
+  // Unified control-plane dispatch for composable tiered cache & SHM
+  // commands across Native OSS, S3, and CloudDrive mounts. Returns empty
+  // string when `action` is not handled by this store.
+  virtual std::string handle_tiered_cache_admin(std::string_view action,
+                                                std::string_view param) {
+    (void)action;
+    (void)param;
+    return {};
   }
 };
 

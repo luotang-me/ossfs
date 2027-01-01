@@ -96,6 +96,14 @@
 #include "fs/mmap_node_table.h"
 #include "fs/premount_guard.h"
 #include "fs/smart_prefetch.h"
+#include "fs/tiered_cache/chain_builder.h"
+#include "fs/tiered_cache/local_fs_tier.h"
+#include "fs/tiered_cache/local_ssd_tier.h"
+#include "fs/tiered_cache/p2p_agent_tier.h"
+#include "fs/tiered_cache/p2p_root_fs.h"
+#include "fs/tiered_cache/remote_origin_tier.h"
+#include "fs/tiered_cache/shm_file_cache.h"
+#include "fs/tiered_cache/tiered_cache_pipeline.h"
 #include "fs/vduse_bridge.h"
 #include "fuse_adapter_ll.h"
 #include "fuse_passthrough.h"
@@ -787,6 +795,141 @@ int create_background_obj_stores() {
   options.fast_fail_sec = FLAGS_s3_fast_fail_sec;
   options.oss_shared_state =
       OssFileSystem::create_oss_store_shared_state(FLAGS_s3_fast_fail_sec);
+
+  // Unified composable file cache pipeline for native OSS/HDFS mounts when
+  // --tiered_cache is enabled (CloudDrive mounts wire it inside
+  // CloudDriveShared automatically).
+  if (!is_cloud_drive && FLAGS_tiered_cache) {
+    uint64_t tc_bs =
+        parse_bytes_string(FLAGS_tiered_cache_block_size).value_or(1048576ULL);
+    tc_bs = std::clamp<uint64_t>(tc_bs, 4096ULL, 4ULL * 1024 * 1024);
+    uint64_t shm_bytes =
+        parse_bytes_string(FLAGS_shm_cache_size).value_or(256ULL * 1024 * 1024);
+    auto roots =
+        OssFileSystem::tiered_cache::parse_addr_list(FLAGS_p2p_root_addrs);
+
+    OssFileSystem::tiered_cache::ChainBuildOptions copts;
+    copts.chain_spec = FLAGS_tiered_cache_chain;
+    copts.block_size = tc_bs;
+    copts.enable_singleflight = true;
+    copts.promote_on_hit = true;
+    copts.parallel_fetch_concurrency = FLAGS_tiered_cache_parallel_fetch;
+    copts.prefetch_blocks_ahead = FLAGS_tiered_cache_prefetch_ahead;
+    copts.enable_local_mem = FLAGS_shm_cache_enabled;
+    copts.mem_opts.backend =
+        (FLAGS_shm_cache_backend == "dram")
+            ? OssFileSystem::tiered_cache::ShmFileCache::BackendKind::kDramAnon
+            : OssFileSystem::tiered_cache::ShmFileCache::BackendKind::kPosixShm;
+    copts.mem_opts.evict_policy =
+        (FLAGS_shm_cache_evict_policy == "lru")
+            ? OssFileSystem::tiered_cache::ShmFileCache::EvictPolicy::kLRU
+        : (FLAGS_shm_cache_evict_policy == "fifo")
+            ? OssFileSystem::tiered_cache::ShmFileCache::EvictPolicy::kFIFO
+            : OssFileSystem::tiered_cache::ShmFileCache::EvictPolicy::k2Q;
+    copts.mem_opts.shm_dir = FLAGS_shm_cache_dir;
+    copts.mem_opts.instance_name = "oss_" + options.bucket;
+    copts.mem_opts.max_bytes = shm_bytes;
+    copts.mem_opts.block_size = tc_bs;
+    copts.mem_opts.read_only_attach = FLAGS_shm_cache_read_only;
+    copts.mem_opts.enable_cgroup_auto_shrink = FLAGS_shm_cgroup_auto_shrink;
+    copts.mem_opts.cgroup_high_watermark_pct =
+        FLAGS_shm_cgroup_high_watermark_pct;
+    copts.mem_opts.default_ttl_sec = FLAGS_shm_cache_ttl_sec;
+    copts.mem_opts.default_idle_ttl_sec = FLAGS_shm_cache_idle_ttl_sec;
+    copts.mem_opts.reattach_wait_timeout_ms = FLAGS_shm_cache_reattach_wait_ms;
+    copts.mem_opts.default_scope_quota_bytes =
+        FLAGS_shm_cache_scope_quota_bytes;
+
+    copts.enable_local_ssd = !FLAGS_disk_data_cache_dir.empty() ||
+                             !FLAGS_ssd_device_path.empty() ||
+                             FLAGS_ssd_io_engine == "memory";
+    if (copts.enable_local_ssd) {
+      if (!FLAGS_disk_data_cache_dir.empty()) {
+        copts.ssd_opts.dir = FLAGS_disk_data_cache_dir + "/tiered_ssd";
+      }
+      copts.ssd_opts.max_bytes = parse_bytes_string(FLAGS_disk_data_cache_size)
+                                     .value_or(2ULL * 1024 * 1024 * 1024);
+      copts.ssd_opts.block_size = tc_bs;
+      copts.ssd_opts.cache_engine =
+          OssFileSystem::tiered_cache::engine::parse_disk_cache_engine_kind(
+              FLAGS_ssd_cache_engine);
+      copts.ssd_opts.io_engine =
+          OssFileSystem::tiered_cache::storage::parse_storage_io_engine_kind(
+              FLAGS_ssd_io_engine);
+      copts.ssd_opts.device_path = FLAGS_ssd_device_path;
+      copts.ssd_opts.io_depth = FLAGS_ssd_io_depth;
+      copts.ssd_opts.io_queues = FLAGS_ssd_io_queues;
+      copts.ssd_opts.io_uring_sqpoll = FLAGS_ssd_io_uring_sqpoll;
+      copts.ssd_opts.io_uring_iopoll = FLAGS_ssd_io_uring_iopoll;
+      copts.ssd_opts.admission_policy =
+          OssFileSystem::tiered_cache::engine::parse_admission_policy_kind(
+              FLAGS_ssd_admission_policy);
+      copts.ssd_opts.watermark_l1_pct = FLAGS_ssd_watermark_l1_pct;
+      copts.ssd_opts.watermark_l2_pct = FLAGS_ssd_watermark_l2_pct;
+      copts.ssd_opts.qos_fg_read_mbps = FLAGS_ssd_qos_fg_read_mbps;
+      copts.ssd_opts.qos_bg_write_mbps = FLAGS_ssd_qos_bg_write_mbps;
+      copts.ssd_opts.enable_discard = FLAGS_ssd_enable_discard;
+    }
+
+    OssFileSystem::tiered_cache::P2pTlsOptions tls_opts;
+    tls_opts.enabled = FLAGS_p2p_tls_enabled;
+    tls_opts.cert_file = FLAGS_p2p_tls_cert;
+    tls_opts.key_file = FLAGS_p2p_tls_key;
+    tls_opts.ca_file = FLAGS_p2p_tls_ca;
+    tls_opts.require_client_cert = FLAGS_p2p_tls_require_client_cert;
+    tls_opts.insecure_skip_verify = FLAGS_p2p_tls_insecure_skip_verify;
+    const auto wire_comp =
+        OssFileSystem::tiered_cache::parse_p2p_wire_compress(
+            FLAGS_p2p_wire_compress);
+    const bool has_roots_cfg =
+        !roots.empty() || !FLAGS_p2p_root_discovery_dns.empty();
+
+    copts.enable_p2p = FLAGS_p2p_enabled || !FLAGS_p2p_listen_addr.empty() ||
+                       (has_roots_cfg && !FLAGS_root_fs_enabled);
+    copts.p2p_opts.root_addrs = roots;
+    copts.p2p_opts.root_discovery_dns = FLAGS_p2p_root_discovery_dns;
+    copts.p2p_opts.listen_addr = FLAGS_p2p_listen_addr;
+    copts.p2p_opts.auth_secret = FLAGS_p2p_auth_secret;
+    copts.p2p_opts.auth_require_hmac = FLAGS_p2p_auth_require_hmac;
+    copts.p2p_opts.tls = tls_opts;
+    copts.p2p_opts.wire_compress = wire_comp;
+    copts.p2p_opts.rdma_dev = FLAGS_p2p_rdma_dev;
+    copts.p2p_opts.rdma_qps = FLAGS_p2p_rdma_qps;
+    copts.p2p_opts.heartbeat_interval_sec = FLAGS_p2p_heartbeat_interval_sec;
+    copts.p2p_opts.async_root_invalidate = has_roots_cfg;
+    copts.async_ssd_writeback = FLAGS_ssd_async_writeback;
+    copts.adaptive_batch_prefetch = FLAGS_tiered_cache_adaptive_batch_prefetch;
+
+    copts.enable_root_fs = FLAGS_root_fs_enabled || has_roots_cfg;
+    copts.root_opts.root_addrs = roots;
+    copts.root_opts.root_discovery_dns = FLAGS_p2p_root_discovery_dns;
+    copts.root_opts.auth_secret = FLAGS_p2p_auth_secret;
+    copts.root_opts.tls = tls_opts;
+    copts.root_opts.tls.require_client_cert = false;
+    copts.root_opts.wire_compress = wire_comp;
+    copts.root_opts.rdma_dev = FLAGS_p2p_rdma_dev;
+    copts.root_opts.rdma_qps = FLAGS_p2p_rdma_qps;
+
+    OssFileSystem::tiered_cache::BuiltChain built;
+    std::string build_err;
+    if (OssFileSystem::tiered_cache::build_tiered_cache_chain(
+            copts, &built, &build_err) == 0 &&
+        built.pipeline) {
+      LOG_INFO("native OSS tiered cache chain active: `",
+               built.chain_description);
+      std::weak_ptr<OssFileSystem::tiered_cache::TieredCachePipeline> wpipe =
+          built.pipeline;
+      OssFileSystem::Metric::register_extra_metrics_provider(
+          [wpipe](std::string &out) {
+            if (auto p = wpipe.lock()) p->append_prometheus_metrics(out);
+          });
+      options.tiered_cache_pipeline = std::move(built.pipeline);
+      options.tiered_cache_scope =
+          "oss:" + options.endpoint + "/" + options.bucket;
+    } else {
+      LOG_WARN("native OSS tiered cache chain build failed: `", build_err);
+    }
+  }
 
   g_bg_vcpu_env.bg_obj_store_env = new OssFileSystem::BGVCpuObjStoreEnv;
 
@@ -4830,6 +4973,357 @@ int main(int argc, char *argv[]) {
   sub_rdma_gw->add_option("--tos", gw_tos,
                           "RoCEv2 IPv4 DSCP/TOS value (default: 0)");
 
+  // Standalone Tier 4 Root FS daemon (Root Local SHM Mem + Root Local SSD +
+  // P2P TreeManager + TTL StatCache -> Remote S3/OneDrive/GDrive/Baidu/OSS).
+  std::string p2p_root_listen = "0.0.0.0:19700";
+  std::string p2p_root_shm_dir = "/dev/shm/ossfs2_shm";
+  std::string p2p_root_shm_name = "p2p_root";
+  std::string p2p_root_shm_size = "256MiB";
+  std::string p2p_root_shm_backend = "posix_shm";
+  std::string p2p_root_ssd_dir;
+  std::string p2p_root_ssd_size = "2GiB";
+  std::string p2p_root_ssd_engine = "sparse_file";
+  std::string p2p_root_ssd_io_engine = "posix";
+  std::string p2p_root_ssd_device;
+  uint32_t p2p_root_ssd_io_depth = 64;
+  uint32_t p2p_root_ssd_io_queues = 4;
+  bool p2p_root_ssd_io_uring_sqpoll = false;
+  bool p2p_root_ssd_io_uring_iopoll = false;
+  std::string p2p_root_ssd_admission = "always";
+  uint32_t p2p_root_ssd_wm_l1 = 75;
+  uint32_t p2p_root_ssd_wm_l2 = 90;
+  uint64_t p2p_root_ssd_qos_fg_mbps = 0;
+  uint64_t p2p_root_ssd_qos_bg_mbps = 0;
+  bool p2p_root_ssd_discard = false;
+  std::string p2p_root_block_size = "1MiB";
+  std::string p2p_root_secret;
+  std::string p2p_root_cd_config;
+  std::string p2p_root_oss_endpoint;
+  std::string p2p_root_oss_bucket;
+  std::string p2p_root_oss_region;
+  std::string p2p_root_oss_ak;
+  std::string p2p_root_oss_sk;
+  std::string p2p_root_evict_policy = "2q";
+  bool p2p_root_enable_shm = true;
+  uint32_t p2p_root_ttl_sec = 0;
+  uint32_t p2p_root_idle_ttl_sec = 0;
+  uint64_t p2p_root_reattach_wait_ms = 0;
+  uint32_t p2p_root_direct_children = 6;
+  uint32_t p2p_root_agent_children = 4;
+  uint64_t p2p_root_stat_ttl = 10;
+  std::string p2p_root_rdma_dev;
+  uint32_t p2p_root_rdma_qps = 8;
+  uint64_t p2p_root_idle_prune_sec = 30;
+  bool p2p_root_auth_require_hmac = false;
+  bool p2p_root_tls_enabled = false;
+  std::string p2p_root_tls_cert;
+  std::string p2p_root_tls_key;
+  std::string p2p_root_tls_ca;
+  bool p2p_root_tls_require_client_cert = false;
+  std::string p2p_root_wire_compress = "auto";
+  bool p2p_root_inval_fanout = true;
+  bool p2p_root_cgroup_auto_shrink = false;
+  uint32_t p2p_root_cgroup_watermark = 85;
+  CLI::App *sub_p2p_root = app.add_subcommand(
+      "p2p-root",
+      "Run Root FS daemon (independently toggleable Local Mem [SHM] & "
+      "Local SSD/File + P2P TreeManager + TTL StatCache) backed by "
+      "S3/OneDrive/GDrive/Baidu/OSS.");
+  sub_p2p_root->add_option("--listen", p2p_root_listen,
+                           "Listen host:port (default: 0.0.0.0:19700)");
+  sub_p2p_root->add_flag("--enable-shm,!--no-shm,--enable_shm,!--no_shm",
+                         p2p_root_enable_shm,
+                         "Enable Root Local Mem (SHM) cache (default: on)");
+  sub_p2p_root->add_option("--shm-dir,--shm_dir", p2p_root_shm_dir,
+                           "Root SHM directory (default: /dev/shm/ossfs2_shm)");
+  sub_p2p_root->add_option("--shm-name,--shm_name", p2p_root_shm_name,
+                           "Root SHM instance name (default: p2p_root)");
+  sub_p2p_root->add_option("--shm-size,--shm_size", p2p_root_shm_size,
+                           "Root SHM capacity (default: 256MiB)");
+  sub_p2p_root->add_option("--shm-backend,--shm_backend", p2p_root_shm_backend,
+                           "Root SHM backend: posix_shm or dram (default: posix_shm)");
+  sub_p2p_root->add_option("--shm-evict-policy,--shm_evict_policy",
+                           p2p_root_evict_policy,
+                           "Root SHM evict policy: 2q, lru, or fifo (default: 2q)");
+  sub_p2p_root->add_option("--shm-ttl-sec,--shm_ttl_sec", p2p_root_ttl_sec,
+                           "Root SHM absolute TTL seconds (default: 0 = off)");
+  sub_p2p_root->add_option("--shm-idle-ttl-sec,--shm_idle_ttl_sec",
+                           p2p_root_idle_ttl_sec,
+                           "Root SHM sliding idle TTL seconds (default: 0 = off)");
+  sub_p2p_root->add_option("--reattach-wait-ms,--reattach_wait_ms",
+                           p2p_root_reattach_wait_ms,
+                           "Hot-upgrade flock wait timeout ms (default: 0)");
+  sub_p2p_root->add_option("--ssd-dir,--ssd_dir", p2p_root_ssd_dir,
+                           "Root Local SSD/File cache directory (optional)");
+  sub_p2p_root->add_option("--ssd-size,--ssd_size", p2p_root_ssd_size,
+                           "Root Local SSD/File capacity (default: 2GiB)");
+  sub_p2p_root->add_option("--ssd-engine,--ssd_cache_engine",
+                           p2p_root_ssd_engine,
+                           "Root SSD cache engine: sparse_file | chunk_block");
+  sub_p2p_root->add_option("--ssd-io-engine,--ssd_io_engine",
+                           p2p_root_ssd_io_engine,
+                           "Root SSD I/O engine: auto|posix|posix_direct|libaio|io_uring|spdk|memory");
+  sub_p2p_root->add_option("--ssd-device,--ssd_device_path",
+                           p2p_root_ssd_device,
+                           "Root SSD single file / /dev/nvme* / spdk:* path");
+  sub_p2p_root->add_option("--ssd-io-depth,--ssd_io_depth",
+                           p2p_root_ssd_io_depth,
+                           "Root SSD async I/O queue depth (default: 64)");
+  sub_p2p_root->add_option("--ssd-io-queues,--ssd_io_queues",
+                           p2p_root_ssd_io_queues,
+                           "Root SSD parallel I/O ring/context queues (default: 4)");
+  sub_p2p_root->add_flag("--ssd-io-uring-sqpoll", p2p_root_ssd_io_uring_sqpoll,
+                         "Enable io_uring SQPOLL on Root SSD");
+  sub_p2p_root->add_flag("--ssd-io-uring-iopoll", p2p_root_ssd_io_uring_iopoll,
+                         "Enable io_uring IOPOLL on Root SSD");
+  sub_p2p_root->add_option("--ssd-admission,--ssd_admission_policy",
+                           p2p_root_ssd_admission,
+                           "Root SSD admission policy: always | tinylfu");
+  sub_p2p_root->add_option("--ssd-watermark-l1", p2p_root_ssd_wm_l1,
+                           "Root SSD L1 reclaim watermark pct (default: 75)");
+  sub_p2p_root->add_option("--ssd-watermark-l2", p2p_root_ssd_wm_l2,
+                           "Root SSD L2 emergency watermark pct (default: 90)");
+  sub_p2p_root->add_option("--ssd-qos-fg-read-mbps", p2p_root_ssd_qos_fg_mbps,
+                           "Root SSD foreground read cap MiB/s (0=unlimited)");
+  sub_p2p_root->add_option("--ssd-qos-bg-write-mbps", p2p_root_ssd_qos_bg_mbps,
+                           "Root SSD background write cap MiB/s (0=unlimited)");
+  sub_p2p_root->add_flag("--ssd-discard", p2p_root_ssd_discard,
+                         "Enable hole-punch/BLKDISCARD/SPDK unmap on Root SSD evictions");
+  sub_p2p_root->add_option("--block-size,--block_size", p2p_root_block_size,
+                           "Cache block size (default: 1MiB)");
+  sub_p2p_root->add_option("--direct-children,--direct_children",
+                           p2p_root_direct_children,
+                           "Max direct Agent children under Root per file (default: 6)");
+  sub_p2p_root->add_option("--agent-children,--agent_children",
+                           p2p_root_agent_children,
+                           "Max downstream children per Agent node (default: 4)");
+  sub_p2p_root->add_option("--stat-ttl,--stat_ttl", p2p_root_stat_ttl,
+                           "Root StatCache TTL seconds (default: 10)");
+  sub_p2p_root->add_option("--rdma-dev,--rdma_dev", p2p_root_rdma_dev,
+                           "Optional RoCEv2 RDMA device ('auto' or 'mlx5_0')");
+  sub_p2p_root->add_option("--rdma-qps,--rdma_qps", p2p_root_rdma_qps,
+                           "Max concurrent RoCEv2 RC QPs per peer (default: 8)");
+  sub_p2p_root->add_option(
+      "--idle-agent-prune-sec,--idle_agent_prune_sec", p2p_root_idle_prune_sec,
+      "Proactively evict silent Agents after N idle seconds (default: 30, 0=off)");
+  sub_p2p_root->add_option("--auth-secret,--auth_secret", p2p_root_secret,
+                           "Optional shared HMAC-SHA256 / token secret");
+  sub_p2p_root->add_flag("--auth-require-hmac,--auth_require_hmac",
+                         p2p_root_auth_require_hmac,
+                         "Require HMAC-SHA256 timestamp+nonce auth");
+  sub_p2p_root->add_flag("--tls,--tls-enabled", p2p_root_tls_enabled,
+                         "Enable OpenSSL 3.5 TLS/mTLS listener");
+  sub_p2p_root->add_option("--tls-cert", p2p_root_tls_cert,
+                           "TLS server PEM certificate path");
+  sub_p2p_root->add_option("--tls-key", p2p_root_tls_key,
+                           "TLS server PEM private key path");
+  sub_p2p_root->add_option("--tls-ca", p2p_root_tls_ca,
+                           "TLS CA PEM bundle (for mTLS client verification)");
+  sub_p2p_root->add_flag("--tls-require-client-cert",
+                         p2p_root_tls_require_client_cert,
+                         "Enforce mTLS client certificate verification");
+  sub_p2p_root->add_option("--wire-compress,--wire_compress",
+                           p2p_root_wire_compress,
+                           "Wire compression: off | auto | lz4 | zstd (default: auto)");
+  sub_p2p_root->add_flag("--inval-fanout,!--no-inval-fanout",
+                         p2p_root_inval_fanout,
+                         "Push invalidations asynchronously to active Agents (default: on)");
+  sub_p2p_root->add_flag("--shm-cgroup-auto-shrink",
+                         p2p_root_cgroup_auto_shrink,
+                         "Auto-shrink Root SHM under cgroup memory pressure");
+  sub_p2p_root->add_option("--shm-cgroup-watermark",
+                           p2p_root_cgroup_watermark,
+                           "Cgroup memory watermark pct (default: 85)");
+  sub_p2p_root->add_option(
+      "--cloud-drive-config,--cloud_drive_config", p2p_root_cd_config,
+      "CloudDrive JSON config (S3 / OneDrive / Google Drive / Baidu)");
+  sub_p2p_root->add_option("--oss-endpoint,--oss_endpoint",
+                           p2p_root_oss_endpoint,
+                           "Native OSS/HDFS endpoint (alternative to --cloud-drive-config)");
+  sub_p2p_root->add_option("--oss-bucket,--oss_bucket", p2p_root_oss_bucket,
+                           "Native OSS/HDFS bucket name");
+  sub_p2p_root->add_option("--oss-region,--oss_region", p2p_root_oss_region,
+                           "Native OSS region (optional)");
+  sub_p2p_root->add_option("--oss-access-key-id,--oss_access_key_id",
+                           p2p_root_oss_ak, "Native OSS AccessKey ID");
+  sub_p2p_root->add_option("--oss-access-key-secret,--oss_access_key_secret",
+                           p2p_root_oss_sk, "Native OSS AccessKey Secret");
+
+  // Standalone P2P FS Agent daemon (composable Local FS [mem & ssd/file] +
+  // P2P peer server -> Root FS -> optional direct Remote Cloud fallback).
+  std::string p2p_agent_listen = "0.0.0.0:19701";
+  std::string p2p_agent_advertise;
+  std::string p2p_agent_roots;
+  std::string p2p_agent_chain = "auto";
+  bool p2p_agent_enable_shm = true;
+  std::string p2p_agent_shm_dir = "/dev/shm/ossfs2_shm";
+  std::string p2p_agent_shm_name = "p2p_agent";
+  std::string p2p_agent_shm_size = "256MiB";
+  std::string p2p_agent_shm_backend = "posix_shm";
+  std::string p2p_agent_evict_policy = "2q";
+  uint32_t p2p_agent_ttl_sec = 0;
+  uint32_t p2p_agent_idle_ttl_sec = 0;
+  uint64_t p2p_agent_reattach_wait_ms = 0;
+  std::string p2p_agent_ssd_dir;
+  std::string p2p_agent_ssd_size = "2GiB";
+  std::string p2p_agent_ssd_engine = "sparse_file";
+  std::string p2p_agent_ssd_io_engine = "posix";
+  std::string p2p_agent_ssd_device;
+  uint32_t p2p_agent_ssd_io_depth = 64;
+  uint32_t p2p_agent_ssd_io_queues = 4;
+  bool p2p_agent_ssd_io_uring_sqpoll = false;
+  bool p2p_agent_ssd_io_uring_iopoll = false;
+  std::string p2p_agent_ssd_admission = "always";
+  uint32_t p2p_agent_ssd_wm_l1 = 75;
+  uint32_t p2p_agent_ssd_wm_l2 = 90;
+  uint64_t p2p_agent_ssd_qos_fg_mbps = 0;
+  uint64_t p2p_agent_ssd_qos_bg_mbps = 0;
+  bool p2p_agent_ssd_discard = false;
+  std::string p2p_agent_block_size = "1MiB";
+  std::string p2p_agent_secret;
+  std::string p2p_agent_cd_config;
+  std::string p2p_agent_rdma_dev;
+  uint32_t p2p_agent_rdma_qps = 8;
+  uint64_t p2p_agent_timeout_ms = 3000;
+  uint32_t p2p_agent_heartbeat_sec = 5;
+  bool p2p_agent_shm_readonly = false;
+  std::string p2p_agent_root_discovery_dns;
+  uint32_t p2p_agent_root_discovery_sec = 15;
+  bool p2p_agent_auth_require_hmac = false;
+  bool p2p_agent_tls_enabled = false;
+  std::string p2p_agent_tls_cert;
+  std::string p2p_agent_tls_key;
+  std::string p2p_agent_tls_ca;
+  bool p2p_agent_tls_require_client_cert = false;
+  bool p2p_agent_tls_insecure_skip_verify = false;
+  std::string p2p_agent_wire_compress = "auto";
+  bool p2p_agent_cgroup_auto_shrink = false;
+  uint32_t p2p_agent_cgroup_watermark = 85;
+  CLI::App *sub_p2p_agent = app.add_subcommand(
+      "p2p-agent",
+      "Run P2P FS Agent daemon (composable Local FS [mem & ssd/file] + P2P "
+      "peer tree server -> Root FS -> optional Remote fallback).");
+  sub_p2p_agent->add_option("--listen", p2p_agent_listen,
+                            "Listen host:port (default: 0.0.0.0:19701)");
+  sub_p2p_agent->add_option("--advertise", p2p_agent_advertise,
+                            "Advertised host:port sent to Root (default: bound_addr)");
+  sub_p2p_agent->add_option("--roots", p2p_agent_roots,
+                            "Comma-separated Root FS host:port list");
+  sub_p2p_agent->add_option("--root-discovery-dns,--root_discovery_dns",
+                            p2p_agent_root_discovery_dns,
+                            "Dynamic Root discovery ('dns:host:port' or 'srv:_svc._tcp.dom')");
+  sub_p2p_agent->add_option("--root-discovery-sec", p2p_agent_root_discovery_sec,
+                            "Root DNS discovery refresh interval sec (default: 15)");
+  sub_p2p_agent->add_option("--chain", p2p_agent_chain,
+                            "Declarative cache chain (default: auto)");
+  sub_p2p_agent->add_flag("--enable-shm,!--no-shm,--enable_shm,!--no_shm",
+                          p2p_agent_enable_shm,
+                          "Enable Agent Local Mem (SHM) cache (default: on)");
+  sub_p2p_agent->add_option("--shm-dir,--shm_dir", p2p_agent_shm_dir,
+                            "Agent SHM directory (default: /dev/shm/ossfs2_shm)");
+  sub_p2p_agent->add_option("--shm-name,--shm_name", p2p_agent_shm_name,
+                            "Agent SHM instance name (default: p2p_agent)");
+  sub_p2p_agent->add_option("--shm-size,--shm_size", p2p_agent_shm_size,
+                            "Agent SHM capacity (default: 256MiB)");
+  sub_p2p_agent->add_option("--shm-backend,--shm_backend",
+                            p2p_agent_shm_backend,
+                            "Agent SHM backend: posix_shm or dram (default: posix_shm)");
+  sub_p2p_agent->add_option("--shm-evict-policy,--shm_evict_policy",
+                            p2p_agent_evict_policy,
+                            "Agent SHM evict policy: 2q, lru, or fifo (default: 2q)");
+  sub_p2p_agent->add_option("--shm-ttl-sec,--shm_ttl_sec", p2p_agent_ttl_sec,
+                            "Agent SHM absolute TTL seconds (default: 0 = off)");
+  sub_p2p_agent->add_option("--shm-idle-ttl-sec,--shm_idle_ttl_sec",
+                            p2p_agent_idle_ttl_sec,
+                            "Agent SHM sliding idle TTL seconds (default: 0 = off)");
+  sub_p2p_agent->add_option("--reattach-wait-ms,--reattach_wait_ms",
+                            p2p_agent_reattach_wait_ms,
+                            "Hot-upgrade flock wait timeout ms (default: 0)");
+  sub_p2p_agent->add_option("--ssd-dir,--ssd_dir", p2p_agent_ssd_dir,
+                            "Agent Local SSD/File cache directory (optional)");
+  sub_p2p_agent->add_option("--ssd-size,--ssd_size", p2p_agent_ssd_size,
+                            "Agent Local SSD/File capacity (default: 2GiB)");
+  sub_p2p_agent->add_option("--ssd-engine,--ssd_cache_engine",
+                            p2p_agent_ssd_engine,
+                            "Agent SSD cache engine: sparse_file | chunk_block");
+  sub_p2p_agent->add_option("--ssd-io-engine,--ssd_io_engine",
+                            p2p_agent_ssd_io_engine,
+                            "Agent SSD I/O engine: auto|posix|posix_direct|libaio|io_uring|spdk|memory");
+  sub_p2p_agent->add_option("--ssd-device,--ssd_device_path",
+                            p2p_agent_ssd_device,
+                            "Agent SSD single file / /dev/nvme* / spdk:* path");
+  sub_p2p_agent->add_option("--ssd-io-depth,--ssd_io_depth",
+                            p2p_agent_ssd_io_depth,
+                            "Agent SSD async I/O queue depth (default: 64)");
+  sub_p2p_agent->add_option("--ssd-io-queues,--ssd_io_queues",
+                            p2p_agent_ssd_io_queues,
+                            "Agent SSD parallel I/O ring/context queues (default: 4)");
+  sub_p2p_agent->add_flag("--ssd-io-uring-sqpoll",
+                          p2p_agent_ssd_io_uring_sqpoll,
+                          "Enable io_uring SQPOLL on Agent SSD");
+  sub_p2p_agent->add_flag("--ssd-io-uring-iopoll",
+                          p2p_agent_ssd_io_uring_iopoll,
+                          "Enable io_uring IOPOLL on Agent SSD");
+  sub_p2p_agent->add_option("--ssd-admission,--ssd_admission_policy",
+                            p2p_agent_ssd_admission,
+                            "Agent SSD admission policy: always | tinylfu");
+  sub_p2p_agent->add_option("--ssd-watermark-l1", p2p_agent_ssd_wm_l1,
+                            "Agent SSD L1 reclaim watermark pct (default: 75)");
+  sub_p2p_agent->add_option("--ssd-watermark-l2", p2p_agent_ssd_wm_l2,
+                            "Agent SSD L2 emergency watermark pct (default: 90)");
+  sub_p2p_agent->add_option("--ssd-qos-fg-read-mbps", p2p_agent_ssd_qos_fg_mbps,
+                            "Agent SSD foreground read cap MiB/s (0=unlimited)");
+  sub_p2p_agent->add_option("--ssd-qos-bg-write-mbps",
+                            p2p_agent_ssd_qos_bg_mbps,
+                            "Agent SSD background write cap MiB/s (0=unlimited)");
+  sub_p2p_agent->add_flag("--ssd-discard", p2p_agent_ssd_discard,
+                          "Enable hole-punch/BLKDISCARD/SPDK unmap on Agent SSD evictions");
+  sub_p2p_agent->add_option("--block-size,--block_size", p2p_agent_block_size,
+                            "Cache block size (default: 1MiB)");
+  sub_p2p_agent->add_option("--auth-secret,--auth_secret", p2p_agent_secret,
+                            "Optional shared HMAC-SHA256 / token secret");
+  sub_p2p_agent->add_flag("--auth-require-hmac,--auth_require_hmac",
+                          p2p_agent_auth_require_hmac,
+                          "Require HMAC-SHA256 timestamp+nonce auth");
+  sub_p2p_agent->add_flag("--tls,--tls-enabled", p2p_agent_tls_enabled,
+                          "Enable OpenSSL 3.5 TLS/mTLS for Agent server & client");
+  sub_p2p_agent->add_option("--tls-cert", p2p_agent_tls_cert,
+                            "TLS PEM certificate path");
+  sub_p2p_agent->add_option("--tls-key", p2p_agent_tls_key,
+                            "TLS PEM private key path");
+  sub_p2p_agent->add_option("--tls-ca", p2p_agent_tls_ca,
+                            "TLS CA PEM bundle");
+  sub_p2p_agent->add_flag("--tls-require-client-cert",
+                          p2p_agent_tls_require_client_cert,
+                          "Enforce mTLS client cert on Agent listener");
+  sub_p2p_agent->add_flag("--tls-insecure-skip-verify",
+                          p2p_agent_tls_insecure_skip_verify,
+                          "Skip server cert verify (dev/self-signed only)");
+  sub_p2p_agent->add_option("--wire-compress,--wire_compress",
+                            p2p_agent_wire_compress,
+                            "Wire compression: off | auto | lz4 | zstd (default: auto)");
+  sub_p2p_agent->add_flag("--shm-cgroup-auto-shrink",
+                          p2p_agent_cgroup_auto_shrink,
+                          "Auto-shrink Agent SHM under cgroup memory pressure");
+  sub_p2p_agent->add_option("--shm-cgroup-watermark",
+                            p2p_agent_cgroup_watermark,
+                            "Cgroup memory watermark pct (default: 85)");
+  sub_p2p_agent->add_option("--rdma-dev,--rdma_dev", p2p_agent_rdma_dev,
+                            "Optional RoCEv2 RDMA device ('auto' or 'mlx5_0')");
+  sub_p2p_agent->add_option("--rdma-qps,--rdma_qps", p2p_agent_rdma_qps,
+                            "Max concurrent RoCEv2 RC QPs per peer (default: 8)");
+  sub_p2p_agent->add_option("--timeout-ms,--timeout_ms", p2p_agent_timeout_ms,
+                            "Per-RPC timeout to Root/peers in ms (default: 3000)");
+  sub_p2p_agent->add_option(
+      "--heartbeat-sec,--heartbeat_sec", p2p_agent_heartbeat_sec,
+      "Periodic heartbeat interval to Root in seconds (default: 5, 0=off)");
+  sub_p2p_agent->add_flag("--shm-read-only,--shm_read_only",
+                          p2p_agent_shm_readonly,
+                          "Attach Agent SHM in lock-free PROT_READ mode");
+  sub_p2p_agent->add_option(
+      "--cloud-drive-config,--cloud_drive_config", p2p_agent_cd_config,
+      "Optional CloudDrive JSON config for direct Remote FS fallback");
+
   uint32_t ebpf_duration_sec = 5;
   uint32_t ebpf_flush_interval_sec = 0;
   std::string ebpf_format = "json";
@@ -7754,6 +8248,429 @@ int main(int argc, char *argv[]) {
            gs.requests_served, gs.rdma_bytes_in, gs.rdma_bytes_out,
            gs.inline_bytes, gs.upstream_errors);
     gw.stop();
+    return 0;
+  } else if (sub_p2p_root->parsed()) {
+    static std::atomic<bool> g_p2p_root_stop{false};
+    auto sig_fn = [](int) {
+      g_p2p_root_stop.store(true, std::memory_order_release);
+    };
+    std::signal(SIGINT, sig_fn);
+    std::signal(SIGTERM, sig_fn);
+
+    uint64_t bs =
+        parse_bytes_string(p2p_root_block_size).value_or(1024ULL * 1024);
+    uint64_t shm_sz =
+        parse_bytes_string(p2p_root_shm_size).value_or(256ULL * 1024 * 1024);
+    uint64_t ssd_sz = parse_bytes_string(p2p_root_ssd_size)
+                          .value_or(2ULL * 1024 * 1024 * 1024);
+
+    std::unique_ptr<photon::Executor> origin_exec;
+    std::shared_ptr<OssFileSystem::IObjStore> origin_store;
+    std::shared_ptr<OssFileSystem::tiered_cache::ICacheTier> remote_tier;
+    if (!p2p_root_cd_config.empty()) {
+      OssFileSystem::clouddrive::CloudDriveConfig cfg;
+      std::string err;
+      if (OssFileSystem::clouddrive::load_cloud_drive_config(
+              p2p_root_cd_config, &cfg, &err) < 0) {
+        fprintf(stderr, "ERROR: failed to load cloud_drive_config %s: %s\n",
+                p2p_root_cd_config.c_str(), err.c_str());
+        return 1;
+      }
+      cfg.read_cache = false;
+      cfg.tiered_cache_enabled = false;
+      cfg.shm_cache_enabled = false;
+      cfg.p2p_enabled = false;
+      cfg.admin_socket_path.clear();
+      if (cfg.ca_file.empty() && !SSLProbe::setup_ssl_env()) {
+        LOG_WARN("Failed to probe system SSL CA bundle");
+      }
+      auto shared = OssFileSystem::clouddrive::make_cloud_drive_shared(
+          cfg, p2p_root_cd_config);
+      OssFileSystem::ObjStoreOptions opts;
+      opts.cloud_drive_shared = shared;
+      origin_exec.reset(new photon::Executor(
+          OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE, {}, EXECUTOR_QUEUE_OPTION));
+      OssFileSystem::IObjStore *raw = nullptr;
+      origin_exec->perform([&]() {
+        raw = OssFileSystem::clouddrive::new_cloud_drive_store(opts);
+      });
+      origin_store.reset(raw, [&origin_exec](OssFileSystem::IObjStore *p) {
+        if (p && origin_exec) {
+          origin_exec->perform([p]() { delete p; });
+        }
+      });
+      auto *exec_ptr = origin_exec.get();
+      auto *store_ptr = origin_store.get();
+      remote_tier =
+          std::make_shared<OssFileSystem::tiered_cache::CallbackRemoteOriginTier>(
+              [exec_ptr, store_ptr](
+                  const OssFileSystem::tiered_cache::TierCacheKey &k,
+                  uint64_t off, void *dst, size_t len,
+                  std::string *ver_out) -> ssize_t {
+                ssize_t res = -EIO;
+                std::string etag;
+                exec_ptr->perform([&]() {
+                  struct iovec iov {
+                    dst, len
+                  };
+                  res = store_ptr->get_object_range(
+                      k.path, &iov, 1, static_cast<off_t>(off), &etag);
+                });
+                if (res >= 0 && ver_out) *ver_out = etag;
+                return res;
+              },
+              [exec_ptr, store_ptr](std::string_view /*scope*/,
+                                    std::string_view path, uint64_t *sz_out,
+                                    std::string *ver_out) -> int {
+                int rc = -EIO;
+                struct stat sb {};
+                std::string etag;
+                exec_ptr->perform([&]() { rc = store_ptr->stat(path, &sb, &etag); });
+                if (rc == 0) {
+                  if (sz_out) *sz_out = static_cast<uint64_t>(sb.st_size);
+                  if (ver_out) *ver_out = etag;
+                }
+                return rc;
+              },
+              std::string("remote_") +
+                  OssFileSystem::clouddrive::provider_name(cfg.provider));
+    } else if (!p2p_root_oss_endpoint.empty() && !p2p_root_oss_bucket.empty()) {
+      OssFileSystem::ObjStoreOptions opts;
+      opts.endpoint = p2p_root_oss_endpoint;
+      opts.bucket = p2p_root_oss_bucket;
+      opts.region = p2p_root_oss_region;
+      opts.oss_shared_state = OssFileSystem::create_oss_store_shared_state(0);
+      origin_exec.reset(new photon::Executor(
+          OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE, {}, EXECUTOR_QUEUE_OPTION));
+      OssFileSystem::IObjStore *raw = nullptr;
+      origin_exec->perform([&]() {
+        raw = OssFileSystem::new_obj_store(p2p_root_oss_ak.c_str(),
+                                           p2p_root_oss_sk.c_str(), opts);
+      });
+      origin_store.reset(raw, [&origin_exec](OssFileSystem::IObjStore *p) {
+        if (p && origin_exec) {
+          origin_exec->perform([p]() { delete p; });
+        }
+      });
+      auto *exec_ptr = origin_exec.get();
+      auto *store_ptr = origin_store.get();
+      remote_tier =
+          std::make_shared<OssFileSystem::tiered_cache::CallbackRemoteOriginTier>(
+              [exec_ptr, store_ptr](
+                  const OssFileSystem::tiered_cache::TierCacheKey &k,
+                  uint64_t off, void *dst, size_t len,
+                  std::string *ver_out) -> ssize_t {
+                ssize_t res = -EIO;
+                std::string etag;
+                exec_ptr->perform([&]() {
+                  struct iovec iov {
+                    dst, len
+                  };
+                  res = store_ptr->get_object_range(
+                      k.path, &iov, 1, static_cast<off_t>(off), &etag);
+                });
+                if (res >= 0 && ver_out) *ver_out = etag;
+                return res;
+              },
+              [exec_ptr, store_ptr](std::string_view /*scope*/,
+                                    std::string_view path, uint64_t *sz_out,
+                                    std::string *ver_out) -> int {
+                int rc = -EIO;
+                struct stat sb {};
+                std::string etag;
+                exec_ptr->perform([&]() { rc = store_ptr->stat(path, &sb, &etag); });
+                if (rc == 0) {
+                  if (sz_out) *sz_out = static_cast<uint64_t>(sb.st_size);
+                  if (ver_out) *ver_out = etag;
+                }
+                return rc;
+              },
+              "remote_oss");
+    }
+
+    OssFileSystem::tiered_cache::P2pRootServer::Options ropts;
+    ropts.listen_addr = p2p_root_listen;
+    ropts.auth_secret = p2p_root_secret;
+    ropts.auth_require_hmac = p2p_root_auth_require_hmac;
+    ropts.tls.enabled = p2p_root_tls_enabled;
+    ropts.tls.cert_file = p2p_root_tls_cert;
+    ropts.tls.key_file = p2p_root_tls_key;
+    ropts.tls.ca_file = p2p_root_tls_ca;
+    ropts.tls.require_client_cert = p2p_root_tls_require_client_cert;
+    ropts.wire_compress = OssFileSystem::tiered_cache::parse_p2p_wire_compress(
+        p2p_root_wire_compress);
+    ropts.enable_invalidation_fanout = p2p_root_inval_fanout;
+    ropts.block_size = bs;
+    ropts.tree_opts.max_direct_children = p2p_root_direct_children;
+    ropts.tree_opts.max_agent_children = p2p_root_agent_children;
+    ropts.stat_cache_ttl_sec = p2p_root_stat_ttl;
+    ropts.enable_shm = p2p_root_enable_shm;
+    ropts.shm_opts.backend =
+        (p2p_root_shm_backend == "dram")
+            ? OssFileSystem::tiered_cache::ShmFileCache::BackendKind::kDramAnon
+            : OssFileSystem::tiered_cache::ShmFileCache::BackendKind::kPosixShm;
+    ropts.shm_opts.evict_policy =
+        (p2p_root_evict_policy == "lru")
+            ? OssFileSystem::tiered_cache::ShmFileCache::EvictPolicy::kLRU
+        : (p2p_root_evict_policy == "fifo")
+            ? OssFileSystem::tiered_cache::ShmFileCache::EvictPolicy::kFIFO
+            : OssFileSystem::tiered_cache::ShmFileCache::EvictPolicy::k2Q;
+    ropts.shm_opts.shm_dir = p2p_root_shm_dir;
+    ropts.shm_opts.instance_name = p2p_root_shm_name;
+    ropts.shm_opts.max_bytes = shm_sz;
+    ropts.shm_opts.block_size = bs;
+    ropts.shm_opts.default_ttl_sec = p2p_root_ttl_sec;
+    ropts.shm_opts.default_idle_ttl_sec = p2p_root_idle_ttl_sec;
+    ropts.shm_opts.reattach_wait_timeout_ms = p2p_root_reattach_wait_ms;
+    ropts.shm_opts.enable_cgroup_auto_shrink = p2p_root_cgroup_auto_shrink;
+    ropts.shm_opts.cgroup_high_watermark_pct = p2p_root_cgroup_watermark;
+    ropts.enable_ssd = !p2p_root_ssd_dir.empty() ||
+                       !p2p_root_ssd_device.empty() ||
+                       p2p_root_ssd_io_engine == "memory";
+    ropts.ssd_opts.dir = p2p_root_ssd_dir;
+    ropts.ssd_opts.max_bytes = ssd_sz;
+    ropts.ssd_opts.block_size = bs;
+    ropts.ssd_opts.cache_engine =
+        OssFileSystem::tiered_cache::engine::parse_disk_cache_engine_kind(
+            p2p_root_ssd_engine);
+    ropts.ssd_opts.io_engine =
+        OssFileSystem::tiered_cache::storage::parse_storage_io_engine_kind(
+            p2p_root_ssd_io_engine);
+    ropts.ssd_opts.device_path = p2p_root_ssd_device;
+    ropts.ssd_opts.io_depth = p2p_root_ssd_io_depth;
+    ropts.ssd_opts.io_queues = p2p_root_ssd_io_queues;
+    ropts.ssd_opts.io_uring_sqpoll = p2p_root_ssd_io_uring_sqpoll;
+    ropts.ssd_opts.io_uring_iopoll = p2p_root_ssd_io_uring_iopoll;
+    ropts.ssd_opts.admission_policy =
+        OssFileSystem::tiered_cache::engine::parse_admission_policy_kind(
+            p2p_root_ssd_admission);
+    ropts.ssd_opts.watermark_l1_pct = p2p_root_ssd_wm_l1;
+    ropts.ssd_opts.watermark_l2_pct = p2p_root_ssd_wm_l2;
+    ropts.ssd_opts.qos_fg_read_mbps = p2p_root_ssd_qos_fg_mbps;
+    ropts.ssd_opts.qos_bg_write_mbps = p2p_root_ssd_qos_bg_mbps;
+    ropts.ssd_opts.enable_discard = p2p_root_ssd_discard;
+    ropts.rdma_dev = p2p_root_rdma_dev;
+    ropts.rdma_qps = p2p_root_rdma_qps;
+    ropts.idle_agent_prune_sec = p2p_root_idle_prune_sec;
+
+    OssFileSystem::tiered_cache::P2pRootServer root_srv(ropts, remote_tier);
+    int rc = root_srv.start();
+    if (rc != 0) {
+      fprintf(stderr, "ERROR: p2p-root failed to start on %s (%d)\n",
+              p2p_root_listen.c_str(), rc);
+      return 1;
+    }
+    printf("P2P_ROOT_READY listen=%s shm=%s ssd=%s direct_children=%u "
+           "agent_children=%u\n",
+           root_srv.bound_addr().c_str(),
+           p2p_root_enable_shm ? p2p_root_shm_size.c_str() : "off",
+           p2p_root_ssd_dir.empty() ? "off" : p2p_root_ssd_dir.c_str(),
+           p2p_root_direct_children, p2p_root_agent_children);
+    fflush(stdout);
+    while (!g_p2p_root_stop.load(std::memory_order_acquire)) {
+      ::usleep(100 * 1000);
+    }
+    root_srv.stop();
+    origin_store.reset();
+    origin_exec.reset();
+    return 0;
+  } else if (sub_p2p_agent->parsed()) {
+    static std::atomic<bool> g_p2p_agent_stop{false};
+    auto sig_fn = [](int) {
+      g_p2p_agent_stop.store(true, std::memory_order_release);
+    };
+    std::signal(SIGINT, sig_fn);
+    std::signal(SIGTERM, sig_fn);
+
+    uint64_t bs =
+        parse_bytes_string(p2p_agent_block_size).value_or(1024ULL * 1024);
+    uint64_t shm_sz =
+        parse_bytes_string(p2p_agent_shm_size).value_or(256ULL * 1024 * 1024);
+    uint64_t ssd_sz = parse_bytes_string(p2p_agent_ssd_size)
+                          .value_or(2ULL * 1024 * 1024 * 1024);
+
+    auto roots = OssFileSystem::tiered_cache::parse_addr_list(p2p_agent_roots);
+
+    std::unique_ptr<photon::Executor> origin_exec;
+    std::shared_ptr<OssFileSystem::IObjStore> origin_store;
+    std::shared_ptr<OssFileSystem::tiered_cache::ICacheTier> agent_remote;
+    if (!p2p_agent_cd_config.empty()) {
+      OssFileSystem::clouddrive::CloudDriveConfig cfg;
+      std::string err;
+      if (OssFileSystem::clouddrive::load_cloud_drive_config(
+              p2p_agent_cd_config, &cfg, &err) == 0) {
+        cfg.read_cache = false;
+        cfg.tiered_cache_enabled = false;
+        cfg.shm_cache_enabled = false;
+        cfg.p2p_enabled = false;
+        cfg.admin_socket_path.clear();
+        auto shared = OssFileSystem::clouddrive::make_cloud_drive_shared(
+            cfg, p2p_agent_cd_config);
+        OssFileSystem::ObjStoreOptions opts;
+        opts.cloud_drive_shared = shared;
+        origin_exec.reset(new photon::Executor(
+            OSSFS_EVENT_ENGINE, photon::INIT_IO_NONE, {},
+            EXECUTOR_QUEUE_OPTION));
+        OssFileSystem::IObjStore *raw = nullptr;
+        origin_exec->perform([&]() {
+          raw = OssFileSystem::clouddrive::new_cloud_drive_store(opts);
+        });
+        origin_store.reset(raw, [&origin_exec](OssFileSystem::IObjStore *p) {
+          if (p && origin_exec) {
+            origin_exec->perform([p]() { delete p; });
+          }
+        });
+        auto *exec_ptr = origin_exec.get();
+        auto *store_ptr = origin_store.get();
+        agent_remote = std::make_shared<
+            OssFileSystem::tiered_cache::CallbackRemoteOriginTier>(
+            [exec_ptr, store_ptr](
+                const OssFileSystem::tiered_cache::TierCacheKey &k,
+                uint64_t off, void *dst, size_t len,
+                std::string *ver_out) -> ssize_t {
+              ssize_t res = -EIO;
+              std::string etag;
+              exec_ptr->perform([&]() {
+                struct iovec iov {
+                  dst, len
+                };
+                res = store_ptr->get_object_range(
+                    k.path, &iov, 1, static_cast<off_t>(off), &etag);
+              });
+              if (res >= 0 && ver_out) *ver_out = etag;
+              return res;
+            },
+            nullptr,
+            std::string("remote_") +
+                OssFileSystem::clouddrive::provider_name(cfg.provider));
+      }
+    }
+
+    OssFileSystem::tiered_cache::ChainBuildOptions copts;
+    copts.chain_spec = p2p_agent_chain;
+    copts.block_size = bs;
+    copts.enable_singleflight = true;
+    copts.promote_on_hit = true;
+    copts.parallel_fetch_concurrency = FLAGS_tiered_cache_parallel_fetch;
+    copts.prefetch_blocks_ahead = FLAGS_tiered_cache_prefetch_ahead;
+    copts.enable_local_mem = p2p_agent_enable_shm;
+    copts.mem_opts.backend =
+        (p2p_agent_shm_backend == "dram")
+            ? OssFileSystem::tiered_cache::ShmFileCache::BackendKind::kDramAnon
+            : OssFileSystem::tiered_cache::ShmFileCache::BackendKind::kPosixShm;
+    copts.mem_opts.evict_policy =
+        (p2p_agent_evict_policy == "lru")
+            ? OssFileSystem::tiered_cache::ShmFileCache::EvictPolicy::kLRU
+        : (p2p_agent_evict_policy == "fifo")
+            ? OssFileSystem::tiered_cache::ShmFileCache::EvictPolicy::kFIFO
+            : OssFileSystem::tiered_cache::ShmFileCache::EvictPolicy::k2Q;
+    copts.mem_opts.shm_dir = p2p_agent_shm_dir;
+    copts.mem_opts.instance_name = p2p_agent_shm_name;
+    copts.mem_opts.max_bytes = shm_sz;
+    copts.mem_opts.block_size = bs;
+    copts.mem_opts.read_only_attach = p2p_agent_shm_readonly;
+    copts.mem_opts.default_ttl_sec = p2p_agent_ttl_sec;
+    copts.mem_opts.default_idle_ttl_sec = p2p_agent_idle_ttl_sec;
+    copts.mem_opts.reattach_wait_timeout_ms = p2p_agent_reattach_wait_ms;
+    copts.mem_opts.enable_cgroup_auto_shrink = p2p_agent_cgroup_auto_shrink;
+    copts.mem_opts.cgroup_high_watermark_pct = p2p_agent_cgroup_watermark;
+
+    copts.enable_local_ssd = !p2p_agent_ssd_dir.empty() ||
+                             !p2p_agent_ssd_device.empty() ||
+                             p2p_agent_ssd_io_engine == "memory";
+    copts.ssd_opts.dir = p2p_agent_ssd_dir;
+    copts.ssd_opts.max_bytes = ssd_sz;
+    copts.ssd_opts.block_size = bs;
+    copts.ssd_opts.cache_engine =
+        OssFileSystem::tiered_cache::engine::parse_disk_cache_engine_kind(
+            p2p_agent_ssd_engine);
+    copts.ssd_opts.io_engine =
+        OssFileSystem::tiered_cache::storage::parse_storage_io_engine_kind(
+            p2p_agent_ssd_io_engine);
+    copts.ssd_opts.device_path = p2p_agent_ssd_device;
+    copts.ssd_opts.io_depth = p2p_agent_ssd_io_depth;
+    copts.ssd_opts.io_queues = p2p_agent_ssd_io_queues;
+    copts.ssd_opts.io_uring_sqpoll = p2p_agent_ssd_io_uring_sqpoll;
+    copts.ssd_opts.io_uring_iopoll = p2p_agent_ssd_io_uring_iopoll;
+    copts.ssd_opts.admission_policy =
+        OssFileSystem::tiered_cache::engine::parse_admission_policy_kind(
+            p2p_agent_ssd_admission);
+    copts.ssd_opts.watermark_l1_pct = p2p_agent_ssd_wm_l1;
+    copts.ssd_opts.watermark_l2_pct = p2p_agent_ssd_wm_l2;
+    copts.ssd_opts.qos_fg_read_mbps = p2p_agent_ssd_qos_fg_mbps;
+    copts.ssd_opts.qos_bg_write_mbps = p2p_agent_ssd_qos_bg_mbps;
+    copts.ssd_opts.enable_discard = p2p_agent_ssd_discard;
+
+    OssFileSystem::tiered_cache::P2pTlsOptions atls;
+    atls.enabled = p2p_agent_tls_enabled;
+    atls.cert_file = p2p_agent_tls_cert;
+    atls.key_file = p2p_agent_tls_key;
+    atls.ca_file = p2p_agent_tls_ca;
+    atls.require_client_cert = p2p_agent_tls_require_client_cert;
+    atls.insecure_skip_verify = p2p_agent_tls_insecure_skip_verify;
+    const auto awire = OssFileSystem::tiered_cache::parse_p2p_wire_compress(
+        p2p_agent_wire_compress);
+    const bool a_has_roots =
+        !roots.empty() || !p2p_agent_root_discovery_dns.empty();
+
+    copts.enable_p2p = true;
+    copts.p2p_opts.root_addrs = roots;
+    copts.p2p_opts.root_discovery_dns = p2p_agent_root_discovery_dns;
+    copts.p2p_opts.root_discovery_interval_sec = p2p_agent_root_discovery_sec;
+    copts.p2p_opts.listen_addr = p2p_agent_listen;
+    copts.p2p_opts.advertise_addr = p2p_agent_advertise;
+    copts.p2p_opts.auth_secret = p2p_agent_secret;
+    copts.p2p_opts.auth_require_hmac = p2p_agent_auth_require_hmac;
+    copts.p2p_opts.tls = atls;
+    copts.p2p_opts.wire_compress = awire;
+    copts.p2p_opts.rdma_dev = p2p_agent_rdma_dev;
+    copts.p2p_opts.rdma_qps = p2p_agent_rdma_qps;
+    copts.p2p_opts.timeout_ms = p2p_agent_timeout_ms;
+    copts.p2p_opts.heartbeat_interval_sec = p2p_agent_heartbeat_sec;
+    copts.p2p_opts.async_root_invalidate = a_has_roots;
+    copts.start_p2p_server = false;
+
+    copts.enable_root_fs = a_has_roots;
+    copts.root_opts.root_addrs = roots;
+    copts.root_opts.root_discovery_dns = p2p_agent_root_discovery_dns;
+    copts.root_opts.auth_secret = p2p_agent_secret;
+    copts.root_opts.tls = atls;
+    copts.root_opts.tls.require_client_cert = false;
+    copts.root_opts.wire_compress = awire;
+    copts.root_opts.rdma_dev = p2p_agent_rdma_dev;
+    copts.root_opts.rdma_qps = p2p_agent_rdma_qps;
+    copts.root_opts.timeout_ms = std::max<uint64_t>(p2p_agent_timeout_ms, 5000);
+
+    copts.allow_remote_fallback = (agent_remote != nullptr);
+    copts.remote_tier = agent_remote;
+
+    OssFileSystem::tiered_cache::BuiltChain built;
+    std::string cerr;
+    int brc = OssFileSystem::tiered_cache::build_tiered_cache_chain(
+        copts, &built, &cerr);
+    if (brc != 0 || !built.p2p_agent) {
+      fprintf(stderr, "ERROR: p2p-agent chain build failed (%d): %s\n", brc,
+              cerr.c_str());
+      return 1;
+    }
+    int rc = built.p2p_agent->start_server();
+    if (rc != 0) {
+      fprintf(stderr, "ERROR: p2p-agent failed to start on %s (%d)\n",
+              p2p_agent_listen.c_str(), rc);
+      return 1;
+    }
+    printf("P2P_AGENT_READY listen=%s chain=%s roots=%s shm=%s ssd=%s\n",
+           built.p2p_agent->bound_addr().c_str(),
+           built.chain_description.c_str(), p2p_agent_roots.c_str(),
+           p2p_agent_enable_shm ? p2p_agent_shm_size.c_str() : "off",
+           p2p_agent_ssd_dir.empty() ? "off" : p2p_agent_ssd_dir.c_str());
+    fflush(stdout);
+    while (!g_p2p_agent_stop.load(std::memory_order_acquire)) {
+      ::usleep(100 * 1000);
+    }
+    built.p2p_agent->stop_server();
+    origin_store.reset();
+    origin_exec.reset();
     return 0;
   } else if (sub_ebpf->parsed()) {
     OssFileSystem::NativeEbpfFuseCollector collector;

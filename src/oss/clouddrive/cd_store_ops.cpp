@@ -1282,6 +1282,9 @@ ssize_t CloudDriveStore::try_get_cached_read_fd(std::string_view path,
   if (!shared_ || offset < 0 || size == 0 || !fd_out || !fd_off_out) {
     return -ENOENT;
   }
+  if (shared_->tiered_cache && shared_->tiered_cache->is_local_ssd_bypassed()) {
+    return -ENOENT;
+  }
   std::string norm = canonicalize_path(path);
   if (shared_->journal) {
     UploadJournalEntry pending;
@@ -1317,6 +1320,24 @@ ssize_t CloudDriveStore::try_get_cached_read_fd(std::string_view path,
       item.version.empty() || item.effective_id().empty()) {
     return -ENOENT;
   }
+  // Check tiered_cache LocalSsdTier key first when tiered_cache is active so
+  // blocks cached via TieredCachePipeline hit FUSE_BUF_IS_FD zero-copy splice.
+  if (shared_->ssd_tier) {
+    tiered_cache::TierCacheKey tk;
+    tk.scope = shared_->tiered_cache_scope;
+    tk.path = norm;
+    tk.version = item.version;
+    tk.file_size = item.size;
+    tk.block_size = shared_->ssd_tier->block_size();
+    ssize_t tgot = shared_->ssd_tier->open_cached_range_fd(
+        tk, static_cast<uint64_t>(offset), size, fd_out, fd_off_out);
+    if (tgot > 0) {
+      shared_->app_read_bytes.fetch_add(static_cast<uint64_t>(tgot),
+                                        std::memory_order_relaxed);
+      shared_->app_read_requests.fetch_add(1, std::memory_order_relaxed);
+      return tgot;
+    }
+  }
   std::string key = SparseReadCache::make_key(
       api_->provider(), item.effective_id(), item.version);
   ssize_t got = shared_->read_cache->open_cached_range_fd(
@@ -1334,6 +1355,9 @@ int CloudDriveStore::try_open_full_read_cache_fd(std::string_view path,
                                                  int *fd_out,
                                                  std::string *version_out) {
   if (!shared_ || !fd_out || !version_out) {
+    return -ENOENT;
+  }
+  if (shared_->tiered_cache && shared_->tiered_cache->is_local_ssd_bypassed()) {
     return -ENOENT;
   }
   *fd_out = -1;
@@ -1374,6 +1398,22 @@ int CloudDriveStore::try_open_full_read_cache_fd(std::string_view path,
   // miss so FUSE_PASSTHROUGH try_reuse_active_ro() can strictly verify versions
   // rather than falling back to an empty wildcard (H12).
   *version_out = item.version;
+  // Check tiered_cache LocalSsdTier key first so 100%-cached blocks filled by
+  // TieredCachePipeline unlock Linux 6.9+ FUSE_PASSTHROUGH cleanly.
+  if (shared_->ssd_tier) {
+    tiered_cache::TierCacheKey tk;
+    tk.scope = shared_->tiered_cache_scope;
+    tk.path = norm;
+    tk.version = item.version;
+    tk.file_size = item.size;
+    tk.block_size = shared_->ssd_tier->block_size();
+    const std::string tkey = tk.file_key();
+    if (shared_->read_cache->is_fully_cached(tkey, item.size) &&
+        verify_full_cache_if_needed(item, tkey) == 0 &&
+        shared_->ssd_tier->open_fully_cached_fd(tk, fd_out) == 0) {
+      return 0;
+    }
+  }
   std::string key = SparseReadCache::make_key(
       api_->provider(), item.effective_id(), item.version);
   if (shared_->read_cache->is_fully_cached(key, item.size) &&
@@ -1404,16 +1444,33 @@ int CloudDriveStore::try_get_cached_xattr(std::string_view path,
         item.version.empty() || item.effective_id().empty()) {
       return -ENODATA;
     }
-    std::string key = SparseReadCache::make_key(
-        api_->provider(), item.effective_id(), item.version);
-    if (shared_->read_cache->is_fully_cached(key, item.size) &&
-        verify_full_cache_if_needed(item, key) < 0) {
-      return -ENODATA;
-    }
     std::string local_path;
-    if (!shared_->read_cache->get_fully_cached_file_path(
-            key, item.size, &local_path, true)) {
-      return -ENODATA;
+    bool have_local = false;
+    if (shared_->ssd_tier) {
+      tiered_cache::TierCacheKey tk;
+      tk.scope = shared_->tiered_cache_scope;
+      tk.path = norm;
+      tk.version = item.version;
+      tk.file_size = item.size;
+      tk.block_size = shared_->ssd_tier->block_size();
+      const std::string tkey = tk.file_key();
+      if (shared_->read_cache->is_fully_cached(tkey, item.size) &&
+          verify_full_cache_if_needed(item, tkey) == 0 &&
+          shared_->ssd_tier->get_fully_cached_file_path(tk, &local_path)) {
+        have_local = true;
+      }
+    }
+    if (!have_local) {
+      std::string key = SparseReadCache::make_key(
+          api_->provider(), item.effective_id(), item.version);
+      if (shared_->read_cache->is_fully_cached(key, item.size) &&
+          verify_full_cache_if_needed(item, key) < 0) {
+        return -ENODATA;
+      }
+      if (!shared_->read_cache->get_fully_cached_file_path(
+              key, item.size, &local_path, true)) {
+        return -ENODATA;
+      }
     }
     if (size == 0) return static_cast<int>(local_path.size());
     if (size < local_path.size()) return -ERANGE;

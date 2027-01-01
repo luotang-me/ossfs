@@ -461,6 +461,10 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
       out += ",\"peer_cache_rdma_served_bytes\":" +
              std::to_string(peer_cache->rdma_served_bytes());
     }
+    if (tiered_cache) {
+      out += ",\"tiered_cache_chain\":\"" + tiered_cache_chain_desc + "\"";
+      out += ",\"tiered_cache\":" + tiered_cache->stats_json();
+    }
     out += ",\"inflight_fuse_ops\":" +
            std::to_string(InflightOpTracker::global().active_count());
     out += ",\"fuse_request_hangs\":" +
@@ -560,6 +564,66 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     return out;
   }
 
+  if (cmd == "cd-tiered-cache" || cmd == "tiered-cache") {
+    if (!tiered_cache) {
+      return "{\"enabled\":false}\n";
+    }
+    return tiered_cache->stats_json() + "\n";
+  }
+
+  if (cmd == "cd-tiered-cache-chain" || cmd == "tiered-cache-chain") {
+    if (!tiered_cache) return "ERROR tiered_cache disabled\n";
+    std::string spec = unquote_arg(rest);
+    if (spec.empty()) return "ERROR usage: cd-tiered-cache-chain <spec>\n";
+    std::string err;
+    if (tiered_cache->apply_runtime_chain_spec(spec, &err) != 0) {
+      return "ERROR " + (err.empty() ? "invalid chain spec" : err) + "\n";
+    }
+    return "{\"ok\":true,\"applied_chain\":\"" + spec +
+           "\",\"stats\":" + tiered_cache->stats_json() + "}\n";
+  }
+
+  if (cmd == "cd-tiered-cache-roots" || cmd == "tiered-cache-roots") {
+    if (!tiered_cache) return "ERROR tiered_cache disabled\n";
+    std::string csv = unquote_arg(rest);
+    auto roots = tiered_cache::parse_addr_list(csv);
+    if (roots.empty()) {
+      return "ERROR usage: cd-tiered-cache-roots <host1:port1,host2:port2>\n";
+    }
+    if (tiered_cache->update_p2p_roots(roots) != 0) {
+      return "ERROR no P2P/Root tier active in pipeline\n";
+    }
+    std::string out = "{\"ok\":true,\"roots\":[";
+    for (size_t i = 0; i < roots.size(); ++i) {
+      if (i > 0) out += ",";
+      out += "\"" + roots[i] + "\"";
+    }
+    out += "]}\n";
+    return out;
+  }
+
+  // SHM & SSD cache ops introspection commands (/cache/status,
+  // /cache/allocator, /cache/subsets, ssd-status, ssd-scrub).
+  if (cmd == "cd-shm-status" || cmd == "shm-status") {
+    if (!shm_cache) return "{\"enabled\":false}\n";
+    return shm_cache->status_json() + "\n";
+  }
+  if (cmd == "cd-shm-allocator" || cmd == "shm-allocator") {
+    if (!shm_cache) return "{\"enabled\":false}\n";
+    return shm_cache->allocator_json() + "\n";
+  }
+  if (cmd == "cd-shm-subsets" || cmd == "shm-subsets") {
+    if (!shm_cache) return "[]\n";
+    return shm_cache->subsets_json() + "\n";
+  }
+  if (cmd == "cd-shm-resize" || cmd == "shm-resize" ||
+      cmd == "cd-shm-rebalance" || cmd == "shm-rebalance" ||
+      cmd == "cd-ssd-status" || cmd == "ssd-status" ||
+      cmd == "cd-ssd-scrub" || cmd == "ssd-scrub") {
+    if (!tiered_cache) return "{\"ok\":false,\"error\":\"tiered_cache disabled\"}\n";
+    return tiered_cache->handle_admin_command(cmd, rest) + "\n";
+  }
+
   if (cmd == "cd-forget") {
     std::string arg_path = unquote_arg(rest);
     if (arg_path.empty() || arg_path == "/" || arg_path == "*") {
@@ -571,6 +635,7 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
     if (id_cache) id_cache->erase_subtree(norm);
     create_baseline.invalidate_prefix(norm);
     if (download_urls) download_urls->clear();
+    if (tiered_cache) tiered_cache->invalidate_file(tiered_cache_scope, norm);
     record_pending_invalidation(norm);
     return "OK forgot " + norm + "\n";
   }
@@ -709,8 +774,9 @@ std::string CloudDriveShared::handle_admin_command(std::string_view cmd_line) {
   }
 
   if (cmd == "cd-read-cache-purge") {
-    if (!read_cache) return "OK read_cache disabled\n";
-    read_cache->clear();
+    if (!read_cache && !tiered_cache) return "OK read_cache disabled\n";
+    if (read_cache) read_cache->clear();
+    if (tiered_cache) tiered_cache->clear();
     return "OK read cache purged\n";
   }
 

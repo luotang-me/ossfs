@@ -199,6 +199,69 @@ Key options and environment variables:
 * `OSSFS_DEPS_CACHE_DIR`: Directory containing pre-fetched dependency tarballs (`openssl`, `PhotonLibOS`, `gflags`, `googletest`, `CLI11`, `libaio`, `cityhash`) and optional `photon_deps/{rapidjson,rapidxml,rapidyaml}-src` for fully offline CMake configuration.
 * `OSSFS_DEV_IMAGE` / `OSSFS_CCACHE_DIR` / `OSSFS_BUILD_ROOT`: Override the Docker dev image (default `local/ossfs-dev-debian11:ccache-lld`), host `ccache` directory (`~/.cache/ossfs-ccache`), and out-of-tree build root (`~/.cache/ossfs-builds`).
 
+## Composable Multi-Tier File Cache (SHM + Local SSD + P2P FS + Root FS)
+
+`ossfs2` provides a composable multi-tier caching pipeline (`src/fs/tiered_cache/`) usable across **S3, OneDrive, Google Drive, Baidu Netdisk, and native OSS / OSS-HDFS**:
+
+```
+Local FS [SHM Mem & Local SSD/File] -> P2P FS (Agent) -> Root FS (Root Mem & SSD) -> Remote Storage
+```
+
+* **Tier 1 (Local Mem — Native SHM Cache Engine)**: Native multi-segment POSIX SHM / DRAM engine (`shm_cache_engine.{h,cpp}`), supporting 16 power-of-2 memory classes (128B..4 MiB) + Chained >4 MiB values, Key/Value separated SHM storage, reentrant LIFO UndoJournal WAL, `flock` hot-restart handoff with lazy slab reload & async `PageScanner`, lock-free cross-process read-only ShortCircuit (`--shm_cache_read_only`), 2Q/LRU/FIFO eviction, dual absolute/idle TTL + `TTLReaper`, per-scope quota isolation, online Expand/Shrink + DemandFirst rebalancing (`shm-resize`/`shm-rebalance`), cgroup memory pressure auto-shrink (`--shm_cgroup_auto_shrink`), offline `ossfs2-cache-parser --shm-cache`, and E2E Castagnoli CRC32C.
+* **Tier 2 (Local SSD/File — Pluggable Cache Engine & Storage I/O Engine)**: Decouples `LocalSsdTier` into pluggable `ICacheEngine` (`src/fs/tiered_cache/engine/`) and `IStorageIoEngine` (`src/fs/tiered_cache/storage/`) layers with hardware-accelerated Castagnoli CRC32C (x86 SSE4.2 & ARMv8 `HWCAP_CRC32`), bounded batched async write-behind (`--ssd_async_writeback=true`, linearizable read-after-write & invalidation fences), `WindowedTinyLfu` admission (`--ssd_admission_policy=always|tinylfu`), 3-tier watermark reclaim + `discard`/`unmap` (`--ssd_watermark_l1_pct`/`--ssd_watermark_l2_pct`/`--ssd_enable_discard`), `Metric`/`QoS`/`SlidingBypass` I/O decorators (`--ssd_qos_fg_read_mbps`/`--ssd_qos_bg_write_mbps`), and SSE-C no-disk-persist enforcement:
+  - `sparse_file` (default, `--ssd_cache_engine=sparse_file`): wraps `SparseReadCache` on ext4/xfs POSIX files, preserving zero-copy `sendfile()` P2P serving and FUSE splice / `FUSE_PASSTHROUGH` FD handoff.
+  - `chunk_block` (`--ssd_cache_engine=chunk_block`): dual ping-pong 4 KiB SuperBlock (`OSS2CBK1`) + 128B `SlotMeta` + 4K-aligned Data Region, `std::shared_mutex` read path with lock-free atomic slot pins & Second-Chance Clock-LRU, single-`submit_batch()` multi-block `read_blocks_batch()` wired into `TieredCachePipeline::read_range()`, debounced `async_meta_flush`, online `ssd-scrub`, and offline `ossfs2-cache-parser --chunk-block [--verify-data] <path_or_dev>` diagnostics. Runnable over single ext4/xfs files, raw NVMe block devices (`/dev/nvme0n1`), comma-separated multi-NVMe RAID-0 stripes (`StripedChunkBlockEngine`, e.g. `--ssd_device_path=/dev/nvme0n1,/dev/nvme1n1` with per-shard fault isolation & fail-open), or userspace SPDK (`spdk:bdev:...`) via pluggable `--ssd_io_engine=auto|posix|posix_direct|libaio|io_uring|spdk|memory` (native `<linux/io_uring.h>` with `FixedFiles` / `RegisteredBuffers` / optional `SQPOLL` & startup-probed `IOPOLL`, multi-context `libaio` + `eventfd`, runtime-`dlopen` `SpdkIoEngine` with zero compile-time SPDK dependency).
+* **Tier 3 (P2P FS — Agent)** & **Tier 4 (Root FS — Root)**: Inspired by `eic-p2p`, featuring IPv4+IPv6 Rendezvous Hash (`P2pRootSelector`), dynamic per-file bounded-degree tree redirection (`P2pTreeManager` returning `BUSY + Redirect`), `P2pConnectionTracer`, `TTL` loop guard (`-EDEADLK`), blacklist subtree self-healing, Root → active subtree Agent push invalidation fan-out (`--inval-fanout`), dynamic DNS/SRV Root discovery (`--root-discovery-dns dns:host:port|srv:_svc._tcp.dom`), OpenSSL 3.5 TLS/mTLS (`--tls*`) + HMAC-SHA256 timestamp+nonce anti-replay (`--auth-require-hmac`), adaptive LZ4/Zstd wire compression (`--wire-compress auto|lz4|zstd|off`), multi-block batch RPC (`GET /p2p/v1/blocks`) with adaptive sequential multi-block prefetch (`--tiered_cache_adaptive_batch_prefetch=true`), optional RoCEv2 multi-QP (`--p2p_rdma_qps=8` / `--rdma-qps 8`) one-sided zero-copy SHM-MR `IBV_WR_RDMA_READ` (`--rdma-dev mlx5_0`), TTL/ETag-validated `StatCache`, zero-copy SHM pin serving, and `/p2p/v1/metrics` Prometheus scraping.
+* **Declarative Composable Topologies (`tiered_cache_chain` / `--tiered_cache_chain`)**: Compose arbitrary P2P or Non-P2P topologies across S3 / OneDrive / Google Drive / Baidu Netdisk / Native OSS:
+  - Full 5-tier P2P: `"local(mem,ssd)->p2p->root->remote"` (and `"local(mem)->p2p->root->remote"`, `"p2p->root->remote"`)
+  - Non-P2P local multi-tier: `"local(mem,ssd)->remote"`, `"local(mem)->remote"`, `"local(ssd)->remote"`
+  - Shared Root without P2P mesh: `"local(mem,ssd)->root->remote"`, `"root->remote"`, or pure `"remote"`
+
+### Standalone Daemons & Mount Examples
+
+```bash
+# 1. Start Tier 4 Root FS daemon (Root SHM + Local SSD -> CloudDrive/S3 or native OSS)
+ossfs2 p2p-root --listen 0.0.0.0:19700 \
+  --shm-size 4GiB --ssd-dir /nvme/root_cache --ssd-size 100GiB \
+  --direct-children 6 --agent-children 4 --wire-compress auto --inval-fanout \
+  --tls --tls-cert /etc/ossfs2/srv.pem --tls-key /etc/ossfs2/srv.key --tls-ca /etc/ossfs2/ca.pem --tls-require-client-cert \
+  --auth-secret "$P2P_SECRET" --auth-require-hmac --rdma-dev mlx5_0 \
+  --cloud-drive-config /etc/ossfs2/s3.json
+# (Or backed by native OSS: --oss-endpoint https://oss-cn-hangzhou.aliyuncs.com --oss-bucket my-bucket --oss-access-key-id ... --oss-access-key-secret ...)
+
+# 2. Start Tier 3 P2P FS Agent daemon (static roots or dynamic DNS/SRV discovery)
+ossfs2 p2p-agent --listen 0.0.0.0:19701 --root-discovery-dns dns:p2p-root.internal:19700 \
+  --chain "local(mem,ssd)->p2p->root->remote" --wire-compress auto \
+  --shm-size 2GiB --ssd-dir /nvme/agent_cache --auth-secret "$P2P_SECRET" --auth-require-hmac
+
+# 3A. Mount in Full P2P Mode (Local Mem+SSD -> P2P Agent -> Root -> Remote)
+ossfs2 mount /mnt/data --oss_endpoint=... --oss_bucket=... \
+  --tiered_cache=true --tiered_cache_chain="local(mem,ssd)->p2p->root->remote" \
+  --shm_cache_size=2GiB --shm_cgroup_auto_shrink=true --disk_data_cache_dir=/nvme/cache \
+  --p2p_listen_addr=0.0.0.0:19701 --p2p_root_addrs=10.0.0.10:19700 --p2p_auth_secret="$P2P_SECRET"
+
+# 3B. Mount in Non-P2P Mode (Local Mem+SSD -> Remote directly, zero P2P/Root daemons needed)
+ossfs2 mount /mnt/data --oss_endpoint=... --oss_bucket=... \
+  --tiered_cache=true --tiered_cache_chain="local(mem,ssd)->remote" \
+  --shm_cache_size=2GiB --disk_data_cache_dir=/nvme/cache
+
+# 3C. High-Throughput NVMe ChunkBlock + native io_uring + TinyLFU admission (file, raw /dev/nvme*, CSV multi-NVMe stripe, or spdk:bdev:*)
+ossfs2 mount /mnt/data --oss_endpoint=... --oss_bucket=... \
+  --tiered_cache=true --tiered_cache_chain="local(mem,ssd)->remote" \
+  --shm_cache_size=2GiB --ssd_cache_engine=chunk_block --ssd_io_engine=io_uring \
+  --ssd_device_path=/dev/nvme0n1,/dev/nvme1n1 --disk_data_cache_size=200GiB \
+  --ssd_io_queues=16 --ssd_io_depth=64 --ssd_admission_policy=tinylfu --ssd_enable_discard=true
+
+# 4. Offline diagnostics (SHM cache or ChunkBlock file / raw NVMe block device + full HW CRC32C verification)
+ossfs2-cache-parser --shm-cache /dev/shm/ossfs2_shm/my_instance
+ossfs2-cache-parser --chunk-block --verify-data /dev/nvme0n1
+```
+
+Admin, observability & deployment:
+* Unified UDS commands (both native OSS & CloudDrive): `tiered-cache`, `tiered-cache-chain <spec>`, `tiered-cache-roots <addrs>`, `shm-status`, `shm-allocator`, `shm-subsets`, `shm-resize <size>`, `shm-rebalance`, `ssd-status`, `ssd-scrub [max_slots]` (also accepted with `cd-` prefix).
+* HTTP Admin & Prometheus endpoints on Root/Agent: `GET /p2p/v1/metrics`, `GET /p2p/v1/topology`, `POST /p2p/v1/admin/shm-resize?bytes=...`, `POST /p2p/v1/admin/shm-rebalance`.
+* Systemd unit installation: `scripts/deploy_ossfs2.sh --p2p-units root|agent|all`.
+
 ## Contributing
 Contributions are welcome! Please follow these steps:
 

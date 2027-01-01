@@ -29,6 +29,7 @@ const std::set<std::string> OptionsRegistry::kSensitiveOptions = {
     "oss_access_key_secret",
     "oss_additional_headers",
     "http_proxy",
+    "p2p_auth_secret",
 };
 
 const std::string_view OptionsRegistry::kCategoryNames[] = {
@@ -701,6 +702,172 @@ DEFINE_OPTION(disk_data_cache_max_file_size, string, "-1",
               "-1 means no limit",
               kCachingOptions, true, true, kModeOss);
 DEFINE_validator(disk_data_cache_max_file_size, &validate_bytes_string);
+
+DEFINE_OPTION(tiered_cache, bool, false,
+              "Enable unified composable file cache pipeline "
+              "(Local FS [mem & ssd/file] -> P2P FS -> Root FS -> Remote FS)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(tiered_cache_chain, string, "auto",
+              "Declarative cache chain topology, e.g. 'auto', "
+              "'local(mem,ssd)->p2p->root->remote', 'local(mem,ssd)->remote', "
+              "'local(ssd)->remote', 'local->root->remote', 'p2p->root->remote'",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(tiered_cache_block_size, string, "1MiB",
+              "Block size for unified file cache pipeline (4KiB..4MiB)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_validator(tiered_cache_block_size, &validate_bytes_string);
+DEFINE_OPTION(shm_cache_enabled, bool, true,
+              "Enable Local Mem (SHM) medium inside Local FS when "
+              "--tiered_cache is active",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(shm_cache_dir, string, "/dev/shm/ossfs2_shm",
+              "Directory root for POSIX SHM file cache segments",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(shm_cache_size, string, "256MiB",
+              "Capacity of Local Mem (SHM) file cache",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_validator(shm_cache_size, &validate_bytes_string);
+DEFINE_OPTION(shm_cache_backend, string, "posix_shm",
+              "Local Mem SHM backend: posix_shm (/dev/shm) or dram (anon mmap)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(shm_cache_evict_policy, string, "2q",
+              "SHM eviction policy: 2q (default), lru, or fifo",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(shm_cache_read_only, bool, false,
+              "Attach to an existing SHM instance in lock-free PROT_READ "
+              "ShortCircuit mode (zero locks, zero SHM writes, SIGKILL-safe)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(shm_cgroup_auto_shrink, bool, false,
+              "Auto-shrink SHM capacity and return empty segments to OS "
+              "when container cgroup memory exceeds high watermark",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(shm_cgroup_high_watermark_pct, uint32, 85,
+              "Cgroup memory usage watermark percentage triggering SHM auto-shrink",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(shm_cache_ttl_sec, uint32, 0,
+              "Absolute TTL in seconds for SHM entries (0 = unlimited)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(shm_cache_idle_ttl_sec, uint32, 0,
+              "Sliding idle TTL in seconds for SHM entries (0 = unlimited)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(shm_cache_reattach_wait_ms, uint64, 0,
+              "Hot-upgrade flock wait timeout (ms) when reattaching SHM",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(shm_cache_scope_quota_bytes, uint64, 0,
+              "Optional per-scope byte quota inside shared SHM (0 = off)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_enabled, bool, false,
+              "Explicitly enable P2P FS (Agent) tier in tiered cache pipeline",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(root_fs_enabled, bool, false,
+              "Explicitly enable Root FS client tier (can bypass P2P FS)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_listen_addr, string, "",
+              "Optional host:port for P2P FS Agent peer-serving listener",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_root_addrs, string, "",
+              "Comma-separated host:port addresses of Root FS servers",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_root_discovery_dns, string, "",
+              "Dynamic Root FS discovery ('dns:host:port' or 'srv:_svc._tcp.dom')",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_auth_secret, string, "",
+              "Optional shared HMAC-SHA256 / token secret for P2P Agent & Root",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_auth_require_hmac, bool, false,
+              "Require HMAC-SHA256 timestamp+nonce signatures (reject legacy plaintext auth)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_tls_enabled, bool, false,
+              "Enable OpenSSL 3.5 TLS/mTLS encryption for P2P Agent & Root RPCs",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_tls_cert, string, "",
+              "PEM certificate file for P2P TLS server / mTLS client",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_tls_key, string, "",
+              "PEM private key file for P2P TLS server / mTLS client",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_tls_ca, string, "",
+              "PEM CA bundle verifying P2P TLS peers",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_tls_require_client_cert, bool, false,
+              "Enforce mTLS client certificates on P2P listener",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_tls_insecure_skip_verify, bool, false,
+              "Skip TLS peer certificate verification (dev/self-signed only)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_wire_compress, string, "auto",
+              "Adaptive P2P wire compression: off | auto | lz4 | zstd",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_rdma_dev, string, "",
+              "Optional RoCEv2 RDMA device ('auto' or 'mlx5_0') for P2P/Root "
+              "one-sided RDMA_READ fast path (falls back to HTTP/1.1 if absent)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_rdma_qps, uint32, 8,
+              "Number of concurrent RoCEv2 RC QPs pooled per peer for P2P/Root "
+              "RDMA_READ (1..32, default 8)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_heartbeat_interval_sec, uint32, 0,
+              "Periodic heartbeat interval (seconds) from P2P Agent to Root "
+              "(0 = off on mount, 5s default on standalone p2p-agent)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(tiered_cache_parallel_fetch, uint32, 4,
+              "Bounded concurrent block fetch workers for multi-block misses "
+              "in TieredCachePipeline::read_range",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(tiered_cache_prefetch_ahead, uint32, 0,
+              "Async sequential read-ahead blocks in TieredCachePipeline "
+              "(0 = disabled)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_async_writeback, bool, true,
+              "Offload L2 Local SSD backfill onto a bounded async write-behind "
+              "queue when L1 SHM is active",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(tiered_cache_adaptive_batch_prefetch, bool, true,
+              "Automatically prefetch contiguous blocks via multi-block "
+              "/p2p/v1/blocks batch RPC on sequential P2P/Root reads",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_cache_engine, string, "sparse_file",
+              "L2 Local SSD cache engine: sparse_file (default, ext4/xfs FD "
+              "handoff) or chunk_block (dual-SuperBlock raw/file block engine)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_io_engine, string, "posix",
+              "L2 Local SSD storage I/O engine: auto | posix | posix_direct | "
+              "libaio | io_uring | spdk | memory",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_device_path, string, "",
+              "Single backing file, raw NVMe block device (/dev/nvme0n1), or "
+              "SPDK bdev URI (spdk:Nvme0n1) for chunk_block SSD cache engine",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_io_depth, uint32, 64,
+              "I/O queue depth per queue for libaio / io_uring / SPDK backends",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_io_queues, uint32, 4,
+              "Parallel ring/context pool width for libaio / io_uring backends",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_io_uring_sqpoll, bool, false,
+              "Enable IORING_SETUP_SQPOLL kernel submission polling thread",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_io_uring_iopoll, bool, false,
+              "Enable IORING_SETUP_IOPOLL NVMe completion polling (O_DIRECT)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_admission_policy, string, "always",
+              "L2 SSD cache admission policy: always | tinylfu",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_watermark_l1_pct, uint32, 75,
+              "ChunkBlock L1 background reclaim watermark percentage (10..95)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_watermark_l2_pct, uint32, 90,
+              "ChunkBlock L2 emergency synchronous eviction watermark pct",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_qos_fg_read_mbps, uint64, 0,
+              "Optional foreground read bandwidth cap in MiB/s (0 = unlimited)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_qos_bg_write_mbps, uint64, 0,
+              "Optional background writeback/GC bandwidth cap in MiB/s (0 = unlimited)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_enable_discard, bool, false,
+              "Issue FALLOC_FL_PUNCH_HOLE / BLKDISCARD / SPDK unmap on evicted slots",
+              kCachingOptions, false, true, kModeAll);
 
 // ==================== Oss Client Options ====================
 DEFINE_OPTION(upload_buffer_size, string, "8MiB", "Upload buffer size",

@@ -1,0 +1,59 @@
+# OSSFS2 P2P FS Agent Daemon (Tier 1/2 Local FS [SHM & Local SSD] +
+# Tier 3 P2P Peer Server -> Tier 4 Root FS -> optional Tier 5 Remote Fallback)
+#
+# Configure overrides in /etc/ossfs2/p2p-agent.env, e.g.:
+#   P2P_AGENT_LISTEN=0.0.0.0:19701
+#   P2P_AGENT_ADVERTISE=10.0.0.12:19701
+#   P2P_AGENT_ROOTS=10.0.0.10:19700,10.0.0.11:19700
+#   P2P_AGENT_CHAIN=local(mem,ssd)->p2p->root->remote
+#   P2P_AGENT_SHM_SIZE=2GiB
+#   P2P_AGENT_SSD_DIR=/var/cache/ossfs2/p2p_agent_ssd
+#   P2P_AGENT_HEARTBEAT_SEC=5
+#   P2P_AGENT_EXTRA_ARGS=
+[Unit]
+Description=OSSFS2 Tier-3 P2P FS Agent Cache Daemon
+After=network-online.target
+Wants=network-online.target
+PartOf=ossfs2.target
+
+[Service]
+Type=simple
+Slice=ossfs2-pool.slice
+Environment="P2P_AGENT_LISTEN=0.0.0.0:19701"
+Environment="P2P_AGENT_ADVERTISE="
+Environment="P2P_AGENT_ROOTS=127.0.0.1:19700"
+Environment="P2P_AGENT_CHAIN=auto"
+Environment="P2P_AGENT_SHM_DIR=/dev/shm/ossfs2_shm"
+Environment="P2P_AGENT_SHM_NAME=p2p_agent"
+Environment="P2P_AGENT_SHM_SIZE=512MiB"
+Environment="P2P_AGENT_SSD_DIR=/var/cache/ossfs2/p2p_agent_ssd"
+Environment="P2P_AGENT_SSD_SIZE=8GiB"
+Environment="P2P_AGENT_BLOCK_SIZE=1MiB"
+Environment="P2P_AGENT_HEARTBEAT_SEC=5"
+Environment="P2P_AGENT_REATTACH_WAIT_MS=5000"
+Environment="P2P_AGENT_EXTRA_ARGS="
+EnvironmentFile=-/etc/ossfs2/p2p-agent.env
+ExecStart=/bin/sh -c 'exec /usr/local/bin/ossfs2 p2p-agent \
+  --listen "${P2P_AGENT_LISTEN}" \
+  ${P2P_AGENT_ADVERTISE:+--advertise "${P2P_AGENT_ADVERTISE}"} \
+  --roots "${P2P_AGENT_ROOTS}" \
+  --chain "${P2P_AGENT_CHAIN}" \
+  --shm-dir "${P2P_AGENT_SHM_DIR}" \
+  --shm-name "${P2P_AGENT_SHM_NAME}" \
+  --shm-size "${P2P_AGENT_SHM_SIZE}" \
+  --ssd-dir "${P2P_AGENT_SSD_DIR}" \
+  --ssd-size "${P2P_AGENT_SSD_SIZE}" \
+  --block-size "${P2P_AGENT_BLOCK_SIZE}" \
+  --heartbeat-sec "${P2P_AGENT_HEARTBEAT_SEC}" \
+  --reattach-wait-ms "${P2P_AGENT_REATTACH_WAIT_MS}" \
+  ${P2P_AGENT_EXTRA_ARGS}'
+Restart=on-failure
+RestartSec=1s
+KillMode=mixed
+TimeoutStopSec=30s
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+OOMScoreAdjust=-200
+
+[Install]
+WantedBy=multi-user.target

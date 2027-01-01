@@ -20,6 +20,7 @@
 #include "common/numa_affinity.h"
 #include "common/op_amplification.h"
 #include "fs/smart_prefetch.h"
+#include "fs/tiered_cache/remote_origin_tier.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -632,6 +633,10 @@ bool CloudDriveStore::apply_revalidated_item(const std::string &norm_path,
         if (shared_->read_cache) {
           shared_->read_cache->invalidate_item(stale.effective_id());
         }
+        if (shared_->tiered_cache) {
+          shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                                 norm_path, stale.version);
+        }
       }
       shared_->id_cache->put(norm_path, fresh);
       if (out) *out = std::move(fresh);
@@ -654,6 +659,10 @@ bool CloudDriveStore::apply_revalidated_item(const std::string &norm_path,
     }
     if (shared_->read_cache) {
       shared_->read_cache->invalidate_item(stale.effective_id());
+    }
+    if (shared_->tiered_cache) {
+      shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                             norm_path, stale.version);
     }
     if (needs_rewalk) *needs_rewalk = true;
     return false;
@@ -2238,6 +2247,71 @@ ssize_t CloudDriveStore::get_object_range(std::string_view path,
       }
     }
 
+    // Unified 5-Tier File Cache fast path (L1 Local SHM Mem -> L2 Local SSD
+    // -> L3 P2P FS Agent -> L4 Root FS -> L5 Remote Cloud API).
+    if (shared_->tiered_cache && !item.version.empty() && item.size > 0 &&
+        item.export_mime.empty() &&
+        static_cast<uint64_t>(offset) < item.size &&
+        count <= item.size - static_cast<uint64_t>(offset)) {
+      auto tc_t0 = std::chrono::steady_clock::now();
+      tiered_cache::CallbackRemoteOriginTier remote_origin(
+          [this, &item](const tiered_cache::TierCacheKey & /*k*/,
+                        uint64_t file_off, void *dst, size_t len,
+                        std::string *resolved_ver) -> ssize_t {
+            struct iovec single_iov {
+              dst, len
+            };
+            IovecSink sink(&single_iov, 1);
+            ssize_t got = api_->download(item, file_off, len, &sink);
+            note_network_result(got < 0 ? static_cast<int>(got) : 0);
+            if (got >= 0 && resolved_ver) *resolved_ver = item.version;
+            return got;
+          },
+          nullptr, std::string("remote_") + provider_name(api_->provider()));
+      tiered_cache::TierReadContext tctx;
+      tctx.ttl = shared_->config.p2p_ttl;
+      tctx.sse_c_no_disk_persist = is_ssec_encrypted();
+      ssize_t thit = shared_->tiered_cache->read_range_to_iov(
+          shared_->tiered_cache_scope, norm, item.version, item.size,
+          static_cast<uint64_t>(offset), iov, iovcnt, &tctx,
+          shared_->config.p2p_fallback_to_remote ? &remote_origin : nullptr);
+      cache_us += static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - tc_t0)
+              .count());
+      if (thit == -ESTALE) {
+        UploadJournalEntry dirty_check;
+        bool is_dirty =
+            shared_->journal &&
+            shared_->journal->find_active_for_path(norm, &dirty_check);
+        if (is_dirty) return -ESTALE;
+        if (pass == 0) {
+          SdkStageGuard rstage(SdkRequestStage::kRemoteOverwriteRefresh);
+          shared_->create_baseline.invalidate(norm);
+          shared_->id_cache->erase(norm);
+          shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                                 norm, item.version);
+          shared_->remote_overwrite_refreshes.fetch_add(
+              1, std::memory_order_relaxed);
+          continue;
+        }
+        return -ESTALE;
+      }
+      if (thit >= 0) {
+        if (response_etag) {
+          *response_etag = !tctx.resolved_version.empty()
+                               ? tctx.resolved_version
+                               : item.version;
+        }
+        return thit;
+      }
+      if (thit == -ENOENT && pass == 0) {
+        shared_->id_cache->erase(norm);
+        continue;
+      }
+      if (thit < 0) return thit;
+    }
+
     const bool use_read_cache =
         shared_->read_cache && !item.version.empty() && item.size > 0 &&
         static_cast<uint64_t>(offset) < item.size &&
@@ -2496,6 +2570,72 @@ ssize_t CloudDriveStore::get_object_range_to_fd(
         return -ESTALE;
       }
       item.version = *expected_etag;
+    }
+
+    if (shared_->tiered_cache && !item.version.empty() && item.size > 0 &&
+        item.export_mime.empty() &&
+        static_cast<uint64_t>(obj_offset) < item.size &&
+        count <= item.size - static_cast<uint64_t>(obj_offset)) {
+      tiered_cache::CallbackRemoteOriginTier remote_origin(
+          [this, &item](const tiered_cache::TierCacheKey & /*k*/,
+                        uint64_t file_off, void *dst, size_t len,
+                        std::string *resolved_ver) -> ssize_t {
+            struct iovec single_iov {
+              dst, len
+            };
+            IovecSink sink(&single_iov, 1);
+            ssize_t got = api_->download(item, file_off, len, &sink);
+            note_network_result(got < 0 ? static_cast<int>(got) : 0);
+            if (got >= 0 && resolved_ver) *resolved_ver = item.version;
+            return got;
+          },
+          nullptr, std::string("remote_") + provider_name(api_->provider()));
+      std::vector<char> tmp_buf(count);
+      tiered_cache::TierReadContext tctx;
+      tctx.ttl = shared_->config.p2p_ttl;
+      tctx.sse_c_no_disk_persist = is_ssec_encrypted();
+      ssize_t thit = shared_->tiered_cache->read_range(
+          shared_->tiered_cache_scope, norm, item.version, item.size,
+          static_cast<uint64_t>(obj_offset), tmp_buf.data(), tmp_buf.size(),
+          &tctx,
+          shared_->config.p2p_fallback_to_remote ? &remote_origin : nullptr);
+      if (thit == -ESTALE) {
+        UploadJournalEntry dirty_check;
+        bool is_dirty =
+            shared_->journal &&
+            shared_->journal->find_active_for_path(norm, &dirty_check);
+        if (is_dirty || pin_etag) return -ESTALE;
+        if (pass == 0) {
+          SdkStageGuard rstage(SdkRequestStage::kRemoteOverwriteRefresh);
+          shared_->create_baseline.invalidate(norm);
+          shared_->id_cache->erase(norm);
+          shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                                 norm, item.version);
+          shared_->remote_overwrite_refreshes.fetch_add(
+              1, std::memory_order_relaxed);
+          continue;
+        }
+        return -ESTALE;
+      }
+      if (thit >= 0) {
+        size_t written = 0;
+        while (written < static_cast<size_t>(thit)) {
+          ssize_t w = ::pwrite(fd, tmp_buf.data() + written,
+                               static_cast<size_t>(thit) - written,
+                               fd_offset + static_cast<off_t>(written));
+          if (w < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+          }
+          written += static_cast<size_t>(w);
+        }
+        return thit;
+      }
+      if (thit == -ENOENT && pass == 0) {
+        shared_->id_cache->erase(norm);
+        continue;
+      }
+      if (thit < 0) return thit;
     }
 
     const bool use_read_cache =
@@ -2946,6 +3086,10 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
       if (shared_->read_cache && !target_id.empty()) {
         shared_->read_cache->invalidate_item(target_id);
       }
+      if (shared_->tiered_cache) {
+        shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                               norm);
+      }
 
       DriveItem synth;
       synth.id = target_id;
@@ -3126,6 +3270,10 @@ ssize_t CloudDriveStore::upload_from_source(std::string_view path,
       if (journaled) shared_->journal->complete(jentry.entry_id);
       if (shared_->read_cache) {
         shared_->read_cache->invalidate_item(existing.effective_id());
+      }
+      if (shared_->tiered_cache) {
+        shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                               norm);
       }
       if (shared_->hardlinks.upload_meta_mutex().can_commit(norm,
                                                             upload_meta_gen)) {
@@ -3574,6 +3722,10 @@ void CloudDriveStore::process_claimed_journal_entry(
   if (r == 0) {
     if (shared_->read_cache && !entry.target_id.empty()) {
       shared_->read_cache->invalidate_item(entry.target_id);
+    }
+    if (shared_->tiered_cache && !entry.path.empty()) {
+      shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                             entry.path);
     }
     time_t applied_mtime = state.applied_mtime_sec;
     for (int mpass = 0; mpass < 4; ++mpass) {
@@ -4035,6 +4187,10 @@ int CloudDriveStore::write_cloud_streaming_chunk(void *stream_ctx,
       shared_->read_cache->invalidate_item(result.effective_id());
     }
   }
+  if (shared_->tiered_cache) {
+    shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                           guard->norm_path);
+  }
   shared_->create_baseline.invalidate(guard->norm_path);
   shared_->id_cache->put(guard->norm_path, result);
   sync_hardlink_peers_after_write(guard->norm_path, result);
@@ -4341,6 +4497,10 @@ int CloudDriveStore::complete_multipart_upload(void *context,
     }
     shared_->read_cache->invalidate_item(guard->norm_path);
   }
+  if (shared_->tiered_cache) {
+    shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                           guard->norm_path);
+  }
   DriveItem updated;
   std::string_view psv, nsv;
   split_path(guard->norm_path, &psv, &nsv);
@@ -4528,6 +4688,12 @@ int CloudDriveStore::rename_object(std::string_view src_path,
         if (shared_->read_cache && !dst_target_id.empty()) {
           shared_->read_cache->invalidate_item(dst_target_id);
         }
+        if (shared_->tiered_cache) {
+          shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                                 src_norm);
+          shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                                 dst_norm);
+        }
         std::string_view src_p_sv, src_n_sv;
         split_path(src_norm, &src_p_sv, &src_n_sv);
         const bool preserve_src_parent =
@@ -4691,6 +4857,12 @@ int CloudDriveStore::rename_object(std::string_view src_path,
           shared_->read_cache->invalidate_item(src.effective_id());
           shared_->read_cache->invalidate_item(dst_existing.effective_id());
         }
+        if (shared_->tiered_cache) {
+          shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                                 src_norm);
+          shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                                 dst_norm);
+        }
         if (shared_->journal) {
           shared_->journal->discard_pending_for_path(src_norm);
           shared_->journal->discard_pending_for_path(dst_norm);
@@ -4754,6 +4926,12 @@ int CloudDriveStore::rename_object(std::string_view src_path,
         if (dr < 0 && dr != -ENOENT) return dr;
         if (shared_->read_cache) {
           shared_->read_cache->invalidate_item(dst_existing.effective_id());
+        }
+        if (shared_->tiered_cache) {
+          shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                                 src_norm);
+          shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope,
+                                                 dst_norm);
         }
         shared_->id_cache->erase(dst_norm);
         detach_overwritten_dst_hardlink();
@@ -5183,6 +5361,9 @@ int CloudDriveStore::delete_object(std::string_view path) {
     if (shared_->read_cache) {
       shared_->read_cache->invalidate_item(item.effective_id());
     }
+    if (shared_->tiered_cache) {
+      shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope, norm);
+    }
     {
       std::string_view p_sv, n_sv;
       split_path(norm, &p_sv, &n_sv);
@@ -5287,6 +5468,9 @@ int CloudDriveStore::delete_objects_under_dir(
     }
     for (const auto &p : target_paths) {
       if (shared_->journal) shared_->journal->discard_pending_for_path(p);
+      if (shared_->tiered_cache) {
+        shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope, p);
+      }
       shared_->create_baseline.invalidate_prefix(p);
       shared_->id_cache->erase_subtree(p);
       shared_->id_cache->put_negative(p);
@@ -5660,6 +5844,9 @@ ssize_t CloudDriveStore::append_object(std::string_view path,
   if (shared_->read_cache) {
     shared_->read_cache->invalidate_item(updated.effective_id());
     shared_->read_cache->invalidate_item(norm);
+  }
+  if (shared_->tiered_cache) {
+    shared_->tiered_cache->invalidate_file(shared_->tiered_cache_scope, norm);
   }
   return r;
 }

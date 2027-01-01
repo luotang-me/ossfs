@@ -658,6 +658,89 @@ struct CloudDriveConfig {
   // for SIGKILL crash recovery and monotonic next_nodeid preservation.
   std::string persist_node_state_path;
 
+  // Unified Composable Multi-Tier File Cache Abstraction:
+  //   Local FS (independently toggleable mem [SHM] & ssd/file)
+  //   -> P2P FS (Agent) -> Root FS (Root: Local mem & ssd/file)
+  //   -> Remote FS (S3 / OneDrive / Google Drive / Baidu / OSS).
+  // Supports arbitrary topologies via `tiered_cache_chain`, e.g.:
+  //   "auto" | "local(mem,ssd)->p2p->root->remote" | "local(mem,ssd)->remote" |
+  //   "local(ssd)->remote" | "local(mem)->remote" | "local->root->remote" |
+  //   "p2p->root->remote" | "remote".
+  bool tiered_cache_enabled = false;
+  std::string tiered_cache_chain = "auto";
+  uint64_t tiered_cache_block_size = 1024ULL * 1024;
+  bool shm_cache_enabled = false;
+  std::string shm_cache_dir = "/dev/shm/ossfs2_shm";
+  std::string shm_cache_name;
+  uint64_t shm_cache_max_bytes = 256ULL * 1024 * 1024;
+  uint64_t shm_cache_segment_bytes = 64ULL * 1024 * 1024;
+  uint64_t shm_cache_slab_bytes = 4ULL * 1024 * 1024;
+  uint32_t shm_cache_shards = 8;
+  std::string shm_cache_backend = "posix_shm";  // "posix_shm" or "dram"
+  std::string shm_cache_evict_policy = "2q";    // "2q", "lru", or "fifo"
+  bool shm_cache_reattach = true;
+  bool shm_cache_read_only = false;
+  uint64_t shm_cache_reattach_wait_ms = 0;
+  bool shm_cache_crc32c = true;
+  bool shm_cache_hugepages = false;
+  bool shm_cache_mlock = false;
+  bool shm_cache_async_mlock = true;
+  bool shm_cache_async_page_scanner = true;
+  uint32_t shm_cache_ttl_sec = 0;
+  uint32_t shm_cache_idle_ttl_sec = 0;
+  uint64_t shm_cache_scope_quota_bytes = 0;
+  uint64_t shm_cache_min_free_bytes = 32ULL * 1024 * 1024;
+  bool shm_cgroup_auto_shrink = false;
+  uint32_t shm_cgroup_high_watermark_pct = 85;
+  bool shm_cache_demote_to_ssd = false;
+  bool ssd_cache_crc32c = true;
+  bool p2p_enabled = false;
+  bool root_fs_enabled = false;
+  std::string p2p_listen_addr;
+  std::string p2p_advertise_addr;
+  std::string p2p_root_addrs;
+  std::string p2p_root_discovery_dns;
+  uint32_t p2p_root_discovery_interval_sec = 15;
+  std::string p2p_auth_secret;
+  bool p2p_auth_require_hmac = false;
+  bool p2p_tls_enabled = false;
+  std::string p2p_tls_cert;
+  std::string p2p_tls_key;
+  std::string p2p_tls_ca;
+  bool p2p_tls_require_client_cert = false;
+  bool p2p_tls_insecure_skip_verify = false;
+  std::string p2p_wire_compress = "auto";  // "off", "auto", "lz4", "zstd"
+  uint64_t p2p_timeout_ms = 500;
+  uint32_t p2p_ttl = 8;
+  uint32_t p2p_max_redirects = 8;
+  uint64_t p2p_blacklist_ttl_sec = 15;
+  uint64_t p2p_bypass_slow_ms = 150;
+  uint32_t p2p_agent_max_children = 16;
+  bool p2p_fallback_to_remote = true;
+  std::string p2p_rdma_dev;
+  uint64_t p2p_rdma_mr_mb = 16;
+  uint32_t p2p_rdma_tos = 0;
+  uint32_t p2p_rdma_qps = 8;
+  uint32_t p2p_heartbeat_interval_sec = 0;
+  bool p2p_async_root_invalidate = true;
+  uint32_t tiered_cache_parallel_fetch = 4;
+  uint32_t tiered_cache_prefetch_ahead = 0;
+  bool ssd_async_writeback = true;
+  bool tiered_cache_adaptive_batch_prefetch = true;
+  std::string ssd_cache_engine = "sparse_file";  // "sparse_file" | "chunk_block"
+  std::string ssd_io_engine = "posix";           // "auto"|"posix"|"posix_direct"|"libaio"|"io_uring"|"spdk"|"memory"
+  std::string ssd_device_path;
+  uint32_t ssd_io_depth = 64;
+  uint32_t ssd_io_queues = 4;
+  bool ssd_io_uring_sqpoll = false;
+  bool ssd_io_uring_iopoll = false;
+  std::string ssd_admission_policy = "always";   // "always" | "tinylfu"
+  uint32_t ssd_watermark_l1_pct = 75;
+  uint32_t ssd_watermark_l2_pct = 90;
+  uint64_t ssd_qos_fg_read_mbps = 0;
+  uint64_t ssd_qos_bg_write_mbps = 0;
+  bool ssd_enable_discard = false;
+
   // Fills provider defaults for endpoints and validates required fields.
   // Returns 0 or a negative errno with *error describing the problem.
   int finalize(std::string *error);

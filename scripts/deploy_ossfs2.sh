@@ -23,6 +23,7 @@ DEST_PATH="/root/web/ossfs/bin/ossfs2"
 TARGET_RPATH='$ORIGIN/../lib64/ossfs2:/usr/local/lib64/ossfs2:/opt/curl-h3/lib:$ORIGIN:/usr/lib:/usr/lib64:/usr/local/lib:/usr/local/lib64'
 SERVICES_CSV=""
 PAUSE_UNITS_CSV=""
+P2P_UNITS=""      # "" | root | agent | all
 MOUNTPOINT=""
 KEEP_BACKUPS=2
 COMPRESS="auto"   # auto | zstd | gzip | none
@@ -45,6 +46,7 @@ Options:
   --rpath VALUE           Install RUNPATH to patch onto binary
   --services LIST         Comma-separated systemd services to stop/start around cutover
   --pause-units LIST      Comma-separated systemd units to pause if active, then resume
+  --p2p-units MODE        Install P2P systemd units into /etc/systemd/system: root | agent | all
   --mountpoint PATH       Optional FUSE mountpoint to verify via findmnt after start
   --keep-backups N        Number of timestamped backups (<dest>.bak-*) to keep (default: 2)
   --compress MODE         Transfer compression: auto (zstd > gzip > none) | zstd | gzip | none
@@ -75,6 +77,7 @@ while [ $# -gt 0 ]; do
     --rpath) shift; TARGET_RPATH="${1:?--rpath requires a value}" ;;
     --services) shift; SERVICES_CSV="${1:?--services requires a comma-separated list}" ;;
     --pause-units) shift; PAUSE_UNITS_CSV="${1:?--pause-units requires a comma-separated list}" ;;
+    --p2p-units) shift; P2P_UNITS="${1:?--p2p-units requires root|agent|all}" ;;
     --mountpoint) shift; MOUNTPOINT="${1:?--mountpoint requires a path}" ;;
     --keep-backups) shift; KEEP_BACKUPS="${1:?--keep-backups requires an integer}" ;;
     --compress) shift; COMPRESS="${1:?--compress requires auto|zstd|gzip|none}" ;;
@@ -234,6 +237,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "[deploy] dry-run wire size: $(human_mib "$WIRE_BYTES") (${EFF_COMPRESS}, ${PCT} smaller than raw ELF)"
   echo "[deploy] dry-run plan:"
   echo "  - upload staged binary -> ${TARGET_HOST}:${DEST_PATH}.new (verify sha256 + --version)"
+  [ -n "$P2P_UNITS" ] && echo "  - install P2P systemd units (${P2P_UNITS}) -> /etc/systemd/system/ + daemon-reload"
   [ -n "$PAUSE_UNITS_CSV" ] && echo "  - pause active units: ${PAUSE_UNITS_CSV}"
   [ "$DO_RESTART" = "1" ] && [ -n "$SERVICES_CSV" ] && echo "  - stop services: ${SERVICES_CSV}"
   echo "  - backup ${DEST_PATH} (keep last ${KEEP_BACKUPS}) & atomic mv ${DEST_PATH}.new -> ${DEST_PATH}"
@@ -375,4 +379,38 @@ EOF
 )"
 
 run_target "$CUTOVER_CMD"
+
+# Step 4: Optional P2P systemd unit installation (`--p2p-units root|agent|all`).
+if [ -n "$P2P_UNITS" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+  UNIT_FILES=()
+  case "$P2P_UNITS" in
+    root) UNIT_FILES=("ossfs2-p2p-root.service") ;;
+    agent) UNIT_FILES=("ossfs2-p2p-agent.service") ;;
+    all) UNIT_FILES=("ossfs2-p2p-root.service" "ossfs2-p2p-agent.service") ;;
+    *)
+      echo "ERROR: unsupported --p2p-units mode: ${P2P_UNITS} (expected root|agent|all)" >&2
+      exit 2
+      ;;
+  esac
+  for ufile in "${UNIT_FILES[@]}"; do
+    src_unit="${REPO_ROOT}/deploy/systemd/${ufile}"
+    if [ ! -f "$src_unit" ]; then
+      echo "ERROR: systemd unit not found: ${src_unit}" >&2
+      exit 1
+    fi
+    dst_unit="/etc/systemd/system/${ufile}"
+    if [ "$TARGET_HOST" = "local" ]; then
+      install -m 0644 "$src_unit" "$dst_unit"
+    else
+      cat "$src_unit" | ssh "${SSH_OPTS[@]}" "$TARGET_HOST" \
+        "set -euo pipefail; cat > $(printf '%q' "$dst_unit"); chmod 0644 $(printf '%q' "$dst_unit")"
+    fi
+    echo "[deploy] installed systemd unit -> ${TARGET_HOST}:${dst_unit}"
+  done
+  run_target "systemctl daemon-reload"
+  echo "[deploy] ran systemctl daemon-reload"
+fi
+
 echo "[deploy] DONE: ${TARGET_HOST}:${DEST_PATH}"

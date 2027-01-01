@@ -153,7 +153,10 @@ std::string OssFs::process_uds_request(std::string_view action,
            "\"nodetable-exact\",\"debug-nodetable\",\"cd-mem-stats\","
            "\"cd-mem-purge\",\"cd-mem-prof\",\"cd-qos\",\"cd-flags\","
            "\"cd-accesslog\",\"cd-inflight\",\"cd-failpoint\",\"lock-list\","
-           "\"lock-clear\",\"mountpoint\",\"debug-bundle\"]}";
+           "\"lock-clear\",\"mountpoint\",\"debug-bundle\","
+           "\"tiered-cache\",\"tiered-cache-chain\",\"tiered-cache-roots\","
+           "\"shm-status\",\"shm-allocator\",\"shm-subsets\","
+           "\"shm-resize\",\"shm-rebalance\",\"ssd-status\",\"ssd-scrub\"]}";
   } else if (action == "metrics") {
     return Metric::format_prometheus_metrics_cached();
   } else if (action == "heartbeat" || action == "cd-heartbeat") {
@@ -901,6 +904,21 @@ std::string OssFs::process_uds_request(std::string_view action,
            ",\"recovered\":" + std::to_string(sum.recovered_now.size()) +
            ",\"background\":" + std::to_string(sum.scheduled_background.size()) +
            "}";
+  } else if (action == "tiered-cache" || action == "tiered-cache-chain" ||
+             action == "tiered-cache-roots" || action == "shm-status" ||
+             action == "shm-allocator" || action == "shm-subsets" ||
+             action == "shm-resize" || action == "shm-rebalance" ||
+             action == "ssd-status" || action == "ssd-scrub" ||
+             action == "cd-tiered-cache" || action == "cd-tiered-cache-chain" ||
+             action == "cd-tiered-cache-roots" || action == "cd-shm-status" ||
+             action == "cd-shm-allocator" || action == "cd-shm-subsets" ||
+             action == "cd-shm-resize" || action == "cd-shm-rebalance" ||
+             action == "cd-ssd-status" || action == "cd-ssd-scrub") {
+    if (auto *store = get_obj_store_direct()) {
+      std::string out = store->handle_tiered_cache_admin(action, param);
+      if (!out.empty()) return out;
+    }
+    return "{\"enabled\":false,\"error\":\"tiered_cache disabled\"}";
   }
 
   std::string output = "Not supported for action \"" + std::string(action) +

@@ -1991,6 +1991,232 @@ std::string CloudDriveConfig::to_json() const {
   if (!persist_node_state_path.empty()) {
     lines.push_back(field("persist_node_state_path", persist_node_state_path));
   }
+  if (tiered_cache_enabled) {
+    lines.push_back(boolean("tiered_cache_enabled", true));
+  }
+  if (!tiered_cache_chain.empty() && tiered_cache_chain != "auto") {
+    lines.push_back(field("tiered_cache_chain", tiered_cache_chain));
+  }
+  if (tiered_cache_block_size != 1024ULL * 1024) {
+    lines.push_back(num("tiered_cache_block_size", tiered_cache_block_size));
+  }
+  if (shm_cache_enabled) {
+    lines.push_back(boolean("shm_cache_enabled", true));
+  }
+  if (!shm_cache_dir.empty() && shm_cache_dir != "/dev/shm/ossfs2_shm") {
+    lines.push_back(field("shm_cache_dir", shm_cache_dir));
+  }
+  if (!shm_cache_name.empty()) {
+    lines.push_back(field("shm_cache_name", shm_cache_name));
+  }
+  if (shm_cache_max_bytes != 256ULL * 1024 * 1024) {
+    lines.push_back(num("shm_cache_max_bytes", shm_cache_max_bytes));
+  }
+  if (shm_cache_segment_bytes != 64ULL * 1024 * 1024) {
+    lines.push_back(num("shm_cache_segment_bytes", shm_cache_segment_bytes));
+  }
+  if (shm_cache_slab_bytes != 4ULL * 1024 * 1024) {
+    lines.push_back(num("shm_cache_slab_bytes", shm_cache_slab_bytes));
+  }
+  if (shm_cache_shards != 8) {
+    lines.push_back(num("shm_cache_shards", shm_cache_shards));
+  }
+  if (!shm_cache_backend.empty() && shm_cache_backend != "posix_shm") {
+    lines.push_back(field("shm_cache_backend", shm_cache_backend));
+  }
+  if (!shm_cache_evict_policy.empty() && shm_cache_evict_policy != "2q") {
+    lines.push_back(field("shm_cache_evict_policy", shm_cache_evict_policy));
+  }
+  if (!shm_cache_reattach) {
+    lines.push_back(boolean("shm_cache_reattach", false));
+  }
+  if (shm_cache_read_only) {
+    lines.push_back(boolean("shm_cache_read_only", true));
+  }
+  if (shm_cache_reattach_wait_ms > 0) {
+    lines.push_back(
+        num("shm_cache_reattach_wait_ms", shm_cache_reattach_wait_ms));
+  }
+  if (!shm_cache_crc32c) {
+    lines.push_back(boolean("shm_cache_crc32c", false));
+  }
+  if (shm_cache_hugepages) {
+    lines.push_back(boolean("shm_cache_hugepages", true));
+  }
+  if (shm_cache_mlock) {
+    lines.push_back(boolean("shm_cache_mlock", true));
+  }
+  if (!shm_cache_async_mlock) {
+    lines.push_back(boolean("shm_cache_async_mlock", false));
+  }
+  if (!shm_cache_async_page_scanner) {
+    lines.push_back(boolean("shm_cache_async_page_scanner", false));
+  }
+  if (shm_cache_ttl_sec > 0) {
+    lines.push_back(num("shm_cache_ttl_sec", shm_cache_ttl_sec));
+  }
+  if (shm_cache_idle_ttl_sec > 0) {
+    lines.push_back(num("shm_cache_idle_ttl_sec", shm_cache_idle_ttl_sec));
+  }
+  if (shm_cache_scope_quota_bytes > 0) {
+    lines.push_back(
+        num("shm_cache_scope_quota_bytes", shm_cache_scope_quota_bytes));
+  }
+  if (shm_cache_demote_to_ssd) {
+    lines.push_back(boolean("shm_cache_demote_to_ssd", true));
+  }
+  if (!ssd_cache_crc32c) {
+    lines.push_back(boolean("ssd_cache_crc32c", false));
+  }
+  if (!ssd_cache_engine.empty() && ssd_cache_engine != "sparse_file") {
+    lines.push_back(field("ssd_cache_engine", ssd_cache_engine));
+  }
+  if (!ssd_io_engine.empty() && ssd_io_engine != "posix") {
+    lines.push_back(field("ssd_io_engine", ssd_io_engine));
+  }
+  if (!ssd_device_path.empty()) {
+    lines.push_back(field("ssd_device_path", ssd_device_path));
+  }
+  if (ssd_io_depth != 64) {
+    lines.push_back(num("ssd_io_depth", ssd_io_depth));
+  }
+  if (ssd_io_queues != 4) {
+    lines.push_back(num("ssd_io_queues", ssd_io_queues));
+  }
+  if (ssd_io_uring_sqpoll) {
+    lines.push_back(boolean("ssd_io_uring_sqpoll", true));
+  }
+  if (ssd_io_uring_iopoll) {
+    lines.push_back(boolean("ssd_io_uring_iopoll", true));
+  }
+  if (!ssd_admission_policy.empty() && ssd_admission_policy != "always") {
+    lines.push_back(field("ssd_admission_policy", ssd_admission_policy));
+  }
+  if (ssd_watermark_l1_pct != 75) {
+    lines.push_back(num("ssd_watermark_l1_pct", ssd_watermark_l1_pct));
+  }
+  if (ssd_watermark_l2_pct != 90) {
+    lines.push_back(num("ssd_watermark_l2_pct", ssd_watermark_l2_pct));
+  }
+  if (ssd_qos_fg_read_mbps > 0) {
+    lines.push_back(num("ssd_qos_fg_read_mbps", ssd_qos_fg_read_mbps));
+  }
+  if (ssd_qos_bg_write_mbps > 0) {
+    lines.push_back(num("ssd_qos_bg_write_mbps", ssd_qos_bg_write_mbps));
+  }
+  if (ssd_enable_discard) {
+    lines.push_back(boolean("ssd_enable_discard", true));
+  }
+  if (p2p_enabled) {
+    lines.push_back(boolean("p2p_enabled", true));
+  }
+  if (root_fs_enabled) {
+    lines.push_back(boolean("root_fs_enabled", true));
+  }
+  if (!p2p_listen_addr.empty()) {
+    lines.push_back(field("p2p_listen_addr", p2p_listen_addr));
+  }
+  if (!p2p_advertise_addr.empty()) {
+    lines.push_back(field("p2p_advertise_addr", p2p_advertise_addr));
+  }
+  if (!p2p_root_addrs.empty()) {
+    lines.push_back(field("p2p_root_addrs", p2p_root_addrs));
+  }
+  if (!p2p_auth_secret.empty()) {
+    lines.push_back(field("p2p_auth_secret", p2p_auth_secret));
+  }
+  if (p2p_auth_require_hmac) {
+    lines.push_back(boolean("p2p_auth_require_hmac", true));
+  }
+  if (p2p_tls_enabled) {
+    lines.push_back(boolean("p2p_tls_enabled", true));
+  }
+  if (!p2p_tls_cert.empty()) {
+    lines.push_back(field("p2p_tls_cert", p2p_tls_cert));
+  }
+  if (!p2p_tls_key.empty()) {
+    lines.push_back(field("p2p_tls_key", p2p_tls_key));
+  }
+  if (!p2p_tls_ca.empty()) {
+    lines.push_back(field("p2p_tls_ca", p2p_tls_ca));
+  }
+  if (p2p_tls_require_client_cert) {
+    lines.push_back(boolean("p2p_tls_require_client_cert", true));
+  }
+  if (p2p_tls_insecure_skip_verify) {
+    lines.push_back(boolean("p2p_tls_insecure_skip_verify", true));
+  }
+  if (!p2p_wire_compress.empty() && p2p_wire_compress != "auto") {
+    lines.push_back(field("p2p_wire_compress", p2p_wire_compress));
+  }
+  if (!p2p_root_discovery_dns.empty()) {
+    lines.push_back(field("p2p_root_discovery_dns", p2p_root_discovery_dns));
+  }
+  if (p2p_root_discovery_interval_sec != 15) {
+    lines.push_back(num("p2p_root_discovery_interval_sec",
+                        p2p_root_discovery_interval_sec));
+  }
+  if (shm_cgroup_auto_shrink) {
+    lines.push_back(boolean("shm_cgroup_auto_shrink", true));
+  }
+  if (shm_cgroup_high_watermark_pct != 85) {
+    lines.push_back(num("shm_cgroup_high_watermark_pct",
+                        shm_cgroup_high_watermark_pct));
+  }
+  if (p2p_timeout_ms != 500) {
+    lines.push_back(num("p2p_timeout_ms", p2p_timeout_ms));
+  }
+  if (p2p_ttl != 8) {
+    lines.push_back(num("p2p_ttl", p2p_ttl));
+  }
+  if (p2p_max_redirects != 8) {
+    lines.push_back(num("p2p_max_redirects", p2p_max_redirects));
+  }
+  if (p2p_blacklist_ttl_sec != 15) {
+    lines.push_back(num("p2p_blacklist_ttl_sec", p2p_blacklist_ttl_sec));
+  }
+  if (p2p_bypass_slow_ms != 150) {
+    lines.push_back(num("p2p_bypass_slow_ms", p2p_bypass_slow_ms));
+  }
+  if (!p2p_rdma_dev.empty()) {
+    lines.push_back(field("p2p_rdma_dev", p2p_rdma_dev));
+  }
+  if (p2p_rdma_mr_mb != 16) {
+    lines.push_back(num("p2p_rdma_mr_mb", p2p_rdma_mr_mb));
+  }
+  if (p2p_rdma_tos != 0) {
+    lines.push_back(num("p2p_rdma_tos", p2p_rdma_tos));
+  }
+  if (p2p_rdma_qps != 8) {
+    lines.push_back(num("p2p_rdma_qps", p2p_rdma_qps));
+  }
+  if (!ssd_async_writeback) {
+    lines.push_back(boolean("ssd_async_writeback", false));
+  }
+  if (!tiered_cache_adaptive_batch_prefetch) {
+    lines.push_back(boolean("tiered_cache_adaptive_batch_prefetch", false));
+  }
+  if (p2p_heartbeat_interval_sec > 0) {
+    lines.push_back(
+        num("p2p_heartbeat_interval_sec", p2p_heartbeat_interval_sec));
+  }
+  if (!p2p_async_root_invalidate) {
+    lines.push_back(boolean("p2p_async_root_invalidate", false));
+  }
+  if (tiered_cache_parallel_fetch != 4) {
+    lines.push_back(
+        num("tiered_cache_parallel_fetch", tiered_cache_parallel_fetch));
+  }
+  if (tiered_cache_prefetch_ahead > 0) {
+    lines.push_back(
+        num("tiered_cache_prefetch_ahead", tiered_cache_prefetch_ahead));
+  }
+  if (p2p_agent_max_children != 16) {
+    lines.push_back(num("p2p_agent_max_children", p2p_agent_max_children));
+  }
+  if (!p2p_fallback_to_remote) {
+    lines.push_back(boolean("p2p_fallback_to_remote", false));
+  }
 
   std::string out = "{\n";
   for (size_t i = 0; i < lines.size(); i++) {
@@ -2400,6 +2626,129 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
       5, json_int(doc["peer_cache_bypass_slow_ms"], 80)));
   c.prefetch_otmpfile_spill = json_bool(doc["prefetch_otmpfile_spill"], false);
   c.persist_node_state_path = json_str(doc["persist_node_state_path"]);
+  c.tiered_cache_enabled = json_bool(doc["tiered_cache_enabled"], false);
+  c.tiered_cache_chain = json_str(doc["tiered_cache_chain"], "auto");
+  c.tiered_cache_block_size = static_cast<uint64_t>(std::clamp<int64_t>(
+      json_int(doc["tiered_cache_block_size"],
+               static_cast<int64_t>(c.read_cache_block_size)),
+      4096, 4 * 1024 * 1024));
+  c.shm_cache_enabled = json_bool(doc["shm_cache_enabled"], false);
+  c.shm_cache_dir = json_str(doc["shm_cache_dir"], "/dev/shm/ossfs2_shm");
+  c.shm_cache_name = json_str(doc["shm_cache_name"]);
+  c.shm_cache_max_bytes = static_cast<uint64_t>(std::max<int64_t>(
+      4096 * 4, json_int(doc["shm_cache_max_bytes"], 256LL * 1024 * 1024)));
+  c.shm_cache_segment_bytes = static_cast<uint64_t>(std::max<int64_t>(
+      4096, json_int(doc["shm_cache_segment_bytes"], 64LL * 1024 * 1024)));
+  c.shm_cache_slab_bytes = static_cast<uint64_t>(std::clamp<int64_t>(
+      json_int(doc["shm_cache_slab_bytes"], 4LL * 1024 * 1024),
+      16 * 1024, 64 * 1024 * 1024));
+  c.shm_cache_shards = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["shm_cache_shards"], 8), 1, 64));
+  c.shm_cache_backend =
+      to_lower_ascii(json_str(doc["shm_cache_backend"], "posix_shm"));
+  if (c.shm_cache_backend != "posix_shm" && c.shm_cache_backend != "dram") {
+    c.shm_cache_backend = "posix_shm";
+  }
+  c.shm_cache_evict_policy =
+      to_lower_ascii(json_str(doc["shm_cache_evict_policy"], "2q"));
+  if (c.shm_cache_evict_policy != "lru" && c.shm_cache_evict_policy != "fifo" &&
+      c.shm_cache_evict_policy != "2q") {
+    c.shm_cache_evict_policy = "2q";
+  }
+  c.shm_cache_reattach = json_bool(doc["shm_cache_reattach"], true);
+  c.shm_cache_read_only = json_bool(doc["shm_cache_read_only"], false);
+  c.shm_cache_reattach_wait_ms = static_cast<uint64_t>(
+      std::max<int64_t>(0, json_int(doc["shm_cache_reattach_wait_ms"], 0)));
+  c.shm_cache_crc32c = json_bool(doc["shm_cache_crc32c"], true);
+  c.shm_cache_hugepages = json_bool(doc["shm_cache_hugepages"], false);
+  c.shm_cache_mlock = json_bool(doc["shm_cache_mlock"], false);
+  c.shm_cache_async_mlock = json_bool(doc["shm_cache_async_mlock"], true);
+  c.shm_cache_async_page_scanner =
+      json_bool(doc["shm_cache_async_page_scanner"], true);
+  c.shm_cache_ttl_sec = static_cast<uint32_t>(
+      std::max<int64_t>(0, json_int(doc["shm_cache_ttl_sec"], 0)));
+  c.shm_cache_idle_ttl_sec = static_cast<uint32_t>(
+      std::max<int64_t>(0, json_int(doc["shm_cache_idle_ttl_sec"], 0)));
+  c.shm_cache_scope_quota_bytes = static_cast<uint64_t>(
+      std::max<int64_t>(0, json_int(doc["shm_cache_scope_quota_bytes"], 0)));
+  c.shm_cache_min_free_bytes = static_cast<uint64_t>(std::max<int64_t>(
+      0, json_int(doc["shm_cache_min_free_bytes"], 32LL * 1024 * 1024)));
+  c.shm_cgroup_auto_shrink = json_bool(doc["shm_cgroup_auto_shrink"], false);
+  c.shm_cgroup_high_watermark_pct = static_cast<uint32_t>(std::clamp<int64_t>(
+      json_int(doc["shm_cgroup_high_watermark_pct"], 85), 50, 99));
+  c.shm_cache_demote_to_ssd = json_bool(doc["shm_cache_demote_to_ssd"], false);
+  c.ssd_cache_crc32c = json_bool(doc["ssd_cache_crc32c"], true);
+  c.ssd_cache_engine =
+      to_lower_ascii(json_str(doc["ssd_cache_engine"], "sparse_file"));
+  c.ssd_io_engine = to_lower_ascii(json_str(doc["ssd_io_engine"], "posix"));
+  c.ssd_device_path = json_str(doc["ssd_device_path"]);
+  c.ssd_io_depth = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["ssd_io_depth"], 64), 1, 1024));
+  c.ssd_io_queues = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["ssd_io_queues"], 4), 1, 64));
+  c.ssd_io_uring_sqpoll = json_bool(doc["ssd_io_uring_sqpoll"], false);
+  c.ssd_io_uring_iopoll = json_bool(doc["ssd_io_uring_iopoll"], false);
+  c.ssd_admission_policy =
+      to_lower_ascii(json_str(doc["ssd_admission_policy"], "always"));
+  c.ssd_watermark_l1_pct = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["ssd_watermark_l1_pct"], 75), 10, 95));
+  c.ssd_watermark_l2_pct = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["ssd_watermark_l2_pct"], 90), 20, 99));
+  c.ssd_qos_fg_read_mbps = static_cast<uint64_t>(
+      std::max<int64_t>(0, json_int(doc["ssd_qos_fg_read_mbps"], 0)));
+  c.ssd_qos_bg_write_mbps = static_cast<uint64_t>(
+      std::max<int64_t>(0, json_int(doc["ssd_qos_bg_write_mbps"], 0)));
+  c.ssd_enable_discard = json_bool(doc["ssd_enable_discard"], false);
+  c.p2p_enabled = json_bool(doc["p2p_enabled"], false);
+  c.root_fs_enabled = json_bool(doc["root_fs_enabled"], false);
+  c.p2p_listen_addr = json_str(doc["p2p_listen_addr"]);
+  c.p2p_advertise_addr = json_str(doc["p2p_advertise_addr"]);
+  c.p2p_root_addrs = json_str(doc["p2p_root_addrs"]);
+  c.p2p_root_discovery_dns = json_str(doc["p2p_root_discovery_dns"]);
+  c.p2p_root_discovery_interval_sec = static_cast<uint32_t>(std::max<int64_t>(
+      1, json_int(doc["p2p_root_discovery_interval_sec"], 15)));
+  c.p2p_auth_secret = json_str(doc["p2p_auth_secret"]);
+  c.p2p_auth_require_hmac = json_bool(doc["p2p_auth_require_hmac"], false);
+  c.p2p_tls_enabled = json_bool(doc["p2p_tls_enabled"], false);
+  c.p2p_tls_cert = json_str(doc["p2p_tls_cert"]);
+  c.p2p_tls_key = json_str(doc["p2p_tls_key"]);
+  c.p2p_tls_ca = json_str(doc["p2p_tls_ca"]);
+  c.p2p_tls_require_client_cert =
+      json_bool(doc["p2p_tls_require_client_cert"], false);
+  c.p2p_tls_insecure_skip_verify =
+      json_bool(doc["p2p_tls_insecure_skip_verify"], false);
+  c.p2p_wire_compress = json_str(doc["p2p_wire_compress"], "auto");
+  c.p2p_timeout_ms = static_cast<uint64_t>(
+      std::max<int64_t>(20, json_int(doc["p2p_timeout_ms"], 500)));
+  c.p2p_ttl = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["p2p_ttl"], 8), 1, 32));
+  c.p2p_max_redirects = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["p2p_max_redirects"], 8), 1, 32));
+  c.p2p_blacklist_ttl_sec = static_cast<uint64_t>(
+      std::max<int64_t>(1, json_int(doc["p2p_blacklist_ttl_sec"], 15)));
+  c.p2p_bypass_slow_ms = static_cast<uint64_t>(
+      std::max<int64_t>(10, json_int(doc["p2p_bypass_slow_ms"], 150)));
+  c.p2p_agent_max_children = static_cast<uint32_t>(std::clamp<int64_t>(
+      json_int(doc["p2p_agent_max_children"], 16), 1, 256));
+  c.p2p_fallback_to_remote = json_bool(doc["p2p_fallback_to_remote"], true);
+  c.p2p_rdma_dev = json_str(doc["p2p_rdma_dev"]);
+  c.p2p_rdma_mr_mb = static_cast<uint64_t>(
+      std::clamp<int64_t>(json_int(doc["p2p_rdma_mr_mb"], 16), 4, 256));
+  c.p2p_rdma_tos = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["p2p_rdma_tos"], 0), 0, 255));
+  c.p2p_rdma_qps = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["p2p_rdma_qps"], 8), 1, 32));
+  c.ssd_async_writeback = json_bool(doc["ssd_async_writeback"], true);
+  c.tiered_cache_adaptive_batch_prefetch =
+      json_bool(doc["tiered_cache_adaptive_batch_prefetch"], true);
+  c.p2p_heartbeat_interval_sec = static_cast<uint32_t>(
+      std::max<int64_t>(0, json_int(doc["p2p_heartbeat_interval_sec"], 0)));
+  c.p2p_async_root_invalidate =
+      json_bool(doc["p2p_async_root_invalidate"], true);
+  c.tiered_cache_parallel_fetch = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["tiered_cache_parallel_fetch"], 4), 1, 32));
+  c.tiered_cache_prefetch_ahead = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["tiered_cache_prefetch_ahead"], 0), 0, 16));
   c.crypt_envelope_cleanup_only =
       json_bool(doc["crypt_envelope_cleanup_only"], false);
   c.access_point_allowed_cidrs = json_str(doc["access_point_allowed_cidrs"]);

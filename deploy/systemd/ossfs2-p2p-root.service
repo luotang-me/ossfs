@@ -1,0 +1,59 @@
+# OSSFS2 P2P Root FS Daemon (Tier 4: Local Mem [SHM] & Local SSD/File +
+# Bounded-Degree P2P TreeManager + TTL/ETag StatCache -> Remote S3/OneDrive/GDrive/Baidu/OSS)
+#
+# Configure overrides in /etc/ossfs2/p2p-root.env, e.g.:
+#   P2P_ROOT_LISTEN=0.0.0.0:19700
+#   P2P_ROOT_SHM_DIR=/dev/shm/ossfs2_shm
+#   P2P_ROOT_SHM_NAME=p2p_root
+#   P2P_ROOT_SHM_SIZE=4GiB
+#   P2P_ROOT_SSD_DIR=/var/cache/ossfs2/p2p_root_ssd
+#   P2P_ROOT_SSD_SIZE=64GiB
+#   P2P_ROOT_DIRECT_CHILDREN=6
+#   P2P_ROOT_AGENT_CHILDREN=4
+#   P2P_ROOT_IDLE_PRUNE_SEC=30
+#   P2P_ROOT_EXTRA_ARGS=--cloud-drive-config /etc/ossfs2/clouddrive.json
+[Unit]
+Description=OSSFS2 Tier-4 P2P Root FS Cache Daemon
+After=network-online.target
+Wants=network-online.target
+PartOf=ossfs2.target
+
+[Service]
+Type=simple
+Slice=ossfs2-pool.slice
+Environment="P2P_ROOT_LISTEN=0.0.0.0:19700"
+Environment="P2P_ROOT_SHM_DIR=/dev/shm/ossfs2_shm"
+Environment="P2P_ROOT_SHM_NAME=p2p_root"
+Environment="P2P_ROOT_SHM_SIZE=1GiB"
+Environment="P2P_ROOT_SSD_DIR=/var/cache/ossfs2/p2p_root_ssd"
+Environment="P2P_ROOT_SSD_SIZE=16GiB"
+Environment="P2P_ROOT_BLOCK_SIZE=1MiB"
+Environment="P2P_ROOT_DIRECT_CHILDREN=6"
+Environment="P2P_ROOT_AGENT_CHILDREN=4"
+Environment="P2P_ROOT_IDLE_PRUNE_SEC=30"
+Environment="P2P_ROOT_REATTACH_WAIT_MS=5000"
+Environment="P2P_ROOT_EXTRA_ARGS="
+EnvironmentFile=-/etc/ossfs2/p2p-root.env
+ExecStart=/bin/sh -c 'exec /usr/local/bin/ossfs2 p2p-root \
+  --listen "${P2P_ROOT_LISTEN}" \
+  --shm-dir "${P2P_ROOT_SHM_DIR}" \
+  --shm-name "${P2P_ROOT_SHM_NAME}" \
+  --shm-size "${P2P_ROOT_SHM_SIZE}" \
+  --ssd-dir "${P2P_ROOT_SSD_DIR}" \
+  --ssd-size "${P2P_ROOT_SSD_SIZE}" \
+  --block-size "${P2P_ROOT_BLOCK_SIZE}" \
+  --direct-children "${P2P_ROOT_DIRECT_CHILDREN}" \
+  --agent-children "${P2P_ROOT_AGENT_CHILDREN}" \
+  --idle-agent-prune-sec "${P2P_ROOT_IDLE_PRUNE_SEC}" \
+  --reattach-wait-ms "${P2P_ROOT_REATTACH_WAIT_MS}" \
+  ${P2P_ROOT_EXTRA_ARGS}'
+Restart=on-failure
+RestartSec=1s
+KillMode=mixed
+TimeoutStopSec=30s
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+OOMScoreAdjust=-300
+
+[Install]
+WantedBy=multi-user.target

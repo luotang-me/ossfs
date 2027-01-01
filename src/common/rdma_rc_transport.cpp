@@ -195,12 +195,51 @@ uint32_t ibv_mtu_enum_to_bytes(int mtu_enum) {
 
 RdmaRcEndpoint::~RdmaRcEndpoint() { close(); }
 
+void RdmaRcEndpoint::deregister_all_external_mrs() {
+  auto &ibv = IbvLoader::global();
+  if (ibv.dereg_mr) {
+    for (auto &[addr, entry] : ext_mrs_) {
+      (void)addr;
+      if (entry.mr) ibv.dereg_mr(entry.mr);
+    }
+  }
+  ext_mrs_.clear();
+}
+
+int RdmaRcEndpoint::register_external_mr(void *addr, size_t len,
+                                         uint32_t *rkey_out) {
+  if (!pd_ || !addr || len == 0 || !rkey_out) return -EINVAL;
+  auto it = ext_mrs_.find(addr);
+  if (it != ext_mrs_.end()) {
+    if (it->second.len >= len && it->second.mr) {
+      *rkey_out = it->second.mr->rkey;
+      return 0;
+    }
+    auto &ibv = IbvLoader::global();
+    if (it->second.mr && ibv.dereg_mr) ibv.dereg_mr(it->second.mr);
+    ext_mrs_.erase(it);
+  }
+  if (ext_mrs_.size() >= 64) {
+    // Prevent unbounded MR table growth across many dynamic SHM expansions.
+    return -ENOSPC;
+  }
+  auto &ibv = IbvLoader::global();
+  if (!ibv.reg_mr) return -ENOSYS;
+  IbvMr *mr =
+      ibv.reg_mr(pd_, addr, len, kIbvAccessLocalWrite | kIbvAccessRemoteRead);
+  if (!mr) return -EIO;
+  ext_mrs_[addr] = ExtMrEntry{mr, len};
+  *rkey_out = mr->rkey;
+  return 0;
+}
+
 void RdmaRcEndpoint::close() {
   auto &ibv = IbvLoader::global();
   if (qp_ && ibv.destroy_qp) {
     ibv.destroy_qp(qp_);
     qp_ = nullptr;
   }
+  deregister_all_external_mrs();
   if (mr_ && ibv.dereg_mr) {
     ibv.dereg_mr(mr_);
     mr_ = nullptr;
@@ -466,6 +505,24 @@ int RdmaRcEndpoint::post_one_sided_sync(uint32_t opcode, size_t local_off,
     if (err_out) *err_out = "RDMA offset/length exceeds registered MR bounds";
     return -EINVAL;
   }
+  return post_one_sided_sync_addr(opcode, local_off,
+                                  peer_.remote_addr + remote_off, peer_.rkey,
+                                  len, timeout_ms, err_out);
+}
+
+int RdmaRcEndpoint::post_one_sided_sync_addr(uint32_t opcode, size_t local_off,
+                                             uint64_t remote_addr,
+                                             uint32_t remote_rkey, size_t len,
+                                             int timeout_ms,
+                                             std::string *err_out) {
+  if (!connected_ || !qp_ || !mr_) {
+    if (err_out) *err_out = "RDMA endpoint not connected";
+    return -ENOTCONN;
+  }
+  if (local_off + len > mr_bytes_ || remote_addr == 0 || remote_rkey == 0) {
+    if (err_out) *err_out = "RDMA offset/length or remote MR descriptor invalid";
+    return -EINVAL;
+  }
 
   // Pipeline 1 MiB sub-chunks up to QD=4 on large (>= 2 MiB) transfers so
   // ConnectX hardware max_rd_atomic stays saturated without serial stalls.
@@ -490,8 +547,8 @@ int RdmaRcEndpoint::post_one_sided_sync(uint32_t opcode, size_t local_off,
     wr.num_sge = 1;
     wr.opcode = opcode;
     wr.send_flags = kIbvSendSignaled;
-    wr.wr.rdma.remote_addr = peer_.remote_addr + remote_off + off;
-    wr.wr.rdma.rkey = peer_.rkey;
+    wr.wr.rdma.remote_addr = remote_addr + off;
+    wr.wr.rdma.rkey = remote_rkey;
 
     IbvSendWr *bad = nullptr;
     int prc = ibv_post_send(qp_, &wr, &bad);
@@ -543,6 +600,13 @@ int RdmaRcEndpoint::rdma_read(size_t local_off, size_t remote_off, size_t len,
                               int timeout_ms, std::string *err_out) {
   return post_one_sided_sync(kIbvWrRdmaRead, local_off, remote_off, len,
                              timeout_ms, err_out);
+}
+
+int RdmaRcEndpoint::rdma_read_remote(size_t local_off, uint64_t remote_addr,
+                                     uint32_t remote_rkey, size_t len,
+                                     int timeout_ms, std::string *err_out) {
+  return post_one_sided_sync_addr(kIbvWrRdmaRead, local_off, remote_addr,
+                                  remote_rkey, len, timeout_ms, err_out);
 }
 
 int RdmaRcEndpoint::rdma_write(size_t local_off, size_t remote_off, size_t len,

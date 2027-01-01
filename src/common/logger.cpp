@@ -65,7 +65,11 @@ int get_ossfs_log_level() {
   return ossfs_logger_ptr ? ossfs_logger_ptr->log_level : default_logger.log_level;
 }
 
+namespace {
+
 // copied from photon alog.cpp, hardened for non-blocking Photon safety (P37-17)
+// Placed in anonymous namespace to avoid ODR collision with PhotonLibOS's own
+// BaseLogOutput / LogOutputFile in common/alog.cpp.
 class BaseLogOutput : public ILogOutput {
  public:
   std::atomic<uint64_t> throttle{static_cast<uint64_t>(-1UL)};
@@ -508,6 +512,8 @@ class SyslogLogOutput final : public BaseLogOutput {
     syslog(priority, "%.*s", (int)(end - begin), begin);
   }
 };
+
+}  // namespace
 
 static StdLogOutput _ossfs_log_output_stdout;
 ILogOutput *const ossfs_log_output_stdout = &_ossfs_log_output_stdout;
