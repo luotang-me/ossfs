@@ -78,6 +78,8 @@ struct ChainBuildOptions {
   bool promote_on_hit = true;
   bool demote_mem_to_ssd_on_evict = false;
   bool async_ssd_writeback = true;
+  uint32_t ssd_admit_min_hits = 1;
+  uint32_t ssd_backpressure_high_watermark_pct = 75;
   uint32_t parallel_fetch_concurrency = 4;
   uint32_t prefetch_blocks_ahead = 0;
   bool adaptive_batch_prefetch = true;

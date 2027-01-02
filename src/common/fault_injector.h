@@ -16,11 +16,15 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "common/logger.h"
 
@@ -228,3 +232,116 @@ class FaultInjector {
   std::mutex lock_;
   std::unordered_map<int, FaultInjection> injection_map_;
 };
+
+// ==================== Descriptor-Based Dynamic Fault Registry ================
+//
+// Runtime-controllable named fault injection framework (inspired by UniStore
+// FaultInjectManager / DEFINE_FAULT):
+//   - Zero-cost fast path when no rules are active (single relaxed atomic load
+//     on `active_rule_count_`).
+//   - Rules control `probability` [0.0, 1.0], `expire_at_ms` (steady_clock),
+//     `max_trigger_count`, and optional `delay_us` jitter; concrete failure
+//     actions stay explicit at the call site.
+//   - Exposes JSON inspection & remote admin commands (`fault-list`,
+//     `fault-apply`, `fault-disable`, `fault-disable-all`) plus RAII
+//     `ScopedFaultRule` for deterministic unit/Onebox tests.
+namespace OssFileSystem {
+
+struct DynamicFaultDesc {
+  std::string name;
+  std::string module;
+  std::string description;
+  bool may_io_jitter = false;
+};
+
+struct DynamicFaultRule {
+  double probability = 1.0;          // 0.0 .. 1.0
+  uint64_t duration_ms = 0;          // 0 = no expiration (relative to apply)
+  uint64_t expire_at_ms = 0;         // Absolute steady_clock ms (0 = none)
+  uint64_t max_trigger_count = 0;    // 0 = unlimited
+  uint64_t delay_us = 0;             // Optional sleep/jitter before returning true
+  uint64_t trigger_count_current = 0;
+  bool enabled = false;
+};
+
+class DynamicFaultRegistry {
+ public:
+  static DynamicFaultRegistry &global();
+
+  void register_descriptor(DynamicFaultDesc desc);
+
+  // Installs or updates a runtime rule on `name`. Returns 0 on success or
+  // -ENOENT when `strict_registered=true` and `name` is unregistered.
+  int apply_rule(const std::string &name, DynamicFaultRule rule,
+                 bool strict_registered = false);
+  bool disable(const std::string &name);
+  void disable_all();
+
+  bool has_active_rules() const {
+    return active_rules_.load(std::memory_order_relaxed) > 0;
+  }
+
+  // Hot-path evaluation: returns true when fault `name` triggers (optionally
+  // sleeping `delay_us` if configured).
+  bool should_trigger(std::string_view name, uint64_t now_override_ms = 0);
+
+  bool get_rule(const std::string &name, DynamicFaultRule *out) const;
+  std::string list_json() const;
+
+  // Admin dispatcher:
+  //   fault-list
+  //   fault-apply <name> [prob=1.0] [duration_ms=0] [max=0] [delay_us=0]
+  //   fault-disable <name>
+  //   fault-disable-all
+  std::string handle_admin_command(std::string_view action,
+                                   std::string_view param);
+
+ private:
+  static uint64_t steady_now_ms();
+  void recompute_active_locked(uint64_t now_ms);
+
+  mutable std::mutex mu_;
+  std::unordered_map<std::string, DynamicFaultDesc> descs_;
+  std::unordered_map<std::string, DynamicFaultRule> rules_;
+  std::atomic<uint64_t> active_rules_{0};
+  std::atomic<uint64_t> rng_state_{0x9e3779b97f4a7c15ULL};
+};
+
+struct StaticDynamicFaultRegistrar {
+  StaticDynamicFaultRegistrar(const char *name, const char *module,
+                              const char *desc, bool may_io_jitter) {
+    DynamicFaultRegistry::global().register_descriptor(
+        DynamicFaultDesc{name, module, desc, may_io_jitter});
+  }
+};
+
+// RAII rule guard ensuring deterministic cleanup even on test assertion failures.
+class ScopedFaultRule {
+ public:
+  ScopedFaultRule(std::string name, DynamicFaultRule rule)
+      : name_(std::move(name)) {
+    (void)DynamicFaultRegistry::global().apply_rule(name_, rule, false);
+  }
+  ~ScopedFaultRule() {
+    if (!name_.empty()) {
+      (void)DynamicFaultRegistry::global().disable(name_);
+    }
+  }
+  ScopedFaultRule(const ScopedFaultRule &) = delete;
+  ScopedFaultRule &operator=(const ScopedFaultRule &) = delete;
+
+ private:
+  std::string name_;
+};
+
+#define OSSFS2_DEFINE_FAULT(var_name, module, desc, may_jitter)       \
+  static ::OssFileSystem::StaticDynamicFaultRegistrar                 \
+      g_ossfs2_dyn_fault_##var_name(#var_name, module, desc, may_jitter)
+
+#define OSSFS2_FAULT_HIT(var_name)                                           \
+  (__builtin_expect(                                                         \
+       ::OssFileSystem::DynamicFaultRegistry::global().has_active_rules(),   \
+       0) &&                                                                 \
+   ::OssFileSystem::DynamicFaultRegistry::global().should_trigger(#var_name))
+
+}  // namespace OssFileSystem

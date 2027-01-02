@@ -24,6 +24,7 @@
 
 #include "common/logger.h"
 #include "engine/chunk_block_cache_engine.h"
+#include "engine/fiemap_sparse_cache_engine.h"
 #include "engine/sparse_file_cache_engine.h"
 #include "engine/striped_chunk_block_engine.h"
 
@@ -64,8 +65,13 @@ std::string parent_dir_of(const std::string &p) {
   return p.substr(0, pos);
 }
 
-std::vector<std::string> split_csv_paths(const std::string &csv) {
-  std::vector<std::string> out;
+struct WeightedPathSpec {
+  std::string path;
+  uint32_t weight = 1;
+};
+
+std::vector<WeightedPathSpec> split_weighted_csv_paths(const std::string &csv) {
+  std::vector<WeightedPathSpec> out;
   size_t pos = 0;
   while (pos <= csv.size()) {
     size_t comma = csv.find(',', pos);
@@ -75,12 +81,77 @@ std::vector<std::string> split_csv_paths(const std::string &csv) {
     size_t b = tok.find_first_not_of(" \t\r\n");
     if (b != std::string::npos) {
       size_t e = tok.find_last_not_of(" \t\r\n");
-      out.push_back(tok.substr(b, e - b + 1));
+      std::string item = tok.substr(b, e - b + 1);
+      uint32_t weight = 1;
+      // Optional ":<weight>" suffix for heterogeneous NVMe striping, e.g.
+      // "/dev/nvme0n1:2,/dev/nvme1n1:1" (never misparsing "spdk:..." prefixes).
+      if (item.rfind("spdk:", 0) != 0) {
+        size_t colon = item.rfind(':');
+        if (colon != std::string::npos && colon > 0 &&
+            colon + 1 < item.size()) {
+          std::string w_str = item.substr(colon + 1);
+          bool all_digits = !w_str.empty();
+          for (char c : w_str) {
+            if (c < '0' || c > '9') {
+              all_digits = false;
+              break;
+            }
+          }
+          if (all_digits) {
+            unsigned long wv = std::strtoul(w_str.c_str(), nullptr, 10);
+            if (wv >= 1 && wv <= 1000) {
+              weight = static_cast<uint32_t>(wv);
+              item = item.substr(0, colon);
+            }
+          }
+        }
+      }
+      out.push_back(WeightedPathSpec{std::move(item), weight});
     }
     if (comma == std::string::npos) break;
     pos = comma + 1;
   }
   return out;
+}
+
+uint64_t parse_quota_bytes_str(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+  if (s.empty()) return 0;
+  std::string tmp(s);
+  char *ep = nullptr;
+  unsigned long long v = std::strtoull(tmp.c_str(), &ep, 10);
+  if (!ep || ep == tmp.c_str()) return 0;
+  std::string suf(ep);
+  for (char &c : suf) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  uint64_t mult = 1;
+  if (suf == "k" || suf == "kb" || suf == "kib") mult = 1024ULL;
+  else if (suf == "m" || suf == "mb" || suf == "mib") mult = 1024ULL * 1024;
+  else if (suf == "g" || suf == "gb" || suf == "gib") mult = 1024ULL * 1024 * 1024;
+  else if (suf == "t" || suf == "tb" || suf == "tib")
+    mult = 1024ULL * 1024 * 1024 * 1024;
+  return static_cast<uint64_t>(v) * mult;
+}
+
+void apply_scope_quotas_spec(LocalSsdTier *tier, std::string_view spec) {
+  if (!tier || spec.empty()) return;
+  size_t pos = 0;
+  while (pos < spec.size()) {
+    size_t sep = spec.find_first_of(";,", pos);
+    if (sep == std::string_view::npos) sep = spec.size();
+    std::string_view item = spec.substr(pos, sep - pos);
+    pos = sep + 1;
+    size_t eq = item.find('=');
+    if (eq == std::string_view::npos || eq == 0) continue;
+    std::string_view sc = item.substr(0, eq);
+    while (!sc.empty() && (sc.front() == ' ' || sc.front() == '\t')) sc.remove_prefix(1);
+    while (!sc.empty() && (sc.back() == ' ' || sc.back() == '\t')) sc.remove_suffix(1);
+    if (sc.empty()) continue;
+    uint64_t bytes = parse_quota_bytes_str(item.substr(eq + 1));
+    (void)tier->set_scope_quota(sc, bytes);
+  }
 }
 
 }  // namespace
@@ -144,6 +215,25 @@ int LocalSsdTier::init() {
     eff_kind = engine::DiskCacheEngineKind::kChunkBlock;
   }
 
+  if (eff_kind == engine::DiskCacheEngineKind::kFiemapSparse) {
+    if (opts_.dir.empty()) return -EINVAL;
+    engine::FiemapSparseCacheEngine::Options fopts;
+    fopts.dir = opts_.dir;
+    fopts.max_bytes = opts_.max_bytes;
+    fopts.block_size = opts_.block_size;
+    fopts.min_free_bytes = opts_.min_free_bytes;
+    fopts.fsync_writes = opts_.fsync_writes;
+    fopts.verify_crc32c = false;  // Zero-.meta DADI FIEMAP parity by default
+    fopts.bypass_slow_ms = opts_.bypass_slow_ms;
+    fopts.admission_policy = opts_.admission_policy;
+    auto fm =
+        std::make_shared<engine::FiemapSparseCacheEngine>(std::move(fopts));
+    int rc = fm->init();
+    if (rc != 0) return rc;
+    engine_ = std::move(fm);
+    return 0;
+  }
+
   if (eff_kind == engine::DiskCacheEngineKind::kSparseFile) {
     if (opts_.dir.empty()) return -EINVAL;
     engine::SparseFileCacheEngine::Options sopts;
@@ -167,28 +257,34 @@ int LocalSsdTier::init() {
   }
 
   // ChunkBlockCacheEngine (single disk) or StripedChunkBlockEngine (multi-NVMe
-  // CSV paths in device_path or dir):
-  std::vector<std::string> target_devs;
+  // CSV paths with optional `:weight` in device_path or dir):
+  std::vector<WeightedPathSpec> target_devs;
   bool is_dir_list = false;
   if (!opts_.device_path.empty()) {
-    target_devs = split_csv_paths(opts_.device_path);
+    target_devs = split_weighted_csv_paths(opts_.device_path);
   } else if (opts_.io_engine == storage::StorageIoEngineKind::kMemory) {
-    target_devs.push_back("");
+    target_devs.push_back(WeightedPathSpec{"", 1});
   } else {
     if (opts_.dir.empty()) return -EINVAL;
-    target_devs = split_csv_paths(opts_.dir);
+    target_devs = split_weighted_csv_paths(opts_.dir);
     is_dir_list = true;
   }
   if (target_devs.empty()) return -EINVAL;
 
   const size_t nshards = target_devs.size();
-  const uint64_t per_shard_cap =
-      (opts_.max_bytes > 0) ? (opts_.max_bytes / nshards) : 0ULL;
+  uint64_t total_weight = 0;
+  for (const auto &td : target_devs) total_weight += td.weight;
+  if (total_weight == 0) total_weight = nshards;
 
   auto build_one_chunk_shard =
-      [&](const std::string &spec,
+      [&](const WeightedPathSpec &wspec,
           std::shared_ptr<engine::ChunkBlockCacheEngine> *out_eng,
           std::string *label_out) -> int {
+    const std::string &spec = wspec.path;
+    const uint64_t shard_cap =
+        (opts_.max_bytes > 0)
+            ? ((opts_.max_bytes / total_weight) * wspec.weight)
+            : 0ULL;
     std::string dev_path;
     std::string base_d = opts_.dir;
     if (is_dir_list) {
@@ -210,7 +306,7 @@ int LocalSsdTier::init() {
     io_opts.kind = opts_.io_engine;
     io_opts.device_path = dev_path;
     io_opts.base_dir = base_d;
-    io_opts.capacity_bytes = per_shard_cap;
+    io_opts.capacity_bytes = shard_cap;
     io_opts.io_depth = opts_.io_depth > 0 ? opts_.io_depth : 64;
     io_opts.num_queues = opts_.io_queues > 0 ? opts_.io_queues : 8;
     io_opts.direct_io =
@@ -219,6 +315,11 @@ int LocalSsdTier::init() {
     io_opts.preallocate = false;
     io_opts.io_uring_sqpoll = opts_.io_uring_sqpoll;
     io_opts.io_uring_iopoll = opts_.io_uring_iopoll;
+    io_opts.spdk_poll_mode = opts_.spdk_poll_mode;
+    io_opts.spdk_reactor_threads = opts_.spdk_reactor_threads;
+    io_opts.spdk_mem_mb = opts_.spdk_mem_mb;
+    io_opts.spdk_io_timeout_ms = opts_.spdk_io_timeout_ms;
+    io_opts.spdk_enable_wrr = opts_.spdk_enable_wrr;
     io_opts.qos_fg_read_mbps = opts_.qos_fg_read_mbps;
     io_opts.qos_bg_write_mbps = opts_.qos_bg_write_mbps;
     io_opts.bypass_slow_ms = opts_.bypass_slow_ms;
@@ -236,11 +337,17 @@ int LocalSsdTier::init() {
 
     engine::ChunkBlockCacheEngine::Options copts;
     copts.block_size = opts_.block_size > 0 ? opts_.block_size : 1024ULL * 1024;
-    copts.max_bytes = per_shard_cap;
-    copts.verify_crc32c = opts_.verify_crc32c;
+    copts.max_bytes = shard_cap;
+    copts.verify_crc32c =
+        opts_.verify_crc32c &&
+        (opts_.crc_verify_mode !=
+         engine::ChunkBlockCacheEngine::CrcVerifyMode::kOff);
+    copts.crc_verify_mode = opts_.crc_verify_mode;
     copts.fsync_meta = opts_.fsync_writes;
     copts.enable_discard = opts_.enable_discard;
     copts.admission_policy = opts_.admission_policy;
+    copts.seq_cutoff_bytes = opts_.seq_cutoff_bytes;
+    copts.high_priority_reserve_pct = opts_.high_priority_reserve_pct;
     copts.watermark_l1_pct = opts_.watermark_l1_pct;
     copts.watermark_l2_pct = opts_.watermark_l2_pct;
 
@@ -262,6 +369,7 @@ int LocalSsdTier::init() {
     if (rc != 0) return rc;
     sparse_cache_.reset();
     engine_ = std::move(cb);
+    apply_scope_quotas_spec(this, opts_.scope_quotas);
     return 0;
   }
 
@@ -273,7 +381,7 @@ int LocalSsdTier::init() {
     std::string lbl;
     int rc = build_one_chunk_shard(spec, &cb, &lbl);
     if (rc == 0 && cb) {
-      shard_cfgs.push_back({std::move(lbl), std::move(cb)});
+      shard_cfgs.push_back({std::move(lbl), std::move(cb), spec.weight});
     } else {
       last_err = rc;
     }
@@ -286,6 +394,7 @@ int LocalSsdTier::init() {
   if (src != 0) return src;
   sparse_cache_.reset();
   engine_ = std::move(striped);
+  apply_scope_quotas_spec(this, opts_.scope_quotas);
   return 0;
 }
 
@@ -357,6 +466,34 @@ int LocalSsdTier::put_blocks_batch(
 
 int LocalSsdTier::flush_meta() {
   return engine_ ? engine_->flush_meta() : 0;
+}
+
+int LocalSsdTier::set_scope_quota(std::string_view scope, uint64_t max_bytes) {
+  if (!engine_ || scope.empty()) return -EINVAL;
+  if (auto cb =
+          std::dynamic_pointer_cast<engine::ChunkBlockCacheEngine>(engine_)) {
+    cb->set_scope_quota(scope, max_bytes);
+    return 0;
+  }
+  if (auto st = std::dynamic_pointer_cast<engine::StripedChunkBlockEngine>(
+          engine_)) {
+    st->set_scope_quota(scope, max_bytes);
+    return 0;
+  }
+  return -EOPNOTSUPP;
+}
+
+uint64_t LocalSsdTier::scope_used_bytes(std::string_view scope) const {
+  if (!engine_ || scope.empty()) return 0;
+  if (auto cb =
+          std::dynamic_pointer_cast<engine::ChunkBlockCacheEngine>(engine_)) {
+    return cb->scope_used_bytes(scope);
+  }
+  if (auto st = std::dynamic_pointer_cast<engine::StripedChunkBlockEngine>(
+          engine_)) {
+    return st->scope_used_bytes(scope);
+  }
+  return 0;
 }
 
 bool LocalSsdTier::contains_block(const TierCacheKey &key) const {

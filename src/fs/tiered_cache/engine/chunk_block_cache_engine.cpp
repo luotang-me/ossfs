@@ -66,15 +66,59 @@ uint64_t ChunkBlockCacheEngine::mix_admission_hash(const BlockKey &bk) {
   return h;
 }
 
+uint64_t ChunkBlockCacheEngine::hash_scope_name(std::string_view scope) {
+  if (scope.empty()) return 0;
+  uint64_t h = 14695981039346656037ULL;
+  for (unsigned char c : scope) {
+    h ^= c;
+    h *= 1099511628211ULL;
+  }
+  return h == 0 ? 1ULL : h;
+}
+
+uint64_t ChunkBlockCacheEngine::slot_meta_scope_hash(const SlotMeta &sm) {
+  uint64_t sh = 0;
+  std::memcpy(&sh, sm.pad, sizeof(sh));
+  return sh;
+}
+
+void ChunkBlockCacheEngine::set_slot_meta_scope_hash(SlotMeta *sm,
+                                                     uint64_t sh) {
+  if (!sm) return;
+  std::memcpy(sm->pad, &sh, sizeof(sh));
+}
+
+void ChunkBlockCacheEngine::set_scope_quota(std::string_view scope,
+                                            uint64_t max_bytes) {
+  const uint64_t sh = hash_scope_name(scope);
+  if (sh == 0) return;
+  std::unique_lock<std::shared_mutex> lk(mu_);
+  if (max_bytes == 0) {
+    scope_quotas_.erase(sh);
+  } else {
+    scope_quotas_[sh] = max_bytes;
+  }
+}
+
+uint64_t ChunkBlockCacheEngine::scope_used_bytes(std::string_view scope) const {
+  const uint64_t sh = hash_scope_name(scope);
+  if (sh == 0) return 0;
+  std::shared_lock<std::shared_mutex> lk(mu_);
+  auto it = scope_used_bytes_.find(sh);
+  return it != scope_used_bytes_.end() ? it->second : 0ULL;
+}
+
 ChunkBlockCacheEngine::ChunkBlockCacheEngine(
     std::shared_ptr<storage::IStorageIoEngine> io, Options opts)
     : io_(std::move(io)),
       opts_(opts),
       admission_(create_admission_policy(opts.admission_policy,
-                                         opts.admission_warmup_ratio)) {
+                                         opts.admission_warmup_ratio,
+                                         opts.seq_cutoff_bytes)) {
   block_size_ = std::clamp<uint64_t>(opts_.block_size, 4096ULL,
                                      16ULL * 1024 * 1024);
   slot_data_bytes_ = align_up_u64(block_size_, 4096ULL);
+  if (opts_.high_priority_reserve_pct > 50) opts_.high_priority_reserve_pct = 50;
   if (opts_.watermark_l1_pct < 10) opts_.watermark_l1_pct = 10;
   if (opts_.watermark_l1_pct > 95) opts_.watermark_l1_pct = 95;
   if (opts_.watermark_l2_pct <= opts_.watermark_l1_pct) {
@@ -128,9 +172,11 @@ void ChunkBlockCacheEngine::shutdown() {
 
 int ChunkBlockCacheEngine::write_superblock(uint64_t generation,
                                             bool both_copies) {
+  const uint64_t epoch = boot_epoch_sec_.load(std::memory_order_relaxed);
   OnDiskSuperBlock sb{};
   sb.magic = kSuperMagic;
   sb.version = kFormatVersion;
+  sb.reserved0 = static_cast<uint32_t>(epoch >> 32);
   sb.generation = generation;
   sb.uuid_hi = uuid_hi_;
   sb.uuid_lo = uuid_lo_;
@@ -140,6 +186,7 @@ int ChunkBlockCacheEngine::write_superblock(uint64_t generation,
   sb.meta_offset = meta_offset_;
   sb.meta_bytes = meta_bytes_;
   sb.data_offset = data_offset_;
+  sb.reserved1 = static_cast<uint32_t>(epoch & 0xFFFFFFFFULL);
   sb.crc32c = compute_super_crc(sb);
 
   storage::AlignedBufferGuard page(io_->buffer_pool(), kSuperBlockBytes);
@@ -221,13 +268,20 @@ int ChunkBlockCacheEngine::load_or_format() {
     meta_bytes_ = chosen.meta_bytes;
     data_offset_ = chosen.data_offset;
     sb_generation_.store(chosen.generation, std::memory_order_relaxed);
+    const uint64_t now_epoch = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    boot_epoch_sec_.store(now_epoch, std::memory_order_relaxed);
 
     slots_ = std::make_unique<SlotRuntime[]>(static_cast<size_t>(slot_count_));
     free_slots_.clear();
     lru_.clear();
     key_index_.clear();
     file_slots_.clear();
+    scope_used_bytes_.clear();
     occupied_slots_ = 0;
+    high_priority_slots_ = 0;
     used_bytes_ = 0;
 
     // Load Meta Region in 1 MiB aligned chunks and rebuild in-memory index.
@@ -285,9 +339,18 @@ int ChunkBlockCacheEngine::load_or_format() {
             key_index_[bk] = sid;
           }
           slots_[sid].meta = sm;
+          slots_[sid].priority = sm.reserved0[0];
+          slots_[sid].scope_hash = slot_meta_scope_hash(sm);
+          // Every recovered slot starts unverified in the new boot epoch so
+          // CrcVerifyMode::kOncePerBoot validates it lazily on first read!
+          slots_[sid].verified_in_boot.store(0, std::memory_order_relaxed);
           PathKey pk{sm.path_hash_hi, sm.path_hash_lo};
           file_slots_[pk].insert(sid);
           ++occupied_slots_;
+          if (slots_[sid].priority > 0) ++high_priority_slots_;
+          if (slots_[sid].scope_hash != 0) {
+            scope_used_bytes_[slots_[sid].scope_hash] += sm.valid_len;
+          }
           used_bytes_ += sm.valid_len;
           if (sm.write_seq > max_seq) max_seq = sm.write_seq;
           const uint64_t seq_val = sm.write_seq;
@@ -362,6 +425,11 @@ int ChunkBlockCacheEngine::load_or_format() {
     off += take;
   }
 
+  const uint64_t fmt_epoch = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::seconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+  boot_epoch_sec_.store(fmt_epoch, std::memory_order_relaxed);
   sb_generation_.store(1, std::memory_order_relaxed);
   int sb_rc = write_superblock(1, /*both_copies=*/true);
   if (sb_rc != 0) return sb_rc;
@@ -376,7 +444,9 @@ int ChunkBlockCacheEngine::load_or_format() {
   lru_.clear();
   key_index_.clear();
   file_slots_.clear();
+  scope_used_bytes_.clear();
   occupied_slots_ = 0;
+  high_priority_slots_ = 0;
   used_bytes_ = 0;
   write_seq_.store(1, std::memory_order_relaxed);
   watermark_.store(DiskWatermarkLevel::kL0Normal, std::memory_order_relaxed);
@@ -394,29 +464,31 @@ int ChunkBlockCacheEngine::flush_meta_pages(
   const size_t n = uniq.size();
   std::vector<storage::AlignedBufferGuard> bufs;
   bufs.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    bufs.emplace_back(io_->buffer_pool(), 4096ULL);
+    if (!bufs.back().valid()) return -ENOMEM;
+    std::memset(bufs.back().data(), 0, 4096ULL);
+  }
   std::vector<storage::StorageIoRequest> reqs(n);
 
   {
     std::shared_lock<std::shared_mutex> lk(mu_);
     size_t idx = 0;
     for (uint32_t pg : uniq) {
-      bufs.emplace_back(io_->buffer_pool(), 4096ULL);
-      if (!bufs.back().valid()) return -ENOMEM;
-      std::memset(bufs.back().data(), 0, 4096ULL);
       const uint32_t first_sid = pg * kSlotsPerMetaPage;
       for (uint32_t j = 0; j < kSlotsPerMetaPage; ++j) {
         const uint32_t sid = first_sid + j;
         if (sid >= slot_count_) break;
-        std::memcpy(static_cast<char *>(bufs.back().data()) +
+        std::memcpy(static_cast<char *>(bufs[idx].data()) +
                         j * sizeof(SlotMeta),
                     &slots_[sid].meta, sizeof(SlotMeta));
       }
       reqs[idx].op = storage::StorageIoRequest::Op::kWrite;
       reqs[idx].handle_id = 0;
       reqs[idx].offset = meta_offset_ + static_cast<uint64_t>(pg) * 4096ULL;
-      reqs[idx].buf = bufs.back().data();
+      reqs[idx].buf = bufs[idx].data();
       reqs[idx].length = 4096ULL;
-      reqs[idx].fixed_buf_index = bufs.back().fixed_buf_index();
+      reqs[idx].fixed_buf_index = bufs[idx].fixed_buf_index();
       reqs[idx].priority = storage::IoPriority::kForegroundWrite;
       ++idx;
     }
@@ -476,6 +548,17 @@ void ChunkBlockCacheEngine::detach_slot_locked(
       if (fit->second.empty()) file_slots_.erase(fit);
     }
     if (occupied_slots_ > 0) --occupied_slots_;
+    if (sr.priority > 0 && high_priority_slots_ > 0) --high_priority_slots_;
+    if (sr.scope_hash != 0) {
+      auto sit = scope_used_bytes_.find(sr.scope_hash);
+      if (sit != scope_used_bytes_.end()) {
+        if (sit->second > sr.meta.valid_len) {
+          sit->second -= sr.meta.valid_len;
+        } else {
+          scope_used_bytes_.erase(sit);
+        }
+      }
+    }
     if (used_bytes_ >= sr.meta.valid_len) {
       used_bytes_ -= sr.meta.valid_len;
     } else {
@@ -486,6 +569,9 @@ void ChunkBlockCacheEngine::detach_slot_locked(
     lru_.erase(sr.lru_it);
     sr.in_lru = false;
   }
+  sr.priority = 0;
+  sr.scope_hash = 0;
+  sr.verified_in_boot.store(0, std::memory_order_relaxed);
   sr.meta = SlotMeta{};
   sr.meta.state = 0;
   if (dirty_meta_pages) {
@@ -501,9 +587,49 @@ DiskWatermarkLevel ChunkBlockCacheEngine::compute_watermark_locked() const {
   return DiskWatermarkLevel::kL0Normal;
 }
 
+void ChunkBlockCacheEngine::enforce_scope_quota_locked(
+    uint64_t scope_hash, uint64_t incoming_bytes,
+    std::vector<uint32_t> *dirty_meta_pages,
+    std::vector<uint64_t> *discard_offsets) {
+  if (scope_hash == 0 || incoming_bytes == 0) return;
+  uint64_t quota = opts_.default_scope_quota_bytes;
+  auto qit = scope_quotas_.find(scope_hash);
+  if (qit != scope_quotas_.end()) quota = qit->second;
+  if (quota == 0) return;
+
+  while (true) {
+    auto uit = scope_used_bytes_.find(scope_hash);
+    const uint64_t cur_used = (uit != scope_used_bytes_.end()) ? uit->second : 0;
+    if (cur_used + incoming_bytes <= quota) break;
+
+    bool evicted_one = false;
+    for (auto rit = lru_.rbegin(); rit != lru_.rend(); ++rit) {
+      const uint32_t cand = *rit;
+      if (slots_[cand].scope_hash == scope_hash &&
+          slots_[cand].pins.load(std::memory_order_acquire) == 0 &&
+          !slots_[cand].writing) {
+        detach_slot_locked(cand, dirty_meta_pages);
+        free_slots_.push_back(cand);
+        evictions_.fetch_add(1, std::memory_order_relaxed);
+        scope_quota_evictions_.fetch_add(1, std::memory_order_relaxed);
+        if (opts_.enable_discard && discard_offsets) {
+          discard_offsets->push_back(slot_data_offset(cand));
+        }
+        evicted_one = true;
+        break;
+      }
+    }
+    if (!evicted_one) break;
+  }
+}
+
 int ChunkBlockCacheEngine::allocate_slot_locked(
     uint32_t *slot_out, std::vector<uint32_t> *dirty_meta_pages,
-    std::vector<uint64_t> *discard_offsets) {
+    std::vector<uint64_t> *discard_offsets, uint8_t incoming_priority,
+    uint64_t incoming_scope_hash, uint64_t incoming_bytes) {
+  enforce_scope_quota_locked(incoming_scope_hash, incoming_bytes,
+                             dirty_meta_pages, discard_offsets);
+
   // Under L2 emergency watermark, synchronously evict before taking free slots
   // so utilization stays bounded below ceiling.
   const bool need_evict =
@@ -517,14 +643,31 @@ int ChunkBlockCacheEngine::allocate_slot_locked(
     return 0;
   }
 
+  const uint64_t hp_reserve_slots =
+      (opts_.high_priority_reserve_pct > 0 && slot_count_ > 0)
+          ? std::max<uint64_t>(
+                1ULL, (slot_count_ * opts_.high_priority_reserve_pct) / 100ULL)
+          : 0ULL;
+  auto can_evict_candidate = [&](uint32_t cand, bool strict_reserve) -> bool {
+    if (slots_[cand].pins.load(std::memory_order_acquire) != 0 ||
+        slots_[cand].writing) {
+      return false;
+    }
+    if (strict_reserve && incoming_priority == 0 && hp_reserve_slots > 0 &&
+        slots_[cand].priority > 0 && high_priority_slots_ <= hp_reserve_slots) {
+      return false;
+    }
+    return true;
+  };
+
   // Second-chance Clock-LRU scan from tail: preserve recently accessed hot
-  // slots without taking an exclusive lock on the read hot path.
+  // slots and honor high-priority slot reservation against normal scans.
   size_t second_chances = 0;
   static constexpr size_t kMaxSecondChances = 8;
   while (!lru_.empty()) {
     uint32_t victim = lru_.back();
     auto &vsr = slots_[victim];
-    if (vsr.pins.load(std::memory_order_acquire) == 0 && !vsr.writing) {
+    if (can_evict_candidate(victim, /*strict_reserve=*/true)) {
       const uint64_t touched =
           vsr.last_access_tick.load(std::memory_order_relaxed);
       if (touched > vsr.promoted_tick && second_chances < kMaxSecondChances) {
@@ -541,20 +684,23 @@ int ChunkBlockCacheEngine::allocate_slot_locked(
       *slot_out = victim;
       return 0;
     }
-    // Tail is pinned/writing: walk backward to find first unpinned victim.
+    // Tail is pinned/writing or high-priority reserved: walk backward for
+    // eligible normal-priority victim first, then relax reserve only if needed.
     bool found = false;
-    for (auto rit = lru_.rbegin(); rit != lru_.rend(); ++rit) {
-      const uint32_t cand = *rit;
-      if (slots_[cand].pins.load(std::memory_order_acquire) == 0 &&
-          !slots_[cand].writing) {
-        detach_slot_locked(cand, dirty_meta_pages);
-        evictions_.fetch_add(1, std::memory_order_relaxed);
-        if (opts_.enable_discard && discard_offsets) {
-          discard_offsets->push_back(slot_data_offset(cand));
+    for (int pass = 0; pass < 2 && !found; ++pass) {
+      const bool strict = (pass == 0);
+      for (auto rit = lru_.rbegin(); rit != lru_.rend(); ++rit) {
+        const uint32_t cand = *rit;
+        if (can_evict_candidate(cand, strict)) {
+          detach_slot_locked(cand, dirty_meta_pages);
+          evictions_.fetch_add(1, std::memory_order_relaxed);
+          if (opts_.enable_discard && discard_offsets) {
+            discard_offsets->push_back(slot_data_offset(cand));
+          }
+          *slot_out = cand;
+          found = true;
+          break;
         }
-        *slot_out = cand;
-        found = true;
-        break;
       }
     }
     if (found) return 0;
@@ -569,6 +715,88 @@ int ChunkBlockCacheEngine::allocate_slot_locked(
   return -EBUSY;
 }
 
+std::shared_ptr<const std::string> ChunkBlockCacheEngine::lookup_read_cache(
+    uint32_t sid, uint64_t write_seq, bool consume_on_hit) {
+  if (opts_.read_cache_blocks == 0) return nullptr;
+  std::lock_guard<std::mutex> lk(read_cache_mu_);
+  auto it = read_cache_.find(sid);
+  if (it == read_cache_.end()) return nullptr;
+  if (it->second.write_seq != write_seq) {
+    read_cache_lru_.erase(it->second.lru_it);
+    read_cache_.erase(it);
+    return nullptr;
+  }
+  auto payload = it->second.data;
+  if (consume_on_hit) {
+    read_cache_lru_.erase(it->second.lru_it);
+    read_cache_.erase(it);
+  } else {
+    read_cache_lru_.splice(read_cache_lru_.begin(), read_cache_lru_,
+                           it->second.lru_it);
+  }
+  return payload;
+}
+
+bool ChunkBlockCacheEngine::has_read_cache(uint32_t sid,
+                                           uint64_t write_seq) const {
+  if (opts_.read_cache_blocks == 0) return false;
+  std::lock_guard<std::mutex> lk(read_cache_mu_);
+  auto it = read_cache_.find(sid);
+  return it != read_cache_.end() && it->second.write_seq == write_seq;
+}
+
+void ChunkBlockCacheEngine::insert_read_cache(
+    uint32_t sid, uint64_t write_seq, uint32_t valid_len,
+    std::shared_ptr<const std::string> data) {
+  if (opts_.read_cache_blocks == 0 || !data) return;
+  std::lock_guard<std::mutex> lk(read_cache_mu_);
+  auto it = read_cache_.find(sid);
+  if (it != read_cache_.end()) {
+    it->second.write_seq = write_seq;
+    it->second.valid_len = valid_len;
+    it->second.data = std::move(data);
+    read_cache_lru_.splice(read_cache_lru_.begin(), read_cache_lru_,
+                           it->second.lru_it);
+    return;
+  }
+  while (read_cache_.size() >= opts_.read_cache_blocks &&
+         !read_cache_lru_.empty()) {
+    uint32_t victim = read_cache_lru_.back();
+    read_cache_lru_.pop_back();
+    read_cache_.erase(victim);
+  }
+  read_cache_lru_.push_front(sid);
+  ReadCacheEntry ent;
+  ent.sid = sid;
+  ent.write_seq = write_seq;
+  ent.valid_len = valid_len;
+  ent.data = std::move(data);
+  ent.lru_it = read_cache_lru_.begin();
+  read_cache_.emplace(sid, std::move(ent));
+}
+
+void ChunkBlockCacheEngine::erase_read_cache_slots(
+    const std::vector<uint32_t> &sids) {
+  if (sids.empty()) return;
+  std::lock_guard<std::mutex> lk(read_cache_mu_);
+  for (uint32_t sid : sids) {
+    auto it = read_cache_.find(sid);
+    if (it != read_cache_.end()) {
+      read_cache_lru_.erase(it->second.lru_it);
+      read_cache_.erase(it);
+    }
+  }
+}
+
+void ChunkBlockCacheEngine::clear_read_cache() {
+  std::lock_guard<std::mutex> lk(read_cache_mu_);
+  read_cache_lru_.clear();
+  read_cache_.clear();
+  last_read_path_ = PathKey{};
+  last_read_blk_ = UINT64_MAX;
+  seq_streak_ = 0;
+}
+
 ssize_t ChunkBlockCacheEngine::read_block(const TierCacheKey &key,
                                           uint64_t off_in_blk, void *dst,
                                           size_t len, TierReadContext *ctx) {
@@ -578,7 +806,32 @@ ssize_t ChunkBlockCacheEngine::read_block(const TierCacheKey &key,
   const auto ph = key.path_hash128();
   const auto vh = key.version_hash128();
   const BlockKey bk{ph.first, ph.second, key.block_index};
+  const PathKey pk{ph.first, ph.second};
   if (admission_) admission_->record_access(mix_admission_hash(bk));
+
+  struct FetchSlot {
+    uint32_t sid = 0;
+    SlotMeta snap{};
+    bool is_primary = false;
+  };
+  std::vector<FetchSlot> fetch_slots;
+
+  // Update lightweight sequential stream detector before pinning so we can
+  // pin consecutive lookahead slots in the exact same shared_lock pass.
+  bool want_seq_ra = false;
+  if (opts_.read_cache_blocks >= 2 && opts_.seq_readahead_blocks >= 2) {
+    std::lock_guard<std::mutex> rlk(read_cache_mu_);
+    if (pk == last_read_path_ && key.block_index == last_read_blk_ + 1) {
+      seq_streak_ = std::min<uint32_t>(seq_streak_ + 1, 64);
+    } else if (pk == last_read_path_ && key.block_index == last_read_blk_) {
+      // Sub-block read inside same block: preserve existing streak.
+    } else {
+      last_read_path_ = pk;
+      seq_streak_ = (key.block_index == 0) ? 1u : 0u;
+    }
+    last_read_blk_ = key.block_index;
+    want_seq_ra = (seq_streak_ >= 1);
+  }
 
   uint32_t sid = 0;
   SlotMeta snap{};
@@ -602,24 +855,76 @@ ssize_t ChunkBlockCacheEngine::read_block(const TierCacheKey &key,
       misses_.fetch_add(1, std::memory_order_relaxed);
       return -ENOENT;
     }
-    sr.pins.fetch_add(1, std::memory_order_acq_rel);
     snap = sr.meta;
     sr.last_access_tick.store(
         access_clock_.fetch_add(1, std::memory_order_relaxed),
         std::memory_order_relaxed);
+
+    // Fast path: check streaming read-ahead / sub-block buffer BEFORE pinning
+    // or issuing any O_DIRECT I/O. Consuming the tail of a block pops it from
+    // read_cache_ so memory stays minimal and re-reads detect disk bit-rot.
+    const size_t want_avail_fast =
+        std::min<size_t>(len, static_cast<size_t>(snap.valid_len - off_in_blk));
+    const bool reaches_block_end =
+        (off_in_blk + want_avail_fast >= snap.valid_len);
+    auto cached = lookup_read_cache(sid, snap.write_seq, reaches_block_end);
+    if (cached && cached->size() >= off_in_blk + want_avail_fast) {
+      lk.unlock();
+      std::memcpy(dst, cached->data() + off_in_blk, want_avail_fast);
+      hits_.fetch_add(1, std::memory_order_relaxed);
+      read_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+      bytes_read_.fetch_add(want_avail_fast, std::memory_order_relaxed);
+      if (ctx) {
+        ctx->hit_tier = CacheTierKind::kLocalSsdFile;
+        if (!key.version.empty()) ctx->resolved_version = key.version;
+      }
+      return static_cast<ssize_t>(want_avail_fast);
+    }
+
+    sr.pins.fetch_add(1, std::memory_order_acq_rel);
+    fetch_slots.push_back(FetchSlot{sid, snap, /*is_primary=*/true});
+
+    // Sequential read-ahead: pin up to (seq_readahead_blocks - 1) consecutive
+    // resident neighbor blocks and read them together in ONE io_->submit_batch!
+    if (want_seq_ra) {
+      const uint32_t max_ra =
+          std::min<uint32_t>(opts_.seq_readahead_blocks, opts_.read_cache_blocks);
+      for (uint32_t step = 1; step < max_ra; ++step) {
+        BlockKey nbk{ph.first, ph.second, key.block_index + step};
+        auto nit = key_index_.find(nbk);
+        if (nit == key_index_.end()) break;
+        const uint32_t nsid = nit->second;
+        auto &nsr = slots_[nsid];
+        if (nsr.writing || nsr.meta.state != 1 || nsr.meta.valid_len == 0) {
+          break;
+        }
+        if (!key.version.empty() &&
+            (nsr.meta.ver_hash_hi != vh.first ||
+             nsr.meta.ver_hash_lo != vh.second)) {
+          break;
+        }
+        if (has_read_cache(nsid, nsr.meta.write_seq)) continue;
+        nsr.pins.fetch_add(1, std::memory_order_acq_rel);
+        nsr.last_access_tick.store(
+            access_clock_.fetch_add(1, std::memory_order_relaxed),
+            std::memory_order_relaxed);
+        fetch_slots.push_back(FetchSlot{nsid, nsr.meta, /*is_primary=*/false});
+      }
+    }
   }
 
-  auto unpin = [&](bool corrupt) {
-    slots_[sid].pins.fetch_sub(1, std::memory_order_acq_rel);
+  auto unpin_one = [&](uint32_t target_sid, uint64_t expected_wseq,
+                       bool corrupt) {
+    slots_[target_sid].pins.fetch_sub(1, std::memory_order_acq_rel);
     if (!corrupt) return;  // Lock-free hot-path unpin!
     std::vector<uint32_t> dirty_pgs;
     {
       std::unique_lock<std::shared_mutex> lk(mu_);
-      if (slots_[sid].pins.load(std::memory_order_acquire) == 0 &&
-          !slots_[sid].writing && slots_[sid].meta.state == 1 &&
-          slots_[sid].meta.write_seq == snap.write_seq) {
-        detach_slot_locked(sid, &dirty_pgs);
-        free_slots_.push_back(sid);
+      if (slots_[target_sid].pins.load(std::memory_order_acquire) == 0 &&
+          !slots_[target_sid].writing && slots_[target_sid].meta.state == 1 &&
+          slots_[target_sid].meta.write_seq == expected_wseq) {
+        detach_slot_locked(target_sid, &dirty_pgs);
+        free_slots_.push_back(target_sid);
         watermark_.store(compute_watermark_locked(), std::memory_order_relaxed);
       }
     }
@@ -628,58 +933,144 @@ ssize_t ChunkBlockCacheEngine::read_block(const TierCacheKey &key,
 
   const size_t want_avail =
       std::min<size_t>(len, static_cast<size_t>(snap.valid_len - off_in_blk));
-  const uint64_t slot_off = slot_data_offset(sid);
+  const bool primary_reaches_end =
+      (off_in_blk + want_avail >= snap.valid_len);
 
-  if (opts_.verify_crc32c) {
-    // Read full aligned slot into pooled DMA buffer and verify end-to-end CRC32C.
-    const size_t aligned_read_len = static_cast<size_t>(
-        align_up_u64(snap.valid_len, 4096ULL));
-    storage::AlignedBufferGuard buf(io_->buffer_pool(), aligned_read_len);
-    if (!buf.valid()) {
-      unpin(false);
-      errors_.fetch_add(1, std::memory_order_relaxed);
-      return -ENOMEM;
+  const CrcVerifyMode crc_mode = effective_crc_mode();
+  const bool primary_needs_crc =
+      (crc_mode == CrcVerifyMode::kAlways) ||
+      (crc_mode == CrcVerifyMode::kOncePerBoot &&
+       slots_[sid].verified_in_boot.load(std::memory_order_acquire) == 0);
+  if (crc_mode == CrcVerifyMode::kOncePerBoot && !primary_needs_crc) {
+    crc_lazy_skips_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // Use full-slot batched DMA reads whenever CRC verification is needed OR
+  // we have streaming read-ahead / partial sub-block reuse active.
+  const bool use_full_slot_batch =
+      primary_needs_crc || fetch_slots.size() > 1 ||
+      (opts_.read_cache_blocks > 0 && !primary_reaches_end);
+
+  if (use_full_slot_batch) {
+    std::vector<storage::AlignedBufferGuard> bufs;
+    bufs.reserve(fetch_slots.size());
+    std::vector<storage::StorageIoRequest> reqs;
+    std::vector<size_t> req_slot_idx;
+    reqs.reserve(fetch_slots.size());
+    req_slot_idx.reserve(fetch_slots.size());
+
+    for (size_t i = 0; i < fetch_slots.size(); ++i) {
+      const size_t alen = static_cast<size_t>(
+          align_up_u64(fetch_slots[i].snap.valid_len, 4096ULL));
+      storage::AlignedBufferGuard b(io_->buffer_pool(), alen);
+      if (!b.valid()) {
+        if (fetch_slots[i].is_primary) {
+          for (size_t j = 0; j < fetch_slots.size(); ++j) {
+            unpin_one(fetch_slots[j].sid, fetch_slots[j].snap.write_seq, false);
+          }
+          errors_.fetch_add(1, std::memory_order_relaxed);
+          return -ENOMEM;
+        }
+        // Drop optional prefetch slot if DMA pool is tight.
+        unpin_one(fetch_slots[i].sid, fetch_slots[i].snap.write_seq, false);
+        continue;
+      }
+      storage::StorageIoRequest req;
+      req.op = storage::StorageIoRequest::Op::kRead;
+      req.handle_id = 0;
+      req.offset = slot_data_offset(fetch_slots[i].sid);
+      req.buf = b.data();
+      req.length = alen;
+      req.fixed_buf_index = b.fixed_buf_index();
+      req.priority = fetch_slots[i].is_primary
+                         ? storage::IoPriority::kForegroundRead
+                         : storage::IoPriority::kPrefetch;
+      bufs.push_back(std::move(b));
+      reqs.push_back(req);
+      req_slot_idx.push_back(i);
     }
-    storage::StorageIoRequest req;
-    req.op = storage::StorageIoRequest::Op::kRead;
-    req.handle_id = 0;
-    req.offset = slot_off;
-    req.buf = buf.data();
-    req.length = aligned_read_len;
-    req.fixed_buf_index = buf.fixed_buf_index();
-    req.priority = storage::IoPriority::kForegroundRead;
-    int rc = io_->submit_batch(&req, 1);
-    if (rc < 0 || req.result < static_cast<ssize_t>(snap.valid_len)) {
-      unpin(false);
-      errors_.fetch_add(1, std::memory_order_relaxed);
-      return -EIO;
+
+    int rc = io_->submit_batch(reqs.data(), reqs.size());
+    if (reqs.size() > 1) {
+      batch_reads_.fetch_add(1, std::memory_order_relaxed);
     }
-    const uint32_t actual_crc =
-        tiered_crc32c(buf.data(), static_cast<size_t>(snap.valid_len));
-    if (actual_crc != snap.data_crc32c) {
-      const uint32_t exp_crc = snap.data_crc32c;
-      crc_errors_.fetch_add(1, std::memory_order_relaxed);
-      LOG_WARN(
-          "ChunkBlockCacheEngine CRC32C mismatch on slot ` (exp=` got=`), "
-          "auto-evicting for transparent refill",
-          sid, exp_crc, actual_crc);
-      unpin(/*corrupt=*/true);
-      misses_.fetch_add(1, std::memory_order_relaxed);
-      return -ENOENT;
+
+    ssize_t primary_ret = -EIO;
+    for (size_t r = 0; r < reqs.size(); ++r) {
+      const auto &fs = fetch_slots[req_slot_idx[r]];
+      const bool io_ok =
+          (rc >= 0 &&
+           reqs[r].result >= static_cast<ssize_t>(fs.snap.valid_len));
+      if (!io_ok) {
+        unpin_one(fs.sid, fs.snap.write_seq, false);
+        if (fs.is_primary) {
+          errors_.fetch_add(1, std::memory_order_relaxed);
+          primary_ret = -EIO;
+        }
+        continue;
+      }
+      const bool slot_needs_crc =
+          (crc_mode == CrcVerifyMode::kAlways) ||
+          (crc_mode == CrcVerifyMode::kOncePerBoot &&
+           slots_[fs.sid].verified_in_boot.load(std::memory_order_acquire) ==
+               0);
+      if (slot_needs_crc) {
+        const uint32_t actual_crc = tiered_crc32c(
+            bufs[r].data(), static_cast<size_t>(fs.snap.valid_len));
+        if (actual_crc != fs.snap.data_crc32c) {
+          const uint32_t exp_crc = fs.snap.data_crc32c;
+          crc_errors_.fetch_add(1, std::memory_order_relaxed);
+          LOG_WARN(
+              "ChunkBlockCacheEngine CRC32C mismatch on slot ` (exp=` got=`), "
+              "auto-evicting for transparent refill",
+              fs.sid, exp_crc, actual_crc);
+          unpin_one(fs.sid, fs.snap.write_seq, /*corrupt=*/true);
+          if (fs.is_primary) {
+            misses_.fetch_add(1, std::memory_order_relaxed);
+            primary_ret = -ENOENT;
+          }
+          continue;
+        }
+        if (crc_mode == CrcVerifyMode::kOncePerBoot) {
+          slots_[fs.sid].verified_in_boot.store(1, std::memory_order_release);
+        }
+      }
+
+      if (fs.is_primary) {
+        std::memcpy(dst, static_cast<const char *>(bufs[r].data()) + off_in_blk,
+                    want_avail);
+        if (!primary_reaches_end && opts_.read_cache_blocks > 0) {
+          auto payload = std::make_shared<std::string>(
+              static_cast<const char *>(bufs[r].data()),
+              static_cast<size_t>(fs.snap.valid_len));
+          insert_read_cache(fs.sid, fs.snap.write_seq, fs.snap.valid_len,
+                            std::move(payload));
+        }
+        unpin_one(fs.sid, fs.snap.write_seq, false);
+        primary_ret = static_cast<ssize_t>(want_avail);
+      } else {
+        auto payload = std::make_shared<std::string>(
+            static_cast<const char *>(bufs[r].data()),
+            static_cast<size_t>(fs.snap.valid_len));
+        insert_read_cache(fs.sid, fs.snap.write_seq, fs.snap.valid_len,
+                          std::move(payload));
+        readahead_blocks_.fetch_add(1, std::memory_order_relaxed);
+        unpin_one(fs.sid, fs.snap.write_seq, false);
+      }
     }
-    std::memcpy(dst, static_cast<const char *>(buf.data()) + off_in_blk,
-                want_avail);
+
+    if (primary_ret < 0) return primary_ret;
   } else {
+    const uint64_t slot_off = slot_data_offset(sid);
     ssize_t n = io_->pread(0, slot_off + off_in_blk, dst, want_avail,
                            storage::IoPriority::kForegroundRead);
+    unpin_one(sid, snap.write_seq, false);
     if (n < static_cast<ssize_t>(want_avail)) {
-      unpin(false);
       errors_.fetch_add(1, std::memory_order_relaxed);
       return -EIO;
     }
   }
 
-  unpin(false);
   hits_.fetch_add(1, std::memory_order_relaxed);
   bytes_read_.fetch_add(want_avail, std::memory_order_relaxed);
   if (ctx) {
@@ -917,6 +1308,9 @@ int ChunkBlockCacheEngine::put_blocks_batch(
       const BlockKey bk{ph.first, ph.second, it.key.block_index};
       const PathKey pk{ph.first, ph.second};
 
+      const uint8_t prio = it.ctx ? it.ctx->cache_priority : 0;
+      const uint64_t sc_hash = hash_scope_name(it.key.scope);
+
       // Check existing slot first.
       auto eit = key_index_.find(bk);
       uint32_t target_sid = 0;
@@ -934,17 +1328,22 @@ int ChunkBlockCacheEngine::put_blocks_batch(
           target_sid = existing_sid;
         } else {
           if (allocate_slot_locked(&target_sid, &evict_meta_pages,
-                                   &discard_offsets) != 0) {
+                                   &discard_offsets, prio, sc_hash,
+                                   it.len) != 0) {
             continue;
           }
         }
       } else {
         if (admission_ &&
-            !admission_->should_admit(mix_admission_hash(bk), fill_ratio)) {
+            !admission_->should_admit_block(ph.first ^ ph.second,
+                                            it.key.block_index, block_size_,
+                                            mix_admission_hash(bk),
+                                            fill_ratio)) {
           continue;
         }
         if (allocate_slot_locked(&target_sid, &evict_meta_pages,
-                                 &discard_offsets) != 0) {
+                                 &discard_offsets, prio, sc_hash,
+                                 it.len) != 0) {
           continue;
         }
       }
@@ -1053,21 +1452,30 @@ int ChunkBlockCacheEngine::put_blocks_batch(
         }
       }
 
+      const auto &src_item = items[pw.item_idx];
+      const uint8_t item_prio = src_item.ctx ? src_item.ctx->cache_priority : 0;
+      const uint64_t item_sh = hash_scope_name(src_item.key.scope);
+
       SlotMeta sm{};
       sm.magic = kSlotMagic;
       sm.state = 1;
+      sm.reserved0[0] = item_prio;
       sm.path_hash_hi = pw.bk.path_hi;
       sm.path_hash_lo = pw.bk.path_lo;
       sm.ver_hash_hi = pw.vh.first;
       sm.ver_hash_lo = pw.vh.second;
       sm.block_index = pw.bk.block_index;
-      sm.file_size = items[pw.item_idx].key.file_size;
+      sm.file_size = src_item.key.file_size;
       sm.write_seq = write_seq_.fetch_add(1, std::memory_order_relaxed);
       sm.valid_len = static_cast<uint32_t>(pw.valid_len);
       sm.data_crc32c = pw.data_crc;
+      set_slot_meta_scope_hash(&sm, item_sh);
       sm.meta_crc32c = compute_slot_crc(sm);
 
       sr.meta = sm;
+      sr.priority = item_prio;
+      sr.scope_hash = item_sh;
+      sr.verified_in_boot.store(1, std::memory_order_release);
       const uint64_t tick =
           access_clock_.fetch_add(1, std::memory_order_relaxed);
       sr.last_access_tick.store(tick, std::memory_order_relaxed);
@@ -1078,6 +1486,8 @@ int ChunkBlockCacheEngine::put_blocks_batch(
       key_index_[pw.bk] = pw.sid;
       file_slots_[pw.pk].insert(pw.sid);
       ++occupied_slots_;
+      if (item_prio > 0) ++high_priority_slots_;
+      if (item_sh != 0) scope_used_bytes_[item_sh] += pw.valid_len;
       used_bytes_ += pw.valid_len;
       dirty_meta_pages.push_back(pw.sid / kSlotsPerMetaPage);
       ++committed;
@@ -1086,7 +1496,11 @@ int ChunkBlockCacheEngine::put_blocks_batch(
 
     const auto wm = compute_watermark_locked();
     watermark_.store(wm, std::memory_order_relaxed);
-    if (wm >= DiskWatermarkLevel::kL1Reclaim) {
+    if (opts_.enable_bg_reclaim && wm >= DiskWatermarkLevel::kL1Reclaim) {
+      {
+        std::lock_guard<std::mutex> blk(bg_mu_);
+        bg_reclaim_requested_ = true;
+      }
       bg_cv_.notify_one();
     }
   }
@@ -1176,6 +1590,7 @@ void ChunkBlockCacheEngine::invalidate_file(std::string_view scope,
 
   std::vector<uint32_t> dirty_meta_pages;
   std::vector<uint64_t> discard_offsets;
+  std::vector<uint32_t> evicted_sids;
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
     path_epochs_[pk]++;
@@ -1189,6 +1604,7 @@ void ChunkBlockCacheEngine::invalidate_file(std::string_view scope,
              sr.meta.ver_hash_lo != vh.second)) {
           continue;
         }
+        evicted_sids.push_back(sid);
         if (sr.pins.load(std::memory_order_acquire) == 0 && !sr.writing) {
           detach_slot_locked(sid, &dirty_meta_pages);
           free_slots_.push_back(sid);
@@ -1205,6 +1621,7 @@ void ChunkBlockCacheEngine::invalidate_file(std::string_view scope,
     }
     watermark_.store(compute_watermark_locked(), std::memory_order_relaxed);
   }
+  erase_read_cache_slots(evicted_sids);
 
   if (!dirty_meta_pages.empty()) {
     (void)enqueue_or_flush_meta_pages(dirty_meta_pages);
@@ -1238,6 +1655,9 @@ void ChunkBlockCacheEngine::clear() {
         dirty_meta_pages.push_back(sid / kSlotsPerMetaPage);
       }
       slots_[sid].in_lru = false;
+      slots_[sid].priority = 0;
+      slots_[sid].scope_hash = 0;
+      slots_[sid].verified_in_boot.store(0, std::memory_order_relaxed);
       slots_[sid].meta = SlotMeta{};
       slots_[sid].meta.state = 0;
       if (slots_[sid].pins.load(std::memory_order_acquire) == 0 &&
@@ -1246,10 +1666,13 @@ void ChunkBlockCacheEngine::clear() {
       }
     }
     occupied_slots_ = 0;
+    high_priority_slots_ = 0;
+    scope_used_bytes_.clear();
     used_bytes_ = 0;
     watermark_.store(DiskWatermarkLevel::kL0Normal, std::memory_order_relaxed);
   }
   if (admission_) admission_->reset();
+  clear_read_cache();
   if (!dirty_meta_pages.empty()) {
     (void)enqueue_or_flush_meta_pages(dirty_meta_pages, /*force_sync=*/true);
   }
@@ -1264,30 +1687,47 @@ size_t ChunkBlockCacheEngine::reclaim_bytes(uint64_t target_bytes) {
   size_t reclaimed = 0;
   std::vector<uint32_t> dirty_meta_pages;
   std::vector<uint64_t> discard_offsets;
+  std::vector<uint32_t> evicted_sids;
 
-  {
-    std::unique_lock<std::shared_mutex> lk(mu_);
-    while (reclaimed < target_bytes && !lru_.empty()) {
-      bool evicted_one = false;
-      for (auto rit = lru_.rbegin(); rit != lru_.rend(); ++rit) {
-        uint32_t victim = *rit;
-        if (slots_[victim].pins.load(std::memory_order_acquire) == 0 &&
-            !slots_[victim].writing) {
-          reclaimed += slots_[victim].meta.valid_len;
-          detach_slot_locked(victim, &dirty_meta_pages);
-          free_slots_.push_back(victim);
-          evictions_.fetch_add(1, std::memory_order_relaxed);
-          if (opts_.enable_discard) {
-            discard_offsets.push_back(slot_data_offset(victim));
+  // Bounded lock slices (max 64 slots per unique_lock hold) prevent foreground
+  // read starvation during multi-GiB 500G churn eviction bursts.
+  static constexpr size_t kMaxEvictPerSlice = 64;
+  while (reclaimed < target_bytes) {
+    size_t slice_evicted = 0;
+    {
+      std::unique_lock<std::shared_mutex> lk(mu_);
+      std::vector<uint32_t> victims;
+      victims.reserve(kMaxEvictPerSlice);
+      for (auto rit = lru_.rbegin();
+           rit != lru_.rend() && victims.size() < kMaxEvictPerSlice; ++rit) {
+        const uint32_t cand = *rit;
+        if (slots_[cand].pins.load(std::memory_order_acquire) == 0 &&
+            !slots_[cand].writing) {
+          victims.push_back(cand);
+          if (reclaimed + static_cast<size_t>(slots_[cand].meta.valid_len) >=
+              target_bytes) {
+            break;
           }
-          evicted_one = true;
-          break;
         }
       }
-      if (!evicted_one) break;
+      for (uint32_t victim : victims) {
+        if (reclaimed >= target_bytes) break;
+        reclaimed += slots_[victim].meta.valid_len;
+        detach_slot_locked(victim, &dirty_meta_pages);
+        free_slots_.push_back(victim);
+        evicted_sids.push_back(victim);
+        evictions_.fetch_add(1, std::memory_order_relaxed);
+        if (opts_.enable_discard) {
+          discard_offsets.push_back(slot_data_offset(victim));
+        }
+        ++slice_evicted;
+      }
+      watermark_.store(compute_watermark_locked(), std::memory_order_relaxed);
     }
-    watermark_.store(compute_watermark_locked(), std::memory_order_relaxed);
+    if (slice_evicted == 0) break;
+    if (reclaimed < target_bytes) std::this_thread::yield();
   }
+  erase_read_cache_slots(evicted_sids);
 
   if (!dirty_meta_pages.empty()) {
     (void)enqueue_or_flush_meta_pages(dirty_meta_pages);
@@ -1390,14 +1830,11 @@ void ChunkBlockCacheEngine::bg_reclaim_loop() {
   while (true) {
     {
       std::unique_lock<std::mutex> lk(bg_mu_);
-      bg_cv_.wait_for(
-          lk, std::chrono::milliseconds(tick_ms),
-          [&]() {
-            return bg_stopping_ ||
-                   watermark_.load(std::memory_order_relaxed) >=
-                       DiskWatermarkLevel::kL1Reclaim;
-          });
+      bg_cv_.wait_for(lk, std::chrono::milliseconds(tick_ms), [&]() {
+        return bg_stopping_ || bg_reclaim_requested_;
+      });
       if (bg_stopping_) break;
+      bg_reclaim_requested_ = false;
     }
 
     // 1. Flush any coalesced debounced metadata pages cleanly.
@@ -1468,6 +1905,8 @@ std::string ChunkBlockCacheEngine::stats_json() const {
      << ",\"items\":" << st.item_count
      << ",\"hits\":" << st.hits
      << ",\"misses\":" << st.misses
+     << ",\"read_cache_hits\":" << read_cache_hits()
+     << ",\"readahead_blocks\":" << readahead_blocks()
      << ",\"puts\":" << st.puts
      << ",\"batch_reads\":" << st.batch_reads
      << ",\"batch_puts\":" << st.batch_puts
@@ -1495,6 +1934,10 @@ void ChunkBlockCacheEngine::append_prometheus_metrics(
      << "\n"
      << prefix << "_ssd_engine_batch_reads_total{engine=\"chunk_block\"} "
      << st.batch_reads << "\n"
+     << prefix << "_ssd_engine_read_cache_hits_total{engine=\"chunk_block\"} "
+     << read_cache_hits() << "\n"
+     << prefix << "_ssd_engine_readahead_blocks_total{engine=\"chunk_block\"} "
+     << readahead_blocks() << "\n"
      << prefix << "_ssd_engine_batch_puts_total{engine=\"chunk_block\"} "
      << st.batch_puts << "\n"
      << prefix << "_ssd_engine_meta_flushes_total{engine=\"chunk_block\"} "

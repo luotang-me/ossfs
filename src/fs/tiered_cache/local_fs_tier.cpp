@@ -27,20 +27,28 @@ namespace OssFileSystem {
 namespace tiered_cache {
 
 LocalFsTier::LocalFsTier(Options opts)
-    : opts_(std::move(opts)), owns_media_(true) {}
+    : opts_(std::move(opts)), owns_media_(true) {
+  reset_access_sketch();
+}
 
 LocalFsTier::LocalFsTier(std::shared_ptr<ShmFileCache> mem,
                          std::shared_ptr<LocalSsdTier> ssd,
                          bool promote_ssd_to_mem,
                          bool demote_mem_to_ssd_on_evict, uint64_t block_size,
-                         bool async_ssd_writeback)
+                         bool async_ssd_writeback,
+                         uint32_t ssd_admit_min_hits,
+                         uint32_t ssd_backpressure_high_watermark_pct)
     : owns_media_(false), mem_(std::move(mem)), ssd_(std::move(ssd)) {
   opts_.enable_mem = (mem_ != nullptr);
   opts_.enable_ssd = (ssd_ != nullptr);
   opts_.promote_ssd_to_mem = promote_ssd_to_mem;
   opts_.demote_mem_to_ssd_on_evict = demote_mem_to_ssd_on_evict;
   opts_.async_ssd_writeback = async_ssd_writeback;
+  opts_.ssd_admit_min_hits = ssd_admit_min_hits > 0 ? ssd_admit_min_hits : 1u;
+  opts_.ssd_backpressure_high_watermark_pct =
+      std::min<uint32_t>(100u, ssd_backpressure_high_watermark_pct);
   opts_.block_size = block_size > 0 ? block_size : 1024ULL * 1024;
+  reset_access_sketch();
 }
 
 LocalFsTier::~LocalFsTier() { stop_async_ssd_writer(/*drain=*/true); }
@@ -55,13 +63,67 @@ std::string LocalFsTier::make_path_key(std::string_view scope,
   return out;
 }
 
+uint8_t LocalFsTier::record_access_sketch(const TierCacheKey &key) {
+  const uint64_t ops = ssd_admit_ops_.fetch_add(1, std::memory_order_relaxed);
+  if (ops > 0 && (ops % 32768ULL) == 0) {
+    for (auto &slot : ssd_admit_sketch_) {
+      uint8_t v = slot.load(std::memory_order_relaxed);
+      if (v > 0) slot.store(static_cast<uint8_t>(v >> 1), std::memory_order_relaxed);
+    }
+  }
+  const auto ph = key.path_hash128();
+  uint64_t h = ph.first ^ (ph.second * 0x9E3779B97F4A7C15ULL) ^
+               (key.block_index * 0xBF58476D1CE4E5B9ULL);
+  h ^= h >> 33;
+  h *= 0xFF51AFD7ED558CCDULL;
+  h ^= h >> 33;
+  const size_t b0 = static_cast<size_t>(h & (kAdmitSketchBuckets - 1));
+  const size_t b1 = static_cast<size_t>((h >> 17) & (kAdmitSketchBuckets - 1));
+  auto bump = [](std::atomic<uint8_t> &s) -> uint8_t {
+    uint8_t cur = s.load(std::memory_order_relaxed);
+    if (cur >= 3) return 3;
+    uint8_t next = static_cast<uint8_t>(cur + 1);
+    (void)s.compare_exchange_weak(cur, next, std::memory_order_relaxed);
+    return next;
+  };
+  const uint8_t c0 = bump(ssd_admit_sketch_[b0]);
+  const uint8_t c1 = bump(ssd_admit_sketch_[b1]);
+  return std::min(c0, c1);
+}
+
+void LocalFsTier::reset_access_sketch() {
+  for (auto &slot : ssd_admit_sketch_) {
+    slot.store(0, std::memory_order_relaxed);
+  }
+  ssd_admit_ops_.store(0, std::memory_order_relaxed);
+}
+
 void LocalFsTier::enqueue_async_ssd_write(const TierCacheKey &key,
-                                          const void *data, size_t len) {
+                                          const void *data, size_t len,
+                                          uint8_t sketch_hits) {
   if (!ssd_enabled() || !data || len == 0) return;
   const std::string pkey = make_path_key(key.scope, key.path);
   {
     std::lock_guard<std::mutex> lk(ssd_wb_mu_);
     if (ssd_wb_stopping_) return;
+    // Soft high-watermark backpressure: when queue utilization crosses the
+    // high watermark (default 75%), skip single-pass cold scan blocks
+    // (sketch_hits < 2) so revisited hot blocks retain the upper 25% headroom
+    // and NVMe write amplification stays bounded.
+    if (opts_.ssd_backpressure_high_watermark_pct < 100 &&
+        opts_.async_ssd_max_queued_bytes > 0 && sketch_hits < 2) {
+      const size_t high_wm =
+          (opts_.async_ssd_max_queued_bytes / 100ULL) *
+              opts_.ssd_backpressure_high_watermark_pct +
+          ((opts_.async_ssd_max_queued_bytes % 100ULL) *
+           opts_.ssd_backpressure_high_watermark_pct) /
+              100ULL;
+      if (ssd_wb_queued_bytes_ >= high_wm) {
+        ssd_backpressure_skips_.fetch_add(1, std::memory_order_relaxed);
+        ssd_admission_skips_.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+    }
     if (ssd_wb_queued_bytes_ + len > opts_.async_ssd_max_queued_bytes) {
       ssd_async_writes_dropped_.fetch_add(1, std::memory_order_relaxed);
       return;
@@ -260,6 +322,11 @@ ssize_t LocalFsTier::read_block(const TierCacheKey &key,
   if (!dst) return -EINVAL;
   if (len == 0) return 0;
 
+  if (ssd_enabled() && (opts_.ssd_admit_min_hits > 1 ||
+                        opts_.ssd_backpressure_high_watermark_pct < 100)) {
+    (void)record_access_sketch(key);
+  }
+
   // 1. Probe Local Mem (SHM) first unless bypassed — works for both
   // read-write owner instances and lock-free cross-process read-only
   // ShortCircuit attachments (`--shm_cache_read_only`).
@@ -357,14 +424,23 @@ int LocalFsTier::put_block(const TierCacheKey &key, const void *data,
     }
   }
 
-  // 2. Write L2 Local SSD/File: when L1 SHM already absorbed the block and
-  //    async_ssd_writeback is enabled, hand off to the bounded background SSD
-  //    writer so foreground FUSE reads never stall on synchronous NVMe/index
-  //    write latency!
+  // 2. Write L2 Local SSD/File: when L1 SHM already absorbed the block, apply
+  //    optional 2Q/2-hit L2 admission control and async write-behind with
+  //    high-watermark backpressure so cold single-pass scans never cause NVMe
+  //    write amplification or stall foreground FUSE reads!
   if (ssd_enabled() && (!ctx || (!ctx->bypass_local_ssd &&
                                  !ctx->sse_c_no_disk_persist))) {
-    if (mem_ok && opts_.async_ssd_writeback) {
-      enqueue_async_ssd_write(key, data, len);
+    const uint8_t hits =
+        (mem_ok && (opts_.ssd_admit_min_hits > 1 ||
+                    opts_.ssd_backpressure_high_watermark_pct < 100))
+            ? record_access_sketch(key)
+            : static_cast<uint8_t>(opts_.ssd_admit_min_hits);
+    if (mem_ok && opts_.ssd_admit_min_hits > 1 &&
+        hits < opts_.ssd_admit_min_hits) {
+      ssd_admission_skips_.fetch_add(1, std::memory_order_relaxed);
+      any_ok = true;
+    } else if (mem_ok && opts_.async_ssd_writeback) {
+      enqueue_async_ssd_write(key, data, len, hits);
       any_ok = true;
     } else {
       int rc = ssd_->put_block(key, data, len, ctx);
@@ -422,6 +498,7 @@ void LocalFsTier::clear() {
     ++ssd_wb_clear_epoch_;
     ssd_wb_done_cv_.wait(lk, [this]() { return !ssd_wb_busy_; });
   }
+  reset_access_sketch();
   if (mem_) mem_->clear();
   if (ssd_) ssd_->clear();
 }

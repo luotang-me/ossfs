@@ -19,8 +19,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "cache_engine.h"
@@ -39,6 +41,13 @@ class ICacheAdmissionPolicy {
   // Records an access for `key_hash` and returns true if the block should be
   // admitted into the cache given `current_fill_ratio` in [0.0, 1.0].
   virtual bool should_admit(uint64_t key_hash, double current_fill_ratio) = 0;
+  // Block-aware admission overload allowing sequential stream detection.
+  virtual bool should_admit_block(uint64_t /*path_hash*/,
+                                  uint64_t /*block_index*/,
+                                  uint64_t /*block_size*/, uint64_t key_hash,
+                                  double current_fill_ratio) {
+    return should_admit(key_hash, current_fill_ratio);
+  }
   virtual void record_access(uint64_t key_hash) = 0;
   virtual void reset() = 0;
   virtual uint64_t accepted() const = 0;
@@ -119,8 +128,56 @@ class WindowedTinyLfuPolicy : public ICacheAdmissionPolicy {
   std::atomic<uint64_t> decays_{0};
 };
 
+// Sequential-cutoff admission policy (inspired by bcache / eic-p2p):
+// tracks per-file contiguous block runs in a bounded LRU map; random I/O and
+// small files are admitted unconditionally, while sustained sequential scans
+// exceeding `seq_cutoff_bytes` bypass SSD insertion to eliminate NVMe wear
+// and cache thrashing.
+class SeqCutoffAdmissionPolicy : public ICacheAdmissionPolicy {
+ public:
+  struct Options {
+    uint64_t seq_cutoff_bytes = 4ULL * 1024 * 1024;  // 4 MiB default cutoff
+    size_t max_tracked_streams = 4096;
+  };
+
+  explicit SeqCutoffAdmissionPolicy(Options opts);
+  SeqCutoffAdmissionPolicy() : SeqCutoffAdmissionPolicy(Options{}) {}
+
+  AdmissionPolicyKind kind() const override {
+    return AdmissionPolicyKind::kSeqCutoff;
+  }
+  bool should_admit(uint64_t key_hash, double current_fill_ratio) override;
+  bool should_admit_block(uint64_t path_hash, uint64_t block_index,
+                          uint64_t block_size, uint64_t key_hash,
+                          double current_fill_ratio) override;
+  void record_access(uint64_t /*key_hash*/) override {}
+  void reset() override;
+  uint64_t accepted() const override {
+    return accepted_.load(std::memory_order_relaxed);
+  }
+  uint64_t rejected() const override {
+    return rejected_.load(std::memory_order_relaxed);
+  }
+  uint64_t seq_cutoff_bytes() const { return opts_.seq_cutoff_bytes; }
+
+ private:
+  struct StreamState {
+    uint64_t last_blk = 0;
+    uint64_t run_bytes = 0;
+    std::list<uint64_t>::iterator lru_it;
+  };
+
+  Options opts_;
+  mutable std::mutex mu_;
+  std::list<uint64_t> lru_;
+  std::unordered_map<uint64_t, StreamState> streams_;
+  std::atomic<uint64_t> accepted_{0};
+  std::atomic<uint64_t> rejected_{0};
+};
+
 std::unique_ptr<ICacheAdmissionPolicy> create_admission_policy(
-    AdmissionPolicyKind kind, double warmup_bypass_ratio = 0.50);
+    AdmissionPolicyKind kind, double warmup_bypass_ratio = 0.50,
+    uint64_t seq_cutoff_bytes = 4ULL * 1024 * 1024);
 
 }  // namespace engine
 }  // namespace tiered_cache

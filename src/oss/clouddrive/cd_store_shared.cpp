@@ -1324,6 +1324,13 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
         copts.ssd_opts.io_queues = config.ssd_io_queues;
         copts.ssd_opts.io_uring_sqpoll = config.ssd_io_uring_sqpoll;
         copts.ssd_opts.io_uring_iopoll = config.ssd_io_uring_iopoll;
+        copts.ssd_opts.spdk_poll_mode =
+            tiered_cache::storage::parse_spdk_poll_mode(
+                config.ssd_spdk_poll_mode);
+        copts.ssd_opts.spdk_reactor_threads = config.ssd_spdk_reactors;
+        copts.ssd_opts.spdk_mem_mb = config.ssd_spdk_mem_mb;
+        copts.ssd_opts.spdk_io_timeout_ms = config.ssd_spdk_io_timeout_ms;
+        copts.ssd_opts.spdk_enable_wrr = config.ssd_spdk_enable_wrr;
         copts.ssd_opts.admission_policy = adm;
         copts.ssd_opts.watermark_l1_pct = config.ssd_watermark_l1_pct;
         copts.ssd_opts.watermark_l2_pct = config.ssd_watermark_l2_pct;
@@ -1347,13 +1354,18 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
         tiered_cache::parse_p2p_wire_compress(config.p2p_wire_compress);
 
     const bool has_roots_cfg =
-        !root_addrs.empty() || !config.p2p_root_discovery_dns.empty();
+        !root_addrs.empty() || !config.p2p_root_discovery_dns.empty() ||
+        !config.p2p_root_prefix_groups.empty() ||
+        !config.p2p_root_backup_file.empty();
     copts.enable_p2p = config.p2p_enabled || !config.p2p_listen_addr.empty() ||
                        (has_roots_cfg && !config.root_fs_enabled);
     copts.p2p_opts.root_addrs = root_addrs;
     copts.p2p_opts.root_discovery_dns = config.p2p_root_discovery_dns;
     copts.p2p_opts.root_discovery_interval_sec =
         config.p2p_root_discovery_interval_sec;
+    copts.p2p_opts.root_discovery_backup_file = config.p2p_root_backup_file;
+    copts.p2p_opts.root_prefix_groups = config.p2p_root_prefix_groups;
+    copts.p2p_opts.domain = config.p2p_domain;
     copts.p2p_opts.listen_addr = config.p2p_listen_addr;
     copts.p2p_opts.advertise_addr = config.p2p_advertise_addr;
     copts.p2p_opts.auth_secret = config.p2p_auth_secret;
@@ -1361,6 +1373,11 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
     copts.p2p_opts.tls = tls_opts;
     copts.p2p_opts.wire_compress = wire_comp;
     copts.p2p_opts.timeout_ms = config.p2p_timeout_ms;
+    copts.p2p_opts.peer_soft_timeout_ms = config.p2p_peer_soft_timeout_ms;
+    copts.p2p_opts.peer_hedge_delay_ms = config.p2p_peer_hedge_delay_ms;
+    copts.p2p_opts.peer_slow_consecutive_eject =
+        config.p2p_peer_slow_consecutive_eject;
+    copts.p2p_opts.root_stripe_bytes = config.p2p_root_stripe_bytes;
     copts.p2p_opts.default_ttl = config.p2p_ttl;
     copts.p2p_opts.max_redirects = config.p2p_max_redirects;
     copts.p2p_opts.blacklist_ttl_sec = config.p2p_blacklist_ttl_sec;
@@ -1370,13 +1387,21 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
     copts.p2p_opts.rdma_mr_mb = config.p2p_rdma_mr_mb;
     copts.p2p_opts.rdma_tos = config.p2p_rdma_tos;
     copts.p2p_opts.rdma_qps = config.p2p_rdma_qps;
+    copts.p2p_opts.rdma_gid_idx = config.p2p_rdma_gid_idx;
     copts.p2p_opts.heartbeat_interval_sec = config.p2p_heartbeat_interval_sec;
     copts.p2p_opts.async_root_invalidate =
         config.p2p_async_root_invalidate && has_roots_cfg;
+    copts.ssd_admit_min_hits = config.ssd_admit_min_hits;
+    copts.ssd_backpressure_high_watermark_pct =
+        config.ssd_backpressure_high_watermark_pct;
 
     copts.enable_root_fs = config.root_fs_enabled || has_roots_cfg;
     copts.root_opts.root_addrs = root_addrs;
     copts.root_opts.root_discovery_dns = config.p2p_root_discovery_dns;
+    copts.root_opts.root_discovery_interval_sec =
+        config.p2p_root_discovery_interval_sec;
+    copts.root_opts.root_discovery_backup_file = config.p2p_root_backup_file;
+    copts.root_opts.root_prefix_groups = config.p2p_root_prefix_groups;
     copts.root_opts.auth_secret = config.p2p_auth_secret;
     copts.root_opts.tls = tls_opts;
     copts.root_opts.tls.require_client_cert = false;
@@ -1385,6 +1410,8 @@ std::shared_ptr<CloudDriveShared> make_cloud_drive_shared(
     copts.root_opts.rdma_mr_mb = config.p2p_rdma_mr_mb;
     copts.root_opts.rdma_tos = config.p2p_rdma_tos;
     copts.root_opts.rdma_qps = config.p2p_rdma_qps;
+    copts.root_opts.rdma_gid_idx = config.p2p_rdma_gid_idx;
+    copts.root_opts.root_stripe_bytes = config.p2p_root_stripe_bytes;
     copts.root_opts.timeout_ms = std::max<uint64_t>(config.p2p_timeout_ms, 1000);
     copts.root_opts.blacklist_ttl_sec = config.p2p_blacklist_ttl_sec;
     copts.root_opts.bypass_slow_ms = config.p2p_bypass_slow_ms * 2;

@@ -51,6 +51,9 @@ constexpr int kIbvQpsReset = 0;
 constexpr int kIbvQpsInit = 1;
 constexpr int kIbvQpsRtr = 2;
 constexpr int kIbvQpsRts = 3;
+constexpr int kIbvQpsSqd = 4;
+constexpr int kIbvQpsSqe = 5;
+constexpr int kIbvQpsErr = 6;
 
 // MTU enums (enum ibv_mtu).
 constexpr int kIbvMtu256 = 1;

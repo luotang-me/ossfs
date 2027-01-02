@@ -62,21 +62,59 @@ class ChunkBlockCacheEngine : public ICacheEngine {
   static constexpr uint64_t kSuperBlockBytes = 4096ULL;
   static constexpr uint64_t kMetaRegionOffset = 8192ULL;
 
+  enum class CrcVerifyMode : uint8_t {
+    kAlways = 0,       // Verify CRC32C on every read
+    kOncePerBoot = 1,  // Lazy verify once per boot/restart, then skip in-boot
+    kOff = 2,          // Disable read-path CRC32C checks
+  };
+
+  static CrcVerifyMode parse_crc_verify_mode(std::string_view s) {
+    if (s == "once_per_boot" || s == "once-per-boot" || s == "lazy" ||
+        s == "boot") {
+      return CrcVerifyMode::kOncePerBoot;
+    }
+    if (s == "off" || s == "none" || s == "false" || s == "0") {
+      return CrcVerifyMode::kOff;
+    }
+    return CrcVerifyMode::kAlways;
+  }
+
+  static const char *crc_verify_mode_name(CrcVerifyMode m) {
+    switch (m) {
+      case CrcVerifyMode::kOncePerBoot:
+        return "once_per_boot";
+      case CrcVerifyMode::kOff:
+        return "off";
+      case CrcVerifyMode::kAlways:
+      default:
+        return "always";
+    }
+  }
+
   struct Options {
     uint64_t block_size = 1024ULL * 1024;
     uint64_t max_bytes = 2ULL * 1024 * 1024 * 1024;
     bool verify_crc32c = true;
+    CrcVerifyMode crc_verify_mode = CrcVerifyMode::kAlways;
     bool fsync_meta = false;
     bool async_meta_flush = true;  // Coalesce dirty 4K SlotMeta pages when !fsync_meta
     uint32_t meta_flush_interval_ms = 50;
     bool enable_discard = false;
     AdmissionPolicyKind admission_policy = AdmissionPolicyKind::kAlways;
     double admission_warmup_ratio = 0.50;
+    uint64_t seq_cutoff_bytes = 4ULL * 1024 * 1024;
     uint32_t watermark_l1_pct = 75;
     uint32_t watermark_l2_pct = 90;
     uint32_t watermark_hysteresis_pct = 5;
     bool enable_bg_reclaim = true;
     uint32_t bg_reclaim_interval_ms = 500;
+    // Bounded high-priority slot reservation (0..50%) & per-scope byte quota.
+    uint32_t high_priority_reserve_pct = 0;
+    uint64_t default_scope_quota_bytes = 0;
+    // Streaming sequential read-ahead & partial-block coalescing buffer
+    // (eliminates O_DIRECT QD=1 serialization & 64K sub-block read amplification).
+    uint32_t read_cache_blocks = 16;
+    uint32_t seq_readahead_blocks = 4;
   };
 
   ChunkBlockCacheEngine(std::shared_ptr<storage::IStorageIoEngine> io,
@@ -139,6 +177,23 @@ class ChunkBlockCacheEngine : public ICacheEngine {
     return data_offset_ + static_cast<uint64_t>(slot_id) * slot_data_bytes_;
   }
   bool lookup_slot_id(const TierCacheKey &key, uint32_t *slot_out) const;
+  uint64_t read_cache_hits() const {
+    return read_cache_hits_.load(std::memory_order_relaxed);
+  }
+  uint64_t readahead_blocks() const {
+    return readahead_blocks_.load(std::memory_order_relaxed);
+  }
+  uint64_t boot_epoch_sec() const {
+    return boot_epoch_sec_.load(std::memory_order_relaxed);
+  }
+  uint64_t crc_lazy_skips() const {
+    return crc_lazy_skips_.load(std::memory_order_relaxed);
+  }
+  uint64_t scope_quota_evictions() const {
+    return scope_quota_evictions_.load(std::memory_order_relaxed);
+  }
+  void set_scope_quota(std::string_view scope, uint64_t max_bytes);
+  uint64_t scope_used_bytes(std::string_view scope) const;
 
  private:
   struct __attribute__((packed)) OnDiskSuperBlock {
@@ -214,15 +269,42 @@ class ChunkBlockCacheEngine : public ICacheEngine {
     SlotMeta meta{};
     std::atomic<uint32_t> pins{0};
     std::atomic<uint64_t> last_access_tick{0};
+    std::atomic<uint8_t> verified_in_boot{0};
     uint64_t promoted_tick = 0;
+    uint64_t scope_hash = 0;
+    uint8_t priority = 0;
     bool writing = false;
     bool in_lru = false;
     std::list<uint32_t>::iterator lru_it;
   };
 
+  struct ReadCacheEntry {
+    uint32_t sid = 0;
+    uint64_t write_seq = 0;
+    uint32_t valid_len = 0;
+    std::shared_ptr<const std::string> data;
+    std::list<uint32_t>::iterator lru_it;
+  };
+
+  std::shared_ptr<const std::string> lookup_read_cache(uint32_t sid,
+                                                       uint64_t write_seq,
+                                                       bool consume_on_hit);
+  bool has_read_cache(uint32_t sid, uint64_t write_seq) const;
+  void insert_read_cache(uint32_t sid, uint64_t write_seq, uint32_t valid_len,
+                         std::shared_ptr<const std::string> data);
+  void erase_read_cache_slots(const std::vector<uint32_t> &sids);
+  void clear_read_cache();
+
   static uint32_t compute_super_crc(const OnDiskSuperBlock &sb);
   static uint32_t compute_slot_crc(const SlotMeta &sm);
   static uint64_t mix_admission_hash(const BlockKey &bk);
+  static uint64_t hash_scope_name(std::string_view scope);
+  static uint64_t slot_meta_scope_hash(const SlotMeta &sm);
+  static void set_slot_meta_scope_hash(SlotMeta *sm, uint64_t sh);
+  CrcVerifyMode effective_crc_mode() const {
+    if (!opts_.verify_crc32c) return CrcVerifyMode::kOff;
+    return opts_.crc_verify_mode;
+  }
 
   int load_or_format();
   int write_superblock(uint64_t generation, bool both_copies);
@@ -231,7 +313,13 @@ class ChunkBlockCacheEngine : public ICacheEngine {
                                   bool force_sync = false);
   int allocate_slot_locked(uint32_t *slot_out,
                            std::vector<uint32_t> *dirty_meta_pages,
-                           std::vector<uint64_t> *discard_offsets);
+                           std::vector<uint64_t> *discard_offsets,
+                           uint8_t incoming_priority = 0,
+                           uint64_t incoming_scope_hash = 0,
+                           uint64_t incoming_bytes = 0);
+  void enforce_scope_quota_locked(uint64_t scope_hash, uint64_t incoming_bytes,
+                                  std::vector<uint32_t> *dirty_meta_pages,
+                                  std::vector<uint64_t> *discard_offsets);
   void detach_slot_locked(uint32_t sid,
                           std::vector<uint32_t> *dirty_meta_pages);
   DiskWatermarkLevel compute_watermark_locked() const;
@@ -252,6 +340,7 @@ class ChunkBlockCacheEngine : public ICacheEngine {
 
   std::atomic<bool> initialized_{false};
   std::atomic<uint64_t> sb_generation_{0};
+  std::atomic<uint64_t> boot_epoch_sec_{0};
   std::atomic<uint64_t> write_seq_{0};
   std::atomic<uint64_t> clear_epoch_{0};
   std::atomic<uint64_t> access_clock_{1};
@@ -265,7 +354,10 @@ class ChunkBlockCacheEngine : public ICacheEngine {
   std::unordered_map<PathKey, std::unordered_set<uint32_t>, PathKeyHash>
       file_slots_;
   std::unordered_map<PathKey, uint64_t, PathKeyHash> path_epochs_;
+  std::unordered_map<uint64_t, uint64_t> scope_quotas_;
+  std::unordered_map<uint64_t, uint64_t> scope_used_bytes_;
   uint64_t occupied_slots_ = 0;
+  uint64_t high_priority_slots_ = 0;
   uint64_t used_bytes_ = 0;
   uint32_t scrub_cursor_ = 0;
 
@@ -278,10 +370,21 @@ class ChunkBlockCacheEngine : public ICacheEngine {
   std::mutex bg_mu_;
   std::condition_variable bg_cv_;
   bool bg_stopping_ = false;
+  bool bg_reclaim_requested_ = false;
   std::thread bg_thread_;
+
+  // Bounded streaming read-ahead & sub-block hot-read buffer:
+  mutable std::mutex read_cache_mu_;
+  std::list<uint32_t> read_cache_lru_;
+  std::unordered_map<uint32_t, ReadCacheEntry> read_cache_;
+  PathKey last_read_path_{};
+  uint64_t last_read_blk_ = UINT64_MAX;
+  uint32_t seq_streak_ = 0;
 
   std::atomic<uint64_t> hits_{0};
   std::atomic<uint64_t> misses_{0};
+  std::atomic<uint64_t> read_cache_hits_{0};
+  std::atomic<uint64_t> readahead_blocks_{0};
   std::atomic<uint64_t> puts_{0};
   std::atomic<uint64_t> batch_reads_{0};
   std::atomic<uint64_t> batch_puts_{0};
@@ -290,6 +393,8 @@ class ChunkBlockCacheEngine : public ICacheEngine {
   std::atomic<uint64_t> discards_{0};
   std::atomic<uint64_t> errors_{0};
   std::atomic<uint64_t> crc_errors_{0};
+  std::atomic<uint64_t> crc_lazy_skips_{0};
+  std::atomic<uint64_t> scope_quota_evictions_{0};
   std::atomic<uint64_t> scrub_checked_{0};
   std::atomic<uint64_t> scrub_corrupt_{0};
   std::atomic<uint64_t> bytes_read_{0};

@@ -51,6 +51,7 @@ class StripedChunkBlockEngine : public ICacheEngine {
   struct ShardConfig {
     std::string label;
     std::shared_ptr<ICacheEngine> engine;
+    uint32_t weight = 1;  // Relative capacity/throughput weight for heterogeneous NVMe
   };
 
   StripedChunkBlockEngine(std::vector<ShardConfig> shards, Options opts);
@@ -63,6 +64,9 @@ class StripedChunkBlockEngine : public ICacheEngine {
   bool is_shard_isolated(size_t shard_idx) const;
   size_t shard_index_for(const TierCacheKey &key) const;
   std::shared_ptr<ICacheEngine> shard_engine(size_t shard_idx) const;
+
+  void set_scope_quota(std::string_view scope, uint64_t max_bytes);
+  uint64_t scope_used_bytes(std::string_view scope) const;
 
   // ICacheEngine overrides:
   DiskCacheEngineKind engine_kind() const override {
@@ -107,6 +111,7 @@ class StripedChunkBlockEngine : public ICacheEngine {
   struct ShardState {
     std::string label;
     std::shared_ptr<ICacheEngine> engine;
+    uint32_t weight = 1;
     std::atomic<uint32_t> consec_errors{0};
     std::atomic<uint64_t> isolate_until_us{0};
     std::atomic<uint64_t> isolated_skips{0};
@@ -119,6 +124,8 @@ class StripedChunkBlockEngine : public ICacheEngine {
 
   Options opts_;
   std::vector<std::unique_ptr<ShardState>> shards_;
+  std::vector<uint64_t> weight_cdf_;
+  uint64_t total_weight_ = 0;
   uint64_t block_size_ = 1024ULL * 1024;
   std::atomic<bool> initialized_{false};
 };

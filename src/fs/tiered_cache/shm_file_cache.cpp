@@ -20,6 +20,8 @@
 
 #include <algorithm>
 
+#include "p2p_protocol.h"
+
 namespace OssFileSystem {
 namespace tiered_cache {
 
@@ -110,11 +112,101 @@ ShmFileCache::~ShmFileCache() {
 }
 
 int ShmFileCache::init() {
-  return engine_ ? engine_->init() : -EINVAL;
+  if (!engine_) return -EINVAL;
+  int rc = engine_->init();
+  if (rc == 0) {
+    start_touch_forwarder_if_needed();
+  }
+  return rc;
 }
 
 void ShmFileCache::close(bool keep_shm_files) {
+  stop_touch_forwarder();
   if (engine_) engine_->finalize(keep_shm_files);
+}
+
+void ShmFileCache::set_readonly_touch_callback(
+    shm_engine::CacheInstance::ReadonlyTouchCallback cb, uint64_t throttle_ms) {
+  if (engine_) engine_->set_readonly_touch_callback(std::move(cb), throttle_ms);
+}
+
+bool ShmFileCache::touch_key(std::string_view scope, std::string_view key) {
+  return engine_ && engine_->touch_key(scope, key);
+}
+
+uint64_t ShmFileCache::readonly_touch_emitted() const {
+  return engine_ ? engine_->readonly_touch_emitted() : 0;
+}
+
+void ShmFileCache::start_touch_forwarder_if_needed() {
+  if (!engine_ || !opts_.read_only_attach || opts_.readonly_touch_addr.empty()) {
+    return;
+  }
+  stop_touch_forwarder();
+  {
+    std::lock_guard<std::mutex> lk(touch_mu_);
+    touch_stop_ = false;
+    touch_queue_.clear();
+  }
+  std::string target_addr = opts_.readonly_touch_addr;
+  if (target_addr.rfind("http://", 0) == 0) {
+    target_addr = target_addr.substr(7);
+  }
+  size_t slash = target_addr.find('/');
+  if (target_addr.rfind("unix:", 0) != 0 && slash != std::string::npos) {
+    target_addr = target_addr.substr(0, slash);
+  }
+  const std::string auth_secret = opts_.readonly_touch_auth_secret;
+  touch_worker_ = std::thread([this, target_addr, auth_secret]() {
+    P2pHttpClient client(/*timeout_ms=*/500, /*max_idle_per_peer=*/2);
+    while (true) {
+      std::pair<std::string, std::string> item;
+      {
+        std::unique_lock<std::mutex> lk(touch_mu_);
+        touch_cv_.wait(lk, [this]() {
+          return touch_stop_ || !touch_queue_.empty();
+        });
+        if (touch_stop_ && touch_queue_.empty()) break;
+        item = std::move(touch_queue_.front());
+        touch_queue_.pop_front();
+      }
+      std::string uri = "/p2p/v1/admin/shm-touch?scope=" +
+                        url_encode(item.first) + "&key=" +
+                        url_encode(item.second);
+      std::vector<std::pair<std::string, std::string>> hdrs;
+      if (!auth_secret.empty()) {
+        sign_p2p_request(auth_secret, "POST", uri, &hdrs);
+      }
+      P2pHttpResponse resp;
+      if (client.send_request(target_addr, "POST", uri, hdrs, {}, &resp) == 0 &&
+          resp.status == 200) {
+        touch_forwarded_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  engine_->set_readonly_touch_callback(
+      [this](std::string_view sc, std::string_view key) {
+        std::lock_guard<std::mutex> lk(touch_mu_);
+        if (touch_stop_ || touch_queue_.size() >= 64) return;
+        touch_queue_.emplace_back(std::string(sc), std::string(key));
+        touch_cv_.notify_one();
+      },
+      opts_.readonly_touch_throttle_ms);
+}
+
+void ShmFileCache::stop_touch_forwarder() {
+  if (engine_) {
+    engine_->set_readonly_touch_callback(nullptr, 0);
+  }
+  {
+    std::lock_guard<std::mutex> lk(touch_mu_);
+    touch_stop_ = true;
+    touch_queue_.clear();
+  }
+  touch_cv_.notify_all();
+  if (touch_worker_.joinable()) {
+    touch_worker_.join();
+  }
 }
 
 void ShmFileCache::set_evict_demote_callback(EvictDemoteCallback cb) {

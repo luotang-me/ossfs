@@ -22,9 +22,12 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/falloc.h>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <photon/thread/thread.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -2986,6 +2989,163 @@ uint64_t SparseReadCache::total_present_bytes() {
 size_t SparseReadCache::entry_count() {
   std::lock_guard<std::mutex> lk(mu_);
   return entries_.size();
+}
+
+int SparseReadCache::query_allocated_extents(
+    const std::string &raw_key, std::vector<ExtentSpan> *extents_out) {
+  if (!extents_out || raw_key.empty()) return -EINVAL;
+  extents_out->clear();
+  const std::string key = scope_key(raw_key);
+  std::string spath;
+  uint64_t fsize = 0;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(key);
+    if (it == entries_.end()) return -ENOENT;
+    spath = sparse_path(key);
+    fsize = it->second.file_size;
+  }
+  int fd = ::open(spath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return -errno;
+
+  // Attempt native Linux FS_IOC_FIEMAP first.
+  constexpr uint32_t kBatchExtents = 64;
+  std::vector<uint8_t> buf(sizeof(struct fiemap) +
+                           kBatchExtents * sizeof(struct fiemap_extent));
+  uint64_t cur = 0;
+  bool fiemap_ok = true;
+  while (cur < fsize) {
+    std::memset(buf.data(), 0, buf.size());
+    auto *fm = reinterpret_cast<struct fiemap *>(buf.data());
+    fm->fm_start = cur;
+    fm->fm_length = fsize - cur;
+    fm->fm_flags = FIEMAP_FLAG_SYNC;
+    fm->fm_extent_count = kBatchExtents;
+    if (::ioctl(fd, FS_IOC_FIEMAP, fm) != 0) {
+      if (errno == EOPNOTSUPP || errno == ENOTTY || errno == EINVAL) {
+        fiemap_ok = false;
+        break;
+      }
+      int err = -errno;
+      ::close(fd);
+      return err;
+    }
+    if (fm->fm_mapped_extents == 0) break;
+    bool hit_last = false;
+    for (uint32_t i = 0; i < fm->fm_mapped_extents; ++i) {
+      const auto &ex = fm->fm_extents[i];
+      if (ex.fe_length > 0 &&
+          (ex.fe_flags & FIEMAP_EXTENT_UNWRITTEN) == 0) {
+        extents_out->push_back(
+            ExtentSpan{ex.fe_logical, ex.fe_length, ex.fe_flags});
+      }
+      uint64_t next_cur = ex.fe_logical + ex.fe_length;
+      if (next_cur > cur) cur = next_cur;
+      if (ex.fe_flags & FIEMAP_EXTENT_LAST) hit_last = true;
+    }
+    if (hit_last || fm->fm_mapped_extents < kBatchExtents) break;
+  }
+
+  // Graceful SEEK_DATA / SEEK_HOLE fallback on filesystems lacking FIEMAP (e.g. tmpfs).
+  if (!fiemap_ok) {
+    extents_out->clear();
+    off_t pos = 0;
+    while (static_cast<uint64_t>(pos) < fsize) {
+      off_t d = ::lseek(fd, pos, SEEK_DATA);
+      if (d < 0) break;
+      off_t h = ::lseek(fd, d, SEEK_HOLE);
+      if (h < 0 || h <= d) break;
+      uint64_t end = std::min<uint64_t>(static_cast<uint64_t>(h), fsize);
+      if (end > static_cast<uint64_t>(d)) {
+        extents_out->push_back(
+            ExtentSpan{static_cast<uint64_t>(d),
+                       end - static_cast<uint64_t>(d), 0});
+      }
+      pos = static_cast<off_t>(end);
+    }
+  }
+  ::close(fd);
+  return 0;
+}
+
+int SparseReadCache::punch_cold_block_range(const std::string &raw_key,
+                                            uint64_t start_blk,
+                                            uint64_t block_count,
+                                            uint64_t *freed_bytes_out) {
+  if (freed_bytes_out) *freed_bytes_out = 0;
+  if (raw_key.empty() || block_count == 0) return -EINVAL;
+  const std::string key = scope_key(raw_key);
+
+  std::string spath;
+  std::string full_link;
+  uint64_t punch_off = 0;
+  uint64_t punch_len = 0;
+  uint64_t freed_bytes = 0;
+  std::vector<std::string> lz4_unlinks;
+
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (pinned_.count(key) != 0) return -EBUSY;
+    auto it = entries_.find(key);
+    if (it == entries_.end()) return -ENOENT;
+    auto &e = it->second;
+    if (e.block_size == 0 || e.file_size == 0) return -EINVAL;
+    const uint64_t total_blks =
+        (e.file_size + e.block_size - 1) / e.block_size;
+    if (start_blk >= total_blks) return 0;
+    const uint64_t end_blk = std::min<uint64_t>(total_blks,
+                                                start_blk + block_count);
+    const uint64_t old_present = e.present_bytes;
+    for (uint64_t b = start_blk; b < end_blk; ++b) {
+      size_t byte_i = static_cast<size_t>(b >> 3);
+      uint8_t mask = static_cast<uint8_t>(1u << (b & 7u));
+      if (byte_i < e.bitmap.size()) e.bitmap[byte_i] &= static_cast<uint8_t>(~mask);
+      e.block_crcs.erase(b);
+      auto cit = e.comp_blocks.find(b);
+      if (cit != e.comp_blocks.end()) {
+        lz4_unlinks.push_back(lz4_block_path(key, b));
+        e.comp_blocks.erase(cit);
+      }
+    }
+    e.present_bytes = compute_present_bytes(e);
+    if (old_present > e.present_bytes) {
+      freed_bytes = old_present - e.present_bytes;
+      if (total_present_bytes_ >= freed_bytes) {
+        total_present_bytes_ -= freed_bytes;
+      } else {
+        total_present_bytes_ = 0;
+      }
+    }
+    e.verified = false;
+    e.meta_gen++;
+    if (!e.full_link_path.empty()) {
+      full_link = std::move(e.full_link_path);
+      e.full_link_path.clear();
+    }
+    punch_off = start_blk * e.block_size;
+    uint64_t punch_end = std::min<uint64_t>(end_blk * e.block_size, e.file_size);
+    punch_len = (punch_end > punch_off) ? (punch_end - punch_off) : 0;
+    spath = sparse_path(key);
+    dirty_meta_keys_.insert(key);
+    schedule_async_meta_flush_locked();
+  }
+
+  if (!full_link.empty()) ::unlink(full_link.c_str());
+  for (const auto &p : lz4_unlinks) ::unlink(p.c_str());
+
+  if (punch_len > 0) {
+    int fd = ::open(spath.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+#ifdef FALLOC_FL_PUNCH_HOLE
+      (void)::fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                        static_cast<off_t>(punch_off),
+                        static_cast<off_t>(punch_len));
+#endif
+      ::close(fd);
+    }
+  }
+  if (freed_bytes_out) *freed_bytes_out = freed_bytes;
+  return 0;
 }
 
 }  // namespace clouddrive

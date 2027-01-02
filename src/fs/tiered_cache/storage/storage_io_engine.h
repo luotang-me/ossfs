@@ -82,11 +82,44 @@ inline StorageIoEngineKind parse_storage_io_engine_kind(std::string_view s) {
   if (s == "io_uring" || s == "uring" || s == "iouring") {
     return StorageIoEngineKind::kIoUring;
   }
-  if (s == "spdk" || s == "nvme") return StorageIoEngineKind::kSpdk;
+  if (s == "spdk" || s == "spdk_bdev" || s == "spdk_nvme" || s == "nvme") {
+    return StorageIoEngineKind::kSpdk;
+  }
   if (s == "memory" || s == "mem" || s == "ram") {
     return StorageIoEngineKind::kMemory;
   }
   return StorageIoEngineKind::kPosixBuffered;
+}
+
+// SPDK reactor polling strategy (inspired by ByteStore BlobChunkIOSystem
+// busy-poll vs SataStoreChunkIOSystem interrupt-mode polling).
+enum class SpdkPollMode : uint8_t {
+  kHybrid = 0,     // Active micro-spin while inflight > 0, sleep when idle (default)
+  kPolling = 1,    // Pure busy-poll loop for dedicated-core ultra-low tail latency
+  kInterrupt = 2,  // Interrupt/event-driven polling (spdk_thread_create_interrupt / sleep wait)
+};
+
+inline const char *spdk_poll_mode_name(SpdkPollMode m) {
+  switch (m) {
+    case SpdkPollMode::kHybrid:
+      return "hybrid";
+    case SpdkPollMode::kPolling:
+      return "polling";
+    case SpdkPollMode::kInterrupt:
+      return "interrupt";
+    default:
+      return "unknown";
+  }
+}
+
+inline SpdkPollMode parse_spdk_poll_mode(std::string_view s) {
+  if (s == "polling" || s == "poll" || s == "busy") {
+    return SpdkPollMode::kPolling;
+  }
+  if (s == "interrupt" || s == "intr" || s == "epoll") {
+    return SpdkPollMode::kInterrupt;
+  }
+  return SpdkPollMode::kHybrid;
 }
 
 // Per-request I/O priority class used by QosIoEngineDecorator & schedulers.
@@ -266,11 +299,18 @@ struct StorageIoEngineOptions {
   uint32_t io_uring_reg_buf_count = 16;
   size_t io_uring_reg_buf_size = 1024ULL * 1024;  // 1 MiB per registered fixed buffer
   bool libaio_use_eventfd = true;
-  uint64_t qos_fg_read_mbps = 0;     // 0 = unlimited
-  uint64_t qos_bg_write_mbps = 0;    // 0 = unlimited
-  uint64_t bypass_slow_ms = 0;       // > 0 wraps SlidingBypassIoDecorator
+  // SPDK runtime & dedicated reactor options:
+  SpdkPollMode spdk_poll_mode = SpdkPollMode::kHybrid;
+  uint32_t spdk_reactor_threads = 1;       // 1..8 dedicated SPDK reactor workers
+  uint32_t spdk_mem_mb = 512;              // DPDK hugepage memory budget (MiB)
+  uint64_t spdk_io_timeout_ms = 5000;      // In-flight I/O watchdog timeout (0 = off)
+  uint32_t spdk_interrupt_wait_us = 200;   // Interrupt/hybrid idle wait timeout (us)
+  bool spdk_enable_wrr = false;            // Enable NVMe WRR / priority channel isolation
+  uint64_t qos_fg_read_mbps = 0;           // 0 = unlimited
+  uint64_t qos_bg_write_mbps = 0;          // 0 = unlimited
+  uint64_t bypass_slow_ms = 0;             // > 0 wraps SlidingBypassIoDecorator
   bool enable_metrics_decorator = true;
-  bool allow_direct_io_fallback = true;  // Fallback to buffered if FS rejects O_DIRECT (e.g. tmpfs)
+  bool allow_direct_io_fallback = true;    // Fallback to buffered if FS rejects O_DIRECT (e.g. tmpfs)
 };
 
 // Abstract pluggable Storage I/O Engine interface.

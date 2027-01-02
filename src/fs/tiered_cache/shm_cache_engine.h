@@ -543,9 +543,33 @@ class CacheInstance {
                                       uint64_t override_limit_bytes = 0);
   size_t sweep_stale_preallocations(uint32_t now_sec = 0);
 
+  using ReadonlyTouchCallback =
+      std::function<void(std::string_view scope, std::string_view key)>;
+
   void set_evict_callback(EvictCallback cb) {
     std::lock_guard<std::mutex> lk(cb_mu_);
     evict_cb_ = std::move(cb);
+  }
+
+  // Registers a throttled async touch hook invoked on read-only short-circuit
+  // hits (`get_lockfree_seqlock`) so the owner daemon can call `touch_key()`
+  // to keep hot read-only blocks alive in LRU/2Q EvictView.
+  void set_readonly_touch_callback(ReadonlyTouchCallback cb,
+                                   uint32_t throttle_ms = 1000) {
+    std::lock_guard<std::mutex> lk(cb_mu_);
+    ro_touch_cb_ = std::move(cb);
+    ro_touch_throttle_ms_.store(throttle_ms, std::memory_order_release);
+    ro_touch_active_.store(static_cast<bool>(ro_touch_cb_),
+                           std::memory_order_release);
+  }
+
+  // Writer-side zero-copy LRU/2Q promotion + access_time refresh without
+  // reading or copying value payload. Returns true if key existed and touched.
+  bool touch_key(std::string_view scope, std::string_view key,
+                 std::string_view version = {});
+
+  uint64_t readonly_touch_emitted() const {
+    return ro_touch_emitted_.load(std::memory_order_relaxed);
   }
 
   // Test helpers (clock override, silent payload corruption, WAL crash sim):
@@ -782,6 +806,11 @@ class CacheInstance {
 
   mutable std::mutex cb_mu_;
   EvictCallback evict_cb_;
+  ReadonlyTouchCallback ro_touch_cb_;
+  std::atomic<bool> ro_touch_active_{false};
+  std::atomic<uint32_t> ro_touch_throttle_ms_{1000};
+  std::array<std::atomic<uint64_t>, 256> ro_touch_last_ms_{};
+  std::atomic<uint64_t> ro_touch_emitted_{0};
 
   mutable std::mutex clock_mu_;
   std::function<uint32_t()> test_clock_fn_;

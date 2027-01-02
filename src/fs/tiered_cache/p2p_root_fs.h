@@ -28,6 +28,8 @@
 #include <vector>
 
 #include "cache_tier.h"
+#include "common/sharded_histogram.h"
+#include "common/shm_metrics_aggregator.h"
 #include "local_fs_tier.h"
 #include "local_ssd_tier.h"
 #include "oss/clouddrive/cd_cache_bypass.h"
@@ -66,9 +68,15 @@ class P2pRootServer {
     // Tree topology limits:
     P2pTreeManager::Options tree_opts;
 
-    // TTL-bounded StatCache (fixing eic-p2p StatFS no-TTL bug):
+    // TTL-bounded StatCache (positive + negative ENOENT TTL + SingleFlight):
     uint64_t stat_cache_ttl_sec = 10;
+    uint64_t stat_negative_ttl_sec = 3;
     size_t stat_cache_max_entries = 65536;
+
+    // Egress bandwidth cap & dynamic regex/prefix throughput breaker:
+    uint64_t egress_limit_mbps = 0;           // 0 = unlimited
+    bool egress_exempt_loopback = true;
+    std::string scope_breaker_rules;          // e.g. "/models/=500;^/bad/=0"
 
     // Optional built-in Root Local Mem (SHM) and Root Local SSD tiers (used
     // when caller doesn't pass pre-constructed tiers).
@@ -83,6 +91,11 @@ class P2pRootServer {
     uint64_t rdma_mr_mb = 32;
     uint32_t rdma_tos = 0;
     uint32_t rdma_qps = 8;
+    int rdma_gid_idx = -1;  // -1 = auto-match TCP socket IPv4/IPv6 RoCEv2 GID
+
+    // Large-file Stripe-level HRW tree key alignment (0 = disabled):
+    uint64_t root_stripe_bytes = 256ULL * 1024 * 1024;
+    uint64_t root_stripe_threshold_bytes = 1024ULL * 1024 * 1024;
 
     // Proactive idle-agent tree eviction (0 = disabled):
     uint64_t idle_agent_prune_sec = 30;
@@ -90,6 +103,9 @@ class P2pRootServer {
     // Push invalidation fan-out from Root -> active Agents:
     bool enable_invalidation_fanout = true;
     uint64_t fanout_timeout_ms = 200;
+
+    // Optional cross-process POSIX SHM host metrics aggregator file:
+    std::string host_metrics_shm;
   };
 
   // Construct with an origin Tier 5 (Remote S3/OneDrive/GDrive/Baidu/OSS) and
@@ -108,6 +124,10 @@ class P2pRootServer {
 
   int start();
   void stop();
+  void graceful_stop(uint64_t drain_timeout_ms = 5000);
+
+  int update_scope_breaker(std::string_view spec);
+  void set_egress_limit_mbps(uint64_t mbps, bool exempt_loopback = true);
 
   bool running() const { return server_ && server_->running(); }
   std::string bound_addr() const {
@@ -154,12 +174,46 @@ class P2pRootServer {
   uint64_t invalidation_fanouts_sent() const {
     return invalidation_fanouts_sent_.load(std::memory_order_relaxed);
   }
+  uint64_t rebalance_pushes_sent() const {
+    return rebalance_pushes_sent_.load(std::memory_order_relaxed);
+  }
   uint64_t rdma_zerocopy_hits() const {
     return rdma_zerocopy_hits_.load(std::memory_order_relaxed);
   }
   uint64_t auth_rejected() const { return auth_verifier_.rejected_count(); }
   uint64_t auth_replay_rejected() const {
     return auth_verifier_.replay_rejected_count();
+  }
+  uint64_t stat_negative_hits() const {
+    return stat_negative_hits_.load(std::memory_order_relaxed);
+  }
+  uint64_t stat_singleflight_coalesced() const {
+    return stat_singleflight_coalesced_.load(std::memory_order_relaxed);
+  }
+  uint64_t evict_requests_received() const {
+    return evict_requests_received_.load(std::memory_order_relaxed);
+  }
+  uint64_t leaves_processed() const {
+    return leaves_processed_.load(std::memory_order_relaxed);
+  }
+  uint64_t breaker_blocked() const { return scope_breaker_.blocked_requests(); }
+  uint64_t egress_throttled_bytes() const {
+    return server_ ? server_->egress_throttled_bytes() : 0;
+  }
+  uint64_t zerocopy_shm_responses() const {
+    return server_ ? server_->zerocopy_shm_responses() : 0;
+  }
+  uint64_t prefetch_requests_served() const {
+    return prefetch_requests_served_.load(std::memory_order_relaxed);
+  }
+  uint64_t hit_probes_served() const {
+    return hit_probes_served_.load(std::memory_order_relaxed);
+  }
+  uint64_t put_blocks_served() const {
+    return put_blocks_served_.load(std::memory_order_relaxed);
+  }
+  uint64_t gateway_requests_served() const {
+    return gateway_requests_served_.load(std::memory_order_relaxed);
   }
   bool tls_enabled() const { return server_ && server_->tls_enabled(); }
   std::string status_json() const;
@@ -169,17 +223,35 @@ class P2pRootServer {
     uint64_t size = 0;
     std::string version;
     uint64_t expire_us = 0;
+    bool negative = false;
+  };
+  struct StatFlight {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    int rc = -ENOENT;
+    uint64_t size = 0;
+    std::string version;
   };
   struct FanoutInvalItem {
+    bool is_rebalance = false;
     std::string scope;
     std::string path;
     std::string version;
     std::string origin_agent;
+    std::string slow_peer;
+    std::vector<std::string> target_agents;
   };
 
   void handle_request(const P2pHttpRequest &req, P2pHttpResponse *resp);
   void handle_block(const P2pHttpRequest &req, P2pHttpResponse *resp);
   void handle_blocks_batch(const P2pHttpRequest &req, P2pHttpResponse *resp);
+  void handle_put_block(const P2pHttpRequest &req, P2pHttpResponse *resp);
+  void handle_prefetch(const P2pHttpRequest &req, P2pHttpResponse *resp);
+  void handle_hit(const P2pHttpRequest &req, P2pHttpResponse *resp);
+  void handle_evict(const P2pHttpRequest &req, P2pHttpResponse *resp);
+  void handle_leave(const P2pHttpRequest &req, P2pHttpResponse *resp);
+  void handle_object_gateway(const P2pHttpRequest &req, P2pHttpResponse *resp);
   void handle_stat(const P2pHttpRequest &req, P2pHttpResponse *resp);
   void handle_invalidate(const P2pHttpRequest &req, P2pHttpResponse *resp);
   void handle_heartbeat(const P2pHttpRequest &req, P2pHttpResponse *resp);
@@ -187,6 +259,11 @@ class P2pRootServer {
   void handle_health(const P2pHttpRequest &req, P2pHttpResponse *resp);
   void handle_metrics(const P2pHttpRequest &req, P2pHttpResponse *resp);
   void handle_admin_shm(const P2pHttpRequest &req, P2pHttpResponse *resp);
+  void handle_admin_control(const P2pHttpRequest &req, P2pHttpResponse *resp);
+  int lookup_stat_cached_or_sf(const std::string &scope,
+                               const std::string &path, uint64_t *size_out,
+                               std::string *ver_out);
+  void record_scope_bytes(const std::string &scope, uint64_t bytes);
   int provide_rdma_block(const TierCacheKey &key, uint64_t off_in_blk,
                          size_t req_len, uint16_t ttl, bool direct_mode,
                          void *dst_mr, size_t *out_len, uint32_t *out_crc32c,
@@ -197,6 +274,7 @@ class P2pRootServer {
 
   Options opts_;
   P2pAuthVerifier auth_verifier_;
+  P2pScopeBreaker scope_breaker_;
   std::string resolved_rdma_dev_;
   std::shared_ptr<LocalFsTier> root_local_fs_;
   std::shared_ptr<ShmFileCache> root_shm_;
@@ -206,6 +284,10 @@ class P2pRootServer {
   P2pTreeManager tree_mgr_;
   std::unique_ptr<P2pHttpServer> server_;
   std::unique_ptr<P2pHttpClient> fanout_client_;
+  std::unique_ptr<ShmMetricsAggregator> host_metrics_;
+  ShardedLatencyHistogram block_latency_hist_;
+  mutable std::mutex scope_bytes_mu_;
+  std::unordered_map<std::string, uint64_t> scope_served_bytes_;
 
   std::mutex prune_mu_;
   std::condition_variable prune_cv_;
@@ -220,6 +302,7 @@ class P2pRootServer {
 
   mutable std::mutex stat_mu_;
   std::unordered_map<std::string, StatEntry> stat_cache_;
+  std::unordered_map<std::string, std::shared_ptr<StatFlight>> stat_inflight_;
 
   std::atomic<uint64_t> served_block_requests_{0};
   std::atomic<uint64_t> sendfile_hits_{0};
@@ -227,11 +310,20 @@ class P2pRootServer {
   std::atomic<uint64_t> redirected_requests_{0};
   std::atomic<uint64_t> stat_hits_{0};
   std::atomic<uint64_t> stat_misses_{0};
+  std::atomic<uint64_t> stat_negative_hits_{0};
+  std::atomic<uint64_t> stat_singleflight_coalesced_{0};
   std::atomic<uint64_t> batch_requests_{0};
   std::atomic<uint64_t> compressed_blocks_{0};
   std::atomic<uint64_t> compressed_bytes_saved_{0};
   std::atomic<uint64_t> invalidation_fanouts_sent_{0};
+  std::atomic<uint64_t> rebalance_pushes_sent_{0};
   std::atomic<uint64_t> rdma_zerocopy_hits_{0};
+  std::atomic<uint64_t> evict_requests_received_{0};
+  std::atomic<uint64_t> leaves_processed_{0};
+  std::atomic<uint64_t> prefetch_requests_served_{0};
+  std::atomic<uint64_t> hit_probes_served_{0};
+  std::atomic<uint64_t> put_blocks_served_{0};
+  std::atomic<uint64_t> gateway_requests_served_{0};
 };
 
 // Tier 4 Client Tier: Direct Root FS Client (`CacheTierKind::kRootFs`).
@@ -252,24 +344,39 @@ class RootFsClientTier : public ICacheTier {
     P2pTlsOptions tls;
     P2pWireCompress wire_compress = P2pWireCompress::kAuto;
     std::string root_discovery_dns;
+    uint32_t root_discovery_interval_sec = 15;
+    std::string root_discovery_backup_file;
+    std::string root_prefix_groups;
     uint64_t timeout_ms = 5000;
     uint64_t blacklist_ttl_sec = 15;
     uint64_t bypass_slow_ms = 300;
+    uint32_t root_slow_consecutive_eject = 3;
     bool verify_crc32c = true;
     std::string rdma_dev;
     uint64_t rdma_mr_mb = 16;
     uint32_t rdma_tos = 0;
     uint32_t rdma_qps = 8;
+    int rdma_gid_idx = -1;
+    uint64_t root_stripe_bytes = 256ULL * 1024 * 1024;
+    uint64_t root_stripe_threshold_bytes = 1024ULL * 1024 * 1024;
   };
 
   explicit RootFsClientTier(Options opts);
-  ~RootFsClientTier() override {
-    rdma_client_.close_all();
-    http_client_.close_all();
-  }
+  ~RootFsClientTier() override;
 
   RootFsClientTier(const RootFsClientTier &) = delete;
   RootFsClientTier &operator=(const RootFsClientTier &) = delete;
+
+  size_t refresh_roots_from_dns();
+  using DnsResolverFn =
+      std::function<std::vector<std::string>(std::string_view)>;
+  void set_dns_resolver_for_test(DnsResolverFn fn) {
+    std::lock_guard<std::mutex> lk(dns_mu_);
+    test_dns_resolver_ = std::move(fn);
+  }
+  uint64_t dns_refreshes() const {
+    return dns_refreshes_.load(std::memory_order_relaxed);
+  }
 
   P2pRootSelector &root_selector() { return selector_; }
 
@@ -277,9 +384,15 @@ class RootFsClientTier : public ICacheTier {
   std::string name() const override { return "root_fs_client"; }
   bool is_writable_cache() const override { return false; }
   bool is_healthy() const override {
+    const auto snap =
+        bypass_.snapshot(clouddrive::LayeredCacheBypass::Lane::kRead);
     return !selector_.roots().empty() &&
-           bypass_.state() != clouddrive::SlidingCacheBypass::State::kAll;
+           snap.mode != clouddrive::LayeredCacheBypass::Mode::kBypassed &&
+           snap.mode != clouddrive::LayeredCacheBypass::Mode::kSampling;
   }
+  bool run_health_canary_once();
+  clouddrive::LayeredCacheBypass &layered_bypass() { return bypass_; }
+  uint64_t dns_cache_hits() const { return http_client_.dns_cache_hits(); }
 
   ssize_t read_block(const TierCacheKey &key, uint64_t offset_in_block,
                      void *dst, size_t len, TierReadContext *ctx) override;
@@ -298,6 +411,14 @@ class RootFsClientTier : public ICacheTier {
   }
   uint32_t rdma_qps() const { return rdma_client_.num_qps(); }
   uint64_t tls_handshakes() const { return http_client_.tls_handshakes(); }
+  uint64_t slow_root_ejections() const {
+    return slow_root_ejections_.load(std::memory_order_relaxed);
+  }
+  bool global_bypass_active() const {
+    return bypass_.snapshot(clouddrive::LayeredCacheBypass::Lane::kRead).level >
+           0;
+  }
+  P2pBlacklist &blacklist() { return blacklist_; }
   int stat_file(std::string_view scope, std::string_view path,
                 uint64_t *size_out, std::string *version_out,
                 TierReadContext *ctx = nullptr) override;
@@ -309,9 +430,10 @@ class RootFsClientTier : public ICacheTier {
   Options opts_;
   P2pRootSelector selector_;
   P2pBlacklist blacklist_;
+  P2pPeerHealthTracker root_health_;
   P2pHttpClient http_client_;
   P2pRdmaClient rdma_client_;
-  clouddrive::SlidingCacheBypass bypass_;
+  clouddrive::LayeredCacheBypass bypass_;
 
   std::atomic<uint64_t> hits_{0};
   std::atomic<uint64_t> misses_{0};
@@ -320,6 +442,15 @@ class RootFsClientTier : public ICacheTier {
   std::atomic<uint64_t> bytes_read_{0};
   std::atomic<uint64_t> batch_blocks_read_{0};
   std::atomic<uint64_t> decompressed_blocks_{0};
+  std::atomic<uint64_t> slow_root_ejections_{0};
+  std::atomic<uint64_t> dns_refreshes_{0};
+
+  std::mutex dns_mu_;
+  DnsResolverFn test_dns_resolver_;
+  std::mutex bg_mu_;
+  std::condition_variable bg_cv_;
+  bool bg_stopping_ = false;
+  std::thread bg_thread_;
 };
 
 }  // namespace tiered_cache

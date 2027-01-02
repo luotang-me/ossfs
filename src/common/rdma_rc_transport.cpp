@@ -127,28 +127,159 @@ std::string compute_sha256_hex(const void *data, size_t len) {
   return out;
 }
 
-int find_rocev2_ipv4_gid_index(const std::string &dev_name, uint8_t port) {
+static bool parse_ip_to_gid16(const std::string &ip, uint8_t out[16],
+                              bool *is_ipv4_mapped = nullptr) {
+  std::memset(out, 0, 16);
+  if (ip.empty()) return false;
+  struct in_addr v4 {};
+  if (::inet_pton(AF_INET, ip.c_str(), &v4) == 1) {
+    out[10] = 0xFF;
+    out[11] = 0xFF;
+    std::memcpy(out + 12, &v4, 4);
+    if (is_ipv4_mapped) *is_ipv4_mapped = true;
+    return true;
+  }
+  struct in6_addr v6 {};
+  if (::inet_pton(AF_INET6, ip.c_str(), &v6) == 1) {
+    std::memcpy(out, &v6, 16);
+    if (is_ipv4_mapped) {
+      bool mapped = true;
+      for (int i = 0; i < 10; ++i) {
+        if (out[i] != 0) mapped = false;
+      }
+      *is_ipv4_mapped = mapped && out[10] == 0xFF && out[11] == 0xFF;
+    }
+    return true;
+  }
+  return false;
+}
+
+static bool gid16_is_zero(const uint8_t g[16]) {
+  for (int i = 0; i < 16; ++i) {
+    if (g[i] != 0) return false;
+  }
+  return true;
+}
+
+static bool gid16_is_ipv4_mapped(const uint8_t g[16]) {
+  for (int i = 0; i < 10; ++i) {
+    if (g[i] != 0) return false;
+  }
+  return g[10] == 0xFF && g[11] == 0xFF;
+}
+
+static bool gid16_is_ipv6_link_local(const uint8_t g[16]) {
+  return g[0] == 0xFE && (g[1] & 0xC0) == 0x80;
+}
+
+int select_rocev2_gid_index_from_table(const std::vector<GidTableEntry> &entries,
+                                       const std::string &local_ip,
+                                       bool prefer_ipv6) {
+  uint8_t want[16] = {};
+  bool want_v4_mapped = false;
+  const bool has_want = parse_ip_to_gid16(local_ip, want, &want_v4_mapped);
+  const bool target_ipv6 = has_want ? !want_v4_mapped : prefer_ipv6;
+
+  int family_routable = -1;
+  int family_link_local = -1;
+  int any_routable_v2 = -1;
+  int any_v2 = -1;
+
+  for (const auto &e : entries) {
+    if (e.index < 0 || e.type != "RoCE v2") continue;
+    uint8_t g[16] = {};
+    if (!parse_ip_to_gid16(e.gid_text, g) || gid16_is_zero(g)) continue;
+
+    if (has_want && std::memcmp(g, want, 16) == 0) {
+      return e.index;  // Priority 1: Exact match with TCP socket's local IP!
+    }
+    const bool is_v4 = gid16_is_ipv4_mapped(g);
+    const bool is_ll = (!is_v4) && gid16_is_ipv6_link_local(g);
+
+    if (target_ipv6) {
+      if (!is_v4 && !is_ll && family_routable < 0) {
+        family_routable = e.index;
+      } else if (!is_v4 && is_ll && family_link_local < 0) {
+        family_link_local = e.index;
+      }
+    } else {
+      if (is_v4 && family_routable < 0) {
+        family_routable = e.index;
+      }
+    }
+    if (!is_ll && any_routable_v2 < 0) any_routable_v2 = e.index;
+    if (any_v2 < 0) any_v2 = e.index;
+  }
+
+  if (family_routable >= 0) return family_routable;
+  if (family_link_local >= 0) return family_link_local;
+  if (any_routable_v2 >= 0) return any_routable_v2;
+  return any_v2 >= 0 ? any_v2 : 0;
+}
+
+int find_rocev2_gid_index(const std::string &dev_name,
+                          const std::string &local_ip, bool prefer_ipv6,
+                          uint8_t port) {
   std::string base = "/sys/class/infiniband/" + dev_name + "/ports/" +
                      std::to_string(port);
-  int fallback_v2 = -1;
-  for (int idx = 0; idx < 32; ++idx) {
+  std::vector<GidTableEntry> entries;
+  entries.reserve(64);
+  for (int idx = 0; idx < 64; ++idx) {
     std::string type_s =
         read_text_file(base + "/gid_attrs/types/" + std::to_string(idx));
     if (type_s.empty()) continue;
-    std::string gid_s =
-        read_text_file(base + "/gids/" + std::to_string(idx));
-    if (gid_s.empty() ||
-        gid_s == "0000:0000:0000:0000:0000:0000:0000:0000") {
-      continue;
-    }
-    if (type_s == "RoCE v2") {
-      if (gid_s.rfind("0000:0000:0000:0000:0000:ffff:", 0) == 0) {
-        return idx;
+    std::string gid_s = read_text_file(base + "/gids/" + std::to_string(idx));
+    if (gid_s.empty()) continue;
+    entries.push_back(GidTableEntry{idx, std::move(type_s), std::move(gid_s)});
+  }
+  return select_rocev2_gid_index_from_table(entries, local_ip, prefer_ipv6);
+}
+
+int find_rocev2_gid_index_for_socket(const std::string &dev_name, int sock_fd,
+                                     uint8_t port, const uint8_t *peer_gid16) {
+  std::string local_ip;
+  bool prefer_ipv6 = false;
+  if (sock_fd >= 0) {
+    struct sockaddr_storage ss {};
+    socklen_t slen = sizeof(ss);
+    if (::getsockname(sock_fd, reinterpret_cast<struct sockaddr *>(&ss),
+                      &slen) == 0) {
+      char buf[INET6_ADDRSTRLEN] = {};
+      if (ss.ss_family == AF_INET) {
+        auto *s4 = reinterpret_cast<const struct sockaddr_in *>(&ss);
+        if (::inet_ntop(AF_INET, &s4->sin_addr, buf, sizeof(buf))) {
+          local_ip = buf;
+          prefer_ipv6 = false;
+        }
+      } else if (ss.ss_family == AF_INET6) {
+        auto *s6 = reinterpret_cast<const struct sockaddr_in6 *>(&ss);
+        if (::inet_ntop(AF_INET6, &s6->sin6_addr, buf, sizeof(buf))) {
+          local_ip = buf;
+          uint8_t tmp[16] = {};
+          bool v4m = false;
+          if (parse_ip_to_gid16(local_ip, tmp, &v4m)) {
+            prefer_ipv6 = !v4m;
+          } else {
+            prefer_ipv6 = true;
+          }
+        }
       }
-      if (fallback_v2 < 0) fallback_v2 = idx;
     }
   }
-  return fallback_v2 >= 0 ? fallback_v2 : 0;
+  if (peer_gid16 != nullptr && !gid16_is_zero(peer_gid16)) {
+    const bool peer_is_ipv6 = !gid16_is_ipv4_mapped(peer_gid16);
+    if (peer_is_ipv6 != prefer_ipv6) {
+      // Align address family with peer's GID on dual-stack hosts so QP RTR
+      // path always uses matching L3 family!
+      prefer_ipv6 = peer_is_ipv6;
+      local_ip.clear();
+    }
+  }
+  return find_rocev2_gid_index(dev_name, local_ip, prefer_ipv6, port);
+}
+
+int find_rocev2_ipv4_gid_index(const std::string &dev_name, uint8_t port) {
+  return find_rocev2_gid_index(dev_name, "", /*prefer_ipv6=*/false, port);
 }
 
 int detect_ibv_mtu_enum(const std::string &dev_name) {
@@ -262,6 +393,18 @@ void RdmaRcEndpoint::close() {
   }
   mr_bytes_ = 0;
   connected_ = false;
+}
+
+void RdmaRcEndpoint::fence_qp_to_error() {
+  ++qp_generation_;
+  ++fence_count_;
+  connected_ = false;
+  auto &ibv = IbvLoader::global();
+  if (qp_ && ibv.modify_qp) {
+    IbvQpAttr attr{};
+    attr.qp_state = kIbvQpsErr;
+    (void)ibv.modify_qp(qp_, &attr, kIbvQpState);
+  }
 }
 
 int RdmaRcEndpoint::init(const std::string &dev_name, size_t mr_bytes,
@@ -491,6 +634,7 @@ int RdmaRcEndpoint::connect(const RdmaQpWireInfo &peer, std::string *err_out) {
   }
 
   connected_ = true;
+  ++qp_generation_;
   return 0;
 }
 
@@ -578,6 +722,7 @@ int RdmaRcEndpoint::post_one_sided_sync_addr(uint32_t opcode, size_t local_off,
       for (int i = 0; i < n; ++i) {
         if (in_flight > 0) --in_flight;
         if (wcs[i].status != kIbvWcSuccess) {
+          fence_qp_to_error();
           if (err_out) {
             *err_out = "RDMA completion failed status=" +
                        std::to_string(wcs[i].status) +
@@ -589,6 +734,9 @@ int RdmaRcEndpoint::post_one_sided_sync_addr(uint32_t opcode, size_t local_off,
       continue;
     }
     if (std::chrono::steady_clock::now() >= deadline) {
+      // Fence QP to IBV_QPS_ERR before returning so an in-flight NIC DMA write
+      // cannot silently corrupt receive MR memory reused by subsequent ops.
+      fence_qp_to_error();
       if (err_out) *err_out = "RDMA CQ poll timed out";
       return -ETIMEDOUT;
     }

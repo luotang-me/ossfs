@@ -149,12 +149,78 @@ void WindowedTinyLfuPolicy::reset() {
   samples_ = 0;
 }
 
+SeqCutoffAdmissionPolicy::SeqCutoffAdmissionPolicy(Options opts) : opts_(opts) {
+  if (opts_.seq_cutoff_bytes == 0) opts_.seq_cutoff_bytes = 4ULL * 1024 * 1024;
+  if (opts_.max_tracked_streams < 64) opts_.max_tracked_streams = 64;
+}
+
+bool SeqCutoffAdmissionPolicy::should_admit(uint64_t /*key_hash*/,
+                                            double /*current_fill_ratio*/) {
+  accepted_.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+bool SeqCutoffAdmissionPolicy::should_admit_block(uint64_t path_hash,
+                                                  uint64_t block_index,
+                                                  uint64_t block_size,
+                                                  uint64_t /*key_hash*/,
+                                                  double /*current_fill_ratio*/) {
+  const uint64_t bsz = block_size > 0 ? block_size : 4096ULL;
+  uint64_t run_bytes = bsz;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = streams_.find(path_hash);
+    if (it == streams_.end()) {
+      while (streams_.size() >= opts_.max_tracked_streams && !lru_.empty()) {
+        uint64_t victim = lru_.back();
+        lru_.pop_back();
+        streams_.erase(victim);
+      }
+      lru_.push_front(path_hash);
+      StreamState st;
+      st.last_blk = block_index;
+      st.run_bytes = bsz;
+      st.lru_it = lru_.begin();
+      streams_[path_hash] = st;
+      run_bytes = bsz;
+    } else {
+      auto &st = it->second;
+      lru_.splice(lru_.begin(), lru_, st.lru_it);
+      if (block_index == st.last_blk + 1) {
+        st.run_bytes += bsz;
+      } else if (block_index != st.last_blk) {
+        st.run_bytes = bsz;
+      }
+      st.last_blk = block_index;
+      run_bytes = st.run_bytes;
+    }
+  }
+  if (run_bytes > opts_.seq_cutoff_bytes) {
+    rejected_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  accepted_.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+void SeqCutoffAdmissionPolicy::reset() {
+  std::lock_guard<std::mutex> lk(mu_);
+  lru_.clear();
+  streams_.clear();
+}
+
 std::unique_ptr<ICacheAdmissionPolicy> create_admission_policy(
-    AdmissionPolicyKind kind, double warmup_bypass_ratio) {
+    AdmissionPolicyKind kind, double warmup_bypass_ratio,
+    uint64_t seq_cutoff_bytes) {
   if (kind == AdmissionPolicyKind::kTinyLfu) {
     WindowedTinyLfuPolicy::Options opts;
     opts.warmup_bypass_ratio = warmup_bypass_ratio;
     return std::make_unique<WindowedTinyLfuPolicy>(opts);
+  }
+  if (kind == AdmissionPolicyKind::kSeqCutoff) {
+    SeqCutoffAdmissionPolicy::Options opts;
+    opts.seq_cutoff_bytes = seq_cutoff_bytes;
+    return std::make_unique<SeqCutoffAdmissionPolicy>(opts);
   }
   return std::make_unique<AlwaysAdmitPolicy>();
 }

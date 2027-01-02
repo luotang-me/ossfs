@@ -22,6 +22,7 @@
 #include <openssl/x509v3.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include <atomic>
 #include <chrono>
@@ -34,6 +35,11 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/rdma_rc_transport.h"
+#include "common/shm_metrics_aggregator.h"
+#include "common/virtual_archive.h"
+#include "fs/overlaybd/overlaybd_fuse_fs.h"
+#include "fs/overlaybd/overlaybd_reader.h"
 #include "fs/tiered_cache/cache_tier.h"
 #include "fs/tiered_cache/chain_builder.h"
 #include "fs/tiered_cache/shm_cache_engine.h"
@@ -1805,21 +1811,15 @@ TEST(TieredFileCacheTest,
   ASSERT_EQ(writer.put_block(khot, hot_v1.data(), hot_v1.size()), 0);
 
   std::atomic<bool> stop{false};
+  std::atomic<int> readers_ready{0};
   std::atomic<uint64_t> bad_reads{0};
   std::atomic<uint64_t> good_reads{0};
-
-  std::thread wthread([&]() {
-    for (int iter = 0; iter < 60; ++iter) {
-      const std::string &src = (iter % 2 == 0) ? hot_v1 : hot_v2;
-      (void)writer.put_block(khot, src.data(), src.size());
-    }
-    stop.store(true, std::memory_order_release);
-  });
 
   std::vector<std::thread> rthreads;
   for (int r = 0; r < 4; ++r) {
     rthreads.emplace_back([&]() {
       std::string buf(kBs, '\0');
+      readers_ready.fetch_add(1, std::memory_order_release);
       while (!stop.load(std::memory_order_acquire)) {
         ssize_t n = reader.read_block(khot, 0, buf.data(), buf.size(), nullptr);
         if (n == static_cast<ssize_t>(kBs)) {
@@ -1832,6 +1832,21 @@ TEST(TieredFileCacheTest,
       }
     });
   }
+
+  std::thread wthread([&]() {
+    while (readers_ready.load(std::memory_order_acquire) < 4) {
+      std::this_thread::yield();
+    }
+    for (int iter = 0;
+         iter < 60 ||
+         (good_reads.load(std::memory_order_relaxed) == 0 && iter < 2000);
+         ++iter) {
+      const std::string &src = (iter % 2 == 0) ? hot_v1 : hot_v2;
+      (void)writer.put_block(khot, src.data(), src.size());
+      if (iter >= 60) std::this_thread::yield();
+    }
+    stop.store(true, std::memory_order_release);
+  });
   wthread.join();
   for (auto &t : rthreads) t.join();
   EXPECT_EQ(bad_reads.load(), 0u);
@@ -3058,6 +3073,1942 @@ TEST(TieredFileCacheTest,
   EXPECT_EQ(served.load(), static_cast<uint64_t>(kClients * 4));
   clients.clear();
   srv.stop();
+}
+
+TEST(TieredFileCacheTest,
+     SlowNodeHardening_PerPeerSurgicalEjection_NoGlobalCollateralBypass) {
+  constexpr uint64_t kBs = 32 * 1024;
+  const std::string data_slow = make_pattern(kBs, 0x71);
+  const std::string data_fast = make_pattern(kBs, 0x72);
+
+  auto remote = std::make_shared<InMemoryRemoteTier>();
+  remote->put_object("/slow_file.bin", "v1", data_slow);
+  remote->put_object("/fast_file.bin", "v1", data_fast);
+
+  P2pRootServer::Options ropts;
+  ropts.listen_addr = "127.0.0.1:0";
+  ropts.block_size = kBs;
+  ropts.enable_shm = true;
+  ropts.enable_ssd = false;
+  ropts.shm_opts.backend = ShmFileCache::BackendKind::kDramAnon;
+  ropts.shm_opts.max_bytes = 512 * 1024;
+  ropts.shm_opts.segment_bytes = 256 * 1024;
+  ropts.shm_opts.slab_bytes = 128 * 1024;
+  ropts.shm_opts.num_shards = 2;
+  ropts.shm_opts.min_free_shm_bytes = 0;
+  ropts.idle_agent_prune_sec = 0;
+  P2pRootServer root(ropts, remote);
+  ASSERT_EQ(root.start(), 0);
+
+  auto hex32 = [](uint32_t v) {
+    char b[16];
+    std::snprintf(b, sizeof(b), "%08x", v);
+    return std::string(b);
+  };
+  std::atomic<uint32_t> slow_hits{0};
+  std::atomic<uint32_t> fast_hits{0};
+
+  // Gray-slow peer Agent: returns 200 OK (no error/timeout) after 65 ms.
+  P2pHttpServer slow_peer(
+      "127.0.0.1:0",
+      [&](const P2pHttpRequest & /*req*/, P2pHttpResponse *resp) {
+        slow_hits.fetch_add(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(65));
+        resp->status = 200;
+        resp->status_text = "OK";
+        resp->headers["X-Ossfs2-P2P-Role"] = "agent";
+        resp->headers["X-Ossfs2-P2P-ETag"] = "v1";
+        resp->headers["X-Ossfs2-P2P-CRC32C"] =
+            hex32(tiered_crc32c(data_slow.data(), data_slow.size()));
+        resp->body = data_slow;
+      },
+      2);
+  ASSERT_EQ(slow_peer.start(), 0);
+
+  // Healthy sibling peer Agent: returns 200 OK instantaneously.
+  P2pHttpServer fast_peer(
+      "127.0.0.1:0",
+      [&](const P2pHttpRequest & /*req*/, P2pHttpResponse *resp) {
+        fast_hits.fetch_add(1);
+        resp->status = 200;
+        resp->status_text = "OK";
+        resp->headers["X-Ossfs2-P2P-Role"] = "agent";
+        resp->headers["X-Ossfs2-P2P-ETag"] = "v1";
+        resp->headers["X-Ossfs2-P2P-CRC32C"] =
+            hex32(tiered_crc32c(data_fast.data(), data_fast.size()));
+        resp->body = data_fast;
+      },
+      2);
+  ASSERT_EQ(fast_peer.start(), 0);
+
+  P2pAgentTier::Options aopts;
+  aopts.root_addrs = {root.bound_addr()};
+  aopts.timeout_ms = 2000;
+  aopts.peer_soft_timeout_ms = 400;
+  aopts.peer_hedge_delay_ms = 0;  // Isolate pure gray-slow 200 OK ejection.
+  aopts.bypass_slow_ms = 30;
+  aopts.peer_slow_consecutive_eject = 2;
+  aopts.blacklist_ttl_sec = 30;
+  P2pAgentTier agent(aopts);
+
+  TierCacheKey k_slow{"s3:b", "/slow_file.bin", "v1", kBs, kBs, 0};
+  TierCacheKey k_fast{"s3:b", "/fast_file.bin", "v1", kBs, kBs, 0};
+  agent.connection_tracer().set(k_slow.file_key(), slow_peer.bound_addr());
+  agent.connection_tracer().set(k_fast.file_key(), fast_peer.bound_addr());
+
+  std::string out(kBs, '\0');
+  ASSERT_EQ(agent.read_block(k_slow, 0, out.data(), out.size(), nullptr),
+            static_cast<ssize_t>(kBs));
+  EXPECT_EQ(out, data_slow);
+  ASSERT_EQ(agent.read_block(k_slow, 0, out.data(), out.size(), nullptr),
+            static_cast<ssize_t>(kBs));
+  EXPECT_EQ(out, data_slow);
+
+  EXPECT_GE(agent.slow_peer_ejections(), 1u);
+  EXPECT_TRUE(agent.blacklist().contains(slow_peer.bound_addr()));
+  EXPECT_FALSE(agent.blacklist().contains(fast_peer.bound_addr()));
+  EXPECT_FALSE(agent.global_bypass_active());
+  std::string pinned;
+  EXPECT_FALSE(agent.connection_tracer().get(k_slow.file_key(), &pinned));
+
+  // Healthy sibling peer is completely unaffected (no collateral global bypass).
+  const uint32_t fast_before = fast_hits.load();
+  ASSERT_EQ(agent.read_block(k_fast, 0, out.data(), out.size(), nullptr),
+            static_cast<ssize_t>(kBs));
+  EXPECT_EQ(out, data_fast);
+  EXPECT_EQ(fast_hits.load(), fast_before + 1);
+
+  // Next read of k_slow bypasses slow_peer and goes cleanly to healthy Root!
+  const uint32_t slow_before = slow_hits.load();
+  const uint64_t root_before = agent.root_served_hits();
+  ASSERT_EQ(agent.read_block(k_slow, 0, out.data(), out.size(), nullptr),
+            static_cast<ssize_t>(kBs));
+  EXPECT_EQ(out, data_slow);
+  EXPECT_EQ(slow_hits.load(), slow_before);
+  EXPECT_EQ(agent.root_served_hits(), root_before + 1);
+
+  fast_peer.stop();
+  slow_peer.stop();
+  root.stop();
+}
+
+TEST(TieredFileCacheTest,
+     SlowNodeHardening_HedgedReadToRoot_CutsTailAndPenalizesSlowPeer) {
+  constexpr uint64_t kBs = 32 * 1024;
+  const std::string data = make_pattern(kBs, 0x83);
+  auto remote = std::make_shared<InMemoryRemoteTier>();
+  remote->put_object("/hedged.bin", "v1", data);
+
+  P2pRootServer::Options ropts;
+  ropts.listen_addr = "127.0.0.1:0";
+  ropts.block_size = kBs;
+  ropts.enable_shm = true;
+  ropts.enable_ssd = false;
+  ropts.shm_opts.backend = ShmFileCache::BackendKind::kDramAnon;
+  ropts.shm_opts.max_bytes = 512 * 1024;
+  ropts.shm_opts.segment_bytes = 256 * 1024;
+  ropts.shm_opts.slab_bytes = 128 * 1024;
+  ropts.shm_opts.num_shards = 2;
+  ropts.shm_opts.min_free_shm_bytes = 0;
+  ropts.idle_agent_prune_sec = 0;
+  P2pRootServer root(ropts, remote);
+  ASSERT_EQ(root.start(), 0);
+
+  // Stalled peer Agent sleeping 320 ms before replying.
+  P2pHttpServer stalled_peer(
+      "127.0.0.1:0",
+      [&](const P2pHttpRequest & /*req*/, P2pHttpResponse *resp) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(320));
+        resp->status = 200;
+        resp->status_text = "OK";
+        resp->headers["X-Ossfs2-P2P-Role"] = "agent";
+        resp->headers["X-Ossfs2-P2P-ETag"] = "v1";
+        resp->body = data;
+      },
+      2);
+  ASSERT_EQ(stalled_peer.start(), 0);
+
+  P2pAgentTier::Options aopts;
+  aopts.root_addrs = {root.bound_addr()};
+  aopts.timeout_ms = 2000;
+  aopts.peer_soft_timeout_ms = 500;
+  aopts.peer_hedge_delay_ms = 40;  // Fire parallel Root hedge after 40 ms!
+  aopts.bypass_slow_ms = 35;
+  aopts.peer_slow_consecutive_eject = 2;
+  aopts.blacklist_ttl_sec = 30;
+  P2pAgentTier agent(aopts);
+
+  TierCacheKey k{"s3:h", "/hedged.bin", "v1", kBs, kBs, 0};
+  agent.connection_tracer().set(k.file_key(), stalled_peer.bound_addr());
+
+  std::string out(kBs, '\0');
+  auto t0 = std::chrono::steady_clock::now();
+  ASSERT_EQ(agent.read_block(k, 0, out.data(), out.size(), nullptr),
+            static_cast<ssize_t>(kBs));
+  auto el_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+  EXPECT_EQ(out, data);
+  EXPECT_LT(el_ms, 240);  // Hedge won via Root far faster than 320 ms stall!
+  EXPECT_GE(agent.hedged_reads(), 1u);
+  EXPECT_GE(agent.hedged_wins(), 1u);
+  EXPECT_FALSE(agent.global_bypass_active());
+
+  // Re-pin to simulate 2nd strike -> stalled_peer gets surgically ejected!
+  agent.connection_tracer().set(k.file_key(), stalled_peer.bound_addr());
+  ASSERT_EQ(agent.read_block(k, 0, out.data(), out.size(), nullptr),
+            static_cast<ssize_t>(kBs));
+  EXPECT_EQ(out, data);
+  EXPECT_GE(agent.slow_peer_ejections(), 1u);
+  EXPECT_TRUE(agent.blacklist().contains(stalled_peer.bound_addr()));
+
+  stalled_peer.stop();
+  root.stop();
+}
+
+TEST(TieredFileCacheTest,
+     SlowNodeHardening_HealthAwareTreeRouting_And_MultiRootSlowFailover) {
+  // Part A: Root TreeManager avoids slow/busy Agents reported via heartbeat!
+  P2pTreeManager::Options topts;
+  topts.max_direct_children = 2;
+  topts.max_agent_children = 4;
+  topts.slow_parent_latency_us = 100000;  // 100 ms degraded threshold
+  P2pTreeManager tm(topts);
+
+  auto d1 = tm.route_request("s3:b:/f#v1", "10.0.0.1:19701", {});
+  auto d2 = tm.route_request("s3:b:/f#v1", "10.0.0.2:19701", {});
+  EXPECT_FALSE(d1.redirect);
+  EXPECT_FALSE(d2.redirect);
+
+  // Mark 10.0.0.1 slow (150 ms) + busy (15/16), 10.0.0.2 fast (1 ms, 1/16).
+  P2pTreeManager::AgentHealth slow_h{15, 16, 150000, 0};
+  P2pTreeManager::AgentHealth fast_h{1, 16, 1000, 0};
+  tm.record_heartbeat("10.0.0.1:19701", slow_h);
+  tm.record_heartbeat("10.0.0.2:19701", fast_h);
+
+  auto d3 = tm.route_request("s3:b:/f#v1", "10.0.0.3:19701", {});
+  EXPECT_TRUE(d3.redirect);
+  EXPECT_EQ(d3.redirect_to, "10.0.0.2:19701");
+  EXPECT_GE(tm.slow_parent_skips(), 1u);
+
+  // Mark ALL existing parents severely slow (>= 2x = 200 ms) -> Root serves
+  // directly rather than cascading behind severely slow parents!
+  P2pTreeManager::AgentHealth severe_h{16, 16, 350000, 0};
+  tm.record_heartbeat("10.0.0.1:19701", severe_h);
+  tm.record_heartbeat("10.0.0.2:19701", severe_h);
+  tm.record_heartbeat("10.0.0.3:19701", severe_h);
+  auto d4 = tm.route_request("s3:b:/f#v1", "10.0.0.4:19701", {});
+  EXPECT_FALSE(d4.redirect);
+
+  // Part B: RootFsClientTier multi-Root gray-slow surgical failover!
+  constexpr uint64_t kBs = 32 * 1024;
+  const std::string data = make_pattern(kBs, 0x94);
+  std::atomic<uint32_t> r_slow_hits{0};
+  std::atomic<uint32_t> r_fast_hits{0};
+
+  P2pHttpServer slow_root(
+      "127.0.0.1:0",
+      [&](const P2pHttpRequest & /*req*/, P2pHttpResponse *resp) {
+        r_slow_hits.fetch_add(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(65));
+        resp->status = 200;
+        resp->status_text = "OK";
+        resp->headers["X-Ossfs2-P2P-Role"] = "root";
+        resp->headers["X-Ossfs2-P2P-ETag"] = "v1";
+        resp->body = data;
+      },
+      2);
+  ASSERT_EQ(slow_root.start(), 0);
+
+  P2pHttpServer fast_root(
+      "127.0.0.1:0",
+      [&](const P2pHttpRequest & /*req*/, P2pHttpResponse *resp) {
+        r_fast_hits.fetch_add(1);
+        resp->status = 200;
+        resp->status_text = "OK";
+        resp->headers["X-Ossfs2-P2P-Role"] = "root";
+        resp->headers["X-Ossfs2-P2P-ETag"] = "v1";
+        resp->body = data;
+      },
+      2);
+  ASSERT_EQ(fast_root.start(), 0);
+
+  RootFsClientTier::Options rcopts;
+  rcopts.root_addrs = {slow_root.bound_addr(), fast_root.bound_addr()};
+  rcopts.timeout_ms = 2000;
+  rcopts.bypass_slow_ms = 30;
+  rcopts.root_slow_consecutive_eject = 2;
+  rcopts.blacklist_ttl_sec = 30;
+  RootFsClientTier rclient(rcopts);
+
+  // Pick a path whose HRW primary Root is slow_root.
+  TierCacheKey k{"s3:mr", "/p0", "v1", kBs, kBs, 0};
+  for (int i = 0; i < 64; ++i) {
+    k.path = "/mr_probe_" + std::to_string(i);
+    auto ranked = rclient.root_selector().rank_roots(k.file_key(), k.path);
+    if (!ranked.empty() && ranked.front() == slow_root.bound_addr()) break;
+  }
+  ASSERT_EQ(rclient.root_selector().rank_roots(k.file_key(), k.path).front(),
+            slow_root.bound_addr());
+
+  std::string out(kBs, '\0');
+  ASSERT_EQ(rclient.read_block(k, 0, out.data(), out.size(), nullptr),
+            static_cast<ssize_t>(kBs));
+  ASSERT_EQ(rclient.read_block(k, 0, out.data(), out.size(), nullptr),
+            static_cast<ssize_t>(kBs));
+  EXPECT_GE(rclient.slow_root_ejections(), 1u);
+  EXPECT_TRUE(rclient.blacklist().contains(slow_root.bound_addr()));
+  EXPECT_FALSE(rclient.global_bypass_active());
+
+  // Next read fails over cleanly to fast_root!
+  const uint32_t slow_before = r_slow_hits.load();
+  const uint32_t fast_before = r_fast_hits.load();
+  ASSERT_EQ(rclient.read_block(k, 0, out.data(), out.size(), nullptr),
+            static_cast<ssize_t>(kBs));
+  EXPECT_EQ(out, data);
+  EXPECT_EQ(r_slow_hits.load(), slow_before);
+  EXPECT_EQ(r_fast_hits.load(), fast_before + 1);
+
+  fast_root.stop();
+  slow_root.stop();
+}
+
+// ==================== P0 / P1 / P2 Optimization Tests ====================
+
+TEST(TieredFileCacheTest,
+     P0_IPv6_RoCEv2_GidAutoSelection_MatchesFamilyAndSkipsLinkLocal) {
+  std::vector<OssFileSystem::rdma::GidTableEntry> tbl = {
+      {0, "IB/RoCE v1", "fe80:0000:0000:0000:0202:c9ff:fe00:0001"},
+      {1, "RoCE v2", "fe80:0000:0000:0000:0202:c9ff:fe00:0001"},
+      {2, "RoCE v2", "0000:0000:0000:0000:0000:ffff:0a00:0005"},
+      {3, "RoCE v2", "fdbd:dc03:0009:0174:0000:0000:0000:0051"},
+      {4, "RoCE v2", "fdbd:dc03:0009:0174:0000:0000:0000:0052"},
+  };
+
+  // 1. Exact IPv6 local IP match picks GID 4 (not IPv4 GID 2 or fe80 GID 1).
+  EXPECT_EQ(OssFileSystem::rdma::select_rocev2_gid_index_from_table(
+                tbl, "fdbd:dc03:9:174::52", /*prefer_ipv6=*/true),
+            4);
+  // 2. IPv6 family preference without exact match skips fe80:: link-local (1)
+  //    and selects routable IPv6 RoCEv2 GID (3).
+  EXPECT_EQ(OssFileSystem::rdma::select_rocev2_gid_index_from_table(
+                tbl, "", /*prefer_ipv6=*/true),
+            3);
+  // 3. Exact IPv4 local IP match picks IPv4-mapped RoCEv2 GID 2.
+  EXPECT_EQ(OssFileSystem::rdma::select_rocev2_gid_index_from_table(
+                tbl, "10.0.0.5", /*prefer_ipv6=*/false),
+            2);
+  // 4. Link-local-only table still resolves cleanly to RoCEv2 fe80:: GID 1.
+  std::vector<OssFileSystem::rdma::GidTableEntry> ll_only = {tbl[0], tbl[1]};
+  EXPECT_EQ(OssFileSystem::rdma::select_rocev2_gid_index_from_table(
+                ll_only, "", /*prefer_ipv6=*/true),
+            1);
+}
+
+TEST(TieredFileCacheTest,
+     P0_LargeFile_StripeHrwRootRouting_SpreadsAcrossRootsAndFansOutInvalidation) {
+  constexpr uint64_t kBs = 32 * 1024;
+  constexpr uint64_t kStripeBytes = 2 * kBs;  // 64 KiB stripe
+  constexpr uint64_t kThreshold = 4 * kBs;    // 128 KiB threshold
+  constexpr size_t kNumStripes = 18;
+  constexpr size_t kNumBlocks = kNumStripes * 2;
+  const uint64_t file_size = kNumBlocks * kBs;
+
+  // Verify make_stripe_routing_key threshold behavior:
+  TierCacheKey small_k{"s3:st", "/small.bin", "v1", 2 * kBs, kBs, 0};
+  EXPECT_EQ(make_stripe_routing_key(small_k, kStripeBytes, kThreshold),
+            small_k.file_key());
+  TierCacheKey big_k0{"s3:st", "/huge.bin", "v1", file_size, kBs, 0};
+  TierCacheKey big_k1{"s3:st", "/huge.bin", "v1", file_size, kBs, 1};
+  TierCacheKey big_k2{"s3:st", "/huge.bin", "v1", file_size, kBs, 2};
+  EXPECT_EQ(make_stripe_routing_key(big_k0, kStripeBytes, kThreshold),
+            big_k0.file_key() + "#s0");
+  EXPECT_EQ(make_stripe_routing_key(big_k1, kStripeBytes, kThreshold),
+            big_k0.file_key() + "#s0");  // same stripe!
+  EXPECT_EQ(make_stripe_routing_key(big_k2, kStripeBytes, kThreshold),
+            big_k0.file_key() + "#s1");  // next stripe!
+
+  // Spin up 3 independent Root servers backed by shared in-memory remote:
+  auto remote = std::make_shared<InMemoryRemoteTier>();
+  std::string full(file_size, '\0');
+  for (size_t b = 0; b < kNumBlocks; ++b) {
+    std::string blk = make_pattern(kBs, static_cast<uint8_t>(0x20 + b));
+    std::memcpy(full.data() + b * kBs, blk.data(), kBs);
+  }
+  remote->put_object("/huge.bin", "v1", full);
+
+  auto make_root = [&]() {
+    P2pRootServer::Options ropts;
+    ropts.listen_addr = "127.0.0.1:0";
+    ropts.block_size = kBs;
+    ropts.enable_shm = true;
+    ropts.enable_ssd = false;
+    ropts.shm_opts.backend = ShmFileCache::BackendKind::kDramAnon;
+    ropts.shm_opts.max_bytes = 2 * 1024 * 1024;
+    ropts.shm_opts.segment_bytes = 1024 * 1024;
+    ropts.shm_opts.slab_bytes = 256 * 1024;
+    ropts.shm_opts.num_shards = 2;
+    ropts.shm_opts.min_free_shm_bytes = 0;
+    ropts.idle_agent_prune_sec = 0;
+    ropts.root_stripe_bytes = kStripeBytes;
+    ropts.root_stripe_threshold_bytes = kThreshold;
+    return std::make_unique<P2pRootServer>(ropts, remote);
+  };
+  auto r1 = make_root();
+  auto r2 = make_root();
+  auto r3 = make_root();
+  ASSERT_EQ(r1->start(), 0);
+  ASSERT_EQ(r2->start(), 0);
+  ASSERT_EQ(r3->start(), 0);
+
+  RootFsClientTier::Options rcopts;
+  rcopts.root_addrs = {r1->bound_addr(), r2->bound_addr(), r3->bound_addr()};
+  rcopts.root_stripe_bytes = kStripeBytes;
+  rcopts.root_stripe_threshold_bytes = kThreshold;
+  rcopts.timeout_ms = 2000;
+  RootFsClientTier client(rcopts);
+
+  // Read the first block of every stripe -> must spread across ALL 3 Roots!
+  for (size_t s = 0; s < kNumStripes; ++s) {
+    const uint64_t bidx = s * 2;
+    TierCacheKey bk{"s3:st", "/huge.bin", "v1", file_size, kBs, bidx};
+    std::string got(kBs, '\0');
+    ASSERT_EQ(client.read_block(bk, 0, got.data(), got.size(), nullptr),
+              static_cast<ssize_t>(kBs));
+    EXPECT_EQ(std::memcmp(got.data(), full.data() + bidx * kBs, kBs), 0);
+  }
+  EXPECT_GT(r1->served_block_requests(), 0u);
+  EXPECT_GT(r2->served_block_requests(), 0u);
+  EXPECT_GT(r3->served_block_requests(), 0u);
+  EXPECT_EQ(r1->served_block_requests() + r2->served_block_requests() +
+                r3->served_block_requests(),
+            kNumStripes);
+
+  // Invalidation must fan out to ALL 3 Roots so none retains stale stripes!
+  client.invalidate_file("s3:st", "/huge.bin", "v1");
+  for (size_t s = 0; s < kNumStripes; ++s) {
+    TierCacheKey bk{"s3:st", "/huge.bin", "v1", file_size, kBs, s * 2};
+    EXPECT_FALSE(r1->shm_cache()->contains_block(bk));
+    EXPECT_FALSE(r2->shm_cache()->contains_block(bk));
+    EXPECT_FALSE(r3->shm_cache()->contains_block(bk));
+  }
+
+  r1->stop();
+  r2->stop();
+  r3->stop();
+}
+
+TEST(TieredFileCacheTest,
+     P1_BatchHedgedRead_And_RootProactiveSlowSubtreeRebalancePush) {
+  constexpr uint64_t kBs = 32 * 1024;
+  constexpr size_t kNumBlks = 4;
+  auto remote = std::make_shared<InMemoryRemoteTier>();
+  std::string full(kNumBlks * kBs, '\0');
+  for (size_t i = 0; i < kNumBlks; ++i) {
+    std::string p = make_pattern(kBs, static_cast<uint8_t>(0x60 + i));
+    std::memcpy(full.data() + i * kBs, p.data(), kBs);
+  }
+  remote->put_object("/batch_hedge.bin", "v1", full);
+
+  P2pRootServer::Options ropts;
+  ropts.listen_addr = "127.0.0.1:0";
+  ropts.block_size = kBs;
+  ropts.enable_shm = true;
+  ropts.enable_ssd = false;
+  ropts.shm_opts.backend = ShmFileCache::BackendKind::kDramAnon;
+  ropts.shm_opts.max_bytes = 1024 * 1024;
+  ropts.shm_opts.segment_bytes = 512 * 1024;
+  ropts.shm_opts.slab_bytes = 128 * 1024;
+  ropts.shm_opts.num_shards = 2;
+  ropts.shm_opts.min_free_shm_bytes = 0;
+  ropts.tree_opts.max_direct_children = 1;
+  ropts.tree_opts.max_agent_children = 4;
+  ropts.tree_opts.slow_parent_latency_us = 100000;  // 100 ms; >=200ms triggers push!
+  ropts.idle_agent_prune_sec = 0;
+  P2pRootServer root(ropts, remote);
+  ASSERT_EQ(root.start(), 0);
+
+  // Part A: Batch RPC hedging cuts tail latency against stalled peer!
+  P2pHttpServer stalled_peer(
+      "127.0.0.1:0",
+      [&](const P2pHttpRequest & /*req*/, P2pHttpResponse *resp) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        resp->status = 500;
+        resp->status_text = "Slow";
+      },
+      2);
+  ASSERT_EQ(stalled_peer.start(), 0);
+
+  P2pAgentTier::Options aopts;
+  aopts.root_addrs = {root.bound_addr()};
+  aopts.listen_addr = "127.0.0.1:0";
+  aopts.timeout_ms = 2000;
+  aopts.peer_soft_timeout_ms = 500;
+  aopts.peer_hedge_delay_ms = 40;
+  aopts.bypass_slow_ms = 35;
+  aopts.peer_slow_consecutive_eject = 2;
+  P2pAgentTier child(aopts);
+  ASSERT_EQ(child.start_server(), 0);
+
+  TierCacheKey bk{"s3:bh", "/batch_hedge.bin", "v1", kNumBlks * kBs, kBs, 0};
+  child.connection_tracer().set(bk.file_key(), stalled_peer.bound_addr());
+
+  std::vector<std::string> blocks_out;
+  auto t0 = std::chrono::steady_clock::now();
+  ssize_t got_cnt =
+      child.read_blocks_batch(bk, 0, kNumBlks, &blocks_out, nullptr);
+  auto el_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+  ASSERT_EQ(got_cnt, static_cast<ssize_t>(kNumBlks));
+  ASSERT_EQ(blocks_out.size(), kNumBlks);
+  for (size_t i = 0; i < kNumBlks; ++i) {
+    EXPECT_EQ(std::memcmp(blocks_out[i].data(), full.data() + i * kBs, kBs), 0);
+  }
+  EXPECT_LT(el_ms, 230);  // Hedge via Root won well before 300ms peer stall!
+  EXPECT_GE(child.hedged_reads(), 1u);
+  EXPECT_GE(child.hedged_wins(), 1u);
+
+  // Part B: Root proactive slow-subtree rebalance push on severely degraded
+  // parent heartbeat!
+  const std::string slow_parent = "10.99.0.1:19701";
+  const std::string fkey = "s3:reb:/model.bin#v1";
+  auto d1 = root.tree_manager().route_request(fkey, slow_parent, {});
+  EXPECT_FALSE(d1.redirect);
+  auto d2 = root.tree_manager().route_request(fkey, child.bound_addr(), {});
+  EXPECT_TRUE(d2.redirect);
+  EXPECT_EQ(d2.redirect_to, slow_parent);
+
+  // Pin slow_parent in child's ConnectionTracer before the push arrives.
+  child.connection_tracer().set(fkey, slow_parent);
+  std::string traced;
+  EXPECT_TRUE(child.connection_tracer().get(fkey, &traced));
+  EXPECT_EQ(traced, slow_parent);
+
+  // Send severely degraded heartbeat (300ms >= 2*100ms) from slow_parent -> Root.
+  P2pHttpClient hb_cli;
+  std::vector<std::pair<std::string, std::string>> hdrs = {
+      {"X-Ossfs2-P2P-Client", slow_parent},
+      {"X-Ossfs2-P2P-Load", "15/16"},
+      {"X-Ossfs2-P2P-Latency-Us", "300000"},
+  };
+  P2pHttpResponse hb_resp;
+  ASSERT_EQ(hb_cli.send_request(root.bound_addr(), "POST", "/p2p/v1/heartbeat",
+                                hdrs, {}, &hb_resp, 1000),
+            0);
+  EXPECT_EQ(hb_resp.status, 200);
+
+  // Wait up to 1s for async fanout thread to push /p2p/v1/rebalance to child
+  // and record the completed send on Root.
+  for (int i = 0; i < 100 && (child.rebalance_pushes_received() == 0 ||
+                              root.rebalance_pushes_sent() == 0);
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_GE(root.rebalance_pushes_sent(), 1u);
+  EXPECT_GE(child.rebalance_pushes_received(), 1u);
+  // Child's ConnectionTracer entry for slow_parent was proactively purged!
+  traced.clear();
+  EXPECT_FALSE(child.connection_tracer().get(fkey, &traced));
+
+  child.stop_server();
+  stalled_peer.stop();
+  root.stop();
+}
+
+TEST(TieredFileCacheTest,
+     P1_LocalFsTier_L2SsdAdmissionFilter_And_BackpressureSkip) {
+  constexpr uint64_t kBs = 32 * 1024;
+  ScopedTempDir tmp("lfs_admit");
+
+  // Part A: 2-hit L2 SSD admission filter (ssd_admit_min_hits = 2).
+  ShmFileCache::Options mopts;
+  mopts.backend = ShmFileCache::BackendKind::kDramAnon;
+  mopts.max_bytes = 512 * 1024;
+  mopts.segment_bytes = 256 * 1024;
+  mopts.slab_bytes = 128 * 1024;
+  mopts.block_size = kBs;
+  mopts.num_shards = 2;
+  mopts.min_free_shm_bytes = 0;
+  auto shm = std::make_shared<ShmFileCache>(mopts);
+  ASSERT_EQ(shm->init(), 0);
+
+  LocalSsdTier::Options sopts;
+  sopts.dir = tmp.path + "/ssd_a";
+  sopts.max_bytes = 4 * 1024 * 1024;
+  sopts.block_size = kBs;
+  auto ssd = std::make_shared<LocalSsdTier>(sopts);
+  ASSERT_EQ(ssd->init(), 0);
+
+  LocalFsTier lfs(shm, ssd, /*promote_ssd_to_mem=*/true,
+                  /*demote_mem_to_ssd_on_evict=*/false, kBs,
+                  /*async_ssd_writeback=*/true,
+                  /*ssd_admit_min_hits=*/2,
+                  /*ssd_backpressure_high_watermark_pct=*/75);
+  ASSERT_EQ(lfs.init(), 0);
+
+  const std::string p0 = make_pattern(kBs, 0x31);
+  TierCacheKey k_cold{"s3:admit", "/scan.bin", "v1", 2 * kBs, kBs, 0};
+  // 1st put: lands in L1 SHM, skips L2 SSD (sketch count == 1 < 2).
+  ASSERT_EQ(lfs.put_block(k_cold, p0.data(), p0.size()), 0);
+  lfs.flush_async_ssd();
+  EXPECT_TRUE(shm->contains_block(k_cold));
+  EXPECT_FALSE(ssd->contains_block(k_cold));
+  EXPECT_EQ(lfs.ssd_admission_skips(), 1u);
+
+  // Reading k_cold bumps sketch count to 2 -> subsequent put admits into L2 SSD!
+  std::string out(kBs, '\0');
+  ASSERT_EQ(lfs.read_block(k_cold, 0, out.data(), out.size(), nullptr),
+            static_cast<ssize_t>(kBs));
+  EXPECT_EQ(out, p0);
+  ASSERT_EQ(lfs.put_block(k_cold, p0.data(), p0.size()), 0);
+  lfs.flush_async_ssd();
+  EXPECT_TRUE(ssd->contains_block(k_cold));
+
+  // Part B: Queue high-watermark backpressure skips 1-hit cold scan blocks
+  // when ssd_backpressure_high_watermark_pct == 0 (immediate watermark test).
+  lfs.set_ssd_admission_policy(/*min_hits=*/1,
+                               /*backpressure_high_watermark_pct=*/0);
+  TierCacheKey k_bp{"s3:admit", "/scan_bp.bin", "v1", kBs, kBs, 0};
+  ASSERT_EQ(lfs.put_block(k_bp, p0.data(), p0.size()), 0);
+  lfs.flush_async_ssd();
+  EXPECT_TRUE(shm->contains_block(k_bp));
+  EXPECT_FALSE(ssd->contains_block(k_bp));
+  EXPECT_GE(lfs.ssd_backpressure_skips(), 1u);
+
+  // Touch k_bp once (revisit -> sketch count >= 2) -> bypasses soft watermark!
+  ASSERT_EQ(lfs.read_block(k_bp, 0, out.data(), out.size(), nullptr),
+            static_cast<ssize_t>(kBs));
+  ASSERT_EQ(lfs.put_block(k_bp, p0.data(), p0.size()), 0);
+  lfs.flush_async_ssd();
+  EXPECT_TRUE(ssd->contains_block(k_bp));
+}
+
+TEST(TieredFileCacheTest,
+     P2_DualRegionEntropyProbe_AdaptiveWireCompression) {
+  constexpr size_t kLen = 128 * 1024;
+  // 1. Compressible payload -> kAuto compresses with >= 25% wire savings.
+  std::string compressible(kLen, 'A');
+  for (size_t i = 0; i < kLen; i += 64) {
+    compressible[i] = static_cast<char>('0' + (i / 64) % 10);
+  }
+  std::string wire;
+  auto used = p2p_wire_compress_adaptive(compressible.data(), compressible.size(),
+                                         P2pWireCompress::kAuto, "zstd, lz4",
+                                         &wire);
+  EXPECT_NE(used, P2pWireCompress::kOff);
+  EXPECT_LE(wire.size() * 100, compressible.size() * 75);
+
+  // 2. Mixed payload: 4 KiB all-zero header + high-entropy pseudo-random body
+  //    (simulates encrypted/safetensors/parquet block with zeroed header).
+  //    Dual-region entropy probe inspects both head AND mid 4 KiB and rejects
+  //    wasted CPU compression!
+  std::string mixed(kLen, '\0');
+  uint64_t rng = 0x9E3779B97F4A7C15ULL;
+  for (size_t i = 4096; i < kLen; ++i) {
+    rng ^= rng >> 12;
+    rng ^= rng << 25;
+    rng ^= rng >> 27;
+    mixed[i] = static_cast<char>((rng * 0x2545F4914F6CDD1DULL) >> 56);
+  }
+  wire.clear();
+  auto used_mixed = p2p_wire_compress_adaptive(
+      mixed.data(), mixed.size(), P2pWireCompress::kAuto, "zstd, lz4", &wire);
+  EXPECT_EQ(used_mixed, P2pWireCompress::kOff);
+}
+
+TEST(TieredFileCacheTest,
+     EicP2p_P0_RoutableAdvertiseAddr_PrefixGroups_FileDiscoveryAndBackup) {
+  // 1. Wildcard advertise_addr auto-detection via UDP route probe & env override.
+  EXPECT_TRUE(is_wildcard_host("0.0.0.0"));
+  EXPECT_TRUE(is_wildcard_host("::"));
+  EXPECT_FALSE(is_wildcard_host("10.0.0.5"));
+
+  EXPECT_EQ(resolve_routable_advertise_addr("10.1.2.3:19701", "0.0.0.0:19701",
+                                            {"127.0.0.1:19700"}),
+            "10.1.2.3:19701");
+  EXPECT_EQ(resolve_routable_advertise_addr("", "127.0.0.1:19701", {}),
+            "127.0.0.1:19701");
+  std::string probed = resolve_routable_advertise_addr(
+      "", "0.0.0.0:19701", {"127.0.0.1:19700"});
+  EXPECT_EQ(probed, "127.0.0.1:19701");
+
+  ::setenv("OSSFS2_P2P_ADVERTISE_IP", "10.88.77.66", 1);
+  EXPECT_EQ(resolve_routable_advertise_addr("", "0.0.0.0:19701", {}),
+            "10.88.77.66:19701");
+  ::setenv("OSSFS2_P2P_ADVERTISE_IP", "fd00::42", 1);
+  EXPECT_EQ(resolve_routable_advertise_addr("", "[::]:19701", {}),
+            "[fd00::42]:19701");
+  ::unsetenv("OSSFS2_P2P_ADVERTISE_IP");
+
+  // 2. Prefix-mux group parsing + wiring into P2pAgentTier::root_selector().
+  auto groups = parse_p2p_prefix_groups(
+      "/models/=10.0.0.1:19700,10.0.0.2:19700; /datasets/=10.0.0.9:19700");
+  ASSERT_EQ(groups.size(), 2u);
+  EXPECT_EQ(groups[0].first, "/models/");
+  EXPECT_EQ(groups[0].second.size(), 2u);
+  EXPECT_EQ(groups[1].first, "/datasets/");
+  EXPECT_EQ(groups[1].second[0], "10.0.0.9:19700");
+
+  // 3. Atomic .rootlist disk backup + file:<path> ConfigMap discovery +
+  //    RootFsClientTier backup fallback when DNS returns empty!
+  ScopedTempDir tmp("eic_p0_backup");
+  const std::string backup_path = tmp.path + "/roots.backup";
+  const std::string cfg_path = tmp.path + "/roots.yaml";
+  ASSERT_EQ(save_roots_backup_file(backup_path,
+                                   {"10.0.1.1:19700", "[fd00::1]:19700"}),
+            0);
+  auto loaded = load_roots_backup_file(backup_path);
+  ASSERT_EQ(loaded.size(), 2u);
+  EXPECT_EQ(loaded[0], "10.0.1.1:19700");
+  EXPECT_EQ(loaded[1], "[fd00::1]:19700");
+
+  // YAML list + comments parsed via resolve_p2p_roots_from_dns("file:...")
+  {
+    FILE *fp = std::fopen(cfg_path.c_str(), "w");
+    ASSERT_NE(fp, nullptr);
+    std::fputs("# K8s ConfigMap roots\n- 10.0.2.1:19700 # primary\n- 10.0.2.2:19700\n",
+               fp);
+    std::fclose(fp);
+  }
+  auto from_file = resolve_p2p_roots_from_dns("file:" + cfg_path);
+  ASSERT_EQ(from_file.size(), 2u);
+  EXPECT_EQ(from_file[0], "10.0.2.1:19700");
+  EXPECT_EQ(from_file[1], "10.0.2.2:19700");
+
+  // RootFsClientTier falls back to backup_file when DNS fails at startup, then
+  // refreshes dynamically via refresh_roots_from_dns()!
+  RootFsClientTier::Options ropts;
+  ropts.root_discovery_dns = "dns:nonexistent.invalid:19700";
+  ropts.root_discovery_interval_sec = 0;  // manual trigger in test
+  ropts.root_discovery_backup_file = backup_path;
+  ropts.root_prefix_groups = "/models/=10.9.9.9:19700";
+  RootFsClientTier rcli(ropts);
+  EXPECT_EQ(rcli.root_selector().roots().size(), 2u);
+  EXPECT_EQ(rcli.root_selector().select_root("k", {}, "/models/llama.bin"),
+            "10.9.9.9:19700");
+
+  rcli.set_dns_resolver_for_test(
+      [](std::string_view) { return std::vector<std::string>{"10.7.7.7:19700"}; });
+  ASSERT_EQ(rcli.refresh_roots_from_dns(), 1u);
+  EXPECT_EQ(rcli.root_selector().roots()[0], "10.7.7.7:19700");
+  EXPECT_EQ(load_roots_backup_file(backup_path)[0], "10.7.7.7:19700");
+}
+
+TEST(TieredFileCacheTest,
+     EicP2p_P0_SingleRootNoBlackhole_SelfExclude_And_TracerIsRoot) {
+  // 1. P2pRootSelector self-exclusion & all-blacklisted fallback.
+  P2pRootSelector sel({"10.0.0.1:19700", "10.0.0.2:19700"});
+  std::unordered_set<std::string> bl{"10.0.0.1:19700", "10.0.0.2:19700"};
+  EXPECT_TRUE(sel.select_root("k1", bl, {}, "", false).empty());
+  EXPECT_EQ(sel.select_root("k1", bl, {}, "10.0.0.1:19700", true),
+            "10.0.0.2:19700");
+
+  // 2. P2pConnectionTracer tracks is_root & clears striped prefix keys.
+  P2pConnectionTracer tracer(60);
+  tracer.set("s3:b:/big.bin#v1#s0", "10.0.0.1:19700", 0, /*is_root=*/true);
+  tracer.set("s3:b:/big.bin#v1#s1", "10.0.0.2:19701", 0, /*is_root=*/false);
+  tracer.set("s3:b:/other.bin#v1", "10.0.0.2:19701", 0, /*is_root=*/false);
+  std::string up;
+  bool is_root = false;
+  ASSERT_TRUE(tracer.get("s3:b:/big.bin#v1#s0", &up, &is_root));
+  EXPECT_TRUE(is_root);
+  ASSERT_TRUE(tracer.get("s3:b:/big.bin#v1#s1", &up, &is_root));
+  EXPECT_FALSE(is_root);
+  tracer.erase_file_prefix("s3:b:/big.bin#");
+  EXPECT_EQ(tracer.size(), 1u);
+  EXPECT_TRUE(tracer.get("s3:b:/other.bin#v1", &up));
+
+  // 3. Single-Root cluster: transient 500 error MUST NOT blackhole the sole
+  //    Root for 15s — immediate next request succeeds!
+  constexpr uint64_t kBs = 16 * 1024;
+  const std::string data = make_pattern(kBs, 0x5E);
+  std::atomic<int> calls{0};
+  P2pHttpServer flaky_sole_root(
+      "127.0.0.1:0",
+      [&](const P2pHttpRequest &, P2pHttpResponse *resp) {
+        if (calls.fetch_add(1) == 0) {
+          resp->status = 500;
+          resp->status_text = "Internal Server Error";
+          return;
+        }
+        resp->status = 200;
+        resp->status_text = "OK";
+        resp->headers["X-Ossfs2-P2P-Role"] = "root";
+        resp->headers["X-Ossfs2-P2P-ETag"] = "v1";
+        resp->body = data;
+      },
+      2);
+  ASSERT_EQ(flaky_sole_root.start(), 0);
+
+  P2pAgentTier::Options aopts;
+  aopts.root_addrs = {flaky_sole_root.bound_addr()};
+  aopts.max_retries = 0;  // fail first call cleanly
+  aopts.blacklist_ttl_sec = 60;
+  P2pAgentTier agent(aopts);
+
+  TierCacheKey k{"s3:b", "/sole.bin", "v1", kBs, kBs, 0};
+  std::string out(kBs, '\0');
+  EXPECT_EQ(agent.read_block(k, 0, out.data(), out.size(), nullptr), -ENOENT);
+  EXPECT_TRUE(agent.blacklist().active_list().empty());
+  // Second call immediately hits the sole Root and succeeds!
+  ASSERT_EQ(agent.read_block(k, 0, out.data(), out.size(), nullptr),
+            static_cast<ssize_t>(kBs));
+  EXPECT_EQ(out, data);
+  // Tracer recorded it with is_root == true!
+  bool traced_root = false;
+  ASSERT_TRUE(agent.connection_tracer().get(k.file_key(), &up, &traced_root));
+  EXPECT_TRUE(traced_root);
+
+  flaky_sole_root.stop();
+}
+
+TEST(TieredFileCacheTest,
+     EicP2p_P0_TreeReparentPreservesGrandchildren_DomainIsolation_And_StripedBatch) {
+  // 1. Subtree re-parenting preserves grandchildren instead of wiping them!
+  P2pTreeManager::Options topts;
+  topts.max_direct_children = 1;
+  topts.max_agent_children = 2;
+  P2pTreeManager tm(topts);
+
+  // Build Root -> A1 -> {A2, A3}, and A2 -> A4 (grandchild at depth 3).
+  EXPECT_FALSE(tm.route_request("fk", "A1", {}).redirect);
+  auto d2 = tm.route_request("fk", "A2", {});
+  EXPECT_TRUE(d2.redirect);
+  EXPECT_EQ(d2.redirect_to, "A1");
+  auto d3 = tm.route_request("fk", "A3", {});
+  EXPECT_TRUE(d3.redirect);
+  EXPECT_EQ(d3.redirect_to, "A1");
+  auto d4 = tm.route_request("fk", "A4", {});
+  EXPECT_TRUE(d4.redirect);
+  EXPECT_EQ(d4.assigned_depth, 3u);
+  const std::string a4_orig_parent = d4.redirect_to;  // A2 or A3
+
+  // Fail A1 -> A2 promoted to Root (depth 1), A3 re-parented under A2 (depth 2),
+  // AND A4 stays attached to its surviving parent (depth drops cleanly, NOT wiped)!
+  tm.report_node_failed("A1", "fk");
+  auto d2_after = tm.route_request("fk", "A2", {});
+  EXPECT_FALSE(d2_after.redirect);
+  EXPECT_EQ(d2_after.assigned_depth, 1u);
+
+  auto d3_after = tm.route_request("fk", "A3", {});
+  EXPECT_TRUE(d3_after.redirect);
+  EXPECT_EQ(d3_after.redirect_to, "A2");
+  EXPECT_EQ(d3_after.assigned_depth, 2u);
+
+  auto d4_after = tm.route_request("fk", "A4", {});
+  EXPECT_TRUE(d4_after.redirect);
+  EXPECT_EQ(d4_after.redirect_to, a4_orig_parent);
+
+  // 2. VPC / AZ Domain isolation: az-a agents never redirect to az-b agents!
+  P2pTreeManager::Options dopts;
+  dopts.max_direct_children = 1;
+  dopts.max_agent_children = 4;
+  P2pTreeManager dtm(dopts);
+  EXPECT_FALSE(dtm.route_request("f_dom", "a1", {}, "az-a").redirect);
+  auto da2 = dtm.route_request("f_dom", "a2", {}, "az-a");
+  EXPECT_TRUE(da2.redirect);
+  EXPECT_EQ(da2.redirect_to, "a1");
+  // First agent in az-b gets direct slot for az-b (NOT redirected to az-a's a1!).
+  auto db1 = dtm.route_request("f_dom", "b1", {}, "az-b");
+  EXPECT_FALSE(db1.redirect);
+  auto db2 = dtm.route_request("f_dom", "b2", {}, "az-b");
+  EXPECT_TRUE(db2.redirect);
+  EXPECT_EQ(db2.redirect_to, "b1");
+
+  // 3. Striped prefix invalidation clears all stripes even with empty version!
+  EXPECT_EQ(dtm.active_tree_count(), 1u);
+  dtm.route_request("s3:b:/giant#v1#s0", "a1", {});
+  dtm.route_request("s3:b:/giant#v1#s1", "a1", {});
+  EXPECT_EQ(dtm.active_tree_count(), 3u);
+  dtm.invalidate_file_prefix("s3:b:/giant#");
+  EXPECT_EQ(dtm.active_tree_count(), 1u);
+}
+
+struct P1MapRemoteTier {
+  struct Obj {
+    std::string version;
+    std::string data;
+  };
+  mutable std::mutex mu;
+  std::unordered_map<std::string, Obj> objs;
+
+  void put_object(const std::string &path, const std::string &ver,
+                  const std::string &data) {
+    std::lock_guard<std::mutex> lk(mu);
+    objs[path] = Obj{ver, data};
+  }
+
+  std::shared_ptr<CallbackRemoteOriginTier> as_tier() {
+    return std::make_shared<CallbackRemoteOriginTier>(
+        [this](const TierCacheKey &k, uint64_t off, void *dst, size_t len,
+               std::string *ver_out) -> ssize_t {
+          std::lock_guard<std::mutex> lk(mu);
+          auto it = objs.find(k.path);
+          if (it == objs.end()) return -ENOENT;
+          if (!k.version.empty() && k.version != it->second.version) {
+            return -ESTALE;
+          }
+          if (off >= it->second.data.size()) return 0;
+          const size_t n = std::min<size_t>(
+              len, it->second.data.size() - static_cast<size_t>(off));
+          std::memcpy(dst, it->second.data.data() + off, n);
+          if (ver_out) *ver_out = it->second.version;
+          return static_cast<ssize_t>(n);
+        },
+        [this](std::string_view /*scope*/, std::string_view path,
+               uint64_t *sz_out, std::string *ver_out) -> int {
+          std::lock_guard<std::mutex> lk(mu);
+          auto it = objs.find(std::string(path));
+          if (it == objs.end()) return -ENOENT;
+          if (sz_out) *sz_out = it->second.data.size();
+          if (ver_out) *ver_out = it->second.version;
+          return 0;
+        },
+        "p1_map_remote");
+  }
+};
+
+TEST(TieredFileCacheTest,
+     EicP2p_P1_EgressThrottle_ScopeBreaker_And_InboundBusyFallback) {
+  // 1. P2pScopeBreaker prefix + regex hard shutoff & rate cap + live hot-reload.
+  P2pScopeBreaker brk("/models/=250;^/blocked/.*=0;re:^tenantA:/throttled/=80");
+  EXPECT_EQ(brk.rule_count(), 3u);
+  uint64_t cap = 0;
+  EXPECT_TRUE(brk.evaluate("s3:b", "/models/llama.bin", &cap));
+  EXPECT_EQ(cap, 250u);
+  EXPECT_FALSE(brk.evaluate("s3:b", "/blocked/secret.bin", &cap));
+  EXPECT_GE(brk.blocked_requests(), 1u);
+  EXPECT_TRUE(brk.evaluate("tenantA", "/throttled/part0", &cap));
+  EXPECT_EQ(cap, 80u);
+  EXPECT_TRUE(brk.evaluate("s3:b", "/normal/file.bin", &cap));
+  EXPECT_EQ(cap, 0u);
+
+  // 2. Live Root server with scope_breaker + egress limiter (exempt_loopback=false).
+  P1MapRemoteTier remote_map;
+  std::string payload(262144, 'E');
+  remote_map.put_object("/blocked/x.bin", "v1", payload);
+  remote_map.put_object("/ok/data.bin", "v1", payload);
+  auto remote = remote_map.as_tier();
+
+  P2pRootServer::Options ropts;
+  ropts.listen_addr = "127.0.0.1:0";
+  ropts.block_size = 262144;
+  ropts.enable_shm = true;
+  ropts.shm_opts.backend = ShmFileCache::BackendKind::kDramAnon;
+  ropts.shm_opts.max_bytes = 4ULL * 1024 * 1024;
+  ropts.shm_opts.block_size = 262144;
+  ropts.enable_ssd = false;
+  ropts.wire_compress = P2pWireCompress::kOff;
+  ropts.scope_breaker_rules = "^/blocked/.*=0";
+  ropts.egress_limit_mbps = 4;  // 4 MB/s cap for deterministic throttle test
+  ropts.egress_exempt_loopback = false;
+
+  P2pRootServer root(ropts, remote);
+  ASSERT_EQ(root.start(), 0);
+
+  P2pHttpClient cli(3000);
+  {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(
+                  root.bound_addr(), "GET",
+                  "/p2p/v1/block?scope=s3:b&path=%2Fblocked%2Fx.bin&ver=v1&"
+                  "size=262144&bs=262144&blk=0&off=0&len=262144",
+                  {{"X-Ossfs2-P2P-Direct", "1"}}, {}, &resp),
+              0);
+    EXPECT_EQ(resp.status, 503);
+    EXPECT_EQ(resp.header("x-ossfs2-p2p-breaker"), "blocked");
+    EXPECT_GE(root.breaker_blocked(), 1u);
+  }
+  // Hot-clear breaker via admin endpoint and fetch /blocked/x.bin cleanly!
+  {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(root.bound_addr(), "POST",
+                               "/p2p/v1/admin/breaker?rules=", {}, {}, &resp),
+              0);
+    EXPECT_EQ(resp.status, 200);
+  }
+  // Fetch multiple 256 KiB blocks to exhaust initial burst & trigger egress throttle.
+  for (int i = 0; i < 3; ++i) {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(
+                  root.bound_addr(), "GET",
+                  "/p2p/v1/block?scope=s3:b&path=%2Fblocked%2Fx.bin&ver=v1&"
+                  "size=262144&bs=262144&blk=0&off=0&len=262144",
+                  {{"X-Ossfs2-P2P-Direct", "1"}}, {}, &resp),
+              0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.body.size(), payload.size());
+  }
+  EXPECT_GT(root.egress_throttled_bytes(), 0u);
+  root.set_egress_limit_mbps(0, true);
+
+  // 3. Transient 503 BUSY without redirect on peer Agent falls back to Root
+  //    WITHOUT blacklisting the peer!
+  P2pHttpServer busy_peer(
+      "127.0.0.1:0",
+      [](const P2pHttpRequest & /*req*/, P2pHttpResponse *resp) {
+        resp->status = 503;
+        resp->status_text = "Service Unavailable";
+        resp->headers["X-Ossfs2-P2P-Role"] = "agent";
+        resp->headers["X-Ossfs2-P2P-Status"] = "BUSY";
+      },
+      2);
+  ASSERT_EQ(busy_peer.start(), 0);
+
+  P2pAgentTier::Options aopts;
+  aopts.root_addrs = {root.bound_addr()};
+  aopts.wire_compress = P2pWireCompress::kOff;
+  aopts.retry_base_backoff_ms = 0;
+  P2pAgentTier agent(aopts);
+
+  TierCacheKey k;
+  k.scope = "s3:b";
+  k.path = "/ok/data.bin";
+  k.version = "v1";
+  k.file_size = payload.size();
+  k.block_size = payload.size();
+  k.block_index = 0;
+  const std::string fkey = make_stripe_routing_key(
+      k, aopts.root_stripe_bytes, aopts.root_stripe_threshold_bytes);
+  agent.connection_tracer().set(fkey, busy_peer.bound_addr(), 60,
+                                /*is_root=*/false);
+
+  std::string out(payload.size(), '\0');
+  TierReadContext ctx;
+  ssize_t n = agent.read_block(k, 0, out.data(), out.size(), &ctx);
+  EXPECT_EQ(n, static_cast<ssize_t>(payload.size()));
+  EXPECT_EQ(out, payload);
+  EXPECT_EQ(ctx.hit_tier, CacheTierKind::kRootFs);
+  EXPECT_FALSE(agent.blacklist().contains(busy_peer.bound_addr()));
+
+  busy_peer.stop();
+  root.stop();
+}
+
+TEST(TieredFileCacheTest,
+     EicP2p_P1_EvictOnCrcMismatch_GracefulLeaveDrain_And_UnixSocket) {
+  // 1. Corrupt peer triggers automatic POST /p2p/v1/evict and falls back to Root.
+  P1MapRemoteTier remote_map;
+  std::string good_data(65536, 'G');
+  remote_map.put_object("/crc.bin", "v1", good_data);
+  auto remote = remote_map.as_tier();
+
+  P2pRootServer::Options ropts;
+  ropts.listen_addr = "127.0.0.1:0";
+  ropts.block_size = 65536;
+  ropts.enable_shm = true;
+  ropts.shm_opts.backend = ShmFileCache::BackendKind::kDramAnon;
+  ropts.shm_opts.max_bytes = 4ULL * 1024 * 1024;
+  ropts.shm_opts.block_size = 65536;
+  ropts.enable_ssd = false;
+  ropts.wire_compress = P2pWireCompress::kOff;
+  P2pRootServer root(ropts, remote);
+  ASSERT_EQ(root.start(), 0);
+
+  std::atomic<int> evicts_seen{0};
+  P2pHttpServer bad_peer(
+      "127.0.0.1:0",
+      [&](const P2pHttpRequest &req, P2pHttpResponse *resp) {
+        if (req.method == "POST" && req.path == "/p2p/v1/evict") {
+          evicts_seen.fetch_add(1, std::memory_order_relaxed);
+          resp->status = 200;
+          resp->body = "{\"ok\":true}";
+          return;
+        }
+        resp->status = 200;
+        resp->headers["X-Ossfs2-P2P-Role"] = "agent";
+        // Claim good CRC32C while returning corrupted body!
+        char hex[16];
+        std::snprintf(hex, sizeof(hex), "%08x",
+                      tiered_crc32c(good_data.data(), good_data.size()));
+        resp->headers["X-Ossfs2-P2P-CRC32C"] = hex;
+        resp->body.assign(good_data.size(), 'X');
+      },
+      2);
+  ASSERT_EQ(bad_peer.start(), 0);
+
+  P2pAgentTier::Options aopts;
+  aopts.root_addrs = {root.bound_addr()};
+  aopts.wire_compress = P2pWireCompress::kOff;
+  aopts.retry_base_backoff_ms = 0;
+  P2pAgentTier agent(aopts);
+
+  TierCacheKey k;
+  k.scope = "s3:b";
+  k.path = "/crc.bin";
+  k.version = "v1";
+  k.file_size = good_data.size();
+  k.block_size = good_data.size();
+  k.block_index = 0;
+  agent.connection_tracer().set(
+      make_stripe_routing_key(k, aopts.root_stripe_bytes,
+                              aopts.root_stripe_threshold_bytes),
+      bad_peer.bound_addr(), 60, false);
+
+  std::string out(good_data.size(), '\0');
+  TierReadContext ctx;
+  ASSERT_EQ(agent.read_block(k, 0, out.data(), out.size(), &ctx),
+            static_cast<ssize_t>(good_data.size()));
+  EXPECT_EQ(out, good_data);
+  EXPECT_GE(evicts_seen.load(), 1);
+  bad_peer.stop();
+
+  // 2. POST /p2p/v1/leave detaches leaving parent and triggers rebalance push.
+  P2pTreeManager::Options topts;
+  topts.max_direct_children = 1;
+  topts.max_agent_children = 4;
+  P2pRootServer::Options r2opts = ropts;
+  r2opts.tree_opts = topts;
+  r2opts.enable_invalidation_fanout = true;
+  P2pRootServer root2(r2opts, remote);
+  ASSERT_EQ(root2.start(), 0);
+
+  std::atomic<int> child_rebalances{0};
+  P2pHttpServer child_srv(
+      "127.0.0.1:0",
+      [&](const P2pHttpRequest &req, P2pHttpResponse *resp) {
+        if (req.method == "POST" && req.path == "/p2p/v1/rebalance") {
+          child_rebalances.fetch_add(1, std::memory_order_relaxed);
+        }
+        resp->status = 200;
+        resp->body = "{\"ok\":true}";
+      },
+      2);
+  ASSERT_EQ(child_srv.start(), 0);
+
+  EXPECT_FALSE(root2.tree_manager()
+                   .route_request("fk_lv", "127.0.0.1:19901", {})
+                   .redirect);
+  auto dec = root2.tree_manager().route_request("fk_lv", child_srv.bound_addr(),
+                                                {});
+  EXPECT_TRUE(dec.redirect);
+  EXPECT_EQ(dec.redirect_to, "127.0.0.1:19901");
+
+  P2pHttpClient cli(2000);
+  {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(root2.bound_addr(), "POST", "/p2p/v1/leave",
+                               {{"X-Ossfs2-P2P-Client", "127.0.0.1:19901"}}, {},
+                               &resp),
+              0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(root2.leaves_processed(), 1u);
+  }
+  for (int i = 0; i < 40 && child_rebalances.load() == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  EXPECT_GE(child_rebalances.load(), 1);
+  child_srv.stop();
+  root2.stop();
+
+  // 3. P2pHttpServer::graceful_stop() drains in-flight slow request cleanly.
+  std::atomic<bool> req_entered{false};
+  std::atomic<bool> req_finished{false};
+  P2pHttpServer drain_srv(
+      "127.0.0.1:0",
+      [&](const P2pHttpRequest & /*req*/, P2pHttpResponse *resp) {
+        req_entered.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        resp->status = 200;
+        resp->body = "drained-ok";
+        req_finished.store(true, std::memory_order_release);
+      },
+      2);
+  ASSERT_EQ(drain_srv.start(), 0);
+  std::string drain_addr = drain_srv.bound_addr();
+
+  P2pHttpResponse drain_resp;
+  int drain_rc = -1;
+  std::thread client_t([&]() {
+    P2pHttpClient c(3000);
+    drain_rc = c.send_request(drain_addr, "GET", "/slow", {}, {}, &drain_resp);
+  });
+  for (int i = 0; i < 50 && !req_entered.load(std::memory_order_acquire); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(req_entered.load());
+  drain_srv.graceful_stop(3000);
+  client_t.join();
+  EXPECT_TRUE(req_finished.load());
+  EXPECT_EQ(drain_rc, 0);
+  EXPECT_EQ(drain_resp.status, 200);
+  EXPECT_EQ(drain_resp.body, "drained-ok");
+
+  // 4. Unix Domain Socket (`unix:<path>`) HTTP transport.
+  ScopedTempDir sock_dir("p2p_uds");
+  std::string uds_addr = "unix:" + sock_dir.path + "/p2p.sock";
+  P2pHttpServer uds_srv(
+      uds_addr,
+      [](const P2pHttpRequest & /*req*/, P2pHttpResponse *resp) {
+        resp->status = 200;
+        resp->body = "uds-pong";
+      },
+      2);
+  ASSERT_EQ(uds_srv.start(), 0);
+  P2pHttpResponse uds_resp;
+  ASSERT_EQ(cli.send_request(uds_addr, "GET", "/ping", {}, {}, &uds_resp), 0);
+  EXPECT_EQ(uds_resp.status, 200);
+  EXPECT_EQ(uds_resp.body, "uds-pong");
+  uds_srv.stop();
+  root.stop();
+}
+
+TEST(TieredFileCacheTest,
+     EicP2p_P1_PrimarySelfRoot_NewRpcs_And_HttpRangeGateway) {
+  P1MapRemoteTier remote_map;
+  std::string file_data(196608, '\0');  // 3 * 64 KiB
+  for (size_t i = 0; i < file_data.size(); ++i) {
+    file_data[i] = static_cast<char>('A' + (i % 26));
+  }
+  remote_map.put_object("/datasets/shard0.bin", "etag-s0", file_data);
+  auto remote = remote_map.as_tier();
+
+  P2pRootServer::Options ropts;
+  ropts.listen_addr = "127.0.0.1:0";
+  ropts.block_size = 65536;
+  ropts.enable_shm = true;
+  ropts.shm_opts.backend = ShmFileCache::BackendKind::kDramAnon;
+  ropts.shm_opts.max_bytes = 8ULL * 1024 * 1024;
+  ropts.shm_opts.block_size = 65536;
+  ropts.enable_ssd = false;
+  ropts.wire_compress = P2pWireCompress::kOff;
+  P2pRootServer root(ropts, remote);
+  ASSERT_EQ(root.start(), 0);
+
+  P2pHttpClient cli(3000);
+
+  // 1. GET /p2p/v1/hit -> miss initially -> POST /p2p/v1/prefetch -> hit!
+  {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(
+                  root.bound_addr(), "GET",
+                  "/p2p/v1/hit?scope=s3:b&path=%2Fdatasets%2Fshard0.bin&"
+                  "ver=etag-s0&size=196608&bs=65536&blk=0",
+                  {}, {}, &resp),
+              0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.header("x-ossfs2-p2p-hit"), "0");
+  }
+  {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(
+                  root.bound_addr(), "POST",
+                  "/p2p/v1/prefetch?scope=s3:b&path=%2Fdatasets%2Fshard0.bin&"
+                  "ver=etag-s0&size=196608&bs=65536&start_blk=0&count=2",
+                  {}, {}, &resp),
+              0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_NE(resp.body.find("\"prefetched\":2"), std::string::npos);
+    EXPECT_EQ(root.prefetch_requests_served(), 1u);
+  }
+  {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(
+                  root.bound_addr(), "GET",
+                  "/p2p/v1/hit?scope=s3:b&path=%2Fdatasets%2Fshard0.bin&"
+                  "ver=etag-s0&size=196608&bs=65536&blk=1",
+                  {}, {}, &resp),
+              0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.header("x-ossfs2-p2p-hit"), "1");
+    EXPECT_GE(root.hit_probes_served(), 2u);
+  }
+
+  // 2. PUT /p2p/v1/block push-seeding + CRC32C verification + skip_if_cached=1.
+  std::string seeded(65536, 'S');
+  char seed_crc[16];
+  std::snprintf(seed_crc, sizeof(seed_crc), "%08x",
+                tiered_crc32c(seeded.data(), seeded.size()));
+  {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(
+                  root.bound_addr(), "PUT",
+                  "/p2p/v1/block?scope=s3:b&path=%2Fseeded.bin&ver=v9&"
+                  "size=65536&bs=65536&blk=0",
+                  {{"X-Ossfs2-P2P-CRC32C", seed_crc}}, seeded, &resp),
+              0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.header("x-ossfs2-p2p-stored"), "1");
+  }
+  {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(
+                  root.bound_addr(), "PUT",
+                  "/p2p/v1/block?scope=s3:b&path=%2Fseeded.bin&ver=v9&"
+                  "size=65536&bs=65536&blk=0&skip_if_cached=1",
+                  {{"X-Ossfs2-P2P-CRC32C", seed_crc}}, seeded, &resp),
+              0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.header("x-ossfs2-p2p-stored"), "skipped");
+  }
+  {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(
+                  root.bound_addr(), "GET",
+                  "/p2p/v1/hit?scope=s3:b&path=%2Fseeded.bin&ver=v9&"
+                  "size=65536&bs=65536&blk=0",
+                  {}, {}, &resp),
+              0);
+    EXPECT_EQ(resp.header("x-ossfs2-p2p-hit"), "1");
+  }
+
+  // 3. RFC 7233 Standard HTTP Range Gateway: GET full (200), Partial (206),
+  //    Suffix (bytes=-16), Out-of-bounds (416), and HEAD.
+  {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(
+                  root.bound_addr(), "HEAD",
+                  "/p2p/v1/object/s3%3Ab/datasets/shard0.bin", {}, {}, &resp),
+              0);
+    EXPECT_EQ(resp.status, 200);
+    EXPECT_EQ(resp.header("accept-ranges"), "bytes");
+    EXPECT_EQ(resp.header("content-length"), "196608");
+    EXPECT_TRUE(resp.body.empty());
+  }
+  {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(
+                  root.bound_addr(), "GET",
+                  "/p2p/v1/object/s3%3Ab/datasets/shard0.bin",
+                  {{"Range", "bytes=65530-65549"}}, {}, &resp),
+              0);
+    EXPECT_EQ(resp.status, 206);
+    EXPECT_EQ(resp.header("content-range"), "bytes 65530-65549/196608");
+    EXPECT_EQ(resp.body, file_data.substr(65530, 20));
+  }
+  {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(
+                  root.bound_addr(), "GET",
+                  "/p2p/v1/object/s3%3Ab/datasets/shard0.bin",
+                  {{"Range", "bytes=-32"}}, {}, &resp),
+              0);
+    EXPECT_EQ(resp.status, 206);
+    EXPECT_EQ(resp.body, file_data.substr(file_data.size() - 32, 32));
+  }
+  {
+    P2pHttpResponse resp;
+    ASSERT_EQ(cli.send_request(
+                  root.bound_addr(), "GET",
+                  "/p2p/v1/object/s3%3Ab/datasets/shard0.bin",
+                  {{"Range", "bytes=999999-1000000"}}, {}, &resp),
+              0);
+    EXPECT_EQ(resp.status, 416);
+    EXPECT_EQ(resp.header("content-range"), "bytes */196608");
+  }
+  EXPECT_GE(root.gateway_requests_served(), 3u);
+
+  // 4. Symmetric Hybrid Mode (`enable_primary_self_root = true`): when HRW
+  //    selects self as primary Root, P2pAgentTier short-circuits without RPC!
+  P2pAgentTier::Options hybrid_opts;
+  hybrid_opts.root_addrs = {"127.0.0.1:19888"};
+  hybrid_opts.advertise_addr = "127.0.0.1:19888";
+  hybrid_opts.enable_primary_self_root = true;
+  P2pAgentTier hybrid_agent(hybrid_opts);
+  TierCacheKey hk;
+  hk.scope = "s3:b";
+  hk.path = "/local_primary.bin";
+  hk.version = "v1";
+  hk.file_size = 4096;
+  hk.block_size = 4096;
+  hk.block_index = 0;
+  std::string hbuf(4096, '\0');
+  TierReadContext hctx;
+  EXPECT_EQ(hybrid_agent.read_block(hk, 0, hbuf.data(), hbuf.size(), &hctx),
+            -ENOENT);
+  EXPECT_EQ(hybrid_agent.self_root_short_circuits(), 1u);
+
+  root.stop();
+}
+
+TEST(TieredFileCacheTest,
+     EicP2p_P1_ShmWritevZeroCopy_DnsCache_NegativeStatSf_LayeredCanary_And_PromGzip) {
+  std::atomic<int> remote_stat_calls{0};
+  auto remote = std::make_shared<CallbackRemoteOriginTier>(
+      [](const TierCacheKey &k, uint64_t off, void *dst, size_t len,
+         std::string *ver_out) -> ssize_t {
+        if (k.path == "/hot_shm.bin") {
+          std::memset(dst, 'Z', len);
+          if (ver_out) *ver_out = "v1";
+          return static_cast<ssize_t>(len);
+        }
+        (void)off;
+        return -ENOENT;
+      },
+      [&](std::string_view /*scope*/, std::string_view path, uint64_t *sz_out,
+          std::string *ver_out) -> int {
+        remote_stat_calls.fetch_add(1, std::memory_order_relaxed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        if (path == "/hot_shm.bin") {
+          if (sz_out) *sz_out = 65536;
+          if (ver_out) *ver_out = "v1";
+          return 0;
+        }
+        return -ENOENT;
+      },
+      "mock_slow_stat_remote");
+
+  P2pRootServer::Options ropts;
+  ropts.listen_addr = "127.0.0.1:0";
+  ropts.block_size = 65536;
+  ropts.enable_shm = true;
+  ropts.shm_opts.backend = ShmFileCache::BackendKind::kDramAnon;
+  ropts.shm_opts.max_bytes = 8ULL * 1024 * 1024;
+  ropts.shm_opts.block_size = 65536;
+  ropts.enable_ssd = false;
+  ropts.wire_compress = P2pWireCompress::kOff;
+  ropts.stat_cache_ttl_sec = 10;
+  ropts.stat_negative_ttl_sec = 10;
+  P2pRootServer root(ropts, remote);
+  ASSERT_EQ(root.start(), 0);
+
+  // 1. SHM HTTP ::writev() zero-copy on hot SHM hit!
+  P2pHttpClient cli(3000);
+  const std::string blk_uri =
+      "/p2p/v1/block?scope=scope_alpha&path=%2Fhot_shm.bin&ver=v1&"
+      "size=65536&bs=65536&blk=0&off=0&len=65536";
+  {
+    P2pHttpResponse r1;
+    ASSERT_EQ(cli.send_request(root.bound_addr(), "GET", blk_uri,
+                               {{"X-Ossfs2-P2P-Direct", "1"}}, {}, &r1),
+              0);
+    EXPECT_EQ(r1.status, 200);
+    EXPECT_EQ(r1.body.size(), 65536u);
+  }
+  {
+    P2pHttpResponse r2;
+    ASSERT_EQ(cli.send_request(root.bound_addr(), "GET", blk_uri,
+                               {{"X-Ossfs2-P2P-Direct", "1"}}, {}, &r2),
+              0);
+    EXPECT_EQ(r2.status, 200);
+    EXPECT_EQ(r2.header("x-ossfs2-p2p-zerocopy"), "shm_writev");
+    EXPECT_EQ(r2.body, std::string(65536, 'Z'));
+    EXPECT_GE(root.zerocopy_shm_responses(), 1u);
+  }
+
+  // 2. P2pHttpClient 30s DNS cache on hostname (`localhost:<port>`).
+  {
+    P2pHttpClient dns_cli(3000);
+    const std::string host_addr =
+        "localhost:" + std::to_string(root.bound_port());
+    P2pHttpResponse r1, r2;
+    ASSERT_EQ(dns_cli.send_request(host_addr, "GET", "/p2p/v1/health",
+                                   {{"Connection", "close"}}, {}, &r1),
+              0);
+    EXPECT_EQ(r1.status, 200);
+    ASSERT_EQ(dns_cli.send_request(host_addr, "GET", "/p2p/v1/health",
+                                   {{"Connection", "close"}}, {}, &r2),
+              0);
+    EXPECT_EQ(r2.status, 200);
+    EXPECT_GE(dns_cli.dns_cache_hits(), 1u);
+  }
+
+  // 3. Root concurrent Stat SingleFlight + Negative ENOENT TTL StatCache.
+  {
+    remote_stat_calls.store(0);
+    std::vector<std::thread> ts;
+    std::atomic<int> ok_404{0};
+    for (int i = 0; i < 6; ++i) {
+      ts.emplace_back([&]() {
+        P2pHttpClient c(3000);
+        P2pHttpResponse r;
+        if (c.send_request(root.bound_addr(), "GET",
+                           "/p2p/v1/stat?scope=scope_alpha&path=%2Fmissing.bin",
+                           {}, {}, &r) == 0 &&
+            r.status == 404) {
+          ok_404.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+    }
+    for (auto &t : ts) t.join();
+    EXPECT_EQ(ok_404.load(), 6);
+    EXPECT_EQ(remote_stat_calls.load(), 1);
+    EXPECT_GE(root.stat_singleflight_coalesced(), 1u);
+
+    // Subsequent stat hits negative cache directly without calling remote!
+    P2pHttpResponse r_neg;
+    ASSERT_EQ(cli.send_request(
+                  root.bound_addr(), "GET",
+                  "/p2p/v1/stat?scope=scope_alpha&path=%2Fmissing.bin", {}, {},
+                  &r_neg),
+              0);
+    EXPECT_EQ(r_neg.status, 404);
+    EXPECT_EQ(remote_stat_calls.load(), 1);
+    EXPECT_GE(root.stat_negative_hits(), 1u);
+  }
+
+  // 4. LayeredCacheBypass off-foreground canary + blacklist health probe recovery.
+  {
+    P2pAgentTier::Options aopts;
+    aopts.root_addrs = {root.bound_addr()};
+    aopts.blacklist_probe_interval_sec = 0;  // invoke explicitly in test
+    P2pAgentTier agent(aopts);
+    agent.blacklist().add(root.bound_addr(), 60);
+    EXPECT_TRUE(agent.blacklist().contains(root.bound_addr()));
+    EXPECT_TRUE(agent.run_health_canary_once());
+    EXPECT_FALSE(agent.blacklist().contains(root.bound_addr()));
+    EXPECT_GE(agent.blacklist_probes_recovered(), 1u);
+  }
+
+  // 5. Enhanced Prometheus /p2p/v1/metrics: # HELP/# TYPE, P50/P95/P99,
+  //    per-scope byte attribution, and Accept-Encoding: gzip!
+  {
+    P2pHttpResponse mp;
+    ASSERT_EQ(cli.send_request(root.bound_addr(), "GET", "/p2p/v1/metrics",
+                               {{"Accept-Encoding", "gzip"}}, {}, &mp),
+              0);
+    EXPECT_EQ(mp.status, 200);
+    EXPECT_EQ(mp.header("content-encoding"), "gzip");
+    ASSERT_GT(mp.body.size(), 10u);
+
+    // Inflate gzip payload and inspect metrics content.
+    z_stream zs{};
+    ASSERT_EQ(::inflateInit2(&zs, 15 + 32), Z_OK);
+    zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(mp.body.data()));
+    zs.avail_in = static_cast<uInt>(mp.body.size());
+    std::string text;
+    char outbuf[8192];
+    int ret = Z_OK;
+    do {
+      zs.next_out = reinterpret_cast<Bytef *>(outbuf);
+      zs.avail_out = static_cast<uInt>(sizeof(outbuf));
+      ret = ::inflate(&zs, Z_NO_FLUSH);
+      ASSERT_NE(ret, Z_DATA_ERROR);
+      ASSERT_NE(ret, Z_MEM_ERROR);
+      text.append(outbuf, sizeof(outbuf) - zs.avail_out);
+    } while (ret != Z_STREAM_END);
+    ::inflateEnd(&zs);
+
+    EXPECT_NE(text.find("# HELP ossfs2_p2p_root_block_latency_us"),
+              std::string::npos);
+    EXPECT_NE(text.find("quantile=\"0.99\""), std::string::npos);
+    EXPECT_NE(text.find("ossfs2_p2p_root_served_bytes_by_scope_total{scope=\"scope_alpha\"}"),
+              std::string::npos);
+    EXPECT_NE(text.find("ossfs2_p2p_root_shm_writev_responses_total"),
+              std::string::npos);
+  }
+
+  root.stop();
+}
+
+TEST(TieredFileCacheTest,
+     Milestone3B_ReadonlyShmAsyncTouch_And_SparseReadCacheFiemapPunchHole) {
+  // 1. Read-only SHM ShortCircuit throttled async touch callback -> owner touch_key.
+  ScopedTempDir dir("m3b_ro_touch");
+  shm_engine::InstanceOptions wopts;
+  wopts.backend = shm_engine::BackendKind::kPosixShm;
+  wopts.work_dir = dir.path;
+  wopts.instance_name = "ro_touch_inst";
+  wopts.data_bytes = 2ULL * 1024 * 1024;
+  wopts.data_segment_bytes = 1ULL * 1024 * 1024;
+  wopts.data_slab_bytes = 256ULL * 1024;
+  wopts.subset_count = 2;
+  wopts.evict_policy = shm_engine::EvictPolicy::k2Q;
+  wopts.min_free_shm_bytes = 0;
+  wopts.unlink_on_destroy = true;
+
+  shm_engine::CacheInstance writer(wopts);
+  ASSERT_EQ(writer.init(), 0);
+  std::string payload(4096, 'T');
+  ASSERT_EQ(writer.put("s3:b", "k0", "v1", payload.data(), payload.size()), 0);
+
+  shm_engine::InstanceOptions ropts = wopts;
+  ropts.read_only_attach = true;
+  ropts.unlink_on_destroy = false;
+  shm_engine::CacheInstance reader(ropts);
+  ASSERT_EQ(reader.init(), 0);
+
+  std::atomic<int> touches{0};
+  reader.set_readonly_touch_callback(
+      [&](std::string_view sc, std::string_view k) {
+        if (writer.touch_key(sc, k)) {
+          touches.fetch_add(1, std::memory_order_relaxed);
+        }
+      },
+      /*throttle_ms=*/60000);
+
+  std::string out(4096, '\0');
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_EQ(reader.get("s3:b", "k0", "v1", 0, out.data(), out.size()), 4096);
+    EXPECT_EQ(out, payload);
+  }
+  // Throttled to 1 touch across 5 rapid hot reads!
+  EXPECT_EQ(touches.load(), 1);
+  EXPECT_EQ(reader.readonly_touch_emitted(), 1u);
+  reader.finalize(true);
+  writer.finalize(false);
+
+  // 2. SparseReadCache FS_IOC_FIEMAP extent inspection + sub-file cold-range
+  //    FALLOC_FL_PUNCH_HOLE eviction!
+  ScopedTempDir sdir("m3b_fiemap_punch");
+  clouddrive::SparseReadCache sc(sdir.path, 4ULL * 1024 * 1024, 65536, 0);
+  ASSERT_EQ(sc.init(), 0);
+  const std::string key = "fiemap_test_key";
+  const uint64_t fsz = 4ULL * 65536;
+  std::string bdata = make_pattern(fsz, 0x5A);
+  ASSERT_EQ(sc.write_aligned_blocks(key, "item1", fsz, 0, bdata.data(), fsz),
+            0);
+  EXPECT_EQ(sc.total_present_bytes(), fsz);
+
+  std::vector<clouddrive::SparseReadCache::ExtentSpan> exts_before;
+  ASSERT_EQ(sc.query_allocated_extents(key, &exts_before), 0);
+  EXPECT_FALSE(exts_before.empty());
+
+  // Punch middle cold blocks [1, 2] while preserving block 0 & block 3!
+  uint64_t freed = 0;
+  ASSERT_EQ(sc.punch_cold_block_range(key, 1, 2, &freed), 0);
+  EXPECT_EQ(freed, 2ULL * 65536);
+  EXPECT_EQ(sc.total_present_bytes(), 2ULL * 65536);
+  EXPECT_TRUE(sc.has_range(key, fsz, 0, 65536));
+  EXPECT_FALSE(sc.has_range(key, fsz, 65536, 65536));
+  EXPECT_FALSE(sc.has_range(key, fsz, 2 * 65536, 65536));
+  EXPECT_TRUE(sc.has_range(key, fsz, 3 * 65536, 65536));
+}
+
+TEST(TieredFileCacheTest,
+     Milestone3C_TarVirtualArchive_TarGzRandomAccess_And_ShmMetricsAggregator) {
+  // 1. TarVirtualArchive over raw POSIX ustar + GNU LongLink (>100 char path).
+  TarBuilder tb;
+  const std::string long_path =
+      "webdataset/shards/" + std::string(110, 'x') + "/sample_001.bin";
+  const std::string s1 = make_pattern(8192, 0x33);
+  const std::string s2 = "hello-webdataset-metadata";
+  tb.add_file(long_path, s1);
+  tb.add_file("webdataset/meta/index.json", s2);
+  tb.add_symlink("webdataset/latest.json", "meta/index.json");
+  const std::string tar_bytes = tb.finalize();
+
+  TarVirtualArchive raw_tar;
+  ASSERT_EQ(raw_tar.open(
+                [&](uint64_t off, void *dst, size_t len) -> ssize_t {
+                  if (off >= tar_bytes.size()) return 0;
+                  size_t n = std::min<size_t>(
+                      len, tar_bytes.size() - static_cast<size_t>(off));
+                  std::memcpy(dst, tar_bytes.data() + off, n);
+                  return static_cast<ssize_t>(n);
+                },
+                tar_bytes.size()),
+            0);
+
+  TarVirtualArchive::Entry e;
+  ASSERT_EQ(raw_tar.stat("/" + long_path, &e), 0);
+  EXPECT_EQ(e.size, s1.size());
+  EXPECT_FALSE(e.is_dir);
+
+  std::string slice(500, '\0');
+  ASSERT_EQ(raw_tar.read_file("/" + long_path, 4096, slice.data(), slice.size()),
+            500);
+  EXPECT_EQ(slice, s1.substr(4096, 500));
+
+  std::vector<std::string> meta_children;
+  ASSERT_EQ(raw_tar.listdir("/webdataset/meta", &meta_children), 0);
+  ASSERT_EQ(meta_children.size(), 1u);
+  EXPECT_EQ(meta_children[0], "index.json");
+
+  // 2. Stack TarVirtualArchive atop overlaybd::GzIndexReader for O(1) random
+  //    access inside a standard `.tar.gz` shard!
+  std::string gz_bytes, idx_bytes, gerr;
+  ASSERT_EQ(overlaybd::build_gzip_and_gzindex(tar_bytes.data(), tar_bytes.size(),
+                                              /*checkpoint_span=*/4096,
+                                              /*compress_windows=*/true,
+                                              &gz_bytes, &idx_bytes, &gerr),
+            0)
+      << gerr;
+  auto gz_reader = overlaybd::GzIndexReader::open(
+      std::make_shared<overlaybd::MemoryBlockReader>(gz_bytes, "shard.tar.gz"),
+      std::make_shared<overlaybd::MemoryBlockReader>(idx_bytes, "shard.gzidx"),
+      &gerr);
+  ASSERT_NE(gz_reader, nullptr) << gerr;
+
+  TarVirtualArchive targz;
+  ASSERT_EQ(targz.open(
+                [&](uint64_t off, void *dst, size_t len) -> ssize_t {
+                  return gz_reader->pread(dst, len, off);
+                },
+                gz_reader->size()),
+            0);
+  std::string gz_out(s2.size(), '\0');
+  ASSERT_EQ(targz.read_file("/webdataset/meta/index.json", 0, gz_out.data(),
+                            gz_out.size()),
+            static_cast<ssize_t>(s2.size()));
+  EXPECT_EQ(gz_out, s2);
+
+  // 3. Cross-process ShmMetricsAggregator (PTHREAD_PROCESS_SHARED + ROBUST
+  //    mutex, flock leader election, multi-process fork() publish, dead-PID
+  //    auto-reap, 60-slot circular history ring, Prometheus exposition).
+  ScopedTempDir mdir("m3c_shm_metrics");
+  const std::string mpath = mdir.path + "/host_metrics.shm";
+  ShmMetricsAggregator leader;
+  ASSERT_EQ(leader.open(mpath, /*unlink_on_destroy=*/true), 0);
+  EXPECT_TRUE(leader.try_acquire_leader());
+  EXPECT_TRUE(leader.is_leader());
+  ASSERT_GE(leader.register_process("fuse_daemon"), 0);
+  ASSERT_EQ(leader.report_counter("reads_total", 100), 0);
+  ASSERT_EQ(leader.report_counter("bytes_read_total", 409600), 0);
+  ASSERT_EQ(leader.report_gauge("open_files", 12), 0);
+
+  // Fork a child process that joins the same SHM, cannot steal leader lock,
+  // publishes its own counters, and exits (leaving its slot to be reaped!).
+  int ready_pipe[2] = {-1, -1};
+  int go_pipe[2] = {-1, -1};
+  ASSERT_EQ(::pipe(ready_pipe), 0);
+  ASSERT_EQ(::pipe(go_pipe), 0);
+  pid_t cpid = ::fork();
+  ASSERT_GE(cpid, 0);
+  if (cpid == 0) {
+    ::close(ready_pipe[0]);
+    ::close(go_pipe[1]);
+    ShmMetricsAggregator child;
+    int rc = child.open(mpath, false);
+    int lead = child.try_acquire_leader() ? 1 : 0;
+    if (rc == 0) {
+      (void)child.register_process("bypass_worker");
+      (void)child.report_counter("reads_total", 50);
+      (void)child.report_counter("bytes_read_total", 204800);
+      (void)child.report_gauge("open_files", 5);
+    }
+    char sig = (rc == 0 && lead == 0) ? 'K' : 'F';
+    (void)::write(ready_pipe[1], &sig, 1);
+    char dummy = 0;
+    (void)::read(go_pipe[0], &dummy, 1);
+    // Simulate sudden worker crash via _exit() WITHOUT unregistering so parent
+    // verifies dead-PID auto-reaping!
+    ::_exit(0);
+  }
+  ::close(ready_pipe[1]);
+  ::close(go_pipe[0]);
+  char csig = 0;
+  ASSERT_EQ(::read(ready_pipe[0], &csig, 1), 1);
+  EXPECT_EQ(csig, 'K');
+
+  uint32_t live_procs = 0;
+  auto aggs = leader.aggregate(&live_procs);
+  EXPECT_EQ(live_procs, 2u);
+  uint64_t total_reads = 0, total_open = 0;
+  for (const auto &m : aggs) {
+    if (m.name == "reads_total") total_reads = m.total_value;
+    if (m.name == "open_files") total_open = m.total_value;
+  }
+  EXPECT_EQ(total_reads, 150u);
+  EXPECT_EQ(total_open, 17u);
+
+  ASSERT_EQ(leader.record_history_snapshot(1000), 0);
+  std::string prom = leader.render_prometheus("ossfs2_host");
+  EXPECT_NE(prom.find("ossfs2_host_active_processes 2"), std::string::npos);
+  EXPECT_NE(prom.find("ossfs2_host_reads_total 150"), std::string::npos);
+
+  // Release child to _exit() abruptly and verify dead-PID reaping cleans up!
+  char go = 'G';
+  (void)::write(go_pipe[1], &go, 1);
+  ::close(ready_pipe[0]);
+  ::close(go_pipe[1]);
+  int status = 0;
+  ::waitpid(cpid, &status, 0);
+
+  EXPECT_EQ(leader.reap_dead_processes(), 1u);
+  auto aggs_after = leader.aggregate(&live_procs);
+  EXPECT_EQ(live_procs, 1u);
+  auto hist = leader.history_snapshots();
+  ASSERT_EQ(hist.size(), 1u);
+  EXPECT_EQ(hist[0].total_reads, 150u);
+  EXPECT_EQ(hist[0].total_bytes_read, 614400u);
+  leader.close();
+}
+
+TEST(TieredFileCacheTest,
+     PartA_SsdPolicies_Quotas_ReadonlyShmHttpTouch_And_HostMetricsRollup) {
+  ScopedTempDir dir("parta_wiring");
+
+  // 1. LocalSsdTier wiring of crc_verify_mode=kOncePerBoot,
+  //    high_priority_reserve_pct=30, scope_quotas="noisy=128KiB", and
+  //    runtime set_scope_quota() on weighted striped ChunkBlock shards.
+  LocalSsdTier::Options lopts;
+  lopts.cache_engine = engine::DiskCacheEngineKind::kChunkBlock;
+  lopts.io_engine = storage::StorageIoEngineKind::kPosixBuffered;
+  lopts.dir = dir.path + "/s0:3," + dir.path + "/s1:1";
+  lopts.max_bytes = 2ULL * 1024 * 1024;
+  lopts.block_size = 65536;
+  lopts.crc_verify_mode =
+      engine::ChunkBlockCacheEngine::CrcVerifyMode::kOncePerBoot;
+  lopts.high_priority_reserve_pct = 30;
+  lopts.scope_quotas = "noisy=256KiB";
+  LocalSsdTier ssd(lopts);
+  ASSERT_EQ(ssd.init(), 0);
+  ASSERT_EQ(ssd.set_scope_quota("dynamic_sc", 131072), 0);
+  std::string blk = make_pattern(65536, 0xA5);
+  for (uint64_t i = 0; i < 6; ++i) {
+    TierCacheKey k{"dynamic_sc", "/d.bin", "v1", 6 * 65536ULL, 65536, i};
+    ASSERT_EQ(ssd.put_block(k, blk.data(), blk.size()), 0);
+  }
+  EXPECT_LE(ssd.scope_used_bytes("dynamic_sc"), 196608u);
+
+  // 2. P2pRootServer with POSIX SHM + ChunkBlock SSD + host_metrics_shm +
+  //    POST /p2p/v1/admin/ssd-quota + POST /p2p/v1/admin/shm-touch +
+  //    Read-Only ShmFileCache auto-forwarding async LRU touch over HTTP!
+  P1MapRemoteTier remote_map;
+  const std::string data = make_pattern(65536, 0x6B);
+  remote_map.put_object("/hot.bin", "v1", data);
+  auto remote = remote_map.as_tier();
+
+  const std::string hm_path = dir.path + "/host_metrics.shm";
+  P2pRootServer::Options ropts;
+  ropts.listen_addr = "127.0.0.1:0";
+  ropts.block_size = 65536;
+  ropts.enable_shm = true;
+  ropts.shm_opts.backend = ShmFileCache::BackendKind::kPosixShm;
+  ropts.shm_opts.shm_dir = dir.path + "/shm";
+  ropts.shm_opts.instance_name = "parta_root";
+  ropts.shm_opts.max_bytes = 2ULL * 1024 * 1024;
+  ropts.shm_opts.segment_bytes = 1ULL * 1024 * 1024;
+  ropts.shm_opts.slab_bytes = 256ULL * 1024;
+  ropts.shm_opts.num_shards = 2;
+  ropts.shm_opts.min_free_shm_bytes = 0;
+  ropts.shm_opts.unlink_on_destroy = true;
+  ropts.enable_ssd = true;
+  ropts.ssd_opts.cache_engine = engine::DiskCacheEngineKind::kChunkBlock;
+  ropts.ssd_opts.io_engine = storage::StorageIoEngineKind::kMemory;
+  ropts.ssd_opts.max_bytes = 1ULL * 1024 * 1024;
+  ropts.ssd_opts.block_size = 65536;
+  ropts.ssd_opts.crc_verify_mode =
+      engine::ChunkBlockCacheEngine::CrcVerifyMode::kOncePerBoot;
+  ropts.ssd_opts.high_priority_reserve_pct = 25;
+  ropts.host_metrics_shm = hm_path;
+  ropts.idle_agent_prune_sec = 0;
+
+  P2pRootServer root(ropts, remote);
+  ASSERT_EQ(root.start(), 0);
+  const std::string root_addr = root.bound_addr();
+
+  // Warm /hot.bin into Root SHM + SSD.
+  P2pHttpClient cli(2000, 4);
+  P2pHttpResponse r;
+  ASSERT_EQ(cli.send_request(
+                root_addr, "GET",
+                "/p2p/v1/block?scope=s3%3Ab&path=%2Fhot.bin&ver=v1&size="
+                "65536&bs=65536&blk=0&off=0&len=65536",
+                {}, {}, &r),
+            0);
+  ASSERT_EQ(r.status, 200);
+  EXPECT_EQ(r.body, data);
+
+  // Test live HTTP admin POST /p2p/v1/admin/ssd-quota.
+  P2pHttpResponse qr;
+  ASSERT_EQ(cli.send_request(
+                root_addr, "POST",
+                "/p2p/v1/admin/ssd-quota?scope=tenant1&bytes=262144", {}, {},
+                &qr),
+            0);
+  ASSERT_EQ(qr.status, 200);
+  EXPECT_NE(qr.body.find("\"ok\":true"), std::string::npos);
+  EXPECT_NE(qr.body.find("\"quota_bytes\":262144"), std::string::npos);
+
+  // Attach read-only ShmFileCache wired to Root's /p2p/v1/admin/shm-touch!
+  ShmFileCache::Options ro_shm_opts = ropts.shm_opts;
+  ro_shm_opts.read_only_attach = true;
+  ro_shm_opts.unlink_on_destroy = false;
+  ro_shm_opts.readonly_touch_addr = root_addr;
+  ro_shm_opts.readonly_touch_throttle_ms = 60000;
+  ShmFileCache ro_shm(ro_shm_opts);
+  ASSERT_EQ(ro_shm.init(), 0);
+
+  TierCacheKey hot_k{"s3:b", "/hot.bin", "v1", 65536, 65536, 0};
+  std::string out(65536, '\0');
+  TierReadContext rctx;
+  ASSERT_EQ(ro_shm.read_block(hot_k, 0, out.data(), out.size(), &rctx), 65536);
+  EXPECT_EQ(out, data);
+  for (int i = 0; i < 40 && ro_shm.readonly_touch_forwarded() == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  EXPECT_EQ(ro_shm.readonly_touch_emitted(), 1u);
+  EXPECT_EQ(ro_shm.readonly_touch_forwarded(), 1u);
+  ro_shm.close(true);
+
+  // Scrape /p2p/v1/metrics and verify host_metrics_shm rollup is appended!
+  P2pHttpResponse mr;
+  ASSERT_EQ(cli.send_request(root_addr, "GET", "/p2p/v1/metrics", {}, {}, &mr),
+            0);
+  ASSERT_EQ(mr.status, 200);
+  EXPECT_NE(mr.body.find("ossfs2_host_active_processes 1"), std::string::npos);
+  EXPECT_NE(mr.body.find("ossfs2_host_p2p_root_served_blocks_total 1"),
+            std::string::npos);
+
+  root.stop();
+  ::unlink(hm_path.c_str());
+}
+
+TEST(TieredFileCacheTest,
+     PartA_TarArchiveImageFs_And_OverlayBdFuseFs_TarAndTarGz) {
+  TarBuilder tb;
+  const std::string payload = make_pattern(12345, 0x91);
+  tb.add_file("dataset/shard0/sample.bin", payload);
+  tb.add_file("dataset/README.txt", "webdataset-v1");
+  tb.add_symlink("dataset/latest", "shard0/sample.bin");
+  const std::string tar_bytes = tb.finalize();
+
+  std::string gz_bytes, idx_bytes, gerr;
+  ASSERT_EQ(overlaybd::build_gzip_and_gzindex(tar_bytes.data(), tar_bytes.size(),
+                                              4096, true, &gz_bytes, &idx_bytes,
+                                              &gerr),
+            0)
+      << gerr;
+
+  auto verify_img = [&](std::shared_ptr<overlaybd::TarArchiveImageFs> img,
+                        const std::string &expected_type) {
+    ASSERT_NE(img, nullptr);
+    EXPECT_EQ(img->fs_type_name(), expected_type);
+    overlaybd::OverlayBdFuseFs fuse_fs(img);
+    EXPECT_NE(fuse_fs.inspect_summary_json().find("\"fs_type\":\"" +
+                                                  expected_type + "\""),
+              std::string::npos);
+
+    uint64_t nid = 0;
+    struct stat st {};
+    ASSERT_EQ(fuse_fs.resolve_path("/dataset/shard0/sample.bin", &nid, &st), 0);
+    EXPECT_TRUE(S_ISREG(st.st_mode));
+    EXPECT_EQ(static_cast<size_t>(st.st_size), payload.size());
+
+    void *fh = nullptr;
+    bool keep_pc = false;
+    ASSERT_EQ(fuse_fs.open(nid, O_RDONLY, &fh, &keep_pc), 0);
+    EXPECT_TRUE(keep_pc);
+    std::string slice(2000, '\0');
+    ASSERT_EQ(fuse_fs.read_into(nid, fh, slice.data(), slice.size(), 5000),
+              2000);
+    EXPECT_EQ(slice, payload.substr(5000, 2000));
+    EXPECT_EQ(fuse_fs.write(nid, fh, "x", 1, 0), -EROFS);
+    ASSERT_EQ(fuse_fs.release(nid, fh), 0);
+
+    uint64_t lnid = 0;
+    ASSERT_EQ(fuse_fs.resolve_path("/dataset/latest", &lnid, &st), 0);
+    EXPECT_TRUE(S_ISLNK(st.st_mode));
+    char lbuf[256] = {};
+    ssize_t ln = fuse_fs.readlink(lnid, lbuf, sizeof(lbuf));
+    ASSERT_GT(ln, 0);
+    EXPECT_EQ(std::string(lbuf, static_cast<size_t>(ln)), "shard0/sample.bin");
+  };
+
+  // 1. Raw .tar
+  std::string err;
+  verify_img(overlaybd::TarArchiveImageFs::open(
+                 std::make_shared<overlaybd::MemoryBlockReader>(tar_bytes,
+                                                                "d.tar"),
+                 nullptr, &err),
+             "tar");
+  // 2. Indexed .tar.gz + ddgzidx (zero-RAM O(1) random access)
+  verify_img(overlaybd::TarArchiveImageFs::open(
+                 std::make_shared<overlaybd::MemoryBlockReader>(gz_bytes,
+                                                                "d.tar.gz"),
+                 std::make_shared<overlaybd::MemoryBlockReader>(idx_bytes,
+                                                                "d.gzidx"),
+                 &err),
+             "tar.gz");
+  // 3. Standalone unindexed .tar.gz (auto-inflate fallback)
+  verify_img(overlaybd::TarArchiveImageFs::open(
+                 std::make_shared<overlaybd::MemoryBlockReader>(gz_bytes,
+                                                                "d.tar.gz"),
+                 nullptr, &err),
+             "tar.gz");
 }
 
 }  // namespace

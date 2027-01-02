@@ -20,7 +20,9 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
+#include "common/dma_safety.h"
 #include "common/rdma_verbs_abi.h"
 
 namespace OssFileSystem {
@@ -74,6 +76,33 @@ struct RdmaBenchResult {
   double write_p50_us = 0.0;
   double write_p99_us = 0.0;
 };
+
+// Parsed GID table row for deterministic RoCEv2 IPv4/IPv6 GID selection.
+struct GidTableEntry {
+  int index = -1;
+  std::string type;      // e.g. "RoCE v2" or "IB/RoCE v1"
+  std::string gid_text;  // colon-hex IPv6 format from sysfs .../gids/<idx>
+};
+
+// Pure deterministic RoCEv2 GID selector over a sysfs GID table:
+//   1. Exact match with `local_ip` (IPv4-mapped ::ffff:a.b.c.d or IPv6)
+//   2. Same family routable RoCEv2 GID (ULA/global IPv6 when prefer_ipv6, else
+//      IPv4-mapped ::ffff:) — skipping link-local fe80:: unless no routable GID
+//   3. Any non-zero RoCEv2 GID -> fallback 0.
+int select_rocev2_gid_index_from_table(const std::vector<GidTableEntry> &entries,
+                                       const std::string &local_ip,
+                                       bool prefer_ipv6);
+
+// Auto-detects the RoCE v2 GID index matching `local_ip` / address family.
+int find_rocev2_gid_index(const std::string &dev_name,
+                          const std::string &local_ip, bool prefer_ipv6,
+                          uint8_t port = 1);
+
+// Auto-detects the RoCE v2 GID index matching a connected TCP control socket
+// (`getsockname(sock_fd)` IPv4 or IPv6 address) and optional 16-byte peer GID.
+int find_rocev2_gid_index_for_socket(const std::string &dev_name, int sock_fd,
+                                     uint8_t port = 1,
+                                     const uint8_t *peer_gid16 = nullptr);
 
 // Auto-detects the IPv4-mapped RoCE v2 GID index for `dev_name` (e.g. gid[3]
 // on ConnectX `mlx5_0`), falling back to any active RoCE v2 GID.
@@ -149,6 +178,13 @@ class RdmaRcEndpoint {
 
   void close();
 
+  // Transitions the RC QP to IBV_QPS_ERR and retires `qp_generation_` so no
+  // late NIC DMA transfer can overwrite reused receive memory after a timeout
+  // or transport completion failure (UniStore RdmaReceiveFence invariant).
+  void fence_qp_to_error();
+  uint64_t qp_generation() const { return qp_generation_; }
+  uint64_t fence_count() const { return fence_count_; }
+
   uint8_t *buffer() { return buf_; }
   const uint8_t *buffer() const { return buf_; }
   size_t mr_bytes() const { return mr_bytes_; }
@@ -189,6 +225,8 @@ class RdmaRcEndpoint {
   RdmaQpWireInfo peer_{};
   bool connected_ = false;
   uint64_t next_wr_id_ = 1;
+  uint64_t qp_generation_ = 0;
+  uint64_t fence_count_ = 0;
   uint8_t traffic_class_ = 0;
   uint8_t sl_ = 0;
   bool tc_explicit_ = false;

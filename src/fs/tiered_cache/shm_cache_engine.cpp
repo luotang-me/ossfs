@@ -16,6 +16,8 @@
 
 #include "shm_cache_engine.h"
 
+#include "storage/spdk_io_engine.h"
+
 #include <city.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -756,6 +758,7 @@ int CacheInstance::map_file(const std::string &path, size_t size,
     out->addr = addr;
     out->size = map_sz;
     out->path = path;
+    (void)storage::SpdkRuntimeEnv::global().register_dma_region(addr, map_sz);
     return 0;
   }
 
@@ -774,6 +777,7 @@ int CacheInstance::map_file(const std::string &path, size_t size,
     out->addr = addr;
     out->size = size;
     out->path.clear();
+    (void)storage::SpdkRuntimeEnv::global().register_dma_region(addr, size);
     return 0;
   }
 
@@ -834,12 +838,14 @@ int CacheInstance::map_file(const std::string &path, size_t size,
   out->addr = addr;
   out->size = size;
   out->path = path;
+  (void)storage::SpdkRuntimeEnv::global().register_dma_region(addr, size);
   return 0;
 }
 
 void CacheInstance::unmap_file(MappedFile *mf, bool unlink_file) {
   if (!mf) return;
   if (mf->addr != nullptr && mf->addr != MAP_FAILED && mf->size > 0) {
+    storage::SpdkRuntimeEnv::global().unregister_dma_region(mf->addr, mf->size);
     if (opts_.enable_mlock) {
       (void)::munlock(mf->addr, mf->size);
     }
@@ -4304,6 +4310,31 @@ ssize_t CacheInstance::get_lockfree_seqlock(std::string_view scope,
         if (ok && seq2 == seq1) {
           hits_.fetch_add(1, std::memory_order_relaxed);
           bytes_read_.fetch_add(to_copy, std::memory_order_relaxed);
+          if (ro_touch_active_.load(std::memory_order_acquire)) {
+            const uint64_t now_ms = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            const uint32_t thr_ms =
+                ro_touch_throttle_ms_.load(std::memory_order_acquire);
+            const size_t slot = static_cast<size_t>(hash_key(scope, key) & 255u);
+            uint64_t prev_ms =
+                ro_touch_last_ms_[slot].load(std::memory_order_relaxed);
+            if (prev_ms == 0 || now_ms >= prev_ms + thr_ms) {
+              if (ro_touch_last_ms_[slot].compare_exchange_strong(
+                      prev_ms, now_ms, std::memory_order_relaxed)) {
+                ReadonlyTouchCallback cb;
+                {
+                  std::lock_guard<std::mutex> lk(cb_mu_);
+                  cb = ro_touch_cb_;
+                }
+                if (cb) {
+                  cb(scope, key);
+                  ro_touch_emitted_.fetch_add(1, std::memory_order_relaxed);
+                }
+              }
+            }
+          }
           return static_cast<ssize_t>(to_copy);
         }
         retry = true;
@@ -4384,6 +4415,49 @@ bool CacheInstance::contains_lockfree_seqlock(std::string_view scope,
     if (!retry) break;
   }
   return false;
+}
+
+bool CacheInstance::touch_key(std::string_view scope, std::string_view key,
+                              std::string_view version) {
+  if (!initialized() || read_only_ || key.empty()) return false;
+  const uint32_t ss_id = subset_for_key(scope, key);
+  Subset *ss = subsets_[ss_id].get();
+  const uint32_t bucket = bucket_for_key(hash_key(scope, key));
+  const uint32_t now = current_sec();
+
+  std::lock_guard<std::mutex> lk(ss->mu);
+  MemTransEntry item_ent =
+      access_view_find_locked(ss, bucket, scope, key, version);
+  if (!item_ent.valid()) return false;
+  CacheItem *ci = resolve_item(item_ent);
+  if (!ci || is_item_expired(ci, now)) return false;
+
+  ci->access_time = now;
+  if (ci->list_kind != kListNsTime) {
+    if (opts_.evict_policy == EvictPolicy::kLRU) {
+      if (ss->ctl->warm_tail != item_ent) {
+        ss->wal.begin_tx();
+        evict_view_remove_locked(ss, item_ent);
+        evict_view_push_tail_locked(ss, item_ent, kListWarm);
+        ss->wal.commit_tx();
+      }
+    } else if (opts_.evict_policy == EvictPolicy::k2Q) {
+      if (ci->list_kind == kListWarm) {
+        if (ci->hit_count < 255) ci->hit_count += 1;
+        ss->wal.begin_tx();
+        evict_view_remove_locked(ss, item_ent);
+        evict_view_push_tail_locked(ss, item_ent, kListHot);
+        ss->wal.commit_tx();
+      } else if (ci->list_kind == kListHot && ss->ctl->hot_tail != item_ent) {
+        ss->wal.begin_tx();
+        evict_view_remove_locked(ss, item_ent);
+        evict_view_push_tail_locked(ss, item_ent, kListHot);
+        ss->wal.commit_tx();
+      }
+    }
+  }
+  ci->meta_crc = compute_item_crc(ci);
+  return true;
 }
 
 // ==================== Offline Read-Only SHM Inspector ===================

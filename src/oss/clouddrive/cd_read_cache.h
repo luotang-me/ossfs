@@ -169,6 +169,21 @@ class SparseReadCache {
   // actual bytes reclaimed.
   uint64_t evict_bytes_for_quota(uint64_t target_bytes);
 
+  // FS_IOC_FIEMAP-aware extent inspection (with SEEK_DATA/SEEK_HOLE fallback on
+  // tmpfs) and sub-file cold-range FALLOC_FL_PUNCH_HOLE eviction so giant
+  // sparse cached files can reclaim cold middle blocks while keeping hot
+  // header/footer blocks cached.
+  struct ExtentSpan {
+    uint64_t logical = 0;
+    uint64_t length = 0;
+    uint32_t flags = 0;
+  };
+  int query_allocated_extents(const std::string &key,
+                              std::vector<ExtentSpan> *extents_out);
+  int punch_cold_block_range(const std::string &key, uint64_t start_blk,
+                             uint64_t block_count,
+                             uint64_t *freed_bytes_out = nullptr);
+
   // Computes contiguous block-aligned missing [offset, len] intervals needed
   // to cover [offset, offset + len) of file_size. Empty when fully cached.
   std::vector<std::pair<uint64_t, uint64_t>> find_missing_ranges(

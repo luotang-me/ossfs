@@ -78,3 +78,45 @@
 - **AccessLog & 5-Stage Kernel Latency Tracing**:
   - `tools/accesslog_analyze.py <log1.jsonl> [log2.jsonl ...] [--include-enoent] [--io-model] [--by-path-csv out.csv] [--report-dir dir]`: streaming multi-file analyzer with 9-class workload classification, lifecycle leak replay, and consistent ENOENT/ENODATA filtering.
   - `tools/fuse_latency_5stage.bt` / `tools/fuse_latency_5stage.bpf.c`: traces all 5 FUSE kernel stages (`start -> init -> issue -> finish -> end`) keyed by `struct fuse_req *` pointer across `/dev/fuse` and `io_uring`.
+
+## 7. Multi-Tier Cache, P2P Cluster Hardening & HTTP Gateway Operations
+
+- **Live Traffic Shaping & Emergency Scope Shutoff (Zero-Restart)**:
+  - Root/Agent egress cap: `--egress-mbps <MB/s>` at startup or live `POST /p2p/v1/admin/egress?mbps=<N>`.
+  - Dynamic prefix / POSIX ERE regex breaker: `--scope-breaker "/models/=500;^/hot/.*=0"` at startup or live `POST /p2p/v1/admin/breaker` (body or `?rules=...`). Rules with `=0` return `503 Service Unavailable` immediately without blacklisting the serving peer; positive values cap per-request egress MB/s.
+- **Graceful Drain, Live Root Reload & Discovery Resiliency**:
+  - Send `SIGUSR1` to `ossfs2 p2p-root` / `p2p-agent` to invoke `P2pHttpServer::graceful_stop()`, emit `POST /p2p/v1/leave` to upstream parents (preserving grandchildren via tree re-parenting), and drain in-flight RPCs cleanly.
+  - Send `SIGHUP` to reload Root lists from `file:<path>` / `--root-backup-file` (`.rootlist` atomic backup survives DNS/SRV control-plane outages).
+  - Use `--domain <az_or_vpc>` to enforce VPC/AZ tree isolation, `--root-prefix-groups` for `PrefixMux` multi-cluster Root routing, and `--enable-primary-self-root` for symmetric hybrid self-root deployments.
+- **Control-Plane & Data-Plane CLI (`ossfs2 p2p`)**:
+  - `ossfs2 p2p query --roots <r1,r2> --scope <sc> --path <p>`: inspect HRW Root ranking and large-file stripe mapping.
+  - `ossfs2 p2p hit --addr <host:port> --scope <sc> --path <p> --size <sz> --blk <idx>`: zero-payload cache residency probe (`GET /p2p/v1/hit`).
+  - `ossfs2 p2p prefetch --addr <host:port> --scope <sc> --path <p> --size <sz> --start-blk 0 --count 16`: server-side warm-up (`POST /p2p/v1/prefetch`).
+  - `ossfs2 p2p put --addr <host:port> --scope <sc> --path <p> --file <local> [--skip-if-cached]`: push-seed local artifacts into Root/Agent cache (`PUT /p2p/v1/block`).
+  - `ossfs2 p2p cat --addr <host:port> --scope <sc> --path <p> [--range bytes=0-65535] [-o out]`: fetch via RFC 7233 HTTP Range gateway (`GET /p2p/v1/object?scope=...&path=...`) without FUSE mount.
+- **Local Cache Engine, Virtual Archives & Host Observability**:
+  - Heterogeneous NVMe striping: `--ssd_device_path=/dev/nvme0n1:3,/dev/nvme1n1:1` (or `--ssd-dir /data00/s0:3,/data01/s1:1`) routes blocks via O(log N) CDF proportional to `:weight` with per-shard fault isolation.
+  - Wired SSD policy flags (`mount` / `p2p-root` / `p2p-agent`): `--ssd_crc_mode=always|once_per_boot|off`, `--ssd_high_priority_reserve_pct=<0..50>` (auto-tagged `cache_priority=1` on OverlayBD/archive headers, footers & small metadata reads), `--ssd_seq_cutoff_bytes=<size>` (with `--ssd_admission_policy=seq_cutoff`), and `--ssd_scope_quotas="s3:tenantA=1GiB"` (hot-updatable via UDS `ssd-scope-quota <scope> <size>` or HTTP `POST /p2p/v1/admin/ssd-quota?scope=...&bytes=...`).
+  - Read-only SHM ShortCircuit LRU refresh: pass `--shm_readonly_touch_addr=<owner_host:port|unix:path>` so read-only attached processes asynchronously forward throttled `POST /p2p/v1/admin/shm-touch` notifications to the writer process without blocking lock-free reads.
+  - Virtual archive FUSE mount: `ossfs2 archive-mount <mnt> --archive <shard.tar|shard.tar.gz> [--gzip-index <shard.gzidx>] [--ssd-dir ...] [--roots ...]` exposes WebDataset/OCI tar archives as read-only POSIX directories without extraction.
+  - Cross-process host Prometheus rollup: pass `--host_metrics_shm=/dev/shm/ossfs2_host.shm` across co-located `mount` / `p2p-agent` / `p2p-root` processes; the `flock`-elected leader automatically reaps dead `SIGKILL`ed PIDs and appends `ossfs2_host_*` metrics to `/p2p/v1/metrics` (supports `Accept-Encoding: gzip`) and UDS `host-metrics`.
+
+## 8. Hot-Path Safety, Subhealth Arbitration, Lossless UDS Hot-Upgrade & Controlled Verification
+
+- **Photon vCPU Anti-Jitter & Native Hang Stack Capture**:
+  - CPU-heavy compression kernels (>= 256 KiB) invoked from Photon coroutines are offloaded onto `ComputeOffloadPool` (`src/common/compute_offload.{h,cpp}`) with cooperative coroutine yields, pre-enqueue/pre-run deadline pruning (`DeadlineBudget`), and post-yield state revalidation; `WorkThreadBusyAdmission` enforces per-thread CPU busy budgets with high-priority debt borrowing and low-priority starvation floors. Inspect via `ossfs2 admin --socket <sock> compute-offload-stats`.
+  - `WorkerThreadHangWatchdog` (`src/common/op_hang_monitor.{h,cpp}`) monitors registered worker/Photon OS thread heartbeats and captures up to 64 native stack frames via an async-signal-safe `SIGRTMIN+2` `backtrace()` handler (`dladdr` symbolization runs safely outside the signal handler), exposed inside `cd-inflight` JSON (`thread_watchdog`).
+- **Compression Overload Bypass, RDMA Receive Fence & SPDK DMA Quarantine**:
+  - `CompressInflightLimiter` guards `p2p_wire_compress_adaptive()` with per-thread/global inflight caps and a consecutive-slow silent bypass circuit breaker, falling back to raw wire transfer under CPU pressure to protect P99 tail latency (`ossfs2_tiered_cache_p2p_compress_bypassed_*`).
+  - On RDMA timeout or CQ error, `RdmaRcEndpoint::fence_qp_to_error()` + `RdmaReceiveFence` (`src/common/dma_safety.h`) retire the QP generation and move the RC QP to `IBV_QPS_ERR` before resetting the connection or reusing receive MR memory (`ossfs2_tiered_cache_p2p_rdma_fence_resets_total`).
+  - Timed-out or hot-removed SPDK NVMe I/Os are pinned in `DmaTimeoutQuarantine` until late hardware completion arrives or `close_target()` guarantees quiescence, preventing late DMA UAF and tripping `SpdkIoEngine::health_check()` when active quarantined ops breach threshold (`*_io_engine_dma_quarantined_active`, `*_io_engine_dma_quarantined_bytes`).
+- **P2P Monotonic Budget, Cross-Request Read Coalescing & 4-Stage Subhealth Arbitration**:
+  - `TierReadContext::deadline_us` propagates across Agent/Peer/Root hops via `X-Ossfs2-P2P-Budget-Ms`, clamping redirects, retries, and backoff to one shared monotonic budget and pruning already-expired requests with `-ETIMEDOUT` / `504 Gateway Timeout`.
+  - `AdjacentReadCoalescer` (`enable_cross_req_coalesce`) merges concurrent adjacent block misses into a single `read_blocks_batch()` RPC and slices responses per waiter.
+  - `P2pSubhealthArbitrator` runs 4 stages before peer blacklisting: `LocalClientSlow` (suppresses false peer blacklisting when >= 60% of >= 2 distinct peers are simultaneously slow) -> `FileOriginSlow` (suppresses peer ejection when only one file is slow across multiple nodes) -> `EjectSlowPeer` -> `QuarantineBlackhole` (immediate quarantine on repeated zero-byte timeouts). Exported via `ossfs2_tiered_cache_p2p_subhealth_*` Prometheus counters.
+- **Cache Intelligence, Standalone UDS Hot-Upgrade & Remote Fault/Coverage Controls**:
+  - `OnDemandReadaheadTracker` (`SequenceFlowSlot` watermark readahead with hit/miss feedback), 2-tier `HierarchicalHotspotAnalyzer` (inspect live Top-K via `ossfs2 admin --socket <sock> tiered-cache-hotspots 32`), and `UnalignedRangeLocker` (4K overlapping RMW range serialization without global lock).
+  - `DirectUdsHotUpgradeServer` / `DirectUdsHotUpgradeClient` (`src/common/hot_upgrade_protocol.{h,cpp}`) provide systemd-free 3-phase UDS `SCM_RIGHTS` FD handoff (`UPGRADE_HANDSHAKE -> UPGRADE_MIGRATE_DEVICE -> UPGRADE_EXIT`) with deterministic rollback if capability negotiation or state restore fails.
+  - Runtime descriptor fault injection (`DynamicFaultRegistry`) and sharded path coverage observation (`CoverageObservationManager`) are controllable over live UDS admin sockets with zero hot-path overhead when idle:
+    - `fault-list` / `fault-apply <name> [prob=1.0] [duration_ms=0] [max=0] [delay_us=0]` / `fault-disable <name>` / `fault-disable-all`
+    - `coverage-enable` / `coverage-disable` / `coverage-stats` / `coverage-points` / `coverage-dump [cursor[,limit]]` / `coverage-reset`

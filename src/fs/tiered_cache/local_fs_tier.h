@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -62,6 +63,14 @@ class LocalFsTier : public ICacheTier {
     bool demote_mem_to_ssd_on_evict = false;
     bool async_ssd_writeback = true;
     size_t async_ssd_max_queued_bytes = 64ULL * 1024 * 1024;
+    // P1-2: L2 SSD admission control & queue high-watermark backpressure.
+    // ssd_admit_min_hits=1 preserves default admit-on-first-put; set to 2 to
+    // require a 2Q revisit before persisting into L2 SSD (suppressing single-
+    // pass scan write amplification). Above ssd_backpressure_high_watermark_pct
+    // of async_ssd_max_queued_bytes, cold 1-hit scan blocks skip L2 SSD while
+    // revisited hot blocks (>=2 hits) still use the reserved upper headroom.
+    uint32_t ssd_admit_min_hits = 1;
+    uint32_t ssd_backpressure_high_watermark_pct = 75;
     uint64_t block_size = 1024ULL * 1024;
   };
 
@@ -74,7 +83,9 @@ class LocalFsTier : public ICacheTier {
               bool promote_ssd_to_mem = true,
               bool demote_mem_to_ssd_on_evict = false,
               uint64_t block_size = 1024ULL * 1024,
-              bool async_ssd_writeback = true);
+              bool async_ssd_writeback = true,
+              uint32_t ssd_admit_min_hits = 1,
+              uint32_t ssd_backpressure_high_watermark_pct = 75);
 
   ~LocalFsTier() override;
 
@@ -103,6 +114,24 @@ class LocalFsTier : public ICacheTier {
   }
   uint64_t ssd_async_writes_dropped() const {
     return ssd_async_writes_dropped_.load(std::memory_order_relaxed);
+  }
+  uint64_t ssd_admission_skips() const {
+    return ssd_admission_skips_.load(std::memory_order_relaxed);
+  }
+  uint64_t ssd_backpressure_skips() const {
+    return ssd_backpressure_skips_.load(std::memory_order_relaxed);
+  }
+  void set_ssd_admission_policy(uint32_t min_hits,
+                                uint32_t backpressure_high_watermark_pct) {
+    opts_.ssd_admit_min_hits = min_hits > 0 ? min_hits : 1u;
+    opts_.ssd_backpressure_high_watermark_pct =
+        backpressure_high_watermark_pct > 100
+            ? 100u
+            : backpressure_high_watermark_pct;
+  }
+  void set_async_ssd_max_queued_bytes(size_t max_bytes) {
+    std::lock_guard<std::mutex> lk(ssd_wb_mu_);
+    opts_.async_ssd_max_queued_bytes = max_bytes;
   }
 
   // Returns granular per-medium stats ([l1_shm, l2_ssd] for enabled media).
@@ -139,8 +168,10 @@ class LocalFsTier : public ICacheTier {
 
   static std::string make_path_key(std::string_view scope,
                                    std::string_view path);
+  uint8_t record_access_sketch(const TierCacheKey &key);
+  void reset_access_sketch();
   void enqueue_async_ssd_write(const TierCacheKey &key, const void *data,
-                               size_t len);
+                               size_t len, uint8_t sketch_hits);
   void ssd_wb_worker_loop();
   void stop_async_ssd_writer(bool drain);
 
@@ -168,6 +199,14 @@ class LocalFsTier : public ICacheTier {
   std::atomic<uint64_t> ssd_async_writes_queued_{0};
   std::atomic<uint64_t> ssd_async_writes_completed_{0};
   std::atomic<uint64_t> ssd_async_writes_dropped_{0};
+  std::atomic<uint64_t> ssd_admission_skips_{0};
+  std::atomic<uint64_t> ssd_backpressure_skips_{0};
+
+  // Lock-free 2-hash Count-Min 2-bit saturating sketch (8 KiB) for lightweight
+  // 2Q revisit admission & sequential cold-scan suppression under backpressure.
+  static constexpr size_t kAdmitSketchBuckets = 8192;
+  std::array<std::atomic<uint8_t>, kAdmitSketchBuckets> ssd_admit_sketch_{};
+  std::atomic<uint64_t> ssd_admit_ops_{0};
 };
 
 }  // namespace tiered_cache

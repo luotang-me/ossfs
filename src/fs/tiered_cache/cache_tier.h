@@ -28,6 +28,7 @@
 #endif
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -254,6 +255,37 @@ struct TierReadContext {
   uint32_t cache_idle_ttl_sec = 0;
   // When true, skips peer tree redirect and reads directly from Root.
   bool direct_root_fetch = false;
+  // Cache slot priority hint (0 = normal, 1 = high/metadata/footer reserved).
+  uint8_t cache_priority = 0;
+  // Shared monotonic steady-clock deadline in microseconds (0 = unbounded).
+  // Propagated across P2P hops, retries, redirects, and batch coalescing so
+  // chained calls never multiply tail timeouts (UniStore BlockProxy budget).
+  uint64_t deadline_us = 0;
+
+  static uint64_t steady_now_us() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+
+  void set_timeout_ms(uint64_t timeout_ms) {
+    deadline_us = (timeout_ms > 0) ? (steady_now_us() + timeout_ms * 1000ULL) : 0;
+  }
+
+  bool is_expired(uint64_t now_us = 0) const {
+    if (deadline_us == 0) return false;
+    const uint64_t cur = now_us > 0 ? now_us : steady_now_us();
+    return cur >= deadline_us;
+  }
+
+  uint64_t remaining_ms(uint64_t default_ms, uint64_t now_us = 0) const {
+    if (deadline_us == 0) return default_ms;
+    const uint64_t cur = now_us > 0 ? now_us : steady_now_us();
+    if (cur >= deadline_us) return 0;
+    const uint64_t rem_ms = (deadline_us - cur + 999ULL) / 1000ULL;
+    return default_ms > 0 ? std::min(default_ms, rem_ms) : rem_ms;
+  }
 
   // Output telemetry populated by TieredCachePipeline / tiers:
   CacheTierKind hit_tier = CacheTierKind::kUnknown;

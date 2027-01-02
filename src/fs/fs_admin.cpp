@@ -20,12 +20,16 @@
 #include "admin/uds_server.h"
 #include "common/access_log.h"
 #include "common/build_version.h"
+#include "common/compute_offload.h"
+#include "common/coverage_observation.h"
 #include "common/failpoint.h"
+#include "common/fault_injector.h"
 #include "common/jemalloc_helper.h"
 #include "common/live_config.h"
 #include "common/mount_manager.h"
 #include "common/ops_self_heal.h"
 #include "common/sharded_doubly_buffered_data.h"
+#include "common/shm_metrics_aggregator.h"
 #include "oss/clouddrive/cd_cache_bypass.h"
 #include "common/mount_record_store.h"
 #include "common/mount_tracer.h"
@@ -44,6 +48,7 @@
 #include "fs/smart_prefetch.h"
 #include "metric/metrics.h"
 #include "metric/metrics_server.h"
+#include "options.h"
 
 #include <mutex>
 #include <sstream>
@@ -156,7 +161,8 @@ std::string OssFs::process_uds_request(std::string_view action,
            "\"lock-clear\",\"mountpoint\",\"debug-bundle\","
            "\"tiered-cache\",\"tiered-cache-chain\",\"tiered-cache-roots\","
            "\"shm-status\",\"shm-allocator\",\"shm-subsets\","
-           "\"shm-resize\",\"shm-rebalance\",\"ssd-status\",\"ssd-scrub\"]}";
+           "\"shm-resize\",\"shm-rebalance\",\"shm-touch\","
+           "\"ssd-status\",\"ssd-scrub\",\"ssd-scope-quota\",\"host-metrics\"]}";
   } else if (action == "metrics") {
     return Metric::format_prometheus_metrics_cached();
   } else if (action == "heartbeat" || action == "cd-heartbeat") {
@@ -905,20 +911,49 @@ std::string OssFs::process_uds_request(std::string_view action,
            ",\"background\":" + std::to_string(sum.scheduled_background.size()) +
            "}";
   } else if (action == "tiered-cache" || action == "tiered-cache-chain" ||
-             action == "tiered-cache-roots" || action == "shm-status" ||
+             action == "tiered-cache-roots" ||
+             action == "tiered-cache-hotspots" || action == "shm-status" ||
              action == "shm-allocator" || action == "shm-subsets" ||
              action == "shm-resize" || action == "shm-rebalance" ||
-             action == "ssd-status" || action == "ssd-scrub" ||
+             action == "shm-touch" || action == "ssd-status" ||
+             action == "ssd-scrub" || action == "ssd-scope-quota" ||
              action == "cd-tiered-cache" || action == "cd-tiered-cache-chain" ||
-             action == "cd-tiered-cache-roots" || action == "cd-shm-status" ||
+             action == "cd-tiered-cache-roots" ||
+             action == "cd-tiered-cache-hotspots" ||
+             action == "cd-shm-status" ||
              action == "cd-shm-allocator" || action == "cd-shm-subsets" ||
              action == "cd-shm-resize" || action == "cd-shm-rebalance" ||
-             action == "cd-ssd-status" || action == "cd-ssd-scrub") {
+             action == "cd-shm-touch" || action == "cd-ssd-status" ||
+             action == "cd-ssd-scrub" || action == "cd-ssd-scope-quota") {
     if (auto *store = get_obj_store_direct()) {
       std::string out = store->handle_tiered_cache_admin(action, param);
       if (!out.empty()) return out;
     }
     return "{\"enabled\":false,\"error\":\"tiered_cache disabled\"}";
+  } else if (action == "fault-list" || action == "fault-apply" ||
+             action == "fault-disable" || action == "fault-disable-all") {
+    return DynamicFaultRegistry::global().handle_admin_command(action, param);
+  } else if (action == "coverage-enable" || action == "coverage-disable" ||
+             action == "coverage-stats" || action == "coverage-points" ||
+             action == "coverage-dump" || action == "coverage-reset") {
+    return CoverageObservationManager::global().handle_admin_command(action,
+                                                                     param);
+  } else if (action == "compute-offload-stats") {
+    return ComputeOffloadPool::global().stats_json();
+  } else if (action == "host-metrics" || action == "cd-host-metrics") {
+    std::string shm_path = !param.empty() ? std::string(param)
+                                          : FLAGS_host_metrics_shm;
+    if (shm_path.empty()) {
+      return "# host_metrics_shm disabled (set --host_metrics_shm=<path>)\n";
+    }
+    ShmMetricsAggregator agg;
+    if (agg.open(shm_path, /*unlink_on_destroy=*/false) != 0) {
+      return "{\"ok\":false,\"error\":\"failed to open host_metrics_shm\"}";
+    }
+    (void)agg.reap_dead_processes();
+    std::string out = agg.render_prometheus("ossfs2_host");
+    agg.close();
+    return out;
   }
 
   std::string output = "Not supported for action \"" + std::string(action) +

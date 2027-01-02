@@ -711,6 +711,10 @@ struct CloudDriveConfig {
   bool p2p_tls_insecure_skip_verify = false;
   std::string p2p_wire_compress = "auto";  // "off", "auto", "lz4", "zstd"
   uint64_t p2p_timeout_ms = 500;
+  uint64_t p2p_peer_soft_timeout_ms = 400;
+  uint64_t p2p_peer_hedge_delay_ms = 120;
+  uint32_t p2p_peer_slow_consecutive_eject = 3;
+  uint64_t p2p_root_stripe_bytes = 256ULL * 1024 * 1024;
   uint32_t p2p_ttl = 8;
   uint32_t p2p_max_redirects = 8;
   uint64_t p2p_blacklist_ttl_sec = 15;
@@ -721,11 +725,17 @@ struct CloudDriveConfig {
   uint64_t p2p_rdma_mr_mb = 16;
   uint32_t p2p_rdma_tos = 0;
   uint32_t p2p_rdma_qps = 8;
+  int32_t p2p_rdma_gid_idx = -1;
+  std::string p2p_root_backup_file;
+  std::string p2p_root_prefix_groups;
+  std::string p2p_domain;
   uint32_t p2p_heartbeat_interval_sec = 0;
   bool p2p_async_root_invalidate = true;
   uint32_t tiered_cache_parallel_fetch = 4;
   uint32_t tiered_cache_prefetch_ahead = 0;
   bool ssd_async_writeback = true;
+  uint32_t ssd_admit_min_hits = 1;
+  uint32_t ssd_backpressure_high_watermark_pct = 75;
   bool tiered_cache_adaptive_batch_prefetch = true;
   std::string ssd_cache_engine = "sparse_file";  // "sparse_file" | "chunk_block"
   std::string ssd_io_engine = "posix";           // "auto"|"posix"|"posix_direct"|"libaio"|"io_uring"|"spdk"|"memory"
@@ -734,6 +744,11 @@ struct CloudDriveConfig {
   uint32_t ssd_io_queues = 4;
   bool ssd_io_uring_sqpoll = false;
   bool ssd_io_uring_iopoll = false;
+  std::string ssd_spdk_poll_mode = "hybrid";  // "hybrid" | "polling" | "interrupt"
+  uint32_t ssd_spdk_reactors = 1;
+  uint32_t ssd_spdk_mem_mb = 512;
+  uint64_t ssd_spdk_io_timeout_ms = 5000;
+  bool ssd_spdk_enable_wrr = false;
   std::string ssd_admission_policy = "always";   // "always" | "tinylfu"
   uint32_t ssd_watermark_l1_pct = 75;
   uint32_t ssd_watermark_l2_pct = 90;

@@ -31,7 +31,9 @@
 #include <unordered_set>
 #include <vector>
 
+#include "cache_intelligence.h"
 #include "cache_tier.h"
+#include "p2p_protocol.h"
 
 namespace OssFileSystem {
 namespace tiered_cache {
@@ -65,6 +67,10 @@ class TieredCachePipeline {
     uint32_t prefetch_blocks_ahead = 0;       // Explicit async read-ahead (0=off)
     bool adaptive_batch_prefetch = true;      // Auto-batch sequential P2P/Root reads
     uint32_t adaptive_batch_prefetch_blocks = 4;  // Initial batch window (grows up to 8)
+    // UniStore BlockProxy cross-request adjacent physical read coalescing:
+    bool enable_cross_req_coalesce = false;
+    uint64_t coalesce_window_us = 250;
+    size_t coalesce_max_blocks = 8;
   };
 
   explicit TieredCachePipeline(Options opts);
@@ -171,6 +177,18 @@ class TieredCachePipeline {
   uint64_t total_read_bytes() const {
     return total_read_bytes_.load(std::memory_order_relaxed);
   }
+  uint64_t deadline_expired_reads() const {
+    return deadline_expired_reads_.load(std::memory_order_relaxed);
+  }
+  AdjacentReadCoalescer::Stats cross_req_coalesce_stats() const {
+    return read_coalescer_ ? read_coalescer_->stats()
+                           : AdjacentReadCoalescer::Stats{};
+  }
+  OnDemandReadaheadTracker &readahead_tracker() { return readahead_tracker_; }
+  HierarchicalHotspotAnalyzer &hotspot_analyzer() { return hotspot_analyzer_; }
+  const HierarchicalHotspotAnalyzer &hotspot_analyzer() const {
+    return hotspot_analyzer_;
+  }
   std::string stats_json() const;
   void append_prometheus_metrics(std::string &out,
                                  std::string_view prefix = "ossfs2_tiered_cache") const;
@@ -220,6 +238,7 @@ class TieredCachePipeline {
 
   std::mutex sf_mu_;
   std::unordered_map<std::string, std::shared_ptr<FlightState>> inflight_;
+  std::unique_ptr<AdjacentReadCoalescer> read_coalescer_;
 
   // Bounded async sequential read-ahead worker (handles both explicit
   // `prefetch_blocks_ahead` and adaptive multi-block `/p2p/v1/blocks` batch
@@ -237,6 +256,8 @@ class TieredCachePipeline {
   };
   std::mutex seq_mu_;
   std::unordered_map<std::string, SeqReadState> seq_states_;
+  OnDemandReadaheadTracker readahead_tracker_;
+  HierarchicalHotspotAnalyzer hotspot_analyzer_;
 
   std::mutex pf_mu_;
   std::condition_variable pf_cv_;
@@ -252,6 +273,7 @@ class TieredCachePipeline {
   std::atomic<uint64_t> prefetch_blocks_{0};
   std::atomic<uint64_t> total_reads_{0};
   std::atomic<uint64_t> total_read_bytes_{0};
+  std::atomic<uint64_t> deadline_expired_reads_{0};
 };
 
 }  // namespace tiered_cache

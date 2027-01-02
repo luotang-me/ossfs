@@ -22,6 +22,7 @@
 #include <thread>
 
 #include "common/logger.h"
+#include "chunk_block_cache_engine.h"
 
 namespace OssFileSystem {
 namespace tiered_cache {
@@ -38,15 +39,21 @@ StripedChunkBlockEngine::StripedChunkBlockEngine(
     std::vector<ShardConfig> shards, Options opts)
     : opts_(opts) {
   shards_.reserve(shards.size());
+  weight_cdf_.reserve(shards.size());
+  total_weight_ = 0;
   for (size_t i = 0; i < shards.size(); ++i) {
     if (!shards[i].engine) continue;
     auto st = std::make_unique<ShardState>();
     st->label = shards[i].label.empty() ? ("shard_" + std::to_string(i))
                                         : std::move(shards[i].label);
     st->engine = std::move(shards[i].engine);
+    st->weight = std::clamp<uint32_t>(shards[i].weight > 0 ? shards[i].weight : 1,
+                                      1u, 1000u);
     if (shards_.empty() && st->engine->block_size() > 0) {
       block_size_ = st->engine->block_size();
     }
+    total_weight_ += st->weight;
+    weight_cdf_.push_back(total_weight_);
     shards_.push_back(std::move(st));
   }
 }
@@ -61,13 +68,46 @@ size_t StripedChunkBlockEngine::shard_index_for(const TierCacheKey &key) const {
   h ^= h >> 33;
   h *= 0xFF51AFD7ED558CCDULL;
   h ^= h >> 33;
-  return static_cast<size_t>(h % shards_.size());
+  if (total_weight_ == shards_.size() || weight_cdf_.empty()) {
+    return static_cast<size_t>(h % shards_.size());
+  }
+  const uint64_t bucket = h % total_weight_;
+  auto it = std::upper_bound(weight_cdf_.begin(), weight_cdf_.end(), bucket);
+  size_t idx = static_cast<size_t>(it - weight_cdf_.begin());
+  return idx < shards_.size() ? idx : (shards_.size() - 1);
 }
 
 std::shared_ptr<ICacheEngine> StripedChunkBlockEngine::shard_engine(
     size_t shard_idx) const {
   if (shard_idx >= shards_.size()) return nullptr;
   return shards_[shard_idx]->engine;
+}
+
+void StripedChunkBlockEngine::set_scope_quota(std::string_view scope,
+                                              uint64_t max_bytes) {
+  if (shards_.empty()) return;
+  const uint64_t tw = total_weight_ > 0 ? total_weight_ : shards_.size();
+  for (auto &s : shards_) {
+    auto cb = std::dynamic_pointer_cast<ChunkBlockCacheEngine>(s->engine);
+    if (!cb) continue;
+    if (max_bytes == 0) {
+      cb->set_scope_quota(scope, 0);
+    } else {
+      uint64_t share = (max_bytes / tw) * s->weight;
+      if (share < cb->block_size()) share = cb->block_size();
+      cb->set_scope_quota(scope, share);
+    }
+  }
+}
+
+uint64_t StripedChunkBlockEngine::scope_used_bytes(
+    std::string_view scope) const {
+  uint64_t total = 0;
+  for (const auto &s : shards_) {
+    auto cb = std::dynamic_pointer_cast<ChunkBlockCacheEngine>(s->engine);
+    if (cb) total += cb->scope_used_bytes(scope);
+  }
+  return total;
 }
 
 bool StripedChunkBlockEngine::shard_available(ShardState &s) const {

@@ -24,6 +24,7 @@
 
 #include "cache_tier.h"
 #include "engine/cache_engine.h"
+#include "engine/chunk_block_cache_engine.h"
 #include "oss/clouddrive/cd_read_cache.h"
 #include "storage/storage_io_engine.h"
 
@@ -71,8 +72,18 @@ class LocalSsdTier : public ICacheTier {
     uint32_t io_queues = 4;
     bool io_uring_sqpoll = false;
     bool io_uring_iopoll = false;
+    storage::SpdkPollMode spdk_poll_mode = storage::SpdkPollMode::kHybrid;
+    uint32_t spdk_reactor_threads = 1;
+    uint32_t spdk_mem_mb = 512;
+    uint64_t spdk_io_timeout_ms = 5000;
+    bool spdk_enable_wrr = false;
     engine::AdmissionPolicyKind admission_policy =
         engine::AdmissionPolicyKind::kAlways;
+    uint64_t seq_cutoff_bytes = 4ULL * 1024 * 1024;
+    engine::ChunkBlockCacheEngine::CrcVerifyMode crc_verify_mode =
+        engine::ChunkBlockCacheEngine::CrcVerifyMode::kAlways;
+    uint32_t high_priority_reserve_pct = 0;
+    std::string scope_quotas;  // Optional "scopeA=1GiB;scopeB=512MiB"
     uint32_t watermark_l1_pct = 75;
     uint32_t watermark_l2_pct = 90;
     uint64_t qos_fg_read_mbps = 0;
@@ -124,6 +135,10 @@ class LocalSsdTier : public ICacheTier {
   size_t read_blocks_batch(std::vector<engine::BlockReadItem> &items);
   int put_blocks_batch(const std::vector<engine::BlockWriteItem> &items);
   int flush_meta();
+
+  // Dynamic per-scope SSD byte quota management (ChunkBlock / StripedChunkBlock).
+  int set_scope_quota(std::string_view scope, uint64_t max_bytes);
+  uint64_t scope_used_bytes(std::string_view scope) const;
 
   std::string engine_stats_json() const;
   void append_prometheus_metrics(

@@ -16,9 +16,14 @@
 
 #pragma once
 
+#include <pthread.h>
+
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -290,8 +295,8 @@ class ScopedSlotAttach {
 // RAII guard for updating SdkRequestStage on the current thread's active slot.
 class SdkStageGuard {
  public:
-  explicit SdkStageGuard(SdkRequestStage stage,
-                         InflightOpTracker *tracker = nullptr)
+  SdkStageGuard(SdkRequestStage stage,
+                InflightOpTracker *tracker = nullptr)
       : tracker_(tracker ? tracker : &InflightOpTracker::global()),
         slot_(InflightOpTracker::current_thread_slot()) {
     if (slot_ >= 0) {
@@ -310,6 +315,124 @@ class SdkStageGuard {
  private:
   InflightOpTracker *tracker_;
   int slot_;
+};
+
+// Worker/Coroutine OS-thread hang watchdog with async-signal-safe native stack
+// dump (inspired by UniStore CoThreadHangWatchdog):
+//   - Registered worker/Photon host threads periodically touch
+//     `update_heartbeat()` (single relaxed atomic store).
+//   - When a registered thread stalls beyond `threshold_us`, the background
+//     watchdog sends a dedicated real-time signal (`pthread_kill`) so the
+//     stalled thread captures up to 64 native stack frames inside an
+//     async-signal-safe handler via `::backtrace()` with zero heap allocs or
+//     locks.
+//   - Symbolization (`dladdr`) happens safely outside the signal handler on
+//     the watchdog thread and is logged + exposed in diagnostics JSON.
+class WorkerThreadHangWatchdog {
+ public:
+  static constexpr size_t kNativeStackMaxDepth = 64;
+  using NativeStackFrames = std::array<void *, kNativeStackMaxDepth>;
+
+  struct WatchdogEntry {
+    std::string name;
+    int tid = 0;
+    pthread_t pthread_id = 0;
+    std::atomic<bool> stopped{false};
+    std::atomic<uint64_t> last_heartbeat_us{0};
+    std::atomic<uint64_t> last_hang_report_us{0};
+    std::atomic<uint64_t> hang_count{0};
+    NativeStackFrames native_stack_frames{};
+    std::atomic<size_t> native_stack_depth{0};
+    std::atomic<uint64_t> native_stack_request_seq{0};
+    std::atomic<uint64_t> native_stack_completed_seq{0};
+    std::mutex dump_mu;
+    std::string last_stack_dump;
+  };
+
+  WorkerThreadHangWatchdog() = default;
+  ~WorkerThreadHangWatchdog();
+
+  WorkerThreadHangWatchdog(const WorkerThreadHangWatchdog &) = delete;
+  WorkerThreadHangWatchdog &operator=(const WorkerThreadHangWatchdog &) = delete;
+
+  static WorkerThreadHangWatchdog &global();
+
+  // Registers the current OS thread (sets thread-local pointer used by the
+  // async-signal-safe handler) and returns its WatchdogEntry handle.
+  std::shared_ptr<WatchdogEntry> register_current_thread(
+      const std::string &name);
+  void unregister_thread(const std::shared_ptr<WatchdogEntry> &entry);
+
+  // Fast-path heartbeat touch (single atomic store).
+  static void update_heartbeat(const std::shared_ptr<WatchdogEntry> &entry,
+                               uint64_t now_us = 0);
+  static void mark_stopped(const std::shared_ptr<WatchdogEntry> &entry);
+
+  // Triggers an async-signal-safe native stack capture on `entry->pthread_id`
+  // and waits up to `timeout_us` for completion. Returns true on capture.
+  bool request_native_stack_dump(const std::shared_ptr<WatchdogEntry> &entry,
+                                 uint64_t timeout_us, std::string *dump_out);
+
+  // Checks if `entry` exceeded `threshold_us` since last heartbeat; if so,
+  // captures its native stack trace and populates `stalled_us` & `dump_out`.
+  bool detect_hang(const std::shared_ptr<WatchdogEntry> &entry, uint64_t now_us,
+                   uint64_t threshold_us, uint64_t *stalled_us,
+                   std::string *dump_out);
+
+  // Starts/stops background watchdog thread scanning registered workers.
+  void start(uint64_t threshold_ms, uint64_t report_interval_ms = 5000,
+             uint64_t scan_interval_ms = 500);
+  void stop();
+
+  // Formats registered worker threads & last captured hang stacks as JSON.
+  std::string format_status_json(uint64_t threshold_us = 0) const;
+
+  uint64_t total_hang_dumps() const {
+    return total_hang_dumps_.load(std::memory_order_relaxed);
+  }
+  static int native_stack_signal();
+
+ private:
+  static void install_signal_handler_once();
+  static void signal_handler(int signo);
+  static std::string symbolize_frames(const void *const *frames, size_t depth);
+  static uint64_t steady_now_us();
+
+  mutable std::mutex mu_;
+  std::vector<std::shared_ptr<WatchdogEntry>> entries_;
+  std::atomic<bool> running_{false};
+  std::atomic<uint64_t> total_hang_dumps_{0};
+  std::thread thread_;
+};
+
+// RAII registration guard for a worker/Photon host thread.
+class ScopedThreadWatchdog {
+ public:
+  explicit ScopedThreadWatchdog(
+      const std::string &name,
+      WorkerThreadHangWatchdog *wd = nullptr)
+      : wd_(wd ? wd : &WorkerThreadHangWatchdog::global()),
+        entry_(wd_->register_current_thread(name)) {}
+
+  ~ScopedThreadWatchdog() {
+    if (entry_) {
+      WorkerThreadHangWatchdog::mark_stopped(entry_);
+      wd_->unregister_thread(entry_);
+    }
+  }
+
+  ScopedThreadWatchdog(const ScopedThreadWatchdog &) = delete;
+  ScopedThreadWatchdog &operator=(const ScopedThreadWatchdog &) = delete;
+
+  void heartbeat() { WorkerThreadHangWatchdog::update_heartbeat(entry_); }
+  const std::shared_ptr<WorkerThreadHangWatchdog::WatchdogEntry> &entry()
+      const {
+    return entry_;
+  }
+
+ private:
+  WorkerThreadHangWatchdog *wd_;
+  std::shared_ptr<WorkerThreadHangWatchdog::WatchdogEntry> entry_;
 };
 
 }  // namespace OssFileSystem

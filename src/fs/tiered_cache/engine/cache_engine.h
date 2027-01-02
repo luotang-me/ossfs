@@ -34,8 +34,9 @@ namespace tiered_cache {
 namespace engine {
 
 enum class DiskCacheEngineKind : uint8_t {
-  kSparseFile = 0,  // POSIX sparse files (retains FUSE splice / FUSE_PASSTHROUGH / sendfile)
-  kChunkBlock = 1,  // Dual-SuperBlock + 4K-aligned SlotMeta/Data engine over any IStorageIoEngine
+  kSparseFile = 0,    // POSIX sparse files with .meta bitmap (FD handoff + CRC32C)
+  kChunkBlock = 1,    // Dual-SuperBlock + 4K-aligned SlotMeta/Data engine over IStorageIoEngine
+  kFiemapSparse = 2,  // Zero-.meta DADI-style sparse file cache driven by FS_IOC_FIEMAP
 };
 
 inline const char *disk_cache_engine_kind_name(DiskCacheEngineKind k) {
@@ -44,6 +45,8 @@ inline const char *disk_cache_engine_kind_name(DiskCacheEngineKind k) {
       return "sparse_file";
     case DiskCacheEngineKind::kChunkBlock:
       return "chunk_block";
+    case DiskCacheEngineKind::kFiemapSparse:
+      return "fiemap";
     default:
       return "unknown";
   }
@@ -53,12 +56,17 @@ inline DiskCacheEngineKind parse_disk_cache_engine_kind(std::string_view s) {
   if (s == "chunk_block" || s == "chunk" || s == "block" || s == "raw") {
     return DiskCacheEngineKind::kChunkBlock;
   }
+  if (s == "fiemap" || s == "fiemap_sparse" || s == "full_file_cache" ||
+      s == "zero_meta") {
+    return DiskCacheEngineKind::kFiemapSparse;
+  }
   return DiskCacheEngineKind::kSparseFile;
 }
 
 enum class AdmissionPolicyKind : uint8_t {
-  kAlways = 0,   // Admit all blocks unconditionally
-  kTinyLfu = 1,  // Windowed 4-bit Count-Min Sketch frequency admission (scan resistance)
+  kAlways = 0,     // Admit all blocks unconditionally
+  kTinyLfu = 1,    // Windowed 4-bit Count-Min Sketch frequency admission (scan resistance)
+  kSeqCutoff = 2,  // Reject bulk sequential scans exceeding seq_cutoff_bytes (bcache/eic-p2p)
 };
 
 inline const char *admission_policy_kind_name(AdmissionPolicyKind k) {
@@ -67,6 +75,8 @@ inline const char *admission_policy_kind_name(AdmissionPolicyKind k) {
       return "always";
     case AdmissionPolicyKind::kTinyLfu:
       return "tinylfu";
+    case AdmissionPolicyKind::kSeqCutoff:
+      return "seq_cutoff";
     default:
       return "unknown";
   }
@@ -75,6 +85,9 @@ inline const char *admission_policy_kind_name(AdmissionPolicyKind k) {
 inline AdmissionPolicyKind parse_admission_policy_kind(std::string_view s) {
   if (s == "tinylfu" || s == "cms" || s == "lfu") {
     return AdmissionPolicyKind::kTinyLfu;
+  }
+  if (s == "seq_cutoff" || s == "seqcutoff" || s == "sequential_cutoff") {
+    return AdmissionPolicyKind::kSeqCutoff;
   }
   return AdmissionPolicyKind::kAlways;
 }

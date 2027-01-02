@@ -18,11 +18,17 @@
 
 #include <sys/types.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 
 #include "cache_tier.h"
 #include "shm_cache_engine.h"
@@ -66,6 +72,12 @@ class ShmFileCache : public ICacheTier {
     bool thick_provision = false;
     bool reattach_if_exists = true;
     bool read_only_attach = false;
+    // Optional owner HTTP/UDS address (e.g. "127.0.0.1:19701" or "unix:/run/ossfs2/agent.sock")
+    // notified asynchronously on throttled read-only SHM ShortCircuit hits via
+    // POST /p2p/v1/admin/shm-touch so the owner refreshes 2Q/LRU recency.
+    std::string readonly_touch_addr;
+    std::string readonly_touch_auth_secret;
+    uint64_t readonly_touch_throttle_ms = 5000;
     uint64_t reattach_wait_timeout_ms = 0;
     bool enable_crc32c = true;
     bool enable_hugepages = false;
@@ -179,6 +191,14 @@ class ShmFileCache : public ICacheTier {
   shm_engine::CacheInstance *shm_instance() const { return engine_.get(); }
 
   void set_evict_demote_callback(EvictDemoteCallback cb);
+  void set_readonly_touch_callback(
+      shm_engine::CacheInstance::ReadonlyTouchCallback cb,
+      uint64_t throttle_ms = 5000);
+  bool touch_key(std::string_view scope, std::string_view key);
+  uint64_t readonly_touch_emitted() const;
+  uint64_t readonly_touch_forwarded() const {
+    return touch_forwarded_.load(std::memory_order_relaxed);
+  }
   void set_scope_policy(std::string_view scope, const ScopePolicy &policy);
   uint64_t scope_used_bytes(std::string_view scope) const;
 
@@ -234,9 +254,18 @@ class ShmFileCache : public ICacheTier {
                                         uint64_t block_index);
   static std::string make_file_prefix_str(std::string_view path);
 
+  void start_touch_forwarder_if_needed();
+  void stop_touch_forwarder();
+
   Options opts_;
   uint64_t block_size_ = 0;
   std::unique_ptr<shm_engine::CacheInstance> engine_;
+  std::mutex touch_mu_;
+  std::condition_variable touch_cv_;
+  std::deque<std::pair<std::string, std::string>> touch_queue_;
+  bool touch_stop_ = false;
+  std::thread touch_worker_;
+  std::atomic<uint64_t> touch_forwarded_{0};
 };
 
 }  // namespace tiered_cache

@@ -2089,6 +2089,21 @@ std::string CloudDriveConfig::to_json() const {
   if (ssd_io_uring_iopoll) {
     lines.push_back(boolean("ssd_io_uring_iopoll", true));
   }
+  if (!ssd_spdk_poll_mode.empty() && ssd_spdk_poll_mode != "hybrid") {
+    lines.push_back(field("ssd_spdk_poll_mode", ssd_spdk_poll_mode));
+  }
+  if (ssd_spdk_reactors != 1) {
+    lines.push_back(num("ssd_spdk_reactors", ssd_spdk_reactors));
+  }
+  if (ssd_spdk_mem_mb != 512) {
+    lines.push_back(num("ssd_spdk_mem_mb", ssd_spdk_mem_mb));
+  }
+  if (ssd_spdk_io_timeout_ms != 5000) {
+    lines.push_back(num("ssd_spdk_io_timeout_ms", ssd_spdk_io_timeout_ms));
+  }
+  if (ssd_spdk_enable_wrr) {
+    lines.push_back(boolean("ssd_spdk_enable_wrr", true));
+  }
   if (!ssd_admission_policy.empty() && ssd_admission_policy != "always") {
     lines.push_back(field("ssd_admission_policy", ssd_admission_policy));
   }
@@ -2121,6 +2136,15 @@ std::string CloudDriveConfig::to_json() const {
   }
   if (!p2p_root_addrs.empty()) {
     lines.push_back(field("p2p_root_addrs", p2p_root_addrs));
+  }
+  if (!p2p_root_backup_file.empty()) {
+    lines.push_back(field("p2p_root_backup_file", p2p_root_backup_file));
+  }
+  if (!p2p_root_prefix_groups.empty()) {
+    lines.push_back(field("p2p_root_prefix_groups", p2p_root_prefix_groups));
+  }
+  if (!p2p_domain.empty()) {
+    lines.push_back(field("p2p_domain", p2p_domain));
   }
   if (!p2p_auth_secret.empty()) {
     lines.push_back(field("p2p_auth_secret", p2p_auth_secret));
@@ -2166,6 +2190,19 @@ std::string CloudDriveConfig::to_json() const {
   if (p2p_timeout_ms != 500) {
     lines.push_back(num("p2p_timeout_ms", p2p_timeout_ms));
   }
+  if (p2p_peer_soft_timeout_ms != 400) {
+    lines.push_back(num("p2p_peer_soft_timeout_ms", p2p_peer_soft_timeout_ms));
+  }
+  if (p2p_peer_hedge_delay_ms != 120) {
+    lines.push_back(num("p2p_peer_hedge_delay_ms", p2p_peer_hedge_delay_ms));
+  }
+  if (p2p_peer_slow_consecutive_eject != 3) {
+    lines.push_back(num("p2p_peer_slow_consecutive_eject",
+                        p2p_peer_slow_consecutive_eject));
+  }
+  if (p2p_root_stripe_bytes != 256ULL * 1024 * 1024) {
+    lines.push_back(num("p2p_root_stripe_bytes", p2p_root_stripe_bytes));
+  }
   if (p2p_ttl != 8) {
     lines.push_back(num("p2p_ttl", p2p_ttl));
   }
@@ -2190,8 +2227,18 @@ std::string CloudDriveConfig::to_json() const {
   if (p2p_rdma_qps != 8) {
     lines.push_back(num("p2p_rdma_qps", p2p_rdma_qps));
   }
+  if (p2p_rdma_gid_idx >= 0) {
+    lines.push_back(num("p2p_rdma_gid_idx", p2p_rdma_gid_idx));
+  }
   if (!ssd_async_writeback) {
     lines.push_back(boolean("ssd_async_writeback", false));
+  }
+  if (ssd_admit_min_hits != 1) {
+    lines.push_back(num("ssd_admit_min_hits", ssd_admit_min_hits));
+  }
+  if (ssd_backpressure_high_watermark_pct != 75) {
+    lines.push_back(num("ssd_backpressure_high_watermark_pct",
+                        ssd_backpressure_high_watermark_pct));
   }
   if (!tiered_cache_adaptive_batch_prefetch) {
     lines.push_back(boolean("tiered_cache_adaptive_batch_prefetch", false));
@@ -2688,6 +2735,15 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
       std::clamp<int64_t>(json_int(doc["ssd_io_queues"], 4), 1, 64));
   c.ssd_io_uring_sqpoll = json_bool(doc["ssd_io_uring_sqpoll"], false);
   c.ssd_io_uring_iopoll = json_bool(doc["ssd_io_uring_iopoll"], false);
+  c.ssd_spdk_poll_mode =
+      to_lower_ascii(json_str(doc["ssd_spdk_poll_mode"], "hybrid"));
+  c.ssd_spdk_reactors = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["ssd_spdk_reactors"], 1), 1, 8));
+  c.ssd_spdk_mem_mb = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["ssd_spdk_mem_mb"], 512), 64, 65536));
+  c.ssd_spdk_io_timeout_ms = static_cast<uint64_t>(
+      std::max<int64_t>(0, json_int(doc["ssd_spdk_io_timeout_ms"], 5000)));
+  c.ssd_spdk_enable_wrr = json_bool(doc["ssd_spdk_enable_wrr"], false);
   c.ssd_admission_policy =
       to_lower_ascii(json_str(doc["ssd_admission_policy"], "always"));
   c.ssd_watermark_l1_pct = static_cast<uint32_t>(
@@ -2707,6 +2763,9 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.p2p_root_discovery_dns = json_str(doc["p2p_root_discovery_dns"]);
   c.p2p_root_discovery_interval_sec = static_cast<uint32_t>(std::max<int64_t>(
       1, json_int(doc["p2p_root_discovery_interval_sec"], 15)));
+  c.p2p_root_backup_file = json_str(doc["p2p_root_backup_file"]);
+  c.p2p_root_prefix_groups = json_str(doc["p2p_root_prefix_groups"]);
+  c.p2p_domain = json_str(doc["p2p_domain"]);
   c.p2p_auth_secret = json_str(doc["p2p_auth_secret"]);
   c.p2p_auth_require_hmac = json_bool(doc["p2p_auth_require_hmac"], false);
   c.p2p_tls_enabled = json_bool(doc["p2p_tls_enabled"], false);
@@ -2720,6 +2779,15 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
   c.p2p_wire_compress = json_str(doc["p2p_wire_compress"], "auto");
   c.p2p_timeout_ms = static_cast<uint64_t>(
       std::max<int64_t>(20, json_int(doc["p2p_timeout_ms"], 500)));
+  c.p2p_peer_soft_timeout_ms = static_cast<uint64_t>(
+      std::max<int64_t>(20, json_int(doc["p2p_peer_soft_timeout_ms"], 400)));
+  c.p2p_peer_hedge_delay_ms = static_cast<uint64_t>(
+      std::max<int64_t>(0, json_int(doc["p2p_peer_hedge_delay_ms"], 120)));
+  c.p2p_peer_slow_consecutive_eject = static_cast<uint32_t>(std::clamp<int64_t>(
+      json_int(doc["p2p_peer_slow_consecutive_eject"], 3), 1, 32));
+  c.p2p_root_stripe_bytes = static_cast<uint64_t>(std::max<int64_t>(
+      0, json_int(doc["p2p_root_stripe_bytes"],
+                  static_cast<int64_t>(256ULL * 1024 * 1024))));
   c.p2p_ttl = static_cast<uint32_t>(
       std::clamp<int64_t>(json_int(doc["p2p_ttl"], 8), 1, 32));
   c.p2p_max_redirects = static_cast<uint32_t>(
@@ -2738,7 +2806,14 @@ int parse_cloud_drive_config(std::string_view text, CloudDriveConfig *cfg,
       std::clamp<int64_t>(json_int(doc["p2p_rdma_tos"], 0), 0, 255));
   c.p2p_rdma_qps = static_cast<uint32_t>(
       std::clamp<int64_t>(json_int(doc["p2p_rdma_qps"], 8), 1, 32));
+  c.p2p_rdma_gid_idx = static_cast<int32_t>(
+      std::clamp<int64_t>(json_int(doc["p2p_rdma_gid_idx"], -1), -1, 63));
   c.ssd_async_writeback = json_bool(doc["ssd_async_writeback"], true);
+  c.ssd_admit_min_hits = static_cast<uint32_t>(
+      std::clamp<int64_t>(json_int(doc["ssd_admit_min_hits"], 1), 1, 4));
+  c.ssd_backpressure_high_watermark_pct = static_cast<uint32_t>(
+      std::clamp<int64_t>(
+          json_int(doc["ssd_backpressure_high_watermark_pct"], 75), 10, 100));
   c.tiered_cache_adaptive_batch_prefetch =
       json_bool(doc["tiered_cache_adaptive_batch_prefetch"], true);
   c.p2p_heartbeat_interval_sec = static_cast<uint32_t>(

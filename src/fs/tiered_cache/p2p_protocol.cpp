@@ -34,7 +34,10 @@
 #include <sys/epoll.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
+#include <sys/un.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <cctype>
@@ -44,7 +47,11 @@
 #include <cstring>
 #include <set>
 #include <sstream>
+#include <thread>
 
+#include <photon/thread/thread.h>
+
+#include "common/compute_offload.h"
 #include "common/logger.h"
 #include "oss/clouddrive/cd_lz4.h"
 
@@ -92,6 +99,41 @@ bool set_nonblocking(int fd) {
 void set_tcp_nodelay(int fd) {
   int one = 1;
   (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+void set_tcp_keepalive(int fd) {
+  int one = 1;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+  int idle = 30;
+  (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+  int intvl = 10;
+  (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+#endif
+#ifdef TCP_KEEPCNT
+  int cnt = 3;
+  (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+}
+
+bool is_peer_loopback_fd(int fd) {
+  struct sockaddr_storage ss {};
+  socklen_t slen = sizeof(ss);
+  if (::getpeername(fd, reinterpret_cast<struct sockaddr *>(&ss), &slen) != 0) {
+    return false;
+  }
+  if (ss.ss_family == AF_UNIX) return true;
+  if (ss.ss_family == AF_INET) {
+    auto *s4 = reinterpret_cast<struct sockaddr_in *>(&ss);
+    return (ntohl(s4->sin_addr.s_addr) >> 24) == 127u;
+  }
+  if (ss.ss_family == AF_INET6) {
+    auto *s6 = reinterpret_cast<struct sockaddr_in6 *>(&ss);
+    return IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr);
+  }
+  return false;
 }
 
 int wait_fd_event(int fd, short events, uint64_t deadline_us,
@@ -341,6 +383,165 @@ int sendfile_or_ssl_nb(int sock_fd, SSL *ssl, int file_fd, off_t file_off,
     if (wr != 0) return wr;
     off += rn;
     rem -= static_cast<size_t>(rn);
+  }
+  return 0;
+}
+
+int throttle_egress_chunk(size_t chunk_bytes, uint64_t deadline_us, int stop_fd,
+                          P2pEgressLimiter *srv_limiter,
+                          uint64_t per_resp_mbps) {
+  if (srv_limiter && srv_limiter->rate_mbps() > 0) {
+    int rc = srv_limiter->acquire(chunk_bytes, deadline_us, stop_fd);
+    if (rc != 0) return rc;
+  }
+  if (per_resp_mbps > 0) {
+    const double bps = static_cast<double>(per_resp_mbps) * 1024.0 * 1024.0;
+    uint64_t wait_us =
+        static_cast<uint64_t>((static_cast<double>(chunk_bytes) * 1e6) / bps);
+    if (wait_us > 0) {
+      const uint64_t target_us = steady_now_us() + wait_us;
+      while (true) {
+        const uint64_t now = steady_now_us();
+        if (now >= target_us) break;
+        if (deadline_us > 0 && now >= deadline_us) return -ETIMEDOUT;
+        uint64_t rem_us = target_us - now;
+        if (deadline_us > 0 && deadline_us - now < rem_us) {
+          rem_us = deadline_us - now;
+        }
+        int ms = static_cast<int>(
+            std::max<uint64_t>(1, std::min<uint64_t>((rem_us + 999ULL) / 1000ULL,
+                                                     25ULL)));
+        if (stop_fd >= 0) {
+          struct pollfd pfd {
+            stop_fd, POLLIN, 0
+          };
+          int pr = ::poll(&pfd, 1, ms);
+          if (pr > 0 && (pfd.revents & POLLIN)) {
+            char peek = 0;
+            if (::recv(stop_fd, &peek, 1, MSG_PEEK) > 0 && peek == 'q') {
+              return -ECANCELED;
+            }
+            // Regular pipe does not support recv(MSG_PEEK); yield cleanly.
+            std::this_thread::sleep_for(
+                std::chrono::microseconds(std::min<uint64_t>(rem_us, 5000ULL)));
+          }
+        } else {
+          std::this_thread::sleep_for(
+              std::chrono::microseconds(std::min<uint64_t>(rem_us, 10000ULL)));
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+int write_all_nb_io_throttled(int fd, SSL *ssl, const char *data, size_t len,
+                              uint64_t deadline_us, int stop_fd,
+                              P2pEgressLimiter *srv_limiter,
+                              uint64_t per_resp_mbps) {
+  const bool need_throttle =
+      ((srv_limiter && srv_limiter->rate_mbps() > 0) || per_resp_mbps > 0);
+  if (!need_throttle) {
+    return write_all_nb_io(fd, ssl, data, len, deadline_us, stop_fd);
+  }
+  static constexpr size_t kThrottleChunk = 64 * 1024;
+  size_t off = 0;
+  while (off < len) {
+    const size_t chunk = std::min(kThrottleChunk, len - off);
+    int trc = throttle_egress_chunk(chunk, deadline_us, stop_fd, srv_limiter,
+                                    per_resp_mbps);
+    if (trc != 0) return trc;
+    int wrc =
+        write_all_nb_io(fd, ssl, data + off, chunk, deadline_us, stop_fd);
+    if (wrc != 0) return wrc;
+    off += chunk;
+  }
+  return 0;
+}
+
+int writev_two_nb_io(int fd, SSL *ssl, const char *hdr, size_t hdr_len,
+                     const void *body, size_t body_len, uint64_t deadline_us,
+                     int stop_fd, P2pEgressLimiter *srv_limiter,
+                     uint64_t per_resp_mbps) {
+  const bool need_throttle =
+      ((srv_limiter && srv_limiter->rate_mbps() > 0) || per_resp_mbps > 0);
+  if (ssl || need_throttle) {
+    int rc = write_all_nb_io_throttled(fd, ssl, hdr, hdr_len, deadline_us,
+                                       stop_fd, srv_limiter, per_resp_mbps);
+    if (rc != 0) return rc;
+    if (body_len == 0) return 0;
+    return write_all_nb_io_throttled(fd, ssl, static_cast<const char *>(body),
+                                     body_len, deadline_us, stop_fd,
+                                     srv_limiter, per_resp_mbps);
+  }
+  // True zero-copy plaintext HTTP header + pinned SHM buffer via ::writev()!
+  size_t off0 = 0;
+  size_t off1 = 0;
+  const char *bptr = static_cast<const char *>(body);
+  while (off0 < hdr_len || off1 < body_len) {
+    struct iovec iov[2];
+    int cnt = 0;
+    if (off0 < hdr_len) {
+      iov[cnt].iov_base = const_cast<char *>(hdr + off0);
+      iov[cnt].iov_len = hdr_len - off0;
+      ++cnt;
+    }
+    if (off1 < body_len) {
+      iov[cnt].iov_base = const_cast<char *>(bptr + off1);
+      iov[cnt].iov_len = body_len - off1;
+      ++cnt;
+    }
+    struct msghdr msg {};
+    msg.msg_iov = iov;
+    msg.msg_iovlen = static_cast<size_t>(cnt);
+    ssize_t n = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+    if (n > 0) {
+      size_t adv = static_cast<size_t>(n);
+      if (off0 < hdr_len) {
+        size_t take = std::min(adv, hdr_len - off0);
+        off0 += take;
+        adv -= take;
+      }
+      if (adv > 0 && off1 < body_len) {
+        off1 += std::min(adv, body_len - off1);
+      }
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      int wr = wait_fd_event(fd, POLLOUT, deadline_us, stop_fd);
+      if (wr != 0) return wr;
+      continue;
+    }
+    return n < 0 ? -errno : -EPIPE;
+  }
+  return 0;
+}
+
+int sendfile_or_ssl_nb_throttled(int sock_fd, SSL *ssl, int file_fd,
+                                 off_t file_off, size_t len,
+                                 uint64_t deadline_us, int stop_fd,
+                                 P2pEgressLimiter *srv_limiter,
+                                 uint64_t per_resp_mbps) {
+  const bool need_throttle =
+      ((srv_limiter && srv_limiter->rate_mbps() > 0) || per_resp_mbps > 0);
+  if (!need_throttle) {
+    return sendfile_or_ssl_nb(sock_fd, ssl, file_fd, file_off, len, deadline_us,
+                              stop_fd);
+  }
+  static constexpr size_t kThrottleChunk = 64 * 1024;
+  off_t off = file_off;
+  size_t rem = len;
+  while (rem > 0) {
+    const size_t chunk = std::min(kThrottleChunk, rem);
+    int trc = throttle_egress_chunk(chunk, deadline_us, stop_fd, srv_limiter,
+                                    per_resp_mbps);
+    if (trc != 0) return trc;
+    int src = sendfile_or_ssl_nb(sock_fd, ssl, file_fd, off, chunk, deadline_us,
+                                 stop_fd);
+    if (src != 0) return src;
+    off += static_cast<off_t>(chunk);
+    rem -= chunk;
   }
   return 0;
 }
@@ -823,10 +1024,432 @@ void P2pBlacklist::clear() {
   entries_.clear();
 }
 
+// ==================== P2pPeerHealthTracker ====================
+
+bool P2pPeerHealthTracker::record(const std::string &peer, uint64_t latency_us,
+                                  bool ok, uint64_t now_override_ms) {
+  if (peer.empty()) return false;
+  const uint64_t now_ms =
+      now_override_ms ? now_override_ms : (steady_now_us() / 1000ULL);
+  const bool is_slow = (!ok) || (cfg_.slow_threshold_us > 0 &&
+                                 latency_us >= cfg_.slow_threshold_us);
+
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = peers_.find(peer);
+  if (it == peers_.end()) {
+    if (peers_.size() >= cfg_.max_peers && !peers_.empty()) {
+      auto oldest = peers_.begin();
+      for (auto pit = peers_.begin(); pit != peers_.end(); ++pit) {
+        if (pit->second.last_seen_ms < oldest->second.last_seen_ms) {
+          oldest = pit;
+        }
+      }
+      peers_.erase(oldest);
+    }
+    PeerState ps;
+    ps.ewma_us = latency_us;
+    ps.window_start_ms = now_ms;
+    ps.last_seen_ms = now_ms;
+    it = peers_.emplace(peer, ps).first;
+  }
+
+  PeerState &st = it->second;
+  st.last_seen_ms = now_ms;
+  if (st.ewma_us == 0) {
+    st.ewma_us = latency_us;
+  } else {
+    // Fast-adapting EWMA (alpha = 0.25).
+    st.ewma_us = (st.ewma_us * 3ULL + latency_us) / 4ULL;
+  }
+
+  if (now_ms >= st.window_start_ms + cfg_.window_ms) {
+    st.window_start_ms = now_ms;
+    st.win_total = 0;
+    st.win_slow = 0;
+  }
+
+  st.win_total += 1;
+  if (is_slow) {
+    st.win_slow += 1;
+    st.consecutive_slow += 1;
+  } else {
+    st.consecutive_slow = 0;
+  }
+
+  if (cfg_.consecutive_slow_to_eject > 0 &&
+      st.consecutive_slow >= cfg_.consecutive_slow_to_eject) {
+    return true;
+  }
+  if (st.win_total >= cfg_.min_samples) {
+    const double ratio =
+        static_cast<double>(st.win_slow) / static_cast<double>(st.win_total);
+    if (ratio >= cfg_.slow_ratio_to_eject) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool P2pPeerHealthTracker::is_elevated(const std::string &peer,
+                                       uint64_t threshold_us) const {
+  if (peer.empty()) return false;
+  const uint64_t thr =
+      threshold_us > 0 ? threshold_us : (cfg_.slow_threshold_us / 2ULL);
+  if (thr == 0) return false;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = peers_.find(peer);
+  if (it == peers_.end()) return false;
+  return it->second.consecutive_slow > 0 || it->second.ewma_us >= thr;
+}
+
+uint64_t P2pPeerHealthTracker::ewma_us(const std::string &peer) const {
+  if (peer.empty()) return 0;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = peers_.find(peer);
+  return it != peers_.end() ? it->second.ewma_us : 0;
+}
+
+void P2pPeerHealthTracker::reset(const std::string &peer) {
+  if (peer.empty()) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  peers_.erase(peer);
+}
+
+void P2pPeerHealthTracker::clear() {
+  std::lock_guard<std::mutex> lk(mu_);
+  peers_.clear();
+}
+
+// ==================== P2pSubhealthArbitrator ====================
+
+P2pSubhealthArbitrator::P2pSubhealthArbitrator(const Config &cfg) : cfg_(cfg) {
+  if (cfg_.window_ms == 0) cfg_.window_ms = 5000;
+  if (cfg_.min_distinct_peers_for_local_slow < 2) {
+    cfg_.min_distinct_peers_for_local_slow = 2;
+  }
+  if (cfg_.min_peer_samples == 0) cfg_.min_peer_samples = 1;
+  if (cfg_.consecutive_slow_to_eject == 0) cfg_.consecutive_slow_to_eject = 1;
+  if (cfg_.blackhole_min_timeouts == 0) cfg_.blackhole_min_timeouts = 2;
+}
+
+P2pSubhealthArbitrator::Verdict P2pSubhealthArbitrator::record_sample(
+    const std::string &peer, const std::string &file_key, uint64_t latency_us,
+    uint64_t bytes_received, bool ok, bool timed_out,
+    uint64_t now_override_ms) {
+  if (peer.empty()) return Verdict::kHealthy;
+  const uint64_t now_ms =
+      now_override_ms > 0 ? now_override_ms : (steady_now_us() / 1000ULL);
+  const bool is_slow =
+      !ok || timed_out ||
+      (cfg_.slow_threshold_us > 0 && latency_us >= cfg_.slow_threshold_us);
+
+  std::lock_guard<std::mutex> lk(mu_);
+  if (peers_.size() >= cfg_.max_peers && peers_.find(peer) == peers_.end()) {
+    for (auto it = peers_.begin(); it != peers_.end();) {
+      if (now_ms > it->second.last_seen_ms + cfg_.window_ms * 4ULL) {
+        it = peers_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (peers_.size() >= cfg_.max_peers && !peers_.empty()) {
+      peers_.erase(peers_.begin());
+    }
+  }
+
+  auto &pw = peers_[peer];
+  if (pw.win_start_ms == 0 || now_ms >= pw.win_start_ms + cfg_.window_ms) {
+    pw.win_start_ms = now_ms;
+    pw.total = 0;
+    pw.slow_or_err = 0;
+    pw.bytes_received_in_win = 0;
+  }
+  pw.last_seen_ms = now_ms;
+  ++pw.total;
+  pw.bytes_received_in_win += bytes_received;
+  if (is_slow) {
+    ++pw.slow_or_err;
+    ++pw.consecutive_slow;
+  } else {
+    pw.consecutive_slow = 0;
+  }
+  if ((timed_out || !ok) && bytes_received == 0) {
+    ++pw.consecutive_timeouts_zero_bytes;
+  } else if (bytes_received > 0 || ok) {
+    pw.consecutive_timeouts_zero_bytes = 0;
+  }
+
+  if (!file_key.empty() && is_slow) {
+    if (files_.size() >= cfg_.max_files &&
+        files_.find(file_key) == files_.end()) {
+      files_.erase(files_.begin());
+    }
+    auto &fw = files_[file_key];
+    if (fw.win_start_ms == 0 || now_ms >= fw.win_start_ms + cfg_.window_ms) {
+      fw.win_start_ms = now_ms;
+      fw.slow_peers.clear();
+    }
+    fw.last_seen_ms = now_ms;
+    fw.slow_peers.insert(peer);
+  }
+
+  if (!is_slow) return Verdict::kHealthy;
+
+  // Stage 1: LocalClientSlowFilter — check if a majority of distinct active
+  // peers/roots are simultaneously slow/failing in the current window!
+  uint32_t active_peers = 0;
+  uint32_t degraded_peers = 0;
+  for (const auto &[paddr, st] : peers_) {
+    (void)paddr;
+    if (now_ms > st.last_seen_ms + cfg_.window_ms) continue;
+    if (st.total == 0) continue;
+    ++active_peers;
+    const double ratio =
+        static_cast<double>(st.slow_or_err) / static_cast<double>(st.total);
+    if (ratio >= cfg_.peer_slow_ratio_to_eject || st.consecutive_slow >= 2) {
+      ++degraded_peers;
+    }
+  }
+  if (active_peers >= cfg_.min_distinct_peers_for_local_slow &&
+      static_cast<double>(degraded_peers) / static_cast<double>(active_peers) >=
+          cfg_.local_slow_peer_ratio) {
+    local_slow_suppressed_.fetch_add(1, std::memory_order_relaxed);
+    return Verdict::kLocalClientSlow;
+  }
+
+  // Stage 4 (high-severity fast check): BlackholeArbitrator — zero bytes
+  // received across repeated timeouts while sibling peers are healthy!
+  if (pw.consecutive_timeouts_zero_bytes >= cfg_.blackhole_min_timeouts &&
+      pw.bytes_received_in_win == 0) {
+    blackhole_quarantines_.fetch_add(1, std::memory_order_relaxed);
+    return Verdict::kQuarantineBlackhole;
+  }
+
+  // Stage 2: FileStripeSlowFilter — same file/stripe slow across >= 2 distinct
+  // upstream nodes indicates origin slowdown, not node subhealth.
+  if (!file_key.empty()) {
+    auto fit = files_.find(file_key);
+    if (fit != files_.end() &&
+        now_ms <= fit->second.last_seen_ms + cfg_.window_ms &&
+        fit->second.slow_peers.size() >= 2 &&
+        pw.bytes_received_in_win > 0) {
+      file_slow_suppressed_.fetch_add(1, std::memory_order_relaxed);
+      return Verdict::kFileOriginSlow;
+    }
+  }
+
+  // Stage 3: PeerSlowArbitrator — node-specific slowness confirmed!
+  if (pw.consecutive_slow >= cfg_.consecutive_slow_to_eject) {
+    peer_slow_ejections_.fetch_add(1, std::memory_order_relaxed);
+    return Verdict::kEjectSlowPeer;
+  }
+  if (pw.total >= cfg_.min_peer_samples) {
+    const double ratio =
+        static_cast<double>(pw.slow_or_err) / static_cast<double>(pw.total);
+    if (ratio >= cfg_.peer_slow_ratio_to_eject) {
+      peer_slow_ejections_.fetch_add(1, std::memory_order_relaxed);
+      return Verdict::kEjectSlowPeer;
+    }
+  }
+  return Verdict::kHealthy;
+}
+
+void P2pSubhealthArbitrator::reset_peer(const std::string &peer) {
+  std::lock_guard<std::mutex> lk(mu_);
+  peers_.erase(peer);
+}
+
+void P2pSubhealthArbitrator::clear() {
+  std::lock_guard<std::mutex> lk(mu_);
+  peers_.clear();
+  files_.clear();
+}
+
+P2pSubhealthArbitrator::Stats P2pSubhealthArbitrator::stats() const {
+  Stats s;
+  s.local_slow_suppressed =
+      local_slow_suppressed_.load(std::memory_order_relaxed);
+  s.file_slow_suppressed =
+      file_slow_suppressed_.load(std::memory_order_relaxed);
+  s.peer_slow_ejections = peer_slow_ejections_.load(std::memory_order_relaxed);
+  s.blackhole_quarantines =
+      blackhole_quarantines_.load(std::memory_order_relaxed);
+  return s;
+}
+
+// ==================== AdjacentReadCoalescer ====================
+
+AdjacentReadCoalescer::AdjacentReadCoalescer(const Config &cfg) : cfg_(cfg) {
+  if (cfg_.max_coalesce_blocks == 0) cfg_.max_coalesce_blocks = 1;
+}
+
+int AdjacentReadCoalescer::fetch_block(const std::string &file_key,
+                                       uint64_t block_index,
+                                       uint64_t deadline_us,
+                                       const BatchFetchFn &batch_fn,
+                                       std::string *block_data_out) {
+  if (!batch_fn || !block_data_out) return -EINVAL;
+  const uint64_t now_us = steady_now_us();
+  if (deadline_us > 0 && now_us >= deadline_us) {
+    expired_waiters_.fetch_add(1, std::memory_order_relaxed);
+    return -ETIMEDOUT;
+  }
+  total_requests_.fetch_add(1, std::memory_order_relaxed);
+
+  std::shared_ptr<PendingBatch> batch;
+  bool is_leader = false;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto &vec = pending_[file_key];
+    for (auto &cand : vec) {
+      std::lock_guard<std::mutex> blk(cand->mu);
+      if (cand->dispatched) continue;
+      const uint64_t new_start = std::min(cand->start_block, block_index);
+      const uint64_t new_end = std::max(cand->end_block, block_index);
+      const uint64_t span = (new_end - new_start) + 1;
+      const bool within_gap =
+          (block_index >= cand->start_block && block_index <= cand->end_block) ||
+          (block_index > cand->end_block &&
+           block_index - cand->end_block <= cfg_.max_gap_blocks + 1) ||
+          (block_index < cand->start_block &&
+           cand->start_block - block_index <= cfg_.max_gap_blocks + 1);
+      if (within_gap && span <= cfg_.max_coalesce_blocks) {
+        cand->start_block = new_start;
+        cand->end_block = new_end;
+        ++cand->waiter_count;
+        if (deadline_us > 0 &&
+            (cand->min_deadline_us == 0 || deadline_us < cand->min_deadline_us)) {
+          cand->min_deadline_us = deadline_us;
+        }
+        batch = cand;
+        coalesced_requests_.fetch_add(1, std::memory_order_relaxed);
+        if (span >= cfg_.max_coalesce_blocks) {
+          // Batch full -> wake leader immediately.
+          cand->cv.notify_all();
+        }
+        break;
+      }
+    }
+    if (!batch) {
+      batch = std::make_shared<PendingBatch>();
+      batch->start_block = block_index;
+      batch->end_block = block_index;
+      batch->min_deadline_us = deadline_us;
+      batch->waiter_count = 1;
+      vec.push_back(batch);
+      is_leader = true;
+    }
+  }
+
+  if (is_leader) {
+    // Micro-batch wait window so adjacent concurrent readers can join cleanly.
+    if (cfg_.coalesce_window_us > 0) {
+      uint64_t wait_us = cfg_.coalesce_window_us;
+      if (deadline_us > 0) {
+        const uint64_t cur = steady_now_us();
+        if (cur >= deadline_us) {
+          wait_us = 0;
+        } else {
+          wait_us = std::min<uint64_t>(wait_us, (deadline_us - cur) / 4ULL);
+        }
+      }
+      if (wait_us > 0) {
+        std::unique_lock<std::mutex> blk(batch->mu);
+        batch->cv.wait_for(
+            blk, std::chrono::microseconds(wait_us), [&]() {
+              return (batch->end_block - batch->start_block + 1) >=
+                     cfg_.max_coalesce_blocks;
+            });
+      }
+    }
+
+    uint64_t start_b = 0;
+    size_t count = 1;
+    uint64_t min_dl = 0;
+    size_t waiters = 1;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      {
+        std::lock_guard<std::mutex> blk(batch->mu);
+        batch->dispatched = true;
+        start_b = batch->start_block;
+        count = static_cast<size_t>((batch->end_block - batch->start_block) + 1);
+        min_dl = batch->min_deadline_us;
+        waiters = batch->waiter_count;
+      }
+      auto it = pending_.find(file_key);
+      if (it != pending_.end()) {
+        auto &vec = it->second;
+        vec.erase(std::remove(vec.begin(), vec.end(), batch), vec.end());
+        if (vec.empty()) pending_.erase(it);
+      }
+    }
+
+    if (waiters > 1) {
+      coalesced_batches_.fetch_add(1, std::memory_order_relaxed);
+      saved_rpcs_.fetch_add(waiters - 1, std::memory_order_relaxed);
+    }
+
+    std::vector<std::string> fetched;
+    ssize_t rc = batch_fn(start_b, count, min_dl, &fetched);
+    {
+      std::lock_guard<std::mutex> blk(batch->mu);
+      batch->rc = (rc >= 0) ? 0 : static_cast<int>(rc);
+      batch->blocks = std::move(fetched);
+      batch->done = true;
+    }
+    batch->cv.notify_all();
+  } else {
+    std::unique_lock<std::mutex> blk(batch->mu);
+    if (deadline_us > 0) {
+      const uint64_t cur = steady_now_us();
+      if (cur >= deadline_us) {
+        expired_waiters_.fetch_add(1, std::memory_order_relaxed);
+        return -ETIMEDOUT;
+      }
+      bool ok = batch->cv.wait_for(
+          blk, std::chrono::microseconds(deadline_us - cur),
+          [&]() { return batch->done; });
+      if (!ok) {
+        expired_waiters_.fetch_add(1, std::memory_order_relaxed);
+        return -ETIMEDOUT;
+      }
+    } else {
+      batch->cv.wait(blk, [&]() { return batch->done; });
+    }
+  }
+
+  std::lock_guard<std::mutex> blk(batch->mu);
+  if (batch->rc != 0) return batch->rc;
+  if (block_index < batch->start_block) return -ENOENT;
+  const size_t idx = static_cast<size_t>(block_index - batch->start_block);
+  if (idx >= batch->blocks.size() || batch->blocks[idx].empty()) {
+    return -ENOENT;
+  }
+  *block_data_out = batch->blocks[idx];
+  return 0;
+}
+
+AdjacentReadCoalescer::Stats AdjacentReadCoalescer::stats() const {
+  Stats s;
+  s.total_requests = total_requests_.load(std::memory_order_relaxed);
+  s.coalesced_requests = coalesced_requests_.load(std::memory_order_relaxed);
+  s.coalesced_batches = coalesced_batches_.load(std::memory_order_relaxed);
+  s.saved_rpcs = saved_rpcs_.load(std::memory_order_relaxed);
+  s.expired_waiters = expired_waiters_.load(std::memory_order_relaxed);
+  return s;
+}
+
 // ==================== P2pConnectionTracer ====================
 
 bool P2pConnectionTracer::get(const std::string &file_key,
                               std::string *upstream_out) const {
+  return get(file_key, upstream_out, nullptr);
+}
+
+bool P2pConnectionTracer::get(const std::string &file_key,
+                              std::string *upstream_out,
+                              bool *is_root_out) const {
   uint64_t now = steady_now_us();
   std::lock_guard<std::mutex> lk(mu_);
   auto it = map_.find(file_key);
@@ -836,13 +1459,16 @@ bool P2pConnectionTracer::get(const std::string &file_key,
     return false;
   }
   if (upstream_out) *upstream_out = it->second.upstream;
+  if (is_root_out) *is_root_out = it->second.is_root;
   return true;
 }
 
 void P2pConnectionTracer::set(const std::string &file_key,
-                              const std::string &upstream) {
+                              const std::string &upstream,
+                              uint64_t override_ttl_sec, bool is_root) {
   if (file_key.empty() || upstream.empty()) return;
-  uint64_t exp = steady_now_us() + ttl_sec_ * 1000000ULL;
+  const uint64_t ttl = override_ttl_sec > 0 ? override_ttl_sec : ttl_sec_;
+  uint64_t exp = steady_now_us() + ttl * 1000000ULL;
   std::lock_guard<std::mutex> lk(mu_);
   if (map_.size() >= max_entries_ && map_.find(file_key) == map_.end()) {
     // Drop expired entries first; if still full, drop arbitrary entry.
@@ -858,12 +1484,25 @@ void P2pConnectionTracer::set(const std::string &file_key,
       map_.erase(map_.begin());
     }
   }
-  map_[file_key] = Entry{upstream, exp};
+  map_[file_key] = Entry{upstream, exp, is_root};
 }
 
 void P2pConnectionTracer::erase(const std::string &file_key) {
   std::lock_guard<std::mutex> lk(mu_);
   map_.erase(file_key);
+}
+
+void P2pConnectionTracer::erase_file_prefix(std::string_view file_key_prefix) {
+  if (file_key_prefix.empty()) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  for (auto it = map_.begin(); it != map_.end();) {
+    if (it->first.size() >= file_key_prefix.size() &&
+        it->first.compare(0, file_key_prefix.size(), file_key_prefix) == 0) {
+      it = map_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 void P2pConnectionTracer::erase_upstream(const std::string &dead_upstream) {
@@ -889,6 +1528,21 @@ size_t P2pConnectionTracer::size() const {
 
 // ==================== P2pRootSelector ====================
 
+std::string make_stripe_routing_key(const TierCacheKey &key,
+                                    uint64_t stripe_bytes,
+                                    uint64_t stripe_threshold_bytes) {
+  std::string base = key.file_key();
+  if (stripe_bytes == 0 || key.block_size == 0 ||
+      key.file_size < stripe_threshold_bytes) {
+    return base;
+  }
+  const uint64_t blk_off = key.block_index * key.block_size;
+  const uint64_t stripe_id = blk_off / stripe_bytes;
+  base += "#s";
+  base += std::to_string(stripe_id);
+  return base;
+}
+
 P2pRootSelector::P2pRootSelector(std::vector<std::string> roots)
     : default_roots_(std::move(roots)) {}
 
@@ -903,9 +1557,24 @@ void P2pRootSelector::add_prefix_group(std::string prefix,
   prefix_groups_.emplace_back(std::move(prefix), std::move(roots));
 }
 
+void P2pRootSelector::clear_prefix_groups() {
+  std::lock_guard<std::mutex> lk(mu_);
+  prefix_groups_.clear();
+}
+
 std::vector<std::string> P2pRootSelector::roots() const {
   std::lock_guard<std::mutex> lk(mu_);
   return default_roots_;
+}
+
+std::vector<std::string> P2pRootSelector::all_roots() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  std::set<std::string> uniq(default_roots_.begin(), default_roots_.end());
+  for (const auto &[pfx, grp] : prefix_groups_) {
+    (void)pfx;
+    uniq.insert(grp.begin(), grp.end());
+  }
+  return std::vector<std::string>(uniq.begin(), uniq.end());
 }
 
 std::vector<std::string> P2pRootSelector::rank_roots(
@@ -951,13 +1620,19 @@ std::vector<std::string> P2pRootSelector::rank_roots(
 
 std::string P2pRootSelector::select_root(
     std::string_view routing_key,
-    const std::unordered_set<std::string> &blacklist,
-    std::string_view path) const {
+    const std::unordered_set<std::string> &blacklist, std::string_view path,
+    std::string_view exclude_self, bool allow_blacklisted_fallback) const {
   auto ranked = rank_roots(routing_key, path);
+  std::string first_non_self;
   for (const auto &r : ranked) {
+    if (!exclude_self.empty() && r == exclude_self) continue;
+    if (first_non_self.empty()) first_non_self = r;
     if (blacklist.find(r) == blacklist.end()) {
       return r;
     }
+  }
+  if (allow_blacklisted_fallback && !first_non_self.empty()) {
+    return first_non_self;
   }
   return {};
 }
@@ -971,12 +1646,100 @@ P2pTreeManager::P2pTreeManager(Options opts) : opts_(opts) {
   if (opts_.max_trees == 0) opts_.max_trees = 1024;
 }
 
-void P2pTreeManager::erase_subtree_locked(FileTree *tree,
-                                          const std::string &node_addr) {
+void P2pTreeManager::recompute_depths_locked(FileTree *tree,
+                                             const std::string &root_addr,
+                                             uint32_t new_depth) {
+  std::deque<std::pair<std::string, uint32_t>> q;
+  q.emplace_back(root_addr, new_depth);
+  std::unordered_set<std::string> seen;
+  while (!q.empty()) {
+    auto [cur, d] = std::move(q.front());
+    q.pop_front();
+    if (!seen.insert(cur).second) continue;
+    auto it = tree->nodes.find(cur);
+    if (it == tree->nodes.end()) continue;
+    it->second.depth = d;
+    for (const auto &ch : it->second.children) {
+      q.emplace_back(ch, d + 1);
+    }
+  }
+}
+
+std::string P2pTreeManager::choose_parent_locked(
+    const FileTree &tree, const std::string &client_addr,
+    const std::unordered_set<std::string> &exclude, const std::string &domain,
+    uint64_t now_us, uint32_t *parent_depth_out,
+    size_t *skipped_slow_out) const {
+  std::string best_parent;
+  bool best_degraded = true;
+  uint32_t best_depth = UINT32_MAX;
+  uint64_t best_score = UINT64_MAX;
+  size_t skipped_slow = 0;
+
+  const uint64_t slow_thr = opts_.slow_parent_latency_us;
+  const uint64_t severe_thr = slow_thr > 0 ? (slow_thr * 2ULL) : UINT64_MAX;
+
+  for (const auto &[addr, node] : tree.nodes) {
+    if (addr == client_addr || exclude.count(addr) > 0) continue;
+    // Domain / AZ / VPC isolation: when domain is set, only peer within the
+    // exact same domain so cross-VPC/AZ redirects never occur.
+    if (!domain.empty() && node.domain != domain) continue;
+    if (domain.empty() && !node.domain.empty()) continue;
+    if (node.children.size() >= opts_.max_agent_children) continue;
+
+    uint64_t lat_us = 0;
+    uint32_t load_in = 0;
+    uint32_t max_in = 16;
+    auto hit = agent_health_.find(addr);
+    if (hit != agent_health_.end()) {
+      if (now_us >= hit->second.updated_us &&
+          (now_us - hit->second.updated_us) <= 60ULL * 1000000ULL) {
+        lat_us = hit->second.latency_us;
+        load_in = hit->second.active_inbound;
+        max_in = hit->second.max_inbound > 0 ? hit->second.max_inbound : 16;
+      }
+    }
+
+    if (lat_us >= severe_thr) {
+      ++skipped_slow;
+      continue;
+    }
+
+    const bool busy =
+        opts_.busy_load_percent > 0 &&
+        (static_cast<uint64_t>(load_in) * 100ULL >=
+         static_cast<uint64_t>(max_in) * opts_.busy_load_percent);
+    const bool degraded = busy || (slow_thr > 0 && lat_us >= slow_thr);
+    if (degraded) ++skipped_slow;
+
+    const uint64_t score =
+        static_cast<uint64_t>(node.children.size()) * 10000ULL +
+        static_cast<uint64_t>(load_in) * 2500ULL + (lat_us / 100ULL);
+
+    const bool better =
+        best_parent.empty() || (!degraded && best_degraded) ||
+        (degraded == best_degraded &&
+         (node.depth < best_depth ||
+          (node.depth == best_depth && score < best_score)));
+    if (better) {
+      best_degraded = degraded;
+      best_depth = node.depth;
+      best_score = score;
+      best_parent = addr;
+    }
+  }
+  if (skipped_slow_out) *skipped_slow_out = skipped_slow;
+  if (parent_depth_out) *parent_depth_out = best_depth;
+  return best_parent;
+}
+
+void P2pTreeManager::detach_node_and_reparent_locked(
+    FileTree *tree, const std::string &node_addr, uint64_t now_us,
+    std::vector<std::string> *reparented_out) {
   auto it = tree->nodes.find(node_addr);
   if (it == tree->nodes.end()) return;
 
-  // Detach from parent's children list (or Root's direct_children).
+  // 1. Detach `node_addr` from its own parent (or Root's direct_children).
   if (it->second.parent.empty()) {
     auto &dc = tree->direct_children;
     dc.erase(std::remove(dc.begin(), dc.end(), node_addr), dc.end());
@@ -988,19 +1751,53 @@ void P2pTreeManager::erase_subtree_locked(FileTree *tree,
     }
   }
 
-  // BFS collect node + all descendants and remove them so orphaned downstream
-  // Agents re-attach smoothly to healthy branches on their next request.
-  std::deque<std::string> q;
-  q.push_back(node_addr);
-  while (!q.empty()) {
-    std::string cur = std::move(q.front());
-    q.pop_front();
-    auto cit = tree->nodes.find(cur);
+  // 2. Save direct children in arrival order (warmer caches stay closer to
+  // Root — eic-p2p Tree::erase / HList semantics) and erase ONLY `node_addr`,
+  // keeping each surviving child's own downstream subtree intact!
+  std::vector<std::string> orphaned_children = std::move(it->second.children);
+  tree->nodes.erase(it);
+
+  // 3. Re-parent each surviving child (first promoting into free Root direct
+  // slots, otherwise attaching to the healthiest surviving peer outside its
+  // own subtree to guarantee cycle-freedom).
+  for (const auto &ch_addr : orphaned_children) {
+    auto cit = tree->nodes.find(ch_addr);
     if (cit == tree->nodes.end()) continue;
-    for (const auto &c : cit->second.children) {
-      q.push_back(c);
+
+    // Collect `ch_addr` + all of its descendants to avoid creating cycles.
+    std::unordered_set<std::string> subtree_set;
+    std::deque<std::string> bfs;
+    bfs.push_back(ch_addr);
+    while (!bfs.empty()) {
+      std::string cur = std::move(bfs.front());
+      bfs.pop_front();
+      if (!subtree_set.insert(cur).second) continue;
+      auto sub_it = tree->nodes.find(cur);
+      if (sub_it == tree->nodes.end()) continue;
+      for (const auto &gc : sub_it->second.children) bfs.push_back(gc);
     }
-    tree->nodes.erase(cit);
+
+    if (tree->direct_children.size() < opts_.max_direct_children) {
+      cit->second.parent.clear();
+      tree->direct_children.push_back(ch_addr);
+      recompute_depths_locked(tree, ch_addr, 1);
+    } else {
+      uint32_t pdepth = 1;
+      std::string new_parent = choose_parent_locked(
+          *tree, ch_addr, subtree_set, cit->second.domain, now_us, &pdepth,
+          nullptr);
+      if (!new_parent.empty()) {
+        cit->second.parent = new_parent;
+        tree->nodes[new_parent].children.push_back(ch_addr);
+        recompute_depths_locked(tree, ch_addr, pdepth + 1);
+      } else {
+        // No healthy peer capacity -> promote directly under Root.
+        cit->second.parent.clear();
+        tree->direct_children.push_back(ch_addr);
+        recompute_depths_locked(tree, ch_addr, 1);
+      }
+    }
+    if (reparented_out) reparented_out->push_back(ch_addr);
   }
   total_heals_.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1027,7 +1824,8 @@ void P2pTreeManager::prune_expired_locked(uint64_t now_us) {
 
 P2pTreeManager::RouteDecision P2pTreeManager::route_request(
     const std::string &file_key, const std::string &client_addr,
-    const std::vector<std::string> &blacklist) {
+    const std::vector<std::string> &blacklist, const std::string &domain,
+    bool rearrange) {
   RouteDecision dec;
   if (file_key.empty()) return dec;
 
@@ -1051,11 +1849,11 @@ P2pTreeManager::RouteDecision P2pTreeManager::route_request(
 
   FileTree &tree = it->second;
 
-  // Apply reported blacklist to heal broken branches before making routing
-  // decisions (exact eic-p2p Tree::erase healing semantics).
+  // Apply reported blacklist to heal broken branches via re-parenting
+  // (eic-p2p Tree::erase merge semantics — preserves surviving subtrees!).
   for (const auto &dead : blacklist) {
     if (!dead.empty() && tree.nodes.count(dead) > 0) {
-      erase_subtree_locked(&tree, dead);
+      detach_node_and_reparent_locked(&tree, dead, now_us);
     }
   }
 
@@ -1068,28 +1866,45 @@ P2pTreeManager::RouteDecision P2pTreeManager::route_request(
   auto nit = tree.nodes.find(client_addr);
   if (nit != tree.nodes.end()) {
     nit->second.last_seen_us = now_us;
-    if (nit->second.parent.empty()) {
-      dec.redirect = false;
-      dec.assigned_depth = 1;
-      return dec;
+    if (!domain.empty()) nit->second.domain = domain;
+    if (!rearrange) {
+      if (nit->second.parent.empty()) {
+        dec.redirect = false;
+        dec.assigned_depth = 1;
+        return dec;
+      }
+      const std::string &p = nit->second.parent;
+      if (bl.count(p) == 0 && tree.nodes.count(p) > 0 &&
+          (domain.empty() || tree.nodes[p].domain == domain)) {
+        dec.redirect = true;
+        dec.redirect_to = p;
+        dec.assigned_depth = nit->second.depth;
+        total_redirects_.fetch_add(1, std::memory_order_relaxed);
+        return dec;
+      }
     }
-    const std::string &p = nit->second.parent;
-    if (bl.count(p) == 0 && tree.nodes.count(p) > 0) {
-      dec.redirect = true;
-      dec.redirect_to = p;
-      dec.assigned_depth = nit->second.depth;
-      total_redirects_.fetch_add(1, std::memory_order_relaxed);
-      return dec;
-    }
-    // Existing parent disappeared or was blacklisted -> detach and re-place.
-    erase_subtree_locked(&tree, client_addr);
+    // Existing parent disappeared, blacklisted, or caller requested rearrange.
+    detach_node_and_reparent_locked(&tree, client_addr, now_us);
   }
 
-  // Case 2: Root still has free direct child slots -> admit directly under Root.
-  if (tree.direct_children.size() < opts_.max_direct_children) {
+  // Case 2: Root still has free direct child slots (per-domain fairness when
+  // domain is set: count direct children in the same domain).
+  size_t same_domain_direct = 0;
+  if (domain.empty()) {
+    same_domain_direct = tree.direct_children.size();
+  } else {
+    for (const auto &dc : tree.direct_children) {
+      auto dcit = tree.nodes.find(dc);
+      if (dcit != tree.nodes.end() && dcit->second.domain == domain) {
+        ++same_domain_direct;
+      }
+    }
+  }
+  if (same_domain_direct < opts_.max_direct_children) {
     TreeNode node;
     node.addr = client_addr;
     node.parent.clear();
+    node.domain = domain;
     node.depth = 1;
     node.last_seen_us = now_us;
     tree.direct_children.push_back(client_addr);
@@ -1100,25 +1915,20 @@ P2pTreeManager::RouteDecision P2pTreeManager::route_request(
   }
 
   // Case 3: Root direct fan-out saturated -> pick healthiest non-blacklisted
-  // parent Agent with free child capacity minimizing (depth, children.size())!
-  std::string best_parent;
-  uint32_t best_depth = UINT32_MAX;
-  size_t best_load = SIZE_MAX;
-  for (const auto &[addr, node] : tree.nodes) {
-    if (addr == client_addr || bl.count(addr) > 0) continue;
-    if (node.children.size() >= opts_.max_agent_children) continue;
-    if (node.depth < best_depth ||
-        (node.depth == best_depth && node.children.size() < best_load)) {
-      best_depth = node.depth;
-      best_load = node.children.size();
-      best_parent = addr;
-    }
+  // same-domain parent Agent with free child capacity.
+  uint32_t best_depth = 1;
+  size_t skipped_slow = 0;
+  std::string best_parent = choose_parent_locked(
+      tree, client_addr, bl, domain, now_us, &best_depth, &skipped_slow);
+  if (skipped_slow > 0) {
+    slow_parent_skips_.fetch_add(skipped_slow, std::memory_order_relaxed);
   }
 
   if (!best_parent.empty()) {
     TreeNode node;
     node.addr = client_addr;
     node.parent = best_parent;
+    node.domain = domain;
     node.depth = best_depth + 1;
     node.last_seen_us = now_us;
     tree.nodes[best_parent].children.push_back(client_addr);
@@ -1130,8 +1940,8 @@ P2pTreeManager::RouteDecision P2pTreeManager::route_request(
     return dec;
   }
 
-  // Tree fully saturated across all Agents -> serve directly from Root rather
-  // than deadlocking.
+  // Tree fully saturated across all Agents (or all candidates severely slow)
+  // -> serve directly from Root rather than cascading slow hops or deadlocking.
   dec.redirect = false;
   dec.assigned_depth = 1;
   return dec;
@@ -1140,17 +1950,21 @@ P2pTreeManager::RouteDecision P2pTreeManager::route_request(
 void P2pTreeManager::report_node_failed(const std::string &node_addr,
                                         const std::string &file_key) {
   if (node_addr.empty()) return;
+  const uint64_t now_us = steady_now_us();
   std::lock_guard<std::mutex> lk(mu_);
   agent_heartbeats_us_.erase(node_addr);
+  agent_health_.erase(node_addr);
   if (!file_key.empty()) {
     auto it = trees_.find(file_key);
-    if (it != trees_.end()) erase_subtree_locked(&it->second, node_addr);
+    if (it != trees_.end()) {
+      detach_node_and_reparent_locked(&it->second, node_addr, now_us);
+    }
     return;
   }
   for (auto &[fk, tree] : trees_) {
     (void)fk;
     if (tree.nodes.count(node_addr) > 0) {
-      erase_subtree_locked(&tree, node_addr);
+      detach_node_and_reparent_locked(&tree, node_addr, now_us);
     }
   }
 }
@@ -1159,6 +1973,46 @@ void P2pTreeManager::record_heartbeat(const std::string &agent_addr) {
   if (agent_addr.empty()) return;
   std::lock_guard<std::mutex> lk(mu_);
   agent_heartbeats_us_[agent_addr] = steady_now_us();
+}
+
+void P2pTreeManager::record_heartbeat(const std::string &agent_addr,
+                                      const AgentHealth &health) {
+  if (agent_addr.empty()) return;
+  const uint64_t now_us = steady_now_us();
+  std::lock_guard<std::mutex> lk(mu_);
+  agent_heartbeats_us_[agent_addr] = now_us;
+  AgentHealth h = health;
+  h.updated_us = now_us;
+  agent_health_[agent_addr] = h;
+}
+
+bool P2pTreeManager::is_severely_degraded(const AgentHealth &health) const {
+  return opts_.slow_parent_latency_us > 0 &&
+         health.latency_us >= opts_.slow_parent_latency_us * 2ULL;
+}
+
+size_t P2pTreeManager::detach_degraded_parent(
+    const std::string &agent_addr,
+    std::vector<std::string> *affected_children_out) {
+  if (agent_addr.empty()) return 0;
+  const uint64_t now_us = steady_now_us();
+  std::unordered_set<std::string> unique_children;
+  std::lock_guard<std::mutex> lk(mu_);
+  for (auto &[fk, tree] : trees_) {
+    (void)fk;
+    auto nit = tree.nodes.find(agent_addr);
+    if (nit == tree.nodes.end() || nit->second.children.empty()) continue;
+    std::vector<std::string> reparented;
+    detach_node_and_reparent_locked(&tree, agent_addr, now_us, &reparented);
+    for (const auto &ch : reparented) {
+      if (!ch.empty() && ch != agent_addr) unique_children.insert(ch);
+    }
+  }
+  if (affected_children_out) {
+    affected_children_out->assign(unique_children.begin(),
+                                  unique_children.end());
+  }
+  return unique_children.size();
 }
 
 size_t P2pTreeManager::prune_idle_agents(uint64_t max_idle_sec) {
@@ -1171,6 +2025,7 @@ size_t P2pTreeManager::prune_idle_agents(uint64_t max_idle_sec) {
        it != agent_heartbeats_us_.end();) {
     if (now_us >= it->second && (now_us - it->second) >= cutoff_us) {
       stale.push_back(it->first);
+      agent_health_.erase(it->first);
       it = agent_heartbeats_us_.erase(it);
     } else {
       ++it;
@@ -1180,7 +2035,7 @@ size_t P2pTreeManager::prune_idle_agents(uint64_t max_idle_sec) {
     for (auto &[fk, tree] : trees_) {
       (void)fk;
       if (tree.nodes.count(dead) > 0) {
-        erase_subtree_locked(&tree, dead);
+        detach_node_and_reparent_locked(&tree, dead, now_us);
       }
     }
   }
@@ -1193,6 +2048,20 @@ void P2pTreeManager::invalidate_file_key(const std::string &file_key) {
   if (it != trees_.end()) {
     lru_.erase(it->second.lru_it);
     trees_.erase(it);
+  }
+}
+
+void P2pTreeManager::invalidate_file_prefix(std::string_view file_key_prefix) {
+  if (file_key_prefix.empty()) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  for (auto it = trees_.begin(); it != trees_.end();) {
+    if (it->first.size() >= file_key_prefix.size() &&
+        it->first.compare(0, file_key_prefix.size(), file_key_prefix) == 0) {
+      lru_.erase(it->second.lru_it);
+      it = trees_.erase(it);
+    } else {
+      ++it;
+    }
   }
 }
 
@@ -1231,7 +2100,8 @@ std::string P2pTreeManager::topology_json() const {
      << ",\"active_trees\":" << trees_.size()
      << ",\"active_agents\":" << agent_heartbeats_us_.size()
      << ",\"total_redirects\":" << total_redirects()
-     << ",\"total_heals\":" << total_heals() << ",\"trees\":{";
+     << ",\"total_heals\":" << total_heals()
+     << ",\"slow_parent_skips\":" << slow_parent_skips() << ",\"trees\":{";
   bool first_t = true;
   for (const auto &[fk, tree] : trees_) {
     if (!first_t) os << ",";
@@ -1285,57 +2155,222 @@ const char *p2p_wire_compress_name(P2pWireCompress m) {
   }
 }
 
+// ==================== CompressInflightLimiter ====================
+
+uint64_t CompressInflightLimiter::steady_now_ms() {
+  return steady_now_us() / 1000ULL;
+}
+
+uint32_t &CompressInflightLimiter::tl_inflight() {
+  thread_local uint32_t count = 0;
+  return count;
+}
+
+CompressInflightLimiter::CompressInflightLimiter(const Config &cfg)
+    : cfg_(cfg) {}
+
+CompressInflightLimiter &CompressInflightLimiter::global() {
+  static CompressInflightLimiter inst;
+  return inst;
+}
+
+void CompressInflightLimiter::configure(const Config &cfg) {
+  cfg_ = cfg;
+}
+
+bool CompressInflightLimiter::is_silent_mode_active(
+    uint64_t now_override_ms) const {
+  const uint64_t until = silent_until_ms_.load(std::memory_order_acquire);
+  if (until == 0) return false;
+  const uint64_t now =
+      now_override_ms > 0 ? now_override_ms : steady_now_ms();
+  return now < until;
+}
+
+CompressInflightLimiter::AcquireGuard CompressInflightLimiter::try_acquire(
+    uint64_t now_override_ms) {
+  if (is_silent_mode_active(now_override_ms)) {
+    bypassed_silent_.fetch_add(1, std::memory_order_relaxed);
+    return AcquireGuard(nullptr, BypassReason::kSilentBreaker);
+  }
+  uint32_t &tl = tl_inflight();
+  if (cfg_.max_thread_inflight > 0 && tl >= cfg_.max_thread_inflight) {
+    bypassed_thread_.fetch_add(1, std::memory_order_relaxed);
+    return AcquireGuard(nullptr, BypassReason::kThreadInflight);
+  }
+  if (cfg_.max_global_inflight > 0) {
+    uint32_t cur = active_global_.load(std::memory_order_relaxed);
+    while (true) {
+      if (cur >= cfg_.max_global_inflight) {
+        bypassed_global_.fetch_add(1, std::memory_order_relaxed);
+        return AcquireGuard(nullptr, BypassReason::kGlobalInflight);
+      }
+      if (active_global_.compare_exchange_weak(cur, cur + 1,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
+        break;
+      }
+    }
+  } else {
+    active_global_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  ++tl;
+  admitted_.fetch_add(1, std::memory_order_relaxed);
+  return AcquireGuard(this, BypassReason::kNone);
+}
+
+void CompressInflightLimiter::AcquireGuard::release() {
+  if (!owner_) return;
+  auto *o = owner_;
+  owner_ = nullptr;
+  o->release_one(has_duration_, recorded_us_);
+}
+
+void CompressInflightLimiter::release_one(bool has_duration,
+                                          uint64_t duration_us) {
+  uint32_t &tl = tl_inflight();
+  if (tl > 0) --tl;
+  active_global_.fetch_sub(1, std::memory_order_acq_rel);
+
+  if (has_duration && cfg_.slow_compress_us > 0) {
+    if (duration_us >= cfg_.slow_compress_us) {
+      slow_events_.fetch_add(1, std::memory_order_relaxed);
+      const uint32_t c =
+          consecutive_slow_.fetch_add(1, std::memory_order_acq_rel) + 1;
+      if (cfg_.consecutive_slow_to_trip > 0 &&
+          c >= cfg_.consecutive_slow_to_trip) {
+        consecutive_slow_.store(0, std::memory_order_release);
+        silent_until_ms_.store(steady_now_ms() + cfg_.silent_cooldown_ms,
+                               std::memory_order_release);
+        breaker_trips_.fetch_add(1, std::memory_order_relaxed);
+      }
+    } else {
+      consecutive_slow_.store(0, std::memory_order_release);
+    }
+  }
+}
+
+void CompressInflightLimiter::reset() {
+  consecutive_slow_.store(0, std::memory_order_release);
+  silent_until_ms_.store(0, std::memory_order_release);
+  admitted_.store(0, std::memory_order_relaxed);
+  bypassed_thread_.store(0, std::memory_order_relaxed);
+  bypassed_global_.store(0, std::memory_order_relaxed);
+  bypassed_silent_.store(0, std::memory_order_relaxed);
+  slow_events_.store(0, std::memory_order_relaxed);
+  breaker_trips_.store(0, std::memory_order_relaxed);
+}
+
+CompressInflightLimiter::Stats CompressInflightLimiter::stats(
+    uint64_t now_override_ms) const {
+  Stats s;
+  s.active_global_inflight = active_global_.load(std::memory_order_relaxed);
+  s.admitted = admitted_.load(std::memory_order_relaxed);
+  s.bypassed_thread_inflight = bypassed_thread_.load(std::memory_order_relaxed);
+  s.bypassed_global_inflight = bypassed_global_.load(std::memory_order_relaxed);
+  s.bypassed_silent_breaker = bypassed_silent_.load(std::memory_order_relaxed);
+  s.slow_events = slow_events_.load(std::memory_order_relaxed);
+  s.breaker_trips = breaker_trips_.load(std::memory_order_relaxed);
+  s.silent_mode_active = is_silent_mode_active(now_override_ms);
+  return s;
+}
+
 P2pWireCompress p2p_wire_compress_adaptive(const void *src, size_t src_len,
                                            P2pWireCompress mode,
                                            std::string_view accept_encoding,
-                                           std::string *out_wire) {
+                                           std::string *out_wire,
+                                           uint32_t min_saving_pct) {
   if (!src || !out_wire || src_len < 4096 || mode == P2pWireCompress::kOff) {
     return P2pWireCompress::kOff;
   }
+
+  // UniStore CompressInflightLimiter + Silent Health Breaker: bypass straight
+  // to raw wire payload when CPU compression concurrency saturates or trips!
+  auto comp_guard = CompressInflightLimiter::global().try_acquire();
+  if (comp_guard.bypassed()) {
+    return P2pWireCompress::kOff;
+  }
+  const uint64_t comp_t0_us = steady_now_us();
+
   std::string acc = to_lower_ascii(accept_encoding);
   const bool allow_zstd =
       acc.empty() || acc.find("zstd") != std::string::npos;
   const bool allow_lz4 =
       acc.empty() || acc.find("lz4") != std::string::npos;
 
-  // Quick entropy probe: skip compression on random/encrypted/media blobs!
-  if (!clouddrive::lz4_is_compressible_sample(
-          static_cast<const uint8_t *>(src), src_len)) {
+  // Quick dual-region (head + mid) entropy probe: skip compression immediately
+  // on random/encrypted/media/quantized-weight blobs with near-zero CPU cost!
+  const auto *bytes = static_cast<const uint8_t *>(src);
+  if (!clouddrive::lz4_is_compressible_sample(bytes, src_len)) {
     return P2pWireCompress::kOff;
   }
-
-  const bool try_zstd =
-      (mode == P2pWireCompress::kZstd || mode == P2pWireCompress::kAuto) &&
-      allow_zstd && DynZstd::global().loaded;
-  if (try_zstd) {
-    const auto &zs = DynZstd::global();
-    size_t bound = zs.compress_bound(src_len);
-    std::string buf(bound, '\0');
-    size_t csz = zs.compress(buf.data(), buf.size(), src, src_len, /*level=*/1);
-    if (!zs.is_error(csz) && csz > 0 && csz * 10 <= src_len * 9) {
-      buf.resize(csz);
-      *out_wire = std::move(buf);
-      return P2pWireCompress::kZstd;
-    }
-    if (mode == P2pWireCompress::kZstd) return P2pWireCompress::kOff;
-  }
-
-  if ((mode == P2pWireCompress::kLz4 || mode == P2pWireCompress::kAuto ||
-       mode == P2pWireCompress::kZstd) &&
-      allow_lz4) {
-    size_t bound = clouddrive::lz4_compress_bound(src_len);
-    std::string buf(bound, '\0');
-    size_t csz = 0;
-    if (clouddrive::lz4_compress_block(
-            static_cast<const uint8_t *>(src), src_len,
-            reinterpret_cast<uint8_t *>(buf.data()), buf.size(), &csz) == 0 &&
-        csz > 0 && csz * 10 <= src_len * 9) {
-      buf.resize(csz);
-      *out_wire = std::move(buf);
-      return P2pWireCompress::kLz4;
+  if (src_len >= 16384 && mode == P2pWireCompress::kAuto) {
+    // Also probe the middle 4 KiB window so files with an ASCII header
+    // followed by compressed/encrypted payload don't waste 1 MiB Zstd CPU!
+    if (!clouddrive::lz4_is_compressible_sample(bytes + (src_len / 2), 4096)) {
+      return P2pWireCompress::kOff;
     }
   }
-  return P2pWireCompress::kOff;
+
+  // Auto mode enforces >= 25% wire savings (avoiding marginal CPU burn on
+  // 100GbE links); explicit kLz4/kZstd keeps >= 10% threshold.
+  const uint32_t eff_min_save =
+      min_saving_pct > 0
+          ? std::min<uint32_t>(min_saving_pct, 90u)
+          : (mode == P2pWireCompress::kAuto ? 25u : 10u);
+  const size_t max_keep_bytes =
+      (src_len * static_cast<size_t>(100u - eff_min_save)) / 100u;
+
+  P2pWireCompress chosen = P2pWireCompress::kOff;
+  auto run_compress = [&]() {
+    const bool try_zstd =
+        (mode == P2pWireCompress::kZstd || mode == P2pWireCompress::kAuto) &&
+        allow_zstd && DynZstd::global().loaded;
+    if (try_zstd) {
+      const auto &zs = DynZstd::global();
+      size_t bound = zs.compress_bound(src_len);
+      std::string buf(bound, '\0');
+      size_t csz =
+          zs.compress(buf.data(), buf.size(), src, src_len, /*level=*/1);
+      if (!zs.is_error(csz) && csz > 0 && csz <= max_keep_bytes) {
+        buf.resize(csz);
+        *out_wire = std::move(buf);
+        chosen = P2pWireCompress::kZstd;
+        return;
+      }
+      if (mode == P2pWireCompress::kZstd) return;
+    }
+
+    if ((mode == P2pWireCompress::kLz4 || mode == P2pWireCompress::kAuto ||
+         mode == P2pWireCompress::kZstd) &&
+        allow_lz4) {
+      size_t bound = clouddrive::lz4_compress_bound(src_len);
+      std::string buf(bound, '\0');
+      size_t csz = 0;
+      if (clouddrive::lz4_compress_block(
+              bytes, src_len, reinterpret_cast<uint8_t *>(buf.data()),
+              buf.size(), &csz) == 0 &&
+          csz > 0 && csz <= max_keep_bytes) {
+        buf.resize(csz);
+        *out_wire = std::move(buf);
+        chosen = P2pWireCompress::kLz4;
+      }
+    }
+  };
+
+  // Coroutine Compute Offload Invariant: when invoked on a Photon coroutine
+  // with a large block (>= 256 KiB), offload CPU-bound compression off the
+  // vCPU event loop onto ComputeOffloadPool!
+  if (photon::CURRENT != nullptr && src_len >= 256ULL * 1024ULL) {
+    (void)ComputeOffloadPool::global().run_or_offload(
+        src_len, ComputeOffloadPool::Priority::kNormal, /*deadline_us=*/0,
+        run_compress);
+  } else {
+    run_compress();
+  }
+
+  comp_guard.record_duration_us(steady_now_us() - comp_t0_us);
+  return chosen;
 }
 
 int p2p_wire_decompress(std::string_view encoding, const void *wire,
@@ -1508,8 +2543,470 @@ std::vector<std::string> resolve_p2p_roots_from_dns(std::string_view spec) {
     return std::vector<std::string>(addrs.begin(), addrs.end());
   }
 
+  // 2b. "file:<path>" -> watched local / ConfigMap / YAML / newline rootlist
+  if (trimmed.size() > 5 &&
+      to_lower_ascii(trimmed.substr(0, 5)) == "file:") {
+    return load_roots_backup_file(trimmed.substr(5));
+  }
+
   // 3. Plain static CSV list fallback.
   return parse_addr_list(trimmed);
+}
+
+int save_roots_backup_file(const std::string &path,
+                           const std::vector<std::string> &roots) {
+  if (path.empty() || roots.empty()) return -EINVAL;
+  std::string body;
+  for (const auto &r : roots) {
+    if (r.empty()) continue;
+    body.append(r);
+    body.push_back('\n');
+  }
+  if (body.empty()) return -EINVAL;
+
+  static std::atomic<uint64_t> tmp_seq{0};
+  const std::string tmp =
+      path + ".tmp." + std::to_string(::getpid()) + "." +
+      std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_SYNC,
+                  0644);
+  if (fd < 0) return -errno;
+  size_t off = 0;
+  while (off < body.size()) {
+    ssize_t n = ::write(fd, body.data() + off, body.size() - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      int err = -errno;
+      ::close(fd);
+      ::unlink(tmp.c_str());
+      return err;
+    }
+    off += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  if (::rename(tmp.c_str(), path.c_str()) != 0) {
+    int err = -errno;
+    ::unlink(tmp.c_str());
+    return err;
+  }
+  return 0;
+}
+
+std::vector<std::string> load_roots_backup_file(const std::string &path) {
+  if (path.empty()) return {};
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return {};
+  std::string content;
+  char buf[4096];
+  ssize_t n = 0;
+  while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
+    content.append(buf, static_cast<size_t>(n));
+    if (content.size() > 1024 * 1024) break;
+  }
+  ::close(fd);
+
+  std::vector<std::string> out;
+  std::unordered_set<std::string> seen;
+  size_t pos = 0;
+  while (pos < content.size()) {
+    size_t nl = content.find('\n', pos);
+    if (nl == std::string::npos) nl = content.size();
+    std::string_view line(content.data() + pos, nl - pos);
+    pos = nl + 1;
+    // Strip inline `#` comment and optional YAML `- ` list prefix.
+    size_t hash = line.find('#');
+    if (hash != std::string_view::npos) line = line.substr(0, hash);
+    line = trim_ascii(line);
+    if (line.size() >= 2 && line[0] == '-' &&
+        (line[1] == ' ' || line[1] == '\t')) {
+      line = trim_ascii(line.substr(2));
+    }
+    if (line.empty()) continue;
+    for (auto &addr : parse_addr_list(line)) {
+      if (!addr.empty() && seen.insert(addr).second) {
+        out.push_back(std::move(addr));
+      }
+    }
+  }
+  return out;
+}
+
+bool is_wildcard_host(std::string_view host) {
+  return host.empty() || host == "0.0.0.0" || host == "::" || host == "[::]" ||
+         host == "*";
+}
+
+namespace {
+std::string probe_udp_local_ip(std::string_view remote_host, uint16_t port) {
+  if (remote_host.empty() || port == 0) return {};
+  struct addrinfo hints {};
+  hints.ai_socktype = SOCK_DGRAM;
+  hints.ai_family = AF_UNSPEC;
+  struct addrinfo *res = nullptr;
+  std::string ps = std::to_string(port);
+  std::string rh(remote_host);
+  if (::getaddrinfo(rh.c_str(), ps.c_str(), &hints, &res) != 0 || !res) {
+    return {};
+  }
+  std::string ip_out;
+  for (struct addrinfo *rp = res; rp != nullptr; rp = rp->ai_next) {
+    int fd = ::socket(rp->ai_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) continue;
+    if (::connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+      struct sockaddr_storage local {};
+      socklen_t llen = sizeof(local);
+      if (::getsockname(fd, reinterpret_cast<struct sockaddr *>(&local),
+                        &llen) == 0) {
+        char buf[INET6_ADDRSTRLEN] = {};
+        if (local.ss_family == AF_INET) {
+          auto *s4 = reinterpret_cast<struct sockaddr_in *>(&local);
+          if (::inet_ntop(AF_INET, &s4->sin_addr, buf, sizeof(buf))) {
+            ip_out = buf;
+          }
+        } else if (local.ss_family == AF_INET6) {
+          auto *s6 = reinterpret_cast<struct sockaddr_in6 *>(&local);
+          if (::inet_ntop(AF_INET6, &s6->sin6_addr, buf, sizeof(buf))) {
+            ip_out = buf;
+          }
+        }
+      }
+    }
+    ::close(fd);
+    if (!ip_out.empty() && !is_wildcard_host(ip_out)) break;
+  }
+  ::freeaddrinfo(res);
+  return ip_out;
+}
+}  // namespace
+
+std::string resolve_routable_advertise_addr(
+    const std::string &explicit_adv, const std::string &bound_addr,
+    const std::vector<std::string> &peer_hints) {
+  if (!explicit_adv.empty()) {
+    std::string eh;
+    uint16_t ep = 0;
+    if (!parse_host_port(explicit_adv, &eh, &ep) || !is_wildcard_host(eh)) {
+      return explicit_adv;
+    }
+  }
+  if (bound_addr.empty()) return explicit_adv;
+
+  std::string bhost;
+  uint16_t bport = 0;
+  if (!parse_host_port(bound_addr, &bhost, &bport) || bport == 0) {
+    return bound_addr;
+  }
+  if (!is_wildcard_host(bhost)) {
+    return bound_addr;
+  }
+
+  auto format_hp = [bport](const std::string &ip) -> std::string {
+    if (ip.find(':') != std::string::npos && ip.front() != '[') {
+      return "[" + ip + "]:" + std::to_string(bport);
+    }
+    return ip + ":" + std::to_string(bport);
+  };
+
+  // 1. Check explicit environment variable override (K8s downward API POD_IP).
+  if (const char *env_ip = std::getenv("OSSFS2_P2P_ADVERTISE_IP")) {
+    std::string s(trim_ascii(env_ip));
+    if (!s.empty() && !is_wildcard_host(s)) return format_hp(s);
+  }
+
+  // 2. UDP route probe toward first known Root/peer hint.
+  for (const auto &hint : peer_hints) {
+    std::string hh;
+    uint16_t hp = 0;
+    if (parse_host_port(hint, &hh, &hp) && !is_wildcard_host(hh) && hp > 0) {
+      std::string probed = probe_udp_local_ip(hh, hp);
+      if (!probed.empty()) return format_hp(probed);
+    }
+  }
+
+  // 3. Fallback UDP route probe against well-known public IP (no packets sent).
+  std::string probed = (bhost == "::" || bhost == "[::]")
+                           ? probe_udp_local_ip("2606:4700:4700::1111", 80)
+                           : probe_udp_local_ip("1.1.1.1", 80);
+  if (!probed.empty()) return format_hp(probed);
+
+  return bound_addr;
+}
+
+std::vector<std::pair<std::string, std::vector<std::string>>>
+parse_p2p_prefix_groups(std::string_view spec) {
+  std::vector<std::pair<std::string, std::vector<std::string>>> out;
+  size_t pos = 0;
+  while (pos < spec.size()) {
+    size_t semi = spec.find(';', pos);
+    if (semi == std::string_view::npos) semi = spec.size();
+    std::string_view item = trim_ascii(spec.substr(pos, semi - pos));
+    pos = semi + 1;
+    if (item.empty()) continue;
+    size_t eq = item.find('=');
+    if (eq == std::string_view::npos || eq == 0 || eq + 1 >= item.size()) {
+      continue;
+    }
+    std::string pfx(trim_ascii(item.substr(0, eq)));
+    auto roots = parse_addr_list(item.substr(eq + 1));
+    if (!pfx.empty() && !roots.empty()) {
+      out.emplace_back(std::move(pfx), std::move(roots));
+    }
+  }
+  return out;
+}
+
+bool p2p_gzip_compress(std::string_view in, std::string *out) {
+  if (!out) return false;
+  out->clear();
+  z_stream zs{};
+  if (::deflateInit2(&zs, Z_BEST_SPEED, Z_DEFLATED, 15 + 16, 8,
+                     Z_DEFAULT_STRATEGY) != Z_OK) {
+    return false;
+  }
+  zs.next_in =
+      reinterpret_cast<Bytef *>(const_cast<char *>(in.data()));
+  zs.avail_in = static_cast<uInt>(in.size());
+  char buf[16384];
+  int ret = Z_OK;
+  do {
+    zs.next_out = reinterpret_cast<Bytef *>(buf);
+    zs.avail_out = static_cast<uInt>(sizeof(buf));
+    ret = ::deflate(&zs, Z_FINISH);
+    if (ret == Z_STREAM_ERROR) {
+      ::deflateEnd(&zs);
+      out->clear();
+      return false;
+    }
+    size_t have = sizeof(buf) - zs.avail_out;
+    if (have > 0) out->append(buf, have);
+  } while (ret != Z_STREAM_END);
+  ::deflateEnd(&zs);
+  return true;
+}
+
+int parse_http_byte_range(std::string_view range_hdr, uint64_t total_size,
+                          uint64_t *start_out, uint64_t *end_out) {
+  range_hdr = trim_ascii(range_hdr);
+  if (range_hdr.empty()) {
+    if (start_out) *start_out = 0;
+    if (end_out) *end_out = total_size > 0 ? (total_size - 1) : 0;
+    return 0;
+  }
+  if (total_size == 0) return -ERANGE;
+  std::string lower = to_lower_ascii(range_hdr);
+  if (lower.rfind("bytes=", 0) != 0) return -ERANGE;
+  std::string_view spec = trim_ascii(std::string_view(lower).substr(6));
+  // Single range only (if comma-separated multi-range, take first or reject).
+  size_t comma = spec.find(',');
+  if (comma != std::string_view::npos) spec = trim_ascii(spec.substr(0, comma));
+  size_t dash = spec.find('-');
+  if (dash == std::string_view::npos) return -ERANGE;
+
+  std::string_view a = trim_ascii(spec.substr(0, dash));
+  std::string_view b = trim_ascii(spec.substr(dash + 1));
+  auto parse_u64 = [](std::string_view sv, uint64_t *v) -> bool {
+    if (sv.empty()) return false;
+    std::string s(sv);
+    char *ep = nullptr;
+    errno = 0;
+    unsigned long long n = std::strtoull(s.c_str(), &ep, 10);
+    if (errno != 0 || ep != s.c_str() + s.size()) return false;
+    *v = static_cast<uint64_t>(n);
+    return true;
+  };
+
+  uint64_t start = 0;
+  uint64_t end = total_size - 1;
+  if (a.empty()) {
+    // Suffix range: bytes=-N
+    uint64_t suffix = 0;
+    if (!parse_u64(b, &suffix) || suffix == 0) return -ERANGE;
+    start = (suffix >= total_size) ? 0 : (total_size - suffix);
+    end = total_size - 1;
+  } else {
+    if (!parse_u64(a, &start) || start >= total_size) return -ERANGE;
+    if (!b.empty()) {
+      if (!parse_u64(b, &end) || end < start) return -ERANGE;
+      if (end >= total_size) end = total_size - 1;
+    } else {
+      end = total_size - 1;
+    }
+  }
+  if (start_out) *start_out = start;
+  if (end_out) *end_out = end;
+  return 1;
+}
+
+// ==================== P2pEgressLimiter & P2pScopeBreaker =====================
+
+P2pEgressLimiter::P2pEgressLimiter(uint64_t rate_mbps)
+    : rate_mbps_(rate_mbps), last_refill_us_(steady_now_us()) {
+  if (rate_mbps > 0) {
+    const double bps = static_cast<double>(rate_mbps) * 1024.0 * 1024.0;
+    tokens_bytes_ = std::max<double>(bps * 0.1, 65536.0);
+  }
+}
+
+void P2pEgressLimiter::set_rate_mbps(uint64_t rate_mbps) {
+  std::lock_guard<std::mutex> lk(mu_);
+  rate_mbps_.store(rate_mbps, std::memory_order_release);
+  last_refill_us_ = steady_now_us();
+  if (rate_mbps > 0) {
+    const double bps = static_cast<double>(rate_mbps) * 1024.0 * 1024.0;
+    tokens_bytes_ = std::max<double>(bps * 0.1, 65536.0);
+  }
+}
+
+int P2pEgressLimiter::acquire(size_t bytes, uint64_t deadline_us,
+                              int stop_fd) {
+  const uint64_t mbps = rate_mbps_.load(std::memory_order_acquire);
+  if (mbps == 0 || bytes == 0) return 0;
+
+  while (true) {
+    uint64_t wait_us = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      const uint64_t cur_mbps = rate_mbps_.load(std::memory_order_relaxed);
+      if (cur_mbps == 0) return 0;
+      const double bps = static_cast<double>(cur_mbps) * 1024.0 * 1024.0;
+      const double max_burst = std::max<double>(bps * 0.25, 262144.0);
+      const uint64_t now = steady_now_us();
+      if (now > last_refill_us_) {
+        const double added =
+            bps * static_cast<double>(now - last_refill_us_) / 1e6;
+        tokens_bytes_ = std::min(max_burst, tokens_bytes_ + added);
+        last_refill_us_ = now;
+      }
+      if (tokens_bytes_ >= static_cast<double>(bytes)) {
+        tokens_bytes_ -= static_cast<double>(bytes);
+        return 0;
+      }
+      const double deficit = static_cast<double>(bytes) - tokens_bytes_;
+      tokens_bytes_ = 0.0;
+      wait_us = static_cast<uint64_t>((deficit * 1e6) / bps);
+      if (wait_us == 0) wait_us = 1000;
+      throttled_events_.fetch_add(1, std::memory_order_relaxed);
+      throttled_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+    const uint64_t target = steady_now_us() + wait_us;
+    while (true) {
+      const uint64_t now = steady_now_us();
+      if (now >= target) return 0;
+      if (deadline_us > 0 && now >= deadline_us) return -ETIMEDOUT;
+      uint64_t rem = target - now;
+      if (deadline_us > 0 && deadline_us - now < rem) rem = deadline_us - now;
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(std::min<uint64_t>(rem, 10000ULL)));
+      (void)stop_fd;
+    }
+  }
+}
+
+P2pScopeBreaker::P2pScopeBreaker(std::string_view spec) {
+  if (!spec.empty()) (void)update_rules(spec);
+}
+
+int P2pScopeBreaker::update_rules(std::string_view spec) {
+  std::vector<Rule> parsed;
+  size_t pos = 0;
+  while (pos < spec.size()) {
+    size_t semi = spec.find(';', pos);
+    if (semi == std::string_view::npos) semi = spec.size();
+    std::string_view item = trim_ascii(spec.substr(pos, semi - pos));
+    pos = semi + 1;
+    if (item.empty()) continue;
+    size_t eq = item.rfind('=');
+    if (eq == std::string_view::npos || eq == 0 || eq + 1 >= item.size()) {
+      continue;
+    }
+    std::string_view pat = trim_ascii(item.substr(0, eq));
+    std::string_view val_sv = trim_ascii(item.substr(eq + 1));
+    if (pat.empty() || val_sv.empty()) continue;
+    char *ep = nullptr;
+    std::string val_s(val_sv);
+    unsigned long long mbps = std::strtoull(val_s.c_str(), &ep, 10);
+    if (ep != val_s.c_str() + val_s.size()) continue;
+
+    Rule r;
+    r.limit_mbps = static_cast<uint64_t>(mbps);
+    if (pat.size() >= 3 && pat.substr(0, 3) == "re:") {
+      r.is_regex = true;
+      r.raw_pattern = std::string(pat.substr(3));
+    } else if (!pat.empty() && pat.front() == '^') {
+      r.is_regex = true;
+      r.raw_pattern = std::string(pat);
+    } else {
+      r.is_regex = false;
+      r.raw_pattern = std::string(pat);
+    }
+    if (r.is_regex) {
+      auto *rx = new regex_t();
+      if (::regcomp(rx, r.raw_pattern.c_str(), REG_EXTENDED | REG_NOSUB) != 0) {
+        delete rx;
+        continue;
+      }
+      r.compiled = std::shared_ptr<regex_t>(rx, [](regex_t *p) {
+        if (p) {
+          ::regfree(p);
+          delete p;
+        }
+      });
+    }
+    parsed.push_back(std::move(r));
+  }
+  std::lock_guard<std::mutex> lk(mu_);
+  rules_ = std::move(parsed);
+  return 0;
+}
+
+size_t P2pScopeBreaker::rule_count() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return rules_.size();
+}
+
+bool P2pScopeBreaker::evaluate(std::string_view scope, std::string_view path,
+                               uint64_t *rate_limit_mbps_out) {
+  if (rate_limit_mbps_out) *rate_limit_mbps_out = 0;
+  std::lock_guard<std::mutex> lk(mu_);
+  if (rules_.empty()) return true;
+
+  std::string full_key;
+  if (!scope.empty()) {
+    full_key.reserve(scope.size() + 1 + path.size());
+    full_key.append(scope);
+    full_key.push_back(':');
+    full_key.append(path);
+  }
+  const std::string path_s(path);
+
+  uint64_t min_cap = 0;
+  for (const auto &r : rules_) {
+    bool matched = false;
+    if (r.is_regex) {
+      matched =
+          r.compiled &&
+          (::regexec(r.compiled.get(), path_s.c_str(), 0, nullptr, 0) == 0 ||
+           (!full_key.empty() &&
+            ::regexec(r.compiled.get(), full_key.c_str(), 0, nullptr, 0) == 0));
+    } else {
+      matched =
+          (path.size() >= r.raw_pattern.size() &&
+           path.compare(0, r.raw_pattern.size(), r.raw_pattern) == 0) ||
+          (!full_key.empty() && full_key.size() >= r.raw_pattern.size() &&
+           full_key.compare(0, r.raw_pattern.size(), r.raw_pattern) == 0);
+    }
+    if (!matched) continue;
+    if (r.limit_mbps == 0) {
+      blocked_requests_.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    if (min_cap == 0 || r.limit_mbps < min_cap) min_cap = r.limit_mbps;
+  }
+  if (min_cap > 0) {
+    throttled_requests_.fetch_add(1, std::memory_order_relaxed);
+    if (rate_limit_mbps_out) *rate_limit_mbps_out = min_cap;
+  }
+  return true;
 }
 
 // ==================== P2pHttpClient ====================
@@ -1544,6 +3041,58 @@ int P2pHttpClient::connect_peer(const std::string &peer_addr,
                                 uint64_t timeout_ms, ssl_st **ssl_out) {
   if (ssl_out) *ssl_out = nullptr;
   if (tls_.enabled && !ssl_ctx_) return -EPROTO;
+
+  const uint64_t deadline = steady_now_us() + timeout_ms * 1000ULL;
+
+  // Unix domain socket fast path ("unix:/path/to.sock"): zero DNS/TCP cost.
+  if (peer_addr.rfind("unix:", 0) == 0 && peer_addr.size() > 5) {
+    const std::string sock_path = peer_addr.substr(5);
+    struct sockaddr_un un {};
+    if (sock_path.size() >= sizeof(un.sun_path)) return -ENAMETOOLONG;
+    un.sun_family = AF_UNIX;
+    std::memcpy(un.sun_path, sock_path.data(), sock_path.size());
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -errno;
+    int cr = ::connect(fd, reinterpret_cast<struct sockaddr *>(&un), sizeof(un));
+    if (cr != 0) {
+      if (errno == EINPROGRESS) {
+        int wr = wait_fd_event(fd, POLLOUT, deadline);
+        if (wr != 0) {
+          ::close(fd);
+          return wr;
+        }
+        int so_err = 0;
+        socklen_t slen = sizeof(so_err);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 ||
+            so_err != 0) {
+          ::close(fd);
+          return so_err != 0 ? -so_err : -ECONNREFUSED;
+        }
+      } else {
+        int err = -errno;
+        ::close(fd);
+        return err;
+      }
+    }
+    if (ssl_ctx_) {
+      SSL *ssl = ::SSL_new(ssl_ctx_);
+      if (!ssl) {
+        ::close(fd);
+        return -ENOMEM;
+      }
+      ::SSL_set_fd(ssl, fd);
+      int hrc = ssl_handshake_nb(ssl, fd, /*is_server=*/false, deadline);
+      if (hrc != 0) {
+        ::SSL_free(ssl);
+        ::close(fd);
+        return hrc;
+      }
+      tls_handshakes_.fetch_add(1, std::memory_order_relaxed);
+      if (ssl_out) *ssl_out = ssl;
+    }
+    return fd;
+  }
+
   std::string host;
   uint16_t port = 0;
   if (!parse_host_port(peer_addr, &host, &port) || port == 0) {
@@ -1551,28 +3100,99 @@ int P2pHttpClient::connect_peer(const std::string &peer_addr,
   }
   if (host.empty()) host = "127.0.0.1";
 
-  struct addrinfo hints {};
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_family = AF_UNSPEC;
-  struct addrinfo *res = nullptr;
-  std::string port_str = std::to_string(port);
-  int gai = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
-  if (gai != 0 || !res) return -EHOSTUNREACH;
+  // Resolve target addresses: numeric IP literals bypass getaddrinfo() with
+  // zero syscalls; DNS hostnames use a 30s TTL cache.
+  std::vector<CachedAddr> addrs;
+  bool is_numeric_ip = false;
+  {
+    struct in_addr v4 {};
+    struct in6_addr v6 {};
+    if (::inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+      is_numeric_ip = true;
+      CachedAddr ca;
+      struct sockaddr_in s4 {};
+      s4.sin_family = AF_INET;
+      s4.sin_port = htons(port);
+      s4.sin_addr = v4;
+      std::memcpy(ca.storage, &s4, sizeof(s4));
+      ca.addrlen = sizeof(s4);
+      ca.family = AF_INET;
+      ca.socktype = SOCK_STREAM;
+      ca.protocol = IPPROTO_TCP;
+      addrs.push_back(ca);
+    } else if (::inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
+      is_numeric_ip = true;
+      CachedAddr ca;
+      struct sockaddr_in6 s6 {};
+      s6.sin6_family = AF_INET6;
+      s6.sin6_port = htons(port);
+      s6.sin6_addr = v6;
+      std::memcpy(ca.storage, &s6, sizeof(s6));
+      ca.addrlen = sizeof(s6);
+      ca.family = AF_INET6;
+      ca.socktype = SOCK_STREAM;
+      ca.protocol = IPPROTO_TCP;
+      addrs.push_back(ca);
+    }
+  }
 
-  const uint64_t deadline = steady_now_us() + timeout_ms * 1000ULL;
+  if (!is_numeric_ip) {
+    static constexpr uint64_t kDnsCacheTtlUs = 30ULL * 1000000ULL;
+    const uint64_t now_us = steady_now_us();
+    bool cache_hit = false;
+    {
+      std::lock_guard<std::mutex> lk(dns_cache_mu_);
+      auto it = dns_cache_.find(peer_addr);
+      if (it != dns_cache_.end() && now_us < it->second.expire_us &&
+          !it->second.addrs.empty()) {
+        addrs = it->second.addrs;
+        cache_hit = true;
+      }
+    }
+    if (cache_hit) {
+      dns_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      dns_cache_misses_.fetch_add(1, std::memory_order_relaxed);
+      struct addrinfo hints {};
+      hints.ai_socktype = SOCK_STREAM;
+      hints.ai_family = AF_UNSPEC;
+      struct addrinfo *res = nullptr;
+      std::string port_str = std::to_string(port);
+      int gai = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
+      if (gai != 0 || !res) return -EHOSTUNREACH;
+      for (struct addrinfo *rp = res; rp != nullptr; rp = rp->ai_next) {
+        if (rp->ai_addrlen > sizeof(CachedAddr::storage)) continue;
+        CachedAddr ca;
+        std::memcpy(ca.storage, rp->ai_addr, rp->ai_addrlen);
+        ca.addrlen = static_cast<uint32_t>(rp->ai_addrlen);
+        ca.family = rp->ai_family;
+        ca.socktype = rp->ai_socktype;
+        ca.protocol = rp->ai_protocol;
+        addrs.push_back(ca);
+      }
+      ::freeaddrinfo(res);
+      if (addrs.empty()) return -EHOSTUNREACH;
+      std::lock_guard<std::mutex> lk(dns_cache_mu_);
+      if (dns_cache_.size() >= 4096) dns_cache_.clear();
+      dns_cache_[peer_addr] = DnsCacheEntry{addrs, now_us + kDnsCacheTtlUs};
+    }
+  }
+
   int last_err = -ECONNREFUSED;
   int connected_fd = -1;
 
-  for (struct addrinfo *rp = res; rp != nullptr; rp = rp->ai_next) {
-    int fd = ::socket(rp->ai_family,
-                      rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
-                      rp->ai_protocol);
+  for (const auto &ca : addrs) {
+    int fd = ::socket(ca.family,
+                      ca.socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                      ca.protocol);
     if (fd < 0) {
       last_err = -errno;
       continue;
     }
     set_tcp_nodelay(fd);
-    int cr = ::connect(fd, rp->ai_addr, rp->ai_addrlen);
+    set_tcp_keepalive(fd);
+    int cr = ::connect(fd, reinterpret_cast<const struct sockaddr *>(ca.storage),
+                       static_cast<socklen_t>(ca.addrlen));
     if (cr == 0) {
       connected_fd = fd;
       break;
@@ -1596,7 +3216,6 @@ int P2pHttpClient::connect_peer(const std::string &peer_addr,
     }
     ::close(fd);
   }
-  ::freeaddrinfo(res);
   if (connected_fd < 0) return last_err;
 
   if (ssl_ctx_) {
@@ -1606,10 +3225,7 @@ int P2pHttpClient::connect_peer(const std::string &peer_addr,
       return -ENOMEM;
     }
     ::SSL_set_fd(ssl, connected_fd);
-    struct in_addr v4 {};
-    struct in6_addr v6 {};
-    if (::inet_pton(AF_INET, host.c_str(), &v4) != 1 &&
-        ::inet_pton(AF_INET6, host.c_str(), &v6) != 1) {
+    if (!is_numeric_ip) {
       ::SSL_set_tlsext_host_name(ssl, host.c_str());
     }
     int hrc = ssl_handshake_nb(ssl, connected_fd, /*is_server=*/false, deadline);
@@ -1675,12 +3291,11 @@ void P2pHttpClient::close_all() {
   pool_.clear();
 }
 
-int P2pHttpClient::do_exchange(int fd, ssl_st *ssl, const std::string &raw_req,
-                               uint64_t deadline_us, P2pHttpResponse *resp,
-                               bool *peer_wants_close) {
-  int wr = write_all_nb_io(fd, ssl, raw_req.data(), raw_req.size(), deadline_us);
-  if (wr != 0) return wr;
-
+int P2pHttpClient::finish_read_response(int fd, ssl_st *ssl,
+                                        uint64_t deadline_us,
+                                        P2pHttpResponse *resp,
+                                        bool *peer_wants_close,
+                                        bool is_head) {
   std::string raw_resp;
   size_t hdr_end = 0;
   int rr = read_until_hdr_end_io(fd, ssl, &raw_resp, &hdr_end, deadline_us);
@@ -1732,13 +3347,310 @@ int P2pHttpClient::do_exchange(int fd, ssl_st *ssl, const std::string &raw_req,
     pos = next + 2;
   }
 
-  if (has_content_len && content_len > 0) {
+  if (!is_head && has_content_len && content_len > 0) {
     int br = read_exact_body_io(fd, ssl, &raw_resp, hdr_end, content_len,
                                 deadline_us);
     if (br != 0) return br;
     resp->body.assign(raw_resp.data() + hdr_end, content_len);
   }
   return 0;
+}
+
+int P2pHttpClient::do_exchange(int fd, ssl_st *ssl, const std::string &raw_req,
+                               uint64_t deadline_us, P2pHttpResponse *resp,
+                               bool *peer_wants_close, bool is_head) {
+  int wr = write_all_nb_io(fd, ssl, raw_req.data(), raw_req.size(), deadline_us);
+  if (wr != 0) return wr;
+  return finish_read_response(fd, ssl, deadline_us, resp, peer_wants_close,
+                              is_head);
+}
+
+int P2pHttpClient::send_request_hedged(
+    const std::string &primary_addr, const std::string &method,
+    const std::string &target_uri,
+    const std::vector<std::pair<std::string, std::string>> &primary_headers,
+    const std::string &backup_addr,
+    const std::vector<std::pair<std::string, std::string>> &backup_headers,
+    std::string_view body, uint64_t hedge_delay_ms,
+    uint64_t primary_timeout_ms, uint64_t backup_timeout_ms,
+    P2pHttpResponse *resp, bool *hedge_fired_out, bool *used_backup_out) {
+  if (hedge_fired_out) *hedge_fired_out = false;
+  if (used_backup_out) *used_backup_out = false;
+  if (!resp || primary_addr.empty()) return -EINVAL;
+
+  const uint64_t p_to_ms =
+      primary_timeout_ms > 0 ? primary_timeout_ms : timeout_ms_;
+  const uint64_t b_to_ms =
+      backup_timeout_ms > 0 ? backup_timeout_ms : timeout_ms_;
+
+  if (backup_addr.empty() || backup_addr == primary_addr ||
+      hedge_delay_ms == 0 || hedge_delay_ms >= p_to_ms) {
+    return send_request(primary_addr, method, target_uri, primary_headers, body,
+                        resp, p_to_ms);
+  }
+
+  auto build_raw = [&](const std::string &host,
+                       const std::vector<std::pair<std::string, std::string>>
+                           &hdrs) {
+    std::string raw;
+    raw.reserve(256 + target_uri.size() + body.size());
+    raw += method;
+    raw += " ";
+    raw += target_uri;
+    raw += " HTTP/1.1\r\nHost: ";
+    raw += host;
+    raw += "\r\nConnection: keep-alive\r\nContent-Length: ";
+    raw += std::to_string(body.size());
+    raw += "\r\n";
+    for (const auto &[k, v] : hdrs) {
+      raw += k;
+      raw += ": ";
+      raw += v;
+      raw += "\r\n";
+    }
+    raw += "\r\n";
+    if (!body.empty()) raw.append(body.data(), body.size());
+    return raw;
+  };
+
+  const std::string raw_primary = build_raw(primary_addr, primary_headers);
+  const uint64_t t0 = steady_now_us();
+  const uint64_t p_deadline = t0 + p_to_ms * 1000ULL;
+  const uint64_t hedge_deadline = t0 + hedge_delay_ms * 1000ULL;
+
+  PooledSocket pconn;
+  bool p_reused = false;
+  int p_init_rc = 0;
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    p_reused = false;
+    pconn = (attempt == 0) ? borrow_socket(primary_addr, &p_reused)
+                           : PooledSocket{};
+    if (pconn.fd < 0) {
+      const uint64_t now = steady_now_us();
+      const uint64_t conn_ms =
+          (now < hedge_deadline)
+              ? std::max<uint64_t>(1, (hedge_deadline - now) / 1000ULL)
+              : 1ULL;
+      int fd = connect_peer(primary_addr, conn_ms, &pconn.ssl);
+      if (fd < 0) {
+        p_init_rc = fd;
+        break;
+      }
+      pconn.fd = fd;
+    }
+
+    int wr = write_all_nb_io(pconn.fd, pconn.ssl, raw_primary.data(),
+                             raw_primary.size(), hedge_deadline);
+    if (wr != 0) {
+      close_conn(pconn.fd, pconn.ssl);
+      pconn = PooledSocket{};
+      p_init_rc = wr;
+      if (p_reused && attempt == 0) continue;
+      break;
+    }
+
+    // Fast path (99.9%): wait up to hedge_delay_ms for primary readability.
+    bool p_ready = (pconn.ssl != nullptr && ::SSL_pending(pconn.ssl) > 0);
+    if (!p_ready) {
+      int wait_rc = wait_fd_event(pconn.fd, POLLIN, hedge_deadline);
+      if (wait_rc == 0) {
+        p_ready = true;
+      } else if (wait_rc != -ETIMEDOUT) {
+        close_conn(pconn.fd, pconn.ssl);
+        pconn = PooledSocket{};
+        p_init_rc = wait_rc;
+        if (p_reused && attempt == 0) continue;
+        break;
+      }
+    }
+
+    if (p_ready) {
+      bool p_close = false;
+      int prc = finish_read_response(pconn.fd, pconn.ssl, p_deadline, resp,
+                                     &p_close);
+      if (prc == 0) {
+        if (p_close) {
+          close_conn(pconn.fd, pconn.ssl);
+        } else {
+          return_socket(primary_addr, pconn.fd, pconn.ssl);
+        }
+        return 0;
+      }
+      close_conn(pconn.fd, pconn.ssl);
+      pconn = PooledSocket{};
+      p_init_rc = prc;
+      if (p_reused && attempt == 0) continue;
+      break;
+    }
+    // Timed out at hedge_deadline while primary request is still in-flight!
+    p_init_rc = 0;
+    break;
+  }
+
+  // If primary failed outright with a hard transport error (e.g. ECONNREFUSED,
+  // not a slow-connect timeout), return immediately so the caller blacklists
+  // the dead peer and propagates X-Ossfs2-P2P-Blacklist to Root for immediate
+  // subtree healing! Only fire the backup hedge here on connect/write timeout.
+  if (pconn.fd < 0) {
+    if (p_init_rc != -ETIMEDOUT) {
+      return p_init_rc != 0 ? p_init_rc : -EIO;
+    }
+    if (hedge_fired_out) *hedge_fired_out = true;
+    int brc = send_request(backup_addr, method, target_uri, backup_headers,
+                           body, resp, b_to_ms);
+    if (brc == 0) {
+      if (used_backup_out) *used_backup_out = true;
+      return 0;
+    }
+    return p_init_rc;
+  }
+
+  // Slow primary path: fire backup Root request in parallel and multiplex both
+  // sockets via a single 2-fd poll() loop (zero extra threads!).
+  if (hedge_fired_out) *hedge_fired_out = true;
+  const std::string raw_backup = build_raw(backup_addr, backup_headers);
+  const uint64_t b_deadline = steady_now_us() + b_to_ms * 1000ULL;
+
+  PooledSocket bconn;
+  bool b_reused = false;
+  for (int b_att = 0; b_att < 2; ++b_att) {
+    b_reused = false;
+    bconn = (b_att == 0) ? borrow_socket(backup_addr, &b_reused)
+                         : PooledSocket{};
+    if (bconn.fd < 0) {
+      int fd = connect_peer(backup_addr, b_to_ms, &bconn.ssl);
+      if (fd < 0) break;
+      bconn.fd = fd;
+    }
+    int wr = write_all_nb_io(bconn.fd, bconn.ssl, raw_backup.data(),
+                             raw_backup.size(), b_deadline);
+    if (wr == 0) break;
+    close_conn(bconn.fd, bconn.ssl);
+    bconn = PooledSocket{};
+    if (b_reused && b_att == 0) continue;
+    break;
+  }
+
+  int last_err = -ETIMEDOUT;
+  while (pconn.fd >= 0 || bconn.fd >= 0) {
+    const uint64_t now = steady_now_us();
+    if (pconn.fd >= 0 && now >= p_deadline) {
+      close_conn(pconn.fd, pconn.ssl);
+      pconn = PooledSocket{};
+      last_err = -ETIMEDOUT;
+    }
+    if (bconn.fd >= 0 && now >= b_deadline) {
+      close_conn(bconn.fd, bconn.ssl);
+      bconn = PooledSocket{};
+      last_err = -ETIMEDOUT;
+    }
+    if (pconn.fd < 0 && bconn.fd < 0) break;
+
+    bool b_ready =
+        (bconn.fd >= 0 && bconn.ssl != nullptr && ::SSL_pending(bconn.ssl) > 0);
+    bool p_ready =
+        (pconn.fd >= 0 && pconn.ssl != nullptr && ::SSL_pending(pconn.ssl) > 0);
+
+    if (!b_ready && !p_ready) {
+      struct pollfd pfds[2];
+      nfds_t nfds = 0;
+      int p_idx = -1, b_idx = -1;
+      uint64_t next_dl = UINT64_MAX;
+      if (bconn.fd >= 0) {
+        b_idx = static_cast<int>(nfds);
+        pfds[nfds++] = {bconn.fd, POLLIN, 0};
+        next_dl = std::min(next_dl, b_deadline);
+      }
+      if (pconn.fd >= 0) {
+        p_idx = static_cast<int>(nfds);
+        pfds[nfds++] = {pconn.fd, POLLIN, 0};
+        next_dl = std::min(next_dl, p_deadline);
+      }
+      int wait_ms = (next_dl > now)
+                        ? static_cast<int>(
+                              std::min<uint64_t>((next_dl - now + 999ULL) / 1000ULL,
+                                                 1000ULL))
+                        : 0;
+      int pr = ::poll(pfds, nfds, wait_ms);
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        last_err = -errno;
+        break;
+      }
+      if (pr == 0) continue;
+      if (b_idx >= 0 && pfds[b_idx].revents != 0) b_ready = true;
+      if (p_idx >= 0 && pfds[p_idx].revents != 0) p_ready = true;
+    }
+
+    // Prefer backup if both became ready simultaneously after hedge fired.
+    if (b_ready && bconn.fd >= 0) {
+      P2pHttpResponse tmp_resp;
+      bool b_close = false;
+      int brc = finish_read_response(bconn.fd, bconn.ssl, b_deadline, &tmp_resp,
+                                     &b_close);
+      if (brc == 0 && (tmp_resp.status < 500 || pconn.fd < 0)) {
+        if (b_close) {
+          close_conn(bconn.fd, bconn.ssl);
+        } else {
+          return_socket(backup_addr, bconn.fd, bconn.ssl);
+        }
+        bconn = PooledSocket{};
+        if (pconn.fd >= 0) {
+          close_conn(pconn.fd, pconn.ssl);
+          pconn = PooledSocket{};
+        }
+        *resp = std::move(tmp_resp);
+        if (used_backup_out) *used_backup_out = true;
+        return 0;
+      }
+      close_conn(bconn.fd, bconn.ssl);
+      bconn = PooledSocket{};
+      last_err = (brc != 0) ? brc : -EIO;
+      // Retry once if backup had a stale pooled socket.
+      if (b_reused) {
+        b_reused = false;
+        int fd = connect_peer(backup_addr, b_to_ms, &bconn.ssl);
+        if (fd >= 0) {
+          bconn.fd = fd;
+          if (write_all_nb_io(bconn.fd, bconn.ssl, raw_backup.data(),
+                              raw_backup.size(), b_deadline) != 0) {
+            close_conn(bconn.fd, bconn.ssl);
+            bconn = PooledSocket{};
+          }
+        }
+      }
+    }
+
+    if (p_ready && pconn.fd >= 0) {
+      P2pHttpResponse tmp_resp;
+      bool p_close = false;
+      int prc = finish_read_response(pconn.fd, pconn.ssl, p_deadline, &tmp_resp,
+                                     &p_close);
+      if (prc == 0 && (tmp_resp.status < 500 || bconn.fd < 0)) {
+        if (p_close) {
+          close_conn(pconn.fd, pconn.ssl);
+        } else {
+          return_socket(primary_addr, pconn.fd, pconn.ssl);
+        }
+        pconn = PooledSocket{};
+        if (bconn.fd >= 0) {
+          close_conn(bconn.fd, bconn.ssl);
+          bconn = PooledSocket{};
+        }
+        *resp = std::move(tmp_resp);
+        if (used_backup_out) *used_backup_out = false;
+        return 0;
+      }
+      close_conn(pconn.fd, pconn.ssl);
+      pconn = PooledSocket{};
+      last_err = (prc != 0) ? prc : -EIO;
+    }
+  }
+
+  if (pconn.fd >= 0) close_conn(pconn.fd, pconn.ssl);
+  if (bconn.fd >= 0) close_conn(bconn.fd, bconn.ssl);
+  return last_err;
 }
 
 int P2pHttpClient::send_request(
@@ -1783,7 +3695,9 @@ int P2pHttpClient::send_request(
 
     const uint64_t deadline = steady_now_us() + to_ms * 1000ULL;
     bool peer_close = false;
-    int rc = do_exchange(conn.fd, conn.ssl, raw_req, deadline, resp, &peer_close);
+    const bool is_head = (method == "HEAD");
+    int rc = do_exchange(conn.fd, conn.ssl, raw_req, deadline, resp,
+                         &peer_close, is_head);
     if (rc == 0) {
       if (peer_close) {
         close_conn(conn.fd, conn.ssl);
@@ -1809,9 +3723,11 @@ struct P2pHttpServer::ConnState {
   bool banner_checked = false;
   bool ssl_handshaked = false;
   bool in_epoll = false;
+  bool is_loopback = false;
   uint64_t idle_since_us = 0;
 
-  explicit ConnState(int f) : fd(f) {}
+  explicit ConnState(int f, bool loopback = false)
+      : fd(f), is_loopback(loopback) {}
   ~ConnState() {
     if (ssl) {
       ::SSL_shutdown(ssl);
@@ -1848,73 +3764,117 @@ int P2pHttpServer::start() {
     if (!ssl_ctx_) return -EINVAL;
   }
 
-  std::string host;
-  uint16_t port = 0;
-  if (!parse_host_port(listen_addr_, &host, &port)) {
-    return -EINVAL;
-  }
-  if (host.empty()) host = "0.0.0.0";
-
   if (::pipe2(stop_pipe_, O_NONBLOCK | O_CLOEXEC) != 0) {
     return -errno;
   }
 
-  struct addrinfo hints {};
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_flags = AI_PASSIVE;
-  hints.ai_family = (host.find(':') != std::string::npos) ? AF_INET6 : AF_INET;
-  struct addrinfo *res = nullptr;
-  std::string port_str = std::to_string(port);
-  int gai = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
-  if (gai != 0 || !res) {
-    ::close(stop_pipe_[0]);
-    ::close(stop_pipe_[1]);
-    stop_pipe_[0] = stop_pipe_[1] = -1;
-    return -EINVAL;
-  }
-
-  int fd = ::socket(res->ai_family,
-                    res->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
-                    res->ai_protocol);
-  if (fd < 0) {
-    int err = -errno;
-    ::freeaddrinfo(res);
-    ::close(stop_pipe_[0]);
-    ::close(stop_pipe_[1]);
-    stop_pipe_[0] = stop_pipe_[1] = -1;
-    return err;
-  }
-  int one = 1;
-  (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-  if (::bind(fd, res->ai_addr, res->ai_addrlen) != 0 ||
-      ::listen(fd, 512) != 0) {
-    int err = -errno;
-    ::close(fd);
-    ::freeaddrinfo(res);
-    ::close(stop_pipe_[0]);
-    ::close(stop_pipe_[1]);
-    stop_pipe_[0] = stop_pipe_[1] = -1;
-    return err;
-  }
-  ::freeaddrinfo(res);
-
-  struct sockaddr_storage ss {};
-  socklen_t slen = sizeof(ss);
+  int fd = -1;
   std::string resolved_addr = listen_addr_;
-  uint16_t resolved_port = port;
-  if (::getsockname(fd, reinterpret_cast<struct sockaddr *>(&ss), &slen) == 0) {
-    char ipbuf[INET6_ADDRSTRLEN] = {};
-    if (ss.ss_family == AF_INET) {
-      auto *s4 = reinterpret_cast<struct sockaddr_in *>(&ss);
-      resolved_port = ntohs(s4->sin_port);
-      ::inet_ntop(AF_INET, &s4->sin_addr, ipbuf, sizeof(ipbuf));
-      resolved_addr = std::string(ipbuf) + ":" + std::to_string(resolved_port);
-    } else if (ss.ss_family == AF_INET6) {
-      auto *s6 = reinterpret_cast<struct sockaddr_in6 *>(&ss);
-      resolved_port = ntohs(s6->sin6_port);
-      ::inet_ntop(AF_INET6, &s6->sin6_addr, ipbuf, sizeof(ipbuf));
-      resolved_addr =
-          "[" + std::string(ipbuf) + "]:" + std::to_string(resolved_port);
+  uint16_t resolved_port = 0;
+  unix_sock_path_.clear();
+
+  if (listen_addr_.rfind("unix:", 0) == 0 && listen_addr_.size() > 5) {
+    const std::string sock_path = listen_addr_.substr(5);
+    struct sockaddr_un un {};
+    if (sock_path.size() >= sizeof(un.sun_path)) {
+      ::close(stop_pipe_[0]);
+      ::close(stop_pipe_[1]);
+      stop_pipe_[0] = stop_pipe_[1] = -1;
+      return -ENAMETOOLONG;
+    }
+    ::unlink(sock_path.c_str());
+    fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+      int err = -errno;
+      ::close(stop_pipe_[0]);
+      ::close(stop_pipe_[1]);
+      stop_pipe_[0] = stop_pipe_[1] = -1;
+      return err;
+    }
+    un.sun_family = AF_UNIX;
+    std::memcpy(un.sun_path, sock_path.data(), sock_path.size());
+    if (::bind(fd, reinterpret_cast<struct sockaddr *>(&un), sizeof(un)) != 0 ||
+        ::listen(fd, 512) != 0) {
+      int err = -errno;
+      ::close(fd);
+      ::unlink(sock_path.c_str());
+      ::close(stop_pipe_[0]);
+      ::close(stop_pipe_[1]);
+      stop_pipe_[0] = stop_pipe_[1] = -1;
+      return err;
+    }
+    unix_sock_path_ = sock_path;
+    resolved_addr = listen_addr_;
+  } else {
+    std::string host;
+    uint16_t port = 0;
+    if (!parse_host_port(listen_addr_, &host, &port)) {
+      ::close(stop_pipe_[0]);
+      ::close(stop_pipe_[1]);
+      stop_pipe_[0] = stop_pipe_[1] = -1;
+      return -EINVAL;
+    }
+    if (host.empty()) host = "0.0.0.0";
+    resolved_port = port;
+
+    struct addrinfo hints {};
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    hints.ai_family = (host.find(':') != std::string::npos) ? AF_INET6 : AF_INET;
+    struct addrinfo *res = nullptr;
+    std::string port_str = std::to_string(port);
+    int gai = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
+    if (gai != 0 || !res) {
+      ::close(stop_pipe_[0]);
+      ::close(stop_pipe_[1]);
+      stop_pipe_[0] = stop_pipe_[1] = -1;
+      return -EINVAL;
+    }
+
+    fd = ::socket(res->ai_family,
+                  res->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                  res->ai_protocol);
+    if (fd < 0) {
+      int err = -errno;
+      ::freeaddrinfo(res);
+      ::close(stop_pipe_[0]);
+      ::close(stop_pipe_[1]);
+      stop_pipe_[0] = stop_pipe_[1] = -1;
+      return err;
+    }
+    int one = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+    if (::bind(fd, res->ai_addr, res->ai_addrlen) != 0 ||
+        ::listen(fd, 512) != 0) {
+      int err = -errno;
+      ::close(fd);
+      ::freeaddrinfo(res);
+      ::close(stop_pipe_[0]);
+      ::close(stop_pipe_[1]);
+      stop_pipe_[0] = stop_pipe_[1] = -1;
+      return err;
+    }
+    ::freeaddrinfo(res);
+
+    struct sockaddr_storage ss {};
+    socklen_t slen = sizeof(ss);
+    if (::getsockname(fd, reinterpret_cast<struct sockaddr *>(&ss), &slen) == 0) {
+      char ipbuf[INET6_ADDRSTRLEN] = {};
+      if (ss.ss_family == AF_INET) {
+        auto *s4 = reinterpret_cast<struct sockaddr_in *>(&ss);
+        resolved_port = ntohs(s4->sin_port);
+        ::inet_ntop(AF_INET, &s4->sin_addr, ipbuf, sizeof(ipbuf));
+        resolved_addr = std::string(ipbuf) + ":" + std::to_string(resolved_port);
+      } else if (ss.ss_family == AF_INET6) {
+        auto *s6 = reinterpret_cast<struct sockaddr_in6 *>(&ss);
+        resolved_port = ntohs(s6->sin6_port);
+        ::inet_ntop(AF_INET6, &s6->sin6_addr, ipbuf, sizeof(ipbuf));
+        resolved_addr =
+            "[" + std::string(ipbuf) + "]:" + std::to_string(resolved_port);
+      }
     }
   }
 
@@ -1951,6 +3911,7 @@ int P2pHttpServer::start() {
     bound_addr_ = std::move(resolved_addr);
     bound_port_ = resolved_port;
   }
+  draining_.store(false, std::memory_order_release);
   stopping_.store(false, std::memory_order_release);
   running_.store(true, std::memory_order_release);
 
@@ -1962,8 +3923,25 @@ int P2pHttpServer::start() {
   return 0;
 }
 
+void P2pHttpServer::graceful_stop(uint64_t drain_timeout_ms) {
+  if (!running_.load(std::memory_order_acquire)) return;
+  draining_.store(true, std::memory_order_release);
+  if (stop_pipe_[1] >= 0) {
+    char b = 'd';
+    if (::write(stop_pipe_[1], &b, 1) < 0) {}
+  }
+  if (drain_timeout_ms > 0) {
+    std::unique_lock<std::mutex> lk(drain_mu_);
+    drain_cv_.wait_for(lk, std::chrono::milliseconds(drain_timeout_ms), [&]() {
+      return active_requests_.load(std::memory_order_acquire) == 0;
+    });
+  }
+  stop();
+}
+
 void P2pHttpServer::stop() {
   if (!running_.exchange(false, std::memory_order_acq_rel)) return;
+  draining_.store(true, std::memory_order_release);
   stopping_.store(true, std::memory_order_release);
   if (stop_pipe_[1] >= 0) {
     char b = 'q';
@@ -1998,6 +3976,10 @@ void P2pHttpServer::stop() {
   if (listen_fd_ >= 0) {
     ::close(listen_fd_);
     listen_fd_ = -1;
+  }
+  if (!unix_sock_path_.empty()) {
+    ::unlink(unix_sock_path_.c_str());
+    unix_sock_path_.clear();
   }
   if (stop_pipe_[0] >= 0) {
     ::close(stop_pipe_[0]);
@@ -2053,9 +4035,23 @@ void P2pHttpServer::accept_loop() {
     }
     for (int i = 0; i < nfds; ++i) {
       const int efd = events[i].data.fd;
-      if (efd == stop_pipe_[0]) return;
-      if (efd == listen_fd_) {
-        while (!stopping_.load(std::memory_order_acquire)) {
+      if (efd == stop_pipe_[0]) {
+        char cmd = 0;
+        bool should_quit = false;
+        while (::read(stop_pipe_[0], &cmd, 1) == 1) {
+          if (cmd == 'q') should_quit = true;
+          if (cmd == 'd' && listen_fd_ >= 0) {
+            ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, listen_fd_, nullptr);
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+          }
+        }
+        if (should_quit || stopping_.load(std::memory_order_acquire)) return;
+        continue;
+      }
+      if (listen_fd_ >= 0 && efd == listen_fd_) {
+        while (!stopping_.load(std::memory_order_acquire) &&
+               !draining_.load(std::memory_order_acquire)) {
           int cfd = ::accept4(listen_fd_, nullptr, nullptr,
                               SOCK_NONBLOCK | SOCK_CLOEXEC);
           if (cfd < 0) {
@@ -2063,8 +4059,13 @@ void P2pHttpServer::accept_loop() {
             if (errno == EINTR) continue;
             break;
           }
-          set_tcp_nodelay(cfd);
-          park_idle_conn(std::make_unique<ConnState>(cfd));
+          const bool is_uds = !unix_sock_path_.empty();
+          if (!is_uds) {
+            set_tcp_nodelay(cfd);
+            set_tcp_keepalive(cfd);
+          }
+          const bool loopback = is_uds || is_peer_loopback_fd(cfd);
+          park_idle_conn(std::make_unique<ConnState>(cfd, loopback));
         }
         continue;
       }
@@ -2334,6 +4335,21 @@ void P2pHttpServer::serve_connection(std::unique_ptr<ConnState> conn) {
     }
     buf.erase(0, hdr_end + content_len);
 
+    active_requests_.fetch_add(1, std::memory_order_acq_rel);
+    struct ActiveReqGuard {
+      std::atomic<uint32_t> *cnt;
+      std::atomic<bool> *draining_flag;
+      std::mutex *d_mu;
+      std::condition_variable *d_cv;
+      ~ActiveReqGuard() {
+        uint32_t rem = cnt->fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (rem == 0 && draining_flag->load(std::memory_order_acquire)) {
+          std::lock_guard<std::mutex> lk(*d_mu);
+          d_cv->notify_all();
+        }
+      }
+    } req_guard{&active_requests_, &draining_, &drain_mu_, &drain_cv_};
+
     P2pHttpResponse resp;
     if (handler_) {
       handler_(req, &resp);
@@ -2342,11 +4358,26 @@ void P2pHttpServer::serve_connection(std::unique_ptr<ConnState> conn) {
       resp.status_text = "Not Found";
     }
 
-    const bool use_sendfile = (resp.sendfile_fd >= 0);
-    const size_t body_len = use_sendfile ? resp.sendfile_len : resp.body.size();
+    const bool is_head_req = (req.method == "HEAD");
+    const bool use_sendfile = (!is_head_req && resp.sendfile_fd >= 0);
+    const bool use_zc_shm =
+        (!is_head_req && !use_sendfile && resp.zc_data != nullptr &&
+         resp.zc_len > 0);
+    const size_t body_len =
+        is_head_req
+            ? (resp.head_content_length >= 0
+                   ? static_cast<size_t>(resp.head_content_length)
+                   : resp.body.size())
+            : (use_sendfile ? resp.sendfile_len
+                            : (use_zc_shm ? resp.zc_len : resp.body.size()));
+    const bool close_after =
+        !req.keep_alive || stopping_.load(std::memory_order_acquire) ||
+        draining_.load(std::memory_order_acquire);
 
     std::string raw_resp;
-    raw_resp.reserve(256 + (use_sendfile ? 0 : resp.body.size()));
+    raw_resp.reserve(256 + ((is_head_req || use_sendfile || use_zc_shm)
+                                ? 0
+                                : resp.body.size()));
     raw_resp += "HTTP/1.1 ";
     raw_resp += std::to_string(resp.status);
     raw_resp += " ";
@@ -2354,9 +4385,7 @@ void P2pHttpServer::serve_connection(std::unique_ptr<ConnState> conn) {
     raw_resp += "\r\nContent-Length: ";
     raw_resp += std::to_string(body_len);
     raw_resp += "\r\nConnection: ";
-    raw_resp += (req.keep_alive && !stopping_.load(std::memory_order_acquire))
-                    ? "keep-alive"
-                    : "close";
+    raw_resp += close_after ? "close" : "keep-alive";
     raw_resp += "\r\n";
     for (const auto &[hk, hv] : resp.headers) {
       raw_resp += hk;
@@ -2365,31 +4394,51 @@ void P2pHttpServer::serve_connection(std::unique_ptr<ConnState> conn) {
       raw_resp += "\r\n";
     }
     raw_resp += "\r\n";
-    if (!use_sendfile && !resp.body.empty()) {
+    if (!is_head_req && !use_sendfile && !use_zc_shm && !resp.body.empty()) {
       raw_resp.append(resp.body);
     }
 
+    const bool apply_egress_cap =
+        !(exempt_loopback_egress_.load(std::memory_order_acquire) &&
+          conn->is_loopback);
+    P2pEgressLimiter *eff_limiter = apply_egress_cap ? &egress_limiter_ : nullptr;
+    const uint64_t resp_mbps = resp.egress_limit_mbps;
+
     const uint64_t wr_deadline = steady_now_us() + 10000000ULL;
-    if (write_all_nb_io(client_fd, ssl, raw_resp.data(), raw_resp.size(),
-                        wr_deadline, stop_pipe_[0]) != 0) {
-      resp.reset_sendfile_fd();
-      detach_epoll_on_close();
-      return;
-    }
-    if (use_sendfile && resp.sendfile_len > 0) {
-      int sf_rc = sendfile_or_ssl_nb(client_fd, ssl, resp.sendfile_fd,
-                                     resp.sendfile_off, resp.sendfile_len,
-                                     wr_deadline, stop_pipe_[0]);
-      if (sf_rc != 0) {
+    if (use_zc_shm) {
+      if (writev_two_nb_io(client_fd, ssl, raw_resp.data(), raw_resp.size(),
+                           resp.zc_data, resp.zc_len, wr_deadline,
+                           stop_pipe_[0], eff_limiter, resp_mbps) != 0) {
         resp.reset_sendfile_fd();
         detach_epoll_on_close();
         return;
       }
-      sendfile_responses_.fetch_add(1, std::memory_order_relaxed);
-      sendfile_bytes_.fetch_add(resp.sendfile_len, std::memory_order_relaxed);
+      zerocopy_shm_responses_.fetch_add(1, std::memory_order_relaxed);
+      zerocopy_shm_bytes_.fetch_add(resp.zc_len, std::memory_order_relaxed);
+    } else {
+      if (write_all_nb_io_throttled(client_fd, ssl, raw_resp.data(),
+                                    raw_resp.size(), wr_deadline, stop_pipe_[0],
+                                    eff_limiter, resp_mbps) != 0) {
+        resp.reset_sendfile_fd();
+        detach_epoll_on_close();
+        return;
+      }
+      if (use_sendfile && resp.sendfile_len > 0) {
+        int sf_rc = sendfile_or_ssl_nb_throttled(
+            client_fd, ssl, resp.sendfile_fd, resp.sendfile_off,
+            resp.sendfile_len, wr_deadline, stop_pipe_[0], eff_limiter,
+            resp_mbps);
+        if (sf_rc != 0) {
+          resp.reset_sendfile_fd();
+          detach_epoll_on_close();
+          return;
+        }
+        sendfile_responses_.fetch_add(1, std::memory_order_relaxed);
+        sendfile_bytes_.fetch_add(resp.sendfile_len, std::memory_order_relaxed);
+      }
     }
     resp.reset_sendfile_fd();
-    if (!req.keep_alive || stopping_.load(std::memory_order_acquire)) {
+    if (close_after) {
       detach_epoll_on_close();
       return;
     }
@@ -2432,7 +4481,7 @@ std::string resolve_p2p_rdma_device(const std::string &requested) {
 
 P2pRdmaClient::P2pRdmaClient(std::string rdma_dev, uint64_t mr_mb, uint32_t tos,
                              std::string auth_secret, uint64_t timeout_ms,
-                             uint32_t num_qps)
+                             uint32_t num_qps, int gid_index)
     : resolved_dev_(resolve_p2p_rdma_device(rdma_dev)),
       mr_bytes_(std::clamp<uint64_t>(mr_mb > 0 ? mr_mb : 8, 4, 256) * 1024ULL *
                 1024ULL),
@@ -2440,7 +4489,8 @@ P2pRdmaClient::P2pRdmaClient(std::string rdma_dev, uint64_t mr_mb, uint32_t tos,
       auth_secret_(std::move(auth_secret)),
       timeout_ms_(std::clamp<uint64_t>(timeout_ms > 0 ? timeout_ms : 500, 50,
                                        30000)),
-      num_qps_(std::clamp<uint32_t>(num_qps > 0 ? num_qps : 8, 1, 32)) {}
+      num_qps_(std::clamp<uint32_t>(num_qps > 0 ? num_qps : 8, 1, 32)),
+      gid_index_(gid_index) {}
 
 P2pRdmaClient::~P2pRdmaClient() { close_all(); }
 
@@ -2560,7 +4610,11 @@ std::shared_ptr<P2pRdmaClient::Session> P2pRdmaClient::connect_one_session(
   const size_t per_qp_mr =
       (num_qps_ > 1) ? std::min<size_t>(mr_bytes_, 8ULL * 1024 * 1024)
                      : mr_bytes_;
-  if (sess->ep.init(resolved_dev_, per_qp_mr, /*port=*/1, /*gid_index=*/-1,
+  const int eff_gid =
+      (gid_index_ >= 0)
+          ? gid_index_
+          : rdma::find_rocev2_gid_index_for_socket(resolved_dev_, fd, 1);
+  if (sess->ep.init(resolved_dev_, per_qp_mr, /*port=*/1, eff_gid,
                     &err) != 0) {
     ::close(fd);
     return nullptr;
@@ -2728,15 +4782,28 @@ ssize_t P2pRdmaClient::try_read_block(
   wire.append(key.path);
   wire.append(key.version);
 
+  const uint64_t fence_gen = sess->fence.generation();
+  auto fence_session_on_transport_error = [&]() {
+    sess->fence.set_reset_callback([&]() {
+      sess->ready.store(false, std::memory_order_release);
+      sess->ep.fence_qp_to_error();
+      if (sess->ctrl_fd >= 0) {
+        ::close(sess->ctrl_fd);
+        sess->ctrl_fd = -1;
+      }
+      sess->ep.close();
+    });
+    if (sess->fence.fence(fence_gen)) {
+      rdma_fence_resets_.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+
   const uint64_t deadline = steady_now_us() + timeout_ms_ * 1000ULL;
   P2pRdmaBlockRespHdr resp{};
   if (write_all_nb(sess->ctrl_fd, wire.data(), wire.size(), deadline) != 0 ||
       read_all_nb(sess->ctrl_fd, &resp, sizeof(resp), deadline) != 0 ||
       resp.magic != kP2pRdmaMagic) {
-    sess->ready.store(false, std::memory_order_release);
-    ::close(sess->ctrl_fd);
-    sess->ctrl_fd = -1;
-    sess->ep.close();
+    fence_session_on_transport_error();
     rdma_fallbacks_.fetch_add(1, std::memory_order_relaxed);
     return -EAGAIN;
   }
@@ -2765,10 +4832,7 @@ ssize_t P2pRdmaClient::try_read_block(
                                static_cast<int>(timeout_ms_), &rerr);
     }
     if (rrc != 0) {
-      sess->ready.store(false, std::memory_order_release);
-      ::close(sess->ctrl_fd);
-      sess->ctrl_fd = -1;
-      sess->ep.close();
+      fence_session_on_transport_error();
       rdma_fallbacks_.fetch_add(1, std::memory_order_relaxed);
       return -EAGAIN;
     }
@@ -2793,7 +4857,8 @@ void serve_p2p_rdma_session(int client_fd, const std::string &rdma_dev,
                             const std::string &auth_secret,
                             const P2pRdmaBlockProvider &provider,
                             const std::atomic<bool> *stopping,
-                            std::atomic<uint64_t> *zerocopy_hits_out) {
+                            std::atomic<uint64_t> *zerocopy_hits_out,
+                            int gid_index) {
   auto close_fd = [&]() {
     if (client_fd >= 0) {
       ::close(client_fd);
@@ -2837,8 +4902,13 @@ void serve_p2p_rdma_session(int client_fd, const std::string &rdma_dev,
       mr_bytes > 0 ? std::min<size_t>(mr_bytes, 8ULL * 1024 * 1024)
                    : (8ULL * 1024 * 1024),
       4ULL * 1024 * 1024, 64ULL * 1024 * 1024);
+  const int eff_gid =
+      (gid_index >= 0)
+          ? gid_index
+          : rdma::find_rocev2_gid_index_for_socket(rdma_dev, client_fd, 1,
+                                                   client_wire.gid);
   std::string err;
-  if (ep.init(rdma_dev, eff_mr, /*port=*/1, /*gid_index=*/-1, &err) != 0 ||
+  if (ep.init(rdma_dev, eff_mr, /*port=*/1, eff_gid, &err) != 0 ||
       ep.connect(client_wire, &err) != 0) {
     uint32_t status = 503;
     (void)write_all_nb(client_fd, reinterpret_cast<const char *>(&status),

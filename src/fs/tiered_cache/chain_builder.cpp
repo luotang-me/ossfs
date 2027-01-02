@@ -296,7 +296,9 @@ int build_tiered_cache_chain(const ChainBuildOptions &opts, BuiltChain *out,
         if (mem || ssd) {
           auto lfs = std::make_shared<LocalFsTier>(
               mem, ssd, opts.promote_on_hit, opts.demote_mem_to_ssd_on_evict,
-              popts.block_size, opts.async_ssd_writeback);
+              popts.block_size, opts.async_ssd_writeback,
+              opts.ssd_admit_min_hits,
+              opts.ssd_backpressure_high_watermark_pct);
           (void)lfs->init();
           pipe->add_tier(lfs);
           out->local_fs = std::move(lfs);

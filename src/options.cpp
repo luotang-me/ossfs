@@ -806,6 +806,42 @@ DEFINE_OPTION(p2p_rdma_qps, uint32, 8,
               "Number of concurrent RoCEv2 RC QPs pooled per peer for P2P/Root "
               "RDMA_READ (1..32, default 8)",
               kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_rdma_gid_idx, int32, -1,
+              "Explicit RoCEv2 GID index override (-1 = auto-match TCP socket "
+              "IPv4/IPv6 RoCEv2 GID)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_peer_soft_timeout_ms, uint64, 400,
+              "Tighter per-RPC soft timeout (ms) when reading from a peer Agent "
+              "(default 400)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_peer_hedge_delay_ms, uint64, 120,
+              "Delay (ms) before firing a zero-thread parallel hedged read to "
+              "Root if a peer Agent stalls (0 = disabled, default 120)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_peer_slow_consecutive_eject, uint32, 3,
+              "Consecutive slow RPCs before surgically ejecting a gray-slow "
+              "peer Agent into the blacklist (default 3)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_root_stripe_bytes, string, "256MiB",
+              "Stripe size for HRW multi-Root distribution of large files "
+              "(>=1GiB); 0 disables striping",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_advertise_addr, string, "",
+              "Explicit routable IP:port advertised by P2P Agent to Root "
+              "(empty = auto-detect routable IP when listening on 0.0.0.0/::)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_root_backup_file, string, "",
+              "Optional local disk .rootlist snapshot file for DNS/file "
+              "discovery fallback across restarts",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_root_prefix_groups, string, "",
+              "Optional prefix-mux Root pools, e.g. "
+              "'/models/=10.0.0.1:19700,10.0.0.2:19700;/data/=10.0.0.3:19700'",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(p2p_domain, string, "",
+              "Optional VPC / AZ / tenant isolation domain for P2P tree "
+              "redirects (peers only connect within matching domain)",
+              kCachingOptions, false, true, kModeAll);
 DEFINE_OPTION(p2p_heartbeat_interval_sec, uint32, 0,
               "Periodic heartbeat interval (seconds) from P2P Agent to Root "
               "(0 = off on mount, 5s default on standalone p2p-agent)",
@@ -822,13 +858,22 @@ DEFINE_OPTION(ssd_async_writeback, bool, true,
               "Offload L2 Local SSD backfill onto a bounded async write-behind "
               "queue when L1 SHM is active",
               kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_admit_min_hits, uint32, 1,
+              "Minimum access count before persisting L1 SHM blocks to L2 SSD "
+              "(1 = always, 2 = 2Q revisit filter suppressing cold scans)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_backpressure_high_watermark_pct, uint32, 75,
+              "Async SSD queue high-watermark pct above which 1-hit cold scan "
+              "blocks skip L2 persistence (default 75)",
+              kCachingOptions, false, true, kModeAll);
 DEFINE_OPTION(tiered_cache_adaptive_batch_prefetch, bool, true,
               "Automatically prefetch contiguous blocks via multi-block "
               "/p2p/v1/blocks batch RPC on sequential P2P/Root reads",
               kCachingOptions, false, true, kModeAll);
 DEFINE_OPTION(ssd_cache_engine, string, "sparse_file",
-              "L2 Local SSD cache engine: sparse_file (default, ext4/xfs FD "
-              "handoff) or chunk_block (dual-SuperBlock raw/file block engine)",
+              "L2 Local SSD cache engine: sparse_file (default, .meta bitmap + "
+              "FD handoff), fiemap (zero-.meta FS_IOC_FIEMAP read-only cache), "
+              "or chunk_block (dual-SuperBlock raw/file block engine)",
               kCachingOptions, false, true, kModeAll);
 DEFINE_OPTION(ssd_io_engine, string, "posix",
               "L2 Local SSD storage I/O engine: auto | posix | posix_direct | "
@@ -850,8 +895,41 @@ DEFINE_OPTION(ssd_io_uring_sqpoll, bool, false,
 DEFINE_OPTION(ssd_io_uring_iopoll, bool, false,
               "Enable IORING_SETUP_IOPOLL NVMe completion polling (O_DIRECT)",
               kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_spdk_poll_mode, string, "hybrid",
+              "SPDK reactor poll mode: hybrid (default) | polling | interrupt",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_spdk_reactors, uint32, 1,
+              "Dedicated SPDK reactor threads per device shard (1..8, default 1)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_spdk_mem_mb, uint32, 512,
+              "DPDK hugepage budget in MiB for SPDK runtime env (default 512)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_spdk_io_timeout_ms, uint64, 5000,
+              "SPDK in-flight I/O watchdog timeout in ms (0 = off, default 5000)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_spdk_enable_wrr, bool, false,
+              "Enable SPDK NVMe WRR / priority reactor lane isolation",
+              kCachingOptions, false, true, kModeAll);
 DEFINE_OPTION(ssd_admission_policy, string, "always",
-              "L2 SSD cache admission policy: always | tinylfu",
+              "L2 SSD cache admission policy: always | tinylfu | seq_cutoff",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_seq_cutoff_bytes, string, "4MiB",
+              "Sequential scan admission cutoff threshold when --ssd_admission_policy=seq_cutoff",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_crc_mode, string, "always",
+              "ChunkBlock read-path CRC32C verify mode: always | once_per_boot | off",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_high_priority_reserve_pct, uint32, 0,
+              "Bounded ChunkBlock slot percentage reserved for high-priority metadata/footer reads (0..50)",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(ssd_scope_quotas, string, "",
+              "Optional per-scope SSD byte quotas (e.g. 'scopeA=1GiB;scopeB=512MiB')",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(shm_readonly_touch_addr, string, "",
+              "Optional owner P2P/admin host:port or unix:<path> for throttled read-only SHM LRU touch notifications",
+              kCachingOptions, false, true, kModeAll);
+DEFINE_OPTION(host_metrics_shm, string, "",
+              "Optional shared POSIX SHM file path for cross-process ShmMetricsAggregator Prometheus rollup",
               kCachingOptions, false, true, kModeAll);
 DEFINE_OPTION(ssd_watermark_l1_pct, uint32, 75,
               "ChunkBlock L1 background reclaim watermark percentage (10..95)",

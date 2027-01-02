@@ -44,6 +44,7 @@
 #include "fs/tiered_cache/storage/posix_io_engine.h"
 #include "fs/tiered_cache/storage/spdk_io_engine.h"
 #include "fs/tiered_cache/storage/storage_io_engine.h"
+#include "oss/clouddrive/cd_oauth.h"
 
 namespace OssFileSystem {
 namespace tiered_cache {
@@ -1320,6 +1321,1359 @@ TEST(StorageIoEngineTest, IoUringIopollGracefulFallbackAndFdatasync) {
   EXPECT_NE(st.find("\"errors\":0"), std::string::npos);
   io.close();
   cleanup_dir(dir);
+}
+
+// 19. P0-2: ChunkBlockCacheEngine sequential read-ahead & sub-block coalescing
+TEST(StorageIoEngineTest, P0_ChunkBlock_SequentialReadAheadAndSubBlockCoalescing) {
+  constexpr uint64_t kBs = 65536;
+  constexpr size_t kNumBlks = 8;
+  auto raw_mem = std::make_shared<storage::MemoryBlockIoEngine>(
+      4ULL * 1024 * 1024, 4096, true);
+  ASSERT_EQ(raw_mem->init(), 0);
+  auto metric_io = std::make_shared<storage::MetricIoEngineDecorator>(raw_mem);
+
+  engine::ChunkBlockCacheEngine::Options opts;
+  opts.block_size = kBs;
+  opts.max_bytes = 4ULL * 1024 * 1024;
+  opts.verify_crc32c = true;
+  opts.enable_bg_reclaim = false;
+  opts.read_cache_blocks = 16;
+  opts.seq_readahead_blocks = 4;
+
+  engine::ChunkBlockCacheEngine eng(metric_io, opts);
+  ASSERT_EQ(eng.init(), 0);
+
+  std::vector<std::string> payloads;
+  for (size_t i = 0; i < kNumBlks; ++i) {
+    payloads.push_back(make_pattern_bytes(kBs, static_cast<uint8_t>(0x40 + i)));
+    ASSERT_EQ(eng.put_block(make_key("/seq/stream.bin", "v1", kNumBlks * kBs,
+                                     kBs, i),
+                            payloads.back().data(), payloads.back().size()),
+              0);
+  }
+
+  uint32_t s0 = 0;
+  ASSERT_TRUE(eng.lookup_slot_id(
+      make_key("/seq/stream.bin", "v1", kNumBlks * kBs, kBs, 0), &s0));
+  const uint64_t slot0_off = eng.slot_data_offset(s0);
+
+  // Read block 0 in 16 x 4 KiB sub-block reads -> ONLY 1 physical batch read
+  // (bringing in blocks 0..3) and 15 zero-I/O read_cache hits!
+  std::string rebuilt0(kBs, '\0');
+  for (size_t off = 0; off < kBs; off += 4096) {
+    ssize_t n = eng.read_block(
+        make_key("/seq/stream.bin", "v1", kNumBlks * kBs, kBs, 0), off,
+        rebuilt0.data() + off, 4096, nullptr);
+    ASSERT_EQ(n, 4096);
+  }
+  EXPECT_EQ(rebuilt0, payloads[0]);
+  EXPECT_GE(eng.read_cache_hits(), 15u);
+  EXPECT_GE(eng.readahead_blocks(), 3u);
+
+  // Read blocks 1..7 sequentially -> prefetched blocks hit read_cache_ cleanly!
+  const uint64_t rc_before = eng.read_cache_hits();
+  for (size_t i = 1; i < kNumBlks; ++i) {
+    std::string got(kBs, '\0');
+    ASSERT_EQ(eng.read_block(make_key("/seq/stream.bin", "v1", kNumBlks * kBs,
+                                      kBs, i),
+                             0, got.data(), got.size(), nullptr),
+              static_cast<ssize_t>(kBs));
+    EXPECT_EQ(got, payloads[i]);
+  }
+  EXPECT_GE(eng.read_cache_hits(), rc_before + 5u);
+
+  // Because block 0's tail was consumed, on-disk bit-rot on block 0 is still
+  // caught immediately by CRC32C on a subsequent fresh read!
+  raw_mem->corrupt_byte(slot0_off + 77);
+  std::string again0(kBs, '\0');
+  EXPECT_EQ(eng.read_block(
+                make_key("/seq/stream.bin", "v1", kNumBlks * kBs, kBs, 0), 0,
+                again0.data(), again0.size(), nullptr),
+            -ENOENT);
+  EXPECT_EQ(eng.engine_stats().crc_errors, 1u);
+
+  eng.shutdown();
+}
+
+// 20. P2-2: SpdkBdevIoEngine target spec parser & scatter-gather iov batch I/O
+TEST(StorageIoEngineTest, P2_SpdkIoEngine_TargetSpecParserAndScatterGatherIov) {
+  storage::SpdkTargetSpec spec;
+  ASSERT_TRUE(storage::parse_spdk_target_spec("spdk:bdev:Nvme0n1", &spec));
+  EXPECT_EQ(spec.mode, storage::SpdkTargetMode::kBdev);
+  EXPECT_EQ(spec.target_name, "Nvme0n1");
+
+  ASSERT_TRUE(storage::parse_spdk_target_spec("spdk:Malloc0", &spec));
+  EXPECT_EQ(spec.mode, storage::SpdkTargetMode::kBdev);
+  EXPECT_EQ(spec.target_name, "Malloc0");
+
+  ASSERT_TRUE(storage::parse_spdk_target_spec(
+      "spdk:json:/etc/spdk/bdev.json:Nvme0n1", &spec));
+  EXPECT_EQ(spec.mode, storage::SpdkTargetMode::kBdevJson);
+  EXPECT_EQ(spec.json_config_path, "/etc/spdk/bdev.json");
+  EXPECT_EQ(spec.target_name, "Nvme0n1");
+
+  ASSERT_TRUE(storage::parse_spdk_target_spec(
+      "spdk:trtype:PCIe traddr:0000:81:00.0", &spec));
+  EXPECT_EQ(spec.mode, storage::SpdkTargetMode::kNvmePcie);
+  EXPECT_EQ(spec.target_name, "0000:81:00.0");
+  EXPECT_EQ(spec.transport_id, "trtype:PCIe traddr:0000:81:00.0");
+
+  ASSERT_TRUE(storage::parse_spdk_target_spec("spdk:nvme:0000:81:00.0", &spec));
+  EXPECT_EQ(spec.mode, storage::SpdkTargetMode::kNvmePcie);
+  EXPECT_EQ(spec.transport_id, "trtype:PCIe traddr:0000:81:00.0");
+
+  EXPECT_FALSE(storage::parse_spdk_target_spec("", &spec));
+  EXPECT_FALSE(storage::parse_spdk_target_spec("spdk:", &spec));
+  EXPECT_EQ(storage::parse_storage_io_engine_kind("spdk_bdev"),
+            storage::StorageIoEngineKind::kSpdk);
+  EXPECT_EQ(storage::parse_storage_io_engine_kind("spdk_nvme"),
+            storage::StorageIoEngineKind::kSpdk);
+
+  // Scatter-gather iov write + iov read through SpdkBdevIoEngine!
+  MockSpdkTarget target;
+  target.disk.assign(1024 * 1024, 0);
+  target.block_size = 4096;
+  g_mock_spdk = &target;
+
+  auto ops = make_mock_spdk_ops();
+  storage::StorageIoEngineOptions opts;
+  opts.kind = storage::StorageIoEngineKind::kSpdk;
+  opts.device_path = "spdk:bdev:Nvme0n1";
+  opts.logical_block_size = 4096;
+  storage::SpdkBdevIoEngine eng(opts, &ops);
+  ASSERT_EQ(eng.init(), 0);
+  EXPECT_EQ(eng.target_spec().mode, storage::SpdkTargetMode::kBdev);
+  EXPECT_EQ(eng.target_spec().target_name, "Nvme0n1");
+
+  std::string seg0 = make_pattern_bytes(4096, 0xA1);
+  std::string seg1 = make_pattern_bytes(4096, 0xB2);
+  struct iovec wiov[2] = {
+      {seg0.data(), seg0.size()},
+      {seg1.data(), seg1.size()},
+  };
+  storage::StorageIoRequest wreq;
+  wreq.op = storage::StorageIoRequest::Op::kWrite;
+  wreq.offset = 8192;
+  wreq.iov = wiov;
+  wreq.iovcnt = 2;
+  ASSERT_EQ(eng.submit_batch(&wreq, 1), 1);
+  EXPECT_EQ(wreq.result, 8192);
+
+  std::string rseg0(4096, '\0'), rseg1(4096, '\0');
+  struct iovec riov[2] = {
+      {rseg0.data(), rseg0.size()},
+      {rseg1.data(), rseg1.size()},
+  };
+  storage::StorageIoRequest rreq;
+  rreq.op = storage::StorageIoRequest::Op::kRead;
+  rreq.offset = 8192;
+  rreq.iov = riov;
+  rreq.iovcnt = 2;
+  ASSERT_EQ(eng.submit_batch(&rreq, 1), 1);
+  EXPECT_EQ(rreq.result, 8192);
+  EXPECT_EQ(rseg0, seg0);
+  EXPECT_EQ(rseg1, seg1);
+
+  const std::string sj = eng.stats_json();
+  EXPECT_NE(sj.find("\"target_mode\":\"bdev\""), std::string::npos);
+  EXPECT_NE(sj.find("\"sgl_ops\":2"), std::string::npos);
+  std::string prom;
+  eng.append_prometheus_metrics(prom, "ossfs2_test");
+  EXPECT_NE(prom.find("ossfs2_test_io_engine_sgl_ops_total{engine=\"spdk\"} 2"),
+            std::string::npos);
+
+  eng.close();
+  g_mock_spdk = nullptr;
+}
+
+// 21. SPDK Phase 1: Extended URI parser (uring/aio/malloc), poll mode parser &
+//     SpdkRuntimeEnv external DMA region registry (SHM zero-copy bridge).
+TEST(StorageIoEngineTest, SpdkRuntimeEnv_ExtendedUriParserAndDmaRegionRegistry) {
+  storage::SpdkTargetSpec spec;
+  ASSERT_TRUE(
+      storage::parse_spdk_target_spec("spdk:uring:/dev/nvme0n1", &spec));
+  EXPECT_EQ(spec.mode, storage::SpdkTargetMode::kBdevUring);
+  EXPECT_EQ(spec.backing_path, "/dev/nvme0n1");
+  EXPECT_EQ(spec.block_size_hint, 4096u);
+  EXPECT_NE(spec.target_name.find("Uring_"), std::string::npos);
+
+  ASSERT_TRUE(
+      storage::parse_spdk_target_spec("spdk:uring:/dev/sdb:512", &spec));
+  EXPECT_EQ(spec.mode, storage::SpdkTargetMode::kBdevUring);
+  EXPECT_EQ(spec.backing_path, "/dev/sdb");
+  EXPECT_EQ(spec.block_size_hint, 512u);
+
+  ASSERT_TRUE(storage::parse_spdk_target_spec(
+      "spdk:aio:/var/cache/disk.img:4096", &spec));
+  EXPECT_EQ(spec.mode, storage::SpdkTargetMode::kBdevAio);
+  EXPECT_EQ(spec.backing_path, "/var/cache/disk.img");
+  EXPECT_EQ(spec.block_size_hint, 4096u);
+
+  ASSERT_TRUE(
+      storage::parse_spdk_target_spec("spdk:malloc:Malloc0:64:4096", &spec));
+  EXPECT_EQ(spec.mode, storage::SpdkTargetMode::kBdevMalloc);
+  EXPECT_EQ(spec.target_name, "Malloc0");
+  EXPECT_EQ(spec.malloc_size_mb, 64u);
+  EXPECT_EQ(spec.block_size_hint, 4096u);
+
+  EXPECT_FALSE(storage::parse_spdk_target_spec("spdk:malloc:BadOnlyName", &spec));
+  EXPECT_FALSE(storage::parse_spdk_target_spec("spdk:malloc:Zero:0", &spec));
+  EXPECT_FALSE(storage::parse_spdk_target_spec("spdk:uring:", &spec));
+
+  EXPECT_EQ(storage::parse_spdk_poll_mode("hybrid"),
+            storage::SpdkPollMode::kHybrid);
+  EXPECT_EQ(storage::parse_spdk_poll_mode("polling"),
+            storage::SpdkPollMode::kPolling);
+  EXPECT_EQ(storage::parse_spdk_poll_mode("interrupt"),
+            storage::SpdkPollMode::kInterrupt);
+
+  // External DMA memory region registry with custom register/unregister hooks:
+  static std::atomic<int> g_mem_reg_calls{0};
+  static std::atomic<int> g_mem_unreg_calls{0};
+  g_mem_reg_calls.store(0);
+  g_mem_unreg_calls.store(0);
+
+  storage::SpdkOps mem_ops;
+  mem_ops.mem_register = [](void *, size_t) -> int {
+    g_mem_reg_calls.fetch_add(1);
+    return 0;
+  };
+  mem_ops.mem_unregister = [](void *, size_t) -> int {
+    g_mem_unreg_calls.fetch_add(1);
+    return 0;
+  };
+
+  void *region = nullptr;
+  ASSERT_EQ(::posix_memalign(&region, 4096, 65536), 0);
+  auto &env = storage::SpdkRuntimeEnv::global();
+  const size_t base_bytes = env.registered_dma_bytes();
+
+  ASSERT_EQ(env.register_dma_region(region, 65536, &mem_ops), 0);
+  EXPECT_EQ(g_mem_reg_calls.load(), 1);
+  EXPECT_TRUE(env.is_dma_registered(region, 65536));
+  EXPECT_TRUE(env.is_dma_registered(static_cast<char *>(region) + 4096, 8192));
+  EXPECT_FALSE(env.is_dma_registered(static_cast<char *>(region) + 65536, 4096));
+  EXPECT_EQ(env.registered_dma_bytes(), base_bytes + 65536u);
+
+  // Idempotent re-register should not double count
+  ASSERT_EQ(env.register_dma_region(region, 65536, &mem_ops), 0);
+  EXPECT_EQ(g_mem_reg_calls.load(), 1);
+  EXPECT_EQ(env.registered_dma_bytes(), base_bytes + 65536u);
+
+  env.unregister_dma_region(region, 65536, &mem_ops);
+  EXPECT_EQ(g_mem_unreg_calls.load(), 1);
+  EXPECT_FALSE(env.is_dma_registered(region, 65536));
+  EXPECT_EQ(env.registered_dma_bytes(), base_bytes);
+  std::free(region);
+}
+
+// 22. SPDK Phase 2: Dedicated multi-reactor thread affinity + 8-thread
+//     concurrent stress across Hybrid / Polling / Interrupt modes + WRR.
+TEST(StorageIoEngineTest,
+     SpdkReactor_MultiThreadConcurrentAffinityAndPollModes) {
+  struct AffinityReactorCtx {
+    uint32_t reactor_id = 0;
+    std::thread::id owner_tid;
+    bool interrupt_mode = false;
+    uint8_t qprio = 0;
+    std::vector<MockSpdkTarget::PendingOp> pending;
+  };
+  struct AffinityMock {
+    std::mutex mu;
+    std::vector<uint8_t> disk;
+    uint32_t block_size = 4096;
+    std::thread::id open_tid;
+    std::thread::id close_tid;
+    std::atomic<uint64_t> affinity_violations{0};
+    std::atomic<uint64_t> reactor_submits{0};
+    std::atomic<uint64_t> dma_allocs{0};
+    std::atomic<uint64_t> dma_frees{0};
+  };
+  static AffinityMock *s_am = nullptr;
+
+  storage::SpdkOps ops;
+  ops.dma_zmalloc = [](size_t sz, size_t align, uint64_t *) -> void * {
+    s_am->dma_allocs.fetch_add(1);
+    void *p = nullptr;
+    size_t a = std::max<size_t>(align, 4096);
+    size_t r = ((sz + a - 1) / a) * a;
+    if (::posix_memalign(&p, a, r) != 0) return nullptr;
+    std::memset(p, 0, r);
+    return p;
+  };
+  ops.dma_free = [](void *p) {
+    s_am->dma_frees.fetch_add(1);
+    std::free(p);
+  };
+  ops.open_target = [](const char *, uint32_t, void **h_out, uint64_t *cap_out,
+                       uint32_t *bs_out) -> int {
+    s_am->open_tid = std::this_thread::get_id();
+    *h_out = s_am;
+    *cap_out = s_am->disk.size();
+    *bs_out = s_am->block_size;
+    return 0;
+  };
+  ops.close_target = [](void *h) {
+    auto *m = static_cast<AffinityMock *>(h);
+    m->close_tid = std::this_thread::get_id();
+  };
+  ops.create_reactor_context = [](void *, uint32_t rid, bool intr,
+                                  uint8_t qprio) -> void * {
+    auto *c = new AffinityReactorCtx();
+    c->reactor_id = rid;
+    c->owner_tid = std::this_thread::get_id();
+    c->interrupt_mode = intr;
+    c->qprio = qprio;
+    return c;
+  };
+  ops.destroy_reactor_context = [](void *h, void *rctx) {
+    auto *m = static_cast<AffinityMock *>(h);
+    auto *c = static_cast<AffinityReactorCtx *>(rctx);
+    if (c->owner_tid != std::this_thread::get_id()) {
+      m->affinity_violations.fetch_add(1);
+    }
+    delete c;
+  };
+  ops.submit_read_on_reactor = [](void *h, void *rctx, void *buf, uint64_t off,
+                                  size_t len, storage::SpdkOps::CompletionFn cb,
+                                  void *cb_ctx) -> int {
+    auto *m = static_cast<AffinityMock *>(h);
+    auto *c = static_cast<AffinityReactorCtx *>(rctx);
+    if (c->owner_tid != std::this_thread::get_id()) {
+      m->affinity_violations.fetch_add(1);
+    }
+    m->reactor_submits.fetch_add(1);
+    {
+      std::lock_guard<std::mutex> lk(m->mu);
+      if (off + len > m->disk.size()) return -ENOSPC;
+      std::memcpy(buf, m->disk.data() + off, len);
+    }
+    c->pending.push_back({cb, cb_ctx, 0});
+    return 0;
+  };
+  ops.submit_write_on_reactor = [](void *h, void *rctx, const void *buf,
+                                   uint64_t off, size_t len,
+                                   storage::SpdkOps::CompletionFn cb,
+                                   void *cb_ctx) -> int {
+    auto *m = static_cast<AffinityMock *>(h);
+    auto *c = static_cast<AffinityReactorCtx *>(rctx);
+    if (c->owner_tid != std::this_thread::get_id()) {
+      m->affinity_violations.fetch_add(1);
+    }
+    m->reactor_submits.fetch_add(1);
+    {
+      std::lock_guard<std::mutex> lk(m->mu);
+      if (off + len > m->disk.size()) return -ENOSPC;
+      std::memcpy(m->disk.data() + off, buf, len);
+    }
+    c->pending.push_back({cb, cb_ctx, 0});
+    return 0;
+  };
+  ops.poll_reactor = [](void *h, void *rctx, uint32_t max_c,
+                        uint32_t) -> int {
+    auto *m = static_cast<AffinityMock *>(h);
+    auto *c = static_cast<AffinityReactorCtx *>(rctx);
+    if (c->owner_tid != std::this_thread::get_id()) {
+      m->affinity_violations.fetch_add(1);
+    }
+    const size_t take = std::min<size_t>(max_c, c->pending.size());
+    std::vector<MockSpdkTarget::PendingOp> ready(
+        c->pending.begin(), c->pending.begin() + take);
+    c->pending.erase(c->pending.begin(), c->pending.begin() + take);
+    for (auto &op : ready) {
+      if (op.cb) op.cb(op.ctx, op.status);
+    }
+    return static_cast<int>(ready.size());
+  };
+  ops.submit_read = [](void *, void *, uint64_t, size_t,
+                       storage::SpdkOps::CompletionFn, void *) -> int {
+    return -ENOSYS;
+  };
+  ops.submit_write = [](void *, const void *, uint64_t, size_t,
+                        storage::SpdkOps::CompletionFn, void *) -> int {
+    return -ENOSYS;
+  };
+  ops.poll_completions = [](void *, uint32_t) -> int { return 0; };
+
+  const std::thread::id caller_tid = std::this_thread::get_id();
+
+  for (auto mode : {storage::SpdkPollMode::kHybrid,
+                    storage::SpdkPollMode::kPolling,
+                    storage::SpdkPollMode::kInterrupt}) {
+    AffinityMock mock;
+    mock.disk.assign(2ULL * 1024 * 1024, 0);
+    s_am = &mock;
+
+    storage::StorageIoEngineOptions opts;
+    opts.kind = storage::StorageIoEngineKind::kSpdk;
+    opts.device_path = "spdk:bdev:NvmeAffinity0";
+    opts.io_depth = 16;
+    opts.spdk_poll_mode = mode;
+    opts.spdk_reactor_threads = 2;
+    opts.spdk_enable_wrr = (mode == storage::SpdkPollMode::kHybrid);
+    opts.spdk_interrupt_wait_us = 100;
+
+    {
+      storage::SpdkIoEngine eng(opts, &ops);
+      ASSERT_EQ(eng.init(), 0);
+      EXPECT_EQ(eng.reactor_count(), 2u);
+      EXPECT_EQ(eng.poll_mode(), mode);
+      EXPECT_NE(mock.open_tid, caller_tid);
+      EXPECT_EQ(eng.health_check(), 0);
+
+      // 8 concurrent FUSE/P2P caller threads writing & reading disjoint ranges:
+      constexpr int kThreads = 8;
+      constexpr int kIters = 16;
+      constexpr size_t kChunk = 8192;
+      std::atomic<int> failures{0};
+      std::vector<std::thread> threads;
+      for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+          for (int it = 0; it < kIters; ++it) {
+            uint64_t off =
+                static_cast<uint64_t>(t * kIters + it) * kChunk;
+            std::string pat =
+                make_pattern_bytes(kChunk, static_cast<uint8_t>(t * 17 + it));
+            auto prio = (t % 2 == 0)
+                            ? storage::IoPriority::kForegroundRead
+                            : storage::IoPriority::kAsyncWriteback;
+            if (eng.pwrite(0, off, pat.data(), pat.size(), prio) !=
+                static_cast<ssize_t>(kChunk)) {
+              failures.fetch_add(1);
+              return;
+            }
+            std::string got(kChunk, '\0');
+            if (eng.pread(0, off, got.data(), got.size(), prio) !=
+                    static_cast<ssize_t>(kChunk) ||
+                got != pat) {
+              failures.fetch_add(1);
+              return;
+            }
+          }
+        });
+      }
+      for (auto &th : threads) th.join();
+      EXPECT_EQ(failures.load(), 0);
+      EXPECT_EQ(mock.reactor_submits.load(),
+                static_cast<uint64_t>(kThreads * kIters * 2));
+      EXPECT_EQ(eng.inflight_ops(), 0u);
+
+      const std::string sj = eng.stats_json();
+      EXPECT_NE(sj.find(std::string("\"poll_mode\":\"") +
+                        storage::spdk_poll_mode_name(mode) + "\""),
+                std::string::npos);
+      EXPECT_NE(sj.find("\"reactors\":2"), std::string::npos);
+      eng.close();
+    }
+
+    // Strict SPDK single-thread affinity: open & close on exact same Reactor 0
+    // thread, and zero affinity violations across every submit/poll/destroy!
+    EXPECT_EQ(mock.open_tid, mock.close_tid);
+    EXPECT_EQ(mock.affinity_violations.load(), 0u);
+    EXPECT_EQ(mock.dma_allocs.load(), mock.dma_frees.load());
+    s_am = nullptr;
+  }
+}
+
+// 23. SPDK Phase 2: DMA zero-copy (pool + registered SHM) vs transparent
+//     pooled DMA bounce for unregistered heap buffers + native SGL readv/writev.
+TEST(StorageIoEngineTest, SpdkReactor_DmaZeroCopyVsBounceAndNativeSgl) {
+  struct DmaSglMock {
+    std::mutex mu;
+    std::vector<uint8_t> disk;
+    uint32_t block_size = 4096;
+    std::vector<MockSpdkTarget::PendingOp> pending;
+    std::atomic<uint64_t> readv_calls{0};
+    std::atomic<uint64_t> writev_calls{0};
+    std::atomic<uint64_t> dma_allocs{0};
+    std::atomic<uint64_t> dma_frees{0};
+  };
+  static DmaSglMock *s_dm = nullptr;
+
+  storage::SpdkOps ops;
+  ops.dma_zmalloc = [](size_t sz, size_t align, uint64_t *) -> void * {
+    s_dm->dma_allocs.fetch_add(1);
+    void *p = nullptr;
+    size_t a = std::max<size_t>(align, 4096);
+    size_t r = ((sz + a - 1) / a) * a;
+    if (::posix_memalign(&p, a, r) != 0) return nullptr;
+    std::memset(p, 0, r);
+    return p;
+  };
+  ops.dma_free = [](void *p) {
+    s_dm->dma_frees.fetch_add(1);
+    std::free(p);
+  };
+  ops.open_target = [](const char *, uint32_t, void **h_out, uint64_t *cap_out,
+                       uint32_t *bs_out) -> int {
+    *h_out = s_dm;
+    *cap_out = s_dm->disk.size();
+    *bs_out = s_dm->block_size;
+    return 0;
+  };
+  ops.close_target = [](void *) {};
+  ops.supports_sgl = [](void *) -> bool { return true; };
+  ops.submit_read = [](void *h, void *buf, uint64_t off, size_t len,
+                       storage::SpdkOps::CompletionFn cb, void *ctx) -> int {
+    auto *m = static_cast<DmaSglMock *>(h);
+    std::lock_guard<std::mutex> lk(m->mu);
+    std::memcpy(buf, m->disk.data() + off, len);
+    m->pending.push_back({cb, ctx, 0});
+    return 0;
+  };
+  ops.submit_write = [](void *h, const void *buf, uint64_t off, size_t len,
+                        storage::SpdkOps::CompletionFn cb, void *ctx) -> int {
+    auto *m = static_cast<DmaSglMock *>(h);
+    std::lock_guard<std::mutex> lk(m->mu);
+    std::memcpy(m->disk.data() + off, buf, len);
+    m->pending.push_back({cb, ctx, 0});
+    return 0;
+  };
+  ops.submit_readv = [](void *h, const struct iovec *iov, int iovcnt,
+                        uint64_t off, size_t, storage::SpdkOps::CompletionFn cb,
+                        void *ctx) -> int {
+    auto *m = static_cast<DmaSglMock *>(h);
+    m->readv_calls.fetch_add(1);
+    std::lock_guard<std::mutex> lk(m->mu);
+    size_t pos = static_cast<size_t>(off);
+    for (int i = 0; i < iovcnt; ++i) {
+      std::memcpy(iov[i].iov_base, m->disk.data() + pos, iov[i].iov_len);
+      pos += iov[i].iov_len;
+    }
+    m->pending.push_back({cb, ctx, 0});
+    return 0;
+  };
+  ops.submit_writev = [](void *h, const struct iovec *iov, int iovcnt,
+                         uint64_t off, size_t,
+                         storage::SpdkOps::CompletionFn cb, void *ctx) -> int {
+    auto *m = static_cast<DmaSglMock *>(h);
+    m->writev_calls.fetch_add(1);
+    std::lock_guard<std::mutex> lk(m->mu);
+    size_t pos = static_cast<size_t>(off);
+    for (int i = 0; i < iovcnt; ++i) {
+      std::memcpy(m->disk.data() + pos, iov[i].iov_base, iov[i].iov_len);
+      pos += iov[i].iov_len;
+    }
+    m->pending.push_back({cb, ctx, 0});
+    return 0;
+  };
+  ops.poll_completions = [](void *h, uint32_t max_c) -> int {
+    auto *m = static_cast<DmaSglMock *>(h);
+    std::vector<MockSpdkTarget::PendingOp> ready;
+    {
+      std::lock_guard<std::mutex> lk(m->mu);
+      size_t take = std::min<size_t>(max_c, m->pending.size());
+      ready.assign(m->pending.begin(), m->pending.begin() + take);
+      m->pending.erase(m->pending.begin(), m->pending.begin() + take);
+    }
+    for (auto &op : ready) {
+      if (op.cb) op.cb(op.ctx, op.status);
+    }
+    return static_cast<int>(ready.size());
+  };
+
+  DmaSglMock mock;
+  mock.disk.assign(1024 * 1024, 0);
+  s_dm = &mock;
+
+  storage::StorageIoEngineOptions opts;
+  opts.kind = storage::StorageIoEngineKind::kSpdk;
+  opts.device_path = "spdk:bdev:NvmeDma0";
+
+  {
+    storage::SpdkIoEngine eng(opts, &ops);
+    ASSERT_EQ(eng.init(), 0);
+
+    // Case A: Pooled DMA buffer -> zero-copy!
+    storage::AlignedBufferGuard pbuf(eng.buffer_pool(), 8192);
+    ASSERT_TRUE(pbuf.valid());
+    std::string patA = make_pattern_bytes(8192, 0x22);
+    std::memcpy(pbuf.data(), patA.data(), 8192);
+    storage::StorageIoRequest reqA;
+    reqA.op = storage::StorageIoRequest::Op::kWrite;
+    reqA.offset = 0;
+    reqA.buf = pbuf.data();
+    reqA.length = 8192;
+    ASSERT_EQ(eng.submit_batch(&reqA, 1), 1);
+    EXPECT_EQ(reqA.result, 8192);
+    EXPECT_EQ(eng.dma_zero_copy_ops(), 1u);
+    EXPECT_EQ(eng.dma_bounce_ops(), 0u);
+
+    // Case B: External SHM-style registered region -> zero-copy!
+    void *shm_reg = nullptr;
+    ASSERT_EQ(::posix_memalign(&shm_reg, 4096, 16384), 0);
+    ASSERT_EQ(storage::SpdkRuntimeEnv::global().register_dma_region(shm_reg,
+                                                                    16384),
+              0);
+    storage::StorageIoRequest reqB;
+    reqB.op = storage::StorageIoRequest::Op::kRead;
+    reqB.offset = 0;
+    reqB.buf = shm_reg;
+    reqB.length = 8192;
+    ASSERT_EQ(eng.submit_batch(&reqB, 1), 1);
+    EXPECT_EQ(reqB.result, 8192);
+    EXPECT_EQ(std::memcmp(shm_reg, patA.data(), 8192), 0);
+    EXPECT_EQ(eng.dma_zero_copy_ops(), 2u);
+    EXPECT_EQ(eng.dma_bounce_ops(), 0u);
+
+    // Case C: Unregistered aligned heap buffer -> transparent DMA bounce!
+    void *heap_buf = nullptr;
+    ASSERT_EQ(::posix_memalign(&heap_buf, 4096, 8192), 0);
+    std::string patC = make_pattern_bytes(8192, 0x77);
+    std::memcpy(heap_buf, patC.data(), 8192);
+    storage::StorageIoRequest reqCw;
+    reqCw.op = storage::StorageIoRequest::Op::kWrite;
+    reqCw.offset = 16384;
+    reqCw.buf = heap_buf;
+    reqCw.length = 8192;
+    ASSERT_EQ(eng.submit_batch(&reqCw, 1), 1);
+    EXPECT_EQ(reqCw.result, 8192);
+    EXPECT_EQ(eng.dma_bounce_ops(), 1u);
+
+    std::memset(heap_buf, 0, 8192);
+    storage::StorageIoRequest reqCr;
+    reqCr.op = storage::StorageIoRequest::Op::kRead;
+    reqCr.offset = 16384;
+    reqCr.buf = heap_buf;
+    reqCr.length = 8192;
+    ASSERT_EQ(eng.submit_batch(&reqCr, 1), 1);
+    EXPECT_EQ(reqCr.result, 8192);
+    EXPECT_EQ(std::memcmp(heap_buf, patC.data(), 8192), 0);
+    EXPECT_EQ(eng.dma_bounce_ops(), 2u);
+    std::free(heap_buf);
+
+    // Case D: Native zero-copy SGL readv/writev using DMA-registered SHM slices!
+    std::string s0 = make_pattern_bytes(4096, 0xC1);
+    std::string s1 = make_pattern_bytes(4096, 0xD2);
+    std::memcpy(shm_reg, s0.data(), 4096);
+    std::memcpy(static_cast<char *>(shm_reg) + 4096, s1.data(), 4096);
+    struct iovec wiov[2] = {
+        {shm_reg, 4096},
+        {static_cast<char *>(shm_reg) + 4096, 4096},
+    };
+    storage::StorageIoRequest sglW;
+    sglW.op = storage::StorageIoRequest::Op::kWrite;
+    sglW.offset = 32768;
+    sglW.iov = wiov;
+    sglW.iovcnt = 2;
+    ASSERT_EQ(eng.submit_batch(&sglW, 1), 1);
+    EXPECT_EQ(sglW.result, 8192);
+    EXPECT_EQ(mock.writev_calls.load(), 1u);
+    EXPECT_EQ(eng.native_sgl_ops(), 1u);
+
+    std::memset(static_cast<char *>(shm_reg) + 8192, 0, 8192);
+    struct iovec riov[2] = {
+        {static_cast<char *>(shm_reg) + 8192, 4096},
+        {static_cast<char *>(shm_reg) + 12288, 4096},
+    };
+    storage::StorageIoRequest sglR;
+    sglR.op = storage::StorageIoRequest::Op::kRead;
+    sglR.offset = 32768;
+    sglR.iov = riov;
+    sglR.iovcnt = 2;
+    ASSERT_EQ(eng.submit_batch(&sglR, 1), 1);
+    EXPECT_EQ(sglR.result, 8192);
+    EXPECT_EQ(mock.readv_calls.load(), 1u);
+    EXPECT_EQ(eng.native_sgl_ops(), 2u);
+    EXPECT_EQ(std::memcmp(static_cast<char *>(shm_reg) + 8192, s0.data(), 4096),
+              0);
+    EXPECT_EQ(
+        std::memcmp(static_cast<char *>(shm_reg) + 12288, s1.data(), 4096), 0);
+
+    storage::SpdkRuntimeEnv::global().unregister_dma_region(shm_reg, 16384);
+    std::free(shm_reg);
+    pbuf.reset();
+    eng.close();
+  }
+  EXPECT_EQ(mock.dma_allocs.load(), mock.dma_frees.load());
+  s_dm = nullptr;
+}
+
+// 24. SPDK Phase 3: Priority preemption + in-flight I/O watchdog timeout
+//     (verifies late hardware callbacks never UAF or leak under ASan+LSan).
+TEST(StorageIoEngineTest, SpdkReactor_PriorityPreemptionAndIoTimeoutWatchdog) {
+  struct TimeoutMock {
+    std::mutex mu;
+    std::atomic<bool> stall_completions{false};
+    std::vector<MockSpdkTarget::PendingOp> pending;
+    std::vector<uint64_t> submitted_offsets;
+  };
+  static TimeoutMock *s_tm = nullptr;
+
+  storage::SpdkOps ops;
+  ops.open_target = [](const char *, uint32_t, void **h_out, uint64_t *cap_out,
+                       uint32_t *bs_out) -> int {
+    *h_out = s_tm;
+    *cap_out = 1024 * 1024;
+    *bs_out = 4096;
+    return 0;
+  };
+  ops.close_target = [](void *h) {
+    // Drain any stalled late callbacks during target teardown (simulating NVMe
+    // qpair abort) to prove late completion after timeout is 100% UAF-free.
+    auto *m = static_cast<TimeoutMock *>(h);
+    std::vector<MockSpdkTarget::PendingOp> late;
+    {
+      std::lock_guard<std::mutex> lk(m->mu);
+      late.swap(m->pending);
+    }
+    for (auto &op : late) {
+      if (op.cb) op.cb(op.ctx, -ECANCELED);
+    }
+  };
+  ops.submit_read = [](void *h, void *, uint64_t off, size_t,
+                       storage::SpdkOps::CompletionFn cb, void *ctx) -> int {
+    auto *m = static_cast<TimeoutMock *>(h);
+    std::lock_guard<std::mutex> lk(m->mu);
+    m->submitted_offsets.push_back(off);
+    m->pending.push_back({cb, ctx, 0});
+    return 0;
+  };
+  ops.submit_write = [](void *h, const void *, uint64_t off, size_t,
+                        storage::SpdkOps::CompletionFn cb, void *ctx) -> int {
+    auto *m = static_cast<TimeoutMock *>(h);
+    std::lock_guard<std::mutex> lk(m->mu);
+    m->submitted_offsets.push_back(off);
+    m->pending.push_back({cb, ctx, 0});
+    return 0;
+  };
+  ops.poll_completions = [](void *h, uint32_t max_c) -> int {
+    auto *m = static_cast<TimeoutMock *>(h);
+    if (m->stall_completions.load(std::memory_order_acquire)) return 0;
+    std::vector<MockSpdkTarget::PendingOp> ready;
+    {
+      std::lock_guard<std::mutex> lk(m->mu);
+      size_t take = std::min<size_t>(max_c, m->pending.size());
+      ready.assign(m->pending.begin(), m->pending.begin() + take);
+      m->pending.erase(m->pending.begin(), m->pending.begin() + take);
+    }
+    for (auto &op : ready) {
+      if (op.cb) op.cb(op.ctx, op.status);
+    }
+    return static_cast<int>(ready.size());
+  };
+
+  TimeoutMock mock;
+  s_tm = &mock;
+
+  storage::StorageIoEngineOptions opts;
+  opts.kind = storage::StorageIoEngineKind::kSpdk;
+  opts.device_path = "spdk:bdev:NvmeTimeout0";
+  opts.io_depth = 2;
+  opts.spdk_poll_mode = storage::SpdkPollMode::kHybrid;
+  opts.spdk_reactor_threads = 1;
+  opts.spdk_io_timeout_ms = 40;
+
+  storage::SpdkIoEngine eng(opts, &ops);
+  ASSERT_EQ(eng.init(), 0);
+
+  // 1. Mixed-priority batch: low-priority writes queued BEFORE foreground read
+  //    in the same batch -> foreground read jumps ahead (preempts)!
+  storage::AlignedBufferGuard b0(eng.buffer_pool(), 4096);
+  storage::StorageIoRequest mixed[3];
+  mixed[0].op = storage::StorageIoRequest::Op::kWrite;
+  mixed[0].offset = 4096;
+  mixed[0].buf = b0.data();
+  mixed[0].length = 4096;
+  mixed[0].priority = storage::IoPriority::kBackgroundGc;
+
+  mixed[1].op = storage::StorageIoRequest::Op::kWrite;
+  mixed[1].offset = 8192;
+  mixed[1].buf = b0.data();
+  mixed[1].length = 4096;
+  mixed[1].priority = storage::IoPriority::kAsyncWriteback;
+
+  mixed[2].op = storage::StorageIoRequest::Op::kRead;
+  mixed[2].offset = 12288;
+  mixed[2].buf = b0.data();
+  mixed[2].length = 4096;
+  mixed[2].priority = storage::IoPriority::kForegroundRead;
+
+  ASSERT_EQ(eng.submit_batch(mixed, 3), 3);
+  EXPECT_EQ(mixed[2].result, 4096);
+  ASSERT_EQ(mock.submitted_offsets.size(), 3u);
+  // Foreground read (offset 12288) MUST be submitted first before background writes!
+  EXPECT_EQ(mock.submitted_offsets[0], 12288u);
+  EXPECT_GE(eng.priority_preempt_ops(), 1u);
+
+  // 2. Stalled hardware -> watchdog settles with -ETIMEDOUT cleanly!
+  mock.stall_completions.store(true, std::memory_order_release);
+  {
+    storage::StorageIoRequest stalled;
+    stalled.op = storage::StorageIoRequest::Op::kRead;
+    stalled.offset = 0;
+    stalled.buf = b0.data();
+    stalled.length = 4096;
+    ASSERT_EQ(eng.submit_batch(&stalled, 1), 1);
+    EXPECT_EQ(stalled.result, -ETIMEDOUT);
+  }
+  // Notice `stalled` has already gone out of scope! Now release late callback
+  // AND close engine -> proves zero UAF / zero leak!
+  EXPECT_GE(eng.io_timeouts(), 1u);
+  mock.stall_completions.store(false, std::memory_order_release);
+  b0.reset();
+  eng.close();
+  s_tm = nullptr;
+}
+
+// 25. SPDK Phase 3: SPDK_BDEV_EVENT_REMOVE hot-remove fail-open +
+//     SlidingBypassIoDecorator circuit breaker integration.
+TEST(StorageIoEngineTest, SpdkReactor_HotRemoveEventFailOpenWithSlidingBypass) {
+  struct HotRemoveMock {
+    storage::SpdkOps::EventFn cb = nullptr;
+    void *cb_ctx = nullptr;
+    std::atomic<bool> removed{false};
+  };
+  static HotRemoveMock *s_hm = nullptr;
+
+  storage::SpdkOps ops;
+  ops.open_target = [](const char *, uint32_t, void **h_out, uint64_t *cap_out,
+                       uint32_t *bs_out) -> int {
+    *h_out = s_hm;
+    *cap_out = 1024 * 1024;
+    *bs_out = 4096;
+    return 0;
+  };
+  ops.close_target = [](void *) {};
+  ops.set_event_cb = [](void *h, storage::SpdkOps::EventFn cb,
+                        void *ctx) -> int {
+    auto *m = static_cast<HotRemoveMock *>(h);
+    m->cb = cb;
+    m->cb_ctx = ctx;
+    return 0;
+  };
+  ops.health_check = [](void *h) -> int {
+    auto *m = static_cast<HotRemoveMock *>(h);
+    return m->removed.load() ? -ENODEV : 0;
+  };
+  ops.submit_read = [](void *h, void *, uint64_t, size_t,
+                       storage::SpdkOps::CompletionFn cb, void *ctx) -> int {
+    auto *m = static_cast<HotRemoveMock *>(h);
+    if (m->removed.load()) return -ENODEV;
+    if (cb) cb(ctx, 0);
+    return 0;
+  };
+  ops.submit_write = [](void *h, const void *, uint64_t, size_t,
+                        storage::SpdkOps::CompletionFn cb, void *ctx) -> int {
+    auto *m = static_cast<HotRemoveMock *>(h);
+    if (m->removed.load()) return -ENODEV;
+    if (cb) cb(ctx, 0);
+    return 0;
+  };
+  ops.poll_completions = [](void *, uint32_t) -> int { return 0; };
+
+  HotRemoveMock mock;
+  s_hm = &mock;
+
+  storage::StorageIoEngineOptions opts;
+  opts.kind = storage::StorageIoEngineKind::kSpdk;
+  opts.device_path = "spdk:bdev:NvmeHotRemove0";
+  auto spdk_eng = std::make_shared<storage::SpdkIoEngine>(opts, &ops);
+  ASSERT_EQ(spdk_eng->init(), 0);
+  ASSERT_NE(mock.cb, nullptr);
+  EXPECT_EQ(spdk_eng->health_check(), 0);
+
+  auto bypass =
+      std::make_shared<storage::SlidingBypassIoDecorator>(spdk_eng, 50);
+
+  // Trigger SPDK_BDEV_EVENT_REMOVE (hot-remove / NVMe link down):
+  mock.removed.store(true);
+  mock.cb(static_cast<int>(storage::SpdkEventType::kRemove), mock.cb_ctx);
+
+  EXPECT_TRUE(spdk_eng->is_device_removed());
+  EXPECT_FALSE(spdk_eng->is_open());
+  EXPECT_EQ(spdk_eng->health_check(), -ENODEV);
+
+  // Subsequent I/O fails fast with -ENODEV and trips SlidingBypassIoDecorator!
+  std::string buf(4096, '\0');
+  EXPECT_EQ(bypass->pread(0, 0, buf.data(), buf.size()), -ENODEV);
+
+  const std::string sj = spdk_eng->stats_json();
+  EXPECT_NE(sj.find("\"device_removed\":true"), std::string::npos);
+  std::string prom;
+  spdk_eng->append_prometheus_metrics(prom, "ossfs2_test");
+  EXPECT_NE(prom.find("ossfs2_test_io_engine_device_removed{engine=\"spdk\"} 1"),
+            std::string::npos);
+
+  spdk_eng->close();
+  s_hm = nullptr;
+}
+
+// 26. E2E Integration: StripedChunkBlockEngine over 2x SpdkIoEngine shards ->
+//     LocalSsdTier -> UDS stats_json -> SPDK_BDEV_EVENT_REMOVE shard isolation
+//     -> clean restart & SuperBlock recovery on surviving SPDK shard.
+TEST(StorageIoEngineTest,
+     StripedChunkBlockOverSpdk_HotRemoveFailOpenStatsAndRecovery) {
+  struct MultiDiskSpdkMock {
+    std::mutex mu;
+    std::vector<uint8_t> disk;
+    uint32_t block_size = 4096;
+    std::vector<MockSpdkTarget::PendingOp> pending;
+    storage::SpdkOps::EventFn event_cb = nullptr;
+    void *event_ctx = nullptr;
+    std::atomic<bool> removed{false};
+  };
+  static std::unordered_map<std::string, MultiDiskSpdkMock *> s_disks;
+
+  storage::SpdkOps ops;
+  ops.dma_zmalloc = [](size_t sz, size_t align, uint64_t *) -> void * {
+    void *p = nullptr;
+    size_t a = std::max<size_t>(align, 4096);
+    size_t r = ((sz + a - 1) / a) * a;
+    if (::posix_memalign(&p, a, r) != 0) return nullptr;
+    std::memset(p, 0, r);
+    return p;
+  };
+  ops.dma_free = [](void *p) { std::free(p); };
+  ops.open_target = [](const char *spec, uint32_t, void **h_out,
+                       uint64_t *cap_out, uint32_t *bs_out) -> int {
+    auto it = s_disks.find(spec ? std::string(spec) : std::string());
+    if (it == s_disks.end() || !it->second) return -ENOENT;
+    *h_out = it->second;
+    *cap_out = it->second->disk.size();
+    *bs_out = it->second->block_size;
+    return 0;
+  };
+  ops.close_target = [](void *) {};
+  ops.set_event_cb = [](void *h, storage::SpdkOps::EventFn cb,
+                        void *ctx) -> int {
+    auto *d = static_cast<MultiDiskSpdkMock *>(h);
+    d->event_cb = cb;
+    d->event_ctx = ctx;
+    return 0;
+  };
+  ops.submit_read = [](void *h, void *buf, uint64_t off, size_t len,
+                       storage::SpdkOps::CompletionFn cb, void *ctx) -> int {
+    auto *d = static_cast<MultiDiskSpdkMock *>(h);
+    if (d->removed.load(std::memory_order_acquire)) return -ENODEV;
+    std::lock_guard<std::mutex> lk(d->mu);
+    if (off + len > d->disk.size()) return -ENOSPC;
+    std::memcpy(buf, d->disk.data() + off, len);
+    d->pending.push_back({cb, ctx, 0});
+    return 0;
+  };
+  ops.submit_write = [](void *h, const void *buf, uint64_t off, size_t len,
+                        storage::SpdkOps::CompletionFn cb, void *ctx) -> int {
+    auto *d = static_cast<MultiDiskSpdkMock *>(h);
+    if (d->removed.load(std::memory_order_acquire)) return -ENODEV;
+    std::lock_guard<std::mutex> lk(d->mu);
+    if (off + len > d->disk.size()) return -ENOSPC;
+    std::memcpy(d->disk.data() + off, buf, len);
+    d->pending.push_back({cb, ctx, 0});
+    return 0;
+  };
+  ops.submit_flush = [](void *h, storage::SpdkOps::CompletionFn cb,
+                        void *ctx) -> int {
+    auto *d = static_cast<MultiDiskSpdkMock *>(h);
+    if (d->removed.load(std::memory_order_acquire)) return -ENODEV;
+    std::lock_guard<std::mutex> lk(d->mu);
+    d->pending.push_back({cb, ctx, 0});
+    return 0;
+  };
+  ops.submit_unmap = [](void *h, uint64_t, uint64_t,
+                        storage::SpdkOps::CompletionFn cb, void *ctx) -> int {
+    auto *d = static_cast<MultiDiskSpdkMock *>(h);
+    if (d->removed.load(std::memory_order_acquire)) return -ENODEV;
+    std::lock_guard<std::mutex> lk(d->mu);
+    d->pending.push_back({cb, ctx, 0});
+    return 0;
+  };
+  ops.poll_completions = [](void *h, uint32_t max_c) -> int {
+    auto *d = static_cast<MultiDiskSpdkMock *>(h);
+    std::vector<MockSpdkTarget::PendingOp> ready;
+    {
+      std::lock_guard<std::mutex> lk(d->mu);
+      size_t take = std::min<size_t>(max_c, d->pending.size());
+      ready.assign(d->pending.begin(), d->pending.begin() + take);
+      d->pending.erase(d->pending.begin(), d->pending.begin() + take);
+    }
+    for (auto &op : ready) {
+      if (op.cb) op.cb(op.ctx, op.status);
+    }
+    return static_cast<int>(ready.size());
+  };
+
+  constexpr uint64_t kDiskCap = 4ULL * 1024 * 1024;
+  constexpr uint64_t kBlockSize = 65536;
+  MultiDiskSpdkMock d0, d1;
+  d0.disk.assign(kDiskCap, 0);
+  d1.disk.assign(kDiskCap, 0);
+  s_disks.clear();
+  s_disks["spdk:bdev:NvmeStripe0"] = &d0;
+  s_disks["spdk:bdev:NvmeStripe1"] = &d1;
+
+  auto make_spdk_shard = [&](const std::string &uri) {
+    storage::StorageIoEngineOptions io_opts;
+    io_opts.kind = storage::StorageIoEngineKind::kSpdk;
+    io_opts.device_path = uri;
+    io_opts.io_depth = 32;
+    io_opts.spdk_poll_mode = storage::SpdkPollMode::kHybrid;
+    io_opts.spdk_reactor_threads = 1;
+    auto spdk = std::make_shared<storage::SpdkIoEngine>(io_opts, &ops);
+    EXPECT_EQ(spdk->init(), 0);
+    auto bypass = std::make_shared<storage::SlidingBypassIoDecorator>(spdk, 50);
+    auto metric = std::make_shared<storage::MetricIoEngineDecorator>(bypass);
+
+    engine::ChunkBlockCacheEngine::Options copts;
+    copts.block_size = kBlockSize;
+    copts.max_bytes = kDiskCap;
+    copts.verify_crc32c = true;
+    copts.enable_bg_reclaim = false;
+    copts.async_meta_flush = false;
+    auto cb = std::make_shared<engine::ChunkBlockCacheEngine>(metric, copts);
+    EXPECT_EQ(cb->init(), 0);
+    return std::make_pair(spdk, cb);
+  };
+
+  auto [spdk0, cb0] = make_spdk_shard("spdk:bdev:NvmeStripe0");
+  auto [spdk1, cb1] = make_spdk_shard("spdk:bdev:NvmeStripe1");
+
+  std::vector<engine::StripedChunkBlockEngine::ShardConfig> shards = {
+      {"spdk:bdev:NvmeStripe0", cb0},
+      {"spdk:bdev:NvmeStripe1", cb1},
+  };
+  auto striped = std::make_shared<engine::StripedChunkBlockEngine>(shards);
+  ASSERT_EQ(striped->init(), 0);
+  EXPECT_EQ(striped->healthy_shard_count(), 2u);
+
+  LocalSsdTier tier(striped);
+  ASSERT_EQ(tier.init(), 0);
+
+  // Put 12 blocks across both SPDK shards and track which shard owns each key.
+  constexpr size_t kBlocks = 12;
+  std::vector<TierCacheKey> shard0_keys, shard1_keys;
+  std::vector<std::string> shard0_pats, shard1_pats;
+  for (size_t i = 0; i < kBlocks; ++i) {
+    auto k = make_key("/spdk_stripe/file.bin", "v1", kBlocks * kBlockSize,
+                      kBlockSize, i);
+    std::string pat = make_pattern_bytes(kBlockSize, static_cast<uint8_t>(0x30 + i));
+    ASSERT_EQ(tier.put_block(k, pat.data(), pat.size()), 0);
+    if (striped->shard_index_for(k) == 0) {
+      shard0_keys.push_back(k);
+      shard0_pats.push_back(pat);
+    } else {
+      shard1_keys.push_back(k);
+      shard1_pats.push_back(pat);
+    }
+  }
+  ASSERT_FALSE(shard0_keys.empty());
+  ASSERT_FALSE(shard1_keys.empty());
+
+  // Verify UDS ssd-status JSON exposes nested SPDK Reactor stats for both shards!
+  const std::string pre_json = tier.engine_stats_json();
+  EXPECT_NE(pre_json.find("\"engine\":\"spdk\""), std::string::npos);
+  EXPECT_NE(pre_json.find("\"poll_mode\":\"hybrid\""), std::string::npos);
+  EXPECT_NE(pre_json.find("\"dma_zero_copy_ops\":"), std::string::npos);
+  EXPECT_NE(pre_json.find("\"device_removed\":false"), std::string::npos);
+
+  // Hot-remove SPDK shard 1 -> instant shard isolation without blocking FUSE!
+  ASSERT_NE(d1.event_cb, nullptr);
+  d1.removed.store(true, std::memory_order_release);
+  d1.event_cb(static_cast<int>(storage::SpdkEventType::kRemove), d1.event_ctx);
+
+  EXPECT_EQ(striped->healthy_shard_count(), 1u);
+  EXPECT_TRUE(striped->is_healthy());
+  EXPECT_TRUE(spdk1->is_device_removed());
+  EXPECT_FALSE(spdk0->is_device_removed());
+
+  const std::string post_json = tier.engine_stats_json();
+  EXPECT_NE(post_json.find("\"device_removed\":true"), std::string::npos);
+
+  // Reads on removed shard1 fail-open cleanly (-ENOENT).
+  std::string buf(kBlockSize, '\0');
+  EXPECT_EQ(tier.read_block(shard1_keys[0], 0, buf.data(), buf.size(), nullptr),
+            -ENOENT);
+
+  // Surviving shard0 continues serving 100% reads accurately!
+  for (size_t i = 0; i < shard0_keys.size(); ++i) {
+    std::string got(kBlockSize, '\0');
+    ASSERT_EQ(
+        tier.read_block(shard0_keys[i], 0, got.data(), got.size(), nullptr),
+        static_cast<ssize_t>(kBlockSize));
+    EXPECT_EQ(got, shard0_pats[i]);
+  }
+
+  // Clean shutdown & cold-restart recovery on persisted SPDK disk 0!
+  striped->shutdown();
+  spdk0->close();
+  spdk1->close();
+
+  auto [spdk0_re, cb0_re] = make_spdk_shard("spdk:bdev:NvmeStripe0");
+  for (size_t i = 0; i < shard0_keys.size(); ++i) {
+    std::string got(kBlockSize, '\0');
+    ASSERT_EQ(cb0_re->read_block(shard0_keys[i], 0, got.data(), got.size(),
+                                 nullptr),
+              static_cast<ssize_t>(kBlockSize));
+    EXPECT_EQ(got, shard0_pats[i]);
+  }
+  cb0_re->shutdown();
+  spdk0_re->close();
+  s_disks.clear();
+}
+
+// 27. CloudDriveConfig SPDK options JSON parse + clamping + lossless round-trip.
+TEST(StorageIoEngineTest, CloudDriveConfig_SpdkOptionsJsonRoundTrip) {
+  const std::string raw_json = R"({
+    "provider": "s3",
+    "s3_endpoint": "http://127.0.0.1:9000",
+    "s3_bucket": "spdk-test-bucket",
+    "s3_access_key": "ak",
+    "s3_secret_key": "sk",
+    "ssd_cache_engine": "chunk_block",
+    "ssd_io_engine": "spdk",
+    "ssd_device_path": "spdk:json:/etc/spdk/bdev.json:Nvme0n1",
+    "ssd_spdk_poll_mode": "polling",
+    "ssd_spdk_reactors": 4,
+    "ssd_spdk_mem_mb": 1024,
+    "ssd_spdk_io_timeout_ms": 2500,
+    "ssd_spdk_enable_wrr": true
+  })";
+  clouddrive::CloudDriveConfig cfg;
+  std::string err;
+  ASSERT_EQ(clouddrive::parse_cloud_drive_config(raw_json, &cfg, &err), 0)
+      << err;
+  EXPECT_EQ(cfg.ssd_cache_engine, "chunk_block");
+  EXPECT_EQ(cfg.ssd_io_engine, "spdk");
+  EXPECT_EQ(cfg.ssd_device_path, "spdk:json:/etc/spdk/bdev.json:Nvme0n1");
+  EXPECT_EQ(cfg.ssd_spdk_poll_mode, "polling");
+  EXPECT_EQ(cfg.ssd_spdk_reactors, 4u);
+  EXPECT_EQ(cfg.ssd_spdk_mem_mb, 1024u);
+  EXPECT_EQ(cfg.ssd_spdk_io_timeout_ms, 2500u);
+  EXPECT_TRUE(cfg.ssd_spdk_enable_wrr);
+
+  const std::string serialized = cfg.to_json();
+  EXPECT_NE(serialized.find("\"ssd_spdk_poll_mode\": \"polling\""),
+            std::string::npos);
+  EXPECT_NE(serialized.find("\"ssd_spdk_reactors\": 4"), std::string::npos);
+  EXPECT_NE(serialized.find("\"ssd_spdk_mem_mb\": 1024"), std::string::npos);
+  EXPECT_NE(serialized.find("\"ssd_spdk_io_timeout_ms\": 2500"),
+            std::string::npos);
+  EXPECT_NE(serialized.find("\"ssd_spdk_enable_wrr\": true"),
+            std::string::npos);
+
+  clouddrive::CloudDriveConfig cfg2;
+  ASSERT_EQ(clouddrive::parse_cloud_drive_config(serialized, &cfg2, &err), 0)
+      << err;
+  EXPECT_EQ(cfg2.ssd_spdk_poll_mode, "polling");
+  EXPECT_EQ(cfg2.ssd_spdk_reactors, 4u);
+  EXPECT_EQ(cfg2.ssd_spdk_mem_mb, 1024u);
+  EXPECT_EQ(cfg2.ssd_spdk_io_timeout_ms, 2500u);
+  EXPECT_TRUE(cfg2.ssd_spdk_enable_wrr);
+}
+
+// 28. Milestone 3A: ChunkBlockCacheEngine boot_epoch + CrcVerifyMode::kOncePerBoot
+//     lazy verification AND IStorageIoEngine::pread() bilateral 2-edge bounce.
+TEST(StorageIoEngineTest,
+     Milestone3A_OncePerBootLazyCrc_And_BilateralBouncePread) {
+  // 1. Bilateral 2-edge bounce scatter-gather on aligned-interior direct pread.
+  std::string dir = make_temp_dir("m3a_bilat");
+  storage::StorageIoEngineOptions io_opts;
+  io_opts.kind = storage::StorageIoEngineKind::kPosixDirect;
+  io_opts.device_path = dir + "/direct.dat";
+  io_opts.capacity_bytes = 256 * 1024;
+  io_opts.direct_io = true;
+  io_opts.create_if_missing = true;
+  io_opts.allow_direct_io_fallback = true;
+  auto direct_io = storage::create_storage_io_engine(io_opts);
+  ASSERT_NE(direct_io, nullptr);
+
+  // Also explicitly verify on an aligned-only MemoryBlockIoEngine so the
+  // bilateral 2-edge bounce path is exercised even when /tmp is tmpfs.
+  auto strict_aligned_io =
+      std::make_shared<storage::MemoryBlockIoEngine>(256 * 1024, 4096, true);
+  ASSERT_EQ(strict_aligned_io->init(), 0);
+
+  std::string full = make_pattern_bytes(65536, 0x42);
+  ASSERT_EQ(direct_io->pwrite(0, 0, full.data(), full.size()),
+            static_cast<ssize_t>(full.size()));
+  ASSERT_EQ(strict_aligned_io->pwrite(0, 0, full.data(), full.size()),
+            static_cast<ssize_t>(full.size()));
+
+  // Allocate 4K-aligned user buffer; read [137 .. 137 + 20000) into (buf + 137)
+  // so interior [4096..16384) maps zero-copy into aligned (buf + 4096)!
+  void *raw_aligned = nullptr;
+  ASSERT_EQ(::posix_memalign(&raw_aligned, 4096, 32768), 0);
+  for (storage::IStorageIoEngine *eng_ptr :
+       {direct_io.get(), static_cast<storage::IStorageIoEngine *>(
+                             strict_aligned_io.get())}) {
+    std::memset(raw_aligned, 0, 32768);
+    char *dst_slice = static_cast<char *>(raw_aligned) + 137;
+    ssize_t rn = eng_ptr->pread(0, 137, dst_slice, 20000);
+    ASSERT_EQ(rn, 20000);
+    EXPECT_EQ(std::memcmp(dst_slice, full.data() + 137, 20000), 0);
+
+    // Aligned offset + unaligned length (head_slice == 0, tail_slice > 0).
+    std::memset(raw_aligned, 0, 32768);
+    ssize_t rn2 = eng_ptr->pread(0, 4096, raw_aligned, 12345);
+    ASSERT_EQ(rn2, 12345);
+    EXPECT_EQ(std::memcmp(raw_aligned, full.data() + 4096, 12345), 0);
+
+    // Unaligned destination buffer with large span (fallback full bounce).
+    std::vector<char> unaligned_buf(10000, 0);
+    ssize_t rn3 = eng_ptr->pread(0, 513, unaligned_buf.data(), unaligned_buf.size());
+    ASSERT_EQ(rn3, static_cast<ssize_t>(unaligned_buf.size()));
+    EXPECT_EQ(std::memcmp(unaligned_buf.data(), full.data() + 513,
+                          unaligned_buf.size()),
+              0);
+  }
+  std::free(raw_aligned);
+  strict_aligned_io->close();
+  direct_io->close();
+  cleanup_dir(dir);
+
+  // 2. ChunkBlockCacheEngine CrcVerifyMode::kOncePerBoot across restart.
+  auto mem_io =
+      std::make_shared<storage::MemoryBlockIoEngine>(2ULL * 1024 * 1024);
+  ASSERT_EQ(mem_io->init(), 0);
+
+  engine::ChunkBlockCacheEngine::Options copts;
+  copts.block_size = 65536;
+  copts.max_bytes = 2ULL * 1024 * 1024;
+  copts.verify_crc32c = true;
+  copts.crc_verify_mode = engine::ChunkBlockCacheEngine::CrcVerifyMode::kOncePerBoot;
+  copts.read_cache_blocks = 0;  // hit storage path directly each read
+  copts.enable_bg_reclaim = false;
+  copts.async_meta_flush = false;
+
+  TierCacheKey k{"s3:b", "/boot_crc.bin", "v1", 65536, 65536, 0};
+  std::string blk = make_pattern_bytes(65536, 0x77);
+  {
+    engine::ChunkBlockCacheEngine eng(mem_io, copts);
+    ASSERT_EQ(eng.init(), 0);
+    EXPECT_GT(eng.boot_epoch_sec(), 0u);
+    ASSERT_EQ(eng.put_block(k, blk.data(), blk.size()), 0);
+    // Freshly written in this boot -> already verified, read skips CRC!
+    std::string out(65536, '\0');
+    TierReadContext ctx;
+    ASSERT_EQ(eng.read_block(k, 0, out.data(), out.size(), &ctx), 65536);
+    EXPECT_EQ(out, blk);
+    EXPECT_GE(eng.crc_lazy_skips(), 1u);
+    eng.shutdown();
+  }
+
+  // Re-open (simulating new boot): 1st read MUST verify CRC, 2nd read skips!
+  {
+    engine::ChunkBlockCacheEngine eng2(mem_io, copts);
+    ASSERT_EQ(eng2.init(), 0);
+    EXPECT_GT(eng2.boot_epoch_sec(), 0u);
+    std::string out(65536, '\0');
+    TierReadContext ctx;
+    ASSERT_EQ(eng2.read_block(k, 0, out.data(), out.size(), &ctx), 65536);
+    EXPECT_EQ(out, blk);
+    EXPECT_EQ(eng2.crc_lazy_skips(), 0u);  // 1st read verified CRC!
+
+    ASSERT_EQ(eng2.read_block(k, 0, out.data(), out.size(), &ctx), 65536);
+    EXPECT_EQ(out, blk);
+    EXPECT_EQ(eng2.crc_lazy_skips(), 1u);  // 2nd read skipped CRC!
+    eng2.shutdown();
+  }
+}
+
+// 29. Milestone 3B: Heterogeneous weighted NVMe striping, high-priority slot
+//     reservation, per-scope SSD byte quota, and SeqCutoffAdmissionPolicy.
+TEST(StorageIoEngineTest,
+     Milestone3B_WeightedStriping_HighPrioReserve_ScopeQuota_And_SeqCutoff) {
+  // 1. Weighted striping (weight 3 vs weight 1 -> ~75% vs ~25% routing).
+  auto make_mem_chunk = [](uint64_t cap) {
+    auto io = std::make_shared<storage::MemoryBlockIoEngine>(cap);
+    io->init();
+    engine::ChunkBlockCacheEngine::Options co;
+    co.block_size = 65536;
+    co.max_bytes = cap;
+    co.enable_bg_reclaim = false;
+    co.async_meta_flush = false;
+    return std::make_shared<engine::ChunkBlockCacheEngine>(io, co);
+  };
+  std::vector<engine::StripedChunkBlockEngine::ShardConfig> cfgs;
+  cfgs.push_back({"fast_nvme", make_mem_chunk(2ULL * 1024 * 1024), 3});
+  cfgs.push_back({"small_nvme", make_mem_chunk(1ULL * 1024 * 1024), 1});
+  engine::StripedChunkBlockEngine striped(std::move(cfgs));
+  ASSERT_EQ(striped.init(), 0);
+  size_t s0_cnt = 0, s1_cnt = 0;
+  for (uint64_t b = 0; b < 400; ++b) {
+    TierCacheKey k{"s3:b", "/w.bin", "v1", 400 * 65536ULL, 65536, b};
+    if (striped.shard_index_for(k) == 0) {
+      ++s0_cnt;
+    } else {
+      ++s1_cnt;
+    }
+  }
+  EXPECT_GT(s0_cnt, 240u);
+  EXPECT_LT(s1_cnt, 160u);
+  EXPECT_GT(s1_cnt, 40u);
+  striped.shutdown();
+
+  // Also test LocalSsdTier `:weight` CSV parsing across 2 directories.
+  std::string wdir = make_temp_dir("m3b_wcsv");
+  {
+    LocalSsdTier::Options lopts;
+    lopts.cache_engine = engine::DiskCacheEngineKind::kChunkBlock;
+    lopts.io_engine = storage::StorageIoEngineKind::kPosixBuffered;
+    lopts.dir = wdir + "/d0:3," + wdir + "/d1:1";
+    lopts.max_bytes = 2ULL * 1024 * 1024;
+    lopts.block_size = 65536;
+    LocalSsdTier lssd(lopts);
+    ASSERT_EQ(lssd.init(), 0);
+    EXPECT_TRUE(lssd.is_healthy());
+  }
+  cleanup_dir(wdir);
+
+  // 2. High-priority slot reservation protects priority=1 blocks against normal
+  //    bulk churn, AND per-scope SSD byte quota isolates noisy tenants!
+  auto mem_io = std::make_shared<storage::MemoryBlockIoEngine>(800 * 1024);
+  ASSERT_EQ(mem_io->init(), 0);
+
+  engine::ChunkBlockCacheEngine::Options co;
+  co.block_size = 65536;
+  co.max_bytes = 800 * 1024;
+  co.high_priority_reserve_pct = 30;  // reserve ~3 slots for priority=1
+  co.watermark_l1_pct = 85;
+  co.watermark_l2_pct = 95;
+  co.enable_bg_reclaim = false;
+  co.async_meta_flush = false;
+  engine::ChunkBlockCacheEngine eng(mem_io, co);
+  ASSERT_EQ(eng.init(), 0);
+  eng.set_scope_quota("noisy_tenant", 2ULL * 65536);
+
+  std::string blk(65536, 'H');
+  TierReadContext hp_ctx;
+  hp_ctx.cache_priority = 1;
+  TierCacheKey hp0{"meta", "/footer0.bin", "v1", 65536, 65536, 0};
+  TierCacheKey hp1{"meta", "/footer1.bin", "v1", 65536, 65536, 0};
+  ASSERT_EQ(eng.put_block(hp0, blk.data(), blk.size(), &hp_ctx), 0);
+  ASSERT_EQ(eng.put_block(hp1, blk.data(), blk.size(), &hp_ctx), 0);
+
+  // Flood with 20 normal-priority blocks -> high-priority blocks MUST survive!
+  TierReadContext norm_ctx;
+  norm_ctx.cache_priority = 0;
+  for (uint64_t i = 0; i < 20; ++i) {
+    TierCacheKey nk{"bulk", "/scan_" + std::to_string(i), "v1", 65536, 65536, 0};
+    ASSERT_EQ(eng.put_block(nk, blk.data(), blk.size(), &norm_ctx), 0);
+  }
+  EXPECT_TRUE(eng.contains_block(hp0));
+  EXPECT_TRUE(eng.contains_block(hp1));
+
+  // Noisy tenant capped at 2 blocks (128 KiB) via per-scope quota!
+  for (uint64_t i = 0; i < 6; ++i) {
+    TierCacheKey tk{"noisy_tenant", "/t.bin", "v1", 6 * 65536ULL, 65536, i};
+    ASSERT_EQ(eng.put_block(tk, blk.data(), blk.size(), &norm_ctx), 0);
+  }
+  EXPECT_LE(eng.scope_used_bytes("noisy_tenant"), 2ULL * 65536);
+  EXPECT_GE(eng.scope_quota_evictions(), 4u);
+  eng.shutdown();
+
+  // 3. SeqCutoffAdmissionPolicy admits random/small I/O, rejects long seq scans!
+  engine::SeqCutoffAdmissionPolicy::Options sc_opts;
+  sc_opts.seq_cutoff_bytes = 3ULL * 65536;  // cutoff after 3 contiguous 64K blocks
+  engine::SeqCutoffAdmissionPolicy policy(sc_opts);
+  EXPECT_TRUE(policy.should_admit_block(1001, 0, 65536, 1, 0.8));
+  EXPECT_TRUE(policy.should_admit_block(1001, 1, 65536, 2, 0.8));
+  EXPECT_TRUE(policy.should_admit_block(1001, 2, 65536, 3, 0.8));
+  EXPECT_FALSE(policy.should_admit_block(1001, 3, 65536, 4, 0.8));  // > 3 blocks!
+  EXPECT_FALSE(policy.should_admit_block(1001, 4, 65536, 5, 0.8));
+  // Random jump resets streak and is admitted again!
+  EXPECT_TRUE(policy.should_admit_block(1001, 100, 65536, 6, 0.8));
+  EXPECT_EQ(policy.rejected(), 2u);
 }
 
 }  // namespace

@@ -23,6 +23,8 @@
 #include <sstream>
 
 #include "chain_builder.h"
+#include "common/coverage_observation.h"
+#include "common/fault_injector.h"
 #include "common/utils.h"
 #include "local_fs_tier.h"
 #include "local_ssd_tier.h"
@@ -33,9 +35,27 @@
 namespace OssFileSystem {
 namespace tiered_cache {
 
+OSSFS2_DEFINE_FAULT(tiered_cache_promote_fail, "tiered_cache",
+                    "Skip upper-tier promotion on cache hit for fault tests",
+                    false);
+OSSFS2_DEFINE_COVERAGE_POINT(tiered_cache_local_hit, "tiered_cache", "read",
+                             "Local L1/L2 cache hit path");
+OSSFS2_DEFINE_COVERAGE_POINT(tiered_cache_remote_fetch, "tiered_cache", "read",
+                             "Lower tier P2P/Root/Remote fetch path");
+OSSFS2_DEFINE_COVERAGE_POINT(tiered_cache_deadline_expired, "tiered_cache",
+                             "deadline",
+                             "Monotonic deadline expired before remote fetch");
+
 TieredCachePipeline::TieredCachePipeline(Options opts) : opts_(opts) {
   if (opts_.block_size < 4096) opts_.block_size = 4096;
   if (opts_.parallel_fetch_concurrency == 0) opts_.parallel_fetch_concurrency = 1;
+  if (opts_.enable_cross_req_coalesce) {
+    AdjacentReadCoalescer::Config ccfg;
+    ccfg.coalesce_window_us = opts_.coalesce_window_us;
+    ccfg.max_coalesce_blocks =
+        opts_.coalesce_max_blocks > 0 ? opts_.coalesce_max_blocks : 8;
+    read_coalescer_ = std::make_unique<AdjacentReadCoalescer>(ccfg);
+  }
 }
 
 TieredCachePipeline::~TieredCachePipeline() { stop_prefetch_worker(); }
@@ -199,6 +219,7 @@ void TieredCachePipeline::promote_to_upper_tiers(size_t hit_idx,
                                                  const TierReadContext *ctx) {
   if (!opts_.promote_on_hit || (ctx && !ctx->populate_on_miss)) return;
   if (!data || len == 0) return;
+  if (OSSFS2_FAULT_HIT(tiered_cache_promote_fail)) return;
 
   // Populate upper writable tiers from closest-to-hit upward (e.g., L2 SSD
   // then L1 SHM), ignoring transient ENOSPC/ENOMEM cleanly.
@@ -408,6 +429,14 @@ ssize_t TieredCachePipeline::read_block(const TierCacheKey &key,
                                         ICacheTier *origin_override) {
   if (!dst) return -EINVAL;
   if (len == 0) return 0;
+  if (ctx && ctx->is_expired()) {
+    deadline_expired_reads_.fetch_add(1, std::memory_order_relaxed);
+    OSSFS2_COVERAGE_HIT(
+        tiered_cache_deadline_expired,
+        (std::vector<CoverageObservationManager::Kv>{{"op", "read_block"}}),
+        (std::vector<CoverageObservationManager::Kv>{{"scope", key.scope}}));
+    return -ETIMEDOUT;
+  }
   const uint64_t full_blk_len = key.expected_block_len();
   if (full_blk_len == 0 || offset_in_block >= full_blk_len) return 0;
   const size_t clamped_len =
@@ -420,7 +449,71 @@ ssize_t TieredCachePipeline::read_block(const TierCacheKey &key,
   size_t first_remote_idx = 0;
   ssize_t local_n = read_block_local_only(key, offset_in_block, dst,
                                           clamped_len, ctx, &first_remote_idx);
-  if (local_n >= 0) return local_n;
+  if (local_n >= 0) {
+    hotspot_analyzer_.record_access(key.scope, key.path, key.file_key(),
+                                    key.block_index,
+                                    static_cast<uint64_t>(local_n));
+    OSSFS2_COVERAGE_HIT(
+        tiered_cache_local_hit,
+        (std::vector<CoverageObservationManager::Kv>{
+            {"tier", ctx ? cache_tier_kind_name(ctx->hit_tier) : "local"}}),
+        (std::vector<CoverageObservationManager::Kv>{{"scope", key.scope}}));
+    return local_n;
+  }
+
+  // Optional UniStore BlockProxy cross-request adjacent physical read
+  // coalescing: when multiple concurrent readers miss on neighboring blocks
+  // of the same file, coalesce into one multi-block batch RPC!
+  if (read_coalescer_ && origin_override == nullptr) {
+    TierReadContext eff_ctx = ctx ? *ctx : TierReadContext{};
+    apply_runtime_bypass(&eff_ctx);
+    size_t batch_tier_idx = tiers_.size();
+    for (size_t ti = first_remote_idx; ti < tiers_.size(); ++ti) {
+      auto &t = tiers_[ti];
+      if (!t || should_skip_tier(*t, &eff_ctx)) continue;
+      if (t->kind() == CacheTierKind::kP2pAgent ||
+          t->kind() == CacheTierKind::kRootFs) {
+        batch_tier_idx = ti;
+        break;
+      }
+    }
+    if (batch_tier_idx < tiers_.size()) {
+      std::string coalesced_blk;
+      const uint64_t dl = ctx ? ctx->deadline_us : 0;
+      auto &btier = tiers_[batch_tier_idx];
+      int crc = read_coalescer_->fetch_block(
+          key.file_key(), key.block_index, dl,
+          [&](uint64_t start_blk, size_t count, uint64_t min_dl,
+              std::vector<std::string> *blocks_out) -> ssize_t {
+            TierReadContext bctx = eff_ctx;
+            if (min_dl > 0) bctx.deadline_us = min_dl;
+            ssize_t got = btier->read_blocks_batch(key, start_blk, count,
+                                                   blocks_out, &bctx);
+            if (got > 0) {
+              batch_fetches_.fetch_add(1, std::memory_order_relaxed);
+              for (size_t k = 0; k < blocks_out->size() && k < count; ++k) {
+                if ((*blocks_out)[k].empty()) continue;
+                TierCacheKey bk = key;
+                bk.block_index = start_blk + k;
+                promote_to_upper_tiers(batch_tier_idx, bk,
+                                       (*blocks_out)[k].data(),
+                                       (*blocks_out)[k].size(), &bctx);
+              }
+            }
+            return got;
+          },
+          &coalesced_blk);
+      if (crc == 0 && offset_in_block < coalesced_blk.size()) {
+        const size_t avail = std::min<size_t>(
+            clamped_len, coalesced_blk.size() - offset_in_block);
+        std::memcpy(dst, coalesced_blk.data() + offset_in_block, avail);
+        if (ctx) ctx->hit_tier = btier->kind();
+        total_read_bytes_.fetch_add(avail, std::memory_order_relaxed);
+        return static_cast<ssize_t>(avail);
+      }
+      if (crc == -ETIMEDOUT || crc == -ESTALE || crc == -EDEADLK) return crc;
+    }
+  }
 
   // Slow Phase: local tiers missed -> singleflight coalesced fetch from
   // Tier 3 (P2P Agent) -> Tier 4 (Root FS) -> Tier 5 (Remote Origin).
@@ -493,6 +586,13 @@ ssize_t TieredCachePipeline::read_block(const TierCacheKey &key,
     ctx->redirect_hops += flight->redirect_hops;
   }
   total_read_bytes_.fetch_add(avail, std::memory_order_relaxed);
+  hotspot_analyzer_.record_access(key.scope, key.path, key.file_key(),
+                                  key.block_index, avail);
+  OSSFS2_COVERAGE_HIT(
+      tiered_cache_remote_fetch,
+      (std::vector<CoverageObservationManager::Kv>{
+          {"tier", cache_tier_kind_name(flight->hit_tier)}}),
+      (std::vector<CoverageObservationManager::Kv>{{"scope", key.scope}}));
   return static_cast<ssize_t>(avail);
 }
 
@@ -558,16 +658,23 @@ void TieredCachePipeline::maybe_schedule_prefetch(const TierCacheKey &last_key,
   };
 
   // Path 1: Adaptive Sequential Multi-Block Batch Prefetch (`/p2p/v1/blocks`).
-  // Activates automatically once >= 2 consecutive sequential blocks are read
-  // (e.g. 1 MiB FUSE_READ stream), safe even when `has_origin_override == true`
-  // because P2P/Root tiers use thread-safe POSIX sockets/RDMA (never Photon)!
+  // Uses ByteDrive SequenceFlowSlot on-demand readahead watermark + fallback
+  // sequential streak so random seeks never waste bandwidth while steady
+  // sequential streams smoothly scale window size up to 16 blocks!
   if (opts_.adaptive_batch_prefetch && batch_tier_idx < tiers_.size()) {
+    const bool hit_local = local_has_block(last_key);
+    auto ra_plan = readahead_tracker_.on_read(last_key.file_key(),
+                                              last_key.block_index, total_blks,
+                                              hit_local);
     const uint32_t streak = observe_sequential_read(last_key);
-    if (streak >= 1) {
+    if (ra_plan.should_prefetch || streak >= 1) {
       const uint32_t base_win =
           std::clamp<uint32_t>(opts_.adaptive_batch_prefetch_blocks, 2u, 16u);
-      const uint32_t want_cnt =
-          (streak >= 4) ? std::min<uint32_t>(base_win * 2u, 8u) : base_win;
+      const uint32_t want_cnt = ra_plan.should_prefetch
+                                    ? std::clamp<uint32_t>(ra_plan.count, 2u, 16u)
+                                    : ((streak >= 4)
+                                           ? std::min<uint32_t>(base_win * 2u, 8u)
+                                           : base_win);
       const uint64_t lookahead_end = std::min<uint64_t>(
           total_blks, last_key.block_index + 1 + static_cast<uint64_t>(want_cnt) * 2);
 
@@ -747,6 +854,15 @@ ssize_t TieredCachePipeline::read_range(std::string_view scope,
                                         ICacheTier *origin_override) {
   if (!dst) return -EINVAL;
   if (len == 0 || offset >= file_size) return 0;
+  if (ctx && ctx->is_expired()) {
+    deadline_expired_reads_.fetch_add(1, std::memory_order_relaxed);
+    OSSFS2_COVERAGE_HIT(
+        tiered_cache_deadline_expired,
+        (std::vector<CoverageObservationManager::Kv>{{"op", "read_range"}}),
+        (std::vector<CoverageObservationManager::Kv>{
+            {"scope", std::string(scope)}}));
+    return -ETIMEDOUT;
+  }
 
   const uint64_t bs = opts_.block_size;
   const size_t want =
@@ -1173,6 +1289,21 @@ std::string TieredCachePipeline::handle_admin_command(std::string_view action,
   if (cmd == "tiered-cache") {
     return stats_json();
   }
+  if (cmd == "tiered-cache-hotspots") {
+    size_t lim = 32;
+    std::string arg = trim_sv(param);
+    if (!arg.empty()) {
+      unsigned long v = std::strtoul(arg.c_str(), nullptr, 10);
+      if (v > 0) lim = std::min<size_t>(v, 256);
+    }
+    return hotspot_analyzer_.format_json(lim);
+  }
+  if (cmd.rfind("fault-", 0) == 0) {
+    return DynamicFaultRegistry::global().handle_admin_command(cmd, param);
+  }
+  if (cmd.rfind("coverage-", 0) == 0) {
+    return CoverageObservationManager::global().handle_admin_command(cmd, param);
+  }
   if (cmd == "tiered-cache-chain") {
     std::string spec = trim_sv(param);
     if (spec.empty()) {
@@ -1292,6 +1423,63 @@ std::string TieredCachePipeline::handle_admin_command(std::string_view action,
     std::ostringstream os;
     os << "{\"ok\":true,\"corrupt_evicted\":" << corrupt
        << ",\"engine\":" << ssd->engine_stats_json() << "}";
+    return os.str();
+  }
+  if (cmd == "ssd-scope-quota") {
+    auto ssd = std::dynamic_pointer_cast<LocalSsdTier>(
+        find_tier(CacheTierKind::kLocalSsdFile));
+    if (!ssd) {
+      return "{\"ok\":false,\"error\":\"ssd_cache disabled\"}";
+    }
+    std::string arg = trim_sv(param);
+    size_t sep = arg.find('=');
+    if (sep == std::string::npos) sep = arg.find_first_of(" \t");
+    if (sep == std::string::npos || sep == 0 || sep + 1 >= arg.size()) {
+      return "{\"ok\":false,\"error\":\"usage: ssd-scope-quota <scope> <bytes>\"}";
+    }
+    std::string sc = trim_sv(std::string_view(arg).substr(0, sep));
+    std::string sz_s = trim_sv(std::string_view(arg).substr(sep + 1));
+    char *ep = nullptr;
+    unsigned long long v = std::strtoull(sz_s.c_str(), &ep, 10);
+    if (!ep || ep == sz_s.c_str()) {
+      return "{\"ok\":false,\"error\":\"invalid quota size\"}";
+    }
+    std::string suf(ep);
+    for (char &c : suf) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    uint64_t mult = 1;
+    if (suf == "k" || suf == "kb" || suf == "kib") mult = 1024ULL;
+    else if (suf == "m" || suf == "mb" || suf == "mib") mult = 1024ULL * 1024;
+    else if (suf == "g" || suf == "gb" || suf == "gib") mult = 1024ULL * 1024 * 1024;
+    else if (suf == "t" || suf == "tb" || suf == "tib")
+      mult = 1024ULL * 1024 * 1024 * 1024;
+    const uint64_t quota_bytes = static_cast<uint64_t>(v) * mult;
+    int rc = ssd->set_scope_quota(sc, quota_bytes);
+    if (rc != 0) {
+      return "{\"ok\":false,\"error\":\"ssd engine does not support scope quota\",\"errno\":" +
+             std::to_string(-rc) + "}";
+    }
+    std::ostringstream os;
+    os << "{\"ok\":true,\"scope\":\"" << sc << "\",\"quota_bytes\":"
+       << quota_bytes << ",\"used_bytes\":" << ssd->scope_used_bytes(sc) << "}";
+    return os.str();
+  }
+  if (cmd == "shm-touch") {
+    auto shm = find_shm_cache();
+    if (!shm) {
+      return "{\"ok\":false,\"error\":\"shm_cache disabled\"}";
+    }
+    std::string arg = trim_sv(param);
+    size_t sep = arg.find_first_of(" \t");
+    if (sep == std::string::npos || sep == 0 || sep + 1 >= arg.size()) {
+      return "{\"ok\":false,\"error\":\"usage: shm-touch <scope> <key>\"}";
+    }
+    std::string sc = trim_sv(std::string_view(arg).substr(0, sep));
+    std::string key = trim_sv(std::string_view(arg).substr(sep + 1));
+    bool touched = shm->touch_key(sc, key);
+    std::ostringstream os;
+    os << "{\"ok\":true,\"touched\":" << (touched ? "true" : "false") << "}";
     return os.str();
   }
   return {};
@@ -1431,7 +1619,24 @@ void TieredCachePipeline::append_prometheus_metrics(
                 p2p->pushed_invalidations_received());
     emit_scalar("p2p_dns_refreshes_total", p2p->dns_refreshes());
     emit_scalar("p2p_auth_rejected_total", p2p->auth_rejected());
+    emit_scalar("p2p_rdma_fence_resets_total", p2p->rdma_fence_resets());
+    emit_scalar("p2p_budget_expired_reads_total", p2p->budget_expired_reads());
+    const auto sh = p2p->subhealth_stats();
+    emit_scalar("p2p_subhealth_local_slow_suppressed_total",
+                sh.local_slow_suppressed);
+    emit_scalar("p2p_subhealth_file_slow_suppressed_total",
+                sh.file_slow_suppressed);
+    emit_scalar("p2p_subhealth_peer_slow_ejections_total",
+                sh.peer_slow_ejections);
+    emit_scalar("p2p_subhealth_blackhole_quarantines_total",
+                sh.blackhole_quarantines);
   }
+  const auto cl = CompressInflightLimiter::global().stats();
+  emit_scalar("p2p_compress_bypassed_inflight_total",
+              cl.bypassed_thread_inflight + cl.bypassed_global_inflight);
+  emit_scalar("p2p_compress_bypassed_silent_total",
+              cl.bypassed_silent_breaker);
+  emit_scalar("deadline_expired_reads_total", deadline_expired_reads());
   if (auto lfs = std::dynamic_pointer_cast<LocalFsTier>(
           find_tier(CacheTierKind::kLocalFs))) {
     emit_scalar("local_ssd_async_writes_queued_total",
@@ -1440,6 +1645,10 @@ void TieredCachePipeline::append_prometheus_metrics(
                 lfs->ssd_async_writes_completed());
     emit_scalar("local_ssd_async_writes_dropped_total",
                 lfs->ssd_async_writes_dropped());
+    emit_scalar("local_ssd_admission_skips_total",
+                lfs->ssd_admission_skips());
+    emit_scalar("local_ssd_backpressure_skips_total",
+                lfs->ssd_backpressure_skips());
   }
   if (auto ssd = std::dynamic_pointer_cast<LocalSsdTier>(
           find_tier(CacheTierKind::kLocalSsdFile))) {
